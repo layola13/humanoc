@@ -154,3 +154,58 @@ convergence；无穷远为 0，坏输入（距离≤0、ipd≤0、NaN）大声�
 - 缓/舍清单不变（眼几何烘焙、面部求解器、齿列几何、唇
   拟合、资产/固定索引/Three.js shader）。
 - 自测 check 调用现 43 处（P3 跑，未编译）。
+
+## P2 第二轮（中途改打法，记到当前为止；未编译、未 commit）
+
+用户改打法（AGENTS.md 169a69a 起：不用扫描、直接写编测）后停开
+新扫描项，在途修复收尾。编译/测试由协调者统一串行做，本线未跑。
+本轮已落码（真差异/未覆盖算法，独立口径）：
+
+1. eye_params：共享值+左右覆盖组织（paintEye/eyeLook/
+   applyMaterialPreset 语义）——paint both 只清该字段双侧覆盖、
+   保留其它不对称；paint side 只写该侧；preset 应用左为共享、
+   右仅差异处覆盖且先全校验后变异；颜色 >0xFFFFFF、未知 side
+   大声失败；预设 format 双标签 + 名字 72 截断（UTF-16 vs
+   Unicode scalar 差异登记）。
+2. iris_procedural：pattern seed 派生（0 保模板、非零
+   side+seed*7919）、rotation 整列移位 round(1024·deg/360)、
+   径向重映射 r=sat((d-pupil)/(1-pupil)) 与 d>1.09 跳过界、
+   Relief 滑杆真消费（relief alpha 编码，原注册但死）、
+   虹膜 RGB 合成（瞳孔底色/色素系数/rim 增量）、巩膜底色、
+   血管 taper/alpha 与 6.21..14.5mm 界、瞳孔响应 fidelity
+   门控 + dilation 反解 0.75/(1-target)、sclera tint 门控
+   （custom 胜出/无 fidelity 或无肤色为白，原无门控）。
+3. iris_procedural 补组织：palette 7 色标采样公式、fibre
+   9 图案表（seed/bundles/collar/depth/furrows/curl/contrast）
+   + 32768 表纤维噪声与 tissue 采样（图案号越界大声失败）、
+   atlas 标量（circle/瞳孔半径/边缘 legacy+fidelity/瞳孔洞/
+   irritation/relief strength 门控）、cornea 光学标量（IOR
+   1.336/1.41、chamber 1.05+3.1·depth、gloss、fresnel、
+   portable roughness/clearcoat/transmission/mask 双通道）、
+   巩膜壳 RGB 合成、泪膜法线八度与编码。
+4. face_params：牙色全 RGB（负美白变暗、正美白去饱和+增亮、
+   牙龈 tint 双向、plaque fidelity 膜色；原 whiten_shade 标量
+   近似已注明）、philtrumSlope <-65 渐近限幅、表情预设 9 行、
+   退休身份预设 7 行（稀疏比例滑杆）、眉肌可用上限
+   （blink 门控 orbital ring）+ 求解迭代/刚度常数。
+
+负向探针（selftest check 43→88 处，含循环内）：左右独立
+（paint both 不清其它不对称、左不漏右）、范围/颜色/side
+失败、seed/rotation 边界（0.1° 仍 0 列、360° 回 0）、
+Relief 0 时 alpha=128、tint 门控、fibre 图案 0/10 失败、
+纤维场周期性、负美白变暗、philtrum 限幅界、blink 门控、
+同种子眼动 240 步逐帧确定性。辐辏探针沿第一轮。
+
+计数：注册参数仍 268（本轮无新增注册项，预设/图案为数据表
+不计入）；本 crate 6 文件 2,752 行（lib 51 / eye_params 453 /
+iris 763 / eye_motion 340 / face_params 866 / selftest 279），
+均 ≤1000。
+
+未开/未完（停开新项，未假装）：眼周 ocular 场权重与位移、
+颌场、颊容积求解、ageFolds 场、anatomy 特殊场
+（cheekCurve/jawBorder/neckTaper/socket mask）、眉肌纤维求解
+本体、lid 通道缺席掩码——均已识别为未覆盖，待新打法下
+写编测小节逐个落。缓/舍清单与 VERGENCE_CHANNEL_PER_RAD
+估值不变。回退风险：新代码未编译，语法/类型问题靠协调者
+串行编译暴露；已一致项未改语义（whiten_shade 仅注释、
+sclera_tint 本体未动、门控为新增函数）。
