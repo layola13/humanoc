@@ -190,10 +190,10 @@ canonical，无自带副本；单文件均 ≤1000 行（groom.rt 757 最长）�
    越界、零生成）。
 
 ### 已扫未落（停扫指令下登记，下轮直接写+编+测，不计已修）
-- mhclo：enrichPick 重心 clamp+归一（apply 现用原始权重）；
-  apply_garment 空 anchors/坏 ease、delete_mask 重复未查；
-  ease_room 无校验版；bandCoordinate/bandEdge、stack 层间
+- mhclo：ease_room 无校验版；bandCoordinate/bandEdge、stack 层间
   clearance、grip plan/weight、influence/pullWeight 标量未落。
+  （enrichPick 重心 clamp+归一、apply_garment 空 anchors/坏 ease、
+  delete_mask 重复已落，见文末小节。）
 - 服装模板：coverage/contact/side/slide/geometry/color 字段、
   conflicts/isTop 逻辑、damageHold、night slot 变体未落。
 - 头发动态：源 gravity −5、dt=1/120、drag=1−damping·0.006、
@@ -224,3 +224,52 @@ canonical，无自带副本；单文件均 ≤1000 行（groom.rt 757 最长）�
 - 回退风险：GroomSettings/Guide 加字段，仓内字面量已同步
   （仅 hair lib 一处）；未编译，语法/类型风险待协调者串行
   编译暴露。已一致项（103 皮肤、16 模板、ease 式）未动。
+
+## mhclo 重心 clamp+归一与 apply/delete_mask 校验（2026-12-29，未编译、未 git）
+
+只改 `crates/hb_plugins_clothing/`（mhclo.rt 335→393 行、lib.rt
+110→249 行，均 ≤1000）与本台账；hair/material 未动。
+
+### 已落码
+1. `normalize_bary`（enrichPick，fitted-grip.js）：最小权重
+   < −1e-4 拒绝；各权重 clamp 0..1；除 manhattan 和（clamp 后
+   和）。存量 anchor 是 authored/imported 数据、非新鲜
+   getBarycoord（源保证和=1），故粗坏大声失败不静默修：非有限、
+   权重 < −1e-4、|和−1| > 1e-4 均 BarycentricInvalid；只修
+   enrichPick 自身的 epsilon 级 overshoot。无显式上界（min 与
+   和约束已界定 ≤1+3e-4）；与旧 validate_anchor 的一处行为
+   变化：角点 overshoot（如 1.0002/−0.0001/−0.0001）旧拒、
+   现 clamp 归一到角点，与源一致。
+2. 接线：fit_anchor 存归一权重；validate_anchor 改走
+   normalize_bary；apply_anchor 表面点用归一权重（原用原始
+   权重，epsilon 外偏）。
+3. apply_garment 守卫对齐 fit_garment：空 anchors →
+   EmptyGarment、ease 非有限 → BadEase（前置查，不靠逐 anchor
+   触发）、空身体 → EmptyBody（原为 AnchorOutOfRange，更精确）。
+   delete_verts 不在此消费，仍由 delete_mask 校验。
+4. delete_mask 复用抽出的 validate_delete_verts（fit_garment
+   同源）：越界 → DeleteVertOutOfRange、重复 →
+   DuplicateDeleteVert（原静默折进 mask）。lib 导出补 Bary /
+   normalize_bary / apply_anchor / delete_mask / validate_anchor。
+
+### 负向探针（lib.rt，新增 9，selftest 计数 8→17，未运行）
+- bary_clamp_normalized（边 overshoot 归一、角点 clamp 精确）、
+  bary_gross_rejected（<−1e-4 / 和 0.6 / 和 1.01 / NaN / Inf）、
+  apply_uses_normalized_bary（落点为归一值非原始值）、
+  apply_empty_anchors / apply_bad_ease（NaN+Inf）/
+  apply_empty_body、delete_mask_duplicate / out_of_range /
+  marks_verts（正向 mask [true,false,true]）。
+
+### 计数 / 残余 / 回退风险
+- 已扫未落 mhclo 条目本节清 3 项（clamp+归一、apply 空/坏
+  ease、delete_mask 重复）；残余不变：ease_room 无校验版、
+  bandCoordinate/bandEdge、stack clearance、grip plan/weight、
+  influence/pullWeight。其余已扫未落（模板字段、头发动态、
+  children、材质/皮肤标量、author 校验）未动。
+- 真差异/重分类/blocked：无新增；normalize_bary 的和校验是
+  对源的收紧（源输入由 getBarycoord 保证），已在代码注释与
+  上文明示，不冒充源语义。
+- 回退风险：fit_anchor 现对归一失败大声报错（极瘦三角的
+  closest 权重若越 epsilon，原存原始权重、现 fit 期失败）；
+  未编译（任务禁令），语法/类型与探针期望值待协调者串行
+  编译+测试暴露。已一致项（ease 式、16 模板、103 皮肤）未动。
