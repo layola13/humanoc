@@ -27,7 +27,7 @@
    Bevy 的 `#[derive(Component/Reflect)]` 形态不照搬，改清单宏。
 3. Entity 是空逻辑部件、纯 ID（+generation）；人体是带 ID 的
    Character Entity，部件为子 Entity 经关系 Component 挂接。
-4. Rust 风格 crates 分层，架构抄 Bevy；单文件 ≤2000 行（新文件），
+4. Rust 风格 crates 分层，架构抄 Bevy；单文件与函数均 ≤1000 行（AGENTS.md），
    语义化文件名，禁止序号命名。
 5. 许可红线见上表；每线开工前先交「取/舍清单」再动代码。
 6. 不静默降级；未知键/越界/哈希不一致/版本不匹配大声失败。
@@ -91,7 +91,7 @@
 - 源：`src/portrait/`（eyes/cornea/iris/sclera/lid/eye-motion/
   eye-atlas/iris-fibres）、`src/head/`、`src/lips/`；参数组织与
   算法 Rattle 重实现，几何在 mpfb 基模上生成。
-- 目标：`hb_plugins/eye` + `hb_systems`（眼动 FixedUpdate：
+- 目标：`hb_plugins_eye` + `hb_systems`（眼动 FixedUpdate：
   注视-扫视/微扫视/眨眼节律/瞳孔 hippus/眼睑跟随，**补双眼辐辏**）。
 - 舍：其固定拓扑索引、资产、Three.js 材质节点（映射到 bob 材质/
   sidecar 标量）。
@@ -100,8 +100,8 @@
 - 源：`src/hair-studio/`、`src/clothing/`、`src/wardrobe/`、
   `src/skin/`、`src/dynamics/`、`src/skirt/`；学 guides→lock→strand
   组织、版型/贴合概念、程序化皮肤参数。
-- 目标：`hb_plugins/hair`、`hb_plugins/clothing`、
-  `hb_plugins/material`。顺序：mhclo 式贴合先行，strand groom
+- 目标：`hb_plugins_hair`、`hb_plugins_clothing`、
+  `hb_plugins_material`。顺序：mhclo 式贴合先行，strand groom
   承载次之，版型布料最后（PLAN P4）。
 - 舍：资产、SAFE-Hair 等受限数据、浏览器求解器实现细节。
 
@@ -109,7 +109,7 @@
 - 源：本仓 `bob/`（`.pipe` 语义、`bob spec` 表面、skills/bob）、
   humanoit `src/automation/`、`mcp/`、`.humanoit` 工程文件组织、
   `src/studio/` 编辑器分工（学组织不抄 JS）。
-- 目标：`hb_plugins/bob_core`（唯一能写 `.pipe` 的插件：Extract
+- 目标：`hb_plugins_bob`（唯一能写 `.pipe` 的插件：Extract
   快照→Bake→Mount→Verify→Export）、`hb_cli`（CLI/MCP 入口）、
   Editor Framework 骨架（Selection/Inspector 清单宏生成/Undo-Redo）。
 - 舍：humanoit companion 原生求解器、部署/账号体系。

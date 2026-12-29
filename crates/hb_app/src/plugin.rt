@@ -1,0 +1,491 @@
+// Line 2: Plugin lifecycle, registry descriptors, and plugin groups.
+//
+// Source mapping: bevy_app plugin.rs (Plugin trait build/ready/finish/
+// cleanup/name/is_unique, PluginsState Adding/Ready/Finished/Cleaned,
+// PlaceholderPlugin), plugin_group.rs (PluginGroup, PluginGroupBuilder
+// add/set/try_add/add_before/add_after/enable/disable/finish,
+// NoopPluginGroup), app.rs (add_plugins duplicate-unique panic,
+// plugins_state polling, finish/cleanup driving).
+//
+// Adaptations (PLAN 4.3/4.4/4.5, iron rules 2/6):
+// - A plugin is a descriptor struct with fn pointers, not a trait
+//   object. Bevy identifies plugins by TypeId (reflection-adjacent);
+//   HumanBuild identifies them by explicit string id from a manifest.
+//   Duplicate unique ids fail loudly with both owners named.
+// - build/ready/finish/cleanup keep Bevy's exact phase meanings:
+//   build declares registrations only; ready polls dependencies and
+//   capabilities; finish runs after all plugins are ready and may
+//   still register; cleanup runs last and may not register systems
+//   for schedules that already ran (enforced by HumanApp phases).
+// - Groups are PLAN's five groups. Membership is declared as plugin
+//   id lists in this file (single source); the concrete plugin
+//   descriptors live in hb_plugins (line 6/7/8) and are matched by id
+//   at assembly time. A group naming an id nobody provides is a loud
+//   MissingDependency at assembly, never a silent skip.
+
+use crate::app::HumanApp;
+use crate::error::AppError;
+
+/// Host API version every plugin must declare. Bump only with a
+/// migration note in the line-2 ledger; mismatch fails loudly.
+pub const HOST_API_VERSION: &str = "hb-app/1";
+
+/// Topology contract served by this host build (PLAN 8.3). Plugins
+/// that bind geometry declare the topology they were built against.
+pub const HOST_TOPOLOGY_VERSION: &str = "mpfb-base/1";
+
+/// Plugin lifecycle phases, Bevy PluginsState renamed for the host:
+/// Adding (build in progress) -> Ready (all ready() true) ->
+/// Finished (finish() done) -> Cleaned (cleanup() done).
+#[derive(Clone, Copy, PartialEq)]
+pub enum PluginsState {
+    Adding,
+    Ready,
+    Finished,
+    Cleaned,
+}
+
+impl PluginsState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PluginsState::Adding => "Adding",
+            PluginsState::Ready => "Ready",
+            PluginsState::Finished => "Finished",
+            PluginsState::Cleaned => "Cleaned",
+        }
+    }
+}
+
+/// Permissions a plugin declares (PLAN 4.4). Only BobCorePlugin may
+/// hold SpawnProcess; only hb_cli-adjacent plugins hold WriteFiles.
+/// The host checks declarations against the group being assembled:
+/// a Headless group member asking for Network is a loud error, not a
+/// capability quietly granted.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Permission {
+    ReadFiles,
+    WriteFiles,
+    SpawnProcess,
+    Network,
+}
+
+impl Permission {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Permission::ReadFiles => "read-files",
+            Permission::WriteFiles => "write-files",
+            Permission::SpawnProcess => "spawn-process",
+            Permission::Network => "network",
+        }
+    }
+}
+
+pub type PluginBuildFn = fn(&mut HumanApp) -> Result<(), AppError>;
+pub type PluginReadyFn = fn(&HumanApp) -> bool;
+pub type PluginFinishFn = fn(&mut HumanApp) -> Result<(), AppError>;
+pub type PluginCleanupFn = fn(&mut HumanApp) -> Result<(), AppError>;
+
+fn build_noop(_app: &mut HumanApp) -> Result<(), AppError> {
+    Ok(())
+}
+
+fn ready_always(_app: &HumanApp) -> bool {
+    true
+}
+
+/// One plugin, fully described by data (PLAN 4.4 declaration list).
+/// Construct with PluginDescriptor::new and override fields; the
+/// lifecycle fn pointers default to no-ops / always-ready, exactly
+/// Bevy's default trait methods.
+#[derive(Clone)]
+pub struct PluginDescriptor {
+    pub id: String,
+    pub version: String,
+    pub api_version: String,
+    /// Empty string = topology-agnostic (pure logic plugins).
+    pub topology_version: String,
+    pub dependencies: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub permissions: Vec<Permission>,
+    /// Parameter namespace prefix owned, e.g. "eye."; empty = none.
+    /// Two plugins claiming overlapping prefixes conflict at assembly.
+    pub parameter_namespace: String,
+    pub component_namespace: String,
+    pub system_namespace: String,
+    /// Bevy is_unique: true (default) forbids adding the same id twice.
+    pub is_unique: bool,
+    pub build: PluginBuildFn,
+    pub ready: PluginReadyFn,
+    pub finish: PluginFinishFn,
+    pub cleanup: PluginCleanupFn,
+}
+
+impl PluginDescriptor {
+    pub fn new(id: &str, version: &str) -> PluginDescriptor {
+        PluginDescriptor {
+            id: String::from(id),
+            version: String::from(version),
+            api_version: String::from(HOST_API_VERSION),
+            topology_version: String::new(),
+            dependencies: Vec::new(),
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            parameter_namespace: String::new(),
+            component_namespace: String::new(),
+            system_namespace: String::new(),
+            is_unique: true,
+            build: build_noop,
+            ready: ready_always,
+            finish: build_noop,
+            cleanup: build_noop,
+        }
+    }
+
+    pub fn has_permission(&self, permission: Permission) -> bool {
+        let mut i = 0;
+        while i < self.permissions.len() {
+            if self.permissions[i] == permission {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    pub fn has_capability(&self, capability: &str) -> bool {
+        let mut i = 0;
+        while i < self.capabilities.len() {
+            if self.capabilities[i].as_str() == capability {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+}
+
+/// Namespace prefix overlap: "eye." overlaps "eye.iris." and itself,
+/// but not "eyelid.". Prefixes must end with '.' or be empty; the host
+/// validates that at assembly so overlap checks stay exact.
+pub fn namespaces_overlap(a: &str, b: &str) -> bool {
+    if a.len() == 0 || b.len() == 0 {
+        return false;
+    }
+    starts_with(a, b) || starts_with(b, a)
+}
+
+fn starts_with(text: &str, prefix: &str) -> bool {
+    if prefix.len() > text.len() {
+        return false;
+    }
+    let t = text.as_bytes();
+    let p = prefix.as_bytes();
+    let mut i = 0;
+    while i < p.len() {
+        if t[i] != p[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// PLAN 4.5 plugin groups. Membership below is the single source of
+/// truth for group composition; hb_plugins provides descriptors with
+/// these ids. Order inside a group is build order.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PluginGroupId {
+    Minimal,
+    HumanDefault,
+    DeepParam,
+    Editor,
+    Headless,
+}
+
+impl PluginGroupId {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PluginGroupId::Minimal => "MinimalPlugins",
+            PluginGroupId::HumanDefault => "HumanDefaultPlugins",
+            PluginGroupId::DeepParam => "DeepParamPlugins",
+            PluginGroupId::Editor => "EditorPlugins",
+            PluginGroupId::Headless => "HeadlessPlugins",
+        }
+    }
+
+    pub fn member_ids(&self) -> &'static [&'static str] {
+        match self {
+            PluginGroupId::Minimal => &[
+                "hb.ecs",
+                "hb.schedule",
+                "hb.asset",
+                "hb.params",
+                "hb.diagnostics",
+                "hb.message",
+            ],
+            PluginGroupId::HumanDefault => &[
+                "hb.mpfb-data",
+                "hb.human-core",
+                "hb.eye",
+                "hb.material",
+                "hb.rig",
+                "hb.bob-core",
+            ],
+            PluginGroupId::DeepParam => &[
+                "hb.expression",
+                "hb.component-param",
+                "hb.eye-motion",
+                "hb.tts",
+                "hb.genre-pack",
+            ],
+            PluginGroupId::Editor => &[
+                "hb.editor",
+                "hb.inspector",
+                "hb.selection",
+                "hb.undo-redo",
+                "hb.preview",
+            ],
+            PluginGroupId::Headless => &[
+                "hb.cli",
+                "hb.mcp",
+                "hb.batch",
+                "hb.export",
+            ],
+        }
+    }
+}
+
+/// Bevy PluginGroupBuilder, by plugin id instead of TypeId.
+/// Semantics kept: add appends (duplicate unique id is an error here,
+/// where Bevy panics at finish), set replaces an existing entry in
+/// place, add_before/add_after insert relative to a named target and
+/// fail loudly if the target is absent, enable/disable toggle without
+/// removing (disabled plugins are skipped at finish but stay listed
+/// for Doctor), finish hands enabled descriptors to the app in order.
+pub struct PluginGroupBuilder {
+    group_name: String,
+    entries: Vec<GroupEntry>,
+}
+
+struct GroupEntry {
+    descriptor: PluginDescriptor,
+    enabled: bool,
+}
+
+impl PluginGroupBuilder {
+    pub fn new(group_name: &str) -> PluginGroupBuilder {
+        PluginGroupBuilder {
+            group_name: String::from(group_name),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn group_name(&self) -> &str {
+        self.group_name.as_str()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn index_of(&self, plugin_id: &str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].descriptor.id.as_str() == plugin_id {
+                return Some(i);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    pub fn contains(&self, plugin_id: &str) -> bool {
+        self.index_of(plugin_id).is_some()
+    }
+
+    pub fn enabled(&self, plugin_id: &str) -> Result<bool, AppError> {
+        match self.index_of(plugin_id) {
+            Some(i) => Ok(self.entries[i].enabled),
+            None => Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(plugin_id),
+            }),
+        }
+    }
+
+    /// Append. Duplicate id: error if either entry is unique
+    /// (Bevy add_plugins panic), allowed only if both opt out.
+    pub fn add(&mut self, descriptor: PluginDescriptor) -> Result<(), AppError> {
+        if let Some(i) = self.index_of(descriptor.id.as_str()) {
+            if self.entries[i].descriptor.is_unique || descriptor.is_unique {
+                return Err(AppError::DuplicateRegistration {
+                    namespace: crate::error::Namespace::Plugin,
+                    name: descriptor.id.clone(),
+                    first_owner: self.group_name.clone(),
+                    second_owner: self.group_name.clone(),
+                });
+            }
+        }
+        self.entries.push(GroupEntry { descriptor, enabled: true });
+        Ok(())
+    }
+
+    /// Replace the entry with the same id in place, preserving order
+    /// and enabled state (Bevy set). Absent target fails loudly;
+    /// Bevy's set panics in that case too.
+    pub fn set(&mut self, descriptor: PluginDescriptor) -> Result<(), AppError> {
+        match self.index_of(descriptor.id.as_str()) {
+            Some(i) => {
+                self.entries[i].descriptor = descriptor;
+                Ok(())
+            }
+            None => Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: descriptor.id.clone(),
+            }),
+        }
+    }
+
+    pub fn add_before(
+        &mut self,
+        target_id: &str,
+        descriptor: PluginDescriptor,
+    ) -> Result<(), AppError> {
+        match self.index_of(target_id) {
+            Some(i) => {
+                if self.contains(descriptor.id.as_str()) && descriptor.is_unique {
+                    return Err(AppError::DuplicateRegistration {
+                        namespace: crate::error::Namespace::Plugin,
+                        name: descriptor.id.clone(),
+                        first_owner: self.group_name.clone(),
+                        second_owner: self.group_name.clone(),
+                    });
+                }
+                self.entries.insert(i, GroupEntry { descriptor, enabled: true });
+                Ok(())
+            }
+            None => Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(target_id),
+            }),
+        }
+    }
+
+    pub fn add_after(
+        &mut self,
+        target_id: &str,
+        descriptor: PluginDescriptor,
+    ) -> Result<(), AppError> {
+        match self.index_of(target_id) {
+            Some(i) => {
+                if self.contains(descriptor.id.as_str()) && descriptor.is_unique {
+                    return Err(AppError::DuplicateRegistration {
+                        namespace: crate::error::Namespace::Plugin,
+                        name: descriptor.id.clone(),
+                        first_owner: self.group_name.clone(),
+                        second_owner: self.group_name.clone(),
+                    });
+                }
+                self.entries.insert(i + 1, GroupEntry { descriptor, enabled: true });
+                Ok(())
+            }
+            None => Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(target_id),
+            }),
+        }
+    }
+
+    /// Merge another group at the end (Bevy add_group). Conflicting
+    /// unique ids fail loudly naming the group; nothing is merged
+    /// partially: validation happens before any entry moves.
+    pub fn add_group(&mut self, other: PluginGroupBuilder) -> Result<(), AppError> {
+        let mut i = 0;
+        while i < other.entries.len() {
+            let entry = &other.entries[i];
+            if entry.enabled && entry.descriptor.is_unique
+                && self.contains(entry.descriptor.id.as_str())
+            {
+                return Err(AppError::DuplicateRegistration {
+                    namespace: crate::error::Namespace::Plugin,
+                    name: entry.descriptor.id.clone(),
+                    first_owner: self.group_name.clone(),
+                    second_owner: other.group_name.clone(),
+                });
+            }
+            i = i + 1;
+        }
+        let mut rest = other.entries;
+        while rest.len() > 0 {
+            let entry = rest.remove(0);
+            self.entries.push(entry);
+        }
+        Ok(())
+    }
+
+    pub fn enable(&mut self, plugin_id: &str) -> Result<(), AppError> {
+        match self.index_of(plugin_id) {
+            Some(i) => {
+                self.entries[i].enabled = true;
+                Ok(())
+            }
+            None => Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(plugin_id),
+            }),
+        }
+    }
+
+    pub fn disable(&mut self, plugin_id: &str) -> Result<(), AppError> {
+        match self.index_of(plugin_id) {
+            Some(i) => {
+                self.entries[i].enabled = false;
+                Ok(())
+            }
+            None => Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(plugin_id),
+            }),
+        }
+    }
+
+    /// Enabled plugin ids in build order (Doctor / assembly check).
+    pub fn enabled_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].enabled {
+                out.push(self.entries[i].descriptor.id.clone());
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    pub fn disabled_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if !self.entries[i].enabled {
+                out.push(self.entries[i].descriptor.id.clone());
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Hand enabled descriptors to the app in order (Bevy finish).
+    /// Disabled entries are reported in the returned list so the
+    /// caller can log them visibly; they are never built.
+    pub fn finish(self, app: &mut HumanApp) -> Result<Vec<String>, AppError> {
+        let disabled = self.disabled_ids();
+        let mut entries = self.entries;
+        while entries.len() > 0 {
+            let entry = entries.remove(0);
+            if entry.enabled {
+                app.add_plugin(entry.descriptor)?;
+            }
+        }
+        Ok(disabled)
+    }
+}

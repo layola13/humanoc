@@ -1,0 +1,665 @@
+// Parameter registry descriptors: the reflection replacement.
+//
+// PLAN section 3.4: parameters are declared once in a params! list;
+// that list expands to id constants, the descriptor table, validation,
+// defaults, MCP spec text, Inspector metadata and the migration
+// surface. At runtime there is no "discovering" parameters: what is
+// not in the table is an unknown key and fails loudly.
+//
+// Bevy's bevy_reflect / DynamicWorld component extraction is the
+// thing being replaced, not transcribed (iron rule 2). The descriptor
+// shape follows PLAN section 3.4's example fields.
+
+use crate::error::AssetError;
+use crate::util;
+
+/// Value kind of a parameter.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParamKind {
+    F32,
+    I64,
+    Bool,
+    Text,
+    /// Reference to an asset by path/id text (hair preset, wear, ...).
+    AssetRef,
+}
+
+impl ParamKind {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ParamKind::F32 => "f32",
+            ParamKind::I64 => "i64",
+            ParamKind::Bool => "bool",
+            ParamKind::Text => "text",
+            ParamKind::AssetRef => "asset",
+        }
+    }
+}
+
+/// Which side of the body a parameter applies to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParamSide {
+    Both,
+    Left,
+    Right,
+    Center,
+}
+
+impl ParamSide {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ParamSide::Both => "both",
+            ParamSide::Left => "left",
+            ParamSide::Right => "right",
+            ParamSide::Center => "center",
+        }
+    }
+}
+
+/// Inspector widget hint (editor framework consumes this; line 8).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParamWidget {
+    Slider,
+    Toggle,
+    Number,
+    TextField,
+    Select,
+    AssetPicker,
+}
+
+impl ParamWidget {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ParamWidget::Slider => "slider",
+            ParamWidget::Toggle => "toggle",
+            ParamWidget::Number => "number",
+            ParamWidget::TextField => "text",
+            ParamWidget::Select => "select",
+            ParamWidget::AssetPicker => "asset-picker",
+        }
+    }
+}
+
+/// Compile-time default value (const-constructible).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DefaultValue {
+    F32(f32),
+    I64(i64),
+    Bool(bool),
+    Text(&'static str),
+    AssetRef(&'static str),
+}
+
+impl DefaultValue {
+    pub fn kind(&self) -> ParamKind {
+        match self {
+            DefaultValue::F32(_) => ParamKind::F32,
+            DefaultValue::I64(_) => ParamKind::I64,
+            DefaultValue::Bool(_) => ParamKind::Bool,
+            DefaultValue::Text(_) => ParamKind::Text,
+            DefaultValue::AssetRef(_) => ParamKind::AssetRef,
+        }
+    }
+
+    pub fn to_value(&self) -> ParamValue {
+        match self {
+            DefaultValue::F32(v) => ParamValue::F32(*v),
+            DefaultValue::I64(v) => ParamValue::I64(*v),
+            DefaultValue::Bool(v) => ParamValue::Bool(*v),
+            DefaultValue::Text(s) => ParamValue::Text(util::text(s)),
+            DefaultValue::AssetRef(s) => ParamValue::AssetRef(util::text(s)),
+        }
+    }
+}
+
+/// Runtime parameter value.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum ParamValue {
+    F32(f32),
+    I64(i64),
+    Bool(bool),
+    Text(String),
+    AssetRef(String),
+}
+
+impl ParamValue {
+    pub fn kind(&self) -> ParamKind {
+        match self {
+            ParamValue::F32(_) => ParamKind::F32,
+            ParamValue::I64(_) => ParamKind::I64,
+            ParamValue::Bool(_) => ParamKind::Bool,
+            ParamValue::Text(_) => ParamKind::Text,
+            ParamValue::AssetRef(_) => ParamKind::AssetRef,
+        }
+    }
+
+    /// Lossless text form for scene archives: f32 travels as its bit
+    /// pattern, so round-trip is exact (no decimal formatting drift).
+    /// Text/asset values are escaped by the scene codec, not here.
+    pub fn to_archive_text(&self) -> String {
+        let mut out = util::text(self.kind().tag());
+        out.push(':');
+        match self {
+            ParamValue::F32(v) => util::push_hex32(&mut out, v.to_bits()),
+            ParamValue::I64(v) => util::push_i64(&mut out, *v),
+            ParamValue::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            ParamValue::Text(s) => out.push_str(s.as_str()),
+            ParamValue::AssetRef(s) => out.push_str(s.as_str()),
+        }
+        out
+    }
+}
+
+/// One row of the parameter registry. All fields come from the
+/// params! list; nothing is inferred at runtime.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ParamDescriptor {
+    pub id: &'static str,
+    pub kind: ParamKind,
+    /// Inclusive range for F32/I64 kinds (I64 range carried as f64;
+    /// exact for |v| <= 2^53, which registry validation enforces).
+    /// Ignored for Bool/Text/AssetRef, where min == max == 0.
+    pub min: f64,
+    pub max: f64,
+    pub default: DefaultValue,
+    pub unit: &'static str,
+    pub domain: &'static str,
+    pub side: ParamSide,
+    /// Owning plugin id (human_core, eye, deep_param, ...).
+    pub owner: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub widget: ParamWidget,
+}
+
+impl ParamDescriptor {
+    /// Validate one value against this descriptor. Out-of-range and
+    /// non-finite values are loud; nothing is clamped here. (The
+    /// editing layer may clamp with a visible report, PLAN 8.1; the
+    /// registry itself never silently rewrites a value.)
+    pub fn validate_value(&self, value: &ParamValue) -> Result<(), AssetError> {
+        if value.kind() != self.kind {
+            let mut s = util::text(self.id);
+            s.push_str(": expected ");
+            s.push_str(self.kind.tag());
+            s.push_str(", got ");
+            s.push_str(value.kind().tag());
+            return Err(AssetError::WrongKind(s));
+        }
+        match value {
+            ParamValue::F32(v) => {
+                if !v.is_finite() {
+                    let mut s = util::text(self.id);
+                    s.push_str(": non-finite f32 value");
+                    return Err(AssetError::OutOfRange(s));
+                }
+                let x = *v as f64;
+                if x < self.min || x > self.max {
+                    return Err(self.range_error());
+                }
+                Ok(())
+            }
+            ParamValue::I64(v) => {
+                let x = *v as f64;
+                if x < self.min || x > self.max {
+                    return Err(self.range_error());
+                }
+                Ok(())
+            }
+            ParamValue::Bool(_) => Ok(()),
+            ParamValue::Text(_) => Ok(()),
+            ParamValue::AssetRef(s) => {
+                if s.is_empty() {
+                    let mut msg = util::text(self.id);
+                    msg.push_str(": empty asset reference");
+                    return Err(AssetError::OutOfRange(msg));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn range_error(&self) -> AssetError {
+        let mut s = util::text(self.id);
+        s.push_str(": value outside [");
+        s.push_str(fmt_decimal(self.min).as_str());
+        s.push_str(", ");
+        s.push_str(fmt_decimal(self.max).as_str());
+        s.push(']');
+        AssetError::OutOfRange(s)
+    }
+
+    pub fn default_value(&self) -> ParamValue {
+        self.default.to_value()
+    }
+}
+
+/// Decimal rendering for spec text: up to 6 fractional digits,
+/// trailing zeros trimmed. Archive text uses bit patterns instead
+/// (exact); this is for humans / MCP spec only.
+pub fn fmt_decimal(v: f64) -> String {
+    if !v.is_finite() {
+        return util::text("non-finite");
+    }
+    let mut out = String::new();
+    let mut x = v;
+    if x < 0.0 {
+        out.push('-');
+        x = -x;
+    }
+    let whole = x.floor();
+    util::push_u64(&mut out, whole as u64);
+    let mut frac = x - whole;
+    if frac > 0.0000005 {
+        out.push('.');
+        let mut digits = 0;
+        while digits < 6 && frac > 0.0000005 {
+            frac = frac * 10.0;
+            let d = frac.floor();
+            out.push((b'0' + (d as u8)) as char);
+            frac = frac - d;
+            digits = digits + 1;
+        }
+        // Trim trailing zeros (keep at least one fractional digit).
+        while out.len() > 1 {
+            let last = match out.as_bytes().get(out.len() - 1) {
+                Some(b) => *b,
+                None => break,
+            };
+            if last == b'0' {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The parameter list macro: single data source for a registry.
+///
+/// Columns, in order:
+/// `CONST_ID: "param.id", Kind, min, max, Default, "unit", "domain",
+///  Side, "owner", "Label", "Group", Widget;`
+///
+/// ```text
+/// params! {
+///     MACRO_AGE: "macro.age", F32, 0.0, 1.0, F32(0.5),
+///         "normalized", "macro", Both, "human_core",
+///         "Age", "Macro", Slider;
+/// }
+/// ```
+/// expands to `PARAMS`, `PARAM_COUNT`, `param_id::MACRO_AGE`, and
+/// `param_by_id`. Cross-crate invocation is blocked until Rattle's
+/// macro export surface is confirmed (slabob macros are same-crate);
+/// other crates can build descriptor tables directly meanwhile, and
+/// every consumer API here takes `&[ParamDescriptor]`.
+macro_rules! params {
+    ($($const_id:ident : $id:literal, $kind:ident, $min:expr, $max:expr,
+       $default:expr, $unit:literal, $domain:literal, $side:ident,
+       $owner:literal, $label:literal, $group:literal, $widget:ident);*
+     $(;)?) => {
+        pub const PARAMS: &[ParamDescriptor] = &[
+            $(
+                ParamDescriptor {
+                    id: $id,
+                    kind: ParamKind::$kind,
+                    min: $min,
+                    max: $max,
+                    default: DefaultValue::$default,
+                    unit: $unit,
+                    domain: $domain,
+                    side: ParamSide::$side,
+                    owner: $owner,
+                    label: $label,
+                    group: $group,
+                    widget: ParamWidget::$widget,
+                }
+            ),*
+        ];
+
+        pub const PARAM_COUNT: usize = PARAMS.len();
+
+        /// Parameter id constants, generated from the same list.
+        pub mod param_id {
+            $(
+                pub const $const_id: &str = $id;
+            )*
+        }
+
+        /// Registry lookup; unknown ids do not exist.
+        pub fn param_by_id(id: &str) -> Option<&'static ParamDescriptor> {
+            lookup_param(PARAMS, id)
+        }
+    };
+}
+
+/// Lookup in any descriptor table.
+pub fn lookup_param<'a>(
+    table: &'a [ParamDescriptor],
+    id: &str,
+) -> Option<&'a ParamDescriptor> {
+    let mut i = 0;
+    while i < table.len() {
+        match table.get(i) {
+            Some(d) => {
+                if d.id == id {
+                    return Some(d);
+                }
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+    None
+}
+
+/// Validate a whole registry table: duplicate ids, id shape, range
+/// sanity, default kind/range, non-empty presentation fields.
+/// Run at startup (Plugin::ready) and in selftests; a bad table is a
+/// loud failure, never a partially-working registry.
+pub fn validate_param_table(table: &[ParamDescriptor]) -> Result<(), AssetError> {
+    let mut i = 0;
+    while i < table.len() {
+        match table.get(i) {
+            Some(d) => {
+                if !util::is_registry_id(d.id) {
+                    let mut s = util::text("parameter id is not a registry id: ");
+                    s.push_str(d.id);
+                    return Err(AssetError::Malformed(s));
+                }
+                if d.default.kind() != d.kind {
+                    let mut s = util::text(d.id);
+                    s.push_str(": default kind does not match declared kind");
+                    return Err(AssetError::WrongKind(s));
+                }
+                match d.kind {
+                    ParamKind::F32 | ParamKind::I64 => {
+                        if !d.min.is_finite() || !d.max.is_finite() || d.min > d.max {
+                            let mut s = util::text(d.id);
+                            s.push_str(": bad range");
+                            return Err(AssetError::OutOfRange(s));
+                        }
+                        // I64 range must stay exact in f64.
+                        if d.min < -9007199254740992.0
+                            || d.max > 9007199254740992.0
+                        {
+                            let mut s = util::text(d.id);
+                            s.push_str(": range exceeds exact f64 integer span");
+                            return Err(AssetError::OutOfRange(s));
+                        }
+                    }
+                    _ => {
+                        if d.min != 0.0 || d.max != 0.0 {
+                            let mut s = util::text(d.id);
+                            s.push_str(": non-numeric parameter must declare range 0, 0");
+                            return Err(AssetError::OutOfRange(s));
+                        }
+                    }
+                }
+                d.validate_value(&d.default_value())?;
+                if d.domain.is_empty()
+                    || d.owner.is_empty()
+                    || d.label.is_empty()
+                    || d.group.is_empty()
+                {
+                    let mut s = util::text(d.id);
+                    s.push_str(": domain/owner/label/group must be non-empty");
+                    return Err(AssetError::IncompleteMetadata(s));
+                }
+            }
+            None => {}
+        }
+        let mut j = i + 1;
+        while j < table.len() {
+            match (table.get(i), table.get(j)) {
+                (Some(a), Some(b)) => {
+                    if a.id == b.id {
+                        return Err(crate::error::err_duplicate("parameter", a.id));
+                    }
+                }
+                _ => {}
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+// Built-in starter table: the parameters PLAN sections 3.3/3.4 name
+// explicitly. The full domain table belongs to hb_domain (line 5)
+// and DeepParam's generated registry (consumed, not copied); both
+// plug into the same descriptor APIs. Ids are stable; append only.
+params! {
+    MACRO_AGE: "macro.age", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "macro", Both, "human_core", "Age", "Macro", Slider;
+    MACRO_SEX: "macro.sex", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "macro", Both, "human_core", "Sex", "Macro", Slider;
+    MACRO_WEIGHT: "macro.weight", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "macro", Both, "human_core", "Weight", "Macro", Slider;
+    MACRO_MUSCLE: "macro.muscle", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "macro", Both, "human_core", "Muscle", "Macro", Slider;
+    MACRO_HEIGHT: "macro.height", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "macro", Both, "human_core", "Height", "Macro", Slider;
+    EYE_IRIS_FIBRES: "eye.iris.fibres", F32, 0.0, 1.0, F32(0.65),
+        "normalized", "eye", Both, "eye", "Iris fibres", "Eye / Iris", Slider;
+    EYE_PUPIL_RESPONSE: "eye.pupil.response", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "eye", Both, "eye", "Pupil response", "Eye", Slider;
+    EYE_WETNESS: "eye.wetness", F32, 0.0, 1.0, F32(0.5),
+        "normalized", "eye", Both, "eye", "Wetness", "Eye", Slider;
+    EYE_SEED: "eye.seed", I64, 0.0, 9007199254740991.0, I64(0),
+        "seed", "eye", Both, "eye", "Seed", "Eye", Number
+}
+
+/// A set of parameter values checked against a registry.
+/// Unknown ids and out-of-range values are refused at `set` time.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct ParamSet {
+    entries: Vec<(String, ParamValue)>,
+}
+
+impl ParamSet {
+    pub fn new() -> ParamSet {
+        ParamSet { entries: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entries(&self) -> &Vec<(String, ParamValue)> {
+        &self.entries
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ParamValue> {
+        for (k, v) in self.entries.iter() {
+            if k.as_str() == id {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Set a value, checked against the registry. Re-setting an id
+    /// replaces it (editing semantics); the replacement is validated
+    /// before it lands, so a bad edit keeps the old value.
+    pub fn set(
+        &mut self,
+        table: &[ParamDescriptor],
+        id: &str,
+        value: ParamValue,
+    ) -> Result<(), AssetError> {
+        let desc = match lookup_param(table, id) {
+            Some(d) => d,
+            None => return Err(crate::error::err_unknown(id)),
+        };
+        desc.validate_value(&value)?;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let same = match self.entries.get(i) {
+                Some((k, _)) => k.as_str() == id,
+                None => false,
+            };
+            if same {
+                match self.entries.get_mut(i) {
+                    Some(slot) => slot.1 = value,
+                    None => {}
+                }
+                return Ok(());
+            }
+            i = i + 1;
+        }
+        self.entries.push((util::text(id), value));
+        Ok(())
+    }
+
+    /// Fill every registry parameter that is absent with its default.
+    /// Present values are re-validated (a hand-built set cannot sneak
+    /// an unknown or out-of-range entry past this).
+    pub fn apply_defaults(
+        &mut self,
+        table: &[ParamDescriptor],
+    ) -> Result<(), AssetError> {
+        for (id, value) in self.entries.iter() {
+            match lookup_param(table, id.as_str()) {
+                Some(desc) => desc.validate_value(value)?,
+                None => return Err(crate::error::err_unknown(id.as_str())),
+            }
+        }
+        for desc in table.iter() {
+            if self.get(desc.id).is_none() {
+                self.entries
+                    .push((util::text(desc.id), desc.default_value()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove an entry (migration / editing). Absent id is loud.
+    pub fn remove(&mut self, id: &str) -> Result<ParamValue, AssetError> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            let same = match self.entries.get(i) {
+                Some((k, _)) => k.as_str() == id,
+                None => false,
+            };
+            if same {
+                let (_, value) = self.entries.swap_remove(i);
+                return Ok(value);
+            }
+            i = i + 1;
+        }
+        Err(crate::error::err_unknown(id))
+    }
+}
+
+/// One save-migration step (PLAN section 8.3: parameters append only,
+/// renames/deprecations go through explicit migration, never silent
+/// reinterpretation of an old save).
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum ParamMigration {
+    Rename { from: String, to: String },
+    Drop { id: String },
+    AddDefault { id: String },
+}
+
+/// Apply migrations in order, checking each step against the current
+/// registry. A rename onto an existing value, a drop of an absent id
+/// that the registry also does not know, etc., are loud.
+pub fn apply_migrations(
+    set: &mut ParamSet,
+    table: &[ParamDescriptor],
+    migrations: &[ParamMigration],
+) -> Result<(), AssetError> {
+    for step in migrations.iter() {
+        match step {
+            ParamMigration::Rename { from, to } => {
+                let desc = match lookup_param(table, to.as_str()) {
+                    Some(d) => d,
+                    None => return Err(crate::error::err_unknown(to.as_str())),
+                };
+                if set.get(to.as_str()).is_some() {
+                    return Err(crate::error::err_duplicate(
+                        "migration target",
+                        to.as_str(),
+                    ));
+                }
+                let value = set.remove(from.as_str())?;
+                desc.validate_value(&value)?;
+                set.entries.push((to.clone(), value));
+            }
+            ParamMigration::Drop { id } => {
+                if set.get(id.as_str()).is_some() {
+                    let _ = set.remove(id.as_str())?;
+                } else if lookup_param(table, id.as_str()).is_none() {
+                    // Dropping a parameter neither in the save nor in
+                    // the registry means the migration table is stale.
+                    return Err(crate::error::err_unknown(id.as_str()));
+                }
+            }
+            ParamMigration::AddDefault { id } => {
+                let desc = match lookup_param(table, id.as_str()) {
+                    Some(d) => d,
+                    None => return Err(crate::error::err_unknown(id.as_str())),
+                };
+                if set.get(id.as_str()).is_none() {
+                    set.entries
+                        .push((id.clone(), desc.default_value()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic spec text for MCP human_spec / CLI help / Inspector:
+/// one line per parameter, registry order.
+/// `macro.age f32 [0, 1] = 0.5 unit=normalized domain=macro side=both
+///  owner=human_core group="Macro" label="Age" widget=slider`
+pub fn spec_text(table: &[ParamDescriptor]) -> String {
+    let mut out = String::new();
+    for d in table.iter() {
+        out.push_str(d.id);
+        out.push(' ');
+        out.push_str(d.kind.tag());
+        match d.kind {
+            ParamKind::F32 | ParamKind::I64 => {
+                out.push_str(" [");
+                out.push_str(fmt_decimal(d.min).as_str());
+                out.push_str(", ");
+                out.push_str(fmt_decimal(d.max).as_str());
+                out.push(']');
+            }
+            _ => {}
+        }
+        out.push_str(" = ");
+        match d.default {
+            DefaultValue::F32(v) => {
+                out.push_str(fmt_decimal(v as f64).as_str())
+            }
+            DefaultValue::I64(v) => util::push_i64(&mut out, v),
+            DefaultValue::Bool(v) => {
+                out.push_str(if v { "true" } else { "false" })
+            }
+            DefaultValue::Text(s) => out.push_str(s),
+            DefaultValue::AssetRef(s) => out.push_str(s),
+        }
+        out.push_str(" unit=");
+        out.push_str(if d.unit.is_empty() { "-" } else { d.unit });
+        out.push_str(" domain=");
+        out.push_str(d.domain);
+        out.push_str(" side=");
+        out.push_str(d.side.tag());
+        out.push_str(" owner=");
+        out.push_str(d.owner);
+        out.push_str(" group=\"");
+        out.push_str(d.group);
+        out.push_str("\" label=\"");
+        out.push_str(d.label);
+        out.push_str("\" widget=");
+        out.push_str(d.widget.tag());
+        out.push('\n');
+    }
+    out
+}

@@ -1,0 +1,108 @@
+# 线 6 台账：眼球 / 面部 / 唇齿（P0 取/舍 + P1 转写）
+
+> 参考：humanoit `b802c2a`，只读 `src/{portrait,head,lips}/` 学算法与
+> 参数组织（MIT，Rattle 重实现）。资产与固定拓扑索引不拿（见舍弃）。
+> 产出只写 `crates/hb_plugins_eye/` 与本文件；未运行 git、未编译、
+> 未运行参考代码。阶段：P0+P1（广度转写），P2 差分扫描未开始。
+
+## P0 盘点（分母）
+
+| 源目录 | JS 文件 | JS 行数 | 其它 |
+|---|---:|---:|---|
+| `src/portrait/` | 78 | 11,673 | creator-character-data.json（资产数据，舍） |
+| `src/head/` | 56 | 6,680 | `tissue/` 6 文件 956 行（见舍/缓） |
+| `src/lips/` | 17 | 2,096 | 3 个 .css（UI，舍） |
+| 合计 | 151 | 20,449 | |
+
+## 取（P1 已转写，19 文件 / 2,644 行源 → 参数与算法）
+
+| 源文件 | 行 | 取什么 | 落点 |
+|---|---:|---|---|
+| portrait/eye-defaults.js | 65 | 四层限值/重置/12 预设/材质常数 | eye_params.rt |
+| portrait/eye-settings.js | 78 | 程序化字段/光学键/双侧覆盖组织 | eye_params.rt |
+| portrait/complexion.js | 189 | 仅 Eyes 组 8 控件（其余皮肤归线 7） | eye_params.rt |
+| portrait/eye-motion.js | 98 | 扫视/微扫视/眨眼/hippus/眼睑跟随全常数 | eye_motion.rt |
+| portrait/iris.js | 291 | stroma 9 通道系数/瞳孔响应/血管/半径公式 | iris_procedural.rt |
+| portrait/sclera.js | 155 | 巩膜噪声八度/着色/壳尺寸 | iris_procedural.rt |
+| portrait/cornea.js | 358 | 仅光学常数与组织（Three.js shader 舍，映射 bob 材质） | iris_procedural.rt |
+| portrait/eye-atlas.js | 207 | 仅 tile 尺寸/烘焙组织（图集资产舍） | iris_procedural.rt |
+| portrait/iris-fibres.js | 128 | 仅 fibre field 尺寸组织 | iris_procedural.rt |
+| portrait/iris-palette.js | 41 | 仅调色板尺寸组织 | iris_procedural.rt |
+| head/ocular.js | 108 | 眼周 16 控件/眼球平移增益（场权重绑定基模） | face_params.rt |
+| head/lip-shape.js | 126 | 唇剖面 13 场 pad 系数/限幅/截面门控（rim 索引舍） | face_params.rt |
+| head/catalog.js | 137 | 比例 37/表情 29/齿模式组织（顶点索引舍） | face_params.rt |
+| head/jaw.js | 91 | 颌结构 6 参（关节索引舍） | face_params.rt |
+| head/teeth.js | 29 | 齿权重 23 槽组织 | face_params.rt |
+| head/dental-color.js | 41 | 牙龈/牙菌斑风险场/美白 | face_params.rt |
+| head/anatomy.js | 257 | 解剖 106 场 id/分组（模板坐标舍） | face_params.rt |
+| head/brow-muscles.js | 135 | 眉肌 6 组组织 | face_params.rt |
+| head/cheek-volume.js | 110 | 颊容积 4 控件 | face_params.rt |
+
+## 缓（P2/深度，未转写，登记不假装）
+
+- 眼几何与贴图烘焙：portrait/eyes.js、lid-surface.js、periocular.js、
+  eye-graph.js、eye-materials.js、creator-eyes.js、paint-eyes.js、
+  eye-accessories.js、lash-*（睫毛归 groom 承载，线 7 协调）。
+- 面部求解：head/{rig,coupling,smile,lip-contact,landmarks,regions,
+  sculpt,relax,smoothing,fairing,identity,face-donor,projection,
+  picking,performance,precision,support,weld,neck,archive,library,
+  catalog 其余,handle-math,part-offsets,eye-migration,lash-guides,
+  brow-muscles 力学,tissue/}——依赖 mpfb 基模与线 4/5 接口，P1 只
+  落参数组织，求解器待接口裁决。
+- 齿列几何：head/{dentition,dental-*,occlusal,occlusion,gingival-
+  contact,oral-placement,tongue-fit}、portrait/dentition.js、
+  oral-aperture.js、vermilion.js、lip-relief.js。
+- 唇拟合：lips/{fit,fit-projection,surface,detect,registration,
+  recipe,map,seam,export,preview,portrait,nano}——照片拟合管线，
+  参数组织已由 lip profile 覆盖，拟合算法 P2 再议。
+
+## 舍（显式登记）
+
+- 全部角色资产、图集/贴图数据、creator-character-data.json、
+  head/tissue/atlas（固定拓扑/模板数据）。
+- 固定拓扑索引：catalog 顶点号、lipRims 顶点环、jaw 关节号、
+  ocular 关节区间、surface follower 顶点号等一律不拿；字段改由
+  基模坐标/权重绑定（线 5）。
+- Three.js 材质节点与 GLSL（cornea/lid/lip/aperture shader）：
+  映射到 bob 材质/sidecar 标量，不直译。
+- anime-*（动漫风）、hair/beard/brows/fiber-*/groom/facial-*
+  （线 7）、makeup/paint-skin/paint-lips/complexion 其余（线 7）、
+  lips/{dialog,panel,trace-editor,library*} 与全部 .css（编辑器 UI，
+  线 8 学组织）。
+
+## P1 产出计数（crates/hb_plugins_eye/）
+
+| 文件 | 行 | 内容 |
+|---|---:|---|
+| src/lib.rt | 51 | 插件描述符/模块声明 |
+| src/scalar.rt | 182 | Real/sat/lerp/smooth/bell/LCG/Invalid |
+| src/eye_params.rt | 279 | 眼球四层+程序化参数清单宏 |
+| src/iris_procedural.rt | 290 | 虹膜 stroma/巩膜血管/瞳孔/球面 UV |
+| src/eye_motion.rt | 331 | FixedUpdate 眼动+辐辏+眼睑跟随 |
+| src/face_params.rt | 573 | 面部/唇/齿参数组织+唇场求值 |
+| src/selftest.rt | 145 | 自测与负向探针 |
+| 合计 | 1,851 | 单文件均 ≤2000，全 Rattle，无 Python，禁反射 |
+
+参数清单计数（清单宏单一数据源，key 全局无重复）：
+
+- 眼球四层 20（Iris 12 / Pupil 2 / Cornea 2 / Sclera 4）+ 非标量
+  颜色/图案/混合 8 项 + 12 预设行 + 材质常数 4。
+- 程序化虹膜 16 标量 + 2 颜色 + 光学键 3。
+- 面部 232：比例 37 / 表情 29 / 眼周 16 / 眉肌 6 / 颊 4 /
+  唇剖面 13 / 颌 6 / 齿 12 / 牙色 3 / 解剖 106。
+- 合计注册参数 268（20+16+232）。
+
+眼动补辐辏（参考所无）：`vergence_channel(ipd_mm, distance_m)` =
+atan((ipd/2)/distance) 换算通道单位，左眼 +、右眼 −，叠加 authored
+convergence；无穷远为 0，坏输入（距离≤0、ipd≤0、NaN）大声失败。
+
+## 残余 / blocked / 待裁决
+
+- 未编译（任务禁令）：Rattle 语法按 slabob `src/*.rt` 形态书写，
+  证明债与编译验证归 P3；宏展开未抽查。
+- 眼动通道单位→弧度换算 `VERGENCE_CHANNEL_PER_RAD = 1.0` 为估值，
+  待线 4 rig 通道标定后钉死。
+- stroma 噪声表由 LCG 重建（256 格），与参考 65536 格表的逐值
+  一致性未验（P2 差分项）；通道系数已逐项转写。
+- 面部/唇齿求解器（缓列表）依赖线 4/5 基模接口，未落码不计数。
+- 与 bob 重叠：材质/贴图烘焙不重抄，只出标量场（线 8 挂载）。

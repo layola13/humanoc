@@ -1,0 +1,547 @@
+// Scene archive: a character save is parameter + structure
+// serialization, never a baked mesh (PLAN sections 6, 8.1).
+//
+// Shape reference: bevy_world_serialization (DynamicWorld /
+// DynamicEntity: resources + entities with components) and bevy_scene
+// (scene spawn/patch), MIT/Apache-2.0, Bevy contributors. The
+// reflection-driven core (Box<dyn PartialReflect> components, type
+// registry extraction) is deliberately not transcribed: components
+// and fields are validated against compile-time descriptor tables
+// (components! in hb_domain, params! here), unknown names fail
+// loudly, and the archive format is a strict deterministic text
+// codec with a trailing checksum. Round-trip must be lossless.
+
+use crate::error::AssetError;
+use crate::handle::AssetPath;
+use crate::loader::asset_type_by_name;
+use crate::metadata::{locked_topology, Checksum, TopologyVersion};
+use crate::params::{
+    lookup_param, ParamDescriptor, ParamKind, ParamValue,
+};
+use crate::scene_parse::{archive_value, escape, sort_entities, sort_morphs, sort_pairs, sort_refs};
+use crate::util;
+
+pub const SCENE_SCHEMA: &str = "human-scene/1";
+pub const PARAMS_SCHEMA: &str = "human-params/1";
+
+/// Entity identity inside one archive (mirrors hb_ecs Entity:
+/// index + generation, pure id, no data). The ECS line owns the live
+/// World; the archive owns this stable saved form, and spawn maps
+/// saved ids to fresh live ids (bevy WorldInstanceSpawner shape).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SceneEntityId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+impl SceneEntityId {
+    pub fn new(index: u32, generation: u32) -> SceneEntityId {
+        SceneEntityId { index, generation }
+    }
+}
+
+/// One component field value in an archive.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct FieldRecord {
+    pub name: String,
+    pub value: ParamValue,
+}
+
+/// One component on one entity: name + archived fields only.
+/// Non-archived (derived / runtime) fields never enter a save.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct ComponentRecord {
+    pub name: String,
+    pub fields: Vec<FieldRecord>,
+}
+
+/// One entity: identity, display name, parent link, components.
+/// The character itself is an entity; parts are child entities
+/// (PLAN section 3.2).
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct SceneEntity {
+    pub id: SceneEntityId,
+    pub name: String,
+    pub parent: Option<SceneEntityId>,
+    pub components: Vec<ComponentRecord>,
+}
+
+/// An asset slot filled by reference (hair preset, wear, ...):
+/// slot name, pinned asset type, path, optional expected checksum.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct AssetRefRecord {
+    pub slot: String,
+    pub type_name: String,
+    pub path: AssetPath,
+    pub checksum: Option<Checksum>,
+}
+
+/// The whole character save.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct SceneArchive {
+    pub schema: String,
+    pub params_schema: String,
+    pub topology: TopologyVersion,
+    pub character_name: String,
+    pub entities: Vec<SceneEntity>,
+    /// High-level semantic parameters (human-params/1 payload).
+    pub params: Vec<(String, ParamValue)>,
+    /// Optional morph weights carried for the reproducible fast path
+    /// (PLAN section 8.1). Weights, not baked vertices.
+    pub morph_weights: Vec<(String, f32)>,
+    pub asset_refs: Vec<AssetRefRecord>,
+}
+
+/// Field descriptor from the components! list (hb_domain owns the
+/// table; hb_asset owns the shape so archives can validate).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FieldDescriptor {
+    pub name: &'static str,
+    pub kind: ParamKind,
+    /// Whether the field is written to saves. Derived/runtime fields
+    /// (Dirty, SolveState, ...) are not archived; an archive carrying
+    /// one is malformed, not ignored.
+    pub archived: bool,
+}
+
+/// Component descriptor from the components! list.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ComponentDescriptor {
+    pub name: &'static str,
+    pub fields: &'static [FieldDescriptor],
+}
+
+/// Component names that would mean baked geometry in a save.
+/// Refused even if a descriptor table lists them.
+pub(crate) fn is_baked_component(name: &str) -> bool {
+    match name {
+        "BakedMesh" | "MeshData" | "VertexBuffer" | "IndexBuffer"
+        | "BakedVertices" | "BakedTriangles" => true,
+        _ => false,
+    }
+}
+
+impl SceneArchive {
+    pub fn new(character_name: &str) -> SceneArchive {
+        SceneArchive {
+            schema: util::text(SCENE_SCHEMA),
+            params_schema: util::text(PARAMS_SCHEMA),
+            topology: locked_topology(),
+            character_name: util::text(character_name),
+            entities: Vec::new(),
+            params: Vec::new(),
+            morph_weights: Vec::new(),
+            asset_refs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn entity_at(&self, id: SceneEntityId) -> Option<usize> {
+        let mut i = 0;
+        while i < self.entities.len() {
+            match self.entities.get(i) {
+                Some(e) => {
+                    if e.id == id {
+                        return Some(i);
+                    }
+                }
+                None => {}
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Full validation against the parameter registry and the
+    /// component descriptor table. Everything unknown, duplicated,
+    /// cyclic, out of range, or baked is loud.
+    pub fn validate(
+        &self,
+        param_table: &[ParamDescriptor],
+        component_table: &[ComponentDescriptor],
+    ) -> Result<(), AssetError> {
+        if self.schema.as_str() != SCENE_SCHEMA {
+            let mut s = util::text("scene schema ");
+            s.push_str(self.schema.as_str());
+            s.push_str(" != ");
+            s.push_str(SCENE_SCHEMA);
+            return Err(AssetError::VersionMismatch(s));
+        }
+        if self.params_schema.as_str() != PARAMS_SCHEMA {
+            let mut s = util::text("params schema ");
+            s.push_str(self.params_schema.as_str());
+            s.push_str(" != ");
+            s.push_str(PARAMS_SCHEMA);
+            return Err(AssetError::VersionMismatch(s));
+        }
+        self.topology.require(&locked_topology())?;
+
+        // Entities: unique ids, parents exist, no parent cycles.
+        let mut i = 0;
+        while i < self.entities.len() {
+            let entity = match self.entities.get(i) {
+                Some(e) => e,
+                None => break,
+            };
+            let mut j = i + 1;
+            while j < self.entities.len() {
+                match self.entities.get(j) {
+                    Some(other) => {
+                        if other.id == entity.id {
+                            let mut s = util::text("duplicate entity id ");
+                            util::push_u64(&mut s, entity.id.index as u64);
+                            s.push(':');
+                            util::push_u64(&mut s, entity.id.generation as u64);
+                            return Err(AssetError::DuplicateId(s));
+                        }
+                    }
+                    None => {}
+                }
+                j = j + 1;
+            }
+            match entity.parent {
+                Some(parent) => {
+                    if parent == entity.id {
+                        return Err(AssetError::DependencyCycle(util::text(
+                            "entity is its own parent",
+                        )));
+                    }
+                    if self.entity_at(parent).is_none() {
+                        let mut s = util::text("parent entity ");
+                        util::push_u64(&mut s, parent.index as u64);
+                        s.push(':');
+                        util::push_u64(&mut s, parent.generation as u64);
+                        s.push_str(" does not exist");
+                        return Err(AssetError::MissingAsset(s));
+                    }
+                    // Walk up; a repeat is a cycle.
+                    let mut seen: Vec<SceneEntityId> = Vec::new();
+                    seen.push(entity.id);
+                    let mut cursor = parent;
+                    loop {
+                        for s in seen.iter() {
+                            if *s == cursor {
+                                return Err(AssetError::DependencyCycle(
+                                    util::text("parent cycle in scene"),
+                                ));
+                            }
+                        }
+                        seen.push(cursor);
+                        match self.entity_at(cursor) {
+                            Some(at) => match self.entities.get(at) {
+                                Some(e) => match e.parent {
+                                    Some(next) => cursor = next,
+                                    None => break,
+                                },
+                                None => break,
+                            },
+                            None => break,
+                        }
+                    }
+                }
+                None => {}
+            }
+            // Components: known, not baked, not duplicated; fields
+            // known, archived, kind-checked, not duplicated.
+            let mut c = 0;
+            while c < entity.components.len() {
+                let component = match entity.components.get(c) {
+                    Some(comp) => comp,
+                    None => break,
+                };
+                if is_baked_component(component.name.as_str()) {
+                    let mut s = util::text("component ");
+                    s.push_str(component.name.as_str());
+                    s.push_str(
+                        " carries baked geometry; saves are parameters + structure",
+                    );
+                    return Err(AssetError::BakedDataInScene(s));
+                }
+                let mut d = c + 1;
+                while d < entity.components.len() {
+                    match entity.components.get(d) {
+                        Some(other) => {
+                            if other.name.as_str() == component.name.as_str() {
+                                return Err(crate::error::err_duplicate(
+                                    "component on entity",
+                                    component.name.as_str(),
+                                ));
+                            }
+                        }
+                        None => {}
+                    }
+                    d = d + 1;
+                }
+                let desc = match lookup_component(
+                    component_table,
+                    component.name.as_str(),
+                ) {
+                    Some(desc) => desc,
+                    None => {
+                        return Err(crate::error::err_unknown(
+                            component.name.as_str(),
+                        ));
+                    }
+                };
+                let mut f = 0;
+                while f < component.fields.len() {
+                    let field = match component.fields.get(f) {
+                        Some(field) => field,
+                        None => break,
+                    };
+                    let mut g = f + 1;
+                    while g < component.fields.len() {
+                        match component.fields.get(g) {
+                            Some(other) => {
+                                if other.name.as_str() == field.name.as_str() {
+                                    return Err(crate::error::err_duplicate(
+                                        "component field",
+                                        field.name.as_str(),
+                                    ));
+                                }
+                            }
+                            None => {}
+                        }
+                        g = g + 1;
+                    }
+                    let field_desc =
+                        match lookup_field(desc, field.name.as_str()) {
+                            Some(fd) => fd,
+                            None => {
+                                let mut s = util::text(component.name.as_str());
+                                s.push('.');
+                                s.push_str(field.name.as_str());
+                                return Err(AssetError::UnknownId(s));
+                            }
+                        };
+                    if !field_desc.archived {
+                        let mut s = util::text(component.name.as_str());
+                        s.push('.');
+                        s.push_str(field.name.as_str());
+                        s.push_str(" is not an archived field");
+                        return Err(AssetError::Malformed(s));
+                    }
+                    if field.value.kind() != field_desc.kind {
+                        let mut s = util::text(component.name.as_str());
+                        s.push('.');
+                        s.push_str(field.name.as_str());
+                        s.push_str(": expected ");
+                        s.push_str(field_desc.kind.tag());
+                        s.push_str(", got ");
+                        s.push_str(field.value.kind().tag());
+                        return Err(AssetError::WrongKind(s));
+                    }
+                    f = f + 1;
+                }
+                c = c + 1;
+            }
+            i = i + 1;
+        }
+
+        // Parameters: known, valid, not duplicated.
+        let mut p = 0;
+        while p < self.params.len() {
+            let (id, value) = match self.params.get(p) {
+                Some(pair) => pair,
+                None => break,
+            };
+            match lookup_param(param_table, id.as_str()) {
+                Some(desc) => desc.validate_value(value)?,
+                None => return Err(crate::error::err_unknown(id.as_str())),
+            }
+            let mut q = p + 1;
+            while q < self.params.len() {
+                match self.params.get(q) {
+                    Some((other, _)) => {
+                        if other.as_str() == id.as_str() {
+                            return Err(crate::error::err_duplicate(
+                                "parameter in scene",
+                                id.as_str(),
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+                q = q + 1;
+            }
+            p = p + 1;
+        }
+
+        // Morph weights: finite, named, not duplicated.
+        let mut m = 0;
+        while m < self.morph_weights.len() {
+            let (name, weight) = match self.morph_weights.get(m) {
+                Some(pair) => pair,
+                None => break,
+            };
+            if !util::is_registry_id(name.as_str()) {
+                let mut s = util::text("morph weight name is not a registry id: ");
+                s.push_str(name.as_str());
+                return Err(AssetError::Malformed(s));
+            }
+            if !weight.is_finite() {
+                let mut s = util::text("morph weight ");
+                s.push_str(name.as_str());
+                s.push_str(" is non-finite");
+                return Err(AssetError::OutOfRange(s));
+            }
+            let mut n = m + 1;
+            while n < self.morph_weights.len() {
+                match self.morph_weights.get(n) {
+                    Some((other, _)) => {
+                        if other.as_str() == name.as_str() {
+                            return Err(crate::error::err_duplicate(
+                                "morph weight",
+                                name.as_str(),
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+                n = n + 1;
+            }
+            m = m + 1;
+        }
+
+        // Asset refs: known type, unique slot.
+        let mut a = 0;
+        while a < self.asset_refs.len() {
+            let record = match self.asset_refs.get(a) {
+                Some(r) => r,
+                None => break,
+            };
+            if asset_type_by_name(record.type_name.as_str()).is_none() {
+                return Err(crate::error::err_unknown(record.type_name.as_str()));
+            }
+            if !util::is_registry_id(record.slot.as_str()) {
+                let mut s = util::text("asset slot is not a registry id: ");
+                s.push_str(record.slot.as_str());
+                return Err(AssetError::Malformed(s));
+            }
+            let mut b = a + 1;
+            while b < self.asset_refs.len() {
+                match self.asset_refs.get(b) {
+                    Some(other) => {
+                        if other.slot.as_str() == record.slot.as_str() {
+                            return Err(crate::error::err_duplicate(
+                                "asset slot",
+                                record.slot.as_str(),
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        Ok(())
+    }
+
+    /// Canonical text form. Entities sorted by id, params and morph
+    /// weights sorted by name, asset refs sorted by slot: the same
+    /// archive always serializes byte-identically (determinism rule).
+    /// A trailing checksum line covers every preceding byte.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str(SCENE_SCHEMA);
+        out.push('\n');
+        out.push_str("params-schema ");
+        out.push_str(self.params_schema.as_str());
+        out.push('\n');
+        out.push_str("topology ");
+        out.push_str(self.topology.to_text().as_str());
+        out.push('\n');
+        out.push_str("character ");
+        out.push_str(escape(self.character_name.as_str()).as_str());
+        out.push('\n');
+
+        let mut entities: Vec<SceneEntity> = self.entities.clone();
+        sort_entities(&mut entities);
+        for entity in entities.iter() {
+            out.push_str("entity ");
+            util::push_u64(&mut out, entity.id.index as u64);
+            out.push(' ');
+            util::push_u64(&mut out, entity.id.generation as u64);
+            out.push_str(" parent ");
+            match entity.parent {
+                Some(parent) => {
+                    util::push_u64(&mut out, parent.index as u64);
+                    out.push(':');
+                    util::push_u64(&mut out, parent.generation as u64);
+                }
+                None => out.push_str("none"),
+            }
+            out.push_str(" name ");
+            out.push_str(escape(entity.name.as_str()).as_str());
+            out.push('\n');
+            for component in entity.components.iter() {
+                out.push_str("component ");
+                util::push_u64(&mut out, entity.id.index as u64);
+                out.push(' ');
+                out.push_str(escape(component.name.as_str()).as_str());
+                out.push('\n');
+                for field in component.fields.iter() {
+                    out.push_str("field ");
+                    util::push_u64(&mut out, entity.id.index as u64);
+                    out.push(' ');
+                    out.push_str(escape(component.name.as_str()).as_str());
+                    out.push(' ');
+                    out.push_str(escape(field.name.as_str()).as_str());
+                    out.push(' ');
+                    out.push_str(archive_value(&field.value).as_str());
+                    out.push('\n');
+                }
+            }
+        }
+
+        let mut params: Vec<(String, ParamValue)> = self.params.clone();
+        sort_pairs(&mut params);
+        for (id, value) in params.iter() {
+            out.push_str("param ");
+            out.push_str(escape(id.as_str()).as_str());
+            out.push(' ');
+            out.push_str(archive_value(value).as_str());
+            out.push('\n');
+        }
+
+        let mut morphs: Vec<(String, f32)> = self.morph_weights.clone();
+        sort_morphs(&mut morphs);
+        for (name, weight) in morphs.iter() {
+            out.push_str("morph ");
+            out.push_str(escape(name.as_str()).as_str());
+            out.push_str(" f32:");
+            util::push_hex32(&mut out, weight.to_bits());
+            out.push('\n');
+        }
+
+        let mut refs: Vec<AssetRefRecord> = self.asset_refs.clone();
+        sort_refs(&mut refs);
+        for record in refs.iter() {
+            out.push_str("asset ");
+            out.push_str(escape(record.slot.as_str()).as_str());
+            out.push(' ');
+            out.push_str(escape(record.type_name.as_str()).as_str());
+            out.push(' ');
+            out.push_str(escape(record.path.to_text().as_str()).as_str());
+            out.push_str(" checksum ");
+            match record.checksum {
+                Some(sum) => out.push_str(sum.to_text().as_str()),
+                None => out.push_str("none"),
+            }
+            out.push('\n');
+        }
+
+        out.push_str("end\n");
+        let sum = Checksum::of_bytes(out.as_bytes());
+        out.push_str("checksum ");
+        out.push_str(sum.to_text().as_str());
+        out.push('\n');
+        out
+    }
+
+    /// Strict parser: unknown keywords, duplicate headers, missing
+    /// required lines, bad escapes, checksum mismatch — all loud,
+    /// no partial archive escapes. Semantic validation is separate
+    /// (`validate`), so a parsed archive is then checked against the
+    /// registries before use.
+}

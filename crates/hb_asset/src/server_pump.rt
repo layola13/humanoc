@@ -1,0 +1,771 @@
+// AssetServer pump/query half: loaders run, dependency resolution,
+// load-state queries, doctor. Split from server.rt for the 1000-line
+// file cap (AGENTS.md); same impl, same semantics (bevy_asset).
+
+use crate::error::AssetError;
+use crate::handle::{
+    Asset, AssetId, AssetPath, Handle, UntypedAssetId, UntypedHandle,
+};
+use crate::loader::{ErasedLoadedAsset, LoadContext, LoaderDescriptor};
+use crate::metadata::AssetMetadata;
+use crate::server::{AssetServer, LoadState, ServerInner};
+use crate::util;
+
+impl AssetServer {
+    /// order, until no entry makes progress. Returns how many assets
+    /// finished loading in this pump. A loader failure marks that
+    /// entry Failed and is also returned loudly after the pump, so
+    /// one bad asset does not hide the state of the others.
+    pub fn pump(&self) -> Result<usize, AssetError> {
+        let mut finished = 0usize;
+        let mut first_error: Option<AssetError> = None;
+        loop {
+            let mut progressed = false;
+            // Collect work first; loaders run without the catalog lock
+            // held across user code paths in ctx (ctx has no server
+            // reference, but keep the discipline anyway).
+            let work: Vec<(usize, LoaderDescriptor, Vec<u8>, AssetPath)> = {
+                let inner = self.inner.lock();
+                let mut out: Vec<(usize, LoaderDescriptor, Vec<u8>, AssetPath)> =
+                    Vec::new();
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    match inner.entries.get(i) {
+                        Some(e) => {
+                            let ready = match e.state {
+                                LoadState::Loading => e.supplied.is_some(),
+                                _ => false,
+                            };
+                            if ready {
+                                let desc = match &e.loader_name {
+                                    Some(name) => {
+                                        let mut found: Option<LoaderDescriptor> =
+                                            None;
+                                        for d in inner.loaders.iter() {
+                                            if d.name == name.as_str() {
+                                                found = Some(*d);
+                                            }
+                                        }
+                                        found
+                                    }
+                                    None => None,
+                                };
+                                match (desc, &e.supplied, &e.path) {
+                                    (Some(d), Some(bytes), Some(p)) => {
+                                        out.push((i, d, bytes.clone(), p.clone()));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    i = i + 1;
+                }
+                out
+            };
+            for (at, desc, bytes, path) in work.iter() {
+                let mut ctx = LoadContext::new(path.clone());
+                let result = (desc.load)(bytes.as_slice(), &mut ctx);
+                let mut inner = self.inner.lock();
+                match result {
+                    Ok(erased) => {
+                        match AssetServer::apply_loaded(
+                            &mut inner,
+                            *at,
+                            erased,
+                        ) {
+                            Ok(()) => {
+                                finished = finished + 1;
+                                progressed = true;
+                            }
+                            Err(e) => {
+                                AssetServer::fail_entry(&mut inner, *at, &e);
+                                if first_error.is_none() {
+                                    first_error = Some(e);
+                                }
+                                progressed = true;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        AssetServer::fail_entry(&mut inner, *at, &e);
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                        progressed = true;
+                    }
+                }
+            }
+            // Resolve labeled entries whose container has loaded.
+            {
+                let mut inner = self.inner.lock();
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    let resolve = match inner.entries.get(i) {
+                        Some(e) => {
+                            let waiting = match e.state {
+                                LoadState::Loading => e.supplied.is_none(),
+                                _ => false,
+                            };
+                            match (&e.path, waiting) {
+                                (Some(p), true) => p.label().is_some(),
+                                _ => false,
+                            }
+                        }
+                        None => false,
+                    };
+                    if resolve {
+                        match AssetServer::resolve_labeled(&mut inner, i) {
+                            Ok(true) => {
+                                finished = finished + 1;
+                                progressed = true;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                AssetServer::fail_entry(&mut inner, i, &e);
+                                if first_error.is_none() {
+                                    first_error = Some(e);
+                                }
+                                progressed = true;
+                            }
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        self.report_loaded_with_dependencies();
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(finished),
+        }
+    }
+
+    fn apply_loaded(
+        inner: &mut ServerInner,
+        at: usize,
+        erased: ErasedLoadedAsset,
+    ) -> Result<(), AssetError> {
+        // Type tag must match the catalog entry.
+        let entry_type = match inner.entries.get(at) {
+            Some(e) => e.id.type_id(),
+            None => return Err(AssetError::MissingAsset(util::text("catalog"))),
+        };
+        if erased.type_id != entry_type {
+            let mut s = util::text("loader produced ");
+            s.push_str(erased.type_name.as_str());
+            s.push_str(" for a catalog entry of another type");
+            return Err(AssetError::TypeMismatch(s));
+        }
+        // Declared dependencies become catalog entries (Loading) when
+        // absent; their type is chosen by unambiguous extension, or
+        // by metadata dependency declarations when present.
+        let mut dep_ids: Vec<UntypedAssetId> = Vec::new();
+        for dep_path in erased.dependencies.iter() {
+            let dep_id = AssetServer::ensure_dependency(inner, dep_path)?;
+            dep_ids.push(dep_id);
+        }
+        // Metadata-declared dependencies are honored too, with their
+        // pinned types checked.
+        let meta_deps: Vec<(AssetPath, String)> = match inner.entries.get(at) {
+            Some(e) => match &e.metadata {
+                Some(meta) => {
+                    let mut out: Vec<(AssetPath, String)> = Vec::new();
+                    for d in meta.dependencies.iter() {
+                        out.push((d.path.clone(), d.type_name.clone()));
+                    }
+                    out
+                }
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        for (dep_path, type_name) in meta_deps.iter() {
+            let desc = match asset_type_by_name(type_name.as_str()) {
+                Some(d) => d,
+                None => return Err(crate::error::err_unknown(type_name.as_str())),
+            };
+            let dep_id = match AssetServer::find_by_path(inner, dep_path, desc.type_id)
+            {
+                Some(dep_at) => match inner.entries.get_mut(dep_at) {
+                    Some(e) => {
+                        match e.state {
+                            LoadState::NotLoaded => e.state = LoadState::Loading,
+                            _ => {}
+                        }
+                        e.id
+                    }
+                    None => {
+                        return Err(AssetError::MissingAsset(dep_path.to_text()));
+                    }
+                },
+                None => {
+                    let dep_at = AssetServer::new_entry(
+                        inner,
+                        desc.type_id,
+                        desc.type_name,
+                        Some(dep_path.clone()),
+                        LoadState::Loading,
+                    );
+                    match inner.entries.get(dep_at) {
+                        Some(e) => e.id,
+                        None => {
+                            return Err(AssetError::MissingAsset(dep_path.to_text()));
+                        }
+                    }
+                }
+            };
+            let mut seen = false;
+            for existing in dep_ids.iter() {
+                if *existing == dep_id {
+                    seen = true;
+                }
+            }
+            if !seen {
+                dep_ids.push(dep_id);
+            }
+        }
+        let id = match inner.entries.get_mut(at) {
+            Some(e) => {
+                e.payload = Some(erased.bytes);
+                e.supplied = None;
+                e.labeled = erased.labeled;
+                for dep_id in dep_ids.iter() {
+                    let mut seen = false;
+                    for existing in e.dependencies.iter() {
+                        if existing == dep_id {
+                            seen = true;
+                        }
+                    }
+                    if !seen {
+                        e.dependencies.push(*dep_id);
+                    }
+                }
+                e.state = LoadState::Loaded;
+                e.id
+            }
+            None => return Err(AssetError::MissingAsset(util::text("catalog"))),
+        };
+        inner.events.push(UntypedAssetEvent::Added { id });
+        Ok(())
+    }
+
+    fn ensure_dependency(
+        inner: &mut ServerInner,
+        dep_path: &AssetPath,
+    ) -> Result<UntypedAssetId, AssetError> {
+        // Existing entry for this path, any type?
+        let mut i = 0;
+        while i < inner.entries.len() {
+            match inner.entries.get(i) {
+                Some(e) => match &e.path {
+                    Some(p) => {
+                        if p.to_text().as_str() == dep_path.to_text().as_str() {
+                            let id = e.id;
+                            match inner.entries.get_mut(i) {
+                                Some(entry) => match entry.state {
+                                    LoadState::NotLoaded => {
+                                        entry.state = LoadState::Loading
+                                    }
+                                    _ => {}
+                                },
+                                None => {}
+                            }
+                            return Ok(id);
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            i = i + 1;
+        }
+        // Create one: loader by unambiguous extension.
+        let ext = dep_path.extension();
+        let mut chosen: Option<LoaderDescriptor> = None;
+        let mut ambiguous = false;
+        for desc in inner.loaders.iter() {
+            if desc.handles_extension(ext) {
+                match chosen {
+                    None => chosen = Some(*desc),
+                    Some(prev) => {
+                        if prev.asset_type_id != desc.asset_type_id {
+                            ambiguous = true;
+                        }
+                    }
+                }
+            }
+        }
+        if ambiguous {
+            let mut s = util::text("dependency ");
+            s.push_str(dep_path.to_text().as_str());
+            s.push_str(" has an ambiguous extension; declare it in metadata with a pinned type");
+            return Err(AssetError::DuplicateId(s));
+        }
+        match chosen {
+            Some(desc) => {
+                let at = AssetServer::new_entry(
+                    inner,
+                    desc.asset_type_id,
+                    desc.asset_type_name,
+                    Some(dep_path.clone()),
+                    LoadState::Loading,
+                );
+                match inner.entries.get_mut(at) {
+                    Some(e) => {
+                        e.loader_name = Some(util::text(desc.name));
+                        Ok(e.id)
+                    }
+                    None => Err(AssetError::MissingAsset(dep_path.to_text())),
+                }
+            }
+            None => {
+                let mut s = util::text("no loader for dependency ");
+                s.push_str(dep_path.to_text().as_str());
+                Err(AssetError::MissingLoader(s))
+            }
+        }
+    }
+
+    fn resolve_labeled(
+        inner: &mut ServerInner,
+        at: usize,
+    ) -> Result<bool, AssetError> {
+        let (path, type_id) = match inner.entries.get(at) {
+            Some(e) => match &e.path {
+                Some(p) => (p.clone(), e.id.type_id()),
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        };
+        let label = match path.label() {
+            Some(l) => util::text(l),
+            None => return Ok(false),
+        };
+        let container = path.without_label();
+        let mut i = 0;
+        while i < inner.entries.len() {
+            let is_container = match inner.entries.get(i) {
+                Some(e) => match &e.path {
+                    Some(p) => {
+                        p.to_text().as_str() == container.to_text().as_str()
+                    }
+                    None => false,
+                },
+                None => false,
+            };
+            if is_container {
+                let (state, labeled) = match inner.entries.get(i) {
+                    Some(e) => (e.state.clone(), e.labeled.clone()),
+                    None => (LoadState::NotLoaded, Vec::new()),
+                };
+                match state {
+                    LoadState::Loaded => {
+                        for item in labeled.iter() {
+                            if item.label.as_str() == label.as_str() {
+                                if item.type_id != type_id {
+                                    let mut s = util::text("labeled asset ");
+                                    s.push_str(path.to_text().as_str());
+                                    s.push_str(" is ");
+                                    s.push_str(item.type_name.as_str());
+                                    s.push_str(", not the requested type");
+                                    return Err(AssetError::TypeMismatch(s));
+                                }
+                                let bytes = item.bytes.clone();
+                                let id = match inner.entries.get_mut(at) {
+                                    Some(e) => {
+                                        e.payload = Some(bytes);
+                                        e.state = LoadState::Loaded;
+                                        e.id
+                                    }
+                                    None => {
+                                        return Err(AssetError::MissingAsset(
+                                            path.to_text(),
+                                        ));
+                                    }
+                                };
+                                inner
+                                    .events
+                                    .push(UntypedAssetEvent::Added { id });
+                                return Ok(true);
+                            }
+                        }
+                        let mut s = util::text("container ");
+                        s.push_str(container.to_text().as_str());
+                        s.push_str(" has no labeled asset '");
+                        s.push_str(label.as_str());
+                        s.push('\'');
+                        return Err(AssetError::MissingAsset(s));
+                    }
+                    LoadState::Failed(reason) => {
+                        let mut s = util::text("container failed: ");
+                        s.push_str(reason.as_str());
+                        return Err(AssetError::LoaderFailed(s));
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            i = i + 1;
+        }
+        Ok(false)
+    }
+
+    fn fail_entry(inner: &mut ServerInner, at: usize, error: &AssetError) {
+        let reason = error.describe();
+        let id = match inner.entries.get_mut(at) {
+            Some(e) => {
+                e.state = LoadState::Failed(reason.clone());
+                e.supplied = None;
+                Some(e.id)
+            }
+            None => None,
+        };
+        match id {
+            Some(id) => inner
+                .events
+                .push(UntypedAssetEvent::LoadFailed { id, reason }),
+            None => {}
+        }
+    }
+
+    fn report_loaded_with_dependencies(&self) {
+        let mut inner = self.inner.lock();
+        let mut i = 0;
+        while i < inner.entries.len() {
+            let candidate = match inner.entries.get(i) {
+                Some(e) => {
+                    e.state.is_loaded() && !e.loaded_with_deps_reported
+                }
+                None => false,
+            };
+            if candidate {
+                let id = match inner.entries.get(i) {
+                    Some(e) => e.id,
+                    None => break,
+                };
+                let mut visiting: Vec<UntypedAssetId> = Vec::new();
+                match AssetServer::recursive_state(&inner, id, &mut visiting) {
+                    Ok(state) => {
+                        if state.is_loaded() {
+                            match inner.entries.get_mut(i) {
+                                Some(e) => {
+                                    e.loaded_with_deps_reported = true;
+                                }
+                                None => {}
+                            }
+                            inner.events.push(
+                                UntypedAssetEvent::LoadedWithDependencies { id },
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    fn recursive_state(
+        inner: &ServerInner,
+        id: UntypedAssetId,
+        visiting: &mut Vec<UntypedAssetId>,
+    ) -> Result<LoadState, AssetError> {
+        for seen in visiting.iter() {
+            if *seen == id {
+                let type_name = match asset_type_by_id(id.type_id()) {
+                    Some(d) => d.type_name,
+                    None => "unknown-type",
+                };
+                let mut s = util::text("dependency cycle reaches ");
+                s.push_str(id.describe(type_name).as_str());
+                return Err(AssetError::DependencyCycle(s));
+            }
+        }
+        let at = match AssetServer::find_entry(inner, id) {
+            Some(at) => at,
+            None => return Ok(LoadState::NotLoaded),
+        };
+        let (state, deps) = match inner.entries.get(at) {
+            Some(e) => (e.state.clone(), e.dependencies.clone()),
+            None => return Ok(LoadState::NotLoaded),
+        };
+        match state {
+            LoadState::Loaded => {}
+            other => return Ok(other),
+        }
+        visiting.push(id);
+        let mut result = LoadState::Loaded;
+        for dep in deps.iter() {
+            let dep_state = AssetServer::recursive_state(inner, *dep, visiting)?;
+            match dep_state {
+                LoadState::Loaded => {}
+                LoadState::Failed(_) => {
+                    result = dep_state;
+                    break;
+                }
+                LoadState::Loading => {
+                    result = LoadState::Loading;
+                }
+                LoadState::NotLoaded => {
+                    match result {
+                        LoadState::Loaded => result = LoadState::NotLoaded,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        visiting.pop();
+        Ok(result)
+    }
+
+    /// Load state, or None for an id the catalog does not know
+    /// (bevy get_load_state).
+    pub fn get_load_state(&self, id: UntypedAssetId) -> Option<LoadState> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => Some(e.state.clone()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Load state with NotLoaded for unknown ids (bevy load_state).
+    pub fn load_state(&self, id: UntypedAssetId) -> LoadState {
+        match self.get_load_state(id) {
+            Some(s) => s,
+            None => LoadState::NotLoaded,
+        }
+    }
+
+    /// Combined state of direct dependencies (bevy
+    /// get_dependency_load_state shape, Result for unknown id).
+    pub fn dependency_load_state(
+        &self,
+        id: UntypedAssetId,
+    ) -> Result<DependencyLoadState, AssetError> {
+        let inner = self.inner.lock();
+        let at = match AssetServer::find_entry(&inner, id) {
+            Some(at) => at,
+            None => {
+                return Err(AssetError::MissingAsset(util::text(
+                    "unknown asset id",
+                )));
+            }
+        };
+        let deps = match inner.entries.get(at) {
+            Some(e) => e.dependencies.clone(),
+            None => Vec::new(),
+        };
+        let mut result = LoadState::Loaded;
+        for dep in deps.iter() {
+            let state = match AssetServer::find_entry(&inner, *dep) {
+                Some(dep_at) => match inner.entries.get(dep_at) {
+                    Some(e) => e.state.clone(),
+                    None => LoadState::NotLoaded,
+                },
+                None => LoadState::NotLoaded,
+            };
+            match state {
+                LoadState::Loaded => {}
+                LoadState::Failed(_) => return Ok(state),
+                LoadState::Loading => result = LoadState::Loading,
+                LoadState::NotLoaded => {
+                    match result {
+                        LoadState::Loaded => result = LoadState::NotLoaded,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Combined state of the whole dependency tree; cycles are loud.
+    pub fn recursive_dependency_load_state(
+        &self,
+        id: UntypedAssetId,
+    ) -> Result<RecursiveDependencyLoadState, AssetError> {
+        let inner = self.inner.lock();
+        if AssetServer::find_entry(&inner, id).is_none() {
+            return Err(AssetError::MissingAsset(util::text("unknown asset id")));
+        }
+        let mut visiting: Vec<UntypedAssetId> = Vec::new();
+        AssetServer::recursive_state(&inner, id, &mut visiting)
+    }
+
+    /// Path of a catalogued asset, if it has one (bevy get_path).
+    pub fn get_path(&self, id: UntypedAssetId) -> Option<AssetPath> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => e.path.clone(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Existing handle for a path, without starting a load
+    /// (bevy get_handle). Type mismatch is loud.
+    pub fn get_handle<T: Asset>(
+        &self,
+        raw_path: &str,
+    ) -> Result<Option<Handle<T>>, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        let inner = self.inner.lock();
+        match AssetServer::find_by_path(&inner, &path, T::TYPE_ID) {
+            Some(at) => match AssetServer::handle_of(&inner, at) {
+                Some(h) => Ok(Some(h.typed::<T>()?)),
+                None => Ok(None),
+            },
+            None => {
+                // Path exists under another type? That is a mismatch,
+                // not an absence.
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    match inner.entries.get(i) {
+                        Some(e) => match &e.path {
+                            Some(p) => {
+                                if p.to_text().as_str()
+                                    == path.to_text().as_str()
+                                {
+                                    let mut s = util::text(
+                                        path.to_text().as_str(),
+                                    );
+                                    s.push_str(" is catalogued as ");
+                                    s.push_str(e.type_name.as_str());
+                                    s.push_str(", not ");
+                                    s.push_str(T::TYPE_NAME);
+                                    return Err(AssetError::TypeMismatch(s));
+                                }
+                            }
+                            None => {}
+                        },
+                        None => {}
+                    }
+                    i = i + 1;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Packed payload of a loaded asset (clone; payloads are pack
+    /// data, callers decode into Assets<T>).
+    pub fn payload(&self, id: UntypedAssetId) -> Option<Vec<u8>> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => e.payload.clone(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Decode a loaded asset into its typed value, checked.
+    pub fn decode<T: Asset>(&self, id: UntypedAssetId) -> Result<T, AssetError> {
+        let _checked = AssetId::<T>::from_untyped(id)?;
+        match self.payload(id) {
+            Some(bytes) => T::decode(bytes.as_slice()),
+            None => {
+                let mut s = util::text(T::TYPE_NAME);
+                s.push_str(" asset is not loaded");
+                Err(AssetError::MissingAsset(s))
+            }
+        }
+    }
+
+    /// Metadata of a catalogued asset, if registered.
+    pub fn metadata(&self, id: UntypedAssetId) -> Option<AssetMetadata> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => e.metadata.clone(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Report assets whose strong handles outside the catalog are all
+    /// gone (bevy AssetEvent::Unused). Polling model: bevy learns
+    /// this from handle Drop through a channel; here the app calls
+    /// poll_unused in PreUpdate, which keeps ordering deterministic.
+    pub fn poll_unused(&self) -> Vec<UntypedAssetId> {
+        let mut inner = self.inner.lock();
+        let mut out: Vec<UntypedAssetId> = Vec::new();
+        let mut i = 0;
+        while i < inner.entries.len() {
+            let unused = match inner.entries.get(i) {
+                Some(e) => {
+                    !e.unused_reported
+                        && match &e.strong {
+                            // The catalog holds one Arc; 1 means nobody
+                            // outside holds a strong handle.
+                            Some(s) => Arc::strong_count(s) <= 1,
+                            None => false,
+                        }
+                }
+                None => false,
+            };
+            if unused {
+                let id = match inner.entries.get_mut(i) {
+                    Some(e) => {
+                        e.unused_reported = true;
+                        e.id
+                    }
+                    None => break,
+                };
+                inner.events.push(UntypedAssetEvent::Unused { id });
+                out.push(id);
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Hot reload is deferred (COPYPLAN line 3): refuse loudly.
+    pub fn reload(&self, _raw_path: &str) -> Result<(), AssetError> {
+        Err(AssetError::Blocked(util::text(
+            "hot reload / file watching is deferred in line 3",
+        )))
+    }
+
+    /// Drain catalog events in emission order.
+    pub fn drain_events(&self) -> Vec<UntypedAssetEvent> {
+        let mut inner = self.inner.lock();
+        std::mem::replace(&mut inner.events, Vec::new())
+    }
+
+    /// Doctor lines: one per catalog entry, deterministic order.
+    pub fn doctor_lines(&self) -> Vec<String> {
+        let inner = self.inner.lock();
+        let mut out: Vec<String> = Vec::new();
+        for e in inner.entries.iter() {
+            let mut line = e.id.describe(e.type_name.as_str());
+            line.push(' ');
+            match &e.path {
+                Some(p) => line.push_str(p.to_text().as_str()),
+                None => line.push_str("(in-memory)"),
+            }
+            line.push_str(" state=");
+            line.push_str(e.state.tag());
+            match &e.metadata {
+                Some(meta) => {
+                    line.push(' ');
+                    line.push_str(meta.describe().as_str());
+                }
+                None => line.push_str(" metadata=none"),
+            }
+            out.push(line);
+        }
+        out
+    }
+}

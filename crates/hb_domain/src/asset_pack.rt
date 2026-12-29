@@ -1,0 +1,430 @@
+// Line 5: the packed asset format — manifest, sections, checksums.
+//
+// The CC0 source tree is 1,538 files / 72,980,252 bytes; it does
+// not enter this repository and does not enter the bob binary
+// (PLAN.md section 6). `hb_tools/pack_assets` converts it offline
+// into ONE external pack file; this module is the format contract
+// both sides share:
+//
+//   [header 32B][section payloads ...][manifest][manifest_len u64]
+//   [manifest sha256 32B][footer magic 8B]
+//
+// Design rules, all enforced loudly on decode:
+//  * magic + format version + topology id are checked before any
+//    section is trusted; a version/topology mismatch is an error
+//    naming both sides, never a best-effort load.
+//  * every section carries byte length, record count and SHA-256;
+//    `verify` rehashes payloads and reports the first mismatch by
+//    section name.
+//  * section names are unique and offsets/lengths must lie inside
+//    the file and not overlap the manifest; duplicates and
+//    overlaps are corruption, not ambiguity to resolve.
+//  * ordering is deterministic (pack tool sorts by section kind,
+//    then name) so two packs from the same source are byte-equal
+//    and their manifest hashes match — the reproducibility check.
+// No reflection: section kinds are a closed enum with explicit
+// wire tags; unknown tags fail decode.
+
+use crate::sha256::{sha256, to_hex};
+use crate::topology::{validate_id, TopologyError, TOPOLOGY_ID};
+
+pub const PACK_MAGIC: &[u8; 8] = b"HBPK0001";
+pub const FOOTER_MAGIC: &[u8; 8] = b"HBPKEND1";
+pub const PACK_FORMAT_VERSION: u32 = 1;
+pub const HEADER_LEN: usize = 32;
+
+/// What a section holds. Wire tags are frozen once shipped;
+/// new kinds append with new tags.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SectionKind {
+    /// Base mesh: positions, quad faces, UVs, group table.
+    BaseMesh,
+    /// All 1,258 morph targets, sparse deltas, name-sorted.
+    MorphTargets,
+    /// Slider index (target.json transcription) + macro table.
+    TargetIndex,
+    /// Vertex groups (144), mirror map, face/vertex tables,
+    /// hm08 config ranges, proxy corrective.
+    MeshMetadata,
+    /// Rig definitions (standard 8 + rigify 2, Blender-only
+    /// constraint fields stripped at pack time, stripping ledgered).
+    Rigs,
+    /// Skin weights per rig (8 files in source).
+    SkinWeights,
+    /// T-poses per skeleton type (5 in source).
+    Poses,
+    /// Expression units: 34 names x 3 race sets = 102 targets.
+    /// Kept as their own section because expression solving
+    /// (line 4/DeepParam) loads them without the body targets.
+    ExpressionUnits,
+    /// 13 per-face-corner UV override layers.
+    UvLayers,
+    /// Texture blobs, stored byte-identical to source
+    /// (10 jpg detail maps + sss.png); decoding is the
+    /// material system's job, integrity is ours.
+    Textures,
+    /// License + provenance text (CC0 statement, source identity).
+    License,
+}
+
+impl SectionKind {
+    pub fn tag(&self) -> u32 {
+        match self {
+            SectionKind::BaseMesh => 1,
+            SectionKind::MorphTargets => 2,
+            SectionKind::TargetIndex => 3,
+            SectionKind::MeshMetadata => 4,
+            SectionKind::Rigs => 5,
+            SectionKind::SkinWeights => 6,
+            SectionKind::Poses => 7,
+            SectionKind::ExpressionUnits => 8,
+            SectionKind::UvLayers => 9,
+            SectionKind::Textures => 10,
+            SectionKind::License => 11,
+        }
+    }
+    pub fn from_tag(tag: u32) -> Option<SectionKind> {
+        match tag {
+            1 => Some(SectionKind::BaseMesh),
+            2 => Some(SectionKind::MorphTargets),
+            3 => Some(SectionKind::TargetIndex),
+            4 => Some(SectionKind::MeshMetadata),
+            5 => Some(SectionKind::Rigs),
+            6 => Some(SectionKind::SkinWeights),
+            7 => Some(SectionKind::Poses),
+            8 => Some(SectionKind::ExpressionUnits),
+            9 => Some(SectionKind::UvLayers),
+            10 => Some(SectionKind::Textures),
+            11 => Some(SectionKind::License),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            SectionKind::BaseMesh => "base-mesh",
+            SectionKind::MorphTargets => "morph-targets",
+            SectionKind::TargetIndex => "target-index",
+            SectionKind::MeshMetadata => "mesh-metadata",
+            SectionKind::Rigs => "rigs",
+            SectionKind::SkinWeights => "skin-weights",
+            SectionKind::Poses => "poses",
+            SectionKind::ExpressionUnits => "expression-units",
+            SectionKind::UvLayers => "uv-layers",
+            SectionKind::Textures => "textures",
+            SectionKind::License => "license",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SectionEntry {
+    pub kind: SectionKind,
+    /// Unique within the pack, e.g. "morph-targets" or
+    /// "textures/mpfb_face.jpg" for per-file blob sections.
+    pub name: String,
+    pub offset: u64,
+    pub len: u64,
+    /// Record count inside the payload (targets, bones, files...),
+    /// checked against the ledger at pack and load time.
+    pub record_count: u64,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone)]
+pub struct PackManifest {
+    pub format_version: u32,
+    pub topology: String,
+    /// Provenance: source tree identity as recorded by the pack
+    /// tool (e.g. "mpfb2/src/mpfb/data @74b8ef2"), license "CC0".
+    pub source: String,
+    pub license: String,
+    pub sections: Vec<SectionEntry>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum PackError {
+    Truncated { what: &'static str },
+    BadMagic,
+    BadFooter,
+    FormatVersion { expected: u32, found: u32 },
+    Topology(TopologyError),
+    UnknownSectionKind { tag: u32 },
+    DuplicateSection { name: String },
+    SectionOutOfBounds { name: String },
+    SectionOverlap { first: String, second: String },
+    ChecksumMismatch { name: String, expected_hex: String, found_hex: String },
+    ManifestChecksumMismatch,
+    MalformedManifest { reason: &'static str },
+    MissingSection { kind: &'static str },
+}
+
+impl PackManifest {
+    pub fn section(&self, name: &str) -> Option<&SectionEntry> {
+        let mut i = 0;
+        while i < self.sections.len() {
+            if self.sections[i].name == name {
+                return Some(&self.sections[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn require_kind(&self, kind: SectionKind) -> Result<&SectionEntry, PackError> {
+        let mut i = 0;
+        while i < self.sections.len() {
+            if self.sections[i].kind == kind {
+                return Ok(&self.sections[i]);
+            }
+            i += 1;
+        }
+        Err(PackError::MissingSection { kind: kind.name() })
+    }
+
+    /// Structural validation that needs no payload access:
+    /// version, topology, unique names, in-bounds, non-overlap.
+    /// `file_len` is the whole pack size; `manifest_offset` bounds
+    /// where payloads may live.
+    pub fn validate_structure(&self, file_len: u64, manifest_offset: u64) -> Result<(), PackError> {
+        if self.format_version != PACK_FORMAT_VERSION {
+            return Err(PackError::FormatVersion {
+                expected: PACK_FORMAT_VERSION,
+                found: self.format_version,
+            });
+        }
+        validate_id(&self.topology).map_err(PackError::Topology)?;
+        let mut i = 0;
+        while i < self.sections.len() {
+            let s = &self.sections[i];
+            if s.offset < HEADER_LEN as u64
+                || s.offset + s.len > manifest_offset
+                || s.offset + s.len > file_len
+            {
+                return Err(PackError::SectionOutOfBounds { name: s.name.clone() });
+            }
+            let mut j = i + 1;
+            while j < self.sections.len() {
+                let o = &self.sections[j];
+                if o.name == s.name {
+                    return Err(PackError::DuplicateSection { name: s.name.clone() });
+                }
+                if s.offset < o.offset + o.len && o.offset < s.offset + s.len {
+                    return Err(PackError::SectionOverlap {
+                        first: s.name.clone(),
+                        second: o.name.clone(),
+                    });
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Rehash every section payload in `pack` and compare.
+    /// Returns the number of sections verified.
+    pub fn verify_payloads(&self, pack: &[u8]) -> Result<u32, PackError> {
+        let mut verified = 0;
+        let mut i = 0;
+        while i < self.sections.len() {
+            let s = &self.sections[i];
+            let start = s.offset as usize;
+            let end = start + s.len as usize;
+            if end > pack.len() {
+                return Err(PackError::SectionOutOfBounds { name: s.name.clone() });
+            }
+            let digest = sha256(&pack[start..end]);
+            if digest != s.sha256 {
+                return Err(PackError::ChecksumMismatch {
+                    name: s.name.clone(),
+                    expected_hex: to_hex(&s.sha256),
+                    found_hex: to_hex(&digest),
+                });
+            }
+            verified += 1;
+            i += 1;
+        }
+        Ok(verified)
+    }
+}
+
+// ---- wire encoding (little-endian, explicit, no reflection) ----
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+pub fn encode_manifest(manifest: &PackManifest) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put_u32(&mut out, manifest.format_version);
+    put_str(&mut out, &manifest.topology);
+    put_str(&mut out, &manifest.source);
+    put_str(&mut out, &manifest.license);
+    put_u32(&mut out, manifest.sections.len() as u32);
+    let mut i = 0;
+    while i < manifest.sections.len() {
+        let s = &manifest.sections[i];
+        put_u32(&mut out, s.kind.tag());
+        put_str(&mut out, &s.name);
+        put_u64(&mut out, s.offset);
+        put_u64(&mut out, s.len);
+        put_u64(&mut out, s.record_count);
+        out.extend_from_slice(&s.sha256);
+        i += 1;
+    }
+    out
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], PackError> {
+        if self.pos + n > self.bytes.len() {
+            return Err(PackError::Truncated { what: "manifest" });
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+    fn u32(&mut self) -> Result<u32, PackError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, PackError> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    fn string(&mut self) -> Result<String, PackError> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Ok(String::from(s)),
+            Err(_) => Err(PackError::MalformedManifest { reason: "string is not utf-8" }),
+        }
+    }
+}
+
+pub fn decode_manifest(bytes: &[u8]) -> Result<PackManifest, PackError> {
+    let mut reader = Reader { bytes, pos: 0 };
+    let format_version = reader.u32()?;
+    let topology = reader.string()?;
+    let source = reader.string()?;
+    let license = reader.string()?;
+    let count = reader.u32()?;
+    let mut sections: Vec<SectionEntry> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let tag = reader.u32()?;
+        let kind = match SectionKind::from_tag(tag) {
+            Some(k) => k,
+            None => return Err(PackError::UnknownSectionKind { tag }),
+        };
+        let name = reader.string()?;
+        let offset = reader.u64()?;
+        let len = reader.u64()?;
+        let record_count = reader.u64()?;
+        let digest_bytes = reader.take(32)?;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(digest_bytes);
+        sections.push(SectionEntry { kind, name, offset, len, record_count, sha256: digest });
+        i += 1;
+    }
+    if reader.pos != bytes.len() {
+        return Err(PackError::MalformedManifest { reason: "trailing bytes after manifest" });
+    }
+    Ok(PackManifest { format_version, topology, source, license, sections })
+}
+
+/// Assemble a whole pack from section payloads. Payload order is
+/// the caller's; the pack tool sorts deterministically before
+/// calling. Returns (pack bytes, manifest) — the manifest is also
+/// embedded, this copy is for the caller's report.
+pub fn assemble_pack(
+    source: &str,
+    payloads: &[(SectionKind, String, u64, Vec<u8>)],
+) -> (Vec<u8>, PackManifest) {
+    let mut pack: Vec<u8> = Vec::new();
+    pack.extend_from_slice(PACK_MAGIC);
+    pack.extend_from_slice(&PACK_FORMAT_VERSION.to_le_bytes());
+    // Reserved header space (zero): future flags land here without
+    // moving payload offsets of format version 1 readers... they
+    // must still reject unknown nonzero flags; none defined yet.
+    pack.resize(HEADER_LEN, 0);
+    let mut sections: Vec<SectionEntry> = Vec::new();
+    let mut i = 0;
+    while i < payloads.len() {
+        let (kind, name, record_count, bytes) = &payloads[i];
+        let offset = pack.len() as u64;
+        pack.extend_from_slice(bytes);
+        sections.push(SectionEntry {
+            kind: *kind,
+            name: name.clone(),
+            offset,
+            len: bytes.len() as u64,
+            record_count: *record_count,
+            sha256: sha256(bytes),
+        });
+        i += 1;
+    }
+    let manifest = PackManifest {
+        format_version: PACK_FORMAT_VERSION,
+        topology: String::from(TOPOLOGY_ID),
+        source: String::from(source),
+        license: String::from("CC0"),
+        sections,
+    };
+    let manifest_bytes = encode_manifest(&manifest);
+    pack.extend_from_slice(&manifest_bytes);
+    pack.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+    pack.extend_from_slice(&sha256(&manifest_bytes));
+    pack.extend_from_slice(FOOTER_MAGIC);
+    (pack, manifest)
+}
+
+/// Open a pack: check header/footer, locate and decode the
+/// manifest, verify its checksum and structure. Payload checksums
+/// are `verify_payloads` (separate so a loader can open fast and
+/// verify lazily per section — but Doctor runs the full verify).
+pub fn open_pack(pack: &[u8]) -> Result<PackManifest, PackError> {
+    if pack.len() < HEADER_LEN + 8 + 32 + 8 {
+        return Err(PackError::Truncated { what: "pack" });
+    }
+    if &pack[..8] != PACK_MAGIC {
+        return Err(PackError::BadMagic);
+    }
+    let version = u32::from_le_bytes([pack[8], pack[9], pack[10], pack[11]]);
+    if version != PACK_FORMAT_VERSION {
+        return Err(PackError::FormatVersion { expected: PACK_FORMAT_VERSION, found: version });
+    }
+    let footer_start = pack.len() - 8;
+    if &pack[footer_start..] != FOOTER_MAGIC {
+        return Err(PackError::BadFooter);
+    }
+    let digest_start = footer_start - 32;
+    let len_start = digest_start - 8;
+    let manifest_len = u64::from_le_bytes([
+        pack[len_start], pack[len_start + 1], pack[len_start + 2], pack[len_start + 3],
+        pack[len_start + 4], pack[len_start + 5], pack[len_start + 6], pack[len_start + 7],
+    ]) as usize;
+    if manifest_len > len_start {
+        return Err(PackError::Truncated { what: "manifest" });
+    }
+    let manifest_start = len_start - manifest_len;
+    let manifest_bytes = &pack[manifest_start..len_start];
+    if sha256(manifest_bytes).as_slice() != &pack[digest_start..footer_start] {
+        return Err(PackError::ManifestChecksumMismatch);
+    }
+    let manifest = decode_manifest(manifest_bytes)?;
+    manifest.validate_structure(pack.len() as u64, manifest_start as u64)?;
+    Ok(manifest)
+}

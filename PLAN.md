@@ -149,17 +149,14 @@ humanoc/                   工程根（layola13/humanoc）
       src/mount_bob.rt     生成 .pipe（仅 BobCorePlugin 调用）
       src/verify.rt        检查回路 / 哈希 / 许可清单校验
       src/export.rt        GLB / OBJ / 棚拍 / CSV / sidecar 包
-    hb_plugins/            领域插件（注册层，只声明不做重活）
-      src/mpfb_data.rt     MpfbDataPlugin
-      src/human_core.rt    HumanCorePlugin
-      src/eye.rt           EyePlugin
-      src/hair.rt          HairPlugin
-      src/clothing.rt      ClothingPlugin
-      src/material.rt      MaterialPlugin
-      src/deep_param.rt    DeepParamPlugin（Muse 注册表消费）
-      src/bob_core.rt      BobCorePlugin（唯一 Bob 接入）
-      src/mcp.rt           McpPlugin（对外单入口）
-      src/editor.rt        EditorPlugin（E6）
+    hb_plugins_<name>/     领域插件扁平 crate（注册层，只声明不做重活）
+      hb_plugins_eye/      EyePlugin
+      hb_plugins_hair/     HairPlugin
+      hb_plugins_clothing/ ClothingPlugin
+      hb_plugins_material/ MaterialPlugin
+      hb_plugins_bob/      BobCorePlugin（唯一 Bob 接入）
+      （mpfb_data / human_core / deep_param / mcp / editor
+        插件按此扁平命名随阶段落地）
     hb_cli/                二进制入口
       src/main.rt          组装 App + 插件组 + Runner 分发（唯一 IO 层）
     hb_tools/              离线工具（Rattle 独立 crate，不进主二进制）
@@ -174,11 +171,11 @@ humanoc/                   工程根（layola13/humanoc）
 
 模块纪律：
 
-- crate 依赖单向：`hb_cli → hb_plugins → hb_systems → hb_domain
+- crate 依赖单向：`hb_cli → hb_plugins_* → hb_systems → hb_domain
   → hb_app → hb_ecs`；`hb_ecs` 不依赖任何领域 crate。
-- 只有 `hb_cli` 与 `hb_plugins/bob_core.rt` 做 IO / 起进程；
+- 只有 `hb_cli` 与 `hb_plugins_bob` 做 IO / 起进程；
   其余模块 confined，为后补证明留路。
-- 新文件语义命名，禁止序列号文件名；单文件不超 2000 行，
+- 新文件语义命名，禁止序列号文件名；单文件不超 1000 行，
   超了按职责拆分。
 - 资产数据以 packed 二进制读入，不在 Rattle 里解析 OBJ/JSON
   大文件；文本解析只允许参数向量、manifest、注册表生成物
@@ -847,7 +844,7 @@ overlay（E7 后评估，默认不走）。
       确定性串行执行器
 - [ ] App 状态机 + run_if
 - [ ] Diagnostics / Doctor 骨架
-- [ ] 删除 `humanbuild.py` 骨架，入口切 Rattle 二进制
+- [x] 删除 `humanbuild.py` 骨架，入口切 Rattle 二进制（2026-12-29，AGENTS.md 明禁 .py）
 
 验收：插件注册冲突逐项报错（负向探针齐全）；System 顺序
 可打印可测试；空 App 跑完整 Schedule 退出码正确。

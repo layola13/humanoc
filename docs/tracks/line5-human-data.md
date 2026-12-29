@@ -1,0 +1,166 @@
+# 线 5：人体数据管线（mpfb2 CC0 数据）台账
+
+> 阶段：P0 盘点完成 + P1 转写骨架落码（未编译、未运行参考代码，
+> 按任务约束）。参考只读 `~/workspace/refs/mpfb2/src/mpfb/data/`
+> （HEAD `74b8ef2`，见 COPYPLAN §0）；GPL 代码一行未读、未抄，
+> macro 概念只从 CC0 数据布局（文件名网格 + `macro.json` 数据表）
+> 推导。大资产不进仓：产物是外置资产包格式 + 打包工具骨架。
+
+## 1. P0 全量盘点（分母定义）
+
+分母 = `src/mpfb/data/` 全部文件：**1,538 文件 / 72,980,252 字节**。
+计数方法：文件系统遍历 + 数据文件内容计数（OBJ 行型、`.target.gz`
+解压后行数、JSON 键结构），未运行任何参考代码。
+
+| 目录 | 文件 | 字节 | 内容形态 |
+|---|---:|---:|---|
+| 3dobjs | 1 | 1,749,303 | `base.obj` 基模 |
+| targets | 1,477 | 38,662,831 | 1,258 `.target.gz` + `target.json` + `macro.json` + 217 `_images` |
+| rigs | 18 | 29,509,468 | standard 15 + rigify 3（rig/weights JSON） |
+| mesh_metadata | 6 | 609,473 | 顶点组/面表/镜像/hm08 配置 |
+| textures | 12 | 1,676,255 | 10 jpg 细节图 + `sss.png` + `notfound.thumb` |
+| uv_layers | 13 | 547,104 | `.json.gz` 逐面角 UV 覆盖层 |
+| node_trees | 3 | 213,001 | Blender 着色节点图 JSON |
+| poses | 5 | 7,247 | 5 种骨架的 t-pose JSON |
+| settings | 2 | 4,862 | Blender 材质默认值 JSON |
+| expressions | 1 | 708 | 只有 README，目录按设计为空 |
+| **合计** | **1,538** | **72,980,252** | |
+
+### 1.1 基模与拓扑 `mpfb-base/1`（锁定）
+
+`base.obj`：**19,158 顶点** / 18,486 面（全部四边形）/ 21,334 vt /
+172 组（`g`）。分区锚点（`hm08_config.json` groups_by_range）：
+body 0–13379、helper-tongue、joint cubes、helper-l/r-eye、
+eyelashes、teeth、helper-genital、helper-tights、helper-skirt、
+helper-hair。顶点组 144 个（`basemesh_vertex_groups.json`，区间表）；
+镜像表 `hm08.mirror` 19,158 行；面→顶点表 18,486 行、顶点→面表
+19,158 行（`.json.gz`）。所有 target/weights/mirror/UV 索引都只对
+这套顶点序有意义——拓扑版本锁定、计数不等即大声失败。
+
+### 1.2 targets：1,258 个稀疏 delta 文件
+
+形态：gzip 文本，行 = `vertex dx dy dz`。全量 **6,079,585 条**
+稀疏条目，其中 **35,326 条恰为零**（打包时丢弃并计数，台账可核）；
+最大顶点索引 19157（覆盖全拓扑）。
+
+| 类别 | 文件 | 稀疏条目 | 说明 |
+|---|---:|---:|---|
+| macrodetails | 348 | 5,183,873 | macro 角点网格（见 §2） |
+| breast | 228 | 139,213 | 12 detail + 216 cup/firmness 组合 |
+| expression/units | 102 | 37,558 | 34 名 × african/asian/caucasian |
+| detail 其余 20 类 | 580 | 718,941 | arms50 asym62 buttocks2 cheek16 chin15 ears44 eyebrows6 eyes68 feet30 forehead8 genitals6 hands22 head27 hip14 legs58 mouth44 neck20 nose42 pelvis4 stomach8 torso34 |
+| **合计** | **1,258** | **6,079,585** | detail 合计 592（=target.json 声明数） |
+
+`target.json`：23 组 / 234 滑杆类别 / 592 detail target，与文件数
+逐项吻合（`measure` 组 0 类别，显式记零）。每类别声明
+positive/negative × left/right/unsided 对偶槽位；个别槽位为空
+（如 chin 15 文件/8 类别），解析到空槽是大声错误、不是静默零。
+`targets/_images` 217 文件是 UI 滑杆图标（216 png + README）。
+
+### 1.3 rigs / poses / uv / textures / metadata
+
+- rigs standard 8 套：default 163 骨、default_no_toes 137、
+  game_engine 53、game_engine_with_breast 55、cmu_mb 31、
+  mixamo 52、mixamo_unity 64、openpose 24；weights 7 文件
+  （default 58,388 条权重条目等，文件内自标 CC0）。
+- rigs rigify 2 套：human 185 骨、human_toes 213 骨 +
+  weights 209 骨/69,658 条。含 Blender 约束/集合字段，打包时
+  剥离并登记剥离项（不假装全保真）。
+- poses 5：cmu_mb/default/game_engine/game_engine_with_breast/
+  mixamo_unity 的 t-pose（骨旋转/平移 + skeleton_type）。
+- uv_layers 13 层：face/eyes×5/eyelids×2/lips×2/neck×2/scalp，
+  逐面角 UV（face_solid 1,970 面/7,880 角等）。
+- textures 11 取：10 jpg（face/lips/ears/eyelids/nails 等细节图）
+  + `sss.png` 1.45MB；`notfound.thumb` 是 UI 占位，舍。
+- mesh_metadata 6 全取（含 `proxy_corrective.json` 105B）。
+- expressions/ 顶层为空（README 明示）；表情单元实际在
+  `targets/expression/units/`（102），已计入 targets。
+
+## 2. macro 概念（只学数据布局）
+
+`macro.json` 数据表声明 8 轴（gender/age/muscle/weight/height/
+proportions/cupsize/firmness）各自的锚点段（lowest/highest +
+low/high 标签），和 5 个组合族。求解 = 参数点所在网格单元的
+多线性插值，权重按族归一：
+
+| 族 | 网格 | 文件 |
+|---|---|---:|
+| racegenderage | 3 race × 2 gender × 4 age | 24 |
+| genderagemuscleweight | universal- 2×4×3×3 | 72 |
+| +proportions | 2×3(age 无 baby)×3×3×2 | 108 |
+| +height | 2×4×3×3×2 | 144 |
+| +cupsize+firmness | female 3×3×3×(3×3−1) | 216 |
+
+数据事实（不糊弄）：height/proportions 中心锚点标签为空 = 恒等
+（无文件）；proportions 无 baby 角、breast 无 baby/male 角且无
+averagecup+averagefirmness 中心文件——这些角点的权重质量记为
+`identity_mass` 明示上报，**不重归一化掩盖**。
+假设 A1（P2 差分扫描须确认）：段端点即锚点位置，权重 =
+clamp((v−lowest)/(highest−lowest))；数据里 ±0.01 填充与此一致，
+但未运行参考代码验证，登记为假设不是事实。
+
+## 3. 取/舍清单（1,538 = 取 1,314 + 舍 224）
+
+取（进外置资产包）：base.obj 1；targets 1,258 + target.json +
+macro.json；mesh_metadata 6；rigs 18；poses 5；textures 11；
+uv_layers 13。合计 **1,314**。
+
+舍（显式登记，分类函数逐项判定，未知文件使盘点校验失败）：
+node_trees 3（Blender 着色图，材质系统重导）、settings 2
+（Blender 材质默认值，线 7 归口）、targets/_images 217
+（UI 图标非运行时数据）、expressions/README 1（空目录说明）、
+textures/notfound.thumb 1（UI 占位）。合计 **224**。
+
+## 4. P1 转写落码（全 Rattle，无 Python，禁反射，单文件 ≤2000 行）
+
+| 文件 | 行数 | 内容 |
+|---|---:|---|
+| `crates/hb_domain/src/topology.rt` | 182 | `mpfb-base/1` 契约：计数/分区/选择组/校验门 |
+| `crates/hb_domain/src/macro_solve.rt` | 494 | 8 轴段表（macro.json 数据转写）+ 5 族多线性求解 + identity_mass 账 |
+| `crates/hb_domain/src/morph_blend.rt` | ~240 | 稀疏 delta、target 集（名排序二分查找）、混合/累积、权重策略 |
+| `crates/hb_domain/src/target_index.rt` | 217 | 234 滑杆对偶解析（侧别/空槽大声失败）+ 期望计数台账 |
+| `crates/hb_domain/src/asset_pack.rt` | ~430 | 资产包格式：header/section/manifest/校验和/结构校验 |
+| `crates/hb_domain/src/sha256.rt` | ~170 | 纯 Rattle SHA-256（流式），标准向量钉死 |
+| `crates/hb_domain/src/selftest.rt` | 238 | 自测 + 负向探针（未知/越界/篡改/空槽/外推） |
+| `crates/hb_domain/src/lib.rt` | ~20 | crate 入口（线 5 模块声明） |
+| `crates/hb_tools/src/pack_assets.rt` | 440 | 取/舍分类、盘点校验、.target/base.obj 文本解析、确定性组装 |
+| `crates/hb_tools/src/index_export.rt` | ~70 | 滑杆索引导出（DeepParam 握手：拓扑+manifest 哈希） |
+| `crates/hb_tools/src/selftest.rt` | 147 | 工具侧自测 + 负向探针 |
+| `crates/hb_tools/src/lib.rt` | ~15 | crate 入口 |
+
+资产包设计：单文件 `[header 32B][sections][manifest]
+[manifest_len][manifest sha256][footer]`；section 闭枚举
+（BaseMesh/MorphTargets/TargetIndex/MeshMetadata/Rigs/
+SkinWeights/Poses/ExpressionUnits/UvLayers/Textures/License），
+每 section 带 offset/len/record_count/SHA-256；解码校验
+magic/格式版本/拓扑 id/重名/越界/重叠，`verify_payloads`
+逐 section 重哈希；组装按 (kind,name) 排序保证同源字节可复现。
+索引导出为确定性 TSV 文本（`human-target-index/1`），带拓扑与
+pack manifest 哈希防错配。
+
+## 5. 台账计数（本线口径，不跨线求和）
+
+- P0 盘点：1,538/1,538 文件已分类（取 1,314 / 舍 224 / 未知 0）。
+- P1 落码：12 文件；macro 5 族、detail 592、expression 102 的
+  求解/解析/校验骨架齐。**未编译、未运行**（任务约束），
+  「抄完」≠「一致」≠「能跑」，三者分开报。
+- 自测探针：hb_domain 24 处 check、hb_tools 21 处 check（含负向）（写在 selftest，P3 跑）。
+
+## 6. Blocked / 假设 / 接口冲突上报
+
+- B1：Rattle 标准库是否提供 gzip inflate / JSON / 文件遍历
+  未确立。pack_assets 把 IO 注入为 `SourceReader` trait，
+  转换核心纯函数；二进制壳待主线确认 std 能力后接。
+  JSON 结构（target.json/macro.json/rigs/poses/uv）已盘点，
+  解码器未写（不假装）。
+- B2：section payload 的二进制编码（base mesh / morph deltas /
+  rigs 的 packed 布局）只定 manifest 层，payload 编码待与
+  线 3（hb_asset Loader）/线 8（bob 挂载）对表后冻结。
+- A1：macro 段端点=锚点假设（§2），P2 差分确认。
+- A2：breast 族按 female 权重缩放、male 份额记 identity，
+  是本线语义决定，P2 与参考行为对拍。
+- 接口：`hb_domain/src/lib.rt`、`hb_tools/src/lib.rt` 由本线
+  先建；其他线往 hb_domain 加模块时在 lib.rt 追加声明。
+  hb_tools 以 `use hb_domain::...` 跨 crate 引用，crate 名
+  约定待主线在构建图里确认。
+- rigify 约束字段剥离清单、textures 解码归口（线 7）待对表。

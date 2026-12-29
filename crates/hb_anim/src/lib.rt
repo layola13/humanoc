@@ -1,0 +1,227 @@
+// hb_anim: curve tracks, animation layers, human-curves/1, FixedUpdate
+// dynamics tools for humanoc (line 4). No clock here: hb_app clock.rt
+// is the sole authoritative clock (task C ruling); this crate only
+// consumes the fixed-step values the host passes in (fixed.rt).
+// Source semantics: bevy_curve + bevy_animation (MIT/Apache-2.0,
+// attribution in docs/tracks/line4-math-anim.md), reduced to scalar
+// parameter channels. Bob's clips/rig animation (bob/src/{anim,rig}.rt,
+// anim.txt cycles, glTF clip export) is NOT recopied; bone animation
+// stays bob's, this crate carries morph/expression/viseme/gaze scalars.
+// No reflection, no IO.
+
+pub mod curve;
+pub mod easing;
+pub mod fixed;
+pub mod human_curves;
+pub mod layers;
+
+pub use crate::curve::{key, key_cubic, map_time, CurveError, Interp, Keyframe, Repeat, Track};
+pub use crate::easing::{ease, ease_from_name, Ease};
+pub use crate::fixed::{
+    damp, damp_factor, spring_step, DeterministicRng, StepContext, StepError,
+};
+pub use crate::human_curves::{bake_track, check_schema, HumanCurves, SCHEMA};
+pub use crate::layers::{
+    blend_mode_from_name, blend_mode_name, blend_weighted, evaluate_layers, BlendMode,
+    ChannelValues, Layer, Transition,
+};
+
+fn track_of(channel: &str, pairs: &Vec<(f32, f32)>) -> Track {
+    let mut keys: Vec<Keyframe> = Vec::new();
+    for (t, v) in pairs.iter() {
+        keys.push(key(*t, *v));
+    }
+    Track::new(String::from(channel), Interp::Linear, keys)
+}
+
+/// Self-checks + negative probes. Returns number of checks passed.
+/// Run by the P3 harness; not executed during transcription (no compile).
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut passed = 0usize;
+    let eps = 1e-5;
+
+    // Linear sample midpoint.
+    let mut pairs: Vec<(f32, f32)> = Vec::new();
+    pairs.push((0.0, 0.0));
+    pairs.push((2.0, 1.0));
+    let breath = track_of("breath", &pairs);
+    if (breath.sample(1.0) - 0.5).abs() > eps {
+        return Err("linear midpoint");
+    }
+    passed += 1;
+
+    // Stepped holds, cubic with zero tangents is smoothstep-shaped.
+    let stepped = Track::constant(String::from("viseme.aa"), 0.7);
+    if (stepped.sample(99.0) - 0.7).abs() > eps {
+        return Err("stepped hold");
+    }
+    passed += 1;
+    let mut cubic_keys: Vec<Keyframe> = Vec::new();
+    cubic_keys.push(key_cubic(0.0, 0.0, 0.0, 0.0));
+    cubic_keys.push(key_cubic(1.0, 1.0, 0.0, 0.0));
+    let cubic = Track::new(String::from("mouth.smile.l"), Interp::Cubic, cubic_keys);
+    if (cubic.sample(0.5) - 0.5).abs() > eps {
+        return Err("cubic midpoint");
+    }
+    passed += 1;
+
+    // Repeat mapping: loop wraps, ping-pong mirrors, once clamps.
+    if (map_time(2.5, 2.0, Repeat::Loop) - 0.5).abs() > eps {
+        return Err("loop wrap");
+    }
+    if (map_time(3.0, 2.0, Repeat::PingPong) - 1.0).abs() > eps {
+        return Err("pingpong mirror");
+    }
+    if (map_time(-1.0, 2.0, Repeat::Once) - 0.0).abs() > eps {
+        return Err("once clamp");
+    }
+    passed += 1;
+
+    // Negative probes: duplicate key time, empty channel, bad blend name,
+    // bad schema, weight out of range all fail loudly.
+    let mut dup_pairs: Vec<(f32, f32)> = Vec::new();
+    dup_pairs.push((0.0, 0.0));
+    dup_pairs.push((0.0, 1.0));
+    if track_of("x", &dup_pairs).validate().is_ok() {
+        return Err("duplicate key time accepted");
+    }
+    if blend_mode_from_name("multiply").is_ok() {
+        return Err("unknown blend accepted");
+    }
+    if check_schema("human-curves/2").is_ok() {
+        return Err("bad schema accepted");
+    }
+    passed += 1;
+
+    // Layer stack: idle add + expr override + viseme max (PLAN 5.4 order).
+    let mut idle = Layer::new(String::from("idle"), BlendMode::Add);
+    idle.tracks.push(breath.clone());
+    let mut expr = Layer::new(String::from("expr"), BlendMode::Override);
+    let mut smile_pairs: Vec<(f32, f32)> = Vec::new();
+    smile_pairs.push((0.0, 0.2));
+    expr.tracks.push(track_of("mouth.smile.l", &smile_pairs));
+    let mut viseme = Layer::new(String::from("viseme"), BlendMode::Max);
+    let mut aa_pairs: Vec<(f32, f32)> = Vec::new();
+    aa_pairs.push((0.0, 0.9));
+    viseme.tracks.push(track_of("mouth.smile.l", &aa_pairs));
+    let mut layers: Vec<Layer> = Vec::new();
+    layers.push(idle);
+    layers.push(expr);
+    layers.push(viseme);
+    let values = match evaluate_layers(&layers, 1.0, &ChannelValues::new()) {
+        Ok(v) => v,
+        Err(_) => return Err("evaluate layers"),
+    };
+    // breath: add 0.5; smile: override 0.2 then max(0.2, 0.9) = 0.9.
+    if (values.get("breath").unwrap_or(-1.0) - 0.5).abs() > eps {
+        return Err("idle add");
+    }
+    if (values.get("mouth.smile.l").unwrap_or(-1.0) - 0.9).abs() > eps {
+        return Err("viseme max");
+    }
+    // First-seen order pinned: breath before mouth.smile.l.
+    if values.entries[0].0 != "breath" {
+        return Err("channel order");
+    }
+    passed += 1;
+
+    // Mask: viseme layer masked from mouth.* must not touch smile.
+    let mut masked = Layer::new(String::from("viseme"), BlendMode::Max);
+    masked.masked_prefixes.push(String::from("mouth."));
+    masked.tracks.push(track_of("mouth.smile.l", &aa_pairs));
+    let mut masked_layers: Vec<Layer> = Vec::new();
+    masked_layers.push(masked);
+    let masked_values = match evaluate_layers(&masked_layers, 0.0, &ChannelValues::new()) {
+        Ok(v) => v,
+        Err(_) => return Err("evaluate masked"),
+    };
+    if masked_values.get("mouth.smile.l").is_some() {
+        return Err("mask leaked");
+    }
+    passed += 1;
+
+    // human-curves/1 emission: exact schema string, deterministic bytes.
+    let doc = HumanCurves::new(30, layers.clone());
+    let json_a = match doc.to_json() {
+        Ok(j) => j,
+        Err(_) => return Err("to_json"),
+    };
+    let json_b = match doc.to_json() {
+        Ok(j) => j,
+        Err(_) => return Err("to_json again"),
+    };
+    if json_a != json_b || !json_a.starts_with("{\"schema\":\"human-curves/1\",\"fps\":30") {
+        return Err("json shape");
+    }
+    passed += 1;
+
+    // Bake cubic to linear keys at 30fps over 1s: 31 keys, ends exact.
+    let baked = match bake_track(&cubic, 30) {
+        Ok(b) => b,
+        Err(_) => return Err("bake"),
+    };
+    if baked.keys.len() != 31 || (baked.sample(1.0) - 1.0).abs() > eps {
+        return Err("bake shape");
+    }
+    passed += 1;
+
+    // Easing endpoints for the whole typed set used by transitions.
+    if ease(Ease::SmoothStep, 0.0) != 0.0 || ease(Ease::SmoothStep, 1.0) != 1.0 {
+        return Err("ease endpoints");
+    }
+    if ease_from_name("not_an_ease").is_some() {
+        return Err("unknown ease accepted");
+    }
+    passed += 1;
+
+    // Step context (clock ruling): values arrive from hb_app's batch
+    // already converted; here they are only validated and consumed.
+    // 64 Hz cadence: step 2 at t = 2 * 0.015625 s exactly.
+    let step = match StepContext::new(2, 0.03125, 0.015625) {
+        Ok(s) => s,
+        Err(_) => return Err("step context new"),
+    };
+    if step.step_index != 2 || step.time_f32() != 0.03125 || step.dt_f32() != 0.015625 {
+        return Err("step context values");
+    }
+    passed += 1;
+    // Damping consumes the passed dt: one step moves toward target,
+    // never past it; zero rate is a no-op.
+    let damped = damp(0.0, 1.0, 10.0, step.dt_f32());
+    if damped <= 0.0 || damped >= 1.0 || damp(0.5, 1.0, 0.0, step.dt_f32()) != 0.5 {
+        return Err("damp step");
+    }
+    passed += 1;
+
+    // Negative probes: zero/negative dt and negative time rejected.
+    if StepContext::new(0, 0.0, 0.0).is_ok() {
+        return Err("zero dt accepted");
+    }
+    if StepContext::new(0, -1.0, 0.015625).is_ok() {
+        return Err("negative time accepted");
+    }
+    passed += 1;
+
+    // RNG replay: same seed, same stream; range respected.
+    let mut rng_a = DeterministicRng::new(42);
+    let mut rng_b = DeterministicRng::new(42);
+    let mut i = 0;
+    while i < 16 {
+        let (a, b) = (rng_a.next_f32(), rng_b.next_f32());
+        if a != b || a < 0.0 || a >= 1.0 {
+            return Err("rng replay");
+        }
+        i += 1;
+    }
+    passed += 1;
+
+    // Transition weights sum to 1 mid-fade.
+    let transition = Transition { duration: 0.5, easing: Ease::SmoothStep };
+    let (out_w, in_w) = transition.weights(0.25);
+    if (out_w + in_w - 1.0).abs() > eps {
+        return Err("transition weights");
+    }
+    passed += 1;
+
+    Ok(passed)
+}

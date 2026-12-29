@@ -1,0 +1,187 @@
+// Strand / hem dynamics: verlet chains with distance constraints.
+//
+// Organisation learned from humanoit hair-studio/dynamics.js,
+// locks/motion.js and skirt/fit.js (a hem is a ring of chains pinned
+// at the waist). This is the deterministic FixedUpdate-friendly core:
+// fixed dt in, no wall clock, no randomness. Contact against the body
+// (follower-contact.js, locks/motion-contact.js) is registered as
+// deferred in the track ledger; it needs the body collider from
+// line 4/5 and must not be faked here.
+
+use hb_math::scalar::{rl, vf, Real, V3};
+
+/// Dynamics scalar parameters, one X-macro list (no reflection).
+/// Ranges follow the groom settings scale (percent) where the source
+/// uses it; gravity/wind are physical.
+#[derive(Clone, Copy, Debug)]
+pub struct DynParam {
+    pub id: &'static str,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    pub unit: &'static str,
+}
+
+macro_rules! dyn_params {
+    ($(($id:expr, $default:expr, $min:expr, $max:expr, $unit:expr)),* $(,)?) => {
+        pub const DYN_PARAMS: &[DynParam] = &[
+            $(DynParam { id: $id, default: $default, min: $min, max: $max, unit: $unit }),*
+        ];
+        pub const DYN_PARAM_COUNT: usize = DYN_PARAMS.len();
+    };
+}
+
+dyn_params!(
+    ("gravity", 9.81, 0.0, 30.0, "m/s2"),
+    ("damping", 16.0, 0.0, 100.0, "%"),
+    ("stiffness", 53.0, 0.0, 100.0, "%"),
+    ("friction", 100.0, 0.0, 100.0, "%"),
+    ("wind", 0.0, -100.0, 100.0, "%"),
+    ("hold", 20.0, 0.0, 100.0, "%"),
+    ("iterations", 3.0, 1.0, 16.0, ""),
+);
+
+pub fn dyn_param(id: &str) -> Option<&'static DynParam> {
+    for p in DYN_PARAMS.iter() {
+        if p.id == id {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// One verlet chain: a strand centreline or a skirt hem column.
+/// Point 0 is the root; pinned points never move (guide pin / waist).
+#[derive(Clone, Debug)]
+pub struct Chain {
+    pub points: Vec<V3>,
+    pub prev: Vec<V3>,
+    pub pinned: Vec<bool>,
+    pub rest_lengths: Vec<Real>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynError {
+    TooFewPoints,
+    NonFinitePoint,
+    BadDt,
+    LengthMismatch,
+}
+
+impl Chain {
+    pub fn new(points: Vec<V3>, pinned: Vec<bool>) -> Result<Chain, DynError> {
+        if points.len() < 2 {
+            return Err(DynError::TooFewPoints);
+        }
+        if pinned.len() != points.len() {
+            return Err(DynError::LengthMismatch);
+        }
+        for p in points.iter() {
+            if !p.is_finite() {
+                return Err(DynError::NonFinitePoint);
+            }
+        }
+        let mut rest_lengths: Vec<Real> = Vec::new();
+        for i in 1..points.len() {
+            if let (Some(a), Some(b)) = (points.get(i - 1), points.get(i)) {
+                rest_lengths.push(b.sub(*a).len());
+            }
+        }
+        let prev = points.clone();
+        Ok(Chain { points, prev, pinned, rest_lengths })
+    }
+
+    fn is_pinned(&self, i: usize) -> bool {
+        match self.pinned.get(i) {
+            Some(p) => *p,
+            None => true,
+        }
+    }
+
+    /// One fixed step. Units: metres, seconds. damping/stiffness are
+    /// the percent parameters above; wind is an acceleration vector.
+    pub fn step(
+        &mut self,
+        dt: Real,
+        gravity: Real,
+        damping_pct: Real,
+        stiffness_pct: Real,
+        wind: V3,
+        iterations: usize,
+    ) -> Result<(), DynError> {
+        if !dt.is_finite() || dt.0 <= 0.0 || dt.0 > 0.1 {
+            return Err(DynError::BadDt);
+        }
+        let keep = rl(1.0) - (damping_pct / rl(100.0)).clamp(rl(0.0), rl(1.0));
+        let accel = vf(0.0, -gravity.0, 0.0).add(wind);
+        let dt2 = dt * dt;
+        for i in 0..self.points.len() {
+            if self.is_pinned(i) {
+                continue;
+            }
+            let p = match self.points.get(i) {
+                Some(p) => *p,
+                None => continue,
+            };
+            let q = match self.prev.get(i) {
+                Some(q) => *q,
+                None => p,
+            };
+            let velocity = p.sub(q).mul(keep);
+            let next = p.add(velocity).add(accel.mul(dt2));
+            if let Some(slot) = self.prev.get_mut(i) {
+                *slot = p;
+            }
+            if let Some(slot) = self.points.get_mut(i) {
+                *slot = next;
+            }
+        }
+        // Distance constraints, root to tip, stiffness as relaxation.
+        let relax = (stiffness_pct / rl(100.0)).clamp(rl(0.0), rl(1.0));
+        for _ in 0..iterations {
+            for i in 1..self.points.len() {
+                let rest = match self.rest_lengths.get(i - 1) {
+                    Some(r) => *r,
+                    None => continue,
+                };
+                let a = match self.points.get(i - 1) {
+                    Some(p) => *p,
+                    None => continue,
+                };
+                let b = match self.points.get(i) {
+                    Some(p) => *p,
+                    None => continue,
+                };
+                let delta = b.sub(a);
+                let len = delta.len();
+                if len.0 <= 1e-12 {
+                    continue;
+                }
+                let diff = (len - rest) / len * relax;
+                let a_pinned = self.is_pinned(i - 1);
+                let b_pinned = self.is_pinned(i);
+                if a_pinned && b_pinned {
+                    continue;
+                }
+                if a_pinned {
+                    if let Some(slot) = self.points.get_mut(i) {
+                        *slot = b.sub(delta.mul(diff));
+                    }
+                } else if b_pinned {
+                    if let Some(slot) = self.points.get_mut(i - 1) {
+                        *slot = a.add(delta.mul(diff));
+                    }
+                } else {
+                    let half = delta.mul(diff / rl(2.0));
+                    if let Some(slot) = self.points.get_mut(i - 1) {
+                        *slot = a.add(half);
+                    }
+                    if let Some(slot) = self.points.get_mut(i) {
+                        *slot = b.sub(half);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

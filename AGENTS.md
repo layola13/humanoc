@@ -1,0 +1,64 @@
+# AGENTS.md — humanoc 全局铁律
+
+本文件是本仓所有 agent / 贡献者的全局规则，优先级高于 PLAN.md、
+COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧文档。
+
+## 行数上限
+
+- **所有新增的类文件（源码文件）禁止超过 1000 行。**
+- **所有代码函数禁止超过 1000 行。**
+- 超限按语义拆分模块（语义化文件名，禁止序号命名），保持公开 API
+  不变；拆分不是改语义，计数口径不变。
+
+## 提交与批准
+
+- **所有提交默认批准，不要再次循环询问。** 改完直接 commit + push
+  （push 用 `~/.ssh/humanoc_ed25519`，目标
+  `git@github.com:layola13/humanoc.git` main）。
+- 并发 agent 只改自己线路径；协调者统一核对、提交、push。
+
+## 语言与架构
+
+- 全 Rattle 实现，无 Python / JS；离线数据工具同样 Rattle crate。
+- 脚本协助语言用 **OCaml 4.14.1**，与其他项目同步（构建/对拍/
+  数据处理等辅助脚本写 OCaml，不写 Python/JS/shell 逻辑脚本）。
+- **禁止出现 `.py` 文件**：本仓自有树内不得新增/保留任何 `.py`，
+  入口是 Rattle 编译的 `hb_cli` 二进制。（`bob/` submodule 是
+  上游官方仓、零改动铁律优先，其内文件不归本仓管。）
+- 禁止一切反射：注册信息由 X-macro 清单宏单一数据源展开
+  （`components!` / `systems!` / `params!` / `loaders!` 等）；
+  不照搬 Bevy `#[derive(Component/Reflect)]` 形态。
+- Entity 是空逻辑部件、纯 ID（+generation），不存数据不带行为；
+  人体是带 ID 的 Character Entity，部件为子 Entity 经关系
+  Component 挂接。
+- Rust 风格 crates 分层，架构抄 Bevy（App / Plugin / ECS /
+  System / Schedule / Asset）。插件 crate 扁平命名
+  `crates/hb_plugins_<name>/`（如 `hb_plugins_eye`），
+  不用 `hb_plugins/<name>` 旧路径表述。
+
+## 编译
+
+- Rattle 编译一律 `--unproved`，禁止验证、不查证明。
+- 编译低并发：`-j 2` 或以下。
+- 顺序：先抄完 → 再扫描不同 → 最后编译。
+
+## 许可红线
+
+- bob 以 git submodule 链接官方 `bndrwe/bob` 于 `bob/`，只读
+  零改动，submodule 内不做本地提交；同步 = 更新 submodule 指针
+  后对拍，红则回退旧指针。
+- mpfb2 只抄 CC0 数据（`src/mpfb/data/`），GPL 代码一行不抄。
+- humanoit 学算法与参数组织、Rattle 重实现，不拿其资产
+  （83MB 下载包、Unreal/Meta/SAFE-Hair 等条款数据），不抄固定
+  拓扑索引。
+- bevy 抄架构与语义（MIT/Apache），保留归属声明；不抄渲染器/
+  窗口/输入/物理/UI，不抄 `bevy_reflect`。
+
+## 计数与诚实
+
+- 各线独立计数，不跨线求和；真差异 / 重分类 / blocked / 回退
+  分开报；抄完 ≠ 一致 ≠ 能跑。
+- 不静默降级：未知键 / 越界 / 哈希不一致 / 版本不匹配 /
+  注册冲突一律大声失败。
+- 修复不破坏已一致项；回退先修回退再报新进展。
+- 确定性优先：同输入同输出，串行执行器先行。

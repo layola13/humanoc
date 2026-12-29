@@ -1,0 +1,243 @@
+// Animation layers + blending + transitions.
+// Blend semantics from bevy_animation blendable.rs (BlendInput weight +
+// additive flag, interpolate-then-add order) mapped onto PLAN 5.4 layer
+// modes: override / add / max. Layer order is declaration order and is
+// semantic (idle -> expr -> viseme -> gaze); evaluation never reorders,
+// never iterates a hash map: channel output order is first-seen order,
+// so identical input gives byte-identical output (FixedUpdate determinism).
+// Masking is the scalar-channel analogue of bevy AnimationMask: a layer
+// may exclude channel-name prefixes (e.g. viseme layer masks "mouth.").
+
+use crate::curve::{CurveError, Repeat, Track};
+use crate::easing::{ease, Ease};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BlendMode {
+    /// lerp(current, value, weight). Base starts at 0 for unseen channels;
+    /// a full-weight override therefore replaces, partial mixes.
+    Override,
+    /// current + value * weight (bevy additive BlendInput).
+    Add,
+    /// max(current, value * weight). For non-negative channels (viseme);
+    /// negative values under Max are the caller's modelling error and are
+    /// not clamped away silently here.
+    Max,
+}
+
+pub fn blend_mode_name(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Override => "override",
+        BlendMode::Add => "add",
+        BlendMode::Max => "max",
+    }
+}
+
+/// Unknown blend string fails loudly (human-curves/1 consumer rule).
+pub fn blend_mode_from_name(name: &str) -> Result<BlendMode, CurveError> {
+    match name {
+        "override" => Ok(BlendMode::Override),
+        "add" => Ok(BlendMode::Add),
+        "max" => Ok(BlendMode::Max),
+        _ => Err(CurveError::UnknownBlendMode),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub id: String,
+    pub blend: BlendMode,
+    /// 0..=1, validated. Crossfades animate this (see Transition).
+    pub weight: f32,
+    pub repeat: Repeat,
+    /// Phase offset in seconds, added to evaluation time for this layer.
+    pub phase: f32,
+    /// Channel prefixes this layer must not write. Empty = writes all.
+    pub masked_prefixes: Vec<String>,
+    pub tracks: Vec<Track>,
+}
+
+impl Layer {
+    pub fn new(id: String, blend: BlendMode) -> Layer {
+        Layer {
+            id,
+            blend,
+            weight: 1.0,
+            repeat: Repeat::Once,
+            phase: 0.0,
+            masked_prefixes: Vec::new(),
+            tracks: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CurveError> {
+        if self.id.is_empty() {
+            return Err(CurveError::EmptyChannelName);
+        }
+        if !self.weight.is_finite() || self.weight < 0.0 || self.weight > 1.0 {
+            return Err(CurveError::WeightOutOfRange);
+        }
+        if !self.phase.is_finite() {
+            return Err(CurveError::NonFinite);
+        }
+        // Duplicate channel inside one layer is ambiguous: loud.
+        let mut i = 0usize;
+        while i < self.tracks.len() {
+            self.tracks[i].validate()?;
+            let mut j = i + 1;
+            while j < self.tracks.len() {
+                if self.tracks[i].channel == self.tracks[j].channel {
+                    return Err(CurveError::DuplicateChannel);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn duration(&self) -> f32 {
+        let mut d = 0.0f32;
+        for track in self.tracks.iter() {
+            d = d.max(track.duration());
+        }
+        d
+    }
+
+    fn writes(&self, channel: &str) -> bool {
+        for prefix in self.masked_prefixes.iter() {
+            if channel.starts_with(prefix.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Ordered channel values: first-seen order, linear lookup (channel counts
+/// are hundreds at most; determinism beats hashing here).
+#[derive(Clone, Debug)]
+pub struct ChannelValues {
+    pub entries: Vec<(String, f32)>,
+}
+
+impl ChannelValues {
+    pub fn new() -> ChannelValues {
+        ChannelValues { entries: Vec::new() }
+    }
+
+    pub fn get(&self, channel: &str) -> Option<f32> {
+        for (name, value) in self.entries.iter() {
+            if name == channel {
+                return Some(*value);
+            }
+        }
+        None
+    }
+
+    fn set(&mut self, channel: &str, value: f32) {
+        for entry in self.entries.iter_mut() {
+            if entry.0 == channel {
+                entry.1 = value;
+                return;
+            }
+        }
+        self.entries.push((String::from(channel), value));
+    }
+}
+
+/// Evaluate a layer stack at time t into channel values, starting from
+/// `base` (usually empty/zero; pass registry defaults for channels whose
+/// rest value is not 0). Validates every layer first: a bad stack fails
+/// whole, never half-blends.
+pub fn evaluate_layers(
+    layers: &Vec<Layer>,
+    t: f32,
+    base: &ChannelValues,
+) -> Result<ChannelValues, CurveError> {
+    if !t.is_finite() {
+        return Err(CurveError::NonFinite);
+    }
+    let mut i = 0usize;
+    while i < layers.len() {
+        layers[i].validate()?;
+        let mut j = i + 1;
+        while j < layers.len() {
+            if layers[i].id == layers[j].id {
+                return Err(CurveError::DuplicateLayer);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    let mut out = ChannelValues { entries: base.entries.clone() };
+    for layer in layers.iter() {
+        if layer.weight == 0.0 {
+            continue;
+        }
+        let local_t = t + layer.phase;
+        for track in layer.tracks.iter() {
+            if !layer.writes(track.channel.as_str()) {
+                continue;
+            }
+            let value = track.sample_repeat(local_t, layer.repeat);
+            let current = match out.get(track.channel.as_str()) {
+                Some(v) => v,
+                None => 0.0,
+            };
+            let blended = match layer.blend {
+                BlendMode::Override => current + (value - current) * layer.weight,
+                BlendMode::Add => current + value * layer.weight,
+                BlendMode::Max => current.max(value * layer.weight),
+            };
+            out.set(track.channel.as_str(), blended);
+        }
+    }
+    Ok(out)
+}
+
+/// Weighted-average blend of scalar inputs (bevy Blendable for f32 with
+/// non-additive inputs normalized by total weight). Empty input or zero
+/// total weight returns None loudly instead of bevy's default 0.
+pub fn blend_weighted(inputs: &Vec<(f32, f32)>) -> Option<f32> {
+    let mut total_weight = 0.0f32;
+    let mut sum = 0.0f32;
+    for (weight, value) in inputs.iter() {
+        if !weight.is_finite() || !value.is_finite() || *weight < 0.0 {
+            return None;
+        }
+        total_weight += *weight;
+        sum += *weight * *value;
+    }
+    if total_weight <= 0.0 {
+        None
+    } else {
+        Some(sum / total_weight)
+    }
+}
+
+/// Crossfade between two layer weights over a duration
+/// (bevy_animation transition.rs AnimationTransitions, scalar form).
+/// Deterministic: weight is a pure function of elapsed fixed-step time.
+#[derive(Clone, Copy, Debug)]
+pub struct Transition {
+    pub duration: f32,
+    pub easing: Ease,
+}
+
+impl Transition {
+    /// (outgoing, incoming) weights at elapsed seconds; clamped at ends.
+    /// Duration <= 0 is an instant cut, stated here rather than dividing
+    /// by zero.
+    pub fn weights(&self, elapsed: f32) -> (f32, f32) {
+        if self.duration <= 0.0 {
+            return (0.0, 1.0);
+        }
+        let u = ease(self.easing, elapsed / self.duration);
+        (1.0 - u, u)
+    }
+
+    pub fn is_done(&self, elapsed: f32) -> bool {
+        elapsed >= self.duration
+    }
+}

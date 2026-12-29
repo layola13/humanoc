@@ -1,0 +1,243 @@
+// Component / Resource / Message registration without reflection.
+//
+// Bevy discovers components through `#[derive(Component)]` + TypeId and
+// stores them in type-erased blob columns. That whole mechanism is
+// forbidden here (PLAN iron rule 2): registration information comes only
+// from the清单 macros in macros.rt, expanded at compile time from a
+// single source list. What the kernel keeps at runtime is this registry:
+// plain descriptor rows (id, name, storage class, field descriptors)
+// that Inspector / MCP spec / save migration consume. It is a static
+// table written out by the macro, not runtime type introspection: a
+// component that is not in the清单 does not exist and cannot be found.
+//
+// Transcribed from bevy_ecs `component/mod.rs` + `component/info.rs`
+// (Component, StorageType, ComponentInfo) and `resource.rs` /
+// `message/mod.rs` (Resource, Message marker traits), with the derive /
+// TypeId machinery deliberately dropped.
+
+use crate::error::{EcsError, EcsResult};
+
+/// Where a component's values live, Bevy direction. Version 1 stores all
+/// values in macro-generated columns and presence in the World record;
+/// the class is recorded now so the physical layout can split into
+/// table vs sparse later without changing清单 or ids (COPYPLAN line 1:
+/// archetype performance optimisation is deferred, interface first).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum StorageType {
+    Table,
+    SparseSet,
+}
+
+/// Implemented by清单-macro expansion for every declared component.
+/// Pure data: components carry no behaviour (PLAN 3.3).
+pub trait Component {
+    fn component_id() -> u32;
+    fn component_name() -> &'static str;
+    fn storage_type() -> StorageType;
+}
+
+/// A global singleton (Bevy `Resource`). Values live in macro-generated
+/// resource columns; the World tracks presence and change ticks.
+pub trait Resource {
+    fn resource_id() -> u32;
+    fn resource_name() -> &'static str;
+}
+
+/// A buffered cross-system notification (Bevy `Message`).
+pub trait Message {
+    fn message_id() -> u32;
+    fn message_name() -> &'static str;
+}
+
+/// One field of a component, as written in the清单. The type name is a
+/// literal from the清单, not introspected from the type.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FieldInfo {
+    pub name: &'static str,
+    pub type_name: &'static str,
+    /// Whether the field is written to character saves.
+    pub saved: bool,
+    /// Whether changing it should mark the entity Dirty.
+    pub dirties: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ComponentInfo {
+    pub id: u32,
+    pub name: &'static str,
+    pub storage: StorageType,
+    pub fields: &'static [FieldInfo],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ResourceInfo {
+    pub id: u32,
+    pub name: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MessageInfo {
+    pub id: u32,
+    pub name: &'static str,
+}
+
+/// Component ids below this bound are kernel builtins (Dirty / Parent /
+/// Children presence).清单 ids must be >= FIRST_USER_COMPONENT_ID and,
+/// once published, never reordered or renamed (PLAN 3.3).
+pub const FIRST_USER_COMPONENT_ID: u32 = 16;
+pub const DIRTY_COMPONENT_ID: u32 = 0;
+pub const PARENT_COMPONENT_ID: u32 = 1;
+pub const CHILDREN_COMPONENT_ID: u32 = 2;
+
+/// The three registration namespaces. Duplicate id or duplicate name in
+/// any namespace is a loud error, never a silent overwrite.
+#[derive(Drop)]
+pub struct Registry {
+    components: Vec<ComponentInfo>,
+    resources: Vec<ResourceInfo>,
+    messages: Vec<MessageInfo>,
+}
+
+impl Registry {
+    pub fn new() -> Registry {
+        Registry {
+            components: Vec::new(),
+            resources: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    pub fn component_count(&self) -> usize {
+        self.components.len()
+    }
+
+    pub fn resource_count(&self) -> usize {
+        self.resources.len()
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn components(&self) -> &Vec<ComponentInfo> {
+        &self.components
+    }
+
+    pub fn resources(&self) -> &Vec<ResourceInfo> {
+        &self.resources
+    }
+
+    pub fn messages(&self) -> &Vec<MessageInfo> {
+        &self.messages
+    }
+
+    pub fn component_info(&self, id: u32) -> Option<ComponentInfo> {
+        let mut i = 0usize;
+        while i < self.components.len() {
+            if let Some(info) = self.components.get(i) {
+                if info.id == id {
+                    return Some(*info);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    pub fn has_component(&self, id: u32) -> bool {
+        self.component_info(id).is_some()
+    }
+
+    pub fn has_resource(&self, id: u32) -> bool {
+        let mut i = 0usize;
+        while i < self.resources.len() {
+            if let Some(info) = self.resources.get(i) {
+                if info.id == id {
+                    return true;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        false
+    }
+
+    pub fn has_message(&self, id: u32) -> bool {
+        let mut i = 0usize;
+        while i < self.messages.len() {
+            if let Some(info) = self.messages.get(i) {
+                if info.id == id {
+                    return true;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        false
+    }
+
+    /// Register a清单 component. Reserved-range ids are refused here;
+    /// kernel builtins go through `register_builtin_component`.
+    pub fn register_component(&mut self, info: ComponentInfo) -> EcsResult<()> {
+        if info.id < FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(info.id));
+        }
+        self.register_component_inner(info)
+    }
+
+    pub fn register_builtin_component(&mut self, info: ComponentInfo) -> EcsResult<()> {
+        if info.id >= FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(info.id));
+        }
+        self.register_component_inner(info)
+    }
+
+    fn register_component_inner(&mut self, info: ComponentInfo) -> EcsResult<()> {
+        let mut i = 0usize;
+        while i < self.components.len() {
+            if let Some(old) = self.components.get(i) {
+                if old.id == info.id {
+                    return Err(EcsError::DuplicateComponentId(info.id));
+                }
+                if old.name == info.name {
+                    return Err(EcsError::DuplicateComponentName(info.name));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.components.push(info);
+        Ok(())
+    }
+
+    pub fn register_resource(&mut self, info: ResourceInfo) -> EcsResult<()> {
+        let mut i = 0usize;
+        while i < self.resources.len() {
+            if let Some(old) = self.resources.get(i) {
+                if old.id == info.id {
+                    return Err(EcsError::DuplicateResourceId(info.id));
+                }
+                if old.name == info.name {
+                    return Err(EcsError::DuplicateResourceName(info.name));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.resources.push(info);
+        Ok(())
+    }
+
+    pub fn register_message(&mut self, info: MessageInfo) -> EcsResult<()> {
+        let mut i = 0usize;
+        while i < self.messages.len() {
+            if let Some(old) = self.messages.get(i) {
+                if old.id == info.id {
+                    return Err(EcsError::DuplicateMessageId(info.id));
+                }
+                if old.name == info.name {
+                    return Err(EcsError::DuplicateMessageName(info.name));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.messages.push(info);
+        Ok(())
+    }
+}

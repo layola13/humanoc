@@ -1,0 +1,271 @@
+// Line 2: App state machine, transcribed from bevy_state semantics.
+//
+// Source mapping (bevy_state/src/): state/states.rs (States trait),
+// state/resources.rs (State<S> current, NextState<S> pending),
+// state/transitions.rs (OnEnter/OnExit/OnTransition schedules,
+// StateTransitionEvent, exit-before-enter ordering),
+// condition.rs (in_state / state_changed run conditions),
+// app.rs (init_state, add_systems OnEnter/OnExit registration).
+//
+// Adaptations (PLAN 4.3 + iron rules 2 and 6):
+// - One concrete state type, AppState, instead of Bevy's generic States.
+//   The states are exactly PLAN's pipeline states; there is no derive,
+//   no reflection, no type registry. A second independent state machine
+//   (e.g. editor tool mode) is a later, separately declared machine.
+// - Transitions are an explicit table. Bevy allows any-to-any via
+//   NextState; HumanBuild fails loudly on a transition the table does
+//   not list (e.g. Loading -> Exporting), because skipping solve/bake
+//   stages silently is how stale artifacts get exported.
+// - Enter/exit hooks are fn pointers registered by name; duplicate hook
+//   names are rejected by the shared Registry in app.rt.
+
+use crate::error::AppError;
+
+/// PLAN 4.3 pipeline states, in pipeline order, plus Error and Shutdown.
+/// Order is load-bearing: `index()` is the manifest order and the bit
+/// position in a system's run_if state mask.
+#[derive(Clone, Copy, PartialEq)]
+pub enum AppState {
+    Loading,
+    Ready,
+    Editing,
+    Solving,
+    Baking,
+    Mounting,
+    Verifying,
+    Exporting,
+    Error,
+    Shutdown,
+}
+
+pub const APP_STATE_COUNT: usize = 10;
+
+impl AppState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AppState::Loading => "Loading",
+            AppState::Ready => "Ready",
+            AppState::Editing => "Editing",
+            AppState::Solving => "Solving",
+            AppState::Baking => "Baking",
+            AppState::Mounting => "Mounting",
+            AppState::Verifying => "Verifying",
+            AppState::Exporting => "Exporting",
+            AppState::Error => "Error",
+            AppState::Shutdown => "Shutdown",
+        }
+    }
+
+    pub fn index(&self) -> usize {
+        match self {
+            AppState::Loading => 0,
+            AppState::Ready => 1,
+            AppState::Editing => 2,
+            AppState::Solving => 3,
+            AppState::Baking => 4,
+            AppState::Mounting => 5,
+            AppState::Verifying => 6,
+            AppState::Exporting => 7,
+            AppState::Error => 8,
+            AppState::Shutdown => 9,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<AppState> {
+        match index {
+            0 => Some(AppState::Loading),
+            1 => Some(AppState::Ready),
+            2 => Some(AppState::Editing),
+            3 => Some(AppState::Solving),
+            4 => Some(AppState::Baking),
+            5 => Some(AppState::Mounting),
+            6 => Some(AppState::Verifying),
+            7 => Some(AppState::Exporting),
+            8 => Some(AppState::Error),
+            9 => Some(AppState::Shutdown),
+            _ => None,
+        }
+    }
+
+    /// Bit for run_if masks. A mask of 0 means "runs in every state"
+    /// (the Bevy default of no state condition); see schedule.rt.
+    pub fn mask_bit(&self) -> u32 {
+        1u32 << (self.index() as u32)
+    }
+
+    /// Explicit transition table. Reading guide:
+    /// - Loading finishes into Ready, or fails into Error.
+    /// - Ready/Editing start a solve; Solving -> Baking -> Mounting ->
+    ///   Verifying -> Exporting is the build pipeline, each step may
+    ///   abort back to Editing (user cancel / incremental re-solve) or
+    ///   fail into Error.
+    /// - Exporting returns to Ready (headless) or Editing (editor).
+    /// - Error recovers only to Loading (reload) or Shutdown; it never
+    ///   resumes mid-pipeline, because partial bake state is untrusted.
+    /// - Shutdown is terminal. Same-state "transition" is allowed and
+    ///   is a no-op (Bevy NextState set to current value does nothing).
+    pub fn can_transition_to(&self, to: AppState) -> bool {
+        if *self == to {
+            return true;
+        }
+        match self {
+            AppState::Loading => to == AppState::Ready || to == AppState::Error
+                || to == AppState::Shutdown,
+            AppState::Ready => to == AppState::Editing || to == AppState::Solving
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Editing => to == AppState::Ready || to == AppState::Solving
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Solving => to == AppState::Baking || to == AppState::Editing
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Baking => to == AppState::Mounting || to == AppState::Editing
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Mounting => to == AppState::Verifying || to == AppState::Editing
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Verifying => to == AppState::Exporting || to == AppState::Editing
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Exporting => to == AppState::Ready || to == AppState::Editing
+                || to == AppState::Error || to == AppState::Shutdown,
+            AppState::Error => to == AppState::Loading || to == AppState::Shutdown,
+            AppState::Shutdown => false,
+        }
+    }
+}
+
+/// Record of one applied transition (bevy_state StateTransitionEvent).
+/// Kept in a bounded history for Doctor; `sequence` is monotonic.
+#[derive(Clone, Copy)]
+pub struct StateTransition {
+    pub from: AppState,
+    pub to: AppState,
+    pub sequence: u64,
+}
+
+/// Current + pending state (bevy_state State<S> + NextState<S>).
+/// Requesting a transition only queues it; the host applies it at a
+/// schedule boundary so systems never observe a half-switched state.
+/// At most one pending transition: a second request before application
+/// replaces the first only if it is still valid from the current state,
+/// and the replacement is counted so Doctor can show it happened.
+#[derive(Clone, Copy)]
+pub struct StateMachine {
+    current: AppState,
+    pending: Option<AppState>,
+    /// True only during the update in which a transition was applied
+    /// (bevy_state state_changed condition).
+    changed_this_update: bool,
+    sequence: u64,
+    replaced_requests: u64,
+}
+
+impl StateMachine {
+    pub fn new(initial: AppState) -> StateMachine {
+        StateMachine {
+            current: initial,
+            pending: None,
+            changed_this_update: false,
+            sequence: 0,
+            replaced_requests: 0,
+        }
+    }
+
+    pub fn current(&self) -> AppState {
+        self.current
+    }
+
+    pub fn pending(&self) -> Option<AppState> {
+        self.pending
+    }
+
+    /// in_state condition (bevy_state condition.rs).
+    pub fn in_state(&self, state: AppState) -> bool {
+        self.current == state
+    }
+
+    pub fn state_changed(&self) -> bool {
+        self.changed_this_update
+    }
+
+    pub fn replaced_requests(&self) -> u64 {
+        self.replaced_requests
+    }
+
+    /// Queue a transition (NextState::set). Validity is checked now,
+    /// against the current state, so an illegal request fails at the
+    /// call site with context instead of at an anonymous boundary.
+    pub fn request(&mut self, to: AppState) -> Result<(), AppError> {
+        if !self.current.can_transition_to(to) {
+            return Err(AppError::InvalidStateTransition {
+                from: String::from(self.current.name()),
+                to: String::from(to.name()),
+            });
+        }
+        if self.pending.is_some() {
+            self.replaced_requests = self.replaced_requests.saturating_add(1);
+        }
+        self.pending = Some(to);
+        Ok(())
+    }
+
+    /// Apply the queued transition, if any. Returns the transition
+    /// record so the host can run OnExit(old) then OnEnter(new) hooks
+    /// in Bevy's order. Same-state requests apply as no-ops and return
+    /// None (no hooks, no changed flag), matching Bevy.
+    pub fn apply_pending(&mut self) -> Option<StateTransition> {
+        self.changed_this_update = false;
+        match self.pending {
+            None => None,
+            Some(to) => {
+                self.pending = None;
+                if to == self.current {
+                    return None;
+                }
+                let from = self.current;
+                self.current = to;
+                self.sequence = self.sequence.saturating_add(1);
+                self.changed_this_update = true;
+                Some(StateTransition { from, to, sequence: self.sequence })
+            }
+        }
+    }
+
+    /// Called by the host at the end of an update with no transition,
+    /// so state_changed does not stick across updates.
+    pub fn clear_changed(&mut self) {
+        self.changed_this_update = false;
+    }
+
+    /// Force into Error from anywhere except Shutdown. Used by the host
+    /// when a system or lifecycle step fails: the failure is recorded
+    /// by the caller, the machine just refuses to stay mid-pipeline.
+    /// Returns false if already Shutdown (terminal, cannot even error).
+    pub fn force_error(&mut self) -> bool {
+        if self.current == AppState::Shutdown {
+            return false;
+        }
+        self.pending = None;
+        if self.current != AppState::Error {
+            self.current = AppState::Error;
+            self.sequence = self.sequence.saturating_add(1);
+            self.changed_this_update = true;
+        }
+        true
+    }
+}
+
+/// Which side of a transition a hook runs on (OnEnter / OnExit).
+/// OnTransition (both endpoints named) is represented by registering
+/// the same hook name once per side; see app.rt hook registration.
+#[derive(Clone, Copy, PartialEq)]
+pub enum HookKind {
+    OnEnter,
+    OnExit,
+}
+
+impl HookKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            HookKind::OnEnter => "OnEnter",
+            HookKind::OnExit => "OnExit",
+        }
+    }
+}

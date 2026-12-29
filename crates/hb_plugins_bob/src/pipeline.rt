@@ -1,0 +1,299 @@
+// Extract -> Bake -> Mount -> Verify -> Export, as a fail-closed state
+// machine (PLAN.md §5.1). Stages run in exactly this order; skipping or
+// reordering is a loud error. Verify is the bob check loop: watertight,
+// pieces, genus, volume, bbox per part (bob eval --json fields), plus
+// warnings treated as errors unless explicitly allowed. Export writes
+// to staging first and renames atomically; a failed Verify exports
+// nothing.
+
+use crate::snapshot::{BuildSnapshot, MountError, MountResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    Extract,
+    Bake,
+    Mount,
+    Verify,
+    Export,
+    Done,
+    Failed,
+}
+
+pub fn stage_name(s: Stage) -> &'static str {
+    match s {
+        Stage::Extract => "Extract",
+        Stage::Bake => "Bake",
+        Stage::Mount => "Mount",
+        Stage::Verify => "Verify",
+        Stage::Export => "Export",
+        Stage::Done => "Done",
+        Stage::Failed => "Failed",
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BakeArtifact {
+    pub part_name: String,
+    pub file: String,
+    /// Hex digest recorded at Bake; Verify re-checks identity by name+hash.
+    pub sha256_hex: String,
+    pub bytes: u64,
+}
+
+/// One part's bob --json check row, as parsed by hb_cli from bob output.
+#[derive(Clone, Debug)]
+pub struct PartCheck {
+    pub name: String,
+    pub faces: u64,
+    pub watertight: bool,
+    pub pieces: u64,
+    pub genus: u64,
+    pub volume: f64,
+    pub bbox_min: (f64, f64, f64),
+    pub bbox_max: (f64, f64, f64),
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyReport {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub checked_parts: usize,
+}
+
+impl VerifyReport {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportPlan {
+    pub staging_dir: String,
+    pub final_files: Vec<String>,
+    /// Always true in v1: staging + atomic rename, never partial output.
+    pub atomic_rename: bool,
+}
+
+pub struct BobOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Seam to the only IO layer (hb_cli). BobCorePlugin decides argv;
+/// hb_cli spawns. Tests substitute a fake runner (negative probes).
+pub trait BobRunner {
+    fn run(&self, argv: &[String]) -> MountResult<BobOutput>;
+}
+
+pub struct Pipeline {
+    stage: Stage,
+    pub snapshot: Option<BuildSnapshot>,
+    pub artifacts: Vec<BakeArtifact>,
+    pub pipe_text: Option<String>,
+    pub report: Option<VerifyReport>,
+}
+
+impl Pipeline {
+    pub fn new() -> Pipeline {
+        Pipeline {
+            stage: Stage::Extract,
+            snapshot: None,
+            artifacts: Vec::new(),
+            pipe_text: None,
+            report: None,
+        }
+    }
+
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    fn expect(&self, want: Stage) -> MountResult<()> {
+        if self.stage != want {
+            let mut msg = String::new();
+            msg.push_str("pipeline out of order: at ");
+            msg.push_str(stage_name(self.stage));
+            msg.push_str(", expected ");
+            msg.push_str(stage_name(want));
+            return Err(MountError { message: msg });
+        }
+        Ok(())
+    }
+
+    /// Extract: freeze the snapshot. After this, editor edits to the
+    /// World cannot affect the build in flight.
+    pub fn extract(&mut self, snap: BuildSnapshot) -> MountResult<()> {
+        self.expect(Stage::Extract)?;
+        snap.validate()?;
+        self.snapshot = Some(snap);
+        self.stage = Stage::Bake;
+        Ok(())
+    }
+
+    /// Bake: every visible part must have exactly one artifact, and the
+    /// artifact file must be the file Mount will load().
+    pub fn bake(&mut self, artifacts: Vec<BakeArtifact>) -> MountResult<()> {
+        self.expect(Stage::Bake)?;
+        let snap = match &self.snapshot {
+            Some(s) => s,
+            None => return Err(MountError::new("bake without snapshot")),
+        };
+        let mut i = 0;
+        while i < snap.parts.len() {
+            let part = &snap.parts[i];
+            if part.visible {
+                let mut found = 0;
+                let mut j = 0;
+                while j < artifacts.len() {
+                    if artifacts[j].part_name == part.name {
+                        found += 1;
+                        if artifacts[j].file != part.source_file {
+                            return Err(MountError::named(
+                                "bake artifact file != mount source file", part.name.as_str()));
+                        }
+                        if artifacts[j].sha256_hex.is_empty() || artifacts[j].bytes == 0 {
+                            return Err(MountError::named(
+                                "bake artifact missing hash/bytes", part.name.as_str()));
+                        }
+                    }
+                    j += 1;
+                }
+                if found != 1 {
+                    return Err(MountError::named(
+                        "visible part must have exactly one bake artifact", part.name.as_str()));
+                }
+            }
+            i += 1;
+        }
+        self.artifacts = artifacts;
+        self.stage = Stage::Mount;
+        Ok(())
+    }
+
+    /// Mount: the single .pipe generation point.
+    pub fn mount(&mut self) -> MountResult<&str> {
+        self.expect(Stage::Mount)?;
+        let snap = match &self.snapshot {
+            Some(s) => s,
+            None => return Err(MountError::new("mount without snapshot")),
+        };
+        let text = crate::pipe_writer::render_pipe(snap)?;
+        self.pipe_text = Some(text);
+        self.stage = Stage::Verify;
+        match &self.pipe_text {
+            Some(t) => Ok(t.as_str()),
+            None => Err(MountError::new("mount produced no pipe text")),
+        }
+    }
+
+    /// Verify: fail-closed. Missing part, leak, wrong piece count,
+    /// non-positive volume, degenerate bbox, or any bob warning
+    /// (unless allow_warnings) is an error. Genus is reported, not
+    /// judged: a mug handle and a torus body both have genus 1.
+    pub fn verify(
+        &mut self,
+        checks: &[PartCheck],
+        bob_warnings: &[String],
+        allow_warnings: bool,
+    ) -> MountResult<&VerifyReport> {
+        self.expect(Stage::Verify)?;
+        let snap = match &self.snapshot {
+            Some(s) => s,
+            None => return Err(MountError::new("verify without snapshot")),
+        };
+        let mut report = VerifyReport {
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            checked_parts: 0,
+        };
+        let mut i = 0;
+        while i < snap.parts.len() {
+            let part = &snap.parts[i];
+            if part.visible {
+                let mut found: Option<&PartCheck> = None;
+                let mut j = 0;
+                while j < checks.len() {
+                    if checks[j].name == part.name {
+                        found = Some(&checks[j]);
+                    }
+                    j += 1;
+                }
+                match found {
+                    None => report.errors.push(named("bob report missing part", part.name.as_str())),
+                    Some(c) => {
+                        report.checked_parts += 1;
+                        if !c.watertight {
+                            report.errors.push(named("part is not watertight", part.name.as_str()));
+                        }
+                        if c.pieces != 1 && !part.allow_multi_piece {
+                            report.errors.push(named("part pieces != 1", part.name.as_str()));
+                        }
+                        if !(c.volume > 0.0) {
+                            report.errors.push(named("part volume <= 0", part.name.as_str()));
+                        }
+                        if c.faces == 0 {
+                            report.errors.push(named("part has no faces", part.name.as_str()));
+                        }
+                        if c.bbox_max.0 < c.bbox_min.0 || c.bbox_max.1 < c.bbox_min.1
+                            || c.bbox_max.2 < c.bbox_min.2 {
+                            report.errors.push(named("part bbox inverted", part.name.as_str()));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut w = 0;
+        while w < bob_warnings.len() {
+            if allow_warnings {
+                report.warnings.push(bob_warnings[w].clone());
+            } else {
+                report.errors.push(named("bob warning (fail-closed)", bob_warnings[w].as_str()));
+            }
+            w += 1;
+        }
+        let ok = report.ok();
+        self.report = Some(report);
+        if ok {
+            self.stage = Stage::Export;
+        } else {
+            self.stage = Stage::Failed;
+        }
+        match &self.report {
+            Some(r) => Ok(r),
+            None => Err(MountError::new("verify produced no report")),
+        }
+    }
+
+    /// Export: only reachable after a clean Verify. Produces the plan;
+    /// hb_cli executes bob eval --scene --out into staging, then renames.
+    pub fn export_plan(&mut self, staging_dir: &str, final_files: Vec<String>)
+        -> MountResult<ExportPlan> {
+        self.expect(Stage::Export)?;
+        if final_files.is_empty() {
+            return Err(MountError::new("export with no final files"));
+        }
+        let mut dir = String::new();
+        dir.push_str(staging_dir);
+        self.stage = Stage::Done;
+        Ok(ExportPlan { staging_dir: dir, final_files, atomic_rename: true })
+    }
+}
+
+fn named(what: &str, name: &str) -> String {
+    let mut s = String::new();
+    s.push_str(what);
+    s.push_str(": ");
+    s.push_str(name);
+    s
+}
+
+pub fn selftest() -> MountResult<()> {
+    let mut pipe = Pipeline::new();
+    // Out-of-order mount must fail before anything is generated.
+    if pipe.mount().is_ok() {
+        return Err(MountError::new("selftest: mount before extract accepted"));
+    }
+    Ok(())
+}

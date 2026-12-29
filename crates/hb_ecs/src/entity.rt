@@ -1,0 +1,210 @@
+// Entity: an empty logical part, a pure id plus a generation counter.
+// It stores no data and has no behaviour; what an entity *is* comes only
+// from the components attached to it (PLAN 3.2, Bevy's original meaning).
+//
+// Transcribed from bevy_ecs `entity/mod.rs` (Entity, EntityGeneration,
+// EntityAllocator). Bevy packs index+generation into one word with a
+// NonMaxU32 index; here they are two plain u32 fields, and the first
+// generation handed out is 1 so generation 0 never names a live entity.
+
+use crate::error::{EcsError, EcsResult};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Entity {
+    index: u32,
+    generation: u32,
+}
+
+impl Entity {
+    pub const PLACEHOLDER: Entity = Entity { index: u32::MAX, generation: 0 };
+
+    pub fn new(index: u32, generation: u32) -> Entity {
+        Entity { index, generation }
+    }
+
+    pub fn index(self) -> u32 {
+        self.index
+    }
+
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
+
+    pub fn is_placeholder(self) -> bool {
+        self.index == u32::MAX
+    }
+
+    /// Generation in the high word, index in the low word (Bevy `to_bits`
+    /// direction; the exact packing is ours and is part of the save format
+    /// once published, so it must not change silently).
+    pub fn to_bits(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+
+    pub fn from_bits(bits: u64) -> Entity {
+        Entity {
+            index: (bits & 0xffff_ffff) as u32,
+            generation: (bits >> 32) as u32,
+        }
+    }
+}
+
+/// Deterministic entity allocator: freed indices are reused last-in
+/// first-out from an explicit free list, and freeing bumps the generation
+/// so stale handles fail loudly instead of aliasing a new entity.
+#[derive(Drop)]
+pub struct EntityAllocator {
+    generations: Vec<u32>,
+    alive: Vec<bool>,
+    reserved: Vec<bool>,
+    free: Vec<u32>,
+    alive_count: usize,
+}
+
+impl EntityAllocator {
+    pub fn new() -> EntityAllocator {
+        EntityAllocator {
+            generations: Vec::new(),
+            alive: Vec::new(),
+            reserved: Vec::new(),
+            free: Vec::new(),
+            alive_count: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.alive_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.alive_count == 0
+    }
+
+    /// Number of index slots ever created (alive + free + reserved).
+    pub fn capacity(&self) -> usize {
+        self.generations.len()
+    }
+
+    fn slot(&mut self) -> u32 {
+        match self.free.pop() {
+            Some(index) => index,
+            None => {
+                let index = self.generations.len();
+                // u32::MAX is the placeholder index and must never be
+                // handed out; fail loudly instead of aliasing it.
+                if index >= (u32::MAX as usize) {
+                    panic!("hb_ecs: entity index space exhausted");
+                }
+                self.generations.push(1);
+                self.alive.push(false);
+                self.reserved.push(false);
+                index as u32
+            }
+        }
+    }
+
+    fn generation_at(&self, index: u32) -> u32 {
+        match self.generations.get(index as usize) {
+            Some(g) => *g,
+            None => 0,
+        }
+    }
+
+    /// Allocate a live entity immediately (World::spawn path).
+    pub fn alloc(&mut self) -> Entity {
+        let index = self.slot();
+        if let Some(flag) = self.alive.get_mut(index as usize) {
+            *flag = true;
+        }
+        self.alive_count = self.alive_count.saturating_add(1);
+        Entity::new(index, self.generation_at(index))
+    }
+
+    /// Reserve an entity handle without making it alive yet. This is the
+    /// Commands path: the handle can be handed out during a system run and
+    /// only becomes a real entity when the command queue is applied at the
+    /// sync point (Bevy `Commands::spawn` reservation).
+    pub fn reserve(&mut self) -> Entity {
+        let index = self.slot();
+        if let Some(flag) = self.reserved.get_mut(index as usize) {
+            *flag = true;
+        }
+        Entity::new(index, self.generation_at(index))
+    }
+
+    /// Turn a reserved handle into a live entity.
+    pub fn activate(&mut self, entity: Entity) -> EcsResult<Entity> {
+        let i = entity.index() as usize;
+        let ok = self.reserved.get(i) == Some(&true)
+            && self.alive.get(i) == Some(&false)
+            && self.generation_at(entity.index()) == entity.generation();
+        if !ok {
+            return Err(EcsError::EntityNotReserved {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        if let Some(flag) = self.reserved.get_mut(i) {
+            *flag = false;
+        }
+        if let Some(flag) = self.alive.get_mut(i) {
+            *flag = true;
+        }
+        self.alive_count = self.alive_count.saturating_add(1);
+        Ok(entity)
+    }
+
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        let i = entity.index() as usize;
+        self.alive.get(i) == Some(&true)
+            && self.generation_at(entity.index()) == entity.generation()
+    }
+
+    pub fn is_reserved(&self, entity: Entity) -> bool {
+        let i = entity.index() as usize;
+        self.reserved.get(i) == Some(&true)
+            && self.generation_at(entity.index()) == entity.generation()
+    }
+
+    /// Free a live entity. Its generation is bumped immediately, so every
+    /// outstanding copy of the handle is stale from this moment on.
+    pub fn free(&mut self, entity: Entity) -> EcsResult<()> {
+        if !self.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        let i = entity.index() as usize;
+        if let Some(flag) = self.alive.get_mut(i) {
+            *flag = false;
+        }
+        if let Some(g) = self.generations.get_mut(i) {
+            // Wrapping is deliberate and documented: after 2^32 reuses of
+            // one slot a stale handle could alias again. Bevy has the same
+            // class of bound; see the blocked/ledger notes in
+            // docs/tracks/line1-ecs.md.
+            *g = g.wrapping_add(1);
+            if *g == 0 {
+                *g = 1;
+            }
+        }
+        self.alive_count = self.alive_count.saturating_sub(1);
+        self.free.push(entity.index());
+        Ok(())
+    }
+
+    /// All live entities in index order. Iteration order is part of the
+    /// determinism contract: same history, same order, every run.
+    pub fn alive_entities(&self) -> Vec<Entity> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.alive.len() {
+            if self.alive.get(i) == Some(&true) && i <= (u32::MAX as usize) {
+                out.push(Entity::new(i as u32, self.generation_at(i as u32)));
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+}

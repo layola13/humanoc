@@ -1,0 +1,197 @@
+# 线 1 ECS 内核：取/舍清单 + 台账（P0+P1）
+
+> 源：`~/workspace/refs/bevy/crates/bevy_ecs/src/`（只读盘点，未运行
+> 参考代码）。许可：bevy 为 MIT OR Apache-2.0，归属声明保留在
+> `crates/hb_ecs/src/lib.rt` 与本文件；转写的是架构与语义，代码为
+> Rattle 重实现。目标：`crates/hb_ecs/`（只写此目录与本文件）。
+> 阶段：P0 盘点 + P1 转写。未编译、未运行自测（P3 低并发编译时验证），
+> 「抄完」≠「一致」≠「能跑」，三者分开报（COPYPLAN §4）。
+
+## 1. 源盘点（bevy_ecs/src，153 文件 / 127,372 行）
+
+| 源目录 | 文件 | 行数 | 取/舍 |
+|---|---:|---:|---|
+| （根文件：lib/archetype/batching/entity_disabling/hierarchy/intern/label/lifecycle/name/resource/spawn/template/traversal） | 13 | 8,259 | 取 hierarchy/lifecycle/resource/name 语义；archetype 物理布局后置；intern/label/template 舍（线 2/领域层） |
+| bundle/ | 8 | 3,071 | 后置：Bundle 清单归 hb_domain，内核先给 payload-slot 通道 |
+| change_detection/ | 5 | 4,028 | 取 Tick 公式与 ComponentTicks；Ref/Mut 包装后置 |
+| component/ | 6 | 3,997 | 取 Component/StorageType/注册表语义；derive/TypeId 舍（铁律禁反射），改清单宏 |
+| entity/ | 13 | 14,814 | 取 Entity+Allocator；entity 集合/哈希容器舍（性能件）；clone/remote 后置/舍 |
+| error/ | 5 | 1,680 | 取大声失败方向，缩为内核错误枚举 |
+| event/ | 2 | 1,733 | 后置：无缓冲 Event/trigger，Message+Observer 先行 |
+| message/ | 11 | 2,284 | 取双缓冲 + cursor；parallel writer 舍（串行第一版） |
+| observer/ | 7 | 3,391 | 取 Add/Insert/Remove/Despawn 语义；回调式 observer 系统 blocked（见 §5），改内置反应 + 日志分发 |
+| query/ | 11 | 19,371 | 取 With/Without/Added/Changed/Removed/Spawned 过滤语义；类型化 fetch 后置到列层；par_iter 舍 |
+| reflect/ | 9 | 2,087 | **全舍**（铁律 2 禁反射），不计入分母 |
+| relationship/ | 4 | 4,235 | 取 Parent/Children 内置关系；泛型 relationship 后置 |
+| schedule/ | 17 | 16,545 | **不属线 1**（线 2 hb_app），不计入分母 |
+| storage/ | 7 | 4,081 | 取 SparseSet 原语；table/blob 物理布局后置/舍（类型擦除与禁反射冲突） |
+| system/ | 18 | 20,370 | 大部分属线 2；仅 Commands 语义归线 1（system/commands/） |
+| world/ | 17 | 17,426 | 取 World 结构权威面；EntityRef/Mut/Entry 与 unsafe cell 后置/舍 |
+
+## 2. 目标映射（源 → hb_ecs）
+
+| 源语义 | 目标文件 | 说明 |
+|---|---|---|
+| entity/mod.rs Entity/Allocator | `src/entity.rt` | 纯 ID + generation（首代 = 1，0 永不指活实体）；free-list LIFO 复用；reserve/activate 供 Commands |
+| change_detection/tick.rs | `src/tick.rt` | `is_newer_than` 环绕公式与 MAX_CHANGE_AGE 常量 1:1 抄 |
+| component/ + resource.rs + message/mod.rs trait | `src/component.rt` | Component/Resource/Message trait、StorageType、描述符 Registry；重名/重 ID/保留 ID 大声失败 |
+| storage/sparse_set.rs | `src/storage.rt` | SparseSetU32（swap-fill）；泛型存储结构 blocked（§5） |
+| world/mod.rs + hierarchy.rs | `src/world.rt` | 结构权威：presence+ticks、Resource presence、Parent/Children、Dirty 标记与子树传播、removed 日志、observer 触发 |
+| query/filter.rs | `src/query.rt` | QuerySpec 过滤器链，index 序确定性结果，single 大声失败 |
+| system/commands/ + world/command_queue.rs | `src/commands.rt` | 延迟队列、sync 点 apply、ApplyReport（失败停、尾部保留、despawn 移除清单回报告） |
+| message/ | `src/message.rt` | 双缓冲轮换 + MessageCursor；payload 在清单 staging，队列只带 id/target/slot |
+| observer/ + lifecycle.rs | `src/observer.rt` | 事件/反应/注册表；内置反应即时执行（MarkDirty/SendMessage，深度上限 8）+ 触发日志供宿主分发 |
+| （PLAN 3.3/3.4 清单宏，替代 derive+反射） | `src/macros.rt` | `components!`/`resources!`/`messages!`：struct+impl+闭合值枚举+类型化列+描述符注册一处展开 |
+| （自证清单） | `src/fixture.rt` | 领域无关示例清单（Label/Weight/Selected/NeedsSolve/FixtureClock/FixturePing，id 自 100） |
+| （负向探针与自测） | `src/selftest.rt` | `run_selftests()` 52 项检查，未运行（P3 验证） |
+| error/ | `src/error.rt` | EcsError 枚举 + 稳定机器名 |
+| lib.rs | `src/lib.rt` | 模块图 + 公开面 re-export + 许可归属 |
+
+关键形态决定（与 Bevy 的有意偏离，P2 扫描时按此口径核对）：
+
+1. **值不在 World 里**。Bevy 用类型擦除 blob 列存值，与禁反射冲突；
+   本内核 World 只管结构（存在性/ticks/层级/Dirty），类型化值在
+   清单宏生成的闭合枚举列里，insert/remove 两边同步，Commands apply
+   回报告供列层搬运 staged 值。无 Any、无 downcast、无运行时发现。
+2. **Dirty/Parent/Children 是内核内置 presence 组件**（id 0/1/2，
+   清单 id ≥ 16），值（reason/父链）内核持有，使 Query/Observer 能
+   按普通组件过滤。Dirty 本身是 PLAN 要求、Bevy 无对应物。
+3. **despawn 默认孤儿化子实体**（清其 Parent），子树拆除用显式
+   `despawn_recursive`；Bevy 靠 relationship 级联，语义差异已登记。
+4. **observer 无回调**：内置反应即时执行 + 日志分发（回调字段类型
+   无 bob 先例，blocked 不假写）。
+5. **失败是返回值不是 panic**：Query::single、Commands apply、
+   注册冲突等全部 `EcsError`/`ApplyReport` 大声返回。
+6. tick 节奏、message staging 清理时机归宿主（hb_app 调度层），
+   内核只给计数器与轮换原语，时机可见且确定。
+
+## 3. 台账（分母定义与计数）
+
+**分母定义**：线 1 范围内的语义条目数，逐项枚举如下（不按行数计，
+行数含大量性能/unsafe/泛型样板，与语义覆盖不可比）。reflect/ 与
+schedule/、system/ 非 Commands 部分按 §1 排除在分母外并显式登记，
+不藏进「已转写」。口径变更须声明并重述历史数（COPYPLAN §4）。
+
+| # | 条目 | 状态 |
+|---:|---|---|
+| 1 | Entity 纯 ID + generation | 已转写 |
+| 2 | Allocator 复用 + generation bump | 已转写 |
+| 3 | Entity reserve/activate（Commands 预留） | 已转写 |
+| 4 | Entity bits 往返 | 已转写 |
+| 5 | Entity 集合/哈希容器（entity_set/map/hash…） | 舍（性能件） |
+| 6 | Clone entities | 后置 |
+| 7 | Remote allocator | 舍 |
+| 8 | Component trait + StorageType | 已转写 |
+| 9 | 组件注册表 + 描述符（替代反射） | 已转写 |
+| 10 | `components!` 清单宏 | 已转写 |
+| 11 | Required components | 后置 |
+| 12 | Component clone | 后置 |
+| 13 | Mutability（Immutable/Mutable） | 后置 |
+| 14 | SparseSet 存储原语 | 已转写 |
+| 15 | Archetype/table 物理布局 | 后置（接口先行，存储先简单） |
+| 16 | Blob 列 / non-send 存储 | 舍（类型擦除） |
+| 17 | World spawn/despawn | 已转写 |
+| 18 | Insert/remove presence + ticks | 已转写 |
+| 19 | Resource presence + ticks | 已转写 |
+| 20 | Hierarchy Parent/Children | 已转写 |
+| 21 | Despawn recursive | 已转写 |
+| 22 | Clear trackers / check change ticks | 已转写 |
+| 23 | EntityRef/Mut/Entry 访问面 | 后置 |
+| 24 | 类型化 spawn_batch / bundle spawn | 后置（空 spawn_batch 已有） |
+| 25 | Query With/Without | 已转写 |
+| 26 | Query Added/Changed | 已转写 |
+| 27 | Query Removed | 已转写 |
+| 28 | Query Spawned | 已转写 |
+| 29 | Query Or/Allow 过滤 | 后置 |
+| 30 | 类型化 Query fetch 元组 | 后置（列层 typed get 先行） |
+| 31 | Parallel query iter | 舍（确定性串行） |
+| 32 | Tick 环绕比较公式 | 已转写 |
+| 33 | ComponentTicks | 已转写 |
+| 34 | Ref/Mut 变更包装 | 后置 |
+| 35 | Commands 队列 + apply 报告 | 已转写 |
+| 36 | Commands spawn 预留句柄 | 已转写 |
+| 37 | EntityCommands builder | 已转写 |
+| 38 | 类型化 bundle commands | 后置（payload slot 通道先行） |
+| 39 | Message 双缓冲 | 已转写 |
+| 40 | Message cursor | 已转写 |
+| 41 | Message writer（World/Commands） | 已转写 |
+| 42 | Parallel message writer | 舍 |
+| 43 | Observer Add/Insert/Remove/Despawn | 已转写 |
+| 44 | Message observer | 已转写 |
+| 45 | Observer 内置反应 + 分发日志 | 已转写 |
+| 46 | Observer 回调式系统 | **blocked**（语法未证，§5） |
+| 47 | Event/trigger 无缓冲事件 | 后置 |
+| 48 | Component hooks（on_add 等） | 后置（observer 先覆盖） |
+| 49 | Entity disabling | 后置 |
+| 50 | Bundle 清单 | 后置（hb_domain） |
+| 51 | 泛型 relationship | 后置 |
+| 52 | Name 组件 | 后置（领域清单） |
+| 53 | 大声失败错误类型 | 已转写 |
+| 54 | Dirty 标记 + 子树传播（PLAN 要求） | 已转写 |
+| 55 | `resources!`/`messages!` 清单宏（PLAN 要求） | 已转写 |
+| 56 | Query single/first/count | 已转写 |
+
+**计数**：源条目 56 / 已转写 33 / 后置 17 / 舍 5 / blocked 1。
+真差异、回退：P2 未开始，均为 0 且不冒充已扫描。自测 52 项已写
+未跑；编译未做（任务约束），语法不确定项见 §5，P3 编译时逐项销账。
+
+## 4. 产出文件清单
+
+`crates/hb_ecs/src/` 共 14 文件、3,559 行（单文件 ≤ 907 行，
+语义命名，无序号命名，全 Rattle 无 Python）：
+
+| 文件 | 行数 |
+|---|---:|
+| lib.rt | 55 |
+| error.rt | 66 |
+| entity.rt | 210 |
+| tick.rt | 98 |
+| component.rt | 243 |
+| storage.rt | 149 |
+| world.rt | 907 |
+| query.rt | 186 |
+| commands.rt | 300 |
+| message.rt | 163 |
+| observer.rt | 143 |
+| macros.rt | 582 |
+| fixture.rt | 35 |
+| selftest.rt | 422 |
+
+另本台账 `docs/tracks/line1-ecs.md`。未运行 git、未编译、未运行
+参考代码；只写了上述两处路径。
+
+## 5. Blocked / 语法不确定登记（不假写，P3 编译销账）
+
+Rattle 语法以 bob 源码（`~/workspace/slabob/src/*.rt`，只读）为据；
+下列写法在 bob 中无先例，已避开或显式登记，未编造：
+
+1. **泛型结构体**（`SparseSet<T>`/`Column<T>`）：bob 只有泛型函数与
+   trait，无泛型 struct 定义 → 存储用闭合枚举列 + u32 payload 原语。
+2. **函数指针回调字段**（observer handler）：bob 只有
+   `&dyn Fn + Unconditional` 参数 → observer 改内置反应 + 日志分发
+   （台账 #46）。
+3. **`stringify!`**：无先例 → 清单里名字/类型名写显式字面量。
+4. **跨 crate 宏路径（`$crate`）**：展开引用 `crate::...`，清单与
+   宏须同 crate（与 PLAN 3.3「注册宏与清单同 crate」一致）；
+   hb_domain 接入前须验证或在该 crate 内置宏定义。
+5. **`#[macro_use] mod`**：bob 是 crate 根直接定义宏；本 crate 宏在
+   macros.rt、lib.rt 以 `#[macro_use]` 引入，未证。
+6. **`#[derive(Drop)]` 于纯 Copy 字段结构体**（如 fixture Weight）：
+   bob 的 Drop 派生都伴随堆字段；清单宏统一派生 Drop，未证。
+7. **trait 关联函数**（`Component::component_id()` 无 self）：bob
+   trait 均为方法式；未证。
+8. **`&'static [FieldInfo]` 字面量提升**（描述符字段表）：未证。
+9. **`#[test]` harness**：bob 无先例 → 自测为普通函数
+   `run_selftests()`，宿主调用。
+10. **标识符拼接**（macro_rules 无 paste）：列字段名/typed 函数名
+    无法由组件名生成 → 用 `TypedComponentColumn<T>` trait 分发；
+    一模块一份清单（生成类型名固定）。
+11. **清单宏 Clone/Copy 派生**：字段类型未必支持 → 生成结构体只
+    派生 Drop，值按 move 语义；需要克隆的组件由领域层自理。
+
+其余写法均有 bob 先例：macro_rules 清单式重复、derive(Drop/Clone/
+Copy/PartialEq/Debug)、`Vec::push/pop/remove/insert`、`.get()` 检查
+式索引、`checked/saturating/wrapping` 算术、`panic!`/`assert!`、
+`matches!`、turbofish、`std::mem::replace`、`map_err`、闭包与
+`while let`。索引与算术已按证明义务写（不用裸 `v[i]`、不用裸 `+`
+做计数累加），但未经编译器验证，不声称可编译。

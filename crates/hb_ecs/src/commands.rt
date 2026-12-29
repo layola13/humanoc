@@ -1,0 +1,300 @@
+// Commands: deferred structural change, transcribed from bevy_ecs
+// `system/commands/mod.rs` + `world/command_queue.rs`.
+//
+// Systems never mutate World structure while running (PLAN 3.5): they
+// enqueue commands, and the host applies the queue at a sync point, in
+// enqueue order, on the serial executor. Spawn handles are reserved from
+// the World up front so later commands in the same queue can already
+// refer to the new entity (Bevy reservation semantics).
+//
+// Payload values (component/resource/message bodies) are staged by the
+// caller in macro-generated staging vecs; commands carry the slot.
+// `apply` returns a report of what was applied — including which
+// components a despawn removed — so the column layer can move staged
+// values into columns and drop dead ones. If a command fails, apply
+// stops there, keeps the unapplied tail in the queue, and reports the
+// error: partial application is visible, never silent.
+
+use crate::entity::Entity;
+use crate::error::EcsError;
+use crate::world::World;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Command {
+    Spawn { entity: Entity },
+    Despawn { entity: Entity },
+    DespawnRecursive { entity: Entity },
+    Insert {
+        entity: Entity,
+        component: u32,
+        payload_slot: u32,
+    },
+    Remove { entity: Entity, component: u32 },
+    InsertResource { resource: u32, payload_slot: u32 },
+    RemoveResource { resource: u32 },
+    SendMessage {
+        message: u32,
+        target: Option<Entity>,
+        payload_slot: u32,
+    },
+    MarkDirty {
+        entity: Entity,
+        reason: u32,
+        propagate: bool,
+    },
+    ClearDirty { entity: Entity },
+    SetParent {
+        child: Entity,
+        parent: Option<Entity>,
+    },
+}
+
+/// One applied command plus the component ids its despawn removed
+/// (empty for non-despawn commands).
+#[derive(Drop)]
+pub struct AppliedCommand {
+    pub command: Command,
+    pub removed_components: Vec<u32>,
+    pub despawned_entities: Vec<Entity>,
+}
+
+#[derive(Drop)]
+pub struct ApplyReport {
+    pub applied: Vec<AppliedCommand>,
+    /// The failure that stopped application, if any. The failing command
+    /// and everything after it remain in the queue.
+    pub error: Option<EcsError>,
+}
+
+impl ApplyReport {
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+#[derive(Drop)]
+pub struct Commands {
+    queue: Vec<Command>,
+}
+
+impl Commands {
+    pub fn new() -> Commands {
+        Commands { queue: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    pub fn push(&mut self, command: Command) {
+        self.queue.push(command);
+    }
+
+    /// Reserve and enqueue a spawn. The returned handle is not alive
+    /// until `apply`; inserting components on it in the same queue is
+    /// the normal pattern and works because apply runs in order.
+    pub fn spawn(&mut self, world: &mut World) -> Entity {
+        let entity = world.reserve_entity();
+        self.queue.push(Command::Spawn { entity });
+        entity
+    }
+
+    pub fn despawn(&mut self, entity: Entity) {
+        self.queue.push(Command::Despawn { entity });
+    }
+
+    pub fn despawn_recursive(&mut self, entity: Entity) {
+        self.queue.push(Command::DespawnRecursive { entity });
+    }
+
+    pub fn insert(&mut self, entity: Entity, component: u32, payload_slot: u32) {
+        self.queue.push(Command::Insert {
+            entity,
+            component,
+            payload_slot,
+        });
+    }
+
+    pub fn remove(&mut self, entity: Entity, component: u32) {
+        self.queue.push(Command::Remove { entity, component });
+    }
+
+    pub fn insert_resource(&mut self, resource: u32, payload_slot: u32) {
+        self.queue.push(Command::InsertResource {
+            resource,
+            payload_slot,
+        });
+    }
+
+    pub fn remove_resource(&mut self, resource: u32) {
+        self.queue.push(Command::RemoveResource { resource });
+    }
+
+    pub fn send_message(&mut self, message: u32, target: Option<Entity>, payload_slot: u32) {
+        self.queue.push(Command::SendMessage {
+            message,
+            target,
+            payload_slot,
+        });
+    }
+
+    pub fn mark_dirty(&mut self, entity: Entity, reason: u32, propagate: bool) {
+        self.queue.push(Command::MarkDirty {
+            entity,
+            reason,
+            propagate,
+        });
+    }
+
+    pub fn clear_dirty(&mut self, entity: Entity) {
+        self.queue.push(Command::ClearDirty { entity });
+    }
+
+    pub fn set_parent(&mut self, child: Entity, parent: Option<Entity>) {
+        self.queue.push(Command::SetParent { child, parent });
+    }
+
+    /// Entity-scoped builder (Bevy EntityCommands direction).
+    pub fn entity(&mut self, entity: Entity) -> EntityCommands {
+        EntityCommands { entity }
+    }
+
+    /// Apply the queue to the World in order at a sync point.
+    pub fn apply(&mut self, world: &mut World) -> ApplyReport {
+        let mut report = ApplyReport {
+            applied: Vec::new(),
+            error: None,
+        };
+        let mut done = 0usize;
+        while done < self.queue.len() {
+            let command = match self.queue.get(done) {
+                Some(command) => *command,
+                None => break,
+            };
+            match apply_one(world, command) {
+                Ok(applied) => {
+                    report.applied.push(applied);
+                    done = done.saturating_add(1);
+                }
+                Err(error) => {
+                    report.error = Some(error);
+                    break;
+                }
+            }
+        }
+        // Drop the applied prefix, keep the failing command and its tail.
+        let mut kept = Vec::new();
+        let mut i = done;
+        while i < self.queue.len() {
+            if let Some(command) = self.queue.get(i) {
+                kept.push(*command);
+            }
+            i = i.saturating_add(1);
+        }
+        self.queue = kept;
+        report
+    }
+}
+
+fn apply_one(world: &mut World, command: Command) -> Result<AppliedCommand, EcsError> {
+    let mut applied = AppliedCommand {
+        command,
+        removed_components: Vec::new(),
+        despawned_entities: Vec::new(),
+    };
+    match command {
+        Command::Spawn { entity } => {
+            world.activate_reserved(entity)?;
+        }
+        Command::Despawn { entity } => {
+            applied.removed_components = world.despawn(entity)?;
+            applied.despawned_entities.push(entity);
+        }
+        Command::DespawnRecursive { entity } => {
+            applied.despawned_entities = world.despawn_recursive(entity)?;
+        }
+        Command::Insert {
+            entity,
+            component,
+            payload_slot: _,
+        } => {
+            world.insert_component(entity, component)?;
+        }
+        Command::Remove { entity, component } => {
+            world.remove_component(entity, component)?;
+            applied.removed_components.push(component);
+        }
+        Command::InsertResource {
+            resource,
+            payload_slot: _,
+        } => {
+            world.insert_resource(resource)?;
+        }
+        Command::RemoveResource { resource } => {
+            world.remove_resource(resource)?;
+        }
+        Command::SendMessage {
+            message,
+            target,
+            payload_slot,
+        } => {
+            world.send_message(message, target, payload_slot)?;
+        }
+        Command::MarkDirty {
+            entity,
+            reason,
+            propagate,
+        } => {
+            world.mark_dirty(entity, reason, propagate)?;
+        }
+        Command::ClearDirty { entity } => {
+            world.clear_dirty(entity)?;
+        }
+        Command::SetParent { child, parent } => {
+            world.set_parent(child, parent)?;
+        }
+    }
+    Ok(applied)
+}
+
+/// Builder for commands targeting one entity. Holds only the handle;
+/// each method takes the queue explicitly (no borrowed queue lifetime
+/// tricks, which have no precedent in the reference sources).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct EntityCommands {
+    entity: Entity,
+}
+
+impl EntityCommands {
+    pub fn entity(&self) -> Entity {
+        self.entity
+    }
+
+    pub fn insert(&self, commands: &mut Commands, component: u32, payload_slot: u32) {
+        commands.insert(self.entity, component, payload_slot);
+    }
+
+    pub fn remove(&self, commands: &mut Commands, component: u32) {
+        commands.remove(self.entity, component);
+    }
+
+    pub fn despawn(&self, commands: &mut Commands) {
+        commands.despawn(self.entity);
+    }
+
+    pub fn mark_dirty(&self, commands: &mut Commands, reason: u32, propagate: bool) {
+        commands.mark_dirty(self.entity, reason, propagate);
+    }
+
+    pub fn set_parent(&self, commands: &mut Commands, parent: Option<Entity>) {
+        commands.set_parent(self.entity, parent);
+    }
+}

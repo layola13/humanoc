@@ -10,14 +10,15 @@ Bob 的 human 参数化建模插件：独立包，装在 bob 旁边，引擎零�
 设计与阶段见 [DESIGN.md](DESIGN.md)，清单见 [plugin.json](plugin.json)。
 
 ## 形态
-仿 bob 官方伴随程序（bob-mcp.py / bob-gpu / bob-fbx）：`humanbuild.py` 是零依赖
-Python3 程序，生成 .pipe 并驱动 `bob eval`，也可作 MCP server。资产包外置下载，
-不进仓、不进 bob 二进制。
+全 Rattle 实现（禁止 .py，见 AGENTS.md）：`hb_cli` 二进制组装
+HumanApp（Bevy 式 App/Plugin/ECS/System），生成 .pipe 并驱动
+`bob eval`，也可作 MCP server。资产包外置下载，不进仓、不进
+bob 二进制。架构见 PLAN.md，抄袭计划见 COPYPLAN.md。
 
-## 用法（骨架）
+## 用法（目标形态）
 ```
-python3 humanbuild.py doctor   # bob/资产包/能力面报告
-python3 humanbuild.py spec     # 参数参考
-python3 humanbuild.py build params.json --out human.glb
-python3 humanbuild.py mcp      # MCP stdio server
+hb_cli doctor   # bob/资产包/能力面报告
+hb_cli spec     # 参数参考
+hb_cli build params.json --out human.glb
+hb_cli mcp      # MCP stdio server
 ```

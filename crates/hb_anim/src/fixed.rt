@@ -1,0 +1,135 @@
+// FixedUpdate dynamics tools: per-step context, seeded RNG stream,
+// frame-rate-independent damping and spring. NO clock lives here.
+//
+// Clock ownership ruling (task C, pinned): hb_app/src/clock.rt is the
+// sole authoritative clock. It alone accumulates frame delta into
+// fixed steps (integer microseconds, cap + discard accounting) and
+// alone converts microseconds to seconds, handing dynamics a
+// FixedStepBatch (step count / first step index / timestep / alpha).
+// This file's former integer-nanosecond FixedClock accumulator was
+// removed in that ruling: a second accumulator meant a second time
+// base (ns vs us, 60 Hz vs 64 Hz defaults) that could disagree with
+// the scheduler bit-for-bit. Dynamics here only CONSUME the step
+// values the host passes in (StepContext, plain data) and integrate;
+// they never advance, accumulate, or re-derive time. If a consumer
+// needs "now", it reads the host's batch, not a local counter.
+// Determinism rules, pinned:
+//   - step time/dt arrive already converted by hb_app, once;
+//   - same StepContext sequence -> same integration, bit-for-bit;
+//   - RNG is SplitMix64: same seed -> same stream on every platform.
+
+/// The fixed-step values for ONE integration step, as handed down by
+/// the host from hb_app's FixedStepBatch (the plugin/system glue
+/// builds this from `app.fixed_batch` + `app.fixed_step_ordinal`:
+/// step_index = batch.step_index(ordinal), time_seconds =
+/// batch.step_time_seconds(ordinal), dt_seconds = batch.dt_seconds()).
+/// Plain data: constructing or copying it advances nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct StepContext {
+    /// Absolute fixed-step index since start (first step ever is 0).
+    pub step_index: u64,
+    /// Exact step time in seconds (index * timestep, converted once
+    /// by hb_app from integer microseconds; never float-accumulated).
+    pub time_seconds: f64,
+    /// Fixed timestep in seconds; identical for every step of a run
+    /// unless the host reconfigures before the first update.
+    pub dt_seconds: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepError {
+    NonPositiveDt,
+    NegativeTime,
+    NonFinite,
+}
+
+impl StepContext {
+    /// Validated construction: a bad step value from the glue layer
+    /// fails loudly here instead of silently freezing dynamics.
+    pub fn new(
+        step_index: u64,
+        time_seconds: f64,
+        dt_seconds: f64,
+    ) -> Result<StepContext, StepError> {
+        if !time_seconds.is_finite() || !dt_seconds.is_finite() {
+            return Err(StepError::NonFinite);
+        }
+        if dt_seconds <= 0.0 {
+            return Err(StepError::NonPositiveDt);
+        }
+        if time_seconds < 0.0 {
+            return Err(StepError::NegativeTime);
+        }
+        Ok(StepContext { step_index, time_seconds, dt_seconds })
+    }
+
+    /// f32 views for the scalar dynamics below (track sampling,
+    /// damping, spring). Cast only; no unit conversion happens here.
+    pub fn time_f32(&self) -> f32 {
+        self.time_seconds as f32
+    }
+
+    pub fn dt_f32(&self) -> f32 {
+        self.dt_seconds as f32
+    }
+}
+
+/// SplitMix64 stream. Seed per system/channel by XOR-ing a fixed salt at
+/// the call site; streams are independent and replay-identical.
+#[derive(Clone, Copy, Debug)]
+pub struct DeterministicRng {
+    state: u64,
+}
+
+impl DeterministicRng {
+    pub fn new(seed: u64) -> DeterministicRng {
+        DeterministicRng { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [0,1) from the top 24 bits: exact in f32, platform-stable.
+    pub fn next_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / 16_777_216.0
+    }
+
+    pub fn range_f32(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+/// Frame-rate-independent exponential damping factor for one fixed step:
+/// value += (target - value) * damp_factor(rate, dt). rate is 1/seconds
+/// time constant reciprocal. Pure function of dt: same dt, same result.
+pub fn damp_factor(rate_per_second: f32, dt_seconds: f32) -> f32 {
+    if rate_per_second <= 0.0 || dt_seconds <= 0.0 {
+        return 0.0;
+    }
+    1.0 - (-rate_per_second * dt_seconds).exp()
+}
+
+pub fn damp(current: f32, target: f32, rate_per_second: f32, dt_seconds: f32) -> f32 {
+    current + (target - current) * damp_factor(rate_per_second, dt_seconds)
+}
+
+/// Critically-damped spring step (semi-implicit Euler at fixed dt):
+/// deterministic given dt; bob's bone Spring (anim.rt) is the rig-side
+/// counterpart and is not recopied. Returns (value, velocity).
+pub fn spring_step(
+    value: f32,
+    velocity: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt_seconds: f32,
+) -> (f32, f32) {
+    let accel = stiffness * (target - value) - damping * velocity;
+    let new_velocity = velocity + accel * dt_seconds;
+    (value + new_velocity * dt_seconds, new_velocity)
+}

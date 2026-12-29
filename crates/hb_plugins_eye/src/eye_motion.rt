@@ -1,0 +1,331 @@
+// Eye motion as a FixedUpdate system: gaze saccades, microsaccades,
+// blink rhythm, pupil hippus and eyelid follow, transcribed from the
+// reference eye-motion organisation (shared clock for the pair, two
+// independent LCG streams: aim and lids), plus the binocular
+// vergence the reference lacks (COPYPLAN line 6: 补双眼辐辏).
+//
+// Channels are signed look offsets in the native rig's units
+// (roughly -0.4..0.4 for gaze, 0..1 for blink). Time is seconds of
+// visible preview; the caller accumulates fixed steps.
+
+use hb_math::scalar::{hypot2, lerp, rl, sat, smooth, Invalid, Real, Rng};
+
+/// What the eyes are asked to look at this step.
+#[derive(Clone, Copy, Debug)]
+pub struct GazeInput {
+    /// Pointer/authored target offset, when present. Absent means the
+    /// autonomous glance/fixation rhythm drives the gaze.
+    pub pointer: Option<(Real, Real)>,
+    /// Fixation distance in metres for vergence; `None` = optical
+    /// infinity (parallel axes). Must be positive when present.
+    pub fixation_distance_m: Option<Real>,
+    /// Interpupillary distance in millimetres (typical 63).
+    pub ipd_mm: Real,
+    /// Authored convergence already baked into the base pose, in the
+    /// same signed channel units; vergence adds on top of it.
+    pub authored_convergence: Real,
+}
+impl GazeInput {
+    pub fn autonomous() -> GazeInput {
+        GazeInput {
+            pointer: None,
+            fixation_distance_m: None,
+            ipd_mm: rl(63.0),
+            authored_convergence: rl(0.0),
+        }
+    }
+}
+
+/// One eye's resolved channels for a step.
+#[derive(Clone, Copy, Debug)]
+pub struct EyeFrame {
+    pub x: Real,
+    pub y: Real,
+    pub blink: Real,
+    pub squeeze: Real,
+    /// Pupil hippus offset (slow oscillation + gaze-eccentricity term).
+    pub pupil: Real,
+    /// Vergence yaw applied to this eye (signed, channel units):
+    /// left eye turns right (+), right eye turns left (-), for near
+    /// fixation. Zero at optical infinity.
+    pub vergence: Real,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct EyePairFrame {
+    pub left: EyeFrame,
+    pub right: EyeFrame,
+}
+
+/// Channel-units per radian of yaw. The reference look channels reach
+/// about 0.38 at a glance extreme of ~22 degrees, hence ~1.0/rad;
+/// kept as a named constant so the rig mapping can retune it.
+pub const VERGENCE_CHANNEL_PER_RAD: Real = rl(1.0);
+
+/// Vergence half-angle for a fixation distance: each eye rotates
+/// inward by atan((ipd/2) / distance). Returns channel units.
+pub fn vergence_channel(ipd_mm: Real, distance_m: Real) -> Result<Real, Invalid> {
+    if !ipd_mm.is_finite() || !distance_m.is_finite() {
+        return Err(Invalid::NotFinite);
+    }
+    if ipd_mm <= rl(0.0) || distance_m <= rl(0.0) {
+        return Err(Invalid::OutOfRange);
+    }
+    let half_ipd_m = ipd_mm * 0.0005;
+    Ok((half_ipd_m / distance_m).atan() * VERGENCE_CHANNEL_PER_RAD)
+}
+
+pub struct EyeMotion {
+    aim: Rng,
+    lids: Rng,
+    phase: Real,
+    t: Real,
+    glance_at: Real,
+    next_micro: Real,
+    look_away: bool,
+    blink_at: Real,
+    x: Real,
+    y: Real,
+    from_x: Real,
+    from_y: Real,
+    to_x: Real,
+    to_y: Real,
+    start: Real,
+    duration: Real,
+    micro_x: Real,
+    micro_y: Real,
+    blink_amplitude: Real,
+    blink_speed: Real,
+    blink_repeat: bool,
+    blink_end: Real,
+    cursor: bool,
+}
+
+impl EyeMotion {
+    pub fn new(seed: u32) -> EyeMotion {
+        let mut aim = Rng::new(seed);
+        let mut lids = Rng::new(seed ^ 0xa45ce7);
+        let phase = aim.next_unit() * 6.28;
+        let blink_at = rl(1.7) + lids.next_unit() * 0.65;
+        EyeMotion {
+            aim,
+            lids,
+            phase,
+            t: rl(0.0),
+            glance_at: rl(0.52),
+            next_micro: rl(0.26),
+            look_away: false,
+            blink_at,
+            x: rl(0.0),
+            y: rl(0.0),
+            from_x: rl(0.0),
+            from_y: rl(0.0),
+            to_x: rl(0.0),
+            to_y: rl(0.0),
+            start: rl(0.0),
+            duration: rl(0.09),
+            micro_x: rl(0.0),
+            micro_y: rl(0.0),
+            blink_amplitude: rl(1.0),
+            blink_speed: rl(1.0),
+            blink_repeat: false,
+            blink_end: rl(0.0),
+            cursor: false,
+        }
+    }
+
+    /// Saccade to (u, v): duration grows with amplitude,
+    /// 0.061 + 0.123*sqrt(distance) seconds (main-sequence shape).
+    fn shift(&mut self, u: Real, v: Real) {
+        self.from_x = self.x;
+        self.from_y = self.y;
+        self.to_x = u;
+        self.to_y = v;
+        self.start = self.t;
+        self.duration = rl(0.061) + hypot2(u - self.x, v - self.y).sqrt() * 0.123;
+    }
+
+    /// Advance one fixed step. `dt` must be finite and positive; a bad
+    /// step is a loud failure, never a silent freeze.
+    pub fn step(&mut self, dt: Real, input: GazeInput) -> Result<EyePairFrame, Invalid> {
+        if !dt.is_finite() {
+            return Err(Invalid::NotFinite);
+        }
+        if dt <= rl(0.0) {
+            return Err(Invalid::BadStep);
+        }
+        let vergence = match input.fixation_distance_m {
+            Some(d) => vergence_channel(input.ipd_mm, d)?,
+            None => rl(0.0),
+        };
+        self.t += dt;
+        match input.pointer {
+            Some((px, py)) => {
+                if !px.is_finite() || !py.is_finite() {
+                    return Err(Invalid::NotFinite);
+                }
+                if !self.cursor
+                    || (hypot2(self.to_x - px, self.to_y - py) > rl(0.07)
+                        && self.t > self.start + self.duration + 0.04)
+                {
+                    self.shift(px, py);
+                } else if self.t > self.start + self.duration {
+                    // Pursuit: exponential approach once the saccade lands.
+                    let k = rl(1.0) - (-dt * 14.0).exp();
+                    self.to_x = lerp(self.to_x, px, k);
+                    self.to_y = lerp(self.to_y, py, k);
+                }
+                self.cursor = true;
+            }
+            None => {
+                if self.cursor || self.t >= self.glance_at {
+                    // A short glance is generally followed by a longer
+                    // fixation near the authored direction; occasionally
+                    // inspect a second point instead of returning.
+                    self.look_away =
+                        !self.cursor && (!self.look_away || self.aim.next_unit() < rl(0.18));
+                    self.cursor = false;
+                    if self.look_away {
+                        let sign = if self.aim.next_unit() < rl(0.5) { rl(-1.0) } else { rl(1.0) };
+                        let gx = sign * (rl(0.135) + self.aim.next_unit() * 0.245);
+                        let gy = self.aim.next_unit() * 0.3 - 0.19;
+                        self.shift(gx, gy);
+                        self.glance_at = self.t + 0.48 + self.aim.next_unit() * 0.79;
+                    } else {
+                        let gx = (self.aim.next_unit() - 0.5) * 0.058;
+                        let gy = (self.aim.next_unit() - 0.5) * 0.042;
+                        self.shift(gx, gy);
+                        self.glance_at = self.t + 1.08 + self.aim.next_unit() * 1.85;
+                    }
+                }
+            }
+        }
+        let a = smooth(self.start, self.start + self.duration, self.t);
+        self.x = lerp(self.from_x, self.to_x, a);
+        self.y = lerp(self.from_y, self.to_y, a);
+        // Microsaccades: small random offsets, exponentially decaying.
+        if self.t >= self.next_micro {
+            self.micro_x = (self.aim.next_unit() - 0.5) * 0.031;
+            self.micro_y = (self.aim.next_unit() - 0.5) * 0.024;
+            self.next_micro = self.t + 0.27 + self.aim.next_unit() * 0.76;
+        }
+        let attenuation = (-dt * 2.6).exp();
+        self.micro_x *= attenuation;
+        self.micro_y *= attenuation;
+        // Blink rhythm: occasional double blinks (11%), occasional
+        // partial amplitude on a repeat (13%), long-tailed interval.
+        if self.t >= self.blink_at {
+            let double = !self.blink_repeat && self.lids.next_unit() < rl(0.11);
+            self.blink_speed = rl(0.88) + self.lids.next_unit() * 0.25;
+            self.blink_amplitude =
+                if self.blink_end > rl(0.0) && !self.blink_repeat && self.lids.next_unit() < rl(0.13) {
+                    rl(0.56) + self.lids.next_unit() * 0.24
+                } else {
+                    rl(1.0)
+                };
+            self.blink_end = self.blink_at + self.blink_speed * 0.39;
+            self.blink_at = self.blink_end
+                + if double {
+                    rl(0.105) + self.lids.next_unit() * 0.12
+                } else {
+                    rl(1.63) + self.lids.next_unit() * 2.42 + self.lids.next_unit() * 2.13
+                };
+            self.blink_repeat = double;
+        }
+        let phase_time = (self.t - self.blink_end) / self.blink_speed + 0.39;
+        // On slow frames one tick can cross the whole contact interval;
+        // pin to contact so the blink is never skipped entirely.
+        let b = if phase_time > rl(0.131) && phase_time - dt / self.blink_speed < rl(0.098) {
+            rl(0.131)
+        } else {
+            phase_time
+        };
+        // Fast downstroke, brief contact, slower release with a tail.
+        let blink = self.blink_amplitude
+            * smooth(rl(0.0), rl(0.098), b)
+            * sat(
+                rl(1.0) - smooth(rl(0.131), rl(0.302), b) * 0.91
+                    - smooth(rl(0.215), rl(0.39), b) * 0.09,
+            );
+        // Lower lid and cheek gather slightly later, relax more slowly.
+        let squeeze = self.blink_amplitude
+            * smooth(rl(0.022), rl(0.124), b)
+            * (rl(1.0) - smooth(rl(0.15), rl(0.39), b));
+        // Fixational drift (ocular tremor / slow drift terms).
+        let x = self.x + self.micro_x + (self.t * 3.2 + self.phase).sin() * 0.0037
+            + (self.t * 6.7).sin() * 0.0022;
+        let y = self.y + self.micro_y + (self.t * 4.7).sin() * 0.0031
+            + (self.t * 2.3 + self.phase).cos() * 0.002;
+        // Pupil hippus: two slow oscillations plus eccentricity term.
+        let pupil = (self.t * 2.35 + self.phase).sin() * 0.011
+            + (self.t * 4.85).sin() * 0.005
+            + sat(self.x.abs() * 3.0) * 0.008;
+        let conv = vergence + input.authored_convergence;
+        Ok(EyePairFrame {
+            left: EyeFrame { x: x + conv, y, blink, squeeze, pupil, vergence: conv },
+            right: EyeFrame { x: x - conv, y, blink, squeeze, pupil, vergence: -conv },
+        })
+    }
+}
+
+/// Authored base channels for one eye (rig pose before motion offsets).
+#[derive(Clone, Copy, Debug)]
+pub struct LidBase {
+    pub look_left: Real,
+    pub look_right: Real,
+    pub look_down: Real,
+    pub look_up: Real,
+    pub blink: Real,
+    pub widen: Real,
+    pub relax: Real,
+    pub lower_lid_up: Real,
+    pub cheek_raise: Real,
+    pub squint_inner: Real,
+    pub upper_lid_up: Real,
+    pub lower_lid_down: Real,
+}
+impl LidBase {
+    pub fn neutral() -> LidBase {
+        let z = rl(0.0);
+        LidBase {
+            look_left: z, look_right: z, look_down: z, look_up: z, blink: z,
+            widen: z, relax: z, lower_lid_up: z, cheek_raise: z,
+            squint_inner: z, upper_lid_up: z, lower_lid_down: z,
+        }
+    }
+}
+
+/// Eyelid follow: offset the authored raw controls by one eye's frame.
+/// Preserves custom left/right convergence and asymmetric lids even
+/// when an imported face uses raw poses. Gaze steering fades with
+/// lid openness; blink hands off to the rig contact pose at closure.
+pub fn lid_channels(base: LidBase, frame: EyeFrame) -> LidBase {
+    let mut out = base;
+    let open = rl(1.0) - base.blink;
+    // Steer a signed pair (lo/hi) by delta over the authored difference.
+    let steer = |lo: Real, hi: Real, delta: Real| -> (Real, Real) {
+        let v = hi - lo + delta;
+        (sat(-v), sat(v))
+    };
+    let (ll, lr) = steer(base.look_left, base.look_right, frame.x * open);
+    out.look_left = ll;
+    out.look_right = lr;
+    let (ld, lu) = steer(
+        base.look_down,
+        base.look_up,
+        (frame.y - frame.blink * 0.055) * open,
+    );
+    out.look_down = ld;
+    out.look_up = lu;
+    out.blink = base.blink + open * frame.blink;
+    let effort = open * frame.squeeze;
+    out.cheek_raise = lerp(base.cheek_raise, rl(1.0), effort * 0.12);
+    out.squint_inner = lerp(base.squint_inner, rl(1.0), effort * 0.09);
+    // Hand off to the rig's contact pose at full closure.
+    out.widen = base.widen * (rl(1.0) - frame.blink);
+    out.relax = base.relax * (rl(1.0) - frame.blink);
+    out.upper_lid_up = base.upper_lid_up * (rl(1.0) - frame.blink);
+    out.lower_lid_down = base.lower_lid_down * (rl(1.0) - frame.blink);
+    out.lower_lid_up =
+        lerp(base.lower_lid_up, rl(1.0), effort * 0.16) * (rl(1.0) - frame.blink);
+    out
+}

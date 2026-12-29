@@ -1,0 +1,385 @@
+// Assets<T>: the typed store (bevy_asset assets.rs / event.rs semantics,
+// MIT/Apache-2.0, Bevy contributors; reimplemented in Rattle).
+//
+// Slots carry generations: removing an asset bumps the slot generation,
+// so a stale AssetId/Handle fails loudly (returns None / TypeMismatch
+// style refusal at checked call sites) instead of aliasing the next
+// occupant. Events queue in emission order and drain deterministically;
+// there is no parallel event system in this line.
+
+use crate::error::AssetError;
+use crate::handle::{Asset, AssetId, AssetIndex, Handle};
+use crate::util;
+
+/// Asset lifecycle event (bevy AssetEvent<A>).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AssetEvent<T> {
+    Added { id: AssetId<T> },
+    Modified { id: AssetId<T> },
+    Removed { id: AssetId<T> },
+    /// Last strong handle outside the catalog was dropped.
+    Unused { id: AssetId<T> },
+    /// Loaded including all recursive dependencies.
+    LoadedWithDependencies { id: AssetId<T> },
+}
+
+impl<T: Asset> AssetEvent<T> {
+    pub fn id(&self) -> AssetId<T> {
+        match self {
+            AssetEvent::Added { id } => *id,
+            AssetEvent::Modified { id } => *id,
+            AssetEvent::Removed { id } => *id,
+            AssetEvent::Unused { id } => *id,
+            AssetEvent::LoadedWithDependencies { id } => *id,
+        }
+    }
+
+    pub fn tag(&self) -> &'static str {
+        match self {
+            AssetEvent::Added { .. } => "added",
+            AssetEvent::Modified { .. } => "modified",
+            AssetEvent::Removed { .. } => "removed",
+            AssetEvent::Unused { .. } => "unused",
+            AssetEvent::LoadedWithDependencies { .. } => "loaded-with-dependencies",
+        }
+    }
+}
+
+#[derive(Drop, Clone)]
+struct Slot<T> {
+    generation: u32,
+    value: Option<T>,
+    path: Option<String>,
+    uuid: Option<u128>,
+}
+
+/// Typed asset storage. One store per asset type, owned by the World
+/// as a Resource in bevy terms; here it is a plain value the app layer
+/// holds per type (hb_app wiring is line 2's surface).
+#[derive(Drop, Clone)]
+pub struct Assets<T> {
+    slots: Vec<Slot<T>>,
+    free: Vec<u32>,
+    events: Vec<AssetEvent<T>>,
+    len: usize,
+}
+
+impl<T: Asset> Assets<T> {
+    pub fn new() -> Assets<T> {
+        Assets { slots: Vec::new(), free: Vec::new(), events: Vec::new(), len: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn slot_index(&self, id: AssetId<T>) -> Option<usize> {
+        match id.untyped() {
+            crate::handle::UntypedAssetId::Index { index, .. } => {
+                let i = index.index as usize;
+                match self.slots.get(i) {
+                    Some(slot) => {
+                        if slot.generation == index.generation && slot.value.is_some() {
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            }
+            crate::handle::UntypedAssetId::Uuid { uuid, .. } => {
+                let mut i = 0;
+                while i < self.slots.len() {
+                    match self.slots.get(i) {
+                        Some(slot) => {
+                            if slot.uuid == Some(uuid) && slot.value.is_some() {
+                                return Some(i);
+                            }
+                        }
+                        None => {}
+                    }
+                    i = i + 1;
+                }
+                None
+            }
+        }
+    }
+
+    pub fn contains(&self, id: AssetId<T>) -> bool {
+        self.slot_index(id).is_some()
+    }
+
+    pub fn get(&self, id: AssetId<T>) -> Option<&T> {
+        match self.slot_index(id) {
+            Some(i) => match self.slots.get(i) {
+                Some(slot) => match &slot.value {
+                    Some(v) => Some(v),
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Mutable access marks the asset Modified (bevy AssetMut
+    /// semantics), deduplicated within the pending event queue.
+    pub fn get_mut(&mut self, id: AssetId<T>) -> Option<&mut T> {
+        let i = match self.slot_index(id) {
+            Some(i) => i,
+            None => return None,
+        };
+        let mut already = false;
+        for e in self.events.iter() {
+            match e {
+                AssetEvent::Modified { id: mid } => {
+                    if *mid == id {
+                        already = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !already {
+            self.events.push(AssetEvent::Modified { id });
+        }
+        match self.slots.get_mut(i) {
+            Some(slot) => match &mut slot.value {
+                Some(v) => Some(v),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Mutable access without a Modified event (bevy get_mut_untracked).
+    /// For internal fix-ups only; editing paths must use get_mut.
+    pub fn get_mut_untracked(&mut self, id: AssetId<T>) -> Option<&mut T> {
+        match self.slot_index(id) {
+            Some(i) => match self.slots.get_mut(i) {
+                Some(slot) => match &mut slot.value {
+                    Some(v) => Some(v),
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Add a value, returning a strong handle (bevy Assets::add).
+    pub fn add(&mut self, value: T) -> Handle<T> {
+        self.add_with_path(value, None)
+    }
+
+    pub fn add_with_path(&mut self, value: T, path: Option<String>) -> Handle<T> {
+        let (index, generation) = match self.free.pop() {
+            Some(i) => {
+                let generation = match self.slots.get(i as usize) {
+                    Some(slot) => slot.generation,
+                    None => 0,
+                };
+                (i, generation)
+            }
+            None => {
+                let i = self.slots.len() as u32;
+                self.slots.push(Slot {
+                    generation: 0,
+                    value: None,
+                    path: None,
+                    uuid: None,
+                });
+                (i, 0)
+            }
+        };
+        match self.slots.get_mut(index as usize) {
+            Some(slot) => {
+                slot.value = Some(value);
+                slot.path = path.clone();
+                slot.uuid = None;
+            }
+            None => {}
+        }
+        self.len = self.len + 1;
+        let id = AssetId::index(AssetIndex::new(index, generation));
+        self.events.push(AssetEvent::Added { id });
+        Handle::strong(id, path)
+    }
+
+    /// Insert under a stable uuid (bevy insert with AssetId::Uuid).
+    /// A uuid already present is a loud duplicate, not an overwrite.
+    pub fn add_with_uuid(
+        &mut self,
+        uuid: u128,
+        value: T,
+    ) -> Result<Handle<T>, AssetError> {
+        if self.contains(AssetId::uuid(uuid)) {
+            let mut s = util::text(T::TYPE_NAME);
+            s.push_str(" uuid already present: ");
+            util::push_hex64(&mut s, (uuid >> 64) as u64);
+            util::push_hex64(&mut s, uuid as u64);
+            return Err(AssetError::DuplicateId(s));
+        }
+        let handle = self.add(value);
+        match self.slot_index(handle.id()) {
+            Some(i) => match self.slots.get_mut(i) {
+                Some(slot) => slot.uuid = Some(uuid),
+                None => {}
+            },
+            None => {}
+        }
+        // The Added event names the index id; uuid identity is a
+        // second name for the same slot, resolved by slot_index.
+        Ok(Handle::uuid(uuid))
+    }
+
+    /// Insert or replace at an exact id (bevy Assets::insert).
+    /// Generation must match the live slot; a stale generation is a
+    /// loud refusal, never a resurrection.
+    pub fn insert(&mut self, id: AssetId<T>, value: T) -> Result<(), AssetError> {
+        match id.untyped() {
+            crate::handle::UntypedAssetId::Index { index, .. } => {
+                let i = index.index as usize;
+                let live = match self.slots.get(i) {
+                    Some(slot) => slot.generation == index.generation,
+                    None => false,
+                };
+                if !live {
+                    let mut s = util::text("insert at stale ");
+                    s.push_str(T::TYPE_NAME);
+                    s.push_str(" id ");
+                    util::push_u64(&mut s, index.index as u64);
+                    s.push(':');
+                    util::push_u64(&mut s, index.generation as u64);
+                    return Err(AssetError::MissingAsset(s));
+                }
+                let was_empty = match self.slots.get(i) {
+                    Some(slot) => slot.value.is_none(),
+                    None => true,
+                };
+                match self.slots.get_mut(i) {
+                    Some(slot) => slot.value = Some(value),
+                    None => {}
+                }
+                if was_empty {
+                    self.len = self.len + 1;
+                    // Slot leaves the free list if it was on it.
+                    let mut k = 0;
+                    while k < self.free.len() {
+                        match self.free.get(k) {
+                            Some(f) => {
+                                if *f == index.index {
+                                    self.free.swap_remove(k);
+                                } else {
+                                    k = k + 1;
+                                }
+                            }
+                            None => k = k + 1,
+                        }
+                    }
+                    self.events.push(AssetEvent::Added { id });
+                } else {
+                    self.events.push(AssetEvent::Modified { id });
+                }
+                Ok(())
+            }
+            crate::handle::UntypedAssetId::Uuid { uuid, .. } => {
+                match self.slot_index(id) {
+                    Some(i) => {
+                        match self.slots.get_mut(i) {
+                            Some(slot) => slot.value = Some(value),
+                            None => {}
+                        }
+                        self.events.push(AssetEvent::Modified { id });
+                        Ok(())
+                    }
+                    None => {
+                        let _ = self.add_with_uuid(uuid, value)?;
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove and return the value (bevy Assets::remove). The slot
+    /// generation bumps, invalidating outstanding ids/handles' ids.
+    pub fn remove(&mut self, id: AssetId<T>) -> Option<T> {
+        let i = match self.slot_index(id) {
+            Some(i) => i,
+            None => return None,
+        };
+        let taken = match self.slots.get_mut(i) {
+            Some(slot) => {
+                let v = std::mem::replace(&mut slot.value, None);
+                slot.path = None;
+                slot.uuid = None;
+                slot.generation = slot.generation.wrapping_add(1);
+                v
+            }
+            None => None,
+        };
+        if taken.is_some() {
+            self.len = self.len - 1;
+            self.free.push(i as u32);
+            self.events.push(AssetEvent::Removed { id });
+        }
+        taken
+    }
+
+    /// A fresh strong handle for a live id, if it is still live
+    /// (bevy Assets::get_strong_handle).
+    pub fn get_strong_handle(&self, id: AssetId<T>) -> Option<Handle<T>> {
+        match self.slot_index(id) {
+            Some(i) => {
+                let path = match self.slots.get(i) {
+                    Some(slot) => slot.path.clone(),
+                    None => None,
+                };
+                Some(Handle::strong(id, path))
+            }
+            None => None,
+        }
+    }
+
+    /// All live ids, in slot order (deterministic).
+    pub fn ids(&self) -> Vec<AssetId<T>> {
+        let mut out: Vec<AssetId<T>> = Vec::new();
+        let mut i = 0;
+        while i < self.slots.len() {
+            match self.slots.get(i) {
+                Some(slot) => {
+                    if slot.value.is_some() {
+                        out.push(AssetId::index(AssetIndex::new(
+                            i as u32,
+                            slot.generation,
+                        )));
+                    }
+                }
+                None => {}
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Queue an event from outside the store (server: Unused,
+    /// LoadedWithDependencies). Order is preserved.
+    pub fn queue_event(&mut self, event: AssetEvent<T>) {
+        self.events.push(event);
+    }
+
+    /// Drain pending events in emission order.
+    pub fn drain_events(&mut self) -> Vec<AssetEvent<T>> {
+        std::mem::replace(&mut self.events, Vec::new())
+    }
+
+    pub fn pending_event_count(&self) -> usize {
+        self.events.len()
+    }
+}
