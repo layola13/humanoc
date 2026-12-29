@@ -278,3 +278,44 @@ std::fs 有 read/read_to_string/read_dir，文件遍历可自递归
 全文零命中）；examples/zlib 是 RFC1950 zlib 示例、非 std、
 非 gzip（RFC1952）包装，inflate 核心可作路径参考但本线
 未抄。B2（payload 编码对表）不变，A1/A2 假设不变。
+
+## 9. 直接写小节：§8 前三项已修（未编译、未 commit，协调者串行验证）
+
+1. macro 段间微间隙（§8.1）：`axis_weights` 落入段间间隙时，
+   若前段 high == 后段 low 且非空，给该共享锚点权重 1，不再
+   纯 identity 尖峰；height/proportions 中心间隙两侧皆空，
+   仍纯 identity（探针同表钉住，防误伤）。覆盖 age 两处、
+   muscle/weight/cupsize/firmness 各一处微间隙。
+2. race 分量 >1（§8.2）：`solve_macro` 逐分量查有限且
+   ∈[0,1]，与 sum 容差分开；1.0009+0+0（sum 在容差内）
+   现 `RaceMixInvalid` 大声失败，不再发出 >1 角点权重。
+3. MorphTargetSet category 入键（§8.3）：键 = (category,
+   name) 全线统一（morph 段 1,156 stem 虽全局唯一同规则）。
+   排序/二分查找/`keys()`（原 `names()`）/`get(category,
+   name)` 全按对键；`blend`/`accumulate_deltas` 权重改
+   `&[MorphWeight{category,target,weight}]`，裸名不再能
+   指代表情单元；错误 `DuplicateTargetName`→
+   `DuplicateTarget{category,target}`，`UnknownTarget`/
+   `WeightOutOfRange`/`MalformedTarget` 均带 category。
+   表情 category 须含种族（如 `expression/units/asian`，
+   hb_tools `parse_target_text` 文档已钉约定）；三族同名
+   共存、按全键混合只取该族；把三族压成共享 `expression`
+   category 时同名碰撞 `DuplicateTarget` 大声失败。空
+   category/空 name 在 set 构造期 `MalformedTarget` 拒绝。
+
+负向探针（hb_domain selftest）：check 调用点 30→39（+9），
+其中 gap 探针 1 调用点循环 8 例（6 微间隙 + height/
+proportions 恒等对照）；race>1、同名三 category 共存与
+按族混合、错 category 未知、全键重复、共享 category
+碰撞、空 category、空 name 均有探针。run_all 预期
+passed=50（未编译未运行，待协调者验证，不冒充已跑）。
+hb_tools check 26 不变（仅 parse 文档补 category 约定）。
+
+接口残余（如实登记）：macro_solve 的 `MacroWeight` 与
+target_index 的 resolve 仍产裸名，构造 `MorphWeight` 时
+category 由调用方按 family/group 映射——该接线不在本节，
+本节只保证 set/blend 能装、能按全键取表情集。§8 第
+4–9 项未动，仍为待修登记。改动文件：macro_solve.rt
+494→529 行、morph_blend.rt 255→322 行、hb_domain
+selftest.rt 322→464 行、hb_tools pack_assets.rt
+641→646 行、本台账。
