@@ -103,12 +103,19 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   新 example / 新部件禁止再写 .obj。存量 .obj 部件是待迁移
   登记项：驱动 build/render 时对 .obj 部件大声警告（不静默
   降级、也不硬断未迁移 example），迁移后警告消失。
-  已跟踪存量：`examples/body.obj`、`examples/eye_l.obj`、
-  `examples/eye_r.obj` 仍被 `examples/smoke.humanoc` 引用
-  （且 crates 内有 body.obj/eye_l.obj 默认值与单测字符串），
-  在 smoke 与 crates 默认值迁到 GLB 前不能删，登记于此；
-  迁移完成即删文件并改引用，不保留 OBJ 副本。
-- **生成物不进仓**：examples/*/*.glb（及存量 *.obj）等生成
-  网格 .gitignore，只提交 gen.ml + .humanoc；驱动
+  存量迁移已完成（2026-12-30）：smoke 的 body/eye_l/eye_r
+  已由 `examples/gen.ml`（smoke.humanoc 在 examples/ 根，
+  gen.ml 与之同目录，`#use "../tools/glb.ml"`）参数化等价
+  生成 .glb，`examples/smoke.humanoc` 的 part= 与
+  hb_plugins_bob 的默认值/单测字符串（snapshot/pipe_writer/
+  project/project_knobs）已改指 .glb，原三个 .obj 文件已删、
+  不保留 OBJ 副本。仓内其余 .obj 字面量均为有意保留并登记：
+  bob 支持格式清单与 legacy 警告/负例路径（project 扩展名
+  表、hb_anim/hb_scene 警告、hb_gltf/hb_mesh 负例与格式
+  对照）、mpfb 上游 CC0 数据文件名（hb_domain/hb_tools 的
+  base.obj）；这些不是部件默认值，不迁。
+- **生成物不进仓**：examples/*/*.glb 与 examples/*.glb 等
+  生成网格 .gitignore（examples/*/*.obj 忽略仅防 legacy
+  生成物误入仓），只提交 gen.ml + .humanoc；驱动
   build/render 前自动跑 gen.ml 重新生成。提交前 git status
   核对无生成 glb/obj。
