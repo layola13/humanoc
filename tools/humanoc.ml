@@ -319,7 +319,8 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   let project_text = read_file project in
   let project_dir = Filename.dirname project in
   (* Generated part meshes are not committed: a project dir with
-     gen.ml regenerates its .obj parts here, every run. *)
+     gen.ml regenerates its parts here, every run. Default part
+     format is GLB (tools/glb.ml), not OBJ (AGENTS.md). *)
   let gen = Filename.concat project_dir "gen.ml" in
   if file_exists gen then begin
     let code, out, err =
@@ -345,6 +346,19 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
        let src = Filename.concat project_dir file in
        if not (file_exists src) then
          fail 1 "part %s: source file not found: %s" name src;
+       (* Default GLB, not OBJ: legacy .obj parts still load (other
+          examples not yet migrated) but never silently. A .glb
+          part must really be binary glTF before bob sees it. *)
+       if Filename.check_suffix file ".obj" then
+         prerr_endline
+           ("humanoc: warning: part " ^ name ^ " uses legacy OBJ ("
+            ^ file ^ "); default is GLB, migrate gen.ml to \
+               tools/glb.ml")
+       else if Filename.check_suffix file ".glb" then begin
+         let head = read_file src in
+         if String.length head < 12 || String.sub head 0 4 <> "glTF" then
+           fail 1 "part %s: not a binary glTF (GLB) file: %s" name src
+       end;
        let dst = Filename.concat staging file in
        mkdir_p (Filename.dirname dst);
        copy_file src dst)

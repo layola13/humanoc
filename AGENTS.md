@@ -96,6 +96,19 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   注册冲突一律大声失败。
 - 修复不破坏已一致项；回退先修回退再报新进展。
 - 确定性优先：同输入同输出，串行执行器先行。
-- **生成物不进仓**：examples/*/*.obj 等生成网格 .gitignore，
-  只提交 gen.ml + .humanoc；驱动 build/render 前自动跑 gen.ml
-  重新生成。提交前 git status 核对无生成 obj。
+- **默认 GLB，不要 OBJ**：部件网格默认一律 GLB。gen.ml 用
+  `tools/glb.ml`（`#use "../../tools/glb.ml"`，场景 Z-up 坐标
+  内部转 glTF Y-up）写 `<part>.glb`，.humanoc 的 part= 指
+  .glb，pipe_writer 发 `load("<part>.glb")` 由 bob 加载；
+  新 example / 新部件禁止再写 .obj。存量 .obj 部件是待迁移
+  登记项：驱动 build/render 时对 .obj 部件大声警告（不静默
+  降级、也不硬断未迁移 example），迁移后警告消失。
+  已跟踪存量：`examples/body.obj`、`examples/eye_l.obj`、
+  `examples/eye_r.obj` 仍被 `examples/smoke.humanoc` 引用
+  （且 crates 内有 body.obj/eye_l.obj 默认值与单测字符串），
+  在 smoke 与 crates 默认值迁到 GLB 前不能删，登记于此；
+  迁移完成即删文件并改引用，不保留 OBJ 副本。
+- **生成物不进仓**：examples/*/*.glb（及存量 *.obj）等生成
+  网格 .gitignore，只提交 gen.ml + .humanoc；驱动
+  build/render 前自动跑 gen.ml 重新生成。提交前 git status
+  核对无生成 glb/obj。
