@@ -1,11 +1,11 @@
-(* Bevy examples/3d/bloom_3d.rs -> OBJ parts (MIT/Apache upstream).
+(* Bevy examples/3d/bloom_3d.rs -> GLB parts (MIT/Apache upstream).
    Semantics copied: 10x10 grid (x,z in -5..4, spacing 2) of
    Sphere::new(0.4) ico spheres; per-cell pseudo-random material:
    emissive blue (0,0,150) scale 0.5, emissive white (1000^3)
    scale 0.1, emissive red (50,0,0) scale 1.0, black
    non-emissive scale 1.5 (rand 3..5). Bounce y = sin(x+z+t)
    snapshotted at t=0 (static project form; animation blocked,
-   see bloom_3d.humanoc). One OBJ/part per cell (100 parts;
+   see bloom_3d.humanoc). One GLB/part per cell (100 parts;
    verify rejects multi-component parts). This script also
    writes bloom_3d.humanoc (pbr precedent). Upstream hash is
    Rust DefaultHasher
@@ -14,7 +14,10 @@
    and the same material proportions stands in -- exact cell
    assignment differs, registered in the .humanoc header.
    Bevy y-up -> bob z-up: (x,y,z) -> (x,-z,y).
-   Run: ocaml examples/bloom_3d/gen.ml (writes OBJs beside itself) *)
+   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   run with cwd = this directory: (cd examples/bloom_3d && ocaml gen.ml)
+   Generated .glb parts are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -44,20 +47,61 @@ let orient m =
     | _ -> acc) 0. m.faces in
   if vol < 0. then m.faces <- List.map List.rev m.faces
 
-let write_obj name m =
+(* GLB part via tools/glb.ml: same verts/faces the OBJ writer
+   emitted, with normals averaged across faces meeting at <60
+   degrees (smooth curved surfaces) and split at sharper creases
+   (flat box/prism faces); degenerate faces (sphere poles, cone
+   tip) fall back to the centroid direction for their normal. *)
+let write_glb name m =
   orient m;
-  let oc = open_out (Filename.concat dir name) in
-  List.iter (fun (x, y, z) -> Printf.fprintf oc "v %.6f %.6f %.6f\n" x y z)
-    (List.rev m.verts);
-  List.iter
-    (fun f ->
-      output_string oc "f";
-      List.iter (Printf.fprintf oc " %d") f;
-      output_char oc '\n')
-    (List.rev m.faces);
-  close_out oc;
-  Printf.printf "%s: %d verts %d faces\n" name m.nverts
-    (List.length m.faces)
+  let vs = Array.of_list (List.rev m.verts) in
+  let nv = Array.length vs in
+  let (cx, cy, cz) =
+    let (sx, sy, sz) =
+      Array.fold_left
+        (fun (ax, ay, az) (x, y, z) -> (ax +. x, ay +. y, az +. z))
+        (0., 0., 0.) vs in
+    (sx /. float nv, sy /. float nv, sz /. float nv) in
+  let sub (a, b, c) (d, e, f) = (a -. d, b -. e, c -. f) in
+  let add (a, b, c) (d, e, f) = (a +. d, b +. e, c +. f) in
+  let cross (a, b, c) (d, e, f) =
+    (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d) in
+  let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f in
+  let norm_or fallback v =
+    let l = sqrt (dot v v) in
+    if l < 1e-12 then fallback
+    else let (x, y, z) = v in (x /. l, y /. l, z /. l) in
+  let emitted = ref [] in (* (id, src idx, pos, normal sum), reversed *)
+  let next_id = ref 0 in
+  let corner idx fn =
+    let rec find = function
+      | [] ->
+          let e = (!next_id, idx, vs.(idx - 1), ref fn) in
+          incr next_id; emitted := e :: !emitted; e
+      | ((_, i, _, sum) as e) :: _ when i = idx
+          && dot (norm_or fn !sum) fn > 0.5 ->
+          sum := add !sum fn; e
+      | _ :: rest -> find rest in
+    let (id, _, _, _) = find !emitted in id in
+  let triangles =
+    List.map
+      (fun f -> match f with
+         | [ a; b; c ] ->
+             let fn =
+               norm_or
+                 (norm_or (0., 0., 1.) (sub vs.(a - 1) (cx, cy, cz)))
+                 (cross (sub vs.(b - 1) vs.(a - 1))
+                    (sub vs.(c - 1) vs.(a - 1))) in
+             (corner a fn, corner b fn, corner c fn)
+         | _ -> failwith ("write_glb " ^ name ^ ": non-triangle face"))
+      (List.rev m.faces) in
+  let vertices =
+    List.map
+      (fun (_, _, pos, sum) ->
+         (pos, norm_or (norm_or (0., 0., 1.) (sub pos (cx, cy, cz))) !sum))
+      (List.rev !emitted) in
+  Glb.write (Filename.concat dir name) vertices triangles;
+  Printf.printf "%s: %d verts %d faces\n" name nv (List.length m.faces)
 
 (* icosphere (upstream ico(5); subdiv 1 = 80 faces/sphere is
    plenty at 480p), centre + radius, Bevy coords *)
@@ -116,7 +160,7 @@ let header = {|
 # r=0.4*scale: emissive blue (0,0,150) s=0.5 / emissive white
 # (1000,1000,1000) s=0.1 / emissive red (50,0,0) s=1.0 / black
 # s=1.5, bounce y=sin(x+z+t). Bevy Y-up -> bob Z-up:
-# (x,y,z)->(x,-z,y); geometry baked into OBJ parts by gen.ml
+# (x,y,z)->(x,-z,y); geometry baked into GLB parts by gen.ml
 # (which also writes this file), one part per cell (100 parts,
 # verify rejects multi-component parts), bounce at t=0.
 # Bloom: WIRED. bloom=0.15 below is Bevy Bloom::NATURAL
@@ -140,7 +184,7 @@ let header = {|
 #   defaults to a light world/ground, so a matte-black
 #   backdrop sphere r=25 encloses the scene (approximation;
 #   true clear-colour/world control is blocked).
-# Regenerate: ocaml examples/bloom_3d/gen.ml
+# Regenerate: (cd examples/bloom_3d && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/bloom_3d/bloom_3d.humanoc \
 #     --out build/examples/bloom_3d --fast --size 854x480 \
@@ -175,14 +219,14 @@ let () =
       let name = Printf.sprintf "s_%s_%s" (tag x) (tag z) in
       let m = new_mesh () in
       ico_sphere m (fx, cy, fz) (0.4 *. scale);
-      write_obj (name ^ ".obj") m;
-      Printf.fprintf oc "part=%s:%s.obj:%s:%s\n" name name preset colour
+      write_glb (name ^ ".glb") m;
+      Printf.fprintf oc "part=%s:%s.glb:%s:%s\n" name name preset colour
     done
   done;
   let backdrop = new_mesh () in
   ico_sphere backdrop (0., 0., 0.) 25.;
-  write_obj "backdrop.obj" backdrop;
-  output_string oc "part=backdrop:backdrop.obj:matte:0.008,0.008,0.01\n";
+  write_glb "backdrop.glb" backdrop;
+  output_string oc "part=backdrop:backdrop.glb:matte:0.008,0.008,0.01\n";
   close_out oc;
   Printf.printf "cells blue=%d white=%d red=%d black=%d\n"
     counts.(0) counts.(1) counts.(2) counts.(3)
