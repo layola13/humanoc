@@ -193,3 +193,80 @@ undo 溢出计数、只读 grant 调 human_build 拒绝、超限输入拒绝、
   **blocked**，大声失败不假输出；出路为 OCaml 协助脚本驱动
   bob（AGENTS.md）或等 Rattle 开 spawn 面。doctor/spec/build
   因此当前在 spawn 处 loud blocked，bob smoke 待此解。
+
+## 9. OCaml 胶水轮（2026-12-29，spawn 卡点解）
+
+语义留 Rattle，OCaml 只做进程/文件胶水（fork+exec argv 数组，
+无 shell 拼接）。入口 `ocaml tools/humanoc.ml
+<doctor|spec|build|selftest|mcp> [--bob PATH] [--hb-cli PATH]
+[--project X.humanoc] [--out DIR] [spec-topic]`；bob 定位
+--bob > $BOB > ~/workspace/slabob/build-daxiong/bob（存在时）>
+PATH；hb_cli 定位 --hb-cli > $HB_CLI > 仓根 build/hb_cli（脚本
+路径优先、cwd 兜底）。未知命令/flag、缺文件、子进程非零一律
+大声失败并传播退出码。
+
+### 内部 stdin 协议（hb_cli，USAGE 注明内部）
+| 命令 | stdin | stdout |
+|---|---|---|
+| doctor-check | bob version 输出 + `#hb-spec-all` 标记行 + bob spec all 全文 | 版本行（首行精确解析 `bob X.Y.Z`，漂移警告不静默）、topics、`doctor ok` |
+| spec-argv [--bob P] [topic] | — | 将执行的 bob argv 逐行（topic 由 bob_cli 校验，坏 topic 大声失败）；驱动照单 exec 透传 |
+| build-pipe | .humanoc 工程文本 | `#hb-part <name> <source_file>` manifest 注释头 + pipe_writer 唯一写者的 .pipe |
+| verify-check | manifest 行 + `#hb-bob-json` 标记行 + bob eval --json 全文 | `verify ok (N parts)` 或大声失败 |
+
+build 流程：读工程 → build-pipe → 写 <out>/.staging/mount.pipe
+→ 按 manifest 从工程目录拷贝部件进 staging → staging 内跑
+`bob eval --json --strict --scene --out human.glb mount.pipe`
+→ verify-check → 通过才把 human.glb+mount.pipe 移到 <out>/ 并
+打印 bob json 与 `build ok`；失败不产出最终文件（开跑先删旧
+finals，防旧产物冒充新成功）。selftest/mcp 直通 hb_cli（mcp
+继承 stdin/stdout）。hb_cli 直跑 doctor/spec/build 大声指路
+驱动，不假成功。
+
+### 新增/改动
+- `tools/humanoc.ml` 新建：驱动（捕获走临时文件防管道死锁；
+  mcp/spec/selftest 继承 stdio）。
+- `crates/hb_plugins_bob/src/bob_json.rt` 新建：bob --json
+  解析器（1.3.3 形态：parts 为对象映射，components=1/genus=0/
+  warnings 空时省略；未知字段跳过，错类型/重复字段/截断/尾随
+  垃圾大声失败）+ verify_report（pipeline Verify 规则
+  fail-closed：缺/未知/重复部件、不 watertight、pieces≠1、
+  volume≤0、faces=0、bbox 倒置/非有限、警告、ok=false）。
+- `crates/hb_plugins_bob/src/project.rt` 新建：humanoc-project/1
+  行式 key=value 解析（schema 必填；character_id/topology/
+  params_hash/height/clip 可选有默认，clip=none 走 pose；
+  part=name:file:preset:r,g,b[:bone]；未知键/坏行/重复键/重复
+  部件/部件文件逃逸工程目录大声失败）→ BuildSnapshot。
+- `crates/hb_cli/{args,main}.rt`：内部四命令 + selftest 命令；
+  ProcessRunner spawn 假缝删除。lib.rt 接 bob_json/project
+  自测；pipeline/bob_cli 注释同步驱动形态。
+- `examples/smoke.humanoc` + `examples/body.obj`：自造
+  watertight 盒体 0.4×0.25×1.7m，外向 winding（volume>0）。
+- README/SKILL 用法改真形态（OCaml 驱动入口）。
+
+### 负向探针（进 selftest，协调者编译真跑）
+坏 spec topic（bob_cli 既有）、未知工程键/缺 schema/重复部件/
+逃逸文件/颜色越界（project）、verify 缺部件/未知/重复/漏水/
+警告/volume 负/pieces=2/ok=false、bob json 截断/null volume/
+watertight 字符串/尾随垃圾/重复字段（bob_json）、内部命令
+flag 错位（args）。
+
+### 实测（本轮，bob 1.3.3 真二进制）
+- pose(rig) 零参：skeleton+pose+box|bind|mat+camera/render
+  eval --json ok，watertight，volume 0.17。
+- 烟雾等价 pipe（clips idle/cycle/load body.obj|bind|mat/
+  camera/render）：ok，faces 12，watertight，volume 0.1709，
+  无 warnings，GLB 写出。
+- 驱动胶水以 /tmp 桩 hb_cli + 真 bob 真跑 doctor/spec rig/
+  build 全通（human.glb 48KB 落位、mount.pipe 导出）；Rattle
+  侧语义待协调者编译后以真 hb_cli 复跑。
+
+### 计数（线8独立口径）
+- blocked 销账 4：spawn（OCaml 驱动解）、bob --json 解析器、
+  pose(rig) 形态（实测销）、doctor 版本子串判断（首行精确
+  解析销）。
+- blocked 残余：hb_app 组装（editor/batch/MCP App 工具仍 loud
+  not-implemented）、Extract 数据源（build 现为工程文件声明
+  部件的烟雾形态，不冒充人体参数构建完成）、Inspector 种子
+  表、MCP 逐工具 schema/真 JSON 解析器、humanoit 55 未复核。
+- 真差异：本轮无新扫描（用户改打法：直接写直接测）；回退 0
+  （待协调者编译/selftest/真入口复跑确认后定版）。

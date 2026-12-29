@@ -1,0 +1,738 @@
+// Parser for `bob eval --json` output (bob 1.3.3 shape, verified
+// against the real binary and bob/src/cli.rt part_json/tell):
+//
+//   {"ok":true,"elapsed_ms":0,
+//    "parts":{"body":{"faces":12,"watertight":true,"volume":0.17,
+//      "bbox_min":[-0.2,-0.125,0],"bbox_max":[0.2,0.125,1.7],
+//      "material":"skin"}},
+//    "warnings":[...],"written":["human.glb"]}
+//
+// Compact form omits "components" when 1 and "genus" when 0, omits
+// "warnings"/"log"/"written" when empty. Error form is
+// {"ok":false,"error":"..."}. Unknown fields are skipped (bob may add
+// fields); known fields with the wrong type, duplicate fields,
+// truncated input and trailing junk are loud errors, never defaults.
+// Verify rules mirror pipeline::Pipeline::verify, fail-closed.
+
+use crate::pipeline::PartCheck;
+use crate::snapshot::{MountError, MountResult};
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobReport {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub parts: Vec<PartCheck>,
+    pub warnings: Vec<String>,
+}
+
+fn str_of(s: &str) -> String {
+    let mut out = String::new();
+    out.push_str(s);
+    out
+}
+
+fn peek(b: &[u8], pos: usize) -> u8 {
+    if pos < b.len() { b[pos] } else { 0 }
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len()
+        && (b[*pos] == b' ' || b[*pos] == b'\t' || b[*pos] == b'\n' || b[*pos] == b'\r')
+    {
+        *pos += 1;
+    }
+}
+
+fn expect(b: &[u8], pos: &mut usize, want: u8, what: &str) -> MountResult<()> {
+    skip_ws(b, pos);
+    if peek(b, *pos) != want {
+        return Err(MountError::named("bob json: expected", what));
+    }
+    *pos += 1;
+    Ok(())
+}
+
+fn encode_utf8(out: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push(0xC0 | ((cp >> 6) as u8));
+        out.push(0x80 | ((cp & 0x3F) as u8));
+    } else if cp < 0x10000 {
+        out.push(0xE0 | ((cp >> 12) as u8));
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((cp & 0x3F) as u8));
+    } else {
+        out.push(0xF0 | ((cp >> 18) as u8));
+        out.push(0x80 | (((cp >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((cp >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((cp & 0x3F) as u8));
+    }
+}
+
+fn hex4(b: &[u8], pos: &mut usize) -> MountResult<u32> {
+    let mut v: u32 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let c = peek(b, *pos);
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u32
+        } else if c >= b'a' && c <= b'f' {
+            (c - b'a') as u32 + 10
+        } else if c >= b'A' && c <= b'F' {
+            (c - b'A') as u32 + 10
+        } else {
+            return Err(MountError::new("bob json: bad \\u escape"));
+        };
+        v = v * 16 + d;
+        *pos += 1;
+        i += 1;
+    }
+    Ok(v)
+}
+
+fn parse_string(b: &[u8], pos: &mut usize) -> MountResult<String> {
+    skip_ws(b, pos);
+    if peek(b, *pos) != b'"' {
+        return Err(MountError::new("bob json: expected string"));
+    }
+    *pos += 1;
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        if *pos >= b.len() {
+            return Err(MountError::new("bob json: unterminated string"));
+        }
+        let c = b[*pos];
+        *pos += 1;
+        if c == b'"' {
+            break;
+        }
+        if c < 0x20 {
+            return Err(MountError::new("bob json: control character in string"));
+        }
+        if c != b'\\' {
+            bytes.push(c);
+            continue;
+        }
+        if *pos >= b.len() {
+            return Err(MountError::new("bob json: unterminated escape"));
+        }
+        let e = b[*pos];
+        *pos += 1;
+        match e {
+            b'"' => bytes.push(b'"'),
+            b'\\' => bytes.push(b'\\'),
+            b'/' => bytes.push(b'/'),
+            b'b' => bytes.push(8),
+            b'f' => bytes.push(12),
+            b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
+            b't' => bytes.push(b'\t'),
+            b'u' => {
+                let mut cp = hex4(b, pos)?;
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    // High surrogate: a low one must follow.
+                    if peek(b, *pos) == b'\\' && peek(b, *pos + 1) == b'u' {
+                        *pos += 2;
+                        let lo = hex4(b, pos)?;
+                        if lo < 0xDC00 || lo > 0xDFFF {
+                            return Err(MountError::new("bob json: bad surrogate pair"));
+                        }
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    } else {
+                        return Err(MountError::new("bob json: lone surrogate"));
+                    }
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    return Err(MountError::new("bob json: lone surrogate"));
+                }
+                encode_utf8(&mut bytes, cp);
+            }
+            _ => return Err(MountError::new("bob json: bad escape")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Strict JSON number at the cursor; also used (whole-string) by the
+/// project parser so there is one number grammar in the crate.
+fn parse_number(b: &[u8], pos: &mut usize) -> MountResult<f64> {
+    skip_ws(b, pos);
+    let start = *pos;
+    let mut neg = false;
+    if peek(b, *pos) == b'-' {
+        neg = true;
+        *pos += 1;
+    }
+    let mut value = 0.0;
+    let mut digits = 0;
+    while peek(b, *pos) >= b'0' && peek(b, *pos) <= b'9' {
+        value = value * 10.0 + (b[*pos] - b'0') as f64;
+        *pos += 1;
+        digits += 1;
+    }
+    if digits == 0 {
+        return Err(MountError::new("bob json: expected number"));
+    }
+    if peek(b, *pos) == b'.' {
+        *pos += 1;
+        let mut scale = 0.1;
+        let mut frac_digits = 0;
+        while peek(b, *pos) >= b'0' && peek(b, *pos) <= b'9' {
+            value += (b[*pos] - b'0') as f64 * scale;
+            scale /= 10.0;
+            *pos += 1;
+            frac_digits += 1;
+        }
+        if frac_digits == 0 {
+            return Err(MountError::new("bob json: number ends in '.'"));
+        }
+    }
+    if peek(b, *pos) == b'e' || peek(b, *pos) == b'E' {
+        *pos += 1;
+        let mut exp_neg = false;
+        if peek(b, *pos) == b'-' || peek(b, *pos) == b'+' {
+            exp_neg = b[*pos] == b'-';
+            *pos += 1;
+        }
+        let mut exp: i32 = 0;
+        let mut exp_digits = 0;
+        while peek(b, *pos) >= b'0' && peek(b, *pos) <= b'9' {
+            exp = exp * 10 + (b[*pos] - b'0') as i32;
+            if exp > 400 {
+                return Err(MountError::new("bob json: exponent out of range"));
+            }
+            *pos += 1;
+            exp_digits += 1;
+        }
+        if exp_digits == 0 {
+            return Err(MountError::new("bob json: exponent has no digits"));
+        }
+        let mut i = 0;
+        while i < exp {
+            if exp_neg { value /= 10.0; } else { value *= 10.0; }
+            i += 1;
+        }
+    }
+    if *pos == start {
+        return Err(MountError::new("bob json: expected number"));
+    }
+    let out = if neg { -value } else { value };
+    if !out.is_finite() {
+        return Err(MountError::new("bob json: non-finite number"));
+    }
+    Ok(out)
+}
+
+/// Whole-string number for the .humanoc project format; trailing junk
+/// is rejected, unlike the cursor form above.
+pub fn parse_f64_str(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut pos = 0;
+    match parse_number(b, &mut pos) {
+        Ok(v) => {
+            skip_ws(b, &mut pos);
+            if pos == b.len() { Some(v) } else { None }
+        }
+        Err(_) => None,
+    }
+}
+
+fn parse_literal(b: &[u8], pos: &mut usize, word: &str) -> MountResult<()> {
+    skip_ws(b, pos);
+    let w = word.as_bytes();
+    let mut i = 0;
+    while i < w.len() {
+        if peek(b, *pos + i) != w[i] {
+            return Err(MountError::named("bob json: expected", word));
+        }
+        i += 1;
+    }
+    *pos += w.len();
+    Ok(())
+}
+
+fn parse_bool(b: &[u8], pos: &mut usize) -> MountResult<bool> {
+    skip_ws(b, pos);
+    if peek(b, *pos) == b't' {
+        parse_literal(b, pos, "true")?;
+        Ok(true)
+    } else if peek(b, *pos) == b'f' {
+        parse_literal(b, pos, "false")?;
+        Ok(false)
+    } else {
+        Err(MountError::new("bob json: expected boolean"))
+    }
+}
+
+/// Skip an unknown field's value; depth-capped so hostile nesting
+/// fails loudly instead of overflowing the stack.
+fn skip_value(b: &[u8], pos: &mut usize, depth: u32) -> MountResult<()> {
+    if depth > 64 {
+        return Err(MountError::new("bob json: nesting too deep"));
+    }
+    skip_ws(b, pos);
+    match peek(b, *pos) {
+        b'"' => {
+            parse_string(b, pos)?;
+            Ok(())
+        }
+        b'{' => {
+            *pos += 1;
+            skip_ws(b, pos);
+            if peek(b, *pos) == b'}' {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                parse_string(b, pos)?;
+                expect(b, pos, b':', "':'")?;
+                skip_value(b, pos, depth + 1)?;
+                skip_ws(b, pos);
+                if peek(b, *pos) == b',' {
+                    *pos += 1;
+                } else if peek(b, *pos) == b'}' {
+                    *pos += 1;
+                    return Ok(());
+                } else {
+                    return Err(MountError::new("bob json: expected ',' or '}'"));
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_ws(b, pos);
+            if peek(b, *pos) == b']' {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                skip_value(b, pos, depth + 1)?;
+                skip_ws(b, pos);
+                if peek(b, *pos) == b',' {
+                    *pos += 1;
+                } else if peek(b, *pos) == b']' {
+                    *pos += 1;
+                    return Ok(());
+                } else {
+                    return Err(MountError::new("bob json: expected ',' or ']'"));
+                }
+            }
+        }
+        b't' | b'f' => {
+            parse_bool(b, pos)?;
+            Ok(())
+        }
+        b'n' => parse_literal(b, pos, "null"),
+        _ => {
+            parse_number(b, pos)?;
+            Ok(())
+        }
+    }
+}
+
+fn to_u64(what: &str, v: f64) -> MountResult<u64> {
+    if v < 0.0 || v > 9007199254740991.0 || (v as u64) as f64 != v {
+        return Err(MountError::named("bob json: not a count", what));
+    }
+    Ok(v as u64)
+}
+
+fn parse_vec3(b: &[u8], pos: &mut usize, what: &str) -> MountResult<(f64, f64, f64)> {
+    expect(b, pos, b'[', "'['")?;
+    let x = parse_number(b, pos)?;
+    expect(b, pos, b',', "','")?;
+    let y = parse_number(b, pos)?;
+    expect(b, pos, b',', "','")?;
+    let z = parse_number(b, pos)?;
+    skip_ws(b, pos);
+    if peek(b, *pos) != b']' {
+        return Err(MountError::named("bob json: bbox must have 3 numbers", what));
+    }
+    *pos += 1;
+    Ok((x, y, z))
+}
+
+fn parse_part(b: &[u8], pos: &mut usize, name: &str) -> MountResult<PartCheck> {
+    expect(b, pos, b'{', "'{'")?;
+    let mut faces: Option<u64> = None;
+    let mut watertight: Option<bool> = None;
+    let mut pieces: Option<u64> = None;
+    let mut genus: Option<u64> = None;
+    let mut volume: Option<f64> = None;
+    let mut bbox_min: Option<(f64, f64, f64)> = None;
+    let mut bbox_max: Option<(f64, f64, f64)> = None;
+    skip_ws(b, pos);
+    if peek(b, *pos) == b'}' {
+        *pos += 1;
+    } else {
+        loop {
+            let key = parse_string(b, pos)?;
+            expect(b, pos, b':', "':'")?;
+            match key.as_str() {
+                "faces" => {
+                    if faces.is_some() {
+                        return Err(MountError::named("bob json: duplicate faces", name));
+                    }
+                    faces = Some(to_u64("faces", parse_number(b, pos)?)?);
+                }
+                "watertight" => {
+                    if watertight.is_some() {
+                        return Err(MountError::named("bob json: duplicate watertight", name));
+                    }
+                    watertight = Some(parse_bool(b, pos)?);
+                }
+                "components" => {
+                    if pieces.is_some() {
+                        return Err(MountError::named("bob json: duplicate components", name));
+                    }
+                    pieces = Some(to_u64("components", parse_number(b, pos)?)?);
+                }
+                "genus" => {
+                    if genus.is_some() {
+                        return Err(MountError::named("bob json: duplicate genus", name));
+                    }
+                    genus = Some(to_u64("genus", parse_number(b, pos)?)?);
+                }
+                "volume" => {
+                    if volume.is_some() {
+                        return Err(MountError::named("bob json: duplicate volume", name));
+                    }
+                    volume = Some(parse_number(b, pos)?);
+                }
+                "bbox_min" => {
+                    if bbox_min.is_some() {
+                        return Err(MountError::named("bob json: duplicate bbox_min", name));
+                    }
+                    bbox_min = Some(parse_vec3(b, pos, "bbox_min")?);
+                }
+                "bbox_max" => {
+                    if bbox_max.is_some() {
+                        return Err(MountError::named("bob json: duplicate bbox_max", name));
+                    }
+                    bbox_max = Some(parse_vec3(b, pos, "bbox_max")?);
+                }
+                _ => skip_value(b, pos, 0)?,
+            }
+            skip_ws(b, pos);
+            if peek(b, *pos) == b',' {
+                *pos += 1;
+            } else if peek(b, *pos) == b'}' {
+                *pos += 1;
+                break;
+            } else {
+                return Err(MountError::named("bob json: bad part object", name));
+            }
+        }
+    }
+    // faces/watertight/volume/bbox are always emitted by bob; their
+    // absence is drift, not a default. components/genus are the two
+    // documented omissions (1 and 0).
+    let faces = match faces {
+        Some(v) => v,
+        None => return Err(MountError::named("bob json: part missing faces", name)),
+    };
+    let watertight = match watertight {
+        Some(v) => v,
+        None => return Err(MountError::named("bob json: part missing watertight", name)),
+    };
+    let volume = match volume {
+        Some(v) => v,
+        None => return Err(MountError::named("bob json: part missing volume", name)),
+    };
+    let bbox_min = match bbox_min {
+        Some(v) => v,
+        None => return Err(MountError::named("bob json: part missing bbox_min", name)),
+    };
+    let bbox_max = match bbox_max {
+        Some(v) => v,
+        None => return Err(MountError::named("bob json: part missing bbox_max", name)),
+    };
+    Ok(PartCheck {
+        name: str_of(name),
+        faces,
+        watertight,
+        pieces: match pieces { Some(v) => v, None => 1 },
+        genus: match genus { Some(v) => v, None => 0 },
+        volume,
+        bbox_min,
+        bbox_max,
+    })
+}
+
+fn parse_parts(b: &[u8], pos: &mut usize) -> MountResult<Vec<PartCheck>> {
+    expect(b, pos, b'{', "'{'")?;
+    let mut parts: Vec<PartCheck> = Vec::new();
+    skip_ws(b, pos);
+    if peek(b, *pos) == b'}' {
+        *pos += 1;
+        return Ok(parts);
+    }
+    loop {
+        let name = parse_string(b, pos)?;
+        expect(b, pos, b':', "':'")?;
+        // Duplicate part keys are kept as two rows so verify_report
+        // rejects them; collapsing here would hide a failing row.
+        let part = parse_part(b, pos, name.as_str())?;
+        parts.push(part);
+        skip_ws(b, pos);
+        if peek(b, *pos) == b',' {
+            *pos += 1;
+        } else if peek(b, *pos) == b'}' {
+            *pos += 1;
+            return Ok(parts);
+        } else {
+            return Err(MountError::new("bob json: bad parts object"));
+        }
+    }
+}
+
+fn parse_warnings(b: &[u8], pos: &mut usize) -> MountResult<Vec<String>> {
+    expect(b, pos, b'[', "'['")?;
+    let mut out: Vec<String> = Vec::new();
+    skip_ws(b, pos);
+    if peek(b, *pos) == b']' {
+        *pos += 1;
+        return Ok(out);
+    }
+    loop {
+        out.push(parse_string(b, pos)?);
+        skip_ws(b, pos);
+        if peek(b, *pos) == b',' {
+            *pos += 1;
+        } else if peek(b, *pos) == b']' {
+            *pos += 1;
+            return Ok(out);
+        } else {
+            return Err(MountError::new("bob json: bad warnings array"));
+        }
+    }
+}
+
+/// Parse one `bob eval --json` report. Exactly one JSON object;
+/// anything after it (a second line, junk) is a loud error.
+pub fn parse_report(text: &str) -> MountResult<BobReport> {
+    let b = text.as_bytes();
+    let mut pos = 0;
+    expect(b, &mut pos, b'{', "'{'")?;
+    let mut ok: Option<bool> = None;
+    let mut error: Option<String> = None;
+    let mut parts: Option<Vec<PartCheck>> = None;
+    let mut warnings: Option<Vec<String>> = None;
+    skip_ws(b, &mut pos);
+    if peek(b, pos) == b'}' {
+        pos += 1;
+    } else {
+        loop {
+            let key = parse_string(b, &mut pos)?;
+            expect(b, &mut pos, b':', "':'")?;
+            match key.as_str() {
+                "ok" => {
+                    if ok.is_some() {
+                        return Err(MountError::new("bob json: duplicate ok"));
+                    }
+                    ok = Some(parse_bool(b, &mut pos)?);
+                }
+                "error" => {
+                    if error.is_some() {
+                        return Err(MountError::new("bob json: duplicate error"));
+                    }
+                    error = Some(parse_string(b, &mut pos)?);
+                }
+                "parts" => {
+                    if parts.is_some() {
+                        return Err(MountError::new("bob json: duplicate parts"));
+                    }
+                    parts = Some(parse_parts(b, &mut pos)?);
+                }
+                "warnings" => {
+                    if warnings.is_some() {
+                        return Err(MountError::new("bob json: duplicate warnings"));
+                    }
+                    warnings = Some(parse_warnings(b, &mut pos)?);
+                }
+                _ => skip_value(b, &mut pos, 0)?,
+            }
+            skip_ws(b, &mut pos);
+            if peek(b, pos) == b',' {
+                pos += 1;
+            } else if peek(b, pos) == b'}' {
+                pos += 1;
+                break;
+            } else {
+                return Err(MountError::new("bob json: bad top-level object"));
+            }
+        }
+    }
+    skip_ws(b, &mut pos);
+    if pos != b.len() {
+        return Err(MountError::new("bob json: trailing data after report"));
+    }
+    let ok = match ok {
+        Some(v) => v,
+        None => return Err(MountError::new("bob json: report missing ok")),
+    };
+    if ok && parts.is_none() {
+        return Err(MountError::new("bob json: ok report missing parts"));
+    }
+    Ok(BobReport {
+        ok,
+        error,
+        parts: match parts { Some(v) => v, None => Vec::new() },
+        warnings: match warnings { Some(v) => v, None => Vec::new() },
+    })
+}
+
+/// Fail-closed Verify against the expected (manifest) part names,
+/// mirroring pipeline Verify: bob not ok, any warning, missing /
+/// unknown / duplicate part, not watertight, pieces != 1,
+/// volume <= 0 or non-finite, faces == 0, inverted or non-finite
+/// bbox all fail. Returns the checked part count.
+pub fn verify_report(expected: &[String], report: &BobReport) -> MountResult<usize> {
+    if expected.is_empty() {
+        return Err(MountError::new("verify: no expected parts"));
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if expected[i].is_empty() {
+            return Err(MountError::new("verify: empty expected part name"));
+        }
+        let mut j = i + 1;
+        while j < expected.len() {
+            if expected[j] == expected[i] {
+                return Err(MountError::named(
+                    "verify: duplicate expected part", expected[i].as_str()));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    if !report.ok {
+        return Err(match &report.error {
+            Some(e) => MountError::named("bob eval failed", e.as_str()),
+            None => MountError::new("bob eval failed (ok=false, no error text)"),
+        });
+    }
+    if !report.warnings.is_empty() {
+        return Err(MountError::named(
+            "bob warning (fail-closed)", report.warnings[0].as_str()));
+    }
+    i = 0;
+    while i < report.parts.len() {
+        let c = &report.parts[i];
+        let mut known = false;
+        let mut j = 0;
+        while j < expected.len() {
+            if expected[j] == c.name {
+                known = true;
+            }
+            j += 1;
+        }
+        if !known {
+            return Err(MountError::named("bob report has unknown part", c.name.as_str()));
+        }
+        let mut k = i + 1;
+        while k < report.parts.len() {
+            if report.parts[k].name == c.name {
+                return Err(MountError::named("bob report duplicates part", c.name.as_str()));
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    let mut checked = 0;
+    i = 0;
+    while i < expected.len() {
+        let name = expected[i].as_str();
+        let mut found: Option<&PartCheck> = None;
+        let mut j = 0;
+        while j < report.parts.len() {
+            if report.parts[j].name.as_str() == name {
+                found = Some(&report.parts[j]);
+            }
+            j += 1;
+        }
+        let c = match found {
+            Some(c) => c,
+            None => return Err(MountError::named("bob report missing part", name)),
+        };
+        checked += 1;
+        if !c.watertight {
+            return Err(MountError::named("part is not watertight", name));
+        }
+        if c.pieces != 1 {
+            return Err(MountError::named("part pieces != 1", name));
+        }
+        if !(c.volume > 0.0) || !c.volume.is_finite() {
+            return Err(MountError::named("part volume <= 0", name));
+        }
+        if c.faces == 0 {
+            return Err(MountError::named("part has no faces", name));
+        }
+        if !c.bbox_min.0.is_finite() || !c.bbox_min.1.is_finite() || !c.bbox_min.2.is_finite()
+            || !c.bbox_max.0.is_finite() || !c.bbox_max.1.is_finite() || !c.bbox_max.2.is_finite()
+        {
+            return Err(MountError::named("part bbox non-finite", name));
+        }
+        if c.bbox_max.0 < c.bbox_min.0 || c.bbox_max.1 < c.bbox_min.1
+            || c.bbox_max.2 < c.bbox_min.2
+        {
+            return Err(MountError::named("part bbox inverted", name));
+        }
+        i += 1;
+    }
+    Ok(checked)
+}
+
+const GOOD: &str = "{\"ok\":true,\"elapsed_ms\":0,\"parts\":{\"body\":{\"faces\":12,\"watertight\":true,\"volume\":0.17,\"bbox_min\":[-0.2,-0.125,0],\"bbox_max\":[0.2,0.125,1.7],\"material\":\"skin\"}},\"written\":[\"human.glb\"]}";
+
+pub fn selftest() -> MountResult<()> {
+    let report = parse_report(GOOD)?;
+    if !report.ok || report.parts.len() != 1 || report.parts[0].pieces != 1
+        || report.parts[0].genus != 0 || !report.warnings.is_empty()
+    {
+        return Err(MountError::new("selftest: bob json good report parsed wrong"));
+    }
+    let expected = [str_of("body")];
+    if verify_report(&expected, &report)? != 1 {
+        return Err(MountError::new("selftest: bob json verify count wrong"));
+    }
+    // Missing part, unknown part and duplicate rows all fail.
+    if verify_report(&[str_of("body"), str_of("eyes")], &report).is_ok()
+        || verify_report(&[str_of("eyes")], &report).is_ok()
+    {
+        return Err(MountError::new("selftest: verify missing/unknown part accepted"));
+    }
+    let dup = parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":12,\"watertight\":true,\"volume\":1,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]},\"body\":{\"faces\":12,\"watertight\":true,\"volume\":1,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]}}}")?;
+    if verify_report(&expected, &dup).is_ok() {
+        return Err(MountError::new("selftest: verify duplicate part accepted"));
+    }
+    // Leak, warning, negative volume (OBJ winding flipped) fail.
+    let leak = parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":11,\"watertight\":false,\"volume\":0.17,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1],\"boundary_edges\":4}}}")?;
+    let warned = parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":12,\"watertight\":true,\"volume\":0.17,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]}},\"warnings\":[\"body: something\"]}")?;
+    let flipped = parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":12,\"watertight\":true,\"volume\":-0.17,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]}}}")?;
+    let pieces = parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":24,\"watertight\":true,\"components\":2,\"volume\":0.17,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]}}}")?;
+    if verify_report(&expected, &leak).is_ok()
+        || verify_report(&expected, &warned).is_ok()
+        || verify_report(&expected, &flipped).is_ok()
+        || verify_report(&expected, &pieces).is_ok()
+    {
+        return Err(MountError::new("selftest: verify leak/warning/volume/pieces accepted"));
+    }
+    // bob-side failure is a verify failure with bob's error text.
+    let failed = parse_report("{\"ok\":false,\"error\":\"line 3: no such file\"}")?;
+    if verify_report(&expected, &failed).is_ok() {
+        return Err(MountError::new("selftest: verify ok=false accepted"));
+    }
+    // Malformed reports fail at parse: truncated, null volume,
+    // watertight as string, trailing junk, duplicate field.
+    if parse_report("{\"ok\":true,\"parts\":{").is_ok()
+        || parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":12,\"watertight\":true,\"volume\":null,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]}}}").is_ok()
+        || parse_report("{\"ok\":true,\"parts\":{\"body\":{\"faces\":12,\"watertight\":\"yes\",\"volume\":1,\"bbox_min\":[0,0,0],\"bbox_max\":[1,1,1]}}}").is_ok()
+        || parse_report("{\"ok\":true,\"parts\":{}} extra").is_ok()
+        || parse_report("{\"ok\":true,\"ok\":true,\"parts\":{}}").is_ok()
+        || parse_report("{\"parts\":{}}").is_ok()
+    {
+        return Err(MountError::new("selftest: malformed bob json accepted"));
+    }
+    Ok(())
+}

@@ -1,0 +1,379 @@
+// `.humanoc` project file, schema humanoc-project/1: line-oriented
+// key=value, `#` comments and blank lines ignored. This is the
+// declared-parts smoke shape of build: parts name baked mesh files
+// beside the project; it is NOT the parametric human build (Extract
+// from ECS/params is still blocked, see the line-8 ledger). Unknown
+// keys, bad lines, duplicate scalar keys and duplicate parts fail
+// loudly; nothing is clamped or dropped.
+//
+//   schema=humanoc-project/1            (required, exactly this)
+//   character_id=1                      (default 1)
+//   topology=mpfb-base/1                (default mpfb-base/1)
+//   params_hash=smoke                   (default unhashed)
+//   height=1.7                          (default 1.7, metres)
+//   clip=idle                           (default idle; none = pose)
+//   part=body:body.obj:skin:0.79,0.56,0.42
+//   part=eyes:eyes.obj::0.07,0.07,0.07:head   (empty preset, bone)
+//
+// part=name:file:preset:r,g,b[:bone]; file is relative to the
+// project file and may not escape it (`..`, absolute paths and
+// backslashes are rejected).
+
+use crate::automation::PROJECT_SCHEMA;
+use crate::bob_json::parse_f64_str;
+use crate::snapshot::{
+    BuildSnapshot, CameraSpec, ClipSpec, MaterialSpec, MountError, MountPart, MountResult,
+    PartKind, RenderSpec, RigSpec,
+};
+
+fn str_of(s: &str) -> String {
+    let mut out = String::new();
+    out.push_str(s);
+    out
+}
+
+fn trim(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut a = 0;
+    let mut z = b.len();
+    while a < z && (b[a] == b' ' || b[a] == b'\t' || b[a] == b'\r') {
+        a += 1;
+    }
+    while z > a && (b[z - 1] == b' ' || b[z - 1] == b'\t' || b[z - 1] == b'\r') {
+        z -= 1;
+    }
+    String::from_utf8_lossy(&b[a..z]).into_owned()
+}
+
+pub fn split_lines(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\n' {
+            out.push(String::from_utf8_lossy(&b[start..i]).into_owned());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < b.len() {
+        out.push(String::from_utf8_lossy(&b[start..b.len()]).into_owned());
+    }
+    out
+}
+
+fn split_char(s: &str, sep: u8) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == sep {
+            out.push(String::from_utf8_lossy(&b[start..i]).into_owned());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(String::from_utf8_lossy(&b[start..b.len()]).into_owned());
+    out
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] < b'0' || b[i] > b'9' {
+            return None;
+        }
+        let d = (b[i] - b'0') as u64;
+        if v > (u64::MAX - d) / 10 {
+            return None;
+        }
+        v = v * 10 + d;
+        i += 1;
+    }
+    Some(v)
+}
+
+/// Part source file: a relative mesh path that stays beside the
+/// project. The driver copies it into staging under the same name,
+/// so spaces and shell/quote characters are rejected here, once.
+fn check_source_file(file: &str) -> MountResult<()> {
+    if file.is_empty() || file.starts_with('/') || file.starts_with('.') {
+        return Err(MountError::named("part file must be a relative path", file));
+    }
+    let b = file.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9') || c == b'-' || c == b'_' || c == b'.'
+            || c == b'/';
+        if !ok {
+            return Err(MountError::named("bad character in part file", file));
+        }
+        if c == b'.' && i + 1 < b.len() && b[i + 1] == b'.' {
+            return Err(MountError::named("part file may not contain ..", file));
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            return Err(MountError::named("part file may not contain //", file));
+        }
+        i += 1;
+    }
+    if file.ends_with('/') {
+        return Err(MountError::named("part file ends in /", file));
+    }
+    // Mesh formats bob load() reads (spec @cli READS list).
+    let exts: [&str; 7] = [".obj", ".stl", ".ply", ".off", ".3mf", ".glb", ".gltf"];
+    let mut e = 0;
+    let mut known = false;
+    while e < exts.len() {
+        if file.ends_with(exts[e]) && file.len() > exts[e].len() {
+            known = true;
+        }
+        e += 1;
+    }
+    if !known {
+        return Err(MountError::named("part file is not a bob mesh format", file));
+    }
+    Ok(())
+}
+
+fn check_preset(preset: &str) -> MountResult<()> {
+    // "" = plain colour; bob presets are lowercase words (skin,
+    // brushed_steel, red_plastic, ...). Anything else is a typo that
+    // bob would reject later; reject it here with the part context.
+    let b = preset.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')) {
+            return Err(MountError::named("bad material preset", preset));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_part(value: &str) -> MountResult<MountPart> {
+    let fields = split_char(value, b':');
+    if fields.len() != 4 && fields.len() != 5 {
+        return Err(MountError::named(
+            "part must be name:file:preset:r,g,b[:bone]", value));
+    }
+    let name = trim(fields[0].as_str());
+    let file = trim(fields[1].as_str());
+    let preset = trim(fields[2].as_str());
+    check_source_file(file.as_str())?;
+    check_preset(preset.as_str())?;
+    let rgb = split_char(trim(fields[3].as_str()).as_str(), b',');
+    if rgb.len() != 3 {
+        return Err(MountError::named("part colour must be r,g,b", value));
+    }
+    let mut color = (0.0, 0.0, 0.0);
+    let mut i = 0;
+    while i < 3 {
+        let v = match parse_f64_str(trim(rgb[i].as_str()).as_str()) {
+            Some(v) => v,
+            None => return Err(MountError::named("bad part colour number", rgb[i].as_str())),
+        };
+        if i == 0 { color.0 = v; } else if i == 1 { color.1 = v; } else { color.2 = v; }
+        i += 1;
+    }
+    let mut bind_bones: Vec<String> = Vec::new();
+    if fields.len() == 5 {
+        let bone = trim(fields[4].as_str());
+        if bone.is_empty() {
+            return Err(MountError::named("part bone is empty", value));
+        }
+        bind_bones.push(bone);
+    }
+    let mut material = MaterialSpec::plain(color);
+    material.preset = preset;
+    Ok(MountPart {
+        name,
+        kind: PartKind::Body,
+        source_file: file,
+        bind_bones,
+        material,
+        visible: true,
+        lod: 0,
+        allow_multi_piece: false,
+    })
+}
+
+/// Parse a whole project file into the BuildSnapshot Mount consumes.
+/// Rig is a biped of `height`; camera/render are the smoke defaults
+/// (framing scales with height). Snapshot validation runs at the end,
+/// so identifier/reserved-name/range rules have one home.
+pub fn parse_project(text: &str) -> MountResult<BuildSnapshot> {
+    let mut schema: Option<String> = None;
+    let mut character_id: Option<u64> = None;
+    let mut topology: Option<String> = None;
+    let mut params_hash: Option<String> = None;
+    let mut height: Option<f64> = None;
+    let mut clip: Option<String> = None;
+    let mut parts: Vec<MountPart> = Vec::new();
+    let lines = split_lines(text);
+    let mut li = 0;
+    while li < lines.len() {
+        let line = trim(lines[li].as_str());
+        li += 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let b = line.as_bytes();
+        let mut eq = b.len();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'=' {
+                eq = i;
+                break;
+            }
+            i += 1;
+        }
+        if eq == b.len() {
+            return Err(MountError::named("project line is not key=value", line.as_str()));
+        }
+        let key = trim(String::from_utf8_lossy(&b[0..eq]).into_owned().as_str());
+        let value = trim(
+            String::from_utf8_lossy(&b[eq + 1..b.len()]).into_owned().as_str());
+        if value.is_empty() {
+            return Err(MountError::named("project value is empty", key.as_str()));
+        }
+        match key.as_str() {
+            "schema" => {
+                if schema.is_some() {
+                    return Err(MountError::new("duplicate project key: schema"));
+                }
+                schema = Some(value);
+            }
+            "character_id" => {
+                if character_id.is_some() {
+                    return Err(MountError::new("duplicate project key: character_id"));
+                }
+                character_id = Some(match parse_u64(value.as_str()) {
+                    Some(v) => v,
+                    None => return Err(MountError::named("bad character_id", value.as_str())),
+                });
+            }
+            "topology" => {
+                if topology.is_some() {
+                    return Err(MountError::new("duplicate project key: topology"));
+                }
+                topology = Some(value);
+            }
+            "params_hash" => {
+                if params_hash.is_some() {
+                    return Err(MountError::new("duplicate project key: params_hash"));
+                }
+                params_hash = Some(value);
+            }
+            "height" => {
+                if height.is_some() {
+                    return Err(MountError::new("duplicate project key: height"));
+                }
+                height = Some(match parse_f64_str(value.as_str()) {
+                    Some(v) => v,
+                    None => return Err(MountError::named("bad height", value.as_str())),
+                });
+            }
+            "clip" => {
+                if clip.is_some() {
+                    return Err(MountError::new("duplicate project key: clip"));
+                }
+                clip = Some(value);
+            }
+            "part" => {
+                let part = parse_part(value.as_str())?;
+                let mut j = 0;
+                while j < parts.len() {
+                    if parts[j].name == part.name {
+                        return Err(MountError::named("duplicate part", part.name.as_str()));
+                    }
+                    j += 1;
+                }
+                parts.push(part);
+            }
+            _ => return Err(MountError::named("unknown project key", key.as_str())),
+        }
+    }
+    match &schema {
+        None => return Err(MountError::new("project missing schema=humanoc-project/1")),
+        Some(s) => {
+            if s.as_str() != PROJECT_SCHEMA {
+                return Err(MountError::named("project schema mismatch", s.as_str()));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(MountError::new("project declares no parts"));
+    }
+    let height = match height { Some(v) => v, None => 1.7 };
+    if !(height > 0.0) || !height.is_finite() {
+        return Err(MountError::new("project height must be positive"));
+    }
+    let clip_name = match clip { Some(c) => c, None => str_of("idle") };
+    let mut clips: Vec<ClipSpec> = Vec::new();
+    if clip_name.as_str() != "none" {
+        clips.push(ClipSpec { name: clip_name, seconds: None, once: false });
+    }
+    let snap = BuildSnapshot {
+        character_id: match character_id { Some(v) => v, None => 1 },
+        topology_version: match topology { Some(t) => t, None => str_of("mpfb-base/1") },
+        params_hash: match params_hash { Some(h) => h, None => str_of("unhashed") },
+        parts,
+        rig: Some(RigSpec {
+            kind: str_of("biped"),
+            size: height,
+            joint_overrides: Vec::new(),
+            names: None,
+            root_bone: false,
+        }),
+        clips,
+        camera: Some(CameraSpec {
+            at: (0.35 * height, -1.3 * height, 0.88 * height),
+            look: (0.0, 0.0, 0.53 * height),
+            fov_deg: 35.0,
+        }),
+        render: Some(RenderSpec { width: 640, height: 800, spp: 16, frames: 1, fps: 30 }),
+    };
+    snap.validate()?;
+    Ok(snap)
+}
+
+pub fn selftest() -> MountResult<()> {
+    let good = "# smoke\nschema=humanoc-project/1\nheight=1.7\nclip=idle\npart=body:body.obj:skin:0.79,0.56,0.42\n";
+    let snap = parse_project(good)?;
+    if snap.parts.len() != 1 || snap.character_id != 1 || snap.clips.len() != 1
+        || snap.rig.is_none()
+    {
+        return Err(MountError::new("selftest: project parse wrong"));
+    }
+    // clip=none is the pose(rig) shape (verified against bob 1.3.3).
+    let posed = parse_project(
+        "schema=humanoc-project/1\nclip=none\npart=body:body.obj::0.5,0.5,0.5:head\n")?;
+    if !posed.clips.is_empty() || posed.parts[0].bind_bones.len() != 1 {
+        return Err(MountError::new("selftest: project clip=none/bone parse wrong"));
+    }
+    // Unknown key, missing/wrong schema, duplicate part/key, bad
+    // line, escaping part file and out-of-range colour all fail.
+    if parse_project("schema=humanoc-project/1\nbogus=1\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("part=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/2\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\npart=body:body.obj:skin:0,0,0\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nheight=1.7\nheight=1.8\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nnot a line\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\npart=body:../body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\npart=body:body.obj:skin:1.5,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad project accepted"));
+    }
+    Ok(())
+}

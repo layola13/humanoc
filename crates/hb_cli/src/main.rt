@@ -1,43 +1,46 @@
-// hb_cli — the only IO layer (PLAN.md: only hb_cli and BobCorePlugin
-// touch the outside; BobCorePlugin decides, hb_cli executes).
-// Runners: Headless (doctor/spec/build), Mcp (stdio JSON-RPC), Editor
-// and Batch are declared but fail loudly until hb_app assembly lands —
-// no fake GUI, no fake batch success.
+// hb_cli — Rattle IO layer for line 8. Rattle std has no subprocess
+// API (verified P3: std::process is exit/id/ExitCode only), so bob is
+// spawned by the OCaml driver tools/humanoc.ml (AGENTS.md helper
+// language), never from here. The driver is pure process/file glue;
+// every semantic decision stays in Rattle through this internal
+// stdin protocol:
+//
+//   doctor-check  stdin: `bob version` output, a `#hb-spec-all`
+//                 marker line, then `bob spec all` in full.
+//                 stdout: version, topics, `doctor ok`.
+//   spec-argv     [--bob PATH] [topic]; stdout: the bob argv to
+//                 exec, one element per line (topic validated here).
+//   build-pipe    stdin: .humanoc project text. stdout: `#hb-part
+//                 <name> <source_file>` manifest comment lines, then
+//                 the .pipe from pipe_writer (the only .pipe writer).
+//   verify-check  stdin: `#hb-part ...` manifest lines, a
+//                 `#hb-bob-json` marker line, then `bob eval --json`
+//                 output in full. stdout: `verify ok ...`.
+//
+// Direct doctor/spec/build fail loudly pointing at the driver: a
+// fake success here would hide that nothing ran. Editor/Batch are
+// declared but fail loudly until hb_app assembly lands.
 
 mod args;
 mod mcp;
 
 use hb_plugins_bob::automation::Grant;
 use hb_plugins_bob::bob_cli;
-use hb_plugins_bob::pipeline::{BobOutput, BobRunner};
+use hb_plugins_bob::bob_json;
+use hb_plugins_bob::project;
 use hb_plugins_bob::snapshot::{MountError, MountResult};
 use hb_plugins_bob::BobCorePlugin;
-
-/// Bob spawner seam. P3 verified: Rattle std has no subprocess API
-/// (std::process is exit/id/ExitCode only; confined model), so
-/// spawning bob from hb_cli is BLOCKED, registered in
-/// docs/tracks/line8-bob-editor.md. Fail loudly, never fake output;
-/// argv construction stays in hb_plugins_bob for the day a spawn
-/// surface exists (or an OCaml helper drives bob per AGENTS.md).
-#[derive(Drop)]
-struct ProcessRunner;
-
-impl BobRunner for ProcessRunner {
-    fn run(&self, argv: &[String]) -> MountResult<BobOutput> {
-        if argv.is_empty() {
-            return Err(MountError::new("empty bob argv"));
-        }
-        let mut msg = String::new();
-        msg.push_str("blocked: Rattle std has no subprocess spawn; cannot run ");
-        msg.push_str(argv[0].as_str());
-        Err(MountError { message: msg })
-    }
-}
 
 fn say(s: &str) {
     use std::io::Write;
     let _ = std::io::stdout().write_all(s.as_bytes());
     let _ = std::io::stdout().write_all(b"\n");
+}
+
+fn say_raw(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().flush();
 }
 
 fn fail(s: &str) -> ! {
@@ -47,38 +50,100 @@ fn fail(s: &str) -> ! {
     std::process::exit(1)
 }
 
-fn doctor(cli: &args::Cli) -> MountResult<()> {
-    let plugin = BobCorePlugin::new(cli.bob_path.as_str());
-    let runner = ProcessRunner;
-    let version = runner.run(&bob_cli::version_argv(cli.bob_path.as_str()))?;
-    if version.exit_code != 0 {
-        return Err(MountError::new("bob version failed"));
+fn read_stdin() -> String {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut out = String::new();
+    for line in stdin.lock().lines() {
+        match line {
+            Ok(l) => {
+                out.push_str(l.as_str());
+                out.push_str("\n");
+            }
+            Err(_) => fail("reading stdin failed"),
+        }
     }
-    say(version.stdout.as_str());
-    if !bob_cli::contains(version.stdout.as_str(), plugin.tested_bob_version) {
-        say("warning: bob version differs from tested version; spec drift check follows");
+    out
+}
+
+/// Split stdin at an exact marker line; both halves must be present
+/// and non-empty, or the driver fed us the wrong thing.
+fn split_marker(text: &str, marker: &str) -> MountResult<(String, String)> {
+    let lines = project::split_lines(text);
+    let mut before = String::new();
+    let mut after = String::new();
+    let mut seen = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if !seen && lines[i].as_str() == marker {
+            seen = true;
+        } else if seen {
+            after.push_str(lines[i].as_str());
+            after.push_str("\n");
+        } else {
+            before.push_str(lines[i].as_str());
+            before.push_str("\n");
+        }
+        i += 1;
     }
-    let spec = runner.run(&bob_cli::spec_argv(cli.bob_path.as_str(), Some("all"))?)?;
-    if spec.exit_code != 0 {
-        return Err(MountError::new("bob spec all failed"));
+    if !seen {
+        return Err(MountError::named("stdin missing marker line", marker));
     }
-    bob_cli::check_capabilities(spec.stdout.as_str())?;
-    let topics = bob_cli::parse_spec_topics(spec.stdout.as_str());
+    if before.is_empty() || after.is_empty() {
+        return Err(MountError::named("stdin half empty around marker", marker));
+    }
+    Ok((before, after))
+}
+
+fn doctor_check() -> MountResult<()> {
+    let text = read_stdin();
+    let (version, spec) = split_marker(text.as_str(), "#hb-spec-all")?;
+    // `bob version` prints "bob X.Y.Z" then the project URL. Parse
+    // the first line exactly; drift from the tested version warns,
+    // an unrecognisable version output fails.
+    let vlines = project::split_lines(version.as_str());
+    let mut first = "";
+    let mut i = 0;
+    while i < vlines.len() {
+        if !vlines[i].is_empty() {
+            first = vlines[i].as_str();
+            break;
+        }
+        i += 1;
+    }
+    if !first.starts_with("bob ") || first.len() <= 4 {
+        return Err(MountError::named("unrecognised bob version output", first));
+    }
+    let fb = first.as_bytes();
+    let found = String::from_utf8_lossy(&fb[4..fb.len()]).into_owned();
+    let plugin = BobCorePlugin::new("bob");
+    say(first);
+    if found.as_str() != plugin.tested_bob_version {
+        let mut line = String::new();
+        line.push_str("warning: bob version ");
+        line.push_str(found.as_str());
+        line.push_str(" differs from tested ");
+        line.push_str(plugin.tested_bob_version);
+        line.push_str("; spec drift check follows");
+        say(line.as_str());
+    }
+    bob_cli::check_capabilities(spec.as_str())?;
+    let topics = bob_cli::parse_spec_topics(spec.as_str());
     // spec all must carry every topic; a missing one is drift, not a
     // shorter capability list to silently accept.
     let mut ti = 0;
     while ti < bob_cli::SPEC_TOPICS.len() {
         let want = bob_cli::SPEC_TOPICS[ti];
         if want != "all" {
-            let mut found = false;
+            let mut found_topic = false;
             let mut tj = 0;
             while tj < topics.len() {
                 if topics[tj].as_str() == want {
-                    found = true;
+                    found_topic = true;
                 }
                 tj += 1;
             }
-            if !found {
+            if !found_topic {
                 return Err(MountError::named("bob spec missing topic", want));
             }
         }
@@ -86,14 +151,92 @@ fn doctor(cli: &args::Cli) -> MountResult<()> {
     }
     let mut line = String::new();
     line.push_str("bob spec topics:");
-    let mut i = 0;
-    while i < topics.len() {
+    let mut k = 0;
+    while k < topics.len() {
         line.push_str(" ");
-        line.push_str(topics[i].as_str());
-        i += 1;
+        line.push_str(topics[k].as_str());
+        k += 1;
     }
     say(line.as_str());
-    say("doctor: bob capabilities ok");
+    say("doctor ok");
+    Ok(())
+}
+
+fn spec_argv_cmd(cli: &args::Cli) -> MountResult<()> {
+    let topic = match &cli.spec_topic {
+        Some(t) => Some(t.as_str()),
+        None => None,
+    };
+    let argv = bob_cli::spec_argv(cli.bob_path.as_str(), topic)?;
+    let mut i = 0;
+    while i < argv.len() {
+        say(argv[i].as_str());
+        i += 1;
+    }
+    Ok(())
+}
+
+fn build_pipe() -> MountResult<()> {
+    let text = read_stdin();
+    let snap = project::parse_project(text.as_str())?;
+    // Manifest header: the driver copies each source file from the
+    // project directory into staging under the same relative name.
+    // Comment lines, so the staging mount.pipe is still plain bob.
+    let mut out = String::new();
+    let mut i = 0;
+    while i < snap.parts.len() {
+        out.push_str("#hb-part ");
+        out.push_str(snap.parts[i].name.as_str());
+        out.push_str(" ");
+        out.push_str(snap.parts[i].source_file.as_str());
+        out.push_str("\n");
+        i += 1;
+    }
+    out.push_str(hb_plugins_bob::pipe_writer::render_pipe(&snap)?.as_str());
+    say_raw(out.as_str());
+    Ok(())
+}
+
+fn verify_check() -> MountResult<()> {
+    let text = read_stdin();
+    let (manifest, json) = split_marker(text.as_str(), "#hb-bob-json")?;
+    let lines = project::split_lines(manifest.as_str());
+    let mut expected: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if !line.is_empty() {
+            if !line.starts_with("#hb-part ") {
+                return Err(MountError::named("bad manifest line", line));
+            }
+            // "#hb-part <name> <source_file>": name is the token
+            // between the prefix and the next space.
+            let lb = line.as_bytes();
+            let rest = String::from_utf8_lossy(&lb[9..lb.len()]).into_owned();
+            let b = rest.as_bytes();
+            let mut sp = b.len();
+            let mut j = 0;
+            while j < b.len() {
+                if b[j] == b' ' {
+                    sp = j;
+                    break;
+                }
+                j += 1;
+            }
+            if sp == 0 || sp == b.len() || sp + 1 >= b.len() {
+                return Err(MountError::named("bad manifest line", line));
+            }
+            expected.push(String::from_utf8_lossy(&b[0..sp]).into_owned());
+        }
+        i += 1;
+    }
+    let report = bob_json::parse_report(json.as_str())?;
+    let checked = bob_json::verify_report(&expected, &report)?;
+    let mut line = String::new();
+    line.push_str("verify ok (");
+    line.push_str(checked.to_string().as_str());
+    line.push_str(" parts)");
+    say(line.as_str());
     Ok(())
 }
 
@@ -120,6 +263,79 @@ fn run_mcp() {
     }
 }
 
+fn run_selftest() {
+    // Every crate's selftests, wired: counts printed per crate,
+    // first failure is loud (name + message), never skipped.
+    macro_rules! run_count {
+        ($name:literal, $call:expr) => {
+            match $call {
+                Ok(n) => {
+                    let mut line = String::new();
+                    line.push_str("selftest ");
+                    line.push_str($name);
+                    line.push_str(": ");
+                    line.push_str(n.to_string().as_str());
+                    say(line.as_str());
+                }
+                Err(e) => {
+                    let mut line = String::new();
+                    line.push_str("selftest ");
+                    line.push_str($name);
+                    line.push_str(" FAILED: ");
+                    line.push_str(e);
+                    fail(line.as_str());
+                }
+            }
+        };
+    }
+    run_count!("hb_ecs", hb_ecs::selftest::run_selftests());
+    run_count!("hb_math", hb_math::selftest());
+    run_count!("hb_anim", hb_anim::selftest());
+    run_count!("hb_domain", hb_domain::selftest::run_all());
+    run_count!("hb_tools", hb_tools::selftest::run_all());
+    {
+        let failures = hb_plugins_eye::selftest::run();
+        if failures == 0 {
+            say("selftest hb_plugins_eye: ok (0 failures)");
+        } else {
+            fail(format!("selftest hb_plugins_eye FAILED: {} failures", failures).as_str());
+        }
+    }
+    run_count!("hb_plugins_hair", hb_plugins_hair::selftest());
+    run_count!("hb_plugins_clothing", hb_plugins_clothing::selftest());
+    run_count!("hb_plugins_material", hb_plugins_material::selftest());
+    match hb_app::selftest::run_selftests() {
+        Ok(n) => {
+            let mut line = String::new();
+            line.push_str("selftest hb_app: ");
+            line.push_str(n.to_string().as_str());
+            say(line.as_str());
+        }
+        Err(e) => fail(format!("selftest hb_app FAILED: {:?}", e).as_str()),
+    }
+    match hb_asset::selftest::run_all() {
+        Ok(n) => {
+            let mut line = String::new();
+            line.push_str("selftest hb_asset: ");
+            line.push_str(n.to_string().as_str());
+            say(line.as_str());
+        }
+        Err(e) => fail(format!("selftest hb_asset FAILED: {:?}", e).as_str()),
+    }
+    match hb_plugins_bob::selftest() {
+        Ok(()) => say("selftest hb_plugins_bob: ok"),
+        Err(e) => fail(e.message.as_str()),
+    }
+    match args::selftest() {
+        Ok(()) => {}
+        Err(e) => fail(e.as_str()),
+    }
+    match mcp::selftest() {
+        Ok(()) => say("selftest: ok"),
+        Err(e) => fail(e.as_str()),
+    }
+}
+
 #[unconfined]
 fn main() {
     let mut argv: Vec<String> = Vec::new();
@@ -135,107 +351,29 @@ fn main() {
         Ok(c) => c,
         Err(e) => fail(e.as_str()),
     };
-    if cli.selftest {
-        // Every crate's selftests, wired: counts printed per crate,
-        // first failure is loud (name + message), never skipped.
-        macro_rules! run_count {
-            ($name:literal, $call:expr) => {
-                match $call {
-                    Ok(n) => {
-                        let mut line = String::new();
-                        line.push_str("selftest ");
-                        line.push_str($name);
-                        line.push_str(": ");
-                        line.push_str(n.to_string().as_str());
-                        say(line.as_str());
-                    }
-                    Err(e) => {
-                        let mut line = String::new();
-                        line.push_str("selftest ");
-                        line.push_str($name);
-                        line.push_str(" FAILED: ");
-                        line.push_str(e);
-                        fail(line.as_str());
-                    }
-                }
-            };
-        }
-        run_count!("hb_ecs", hb_ecs::selftest::run_selftests());
-        run_count!("hb_math", hb_math::selftest());
-        run_count!("hb_anim", hb_anim::selftest());
-        run_count!("hb_domain", hb_domain::selftest::run_all());
-        run_count!("hb_tools", hb_tools::selftest::run_all());
-        {
-            let failures = hb_plugins_eye::selftest::run();
-            if failures == 0 {
-                say("selftest hb_plugins_eye: ok (0 failures)");
-            } else {
-                fail(format!("selftest hb_plugins_eye FAILED: {} failures", failures).as_str());
-            }
-        }
-        run_count!("hb_plugins_hair", hb_plugins_hair::selftest());
-        run_count!("hb_plugins_clothing", hb_plugins_clothing::selftest());
-        run_count!("hb_plugins_material", hb_plugins_material::selftest());
-        match hb_app::selftest::run_selftests() {
-            Ok(n) => {
-                let mut line = String::new();
-                line.push_str("selftest hb_app: ");
-                line.push_str(n.to_string().as_str());
-                say(line.as_str());
-            }
-            Err(e) => fail(format!("selftest hb_app FAILED: {:?}", e).as_str()),
-        }
-        match hb_asset::selftest::run_all() {
-            Ok(n) => {
-                let mut line = String::new();
-                line.push_str("selftest hb_asset: ");
-                line.push_str(n.to_string().as_str());
-                say(line.as_str());
-            }
-            Err(e) => fail(format!("selftest hb_asset FAILED: {:?}", e).as_str()),
-        }
-        match hb_plugins_bob::selftest() {
-            Ok(()) => say("selftest hb_plugins_bob: ok"),
-            Err(e) => fail(e.message.as_str()),
-        }
-        match args::selftest() {
-            Ok(()) => {}
-            Err(e) => fail(e.as_str()),
-        }
-        match mcp::selftest() {
-            Ok(()) => say("selftest: ok"),
-            Err(e) => fail(e.as_str()),
-        }
+    if cli.selftest || cli.command.as_str() == "selftest" {
+        run_selftest();
         return;
     }
-    match cli.command.as_str() {
-        "doctor" => match doctor(&cli) {
-            Ok(()) => {}
-            Err(e) => fail(e.message.as_str()),
-        },
-        "spec" => {
-            let runner = ProcessRunner;
-            let topic = match &cli.spec_topic {
-                Some(t) => Some(t.as_str()),
-                None => None,
-            };
-            match bob_cli::spec_argv(cli.bob_path.as_str(), topic) {
-                Ok(a) => match runner.run(&a) {
-                    Ok(out) => {
-                        say(out.stdout.as_str());
-                        if out.exit_code != 0 {
-                            fail(out.stderr.as_str());
-                        }
-                    }
-                    Err(e) => fail(e.message.as_str()),
-                },
-                Err(e) => fail(e.message.as_str()),
-            }
+    let result = match cli.command.as_str() {
+        "doctor-check" => doctor_check(),
+        "spec-argv" => spec_argv_cmd(&cli),
+        "build-pipe" => build_pipe(),
+        "verify-check" => verify_check(),
+        "mcp" => {
+            run_mcp();
+            Ok(())
         }
-        "mcp" => run_mcp(),
-        "build" => fail("build: waiting on hb_app assembly + hb_domain Extract (lines 1-3,5); pipeline is ready in hb_plugins_bob"),
-        "editor" => fail("editor: framework skeleton ready (Selection/Inspector/UndoRedo); GUI runner waiting on hb_app"),
-        "batch" => fail("batch: waiting on hb_app assembly; variants will reuse the build pipeline"),
-        _ => fail(args::USAGE),
+        "doctor" | "spec" | "build" => Err(MountError::new(
+            "Rattle std cannot spawn bob; run via the OCaml driver: ocaml tools/humanoc.ml <doctor|spec|build> ...")),
+        "editor" => Err(MountError::new(
+            "editor: framework skeleton ready (Selection/Inspector/UndoRedo); GUI runner waiting on hb_app")),
+        "batch" => Err(MountError::new(
+            "batch: waiting on hb_app assembly; variants will reuse the build pipeline")),
+        _ => Err(MountError::new(args::USAGE)),
+    };
+    match result {
+        Ok(()) => {}
+        Err(e) => fail(e.message.as_str()),
     }
 }

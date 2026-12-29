@@ -1,18 +1,39 @@
 # humanbuild skill
 
-Build parametric humans on Bob. Read `hb_cli spec` for parameters,
-`doctor` for bob/asset status. A character archive is a parameter vector
-(JSON), not a baked mesh: edit parameters, rebuild, check bob's report
-(watertight/volume/bbox), render with photo() for a studio shot.
-Body data is mpfb2 CC0; eye system follows humanoit-style algorithms
-reimplemented plugin-side. Engine is stock bob; never patch bob for human.
+Build parametric humans on Bob. Entry point is the OCaml driver
+(Rattle std cannot spawn bob; the driver is process/file glue only,
+all semantics stay in Rattle behind hb_cli's internal stdin protocol
+doctor-check/spec-argv/build-pipe/verify-check):
+
+    ocaml tools/build.ml            # build build/hb_cli (--unproved)
+    ocaml tools/humanoc.ml doctor   # bob version + spec drift check
+    ocaml tools/humanoc.ml spec rig # bob spec passthrough
+    ocaml tools/humanoc.ml build --project examples/smoke.humanoc --out build/human
+    ocaml tools/humanoc.ml selftest
+    ocaml tools/humanoc.ml mcp      # MCP stdio server
+
+bob resolves via --bob > $BOB > ~/workspace/slabob/build-daxiong/bob
+> PATH; hb_cli via --hb-cli > $HB_CLI > build/hb_cli. Build today is
+the declared-parts smoke shape: a .humanoc project (schema
+humanoc-project/1, line key=value, part=name:file:preset:r,g,b[:bone])
+names baked mesh files; the driver stages them, runs
+`bob eval --json --strict --scene`, and only exports human.glb +
+mount.pipe after Rattle Verify passes (watertight, all parts,
+volume > 0, zero warnings). The parametric human build (Extract from
+ECS/params) is not wired yet; do not claim it. A character archive
+is a parameter vector, not a baked mesh: edit parameters, rebuild,
+check bob's report (watertight/volume/bbox), render with photo() for
+a studio shot. Body data is mpfb2 CC0; eye system follows
+humanoit-style algorithms reimplemented plugin-side. Engine is stock
+bob; never patch bob for human.
 
 ## Iron rules (AGENTS.md is authoritative)
 
 - All Rattle, no Python/JS. Helper/scripting language is
   **OCaml 4.14.1**, synced with the other projects. **No `.py` files anywhere in this repo's
   own tree** (the `bob/` submodule is upstream, untouched). Entry point
-  is the Rattle-compiled `hb_cli` binary.
+  is the OCaml driver `tools/humanoc.ml` spawning bob + the
+  Rattle-compiled `hb_cli` binary.
 - Every new source file and every function: **≤1000 lines**. Split by
   semantic module name, never serial-number filenames.
 - No reflection anywhere: registration only via X-macro list macros
