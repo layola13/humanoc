@@ -318,6 +318,15 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
     fail 1 "--project must name a .humanoc file: %s" project;
   let project_text = read_file project in
   let project_dir = Filename.dirname project in
+  (* Generated part meshes are not committed: a project dir with
+     gen.ml regenerates its .obj parts here, every run. *)
+  let gen = Filename.concat project_dir "gen.ml" in
+  if file_exists gen then begin
+    let code, out, err =
+      run_capture ~cwd:project_dir [ "ocaml"; "gen.ml" ]
+    in
+    if code <> 0 then die_child "ocaml gen.ml" code out err
+  end;
   (* A failed run must not leave yesterday's finals looking fresh. *)
   mkdir_p out_dir;
   remove_if_exists (Filename.concat out_dir final_name);
