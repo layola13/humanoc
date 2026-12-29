@@ -43,7 +43,7 @@
 | observer/ + lifecycle.rs | `src/observer.rt` | 事件/反应/注册表；内置反应即时执行（MarkDirty/SendMessage，深度上限 8）+ 触发日志供宿主分发 |
 | （PLAN 3.3/3.4 清单宏，替代 derive+反射） | `src/macros.rt` | `components!`/`resources!`/`messages!`：struct+impl+闭合值枚举+类型化列+描述符注册一处展开 |
 | （自证清单） | `src/fixture.rt` | 领域无关示例清单（Label/Weight/Selected/NeedsSolve/FixtureClock/FixturePing，id 自 100） |
-| （负向探针与自测） | `src/selftest.rt` | `run_selftests()` 52 项检查，未运行（P3 验证） |
+| （负向探针与自测） | `src/selftest.rt` | `run_selftests()` 98 项检查，未运行（协调者编测验证） |
 | error/ | `src/error.rt` | EcsError 枚举 + 稳定机器名 |
 | lib.rs | `src/lib.rt` | 模块图 + 公开面 re-export + 许可归属 |
 
@@ -134,29 +134,30 @@ schedule/、system/ 非 Commands 部分按 §1 排除在分母外并显式登记
 **计数**：源条目 56 / 已转写 33 / 后置 17 / 舍 5 / blocked 1。
 P2 扫描已做（见 §6）：真差异修掉 8 / 重分类 4 / 新增 blocked 0 /
 回退 0（未编译、自测未跑，回退只能 P3 验，不冒充已验）。
-自测 62 项已写未跑；编译未做（任务约束），语法不确定项见 §5。
+自测 98 项已写未跑（§8 后）；编译未做（任务约束，协调者串行
+编测），语法不确定项见 §5。
 
 ## 4. 产出文件清单
 
-`crates/hb_ecs/src/` 共 14 文件、3,828 行（P2 后，单文件 ≤ 997 行，
+`crates/hb_ecs/src/` 共 14 文件、4,262 行（§8 后，单文件 ≤ 998 行，
 语义命名，无序号命名，全 Rattle 无 Python）：
 
 | 文件 | 行数 |
 |---|---:|
-| lib.rt | 55 |
-| error.rt | 66 |
-| entity.rt | 210 |
+| lib.rt | 56 |
+| error.rt | 74 |
+| entity.rt | 235 |
 | tick.rt | 98 |
-| component.rt | 243 |
+| component.rt | 263 |
 | storage.rt | 149 |
-| world.rt | 907 |
-| query.rt | 186 |
-| commands.rt | 300 |
-| message.rt | 163 |
-| observer.rt | 143 |
-| macros.rt | 582 |
+| world.rt | 998 |
+| query.rt | 230 |
+| commands.rt | 361 |
+| message.rt | 164 |
+| observer.rt | 196 |
+| macros.rt | 629 |
 | fixture.rt | 35 |
-| selftest.rt | 422 |
+| selftest.rt | 774 |
 
 另本台账 `docs/tracks/line1-ecs.md`。未运行 git、未编译、未运行
 参考代码；只写了上述两处路径。
@@ -281,3 +282,40 @@ blocked 销账尝试：查 bob submodule 与 slabob 源码，
 stringify! / $crate / #[macro_use] / #[test] / 泛型 struct /
 函数指针字段仍无先例；其他 crate 有同类未证写法，不算先例，
 不销账。§5 全部保留，待 P3 编译逐项验。
+
+## 8. 直接写小节（2026-12-29，§7 候选 1–3）
+
+不扫描、直接写；本节只改 `crates/hb_ecs/` 与本台账，未 git、
+未编译、未跑自测（协调者串行编测提交）。三候选均为既有条目
+（#35 Commands / #43–45 Observer / #25–28、56 Query）的静默
+降级硬化，不新增源条目：分母不变 56 / 已转写 33 / 后置 17 /
+舍 5 / blocked 1。自测 62→98 项（+36 负向/正向探针，已写未跑）。
+产出 14 文件 / 4,262 行，单文件最大 world.rt 998 行（≤1000 ✓）。
+
+1. **候选 1 已修**：`Commands::clear(&mut World) -> EcsResult<usize>`
+   （旧无参签名删除；仓内无其他调用者）。按队列序释放仍 reserved
+   的 Spawn 句柄并返回释放数；重复 Spawn 只释放一次；已 alive 的
+   Spawn 条目不释放不报错；既非 reserved 又非 alive 的 Spawn 条目
+   大声 `EntityNotReserved`，且出错时队列仍清空、其余 reserved
+   仍释放（不把泄漏留在错误后面），只返回首个错误。非 Spawn
+   命令只丢弃不 apply。
+2. **候选 2 已修**：`World::add_observer(...) -> EcsResult<u32>`，
+   注册前经 `observer::validate_observer`（lib 重导出）校验全部
+   id：component 过滤须已注册（builtin Dirty/Parent/Children
+   已注册、可观察）；`Message(id)` 须已注册且不得带 component
+   过滤（新错误 `ObserverComponentFilterOnMessage(id)`，否则永
+   不匹配）；`SendMessage(id)` 反应须已注册（不再触发中途才
+   失败）。`MarkDirty(reason)` 无注册表不校验（领域词汇）。
+   校验失败不注册、不消耗 observer id。低层
+   `ObserverRegistry::add` 保留但文档明示须先 validate。
+3. **候选 3 已修**：`QuerySpec::validate(&World) -> EcsResult<()>`
+   新增（可注册期 fail-fast），且全部入口先 validate：
+   `matches/run/count/is_empty/first` 改返回 `EcsResult<...>`，
+   `single` 未知 id 报 `UnknownComponentId` 而非
+   `QueryNotSingle`。With/Without/Added/Changed/Removed 未知 id
+   一律大声失败，不再 With 恒空 / Without 恒全匹配；builtin
+   过滤 id 合法。仓内调用者仅 selftest，已同步新签名。
+
+§7 候选 4–9 未动，仍为后续小节候选。§5 blocked/语法不确定
+不变；本节新写法均沿用既有先例（`if let` 枚举解构、`.get()`
+检查式索引、saturating 计数），未引入新语法形态。
