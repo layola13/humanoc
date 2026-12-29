@@ -1,0 +1,409 @@
+// Gltf loader surface (bevy_gltf/src/loader/mod.rs + extensions/,
+// MIT OR Apache-2.0): GltfLoaderSettings, supported-extension
+// manifest, GLB container parsing, and the bob load plan.
+//
+// Execution split (AGENTS.md): geometry/material decoding is bob
+// `load("file.glb")`; this crate validates the container envelope
+// and the JSON header (asset version, extensionsUsed/Required)
+// before bob ever sees the file, and emits the deterministic
+// .pipe lines that load each scene root. Unknown *required*
+// extensions are loud (glTF spec: must refuse), unknown *used*
+// extensions are reported in the plan, not silently dropped.
+
+use crate::assets::Gltf;
+use crate::error::{is_identifier, str_of, GltfError, GltfResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GltfConvertCoordinates {
+    /// Keep glTF Y-up right-handed (bevy default).
+    None,
+    /// Convert to bob Z-up at load-plan emission.
+    BobZUp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GltfSkinnedMeshBoundsPolicy {
+    BindPose,
+    Dynamic,
+}
+
+/// bevy GltfLoaderSettings, flattened (sampler descriptor is
+/// hb_image's at wiring time; here only the override flag).
+#[derive(Drop, Clone, Debug)]
+pub struct GltfLoaderSettings {
+    pub load_meshes: bool,
+    pub load_materials: bool,
+    pub load_cameras: bool,
+    pub load_lights: bool,
+    pub load_animations: bool,
+    pub include_source: bool,
+    pub override_sampler: bool,
+    pub validate: bool,
+    pub convert_coordinates: GltfConvertCoordinates,
+    pub skinned_mesh_bounds_policy: GltfSkinnedMeshBoundsPolicy,
+}
+
+impl GltfLoaderSettings {
+    pub fn default_settings() -> GltfLoaderSettings {
+        GltfLoaderSettings {
+            load_meshes: true,
+            load_materials: true,
+            load_cameras: true,
+            load_lights: true,
+            load_animations: true,
+            include_source: false,
+            override_sampler: false,
+            validate: true,
+            convert_coordinates: GltfConvertCoordinates::BobZUp,
+            skinned_mesh_bounds_policy: GltfSkinnedMeshBoundsPolicy::BindPose,
+        }
+    }
+}
+
+macro_rules! gltf_extensions {
+    ($(($name:literal, $required_ok:expr)),* $(,)?) => {
+        pub struct GltfExtensionInfo {
+            pub name: &'static str,
+            /// May appear in extensionsRequired (loader implements
+            /// it); otherwise required use is a loud refusal.
+            pub required_ok: bool,
+        }
+
+        pub const GLTF_EXTENSIONS: &[GltfExtensionInfo] = &[
+            $(GltfExtensionInfo { name: $name, required_ok: $required_ok }),*
+        ];
+    };
+}
+
+// Extensions bevy_gltf implements (loader/extensions/ + inline
+// handling in loader/mod.rs), plus the ones bob's GLB load is
+// known to accept; the rest of the KHR catalogue is unknown here
+// and therefore loud when required.
+gltf_extensions!(
+    ("EXT_mesh_gpu_instancing", true),
+    ("KHR_mesh_quantization", true),
+    ("KHR_meshopt_compression", false),
+    ("EXT_meshopt_compression", false),
+    ("KHR_materials_anisotropy", true),
+    ("KHR_materials_clearcoat", true),
+    ("KHR_materials_dispersion", true),
+    ("KHR_materials_specular", true),
+    ("KHR_materials_transmission", true),
+    ("KHR_materials_volume", true),
+    ("KHR_materials_ior", true),
+    ("KHR_materials_emissive_strength", true),
+    ("KHR_materials_unlit", true),
+    ("KHR_texture_transform", true),
+    ("KHR_lights_punctual", true),
+    ("KHR_draco_mesh_compression", false),
+);
+
+pub fn extension_info(name: &str) -> Option<&'static GltfExtensionInfo> {
+    let mut i = 0;
+    while i < GLTF_EXTENSIONS.len() {
+        if GLTF_EXTENSIONS[i].name == name {
+            return Some(&GLTF_EXTENSIONS[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parsed GLB container envelope (glTF 2.0 binary format):
+/// header magic "glTF", version 2, total length; JSON chunk first,
+/// optional BIN chunk. Chunk lengths must tile the file exactly.
+#[derive(Drop, Clone, Debug)]
+pub struct GlbContainer {
+    pub json: String,
+    pub bin_len: usize,
+    pub total_len: usize,
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> GltfResult<u32> {
+    if offset + 4 > bytes.len() {
+        return Err(GltfError::new("glb truncated"));
+    }
+    Ok(bytes[offset] as u32
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24))
+}
+
+pub fn parse_glb(bytes: &[u8]) -> GltfResult<GlbContainer> {
+    if bytes.len() < 12 {
+        return Err(GltfError::new("glb too short for header"));
+    }
+    if bytes[0] != 0x67 || bytes[1] != 0x6C || bytes[2] != 0x54 || bytes[3] != 0x46 {
+        return Err(GltfError::new("glb magic mismatch (expected glTF)"));
+    }
+    let version = read_u32_le(bytes, 4)?;
+    if version != 2 {
+        return Err(GltfError::new("glb version must be 2"));
+    }
+    let total = read_u32_le(bytes, 8)? as usize;
+    if total != bytes.len() {
+        return Err(GltfError::new("glb length does not match file size"));
+    }
+    // JSON chunk must be first.
+    let json_len = read_u32_le(bytes, 12)? as usize;
+    let json_type = read_u32_le(bytes, 16)?;
+    if json_type != 0x4E4F534A {
+        return Err(GltfError::new("glb first chunk must be JSON"));
+    }
+    if 20 + json_len > bytes.len() {
+        return Err(GltfError::new("glb json chunk overruns file"));
+    }
+    let mut json_bytes = Vec::new();
+    let mut i = 0;
+    while i < json_len {
+        json_bytes.push(bytes[20 + i]);
+        i += 1;
+    }
+    let json = match String::from_utf8(json_bytes) {
+        Ok(text) => text,
+        Err(_) => return Err(GltfError::new("glb json chunk is not utf-8")),
+    };
+    let mut offset = 20 + json_len;
+    let mut bin_len = 0;
+    if offset < bytes.len() {
+        let chunk_len = read_u32_le(bytes, offset)? as usize;
+        let chunk_type = read_u32_le(bytes, offset + 4)?;
+        if chunk_type != 0x004E4942 {
+            return Err(GltfError::new("glb second chunk must be BIN"));
+        }
+        if offset + 8 + chunk_len != bytes.len() {
+            return Err(GltfError::new("glb bin chunk does not tile file"));
+        }
+        bin_len = chunk_len;
+        offset = bytes.len();
+    }
+    if offset != bytes.len() {
+        return Err(GltfError::new("glb chunks do not tile file"));
+    }
+    Ok(GlbContainer { json, bin_len, total_len: total })
+}
+
+/// Header facts extracted from the glTF JSON without a full JSON
+/// parser: asset.version, extensionsUsed, extensionsRequired.
+/// Extraction is a strict scan of the documented keys; a document
+/// missing asset.version is loud.
+#[derive(Drop, Clone, Debug)]
+pub struct GltfHeader {
+    pub version: String,
+    pub extensions_used: Vec<String>,
+    pub extensions_required: Vec<String>,
+}
+
+pub fn parse_header(json: &str) -> GltfResult<GltfHeader> {
+    let version = match json_string_after(json, "\"version\"") {
+        Some(v) => v,
+        None => return Err(GltfError::new("gltf json missing asset.version")),
+    };
+    if version != "2.0" {
+        return Err(GltfError::named("unsupported gltf version", version.as_str()));
+    }
+    Ok(GltfHeader {
+        version,
+        extensions_used: json_string_array_after(json, "\"extensionsUsed\""),
+        extensions_required: json_string_array_after(json, "\"extensionsRequired\""),
+    })
+}
+
+fn find_substr(text: &str, needle: &str) -> Option<usize> {
+    let (a, b) = (text.as_bytes(), needle.as_bytes());
+    if a.len() < b.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + b.len() <= a.len() {
+        let mut matched = true;
+        let mut j = 0;
+        while j < b.len() {
+            if a[i + j] != b[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `"key" : "value"` extraction (first occurrence).
+fn json_string_after(json: &str, key: &str) -> Option<String> {
+    let at = find_substr(json, key)?;
+    let rest = &json[at + key.len()..];
+    let colon = find_substr(rest, ":")?;
+    let rest = &rest[colon + 1..];
+    let open = find_substr(rest, "\"")?;
+    let rest = &rest[open + 1..];
+    let close = find_substr(rest, "\"")?;
+    Some(str_of(&rest[..close]))
+}
+
+/// `"key" : [ "a", "b" ]` extraction; absent key = empty list.
+fn json_string_array_after(json: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let at = match find_substr(json, key) {
+        Some(v) => v,
+        None => return out,
+    };
+    let rest = &json[at + key.len()..];
+    let open = match find_substr(rest, "[") {
+        Some(v) => v,
+        None => return out,
+    };
+    let rest = &rest[open + 1..];
+    let close = match find_substr(rest, "]") {
+        Some(v) => v,
+        None => return out,
+    };
+    let body = &rest[..close];
+    let mut i = 0;
+    let bytes = body.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'"' {
+                j += 1;
+            }
+            if j < bytes.len() {
+                out.push(str_of(&body[start..j]));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Validate header extensions against the manifest. Required and
+/// unsupported = loud refusal (glTF spec). Returns used-but-
+/// unsupported names for the plan report.
+pub fn check_extensions(header: &GltfHeader) -> GltfResult<Vec<String>> {
+    let mut i = 0;
+    while i < header.extensions_required.len() {
+        let name = header.extensions_required[i].as_str();
+        match extension_info(name) {
+            Some(info) if info.required_ok => {}
+            _ => {
+                return Err(GltfError::named(
+                    "unsupported required gltf extension",
+                    name,
+                ));
+            }
+        }
+        i += 1;
+    }
+    let mut unsupported = Vec::new();
+    let mut j = 0;
+    while j < header.extensions_used.len() {
+        let name = header.extensions_used[j].as_str();
+        if extension_info(name).is_none() {
+            unsupported.push(str_of(name));
+        }
+        j += 1;
+    }
+    Ok(unsupported)
+}
+
+/// Deterministic bob load plan for one glTF file: one
+/// `name = load("path")` line per scene root (hb_plugins_bob
+/// .pipe vocabulary), plus the unsupported-used-extension report.
+/// Scene names must be bob identifiers; anything else is loud
+/// here rather than broken .pipe downstream.
+#[derive(Drop, Clone, Debug)]
+pub struct BobLoadPlan {
+    pub pipe_lines: Vec<String>,
+    pub unsupported_used_extensions: Vec<String>,
+    pub convert_coordinates: GltfConvertCoordinates,
+}
+
+pub fn bob_load_plan(
+    path: &str,
+    header: &GltfHeader,
+    gltf: &Gltf,
+    settings: &GltfLoaderSettings,
+) -> GltfResult<BobLoadPlan> {
+    if path.is_empty() || path.as_bytes()[0] == b'/' {
+        return Err(GltfError::named("invalid gltf path", path));
+    }
+    let b = path.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\n' {
+            return Err(GltfError::named("gltf path not quotable in pipe", path));
+        }
+        i += 1;
+    }
+    if settings.validate {
+        gltf.validate()?;
+    }
+    let unsupported = check_extensions(header)?;
+    let mut lines = Vec::new();
+    if gltf.scenes.is_empty() {
+        // No scenes: load the whole file under its stem name.
+        let stem = file_stem(path)?;
+        lines.push(load_line(stem.as_str(), path));
+    } else {
+        let mut s = 0;
+        while s < gltf.scenes.len() {
+            let name = gltf.scenes[s].name.as_str();
+            if !is_identifier(name) {
+                return Err(GltfError::named(
+                    "gltf scene name is not a bob identifier",
+                    name,
+                ));
+            }
+            lines.push(load_line(name, path));
+            s += 1;
+        }
+    }
+    Ok(BobLoadPlan {
+        pipe_lines: lines,
+        unsupported_used_extensions: unsupported,
+        convert_coordinates: settings.convert_coordinates,
+    })
+}
+
+fn load_line(name: &str, path: &str) -> String {
+    let mut s = str_of(name);
+    s.push_str(" = load(\"");
+    s.push_str(path);
+    s.push_str("\")");
+    s
+}
+
+fn file_stem(path: &str) -> GltfResult<String> {
+    let bytes = path.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let file = &path[start..];
+    let mut end = file.len();
+    let fb = file.as_bytes();
+    let mut j = 0;
+    while j < fb.len() {
+        if fb[j] == b'.' {
+            end = j;
+            break;
+        }
+        j += 1;
+    }
+    let stem = &file[..end];
+    if !is_identifier(stem) {
+        return Err(GltfError::named("gltf file stem is not a bob identifier", stem));
+    }
+    Ok(str_of(stem))
+}

@@ -1,0 +1,226 @@
+// Shader library + pipeline cache organisation
+// (bevy_shader/src/shader_cache.rs, MIT OR Apache-2.0):
+// ShaderCache keyed by (shader, defs) producing CachedPipelineId,
+// ShaderResolver walking imports. Here compilation is bob's job,
+// so the cache is a state machine over keys: request -> Pending,
+// mark_ready / mark_failed by the executor, identical keys share
+// one id (bevy dedup semantics). The library resolves the import
+// graph deterministically (registration order tie-break) and
+// reports cycles / missing imports loudly with the offending path.
+
+use crate::defs::ShaderDefs;
+use crate::error::{str_of, ShaderError, ShaderResult};
+use crate::shader::{Shader, ShaderImport};
+
+#[derive(Drop, Clone, Debug)]
+pub struct ShaderLibrary {
+    shaders: Vec<Shader>,
+}
+
+impl ShaderLibrary {
+    pub fn new() -> ShaderLibrary {
+        ShaderLibrary { shaders: Vec::new() }
+    }
+
+    pub fn register(&mut self, shader: Shader) -> ShaderResult<()> {
+        shader.validate()?;
+        let mut i = 0;
+        while i < self.shaders.len() {
+            if self.shaders[i].import_path == shader.import_path {
+                return Err(ShaderError::named(
+                    "duplicate shader import path",
+                    shader.import_path.path(),
+                ));
+            }
+            if self.shaders[i].path == shader.path {
+                return Err(ShaderError::named("duplicate shader path", shader.path.as_str()));
+            }
+            i += 1;
+        }
+        self.shaders.push(shader);
+        Ok(())
+    }
+
+    pub fn get(&self, import: &ShaderImport) -> ShaderResult<&Shader> {
+        let mut i = 0;
+        while i < self.shaders.len() {
+            if &self.shaders[i].import_path == import {
+                return Ok(&self.shaders[i]);
+            }
+            i += 1;
+        }
+        Err(ShaderError::named("shader import not in library", import.path()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.shaders.len()
+    }
+
+    /// Dependency-first order for `root` (imports before importer),
+    /// bevy ShaderResolver organisation. Missing import or cycle
+    /// is loud and names the path.
+    pub fn resolve_order(&self, root: &ShaderImport) -> ShaderResult<Vec<String>> {
+        let mut order: Vec<String> = Vec::new();
+        let mut visiting: Vec<String> = Vec::new();
+        self.visit(root, &mut order, &mut visiting)?;
+        Ok(order)
+    }
+
+    fn visit(
+        &self,
+        import: &ShaderImport,
+        order: &mut Vec<String>,
+        visiting: &mut Vec<String>,
+    ) -> ShaderResult<()> {
+        let key = str_of(import.path());
+        let mut i = 0;
+        while i < order.len() {
+            if order[i] == key {
+                return Ok(());
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < visiting.len() {
+            if visiting[j] == key {
+                return Err(ShaderError::named("shader import cycle", key.as_str()));
+            }
+            j += 1;
+        }
+        let shader = self.get(import)?;
+        visiting.push(key.clone());
+        let imports = shader.imports.clone();
+        let mut k = 0;
+        while k < imports.len() {
+            self.visit(&imports[k], order, visiting)?;
+            k += 1;
+        }
+        visiting.pop();
+        order.push(key);
+        Ok(())
+    }
+}
+
+pub type CachedPipelineId = usize;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum PipelineState {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Drop, Clone, Debug)]
+struct CacheEntry {
+    shader_path: String,
+    defs_key: String,
+    state: PipelineState,
+}
+
+/// bevy ShaderCache, executor-agnostic: keys dedup, ids are
+/// stable indices, failure is sticky until explicitly retried
+/// (bevy retries on shader reload; here `retry` is explicit so a
+/// broken shader cannot spin the frame loop silently).
+#[derive(Drop, Clone, Debug)]
+pub struct ShaderCache {
+    entries: Vec<CacheEntry>,
+}
+
+impl ShaderCache {
+    pub fn new() -> ShaderCache {
+        ShaderCache { entries: Vec::new() }
+    }
+
+    pub fn request(
+        &mut self,
+        shader_path: &str,
+        defs: &ShaderDefs,
+    ) -> ShaderResult<CachedPipelineId> {
+        crate::shader::validate_asset_path(shader_path)?;
+        let key = defs.canonical_key();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].shader_path == shader_path
+                && self.entries[i].defs_key == key
+            {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        self.entries.push(CacheEntry {
+            shader_path: str_of(shader_path),
+            defs_key: key,
+            state: PipelineState::Pending,
+        });
+        Ok(self.entries.len() - 1)
+    }
+
+    pub fn state(&self, id: CachedPipelineId) -> ShaderResult<PipelineState> {
+        if id >= self.entries.len() {
+            Err(ShaderError::new("cached pipeline id out of bounds"))
+        } else {
+            Ok(self.entries[id].state.clone())
+        }
+    }
+
+    pub fn mark_ready(&mut self, id: CachedPipelineId) -> ShaderResult<()> {
+        if id >= self.entries.len() {
+            return Err(ShaderError::new("cached pipeline id out of bounds"));
+        }
+        match &self.entries[id].state {
+            PipelineState::Pending => {
+                self.entries[id].state = PipelineState::Ready;
+                Ok(())
+            }
+            PipelineState::Ready => Ok(()),
+            PipelineState::Failed(_) => Err(ShaderError::new(
+                "failed pipeline must be retried before ready",
+            )),
+        }
+    }
+
+    pub fn mark_failed(&mut self, id: CachedPipelineId, reason: &str) -> ShaderResult<()> {
+        if id >= self.entries.len() {
+            return Err(ShaderError::new("cached pipeline id out of bounds"));
+        }
+        if reason.is_empty() {
+            return Err(ShaderError::new("pipeline failure needs a reason"));
+        }
+        self.entries[id].state = PipelineState::Failed(str_of(reason));
+        Ok(())
+    }
+
+    /// Explicit retry after failure (shader reload path).
+    pub fn retry(&mut self, id: CachedPipelineId) -> ShaderResult<()> {
+        if id >= self.entries.len() {
+            return Err(ShaderError::new("cached pipeline id out of bounds"));
+        }
+        match &self.entries[id].state {
+            PipelineState::Failed(_) => {
+                self.entries[id].state = PipelineState::Pending;
+                Ok(())
+            }
+            _ => Err(ShaderError::new("only failed pipelines can be retried")),
+        }
+    }
+
+    /// Invalidate every entry for a shader path (hot reload):
+    /// returns how many entries went back to Pending. Ready and
+    /// Failed both re-pend; ids stay stable.
+    pub fn invalidate(&mut self, shader_path: &str) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].shader_path == shader_path {
+                self.entries[i].state = PipelineState::Pending;
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}

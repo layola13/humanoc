@@ -1,0 +1,389 @@
+// Shader asset organisation (bevy_shader/src/shader.rs, MIT OR
+// Apache-2.0): Shader { path, source, import_path, imports,
+// shader_defs, file_dependencies, validate_shader }, Source
+// (Wgsl/Wesl/SpirV), ShaderImport (AssetPath/Custom), ShaderRef
+// (Default/Handle/Path), ValidateShader, ShaderLoader settings.
+//
+// WGSL/WESL execution is explicitly out of scope (task + AGENTS.md:
+// execution is bob). What is transcribed is the organisation and
+// parameter surface: identity, import graph edges, defs, and
+// validation of the envelope. Import scanning covers the two
+// textual forms bevy accepts: `#import path` (legacy naga_oil
+// style still present in bevy shaders) and WESL `import ...;`
+// statements; anything unparseable is left out of the import list
+// and surfaced by validate() as a loud error when it looks like a
+// malformed import line, never silently dropped.
+
+use crate::defs::{ShaderDefVal, ShaderDefs};
+use crate::error::{is_def_key, str_of, ShaderError, ShaderResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ValidateShader {
+    Disabled,
+    Enabled,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum Source {
+    Wgsl(String),
+    Wesl(String),
+    SpirV(Vec<u8>),
+}
+
+impl Source {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Source::Wgsl(_) => "wgsl",
+            Source::Wesl(_) => "wesl",
+            Source::SpirV(_) => "spirv",
+        }
+    }
+
+    /// bevy Source::as_str: None for SPIR-V.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Source::Wgsl(s) => Some(s.as_str()),
+            Source::Wesl(s) => Some(s.as_str()),
+            Source::SpirV(_) => None,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum ShaderImport {
+    AssetPath(String),
+    Custom(String),
+}
+
+impl ShaderImport {
+    pub fn path(&self) -> &str {
+        match self {
+            ShaderImport::AssetPath(p) => p.as_str(),
+            ShaderImport::Custom(p) => p.as_str(),
+        }
+    }
+
+    /// Custom import paths are `a::b::c` segment lists; asset paths
+    /// are file paths. Both must be non-empty, no `..` segments.
+    pub fn validate(&self) -> ShaderResult<()> {
+        match self {
+            ShaderImport::Custom(p) => {
+                if p.is_empty() {
+                    return Err(ShaderError::new("empty custom shader import path"));
+                }
+                let segments = split_into(p, "::");
+                let mut i = 0;
+                while i < segments.len() {
+                    if !is_def_key(segments[i]) {
+                        return Err(ShaderError::named(
+                            "invalid shader import segment",
+                            segments[i],
+                        ));
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }
+            ShaderImport::AssetPath(p) => validate_asset_path(p),
+        }
+    }
+}
+
+pub fn validate_asset_path(path: &str) -> ShaderResult<()> {
+    if path.is_empty() {
+        return Err(ShaderError::new("empty shader asset path"));
+    }
+    let b = path.as_bytes();
+    if b[0] == b'/' {
+        return Err(ShaderError::named("shader asset path must be relative", path));
+    }
+    let segments = split_into(path, "/");
+    let mut i = 0;
+    while i < segments.len() {
+        if segments[i].is_empty() || segments[i] == ".." || segments[i] == "." {
+            return Err(ShaderError::named("invalid shader asset path segment", path));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// bevy ShaderRef: Default / Handle(id) / Path. Handle is the
+/// hb_asset handle index; resolution is the caller's job.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub enum ShaderRef {
+    Default,
+    Handle(u64),
+    Path(String),
+}
+
+impl ShaderRef {
+    pub fn validate(&self) -> ShaderResult<()> {
+        match self {
+            ShaderRef::Path(p) => validate_asset_path(p),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// bevy ShaderSettings (loader settings): defs applied at load.
+#[derive(Drop, Clone, Debug)]
+pub struct ShaderSettings {
+    pub shader_defs: ShaderDefs,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Shader {
+    pub path: String,
+    pub source: Source,
+    pub import_path: ShaderImport,
+    pub imports: Vec<ShaderImport>,
+    pub shader_defs: ShaderDefs,
+    /// Handle ids of file dependencies (bevy Vec<Handle<Shader>>).
+    pub file_dependencies: Vec<u64>,
+    pub validate_shader: ValidateShader,
+}
+
+impl Shader {
+    /// bevy Shader::from_wgsl: import_path defaults to the path.
+    pub fn from_wgsl(source: &str, path: &str) -> ShaderResult<Shader> {
+        validate_asset_path(path)?;
+        let imports = scan_imports(source)?;
+        Ok(Shader {
+            path: str_of(path),
+            source: Source::Wgsl(str_of(source)),
+            import_path: ShaderImport::AssetPath(str_of(path)),
+            imports,
+            shader_defs: ShaderDefs::empty(),
+            file_dependencies: Vec::new(),
+            validate_shader: ValidateShader::Disabled,
+        })
+    }
+
+    pub fn from_wgsl_with_defs(
+        source: &str,
+        path: &str,
+        defs: Vec<ShaderDefVal>,
+    ) -> ShaderResult<Shader> {
+        let mut shader = Shader::from_wgsl(source, path)?;
+        shader.shader_defs = ShaderDefs::from_vec(defs)?;
+        Ok(shader)
+    }
+
+    pub fn from_wesl(source: &str, path: &str) -> ShaderResult<Shader> {
+        validate_asset_path(path)?;
+        let imports = scan_imports(source)?;
+        Ok(Shader {
+            path: str_of(path),
+            source: Source::Wesl(str_of(source)),
+            import_path: ShaderImport::AssetPath(str_of(path)),
+            imports,
+            shader_defs: ShaderDefs::empty(),
+            file_dependencies: Vec::new(),
+            validate_shader: ValidateShader::Disabled,
+        })
+    }
+
+    /// bevy from_spirv; ValidateShader::Enabled with SPIR-V panics
+    /// in bevy, here validate() reports it loudly.
+    pub fn from_spirv(source: Vec<u8>, path: &str) -> ShaderResult<Shader> {
+        validate_asset_path(path)?;
+        if source.len() % 4 != 0 || source.is_empty() {
+            return Err(ShaderError::new("spirv source must be non-empty words"));
+        }
+        // SPIR-V magic 0x07230203 little-endian.
+        if source[0] != 0x03 || source[1] != 0x02 || source[2] != 0x23 || source[3] != 0x07 {
+            return Err(ShaderError::new("spirv magic mismatch"));
+        }
+        Ok(Shader {
+            path: str_of(path),
+            source: Source::SpirV(source),
+            import_path: ShaderImport::AssetPath(str_of(path)),
+            imports: Vec::new(),
+            shader_defs: ShaderDefs::empty(),
+            file_dependencies: Vec::new(),
+            validate_shader: ValidateShader::Disabled,
+        })
+    }
+
+    pub fn with_import_path(mut self, import_path: ShaderImport) -> ShaderResult<Shader> {
+        import_path.validate()?;
+        self.import_path = import_path;
+        Ok(self)
+    }
+
+    pub fn validate(&self) -> ShaderResult<()> {
+        validate_asset_path(self.path.as_str())?;
+        self.import_path.validate()?;
+        let mut i = 0;
+        while i < self.imports.len() {
+            self.imports[i].validate()?;
+            if self.imports[i] == self.import_path {
+                return Err(ShaderError::named(
+                    "shader imports itself",
+                    self.path.as_str(),
+                ));
+            }
+            i += 1;
+        }
+        if self.validate_shader == ValidateShader::Enabled {
+            if let Source::SpirV(_) = self.source {
+                return Err(ShaderError::new(
+                    "runtime validation not supported for spirv",
+                ));
+            }
+        }
+        match &self.source {
+            Source::Wgsl(text) | Source::Wesl(text) => {
+                if text.is_empty() {
+                    return Err(ShaderError::named("empty shader source", self.path.as_str()));
+                }
+                Ok(())
+            }
+            Source::SpirV(bytes) => {
+                if bytes.is_empty() || bytes.len() % 4 != 0 {
+                    Err(ShaderError::new("spirv source must be non-empty words"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Scan `#import a::b::c` / `#import "path"` and WESL
+/// `import a::b::{c, d};` lines. Malformed import lines are loud.
+pub fn scan_imports(source: &str) -> ShaderResult<Vec<ShaderImport>> {
+    let mut out: Vec<ShaderImport> = Vec::new();
+    let lines = split_into(source, "\n");
+    let mut i = 0;
+    while i < lines.len() {
+        let line = trim(lines[i]);
+        if starts_with(line, "#import") {
+            let rest = trim(&line[7..]);
+            if rest.is_empty() {
+                return Err(ShaderError::new("malformed #import line"));
+            }
+            let import = if rest.as_bytes()[0] == b'"' {
+                if rest.len() < 2 || rest.as_bytes()[rest.len() - 1] != b'"' {
+                    return Err(ShaderError::new("unterminated #import path"));
+                }
+                ShaderImport::AssetPath(str_of(&rest[1..rest.len() - 1]))
+            } else {
+                ShaderImport::Custom(str_of(first_token(rest)))
+            };
+            import.validate()?;
+            push_unique(&mut out, import);
+        } else if starts_with(line, "import ") {
+            let rest = trim(&line[7..]);
+            if rest.is_empty() {
+                return Err(ShaderError::new("malformed wesl import line"));
+            }
+            // Module path is everything before `::{` or `;` or space.
+            let mut end = rest.len();
+            let bytes = rest.as_bytes();
+            let mut j = 0;
+            while j < bytes.len() {
+                if bytes[j] == b';' || bytes[j] == b' ' || bytes[j] == b'{' {
+                    end = j;
+                    break;
+                }
+                j += 1;
+            }
+            let mut module = str_of(&rest[..end]);
+            if module.ends_with("::") {
+                module = str_of(&module[..module.len() - 2]);
+            }
+            if module.is_empty() {
+                return Err(ShaderError::new("malformed wesl import line"));
+            }
+            let import = ShaderImport::Custom(module);
+            import.validate()?;
+            push_unique(&mut out, import);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn push_unique(out: &mut Vec<ShaderImport>, import: ShaderImport) {
+    let mut i = 0;
+    while i < out.len() {
+        if out[i] == import {
+            return;
+        }
+        i += 1;
+    }
+    out.push(import);
+}
+
+pub fn trim(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut start = 0;
+    while start < b.len() && (b[start] == b' ' || b[start] == b'\t' || b[start] == b'\r') {
+        start += 1;
+    }
+    let mut end = b.len();
+    while end > start && (b[end - 1] == b' ' || b[end - 1] == b'\t' || b[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+pub fn starts_with(s: &str, prefix: &str) -> bool {
+    let (a, b) = (s.as_bytes(), prefix.as_bytes());
+    if a.len() < b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn first_token(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] != b' ' && b[i] != b'\t' {
+        i += 1;
+    }
+    &s[..i]
+}
+
+/// Split on a literal separator (std split/collect is outside the
+/// witnessed Rattle surface in this repo; this is the local idiom).
+pub fn split_into<'a>(text: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let needle = sep.as_bytes();
+    if needle.is_empty() {
+        out.push(text);
+        return out;
+    }
+    let mut start = 0;
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        let mut matched = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if bytes[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            out.push(&text[start..i]);
+            i += needle.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(&text[start..]);
+    out
+}

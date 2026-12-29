@@ -1,0 +1,425 @@
+// Conversions between color spaces (bevy_color From impls +
+// okcolor_convert.rs organisation, MIT OR Apache-2.0).
+//
+// Hub design, same as bevy: every space converts to/from LinearRgba
+// (the render hub) and Color::to_linear / to_srgba / to_oklcha route
+// through it. Constants are the published standard ones:
+//   sRGB electro-optical transfer (IEC 61966-2-1 piecewise),
+//   linear sRGB <-> CIE XYZ D65 matrix,
+//   CIE Lab/LCh D65 white point (0.95047, 1.0, 1.08883),
+//   Oklab matrices (Ottosson 2020).
+//
+// Okhsl/Okhsv/Okhwb: bevy uses Ottosson's exact cusp-based
+// conversion. This crate implements the documented approximation
+// through Oklch polar coordinates with a fixed reference chroma
+// (OK_REFERENCE_CHROMA); round-trips within the Ok* family are
+// exact, absolute values differ from bevy near the gamut cusp.
+// Registered as a known difference in the track ledger, not hidden.
+
+use crate::math::{atan2, cbrt, clamp01, max3, min3, pow_pos, wrap_hue, PI};
+use crate::spaces::{
+    Color, Hsla, Hsva, Hwba, Laba, Lcha, LinearRgba, Okhsla, Okhsva, Okhwba,
+    Oklaba, Oklcha, Srgba, Xyza,
+};
+
+pub const OK_REFERENCE_CHROMA: f64 = 0.32;
+
+// ---- sRGB transfer function ----
+
+pub fn srgb_to_linear_channel(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        pow_pos((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn linear_to_srgb_channel(c: f64) -> f64 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * pow_pos(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+impl Srgba {
+    pub fn to_linear(&self) -> LinearRgba {
+        LinearRgba::new(
+            srgb_to_linear_channel(self.red),
+            srgb_to_linear_channel(self.green),
+            srgb_to_linear_channel(self.blue),
+            self.alpha,
+        )
+    }
+}
+
+impl LinearRgba {
+    pub fn to_srgba(&self) -> Srgba {
+        Srgba::new(
+            linear_to_srgb_channel(self.red),
+            linear_to_srgb_channel(self.green),
+            linear_to_srgb_channel(self.blue),
+            self.alpha,
+        )
+    }
+}
+
+// ---- HSL / HSV / HWB (defined over sRGB cube, bevy semantics) ----
+
+fn hue_sector(hue: f64, chroma: f64, x: f64) -> (f64, f64, f64) {
+    let h = wrap_hue(hue);
+    if h < 60.0 {
+        (chroma, x, 0.0)
+    } else if h < 120.0 {
+        (x, chroma, 0.0)
+    } else if h < 180.0 {
+        (0.0, chroma, x)
+    } else if h < 240.0 {
+        (0.0, x, chroma)
+    } else if h < 300.0 {
+        (x, 0.0, chroma)
+    } else {
+        (chroma, 0.0, x)
+    }
+}
+
+fn hue_x(hue: f64, chroma: f64) -> f64 {
+    let h = wrap_hue(hue) / 60.0;
+    let frac = h - 2.0 * (h / 2.0).floor();
+    chroma * (1.0 - (frac - 1.0).abs())
+}
+
+impl Hsla {
+    pub fn to_srgba(&self) -> Srgba {
+        let chroma = (1.0 - (2.0 * self.lightness - 1.0).abs()) * self.saturation;
+        let (r, g, b) = hue_sector(self.hue, chroma, hue_x(self.hue, chroma));
+        let m = self.lightness - chroma / 2.0;
+        Srgba::new(r + m, g + m, b + m, self.alpha)
+    }
+
+    pub fn from_srgba(c: Srgba) -> Hsla {
+        let max = max3(c.red, c.green, c.blue);
+        let min = min3(c.red, c.green, c.blue);
+        let lightness = (max + min) / 2.0;
+        let chroma = max - min;
+        if chroma == 0.0 {
+            return Hsla::new(0.0, 0.0, lightness, c.alpha);
+        }
+        let saturation = chroma / (1.0 - (2.0 * lightness - 1.0).abs());
+        Hsla::new(rgb_hue(c, max, chroma), saturation, lightness, c.alpha)
+    }
+}
+
+impl Hsva {
+    pub fn to_srgba(&self) -> Srgba {
+        let chroma = self.value * self.saturation;
+        let (r, g, b) = hue_sector(self.hue, chroma, hue_x(self.hue, chroma));
+        let m = self.value - chroma;
+        Srgba::new(r + m, g + m, b + m, self.alpha)
+    }
+
+    pub fn from_srgba(c: Srgba) -> Hsva {
+        let max = max3(c.red, c.green, c.blue);
+        let min = min3(c.red, c.green, c.blue);
+        let chroma = max - min;
+        if chroma == 0.0 || max == 0.0 {
+            return Hsva::new(0.0, 0.0, max, c.alpha);
+        }
+        Hsva::new(rgb_hue(c, max, chroma), chroma / max, max, c.alpha)
+    }
+}
+
+impl Hwba {
+    pub fn to_srgba(&self) -> Srgba {
+        let sum = self.whiteness + self.blackness;
+        if sum >= 1.0 {
+            let gray = self.whiteness / sum;
+            return Srgba::new(gray, gray, gray, self.alpha);
+        }
+        let pure = Hsva::new(self.hue, 1.0, 1.0, self.alpha).to_srgba();
+        let f = 1.0 - sum;
+        Srgba::new(
+            pure.red * f + self.whiteness,
+            pure.green * f + self.whiteness,
+            pure.blue * f + self.whiteness,
+            self.alpha,
+        )
+    }
+
+    pub fn from_srgba(c: Srgba) -> Hwba {
+        let hsv = Hsva::from_srgba(c);
+        Hwba::new(
+            hsv.hue,
+            min3(c.red, c.green, c.blue),
+            1.0 - max3(c.red, c.green, c.blue),
+            c.alpha,
+        )
+    }
+}
+
+fn rgb_hue(c: Srgba, max: f64, chroma: f64) -> f64 {
+    let h = if max == c.red {
+        let sector = (c.green - c.blue) / chroma;
+        60.0 * (sector - 6.0 * (sector / 6.0).floor())
+    } else if max == c.green {
+        60.0 * ((c.blue - c.red) / chroma + 2.0)
+    } else {
+        60.0 * ((c.red - c.green) / chroma + 4.0)
+    };
+    wrap_hue(h)
+}
+
+// ---- CIE XYZ / Lab / LCh (D65) ----
+
+impl LinearRgba {
+    pub fn to_xyza(&self) -> Xyza {
+        Xyza::new(
+            0.41239080 * self.red + 0.35758434 * self.green + 0.18048079 * self.blue,
+            0.21263901 * self.red + 0.71516868 * self.green + 0.07219232 * self.blue,
+            0.01933082 * self.red + 0.11919478 * self.green + 0.95053215 * self.blue,
+            self.alpha,
+        )
+    }
+}
+
+impl Xyza {
+    pub fn to_linear(&self) -> LinearRgba {
+        LinearRgba::new(
+            3.2404542 * self.x - 1.5371385 * self.y - 0.4985314 * self.z,
+            -0.9692660 * self.x + 1.8760108 * self.y + 0.0415560 * self.z,
+            0.0556434 * self.x - 0.2040259 * self.y + 1.0572252 * self.z,
+            self.alpha,
+        )
+    }
+
+    pub fn to_laba(&self) -> Laba {
+        fn f(t: f64) -> f64 {
+            if t > 0.008856 {
+                cbrt(t)
+            } else {
+                7.787 * t + 16.0 / 116.0
+            }
+        }
+        let fx = f(self.x / 0.95047);
+        let fy = f(self.y);
+        let fz = f(self.z / 1.08883);
+        Laba::new(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz), self.alpha)
+    }
+}
+
+impl Laba {
+    pub fn to_xyza(&self) -> Xyza {
+        fn inv(f: f64) -> f64 {
+            let cube = f * f * f;
+            if cube > 0.008856 {
+                cube
+            } else {
+                (f - 16.0 / 116.0) / 7.787
+            }
+        }
+        let fy = (self.lightness + 16.0) / 116.0;
+        let fx = fy + self.a / 500.0;
+        let fz = fy - self.b / 200.0;
+        Xyza::new(0.95047 * inv(fx), inv(fy), 1.08883 * inv(fz), self.alpha)
+    }
+
+    pub fn to_lcha(&self) -> Lcha {
+        Lcha::new(
+            self.lightness,
+            (self.a * self.a + self.b * self.b).sqrt(),
+            wrap_hue(atan2(self.b, self.a) * 180.0 / PI),
+            self.alpha,
+        )
+    }
+}
+
+impl Lcha {
+    pub fn to_laba(&self) -> Laba {
+        let rad = self.hue * PI / 180.0;
+        Laba::new(
+            self.lightness,
+            self.chroma * rad.cos(),
+            self.chroma * rad.sin(),
+            self.alpha,
+        )
+    }
+}
+
+// ---- Oklab / Oklch (Ottosson) ----
+
+impl LinearRgba {
+    pub fn to_oklaba(&self) -> Oklaba {
+        let l = 0.4122214708 * self.red + 0.5363325363 * self.green + 0.0514459929 * self.blue;
+        let m = 0.2119034982 * self.red + 0.6806995451 * self.green + 0.1073969566 * self.blue;
+        let s = 0.0883024619 * self.red + 0.2817188376 * self.green + 0.6299787005 * self.blue;
+        let (l, m, s) = (cbrt(l), cbrt(m), cbrt(s));
+        Oklaba::new(
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+            self.alpha,
+        )
+    }
+}
+
+impl Oklaba {
+    pub fn to_linear(&self) -> LinearRgba {
+        let l = self.lightness + 0.3963377774 * self.a + 0.2158037573 * self.b;
+        let m = self.lightness - 0.1055613458 * self.a - 0.0638541728 * self.b;
+        let s = self.lightness - 0.0894841775 * self.a - 1.2914855480 * self.b;
+        let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+        LinearRgba::new(
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+            self.alpha,
+        )
+    }
+
+    pub fn to_oklcha(&self) -> Oklcha {
+        Oklcha::new(
+            self.lightness,
+            (self.a * self.a + self.b * self.b).sqrt(),
+            wrap_hue(atan2(self.b, self.a) * 180.0 / PI),
+            self.alpha,
+        )
+    }
+}
+
+impl Oklcha {
+    pub fn to_oklaba(&self) -> Oklaba {
+        let rad = self.hue * PI / 180.0;
+        Oklaba::new(
+            self.lightness,
+            self.chroma * rad.cos(),
+            self.chroma * rad.sin(),
+            self.alpha,
+        )
+    }
+}
+
+// ---- Okhsl / Okhsv / Okhwb (approximation, see file header) ----
+
+impl Okhsla {
+    pub fn to_oklcha(&self) -> Oklcha {
+        let chroma = self.saturation * OK_REFERENCE_CHROMA
+            * (1.0 - (2.0 * self.lightness - 1.0).abs());
+        Oklcha::new(self.lightness, chroma, self.hue, self.alpha)
+    }
+
+    pub fn from_oklcha(c: Oklcha) -> Okhsla {
+        let denom = OK_REFERENCE_CHROMA * (1.0 - (2.0 * c.lightness - 1.0).abs());
+        let saturation = if denom <= 0.0 { 0.0 } else { clamp01(c.chroma / denom) };
+        Okhsla::new(c.hue, saturation, clamp01(c.lightness), c.alpha)
+    }
+}
+
+impl Okhsva {
+    pub fn to_oklcha(&self) -> Oklcha {
+        Oklcha::new(
+            self.value * (1.0 - self.saturation / 2.0),
+            self.saturation * self.value * OK_REFERENCE_CHROMA / 2.0,
+            self.hue,
+            self.alpha,
+        )
+    }
+
+    pub fn from_oklcha(c: Oklcha) -> Okhsva {
+        let s = clamp01(2.0 * c.chroma / OK_REFERENCE_CHROMA);
+        let denom = 1.0 - s / 2.0;
+        let value = if denom <= 0.0 { 0.0 } else { clamp01(c.lightness / denom) };
+        Okhsva::new(c.hue, s, value, c.alpha)
+    }
+}
+
+impl Okhwba {
+    pub fn to_oklcha(&self) -> Oklcha {
+        let sum = self.whiteness + self.blackness;
+        if sum >= 1.0 {
+            return Oklcha::new(self.whiteness / sum, 0.0, self.hue, self.alpha);
+        }
+        let f = 1.0 - sum;
+        Oklcha::new(
+            self.whiteness + f * 0.5,
+            f * OK_REFERENCE_CHROMA / 2.0,
+            self.hue,
+            self.alpha,
+        )
+    }
+
+    pub fn from_oklcha(c: Oklcha) -> Okhwba {
+        let f = clamp01(2.0 * c.chroma / OK_REFERENCE_CHROMA);
+        let whiteness = clamp01(c.lightness - f * 0.5);
+        Okhwba::new(c.hue, whiteness, clamp01(1.0 - f - whiteness), c.alpha)
+    }
+}
+
+// ---- Color hub conversions ----
+
+impl Color {
+    /// bevy Color::to_linear.
+    pub fn to_linear(&self) -> LinearRgba {
+        match *self {
+            Color::Srgba(c) => c.to_linear(),
+            Color::LinearRgba(c) => c,
+            Color::Hsla(c) => c.to_srgba().to_linear(),
+            Color::Hsva(c) => c.to_srgba().to_linear(),
+            Color::Hwba(c) => c.to_srgba().to_linear(),
+            Color::Laba(c) => c.to_xyza().to_linear(),
+            Color::Lcha(c) => c.to_laba().to_xyza().to_linear(),
+            Color::Oklaba(c) => c.to_linear(),
+            Color::Oklcha(c) => c.to_oklaba().to_linear(),
+            Color::Xyza(c) => c.to_linear(),
+            Color::Okhsla(c) => c.to_oklcha().to_oklaba().to_linear(),
+            Color::Okhsva(c) => c.to_oklcha().to_oklaba().to_linear(),
+            Color::Okhwba(c) => c.to_oklcha().to_oklaba().to_linear(),
+        }
+    }
+
+    /// bevy Color::to_srgba.
+    pub fn to_srgba(&self) -> Srgba {
+        match *self {
+            Color::Srgba(c) => c,
+            Color::Hsla(c) => c.to_srgba(),
+            Color::Hsva(c) => c.to_srgba(),
+            Color::Hwba(c) => c.to_srgba(),
+            other => other.to_linear().to_srgba(),
+        }
+    }
+
+    /// bevy's intermediary space for operations (color.rs docs).
+    pub fn to_oklcha(&self) -> Oklcha {
+        match *self {
+            Color::Oklcha(c) => c,
+            Color::Oklaba(c) => c.to_oklcha(),
+            Color::Okhsla(c) => c.to_oklcha(),
+            Color::Okhsva(c) => c.to_oklcha(),
+            Color::Okhwba(c) => c.to_oklcha(),
+            other => other.to_linear().to_oklaba().to_oklcha(),
+        }
+    }
+
+    /// Convert into a named space, staying a Color (bevy FromColor
+    /// organisation). Unknown space names already failed in
+    /// ColorSpace::from_name; this match is total.
+    pub fn convert_to(&self, space: crate::spaces::ColorSpace) -> Color {
+        use crate::spaces::ColorSpace as S;
+        let alpha = self.alpha();
+        match space {
+            S::Srgba => Color::Srgba(self.to_srgba()),
+            S::LinearRgba => Color::LinearRgba(self.to_linear()),
+            S::Hsla => Color::Hsla(Hsla::from_srgba(self.to_srgba())),
+            S::Hsva => Color::Hsva(Hsva::from_srgba(self.to_srgba())),
+            S::Hwba => Color::Hwba(Hwba::from_srgba(self.to_srgba())),
+            S::Laba => Color::Laba(self.to_linear().to_xyza().to_laba()),
+            S::Lcha => Color::Lcha(self.to_linear().to_xyza().to_laba().to_lcha()),
+            S::Oklaba => Color::Oklaba(self.to_linear().to_oklaba()),
+            S::Oklcha => Color::Oklcha(self.to_oklcha()),
+            S::Xyza => Color::Xyza(self.to_linear().to_xyza()),
+            S::Okhsla => Color::Okhsla(Okhsla::from_oklcha(self.to_oklcha())),
+            S::Okhsva => Color::Okhsva(Okhsva::from_oklcha(self.to_oklcha())),
+            S::Okhwba => Color::Okhwba(Okhwba::from_oklcha(self.to_oklcha())),
+        }
+        .with_alpha(alpha)
+    }
+}

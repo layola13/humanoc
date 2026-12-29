@@ -1,0 +1,304 @@
+// Image: bevy_image/src/image.rs Image asset (MIT OR Apache-2.0),
+// flattened: bevy nests a wgpu TextureDescriptor + optional
+// TextureViewDescriptor; here the descriptor fields that carry
+// semantics (extent, format, mip levels, array layers, dimension,
+// usage) are direct fields, the wgpu types themselves are not
+// copied (execution is bob). data is Option<Vec<u8>> exactly as
+// bevy: None means storage texture with no CPU initialisation.
+//
+// Validation is loud: data length must equal the exact sum of mip
+// level sizes times array layers (bevy checks this at upload and
+// panics/logs; here construction fails). Pixel access is bounds-
+// and format-checked (bevy get_pixel_at returns Result likewise).
+
+use crate::error::{is_identifier, str_of, ImageError, ImageResult};
+use crate::format::{max_mip_levels, mip_extent, TextureFormat};
+use crate::sampler::ImageSampler;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextureDimension {
+    D1,
+    D2,
+    D3,
+}
+
+/// bevy RenderAssetUsages, reduced to the two bits image code reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderAssetUsages {
+    pub main_world: bool,
+    pub render_world: bool,
+}
+
+impl RenderAssetUsages {
+    pub const MAIN_WORLD: RenderAssetUsages =
+        RenderAssetUsages { main_world: true, render_world: false };
+    pub const RENDER_WORLD: RenderAssetUsages =
+        RenderAssetUsages { main_world: false, render_world: true };
+    pub const DEFAULT: RenderAssetUsages =
+        RenderAssetUsages { main_world: true, render_world: true };
+}
+
+/// bevy TextureDataOrder: mip-major vs layer-major packing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextureDataOrder {
+    LayerMajor,
+    MipMajor,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Image {
+    pub label: Option<String>,
+    pub data: Option<Vec<u8>>,
+    pub data_order: TextureDataOrder,
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_array_layers: u32,
+    pub mip_level_count: u32,
+    pub dimension: TextureDimension,
+    pub format: TextureFormat,
+    pub sampler: ImageSampler,
+    pub asset_usage: RenderAssetUsages,
+    pub copy_on_resize: bool,
+}
+
+impl Image {
+    /// bevy Image::new_fill organisation: solid fill, one mip.
+    pub fn new_fill(
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        pixel: &[u8],
+    ) -> ImageResult<Image> {
+        let size = format.mip_byte_size(width, height)?;
+        let pixel_size = format.pixel_size()? as u64;
+        if pixel.len() as u64 != pixel_size {
+            return Err(ImageError::new("fill pixel size does not match format"));
+        }
+        let mut data = Vec::new();
+        let mut written = 0;
+        while written < size {
+            let mut i = 0;
+            while i < pixel.len() {
+                data.push(pixel[i]);
+                i += 1;
+            }
+            written += pixel_size;
+        }
+        let image = Image {
+            label: None,
+            data: Some(data),
+            data_order: TextureDataOrder::LayerMajor,
+            width,
+            height,
+            depth_or_array_layers: 1,
+            mip_level_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            sampler: ImageSampler::Default,
+            asset_usage: RenderAssetUsages::DEFAULT,
+            copy_on_resize: false,
+        };
+        image.validate()?;
+        Ok(image)
+    }
+
+    /// bevy Image::default 1x1 transparent, and the well-known
+    /// TRANSPARENT_IMAGE_HANDLE image: 1x1 rgba8 zero.
+    pub fn transparent_1x1() -> Image {
+        Image {
+            label: Some(str_of("transparent_1x1")),
+            data: Some(vec![0, 0, 0, 0]),
+            data_order: TextureDataOrder::LayerMajor,
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+            mip_level_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8UnormSrgb,
+            sampler: ImageSampler::Default,
+            asset_usage: RenderAssetUsages::DEFAULT,
+            copy_on_resize: false,
+        }
+    }
+
+    pub fn with_label(mut self, label: &str) -> ImageResult<Image> {
+        if !is_identifier(label) {
+            return Err(ImageError::named("image label not an identifier", label));
+        }
+        self.label = Some(str_of(label));
+        Ok(self)
+    }
+
+    /// Exact expected data length for the descriptor.
+    pub fn expected_data_len(&self) -> ImageResult<u64> {
+        let mut per_layer = 0;
+        let mut level = 0;
+        while level < self.mip_level_count {
+            let (w, h) = mip_extent(self.width, self.height, level);
+            per_layer += self.format.mip_byte_size(w, h)?;
+            level += 1;
+        }
+        Ok(per_layer * self.depth_or_array_layers as u64)
+    }
+
+    pub fn validate(&self) -> ImageResult<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(ImageError::new("image extent must be non-zero"));
+        }
+        if self.depth_or_array_layers == 0 {
+            return Err(ImageError::new("image layers must be non-zero"));
+        }
+        if self.mip_level_count == 0
+            || self.mip_level_count > max_mip_levels(self.width, self.height)
+        {
+            return Err(ImageError::new("image mip_level_count out of range"));
+        }
+        if self.dimension == TextureDimension::D1 && self.height != 1 {
+            return Err(ImageError::new("1d image height must be 1"));
+        }
+        self.sampler.validate()?;
+        match &self.data {
+            Some(data) => {
+                if data.len() as u64 != self.expected_data_len()? {
+                    return Err(ImageError::new(
+                        "image data length does not match descriptor",
+                    ));
+                }
+                Ok(())
+            }
+            None => Ok(()), // storage texture, bevy semantics
+        }
+    }
+
+    /// Byte offset of a texel in mip 0 / layer 0, uncompressed only.
+    fn texel_offset(&self, x: u32, y: u32) -> ImageResult<usize> {
+        if x >= self.width || y >= self.height {
+            return Err(ImageError::new("texel coordinate out of bounds"));
+        }
+        let pixel_size = self.format.pixel_size()? as usize;
+        Ok((y as usize * self.width as usize + x as usize) * pixel_size)
+    }
+
+    /// bevy Image::get_pixel_at shape: raw pixel bytes as a copy.
+    pub fn get_pixel(&self, x: u32, y: u32) -> ImageResult<Vec<u8>> {
+        let offset = self.texel_offset(x, y)?;
+        let pixel_size = self.format.pixel_size()? as usize;
+        match &self.data {
+            Some(data) => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < pixel_size {
+                    out.push(data[offset + i]);
+                    i += 1;
+                }
+                Ok(out)
+            }
+            None => Err(ImageError::new("image has no cpu data")),
+        }
+    }
+
+    pub fn set_pixel(&mut self, x: u32, y: u32, pixel: &[u8]) -> ImageResult<()> {
+        let offset = self.texel_offset(x, y)?;
+        if pixel.len() != self.format.pixel_size()? as usize {
+            return Err(ImageError::new("pixel size does not match format"));
+        }
+        match &mut self.data {
+            Some(data) => {
+                let mut i = 0;
+                while i < pixel.len() {
+                    data[offset + i] = pixel[i];
+                    i += 1;
+                }
+                Ok(())
+            }
+            None => Err(ImageError::new("image has no cpu data")),
+        }
+    }
+
+    /// bevy Image::resize: descriptor changes, data is dropped to
+    /// a zero fill of the new size unless copy_on_resize (then the
+    /// overlapping region is kept for uncompressed single-mip
+    /// images; anything else is loud, not silently approximated).
+    pub fn resize(&mut self, width: u32, height: u32) -> ImageResult<()> {
+        if width == 0 || height == 0 {
+            return Err(ImageError::new("resize extent must be non-zero"));
+        }
+        if self.copy_on_resize && self.data.is_some() {
+            if self.mip_level_count != 1 || self.depth_or_array_layers != 1 {
+                return Err(ImageError::new(
+                    "copy_on_resize only for single-mip single-layer",
+                ));
+            }
+            let pixel_size = self.format.pixel_size()? as usize;
+            let mut next = Vec::new();
+            let total = width as usize * height as usize * pixel_size;
+            let mut i = 0;
+            while i < total {
+                next.push(0);
+                i += 1;
+            }
+            if let Some(old) = &self.data {
+                let copy_w = if width < self.width { width } else { self.width };
+                let copy_h = if height < self.height { height } else { self.height };
+                let mut y = 0;
+                while y < copy_h {
+                    let mut x = 0;
+                    while x < copy_w {
+                        let src = (y as usize * self.width as usize + x as usize) * pixel_size;
+                        let dst = (y as usize * width as usize + x as usize) * pixel_size;
+                        let mut b = 0;
+                        while b < pixel_size {
+                            next[dst + b] = old[src + b];
+                            b += 1;
+                        }
+                        x += 1;
+                    }
+                    y += 1;
+                }
+            }
+            self.data = Some(next);
+        } else if self.data.is_some() {
+            let size = self.format.mip_byte_size(width, height)?;
+            let mut next = Vec::new();
+            let mut i = 0;
+            while i < size {
+                next.push(0);
+                i += 1;
+            }
+            // Mips/layers beyond the base level are dropped, as in
+            // bevy resize (descriptor reset to one mip, one layer).
+            self.data = Some(next);
+            self.mip_level_count = 1;
+            self.depth_or_array_layers = 1;
+        }
+        self.width = width;
+        self.height = height;
+        if self.mip_level_count > max_mip_levels(width, height) {
+            self.mip_level_count = max_mip_levels(width, height);
+        }
+        self.validate()
+    }
+
+    /// bevy reinterpret_size / format reinterpretation guard: same
+    /// byte count or loud failure (TextureReinterpretationError).
+    pub fn reinterpret_format(&mut self, format: TextureFormat) -> ImageResult<()> {
+        let old_len = self.expected_data_len()?;
+        let saved = self.format;
+        self.format = format;
+        match self.expected_data_len() {
+            Ok(new_len) if new_len == old_len => Ok(()),
+            _ => {
+                self.format = saved;
+                Err(ImageError::named(
+                    "reinterpret would change byte size",
+                    format.name(),
+                ))
+            }
+        }
+    }
+
+    /// Aspect ratio width/height (bevy Image::aspect_ratio).
+    pub fn aspect_ratio(&self) -> f64 {
+        self.width as f64 / self.height as f64
+    }
+}
