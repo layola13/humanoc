@@ -1,0 +1,266 @@
+// hb_picking: pointer picking for humanoc (line 14).
+// Source semantics: bevy_picking (MIT/Apache-2.0, attribution in
+// docs/tracks/line14-gizmos-picking.md). Window/input plumbing
+// (bevy_picking window.rs/cursor.rs, winit) is not copied; the
+// editor feeds PointerInput/PointerLocation. UI picking backend is
+// not copied (no UI). Bob has no raycast query; mesh picking is CPU
+// triangle casting via hb_shape. No reflection.
+
+pub mod backend;
+pub mod events;
+pub mod hover;
+pub mod mesh_raycast;
+pub mod pointer;
+
+pub use crate::backend::{HitData, HitExtra, Pickable, PickingSettings, PointerHits};
+pub use crate::events::{PointerEvent, PointerEventKind};
+pub use crate::hover::{compute_hover, hover_diff, HoverEntry, HoverMap, PickingInteraction};
+pub use crate::mesh_raycast::{
+    cast_ray, pointer_ray, Backfaces, MeshRayCastSettings, PickMesh, RayCastVisibility,
+    SimplifiedMesh,
+};
+pub use crate::pointer::{
+    PointerAction, PointerButton, PointerId, PointerInput, PointerLocation,
+    PointerPressState, PressDirection,
+};
+
+/// Self-checks + negative probes. Returns number of checks passed.
+pub fn selftest() -> Result<usize, &'static str> {
+    use hb_ecs::Entity;
+    use hb_math::transform::Transform;
+    use hb_math::vec3::{vec3, Vec3};
+    use hb_shape::ray::Ray3d;
+    let mut passed = 0usize;
+    let cam = Entity::new(100, 1);
+    let e1 = Entity::new(1, 1);
+    let e2 = Entity::new(2, 1);
+    let e3 = Entity::new(3, 1);
+    let hit = |depth: f32| HitData {
+        camera: cam,
+        depth,
+        position: None,
+        normal: None,
+        extra: HitExtra::None,
+    };
+
+    // Blocking: nearest default entity blocks the rest.
+    let mut group = PointerHits::new(PointerId::Mouse, 0);
+    group.push(e2, hit(5.0));
+    group.push(e1, hit(2.0));
+    group.push(e3, hit(9.0));
+    let mut groups = [group];
+    let map = compute_hover(&mut groups, &[], None);
+    let hovered = map.hovered_entities(PointerId::Mouse);
+    if hovered.len() != 1 || hovered[0] != e1 {
+        return Err("hover blocking");
+    }
+    passed += 1;
+
+    // Pass-through nearest: both hovered until blocker.
+    let mut group = PointerHits::new(PointerId::Mouse, 0);
+    group.push(e1, hit(2.0));
+    group.push(e2, hit(5.0));
+    group.push(e3, hit(9.0));
+    let mut groups = [group];
+    let pickables = [(e1, Pickable::pass_through())];
+    let map = compute_hover(&mut groups, &pickables, None);
+    if map.hovered_entities(PointerId::Mouse).len() != 2 {
+        return Err("hover pass through");
+    }
+    passed += 1;
+
+    // Non-hoverable blocker: nothing hovered, lower still blocked.
+    let mut group = PointerHits::new(PointerId::Mouse, 0);
+    group.push(e1, hit(2.0));
+    group.push(e2, hit(5.0));
+    let mut groups = [group];
+    let pickables = [(e1, Pickable::blocker())];
+    let map = compute_hover(&mut groups, &pickables, None);
+    if !map.hovered_entities(PointerId::Mouse).is_empty() {
+        return Err("hover blocker");
+    }
+    passed += 1;
+
+    // Order groups: higher order checked first regardless of depth.
+    let mut low = PointerHits::new(PointerId::Mouse, 0);
+    low.push(e1, hit(1.0));
+    let mut high = PointerHits::new(PointerId::Mouse, 10);
+    high.push(e2, hit(50.0));
+    let mut groups = [low, high];
+    let map = compute_hover(&mut groups, &[], None);
+    let hovered = map.hovered_entities(PointerId::Mouse);
+    if hovered.len() != 1 || hovered[0] != e2 {
+        return Err("hover order");
+    }
+    passed += 1;
+
+    // Negative probes: NaN/negative depth and placeholder refused.
+    let mut group = PointerHits::new(PointerId::Mouse, 0);
+    if group.push(e1, hit(f32::NAN))
+        || group.push(e1, hit(-1.0))
+        || group.push(Entity::PLACEHOLDER, hit(1.0))
+    {
+        return Err("invalid hit accepted");
+    }
+    if !group.picks.is_empty() {
+        return Err("invalid hit stored");
+    }
+    passed += 1;
+
+    // Capture forces single hovered entity.
+    let mut group = PointerHits::new(PointerId::Mouse, 0);
+    group.push(e1, hit(1.0));
+    let mut groups = [group];
+    let map = compute_hover(&mut groups, &[], Some((PointerId::Mouse, e3, hit(3.0))));
+    let hovered = map.hovered_entities(PointerId::Mouse);
+    if hovered.len() != 1 || hovered[0] != e3 {
+        return Err("hover capture");
+    }
+    passed += 1;
+
+    // Diff: entered/left.
+    let prev = map;
+    let mut group = PointerHits::new(PointerId::Mouse, 0);
+    group.push(e1, hit(1.0));
+    let mut groups = [group];
+    let cur = compute_hover(&mut groups, &[], None);
+    let (entered, left) = hover_diff(&prev, &cur, PointerId::Mouse);
+    if entered.len() != 1 || entered[0] != e1 || left.len() != 1 || left[0] != e3 {
+        return Err("hover diff");
+    }
+    passed += 1;
+
+    // Press state machine: double-press and stray release refused.
+    let loc = PointerLocation { target: 0, x: 10.0, y: 10.0 };
+    let mut state = PointerPressState::new();
+    if state.apply(PointerButton::Primary, PressDirection::Released, loc) {
+        return Err("stray release accepted");
+    }
+    if !state.apply(PointerButton::Primary, PressDirection::Pressed, loc) {
+        return Err("press");
+    }
+    if state.apply(PointerButton::Primary, PressDirection::Pressed, loc) {
+        return Err("double press accepted");
+    }
+    match state.drag_distance(PointerLocation { target: 0, x: 13.0, y: 14.0 }) {
+        Some(d) => {
+            if (d - 5.0).abs() > 1e-5 {
+                return Err("drag distance");
+            }
+        }
+        None => return Err("drag distance none"),
+    }
+    passed += 1;
+
+    // Mesh raycast: triangle at z=-5 hit; backface culled from
+    // behind; invisible skipped; invalid mesh counted.
+    let mesh = SimplifiedMesh {
+        positions: vec![vec3(-1.0, -1.0, -5.0), vec3(1.0, -1.0, -5.0), vec3(0.0, 1.0, -5.0)],
+        indices: vec![0, 1, 2],
+    };
+    let ray = match Ray3d::try_new(Vec3::ZERO, vec3(0.0, 0.0, -1.0)) {
+        Some(r) => r,
+        None => return Err("pick ray"),
+    };
+    let meshes = [PickMesh {
+        entity: e1,
+        mesh: mesh.clone(),
+        transform: Transform::IDENTITY,
+        visible: true,
+    }];
+    let (hits, invalid) = cast_ray(
+        PointerId::Mouse,
+        cam,
+        ray,
+        0,
+        &meshes,
+        MeshRayCastSettings::default_settings(),
+    );
+    if invalid != 0 || hits.picks.len() != 1 || (hits.picks[0].1.depth - 5.0).abs() > 1e-4 {
+        return Err("mesh cast");
+    }
+    let behind = match Ray3d::try_new(vec3(0.0, 0.0, -10.0), Vec3::Z) {
+        Some(r) => r,
+        None => return Err("behind ray"),
+    };
+    let (hits, _) = cast_ray(
+        PointerId::Mouse,
+        cam,
+        behind,
+        0,
+        &meshes,
+        MeshRayCastSettings::default_settings(),
+    );
+    if !hits.picks.is_empty() {
+        return Err("mesh backface not culled");
+    }
+    let bad_meshes = [PickMesh {
+        entity: e2,
+        mesh: SimplifiedMesh { positions: vec![Vec3::ZERO], indices: vec![0, 1, 2] },
+        transform: Transform::IDENTITY,
+        visible: true,
+    }];
+    let (hits, invalid) = cast_ray(
+        PointerId::Mouse,
+        cam,
+        ray,
+        0,
+        &bad_meshes,
+        MeshRayCastSettings::default_settings(),
+    );
+    if invalid != 1 || !hits.picks.is_empty() {
+        return Err("invalid mesh not counted");
+    }
+    passed += 1;
+
+    // Pointer ray: center of viewport looks along forward;
+    // degenerate fov/viewport refused.
+    match pointer_ray(
+        Vec3::ZERO,
+        vec3(0.0, 0.0, -1.0),
+        Vec3::X,
+        Vec3::Y,
+        1.0,
+        800.0,
+        600.0,
+        400.0,
+        300.0,
+    ) {
+        Some(r) => {
+            if !r.direction.approx_eq(vec3(0.0, 0.0, -1.0), 1e-5) {
+                return Err("pointer ray center");
+            }
+        }
+        None => return Err("pointer ray none"),
+    }
+    if pointer_ray(Vec3::ZERO, vec3(0.0, 0.0, -1.0), Vec3::X, Vec3::Y, 0.0, 800.0, 600.0, 0.0, 0.0)
+        .is_some()
+        || pointer_ray(
+            Vec3::ZERO,
+            vec3(0.0, 0.0, -1.0),
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            0.0,
+            600.0,
+            0.0,
+            0.0,
+        )
+        .is_some()
+    {
+        return Err("degenerate pointer ray accepted");
+    }
+    passed += 1;
+
+    // Interaction precedence.
+    if PickingInteraction::Hovered.max(PickingInteraction::Pressed)
+        != PickingInteraction::Pressed
+        || PickingInteraction::None.max(PickingInteraction::Hovered)
+            != PickingInteraction::Hovered
+    {
+        return Err("interaction precedence");
+    }
+    passed += 1;
+
+    Ok(passed)
+}
