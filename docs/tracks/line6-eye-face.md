@@ -258,3 +258,55 @@ selftest +113、lib +1）。
 ocular 场权重与位移、颌场、颊容积求解、ageFolds、anatomy
 特殊场、眉肌纤维求解本体仍未覆盖；VERGENCE_CHANNEL_PER_RAD
 估值与缓/舍清单不变。lid 缺席掩码自未覆盖清单移除。
+
+## ageFolds 标量组织（本节，未编译、未 commit）
+
+二选一取 ageFolds：眉肌上限（brow_available）已落、纤维求解
+本体依赖 rig landmark 列不自包含；ageFolds 是 head/anatomy.js
+纯标量场，自包含。学算法/参数组织，不拿资产/固定索引；
+坐标 mm 校准中性帧（x 横向带符号、内部折 |x| 同参考解剖层，
+y 眼线起、z 向前），基模绑定与逆 fit 变换归领域线。
+
+落码（新文件 src/age_folds.rt 语义拆分——塞进 face_params
+会破 1000 行上限；lib.rt 登记模块与 system）：
+
+- `age_fold_components!` X-macro 单源 5 分量（forehead/
+  frown/smile/corner/outerEye）→ AgeFoldComponent/KEYS/
+  COUNT=5、key/from_key（未知键大声失败）。
+- `age_fold_groove(d)`=.42·bell((d−4)/4)−bell(d/2.4)：d=0
+  深窄沟 + 4mm 外侧配对脊，逐字转写。
+- `age_folds(x,y,z)`→AgeFoldSample（分量已含门控、和=total，
+  单位权重 mm）：额三线随眉曲线（.85/.74/.52、z 与横向门）、
+  眉间 frown .78、鼻唇 smile 1.93、口角 corner 1.51（三者
+  共用正面门 ease((z−95)/16)）、外眼 outerEye .76/.51 双沟
+  （横向/深度三门）。系数与曲线逐项对源。
+- `age_fold_guard`：解剖层掩码同源——z<0 或 y∉[−155,130]
+  为零、眼窝椭球排除、深度与下脸淡出（避眼睑缘/口内/鼻孔）。
+- `age_fold_weight` = controlValue 限幅 ±100；
+  `age_fold_apply_z(weight,x,y,z)` = 场×掩码×权重（参考
+  apply 乘积，0.001 与逆 fit 变换前，slider-mm），非有限
+  权重/坐标大声失败。权重是派生量非注册滑杆：参考
+  character/age.js 给 100·max(0,age amount)（年轻不反转）、
+  双侧共用一权重，年龄层本身不在本线。
+
+探针（selftest check 121→158 处，+37）：分量数/键/未知键
+失败、groove 沟心 −0.84549063/脊 +0.35782348/远场零、五族
+沟心数值（额 −0.6859、frown −0.6595、smile −1.6318、corner
+−1.2767、outer −0.6426，独立 awk 复算钉值）、分量和=total、
+get()、左右对称、正面门/额深度门关闭、guard 眼窝心零/额
+全通/界外零/左右对称、权重限幅、零权重恒等、负权重反转、
+超限不超冲、眼窝点任意权重零、NaN/∞ 权重与坐标失败。
+
+计数：注册参数仍 268（ageFolds 派生权重非滑杆，不计入；
+分量表 5）；本 crate 7 文件 3,309 行（age_folds 163 /
+eye_motion 540 / eye_params 453 / face_params 866 / iris 763 /
+lib 54 / selftest 470），均 ≤1000。本节 +243 行（age_folds
++163、selftest +78、lib +2；face_params 未动）。
+
+残余：未编译（任务禁令），语法/类型靠协调者串行编译暴露；
+ocular 场权重与位移、颌场、颊容积求解、anatomy 特殊场
+（cheekCurve/jawBorder/neckTaper/socket mask 本体）、眉肌
+纤维求解本体仍未覆盖；age 年龄层（age amount/tissue/shape
+偏移）归 character 线，本节只落场与权重限幅；
+VERGENCE_CHANNEL_PER_RAD 估值与缓/舍清单不变。ageFolds
+自未覆盖清单移除。
