@@ -39,11 +39,11 @@
 | world/mod.rs + hierarchy.rs | `src/world.rt` | 结构权威：presence+ticks、Resource presence、Parent/Children、Dirty 标记与子树传播、removed 日志、observer 触发 |
 | query/filter.rs | `src/query.rt` | QuerySpec 过滤器链，index 序确定性结果，single 大声失败 |
 | system/commands/ + world/command_queue.rs | `src/commands.rt` | 延迟队列、sync 点 apply、ApplyReport（失败停、尾部保留、despawn 移除清单回报告） |
-| message/ | `src/message.rt` | 双缓冲轮换 + MessageCursor；payload 在清单 staging，队列只带 id/target/slot |
+| message/ | `src/message.rt` | 双缓冲轮换 + MessageCursor（超前回钳、missed 计数，§9）；payload 在清单 staging，队列只带 id/target/slot |
 | observer/ + lifecycle.rs | `src/observer.rt` | 事件/反应/注册表；内置反应即时执行（MarkDirty/SendMessage，深度上限 8）+ 触发日志供宿主分发 |
 | （PLAN 3.3/3.4 清单宏，替代 derive+反射） | `src/macros.rt` | `components!`/`resources!`/`messages!`：struct+impl+闭合值枚举+类型化列+描述符注册一处展开 |
 | （自证清单） | `src/fixture.rt` | 领域无关示例清单（Label/Weight/Selected/NeedsSolve/FixtureClock/FixturePing，id 自 100） |
-| （负向探针与自测） | `src/selftest.rt` | `run_selftests()` 98 项检查，未运行（协调者编测验证） |
+| （负向探针与自测） | `src/selftest.rt` + `src/selftest_probes.rt` | `run_selftests()` 138 项检查（核心 62 + 直接写探针 76，§9 拆文件保行数上限），未运行（协调者编测验证） |
 | error/ | `src/error.rt` | EcsError 枚举 + 稳定机器名 |
 | lib.rs | `src/lib.rt` | 模块图 + 公开面 re-export + 许可归属 |
 
@@ -134,30 +134,31 @@ schedule/、system/ 非 Commands 部分按 §1 排除在分母外并显式登记
 **计数**：源条目 56 / 已转写 33 / 后置 17 / 舍 5 / blocked 1。
 P2 扫描已做（见 §6）：真差异修掉 8 / 重分类 4 / 新增 blocked 0 /
 回退 0（未编译、自测未跑，回退只能 P3 验，不冒充已验）。
-自测 98 项已写未跑（§8 后）；编译未做（任务约束，协调者串行
+自测 138 项已写未跑（§9 后）；编译未做（任务约束，协调者串行
 编测），语法不确定项见 §5。
 
 ## 4. 产出文件清单
 
-`crates/hb_ecs/src/` 共 14 文件、4,262 行（§8 后，单文件 ≤ 998 行，
+`crates/hb_ecs/src/` 共 15 文件、4,917 行（§9 后，单文件 ≤ 999 行，
 语义命名，无序号命名，全 Rattle 无 Python）：
 
 | 文件 | 行数 |
 |---|---:|
-| lib.rt | 56 |
+| lib.rt | 58 |
 | error.rt | 74 |
 | entity.rt | 235 |
 | tick.rt | 98 |
 | component.rt | 263 |
 | storage.rt | 149 |
-| world.rt | 998 |
+| world.rt | 999 |
 | query.rt | 230 |
-| commands.rt | 361 |
-| message.rt | 164 |
+| commands.rt | 363 |
+| message.rt | 213 |
 | observer.rt | 196 |
-| macros.rt | 629 |
+| macros.rt | 752 |
 | fixture.rt | 35 |
-| selftest.rt | 774 |
+| selftest.rt | 516 |
+| selftest_probes.rt | 736 |
 
 另本台账 `docs/tracks/line1-ecs.md`。未运行 git、未编译、未运行
 参考代码；只写了上述两处路径。
@@ -319,3 +320,52 @@ stringify! / $crate / #[macro_use] / #[test] / 泛型 struct /
 §7 候选 4–9 未动，仍为后续小节候选。§5 blocked/语法不确定
 不变；本节新写法均沿用既有先例（`if let` 枚举解构、`.get()`
 检查式索引、saturating 计数），未引入新语法形态。
+
+## 9. 直接写小节（2026-12-29，§7 候选 4–6）
+
+不扫描、直接写；本节只改 `crates/hb_ecs/` 与本台账，未 git、
+未编译、未跑自测（协调者串行编测提交）。三候选均为既有条目
+（#21 Despawn recursive / #39–40 Message 双缓冲与 cursor /
+#10、55 清单宏列层与 #35 Commands 同步面）的顺序与静默降级
+硬化，不新增源条目：分母不变 56 / 已转写 33 / 后置 17 /
+舍 5 / blocked 1。自测 98→138 项（+40 负向/正向探针，已写
+未跑）。产出 15 文件 / 4,917 行，单文件最大 world.rt 999 行
+（≤1000 ✓；world.rt 为容纳本节压缩了若干文档注释，语义不变）。
+自测超行数上限，按语义拆分：§8+§9 直接写探针（76 项）移
+`src/selftest_probes.rt`（`run_direct_write_probes`，计数并入
+`run_selftests` 总数，helper 改 pub），核心 62 项留 selftest.rt。
+
+1. **候选 4 已修**：`despawn_recursive` 改真 postorder——子实体
+   index 序、每个子子树先于下一兄弟、根最后，返回值与 Despawn
+   observer 触发序一致（旧实现 preorder 逆序，兄弟逆 index，
+   与其文档不符）。实现为栈快照（子按 index 序入栈、弹出逆序）
+   后逆序 despawn，恰恢复每组兄弟 index 序；先快照再拆，
+   observer 反应中途 despawn 的成员仍按 `is_alive` 跳过。
+   Commands `DespawnRecursive` 同序（同一入口，已探针）。
+2. **候选 5 已修**：`MessageCursor` 新增累计
+   `missed_messages: u64`（构造器初始化 0；仓内无字面量构造者）。
+   `MessageQueue::read`：cursor 超前于尾（异队列/手写值）回钳到
+   尾（bevy 读时重置），后续消息不再被静默错过，回钳不计
+   missed（该 seq 不曾存在）；cursor 落后于最老缓冲记录时跳到
+   该记录、缺口计入累计 missed（双缓冲全过期、缓冲为空时跳到
+   尾），不再静默。新增 peek 面 `MessageQueue::missed_messages`
+   与 `World::missed_messages`：只报当前缺口，不移 cursor、
+   不入累计，`read` 才入账且不重复计。
+3. **候选 6 已修**：列层 `remove_by_id`（组件/资源，含 typed
+   形式）只在 presence 真被移除时返回列值；presence 已被直改/
+   Commands Remove 绕过列层先行移除时，stale 列值被丢弃并
+   返回 `None`，不再冒充一次活移除。新增同步入口
+   `ComponentColumns::set_value` / `ResourceColumns::set_value`
+   及 trait `set_typed`（两列同形）：只同步列值进已存在
+   presence，签名取 `&World`，结构上不能动 presence/observer/
+   ticks——Commands Insert/InsertResource apply 后用它搬 staged
+   值，不再被迫走 `insert_value` 重触发 Discard/Insert 并移
+   changed tick（commands.rt 头注释已指明此路径）。presence
+   缺席/死实体/未知 id/builtin id 一律大声失败且不存值（不造
+   无 presence 的值）；返回是否替换了同代列值，stale 上一代
+   值被覆盖但不计 replaced。insert/set 共用私有 `store_value`。
+
+§7 候选 7–9 未动，仍为后续小节候选。§5 blocked/语法不确定
+不变；本节新写法均沿用既有先例（`while let` + `Vec::pop`、
+数组字面量、`.get()` 检查式索引、saturating 计数、`u64::MAX`
+同 `u32::MAX` 先例），未引入新语法形态。

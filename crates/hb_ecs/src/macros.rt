@@ -62,6 +62,12 @@ pub trait TypedComponentColumn<T> {
         entity: Entity,
         value: T,
     ) -> EcsResult<bool>;
+    /// Sync only the column value into presence that already exists
+    /// (e.g. Commands Insert already applied: observers fired, ticks
+    /// set). Takes `&World`, so presence/observers/ticks cannot move.
+    /// Loud error if presence is absent — never creates a value
+    /// without presence. True if a column value was replaced.
+    fn set_typed(&mut self, world: &World, entity: Entity, value: T) -> EcsResult<bool>;
     /// Remove presence and value together, returning the value.
     fn remove_typed(
         &mut self,
@@ -75,6 +81,8 @@ pub trait TypedResourceColumn<T> {
     fn get_typed(&self) -> Option<&T>;
     fn get_typed_mut(&mut self) -> Option<&mut T>;
     fn insert_typed(&mut self, world: &mut World, value: T) -> EcsResult<bool>;
+    /// Column-only sync into existing presence; see component form.
+    fn set_typed(&mut self, world: &World, value: T) -> EcsResult<bool>;
     fn remove_typed(&mut self, world: &mut World) -> EcsResult<Option<T>>;
 }
 
@@ -195,15 +203,8 @@ macro_rules! components {
                 self.get_value(entity, component).is_some()
             }
 
-            /// Insert presence (World) and value (column) together.
-            pub fn insert_value(
-                &mut self,
-                world: &mut World,
-                entity: Entity,
-                value: ComponentValue,
-            ) -> EcsResult<bool> {
+            fn store_value(&mut self, entity: Entity, value: ComponentValue) {
                 let component = value.component_id();
-                let was_present = world.insert_component(entity, component)?;
                 self.ensure(component, entity);
                 if let Some(column) = self.columns.get_mut(component as usize) {
                     if let Some(place) = column.get_mut(entity.index() as usize) {
@@ -215,20 +216,85 @@ macro_rules! components {
                         *place = entity.generation();
                     }
                 }
+            }
+
+            /// Insert presence (World) and value (column) together.
+            pub fn insert_value(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+                value: ComponentValue,
+            ) -> EcsResult<bool> {
+                let component = value.component_id();
+                let was_present = world.insert_component(entity, component)?;
+                self.store_value(entity, value);
                 Ok(was_present)
             }
 
-            /// Remove presence and value together. A stale column value
-            /// left by an earlier desync is returned too, so the caller
-            /// sees it instead of it vanishing silently.
+            /// Sync only the column value into presence that already
+            /// exists — the Commands Insert apply path, where apply has
+            /// already inserted presence and fired observers, so going
+            /// through `insert_value` again would re-fire Discard/Insert
+            /// and move the changed tick (ledger §7 candidate 6).
+            /// `&World` makes that structural: this cannot touch
+            /// presence, observers or ticks. Absent presence (or dead
+            /// entity / unknown / builtin id) is a loud error and
+            /// stores nothing, never a value without presence. True if
+            /// a same-generation column value was replaced; a stale
+            /// previous-generation value is overwritten, not counted.
+            pub fn set_value(
+                &mut self,
+                world: &World,
+                entity: Entity,
+                value: ComponentValue,
+            ) -> EcsResult<bool> {
+                let component = value.component_id();
+                if component < crate::component::FIRST_USER_COMPONENT_ID {
+                    return Err(crate::error::EcsError::ReservedComponentId(
+                        component,
+                    ));
+                }
+                if !world.registry().has_component(component) {
+                    return Err(crate::error::EcsError::UnknownComponentId(
+                        component,
+                    ));
+                }
+                if !world.is_alive(entity) {
+                    return Err(crate::error::EcsError::EntityNotAlive {
+                        index: entity.index(),
+                        generation: entity.generation(),
+                    });
+                }
+                if !world.has_component(entity, component) {
+                    return Err(crate::error::EcsError::ComponentNotPresent {
+                        entity_index: entity.index(),
+                        component,
+                    });
+                }
+                let replaced = self.contains_value(entity, component);
+                self.store_value(entity, value);
+                Ok(replaced)
+            }
+
+            /// Remove presence and value together, returning the value
+            /// only if presence was actually removed. If presence was
+            /// already gone (direct World remove / Commands Remove
+            /// bypassed this layer), any stale column value is dropped
+            /// and `None` returned — handing it back would present a
+            /// desync leftover as a live removal (candidate 6).
             pub fn remove_by_id(
                 &mut self,
                 world: &mut World,
                 entity: Entity,
                 component: u32,
             ) -> EcsResult<Option<ComponentValue>> {
-                world.remove_component(entity, component)?;
-                Ok(self.take_value(entity, component))
+                let was_present = world.remove_component(entity, component)?;
+                let value = self.take_value(entity, component);
+                if was_present {
+                    Ok(value)
+                } else {
+                    Ok(None)
+                }
             }
 
             /// Take a column value without touching World presence. Used
@@ -313,6 +379,15 @@ macro_rules! components {
                     value: $Name,
                 ) -> EcsResult<bool> {
                     self.insert_value(world, entity, ComponentValue::$Name(value))
+                }
+
+                fn set_typed(
+                    &mut self,
+                    world: &World,
+                    entity: Entity,
+                    value: $Name,
+                ) -> EcsResult<bool> {
+                    self.set_value(world, entity, ComponentValue::$Name(value))
                 }
 
                 fn remove_typed(
@@ -431,6 +506,14 @@ macro_rules! resources {
                 }
             }
 
+            fn store_value(&mut self, value: ResourceValue) {
+                let resource = value.resource_id();
+                self.ensure(resource);
+                if let Some(place) = self.slots.get_mut(resource as usize) {
+                    *place = Some(value);
+                }
+            }
+
             pub fn insert_value(
                 &mut self,
                 world: &mut World,
@@ -438,22 +521,54 @@ macro_rules! resources {
             ) -> EcsResult<bool> {
                 let resource = value.resource_id();
                 let replaced = world.insert_resource(resource)?;
-                self.ensure(resource);
-                if let Some(place) = self.slots.get_mut(resource as usize) {
-                    *place = Some(value);
-                }
+                self.store_value(value);
                 Ok(replaced)
             }
 
+            /// Sync only the column value into presence that already
+            /// exists (Commands InsertResource apply path); `&World`,
+            /// so presence/ticks cannot move. Absent presence or
+            /// unknown id is a loud error and stores nothing. True if
+            /// a column value was replaced.
+            pub fn set_value(
+                &mut self,
+                world: &World,
+                value: ResourceValue,
+            ) -> EcsResult<bool> {
+                let resource = value.resource_id();
+                if !world.registry().has_resource(resource) {
+                    return Err(crate::error::EcsError::UnknownResourceId(
+                        resource,
+                    ));
+                }
+                if !world.has_resource(resource) {
+                    return Err(crate::error::EcsError::ResourceNotPresent(
+                        resource,
+                    ));
+                }
+                let replaced = self.get_value(resource).is_some();
+                self.store_value(value);
+                Ok(replaced)
+            }
+
+            /// Remove presence and value together, returning the value
+            /// only if presence was actually removed; a stale column
+            /// value behind already-gone presence is dropped, `None`
+            /// returned (same rule as the component column).
             pub fn remove_by_id(
                 &mut self,
                 world: &mut World,
                 resource: u32,
             ) -> EcsResult<Option<ResourceValue>> {
-                world.remove_resource(resource)?;
-                match self.slots.get_mut(resource as usize) {
-                    Some(place) => Ok(std::mem::replace(place, None)),
-                    None => Ok(None),
+                let was_present = world.remove_resource(resource)?;
+                let value = match self.slots.get_mut(resource as usize) {
+                    Some(place) => std::mem::replace(place, None),
+                    None => None,
+                };
+                if was_present {
+                    Ok(value)
+                } else {
+                    Ok(None)
                 }
             }
         }
@@ -486,6 +601,14 @@ macro_rules! resources {
                     value: $Name,
                 ) -> EcsResult<bool> {
                     self.insert_value(world, ResourceValue::$Name(value))
+                }
+
+                fn set_typed(
+                    &mut self,
+                    world: &World,
+                    value: $Name,
+                ) -> EcsResult<bool> {
+                    self.set_value(world, ResourceValue::$Name(value))
                 }
 
                 fn remove_typed(
