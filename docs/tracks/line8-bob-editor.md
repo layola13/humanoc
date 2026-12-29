@@ -270,3 +270,16 @@ flag 错位（args）。
   表、MCP 逐工具 schema/真 JSON 解析器、humanoit 55 未复核。
 - 真差异：本轮无新扫描（用户改打法：直接写直接测）；回退 0
   （待协调者编译/selftest/真入口复跑确认后定版）。
+
+### 协调者编译真跑验证（2026-12-29，新打法首节）
+- `ocaml tools/build.ml build/hb_cli`（--unproved）编译通，1.51MB；
+  首编暴露线7 hair selftest 一处 PartialEq 比较，改 matches! 后通。
+- `ocaml tools/humanoc.ml selftest` 全绿：ecs62/math20/anim22/
+  domain33/tools26/eye ok/hair16/clothing8/material15/app24/
+  asset71/bob ok。
+- 真入口：doctor ok（bob 1.3.3，六 topic 齐）；spec rig 透传；
+  spec bogus 大声失败 exit1；build smoke → verify ok (1 parts)、
+  build ok、human.glb 48,928B 落位，volume 0.1709 watertight。
+- 负向真跑：工程未知键、缺 body.obj、OBJ winding 反转
+  （volume -0.1709 → verify 拒绝）、未知命令——均大声失败、
+  无 finals 产出。
