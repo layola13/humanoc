@@ -5,6 +5,12 @@
 > 本清单是开发执行的单一依据；与 `DESIGN.md` 冲突时以本清单为准
 > （`DESIGN.md` 的 Python 骨架方案已被下述铁律取代，`humanbuild.py`
 > 在 E1 完成时删除，不保留双实现）。
+>
+> 仓库形态：本仓 `layola13/humanoc` 即 HumanBuild 工程根；
+> Bob 以 git submodule 形式链接官方仓库 `bndrwe/bob` 于 `bob/`
+> 目录（只读引用、零改动，同步 = 更新 submodule 指针，见 §9）。
+> HumanBuild 自身按 Rust 风格 crates 分层、架构抄 Bevy
+> （App / Plugin / ECS / System / Schedule），全部 Rattle 实现。
 
 ---
 
@@ -20,10 +26,12 @@
    （Component / System / 参数 / 材质通道 / 资产类型）一律由
    **X-macro 清单宏**在编译期从单一数据源展开：清单里写什么，
    就有什么；清单外不存在的东西，运行时也查不到。
-3. **Bob 引擎零改动。** 不改 `src/*.rt`、不改 `.pipe` 语义、不塞
-   human 语义进 Bob。只通过 `.pipe` 生成 + `bob eval` + `bob spec`
-   接入。Bob 每天同步上游（见 §9 对拍），同步失败停旧版报警，
-   不静默漂移。
+3. **Bob 引擎零改动。** Bob 以 git submodule 链接官方
+   `bndrwe/bob`（`bob/` 目录），不改其 `src/*.rt`、不改 `.pipe`
+   语义、不塞 human 语义进 Bob，submodule 内不做任何本地提交。
+   只通过 `.pipe` 生成 + `bob eval` + `bob spec` 接入。Bob 每天
+   同步上游 = 更新 submodule 指针到官方最新并跑对拍（见 §9），
+   同步失败停旧指针报警，不静默漂移。
 4. **许可红线。** mpfb2 只用 CC0 数据（基模 / targets / macro /
    rig / poses / expression units / textures），GPL 代码一行不抄、
    只学概念；humanoit 只学算法与参数组织（眼球 / 面部 / 发 / 衣），
@@ -92,11 +100,15 @@ Bob Core（零改动，每天同步）
 
 ## 2. 仓库与模块清单
 
-全部在 `plugins/humanbuild/` 下，Rattle crate 形态，参照 Bob 的
-crate 图组织（`tools/build-rattle.sh` 已验证的构建方式）。
+工程根即 humanoc 仓根。按 Rust 风格 crates 分层、架构抄 Bevy：
+每个 crate 对应 Bevy 的一个子系统边界（ecs / app / domain /
+systems / plugins / cli），crate 间只经公开接口依赖，参照 Bob 的
+crate 图组织（`tools/build-rattle.sh` 已验证的构建方式）由 Rattle
+编译器按 crate 图编译。Bob 不在本仓源码内，是 `bob/` submodule。
 
 ```text
-plugins/humanbuild/
+humanoc/                   工程根（layola13/humanoc）
+  bob/                     git submodule → 官方 bndrwe/bob（只读，零改动）
   PLAN.md                  本清单
   DESIGN.md                历史设计（Python 骨架部分已作废，见卷首）
   plugin.json              插件清单：兼容 Bob 版本 / engine_changes=none
@@ -181,7 +193,7 @@ plugins/humanbuild/
 | Bevy | HumanBuild | 说明 |
 |---|---|---|
 | World | 参数化人体世界 | 存 Entity / Component / Resource |
-| Entity | 人体部件 | 只是 ID + generation，不含数据 |
+| Entity | 空的逻辑部件 | 纯 ID（+ generation 防悬垂），不含任何数据与行为 |
 | Component | 纯数据结构 | 清单宏声明，无行为 |
 | System | 求解 / 烘焙 / 挂载函数 | 声明 reads / writes / 顺序 |
 | Query | 按 Component 组合取数 | 含 Added / Changed / With / Without |
@@ -194,12 +206,24 @@ plugins/humanbuild/
 
 ### 3.2 Entity 粒度
 
+**Entity 是空的逻辑部件，纯 ID。** 它不存数据、不带行为、
+没有类型层级；一个 Entity 是什么，完全由挂在它身上的
+Component 组合决定（Bevy 原义）。行为全在 System，数据全在
+Component，Entity 只负责把两者对上号。
+
+**人体本身就是一个带 ID 的 Entity**（Character Entity），
+其参数、身份、拓扑引用都是它的 Component；身体各部件是它的
+子 Entity，经 `Parent` / `PartOfCharacter` 关系 Component
+挂接。多个角色 = 多个 Character Entity 及其部件树，互不干扰；
+存档、复制、删除角色都是对这棵 Entity 树的序列化 / 克隆 /
+despawn，不存在全局单例人体。
+
 **顶点不进 ECS。** 基模 19,158 顶点是 Component 内部的 dense
 array，不是 Entity。Entity 粒度 = 人体部件：
 
 ```text
-Character
-  Body
+Character            ← 人体 Entity（带 ID，空逻辑部件 + Component 组合）
+  Body               ← 子 Entity
   Head / Face
   Eye.L / Eye.R
   Teeth / Tongue
@@ -767,8 +791,10 @@ DeepParam 的 `human_params_validate` / `human_params_solve` /
 
 ## 9. 每日同步对拍（Sync / QA Framework）
 
-Bob 上游每天同步，同步后自动跑对拍套件，任一红即停在旧
-Bob 版本并报警：
+Bob 上游每天同步：`git submodule update --remote bob` 把
+`bob/` 指针更新到官方 `bndrwe/bob` 最新（submodule 内不做
+本地改动，指针提交即同步记录），同步后自动跑对拍套件，
+任一红即回退到旧 submodule 指针并报警：
 
 1. `bob spec` 快照 diff——原语增删改名第一时间可见；
 2. 生成 `.pipe` golden 对比——同一参数向量生成的挂载脚本
@@ -949,7 +975,7 @@ overlay `bob-human`。
 
 - Bob Rattle 版已编通（1.3.3，`build-daxiong/bob`，
   `tools/build-rattle.sh` 可复现，免校验 `--unproved`）。
-- `plugins/humanbuild/` 现有骨架（DESIGN.md / plugin.json /
+- 本仓根现有骨架（DESIGN.md / plugin.json /
   humanbuild.py / examples / skills / tests）为 Python 方案，
   按铁律 1 在 E1 切 Rattle 并删除 Python 实现；plugin.json
   的清单语义（兼容版本 / engine_changes=none / MCP tools /
