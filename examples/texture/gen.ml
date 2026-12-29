@@ -1,36 +1,37 @@
 (* Generator for examples/texture: Bevy examples/3d/texture.rs
    semantic copy (MIT/Apache-2.0 bevy). Upstream loads the
-   bevy logo texture (branding/bevy_logo_dark_big.png, aspect
-   0.25) onto three 8x2 Rectangle quads, all unlit with
-   AlphaMode::Blend, each rotated -PI/5 about X: the normal
-   material at z=1.5, a red-modulated one (base colour
-   srgba(1,0,0,0.5)) at the origin and a blue-modulated one
-   (srgba(0,0,1,0.5)) at z=-1.5. Camera (3,5,8) looking at
-   the origin, no lights (materials are unlit).
+   bevy logo texture (aspect 0.25) onto three 8x2 Rectangle
+   quads, all unlit with AlphaMode::Blend, each rotated -PI/5
+   about X: the normal material at z=1.5, a red-modulated one
+   (base colour srgba(1,0,0,0.5)) at the origin and a
+   blue-modulated one (srgba(0,0,1,0.5)) at z=-1.5. Camera
+   (3,5,8) looking at the origin, no lights (unlit).
    Bevy Y-up (x,y,z) -> humanoc Z-up (x,-z,y): quad centres
    (0,-1.5,0) normal, (0,0,0) red, (0,1.5,0) blue; camera
    (3,-8,5). The -PI/5 X-rotation maps the quad width axis
    to (1,0,0), its height axis to (0,sin(PI/5),cos(PI/5))
    and its normal to (0,-cos(PI/5),sin(PI/5)).
-   Blocked / approximated (static rig=none project):
-   - TEXTURE BLOCKED: bob project form is preset+colour
-     only, no base_color_texture / UV / sampler surface, so
-     the logo image cannot be sampled, not faked as exact.
-     The wordmark is rebuilt as pixel-glyph geometry (5x7
-     font, horizontal runs merged into single watertight
-     boxes, one part per run for verify pieces=1); the
-     transparent texture background stays genuinely empty
-     between glyphs, as upstream alpha would show through.
-     The bird artwork of the logo is not reproduced.
-   - AlphaMode::Blend + alpha 0.5 modulation: no alpha
-     surface in project form; red/blue tint is baked into
-     the preset colour, brightened so the modulation reads
-     against the background instead of multiplying the dark
-     logo colour toward black.
+
+   The texture surface is real now: texture= part key ->
+   bob mat(texture="logo.png", tscale=4) photo map, colour
+   tint from the part colour, Blend alpha 0.5 from
+   mat=<part>;alpha=0.5. logo.png is generated here (checker
+   ground + "bevy" pixel wordmark, 256x64 = upstream aspect
+   0.25) and never committed; the driver stages it beside
+   the .pipe from the build-pipe #hb-asset manifest.
+   Approximations:
+   - Boxed world-space mapping, not UV: our GLB parts carry
+     no UVs (tools/glb.ml), so bob boxes the picture on at
+     tscale tile metres; the wordmark repeats/crops with the
+     tile instead of fitting the quad exactly as upstream
+     UV sampling does. normal_tex=/uv=true would need a UV
+     part (bob fails loudly without one, probed).
+   - The upstream logo artwork (bird + wordmark, transparent
+     background) is not reproduced; the generated picture is
+     a checker + wordmark stand-in with the same aspect.
    - unlit: approximated by matte/plastic presets under an
      even frontal area light + weak sun (upstream has no
-     lights at all); shading is therefore not perfectly
-     flat. Default clear colour -> bob background.
+     lights at all); shading is therefore not perfectly flat.
    Run: (cd examples/texture && ocaml gen.ml)
    Parts are GLB via tools/glb.ml (AGENTS.md default). *)
 #use "../../tools/glb.ml";;
@@ -52,8 +53,7 @@ let add_solid m (verts, faces) =
     m.faces @ List.map (fun (a, b, c) -> (a + base, b + base, c + base)) faces
 
 (* Box centred at [centre] with right-handed axes [u],[v],[n]
-   and half sizes [hu],[hv],[hn]; same corner/winding layout
-   as the axis-aligned box in the other examples. *)
+   and half sizes [hu],[hv],[hn]. *)
 let oriented_box centre u v n hu hv hn =
   let corner su sv sn =
     add centre
@@ -92,93 +92,136 @@ let write_mesh path m =
   in
   Glb.write path vertices m.faces
 
-(* 5x7 pixel font for the "bevy" wordmark; b carries the
-   ascender, e/v/y sit on the x-height rows 2..6. *)
+(* Minimal PNG writer: RGB8, stored (uncompressed) deflate
+   blocks. Generated texture assets never enter the repo. *)
+let crc_table =
+  Array.init 256 (fun n ->
+    let c = ref n in
+    for _ = 1 to 8 do
+      c := if !c land 1 <> 0 then 0xEDB88320 lxor (!c lsr 1) else !c lsr 1
+    done;
+    !c)
+
+let crc32 s =
+  let c = ref 0xFFFFFFFF in
+  String.iter
+    (fun ch ->
+      c := crc_table.((!c lxor Char.code ch) land 0xFF) lxor (!c lsr 8))
+    s;
+  !c lxor 0xFFFFFFFF
+
+let adler32 s =
+  let a = ref 1 and b = ref 0 in
+  String.iter
+    (fun ch ->
+      a := (!a + Char.code ch) mod 65521;
+      b := (!b + !a) mod 65521)
+    s;
+  (!b lsl 16) lor !a
+
+let be32 n = String.init 4 (fun i -> Char.chr ((n lsr (24 - 8 * i)) land 0xFF))
+
+let png_chunk oc typ data =
+  output_string oc (be32 (String.length data));
+  output_string oc typ;
+  output_string oc data;
+  output_string oc (be32 (crc32 (typ ^ data)))
+
+let write_png path w h pixel =
+  let raw = Buffer.create (h * (1 + 3 * w)) in
+  for y = 0 to h - 1 do
+    Buffer.add_char raw '\000';
+    for x = 0 to w - 1 do
+      let r, g, b = pixel x y in
+      Buffer.add_char raw (Char.chr r);
+      Buffer.add_char raw (Char.chr g);
+      Buffer.add_char raw (Char.chr b)
+    done
+  done;
+  let raw = Buffer.contents raw in
+  let z = Buffer.create (String.length raw + 64) in
+  Buffer.add_string z "\x78\x01";
+  let n = String.length raw in
+  let rec blocks i =
+    let len = min 65535 (n - i) in
+    Buffer.add_char z (if i + len >= n then '\001' else '\000');
+    Buffer.add_char z (Char.chr (len land 0xFF));
+    Buffer.add_char z (Char.chr ((len lsr 8) land 0xFF));
+    let nlen = len lxor 0xFFFF in
+    Buffer.add_char z (Char.chr (nlen land 0xFF));
+    Buffer.add_char z (Char.chr ((nlen lsr 8) land 0xFF));
+    Buffer.add_substring z raw i len;
+    if i + len < n then blocks (i + len)
+  in
+  blocks 0;
+  Buffer.add_string z (be32 (adler32 raw));
+  let oc = open_out_bin path in
+  output_string oc "\137PNG\r\n\026\n";
+  png_chunk oc "IHDR" (be32 w ^ be32 h ^ "\008\002\000\000\000");
+  png_chunk oc "IDAT" (Buffer.contents z);
+  png_chunk oc "IEND" "";
+  close_out oc
+
+(* 5x7 pixel font for the "bevy" wordmark. *)
 let glyphs =
   [ [ "#...."; "#...."; "####."; "#...#"; "#...#"; "#...#"; "####." ];
     [ "....."; "....."; ".###."; "#...#"; "#####"; "#...."; ".###." ];
     [ "....."; "....."; "#...#"; "#...#"; "#...#"; ".#.#."; "..#.." ];
     [ "....."; "....."; "#...#"; "#...#"; ".#.#."; "..#.."; ".##.." ] ]
 
-(* Quad-local layout: 8x2 quad = 64x16 cells of 0.125. One
-   font pixel is 2x2 cells; the four letters take
-   4*10 + 3*2 = 46 cells starting at column 9, rows start
-   one cell below the top edge. Returns (u, v, half_u,
-   half_v) per merged horizontal run. *)
-let wordmark_runs =
-  let cell = 0.125 in
-  let runs = ref [] in
-  List.iteri
-    (fun li glyph ->
-      List.iteri
-        (fun row line ->
-          let col0 = 9 + (li * 12) in
-          let v_top = 1. -. (cell *. float_of_int (1 + (2 * row))) in
-          let i = ref 0 in
-          while !i < 5 do
-            if line.[!i] = '#' then begin
-              let start = !i in
-              while !i < 5 && line.[!i] = '#' do incr i done;
-              let len_cells = 2 * (!i - start) in
-              let u0 = -4. +. (cell *. float_of_int (col0 + (2 * start))) in
-              runs :=
-                ( u0 +. (cell *. float_of_int len_cells /. 2.),
-                  v_top -. cell,
-                  cell *. float_of_int len_cells /. 2.,
-                  cell )
-                :: !runs
-            end else incr i
-          done)
-        glyph)
-    glyphs;
-  List.rev !runs
+(* 256x64 picture: light checker ground, dark wordmark
+   centred (each font pixel 4x4 picture pixels). *)
+let logo_pixel x y =
+  let cell = 16 in
+  let ground =
+    if (x / cell + y / cell) mod 2 = 0 then (238, 238, 240)
+    else (196, 200, 208)
+  in
+  let gx = (x - 68) / 4 and gy = (y - 18) / 4 in
+  if x < 68 || y < 18 || gy >= 7 then ground
+  else
+    let letter = gx / 7 and col = gx mod 7 in
+    if letter >= 4 || col >= 5 then ground
+    else if (List.nth (List.nth glyphs letter) gy).[col] = '#' then
+      (32, 32, 38)
+    else ground
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
-  (* quad axes after the -PI/5 rotation, humanoc frame *)
   let u = (1., 0., 0.) in
   let v = (0., sin (pi /. 5.), cos (pi /. 5.)) in
   let n = (0., -.cos (pi /. 5.), sin (pi /. 5.)) in
   let quads =
-    [ ("normal", (0., -1.5, 0.), "matte", "0.13,0.13,0.14");
-      ("red", (0., 0., 0.), "plastic", "0.62,0.06,0.06");
-      ("blue", (0., 1.5, 0.), "plastic", "0.06,0.12,0.66") ]
+    [ ("quad_normal", (0., -1.5, 0.));
+      ("quad_red", (0., 0., 0.));
+      ("quad_blue", (0., 1.5, 0.)) ]
   in
-  let parts = Buffer.create 8192 in
   List.iter
-    (fun (qname, centre, preset, colour) ->
-      List.iteri
-        (fun i (ru, rv, hu, hv) ->
-          let name = Printf.sprintf "quad_%s_run_%d" qname i in
-          let c = add centre (add (scale ru u) (scale rv v)) in
-          let m = new_mesh () in
-          add_solid m (oriented_box c u v n hu hv 0.03);
-          write_mesh (dir ^ "/" ^ name ^ ".glb") m;
-          Buffer.add_string parts
-            (Printf.sprintf "part=%s:%s.glb:%s:%s\n" name name preset colour))
-        wordmark_runs)
+    (fun (name, centre) ->
+      let m = new_mesh () in
+      add_solid m (oriented_box centre u v n 4. 1. 0.03);
+      write_mesh (dir ^ "/" ^ name ^ ".glb") m)
     quads;
+  write_png (dir ^ "/logo.png") 256 64 logo_pixel;
   let oc = open_out (dir ^ "/texture.humanoc") in
   output_string oc
     "# Bevy examples/3d/texture.rs semantic copy (MIT/Apache-2.0\n\
-     # bevy): bevy logo texture (aspect 0.25) on three 8x2 quads\n\
-     # rotated -PI/5 about X, unlit AlphaMode::Blend; normal at\n\
-     # bevy z=1.5, red-modulated srgba(1,0,0,0.5) at origin,\n\
-     # blue-modulated srgba(0,0,1,0.5) at z=-1.5; camera\n\
-     # (3,5,8)->origin, no lights. Bevy Y-up -> humanoc Z-up\n\
-     # (x,-z,y): centres (0,-1.5,0)/(0,0,0)/(0,1.5,0), camera\n\
-     # (3,-8,5).\n\
-     # Approximations / blocked:\n\
-     # - TEXTURE BLOCKED: no base_color_texture/UV/sampler\n\
-     #   surface in bob project form (preset+colour only); the\n\
-     #   logo image is not sampled. Wordmark rebuilt as pixel-\n\
-     #   glyph geometry (merged runs, one watertight part each);\n\
-     #   transparent texture background stays empty between\n\
-     #   glyphs. Bird artwork not reproduced.\n\
-     # - Blend alpha 0.5 modulation: no alpha surface; tint\n\
-     #   baked into preset colour, brightened to read.\n\
-     # - unlit -> matte/plastic under even frontal area + weak\n\
-     #   sun (upstream has no lights); clear colour -> bob bg.\n\
+     # bevy): logo texture (aspect 0.25) on three 8x2 quads\n\
+     # rotated -PI/5 about X, unlit AlphaMode::Blend; normal\n\
+     # at bevy z=1.5, red-modulated srgba(1,0,0,0.5) at\n\
+     # origin, blue-modulated srgba(0,0,1,0.5) at z=-1.5;\n\
+     # camera (3,5,8)->origin, no lights. Bevy Y-up ->\n\
+     # humanoc Z-up (x,-z,y): centres (0,-1.5,0)/(0,0,0)/\n\
+     # (0,1.5,0), camera (3,-8,5).\n\
+     # Real texture surface: texture= -> bob mat(texture=,\n\
+     # tscale=) boxed photo map (our GLB has no UVs, so the\n\
+     # picture tiles at 4 m instead of fitting the quad by\n\
+     # UV as upstream), tint = part colour, Blend alpha 0.5\n\
+     # = mat=<part>;alpha=0.5. logo.png is generated by\n\
+     # gen.ml (checker + wordmark stand-in, upstream bird\n\
+     # artwork not reproduced), never committed; staged via\n\
+     # the build-pipe #hb-asset manifest. unlit -> matte/\n\
+     # plastic under even frontal area + weak sun.\n\
      # Regenerate: (cd examples/texture && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/texture/texture.humanoc \\\n\
@@ -191,8 +234,14 @@ let () =
      rig=none\n\
      camera=3,-8,5:0,0,0:45\n\
      light=area:0,-9,6:0,0,0:1,1,1:500:14,7\n\
-     light=sun:-0.35,0.3,-0.89:1,1,1:1.2\n";
-  output_string oc (Buffer.contents parts);
+     light=sun:-0.35,0.3,-0.89:1,1,1:1.2\n\
+     part=quad_normal:quad_normal.glb:matte:1,1,1\n\
+     part=quad_red:quad_red.glb:plastic:1,0.3,0.3\n\
+     part=quad_blue:quad_blue.glb:plastic:0.3,0.45,1\n\
+     texture=quad_normal;file=logo.png;tscale=4\n\
+     texture=quad_red;file=logo.png;tscale=4\n\
+     texture=quad_blue;file=logo.png;tscale=4\n\
+     mat=quad_red;alpha=0.5\n\
+     mat=quad_blue;alpha=0.5\n";
   close_out oc;
-  Printf.printf "texture: 3 quads x %d glyph runs + texture.humanoc written\n"
-    (List.length wordmark_runs)
+  Printf.printf "texture: 3 quads + logo.png + texture.humanoc written\n"

@@ -262,6 +262,7 @@ let cmd_spec bob hb_cli topic =
    verify-check, which compares it with bob's own "lights" field. *)
 let parse_manifest pipe_text =
   let lights = ref None in
+  let assets = ref [] in
   let parts =
     List.fold_left
       (fun acc line ->
@@ -271,6 +272,12 @@ let parse_manifest pipe_text =
            | [ name; file ] when name <> "" && file <> "" ->
                (name, file) :: acc
            | _ -> fail 1 "bad manifest line from hb_cli build-pipe: %s" line
+         end else if starts_with line "#hb-asset " then begin
+           let file = String.sub line 10 (String.length line - 10) in
+           if file = "" || String.contains file ' ' then
+             fail 1 "bad manifest line from hb_cli build-pipe: %s" line;
+           if not (List.mem file !assets) then assets := file :: !assets;
+           acc
          end else if starts_with line "#hb-lights " then begin
            let rest = String.sub line 11 (String.length line - 11) in
            (match !lights with
@@ -302,7 +309,7 @@ let parse_manifest pipe_text =
         dup rest
   in
   dup parts;
-  (parts, lights)
+  (parts, lights, List.rev !assets)
 
 (* Shared build/render pipeline: build-pipe -> staging -> real bob
    eval -> verify-check -> finals move out. [final_name] is the
@@ -343,7 +350,7 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
     run_capture ~stdin_text:project_text [ hb_cli; "build-pipe" ]
   in
   if code <> 0 then die_child "hb_cli build-pipe" code pipe_text err;
-  let parts, lights = parse_manifest pipe_text in
+  let parts, lights, assets = parse_manifest pipe_text in
   let staging = Filename.concat out_dir ".staging" in
   rm_rf staging;
   mkdir_p staging;
@@ -370,6 +377,15 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
        mkdir_p (Filename.dirname dst);
        copy_file src dst)
     parts;
+  List.iter
+    (fun file ->
+       let src = Filename.concat project_dir file in
+       if not (file_exists src) then
+         fail 1 "asset source file not found: %s" src;
+       let dst = Filename.concat staging file in
+       mkdir_p (Filename.dirname dst);
+       copy_file src dst)
+    assets;
   let code, bob_json, err =
     run_capture ~cwd:staging
       ([ bob; "eval"; "--json"; "--strict"; "--scene" ] @ bob_tail)
