@@ -26,10 +26,35 @@ let crates = [
   (* line 9 render interface: core+std only, snapshot types local so
      hb_cli can assemble hb_app/hb_plugins_bob/hb_render cycle-free *)
   ("hb_render", "crates/hb_render/src/lib.rt", ["core"; "std"]);
+  (* Bevy 3D interface crates (lines 10-15): bob underlying *)
+  ("hb_camera", "crates/hb_camera/src/lib.rt", ["core"; "std"]);
+  ("hb_light", "crates/hb_light/src/lib.rt", ["core"; "std"]);
+  ("hb_mesh", "crates/hb_mesh/src/lib.rt", ["core"; "std"]);
+  ("hb_material", "crates/hb_material/src/lib.rt", ["core"; "std"]);
+  ("hb_pbr", "crates/hb_pbr/src/lib.rt", ["core"; "std"; "hb_material"]);
+  ("hb_core_pipeline", "crates/hb_core_pipeline/src/lib.rt", ["core"; "std"]);
+  ("hb_post_process", "crates/hb_post_process/src/lib.rt",
+   ["core"; "std"; "hb_core_pipeline"]);
+  ("hb_scene", "crates/hb_scene/src/lib.rt", ["core"; "std"]);
+  ("hb_gltf", "crates/hb_gltf/src/lib.rt", ["core"; "std"]);
+  ("hb_image", "crates/hb_image/src/lib.rt", ["core"; "std"]);
+  ("hb_color", "crates/hb_color/src/lib.rt", ["core"; "std"]);
+  ("hb_shader", "crates/hb_shader/src/lib.rt", ["core"; "std"]);
+  ("hb_shape", "crates/hb_shape/src/lib.rt", ["core"; "std"; "hb_math"]);
+  ("hb_gizmos", "crates/hb_gizmos/src/lib.rt",
+   ["core"; "std"; "hb_math"; "hb_shape"]);
+  ("hb_picking", "crates/hb_picking/src/lib.rt",
+   ["core"; "std"; "hb_ecs"; "hb_math"; "hb_shape"]);
+  ("hb_audio", "crates/hb_audio/src/lib.rt", ["core"; "std"]);
+  ("hb_input", "crates/hb_input/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_clothing";
-    "hb_plugins_material"; "hb_plugins_bob"; "hb_tools"; "hb_render"]);
+    "hb_plugins_material"; "hb_plugins_bob"; "hb_tools"; "hb_render";
+    "hb_camera"; "hb_light"; "hb_mesh"; "hb_material"; "hb_pbr";
+    "hb_core_pipeline"; "hb_post_process"; "hb_scene"; "hb_gltf";
+    "hb_image"; "hb_color"; "hb_shader"; "hb_shape"; "hb_gizmos";
+    "hb_picking"; "hb_audio"; "hb_input"]);
 ]
 let spec (name, path, deps) =
   name ^ "=" ^ path ^ (match deps with [] -> "" | _ -> "," ^ String.concat "," deps)
