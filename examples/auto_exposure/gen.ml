@@ -20,11 +20,20 @@
    humanoc Y), bevy +-Z walls become y=-+2 (width along X), the
    skipped level-0 +Z wall is the y=-2 slot. Wall planes become
    thin closed boxes (GLB parts must be watertight solids).
-   Auto exposure itself is BLOCKED: the project form has no
-   metering/exposure surface and bob render is one static
-   exposure; the scene geometry/colours/light are copied exactly
-   and the bright skybox is approximated by a neon panel + area
-   light outside the slot (labelled in auto_exposure.humanoc).
+   Auto exposure metering/adaptation itself is BLOCKED: bob
+   render is one static exposure and there is no histogram
+   metering loop, so nothing adapts as the view swings. What is
+   wired is the real exposure= project key (pipe_writer emits
+   bob exposure=), pinned to one frozen adapted state calibrated
+   to this example: the static t=0 camera faces the dim -X walls
+   with the bright slot out of frame, i.e. the dim end of the
+   compensation curve, EV100 9 -> -2 stops, so exposure=-2.
+   Probe (320x180 still, mean luma YAVG): no key (bob auto)
+   125.4, exposure=-2 85.7, exposure=+2 186.6; -2 restores the
+   dim-box / bright-slot contrast the example is about. The
+   scene geometry/colours/light are copied exactly and the
+   bright skybox is approximated by a neon panel + area light
+   outside the slot (labelled in auto_exposure.humanoc).
    Parts are GLB via tools/glb.ml; run with cwd = this directory:
      (cd examples/auto_exposure && ocaml gen.ml) *)
 #use "../../tools/glb.ml";;
@@ -86,19 +95,27 @@ let () =
      # humanoc Z-up: (x,y,z)->(x,-z,y); slot is the y=-2 wall,\n\
      # wall planes are thin closed boxes (watertight GLB parts).\n\
      # Approximations / blocked:\n\
-     # - AutoExposure metering/adaptation itself: BLOCKED. The\n\
-     #   project form has no exposure/metering surface and bob\n\
-     #   renders one static exposure; nothing here adapts when\n\
-     #   the view swings from dim wall to bright slot. Metering\n\
-     #   mask texture, compensation curve, C/M/V toggles and the\n\
-     #   state UI text: BLOCKED / UI excluded. Left/Right camera\n\
-     #   rotation: static t=0 camera, input excluded.\n\
+     # - exposure=-2 is the real project exposure key (bob\n\
+     #   exposure= stops, positive brighter), pinned to one\n\
+     #   frozen adapted state: static t=0 camera faces the dim\n\
+     #   -X walls, slot out of frame, i.e. the compensation\n\
+     #   curve's dim end EV100 9 -> -2 stops. Probe mean luma:\n\
+     #   no key 125.4, -2 stops 85.7, +2 stops 186.6.\n\
+     # - AutoExposure metering/adaptation itself: BLOCKED. bob\n\
+     #   renders one static exposure; there is no histogram\n\
+     #   metering loop, so nothing adapts when the view swings\n\
+     #   from dim wall to bright slot -- exposure=-2 does not\n\
+     #   meter. Metering mask texture, compensation curve as a\n\
+     #   live mapping, C/M/V toggles and the state UI text:\n\
+     #   BLOCKED / UI excluded. Left/Right camera rotation:\n\
+     #   static t=0 camera, input excluded.\n\
      # - Skybox pisa ktx2 at DIRECT_SUNLIGHT brightness: BLOCKED\n\
      #   asset; neon panel + warm area light outside the slot are\n\
      #   the labelled bright-exterior approximation.\n\
      # - PointLight 2000 calibrated to bob watts for this room;\n\
      #   GlobalAmbientLight 0: bob world lighting is not\n\
-     #   project-controllable, so walls are not as dim as bevy's.\n\
+     #   project-controllable; the exposure=-2 pin above is what\n\
+     #   brings the walls back to bevy's dim-box level.\n\
      # Regenerate: (cd examples/auto_exposure && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/auto_exposure/auto_exposure.humanoc \\\n\
@@ -112,6 +129,7 @@ let () =
      camera=1,0,0:0,0,0:45\n\
      light=point:0,0,0:1,1,1:3:0\n\
      light=area:0,-3.4,0:0,0,0:1,0.96,0.88:180:7,4\n\
+     exposure=-2\n\
      part=sky_panel:sky_panel.glb:neon:1,0.97,0.9\n";
   List.iter
     (fun (name, _, _, (r, g, b)) ->
