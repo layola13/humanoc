@@ -73,6 +73,11 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   camera/animation/scene/gltf/image/color/shader/gizmos/
   picking/post_process/anti_alias/shape/solari/extract 等，
   一模块一 hb crate（或并入既有线 crate 并登记映射）。
+- **原版 Bevy examples 全抄，一律 5 秒视频，底层 bob。**
+  examples 作为验收面逐个打通（清单 docs/BEVY_EXAMPLES.md）：
+  每例 humanoc 工程 + bob 真渲染 480p（854×480）5 秒视频
+  （150 帧 30fps）验收，UI/2D/窗口/反射类按排除表登记。
+  Cornell Box 为当前里程碑优先打通。
 - **接口 crate 不做空壳：每个接口 crate 必须落地 bob 真调用
   并真跑验证。** 抄 Bevy 接口可以，底层要用 bob 真正驱动：
   mesh→load()、material/pbr→mat()、light→light()、
