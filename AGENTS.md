@@ -61,8 +61,18 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
 - humanoit 学算法与参数组织、Rattle 重实现，不拿其资产
   （83MB 下载包、Unreal/Meta/SAFE-Hair 等条款数据），不抄固定
   拓扑索引。
-- bevy 抄架构与语义（MIT/Apache），保留归属声明；不抄渲染器/
-  窗口/输入/物理/UI，不抄 `bevy_reflect`。
+- **bevy 全部模块照抄（MIT/Apache，保留归属声明），除了
+  UI、2D 之类，其他 3D 一律照抄，底层用 bob 替换**（wgpu/
+  渲染后端/窗口面不抄，接口与语义抄，执行降为 bob
+  `.pipe`/`eval --fast`）。不抄：UI（bevy_ui/ui_render/
+  ui_widgets/feathers/text/a11y/input_focus）、2D（sprite/
+  sprite_render）、平台窗口（window/winit/android/clipboard/
+  gilrs）、proc-macro（derive/macro_utils/encase_derive/
+  dylib）、`bevy_reflect`（禁反射铁律优先，注册走清单宏）。
+  3D 模块覆盖：render/pbr/core_pipeline/mesh/material/light/
+  camera/animation/scene/gltf/image/color/shader/gizmos/
+  picking/post_process/anti_alias/shape/solari/extract 等，
+  一模块一 hb crate（或并入既有线 crate 并登记映射）。
 
 ## 计数与诚实
 

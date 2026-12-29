@@ -983,3 +983,39 @@ overlay `bob-human`。
   不实现外挂功能，不堵路。
 - 本清单不告知 Muse 侧新方向（Bevy ECS / engine 分层）；
   对外契约仍是 §8 两份，内部架构演进不改变契约面。
+
+---
+
+## 附2：Bevy 全模块覆盖（2026-12-29 用户定）
+
+全部抄 Bevy 所有模块，除了 UI、2D 之类，其他 3D 一律照抄，
+底层用 bob 替换（接口/语义抄 bevy，执行降为 bob `.pipe` +
+`eval --fast/--preview/--render`，wgpu/窗口不抄）。
+
+已覆盖映射：bevy_ecs→hb_ecs、bevy_app/state/time→hb_app、
+bevy_asset/world_serialization→hb_asset、bevy_math/transform→
+hb_math、bevy_animation/curve→hb_anim、bevy_render→hb_render
+（线9，RenderApp/Extract/RenderGraph）。
+
+扩线覆盖（新 crate，逐节直接写编测）：
+- 线10 camera/light：bevy_camera/camera_controller/light →
+  hb_camera、hb_light（bob camera()/light() 底层）
+- 线11 mesh/material/pbr：bevy_mesh/material/pbr →
+  hb_mesh、hb_material、hb_pbr（bob load()/mat() 底层；
+  hb_plugins_material 为人体皮肤域，不混）
+- 线12 pipeline：bevy_core_pipeline/post_process/anti_alias →
+  hb_core_pipeline、hb_post_process（bob render spp/size/
+  fast 底层，pass 组织抄 bevy）
+- 线13 scene/gltf/image：bevy_scene/gltf/image/color/shader →
+  hb_scene、hb_gltf、hb_image、hb_color、hb_shader
+  （bob load/GLB 导出底层；shader 只抄组织与参数面，
+  不抄 WGSL 执行）
+- 线14 gizmos/picking/shape：bevy_gizmos/gizmos_render/
+  picking/shape/solari/extract → hb_gizmos、hb_picking、
+  hb_shape（bob 几何原语底层）
+- 余项排队：audio/tasks/diagnostic/log/settings/annotations/
+  bsn/fuzzy/internal/platform/utils/ptr/input（非 UI/2D 的
+  逐个登记取舍，不静默漏）
+
+不抄：UI 全家、2D sprite 全家、window/winit/android/
+clipboard/gilrs、proc-macro 全家、bevy_reflect（禁反射）。
