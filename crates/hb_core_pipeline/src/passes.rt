@@ -1,0 +1,225 @@
+// Core3d pass organisation (bevy_core_pipeline core_3d/mod.rs
+// Core3dPlugin schedule registration, deferred, oit, upscaling,
+// MIT/Apache-2.0), as one ordered table.
+//
+// Bevy registration being copied:
+//   Prepass set, chained: early_prepass, early_deferred_prepass,
+//     late_prepass, late_deferred_prepass
+//   copy_deferred_lighting_id: after Prepass, before MainPass
+//     (kept outside the set so custom prepass producers cannot
+//     race the lighting-ID snapshot)
+//   msaa_writeback: before MainPass (bevy_post_process; listed
+//     here because its slot is in the core chain, config surface
+//     is msaa.rt; no-op when Msaa::Off)
+//   MainPass set, chained: main_opaque_pass_3d,
+//     main_transparent_pass_3d; oit_resolve after transparent,
+//     still in MainPass
+//   EarlyPostProcess / PostProcess sets: filled by
+//     hb_post_process (TAA, bloom, tonemapping anchor, FXAA...);
+//     tonemapping itself is registered by Core3dPlugin in
+//     PostProcess and is the anchor the post passes order
+//     against, so it is listed here too.
+//   upscaling: after PostProcess.
+//
+// bob status per pass: bob evaluates the whole scene in one
+// process, so MainPass is the one pass with a real bob execution
+// (render(...) in the .pipe + bob eval). Tonemapping is
+// config-only (render(tonemap=...), see tonemapping.rt). Every
+// other pass is blocked: prepass textures, deferred G-buffer,
+// OIT buffers, MSAA writeback and upscaling have no bob
+// counterpart and must not be reported as running.
+
+use crate::error::{PipelineError, PipelineResult};
+use crate::schedule::Core3dSystems;
+
+/// What a pass amounts to on the bob backend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PassStatus {
+    /// Really executed by bob (the main scene evaluation).
+    BobBacked,
+    /// Config surface copied and mapped onto a bob knob; no
+    /// separate pass runs.
+    ConfigOnly,
+    /// No bob counterpart; registered, never faked.
+    Blocked,
+}
+
+impl PassStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PassStatus::BobBacked => "bob-backed",
+            PassStatus::ConfigOnly => "config-only",
+            PassStatus::Blocked => "blocked",
+        }
+    }
+}
+
+pub struct CorePassInfo {
+    pub name: &'static str,
+    /// Owning Core3dSystems set, when the pass is in a set.
+    /// copy_deferred_lighting_id / msaa_writeback sit between sets
+    /// and upscaling after PostProcess: those carry the nearest
+    /// preceding set and say so in `ordering`.
+    pub set: Core3dSystems,
+    pub ordering: &'static str,
+    pub status: PassStatus,
+}
+
+/// Core passes in execution order. Post-process passes interleave
+/// at the tonemapping anchor; hb_post_process::passes holds the
+/// full merged order.
+pub const CORE_PASSES: &[CorePassInfo] = &[
+    CorePassInfo {
+        name: "early_prepass",
+        set: Core3dSystems::Prepass,
+        ordering: "Prepass set, chained 1/4",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "early_deferred_prepass",
+        set: Core3dSystems::Prepass,
+        ordering: "Prepass set, chained 2/4",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "late_prepass",
+        set: Core3dSystems::Prepass,
+        ordering: "Prepass set, chained 3/4",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "late_deferred_prepass",
+        set: Core3dSystems::Prepass,
+        ordering: "Prepass set, chained 4/4",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "copy_deferred_lighting_id",
+        set: Core3dSystems::Prepass,
+        ordering: "after Prepass set, before MainPass set (outside both)",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "msaa_writeback",
+        set: Core3dSystems::Prepass,
+        ordering: "before MainPass set; no-op when Msaa::Off",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "main_opaque_pass_3d",
+        set: Core3dSystems::MainPass,
+        ordering: "MainPass set, chained 1/2",
+        status: PassStatus::BobBacked,
+    },
+    CorePassInfo {
+        name: "main_transparent_pass_3d",
+        set: Core3dSystems::MainPass,
+        ordering: "MainPass set, chained 2/2",
+        status: PassStatus::BobBacked,
+    },
+    CorePassInfo {
+        name: "oit_resolve",
+        set: Core3dSystems::MainPass,
+        ordering: "MainPass set, after main_transparent_pass_3d",
+        status: PassStatus::Blocked,
+    },
+    CorePassInfo {
+        name: "tonemapping",
+        set: Core3dSystems::PostProcess,
+        ordering: "PostProcess set; anchor for bloom/FXAA ordering",
+        status: PassStatus::ConfigOnly,
+    },
+    CorePassInfo {
+        name: "upscaling",
+        set: Core3dSystems::PostProcess,
+        ordering: "after PostProcess set",
+        status: PassStatus::Blocked,
+    },
+];
+
+pub const CORE_PASS_COUNT: usize = 11;
+
+pub fn core_pass(name: &str) -> Option<&'static CorePassInfo> {
+    let mut i = 0;
+    while i < CORE_PASSES.len() {
+        if CORE_PASSES[i].name == name {
+            return Some(&CORE_PASSES[i]);
+        }
+        i += 1;
+    }
+    Option::None
+}
+
+pub fn count_status(status: PassStatus) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < CORE_PASSES.len() {
+        if CORE_PASSES[i].status == status {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+pub fn selftest() -> PipelineResult<usize> {
+    let mut passed = 0usize;
+
+    if CORE_PASSES.len() != CORE_PASS_COUNT || CORE_PASS_COUNT != 11 {
+        return Err(PipelineError::new("selftest: core pass count wrong"));
+    }
+    passed += 1;
+
+    // Census: 2 bob-backed (main passes), 1 config-only
+    // (tonemapping), 8 blocked. Derived from the table, not
+    // restated as literals anywhere else.
+    if count_status(PassStatus::BobBacked) != 2
+        || count_status(PassStatus::ConfigOnly) != 1
+        || count_status(PassStatus::Blocked) != 8
+    {
+        return Err(PipelineError::new("selftest: core pass census wrong"));
+    }
+    passed += 1;
+
+    // Order invariants from the bevy registration: prepass chain
+    // before main chain before tonemapping before upscaling;
+    // sets never go backwards along the table.
+    let mut i = 1;
+    while i < CORE_PASSES.len() {
+        if CORE_PASSES[i].set.index() < CORE_PASSES[i - 1].set.index() {
+            return Err(PipelineError::named(
+                "selftest: core pass set order goes backwards",
+                CORE_PASSES[i].name));
+        }
+        i += 1;
+    }
+    if CORE_PASSES[0].name != "early_prepass"
+        || CORE_PASSES[6].name != "main_opaque_pass_3d"
+        || CORE_PASSES[9].name != "tonemapping"
+        || CORE_PASSES[10].name != "upscaling"
+        || core_pass("main_transparent_pass_3d").is_none()
+        || core_pass("core_2d").is_some()
+        || core_pass("").is_some()
+    {
+        return Err(PipelineError::new("selftest: core pass order wrong"));
+    }
+    passed += 1;
+
+    // No duplicate pass names (registration conflict is loud in
+    // bevy's schedule builder; here the table must stay unique).
+    i = 0;
+    while i < CORE_PASSES.len() {
+        let mut j = i + 1;
+        while j < CORE_PASSES.len() {
+            if CORE_PASSES[i].name == CORE_PASSES[j].name {
+                return Err(PipelineError::named(
+                    "selftest: duplicate core pass", CORE_PASSES[i].name));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    passed += 1;
+
+    Ok(passed)
+}
