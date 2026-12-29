@@ -64,3 +64,14 @@ System 驱动，不交静帧冒充）。
 
 逐例打通后在本表对应类下登记：例名、工程路径、视频
 路径/大小、verify 结果、bob 无对应面的 blocked 项。
+
+## 已打通登记
+
+| 例 | 工程 | 视频（854×480，150 帧 30fps） | verify | blocked |
+|---|---|---|---|---|
+| 3d/3d_scene | examples/3d_scene/（.humanoc rig=none + gen.ml 生成 OBJ） | build/examples/3d_scene/3d_scene.gif，3051201 B | ✅ ok（2 parts, 1 lights） | 无；点光功率为 bob 瓦特标定，阴影为 bob 路径追踪软影 |
+| 3d/3d_shapes | examples/3d_shapes/（.humanoc rig=none + gen.ml 生成 OBJ，9 形 + 7 挤出 + 地面） | build/examples/3d_shapes/3d_shapes.gif，5496951 B | ✅ ok（17 parts, 1 lights） | uv_debug_texture 材质以分部件 matte 色近似；空格线框切换 + UI 文本不抄 |
+| 3d/pbr | examples/pbr/（.humanoc rig=none + gen.ml 生成 56 球 OBJ，11×5 metallic×roughness 网格 + unlit 球） | build/examples/pbr/pbr.gif，10827501 B | ✅ ok（56 parts, 3 lights） | 数值 metallic/roughness 无 project 形态，以 preset 阶梯（ceramic/plastic/rubber/clay→chrome/gold/brass/brushed_steel/steel）+ 颜色分级表达；unlit→neon；pisa 环境贴图 ktx2 blocked，以双 area 面板近似环境光；正交相机→透视 fov26；UI 轴标签不抄 |
+| 3d/rect_light | examples/rect_light/（.humanoc rig=none + gen.ml 生成 floor/sphere OBJ，红 2×1 + 蓝 1.5×4 area 光） | build/examples/rect_light/rect_light.gif，5079951 B | ✅ ok（2 parts, 2 lights） | 地面 metallic=1/roughness=0.6→brushed_steel preset；RectLight intensity 100000/800000 保 1:8 比标定为 area 60/480 W，range 无形态 blocked；方向键调粗糙度/G gizmo/FreeCamera/UI 文本为交互面不抄 |
+| 3d/lighting | examples/lighting/（.humanoc rig=none + OBJ：地面/双 indigo 墙/粉立方/绿球/logo 板/红绿蓝标记球） | build/examples/lighting/lighting.gif，4182951 B | ✅ ok（9 parts, 4 lights） | 绿 SpotLight→向下 area 近似，锥角 blocked；橙红 ambient 200 + 物理曝光 + UI/按键无形态 blocked；logo alpha-mask 纹理 blocked（素板）；emissive→matte；方向光动画/箭头移动为静态工程不抄 |
+| 3d/spotlight | examples/spotlight/（.humanoc rig=none + OBJ：100×100 地面/40 蓝立方/16×2 标记球，逐件 part） | build/examples/spotlight/spotlight.gif，2400201 B | ✅ ok（73 parts, 17 lights） | **spot 工程形未落**：16 SpotLight→16 向下 area 近似，inner/outer 锥角 + sway 动画 blocked，不冒充 spot；ambient 20→微弱 sun 近似；立方散布为同范围确定性 LCG，ChaCha8 精确序列未复现；emissive/Hdr/UI/WASD 不抄 |
