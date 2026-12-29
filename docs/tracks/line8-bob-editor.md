@@ -26,7 +26,7 @@
 
 | 类别 | 计数 | 含义 |
 |---|---|---|
-| Used（Mount 词表） | 14 | 现发射 9：`load bind mat skeleton pose cycle clips camera render`；预留 5（具名挂载功能）：`smooth decimate group fur light` |
+| Used（Mount 词表） | 14 | P0 时发射 9：`load bind mat skeleton pose cycle clips camera render`；预留 5：`smooth decimate group fur light`（§12 后 light 转真发射，现 10+预留 4） |
 | Known | 106 | 合法 bob、Mount 不发射（手写/预览脚本可用；含全部 shape/2D/curve 与 CSG op） |
 | Never | 29 | 发射即破不变量：`del`（藏部件躲 Verify）、`assert/print/volume/bbox/section/clearance/grounded/connected`（Verify 职责不下放生成脚本）、`rand`（确定性）、`units`（米制钉死）、`terrain/snow/rain/fog/wind/scatter/gear/thread/text3d/array/radial`（非人体域） |
 
@@ -377,3 +377,122 @@ grant_name 三值探针。
   同步口径。doctor 资产包检查未做（格式未定，留待资产包
   落地节）；真差异本节无新扫描；回退 0（待协调者编译/
   selftest + MCP 真入口 tools/call human_spec 复跑后定版）。
+
+## 12. 线16 bob 真接口接线：camera/light/render 真调（2026-12-29，未编译 Rattle、未 commit）
+
+用户铁律（AGENTS.md 1074ce4）：接口层底层真调 bob 原语，不做
+空壳。本节把 hb_camera/hb_light/hb_render 的片段/argv 数据面
+接到唯一写者 + 驱动真跑；只改 hb_plugins_bob、hb_cli、
+tools/humanoc.ml、examples、README、SKILL、本台账。
+
+### 工程格式扩展（project.rt，键 7→10）
+- `camera=ax,ay,az:lx,ly,lz:fov` 可选单行，缺省身高缩放取景
+  不变；fov∈(0,180)、at≠look、重复 camera 大声失败。
+- `light=` 多行三形：`sun:dx,dy,dz:r,g,b:power`、
+  `point:ax,ay,az:r,g,b:power:radius`、
+  `area:ax,ay,az:lx,ly,lz:r,g,b:power:w,h`（Cornell 顶部
+  面光源，用户验收里程碑追加）。未知 kind（spot 未落形）、
+  字段数错、颜色越 [0,1]、power∉(0,1e6]、radius∉[0,10]、
+  area size∉(0,100]/at=look、sun dir=0 一律大声失败
+  （snapshot 守卫值具名常量，非 bob 上限、已注明）。
+- `rig=none` 纯场景（Cornell/道具）：无 skeleton/clips 行、
+  部件 load|mat 不绑骨；显式 clip≠none、绑骨部件、未知/
+  重复 rig 大声失败。`rig=biped` 为显式人体形，缺省不变。
+- snapshot 加 `lights: Vec<LightSpec>`（kind/vector/look/
+  color/power/radius/size，kind 名表 LIGHT_KINDS 单源）；
+  pipe_writer 在部件后、camera 前按声明序真发射
+  `light("sun", dir=…, color=…, power=…)` /
+  `light("point", at=…, …, radius=…)`（radius=0 省略）/
+  `light("area", at=…, look=…, …, size=(w, h))`，再
+  `camera(at, look, fov=)`、`render(size=, spp=, frames=,
+  fps=)`（spec @scene 顺序）。mat() 真发射保持。
+- human_spec 同源扩：keys 现 10 自动跟随 + cameraFormat/
+  lightFormats/lightKinds/rigNone 由同一批常量渲染。
+
+### render 命令（驱动真跑，hb_cli 指路）
+`ocaml tools/humanoc.ml render --project X.humanoc --out DIR
+[--fast|--preview] [--spp N] [--size WxH] [--frames N]
+[--fps F] [--render NAME.png|.gif|.y4m]`：build-pipe →
+staging 拷部件 → 真跑 `bob eval --json --strict --scene
+[--fast|--preview] [--spp] [--size] --frames N [--fps F]
+--render NAME mount.pipe` → verify-check → 通过移
+NAME+mount.pipe 到 out 并打印 bob json/verify/render ok；
+失败大声无产出（先删旧 finals）。build 同流水线
+（cmd_mount 共用），产物 human.glb 不变。
+- **恒传 --frames**（与原任务 argv 的唯一偏差，实测必需）：
+  不传时 clip 工程被 bob 渲成整周期 120 张编号 png
+  （render_0000…0119，67s@640x800），无 render.png；
+  --frames 1 才出单文件。frames>1 为视频，缺省
+  render.gif、fps 缺省 30；854x480/150 帧/30fps=5s 形态
+  已在 args/驱动双层校验。
+- 冲突大声失败（bob 1.3.3 实测静默接受）：fast+preview、
+  preview+spp/size、fast+spp、fps 无 frames>1、单帧 gif/
+  多帧 png、spp/size/frames/fps 越 bob 上限、--render 带
+  路径/..。hb_cli args 同步解析校验 render 全旗标，
+  main 直跑 render 大声指路驱动。
+- Verify 加严：manifest 增 `#hb-lights N`（build-pipe 发射）
+  与 `#hb-written NAME`（驱动），bob_json 真解析 bob 报告
+  `lights`/`written` 并核对（verify_scene）——light() 没真
+  到 bob、或 bob 没真写目标文件，都过不了。verify ok 行
+  改 `verify ok (N parts, M lights)`。
+
+### 实测（真 bob 1.3.3，Rattle 未编译，桩 hb_cli+真 bob）
+- 等价 mount.pipe（3 部件+sun+point+camera+render）：
+  --fast --frames 1 出 render.png，json lights=2、
+  written=["render.png"]；--preview 出 400x500；
+  --size/--spp 真覆盖。
+- Cornell 探针（手写 pipe：红/绿墙+两盒+area 顶光）：
+  lights=1，--frames 5 --fps 30 出 cornell.gif；
+  .y4m/--fast gif 同通。
+- 驱动真跑（桩 hb_cli 供等价 pipe/manifest，bob 真）：
+  render --fast --size 160x200 出 PNG 160x200；
+  render --size 854x480 --frames 5 --fps 30 --spp 4
+  --render cornell.gif 出 GIF 854x480（9.3s，clip 场景
+  逐帧骨骼求值贵；Cornell 静态场景便宜得多，协调者选
+  spp 时注意 150 帧量级）；build 仍出 human.glb；
+  缺部件文件失败且旧 finals 已删、无产出。
+- examples/smoke.humanoc 加 camera（=原默认取景）+sun+point，
+  build 形态不变（verify 仍 3 parts，lights 变 2）。
+
+### 真调原语清单（本节后）
+真调（pipe_writer 发射 + 驱动 bob eval + Verify 核账）10：
+`load bind mat skeleton cycle pose clips light camera
+render`（light 自预留转真发射，Used 台账仍 14，预留剩
+smooth/decimate/group/fur）。CLI 真调：eval（build/render）、
+spec、version。仍未真调：smooth/decimate/group/fur（预留
+具名功能）、spot/world/ground/photo 等 Known 面、
+bob inspect/convert 独立命令、hb_camera/hb_light/hb_render
+接口 crate 本体仍只产片段/argv（本节接的是工程→snapshot→
+pipe_writer→驱动这条总线，其字段对齐已预留，Extract 从
+ECS 填充仍 blocked）、MCP human_build/human_render 等
+App 工具仍 not-implemented、Extract 数据源仍工程声明部件。
+
+### 负向探针（进 selftest，待协调者编译真跑）
+project：坏 camera 字段数/三元组/fov 越界/at=look/重复；
+未知 light kind、sun/point/area 字段数、power 0/负/超限、
+颜色>1、radius 负/超限、area at=look/size 0/坏形、sun
+dir=0、坏数字；rig=none+clip/绑骨/未知/重复。
+snapshot：零 dir、sun radius、point 无/负 radius、power
+0/超限、颜色>1、area at=look/size 0/超限/缺失、camera
+at=look。pipe_writer：sun/point/area/camera/render 精确行
+与顺序。bob_json：lights 负/小数/字符串/重复、written
+非数组、verify_scene 计数与 written 不符。args：render
+冲突全集 + 视频后缀/frames/fps 错位 + --render 路径逃逸。
+mcp：human_spec 含 camera/light 形与三 kind。
+
+### 计数（线8独立口径）
+- 工程键 7→10；light kind 真发射 0→3（sun/point/area）；
+  Mount 真发射原语 9→10（Used 14 不变，预留 5→4）；
+  驱动命令 5→6（+render，含视频）；Verify 核账面
+  parts → parts+lights+written。
+- 文件：snapshot 501→754、project 495→758、pipe_writer
+  390→487、bob_json 738→832、bob_cli 231→283（EvalOptions
+  同步 spp/size/frames/fps/render_out，视频 argv 精确钉）、
+  primitives 183→185、
+  args 175→459、main 388→446、mcp 588→611、
+  humanoc.ml 415→573（均 ≤1000）。
+- blocked 残余：hb_app 组装、Extract 数据源、Inspector
+  种子表、MCP 逐工具 schema、humanoit 55 未复核（不变）；
+  新增登记 spot/world 未落形。真差异本节无新扫描；
+  回退 0（待协调者编译/selftest/build+render 真入口复跑
+  后定版）。

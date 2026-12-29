@@ -15,7 +15,31 @@
 //   part=body:body.obj:skin:0.79,0.56,0.42
 //   part=eye_l:eye_l.obj:eye:0.07,0.07,0.07:head:eye
 //   part=eye_r:eye_r.obj:eye:0.07,0.07,0.07:head:eye
+//   camera=0.595,-2.21,1.496:0,0,0.901:35   (optional, see below)
+//   light=sun:0.4,-0.6,-1:1,0.95,0.9:3      (zero or more)
+//   light=point:0.8,-1.2,2:1,0.9,0.8:40:0.05
+//   light=area:0,0,1.98:0,0,0:1,1,1:30:0.6,0.6
+//   rig=none                                (optional, see below)
 //
+// camera=ax,ay,az:lx,ly,lz:fov (at/look metres, fov degrees in
+// (0,180), at != look) overrides the height-scaled smoke framing;
+// absent, the default camera stands. light lines repeat: sun is
+// sun:dx,dy,dz:r,g,b:power (dir nonzero, power bob sun strength),
+// point is point:ax,ay,az:r,g,b:power:radius (watts, source
+// radius metres, 0 = point source), area is
+// area:ax,ay,az:lx,ly,lz:r,g,b:power:w,h (panel at at facing
+// look, watts, size metres across/up; Cornell ceiling shape).
+// Colours are [0,1] triples, power in (0,1000000], radius in
+// [0,10], area size in (0,100] (snapshot guards). All become real
+// bob camera()/light() lines via pipe_writer; unknown light kinds
+// (spot has no shape yet), bad field counts and out-of-range
+// values fail loudly.
+//
+// rig=biped (default) mounts parts on skeleton+clip/pose as
+// before. rig=none is a plain scene (Cornell box, props): no
+// skeleton/clips lines, parts emit load()|mat() unbound; a part
+// naming bind bones, or an explicit clip other than none, fails
+// loudly instead of being silently dropped.
 // part=name:file:preset:r,g,b[:bones[:kind]]; a project declares as
 // many part lines as the character has parts (body, eyes, ...),
 // each one baked mesh file, one bob part, one Verify row. bones is
@@ -28,8 +52,8 @@
 use crate::automation::PROJECT_SCHEMA;
 use crate::bob_json::parse_f64_str;
 use crate::snapshot::{
-    BuildSnapshot, CameraSpec, ClipSpec, MaterialSpec, MountError, MountPart, MountResult,
-    PartKind, RenderSpec, RigSpec,
+    BuildSnapshot, CameraSpec, ClipSpec, LightKind, LightSpec, MaterialSpec, MountError,
+    MountPart, MountResult, PartKind, RenderSpec, RigSpec,
 };
 
 /// Project-format surface, single source for the parser below and MCP
@@ -39,8 +63,17 @@ use crate::snapshot::{
 /// loudly at parse time, never silently in one place only.
 pub const PROJECT_KEYS: &[&str] = &[
     "schema", "character_id", "topology", "params_hash", "height", "clip", "part",
+    "camera", "light", "rig",
 ];
 pub const PROJECT_PART_FORMAT: &str = "part=name:file:preset:r,g,b[:bones[:kind]]";
+pub const PROJECT_CAMERA_FORMAT: &str = "camera=ax,ay,az:lx,ly,lz:fov";
+pub const PROJECT_LIGHT_FORMATS: &[&str] = &[
+    "light=sun:dx,dy,dz:r,g,b:power",
+    "light=point:ax,ay,az:r,g,b:power:radius",
+    "light=area:ax,ay,az:lx,ly,lz:r,g,b:power:w,h",
+];
+/// rig value meaning a plain unbound scene (no skeleton/clips).
+pub const RIG_NONE: &str = "none";
 /// `-` in the bones field = whole-pose bind (so a kind can follow).
 pub const WHOLE_POSE_BONES: &str = "-";
 /// Mesh formats bob load() reads (spec @cli READS list).
@@ -255,9 +288,110 @@ fn parse_part(value: &str) -> MountResult<MountPart> {
     })
 }
 
+fn parse_num(what: &str, s: &str) -> MountResult<f64> {
+    match parse_f64_str(trim(s).as_str()) {
+        Some(v) => Ok(v),
+        None => Err(MountError::named(what, s)),
+    }
+}
+
+fn parse_triple(what: &str, s: &str) -> MountResult<(f64, f64, f64)> {
+    let items = split_char(trim(s).as_str(), b',');
+    if items.len() != 3 {
+        return Err(MountError::named(what, s));
+    }
+    Ok((
+        parse_num(what, items[0].as_str())?,
+        parse_num(what, items[1].as_str())?,
+        parse_num(what, items[2].as_str())?,
+    ))
+}
+
+/// camera=ax,ay,az:lx,ly,lz:fov -> CameraSpec (bob camera()).
+/// Range rules (fov, at != look) live in snapshot validation.
+fn parse_camera(value: &str) -> MountResult<CameraSpec> {
+    let fields = split_char(value, b':');
+    if fields.len() != 3 {
+        return Err(MountError::named(PROJECT_CAMERA_FORMAT, value));
+    }
+    Ok(CameraSpec {
+        at: parse_triple("bad camera at", fields[0].as_str())?,
+        look: parse_triple("bad camera look", fields[1].as_str())?,
+        fov_deg: parse_num("bad camera fov", fields[2].as_str())?,
+    })
+}
+
+fn parse_pair(what: &str, s: &str) -> MountResult<(f64, f64)> {
+    let items = split_char(trim(s).as_str(), b',');
+    if items.len() != 2 {
+        return Err(MountError::named(what, s));
+    }
+    Ok((parse_num(what, items[0].as_str())?,
+        parse_num(what, items[1].as_str())?))
+}
+
+/// light=sun:dx,dy,dz:r,g,b:power |
+/// light=point:ax,ay,az:r,g,b:power:radius |
+/// light=area:ax,ay,az:lx,ly,lz:r,g,b:power:w,h -> LightSpec
+/// (bob light()). Unknown kinds and wrong field counts fail here;
+/// colour/power/radius/size ranges fail in snapshot validation.
+fn parse_light(value: &str) -> MountResult<LightSpec> {
+    let fields = split_char(value, b':');
+    let kind_name = trim(fields[0].as_str());
+    let kind = match LightKind::from_name(kind_name.as_str()) {
+        Some(k) => k,
+        None => return Err(MountError::named("unknown light kind", kind_name.as_str())),
+    };
+    match kind {
+        LightKind::Sun => {
+            if fields.len() != 4 {
+                return Err(MountError::named(PROJECT_LIGHT_FORMATS[0], value));
+            }
+            Ok(LightSpec {
+                kind,
+                vector: parse_triple("bad sun dir", fields[1].as_str())?,
+                look: None,
+                color: parse_triple("bad light colour", fields[2].as_str())?,
+                power: parse_num("bad light power", fields[3].as_str())?,
+                radius: None,
+                size: None,
+            })
+        }
+        LightKind::Point => {
+            if fields.len() != 5 {
+                return Err(MountError::named(PROJECT_LIGHT_FORMATS[1], value));
+            }
+            Ok(LightSpec {
+                kind,
+                vector: parse_triple("bad point at", fields[1].as_str())?,
+                look: None,
+                color: parse_triple("bad light colour", fields[2].as_str())?,
+                power: parse_num("bad light power", fields[3].as_str())?,
+                radius: Some(parse_num("bad light radius", fields[4].as_str())?),
+                size: None,
+            })
+        }
+        LightKind::Area => {
+            if fields.len() != 6 {
+                return Err(MountError::named(PROJECT_LIGHT_FORMATS[2], value));
+            }
+            Ok(LightSpec {
+                kind,
+                vector: parse_triple("bad area at", fields[1].as_str())?,
+                look: Some(parse_triple("bad area look", fields[2].as_str())?),
+                color: parse_triple("bad light colour", fields[3].as_str())?,
+                power: parse_num("bad light power", fields[4].as_str())?,
+                radius: None,
+                size: Some(parse_pair("bad area size", fields[5].as_str())?),
+            })
+        }
+    }
+}
+
 /// Parse a whole project file into the BuildSnapshot Mount consumes.
-/// Rig is a biped of `height`; camera/render are the smoke defaults
-/// (framing scales with height). Snapshot validation runs at the end,
+/// Rig is a biped of `height`; render is the smoke default and
+/// camera defaults to height-scaled framing unless declared;
+/// light lines collect in order. Snapshot validation runs at the end,
 /// so identifier/reserved-name/range rules have one home.
 pub fn parse_project(text: &str) -> MountResult<BuildSnapshot> {
     let mut schema: Option<String> = None;
@@ -266,6 +400,9 @@ pub fn parse_project(text: &str) -> MountResult<BuildSnapshot> {
     let mut params_hash: Option<String> = None;
     let mut height: Option<f64> = None;
     let mut clip: Option<String> = None;
+    let mut camera: Option<CameraSpec> = None;
+    let mut rig: Option<String> = None;
+    let mut lights: Vec<LightSpec> = Vec::new();
     let mut parts: Vec<MountPart> = Vec::new();
     let lines = split_lines(text);
     let mut li = 0;
@@ -361,6 +498,24 @@ pub fn parse_project(text: &str) -> MountResult<BuildSnapshot> {
                 }
                 parts.push(part);
             }
+            "camera" => {
+                if camera.is_some() {
+                    return Err(MountError::new("duplicate project key: camera"));
+                }
+                camera = Some(parse_camera(value.as_str())?);
+            }
+            "light" => {
+                lights.push(parse_light(value.as_str())?);
+            }
+            "rig" => {
+                if rig.is_some() {
+                    return Err(MountError::new("duplicate project key: rig"));
+                }
+                if value.as_str() != PROJECT_RIG_KIND && value.as_str() != RIG_NONE {
+                    return Err(MountError::named("unknown project rig", value.as_str()));
+                }
+                rig = Some(value);
+            }
             _ => return Err(MountError::named("unknown project key", key.as_str())),
         }
     }
@@ -379,9 +534,25 @@ pub fn parse_project(text: &str) -> MountResult<BuildSnapshot> {
     if !(height > 0.0) || !height.is_finite() {
         return Err(MountError::new("project height must be positive"));
     }
+    let rig_none = match &rig {
+        Some(r) => r.as_str() == RIG_NONE,
+        None => false,
+    };
+    // rig=none: an explicit clip would have nothing to cycle, so
+    // it fails instead of being dropped; absent/none is the scene
+    // shape. Bind bones likewise fail in snapshot validation
+    // (bind bones without a rig).
+    if rig_none {
+        if let Some(c) = &clip {
+            if c.as_str() != POSE_CLIP {
+                return Err(MountError::named(
+                    "rig=none takes no clip", c.as_str()));
+            }
+        }
+    }
     let clip_name = match clip { Some(c) => c, None => str_of(DEFAULT_CLIP) };
     let mut clips: Vec<ClipSpec> = Vec::new();
-    if clip_name.as_str() != POSE_CLIP {
+    if !rig_none && clip_name.as_str() != POSE_CLIP {
         clips.push(ClipSpec { name: clip_name, seconds: None, once: false });
     }
     let snap = BuildSnapshot {
@@ -392,19 +563,29 @@ pub fn parse_project(text: &str) -> MountResult<BuildSnapshot> {
         params_hash: match params_hash {
             Some(h) => h, None => str_of(DEFAULT_PARAMS_HASH) },
         parts,
-        rig: Some(RigSpec {
-            kind: str_of(PROJECT_RIG_KIND),
-            size: height,
-            joint_overrides: Vec::new(),
-            names: None,
-            root_bone: false,
-        }),
+        rig: if rig_none {
+            None
+        } else {
+            Some(RigSpec {
+                kind: str_of(PROJECT_RIG_KIND),
+                size: height,
+                joint_overrides: Vec::new(),
+                names: None,
+                root_bone: false,
+            })
+        },
         clips,
-        camera: Some(CameraSpec {
-            at: (0.35 * height, -1.3 * height, 0.88 * height),
-            look: (0.0, 0.0, 0.53 * height),
-            fov_deg: 35.0,
+        // Declared camera wins; absent, the height-scaled smoke
+        // framing stands (existing default, unchanged).
+        camera: Some(match camera {
+            Some(c) => c,
+            None => CameraSpec {
+                at: (0.35 * height, -1.3 * height, 0.88 * height),
+                look: (0.0, 0.0, 0.53 * height),
+                fov_deg: 35.0,
+            },
         }),
+        lights,
         render: Some(RenderSpec { width: 640, height: 800, spp: 16, frames: 1, fps: 30 }),
     };
     snap.validate()?;
@@ -490,6 +671,88 @@ pub fn selftest() -> MountResult<()> {
         || parse_project("schema=humanoc-project/1\n").is_ok()
     {
         return Err(MountError::new("selftest: bad project accepted"));
+    }
+    // Declared camera + sun/point lights land in the snapshot in
+    // order (the smoke shape); no camera/light lines keep the
+    // height-scaled default camera and zero lights.
+    let lit = parse_project(
+        "schema=humanoc-project/1\nheight=1.7\ncamera=0.595,-2.21,1.496:0,0,0.901:35\nlight=sun:0.4,-0.6,-1:1,0.95,0.9:3\nlight=point:0.8,-1.2,2:1,0.9,0.8:40:0.05\nlight=area:0,0,1.98:0,0,0:1,1,1:30:0.6,0.6\npart=body:body.obj:skin:0.79,0.56,0.42\n")?;
+    let cam_ok = match &lit.camera {
+        Some(c) => c.at.0 == 0.595 && c.at.1 == -2.21 && c.look.2 == 0.901
+            && c.fov_deg == 35.0,
+        None => false,
+    };
+    let area_size_ok = match lit.lights[2].size {
+        Some((w, h)) => w == 0.6 && h == 0.6,
+        None => false,
+    };
+    if !cam_ok || lit.lights.len() != 3
+        || lit.lights[0].kind != LightKind::Sun
+        || lit.lights[0].power != 3.0
+        || lit.lights[0].radius.is_some()
+        || lit.lights[1].kind != LightKind::Point
+        || lit.lights[1].power != 40.0
+        || lit.lights[1].radius != Some(0.05)
+        || lit.lights[2].kind != LightKind::Area
+        || lit.lights[2].power != 30.0
+        || !area_size_ok
+    {
+        return Err(MountError::new("selftest: camera/light project parse wrong"));
+    }
+    if !defaulted.lights.is_empty() || defaulted.camera.is_none() {
+        return Err(MountError::new("selftest: default camera/lights drifted"));
+    }
+    // Bad camera/light lines all fail loudly: field counts, bad
+    // numbers, fov out of range, at == look, duplicate camera,
+    // unknown light kind, zero/oversize power, colour > 1,
+    // negative/oversize radius, zero sun dir.
+    if parse_project("schema=humanoc-project/1\ncamera=0,0,1:0,0,0\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ncamera=0,0:0,0,0:35\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ncamera=0,-2,1:0,0,1:190\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ncamera=0,0,1:0,0,1:35\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\ncamera=0,-2,1:0,0,1:35\ncamera=0,-3,1:0,0,1:35\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=spot:0,-2,2:1,1,1:40:0.05\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=sun:0,0,-1:1,1,1\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=point:0,-2,2:1,1,1:40\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=sun:0,0,-1:1,1,1:0\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=sun:0,0,-1:1,1,1:-3\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=point:0,-2,2:1,1,1:2000000:0.05\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=sun:0,0,-1:1.5,1,1:3\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=point:0,-2,2:1,1,1:40:-0.5\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=point:0,-2,2:1,1,1:40:99\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=sun:0,0,0:1,1,1:3\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=sun:0,0,-1:1,1,1:three\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=area:0,0,2:0,0,0:1,1,1:30\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=area:0,0,2:0,0,0:1,1,1:30:0.6\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=area:0,0,2:0,0,2:1,1,1:30:0.6,0.6\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=area:0,0,2:0,0,0:1,1,1:30:0,0.6\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nlight=area:0,0,2:0,0,0:1,1,1:-30:0.6,0.6\npart=body:body.obj:skin:0,0,0\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad camera/light accepted"));
+    }
+    // rig=none plain scene (Cornell shape): no rig, no clips,
+    // unbound parts + area light + declared camera.
+    let scene = parse_project(
+        "schema=humanoc-project/1\nrig=none\nclip=none\ncamera=0,-3.4,1.1:0,0,0.95:40\nlight=area:0,0,1.98:0,0,0:1,1,1:30:0.6,0.6\npart=left:left.obj::0.8,0.1,0.1\npart=right:right.obj::0.1,0.8,0.1\n")?;
+    if scene.rig.is_some() || !scene.clips.is_empty()
+        || scene.parts.len() != 2 || scene.lights.len() != 1
+        || !scene.parts[0].bind_bones.is_empty()
+    {
+        return Err(MountError::new("selftest: rig=none scene parse wrong"));
+    }
+    // rig=none with a real clip, bind bones, unknown/duplicate rig
+    // all fail loudly; rig=biped is the explicit human shape.
+    if parse_project("schema=humanoc-project/1\nrig=none\nclip=idle\npart=left:left.obj::0.8,0.1,0.1\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nrig=none\npart=eye_l:eye_l.obj:eye:0,0,0:head:eye\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nrig=quadruped\npart=body:body.obj:skin:0,0,0\n").is_ok()
+        || parse_project("schema=humanoc-project/1\nrig=none\nrig=biped\npart=body:body.obj:skin:0,0,0\n").is_ok()
+    {
+        return Err(MountError::new("selftest: bad rig accepted"));
+    }
+    let biped = parse_project(
+        "schema=humanoc-project/1\nrig=biped\npart=body:body.obj:skin:0,0,0\n")?;
+    if biped.rig.is_none() || biped.clips.len() != 1 {
+        return Err(MountError::new("selftest: rig=biped parse wrong"));
     }
     Ok(())
 }

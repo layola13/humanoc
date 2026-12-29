@@ -14,19 +14,27 @@
    loudly and propagate the exit code; nothing is faked.
 
    Usage:
-     ocaml tools/humanoc.ml <doctor|spec|build|selftest|mcp>
+     ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp>
        [--bob PATH] [--hb-cli PATH] [--project X.humanoc]
-       [--out DIR] [spec-topic]
+       [--out DIR] [--fast|--preview] [--spp N] [--size WxH]
+       [--frames N] [--fps F] [--render NAME.png|.gif|.y4m]
+       [spec-topic]
    Defaults: bob = $BOB, else ~/workspace/slabob/build-daxiong/bob if
    it exists, else "bob" on PATH. hb_cli = $HB_CLI, else
    <repo>/build/hb_cli (repo from this script's path, then cwd).
-   build --out defaults to build/human. *)
+   build/render --out defaults to build/human. render defaults to
+   one frame -> render.png; --frames > 1 is video -> render.gif
+   (or --render NAME.y4m), --fps defaults to 30 there. --frames is
+   always passed to bob: without it a clip project renders the
+   whole cycle as a numbered png sequence (verified bob 1.3.3),
+   never the single file this command promises. *)
 #load "unix.cma";;
 
 let usage =
-  "usage: ocaml tools/humanoc.ml <doctor|spec|build|selftest|mcp> \
+  "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp> \
    [--bob PATH] [--hb-cli PATH] [--project X.humanoc] [--out DIR] \
-   [spec-topic]"
+   [--fast|--preview] [--spp N] [--size WxH] [--frames N] [--fps F] \
+   [--render NAME.png|.gif|.y4m] [spec-topic]"
 
 let fail code fmt =
   Printf.ksprintf
@@ -248,9 +256,12 @@ let cmd_spec bob hb_cli topic =
          fail 1 "hb_cli spec-argv argv[0]=%s, expected bob=%s" first bob);
   exit (run_inherit argv)
 
-(* Manifest lines from build-pipe output: "#hb-part <name> <file>".
-   The project parser already rejected spaces in names/files. *)
+(* Manifest lines from build-pipe output: "#hb-part <name> <file>"
+   plus exactly one "#hb-lights <n>". The project parser already
+   rejected spaces in names/files. The light count goes back to
+   verify-check, which compares it with bob's own "lights" field. *)
 let parse_manifest pipe_text =
+  let lights = ref None in
   let parts =
     List.fold_left
       (fun acc line ->
@@ -260,11 +271,29 @@ let parse_manifest pipe_text =
            | [ name; file ] when name <> "" && file <> "" ->
                (name, file) :: acc
            | _ -> fail 1 "bad manifest line from hb_cli build-pipe: %s" line
+         end else if starts_with line "#hb-lights " then begin
+           let rest = String.sub line 11 (String.length line - 11) in
+           (match !lights with
+            | Some _ -> fail 1 "duplicate #hb-lights manifest line"
+            | None ->
+                lights :=
+                  Some (try
+                          let n = int_of_string rest in
+                          if n < 0 then raise (Failure "negative");
+                          n
+                        with _ ->
+                          fail 1 "bad #hb-lights manifest line: %s" line));
+           acc
          end else acc)
       [] (split_lines pipe_text)
   in
   let parts = List.rev parts in
   if parts = [] then fail 1 "hb_cli build-pipe printed no #hb-part manifest";
+  let lights =
+    match !lights with
+    | Some n -> n
+    | None -> fail 1 "hb_cli build-pipe printed no #hb-lights manifest"
+  in
   let rec dup = function
     | [] -> ()
     | (name, _) :: rest ->
@@ -273,9 +302,14 @@ let parse_manifest pipe_text =
         dup rest
   in
   dup parts;
-  parts
+  (parts, lights)
 
-let cmd_build bob hb_cli project out_dir =
+(* Shared build/render pipeline: build-pipe -> staging -> real bob
+   eval -> verify-check -> finals move out. [final_name] is the
+   one file bob must write in staging (human.glb / render.png /
+   NAME.gif / NAME.y4m); [bob_tail] is the eval argv after
+   --json --strict --scene. Any failure leaves no finals. *)
+let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   require_program "bob" bob "pass --bob PATH or set $BOB";
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
   if not (file_exists project) then
@@ -284,15 +318,15 @@ let cmd_build bob hb_cli project out_dir =
     fail 1 "--project must name a .humanoc file: %s" project;
   let project_text = read_file project in
   let project_dir = Filename.dirname project in
-  (* A failed build must not leave yesterday's finals looking fresh. *)
+  (* A failed run must not leave yesterday's finals looking fresh. *)
   mkdir_p out_dir;
-  remove_if_exists (Filename.concat out_dir "human.glb");
+  remove_if_exists (Filename.concat out_dir final_name);
   remove_if_exists (Filename.concat out_dir "mount.pipe");
   let code, pipe_text, err =
     run_capture ~stdin_text:project_text [ hb_cli; "build-pipe" ]
   in
   if code <> 0 then die_child "hb_cli build-pipe" code pipe_text err;
-  let parts = parse_manifest pipe_text in
+  let parts, lights = parse_manifest pipe_text in
   let staging = Filename.concat out_dir ".staging" in
   rm_rf staging;
   mkdir_p staging;
@@ -308,14 +342,14 @@ let cmd_build bob hb_cli project out_dir =
     parts;
   let code, bob_json, err =
     run_capture ~cwd:staging
-      [ bob; "eval"; "--json"; "--strict"; "--scene";
-        "--out"; "human.glb"; "mount.pipe" ]
+      ([ bob; "eval"; "--json"; "--strict"; "--scene" ] @ bob_tail)
   in
   if code <> 0 then die_child "bob eval" code bob_json err;
   let manifest =
     String.concat ""
       (List.map (fun (name, file) -> "#hb-part " ^ name ^ " " ^ file ^ "\n")
          parts)
+    ^ Printf.sprintf "#hb-lights %d\n#hb-written %s\n" lights final_name
   in
   let code, out, err =
     run_capture
@@ -326,19 +360,48 @@ let cmd_build bob hb_cli project out_dir =
     prerr_string (ensure_newline bob_json);
     die_child "hb_cli verify-check" code out err
   end;
-  let staged_glb = Filename.concat staging "human.glb" in
-  if not (file_exists staged_glb) then
-    fail 1 "bob eval reported ok but wrote no human.glb in staging";
-  if (Unix.stat staged_glb).Unix.st_size = 0 then
-    fail 1 "bob eval wrote an empty human.glb";
-  move_file staged_glb (Filename.concat out_dir "human.glb");
+  let staged_final = Filename.concat staging final_name in
+  if not (file_exists staged_final) then
+    fail 1 "bob eval reported ok but wrote no %s in staging" final_name;
+  if (Unix.stat staged_final).Unix.st_size = 0 then
+    fail 1 "bob eval wrote an empty %s" final_name;
+  move_file staged_final (Filename.concat out_dir final_name);
   move_file (Filename.concat staging "mount.pipe")
     (Filename.concat out_dir "mount.pipe");
   print_string (ensure_newline bob_json);
   print_string (ensure_newline out);
-  Printf.printf "build ok: %s\n"
-    (Filename.concat out_dir "human.glb");
+  Printf.printf "%s ok: %s\n" label (Filename.concat out_dir final_name);
   flush stdout
+
+let cmd_build bob hb_cli project out_dir =
+  cmd_mount bob hb_cli project out_dir "human.glb"
+    [ "--out"; "human.glb"; "mount.pipe" ] "build"
+
+(* render: still (frames=1, .png) or video (frames>1, .gif/.y4m).
+   --frames is always passed: without it bob renders a clip
+   project's whole cycle as render_0000.png... (verified 1.3.3). *)
+let cmd_render bob hb_cli project out_dir fast preview spp size
+    frames fps render_name =
+  let frames = match frames with Some n -> n | None -> 1 in
+  let final_name =
+    match render_name with
+    | Some name -> name
+    | None -> if frames > 1 then "render.gif" else "render.png"
+  in
+  let tail =
+    (if fast then [ "--fast" ] else [])
+    @ (if preview then [ "--preview" ] else [])
+    @ (match spp with Some n -> [ "--spp"; string_of_int n ] | None -> [])
+    @ (match size with
+       | Some (w, h) -> [ "--size"; Printf.sprintf "%dx%d" w h ]
+       | None -> [])
+    @ [ "--frames"; string_of_int frames ]
+    @ (if frames > 1 then
+         [ "--fps"; string_of_int (match fps with Some f -> f | None -> 30) ]
+       else [])
+    @ [ "--render"; final_name; "mount.pipe" ]
+  in
+  cmd_mount bob hb_cli project out_dir final_name tail "render"
 
 (* ---------- argument parsing ---------- *)
 
@@ -349,17 +412,73 @@ let () =
     | [] -> fail 2 "%s" usage
     | c :: rest -> (c, rest)
   in
-  if not (List.mem command [ "doctor"; "spec"; "build"; "selftest"; "mcp" ])
+  if not (List.mem command
+            [ "doctor"; "spec"; "build"; "render"; "selftest"; "mcp" ])
   then fail 2 "unknown command: %s\n%s" command usage;
   let bob_flag = ref None in
   let hb_flag = ref None in
   let project = ref None in
   let out_dir = ref None in
   let topic = ref None in
+  let fast = ref false in
+  let preview = ref false in
+  let spp = ref None in
+  let size = ref None in
+  let frames = ref None in
+  let fps = ref None in
+  let render_name = ref None in
   let set_once what slot value =
     match !slot with
     | Some _ -> fail 2 "duplicate flag: %s" what
     | None -> slot := Some value
+  in
+  let set_bool what slot =
+    if !slot then fail 2 "duplicate flag: %s" what;
+    slot := true
+  in
+  (* Render flag validation mirrors hb_cli args.rt (same rules,
+     same bob limits); bob silently accepts the conflicts. *)
+  let parse_bounded what lo hi v =
+    let n =
+      try int_of_string v
+      with _ -> fail 2 "%s must be a positive integer: %s" what v
+    in
+    if n < lo || n > hi then
+      fail 2 "%s out of bob limits (%d..%d): %s" what lo hi v;
+    n
+  in
+  let parse_size v =
+    match String.split_on_char 'x' v with
+    | [ w; h ] ->
+        let w = parse_bounded "--size" 1 100000 w in
+        let h = parse_bounded "--size" 1 100000 h in
+        if w * h > 8192 * 4096 then
+          fail 2 "--size out of bob limits (total <= 8192x4096): %s" v;
+        (w, h)
+    | _ -> fail 2 "--size must be WxH: %s" v
+  in
+  let check_render_name name =
+    let ok_char c =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+      || (c >= '0' && c <= '9') || c = '-' || c = '_' || c = '.'
+    in
+    let rec scan i =
+      i >= String.length name
+      || (ok_char name.[i]
+          && not (name.[i] = '.' && i + 1 < String.length name
+                  && name.[i + 1] = '.')
+          && scan (i + 1))
+    in
+    if name = "" || name.[0] = '.' || not (scan 0) then
+      fail 2 "--render must be a plain file name (no path, no ..): %s" name;
+    let is_png = Filename.check_suffix name ".png"
+                 && String.length name > 4 in
+    let is_video = (Filename.check_suffix name ".gif"
+                    || Filename.check_suffix name ".y4m")
+                   && String.length name > 4 in
+    if not is_png && not is_video then
+      fail 2 "--render name must end .png, .gif or .y4m: %s" name;
+    (is_png, is_video)
   in
   let rec parse = function
     | [] -> ()
@@ -367,7 +486,21 @@ let () =
     | "--hb-cli" :: v :: rest -> set_once "--hb-cli" hb_flag v; parse rest
     | "--project" :: v :: rest -> set_once "--project" project v; parse rest
     | "--out" :: v :: rest -> set_once "--out" out_dir v; parse rest
-    | [ ("--bob" | "--hb-cli" | "--project" | "--out") as f ] ->
+    | "--fast" :: rest -> set_bool "--fast" fast; parse rest
+    | "--preview" :: rest -> set_bool "--preview" preview; parse rest
+    | "--spp" :: v :: rest ->
+        set_once "--spp" spp (parse_bounded "--spp" 1 65536 v); parse rest
+    | "--size" :: v :: rest ->
+        set_once "--size" size (parse_size v); parse rest
+    | "--frames" :: v :: rest ->
+        set_once "--frames" frames (parse_bounded "--frames" 1 10000 v);
+        parse rest
+    | "--fps" :: v :: rest ->
+        set_once "--fps" fps (parse_bounded "--fps" 1 1000 v); parse rest
+    | "--render" :: v :: rest ->
+        set_once "--render" render_name v; parse rest
+    | [ ("--bob" | "--hb-cli" | "--project" | "--out" | "--spp" | "--size"
+         | "--frames" | "--fps" | "--render") as f ] ->
         fail 2 "flag needs a value: %s" f
     | arg :: rest ->
         if starts_with arg "-" then fail 2 "unknown flag: %s" arg;
@@ -377,6 +510,23 @@ let () =
         parse rest
   in
   parse rest;
+  if !fast && !preview then
+    fail 2 "--fast and --preview are exclusive";
+  if !preview && (!spp <> None || !size <> None) then
+    fail 2 "--preview fixes 400px/8spp; drop --spp/--size";
+  if !fast && !spp <> None then
+    fail 2 "--fast draws without sampling; drop --spp";
+  let frames_n = match !frames with Some n -> n | None -> 1 in
+  if !fps <> None && frames_n <= 1 then
+    fail 2 "--fps needs --frames > 1";
+  (match !render_name with
+   | None -> ()
+   | Some name ->
+       let is_png, is_video = check_render_name name in
+       if frames_n <= 1 && not is_png then
+         fail 2 "single frame renders .png; .gif/.y4m need --frames > 1";
+       if frames_n > 1 && not is_video then
+         fail 2 "--frames > 1 renders .gif/.y4m, not .png");
   (* bob eval runs with cwd=staging, so relative program paths must
      be absolutised against the driver's cwd first. *)
   let absolutize p =
@@ -391,21 +541,29 @@ let () =
    | _, Some t -> fail 2 "spec topic only applies to spec: %s" t
    | _, None -> ());
   (match command, !project, !out_dir with
-   | "build", _, _ -> ()
-   | _, Some _, _ -> fail 2 "--project only applies to build"
-   | _, _, Some _ -> fail 2 "--out only applies to build"
+   | ("build" | "render"), _, _ -> ()
+   | _, Some _, _ -> fail 2 "--project only applies to build/render"
+   | _, _, Some _ -> fail 2 "--out only applies to build/render"
    | _ -> ());
+  if command <> "render"
+     && (!fast || !preview || !spp <> None || !size <> None
+         || !frames <> None || !fps <> None || !render_name <> None)
+  then
+    fail 2
+      "--fast/--preview/--spp/--size/--frames/--fps/--render only apply to render";
+  let need_project () =
+    match !project with
+    | Some p -> p
+    | None -> fail 2 "%s needs --project FILE.humanoc" command
+  in
+  let out = match !out_dir with Some d -> d | None -> "build/human" in
   match command with
   | "doctor" -> cmd_doctor bob hb_cli
   | "spec" -> cmd_spec bob hb_cli !topic
-  | "build" ->
-      let project =
-        match !project with
-        | Some p -> p
-        | None -> fail 2 "build needs --project FILE.humanoc"
-      in
-      let out = match !out_dir with Some d -> d | None -> "build/human" in
-      cmd_build bob hb_cli project out
+  | "build" -> cmd_build bob hb_cli (need_project ()) out
+  | "render" ->
+      cmd_render bob hb_cli (need_project ()) out !fast !preview !spp
+        !size !frames !fps !render_name
   | "selftest" ->
       require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
       exit (run_inherit [ hb_cli; "selftest" ])
