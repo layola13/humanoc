@@ -312,15 +312,23 @@ let parse_manifest pipe_text =
 let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   require_program "bob" bob "pass --bob PATH or set $BOB";
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
-  if not (file_exists project) then
-    fail 1 "project file not found: %s" project;
   if not (Filename.check_suffix project ".humanoc") then
     fail 1 "--project must name a .humanoc file: %s" project;
-  let project_text = read_file project in
+  (* A failed run must not leave yesterday's finals looking fresh,
+     including a gen.ml failure below. *)
+  mkdir_p out_dir;
+  remove_if_exists (Filename.concat out_dir final_name);
+  remove_if_exists (Filename.concat out_dir "mount.pipe");
   let project_dir = Filename.dirname project in
   (* Generated part meshes are not committed: a project dir with
      gen.ml regenerates its parts here, every run. Default part
-     format is GLB (tools/glb.ml), not OBJ (AGENTS.md). *)
+     format is GLB (tools/glb.ml), not OBJ (AGENTS.md). Run gen.ml
+     BEFORE reading the project: most examples' gen.ml also
+     rewrites the .humanoc itself (and may create it for the first
+     time), so reading first would build from last run's stale
+     project text -- gen parameter changes would not take effect
+     until the next run and the parts manifest could disagree
+     with the files gen just wrote. *)
   let gen = Filename.concat project_dir "gen.ml" in
   if file_exists gen then begin
     let code, out, err =
@@ -328,10 +336,9 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
     in
     if code <> 0 then die_child "ocaml gen.ml" code out err
   end;
-  (* A failed run must not leave yesterday's finals looking fresh. *)
-  mkdir_p out_dir;
-  remove_if_exists (Filename.concat out_dir final_name);
-  remove_if_exists (Filename.concat out_dir "mount.pipe");
+  if not (file_exists project) then
+    fail 1 "project file not found: %s" project;
+  let project_text = read_file project in
   let code, pipe_text, err =
     run_capture ~stdin_text:project_text [ hb_cli; "build-pipe" ]
   in
