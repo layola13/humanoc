@@ -31,100 +31,9 @@ use crate::schedule::{
     check_ambiguity, resolve_order, ScheduleLabel, SystemDescriptor, SCHEDULE_COUNT,
 };
 use crate::state::{AppState, HookKind, StateMachine};
-
-/// Host lifecycle phase. Distinct from AppState (pipeline state):
-/// phase governs what registration/lifecycle calls are legal.
-#[derive(Clone, Copy, PartialEq)]
-pub enum AppPhase {
-    /// Plugins being added; build() running per add_plugin.
-    Building,
-    /// prepare() in progress: ready poll, then finish() calls.
-    /// Adding a plugin here is legal (Bevy allows it during finish).
-    Finishing,
-    /// cleanup() done, orders resolved; ready to run.
-    Prepared,
-    /// A runner is executing schedules.
-    Running,
-    /// Runner finished; app may be inspected but not re-run.
-    Done,
-}
-
-impl AppPhase {
-    pub fn name(&self) -> &'static str {
-        match self {
-            AppPhase::Building => "Building",
-            AppPhase::Finishing => "Finishing",
-            AppPhase::Prepared => "Prepared",
-            AppPhase::Running => "Running",
-            AppPhase::Done => "Done",
-        }
-    }
-}
-
-/// PLAN 4.2 runners. Same app, four ways to drive it.
-#[derive(Clone, Copy, PartialEq)]
-pub enum RunnerKind {
-    Headless,
-    Mcp,
-    Editor,
-    Batch,
-}
-
-impl RunnerKind {
-    pub fn name(&self) -> &'static str {
-        match self {
-            RunnerKind::Headless => "HeadlessRunner",
-            RunnerKind::Mcp => "McpRunner",
-            RunnerKind::Editor => "EditorRunner",
-            RunnerKind::Batch => "BatchRunner",
-        }
-    }
-}
-
-/// Exit status, Bevy AppExit: Success or an error code. Code 0 is
-/// success; from_code(0) is success, matching Bevy.
-#[derive(Clone, Copy, PartialEq)]
-pub struct AppExit {
-    pub code: u8,
-}
-
-impl AppExit {
-    pub fn success() -> AppExit {
-        AppExit { code: 0 }
-    }
-
-    pub fn error() -> AppExit {
-        AppExit { code: 1 }
-    }
-
-    pub fn from_code(code: u8) -> AppExit {
-        AppExit { code }
-    }
-
-    pub fn is_success(&self) -> bool {
-        self.code == 0
-    }
-
-    pub fn is_error(&self) -> bool {
-        self.code != 0
-    }
-}
-
-/// One batch job: a named parameter-vector build. The vector itself
-/// is applied by systems reading resources; hb_app only sequences
-/// jobs and records per-job outcomes.
-#[derive(Clone)]
-pub struct BatchJob {
-    pub name: String,
-    pub delta_micros: u64,
-}
-
-#[derive(Clone)]
-pub struct BatchOutcome {
-    pub name: String,
-    pub exit: AppExit,
-    pub error: String,
-}
+pub use crate::runner::{
+    AppExit, AppPhase, BatchJob, BatchOutcome, Diagnostics, RunnerKind,
+};
 
 /// State enter/exit hook registration (bevy_state OnEnter/OnExit).
 pub type StateHookFn = fn(&mut HumanApp) -> Result<(), AppError>;
@@ -132,31 +41,11 @@ pub type StateHookFn = fn(&mut HumanApp) -> Result<(), AppError>;
 struct StateHook {
     name: String,
     kind: HookKind,
+    /// OnEnter/OnExit: the state. OnTransition: the exited state.
     state: AppState,
+    /// OnTransition only: the entered state.
+    to_state: Option<AppState>,
     run: StateHookFn,
-}
-
-/// Counters Doctor reports. Skips and discards are counted, never
-/// silent (iron rule 6: observation-class skips must be visible).
-#[derive(Clone, Copy)]
-pub struct Diagnostics {
-    pub updates: u64,
-    pub fixed_steps_run: u64,
-    pub systems_run: u64,
-    pub systems_skipped_by_state: u64,
-    pub transitions_applied: u64,
-}
-
-impl Diagnostics {
-    fn new() -> Diagnostics {
-        Diagnostics {
-            updates: 0,
-            fixed_steps_run: 0,
-            systems_run: 0,
-            systems_skipped_by_state: 0,
-            transitions_applied: 0,
-        }
-    }
 }
 
 /// The host. Construct with HumanApp::new(), add plugins/groups,
@@ -453,6 +342,14 @@ impl HumanApp {
             "add a state hook",
             &[AppPhase::Building, AppPhase::Finishing],
         )?;
+        if kind == HookKind::OnTransition {
+            // Needs both endpoints: use add_transition_hook. Refusing
+            // loudly beats registering a hook that can never run.
+            return Err(AppError::InvalidName {
+                namespace: Namespace::System,
+                name: String::from(name),
+            });
+        }
         // Hook names share the System namespace: a hook is a system
         // that runs on a transition, and Doctor lists them together.
         self.registry.register(Namespace::System, name, owner)?;
@@ -460,6 +357,33 @@ impl HumanApp {
             name: String::from(name),
             kind,
             state,
+            to_state: None,
+            run,
+        });
+        Ok(())
+    }
+
+    /// Register an OnTransition hook for one exited->entered pair
+    /// (runs after OnExit, before OnEnter; identity pairs run only
+    /// for request_allow_same transitions).
+    pub fn add_transition_hook(
+        &mut self,
+        name: &str,
+        from: AppState,
+        to: AppState,
+        owner: &str,
+        run: StateHookFn,
+    ) -> Result<(), AppError> {
+        self.require_phase(
+            "add a state hook",
+            &[AppPhase::Building, AppPhase::Finishing],
+        )?;
+        self.registry.register(Namespace::System, name, owner)?;
+        self.hooks.push(StateHook {
+            name: String::from(name),
+            kind: HookKind::OnTransition,
+            state: from,
+            to_state: Some(to),
             run,
         });
         Ok(())
@@ -527,11 +451,16 @@ impl HumanApp {
         }
         self.plugins_state = PluginsState::Ready;
 
-        // Finish in add order. finish() may add plugins (Bevy allows
-        // it); newly added plugins get finish() too because the loop
-        // re-reads the length. Their ready() is checked inline.
+        // Finish in add order, over a snapshot length (Bevy
+        // App::finish iterates 0..registry.len() captured up front;
+        // P2 scan: P1 re-read the length and claimed new plugins get
+        // finish too — they do not in Bevy, and their ready() was
+        // never checked either). A plugin added during finish gets
+        // build() only in this prepare; that is Bevy's semantics,
+        // registered in the ledger, not silently "fixed".
+        let finish_count = self.plugins.len();
         let mut i = 0;
-        while i < self.plugins.len() {
+        while i < finish_count {
             let finish = self.plugins[i].finish;
             if let Err(e) = finish(self) {
                 self.state.force_error();
@@ -541,9 +470,11 @@ impl HumanApp {
         }
         self.plugins_state = PluginsState::Finished;
 
-        // Cleanup in add order; registration is closed after this.
+        // Cleanup in add order, also snapshot length (Bevy
+        // App::cleanup); registration is closed after this.
+        let cleanup_count = self.plugins.len();
         let mut i = 0;
-        while i < self.plugins.len() {
+        while i < cleanup_count {
             let cleanup = self.plugins[i].cleanup;
             if let Err(e) = cleanup(self) {
                 self.state.force_error();
@@ -610,8 +541,35 @@ impl HumanApp {
         Ok(())
     }
 
+    fn run_transition_hooks(
+        &mut self,
+        from: AppState,
+        to: AppState,
+    ) -> Result<(), AppError> {
+        let mut to_run: Vec<StateHookFn> = Vec::new();
+        let mut i = 0;
+        while i < self.hooks.len() {
+            if self.hooks[i].kind == HookKind::OnTransition
+                && self.hooks[i].state == from
+                && self.hooks[i].to_state == Some(to)
+            {
+                to_run.push(self.hooks[i].run);
+            }
+            i = i + 1;
+        }
+        let mut i = 0;
+        while i < to_run.len() {
+            let hook = to_run[i];
+            hook(self)?;
+            i = i + 1;
+        }
+        Ok(())
+    }
+
     /// Apply a queued state transition at a schedule boundary:
-    /// OnExit(old) hooks, then OnEnter(new) hooks (Bevy order).
+    /// OnExit(old), OnTransition(old->new), OnEnter(new) — Bevy
+    /// StateTransitionSystems order. Identity transitions run only
+    /// OnTransition hooks.
     fn apply_state_transition(&mut self) -> Result<(), AppError> {
         if let Some(transition) = self.state.apply_pending() {
             self.diagnostics.transitions_applied =
@@ -621,8 +579,13 @@ impl HumanApp {
             line.push_str(" -> ");
             line.push_str(transition.to.name());
             self.log.push(line);
-            self.run_hooks(HookKind::OnExit, transition.from)?;
-            self.run_hooks(HookKind::OnEnter, transition.to)?;
+            if transition.from != transition.to {
+                self.run_hooks(HookKind::OnExit, transition.from)?;
+            }
+            self.run_transition_hooks(transition.from, transition.to)?;
+            if transition.from != transition.to {
+                self.run_hooks(HookKind::OnEnter, transition.to)?;
+            }
         }
         Ok(())
     }
@@ -672,6 +635,12 @@ impl HumanApp {
         self.diagnostics.updates = self.diagnostics.updates.saturating_add(1);
         if !self.startup_done {
             self.startup_done = true;
+            // Bevy runs OnEnter(initial) before PreStartup on the
+            // first update; here before Startup (P2 scan: P1 never
+            // delivered the initial enter at all).
+            if let Some(initial) = self.state.take_initial_enter() {
+                self.run_hooks(HookKind::OnEnter, initial)?;
+            }
             self.run_schedule(ScheduleLabel::Startup)?;
         }
         self.apply_state_transition()?;
@@ -694,8 +663,12 @@ impl HumanApp {
         self.run_schedule(ScheduleLabel::Verify)?;
         self.run_schedule(ScheduleLabel::Export)?;
         self.run_schedule(ScheduleLabel::Last)?;
-        self.apply_state_transition()?;
+        // Clear before the end-of-update apply, so a transition
+        // applied here keeps state_changed true through the whole
+        // next update (P2 scan: P1 cleared after, erasing it before
+        // any system could observe it).
         self.state.clear_changed();
+        self.apply_state_transition()?;
         Ok(())
     }
 

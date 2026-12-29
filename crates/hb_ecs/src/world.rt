@@ -1,27 +1,14 @@
-// World: entities, component presence + change ticks, resources,
-// hierarchy, Dirty marks, messages and observers in one deterministic
-// serial container. Transcribed from bevy_ecs `world/mod.rs`,
-// `hierarchy.rs` and `entity_disabling.rs` direction, reduced to the
-// kernel contract in PLAN 3.1-3.6.
-//
-// What the World does NOT hold: typed component/resource/message values.
-// Those live in macro-generated columns (macros.rt) owned by the清单
-// crate, because storing them here would need type erasure (Bevy's blob
-// columns), which is reflection-adjacent and forbidden. The World is the
-// single authority for *structure*: which entities exist, which
-// components they have, when those changed, who is whose parent, what is
-// Dirty. The generated column layer keeps values in sync through the
-// insert/remove calls here, and Commands::apply returns the applied
-// records so staged values can be moved into columns at the sync point.
-//
-// Determinism: every iteration is index order or registration order.
-// There is no parallel executor in version 1 (COPYPLAN line 1: interface
-// reserved, serial first).
+// World: structure authority (presence/ticks/hierarchy/Dirty/messages/
+// observers), transcribed from bevy_ecs world/mod.rs + hierarchy.rs.
+// Typed values live in macro columns (macros.rt), never type-erased
+// here; Commands::apply reports let the column layer sync values.
+// Deterministic serial: index/registration order everywhere.
 
 use crate::component::{
     ComponentInfo, FieldInfo, Registry, StorageType, CHILDREN_COMPONENT_ID,
-    DIRTY_COMPONENT_ID, PARENT_COMPONENT_ID,
+    DIRTY_COMPONENT_ID, FIRST_USER_COMPONENT_ID, PARENT_COMPONENT_ID,
 };
+pub use crate::component::{ComponentSlot, RemovedRecord};
 use crate::entity::{Entity, EntityAllocator};
 use crate::error::{EcsError, EcsResult};
 use crate::message::{MessageCursor, MessageQueue, MessageRecord};
@@ -29,15 +16,7 @@ use crate::observer::{
     ObserverEvent, ObserverReaction, ObserverRecord, ObserverRegistry, MAX_OBSERVER_DEPTH,
 };
 use crate::storage::SparseSetU32;
-use crate::tick::{ComponentTicks, Tick};
-
-/// One component slot in an entity record: presence plus change ticks.
-/// Records keep slots sorted by component id.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct ComponentSlot {
-    pub component: u32,
-    pub ticks: ComponentTicks,
-}
+use crate::tick::{ComponentTicks, Tick, CHECK_TICK_THRESHOLD};
 
 #[derive(Drop)]
 struct EntityRecord {
@@ -50,21 +29,14 @@ struct ResourceSlot {
     ticks: ComponentTicks,
 }
 
-/// A component removal, remembered for Removed queries until
-/// `clear_trackers` (Bevy RemovedComponentMessages).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct RemovedRecord {
-    pub entity: Entity,
-    pub component: u32,
-    pub tick: Tick,
-}
-
 #[derive(Drop)]
 pub struct World {
     allocator: EntityAllocator,
     records: Vec<Option<EntityRecord>>,
     registry: Registry,
     tick: Tick,
+    last_change_tick: Tick, // Bevy last_change_tick (init 0, tick starts 1)
+    last_check_tick: Tick,
     resources: Vec<Option<ResourceSlot>>,
     parent_of: Vec<Option<Entity>>,
     dirty_reasons: SparseSetU32,
@@ -72,7 +44,9 @@ pub struct World {
     observers: ObserverRegistry,
     observer_log: Vec<ObserverRecord>,
     observer_depth: u32,
-    removed_log: Vec<RemovedRecord>,
+    // Removed stream, double-buffered like Bevy (see clear_trackers).
+    removed_current: Vec<RemovedRecord>,
+    removed_previous: Vec<RemovedRecord>,
 }
 
 impl World {
@@ -119,6 +93,8 @@ impl World {
             records: Vec::new(),
             registry,
             tick: Tick::new(1),
+            last_change_tick: Tick::ZERO,
+            last_check_tick: Tick::ZERO,
             resources: Vec::new(),
             parent_of: Vec::new(),
             dirty_reasons: SparseSetU32::new(),
@@ -126,7 +102,8 @@ impl World {
             observers: ObserverRegistry::new(),
             observer_log: Vec::new(),
             observer_depth: 0,
-            removed_log: Vec::new(),
+            removed_current: Vec::new(),
+            removed_previous: Vec::new(),
         }
     }
 
@@ -154,12 +131,24 @@ impl World {
         self.tick.increment()
     }
 
-    /// Clamp over-age ticks everywhere (Bevy check_change_ticks scan).
-    pub fn check_change_ticks(&mut self) {
+    pub fn last_change_tick(&self) -> Tick {
+        self.last_change_tick
+    }
+
+    /// Clamp over-age ticks (Bevy check_change_ticks): no-op until
+    /// CHECK_TICK_THRESHOLD ticks since last scan; also clamps
+    /// resource and spawn ticks. True if the scan ran. (P2 fix)
+    pub fn check_change_ticks(&mut self) -> bool {
         let present = self.tick;
+        if present.get().wrapping_sub(self.last_check_tick.get())
+            < CHECK_TICK_THRESHOLD
+        {
+            return false;
+        }
         let mut i = 0usize;
         while i < self.records.len() {
             if let Some(Some(record)) = self.records.get_mut(i) {
+                record.spawn_tick.check_tick(present);
                 let mut j = 0usize;
                 while j < record.components.len() {
                     if let Some(slot) = record.components.get_mut(j) {
@@ -170,12 +159,30 @@ impl World {
             }
             i = i.saturating_add(1);
         }
+        let mut r = 0usize;
+        while r < self.resources.len() {
+            if let Some(Some(slot)) = self.resources.get_mut(r) {
+                slot.ticks.check_ticks(present);
+            }
+            r = r.saturating_add(1);
+        }
+        self.last_check_tick = present;
+        true
     }
 
-    /// Forget removal records. Message buffer rotation is separate
-    /// (`update_messages`) so the host controls both timings explicitly.
+    /// Bevy clear_trackers: rotate removed buffers (not forget all)
+    /// and advance tick into last_change_tick. (P2 fix)
     pub fn clear_trackers(&mut self) {
-        self.removed_log.clear();
+        self.removed_previous.clear();
+        let mut i = 0usize;
+        while i < self.removed_current.len() {
+            if let Some(record) = self.removed_current.get(i) {
+                self.removed_previous.push(*record);
+            }
+            i = i.saturating_add(1);
+        }
+        self.removed_current.clear();
+        self.last_change_tick = self.increment_change_tick();
     }
 
     // -- entities -------------------------------------------------------
@@ -243,6 +250,12 @@ impl World {
         Ok(entity)
     }
 
+    /// Release a reserved handle that will never be activated
+    /// (cleared Commands queue); the slot returns to the free list.
+    pub fn release_reserved(&mut self, entity: Entity) -> EcsResult<()> {
+        self.allocator.release_reserved(entity)
+    }
+
     pub fn spawn_tick(&self, entity: Entity) -> Option<Tick> {
         if !self.is_alive(entity) {
             return None;
@@ -279,11 +292,36 @@ impl World {
             self.set_parent_inner(entity, None)?;
         }
         let removed = self.components_of(entity);
+        // Bevy lifecycle order on despawn (P2 scan fix; P1 fired
+        // Remove per component then one entity-level Despawn):
+        // Despawn for every component first, then Discard, then
+        // Remove — all before presence actually goes away. An entity
+        // with no components still gets one component-less Despawn.
+        if removed.is_empty() {
+            self.fire_observers(ObserverEvent::Despawn, Some(entity), None)?;
+        }
+        let phases = [
+            ObserverEvent::Despawn,
+            ObserverEvent::Discard,
+            ObserverEvent::Remove,
+        ];
+        let mut p = 0usize;
+        while p < phases.len() {
+            if let Some(event) = phases.get(p) {
+                let mut j = 0usize;
+                while j < removed.len() {
+                    if let Some(component) = removed.get(j) {
+                        self.fire_observers(*event, Some(entity), Some(*component))?;
+                    }
+                    j = j.saturating_add(1);
+                }
+            }
+            p = p.saturating_add(1);
+        }
         let mut j = 0usize;
         while j < removed.len() {
             if let Some(component) = removed.get(j) {
                 self.record_removal(entity, *component);
-                self.fire_observers(ObserverEvent::Remove, Some(entity), Some(*component))?;
             }
             j = j.saturating_add(1);
         }
@@ -291,7 +329,6 @@ impl World {
             *place = None;
         }
         self.dirty_reasons.remove(entity.index());
-        self.fire_observers(ObserverEvent::Despawn, Some(entity), None)?;
         self.allocator.free(entity)?;
         Ok(removed)
     }
@@ -402,10 +439,22 @@ impl World {
     }
 
     /// Insert component presence. New component: added=changed=now, Add
-    /// and Insert observers fire. Existing component: changed=now, only
-    /// Insert fires (Bevy lifecycle semantics). Returns true if the
-    /// component was already present.
+    /// then Insert observers fire. Existing component: Discard fires
+    /// for the old value, changed=now, then Insert (Bevy lifecycle).
+    /// Returns true if the component was already present.
+    /// Kernel builtin ids (Dirty/Parent/Children) are refused here:
+    /// their values live in kernel side tables (dirty_reasons /
+    /// parent_of), so direct presence edits would desync them (P2
+    /// scan). Use mark_dirty / set_parent; internals use the _inner
+    /// form.
     pub fn insert_component(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
+        if component < FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(component));
+        }
+        self.insert_component_inner(entity, component)
+    }
+
+    fn insert_component_inner(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
         self.require_alive(entity)?;
         self.require_component(component)?;
         let now = self.tick;
@@ -441,7 +490,13 @@ impl World {
                 );
             }
         }
-        if !was_present {
+        if was_present {
+            // Discard for the replaced value, before Insert of the new
+            // one (Bevy counterpart pairing). Presence/ticks above are
+            // already updated; the column layer swaps the value after
+            // this call returns, so observers still see the old value.
+            self.fire_observers(ObserverEvent::Discard, Some(entity), Some(component))?;
+        } else {
             self.fire_observers(ObserverEvent::Add, Some(entity), Some(component))?;
         }
         self.fire_observers(ObserverEvent::Insert, Some(entity), Some(component))?;
@@ -450,10 +505,25 @@ impl World {
 
     /// Remove component presence. Returns false (not an error) if it was
     /// not present, matching Bevy `remove` returning Option. Dead entity
-    /// or unknown component id is still a loud error.
+    /// or unknown component id is still a loud error. Builtin ids are
+    /// refused like insert (use clear_dirty / set_parent).
     pub fn remove_component(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
+        if component < FIRST_USER_COMPONENT_ID {
+            return Err(EcsError::ReservedComponentId(component));
+        }
+        self.remove_component_inner(entity, component)
+    }
+
+    fn remove_component_inner(&mut self, entity: Entity, component: u32) -> EcsResult<bool> {
         self.require_alive(entity)?;
         self.require_component(component)?;
+        if !self.has_component(entity, component) {
+            return Ok(false);
+        }
+        // Bevy order: Discard, then Remove, both before the component
+        // is actually removed (P2 scan; P1 fired Remove after).
+        self.fire_observers(ObserverEvent::Discard, Some(entity), Some(component))?;
+        self.fire_observers(ObserverEvent::Remove, Some(entity), Some(component))?;
         let mut removed = false;
         if let Some(Some(record)) = self.records.get_mut(entity.index() as usize) {
             let mut i = 0usize;
@@ -473,7 +543,12 @@ impl World {
         }
         if removed {
             self.record_removal(entity, component);
-            self.fire_observers(ObserverEvent::Remove, Some(entity), Some(component))?;
+            if component == DIRTY_COMPONENT_ID {
+                // An observer reaction may have re-marked Dirty while
+                // Discard/Remove fired; presence is gone now, so the
+                // reason side table must not keep claiming dirty.
+                self.dirty_reasons.remove(entity.index());
+            }
         }
         Ok(removed)
     }
@@ -503,7 +578,7 @@ impl World {
     }
 
     fn record_removal(&mut self, entity: Entity, component: u32) {
-        self.removed_log.push(RemovedRecord {
+        self.removed_current.push(RemovedRecord {
             entity,
             component,
             tick: self.tick,
@@ -511,17 +586,33 @@ impl World {
     }
 
     /// Removals since `last_run` (optionally of one component), in the
-    /// order they happened. Entities may since have been respawned;
-    /// generation in the record distinguishes them.
+    /// order they happened, across both double buffers (previous
+    /// first). Entities may since have been respawned; generation in
+    /// the record distinguishes them. This stream is Bevy's
+    /// RemovedComponents; there is no Removed query filter in Bevy
+    /// (query.rt's is a convenience form over this, live entities
+    /// only — P2 reclassification).
     pub fn removed_since(
         &self,
         last_run: Tick,
         component: Option<u32>,
     ) -> Vec<RemovedRecord> {
         let mut out = Vec::new();
+        self.collect_removed(&self.removed_previous, last_run, component, &mut out);
+        self.collect_removed(&self.removed_current, last_run, component, &mut out);
+        out
+    }
+
+    fn collect_removed(
+        &self,
+        buffer: &Vec<RemovedRecord>,
+        last_run: Tick,
+        component: Option<u32>,
+        out: &mut Vec<RemovedRecord>,
+    ) {
         let mut i = 0usize;
-        while i < self.removed_log.len() {
-            if let Some(record) = self.removed_log.get(i) {
+        while i < buffer.len() {
+            if let Some(record) = buffer.get(i) {
                 let wanted = match component {
                     None => true,
                     Some(id) => record.component == id,
@@ -532,7 +623,6 @@ impl World {
             }
             i = i.saturating_add(1);
         }
-        out
     }
 
     // -- resources ------------------------------------------------------
@@ -678,16 +768,16 @@ impl World {
         }
         match parent {
             Some(p) => {
-                self.insert_component(child, PARENT_COMPONENT_ID)?;
-                self.insert_component(p, CHILDREN_COMPONENT_ID)?;
+                self.insert_component_inner(child, PARENT_COMPONENT_ID)?;
+                self.insert_component_inner(p, CHILDREN_COMPONENT_ID)?;
             }
             None => {
-                self.remove_component(child, PARENT_COMPONENT_ID)?;
+                self.remove_component_inner(child, PARENT_COMPONENT_ID)?;
             }
         }
         if let Some(old) = old_parent {
             if self.is_alive(old) && self.children(old).is_empty() {
-                self.remove_component(old, CHILDREN_COMPONENT_ID)?;
+                self.remove_component_inner(old, CHILDREN_COMPONENT_ID)?;
             }
         }
         Ok(())
@@ -730,7 +820,7 @@ impl World {
             if let Some(target) = targets.get(i) {
                 if self.is_alive(*target) {
                     self.dirty_reasons.insert(target.index(), reason);
-                    self.insert_component(*target, DIRTY_COMPONENT_ID)?;
+                    self.insert_component_inner(*target, DIRTY_COMPONENT_ID)?;
                     marked = marked.saturating_add(1);
                 }
             }
@@ -743,7 +833,7 @@ impl World {
         self.require_alive(entity)?;
         let was = self.dirty_reasons.remove(entity.index()).is_some();
         if was {
-            self.remove_component(entity, DIRTY_COMPONENT_ID)?;
+            self.remove_component_inner(entity, DIRTY_COMPONENT_ID)?;
         }
         Ok(was)
     }

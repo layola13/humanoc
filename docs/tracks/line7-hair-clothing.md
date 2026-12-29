@@ -92,3 +92,72 @@ Real + V3，仿 slabob real.rt/math.rt 组织）；hb_math 是 f32 组件层，
 4. 皮肤/材质参数如何进线 3 参数注册表（清单宏跨 crate 限制，
    PLAN 已注：注册宏与清单同 crate）——本线清单已是单一数据源，
    注册表侧消费描述表即可。
+
+## P2 扫描不同（2026-12-29，未编译、未 commit）
+
+对照 refs/humanoit 只读源逐项核 P1 落码；P0 盘点数复核无误
+（386 文件 / 61,919 行）。真差异已修、重分类/blocked 登记如下，
+各口径分开报，不跨线求和。
+
+### 真差异（已修，代码内负向探针同步补）
+1. 皮肤：单位 ASCII 化（deg/um/x）改回源 °/µm/×；finish 只有数据
+   无 applyFinish 规则——补 `apply_skin_finish`（Blood/Oil/Pores/
+   Freckles 组重置为覆盖或默认，其余组不动；未知 finish 大声失败，
+   源为静默重置）；补源形 `validate_skin_identity_value`（只查
+   identity 37 条）。
+2. 材质：hairRootLength 单位 mm→%（设计标量 0..100，非每 lock
+   0..120mm）；5 个 SkinChannel id 是自创通道名非源控件，注释改明。
+3. 头发：validate_groom 原不查 settings 范围、不查 lock 点/宽/深、
+   不查 lock 重名——按 curves.js validateGroom 补 settings 全范围
+   （density 1..20000、length 35..160、hold 0..98、damping 1..100
+   等）、lock 2..64 点与宽深范围、lock 名大小写不敏感唯一；
+   valid_name 改 trim 语义（任意首尾空白拒绝）；frizz 振幅由
+   frizz%/100 mm 改源式 0.12mm×frizz%×(t+0.24)；补
+   `generate_strands_budget` 使 portrait 预算 149k 可用（原只有
+   moving 249k）。
+4. 动态：DYN_PARAMS 范围纠偏（damping 下限 1、friction 上限 150、
+   hold 上限 98，源 validateGroom）；Chain::step 原静默钳制
+   damping/stiffness 且不查 gravity/wind/iterations——改大声
+   BadParam；注明 +Y up（hb_math 约定，bob Z-up 在 Mount 转换）。
+5. 服装贴合：ease_limit 漏源式侧向项——补 `ease_room(gap,d2)` 精确
+   式 max(0.00016, 0.32·gap+6·max(0,d2−gap²))，ease_limit 为其
+   正对特例；身体顶点 NaN 原被静默跳过（全 NaN 误报 EmptyBody）
+   改 NonFiniteVertex；ease 非有限、delete_verts 重复、
+   bind_distance 负/非有限均大声失败。
+6. 服装模板：slot/fit 多处自创（stocking/ribbon/shirt/dress 等源无
+   slot 却填了具体 slot；sweater/jacket 源 fitted:true 填 Pattern；
+   skirt/shirt/dress 填 Stretch；suntunic/sunveil draped 填
+   Pattern）——加 Slot::Unspecified、FitKind::Fitted/Draped 按源
+   slot/legacySlots 与 fitted/stretchFit/draped 标志纠偏；补漏
+   custom 模板，注册表 15→16 条。
+
+### 重分类（非真差异，口径纠正）
+- validate_skin_value 查全 103 条严于源 validateSkinIdentity
+  （只查 identity 37 条、缺键跳过）；read_skin 为平行数组，
+  源 keyed map 的「缺键回默认」在此不可表达，长度不符大声失败。
+  注释已改明，不冒充源语义。
+- clamp_dynamics 未知/非有限大声失败，源 profile() 为回默认/忽略；
+  按 AGENTS 不静默降级保留，注释改明。
+- 服装模板 16 条只是 definitions.js 手写核心子集；源注册表另 spread
+  nightTemplates 26 个具体 night 类型（slot 含 coat/hat/eyes/
+  collar/neck/belt）与 jewelry 内容设计——具体款式/资产性，
+  登记后置，不计入已转写。
+- resample 为弧长重采样通用核，非 curves.js resample（guide 索引
+  插值+头皮抬升）；generate_strands 的椭圆截面偏移/梢部收拢/
+  thickness/tint 为自创生成模型，非源 children() 分布。形态保留，
+  不冒充 1:1。
+
+### Blocked / 后置（登记，不假修）
+- designSchema 全表面未落：Groom 缺 name/variation/part/ends/
+  lift/wave/period/spread/forward/colors/front/profile/cheek/
+  opening/turnIn/tipFullness/width/strandDepth/omit，Guide 缺
+  curled/variation，Curl 缺 preset/direction/groups；choices 名称
+  与 identity pattern 参数（seed/spacing 等）未落。门：设计导入
+  格式定型后整表补。
+- strand 偏移仍在世界 x/y 平面，未按中心线切线建标架；spanBudget
+  缩放曲线（scale^0.58）未落，只有两档预算常数。
+- ease 的 0.055 初始上限与一环压力传播是场运算，随 contact 求解
+  后置；mhclo 退化三角仅在为最近时报错，非最近退化面静默跳过
+  （真实网格容忍与大声失败的取舍待主线裁决）。
+- P1 后置 23 版型布料模块复核：源文件均存在，登记无误，仍后置。
+- 未编译（任务禁令）：新增探针均为代码内断言，P3 验证。

@@ -111,7 +111,7 @@ node_trees 3（Blender 着色图，材质系统重导）、settings 2
 （UI 图标非运行时数据）、expressions/README 1（空目录说明）、
 textures/notfound.thumb 1（UI 占位）。合计 **224**。
 
-## 4. P1 转写落码（全 Rattle，无 Python，禁反射，单文件 ≤2000 行）
+## 4. P1 转写落码（全 Rattle，无 Python，禁反射，单文件 ≤1000 行（AGENTS.md，P2 修正口径））
 
 | 文件 | 行数 | 内容 |
 |---|---:|---|
@@ -164,3 +164,53 @@ pack manifest 哈希防错配。
   hb_tools 以 `use hb_domain::...` 跨 crate 引用，crate 名
   约定待主线在构建图里确认。
 - rigify 约束字段剥离清单、textures 解码归口（线 7）待对表。
+
+## 7. P2 扫描不同（本轮，未编译、未 commit）
+
+对照 CC0 数据复核（GPL 代码未读）：macro.json 8 轴段表逐值一致；
+base.obj 计数、稀疏条目 6,079,585 / 零条目 35,326 / 最大索引
+19157、mirror 19,158 行、顶点组 144、文件总数 1,538 / 字节
+72,980,252 全部复核一致。真差异已修（本线口径）：
+
+1. topology：分区范围实为 12 段（非 13），两处间隙是 joint
+   cubes（13606–14597、19150–19157）；新增 `JOINT_CUBE_RANGES`，
+   注释不再声称 12 段自成分区。自测探针钉覆盖总数。
+2. target_index：8 个类别（chin-triangle + 7 个 head-* 形状）
+   无 `opposites` 键、只有单 `targets` 条目——原模型解析必
+   MissingSlot。新增 `single_target` 字段 + 形状校验
+   （`MalformedCategory`），正值解析、负值大声失败；
+   584 对偶槽 + 8 单目标 = 592 账目闭合。index_export 加
+   single 列。
+3. morph_blend：未知 target 在 epsilon 以下原被静默跳过，现
+   先验名后跳过；epsilon 非有限/负数新增 `InvalidPolicy`
+   大声失败；`BaseLength` 报告改为浮点数口径（原 /3 截断
+   掩盖非 3 倍数长度）。
+4. asset_pack：section offset+len 的 u64 回绕原可绕过越界
+   检查，现 checked_add；`verify_payloads` 同；`open_pack`
+   新增保留头非零拒绝（原注释声称拒绝、代码未做）与
+   manifest 压头拒绝。MorphTargets section 注释计数修正
+   1,156（+expression 102 = 1,258，原写 1,258 双计）。
+5. pack_assets classify：原前缀匹配使已知目录内改名/新增
+   文件被静默 Take/Skip。小目录改精确文件表（metadata 6 /
+   rig 10 / weights 8 / poses 5 / uv 13 / textures 11 /
+   node_trees 3 / settings 2），targets 只认已知类别目录
+   且不嵌套；全 1,538 真实文件仍全部分类（脚本核对）。
+   字符串助手改字节比较，非 ASCII 未知路径不再 panic。
+6. validate_inventory：新增重名路径检测（原可掩盖缺文件）
+   与 macro/expression 分族计数（race 24 / universal 72 /
+   height 144 / proportions 108 / breast 216 / expression
+   34×3，原只查 detail+总数，族间搬文件不报）。
+7. parse_target_text：重复顶点含零条目（零+非零）原被零
+   丢弃掩盖，现 seen 表全程查重复并报行号。
+
+重分类 / blocked（不假修）：
+- A1/A2 仍为假设（段端点=锚点、breast female 缩放）：无
+  参考行为可对拍（GPL 代码不读），维持登记；其后果如
+  gender=1 时 female 份额约 0.98% 非零，明示不掩盖。
+- B1/B2 不变（std gzip/JSON/遍历、payload 编码待对表）。
+- assemble_pack 重名 section 不在组装期报错、open_pack 期
+  大声拒绝：属 loud-at-open，重分类登记，不改签名。
+- 单文件上限口径按 AGENTS.md 改 ≤1000 行（原台账 ≤2000
+  过期）；本线文件现最大 pack_assets 640 行。
+- 自测探针现 hb_domain 30 处、hb_tools 26 处 check 调用
+  （含新增负向探针，P3 跑，未编译）。

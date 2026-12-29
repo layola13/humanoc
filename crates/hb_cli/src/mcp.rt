@@ -6,22 +6,27 @@
 // handlers that need the App (build/set_controls/...) return a loud
 // not-implemented error until hb_app lands — never a fake success.
 
-use hb_plugins_bob::automation::{authorize, Grant, TOOLS};
+use hb_plugins_bob::automation::{authorize, Grant, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, TOOLS};
 use hb_plugins_bob::bob_cli::contains;
 
 fn esc(s: &str) -> String {
     let mut out = String::new();
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            c if c < 0x20 => out.push_str(" "),
-            c => out.push(c as char),
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                // \u00XX, never a silent space substitution.
+                let hex = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(hex[((c as u32) >> 4) as usize] as char);
+                out.push(hex[((c as u32) & 15) as usize] as char);
+            }
+            c => out.push(c),
         }
-        i += 1;
     }
     out
 }
@@ -53,17 +58,25 @@ pub fn string_field(json: &str, field: &str) -> Option<String> {
                 k += 1;
             }
             if k < h.len() && h[k] == b'"' {
-                let mut out = String::new();
+                let mut bytes: Vec<u8> = Vec::new();
                 k += 1;
                 while k < h.len() && h[k] != b'"' {
                     if h[k] == b'\\' && k + 1 < h.len() {
                         k += 1;
+                        match h[k] {
+                            b'n' => bytes.push(b'\n'),
+                            b'r' => bytes.push(b'\r'),
+                            b't' => bytes.push(b'\t'),
+                            b'u' => return None, // shallow parser: fail closed
+                            c => bytes.push(c),
+                        }
+                    } else {
+                        bytes.push(h[k]);
                     }
-                    out.push(h[k] as char);
                     k += 1;
                 }
                 if k < h.len() {
-                    return Some(out);
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
                 }
                 return None;
             }
@@ -87,11 +100,17 @@ pub fn tools_list_json() -> String {
         out.push_str(esc(t.name).as_str());
         out.push_str("\",\"description\":\"");
         out.push_str(esc(t.description).as_str());
-        out.push_str("\",\"annotations\":{\"readOnlyHint\":");
+        // MCP requires inputSchema per tool; per-tool argument schemas
+        // arrive with hb_app handlers (blocked, track ledger), so the
+        // honest v1 schema is an open object, not an omitted field.
+        out.push_str("\",\"inputSchema\":{\"type\":\"object\"}");
+        out.push_str(",\"annotations\":{\"readOnlyHint\":");
         out.push_str(if t.read_only { "true" } else { "false" });
         out.push_str(",\"destructiveHint\":");
         out.push_str(if t.destructive { "true" } else { "false" });
-        out.push_str(",\"openWorldHint\":false}}");
+        out.push_str(",\"openWorldHint\":");
+        out.push_str(if t.open_world { "true" } else { "false" });
+        out.push_str("}}");
         i += 1;
     }
     out.push_str("]}");
@@ -118,18 +137,87 @@ fn error(id: &str, message: &str) -> String {
     out
 }
 
+/// Raw JSON token of the top-level-ish "id" field: a number, a quoted
+/// string, or null. JSON-RPC requires echoing the request id; always
+/// answering null breaks strict clients. Shallow like string_field.
+fn id_token(line: &str) -> String {
+    let h = line.as_bytes();
+    let needle = b"\"id\"";
+    let mut i = 0;
+    while i + needle.len() <= h.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if h[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            let mut k = i + needle.len();
+            while k < h.len() && (h[k] == b' ' || h[k] == b':' || h[k] == b'\t') {
+                k += 1;
+            }
+            if k < h.len() && h[k] == b'"' {
+                let mut out = String::new();
+                out.push('"');
+                k += 1;
+                while k < h.len() && h[k] != b'"' {
+                    if h[k] == b'\\' && k + 1 < h.len() {
+                        out.push('\\');
+                        k += 1;
+                    }
+                    out.push(h[k] as char);
+                    k += 1;
+                }
+                if k < h.len() {
+                    out.push('"');
+                    return out;
+                }
+                return String::from_utf8_lossy(b"null").into_owned();
+            }
+            let start = k;
+            while k < h.len()
+                && ((h[k] >= b'0' && h[k] <= b'9') || h[k] == b'-' || h[k] == b'.'
+                    || h[k] == b'e' || h[k] == b'E' || h[k] == b'+')
+            {
+                k += 1;
+            }
+            if k > start {
+                return String::from_utf8_lossy(&h[start..k]).into_owned();
+            }
+            return String::from_utf8_lossy(b"null").into_owned();
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(b"null").into_owned()
+}
+
 /// Handle one JSON-RPC line; returns the response line, or "" for
 /// notifications. Grant is fixed by pairing at server start.
 pub fn handle_line(line: &str, grant: Grant) -> String {
+    if line.len() > MAX_INPUT_BYTES {
+        return error("null", "input over size cap");
+    }
     let method = match string_field(line, "method") {
         Some(m) => m,
         None => return error("null", "missing method"),
     };
-    // id is echoed as a raw token when numeric, else null.
-    let id = "null";
-    match method.as_str() {
+    let id_owned = id_token(line);
+    let id = id_owned.as_str();
+    let response = handle_method(line, grant, method.as_str(), id);
+    if response.len() > MAX_OUTPUT_BYTES {
+        return error(id, "output over size cap");
+    }
+    response
+}
+
+fn handle_method(line: &str, grant: Grant, method: &str, id: &str) -> String {
+    match method {
         "initialize" => result(id,
             "{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"humanbuild\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{\"listChanged\":false}}}"),
+        "ping" => result(id, "{}"),
         "notifications/initialized" => String::new(),
         "tools/list" => result(id, tools_list_json().as_str()),
         "tools/call" => {
@@ -140,16 +228,14 @@ pub fn handle_line(line: &str, grant: Grant) -> String {
             match authorize(name.as_str(), grant, line.len()) {
                 Err(e) => error(id, e.message.as_str()),
                 Ok(t) => {
-                    if t.name == "human_spec" || t.name == "human_list_controls" {
-                        result(id, tools_list_json().as_str())
-                    } else {
-                        // Honest skeleton: App-dependent handlers land
-                        // with hb_app (lines 1-3). No fake success.
-                        let mut msg = String::new();
-                        msg.push_str("not implemented yet (waiting on hb_app): ");
-                        msg.push_str(t.name);
-                        error(id, msg.as_str())
-                    }
+                    // Honest skeleton: App-dependent handlers land
+                    // with hb_app (lines 1-3). No fake success; in
+                    // particular human_spec/human_list_controls do not
+                    // return the tools list dressed as their result.
+                    let mut msg = String::new();
+                    msg.push_str("not implemented yet (waiting on hb_app): ");
+                    msg.push_str(t.name);
+                    error(id, msg.as_str())
                 }
             }
         }
@@ -165,8 +251,16 @@ pub fn handle_line(line: &str, grant: Grant) -> String {
 
 pub fn selftest() -> Result<(), String> {
     let listed = handle_line("{\"method\":\"tools/list\",\"id\":1}", Grant::ReadOnly);
-    if !contains(listed.as_str(), "human_build") {
-        return Err(esc("selftest: tools/list missing human_build"));
+    if !contains(listed.as_str(), "human_build")
+        || !contains(listed.as_str(), "\"id\":1")
+        || !contains(listed.as_str(), "inputSchema")
+        || !contains(listed.as_str(), "openWorldHint")
+    {
+        return Err(esc("selftest: tools/list missing human_build/id/schema"));
+    }
+    let pinged = handle_line("{\"method\":\"ping\",\"id\":\"abc\"}", Grant::ReadOnly);
+    if !contains(pinged.as_str(), "\"id\":\"abc\"") {
+        return Err(esc("selftest: ping id not echoed"));
     }
     let denied = handle_line(
         "{\"method\":\"tools/call\",\"params\":{\"name\":\"human_build\"}}",

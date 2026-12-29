@@ -11,7 +11,7 @@
 - 已转写 = 条目已落码到 `crates/hb_app/src/*.rt`。
 - blocked = 条目依赖未定接口/未验语法，登记原因，未假装实现。
 - 舍 = 显式登记的舍弃项，不进分母（COPYPLAN 线 2 舍单 + 铁律）。
-- 真差异 / 回退：P2 扫描未开始，均为 0，不预填。
+- 真差异 / 重分类 / 回退：P2 已扫，9 / 5 / 0（文末 P2 节）。
 
 | 口径 | 数 |
 |---|---|
@@ -20,8 +20,8 @@
 | 已转写 | 42 |
 | blocked | 4 |
 | 舍（登记，不进分母） | 18 |
-| 真差异 / 回退 | 0 / 0（P2 未开始） |
-| 产出 | 8 文件 / 3,824 行 Rattle，单文件最大 961 行（≤2000 ✓） |
+| 真差异修掉 / 重分类 / 回退 | 9 / 5 / 0（P2 已扫，见文末；未编译未跑，回退 P3 验） |
+| 产出 | 9 文件 / 4,160 行 Rattle，单文件最大 945 行（≤1000 ✓，runner.rt P2 拆出） |
 | 负向探针/自测 | selftest.rt 24 组探针（已写未跑，P3 执行） |
 
 许可：Bevy MIT/Apache-2.0，语义重实现，文件头保留归属声明；
@@ -131,15 +131,69 @@ blocked（4）：
 
 ## 产出文件
 
-- crates/hb_app/src/lib.rt（47）— crate 表面与归属声明
+- crates/hb_app/src/lib.rt（48）— crate 表面与归属声明
 - crates/hb_app/src/error.rt（382）— AppError/Registry/冲突检查
-- crates/hb_app/src/clock.rt（645）— Clock/Virtual/Fixed/FixedStepBatch/Timer/Stopwatch/Gate（唯一权威时钟）
-- crates/hb_app/src/state.rt（271）— AppState/转换表/StateMachine
-- crates/hb_app/src/schedule.rt（614）— 十一层/十四集/systems!/顺序/歧义
-- crates/hb_app/src/plugin.rt（491）— 描述符/生命周期/五组/GroupBuilder
-- crates/hb_app/src/app.rt（972）— HumanApp/四 Runner/串行执行器/Doctor
-- crates/hb_app/src/selftest.rt（534）— 24 组探针（含负向、batch 平铺/丢弃不重编号）
+- crates/hb_app/src/clock.rt（654）— Clock/Virtual/Fixed/FixedStepBatch/Timer/Stopwatch/Gate（唯一权威时钟）
+- crates/hb_app/src/state.rt（328）— AppState/转换表/StateMachine
+- crates/hb_app/src/schedule.rt（629）— 十一层/十四集/systems!/顺序/歧义
+- crates/hb_app/src/plugin.rt（496）— 描述符/生命周期/五组/GroupBuilder
+- crates/hb_app/src/app.rt（945）— HumanApp/四 Runner/串行执行器/Doctor
+- crates/hb_app/src/runner.rt（122）— AppPhase/RunnerKind/AppExit/Batch/Diagnostics（P2 拆出）
+- crates/hb_app/src/selftest.rt（556）— 24 组探针（含负向、batch 平铺/丢弃不重编号）
 - docs/tracks/line2-app.md — 本台账
 
-下一步（非本批）：P2 差分扫描（API 表面/默认值/错误行为逐项对
-源）；P3 低并发编译 + 跑 selftest；线1 接口落地后解 blocked 1。
+下一步（非本批）：P3 低并发编译（--unproved）+ 跑 selftest；线1 接口落地后解 blocked 1。
+
+## P2 扫描不同（2026-12-29，对 bevy_app/bevy_state/bevy_time 源核）
+
+计数（本线独立，不跨线求和）：真差异修掉 **9** / 重分类 **5** /
+新增 blocked **0**（原 blocked 4 不变）/ 回退 **0**（未编译未跑，
+P3 验）。分母不变：取 46 / 已转写 42 / blocked 4 / 舍 18。
+产出更新：9 文件 / 4,160 行，最大 app.rt 945 行（≤1000 ✓；
+AppPhase/RunnerKind/AppExit/Batch*/Diagnostics 拆 runner.rt，
+app.rt 重导出，API 不变）。自测仍 24 组，组内探针已更新/新增。
+
+真差异（已修，附源依据）：
+1. VirtualClock 钳制序：bevy virt.rs 先按 relative_speed 缩放、
+   再钳 scaled 到 max_delta；P1 先钳后缩放，2x 速可超 max。
+   已改，自测期望 500ms→250ms。
+2. Timer Repeating finished：bevy 只在 elapse 那 tick 为真
+   （paused tick 也清）；P1 首次 elapse 后永真。已改。
+3. PluginGroup add/add_before/add_after/add_group：bevy 是
+   upsert（替换+重新启用+移到新位置）；P1 误作重复报错。已改
+   upsert（含 add_before/after 自身位置保持、add_group 带入
+   enabled 状态）。
+4. PluginGroup enabled(缺席)：bevy 返回 false；P1 报错。
+   已改返回 bool（API 变更，仓内无其他调用方）。
+5. finish/cleanup 迭代范围：bevy 快照长度，finish 中新增插件
+   不补跑 finish/cleanup；P1 重读长度且注释声称补跑（代码与
+   注释还不一致：ready 从未对新插件查）。已改快照。
+6. 初始状态：bevy 首帧 OnEnter(initial)（PreStartup 前）且
+   state_changed 首帧为真；P1 两者皆无。已加 take_initial_enter
+   （host 在 Startup 前交付）+ changed 初值 true。
+7. state_changed 被抹掉：P1 apply_pending 清 flag 且 host 在
+   Last 后 apply 再 clear，系统永远观察不到。已改 apply 不清、
+   host 在末次 apply 前 clear，flag 贯穿下一整个 update。
+8. OnTransition 钩子实际不可达：P1 称同名注册两次可表示，
+   但 Registry 拒重名。已实现 HookKind::OnTransition +
+   add_transition_hook（exit→transition→enter 序）与
+   request_allow_same（bevy NextState::set 同态跑 transition；
+   request = set_if_different）。
+9. 系统 before/after 自身被静默忽略；已作 OrderingCycle 报错。
+
+重分类（登记，不假修）：
+1. relative_speed=0 禁止（bevy 允许，effective_speed=0）：
+   有意大声失败，暂停走 pause()。
+2. Schedule 序 Update→FixedUpdate vs bevy Fixed 循环在 Update
+   前：PLAN 5.1 定序，有意偏离。
+3. 歧义检测无条件报错 vs bevy 默认 LogLevel::Ignore：
+   确定性铁律有意收紧。
+4. finish 中新增插件只跑 build（依赖/ready 未查）：与 bevy
+   一致后的 seam，登记；其系统注册仍进 prepare 的顺序解析。
+5. 状态转换边界：bevy PreUpdate 后，hb PreUpdate 前 + Last
+   后（PLAN 流水线边界），有意偏离，登记。
+
+核过无差异（抽样）：max_delta 默认 250ms、Fixed 默认 15625us、
+wrap 默认 1 小时、AppExit from_code(0)=Success、set 保 enabled
+与序、enable/disable 缺席报错、OnExit 先于 OnEnter、Timer
+余数携带/times_finished、Stopwatch pause/reset 保 paused。

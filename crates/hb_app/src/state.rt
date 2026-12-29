@@ -150,9 +150,16 @@ pub struct StateTransition {
 pub struct StateMachine {
     current: AppState,
     pending: Option<AppState>,
-    /// True only during the update in which a transition was applied
-    /// (bevy_state state_changed condition).
+    /// Pending request allows same-state transition schedules
+    /// (Bevy NextState::set vs set_if_different).
+    pending_allow_same: bool,
+    /// True during the first update after a transition was applied
+    /// (bevy_state state_changed). Starts true: the state was just
+    /// added, so state_changed holds on the first update (Bevy
+    /// condition.rs example; P2 scan fix).
     changed_this_update: bool,
+    /// Initial OnEnter not yet delivered to the host.
+    initial_enter_pending: bool,
     sequence: u64,
     replaced_requests: u64,
 }
@@ -162,9 +169,23 @@ impl StateMachine {
         StateMachine {
             current: initial,
             pending: None,
-            changed_this_update: false,
+            pending_allow_same: false,
+            changed_this_update: true,
+            initial_enter_pending: true,
             sequence: 0,
             replaced_requests: 0,
+        }
+    }
+
+    /// Take the initial-state enter notification, once. Bevy runs
+    /// OnEnter(initial) in the first StateTransition, before
+    /// PreStartup; the host calls this before Startup on update 1.
+    pub fn take_initial_enter(&mut self) -> Option<AppState> {
+        if self.initial_enter_pending {
+            self.initial_enter_pending = false;
+            Some(self.current)
+        } else {
+            None
         }
     }
 
@@ -192,7 +213,24 @@ impl StateMachine {
     /// Queue a transition (NextState::set). Validity is checked now,
     /// against the current state, so an illegal request fails at the
     /// call site with context instead of at an anonymous boundary.
+    /// Queue a transition; same-state applies as a no-op
+    /// (Bevy NextState::set_if_different).
     pub fn request(&mut self, to: AppState) -> Result<(), AppError> {
+        self.request_inner(to, false)
+    }
+
+    /// Queue a transition that runs OnTransition hooks even when
+    /// from == to (Bevy NextState::set; OnEnter/OnExit still skip
+    /// identity transitions).
+    pub fn request_allow_same(&mut self, to: AppState) -> Result<(), AppError> {
+        self.request_inner(to, true)
+    }
+
+    fn request_inner(
+        &mut self,
+        to: AppState,
+        allow_same: bool,
+    ) -> Result<(), AppError> {
         if !self.current.can_transition_to(to) {
             return Err(AppError::InvalidStateTransition {
                 from: String::from(self.current.name()),
@@ -203,20 +241,34 @@ impl StateMachine {
             self.replaced_requests = self.replaced_requests.saturating_add(1);
         }
         self.pending = Some(to);
+        self.pending_allow_same = allow_same;
         Ok(())
     }
 
     /// Apply the queued transition, if any. Returns the transition
-    /// record so the host can run OnExit(old) then OnEnter(new) hooks
-    /// in Bevy's order. Same-state requests apply as no-ops and return
-    /// None (no hooks, no changed flag), matching Bevy.
+    /// record so the host can run OnExit, OnTransition, OnEnter hooks
+    /// in Bevy's order. Same-state: None unless allow-same was
+    /// requested, in which case from == to and only OnTransition
+    /// hooks run. Does NOT clear changed_this_update (P2 scan: P1
+    /// cleared it here, and the host's end-of-update apply then
+    /// erased the flag before any system could observe it); the host
+    /// clears it once per update via clear_changed.
     pub fn apply_pending(&mut self) -> Option<StateTransition> {
-        self.changed_this_update = false;
         match self.pending {
             None => None,
             Some(to) => {
                 self.pending = None;
+                let allow_same = self.pending_allow_same;
+                self.pending_allow_same = false;
                 if to == self.current {
+                    if allow_same {
+                        self.sequence = self.sequence.saturating_add(1);
+                        return Some(StateTransition {
+                            from: to,
+                            to,
+                            sequence: self.sequence,
+                        });
+                    }
                     return None;
                 }
                 let from = self.current;
@@ -243,6 +295,7 @@ impl StateMachine {
             return false;
         }
         self.pending = None;
+        self.pending_allow_same = false;
         if self.current != AppState::Error {
             self.current = AppState::Error;
             self.sequence = self.sequence.saturating_add(1);
@@ -252,13 +305,16 @@ impl StateMachine {
     }
 }
 
-/// Which side of a transition a hook runs on (OnEnter / OnExit).
-/// OnTransition (both endpoints named) is represented by registering
-/// the same hook name once per side; see app.rt hook registration.
+/// Which side of a transition a hook runs on. OnTransition names
+/// both endpoints and runs after OnExit, before OnEnter (Bevy
+/// StateTransitionSystems order). P2 scan: P1 claimed OnTransition
+/// was representable by registering one name per side, but the
+/// registry rejects duplicate names, so it was actually impossible.
 #[derive(Clone, Copy, PartialEq)]
 pub enum HookKind {
     OnEnter,
     OnExit,
+    OnTransition,
 }
 
 impl HookKind {
@@ -266,6 +322,7 @@ impl HookKind {
         match self {
             HookKind::OnEnter => "OnEnter",
             HookKind::OnExit => "OnExit",
+            HookKind::OnTransition => "OnTransition",
         }
     }
 }

@@ -116,7 +116,7 @@ schedule/、system/ 非 Commands 部分按 §1 排除在分母外并显式登记
 | 40 | Message cursor | 已转写 |
 | 41 | Message writer（World/Commands） | 已转写 |
 | 42 | Parallel message writer | 舍 |
-| 43 | Observer Add/Insert/Remove/Despawn | 已转写 |
+| 43 | Observer Add/Insert/Discard/Remove/Despawn（P2 补 Discard） | 已转写 |
 | 44 | Message observer | 已转写 |
 | 45 | Observer 内置反应 + 分发日志 | 已转写 |
 | 46 | Observer 回调式系统 | **blocked**（语法未证，§5） |
@@ -132,12 +132,13 @@ schedule/、system/ 非 Commands 部分按 §1 排除在分母外并显式登记
 | 56 | Query single/first/count | 已转写 |
 
 **计数**：源条目 56 / 已转写 33 / 后置 17 / 舍 5 / blocked 1。
-真差异、回退：P2 未开始，均为 0 且不冒充已扫描。自测 52 项已写
-未跑；编译未做（任务约束），语法不确定项见 §5，P3 编译时逐项销账。
+P2 扫描已做（见 §6）：真差异修掉 8 / 重分类 4 / 新增 blocked 0 /
+回退 0（未编译、自测未跑，回退只能 P3 验，不冒充已验）。
+自测 62 项已写未跑；编译未做（任务约束），语法不确定项见 §5。
 
 ## 4. 产出文件清单
 
-`crates/hb_ecs/src/` 共 14 文件、3,559 行（单文件 ≤ 907 行，
+`crates/hb_ecs/src/` 共 14 文件、3,828 行（P2 后，单文件 ≤ 997 行，
 语义命名，无序号命名，全 Rattle 无 Python）：
 
 | 文件 | 行数 |
@@ -195,3 +196,49 @@ Copy/PartialEq/Debug)、`Vec::push/pop/remove/insert`、`.get()` 检查
 `matches!`、turbofish、`std::mem::replace`、`map_err`、闭包与
 `while let`。索引与算术已按证明义务写（不用裸 `v[i]`、不用裸 `+`
 做计数累加），但未经编译器验证，不声称可编译。
+
+## 6. P2 扫描不同（2026-12-29，对 bevy_ecs 源逐项核）
+
+计数（本线独立，不跨线求和）：真差异修掉 **8** / 重分类 **4** /
+新增 blocked **0**（原 blocked 1 不变）/ 回退 **0**（未编译未跑，
+P3 验）。分母不变：56 / 已转写 33 / 后置 17 / 舍 5 / blocked 1
+（Discard 并入 #43，不新增条目）。产出更新：14 文件 / 3,828 行，
+单文件最大 world.rt 997 行（≤1000 ✓；ComponentSlot/RemovedRecord
+移 component.rt 并由 world 重导出，API 不变）。自测 52→62 项。
+
+真差异（已修，附源依据）：
+1. 生命周期缺 Discard 事件且序错：bevy lifecycle.rs 五事件，
+   despawn 序 Despawn（全组件）→Discard→Remove，Remove/Discard 在
+   移除前、replace 时 Discard 先于 Insert。P1 无 Discard、Remove
+   在移除后、Despawn 为实体级一次。已按源改（observer.rt/world.rt）。
+2. clear_trackers：bevy 旋转 removed 双缓冲 + tick 前进并记
+   last_change_tick；P1 全清且不动 tick。已改双缓冲+last_change_tick。
+3. check_change_ticks：bevy 有 CHECK_TICK_THRESHOLD 门槛（未到
+   返回 None 不扫）且钳 resource/spawn ticks；P1 无门槛只扫组件
+   槽。已改（返回 bool 表示是否扫）。
+4. builtin 组件（Dirty/Parent/Children）可被 insert/remove 直改
+   presence，与 dirty_reasons/parent_of 侧表脱 sync。已拒绝直改
+   （ReservedComponentId），内部走 _inner，外部用 mark_dirty/
+   set_parent。
+5. Commands Remove 未 present 也报 removed_components。已只报真移除。
+6. reserved 实体无释放路径（队列清除即槽泄漏）。已加
+   release_reserved（allocator+World），generation bump。
+7. Message seq 1 起；bevy MessageId 0 起。已改 0 起（cursor 同步）。
+8. 类型化列按 index 存值无 generation，despawn 后 stale 值可被
+   复用 index 的新实体读到。已加 generation 平行列，mismatch 读空/
+   take 丢弃。
+
+重分类（登记，不假修）：
+1. #27 Removed：bevy 无 Removed query filter，只有
+   RemovedComponents 流（removed_since）；query.rt 的 Removed 是
+   便利形式且只匹配活实体，despawn 移除只在流里看。
+2. despawn 孤儿化 vs bevy relationship 级联：§2.3 有意偏离，复核保留。
+3. generation 首代 1 vs bevy FIRST=0：有意（0 永不指活实体），保留。
+4. DespawnRecursive 的 ApplyReport.removed_components 为空
+   （只有 despawned_entities 清单，逐实体组件清单现结构装不下）：
+   列层须按 despawned_entities 逐个 clear_entity，登记为 seam。
+
+核过无差异（抽样）：Tick is_newer_than/check_tick 公式与常量、
+World 初始 tick=1、Entity to_bits 方向、insert replace 保留
+added tick、message 双缓冲过期、SparseSet swap-fill、StorageType
+默认 Table。

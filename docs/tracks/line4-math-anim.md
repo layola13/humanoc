@@ -1,7 +1,8 @@
 # 线4 台账：数学 / Transform / Curve / Animation
 
-阶段：P0 取/舍 + P1 转写（同批交付）。未编译、未运行参考代码（按任务令），
-「抄完」≠「一致」≠「能跑」：P2 差分扫描、P3 编译自测均未做。
+阶段：P0 取/舍 + P1 转写 + P2 扫描不同（2026-12-29，见 §4）。
+未编译、未运行参考代码（按任务令），
+「抄完」≠「一致」≠「能跑」：P3 编译自测未做。
 
 许可：bevy_math / bevy_transform / bevy_curve / bevy_animation 为
 MIT OR Apache-2.0；本线转写语义并保留此归属声明。bob 为 submodule 只读对表。
@@ -58,28 +59,34 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 
 | 文件 | 行数 |
 |---|---|
-| crates/hb_math/src/lib.rt（含 selftest） | 138 |
+| crates/hb_math/src/lib.rt（含 selftest） | 184 |
 | crates/hb_math/src/vec3.rt | 99 |
 | crates/hb_math/src/quat.rt | 173 |
-| crates/hb_math/src/transform.rt | 404 |
-| crates/hb_anim/src/lib.rt（含 selftest） | 227 |
-| crates/hb_anim/src/curve.rt | 204 |
-| crates/hb_anim/src/easing.rt | 254 |
-| crates/hb_anim/src/layers.rt | 243 |
-| crates/hb_anim/src/human_curves.rt | 183 |
+| crates/hb_math/src/scalar.rt | 278 |
+| crates/hb_math/src/transform.rt | 419 |
+| crates/hb_anim/src/lib.rt（含 selftest） | 313 |
+| crates/hb_anim/src/curve.rt | 221 |
+| crates/hb_anim/src/easing.rt | 275 |
+| crates/hb_anim/src/layers.rt | 274 |
+| crates/hb_anim/src/human_curves.rt | 207 |
 | crates/hb_anim/src/fixed.rt | 135 |
-| 合计 | 2,060 |
+| 合计 | 2,578 |
+
+scalar.rt 为 canonical 合并件（四插件本地 scalar 副本合并，eye 为超集：
+Real f64/MaybeNan、trig/exp、sat/clamp/lerp/smooth/bell/hypot2、LCG、
+Invalid、V3），非 bevy 转写，P2 一并扫描（见 §4）。
 
 台账（分母 24 条映射条目）：取 15 条（#1,2,7,8,9,11,12,13,14,15,17,20,
 21,23,24，其中 #11/#21 为语义并入）、部分取 1 条（#18 Repeat 取/Player 舍）、
-舍 8 条（#3,4,5,6,10,16,19,22）。blocked 0，
-真差异未扫（P2 未做，不报 0 冒充一致），回退 0（无编译无基线）。
-单文件最大 404 行 ≤2000。全 Rattle、无 Python、无反射（通道/层以名字符串
+舍 8 条（#3,4,5,6,10,16,19,22）。blocked 见 §3/§4，
+真差异/回退见 §4 P2 计数。单文件最大 419 行 ≤1000（AGENTS.md 现行上限）。
+全 Rattle、无 Python、无反射（通道/层以名字符串
 + 注册表解析，无类型内省、无动态分发）。
 
-自测（已写未跑，P3 执行）：hb_math::selftest 13 检查、hb_anim::selftest
-13 检查，含负向探针：零缩放、非单位轴、层级环、父越界、重复键时、
-未知 blend、坏 schema、零 dt/负步时（StepContext）、mask 泄漏。
+自测（已写未跑，P3 执行）：hb_math::selftest 16 检查（13 + P2 新增 3）、
+hb_anim::selftest 17 检查（13 + P2 新增 4），含负向探针：零缩放、
+非单位轴、非均匀缩放逆、层级环、父越界、重复键时、未知 blend、坏 schema、
+零 dt/负步时（StepContext）、mask 泄漏、未烘焙轨道发射、repeat 层发射。
 
 关键语义钉死：
 - Transform 复合右至左（parent * child），forward=-Z，弧度（bob 度在
@@ -110,5 +117,80 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
    FixedStepBatch → StepContext，无第二累加器；插件胶水层把
    app.fixed_batch+fixed_step_ordinal 组装成 StepContext，归线6-8
    接线时做，本线不持有时钟状态。）
-6. easing 名表只覆盖常用子集（ease_from_name 16 名），枚举全集 37 变体
-   已实现；补名表为 P2 小项。
+6. ~~easing 名表只覆盖常用子集~~ P2 已补全：非参数形 37 名全覆盖，
+   参数形 Steps(n,JumpAt)/Elastic(omega) 无名-only 拼写（见 §4）。
+
+## 4. P2 扫描不同（2026-12-29，对照 bevy_math/transform/curve/animation）
+
+口径：真差异修 / 重分类 / blocked / 回退分开报，不跨线求和。未编译
+（任务令），自测只增不删，P3 执行。hb_anim 时钟已删改 StepContext
+（任务 C 裁决）复核无误：fixed.rt 无累加器、无第二时间基。
+
+### 回退先修（1 项）
+
+- hb_math 自测原以非均匀缩放 (2,0.5,1.5)+旋转验逆变换往返，该
+  期望数学上不成立（见真差异 1）；自测改均匀缩放 + 非均匀负向探针。
+
+### 真差异修（10 项）
+
+1. **非均匀缩放逆变换静默算错**：`try_inverse` 的 TRS 公式对
+   R*S（S 非均匀）不成立（逆需剪切，bevy 用 Affine3A），
+   `reparented_to` 同病。现大声 `NonUniformScale` 拒绝；Affine 形
+   仍为 §3.1 残余。`mul_transform` 公式与 bevy 一致（已核对），不改。
+2. **easing 公式多处非 bevy**：SmoothStepIn/Out 原为二次 in/out，
+   现为 bevy smoothstep 半形；Exponential 原 Penner 形+端点特判，
+   现 bevy 重缩放式；BackInOut c2 原 c1*1.525，现 bevy c1+1.525；
+   ElasticIn/Out/InOut 去端点特判（bevy 原式端点非精确 0/1）。
+3. **easing 变体缺失**：补 SmootherStepIn/Out、StepsNone/StepsBoth
+   （JumpAt 四形齐）、Elastic(omega)。Steps 改 bevy JumpAt::eval
+   公式（n=0 不再回退线性）。ease_from_name 补全 37 个非参数名。
+   Ease 现 42 形（bevy EaseFunction 39 变体，Steps 一变体四 JumpAt
+   在本线展开为四形）。
+4. **层 repeat 按轨道映射**：短轨道在长层内自行循环。现按层
+   （clip）时长统一映射一次（bevy clip duration = max 曲线终点），
+   短轨道保持终值。
+5. **blend_weighted 误标 bevy**：bevy f32 Blendable 不归一化，为
+   顺序 interpolate/add。新增 `blend_sequential` 为 bevy 形；
+   blend_weighted 更正为 PLAN 工具口径。
+6. **human-curves 发射静默有损**：stepped/cubic 轨道原按线性对
+   发射，repeat/phase/mask 原被丢弃。现分别大声 UnbakedTrack /
+   UnrepresentableLayer。bake_track 原从 0 烘焙发明保持段，现保留
+   首键时间。
+7. **Transition 过冲权重**：Back/Elastic easing 原可给出负/>1 权重
+   （Layer::validate 会拒）。现钳制 [0,1]。
+8. **NaN 静默钳制**：`ease(NaN)` 原经 f32::max 变 0、`map_time`
+   Once 原变 duration；现 NaN 传播。
+9. **scalar Real min/max NaN**：self 为 NaN 时原返回 NaN，现 f64
+   语义忽略 NaN 操作数。scalar 其余（sat/smooth/bell/LCG/V3 零范数
+   +Z 约定）复核与注释一致，补自测钉死。
+10. **Euler XYZ 钉死**：qx*qy*qz 顺序经自测 pin（+X→+Y），与 glam
+    intrinsic XYZ 一致，注释无误。
+
+### 重分类（4 项）
+
+- `Repeat` 为动画播放器形（t=duration 回 0、PingPong 周期），非
+  bevy_curve RepeatCurve（整倍数取终值）/PingPongCurve（单次镜像）；
+  curve.rt 注释已更正。
+- `Transition` 为标量 crossfade 工具，非 bevy AnimationTransitions
+  （线性衰减+贪心重归一）；layers.rt 注释已更正。#20 映射条目
+  降为「概念借用」，不计转写一致。
+- bevy_animation 新增源文件 animation_curves.rs/util.rs、
+  bevy_math affine3.rs/isometry.rs、bevy_transform bitset_storage.rs
+  未在 P1 分母内：animation_curves 的 Stepped/Linear/Cubic 语义已在
+  curve.rt（#21 并入），util 的 step 归 bool 混合（舍），affine3/
+  isometry 随 §3.1 剪切残余，bitset 为 §1#9 已舍优化。分母仍 24 条，
+  此为盘点更正非新增取舍。
+- `blend_weighted`、Max 层模式、mask 前缀为 PLAN 形，非 bevy
+  Blendable/AnimationMask 转写（注释已标注）。
+
+### blocked / 残余（新增登记，§3 原有不变）
+
+- Affine3A 剪切形（§3.1）：非均匀缩放逆/reparent 现大声拒绝，
+  升级 Affine 前不可用，不假修。
+- RepeatAnimation::Count(n) 未转写（Repeat 只有 Once/Loop/PingPong）；
+  播放状态机归线 2 时一并定。
+- bevy_curve adaptors 组合子（chain/zip/reverse/map 等）、derivatives、
+  EvenCore 仍舍（#13/#16），无消费方。
+- Quat::nlerp 退化回退 self、Vec3::try_normalize 大值溢出为 None、
+  spring/damp NaN 传播：纯函数口径登记，调用方校验（StepContext
+  已校验步值）。

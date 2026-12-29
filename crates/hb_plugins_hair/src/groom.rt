@@ -233,15 +233,21 @@ pub enum GroomError {
     CurlOutOfRange,
     LockGuideOutOfRange,
     StrandBudgetExceeded,
+    SettingsOutOfRange,
+    DuplicateName,
 }
 
 /// Lock/group name rule (curves.js validLockGroupName): 1..64 chars,
-/// no leading/trailing space, no control characters.
+/// trim() === name (no leading/trailing whitespace of any kind), no
+/// control characters. Length counts chars here; the source counts
+/// UTF-16 units, so astral names are marginally stricter there.
 pub fn valid_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.chars().count() > 64 {
         return false;
     }
-    if name.starts_with(' ') || name.ends_with(' ') {
+    if name.chars().next().map(|c| c.is_whitespace()).unwrap_or(true)
+        || name.chars().last().map(|c| c.is_whitespace()).unwrap_or(true)
+    {
         return false;
     }
     for ch in name.chars() {
@@ -308,6 +314,35 @@ pub fn validate_guide(guide: &Guide) -> Result<(), GroomError> {
     Ok(())
 }
 
+/// Groom settings ranges (curves.js validateGroom): density is a
+/// whole 1..20000, length 35..160, part -100..100, volume -30..100,
+/// hold 0..98, width 30..210, damping 1..100, coverage/friction
+/// 0..150, the rest 0..100 except wind -100..100.
+pub fn validate_settings(s: &GroomSettings) -> Result<(), GroomError> {
+    let ok = s.density >= 1 && s.density <= 20_000
+        && in_range(s.coverage, 0.0, 150.0)
+        && in_range(s.width, 30.0, 210.0)
+        && in_range(s.length, 35.0, 160.0)
+        && in_range(s.volume, -30.0, 100.0)
+        && in_range(s.part_mm, -100.0, 100.0)
+        && in_range(s.curl, 0.0, 100.0)
+        && in_range(s.clump, 0.0, 100.0)
+        && in_range(s.frizz, 0.0, 100.0)
+        && in_range(s.gloss, 0.0, 100.0)
+        && in_range(s.roots, 0.0, 100.0)
+        && in_range(s.tips, 0.0, 100.0)
+        && in_range(s.stiffness, 0.0, 100.0)
+        && in_range(s.damping, 1.0, 100.0)
+        && in_range(s.friction, 0.0, 150.0)
+        && in_range(s.wind, -100.0, 100.0)
+        && in_range(s.hold, 0.0, 98.0);
+    if ok {
+        Ok(())
+    } else {
+        Err(GroomError::SettingsOutOfRange)
+    }
+}
+
 pub fn validate_groom(groom: &Groom) -> Result<(), GroomError> {
     if groom.family == Family::Reference && groom.locks.is_empty() {
         return Err(GroomError::ReferenceNeedsLocks);
@@ -315,15 +350,41 @@ pub fn validate_groom(groom: &Groom) -> Result<(), GroomError> {
     if groom.locks.len() > MAX_LOCKS || groom.guides.len() > GUIDE_BUDGET {
         return Err(GroomError::TooManyLocks);
     }
+    validate_settings(&groom.settings)?;
     for guide in groom.guides.iter() {
         validate_guide(guide)?;
     }
-    for lock in groom.locks.iter() {
+    for (i, lock) in groom.locks.iter().enumerate() {
         if lock.guide >= groom.guides.len() {
             return Err(GroomError::LockGuideOutOfRange);
         }
         if !valid_name(&lock.name) {
             return Err(GroomError::BadName);
+        }
+        // Lock names are unique case-insensitively (curves.js
+        // lockGroups check); a duplicate would make curl groups and
+        // omit lists ambiguous.
+        for other in groom.locks.iter().skip(i + 1) {
+            if other.name.to_lowercase() == lock.name.to_lowercase() {
+                return Err(GroomError::DuplicateName);
+            }
+        }
+        if lock.points_mm.len() < 2 || lock.points_mm.len() > MAX_PATH_POINTS {
+            return Err(GroomError::BadPointCount);
+        }
+        for p in lock.points_mm.iter() {
+            if !in_range(p.x, -850.0, 850.0)
+                || !in_range(p.y, -850.0, 850.0)
+                || !in_range(p.z, -850.0, 850.0)
+            {
+                return Err(GroomError::PointOutOfRange);
+            }
+        }
+        if !in_range(lock.width_mm, 1.0, 100.0) {
+            return Err(GroomError::WidthOutOfRange);
+        }
+        if !in_range(lock.depth_mm, 1.0, 60.0) {
+            return Err(GroomError::DepthOutOfRange);
         }
         if let Some(curl) = lock.curl {
             validate_curl(&curl)?;
@@ -396,14 +457,24 @@ pub fn hash01(seed: u32, index: usize, salt: u64) -> Real {
 /// Generate `per_lock` strands for every lock, offsets inside the
 /// elliptical cross-section, centrelines resampled to GUIDE_SAMPLES.
 /// Budget-checked against the moving budget; exceeding it is an error,
-/// never a silent truncation.
+/// never a silent truncation. Portrait callers pass
+/// PORTRAIT_STRAND_BUDGET to generate_strands_budget instead; the
+/// source spanBudget scale curve is deferred (track ledger).
 pub fn generate_strands(
     groom: &Groom,
     per_lock: usize,
 ) -> Result<Vec<Strand>, GroomError> {
+    generate_strands_budget(groom, per_lock, MOVING_STRAND_BUDGET)
+}
+
+pub fn generate_strands_budget(
+    groom: &Groom,
+    per_lock: usize,
+    budget: usize,
+) -> Result<Vec<Strand>, GroomError> {
     validate_groom(groom)?;
     let total = groom.locks.len().saturating_mul(per_lock);
-    if total > MOVING_STRAND_BUDGET {
+    if total > budget {
         return Err(GroomError::StrandBudgetExceeded);
     }
     let mut strands: Vec<Strand> = Vec::new();
@@ -421,9 +492,11 @@ pub fn generate_strands(
             let mut points: Vec<V3> = Vec::new();
             for (k, p) in centre.iter().enumerate() {
                 // Offset fades toward the tip (clumping), frizz grows.
+                // Frizz amplitude follows curves.js children():
+                // 0.00012 m * frizz% * (t + 0.24), here in mm.
                 let t = rl(k as f64) / rl((GUIDE_SAMPLES - 1) as f64);
                 let spread = rl(1.0) - rl(0.55) * t;
-                let frizz = groom.settings.frizz / rl(100.0) * t;
+                let frizz = rl(0.12) * groom.settings.frizz * (t + rl(0.24));
                 let fx = (hash01(groom.seed, index, 10 + k as u64) - rl(0.5)) * frizz;
                 let fy = (hash01(groom.seed, index, 40 + k as u64) - rl(0.5)) * frizz;
                 points.push(v3(

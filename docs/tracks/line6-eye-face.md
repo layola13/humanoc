@@ -81,7 +81,7 @@
 | src/eye_motion.rt | 331 | FixedUpdate 眼动+辐辏+眼睑跟随 |
 | src/face_params.rt | 573 | 面部/唇/齿参数组织+唇场求值 |
 | src/selftest.rt | 145 | 自测与负向探针 |
-| 合计 | 1,851 | 单文件均 ≤2000，全 Rattle，无 Python，禁反射 |
+| 合计 | 1,851 | 单文件均 ≤1000（AGENTS.md），全 Rattle，无 Python，禁反射 |
 
 参数清单计数（清单宏单一数据源，key 全局无重复）：
 
@@ -106,3 +106,51 @@ convergence；无穷远为 0，坏输入（距离≤0、ipd≤0、NaN）大声�
   一致性未验（P2 差分项）；通道系数已逐项转写。
 - 面部/唇齿求解器（缓列表）依赖线 4/5 基模接口，未落码不计数。
 - 与 bob 重叠：材质/贴图烘焙不重抄，只出标量场（线 8 挂载）。
+
+## P2 扫描不同（本轮，未编译、未 commit）
+
+对照 humanoit 已取源文件逐项复核（学算法、不拿资产/固定索引）：
+眼四层限值/重置/12 预设/材质常数、程序化 16+2 颜色+光学键 3、
+眼动全常数与 lid 跟随、唇剖面 13 场与限幅分组、比例 37 /
+表情 29 / 眼周 16 增益、颊 4、颌 6、齿槽位布局、牙菌斑风险场、
+巩膜八度/壳尺寸、atlas/fibre/palette 尺寸——复核一致。
+注册键 268 唯一无重复。真差异已修（本线口径）：
+
+1. iris stroma 前三通道系数原为自创近似，改源公式：
+   light=.97+pigment+.24·ridge、amber=sat(.42−.88·band+
+   .26·n(q,31,3r)+.14·bundles)、relief=.44+.28·ridge。
+2. StromaNoise 原 256 格表且角度索引不包裹（turn 0/1 接缝
+   不连续）；改源 65,536 格 LCG 表（hb_math Rng 常数与源
+   random 一致）+ 索引 mod count 包裹。自测钉周期性。
+   原「逐值一致性未验」残余由此关闭（同种子同流）。
+3. globe_uv 原公式自创（cap 内外都错）；改源公式：cap 内
+   平面比、cap 外切线匹配曲线、轴上点 (1,0.5)。
+4. sclera_tint 新增：源 tint=shade+.06·sat(通道)，原只有
+   shade 半成品。pupil_light_response 范围注释修正
+   （因子 (−2,1]，原写 −1..1）。
+5. eye_motion：authored_convergence 非有限原 NaN 污染帧，
+   现大声失败；pointer 校验移到时钟推进前，失败步不改状态。
+6. face anatomy 组名：archCant 实属 Skeleton、brow/hair
+   21 行实属 Brows（原全写 Lips），已改。anatomy 106 id 集
+   与源行集一致。
+7. 眉肌计数口径：6 组但 11 通道（5 组双侧+procerus 不
+   配对），新增 BROW_MUSCLE_CHANNEL_COUNT=11 并注明不得
+   按侧复制 procerus。注册参数总数仍 268（组口径）。
+8. tooth_weights 新增 explicit variant 保留路径
+   `tooth_weights_with_variant`（源 legacy 显式选择钉单
+   archetype 槽，原被静默 cross-fade）。
+9. lip_section 负 x（带符号坐标误传）原静默算错侧，现
+   门控返回 None。
+
+重分类 / blocked（不假修）：
+- scalar.rt 已不在本 crate（合并入 hb_math::scalar，其他线
+  动作）；P1 产出表该行过期，本 crate 现 6 文件、合计
+  1,765 行（lib 50 / eye_params 279 / iris 318 / eye_motion
+  339 / face_params 616 / selftest 163），均 ≤1000。
+- support controls 其余 34 个（Skeleton 21+Tissue 13）未
+  注册，维持「缓」登记；archCant 单个已在 anatomy 内
+  （组 Skeleton），不代表 support 已覆盖。
+- VERGENCE_CHANNEL_PER_RAD=1.0 估值不变，待线 4 标定。
+- 缓/舍清单不变（眼几何烘焙、面部求解器、齿列几何、唇
+  拟合、资产/固定索引/Three.js shader）。
+- 自测 check 调用现 43 处（P3 跑，未编译）。

@@ -256,12 +256,16 @@ impl PluginGroupId {
 }
 
 /// Bevy PluginGroupBuilder, by plugin id instead of TypeId.
-/// Semantics kept: add appends (duplicate unique id is an error here,
-/// where Bevy panics at finish), set replaces an existing entry in
-/// place, add_before/add_after insert relative to a named target and
-/// fail loudly if the target is absent, enable/disable toggle without
-/// removing (disabled plugins are skipped at finish but stay listed
-/// for Doctor), finish hands enabled descriptors to the app in order.
+/// Semantics kept (P2 scan corrected P1, which wrongly made re-adding
+/// a duplicate error): add/add_before/add_after/add_group are
+/// upserts — re-adding an id already in the group replaces its
+/// descriptor, re-enables it, and moves it to the new position
+/// (Bevy upsert_plugin_state; this is how a default plugin is
+/// overridden). set replaces in place preserving enabled state and
+/// order. add_before/add_after/enable/disable fail loudly if the
+/// target is absent; enabled() of an absent id is false (Bevy).
+/// Disabled plugins are skipped at finish but stay listed for
+/// Doctor; finish hands enabled descriptors to the app in order.
 pub struct PluginGroupBuilder {
     group_name: String,
     entries: Vec<GroupEntry>,
@@ -303,29 +307,30 @@ impl PluginGroupBuilder {
         self.index_of(plugin_id).is_some()
     }
 
-    pub fn enabled(&self, plugin_id: &str) -> Result<bool, AppError> {
+    /// True only if present and enabled; absent is false (Bevy).
+    pub fn enabled(&self, plugin_id: &str) -> bool {
         match self.index_of(plugin_id) {
-            Some(i) => Ok(self.entries[i].enabled),
-            None => Err(AppError::GroupTargetMissing {
-                group: self.group_name.clone(),
-                target: String::from(plugin_id),
-            }),
+            Some(i) => self.entries[i].enabled,
+            None => false,
         }
     }
 
-    /// Append. Duplicate id: error if either entry is unique
-    /// (Bevy add_plugins panic), allowed only if both opt out.
-    pub fn add(&mut self, descriptor: PluginDescriptor) -> Result<(), AppError> {
-        if let Some(i) = self.index_of(descriptor.id.as_str()) {
-            if self.entries[i].descriptor.is_unique || descriptor.is_unique {
-                return Err(AppError::DuplicateRegistration {
-                    namespace: crate::error::Namespace::Plugin,
-                    name: descriptor.id.clone(),
-                    first_owner: self.group_name.clone(),
-                    second_owner: self.group_name.clone(),
-                });
+    /// Remove any existing entry with this id (upsert helper);
+    /// returns its old index so insert positions can adjust.
+    fn take_existing(&mut self, plugin_id: &str) -> Option<usize> {
+        match self.index_of(plugin_id) {
+            Some(i) => {
+                self.entries.remove(i);
+                Some(i)
             }
+            None => None,
         }
+    }
+
+    /// Append, or move+replace+re-enable if the id is already in
+    /// the group (Bevy add upsert).
+    pub fn add(&mut self, descriptor: PluginDescriptor) -> Result<(), AppError> {
+        self.take_existing(descriptor.id.as_str());
         self.entries.push(GroupEntry { descriptor, enabled: true });
         Ok(())
     }
@@ -351,23 +356,31 @@ impl PluginGroupBuilder {
         target_id: &str,
         descriptor: PluginDescriptor,
     ) -> Result<(), AppError> {
+        if self.index_of(target_id).is_none() {
+            return Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(target_id),
+            });
+        }
+        // Upsert: drop the old entry first, then re-find the target
+        // (its index may have shifted). Adding an id before itself
+        // lands it back at its old position, re-enabled (Bevy).
+        let old_index = self.take_existing(descriptor.id.as_str());
         match self.index_of(target_id) {
             Some(i) => {
-                if self.contains(descriptor.id.as_str()) && descriptor.is_unique {
-                    return Err(AppError::DuplicateRegistration {
-                        namespace: crate::error::Namespace::Plugin,
-                        name: descriptor.id.clone(),
-                        first_owner: self.group_name.clone(),
-                        second_owner: self.group_name.clone(),
-                    });
-                }
                 self.entries.insert(i, GroupEntry { descriptor, enabled: true });
                 Ok(())
             }
-            None => Err(AppError::GroupTargetMissing {
-                group: self.group_name.clone(),
-                target: String::from(target_id),
-            }),
+            None => match old_index {
+                Some(i) => {
+                    self.entries.insert(i, GroupEntry { descriptor, enabled: true });
+                    Ok(())
+                }
+                None => Err(AppError::GroupTargetMissing {
+                    group: self.group_name.clone(),
+                    target: String::from(target_id),
+                }),
+            },
         }
     }
 
@@ -376,48 +389,40 @@ impl PluginGroupBuilder {
         target_id: &str,
         descriptor: PluginDescriptor,
     ) -> Result<(), AppError> {
+        if self.index_of(target_id).is_none() {
+            return Err(AppError::GroupTargetMissing {
+                group: self.group_name.clone(),
+                target: String::from(target_id),
+            });
+        }
+        let old_index = self.take_existing(descriptor.id.as_str());
         match self.index_of(target_id) {
             Some(i) => {
-                if self.contains(descriptor.id.as_str()) && descriptor.is_unique {
-                    return Err(AppError::DuplicateRegistration {
-                        namespace: crate::error::Namespace::Plugin,
-                        name: descriptor.id.clone(),
-                        first_owner: self.group_name.clone(),
-                        second_owner: self.group_name.clone(),
-                    });
-                }
                 self.entries.insert(i + 1, GroupEntry { descriptor, enabled: true });
                 Ok(())
             }
-            None => Err(AppError::GroupTargetMissing {
-                group: self.group_name.clone(),
-                target: String::from(target_id),
-            }),
+            None => match old_index {
+                Some(i) => {
+                    self.entries.insert(i, GroupEntry { descriptor, enabled: true });
+                    Ok(())
+                }
+                None => Err(AppError::GroupTargetMissing {
+                    group: self.group_name.clone(),
+                    target: String::from(target_id),
+                }),
+            },
         }
     }
 
-    /// Merge another group at the end (Bevy add_group). Conflicting
-    /// unique ids fail loudly naming the group; nothing is merged
-    /// partially: validation happens before any entry moves.
+    /// Merge another group at the end (Bevy add_group): each entry
+    /// upserts — an id already present is replaced (descriptor and
+    /// enabled state from the incoming group) and moved to the end
+    /// in incoming order. P1 wrongly rejected conflicting ids.
     pub fn add_group(&mut self, other: PluginGroupBuilder) -> Result<(), AppError> {
-        let mut i = 0;
-        while i < other.entries.len() {
-            let entry = &other.entries[i];
-            if entry.enabled && entry.descriptor.is_unique
-                && self.contains(entry.descriptor.id.as_str())
-            {
-                return Err(AppError::DuplicateRegistration {
-                    namespace: crate::error::Namespace::Plugin,
-                    name: entry.descriptor.id.clone(),
-                    first_owner: self.group_name.clone(),
-                    second_owner: other.group_name.clone(),
-                });
-            }
-            i = i + 1;
-        }
         let mut rest = other.entries;
         while rest.len() > 0 {
             let entry = rest.remove(0);
+            self.take_existing(entry.descriptor.id.as_str());
             self.entries.push(entry);
         }
         Ok(())

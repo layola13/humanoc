@@ -22,16 +22,16 @@
 
 分母 = spec.txt 中具名原语，逐项登记于
 `crates/hb_plugins_bob/src/primitives.rt` 的 `bob_primitives!` 清单宏
-（单一数据源展开表+查找+计数，禁反射）。**共 110 项，无重名**（脚本核验）：
+（单一数据源展开表+查找+计数，禁反射）。**共 149 项，无重名**（P2 复核补漏后，见 §8）：
 
 | 类别 | 计数 | 含义 |
 |---|---|---|
 | Used（Mount 词表） | 14 | 现发射 9：`load bind mat skeleton pose cycle clips camera render`；预留 5（具名挂载功能）：`smooth decimate group fur light` |
-| Known | 74 | 合法 bob、Mount 不发射（手写/预览脚本可用；含全部 shape/2D/curve 与 CSG op） |
-| Never | 22 | 发射即破不变量：`del`（藏部件躲 Verify）、`assert/print/volume/bbox/section/clearance/grounded/connected`（Verify 职责不下放生成脚本）、`rand`（确定性）、`units`（米制钉死）、`terrain/snow/rain/fog/wind/scatter/gear/thread/text3d/array/radial`（非人体域） |
+| Known | 106 | 合法 bob、Mount 不发射（手写/预览脚本可用；含全部 shape/2D/curve 与 CSG op） |
+| Never | 29 | 发射即破不变量：`del`（藏部件躲 Verify）、`assert/print/volume/bbox/section/clearance/grounded/connected`（Verify 职责不下放生成脚本）、`rand`（确定性）、`units`（米制钉死）、`terrain/snow/rain/fog/wind/scatter/gear/thread/text3d/array/radial`（非人体域） |
 
-分类计数：shape 15 / op 39 / sketch 16 / curve 4 / anim 4 / look 2 /
-scene 11 / rig 8 / check 8 / scalar 3（合计 110，以 primitives.rt 为准）。
+分类计数：shape 15 / op 43 / sketch 16 / curve 5 / anim 4 / look 2 /
+scene 11 / rig 8 / check 15 / scalar 30（合计 149，以 primitives.rt 为准）。
 Doctor 用 `check_capabilities` 在 bob 指针更新后核对 Used 原语仍在
 `bob spec all` 中出现，缺失大声失败（防静默漂移）。
 
@@ -62,7 +62,7 @@ Doctor 用 `check_capabilities` 在 bob 指针更新后核对 Used 原语仍在
 |---|---|---|
 | `crates/hb_plugins_bob/src/lib.rt` | 104 | BobCorePlugin 描述符（id `hb.bob-core`、api `hb-app/1`，与线2 hb_app 组清单对齐）、Editor/Headless 组 id 常量、自测入口 |
 | `crates/hb_plugins_bob/src/snapshot.rt` | 325 | BuildSnapshot/Part/Material/Rig/Clip/Camera/Render + fail-closed 校验（重名/保留名/越界/空构建大声失败） |
-| `crates/hb_plugins_bob/src/primitives.rt` | 161 | §2 原语台账清单宏（110 项） |
+| `crates/hb_plugins_bob/src/primitives.rt` | 161 | §2 原语台账清单宏（149 项） |
 | `crates/hb_plugins_bob/src/pipe_writer.rt` | 310 | **唯一 .pipe 写者**：确定性输出（无时间戳、定点数格式）、字符串注入拒绝、不可见部件注释明示不用 del |
 | `crates/hb_plugins_bob/src/bob_cli.rt` | 228 | bob argv 构造（spec/version/eval/inspect）、spec topic 解析、能力漂移检查 |
 | `crates/hb_plugins_bob/src/pipeline.rt` | 299 | Extract→Bake→Mount→Verify→Export 状态机（乱序大声失败）、Verify fail-closed（WT/pieces/volume/bbox/警告）、Export staging+原子改名计划、BobRunner 接缝 |
@@ -104,10 +104,78 @@ undo 溢出计数、只读 grant 调 human_build 拒绝、超限输入拒绝、
 
 ## 7. 计数台账（线8独立口径，不跨线求和）
 
-- P0 分母：bob 原语 110（Used 14 / Known 74 / Never 22）；humanoit 工具 55
+- P0 分母：bob 原语 149（Used 14 / Known 106 / Never 29）；humanoit 工具 55
   （组织学、本线注册 0、领域工具归线6/7）；studio 文件 56（分工学、转写 0）。
-- P1 已转写：原语台账 110/110 落码；Mount 发射词表 9 + 预留 5；
+- P1 已转写：原语台账 149/149 落码；Mount 发射词表 9 + 预留 5；
   本线工具 catalog 15；流水线 5 阶段全落；Editor 三件套骨架全落。
 - 真差异：未扫（P2）；blocked：§6 共 6 项；回退：0（首版）。
 - 「抄完」= 上表落码；「一致」待 P2 差分扫描；「能跑」待 P3 编译+自测+bob smoke。
   三者不互相冒充。
+
+## 8. P2 扫描不同（2026-12-29，未编译、未 commit、bob 零改动）
+
+对照 bob/src/spec.txt + examples、refs/humanoit automation/mcp 只读
+复核。真差异已修、重分类/blocked 登记如下；线8 独立计数。
+
+### 真差异（已修，负向探针同步补）
+1. 原语台账分母漏 39 项具名原语：check 类 size_x/size_y/size_z/
+   section_loops/section_area/swing_clear/slide_clear（7，Never）、
+   别名 import/sadd/scut/sintersect/bspline（5，Known）、base 数学
+   函数 sqrt…degrees（27，Known；pi 为常数不计）。110→149
+   （Used 14 / Known 106 / Never 29）。check_capabilities 原有裸
+   子串兜底（"mat" 命中 "materials" 掩盖漂移），改只认调用形
+   name(；14 个 Used 均已核在 spec.txt 以调用形出现。
+2. pipe 发射三处与 spec 不符：once-only clip 原被排除在 clips()
+   声明外（spec 要求全部 clip 各声明一次，once=[...] 只标循环）
+   ——改全声明；多骨 bind 原发射 bind(p,"a","b")，spec 形为
+   bind(p,["a","b"])——改列表形；render frames=1 时原丢弃
+   frames/fps——改恒发射。fmt_num 原把 NaN 静默写成 0、inf 溢出
+   饱和——改返回 Result，非有限/超大声失败。
+3. snapshot 校验缺口：topology_version/params_hash 原样进 .pipe
+   注释行可注入脚本行——加 token 字符集校验；全不可见部件可通过
+   校验产出空脚本——拒绝；joint_overrides/bind_bones 标识符与
+   重复、camera 坐标有限、rig size/clip seconds 有限、render
+   bob 上限（size ≤8192×4096、spp ≤65536、frames 1..10000、
+   fps 1..1000）均补。
+4. pipeline fail-open：Verify 对重复/未知 check 行原 last-wins/
+   忽略——改报错；Bake 对未知/不可见部件的 artifact 原接受——
+   改报错；Export staging 空、final 重名/空名补拒绝。
+5. automation：ToolSpec 缺 openWorldHint 字段（台账称 hint 三件套，
+   MCP 侧原硬编码 false）——补 open_world 字段全表 false（本地
+   工具）并由 MCP 真值发射；validate_project_name 原不查
+   .humanoc 后缀（PROJECT_EXT 摆设）——补后缀+非空 stem。
+6. editor：check_unique 原只查重复 id——补描述符 sanity（空 id/
+   未知 widget/范围倒置/默认越界）；validate_value 对 toggle/
+   choice 原接受分数——改整数校验。
+7. hb_cli args：空字符串参数原 as_bytes()[0] panic——改 starts_with；
+   spec topic 原对任何命令静默接受、重复 flag last-wins、
+   --project 不查后缀——均改大声失败。
+8. MCP：JSON-RPC id 原恒回 null——改原样回显数字/字符串 id；
+   tools/list 缺 MCP 必需 inputSchema——补开放 object schema
+   （逐工具 schema 随 hb_app，见 blocked）；esc 原逐字节 push
+   损坏 UTF-8、控制字符静默换空格——改 chars + \u00XX；
+   string_field 转义解码纠偏（\u 浅解析 fail-closed）；
+   输入 64KiB 上限原只查 tools/call——改全方法，输出 24MiB
+   上限原从未执行——补执行；补 ping；human_spec/
+   human_list_controls 原拿 tools/list 冒充结果——改诚实
+   not-implemented。doctor 原只列 topics 不核齐——补六 topic
+   齐全校验。
+
+### 重分类
+- humanoit 工具数台账称 55；automation+mcp 全文 humanoit_* 词面
+  61 个（含非工具引用），catalog 实际注册数未逐项复核——55 维持
+  P0 口径标注未复核，不冒充 P2 已清。
+- pose(rig) 零参形态仍为 spec 推断（§6.5），P2 未能以 spec/examples
+  证实或证伪（示例均为 pose(rig, NAME=...) 或 cycle），维持 blocked
+  待 P3 bob smoke 实测。
+- render() 发射位置在脚本尾部；动画示例 render(frames=...) 多在
+  头部。spec 未明示位置约束，维持现状待 P3 smoke，不臆测移动。
+
+### Blocked（§6 延续 + 新增）
+- §6 六项维持：hb_app 组装、Extract 数据源、bob --json 解析器、
+  std::process::Command 见证、pose(rig) 形态、Inspector 种子表。
+- MCP 逐工具 inputSchema/outputSchema 与真 JSON 解析器随 hb_app
+  注册表；当前浅解析对嵌套同名字段取首个命中，grant 门仍在。
+- doctor 版本漂移仍为子串包含判断（tested 1.3.3），bob version
+  输出格式未实测，精确解析待 P3。
+- 未编译（任务禁令）：新增探针为代码内断言，P3 验证。

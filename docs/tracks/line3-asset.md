@@ -1,8 +1,8 @@
 # 线 3 台账：Asset / Scene / 序列化（hb_asset）
 
-> 阶段：P0 取/舍 + P1 转写（COPYPLAN 线 3）。未编译、未运行参考代码、
-> 未运行 git（按本线任务约束）。「抄完 / 一致 / 能跑」三口径分开：
-> 本文件只报抄完口径；一致性是 P2 扫描，能跑是 P3 编译+自测+smoke。
+> 阶段：P0 取/舍 + P1 转写 + P2 扫描不同（2026-12-29，见 §6）。
+> 未编译（任务令）、未运行参考代码。「抄完 / 一致 / 能跑」三口径分开：
+> §1–§5 报抄完口径，§6 报 P2 一致性扫描，能跑是 P3 编译+自测+smoke。
 >
 > **证明债（用户铁律补充）**：Rattle 编译禁止验证，oracle 一律
 > `--unproved`，不查证明。本线代码按 confined 写（只有 cli 层做 IO），
@@ -27,18 +27,20 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 
 | 文件 | 行数 | 内容 |
 |---|---:|---|
-| lib.rt | 66 | 模块与再导出、归属声明 |
+| lib.rt | 71 | 模块与再导出、归属声明 |
 | util.rt | 236 | confined 辅助：整数/十六进制文本、FNV-1a、注册表 id 校验 |
-| error.rt | 128 | AssetError（14 类大声失败） |
-| handle.rt | 444 | `Handle<T>`（Strong/Uuid）、`AssetId<T>`、UntypedHandle、AssetPath（label、拒 `..`/绝对路径）、Asset trait（packed decode/encode） |
-| metadata.rt | 371 | 资产元数据：来源/许可/版本/校验和/拓扑版本/依赖/大小/外置，必填校验 |
-| loader.rt | 540 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、13 资产类型、13 packed loader |
-| assets_store.rt | 385 | `Assets<T>`（generation 槽位）、AssetEvent<T> 五型 |
-| server.rt | 1,420 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes+pump 确定性加载、LoadState/依赖/递归状态（环大声失败）、poll_unused、Doctor 行 |
-| params.rt | 665 | `params!` 参数注册表描述符（替代反射）：校验/默认值/ParamSet/迁移/spec_text；内置 PLAN 明名 9 参数 |
-| scene.rt | 1,222 | Scene 存档=参数+结构：human-scene/1 确定性文本 codec、尾校验和、组件/字段描述符校验、拒烘焙网格 |
-| selftest.rt | 568 | 负向探针与自测，`run_all()` 61 项检查 |
-| **合计** | **6,045** | 单文件 ≤2,000 ✓，语义文件名 ✓ |
+| error.rt | 128 | AssetError（15 类大声失败） |
+| handle.rt | 458 | `Handle<T>`（Strong/Uuid）、`AssetId<T>`、UntypedHandle、AssetPath（label、拒 `..`/绝对路径）、Asset trait（packed decode/encode） |
+| metadata.rt | 402 | 资产元数据：来源/许可/版本/校验和/拓扑版本/依赖/大小/外置，必填校验 |
+| loader.rt | 614 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、13 资产类型、13 packed loader |
+| assets_store.rt | 414 | `Assets<T>`（generation 槽位）、AssetEvent<T> 五型 |
+| server.rt | 741 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes（拆分后） |
+| server_pump.rt | 901 | pump 确定性加载、依赖解析、LoadState/依赖/递归状态（环大声失败）、poll_unused、Doctor 行 |
+| params.rt | 702 | `params!` 参数注册表描述符（替代反射）：校验/默认值/ParamSet/迁移/spec_text；内置 PLAN 明名 9 参数 |
+| scene.rt | 569 | Scene 存档=参数+结构：human-scene/1 确定性文本 codec（发射+校验）、拒烘焙网格 |
+| scene_parse.rt | 773 | 严格解析器 + codec 辅助（escape/排序/lookup） |
+| selftest.rt | 685 | 负向探针与自测，`run_all()` 71 项检查（61 + P2 新增 10） |
+| **合计** | **6,694** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
 
 设计要点（与 PLAN 对齐）：
 
@@ -204,3 +206,83 @@ hot reload blocked；poll_unused；参数未知键/越界/错型、默认值、
     只在 Assets<T>。与 bevy 两处 id 空间不完全同构，P2 差分时复核。
 11. **证明债**：全模块 `--unproved` 先行，confined 纪律已守
     （本 crate 无 IO）；未证明不冒充已证明，Doctor 须明示。
+
+## 6. P2 扫描不同（2026-12-29，对照 bevy_asset/scene/world_serialization）
+
+口径：真差异修 / 重分类 / blocked / 回退分开报，不跨线求和。未编译
+（任务令），自测只增不删（61→71 项），P3 执行。
+
+### 回退先修（拆分引入，1 项）
+
+- server 拆 server_pump、scene 拆 scene_parse 后三处 import 缺失
+  （`Arc`/`asset_type_by_name`/`UntypedAssetEvent`、
+  `TopologyVersion`、`lookup_component`/`lookup_field`）：补齐并清
+  无用 import。拆分本身语义不变。
+
+### 真差异修（18 项）
+
+1. **pump 静默停滞**：目录/metadata 依赖创建的条目无 `loader_name`，
+   provide_bytes 后 pump 跳过、永停 Loading 且返回 Ok（原自测依赖链
+   实际走不通）。pump 现按扩展名+类型补派 loader，无 loader 大声
+   MissingLoader 并置 Failed。
+2. **provide_bytes 路由猜测**：同路径多类型时取最后一个条目。现歧义
+   大声 DuplicateId；labeled 路径供字节大声 Malformed；pump 前重复
+   供字节不再静默覆盖。
+3. **poll_unused 误报**：从未发出强句柄的目录/依赖条目与 uuid 条目
+   （uuid 句柄不持强引用）被报 Unused。现以 `handle_issued` 门控，
+   重新发句柄重新武装报告。
+4. **依赖丢失**：`erased_load` 丢弃 `LoadedAsset::dependencies`
+   （handle 形依赖），`add_with_uuid` 丢弃 `Asset::dependencies`。
+   现以 `dependency_ids` 穿过 erased 边界并入依赖图。
+5. **labeled 类型未校验**：loader 产出未注册类型的 labeled 子资产
+   现大声 UnknownId。
+6. **ensure_dependency 猜测/停滞**：同路径多类型原取第一个，现歧义
+   大声；labeled 依赖无容器原永停 Loading，现大声 MissingAsset。
+7. **loader 描述符无校验**：空名/空扩展名/带点扩展名/重复扩展名、
+   type_id 与 type_name 不一致，现注册时大声拒绝
+   （`validate_loader_descriptor`）。
+8. **Assets\<T\> uuid 身份**：`ids()` 原报槽位 index、Added 事件原报
+   index id、`get_strong_handle(uuid)` 原返回强句柄；现分别报 uuid、
+   uuid、None（bevy 形）。补 `remove_untracked`。
+9. **Handle 相等**：补 `Handle`/`UntypedHandle` 按 id 的 PartialEq。
+10. **参数迁移非原子**：Rename 校验失败原已删源值；现先校验后删。
+11. **I64 范围 f64 漏检**：2^53+1 经 f64 舍入可越过 max=2^53；现
+    i64 精确比较。
+12. **fmt_decimal 边角**：-0.0 渲染 "-0"、极小值、超 u64 饱和；现
+    分别归一/走 Display。
+13. **许可红线只靠 pack 工具**：`License::Other("GPL-3.0")` 原可过
+    validate；现 GPL/AGPL/LGPL 家族在 validate 大声拒绝。topology
+    前导零与结构体字面量绕过 parse 的畸形一并拒绝。
+14. **scene serialize 静默改 schema**：原恒写 `human-scene/1` 常量，
+    外来 schema 被悄悄"修复"；现写存档自身 schema，parse/validate
+    大声拒绝不匹配。
+15. **scene 规范形不全**：组件/字段顺序原不排序；现规范排序。
+16. **scene 实体寻址丢 generation**：component/field 行原只写 index，
+    同 index 异 generation 的合法存档 serialize 后不可 parse；现写
+    `index:generation`（human-scene/1 内格式修正，尚无外部存档）。
+17. **scene parse 不严**：重复实体/组件/字段、表头出现在 body 后、
+    field 落入两个同名组件，现全部大声拒绝。
+18. **LoadedWithDependencies 只在 pump 报**：`add`/`add_with_uuid`
+    完成依赖树时现立即报告。
+
+### 重分类（4 项，非缺陷，口径更正）
+
+- `Assets::get_mut` 原地即时发 Modified（队列内去重），bevy 为
+  AssetMut 在 DerefMut 后 Drop 时发；形态差异登记，不冒充同构。
+- `add_with_uuid` 重复 uuid 大声拒绝，bevy `insert` 为替换+Modified；
+  本线取大声（铁律），登记为有意偏差。
+- AssetPath 比 bevy 严：无 `source://`、label 限注册表 id、拒
+  `..`/绝对/空段。bevy 允许更宽 label；本线登记为有意收紧。
+- `DependencyLoadState`/`RecursiveDependencyLoadState` 为 LoadState
+  别名，bevy 为独立类型且 Failed 携 `Arc<AssetLoadError>`；本线
+  Failed(String) 为渲染后原因，结构化错误已在 pump 返回。
+
+### blocked / 残余（新增登记，§5 原有不变）
+
+- `Assets::reserve_handle`、typed `AssetLoadFailedEvent` 未转写
+  （server 侧 UntypedAssetEvent::LoadFailed 已有）。
+- `add<T>`/`load<T>` 对未注册 TYPE_ID 的 Asset 实现：load 无 loader
+  大声失败，add 仍建目录条目（Doctor 可见）；注册表门控待线 2 接线
+  时定。
+- P3 std 表面新增核对项：`drop(MutexGuard)`、`str::starts_with`
+  （String 上）、`f64::ceil/floor/to_string`。

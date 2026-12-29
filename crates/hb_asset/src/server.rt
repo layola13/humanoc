@@ -23,8 +23,9 @@ use crate::handle::{
     UntypedAssetId, UntypedHandle,
 };
 use crate::loader::{
-    asset_type_by_id, asset_type_by_name, validate_loader_table, ErasedLoadedAsset,
-    LabeledAsset, LoadContext, LoaderDescriptor, LOADERS,
+    asset_type_by_id, asset_type_by_name, validate_loader_descriptor,
+    validate_loader_table, ErasedLoadedAsset, LabeledAsset, LoadContext,
+    LoaderDescriptor, LOADERS,
 };
 use crate::metadata::{locked_topology, AssetMetadata, TopologyVersion};
 use crate::util;
@@ -124,6 +125,11 @@ pub(crate) struct CatalogEntry {
     pub(crate) labeled: Vec<LabeledAsset>,
     pub(crate) loader_name: Option<String>,
     pub(crate) strong: Option<Arc<StrongHandle>>,
+    /// True once a strong handle has actually been handed out.
+    /// Catalog/dependency/uuid entries that never issued one are
+    /// not "unused" (bevy Unused fires on last strong drop, and a
+    /// uuid handle holds no strong reference at all).
+    pub(crate) handle_issued: bool,
     pub(crate) unused_reported: bool,
     pub(crate) loaded_with_deps_reported: bool,
 }
@@ -177,12 +183,26 @@ impl AssetServer {
     /// Register one loader descriptor. Duplicate loader name, or a
     /// second loader for the same (asset type, extension), is loud.
     pub fn register_loader(&self, desc: LoaderDescriptor) -> Result<(), AssetError> {
-        if asset_type_by_id(desc.asset_type_id).is_none() {
-            let mut s = util::text("loader ");
-            s.push_str(desc.name);
-            s.push_str(" targets unknown asset type ");
-            s.push_str(desc.asset_type_name);
-            return Err(AssetError::UnknownId(s));
+        validate_loader_descriptor(&desc)?;
+        match asset_type_by_id(desc.asset_type_id) {
+            None => {
+                let mut s = util::text("loader ");
+                s.push_str(desc.name);
+                s.push_str(" targets unknown asset type ");
+                s.push_str(desc.asset_type_name);
+                return Err(AssetError::UnknownId(s));
+            }
+            Some(known) => {
+                if known.type_name != desc.asset_type_name {
+                    let mut s = util::text("loader ");
+                    s.push_str(desc.name);
+                    s.push_str(" names type ");
+                    s.push_str(desc.asset_type_name);
+                    s.push_str(" but its type id is ");
+                    s.push_str(known.type_name);
+                    return Err(AssetError::TypeMismatch(s));
+                }
+            }
         }
         let mut inner = self.inner.lock();
         for existing in inner.loaders.iter() {
@@ -287,16 +307,28 @@ impl AssetServer {
             labeled: Vec::new(),
             loader_name: None,
             strong: Some(strong),
+            handle_issued: false,
             unused_reported: false,
             loaded_with_deps_reported: false,
         });
         inner.entries.len() - 1
     }
 
-    pub(crate) fn handle_of(inner: &ServerInner, at: usize) -> Option<UntypedHandle> {
-        match inner.entries.get(at) {
+    pub(crate) fn handle_of(
+        inner: &mut ServerInner,
+        at: usize,
+    ) -> Option<UntypedHandle> {
+        match inner.entries.get_mut(at) {
             Some(e) => match &e.strong {
-                Some(s) => Some(UntypedHandle::Strong(s.clone())),
+                Some(s) => {
+                    let handle = UntypedHandle::Strong(s.clone());
+                    // A fresh issuance re-arms Unused reporting: a
+                    // previous drop was already reported, this new
+                    // handle's drop must be reported again.
+                    e.handle_issued = true;
+                    e.unused_reported = false;
+                    Some(handle)
+                }
                 None => None,
             },
             None => None,
@@ -433,7 +465,7 @@ impl AssetServer {
                 }
                 None => {}
             }
-            match AssetServer::handle_of(&inner, at) {
+            match AssetServer::handle_of(&mut inner, at) {
                 Some(h) => return Ok(h),
                 None => {
                     return Err(AssetError::MissingAsset(path.to_text()));
@@ -509,7 +541,7 @@ impl AssetServer {
             }
             None => {}
         }
-        match AssetServer::handle_of(&inner, at) {
+        match AssetServer::handle_of(&mut inner, at) {
             Some(h) => Ok(h),
             None => Err(AssetError::MissingAsset(path.to_text())),
         }
@@ -525,14 +557,29 @@ impl AssetServer {
         bytes: Vec<u8>,
     ) -> Result<(), AssetError> {
         let path = AssetPath::parse(raw_path)?;
+        if path.label().is_some() {
+            // Labeled sub-assets resolve from their container's
+            // loader output; they never receive file bytes directly.
+            let mut s = util::text("bytes supplied for labeled asset ");
+            s.push_str(path.to_text().as_str());
+            s.push_str("; supply the container instead");
+            return Err(AssetError::Malformed(s));
+        }
         let mut inner = self.inner.lock();
         let mut found: Option<usize> = None;
+        let mut ambiguous = false;
         let mut i = 0;
         while i < inner.entries.len() {
             match inner.entries.get(i) {
                 Some(e) => match &e.path {
                     Some(p) => {
                         if p.to_text().as_str() == path.to_text().as_str() {
+                            if found.is_some() {
+                                // Same path catalogued under two
+                                // types: bytes cannot be routed by
+                                // path alone, never guess the last.
+                                ambiguous = true;
+                            }
                             found = Some(i);
                         }
                     }
@@ -541,6 +588,12 @@ impl AssetServer {
                 None => {}
             }
             i = i + 1;
+        }
+        if ambiguous {
+            let mut s = util::text("bytes supplied for ambiguous path ");
+            s.push_str(path.to_text().as_str());
+            s.push_str(" (catalogued under several asset types)");
+            return Err(AssetError::DuplicateId(s));
         }
         let at = match found {
             Some(at) => at,
@@ -560,6 +613,13 @@ impl AssetServer {
                         return Err(AssetError::DuplicateId(s));
                     }
                     _ => {}
+                }
+                if e.supplied.is_some() {
+                    // A second supply before pump would silently
+                    // overwrite the first bytes; refuse instead.
+                    let mut s = util::text("bytes already supplied for: ");
+                    s.push_str(path.to_text().as_str());
+                    return Err(AssetError::DuplicateId(s));
                 }
                 match &e.metadata {
                     Some(meta) => {
@@ -615,7 +675,7 @@ impl AssetServer {
             None => {}
         }
         inner.events.push(UntypedAssetEvent::Added { id });
-        match AssetServer::handle_of(&inner, at) {
+        let handle = match AssetServer::handle_of(&mut inner, at) {
             Some(h) => match h.typed::<T>() {
                 Ok(typed) => typed,
                 Err(_) => Handle::strong(
@@ -624,7 +684,12 @@ impl AssetServer {
                 ),
             },
             None => Handle::strong(AssetId::index(AssetIndex::new(0, 0)), None),
-        }
+        };
+        drop(inner);
+        // An in-memory add can complete another asset's dependency
+        // tree (and its own); report without waiting for a pump.
+        self.report_loaded_with_dependencies();
+        handle
     }
 
     /// Add under a stable uuid. Duplicate uuid is loud.
@@ -641,6 +706,13 @@ impl AssetServer {
             return Err(AssetError::DuplicateId(s));
         }
         let payload = value.encode();
+        let deps: Vec<UntypedAssetId> = {
+            let mut out: Vec<UntypedAssetId> = Vec::new();
+            for h in value.dependencies().iter() {
+                out.push(h.id());
+            }
+            out
+        };
         inner.entries.push(CatalogEntry {
             id,
             type_name: util::text(T::TYPE_NAME),
@@ -649,14 +721,19 @@ impl AssetServer {
             metadata: None,
             supplied: None,
             payload: Some(payload),
-            dependencies: Vec::new(),
+            dependencies: deps,
             labeled: Vec::new(),
             loader_name: None,
             strong: Some(StrongHandle::new(id, None)),
+            // The returned handle is a uuid handle: it holds no
+            // strong reference, so this entry is never Unused.
+            handle_issued: false,
             unused_reported: false,
             loaded_with_deps_reported: false,
         });
         inner.events.push(UntypedAssetEvent::Added { id });
+        drop(inner);
+        self.report_loaded_with_dependencies();
         Ok(Handle::uuid(uuid))
     }
 
