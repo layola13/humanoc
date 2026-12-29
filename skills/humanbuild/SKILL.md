@@ -15,7 +15,10 @@ doctor-check/spec-argv/build-pipe/verify-check):
 bob resolves via --bob > $BOB > ~/workspace/slabob/build-daxiong/bob
 > PATH; hb_cli via --hb-cli > $HB_CLI > build/hb_cli. Build today is
 the declared-parts smoke shape: a .humanoc project (schema
-humanoc-project/1, line key=value, part=name:file:preset:r,g,b[:bone])
+humanoc-project/1, line key=value, one
+part=name:file:preset:r,g,b[:bones[:kind]] line per part; bones is
+bone[+bone...] or - for whole-pose bind, kind is body/eye/... and
+eye parts must bind a bone; the smoke project is body+eye_l+eye_r)
 names baked mesh files; the driver stages them, runs
 `bob eval --json --strict --scene`, and only exports human.glb +
 mount.pipe after Rattle Verify passes (watertight, all parts,

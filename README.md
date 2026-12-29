@@ -32,7 +32,11 @@ bob 定位：`--bob PATH` > `$BOB` > `~/workspace/slabob/build-daxiong/bob`
 > 仓根 `build/hb_cli`。
 
 build 现为工程文件声明部件的烟雾形态：`.humanoc` 工程
-（schema `humanoc-project/1`，行式 key=value）声明部件网格文件，
+（schema `humanoc-project/1`，行式 key=value）以多行
+`part=name:file:preset:r,g,b[:bones[:kind]]` 声明部件网格文件
+（bones 为 `bone[+bone...]` 或 `-` 整姿势绑定，kind 为部件类
+body/eye/...，eye 必须绑骨；烟雾工程为 body + eye_l + eye_r
+三部件），
 驱动生成 mount.pipe、在 staging 跑 `bob eval --json --strict
 --scene`、经 Rattle Verify（watertight/部件齐全/volume>0/警告
 清零）通过后才把 `human.glb` + `mount.pipe` 移到 `--out`。

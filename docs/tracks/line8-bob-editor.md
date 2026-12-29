@@ -283,3 +283,43 @@ flag 错位（args）。
 - 负向真跑：工程未知键、缺 body.obj、OBJ winding 反转
   （volume -0.1709 → verify 拒绝）、未知命令——均大声失败、
   无 finals 产出。
+
+## 10. 多部件 + 眼睛部件（2026-12-29，Extract 接线小步）
+
+工程格式从「多行 part 但 kind 恒 Body、单骨、烟雾 1 部件」推进
+到真多部件形态；旧 4/5 字段形不变（向后兼容）：
+
+- `part=name:file:preset:r,g,b[:bones[:kind]]`：bones 为
+  `bone[+bone...]`（多骨走既有 bind(p, ["a","b"]) 发射）或 `-`
+  整姿势绑定（供 kind 字段跟随）；kind 为 PartKind 名
+  （body 缺省 / eye / teeth / tongue / hair / brow / lash /
+  beard / wear / accessory / preview_only），名表单一数据源
+  `snapshot::PART_KINDS`（from_name/name 双向，工程文件与 .pipe
+  注释同源）。
+- snapshot 校验新增：eye 部件必须绑骨（bob spec @rig：
+  bind(p, "head")，整姿势眼会糊进皮肤权重），Extract 与工程
+  两路同门；pipe_writer 每部件前发 `# part <name> kind=<kind>`
+  注释，mount.pipe 自带部件清单可追溯。
+- 示例：`examples/eye_l.obj` / `eye_r.obj` 自造眼球（细分八面体
+  球，18 顶点 32 面，r=0.014m，中心 (±0.04,-0.12,1.62)，外向
+  winding；OCaml 生成器校验边配对 0 坏边、单位体积 2.942809>0）；
+  `smoke.humanoc` 升 3 部件 body + eye_l + eye_r（preset eye、
+  bind head）。两眼分两部件而非一部件两球：Verify pieces=1
+  规则不变，不为示例开 allow_multi_piece 后门。
+- 负向探针（进 selftest，待协调者编译真跑）：未知 kind、无骨
+  eye（`-:eye` 与 snapshot 直构）、空骨段 `head+`、重复骨
+  `head+head`、`-` 混骨、7 字段、kind 名表往返/未知。
+- bob 实测（等价手写 pipe + 真 bob 1.3.3，非 Rattle 编译）：
+  3 部件 ok、无 warnings、眼 faces=32 watertight、
+  volume=0.000008074>0（--json 精度足够小部件，不触发
+  Verify volume≤0 误杀）、GLB 55,628B 写出。
+
+### 计数（线8独立口径）
+- 工程部件形态：1 部件烟雾 → 3 部件（body/eye_l/eye_r）；
+  PartKind 可声明 1/11（恒 Body）→ 11/11；绑骨 0/1 骨 →
+  多骨列表。
+- blocked 残余不变：Extract 数据源仍为工程声明部件（非 ECS/
+  参数填充）、hb_app 组装、Inspector 种子表、MCP 逐工具
+  schema、humanoit 55 未复核。真差异本节无新扫描；回退 0
+  （待协调者编译/selftest/build smoke 复跑确认 verify ok
+  (3 parts) 后定版）。
