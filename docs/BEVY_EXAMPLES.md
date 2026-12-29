@@ -17,7 +17,7 @@ System 驱动，不交静帧冒充）。
 | 类 | 数量 | 状态 |
 |---|---|---|
 | cornell_box（本仓里程碑，非 bevy 例） | 1 | 🔨 bob 直跑已验，humanoc 管线接线中 |
-| 3d | 70 | 📋 首批：3d_scene/3d_shapes/lighting/pbr/spotlight/rect_light |
+| 3d | 70 | ✅ 70/70 全部打通（2026-12-30 剩余 13 例两批清完，逐例登记见各 examples/<例>/<例>.humanoc 头注释与 git log） |
 | animation | 13 | 📋 |
 | camera | 13 | 📋 |
 | gizmos | 9 | 📋 |
@@ -75,3 +75,16 @@ System 驱动，不交静帧冒充）。
 | 3d/rect_light | examples/rect_light/（.humanoc rig=none + gen.ml 生成 floor/sphere OBJ，红 2×1 + 蓝 1.5×4 area 光） | build/examples/rect_light/rect_light.gif，5079951 B | ✅ ok（2 parts, 2 lights） | 地面 metallic=1/roughness=0.6→brushed_steel preset；RectLight intensity 100000/800000 保 1:8 比标定为 area 60/480 W，range 无形态 blocked；方向键调粗糙度/G gizmo/FreeCamera/UI 文本为交互面不抄 |
 | 3d/lighting | examples/lighting/（.humanoc rig=none + OBJ：地面/双 indigo 墙/粉立方/绿球/logo 板/红绿蓝标记球） | build/examples/lighting/lighting.gif，4182951 B | ✅ ok（9 parts, 4 lights） | 绿 SpotLight→向下 area 近似，锥角 blocked；橙红 ambient 200 + 物理曝光 + UI/按键无形态 blocked；logo alpha-mask 纹理 blocked（素板）；emissive→matte；方向光动画/箭头移动为静态工程不抄 |
 | 3d/spotlight | examples/spotlight/（.humanoc rig=none + OBJ：100×100 地面/40 蓝立方/16×2 标记球，逐件 part） | build/examples/spotlight/spotlight.gif，2400201 B | ✅ ok（73 parts, 17 lights） | **spot 工程形未落**：16 SpotLight→16 向下 area 近似，inner/outer 锥角 + sway 动画 blocked，不冒充 spot；ambient 20→微弱 sun 近似；立方散布为同范围确定性 LCG，ChaCha8 精确序列未复现；emissive/Hdr/UI/WASD 不抄 |
+
+## 2026-12-30 批次登记（3d 剩余 13 例清完）
+
+批次一（493899b）：3d_viewport_to_world、camera_sub_view、
+light_probe_blending、mixed_lighting、pcss、
+rotate_environment_map、scrolling_fog。
+批次二（08c8df3）：meshlet、pccm、solari、solari_reflections、
+spherical_area_lights、volumetric_fog。
+每例 gen.ml（GLB）+ .humanoc，bob 真渲染 854×480 150 帧
+30fps verify ok；算法面（meshlet/solari/PCCM/PCSS/探针混合等）
+bob 无对应面的逐例头注释登记 blocked，语义近似不冒充。
+人体域例子同轮：human（Rattle 求解器 hb_cli solve-human）、
+human_rig（骨骼/姿势/clip）、eye、hair、clothing，均 verify ok。
