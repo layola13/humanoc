@@ -13,7 +13,7 @@
    (0,0.3,0); (2) a custom-shader colour-gradient quad
    (tonemapping_test_patterns.wesl); (3) a drag-and-drop HDR/EXR
    image viewer. UI text shows the current settings.
-   Bob/project form (rig=none + OBJ parts) has one fixed
+   Bob/project form (rig=none + GLB parts) has one fixed
    display transform and no HDR pipeline, custom shader, glTF
    textures, fog or input, so all 9 methods are shown side by
    side as columns of patches whose colours are the method's
@@ -27,29 +27,56 @@
    signature behaviour). Scene 1 is proxied by a helmet-like
    form + material spheres in front of the board; scene 2's
    gradient is the ramp itself; scene 3 blocked.
-   Run from repo root: ocaml examples/tonemapping/gen.ml *)
+   Parts are GLB (AGENTS.md default), written via tools/glb.ml;
+   run with cwd = this directory:
+   (cd examples/tonemapping && ocaml gen.ml) *)
+#use "../../tools/glb.ml";;
 
 let pi = acos (-1.)
 let dir = Filename.dirname Sys.argv.(0)
 
-let write_obj name verts faces =
-  let oc = open_out (dir ^ "/" ^ name) in
+(* Flat-shaded GLB from 1-based polygon faces: fan-triangulated
+   with duplicated vertices carrying the face normal, same
+   verts/winding as the old OBJ parts. Scene Z-up coordinates
+   (glb.ml converts to glTF Y-up). *)
+type vec = float * float * float
+
+let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
+
+let cross (a, b, c) (d, e, f) : vec =
+  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
+
+let write_mesh name verts faces =
+  let va = Array.of_list verts in
+  let out = ref [] and tris = ref [] and next = ref 0 in
   List.iter
-    (fun (x, y, z) -> Printf.fprintf oc "v %.6f %.6f %.6f\n" x y z)
-    verts;
-  List.iter
-    (fun f ->
-      output_string oc "f";
-      List.iter (Printf.fprintf oc " %d") f;
-      output_char oc '\n')
+    (fun face ->
+      match face with
+      | a :: rest ->
+          let rec fan = function
+            | b :: c :: tl ->
+                let pa = va.(a - 1) and pb = va.(b - 1) in
+                let pc = va.(c - 1) in
+                let nx, ny, nz = cross (sub pb pa) (sub pc pa) in
+                let l = sqrt ((nx *. nx) +. (ny *. ny) +. (nz *. nz)) in
+                let l = if l < 1e-12 then 1. else l in
+                let n = (nx /. l, ny /. l, nz /. l) in
+                List.iter (fun p -> out := (p, n) :: !out) [ pa; pb; pc ];
+                tris := (!next, !next + 1, !next + 2) :: !tris;
+                next := !next + 3;
+                fan (c :: tl)
+            | _ -> ()
+          in
+          fan rest
+      | [] -> failwith ("tonemapping gen: empty face in " ^ name))
     faces;
-  close_out oc
+  Glb.write (dir ^ "/" ^ name) (List.rev !out) (List.rev !tris)
 
 let box name cx cy cz sx sy sz =
   let x0 = cx -. sx /. 2. and x1 = cx +. sx /. 2. in
   let y0 = cy -. sy /. 2. and y1 = cy +. sy /. 2. in
   let z0 = cz -. sz /. 2. and z1 = cz +. sz /. 2. in
-  write_obj name
+  write_mesh name
     [ (x0, y0, z0); (x1, y0, z0); (x1, y1, z0); (x0, y1, z0);
       (x0, y0, z1); (x1, y0, z1); (x1, y1, z1); (x0, y1, z1) ]
     [ [ 5; 6; 7; 8 ]; [ 2; 1; 4; 3 ]; [ 1; 2; 6; 5 ];
@@ -57,28 +84,29 @@ let box name cx cy cz sx sy sz =
 
 let ellipsoid name cx cy cz rx ry rz =
   let segs = 28 and rings = 18 in
-  let oc = open_out (dir ^ "/" ^ name) in
+  let verts = ref [] in
   for j = 0 to rings do
     let phi = pi *. float_of_int j /. float_of_int rings in
     for i = 0 to segs do
       let th = 2. *. pi *. float_of_int i /. float_of_int segs in
       let nx = sin phi *. cos th and ny = sin phi *. sin th in
       let nz = cos phi in
-      Printf.fprintf oc "v %.6f %.6f %.6f\n" (cx +. rx *. nx)
-        (cy +. ry *. ny) (cz +. rz *. nz);
-      Printf.fprintf oc "vn %.6f %.6f %.6f\n" nx ny nz
+      verts :=
+        ( (cx +. rx *. nx, cy +. ry *. ny, cz +. rz *. nz),
+          (nx, ny, nz) )
+        :: !verts
     done
   done;
-  let idx i j = (j * (segs + 1)) + i + 1 in
+  let idx i j = (j * (segs + 1)) + i in
+  let tris = ref [] in
   for j = 0 to rings - 1 do
     for i = 0 to segs - 1 do
       let a = idx i j and b = idx i (j + 1) in
       let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      Printf.fprintf oc "f %d//%d %d//%d %d//%d %d//%d\n" a a b b c c
-        d d
+      tris := (a, c, d) :: (a, b, c) :: !tris
     done
   done;
-  close_out oc
+  Glb.write (dir ^ "/" ^ name) (List.rev !verts) (List.rev !tris)
 
 (* ---- tonemapping curves: HDR (r,g,b) -> display (r,g,b) ---- *)
 
@@ -175,7 +203,7 @@ let () =
      # srgb(43,44,47) 1..8, pisa EnvironmentMapLight 2000, HDR\n\
      # camera bevy (0.7,0.7,1)->(0,0.3,0); (2) custom-shader\n\
      # colour-gradient quad; (3) drag-drop HDR/EXR viewer.\n\
-     # Approximations / blocked (rig=none + OBJ project form:\n\
+     # Approximations / blocked (rig=none + GLB project form:\n\
      # one fixed display transform, no HDR pipeline / custom\n\
      # shader / glTF texture / fog / input / UI):\n\
      # - all 9 methods shown at once as columns (key toggle\n\
@@ -201,7 +229,7 @@ let () =
      # - camera reframed to fit all 9 columns (upstream is a\n\
      #   close-up); colour-grading arrow keys blocked, fixed\n\
      #   at the basic-scene recommendation.\n\
-     # Regenerate: ocaml examples/tonemapping/gen.ml\n\
+     # Regenerate: (cd examples/tonemapping && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/tonemapping/tonemapping.humanoc \\\n\
      #     --out build/examples/tonemapping --fast --size 854x480 \\\n\
@@ -219,10 +247,10 @@ let () =
       preset r g b
   in
   (* board in the fog colour + ground *)
-  box "board.obj" 0. 1.2 2.85 10.4 0.4 5.7;
-  part "board" "board.obj" "matte" (0.169, 0.173, 0.184);
-  box "ground.obj" 0. (-1.) (-0.15) 12. 8. 0.3;
-  part "ground" "ground.obj" "matte" (0.25, 0.25, 0.27);
+  box "board.glb" 0. 1.2 2.85 10.4 0.4 5.7;
+  part "board" "board.glb" "matte" (0.169, 0.173, 0.184);
+  box "ground.glb" 0. (-1.) (-0.15) 12. 8. 0.3;
+  part "ground" "ground.glb" "matte" (0.25, 0.25, 0.27);
   (* 9 method columns x (11 grey + 4 colour) patches *)
   let rows =
     List.map (fun v -> (v, v, v)) grey_hdr @ colour_hdr
@@ -235,7 +263,7 @@ let () =
         (fun row hdr ->
           let cz = 5.05 -. (float_of_int row *. 0.30) in
           let file =
-            Printf.sprintf "patch_c%d_r%02d.obj" col row
+            Printf.sprintf "patch_c%d_r%02d.glb" col row
           in
           box file cx 0.92 cz 0.88 0.12 0.26;
           part
@@ -244,18 +272,18 @@ let () =
         rows)
     methods;
   (* scene-1 proxy: helmet-like form, right foreground *)
-  ellipsoid "helmet_shell.obj" 3.3 (-2.4) 0.62 0.55 0.55 0.62;
-  part "helmet_shell" "helmet_shell.obj" "plastic"
+  ellipsoid "helmet_shell.glb" 3.3 (-2.4) 0.62 0.55 0.55 0.62;
+  part "helmet_shell" "helmet_shell.glb" "plastic"
     (0.82, 0.83, 0.85);
-  ellipsoid "helmet_visor.obj" 3.3 (-2.80) 0.78 0.44 0.20 0.26;
-  part "helmet_visor" "helmet_visor.obj" "chrome"
+  ellipsoid "helmet_visor.glb" 3.3 (-2.80) 0.78 0.44 0.20 0.26;
+  part "helmet_visor" "helmet_visor.glb" "chrome"
     (0.16, 0.20, 0.26);
-  box "helmet_stand.obj" 3.3 (-2.4) 0.08 0.5 0.5 0.16;
-  part "helmet_stand" "helmet_stand.obj" "matte" (0.3, 0.3, 0.32);
+  box "helmet_stand.glb" 3.3 (-2.4) 0.08 0.5 0.5 0.16;
+  part "helmet_stand" "helmet_stand.glb" "matte" (0.3, 0.3, 0.32);
   (* material spheres, left foreground (test-pattern proxy) *)
   List.iteri
     (fun i (cx, preset, colour) ->
-      let file = Printf.sprintf "ball_%d.obj" i in
+      let file = Printf.sprintf "ball_%d.glb" i in
       ellipsoid file cx (-2.4) 0.34 0.34 0.34 0.34;
       part (Printf.sprintf "ball_%d" i) file preset colour)
     [ (-4.3, "chrome", (0.95, 0.95, 0.97));
