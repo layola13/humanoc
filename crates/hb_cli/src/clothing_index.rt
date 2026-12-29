@@ -1,0 +1,518 @@
+// Exact nearest-triangle index + GLB part emission for the
+// clothing commands (clothing.rt).
+//
+// hb_plugins_clothing::mhclo::fit_anchor is brute force by design
+// (its header registers a spatial grid as a P2 optimisation that
+// "must not change results, only speed"). This module is that
+// grid, at the hb_cli layer so hb_plugins_clothing semantics stay
+// untouched: triangles are bucketed into every grid cell their
+// bbox overlaps; a query visits the cells overlapped by the box
+// p +/- radius. Any triangle outside those cells is farther than
+// radius from p, so a hit within radius is the exact nearest;
+// otherwise the search falls back to brute force over the rest.
+// Ties break toward the lower triangle index, matching
+// fit_anchor's first-strictly-smaller scan, so indexed anchors
+// are identical to brute-force anchors. All geometry primitives
+// (closest_on_tri, tri_frame, normalize_bary) are mhclo's own.
+//
+// Bounded mode (exact=false) stays inside the radius box: the
+// result may be farther than radius (or None), which is enough
+// for threshold tests like delete-verts within 10 mm.
+
+use hb_math::scalar::{rl, vf, Real, V3};
+use hb_plugins_clothing::mhclo::{
+    closest_on_tri, normalize_bary, tri_frame, Anchor, Bary, FitError, Tri,
+};
+
+use crate::glb_bake::{self, Vertex};
+
+fn err(msg: String) -> String {
+    let mut out = String::new();
+    out.push_str("clothing: ");
+    out.push_str(msg.as_str());
+    out
+}
+
+pub fn fit_error_text(what: &str, e: FitError) -> String {
+    err(format!("{} failed: {:?}", what, e))
+}
+
+/// Uniform-grid triangle index over one mesh (scene frame, m).
+#[derive(Drop)]
+pub struct TriIndex {
+    pub pos: Vec<V3>,
+    pub tris: Vec<Tri>,
+    origin: [f64; 3],
+    cell: f64,
+    dims: [usize; 3],
+    cells: Vec<Vec<u32>>,
+    stamp: Vec<u32>,
+    stamp_gen: u32,
+}
+
+fn axis_of(p: V3, axis: usize) -> f64 {
+    match axis {
+        0 => p.x.0,
+        1 => p.y.0,
+        _ => p.z.0,
+    }
+}
+
+pub fn build_index(pos: Vec<V3>, tris: Vec<Tri>, cell: f64) -> Result<TriIndex, String> {
+    if pos.is_empty() || tris.is_empty() {
+        return Err(err(String::from("nearest-triangle index over empty mesh")));
+    }
+    if !cell.is_finite() || cell <= 0.0 {
+        return Err(err(format!("grid cell must be finite and positive, got {}", cell)));
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut i = 0;
+    while i < pos.len() {
+        if !pos[i].is_finite() {
+            return Err(err(String::from("non-finite vertex in indexed mesh")));
+        }
+        let mut axis = 0;
+        while axis < 3 {
+            let v = axis_of(pos[i], axis);
+            if v < lo[axis] {
+                lo[axis] = v;
+            }
+            if v > hi[axis] {
+                hi[axis] = v;
+            }
+            axis += 1;
+        }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < tris.len() {
+        let tri = tris[t];
+        if (tri.a as usize) >= pos.len()
+            || (tri.b as usize) >= pos.len()
+            || (tri.c as usize) >= pos.len()
+        {
+            return Err(err(format!("triangle {} index out of range", t)));
+        }
+        t += 1;
+    }
+    let mut dims = [0usize; 3];
+    let mut total: usize = 1;
+    let mut axis = 0;
+    while axis < 3 {
+        let span = (rl(hi[axis]) - rl(lo[axis])) / rl(cell);
+        let dim = (span.floor().0 as i64) + 1;
+        if dim < 1 || dim > 512 {
+            return Err(err(format!(
+                "grid dimension {} out of range (cell {} too small for mesh)",
+                dim, cell
+            )));
+        }
+        dims[axis] = dim as usize;
+        total *= dims[axis];
+        axis += 1;
+    }
+    if total > 2_000_000 {
+        return Err(err(format!("grid of {} cells too large (cell {})", total, cell)));
+    }
+    let mut cells: Vec<Vec<u32>> = Vec::new();
+    cells.resize(total, Vec::new());
+    let mut index = TriIndex {
+        pos,
+        tris,
+        origin: lo,
+        cell,
+        dims,
+        cells,
+        stamp: Vec::new(),
+        stamp_gen: 0,
+    };
+    index.stamp.resize(index.tris.len(), 0);
+    let mut t = 0;
+    while t < index.tris.len() {
+        let tri = index.tris[t];
+        let corners = [tri.a, tri.b, tri.c];
+        let mut lo_cell = [0i64; 3];
+        let mut hi_cell = [0i64; 3];
+        let mut axis = 0;
+        while axis < 3 {
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            let mut k = 0;
+            while k < 3 {
+                let v = axis_of(index.pos[corners[k] as usize], axis);
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                k += 1;
+            }
+            lo_cell[axis] = index.cell_coord(mn, axis);
+            hi_cell[axis] = index.cell_coord(mx, axis);
+            axis += 1;
+        }
+        let mut ix = lo_cell[0];
+        while ix <= hi_cell[0] {
+            let mut iy = lo_cell[1];
+            while iy <= hi_cell[1] {
+                let mut iz = lo_cell[2];
+                while iz <= hi_cell[2] {
+                    let flat = index.flat(ix, iy, iz);
+                    index.cells[flat].push(t as u32);
+                    iz += 1;
+                }
+                iy += 1;
+            }
+            ix += 1;
+        }
+        t += 1;
+    }
+    Ok(index)
+}
+
+impl TriIndex {
+    fn cell_coord(&self, v: f64, axis: usize) -> i64 {
+        ((rl(v) - rl(self.origin[axis])) / rl(self.cell)).floor().0 as i64
+    }
+
+    fn flat(&self, ix: i64, iy: i64, iz: i64) -> usize {
+        ((ix as usize) * self.dims[1] + (iy as usize)) * self.dims[2] + (iz as usize)
+    }
+
+    fn consider(&self, ti: u32, p: V3, best: &mut Option<Nearest>) {
+        let tri = self.tris[ti as usize];
+        let (q, bary) = closest_on_tri(
+            p,
+            self.pos[tri.a as usize],
+            self.pos[tri.b as usize],
+            self.pos[tri.c as usize],
+        );
+        let dist2 = p.sub(q).len2();
+        let better = match best {
+            None => true,
+            Some(b) => dist2.0 < b.dist2.0 || (dist2.0 == b.dist2.0 && ti < b.tri),
+        };
+        if better {
+            *best = Some(Nearest { tri: ti, point: q, bary, dist2 });
+        }
+    }
+
+    /// Nearest triangle to `p`. With `exact`, the result is the
+    /// true nearest (grid prune + brute-force fallback, see the
+    /// module header). Without, only triangles bucketed in the
+    /// p +/- radius box are considered.
+    pub fn nearest(
+        &mut self,
+        p: V3,
+        radius: f64,
+        exact: bool,
+    ) -> Result<Option<Nearest>, String> {
+        if !p.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return Err(err(format!(
+                "nearest query needs finite point and radius >= 0, got radius {}",
+                radius
+            )));
+        }
+        if self.stamp_gen == u32::MAX {
+            let mut i = 0;
+            while i < self.stamp.len() {
+                self.stamp[i] = 0;
+                i += 1;
+            }
+            self.stamp_gen = 0;
+        }
+        self.stamp_gen += 1;
+        let stamp_gen = self.stamp_gen;
+        let mut best: Option<Nearest> = None;
+        let mut lo_cell = [0i64; 3];
+        let mut hi_cell = [0i64; 3];
+        let mut axis = 0;
+        while axis < 3 {
+            let centre = axis_of(p, axis);
+            let lo = self.cell_coord((rl(centre) - rl(radius)).0, axis);
+            let hi = self.cell_coord((rl(centre) + rl(radius)).0, axis);
+            let cap = (self.dims[axis] as i64) - 1;
+            if hi < 0 || lo > cap {
+                // Query box misses the grid on this axis: no
+                // cells at all (bounded mode must miss, exact
+                // mode falls back to brute force below).
+                lo_cell[axis] = 1;
+                hi_cell[axis] = 0;
+            } else {
+                lo_cell[axis] = if lo < 0 { 0 } else { lo };
+                hi_cell[axis] = if hi > cap { cap } else { hi };
+            }
+            axis += 1;
+        }
+        let mut ix = lo_cell[0];
+        while ix <= hi_cell[0] {
+            let mut iy = lo_cell[1];
+            while iy <= hi_cell[1] {
+                let mut iz = lo_cell[2];
+                while iz <= hi_cell[2] {
+                    let flat = self.flat(ix, iy, iz);
+                    let mut k = 0;
+                    while k < self.cells[flat].len() {
+                        let ti = self.cells[flat][k];
+                        if self.stamp[ti as usize] != stamp_gen {
+                            self.stamp[ti as usize] = stamp_gen;
+                            self.consider(ti, p, &mut best);
+                        }
+                        k += 1;
+                    }
+                    iz += 1;
+                }
+                iy += 1;
+            }
+            ix += 1;
+        }
+        if exact {
+            let proven = match &best {
+                Some(b) => b.dist2.0 <= (rl(radius) * rl(radius)).0,
+                None => false,
+            };
+            if !proven {
+                let mut ti = 0;
+                while ti < self.tris.len() {
+                    if self.stamp[ti] != stamp_gen {
+                        self.stamp[ti] = stamp_gen;
+                        self.consider(ti as u32, p, &mut best);
+                    }
+                    ti += 1;
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// One nearest-triangle hit: triangle, surface point, barycentric
+/// weights on it, squared distance (m^2).
+#[derive(Clone, Copy, Debug)]
+pub struct Nearest {
+    pub tri: u32,
+    pub point: V3,
+    pub bary: Bary,
+    pub dist2: Real,
+}
+
+/// mhclo::fit_anchor through the grid: identical anchor (see the
+/// module header), radius only bounds the prune.
+pub fn fit_anchor_indexed(index: &mut TriIndex, p: V3) -> Result<Anchor, String> {
+    if !p.is_finite() {
+        return Err(fit_error_text("fit_anchor", FitError::NonFiniteVertex));
+    }
+    let hit = match index.nearest(p, 0.04, true)? {
+        Some(h) => h,
+        None => return Err(fit_error_text("fit_anchor", FitError::EmptyBody)),
+    };
+    let tri = index.tris[hit.tri as usize];
+    let frame = match tri_frame(
+        index.pos[tri.a as usize],
+        index.pos[tri.b as usize],
+        index.pos[tri.c as usize],
+    ) {
+        Ok(f) => f,
+        Err(e) => return Err(fit_error_text("fit_anchor", e)),
+    };
+    let bary = match normalize_bary(hit.bary) {
+        Ok(b) => b,
+        Err(e) => return Err(fit_error_text("fit_anchor", e)),
+    };
+    Ok(Anchor {
+        tri: hit.tri,
+        bary,
+        offset: frame.to_local(p.sub(hit.point)),
+        bind_distance: hit.dist2.sqrt(),
+    })
+}
+
+/// Unnormalised smooth vertex normals (face-cross accumulation).
+pub fn smooth_normals(pos: &[V3], tris: &[Tri]) -> Vec<V3> {
+    let mut normals: Vec<V3> = Vec::new();
+    normals.resize(pos.len(), vf(0.0, 0.0, 0.0));
+    let mut t = 0;
+    while t < tris.len() {
+        let tri = tris[t];
+        let a = pos[tri.a as usize];
+        let cross = pos[tri.b as usize]
+            .sub(a)
+            .cross(pos[tri.c as usize].sub(a));
+        let corners = [tri.a, tri.b, tri.c];
+        let mut k = 0;
+        while k < 3 {
+            let idx = corners[k] as usize;
+            normals[idx] = normals[idx].add(cross);
+            k += 1;
+        }
+        t += 1;
+    }
+    normals
+}
+
+/// Emit positions+tris (original vertex indices) as a GLB part:
+/// compact to referenced verts, smooth normals, x offset.
+/// Returns (verts, tris, degenerate_normals).
+pub fn emit_part(
+    path: &str,
+    pos: &[V3],
+    tris: &[Tri],
+    offset_x: f64,
+) -> Result<(usize, usize, u32), String> {
+    if !offset_x.is_finite() {
+        return Err(err(String::from("--offset-x must be finite")));
+    }
+    let mut remap: Vec<i64> = Vec::new();
+    remap.resize(pos.len(), -1);
+    let mut order: Vec<u32> = Vec::new();
+    let mut out_tris: Vec<[u32; 3]> = Vec::new();
+    let mut t = 0;
+    while t < tris.len() {
+        let tri = tris[t];
+        let corners = [tri.a, tri.b, tri.c];
+        let mut out = [0u32; 3];
+        let mut k = 0;
+        while k < 3 {
+            let original = corners[k];
+            if (original as usize) >= pos.len() {
+                return Err(err(format!(
+                    "emit {}: triangle index {} out of range",
+                    path, original
+                )));
+            }
+            if remap[original as usize] < 0 {
+                remap[original as usize] = order.len() as i64;
+                order.push(original);
+            }
+            out[k] = remap[original as usize] as u32;
+            k += 1;
+        }
+        out_tris.push(out);
+        t += 1;
+    }
+    let mut positions: Vec<V3> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let p = pos[order[i] as usize];
+        positions.push(vf((p.x + rl(offset_x)).0, p.y.0, p.z.0));
+        i += 1;
+    }
+    let local_tris: Vec<Tri> = out_tris
+        .iter()
+        .map(|t| Tri { a: t[0], b: t[1], c: t[2] })
+        .collect();
+    let normals = smooth_normals(&positions, &local_tris);
+    let mut degenerate: u32 = 0;
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut i = 0;
+    while i < positions.len() {
+        let n = normals[i];
+        let len = n.len();
+        let normal = if len.0 < 1e-12 {
+            degenerate += 1;
+            vf(0.0, -1.0, 0.0)
+        } else {
+            n.mul(rl(1.0) / len)
+        };
+        let p = positions[i];
+        vertices.push(Vertex {
+            pos: [p.x.0 as f32, p.y.0 as f32, p.z.0 as f32],
+            normal: [normal.x.0 as f32, normal.y.0 as f32, normal.z.0 as f32],
+        });
+        i += 1;
+    }
+    glb_bake::write_glb(path, &vertices, &out_tris)?;
+    Ok((positions.len(), out_tris.len(), degenerate))
+}
+
+pub fn selftest() -> Result<(), String> {
+    // Two triangles sharing an edge; grid nearest must match the
+    // brute-force answer, bounded mode must miss far points, and
+    // an indexed anchor must round-trip through mhclo apply.
+    let pos = vec![
+        vf(0.0, 0.0, 0.0),
+        vf(1.0, 0.0, 0.0),
+        vf(0.0, 1.0, 0.0),
+        vf(1.0, 1.0, 0.0),
+    ];
+    let tris = vec![Tri { a: 0, b: 1, c: 2 }, Tri { a: 1, b: 3, c: 2 }];
+    let mut index = build_index(pos.clone(), tris.clone(), 0.02)?;
+    let hit = match index.nearest(vf(0.8, 0.8, 0.05), 0.04, true)? {
+        Some(h) => h,
+        None => return Err(err(String::from("selftest: exact nearest missed"))),
+    };
+    if hit.tri != 1 || (hit.dist2.sqrt().0 - 0.05).abs() > 1e-12 {
+        return Err(err(String::from("selftest: exact nearest wrong triangle")));
+    }
+    // Far point: exact falls back to brute force, bounded misses.
+    let far = match index.nearest(vf(5.0, 5.0, 5.0), 0.04, true)? {
+        Some(h) => h,
+        None => return Err(err(String::from("selftest: far exact nearest missed"))),
+    };
+    if far.tri != 1 {
+        return Err(err(String::from("selftest: far nearest wrong triangle")));
+    }
+    if index.nearest(vf(5.0, 5.0, 5.0), 0.04, false)?.is_some() {
+        return Err(err(String::from("selftest: bounded nearest hit far point")));
+    }
+    // Indexed anchors must equal mhclo::fit_anchor (brute force)
+    // exactly, including the shared-edge tie point (0.5, 0.5):
+    // both resolve to the lower triangle index. The old OCaml
+    // grid mirror resolved ties by bucket order instead, so a
+    // subset of example garment verts moved sub-mm/mm when the
+    // mirror was deleted; aggregate fit stats were unchanged.
+    let body = hb_plugins_clothing::mhclo::BodyMesh {
+        verts: pos.clone(),
+        tris: tris.clone(),
+    };
+    let probes = [
+        vf(0.25, 0.25, 0.02),
+        vf(0.5, 0.5, 0.03),
+        vf(0.8, 0.8, 0.05),
+        vf(0.1, 0.9, 0.01),
+    ];
+    let mut pi = 0;
+    while pi < probes.len() {
+        let indexed = fit_anchor_indexed(&mut index, probes[pi])?;
+        let brute = match hb_plugins_clothing::mhclo::fit_anchor(&body, probes[pi]) {
+            Ok(a) => a,
+            Err(e) => return Err(fit_error_text("selftest fit_anchor", e)),
+        };
+        if indexed.tri != brute.tri
+            || (indexed.bary.u.0 - brute.bary.u.0).abs() > 1e-12
+            || (indexed.bary.v.0 - brute.bary.v.0).abs() > 1e-12
+            || (indexed.bary.w.0 - brute.bary.w.0).abs() > 1e-12
+            || indexed.offset.sub(brute.offset).len().0 > 1e-12
+            || (indexed.bind_distance.0 - brute.bind_distance.0).abs() > 1e-12
+        {
+            return Err(err(String::from(
+                "selftest: indexed anchor differs from mhclo fit_anchor",
+            )));
+        }
+        pi += 1;
+    }
+    let anchor = fit_anchor_indexed(&mut index, vf(0.25, 0.25, 0.02))?;
+    let back = match hb_plugins_clothing::mhclo::apply_anchor(&body, &anchor, rl(0.0)) {
+        Ok(q) => q,
+        Err(e) => return Err(fit_error_text("selftest apply_anchor", e)),
+    };
+    if back.sub(vf(0.25, 0.25, 0.02)).len().0 > 1e-12 {
+        return Err(err(String::from("selftest: indexed anchor round-trip drift")));
+    }
+    // Negative probes: empty mesh, bad cell, out-of-range tri.
+    if build_index(Vec::new(), Vec::new(), 0.02).is_ok()
+        || build_index(vec![vf(0.0, 0.0, 0.0)], vec![Tri { a: 0, b: 0, c: 0 }], 0.0)
+            .is_ok()
+        || build_index(
+            vec![vf(0.0, 0.0, 0.0)],
+            vec![Tri { a: 0, b: 1, c: 0 }],
+            0.02,
+        )
+        .is_ok()
+    {
+        return Err(err(String::from("selftest: bad index input accepted")));
+    }
+    Ok(())
+}
