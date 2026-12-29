@@ -27,11 +27,13 @@
 
 use hb_domain::asset_pack::{assemble_pack, PackManifest, SectionKind};
 use hb_domain::morph_blend::{MorphTarget, SparseDelta};
+
+use crate::inventory_names::{validate_corner_names, validate_expression_name_sets};
 use hb_domain::target_index::{
     EXPECTED_DETAIL_TARGETS, EXPECTED_SPARSE_ENTRIES, EXPECTED_TARGET_FILES_TOTAL,
     EXPECTED_ZERO_ENTRIES,
 };
-use hb_domain::topology::{validate_counts, MeshCounts, VERTEX_COUNT};
+use hb_domain::topology::{validate_counts, MeshCounts, UV_COUNT, VERTEX_COUNT};
 
 /// What happens to one source file.
 #[derive(Clone, Copy, PartialEq)]
@@ -46,9 +48,11 @@ pub enum Disposition {
 /// Exact take/skip file lists for the small directories (P2: a
 /// renamed/replaced file inside a known directory must classify
 /// Unknown, not silently Take by prefix). Target files are
-/// classified by known category directory below; their names are
-/// pinned by the family/detail counts in `validate_inventory`
-/// plus the solver/index name lookups at pack time.
+/// classified by known category directory below; macro corner
+/// names are pinned exactly by `validate_corner_names` and
+/// expression name sets by `validate_expression_name_sets` in
+/// `validate_inventory`, detail names by the category counts
+/// plus the index name lookups at pack time.
 const MESH_METADATA_FILES: &[&str] = &[
     "mesh_metadata/basemesh_face_to_vertex_table.json.gz",
     "mesh_metadata/basemesh_vertex_groups.json",
@@ -135,14 +139,15 @@ fn in_table(path: &str, table: &[&str]) -> bool {
     false
 }
 
-/// `path` is exactly `<dir>/<file>` with `file` carrying `suffix`
-/// and no further nesting.
-fn flat_file(path: &str, dir: &str, suffix: &str) -> bool {
+/// `path` is exactly `<dir>/<file>` with `file` carrying `suffix`,
+/// a non-empty stem before it (a bare `.target.gz` is not a
+/// target), and no further nesting.
+pub(crate) fn flat_file(path: &str, dir: &str, suffix: &str) -> bool {
     if !starts_with(path, dir) || !ends_with(path, suffix) {
         return false;
     }
     let rest = &path[dir.len()..];
-    !rest.is_empty() && !contains(rest, "/")
+    rest.len() > suffix.len() && !contains(rest, "/")
 }
 
 /// Classify a path relative to `src/mpfb/data/` (forward slashes).
@@ -221,7 +226,7 @@ pub fn classify(path: &str) -> Disposition {
 // Byte-wise comparisons: slicing at a non-char-boundary would
 // panic on a non-ASCII unknown path instead of classifying it
 // Unknown loudly (P2 probe).
-fn starts_with(s: &str, prefix: &str) -> bool {
+pub(crate) fn starts_with(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && &s.as_bytes()[..prefix.len()] == prefix.as_bytes()
 }
 fn ends_with(s: &str, suffix: &str) -> bool {
@@ -280,9 +285,13 @@ pub enum PackToolError {
 
 /// Validate a full source listing against the counted ledger:
 /// total files/bytes, per-directory counts, take/skip split,
-/// detail-target category counts, and no unknown files. Any drift
-/// is reported with expected vs found; packing does not proceed
-/// on a drifted tree (that is how silent data loss starts).
+/// detail-target category counts, macro corner exact name set,
+/// expression per-race name-set equality, and no unknown files.
+/// Counts alone let a renamed corner file (`universal-foo`) pass
+/// at equal totals, so names are checked as sets, not just
+/// tallied. Any drift is reported with expected vs found;
+/// packing does not proceed on a drifted tree (that is how
+/// silent data loss starts).
 pub fn validate_inventory(files: &[SourceFile]) -> Result<(), PackToolError> {
     // Duplicate paths first: a duplicated file masking a missing
     // one would otherwise pass every count below (P2 probe).
@@ -442,6 +451,11 @@ pub fn validate_inventory(files: &[SourceFile]) -> Result<(), PackToolError> {
             found: race as u64,
         });
     }
+    // Exact name sets, not just family tallies: a renamed corner
+    // or a race-specific expression rename keeps every count
+    // above and must still fail here.
+    validate_corner_names(files)?;
+    validate_expression_name_sets(files)?;
     Ok(())
 }
 
@@ -552,28 +566,114 @@ fn parse_error(path: &str, line: u32, reason: &'static str) -> PackToolError {
     PackToolError::Parse { path: String::from(path), line, reason }
 }
 
-/// Count base.obj line kinds and gate on the topology contract.
-/// Full OBJ geometry parsing (positions/faces/UVs/groups into the
-/// packed BaseMesh section) is the same pass extended; the count
-/// gate runs first so a wrong mesh fails before any conversion.
+/// Validate base.obj line by line and gate on the topology
+/// contract. Counting alone let a same-count wrong mesh pass
+/// (renumbered face indices, `vn` lines, non-finite vertices),
+/// so every line must match the counted source shape exactly:
+/// `#` comments, one `s off`, `v x y z` finite, `vt u v` finite
+/// in [0, 1], `g <name>` (names repeat in the source; uniqueness
+/// is NOT required), and quad faces `f v/vt v/vt v/vt v/vt`
+/// with 1-based indices inside the topology and no repeated
+/// vertex in a face. Anything else — unknown line kind, empty
+/// line, leading whitespace, extra fields, relative/negative
+/// indices, `v//vn` corners — is a parse error with the line
+/// number. Full geometry conversion into the packed BaseMesh
+/// section is this same pass extended; the gate runs first so a
+/// wrong mesh fails before any conversion.
 pub fn count_base_obj(text: &str) -> Result<MeshCounts, PackToolError> {
     let mut counts = MeshCounts { vertices: 0, faces: 0, uvs: 0, groups: 0 };
     let mut line_no = 0u32;
     for line in text.lines() {
         line_no += 1;
-        if starts_with(line, "v ") {
-            counts.vertices += 1;
-        } else if starts_with(line, "vt ") {
-            counts.uvs += 1;
-        } else if starts_with(line, "f ") {
-            // Every face in the source is a quad; a triangle or
-            // n-gon means a different mesh, fail here with the line.
-            if line.split_whitespace().count() != 5 {
-                return Err(parse_error("3dobjs/base.obj", line_no, "face is not a quad"));
+        if starts_with(line, "#") {
+            continue;
+        }
+        if line.is_empty() || starts_with(line, " ") || starts_with(line, "\t") {
+            return Err(parse_error("3dobjs/base.obj", line_no, "empty or indented line"));
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            return Err(parse_error("3dobjs/base.obj", line_no, "empty or indented line"));
+        }
+        match fields[0] {
+            "v" => {
+                if fields.len() != 4 || !finite_fields(&fields[1..]) {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "vertex is not 'v x y z' finite"));
+                }
+                counts.vertices += 1;
             }
-            counts.faces += 1;
-        } else if starts_with(line, "g ") {
-            counts.groups += 1;
+            "vt" => {
+                if fields.len() != 3 {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "uv is not 'vt u v'"));
+                }
+                let mut k = 1;
+                while k < 3 {
+                    match fields[k].parse::<f32>() {
+                        Ok(v) if v.is_finite() && v >= 0.0 && v <= 1.0 => {}
+                        _ => {
+                            return Err(parse_error(
+                                "3dobjs/base.obj",
+                                line_no,
+                                "uv component not finite in [0, 1]",
+                            ));
+                        }
+                    }
+                    k += 1;
+                }
+                counts.uvs += 1;
+            }
+            "f" => {
+                // Every face in the source is a quad; a triangle
+                // or n-gon means a different mesh.
+                if fields.len() != 5 {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "face is not a quad"));
+                }
+                let mut corners = [0u32; 4];
+                let mut k = 0;
+                while k < 4 {
+                    match parse_face_corner(fields[k + 1]) {
+                        Some(vertex) => corners[k] = vertex,
+                        None => {
+                            return Err(parse_error(
+                                "3dobjs/base.obj",
+                                line_no,
+                                "face corner is not 'v/vt' inside mpfb-base/1",
+                            ));
+                        }
+                    }
+                    k += 1;
+                }
+                let mut a = 0;
+                while a < 4 {
+                    let mut b = a + 1;
+                    while b < 4 {
+                        if corners[a] == corners[b] {
+                            return Err(parse_error(
+                                "3dobjs/base.obj",
+                                line_no,
+                                "face repeats a vertex",
+                            ));
+                        }
+                        b += 1;
+                    }
+                    a += 1;
+                }
+                counts.faces += 1;
+            }
+            "g" => {
+                if fields.len() != 2 {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "group is not 'g <name>'"));
+                }
+                counts.groups += 1;
+            }
+            "s" => {
+                if fields.len() != 2 || fields[1] != "off" {
+                    return Err(parse_error("3dobjs/base.obj", line_no, "only 's off' is in the source"));
+                }
+            }
+            _ => {
+                return Err(parse_error("3dobjs/base.obj", line_no, "unknown line kind"));
+            }
         }
     }
     match validate_counts(counts) {
@@ -582,6 +682,61 @@ pub fn count_base_obj(text: &str) -> Result<MeshCounts, PackToolError> {
             reason: String::from("base.obj counts do not match mpfb-base/1"),
         }),
     }
+}
+
+fn finite_fields(fields: &[&str]) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        match fields[i].parse::<f32>() {
+            Ok(v) if v.is_finite() => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One face corner, exactly `<vertex>/<uv>`, both 1-based and
+/// inside the topology. Returns the vertex index. Relative
+/// (negative) indices, `v//vn` and `v/vt/vn` forms, zero and
+/// out-of-range indices are all rejected: the source contains
+/// none of them, so accepting one would be guessing at a
+/// different mesh's conventions.
+fn parse_face_corner(field: &str) -> Option<u32> {
+    let bytes = field.as_bytes();
+    let mut slash = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            if slash.is_some() {
+                return None;
+            }
+            slash = Some(i);
+        } else if bytes[i] < b'0' || bytes[i] > b'9' {
+            // Digits only: no sign, no '+' prefix, no exponent.
+            return None;
+        }
+        i += 1;
+    }
+    let slash = match slash {
+        Some(s) => s,
+        None => return None,
+    };
+    if slash == 0 || slash + 1 >= field.len() {
+        return None;
+    }
+    let vertex: u32 = match field[..slash].parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let uv: u32 = match field[slash + 1..].parse() {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if vertex == 0 || vertex > VERTEX_COUNT || uv == 0 || uv > UV_COUNT {
+        return None;
+    }
+    Some(vertex)
 }
 
 /// Ledger check for the whole target conversion: entries seen and

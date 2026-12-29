@@ -319,3 +319,59 @@ category 由调用方按 family/group 映射——该接线不在本节，
 494→529 行、morph_blend.rt 255→322 行、hb_domain
 selftest.rt 322→464 行、hb_tools pack_assets.rt
 641→646 行、本台账。
+
+## 10. 直接写小节：§8 第 4–6 项已修（未编译、未 commit，协调者串行验证）
+
+4. TargetIndex group 元数据 / validate_counts（§8.4）：
+   新增 `TargetGroup{name,label,include_per_default,unsorted}`
+   与 `SliderCategory.label`，模型不再丢元数据（现数据全默认，
+   非默认 label/include/unsorted 原样保留并经 index_export
+   导出 group 行 + slider label 列）；`TargetIndex::new(groups,
+   categories)` 形状校验：空 name/label/group、未声明 group
+   （`UnknownGroup`）、sided+unsided 槽并存、重名 group
+   （`DuplicateGroup`）、空 group label、unsorted 空/重/悬空
+   条目（须为本组类别名）一律大声失败。`validate_counts`
+   现全查 23 组 / 234 类别 / 584 槽 / 8 单目标 / 592 distinct
+   引用名（重名槽掩盖未引用文件在此截获）/ 592 detail 文件。
+   chin 注释口径已改（15 = 7 配对 + 1 单目标，非缺槽）。
+5. validate_inventory 角点名（§8.5）：新模块
+   `hb_tools/inventory_names.rt`（pack_assets 触 1000 行上限
+   按语义拆分）——`expected_corner_paths` 由 macro_solve 段表
+   标签派生 564 角点精确路径（race24+universal72+height144+
+   proportions108+breast216，baby/中心角缺席同求解器
+   identity 口径），`validate_corner_names` 集合比对并报
+   缺失/多余路径名；`validate_expression_name_sets` 查三族
+   名集相等。两者接入 `validate_inventory`（计数后查名集）。
+   classify 空 stem（`.target.gz`/`.png`）现 Unknown。
+   枚举规则已对真实 CC0 树核对：564 期望与实际逐一吻合、
+   表情三族各 34 名集相等（只读清单核对，未运行参考代码）。
+6. count_base_obj 同计数错网格（§8.6）：逐行严格形状——
+   `#` 注释、`s off`、`v x y z` 有限、`vt u v` 有限且
+   ∈[0,1]、`g <name>`（组名在源数据有重名，不查唯一）、
+   四边形 `f v/vt×4` 索引 1 起且在拓扑内、面内顶点不重复；
+   未知行型（vn/o/mtllib…）、空行、缩进、多余字段、相对/
+   负索引、`v//vn`/`v/vt/vn` 均带行号 Parse 失败。计数门
+   （19158/18486/21334/172）不变，在形状门之后。
+
+负向探针：hb_domain check 调用点 39→54（+15：元数据保留、
+9 形状负向、validate_counts 精确全量合成索引通过 + 组数/
+槽数/distinct/文件数四负向），run_all 预期 passed=65；
+hb_tools check 26→42（+16：空 stem×3、角点计数/五族样本/
+identity 缺席/名集精确/等计数改名/缺失、表情等集/单族改名、
+base.obj 合法行只卡计数 + v/vt 9 例、面角 9 例、未知行
+8 例三组循环、导出元数据），预期 passed=42。均未编译
+未运行，待协调者验证，不冒充已跑。
+
+接口残余（如实登记）：`TargetIndex::new` 签名变更
+（groups 前置），仓内构造点仅两处 selftest 已同步，仓外
+无构造点（grep 核对）；index_export 格式仍
+`human-target-index/1`（未发布，加 group 行与 label 列）；
+detail target 名与文件名的逐名相等仍靠 pack 期 index
+查名（本节只查 distinct 计数，§8 未列此项）；`unsorted`
+条目语义按类别名解释，现数据全空，若上游语义不同将在
+解码期大声失败后重盘。§8 第 7–9 项未动。改动文件：
+target_index.rt 270→509 行、hb_domain selftest.rt
+464→721 行、pack_assets.rt 646→801 行、inventory_names.rt
+新增 272 行、index_export.rt 79→113 行、hb_tools
+selftest.rt 172→388 行、hb_tools lib.rt +1 行、本台账。
+全部单文件 ≤1000 行。
