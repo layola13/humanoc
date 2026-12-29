@@ -29,7 +29,13 @@ ocaml tools/humanoc.ml mcp      # MCP stdio server
 ```
 bob 定位：`--bob PATH` > `$BOB` > `~/workspace/slabob/build-daxiong/bob`
 （存在时）> PATH 上的 `bob`。hb_cli 定位：`--hb-cli PATH` > `$HB_CLI`
-> 仓根 `build/hb_cli`。
+> 仓根 `build/hb_cli`。MCP `tools/list` 与 `human_spec` 同源：
+后者真返回工具目录（15）、部件 kind（11，eye 必须绑骨）、
+`.humanoc` 工程格式（键/part 形/网格后缀/默认值）、Inspector
+种子参数（4，域参数尚未合并，摘要内明示）与 bob 原语台账
+（149 = Used 14 / Known 106 / Never 29），全部由代码强制执行的
+同一批表渲染，不另维护一份清单；其余 App 依赖工具仍大声
+not-implemented，不假成功。
 
 build 现为工程文件声明部件的烟雾形态：`.humanoc` 工程
 （schema `humanoc-project/1`，行式 key=value）以多行

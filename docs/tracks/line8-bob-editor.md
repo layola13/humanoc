@@ -323,3 +323,57 @@ flag 错位（args）。
   schema、humanoit 55 未复核。真差异本节无新扫描；回退 0
   （待协调者编译/selftest/build smoke 复跑确认 verify ok
   (3 parts) 后定版）。
+
+## 11. MCP human_spec 真摘要（2026-12-29，未编译、未 commit）
+
+选可测者：human_spec 是纯目录数据、无需 App/IO，故先于 doctor
+资产包检查（资产包格式未定，不臆造检查）。此前 human_spec 与
+其余 App 依赖工具同走 not-implemented；本节起真返回 MCP
+`content` 文本摘要 + `structuredContent` + `isError:false`，
+grant 门（ReadOnly）与 64KiB/24MiB 上限不变。摘要不另维护
+清单，全部由代码强制执行的同一批表渲染：
+
+- 工具目录：`automation::TOOLS` 15 个（name/group/description/
+  readOnly/destructive/openWorld/minGrant），与 tools/list 同源；
+  `grant_name` 新置于 automation（read_only/write/export）。
+- 部件 kind：`snapshot::PART_KINDS` 改 pub，11 个全列；
+  `EYE_REQUIRES_BIND_BONE=true` 常量由 validate() 消费并由
+  摘要报告（发现面不比执行门宽松）。
+- 工程格式：project.rt 新增同源常量并改解析器消费——
+  `PROJECT_KEYS` 7 键（解析前加门：表外键大声失败，表内无
+  match 臂亦落 unknown，不单边漂移）、`PROJECT_PART_FORMAT`、
+  `WHOLE_POSE_BONES="-"`、`PROJECT_MESH_EXTS` 7 后缀、默认值
+  （character_id 1 / topology mpfb-base/1 / params_hash
+  unhashed / height 1.7 / clip idle / poseClip none / rig
+  biped）+ schema/extension。part 字段数错误信息改报
+  PROJECT_PART_FORMAT 原文。
+- 参数：editor `PARAMS` 种子 4 个（id/label/group/widget/
+  min/max/default/unit，数值经 pipe_writer::fmt_num，非有限
+  大声失败）；`parameterScope` 明示仅线8种子表、域参数未合并，
+  不冒充全参数面。
+- bob 原语：primitives 台账计数 149 = Used 14 / Known 106 /
+  Never 29（count_by_use 现算）+ Used 名单（load/bind/...）；
+  Never 名单不列（摘要不给 del 等发射暗示）。
+- 上限：maxInputBytes 65536 / maxOutputBytes 25165824 同常量。
+
+负向/同源探针（进 selftest，待协调者编译真跑）：human_spec
+ReadOnly 真成功（id 回显、structuredContent、isError:false、
+无 not-implemented）；四计数由表长/count_by_use 推导断言不写死；
+每个工具名（引号形）同现于 human_spec 与 tools/list、每个
+kind/工程键/参数 id 同现于摘要；`"del"` 不出现、`"load"` 出现；
+未知工具 human_nope（Export grant）仍 unknown tool 且无
+structuredContent；human_list_controls 仍 not-implemented 不借
+human_spec 成功；human_build ReadOnly grant 门既有探针不变；
+project 默认值探针（schema+part-only 工程取全部默认值）；
+grant_name 三值探针。
+
+### 计数（线8独立口径）
+- MCP 真 handler：0/15 → 1/15（human_spec）；其余 14 个仍
+  loud not-implemented（hb_app 组装 blocked 不变）。
+- 摘要覆盖：工具 15/15、kind 11/11、工程键 7/7、网格后缀
+  7/7、种子参数 4/4、原语计数 149（14/106/29 现算）。
+- 文件：mcp.rt 272→588 行、project.rt 441→495、snapshot.rt
+  493→501、automation.rt 180→196（均 ≤1000）；README/SKILL
+  同步口径。doctor 资产包检查未做（格式未定，留待资产包
+  落地节）；真差异本节无新扫描；回退 0（待协调者编译/
+  selftest + MCP 真入口 tools/call human_spec 复跑后定版）。

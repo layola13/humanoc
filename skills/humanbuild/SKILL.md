@@ -13,7 +13,15 @@ doctor-check/spec-argv/build-pipe/verify-check):
     ocaml tools/humanoc.ml mcp      # MCP stdio server
 
 bob resolves via --bob > $BOB > ~/workspace/slabob/build-daxiong/bob
-> PATH; hb_cli via --hb-cli > $HB_CLI > build/hb_cli. Build today is
+> PATH; hb_cli via --hb-cli > $HB_CLI > build/hb_cli. MCP tools/list
+and human_spec share one source: human_spec really returns the tool
+catalog (15), part kinds (11; eye parts must bind a bone), the
+.humanoc project format (keys/part shape/mesh extensions/defaults),
+the Inspector seed parameters (4; domain parameters not merged yet,
+stated in the summary) and the bob primitive ledger (149 = 14 used /
+106 known / 29 never), all rendered from the same tables the code
+enforces; other App-dependent tools still fail loudly as
+not-implemented. Build today is
 the declared-parts smoke shape: a .humanoc project (schema
 humanoc-project/1, line key=value, one
 part=name:file:preset:r,g,b[:bones[:kind]] line per part; bones is
