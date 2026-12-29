@@ -209,3 +209,52 @@ iris 763 / eye_motion 340 / face_params 866 / selftest 279），
 估值不变。回退风险：新代码未编译，语法/类型问题靠协调者
 串行编译暴露；已一致项未改语义（whiten_shade 仅注释、
 sclera_tint 本体未动、门控为新增函数）。
+
+## lid 通道缺席掩码（本节，未编译、未 commit）
+
+二选一取 lid 缺席掩码：ocular 场权重/位移依赖基模坐标/权重
+绑定（线 5 接口），不自包含，维持未覆盖登记；lid 缺席是
+eyeChannels 的纯标量门控，自包含。学算法/参数组织，不拿资产/
+固定索引；rig 通道名 stem（`eye<stem><L|R>`）为组织转写，
+rig 实际命名由线 4/5 绑定，改名时用 with/without/from_stem
+构建掩码，不依赖名字解析。
+
+落码（eye_motion.rt，lid_channels 改委托 all() 保等价）：
+
+- `lid_channel_list!` X-macro 单源 12 通道（序同参考 lookup
+  表与 LidBase 字段）：LookLeft/LookRight/LookDown/LookUp/
+  Blink/Widen/Relax/LowerLidUp/CheekRaise/SquintInner/
+  UpperLidUp/LowerLidDown；生成 LidChannel/LID_CHANNELS/
+  LID_CHANNEL_STEMS/LID_CHANNEL_COUNT=12、stem/bit/from_stem
+  （未知 stem 大声失败）。
+- `LidChannelMask`（按眼，左右可不对称）：all/none/with/
+  without/contains/present_count/from_rig_names（精确匹配
+  `eye<stem><L|R>`；异侧/无后缀/长侧名/错大小写/未知名字
+  均算缺席，重复幂等，同参考 indexOf 语义）。
+- `lid_channels_masked` + `lid_pair_channels_masked`，语义
+  逐条对参考：steer 对（左右/上下）任一缺席整对不写；
+  Blink 缺席时 open=1（非 1−base.blink）且 Blink 槽不写；
+  cheek/squint/lower-lid gather 与 widen/relax/upper/lower
+  handoff 逐通道门控，handoff 仍用 frame.blink（与 Blink
+  通道在否无关）；缺席通道输出保留 authored base 原值。
+  系数提为常数：gaze drop .055、gather .12/.09/.16。
+- lib.rt systems 登记 lid_channels_masked。
+
+探针（selftest check 88→121 处，+33）：通道数/stem/未知
+stem 失败、all/none/with/without 幂等、名字构建左右不对称
+与四类近失、all()≡lid_channels、none()≡base 原样、steer
+对原子（缺右冻左右、缺上冻上下）、Blink 缺席 open=1 数值
+（look_right .2 vs 在席 .04、cheek .12 vs .024）+槽不写+
+handoff 照常、逐通道门控（缺席 cheek/widen/lower-lid 保
+authored、在席 relax/squint 照常）、双侧掩码不对称。
+
+计数：注册参数仍 268（lid 通道是 rig 通道非滑杆，不计入；
+通道表 12/眼）；本 crate 6 文件 3,066 行（lib 52 /
+eye_params 453 / iris 763 / eye_motion 540 / face_params 866 /
+selftest 392），均 ≤1000。本节 +314 行（eye_motion +200、
+selftest +113、lib +1）。
+
+残余：未编译（任务禁令），语法/类型靠协调者串行编译暴露；
+ocular 场权重与位移、颌场、颊容积求解、ageFolds、anatomy
+特殊场、眉肌纤维求解本体仍未覆盖；VERGENCE_CHANNEL_PER_RAD
+估值与缓/舍清单不变。lid 缺席掩码自未覆盖清单移除。
