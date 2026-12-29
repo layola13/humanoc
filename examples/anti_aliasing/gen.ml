@@ -1,4 +1,4 @@
-(* Bevy examples/3d/anti_aliasing.rs -> OBJ parts (MIT/Apache
+(* Bevy examples/3d/anti_aliasing.rs -> GLB parts (MIT/Apache
    upstream). Semantics copied: Plane3d 20x20 srgb(0.1,0.2,0.1),
    five Cuboid(0.25^3) at (i*0.25-1, 0.125, -i*0.5) i=0..4 with
    the 8-colour uv_debug_texture palette, FlightHelmet glTF at
@@ -11,7 +11,11 @@
    at the helmet's place/scale, NOT the asset.
    Bevy y-up -> bob z-up: (x,y,z) -> (x,-z,y). The flat plane
    gets 0.02 thickness so bob sees a closed solid.
-   Run: ocaml examples/anti_aliasing/gen.ml (OBJs beside itself) *)
+   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   run with cwd = this directory:
+   (cd examples/anti_aliasing && ocaml gen.ml)
+   Generated .glb parts are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
 
 let pi = 4.0 *. atan 1.0
 let dir = Filename.dirname Sys.argv.(0)
@@ -43,20 +47,61 @@ let orient m =
     | _ -> acc) 0. m.faces in
   if vol < 0. then m.faces <- List.map List.rev m.faces
 
-let write_obj name m =
+(* GLB part via tools/glb.ml: same verts/faces the OBJ writer
+   emitted, with normals averaged across faces meeting at <60
+   degrees (smooth curved surfaces) and split at sharper creases
+   (flat box/prism faces); degenerate faces (sphere poles, cone
+   tip) fall back to the centroid direction for their normal. *)
+let write_glb name m =
   orient m;
-  let oc = open_out (Filename.concat dir name) in
-  List.iter (fun (x, y, z) -> Printf.fprintf oc "v %.6f %.6f %.6f\n" x y z)
-    (List.rev m.verts);
-  List.iter
-    (fun f ->
-      output_string oc "f";
-      List.iter (Printf.fprintf oc " %d") f;
-      output_char oc '\n')
-    (List.rev m.faces);
-  close_out oc;
-  Printf.printf "%s: %d verts %d faces\n" name m.nverts
-    (List.length m.faces)
+  let vs = Array.of_list (List.rev m.verts) in
+  let nv = Array.length vs in
+  let (cx, cy, cz) =
+    let (sx, sy, sz) =
+      Array.fold_left
+        (fun (ax, ay, az) (x, y, z) -> (ax +. x, ay +. y, az +. z))
+        (0., 0., 0.) vs in
+    (sx /. float nv, sy /. float nv, sz /. float nv) in
+  let sub (a, b, c) (d, e, f) = (a -. d, b -. e, c -. f) in
+  let add (a, b, c) (d, e, f) = (a +. d, b +. e, c +. f) in
+  let cross (a, b, c) (d, e, f) =
+    (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d) in
+  let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f in
+  let norm_or fallback v =
+    let l = sqrt (dot v v) in
+    if l < 1e-12 then fallback
+    else let (x, y, z) = v in (x /. l, y /. l, z /. l) in
+  let emitted = ref [] in (* (id, src idx, pos, normal sum), reversed *)
+  let next_id = ref 0 in
+  let corner idx fn =
+    let rec find = function
+      | [] ->
+          let e = (!next_id, idx, vs.(idx - 1), ref fn) in
+          incr next_id; emitted := e :: !emitted; e
+      | ((_, i, _, sum) as e) :: _ when i = idx
+          && dot (norm_or fn !sum) fn > 0.5 ->
+          sum := add !sum fn; e
+      | _ :: rest -> find rest in
+    let (id, _, _, _) = find !emitted in id in
+  let triangles =
+    List.map
+      (fun f -> match f with
+         | [ a; b; c ] ->
+             let fn =
+               norm_or
+                 (norm_or (0., 0., 1.) (sub vs.(a - 1) (cx, cy, cz)))
+                 (cross (sub vs.(b - 1) vs.(a - 1))
+                    (sub vs.(c - 1) vs.(a - 1))) in
+             (corner a fn, corner b fn, corner c fn)
+         | _ -> failwith ("write_glb " ^ name ^ ": non-triangle face"))
+      (List.rev m.faces) in
+  let vertices =
+    List.map
+      (fun (_, _, pos, sum) ->
+         (pos, norm_or (norm_or (0., 0., 1.) (sub pos (cx, cy, cz))) !sum))
+      (List.rev !emitted) in
+  Glb.write (Filename.concat dir name) vertices triangles;
+  Printf.printf "%s: %d verts %d faces\n" name nv (List.length m.faces)
 
 (* axis-aligned box, centre + full size, Bevy coords *)
 let box cx cy cz sx sy sz =
@@ -111,13 +156,13 @@ let ring cx cy cz big_r small_r =
   m
 
 let () =
-  write_obj "plane.obj" (box 0. (-0.01) 0. 20. 0.02 20.);
+  write_glb "plane.glb" (box 0. (-0.01) 0. 20. 0.02 20.);
   for i = 0 to 4 do
-    write_obj (Printf.sprintf "cube%d.obj" i)
+    write_glb (Printf.sprintf "cube%d.glb" i)
       (box (float i *. 0.25 -. 1.) 0.125 (-. float i *. 0.5)
          0.25 0.25 0.25)
   done;
   (* FlightHelmet proxy at origin, ~0.35 tall like the asset *)
-  write_obj "helmet_dome.obj" (ellipsoid 0. 0.17 0. 0.15 0.18 0.16);
-  write_obj "helmet_visor.obj" (box 0. 0.20 0.145 0.20 0.11 0.05);
-  write_obj "helmet_rim.obj" (ring 0. 0.045 0. 0.155 0.018)
+  write_glb "helmet_dome.glb" (ellipsoid 0. 0.17 0. 0.15 0.18 0.16);
+  write_glb "helmet_visor.glb" (box 0. 0.20 0.145 0.20 0.11 0.05);
+  write_glb "helmet_rim.glb" (ring 0. 0.045 0. 0.155 0.018)

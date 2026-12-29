@@ -1,4 +1,4 @@
-(* Bevy examples/3d/3d_shapes.rs -> OBJ parts (MIT/Apache upstream).
+(* Bevy examples/3d/3d_shapes.rs -> GLB parts (MIT/Apache upstream).
    Semantics copied: 9 default 3D shapes (Cuboid, Tetrahedron,
    Capsule3d, Torus, Cylinder, Cone, ConicalFrustum, Sphere ico,
    Sphere uv) in a row x in [-7,7], y=2, z=+2.5; 7 Extrusion::new(_,
@@ -12,7 +12,10 @@
    Blocked upstream bits (no bob/project surface): uv_debug_texture
    material (approximated by distinct matte colours per part),
    space-key wireframe toggle + its UI text.
-   Run: ocaml examples/3d_shapes/gen.ml  (writes OBJs beside itself) *)
+   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   run with cwd = this directory: (cd examples/3d_shapes && ocaml gen.ml)
+   Generated .glb parts are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
 
 let pi = 4.0 *. atan 1.0
 let dir = Filename.dirname Sys.argv.(0)
@@ -49,20 +52,61 @@ let orient m =
     | _ -> acc) 0. m.faces in
   if vol < 0. then m.faces <- List.map List.rev m.faces
 
-let write_obj name m =
+(* GLB part via tools/glb.ml: same verts/faces the OBJ writer
+   emitted, with normals averaged across faces meeting at <60
+   degrees (smooth curved surfaces) and split at sharper creases
+   (flat box/prism faces); degenerate faces (sphere poles, cone
+   tip) fall back to the centroid direction for their normal. *)
+let write_glb name m =
   orient m;
-  let oc = open_out (Filename.concat dir name) in
-  List.iter (fun (x, y, z) -> Printf.fprintf oc "v %.6f %.6f %.6f\n" x y z)
-    (List.rev m.verts);
-  List.iter
-    (fun f ->
-      output_string oc "f";
-      List.iter (Printf.fprintf oc " %d") f;
-      output_char oc '\n')
-    (List.rev m.faces);
-  close_out oc;
-  Printf.printf "%s: %d verts %d faces\n" name
-    (List.length m.verts) (List.length m.faces)
+  let vs = Array.of_list (List.rev m.verts) in
+  let nv = Array.length vs in
+  let (cx, cy, cz) =
+    let (sx, sy, sz) =
+      Array.fold_left
+        (fun (ax, ay, az) (x, y, z) -> (ax +. x, ay +. y, az +. z))
+        (0., 0., 0.) vs in
+    (sx /. float nv, sy /. float nv, sz /. float nv) in
+  let sub (a, b, c) (d, e, f) = (a -. d, b -. e, c -. f) in
+  let add (a, b, c) (d, e, f) = (a +. d, b +. e, c +. f) in
+  let cross (a, b, c) (d, e, f) =
+    (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d) in
+  let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f in
+  let norm_or fallback v =
+    let l = sqrt (dot v v) in
+    if l < 1e-12 then fallback
+    else let (x, y, z) = v in (x /. l, y /. l, z /. l) in
+  let emitted = ref [] in (* (id, src idx, pos, normal sum), reversed *)
+  let next_id = ref 0 in
+  let corner idx fn =
+    let rec find = function
+      | [] ->
+          let e = (!next_id, idx, vs.(idx - 1), ref fn) in
+          incr next_id; emitted := e :: !emitted; e
+      | ((_, i, _, sum) as e) :: _ when i = idx
+          && dot (norm_or fn !sum) fn > 0.5 ->
+          sum := add !sum fn; e
+      | _ :: rest -> find rest in
+    let (id, _, _, _) = find !emitted in id in
+  let triangles =
+    List.map
+      (fun f -> match f with
+         | [ a; b; c ] ->
+             let fn =
+               norm_or
+                 (norm_or (0., 0., 1.) (sub vs.(a - 1) (cx, cy, cz)))
+                 (cross (sub vs.(b - 1) vs.(a - 1))
+                    (sub vs.(c - 1) vs.(a - 1))) in
+             (corner a fn, corner b fn, corner c fn)
+         | _ -> failwith ("write_glb " ^ name ^ ": non-triangle face"))
+      (List.rev m.faces) in
+  let vertices =
+    List.map
+      (fun (_, _, pos, sum) ->
+         (pos, norm_or (norm_or (0., 0., 1.) (sub pos (cx, cy, cz))) !sum))
+      (List.rev !emitted) in
+  Glb.write (Filename.concat dir name) vertices triangles;
+  Printf.printf "%s: %d verts %d faces\n" name nv (List.length m.faces)
 
 let ring m n r y =
   Array.init n (fun i ->
@@ -195,30 +239,30 @@ let () =
   let at x z = new_mesh (x, 2., z) rot in
   (* ground: Plane3d 50x50, thin solid, top at y=0, no rotation *)
   let g = new_mesh (0., -0.01, 0.) 0. in
-  box g 50. 0.02 50.; write_obj "ground.obj" g;
-  let m = at (shape_x 0) 2.5 in box m 1. 1. 1.; write_obj "cuboid.obj" m;
-  let m = at (shape_x 1) 2.5 in tetrahedron m; write_obj "tetrahedron.obj" m;
-  let m = at (shape_x 2) 2.5 in capsule m 0.5 0.5; write_obj "capsule3d.obj" m;
-  let m = at (shape_x 3) 2.5 in torus m 0.5 0.25; write_obj "torus.obj" m;
-  let m = at (shape_x 4) 2.5 in tube m 48 0.5 0.5 0.5; write_obj "cylinder.obj" m;
-  let m = at (shape_x 5) 2.5 in tube m 48 0.5 0.0 0.5; write_obj "cone.obj" m;
+  box g 50. 0.02 50.; write_glb "ground.glb" g;
+  let m = at (shape_x 0) 2.5 in box m 1. 1. 1.; write_glb "cuboid.glb" m;
+  let m = at (shape_x 1) 2.5 in tetrahedron m; write_glb "tetrahedron.glb" m;
+  let m = at (shape_x 2) 2.5 in capsule m 0.5 0.5; write_glb "capsule3d.glb" m;
+  let m = at (shape_x 3) 2.5 in torus m 0.5 0.25; write_glb "torus.glb" m;
+  let m = at (shape_x 4) 2.5 in tube m 48 0.5 0.5 0.5; write_glb "cylinder.glb" m;
+  let m = at (shape_x 5) 2.5 in tube m 48 0.5 0.0 0.5; write_glb "cone.glb" m;
   let m = at (shape_x 6) 2.5 in tube m 48 0.5 0.25 0.5;
-  write_obj "conical_frustum.obj" m;
-  let m = at (shape_x 7) 2.5 in sphere m 0.5 12 8; write_obj "sphere_ico.obj" m;
-  let m = at (shape_x 8) 2.5 in sphere m 0.5 32 18; write_obj "sphere_uv.obj" m;
+  write_glb "conical_frustum.glb" m;
+  let m = at (shape_x 7) 2.5 in sphere m 0.5 12 8; write_glb "sphere_ico.glb" m;
+  let m = at (shape_x 8) 2.5 in sphere m 0.5 32 18; write_glb "sphere_uv.glb" m;
   let m = at (extr_x 0) (-2.5) in
   prism m [ (-0.5, -0.5); (0.5, -0.5); (0.5, 0.5); (-0.5, 0.5) ];
-  write_obj "extr_rectangle.obj" m;
+  write_glb "extr_rectangle.glb" m;
   let m = at (extr_x 1) (-2.5) in prism m (capsule2d_pts 0.5 0.5);
-  write_obj "extr_capsule2d.obj" m;
+  write_glb "extr_capsule2d.glb" m;
   let m = at (extr_x 2) (-2.5) in annulus_prism m 0.25 0.5;
-  write_obj "extr_annulus.obj" m;
+  write_glb "extr_annulus.glb" m;
   let m = at (extr_x 3) (-2.5) in prism m (ngon 48 0.5 0.);
-  write_obj "extr_circle.obj" m;
+  write_glb "extr_circle.glb" m;
   let m = at (extr_x 4) (-2.5) in prism m (ellipse_pts 0.5 0.25);
-  write_obj "extr_ellipse.obj" m;
+  write_glb "extr_ellipse.glb" m;
   let m = at (extr_x 5) (-2.5) in prism m (ngon 6 0.5 (pi /. 2.));
-  write_obj "extr_regular_polygon.obj" m;
+  write_glb "extr_regular_polygon.glb" m;
   let m = at (extr_x 6) (-2.5) in
   prism m [ (-0.5, -0.5); (0.5, -0.5); (0., 0.5) ];
-  write_obj "extr_triangle2d.obj" m
+  write_glb "extr_triangle2d.glb" m

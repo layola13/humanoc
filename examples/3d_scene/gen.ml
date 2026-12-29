@@ -1,11 +1,14 @@
-(* Bevy examples/3d/3d_scene.rs -> OBJ parts (MIT/Apache upstream).
+(* Bevy examples/3d/3d_scene.rs -> GLB parts (MIT/Apache upstream).
    Semantics copied: Circle::new(4.0) white base rotated -PI/2 about
    X (flat on ground), Cuboid::new(1,1,1) srgb(124,144,255) at
    (0,0.5,0); PointLight (4,8,4) and Camera3d (-2.5,4.5,9) looking
    at origin live in 3d_scene.humanoc. Bevy is y-up/z-toward-camera;
    bob is z-up/y-away, so vertices map (x,y,z) -> (x,-z,y).
    The flat circle gets 0.02 thickness so bob sees a closed solid.
-   Run: ocaml examples/3d_scene/gen.ml  (writes OBJs beside itself) *)
+   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   run with cwd = this directory: (cd examples/3d_scene && ocaml gen.ml)
+   Generated .glb parts are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
 
 let pi = 4.0 *. atan 1.0
 let dir = Filename.dirname Sys.argv.(0)
@@ -38,20 +41,61 @@ let orient m =
     | _ -> acc) 0. m.faces in
   if vol < 0. then m.faces <- List.map List.rev m.faces
 
-let write_obj name m =
+(* GLB part via tools/glb.ml: same verts/faces the OBJ writer
+   emitted, with normals averaged across faces meeting at <60
+   degrees (smooth curved surfaces) and split at sharper creases
+   (flat box/prism faces); degenerate faces (sphere poles, cone
+   tip) fall back to the centroid direction for their normal. *)
+let write_glb name m =
   orient m;
-  let oc = open_out (Filename.concat dir name) in
-  List.iter (fun (x, y, z) -> Printf.fprintf oc "v %.6f %.6f %.6f\n" x y z)
-    (List.rev m.verts);
-  List.iter
-    (fun f ->
-      output_string oc "f";
-      List.iter (Printf.fprintf oc " %d") f;
-      output_char oc '\n')
-    (List.rev m.faces);
-  close_out oc;
-  Printf.printf "%s: %d verts %d faces\n" name
-    (List.length m.verts) (List.length m.faces)
+  let vs = Array.of_list (List.rev m.verts) in
+  let nv = Array.length vs in
+  let (cx, cy, cz) =
+    let (sx, sy, sz) =
+      Array.fold_left
+        (fun (ax, ay, az) (x, y, z) -> (ax +. x, ay +. y, az +. z))
+        (0., 0., 0.) vs in
+    (sx /. float nv, sy /. float nv, sz /. float nv) in
+  let sub (a, b, c) (d, e, f) = (a -. d, b -. e, c -. f) in
+  let add (a, b, c) (d, e, f) = (a +. d, b +. e, c +. f) in
+  let cross (a, b, c) (d, e, f) =
+    (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d) in
+  let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f in
+  let norm_or fallback v =
+    let l = sqrt (dot v v) in
+    if l < 1e-12 then fallback
+    else let (x, y, z) = v in (x /. l, y /. l, z /. l) in
+  let emitted = ref [] in (* (id, src idx, pos, normal sum), reversed *)
+  let next_id = ref 0 in
+  let corner idx fn =
+    let rec find = function
+      | [] ->
+          let e = (!next_id, idx, vs.(idx - 1), ref fn) in
+          incr next_id; emitted := e :: !emitted; e
+      | ((_, i, _, sum) as e) :: _ when i = idx
+          && dot (norm_or fn !sum) fn > 0.5 ->
+          sum := add !sum fn; e
+      | _ :: rest -> find rest in
+    let (id, _, _, _) = find !emitted in id in
+  let triangles =
+    List.map
+      (fun f -> match f with
+         | [ a; b; c ] ->
+             let fn =
+               norm_or
+                 (norm_or (0., 0., 1.) (sub vs.(a - 1) (cx, cy, cz)))
+                 (cross (sub vs.(b - 1) vs.(a - 1))
+                    (sub vs.(c - 1) vs.(a - 1))) in
+             (corner a fn, corner b fn, corner c fn)
+         | _ -> failwith ("write_glb " ^ name ^ ": non-triangle face"))
+      (List.rev m.faces) in
+  let vertices =
+    List.map
+      (fun (_, _, pos, sum) ->
+         (pos, norm_or (norm_or (0., 0., 1.) (sub pos (cx, cy, cz))) !sum))
+      (List.rev !emitted) in
+  Glb.write (Filename.concat dir name) vertices triangles;
+  Printf.printf "%s: %d verts %d faces\n" name nv (List.length m.faces)
 
 (* axis-aligned box, centre + full size, Bevy coords *)
 let box cx cy cz sx sy sz =
@@ -87,5 +131,5 @@ let disc r =
   m
 
 let () =
-  write_obj "base.obj" (disc 4.0);
-  write_obj "cube.obj" (box 0. 0.5 0. 1. 1. 1.)
+  write_glb "base.glb" (disc 4.0);
+  write_glb "cube.glb" (box 0. 0.5 0. 1. 1. 1.)
