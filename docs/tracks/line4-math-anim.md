@@ -30,8 +30,8 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 
 | # | 源 | 处置 | 目标 |
 |---|---|---|---|
-| 1 | bevy_math Vec3 (glam 转发) | 取（缩减至 Transform/曲线所需） | hb_math/vec3.rt |
-| 2 | bevy_math Quat (glam 转发) | 取（axis-angle/euler XYZ/mul/slerp/nlerp/from_rotation_arc/basis→quat，§6） | hb_math/quat.rt |
+| 1 | bevy_math Vec3 (glam 转发) | 取（缩减至 Transform/曲线所需；angle_between/rotate_towards §7） | hb_math/vec3.rt |
+| 2 | bevy_math Quat (glam 转发) | 取（axis-angle/euler XYZ/mul/slerp/nlerp/from_rotation_arc/basis→quat §6、angle_between/rotate_towards §7） | hb_math/quat.rt |
 | 3 | bevy_math Mat3/Mat4/Affine3A | 舍（bob Mat 已有几何侧；ECS 侧 TRS 分解形） | — 残余见 §3 |
 | 4 | bevy_math Dir2/3/4、Rotation2d、compass、rects、aspect_ratio | 舍（渲染/UI 向，人体域不用） | — |
 | 5 | bevy_math common_traits VectorSpace/StableInterpolate | 舍（泛型 trait 面；标量/Vec3/Quat 具体实现替代，禁反射同理不做动态分发） | — |
@@ -59,9 +59,9 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 
 | 文件 | 行数 |
 |---|---|
-| crates/hb_math/src/lib.rt（含 selftest） | 489 |
-| crates/hb_math/src/vec3.rt | 116 |
-| crates/hb_math/src/quat.rt | 319 |
+| crates/hb_math/src/lib.rt（含 selftest） | 767 |
+| crates/hb_math/src/vec3.rt | 212 |
+| crates/hb_math/src/quat.rt | 388 |
 | crates/hb_math/src/scalar.rt | 320 |
 | crates/hb_math/src/transform.rt | 686 |
 | crates/hb_anim/src/lib.rt（含 selftest） | 389 |
@@ -70,7 +70,7 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 | crates/hb_anim/src/layers.rt | 334 |
 | crates/hb_anim/src/human_curves.rt | 213 |
 | crates/hb_anim/src/fixed.rt | 145 |
-| 合计 | 3,523 |
+| 合计 | 3,966 |
 
 scalar.rt 为 canonical 合并件（四插件本地 scalar 副本合并，eye 为超集：
 Real f64/MaybeNan、trig/exp、sat/clamp/lerp/smooth/bell/hypot2、LCG、
@@ -79,12 +79,12 @@ Invalid、V3），非 bevy 转写，P2 一并扫描（见 §4）。
 台账（分母 24 条映射条目）：取 15 条（#1,2,7,8,9,11,12,13,14,15,17,20,
 21,23,24，其中 #11/#21 为语义并入）、部分取 1 条（#18 Repeat 取/Player 舍）、
 舍 8 条（#3,4,5,6,10,16,19,22）。blocked 见 §3/§4，
-真差异/回退见 §4/§5 P2 计数、§6 本节。单文件最大 686 行 ≤1000（AGENTS.md 现行上限）。
+真差异/回退见 §4/§5/§6/§7。单文件最大 767 行 ≤1000（AGENTS.md 现行上限）。
 全 Rattle、无 Python、无反射（通道/层以名字符串
 + 注册表解析，无类型内省、无动态分发）。
 
-自测（协调者编译环执行）：hb_math::selftest 26 检查（13 + P2 新增 3
-+ P2 第二轮新增 4 + §6 新增 6）、hb_anim::selftest 20 检查（13 + P2 新增 4
+自测（协调者编译环执行）：hb_math::selftest 32 检查（13 + P2 新增 3
++ P2 第二轮新增 4 + §6 新增 6 + §7 新增 6）、hb_anim::selftest 20 检查（13 + P2 新增 4
 + P2 第二轮新增 3），含负向探针：零缩放、
 非单位轴、非均匀缩放逆、层级环、父越界、重复键时、未知 blend、坏 schema、
 零 dt/负步时（StepContext）、mask 泄漏、未烘焙轨道发射、repeat 层发射。
@@ -276,7 +276,7 @@ human-curves JSON 数值/转义/重复键面无新差异；层时长取末键时
   rotate_towards：需 Mat3→Quat 或弧旋转，未写（无编译验证下
   不加未测数学）；gaze/头部朝向若需，下一节直接写+测。
   （§6 已落地 look_at/look_to/align/from_rotation_arc；
-  angle_between/rotate_towards 仍未写。）
+  §7 已落地 angle_between/rotate_towards，本项清零。）
 - mark_dirty_subtree 越界 root 回 0 与「全已 dirty」不可区分：
   签名 usize 无 Result，API 局限登记（propagate 侧已校验）。
 - adaptors 余项（Constant=Track::constant 已覆盖；Function/
@@ -351,8 +351,67 @@ arc 四分之一/同向恒等/模长忽略；arc 反向回退钉死 + 近反向 
 align 循环/非正交次轴像 (0.7071,0.5,0.5)/align≡look_to；
 退化九情形大声拒 + 失败不改 self。
 
-残余（不变/新增登记）：angle_between/rotate_towards 仍未写
-（§5 blocked 余项）；GlobalTransform 无 look/align 形
+残余（不变/新增登记）：angle_between/rotate_towards 已于 §7
+落地（§5 blocked 余项清零）；GlobalTransform 无 look/align 形
 （bevy 亦只有 Transform 形，需要时经 compute_transform 转换）；
 up 近平行但残差 >1e-6 时照常构造（精度随残差减小而降，
 调用方对 gaze 极角应自设阈值）。
+
+## 7. angle_between / rotate_towards（2026-12-29 直接写小节）
+
+打法同 §6：直接写 + 数值探针，协调者编译环编测（本节未编译、
+未 git，按任务令）。只动 hb_math（vec3/quat/lib）与本台账，
+hb_anim 无改动。分母仍 24 条映射条目（#1/#2 内补齐，非新增
+条目）；§5 blocked 末项 angle_between/rotate_towards 清零。
+
+产出（+443 行：vec3.rt 116→212、quat.rt 319→388、
+lib.rt 489→767；hb_math selftest 26→32 检查）：
+
+- `Vec3::try_angle_between(o) -> Option<f32>` ∈ [0, π]：
+  atan2(|cross|, dot)，非 glam 的 acos(dot)——f32 下 acos 在
+  <~5e-4 rad 时 dot 舍入为 1.0 全失精度，atan2 在 0/π 两端
+  均准。模长忽略（先归一化，巨大/极小有限向量亦可）。
+- `Vec3::try_rotate_towards(to, max_angle_rad) -> Option<Vec3>`：
+  方向形，模长忽略、结果单位长（gaze/头部朝向用，调用方
+  自行缩放）；沿最短弧转 min(夹角, max)，到达即精确返回
+  归一化 target，max=0 返回归一化 self。行进方向取残差
+  target - from·cos 归一化，结果 from·cos(step)+travel·sin(step)。
+- `Quat::try_angle_between(o) -> Option<f32>` ∈ [0, π]：
+  相对旋转 self⁻¹·o 的 2·atan2(|vec|, |w|)，非 glam 的
+  2·acos(|dot|)（同上小角精度）；q 与 -q 夹角 0，模长忽略。
+- `Quat::try_rotate_towards(target, max_angle_rad) ->
+  Option<Quat>`：相对旋转翻号取短路（-target 与 target 行进
+  一致）后按步角缩放、右乘 self·step；到达精确返回归一化
+  target（符号如给定），max=0 返回归一化 self。
+- 反向回退轴抽为单一数据源 `Vec3::opposite_arc_axis`
+  （pub(crate)，§6 的 from × basis 规则不变），
+  try_from_rotation_arc 改调用之，行为不变、既有探针钉死。
+
+退化处置（与 glam 的有意分歧，登记）：
+
+- **大声失败** None：任一方向/quat 零或非有限（glam 为
+  NaN）；max_angle 负或非有限（glam 负角反向转、NaN 出
+  NaN）。max_angle = +∞ 亦拒（要全程到达传 π 即可，
+  不接受无界步角掩盖调用方 bug）。
+- **明确回退**：Vec3 恰反向行进方向不唯一，沿 §6 确定性
+  回退轴转（+X 朝 -X 经 +Y、+Z 朝 -Z 经 +X，探针钉死）；
+  距恰反向 ≤1e-6 rad 时残差方向为 f32 噪声，同走回退，
+  路径偏离真最短弧 ≤1e-6 rad。Quat 恰 π 时短路不唯一，
+  轴随 target 符号如给定（identity 朝 rotY(π) 经
+  rotY(π/2)，朝 -rotY(π) 经 rotY(-π/2)），调用方以符号
+  选半转方向。
+
+数值探针（新增 6 检查，期望值手算、协调者编译环验证）：
+Vec3 夹角四分之一/同向 0/反向 π/45°/小角 0.001（容差
+1e-6）/巨大极小模长；Vec3 部分步 45°+余角 π/4、过冲到达、
+零步归一化；Vec3 反向回退双钉死+全步到达+近反向真短路；
+Quat 夹角四分之一/半转/q 与 -q 为 0/小角 0.002/模长忽略/
+对称；Quat 部分步 0.25（+X→(cos.25,0,-sin.25)）+余角
+0.75、过冲到达、零步、-target 同行进、半转符号钉死；
+退化十五情形大声拒。
+
+残余（不变）：Transform 无 rotate_towards 形（bevy 亦无，
+朝向限速经 rotation.try_rotate_towards 或 forward 的 Vec3
+形组合）；GlobalTransform look/align、Affine 剪切等 §3/§5
+残余不变。lib.rt 已 767 行，后续小节探针若再增须先按语义
+拆 selftest（如 selftest.rt），守 1000 行上限。
