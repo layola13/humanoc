@@ -13,8 +13,11 @@
    PerspectiveProjection default). The board is rebuilt
    procedurally with components staged near/mid/far along the
    view axis and neon LEDs at both depth extremes, so the
-   focal plane (~7 m, mid-board) reads even though the blur
-   itself is blocked (see depth_of_field.humanoc).
+   focal plane (~7 m, near board edge) reads sharp against
+   the blurred far rows. Blur is wired for real via the
+   .humanoc aperture=/focus= knobs -> bob camera(aperture=,
+   focus=) thin-lens DoF; conversion + residual blocked
+   items are registered in depth_of_field.humanoc.
    Run: (cd examples/depth_of_field && ocaml gen.ml)
    Parts are GLB (AGENTS.md default) via tools/glb.ml; each part
    is a single connected component (verify rejects multi). *)
@@ -201,15 +204,28 @@ let () =
      # chip/cap/resistor/LED rows staged near (y~-2.1) to far\n\
      # (y~2.1) across the focal plane, hero chip+heatsink at\n\
      # centre, transformer/knob at the depth extremes.\n\
-     # Approximations / blocked (project form = preset+colour,\n\
-     # camera at/look/fov, sun/point/area lights, bloom= only):\n\
-     # - DepthOfField itself (Bokeh/Gaussian modes, focal\n\
-     #   distance, f-number, max_depth): BLOCKED. bob camera()\n\
-     #   has aperture=/focus=, but the .humanoc camera form\n\
-     #   (at:look:fov) has no aperture/focus field and pipe_\n\
-     #   writer emits none, so no blur is faked: near/far rows\n\
-     #   stay sharp, only the depth staging + LED highlights\n\
-     #   that the effect would blur are reproduced.\n\
+     # DepthOfField wired via aperture=/focus= knobs -> bob\n\
+     # camera(aperture=, focus=) thin-lens DoF (project_knobs).\n\
+     # Conversion: focus = focal_distance = 7 m verbatim.\n\
+     # bob aperture is a lens diameter in metres, bevy gives\n\
+     # an f-number: D = f/N. f from bevy default sensor\n\
+     # height 18.66 mm + fov 45 deg: f = 9.33/tan(22.5 deg)\n\
+     # = 22.5 mm, so D = 22.5/0.125 = 180 mm -> aperture=0.18\n\
+     # (deliberately unrealistic upstream, kept 1:1; probe\n\
+     # spp16 board-crop mean |grad| far third 9.54 -> 9.38\n\
+     # -> 8.96 for aperture 0/0.09/0.18, near third flat\n\
+     # 11.35/11.30/11.33: far blurs, focal plane sharp).\n\
+     # Residual blocked / approximations:\n\
+     # - Bokeh vs Gaussian mode, max_circle_of_confusion_\n\
+     #   diameter cap (64 px) and max_depth 14 have no bob\n\
+     #   knob: bob's own thin-lens kernel stands in, so blur\n\
+     #   amount is calibrated by the D=f/N conversion above,\n\
+     #   not pixel-identical to bevy's post-process CoC.\n\
+     # - --fast draws no lens blur (bob warning, fail-closed\n\
+     #   in humanoc verify): this example must render without\n\
+     #   --fast, unlike the other examples; full path tracing\n\
+     #   at --spp 2 + denoise keeps 150 frames tractable\n\
+     #   (spp16 probe frames took ~45 s each under load).\n\
      # - DepthOfFieldExample.glb + CircuitBoardLightmap.hdr:\n\
      #   glTF/lightmap blocked, board approximated; shadow-\n\
      #   casting is bob path tracing's own.\n\
@@ -222,7 +238,7 @@ let () =
      # Regenerate: (cd examples/depth_of_field && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/depth_of_field/depth_of_field.humanoc \\\n\
-     #     --out build/examples/depth_of_field --fast --size 854x480 \\\n\
+     #     --out build/examples/depth_of_field --spp 2 --size 854x480 \\\n\
      #     --frames 150 --fps 30 --render depth_of_field.gif\n\
      schema=humanoc-project/1\n\
      character_id=12\n\
@@ -232,7 +248,9 @@ let () =
      camera=0,-8.25,4.5:0,0,0:45\n\
      light=sun:0.35,0.45,-1:1,0.98,0.94:2.4\n\
      light=area:-3.5,-5,5:0,0,0:0.9,0.95,1:420:6,3.5\n\
-     bloom=0.15\n";
+     bloom=0.15\n\
+     aperture=0.18\n\
+     focus=7\n";
   List.iter (output_string oc) (List.rev !parts);
   close_out oc;
   Printf.printf "depth_of_field: board (%d parts) + depth_of_field.humanoc written\n"
