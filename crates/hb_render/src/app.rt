@@ -1,0 +1,225 @@
+// RenderApp: the render sub-app (bevy_render RenderApp /
+// ExtractSchedule / Render schedule + RenderSystems chain, learned
+// as organisation; the wgpu backend is replaced by bob, see
+// backend.rt). Bevy runs rendering in a sub-app with its own World,
+// fed by an ExtractSchedule that copies from the main World. Here
+// there is no second World and no reflection: RenderApp owns a
+// RenderGraph and consumes one immutable ExtractedScene per frame,
+// walking the RenderSet chain in order and producing a
+// RenderFramePlan (node execution order + sorted phase items).
+// Actually spawning bob is the OCaml driver's job; this crate only
+// ever produces data (plans and argv).
+//
+// Stage chain, adapted from bevy RenderSystems (ExtractCommands ->
+// PrepareMeshes -> CreateViews -> Specialize -> PrepareViews ->
+// Queue -> PhaseSort -> Prepare -> Render -> Cleanup -> PostCleanup)
+// collapsed to the stages a bob-backed renderer really has:
+//   Extract -> Prepare -> Queue -> PhaseSort -> RenderGraph -> Cleanup
+// The chain is one X-macro manifest (render_sets!): enum, name table
+// and order all expand from the single list. No reflection.
+
+use crate::error::{RenderError, RenderResult};
+use crate::extract::ExtractedScene;
+use crate::graph::RenderGraph;
+use crate::phase::{queue_from_extract, sort_phase_items, PhaseItem};
+
+macro_rules! render_sets {
+    ($(($variant:ident, $name:literal, $doc:literal)),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum RenderSet {
+            $($variant),*
+        }
+
+        pub struct RenderSetInfo {
+            pub set: RenderSet,
+            pub name: &'static str,
+            pub doc: &'static str,
+        }
+
+        /// The stage chain in execution order; index == chain position.
+        pub const RENDER_SETS: &[RenderSetInfo] = &[
+            $(RenderSetInfo { set: RenderSet::$variant, name: $name, doc: $doc }),*
+        ];
+
+        impl RenderSet {
+            pub fn name(&self) -> &'static str {
+                let mut i = 0;
+                while i < RENDER_SETS.len() {
+                    if RENDER_SETS[i].set == *self {
+                        return RENDER_SETS[i].name;
+                    }
+                    i += 1;
+                }
+                "unknown" // unreachable: table covers every variant
+            }
+
+            pub fn index(&self) -> usize {
+                let mut i = 0;
+                while i < RENDER_SETS.len() {
+                    if RENDER_SETS[i].set == *self {
+                        return i;
+                    }
+                    i += 1;
+                }
+                RENDER_SETS.len() // unreachable, sorts last if it happens
+            }
+
+            pub fn from_name(name: &str) -> Option<RenderSet> {
+                let mut i = 0;
+                while i < RENDER_SETS.len() {
+                    if RENDER_SETS[i].name == name {
+                        return Some(RENDER_SETS[i].set);
+                    }
+                    i += 1;
+                }
+                None
+            }
+        }
+    };
+}
+
+render_sets! {
+    (Extract, "Extract",
+     "validate the ExtractedScene snapshot; main World is never read past here"),
+    (Prepare, "Prepare",
+     "validate the RenderGraph and fix its topological execution order"),
+    (Queue, "Queue",
+     "visible parts become phase items (shadow/opaque/mask/transparent)"),
+    (PhaseSort, "PhaseSort",
+     "stable phase sort: opaque front-to-back, transparent back-to-front"),
+    (RenderGraph, "RenderGraph",
+     "graph execution intent; bob_fast_render node lowers to bob eval argv"),
+    (Cleanup, "Cleanup",
+     "frame plan sealed, frame counter advances; snapshot dropped by caller"),
+}
+
+pub const RENDER_SET_COUNT: usize = 6;
+
+/// What one RenderApp frame decided, as data. The OCaml driver (next
+/// section) turns the backend argv into a bob process; the plan is
+/// what tests and diagnostics diff.
+#[derive(Drop, Clone, Debug)]
+pub struct RenderFramePlan {
+    /// ExtractedScene.frame this plan was built from.
+    pub frame: u64,
+    /// RenderApp's own frame counter before this frame ran.
+    pub render_frame: u64,
+    /// Stage chain actually walked, in order (always RENDER_SETS).
+    pub sets: Vec<RenderSet>,
+    /// Flattened node execution order (subgraphs expanded, prefixed).
+    pub node_order: Vec<String>,
+    /// Sorted phase items from Queue+PhaseSort.
+    pub phase_items: Vec<PhaseItem>,
+    pub view_count: usize,
+    pub visible_part_count: usize,
+}
+
+/// The render sub-app. Owns the graph; holds no World, no IO, no
+/// clock. Registration (nodes/edges/subgraphs) goes through the
+/// graph and fails loudly on duplicates/unknown names/cycles.
+#[derive(Drop, Clone, Debug)]
+pub struct RenderApp {
+    pub graph: RenderGraph,
+    frame: u64,
+}
+
+impl RenderApp {
+    /// Sub-app with the default bob-fast graph (graph::default_bob_fast).
+    pub fn new() -> RenderResult<RenderApp> {
+        Ok(RenderApp { graph: RenderGraph::default_bob_fast()?, frame: 0 })
+    }
+
+    pub fn with_graph(graph: RenderGraph) -> RenderApp {
+        RenderApp { graph, frame: 0 }
+    }
+
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Run one frame over an extracted snapshot:
+    /// Extract (validate scene) -> Prepare (validate graph, topo
+    /// order) -> Queue -> PhaseSort -> RenderGraph (order sealed
+    /// into the plan) -> Cleanup (counter advances). Any stage
+    /// failing aborts the frame loudly and the counter does not
+    /// advance, so a failed frame is never counted as rendered.
+    pub fn run_frame(&mut self, scene: &ExtractedScene) -> RenderResult<RenderFramePlan> {
+        // Extract boundary: the snapshot is the only input from here.
+        scene.validate()?;
+        // Prepare: graph must be acyclic with known endpoints.
+        let node_order = self.graph.execution_order()?;
+        // Queue + PhaseSort.
+        let queued = queue_from_extract(scene)?;
+        let phase_items = sort_phase_items(&queued)?;
+        // RenderGraph + Cleanup: seal the plan, advance the counter.
+        let mut sets: Vec<RenderSet> = Vec::new();
+        let mut i = 0;
+        while i < RENDER_SETS.len() {
+            sets.push(RENDER_SETS[i].set);
+            i += 1;
+        }
+        let plan = RenderFramePlan {
+            frame: scene.frame,
+            render_frame: self.frame,
+            sets,
+            node_order,
+            phase_items,
+            view_count: scene.views.len(),
+            visible_part_count: scene.visible_part_count(),
+        };
+        self.frame += 1;
+        Ok(plan)
+    }
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+
+    // Manifest chain: count, order, name round-trip, unknown name.
+    if RENDER_SETS.len() != RENDER_SET_COUNT || RENDER_SET_COUNT != 6 {
+        return Err(RenderError::new("selftest: render set count wrong"));
+    }
+    passed += 1;
+    let mut i = 1;
+    while i < RENDER_SETS.len() {
+        if RENDER_SETS[i].set.index() != i
+            || RENDER_SETS[i - 1].set.index() >= RENDER_SETS[i].set.index()
+        {
+            return Err(RenderError::new("selftest: render set chain not ordered"));
+        }
+        i += 1;
+    }
+    passed += 1;
+    if RenderSet::from_name("PhaseSort") != Some(RenderSet::PhaseSort)
+        || RenderSet::from_name("phase_sort").is_some()
+        || RenderSet::RenderGraph.name() != "RenderGraph"
+    {
+        return Err(RenderError::new("selftest: render set name table wrong"));
+    }
+    passed += 1;
+
+    // One frame over the sample scene walks the whole chain and
+    // advances the counter exactly once.
+    let mut app = RenderApp::new()?;
+    let scene = crate::extract::sample_scene();
+    let plan = app.run_frame(&scene)?;
+    if plan.sets.len() != 6 || plan.sets[0] != RenderSet::Extract
+        || plan.sets[5] != RenderSet::Cleanup
+        || plan.frame != scene.frame || plan.render_frame != 0
+        || plan.view_count != 1 || plan.visible_part_count != 3
+        || plan.phase_items.len() != 5 || app.frame() != 1
+    {
+        return Err(RenderError::new("selftest: frame plan wrong"));
+    }
+    passed += 1;
+
+    // A bad snapshot aborts loudly and does not advance the counter.
+    let mut bad = crate::extract::sample_scene();
+    bad.cameras[0].active = false;
+    if app.run_frame(&bad).is_ok() || app.frame() != 1 {
+        return Err(RenderError::new("selftest: bad frame counted as rendered"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}

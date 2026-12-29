@@ -1,0 +1,519 @@
+// Extract snapshot types: the immutable product of the Extract stage.
+//
+// Organisation learned from bevy_render (MIT/Apache-2.0, architecture
+// only, no renderer code): the main World is never read by rendering
+// directly; an Extract step copies the render-relevant state into
+// Extracted* values (bevy's ExtractedCamera / ExtractedView /
+// ExtractedLights), and every later stage (Prepare/Queue/RenderGraph/
+// Cleanup) reads only that snapshot. Here the snapshot is one
+// ExtractedScene value, decoupled from hb_ecs World and from
+// hb_plugins_bob BuildSnapshot: Extract (next section, hb_cli side)
+// fills it from whichever source; hb_render never reaches back.
+//
+// Immutability contract, same precedent as BuildSnapshot: fields are
+// pub for construction, but once built a snapshot is only ever passed
+// by shared reference through RenderApp/backend; nothing in this crate
+// mutates it. A changed scene is a new snapshot with a new frame id.
+//
+// Coordinates are bob's: metres, Z up, f64 (the .pipe world), not
+// bevy's Y-up f32. Alpha/material fields mirror bob mat() vocabulary.
+
+use crate::error::{
+    check_color, check_finite3, check_unit, is_identifier, str_of, RenderError,
+    RenderResult,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlphaMode {
+    /// Fully opaque: Opaque phase, front-to-back.
+    Opaque,
+    /// Alpha-tested (hair cards, lashes): AlphaMask phase.
+    Mask,
+    /// Alpha-blended: Transparent phase, back-to-front.
+    Blend,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExtractedMaterial {
+    pub name: String,
+    /// Bob preset name ("skin", "fabric", ...); "" = plain colour only.
+    pub preset: String,
+    pub color: (f64, f64, f64),
+    pub alpha: f64,
+    pub alpha_mode: AlphaMode,
+    /// Only meaningful for AlphaMode::Mask; validated to [0,1] always.
+    pub alpha_cutoff: f64,
+    pub metallic: Option<f64>,
+    pub roughness: Option<f64>,
+    pub double_sided: bool,
+}
+
+impl ExtractedMaterial {
+    pub fn plain(name: &str, color: (f64, f64, f64)) -> ExtractedMaterial {
+        ExtractedMaterial {
+            name: str_of(name),
+            preset: String::new(),
+            color,
+            alpha: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.0,
+            metallic: None,
+            roughness: None,
+            double_sided: false,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExtractedPart {
+    pub name: String,
+    /// Baked mesh file beside the .pipe (relative, never absolute).
+    pub source_file: String,
+    /// Material name; must resolve inside the same snapshot.
+    pub material: String,
+    /// World-space centre (metres, Z up): phase sort distance origin.
+    pub center: (f64, f64, f64),
+    pub bounds_min: (f64, f64, f64),
+    pub bounds_max: (f64, f64, f64),
+    pub visible: bool,
+    pub cast_shadow: bool,
+    pub lod: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    Area,
+    Point,
+    Spot,
+    Sun,
+}
+
+impl LightKind {
+    /// bob light("area"|"point"|"spot"|"sun", ...) spelling.
+    pub fn bob_name(&self) -> &'static str {
+        match self {
+            LightKind::Area => "area",
+            LightKind::Point => "point",
+            LightKind::Spot => "spot",
+            LightKind::Sun => "sun",
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExtractedLight {
+    pub name: String,
+    pub kind: LightKind,
+    pub at: (f64, f64, f64),
+    /// Aim point. Required for Area/Spot/Sun (bob look=/dir=), a Point
+    /// light may omit it; validate() enforces this, not the writer.
+    pub look: Option<(f64, f64, f64)>,
+    pub color: (f64, f64, f64),
+    /// Watts for Area/Point/Spot; strength for Sun. Must be > 0.
+    pub power: f64,
+    /// Emitter size in metres (area extent / radius); 0 = bob default.
+    pub size: f64,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExtractedCamera {
+    pub name: String,
+    pub at: (f64, f64, f64),
+    pub look: (f64, f64, f64),
+    pub fov_deg: f64,
+    pub ortho: bool,
+    pub active: bool,
+}
+
+/// A view binds one camera to one output size (bevy ExtractedView's
+/// role, minus GPU target state bob owns). Several views may share a
+/// camera; each view's camera must exist and be active.
+#[derive(Drop, Clone, Debug)]
+pub struct ExtractedView {
+    pub name: String,
+    pub camera: String,
+    pub width: u32,
+    pub height: u32,
+    pub clear_color: (f64, f64, f64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExtractedScene {
+    /// Monotonic snapshot id from Extract; plans echo it for tracing.
+    pub frame: u64,
+    pub views: Vec<ExtractedView>,
+    pub cameras: Vec<ExtractedCamera>,
+    pub lights: Vec<ExtractedLight>,
+    pub parts: Vec<ExtractedPart>,
+    pub materials: Vec<ExtractedMaterial>,
+}
+
+fn check_unique(names: &[String], what: &str) -> RenderResult<()> {
+    let mut i = 0;
+    while i < names.len() {
+        if !is_identifier(names[i].as_str()) {
+            return Err(RenderError::named(what, names[i].as_str()));
+        }
+        let mut j = i + 1;
+        while j < names.len() {
+            if names[j] == names[i] {
+                return Err(RenderError::named("duplicate extracted name", names[i].as_str()));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+impl ExtractedScene {
+    pub fn camera(&self, name: &str) -> Option<&ExtractedCamera> {
+        let mut i = 0;
+        while i < self.cameras.len() {
+            if self.cameras[i].name.as_str() == name {
+                return Some(&self.cameras[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn material(&self, name: &str) -> Option<&ExtractedMaterial> {
+        let mut i = 0;
+        while i < self.materials.len() {
+            if self.materials[i].name.as_str() == name {
+                return Some(&self.materials[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// First active camera in snapshot order (deterministic).
+    pub fn active_camera(&self) -> Option<&ExtractedCamera> {
+        let mut i = 0;
+        while i < self.cameras.len() {
+            if self.cameras[i].active {
+                return Some(&self.cameras[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn visible_part_count(&self) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.parts.len() {
+            if self.parts[i].visible {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Fail-closed validation, run by RenderApp at the Extract stage
+    /// boundary and again by the backend before argv is produced.
+    /// Unknown references, duplicates, empty scenes and out-of-range
+    /// scalars are loud errors; nothing is clamped or dropped.
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.views.is_empty() {
+            return Err(RenderError::new("extracted scene has no views"));
+        }
+        if self.cameras.is_empty() || self.active_camera().is_none() {
+            return Err(RenderError::new("extracted scene has no active camera"));
+        }
+        if self.parts.is_empty() || self.visible_part_count() == 0 {
+            return Err(RenderError::new("extracted scene has no visible parts"));
+        }
+        if self.materials.is_empty() {
+            return Err(RenderError::new("extracted scene has no materials"));
+        }
+
+        let mut names: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < self.views.len() {
+            names.push(self.views[i].name.clone());
+            i += 1;
+        }
+        check_unique(&names, "view name is not an identifier")?;
+        names.clear();
+        i = 0;
+        while i < self.cameras.len() {
+            names.push(self.cameras[i].name.clone());
+            i += 1;
+        }
+        check_unique(&names, "camera name is not an identifier")?;
+        names.clear();
+        i = 0;
+        while i < self.lights.len() {
+            names.push(self.lights[i].name.clone());
+            i += 1;
+        }
+        check_unique(&names, "light name is not an identifier")?;
+        names.clear();
+        i = 0;
+        while i < self.parts.len() {
+            names.push(self.parts[i].name.clone());
+            i += 1;
+        }
+        check_unique(&names, "part name is not an identifier")?;
+        names.clear();
+        i = 0;
+        while i < self.materials.len() {
+            names.push(self.materials[i].name.clone());
+            i += 1;
+        }
+        check_unique(&names, "material name is not an identifier")?;
+
+        i = 0;
+        while i < self.views.len() {
+            let view = &self.views[i];
+            if view.width == 0 || view.height == 0 {
+                return Err(RenderError::named("view size is zero", view.name.as_str()));
+            }
+            check_color("view.clear_color", view.clear_color)?;
+            match self.camera(view.camera.as_str()) {
+                None => {
+                    return Err(RenderError::named(
+                        "view references unknown camera", view.camera.as_str()));
+                }
+                Some(cam) => {
+                    if !cam.active {
+                        return Err(RenderError::named(
+                            "view references inactive camera", view.camera.as_str()));
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < self.cameras.len() {
+            let cam = &self.cameras[i];
+            check_finite3("camera.at", cam.at)?;
+            check_finite3("camera.look", cam.look)?;
+            if cam.at == cam.look {
+                return Err(RenderError::named(
+                    "camera at == look (no view direction)", cam.name.as_str()));
+            }
+            if !(cam.fov_deg > 0.0 && cam.fov_deg < 180.0) {
+                return Err(RenderError::named("camera fov out of (0,180)", cam.name.as_str()));
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < self.lights.len() {
+            let light = &self.lights[i];
+            check_finite3("light.at", light.at)?;
+            check_color("light.color", light.color)?;
+            if !(light.power > 0.0) || !light.power.is_finite() {
+                return Err(RenderError::named("light power must be positive", light.name.as_str()));
+            }
+            if light.size < 0.0 || !light.size.is_finite() {
+                return Err(RenderError::named("light size must be >= 0", light.name.as_str()));
+            }
+            match light.look {
+                Some(look) => check_finite3("light.look", look)?,
+                None => {
+                    if light.kind != LightKind::Point {
+                        return Err(RenderError::named(
+                            "light kind requires a look point", light.name.as_str()));
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < self.materials.len() {
+            let mat = &self.materials[i];
+            check_color("material.color", mat.color)?;
+            check_unit("material.alpha", mat.alpha)?;
+            check_unit("material.alpha_cutoff", mat.alpha_cutoff)?;
+            if let Some(v) = mat.metallic {
+                check_unit("material.metallic", v)?;
+            }
+            if let Some(v) = mat.roughness {
+                check_unit("material.roughness", v)?;
+            }
+            if mat.alpha_mode == AlphaMode::Opaque && mat.alpha < 1.0 {
+                return Err(RenderError::named(
+                    "opaque material with alpha < 1 (declare Mask/Blend)",
+                    mat.name.as_str()));
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while i < self.parts.len() {
+            let part = &self.parts[i];
+            if part.source_file.is_empty() || part.source_file.starts_with('/')
+                || part.source_file.starts_with("../") || part.source_file.as_str() == ".."
+            {
+                return Err(RenderError::named(
+                    "part source file must be a relative path", part.name.as_str()));
+            }
+            if self.material(part.material.as_str()).is_none() {
+                return Err(RenderError::named(
+                    "part references unknown material", part.material.as_str()));
+            }
+            check_finite3("part.center", part.center)?;
+            check_finite3("part.bounds_min", part.bounds_min)?;
+            check_finite3("part.bounds_max", part.bounds_max)?;
+            if part.bounds_min.0 > part.bounds_max.0
+                || part.bounds_min.1 > part.bounds_max.1
+                || part.bounds_min.2 > part.bounds_max.2
+            {
+                return Err(RenderError::named("part bounds inverted", part.name.as_str()));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Small valid scene shared by this crate's selftests (body + hair
+/// card + glass accessory, one camera/view/light). Not a fixture for
+/// production Extract; hb_cli builds real snapshots next section.
+pub fn sample_scene() -> ExtractedScene {
+    let mut skin = ExtractedMaterial::plain("skin", (0.79, 0.56, 0.42));
+    skin.preset = str_of("skin");
+    let mut hair = ExtractedMaterial::plain("hair", (0.10, 0.07, 0.05));
+    hair.alpha_mode = AlphaMode::Mask;
+    hair.alpha_cutoff = 0.5;
+    hair.double_sided = true;
+    let mut glass = ExtractedMaterial::plain("glass", (0.90, 0.95, 1.0));
+    glass.alpha = 0.25;
+    glass.alpha_mode = AlphaMode::Blend;
+
+    let body = ExtractedPart {
+        name: str_of("body"),
+        source_file: str_of("body.obj"),
+        material: str_of("skin"),
+        center: (0.0, 0.0, 0.85),
+        bounds_min: (-0.25, -0.15, 0.0),
+        bounds_max: (0.25, 0.15, 1.70),
+        visible: true,
+        cast_shadow: true,
+        lod: 0,
+    };
+    let hair_part = ExtractedPart {
+        name: str_of("hair"),
+        source_file: str_of("hair.obj"),
+        material: str_of("hair"),
+        center: (0.0, 0.02, 1.62),
+        bounds_min: (-0.12, -0.12, 1.45),
+        bounds_max: (0.12, 0.14, 1.78),
+        visible: true,
+        cast_shadow: true,
+        lod: 0,
+    };
+    let visor = ExtractedPart {
+        name: str_of("visor"),
+        source_file: str_of("visor.obj"),
+        material: str_of("glass"),
+        center: (0.0, -0.14, 1.60),
+        bounds_min: (-0.09, -0.16, 1.55),
+        bounds_max: (0.09, -0.12, 1.65),
+        visible: true,
+        cast_shadow: false,
+        lod: 0,
+    };
+
+    ExtractedScene {
+        frame: 1,
+        views: vec![ExtractedView {
+            name: str_of("main"),
+            camera: str_of("hero"),
+            width: 800,
+            height: 600,
+            clear_color: (0.05, 0.05, 0.08),
+        }],
+        cameras: vec![ExtractedCamera {
+            name: str_of("hero"),
+            at: (2.0, -2.5, 1.8),
+            look: (0.0, 0.0, 0.85),
+            fov_deg: 35.0,
+            ortho: false,
+            active: true,
+        }],
+        lights: vec![ExtractedLight {
+            name: str_of("key"),
+            kind: LightKind::Area,
+            at: (-2.0, -3.0, 4.0),
+            look: Some((0.0, 0.0, 0.85)),
+            color: (1.0, 0.98, 0.95),
+            power: 600.0,
+            size: 1.0,
+        }],
+        parts: vec![body, hair_part, visor],
+        materials: vec![skin, hair, glass],
+    }
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+    let scene = sample_scene();
+    scene.validate()?;
+    passed += 1;
+
+    // Unknown material reference must fail, not default.
+    let mut bad = sample_scene();
+    bad.parts[0].material = str_of("spleen");
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: unknown material accepted"));
+    }
+    passed += 1;
+
+    // Duplicate part name must fail.
+    let mut bad = sample_scene();
+    let dup = bad.parts[0].clone();
+    bad.parts.push(dup);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: duplicate part accepted"));
+    }
+    passed += 1;
+
+    // No active camera / view pointing at inactive camera must fail.
+    let mut bad = sample_scene();
+    bad.cameras[0].active = false;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: inactive camera accepted"));
+    }
+    passed += 1;
+
+    // Opaque material with alpha < 1 is a contradiction, loud.
+    let mut bad = sample_scene();
+    bad.materials[0].alpha = 0.5;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: opaque alpha<1 accepted"));
+    }
+    passed += 1;
+
+    // Inverted bounds and escaping source path must fail.
+    let mut bad = sample_scene();
+    bad.parts[0].bounds_max.2 = -1.0;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: inverted bounds accepted"));
+    }
+    passed += 1;
+    let mut bad = sample_scene();
+    bad.parts[0].source_file = str_of("../body.obj");
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: escaping source path accepted"));
+    }
+    passed += 1;
+
+    // Area light without a look point must fail (bob look=/dir=).
+    let mut bad = sample_scene();
+    bad.lights[0].look = None;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: look-less area light accepted"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}

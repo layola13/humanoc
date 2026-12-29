@@ -23,10 +23,13 @@ let crates = [
   ("hb_plugins_material", "crates/hb_plugins_material/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_bob", "crates/hb_plugins_bob/src/lib.rt", ["core"; "std"]);
   ("hb_tools", "crates/hb_tools/src/lib.rt", ["core"; "std"; "hb_domain"]);
+  (* line 9 render interface: core+std only, snapshot types local so
+     hb_cli can assemble hb_app/hb_plugins_bob/hb_render cycle-free *)
+  ("hb_render", "crates/hb_render/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_clothing";
-    "hb_plugins_material"; "hb_plugins_bob"; "hb_tools"]);
+    "hb_plugins_material"; "hb_plugins_bob"; "hb_tools"; "hb_render"]);
 ]
 let spec (name, path, deps) =
   name ^ "=" ^ path ^ (match deps with [] -> "" | _ -> "," ^ String.concat "," deps)

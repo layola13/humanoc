@@ -1,0 +1,513 @@
+// RenderGraph: nodes, edges, subgraphs, deterministic topological
+// execution order (bevy_render RenderGraph schedule organisation:
+// a root graph whose nodes may run sub-graphs, e.g. camera_driver ->
+// Core3d; learned as architecture, execution here lowers to bob).
+//
+// Registration is manifest-first, no reflection: the default graph's
+// nodes come from the render_nodes! X-macro list (single source for
+// name/set/kind), and programmatic registration (add_node/add_edge/
+// add_subgraph) fails loudly on duplicates, unknown endpoints,
+// self-edges and duplicate edges. Cycles are detected at
+// execution_order() and named in the error, never silently broken.
+// Topological order is deterministic: among ready nodes the earliest
+// registered runs first, so same graph -> same order, byte for byte.
+
+use crate::app::RenderSet;
+use crate::error::{is_identifier, str_of, RenderError, RenderResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodeKind {
+    /// Ordinary stage work (extract/prepare/queue bookkeeping).
+    Pass,
+    /// The node that lowers to a bob eval invocation (backend.rt).
+    BobRender,
+    /// Runs a named subgraph inline at this node's position.
+    SubGraph,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct RenderNode {
+    pub name: String,
+    pub set: RenderSet,
+    pub kind: NodeKind,
+    /// Subgraph name for NodeKind::SubGraph; None otherwise.
+    pub subgraph: Option<String>,
+}
+
+impl RenderNode {
+    pub fn pass(name: &str, set: RenderSet) -> RenderNode {
+        RenderNode { name: str_of(name), set, kind: NodeKind::Pass, subgraph: None }
+    }
+
+    pub fn bob_render(name: &str) -> RenderNode {
+        RenderNode {
+            name: str_of(name),
+            set: RenderSet::RenderGraph,
+            kind: NodeKind::BobRender,
+            subgraph: None,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct RenderGraph {
+    pub name: String,
+    nodes: Vec<RenderNode>,
+    /// (before, after) ordering edges by node name.
+    edges: Vec<(String, String)>,
+    subgraphs: Vec<RenderGraph>,
+}
+
+impl RenderGraph {
+    pub fn new(name: &str) -> RenderResult<RenderGraph> {
+        if !is_identifier(name) {
+            return Err(RenderError::named("graph name is not an identifier", name));
+        }
+        Ok(RenderGraph {
+            name: str_of(name),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            subgraphs: Vec::new(),
+        })
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    pub fn has_node(&self, name: &str) -> bool {
+        let mut i = 0;
+        while i < self.nodes.len() {
+            if self.nodes[i].name.as_str() == name {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn node(&self, name: &str) -> Option<&RenderNode> {
+        let mut i = 0;
+        while i < self.nodes.len() {
+            if self.nodes[i].name.as_str() == name {
+                return Some(&self.nodes[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Register a node. Duplicate names and non-identifier names are
+    /// loud errors; a SubGraph node must name its subgraph (checked
+    /// against registered subgraphs at validate() time, so nodes and
+    /// subgraphs may be registered in either order).
+    pub fn add_node(&mut self, node: RenderNode) -> RenderResult<()> {
+        if !is_identifier(node.name.as_str()) {
+            return Err(RenderError::named(
+                "node name is not an identifier", node.name.as_str()));
+        }
+        if self.has_node(node.name.as_str()) {
+            return Err(RenderError::named("duplicate render node", node.name.as_str()));
+        }
+        if node.kind == NodeKind::SubGraph && node.subgraph.is_none() {
+            return Err(RenderError::named(
+                "subgraph node without a subgraph name", node.name.as_str()));
+        }
+        if node.kind != NodeKind::SubGraph && node.subgraph.is_some() {
+            return Err(RenderError::named(
+                "non-subgraph node carrying a subgraph name", node.name.as_str()));
+        }
+        self.nodes.push(node);
+        Ok(())
+    }
+
+    /// Ordering edge before -> after. Unknown endpoints, self-edges
+    /// and duplicate edges are loud errors at registration time.
+    pub fn add_edge(&mut self, before: &str, after: &str) -> RenderResult<()> {
+        if !self.has_node(before) {
+            return Err(RenderError::named("edge from unknown node", before));
+        }
+        if !self.has_node(after) {
+            return Err(RenderError::named("edge to unknown node", after));
+        }
+        if before == after {
+            return Err(RenderError::named("self edge is a cycle", before));
+        }
+        let mut i = 0;
+        while i < self.edges.len() {
+            if self.edges[i].0.as_str() == before && self.edges[i].1.as_str() == after {
+                let mut what = str_of(before);
+                what.push_str(" -> ");
+                what.push_str(after);
+                return Err(RenderError::named("duplicate render edge", what.as_str()));
+            }
+            i += 1;
+        }
+        self.edges.push((str_of(before), str_of(after)));
+        Ok(())
+    }
+
+    /// Register a subgraph and a node that runs it. The subgraph is
+    /// validated on entry (its own cycles/duplicates fail here, not
+    /// at frame time); duplicate subgraph or node names fail loudly.
+    /// Subgraphs are owned trees, so cross-graph cycles cannot be
+    /// constructed; a hand-built SubGraph node naming a subgraph
+    /// that was never registered fails at validate().
+    pub fn add_subgraph(&mut self, subgraph: RenderGraph, set: RenderSet) -> RenderResult<()> {
+        subgraph.validate()?;
+        let mut i = 0;
+        while i < self.subgraphs.len() {
+            if self.subgraphs[i].name == subgraph.name {
+                return Err(RenderError::named(
+                    "duplicate subgraph", subgraph.name.as_str()));
+            }
+            i += 1;
+        }
+        let node = RenderNode {
+            name: subgraph.name.clone(),
+            set,
+            kind: NodeKind::SubGraph,
+            subgraph: Some(subgraph.name.clone()),
+        };
+        self.add_node(node)?;
+        self.subgraphs.push(subgraph);
+        Ok(())
+    }
+
+    fn subgraph(&self, name: &str) -> Option<&RenderGraph> {
+        let mut i = 0;
+        while i < self.subgraphs.len() {
+            if self.subgraphs[i].name.as_str() == name {
+                return Some(&self.subgraphs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Structural validation: non-empty, unique node names (rechecked
+    /// in case fields were built by hand), known edge endpoints,
+    /// known subgraph references, acyclic (via topological sort).
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.nodes.is_empty() {
+            return Err(RenderError::named("render graph has no nodes", self.name.as_str()));
+        }
+        let mut i = 0;
+        while i < self.nodes.len() {
+            let mut j = i + 1;
+            while j < self.nodes.len() {
+                if self.nodes[j].name == self.nodes[i].name {
+                    return Err(RenderError::named(
+                        "duplicate render node", self.nodes[i].name.as_str()));
+                }
+                j += 1;
+            }
+            if self.nodes[i].kind == NodeKind::SubGraph {
+                match &self.nodes[i].subgraph {
+                    None => {
+                        return Err(RenderError::named(
+                            "subgraph node without a subgraph name",
+                            self.nodes[i].name.as_str()));
+                    }
+                    Some(name) => {
+                        if self.subgraph(name.as_str()).is_none() {
+                            return Err(RenderError::named(
+                                "node references unknown subgraph", name.as_str()));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.edges.len() {
+            if !self.has_node(self.edges[i].0.as_str()) {
+                return Err(RenderError::named(
+                    "edge from unknown node", self.edges[i].0.as_str()));
+            }
+            if !self.has_node(self.edges[i].1.as_str()) {
+                return Err(RenderError::named(
+                    "edge to unknown node", self.edges[i].1.as_str()));
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.subgraphs.len() {
+            self.subgraphs[i].validate()?;
+            i += 1;
+        }
+        self.topo_order()?;
+        Ok(())
+    }
+
+    /// Kahn topological sort, registration order breaking ties.
+    /// Leftover nodes mean a cycle; they are named in the error.
+    fn topo_order(&self) -> RenderResult<Vec<String>> {
+        let n = self.nodes.len();
+        let mut indegree: Vec<usize> = Vec::new();
+        let mut done: Vec<bool> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            indegree.push(0);
+            done.push(false);
+            i += 1;
+        }
+        i = 0;
+        while i < self.edges.len() {
+            let mut j = 0;
+            while j < n {
+                if self.nodes[j].name == self.edges[i].1 {
+                    indegree[j] += 1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut order: Vec<String> = Vec::new();
+        while order.len() < n {
+            let mut pick: Option<usize> = None;
+            i = 0;
+            while i < n {
+                if !done[i] && indegree[i] == 0 {
+                    pick = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let idx = match pick {
+                Some(v) => v,
+                None => {
+                    let mut stuck = String::new();
+                    i = 0;
+                    while i < n {
+                        if !done[i] {
+                            if !stuck.is_empty() {
+                                stuck.push_str(", ");
+                            }
+                            stuck.push_str(self.nodes[i].name.as_str());
+                        }
+                        i += 1;
+                    }
+                    return Err(RenderError::named(
+                        "render graph cycle involving", stuck.as_str()));
+                }
+            };
+            done[idx] = true;
+            order.push(self.nodes[idx].name.clone());
+            i = 0;
+            while i < self.edges.len() {
+                if self.edges[i].0 == self.nodes[idx].name {
+                    let mut j = 0;
+                    while j < n {
+                        if self.nodes[j].name == self.edges[i].1 {
+                            indegree[j] -= 1;
+                        }
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        Ok(order)
+    }
+
+    /// Flattened execution order: topological order with subgraph
+    /// nodes expanded inline as "subgraph/node" entries.
+    pub fn execution_order(&self) -> RenderResult<Vec<String>> {
+        self.validate()?;
+        let topo = self.topo_order()?;
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < topo.len() {
+            let node = match self.node(topo[i].as_str()) {
+                Some(v) => v,
+                None => return Err(RenderError::named("unknown node", topo[i].as_str())),
+            };
+            if node.kind == NodeKind::SubGraph {
+                let sub_name = match &node.subgraph {
+                    Some(s) => s.clone(),
+                    None => {
+                        return Err(RenderError::named(
+                            "subgraph node without a subgraph name", node.name.as_str()));
+                    }
+                };
+                let sub = match self.subgraph(sub_name.as_str()) {
+                    Some(s) => s,
+                    None => {
+                        return Err(RenderError::named(
+                            "node references unknown subgraph", sub_name.as_str()));
+                    }
+                };
+                let inner = sub.execution_order()?;
+                let mut j = 0;
+                while j < inner.len() {
+                    let mut entry = sub_name.clone();
+                    entry.push_str("/");
+                    entry.push_str(inner[j].as_str());
+                    out.push(entry);
+                    j += 1;
+                }
+            } else {
+                out.push(topo[i].clone());
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// Default node manifest: the single source for the bob-fast graph's
+/// nodes (name, set, kind). Edges chain them in manifest order.
+macro_rules! render_nodes {
+    ($(($name:literal, $set:ident, $kind:ident)),* $(,)?) => {
+        pub struct RenderNodeInfo {
+            pub name: &'static str,
+            pub set: RenderSet,
+            pub kind: NodeKind,
+        }
+
+        pub const DEFAULT_NODES: &[RenderNodeInfo] = &[
+            $(RenderNodeInfo {
+                name: $name,
+                set: RenderSet::$set,
+                kind: NodeKind::$kind,
+            }),*
+        ];
+    };
+}
+
+render_nodes! {
+    ("extract_scene", Extract, Pass),
+    ("prepare_views", Prepare, Pass),
+    ("queue_parts", Queue, Pass),
+    ("phase_sort", PhaseSort, Pass),
+    ("bob_fast_render", RenderGraph, BobRender),
+    ("cleanup_frame", Cleanup, Pass),
+}
+
+/// The one node the bob backend requires (backend.rt): a graph
+/// without it cannot lower to bob argv and fails loudly there.
+pub const BOB_RENDER_NODE: &str = "bob_fast_render";
+
+impl RenderGraph {
+    /// Default graph: manifest nodes chained in RenderSet order.
+    pub fn default_bob_fast() -> RenderResult<RenderGraph> {
+        let mut graph = RenderGraph::new("main")?;
+        let mut i = 0;
+        while i < DEFAULT_NODES.len() {
+            let info = &DEFAULT_NODES[i];
+            graph.add_node(RenderNode {
+                name: str_of(info.name),
+                set: info.set,
+                kind: info.kind,
+                subgraph: None,
+            })?;
+            if i > 0 {
+                graph.add_edge(DEFAULT_NODES[i - 1].name, info.name)?;
+            }
+            i += 1;
+        }
+        graph.validate()?;
+        Ok(graph)
+    }
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+
+    // Default graph: manifest order is execution order.
+    let graph = RenderGraph::default_bob_fast()?;
+    let order = graph.execution_order()?;
+    if order.len() != DEFAULT_NODES.len() || order.len() != 6
+        || order[0].as_str() != "extract_scene"
+        || order[4].as_str() != BOB_RENDER_NODE
+        || order[5].as_str() != "cleanup_frame"
+        || !graph.has_node(BOB_RENDER_NODE)
+    {
+        return Err(RenderError::new("selftest: default graph order wrong"));
+    }
+    passed += 1;
+
+    // Duplicate node registration fails loudly.
+    let mut g = RenderGraph::new("t")?;
+    g.add_node(RenderNode::pass("a", RenderSet::Queue))?;
+    if g.add_node(RenderNode::pass("a", RenderSet::Queue)).is_ok() {
+        return Err(RenderError::new("selftest: duplicate node accepted"));
+    }
+    passed += 1;
+
+    // Unknown edge endpoints and self-edges fail at registration.
+    if g.add_edge("a", "ghost").is_ok() || g.add_edge("ghost", "a").is_ok()
+        || g.add_edge("a", "a").is_ok()
+    {
+        return Err(RenderError::new("selftest: bad edge accepted"));
+    }
+    passed += 1;
+
+    // Duplicate edge fails; a real cycle fails at execution_order
+    // and names the stuck nodes.
+    g.add_node(RenderNode::pass("b", RenderSet::Queue))?;
+    g.add_edge("a", "b")?;
+    if g.add_edge("a", "b").is_ok() {
+        return Err(RenderError::new("selftest: duplicate edge accepted"));
+    }
+    passed += 1;
+    g.add_edge("b", "a")?;
+    match g.execution_order() {
+        Ok(_) => return Err(RenderError::new("selftest: cycle accepted")),
+        Err(e) => {
+            if e.message.as_str() != "render graph cycle involving: a, b" {
+                return Err(RenderError::named(
+                    "selftest: cycle error does not name nodes", e.message.as_str()));
+            }
+        }
+    }
+    passed += 1;
+
+    // Subgraph expands inline, prefixed; duplicate subgraph and a
+    // hand-built node naming an unknown subgraph both fail.
+    let mut inner = RenderGraph::new("shadow")?;
+    inner.add_node(RenderNode::pass("shadow_queue", RenderSet::Queue))?;
+    inner.add_node(RenderNode::pass("shadow_render", RenderSet::RenderGraph))?;
+    inner.add_edge("shadow_queue", "shadow_render")?;
+    let mut outer = RenderGraph::new("outer")?;
+    outer.add_node(RenderNode::pass("extract_scene", RenderSet::Extract))?;
+    outer.add_subgraph(inner.clone(), RenderSet::RenderGraph)?;
+    outer.add_edge("extract_scene", "shadow")?;
+    let order = outer.execution_order()?;
+    if order.len() != 3 || order[0].as_str() != "extract_scene"
+        || order[1].as_str() != "shadow/shadow_queue"
+        || order[2].as_str() != "shadow/shadow_render"
+    {
+        return Err(RenderError::new("selftest: subgraph expansion wrong"));
+    }
+    passed += 1;
+    if outer.add_subgraph(inner, RenderSet::RenderGraph).is_ok() {
+        return Err(RenderError::new("selftest: duplicate subgraph accepted"));
+    }
+    passed += 1;
+    let mut orphan = RenderGraph::new("orphan")?;
+    orphan.add_node(RenderNode {
+        name: str_of("ghost_sub"),
+        set: RenderSet::RenderGraph,
+        kind: NodeKind::SubGraph,
+        subgraph: Some(str_of("never_registered")),
+    })?;
+    if orphan.validate().is_ok() {
+        return Err(RenderError::new("selftest: unknown subgraph accepted"));
+    }
+    passed += 1;
+
+    // Empty graph and bad names fail.
+    let empty = RenderGraph::new("empty")?;
+    if empty.validate().is_ok() || RenderGraph::new("Bad Name").is_ok() {
+        return Err(RenderError::new("selftest: empty/bad graph accepted"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}

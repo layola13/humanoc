@@ -1,0 +1,493 @@
+// BobFastBackend: lowers RenderGraph + ExtractedScene to bob eval
+// argv, as data. This is where bevy's wgpu backend is replaced by
+// bob (AGENTS.md: interface/semantics copied, execution lowered to
+// bob .pipe / eval --fast). The backend spawns nothing: Rattle std
+// has no subprocess API, so the OCaml driver (tools/humanoc.ml,
+// next section's render command) executes the argv produced here,
+// exactly like hb_plugins_bob bob_cli argv + spec-argv today.
+//
+// Bob surface used (bob spec @cli, verified against bob 1.3.3
+// `eval --help`): bob eval [--json] [--strict] [--scene]
+// [--fast|--preview] --render f.png|.gif|.y4m [--spp N]
+// [--size WxH] [--frames N] [--fps F] script.pipe
+// --preview is bob's 400px / 8spp draft; --fast is drawn, no ray
+// tracing. Parameter rules are fail-closed: out-of-range values,
+// mode/parameter conflicts bob would silently ignore, and output
+// suffix/frame mismatches are loud errors, never clamped.
+
+use crate::error::{str_of, RenderError, RenderResult};
+use crate::extract::ExtractedScene;
+use crate::graph::{NodeKind, RenderGraph, BOB_RENDER_NODE};
+use crate::phase::{queue_from_extract, sort_phase_items, PhaseItem};
+
+/// Bob limits (hb_plugins_bob snapshot render validation, same
+/// numbers): spp <= 65536, frames 1..10000, fps 1..1000, total
+/// pixels <= 8192*4096.
+pub const MAX_SPP: u32 = 65_536;
+pub const MAX_FRAMES: u32 = 10_000;
+pub const MAX_FPS: u32 = 1_000;
+pub const MAX_PIXELS: u64 = 8192 * 4096;
+/// bob --preview draft shape (spec @cli: 400 px, 8 spp).
+pub const PREVIEW_PIXELS: u32 = 400;
+pub const PREVIEW_SPP: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BobRenderMode {
+    /// --fast: drawn, no ray tracing (draft/video preview).
+    Fast,
+    /// --preview: bob's fixed 400px / 8spp draft.
+    Preview,
+    /// Full path trace; neither flag (final/photoreal).
+    Final,
+}
+
+impl BobRenderMode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BobRenderMode::Fast => "fast",
+            BobRenderMode::Preview => "preview",
+            BobRenderMode::Final => "final",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<BobRenderMode> {
+        match name {
+            "fast" => Some(BobRenderMode::Fast),
+            "preview" => Some(BobRenderMode::Preview),
+            "final" => Some(BobRenderMode::Final),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobRenderSettings {
+    pub bob_path: String,
+    /// Mount .pipe the driver staged (pipe_writer output, line 8).
+    pub pipe_path: String,
+    /// --render target: .png for a still, .gif/.y4m for frames > 1.
+    pub output_path: String,
+    pub mode: BobRenderMode,
+    /// --size WxH; both or neither. Preview mode forbids it (bob's
+    /// 400px would silently fight the explicit size).
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// --spp; Final mode only (Fast draws, Preview fixes 8).
+    pub spp: Option<u32>,
+    pub frames: u32,
+    /// --fps; only meaningful (and only accepted) for frames > 1.
+    pub fps: Option<u32>,
+    pub json: bool,
+    pub strict: bool,
+    pub scene: bool,
+}
+
+impl BobRenderSettings {
+    fn base(bob: &str, pipe: &str, output: &str, mode: BobRenderMode) -> BobRenderSettings {
+        BobRenderSettings {
+            bob_path: str_of(bob),
+            pipe_path: str_of(pipe),
+            output_path: str_of(output),
+            mode,
+            width: None,
+            height: None,
+            spp: None,
+            frames: 1,
+            fps: None,
+            json: true,
+            strict: true,
+            scene: true,
+        }
+    }
+
+    pub fn preview(bob: &str, pipe: &str, output: &str) -> BobRenderSettings {
+        BobRenderSettings::base(bob, pipe, output, BobRenderMode::Preview)
+    }
+
+    pub fn fast(bob: &str, pipe: &str, output: &str) -> BobRenderSettings {
+        BobRenderSettings::base(bob, pipe, output, BobRenderMode::Fast)
+    }
+
+    pub fn final_render(bob: &str, pipe: &str, output: &str) -> BobRenderSettings {
+        BobRenderSettings::base(bob, pipe, output, BobRenderMode::Final)
+    }
+
+    pub fn validate(&self) -> RenderResult<()> {
+        if self.bob_path.is_empty() {
+            return Err(RenderError::new("bob path is empty"));
+        }
+        if self.pipe_path.is_empty() || !self.pipe_path.ends_with(".pipe") {
+            return Err(RenderError::named(
+                "pipe path must name a .pipe script", self.pipe_path.as_str()));
+        }
+        let still = self.output_path.ends_with(".png");
+        let movie = self.output_path.ends_with(".gif")
+            || self.output_path.ends_with(".y4m");
+        if !still && !movie {
+            return Err(RenderError::named(
+                "render output must end .png/.gif/.y4m", self.output_path.as_str()));
+        }
+        if self.frames == 0 || self.frames > MAX_FRAMES {
+            return Err(RenderError::new("frames out of 1..10000"));
+        }
+        if self.frames == 1 && !still {
+            return Err(RenderError::named(
+                "single frame render must be .png", self.output_path.as_str()));
+        }
+        if self.frames > 1 && !movie {
+            return Err(RenderError::named(
+                "multi-frame render must be .gif/.y4m", self.output_path.as_str()));
+        }
+        match self.fps {
+            Some(fps) => {
+                if fps == 0 || fps > MAX_FPS {
+                    return Err(RenderError::new("fps out of 1..1000"));
+                }
+                if self.frames == 1 {
+                    return Err(RenderError::new(
+                        "fps set for a single frame (bob would ignore it)"));
+                }
+            }
+            None => {}
+        }
+        match (self.width, self.height) {
+            (Some(w), Some(h)) => {
+                if w == 0 || h == 0 || (w as u64) * (h as u64) > MAX_PIXELS {
+                    return Err(RenderError::new("size out of bob limits"));
+                }
+                if self.mode == BobRenderMode::Preview {
+                    return Err(RenderError::new(
+                        "explicit size conflicts with --preview (400px)"));
+                }
+            }
+            (None, None) => {}
+            _ => return Err(RenderError::new("width/height must be set together")),
+        }
+        if let Some(spp) = self.spp {
+            if spp == 0 || spp > MAX_SPP {
+                return Err(RenderError::new("spp out of 1..65536"));
+            }
+            if self.mode == BobRenderMode::Preview {
+                return Err(RenderError::new(
+                    "explicit spp conflicts with --preview (8 spp)"));
+            }
+            if self.mode == BobRenderMode::Fast {
+                return Err(RenderError::new(
+                    "spp set with --fast (drawn, no ray tracing to sample)"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse a CLI "--size 800x600" value. Loud on any malformed input;
+/// range checking stays in BobRenderSettings::validate.
+pub fn parse_size(text: &str) -> RenderResult<(u32, u32)> {
+    let b = text.as_bytes();
+    let mut x_at: Option<usize> = None;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'x' {
+            if x_at.is_some() {
+                return Err(RenderError::named("size must be WxH", text));
+            }
+            x_at = Some(i);
+        }
+        i += 1;
+    }
+    let split = match x_at {
+        Some(v) => v,
+        None => return Err(RenderError::named("size must be WxH", text)),
+    };
+    let w = parse_u32(&b[0..split], text)?;
+    let h = parse_u32(&b[split + 1..b.len()], text)?;
+    Ok((w, h))
+}
+
+fn parse_u32(digits: &[u8], whole: &str) -> RenderResult<u32> {
+    if digits.is_empty() {
+        return Err(RenderError::named("size must be WxH", whole));
+    }
+    let mut value: u64 = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let c = digits[i];
+        if c < b'0' || c > b'9' {
+            return Err(RenderError::named("size must be WxH", whole));
+        }
+        value = value * 10 + (c - b'0') as u64;
+        if value > 1_000_000 {
+            return Err(RenderError::named("size component too large", whole));
+        }
+        i += 1;
+    }
+    Ok(value as u32)
+}
+
+/// The backend's full output: argv for the OCaml driver plus the
+/// graph/phase intent it was lowered from, for diagnostics/diffs.
+#[derive(Drop, Clone, Debug)]
+pub struct BobRenderPlan {
+    pub argv: Vec<String>,
+    pub node_order: Vec<String>,
+    pub phase_items: Vec<PhaseItem>,
+    pub mode: BobRenderMode,
+    /// Effective spp when the mode/settings fix it (Preview = 8,
+    /// Final = explicit spp); None = bob/script default decides.
+    pub effective_spp: Option<u32>,
+    /// Effective longest-side pixels for Preview (400); None otherwise.
+    pub effective_preview_pixels: Option<u32>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobFastBackend {
+    pub settings: BobRenderSettings,
+}
+
+impl BobFastBackend {
+    pub fn new(settings: BobRenderSettings) -> BobFastBackend {
+        BobFastBackend { settings }
+    }
+
+    /// Lower graph + snapshot to a plan. The graph must contain the
+    /// bob render node (a graph that never renders is a loud wiring
+    /// bug, not an empty argv), the snapshot must validate with an
+    /// active camera, and settings must validate. Produces argv
+    /// only; spawning is the OCaml driver's job.
+    pub fn plan(
+        &self,
+        graph: &RenderGraph,
+        scene: &ExtractedScene,
+    ) -> RenderResult<BobRenderPlan> {
+        self.settings.validate()?;
+        scene.validate()?;
+        match graph.node(BOB_RENDER_NODE) {
+            None => {
+                return Err(RenderError::named(
+                    "render graph has no bob render node", BOB_RENDER_NODE));
+            }
+            Some(node) => {
+                if node.kind != NodeKind::BobRender {
+                    return Err(RenderError::named(
+                        "bob render node has wrong kind", BOB_RENDER_NODE));
+                }
+            }
+        }
+        let node_order = graph.execution_order()?;
+        let phase_items = sort_phase_items(&queue_from_extract(scene)?)?;
+        Ok(BobRenderPlan {
+            argv: self.argv(),
+            node_order,
+            phase_items,
+            mode: self.settings.mode,
+            effective_spp: match self.settings.mode {
+                BobRenderMode::Preview => Some(PREVIEW_SPP),
+                BobRenderMode::Final => self.settings.spp,
+                BobRenderMode::Fast => None,
+            },
+            effective_preview_pixels: match self.settings.mode {
+                BobRenderMode::Preview => Some(PREVIEW_PIXELS),
+                _ => None,
+            },
+        })
+    }
+
+    /// Deterministic argv: fixed flag order, pipe last (bob eval
+    /// shape). Callers wanting validation use plan(); argv() alone
+    /// assumes validated settings.
+    pub fn argv(&self) -> Vec<String> {
+        let s = &self.settings;
+        let mut out: Vec<String> = Vec::new();
+        out.push(s.bob_path.clone());
+        out.push(str_of("eval"));
+        if s.json {
+            out.push(str_of("--json"));
+        }
+        if s.strict {
+            out.push(str_of("--strict"));
+        }
+        if s.scene {
+            out.push(str_of("--scene"));
+        }
+        match s.mode {
+            BobRenderMode::Fast => out.push(str_of("--fast")),
+            BobRenderMode::Preview => out.push(str_of("--preview")),
+            BobRenderMode::Final => {}
+        }
+        out.push(str_of("--render"));
+        out.push(s.output_path.clone());
+        if let Some(spp) = s.spp {
+            out.push(str_of("--spp"));
+            out.push(spp.to_string());
+        }
+        if let (Some(w), Some(h)) = (s.width, s.height) {
+            let mut size = w.to_string();
+            size.push_str("x");
+            size.push_str(h.to_string().as_str());
+            out.push(str_of("--size"));
+            out.push(size);
+        }
+        if s.frames > 1 {
+            out.push(str_of("--frames"));
+            out.push(s.frames.to_string());
+        }
+        if let Some(fps) = s.fps {
+            out.push(str_of("--fps"));
+            out.push(fps.to_string());
+        }
+        out.push(s.pipe_path.clone());
+        out
+    }
+}
+
+fn argv_join(argv: &[String]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < argv.len() {
+        if i > 0 {
+            out.push_str(" ");
+        }
+        out.push_str(argv[i].as_str());
+        i += 1;
+    }
+    out
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+    let graph = RenderGraph::default_bob_fast()?;
+    let scene = crate::extract::sample_scene();
+
+    // Preview argv: exact deterministic shape, effective 400px/8spp.
+    let backend = BobFastBackend::new(BobRenderSettings::preview(
+        "bob", "mount.pipe", "preview.png"));
+    let plan = backend.plan(&graph, &scene)?;
+    if argv_join(&plan.argv).as_str()
+        != "bob eval --json --strict --scene --preview --render preview.png mount.pipe"
+        || plan.effective_spp != Some(PREVIEW_SPP)
+        || plan.effective_preview_pixels != Some(PREVIEW_PIXELS)
+        || plan.phase_items.len() != 5
+    {
+        return Err(RenderError::named(
+            "selftest: preview argv wrong", argv_join(&plan.argv).as_str()));
+    }
+    passed += 1;
+
+    // Final argv carries spp/size; fast argv carries --fast, no spp.
+    let mut settings = BobRenderSettings::final_render("bob", "mount.pipe", "hero.png");
+    settings.spp = Some(64);
+    settings.width = Some(800);
+    settings.height = Some(600);
+    let plan = BobFastBackend::new(settings).plan(&graph, &scene)?;
+    if argv_join(&plan.argv).as_str()
+        != "bob eval --json --strict --scene --render hero.png --spp 64 --size 800x600 mount.pipe"
+    {
+        return Err(RenderError::named(
+            "selftest: final argv wrong", argv_join(&plan.argv).as_str()));
+    }
+    passed += 1;
+    let mut settings = BobRenderSettings::fast("bob", "mount.pipe", "walk.gif");
+    settings.frames = 24;
+    settings.fps = Some(24);
+    let plan = BobFastBackend::new(settings).plan(&graph, &scene)?;
+    if argv_join(&plan.argv).as_str()
+        != "bob eval --json --strict --scene --fast --render walk.gif --frames 24 --fps 24 mount.pipe"
+    {
+        return Err(RenderError::named(
+            "selftest: fast argv wrong", argv_join(&plan.argv).as_str()));
+    }
+    passed += 1;
+
+    // Out-of-range parameters fail loudly, never clamp.
+    let mut bad = BobRenderSettings::final_render("bob", "mount.pipe", "hero.png");
+    bad.spp = Some(MAX_SPP + 1);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: spp over limit accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::final_render("bob", "mount.pipe", "hero.png");
+    bad.width = Some(8192);
+    bad.height = Some(8192);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: oversize accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::fast("bob", "mount.pipe", "walk.gif");
+    bad.frames = MAX_FRAMES + 1;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: frames over limit accepted"));
+    }
+    passed += 1;
+
+    // Mode/parameter conflicts bob would silently ignore fail loudly.
+    let mut bad = BobRenderSettings::preview("bob", "mount.pipe", "preview.png");
+    bad.spp = Some(32);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: preview+spp accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::preview("bob", "mount.pipe", "preview.png");
+    bad.width = Some(800);
+    bad.height = Some(600);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: preview+size accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::fast("bob", "mount.pipe", "draft.png");
+    bad.spp = Some(8);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: fast+spp accepted"));
+    }
+    passed += 1;
+
+    // Suffix/frame mismatches and half-set size fail loudly.
+    let bad = BobRenderSettings::final_render("bob", "mount.pipe", "hero.gif");
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: still as .gif accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::fast("bob", "mount.pipe", "walk.png");
+    bad.frames = 24;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: frames as .png accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::final_render("bob", "mount.pipe", "hero.png");
+    bad.width = Some(800);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: half-set size accepted"));
+    }
+    passed += 1;
+    let mut bad = BobRenderSettings::final_render("bob", "mount.pipe", "hero.png");
+    bad.fps = Some(24);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: fps on a still accepted"));
+    }
+    passed += 1;
+
+    // A graph without the bob render node cannot lower to argv.
+    let mut no_render = RenderGraph::new("no_render")?;
+    no_render.add_node(crate::graph::RenderNode::pass(
+        "extract_scene", crate::app::RenderSet::Extract))?;
+    let backend = BobFastBackend::new(BobRenderSettings::preview(
+        "bob", "mount.pipe", "preview.png"));
+    if backend.plan(&no_render, &scene).is_ok() {
+        return Err(RenderError::new("selftest: graph without render node lowered"));
+    }
+    passed += 1;
+
+    // parse_size: good shape parses, junk fails loudly.
+    if parse_size("800x600")? != (800, 600) {
+        return Err(RenderError::new("selftest: parse_size wrong"));
+    }
+    passed += 1;
+    if parse_size("800").is_ok() || parse_size("800x").is_ok()
+        || parse_size("x600").is_ok() || parse_size("80ax600").is_ok()
+        || parse_size("800x600x3").is_ok()
+    {
+        return Err(RenderError::new("selftest: bad size accepted"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}
