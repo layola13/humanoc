@@ -214,3 +214,67 @@ base.obj 计数、稀疏条目 6,079,585 / 零条目 35,326 / 最大索引
   过期）；本线文件现最大 pack_assets 640 行。
 - 自测探针现 hb_domain 30 处、hb_tools 26 处 check 调用
   （含新增负向探针，P3 跑，未编译）。
+
+## 8. P2 第二轮（中途停扫登记，未改代码、未编译）
+
+用户改打法（直接写/编/测小节推进，编译测试协调者统一串行）：
+本轮停开新扫描项、无代码改动（回退风险为零），以下为停扫时
+已核事实与待修真差异，供直接写阶段逐小节修+探针+编译。
+
+已核一致（数据面）：macro/breast 角点名按求解器命名规则全枚举
+564（race24+universal72+height144+proportions108+breast216）
+与文件逐一吻合、无多无缺；target.json 引用 592 与 detail 文件
+逐一吻合、引用零重复、类别名零重复；sided 66 类×4 槽 +
+unsided 配对 160 类×2 槽 = 584 槽全满（sided 缺槽 0、unsided
+缺符号 0、sided 带 unsided 槽 0、左右同名 0），单目标 8 类；
+chin 15 文件 = 7 配对×2 + 1 单目标（非缺槽，第一轮注释口径
+待改，MissingSlot 配对路径仅防御）；表情三族名集完全相等
+各 34；全部 target 文本行恰 4 字段，无空行/tab/CR/科学计数/
+-0，delta 范围 [-10.67, 7.214]；base.obj 行型仅 #16/s off/
+v/vt/f/g，v/vt/f/g 字段数全对、面索引 a/b 格式且 v∈[1,19158]
+vt∈[1,21334]、vt 值∈[0,1]；hm08 select_groups 与
+SELECT_GROUPS 逐项一致，JointCubes [[13606,14597],
+[19150,19157]] 与 JOINT_CUBE_RANGES 一致；小目录精确表与
+实际文件清单一致。8 个 universal 平均肌/平均重角文件为空
+文件（恒等角），空 deltas 合法、不得拒绝（重分类）。
+
+待修真差异（已定位、未修）：
+1. macro_solve axis_weights：age/muscle/weight/cupsize/
+   firmness 段间微间隙（如 muscle 0.49998–0.49999）落入
+   纯 identity 1.0，锚点两侧本为同一标签，形成不连续尖峰；
+   height/proportions 间隙恒等连续、非此 bug。修法：间隙且
+   前段 high == 后段 low 非空时给该标签权重 1。
+2. race 分量可 >1（如 1.0009，sum 容差内），发出 >1 权重、
+   族质量 ≠1，下游 strict blend 必拒；应逐分量 ≤1 大声失败。
+3. MorphTargetSet 仅以 name 为键，装不下表情集（34 名×3
+   种族重名，必 DuplicateTargetName），category 未入键；
+   morph 段 1,156 stem 全局唯一、不受影响。键须含 category
+   （表情 category 须含种族）或名字限定化。
+4. TargetIndex 模型丢 group 元数据（label/include_per_
+   default/unsorted）与 category label；现数据全为默认
+   （label=键名/类别名、include=true、unsorted=[]）故今日
+   无损，解码器须对非默认大声失败或扩模型。另 validate_
+   counts 未查 584 槽/8 单目标/23 组（常量已定义未用），
+   new() 放行 sided+unsided 槽并存、空 name/group。
+5. validate_inventory 只查计数：角点文件改名（如
+   universal-foo）仍过；564 角点精确名集与表情三族名集
+   相等未查。classify 放行空 stem（`.target.gz`）为 Take。
+6. count_base_obj 只计数：面索引/格式、v/vt 字段数与有限性、
+   未知行型均未查，同计数错网格可过。
+7. asset_pack：section 与 manifest 间隙字节被接受；空
+   sections、license≠CC0、source 空被接受；require_kind
+   多 section 同 kind（如 textures 逐文件）静默取首个；
+   Reader::take 的 pos+n 与 manifest_len 先转 usize 后查界
+   在 32 位可回绕。
+8. morph_blend：epsilon>1 静默跳过全部权重；外推混合可产
+   非有限输出未查；同名权重条目重复施加（语义决定待定，
+   登记不擅改）。
+9. index_export：manifest 哈希/名字含 tab/换行静默破坏
+   TSV，无校验（现数据名字字符集 [a-z0-9-] 全合规）。
+
+Blocked 复核（B1 细化）：rattle-src 标准库表面只读核查——
+std::fs 有 read/read_to_string/read_dir，文件遍历可自递归
+实现，不再 blocked；std 内无 gzip、无 JSON（library *.rt
+全文零命中）；examples/zlib 是 RFC1950 zlib 示例、非 std、
+非 gzip（RFC1952）包装，inflate 核心可作路径参考但本线
+未抄。B2（payload 编码对表）不变，A1/A2 假设不变。
