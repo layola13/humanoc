@@ -5,13 +5,14 @@
    Bevy Y-up (x,y,z) -> humanoc Z-up (x,-z,y): grid lies in XZ
    plane at y=0, camera on -Y; sphere centres below are scene
    Z-up (col-5, 0, row-2+0.5), unlit at (-5,0,-2.5).
-   Project form carries only material preset+colour, so the
-   metallic/roughness axes are expressed in pbr.humanoc by a
-   preset ladder (glossy dielectric ceramic/plastic ->
-   rubber/clay; metal chrome/gold/brass/aluminum ->
-   brushed_steel/steel) plus colour grading; unlit -> neon
-   preset. That ladder is baked into the committed pbr.humanoc;
-   this generator only writes the GLB parts.
+   Numeric metallic/roughness are wired in the project form
+   (mat=<part>;metallic=..;roughness=.. -> bob mat()), but
+   pbr.humanoc still expresses the axes by the older preset
+   ladder (glossy dielectric ceramic/plastic -> rubber/clay;
+   metal chrome/gold/brass/aluminum -> brushed_steel/steel)
+   plus colour grading; unlit -> neon preset. That ladder is
+   baked into the committed pbr.humanoc; this generator only
+   writes the GLB parts.
    Default part format is GLB, not OBJ (AGENTS.md), via
    tools/glb.ml; run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
