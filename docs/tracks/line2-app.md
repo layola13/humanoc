@@ -11,7 +11,9 @@
 - 已转写 = 条目已落码到 `crates/hb_app/src/*.rt`。
 - blocked = 条目依赖未定接口/未验语法，登记原因，未假装实现。
 - 舍 = 显式登记的舍弃项，不进分母（COPYPLAN 线 2 舍单 + 铁律）。
-- 真差异 / 重分类 / 回退：P2 已扫，9 / 5 / 0（文末 P2 节）。
+- 真差异 / 重分类 / 回退：P2 已扫 9 / 5 / 0；其后直接写小节
+  再修真差异 1（同态转换钩子集，文末小节），累计 10 / 5；
+  本节未编译未跑，回退未验（不沿用 P2 的 0 冒充本节结论）。
 
 | 口径 | 数 |
 |---|---|
@@ -20,9 +22,9 @@
 | 已转写 | 42 |
 | blocked | 4 |
 | 舍（登记，不进分母） | 18 |
-| 真差异修掉 / 重分类 / 回退 | 9 / 5 / 0（P2 已扫，见文末；未编译未跑，回退 P3 验） |
-| 产出 | 9 文件 / 4,160 行 Rattle，单文件最大 945 行（≤1000 ✓，runner.rt P2 拆出） |
-| 负向探针/自测 | selftest.rt 24 组探针（已写未跑，P3 执行） |
+| 真差异修掉 / 重分类 / 回退 | 10 / 5 / 未验（P2 修 9 + 同态小节修 1；未编译未跑，协调者统一编测时验回退） |
+| 产出 | 9 文件 / 4,351 行 Rattle，单文件最大 949 行（≤1000 ✓，app.rt） |
+| 负向探针/自测 | selftest.rt 25 组探针（已写未跑，协调者统一编测） |
 
 许可：Bevy MIT/Apache-2.0，语义重实现，文件头保留归属声明；
 未复制源文本。无反射：注册全走清单宏/显式字符串 id。
@@ -134,12 +136,12 @@ blocked（4）：
 - crates/hb_app/src/lib.rt（48）— crate 表面与归属声明
 - crates/hb_app/src/error.rt（382）— AppError/Registry/冲突检查
 - crates/hb_app/src/clock.rt（654）— Clock/Virtual/Fixed/FixedStepBatch/Timer/Stopwatch/Gate（唯一权威时钟）
-- crates/hb_app/src/state.rt（328）— AppState/转换表/StateMachine
+- crates/hb_app/src/state.rt（351）— AppState/转换表/StateMachine/NextStateKind
 - crates/hb_app/src/schedule.rt（629）— 十一层/十四集/systems!/顺序/歧义
-- crates/hb_app/src/plugin.rt（496）— 描述符/生命周期/五组/GroupBuilder
-- crates/hb_app/src/app.rt（945）— HumanApp/四 Runner/串行执行器/Doctor
+- crates/hb_app/src/plugin.rt（498）— 描述符/生命周期/五组/GroupBuilder
+- crates/hb_app/src/app.rt（949）— HumanApp/四 Runner/串行执行器/Doctor
 - crates/hb_app/src/runner.rt（122）— AppPhase/RunnerKind/AppExit/Batch/Diagnostics（P2 拆出）
-- crates/hb_app/src/selftest.rt（556）— 24 组探针（含负向、batch 平铺/丢弃不重编号）
+- crates/hb_app/src/selftest.rt（718）— 25 组探针（含负向、batch 平铺/丢弃不重编号、同态钩子集）
 - docs/tracks/line2-app.md — 本台账
 
 下一步（非本批）：P3 低并发编译（--unproved）+ 跑 selftest；线1 接口落地后解 blocked 1。
@@ -217,6 +219,9 @@ blocked 4 / 舍 18；第一轮真差异修 9 / 重分类 5 / 回退 0）。
    OnTransition、非 allow_same 全不跑。另 `set_if_different`
    在已有同目标 Pending 时保留 allow_same；PreviousState
    与 NextState::reset 现实现缺失。
+   （同态钩子集已于文末小节修掉并计数；本条余项——
+   set_if_different 保留已有 Pending、PreviousState、
+   NextState::reset——仍为未修候选，不随本节清账。）
 2. `add_plugins` 在 cleanup 期应拒绝（bevy plugins_state
    Finished/Cleaned 时 panic；finish 期可加、且 finish 期
    新增插件会跑 cleanup——第一轮台账「不补跑 cleanup」
@@ -262,3 +267,40 @@ blocked 4 项本轮未动，状态同前：Resource 值存储待线1
 crate 调用点）、EditorRunner 窗口/事件源待线8、插件
 doctor() 逐插件回调未接（hb_plugins 描述符与 hb_app
 描述符尚未对接）。
+
+## 直接写小节：同态转换钩子集（2026-12-29）
+
+处理 P2 第二轮候选 1 的同态钩子集部分（源依据同候选条：
+bevy state/mod.rs 测试 same_state_transition_*）。本节只改
+`crates/hb_app/` 与本台账；未编译、未跑自测（协调者统一
+串行编测），不冒充绿，回退未验。
+
+改动：
+- state.rt：新增 `NextStateKind::{Pending, PendingIfDifferent}`
+  镜像 bevy NextState 两变体，替代 `pending_allow_same` 布尔；
+  `StateTransition` 带 `kind`，`runs_exit_enter()` 选钩子集
+  （仅 PendingIfDifferent 同态为假）。`apply_pending` 同态
+  两变体都返回转换记录（旧：allow_same 只跑 OnTransition、
+  非 allow_same 返回 None 全不跑，与 bevy 错位）；sequence
+  照增，`changed_this_update` 仍只在真变态时置位（旧行为
+  保留，本节未动）。公开名不变：`request` =
+  PendingIfDifferent（set_if_different），`request_allow_same`
+  = Pending（set）；lib.rt 导出 NextStateKind。
+- app.rt：`apply_state_transition` 按 `runs_exit_enter()`
+  分发——Pending 同态跑 OnExit+OnTransition+OnEnter，
+  PendingIfDifferent 同态只跑 OnTransition，真变态两变体
+  皆三者；同态转换计入 transitions_applied 与日志。
+- selftest.rt：组 15 同态断言改两变体 kind/钩子集；新增
+  组 25 宿主级负向探针（MCP 三 update：到达 Ready →
+  PendingIfDifferent 同态断言 OnExit/OnEnter 计数不增 →
+  Pending 同态断言三钩子各增且序 exit<transition<enter）。
+
+计数（本线独立）：真差异修掉 +1（累计 10 = P2 9 + 本节 1）/
+重分类 +0（累计 5）/ 回退未验。分母不变：取 46 / 已转写
+42 / blocked 4 / 舍 18（OnEnter/OnExit/OnTransition 条目
+原已计数，本节是语义修正非新增条目）。产出 9 文件 /
+4,351 行，最大 app.rt 949 行（≤1000 ✓）；自测 24→25 组。
+
+未做（仍候选，不清账）：候选 1 余项 set_if_different 在
+已有同目标 Pending 时保留 Pending、PreviousState、
+NextState::reset；候选 2–10 与 blocked 4 均未动。
