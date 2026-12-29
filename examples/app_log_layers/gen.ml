@@ -1,0 +1,39 @@
+(* Bevy examples/app/log_layers.rs (MIT/Apache upstream) -> GLB parts.
+   LogPlugin custom_layer (fmt layer with_file + CustomLayer
+   printing level/target/name) and fmt_layer override
+   (without_time, debug-alt fields, stderr); log_system
+   emits error/warn/info(+debug-sigil)/debug/trace.
+   Visualisation: blocks=bodies/systems/states/plugins,
+   bars=flow/time, colour+height encode the semantics named
+   per part below; scene Z-up, camera/light in app_log_layers.humanoc.
+   BLOCKED / excluded (registered, not faked):
+   - tracing/tracing-subscriber layers + stderr formatting:
+   - no bob surface; levels as coloured bars by severity,
+   - layers as stacked slabs the bars pass through.
+   Parts are GLB (AGENTS.md default, not OBJ) via
+   tools/glb.ml; run cwd=this dir: (cd examples/app_log_layers && ocaml gen.ml)
+   Generated .glb are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
+
+let () =
+  (* ground slab (visualisation plinth, not upstream) *)
+  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  (* log level error emitted by log_system *)
+  Glb.write_box "level_error.glb" (-3.600, 0.000, 1.500) (0.800, 0.700, 3.000) 0.0;
+  (* log level warn emitted by log_system *)
+  Glb.write_box "level_warn.glb" (-2.550, 0.000, 1.250) (0.800, 0.700, 2.500) 0.0;
+  (* log level info emitted by log_system *)
+  Glb.write_box "level_info.glb" (-1.500, 0.000, 1.000) (0.800, 0.700, 2.000) 0.0;
+  (* log level debug emitted by log_system *)
+  Glb.write_box "level_debug.glb" (-0.450, 0.000, 0.750) (0.800, 0.700, 1.500) 0.0;
+  (* log level trace emitted by log_system *)
+  Glb.write_box "level_trace.glb" (0.600, 0.000, 0.500) (0.800, 0.700, 1.000) 0.0;
+  (* info!(?secret_message) debug-sigil field *)
+  Glb.write_box "secret_debug.glb" (1.900, 0.000, 1.000) (0.800, 0.700, 2.000) 0.0;
+  (* custom_layer: fmt layer with_file(true) *)
+  Glb.write_box "fmt_layer_slab.glb" (3.400, 0.350, 1.500) (2.000, 0.250, 3.000) 0.0;
+  (* CustomLayer on_event: level/target/name *)
+  Glb.write_box "custom_layer_slab.glb" (3.400, -0.350, 1.500) (2.000, 0.250, 3.000) 0.0;
+  (* fmt_layer: without_time + debug_alt + stderr *)
+  Glb.write_box "fmt_override.glb" (3.400, 0.000, 3.350) (2.200, 0.700, 0.400) 0.0;
+  print_endline "app_log_layers: 10 glb parts written"

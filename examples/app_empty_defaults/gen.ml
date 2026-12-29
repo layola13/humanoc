@@ -1,0 +1,38 @@
+(* Bevy examples/app/empty_defaults.rs (MIT/Apache upstream) -> GLB parts.
+   App::new().add_plugins(DefaultPlugins).run(): empty app
+   plus the default plugin set (arc of plugin blocks around
+   the App); no user systems.
+   Visualisation: blocks=bodies/systems/states/plugins,
+   bars=flow/time, colour+height encode the semantics named
+   per part below; scene Z-up, camera/light in app_empty_defaults.humanoc.
+   BLOCKED / excluded (registered, not faked):
+   - DefaultPlugins' window/winit/render surfaces excluded;
+   - plugin blocks are schematic (set membership, not count-
+   - exact upstream plugin list).
+   Parts are GLB (AGENTS.md default, not OBJ) via
+   tools/glb.ml; run cwd=this dir: (cd examples/app_empty_defaults && ocaml gen.ml)
+   Generated .glb are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
+
+let () =
+  (* ground slab (visualisation plinth, not upstream) *)
+  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  (* App *)
+  Glb.write_box "app.glb" (0.000, 0.000, 1.100) (1.900, 0.700, 2.200) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_0.glb" (3.600, 0.000, 0.550) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_1.glb" (3.243, 0.000, 1.678) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_2.glb" (2.245, 0.000, 2.583) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_3.glb" (0.801, 0.000, 3.085) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_4.glb" (-0.801, 0.000, 3.085) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_5.glb" (-2.245, 0.000, 2.583) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_6.glb" (-3.243, 0.000, 1.678) (0.850, 0.700, 0.850) 0.0;
+  (* DefaultPlugins member *)
+  Glb.write_box "default_plugin_7.glb" (-3.600, 0.000, 0.550) (0.850, 0.700, 0.850) 0.0;
+  print_endline "app_empty_defaults: 10 glb parts written"

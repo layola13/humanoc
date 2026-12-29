@@ -1,0 +1,65 @@
+(* Bevy examples/app/logs.rs (MIT/Apache upstream) -> GLB parts.
+   LogPlugin default; log_system emits trace/debug/info/
+   warn/error (trace+debug filtered by default); *_once
+   variants fire once per call site (10 info_once in loop);
+   once! expensive block; P key panics; Text 'Press P'.
+   Visualisation: blocks=bodies/systems/states/plugins,
+   bars=flow/time, colour+height encode the semantics named
+   per part below; scene Z-up, camera/light in app_logs.humanoc.
+   BLOCKED / excluded (registered, not faked):
+   - Log output/RUST_LOG filter, keyboard, UI text: excluded;
+   - filtered levels dim/short, once variants smaller, panic
+   - as red block.
+   Parts are GLB (AGENTS.md default, not OBJ) via
+   tools/glb.ml; run cwd=this dir: (cd examples/app_logs && ocaml gen.ml)
+   Generated .glb are gitignored, regenerated every render. *)
+#use "../../tools/glb.ml";;
+
+let () =
+  (* ground slab (visualisation plinth, not upstream) *)
+  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  (* log_system trace (trace/debug filtered by default) *)
+  Glb.write_box "level_trace.glb" (-4.000, 0.000, 0.350) (0.720, 0.700, 0.700) 0.0;
+  (* log_system debug (trace/debug filtered by default) *)
+  Glb.write_box "level_debug.glb" (-3.050, 0.000, 0.450) (0.720, 0.700, 0.900) 0.0;
+  (* log_system info (trace/debug filtered by default) *)
+  Glb.write_box "level_info.glb" (-2.100, 0.000, 0.900) (0.720, 0.700, 1.800) 0.0;
+  (* log_system warn (trace/debug filtered by default) *)
+  Glb.write_box "level_warn.glb" (-1.150, 0.000, 1.150) (0.720, 0.700, 2.300) 0.0;
+  (* log_system error (trace/debug filtered by default) *)
+  Glb.write_box "level_error.glb" (-0.200, 0.000, 1.400) (0.720, 0.700, 2.800) 0.0;
+  (* trace_once: once per call site *)
+  Glb.write_box "once_trace.glb" (-4.000, 0.000, 3.250) (0.550, 0.700, 0.500) 0.0;
+  (* debug_once: once per call site *)
+  Glb.write_box "once_debug.glb" (-3.050, 0.000, 3.250) (0.550, 0.700, 0.500) 0.0;
+  (* info_once: once per call site *)
+  Glb.write_box "once_info.glb" (-2.100, 0.000, 3.250) (0.550, 0.700, 0.500) 0.0;
+  (* warn_once: once per call site *)
+  Glb.write_box "once_warn.glb" (-1.150, 0.000, 3.250) (0.550, 0.700, 0.500) 0.0;
+  (* error_once: once per call site *)
+  Glb.write_box "once_error.glb" (-0.200, 0.000, 3.250) (0.550, 0.700, 0.500) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [0] *)
+  Glb.write_box "info_once_loop_0.glb" (0.900, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [1] *)
+  Glb.write_box "info_once_loop_1.glb" (1.200, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [2] *)
+  Glb.write_box "info_once_loop_2.glb" (1.500, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [3] *)
+  Glb.write_box "info_once_loop_3.glb" (1.800, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [4] *)
+  Glb.write_box "info_once_loop_4.glb" (2.100, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [5] *)
+  Glb.write_box "info_once_loop_5.glb" (2.400, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [6] *)
+  Glb.write_box "info_once_loop_6.glb" (2.700, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [7] *)
+  Glb.write_box "info_once_loop_7.glb" (3.000, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [8] *)
+  Glb.write_box "info_once_loop_8.glb" (3.300, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* info_once! in for i in 0..10 (per call site) [9] *)
+  Glb.write_box "info_once_loop_9.glb" (3.600, 0.000, 0.800) (0.090, 0.700, 0.420) 0.0;
+  (* once! expensive computation block *)
+  Glb.write_box "once_block.glb" (2.200, 0.000, 1.900) (1.500, 0.700, 1.000) 0.0;
+  (* panic_on_p: KeyP -> panic! *)
+  Glb.write_box "panic_p.glb" (4.000, 0.000, 1.400) (1.100, 0.700, 2.400) 0.0;
+  print_endline "app_logs: 23 glb parts written"
