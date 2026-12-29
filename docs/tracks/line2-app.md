@@ -197,3 +197,68 @@ app.rt 重导出，API 不变）。自测仍 24 组，组内探针已更新/新�
 wrap 默认 1 小时、AppExit from_code(0)=Success、set 保 enabled
 与序、enable/disable 缺席报错、OnExit 先于 OnEnter、Timer
 余数携带/times_finished、Stopwatch pause/reset 保 paused。
+
+## P2 第二轮（2026-12-29，中途按新打法停止）
+
+用户改打法（AGENTS.md 169a69a）：不再做差分扫描轮次，改
+写一小节 → 编一小节 → 测一小节 → 提交推送。本轮在深扫中途
+停止：**未落任何代码改动**，计数不变（取 46 / 已转写 42 /
+blocked 4 / 舍 18；第一轮真差异修 9 / 重分类 5 / 回退 0）。
+编译测试由协调者统一串行做，本线不自行编译。
+
+停止前已对照 bevy 源核到、但**未修未计数**的候选问题，留作
+后续写-编-测小节逐个处理（处理时以测试暴露为准，不预先
+计入真差异）：
+
+1. 同态转换语义与第一轮理解不同：bevy `Pending` 同态跑
+   OnExit+OnTransition+OnEnter 三者；`PendingIfDifferent`
+   同态只跑 OnTransition（state/mod.rs 测试
+   same_state_transition_*）。现实现同态 allow_same 只跑
+   OnTransition、非 allow_same 全不跑。另 `set_if_different`
+   在已有同目标 Pending 时保留 allow_same；PreviousState
+   与 NextState::reset 现实现缺失。
+2. `add_plugins` 在 cleanup 期应拒绝（bevy plugins_state
+   Finished/Cleaned 时 panic；finish 期可加、且 finish 期
+   新增插件会跑 cleanup——第一轮台账「不补跑 cleanup」
+   表述不准）。现实现 Finishing 期全程可加。
+3. `should_exit` 错误优先（首个 Error 胜过 Success）；
+   现实现单槽覆盖，后写 Success 可盖掉先写 Error。
+4. 回调重入无守卫：plugin build 内调 runner 会递归
+   prepare；system 内调 run_*/update/run_schedule 可递归
+   或把 phase 打成 Done。bevy 以 plugin_build_depth 在
+   update/run 时 panic。
+5. VirtualClock effective_speed：bevy 是本帧实际生效速度
+   （钳制后降低、pause 下一帧才变 0）；现实现即时返回
+   relative_speed/0。was_paused 由 effective==0 派生。
+6. Timer times_finished_this_tick 溢出：bevy 饱和
+   u32::MAX，现实现 `as u32` 截断。Timer/Stopwatch 的
+   set_elapsed/set_duration/set_mode/finish 等面未转写；
+   common_conditions 的 once_after_delay /
+   repeating_after_delay（闩锁）未转写，IntervalGate
+   只覆盖 on_timer。
+7. Clock set_wrap_period bevy 下一帧生效（缓存
+   elapsed_wrapped），现实现即时生效。
+8. 内部声明与实现不符两处：clock.rt 称 fixed timestep
+   中途改「HumanApp 强制」但无强制（bevy 本就允许即时
+   改，overstep 按新步长处理；batch 快照使本帧不跟随）；
+   plugin.rt 称宿主按组校验权限（如 Headless 组禁
+   Network）但无此校验。另非 unique 插件 id 未走
+   validate_name；依赖自指/成环 prepare 不检；注册
+   owner 不验存在性/命名空间归属；Namespace::SystemSet
+   / Schedule 无注册入口、Doctor 不报此两类。
+9. runner 边角：batch 忽略 exit_requested 且
+   continue_on_error 后在 Error 态续跑；shutdown_mcp
+   任意 phase 可调且 pending Shutdown 不应用；
+   run_editor(0) 拒绝时把 app 打成 Done 不可复用；
+   hook 报错不 force_error（与 system 报错不一致）；
+   force_error 不跑 OnExit/OnEnter(Error) 钩子。
+10. schedule 边角：system before/after 自身所属 set
+    现实现只排同集他人（bevy 应成环）；system 名与
+    set 名重名时排序目标歧义未拒；state_mask 互斥的
+    系统仍报歧义（bevy 歧义检测不看 run 条件，待定性）。
+
+blocked 4 项本轮未动，状态同前：Resource 值存储待线1
+接口接入、systems! 跨 crate 待编译验证（仓内尚无跨
+crate 调用点）、EditorRunner 窗口/事件源待线8、插件
+doctor() 逐插件回调未接（hb_plugins 描述符与 hb_app
+描述符尚未对接）。
