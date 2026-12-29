@@ -96,3 +96,6 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   注册冲突一律大声失败。
 - 修复不破坏已一致项；回退先修回退再报新进展。
 - 确定性优先：同输入同输出，串行执行器先行。
+- **生成物不进仓**：examples/*/*.obj 等生成网格 .gitignore，
+  只提交 gen.ml + .humanoc；驱动 build/render 前自动跑 gen.ml
+  重新生成。提交前 git status 核对无生成 obj。
