@@ -30,17 +30,17 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | lib.rt | 71 | 模块与再导出、归属声明 |
 | util.rt | 236 | confined 辅助：整数/十六进制文本、FNV-1a、注册表 id 校验 |
 | error.rt | 128 | AssetError（15 类大声失败） |
-| handle.rt | 458 | `Handle<T>`（Strong/Uuid）、`AssetId<T>`、UntypedHandle、AssetPath（label、拒 `..`/绝对路径）、Asset trait（packed decode/encode） |
+| handle.rt | 465 | `Handle<T>`（Strong/Uuid）、`AssetId<T>`、UntypedHandle、AssetPath（label、拒 `..`/绝对路径）、Asset trait（packed decode/encode） |
 | metadata.rt | 402 | 资产元数据：来源/许可/版本/校验和/拓扑版本/依赖/大小/外置，必填校验 |
-| loader.rt | 614 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、13 资产类型、13 packed loader |
-| assets_store.rt | 414 | `Assets<T>`（generation 槽位）、AssetEvent<T> 五型 |
-| server.rt | 741 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes（拆分后） |
-| server_pump.rt | 901 | pump 确定性加载、依赖解析、LoadState/依赖/递归状态（环大声失败）、poll_unused、Doctor 行 |
+| loader.rt | 613 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、13 资产类型、13 packed loader |
+| assets_store.rt | 415 | `Assets<T>`（generation 槽位）、AssetEvent<T> 五型 |
+| server.rt | 763 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes（拆分后） |
+| server_pump.rt | 904 | pump 确定性加载、依赖解析、LoadState/依赖/递归状态（环大声失败）、poll_unused、Doctor 行 |
 | params.rt | 702 | `params!` 参数注册表描述符（替代反射）：校验/默认值/ParamSet/迁移/spec_text；内置 PLAN 明名 9 参数 |
 | scene.rt | 569 | Scene 存档=参数+结构：human-scene/1 确定性文本 codec（发射+校验）、拒烘焙网格 |
 | scene_parse.rt | 773 | 严格解析器 + codec 辅助（escape/排序/lookup） |
-| selftest.rt | 685 | 负向探针与自测，`run_all()` 71 项检查（61 + P2 新增 10） |
-| **合计** | **6,694** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
+| selftest.rt | 686 | 负向探针与自测，`run_all()` 71 项检查（61 + P2 新增 10） |
+| **合计** | **6,727** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
 
 设计要点（与 PLAN 对齐）：
 
@@ -286,3 +286,13 @@ hot reload blocked；poll_unused；参数未知键/越界/错型、默认值、
   时定。
 - P3 std 表面新增核对项：`drop(MutexGuard)`、`str::starts_with`
   （String 上）、`f64::ceil/floor/to_string`。
+
+## 7. P2 第二轮叫停登记（2026-12-29）
+
+用户改打法（AGENTS.md 169a69a）：不用扫描了，直接写直接编译
+直接测试，写一小节编一小节测一小节提交推送；编译测试由协调者
+统一串行做。本线第二轮深扫在落任何代码改动前叫停：在途修复
+为零，无半成品需收尾；§1 行数表已校正到实测（合计 6,727 行）。
+计数口径不变：第一轮真差异修 18 + 回退先修 1 / 重分类 4，
+blocked 16 未销、自测 71 项未增删。后续按新打法以编译+测试
+结果为准，不再以扫描计数推进本线。
