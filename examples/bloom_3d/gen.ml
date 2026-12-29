@@ -119,15 +119,14 @@ let header = {|
 # (x,y,z)->(x,-z,y); geometry baked into OBJ parts by gen.ml
 # (which also writes this file), one part per cell (100 parts,
 # verify rejects multi-component parts), bounce at t=0.
-# Approximations / blocked (project form = preset+colour only;
-# bob render() has bloom=auto|0..1 and mat() has emissive=/
-# emission=, but pipe_writer/RenderSpec expose neither, and
-# this batch may only touch examples/):
-# - Bloom post-process (prefilter/intensity/composite/keyboard
-#   tuning Space/QA/WS/ED/RF/TG/YH/UJ/IK) + HDR +
-#   TonyMcMapface: BLOCKED, not faked. Emissive spheres use
-#   bob "neon" preset (emissive look, no HDR values, no glow
-#   halo); wiring render bloom= is the unblock path.
+# Bloom: WIRED. bloom=0.15 below is Bevy Bloom::NATURAL
+# intensity lowered to bob render(bloom=0.15) via RenderSpec /
+# pipe_writer (project key bloom=auto|0..1); bob's blur and
+# threshold are its own algorithm, so the halo is approximate,
+# not Bevy's parametric mip blend. Emissive spheres use bob
+# "neon" preset (no HDR emissive values; mat() emissive= is
+# still unexposed). TonyMcMapface tonemapping + HDR + keyboard
+# tuning (Space/QA/WS/ED/RF/TG/YH/UJ/IK): blocked, not faked.
 # - bounce animation + UI text: static project, t=0 snapshot;
 #   UI excluded per AGENTS.md.
 # - cell material hash: upstream Rust DefaultHasher (SipHash)
@@ -153,6 +152,7 @@ params_hash=bloom_3d
 rig=none
 camera=-2,-5,2.5:0,0,0:45
 light=point:0,0,6:1,1,1:2:0
+bloom=0.15
 |}
 
 let () =
