@@ -1,0 +1,774 @@
+// Bevy animation -> bob rig lowering plan: skeleton / bind /
+// clips / cycle / pose (bob spec @rig, read-only submodule).
+// This is the bone-animation execution surface hb_anim was
+// missing: scalar channels stay in curve/layers/player, bones
+// are bob's. The plan is typed data + deterministic plan lines
+// in bob vocabulary; hb_plugins_bob pipe_writer remains the only
+// .pipe writer (AGENTS.md) and splices these lines in order:
+// clips() first in the script, skeleton before bind, bind after
+// every shape change. Lines here were verified against the real
+// bob binary (eval --fast, GLB export with named clips).
+//
+// Bob facts encoded, all loud on violation:
+// - skeleton kinds: "biped" | "bird" | "quadruped", or a custom
+//   bone list (parents first, first parent is none, head None =
+//   parent's tail; an x_l bone also makes x_r in bob).
+// - builtin cycles per kind: biped/quadruped walk/run/idle,
+//   biped jump/turn/wave/attack, bird flap/glide. Builtin clips
+//   need no seconds; own clips MUST declare seconds.
+// - jump/turn/wave/attack do not repeat in bob; other clips
+//   repeat unless listed in once=[...].
+// - cycle(rig, clip) rejects own clip names at export time, so
+//   when own clips exist the pose line guards them out and falls
+//   back to pose(rig) (bob spec @rig pattern); the own clip's
+//   pose expression is the caller's .pipe body, registered in
+//   `blocked` here rather than invented.
+// - bind(pose) whole-pose, bind(pose, "bone"), bind(pose,
+//   ["a", "b"]) bone-restricted (eyes/hats).
+
+use crate::curve::CurveError;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SkeletonKind {
+    Biped,
+    Bird,
+    Quadruped,
+    Custom,
+}
+
+impl SkeletonKind {
+    pub fn bob_name(&self) -> Option<&'static str> {
+        match self {
+            SkeletonKind::Biped => Some("biped"),
+            SkeletonKind::Bird => Some("bird"),
+            SkeletonKind::Quadruped => Some("quadruped"),
+            SkeletonKind::Custom => None,
+        }
+    }
+    pub fn from_name(name: &str) -> Option<SkeletonKind> {
+        match name {
+            "biped" => Some(SkeletonKind::Biped),
+            "bird" => Some(SkeletonKind::Bird),
+            "quadruped" => Some(SkeletonKind::Quadruped),
+            "custom" => Some(SkeletonKind::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// One custom-skeleton bone: (name, head, tail, parent) in bob
+/// order. head None emits bob's 0 (parent's tail).
+#[derive(Drop, Clone, Debug)]
+pub struct BoneSpec {
+    pub name: String,
+    pub head: Option<(f64, f64, f64)>,
+    pub tail: (f64, f64, f64),
+    pub parent: Option<String>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct SkeletonSpec {
+    pub kind: SkeletonKind,
+    /// Height / wingspan / shoulder height in metres (bob size).
+    /// Ignored for Custom (bones carry absolute coordinates).
+    pub size: f64,
+    pub root_bone: bool,
+    /// bob names= export naming: "humanoid" | "mixamo" | "unreal".
+    pub export_names: Option<String>,
+    /// Joint overrides NAME=(x,y,z) for builtin kinds.
+    pub joint_overrides: Vec<(String, (f64, f64, f64))>,
+    pub custom_bones: Vec<BoneSpec>,
+}
+
+impl SkeletonSpec {
+    pub fn builtin(kind: SkeletonKind, size: f64) -> SkeletonSpec {
+        SkeletonSpec {
+            kind,
+            size,
+            root_bone: false,
+            export_names: None,
+            joint_overrides: Vec::new(),
+            custom_bones: Vec::new(),
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ClipSpec {
+    pub name: String,
+    /// Required for own clips, must be absent for bob builtins
+    /// (bob derives builtin duration from the cycle).
+    pub seconds: Option<f64>,
+    pub once: bool,
+}
+
+impl ClipSpec {
+    pub fn builtin(name: &str) -> ClipSpec {
+        ClipSpec { name: str_of(name), seconds: None, once: false }
+    }
+    pub fn own(name: &str, seconds: f64, once: bool) -> ClipSpec {
+        ClipSpec { name: str_of(name), seconds: Some(seconds), once }
+    }
+}
+
+/// A part bound to the pose: source mesh file (GLB by default,
+/// AGENTS.md) plus optional bone restriction.
+#[derive(Drop, Clone, Debug)]
+pub struct BindSpec {
+    pub part: String,
+    pub source_file: String,
+    pub bones: Vec<String>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BobRigPlan {
+    pub plan_lines: Vec<String>,
+    pub warnings: Vec<String>,
+    pub blocked: Vec<&'static str>,
+}
+
+fn str_of(s: &str) -> String {
+    let mut out = String::new();
+    out.push_str(s);
+    out
+}
+
+pub fn is_identifier(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first = b[0];
+    if !(first == b'_' || (first >= b'a' && first <= b'z')) {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i];
+        if !(c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Bob builtin cycle names for a skeleton kind (spec @rig).
+pub fn builtin_clips(kind: SkeletonKind) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    match kind {
+        SkeletonKind::Biped => {
+            out.push("walk");
+            out.push("run");
+            out.push("idle");
+            out.push("jump");
+            out.push("turn");
+            out.push("wave");
+            out.push("attack");
+        }
+        SkeletonKind::Quadruped => {
+            out.push("walk");
+            out.push("run");
+            out.push("idle");
+        }
+        SkeletonKind::Bird => {
+            out.push("flap");
+            out.push("glide");
+        }
+        SkeletonKind::Custom => {}
+    }
+    out
+}
+
+pub fn is_builtin_clip(kind: SkeletonKind, name: &str) -> bool {
+    let names = builtin_clips(kind);
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Bob cycles that never repeat even without once=[...].
+pub fn clip_repeats_by_default(name: &str) -> bool {
+    !(name == "jump" || name == "turn" || name == "wave" || name == "attack")
+}
+
+fn fmt_num(v: f64) -> Result<String, CurveError> {
+    if !v.is_finite() || v > 1.0e12 || v < -1.0e12 {
+        return Err(CurveError::NonFinite);
+    }
+    // Same fixed 6-decimal shape as pipe_writer::fmt_num so plan
+    // lines splice byte-identically into the Mount script.
+    let mut out = String::new();
+    let neg = v < 0.0;
+    let a = if neg { -v } else { v };
+    let scaled = (a * 1000000.0 + 0.5) as u64;
+    if scaled == 0 {
+        out.push_str("0");
+        return Ok(out);
+    }
+    if neg {
+        out.push_str("-");
+    }
+    push_u64(&mut out, scaled / 1000000);
+    let frac = scaled % 1000000;
+    if frac != 0 {
+        out.push_str(".");
+        let mut digits = [0u8; 6];
+        let mut f = frac;
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            digits[i] = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+        let mut last = 6;
+        while last > 0 && digits[last - 1] == b'0' {
+            last -= 1;
+        }
+        let mut k = 0;
+        while k < last {
+            out.push(digits[k] as char);
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push_str("0");
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n] as char);
+    }
+}
+
+fn triple(v: (f64, f64, f64)) -> Result<String, CurveError> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(fmt_num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(fmt_num(v.2)?.as_str());
+    out.push_str(")");
+    Ok(out)
+}
+
+fn quoted(s: &str) -> Result<String, CurveError> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\\' || b[i] < 0x20 {
+            return Err(CurveError::EmptyChannelName);
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    out.push_str("\"");
+    out.push_str(s);
+    out.push_str("\"");
+    Ok(out)
+}
+
+fn validate_skeleton(skel: &SkeletonSpec) -> Result<(), CurveError> {
+    if let Some(names) = &skel.export_names {
+        if names != "humanoid" && names != "mixamo" && names != "unreal" {
+            return Err(CurveError::EmptyChannelName);
+        }
+    }
+    match skel.kind {
+        SkeletonKind::Custom => {
+            if skel.custom_bones.is_empty() {
+                return Err(CurveError::EmptyTrack);
+            }
+            if !skel.joint_overrides.is_empty() {
+                return Err(CurveError::UnrepresentableLayer);
+            }
+            let mut i = 0;
+            while i < skel.custom_bones.len() {
+                let bone = &skel.custom_bones[i];
+                if !is_identifier(bone.name.as_str()) {
+                    return Err(CurveError::EmptyChannelName);
+                }
+                let mut j = i + 1;
+                while j < skel.custom_bones.len() {
+                    if skel.custom_bones[j].name == bone.name {
+                        return Err(CurveError::DuplicateChannel);
+                    }
+                    j += 1;
+                }
+                match &bone.parent {
+                    None => {
+                        if i != 0 {
+                            return Err(CurveError::TimesNotIncreasing);
+                        }
+                    }
+                    Some(parent) => {
+                        // Parents first (bob): parent must be an
+                        // earlier bone, never self/later/unknown.
+                        let mut found = false;
+                        let mut k = 0;
+                        while k < i {
+                            if skel.custom_bones[k].name == *parent {
+                                found = true;
+                            }
+                            k += 1;
+                        }
+                        if !found {
+                            return Err(CurveError::TimesNotIncreasing);
+                        }
+                    }
+                }
+                triple(bone.tail)?;
+                if let Some(head) = bone.head {
+                    triple(head)?;
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        _ => {
+            if !skel.size.is_finite() || skel.size <= 0.0 {
+                return Err(CurveError::NonFinite);
+            }
+            if !skel.custom_bones.is_empty() {
+                return Err(CurveError::UnrepresentableLayer);
+            }
+            let mut i = 0;
+            while i < skel.joint_overrides.len() {
+                if !is_identifier(skel.joint_overrides[i].0.as_str()) {
+                    return Err(CurveError::EmptyChannelName);
+                }
+                triple(skel.joint_overrides[i].1)?;
+                i += 1;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Build the bob rig plan. Empty clips = still pose(rig).
+/// `active_clip` names the clip the pose line cycles; None with
+/// clips present uses bob's `clip` variable (export-time name).
+pub fn bob_rig_plan(
+    skel: &SkeletonSpec,
+    clips: &[ClipSpec],
+    binds: &[BindSpec],
+) -> Result<BobRigPlan, CurveError> {
+    validate_skeleton(skel)?;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut blocked: Vec<&'static str> = Vec::new();
+
+    let mut i = 0;
+    while i < clips.len() {
+        let clip = &clips[i];
+        if !is_identifier(clip.name.as_str()) {
+            return Err(CurveError::EmptyChannelName);
+        }
+        let mut j = i + 1;
+        while j < clips.len() {
+            if clips[j].name == clip.name {
+                return Err(CurveError::DuplicateChannel);
+            }
+            j += 1;
+        }
+        if is_builtin_clip(skel.kind, clip.name.as_str()) {
+            if clip.seconds.is_some() {
+                return Err(CurveError::UnrepresentableLayer);
+            }
+        } else {
+            match clip.seconds {
+                Some(s) => {
+                    if !s.is_finite() || s <= 0.0 {
+                        return Err(CurveError::NonFinite);
+                    }
+                }
+                None => return Err(CurveError::EmptyTrack),
+            }
+        }
+        i += 1;
+    }
+
+    i = 0;
+    while i < binds.len() {
+        let bind = &binds[i];
+        if !is_identifier(bind.part.as_str()) {
+            return Err(CurveError::EmptyChannelName);
+        }
+        if bind.source_file.is_empty() {
+            return Err(CurveError::EmptyTrack);
+        }
+        quoted(bind.source_file.as_str())?;
+        if bind.source_file.ends_with(".obj") {
+            let mut w = String::new();
+            w.push_str("legacy OBJ part (AGENTS.md: default GLB): ");
+            w.push_str(bind.part.as_str());
+            warnings.push(w);
+        }
+        let mut j = i + 1;
+        while j < binds.len() {
+            if binds[j].part == bind.part {
+                return Err(CurveError::DuplicateChannel);
+            }
+            j += 1;
+        }
+        let mut b = 0;
+        while b < bind.bones.len() {
+            if !is_identifier(bind.bones[b].as_str()) {
+                return Err(CurveError::EmptyChannelName);
+            }
+            let mut b2 = b + 1;
+            while b2 < bind.bones.len() {
+                if bind.bones[b2] == bind.bones[b] {
+                    return Err(CurveError::DuplicateChannel);
+                }
+                b2 += 1;
+            }
+            b += 1;
+        }
+        i += 1;
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+
+    // clips(...) first in the script (bob spec @rig).
+    if !clips.is_empty() {
+        let mut line = String::new();
+        line.push_str("clips(");
+        let mut first = true;
+        i = 0;
+        while i < clips.len() {
+            if clips[i].seconds.is_none() {
+                if !first {
+                    line.push_str(", ");
+                }
+                line.push_str(quoted(clips[i].name.as_str())?.as_str());
+                first = false;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < clips.len() {
+            if let Some(secs) = clips[i].seconds {
+                if !first {
+                    line.push_str(", ");
+                }
+                line.push_str(clips[i].name.as_str());
+                line.push_str("=");
+                line.push_str(fmt_num(secs)?.as_str());
+                first = false;
+            }
+            i += 1;
+        }
+        let mut any_once = false;
+        i = 0;
+        while i < clips.len() {
+            if clips[i].once && clip_repeats_by_default(clips[i].name.as_str()) {
+                any_once = true;
+            }
+            i += 1;
+        }
+        if any_once {
+            if !first {
+                line.push_str(", ");
+            }
+            line.push_str("once=[");
+            let mut first_once = true;
+            i = 0;
+            while i < clips.len() {
+                if clips[i].once && clip_repeats_by_default(clips[i].name.as_str()) {
+                    if !first_once {
+                        line.push_str(", ");
+                    }
+                    line.push_str(quoted(clips[i].name.as_str())?.as_str());
+                    first_once = false;
+                }
+                i += 1;
+            }
+            line.push_str("]");
+        }
+        line.push_str(")");
+        lines.push(line);
+    }
+
+    // rig = skeleton(...)
+    let mut rig_line = String::new();
+    rig_line.push_str("rig = skeleton(");
+    match skel.kind.bob_name() {
+        Some(name) => {
+            rig_line.push_str(quoted(name)?.as_str());
+            rig_line.push_str(", ");
+            rig_line.push_str(fmt_num(skel.size)?.as_str());
+            let mut k = 0;
+            while k < skel.joint_overrides.len() {
+                rig_line.push_str(", ");
+                rig_line.push_str(skel.joint_overrides[k].0.as_str());
+                rig_line.push_str("=");
+                rig_line.push_str(triple(skel.joint_overrides[k].1)?.as_str());
+                k += 1;
+            }
+        }
+        None => {
+            rig_line.push_str("[");
+            let mut k = 0;
+            while k < skel.custom_bones.len() {
+                if k > 0 {
+                    rig_line.push_str(", ");
+                }
+                let bone = &skel.custom_bones[k];
+                rig_line.push_str("(");
+                rig_line.push_str(quoted(bone.name.as_str())?.as_str());
+                rig_line.push_str(", ");
+                match bone.head {
+                    Some(head) => rig_line.push_str(triple(head)?.as_str()),
+                    None => rig_line.push_str("0"),
+                }
+                rig_line.push_str(", ");
+                rig_line.push_str(triple(bone.tail)?.as_str());
+                rig_line.push_str(", ");
+                match &bone.parent {
+                    Some(parent) => {
+                        rig_line.push_str(quoted(parent.as_str())?.as_str())
+                    }
+                    None => rig_line.push_str("0"),
+                }
+                rig_line.push_str(")");
+                k += 1;
+            }
+            rig_line.push_str("]");
+        }
+    }
+    if skel.root_bone {
+        rig_line.push_str(", root=true");
+    }
+    if let Some(names) = &skel.export_names {
+        rig_line.push_str(", names=");
+        rig_line.push_str(quoted(names.as_str())?.as_str());
+    }
+    rig_line.push_str(")");
+    lines.push(rig_line);
+
+    // p = cycle(rig, clip) guarded against own clips, else pose.
+    if clips.is_empty() {
+        lines.push(str_of("p = pose(rig)"));
+    } else {
+        let mut own: Vec<&str> = Vec::new();
+        i = 0;
+        while i < clips.len() {
+            if !is_builtin_clip(skel.kind, clips[i].name.as_str()) {
+                own.push(clips[i].name.as_str());
+            }
+            i += 1;
+        }
+        if own.is_empty() {
+            lines.push(str_of("p = cycle(rig, clip)"));
+        } else {
+            let mut line = String::new();
+            line.push_str("p = cycle(rig, clip) if ");
+            let mut k = 0;
+            while k < own.len() {
+                if k > 0 {
+                    line.push_str(" and ");
+                }
+                line.push_str("clip != ");
+                line.push_str(quoted(own[k])?.as_str());
+                k += 1;
+            }
+            line.push_str(" else pose(rig)");
+            lines.push(line);
+            blocked.push(
+                "own_clip_pose_expression (caller .pipe body supplies pose(rig, ...) per own clip; plan falls back to pose(rig))",
+            );
+        }
+    }
+
+    // part = load("file.glb") | bind(p[, bones])
+    i = 0;
+    while i < binds.len() {
+        let bind = &binds[i];
+        let mut line = String::new();
+        line.push_str(bind.part.as_str());
+        line.push_str(" = load(");
+        line.push_str(quoted(bind.source_file.as_str())?.as_str());
+        line.push_str(") | bind(p");
+        if bind.bones.len() == 1 {
+            line.push_str(", ");
+            line.push_str(quoted(bind.bones[0].as_str())?.as_str());
+        } else if bind.bones.len() > 1 {
+            line.push_str(", [");
+            let mut b = 0;
+            while b < bind.bones.len() {
+                if b > 0 {
+                    line.push_str(", ");
+                }
+                line.push_str(quoted(bind.bones[b].as_str())?.as_str());
+                b += 1;
+            }
+            line.push_str("]");
+        }
+        line.push_str(")");
+        lines.push(line);
+        i += 1;
+    }
+
+    Ok(BobRigPlan { plan_lines: lines, warnings, blocked })
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut passed = 0usize;
+    let skel = SkeletonSpec::builtin(SkeletonKind::Biped, 1.7);
+    let mut clips: Vec<ClipSpec> = Vec::new();
+    clips.push(ClipSpec::builtin("idle"));
+    clips.push(ClipSpec::builtin("jump"));
+    clips.push(ClipSpec::own("spin", 1.5, true));
+    let mut binds: Vec<BindSpec> = Vec::new();
+    binds.push(BindSpec {
+        part: str_of("body"),
+        source_file: str_of("body.glb"),
+        bones: Vec::new(),
+    });
+    let mut eye_bones: Vec<String> = Vec::new();
+    eye_bones.push(str_of("head"));
+    binds.push(BindSpec {
+        part: str_of("eyes"),
+        source_file: str_of("eyes.glb"),
+        bones: eye_bones,
+    });
+    let plan = bob_rig_plan(&skel, &clips, &binds).map_err(|_| "rig plan")?;
+    // Exact bob lines, verified against bob eval --fast + GLB
+    // export (own clip spin must be guarded out of cycle()).
+    let expected: [&str; 5] = [
+        "clips(\"idle\", \"jump\", spin=1.5, once=[\"spin\"])",
+        "rig = skeleton(\"biped\", 1.7)",
+        "p = cycle(rig, clip) if clip != \"spin\" else pose(rig)",
+        "body = load(\"body.glb\") | bind(p)",
+        "eyes = load(\"eyes.glb\") | bind(p, \"head\")",
+    ];
+    if plan.plan_lines.len() != expected.len() {
+        return Err("rig plan line count");
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if plan.plan_lines[i] != expected[i] {
+            return Err("rig plan line mismatch");
+        }
+        i += 1;
+    }
+    if plan.blocked.is_empty() || !plan.warnings.is_empty() {
+        return Err("rig plan blocked/warnings");
+    }
+    passed += 1;
+
+    // Builtin-only clips: bare cycle, jump needs no once entry.
+    let mut builtin_only: Vec<ClipSpec> = Vec::new();
+    builtin_only.push(ClipSpec::builtin("walk"));
+    let mut jump_once = ClipSpec::builtin("jump");
+    jump_once.once = true;
+    builtin_only.push(jump_once);
+    let plan2 = bob_rig_plan(&skel, &builtin_only, &Vec::new())
+        .map_err(|_| "builtin plan")?;
+    if plan2.plan_lines[0] != "clips(\"walk\", \"jump\")"
+        || plan2.plan_lines[2] != "p = cycle(rig, clip)"
+    {
+        return Err("builtin plan lines");
+    }
+    passed += 1;
+
+    // No clips: still pose. Custom skeleton: parents first.
+    let mut custom = SkeletonSpec::builtin(SkeletonKind::Custom, 0.0);
+    custom.custom_bones.push(BoneSpec {
+        name: str_of("hips"),
+        head: Some((0.0, 0.0, 0.9)),
+        tail: (0.0, 0.0, 1.1),
+        parent: None,
+    });
+    custom.custom_bones.push(BoneSpec {
+        name: str_of("spine"),
+        head: None,
+        tail: (0.0, 0.0, 1.4),
+        parent: Some(str_of("hips")),
+    });
+    let plan3 = bob_rig_plan(&custom, &Vec::new(), &Vec::new())
+        .map_err(|_| "custom plan")?;
+    if plan3.plan_lines[0]
+        != "rig = skeleton([(\"hips\", (0, 0, 0.9), (0, 0, 1.1), 0), (\"spine\", 0, (0, 0, 1.4), \"hips\")])"
+        || plan3.plan_lines[1] != "p = pose(rig)"
+    {
+        return Err("custom plan lines");
+    }
+    passed += 1;
+
+    // Negative probes: own clip without seconds, builtin with
+    // seconds, duplicate clip/bone/part, later parent, bad kind
+    // clip for bird (walk is not a bird cycle -> own, no seconds).
+    let mut bad: Vec<ClipSpec> = Vec::new();
+    bad.push(ClipSpec { name: str_of("spin"), seconds: None, once: false });
+    if bob_rig_plan(&skel, &bad, &Vec::new()).is_ok() {
+        return Err("own clip without seconds accepted");
+    }
+    let mut bad2: Vec<ClipSpec> = Vec::new();
+    bad2.push(ClipSpec::own("idle", 1.0, false));
+    if bob_rig_plan(&skel, &bad2, &Vec::new()).is_ok() {
+        return Err("builtin clip with seconds accepted");
+    }
+    let bird = SkeletonSpec::builtin(SkeletonKind::Bird, 1.2);
+    let mut bad3: Vec<ClipSpec> = Vec::new();
+    bad3.push(ClipSpec::builtin("walk"));
+    if bob_rig_plan(&bird, &bad3, &Vec::new()).is_ok() {
+        return Err("walk accepted as bird builtin");
+    }
+    let mut dup: Vec<ClipSpec> = Vec::new();
+    dup.push(ClipSpec::builtin("idle"));
+    dup.push(ClipSpec::builtin("idle"));
+    if bob_rig_plan(&skel, &dup, &Vec::new()).is_ok() {
+        return Err("duplicate clip accepted");
+    }
+    let mut orphan = SkeletonSpec::builtin(SkeletonKind::Custom, 0.0);
+    orphan.custom_bones.push(BoneSpec {
+        name: str_of("spine"),
+        head: None,
+        tail: (0.0, 0.0, 1.4),
+        parent: Some(str_of("hips")),
+    });
+    if bob_rig_plan(&orphan, &Vec::new(), &Vec::new()).is_ok() {
+        return Err("orphan bone accepted");
+    }
+    if SkeletonKind::from_name("fish").is_some()
+        || !is_builtin_clip(SkeletonKind::Bird, "flap")
+        || clip_repeats_by_default("jump")
+    {
+        return Err("kind/clip tables");
+    }
+    passed += 1;
+
+    // Legacy OBJ bind warns loudly, does not hard-fail (AGENTS).
+    let mut obj_binds: Vec<BindSpec> = Vec::new();
+    obj_binds.push(BindSpec {
+        part: str_of("body"),
+        source_file: str_of("body.obj"),
+        bones: Vec::new(),
+    });
+    let plan4 = bob_rig_plan(&skel, &Vec::new(), &obj_binds)
+        .map_err(|_| "obj plan")?;
+    if plan4.warnings.len() != 1 {
+        return Err("obj warning missing");
+    }
+    passed += 1;
+
+    Ok(passed)
+}

@@ -1,0 +1,583 @@
+// AnimationClip / AnimationPlayer / ActiveAnimation /
+// AnimationTransitions (bevy_animation/src/lib.rs + transition.rs,
+// MIT OR Apache-2.0), reduced to the scalar-channel carrier this
+// crate owns: a clip is named tracks over one duration, a player
+// holds active animations by clip name in insertion order (bevy
+// keys by BlendNodeIndex into a graph; the graph/BlendGraph asset
+// machinery is not copied -- layers.rt is the blend surface, and
+// bob clips() is the bone-clip surface, see bob_rig.rt).
+//
+// Semantics kept from bevy: play() does not restart an already
+// active animation, start() replays it, stop()/stop_all() remove,
+// pause/resume, signed speed (negative = reverse playback),
+// RepeatAnimation Forever/Never/Count(n), completions counting,
+// just_finished edge, seek without triggering the skipped span.
+// Deviations, loud instead of bevy-silent: non-finite dt/seek/
+// speed/weight, zero-duration clip, duplicate channel in a clip,
+// track longer than the clip, unknown clip name on sample.
+// AnimationTargetId is name + FNV-1a hash (bevy: Uuid v5 of the
+// name; no uuid dependency here, identity is the name, the hash
+// is a deterministic bucket key only). No reflection.
+
+use crate::curve::{CurveError, Track};
+use crate::layers::ChannelValues;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct AnimationTargetId {
+    pub name: String,
+    pub hash: u64,
+}
+
+impl AnimationTargetId {
+    pub fn from_name(name: &str) -> Result<AnimationTargetId, CurveError> {
+        if name.is_empty() {
+            return Err(CurveError::EmptyChannelName);
+        }
+        // FNV-1a 64, same constants as hb_asset util.
+        let mut h = 0xcbf29ce484222325u64;
+        let b = name.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            h = (h ^ (b[i] as u64)).wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+        let mut owned = String::new();
+        owned.push_str(name);
+        Ok(AnimationTargetId { name: owned, hash: h })
+    }
+}
+
+/// bevy AnimatedBy: the entity whose player drives this target.
+/// Entity is a u64 id until hb_ecs wiring (same convention as
+/// hb_audio/hb_scene).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimatedBy(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RepeatAnimation {
+    Forever,
+    Never,
+    /// Play this many times in total, then finish (bevy Count).
+    Count(u32),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AnimationClip {
+    pub name: String,
+    pub duration: f32,
+    pub tracks: Vec<Track>,
+}
+
+impl AnimationClip {
+    pub fn new(
+        name: String,
+        duration: f32,
+        tracks: Vec<Track>,
+    ) -> Result<AnimationClip, CurveError> {
+        let clip = AnimationClip { name, duration, tracks };
+        clip.validate()?;
+        Ok(clip)
+    }
+
+    pub fn validate(&self) -> Result<(), CurveError> {
+        if self.name.is_empty() {
+            return Err(CurveError::EmptyChannelName);
+        }
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return Err(CurveError::NonFinite);
+        }
+        let mut i = 0;
+        while i < self.tracks.len() {
+            self.tracks[i].validate()?;
+            if self.tracks[i].duration() > self.duration {
+                return Err(CurveError::NonFinite);
+            }
+            let mut j = i + 1;
+            while j < self.tracks.len() {
+                if self.tracks[i].channel == self.tracks[j].channel {
+                    return Err(CurveError::DuplicateChannel);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Sample every channel at clip-local time t (clamped to the
+    /// clip span; repeat mapping is the player's job).
+    pub fn sample_all(&self, t: f32) -> Result<ChannelValues, CurveError> {
+        if !t.is_finite() {
+            return Err(CurveError::NonFinite);
+        }
+        let local = t.max(0.0).min(self.duration);
+        let mut out = ChannelValues::new();
+        let mut i = 0;
+        while i < self.tracks.len() {
+            out.entries.push((
+                self.tracks[i].channel.clone(),
+                self.tracks[i].sample(local),
+            ));
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ActiveAnimation {
+    pub clip: String,
+    pub duration: f32,
+    elapsed: f32,
+    seek_time: f32,
+    last_seek_time: Option<f32>,
+    weight: f32,
+    speed: f32,
+    paused: bool,
+    repeat: RepeatAnimation,
+    completions: u32,
+    just_completed: bool,
+}
+
+impl ActiveAnimation {
+    fn new(clip: &str, duration: f32) -> ActiveAnimation {
+        let mut owned = String::new();
+        owned.push_str(clip);
+        ActiveAnimation {
+            clip: owned,
+            duration,
+            elapsed: 0.0,
+            seek_time: 0.0,
+            last_seek_time: None,
+            weight: 1.0,
+            speed: 1.0,
+            paused: false,
+            repeat: RepeatAnimation::Never,
+            completions: 0,
+            just_completed: false,
+        }
+    }
+
+    pub fn replay(&mut self) {
+        self.just_completed = false;
+        self.completions = 0;
+        self.elapsed = 0.0;
+        self.last_seek_time = None;
+        self.seek_time = 0.0;
+        self.paused = false;
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+    pub fn set_repeat(&mut self, repeat: RepeatAnimation) {
+        self.repeat = repeat;
+    }
+    pub fn repeat_forever(&mut self) {
+        self.repeat = RepeatAnimation::Forever;
+    }
+    pub fn repeat_mode(&self) -> RepeatAnimation {
+        self.repeat
+    }
+    pub fn completions(&self) -> u32 {
+        self.completions
+    }
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+    pub fn is_playback_reversed(&self) -> bool {
+        self.speed < 0.0
+    }
+    pub fn set_speed(&mut self, speed: f32) -> Result<(), CurveError> {
+        if !speed.is_finite() {
+            return Err(CurveError::NonFinite);
+        }
+        self.speed = speed;
+        Ok(())
+    }
+    pub fn weight(&self) -> f32 {
+        self.weight
+    }
+    pub fn set_weight(&mut self, weight: f32) -> Result<(), CurveError> {
+        if !weight.is_finite() || weight < 0.0 || weight > 1.0 {
+            return Err(CurveError::WeightOutOfRange);
+        }
+        self.weight = weight;
+        Ok(())
+    }
+    pub fn elapsed(&self) -> f32 {
+        self.elapsed
+    }
+    pub fn seek_time(&self) -> f32 {
+        self.seek_time
+    }
+    pub fn last_seek_time(&self) -> Option<f32> {
+        self.last_seek_time
+    }
+
+    /// bevy set_seek_time: jump, no events for the skipped span.
+    /// Clamped into [0, duration] loudly by construction (the
+    /// stored value is the clamped one, never out of span).
+    pub fn set_seek_time(&mut self, seek_time: f32) -> Result<(), CurveError> {
+        if !seek_time.is_finite() {
+            return Err(CurveError::NonFinite);
+        }
+        self.last_seek_time = Some(self.seek_time);
+        self.seek_time = seek_time.max(0.0).min(self.duration);
+        Ok(())
+    }
+
+    pub fn rewind(&mut self) {
+        self.last_seek_time = Some(self.seek_time);
+        self.seek_time = 0.0;
+    }
+
+    pub fn is_finished(&self) -> bool {
+        match self.repeat {
+            RepeatAnimation::Forever => false,
+            RepeatAnimation::Never => self.completions >= 1,
+            RepeatAnimation::Count(n) => self.completions >= n.max(1),
+        }
+    }
+
+    /// Edge flag: true only on the advance that completed the
+    /// final repetition (bevy just_finished).
+    pub fn just_finished(&self) -> bool {
+        self.just_completed && self.is_finished()
+    }
+
+    /// Advance by dt seconds (host clock; this crate owns no
+    /// clock). Returns true if a completion happened this step.
+    /// Reverse playback (speed < 0) wraps/completes at 0.
+    pub fn advance(&mut self, dt: f32) -> Result<bool, CurveError> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(CurveError::NonFinite);
+        }
+        self.just_completed = false;
+        if self.paused || dt == 0.0 || self.is_finished() {
+            return Ok(false);
+        }
+        self.elapsed += dt;
+        let moved = self.seek_time + dt * self.speed;
+        if !moved.is_finite() {
+            return Err(CurveError::NonFinite);
+        }
+        let mut completed = false;
+        if self.speed >= 0.0 {
+            if moved >= self.duration {
+                let wraps = (moved / self.duration).floor();
+                self.completions = self.completions.saturating_add(wraps as u32);
+                completed = true;
+                if self.is_finished() {
+                    self.seek_time = self.duration;
+                    self.just_completed = true;
+                } else {
+                    self.seek_time = moved - wraps * self.duration;
+                }
+            } else {
+                self.seek_time = moved;
+            }
+        } else if moved <= 0.0 {
+            let wraps = ((-moved) / self.duration).floor() + 1.0;
+            self.completions = self.completions.saturating_add(wraps as u32);
+            completed = true;
+            if self.is_finished() {
+                self.seek_time = 0.0;
+                self.just_completed = true;
+            } else {
+                self.seek_time = moved + wraps * self.duration;
+            }
+        } else {
+            self.seek_time = moved;
+        }
+        Ok(completed)
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AnimationPlayer {
+    active: Vec<ActiveAnimation>,
+}
+
+impl AnimationPlayer {
+    pub fn new() -> AnimationPlayer {
+        AnimationPlayer { active: Vec::new() }
+    }
+
+    fn index_of(&self, clip: &str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.active.len() {
+            if self.active[i].clip == clip {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// bevy play(): start unless already active (no restart).
+    pub fn play(&mut self, clip: &AnimationClip) -> Result<usize, CurveError> {
+        clip.validate()?;
+        match self.index_of(clip.name.as_str()) {
+            Some(i) => Ok(i),
+            None => {
+                self.active.push(ActiveAnimation::new(
+                    clip.name.as_str(),
+                    clip.duration,
+                ));
+                Ok(self.active.len() - 1)
+            }
+        }
+    }
+
+    /// bevy start(): (re)start from the beginning.
+    pub fn start(&mut self, clip: &AnimationClip) -> Result<usize, CurveError> {
+        let i = self.play(clip)?;
+        self.active[i].replay();
+        Ok(i)
+    }
+
+    pub fn stop(&mut self, clip: &str) -> bool {
+        match self.index_of(clip) {
+            Some(i) => {
+                self.active.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        self.active.clear();
+    }
+
+    pub fn is_playing_animation(&self, clip: &str) -> bool {
+        self.index_of(clip).is_some()
+    }
+
+    pub fn playing_count(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn get(&self, clip: &str) -> Option<&ActiveAnimation> {
+        match self.index_of(clip) {
+            Some(i) => Some(&self.active[i]),
+            None => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, clip: &str) -> Option<&mut ActiveAnimation> {
+        match self.index_of(clip) {
+            Some(i) => Some(&mut self.active[i]),
+            None => None,
+        }
+    }
+
+    pub fn all_finished(&self) -> bool {
+        let mut i = 0;
+        while i < self.active.len() {
+            if !self.active[i].is_finished() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Advance every active animation; returns how many completed
+    /// a repetition this step. One bad dt fails before any move.
+    pub fn advance_all(&mut self, dt: f32) -> Result<usize, CurveError> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(CurveError::NonFinite);
+        }
+        let mut done = 0usize;
+        let mut i = 0;
+        while i < self.active.len() {
+            if self.active[i].advance(dt)? {
+                done += 1;
+            }
+            i += 1;
+        }
+        Ok(done)
+    }
+}
+
+/// bevy AnimationTransitions, scalar form: crossfading to a new
+/// clip declines every other active weight linearly over the
+/// transition duration while the incoming weight rises; weights
+/// are renormalized greedily in insertion order so they sum to 1
+/// (bevy transition.rs shape). Pure function of elapsed time.
+#[derive(Clone, Copy, Debug)]
+pub struct AnimationTransitions {
+    pub duration: f32,
+}
+
+impl AnimationTransitions {
+    pub fn new(duration: f32) -> Result<AnimationTransitions, CurveError> {
+        if !duration.is_finite() || duration < 0.0 {
+            return Err(CurveError::NonFinite);
+        }
+        Ok(AnimationTransitions { duration })
+    }
+
+    /// (outgoing_scale, incoming_weight) at elapsed seconds.
+    pub fn weights(&self, elapsed: f32) -> Result<(f32, f32), CurveError> {
+        if !elapsed.is_finite() || elapsed < 0.0 {
+            return Err(CurveError::NonFinite);
+        }
+        if self.duration == 0.0 {
+            return Ok((0.0, 1.0));
+        }
+        let u = (elapsed / self.duration).max(0.0).min(1.0);
+        Ok((1.0 - u, u))
+    }
+
+    pub fn is_done(&self, elapsed: f32) -> bool {
+        elapsed >= self.duration
+    }
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    use crate::curve::{key, Interp};
+    let mut passed = 0usize;
+    let eps = 1e-5;
+
+    let mut keys: Vec<crate::curve::Keyframe> = Vec::new();
+    keys.push(key(0.0, 0.0));
+    keys.push(key(2.0, 1.0));
+    let mut tracks: Vec<Track> = Vec::new();
+    tracks.push(Track::new(String::from("breath"), Interp::Linear, keys));
+    let clip = match AnimationClip::new(String::from("idle"), 2.0, tracks) {
+        Ok(c) => c,
+        Err(_) => return Err("clip new"),
+    };
+    match clip.sample_all(1.0) {
+        Ok(v) => {
+            if (v.get("breath").unwrap_or(-1.0) - 0.5).abs() > eps {
+                return Err("clip sample");
+            }
+        }
+        Err(_) => return Err("clip sample err"),
+    }
+    passed += 1;
+
+    // Negative: zero duration, track past clip end, empty target.
+    if AnimationClip::new(String::from("x"), 0.0, Vec::new()).is_ok() {
+        return Err("zero duration clip accepted");
+    }
+    let mut long_keys: Vec<crate::curve::Keyframe> = Vec::new();
+    long_keys.push(key(0.0, 0.0));
+    long_keys.push(key(3.0, 1.0));
+    let mut long_tracks: Vec<Track> = Vec::new();
+    long_tracks.push(Track::new(String::from("a"), Interp::Linear, long_keys));
+    if AnimationClip::new(String::from("x"), 2.0, long_tracks).is_ok() {
+        return Err("track past clip accepted");
+    }
+    if AnimationTargetId::from_name("").is_ok() {
+        return Err("empty target accepted");
+    }
+    let t1 = AnimationTargetId::from_name("head").map_err(|_| "target")?;
+    let t2 = AnimationTargetId::from_name("head").map_err(|_| "target2")?;
+    if t1.hash != t2.hash || t1.hash == 0 {
+        return Err("target hash unstable");
+    }
+    passed += 1;
+
+    // Player: play does not restart, start does; Never finishes
+    // once at duration and stays; just_finished is an edge.
+    let mut player = AnimationPlayer::new();
+    player.play(&clip).map_err(|_| "play")?;
+    player.advance_all(1.5).map_err(|_| "advance")?;
+    player.play(&clip).map_err(|_| "play again")?;
+    if (player.get("idle").unwrap().seek_time() - 1.5).abs() > eps {
+        return Err("play restarted active animation");
+    }
+    if player.advance_all(1.0).map_err(|_| "advance2")? != 1 {
+        return Err("completion not counted");
+    }
+    let active = player.get("idle").unwrap();
+    if !active.is_finished() || !active.just_finished() || active.completions() != 1 {
+        return Err("never finish state");
+    }
+    if (active.seek_time() - 2.0).abs() > eps {
+        return Err("finished seek not at duration");
+    }
+    player.advance_all(1.0).map_err(|_| "advance3")?;
+    if player.get("idle").unwrap().just_finished() {
+        return Err("just_finished not an edge");
+    }
+    if !player.all_finished() {
+        return Err("all_finished");
+    }
+    passed += 1;
+
+    // Count(2) wraps once then finishes; Forever never finishes;
+    // pause blocks advance; reverse completes at 0.
+    player.start(&clip).map_err(|_| "start")?;
+    player.get_mut("idle").unwrap().set_repeat(RepeatAnimation::Count(2));
+    player.advance_all(3.0).map_err(|_| "count advance")?;
+    let active = player.get("idle").unwrap();
+    if active.is_finished() || (active.seek_time() - 1.0).abs() > eps {
+        return Err("count wrap");
+    }
+    player.advance_all(1.0).map_err(|_| "count advance2")?;
+    if !player.get("idle").unwrap().is_finished() {
+        return Err("count finish");
+    }
+    player.start(&clip).map_err(|_| "start2")?;
+    {
+        let a = player.get_mut("idle").unwrap();
+        a.repeat_forever();
+        a.pause();
+    }
+    player.advance_all(10.0).map_err(|_| "paused advance")?;
+    if player.get("idle").unwrap().seek_time() != 0.0 {
+        return Err("paused animation moved");
+    }
+    {
+        let a = player.get_mut("idle").unwrap();
+        a.resume();
+        a.set_speed(-1.0).map_err(|_| "speed")?;
+        a.set_seek_time(0.5).map_err(|_| "seek")?;
+    }
+    player.advance_all(1.0).map_err(|_| "reverse advance")?;
+    let active = player.get("idle").unwrap();
+    if !active.is_playback_reversed() || (active.seek_time() - 1.5).abs() > eps {
+        return Err("reverse wrap");
+    }
+    passed += 1;
+
+    // Negative: NaN dt/speed/weight/seek all loud, state intact.
+    if player.advance_all(f32::NAN).is_ok() {
+        return Err("nan dt accepted");
+    }
+    let a = player.get_mut("idle").unwrap();
+    if a.set_speed(f32::NAN).is_ok() || a.set_weight(2.0).is_ok()
+        || a.set_seek_time(f32::NAN).is_ok()
+    {
+        return Err("nan player field accepted");
+    }
+    if !player.stop("idle") || player.stop("idle") || player.playing_count() != 0 {
+        return Err("stop semantics");
+    }
+    passed += 1;
+
+    // Transitions: linear crossfade sums to 1, instant at 0.
+    let tr = AnimationTransitions::new(0.5).map_err(|_| "transitions")?;
+    let (out_w, in_w) = tr.weights(0.25).map_err(|_| "transition weights")?;
+    if (out_w + in_w - 1.0).abs() > eps || tr.is_done(0.25) || !tr.is_done(0.5) {
+        return Err("transition shape");
+    }
+    if AnimationTransitions::new(-1.0).is_ok() || tr.weights(f32::NAN).is_ok() {
+        return Err("bad transition accepted");
+    }
+    passed += 1;
+
+    Ok(passed)
+}
