@@ -1,0 +1,471 @@
+// Strand geometry bake: groom guides -> generated strands -> closed
+// tube mesh on a scalp cap, in scene metres. The landed hair
+// drive path.
+//
+// Why tubes, not bob `fur()`: bob's spec (@materials) does have a
+// strand primitive --
+//   part | fur(length=m, density=1, thick=m, lift=0.5, clump=0.5,
+//              curl=0, jitter=0.4, lie=(0,0,-1), color=, tip=,
+//              export=0)
+// "after mat() and best last", rendered on the CPU, following
+// bind()/rot(). But the humanoc project/pipe form cannot emit it:
+// pipe_writer (hb_plugins_bob, the sole .pipe writer) emits only
+// `load(...) | bind(...) | mat(...)` per part, the project format
+// has no fur key, and project parts must verify as ONE watertight
+// component (allow_multi_piece is not reachable from the project
+// form). Emitting fur() therefore needs a project/pipe extension
+// owned by line 8; until then it is registered blocked in
+// bob_drive.rt, not faked here. What IS wired: this bake produces
+// ordinary part geometry that travels the existing path (GLB part
+// -> load() -> mat() -> bob eval), exactly the shape bob itself
+// uses for fur(export=N) ("closed tubes").
+//
+// Scalp cap: strand tubes alone are thousands of components and
+// verify rejects multi-component parts, so strands root into a
+// closed thin shell over the scalp ellipsoid (the hair-cap base
+// real groom systems use; it also stops skin showing through a
+// sparse render subset). Each strand is a 3-sided tube whose root
+// ring IS one cap outer triangle (assigned nearest-unused, that
+// triangle removed): face-gluing, so cap + tubes are one
+// watertight genus-0 manifold. (A pinched vertex weld also makes
+// one component but Euler characteristic goes negative-genus,
+// which bob reports and verify's parser rejects; face glue is
+// the honest manifold.) The wide triangular base tapers to the
+// strand radius by the next ring -- a lock clump root. The cap
+// edge follows a hairline: polar extent 68 degrees at the front
+// (above the brow) sweeping to 102 degrees at sides/back, face
+// sector open. Strands beyond the cap triangle count are a loud
+// error, never a silent share.
+//
+// Frame: groom points are scalp-relative millimetres with x right,
+// y up, z front (region_of: z > 48mm is fringe). Scene space is
+// bob's Z-up metres with the face toward -y, so the map is
+// (x, y, z)mm -> origin + (x, -z, y) / 1000. The groom `length`
+// setting (%) scales each strand's displacement from its root
+// before mapping, so length is a real geometry control here, not
+// a label. `density` reaches this bake as strands_per_lock (the
+// caller divides the groom density by its render-subset factor);
+// lock width/depth shape the strand offsets inside
+// generate_strands. Coverage/volume/part/curl are not consumed
+// yet -- bob_drive.rt says so.
+//
+// Deterministic: same groom + params, byte-identical mesh (the
+// strand hash is splitmix64, no clock, no hash-map order).
+
+use crate::groom::{generate_strands, Groom, GroomError, GUIDE_SAMPLES};
+use hb_math::scalar::{rl, v3, Real, V3};
+
+/// Tube cross-section sides. Three because the root ring is a cap
+/// triangle (face glue, see header); at 480p a strand is ~1-2 px
+/// wide, and bob's own fur(export=) tubes are similarly coarse.
+pub const TUBE_SIDES: usize = 3;
+/// Rings are taken every RING_STRIDE-th centreline sample, plus the
+/// tip sample: 24 samples -> rings at 0,3,...,21,23 = 9 rings.
+pub const RING_STRIDE: usize = 3;
+/// Root tube radius range, mm. Real hair is ~0.03-0.05mm radius;
+/// render subsets thicken strands to cover (bob fur thick= does
+/// the same), so the range is authored for coverage, not anatomy.
+pub const MIN_RADIUS_MM: f64 = 0.05;
+pub const MAX_RADIUS_MM: f64 = 3.0;
+/// Scalp cap grid: azimuth steps x polar rings (plus both poles).
+/// Outer triangles cap the strand count of one bake (pole fan
+// excluded: sliver triangles make degenerate tube roots).
+pub const CAP_AZIMUTH: usize = 96;
+pub const CAP_RINGS: usize = 18;
+/// Cap outer/inner scale against the scalp ellipsoid: outer sits
+/// just proud of the skin, inner is buried inside the head.
+pub const CAP_OUTER_SCALE: f64 = 1.02;
+pub const CAP_INNER_SCALE: f64 = 0.98;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BakeParams {
+    /// Strands generated per lock (density render subset).
+    pub strands_per_lock: usize,
+    /// Tube radius at the root before per-strand thickness, mm.
+    pub radius_mm: Real,
+    /// Head centre in scene metres; groom origin maps here.
+    pub origin_m: V3,
+    /// Scalp ellipsoid radii in groom mm (x right, y up, z front);
+    /// the cap shell is built on it.
+    pub scalp_radii_mm: V3,
+}
+
+/// Baked part geometry: (position, normal) vertices in scene
+/// metres and CCW-from-outside index triples, ready for the GLB
+/// part writer (tools/glb.ml shape). One watertight component:
+/// cap shell + every strand tube welded at its root fan.
+#[derive(Drop, Clone, Debug)]
+pub struct StrandMesh {
+    pub vertices: Vec<(V3, V3)>,
+    pub triangles: Vec<(usize, usize, usize)>,
+    pub strand_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrandMeshError {
+    Groom(GroomError),
+    BadRadius,
+    BadOrigin,
+    BadScalp,
+    DegenerateStrand,
+    /// More strands than cap outer triangles to root into.
+    CapExhausted,
+}
+
+/// Rings per strand for a centreline of `samples` points.
+pub fn ring_count(samples: usize) -> usize {
+    if samples == 0 {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < samples {
+        n += 1;
+        i += RING_STRIDE;
+    }
+    if (samples - 1) % RING_STRIDE != 0 {
+        n += 1; // tip sample always gets a ring
+    }
+    n
+}
+
+/// Cap shell (vertices, triangles): two pole-fan grids (outer and
+/// inner) plus the rim stitch between their boundary rings.
+pub fn cap_counts() -> (usize, usize) {
+    let grid_verts = 1 + CAP_RINGS * CAP_AZIMUTH;
+    let grid_tris = CAP_AZIMUTH + (CAP_RINGS - 1) * CAP_AZIMUTH * 2;
+    (grid_verts * 2, grid_tris * 2 + CAP_AZIMUTH * 2)
+}
+
+/// Cap outer triangles available as strand roots: all outer
+/// triangles except the pole fan (slivers at the crown; strands
+/// near the crown root into the next ring instead).
+pub fn cap_outer_triangles() -> usize {
+    (CAP_RINGS - 1) * CAP_AZIMUTH * 2
+}
+
+/// Exact (vertices, triangles) a bake of `strands` strands yields:
+/// cap shell plus, per strand, (ring_count-1)*TUBE_SIDES ring
+/// vertices + tip point (the root ring is a shared cap triangle);
+/// triangles: cap minus one removed outer triangle per strand,
+/// plus ring_count quad strips and the tip fan per strand.
+pub fn expected_counts(strands: usize) -> (usize, usize) {
+    let rings = ring_count(GUIDE_SAMPLES);
+    let (cap_verts, cap_tris) = cap_counts();
+    let verts = cap_verts + strands * ((rings - 1) * TUBE_SIDES + 1);
+    let tris = cap_tris - strands
+        + strands * ((rings - 1) * TUBE_SIDES * 2 + TUBE_SIDES);
+    (verts, tris)
+}
+
+/// Groom millimetres (x right, y up, z front) -> scene metres
+/// (Z up, face toward -y), translated to the head centre.
+pub fn groom_mm_to_scene_m(p: V3, origin_m: V3) -> V3 {
+    origin_m.add(v3(p.x / rl(1000.0), -p.z / rl(1000.0), p.y / rl(1000.0)))
+}
+
+fn ring_sample_indices(samples: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < samples {
+        out.push(i);
+        i += RING_STRIDE;
+    }
+    if samples > 0 && (samples - 1) % RING_STRIDE != 0 {
+        out.push(samples - 1);
+    }
+    out
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Cap polar extent (radians from the crown) at azimuth `theta`
+/// (0 = front): 68 degrees at the front hairline, 102 degrees at
+/// sides and back.
+fn cap_phi_max(theta: f64) -> f64 {
+    let deg = 102.0 - 34.0 * smoothstep(0.25, 0.95, theta.cos());
+    deg * 3.141592653589793 / 180.0
+}
+
+/// One cap grid point in groom mm at the given shell scale.
+fn cap_point(radii: V3, scale: f64, theta: f64, phi: f64) -> V3 {
+    v3(
+        radii.x * rl(scale * phi.sin() * theta.sin()),
+        radii.y * rl(scale * phi.cos()),
+        radii.z * rl(scale * phi.sin() * theta.cos()),
+    )
+}
+
+/// Build the closed cap shell into the mesh. Inner grid and rim
+/// triangles are pushed directly; outer triangles are returned
+/// (not pushed) because strand roots consume one each -- the
+/// caller pushes the unassigned remainder.
+fn build_cap(
+    params: &BakeParams,
+    vertices: &mut Vec<(V3, V3)>,
+    triangles: &mut Vec<(usize, usize, usize)>,
+) -> Vec<(usize, usize, usize)> {
+    let radii = params.scalp_radii_mm;
+    let mut outer: Vec<usize> = Vec::new();
+    let mut inner: Vec<usize> = Vec::new();
+    for (scale, grid) in [(CAP_OUTER_SCALE, &mut outer), (CAP_INNER_SCALE, &mut inner)] {
+        let pole_mm = cap_point(radii, scale, 0.0, 0.0);
+        let pole_normal = if scale > 1.0 {
+            v3(rl(0.0), rl(0.0), rl(1.0))
+        } else {
+            v3(rl(0.0), rl(0.0), rl(-1.0))
+        };
+        grid.push(vertices.len());
+        vertices.push((groom_mm_to_scene_m(pole_mm, params.origin_m), pole_normal));
+        for ring in 1..=CAP_RINGS {
+            for step in 0..CAP_AZIMUTH {
+                let theta = 6.283185307179586 * step as f64 / CAP_AZIMUTH as f64;
+                let phi = cap_phi_max(theta) * ring as f64 / CAP_RINGS as f64;
+                let p_mm = cap_point(radii, scale, theta, phi);
+                let p = groom_mm_to_scene_m(p_mm, params.origin_m);
+                // Ellipsoid gradient normal, scene frame.
+                let grad = v3(
+                    p_mm.x / (radii.x * radii.x),
+                    -p_mm.z / (radii.z * radii.z),
+                    p_mm.y / (radii.y * radii.y),
+                );
+                let normal = if scale > 1.0 { grad.norm() } else { grad.norm().mul(rl(-1.0)) };
+                grid.push(vertices.len());
+                vertices.push((p, normal));
+            }
+        }
+    }
+    // Grid triangles; outer winding faces away from the head,
+    // inner is the same grid reversed. Vertex layout per grid:
+    // [pole, ring1 x AZ, ring2 x AZ, ...].
+    let at = |grid: &Vec<usize>, ring: usize, step: usize| -> usize {
+        grid[1 + (ring - 1) * CAP_AZIMUTH + step % CAP_AZIMUTH]
+    };
+    let mut outer_tris: Vec<(usize, usize, usize)> = Vec::new();
+    for step in 0..CAP_AZIMUTH {
+        outer_tris.push((outer[0], at(&outer, 1, step), at(&outer, 1, step + 1)));
+        triangles.push((inner[0], at(&inner, 1, step + 1), at(&inner, 1, step)));
+    }
+    for ring in 1..CAP_RINGS {
+        for step in 0..CAP_AZIMUTH {
+            let a = at(&outer, ring, step);
+            let b = at(&outer, ring, step + 1);
+            let c = at(&outer, ring + 1, step + 1);
+            let d = at(&outer, ring + 1, step);
+            outer_tris.push((a, c, b));
+            outer_tris.push((a, d, c));
+            let a = at(&inner, ring, step);
+            let b = at(&inner, ring, step + 1);
+            let c = at(&inner, ring + 1, step + 1);
+            let d = at(&inner, ring + 1, step);
+            triangles.push((a, b, c));
+            triangles.push((a, c, d));
+        }
+    }
+    // Rim stitch between the boundary rings.
+    for step in 0..CAP_AZIMUTH {
+        let o = at(&outer, CAP_RINGS, step);
+        let o1 = at(&outer, CAP_RINGS, step + 1);
+        let i = at(&inner, CAP_RINGS, step);
+        let i1 = at(&inner, CAP_RINGS, step + 1);
+        triangles.push((o, i1, o1));
+        triangles.push((o, i, i1));
+    }
+    outer_tris
+}
+
+/// Bake every generated strand of `groom` into one tube mesh on a
+/// scalp cap. Loud on bad input; never truncates to fit a budget
+/// (the strand budget check inside generate_strands errors).
+pub fn bake_strand_mesh(
+    groom: &Groom,
+    params: &BakeParams,
+) -> Result<StrandMesh, StrandMeshError> {
+    if !params.radius_mm.is_finite()
+        || params.radius_mm.0 < MIN_RADIUS_MM
+        || params.radius_mm.0 > MAX_RADIUS_MM
+    {
+        return Err(StrandMeshError::BadRadius);
+    }
+    if !params.origin_m.is_finite() {
+        return Err(StrandMeshError::BadOrigin);
+    }
+    let radii = params.scalp_radii_mm;
+    if !radii.is_finite() || radii.x.0 <= 0.0 || radii.y.0 <= 0.0 || radii.z.0 <= 0.0 {
+        return Err(StrandMeshError::BadScalp);
+    }
+    let strands = generate_strands(groom, params.strands_per_lock)
+        .map_err(StrandMeshError::Groom)?;
+    let length_factor = groom.settings.length / rl(100.0);
+    let ring_idx = ring_sample_indices(GUIDE_SAMPLES);
+    let rings = ring_idx.len();
+
+    if strands.len() > cap_outer_triangles() {
+        return Err(StrandMeshError::CapExhausted);
+    }
+    let mut vertices: Vec<(V3, V3)> = Vec::new();
+    let mut triangles: Vec<(usize, usize, usize)> = Vec::new();
+    let cap_outer = build_cap(params, &mut vertices, &mut triangles);
+    // Outer triangle centroids for root assignment.
+    let mut centroids: Vec<V3> = Vec::new();
+    for &(a, b, c) in cap_outer.iter() {
+        centroids.push(
+            vertices[a]
+                .0
+                .add(vertices[b].0)
+                .add(vertices[c].0)
+                .mul(rl(1.0 / 3.0)),
+        );
+    }
+    let mut cap_used: Vec<bool> = Vec::new();
+    for _ in 0..cap_outer.len() {
+        cap_used.push(false);
+    }
+
+    for strand in strands.iter() {
+        if strand.points_mm.len() != GUIDE_SAMPLES {
+            return Err(StrandMeshError::DegenerateStrand);
+        }
+        let root = match strand.points_mm.first() {
+            Some(p) => *p,
+            None => return Err(StrandMeshError::DegenerateStrand),
+        };
+        // Centreline in scene metres, length setting applied as a
+        // scale of the displacement from the root.
+        let mut centres: Vec<V3> = Vec::new();
+        for &si in ring_idx.iter() {
+            let p = match strand.points_mm.get(si) {
+                Some(p) => *p,
+                None => return Err(StrandMeshError::DegenerateStrand),
+            };
+            if !p.is_finite() {
+                return Err(StrandMeshError::DegenerateStrand);
+            }
+            let scaled = root.add(p.sub(root).mul(length_factor));
+            centres.push(groom_mm_to_scene_m(scaled, params.origin_m));
+        }
+
+        // Root ring: nearest unused cap outer triangle. Its three
+        // vertices (cap winding order) are the tube's first ring;
+        // the triangle itself is removed from the cap (face glue).
+        let mut root_tri = usize::MAX;
+        let mut root_dist = f64::INFINITY;
+        for (ti, centroid) in centroids.iter().enumerate() {
+            // First CAP_AZIMUTH entries are the pole fan: never
+            // assigned as roots (see cap_outer_triangles).
+            if ti < CAP_AZIMUTH || cap_used[ti] {
+                continue;
+            }
+            let d = centroid.sub(centres[0]).len2().0;
+            if d < root_dist {
+                root_dist = d;
+                root_tri = ti;
+            }
+        }
+        if root_tri == usize::MAX {
+            return Err(StrandMeshError::CapExhausted);
+        }
+        cap_used[root_tri] = true;
+        let (ra, rb, rc) = cap_outer[root_tri];
+        let root_ring = [ra, rb, rc];
+
+        // Side directions: 120 degrees apart in the initial
+        // tangent frame, rotated so side 0 points toward the
+        // first root ring vertex. (Projecting each root vertex
+        // direction separately can collapse two sides onto one
+        // direction when the assigned triangle is far from the
+        // root centre, making degenerate strip faces bob drops.)
+        // Kept fixed along the strand (parallel-transport
+        // approximation; radius is sub-millimetre).
+        let tangent0 = centres[1].sub(centres[0]).norm();
+        let ax = tangent0.x.abs().0;
+        let ay = tangent0.y.abs().0;
+        let az = tangent0.z.abs().0;
+        let reference = if ax <= ay && ax <= az {
+            v3(rl(1.0), rl(0.0), rl(0.0))
+        } else if ay <= az {
+            v3(rl(0.0), rl(1.0), rl(0.0))
+        } else {
+            v3(rl(0.0), rl(0.0), rl(1.0))
+        };
+        let u = tangent0.cross(reference).norm();
+        let v = tangent0.cross(u);
+        let to_first = vertices[root_ring[0]].0.sub(centres[0]);
+        let theta0 = to_first.dot(v).0.atan2(to_first.dot(u).0);
+        let mut dirs: Vec<V3> = Vec::new();
+        for side in 0..TUBE_SIDES {
+            let angle = theta0
+                + 6.283185307179586 * side as f64 / TUBE_SIDES as f64;
+            dirs.push(
+                u.mul(rl(angle.cos())).add(v.mul(rl(angle.sin()))),
+            );
+        }
+
+        // Rings for centres[1..]; quad triangles (a, b, c),
+        // (a, c, d) face outward given the cap winding order
+        // (checked by signed volume in selftest, genus by bob).
+        let base = vertices.len();
+        for ri in 1..rings {
+            let centre = centres[ri];
+            let s = rl(ri as f64) / rl((rings - 1) as f64);
+            // Taper root -> tip (35% at the tip), per-strand
+            // thickness from generation, mm -> m.
+            let radius_m = params.radius_mm * strand.thickness
+                * (rl(1.0) - rl(0.65) * s)
+                / rl(1000.0);
+            for side in 0..TUBE_SIDES {
+                let dir = dirs[side];
+                vertices.push((centre.add(dir.mul(radius_m)), dir));
+            }
+        }
+        // Tip point (cone past the last ring).
+        let last_tangent = centres[rings - 1].sub(centres[rings - 2]).norm();
+        let tip_radius_m = params.radius_mm * strand.thickness * rl(0.35)
+            / rl(1000.0);
+        let tip_point = vertices.len();
+        vertices.push((
+            centres[rings - 1].add(last_tangent.mul(tip_radius_m * rl(2.0))),
+            last_tangent,
+        ));
+
+        // Quad strips: strip 0 is root ring -> first computed
+        // ring, then computed ring to computed ring.
+        for strip in 0..rings - 1 {
+            for side in 0..TUBE_SIDES {
+                let next_side = (side + 1) % TUBE_SIDES;
+                let (a, b) = if strip == 0 {
+                    (root_ring[side], root_ring[next_side])
+                } else {
+                    (
+                        base + (strip - 1) * TUBE_SIDES + side,
+                        base + (strip - 1) * TUBE_SIDES + next_side,
+                    )
+                };
+                let c = base + strip * TUBE_SIDES + next_side;
+                let d = base + strip * TUBE_SIDES + side;
+                triangles.push((a, b, c));
+                triangles.push((a, c, d));
+            }
+        }
+        for side in 0..TUBE_SIDES {
+            let next_side = (side + 1) % TUBE_SIDES;
+            let last = base + (rings - 2) * TUBE_SIDES;
+            triangles.push((last + side, last + next_side, tip_point));
+        }
+    }
+    // Unassigned cap outer triangles stay as cap surface.
+    for (ti, tri) in cap_outer.iter().enumerate() {
+        if !cap_used[ti] {
+            triangles.push(*tri);
+        }
+    }
+
+    Ok(StrandMesh {
+        vertices,
+        triangles,
+        strand_count: strands.len(),
+    })
+}
