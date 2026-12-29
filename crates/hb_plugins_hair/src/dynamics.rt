@@ -32,14 +32,29 @@ macro_rules! dyn_params {
 }
 
 dyn_params!(
-    ("gravity", 9.81, 0.0, 30.0, "m/s2"),
+    // Source gravity is a fixed -5 y-acceleration (dynamics.js /
+    // locks/motion.js), not 9.81; the 0..30 range is this crate's
+    // loud-validation envelope for the generic Chain, not a source
+    // slider. Iterations default to the source XPBD pass count (4).
+    ("gravity", 5.0, 0.0, 30.0, "m/s2"),
     ("damping", 16.0, 1.0, 100.0, "%"),
     ("stiffness", 53.0, 0.0, 100.0, "%"),
     ("friction", 100.0, 0.0, 150.0, "%"),
     ("wind", 0.0, -100.0, 100.0, "%"),
     ("hold", 20.0, 0.0, 98.0, "%"),
-    ("iterations", 3.0, 1.0, 16.0, ""),
+    ("iterations", 4.0, 1.0, 16.0, ""),
 );
+
+/// Source fixed steps: guide solver dt=1/120 (dynamics.js), lock
+/// solver lockDt=1/60 (locks/motion.js). Chain::step stays generic
+/// (hem reuse) but its drag is the per-GUIDE_DT source factor.
+pub const GUIDE_DT: f64 = 1.0 / 120.0;
+pub const LOCK_DT: f64 = 1.0 / 60.0;
+/// Source gravity magnitude; applied as y -= SOURCE_GRAVITY.
+pub const SOURCE_GRAVITY: f64 = 5.0;
+/// XPBD distance-constraint spans and pass count (dynamics.js).
+pub const XPBD_SPANS: [usize; 3] = [1, 2, 4];
+pub const XPBD_PASSES: usize = 4;
 
 pub fn dyn_param(id: &str) -> Option<&'static DynParam> {
     for p in DYN_PARAMS.iter() {
@@ -48,6 +63,118 @@ pub fn dyn_param(id: &str) -> Option<&'static DynParam> {
         }
     }
     None
+}
+
+/// Validate a value against its DYN_PARAMS table row (single source
+/// for ranges; Chain::step and the source formulas share it, so the
+/// table and the solver cannot drift apart again).
+fn checked_param(id: &str, v: Real) -> Result<Real, DynError> {
+    match dyn_param(id) {
+        Some(p) if v.is_finite() && v.0 >= p.min && v.0 <= p.max => Ok(v),
+        _ => Err(DynError::BadParam),
+    }
+}
+
+fn checked_unit(t: Real) -> Result<Real, DynError> {
+    if t.is_finite() && t.0 >= 0.0 && t.0 <= 1.0 {
+        Ok(t)
+    } else {
+        Err(DynError::BadParam)
+    }
+}
+
+/// Guide-solver velocity retention per GUIDE_DT step:
+/// drag = 1 - damping*(angular ? 0.0035 : 0.006) (dynamics.js).
+/// damping is the percent parameter (table range 1..100), so the
+/// factor stays in 0.4..=0.994 (0.65..=0.9965 angular).
+pub fn drag_factor(damping_pct: Real, angular: bool) -> Result<Real, DynError> {
+    let d = checked_param("damping", damping_pct)?;
+    Ok(rl(1.0) - d * rl(if angular { 0.0035 } else { 0.006 }))
+}
+
+/// Lock-solver velocity retention per LOCK_DT step:
+/// drag = (1 - damping*0.005)^2 (locks/motion.js).
+pub fn lock_drag_factor(damping_pct: Real) -> Result<Real, DynError> {
+    let d = checked_param("damping", damping_pct)?;
+    let base = rl(1.0) - d * rl(0.005);
+    Ok(base * base)
+}
+
+/// Rest-shape stiffness force coefficient at normalised station t
+/// (0 root, 1 tip): the fraction of (rest - p) added per step.
+/// Non-angular 0.002 + s^2*0.056 + 0.002*(1-t); angular
+/// 0.0016 + s^2*0.017 + 0.006*(1-t), s = stiffness/100
+/// (dynamics.js). This is a positional rest pull, not constraint
+/// relaxation; Chain does not consume it yet (ledger residual).
+pub fn stiffness_force(
+    stiffness_pct: Real,
+    t: Real,
+    angular: bool,
+) -> Result<Real, DynError> {
+    let s = checked_param("stiffness", stiffness_pct)? / rl(100.0);
+    let t = checked_unit(t)?;
+    let (base, quad, tip) = if angular {
+        (0.0016, 0.017, 0.006)
+    } else {
+        (0.002, 0.056, 0.002)
+    };
+    Ok(rl(base) + s * s * rl(quad) + rl(tip) * (rl(1.0) - t))
+}
+
+/// Hold ramp: inverse-mass weight at station t for hold percent,
+/// clamp((t - hold/100)*6, 0, 1) (dynamics.js inv[]; curves.js
+/// stores holds as hold/100, Pin raises it to at most 0.96).
+/// Weight 0 = pinned by hold, 1 = fully free.
+pub fn hold_weight(hold_pct: Real, t: Real) -> Result<Real, DynError> {
+    let h = checked_param("hold", hold_pct)? / rl(100.0);
+    let t = checked_unit(t)?;
+    Ok(((t - h) * rl(6.0)).clamp(rl(0.0), rl(1.0)))
+}
+
+/// XPBD compliance per constraint span: span 1 is near-rigid
+/// (0.0002); spans 2/4 bend with (1-stiffness)*0.18 + 0.002
+/// (dynamics.js). Any other span is not a source constraint.
+pub fn xpbd_compliance(span: usize, stiffness_pct: Real) -> Result<Real, DynError> {
+    let s = checked_param("stiffness", stiffness_pct)? / rl(100.0);
+    match span {
+        1 => Ok(rl(0.0002)),
+        2 | 4 => Ok((rl(1.0) - s) * rl(0.18) + rl(0.002)),
+        _ => Err(DynError::BadParam),
+    }
+}
+
+/// Source wind acceleration at a point (dynamics.js): with
+/// w = wind/100, x = w*(13 + 5*sin(time*4 + y*9)),
+/// z = w*4*sin(time*6 + index*0.002), y = 0. `index` is the
+/// global point index (phase term), `y` the point height.
+pub fn wind_accel(
+    wind_pct: Real,
+    time: Real,
+    y: Real,
+    index: usize,
+) -> Result<V3, DynError> {
+    let w = checked_param("wind", wind_pct)? / rl(100.0);
+    if !time.is_finite() || time.0 < 0.0 || !y.is_finite() {
+        return Err(DynError::BadParam);
+    }
+    let x = w * (rl(13.0) + rl(5.0) * (time * rl(4.0) + y * rl(9.0)).sin());
+    let z = w * rl(4.0) * (time * rl(6.0) + rl(index as f64 * 0.002)).sin();
+    Ok(vf(x.0, 0.0, z.0))
+}
+
+/// Bake shake force (dynamics.js shakeForce):
+/// t < 1.65 ? sin(12t)*sin(pi*t/1.65)*29 : 0. Negative time is
+/// rejected loudly; the source formula is only driven forward.
+pub fn shake_force(time: Real) -> Result<Real, DynError> {
+    if !time.is_finite() || time.0 < 0.0 {
+        return Err(DynError::BadParam);
+    }
+    if time.0 >= 1.65 {
+        return Ok(rl(0.0));
+    }
+    Ok((time * rl(12.0)).sin()
+        * (time * rl(3.141592653589793 / 1.65)).sin()
+        * rl(29.0))
 }
 
 /// One verlet chain: a strand centreline or a skirt hem column.
@@ -67,6 +194,7 @@ pub enum DynError {
     BadDt,
     LengthMismatch,
     BadParam,
+    ZeroRestLength,
 }
 
 impl Chain {
@@ -85,7 +213,14 @@ impl Chain {
         let mut rest_lengths: Vec<Real> = Vec::new();
         for i in 1..points.len() {
             if let (Some(a), Some(b)) = (points.get(i - 1), points.get(i)) {
-                rest_lengths.push(b.sub(*a).len());
+                let rest = b.sub(*a).len();
+                // Duplicate/degenerate stations: the source solvers
+                // silently skip zero-length constraints, which hides
+                // authored-data errors; reject loudly instead.
+                if !rest.is_finite() || rest.0 <= 1e-12 {
+                    return Err(DynError::ZeroRestLength);
+                }
+                rest_lengths.push(rest);
             }
         }
         let prev = points.clone();
@@ -101,9 +236,13 @@ impl Chain {
 
     /// One fixed step. Units: metres, seconds, +Y up (hb_math/Bevy
     /// convention; bob Z-up conversion happens at Mount, line 8).
-    /// damping/stiffness are the percent parameters above; wind is an
-    /// acceleration vector. Out-of-range parameters fail loudly
-    /// instead of being silently clamped.
+    /// damping/stiffness are the percent parameters above (validated
+    /// against DYN_PARAMS, incl. gravity 0..30 and damping >= 1);
+    /// wind is an acceleration vector (build it with wind_accel for
+    /// the source formula). Velocity retention is the source
+    /// drag_factor per GUIDE_DT step. Out-of-range parameters and
+    /// corrupted public state fail loudly, before any mutation,
+    /// instead of being silently clamped or skipped.
     pub fn step(
         &mut self,
         dt: Real,
@@ -116,22 +255,38 @@ impl Chain {
         if !dt.is_finite() || dt.0 <= 0.0 || dt.0 > 0.1 {
             return Err(DynError::BadDt);
         }
-        if !gravity.is_finite()
-            || !wind.is_finite()
-            || !damping_pct.is_finite()
-            || damping_pct.0 < 0.0
-            || damping_pct.0 > 100.0
-            || !stiffness_pct.is_finite()
-            || stiffness_pct.0 < 0.0
-            || stiffness_pct.0 > 100.0
-            || iterations == 0
-            || iterations > 16
-            || self.prev.len() != self.points.len()
-            || self.pinned.len() != self.points.len()
-        {
+        checked_param("gravity", gravity)?;
+        checked_param("stiffness", stiffness_pct)?;
+        if !wind.is_finite() || iterations == 0 || iterations > 16 {
             return Err(DynError::BadParam);
         }
-        let keep = rl(1.0) - damping_pct / rl(100.0);
+        let keep = drag_factor(damping_pct, false)?;
+        // Public fields may have been mutated since new(); revalidate
+        // structure so a bad chain cannot step into NaN silence.
+        if self.points.len() < 2 {
+            return Err(DynError::TooFewPoints);
+        }
+        if self.prev.len() != self.points.len()
+            || self.pinned.len() != self.points.len()
+            || self.rest_lengths.len() != self.points.len() - 1
+        {
+            return Err(DynError::LengthMismatch);
+        }
+        for p in self.points.iter() {
+            if !p.is_finite() {
+                return Err(DynError::NonFinitePoint);
+            }
+        }
+        for p in self.prev.iter() {
+            if !p.is_finite() {
+                return Err(DynError::NonFinitePoint);
+            }
+        }
+        for rest in self.rest_lengths.iter() {
+            if !rest.is_finite() || rest.0 <= 1e-12 {
+                return Err(DynError::ZeroRestLength);
+            }
+        }
         let accel = vf(0.0, -gravity.0, 0.0).add(wind);
         let dt2 = dt * dt;
         for i in 0..self.points.len() {
@@ -156,6 +311,10 @@ impl Chain {
             }
         }
         // Distance constraints, root to tip, stiffness as relaxation.
+        // NOTE: this is not yet the source XPBD span-1/2/4 solve with
+        // rest-shape stiffness_force/hold_weight (parameters above);
+        // integrating those needs rest points + per-station weights
+        // on Chain and is a ledger residual, not faked here.
         let relax = stiffness_pct / rl(100.0);
         for _ in 0..iterations {
             for i in 1..self.points.len() {

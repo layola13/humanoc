@@ -273,3 +273,65 @@ canonical，无自带副本；单文件均 ≤1000 行（groom.rt 757 最长）�
   closest 权重若越 epsilon，原存原始权重、现 fit 期失败）；
   未编译（任务禁令），语法/类型与探针期望值待协调者串行
   编译+测试暴露。已一致项（ease 式、16 模板、103 皮肤）未动。
+
+## 头发动态源参数与 Chain 校验缺口（2026-12-29，未编译、未 git）
+
+只改 `crates/hb_plugins_hair/`（dynamics.rt 206→365 行、lib.rt
+209→387 行，均 ≤1000）与本台账；clothing/material 未动。源：
+hair-studio/dynamics.js + locks/motion.js + curves.js holds。
+
+### 已落码
+1. 源参数常量与公式（dynamics.rt，全部经 DYN_PARAMS 表校验、
+   越界/非有限大声 BadParam，不钳制）：GUIDE_DT=1/120、
+   LOCK_DT=1/60、SOURCE_GRAVITY=5（源 y=−5）、XPBD_SPANS=[1,2,4]、
+   XPBD_PASSES=4；drag_factor=1−damping·(angular?0.0035:0.006)、
+   lock_drag_factor=(1−damping·0.005)²、stiffness_force
+   （rest 形变力，非角 0.002+s²·0.056+0.002(1−t)，角
+   0.0016+s²·0.017+0.006(1−t)）、hold_weight=clamp((t−hold/100)·6)
+   斜坡、xpbd_compliance（span1=0.0002，span2/4=(1−s)·0.18+0.002，
+   其他 span 拒绝）、wind_accel（x=w(13+5sin(4t+9y))、
+   z=4w·sin(6t+0.002·index)）、shake_force（t<1.65
+   sin12t·sin(πt/1.65)·29，其后 0，负时拒绝）。
+2. DYN_PARAMS 纠偏：gravity 默认 9.81→5.0（源固定 −5，非 9.81；
+   0..30 是本 crate 校验包络、非源滑杆，注释明示）、iterations
+   默认 3→4（源 XPBD pass 数）。
+3. Chain 校验缺口：step 的 gravity 改查表范围 0..30（原只查
+   有限）、damping 下限 0→1 与参数表一致（经 checked_param
+   同源校验 gravity/stiffness/damping，表与求解器不再漂移）；
+   Chain::new 拒绝零/退化 rest 长（新 DynError::ZeroRestLength，
+   原约束环静默跳过）；step 前重验公开字段被改坏的状态
+   （points<2、prev/pinned/rest_lengths 长度、points/prev 非
+   有限、rest 非有限/≤1e-12），且校验在任何 mutation 之前、
+   拒绝步不改链。step 速度保留改用源 drag_factor（damping16
+   时 0.84→0.904）。
+
+### 负向探针（lib.rt，新增 6 组，selftest 计数 16→22，未运行）
+- source_params_values（常数/默认/drag/stiffness/hold/compliance/
+  wind/shake 精确值）、source_params_rejected（16 条越界/NaN/
+  span3/负时）、chain_build_rejected（零 rest/单点/长度不符/
+  NaN 点）、step_params_rejected（gravity −1/31/NaN、damping
+  0/101、stiffness −1、wind NaN、iterations 0/17 + 拒绝不
+  mutation）、corrupted_state_rejected（rest 改 0、point NaN、
+  prev Inf、rest_lengths 截短）、step_uses_source_drag
+  （位移 0.01→0.00904 精确钉住源 drag）。
+
+### 计数 / 残余 / 回退风险
+- 已扫未落「头发动态」条目本节清：源 gravity/dt/drag/stiffness
+  rest 力式/XPBD span compliance/hold 斜坡/wind 式/4 pass
+  参数面、Chain gravity 范围、damping 下限不一致、零 rest 长。
+- 残余（不冒充已接通）：Chain 约束环仍是 stiffness 松弛式，
+  未升级为源 XPBD span1/2/4 求解（需 rest points + 逐站
+  hold 权重 + lambda 状态）；stiffness_force/hold_weight/
+  wind_accel/shake_force 已落参数面但 Chain 未消费（wind 仍
+  由调用方组向量）；dt 未钉死 GUIDE_DT（hem 通用复用，drag
+  按 guide 步长、已注释）；angular/inertia 驱动、contact/
+  colliders/scalp 投影、lock 求解器本体（mass 斜坡/softness/
+  bend/twist/sleep）未落，仅 lock_drag_factor/LOCK_DT。
+- 行为变化（有意）：damping=0、gravity 越界、重复点链由
+  接受改拒绝；step 轨迹因源 drag 改变；gravity/iterations
+  默认值改。仓内 grep 无 hair 外 Chain/DYN_PARAMS 调用方。
+- 真差异/重分类/blocked：无新增；gravity 0..30 包络与零
+  rest 拒绝是对源的收紧（源静默跳过），已注释明示。
+- 回退风险：未编译（任务禁令），语法/类型与探针期望值待
+  协调者串行编译+测试暴露。已一致项（groom/103 皮肤/16
+  模板/ease 式）未动。
