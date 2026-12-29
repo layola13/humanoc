@@ -38,6 +38,13 @@ pub enum TransformError {
     ParentOutOfRange,
     SelfParent,
     Cycle,
+    /// look_at/align direction inputs cannot define a rotation:
+    /// zero or non-finite direction/up/axis, target coincident
+    /// with the translation, or secondary/up (anti-)parallel to
+    /// the main direction. Bevy silently substitutes fallback
+    /// axes in these cases; here the caller must pick a fallback
+    /// explicitly (iron rule: no silent degradation).
+    DegenerateDirection,
 }
 
 impl Transform {
@@ -204,6 +211,104 @@ impl Transform {
         self.rotate(rotation);
     }
 
+    /// Rotation aligning local `main_axis` onto `main_direction`
+    /// while local `secondary_axis` points as close as possible
+    /// to `secondary_direction` (bevy `Transform::align`
+    /// semantics: the secondary image lies in the half-plane
+    /// spanned by the two directions, with positive contribution
+    /// from `secondary_direction`). Only the rotation is
+    /// replaced; translation and scale are preserved. Direction
+    /// magnitudes are ignored. Degenerate inputs (zero/non-finite
+    /// vectors, secondary (anti-)parallel to main on either side,
+    /// or an invalid self) are a loud Err, where bevy silently
+    /// substitutes fallback axes / drops the secondary constraint.
+    pub fn try_aligned(
+        self,
+        main_axis: Vec3,
+        main_direction: Vec3,
+        secondary_axis: Vec3,
+        secondary_direction: Vec3,
+    ) -> Result<Transform, TransformError> {
+        let checked = self.validate()?;
+        let rotation = align_rotation(
+            main_axis,
+            main_direction,
+            secondary_axis,
+            secondary_direction,
+        )?;
+        Ok(Transform { rotation, ..checked })
+    }
+
+    /// In-place form of try_aligned; on Err self is unchanged
+    /// (the rotation is fully computed before assignment).
+    pub fn try_align(
+        &mut self,
+        main_axis: Vec3,
+        main_direction: Vec3,
+        secondary_axis: Vec3,
+        secondary_direction: Vec3,
+    ) -> Result<(), TransformError> {
+        *self = (*self).try_aligned(
+            main_axis,
+            main_direction,
+            secondary_axis,
+            secondary_direction,
+        )?;
+        Ok(())
+    }
+
+    /// Rotation so forward (-Z) points along `direction` and up
+    /// (+Y) points as close as possible to `up` (bevy
+    /// `looking_to`); exactly try_aligned(NEG_Z, direction, Y, up).
+    /// Zero/non-finite direction or up, or up (anti-)parallel to
+    /// direction, is a loud Err (bevy substitutes Dir3::Z / Dir3::Y
+    /// / an arbitrary orthogonal right vector instead).
+    pub fn try_looking_to(
+        self,
+        direction: Vec3,
+        up: Vec3,
+    ) -> Result<Transform, TransformError> {
+        self.try_aligned(Vec3::NEG_Z, direction, Vec3::Y, up)
+    }
+
+    /// In-place form of try_looking_to; unchanged on Err.
+    pub fn try_look_to(
+        &mut self,
+        direction: Vec3,
+        up: Vec3,
+    ) -> Result<(), TransformError> {
+        *self = (*self).try_looking_to(direction, up)?;
+        Ok(())
+    }
+
+    /// Rotation so forward (-Z) points from this translation
+    /// toward `target`, up (+Y) as close as possible to `up`
+    /// (bevy `looking_at`). A target coincident with the
+    /// translation (zero view direction) is a loud Err, where
+    /// bevy silently looks along +Z instead; a target so far that
+    /// target - translation overflows to non-finite is likewise
+    /// refused rather than normalized into garbage.
+    pub fn try_looking_at(
+        self,
+        target: Vec3,
+        up: Vec3,
+    ) -> Result<Transform, TransformError> {
+        if !target.is_finite() {
+            return Err(TransformError::DegenerateDirection);
+        }
+        self.try_looking_to(target.sub(self.translation), up)
+    }
+
+    /// In-place form of try_looking_at; unchanged on Err.
+    pub fn try_look_at(
+        &mut self,
+        target: Vec3,
+        up: Vec3,
+    ) -> Result<(), TransformError> {
+        *self = (*self).try_looking_at(target, up)?;
+        Ok(())
+    }
+
     pub fn to_global(self) -> GlobalTransform {
         GlobalTransform {
             translation: self.translation,
@@ -211,6 +316,63 @@ impl Transform {
             scale: self.scale,
         }
     }
+}
+
+/// Orthonormal right-handed frame (e1, e2, e3) with e1 along
+/// `main` and e2 in the main/secondary plane toward `secondary`.
+/// None if either input is zero/non-finite or the secondary is
+/// (anti-)parallel to the main (residual below 1e-6, i.e. the
+/// secondary direction is noise-dominated at f32 precision).
+fn align_frame(main: Vec3, secondary: Vec3) -> Option<(Vec3, Vec3, Vec3)> {
+    let e1 = match main.try_normalize() {
+        Some(v) => v,
+        None => return None,
+    };
+    let s = match secondary.try_normalize() {
+        Some(v) => v,
+        None => return None,
+    };
+    let residual = s.sub(e1.mul_scalar(e1.dot(s)));
+    if residual.length() <= 1e-6 {
+        return None;
+    }
+    let e2 = match residual.try_normalize() {
+        Some(v) => v,
+        None => return None,
+    };
+    let e3 = e1.cross(e2);
+    Some((e1, e2, e3))
+}
+
+/// Rotation taking the local align_frame to the world align_frame:
+/// R v = f1 (e1.v) + f2 (e2.v) + f3 (e3.v), so the basis columns
+/// handed to try_from_basis are the images of +X/+Y/+Z.
+fn align_rotation(
+    main_axis: Vec3,
+    main_direction: Vec3,
+    secondary_axis: Vec3,
+    secondary_direction: Vec3,
+) -> Result<Quat, TransformError> {
+    let (e1, e2, e3) = match align_frame(main_axis, secondary_axis) {
+        Some(frame) => frame,
+        None => return Err(TransformError::DegenerateDirection),
+    };
+    let (f1, f2, f3) = match align_frame(main_direction, secondary_direction) {
+        Some(frame) => frame,
+        None => return Err(TransformError::DegenerateDirection),
+    };
+    match Quat::try_from_basis(
+        basis_image(f1, f2, f3, e1.x, e2.x, e3.x),
+        basis_image(f1, f2, f3, e1.y, e2.y, e3.y),
+        basis_image(f1, f2, f3, e1.z, e2.z, e3.z),
+    ) {
+        Some(q) => Ok(q),
+        None => Err(TransformError::DegenerateDirection),
+    }
+}
+
+fn basis_image(f1: Vec3, f2: Vec3, f3: Vec3, a: f32, b: f32, c: f32) -> Vec3 {
+    f1.mul_scalar(a).add(f2.mul_scalar(b)).add(f3.mul_scalar(c))
 }
 
 fn scale_is_nonuniform(s: Vec3) -> bool {

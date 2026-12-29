@@ -31,12 +31,12 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 | # | 源 | 处置 | 目标 |
 |---|---|---|---|
 | 1 | bevy_math Vec3 (glam 转发) | 取（缩减至 Transform/曲线所需） | hb_math/vec3.rt |
-| 2 | bevy_math Quat (glam 转发) | 取（axis-angle/euler XYZ/mul/slerp/nlerp） | hb_math/quat.rt |
+| 2 | bevy_math Quat (glam 转发) | 取（axis-angle/euler XYZ/mul/slerp/nlerp/from_rotation_arc/basis→quat，§6） | hb_math/quat.rt |
 | 3 | bevy_math Mat3/Mat4/Affine3A | 舍（bob Mat 已有几何侧；ECS 侧 TRS 分解形） | — 残余见 §3 |
 | 4 | bevy_math Dir2/3/4、Rotation2d、compass、rects、aspect_ratio | 舍（渲染/UI 向，人体域不用） | — |
 | 5 | bevy_math common_traits VectorSpace/StableInterpolate | 舍（泛型 trait 面；标量/Vec3/Quat 具体实现替代，禁反射同理不做动态分发） | — |
 | 6 | bevy_math sampling、float_ord、ops | 舍（bob hash/Rng 已有；ops 为 glam 转发） | — |
-| 7 | bevy_transform Transform (TRS/rotate/axes/mul_transform/point/vector) | 取 | hb_math/transform.rt |
+| 7 | bevy_transform Transform (TRS/rotate/axes/mul_transform/point/vector/look_at/look_to/align，§6) | 取 | hb_math/transform.rt |
 | 8 | bevy_transform GlobalTransform + reparented_to | 取（分解 TRS 形，非 Affine3A，差异登记 §3） | hb_math/transform.rt |
 | 9 | bevy_transform systems.rs propagate + change detection | 取语义（父先子后、dirty 子树）；舍 bitset 优化实现 | hb_math/transform.rt propagate/mark_dirty_subtree |
 | 10 | bevy_transform commands/helper/traits/plugins | 舍（ECS 命令归线1、插件归线2；本线只交纯函数体） | — |
@@ -59,18 +59,18 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 
 | 文件 | 行数 |
 |---|---|
-| crates/hb_math/src/lib.rt（含 selftest） | 285 |
+| crates/hb_math/src/lib.rt（含 selftest） | 489 |
 | crates/hb_math/src/vec3.rt | 116 |
-| crates/hb_math/src/quat.rt | 194 |
+| crates/hb_math/src/quat.rt | 319 |
 | crates/hb_math/src/scalar.rt | 320 |
-| crates/hb_math/src/transform.rt | 524 |
+| crates/hb_math/src/transform.rt | 686 |
 | crates/hb_anim/src/lib.rt（含 selftest） | 389 |
 | crates/hb_anim/src/curve.rt | 237 |
 | crates/hb_anim/src/easing.rt | 275 |
 | crates/hb_anim/src/layers.rt | 334 |
 | crates/hb_anim/src/human_curves.rt | 213 |
 | crates/hb_anim/src/fixed.rt | 145 |
-| 合计 | 3,032 |
+| 合计 | 3,523 |
 
 scalar.rt 为 canonical 合并件（四插件本地 scalar 副本合并，eye 为超集：
 Real f64/MaybeNan、trig/exp、sat/clamp/lerp/smooth/bell/hypot2、LCG、
@@ -79,12 +79,12 @@ Invalid、V3），非 bevy 转写，P2 一并扫描（见 §4）。
 台账（分母 24 条映射条目）：取 15 条（#1,2,7,8,9,11,12,13,14,15,17,20,
 21,23,24，其中 #11/#21 为语义并入）、部分取 1 条（#18 Repeat 取/Player 舍）、
 舍 8 条（#3,4,5,6,10,16,19,22）。blocked 见 §3/§4，
-真差异/回退见 §4/§5 P2 计数。单文件最大 524 行 ≤1000（AGENTS.md 现行上限）。
+真差异/回退见 §4/§5 P2 计数、§6 本节。单文件最大 686 行 ≤1000（AGENTS.md 现行上限）。
 全 Rattle、无 Python、无反射（通道/层以名字符串
 + 注册表解析，无类型内省、无动态分发）。
 
-自测（已写未跑，P3 执行）：hb_math::selftest 20 检查（13 + P2 新增 3
-+ P2 第二轮新增 4）、hb_anim::selftest 20 检查（13 + P2 新增 4
+自测（协调者编译环执行）：hb_math::selftest 26 检查（13 + P2 新增 3
++ P2 第二轮新增 4 + §6 新增 6）、hb_anim::selftest 20 检查（13 + P2 新增 4
 + P2 第二轮新增 3），含负向探针：零缩放、
 非单位轴、非均匀缩放逆、层级环、父越界、重复键时、未知 blend、坏 schema、
 零 dt/负步时（StepContext）、mask 泄漏、未烘焙轨道发射、repeat 层发射。
@@ -275,6 +275,8 @@ human-curves JSON 数值/转义/重复键面无新差异；层时长取末键时
 - look_at/look_to/align、Quat::from_rotation_arc/angle_between/
   rotate_towards：需 Mat3→Quat 或弧旋转，未写（无编译验证下
   不加未测数学）；gaze/头部朝向若需，下一节直接写+测。
+  （§6 已落地 look_at/look_to/align/from_rotation_arc；
+  angle_between/rotate_towards 仍未写。）
 - mark_dirty_subtree 越界 root 回 0 与「全已 dirty」不可区分：
   签名 usize 无 Result，API 局限登记（propagate 侧已校验）。
 - adaptors 余项（Constant=Track::constant 已覆盖；Function/
@@ -300,3 +302,57 @@ human-curves JSON 数值/转义/重复键面无新差异；层时长取末键时
   BakeTooLarge）：仓内无外部穷尽 match（已 grep 核），不破编译面。
 - 本轮未编译未跑自测（任务令）：新增探针期望值均为手算，
   P3/协调者串行验证时若红，先修回退再报新进展。
+
+## 6. look_at / align / from_rotation_arc（2026-12-29 直接写小节）
+
+打法：直接写 + 数值探针，协调者编译环编测（本节未编译、未 git，
+按任务令）。只动 hb_math（quat/transform/lib）与本台账，
+hb_anim 无改动。分母仍 24 条映射条目（#2/#7 内补齐，非新增条目）。
+
+产出（+491 行：quat.rt 194→319、transform.rt 524→686、
+lib.rt 285→489；hb_math selftest 20→26 检查）：
+
+- `Quat::try_from_rotation_arc(from, to) -> Option<Quat>`：
+  最短弧，输入先归一化（模长忽略，glam 要求预归一化）；
+  零/非有限 → None（glam 为未定义/NaN）。
+- `Quat::try_from_basis(x, y, z) -> Option<Quat>`：Mat3→Quat
+  等价步（列 = +X/+Y/+Z 的像），不抄 Mat3 类型；非有限/
+  非近单位/非近正交/左手（反射，det=-1）→ None，不静默投影。
+- `Transform::try_aligned/try_align(main_axis, main_direction,
+  secondary_axis, secondary_direction)`：bevy align 语义
+  （主轴精确对齐、次轴像落在两方向半平面内朝次方向）；
+  正交基构造 e1=main、e2=次方向残差归一化、e3=e1×e2，
+  R v = Σ f_i (e_i·v) 后 try_from_basis。只换 rotation，
+  translation/scale 保留；self 先 validate。
+- `try_looking_to/try_look_to(direction, up)` =
+  align(NEG_Z, direction, Y, up)；`try_looking_at/try_look_at
+  (target, up)` 以 target-translation 为 direction。
+  In-place 形失败时 self 不变（先算后赋值）。
+
+退化处置（与 bevy 的有意分歧，登记）：
+
+- **大声失败** `TransformError::DegenerateDirection`（新增变体，
+  仓内无外部穷尽 match，已 grep 核）：look target 与 translation
+  重合、direction/up/任一 axis 零或非有限、up 与 direction
+  平行/反平行、align 次轴与主轴（任一侧）平行/反平行
+  （残差 ≤1e-6，f32 下方向噪声主导）。bevy 在这些情形静默
+  替换 Dir3::Z/Y/任意正交轴或丢弃次约束；本线由调用方显式
+  选回退（如 gaze 换 up）。target-translation 溢出非有限亦拒。
+- **明确回退**（唯一）：from_rotation_arc 恰反向时最短弧轴
+  不唯一，定版确定性回退 = 绕 `from × basis` 半转，basis 为
+  from 中 |分量| 最小的坐标轴（并列优先 X→Y→Z）；探针钉死
+  +X→-X 绕 +Z、+Z→-Z 绕 +Y。近反向（非恰反向）走
+  (from×to, 1+from·to) 归一化式，探针验 0.001 偏角精度。
+
+数值探针（新增 6 检查，期望值手算、协调者编译环验证）：
+arc 四分之一/同向恒等/模长忽略；arc 反向回退钉死 + 近反向 +
+零/NaN 拒；basis 恒等/循环/反射与缩放拒；look_at 前/上/右
+钉死 + translation/scale 保留、45° 对角 forward/up、恒等朝向；
+align 循环/非正交次轴像 (0.7071,0.5,0.5)/align≡look_to；
+退化九情形大声拒 + 失败不改 self。
+
+残余（不变/新增登记）：angle_between/rotate_towards 仍未写
+（§5 blocked 余项）；GlobalTransform 无 look/align 形
+（bevy 亦只有 Transform 形，需要时经 compute_transform 转换）；
+up 近平行但残差 >1e-6 时照常构造（精度随残差减小而降，
+调用方对 gaze 极角应自设阈值）。
