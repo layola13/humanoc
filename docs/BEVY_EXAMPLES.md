@@ -20,26 +20,26 @@ System 驱动，不交静帧冒充）。
 | 3d | 70 | ✅ 70/70 全部打通（2026-12-30 剩余 13 例两批清完，逐例登记见各 examples/<例>/<例>.humanoc 头注释与 git log） |
 | animation | 13 | ✅ 12/12 非UI打通（animated_ui UI排除） |
 | camera | 13 | ✅ 10/10 非2D打通（2d_* 3例排除） |
-| gizmos | 9 | 📋 |
+| gizmos | 9 | ✅ 7/9 非2D打通（2d_gizmos/text_gizmos_2d排除） |
 | gltf | 9 | 📋 |
 | scene | 2 | 📋 |
 | shader | 19 | 📋 |
 | shader_advanced | 13 | 📋 |
-| transforms | 5 | 📋 |
+| transforms | 5 | ✅ 5/5 打通 |
 | picking | 7 | 📋 |
 | movement | 2 | 📋 |
 | showcase | 8 | 📋 |
 | large_scenes | 11 | 📋 资产外置登记 |
 | stress_tests | 21 | 📋 |
 | testbed | 6 | 📋 |
-| ecs | 35 | 📋 无画面例以场景可视化出视频 |
-| app | 18 | 📋 同上 |
-| asset | 19 | 📋 |
-| audio | 8 | 📋 bob 无音频，画面+计划登记 |
-| input | 13 | 📋 脚本化输入回放出视频 |
+| ecs | 35 | ✅ 35/35 场景可视化打通 |
+| app | 18 | ✅ 18/18 打通 |
+| asset | 19 | ✅ 18/18 非2D打通（alter_sprite排除） |
+| audio | 8 | ✅ 8/8 画面可视化打通（bob无音频面，blocked登记不冒充出声） |
+| input | 13 | ✅ 13/13 脚本回放打通 |
 | math | 5 | 📋 |
-| state | 4 | 📋 |
-| time | 3 | 📋 |
+| state | 4 | ✅ 4/4 打通 |
+| time | 3 | ✅ 3/3 打通 |
 | diagnostics | 3 | 📋 |
 | dev_tools | 5 | 📋 |
 | inspector | 3 | 📋 |
@@ -56,7 +56,7 @@ System 驱动，不交静帧冒充）。
 |---|---|---|
 | 2d | 28 | 2D |
 | ui | 72 | UI |
-| window | 14 | 平台窗口 |
+| window | 14 | ✅ 14/14 非UI可视部打通（平台窗口面逐例排除登记） |
 | mobile | 2 | 平台 |
 | reflection | 12 | 禁反射 |
 | no_std | 1 | 平台 |
@@ -88,3 +88,16 @@ spherical_area_lights、volumetric_fog。
 bob 无对应面的逐例头注释登记 blocked，语义近似不冒充。
 人体域例子同轮：human（Rattle 求解器 hb_cli solve-human）、
 human_rig（骨骼/姿势/clip）、eye、hair、clothing，均 verify ok。
+
+## 2026-12-30 批次登记（剩余类 8 线清完）
+
+ecs 35/35（54a1072）、app/state/time 25/25（e16d2e6）、
+asset 18/18 非2D（2689c90）、audio 8/8 + gizmos 7/9 非2D
+（f60fb17）、input/window 27/27（3c798c4）、transforms 5/5
++ mat aniso/transmission/ior 接线（63ae14c）。每例 gen.ml
+（GLB）+ .humanoc，bob 真渲染 854×480 150 帧 30fps
+verify ok；无画面例以 3D 场景可视化、input 脚本回放、
+audio 无声可视化，bob 无对应面逐例头注释 + docs/tracks/
+line-*.md 台账登记 blocked，不冒充。人体域同轮：眼位
+landmark+眼窝拟合（d6635ef）、teeth/brow/lash face_parts
+A/B（98b6e03），均 verify ok 480p 5s。
