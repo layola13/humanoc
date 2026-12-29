@@ -33,10 +33,26 @@
        be run into this directory), uniformly scaled from
        rig height to the measured body height; wave clip +
        base pose copied from human_rig.humanoc.
-   Placement is measured, not eyeballed constants: body top,
-   head-band centre and face-front depth are read back from
-   the baked body GLB, and eye/hair translations derive
-   from them (printed every run). Parts keep their sibling
+   Placement is fitted, not eyeballed constants (method +
+   measured values: docs/tracks/line-eye-fitting.md).
+   Eyes: the CC0 rig eye.L/eye.R joint-cube landmarks
+   (rig.default.json, same uniform rig->body transform as
+   the bones) give the prior centre and gaze axis; the
+   baked body GLB is then raycast in a window around that
+   prior to measure the actual eye-socket opening (cells
+   whose first hit lands inside the head) -- fitted x/z
+   are the opening centroid, fitted y puts the cornea
+   front 2 mm proud of the measured rim median depth
+   (asserted recessed behind the brow), and a yaw
+   correction re-aims the baked vergence from the eye
+   example's 63 mm IPD to the fitted IPD at the fixation
+   distance. Hair: the mannequin scalp ellipsoid
+   (85,95,115 mm radii, centre y=0 z=1.45 in hair_a) is
+   anisotropically scaled onto the measured cranium
+   ellipsoid (bbox of body verts in the top 90 mm, +6 mm
+   clearance, centre anchored at the fitted eye height).
+   All measurements print every run and implausible values
+   fail loudly. Parts keep their sibling
    materials via the part=/mat= lines in human_full.humanoc
    (eye colours = eye example left set on both sides).
    Bind form: body and garment whole-pose bind (bob
@@ -56,15 +72,21 @@
      command yet, see clothing.humanoc).
    - Hair coverage/volume/part/curl groom keys are not
      consumed by groom-bake yet (refused loudly there).
-     The scalp cap was
-     authored for the mannequin ellipsoid; here it is only
-     translated to the measured head centre, not fitted
-     to the mpfb scalp surface or root-bound to body
-     verts. bob fur() has no project/pipe surface and
-     strand dynamics are blocked (see hair.humanoc).
-   - Eye placement derives from the head-band bbox, not
-     from mpfb eye-socket landmarks/joint bones (face
-     bones are not extracted). Iris/sclera texture bake
+     The scalp cap is ellipsoid-fitted to the measured
+     cranium (above), but strand roots are not re-solved
+     or projected onto the mpfb scalp surface and not
+     root-bound to body verts; lock width/length scale
+     with the cap. bob fur() has no project/pipe surface
+     and strand dynamics are blocked (see hair.humanoc).
+   - Eye placement is fitted to the socket opening +
+     rig joint landmark (above); the eye bones themselves
+     are still not declared in the project (parts stay
+     rigid on the head bone) and the rig eye axis
+     (outward/down target cubes) is measured and printed
+     but not followed -- gaze stays fixation-aimed at
+     the camera. Globe diameter is the eye example's
+     fixed 26.18 mm, not scaled to the socket. Iris/
+     sclera texture bake
      cannot reach bob mat() (no texture= key), cornea is
      alpha+clearcoat without refraction, blink/gaze
      animation has no bob surface, and the right lid
@@ -239,14 +261,19 @@ let read_glb path : (vec * vec) array * (int * int * int) list =
 
 let translate (dx, dy, dz) ((x, y, z), n) = ((x +. dx, y +. dy, z +. dz), n)
 
-(* Read [src], translate, write [dst] (may equal [src] only via
-   a temp name the caller manages; here src <> dst always). *)
-let move_part src dst delta =
+(* Read [src], map every (position, normal) through [f],
+   write [dst] (src <> dst always here). *)
+let transform_part src dst f =
   let (verts, tris) = read_glb src in
-  let moved = Array.map (translate delta) verts in
+  let moved = Array.map f verts in
   Glb.write dst (Array.to_list moved) tris;
-  Printf.printf "%s -> %s: %d verts, %d tris, delta (%.3f, %.3f, %.3f)\n%!"
-    src dst (Array.length verts) (List.length tris)
+  Printf.printf "%s -> %s: %d verts, %d tris\n%!"
+    src dst (Array.length verts) (List.length tris);
+  moved
+
+let move_part src dst delta =
+  let moved = transform_part src dst (translate delta) in
+  Printf.printf "  delta (%.3f, %.3f, %.3f)\n%!"
     (let (a, _, _) = delta in a)
     (let (_, b, _) = delta in b)
     (let (_, _, c) = delta in c);
@@ -263,38 +290,146 @@ let bbox verts =
     ((infinity, infinity, infinity), (neg_infinity, neg_infinity, neg_infinity))
     verts
 
-(* Head band: verts in the top 13 cm below the crown. Centre y
-   is the band's y mid; face front is the foremost y in the
-   eye x-band at eye height (brow/ridge depth, nose excluded
-   by the |x| floor). *)
-let head_placement body =
+(* Cranium ellipsoid for the scalp fit: bbox of body verts
+   in the top 90 mm (above the ears, so width is skull, not
+   ears/cheeks; front is forehead, back is occiput).
+   Returns (top, centre_y, radius_x, radius_y) before the
+   caller's clearance is added. *)
+let cranium body =
   let ((_, _, _), (_, _, top)) = bbox body in
   if not (top > 1.0 && top < 2.2) then
     fail "body height %.3f m outside plausible range" top;
-  let eye_z = top -. 0.099 in
   let band =
     Array.to_list body
-    |> List.filter (fun ((_, _, z), _) -> z >= top -. 0.13 && z <= top)
+    |> List.filter (fun ((_, _, z), _) -> z >= top -. 0.09)
   in
-  if band = [] then fail "no body verts in head band";
-  let ys = List.map (fun ((_, y, _), _) -> y) band in
-  let y_min = List.fold_left min infinity ys in
-  let y_max = List.fold_left max neg_infinity ys in
-  let head_cy = (y_min +. y_max) /. 2.0 in
-  let front =
-    Array.to_list body
-    |> List.filter (fun ((x, _, z), _) ->
-           abs_float x >= 0.02 && abs_float x <= 0.045
-           && z >= eye_z -. 0.01 && z <= eye_z +. 0.015)
-    |> List.map (fun ((_, y, _), _) -> y)
+  if List.length band < 50 then fail "too few body verts in cranium band";
+  let ((x0, y0, _), (x1, y1, _)) = bbox (Array.of_list band) in
+  let rx = (x1 -. x0) /. 2.0 and ry = (y1 -. y0) /. 2.0 in
+  if not (rx > 0.04 && rx < 0.10 && ry > 0.06 && ry < 0.12) then
+    fail "cranium radii (%.3f, %.3f) m outside plausible range" rx ry;
+  (top, (y0 +. y1) /. 2.0, rx, ry)
+
+(* ---------- eye socket measurement (body GLB raycast) ---------- *)
+
+(* Globe geometry mirrored from examples/eye/gen.ml:
+   GLOBE_DIAMETER_MM 26.18, cornea bulge 0.55 mm at the
+   default cornea_size 0.165 (human_full's eye defaults
+   keep 0.165 on both sides; a HUMANOC_EYE_L/R cornea_size
+   override shifts the true bulge by <0.1 mm, inside the
+   rim-protrusion tolerance below). *)
+let globe_r = 0.02618 /. 2.0
+let cornea_bulge = 0.00055
+let baked_ipd = 0.063 (* eye gen.ml ipd_m: parts baked at x=+/-31.5 mm *)
+
+type socket = {
+  centroid_x : float; (* signed *)
+  centroid_z : float;
+  opening_w : float;
+  opening_h : float;
+  rim_y : float; (* median front depth of skin around the opening *)
+  brow_y : float; (* front depth 12 mm above the centroid *)
+  cheek_y : float; (* front depth 12 mm below the centroid *)
+  cells : int;
+}
+
+(* Raycast the body front surface (+Y rays) on a 2 mm grid in
+   a window around the rig landmark prior [prior] (signed x).
+   A cell is socket opening when its first hit lands more
+   than 8 mm behind the landmark centre depth (i.e. the ray
+   passes through the palpebral opening into the head) or
+   misses; skin cells in the window all hit well in front of
+   that threshold. Rim depth is the median front y of skin
+   cells within the opening bbox dilated by 4 mm. *)
+let measure_socket body body_tris (px, py, pz) =
+  let sgn = if px >= 0.0 then 1.0 else -1.0 in
+  let ax0 = abs_float px -. 0.019 in
+  let z0 = pz -. 0.022 in
+  let face_tris =
+    List.filter
+      (fun (a, b, c) ->
+         let idx = [ a; b; c ] in
+         let xs =
+           List.map (fun i -> sgn *. (let (x, _, _) = fst body.(i) in x)) idx
+         in
+         let zs = List.map (fun i -> let (_, _, z) = fst body.(i) in z) idx in
+         List.fold_left max neg_infinity xs > ax0 -. 0.002
+         && List.fold_left min infinity xs < ax0 +. 0.046
+         && List.fold_left max neg_infinity zs > z0 -. 0.002
+         && List.fold_left min infinity zs < z0 +. 0.048)
+      body_tris
   in
-  if front = [] then fail "no body verts in eye band";
-  let face_front = List.fold_left min infinity front in
-  (* Globe centre 15 mm behind the ridge front: cornea/lid
-     front lands ~flush with the brow (globe radius 13.09 mm
-     in eye gen.ml). *)
-  let eye_y = face_front +. 0.015 in
-  (top, head_cy, eye_y, eye_z)
+  if face_tris = [] then fail "socket raycast: no face triangles in window";
+  let ray x z =
+    let best = ref infinity in
+    List.iter
+      (fun (a, b, c) ->
+         let (ax, ay, az) = fst body.(a) in
+         let (bx, by, bz) = fst body.(b) in
+         let (cx, cy, cz) = fst body.(c) in
+         if x >= min ax (min bx cx) && x <= max ax (max bx cx)
+            && z >= min az (min bz cz) && z <= max az (max bz cz)
+         then begin
+           let d = (bz -. cz) *. (ax -. cx) +. (cx -. bx) *. (az -. cz) in
+           if abs_float d > 1e-12 then begin
+             let w0 = ((bz -. cz) *. (x -. cx) +. (cx -. bx) *. (z -. cz)) /. d in
+             let w1 = ((cz -. az) *. (x -. cx) +. (ax -. cx) *. (z -. cz)) /. d in
+             let w2 = 1.0 -. w0 -. w1 in
+             if w0 >= -1e-9 && w1 >= -1e-9 && w2 >= -1e-9 then
+               best := min !best (w0 *. ay +. w1 *. by +. w2 *. cy)
+           end
+         end)
+      face_tris;
+    !best
+  in
+  let cells = ref [] in
+  for zi = 0 to 22 do
+    for xi = 0 to 21 do
+      let x = sgn *. (ax0 +. float_of_int xi *. 0.002) in
+      let z = z0 +. float_of_int zi *. 0.002 in
+      cells := (x, z, ray x z) :: !cells
+    done
+  done;
+  let opening = List.filter (fun (_, _, y) -> y > py +. 0.008) !cells in
+  let skin = List.filter (fun (_, _, y) -> y <= py +. 0.008) !cells in
+  if List.length opening < 10 then
+    fail "socket opening not found near landmark (%.3f, %.3f, %.3f): \
+          only %d opening cells (body morph/topology drift?)"
+      px py pz (List.length opening);
+  let avg f l =
+    List.fold_left (fun acc p -> acc +. f p) 0.0 l
+    /. float_of_int (List.length l)
+  in
+  let lo f l = List.fold_left (fun acc p -> min acc (f p)) infinity l in
+  let hi f l = List.fold_left (fun acc p -> max acc (f p)) neg_infinity l in
+  let cx = avg (fun (x, _, _) -> x) opening in
+  let cz = avg (fun (_, z, _) -> z) opening in
+  let ow = hi (fun (x, _, _) -> x) opening -. lo (fun (x, _, _) -> x) opening in
+  let oh = hi (fun (_, z, _) -> z) opening -. lo (fun (_, z, _) -> z) opening in
+  if not (ow > 0.010 && ow < 0.034 && oh > 0.001 && oh < 0.018) then
+    fail "socket opening %.1f x %.1f mm outside plausible range"
+      (ow *. 1000.0) (oh *. 1000.0);
+  if abs_float (cx -. px) > 0.008 || abs_float (cz -. pz) > 0.008 then
+    fail "socket centroid (%.3f, %.3f) too far from rig landmark \
+          (%.3f, %.3f); refusing to fit"
+      cx cz px pz;
+  let ox0 = lo (fun (x, _, _) -> sgn *. x) opening -. 0.004 in
+  let ox1 = hi (fun (x, _, _) -> sgn *. x) opening +. 0.004 in
+  let oz0 = lo (fun (_, z, _) -> z) opening -. 0.004 in
+  let oz1 = hi (fun (_, z, _) -> z) opening +. 0.004 in
+  let rim =
+    List.filter
+      (fun (x, z, _) ->
+         sgn *. x >= ox0 && sgn *. x <= ox1 && z >= oz0 && z <= oz1)
+      skin
+    |> List.map (fun (_, _, y) -> y)
+    |> List.sort compare
+  in
+  if rim = [] then fail "socket rim: no skin cells around opening";
+  { centroid_x = cx; centroid_z = cz; opening_w = ow; opening_h = oh;
+    rim_y = List.nth rim (List.length rim / 2);
+    brow_y = ray cx (cz +. 0.012); cheek_y = ray cx (cz -. 0.012);
+    cells = List.length opening }
 
 (* ---------- rig extraction (human_rig form) ---------- *)
 
@@ -416,7 +551,21 @@ let scaled_bones body_top =
   ( List.map
       (fun b -> { b with head = scaled b.head; tail = scaled b.tail })
       bones,
-    rig_height, scale )
+    rig_height, scale, scaled, text )
+
+(* Eye joint landmarks from the same CC0 rig file: eye.L/R
+   head = joint-l/r-eye cube centre (the helper eyeball
+   centre in basemesh_vertex_groups.json helper-l/r-eye),
+   tail = joint-*-eye-target cube. Not declared as project
+   bones; consumed here only as the socket-fit prior and
+   gaze-axis measurement, through the same rig->body
+   transform as the declared bones. *)
+let eye_landmarks text scaled =
+  List.map
+    (fun (mpfb, parent) ->
+       let b = extract_bone text (mpfb, parent) in
+       (mpfb, scaled b.head, scaled b.tail))
+    [ ("eye.L", "special05.L"); ("eye.R", "special05.R") ]
 
 (* ---------- project emission ---------- *)
 
@@ -442,7 +591,8 @@ let write_project bones body_top =
   line "#   eye: procedural parts both sides, left parameter";
   line "#     set on both eyes, fixation = camera distance";
   line "#   hair: groom strand bake A (length=55%%";
-  line "#     density=3800) translated to the measured head";
+  line "#     density=3800) scalp-ellipsoid fitted to the";
+  line "#     measured cranium (docs/tracks/line-eye-fitting.md)";
   line "#   human_rig: 23 core bones from CC0 rig.default.json";
   line "#     uniformly scaled to body height, wave clip +";
   line "#     base pose; body/garment whole-pose bind, hair";
@@ -450,9 +600,11 @@ let write_project bones body_top =
   line "# BLOCKED / approximation (gen.ml header has the";
   line "# full ledger): body parameters fixed to clothing";
   line "# variant A (no parameter env there; eye/hair env";
-  line "# overrides pass through); scalp cap translated,";
-  line "# not fitted to the mpfb scalp; eye placement";
-  line "# from head-band bbox, not socket landmarks;";
+  line "# overrides pass through); scalp ellipsoid-fitted,";
+  line "# strand roots not re-solved on the scalp surface;";
+  line "# eye placement fitted to the measured socket";
+  line "# opening + CC0 rig joint landmark, eye bones not";
+  line "# declared, gaze fixation-aimed not rig-axis;";
   line "# eye texture bake / blink /";
   line "# gaze / fur() / cloth sim have no project surface;";
   line "# explicit skin weights have no bob import surface";
@@ -533,31 +685,151 @@ let () =
   (* Body + garment: variant A baked at x=-0.65 -> x=0. *)
   let body = move_part "body_a.glb" "body.glb" (0.65, 0.0, 0.0) in
   ignore (move_part "garment_a.glb" "garment.glb" (0.65, 0.0, 0.0));
-  let (body_top, head_cy, eye_y, eye_z) = head_placement body in
-  (* Hair: variant A bust at x=-0.30, scalp centre y=0 -> head
-     centre; crown aligned 8 mm above the body crown so the
-     cap shell clears the skull. *)
-  let (hair_verts, _) = read_glb "hair_a.glb" in
-  let ((_, _, _), (_, _, hair_top)) = bbox hair_verts in
-  let hair_dz = body_top +. 0.008 -. hair_top in
-  ignore (move_part "hair_a.glb" "hair.glb" (0.30, head_cy, hair_dz));
-  (* Eyes: baked around the origin at x=+/-31.5 mm -> head. *)
+  let (_, body_tris) = read_glb "body.glb" in
+  let (body_top, cranium_cy, cranium_rx, cranium_ry) = cranium body in
+  let (bones, rig_height, scale, rig_to_body, rig_text) =
+    scaled_bones body_top
+  in
+  (* --- eye fitting: rig landmark prior + socket raycast --- *)
+  let landmarks = eye_landmarks rig_text rig_to_body in
+  let sockets =
+    List.map
+      (fun (name, (lx, ly, lz), (tx, ty, tz)) ->
+         let s = measure_socket body body_tris (lx, ly, lz) in
+         let axis_yaw =
+           atan2 (abs_float tx -. abs_float lx) (ly -. ty)
+           *. 180.0 /. (4.0 *. atan 1.0)
+         in
+         let axis_pitch =
+           atan2 (lz -. tz) (ly -. ty) *. 180.0 /. (4.0 *. atan 1.0)
+         in
+         Printf.printf
+           "eye fit %s: landmark (%.4f, %.4f, %.4f) rig-axis \
+            yaw_out=%.2fdeg pitch_down=%.2fdeg (measured, not \
+            followed); socket opening %d cells %.1fx%.1fmm \
+            centroid (%.4f, %.4f) rim_y=%.4f brow_y=%.4f \
+            cheek_y=%.4f\n%!"
+           name lx ly lz axis_yaw axis_pitch s.cells
+           (s.opening_w *. 1000.0) (s.opening_h *. 1000.0)
+           s.centroid_x s.centroid_z s.rim_y s.brow_y s.cheek_y;
+         (name, (lx, ly, lz), s))
+      landmarks
+  in
+  (* Symmetrised fitted centre: x/z from the opening
+     centroids, y from rim depth (cornea front 2 mm proud
+     of the rim median, asserted recessed behind brow). *)
+  let mean f =
+    List.fold_left (fun acc s -> acc +. f s) 0.0 sockets
+    /. float_of_int (List.length sockets)
+  in
+  let fit_x = mean (fun (_, _, s) -> abs_float s.centroid_x) in
+  let fit_z = mean (fun (_, _, s) -> s.centroid_z) in
+  let rim_y = mean (fun (_, _, s) -> s.rim_y) in
+  let brow_y = mean (fun (_, _, s) -> s.brow_y) in
+  let cornea_front = rim_y -. 0.002 in
+  if not (brow_y < cornea_front) then
+    fail "fitted cornea front %.4f not recessed behind brow %.4f"
+      cornea_front brow_y;
+  let fit_y = cornea_front +. globe_r +. cornea_bulge in
+  let landmark_x = mean (fun (_, (lx, _, _), _) -> abs_float lx) in
+  let landmark_y = mean (fun (_, (_, ly, _), _) -> ly) in
+  let landmark_z = mean (fun (_, (_, _, lz), _) -> lz) in
+  if abs_float (fit_y -. landmark_y) > 0.008 then
+    fail "fitted eye y %.4f too far from rig landmark y %.4f"
+      fit_y landmark_y;
+  (* Vergence re-aim: parts were baked yawed inward for the
+     63 mm IPD at the fixation distance; rotate each eye
+     about its fitted centre by the yaw difference for the
+     fitted IPD (fixation env already defaulted above and
+     consumed by eye gen.ml; parse the same value here). *)
+  let fixation =
+    match Sys.getenv_opt "HUMANOC_EYE_FIXATION_M" with
+    | Some text ->
+        (try float_of_string text
+         with _ -> fail "HUMANOC_EYE_FIXATION_M=%S is not a number" text)
+    | None -> 3.1
+  in
+  let pi = 4.0 *. atan 1.0 in
+  let yaw_baked = atan ((baked_ipd /. 2.0) /. fixation) in
+  let yaw_fitted = atan (fit_x /. fixation) in
+  Printf.printf
+    "eye fit: centre (+/-%.4f, %.4f, %.4f) IPD=%.1fmm \
+     (baked %.1f, landmark %.1f) delta_vs_landmark \
+     (%.1f, %.1f, %.1f)mm cornea_front=%.4f rim=%.4f \
+     brow=%.4f fixation=%.2fm yaw baked=%.3fdeg \
+     fitted=%.3fdeg correction=%.3fdeg\n%!"
+    fit_x fit_y fit_z (fit_x *. 2000.0) (baked_ipd *. 1000.0)
+    (landmark_x *. 2000.0)
+    ((fit_x -. landmark_x) *. 1000.0)
+    ((fit_y -. landmark_y) *. 1000.0)
+    ((fit_z -. landmark_z) *. 1000.0)
+    cornea_front rim_y brow_y fixation
+    (yaw_baked *. 180.0 /. pi) (yaw_fitted *. 180.0 /. pi)
+    ((yaw_fitted -. yaw_baked) *. 180.0 /. pi);
   List.iter
     (fun side ->
+       let sgn = if side = "l" then 1.0 else -1.0 in
+       let centre = (sgn *. fit_x, fit_y, fit_z) in
+       (* Baked centre (sgn*31.5mm, 0, 0) -> fitted centre,
+          then yaw about the fitted centre: left eye baked
+          yaw is -yaw_baked about +Z (gaze toward midline
+          at -Y), fitted is -yaw_fitted; right mirrored. *)
+       let d_yaw = sgn *. (yaw_baked -. yaw_fitted) in
+       let (cos_d, sin_d) = (cos d_yaw, sin d_yaw) in
+       let place ((x, y, z), (nx, ny, nz)) =
+         let (cx, cy, cz) = centre in
+         let dx = x -. (sgn *. baked_ipd /. 2.0) in
+         ( (cx +. dx *. cos_d -. y *. sin_d,
+            cy +. dx *. sin_d +. y *. cos_d,
+            cz +. z),
+           (nx *. cos_d -. ny *. sin_d,
+            nx *. sin_d +. ny *. cos_d, nz) )
+       in
        List.iter
          (fun layer ->
             let name = layer ^ "_" ^ side ^ ".glb" in
             let (verts, tris) = read_glb name in
-            let moved =
-              Array.map (translate (0.0, eye_y, eye_z)) verts
-            in
-            Glb.write name (Array.to_list moved) tris)
+            Glb.write name
+              (Array.to_list (Array.map place verts)) tris)
          eye_layers)
     [ "l"; "r" ];
+  Printf.printf "eye parts: 16 placed at fitted centres\n%!";
+  (* --- scalp fitting: mannequin ellipsoid -> cranium --- *)
+  (* hair_a scalp ellipsoid: centre (-0.30, 0, 1.45), radii
+     (85, 95, 115) mm (groom_bake scalp_radii_mm, scene
+     order). Fitted radii are the measured cranium radii
+     + 6 mm clearance; centre y is the cranium centre,
+     centre z anchors at the fitted eye height, fitted
+     radius_z reaches 6 mm above the crown. Normals take
+     the inverse-scale transform, renormalised. *)
+  let clearance = 0.006 in
+  let hair_sx = (cranium_rx +. clearance) /. 0.085 in
+  let hair_sy = (cranium_ry +. clearance) /. 0.095 in
+  let hair_sz = (body_top -. fit_z +. clearance) /. 0.115 in
+  List.iter
+    (fun (axis, s) ->
+       if not (s > 0.6 && s < 1.4) then
+         fail "scalp fit scale %s=%.3f outside plausible range" axis s)
+    [ ("x", hair_sx); ("y", hair_sy); ("z", hair_sz) ];
   Printf.printf
-    "eye parts: 16 translated to eye centre y=%.3f z=%.3f \
-     (x=+/-0.0315 from eye gen)\n%!"
-    eye_y eye_z;
+    "scalp fit: cranium centre_y=%.4f radii (%.4f, %.4f) \
+     crown=%.4f eye_z=%.4f -> hair centre (0, %.4f, %.4f) \
+     scales (%.3f, %.3f, %.3f) fitted radii (%.4f, %.4f, %.4f)\n%!"
+    cranium_cy cranium_rx cranium_ry body_top fit_z
+    cranium_cy fit_z hair_sx hair_sy hair_sz
+    (0.085 *. hair_sx) (0.095 *. hair_sy) (0.115 *. hair_sz);
+  ignore
+    (transform_part "hair_a.glb" "hair.glb"
+       (fun ((x, y, z), (nx, ny, nz)) ->
+          let (ux, uy, uz) =
+            (nx /. hair_sx, ny /. hair_sy, nz /. hair_sz)
+          in
+          let len = sqrt (ux *. ux +. uy *. uy +. uz *. uz) in
+          if len = 0.0 then fail "hair vertex with zero normal";
+          ( ((x +. 0.30) *. hair_sx,
+             cranium_cy +. y *. hair_sy,
+             fit_z +. (z -. 1.45) *. hair_sz),
+            (ux /. len, uy /. len, uz /. len) )));
   Glb.write_box "ground.glb" (0.0, 0.0, -0.01) (6.0, 6.0, 0.02) 0.0;
   (* Contrast variants and bust/backdrop parts the siblings
      also baked into this directory are not part of the one
@@ -569,10 +841,9 @@ let () =
       "eye_la.glb"; "eye_ra.glb"; "stand_a.glb";
       "head_b.glb"; "neck_b.glb"; "shoulders_b.glb";
       "eye_lb.glb"; "eye_rb.glb"; "stand_b.glb" ];
-  let (bones, rig_height, scale) = scaled_bones body_top in
   write_project bones body_top;
   Printf.printf
-    "human_full: body_top=%.3f head_cy=%.3f eye_y=%.3f eye_z=%.3f \
-     hair_dz=%.3f rig_height=%.3f bone_scale=%.4f bones=%d\n%!"
-    body_top head_cy eye_y eye_z hair_dz rig_height scale
+    "human_full: body_top=%.3f eye_centre=(+/-%.4f, %.4f, %.4f) \
+     rig_height=%.3f bone_scale=%.4f bones=%d\n%!"
+    body_top fit_x fit_y fit_z rig_height scale
     (List.length bones)
