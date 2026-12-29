@@ -59,18 +59,18 @@ bevy_curve 8,841 行 / bevy_animation 6,059 行，合计 25,020 行。
 
 | 文件 | 行数 |
 |---|---|
-| crates/hb_math/src/lib.rt（含 selftest） | 184 |
-| crates/hb_math/src/vec3.rt | 99 |
-| crates/hb_math/src/quat.rt | 173 |
-| crates/hb_math/src/scalar.rt | 278 |
-| crates/hb_math/src/transform.rt | 419 |
-| crates/hb_anim/src/lib.rt（含 selftest） | 313 |
-| crates/hb_anim/src/curve.rt | 221 |
+| crates/hb_math/src/lib.rt（含 selftest） | 285 |
+| crates/hb_math/src/vec3.rt | 116 |
+| crates/hb_math/src/quat.rt | 194 |
+| crates/hb_math/src/scalar.rt | 320 |
+| crates/hb_math/src/transform.rt | 524 |
+| crates/hb_anim/src/lib.rt（含 selftest） | 389 |
+| crates/hb_anim/src/curve.rt | 237 |
 | crates/hb_anim/src/easing.rt | 275 |
-| crates/hb_anim/src/layers.rt | 274 |
-| crates/hb_anim/src/human_curves.rt | 207 |
-| crates/hb_anim/src/fixed.rt | 135 |
-| 合计 | 2,578 |
+| crates/hb_anim/src/layers.rt | 334 |
+| crates/hb_anim/src/human_curves.rt | 213 |
+| crates/hb_anim/src/fixed.rt | 145 |
+| 合计 | 3,032 |
 
 scalar.rt 为 canonical 合并件（四插件本地 scalar 副本合并，eye 为超集：
 Real f64/MaybeNan、trig/exp、sat/clamp/lerp/smooth/bell/hypot2、LCG、
@@ -79,12 +79,13 @@ Invalid、V3），非 bevy 转写，P2 一并扫描（见 §4）。
 台账（分母 24 条映射条目）：取 15 条（#1,2,7,8,9,11,12,13,14,15,17,20,
 21,23,24，其中 #11/#21 为语义并入）、部分取 1 条（#18 Repeat 取/Player 舍）、
 舍 8 条（#3,4,5,6,10,16,19,22）。blocked 见 §3/§4，
-真差异/回退见 §4 P2 计数。单文件最大 419 行 ≤1000（AGENTS.md 现行上限）。
+真差异/回退见 §4/§5 P2 计数。单文件最大 524 行 ≤1000（AGENTS.md 现行上限）。
 全 Rattle、无 Python、无反射（通道/层以名字符串
 + 注册表解析，无类型内省、无动态分发）。
 
-自测（已写未跑，P3 执行）：hb_math::selftest 16 检查（13 + P2 新增 3）、
-hb_anim::selftest 17 检查（13 + P2 新增 4），含负向探针：零缩放、
+自测（已写未跑，P3 执行）：hb_math::selftest 20 检查（13 + P2 新增 3
++ P2 第二轮新增 4）、hb_anim::selftest 20 检查（13 + P2 新增 4
++ P2 第二轮新增 3），含负向探针：零缩放、
 非单位轴、非均匀缩放逆、层级环、父越界、重复键时、未知 blend、坏 schema、
 零 dt/负步时（StepContext）、mask 泄漏、未烘焙轨道发射、repeat 层发射。
 
@@ -194,3 +195,108 @@ hb_anim::selftest 17 检查（13 + P2 新增 4），含负向探针：零缩放�
 - Quat::nlerp 退化回退 self、Vec3::try_normalize 大值溢出为 None、
   spring/damp NaN 传播：纯函数口径登记，调用方校验（StepContext
   已校验步值）。
+
+## 5. P2 第二轮（2026-12-29，深扫未覆盖区与 blocked）
+
+口径同 §4，独立计数，不跨线求和。未编译（任务令，协调者统一
+串行编译测试）；自测只增不删。本轮中途用户改打法（AGENTS.md
+169a69a：停扫描、直接写编测），故停开新扫描项，在途修复收尾
+保完整后即记账报告；未及深扫区见 blocked 末项，不假称扫完。
+
+扫描面：transform/global_transform 全 API、systems propagate/
+helper 错误形、animation_curves/gltf_curves（Stepped/Cubic）、
+blendable 全类型、morph WeightsCurve、util step、curve cores
+Uneven/Even、interval、adaptors 全表、easing 余项（bounce/
+elastic(omega)/steps）、bevy_math lib 导出面（direction/compass/
+rects/rotation2d/isometry/affine3/sampling/float_ord/ops）、
+scalar canonical 消费方（eye sat/smooth/hypot2/norm 调用点）。
+复核无误（不计数）：Cubic Hermite 与 bevy cubic_spline_
+interpolation 代数等价；Stepped 精确键时取新值与 UnevenCore
+Exact 一致；Bounce Penner 形与 bevy 有理式等价（121/16=7.5625
+等）；Elastic(omega) 公式一致、负 omega 可用；hypot2 为欧氏长
+（eye 消费方 sqrt(hypot2)=sqrt(distance) 注释钉死，非平方）；
+human-curves JSON 数值/转义/重复键面无新差异；层时长取末键时
+与 bevy clip duration 一致（首键迟到段保持）。
+
+### 真差异修（12 项）
+
+1. **Quat NaN 轴/NaN 本体被接受**：`try_from_axis_angle`、
+   `try_inverse` 的长度比较对 NaN 为假，静默产 NaN quat。
+   现先查 is_finite。
+2. **try_normalize 大/小值误拒**：Vec3/Quat 长度溢出 inf 或
+   下溢 0 时回 None（§4 登记项，本轮修）：先按最大分量缩放。
+3. **clamp/sat 静默吞 NaN**：`clamp_f32`、scalar `sat/clamp/
+   Real::clamp` 原经 max/min 把 NaN 变 lo/0（§4 #8 同类漏网）。
+   现 NaN 传播；`smooth(a,a,x)` 退化为阶跃、x==a 处 NaN。
+4. **scalar tanh 大值 NaN**：exp(2x) 溢出后 (inf-1)/(inf+1)=NaN，
+   现稳定式饱和 ±1。`hypot2` 大值溢出 inf，现缩放计算。
+5. **V3::norm 掩盖非有限**：NaN 输入原回 +Z、inf 回 NaN 分量、
+   巨大有限向量 len 溢出回零向量。现非有限回 NaN 向量（零向量
+   +Z 约定不变），并按最大分量缩放。
+6. **propagate 剪切静默算错**：非均匀父缩放+旋转子原静默产
+   丢剪切的 global（§3.1 残余的静默面）。现 `try_mul_transform`
+   大声 NonUniformScale 拒绝（轴对齐 90° 等本可精确的情形亦
+   保守拒绝，登记）；propagate 改先算后提交，失败整批不半传播；
+   有限输入溢出（缩放积/平移和）亦整批拒绝。
+7. **clean global 毒化子树**：validate 只查 local，clean 节点
+   存的 NaN/inf global 被子节点当父系静默用。现 clean global
+   一并 validate（dirty 豁免，待重算）。
+8. **Transform/Global 轴与 orbit 缺项补齐**：left/down/back、
+   translate_around/rotate_around、Global from_*/is_finite/六轴
+   （bevy 对应面；look_at/align 仍 blocked，见下）。
+9. **Track::sample(NaN) stepped 静默回值**、**map_time 非法
+   duration 静默回 0**：现均 NaN 传播（零 duration 合法回 0）。
+10. **层/base 静默面**：空 mask 前缀（starts_with("") 恒真，
+    静默哑整层）现 EmptyMaskPrefix 拒绝；evaluate_layers 的
+    base 重复通道/空名/非有限现大声拒绝（Max 原掩盖 NaN base）；
+    混合结果溢出 inf/NaN 现整批 NonFinite，不产毒通道值。
+11. **blend 溢出**：blend_weighted 大有限输入原 inf/inf=NaN，
+    现按 max 权重/|值| 缩放；blend_sequential 溢出现 None
+    （非 Some(inf/NaN)）。Transition NaN 时长/已耗时原静默
+    (1,0)，现 (NaN,NaN) 传播（inf 时长为极限形，保留）。
+12. **StepContext f32 视图越界**：f64 time 超 f32::MAX 原 cast
+    成 inf、极小 dt cast 成 0 静默冻结。现构造时拒绝。
+    bake_track 键数无上限（大 span×fps 饱和 cast 后近乎无限
+    分配）现 >1e6 键 BakeTooLarge 拒绝。
+
+### 重分类（3 项）
+
+- UnevenCore 构造语义（过滤非有限/排序/去重/至少 2 键/负域）
+  与本线 validate（大声拒绝乱序/重复/负时、单键 constant）
+  为有意分歧：铁律不静默降级，不算差异债。
+- Blendable 非 f32 面（Transform/Quat/Vec3/bool/color blend、
+  interpolate）未转写：本线只交 f32 sequential，骨骼/变换混合
+  归 bob/层栈，不计一致。
+- morph WeightsCurve 为向量权重曲线，本线以每权重一标量通道
+  近似（#21 并入口径），非转写。
+
+### blocked / 残余（新增登记，§3/§4 原有不变）
+
+- look_at/look_to/align、Quat::from_rotation_arc/angle_between/
+  rotate_towards：需 Mat3→Quat 或弧旋转，未写（无编译验证下
+  不加未测数学）；gaze/头部朝向若需，下一节直接写+测。
+- mark_dirty_subtree 越界 root 回 0 与「全已 dirty」不可区分：
+  签名 usize 无 Result，API 局限登记（propagate 侧已校验）。
+- adaptors 余项（Constant=Track::constant 已覆盖；Function/
+  Map/Reparam/Zip/Chain/Reverse/Forever/Continuation）、
+  interval 全 API、direction/compass/rects/rotation2d/isometry/
+  sampling/float_ord：维持舍，无消费方。
+- 确定性跨平台面：sin/cos/exp/exp2 依赖 libm，位级一致只在
+  同平台保证；RNG/层序/JSON/propagate 序为纯整数/声明序。
+- 改打法时未及深扫：bevy_animation graph/transition/player
+  全文、cubic_splines 样条族、derivatives——维持原舍/残余
+  登记，不假称本轮扫完；后续按写编测节奏需要时再写。
+
+### 回退风险
+
+- sat/clamp NaN 改传播：eye 等 scalar 消费方若曾靠 NaN→0
+  兜底，现改为 NaN 显形（有意大声化；消费方输入校验处应
+  拦截，协调者编译测试时留意 eye 自测）。
+- propagate 剪切拒绝：非均匀缩放+旋转子的层级原「能跑但错」，
+  现整批 Err；人体均匀缩放不受影响，轴对齐旋转保守误拒已登记。
+- evaluate_layers base 校验与混合溢出拒绝、bake 键数上限、
+  StepContext 范围收紧：均为原静默/毒值路径改大声，正常输入
+  不受影响。新增 CurveError 两变体（EmptyMaskPrefix/
+  BakeTooLarge）：仓内无外部穷尽 match（已 grep 核），不破编译面。
+- 本轮未编译未跑自测（任务令）：新增探针期望值均为手算，
+  P3/协调者串行验证时若红，先修回退再报新进展。
