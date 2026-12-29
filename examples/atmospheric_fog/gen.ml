@@ -13,14 +13,26 @@
    alpha, S toggles directional-light fog influence, UI text.
    Bevy Y-up (x,y,z) -> humanoc Z-up (x,-z,y): camera (-1,-1,0.1),
    sun travel direction (-0.15,-0.25,-0.05) normalised.
-   The project form has no fog surface (same registration as
-   examples/fog), so DistanceFog itself is BLOCKED; the labelled
-   approximation bakes the visibility-15 extinction/inscattering
-   blend into four procedural mountain ridges at increasing
-   distance: colour = mix(mountain, fog, 1-exp(-ln(20)/15 * d)),
-   i.e. 5% contrast left at d=15 exactly as from_visibility_
-   colors defines it. Mountains.gltf asset is blocked, ridges are
-   procedural heightfield solids. Parts are GLB via tools/glb.ml;
+   Fog is WIRED, not baked: the project key fog=density[:height]
+   (project.rt) lowers via pipe_writer to bob fog(amount=density).
+   Calibration against from_visibility_colors(15, ...): bevy
+   defines visibility as the distance where contrast falls to 5%
+   (revised Koschmieder threshold), i.e. transmittance
+   exp(-density * 15) = 0.05, so density = ln(20)/15 = 0.1997,
+   emitted as fog=0.200. No height ceiling: bevy DistanceFog has
+   none, so bob's unbounded height stands. Ridges/ground/sky keep
+   their unfogged albedos and bob's volumetric fog (lit by the
+   sun/area lights) does the distance blend per pixel; the old
+   per-ridge baked mix(mountain, fog, 1-exp(-ln20/15*d)) colours
+   are gone. Still BLOCKED (no bob fog() equivalent, registered
+   not faked): the fog colour srgba(0.35,0.48,0.66,1) itself
+   (world(fog_color=) exists but pipe_writer never emits world()
+   for fog, it would replace the default world lighting), the
+   per-channel extinction/inscattering split, and the
+   directional_light_colour/exponent-30 lobe; bob's single scalar
+   density is the visibility-matched compromise. Mountains.gltf
+   asset is blocked, ridges are procedural heightfield solids.
+   Parts are GLB via tools/glb.ml;
    run with cwd = this directory:
      (cd examples/atmospheric_fog && ocaml gen.ml) *)
 #use "../../tools/glb.ml";;
@@ -140,17 +152,16 @@ let ridge seed max_h w d u v =
   let ends = smoothstep 0. (0.10 *. w) u *. smoothstep w (0.90 *. w) u in
   max 0. ((max_h *. (h ** 1.5) *. across *. ends) -. 0.03)
 
-(* Fog bake: visibility 15 -> transmittance exp(-ln20/15 * dist);
-   fog colour = mean of extinction (0.35,0.5,0.66) and
-   inscattering (0.8,0.844,1), warmed toward the directional
-   light colour (1,0.95,0.85) at alpha 0.5 as in the original. *)
-let fog_colour dist =
-  let t = 1. -. exp (-.(log 20. /. 15.) *. dist) in
-  let fr = 0.62 and fg = 0.70 and fb = 0.86 in
-  let mr = 0.16 and mg = 0.24 and mb = 0.20 in
-  ( mr +. ((fr -. mr) *. t),
-    mg +. ((fg -. mg) *. t),
-    mb +. ((fb -. mb) *. t) )
+(* True fog, no bake: bevy from_visibility_colors(15, ...) means
+   5% contrast remains at distance 15, so the scalar density for
+   bob fog(amount=) is ln(20)/15 = 0.1997 (transmittance
+   exp(-density*d): 0.45 at the near ridge d=4, 0.25 at d=7,
+   0.11 at d=11, 0.04 at the horizon ridge d=16). All ridges
+   share one unfogged mountain albedo; distance cueing is bob's
+   volumetric fog alone. *)
+let fog_density = log 20. /. 15.
+
+let mountain = (0.16, 0.24, 0.20)
 
 (* (name, dist, width, depth, max height, seed) *)
 let ridges =
@@ -176,7 +187,7 @@ let () =
       in
       write_mesh (dir ^ "/" ^ name ^ ".glb") verts faces)
     ridges;
-  (* ground/valley floor, fog-tinted *)
+  (* ground/valley floor, unfogged albedo (fog= does the rest) *)
   Glb.write_box (dir ^ "/ground.glb") (6., 6., -0.06) (46., 46., 0.1) 0.;
   (* sky backdrop bands at dist 22, rotated to face the camera
      (box x-axis along ridge axis U: -45 degrees about Z) *)
@@ -203,14 +214,19 @@ let () =
      # 20 unlit 888888. Bevy Y-up mapped to humanoc Z-up:\n\
      # (x,y,z)->(x,-z,y); camera (-1,-1,0.1), sun travel direction\n\
      # (-0.51,-0.85,-0.17).\n\
-     # Approximations / blocked:\n\
-     # - DistanceFog itself: BLOCKED, the project form / pipe_writer\n\
-     #   has no fog surface (same registration as examples/fog).\n\
-     #   Labelled approximation: the visibility-15 blend is baked\n\
-     #   into ridge colours, mix(mountain, fog, 1-exp(-ln20/15*d))\n\
-     #   at d=4/7/11/16, fog colour = extinction/inscattering\n\
-     #   mean warmed by the directional-light colour. No per-pixel\n\
-     #   fog, no directional exponent-30 lobe, no alpha toggle.\n\
+     # Fog: WIRED. fog=0.200 below is from_visibility_colors(15)\n\
+     # lowered to bob fog(amount=0.2) via project fog=density\n\
+     # (pipe_writer): bevy visibility = 5% contrast left at d=15,\n\
+     # density = ln(20)/15 = 0.1997; no height ceiling (bevy\n\
+     # DistanceFog has none). Ridges share one unfogged mountain\n\
+     # albedo, no baked blend; bob volumetric fog lit by sun/area\n\
+     # does the distance cueing. Approximations / blocked:\n\
+     # - Fog colour srgba(0.35,0.48,0.66,1), per-channel\n\
+     #   extinction/inscattering split and directional-light\n\
+     #   colour/exponent-30 lobe: BLOCKED, bob fog() takes no\n\
+     #   colour (world(fog_color=) would replace world lighting,\n\
+     #   pipe_writer never emits it for fog); single scalar\n\
+     #   density is the visibility-matched compromise.\n\
      # - Mountains.gltf asset: BLOCKED; four procedural ridge\n\
      #   heightfield solids stand in. CascadeShadowConfig (0.3/3.0)\n\
      #   and NotShadowCaster: BLOCKED, bob shadows are its own.\n\
@@ -229,11 +245,12 @@ let () =
      rig=none\n\
      camera=-1,-1,0.1:0,0,0:45\n\
      light=sun:-0.51,-0.85,-0.17:0.98,0.95,0.82:3.2\n\
-     light=area:2,2,9:2,2,0:0.62,0.72,0.95:200:18,14\n\
-     part=ground:ground.glb:matte:0.30,0.40,0.36\n";
+     light=area:2,2,9:2,2,0:0.62,0.72,0.95:200:18,14\n";
+  Printf.fprintf oc "fog=%.3f\n" fog_density;
+  output_string oc "part=ground:ground.glb:matte:0.30,0.40,0.36\n";
   List.iter
-    (fun (name, dist, _, _, _, _) ->
-      let r, g, b = fog_colour dist in
+    (fun (name, _, _, _, _, _) ->
+      let r, g, b = mountain in
       Printf.fprintf oc "part=%s:%s.glb:matte:%.3f,%.3f,%.3f\n" name name r
         g b)
     ridges;

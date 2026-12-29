@@ -13,9 +13,12 @@
    Z-up (x,-z,y): camera (-0.75,-2,1) -> origin, bunny centre
    z=0.5, sun direction bevy (-1,-0.5,0.3) -> humanoc
    (-1,-0.3,-0.5). The bunny is rebuilt procedurally from
-   ellipsoids in a pale translucent-looking material; the
-   voxel density volume itself is blocked (fog_volumes.
-   humanoc registers it, nothing is faked as raymarched fog).
+   ellipsoids in a pale translucent-looking material inside
+   a real bob fog layer (fog=0.04:1.4 -> fog(amount=0.04,
+   height=1.4)) approximating the volume's scattering; the
+   voxel density texture and raymarch parameters stay
+   blocked (fog_volumes.humanoc registers them, nothing is
+   faked as a density-textured FogVolume).
    Run: (cd examples/fog_volumes && ocaml gen.ml)
    Parts are GLB (AGENTS.md default) via tools/glb.ml; each part
    is a single connected component (verify rejects multi). *)
@@ -130,16 +133,23 @@ let () =
      # (normalised (-1,-0.3,-0.5)), bunny rebuilt procedurally\n\
      # from ellipsoids facing the camera, centre z~0.5.\n\
      # Approximations / blocked (project form = preset+colour,\n\
-     # camera at/look/fov, sun/point/area lights, bloom= only):\n\
-     # - FogVolume voxel density + VolumetricFog raymarch\n\
-     #   (step_count, density_factor, scattering/absorption,\n\
-     #   VolumetricLight interaction): BLOCKED. bob has fog()\n\
-     #   and world(fog=), but the .humanoc form / pipe_writer\n\
-     #   has no fog or volume surface and no density-texture\n\
-     #   input; the bunny is a pale matte-preset solid lit by\n\
-     #   a strong sun, approximating the bright scattered\n\
-     #   silhouette only -- no volumetric softening, internal\n\
-     #   density variation or light shafts are faked.\n\
+     # camera at/look/fov, sun/point/area lights, bloom=/fog=):\n\
+     # - Fog: WIRED as approximation. fog=0.04:1.4 below lowers\n\
+     #   to bob fog(amount=0.04, height=1.4) via FogSpec /\n\
+     #   pipe_writer (project key fog=density[:height]): a real\n\
+     #   volumetric scattering layer, ceiling 1.4 just above the\n\
+     #   ear tips (~1.27) so it envelops the bunny; density was\n\
+     #   probed 0.02-0.4 and 0.04 keeps the silhouette while the\n\
+     #   fog is plainly visible. It is NOT the upstream\n\
+     #   FogVolume: the voxel density texture, density_factor /\n\
+     #   scattering / absorption parameters, VolumetricFog\n\
+     #   raymarch (step_count 64) and VolumetricLight shafts\n\
+     #   remain BLOCKED -- .humanoc / bob fog() has no density-\n\
+     #   texture input or per-volume shape, so fog fills the\n\
+     #   whole layer instead of just the bunny volume (backdrop\n\
+     #   lifts to grey haze vs upstream black) and internal\n\
+     #   density variation is not faked. The bunny stays a pale\n\
+     #   matte-preset solid inside the fog layer.\n\
      # - bunny.ktx2 voxel asset: texture/volume blocked,\n\
      #   Stanford-bunny proportions approximated procedurally.\n\
      # - Hdr, ambient=NONE / ambient_intensity 0: blocked;\n\
@@ -148,8 +158,8 @@ let () =
      #   geometric (path tracing), no shadow-map toggle.\n\
      # - camera rotation animation: static project, t=0 frame;\n\
      #   the brighten/darken-as-it-turns behaviour is blocked\n\
-     #   with the volume itself. Sun power is bob strength\n\
-     #   calibrated for illuminance 32000 at this scale.\n\
+     #   (static camera, static fog layer). Sun power is bob\n\
+     #   strength calibrated for illuminance 32000 at this scale.\n\
      # Regenerate: (cd examples/fog_volumes && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/fog_volumes/fog_volumes.humanoc \\\n\
@@ -163,6 +173,7 @@ let () =
      camera=-0.75,-2,1:0,0,0.45:45\n\
      light=sun:-0.83,-0.25,-0.42:1,0.98,0.94:3.2\n\
      light=area:-1.6,-2.2,1.8:0,0,0.5:0.85,0.9,1:42:2,1.4\n\
+     fog=0.04:1.4\n\
      part=backdrop:backdrop.glb:matte:0.04,0.045,0.06\n\
      part=body:body.glb:matte:0.92,0.95,1\n\
      part=haunch_l:haunch_l.glb:matte:0.92,0.95,1\n\
