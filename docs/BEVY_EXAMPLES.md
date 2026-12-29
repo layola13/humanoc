@@ -18,8 +18,8 @@ System 驱动，不交静帧冒充）。
 |---|---|---|
 | cornell_box（本仓里程碑，非 bevy 例） | 1 | 🔨 bob 直跑已验，humanoc 管线接线中 |
 | 3d | 70 | ✅ 70/70 全部打通（2026-12-30 剩余 13 例两批清完，逐例登记见各 examples/<例>/<例>.humanoc 头注释与 git log） |
-| animation | 13 | 📋 |
-| camera | 13 | 📋 |
+| animation | 13 | ✅ 12/12 非UI打通（animated_ui UI排除） |
+| camera | 13 | ✅ 10/10 非2D打通（2d_* 3例排除） |
 | gizmos | 9 | 📋 |
 | gltf | 9 | 📋 |
 | scene | 2 | 📋 |
