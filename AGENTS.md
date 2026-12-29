@@ -73,6 +73,15 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   camera/animation/scene/gltf/image/color/shader/gizmos/
   picking/post_process/anti_alias/shape/solari/extract 等，
   一模块一 hb crate（或并入既有线 crate 并登记映射）。
+- **接口 crate 不做空壳：每个接口 crate 必须落地 bob 真调用
+  并真跑验证。** 抄 Bevy 接口可以，底层要用 bob 真正驱动：
+  mesh→load()、material/pbr→mat()、light→light()、
+  camera→camera()、render/pipeline→eval --fast/--render、
+  scene/gltf→load()/GLB、shape/gizmos→几何原语、animation→
+  skeleton/bind/clips。只产数据/片段不算完成，必须经
+  pipe_writer 唯一写者进 .pipe、OCaml 驱动真跑 bob eval、
+  verify 通过才算落地；bob 无对应面的逐项登记 blocked，
+  不冒充已驱动。
 
 ## 计数与诚实
 
