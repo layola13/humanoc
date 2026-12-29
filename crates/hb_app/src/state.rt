@@ -1,7 +1,8 @@
 // Line 2: App state machine, transcribed from bevy_state semantics.
 //
 // Source mapping (bevy_state/src/): state/states.rs (States trait),
-// state/resources.rs (State<S> current, NextState<S> pending),
+// state/resources.rs (State<S> current, NextState<S> pending,
+// PreviousState<S> exited),
 // state/transitions.rs (OnEnter/OnExit/OnTransition schedules,
 // StateTransitionEvent, exit-before-enter ordering),
 // condition.rs (in_state / state_changed run conditions),
@@ -163,15 +164,40 @@ impl StateTransition {
     }
 }
 
+/// State active immediately before the most recent applied
+/// transition (bevy_state PreviousState<S>). Absent until the first
+/// transition applies — the initial state has no predecessor, and
+/// delivering the initial OnEnter does not create one. Every applied
+/// transition overwrites it with the exited state, including a
+/// same-state transition under either NextState kind (Bevy
+/// internal_apply_state_transition always records `exited`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct PreviousState {
+    state: AppState,
+}
+
+impl PreviousState {
+    /// The exited state (Bevy PreviousState::get; copied, AppState
+    /// is Copy).
+    pub fn get(&self) -> AppState {
+        self.state
+    }
+}
+
 /// Current + pending state (bevy_state State<S> + NextState<S>).
 /// Requesting a transition only queues it; the host applies it at a
 /// schedule boundary so systems never observe a half-switched state.
 /// At most one pending transition: a second request before application
 /// replaces the first only if it is still valid from the current state,
 /// and the replacement is counted so Doctor can show it happened.
+/// One exception, Bevy set_if_different: a PendingIfDifferent request
+/// naming the target of an existing Pending request leaves that
+/// Pending untouched (no downgrade, no replacement counted), so the
+/// exit/enter schedules a set() asked for still run.
 #[derive(Clone, Copy)]
 pub struct StateMachine {
     current: AppState,
+    previous: Option<PreviousState>,
     pending: Option<AppState>,
     /// Variant of the pending request (Bevy NextState::set vs
     /// set_if_different); inert while `pending` is None.
@@ -191,6 +217,7 @@ impl StateMachine {
     pub fn new(initial: AppState) -> StateMachine {
         StateMachine {
             current: initial,
+            previous: None,
             pending: None,
             pending_kind: NextStateKind::PendingIfDifferent,
             changed_this_update: true,
@@ -220,6 +247,23 @@ impl StateMachine {
         self.pending
     }
 
+    /// Variant of the queued request, or None while the next state
+    /// is Unchanged (Bevy NextState variant inspection).
+    pub fn pending_kind(&self) -> Option<NextStateKind> {
+        match self.pending {
+            None => None,
+            Some(_) => Some(self.pending_kind),
+        }
+    }
+
+    /// PreviousState resource: None before the first applied
+    /// transition, then the state exited by the most recent one.
+    /// Queueing, resetting or rejecting a request never changes it;
+    /// only applying a transition does.
+    pub fn previous_state(&self) -> Option<PreviousState> {
+        self.previous
+    }
+
     /// in_state condition (bevy_state condition.rs).
     pub fn in_state(&self, state: AppState) -> bool {
         self.current == state
@@ -236,9 +280,15 @@ impl StateMachine {
     /// Queue a PendingIfDifferent transition (Bevy
     /// NextState::set_if_different). Validity is checked now,
     /// against the current state, so an illegal request fails at the
-    /// call site with context instead of at an anonymous boundary.
+    /// call site with context instead of at an anonymous boundary;
+    /// a rejected request leaves any queued transition untouched.
     /// Same-state still applies, but runs only OnTransition hooks:
-    /// OnExit/OnEnter do not run for an identity request.
+    /// OnExit/OnEnter do not run for an identity request — unless a
+    /// Pending request for the same target is already queued, which
+    /// this call preserves instead of downgrading (Bevy: "If set has
+    /// already been called in the same frame with the same state,
+    /// the transition schedules will be run anyways"). A different
+    /// target replaces the queued Pending as PendingIfDifferent.
     pub fn request(&mut self, to: AppState) -> Result<(), AppError> {
         self.request_inner(to, NextStateKind::PendingIfDifferent)
     }
@@ -261,6 +311,15 @@ impl StateMachine {
                 to: String::from(to.name()),
             });
         }
+        // Bevy set_if_different preservation: an existing Pending
+        // for this exact target wins; the queued request is not
+        // downgraded to PendingIfDifferent and nothing is replaced.
+        if kind == NextStateKind::PendingIfDifferent
+            && self.pending == Some(to)
+            && self.pending_kind == NextStateKind::Pending
+        {
+            return Ok(());
+        }
         if self.pending.is_some() {
             self.replaced_requests = self.replaced_requests.saturating_add(1);
         }
@@ -269,14 +328,29 @@ impl StateMachine {
         Ok(())
     }
 
+    /// Remove any pending transition (Bevy NextState::reset):
+    /// the next state returns to Unchanged, so the next boundary
+    /// applies nothing and runs no hooks. Idempotent while nothing
+    /// is queued. Current state, PreviousState, state_changed and
+    /// the sequence/replacement counters are untouched — reset
+    /// cancels a request, it is not a transition.
+    pub fn reset_next_state(&mut self) {
+        self.pending = None;
+        self.pending_kind = NextStateKind::PendingIfDifferent;
+    }
+
     /// Apply the queued transition, if any. Returns the transition
     /// record so the host can run the hook set the record's kind
     /// selects (StateTransition::runs_exit_enter) in Bevy's order:
     /// OnExit, OnTransition, OnEnter. Same-state applies under both
     /// kinds — Pending runs all three hooks, PendingIfDifferent
     /// runs OnTransition only — so identity never returns None.
-    /// changed_this_update is set only on an actual change of state
-    /// and is NOT cleared here (P2 scan: P1 cleared it here, and the
+    /// PreviousState is set to the exited state on every applied
+    /// transition, identity included (Bevy records `exited`
+    /// unconditionally), so after Ready -> Ready it reads Ready,
+    /// not whatever preceded Ready. changed_this_update is set only
+    /// on an actual change of state and is NOT cleared here (P2
+    /// scan: P1 cleared it here, and the
     /// host's end-of-update apply then erased the flag before any
     /// system could observe it); the host clears it once per update
     /// via clear_changed.
@@ -288,6 +362,7 @@ impl StateMachine {
                 let kind = self.pending_kind;
                 self.pending_kind = NextStateKind::PendingIfDifferent;
                 let from = self.current;
+                self.previous = Some(PreviousState { state: from });
                 self.current = to;
                 self.sequence = self.sequence.saturating_add(1);
                 if from != to {
@@ -313,6 +388,10 @@ impl StateMachine {
     /// when a system or lifecycle step fails: the failure is recorded
     /// by the caller, the machine just refuses to stay mid-pipeline.
     /// Returns false if already Shutdown (terminal, cannot even error).
+    /// Host adaptation (no Bevy analogue): a forced move that actually
+    /// changes state records PreviousState like an applied transition;
+    /// forcing while already in Error applies no transition, so
+    /// PreviousState keeps naming the state Error was entered from.
     pub fn force_error(&mut self) -> bool {
         if self.current == AppState::Shutdown {
             return false;
@@ -320,6 +399,9 @@ impl StateMachine {
         self.pending = None;
         self.pending_kind = NextStateKind::PendingIfDifferent;
         if self.current != AppState::Error {
+            self.previous = Some(PreviousState {
+                state: self.current,
+            });
             self.current = AppState::Error;
             self.sequence = self.sequence.saturating_add(1);
             self.changed_this_update = true;

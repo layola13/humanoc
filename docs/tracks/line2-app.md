@@ -12,7 +12,8 @@
 - blocked = 条目依赖未定接口/未验语法，登记原因，未假装实现。
 - 舍 = 显式登记的舍弃项，不进分母（COPYPLAN 线 2 舍单 + 铁律）。
 - 真差异 / 重分类 / 回退：P2 已扫 9 / 5 / 0；其后直接写小节
-  再修真差异 1（同态转换钩子集，文末小节），累计 10 / 5；
+  再修真差异 4（同态转换钩子集 1 + 候选 1 余项三项 3，文末
+  两小节），累计 13 / 5；
   本节未编译未跑，回退未验（不沿用 P2 的 0 冒充本节结论）。
 
 | 口径 | 数 |
@@ -22,9 +23,9 @@
 | 已转写 | 42 |
 | blocked | 4 |
 | 舍（登记，不进分母） | 18 |
-| 真差异修掉 / 重分类 / 回退 | 10 / 5 / 未验（P2 修 9 + 同态小节修 1；未编译未跑，协调者统一编测时验回退） |
-| 产出 | 9 文件 / 4,351 行 Rattle，单文件最大 949 行（≤1000 ✓，app.rt） |
-| 负向探针/自测 | selftest.rt 25 组探针（已写未跑，协调者统一编测） |
+| 真差异修掉 / 重分类 / 回退 | 13 / 5 / 未验（P2 修 9 + 同态小节修 1 + 候选1余项修 3；未编译未跑，协调者统一编测时验回退） |
+| 产出 | 9 文件 / 4,629 行 Rattle，单文件最大 949 行（≤1000 ✓，app.rt） |
+| 负向探针/自测 | selftest.rt 27 组探针（已写未跑，协调者统一编测） |
 
 许可：Bevy MIT/Apache-2.0，语义重实现，文件头保留归属声明；
 未复制源文本。无反射：注册全走清单宏/显式字符串 id。
@@ -133,15 +134,15 @@ blocked（4）：
 
 ## 产出文件
 
-- crates/hb_app/src/lib.rt（48）— crate 表面与归属声明
+- crates/hb_app/src/lib.rt（50）— crate 表面与归属声明
 - crates/hb_app/src/error.rt（382）— AppError/Registry/冲突检查
 - crates/hb_app/src/clock.rt（654）— Clock/Virtual/Fixed/FixedStepBatch/Timer/Stopwatch/Gate（唯一权威时钟）
-- crates/hb_app/src/state.rt（351）— AppState/转换表/StateMachine/NextStateKind
+- crates/hb_app/src/state.rt（433）— AppState/转换表/StateMachine/NextStateKind/PreviousState
 - crates/hb_app/src/schedule.rt（629）— 十一层/十四集/systems!/顺序/歧义
 - crates/hb_app/src/plugin.rt（498）— 描述符/生命周期/五组/GroupBuilder
 - crates/hb_app/src/app.rt（949）— HumanApp/四 Runner/串行执行器/Doctor
 - crates/hb_app/src/runner.rt（122）— AppPhase/RunnerKind/AppExit/Batch/Diagnostics（P2 拆出）
-- crates/hb_app/src/selftest.rt（718）— 25 组探针（含负向、batch 平铺/丢弃不重编号、同态钩子集）
+- crates/hb_app/src/selftest.rt（912）— 27 组探针（含负向、batch 平铺/丢弃不重编号、同态钩子集、候选1余项）
 - docs/tracks/line2-app.md — 本台账
 
 下一步（非本批）：P3 低并发编译（--unproved）+ 跑 selftest；线1 接口落地后解 blocked 1。
@@ -219,9 +220,9 @@ blocked 4 / 舍 18；第一轮真差异修 9 / 重分类 5 / 回退 0）。
    OnTransition、非 allow_same 全不跑。另 `set_if_different`
    在已有同目标 Pending 时保留 allow_same；PreviousState
    与 NextState::reset 现实现缺失。
-   （同态钩子集已于文末小节修掉并计数；本条余项——
-   set_if_different 保留已有 Pending、PreviousState、
-   NextState::reset——仍为未修候选，不随本节清账。）
+   （同态钩子集与本条余项——set_if_different 保留已有
+   Pending、PreviousState、NextState::reset——均已于文末
+   两小节修掉并计数，候选 1 清账。）
 2. `add_plugins` 在 cleanup 期应拒绝（bevy plugins_state
    Finished/Cleaned 时 panic；finish 期可加、且 finish 期
    新增插件会跑 cleanup——第一轮台账「不补跑 cleanup」
@@ -304,3 +305,50 @@ bevy state/mod.rs 测试 same_state_transition_*）。本节只改
 未做（仍候选，不清账）：候选 1 余项 set_if_different 在
 已有同目标 Pending 时保留 Pending、PreviousState、
 NextState::reset；候选 2–10 与 blocked 4 均未动。
+
+## 直接写小节：候选 1 余项（2026-12-29）
+
+处理 P2 第二轮候选 1 余项三项（源依据 bevy_state
+state/resources.rs NextState::set_if_different/reset、
+PreviousState，及 state/transitions.rs
+internal_apply_state_transition 记录 exited）。本节只改
+`crates/hb_app/` 与本台账；未编译、未跑自测（协调者统一
+串行编测），不冒充绿，回退未验。
+
+改动：
+- set_if_different 保留 Pending：state.rt `request`
+  （PendingIfDifferent）遇已有同目标 Pending 时原样保留
+  ——不降级、不计 replaced_requests（旧实现无条件覆盖
+  为 PendingIfDifferent，同态钩子集会被静默缩小）；不同
+  目标仍替换并计数，非法请求仍先校验报错且不触碰已
+  排队请求。新增 `pending_kind()` 访问器（Unchanged 时
+  None）供调用方/探针看变体。
+- PreviousState：新增 `PreviousState` 类型（`get()`）与
+  `StateMachine::previous_state() -> Option<PreviousState>`，
+  lib.rt 导出。首转前缺席（初始 OnEnter 交付不创建）；
+  每次 apply_pending 无条件记 exited，同态两变体皆然
+  （Ready->Ready 后读 Ready，覆盖更早的 Loading）；
+  排队/拒绝/reset 不动它。宿主适配登记：force_error
+  真变态时记 previous、已在 Error 时不覆盖（无 bevy
+  对应物，代码注释已标）。
+- NextState::reset：`StateMachine::reset_next_state()`
+  清 pending+kind 回 Unchanged，幂等；current、
+  PreviousState、state_changed、sequence/replaced 计数
+  皆不动，reset 后新请求照常排队应用。
+- selftest.rt 新增组 26（状态级）+ 组 27（宿主级）负向
+  探针：保留不降级/不计替换、非法请求不冲掉 Pending、
+  排队与 reset 不移 PreviousState、同态覆盖 previous、
+  re-force 不以 Error 覆盖 previous、不同目标确替换、
+  宿主边界保留的 Pending 同态确跑 exit+enter（降级则
+  两者不增）、reset 后三钩子皆不跑且 transitions_applied
+  不增。
+
+计数（本线独立）：真差异修掉 +3（三项各一：保留语义
+错位、PreviousState 缺失、reset 缺失；累计 13 = P2 9 +
+同态小节 1 + 本节 3）/ 重分类 +0（累计 5）/ 回退未验。
+分母不变：取 46 / 已转写 42 / blocked 4 / 舍 18（三项
+皆在已计数的 NextState/State 资源条目内补齐语义，非
+新增条目）。产出 9 文件 / 4,629 行，最大 app.rt 949
+行（≤1000 ✓）；自测 25→27 组。候选 1 至此清账。
+
+未做（仍候选，不清账）：候选 2–10 与 blocked 4 均未动。
