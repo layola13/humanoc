@@ -19,6 +19,51 @@ pub const PORTRAIT_STRAND_BUDGET: usize = 149_000;
 pub const MOVING_STRAND_BUDGET: usize = 249_000;
 pub const MAX_LOCKS: usize = 128;
 pub const MAX_PATH_POINTS: usize = 64;
+/// Strand-budget addressing (strand-budget.js): 256 visibility groups,
+/// 1750 px/m reference scale, bit 30 = view-independent 3D bend.
+pub const STRAND_GROUPS: usize = 256;
+pub const PIXELS_PER_METRE: f64 = 1750.0;
+pub const SPATIAL_BEND: u32 = 1 << 30;
+
+/// Scalp solves store the surface first and the residual fill last
+/// (curves.js surfaceCount).
+pub fn surface_count(count: usize) -> usize {
+    count * 65 / 100
+}
+
+/// First fibre of a visibility group (strand-budget.js firstFiber).
+pub fn first_fiber(group: usize) -> usize {
+    (group * 97) % STRAND_GROUPS
+}
+
+/// Projected strand scale (strand-budget.js strandScale), clamped
+/// 0.28..2.4. Non-finite density is a loud error, not a NaN scale.
+pub fn strand_scale(density_px_per_metre: Real) -> Result<Real, GroomError> {
+    if !density_px_per_metre.is_finite() || density_px_per_metre.0 < 0.0 {
+        return Err(GroomError::ScalarOutOfRange);
+    }
+    Ok((density_px_per_metre / rl(PIXELS_PER_METRE)).clamp(rl(0.28), rl(2.4)))
+}
+
+/// Span quota at a projected scale (strand-budget.js spanBudget):
+/// round(base * scale^0.58), never above the moving budget.
+pub fn span_budget(scale: Real, moving: bool) -> Result<usize, GroomError> {
+    if !scale.is_finite() || scale.0 < 0.0 {
+        return Err(GroomError::ScalarOutOfRange);
+    }
+    let base = if moving { MOVING_STRAND_BUDGET } else { PORTRAIT_STRAND_BUDGET };
+    let quota = (base as f64 * scale.0.powf(0.58)).round();
+    if quota > MOVING_STRAND_BUDGET as f64 {
+        Ok(MOVING_STRAND_BUDGET)
+    } else {
+        Ok(quota as usize)
+    }
+}
+
+/// Two scales share a plan when within 18% (strand-budget.js sameScale).
+pub fn same_scale(a: Real, b: Real) -> bool {
+    a.is_finite() && b.is_finite() && a.max(b).0 <= 1.18 * a.min(b).0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -58,6 +103,17 @@ pub enum Region {
     Fringe,
     Sides,
     Back,
+}
+
+impl Region {
+    /// Source zone key (curves.js regions list: 0 All, then these).
+    pub fn zone_key(self) -> usize {
+        match self {
+            Region::Fringe => 1,
+            Region::Sides => 2,
+            Region::Back => 3,
+        }
+    }
 }
 
 pub fn region_of(root: V3) -> Region {
@@ -129,6 +185,30 @@ pub struct Guide {
     pub tint: Real,
     /// Pin strength against dynamics, 0..1.
     pub pin: Real,
+    /// Per-lock variation, 0..1 (schema.js path / author.js).
+    pub variation: Real,
+    /// Preserve existing bends in shoulder contact, no added curl.
+    pub curled: bool,
+}
+
+impl Guide {
+    /// Authored-lock defaults (author.js parse): width 18, depth 7,
+    /// weight = width, stagger 8, the rest neutral.
+    pub fn authored(name: String, points_mm: Vec<V3>) -> Guide {
+        Guide {
+            name,
+            points_mm,
+            width_mm: rl(18.0),
+            depth_mm: rl(7.0),
+            weight: rl(18.0),
+            root_length_mm: rl(0.0),
+            stagger_mm: rl(8.0),
+            tint: rl(0.0),
+            pin: rl(0.0),
+            variation: rl(0.0),
+            curled: false,
+        }
+    }
 }
 
 /// A lock: a guide after fitting/curl, carrying generated strands.
@@ -161,6 +241,24 @@ pub struct Strand {
     pub points_mm: Vec<V3>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Hybrid,
+    Strands,
+}
+
+/// Per-region overrides (curves.js zones, keys 1 Fringe / 2 Sides /
+/// 3 Back): only these five fields may differ per zone, each within
+/// the validateGroom `limits` ranges.
+#[derive(Clone, Copy, Debug)]
+pub struct ZoneOverride {
+    pub length: Option<Real>,
+    pub curl: Option<Real>,
+    pub part: Option<Real>,
+    pub volume: Option<Real>,
+    pub hold: Option<Real>,
+}
+
 /// Groom-level settings (curves.js settings() defaults, waves cut).
 #[derive(Clone, Copy, Debug)]
 pub struct GroomSettings {
@@ -181,6 +279,25 @@ pub struct GroomSettings {
     pub friction: Real,
     pub wind: Real,
     pub hold: Real,
+    pub render_mode: RenderMode,
+    /// Root colour length mm, 0..120 (validateGroom; the design
+    /// schema input caps it at 100). Default 0 (root-pigment.js).
+    pub root_length_mm: Real,
+    /// Root colour blend mm, 1..80, default 14.
+    pub root_feather_mm: Real,
+    /// Hairline softness mm, 0..24, default 0 (strand-detail.js).
+    pub root_fade_mm: Real,
+    /// Self-shadow depth %, 0..100, default 65 (strand-detail.js;
+    /// design finishDesign writes 62).
+    pub strand_depth: Real,
+    /// Colour contrast %, 0..100, default 0 (design writes 25).
+    pub strand_chroma: Real,
+    /// Tip fullness %, 0..100, default 0 (design writes 43).
+    pub tip_fullness: Real,
+    pub strand_detail: bool,
+    pub adaptive_strands: bool,
+    /// Zone overrides indexed [Fringe, Sides, Back].
+    pub zones: [Option<ZoneOverride>; 3],
 }
 
 impl GroomSettings {
@@ -203,8 +320,91 @@ impl GroomSettings {
             friction: rl(100.0),
             wind: rl(0.0),
             hold: rl(20.0),
+            render_mode: RenderMode::Hybrid,
+            root_length_mm: rl(0.0),
+            root_feather_mm: rl(14.0),
+            root_fade_mm: rl(0.0),
+            strand_depth: rl(65.0),
+            strand_chroma: rl(0.0),
+            tip_fullness: rl(0.0),
+            strand_detail: false,
+            adaptive_strands: false,
+            zones: [None, None, None],
         }
     }
+
+    /// Per-cut defaults (curves.js settings(cut)): cascade is sparser
+    /// and wider, braid/tail hold harder, short cuts are dense
+    /// strand-only. Unknown cuts are None, never a silent waves.
+    pub fn for_cut(cut: &str) -> Option<GroomSettings> {
+        let mut s = GroomSettings::waves_default();
+        match cut {
+            "silk" | "bob" | "waves" | "coils" | "lob" | "custom" => {}
+            "cascade" => {
+                s.density = 8_000;
+                s.width = rl(132.0);
+                s.frizz = rl(7.0);
+                s.gloss = rl(36.0);
+                s.hold = rl(41.0);
+            }
+            "braid" => s.hold = rl(60.0),
+            "tail" => s.hold = rl(55.0),
+            "sidePart" | "crew" | "buzz" | "slickBack" => {
+                s.density = 20_000;
+                s.width = rl(if cut == "buzz" {
+                    176.0
+                } else if cut == "crew" {
+                    156.0
+                } else {
+                    132.0
+                });
+                s.render_mode = RenderMode::Strands;
+                s.hold = rl(86.0);
+                s.gloss = rl(if cut == "slickBack" {
+                    58.0
+                } else if cut == "crew" {
+                    15.0
+                } else {
+                    28.0
+                });
+                s.frizz = rl(2.0);
+                s.clump = rl(8.0);
+                s.roots = rl(16.0);
+                s.tips = rl(5.0);
+            }
+            _ => return None,
+        }
+        Some(s)
+    }
+
+    /// Settings with one region's zone overrides applied, as style()
+    /// merges `{...s, ...s.zones[zone]}` per guide.
+    pub fn for_region(&self, region: Region) -> GroomSettings {
+        let mut s = *self;
+        if let Some(Some(z)) = self.zones.get(region.zone_key() - 1) {
+            if let Some(v) = z.length {
+                s.length = v;
+            }
+            if let Some(v) = z.curl {
+                s.curl = v;
+            }
+            if let Some(v) = z.part {
+                s.part_mm = v;
+            }
+            if let Some(v) = z.volume {
+                s.volume = v;
+            }
+            if let Some(v) = z.hold {
+                s.hold = v;
+            }
+        }
+        s
+    }
+}
+
+/// Retired recipes kept only inside old projects (curves.js).
+pub fn retired_cut(cut: &str) -> bool {
+    cut == "Hair_M_BobStraight" || cut == "Hair_S_Casual"
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -235,9 +435,27 @@ pub enum GroomError {
     StrandBudgetExceeded,
     SettingsOutOfRange,
     DuplicateName,
+    NoLocks,
 }
 
-/// Lock/group name rule (curves.js validLockGroupName): 1..64 chars,
+/// Design-schema title rule (schema.js title): 1..64 chars, no
+/// control characters. Unlike lock-group names, leading/trailing
+/// whitespace is allowed here; the two rules must not be conflated.
+pub fn valid_title(name: &str) -> bool {
+    if name.is_empty() || name.chars().count() > 64 {
+        return false;
+    }
+    for ch in name.chars() {
+        let c = ch as u32;
+        if c < 0x20 || c == 0x7f {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lock/group name rule (curves.js validLockGroupName, also the
+/// author.js lock recipe rule): 1..64 chars,
 /// trim() === name (no leading/trailing whitespace of any kind), no
 /// control characters. Length counts chars here; the source counts
 /// UTF-16 units, so astral names are marginally stricter there.
@@ -280,7 +498,7 @@ pub fn validate_curl(curl: &Curl) -> Result<(), GroomError> {
 }
 
 pub fn validate_guide(guide: &Guide) -> Result<(), GroomError> {
-    if !valid_name(&guide.name) {
+    if !valid_title(&guide.name) {
         return Err(GroomError::BadName);
     }
     if guide.points_mm.len() < 2 || guide.points_mm.len() > MAX_PATH_POINTS {
@@ -308,6 +526,7 @@ pub fn validate_guide(guide: &Guide) -> Result<(), GroomError> {
         || !in_range(guide.stagger_mm, 0.0, 40.0)
         || !in_range(guide.tint, 0.0, 1.0)
         || !in_range(guide.pin, 0.0, 1.0)
+        || !in_range(guide.variation, 0.0, 1.0)
     {
         return Err(GroomError::ScalarOutOfRange);
     }
@@ -335,7 +554,23 @@ pub fn validate_settings(s: &GroomSettings) -> Result<(), GroomError> {
         && in_range(s.damping, 1.0, 100.0)
         && in_range(s.friction, 0.0, 150.0)
         && in_range(s.wind, -100.0, 100.0)
-        && in_range(s.hold, 0.0, 98.0);
+        && in_range(s.hold, 0.0, 98.0)
+        && in_range(s.root_length_mm, 0.0, 120.0)
+        && in_range(s.root_feather_mm, 1.0, 80.0)
+        && in_range(s.root_fade_mm, 0.0, 24.0)
+        && in_range(s.strand_depth, 0.0, 100.0)
+        && in_range(s.strand_chroma, 0.0, 100.0)
+        && in_range(s.tip_fullness, 0.0, 100.0)
+        && s.zones.iter().all(|z| match z {
+            None => true,
+            Some(z) => {
+                z.length.map(|v| in_range(v, 35.0, 160.0)).unwrap_or(true)
+                    && z.curl.map(|v| in_range(v, 0.0, 100.0)).unwrap_or(true)
+                    && z.part.map(|v| in_range(v, -100.0, 100.0)).unwrap_or(true)
+                    && z.volume.map(|v| in_range(v, -30.0, 100.0)).unwrap_or(true)
+                    && z.hold.map(|v| in_range(v, 0.0, 98.0)).unwrap_or(true)
+            }
+        });
     if ok {
         Ok(())
     } else {
@@ -473,6 +708,9 @@ pub fn generate_strands_budget(
     budget: usize,
 ) -> Result<Vec<Strand>, GroomError> {
     validate_groom(groom)?;
+    if groom.locks.is_empty() || per_lock == 0 {
+        return Err(GroomError::NoLocks);
+    }
     let total = groom.locks.len().saturating_mul(per_lock);
     if total > budget {
         return Err(GroomError::StrandBudgetExceeded);

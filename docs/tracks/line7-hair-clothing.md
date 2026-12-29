@@ -161,3 +161,66 @@ Real + V3，仿 slabob real.rt/math.rt 组织）；hb_math 是 f32 组件层，
   （真实网格容忍与大声失败的取舍待主线裁决）。
 - P1 后置 23 版型布料模块复核：源文件均存在，登记无误，仍后置。
 - 未编译（任务禁令）：新增探针均为代码内断言，P3 验证。
+
+## P2 第二轮（2026-12-29，中途改打法停扫）
+
+用户改打法（AGENTS.md 169a69a：不用扫描、直接写直接编译直接
+测试）；本轮停开新扫描项，在途修复收尾保完整即停。编译/测试由
+协调者统一串行做，本线未编译、未 git。scalar 全程 hb_math
+canonical，无自带副本；单文件均 ≤1000 行（groom.rt 757 最长）。
+
+### 已落码真修（仅 groom.rt + hair lib 探针）
+1. strand-budget 标量补全：surfaceCount（65%）、firstFiber、
+   strandScale（0.28..2.4 钳制）、spanBudget（scale^0.58、上限
+   moving 249k）、sameScale（18%）、groups/pixelsPerMetre/
+   spatialBend 常数；非有限/负输入大声失败。
+2. settings 未覆盖标量补全：renderMode、rootLength 0..120mm
+   （默认 0）、rootFeather 1..80（14）、rootFade 0..24（0）、
+   strandDepth（65）、strandChroma（0）、tipFullness（0）、
+   strandDetail/adaptiveStrands、zones 三区五字段覆盖
+   （length/curl/part/volume/hold，validateGroom limits 范围）
+   + for_region 合并；for_cut 全 cut 默认（cascade/braid/tail/
+   四短发，未知 cut 返回 None 不静默 waves）；retired_cut。
+3. 名字规则拆分：schema title（无 trim）与 lock-group/author
+   规则（trim+大小写不敏感唯一）原被混用，validate_guide 改
+   title；Guide 补 variation/curled 与 authored 默认
+   （width18/depth7/weight=width/stagger8）；Region::zone_key。
+4. generate_strands 空 locks / per_lock=0 原静默返回空，改
+   NoLocks 大声失败。负向探针同步补（预算、cut、title、zone
+   越界、零生成）。
+
+### 已扫未落（停扫指令下登记，下轮直接写+编+测，不计已修）
+- mhclo：enrichPick 重心 clamp+归一（apply 现用原始权重）；
+  apply_garment 空 anchors/坏 ease、delete_mask 重复未查；
+  ease_room 无校验版；bandCoordinate/bandEdge、stack 层间
+  clearance、grip plan/weight、influence/pullWeight 标量未落。
+- 服装模板：coverage/contact/side/slide/geometry/color 字段、
+  conflicts/isTop 逻辑、damageHold、night slot 变体未落。
+- 头发动态：源 gravity −5、dt=1/120、drag=1−damping·0.006、
+  stiffness 为 rest 形变力、XPBD span 1/2/4 compliance、hold
+  斜坡、wind 式、4 pass；Chain::step gravity 未查范围、
+  damping 下限与参数表不一致、零 rest 长未拒。
+- children 生成：clump 因子与根部 .48 斜坡、frizz sin/cos
+  x/z 相位式+flyaway 2.6%×3、半径 rng^.55、shade 分布未对齐
+  （椭圆截面仍自创，见第一轮重分类）；density 为总量非
+  per_lock。
+- 材质标量：hairRootLength 应 0/0..120mm（现 32% 混 roots）、
+  strandDepth 默认 65（现 50）、tipFullness 默认 0（现 50），
+  缺 rootFeather/rootFade/strandChroma；fabric 14 预设表、
+  knitCoverage 式、sheenColor 未落。
+- 皮肤标量：identity pattern/accent 参数表与 choices 名、
+  posed 8 动作设置、skinMotion 四标量、views/validTone/
+  libraryId 未落（103 条本体复核无误）。
+- author 锁配方校验（点 ±2000、根长 50..150、点距 ≥1mm、
+  mirror）与 schema 路径校验是两套，未拆。
+
+### 重分类 / blocked / 回退风险
+- 重分类：源 fitted 是身体表面切壳（支撑点重心+法向 offset），
+  非最近三角绑定；mhclo 形态为经典 MakeHuman 式，不冒充源
+  fitted。design rootLength 上限 100 与 groom 校验 120 并存，
+  源内不一致，取 groom 口径并注明。
+- Blocked：第一轮后置项不变（designSchema 余部、23 版型布料、
+  contact/场运算）；spanBudget 已落，不再 blocked。
+- 回退风险：GroomSettings/Guide 加字段，仓内字面量已同步
+  （仅 hair lib 一处）；未编译，语法/类型风险待协调者串行
+  编译暴露。已一致项（103 皮肤、16 模板、ease 式）未动。
