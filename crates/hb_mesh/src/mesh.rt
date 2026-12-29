@@ -1,0 +1,755 @@
+// Mesh: a PrimitiveTopology plus typed vertex attributes plus
+// optional indices. Transcribed from bevy_mesh mesh.rs/index.rs
+// (MIT/Apache-2.0, attribution in docs/tracks/line11-mesh-pbr.md):
+// the eight ATTRIBUTE_* constants with bevy names/ids/formats,
+// insert/remove/contains/attribute access, Indices U16/U32,
+// count_vertices, invert_winding, smooth-normal computation and
+// AABB from positions.
+//
+// Deliberate divergences, all in the loud direction (bevy panics or
+// silently uploads; AGENTS.md wants named errors):
+// - insert_attribute validates format match, length agreement with
+//   the attributes already present, and float finiteness up front,
+//   instead of bevy's debug-only checks.
+// - A built-in id inserted with a different name/format than the
+//   canonical table is refused; a custom id below 8 is refused.
+// - Degenerate (zero-area) triangles make compute_smooth_normals
+//   fail loudly instead of producing NaN/zero normals.
+// Dropped as GPU/backend surface: attribute compression and
+// quantization, packed vertex buffers, morph target storage (names
+// only, see morph_target_names), raytracing flags, asset_usage,
+// mikktspace tangents (bob computes its own shading frame).
+
+use crate::error::{str_of, MeshError, MeshResult};
+use crate::topology::PrimitiveTopology;
+use crate::vertex::{MeshVertexAttribute, VertexAttributeValues, VertexFormat};
+
+/// Index stream, bevy shape: 16-bit when it fits, 32-bit otherwise.
+/// The choice is recorded, never silently widened/narrowed here;
+/// `fits_u16` is the check a caller runs before narrowing.
+#[derive(Drop, Clone, Debug)]
+pub enum Indices {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl Indices {
+    pub fn len(&self) -> usize {
+        match self {
+            Indices::U16(v) => v.len(),
+            Indices::U32(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, i: usize) -> Option<u32> {
+        match self {
+            Indices::U16(v) => {
+                if i < v.len() {
+                    Some(v[i] as u32)
+                } else {
+                    None
+                }
+            }
+            Indices::U32(v) => {
+                if i < v.len() {
+                    Some(v[i])
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn max(&self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        let mut i = 0;
+        while i < self.len() {
+            let v = self.get(i).unwrap_or(0);
+            match best {
+                None => best = Some(v),
+                Some(b) => {
+                    if v > b {
+                        best = Some(v);
+                    }
+                }
+            }
+            i += 1;
+        }
+        best
+    }
+
+    pub fn fits_u16(&self) -> bool {
+        match self.max() {
+            None => true,
+            Some(m) => m <= 65535,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Mesh {
+    pub primitive_topology: PrimitiveTopology,
+    /// Attributes sorted by id ascending (bevy's BTreeMap order:
+    /// stable iteration, deterministic output). Invariant held by
+    /// insert_attribute; direct field writes are re-checked by
+    /// validate().
+    pub attributes: Vec<(MeshVertexAttribute, VertexAttributeValues)>,
+    pub indices: Option<Indices>,
+    /// Morph target names in declaration order. Bevy stores full
+    /// per-vertex delta attributes; humanoc morph deltas live in
+    /// hb_domain (sparse deltas over the fixed topology), so the
+    /// mesh only records which targets it claims to carry.
+    pub morph_target_names: Vec<String>,
+}
+
+impl Mesh {
+    pub const ATTRIBUTE_POSITION: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_Position", 0, VertexFormat::Float32x3);
+    pub const ATTRIBUTE_NORMAL: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_Normal", 1, VertexFormat::Float32x3);
+    pub const ATTRIBUTE_UV_0: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_Uv", 2, VertexFormat::Float32x2);
+    pub const ATTRIBUTE_UV_1: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_Uv_1", 3, VertexFormat::Float32x2);
+    pub const ATTRIBUTE_TANGENT: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_Tangent", 4, VertexFormat::Float32x4);
+    pub const ATTRIBUTE_COLOR: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_Color", 5, VertexFormat::Float32x4);
+    pub const ATTRIBUTE_JOINT_WEIGHT: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_JointWeight", 6, VertexFormat::Float32x4);
+    pub const ATTRIBUTE_JOINT_INDEX: MeshVertexAttribute =
+        MeshVertexAttribute::new("Vertex_JointIndex", 7, VertexFormat::Uint16x4);
+
+    /// First id a custom attribute may use (bevy constant).
+    pub const FIRST_AVAILABLE_CUSTOM_ATTRIBUTE: u64 = 8;
+
+    pub fn new(primitive_topology: PrimitiveTopology) -> Mesh {
+        Mesh {
+            primitive_topology,
+            attributes: Vec::new(),
+            indices: None,
+            morph_target_names: Vec::new(),
+        }
+    }
+
+    fn builtin(id: u64) -> Option<MeshVertexAttribute> {
+        match id {
+            0 => Some(Mesh::ATTRIBUTE_POSITION),
+            1 => Some(Mesh::ATTRIBUTE_NORMAL),
+            2 => Some(Mesh::ATTRIBUTE_UV_0),
+            3 => Some(Mesh::ATTRIBUTE_UV_1),
+            4 => Some(Mesh::ATTRIBUTE_TANGENT),
+            5 => Some(Mesh::ATTRIBUTE_COLOR),
+            6 => Some(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+            7 => Some(Mesh::ATTRIBUTE_JOINT_INDEX),
+            _ => None,
+        }
+    }
+
+    pub fn contains_attribute(&self, id: u64) -> bool {
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.id == id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn attribute(&self, id: u64) -> Option<&VertexAttributeValues> {
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.id == id {
+                return Some(&self.attributes[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Vertex count from the first attribute (all agree, enforced
+    /// on insert and re-checked by validate). 0 when empty.
+    pub fn count_vertices(&self) -> usize {
+        if self.attributes.is_empty() {
+            0
+        } else {
+            self.attributes[0].1.len()
+        }
+    }
+
+    /// Insert or replace one attribute, keeping id order. Refuses:
+    /// format mismatch with the descriptor, a built-in id carrying
+    /// a non-canonical name/format, a custom id below 8, a length
+    /// disagreeing with existing attributes, non-finite floats.
+    pub fn insert_attribute(
+        &mut self,
+        attribute: MeshVertexAttribute,
+        values: VertexAttributeValues,
+    ) -> MeshResult<()> {
+        if values.format() != attribute.format {
+            return Err(MeshError::named(
+                "vertex attribute values do not match descriptor format",
+                attribute.name,
+            ));
+        }
+        match Mesh::builtin(attribute.id) {
+            Some(canonical) => {
+                if canonical.name != attribute.name
+                    || canonical.format != attribute.format
+                {
+                    return Err(MeshError::named(
+                        "built-in attribute id with non-canonical name/format",
+                        attribute.name,
+                    ));
+                }
+            }
+            None => attribute.validate_custom()?,
+        }
+        values.validate_finite(attribute.name)?;
+        let existing = self.count_vertices();
+        if existing != 0 && values.len() != existing {
+            return Err(MeshError::named(
+                "vertex attribute length disagrees with mesh vertex count",
+                attribute.name,
+            ));
+        }
+        if values.is_empty() {
+            return Err(MeshError::named(
+                "vertex attribute is empty",
+                attribute.name,
+            ));
+        }
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.id == attribute.id {
+                self.attributes[i] = (attribute, values);
+                return Ok(());
+            }
+            if self.attributes[i].0.id > attribute.id {
+                // Insert at i by rebuilding (Vec::insert is not in
+                // the witnessed Rattle std surface).
+                let mut next: Vec<(
+                    MeshVertexAttribute,
+                    VertexAttributeValues,
+                )> = Vec::new();
+                let mut k = 0;
+                while k < self.attributes.len() {
+                    if k == i {
+                        next.push((attribute, values.clone()));
+                    }
+                    next.push((self.attributes[k].0, self.attributes[k].1.clone()));
+                    k += 1;
+                }
+                self.attributes = next;
+                return Ok(());
+            }
+            i += 1;
+        }
+        self.attributes.push((attribute, values));
+        Ok(())
+    }
+
+    pub fn remove_attribute(
+        &mut self,
+        id: u64,
+    ) -> Option<VertexAttributeValues> {
+        let mut removed: Option<VertexAttributeValues> = None;
+        let mut next: Vec<(MeshVertexAttribute, VertexAttributeValues)> =
+            Vec::new();
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.id == id {
+                removed = Some(self.attributes[i].1.clone());
+            } else {
+                next.push((self.attributes[i].0, self.attributes[i].1.clone()));
+            }
+            i += 1;
+        }
+        if removed.is_some() {
+            self.attributes = next;
+        }
+        removed
+    }
+
+    /// Insert indices. When positions are already present the index
+    /// range and the topology grouping are checked now; validate()
+    /// re-checks both regardless of insertion order.
+    pub fn insert_indices(&mut self, indices: Indices) -> MeshResult<()> {
+        if indices.is_empty() {
+            return Err(MeshError::new("index stream is empty"));
+        }
+        self.primitive_topology.primitive_count(indices.len())?;
+        let count = self.count_vertices();
+        if count != 0 {
+            match indices.max() {
+                Some(m) => {
+                    if (m as usize) >= count {
+                        return Err(MeshError::new(
+                            "index out of range for mesh vertex count",
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
+        self.indices = Some(indices);
+        Ok(())
+    }
+
+    pub fn remove_indices(&mut self) -> Option<Indices> {
+        let old = match &self.indices {
+            Some(idx) => Some(idx.clone()),
+            None => None,
+        };
+        self.indices = None;
+        old
+    }
+
+    /// Stream length that topology grouping applies to: index
+    /// count when indexed, vertex count otherwise.
+    pub fn stream_len(&self) -> usize {
+        match &self.indices {
+            Some(idx) => idx.len(),
+            None => self.count_vertices(),
+        }
+    }
+
+    pub fn primitive_count(&self) -> MeshResult<usize> {
+        self.primitive_topology.primitive_count(self.stream_len())
+    }
+
+    fn positions(&self) -> MeshResult<&Vec<(f32, f32, f32)>> {
+        match self.attribute(Mesh::ATTRIBUTE_POSITION.id) {
+            Some(VertexAttributeValues::Float32x3(v)) => Ok(v),
+            Some(_) => Err(MeshError::new(
+                "Vertex_Position is not float32x3",
+            )),
+            None => Err(MeshError::new("mesh has no Vertex_Position")),
+        }
+    }
+
+    /// Whole-mesh validation, independent of how the fields were
+    /// filled: position present and non-empty, attribute ids
+    /// strictly ascending, all lengths equal, floats finite, index
+    /// range inside the vertex count, stream groups exactly under
+    /// the topology, morph names unique and non-empty.
+    pub fn validate(&self) -> MeshResult<()> {
+        let positions = self.positions()?;
+        if positions.is_empty() {
+            return Err(MeshError::new("mesh has no vertices"));
+        }
+        let count = positions.len();
+        let mut i = 0;
+        while i < self.attributes.len() {
+            let attr = self.attributes[i].0;
+            let values = &self.attributes[i].1;
+            if values.format() != attr.format {
+                return Err(MeshError::named(
+                    "vertex attribute values do not match descriptor format",
+                    attr.name,
+                ));
+            }
+            if values.len() != count {
+                return Err(MeshError::named(
+                    "vertex attribute length disagrees with position count",
+                    attr.name,
+                ));
+            }
+            values.validate_finite(attr.name)?;
+            if i > 0 && self.attributes[i - 1].0.id >= attr.id {
+                return Err(MeshError::named(
+                    "vertex attributes are not in ascending id order",
+                    attr.name,
+                ));
+            }
+            i += 1;
+        }
+        match &self.indices {
+            Some(idx) => {
+                if idx.is_empty() {
+                    return Err(MeshError::new("index stream is empty"));
+                }
+                match idx.max() {
+                    Some(m) => {
+                        if (m as usize) >= count {
+                            return Err(MeshError::new(
+                                "index out of range for mesh vertex count",
+                            ));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        self.primitive_count()?;
+        let mut a = 0;
+        while a < self.morph_target_names.len() {
+            if self.morph_target_names[a].is_empty() {
+                return Err(MeshError::new("morph target name is empty"));
+            }
+            let mut b = a + 1;
+            while b < self.morph_target_names.len() {
+                if self.morph_target_names[a] == self.morph_target_names[b] {
+                    return Err(MeshError::named(
+                        "duplicate morph target name",
+                        self.morph_target_names[a].as_str(),
+                    ));
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        Ok(())
+    }
+
+    /// Axis-aligned bounds from positions (bevy compute_aabb).
+    pub fn compute_aabb(
+        &self,
+    ) -> MeshResult<((f32, f32, f32), (f32, f32, f32))> {
+        let positions = self.positions()?;
+        if positions.is_empty() {
+            return Err(MeshError::new("mesh has no vertices"));
+        }
+        let mut min = positions[0];
+        let mut max = positions[0];
+        let mut i = 1;
+        while i < positions.len() {
+            let p = positions[i];
+            if p.0 < min.0 {
+                min.0 = p.0;
+            }
+            if p.1 < min.1 {
+                min.1 = p.1;
+            }
+            if p.2 < min.2 {
+                min.2 = p.2;
+            }
+            if p.0 > max.0 {
+                max.0 = p.0;
+            }
+            if p.1 > max.1 {
+                max.1 = p.1;
+            }
+            if p.2 > max.2 {
+                max.2 = p.2;
+            }
+            i += 1;
+        }
+        Ok((min, max))
+    }
+
+    fn vertex_at(&self, stream_index: usize) -> MeshResult<usize> {
+        match &self.indices {
+            Some(idx) => match idx.get(stream_index) {
+                Some(v) => Ok(v as usize),
+                None => Err(MeshError::new("stream index out of range")),
+            },
+            None => Ok(stream_index),
+        }
+    }
+
+    /// Flip triangle winding (bevy invert_winding): swap the last
+    /// two vertices of every triangle. TriangleList only; an
+    /// unindexed mesh gets explicit indices first so vertices are
+    /// never reordered under other attributes.
+    pub fn invert_winding(&mut self) -> MeshResult<()> {
+        if self.primitive_topology != PrimitiveTopology::TriangleList {
+            return Err(MeshError::named(
+                "invert_winding needs triangle_list, got",
+                self.primitive_topology.name(),
+            ));
+        }
+        self.validate()?;
+        if self.indices.is_none() {
+            let mut idx: Vec<u32> = Vec::new();
+            let mut i = 0;
+            while i < self.count_vertices() {
+                idx.push(i as u32);
+                i += 1;
+            }
+            self.indices = Some(Indices::U32(idx));
+        }
+        match &mut self.indices {
+            Some(Indices::U16(v)) => {
+                let mut t = 0;
+                while t + 2 < v.len() {
+                    let tmp = v[t + 1];
+                    v[t + 1] = v[t + 2];
+                    v[t + 2] = tmp;
+                    t += 3;
+                }
+            }
+            Some(Indices::U32(v)) => {
+                let mut t = 0;
+                while t + 2 < v.len() {
+                    let tmp = v[t + 1];
+                    v[t + 1] = v[t + 2];
+                    v[t + 2] = tmp;
+                    t += 3;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Area-weighted smooth normals (bevy compute_smooth_normals /
+    /// compute_area_weighted_normals semantics): accumulate each
+    /// face's unnormalized cross product onto its vertices, then
+    /// normalize. TriangleList only. A degenerate face or a vertex
+    /// no face touches is a loud error, not a zero/NaN normal.
+    pub fn compute_smooth_normals(&mut self) -> MeshResult<()> {
+        if self.primitive_topology != PrimitiveTopology::TriangleList {
+            return Err(MeshError::named(
+                "compute_smooth_normals needs triangle_list, got",
+                self.primitive_topology.name(),
+            ));
+        }
+        self.validate()?;
+        let positions = self.positions()?.clone();
+        let count = positions.len();
+        let mut acc: Vec<(f32, f32, f32)> = Vec::new();
+        let mut i = 0;
+        while i < count {
+            acc.push((0.0, 0.0, 0.0));
+            i += 1;
+        }
+        let stream = self.stream_len();
+        let mut t = 0;
+        while t + 2 < stream {
+            let ia = self.vertex_at(t)?;
+            let ib = self.vertex_at(t + 1)?;
+            let ic = self.vertex_at(t + 2)?;
+            let a = positions[ia];
+            let b = positions[ib];
+            let c = positions[ic];
+            let e1 = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+            let e2 = (c.0 - a.0, c.1 - a.1, c.2 - a.2);
+            let n = (
+                e1.1 * e2.2 - e1.2 * e2.1,
+                e1.2 * e2.0 - e1.0 * e2.2,
+                e1.0 * e2.1 - e1.1 * e2.0,
+            );
+            if n.0 == 0.0 && n.1 == 0.0 && n.2 == 0.0 {
+                return Err(MeshError::new(
+                    "degenerate zero-area triangle in smooth normals",
+                ));
+            }
+            acc[ia].0 += n.0;
+            acc[ia].1 += n.1;
+            acc[ia].2 += n.2;
+            acc[ib].0 += n.0;
+            acc[ib].1 += n.1;
+            acc[ib].2 += n.2;
+            acc[ic].0 += n.0;
+            acc[ic].1 += n.1;
+            acc[ic].2 += n.2;
+            t += 3;
+        }
+        let mut normals: Vec<(f32, f32, f32)> = Vec::new();
+        let mut v = 0;
+        while v < count {
+            let n = acc[v];
+            let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt();
+            if len == 0.0 || !len.is_finite() {
+                return Err(MeshError::new(
+                    "vertex has no usable smooth normal",
+                ));
+            }
+            normals.push((n.0 / len, n.1 / len, n.2 / len));
+            v += 1;
+        }
+        self.insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            VertexAttributeValues::Float32x3(normals),
+        )
+    }
+
+    /// Declare a morph target this mesh carries (name only; deltas
+    /// live in hb_domain). Duplicate or empty names are loud.
+    pub fn declare_morph_target(&mut self, name: &str) -> MeshResult<()> {
+        if name.is_empty() {
+            return Err(MeshError::new("morph target name is empty"));
+        }
+        let mut i = 0;
+        while i < self.morph_target_names.len() {
+            if self.morph_target_names[i].as_str() == name {
+                return Err(MeshError::named(
+                    "duplicate morph target name",
+                    name,
+                ));
+            }
+            i += 1;
+        }
+        self.morph_target_names.push(str_of(name));
+        Ok(())
+    }
+}
+
+pub fn selftest() -> MeshResult<usize> {
+    let mut passed = 0usize;
+    // Unit right triangle in the XY plane, CCW seen from +Z.
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        VertexAttributeValues::Float32x3(vec![
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+        ]),
+    )?;
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        VertexAttributeValues::Float32x2(vec![
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+        ]),
+    )?;
+    mesh.validate()?;
+    if mesh.count_vertices() != 3 || mesh.primitive_count()? != 1 {
+        return Err(MeshError::new("selftest: mesh counts wrong"));
+    }
+    passed += 1;
+    let (min, max) = mesh.compute_aabb()?;
+    if min != (0.0, 0.0, 0.0) || max != (1.0, 1.0, 0.0) {
+        return Err(MeshError::new("selftest: aabb wrong"));
+    }
+    passed += 1;
+    mesh.compute_smooth_normals()?;
+    match mesh.attribute(Mesh::ATTRIBUTE_NORMAL.id) {
+        Some(VertexAttributeValues::Float32x3(n)) => {
+            if n[0] != (0.0, 0.0, 1.0) {
+                return Err(MeshError::new("selftest: smooth normal wrong"));
+            }
+        }
+        _ => return Err(MeshError::new("selftest: normal missing")),
+    }
+    passed += 1;
+    mesh.invert_winding()?;
+    mesh.compute_smooth_normals()?;
+    match mesh.attribute(Mesh::ATTRIBUTE_NORMAL.id) {
+        Some(VertexAttributeValues::Float32x3(n)) => {
+            if n[0] != (0.0, 0.0, -1.0) {
+                return Err(MeshError::new(
+                    "selftest: inverted winding normal wrong",
+                ));
+            }
+        }
+        _ => return Err(MeshError::new("selftest: normal missing")),
+    }
+    passed += 1;
+
+    // Negative probes.
+    let mut bad = Mesh::new(PrimitiveTopology::TriangleList);
+    if bad.validate().is_ok() {
+        return Err(MeshError::new("selftest: position-less mesh accepted"));
+    }
+    bad.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        VertexAttributeValues::Float32x3(vec![
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+        ]),
+    )?;
+    if bad
+        .insert_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            VertexAttributeValues::Float32x2(vec![(0.0, 0.0)]),
+        )
+        .is_ok()
+    {
+        return Err(MeshError::new(
+            "selftest: length-mismatched attribute accepted",
+        ));
+    }
+    if bad
+        .insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            VertexAttributeValues::Float32x2(vec![
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+            ]),
+        )
+        .is_ok()
+    {
+        return Err(MeshError::new(
+            "selftest: format-mismatched attribute accepted",
+        ));
+    }
+    let impostor =
+        MeshVertexAttribute::new("Vertex_Pos", 0, VertexFormat::Float32x3);
+    if bad
+        .insert_attribute(
+            impostor,
+            VertexAttributeValues::Float32x3(vec![
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+            ]),
+        )
+        .is_ok()
+    {
+        return Err(MeshError::new(
+            "selftest: built-in id impostor accepted",
+        ));
+    }
+    if bad.insert_indices(Indices::U16(vec![0, 1, 7])).is_ok() {
+        return Err(MeshError::new("selftest: out-of-range index accepted"));
+    }
+    if bad.insert_indices(Indices::U16(vec![0, 1])).is_ok() {
+        return Err(MeshError::new(
+            "selftest: ungroupable index stream accepted",
+        ));
+    }
+    passed += 6;
+
+    // Degenerate triangle: smooth normals refuse, not NaN.
+    let mut flat = Mesh::new(PrimitiveTopology::TriangleList);
+    flat.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        VertexAttributeValues::Float32x3(vec![
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+        ]),
+    )?;
+    if flat.compute_smooth_normals().is_ok() {
+        return Err(MeshError::new(
+            "selftest: degenerate triangle normals accepted",
+        ));
+    }
+    // Non-triangle topology refuses winding/normal operations.
+    let mut lines = Mesh::new(PrimitiveTopology::LineList);
+    lines.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        VertexAttributeValues::Float32x3(vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]),
+    )?;
+    if lines.invert_winding().is_ok()
+        || lines.compute_smooth_normals().is_ok()
+    {
+        return Err(MeshError::new(
+            "selftest: line mesh triangle op accepted",
+        ));
+    }
+    passed += 2;
+
+    // Morph names: declare once, duplicate loud.
+    mesh.declare_morph_target("smile")?;
+    if mesh.declare_morph_target("smile").is_ok()
+        || mesh.declare_morph_target("").is_ok()
+    {
+        return Err(MeshError::new("selftest: bad morph name accepted"));
+    }
+    mesh.validate()?;
+    passed += 1;
+    Ok(passed)
+}
