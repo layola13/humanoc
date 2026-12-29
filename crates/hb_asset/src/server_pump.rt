@@ -1,21 +1,17 @@
-// AssetServer pump/query half: loaders run, dependency resolution,
-// load-state queries, doctor. Split from server.rt for the 1000-line
-// file cap (AGENTS.md); same impl, same semantics (bevy_asset).
-
-use std::sync::Arc;
+// AssetServer pump half: loaders run, dependency resolution,
+// labeled resolution, failure handling. Split from server.rt, and
+// queries split to server_query.rt, for the 1000-line file cap
+// (AGENTS.md); same impl, same semantics (bevy_asset). Hot-reload
+// requests live in server_reload.rt; pump lands them here.
 
 use crate::error::AssetError;
-use crate::handle::{
-    Asset, AssetId, AssetPath, AssetTypeId, Handle, UntypedAssetId,
-};
+use crate::handle::{AssetPath, AssetTypeId, UntypedAssetId};
 use crate::loader::{
     asset_type_by_id, asset_type_by_name, ErasedLoadedAsset, LoadContext,
     LoaderDescriptor,
 };
-use crate::metadata::AssetMetadata;
 use crate::server::{
-    AssetServer, DependencyLoadState, LoadState,
-    RecursiveDependencyLoadState, ServerInner, UntypedAssetEvent,
+    AssetServer, LoadState, ReloadState, ServerInner, UntypedAssetEvent,
 };
 use crate::util;
 
@@ -40,10 +36,17 @@ impl AssetServer {
                 while i < inner.entries.len() {
                     let needs_loader = match inner.entries.get(i) {
                         Some(e) => {
-                            let ready = match e.state {
-                                LoadState::Loading => e.supplied.is_some(),
-                                _ => false,
-                            };
+                            // Initial load (Loading) or hot reload
+                            // (Loaded + Reloading) with bytes waiting.
+                            let ready = e.supplied.is_some()
+                                && match e.state {
+                                    LoadState::Loading => true,
+                                    LoadState::Loaded => {
+                                        e.reload_state
+                                            == ReloadState::Reloading
+                                    }
+                                    _ => false,
+                                };
                             ready && e.loader_name.is_none()
                         }
                         None => false,
@@ -104,10 +107,15 @@ impl AssetServer {
                 while i < inner.entries.len() {
                     match inner.entries.get(i) {
                         Some(e) => {
-                            let ready = match e.state {
-                                LoadState::Loading => e.supplied.is_some(),
-                                _ => false,
-                            };
+                            let ready = e.supplied.is_some()
+                                && match e.state {
+                                    LoadState::Loading => true,
+                                    LoadState::Loaded => {
+                                        e.reload_state
+                                            == ReloadState::Reloading
+                                    }
+                                    _ => false,
+                                };
                             if ready {
                                 let desc = match &e.loader_name {
                                     Some(name) => {
@@ -245,6 +253,100 @@ impl AssetServer {
                 return Err(AssetError::UnknownId(s));
             }
         }
+        // Hot reload: the replacement lands atomically or not at
+        // all. Validate every already-Loaded labeled sub-asset of
+        // this container against the new output before mutating
+        // anything: a vanished or retyped label fails the reload
+        // with container and sub-asset old payloads retained
+        // (fail_entry records ReloadState::Failed).
+        let is_reload = match inner.entries.get(at) {
+            Some(e) => e.reload_state == ReloadState::Reloading,
+            None => false,
+        };
+        let container_text = match inner.entries.get(at) {
+            Some(e) => match &e.path {
+                Some(p) => p.to_text(),
+                None => String::new(),
+            },
+            None => String::new(),
+        };
+        if is_reload {
+            let mut i = 0;
+            while i < inner.entries.len() {
+                if i != at {
+                    let labeled_path = match inner.entries.get(i) {
+                        Some(e) => {
+                            if e.state.is_loaded() {
+                                match &e.path {
+                                    Some(p) => {
+                                        if p.label().is_some()
+                                            && p.without_label()
+                                                .to_text()
+                                                .as_str()
+                                                == container_text.as_str()
+                                        {
+                                            Some(p.clone())
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    match labeled_path {
+                        Some(p) => {
+                            let label = match p.label() {
+                                Some(l) => util::text(l),
+                                None => String::new(),
+                            };
+                            let entry_type = match inner.entries.get(i) {
+                                Some(e) => e.id.type_id(),
+                                None => AssetTypeId(0),
+                            };
+                            let mut found: Option<AssetTypeId> = None;
+                            for item in erased.labeled.iter() {
+                                if item.label.as_str() == label.as_str() {
+                                    found = Some(item.type_id);
+                                }
+                            }
+                            match found {
+                                None => {
+                                    let mut s = util::text(
+                                        "reloaded container ",
+                                    );
+                                    s.push_str(container_text.as_str());
+                                    s.push_str(
+                                        " no longer provides labeled asset '",
+                                    );
+                                    s.push_str(label.as_str());
+                                    s.push('\'');
+                                    return Err(AssetError::MissingAsset(s));
+                                }
+                                Some(t) => {
+                                    if t != entry_type {
+                                        let mut s = util::text(
+                                            "reloaded labeled asset ",
+                                        );
+                                        s.push_str(p.to_text().as_str());
+                                        s.push_str(" changed type");
+                                        return Err(
+                                            AssetError::TypeMismatch(s),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                i = i + 1;
+            }
+        }
         let mut dep_ids: Vec<UntypedAssetId> = Vec::new();
         for dep_path in erased.dependencies.iter() {
             let dep_id = AssetServer::ensure_dependency(inner, dep_path)?;
@@ -313,11 +415,21 @@ impl AssetServer {
                 dep_ids.push(dep_id);
             }
         }
+        // Keep the new labeled output addressable for the sub-asset
+        // update below before it moves into the container entry.
+        let new_labeled = erased.labeled.clone();
         let id = match inner.entries.get_mut(at) {
             Some(e) => {
                 e.payload = Some(erased.bytes);
                 e.supplied = None;
                 e.labeled = erased.labeled;
+                if is_reload {
+                    // The new load's dependency set replaces the old
+                    // one wholesale: dependencies the edited asset
+                    // no longer declares must not keep it (or its
+                    // recursive state) pinned to stale entries.
+                    e.dependencies = Vec::new();
+                }
                 for dep_id in dep_ids.iter() {
                     let mut seen = false;
                     for existing in e.dependencies.iter() {
@@ -330,11 +442,101 @@ impl AssetServer {
                     }
                 }
                 e.state = LoadState::Loaded;
+                if is_reload {
+                    match e.pending_metadata.clone() {
+                        Some(meta) => e.metadata = Some(meta),
+                        None => {}
+                    }
+                    e.pending_metadata = None;
+                    e.reload_state = ReloadState::Idle;
+                    e.reload_generation = e.reload_generation + 1;
+                    // The dependency tree may have changed; report
+                    // LoadedWithDependencies again once it settles.
+                    e.loaded_with_deps_reported = false;
+                }
                 e.id
             }
             None => return Err(AssetError::MissingAsset(util::text("catalog"))),
         };
-        inner.events.push(UntypedAssetEvent::Added { id });
+        if is_reload {
+            inner.events.push(UntypedAssetEvent::Modified { id });
+            // Loaded labeled sub-assets take their new payloads in
+            // the same pump step (pre-validated above, so every
+            // lookup here succeeds); each fires Modified and bumps
+            // its own generation.
+            let mut modified: Vec<UntypedAssetId> = Vec::new();
+            let mut i = 0;
+            while i < inner.entries.len() {
+                if i != at {
+                    let label = match inner.entries.get(i) {
+                        Some(e) => {
+                            if e.state.is_loaded() {
+                                match &e.path {
+                                    Some(p) => {
+                                        if p.label().is_some()
+                                            && p.without_label()
+                                                .to_text()
+                                                .as_str()
+                                                == container_text.as_str()
+                                        {
+                                            match p.label() {
+                                                Some(l) => {
+                                                    Some(util::text(l))
+                                                }
+                                                None => None,
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    match label {
+                        Some(label) => {
+                            let mut bytes: Option<Vec<u8>> = None;
+                            for item in new_labeled.iter() {
+                                if item.label.as_str() == label.as_str() {
+                                    bytes = Some(item.bytes.clone());
+                                }
+                            }
+                            match bytes {
+                                Some(bytes) => {
+                                    match inner.entries.get_mut(i) {
+                                        Some(e) => {
+                                            e.payload = Some(bytes);
+                                            e.reload_state =
+                                                ReloadState::Idle;
+                                            e.reload_generation =
+                                                e.reload_generation + 1;
+                                            e.loaded_with_deps_reported =
+                                                false;
+                                            modified.push(e.id);
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                i = i + 1;
+            }
+            for mid in modified.iter() {
+                inner
+                    .events
+                    .push(UntypedAssetEvent::Modified { id: *mid });
+            }
+        } else {
+            inner.events.push(UntypedAssetEvent::Added { id });
+        }
         Ok(())
     }
 
@@ -550,7 +752,16 @@ impl AssetServer {
         let reason = error.describe();
         let id = match inner.entries.get_mut(at) {
             Some(e) => {
-                e.state = LoadState::Failed(reason.clone());
+                if e.reload_state == ReloadState::Reloading {
+                    // Failed hot reload: the old payload and old
+                    // metadata stay live and Loaded; the failure is
+                    // recorded in the reload state, not hidden, and
+                    // a later reload() retries.
+                    e.reload_state = ReloadState::Failed(reason.clone());
+                    e.pending_metadata = None;
+                } else {
+                    e.state = LoadState::Failed(reason.clone());
+                }
                 e.supplied = None;
                 Some(e.id)
             }
@@ -601,7 +812,7 @@ impl AssetServer {
         }
     }
 
-    fn recursive_state(
+    pub(crate) fn recursive_state(
         inner: &ServerInner,
         id: UntypedAssetId,
         visiting: &mut Vec<UntypedAssetId>,
@@ -654,251 +865,4 @@ impl AssetServer {
         Ok(result)
     }
 
-    /// Load state, or None for an id the catalog does not know
-    /// (bevy get_load_state).
-    pub fn get_load_state(&self, id: UntypedAssetId) -> Option<LoadState> {
-        let inner = self.inner.lock();
-        match AssetServer::find_entry(&inner, id) {
-            Some(at) => match inner.entries.get(at) {
-                Some(e) => Some(e.state.clone()),
-                None => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Load state with NotLoaded for unknown ids (bevy load_state).
-    pub fn load_state(&self, id: UntypedAssetId) -> LoadState {
-        match self.get_load_state(id) {
-            Some(s) => s,
-            None => LoadState::NotLoaded,
-        }
-    }
-
-    /// Combined state of direct dependencies (bevy
-    /// get_dependency_load_state shape, Result for unknown id).
-    pub fn dependency_load_state(
-        &self,
-        id: UntypedAssetId,
-    ) -> Result<DependencyLoadState, AssetError> {
-        let inner = self.inner.lock();
-        let at = match AssetServer::find_entry(&inner, id) {
-            Some(at) => at,
-            None => {
-                return Err(AssetError::MissingAsset(util::text(
-                    "unknown asset id",
-                )));
-            }
-        };
-        let deps = match inner.entries.get(at) {
-            Some(e) => e.dependencies.clone(),
-            None => Vec::new(),
-        };
-        let mut result = LoadState::Loaded;
-        for dep in deps.iter() {
-            let state = match AssetServer::find_entry(&inner, *dep) {
-                Some(dep_at) => match inner.entries.get(dep_at) {
-                    Some(e) => e.state.clone(),
-                    None => LoadState::NotLoaded,
-                },
-                None => LoadState::NotLoaded,
-            };
-            match state {
-                LoadState::Loaded => {}
-                LoadState::Failed(_) => return Ok(state),
-                LoadState::Loading => result = LoadState::Loading,
-                LoadState::NotLoaded => {
-                    match result {
-                        LoadState::Loaded => result = LoadState::NotLoaded,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(result)
-    }
-
-    /// Combined state of the whole dependency tree; cycles are loud.
-    pub fn recursive_dependency_load_state(
-        &self,
-        id: UntypedAssetId,
-    ) -> Result<RecursiveDependencyLoadState, AssetError> {
-        let inner = self.inner.lock();
-        if AssetServer::find_entry(&inner, id).is_none() {
-            return Err(AssetError::MissingAsset(util::text("unknown asset id")));
-        }
-        let mut visiting: Vec<UntypedAssetId> = Vec::new();
-        AssetServer::recursive_state(&inner, id, &mut visiting)
-    }
-
-    /// Path of a catalogued asset, if it has one (bevy get_path).
-    pub fn get_path(&self, id: UntypedAssetId) -> Option<AssetPath> {
-        let inner = self.inner.lock();
-        match AssetServer::find_entry(&inner, id) {
-            Some(at) => match inner.entries.get(at) {
-                Some(e) => e.path.clone(),
-                None => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Existing handle for a path, without starting a load
-    /// (bevy get_handle). Type mismatch is loud.
-    pub fn get_handle<T: Asset>(
-        &self,
-        raw_path: &str,
-    ) -> Result<Option<Handle<T>>, AssetError> {
-        let path = AssetPath::parse(raw_path)?;
-        let mut inner = self.inner.lock();
-        match AssetServer::find_by_path(&inner, &path, T::TYPE_ID) {
-            Some(at) => match AssetServer::handle_of(&mut inner, at) {
-                Some(h) => Ok(Some(h.typed::<T>()?)),
-                None => Ok(None),
-            },
-            None => {
-                // Path exists under another type? That is a mismatch,
-                // not an absence.
-                let mut i = 0;
-                while i < inner.entries.len() {
-                    match inner.entries.get(i) {
-                        Some(e) => match &e.path {
-                            Some(p) => {
-                                if p.to_text().as_str()
-                                    == path.to_text().as_str()
-                                {
-                                    let mut s = util::text(
-                                        path.to_text().as_str(),
-                                    );
-                                    s.push_str(" is catalogued as ");
-                                    s.push_str(e.type_name.as_str());
-                                    s.push_str(", not ");
-                                    s.push_str(T::TYPE_NAME);
-                                    return Err(AssetError::TypeMismatch(s));
-                                }
-                            }
-                            None => {}
-                        },
-                        None => {}
-                    }
-                    i = i + 1;
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    /// Packed payload of a loaded asset (clone; payloads are pack
-    /// data, callers decode into Assets<T>).
-    pub fn payload(&self, id: UntypedAssetId) -> Option<Vec<u8>> {
-        let inner = self.inner.lock();
-        match AssetServer::find_entry(&inner, id) {
-            Some(at) => match inner.entries.get(at) {
-                Some(e) => e.payload.clone(),
-                None => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Decode a loaded asset into its typed value, checked.
-    pub fn decode<T: Asset>(&self, id: UntypedAssetId) -> Result<T, AssetError> {
-        let _checked = AssetId::<T>::from_untyped(id)?;
-        match self.payload(id) {
-            Some(bytes) => T::decode(bytes.as_slice()),
-            None => {
-                let mut s = util::text(T::TYPE_NAME);
-                s.push_str(" asset is not loaded");
-                Err(AssetError::MissingAsset(s))
-            }
-        }
-    }
-
-    /// Metadata of a catalogued asset, if registered.
-    pub fn metadata(&self, id: UntypedAssetId) -> Option<AssetMetadata> {
-        let inner = self.inner.lock();
-        match AssetServer::find_entry(&inner, id) {
-            Some(at) => match inner.entries.get(at) {
-                Some(e) => e.metadata.clone(),
-                None => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Report assets whose strong handles outside the catalog are all
-    /// gone (bevy AssetEvent::Unused). Polling model: bevy learns
-    /// this from handle Drop through a channel; here the app calls
-    /// poll_unused in PreUpdate, which keeps ordering deterministic.
-    pub fn poll_unused(&self) -> Vec<UntypedAssetId> {
-        let mut inner = self.inner.lock();
-        let mut out: Vec<UntypedAssetId> = Vec::new();
-        let mut i = 0;
-        while i < inner.entries.len() {
-            let unused = match inner.entries.get(i) {
-                Some(e) => {
-                    e.handle_issued
-                        && !e.unused_reported
-                        && match &e.strong {
-                            // The catalog holds one Arc; 1 means nobody
-                            // outside holds a strong handle.
-                            Some(s) => Arc::strong_count(s) <= 1,
-                            None => false,
-                        }
-                }
-                None => false,
-            };
-            if unused {
-                let id = match inner.entries.get_mut(i) {
-                    Some(e) => {
-                        e.unused_reported = true;
-                        e.id
-                    }
-                    None => break,
-                };
-                inner.events.push(UntypedAssetEvent::Unused { id });
-                out.push(id);
-            }
-            i = i + 1;
-        }
-        out
-    }
-
-    /// Hot reload is deferred (COPYPLAN line 3): refuse loudly.
-    pub fn reload(&self, _raw_path: &str) -> Result<(), AssetError> {
-        Err(AssetError::Blocked(util::text(
-            "hot reload / file watching is deferred in line 3",
-        )))
-    }
-
-    /// Drain catalog events in emission order.
-    pub fn drain_events(&self) -> Vec<UntypedAssetEvent> {
-        let mut inner = self.inner.lock();
-        std::mem::replace(&mut inner.events, Vec::new())
-    }
-
-    /// Doctor lines: one per catalog entry, deterministic order.
-    pub fn doctor_lines(&self) -> Vec<String> {
-        let inner = self.inner.lock();
-        let mut out: Vec<String> = Vec::new();
-        for e in inner.entries.iter() {
-            let mut line = e.id.describe(e.type_name.as_str());
-            line.push(' ');
-            match &e.path {
-                Some(p) => line.push_str(p.to_text().as_str()),
-                None => line.push_str("(in-memory)"),
-            }
-            line.push_str(" state=");
-            line.push_str(e.state.tag());
-            match &e.metadata {
-                Some(meta) => {
-                    line.push(' ');
-                    line.push_str(meta.describe().as_str());
-                }
-                None => line.push_str(" metadata=none"),
-            }
-            out.push(line);
-        }
-        out
-    }
 }

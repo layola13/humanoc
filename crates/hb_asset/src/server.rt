@@ -10,8 +10,12 @@
 //     same events (PLAN iron rule 7).
 //   * Server ids are globally monotonic and never reused; slot reuse
 //     with generations lives in Assets<T> (assets_store.rt).
-//   * Hot reload / file watching is blocked (COPYPLAN line 3 defers
-//     it); `reload` refuses loudly instead of pretending.
+//   * Hot reload: the server-side state machine lives in
+//     server_reload.rt (Idle -> AwaitingBytes -> Reloading ->
+//     Idle/Failed, old payload retained until the new load lands).
+//     File watching itself is IO and stays in the cli layer, which
+//     calls `reload` / `notify_source_modified` and then supplies
+//     fresh bytes, exactly like the initial provide_bytes + pump.
 //   * Recursive dependency state returns Result so a dependency cycle
 //     is a loud DependencyCycle, not a quietly wrong state.
 
@@ -62,6 +66,37 @@ impl LoadState {
         match self {
             LoadState::Failed(_) => true,
             _ => false,
+        }
+    }
+}
+
+/// Hot-reload state of one catalog entry, orthogonal to LoadState:
+/// a reloading asset stays Loaded with its old payload usable until
+/// the replacement load succeeds (then Modified fires), and a failed
+/// reload keeps the old payload and records the reason here instead
+/// of dropping the asset into LoadState::Failed. Transitions are in
+/// server_reload.rt; no other module moves this state.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum ReloadState {
+    /// Not reloading. Also the state after a successful reload.
+    Idle,
+    /// reload() accepted; waiting for the IO layer to supply fresh
+    /// bytes via provide_reload_bytes (see pending_reloads).
+    AwaitingBytes,
+    /// Fresh bytes supplied; waiting for pump to run the loader.
+    Reloading,
+    /// Last reload attempt failed; old payload retained. A new
+    /// reload() retries from here.
+    Failed(String),
+}
+
+impl ReloadState {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ReloadState::Idle => "idle",
+            ReloadState::AwaitingBytes => "awaiting-bytes",
+            ReloadState::Reloading => "reloading",
+            ReloadState::Failed(_) => "reload-failed",
         }
     }
 }
@@ -132,6 +167,15 @@ pub(crate) struct CatalogEntry {
     pub(crate) handle_issued: bool,
     pub(crate) unused_reported: bool,
     pub(crate) loaded_with_deps_reported: bool,
+    /// Hot-reload state machine (server_reload.rt).
+    pub(crate) reload_state: ReloadState,
+    /// Successful reloads so far; bumped only when a replacement
+    /// payload actually lands, never on request or failure.
+    pub(crate) reload_generation: u64,
+    /// Replacement metadata supplied with reload bytes; swapped in
+    /// only when the reload succeeds, so a failed reload never
+    /// leaves new metadata describing the retained old payload.
+    pub(crate) pending_metadata: Option<AssetMetadata>,
 }
 
 #[derive(Drop)]
@@ -310,6 +354,9 @@ impl AssetServer {
             handle_issued: false,
             unused_reported: false,
             loaded_with_deps_reported: false,
+            reload_state: ReloadState::Idle,
+            reload_generation: 0,
+            pending_metadata: None,
         });
         inner.entries.len() - 1
     }
@@ -630,8 +677,21 @@ impl AssetServer {
             Some(e) => {
                 match e.state {
                     LoadState::Loaded => {
+                        // A loaded asset takes fresh bytes only
+                        // through the reload state machine, never by
+                        // silently overwriting the live payload.
                         let mut s = util::text("asset already loaded: ");
                         s.push_str(path.to_text().as_str());
+                        match e.reload_state {
+                            ReloadState::AwaitingBytes => {
+                                s.push_str(
+                                    "; reload pending, use provide_reload_bytes",
+                                );
+                            }
+                            _ => {
+                                s.push_str("; call reload first");
+                            }
+                        }
                         return Err(AssetError::DuplicateId(s));
                     }
                     _ => {}
@@ -752,6 +812,9 @@ impl AssetServer {
             handle_issued: false,
             unused_reported: false,
             loaded_with_deps_reported: false,
+            reload_state: ReloadState::Idle,
+            reload_generation: 0,
+            pending_metadata: None,
         });
         inner.events.push(UntypedAssetEvent::Added { id });
         drop(inner);

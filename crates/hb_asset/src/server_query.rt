@@ -1,0 +1,263 @@
+// AssetServer query half: load-state queries, handle/payload/
+// metadata lookup, unused polling, event drain, doctor lines.
+// Split from server_pump.rt for the 1000-line file cap
+// (AGENTS.md); same impl, same semantics (bevy_asset server
+// queries, MIT/Apache-2.0, Bevy contributors).
+
+use std::sync::Arc;
+
+use crate::error::AssetError;
+use crate::handle::{Asset, AssetId, AssetPath, Handle, UntypedAssetId};
+use crate::metadata::AssetMetadata;
+use crate::server::{
+    AssetServer, DependencyLoadState, LoadState,
+    RecursiveDependencyLoadState, UntypedAssetEvent,
+};
+use crate::util;
+
+impl AssetServer {
+    /// Load state, or None for an id the catalog does not know
+    /// (bevy get_load_state).
+    pub fn get_load_state(&self, id: UntypedAssetId) -> Option<LoadState> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => Some(e.state.clone()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Load state with NotLoaded for unknown ids (bevy load_state).
+    pub fn load_state(&self, id: UntypedAssetId) -> LoadState {
+        match self.get_load_state(id) {
+            Some(s) => s,
+            None => LoadState::NotLoaded,
+        }
+    }
+
+    /// Combined state of direct dependencies (bevy
+    /// get_dependency_load_state shape, Result for unknown id).
+    pub fn dependency_load_state(
+        &self,
+        id: UntypedAssetId,
+    ) -> Result<DependencyLoadState, AssetError> {
+        let inner = self.inner.lock();
+        let at = match AssetServer::find_entry(&inner, id) {
+            Some(at) => at,
+            None => {
+                return Err(AssetError::MissingAsset(util::text(
+                    "unknown asset id",
+                )));
+            }
+        };
+        let deps = match inner.entries.get(at) {
+            Some(e) => e.dependencies.clone(),
+            None => Vec::new(),
+        };
+        let mut result = LoadState::Loaded;
+        for dep in deps.iter() {
+            let state = match AssetServer::find_entry(&inner, *dep) {
+                Some(dep_at) => match inner.entries.get(dep_at) {
+                    Some(e) => e.state.clone(),
+                    None => LoadState::NotLoaded,
+                },
+                None => LoadState::NotLoaded,
+            };
+            match state {
+                LoadState::Loaded => {}
+                LoadState::Failed(_) => return Ok(state),
+                LoadState::Loading => result = LoadState::Loading,
+                LoadState::NotLoaded => {
+                    match result {
+                        LoadState::Loaded => result = LoadState::NotLoaded,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Combined state of the whole dependency tree; cycles are loud.
+    pub fn recursive_dependency_load_state(
+        &self,
+        id: UntypedAssetId,
+    ) -> Result<RecursiveDependencyLoadState, AssetError> {
+        let inner = self.inner.lock();
+        if AssetServer::find_entry(&inner, id).is_none() {
+            return Err(AssetError::MissingAsset(util::text("unknown asset id")));
+        }
+        let mut visiting: Vec<UntypedAssetId> = Vec::new();
+        AssetServer::recursive_state(&inner, id, &mut visiting)
+    }
+
+    /// Path of a catalogued asset, if it has one (bevy get_path).
+    pub fn get_path(&self, id: UntypedAssetId) -> Option<AssetPath> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => e.path.clone(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Existing handle for a path, without starting a load
+    /// (bevy get_handle). Type mismatch is loud.
+    pub fn get_handle<T: Asset>(
+        &self,
+        raw_path: &str,
+    ) -> Result<Option<Handle<T>>, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        let mut inner = self.inner.lock();
+        match AssetServer::find_by_path(&inner, &path, T::TYPE_ID) {
+            Some(at) => match AssetServer::handle_of(&mut inner, at) {
+                Some(h) => Ok(Some(h.typed::<T>()?)),
+                None => Ok(None),
+            },
+            None => {
+                // Path exists under another type? That is a mismatch,
+                // not an absence.
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    match inner.entries.get(i) {
+                        Some(e) => match &e.path {
+                            Some(p) => {
+                                if p.to_text().as_str()
+                                    == path.to_text().as_str()
+                                {
+                                    let mut s = util::text(
+                                        path.to_text().as_str(),
+                                    );
+                                    s.push_str(" is catalogued as ");
+                                    s.push_str(e.type_name.as_str());
+                                    s.push_str(", not ");
+                                    s.push_str(T::TYPE_NAME);
+                                    return Err(AssetError::TypeMismatch(s));
+                                }
+                            }
+                            None => {}
+                        },
+                        None => {}
+                    }
+                    i = i + 1;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Packed payload of a loaded asset (clone; payloads are pack
+    /// data, callers decode into Assets<T>).
+    pub fn payload(&self, id: UntypedAssetId) -> Option<Vec<u8>> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => e.payload.clone(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Decode a loaded asset into its typed value, checked.
+    pub fn decode<T: Asset>(&self, id: UntypedAssetId) -> Result<T, AssetError> {
+        let _checked = AssetId::<T>::from_untyped(id)?;
+        match self.payload(id) {
+            Some(bytes) => T::decode(bytes.as_slice()),
+            None => {
+                let mut s = util::text(T::TYPE_NAME);
+                s.push_str(" asset is not loaded");
+                Err(AssetError::MissingAsset(s))
+            }
+        }
+    }
+
+    /// Metadata of a catalogued asset, if registered.
+    pub fn metadata(&self, id: UntypedAssetId) -> Option<AssetMetadata> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => e.metadata.clone(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Report assets whose strong handles outside the catalog are all
+    /// gone (bevy AssetEvent::Unused). Polling model: bevy learns
+    /// this from handle Drop through a channel; here the app calls
+    /// poll_unused in PreUpdate, which keeps ordering deterministic.
+    pub fn poll_unused(&self) -> Vec<UntypedAssetId> {
+        let mut inner = self.inner.lock();
+        let mut out: Vec<UntypedAssetId> = Vec::new();
+        let mut i = 0;
+        while i < inner.entries.len() {
+            let unused = match inner.entries.get(i) {
+                Some(e) => {
+                    e.handle_issued
+                        && !e.unused_reported
+                        && match &e.strong {
+                            // The catalog holds one Arc; 1 means nobody
+                            // outside holds a strong handle.
+                            Some(s) => Arc::strong_count(s) <= 1,
+                            None => false,
+                        }
+                }
+                None => false,
+            };
+            if unused {
+                let id = match inner.entries.get_mut(i) {
+                    Some(e) => {
+                        e.unused_reported = true;
+                        e.id
+                    }
+                    None => break,
+                };
+                inner.events.push(UntypedAssetEvent::Unused { id });
+                out.push(id);
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Drain catalog events in emission order.
+    pub fn drain_events(&self) -> Vec<UntypedAssetEvent> {
+        let mut inner = self.inner.lock();
+        std::mem::replace(&mut inner.events, Vec::new())
+    }
+
+    /// Doctor lines: one per catalog entry, deterministic order.
+    pub fn doctor_lines(&self) -> Vec<String> {
+        let inner = self.inner.lock();
+        let mut out: Vec<String> = Vec::new();
+        for e in inner.entries.iter() {
+            let mut line = e.id.describe(e.type_name.as_str());
+            line.push(' ');
+            match &e.path {
+                Some(p) => line.push_str(p.to_text().as_str()),
+                None => line.push_str("(in-memory)"),
+            }
+            line.push_str(" state=");
+            line.push_str(e.state.tag());
+            line.push_str(" reload=");
+            line.push_str(e.reload_state.tag());
+            line.push_str(" gen=");
+            util::push_u64(&mut line, e.reload_generation);
+            match &e.metadata {
+                Some(meta) => {
+                    line.push(' ');
+                    line.push_str(meta.describe().as_str());
+                }
+                None => line.push_str(" metadata=none"),
+            }
+            out.push(line);
+        }
+        out
+    }
+}

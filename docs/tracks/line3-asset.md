@@ -1,6 +1,7 @@
 # 线 3 台账：Asset / Scene / 序列化（hb_asset）
 
-> 阶段：P0 取/舍 + P1 转写 + P2 扫描不同（2026-12-29，见 §6）。
+> 阶段：P0 取/舍 + P1 转写 + P2 扫描不同（2026-12-29，见 §6）
+> + 热重载状态机小节（2026-12-29，见 §8，blocked 16→14）。
 > 未编译（任务令）、未运行参考代码。「抄完 / 一致 / 能跑」三口径分开：
 > §1–§5 报抄完口径，§6 报 P2 一致性扫描，能跑是 P3 编译+自测+smoke。
 >
@@ -27,20 +28,23 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 
 | 文件 | 行数 | 内容 |
 |---|---:|---|
-| lib.rt | 71 | 模块与再导出、归属声明 |
+| lib.rt | 76 | 模块与再导出、归属声明 |
 | util.rt | 236 | confined 辅助：整数/十六进制文本、FNV-1a、注册表 id 校验 |
-| error.rt | 128 | AssetError（15 类大声失败） |
+| error.rt | 129 | AssetError（15 类大声失败） |
 | handle.rt | 465 | `Handle<T>`（Strong/Uuid）、`AssetId<T>`、UntypedHandle、AssetPath（label、拒 `..`/绝对路径）、Asset trait（packed decode/encode） |
 | metadata.rt | 402 | 资产元数据：来源/许可/版本/校验和/拓扑版本/依赖/大小/外置，必填校验 |
 | loader.rt | 613 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、13 资产类型、13 packed loader |
 | assets_store.rt | 415 | `Assets<T>`（generation 槽位）、AssetEvent<T> 五型 |
-| server.rt | 763 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes（拆分后） |
-| server_pump.rt | 904 | pump 确定性加载、依赖解析、LoadState/依赖/递归状态（环大声失败）、poll_unused、Doctor 行 |
+| server.rt | 826 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes、ReloadState（拆分后） |
+| server_pump.rt | 868 | pump 确定性加载（含热重载落地）、依赖解析、labeled 解析、失败保留旧 payload |
+| server_query.rt | 263 | LoadState/依赖/递归状态查询（环大声失败）、poll_unused、Doctor 行（含 reload 状态/代数） |
+| server_reload.rt | 393 | 热重载状态机：reload/notify_source_modified/provide_reload_bytes/cancel/pending、依赖者排队 |
 | params.rt | 702 | `params!` 参数注册表描述符（替代反射）：校验/默认值/ParamSet/迁移/spec_text；内置 PLAN 明名 9 参数 |
 | scene.rt | 569 | Scene 存档=参数+结构：human-scene/1 确定性文本 codec（发射+校验）、拒烘焙网格 |
 | scene_parse.rt | 773 | 严格解析器 + codec 辅助（escape/排序/lookup） |
-| selftest.rt | 686 | 负向探针与自测，`run_all()` 71 项检查（61 + P2 新增 10） |
-| **合计** | **6,727** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
+| selftest.rt | 751 | 负向探针与自测，`run_all()` 110 项检查（61 + P2 新增 10 + 热重载 39） |
+| selftest_reload.rt | 313 | 热重载状态机自测与负向探针（run_all 调用，39 项） |
+| **合计** | **7,794** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
 
 设计要点（与 PLAN 对齐）：
 
@@ -51,6 +55,11 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
   `Asset::decode` 转 typed 值；无 erased `Any` 盒、无反射。
 - 加载确定性串行：cli（唯一 IO 层）`provide_bytes` 供字节，
   `pump()` 按目录序跑 loader；同输入同序同事件（铁律 7）。
+- 热重载同分工：cli watcher 报变更路径（`reload`/
+  `notify_source_modified`）→ server 状态机排队目标+依赖者 →
+  cli `provide_reload_bytes` 供新字节（可带新 metadata，成功才换）
+  → `pump` 原子换 payload 并发 Modified；失败保留旧 payload/
+  旧 metadata、记 ReloadState::Failed，不假绿（§8）。
 - 角色存档 = 参数向量 + Entity/Component 结构 + 资产引用 +
   可选 morph 权重，非烘焙网格；f32 以位模式存档，round-trip 无损；
   规范形排序，同一存档逐字节一致。
@@ -86,11 +95,11 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | direct_access_ext.rs | 舍 | ECS 直达扩展归线 1 |
 | io/android.rs | 舍 | 平台 IO 归 cli 层 |
 | io/embedded/mod.rs | 舍 | 嵌入资产归 cli/打包线 |
-| io/embedded/embedded_watcher.rs | blocked | 热重载文件监听（COPYPLAN 线 3 后置） |
+| io/embedded/embedded_watcher.rs | 概念 | watcher IO 归 cli；server 侧热重载状态机→server_reload.rt（§8） |
 | io/file/mod.rs | 舍 | 文件 IO 归 cli 层 |
 | io/file/file_asset.rs | 舍 | 同上 |
 | io/file/sync_file_asset.rs | 舍 | 同上 |
-| io/file/file_watcher.rs | blocked | 热重载（同上） |
+| io/file/file_watcher.rs | 概念 | 同上：cli 监听文件、调 notify_source_modified，本线状态机落地 |
 | io/gated.rs | 舍 | 异步门控源，随异步加载 blocked |
 | io/processor_gated.rs | 舍 | 处理器门控，随 processor blocked |
 | io/source.rs | 舍 | 多源注册表归 cli/资产包线；本线单目录 |
@@ -106,7 +115,7 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | saver.rs | blocked | 通用 AssetSaver 后置；scene serialize 是本线存档 saver |
 | transformer.rs | blocked | AssetTransformer 后置 |
 
-小计：转写 11 / 概念 5 / 舍 14 / blocked 9 = 39 ✓
+小计：转写 11 / 概念 7 / 舍 14 / blocked 7 = 39 ✓
 
 ### bevy_scene（9）
 
@@ -146,16 +155,16 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | 类别 | 文件数 | 占比（本线分母 58） |
 |---|---:|---:|
 | 转写 | 11 | 19% |
-| 概念转写 | 13 | 22% |
+| 概念转写 | 15 | 26% |
 | 舍（显式登记） | 18 | 31% |
-| blocked（后置登记） | 16 | 28% |
+| blocked（后置登记） | 14 | 24% |
 | **合计** | **58** | 100% |
 
 口径声明：分母是源文件数，不是源行数；「转写+概念」= 映射条目落码
 （P1 抄完口径）。一致性（P2 差分）与能跑（P3 `--unproved` 编译+
 自测）尚未进行，不冒充。
 
-## 3. 自测与负向探针（selftest.rt，61 项）
+## 3. 自测与负向探针（selftest.rt + selftest_reload.rt，110 项）
 
 覆盖：三注册表校验与计数（13 loader / 13 资产类型 / 9 参数）；
 AssetPath 拒 `..`/绝对/空段/空 label；Handle 类型标签不匹配；
@@ -163,7 +172,12 @@ AssetPath 拒 `..`/绝对/空段/空 label；Handle 类型标签不匹配；
 remove 后 stale id、槽位复用 generation；Server typed load→
 provide→pump→decode、依赖递归状态、labeled 子资产、依赖环；
 missing loader、untyped 扩展名歧义、重复目录、未知资产类型、
-hot reload blocked；poll_unused；参数未知键/越界/错型、默认值、
+reload 未知路径；poll_unused；热重载状态机 39 项（selftest_reload：
+目标+依赖者排队、旧 payload 保留、Modified 非 Added、代数只在成功
+时涨、陈旧 metadata 校验和拒绝、普通 provide_bytes 拒绝已加载、
+重复供字节/在途 reload/无请求供字节/空取消大声失败、loader 失败
+与 labeled 消失原子保留、容器+labeled 同步更新、watcher 通知入口）；
+参数未知键/越界/错型、默认值、
 迁移 rename/add；Scene round-trip 无损+规范形稳定、篡改校验和、
 未知关键字、烘焙组件、未知参数、非存档字段。
 全部为返回 Result 的检查函数，无测试框架假设，P3 由 hb_cli/测试
@@ -176,6 +190,10 @@ hot reload blocked；poll_unused；参数未知键/越界/错型、默认值、
   hb_domain 的 components! 清单生成，本线只定形状。
 - 线 2（hb_app）：AssetServer/Assets<T>/参数注册表作为 Resource 的
   接线、Plugin::build 注册、PreUpdate pump/poll_unused 调度归线 2。
+- cli（IO 层）：文件 watcher 归 cli；变更时调
+  `notify_source_modified(path)`，按返回/pending_reloads 路径重读
+  文件并 `provide_reload_bytes`（新 metadata 一并给），再 pump。
+  本线不做 IO、不假装已监听。
 - 线 5（hb_domain）：完整参数表与各资产类型 payload 语义归 domain；
   本线 13 型是 packed 载体+注册表，domain 以同 type id/name 接管
   decode 语义。内置 9 参数仅 PLAN 明名者，domain 表用同一描述符 API。
@@ -184,8 +202,11 @@ hot reload blocked；poll_unused；参数未知键/越界/错型、默认值、
 
 ## 5. blocked / 残余登记（不假修）
 
-1. **热重载/文件监听**：COPYPLAN 线 3 后置；`AssetServer::reload`
-   大声返回 Blocked。
+1. **热重载残余**：server 状态机已落地（§8）；文件监听 IO 本身归
+   cli（confined），cli 尚未接 watcher 时热重载只能由调用方手动
+   `reload` 触发。同路径多类型条目 reload 大声 DuplicateId（字节
+   无法按路径路由，不猜）；LoadedFolder 的文件夹级重载随 folder
+   blocked。失败保留旧 payload 是与 bevy 的有意偏差（§8）。
 2. **异步加载**：无执行器在范围内；确定性同步 pump 替代（铁律 7）。
    bevy 的 async add/load builder 形态未转写。
 3. **资产处理管线**（processor/transformer/saver/folder）：后置。
@@ -296,3 +317,43 @@ hot reload blocked；poll_unused；参数未知键/越界/错型、默认值、
 计数口径不变：第一轮真差异修 18 + 回退先修 1 / 重分类 4，
 blocked 16 未销、自测 71 项未增删。后续按新打法以编译+测试
 结果为准，不再以扫描计数推进本线。
+
+## 8. 热重载状态机小节（2026-12-29，直接写）
+
+选 blocked 中的热重载（embedded_watcher + file_watcher 两源文件）：
+watcher IO 按 confined 归 cli，本节落地 server 侧完整状态机，
+两文件由 blocked 重分类为概念转写，**blocked 16→14**（销账 2，
+非假销：文件监听本身未在本 crate 实现，接口面见 §4 cli 条）。
+未编译（任务令，协调者统一编测），自测 71→110 项（+39）。
+
+状态机（server_reload.rt + server_pump 落地，ReloadState 与
+LoadState 正交，重载中资产保持 Loaded、旧 payload 可用）：
+
+- `Idle --reload()/notify_source_modified()--> AwaitingBytes`：
+  仅 Loaded 可重载（未知路径/未加载/同路径多类型大声失败，
+  bevy 的静默 no-op 不照搬）；目标 + 传递依赖者（Loaded、有
+  自有路径、环安全、目录序）一并排队，返回待重读路径清单；
+  labeled 路径重载其容器；AwaitingBytes 期重复请求合并
+  （watcher 突发），Reloading 期重复请求大声失败。
+- `AwaitingBytes --provide_reload_bytes(bytes, metadata?)-->
+  Reloading`：新 metadata 先校验+验字节、成功才换入；不给
+  新 metadata 则旧校验和必须仍验过，改内容配陈旧 metadata
+  大声拒绝。普通 `provide_bytes` 对已加载资产仍拒绝并指向
+  reload 通道。
+- `Reloading --pump 成功--> Idle`：payload 原子换入、发
+  Modified（非 Added）、reload_generation +1、依赖集整体
+  替换、LoadedWithDependencies 重新报告；容器 labeled
+  子资产同一步更新（各发 Modified、各涨代数）。
+- `Reloading --pump 失败--> Failed(原因)`：loader 拒绝、
+  labeled 消失/改型（落地前预校验）均保留旧 payload + 旧
+  metadata、保持 Loaded、发 LoadFailed、代数不涨；再
+  `reload()` 可重试。此为与 bevy 的有意偏差：磁盘上改坏
+  文件不拖垮运行中的角色，失败不隐藏（状态+事件+Doctor
+  `reload=`/`gen=`）。
+- `AwaitingBytes/Reloading --cancel_reload()--> Idle`：丢弃
+  已供字节与 pending metadata；依赖者保持排队，逐个取消。
+  `pending_reloads()` 给 cli 工作清单。
+
+负向探针（selftest_reload.rt 39 项）：见 §3 热重载条。拆分：
+server_pump 查询尾段→server_query.rt、自测热重载节→
+selftest_reload.rt（1000 行上限），语义不变。

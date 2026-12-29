@@ -1,0 +1,393 @@
+// AssetServer hot-reload state machine (bevy_asset watcher half).
+//
+// Transcribed semantics from bevy_asset (server/mod.rs reload /
+// reload_internal, io/file/file_watcher.rs,
+// io/embedded/embedded_watcher.rs), MIT/Apache-2.0, Bevy
+// contributors; reimplemented in Rattle under the confined rule:
+// file watching is IO and lives in the cli layer, which reports a
+// changed source path here and then supplies the fresh bytes, the
+// same division as provide_bytes + pump for the initial load. This
+// module owns everything server-side:
+//
+//   Idle --reload()--> AwaitingBytes --provide_reload_bytes()-->
+//   Reloading --pump success--> Idle (payload swapped, Modified
+//   event, generation + 1)
+//   Reloading --pump failure--> Failed(reason) (old payload and old
+//   metadata retained, LoadFailed event, generation unchanged)
+//   AwaitingBytes/Reloading --cancel_reload()--> Idle (supplied
+//   bytes and pending metadata discarded, old payload retained)
+//
+// Deviations from bevy, registered in docs/tracks/line3-asset.md:
+//   * bevy reload() silently does nothing for a not-loaded asset;
+//     here that, an unknown path, and a path catalogued under
+//     several types are loud (iron rule: never guess, never no-op
+//     silently). A repeat reload() while AwaitingBytes coalesces
+//     (watchers fire in bursts); while Reloading it is loud, since
+//     bytes for the in-flight attempt are already committed.
+//   * A failed reload keeps the asset Loaded with its old payload
+//     instead of marking the asset failed: a broken edit on disk
+//     must not take down a running character. The failure is in
+//     ReloadState::Failed and the LoadFailed event, not hidden.
+//   * Dependents of a reloaded asset are queued for reload too
+//     (bevy queue_ancestors), transitively and cycle-safely, in
+//     deterministic catalog order. Labeled sub-assets are not
+//     queued for bytes: they re-resolve from their container's new
+//     output atomically with it (server_pump apply_loaded), and a
+//     label that vanishes fails the whole container reload with
+//     every old payload retained.
+
+use crate::error::AssetError;
+use crate::handle::{AssetPath, UntypedAssetId};
+use crate::metadata::AssetMetadata;
+use crate::server::{AssetServer, LoadState, ReloadState, ServerInner};
+use crate::util;
+
+impl AssetServer {
+    /// Unique catalog index for a path text, or loud: unknown path
+    /// is MissingAsset, the same path under several types is
+    /// DuplicateId (bytes cannot be routed by path alone).
+    fn find_unique_by_path_text(
+        inner: &ServerInner,
+        path_text: &str,
+    ) -> Result<usize, AssetError> {
+        let mut found: Option<usize> = None;
+        let mut ambiguous = false;
+        let mut i = 0;
+        while i < inner.entries.len() {
+            match inner.entries.get(i) {
+                Some(e) => match &e.path {
+                    Some(p) => {
+                        if p.to_text().as_str() == path_text {
+                            if found.is_some() {
+                                ambiguous = true;
+                            }
+                            found = Some(i);
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            i = i + 1;
+        }
+        if ambiguous {
+            let mut s = util::text("path catalogued under several asset types: ");
+            s.push_str(path_text);
+            return Err(AssetError::DuplicateId(s));
+        }
+        match found {
+            Some(at) => Ok(at),
+            None => {
+                let mut s = util::text("no catalogued asset at ");
+                s.push_str(path_text);
+                Err(AssetError::MissingAsset(s))
+            }
+        }
+    }
+
+    /// Kick off a hot reload (bevy AssetServer::reload): the asset
+    /// must currently be Loaded; it and every Loaded dependent that
+    /// has its own path move to AwaitingBytes. Returns the paths
+    /// queued by this call, target first, dependents in catalog
+    /// order, so the IO layer knows exactly which files to re-read
+    /// and hand back via provide_reload_bytes. A labeled path
+    /// reloads its container (sub-assets re-resolve from it).
+    /// Repeating the call while AwaitingBytes coalesces and returns
+    /// everything still pending.
+    pub fn reload(&self, raw_path: &str) -> Result<Vec<AssetPath>, AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        let target = path.without_label();
+        let mut inner = self.inner.lock();
+        let at = AssetServer::find_unique_by_path_text(
+            &inner,
+            target.to_text().as_str(),
+        )?;
+        let (state, reload_state) = match inner.entries.get(at) {
+            Some(e) => (e.state.clone(), e.reload_state.clone()),
+            None => return Err(AssetError::MissingAsset(target.to_text())),
+        };
+        match reload_state {
+            ReloadState::AwaitingBytes => {
+                // Watcher burst coalescing: already queued, report
+                // the full pending set instead of queueing twice.
+                return Ok(AssetServer::pending_reload_paths(&inner));
+            }
+            ReloadState::Reloading => {
+                let mut s = util::text("reload already in flight for ");
+                s.push_str(target.to_text().as_str());
+                s.push_str("; pump or cancel_reload first");
+                return Err(AssetError::DuplicateId(s));
+            }
+            _ => {}
+        }
+        match state {
+            LoadState::Loaded => {}
+            other => {
+                let mut s = util::text("cannot reload ");
+                s.push_str(target.to_text().as_str());
+                s.push_str(" in load state ");
+                s.push_str(other.tag());
+                s.push_str("; only loaded assets reload");
+                return Err(AssetError::Malformed(s));
+            }
+        }
+        // Breadth-first over reverse dependencies. The visited set
+        // is entry indices; a dependency cycle among Loaded assets
+        // queues each entry once instead of looping.
+        let mut queued: Vec<usize> = Vec::new();
+        queued.push(at);
+        let mut frontier: Vec<usize> = Vec::new();
+        frontier.push(at);
+        while !frontier.is_empty() {
+            let mut next: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < inner.entries.len() {
+                let mut already = false;
+                for q in queued.iter() {
+                    if *q == i {
+                        already = true;
+                    }
+                }
+                if !already {
+                    let candidate = match inner.entries.get(i) {
+                        Some(e) => {
+                            let own_path = match &e.path {
+                                // Labeled sub-assets re-resolve from
+                                // their container; in-memory assets
+                                // have no source to re-read.
+                                Some(p) => p.label().is_none(),
+                                None => false,
+                            };
+                            own_path
+                                && e.state.is_loaded()
+                                && match e.reload_state {
+                                    ReloadState::Idle => true,
+                                    ReloadState::Failed(_) => true,
+                                    _ => false,
+                                }
+                        }
+                        None => false,
+                    };
+                    if candidate {
+                        let deps = match inner.entries.get(i) {
+                            Some(e) => e.dependencies.clone(),
+                            None => Vec::new(),
+                        };
+                        let mut depends = false;
+                        for f in frontier.iter() {
+                            let frontier_id = match inner.entries.get(*f) {
+                                Some(e) => Some(e.id),
+                                None => None,
+                            };
+                            match frontier_id {
+                                Some(fid) => {
+                                    for dep in deps.iter() {
+                                        if *dep == fid {
+                                            depends = true;
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if depends {
+                            queued.push(i);
+                            next.push(i);
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            frontier = next;
+        }
+        let mut out: Vec<AssetPath> = Vec::new();
+        for q in queued.iter() {
+            match inner.entries.get_mut(*q) {
+                Some(e) => {
+                    e.reload_state = ReloadState::AwaitingBytes;
+                    match &e.path {
+                        Some(p) => out.push(p.clone()),
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// The cli file watcher's entry point (bevy AssetSourceEvent::
+    /// ModifiedAsset): a source file changed on disk. Same state
+    /// machine as reload(); named for the watcher call site so the
+    /// IO layer's half of hot reload is explicit in its code.
+    pub fn notify_source_modified(
+        &self,
+        raw_path: &str,
+    ) -> Result<Vec<AssetPath>, AssetError> {
+        self.reload(raw_path)
+    }
+
+    /// Supply fresh bytes for an asset in AwaitingBytes, moving it
+    /// to Reloading; pump then runs its loader. Replacement
+    /// metadata, when supplied, is validated and verified against
+    /// the bytes now but only swapped in if the reload succeeds.
+    /// Without replacement metadata the existing metadata (checksum
+    /// and size included) must still verify, so changed content
+    /// with stale metadata fails loudly instead of slipping in.
+    pub fn provide_reload_bytes(
+        &self,
+        raw_path: &str,
+        bytes: Vec<u8>,
+        metadata: Option<AssetMetadata>,
+    ) -> Result<(), AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        if path.label().is_some() {
+            let mut s = util::text("reload bytes supplied for labeled asset ");
+            s.push_str(path.to_text().as_str());
+            s.push_str("; reload the container instead");
+            return Err(AssetError::Malformed(s));
+        }
+        let mut inner = self.inner.lock();
+        let at = AssetServer::find_unique_by_path_text(
+            &inner,
+            path.to_text().as_str(),
+        )?;
+        let topology = inner.topology.clone();
+        match inner.entries.get_mut(at) {
+            Some(e) => {
+                match e.reload_state {
+                    ReloadState::AwaitingBytes => {}
+                    _ => {
+                        let mut s = util::text("reload bytes for ");
+                        s.push_str(path.to_text().as_str());
+                        s.push_str(" in reload state ");
+                        s.push_str(e.reload_state.tag());
+                        s.push_str("; call reload first");
+                        return Err(AssetError::Malformed(s));
+                    }
+                }
+                match &metadata {
+                    Some(meta) => {
+                        meta.validate()?;
+                        meta.topology.require(&topology)?;
+                        meta.verify_bytes(
+                            bytes.as_slice(),
+                            path.to_text().as_str(),
+                        )?;
+                        for dep in meta.dependencies.iter() {
+                            if crate::loader::asset_type_by_name(
+                                dep.type_name.as_str(),
+                            )
+                            .is_none()
+                            {
+                                return Err(crate::error::err_unknown(
+                                    dep.type_name.as_str(),
+                                ));
+                            }
+                        }
+                    }
+                    None => match &e.metadata {
+                        Some(meta) => {
+                            meta.validate()?;
+                            meta.topology.require(&topology)?;
+                            meta.verify_bytes(
+                                bytes.as_slice(),
+                                path.to_text().as_str(),
+                            )?;
+                        }
+                        None => {}
+                    },
+                }
+                e.supplied = Some(bytes);
+                e.pending_metadata = metadata;
+                e.reload_state = ReloadState::Reloading;
+                Ok(())
+            }
+            None => Err(AssetError::MissingAsset(path.to_text())),
+        }
+    }
+
+    /// Abandon a pending or in-flight reload of one asset: back to
+    /// Idle, supplied bytes and pending metadata discarded, old
+    /// payload retained. Dependents queued by the same reload()
+    /// stay queued; cancel each or supply their bytes. Cancelling
+    /// an asset that is not reloading is loud.
+    pub fn cancel_reload(&self, raw_path: &str) -> Result<(), AssetError> {
+        let path = AssetPath::parse(raw_path)?;
+        let target = path.without_label();
+        let mut inner = self.inner.lock();
+        let at = AssetServer::find_unique_by_path_text(
+            &inner,
+            target.to_text().as_str(),
+        )?;
+        match inner.entries.get_mut(at) {
+            Some(e) => match e.reload_state {
+                ReloadState::AwaitingBytes => {
+                    e.reload_state = ReloadState::Idle;
+                    Ok(())
+                }
+                ReloadState::Reloading => {
+                    e.supplied = None;
+                    e.pending_metadata = None;
+                    e.reload_state = ReloadState::Idle;
+                    Ok(())
+                }
+                _ => {
+                    let mut s = util::text("no reload to cancel for ");
+                    s.push_str(target.to_text().as_str());
+                    s.push_str(" (reload state ");
+                    s.push_str(e.reload_state.tag());
+                    s.push(')');
+                    Err(AssetError::Malformed(s))
+                }
+            },
+            None => Err(AssetError::MissingAsset(target.to_text())),
+        }
+    }
+
+    fn pending_reload_paths(inner: &ServerInner) -> Vec<AssetPath> {
+        let mut out: Vec<AssetPath> = Vec::new();
+        for e in inner.entries.iter() {
+            match e.reload_state {
+                ReloadState::AwaitingBytes => match &e.path {
+                    Some(p) => out.push(p.clone()),
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Paths still waiting for reload bytes, catalog order: the IO
+    /// layer's work list after a watcher burst.
+    pub fn pending_reloads(&self) -> Vec<AssetPath> {
+        let inner = self.inner.lock();
+        AssetServer::pending_reload_paths(&inner)
+    }
+
+    /// Reload state of a catalogued asset, None for unknown ids.
+    pub fn reload_state(&self, id: UntypedAssetId) -> Option<ReloadState> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => Some(e.reload_state.clone()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Successful reloads of a catalogued asset, None for unknown
+    /// ids. Doctor / UI freshness display; bumped only on success.
+    pub fn reload_generation(&self, id: UntypedAssetId) -> Option<u64> {
+        let inner = self.inner.lock();
+        match AssetServer::find_entry(&inner, id) {
+            Some(at) => match inner.entries.get(at) {
+                Some(e) => Some(e.reload_generation),
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
