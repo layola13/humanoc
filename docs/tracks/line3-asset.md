@@ -1,7 +1,8 @@
 # 线 3 台账：Asset / Scene / 序列化（hb_asset）
 
 > 阶段：P0 取/舍 + P1 转写 + P2 扫描不同（2026-12-29，见 §6）
-> + 热重载状态机小节（2026-12-29，见 §8，blocked 16→14）。
+> + 热重载状态机小节（2026-12-29，见 §8，blocked 16→14）
+> + LoadedFolder 文件夹资产小节（2026-12-29，见 §9，blocked 14→13）。
 > 未编译（任务令）、未运行参考代码。「抄完 / 一致 / 能跑」三口径分开：
 > §1–§5 报抄完口径，§6 报 P2 一致性扫描，能跑是 P3 编译+自测+smoke。
 >
@@ -28,27 +29,29 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 
 | 文件 | 行数 | 内容 |
 |---|---:|---|
-| lib.rt | 76 | 模块与再导出、归属声明 |
+| lib.rt | 83 | 模块与再导出、归属声明 |
 | util.rt | 236 | confined 辅助：整数/十六进制文本、FNV-1a、注册表 id 校验 |
 | error.rt | 129 | AssetError（15 类大声失败） |
 | handle.rt | 465 | `Handle<T>`（Strong/Uuid）、`AssetId<T>`、UntypedHandle、AssetPath（label、拒 `..`/绝对路径）、Asset trait（packed decode/encode） |
 | metadata.rt | 402 | 资产元数据：来源/许可/版本/校验和/拓扑版本/依赖/大小/外置，必填校验 |
-| loader.rt | 613 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、13 资产类型、13 packed loader |
+| loader.rt | 618 | AssetLoader、LoadContext（依赖+labeled 子资产）、`loaders!`/`asset_types!` 清单宏、14 资产类型、13 packed loader（loaded-folder 无 file loader，§9） |
 | assets_store.rt | 415 | `Assets<T>`（generation 槽位）、AssetEvent<T> 五型 |
-| server.rt | 826 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes、ReloadState（拆分后） |
+| server.rt | 866 | AssetServer：目录、load/load_untyped/add/add_with_uuid、provide_bytes、ReloadState（拆分后） |
 | server_pump.rt | 868 | pump 确定性加载（含热重载落地）、依赖解析、labeled 解析、失败保留旧 payload |
-| server_query.rt | 263 | LoadState/依赖/递归状态查询（环大声失败）、poll_unused、Doctor 行（含 reload 状态/代数） |
-| server_reload.rt | 393 | 热重载状态机：reload/notify_source_modified/provide_reload_bytes/cancel/pending、依赖者排队 |
+| server_query.rt | 267 | LoadState/依赖/递归状态查询（环大声失败）、poll_unused、Doctor 行（含 reload 状态/代数、folder members） |
+| server_reload.rt | 414 | 热重载状态机：reload/notify_source_modified/provide_reload_bytes/cancel/pending、依赖者排队（folder 不排队，§9） |
+| folder.rt | 759 | LoadedFolder（type 14）+ `load_folder` typed manifest、规范排序、刷新 Modified/代数、严格 id-snapshot codec（§9） |
 | params.rt | 702 | `params!` 参数注册表描述符（替代反射）：校验/默认值/ParamSet/迁移/spec_text；内置 PLAN 明名 9 参数 |
 | scene.rt | 569 | Scene 存档=参数+结构：human-scene/1 确定性文本 codec（发射+校验）、拒烘焙网格 |
 | scene_parse.rt | 773 | 严格解析器 + codec 辅助（escape/排序/lookup） |
-| selftest.rt | 751 | 负向探针与自测，`run_all()` 110 项检查（61 + P2 新增 10 + 热重载 39） |
-| selftest_reload.rt | 313 | 热重载状态机自测与负向探针（run_all 调用，39 项） |
-| **合计** | **7,794** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
+| selftest.rt | 757 | 负向探针与自测，`run_all()` 158 项检查（61 + P2 新增 10 + 热重载 39 + folder 48） |
+| selftest_reload.rt | 327 | 热重载状态机自测与负向探针（run_all 调用，39 项） |
+| selftest_folder.rt | 487 | LoadedFolder 自测与负向探针（run_all 调用，48 项） |
+| **合计** | **9,137** | 单文件 ≤1,000 ✓（AGENTS.md 现行上限），语义文件名 ✓ |
 
 设计要点（与 PLAN 对齐）：
 
-- 注册信息单一数据源：`asset_types!`（13 型，id 显式稳定、尾部追加）、
+- 注册信息单一数据源：`asset_types!`（14 型，id 显式稳定、尾部追加）、
   `loaders!`、`params!` 一条清单展开描述符表+id 常量+查表。
   运行时不存在发现参数/类型/loader 这回事，表外一律未知键大声失败。
 - 资产载荷是 packed 字节（PLAN §2）：loader 产出 packed bytes，
@@ -60,6 +63,9 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
   cli `provide_reload_bytes` 供新字节（可带新 metadata，成功才换）
   → `pump` 原子换 payload 并发 Modified；失败保留旧 payload/
   旧 metadata、记 ReloadState::Failed，不假绿（§8）。
+- 文件夹同分工：cli 递归枚举目录（IO）→ typed manifest
+  （路径+类型名）→ `load_folder` 校验/排序/启动成员加载，
+  LoadedFolder 条目依赖全体成员，递归状态等全体（§9）。
 - 角色存档 = 参数向量 + Entity/Component 结构 + 资产引用 +
   可选 morph 权重，非烘焙网格；f32 以位模式存档，round-trip 无损；
   规范形排序，同一存档逐字节一致。
@@ -107,7 +113,7 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | io/web.rs | 舍 | 平台 IO/网络 |
 | reflect.rs | 舍 | 反射铁律禁止；清单宏描述符替代 |
 | render_asset.rs | 舍 | 渲染资产归渲染侧（不抄渲染器） |
-| folder.rs | blocked | LoadedFolder 文件夹加载后置 |
+| folder.rs | 概念 | LoadedFolder→folder.rt；目录枚举 IO 归 cli，typed manifest 入 server（§9） |
 | processor/log.rs | blocked | 资产处理管线后置 |
 | processor/mod.rs | blocked | 同上 |
 | processor/process.rs | blocked | 同上 |
@@ -115,7 +121,7 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | saver.rs | blocked | 通用 AssetSaver 后置；scene serialize 是本线存档 saver |
 | transformer.rs | blocked | AssetTransformer 后置 |
 
-小计：转写 11 / 概念 7 / 舍 14 / blocked 7 = 39 ✓
+小计：转写 11 / 概念 8 / 舍 14 / blocked 6 = 39 ✓
 
 ### bevy_scene（9）
 
@@ -155,18 +161,18 @@ slabob 未出现的 std 表面（`Arc::strong_count`、`std::mem::replace`、
 | 类别 | 文件数 | 占比（本线分母 58） |
 |---|---:|---:|
 | 转写 | 11 | 19% |
-| 概念转写 | 15 | 26% |
+| 概念转写 | 16 | 28% |
 | 舍（显式登记） | 18 | 31% |
-| blocked（后置登记） | 14 | 24% |
+| blocked（后置登记） | 13 | 22% |
 | **合计** | **58** | 100% |
 
 口径声明：分母是源文件数，不是源行数；「转写+概念」= 映射条目落码
 （P1 抄完口径）。一致性（P2 差分）与能跑（P3 `--unproved` 编译+
 自测）尚未进行，不冒充。
 
-## 3. 自测与负向探针（selftest.rt + selftest_reload.rt，110 项）
+## 3. 自测与负向探针（selftest.rt + selftest_reload.rt + selftest_folder.rt，158 项）
 
-覆盖：三注册表校验与计数（13 loader / 13 资产类型 / 9 参数）；
+覆盖：三注册表校验与计数（13 loader / 14 资产类型 / 9 参数）；
 AssetPath 拒 `..`/绝对/空段/空 label；Handle 类型标签不匹配；
 元数据缺字段、校验和不一致、拓扑版本不匹配；Assets<T> 事件序、
 remove 后 stale id、槽位复用 generation；Server typed load→
@@ -177,6 +183,10 @@ reload 未知路径；poll_unused；热重载状态机 39 项（selftest_reload�
 时涨、陈旧 metadata 校验和拒绝、普通 provide_bytes 拒绝已加载、
 重复供字节/在途 reload/无请求供字节/空取消大声失败、loader 失败
 与 labeled 消失原子保留、容器+labeled 同步更新、watcher 通知入口）；
+LoadedFolder 48 项（selftest_folder：manifest 加载+规范排序+预登记
+成员复用、递归状态等全体、相同刷新静默/变更刷新 Modified+代数+
+移除成员 unused、空文件夹、内存 add、坏 manifest 七类原子拒绝、
+folder 唯一入口守卫、codec uuid round-trip 与五类畸形拒绝）；
 参数未知键/越界/错型、默认值、
 迁移 rename/add；Scene round-trip 无损+规范形稳定、篡改校验和、
 未知关键字、烘焙组件、未知参数、非存档字段。
@@ -193,9 +203,12 @@ reload 未知路径；poll_unused；热重载状态机 39 项（selftest_reload�
 - cli（IO 层）：文件 watcher 归 cli；变更时调
   `notify_source_modified(path)`，按返回/pending_reloads 路径重读
   文件并 `provide_reload_bytes`（新 metadata 一并给），再 pump。
-  本线不做 IO、不假装已监听。
+  本线不做 IO、不假装已监听。文件夹同理：cli 递归枚举目录、
+  按 pack manifest 给每个成员命名类型，调
+  `load_folder(folder, members)`；目录增删时重新枚举再调一次
+  即刷新（§9），成员字节仍走 provide_bytes + pump。
 - 线 5（hb_domain）：完整参数表与各资产类型 payload 语义归 domain；
-  本线 13 型是 packed 载体+注册表，domain 以同 type id/name 接管
+  本线 14 型是 packed 载体+注册表（loaded-folder 除外，§9），domain 以同 type id/name 接管
   decode 语义。内置 9 参数仅 PLAN 明名者，domain 表用同一描述符 API。
 - DeepParam：消费其注册表生成物+哈希（PLAN §3.4），本线只提供
   描述符/校验/spec 面，不复制其实现。
@@ -205,11 +218,12 @@ reload 未知路径；poll_unused；热重载状态机 39 项（selftest_reload�
 1. **热重载残余**：server 状态机已落地（§8）；文件监听 IO 本身归
    cli（confined），cli 尚未接 watcher 时热重载只能由调用方手动
    `reload` 触发。同路径多类型条目 reload 大声 DuplicateId（字节
-   无法按路径路由，不猜）；LoadedFolder 的文件夹级重载随 folder
-   blocked。失败保留旧 payload 是与 bevy 的有意偏差（§8）。
+   无法按路径路由，不猜）；LoadedFolder 文件夹级刷新已落地
+   （§9，重新枚举 manifest），成员内容重载不排 folder。
+   失败保留旧 payload 是与 bevy 的有意偏差（§8）。
 2. **异步加载**：无执行器在范围内；确定性同步 pump 替代（铁律 7）。
    bevy 的 async add/load builder 形态未转写。
-3. **资产处理管线**（processor/transformer/saver/folder）：后置。
+3. **资产处理管线**（processor/transformer/saver）：后置。
 4. **Scene patch/list/spawn**：需 live World，线 1/2 接线后做。
 5. **loader 自定义 Settings**：erased 边界只用默认 settings；
    per-load settings 文本需描述符驱动解析，随 params 注册表扩展。
@@ -357,3 +371,53 @@ LoadState 正交，重载中资产保持 Loaded、旧 payload 可用）：
 负向探针（selftest_reload.rt 39 项）：见 §3 热重载条。拆分：
 server_pump 查询尾段→server_query.rt、自测热重载节→
 selftest_reload.rt（1000 行上限），语义不变。
+
+## 9. LoadedFolder 文件夹资产小节（2026-12-29，直接写）
+
+选 blocked 中的 folder.rs（bevy 16 行类型 + server/mod.rs 的
+load_folder）：目录递归枚举是 IO、按 confined 归 cli，本节落地
+server 侧全部语义，folder.rs 由 blocked 重分类为概念转写，
+**blocked 14→13**（销账 1，非假销：枚举本身未在本 crate 实现，
+接口面见 §4 cli 条）。未编译（任务令，协调者统一编测），
+自测 110→158 项（+48，selftest_folder.rt）。
+
+形态（folder.rt + server/server_reload/server_query 接线）：
+
+- `LoadedFolder { handles: Vec<UntypedHandle> }` 为资产 type 14
+  `loaded-folder`（asset_types! 尾部追加，id 稳定），无 file
+  loader（同 bevy init_asset-only）：`load()`/目录登记/注册
+  loader 三个伪入口全部大声拒绝，入口只有 `load_folder` 与
+  内存 `add`/`add_with_uuid`（后两者同样填充 live 成员句柄）。
+- `load_folder(folder, members: &[FolderMember])`：cli 枚举后给
+  typed manifest（路径+类型名）。与 bevy untyped 按扩展名走的
+  偏差是有意的：本线 13 个 file 类型共用 `packed` 扩展名，
+  untyped 必歧义；bevy 静默跳过无 loader 文件，本线整单大声
+  失败。成员按路径规范排序（确定性），预登记成员复用条目
+  并 NotLoaded→Loading，新成员建条目启动加载；folder 条目
+  立即 Loaded 持全体成员句柄（目录强句柄克隆，保活成员），
+  依赖集=成员集，递归状态等全体、LoadedWithDependencies
+  在全体落地时报告（空文件夹立即完成）。
+- 刷新 = 重新枚举再调 `load_folder`：成员集相同返回同一
+  句柄、无事件、无代数；变更则原子换句柄/依赖/payload、
+  发 Modified、reload_generation +1、新成员启动加载、移除
+  成员保留目录条目但 folder 放手（无人持句柄时 poll_unused
+  报告）。`reload(folder 路径)` 大声指向刷新；成员内容重载
+  不排 folder 为依赖者（句柄集未变），与 bevy 文件夹 watcher
+  只对增删/移动触发一致。
+- payload 是严格文本 id 快照（`loaded-folder/1` + 计数 +
+  每成员 type/index/generation 或 uuid hex）：decode 按 id
+  重建句柄（相等按 id），live 句柄走 `loaded_folder(id)`；
+  重复/嵌套 folder/未知类型/计数不符/坏表头全部大声拒绝。
+  Doctor 行带 `members=`。
+- 原子性：folder/member label、成员不在 folder 前缀内
+  （含 `packs2` 前缀边界）、重复成员路径、未知/嵌套类型、
+  成员已按他型登记、folder 路径已按文件资产登记、成员无
+  (类型,扩展名) loader，全部在任何目录变更前校验失败，
+  既有 folder 不受坏 manifest 影响（探针以 entry_count 与
+  成员集不变核对）。
+
+残余（不假修）：cli 枚举/watcher 未接时文件夹只能由调用方
+手动给 manifest；成员 Failed 后刷新不自动重试（同 `load()`
+口径，provide_bytes 重供才转 Loading）；folder 句柄全放手后
+目录条目仍持成员句柄（全线 poll_unused 只报告不回收的既有
+偏差，folder 继承之）。

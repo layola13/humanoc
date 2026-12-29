@@ -1,0 +1,487 @@
+// LoadedFolder selftests and negative probes (folder.rt).
+// Split from selftest.rt for the 1000-line file cap (AGENTS.md);
+// run_all there calls run() and adds the returned check count.
+// Probes are never deleted.
+
+use crate::error::AssetError;
+use crate::folder::{
+    FolderMember, LoadedFolder, LOADED_FOLDER_TYPE_ID,
+    LOADED_FOLDER_TYPE_NAME,
+};
+use crate::handle::{
+    Asset, AssetIndex, UntypedAssetId, UntypedHandle,
+};
+use crate::loader::{
+    asset_type_by_id, erased_load, HairPreset, LoadedFolderAsset,
+    LoaderDescriptor, PackedLoader, RigData,
+};
+use crate::selftest::{check, expect_err, sample_metadata};
+use crate::server::{AssetServer, UntypedAssetEvent};
+use crate::util;
+
+fn member(path: &str, type_name: &str) -> FolderMember {
+    FolderMember::new(path, type_name)
+}
+
+fn ids_eq(a: &Vec<UntypedAssetId>, b: &Vec<UntypedAssetId>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a.get(i) != b.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn event_count(
+    events: &Vec<UntypedAssetEvent>,
+    tag: &str,
+    id: UntypedAssetId,
+) -> usize {
+    let mut n = 0usize;
+    for event in events.iter() {
+        if event.tag() == tag && event.id() == id {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+pub fn run() -> Result<usize, AssetError> {
+    let mut n = 0usize;
+
+    // Registry identity cannot drift: folder constants vs the
+    // asset_types! row, and no built-in loader claims the type.
+    match asset_type_by_id(LOADED_FOLDER_TYPE_ID) {
+        Some(desc) => check(
+            desc.type_name == LOADED_FOLDER_TYPE_NAME
+                && LoadedFolder::TYPE_ID == LOADED_FOLDER_TYPE_ID
+                && LoadedFolder::TYPE_NAME == LOADED_FOLDER_TYPE_NAME,
+            "loaded-folder registry identity",
+        )?,
+        None => check(false, "loaded-folder registry identity")?,
+    }
+    n = n + 1;
+
+    let server = AssetServer::new()?;
+    let hair_a = util::bytes_of("hair-a");
+    // One member pre-catalogued NotLoaded with metadata: the
+    // folder must reuse that entry and flip it to Loading.
+    let hair_a_id = server.register_catalog_entry(
+        "packs/hair/a.packed",
+        "hair-preset",
+        sample_metadata(hair_a.as_slice(), Vec::new()),
+    )?;
+
+    // Manifest deliberately unsorted, one nested subdirectory.
+    let manifest: Vec<FolderMember> = {
+        let mut v: Vec<FolderMember> = Vec::new();
+        v.push(member("packs/rig/standard.packed", "rig-data"));
+        v.push(member("packs/hair/b.packed", "hair-preset"));
+        v.push(member("packs/hair/a.packed", "hair-preset"));
+        v
+    };
+    let folder_handle = server.load_folder("packs", manifest.as_slice())?;
+    let folder_id = folder_handle.untyped_id();
+    check(
+        server.load_state(folder_id).is_loaded(),
+        "folder loaded immediately with member handles",
+    )?;
+    check(
+        !server
+            .recursive_dependency_load_state(folder_id)?
+            .is_loaded(),
+        "recursive state waits for members",
+    )?;
+    check(
+        server.load_state(hair_a_id).tag() == "loading",
+        "pre-catalogued member flipped to loading",
+    )?;
+    n = n + 3;
+
+    let folder = match server.loaded_folder(folder_id) {
+        Some(f) => f,
+        None => {
+            check(false, "loaded_folder value")?;
+            return Ok(n);
+        }
+    };
+    check(folder.len() == 3, "folder member count")?;
+    // Canonical order regardless of manifest order.
+    let order_ok = {
+        let want: Vec<&str> = {
+            let mut v: Vec<&str> = Vec::new();
+            v.push("packs/hair/a.packed");
+            v.push("packs/hair/b.packed");
+            v.push("packs/rig/standard.packed");
+            v
+        };
+        let mut ok = folder.handles.len() == want.len();
+        let mut i = 0usize;
+        while i < want.len() {
+            match (folder.handles.get(i), want.get(i)) {
+                (Some(h), Some(w)) => match h.path() {
+                    Some(p) => {
+                        if p != *w {
+                            ok = false;
+                        }
+                    }
+                    None => ok = false,
+                },
+                _ => ok = false,
+            }
+            i = i + 1;
+        }
+        ok
+    };
+    check(order_ok, "members sorted by path")?;
+    check(
+        folder.contains(hair_a_id),
+        "folder contains pre-catalogued member id",
+    )?;
+    match folder.get::<HairPreset>("packs/hair/a.packed")? {
+        Some(h) => check(
+            h.untyped_id() == hair_a_id,
+            "typed member get by path",
+        )?,
+        None => check(false, "typed member get by path")?,
+    }
+    expect_err(
+        folder.get::<RigData>("packs/hair/a.packed"),
+        "member get under wrong type",
+    )?;
+    check(
+        folder.get::<HairPreset>("packs/hair/nope.packed")?.is_none(),
+        "absent member get is none",
+    )?;
+    n = n + 6;
+    let hair_b_id = match folder.handles.get(1) {
+        Some(h) => h.id(),
+        None => hair_a_id,
+    };
+    drop(folder);
+
+    // Members load through the ordinary provide + pump path; the
+    // folder then reports LoadedWithDependencies.
+    server.provide_bytes("packs/hair/a.packed", hair_a.clone())?;
+    server.provide_bytes("packs/hair/b.packed", util::bytes_of("hair-b"))?;
+    server.provide_bytes(
+        "packs/rig/standard.packed",
+        util::bytes_of("rig-std"),
+    )?;
+    let finished = server.pump()?;
+    check(finished == 3, "pump loads all folder members")?;
+    check(
+        server
+            .recursive_dependency_load_state(folder_id)?
+            .is_loaded(),
+        "recursive state loaded with members",
+    )?;
+    let events = server.drain_events();
+    check(
+        event_count(&events, "added", folder_id) == 1
+            && event_count(&events, "loaded-with-dependencies", folder_id)
+                == 1,
+        "folder added and loaded-with-dependencies events",
+    )?;
+    n = n + 3;
+
+    // Packed payload is an id snapshot of the live member set.
+    let decoded = server.decode::<LoadedFolder>(folder_id)?;
+    let live = match server.loaded_folder(folder_id) {
+        Some(f) => f,
+        None => {
+            check(false, "live folder after load")?;
+            return Ok(n);
+        }
+    };
+    check(
+        ids_eq(&decoded.ids(), &live.ids()),
+        "folder payload decode matches live member ids",
+    )?;
+    n = n + 1;
+    drop(decoded);
+    drop(live);
+
+    // Identical refresh: same handle, no event, no generation.
+    let _ = server.drain_events();
+    let again = server.load_folder("packs", manifest.as_slice())?;
+    check(
+        again.untyped_id() == folder_id
+            && server.drain_events().is_empty()
+            && server.reload_generation(folder_id) == Some(0),
+        "identical folder refresh is a silent no-op",
+    )?;
+    n = n + 1;
+    drop(again);
+
+    // A folder has no bytes to reload; reloading a member does
+    // not queue the folder as a dependent.
+    expect_err(server.reload("packs"), "reload folder by bytes")?;
+    expect_err(
+        server.provide_bytes("packs", util::bytes_of("nope")),
+        "provide bytes for folder path",
+    )?;
+    let queued = server.reload("packs/hair/a.packed")?;
+    check(
+        queued.len() == 1,
+        "member reload does not queue the folder",
+    )?;
+    server.cancel_reload("packs/hair/a.packed")?;
+    n = n + 3;
+
+    // Changed refresh: b removed, c added. Modified fires, the
+    // generation bumps, c starts loading, b becomes unused once
+    // the folder drops its handle.
+    let manifest2: Vec<FolderMember> = {
+        let mut v: Vec<FolderMember> = Vec::new();
+        v.push(member("packs/hair/c.packed", "hair-preset"));
+        v.push(member("packs/hair/a.packed", "hair-preset"));
+        v.push(member("packs/rig/standard.packed", "rig-data"));
+        v
+    };
+    let _ = server.drain_events();
+    let refreshed = server.load_folder("packs", manifest2.as_slice())?;
+    check(
+        refreshed.untyped_id() == folder_id
+            && server.reload_generation(folder_id) == Some(1),
+        "changed folder refresh keeps handle, bumps generation",
+    )?;
+    let events = server.drain_events();
+    check(
+        event_count(&events, "modified", folder_id) == 1
+            && event_count(&events, "added", folder_id) == 0,
+        "folder refresh fires modified, not added",
+    )?;
+    check(
+        !server
+            .recursive_dependency_load_state(folder_id)?
+            .is_loaded(),
+        "recursive state waits for newly added member",
+    )?;
+    let unused = server.poll_unused();
+    check(
+        unused.len() == 1 && unused.get(0) == Some(&hair_b_id),
+        "removed member reported unused after refresh",
+    )?;
+    n = n + 4;
+    drop(refreshed);
+    server.provide_bytes("packs/hair/c.packed", util::bytes_of("hair-c"))?;
+    server.pump()?;
+    check(
+        server
+            .recursive_dependency_load_state(folder_id)?
+            .is_loaded(),
+        "recursive state loaded after refresh settles",
+    )?;
+    n = n + 1;
+
+    // Empty folder is a loaded folder with no members.
+    let empty_members: Vec<FolderMember> = Vec::new();
+    let empty_handle = server.load_folder("empty", empty_members.as_slice())?;
+    check(
+        server.load_state(empty_handle.untyped_id()).is_loaded()
+            && server
+                .recursive_dependency_load_state(empty_handle.untyped_id())?
+                .is_loaded(),
+        "empty folder loads",
+    )?;
+    match server.loaded_folder(empty_handle.untyped_id()) {
+        Some(f) => check(f.is_empty(), "empty folder has no handles")?,
+        None => check(false, "empty folder has no handles")?,
+    }
+    n = n + 2;
+
+    // In-memory add of a folder value answers loaded_folder too.
+    let member_handle = match server.get_handle::<HairPreset>(
+        "packs/hair/a.packed",
+    )? {
+        Some(h) => h,
+        None => {
+            check(false, "member handle for in-memory folder")?;
+            return Ok(n);
+        }
+    };
+    let in_memory = server.add(LoadedFolder::new({
+        let mut v: Vec<UntypedHandle> = Vec::new();
+        v.push(member_handle.untyped());
+        v
+    }));
+    match server.loaded_folder(in_memory.untyped_id()) {
+        Some(f) => check(
+            f.len() == 1 && f.contains(hair_a_id),
+            "in-memory folder keeps member handles",
+        )?,
+        None => check(false, "in-memory folder keeps member handles")?,
+    }
+    check(
+        server.loaded_folder(hair_a_id).is_none(),
+        "loaded_folder of a non-folder is none",
+    )?;
+    check(
+        server
+            .loaded_folder(UntypedAssetId::Index {
+                type_id: LOADED_FOLDER_TYPE_ID,
+                index: AssetIndex::new(9999, 0),
+            })
+            .is_none(),
+        "loaded_folder of unknown id is none",
+    )?;
+    n = n + 3;
+
+    // Negative probes: every bad manifest fails atomically; the
+    // catalog and the existing folder are untouched afterwards.
+    let entries_before = server.entry_count();
+    let bad_manifests: Vec<Vec<FolderMember>> = {
+        let mut all: Vec<Vec<FolderMember>> = Vec::new();
+        // Member outside the folder prefix (prefix boundary).
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs2/x.packed", "hair-preset"));
+            v
+        });
+        // Member carrying a label.
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs/hair/a.packed#inner", "hair-preset"));
+            v
+        });
+        // Duplicate member path under two types.
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs/hair/d.packed", "hair-preset"));
+            v.push(member("packs/hair/d.packed", "rig-data"));
+            v
+        });
+        // Unknown member type.
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs/hair/d.packed", "no-such-type"));
+            v
+        });
+        // Nested folder member.
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs/hair", "loaded-folder"));
+            v
+        });
+        // Member with no loader for its (type, extension): bevy
+        // would silently skip this file; here it is loud.
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs/readme.txt", "hair-preset"));
+            v
+        });
+        // Member already catalogued under another type.
+        all.push({
+            let mut v: Vec<FolderMember> = Vec::new();
+            v.push(member("packs/hair/a.packed", "rig-data"));
+            v
+        });
+        all
+    };
+    for bad in bad_manifests.iter() {
+        expect_err(
+            server.load_folder("packs", bad.as_slice()),
+            "bad folder manifest refused",
+        )?;
+        n = n + 1;
+    }
+    expect_err(
+        server.load_folder("packs#label", empty_members.as_slice()),
+        "folder path with label",
+    )?;
+    expect_err(
+        server.load_folder("packs/hair/a.packed", empty_members.as_slice()),
+        "folder path catalogued as a file asset",
+    )?;
+    check(
+        server.entry_count() == entries_before,
+        "bad manifests mutate nothing",
+    )?;
+    match server.loaded_folder(folder_id) {
+        Some(f) => check(
+            f.len() == 3 && f.contains(hair_a_id) && !f.contains(hair_b_id),
+            "existing folder untouched by bad manifests",
+        )?,
+        None => check(false, "existing folder untouched by bad manifests")?,
+    }
+    n = n + 4;
+
+    // Folder entrances are only load_folder / add.
+    expect_err(
+        server.register_catalog_entry(
+            "other",
+            "loaded-folder",
+            sample_metadata(hair_a.as_slice(), Vec::new()),
+        ),
+        "catalog registration of a folder",
+    )?;
+    expect_err(
+        server.register_loader(LoaderDescriptor {
+            name: "folder-file-loader",
+            asset_type_id: LOADED_FOLDER_TYPE_ID,
+            asset_type_name: LOADED_FOLDER_TYPE_NAME,
+            extensions: &["folder"],
+            load: erased_load::<PackedLoader<LoadedFolderAsset>>,
+        }),
+        "file loader for loaded-folder",
+    )?;
+    expect_err(
+        server.load::<LoadedFolder>("packs"),
+        "load folder as a file asset",
+    )?;
+    n = n + 3;
+
+    // Packed codec: uuid members round-trip; malformed payloads
+    // (header, count, duplicate, nested, unknown type) are loud.
+    let uuid_folder = LoadedFolder::new({
+        let mut v: Vec<UntypedHandle> = Vec::new();
+        v.push(UntypedHandle::Uuid {
+            type_id: RigData::TYPE_ID,
+            uuid: 42,
+        });
+        v
+    });
+    let round_trip = LoadedFolder::decode(uuid_folder.encode().as_slice())?;
+    check(
+        ids_eq(&round_trip.ids(), &uuid_folder.ids()),
+        "folder codec uuid round-trip",
+    )?;
+    n = n + 1;
+    expect_err(
+        LoadedFolder::decode(util::bytes_of("loaded-folder/2\n0\n").as_slice()),
+        "folder codec bad header",
+    )?;
+    expect_err(
+        LoadedFolder::decode(
+            util::bytes_of("loaded-folder/1\n2\n1 0 0\n").as_slice(),
+        ),
+        "folder codec count mismatch",
+    )?;
+    expect_err(
+        LoadedFolder::decode(
+            util::bytes_of("loaded-folder/1\n2\n1 0 0\n1 0 0\n").as_slice(),
+        ),
+        "folder codec duplicate member",
+    )?;
+    expect_err(
+        LoadedFolder::decode(
+            util::bytes_of("loaded-folder/1\n1\n14 0 0\n").as_slice(),
+        ),
+        "folder codec nested folder member",
+    )?;
+    expect_err(
+        LoadedFolder::decode(
+            util::bytes_of("loaded-folder/1\n1\n99 0 0\n").as_slice(),
+        ),
+        "folder codec unknown member type",
+    )?;
+    n = n + 5;
+
+    Ok(n)
+}
