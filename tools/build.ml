@@ -34,7 +34,9 @@ let () =
   ignore (Sys.command "mkdir -p build");
   let args =
     [ rattle; "build"; "--crate-name"; "hb_cli"; "--output"; out;
-      "--unproved"; "-O2"; "-j"; "2";
+      "--unproved"; (* dev build, no -O3: O3 miscompiled hb_domain sha256 (odd state
+         words truncated, verified 2026-12-29); rattle has no -j flag:
+         one serial invocation = low concurrency *)
       "--library-crates"; "core,os,global,access,alloc,heap,std";
       "core=" ^ lib ^ "/core/src/lib.rt";
       "os=" ^ lib ^ "/os/src/lib.rt,core";

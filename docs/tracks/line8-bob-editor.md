@@ -179,3 +179,17 @@ undo 溢出计数、只读 grant 调 human_build 拒绝、超限输入拒绝、
 - doctor 版本漂移仍为子串包含判断（tested 1.3.3），bob version
   输出格式未实测，精确解析待 P3。
 - 未编译（任务禁令）：新增探针为代码内断言，P3 验证。
+
+### P3 编译验证（2026-12-29）
+- 全仓 Rattle 编译通过：`ocaml tools/build.ml build/hb_cli`
+  （--unproved 不查证明，dev 构建；-O3 误编译 hb_domain sha256
+  奇数状态字截断，已实测对照，build.ml 钉死不用 -O3）。
+- `--selftest` 全 crate 接线真跑全绿：hb_ecs 62 / hb_math 16 /
+  hb_anim 19 / hb_domain 33 / hb_tools 26 / eye 0 failures /
+  hair 11 / clothing 8 / material 15 / hb_app 24 / hb_asset 71 /
+  hb_plugins_bob ok。
+- std::process::Command 见证结论：Rattle std 无子进程 API
+  （process 只有 exit/id/ExitCode），hb_cli spawn bob 为
+  **blocked**，大声失败不假输出；出路为 OCaml 协助脚本驱动
+  bob（AGENTS.md）或等 Rattle 开 spawn 面。doctor/spec/build
+  因此当前在 spawn 处 loud blocked，bob smoke 待此解。
