@@ -1,0 +1,328 @@
+// Driver boundary + InputPlugin aggregate. bevy_input's
+// InputPlugin registers the keyboard/mouse/gamepad/touch/
+// gesture/unified resources and PreUpdate systems; the actual
+// event production lives in bevy_winit / bevy_gilrs, which
+// AGENTS.md excludes as platform surface. Here the OCaml
+// driver owns capture and feeds decoded events per frame;
+// InputState is the aggregate resource set and apply_frame is
+// the PreUpdate step, in bevy's plugin order (keyboard, mouse,
+// gamepad, touch; gestures/unified are pass-through messages).
+//
+// Blocked honesty: capture, focus detection, gesture
+// recognition, rumble motors, and clipboard are not in this
+// crate and are listed by blocked_capture() so no consumer
+// mistakes fed events for a working window. bob has no input
+// surface either; nothing here drives bob.
+
+use crate::error::{InputError, InputResult};
+use crate::gamepad::{GamepadRumbleRequest, RawGamepadEvent};
+use crate::gamepad_process::{process_frame, GamepadSlot, ProcessedGamepadFrame};
+use crate::gestures_unified::{
+    DoubleTapGesture, InputMessage, PanGesture, PinchGesture, RotationGesture,
+};
+use crate::keyboard::{KeyboardInput, KeyboardState};
+use crate::mouse::{MouseButtonInput, MouseMotion, MouseState, MouseWheel};
+use crate::touch::{TouchInput, Touches};
+
+/// bevy InputPlugin feature switches, as data: which device
+/// families the driver will feed. Feeding events for a disabled
+/// family is a loud error, not a silent ignore.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputPlugin {
+    pub keyboard: bool,
+    pub mouse: bool,
+    pub gamepad: bool,
+    pub touch: bool,
+    pub gestures: bool,
+    pub unified: bool,
+}
+
+impl InputPlugin {
+    /// bevy default features: all families on.
+    pub fn default() -> InputPlugin {
+        InputPlugin {
+            keyboard: true,
+            mouse: true,
+            gamepad: true,
+            touch: true,
+            gestures: true,
+            unified: true,
+        }
+    }
+}
+
+/// Capture/execution steps this crate cannot perform, named so
+/// no consumer can mistake the event surface for a window.
+pub fn blocked_capture() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    out.push("window_event_capture (winit excluded; OCaml driver feeds events)");
+    out.push("keyboard_layout_mapping (driver supplies logical Key + text)");
+    out.push("gamepad_device_enumeration (gilrs excluded; driver feeds raw events)");
+    out.push("touch_device_capture (driver feeds TouchInput)");
+    out.push("gesture_recognition (driver feeds gesture values)");
+    out.push("focus_detection (driver signals KeyboardFocusLost)");
+    out.push("rumble_motor_execution (requests are data for the driver)");
+    out.push("clipboard (bevy_clipboard excluded as platform surface)");
+    out
+}
+
+/// One frame of driver-fed events.
+#[derive(Drop, Clone, Debug)]
+pub struct FrameInput {
+    pub keyboard: Vec<KeyboardInput>,
+    pub keyboard_focus_lost: bool,
+    pub mouse_buttons: Vec<MouseButtonInput>,
+    pub mouse_motions: Vec<MouseMotion>,
+    pub mouse_wheels: Vec<MouseWheel>,
+    pub gamepad_raw: Vec<RawGamepadEvent>,
+    pub touches: Vec<TouchInput>,
+    pub pinch_gestures: Vec<PinchGesture>,
+    pub rotation_gestures: Vec<RotationGesture>,
+    pub double_tap_gestures: Vec<DoubleTapGesture>,
+    pub pan_gestures: Vec<PanGesture>,
+    pub unified: Vec<InputMessage>,
+}
+
+impl FrameInput {
+    pub fn empty() -> FrameInput {
+        FrameInput {
+            keyboard: Vec::new(),
+            keyboard_focus_lost: false,
+            mouse_buttons: Vec::new(),
+            mouse_motions: Vec::new(),
+            mouse_wheels: Vec::new(),
+            gamepad_raw: Vec::new(),
+            touches: Vec::new(),
+            pinch_gestures: Vec::new(),
+            rotation_gestures: Vec::new(),
+            double_tap_gestures: Vec::new(),
+            pan_gestures: Vec::new(),
+            unified: Vec::new(),
+        }
+    }
+}
+
+/// The aggregate input resources (bevy InputPlugin's inserts).
+#[derive(Drop, Clone, Debug)]
+pub struct InputState {
+    pub plugin: InputPlugin,
+    pub keyboard: KeyboardState,
+    pub mouse: MouseState,
+    pub gamepads: Vec<GamepadSlot>,
+    pub touches: Touches,
+    /// Rumble requests queued for the driver this frame.
+    pub rumble_requests: Vec<GamepadRumbleRequest>,
+}
+
+impl InputState {
+    pub fn new(plugin: InputPlugin) -> InputState {
+        InputState {
+            plugin,
+            keyboard: KeyboardState::default(),
+            mouse: MouseState::default(),
+            gamepads: Vec::new(),
+            touches: Touches::default(),
+            rumble_requests: Vec::new(),
+        }
+    }
+
+    pub fn default() -> InputState {
+        InputState::new(InputPlugin::default())
+    }
+
+    /// Queue a rumble request for the driver. Validated here;
+    /// executed (or not) by the driver, never by this crate.
+    pub fn request_rumble(
+        &mut self,
+        request: GamepadRumbleRequest,
+    ) -> InputResult<()> {
+        if !self.plugin.gamepad {
+            return Err(InputError::new("rumble requested but gamepad disabled"));
+        }
+        request.validate()?;
+        let mut known = false;
+        let mut i = 0;
+        while i < self.gamepads.len() {
+            if self.gamepads[i].entity == request.gamepad() {
+                known = true;
+            }
+            i += 1;
+        }
+        if !known {
+            return Err(InputError::new("rumble requested for unknown gamepad"));
+        }
+        self.rumble_requests.push(request);
+        Ok(())
+    }
+
+    /// PreUpdate step: validate feature switches and gesture/
+    /// unified payloads, then apply each family in plugin
+    /// order. Returns the processed gamepad frame (empty when
+    /// gamepad is disabled and no raw events were fed).
+    pub fn apply_frame(
+        &mut self,
+        frame: &FrameInput,
+    ) -> InputResult<ProcessedGamepadFrame> {
+        if !self.plugin.keyboard
+            && (!frame.keyboard.is_empty() || frame.keyboard_focus_lost)
+        {
+            return Err(InputError::new("keyboard events fed but keyboard disabled"));
+        }
+        if !self.plugin.mouse
+            && (!frame.mouse_buttons.is_empty()
+                || !frame.mouse_motions.is_empty()
+                || !frame.mouse_wheels.is_empty())
+        {
+            return Err(InputError::new("mouse events fed but mouse disabled"));
+        }
+        if !self.plugin.gamepad && !frame.gamepad_raw.is_empty() {
+            return Err(InputError::new("gamepad events fed but gamepad disabled"));
+        }
+        if !self.plugin.touch && !frame.touches.is_empty() {
+            return Err(InputError::new("touch events fed but touch disabled"));
+        }
+        if !self.plugin.gestures
+            && (!frame.pinch_gestures.is_empty()
+                || !frame.rotation_gestures.is_empty()
+                || !frame.double_tap_gestures.is_empty()
+                || !frame.pan_gestures.is_empty())
+        {
+            return Err(InputError::new("gesture events fed but gestures disabled"));
+        }
+        if !self.plugin.unified && !frame.unified.is_empty() {
+            return Err(InputError::new("unified messages fed but unified disabled"));
+        }
+        let mut g = 0;
+        while g < frame.pinch_gestures.len() {
+            frame.pinch_gestures[g].validate()?;
+            g += 1;
+        }
+        let mut r = 0;
+        while r < frame.rotation_gestures.len() {
+            frame.rotation_gestures[r].validate()?;
+            r += 1;
+        }
+        let mut p = 0;
+        while p < frame.pan_gestures.len() {
+            frame.pan_gestures[p].validate()?;
+            p += 1;
+        }
+        let mut u = 0;
+        while u < frame.unified.len() {
+            frame.unified[u].validate()?;
+            u += 1;
+        }
+        if self.plugin.keyboard {
+            self.keyboard
+                .apply_frame(&frame.keyboard, frame.keyboard_focus_lost)?;
+        }
+        if self.plugin.mouse {
+            self.mouse.apply_frame(
+                &frame.mouse_buttons,
+                &frame.mouse_motions,
+                &frame.mouse_wheels,
+            )?;
+        }
+        let processed = if self.plugin.gamepad {
+            process_frame(&mut self.gamepads, &frame.gamepad_raw)?
+        } else {
+            ProcessedGamepadFrame {
+                events: Vec::new(),
+                button_state_events: Vec::new(),
+                dropped_unknown: 0,
+                suppressed_by_threshold: 0,
+            }
+        };
+        if self.plugin.touch {
+            self.touches.apply_frame(&frame.touches)?;
+        }
+        Ok(processed)
+    }
+}
+
+pub fn selftest() -> InputResult<usize> {
+    use crate::button_input::ButtonState;
+    use crate::gamepad::{
+        GamepadButton, GamepadConnection, GamepadConnectionEvent,
+        GamepadRumbleIntensity, RawGamepadButtonChangedEvent,
+    };
+    use crate::key_code::KeyCode;
+    use crate::logical_key::Key;
+    use crate::mouse::MouseButton;
+    let mut passed = 0usize;
+    if blocked_capture().len() != 8 {
+        return Err(InputError::new("selftest: blocked capture list wrong"));
+    }
+    passed += 1;
+    let mut state = InputState::default();
+    let mut frame = FrameInput::empty();
+    frame.keyboard.push(KeyboardInput {
+        key_code: KeyCode::KeyW,
+        logical_key: Key::character("w"),
+        state: ButtonState::Pressed,
+        text: None,
+        repeat: false,
+        window: 1,
+        timestamp_micros: 1000,
+    });
+    frame.mouse_buttons.push(MouseButtonInput {
+        button: MouseButton::Left,
+        state: ButtonState::Pressed,
+        window: 1,
+        timestamp_micros: 1000,
+    });
+    frame.gamepad_raw.push(RawGamepadEvent::Connection(
+        GamepadConnectionEvent::new(
+            7,
+            GamepadConnection::Connected {
+                name: crate::error::str_of("pad"),
+                vendor_id: None,
+                product_id: None,
+            },
+            1000,
+        ),
+    ));
+    frame.gamepad_raw.push(RawGamepadEvent::Button(
+        RawGamepadButtonChangedEvent::new(7, GamepadButton::South, 1.0, 2000),
+    ));
+    let processed = state.apply_frame(&frame)?;
+    if !state.keyboard.keycode.just_pressed(KeyCode::KeyW)
+        || !state.mouse.buttons.just_pressed(MouseButton::Left)
+        || state.gamepads.len() != 1
+        || processed.events.len() != 2
+        || !state.gamepads[0].gamepad.just_pressed(GamepadButton::South)
+    {
+        return Err(InputError::new("selftest: aggregate frame wrong"));
+    }
+    passed += 1;
+    state.request_rumble(GamepadRumbleRequest::Add {
+        duration_micros: 100_000,
+        intensity: GamepadRumbleIntensity::MAX,
+        gamepad: 7,
+    })?;
+    if state.rumble_requests.len() != 1 {
+        return Err(InputError::new("selftest: rumble queue wrong"));
+    }
+    passed += 1;
+    // Negative probes: events for a disabled family, rumble
+    // for unknown gamepad, NaN gesture payload.
+    let mut no_keyboard = InputPlugin::default();
+    no_keyboard.keyboard = false;
+    let mut restricted = InputState::new(no_keyboard);
+    if restricted.apply_frame(&frame).is_ok() {
+        return Err(InputError::new("selftest: disabled keyboard accepted events"));
+    }
+    if state
+        .request_rumble(GamepadRumbleRequest::Stop { gamepad: 99 })
+        .is_ok()
+    {
+        return Err(InputError::new("selftest: rumble for unknown gamepad accepted"));
+    }
+    let mut bad_gesture = FrameInput::empty();
+    bad_gesture.pinch_gestures.push(PinchGesture(f64::NAN));
+    if state.apply_frame(&bad_gesture).is_ok() {
+        return Err(InputError::new("selftest: NaN gesture accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

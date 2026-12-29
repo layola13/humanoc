@@ -1,0 +1,410 @@
+// gamepad_connection_system + gamepad_event_processing_system
+// as data transforms, copied from bevy_input gamepad.rs
+// (MIT/Apache-2.0, attribution in
+// docs/tracks/line15-audio-input.md). Raw events from the
+// OCaml driver go in; processed GamepadEvent /
+// GamepadButtonStateChangedEvent streams and updated Gamepad
+// state come out. No device is touched here.
+//
+// Semantics preserved from upstream, including the sharp
+// edges: digital just_* sets clear at frame start for every
+// known gamepad; axis/button events for unknown gamepads are
+// dropped (bevy `continue`s); sub-threshold changes emit
+// nothing and do not update analog storage; analog storage
+// keeps the RAW value while emitted events carry the scaled
+// value; button digital state flips only outside the
+// hysteresis band, and the analog event's state field reports
+// the post-update digital state. Connection events pass
+// through to the processed stream and create/remove the
+// Gamepad entry (bevy inserts/removes the component; a
+// disconnect for an unknown id warns upstream, here it is
+// counted in dropped_unknown so it is never silent).
+
+use crate::button_input::ButtonState;
+use crate::error::{InputError, InputResult};
+use crate::gamepad::{
+    Gamepad, GamepadAxisChangedEvent, GamepadButtonChangedEvent,
+    GamepadButtonStateChangedEvent, GamepadConnection, GamepadEvent, GamepadInput,
+    RawGamepadEvent,
+};
+use crate::gamepad_settings::GamepadSettings;
+
+/// One known gamepad: entity id, state, settings (bevy query
+/// row of (&mut Gamepad, &GamepadSettings) plus Name).
+#[derive(Drop, Clone, Debug)]
+pub struct GamepadSlot {
+    pub entity: u64,
+    pub gamepad: Gamepad,
+    pub settings: GamepadSettings,
+}
+
+/// Output of one processing frame.
+#[derive(Drop, Clone, Debug)]
+pub struct ProcessedGamepadFrame {
+    /// bevy GamepadEvent stream (connection + analog button +
+    /// axis), in raw-event order.
+    pub events: Vec<GamepadEvent>,
+    /// bevy GamepadButtonStateChangedEvent stream (digital
+    /// flips only).
+    pub button_state_events: Vec<GamepadButtonStateChangedEvent>,
+    /// Raw events dropped because the gamepad id is unknown
+    /// (bevy drops silently; counted here).
+    pub dropped_unknown: usize,
+    /// Raw events suppressed by settings thresholds.
+    pub suppressed_by_threshold: usize,
+}
+
+fn slot_index(slots: &Vec<GamepadSlot>, entity: u64) -> Option<usize> {
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].entity == entity {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One frame of bevy's two gamepad systems over the slot set.
+/// Validates every raw event before mutating any slot.
+pub fn process_frame(
+    slots: &mut Vec<GamepadSlot>,
+    raw_events: &[RawGamepadEvent],
+) -> InputResult<ProcessedGamepadFrame> {
+    let mut v = 0;
+    while v < raw_events.len() {
+        raw_events[v].validate()?;
+        if v > 0
+            && raw_events[v].timestamp_micros() < raw_events[v - 1].timestamp_micros()
+        {
+            return Err(InputError::new(
+                "raw gamepad event timestamps decrease within frame",
+            ));
+        }
+        v += 1;
+    }
+    let mut s = 0;
+    while s < slots.len() {
+        slots[s].gamepad.digital_mut().clear();
+        s += 1;
+    }
+    let mut out = ProcessedGamepadFrame {
+        events: Vec::new(),
+        button_state_events: Vec::new(),
+        dropped_unknown: 0,
+        suppressed_by_threshold: 0,
+    };
+    let mut i = 0;
+    while i < raw_events.len() {
+        match &raw_events[i] {
+            RawGamepadEvent::Connection(event) => {
+                match &event.connection {
+                    GamepadConnection::Connected {
+                        name,
+                        vendor_id,
+                        product_id,
+                    } => {
+                        let gamepad =
+                            Gamepad::connected(name.as_str(), *vendor_id, *product_id);
+                        match slot_index(slots, event.gamepad) {
+                            Some(idx) => slots[idx].gamepad = gamepad,
+                            None => slots.push(GamepadSlot {
+                                entity: event.gamepad,
+                                gamepad,
+                                settings: GamepadSettings::default(),
+                            }),
+                        }
+                    }
+                    GamepadConnection::Disconnected => {
+                        match slot_index(slots, event.gamepad) {
+                            Some(idx) => {
+                                let mut j = idx;
+                                while j + 1 < slots.len() {
+                                    slots[j] = slots[j + 1].clone();
+                                    j += 1;
+                                }
+                                slots.pop();
+                            }
+                            None => out.dropped_unknown += 1,
+                        }
+                    }
+                }
+                out.events.push(GamepadEvent::Connection(event.clone()));
+            }
+            RawGamepadEvent::Axis(event) => {
+                match slot_index(slots, event.gamepad) {
+                    None => out.dropped_unknown += 1,
+                    Some(idx) => {
+                        let settings =
+                            slots[idx].settings.get_axis_settings(event.axis);
+                        let old = slots[idx].gamepad.get_axis(event.axis);
+                        match settings.filter(event.value, old) {
+                            None => out.suppressed_by_threshold += 1,
+                            Some(scaled) => {
+                                slots[idx]
+                                    .gamepad
+                                    .analog_mut()
+                                    .set(GamepadInput::Axis(event.axis), event.value)?;
+                                out.events.push(GamepadEvent::Axis(
+                                    GamepadAxisChangedEvent::new(
+                                        event.gamepad,
+                                        event.axis,
+                                        scaled,
+                                        event.timestamp_micros,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            RawGamepadEvent::Button(event) => {
+                match slot_index(slots, event.gamepad) {
+                    None => out.dropped_unknown += 1,
+                    Some(idx) => {
+                        let axis_settings = slots[idx]
+                            .settings
+                            .get_button_axis_settings(event.button);
+                        let old = slots[idx].gamepad.get_button(event.button);
+                        match axis_settings.filter(event.value, old) {
+                            None => out.suppressed_by_threshold += 1,
+                            Some(scaled) => {
+                                let button_settings = slots[idx]
+                                    .settings
+                                    .get_button_settings(event.button);
+                                slots[idx].gamepad.analog_mut().set(
+                                    GamepadInput::Button(event.button),
+                                    event.value,
+                                )?;
+                                if button_settings.is_released(event.value) {
+                                    if slots[idx].gamepad.pressed(event.button) {
+                                        out.button_state_events.push(
+                                            GamepadButtonStateChangedEvent::new(
+                                                event.gamepad,
+                                                event.button,
+                                                ButtonState::Released,
+                                                event.timestamp_micros,
+                                            ),
+                                        );
+                                    }
+                                    slots[idx]
+                                        .gamepad
+                                        .digital_mut()
+                                        .release(event.button);
+                                } else if button_settings.is_pressed(event.value) {
+                                    if !slots[idx].gamepad.pressed(event.button) {
+                                        out.button_state_events.push(
+                                            GamepadButtonStateChangedEvent::new(
+                                                event.gamepad,
+                                                event.button,
+                                                ButtonState::Pressed,
+                                                event.timestamp_micros,
+                                            ),
+                                        );
+                                    }
+                                    slots[idx]
+                                        .gamepad
+                                        .digital_mut()
+                                        .press(event.button);
+                                }
+                                let state =
+                                    if slots[idx].gamepad.pressed(event.button) {
+                                        ButtonState::Pressed
+                                    } else {
+                                        ButtonState::Released
+                                    };
+                                out.events.push(GamepadEvent::Button(
+                                    GamepadButtonChangedEvent::new(
+                                        event.gamepad,
+                                        event.button,
+                                        state,
+                                        scaled,
+                                        event.timestamp_micros,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn selftest() -> InputResult<usize> {
+    use crate::error::str_of;
+    use crate::gamepad::{
+        GamepadAxis, GamepadButton, GamepadConnectionEvent,
+        RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent,
+    };
+    let mut passed = 0usize;
+    let mut slots: Vec<GamepadSlot> = Vec::new();
+    let mut frame: Vec<RawGamepadEvent> = Vec::new();
+    frame.push(RawGamepadEvent::Connection(GamepadConnectionEvent::new(
+        7,
+        GamepadConnection::Connected {
+            name: str_of("pad"),
+            vendor_id: Some(1),
+            product_id: Some(2),
+        },
+        1000,
+    )));
+    // South to 0.9: past press threshold 0.75, digital flip +
+    // analog event scaled (0.9-0.05)/0.9.
+    frame.push(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+        7,
+        GamepadButton::South,
+        0.9,
+        2000,
+    )));
+    // LeftStickX to 0.43 with default axis settings (deadzone
+    // 0.05, livezone 1.0): scaled (0.43-0.05)/0.95.
+    frame.push(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+        7,
+        GamepadAxis::LeftStickX,
+        0.43,
+        3000,
+    )));
+    // Unknown gamepad axis event: dropped and counted.
+    frame.push(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+        99,
+        GamepadAxis::LeftStickX,
+        0.5,
+        4000,
+    )));
+    let out = process_frame(&mut slots, &frame)?;
+    if slots.len() != 1 || out.events.len() != 3
+        || out.button_state_events.len() != 1
+        || out.button_state_events[0].state != ButtonState::Pressed
+        || out.dropped_unknown != 1
+        || !slots[0].gamepad.pressed(GamepadButton::South)
+        || !slots[0].gamepad.just_pressed(GamepadButton::South)
+    {
+        return Err(InputError::new("selftest: gamepad process frame wrong"));
+    }
+    match &out.events[1] {
+        GamepadEvent::Button(e) => {
+            if e.state != ButtonState::Pressed
+                || (e.value - 0.9444444).abs() > 1e-6
+            {
+                return Err(InputError::new("selftest: analog button event wrong"));
+            }
+        }
+        _ => return Err(InputError::new("selftest: event order wrong")),
+    }
+    match &out.events[2] {
+        GamepadEvent::Axis(e) => {
+            if (e.value - 0.4).abs() > 1e-9 {
+                return Err(InputError::new("selftest: axis event scaling wrong"));
+            }
+        }
+        _ => return Err(InputError::new("selftest: event order wrong")),
+    }
+    // Analog storage keeps the raw value, not the scaled one.
+    if slots[0].gamepad.get_button(GamepadButton::South) != Some(0.9)
+        || slots[0].gamepad.get_axis(GamepadAxis::LeftStickX) != Some(0.43)
+    {
+        return Err(InputError::new("selftest: analog raw storage wrong"));
+    }
+    passed += 1;
+    // Hysteresis: 0.7 is inside (0.65, 0.75), state holds
+    // pressed, no digital event; 0.6 releases.
+    let mut frame2: Vec<RawGamepadEvent> = Vec::new();
+    frame2.push(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+        7,
+        GamepadButton::South,
+        0.7,
+        5000,
+    )));
+    let out2 = process_frame(&mut slots, &frame2)?;
+    if out2.button_state_events.len() != 0
+        || !slots[0].gamepad.pressed(GamepadButton::South)
+        || slots[0].gamepad.just_pressed(GamepadButton::South)
+    {
+        return Err(InputError::new("selftest: hysteresis hold wrong"));
+    }
+    let mut frame3: Vec<RawGamepadEvent> = Vec::new();
+    frame3.push(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+        7,
+        GamepadButton::South,
+        0.6,
+        6000,
+    )));
+    // Sub-threshold axis wiggle: suppressed, storage untouched.
+    frame3.push(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+        7,
+        GamepadAxis::LeftStickX,
+        0.435,
+        7000,
+    )));
+    let out3 = process_frame(&mut slots, &frame3)?;
+    if out3.button_state_events.len() != 1
+        || out3.button_state_events[0].state != ButtonState::Released
+        || slots[0].gamepad.pressed(GamepadButton::South)
+        || !slots[0].gamepad.just_released(GamepadButton::South)
+        || out3.suppressed_by_threshold != 1
+        || slots[0].gamepad.get_axis(GamepadAxis::LeftStickX) != Some(0.43)
+    {
+        return Err(InputError::new("selftest: release/suppression wrong"));
+    }
+    passed += 1;
+    // Disconnect removes the slot; second disconnect counts as
+    // dropped_unknown instead of vanishing silently.
+    let mut frame4: Vec<RawGamepadEvent> = Vec::new();
+    frame4.push(RawGamepadEvent::Connection(GamepadConnectionEvent::new(
+        7,
+        GamepadConnection::Disconnected,
+        8000,
+    )));
+    frame4.push(RawGamepadEvent::Connection(GamepadConnectionEvent::new(
+        7,
+        GamepadConnection::Disconnected,
+        9000,
+    )));
+    let out4 = process_frame(&mut slots, &frame4)?;
+    if slots.len() != 0 || out4.dropped_unknown != 1 || out4.events.len() != 2 {
+        return Err(InputError::new("selftest: disconnect handling wrong"));
+    }
+    passed += 1;
+    // Negative probes: NaN raw value and decreasing timestamps
+    // reject the whole frame before mutation.
+    let mut bad: Vec<RawGamepadEvent> = Vec::new();
+    bad.push(RawGamepadEvent::Connection(GamepadConnectionEvent::new(
+        8,
+        GamepadConnection::Connected {
+            name: str_of("pad2"),
+            vendor_id: None,
+            product_id: None,
+        },
+        10000,
+    )));
+    bad.push(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(
+        8,
+        GamepadButton::East,
+        f64::NAN,
+        11000,
+    )));
+    if process_frame(&mut slots, &bad).is_ok() || slots.len() != 0 {
+        return Err(InputError::new("selftest: NaN raw event applied"));
+    }
+    let mut backwards: Vec<RawGamepadEvent> = Vec::new();
+    backwards.push(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+        8,
+        GamepadAxis::LeftZ,
+        0.1,
+        20000,
+    )));
+    backwards.push(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
+        8,
+        GamepadAxis::LeftZ,
+        0.2,
+        19000,
+    )));
+    if process_frame(&mut slots, &backwards).is_ok() {
+        return Err(InputError::new("selftest: decreasing timestamps accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

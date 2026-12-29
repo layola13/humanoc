@@ -1,0 +1,453 @@
+// TouchInput / TouchPhase / ForceTouch / Touch / Touches +
+// touch_screen_input_system, interface semantics copied from
+// bevy_input touch.rs (MIT/Apache-2.0, attribution in
+// docs/tracks/line15-audio-input.md). The OCaml driver decodes
+// platform touch events; capture is registered blocked in
+// driver.rt. TouchPhase is also reused by MouseWheel for
+// trackpad scroll phases, as upstream.
+//
+// Deviations registered in the track doc: HashMap becomes
+// insertion-ordered Vec pairs (deterministic first_pressed_
+// position; bevy's is arbitrary), Vec2 is an (f64,f64) tuple,
+// window Entity is a u64 id, timestamps are microseconds.
+// process_touch_event is pub here (private upstream) so the
+// driver boundary can be tested; apply_frame is the system.
+
+use crate::error::{check_finite, check_finite2, InputError, InputResult};
+
+/// Phase of a touch (bevy TouchPhase).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TouchPhase {
+    Started,
+    Moved,
+    Ended,
+    Canceled,
+}
+
+/// Touch force information (bevy ForceTouch).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ForceTouch {
+    Calibrated {
+        force: f64,
+        max_possible_force: f64,
+        altitude_angle: Option<f64>,
+    },
+    Normalized(f64),
+}
+
+impl ForceTouch {
+    pub fn validate(&self) -> InputResult<()> {
+        match *self {
+            ForceTouch::Calibrated {
+                force,
+                max_possible_force,
+                altitude_angle,
+            } => {
+                check_finite("touch force", force)?;
+                if force < 0.0 {
+                    return Err(InputError::new("touch force is negative"));
+                }
+                if !(max_possible_force > 0.0 && max_possible_force.is_finite()) {
+                    return Err(InputError::new(
+                        "touch max_possible_force not positive finite",
+                    ));
+                }
+                if let Some(angle) = altitude_angle {
+                    check_finite("touch altitude_angle", angle)?;
+                }
+                Ok(())
+            }
+            ForceTouch::Normalized(v) => {
+                if v >= 0.0 && v <= 1.0 {
+                    Ok(())
+                } else {
+                    Err(InputError::new("normalized touch force out of [0,1]"))
+                }
+            }
+        }
+    }
+}
+
+/// A touch input event (bevy TouchInput).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchInput {
+    pub phase: TouchPhase,
+    pub position: (f64, f64),
+    pub window: u64,
+    pub force: Option<ForceTouch>,
+    pub id: u64,
+    pub timestamp_micros: u64,
+}
+
+impl TouchInput {
+    pub fn validate(&self) -> InputResult<()> {
+        check_finite2("touch position", self.position)?;
+        if let Some(force) = self.force {
+            force.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// A tracked touch (bevy Touch): start/previous/current
+/// position and force.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    id: u64,
+    start_position: (f64, f64),
+    start_force: Option<ForceTouch>,
+    previous_position: (f64, f64),
+    previous_force: Option<ForceTouch>,
+    position: (f64, f64),
+    force: Option<ForceTouch>,
+}
+
+impl Touch {
+    pub fn from_input(input: &TouchInput) -> Touch {
+        Touch {
+            id: input.id,
+            start_position: input.position,
+            start_force: input.force,
+            previous_position: input.position,
+            previous_force: input.force,
+            position: input.position,
+            force: input.force,
+        }
+    }
+
+    /// Movement since last frame (bevy delta).
+    pub fn delta(&self) -> (f64, f64) {
+        (
+            self.position.0 - self.previous_position.0,
+            self.position.1 - self.previous_position.1,
+        )
+    }
+
+    /// Movement since the touch started (bevy distance).
+    pub fn distance(&self) -> (f64, f64) {
+        (
+            self.position.0 - self.start_position.0,
+            self.position.1 - self.start_position.1,
+        )
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn start_position(&self) -> (f64, f64) {
+        self.start_position
+    }
+
+    pub fn start_force(&self) -> Option<ForceTouch> {
+        self.start_force
+    }
+
+    pub fn previous_position(&self) -> (f64, f64) {
+        self.previous_position
+    }
+
+    pub fn previous_force(&self) -> Option<ForceTouch> {
+        self.previous_force
+    }
+
+    pub fn position(&self) -> (f64, f64) {
+        self.position
+    }
+
+    pub fn force(&self) -> Option<ForceTouch> {
+        self.force
+    }
+}
+
+fn find(touches: &Vec<Touch>, id: u64) -> Option<usize> {
+    let mut i = 0;
+    while i < touches.len() {
+        if touches[i].id == id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn upsert(touches: &mut Vec<Touch>, touch: Touch) {
+    match find(touches, touch.id) {
+        Some(i) => touches[i] = touch,
+        None => touches.push(touch),
+    }
+}
+
+fn take(touches: &mut Vec<Touch>, id: u64) -> Option<Touch> {
+    match find(touches, id) {
+        Some(i) => {
+            let touch = touches[i];
+            let mut j = i;
+            while j + 1 < touches.len() {
+                touches[j] = touches[j + 1];
+                j += 1;
+            }
+            touches.pop();
+            Some(touch)
+        }
+        None => None,
+    }
+}
+
+/// All tracked touches (bevy Touches resource).
+#[derive(Drop, Clone, Debug)]
+pub struct Touches {
+    pressed: Vec<Touch>,
+    just_pressed: Vec<Touch>,
+    just_released: Vec<Touch>,
+    just_canceled: Vec<Touch>,
+}
+
+impl Touches {
+    pub fn default() -> Touches {
+        Touches {
+            pressed: Vec::new(),
+            just_pressed: Vec::new(),
+            just_released: Vec::new(),
+            just_canceled: Vec::new(),
+        }
+    }
+
+    pub fn iter(&self) -> &Vec<Touch> {
+        &self.pressed
+    }
+
+    pub fn get_pressed(&self, id: u64) -> Option<Touch> {
+        match find(&self.pressed, id) {
+            Some(i) => Some(self.pressed[i]),
+            None => None,
+        }
+    }
+
+    pub fn any_just_pressed(&self) -> bool {
+        !self.just_pressed.is_empty()
+    }
+
+    pub fn release(&mut self, id: u64) {
+        if let Some(touch) = take(&mut self.pressed, id) {
+            upsert(&mut self.just_released, touch);
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        let mut i = 0;
+        while i < self.pressed.len() {
+            let touch = self.pressed[i];
+            upsert(&mut self.just_released, touch);
+            i += 1;
+        }
+        self.pressed.clear();
+    }
+
+    pub fn just_pressed(&self, id: u64) -> bool {
+        find(&self.just_pressed, id).is_some()
+    }
+
+    pub fn clear_just_pressed(&mut self, id: u64) -> bool {
+        take(&mut self.just_pressed, id).is_some()
+    }
+
+    pub fn iter_just_pressed(&self) -> &Vec<Touch> {
+        &self.just_pressed
+    }
+
+    pub fn get_released(&self, id: u64) -> Option<Touch> {
+        match find(&self.just_released, id) {
+            Some(i) => Some(self.just_released[i]),
+            None => None,
+        }
+    }
+
+    pub fn any_just_released(&self) -> bool {
+        !self.just_released.is_empty()
+    }
+
+    pub fn just_released(&self, id: u64) -> bool {
+        find(&self.just_released, id).is_some()
+    }
+
+    pub fn clear_just_released(&mut self, id: u64) -> bool {
+        take(&mut self.just_released, id).is_some()
+    }
+
+    pub fn iter_just_released(&self) -> &Vec<Touch> {
+        &self.just_released
+    }
+
+    pub fn any_just_canceled(&self) -> bool {
+        !self.just_canceled.is_empty()
+    }
+
+    pub fn just_canceled(&self, id: u64) -> bool {
+        find(&self.just_canceled, id).is_some()
+    }
+
+    pub fn clear_just_canceled(&mut self, id: u64) -> bool {
+        take(&mut self.just_canceled, id).is_some()
+    }
+
+    pub fn iter_just_canceled(&self) -> &Vec<Touch> {
+        &self.just_canceled
+    }
+
+    /// First pressed touch position, else first just-pressed
+    /// (bevy first_pressed_position; insertion order here).
+    pub fn first_pressed_position(&self) -> Option<(f64, f64)> {
+        if !self.pressed.is_empty() {
+            Some(self.pressed[0].position)
+        } else if !self.just_pressed.is_empty() {
+            Some(self.just_pressed[0].position)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.just_pressed.clear();
+        self.just_released.clear();
+        self.just_canceled.clear();
+    }
+
+    pub fn reset_all(&mut self) {
+        self.pressed.clear();
+        self.just_pressed.clear();
+        self.just_released.clear();
+        self.just_canceled.clear();
+    }
+
+    /// bevy process_touch_event, phase by phase. Moved for an
+    /// unknown id is ignored upstream (no pressed entry to
+    /// update); Ended/Canceled for an unknown id still record
+    /// a just_released/just_canceled touch built from the
+    /// event. Both preserved exactly.
+    pub fn process_touch_event(&mut self, event: &TouchInput) {
+        match event.phase {
+            TouchPhase::Started => {
+                upsert(&mut self.pressed, Touch::from_input(event));
+                upsert(&mut self.just_pressed, Touch::from_input(event));
+            }
+            TouchPhase::Moved => {
+                if let Some(i) = find(&self.pressed, event.id) {
+                    self.pressed[i].position = event.position;
+                    self.pressed[i].force = event.force;
+                }
+            }
+            TouchPhase::Ended => {
+                let touch = match take(&mut self.pressed, event.id) {
+                    Some(t) => t,
+                    None => Touch::from_input(event),
+                };
+                upsert(&mut self.just_released, touch);
+            }
+            TouchPhase::Canceled => {
+                let touch = match take(&mut self.pressed, event.id) {
+                    Some(t) => t,
+                    None => Touch::from_input(event),
+                };
+                upsert(&mut self.just_canceled, touch);
+            }
+        }
+    }
+
+    /// One frame of bevy touch_screen_input_system: clear
+    /// just_* sets; if any events arrived, snapshot previous
+    /// position/force for pressed touches; then process events
+    /// in order. Validates the batch before mutating.
+    pub fn apply_frame(&mut self, events: &[TouchInput]) -> InputResult<()> {
+        let mut i = 0;
+        while i < events.len() {
+            events[i].validate()?;
+            i += 1;
+        }
+        self.clear();
+        if !events.is_empty() {
+            let mut p = 0;
+            while p < self.pressed.len() {
+                self.pressed[p].previous_position = self.pressed[p].position;
+                self.pressed[p].previous_force = self.pressed[p].force;
+                p += 1;
+            }
+            let mut e = 0;
+            while e < events.len() {
+                self.process_touch_event(&events[e]);
+                e += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn touch_event(phase: TouchPhase, position: (f64, f64), id: u64) -> TouchInput {
+    TouchInput {
+        phase,
+        position,
+        window: 1,
+        force: None,
+        id,
+        timestamp_micros: 1000,
+    }
+}
+
+pub fn selftest() -> InputResult<usize> {
+    let mut passed = 0usize;
+    let mut touches = Touches::default();
+    let mut frame: Vec<TouchInput> = Vec::new();
+    frame.push(touch_event(TouchPhase::Started, (10.0, 20.0), 4));
+    touches.apply_frame(&frame)?;
+    if !touches.just_pressed(4) || touches.get_pressed(4).is_none()
+        || touches.first_pressed_position() != Some((10.0, 20.0))
+    {
+        return Err(InputError::new("selftest: touch start wrong"));
+    }
+    passed += 1;
+    let mut frame2: Vec<TouchInput> = Vec::new();
+    frame2.push(touch_event(TouchPhase::Moved, (13.0, 25.0), 4));
+    touches.apply_frame(&frame2)?;
+    let touch = match touches.get_pressed(4) {
+        Some(t) => t,
+        None => return Err(InputError::new("selftest: touch lost on move")),
+    };
+    if touches.just_pressed(4) || touch.delta() != (3.0, 5.0)
+        || touch.distance() != (3.0, 5.0)
+        || touch.previous_position() != (10.0, 20.0)
+    {
+        return Err(InputError::new("selftest: touch move wrong"));
+    }
+    passed += 1;
+    let mut frame3: Vec<TouchInput> = Vec::new();
+    frame3.push(touch_event(TouchPhase::Ended, (13.0, 25.0), 4));
+    frame3.push(touch_event(TouchPhase::Canceled, (0.0, 0.0), 9));
+    touches.apply_frame(&frame3)?;
+    if touches.get_pressed(4).is_some() || !touches.just_released(4)
+        || !touches.just_canceled(9) || touches.any_just_pressed()
+        || touches.first_pressed_position().is_some()
+    {
+        return Err(InputError::new("selftest: touch end/cancel wrong"));
+    }
+    passed += 1;
+    // Negative probes: NaN position, out-of-range normalized
+    // force, negative calibrated force; rejected batch leaves
+    // state untouched.
+    let mut bad: Vec<TouchInput> = Vec::new();
+    bad.push(touch_event(TouchPhase::Started, (f64::NAN, 0.0), 5));
+    if touches.apply_frame(&bad).is_ok() || touches.get_pressed(5).is_some()
+        || ForceTouch::Normalized(1.5).validate().is_ok()
+        || ForceTouch::Normalized(f64::NAN).validate().is_ok()
+        || ForceTouch::Calibrated {
+            force: -1.0,
+            max_possible_force: 10.0,
+            altitude_angle: None,
+        }
+        .validate()
+        .is_ok()
+    {
+        return Err(InputError::new("selftest: touch validation accepted bad value"));
+    }
+    passed += 1;
+    Ok(passed)
+}

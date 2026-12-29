@@ -1,0 +1,231 @@
+// KeyboardInput / KeyboardFocusLost + the keyboard_input_system
+// state update, copied from bevy_input keyboard.rs
+// (MIT/Apache-2.0, attribution in
+// docs/tracks/line15-audio-input.md). The OCaml driver decodes
+// platform key events into KeyboardInput; this module owns the
+// ButtonInput<KeyCode> + ButtonInput<Key> resources and their
+// per-frame update. Window capture itself is driver work,
+// registered blocked in driver.rt.
+//
+// Deviations registered in the track doc: window Entity is a
+// u64 id, timestamp is integer microseconds since startup,
+// SmolStr is String. apply_frame validates the whole batch
+// before mutating (atomic frame; bevy applies as it reads).
+// Focus loss releases only the KeyCode resource, exactly as
+// bevy's system does (the logical Key resource keeps its
+// pressed set upstream; preserved and named here, not silently
+// "fixed" into different semantics).
+
+use crate::button_input::{ButtonInput, ButtonState};
+use crate::error::{InputError, InputResult};
+use crate::key_code::KeyCode;
+use crate::logical_key::Key;
+
+/// A keyboard input event (bevy KeyboardInput).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct KeyboardInput {
+    /// Physical key location, layout-independent.
+    pub key_code: KeyCode,
+    /// Layout-aware logical key.
+    pub logical_key: Key,
+    pub state: ButtonState,
+    /// Text produced by the keypress, if any.
+    pub text: Option<String>,
+    /// True if this is an OS key-repeat event.
+    pub repeat: bool,
+    /// Window that received the input (driver-assigned id).
+    pub window: u64,
+    /// Microseconds since startup when the driver generated it.
+    pub timestamp_micros: u64,
+}
+
+impl KeyboardInput {
+    /// Driver-contract validation: a repeat event is by
+    /// definition a press; text only accompanies presses.
+    /// bevy trusts winit here; the driver boundary does not.
+    pub fn validate(&self) -> InputResult<()> {
+        if self.repeat && self.state != ButtonState::Pressed {
+            return Err(InputError::new("keyboard repeat event is not a press"));
+        }
+        if self.text.is_some() && self.state != ButtonState::Pressed {
+            return Err(InputError::new("keyboard text on a release event"));
+        }
+        if let Some(text) = &self.text {
+            if text.is_empty() {
+                return Err(InputError::new("keyboard text is empty string"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Window lost keyboard focus (bevy KeyboardFocusLost): cached
+/// presses must not stick across Alt-Tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyboardFocusLost;
+
+/// The two keyboard resources bevy's InputPlugin registers.
+#[derive(Drop, Clone, Debug)]
+pub struct KeyboardState {
+    pub keycode: ButtonInput<KeyCode>,
+    pub key: ButtonInput<Key>,
+}
+
+impl KeyboardState {
+    pub fn default() -> KeyboardState {
+        KeyboardState {
+            keycode: ButtonInput::default(),
+            key: ButtonInput::default(),
+        }
+    }
+
+    /// One frame of bevy keyboard_input_system: clear just_*
+    /// sets, apply events in order to both resources, then
+    /// focus-loss release_all on the KeyCode resource only
+    /// (upstream asymmetry, see module header). Timestamps must
+    /// be non-decreasing within the batch (driver contract).
+    pub fn apply_frame(
+        &mut self,
+        events: &[KeyboardInput],
+        focus_lost: bool,
+    ) -> InputResult<()> {
+        let mut i = 0;
+        while i < events.len() {
+            events[i].validate()?;
+            if i > 0 && events[i].timestamp_micros < events[i - 1].timestamp_micros {
+                return Err(InputError::new(
+                    "keyboard event timestamps decrease within frame",
+                ));
+            }
+            i += 1;
+        }
+        self.keycode.clear();
+        self.key.clear();
+        let mut j = 0;
+        while j < events.len() {
+            let event = &events[j];
+            match event.state {
+                ButtonState::Pressed => {
+                    self.keycode.press(event.key_code);
+                    self.key.press(event.logical_key.clone());
+                }
+                ButtonState::Released => {
+                    self.keycode.release(event.key_code);
+                    self.key.release(event.logical_key.clone());
+                }
+            }
+            j += 1;
+        }
+        if focus_lost {
+            self.keycode.release_all();
+        }
+        Ok(())
+    }
+}
+
+fn event(
+    key_code: KeyCode,
+    logical_key: Key,
+    state: ButtonState,
+    timestamp_micros: u64,
+) -> KeyboardInput {
+    KeyboardInput {
+        key_code,
+        logical_key,
+        state,
+        text: None,
+        repeat: false,
+        window: 1,
+        timestamp_micros,
+    }
+}
+
+pub fn selftest() -> InputResult<usize> {
+    let mut passed = 0usize;
+    let mut state = KeyboardState::default();
+    let mut frame: Vec<KeyboardInput> = Vec::new();
+    let mut press_a = event(KeyCode::KeyA, Key::character("a"), ButtonState::Pressed, 1000);
+    press_a.text = Some(crate::error::str_of("a"));
+    frame.push(press_a);
+    frame.push(event(
+        KeyCode::ShiftLeft,
+        Key::Shift,
+        ButtonState::Pressed,
+        2000,
+    ));
+    state.apply_frame(&frame, false)?;
+    if !state.keycode.pressed(KeyCode::KeyA)
+        || !state.keycode.just_pressed(KeyCode::KeyA)
+        || !state.key.pressed(Key::character("a"))
+        || !state.key.just_pressed(Key::Shift)
+    {
+        return Err(InputError::new("selftest: keyboard press frame wrong"));
+    }
+    passed += 1;
+    // Next frame: just_* cleared, held keys stay pressed,
+    // release registers just_released on both resources.
+    let mut frame2: Vec<KeyboardInput> = Vec::new();
+    frame2.push(event(
+        KeyCode::KeyA,
+        Key::character("a"),
+        ButtonState::Released,
+        3000,
+    ));
+    state.apply_frame(&frame2, false)?;
+    if state.keycode.pressed(KeyCode::KeyA)
+        || !state.keycode.just_released(KeyCode::KeyA)
+        || !state.key.just_released(Key::character("a"))
+        || !state.keycode.pressed(KeyCode::ShiftLeft)
+        || state.keycode.just_pressed(KeyCode::ShiftLeft)
+    {
+        return Err(InputError::new("selftest: keyboard release frame wrong"));
+    }
+    passed += 1;
+    // Focus loss: KeyCode resource releases all (just_released
+    // set), logical Key resource is untouched (bevy asymmetry).
+    let empty: Vec<KeyboardInput> = Vec::new();
+    state.apply_frame(&empty, true)?;
+    if state.keycode.pressed(KeyCode::ShiftLeft)
+        || !state.keycode.just_released(KeyCode::ShiftLeft)
+        || !state.key.pressed(Key::Shift)
+    {
+        return Err(InputError::new("selftest: keyboard focus loss wrong"));
+    }
+    passed += 1;
+    // Negative probes: repeat-release, text-on-release, empty
+    // text, decreasing timestamps; a rejected batch must not
+    // mutate state (atomic frame).
+    let mut bad = event(KeyCode::KeyB, Key::character("b"), ButtonState::Released, 4000);
+    bad.repeat = true;
+    let mut batch: Vec<KeyboardInput> = Vec::new();
+    batch.push(event(
+        KeyCode::KeyC,
+        Key::character("c"),
+        ButtonState::Pressed,
+        4000,
+    ));
+    batch.push(bad);
+    if state.apply_frame(&batch, false).is_ok()
+        || state.keycode.pressed(KeyCode::KeyC)
+    {
+        return Err(InputError::new("selftest: bad keyboard batch applied"));
+    }
+    let mut text_release = event(
+        KeyCode::KeyB,
+        Key::character("b"),
+        ButtonState::Released,
+        5000,
+    );
+    text_release.text = Some(crate::error::str_of("b"));
+    if text_release.validate().is_ok() {
+        return Err(InputError::new("selftest: text on release accepted"));
+    }
+    let mut backwards: Vec<KeyboardInput> = Vec::new();
+    backwards.push(event(KeyCode::KeyD, Key::character("d"), ButtonState::Pressed, 9000));
+    backwards.push(event(KeyCode::KeyE, Key::character("e"), ButtonState::Pressed, 8000));
+    if state.apply_frame(&backwards, false).is_ok() {
+        return Err(InputError::new("selftest: decreasing timestamps accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

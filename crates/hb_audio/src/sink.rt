@@ -1,0 +1,422 @@
+// AudioSink / SpatialAudioSink / AudioSinkPlayback, interface
+// semantics copied from bevy_audio sinks.rs (MIT/Apache-2.0,
+// attribution in docs/tracks/line15-audio-input.md). The trait
+// surface is: volume/set_volume, speed/set_speed, play, pause,
+// toggle_playback, is_paused, stop, empty, is_muted, mute,
+// unmute, toggle_mute, position, try_seek. Both sink kinds
+// share one state machine (SinkState); SpatialAudioSink adds
+// emitter/ear positions (set_emitter_position,
+// set_ears_position, set_listener_position).
+//
+// Execution honesty: this is the deterministic plan-side state
+// machine a driver would mirror, not a sound device. Position
+// advances only when the host calls advance(elapsed) with its
+// frame clock; no samples are produced and nothing is audible.
+// Mute semantics are bevy's exactly: mute stores the current
+// volume as managed_volume and zeroes the sink; set_volume
+// while muted updates the stored volume only; unmute restores
+// it. A drained Once sink stays empty: play() on an empty sink
+// is a loud error here (bevy silently does nothing and
+// documents that replay needs component re-insertion).
+
+use crate::error::{check_finite3, check_positive, AudioError, AudioResult};
+use crate::playback::PlaybackMode;
+use crate::volume::Volume;
+
+/// bevy re-exports rodio SeekError; flattened to the two failure
+/// shapes a plan can actually hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SeekError {
+    /// Seek target past the known end of the clip.
+    BeyondEnd,
+    /// Sink has no queued source (never started, stopped, or
+    /// finished a Once/Despawn/Remove pass).
+    Empty,
+}
+
+/// Shared sink state. `total_micros` is the per-pass play length
+/// (settings duration, or probed source duration minus start);
+/// None means unknown length, so the sink never finishes on its
+/// own and seek has no upper bound to check.
+#[derive(Clone, Copy, Debug)]
+pub struct SinkState {
+    pub mode: PlaybackMode,
+    pub volume: Volume,
+    pub managed_volume: Option<Volume>,
+    pub speed: f64,
+    pub paused: bool,
+    pub empty: bool,
+    pub position_micros: u64,
+    pub start_position_micros: u64,
+    pub total_micros: Option<u64>,
+    pub finished_passes: u64,
+}
+
+impl SinkState {
+    /// A queued sink as bevy's play system creates it: volume is
+    /// settings*global (already multiplied by the caller),
+    /// muted/paused applied, position at the start offset.
+    pub fn queued(
+        mode: PlaybackMode,
+        volume: Volume,
+        speed: f64,
+        paused: bool,
+        muted: bool,
+        start_position_micros: u64,
+        total_micros: Option<u64>,
+    ) -> AudioResult<SinkState> {
+        volume.validate()?;
+        check_positive("sink speed", speed)?;
+        if let Some(total) = total_micros {
+            if total == 0 {
+                return Err(AudioError::new("sink total duration is zero"));
+            }
+        }
+        let mut state = SinkState {
+            mode,
+            volume,
+            managed_volume: None,
+            speed,
+            paused,
+            empty: false,
+            position_micros: start_position_micros,
+            start_position_micros,
+            total_micros,
+            finished_passes: 0,
+        };
+        if muted {
+            state.mute();
+        }
+        Ok(state)
+    }
+
+    /// bevy volume(): the stored volume while muted, else the
+    /// live sink volume.
+    pub fn volume(&self) -> Volume {
+        match self.managed_volume {
+            Some(v) => v,
+            None => self.volume,
+        }
+    }
+
+    /// bevy set_volume(): while muted only the stored volume
+    /// changes; the sink stays at zero.
+    pub fn set_volume(&mut self, volume: Volume) -> AudioResult<()> {
+        volume.validate()?;
+        if self.is_muted() {
+            self.managed_volume = Some(volume);
+        } else {
+            self.volume = volume;
+        }
+        Ok(())
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> AudioResult<()> {
+        check_positive("sink speed", speed)?;
+        self.speed = speed;
+        Ok(())
+    }
+
+    pub fn play(&mut self) -> AudioResult<()> {
+        if self.empty {
+            return Err(AudioError::new(
+                "play on empty sink (finished/stopped; re-queue the player to replay)",
+            ));
+        }
+        self.paused = false;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn toggle_playback(&mut self) -> AudioResult<()> {
+        if self.is_paused() {
+            self.play()
+        } else {
+            self.pause();
+            Ok(())
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// rodio stop(): queue drained, sink empty. Position is kept
+    /// for inspection; the sink cannot be replayed.
+    pub fn stop(&mut self) {
+        self.empty = true;
+        self.paused = true;
+    }
+
+    pub fn empty(&self) -> bool {
+        self.empty
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.managed_volume.is_some()
+    }
+
+    pub fn mute(&mut self) {
+        if !self.is_muted() {
+            self.managed_volume = Some(self.volume);
+        }
+        self.volume = Volume::SILENT;
+    }
+
+    pub fn unmute(&mut self) {
+        if let Some(v) = self.managed_volume {
+            self.volume = v;
+            self.managed_volume = None;
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.is_muted() {
+            self.unmute();
+        } else {
+            self.mute();
+        }
+    }
+
+    /// bevy position(): clip position in microseconds.
+    pub fn position_micros(&self) -> u64 {
+        self.position_micros
+    }
+
+    /// bevy try_seek(): absolute clip position. Seeking an empty
+    /// sink or past a known end fails loudly.
+    pub fn try_seek(&mut self, position_micros: u64) -> Result<(), SeekError> {
+        if self.empty {
+            return Err(SeekError::Empty);
+        }
+        if let Some(total) = self.total_micros {
+            if position_micros > self.start_position_micros + total {
+                return Err(SeekError::BeyondEnd);
+            }
+        }
+        self.position_micros = position_micros;
+        Ok(())
+    }
+
+    /// Advance the plan clock by a frame's elapsed microseconds
+    /// (host-supplied; deterministic). Returns true on the frame
+    /// a pass finishes. Loop wraps to the start offset carrying
+    /// the remainder; Once/Despawn/Remove drain to empty at the
+    /// end position. Paused/empty sinks do not move. Unknown
+    /// total length never finishes.
+    pub fn advance(&mut self, elapsed_micros: u64) -> bool {
+        if self.paused || self.empty {
+            return false;
+        }
+        let step = (elapsed_micros as f64 * self.speed) as u64;
+        self.position_micros += step;
+        if let Some(total) = self.total_micros {
+            let end = self.start_position_micros + total;
+            if self.position_micros >= end {
+                self.finished_passes += 1;
+                if self.mode.repeats() {
+                    let over = self.position_micros - end;
+                    self.position_micros = self.start_position_micros + (over % total);
+                } else {
+                    self.position_micros = end;
+                    self.empty = true;
+                    self.paused = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// bevy AudioSink (non-spatial).
+#[derive(Clone, Copy, Debug)]
+pub struct AudioSink {
+    pub state: SinkState,
+}
+
+impl AudioSink {
+    pub fn new(state: SinkState) -> AudioSink {
+        AudioSink { state }
+    }
+}
+
+/// bevy SpatialAudioSink: same playback state plus the emitter
+/// and ear positions a panning driver would consume. Positions
+/// are already spatial-scale multiplied by the plan builder.
+#[derive(Clone, Copy, Debug)]
+pub struct SpatialAudioSink {
+    pub state: SinkState,
+    pub emitter_position: (f64, f64, f64),
+    pub left_ear_position: (f64, f64, f64),
+    pub right_ear_position: (f64, f64, f64),
+}
+
+impl SpatialAudioSink {
+    pub fn new(
+        state: SinkState,
+        emitter_position: (f64, f64, f64),
+        left_ear_position: (f64, f64, f64),
+        right_ear_position: (f64, f64, f64),
+    ) -> AudioResult<SpatialAudioSink> {
+        check_finite3("emitter position", emitter_position)?;
+        check_finite3("left ear position", left_ear_position)?;
+        check_finite3("right ear position", right_ear_position)?;
+        Ok(SpatialAudioSink {
+            state,
+            emitter_position,
+            left_ear_position,
+            right_ear_position,
+        })
+    }
+
+    pub fn set_emitter_position(
+        &mut self,
+        position: (f64, f64, f64),
+    ) -> AudioResult<()> {
+        check_finite3("emitter position", position)?;
+        self.emitter_position = position;
+        Ok(())
+    }
+
+    pub fn set_ears_position(
+        &mut self,
+        left_position: (f64, f64, f64),
+        right_position: (f64, f64, f64),
+    ) -> AudioResult<()> {
+        check_finite3("left ear position", left_position)?;
+        check_finite3("right ear position", right_position)?;
+        if left_position == right_position {
+            return Err(AudioError::new("spatial sink ears coincide"));
+        }
+        self.left_ear_position = left_position;
+        self.right_ear_position = right_position;
+        Ok(())
+    }
+
+    /// bevy set_listener_position(transform, gap): ears on the x
+    /// axis around the listener position (unrotated; host
+    /// transform supplies rotation upstream).
+    pub fn set_listener_position(
+        &mut self,
+        position: (f64, f64, f64),
+        gap: f64,
+    ) -> AudioResult<()> {
+        check_finite3("listener position", position)?;
+        check_positive("listener ear gap", gap)?;
+        self.set_ears_position(
+            (position.0 - gap / 2.0, position.1, position.2),
+            (position.0 + gap / 2.0, position.1, position.2),
+        )
+    }
+}
+
+pub fn selftest() -> AudioResult<usize> {
+    let mut passed = 0usize;
+    // Mute algebra (bevy): mute stores, set while muted edits
+    // the store, unmute restores the edited value.
+    let mut sink = SinkState::queued(
+        PlaybackMode::Once,
+        Volume::Linear(0.8),
+        1.0,
+        false,
+        false,
+        0,
+        Some(10_000_000),
+    )?;
+    sink.mute();
+    if !sink.is_muted() || sink.volume.to_linear() != 0.0
+        || sink.volume().to_linear() != 0.8
+    {
+        return Err(AudioError::new("selftest: sink mute wrong"));
+    }
+    sink.set_volume(Volume::Linear(0.5))?;
+    sink.unmute();
+    if sink.is_muted() || sink.volume().to_linear() != 0.5 {
+        return Err(AudioError::new("selftest: sink unmute wrong"));
+    }
+    passed += 1;
+    // Clock: speed scales advance; Once drains at end and then
+    // refuses play/seek (bevy replay rule, loud here).
+    sink.set_speed(2.0)?;
+    if sink.advance(1_000_000) || sink.position_micros() != 2_000_000 {
+        return Err(AudioError::new("selftest: sink advance wrong"));
+    }
+    sink.pause();
+    if sink.advance(5_000_000) || sink.position_micros() != 2_000_000 {
+        return Err(AudioError::new("selftest: paused sink moved"));
+    }
+    sink.play()?;
+    if !sink.advance(10_000_000) || !sink.empty()
+        || sink.position_micros() != 10_000_000 || sink.finished_passes != 1
+    {
+        return Err(AudioError::new("selftest: once sink did not drain"));
+    }
+    passed += 1;
+    // Loop wraps with remainder, restart at start offset.
+    let mut loopy = SinkState::queued(
+        PlaybackMode::Loop,
+        Volume::Linear(1.0),
+        1.0,
+        false,
+        true,
+        1_000_000,
+        Some(4_000_000),
+    )?;
+    if !loopy.is_muted() || loopy.volume().to_linear() != 1.0 {
+        return Err(AudioError::new("selftest: queued muted sink wrong"));
+    }
+    if !loopy.advance(4_500_000) || loopy.empty()
+        || loopy.position_micros() != 1_500_000
+    {
+        return Err(AudioError::new("selftest: loop wrap wrong"));
+    }
+    loopy.try_seek(2_000_000).map_err(|_| AudioError::new("selftest: seek failed"))?;
+    passed += 1;
+    // Spatial sink positions + listener gap.
+    let mut spatial = SpatialAudioSink::new(
+        loopy,
+        (3.0, 0.0, 1.0),
+        (-2.0, 0.0, 1.6),
+        (2.0, 0.0, 1.6),
+    )?;
+    spatial.set_listener_position((10.0, 0.0, 1.6), 4.0)?;
+    if spatial.left_ear_position != (8.0, 0.0, 1.6)
+        || spatial.right_ear_position != (12.0, 0.0, 1.6)
+    {
+        return Err(AudioError::new("selftest: spatial sink ears wrong"));
+    }
+    passed += 1;
+    // Negative probes: play/seek on drained sink, seek past end,
+    // zero/NaN speed, NaN volume, coincident ears, NaN emitter.
+    if sink.play().is_ok()
+        || sink.try_seek(0) != Err(SeekError::Empty)
+        || loopy.try_seek(99_000_000) != Err(SeekError::BeyondEnd)
+        || loopy.set_speed(0.0).is_ok()
+        || loopy.set_speed(f64::NAN).is_ok()
+        || loopy.set_volume(Volume::Linear(f64::NAN)).is_ok()
+        || spatial.set_ears_position((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)).is_ok()
+        || spatial.set_emitter_position((f64::NAN, 0.0, 0.0)).is_ok()
+        || SinkState::queued(
+            PlaybackMode::Once,
+            Volume::Linear(1.0),
+            1.0,
+            false,
+            false,
+            0,
+            Some(0),
+        )
+        .is_ok()
+    {
+        return Err(AudioError::new("selftest: sink validation accepted bad value"));
+    }
+    passed += 1;
+    Ok(passed)
+}

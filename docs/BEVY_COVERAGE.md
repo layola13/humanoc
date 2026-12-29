@@ -43,8 +43,8 @@ bevy 共 67 crates（refs/bevy/crates 盘点）。
 | bevy_shape | hb_shape（线14） | 🔨 |
 | bevy_solari | hb_shape/线14 登记 | 🔨 |
 | bevy_extract | hb_render extract（线9） | ✅ |
-| bevy_audio | hb_audio（线15） | 📋 |
-| bevy_input | hb_input（线15，事件面；窗口采集归驱动） | 📋 |
+| bevy_audio | hb_audio（线15） | ✅ 接口，执行 blocked（bob 无音频） |
+| bevy_input | hb_input（线15） | ✅ 事件面，采集归驱动 |
 | bevy_tasks | hb_tasks | 📋 |
 | bevy_diagnostic | hb_diagnostic | 📋 |
 | bevy_log | hb_log | 📋 |
