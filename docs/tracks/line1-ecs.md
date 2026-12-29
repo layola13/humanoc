@@ -242,3 +242,42 @@ P3 验）。分母不变：56 / 已转写 33 / 后置 17 / 舍 5 / blocked 1
 World 初始 tick=1、Entity to_bits 方向、insert replace 保留
 added tick、message 双缓冲过期、SparseSet swap-fill、StorageType
 默认 Table。
+
+## 7. P2 第二轮（2026-12-29，中途停扫）
+
+用户改打法（AGENTS.md 169a69a）：不用扫描，直接写、直接编译、
+直接测试，写一小节编一小节测一小节提交推送。本轮在候选扫描
+阶段即停，未落任何代码改动，无在途半成品；编译/测试由协调者
+统一串行做。本轮计数（本线独立）：真差异修 **0** / 重分类 **0** /
+新增 blocked **0**（原 blocked 1 与 §5 十一项语法不确定不变）/
+回退 **0**（零代码改动）。分母不变：56 / 已转写 33 / 后置 17 /
+舍 5 / blocked 1。产出不变：14 文件 / 3,828 行。
+
+停扫前已触及、尚未修/未定性的候选（供直接写阶段逐项处理，
+不计入真差异已修数）：
+
+1. `Commands::clear` 不释放队列中 Spawn 的 reserved 句柄
+   （§6.6 的 release_reserved 未接到 clear 这条主路径）。
+2. `add_observer` 不校验 component/message id 与反应目标，
+   未知 id 的 observer 静默永不触发；Message 事件带 component
+   过滤同样永不匹配。
+3. `QuerySpec` 未知 component id 静默：With 恒空、Without 恒全
+   匹配，无 validate 入口。
+4. `despawn_recursive` 实际为 preorder 逆序（兄弟逆 index），
+   与其文档「children in index order」不符。
+5. MessageCursor 超前于队列时不回钳（bevy 读时重置到尾），
+   后续消息会被静默错过；无 missed_messages 计数面。
+6. 列层 `remove_by_id`（组件/资源）在 presence 不存在时仍返回
+   stale 列值；Commands Insert apply 后无「只同步列值、不重触发
+   presence/observer」的 set_value 入口。
+7. Registry 不校验空名/字段重名；`register_builtin_component`
+   为 pub，外部可注册保留区假 builtin。
+8. observer 反应失败（Err）时触发方已部分生效（insert/send
+   先落、后报错），无回滚语义登记。
+9. message seq 为全队列全局序，bevy MessageId 为每类型序；
+   单队列设计是否保留待定性。
+
+blocked 销账尝试：查 bob submodule 与 slabob 源码，
+stringify! / $crate / #[macro_use] / #[test] / 泛型 struct /
+函数指针字段仍无先例；其他 crate 有同类未证写法，不算先例，
+不销账。§5 全部保留，待 P3 编译逐项验。
