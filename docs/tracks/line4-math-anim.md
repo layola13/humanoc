@@ -415,3 +415,71 @@ Quat 夹角四分之一/半转/q 与 -q 为 0/小角 0.002/模长忽略/
 形组合）；GlobalTransform look/align、Affine 剪切等 §3/§5
 残余不变。lib.rt 已 767 行，后续小节探针若再增须先按语义
 拆 selftest（如 selftest.rt），守 1000 行上限。
+
+## 8. hb_anim systems 真接通（2026-12-30，线8 Animation）
+
+任务：AnimationPlayer/Clip/曲线轨道 System 在 ECS/App 调度下真跑、
+驱动 bob clips/skeleton 真探针，接口抄 bevy_animation，缺面
+blocked 登记。只动 crates/hb_anim/ 与本台账。
+
+产出：新增 `crates/hb_anim/src/systems.rt`（837 行）+ player.rt
+加 `active_animations()` 访问器 + lib.rt 导出/selftest 接入。
+hb_anim selftest 41 检查（systems 新增 8）。
+
+- `AnimationStore`：ECS 形组件列（entity 为 u64 id，与 AnimatedBy
+  既有约定一致）——clip 资产表（Assets<AnimationClip> 形、重名
+  大声失败）、AnimationPlayer 列（每 entity 一个、重复 insert
+  大声失败）、(AnimationTargetId, AnimatedBy, ChannelValues)
+  target 列（悬空 AnimatedBy/重复 target 大声失败）、
+  remove_entity 同步清 player/target/被驱动 target/transition。
+- 三个 System（plain fn、显式 system params、无反射）由
+  `animation_systems!` X-macro 清单单一数据源声明（name/
+  schedule/set/reads/writes，schedule/set 用 hb_app 标签原名
+  FixedUpdate/PostUpdate/DynamicsSet），`run_animation_frame`
+  按清单顺序串行真跑：advance_transitions（FixedUpdate，
+  AnimationTransitions crossfade，权重归一、outgoing 到 0 stop）
+  → advance_players（FixedUpdate，dt 由宿主固定步传入，本 crate
+  无第二时钟；completion/finished 边入 AnimationEvent 队列）
+  → animate_targets（PostUpdate，bevy animate_targets 形：
+  按 active weight 归一混合标量通道写 target 列，无权重 active
+  时清空不留 stale，资产缺失大声失败）。NaN/负 dt 大声失败且
+  状态不动（tick/seek 探针钉死）。
+- 与 bevy 的有意偏离：bevy animate_targets 在 PostUpdate 用
+  virtual clock 推进；此处推进归 FixedUpdate/Dynamics（确定性
+  固定步，PLAN 5），采样仍 PostUpdate。
+- bob lowering：`bob_plan_for_player` 把 player 的 active clips
+  降为 bob_rig plan（builtin cycle 按名、own clip 带资产时长、
+  非 Forever 带 once），plan lines 经 pipe_writer 唯一写者进
+  .pipe 的约定不变。
+
+真探针证据（2026-12-30）：
+- 编译+selftest：全仓 `ocaml tools/build.ml` 当时被并行线
+  hb_app/hb_ecs WIP 挡住（apply_commands 缺失、后
+  selftest_bundle.rt 未落盘，均非本线路径）；隔离探针 crate
+  只链 hb_math+hb_anim（--unproved）编译通过，
+  `hb_anim selftest ok: 41`。全仓构建待并行线落盘后由协调者复验。
+- bob 真跑：探针程序由 systems 层生成 plan lines 原样进
+  bob 1.3.3 `eval --fast --json --out plan.glb`：
+  `clips("walk", spin=1.5, once=["spin"])` /
+  `rig = skeleton("biped", 1.7)` /
+  `p = cycle(rig, clip) if clip != "spin" else pose(rig)` /
+  `body = load("body.glb") | bind(p)`，exit 0，bob log
+  `clip walk: 1.1 s, repeats`、`clip spin: 1.5 s`，GLB 内含
+  walk animation + hips/head 等骨骼节点。注意：spin 的 pose
+  fallback 为静态 pose(rig) 时 bob 不导出 spin animation
+  （GLB animations 只有 walk）——own clip 必须由调用方 .pipe
+  供 pose 表达式才有动画，此为既有 blocked
+  own_clip_pose_expression 的实证；手写 pose(rig, hips=
+  (0,0,240*t)) 变体探针中 spin/idle/walk 三 clip 均导出。
+
+blocked（`ANIMATION_BLOCKED` 常量 8 项，代码内登记）：
+ecs_app_assembly（hb_anim 在 tools/build.ml 只链 core/std/
+hb_math——改 build.ml 不在本线路径；HumanApp 不存组件/资源值；
+hb_ecs components! 宏同 crate 限定。清单描述符已备，装配缝待
+协调者接 hb_ecs World/hb_app 后本 store 列即值列）、
+animation_graph_blend_tree、keyframed_animation_events（只有
+completion/finished 边）、transform_bone_curves（骨骼归 bob
+clips）、morph_weights_asset、gltf_animation_import、
+scalar_channel_to_bob（breath/viseme 等标量通道 bob clips 无
+对应面，调用方 pose 表达式消费）、parallel_executor（确定性
+串行）。

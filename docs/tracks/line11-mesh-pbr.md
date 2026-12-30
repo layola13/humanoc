@@ -156,3 +156,69 @@ bob 映射要点（exact-or-loud）：
    mat() 有 sheen=；皮肤/织物 sheen 由线7 域参数在 Extract
    直达 bob，不经 StandardMaterial（登记，防误以为漏抄）。
 7. f32 NaN 证明债与全仓一致，--unproved 先行（AGENTS.md）。
+
+## 4. 2026-12-30 线5：组件→bob 真驱动 + 标量全映射核实
+
+对齐 App/ECS 渲染验收旅程的组件形态：实体上 Mesh3d +
+MeshMaterial3d(standard) 两组件，本线给出两条真降低：
+
+- `hb_mesh::component_load_fragment(&Mesh3d)` →
+  `asset = load("asset.glb")`（资产名→`<asset>.glb` 约定，
+  GLB 默认；异文件/多部件 part 走 LoadSpec 直达，不猜）。
+- `hb_pbr::mesh_material_fragment(&MeshMaterial3d,
+  &StandardMaterial, preset)` → `| mat(...)` chain op，
+  拼在 load 行后。非 standard kind 按名拒绝（归注册方降低）。
+  此前 BobMat 只有结构化值、无 .pipe 降低（hb_material
+  mat_fragment 只发 name/color/alpha），标量到不了 bob；
+  新增 `hb_pbr/src/bob_pipe.rt` 补全，pipe_writer 仍是
+  整脚本唯一写者，拼接归协调者 Extract。
+
+StandardMaterial 60 字段逐字段核（exact-or-loud）：
+- 直达 bob 键：base_color→color=、metallic、perceptual_
+  roughness→roughness=、specular_transmission→transmission=、
+  ior、thickness→depth=、clearcoat、emissive 分解为
+  emissive=+emission=、alpha（Opaque/Blend）、base_color_
+  texture→texture=、normal_map_texture→normal_tex=
+  (+normal_map_scale→bump=)、clearcoat_texture→
+  clearcoat_tex=、anisotropy_strength→aniso=、
+  double_sided→double_sided=true。
+- 声明非精确（fragment notes 明示，不静默）：aniso 是 bob
+  brush 框非 bevy 切线空间各向异性；metallic_roughness_
+  texture→rough_tex= 只读粗糙度，bevy 打包的 metallic
+  通道需属主拆通道烘焙；clearcoat_tex 在 bob 是替换、
+  bevy 是乘；double_sided bob 接受但忽略（闭合实体）；
+  纹理资产→`<asset>.png` 文件约定（bob 渲染时读图、
+  缺图大声失败，eval 不开图）；preset 名下未设键取 bob
+  preset 值（故 metallic/roughness 恒显式发）。
+- 本轮堵上的静默丢弃（此前非默认也放行）：全部 14 个
+  UvChannel 字段的 uv1（此前只查 4 个）、cull_mode=Front/
+  None 无 double_sided、parallax 三标量、opaque_render_
+  method 非 Auto、deferred_lighting_pass_id 非 1、孤儿
+  thickness（无透射时 depth= 是 bob 水深）、clearcoat=0
+  的 clearcoat_texture（bob 会凭空生 coat）。
+- blocked（bob 无对应面，非默认按名拒绝）：reflectance、
+  specular_tint、diffuse_transmission、dispersion、
+  attenuation、clearcoat_perceptual_roughness、
+  anisotropy_rotation、unlit、fog_enabled=false、depth_
+  bias、lightmap/emissive_exposure、flip_normal_map_y、
+  uv_transform、occlusion/specular/specular_tint/emissive/
+  diffuse/specular-transmission/thickness/clearcoat-
+  roughness/clearcoat-normal/anisotropy 纹理、depth_map/
+  parallax、AlphaMode Mask/Premultiplied/AlphaToCoverage/
+  Add/Multiply、WireframeMaterial。Mesh 侧 blocked：
+  SkinnedMesh 降低归 hb_anim 的 bob bind()/skeleton()；
+  MeshTag/MorphWeights 无 load/mat 通道，属主在 bob 边界
+  报 dropped，不折进材质名。
+
+真 bob 探针（2026-12-30，slabob build-daxiong bob，
+片段文本由本线代码真生成、非手写）：三实体旅程
+body_mesh(skin preset)/lens_mesh(glass 全透射标量)/
+plate_mesh(metallic/clearcoat/aniso/emissive/四纹理/
+double_sided) 的 load|mat 片段 + light/camera 脚手架，
+bob eval 3 parts WT=ok，--fast 854×480 真渲染出图目检
+三材质可辨。负向实测：reflectance=/cull_mode=/alpha_
+mode= bob 报 unknown keyword；normal_tex 无 UV 部件
+bob 大声拒绝；纹理文件缺失渲染时大声失败。
+自测：hb_mesh 35 / hb_material 17 / hb_pbr 49 全过
+（三 crate 单独编译 --unproved；全仓 hb_cli 编译当时被
+别线 hb_app 缺文件挡，非本线路径）。
