@@ -14,8 +14,9 @@
    z=0.5, sun direction bevy (-1,-0.5,0.3) -> humanoc
    (-1,-0.3,-0.5). The bunny is rebuilt procedurally from
    ellipsoids in a pale translucent-looking material inside
-   a real bob fog layer (fog=0.04:1.4 -> fog(amount=0.04,
-   height=1.4)) approximating the volume's scattering; the
+   a real bob fog layer (fog=0.12:1.4, scale height 1.4,
+   background=0,0,0; docs/FOG_CALIBRATION.md) approximating
+   the volume's scattering; the
    voxel density texture and raymarch parameters stay
    blocked (fog_volumes.humanoc registers them, nothing is
    faked as a density-textured FogVolume).
@@ -73,20 +74,22 @@ let () =
      # from ellipsoids facing the camera, centre z~0.5.\n\
      # Approximations / blocked (project form = preset+colour,\n\
      # camera at/look/fov, sun/point/area lights, bloom=/fog=):\n\
-     # - Fog: WIRED as approximation. fog=0.04:1.4 below lowers\n\
-     #   to bob fog(amount=0.04, height=1.4) via FogSpec /\n\
-     #   pipe_writer (project key fog=density[:height]): a real\n\
-     #   volumetric scattering layer, ceiling 1.4 just above the\n\
-     #   ear tips (~1.27) so it envelops the bunny; density was\n\
-     #   probed 0.02-0.4 and 0.04 keeps the silhouette while the\n\
-     #   fog is plainly visible. It is NOT the upstream\n\
+     # - Fog: WIRED as approximation, calibrated (docs/\n\
+     #   FOG_CALIBRATION.md). fog=0.12:1.4: bob height is a scale\n\
+     #   height rho(z)=amount*exp(-z/height), not a ceiling, so\n\
+     #   old 0.04:1.4 gave effective sigma ~0.023 at the bunny\n\
+     #   sightline (z~0.8), ~5% intensity; 0.12 gives ~0.068,\n\
+     #   ~14% at the bunny with the backdrop in the fog layer.\n\
+     #   background=0,0,0 matches bevy ambient_intensity=0 /\n\
+     #   black clear: fog is lit by sun/area only, no ambient\n\
+     #   near-white wash (backdrop stays black, as upstream).\n\
+     #   It is NOT the upstream\n\
      #   FogVolume: the voxel density texture, density_factor /\n\
      #   scattering / absorption parameters, VolumetricFog\n\
      #   raymarch (step_count 64) and VolumetricLight shafts\n\
      #   remain BLOCKED -- .humanoc / bob fog() has no density-\n\
      #   texture input or per-volume shape, so fog fills the\n\
-     #   whole layer instead of just the bunny volume (backdrop\n\
-     #   lifts to grey haze vs upstream black) and internal\n\
+     #   whole layer instead of just the bunny volume and internal\n\
      #   density variation is not faked. The bunny stays a pale\n\
      #   matte-preset solid inside the fog layer.\n\
      # - bunny.ktx2 voxel asset: texture/volume blocked,\n\
@@ -112,7 +115,8 @@ let () =
      camera=-0.75,-2,1:0,0,0.45:45\n\
      light=sun:-0.83,-0.25,-0.42:1,0.98,0.94:3.2\n\
      light=area:-1.6,-2.2,1.8:0,0,0.5:0.85,0.9,1:42:2,1.4\n\
-     fog=0.04:1.4\n\
+     fog=0.12:1.4\n\
+     background=0,0,0\n\
      part=backdrop:backdrop.glb:matte:0.04,0.045,0.06\n\
      part=body:body.glb:matte:0.92,0.95,1\n\
      part=haunch_l:haunch_l.glb:matte:0.92,0.95,1\n\
