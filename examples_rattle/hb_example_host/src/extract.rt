@@ -15,16 +15,25 @@
 // .pipe writer (PLAN iron rule 3), proving the pipe surface
 // without spawning bob.
 //
-// Line order matches the committed flagship .humanoc files exactly
-// (schema, ids, rig, ground, camera, lights, fog, bloom,
-// background, parts), so migration equivalence is a plain diff of
-// non-comment lines. ground=/fog= are emitted only when the
-// SceneSettings field is Some (fog after lights, as in the
-// committed fog.humanoc / scrolling_fog.humanoc).
+// Line order: schema header, then buckets. Default bucket order
+// is canonical (rig, ground, camera, light, fog, bloom,
+// background, exposure, shutter, lens, part), matching the
+// flagship committed .humanoc files. An example whose committed
+// file orders buckets differently declares the order once via
+// host::set_extract_layout; Extract requires a declared layout
+// to cover exactly the buckets present (missing/extra is loud).
+// Inside the rig bucket, bone/clip/clipdecl/clippose lines are
+// in spawn order; inside part, part/mat lines are in spawn
+// order (meshlet/pccm mat interleaving). Rig references (bone
+// parents, clippose clip/bone, part bone binding, mat part) are
+// validated here: a dangling reference fails Extract, never
+// reaches bob. rig=custom iff at least one RigBone exists;
+// clips/poses/bindings without bones are loud errors.
 
 use crate::{
-    with_world, AreaLight, Camera3d, ExampleWorld, Material, MeshPart, PointLight,
-    SceneSettings, SpotLight, SunLight, Transform3,
+    extract_layout, with_world, AreaLight, Camera3d, ExampleWorld, Material,
+    MaterialOverride, MeshPart, PointLight, RigBone, RigClip, RigClipPose,
+    SceneSettings, SpotLight, SunLight, TextureOverride, Transform3,
 };
 use hb_ecs::entity::Entity;
 use hb_ecs::error::EcsResult;
@@ -35,8 +44,8 @@ use hb_plugins_bob::pipe_writer;
 use hb_plugins_bob::project;
 
 /// Identity header of the extracted project (the schema=/character/
-/// topology/params_hash lines). rig is always none: examples are
-/// plain scenes; a rigged example is a later migration class.
+/// topology/params_hash lines). rig is derived from RigBone
+/// presence (custom) or its absence (none), never declared twice.
 #[derive(Drop, Clone, Copy)]
 pub struct ProjectMeta {
     pub character_id: u64,
@@ -81,6 +90,24 @@ where
     found.map_err(|e| format!("hb_example_host: extract query: {:?}", e))
 }
 
+fn contains(names: &Vec<String>, name: &str) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].as_str() == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// One presentation bucket: name + its lines in spawn order.
+#[derive(Drop)]
+struct Bucket {
+    name: &'static str,
+    lines: Vec<String>,
+}
+
 fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> {
     w.validate_sync()?;
     let spec = || QuerySpec::since(&w.world, Tick::ZERO);
@@ -93,14 +120,36 @@ fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> 
     let parts_q: TypedQuery<MeshPart> = TypedQuery::new(spec());
     let part_material: TypedQuery2<MeshPart, Material> = TypedQuery2::new(spec());
     let transforms: TypedQuery<Transform3> = TypedQuery::new(spec());
+    let bones_q: TypedQuery<RigBone> = TypedQuery::new(spec());
+    let clips_q: TypedQuery<RigClip> = TypedQuery::new(spec());
+    let poses_q: TypedQuery<RigClipPose> = TypedQuery::new(spec());
+    let mats_q: TypedQuery<MaterialOverride> = TypedQuery::new(spec());
+    let textures_q: TypedQuery<TextureOverride> = TypedQuery::new(spec());
 
     let mut camera_line: Option<String> = None;
     let mut light_lines: Vec<String> = Vec::new();
     let mut part_lines: Vec<String> = Vec::new();
+    let mut rig_lines: Vec<String> = Vec::new();
     let mut bloom_line: Option<String> = None;
     let mut background_line: Option<String> = None;
     let mut ground_line: Option<String> = None;
     let mut fog_line: Option<String> = None;
+    let mut exposure_line: Option<String> = None;
+    let mut shutter_line: Option<String> = None;
+    let mut lens_line: Option<String> = None;
+    let mut height_line: Option<String> = None;
+    let mut bounces_line: Option<String> = None;
+    // Reference tables for loud validation (names only; the lines
+    // above are the presentation, these prove they resolve).
+    let mut bone_names: Vec<String> = Vec::new();
+    let mut bone_parents: Vec<(String, String)> = Vec::new();
+    let mut clip_names: Vec<String> = Vec::new();
+    let mut pose_refs: Vec<(String, String)> = Vec::new();
+    let mut part_names: Vec<String> = Vec::new();
+    let mut part_bones: Vec<(String, String)> = Vec::new();
+    let mut mat_parts: Vec<String> = Vec::new();
+    let mut texture_parts: Vec<String> = Vec::new();
+    let mut part_count = 0usize;
 
     let mut i = 0;
     while i < w.spawn_order.len() {
@@ -163,8 +212,15 @@ fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> 
             if settings.bloom >= 0.0 {
                 bloom_line = Some(format!("bloom={}", fmt_num(settings.bloom)?));
             }
-            if let Some(background) = settings.background {
-                background_line = Some(format!("background={}", triple(background)?));
+            if let Some((r, g, b, strength)) = settings.background {
+                background_line = Some(match strength {
+                    Some(s) => format!(
+                        "background={}:{}",
+                        triple((r, g, b))?,
+                        fmt_num(s)?
+                    ),
+                    None => format!("background={}", triple((r, g, b))?),
+                });
             }
             if let Some(ground) = settings.ground {
                 ground_line = Some(format!(
@@ -182,6 +238,96 @@ fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> 
                     None => format!("fog={}", fmt_num(density)?),
                 });
             }
+            if let Some(value) = settings.exposure {
+                exposure_line = Some(format!("exposure={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.shutter {
+                shutter_line = Some(format!("shutter={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.lens {
+                lens_line = Some(format!("lens={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.height {
+                height_line = Some(format!("height={}", fmt_num(value)?));
+            }
+            if let Some(value) = settings.bounces {
+                bounces_line = Some(format!("bounces={}", value));
+            }
+        }
+        if let Some(bone) = fetch(&bones_q, w, e)? {
+            bone_names.push(bone.name.clone());
+            bone_parents.push((bone.name.clone(), bone.parent.clone()));
+            rig_lines.push(format!(
+                "bone={}:{}:{}:{}",
+                bone.name,
+                bone.parent,
+                triple(bone.head)?,
+                triple(bone.tail)?
+            ));
+        }
+        if let Some(clip) = fetch(&clips_q, w, e)? {
+            clip_names.push(clip.name.clone());
+            rig_lines.push(format!("clip={}", clip.name));
+            rig_lines.push(format!(
+                "clipdecl={}:{}",
+                clip.name,
+                fmt_num(clip.seconds)?
+            ));
+        }
+        if let Some(pose) = fetch(&poses_q, w, e)? {
+            pose_refs.push((pose.clip.clone(), pose.bone.clone()));
+            rig_lines.push(format!(
+                "clippose={}:{}:{}:{}",
+                pose.clip,
+                pose.bone,
+                triple(pose.from)?,
+                triple(pose.to)?
+            ));
+        }
+        if let Some(mat) = fetch(&mats_q, w, e)? {
+            mat_parts.push(mat.part.clone());
+            let mut line = format!("mat={}", mat.part);
+            if let Some(v) = mat.metallic {
+                line.push_str(format!(";metallic={}", fmt_num(v)?).as_str());
+            }
+            if let Some(v) = mat.roughness {
+                line.push_str(format!(";roughness={}", fmt_num(v)?).as_str());
+            }
+            if let Some(v) = mat.emissive {
+                line.push_str(format!(";emissive={}", triple(v)?).as_str());
+            }
+            if let Some(v) = mat.emission {
+                line.push_str(format!(";emission={}", fmt_num(v)?).as_str());
+            }
+            if let Some(v) = mat.alpha {
+                line.push_str(format!(";alpha={}", fmt_num(v)?).as_str());
+            }
+            part_lines.push(line);
+        }
+        if let Some(tex) = fetch(&textures_q, w, e)? {
+            texture_parts.push(tex.part.clone());
+            let mut line = format!("texture={}", tex.part);
+            if let Some(v) = &tex.file {
+                line.push_str(format!(";file={}", v).as_str());
+            }
+            if let Some(v) = &tex.rough {
+                line.push_str(format!(";rough={}", v).as_str());
+            }
+            if let Some(v) = &tex.bump {
+                line.push_str(format!(";bump={}", v).as_str());
+            }
+            if let Some(v) = &tex.normal {
+                line.push_str(format!(";normal={}", v).as_str());
+            }
+            if let Some(v) = tex.tscale {
+                line.push_str(format!(";tscale={}", fmt_num(v)?).as_str());
+            }
+            if let Some(v) = tex.uv {
+                line.push_str(
+                    format!(";uv={}", if v { "true" } else { "false" }).as_str(),
+                );
+            }
+            part_lines.push(line);
         }
         if let Some(part) = fetch(&parts_q, w, e)? {
             let pair = part_material
@@ -207,13 +353,23 @@ fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> 
                     ));
                 }
             }
-            part_lines.push(format!(
+            part_count = part_count + 1;
+            part_names.push(part.name.clone());
+            if !part.bone.is_empty() {
+                part_bones.push((part.name.clone(), part.bone.clone()));
+            }
+            let mut line = format!(
                 "part={}:{}:{}:{}",
                 part.name,
                 part.file,
                 material.preset,
                 triple((material.r, material.g, material.b))?
-            ));
+            );
+            if !part.bone.is_empty() {
+                line.push(':');
+                line.push_str(part.bone.as_str());
+            }
+            part_lines.push(line);
         }
         i = i + 1;
     }
@@ -226,11 +382,169 @@ fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> 
             ))
         }
     };
-    if part_lines.is_empty() {
+    if part_count == 0 {
         return Err(String::from(
             "hb_example_host: extract found no MeshPart entities",
         ));
     }
+
+    // Rig reference validation: every name must resolve.
+    let rigged = !bone_names.is_empty();
+    if !rigged
+        && (!clip_names.is_empty() || !pose_refs.is_empty() || !part_bones.is_empty())
+    {
+        return Err(String::from(
+            "hb_example_host: clip/clippose/part bone binding without any RigBone (rig would be none)",
+        ));
+    }
+    let mut j = 0;
+    while j < bone_parents.len() {
+        let parent = bone_parents[j].1.as_str();
+        if parent != "-" && !contains(&bone_names, parent) {
+            return Err(format!(
+                "hb_example_host: bone '{}' parent '{}' is not a spawned bone",
+                bone_parents[j].0, parent
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < pose_refs.len() {
+        if !contains(&clip_names, pose_refs[j].0.as_str()) {
+            return Err(format!(
+                "hb_example_host: clippose clip '{}' is not a spawned clip",
+                pose_refs[j].0
+            ));
+        }
+        if !contains(&bone_names, pose_refs[j].1.as_str()) {
+            return Err(format!(
+                "hb_example_host: clippose bone '{}' is not a spawned bone",
+                pose_refs[j].1
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < part_bones.len() {
+        for one in part_bones[j].1.split('+') {
+            if !contains(&bone_names, one) {
+                return Err(format!(
+                    "hb_example_host: part '{}' bone '{}' is not a spawned bone",
+                    part_bones[j].0, one
+                ));
+            }
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < mat_parts.len() {
+        if !contains(&part_names, mat_parts[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: mat override part '{}' is not a spawned part",
+                mat_parts[j]
+            ));
+        }
+        j = j + 1;
+    }
+    j = 0;
+    while j < texture_parts.len() {
+        if !contains(&part_names, texture_parts[j].as_str()) {
+            return Err(format!(
+                "hb_example_host: texture override part '{}' is not a spawned part",
+                texture_parts[j]
+            ));
+        }
+        j = j + 1;
+    }
+
+    // Buckets in canonical order; a declared layout reorders them
+    // and must cover exactly the buckets present.
+    let mut rig_bucket: Vec<String> = Vec::new();
+    rig_bucket.push(String::from(if rigged { "rig=custom" } else { "rig=none" }));
+    for line in &rig_lines {
+        rig_bucket.push(line.clone());
+    }
+    let mut buckets: Vec<Bucket> = Vec::new();
+    if let Some(line) = height_line {
+        buckets.push(Bucket { name: "height", lines: vec![line] });
+    }
+    buckets.push(Bucket { name: "rig", lines: rig_bucket });
+    if let Some(line) = ground_line {
+        buckets.push(Bucket { name: "ground", lines: vec![line] });
+    }
+    if let Some(line) = bounces_line {
+        buckets.push(Bucket { name: "bounces", lines: vec![line] });
+    }
+    let mut camera_bucket: Vec<String> = Vec::new();
+    camera_bucket.push(camera_line);
+    buckets.push(Bucket { name: "camera", lines: camera_bucket });
+    if !light_lines.is_empty() {
+        buckets.push(Bucket { name: "light", lines: light_lines });
+    }
+    if let Some(line) = fog_line {
+        buckets.push(Bucket { name: "fog", lines: vec![line] });
+    }
+    if let Some(line) = bloom_line {
+        buckets.push(Bucket { name: "bloom", lines: vec![line] });
+    }
+    if let Some(line) = background_line {
+        buckets.push(Bucket { name: "background", lines: vec![line] });
+    }
+    if let Some(line) = exposure_line {
+        buckets.push(Bucket { name: "exposure", lines: vec![line] });
+    }
+    if let Some(line) = shutter_line {
+        buckets.push(Bucket { name: "shutter", lines: vec![line] });
+    }
+    if let Some(line) = lens_line {
+        buckets.push(Bucket { name: "lens", lines: vec![line] });
+    }
+    buckets.push(Bucket { name: "part", lines: part_lines });
+
+    let order: Vec<String> = match extract_layout() {
+        Some(layout) => {
+            // Exact cover: every present bucket declared, every
+            // declared bucket present.
+            let mut a = 0;
+            while a < buckets.len() {
+                if !contains(&layout, buckets[a].name) {
+                    return Err(format!(
+                        "hb_example_host: extract layout omits present bucket '{}'",
+                        buckets[a].name
+                    ));
+                }
+                a = a + 1;
+            }
+            let mut b = 0;
+            while b < layout.len() {
+                let mut present = false;
+                let mut c = 0;
+                while c < buckets.len() {
+                    if buckets[c].name == layout[b].as_str() {
+                        present = true;
+                    }
+                    c = c + 1;
+                }
+                if !present {
+                    return Err(format!(
+                        "hb_example_host: extract layout declares absent bucket '{}'",
+                        layout[b]
+                    ));
+                }
+                b = b + 1;
+            }
+            layout
+        }
+        None => {
+            let mut names: Vec<String> = Vec::new();
+            let mut a = 0;
+            while a < buckets.len() {
+                names.push(String::from(buckets[a].name));
+                a = a + 1;
+            }
+            names
+        }
+    };
 
     let mut out = String::new();
     out.push_str("# Extracted by hb_example_host from the Rattle example ECS scene.\n");
@@ -239,32 +553,45 @@ fn extract_from(w: &ExampleWorld, meta: &ProjectMeta) -> Result<String, String> 
     out.push_str(format!("character_id={}\n", meta.character_id).as_str());
     out.push_str(format!("topology={}\n", meta.topology).as_str());
     out.push_str(format!("params_hash={}\n", meta.params_hash).as_str());
-    out.push_str("rig=none\n");
-    if let Some(line) = &ground_line {
-        out.push_str(line.as_str());
-        out.push('\n');
+    // A layout declaring "rig" twice splits the bucket: first
+    // occurrence emits only the rig= line, second the bone/clip
+    // stream (transforms order). One occurrence emits both.
+    let mut rig_occurrences = 0;
+    let mut a = 0;
+    while a < order.len() {
+        if order[a].as_str() == "rig" {
+            rig_occurrences = rig_occurrences + 1;
+        }
+        a = a + 1;
     }
-    out.push_str(camera_line.as_str());
-    out.push('\n');
-    for line in &light_lines {
-        out.push_str(line.as_str());
-        out.push('\n');
-    }
-    if let Some(line) = &fog_line {
-        out.push_str(line.as_str());
-        out.push('\n');
-    }
-    if let Some(line) = &bloom_line {
-        out.push_str(line.as_str());
-        out.push('\n');
-    }
-    if let Some(line) = &background_line {
-        out.push_str(line.as_str());
-        out.push('\n');
-    }
-    for line in &part_lines {
-        out.push_str(line.as_str());
-        out.push('\n');
+    let mut rig_seen = 0;
+    let mut a = 0;
+    while a < order.len() {
+        let mut b = 0;
+        while b < buckets.len() {
+            if buckets[b].name == order[a].as_str() {
+                let mut c = 0;
+                while c < buckets[b].lines.len() {
+                    let emit = if order[a].as_str() == "rig"
+                        && rig_occurrences == 2
+                    {
+                        if rig_seen == 0 { c == 0 } else { c > 0 }
+                    } else {
+                        true
+                    };
+                    if emit {
+                        out.push_str(buckets[b].lines[c].as_str());
+                        out.push('\n');
+                    }
+                    c = c + 1;
+                }
+            }
+            b = b + 1;
+        }
+        if order[a].as_str() == "rig" {
+            rig_seen = rig_seen + 1;
+        }
+        a = a + 1;
     }
     Ok(out)
 }

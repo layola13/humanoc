@@ -21,15 +21,15 @@
    below are scene Z-up (parent (0,-1,0), child (0,-4,0));
    cube size is axis-symmetric.
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory
+   hb_geometry cuboid via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored, regenerated each run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
   (* parent: Bevy (0,0,1) -> scene (0,-1,0) *)
-  Glb.write_box "parent_cube.glb" (0., -1., 0.) (2., 2., 2.) 0.;
+  Hb_geometry.box_scene "parent_cube.glb" (0., -1., 0.) (2., 2., 2.) 0.;
   (* child: local (0,0,3) under parent (0,0,1) = world
      Bevy (0,0,4) -> scene (0,-4,0), t=0 pose *)
-  Glb.write_box "child_cube.glb" (0., -4., 0.) (2., 2., 2.) 0.;
+  Hb_geometry.box_scene "child_cube.glb" (0., -4., 0.) (2., 2., 2.) 0.;
   print_endline "parenting: 2 glb parts written"

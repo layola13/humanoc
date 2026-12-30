@@ -13,11 +13,11 @@
    Bevy y-up -> bob z-up: (x,y,z)->(x,-z,y): slab centre
    scene (0,2.5,-4) size (10,4,2), room x/y/z in +-5.
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory; generated
+   hb_geometry cuboid via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory; generated
    .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let box name centre size = Glb.write_box name centre size 0.
+let box name centre size = Hb_geometry.box_scene name centre size 0.
 
 let () =
   (* Inner chrome slab (the PCCM test surface). *)
