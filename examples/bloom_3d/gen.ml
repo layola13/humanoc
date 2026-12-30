@@ -197,9 +197,12 @@ character_id=7
 topology=bevy-bloom-3d/1
 params_hash=bloom_3d
 rig=none
+ground=false
 camera=-2,-5,2.5:0,0,0:45
 light=point:0,0,6:1,1,1:2:0
-bloom=0.3
+bloom=0.5
+background=0,0,0
+exposure=0.4
 |}
 
 let () =

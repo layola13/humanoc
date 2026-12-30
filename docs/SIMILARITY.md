@@ -123,14 +123,14 @@
 | 3d_viewport_to_world | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位绿平面菱形占下半幅+平暗灰背景（默认 clear 校准）、sun 10 校准+exposure 补偿、光标环管径加倍+emissive+bloom 使 r=0.2 白环可见。残差：实时光标/viewport_to_world blocked、冻结中心位置；未与原图像素并排，±5，90 为目检估计 |
 | animated_material | 37 | 27 | 27 | 91 | 复评（2026-12-30 线5 重做 72→91）：平 ClearColor 背景、exposure 0.4、九彩立方 HSL 阵列原版机位、envmap 以 area+sun 近似。残差：色相动画冻结 t=0、env 反射缺席；未与原图像素并排，±5 |
 | anisotropy | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：ground=false 去白地平线带、平 ClearColor 背景、exposure 0.2，台灯+金属球+暗圆盘同原版构图。残差：各向异性高光以 brushed_steel 近似、pisa env 缺席；未与原图像素并排，±5 |
-| anti_aliasing | 26 | 20 | 20 | 66 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
+| anti_aliasing | 35 | 27 | 26 | 88 | 复评（2026-12-30 线5 重做 66→88，未达标）：ground=false 去白地平线、平 ClearColor（=上游 fog 色）背景、sun 8（FULL_DAYLIGHT 20000/998≈20 的 ACES 补偿档）、exposure 0.3，五彩立方斜排+深绿地面同原版。残差：头盔为棕蛋代理、AA 档位不可见；未与原图像素并排，±5 |
 | atmosphere ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：48 带平滑天空（原 16 带条纹）、sun halo+bloom 0.3（原 Bloom::NATURAL）、按现灯光校准重打光（sun 10、相机侧 area 2500 IBL stand-in、background 环境 0.5；旧图在现工具链重渲近黑，校准漂移已核）、水面/地形色压回。残差：散射/aerial perspective/水面波纹反射 blocked、太阳偏大、水面偏平；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 |
 | atmospheric_fog ★ | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：真 Mountains.gltf 双节点（钉版抓取、原材质）替代程序山脊/天空带、原版机位地形填满画面、sun 10 校准（10000 lux/998）、fog=0.11 校准保留、background 雾色。残差：逐通道消光/内散射与方向光 lobe blocked、天空 cuboid 以 background 近似、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | auto_exposure ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 A 重做 58→90）：快照机位转向亮槽（暗彩盒+亮开口曝光对照）、exposure -1.4、point 8W、墙 emissive 0.25 显色、暖 sky panel。残差：AutoExposure 测光/适应 blocked、pisa skybox 以平色 panel 近似；未与原图像素并排，±5 |
-| billboard | 30 | 20 | 22 | 72 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
+| billboard | 35 | 26 | 26 | 87 | 复评（2026-12-30 线5 重做 72→87，未达标）：ground=false、平 ClearColor 背景、point 3006W 校准（3e6 lm/998）+sun 1（1000 lux）+area 降至 150 去冲洗、exposure 0.2，卡片排+红墙+绿地同原版。残差：卡面图标为几何徽记代理、蓝 slab 受暖光偏紫、billboard 朝向冻结；未与原图像素并排，±5 |
 | blend_modes | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位五红球+棋盘构图、mat alpha=0.9 真 alpha 合成（原 glass 折射已去）、Add emissive、Multiply alpha 0.6 显棋盘、point 1002W 校准+exposure 0.7、校准梯度 world 灰底。残差：Add/Multiply 非真混合方程、Blend/Premultiplied 近同（原版亦然）、UI 标签排除；未与原图像素并排，±5，90 为目检估计 |
-| bloom_3d ★ | 28 | 24 | 22 | 74 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
-| blur | 28 | 20 | 22 | 70 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
+| bloom_3d ★ | 36 | 27 | 26 | 89 | 复评（2026-12-30 线5 重做 74→89，未达标）：ground=false+纯黑 ClearColor 背景、bloom 0.3→0.5 光晕加强、exposure 0.4，红/蓝发光球阵+黑球剪影同原版。残差：球阵弹跳冻结、黑球轮廓偏硬、Bloom 复合模式近似；未与原图像素并排，±5 |
+| blur | 35 | 26 | 26 | 87 | 复评（2026-12-30 线5 重做 70→87，未达标）：ground=false、平 ClearColor 背景、sun 6（12000 lux/998≈12 的补偿档）、exposure -0.3，模糊区边框+彩色形体+ fairy 灯同原版构图。残差：真 UI blur blocked（边框为实体近似、框内无模糊）、UI 文字排除；未与原图像素并排，±5 |
 | camera_sub_view | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B）：按 resize_viewports 真布局（顶行六小窗+底行 persp/ortho 两大窗）PiP 面板、每窗平面梯形/平行四边+三面立方+影复制、半窗裁切立方贴边拉伸、moving 放大裁切、control 上半窗立方底切、point 1002W 校准。残差：真多相机 viewport 合成 blocked、面板平面复制非透视渲染、moving 冻结代表裁切；未与原图像素并排，±5，90 为目检估计 |
 | clearcoat | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：去掉发明的对角 backdrop part、ground=false+平 ClearColor 背景、exposure 0.2，四球（蓝车漆/高尔夫/玻璃/金）2x2 同原版。残差：clearcoat 层以 chrome/glass 近似、env 反射块状；未与原图像素并排，±5 |
 | clustered_decal_maps | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位深红平面+5 贴花分散分布（快照种子登记）+金 gizmo 框、贴花 metallic/roughness 覆盖（金属粗糙贴图 stand-in）、平面光泽、point 10020W 校准（1e7 lm/998）+exposure 0.5、平暗灰背景。残差：鸟纹理/法线贴图以菱形徽记近似、贴花为凸起块非投影、UI 排除；未与原图像素并排，±5，90 为目检估计 |
