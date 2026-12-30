@@ -119,7 +119,7 @@
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | 3d_scene ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 74→90）：平 ClearColor srgb(43,44,47)×2.5 背景+ground=false 去梯度 world、exposure 0.7、立方色提亮至长春花蓝、白圆盘+原版机位/point 1002W 校准。残差：立方正面偏深于原版、阴影偏硬；未与原图像素并排，±5 |
-| 3d_shapes | 36 | 26 | 27 | 89 | 复评（2026-12-30 线5 重做 76→89，未达标）：平 ClearColor 背景+ground=false、point 10020W 校准（1e7 lm/998）、exposure -0.2，两排彩色形体+银地面同原版构图。残差：地面下部渐变亮、影子黑块重于原版软影；未与原图像素并排，±5 |
+| 3d_shapes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：相机侧 area 900W fill（ambient stand-in）抬 point 10020W 校准光的黑影块为灰软影、平 ClearColor 背景、两排彩色形体+银地面同原版。残差：地面下部渐变亮、uv_debug 纹理以纯色近似；未与原图像素并排，±5 |
 | 3d_viewport_to_world | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位绿平面菱形占下半幅+平暗灰背景（默认 clear 校准）、sun 10 校准+exposure 补偿、光标环管径加倍+emissive+bloom 使 r=0.2 白环可见。残差：实时光标/viewport_to_world blocked、冻结中心位置；未与原图像素并排，±5，90 为目检估计 |
 | animated_material | 37 | 27 | 27 | 91 | 复评（2026-12-30 线5 重做 72→91）：平 ClearColor 背景、exposure 0.4、九彩立方 HSL 阵列原版机位、envmap 以 area+sun 近似。残差：色相动画冻结 t=0、env 反射缺席；未与原图像素并排，±5 |
 | anisotropy | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：ground=false 去白地平线带、平 ClearColor 背景、exposure 0.2，台灯+金属球+暗圆盘同原版构图。残差：各向异性高光以 brushed_steel 近似、pisa env 缺席；未与原图像素并排，±5 |
@@ -129,7 +129,7 @@
 | auto_exposure ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 A 重做 58→90）：快照机位转向亮槽（暗彩盒+亮开口曝光对照）、exposure -1.4、point 8W、墙 emissive 0.25 显色、暖 sky panel。残差：AutoExposure 测光/适应 blocked、pisa skybox 以平色 panel 近似；未与原图像素并排，±5 |
 | billboard | 35 | 26 | 26 | 87 | 复评（2026-12-30 线5 重做 72→87，未达标）：ground=false、平 ClearColor 背景、point 3006W 校准（3e6 lm/998）+sun 1（1000 lux）+area 降至 150 去冲洗、exposure 0.2，卡片排+红墙+绿地同原版。残差：卡面图标为几何徽记代理、蓝 slab 受暖光偏紫、billboard 朝向冻结；未与原图像素并排，±5 |
 | blend_modes | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位五红球+棋盘构图、mat alpha=0.9 真 alpha 合成（原 glass 折射已去）、Add emissive、Multiply alpha 0.6 显棋盘、point 1002W 校准+exposure 0.7、校准梯度 world 灰底。残差：Add/Multiply 非真混合方程、Blend/Premultiplied 近同（原版亦然）、UI 标签排除；未与原图像素并排，±5，90 为目检估计 |
-| bloom_3d ★ | 36 | 27 | 26 | 89 | 复评（2026-12-30 线5 重做 74→89，未达标）：ground=false+纯黑 ClearColor 背景、bloom 0.3→0.5 光晕加强、exposure 0.4，红/蓝发光球阵+黑球剪影同原版。残差：球阵弹跳冻结、黑球轮廓偏硬、Bloom 复合模式近似；未与原图像素并排，±5 |
+| bloom_3d ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：bloom 0.5→0.38+exposure 0.4→0.2+emission 红13.7→7/蓝40.5→18（偏离 Karis 有效值登记，bob 无 firefly cap 时原值糊成光团），发光球核心成形带光晕、黑球剪影同原版。残差：球阵弹跳冻结、Bloom 宽 mip wash blocked；未与原图像素并排，±5 |
 | blur | 35 | 26 | 26 | 87 | 复评（2026-12-30 线5 重做 70→87，未达标）：ground=false、平 ClearColor 背景、sun 6（12000 lux/998≈12 的补偿档）、exposure -0.3，模糊区边框+彩色形体+ fairy 灯同原版构图。残差：真 UI blur blocked（边框为实体近似、框内无模糊）、UI 文字排除；未与原图像素并排，±5 |
 | camera_sub_view | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B）：按 resize_viewports 真布局（顶行六小窗+底行 persp/ortho 两大窗）PiP 面板、每窗平面梯形/平行四边+三面立方+影复制、半窗裁切立方贴边拉伸、moving 放大裁切、control 上半窗立方底切、point 1002W 校准。残差：真多相机 viewport 合成 blocked、面板平面复制非透视渲染、moving 冻结代表裁切；未与原图像素并排，±5，90 为目检估计 |
 | clearcoat | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：去掉发明的对角 backdrop part、ground=false+平 ClearColor 背景、exposure 0.2，四球（蓝车漆/高尔夫/玻璃/金）2x2 同原版。残差：clearcoat 层以 chrome/glass 近似、env 反射块状；未与原图像素并排，±5 |
@@ -153,7 +153,7 @@
 | meshlet | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 76→90）：兔体缩至上游 0.2 scale 视觉尺寸、机位拉回双排兔完整入画、ClearColor 平深底、sun 5 校准补偿+exposure -0.5、白平面去过曝。残差：程序椭球兔≠真 bunny.meshlet_mesh、meshlet 管线/cluster debug 色 blocked（patchwork stand-in）；未与原图像素并排，±5 |
 | mirror | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 76→90）：机位回上游 orbit 侧、去 backdrop 球改 ClearColor 平深底、sun 2.5 校准补偿（5000 lux/998 -1 档）+area fill、绿盘 roughness=1 去高光冲白，狐+镜中像双主体完整。残差：盒狐代理≠真 Fox.glb、镜面为镜像几何+glass 平面（真反射相机 blocked）；未与原图像素并排，±5 |
 | mixed_lighting ★ | 30 | 22 | 22 | 74 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
-| motion_blur | 36 | 26 | 27 | 89 | 复评（2026-12-30 线6 B 重做 64→89，未过 90 如实登记）：蓝天 background（上游 sky linear 0.1,0.6,1）替代灰梯度、sun 1.5 校准补偿（3000/998 -1 档）、树冠/地面色回上游量级、chase 机位红车+锥+树构图同原版，traced spp2。残差：静态工程无可见运动模糊（shutter 已接线但无运动，blocked 登记）、uv_debug 地面纹理缺席；未与原图像素并排，±5 |
+| motion_blur | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：地面色暖提亮（0.74,0.68,0.56 抵天空 ambient 紫偏、回 uv_debug 浅灰量级）、background 强度 0.8→0.65、相机 point 400→150 减冲洗，蓝天+chase 红车+锥+树同原版，traced spp2。残差：静态工程无可见运动模糊（shutter 已接线但无运动，blocked 登记，不烘假条纹）、uv_debug 纹理缺席；未与原图像素并排，±5 |
 | occlusion_culling | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 68→90）：去 backdrop 球改 ClearColor 平深底、sun 5 校准补偿+area 600+exposure 0.2、小立方 0.1→0.15 补 ico(2) 密度感，白大立方+银壳构图同原版机位。残差：ico(2) 162≠ico(5) 10242、icon 纹理缺席、GPU occlusion culling/readback blocked；未与原图像素并排，±5 |
 | order_independent_transparency | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 82→90）：glass 折射改 plastic+mat alpha=0.4 真 alpha 合成（上游 alpha 0.25 量级）、纯红/绿/蓝、去 area 矩形高光、point 1002W 校准、ClearColor 平深底，三球重叠混色同原版。残差：OIT fragment-list/Blend/Premultiplied/Add 方程 blocked（alpha 合成近似）；未与原图像素并排，±5 |
 | orthographic | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 74→90）：ClearColor 平深底替代浅灰梯度、ground=false、point 1002W 校准+exposure 0.3，等距四立方+绿平面构图同原版。残差：真正交投影 blocked（长焦透视近似，残余透视小）；未与原图像素并排，±5 |

@@ -185,15 +185,15 @@ params_hash=motion_blur
 rig=none
 camera=%s:%s:57.3
 light=sun:-1,1,-0.7:1,1,1:1.5
-light=point:%.3f,%.3f,4:1,1,1:400:0
-background=0.32,0.62,1:0.8
+light=point:%.3f,%.3f,4:1,1,1:150:0
+background=0.32,0.62,1:0.65
 shutter=1
 ground=false
 |} (bob cam) (bob look) cx (-.cz) in
   (* ground + sky backdrop *)
   let g = new_mesh () in
   box g (move (0., -0.66, 0.) ident) (80., 0.02, 80.);
-  add_part "ground" "matte" "0.55,0.53,0.5" g;
+  add_part "ground" "matte" "0.74,0.68,0.56" g;
   (* cars *)
   let colours =
     [| "1,0,0"; "1,1,0"; "0.02,0.02,0.02"; "0,0,1";

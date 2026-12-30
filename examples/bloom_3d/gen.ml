@@ -200,9 +200,9 @@ rig=none
 ground=false
 camera=-2,-5,2.5:0,0,0:45
 light=point:0,0,6:1,1,1:2:0
-bloom=0.5
+bloom=0.38
 background=0,0,0
-exposure=0.4
+exposure=0.2
 |}
 
 let () =
@@ -216,9 +216,9 @@ let () =
       (* Karis-effective emission, see header; black base *)
       let mat, scale, slot =
         match cell_rand x z with
-        | 0 -> (Some "emissive=0,0,1;emission=40.5", 0.5, 0)
+        | 0 -> (Some "emissive=0,0,1;emission=18", 0.5, 0)
         | 1 -> (Some "emissive=1,1,1;emission=4", 0.1, 1)
-        | 2 -> (Some "emissive=1,0,0;emission=13.7", 1.0, 2)
+        | 2 -> (Some "emissive=1,0,0;emission=7", 1.0, 2)
         | _ -> (None, 1.5, 3) in
       counts.(slot) <- counts.(slot) + 1;
       let tag n = if n < 0 then Printf.sprintf "m%d" (-n)
