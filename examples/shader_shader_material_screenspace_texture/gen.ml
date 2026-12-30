@@ -14,9 +14,9 @@
    is a static snapshot, so screen-fixity cannot be
    demonstrated in motion -- registered, not faked.
    Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y).
-   Parts are GLB via tools/glb.ml, one part per primitive;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry), one part per primitive;
    gen.ml also writes the .humanoc. .glb are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 type vec3 = float * float * float
 let pi = 4.0 *. atan 1.0
 let add (a,b,c) (d,e,f) : vec3 = (a+.d, b+.e, c+.f)
@@ -36,12 +36,13 @@ let pt x y z : vec3 = (x,y,z)
    genus / non-manifold), so intersecting bars/strokes must not
    share a part. Each primitive is a closed solid, oriented by
    signed volume. write_all also emits the .humanoc part list. *)
-type prim = { mutable pv : vec3 list; mutable ptris : (int*int*int) list }
-type part = { mutable verts : (vec3*vec3) list; (* reversed *)
-              mutable tris : (int*int*int) list; mutable nverts : int }
-(* Current bob material for the next primitive(s): preset + RGB.
-   Shader output is baked into these per-part colours (bob has
-   no custom-shader surface; see the .humanoc header). *)
+(* Geometry via hb_geometry (hb_cli geometry): each primitive
+   is its OWN part (colour name + counter; bob verify rejects
+   intersecting components in one part) registered as a spec
+   closure; write_all generates every GLB with the matching
+   hb_geometry builder -- cuboid / square-section bar+tube /
+   sphere-uv / cone / cylinder. No mesh data in OCaml. *)
+type spec = string -> unit
 let cur_preset = ref "plastic"
 let cur_rgb = ref (0.95, 0.95, 0.95)
 let clamp01 x = max 0. (min 1. x)
@@ -60,149 +61,37 @@ let named name =
   let (_, preset, (r,g,b)) =
     List.find (fun (n,_,_) -> n = name) palette in
   col preset r g b
-let parts : (string * string * (float*float*float) * part) list ref =
+let parts : (string * string * (float*float*float) * spec) list ref =
   ref []
 let part_counter = ref 0
-let new_part label =
+let register name spec =
   incr part_counter;
-  let p = { verts=[]; tris=[]; nverts=0 } in
-  parts := (Printf.sprintf "%s_%d" label !part_counter,
-            !cur_preset, !cur_rgb, p) :: !parts;
-  p
-let new_prim () = { pv=[]; ptris=[] }
-let pv p v = p.pv <- v :: p.pv; List.length p.pv - 1
-let ptri p a b c = p.ptris <- (a,b,c) :: p.ptris
-let pquad p a b c d = ptri p a b c; ptri p a c d
-let commit name p =
-  let vs = Array.of_list (List.rev p.pv) in
-  let vol = List.fold_left (fun acc (a,b,c) ->
-    acc +. dot vs.(a) (cross vs.(b) vs.(c)) /. 6.) 0. p.ptris in
-  let tris = if vol < 0.
-    then List.map (fun (a,b,c) -> (a,c,b)) p.ptris else p.ptris in
-  let part = new_part name in
-  List.iter (fun (a,b,c) ->
-    let cr = cross (sub vs.(b) vs.(a)) (sub vs.(c) vs.(a)) in
-    if norm cr > 1e-12 then begin
-    let n = normalize cr in
-    let base = part.nverts in
-    part.nverts <- base + 3;
-    part.verts <- (vs.(c),n) :: (vs.(b),n) :: (vs.(a),n) :: part.verts;
-    part.tris <- (base, base+1, base+2) :: part.tris end) tris
+  parts := (Printf.sprintf "%s_%d" name !part_counter,
+            !cur_preset, !cur_rgb, spec) :: !parts
 
-let box name (cx,cy,cz) (sx,sy,sz) =
-  let p = new_prim () in
-  let x0=cx-.sx/.2. and x1=cx+.sx/.2. and y0=cy-.sy/.2.
-  and y1=cy+.sy/.2. and z0=cz-.sz/.2. and z1=cz+.sz/.2. in
-  let v000=pv p (x0,y0,z0) and v100=pv p (x1,y0,z0)
-  and v110=pv p (x1,y1,z0) and v010=pv p (x0,y1,z0)
-  and v001=pv p (x0,y0,z1) and v101=pv p (x1,y0,z1)
-  and v111=pv p (x1,y1,z1) and v011=pv p (x0,y1,z1) in
-  pquad p v000 v010 v110 v100; pquad p v001 v101 v111 v011;
-  pquad p v000 v100 v101 v001; pquad p v010 v011 v111 v110;
-  pquad p v000 v001 v011 v010; pquad p v100 v110 v111 v101;
-  commit name p
+let box name centre size =
+  register name (fun path ->
+    Hb_geometry.box_scene path centre size 0.)
 
 (* Square-section bar centred on segment a->b, half-thickness h:
    the gizmo/line primitive (bob has no 1px line surface). *)
 let bar name a b h =
-  if norm (sub b a) < 1e-9 then () else
-  let u = normalize (sub b a) in
-  let seed = if abs_float (dot u (0.,0.,1.)) < 0.9
-             then (0.,0.,1.) else (0.,1.,0.) in
-  let v = normalize (cross u seed) in
-  let w = cross u v in
-  let corner p sv sw = add p (add (scale (sv*.h) v) (scale (sw*.h) w)) in
-  let p = new_prim () in
-  let a0=pv p (corner a (-1.) (-1.)) and a1=pv p (corner a 1. (-1.))
-  and a2=pv p (corner a 1. 1.) and a3=pv p (corner a (-1.) 1.)
-  and b0=pv p (corner b (-1.) (-1.)) and b1=pv p (corner b 1. (-1.))
-  and b2=pv p (corner b 1. 1.) and b3=pv p (corner b (-1.) 1.) in
-  pquad p a0 a3 a2 a1; pquad p b0 b1 b2 b3;
-  pquad p a0 a1 b1 b0; pquad p a3 b3 b2 a2;
-  pquad p a0 b0 b3 a3; pquad p a1 a2 b2 b1;
-  commit name p
+  if norm (sub b a) < 1e-9 then ()
+  else register name (fun path -> Hb_geometry.bar_scene path a b h)
 
 (* Square-section tube along a polyline: ONE closed component
-   (separate intersecting bars in one part fail bob verify).
-   Parallel-transport frames; caps on open ends. *)
+   (separate intersecting bars in one part fail bob verify). *)
 let tube name pts h closed =
-  let a = Array.of_list pts in
-  let n = Array.length a in
-  if n < 2 then failwith "gen: tube needs >= 2 points";
-  let tangent i =
-    if closed then normalize (sub a.((i+1) mod n) a.((i+n-1) mod n))
-    else if i = 0 then normalize (sub a.(1) a.(0))
-    else if i = n-1 then normalize (sub a.(n-1) a.(n-2))
-    else normalize (sub a.(i+1) a.(i-1)) in
-  let t0 = tangent 0 in
-  let seed = if abs_float (dot t0 (0.,0.,1.)) < 0.9
-             then (0.,0.,1.) else (0.,1.,0.) in
-  let p = new_prim () in
-  let rings = Array.make n [||] in
-  let nrm = ref (normalize (cross t0 seed)) in
-  for i = 0 to n-1 do
-    let t = tangent i in
-    let m = sub !nrm (scale (dot !nrm t) t) in
-    if norm m > 1e-9 then nrm := normalize m;
-    let b = cross t !nrm in
-    rings.(i) <- Array.init 4 (fun k ->
-      let (sn, sb) = [|(1.,1.);(1.,-1.);(-1.,-1.);(-1.,1.)|].(k) in
-      pv p (add a.(i) (add (scale (sn*.h) !nrm) (scale (sb*.h) b))))
-  done;
-  let link i j =
-    for k = 0 to 3 do
-      let k1 = (k+1) mod 4 in
-      pquad p rings.(i).(k) rings.(j).(k) rings.(j).(k1) rings.(i).(k1)
-    done in
-  for i = 0 to n-2 do link i (i+1) done;
-  if closed then link (n-1) 0
-  else begin
-    pquad p rings.(0).(0) rings.(0).(1) rings.(0).(2) rings.(0).(3);
-    pquad p rings.(n-1).(0) rings.(n-1).(3) rings.(n-1).(2)
-      rings.(n-1).(1)
-  end;
-  commit name p
+  if List.length pts < 2 then failwith "gen: tube needs >= 2 points";
+  register name (fun path -> Hb_geometry.tube_scene path pts h closed)
 let polyline name pts h = tube name pts h false
 
 let sphere name c r =
-  let p = new_prim () in
-  let rings = 9 and segs = 14 in
-  let idx = Array.make_matrix (rings+1) segs 0 in
-  for i = 0 to rings do
-    let phi = pi *. float i /. float rings in
-    for j = 0 to segs-1 do
-      let th = 2.*.pi *. float j /. float segs in
-      idx.(i).(j) <- pv p (add c (r*.sin phi*.cos th,
-                                   r*.sin phi*.sin th, r*.cos phi))
-    done
-  done;
-  for i = 0 to rings-1 do
-    for j = 0 to segs-1 do
-      let j1 = (j+1) mod segs in
-      pquad p idx.(i).(j) idx.(i+1).(j) idx.(i+1).(j1) idx.(i).(j1)
-    done
-  done;
-  commit name p
+  register name (fun path -> Hb_geometry.sphere_scene path c r 14 9)
 
 (* Closed cone: circular base at [base] facing away from [tip]. *)
 let cone name base tip r =
-  let axis = normalize (sub tip base) in
-  let seed = if abs_float (dot axis (0.,0.,1.)) < 0.9
-             then (0.,0.,1.) else (0.,1.,0.) in
-  let u = normalize (cross axis seed) in
-  let v = cross axis u in
-  let p = new_prim () in
-  let segs = 14 in
-  let ring = Array.init segs (fun j ->
-    let th = 2.*.pi *. float j /. float segs in
-    pv p (add base (add (scale (r*.cos th) u) (scale (r*.sin th) v)))) in
-  let tip_i = pv p tip and cen_i = pv p base in
-  for j = 0 to segs-1 do
-    let j1 = (j+1) mod segs in
-    ptri p ring.(j) ring.(j1) tip_i;
-    ptri p cen_i ring.(j1) ring.(j)
-  done;
-  commit name p
+  register name (fun path -> Hb_geometry.cone_scene path base tip r 14)
 
 let arrow name a b h head_r =
   let dir = normalize (sub b a) in
@@ -386,21 +275,9 @@ let panel_tiles (cx,cy,cz) w h nx ny f =
   done
 
 (* Closed cylinder, axis = Z (Bevy Cylinder is Y-up; bob Z-up). *)
-let cylinder label (cx,cy,cz) r h =
-  let p = new_prim () in
-  let segs = 28 in
-  let ring z = Array.init segs (fun j ->
-    let th = 2.*.pi *. float j /. float segs in
-    pv p (cx +. r*.cos th, cy +. r*.sin th, z)) in
-  let bot = ring (cz -. h/.2.) and top = ring (cz +. h/.2.) in
-  let cb = pv p (cx,cy,cz-.h/.2.) and ct = pv p (cx,cy,cz+.h/.2.) in
-  for j = 0 to segs - 1 do
-    let j1 = (j+1) mod segs in
-    pquad p bot.(j) bot.(j1) top.(j1) top.(j);
-    ptri p cb bot.(j1) bot.(j);
-    ptri p ct top.(j) top.(j1)
-  done;
-  commit label p
+let cylinder label centre r h =
+  register label (fun path ->
+    Hb_geometry.cylinder_scene path centre r h 28)
 
 (* Tile grid wrapped on a cylinder side (u = angle, v = height). *)
 let cylinder_tiles (cx,cy,cz) r h nx ny f =
@@ -456,8 +333,8 @@ let ex_extra : string list ref = ref []
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
-  List.iter (fun (name, _preset, _rgb, p) ->
-    Glb.write (name ^ ".glb") (List.rev p.verts) (List.rev p.tris)) ps;
+  List.iter (fun (name, _preset, _rgb, spec) ->
+    spec (name ^ ".glb")) ps;
   let oc = open_out (!ex_name ^ ".humanoc") in
   Printf.fprintf oc "%s" !ex_header;
   Printf.fprintf oc
