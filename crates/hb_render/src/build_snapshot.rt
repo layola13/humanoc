@@ -1,0 +1,652 @@
+// ExtractedScene -> hb_plugins_bob BuildSnapshot: the mount lowering.
+//
+// This closes the gap registered in docs/tracks/line9-render.md
+// (gap 3): the render-side Extract snapshot and the mount-side
+// BuildSnapshot were deliberately decoupled, and converting between
+// them needs fields the ECS render components do not carry
+// (character/topology/params-hash identity, per-part kind, the view
+// to mount, sampling). Those arrive explicitly in MountMeta from the
+// caller; nothing here invents a default for them. Dependency
+// direction is hb_render -> hb_plugins_bob (core+std only, no cycle);
+// pipe_writer stays the only .pipe writer and consumes the result.
+//
+// Mapping (mesh/material/light/camera, one selected view):
+// - part: name/source_file/visible/lod verbatim; material resolved
+//   by name inside the same snapshot and inlined as MaterialSpec
+//   (preset/color/metallic/roughness verbatim, alpha per mode
+//   below); kind from MountMeta.part_kinds; bind_bones empty, fur
+//   None, allow_multi_piece false (Extract carries none of these,
+//   and rig/clips/fog are likewise None/empty). center/bounds are
+//   phase-sort data: geometry placement is baked into the mesh
+//   file bob load()s, so they have no mount field and are not
+//   carried. Invisible parts are carried with visible=false;
+//   pipe_writer omits them with an accounting comment.
+// - alpha: Opaque -> alpha None (extract validate pins alpha=1);
+//   Blend -> alpha=Some(alpha), bob mat(alpha=) exactly. Mask is
+//   REFUSED by name: bob mat() has no cutoff test (hb_material
+//   alpha.rt precedent), so alpha_cutoff cannot be honoured.
+//   double_sided=true is likewise refused: MaterialSpec/pipe_writer
+//   emit no double_sided= (bob accepts and ignores it, but the
+//   mount surface cannot state it). cast_shadow=false is refused:
+//   MountPart has no shadow flag, bob parts cast. Non-default
+//   state bob cannot honour refuses loudly, never vanishes
+//   (hb_pbr bob_mat scalar-audit discipline). Unreferenced
+//   materials are not audited and not carried: they render nothing.
+// - light: kind/at-or-dir/color/power verbatim. Sun vector is the
+//   shine direction look-at (bob dir=); sun size must be 0. Point
+//   radius=Some(size) (0 = point source); a point look point is
+//   refused (bob point takes no look=). Area size=(size,size):
+//   ExtractedLight.size is one scalar extent, so only a square
+//   panel is representable, and size=0 ("bob default" extract-side)
+//   is refused because LightSpec requires a stated extent. Spot
+//   is REFUSED: ExtractedLight carries no cone angle/blend and
+//   LightSpec requires both; inventing them would fake the cone.
+// - camera/view: MountMeta.view selects exactly one view; its
+//   camera becomes the snapshot camera (at/look/fov/ortho verbatim,
+//   aperture/focus None: Extract carries no lens state). Other
+//   views/cameras are not part of this mount; one BuildSnapshot is
+//   one render. View width/height + MountMeta spp/frames/fps form
+//   the RenderSpec (remaining knobs None/false: not in Extract).
+//   clear_color lowers to world(color=clear, strength=None):
+//   approximate by construction, bob world() is background AND
+//   ambient light in one (scene_spec WorldSpec note), it is the
+//   only bob surface for a clear colour.
+//
+// Both validations run: scene.validate() on entry and
+// snapshot.validate() before returning, so a converted snapshot is
+// always one pipe_writer accepts (reserved part names, eye kind
+// without bind/rig, light power/size guards all fail here, loudly).
+
+use hb_plugins_bob::snapshot::{
+    BuildSnapshot, CameraSpec, LightKind as BobLightKind, LightSpec,
+    MaterialSpec, MountPart, PartKind, RenderSpec, WorldSpec,
+};
+
+use crate::error::{str_of, RenderError, RenderResult};
+use crate::extract::{
+    AlphaMode, ExtractedLight, ExtractedMaterial, ExtractedScene, LightKind,
+};
+
+/// Caller-supplied mount identity and choices Extract cannot know.
+/// Every field is required: a conversion that needs a value the
+/// caller did not state is a loud error, not a default.
+#[derive(Drop, Clone, Debug)]
+pub struct MountMeta {
+    pub character_id: u64,
+    /// e.g. "mpfb-base/1"; header token, validated by the snapshot.
+    pub topology_version: String,
+    pub params_hash: String,
+    /// Name of the one ExtractedView this snapshot mounts.
+    pub view: String,
+    /// Per-part kind by part name. Must cover every part exactly
+    /// once; missing, duplicate or unknown-name entries refuse.
+    pub part_kinds: Vec<(String, PartKind)>,
+    /// Sampling for the RenderSpec; ExtractedView carries size only.
+    pub spp: u32,
+    pub frames: u32,
+    pub fps: u32,
+}
+
+fn kind_of(meta: &MountMeta, part_name: &str) -> RenderResult<PartKind> {
+    let mut found: Option<PartKind> = None;
+    let mut i = 0;
+    while i < meta.part_kinds.len() {
+        if meta.part_kinds[i].0.as_str() == part_name {
+            if found.is_some() {
+                return Err(RenderError::named(
+                    "duplicate part kind in MountMeta", part_name));
+            }
+            found = Some(meta.part_kinds[i].1);
+        }
+        i += 1;
+    }
+    match found {
+        Some(kind) => Ok(kind),
+        None => Err(RenderError::named(
+            "MountMeta has no part kind for part", part_name)),
+    }
+}
+
+fn material_spec(mat: &ExtractedMaterial) -> RenderResult<MaterialSpec> {
+    if mat.double_sided {
+        return Err(RenderError::named(
+            "double_sided material has no bob mat() mount surface",
+            mat.name.as_str()));
+    }
+    let alpha = match mat.alpha_mode {
+        AlphaMode::Opaque => None,
+        AlphaMode::Blend => Some(mat.alpha),
+        AlphaMode::Mask => {
+            return Err(RenderError::named(
+                "alpha-mask material: bob mat() has no alpha cutoff",
+                mat.name.as_str()));
+        }
+    };
+    let mut spec = MaterialSpec::plain(mat.color);
+    spec.preset = mat.preset.clone();
+    spec.metallic = mat.metallic;
+    spec.roughness = mat.roughness;
+    spec.alpha = alpha;
+    Ok(spec)
+}
+
+fn light_spec(light: &ExtractedLight) -> RenderResult<LightSpec> {
+    let mut spec = LightSpec {
+        kind: BobLightKind::Point,
+        vector: light.at,
+        look: None,
+        color: light.color,
+        power: light.power,
+        radius: None,
+        size: None,
+        angle_deg: None,
+        blend: None,
+    };
+    match light.kind {
+        LightKind::Sun => {
+            if light.size != 0.0 {
+                return Err(RenderError::named(
+                    "sun light size has no bob mount surface",
+                    light.name.as_str()));
+            }
+            // scene.validate() pins look for Sun; direction is
+            // look - at, the bob dir= the light shines along.
+            let look = match light.look {
+                Some(v) => v,
+                None => {
+                    return Err(RenderError::named(
+                        "sun light requires a look point",
+                        light.name.as_str()));
+                }
+            };
+            spec.kind = BobLightKind::Sun;
+            spec.vector = (
+                look.0 - light.at.0,
+                look.1 - light.at.1,
+                look.2 - light.at.2,
+            );
+        }
+        LightKind::Point => {
+            if light.look.is_some() {
+                return Err(RenderError::named(
+                    "point light look point has no bob mount surface",
+                    light.name.as_str()));
+            }
+            spec.kind = BobLightKind::Point;
+            spec.radius = Some(light.size);
+        }
+        LightKind::Area => {
+            if !(light.size > 0.0) {
+                return Err(RenderError::named(
+                    "area light size must be stated (square panel extent)",
+                    light.name.as_str()));
+            }
+            spec.kind = BobLightKind::Area;
+            spec.look = light.look;
+            spec.size = Some((light.size, light.size));
+        }
+        LightKind::Spot => {
+            return Err(RenderError::named(
+                "spot light: ExtractedLight carries no cone angle/blend",
+                light.name.as_str()));
+        }
+    }
+    Ok(spec)
+}
+
+/// Convert one extracted scene (one selected view) into the mount
+/// snapshot pipe_writer consumes. Deterministic: part/light order
+/// is snapshot order, exactly as Extract produced it.
+pub fn to_build_snapshot(
+    scene: &ExtractedScene,
+    meta: &MountMeta,
+) -> RenderResult<BuildSnapshot> {
+    scene.validate()?;
+
+    // MountMeta kind entries must name real parts, no orphans.
+    let mut k = 0;
+    while k < meta.part_kinds.len() {
+        let mut known = false;
+        let mut p = 0;
+        while p < scene.parts.len() {
+            if scene.parts[p].name == meta.part_kinds[k].0 {
+                known = true;
+            }
+            p += 1;
+        }
+        if !known {
+            return Err(RenderError::named(
+                "MountMeta part kind names unknown part",
+                meta.part_kinds[k].0.as_str()));
+        }
+        k += 1;
+    }
+
+    let mut view = None;
+    let mut i = 0;
+    while i < scene.views.len() {
+        if scene.views[i].name.as_str() == meta.view.as_str() {
+            view = Some(&scene.views[i]);
+        }
+        i += 1;
+    }
+    let view = match view {
+        Some(v) => v,
+        None => {
+            return Err(RenderError::named(
+                "MountMeta view not in extracted scene", meta.view.as_str()));
+        }
+    };
+    // scene.validate() pins the view camera exists and is active.
+    let cam = match scene.camera(view.camera.as_str()) {
+        Some(c) => c,
+        None => {
+            return Err(RenderError::named(
+                "view references unknown camera", view.camera.as_str()));
+        }
+    };
+
+    let mut parts: Vec<MountPart> = Vec::new();
+    i = 0;
+    while i < scene.parts.len() {
+        let part = &scene.parts[i];
+        if !part.cast_shadow {
+            return Err(RenderError::named(
+                "cast_shadow=false has no bob mount surface",
+                part.name.as_str()));
+        }
+        // scene.validate() pins the material reference resolves.
+        let mat = match scene.material(part.material.as_str()) {
+            Some(m) => m,
+            None => {
+                return Err(RenderError::named(
+                    "part references unknown material",
+                    part.material.as_str()));
+            }
+        };
+        parts.push(MountPart {
+            name: part.name.clone(),
+            kind: kind_of(meta, part.name.as_str())?,
+            source_file: part.source_file.clone(),
+            bind_bones: Vec::new(),
+            material: material_spec(mat)?,
+            fur: None,
+            visible: part.visible,
+            lod: part.lod,
+            allow_multi_piece: false,
+        });
+        i += 1;
+    }
+
+    let mut lights: Vec<LightSpec> = Vec::new();
+    i = 0;
+    while i < scene.lights.len() {
+        lights.push(light_spec(&scene.lights[i])?);
+        i += 1;
+    }
+
+    let snap = BuildSnapshot {
+        character_id: meta.character_id,
+        topology_version: meta.topology_version.clone(),
+        params_hash: meta.params_hash.clone(),
+        parts,
+        rig: None,
+        clips: Vec::new(),
+        camera: Some(CameraSpec {
+            at: cam.at,
+            look: cam.look,
+            fov_deg: cam.fov_deg,
+            aperture: None,
+            focus: None,
+            ortho: cam.ortho,
+        }),
+        lights,
+        fog: None,
+        world: Some(WorldSpec { color: view.clear_color, strength: None }),
+        render: Some(RenderSpec {
+            width: view.width,
+            height: view.height,
+            spp: meta.spp,
+            frames: meta.frames,
+            fps: meta.fps,
+            shutter: None,
+            exposure: None,
+            tonemap: None,
+            lens: None,
+            ground: None,
+            transparent: false,
+            denoise: None,
+            bounces: None,
+            photo: false,
+            bloom: None,
+        }),
+    };
+    // Mount-side gate: reserved names, eye-without-bind, light
+    // guards etc. fail here, before pipe_writer ever sees it.
+    match snap.validate() {
+        Ok(()) => Ok(snap),
+        Err(e) => Err(RenderError::named(
+            "converted snapshot rejected by mount validation",
+            e.message.as_str())),
+    }
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        while j < n.len() && h[i + j] == n[j] {
+            j += 1;
+        }
+        if j == n.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Convertible scene: opaque preset body + blend visor + invisible
+/// accessory, area+point+sun lights, one view/camera. Distinct
+/// from extract::sample_scene, whose mask hair / double-sided /
+/// no-shadow visor are exactly the refused surfaces probed below.
+/// Pub for probes, same precedent as extract::sample_scene.
+pub fn sample_convertible() -> ExtractedScene {
+    use crate::extract::{
+        ExtractedCamera, ExtractedLight, ExtractedMaterial, ExtractedPart,
+        ExtractedView,
+    };
+    let mut skin = ExtractedMaterial::plain("skin", (0.79, 0.56, 0.42));
+    skin.preset = str_of("skin");
+    skin.roughness = Some(0.6);
+    let mut glass = ExtractedMaterial::plain("glass", (0.90, 0.95, 1.0));
+    glass.alpha = 0.25;
+    glass.alpha_mode = AlphaMode::Blend;
+    glass.metallic = Some(0.1);
+    let part = |name: &str, file: &str, mat: &str, visible: bool| {
+        ExtractedPart {
+            name: str_of(name),
+            source_file: str_of(file),
+            material: str_of(mat),
+            center: (0.0, 0.0, 0.85),
+            bounds_min: (-0.25, -0.15, 0.0),
+            bounds_max: (0.25, 0.15, 1.70),
+            visible,
+            cast_shadow: true,
+            lod: 0,
+        }
+    };
+    ExtractedScene {
+        frame: 7,
+        views: vec![ExtractedView {
+            name: str_of("main"),
+            camera: str_of("hero"),
+            width: 854,
+            height: 480,
+            clear_color: (0.05, 0.05, 0.08),
+        }],
+        cameras: vec![ExtractedCamera {
+            name: str_of("hero"),
+            at: (2.0, -2.5, 1.8),
+            look: (0.0, 0.0, 0.85),
+            fov_deg: 35.0,
+            ortho: false,
+            active: true,
+        }],
+        lights: vec![
+            ExtractedLight {
+                name: str_of("key"),
+                kind: LightKind::Area,
+                at: (-2.0, -3.0, 4.0),
+                look: Some((0.0, 0.0, 0.85)),
+                color: (1.0, 0.98, 0.95),
+                power: 600.0,
+                size: 1.0,
+            },
+            ExtractedLight {
+                name: str_of("fill"),
+                kind: LightKind::Point,
+                at: (2.0, -1.0, 2.0),
+                look: None,
+                color: (0.9, 0.9, 1.0),
+                power: 40.0,
+                size: 0.05,
+            },
+            ExtractedLight {
+                name: str_of("sun"),
+                kind: LightKind::Sun,
+                at: (5.0, -5.0, 10.0),
+                look: Some((0.0, 0.0, 0.0)),
+                color: (1.0, 1.0, 1.0),
+                power: 3.0,
+                size: 0.0,
+            },
+        ],
+        parts: vec![
+            part("body", "body.glb", "skin", true),
+            part("visor", "visor.glb", "glass", true),
+            part("hat", "hat.glb", "skin", false),
+        ],
+        materials: vec![skin, glass],
+    }
+}
+
+/// MountMeta matching sample_convertible (view "main", kinds for
+/// body/visor/hat, 854x480 sampling stated by the caller).
+pub fn sample_meta() -> MountMeta {
+    MountMeta {
+        character_id: 42,
+        topology_version: str_of("mpfb-base/1"),
+        params_hash: str_of("frame7"),
+        view: str_of("main"),
+        part_kinds: vec![
+            (str_of("body"), PartKind::Body),
+            (str_of("visor"), PartKind::Accessory),
+            (str_of("hat"), PartKind::Wear),
+        ],
+        spp: 8,
+        frames: 150,
+        fps: 30,
+    }
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+    let scene = sample_convertible();
+    let meta = sample_meta();
+    let snap = to_build_snapshot(&scene, &meta)?;
+
+    // Identity + structure equivalence, field by field.
+    if snap.character_id != 42
+        || snap.topology_version.as_str() != "mpfb-base/1"
+        || snap.params_hash.as_str() != "frame7"
+        || snap.parts.len() != 3
+        || snap.lights.len() != 3
+        || snap.rig.is_some()
+        || !snap.clips.is_empty()
+        || snap.fog.is_some()
+    {
+        return Err(RenderError::new("selftest: snapshot identity/structure"));
+    }
+    passed += 1;
+    let body = &snap.parts[0];
+    if body.name.as_str() != "body"
+        || body.kind != PartKind::Body
+        || body.source_file.as_str() != "body.glb"
+        || !body.visible
+        || body.material.preset.as_str() != "skin"
+        || body.material.color != (0.79, 0.56, 0.42)
+        || body.material.roughness != Some(0.6)
+        || body.material.alpha.is_some()
+    {
+        return Err(RenderError::new("selftest: body part/material mapping"));
+    }
+    passed += 1;
+    let visor = &snap.parts[1];
+    if visor.kind != PartKind::Accessory
+        || visor.material.alpha != Some(0.25)
+        || visor.material.metallic != Some(0.1)
+    {
+        return Err(RenderError::new("selftest: blend material mapping"));
+    }
+    passed += 1;
+    if snap.parts[2].visible || snap.parts[2].kind != PartKind::Wear {
+        return Err(RenderError::new("selftest: invisible part not carried"));
+    }
+    passed += 1;
+    // Lights: area square size, point radius, sun dir = look - at.
+    if snap.lights[0].kind != BobLightKind::Area
+        || snap.lights[0].size != Some((1.0, 1.0))
+        || snap.lights[0].look != Some((0.0, 0.0, 0.85))
+        || snap.lights[1].kind != BobLightKind::Point
+        || snap.lights[1].radius != Some(0.05)
+        || snap.lights[2].kind != BobLightKind::Sun
+        || snap.lights[2].vector != (-5.0, 5.0, -10.0)
+        || snap.lights[2].look.is_some()
+    {
+        return Err(RenderError::new("selftest: light mapping"));
+    }
+    passed += 1;
+    match &snap.camera {
+        Some(cam) if cam.at == (2.0, -2.5, 1.8)
+            && cam.look == (0.0, 0.0, 0.85)
+            && cam.fov_deg == 35.0
+            && !cam.ortho => {}
+        _ => return Err(RenderError::new("selftest: camera mapping")),
+    }
+    passed += 1;
+    match &snap.render {
+        Some(r) if r.width == 854 && r.height == 480 && r.spp == 8
+            && r.frames == 150 && r.fps == 30 => {}
+        _ => return Err(RenderError::new("selftest: render spec mapping")),
+    }
+    passed += 1;
+    match &snap.world {
+        Some(w) if w.color == (0.05, 0.05, 0.08)
+            && w.strength.is_none() => {}
+        _ => return Err(RenderError::new("selftest: clear colour mapping")),
+    }
+    passed += 1;
+
+    // pipe_writer, the only .pipe writer, consumes the converted
+    // snapshot; every extracted item is accounted in the text.
+    let pipe = match hb_plugins_bob::pipe_writer::render_pipe(&snap) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(RenderError::named(
+                "selftest: pipe_writer rejected converted snapshot",
+                e.message.as_str()));
+        }
+    };
+    let expected: [&str; 9] = [
+        "# topology=mpfb-base/1 params_hash=frame7",
+        "# part body kind=body",
+        "body = load(\"body.glb\") | mat(\"skin\", color=(0.79, 0.56, 0.42), roughness=0.6)",
+        "visor = load(\"visor.glb\") | mat(color=(0.9, 0.95, 1), metallic=0.1, alpha=0.25)",
+        "# omitted (invisible): hat",
+        "world(color=(0.05, 0.05, 0.08))",
+        "light(\"area\", at=(-2, -3, 4), look=(0, 0, 0.85), color=(1, 0.98, 0.95), power=600, size=(1, 1))",
+        "light(\"sun\", dir=(-5, 5, -10), color=(1, 1, 1), power=3)",
+        "camera((2, -2.5, 1.8), (0, 0, 0.85), fov=35)",
+    ];
+    let mut i = 0;
+    while i < expected.len() {
+        if !contains(pipe.as_str(), expected[i]) {
+            return Err(RenderError::named(
+                "selftest: pipe missing converted line", expected[i]));
+        }
+        i += 1;
+    }
+    if !contains(pipe.as_str(), "render(size=(854, 480), spp=8, frames=150, fps=30)")
+        || !contains(pipe.as_str(), "light(\"point\", at=(2, -1, 2)")
+    {
+        return Err(RenderError::new("selftest: pipe render/point line"));
+    }
+    passed += 1;
+
+    // Negative probes: unrepresentable state refuses by name.
+    let mut bad = sample_convertible();
+    bad.materials[1].alpha_mode = AlphaMode::Mask;
+    bad.materials[1].alpha_cutoff = 0.5;
+    if to_build_snapshot(&bad, &meta).is_ok() {
+        return Err(RenderError::new("selftest: alpha mask converted"));
+    }
+    passed += 1;
+    let mut bad = sample_convertible();
+    bad.materials[0].double_sided = true;
+    if to_build_snapshot(&bad, &meta).is_ok() {
+        return Err(RenderError::new("selftest: double_sided converted"));
+    }
+    passed += 1;
+    let mut bad = sample_convertible();
+    bad.parts[1].cast_shadow = false;
+    if to_build_snapshot(&bad, &meta).is_ok() {
+        return Err(RenderError::new("selftest: cast_shadow=false converted"));
+    }
+    passed += 1;
+    let mut bad = sample_convertible();
+    bad.lights[1].kind = LightKind::Spot;
+    bad.lights[1].look = Some((0.0, 0.0, 0.85));
+    if to_build_snapshot(&bad, &meta).is_ok() {
+        return Err(RenderError::new("selftest: spot converted without cone"));
+    }
+    passed += 1;
+    let mut bad = sample_convertible();
+    bad.lights[0].size = 0.0;
+    if to_build_snapshot(&bad, &meta).is_ok() {
+        return Err(RenderError::new("selftest: area size 0 converted"));
+    }
+    passed += 1;
+    let mut bad = sample_convertible();
+    bad.lights[1].look = Some((0.0, 0.0, 0.85));
+    if to_build_snapshot(&bad, &meta).is_ok() {
+        return Err(RenderError::new("selftest: point look converted"));
+    }
+    passed += 1;
+    // extract::sample_scene is the refused-surface fixture: mask
+    // hair + double-sided + no-shadow visor must not convert.
+    if to_build_snapshot(&crate::extract::sample_scene(), &meta).is_ok() {
+        return Err(RenderError::new("selftest: sample_scene converted"));
+    }
+    passed += 1;
+
+    // MountMeta discipline: missing / duplicate / orphan kind,
+    // unknown view, eye kind without bind all refuse.
+    let mut bad_meta = sample_meta();
+    bad_meta.part_kinds.pop();
+    if to_build_snapshot(&scene, &bad_meta).is_ok() {
+        return Err(RenderError::new("selftest: missing part kind accepted"));
+    }
+    passed += 1;
+    let mut bad_meta = sample_meta();
+    bad_meta.part_kinds.push((str_of("body"), PartKind::Body));
+    if to_build_snapshot(&scene, &bad_meta).is_ok() {
+        return Err(RenderError::new("selftest: duplicate part kind accepted"));
+    }
+    passed += 1;
+    let mut bad_meta = sample_meta();
+    bad_meta.part_kinds.push((str_of("spleen"), PartKind::Body));
+    if to_build_snapshot(&scene, &bad_meta).is_ok() {
+        return Err(RenderError::new("selftest: orphan part kind accepted"));
+    }
+    passed += 1;
+    let mut bad_meta = sample_meta();
+    bad_meta.view = str_of("back");
+    if to_build_snapshot(&scene, &bad_meta).is_ok() {
+        return Err(RenderError::new("selftest: unknown view accepted"));
+    }
+    passed += 1;
+    let mut bad_meta = sample_meta();
+    bad_meta.part_kinds[1].1 = PartKind::Eye;
+    if to_build_snapshot(&scene, &bad_meta).is_ok() {
+        return Err(RenderError::new("selftest: unbound eye kind accepted"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}
