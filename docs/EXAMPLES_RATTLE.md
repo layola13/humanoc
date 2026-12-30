@@ -124,7 +124,7 @@ rig=none、camera、lights、bloom、background、parts，parts/lights
 
 ## 缺口登记（crates 侧，本轮不改 crates）
 
-- **G1 清单宏不可跨 crate（crates 侧已销账，host 清单待换）**：
+- **G1 清单宏不可跨 crate（已销账，host 清单手写残余登记）**：
   原状 `components!`/`resources!`/`messages!` 未
   `#[macro_export]` 且展开引用 `crate::` 路径，host 手写等价
   清单。2026-12-30 线7/8 修复（eea2f4b）：三宏
@@ -135,19 +135,31 @@ rig=none、camera、lights、bloom、background、parts，parts/lights
   清单（单一数据源 `COMPONENTS` 表）换宏展开是 host 侧后续
   小节，未换前不冒充已换（宏结构体无 Clone/Copy derive，
   host 现有 Clone/Copy 用法须先核）。
-- **G2 HumanApp 无 World（crates 侧已销账，host 静态桥待拆）**：
+- **G2 HumanApp 无 World（已销账，静态缩到最小 shim）**：
   原状 HumanApp 不持有 World、`SystemFn` 无捕获，host 以
-  `Mutex<Option<ExampleWorld>>` 静态桥接。现 HumanApp 真持有
-  World（world_host.rt），且参数注入真路径落地（baec285，
-  hb_app params.rt）：`CommandsParam` 只凭 `&mut HumanApp`
-  构造、`Query/Query2/Res/ResMut` 参数绑定 App World 与声明
-  crate typed 列（desync 大声失败）、
-  `insert_resource_typed` 存真值、清单批
-  `register_*_infos` 双注册零半注册。host 静态桥缩到最小
-  （ExampleScene + HumanApp 对）与示例 argv 路径静态是 host
-  侧后续小节；SystemFn 签名保持不变（兼容全部已注册
-  system），typed 列仍在声明 crate（移入 App 需 type
-  erasure，铁律禁止）为登记残余。
+  `Mutex<Option<ExampleWorld>>` 静态桥接（自有 World 与 App
+  分离）。现 HumanApp 真持有 World（world_host.rt），参数
+  注入真路径落地（baec285，hb_app params.rt）：
+  `CommandsParam` 只凭 `&mut HumanApp` 构造、
+  `Query/Query2/Res/ResMut` 参数绑定 App World 与声明 crate
+  typed 列（desync 大声失败）、`insert_resource_typed` 存
+  真值、清单批 `register_*_infos` 双注册零半注册。host 侧
+  落地（858e9ab）：`ExampleScene`（scene.rt）方法显式吃
+  `&mut HumanApp`（spawn_bundle 进 App World + typed 列、
+  validate_sync、Query 参数 census、Extract、layout 在
+  scene 上），`register_with_app` 双注册描述行进调用方
+  World（不再 name-only）；legacy 自由函数 API 静态缩为
+  一对 `(HumanApp, ExampleScene)` shim（无平行 World/第二
+  注册表），因 SystemFn 无捕获且已迁示例在 system 内调
+  `host::spawn_*`。残余登记：SystemFn 签名保持不变（兼容
+  全部已注册 system），typed 列仍在声明 crate（移入 App
+  需 type erasure，铁律禁止），示例 argv 输出路径静态
+  仍在各 main.rt。host selftest 29 探针含 app-bound 真
+  旅程（未注册 spawn 大声、重复注册大声、spawn
+  mesh/material/light/camera → census → Extract、desync
+  大声）；同节修 Extract 同 part 多 mat/texture/fur 行
+  last-wins（HEAD 自测本就因 duplicate mat 红，/tmp HEAD
+  快照实证）。
 - **G3 无 per-part transform**：`.humanoc`/`pipe_writer` 的 part
   无变换，位置烘焙在 GLB。`Transform3` 组件存在以便示例陈述
   放置，Extract 对非零值大声拒绝（不静默丢弃）。动画/移动类

@@ -128,3 +128,16 @@ docs/EXAMPLES_RATTLE.md G1/G2，本节不冒充 host 已拆）：
   Local<T> 等价物仍缺。计数：hb_ecs 自测 198→201、
   hb_app 30→32（组 31/32），hb_cli 全量 --unproved 编译 +
   selftest 全绿（本节时点）。
+
+### host 落地（858e9ab）
+
+hb_example_host 改走真 World/typed 列：`ExampleScene`
+（scene.rt）方法显式吃 `&mut HumanApp`，spawn 进 App World +
+typed 列、双注册描述行、`register_with_app` 不再 name-only、
+layout 迁 scene、stats 走 Query 参数；legacy 自由函数静态
+缩为 `(HumanApp, ExampleScene)` 一对 shim（无平行 World）。
+host selftest 29 探针（含 app-bound 旅程 4 组），cornell /
+3d_scene selftest + Extract 等价 ok，cornell bob 854x480 /
+150 帧 / 30fps verify ok。残余：host 清单仍手写（Clone/Copy
+derive 宏未发）、SystemFn 签名不变、typed 列在声明 crate、
+示例 argv 静态仍在 main.rt。
