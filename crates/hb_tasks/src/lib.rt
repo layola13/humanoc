@@ -1,0 +1,159 @@
+// hb_tasks: TaskPool / Task / Scope, transcribed from bevy_tasks
+// (MIT OR Apache-2.0, Bevy contributors; reference
+// ~/workspace/refs/bevy/crates/bevy_tasks, read-only).
+//
+// Execution model (honest label): DETERMINISTIC SINGLE-THREAD
+// executor, like bevy_tasks' single_threaded_task_pool variant
+// (wasm / no multi_threaded), except lazy: spawn() only enqueues
+// FIFO, the queue is driven by poll()/tick()/block_on()/scope().
+// Differences from Bevy multi_threaded semantics, registered in
+// docs/tracks/line5-tasks.md:
+//   * no worker threads: thread_num() == 1 always; the builder's
+//     num_threads is recorded (requested_threads) not honoured
+//     as parallelism. Rattle std DOES have real threads
+//     (std::thread::spawn + Arc/Mutex/Condvar, probed), but
+//     AGENTS.md determinism ("serial executor first") wins;
+//     job/state types are Send so a worker backend can replace
+//     the driver without changing this API.
+//   * task bodies are FnOnce() -> T closures, not async futures:
+//     a body runs to completion in one tick, there is no await
+//     point, so cancel() only wins before the body starts
+//     (Bevy cancels a future at its next await). Async bodies /
+//     Future impl for Task are blocked, not faked.
+//   * a panicking body aborts the process: Rattle
+//     std::panic::catch_unwind does not catch (probed:
+//     illegal-instruction abort), so panic propagation is
+//     blocked; errors propagate as Result<T, E> task outputs.
+//   * dropping a Task cancels it if not started (Bevy rule);
+//     detach() opts out. Polling after Ready is a loud
+//     TaskError::AlreadyPolled (Bevy panics).
+//   * global pool get() returns Result (Bevy panics when
+//     uninitialised); tick_global_task_pools_on_main_thread
+//     skips uninitialised pools instead of panicking.
+
+pub mod pool;
+pub mod selftest;
+pub mod task;
+pub mod usages;
+
+pub use pool::{Scope, TaskPool, TaskPoolBuilder, ThreadExecutor};
+pub use task::Task;
+pub use usages::{
+    tick_global_task_pools_on_main_thread, AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool,
+};
+
+/// core::task::Poll shape, local so Task needs no Future impl.
+#[derive(Drop, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Poll<T> {
+    Pending,
+    Ready(T),
+}
+
+impl<T> Poll<T> {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Poll::Ready(_))
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Poll::Pending)
+    }
+
+    pub fn map<U, F>(self, f: F) -> Poll<U>
+    where
+        F: FnOnce(T) -> U + Drop,
+        T: Drop,
+        U: Drop,
+    {
+        match self {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(value) => Poll::Ready(f(value)),
+        }
+    }
+}
+
+/// Why a task produced no output. Body errors are the caller's
+/// own Result<T, E> output, never folded into this type.
+#[derive(Drop, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskError {
+    /// Cancelled (explicitly or by dropping the Task) before the
+    /// body started; the body never ran.
+    Cancelled,
+    /// Polled again after a Ready result was already taken.
+    AlreadyPolled,
+    /// block_on found the task pending with an empty pool queue:
+    /// nothing can ever drive it. Loud instead of spinning.
+    Deadlock,
+}
+
+impl TaskError {
+    pub fn name(&self) -> &'static str {
+        match self {
+            TaskError::Cancelled => "cancelled",
+            TaskError::AlreadyPolled => "already_polled",
+            TaskError::Deadlock => "deadlock",
+        }
+    }
+}
+
+/// bevy_tasks::available_parallelism: logical CPUs, at least 1.
+/// (The executor is still single-thread; this is the host fact
+/// builders size requested_threads from.)
+pub fn available_parallelism() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(n) => {
+            let n = n.get();
+            if n == 0 {
+                1
+            } else {
+                n
+            }
+        }
+        Err(_) => 1,
+    }
+}
+
+/// bevy block_on equivalent: drive the task's pool until the
+/// task completes. Jobs queued ahead of it run first (FIFO).
+pub fn block_on<T>(mut task: Task<T>) -> Result<T, TaskError>
+where
+    T: Drop,
+{
+    loop {
+        match task.poll() {
+            Poll::Ready(result) => return result,
+            Poll::Pending => {
+                if task.pool_pending_count() == 0 {
+                    return Err(TaskError::Deadlock);
+                }
+            }
+        }
+    }
+}
+
+/// futures::now_or_never equivalent: poll once (drives at most
+/// one queued job), None if still pending. Consumes the task;
+/// a still-pending task is cancelled by the drop, as in Bevy.
+pub fn now_or_never<T>(mut task: Task<T>) -> Option<Result<T, TaskError>>
+where
+    T: Drop,
+{
+    match task.poll() {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending => None,
+    }
+}
+
+/// futures::check_ready equivalent: peek without driving the
+/// executor; Some only if the task already finished.
+pub fn check_ready<T>(task: &mut Task<T>) -> Option<Result<T, TaskError>>
+where
+    T: Drop,
+{
+    task.try_take()
+}
+
+/// The tasks prelude (bevy_tasks::prelude shape).
+pub mod prelude {
+    pub use crate::usages::{AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool};
+    pub use crate::{block_on, Poll, Task, TaskError, TaskPool};
+}

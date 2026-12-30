@@ -1,0 +1,402 @@
+// TaskPool / TaskPoolBuilder / Scope / ThreadExecutor,
+// transcribed from bevy_tasks task_pool.rs +
+// single_threaded_task_pool.rs. Driver: deterministic FIFO
+// queue on the calling thread (see lib.rt honest label).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use crate::task::{Task, TaskState};
+
+/// Type-erased job; returns true when the body actually ran
+/// (false = cancelled tombstone skipped).
+pub(crate) type Job = Box<dyn FnOnce() -> bool + Send + Drop>;
+
+#[derive(Drop, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub spawned: u64,
+    pub completed: u64,
+    pub cancelled_skipped: u64,
+}
+
+#[derive(Drop)]
+struct PoolQueue {
+    jobs: VecDeque<Job>,
+    stats: PoolStats,
+}
+
+struct PoolInner {
+    queue: Mutex<PoolQueue>,
+    name: String,
+    requested_threads: usize,
+    stack_size: usize,
+    on_thread_destroy: Option<Box<dyn Fn() + Send + Sync + Drop>>,
+}
+
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        // The one executor "thread" ends with the last handle.
+        if let Some(f) = &self.on_thread_destroy {
+            f();
+        }
+    }
+}
+
+/// A task pool (Bevy TaskPool). Clone shares the same queue.
+/// Execution is single-thread deterministic FIFO; see lib.rt.
+#[derive(Clone, Drop)]
+pub struct TaskPool {
+    inner: Arc<PoolInner>,
+}
+
+impl TaskPool {
+    pub fn new() -> TaskPool {
+        TaskPoolBuilder::new().build()
+    }
+
+    fn from_inner(inner: PoolInner) -> TaskPool {
+        TaskPool {
+            inner: Arc::new(inner),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.inner.name.as_str()
+    }
+
+    /// Threads actually driving jobs: always 1 (deterministic
+    /// executor). Bevy multi_threaded returns the worker count.
+    pub fn thread_num(&self) -> usize {
+        1
+    }
+
+    /// Builder-requested thread count, recorded not honoured
+    /// as parallelism (registered blocked surface).
+    pub fn requested_threads(&self) -> usize {
+        self.inner.requested_threads
+    }
+
+    pub fn stack_size(&self) -> usize {
+        self.inner.stack_size
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.inner.queue.lock().jobs.len()
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        self.inner.queue.lock().stats
+    }
+
+    fn enqueue(&self, job: Job) {
+        let mut queue = self.inner.queue.lock();
+        queue.stats.spawned = queue.stats.spawned.saturating_add(1);
+        queue.jobs.push_back(job);
+    }
+
+    /// Drive one queued job FIFO. True when a job was popped
+    /// (a cancelled tombstone counts as popped, body skipped).
+    pub fn tick(&self) -> bool {
+        let job = self.inner.queue.lock().jobs.pop_front();
+        match job {
+            Some(job) => {
+                let ran = job();
+                let mut queue = self.inner.queue.lock();
+                if ran {
+                    queue.stats.completed = queue.stats.completed.saturating_add(1);
+                } else {
+                    queue.stats.cancelled_skipped =
+                        queue.stats.cancelled_skipped.saturating_add(1);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drive until the queue is empty; returns jobs popped.
+    /// Jobs spawned by running bodies join the same FIFO.
+    pub fn run_until_idle(&self) -> usize {
+        let mut popped = 0usize;
+        while self.tick() {
+            popped = popped.saturating_add(1);
+        }
+        popped
+    }
+
+    /// Spawn a job (Bevy TaskPool::spawn). Enqueues only;
+    /// nothing runs until poll/tick/block_on/scope drives it.
+    pub fn spawn<T, F>(&self, body: F) -> Task<T>
+    where
+        F: FnOnce() -> T + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        let state = Arc::new(Mutex::new(TaskState::new()));
+        let job_state = state.clone();
+        self.enqueue(Box::new(move || {
+            if !job_state.lock().begin() {
+                return false;
+            }
+            let value = body();
+            job_state.lock().finish(value);
+            true
+        }));
+        Task::new(state, self.clone())
+    }
+
+    /// Bevy spawn_local: same queue here (one executor thread).
+    pub fn spawn_local<T, F>(&self, body: F) -> Task<T>
+    where
+        F: FnOnce() -> T + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        self.spawn(body)
+    }
+
+    /// Scoped jobs (Bevy TaskPool::scope): spawn any number in
+    /// the callback, all run before return, results in spawn
+    /// order. Bodies may borrow the environment ('env) because
+    /// they complete inside this call. A scope inside a task
+    /// body nests cleanly (its own queue).
+    pub fn scope<'env, T, F>(&self, f: F) -> Vec<T>
+    where
+        F: FnOnce(&mut Scope<'env, T>) + Drop,
+        T: Send + Drop + 'env,
+    {
+        self.scope_with_executor(false, None, f)
+    }
+
+    /// Bevy scope_with_executor: tick_task_pool_executor also
+    /// drains this pool's queue after the scope jobs; the
+    /// ThreadExecutor argument is accepted for shape parity
+    /// (one executor here, nothing extra to tick through it).
+    pub fn scope_with_executor<'env, T, F>(
+        &self,
+        tick_task_pool_executor: bool,
+        _thread_executor: Option<&ThreadExecutor>,
+        f: F,
+    ) -> Vec<T>
+    where
+        F: FnOnce(&mut Scope<'env, T>) + Drop,
+        T: Send + Drop + 'env,
+    {
+        let mut scope = Scope::new();
+        f(&mut scope);
+        let results = scope.run_all();
+        if tick_task_pool_executor {
+            self.run_until_idle();
+        }
+        results
+    }
+
+    /// Bevy with_local_executor: hand the caller this pool's
+    /// executor handle to tick manually.
+    pub fn with_local_executor<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&ThreadExecutor) -> R + Drop,
+        R: Drop,
+    {
+        let executor = ThreadExecutor {
+            pool: self.clone(),
+        };
+        f(&executor)
+    }
+
+    /// Bevy get_thread_executor (value handle, not Arc).
+    pub fn get_thread_executor(&self) -> ThreadExecutor {
+        ThreadExecutor {
+            pool: self.clone(),
+        }
+    }
+}
+
+impl Default for TaskPool {
+    fn default() -> TaskPool {
+        TaskPool::new()
+    }
+}
+
+/// Handle for manually ticking a pool (Bevy ThreadExecutor).
+#[derive(Clone, Drop)]
+pub struct ThreadExecutor {
+    pool: TaskPool,
+}
+
+impl ThreadExecutor {
+    pub fn new(pool: TaskPool) -> ThreadExecutor {
+        ThreadExecutor { pool }
+    }
+
+    /// Run one queued job; true when one was popped.
+    pub fn try_tick(&self) -> bool {
+        self.pool.tick()
+    }
+
+    pub fn tick(&self) -> bool {
+        self.pool.tick()
+    }
+
+    pub fn run_until_idle(&self) -> usize {
+        self.pool.run_until_idle()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pool.pending_count()
+    }
+}
+
+/// Builder (Bevy TaskPoolBuilder). num_threads/stack_size are
+/// recorded; on_thread_spawn fires once at build (the single
+/// executor), on_thread_destroy at last-handle drop.
+#[derive(Drop)]
+pub struct TaskPoolBuilder {
+    num_threads: usize,
+    stack_size: usize,
+    thread_name: String,
+    on_thread_spawn: Option<Box<dyn Fn() + Send + Sync + Drop>>,
+    on_thread_destroy: Option<Box<dyn Fn() + Send + Sync + Drop>>,
+}
+
+impl TaskPoolBuilder {
+    pub fn new() -> TaskPoolBuilder {
+        TaskPoolBuilder {
+            num_threads: 0,
+            stack_size: 0,
+            thread_name: String::from("hb_tasks"),
+            on_thread_spawn: None,
+            on_thread_destroy: None,
+        }
+    }
+
+    pub fn num_threads(mut self, num_threads: usize) -> TaskPoolBuilder {
+        self.num_threads = num_threads;
+        self
+    }
+
+    pub fn stack_size(mut self, stack_size: usize) -> TaskPoolBuilder {
+        self.stack_size = stack_size;
+        self
+    }
+
+    pub fn thread_name(mut self, thread_name: String) -> TaskPoolBuilder {
+        self.thread_name = thread_name;
+        self
+    }
+
+    pub fn on_thread_spawn<F>(mut self, f: F) -> TaskPoolBuilder
+    where
+        F: Fn() + Send + Sync + Drop + 'static,
+    {
+        self.on_thread_spawn = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_thread_destroy<F>(mut self, f: F) -> TaskPoolBuilder
+    where
+        F: Fn() + Send + Sync + Drop + 'static,
+    {
+        self.on_thread_destroy = Some(Box::new(f));
+        self
+    }
+
+    pub fn build(self) -> TaskPool {
+        if let Some(f) = &self.on_thread_spawn {
+            f();
+        }
+        TaskPool::from_inner(PoolInner {
+            queue: Mutex::new(PoolQueue {
+                jobs: VecDeque::new(),
+                stats: PoolStats::default(),
+            }),
+            name: self.thread_name.clone(),
+            requested_threads: self.num_threads,
+            stack_size: self.stack_size,
+            on_thread_destroy: self.on_thread_destroy,
+        })
+    }
+}
+
+impl Default for TaskPoolBuilder {
+    fn default() -> TaskPoolBuilder {
+        TaskPoolBuilder::new()
+    }
+}
+
+/// Scope collector (Bevy Scope). spawn takes &mut self here
+/// (Bevy &self via interior mutability; labelled difference).
+#[derive(Drop)]
+pub struct Scope<'env, T> {
+    jobs: Vec<Box<dyn FnOnce() + Send + Drop + 'env>>,
+    results: Arc<Mutex<Vec<Option<T>>>>,
+}
+
+impl<'env, T> Scope<'env, T>
+where
+    T: Send + Drop + 'env,
+{
+    fn new() -> Scope<'env, T> {
+        Scope {
+            jobs: Vec::new(),
+            results: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Spawn a scoped job; result lands at its spawn index.
+    pub fn spawn<F>(&mut self, body: F)
+    where
+        F: FnOnce() -> T + Send + Drop + 'env,
+    {
+        let index = self.results.lock().len();
+        self.results.lock().push(None);
+        let results = self.results.clone();
+        self.jobs.push(Box::new(move || {
+            let value = body();
+            results.lock()[index] = Some(value);
+        }));
+    }
+
+    /// Bevy spawn_on_scope: same queue (one executor thread).
+    pub fn spawn_on_scope<F>(&mut self, body: F)
+    where
+        F: FnOnce() -> T + Send + Drop + 'env,
+    {
+        self.spawn(body)
+    }
+
+    /// Bevy spawn_on_external: same queue here; no external
+    /// threads exist in the deterministic executor.
+    pub fn spawn_on_external<F>(&mut self, body: F)
+    where
+        F: FnOnce() -> T + Send + Drop + 'env,
+    {
+        self.spawn(body)
+    }
+
+    fn run_all(self) -> Vec<T> {
+        for job in self.jobs {
+            job();
+        }
+        let mut slots = self.results.lock();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < slots.len() {
+            match slots[i].take() {
+                Some(value) => out.push(value),
+                // Unreachable: every spawned job ran above.
+                // Loud placeholder is impossible for generic T,
+                // so this is a hard invariant failure.
+                None => panic!("hb_tasks: scope job produced no result"),
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+}

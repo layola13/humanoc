@@ -45,7 +45,7 @@ bevy 共 67 crates（refs/bevy/crates 盘点）。
 | bevy_extract | hb_render extract（线9） | ✅ |
 | bevy_audio | hb_audio（线15） | ✅ 接口，执行 blocked（bob 无音频） |
 | bevy_input | hb_input（线15） | ✅ 事件面，采集归驱动 |
-| bevy_tasks | hb_tasks | 📋 |
+| bevy_tasks | hb_tasks（线5） | ✅ TaskPool/Task/Scope/三全局池，单线程确定性执行器；并行/async/panic 传播 blocked 登记 docs/tracks/line5-tasks.md |
 | bevy_diagnostic | hb_diagnostic | ✅ store/path/EMA/FrameCount，log/sysinfo 插件登记残余 |
 | bevy_log | hb_log | ✅ level/EnvFilter 形，tracing layer 登记残余 |
 | bevy_settings | hb_settings | 📋 |

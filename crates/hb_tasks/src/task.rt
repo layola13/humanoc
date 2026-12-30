@@ -1,0 +1,153 @@
+// Task<T>: handle to a spawned job (bevy async_task::Task
+// surface: poll / cancel / detach / drop-cancels).
+
+use std::sync::{Arc, Mutex};
+
+use crate::pool::TaskPool;
+use crate::{Poll, TaskError};
+
+#[derive(Drop)]
+pub(crate) enum TaskStatus<T> {
+    Pending,
+    Running,
+    Done(T),
+    Cancelled,
+    Taken,
+}
+
+#[derive(Drop)]
+pub(crate) struct TaskState<T> {
+    pub status: TaskStatus<T>,
+}
+
+impl<T: Drop> TaskState<T> {
+    pub fn new() -> TaskState<T> {
+        TaskState {
+            status: TaskStatus::Pending,
+        }
+    }
+
+    /// Job wrapper entry: claim the run, or report the tombstone.
+    /// Returns true when the body may run.
+    pub fn begin(&mut self) -> bool {
+        match self.status {
+            TaskStatus::Pending => {
+                self.status = TaskStatus::Running;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn finish(&mut self, value: T) {
+        self.status = TaskStatus::Done(value);
+    }
+}
+
+/// A spawned task. Dropping it cancels the job if the body has
+/// not started (Bevy rule); detach() lets it run unobserved.
+pub struct Task<T> {
+    pub(crate) state: Arc<Mutex<TaskState<T>>>,
+    pub(crate) pool: TaskPool,
+    detached: bool,
+}
+
+impl<T: Drop> Task<T> {
+    pub(crate) fn new(state: Arc<Mutex<TaskState<T>>>, pool: TaskPool) -> Task<T> {
+        Task {
+            state,
+            pool,
+            detached: false,
+        }
+    }
+
+    /// Take a finished result without driving the executor.
+    pub fn try_take(&mut self) -> Option<Result<T, TaskError>>
+    where
+        T: Drop,
+    {
+        let mut state = self.state.lock();
+        match std::mem::replace(&mut state.status, TaskStatus::Taken) {
+            TaskStatus::Done(value) => Some(Ok(value)),
+            TaskStatus::Cancelled => Some(Err(TaskError::Cancelled)),
+            TaskStatus::Taken => {
+                state.status = TaskStatus::Taken;
+                Some(Err(TaskError::AlreadyPolled))
+            }
+            TaskStatus::Pending => {
+                state.status = TaskStatus::Pending;
+                None
+            }
+            TaskStatus::Running => {
+                state.status = TaskStatus::Running;
+                None
+            }
+        }
+    }
+
+    /// Poll once: if unfinished, drive exactly one queued job
+    /// on the owning pool (FIFO), then report. Ready(Err) for
+    /// cancelled / already-polled, never a panic.
+    pub fn poll(&mut self) -> Poll<Result<T, TaskError>>
+    where
+        T: Drop,
+    {
+        if let Some(result) = self.try_take() {
+            return Poll::Ready(result);
+        }
+        self.pool.tick();
+        match self.try_take() {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    }
+
+    /// Cancel before the body starts. True when this call
+    /// cancelled it (body will never run); false when already
+    /// running/finished/cancelled. A running synchronous body
+    /// has no await point to cancel at (registered difference).
+    pub fn cancel(&mut self) -> bool {
+        let mut state = self.state.lock();
+        match state.status {
+            TaskStatus::Pending => {
+                state.status = TaskStatus::Cancelled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let state = self.state.lock();
+        matches!(
+            state.status,
+            TaskStatus::Done(_) | TaskStatus::Cancelled | TaskStatus::Taken
+        )
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        let state = self.state.lock();
+        matches!(state.status, TaskStatus::Cancelled)
+    }
+
+    /// Let the job run without a handle (Bevy Task::detach).
+    /// The result is dropped when the job completes.
+    pub fn detach(mut self) {
+        self.detached = true;
+    }
+
+    pub(crate) fn pool_pending_count(&self) -> usize {
+        self.pool.pending_count()
+    }
+}
+
+impl<T: Drop> Drop for Task<T> {
+    fn drop(&mut self) {
+        if !self.detached {
+            let mut state = self.state.lock();
+            if matches!(state.status, TaskStatus::Pending) {
+                state.status = TaskStatus::Cancelled;
+            }
+        }
+    }
+}

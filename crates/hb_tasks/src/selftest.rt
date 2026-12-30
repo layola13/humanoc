@@ -1,0 +1,245 @@
+// Selftest: completion / cancel / nested scope / error
+// propagation / globals, against the deterministic executor.
+
+use std::sync::{Arc, Mutex};
+
+use crate::pool::{TaskPool, TaskPoolBuilder};
+use crate::usages::{
+    tick_global_task_pools_on_main_thread, AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool,
+};
+use crate::{block_on, check_ready, now_or_never, Poll, TaskError};
+
+fn flag() -> Arc<Mutex<bool>> {
+    Arc::new(Mutex::new(false))
+}
+
+fn run<T: Drop>(task: crate::Task<T>) -> Result<T, String> {
+    block_on(task).map_err(|e| format!("selftest: task failed: {}", e.name()))
+}
+
+pub fn selftest() -> Result<usize, String> {
+    let mut passed = 0usize;
+    let pool = TaskPool::new();
+
+    // 1. spawn + block_on completes with the body value.
+    let task = pool.spawn(|| 40 + 2);
+    if run(task)? != 42 {
+        return Err(String::from("selftest: block_on value wrong"));
+    }
+    passed += 1;
+
+    // 2. FIFO poll: first poll drives the job ahead, so the
+    // second task is still Pending, then Ready.
+    let mut first = pool.spawn(|| 1);
+    let mut second = pool.spawn(|| 2);
+    if !matches!(second.poll(), Poll::Pending) {
+        return Err(String::from("selftest: poll should be Pending behind FIFO head"));
+    }
+    if !matches!(second.poll(), Poll::Ready(Ok(2))) {
+        return Err(String::from("selftest: second poll not Ready(2)"));
+    }
+    if run(first)? != 1 {
+        return Err(String::from("selftest: first task value wrong"));
+    }
+    passed += 1;
+
+    // 3. cancel before start: body never runs, poll reports it,
+    // second cancel is false, stats count the tombstone.
+    let ran = flag();
+    let ran_in_body = ran.clone();
+    let mut task = pool.spawn(move || {
+        *ran_in_body.lock() = true;
+        7
+    });
+    if !task.cancel() || task.cancel() || !task.is_cancelled() {
+        return Err(String::from("selftest: cancel flags wrong"));
+    }
+    if !matches!(task.poll(), Poll::Ready(Err(TaskError::Cancelled))) {
+        return Err(String::from("selftest: cancelled poll wrong"));
+    }
+    pool.run_until_idle();
+    if *ran.lock() {
+        return Err(String::from("selftest: cancelled body ran"));
+    }
+    if pool.stats().cancelled_skipped != 1 {
+        return Err(String::from("selftest: cancelled stats wrong"));
+    }
+    passed += 1;
+
+    // 4. Dropping a Task cancels; detach lets it run.
+    let ran_drop = flag();
+    let ran_drop_body = ran_drop.clone();
+    let task = pool.spawn(move || {
+        *ran_drop_body.lock() = true;
+        1
+    });
+    drop(task);
+    let ran_detach = flag();
+    let ran_detach_body = ran_detach.clone();
+    pool.spawn(move || {
+        *ran_detach_body.lock() = true;
+        2
+    })
+    .detach();
+    pool.run_until_idle();
+    if *ran_drop.lock() || !*ran_detach.lock() {
+        return Err(String::from("selftest: drop-cancel/detach wrong"));
+    }
+    passed += 1;
+
+    // 5. Error propagation: Result output passes through
+    // block_on untouched (body errors are not TaskError).
+    let task = pool.spawn(|| -> Result<i64, String> { Err(String::from("boom")) });
+    match run(task)? {
+        Err(e) if e.as_str() == "boom" => {}
+        _ => return Err(String::from("selftest: error propagation wrong")),
+    }
+    passed += 1;
+
+    // 6. Scope: results in spawn order, bodies borrow env.
+    let base = 100i64;
+    let results = pool.scope(|scope| {
+        scope.spawn(|| base + 1);
+        scope.spawn_on_scope(|| base + 2);
+        scope.spawn_on_external(|| base + 3);
+    });
+    if results != vec![101, 102, 103] {
+        return Err(String::from("selftest: scope order/borrow wrong"));
+    }
+    passed += 1;
+
+    // 7. Nested scope inside a task body, plus a scope inside
+    // that scope's job.
+    let outer_pool = pool.clone();
+    let task = pool.spawn(move || {
+        let inner = outer_pool.scope(|scope| {
+            scope.spawn(|| 10);
+            let nested_pool = outer_pool.clone();
+            scope.spawn(move || {
+                let deep = nested_pool.scope(|deep_scope| {
+                    deep_scope.spawn(|| 20);
+                    deep_scope.spawn(|| 22);
+                });
+                deep[0] + deep[1]
+            });
+        });
+        inner[0] + inner[1]
+    });
+    if run(task)? != 52 {
+        return Err(String::from("selftest: nested scope wrong"));
+    }
+    passed += 1;
+
+    // 8. Job spawning more jobs on the same pool: FIFO drain.
+    let counter = Arc::new(Mutex::new(0i64));
+    let counter_body = counter.clone();
+    let spawner_pool = pool.clone();
+    pool.spawn(move || {
+        let counter_inner = counter_body.clone();
+        spawner_pool
+            .spawn(move || {
+                *counter_inner.lock() += 5;
+                0
+            })
+            .detach();
+        *counter_body.lock() += 1;
+        0
+    })
+    .detach();
+    pool.run_until_idle();
+    if *counter.lock() != 6 || pool.pending_count() != 0 {
+        return Err(String::from("selftest: spawn-from-body drain wrong"));
+    }
+    passed += 1;
+
+    // 9. check_ready peeks without driving; now_or_never polls
+    // once; re-poll after Ready is loud AlreadyPolled.
+    let mut task = pool.spawn(|| 9);
+    if check_ready(&mut task).is_some() {
+        return Err(String::from("selftest: check_ready drove the executor"));
+    }
+    if !matches!(task.poll(), Poll::Ready(Ok(9))) {
+        return Err(String::from("selftest: poll ready wrong"));
+    }
+    if !matches!(task.poll(), Poll::Ready(Err(TaskError::AlreadyPolled))) {
+        return Err(String::from("selftest: already-polled not loud"));
+    }
+    let task = pool.spawn(|| 3);
+    if !matches!(now_or_never(task), Some(Ok(3))) {
+        return Err(String::from("selftest: now_or_never wrong"));
+    }
+    passed += 1;
+
+    // 10. Builder: requested threads recorded, thread_num 1,
+    // spawn/destroy callbacks fire exactly once.
+    let spawns = Arc::new(Mutex::new(0i64));
+    let destroys = Arc::new(Mutex::new(0i64));
+    let spawns_cb = spawns.clone();
+    let destroys_cb = destroys.clone();
+    {
+        let built = TaskPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(1 << 20)
+            .thread_name(String::from("hb_compute"))
+            .on_thread_spawn(move || *spawns_cb.lock() += 1)
+            .on_thread_destroy(move || *destroys_cb.lock() += 1)
+            .build();
+        if built.thread_num() != 1
+            || built.requested_threads() != 4
+            || built.stack_size() != (1 << 20)
+            || built.name() != "hb_compute"
+        {
+            return Err(String::from("selftest: builder fields wrong"));
+        }
+        let task = built.spawn(|| 5);
+        if run(task)? != 5 {
+            return Err(String::from("selftest: built pool task wrong"));
+        }
+    }
+    if *spawns.lock() != 1 || *destroys.lock() != 1 {
+        return Err(String::from("selftest: builder callbacks wrong"));
+    }
+    passed += 1;
+
+    // 11. Global pools: get before init is loud (only checked
+    // when still uninitialised), get_or_init + Deref spawn,
+    // tick_global drains detached jobs.
+    if ComputeTaskPool::try_get().is_none() && ComputeTaskPool::get().is_ok() {
+        return Err(String::from("selftest: uninitialised get not loud"));
+    }
+    let compute = ComputeTaskPool::get_or_init(|| {
+        TaskPoolBuilder::new()
+            .thread_name(String::from("ComputeTaskPool"))
+            .build()
+    });
+    let task = compute.spawn(|| 11);
+    if run(task)? != 11 {
+        return Err(String::from("selftest: ComputeTaskPool spawn wrong"));
+    }
+    let _async_pool = AsyncComputeTaskPool::get_or_init(TaskPool::new);
+    let io_pool = IoTaskPool::get_or_init(TaskPool::new);
+    let ran_io = flag();
+    let ran_io_body = ran_io.clone();
+    io_pool
+        .spawn(move || {
+            *ran_io_body.lock() = true;
+            0
+        })
+        .detach();
+    if tick_global_task_pools_on_main_thread() == 0 || !*ran_io.lock() {
+        return Err(String::from("selftest: tick_global did not drain IoTaskPool"));
+    }
+    passed += 1;
+
+    // 12. available_parallelism at least 1; stats add up.
+    if crate::available_parallelism() == 0 {
+        return Err(String::from("selftest: available_parallelism zero"));
+    }
+    let stats = pool.stats();
+    if stats.spawned != stats.completed + stats.cancelled_skipped {
+        return Err(String::from("selftest: pool stats do not add up"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}
