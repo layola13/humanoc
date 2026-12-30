@@ -19,6 +19,7 @@
      precedent), matte under area fill for unlit.
    Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -145,13 +146,13 @@ light=area:2,-5,4:0,0,0:1,1,1:550:7,5
 light=sun:-0.35,0.3,-0.89:1,1,1:1.2
 background=0.169,0.173,0.184:1.7
 part=cube:cube.glb:matte:1,1,1
-texture=cube;file=atlas.png;tscale=1
+texture=cube;file=generic-rpg-tile19.png;tscale=1
 |}
 
 let () =
   Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.)
     (1., 1., 1.) 0.;
-  write_png (Filename.concat dir "atlas.png") 256 256 atlas_pixel;
+  Bevy_asset.fetch "assets/textures/rpg/tiles" [ ("generic-rpg-tile19.png", 283, "d2c66af2fdeb7a139a0c351dd5fa28ad") ];
   let oc =
     open_out
       (Filename.concat dir

@@ -7,7 +7,7 @@
    Run: (cd examples/<dir> && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/stroke_scene.ml";;
-#use "../../tools/texture_png.ml";;
+#use "../../tools/bevy_asset_files.ml";;
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
@@ -16,7 +16,7 @@ let () =
   Hb_geometry.box_scene (dir ^ "/compressed.glb") (2.45, 1.3, 0.34) (1.0, 0.7, 0.5) 0.;
   Hb_geometry.box_scene (dir ^ "/mip_1.glb") (2.45, 1.3, 0.86) (0.68, 0.48, 0.34) 0.;
   Hb_geometry.box_scene (dir ^ "/mip_2.glb") (2.45, 1.3, 1.26) (0.4, 0.32, 0.24) 0.;
-  Texture_png.write_texture dir "sand.png" "sand" 384 384;
+  Bevy_asset_files.fetch "GroundSand005" [ ("GroundSand005_ORM_2K.png", 3935494, "35d40e9589d912ea661b908d84d0f3f4") ];
   (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
      stroke label naming the mechanism (no-label cap), white neon
      on dark plate; each stroke segment is its own part. *)

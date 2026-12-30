@@ -344,6 +344,8 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
+  Printf.fprintf oc "texture=cube_1;file=bevy_logo_dark.png;tscale=1;uv=true\n";
+  Printf.fprintf oc "texture=tile_2;file=bevy_logo_light.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
@@ -373,3 +375,7 @@ let () =
   cylinder "cylinder" (2.,0.,0.5) 0.5 1.0;
   cylinder_tiles (2.,0.,0.5) 0.5 1.0 16 8 (logo_tiles false);
   write_all "shader_shader_material_bindless"
+;;
+(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+#use "../../tools/bevy_asset.ml";;
+let () = Bevy_asset.fetch "assets/branding" [("bevy_logo_dark.png", 15161, "349e63bd89af69ef8301f7a4f167a699"); ("bevy_logo_light.png", 15171, "718d25e563676b91022565161d4f454c")]

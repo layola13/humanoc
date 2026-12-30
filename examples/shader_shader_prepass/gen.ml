@@ -348,6 +348,8 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
+  Printf.fprintf oc "texture=plane_1;file=icon.png;tscale=1;uv=true\n";
+  Printf.fprintf oc "texture=cube_2;file=icon.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
@@ -384,3 +386,7 @@ let () =
     | Some (_, rgb) -> Some ("glass", rgb) | None -> None);
   (* prepass output panels: depth / normals / motion *)
   write_all "shader_shader_prepass"
+;;
+(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+#use "../../tools/bevy_asset.ml";;
+let () = Bevy_asset.fetch "assets/branding" [("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")]

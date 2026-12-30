@@ -346,6 +346,8 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
+  Printf.fprintf oc "texture=tile_1;file=bevy_bird_dark.png;tscale=1;uv=true\n";
+  Printf.fprintf oc "texture=tile_2;file=icon.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
@@ -368,3 +370,7 @@ let () =
     boxc "plastic" (r*.s, g*.s, b*.s) (x, y, 0.5) (0.16,0.16,0.16)
   done;
   write_all "shader_gpu_component_array_buffer"
+;;
+(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+#use "../../tools/bevy_asset.ml";;
+let () = Bevy_asset.fetch "assets/branding" [("bevy_bird_dark.png", 10450, "7d5f57e1b8378d5be1da8368ffd74d65"); ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")]

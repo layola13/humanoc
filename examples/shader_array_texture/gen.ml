@@ -345,6 +345,7 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
+  Printf.fprintf oc "texture=cube_1;file=array_texture.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
@@ -379,3 +380,7 @@ let () =
     face_tiles (cx,0.,0.) 1. 4 `Top (layer_pattern tag)
   done;
   write_all "shader_array_texture"
+;;
+(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+#use "../../tools/bevy_asset.ml";;
+let () = Bevy_asset.fetch "assets/textures" [("array_texture.png", 470956, "b7174c1b3782c0a780916e10dabde490")]

@@ -344,6 +344,7 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
+  Printf.fprintf oc "texture=sphere_1;file=uv_checker_bw.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
@@ -362,3 +363,7 @@ let () =
     if (i + j) mod 2 = 0 then Some ("plastic", (0.85,0.16,0.14))
     else Some ("plastic", (0.42,0.42,0.45)));
   write_all "shader_extended_material_bindless"
+;;
+(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+#use "../../tools/bevy_asset.ml";;
+let () = Bevy_asset.fetch "assets/textures" [("uv_checker_bw.png", 84853, "23d0adf5c3f9028e7869b9c61b03a68b")]
