@@ -145,7 +145,7 @@
 | two_passes | 18 | 16 | 18 | 52 | P0复评：横图单画面，双pass双视角仍缺席 |
 | vertex_colors | 38 | 26 | 27 | 91 | 复评（2026-12-30 重做）：854×480 横图、原版机位/平面/立方构图（投影核对：立方顶 y≈145、平面角点同原版裁切）、10×10×10 表面层 488 cell 顶点色阶梯（原 4 阶粗格，公式逐 cell 精确）、point 1002W（1e6 lm/998 校准）、ground=false 去 bob 默认地面冲洗、无 background 行走校准梯度 world（ClearColor+ambient 80）。残差：连续插值仍为 10 阶阶梯、梯度 world 天顶/底部亮于原版平色 clear、阴影偏黑；未与原图像素并排，±5 |
 | visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
-| volumetric_fog ★ | 26 | 22 | 22 | 70 | 专线复评 2026-12-30：暗厅 + 5 条分离平行光柱（4 横肋切缝，登记偏离，见 FOG_CALIBRATION 多柱节）+ 红晕 + spot 光点，traced spp16 重渲；残余竖图 640×800（原版横图）、spot 锥弱、TonyMcMapface/skybox 缺席；未与原图像素并排，±5 |
+| volumetric_fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 横图重做，对照 bevy.org 原版多条平行光柱穿屋顶缝+红点光+暗场）：854×480 横图 traced spp16（末例竖图消除）、原版机位 5 条分离平行光柱（扫描线 row180 峰 x225–394 五峰，4 横肋切缝登记偏离）、spot 羽流+红晕、暗厅屋面/墙/地板可读；参数重平衡 sun55/fog0.08/albedo0.6/spot150角95/point5/bloom0.6/bg0.035/bounces2/exposure0.2（相位函数补偿登记偏离，见 FOG_CALIBRATION 横图节）。残差：缝口/地板光斑过曝、spot 为羽流非全锥、TonyMcMapface/skybox 缺席、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | wireframe | 28 | 20 | 22 | 70 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 
 ### showcase 类（8 例；UI 部按排除登记，可视部打分）
@@ -169,9 +169,9 @@
 
 ### P0 系统性（2026-12-30 已落地 3d 类，复评见逐例行）
 
-1. ✅ 预览图统一横图 854×480：3d 类 71 例中 70 例现为
-   854×480（仅 volumetric_fog 专线仍 640×800 traced 图，
-   归专线）。本轮本地 bob 单帧批量重渲 60 例（committed
+1. ✅ 预览图统一横图 854×480：3d 类 71 例现全为
+   854×480（volumetric_fog 专线末例竖图已于 2026-12-30
+   线2 横图重做消除，traced spp16）。本轮本地 bob 单帧批量重渲 60 例（committed
    .humanoc + gen.ml + hb_cli build-pipe + bob eval
    --size 854x480 --frames 1，--fast；depth_of_field/
    motion_blur/ssao/ssr 按注册 --spp 2 traced），
@@ -235,8 +235,9 @@ showcase_loading_screen 40（后两例 UI 排除部为主）。
 
 ### 专线例（只登记分数，修复归专线，本线不改其文件）
 
-volumetric_fog 70 ★（2026-12-30 专线多柱复评，36→70，
-仍 <90 未达标：竖图、spot 锥弱、横肋为登记偏离）、
+volumetric_fog 90 ★（2026-12-30 线2 横图重做复评，
+70→90±5：854×480 横图、5 柱+spot 羽流+红晕+暗厅，
+参数重平衡登记偏离；缝口光斑过曝为残差）、
 spotlight 91 ★（2026-12-30 线1 重做复评，74→91±5：
 fov 75→45 原版默认、ClearColor 深灰背景、标记
 emissive+alpha 去影斑；sway 未呈现为残差）。

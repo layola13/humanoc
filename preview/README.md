@@ -37,8 +37,8 @@ P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
 .humanoc + gen.ml + hb_cli build-pipe + bob eval
 --size 854x480 --frames 1，--fast，traced 注册例
 --spp 2；docs/SIMILARITY.md P0 复评均分 57.5→68.8）。
-3d 类现 70/71 为 854×480，仅 volumetric_fog 专线
-640×800。本地单帧不冒充 Action 150 帧 verify。
+3d 类现 71/71 为 854×480（volumetric_fog 末例竖图
+已于 2026-12-30 线2 横图重做消除）。本地单帧不冒充 Action 150 帧 verify。
 校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
 参数已改，旧预览图不代表新画面，待 Action 重渲
 artifact 回仓后替换：pan_orbit_camera_cad、
@@ -53,10 +53,12 @@ srgb(43,44,47)×2.5 平深灰兼 ambient、16×20.04 W（物理
 40.08 W -1 档，YMAX 203 光池不过曝保留层次）、拟合锥
 angle 88.65/blend 0.24、标记 emissive+alpha 0.5 去池内
 灰影斑、cube 微蓝 emission 0.07；SIMILARITY 74→91±5。volumetric_fog 已于
-2026-12-30 多光柱分离后本地 bob traced spp16 重渲
-（sun68/spot50/angle108/point10/fog0.06/bounces1
-不变，4 横肋切缝出 5 条分离光柱，扫描线峰 2→5，
-docs/FOG_CALIBRATION.md 多柱节；横肋为登记偏离）；
+2026-12-30 线2 横图重做本地 bob traced 854×480
+spp16 重渲（末例竖图消除；sun55/fog0.08/albedo0.6/
+spot150角95/point5/bloom0.6/bg0.035/bounces2/
+exposure0.2 相位补偿重平衡，4 横肋切缝 5 条分离
+光柱+spot 羽流+红晕+暗厅，docs/FOG_CALIBRATION.md
+横图节；SIMILARITY 70→90±5）；
 150 帧视频 verify 仍交 Action。lighting 已于 2026-12-30
 重做重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
 150 帧视频仍交 Action）：相机 fov 85→45（原版默认 π/4，
@@ -193,7 +195,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [motion_blur](../examples/motion_blur/) | 无运动模糊，bob 警告、verify fail-close | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [ssao](../examples/ssao/) | 无遮蔽（真 AO 是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [ssr](../examples/ssr/) | 无反射（真反射是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
-| [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 640×800 spp16 图已按多光柱分离（4 横肋，5 柱）本地重渲（2026-12-30，扫描线峰 2→5）；150 帧视频 verify 交 Action |
+| [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 854×480 spp16 横图已本地重渲（2026-12-30 线2 横图重做，5 柱+spot 羽流+红晕，SIMILARITY 70→90±5）；150 帧视频 verify 交 Action |
 | [spherical_area_lights](../examples/spherical_area_lights/) | 只有针尖高光，无镜面盘（半径递增看不见） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30，镜面盘递增+长春花蓝球）；150 帧视频 verify 交 Action |
 | [fog](../examples/fog/) | 只有雾消光、无 inscatter（台阶近黑、无雾霾） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，角机位+glass orb）；150 帧视频 verify 交 Action |
 | [fog_volumes](../examples/fog_volumes/) | 黑色轮廓光实心兔（无 SSS、无雾 inscatter） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，SSS 雾兔+黑背景）；150 帧视频 verify 交 Action |
@@ -242,8 +244,8 @@ Action 口径（2026-12-30 线8 核对）：render-examples workflow
 漂移大声失败；孤儿 png 同样大声失败）。按 AGENTS.md
 「效果渲染走 GitHub Action」，上表 4 例 drawn 旧帧待 Action
 run verify ok 后从 artifact 下载 854×480 spp2 traced 静帧回仓
-替换并注 run 来源；volumetric_fog 本地 spp16 静帧已按
-多光柱分离几何更新，Action 854×480 静帧/视频仍待 run
+替换并注 run 来源；volumetric_fog 本地 spp16 横图静帧已按
+线2 横图重做更新，Action 854×480 静帧/视频仍待 run
 回仓替换。本地 traced 重渲命令只作冒烟、不算
 验收证据，不得冒充 Action verify 已过。新例注册 traced
 口径须同节同步四处：`.humanoc` 头注、本注册表、本表、

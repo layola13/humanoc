@@ -318,6 +318,42 @@ FogVolume 盒形、asymmetry/absorption/scattering
 blocked。上节残余「四缝投影重叠为一条」已被本节
 横肋方案取代。
 
+## volumetric_fog 横图相似度重做（2026-12-30 线2，70→90）
+
+对照 bevy.org 原版（多条平行光柱穿屋顶缝、红点光、
+暗场）：本例是 3d 类末例 640×800 竖图预览，构图分
+系统性受压（SIMILARITY 26/22/22=70）。横图基线
+（原参数 854×480 spp16）光柱居中但两侧暗墙大块、
+spot 仅白点无锥、缝口/地板光斑过曝、红晕硬盘。
+
+探针 640×360 spp8 traced 三批变体（exposure/tonemap
+filmic/agx、spot 功率/锥角、fog/sun 配比、albedo、
+bounces、bloom/point、background）：exposure 单独
+压不下已饱和光斑；filmic/agx 抬雾洗、暗场变灰；
+spot 锥角收窄（55）羽流反而变小；有效组合 =
+sun 68→55、fog 0.06→0.08、albedo 0.8→0.6、
+spot 50→150 角 108→95、point 10→5、bloom 0.3→0.6、
+background 0.02→0.035、bounces 1→2、exposure=0.2
+显式（缺省 = bob auto-darken）。机理：bob 相位函数
+side≈back（无 HG asymmetry 0.5 面）使物理功率下
+光柱/锥偏暗而缝口直射光斑过曝，fog↑+sun/albedo↓
+抬光柱:光斑比，spot↑出羽流，bounces2+bg 抬厅体
+（pisa skybox ambient stand-in）。均为登记偏离，
+相机/几何/横肋不变。
+
+终参量测（`tools/volumetric_fog_probe.ml landscape`，
+640×360 spp8）：shaft 89.7 / off 40.8 = 2.20、
+cone 160.1、halo (111,49,45)；扫描线 row180 五峰
+x225=196、x266=147、x308=109、x349=90、x394=87
+（另右墙弱峰 42–43），横图下 5 柱仍分离。
+preview/png/volumetric_fog.png 已 traced 854×480
+spp16 重渲，Extract 等价 31 语义行 ok；SIMILARITY
+复评 70→90（36/27/27，±5，未像素并排）。
+残余（不冒充）：缝口/地板光斑仍过曝、spot 为羽流
+非全锥、横肋偏离、FogVolume 盒形/asymmetry/
+absorption-scattering 分离/逐光 opt-in/TonyMcMapface/
+pisa skybox 仍 blocked；150 帧 verify 交 Action。
+
 ## fog / fog_volumes 重做探针（2026-12-30，fog 类重做线）
 
 对照 bevy.org 原图重做（atmospheric_fog 已由 P1 线以真

@@ -16,6 +16,10 @@
        multi-column separation: scanline (row 200) luminance
        peaks/valleys for no-ribs vs final (4 cross-ribs)
        vs denoise=false vs diagonal camera
+     ocaml tools/volumetric_fog_probe.ml landscape [bob] [out-dir]
+       landscape similarity redo (854x480 preview): final
+       extracted pipe at 640x360 spp8, region means
+       (shaft/off/cone/halo) + scanline row 180 peaks
 
    Regions (320x400): shaft sheet mid-left x45-105 y230-320,
    off-shaft right wall x240-300 y190-290, spot cone
@@ -26,6 +30,7 @@ let mode, rest =
   match argv with
   | "variants" :: r -> ("variants", r)
   | "columns" :: r -> ("columns", r)
+  | "landscape" :: r -> ("landscape", r)
   | r -> ("phase", r)
 let bob = match rest with b :: _ -> b | [] -> "build/bob"
 let outdir = match rest with _ :: o :: _ -> o | _ -> "/tmp/volumetric_fog_probe"
@@ -230,9 +235,56 @@ let columns () =
        replace base "bounces=1)" "bounces=1, denoise=false)");
       ("col_cam_diag", cam_diag) ]
 
+(* Landscape redo regions (640x360): shaft band mid
+   x230-360 y170-290, off-shaft right wall x520-620
+   y150-300, spot plume x190-270 y90-180, red halo
+   x370-425 y185-235. Scanline row 180 across the
+   shaft band: one peak per separated column. *)
+let landscape () =
+  let base = read (mount_dir ^ "/mount.pipe") in
+  render "land_final" base 640 360 8;
+  let ppm = outdir ^ "/land_final.ppm" in
+  let shaft = ppm_mean ppm 230 360 170 290 in
+  let off = ppm_mean ppm 520 620 150 300 in
+  let cone = ppm_mean ppm 190 270 90 180 in
+  let halo = ppm_mean ppm 370 425 185 235 in
+  Printf.printf
+    "land_final shaft=%.1f off=%.1f ratio=%.2f cone=%.1f \
+     halo=(%.0f,%.0f,%.0f)\n%!"
+    (lum shaft) (lum off) (lum shaft /. max 1. (lum off))
+    (lum cone)
+    (let (r, _, _) = halo in r)
+    (let (_, g, _) = halo in g)
+    (let (_, _, b) = halo in b);
+  let row = 180 and w = 640 in
+  let px x =
+    let (r, g, b) = ppm_mean ppm x x row row in
+    lum (r, g, b) in
+  let prof = Array.init w (fun x ->
+    let s = ref 0. in
+    for d = -2 to 2 do
+      s := !s +. px (max 0 (min (w - 1) (x + d)))
+    done; !s /. 5.) in
+  let peaks = ref [] in
+  for x = 10 to w - 11 do
+    let is_max = ref true in
+    for d = -10 to 10 do
+      if prof.(x + d) > prof.(x) +. 0.5 then is_max := false
+    done;
+    if !is_max && prof.(x) > 40. then
+      match !peaks with
+      | (px0, _) :: _ when x - px0 < 20 -> ()
+      | _ -> peaks := (x, prof.(x)) :: !peaks
+  done;
+  let peaks = List.rev !peaks in
+  Printf.printf "land_final row180 peaks=%d" (List.length peaks);
+  List.iter (fun (x, v) -> Printf.printf " x%d=%.0f" x v) peaks;
+  print_newline ()
+
 let () =
   run (Printf.sprintf "mkdir -p %s" outdir);
-  if mode = "columns" then columns ()
+  if mode = "landscape" then landscape ()
+  else if mode = "columns" then columns ()
   else if mode = "variants" then variants ()
   else begin
     phase "phase_forward" "(0,-1,-0.2)";
