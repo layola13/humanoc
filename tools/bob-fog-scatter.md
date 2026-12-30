@@ -13,6 +13,13 @@ What it changes (`src/render.rt`):
 2. `halo`: a spot's contribution is masked by the same
    `cos_out..cos_in` blend as its surface term, so the beam is the
    cone the spot shines instead of a round halo.
+3. `fog(shape=(x, y, z), center=, albedo=)`: the fog is kept in a
+   rounded box (a Bevy `FogVolume`'s shape) rather than filling the
+   whole scene, and `albedo=` is how much of it scatters on rather
+   than absorbs. Outside the box the sky shows as usual.
+4. `light(scatter=)`: how much of a light's power the fog takes up.
+
+The patch is two commits on `fog-enhance` (`4e4c7a9`, `4cb7cf4`).
 
 ## Evidence
 
@@ -25,11 +32,18 @@ Built with the local Rattle toolchain (`ocaml tools/build.ml bob`),
 - fog scenes byte-identical where no lamp is in view: fog_volumes,
   scrolling_fog
 - spot beams in fog (`--fast`): dot and dot2 changed, the cone shape
-  kept (dot_new.png); shaft and vol byte-identical
+  kept; shaft and vol byte-identical
+- after the box: 3d_scene, cornell, pbr, bloom_3d, animated_material,
+  fog_volumes, scrolling_fog, volumetric_fog, lightmaps still
+  byte-identical; a boxed fog lights only its box (volbox/b4.png vs
+  the same fog unbounded, b3.png), and fog_volumes with
+  `shape=(2.4, 2.4, 2.6), center=(0, 0, 0.7)` has a lit volume around
+  the bunny instead of a grey wash everywhere
 
-The change is an in-scattering improvement, not a full match of Bevy's
-`VolumetricFog`/`FogVolume`: bob still has no fog-volume shape, density
-texture, or per-light volumetric parameters.
+What is still not matched to Bevy: a density *texture* (a voxel grid as
+input), and per-light volumetric flags beyond `scatter=`. Matching those
+exactly also needs Bevy's own renderer to compare against, which this
+machine does not have.
 
 ## Applying
 
