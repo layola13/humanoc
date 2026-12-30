@@ -1,231 +1,140 @@
 (* Generator for examples/tonemapping: Bevy
    examples/3d/tonemapping.rs semantic copy (MIT/Apache-2.0
-   bevy). Upstream compares 9 Tonemapping methods (keys 1-9:
-   Linear, Reinhard, ReinhardLuminance, AcesFitted, AgX,
-   SomewhatBoringDisplayTransform, TonyMcMapface, BlenderFilmic,
-   KhronosPbrNeutral) with per-method ColorGrading (exposure /
-   gamma / saturation / post-saturation, arrow keys; Enter =
-   basic-scene recommendation, Space = reset) across 3 scenes
-   (Q/W/E): (1) TonemappingTest + FlightHelmet glTF models,
+   bevy). Upstream compares 9 Tonemapping methods (keys 1-9)
+   with per-method ColorGrading across 3 scenes (Q/W/E):
+   (1) TonemappingTest + FlightHelmet glTF models,
    DirectionalLight illuminance 15000 with cascade shadows,
-   DistanceFog srgb(43,44,47) linear 1..8, pisa EnvironmentMap
-   intensity 2000, HDR camera at Bevy (0.7,0.7,1) looking at
-   (0,0.3,0); (2) a custom-shader colour-gradient quad
-   (tonemapping_test_patterns.wesl); (3) a drag-and-drop HDR/EXR
-   image viewer. UI text shows the current settings.
-   Bob/project form (rig=none + GLB parts) has one fixed
-   display transform and no HDR pipeline, custom shader, glTF
-   textures, fog or input, so all 9 methods are shown side by
-   side as columns of patches whose colours are the method's
-   curve applied to known HDR inputs (grey ramp + saturated
-   colours), with the example's own per-method recommended
-   exposure applied. Curves: Linear/Reinhard/ReinhardLuminance/
-   KhronosPbrNeutral implemented from their definitions, ACES
-   via the Narkowicz fitted approximation, AgX / SomewhatBoring
-   / TonyMcMapface / BlenderFilmic as documented sigmoid
-   approximations (AgX also desaturates highlights, its
-   signature behaviour). Scene 1 is proxied by a helmet-like
-   form + material spheres in front of the board; scene 2's
-   gradient is the ramp itself; scene 3 blocked.
-   Parts are GLB (AGENTS.md default) via hb_geometry
-   (tools/hb_geometry.ml glue: cuboid patches/board, sphere-uv
-   ellipsoids, scene Z-up frame); the tonemapping curves and
-   .humanoc write-out stay here. Run with cwd = this directory:
-   (cd examples/tonemapping && ocaml gen.ml) *)
+   DistanceFog srgb(43,44,47) linear 1..8, pisa
+   EnvironmentMapLight intensity 2000, HDR camera at Bevy
+   (0.7,0.7,1) looking at (0,0.3,0); (2) a custom-shader
+   colour-gradient quad; (3) a drag-and-drop HDR/EXR viewer.
+   Redo 2026-12-30 line3 (similarity): the previous
+   9-column patch chart scored 74 against the bevy.org
+   preview, which is the scene-1 FlightHelmet close-up.
+   The chart is retired; scene 1 is now the real
+   FlightHelmet asset (CC0, Microsoft via Khronos; bevy
+   assets/models/FlightHelmet) fetched at a pinned bevy
+   commit with size+MD5 verification (tools/bevy_asset.ml,
+   same asset list as contact_shadows), each glTF node
+   spawned via host::spawn_part_gltf so bob load(part=)
+   keeps the node's own PBR material and textures.
+   Fetched files are gitignored, never committed.
+   Approximations / blocked: bob/project form has one
+   fixed display transform, so the 9 method toggles,
+   ColorGrading keys, HDR pipeline, fog falloff, scene 2
+   gradient shader, scene 3 viewer and UI text are
+   blocked/excluded, not faked; fog colour srgb(43,44,47)
+   is the flat background, pisa env map is a frontal area
+   fill, directional 15000 lux -> sun 15.03 (15000/998).
+   Run with cwd = this directory: (cd examples/tonemapping
+   && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
+let path name = Filename.concat dir name
 
-let box name cx cy cz sx sy sz =
-  Hb_geometry.box_scene (dir ^ "/" ^ name) (cx, cy, cz)
-    (sx, sy, sz) 0.
-
-let ellipsoid name cx cy cz rx ry rz =
-  Hb_geometry.ellipsoid_scene (dir ^ "/" ^ name) (cx, cy, cz)
-    (rx, ry, rz) 28 18
-
-(* ---- tonemapping curves: HDR (r,g,b) -> display (r,g,b) ---- *)
-
-let clamp01 x = max 0. (min 1. x)
-let lum (r, g, b) = (0.2126 *. r) +. (0.7152 *. g) +. (0.0722 *. b)
-let map3 f (r, g, b) = (clamp01 (f r), clamp01 (f g), clamp01 (f b))
-
-let sigmoid slope mid x =
-  if x <= 0. then 0.
-  else 1. /. (1. +. exp (-.slope *. (log (x /. mid) /. log 2.)))
-
-let khronos (r, g, b) =
-  (* Khronos PBR Neutral, from its published definition *)
-  let start = 0.8 -. 0.04 and desat = 0.15 in
-  let peak = max r (max g b) in
-  if peak < start then (clamp01 r, clamp01 g, clamp01 b)
-  else
-    let d = 1. -. start in
-    let new_peak = 1. -. (d *. d /. (peak +. d -. start)) in
-    let s = new_peak /. peak in
-    let gmix = 1. -. (1. /. ((desat *. (peak -. new_peak)) +. 1.)) in
-    let mix c =
-      let c = c *. s in
-      clamp01 (c +. ((new_peak -. c) *. gmix))
-    in
-    (mix r, mix g, mix b)
-
-let desaturate amount c =
-  let l = lum c in
-  let (r, g, b) = c in
-  ( clamp01 (r +. ((l -. r) *. amount)),
-    clamp01 (g +. ((l -. g) *. amount)),
-    clamp01 (b +. ((l -. b) *. amount)) )
-
-(* method name, recommended exposure (basic_scene_recommendation
-   in the upstream example), curve *)
-let methods =
-  [ ("linear", 0.0, fun c -> map3 (fun x -> x) c);
-    ("reinhard", 0.5, fun c -> map3 (fun x -> x /. (1. +. x)) c);
-    ( "reinhard_luminance", 0.5,
-      fun c ->
-        let l = lum c in
-        if l <= 0. then (0., 0., 0.)
-        else
-          let s = (l /. (1. +. l)) /. l in
-          let (r, g, b) = c in
-          (clamp01 (r *. s), clamp01 (g *. s), clamp01 (b *. s)) );
-    ( "aces_fitted", 0.35,
-      fun c ->
-        map3
-          (fun x ->
-            x *. ((2.51 *. x) +. 0.03)
-            /. (x *. ((2.43 *. x) +. 0.59) +. 0.14))
-          c );
-    ( "agx", -0.2,
-      fun c ->
-        (* sigmoid approx + highlight desaturation; the example
-           also recommends saturation 1.1 / post 1.1 for AgX,
-           applied in [apply] below *)
-        let out = map3 (sigmoid 0.9 0.18) c in
-        desaturate (0.35 *. lum out) out );
-    ( "somewhat_boring", 0.0,
-      fun c -> map3 (fun x -> (x /. (1. +. x)) ** 0.85) c );
-    ( "tony_mcmapface", 0.0,
-      fun c ->
-        let out = map3 (sigmoid 1.05 0.22) c in
-        desaturate (0.15 *. lum out) out );
-    ("blender_filmic", 0.0, fun c -> map3 (sigmoid 0.72 0.16) c);
-    ("khronos_pbr_neutral", 0.0, khronos) ]
-
-let apply (name, exposure, curve) (r, g, b) =
-  let e = 2. ** exposure in
-  let out = curve (r *. e, g *. e, b *. e) in
-  if name = "agx" then desaturate (-0.1) out (* saturation 1.1 *)
-  else out
-
-(* HDR inputs: grey ramp (scene 2 gradient, discretised) then
-   saturated colours, where methods visibly diverge *)
-let grey_hdr =
-  [ 10.; 5.6; 3.2; 1.8; 1.0; 0.6; 0.35; 0.2; 0.1; 0.05; 0.02 ]
-
-let colour_hdr =
-  [ (3.0, 0.15, 0.10); (0.15, 2.5, 0.20); (0.20, 0.40, 3.0);
-    (3.0, 2.0, 0.20) ]
+let header = {|# Bevy examples/3d/tonemapping.rs semantic copy
+# (MIT/Apache-2.0 bevy): 9 Tonemapping methods compared
+# over scene 1 (FlightHelmet glTF close-up, the bevy.org
+# preview), DirectionalLight 15000, DistanceFog
+# srgb(43,44,47), pisa EnvironmentMapLight 2000, HDR
+# camera bevy (0.7,0.7,1)->(0,0.3,0). Bevy Y-up -> bob
+# Z-up (x,y,z)->(x,-z,y): camera (0.7,-1,0.7)->(0,0,0.3),
+# helmet nodes rot_z 180 as contact_shadows.
+# Redo 2026-12-30 line3: real FlightHelmet asset (pinned
+# fetch, size+md5, never committed) replaces the retired
+# 9-column patch chart + proxy helmet (74 vs preview).
+# Approximations / blocked: one fixed bob display
+# transform, so method toggles (keys 1-9), ColorGrading,
+# HDR pipeline, fog falloff, scene 2 gradient shader,
+# scene 3 HDR viewer and UI are blocked/excluded; fog
+# colour is the flat background (0.169,0.173,0.184:1.3),
+# env map -> frontal area fill, sun 15.03 = 15000/998.
+# Regenerate: (cd examples/tonemapping && ocaml gen.ml)
+# Run (480p, 5 s video):
+#   ocaml tools/humanoc.ml render --project examples/tonemapping/tonemapping.humanoc \
+#     --out build/examples/tonemapping --fast --size 854x480 \
+#     --frames 150 --fps 30 --render tonemapping.gif
+schema=humanoc-project/1
+character_id=8
+topology=bevy-tonemapping/1
+params_hash=tonemapping
+rig=none
+ground=false
+camera=0.55,-0.8,0.6:0,0,0.32:45
+light=sun:-0.45,0.45,-0.77:1,1,1:15.03
+light=area:0.9,-1.4,1.4:0,0,0.3:0.9,0.93,1:60:1.6,1
+background=0.169,0.173,0.184:1.3
+asset=FlightHelmet.bin
+asset=FlightHelmet_Materials_GlassPlasticMat_BaseColor.png
+asset=FlightHelmet_Materials_GlassPlasticMat_Normal.png
+asset=FlightHelmet_Materials_GlassPlasticMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_LeatherPartsMat_BaseColor.png
+asset=FlightHelmet_Materials_LeatherPartsMat_Normal.png
+asset=FlightHelmet_Materials_LeatherPartsMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_LensesMat_BaseColor.png
+asset=FlightHelmet_Materials_LensesMat_Normal.png
+asset=FlightHelmet_Materials_LensesMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_MetalPartsMat_BaseColor.png
+asset=FlightHelmet_Materials_MetalPartsMat_Normal.png
+asset=FlightHelmet_Materials_MetalPartsMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_RubberWoodMat_BaseColor.png
+asset=FlightHelmet_Materials_RubberWoodMat_Normal.png
+asset=FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png
+part=ground:ground.glb:matte:0.08,0.08,0.09
+part=hose_low:FlightHelmet.gltf@Hose_low:gltf:1,1,1
+transform=hose_low;rot=0,0,180
+part=rubber_wood_low:FlightHelmet.gltf@RubberWood_low:gltf:1,1,1
+transform=rubber_wood_low;rot=0,0,180
+part=glass_plastic_low:FlightHelmet.gltf@GlassPlastic_low:gltf:1,1,1
+transform=glass_plastic_low;rot=0,0,180
+part=metal_parts_low:FlightHelmet.gltf@MetalParts_low:gltf:1,1,1
+transform=metal_parts_low;rot=0,0,180
+part=leather_parts_low:FlightHelmet.gltf@LeatherParts_low:gltf:1,1,1
+transform=leather_parts_low;rot=0,0,180
+part=lenses_low:FlightHelmet.gltf@Lenses_low:gltf:1,1,1
+transform=lenses_low;rot=0,0,180
+|}
 
 let () =
-  let oc = open_out (dir ^ "/tonemapping.humanoc") in
-  output_string oc
-    "# Bevy examples/3d/tonemapping.rs semantic copy\n\
-     # (MIT/Apache-2.0 bevy): compares 9 Tonemapping methods\n\
-     # (keys 1-9) + per-method ColorGrading across 3 scenes\n\
-     # (Q/W/E): (1) TonemappingTest + FlightHelmet glTF,\n\
-     # DirectionalLight 15000 cascade shadows, DistanceFog\n\
-     # srgb(43,44,47) 1..8, pisa EnvironmentMapLight 2000, HDR\n\
-     # camera bevy (0.7,0.7,1)->(0,0.3,0); (2) custom-shader\n\
-     # colour-gradient quad; (3) drag-drop HDR/EXR viewer.\n\
-     # Approximations / blocked (rig=none + GLB project form:\n\
-     # one fixed display transform, no HDR pipeline / custom\n\
-     # shader / glTF texture / fog / input / UI):\n\
-     # - all 9 methods shown at once as columns (key toggle\n\
-     #   blocked), left->right = keys 1..9: Linear, Reinhard,\n\
-     #   ReinhardLuminance, AcesFitted, AgX,\n\
-     #   SomewhatBoringDisplayTransform, TonyMcMapface,\n\
-     #   BlenderFilmic, KhronosPbrNeutral. Patch colour = curve\n\
-     #   applied to known HDR input (11-step grey ramp 10..0.02\n\
-     #   over 4 saturated colours), with the example's own\n\
-     #   recommended exposure per method (Reinhard +0.5, ACES\n\
-     #   +0.35, AgX -0.2 & saturation 1.1). Linear/Reinhard/\n\
-     #   ReinhardLuminance/Khronos exact definitions, ACES\n\
-     #   Narkowicz fit, AgX/SomewhatBoring/Tony/BlenderFilmic\n\
-     #   sigmoid approximations (see gen.ml); bob then applies\n\
-     #   its own fixed transform on top -- comparison is of\n\
-     #   relative curve shape, not a bit-exact HDR pipeline.\n\
-     # - scene 1 models -> helmet-like form + material spheres\n\
-     #   proxy (glTF + textures blocked); env map -> frontal\n\
-     #   area light; fog -> board colour srgb(43,44,47), fog\n\
-     #   falloff blocked; cascade shadows -> bob soft shadows.\n\
-     # - scene 2 gradient shader -> the grey/colour ramp;\n\
-     #   scene 3 HDR viewer + drag-drop + UI text blocked.\n\
-     # - camera reframed to fit all 9 columns (upstream is a\n\
-     #   close-up); colour-grading arrow keys blocked, fixed\n\
-     #   at the basic-scene recommendation.\n\
-     # Regenerate: (cd examples/tonemapping && ocaml gen.ml)\n\
-     # Run (480p, 5 s video):\n\
-     #   ocaml tools/humanoc.ml render --project examples/tonemapping/tonemapping.humanoc \\\n\
-     #     --out build/examples/tonemapping --fast --size 854x480 \\\n\
-     #     --frames 150 --fps 30 --render tonemapping.gif\n\
-     schema=humanoc-project/1\n\
-     character_id=8\n\
-     topology=bevy-tonemapping/1\n\
-     params_hash=tonemapping\n\
-     rig=none\n\
-     camera=0,-12.5,2.8:0,0,2.7:32\n\
-     light=sun:-0.45,0.45,-0.77:1,1,1:15.03\n\
-     light=area:0,-9,6:0,0,2.5:1,0.98,0.94:700:13,7\n";
-  let part name file preset (r, g, b) =
-    Printf.fprintf oc "part=%s:%s:%s:%.3f,%.3f,%.3f\n" name file
-      preset r g b
-  in
-  (* board in the fog colour + ground *)
-  box "board.glb" 0. 1.2 2.85 10.4 0.4 5.7;
-  part "board" "board.glb" "matte" (0.169, 0.173, 0.184);
-  box "ground.glb" 0. (-1.) (-0.15) 12. 8. 0.3;
-  part "ground" "ground.glb" "matte" (0.25, 0.25, 0.27);
-  (* 9 method columns x (11 grey + 4 colour) patches *)
-  let rows =
-    List.map (fun v -> (v, v, v)) grey_hdr @ colour_hdr
-  in
-  List.iteri
-    (fun col method_ ->
-      let (name, _, _) = method_ in
-      let cx = float_of_int (col - 4) *. 1.05 in
-      List.iteri
-        (fun row hdr ->
-          let cz = 5.05 -. (float_of_int row *. 0.30) in
-          let file =
-            Printf.sprintf "patch_c%d_r%02d.glb" col row
-          in
-          box file cx 0.92 cz 0.88 0.12 0.26;
-          part
-            (Printf.sprintf "m%d_%s_r%02d" (col + 1) name row)
-            file "matte" (apply method_ hdr))
-        rows)
-    methods;
-  (* scene-1 proxy: helmet-like form, right foreground *)
-  ellipsoid "helmet_shell.glb" 3.3 (-2.4) 0.62 0.55 0.55 0.62;
-  part "helmet_shell" "helmet_shell.glb" "plastic"
-    (0.82, 0.83, 0.85);
-  ellipsoid "helmet_visor.glb" 3.3 (-2.80) 0.78 0.44 0.20 0.26;
-  part "helmet_visor" "helmet_visor.glb" "chrome"
-    (0.16, 0.20, 0.26);
-  box "helmet_stand.glb" 3.3 (-2.4) 0.08 0.5 0.5 0.16;
-  part "helmet_stand" "helmet_stand.glb" "matte" (0.3, 0.3, 0.32);
-  (* material spheres, left foreground (test-pattern proxy) *)
-  List.iteri
-    (fun i (cx, preset, colour) ->
-      let file = Printf.sprintf "ball_%d.glb" i in
-      ellipsoid file cx (-2.4) 0.34 0.34 0.34 0.34;
-      part (Printf.sprintf "ball_%d" i) file preset colour)
-    [ (-4.3, "chrome", (0.95, 0.95, 0.97));
-      (-3.5, "gold", (1.0, 0.78, 0.35));
-      (-2.7, "matte", (0.85, 0.18, 0.14));
-      (-1.9, "plastic", (0.15, 0.35, 0.9)) ];
+  (* dark ground disc under the helmet *)
+  Hb_geometry.lathe_scene (path "ground.glb") (0., 0.)
+    [ (0.0, -0.012); (0.8, -0.012); (0.8, 0.0); (0.0, 0.0) ] 72;
+  Bevy_asset.fetch "assets/models/FlightHelmet"
+    [ ("FlightHelmet.gltf", 18511, "4c28b942352dcfcf6c73fdd3d7023f7e");
+      ("FlightHelmet.bin", 3227148, "df18920bf2ceeb0ebe12418cee17f805");
+      ("FlightHelmet_Materials_GlassPlasticMat_BaseColor.png", 217227,
+       "151577847c706bdc6013e2e2ef57ae80");
+      ("FlightHelmet_Materials_GlassPlasticMat_Normal.png", 248241,
+       "11ab59d7e0498410a5c7f2ca4ffcae05");
+      ("FlightHelmet_Materials_GlassPlasticMat_OcclusionRoughMetal.png",
+       289819, "ba8e0e0bc13c68fc7ae046b609d31278");
+      ("FlightHelmet_Materials_LeatherPartsMat_BaseColor.png", 313659,
+       "57608f440f2348720a058d9b0bfbb994");
+      ("FlightHelmet_Materials_LeatherPartsMat_Normal.png", 365647,
+       "7c8d21a0e4f7fbdd8a60fd0d2564a53d");
+      ("FlightHelmet_Materials_LeatherPartsMat_OcclusionRoughMetal.png",
+       335246, "9aba89fa197fbc49d0dc4f8eef6dbdf8");
+      ("FlightHelmet_Materials_LensesMat_BaseColor.png", 244032,
+       "1ecb9b0f5ffd8f622d2232663f082228");
+      ("FlightHelmet_Materials_LensesMat_Normal.png", 1322,
+       "4a3df689dfbc3581bce07631ac441e67");
+      ("FlightHelmet_Materials_LensesMat_OcclusionRoughMetal.png",
+       183549, "93c3f9c72b405c7cec78644757d55450");
+      ("FlightHelmet_Materials_MetalPartsMat_BaseColor.png", 294185,
+       "3f64bc62c864924468853a9171c8a219");
+      ("FlightHelmet_Materials_MetalPartsMat_Normal.png", 297070,
+       "67cfe304a454c44fcbbbecb859c1241c");
+      ("FlightHelmet_Materials_MetalPartsMat_OcclusionRoughMetal.png",
+       317273, "81d356505ce1cfb21c842f19fbabf965");
+      ("FlightHelmet_Materials_RubberWoodMat_BaseColor.png", 255194,
+       "194943aa67d8ebd204fcd9da78fbffe9");
+      ("FlightHelmet_Materials_RubberWoodMat_Normal.png", 259025,
+       "b4d62794316e542fecad706dbafed690");
+      ("FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png",
+       301613, "fede4016ca9a2693d2c9aa7e357070b5") ];
+  let oc = open_out (path "tonemapping.humanoc") in
+  output_string oc header;
   close_out oc;
-  Printf.printf "tonemapping: %d parts + tonemapping.humanoc written\n"
-    (2 + (9 * 15) + 3 + 4)
+  print_endline "tonemapping: ground.glb + FlightHelmet asset ready"
