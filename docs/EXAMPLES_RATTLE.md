@@ -124,20 +124,30 @@ rig=none、camera、lights、bloom、background、parts，parts/lights
 
 ## 缺口登记（crates 侧，本轮不改 crates）
 
-- **G1 清单宏不可跨 crate**：`hb_ecs` 的 `components!`/
-  `resources!`/`messages!` 未 `#[macro_export]`，且展开引用
-  `crate::component`/`crate::error`/`crate::macros`。探针实证
-  （2026-12-30）：示例 crate 调用报 `no macro named 'components'
-  is in scope`。host 因此手写等价清单（结构体+Component impl+
-  Registry 行+generation 校验 columns），单一数据源仍是
-  `COMPONENTS` 表。crates 修复方向：宏 `#[macro_export]` +
-  `$crate` 路径，之后 host 清单可换回宏展开、示例可自带组件。
-- **G2 HumanApp 无 World**：`SystemFn = fn(&mut HumanApp)` 无捕获、
-  HumanApp 不持有 World，system 无法经 app 触达 ECS 状态；
-  `static mut` Rattle 不支持（探针实证）。host 以
-  `Mutex<Option<ExampleWorld>>` 静态桥接（一进程一 app，恰是
-  Bevy 示例形态），示例 argv 输出路径同理。crates 修复方向：
-  HumanApp 持有 World 或 SystemFn 带 context，之后删静态桥。
+- **G1 清单宏不可跨 crate（crates 侧已销账，host 清单待换）**：
+  原状 `components!`/`resources!`/`messages!` 未
+  `#[macro_export]` 且展开引用 `crate::` 路径，host 手写等价
+  清单。2026-12-30 线7/8 修复（eea2f4b）：三宏
+  `#[macro_export]` + 展开全 `$crate` 路径 + 生成
+  `component_infos()/resource_infos()/message_infos()` 行表；
+  跨 crate 探针 crate 与 hb_app selftest 组 31 内清单双证真通，
+  示例/插件 crate 现可自带组件并注册进同一 World。host 手写
+  清单（单一数据源 `COMPONENTS` 表）换宏展开是 host 侧后续
+  小节，未换前不冒充已换（宏结构体无 Clone/Copy derive，
+  host 现有 Clone/Copy 用法须先核）。
+- **G2 HumanApp 无 World（crates 侧已销账，host 静态桥待拆）**：
+  原状 HumanApp 不持有 World、`SystemFn` 无捕获，host 以
+  `Mutex<Option<ExampleWorld>>` 静态桥接。现 HumanApp 真持有
+  World（world_host.rt），且参数注入真路径落地（baec285，
+  hb_app params.rt）：`CommandsParam` 只凭 `&mut HumanApp`
+  构造、`Query/Query2/Res/ResMut` 参数绑定 App World 与声明
+  crate typed 列（desync 大声失败）、
+  `insert_resource_typed` 存真值、清单批
+  `register_*_infos` 双注册零半注册。host 静态桥缩到最小
+  （ExampleScene + HumanApp 对）与示例 argv 路径静态是 host
+  侧后续小节；SystemFn 签名保持不变（兼容全部已注册
+  system），typed 列仍在声明 crate（移入 App 需 type
+  erasure，铁律禁止）为登记残余。
 - **G3 无 per-part transform**：`.humanoc`/`pipe_writer` 的 part
   无变换，位置烘焙在 GLB。`Transform3` 组件存在以便示例陈述
   放置，Extract 对非零值大声拒绝（不静默丢弃）。动画/移动类
