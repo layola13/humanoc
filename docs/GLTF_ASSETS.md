@@ -70,6 +70,18 @@ gltf_extras / gltf_primitives 在 bevy CREDITS.md 无独立
 已核实，不得报成已核实。CC-BY 部分（Fox）要求 credit
 随交付保留，本表 + external_asset.rt 即 credit 落点。
 
+非 gltf 类复用登记（2026-12-30）：`animated_mesh`
+（animation 类）同法真加载同一 Fox.glb——同 pin
+`dcba42879860faf8513a4b53c1cc2b8b04567c04`、同
+size 162852 / MD5 `bb9a8a062c578f4e7531a979ab7d922d`、
+同许可/credit（PixelMannen CC0-1.0，tomkranis /
+AsoboStudio / scurest CC-BY-4.0），节点 fox
+preset=gltf、scale 0.01，gen.ml 钉版抓取校验不入仓，
+程序化代理狐已删除。残余同 blend_graph：bob load()
+不导入 skin 与 animation 2「run」clip（bind pose
+站立），observer/AnimationPlayer/BlendGraph blocked。
+不计入上表 gltf 类 8 例计数。
+
 2026-12-30 线8 复核记录：8 例 gen.ml 逐例重跑，
 全部缓存 size+MD5 校验过（FlightHelmet 16 文件/例）；
 8 张预览图均为 854×480；.humanoc 的 preset=gltf
