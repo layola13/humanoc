@@ -95,3 +95,29 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   330 分钟上限是否够、artifact 总体积。deploy key
   无 Actions 日志读权限时，本地只能验 workflow 文件
   与触发状态，run 结果以 GitHub 页面 / artifact 为准。
+
+## 校准例本地等价台账（2026-12-30，bob 1.4 后）
+
+灯光 / bloom / fog 校准（docs/LIGHT_CALIBRATION.md、
+docs/BLOOM_CALIBRATION.md、docs/FOG_CALIBRATION.md）与
+lightmap（docs/tracks/line-lightmap.md）涉及的 11 例，
+本地编译 + Extract 等价全过（渲染 verify 交 Action，
+本地等价不等于 verify 已过）：
+
+| 例 | 等价语义行 |
+|---|---|
+| bloom_3d | 158 |
+| lighting | 21 |
+| spotlight | 96 |
+| rect_light | 11 |
+| 3d_scene | 10 |
+| fog | 64 |
+| atmospheric_fog | 27 |
+| fog_volumes | 22 |
+| volumetric_fog | 33 |
+| scrolling_fog | 15 |
+| lightmaps | 32 |
+
+同轮 main.rt 迁移收尾：3d_viewport_to_world（10 行）、
+part_transforms（18 行）等价过，examples 下仅
+gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
