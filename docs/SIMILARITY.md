@@ -487,14 +487,160 @@ redo B 横图化 6 例后应为 60，与实数 61 差 1，
 | math_render_primitives | 24 | 16 | 22 | 62 | 形体行裁切暗底 |
 | math_bounding_2d | - | - | - | 排除 | 2D 排除登记（本地有图不入分母） |
 
+## 未评口径定版（2026-12-30 线8：asset/input/window/audio/state/time 60 例）
+
+这 60 例上游多无 bevy.org 3D 预览图（控制台打印 / UI 文字 /
+窗口与平台面 / 音频无声面），不能拿「没有原图」豁免、也不能
+编原图打分。定三类可核查口径，逐例在表内标类；三项分仍
+构图 40 + 光照 30 + 颜色 30，≥90 达标，目检 ±5、初评/复评
+如实标。核查锚点不是缩略图像素，而是上游源码语义（各例
+main.rt 头注登记的 upstream 场景构成 / 相机 / 颜色常量 /
+状态与事件清单）+ 本地 854×480 横图逐张目检；与原图并排
+仍未做（缩略图直链未暴露），不冒充像素比对。
+
+- **A 类·有上游可视场景**（asset 多数、window_clear_color /
+  low_power / multiple_windows / screenshot /
+  transparent_window、audio_spatial_audio_3d）：按常规口径
+  对上游场景打分——构图 = 上游相机机位/主体占比/场景构成，
+  光照 = 上游灯光种类与校准功率（point 1002 W = 1e6 lm/998、
+  sun 5 = 10000 lux/998 -1 档 tonemap 补偿，登记偏离），
+  颜色 = 上游材质色常量与默认 ClearColor srgb(43,44,47)
+  深底。本地额外标记件（marker/ghost/mip 栈等）逐件扣构图分。
+- **B 类·无上游可视场景、本地为状态/事件示意图**
+  （input 13、window 平台面、state 4、time 3、asset 管线类）：
+  对「冻结代表状态示意图」打分，锚点是上游状态/事件/按键
+  清单是否齐全可读——构图 = 清单元素齐全、不裁切、主体
+  占幅与层级（无文字标签的色块阵列封顶约 32/40，观众
+  无法从图面读出语义即扣分，不因头注写了语义而给满）；
+  光照 = 对比与可读性（深底 ClearColor、元素不沉底、
+  不过曝；近黑底 strength 0.5 沉底扣分）；颜色 = 语义
+  色编码与上游常量一致性（pressed 绿 / just_pressed 黄 /
+  just_released 红等）。真实设备/窗口/控制台面 blocked
+  登记在各例头注，示意图分不冒充真交互/真窗口已实现。
+- **C 类·音频无声面**（audio 8）：bob 无音频面、什么都
+  听不见，**只评无声可视化图面**，达标只表示图面达标、
+  绝不表示音频已实现（blocked 登记不变）。构图 = 声源/
+  控制/空间几何要素齐全带标签（频率/轨道名/左右耳等
+  可读）；光照 = neon 对比可读性；颜色 = 语义色区分
+  （calm/battle、频率行、L/R）。spatial_audio_2d 上游
+  2D 部按排除登记，本地俯视平面图按 B/C 类评图面。
+- **blocked 登记规则**：平台面（真窗口 chrome/显示器/
+  光标/截图文件）、真输入设备、真音频、控制台日志、
+  UI 文字一律在逐例行与头注登记 blocked/排除，不计入
+  分子也不拉高分；图面再好也不能把 blocked 面报成完成。
+  verify（150 帧 Action）与相似度仍两条线分开报；本地
+  单帧重渲只作图面证据。
+- **画幅**：本轮 60 例全部 854×480 横图本地 bob 单帧
+  重渲（input/window/state/time 34 例由 640×800 竖图
+  转横图，裁切消除后复评；asset/audio 原已横图，
+  首批重做例改图后重渲、其余同批重渲核对）。
+
+本轮结果（60 例全评，目检 ±5）：**7 例 ≥90**
+（asset_alter_mesh、asset_asset_loading、audio_audio、
+audio_audio_control、audio_pitch、audio_soundtrack、
+audio_spatial_audio_2d）；首批重做 15 例（audio 8 +
+asset 7，7 达标、8 例 80–88 近线队列）；第二批
+input/window/state/time 34 例横图化 + ClearColor 深底
+（strength 0.5→1.3）+ 相机拉近（-10.5→-7.6 /
+-12.5→-9.0）后复评 66–82，残余主因无文字标签
+（B 类封顶），队列方向逐例登记（标签/真纹理/真资产）。
+已评口径更新：162 + 60 = **222 例已评**，未评残余
+53 例（ecs 35 + app 18，归其专线定口径）；
+达标数与已评数分开报，不合成总百分比。
+
+### asset 类（18 例；A=上游可视场景，B=管线示意图）
+
+| 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|---|
+| asset_alter_mesh | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+point 1002 校准+area fill、去额外 sun、相机回上游 (0,3,20) 距离；残差橙 marker、glTF 模型以生成 cube/sphere 代、运行时改顶点 blocked |
+| asset_asset_decompression | B | 30 | 22 | 22 | 74 | 归档块→图片面板在；图片为生成噪点图标非原 sprite、主体偏小；队列：拉近机位+真图纹理 |
+| asset_asset_loading | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+point 1002+area fill，torus/cube/sphere 米色三件同上游机位/材质色；残差异步加载 blocked、模型为生成形体 |
+| asset_asset_processing | B | 28 | 20 | 22 | 70 | 依赖节点+文本面板在；无标签、主体偏小；队列：拉近+节点标签 |
+| asset_asset_saving | B | 32 | 22 | 24 | 78 | 画布笔画+9 色 palette 行齐；UI 排除、画布纹理非真绘制；队列：拉近占幅 |
+| asset_asset_saving_with_subassets | B | 32 | 22 | 24 | 78 | 彩盒+白 subasset 小方块在；无标签、主体偏小；队列同上 |
+| asset_asset_settings | B | 28 | 20 | 20 | 68 | 三面板在；像素图噪点化、nearest 差异不可读；队列：真像素纹理+标签 |
+| asset_compressed_image_saver | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+sun 5 校准+area 250、ground=false 去默认地面冲洗，沙球+白圆盘同上游；残差 teal mip 栈为额外件扣构图、KTX2 blocked。队列：mip 栈缩小/移边可望过线 |
+| asset_custom_asset | B | 28 | 20 | 22 | 70 | 绿文本行面板+资产色球在；文字不可读、主体小；队列：拉近+真文字 |
+| asset_custom_asset_loader | B | 30 | 20 | 22 | 72 | loader 箱→42 面板在；42 偏小偏暗；队列：拉近+提亮面板 |
+| asset_custom_asset_reader | B | 30 | 22 | 22 | 74 | teal reader 框+图标面板在；图标噪点化；队列：真 icon 纹理 |
+| asset_embedded_asset | B | 28 | 20 | 22 | 70 | 面板+金 chip 在；主体小、图噪点；队列同上 |
+| asset_extra_source | B | 30 | 20 | 22 | 72 | 双源面板对照在；无标签、图噪点；队列：标签+真图 |
+| asset_generated_assets | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+sun 5+area 250、相机回上游距离，白 cone+torus；残差 torus 转角呈扁盘、与上游环形有差。队列：修 torus 朝向可望过线 |
+| asset_hot_asset_reloading | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+sun 5+area 250，橙 torus 居中；残差灰 ghost+源文件 slab 为额外件、热重载 blocked。队列：ghost 淡化/缩小 |
+| asset_multi_asset_sync | A | 32 | 24 | 24 | 80 | 复评（线8 首批重做）：深底+sun 5+area 250、绿 plane loaded 态；残差 5 模型为形状 stand-in 非真资产（真资产路线见 gltf 类 preset=gltf）。队列：真模型逐节点加载 |
+| asset_repeated_texture | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+point 1002+area fill、去 sun、相机回上游 (0,1.5,4) 距离，三立方满幅；残差边框纹理偏暗、repeat/clamp 差异不可读、sampler blocked。队列：提亮纹理+三态差异做实 |
+| asset_web_asset | B | 30 | 22 | 22 | 74 | 地球→图片面板在；图片噪点、HTTPS blocked；队列：真 bird 纹理 |
+
+### audio 类（8 例，C 类无声可视化；音频本体 blocked 不变）
+
+| 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|---|
+| audio_audio | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+相机拉近，扬声器+声弧+均衡条+loop 环带标题；残差地面 slab 占下幅、ogg 播放 blocked（无声） |
+| audio_audio_control | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，波形+playhead+play/pause+音量滑杆+速度表+mute 齐带标题；残差 AudioSink 控制 blocked（无声） |
+| audio_decodable | C | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+拉近，采样点→DEC→扬声器管线在；残差采样点偏小、Decodable blocked。队列：采样放大 |
+| audio_pitch | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，四行倍频波形 220/440/880/1760 带数值标签齐；残差 Pitch 合成 blocked（无声） |
+| audio_play_sound_effect | C | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+拉近，EVENT→星爆环→SFX 在；残差主体偏散、one-shot 播放 blocked。队列：收拢构图 |
+| audio_soundtrack | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，CALM/BATTLE 双轨波形交叉淡化带标签；残差状态驱动淡化 blocked（无声） |
+| audio_spatial_audio_2d | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，俯视网格+listener L/R+emitter 轨道+距离环齐；残差上游 2D 部排除、pan/衰减 blocked（无声） |
+| audio_spatial_audio_3d | C | 32 | 26 | 26 | 84 | 复评（线8 首批重做）：深底+拉近，listener 球+emitter 轨道环在；残差主体偏小、SpatialListener blocked。队列：拉近主体 |
+
+### input 类（13 例，B 类；真设备 blocked，横图重渲初评）
+
+| 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|---|
+| input_char_input_events | B | 28 | 20 | 22 | 70 | 横图后五色块+底栏不裁切；无字符标签、近黑底。队列：bg strength 0.5→1.3+拉近+字符标签 |
+| input_gamepad_input | B | 26 | 20 | 20 | 66 | 面板+色块在；手柄形态不可读、无标签。队列同上+手柄轮廓 |
+| input_gamepad_input_events | B | 28 | 20 | 22 | 70 | 四事件条在；无标签。队列同上 |
+| input_gamepad_rumble | B | 26 | 20 | 22 | 68 | 四色块在；震动强度不可读。队列：强度条+标签 |
+| input_input_timestamps | B | 28 | 20 | 22 | 70 | 三时间线条在；无时间数值。队列：刻度+标签 |
+| input_keyboard_input | B | 28 | 20 | 24 | 72 | A/? 双键位+三状态灯语义色对；无键名标签、主体小。队列：拉近+键名 |
+| input_keyboard_input_events | B | 28 | 20 | 22 | 70 | press/release 交替块在；无标签。队列同上 |
+| input_keyboard_modifiers | B | 26 | 20 | 20 | 66 | 双块在；Ctrl+Shift+A 和弦不可读。队列：三键+和弦箭头 |
+| input_mouse_grab | B | 26 | 20 | 20 | 66 | 窗口面板+红条在；grab/locked 不可读。队列：光标+锁标记 |
+| input_mouse_input | B | 26 | 20 | 22 | 68 | 色条在；三状态灯不可辨。队列：灯+标签 |
+| input_mouse_input_events | B | 28 | 20 | 22 | 70 | 事件条在；无标签。队列同上 |
+| input_touch_input | B | 26 | 20 | 22 | 68 | 触摸面+状态块在；阶段不可辨。队列：阶段标签 |
+| input_touch_input_events | B | 28 | 20 | 22 | 70 | 事件块列在；无标签。队列同上 |
+
+### window 类（14 例；A=上游可视，B=平台面示意图，真窗口 blocked）
+
+| 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|---|
+| window_clear_color | A | 32 | 24 | 26 | 82 | 横图紫 clear srgb(0.5,0.5,0.9) 满幅+立方；残差紫面板非真 clear 切换、Space 切换 blocked。队列：去面板边框做满幅 clear |
+| window_custom_cursor_image | B | 28 | 20 | 22 | 70 | 四帧色块+键位块在；光标图不可读。队列：真光标纹理+标签 |
+| window_framepace | B | 28 | 20 | 22 | 70 | 三 limiter 条+立方在；无标签。队列：Auto/Off/30fps 标签 |
+| window_low_power | A | 30 | 22 | 22 | 74 | 立方+四模式条在；模式不可辨、主体小。队列：拉近+模式标签 |
+| window_monitor_info | B | 28 | 20 | 22 | 70 | 双显示器面板在；信息不可读。队列：分辨率/Hz 标签 |
+| window_multi_window_text | B | 28 | 20 | 22 | 70 | 双窗面板+黄条在；1x/2x 文字不可读。队列：真文字双尺寸 |
+| window_multiple_windows | A | 30 | 22 | 22 | 74 | 双窗面板+橙框在；torus 本体缺席（框代）。队列：真 torus 双视角 PiP |
+| window_persisting_window_settings | B | 26 | 20 | 20 | 66 | 窗口面板+色条在；保存语义不可读。队列：标签 |
+| window_scale_factor_override | B | 28 | 20 | 22 | 70 | 三档色块在；1x/2x/3x 不可读。队列：真文字三尺寸 |
+| window_screenshot | A | 30 | 22 | 22 | 74 | 立方+绿平面+计数块在；截图框/文件 blocked。队列：快门框做实 |
+| window_transparent_window | A | 30 | 22 | 24 | 76 | 浅底+蓝立方在；透明 alpha 以浅底近似、真透明 blocked。队列：棋盘格透明示意 |
+| window_window_drag_move | B | 26 | 20 | 20 | 66 | 面板+色条在；拖动方向不可读。队列：方向箭头+键名 |
+| window_window_resizing | B | 28 | 20 | 22 | 70 | 三档窗口块在；分辨率不可读。队列：尺寸标签 |
+| window_window_settings | B | 28 | 20 | 22 | 70 | 明暗双半+色块在；主题/层级不可辨。队列：标签 |
+
+### state / time 类（7 例，B 类；横图重渲初评）
+
+| 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|---|
+| state_computed_states | B | 28 | 20 | 22 | 70 | 横图状态块阵不裁切；无状态名。队列：bg 提亮+拉近+状态标签 |
+| state_custom_transitions | B | 28 | 20 | 22 | 70 | Menu→InGame 箭头+回环在；无标签。队列同上 |
+| state_states | B | 28 | 20 | 22 | 70 | 双状态块+箭头在；Play/hover 不可辨。队列同上 |
+| state_sub_states | B | 28 | 20 | 22 | 70 | 子状态框+双块在；Paused/Running 不可辨。队列同上 |
+| time_time | B | 28 | 20 | 22 | 70 | 三时钟条+速度块在；无数值。队列：刻度+倍速标签 |
+| time_timers | B | 28 | 20 | 22 | 70 | 计时条+percent 刻度在；无数值。队列同上 |
+| time_virtual_time | B | 28 | 20 | 22 | 70 | real/virtual 双道在；无标签。队列同上 |
+
 ## 后续轮次
 
-- 未评残余 113 例：ecs 35、app 18、asset 18、
-  input 13、window 14、audio 8、state 4、time 3。
-  其中多例原版为控制台/UI/窗口面、无 bevy.org
-  3D 预览图；补评前须先定口径（可视 3D 部打分 /
-  纯 UI·控制台排除登记），未定口径前不打分、
-  不得报相似度完成，也不并入已评分母。
+- 未评残余 53 例：ecs 35、app 18（asset/input/
+  window/audio/state/time 60 例已于 2026-12-30 线8
+  定口径全评，见上节；已评 162+60=222，头部计数
+  待协调者统一重数）。ecs/app 多为控制台/ECS 面、
+  无 bevy.org 3D 预览图；补评前须先定口径，未定
+  口径前不打分、不得报相似度完成。
 - 非 bevy 自有 14 例不入相似度台账分母；其画面
   验收走各自线台账（如 human 系），不在此冒充。
 - 每例修复：重渲预览图（Action 口径见 AGENTS.md）

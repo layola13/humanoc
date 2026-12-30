@@ -32,6 +32,17 @@ examples_list/gallery 内，现将同一 bob 真渲染图
 `preview/png/human_expression.png` 并重建画廊，
 examples_list/gallery/index 三处同步至 291 例。
 
+未评 60 例横图重渲与首批重做（2026-12-30 线8）：
+asset 18 + input 13 + window 14 + audio 8 + state 4 +
+time 3 共 60 例全部本地 bob 单帧 854×480 横图重渲入
+png/（input/window/state/time 34 例由 640×800 竖图转
+横图）；首批 15 例重做（audio 8 + asset 7：ClearColor
+srgb(43,44,47) 深底 strength 1.3、point 1002 W / sun 5
+校准光、相机回上游/拉近）后重渲，Extract 等价 ok。
+口径与逐例分见 docs/SIMILARITY.md「未评口径定版」节
+（A 上游可视场景 / B 状态示意图 / C 音频无声可视化，
+blocked 面不冒充）。本地单帧不冒充 Action 150 帧 verify。
+
 P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
 统一 854×480 横图 + 校准深底重渲入 png/（committed
 .humanoc + gen.ml + hb_cli build-pipe + bob eval
