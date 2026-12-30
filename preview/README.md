@@ -1,15 +1,32 @@
 # preview/ — 示例预览画廊（bob 真渲染）
 
-这里是 humanoc 全部示例的静态预览。当前计数（2026-12-30 核对）：
-examples 共 288 目录（287 例有 `main.rt`，1 例
-`gltf_gltf_extension_mesh_2d` 为 EXCLUDED 登记）；
-`png/<example>.png` 旧画廊图 220 张（68 例尚无图），
-平铺 `preview/<example>.png` 新口径图 9 张。预览图由 bob
-真渲染生成，不是截图拼贴，也不是外部模型渲染。
-新口径（AGENTS.md）：每例 854×480 静帧平铺 `preview/`，
-由 GitHub Action render-examples 产出 artifact 后下载回仓；
-68 例缺图与旧 `png/` 画廊（222 例清单）待 Action 首跑
-artifact 回仓后统一补齐/重建，本地不批量渲染冒充。
+这里是 humanoc 全部示例的静态预览。当前计数（2026-12-30 线2
+缺图回仓后核对）：examples 共 289 目录（288 例有 `main.rt`，
+1 例 `gltf_gltf_extension_mesh_2d` 为 EXCLUDED 登记、无图）；
+`png/<example>.png` 画廊图 287 张，仅 `human_full` 1 例真缺
+（gen.ml 当前失败：cannot open part body_a.glb，待该例修复后
+补渲，不放占位图）；平铺 `preview/<example>.png` 图 9 张
+（均为 png/ 已有例的重复）。预览图由 bob 真渲染生成，
+不是截图拼贴，也不是外部模型渲染。
+本轮补图来源：Action render-examples run 1–10 均被新 push
+取消、无 artifact 可下载回仓，故 67 张缺图为本地 bob 1.4
+真渲染单帧（已提交 `.humanoc` 工程，
+`ocaml tools/humanoc.ml render --project examples/<ex>/<ex>.humanoc
+--fast --size 854x480 --frames 1 --render <ex>.png`，
+verify ok 后入 `png/`）；本地单帧不冒充 Action 150 帧
+视频 verify，视频验收仍交 Action。画廊数据由
+`ocaml tools/preview/gen_gallery.ml` 从 examples 目录与
+png/ 实际文件重建（examples_list/gallery/index 同步）。
+
+校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
+参数已改（docs/LIGHT_CALIBRATION.md 除数 276→998 更正、
+docs/BLOOM_CALIBRATION.md k=2·intensity 同步），旧预览图
+不代表新画面，待 Action 重渲 artifact 回仓后替换：
+lighting、spotlight、rect_light、3d_scene（灯光）、
+contact_shadows、depth_of_field、pan_orbit_camera_cad、
+scrolling_fog、volumetric_fog、mesh_ray_cast、
+animation_events（bloom）。bloom_3d/fog/lightmaps
+参数未变，图仍有效。
 
 ## 启动预览
 
@@ -22,7 +39,7 @@ instabox-port serve preview --port 9101
 然后在浏览器打开：
 
 - <http://localhost:9101/> — 入口页 `index.html`（three.js 画廊，见下）
-- <http://localhost:9101/gallery.html> — 图片画廊：218 张预览图按类别分组，
+- <http://localhost:9101/gallery.html> — 图片画廊：287 张预览图按类别分组，
   可按名字过滤；不依赖 WebGL，是最稳的看图入口
 - <http://localhost:9101/viewer.html> — 独立 GLB 查看器（拖放本地 `.glb`）
 
@@ -41,20 +58,22 @@ instabox-port serve preview --port 9101
 
 ## 内容
 
-- `png/<example>.png` — 218 张 bob 预览图（222 例中 218 例）。
-- `gallery.html` — 纯图片画廊（218 图 / 4 例无图），按类别分组、可过滤，
+- `png/<example>.png` — 287 张 bob 预览图（289 例中 287 例，2 例无图见下）。
+- `gallery.html` — 纯图片画廊（287 图 / 2 例无图），按类别分组、可过滤，
   无 WebGL 也能看。
 - `index.html` + `gallery.js` — three.js 交互画廊：加载导出的场景 GLB，
   支持 orbit、动画播放、工程自带相机；无 WebGL 时回退到静态 PNG。
   注意 GLB 不进仓（见下），本地没生成 GLB 时此页列表显示 pending，
   看图请用 `gallery.html`。
 - `viewer.html` + `viewer.js` — 独立拖放 GLB 查看器。
-- `examples_list.txt` — 222 例清单（画廊生成的数据源）。
+- `examples_list.txt` — 289 例清单（画廊生成的数据源）。
 - `logs/` — 每例的抽取（export）与渲染（png）日志。
 
-未出图 4 例（需要外部数据或抽取不确定，如实标注、不假造图）：
-`human`、`human_full`、`human_rig` 需要外部 mpfb2 CC0 数据（`$MPFB_DATA`）；
-`showcase_mines` 抽取的部件集与已提交工程不一致。
+未出图 2 例（如实标注、不假造图）：
+`gltf_gltf_extension_mesh_2d` 为 2D EXCLUDED 登记（无 main.rt）；
+`human_full` gen.ml 当前失败（cannot open part body_a.glb），
+待该例修复后补渲。`human`/`human_rig`/`human_white`/
+`human_skin`/`showcase_mines` 已于本轮本地 bob 真渲染出图。
 
 ## 来源与 GLB 不进仓
 
@@ -77,7 +96,7 @@ tools/preview/gen_gallery.sh            # 从 preview/png 重建 gallery.html
 ```
 
 - 同款口径：bob `--fast`、工程自身相机与分辨率、动画第 0 帧，与现有
-  218 张一致；不要用外部渲染、截图或占位图冒充。
+  287 张一致；不要用外部渲染、截图或占位图冒充。
 - 出不了图的（缺外部数据、抽取不确定等）要在本文件「未出图」一节如实
   登记原因，画廊里标 failed，不要留空冒充完成。
 - 改动已有示例导致画面变化时，同样重渲该例预览图并更新画廊。
@@ -94,7 +113,7 @@ tools/preview/gen_gallery.sh            # 从 preview/png 重建 gallery.html
 | [render_to_texture](../examples/render_to_texture/) | ![render_to_texture](render_to_texture.png) | verify ok (13 parts, 1 lights) |
 | [asset_web_asset](../examples/asset_web_asset/) | ![asset_web_asset](asset_web_asset.png) | verify ok (4 parts, 2 lights) |
 | [blend_graph](../examples/blend_graph/) | ![blend_graph](blend_graph.png) | verify ok (18 parts, 2 lights) |
-| [3d_viewport_to_world](../examples/3d_viewport_to_world/) | 预览图待补（verify 未过） | main.rt 已迁，本地等价 ok（10 语义行），渲染 verify 交 GitHub Action render-examples |
-| [part_transforms](../examples/part_transforms/) | 预览图待补（verify 未过） | main.rt 已迁，本地等价 ok（18 语义行），渲染 verify 交 GitHub Action render-examples |
-| [human_white](../examples/human_white/) | 预览图待补（verify 未过） | 整身白模单皮，本地等价 ok（10 语义行）+ solve-human 真跑；Action 无 MPFB 数据，渲染 verify 待数据供给 |
+| [3d_viewport_to_world](../examples/3d_viewport_to_world/) | ![3d_viewport_to_world](png/3d_viewport_to_world.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
+| [part_transforms](../examples/part_transforms/) | ![part_transforms](png/part_transforms.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
+| [human_white](../examples/human_white/) | ![human_white](png/human_white.png) | 整身白模单皮，本地 bob 单帧真渲染 verify ok；Action 无 MPFB 数据 |
 | [human_skin](../examples/human_skin/) | ![human_skin](human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
