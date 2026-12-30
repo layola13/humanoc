@@ -47,7 +47,7 @@ bevy 共 67 crates（refs/bevy/crates 盘点）。
 | bevy_input | hb_input（线15） | ✅ 事件面，采集归驱动 |
 | bevy_tasks | hb_tasks | 📋 |
 | bevy_diagnostic | hb_diagnostic | ✅ store/path/EMA/FrameCount，log/sysinfo 插件登记残余 |
-| bevy_log | hb_log | 📋 |
+| bevy_log | hb_log | ✅ level/EnvFilter 形，tracing layer 登记残余 |
 | bevy_settings | hb_settings | 📋 |
 | bevy_annotations | hb_annotations | 📋 |
 | bevy_bsn | hb_bsn | 📋 |
