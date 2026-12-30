@@ -22,6 +22,7 @@
    - instead of continuous per-frame updates. Text/console output
    - of the upstream example has no bob surface (no UI/text). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -29,7 +30,7 @@ let dir = Filename.dirname Sys.argv.(0)
    motion 's' static on root, 'z' spin in place, 'x' nod,
    'o' orbit about the scene centre (carrier bone). *)
 let entities =
-  [ ("floor", "box", 0.000, 0.000, -0.060, 9.500, 9.500, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
+  [ ("floor", "box", 0.000, -1.375, -0.060, 9.950, 6.800, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
     ("state_0_0", "box", -3.850, -0.200, 0.600, 0.850, 0.850, 0.850, 0.250, 0.450, 0.950, 'z', 45.0);
     ("state_0_1", "box", -2.900, 0.900, 0.600, 0.850, 0.850, 0.850, 0.250, 0.450, 0.950, 'z', 45.0);
     ("state_0_2", "box", -1.950, -0.200, 0.600, 0.850, 0.850, 0.850, 0.250, 0.450, 0.950, 'z', 45.0);
@@ -76,7 +77,7 @@ let () =
     | 'x' ->
         p "clippose=ecs:b_%s:%s,0,0:%s,0,0\n" label (f (-.ang)) (f ang)
     | _ -> ()) entities;
-  p "camera=0,-11.5,7.5:0,0,0.7:45\n";
+  p "camera=0,-10.312,6.113:0,-1.334,0.726:45\n";
   p "light=point:4,-4,8:1,1,1:2600:0\n";
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
@@ -90,5 +91,15 @@ let () =
     let bone = if motion = 's' then "root" else "b_" ^ label in
     p "part=%s:%s:matte:%s,%s,%s:%s\n" label file (f r) (f g) (f b) bone)
     entities;
+  (* Similarity redo (line3 ecs B): stroke caption naming the
+     mechanism + count, breaking the unlabeled-block-array
+     composition cap (docs/SIMILARITY.md ecs caliber); floor
+     shrunk to subject bbox + caption strip, camera pulled in
+     so the subject fills the frame width. *)
+  Stroke_scene.text "label" (-1.710, -4.405, 0.140) (0.300, 0., 0.)
+    (0., 0., 0.480) 0.032 "3 STATE 9";
+  for i = 1 to Stroke_scene.count () do
+    p "part=label_%d:label_%d.glb:matte:0.95,0.95,0.95:root\n" i i
+  done;
   close_out oc;
   Printf.printf "ecs_state_scoped: %d parts\n" (List.length entities)
