@@ -17,6 +17,7 @@
 use crate::component::Registry;
 use crate::entity::Entity;
 use crate::error::{EcsError, EcsResult};
+use crate::world::World;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ObserverEvent {
@@ -38,6 +39,11 @@ pub enum ObserverEvent {
     Despawn,
     /// A message of the given id was written.
     Message(u32),
+    /// Custom event id, fired explicitly via `World::trigger_custom`
+    /// (Bevy `On<E>` + `world.trigger`): no component payload,
+    /// optionally entity-targeted. Ids are domain vocabulary
+    /// (like MarkDirty reasons), no registry to validate against.
+    Custom(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -57,6 +63,10 @@ pub struct Observer {
     /// Component filter; None matches any component (and despawn/message
     /// events, which carry no component or carry the message id instead).
     pub component: Option<u32>,
+    /// Entity filter (Bevy entity observer): None matches any
+    /// entity, Some(e) fires only for triggers on e (generation
+    /// included, so a reused slot never inherits observers).
+    pub entity: Option<Entity>,
     pub reaction: ObserverReaction,
 }
 
@@ -104,9 +114,26 @@ impl ObserverRegistry {
         component: Option<u32>,
         reaction: ObserverReaction,
     ) -> u32 {
+        self.add_for_entity(event, component, None, reaction)
+    }
+
+    /// As `add`, with an entity filter (Bevy entity observer).
+    pub fn add_for_entity(
+        &mut self,
+        event: ObserverEvent,
+        component: Option<u32>,
+        entity: Option<Entity>,
+        reaction: ObserverReaction,
+    ) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        self.observers.push(Observer { id, event, component, reaction });
+        self.observers.push(Observer {
+            id,
+            event,
+            component,
+            entity,
+            reaction,
+        });
         id
     }
 
@@ -131,12 +158,16 @@ impl ObserverRegistry {
         &self,
         event: ObserverEvent,
         component: Option<u32>,
+        entity: Option<Entity>,
     ) -> Vec<Observer> {
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < self.observers.len() {
             if let Some(observer) = self.observers.get(i) {
-                if observer.event == event && component_matches(observer.component, component) {
+                if observer.event == event
+                    && component_matches(observer.component, component)
+                    && entity_matches(observer.entity, entity)
+                {
                     out.push(*observer);
                 }
             }
@@ -175,6 +206,11 @@ pub fn validate_observer(
             return Err(EcsError::ObserverComponentFilterOnMessage(message));
         }
     }
+    if let ObserverEvent::Custom(custom) = event {
+        if component.is_some() {
+            return Err(EcsError::ObserverComponentFilterOnCustom(custom));
+        }
+    }
     if let Some(component_id) = component {
         if !registry.has_component(component_id) {
             return Err(EcsError::UnknownComponentId(component_id));
@@ -192,5 +228,152 @@ fn component_matches(filter: Option<u32>, actual: Option<u32>) -> bool {
     match filter {
         None => true,
         Some(wanted) => actual == Some(wanted),
+    }
+}
+
+fn entity_matches(filter: Option<Entity>, actual: Option<Entity>) -> bool {
+    match filter {
+        None => true,
+        Some(wanted) => actual == Some(wanted),
+    }
+}
+
+// World observer surface (split from world.rt, which hit the
+// 1000-line cap; same impl, observer.rs analogue).
+impl World {
+    // -- observers ------------------------------------------------------
+
+    /// Register an observer; every id it mentions is validated
+    /// against the registry first (see `validate_observer`), so an
+    /// unknown component/message/reaction id fails here instead of
+    /// silently never firing. On error nothing is registered.
+    pub fn add_observer(
+        &mut self,
+        event: ObserverEvent,
+        component: Option<u32>,
+        reaction: ObserverReaction,
+    ) -> EcsResult<u32> {
+        validate_observer(&self.registry, event, component, reaction)?;
+        Ok(self.observers.add(event, component, reaction))
+    }
+
+    /// Entity-targeted observer (Bevy `entity.observe`): fires
+    /// only for triggers on `entity`. Registering on a dead or
+    /// stale-generation entity fails loudly instead of silently
+    /// never firing.
+    pub fn add_observer_for_entity(
+        &mut self,
+        entity: Entity,
+        event: ObserverEvent,
+        component: Option<u32>,
+        reaction: ObserverReaction,
+    ) -> EcsResult<u32> {
+        if !self.is_alive(entity) {
+            return Err(EcsError::EntityNotAlive {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        validate_observer(&self.registry, event, component, reaction)?;
+        Ok(self
+            .observers
+            .add_for_entity(event, component, Some(entity), reaction))
+    }
+
+    /// Fire a custom event (Bevy `world.trigger` / `On<E>`):
+    /// matching Custom observers run immediately in registration
+    /// order and land in the dispatch log. `entity` None is a
+    /// global trigger (entity-targeted observers do not match);
+    /// a dead target fails loudly.
+    pub fn trigger_custom(
+        &mut self,
+        custom: u32,
+        entity: Option<Entity>,
+    ) -> EcsResult<()> {
+        if let Some(target) = entity {
+            if !self.is_alive(target) {
+                return Err(EcsError::EntityNotAlive {
+                    index: target.index(),
+                    generation: target.generation(),
+                });
+            }
+        }
+        self.fire_observers(ObserverEvent::Custom(custom), entity, None)
+    }
+
+    pub fn remove_observer(&mut self, id: u32) -> bool {
+        self.observers.remove(id)
+    }
+
+    /// Drain the observer trigger log for host-side dispatch.
+    pub fn drain_observer_log(&mut self) -> Vec<ObserverRecord> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.observer_log.len() {
+            if let Some(record) = self.observer_log.get(i) {
+                out.push(*record);
+            }
+            i = i.saturating_add(1);
+        }
+        self.observer_log.clear();
+        out
+    }
+
+    pub(crate) fn fire_observers(
+        &mut self,
+        event: ObserverEvent,
+        entity: Option<Entity>,
+        component: Option<u32>,
+    ) -> EcsResult<()> {
+        let matching = self.observers.matching(event, component, entity);
+        if matching.is_empty() {
+            return Ok(());
+        }
+        if self.observer_depth >= MAX_OBSERVER_DEPTH {
+            return Err(EcsError::ObserverRecursionLimit);
+        }
+        self.observer_depth = self.observer_depth.saturating_add(1);
+        let mut result = Ok(());
+        let mut i = 0usize;
+        while i < matching.len() {
+            if let Some(observer) = matching.get(i) {
+                self.observer_log.push(ObserverRecord {
+                    observer_id: observer.id,
+                    event,
+                    entity,
+                    component,
+                    tick: self.tick.get(),
+                });
+                let step = match observer.reaction {
+                    ObserverReaction::None => Ok(()),
+                    ObserverReaction::MarkDirty(reason) => match entity {
+                        Some(target) => {
+                            if self.is_alive(target) {
+                                match self.mark_dirty(target, reason, false) {
+                                    Ok(_) => Ok(()),
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => Ok(()),
+                    },
+                    ObserverReaction::SendMessage(message) => {
+                        match self.send_message(message, entity, 0) {
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                if step.is_err() {
+                    result = step;
+                    break;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.observer_depth = self.observer_depth.saturating_sub(1);
+        result
     }
 }
