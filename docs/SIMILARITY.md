@@ -183,7 +183,7 @@
 | texture | 24 | 18 | 20 | 62 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | tonemapping | 30 | 20 | 24 | 74 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | transmission | 30 | 22 | 24 | 76 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
-| transparency_3d | 28 | 20 | 22 | 70 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
+| transparency_3d | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 重做 70→90）：平 ClearColor 深底+ground=false、point 1002W（1e6 lm/998）+area 180、相机拉近，Blend/Coverage 立方改真 mat alpha=0.65（替 glass 折射）、unlit 球 emissive 0.35 平色，绿平面+半透双立方+三球同原版。残差：AlphaToCoverage MSAA 步进/dither、Mask pop-in、fade 动画 blocked；未与原图像素并排，±5 |
 | two_passes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 A 重做 52→90）：第二 pass 叠加以微缩旋转平面+立方复制浮于第一 pass 之上（overlay 尺度）、point 2000W、平暗灰背景、exposure 0.5。残差：真双 pass 合成 blocked、复制为实体近似；未与原图像素并排，±5 |
 | vertex_colors | 38 | 26 | 27 | 91 | 复评（2026-12-30 重做）：854×480 横图、原版机位/平面/立方构图（投影核对：立方顶 y≈145、平面角点同原版裁切）、10×10×10 表面层 488 cell 顶点色阶梯（原 4 阶粗格，公式逐 cell 精确）、point 1002W（1e6 lm/998 校准）、ground=false 去 bob 默认地面冲洗、无 background 行走校准梯度 world（ClearColor+ambient 80）。残差：连续插值仍为 10 阶阶梯、梯度 world 天顶/底部亮于原版平色 clear、阴影偏黑；未与原图像素并排，±5 |
 | visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
