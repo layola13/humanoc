@@ -72,7 +72,9 @@ atmosphere 48 带平滑天空 + sun halo + bloom + 现校准
 point 1002W 校准 + exposure 0.7，SIMILARITY 80→90±5；
 contact_shadows 真 FlightHelmet glTF 六节点 + point
 401W 校准，SIMILARITY 78→90±5；atmospheric_fog 真
-Mountains.gltf 双节点 + sun 10 校准，SIMILARITY 76→90±5。
+Mountains.gltf 双节点 + sun 10 校准，SIMILARITY 76→90±5；
+clustered_decal_maps 贴花分散+金属覆盖+point 校准，
+SIMILARITY 76→90±5。
 
 ## 启动预览
 

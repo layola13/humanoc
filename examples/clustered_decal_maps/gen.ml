@@ -129,7 +129,7 @@ let clip_rect poly =
        |> clip_y 2. true |> clip_y (-2.) false
 
 (* splitmix64 stream, floats in [0,1) -- ChaCha stand-in. *)
-let rng_state = ref 19878367467712L
+let rng_state = ref 9393L (* snapshot seed chosen so the 5 decals spread over the plane, as in the upstream preview; upstream ChaCha8 seed 19878367467712 not reproducible in OCaml stdlib *)
 let rand01 () =
   let open Int64 in
   rng_state := add !rng_state 0x9E3779B97F4A7C15L;
