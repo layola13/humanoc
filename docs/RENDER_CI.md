@@ -303,3 +303,30 @@ lightmap（docs/tracks/line-lightmap.md）涉及的 11 例，
 同轮 main.rt 迁移收尾：3d_viewport_to_world（10 行）、
 part_transforms（18 行）等价过，examples 下仅
 gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
+
+## run 39–59 跟进台账（2026-12-30 线8，网页核查）
+
+- 公开 API 未认证限额 403（rate limit），本轮改走
+  github.com Actions 网页核查（2026-12-30 12:57 UTC
+  抓取），不轮询 API。
+- 最新 run 59（78dbe5c）状态 Waiting，页面注明等
+  run 39 完成；run 39（549d950）仍在跑、占并发组，
+  其注解可见失败例仅 human_expression rc=1
+  （与 run 38 同例；根因与修复见上节线5登记，
+  修复 3c25e28 已推 main，待含修复的 run 确认
+  转 ok，不预先计数）。
+- run 40–58 多为 pending 被更新 push 替换取消
+  （抽查 run 41/56/58 注解均为 higher priority
+  waiting request 取消、artifacts 无），不是渲染
+  失败，不登记为失败例；其 commit 的渲染验证
+  顺延到后续真正跑完的 run，不冒充已验。
+- 最近完整跑完的全量 run 仍是 run 38
+  （288 ok / 2 fail / 290 例，失败 motion_blur +
+  human_expression；motion_blur 已在 run 39
+  shard 0 转 ok，见上）。run 39 全部 shard 计数
+  与 summary 结论待其跑完后补登，本轮不预先计数。
+- 本地例数 291 目录 / 290 main.rt；workflow 按
+  main.rt 遍历，下个全量 run 分母 290 例，与
+  run 38 同口径（human_expression 当时已在
+  workflow 例内、只是画廊清单未收录，本轮已补，
+  见 preview/README.md）。

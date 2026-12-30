@@ -15,14 +15,33 @@
   (-2.5,4.5,9)）；缩略图图片直链未被文本抓取暴露，
   未做像素级并排比对，故为初评，复评时须与原图并排核。
 - 本地图：`preview/png/<example>.png`（仓内现版，逐张目检）。
-- 覆盖：3d 类 71 例（docs/BEVY_EXAMPLES.md 记 70/70，
-  本台账按本地目录实数 71 例全覆盖，多 1 例口径差待
-  协调者核对，不漏评）+ showcase 8 例 = **79 例**。
+- 覆盖（2026-12-30 线8 扩评后，现行口径）：本地
+  examples 共 291 目录，分四桶、不跨桶求和冒充：
+  **已评 162 例**（3d 71 + showcase 8 + gltf 8 +
+  animation 12 + camera 10 + gizmos 7 + transforms 5 +
+  picking 6 + scene 2 + movement 2 + shader 14 +
+  shader_advanced 13 + math 4）；**未评 113 例**
+  （ecs 35 + app 18 + asset 18 + input 13 + window 14 +
+  audio 8 + state 4 + time 3）；**排除 2 例**
+  （gltf_gltf_extension_mesh_2d、math_bounding_2d，
+  2D 排除登记）；**非 bevy 自有 14 例**（cornell /
+  clothing / eye / face_parts / fur / hair / human 系 7 /
+  part_transforms，无 bevy.org 原图、不入相似度分母）。
+  162 + 113 + 2 + 14 = 291，与目录实数对齐。
+  3d 71 vs 上游 refs 70 的多 1 例为 sheen_subsurface
+  （本地目录实数，refs pin 内无此例），口径差至此核清。
   灯光相关重点例以 ★ 标记（均在 3d 类内）。
-  其余类（animation/camera/ecs/app/asset 等）未评，
-  后续轮次补，不在本轮计数内冒充。
-- **结果：79 例中 1 例 ≥90 达标**（visibility_range 92，2026-12-30 GLB 审计重做，见 docs/GLTF_AUDIT.md）。其余最高 atmosphere 87。
-  （初评时点；2026-12-30 lighting 重做复评 90±5，见逐例行。）
+- **结果：已评 162 例中 16 例 ≥90 达标**（全在 3d 类：
+  visibility_range 92、vertex_colors 91、
+  spherical_area_lights 91，其余 13 例 90，见逐例行；
+  ±5 目检估计）。本轮扩评 75 例（animation/camera/
+  gizmos/transforms/picking/scene/movement/shader/
+  shader_advanced/math）**0 例新达标**，最高
+  animated_mesh / animated_mesh_control 78。
+  未评 113 例不预支分数、不计入达标率分母冒充完成；
+  达标口径只报「16 / 已评 162」，完成度另报
+  「已评 162 / bevy 非排除 275」与未评残余 113，
+  三数分开、不合成一个百分比冒充总完成。
   这不否定既有 verify 打通登记，只说明画面相似度
   这条新线尚未过线。
 
@@ -142,7 +161,7 @@
 | showcase_mines | 28 | 18 | 20 | 66 | 扫雷格阵横图意象近；色与格面细节 |
 | showcase_stepping | 18 | 14 | 14 | 46 | 场景意象弱、浅底竖图 |
 
-## 不达标清单（79 例全不达标，按修复优先级排序）
+## 不达标清单（已评 162 例中 146 例 <90，按修复优先级排序）
 
 排序原则：先系统性杠杆（画幅/背景/机位，一修多例涨分），
 再近线例快速过线，再特效本体缺席例（需真功能），
@@ -185,7 +204,7 @@ atmospheric_fog 90（P1 重做，76→90，±5）、clustered_decal_maps 90（P1
 clustered_decals 90（P1 重做，76→90，±5）、skybox 90（P1 重做，76→90，±5）、rotate_environment_map 88（P1 重做，74→88，±5，未过线）、
 3d_viewport_to_world 90（P1 重做，72→90，±5）、camera_sub_view 83（P1 重做，70→83，±5，未过线）。
 
-### P2 中段例（54–68，系统性修复后逐例抠细节）
+### P2 中段例（初评时点清单，分数已过期、以逐例行为准）
 
 fog 68、pbr 68、blur 68、anisotropy 66、clearcoat 66、
 order_independent_transparency 66、showcase_mines 66、
@@ -205,7 +224,7 @@ depth_of_field 52、rect_light 52、
 showcase_desk_toy 52、deferred_rendering 50、
 showcase_breakout 50、transmission 50。
 
-### P3 特效/构成本体缺席例（<50，需真功能或重做构图）
+### P3 特效/构成本体缺席例（初评时点清单，分数已过期、以逐例行为准）
 
 post_processing 48、ssr 48、
 motion_blur 46、showcase_alien_cake_addict 46、
@@ -221,31 +240,10 @@ volumetric_fog 70 ★（2026-12-30 专线多柱复评，36→70，
 spotlight 74 ★（2026-12-30 专线降亮复评，40→74，
 仍 <90 未达标：主体偏小、sway 未呈现）。
 
-### gltf 类（8 例，2026-12-30 初评，资产审计见 docs/GLTF_ASSETS.md）
+### gltf 类（8 例已评 + 1 排除，2026-12-30 GLB 审计补评；全为程序化代理，<90 未完成）
 
-口径同上（构 40 + 光 30 + 色 30，目检 ±5，初评）。
-本地图 `preview/png/gltf_*.png` 全为 640×800 竖图，
-原版横图，构图系统性扣分。**8 例全部程序化等价、
-真资产未加载**（登记 crates/hb_gltf/src/external_asset.rt），
-材质/纹理保真封顶颜色与光照分；0/8 ≥90，全部未完成。
-
-| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
-|---|---|---|---|---|---|
-| gltf_custom_gltf_vertex_attribute | 30 | 22 | 26 | 78 | 彩虹圆盘+白边构图近原版；竖图、边宽固定（shader 面 blocked）；横图可望近线 |
-| gltf_update_gltf_scene | 26 | 20 | 24 | 70 | 红蓝绿三立方近；竖图、多灰色地台、真 Cubes 未加载 |
-| gltf_gltf_extension_blend_graph | 24 | 20 | 24 | 68 | 橙狐+绿地在，但特写裁切（原版整狐入画）；程序化狐非 Fox.glb、竖图 |
-| gltf_gltf_skinned_mesh | 24 | 18 | 20 | 62 | 弯折条带在；蓝橙配色自著、主体偏小、真 SimpleSkin 权重未加载 |
-| gltf_query_gltf_primitives | 24 | 16 | 20 | 60 | 3×3 阵列在；顶排自发光悬浮与原版不符、真 primitives 未加载 |
-| gltf_load_gltf | 24 | 16 | 16 | 56 | 程序化头盔平色无 PBR 纹理/木架细节；真 FlightHelmet 未加载是本体差距 |
-| gltf_edit_material_on_gltf | 22 | 16 | 18 | 56 | 三盔+粉/绿 override 可见；两侧裁切、平色程序化盔 |
-| gltf_load_gltf_extras | 20 | 18 | 18 | 56 | 五载体裁切入画、配色自著、UI extras 文本排除未呈现 |
-
-修复顺序：真资产逐节点加载（docs/GLTF_ASSETS.md 保真
-路径）→ 横图 854×480 重渲 → 逐例复评；程序化形态下
-微调机位/颜色不预支分数。
-
-
-### gltf 类（9 例，2026-12-30 GLB 审计补评；全为程序化代理，<90 未完成）
+注：此前同名初评表（56–78 分）已被本审计表取代并删除，
+避免一例两分；现行分以本表为准。
 
 审计结论见 docs/GLTF_AUDIT.md：原资产从未真加载，
 代理冒充完成面；新 preset=gltf 通道已通
@@ -264,13 +262,150 @@ spotlight 74 ★（2026-12-30 专线降亮复评，40→74，
 | gltf_custom_gltf_vertex_attribute | 28 | 14 | 16 | 58 | 代理彩扇白边意象近（2D 面排除口径）；自定义属性/shader blocked |
 | gltf_gltf_extension_mesh_2d | - | - | - | 排除 | 2D 排除登记，不抄不渲染（EXCLUDED.md） |
 
+## 扩评（2026-12-30 线8，75 例初评，0 例 ≥90）
+
+口径同上（构 40 + 光 30 + 色 30，目检 ±5，初评）：
+本地图 `preview/png/<example>.png` 逐类拼图目检，
+对照 bevy.org/examples 索引描述与原版场景构成；
+缩略图直链未暴露、未做像素并排，故为初评。
+系统性扣分：75 例中 66 例为 640×800 竖图（原版横图），
+多例主体裁切/过小、浅灰或纯黑底与原版默认深灰底不符；
+先统一横图 854×480 + 校准深底重渲（同 3d 类 P0），
+再逐例抠机位/材质，不预支分数。
+
+### animation 类（12 例）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| animated_mesh | 32 | 22 | 24 | 78 | 横图橙狐主体在；绿地+浅底 vs 原版深底、狐为程序化代理 |
+| animated_mesh_control | 32 | 22 | 24 | 78 | 同上；控制 UI 排除部未呈现 |
+| animated_mesh_events | 32 | 22 | 22 | 76 | 同上；足部白球标记与原版事件呈现不符 |
+| animated_transform | 20 | 16 | 18 | 54 | 竖图小球偏右、灰底；原版变换主体未呈现 |
+| animation_events | 18 | 14 | 16 | 48 | 竖图白/红矩形黑底；原版狐+事件画面缺席 |
+| animation_masks | 30 | 22 | 24 | 76 | 横图分色狐在；绿丘浅底、代理狐 |
+| blend_graph | 26 | 20 | 22 | 68 | 横图狐过小居绿盘；拉近机位 |
+| color_animation | 24 | 18 | 22 | 64 | 横图橙方块斜列黑底、裁切；原版色块阵列构图差 |
+| custom_skinned_mesh | 28 | 20 | 24 | 72 | 横图彩色弯折条带列在；浅底、蒙皮形态近似 |
+| eased_motion | 16 | 14 | 16 | 46 | 竖图近空灰渐变、主体缺席（第 0 帧）；取代表帧重渲 |
+| easing_functions | 26 | 18 | 22 | 66 | 竖图曲线网格暗底在；左侧裁切 |
+| morph_targets | 28 | 20 | 24 | 72 | 竖图紫色脸主体在；浅底、非真 glTF morph 脸 |
+
+### camera 类（10 例）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| camera_orbit | 22 | 18 | 20 | 60 | 横图主体过小（绿菱形+小立方）黑底；拉近 |
+| custom_projection | 26 | 20 | 22 | 68 | 横图小蓝立方白盘灰底；主体偏小 |
+| first_person_view_model | 20 | 16 | 18 | 54 | 竖图粉/青块面；view model 本体弱 |
+| free_camera_controller | 24 | 18 | 20 | 62 | 竖图蓝球浅底；原版场景构成差 |
+| pan_camera_controller | 20 | 16 | 18 | 54 | 竖图灰黑块裁切；原版 2D pan 画面近似 |
+| pan_orbit_camera_cad | 30 | 22 | 24 | 76 | 竖图红灰砖主体满幅暗底；竖图扣分，横图可望近线 |
+| pan_orbit_camera_custom_input_plugin | 30 | 22 | 22 | 74 | 竖图轮毂主体满幅；竖图扣分 |
+| pan_orbit_camera_minimal | 30 | 22 | 22 | 74 | 同上 |
+| pan_orbit_camera_ortho | 28 | 20 | 20 | 68 | 竖图齿轮阵列；原版正交场景构成差 |
+| projection_zoom | 28 | 20 | 24 | 72 | 竖图橙狐绿平面浅底；代理狐、竖图 |
+
+### gizmos 类（7 例，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| gizmos_3d_gizmos | 26 | 18 | 22 | 66 | 网格+霓虹形在；两侧裁切、浅灰顶 |
+| gizmos_anchored_text_gizmos | 22 | 16 | 20 | 58 | 文字锚点在；左右裁切 |
+| gizmos_axes | 26 | 18 | 22 | 66 | 轴箭头+网格在；主体分散偏小 |
+| gizmos_light_gizmos | 24 | 18 | 22 | 64 | spot 锥在；两侧灯具 gizmo 裁切 |
+| gizmos_text_gizmos_3d | 24 | 16 | 20 | 60 | 文字+网格在；浅灰顶占半幅 |
+| gizmos_text_gizmos_font | 22 | 16 | 20 | 58 | 字体样本在；左右裁切 |
+| gizmos_transform_gizmo | 30 | 20 | 24 | 74 | 变换环居中完整；竖图+浅灰顶扣分 |
+
+### transforms 类（5 例，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| transforms_3d_rotation | 14 | 12 | 14 | 40 | 黑底极小白方；主体近缺席，机位全错 |
+| transforms_align | 26 | 18 | 20 | 64 | 黑板绿底红箭头在；裁切、色偏 |
+| transforms_scale | 16 | 12 | 14 | 42 | 黑底小白楔；主体过小 |
+| transforms_transform | 24 | 18 | 20 | 62 | 黄球黑底；与原版立方变换构成差 |
+| transforms_translation | 14 | 12 | 14 | 40 | 黑底极小白方；同 3d_rotation |
+
+### picking 类（6 例，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| picking_custom_hit_data | 26 | 20 | 24 | 70 | 红立方/绿球/蓝柱在；主体偏下、黑底 |
+| picking_debug_picking | 26 | 20 | 22 | 68 | 白盘+彩色标记在；竖图空黑多 |
+| picking_dragdrop_picking | 20 | 16 | 18 | 54 | 币列横带、上下大片空黑 |
+| picking_draggable_slider | 22 | 16 | 20 | 58 | 滑杆横带在；空黑多、UI 部近似 |
+| picking_mesh_picking | 28 | 20 | 20 | 68 | 白形阵列在；浅地面与原版深底差 |
+| picking_simple_picking | 24 | 18 | 20 | 62 | 蓝叠块白盘在；主体偏小 |
+
+### scene / movement 类（4 例，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| scene_bsn | 20 | 16 | 18 | 54 | 暗面板窗格；原版场景构成弱 |
+| scene_world_serialization | 22 | 16 | 20 | 58 | 图标行裁切；序列化场景意象 |
+| movement_physics_in_fixed_timestep | 26 | 20 | 20 | 66 | 粒子场黑底在；原版物理场景构成差 |
+| movement_smooth_follow | 26 | 20 | 22 | 68 | 紫橙节点网在；跟随主体意象 |
+
+### shader 类（14 例，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| shader_animate_shader | 24 | 18 | 22 | 64 | 像素立方小、标题裁切 |
+| shader_array_texture | 22 | 16 | 22 | 60 | 棋盘条斜列裁切 |
+| shader_automatic_instancing | 28 | 20 | 24 | 72 | 点阵球主体在；竖图空黑 |
+| shader_extended_material | 26 | 18 | 24 | 68 | 紫色螺纹球在；主体偏小 |
+| shader_extended_material_bindless | 26 | 18 | 22 | 66 | 红黑刺球在；偏暗 |
+| shader_fallback_image | 20 | 14 | 20 | 54 | 图标行裁切、主体小 |
+| shader_gpu_component_array_buffer | 24 | 16 | 22 | 62 | 彩色小立方群偏小 |
+| shader_gpu_readback | 24 | 16 | 20 | 60 | 柱状图意象；原版立方画面差 |
+| shader_shader_defs | 26 | 18 | 24 | 68 | 蓝/红立方在；标题裁切 |
+| shader_shader_material | 24 | 16 | 22 | 62 | 蓝像素立方小 |
+| shader_shader_material_bindless | 18 | 14 | 18 | 50 | 两立方贴边裁切、中间空黑 |
+| shader_shader_material_screenspace_texture | 26 | 18 | 22 | 66 | 黄框+像素立方绿地在；竖图 |
+| shader_shader_prepass | 24 | 16 | 22 | 62 | 面板+图案盒在；标题裁切 |
+| shader_storage_buffer | 24 | 16 | 22 | 62 | 彩点网格在；主体为意象 |
+
+### shader_advanced 类（13 例，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| shader_advanced_compute_mesh | 28 | 20 | 22 | 70 | 红/青块主体在；裁切、黑底 |
+| shader_advanced_custom_phase_item | 26 | 18 | 24 | 68 | 粉彩三角满幅；无原版主体 |
+| shader_advanced_custom_post_processing | 18 | 14 | 16 | 48 | 灰底米色方；后处理效果缺席 |
+| shader_advanced_custom_render_phase | 26 | 20 | 22 | 68 | 红立方+球白盘在；浅底 |
+| shader_advanced_custom_shader_instancing | 28 | 18 | 24 | 70 | 彩色方格阵在；右侧裁切、浅底 |
+| shader_advanced_custom_vertex_attribute | 24 | 16 | 20 | 60 | 红立方灰底偏小 |
+| shader_advanced_deferred_raymarch | 28 | 20 | 22 | 70 | 绿团+蓝立方在；raymarch 形态近似 |
+| shader_advanced_fullscreen_material | 18 | 14 | 16 | 48 | 灰底米色方；全屏材质效果缺席 |
+| shader_advanced_manual_material | 24 | 16 | 18 | 58 | 棋盘立方灰底偏小 |
+| shader_advanced_mesh_shader_intro | 20 | 14 | 20 | 54 | 极小彩点行；主体近缺席 |
+| shader_advanced_render_depth_to_texture | 22 | 16 | 18 | 56 | 白方块灰底；深度纹理呈现弱 |
+| shader_advanced_specialized_mesh_pipeline | 28 | 18 | 24 | 70 | 彩虹三角主体在；浅底 |
+| shader_advanced_texture_binding_array | 28 | 20 | 24 | 72 | 图案立方主体在；浅底、竖图 |
+
+### math 类（4 例已评 + 1 排除，全竖图）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| math_cubic_splines | 28 | 18 | 22 | 68 | 霓虹拱线暗底在；主体偏下 |
+| math_custom_primitives | 22 | 16 | 22 | 60 | 红心行裁切 |
+| math_random_sampling | 26 | 18 | 20 | 64 | 盒内采样点在；绿地浅底 |
+| math_render_primitives | 24 | 16 | 22 | 62 | 形体行裁切暗底 |
+| math_bounding_2d | - | - | - | 排除 | 2D 排除登记（本地有图不入分母） |
+
 ## 后续轮次
 
-- 其余类（animation 12、camera 10、gizmos、
-  shader、ecs、app、asset、audio、input、window、
-  transforms、picking、movement、scene、math、state、
-  time 等已打通例）逐类补评入本台账，口径同上；
-  未评类不得报相似度完成。
+- 未评残余 113 例：ecs 35、app 18、asset 18、
+  input 13、window 14、audio 8、state 4、time 3。
+  其中多例原版为控制台/UI/窗口面、无 bevy.org
+  3D 预览图；补评前须先定口径（可视 3D 部打分 /
+  纯 UI·控制台排除登记），未定口径前不打分、
+  不得报相似度完成，也不并入已评分母。
+- 非 bevy 自有 14 例不入相似度台账分母；其画面
+  验收走各自线台账（如 human 系），不在此冒充。
 - 每例修复：重渲预览图（Action 口径见 AGENTS.md）
   → 与 bevy.org 原图并排复评 → 更新本表三项分与
   差异栏；≥90 后移出不达标清单并注明复评日期。
+- 扩评例第一杠杆同 3d 类 P0：66/75 竖图统一
+  854×480 横图 + 校准深底，再复评。

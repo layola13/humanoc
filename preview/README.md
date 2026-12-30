@@ -1,15 +1,15 @@
 # preview/ — 示例预览画廊（bob 真渲染）
 
 这里是 humanoc 全部示例的静态预览。当前计数（2026-12-30 线6
-`human_full` 补图后核对）：examples 共 289 目录（288 例有 `main.rt`，
+`human_full` 补图后核对）：examples 共 291 目录（290 例有 `main.rt`，
 1 例 `gltf_gltf_extension_mesh_2d` 为 EXCLUDED 登记、无图）；
-`png/<example>.png` 画廊图 288 张，有 `main.rt` 的例已全覆盖
+`png/<example>.png` 画廊图 290 张，有 `main.rt` 的例已全覆盖
 （`human_full` 以 `MPFB_DATA` 指向 mpfb2 CC0 数据跑 gen.ml +
 Extract 等价校验后本地 bob 1.4 真渲染单帧补齐，见下表）；
-平铺 `preview/<example>.png` 图 12 张
-（10 张为 png/ 已有例的重复，另 `human_full_a.png` /
+平铺 `preview/<example>.png` 图 13 张
+（11 张为 png/ 已有例的重复，另 `human_full_a.png` /
 `human_full_b.png` 为线7 morph-fit 的 human_full A/B 对照图，
-非画廊例图、不计入 288）。预览图由 bob 真渲染生成，
+非画廊例图、不计入 290）。预览图由 bob 真渲染生成，
 不是截图拼贴，也不是外部模型渲染。
 本轮补图来源：Action render-examples run 1–10 均被新 push
 取消、无 artifact 可下载回仓，故 67 张缺图为本地 bob 1.4
@@ -22,9 +22,15 @@ verify ok 后入 `png/`）；本地单帧不冒充 Action 150 帧
 png/ 实际文件重建（examples_list/gallery/index 同步）；
 重建幂等（树未变不写文件、无时间戳 churn），并校验
 孤儿 png 与 traced 注册表/头注漂移，异常大声失败。
-2026-12-30 线8 重建校验：288 png / 1 missing
-（`gltf_gltf_extension_mesh_2d`，EXCLUDED 登记）/ 289 例，
-5 traced 注册，缺口清零口径为「有 main.rt 的 288 例全有图」。
+2026-12-30 线8 重建校验：290 png / 1 missing
+（`gltf_gltf_extension_mesh_2d`，EXCLUDED 登记）/ 291 例，
+8 traced 注册，缺口清零口径为「有 main.rt 的 290 例全有图」。
+同轮修复画廊不一致：`human_expression` 此前只有平铺
+`preview/human_expression.png`、缺 `png/` 图且不在
+examples_list/gallery 内，现将同一 bob 真渲染图
+（854×480，下表登记 verify ok）补入
+`preview/png/human_expression.png` 并重建画廊，
+examples_list/gallery/index 三处同步至 291 例。
 
 P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
 统一 854×480 横图 + 校准深底重渲入 png/（committed
@@ -94,7 +100,7 @@ instabox-port serve preview --port 9101
 然后在浏览器打开：
 
 - <http://localhost:9101/> — 入口页 `index.html`（three.js 画廊，见下）
-- <http://localhost:9101/gallery.html> — 图片画廊：288 张预览图按类别分组，
+- <http://localhost:9101/gallery.html> — 图片画廊：290 张预览图按类别分组，
   可按名字过滤；不依赖 WebGL，是最稳的看图入口
 - <http://localhost:9101/viewer.html> — 独立 GLB 查看器（拖放本地 `.glb`）
 
@@ -113,15 +119,15 @@ instabox-port serve preview --port 9101
 
 ## 内容
 
-- `png/<example>.png` — 288 张 bob 预览图（289 例中 288 例，1 例无图见下）。
-- `gallery.html` — 纯图片画廊（288 图 / 1 例无图），按类别分组、可过滤，
+- `png/<example>.png` — 290 张 bob 预览图（291 例中 290 例，1 例无图见下）。
+- `gallery.html` — 纯图片画廊（290 图 / 1 例无图），按类别分组、可过滤，
   无 WebGL 也能看。
 - `index.html` + `gallery.js` — three.js 交互画廊：加载导出的场景 GLB，
   支持 orbit、动画播放、工程自带相机；无 WebGL 时回退到静态 PNG。
   注意 GLB 不进仓（见下），本地没生成 GLB 时此页列表显示 pending，
   看图请用 `gallery.html`。
 - `viewer.html` + `viewer.js` — 独立拖放 GLB 查看器。
-- `examples_list.txt` — 289 例清单（画廊生成的数据源）。
+- `examples_list.txt` — 291 例清单（画廊生成的数据源）。
 - `logs/` — 每例的抽取（export）与渲染（png）日志。
 
 未出图 1 例（如实标注、不假造图）：
@@ -138,7 +144,7 @@ verify 仍交 Action（Action 无 MPFB 数据供给时该例登记待数据）�
 
 - 预览图来源：bob 真渲染（默认 `build/bob eval --fast`，工程自身
   相机/分辨率，动画取第 0 帧），日志在 `logs/<example>.png.log` 可核；
-  例外是下节登记的 6 例 traced 例，`--fast` 画不出其主体，必须走
+  例外是下节登记的 8 例 traced 例，`--fast` 画不出其主体，必须走
   路径追踪（`--spp` / `--no-fast`），不得用 drawn 帧冒充。
 - 场景 GLB 导出物**不进仓**（约 69 MB，生成产物不提交）；需要 three.js
   交互画廊时在本地用 `tools/preview/` 脚本重新生成到 `preview/*.glb`，
@@ -159,7 +165,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 ```
 
 - 同款口径：bob `--fast`、工程自身相机与分辨率、动画第 0 帧，与现有
-  288 张一致；不要用外部渲染、截图或占位图冒充。traced 例同款指
+  290 张一致；不要用外部渲染、截图或占位图冒充。traced 例同款指
   相机/分辨率/帧号同款、渲染模式按注册口径走路径追踪（下节），
   不是强行 `--fast`。
 - 出不了图的（缺外部数据、抽取不确定等）要在本文件「未出图」一节如实
