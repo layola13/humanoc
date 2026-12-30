@@ -86,3 +86,7 @@ tools/preview/gen_gallery.sh            # 从 preview/png 重建 gallery.html
 | [rotate_environment_map](../examples/rotate_environment_map/) | ![rotate_environment_map](rotate_environment_map.png) | verify ok (11 parts, 2 lights) |
 | [reflection_probes](../examples/reflection_probes/) | ![reflection_probes](reflection_probes.png) | verify ok (5 parts, 2 lights) |
 | [render_to_texture](../examples/render_to_texture/) | ![render_to_texture](render_to_texture.png) | verify ok (13 parts, 1 lights) |
+| [asset_web_asset](../examples/asset_web_asset/) | ![asset_web_asset](asset_web_asset.png) | verify ok (4 parts, 2 lights) |
+| [blend_graph](../examples/blend_graph/) | ![blend_graph](blend_graph.png) | verify ok (18 parts, 2 lights) |
+| [3d_viewport_to_world](../examples/3d_viewport_to_world/) | 预览图待补（verify 未过） | main.rt 已迁，本地等价 ok（10 语义行），渲染 verify 交 GitHub Action render-examples |
+| [part_transforms](../examples/part_transforms/) | 预览图待补（verify 未过） | main.rt 已迁，本地等价 ok（18 语义行），渲染 verify 交 GitHub Action render-examples |
