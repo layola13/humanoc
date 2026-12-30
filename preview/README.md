@@ -79,7 +79,9 @@ alpha+平暗灰背景，SIMILARITY 76→90±5；skybox
 heightfield 双山脊全景，SIMILARITY 76→90±5；
 rotate_environment_map pisa 立面+clearcoat，
 SIMILARITY 74→88±5（未过线）；3d_viewport_to_world
-sun 校准+光标环 emissive，SIMILARITY 72→90±5。
+sun 校准+光标环 emissive，SIMILARITY 72→90±5；
+camera_sub_view PiP 子视图面板，
+SIMILARITY 70→83±5（未过线）。
 
 ## 启动预览
 
