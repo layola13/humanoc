@@ -7,12 +7,12 @@
    Bevy y-up -> bob z-up: (x,y,z)->(x,-z,y), so centres below are
    scene Z-up (cube at scene (1.5,-1.5,0.51)).
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory
+   tools/hb_geometry.ml (hb_geometry cuboid); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored and regenerated each run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
-  Glb.write_box "cube.glb" (1.5, -1.5, 0.5) (1., 1., 1.) 0.;
+  Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
+  Hb_geometry.box_scene "cube.glb" (1.5, -1.5, 0.5) (1., 1., 1.) 0.;
   print_endline "camera_orbit: 2 glb parts written"
