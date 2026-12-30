@@ -57,6 +57,7 @@ P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
 线8 相似度重做批3（2026-12-30）：math_cubic_splines/movement_physics_in_fixed_timestep 89→90（相机拉近/后撤长焦），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x2；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
 线4 残余攻坚C（2026-12-30）：3d 未达标字母序第9-12例 light_probe_blending 72→90、light_textures 64→90、mixed_lighting 74→90、pbr 82→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x4；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
 线7 相似度重做批1（2026-12-30）：animation_events 80→90、pan_camera_controller 84→90、color_animation/first_person_view_model/pan_orbit_camera_ortho 86→90、animated_transform 87→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
+transforms 白片硬伤修复（2026-12-30 线3）：3d_rotation/scale/transform/translation sun 5→2.5（10000/998=10，-2 档，白立方/黄球面差恢复）、align area fill 250→80（船体顶面去白片，point 1002W 不变），本地 bob 854×480 单帧重渲入 png/ verify ok x5、Extract 等价 ok x5，SIMILARITY 维持 90±5 x5；150 帧视频仍交 Action。
 animated_mesh 真狐狸重做（2026-12-30）：程序化代理狐删除，真 Fox.glb（钉版 size/MD5 校验、CC0+CC-BY credit）preset=gltf 加载，本地 bob 854×480 单帧重渲入 png/animated_mesh.png verify ok、Extract 等价 ok；skin/run clip 未导入（bind pose）登记 blocked，150 帧视频仍交 Action，分数见 docs/SIMILARITY.md。
 校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
 参数已改，旧预览图不代表新画面，待 Action 重渲

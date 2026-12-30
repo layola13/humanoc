@@ -372,11 +372,11 @@ depth_to_texture 88）。历史演进：初评 0
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| transforms_3d_rotation | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 40）：854×480 横图、ClearColor background 1.7、sun 5（10000 lux/998=10，-1 档 tonemap 补偿）、clip 起始 30° 代表帧三面可见。残差：连续旋转以摆动近似、白面偏平；未与原图像素并排，±5 |
-| transforms_align | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 64）：854×480 横图、绿平面+浅灰 speeder stand-in（原 steel/glass 在 bob 近黑改 matte）+红/白对齐箭头、原版机位、point 1002W 校准、ClearColor background 1.4。残差：glTF 资产 stand-in、种子随机目标未复现、交互排除；未与原图像素并排，±5 |
-| transforms_scale | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 42）：854×480 横图、ClearColor background 1.7、sun 5 校准补偿、中周期 scale 姿态。残差：scale 循环静态冻结；未与原图像素并排，±5 |
-| transforms_transform | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 62）：854×480 横图、ClearColor background 1.7、sun 5 校准补偿、orbit 起始 35° 白立方在黄球旁可见。残差：球缩放/连续 orbit blocked；未与原图像素并排，±5 |
-| transforms_translation | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 40）：854×480 横图、ClearColor background 1.7、sun 5 校准补偿、白立方巡逻端点帧。残差：直道巡逻以钟摆弧近似；未与原图像素并排，±5 |
+| transforms_3d_rotation | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 40）：854×480 横图、ClearColor background 1.7、sun 2.5（10000/998=10，-2 档：sun5 白面全白白片硬伤修复，面差恢复）、clip 起始 30° 代表帧三面可见。残差：连续旋转以摆动近似、白面偏平；未与原图像素并排，±5 |
+| transforms_align | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 64）：854×480 横图、绿平面+浅灰 speeder stand-in（原 steel/glass 在 bob 近黑改 matte）+红/白对齐箭头、原版机位、point 1002W 校准+area fill 250→80（船体顶面白片修复）、ClearColor background 1.4。残差：glTF 资产 stand-in、种子随机目标未复现、交互排除；未与原图像素并排，±5 |
+| transforms_scale | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 42）：854×480 横图、ClearColor background 1.7、sun 2.5 白片修复（-2 档）、中周期 scale 姿态。残差：scale 循环静态冻结；未与原图像素并排，±5 |
+| transforms_transform | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 62）：854×480 横图、ClearColor background 1.7、sun 2.5 白片修复（黄球去过曝）、orbit 起始 35° 白立方在黄球旁可见。残差：球缩放/连续 orbit blocked；未与原图像素并排，±5 |
+| transforms_translation | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 40）：854×480 横图、ClearColor background 1.7、sun 2.5 白片修复、白立方巡逻端点帧。残差：直道巡逻以钟摆弧近似；未与原图像素并排，±5 |
 
 ### picking 类（6 例）
 
