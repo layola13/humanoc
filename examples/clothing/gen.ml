@@ -9,9 +9,11 @@
    stand in one scene wearing the same garment, so the transfer
    is measurable in one frame: hb_cli prints bind-distance
    stats, the round-trip error on A, the signed garment-to-skin
-   distance per bake (negative = skin poking through), and the
-   torso-width widening A -> B (--expect-widen fails loudly if
-   the transferred garment did not widen).
+   distance per bake (negative = skin poking through), the hem
+   lowest point + ankle-band coverage (bake fails loudly on
+   droop-to-foot / coverage hole), and the torso-width widening
+   A -> B (--expect-widen fails loudly if the transferred
+   garment did not widen).
 
    This file only locates hb_cli and the CC0 data tree, holds
    the A/B presets and the ease override, and spawns four hb_cli
@@ -22,7 +24,8 @@
    tools/humanoc.ml runs gen.ml); a missing/stale binary fails
    loudly, never falls back to a local reimplementation.
 
-   Garment derivation (helper-tights shell projected onto A),
+   Garment derivation (helper-tights shell morphed with A by
+   shared topology, trouser hem clipped above the ankle),
    delete-verts recessing and garment solidification for bob
    Verify, and the registered approximations/blocked surfaces
    (no pattern drafting/seams/cloth simulation, rig=none) are

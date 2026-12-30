@@ -335,3 +335,69 @@ hair-studio/dynamics.js + locks/motion.js + curves.js holds。
 - 回退风险：未编译（任务禁令），语法/类型与探针期望值待
   协调者串行编译+测试暴露。已一致项（groom/103 皮肤/16
   模板/ease 式）未动。
+
+## clothing 裤腿穿模修复（2026-12-30，用户截图）
+
+症状：裤腿前踝开 slit 露皮、两侧垂到脚面如脚蹬、裤脚最低点
+z=-0.012 m（地面以下）。根因不在 mhclo 锚点转移（mhclo.rt/
+bake.rt 未动），在 hb_cli clothing.rt 的 authored shell 派生：
+旧法把 helper-tights 顶点经身体 bbox 归一化（x 跨度由臂展
+决定）再最近投影到绑定身体；绑定身体 A 腿距远窄于 base
+（踝外侧 |x| 0.183 vs base helper 0.259，映射点落在腿外侧
+约 60 mm），最近投影把腿管塌到外侧腿/脚面，前踝无覆盖、
+侧面顶点沿脚垂到鞋底。helper 原壳在 base 上前踝本是覆盖的
+（各高度带均有前侧顶点），是派生过程弄丢的。
+
+修复（衣物为外加 garment、不入皮；整身一张皮未动）：
+1. `SolvedBody::all_pos`（solve_human.rt）：全 19,158 顶点
+   morph 后位置（mpfb-base/1 索引、scene 帧）。helper 与身体
+   同拓扑同 morph，authored shell 按原顶点索引直取 morph 后
+   helper-tights，不再 bbox 归一化/投影塌管；仅 stand-off
+   沿最近绑定三角法向钳制 [2,30] mm（clamp 54→17）。
+2. 裤脚收口 `clip_hem`：腿管在裤脚平面 z=0.11 m（踝骨上方、
+   脚背约 0.07 m 之上，正常裤长）Sutherland-Hodgman 裁剪，
+   交点按壳边去重保流形环，solidify 缝合 boundary
+   （50→122 边，含两裤脚环）；hem 以下顶点 compact 掉、
+   不再带锚点。anchors 2674→2330，hem_cut_tris=864。
+3. 负向探针进 clothing-bake（A/B 每 bake 必跑，大声失败）：
+   裤脚最低点须在 [0.09,0.14] m；踝上 0.08 m 带内皮肤顶点
+   距衣物壳 ≤20 mm 覆盖率须 ≥95%；穿模 signed_min 门槛
+   -15 mm 收紧到 -4 mm。selftest 补 check_hem（旧 -0.012 与
+   中胫裁剪 0.20 均拒）+ clip_hem 形状/共享交点/空衣物拒。
+   实测负向：新 hb_cli bake 旧 fit 直接失败
+   `garment hem lowest z=-0.0100 m outside [0.09, 0.14]`。
+
+量测（A 瘦 muscle=0.15/weight=0.1，B 壮 0.9/0.9，同 ease
+4 mm；旧数同参数旧 hb_cli 复现）：
+
+| 量 | A 旧→新 | B 旧→新 |
+|---|---|---|
+| 裤脚最低 z (m) | -0.012→0.1098 | -0.012→0.1071 |
+| 衣物-皮肤 signed min (mm) | -1.1→+1.1 | -1.3→+2.1 |
+| signed mean (mm) | 9.6→9.9 | 9.5→9.9 |
+| 踝带覆盖率 | 前踝 58–70%*→100% (120/120) | 同左口径→100% (120/120) |
+| delete_verts | 3600→3892 | 3600→3892 |
+| torso width (m) | 0.402→0.404 | 0.452→0.437（仍 widen 过门） |
+
+*旧覆盖率为离线量测口径（recess 后身体顶点到最近衣物顶点
+≤35 mm，z 0.08–0.14 前侧带）；新为 bake 探针口径（真皮肤
+到最近衣物三角 ≤20 mm，z 0.11–0.19 带）。口径不同不冒充
+同口径差值；旧 fit 在新探针下先被裤脚门拦下，未取得同口径
+旧覆盖率。
+
+验证：干净 worktree（HEAD 5ffa531）hb_cli --unproved 编译
+ok、全量 selftest ok（含 hb_plugins_clothing 23、clothing
+hem/clip 探针）；clothing-fit/bake A/B 全过探针；bob 真渲染
+854x480 单帧 verify ok（5 parts, 2 lights，garment watertight
+bbox zmin A 0.1097/B 0.107），preview/png/clothing.png 更新
+（画廊 clothing 行已存在、指向该图，未重建画廊避免 stamp
+churn）。注：本地共享树 HEAD（5ffa531）hb_cli 编译缺
+hb_tasks 声明（他线 WIP），首验在隔离副本借其 WIP 编译；
+提交已 cherry-pick 到远程 main（572c8f7，hb_tasks 已入仓）
+并在该基线干净重编 + 全量 selftest ok，未带他线文件。
+
+残余：裤脚高度为固定 0.11 m（未随身高参数缩放，height
+参数大变时裤长比例漂移，探针带 [0.09,0.14] 兜底大声失败）；
+衣物仍为 fitted shell 近似（无版型/缝/布料模拟、rig=none，
+同既有登记）；袖口/领口无同类收口探针（本次只修裤脚，
+helper 袖管未见同型塌管，signed min 全身已为正）。
