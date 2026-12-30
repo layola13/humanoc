@@ -4,7 +4,13 @@
 
    Data (CC0 only, read-only, never vendored):
      $MPFB_DATA/rigs/standard/rig.default.json  (163 bones)
-   Default $MPFB_DATA = ~/workspace/refs/mpfb2/src/mpfb/data.
+   $MPFB_DATA when set (CI exports it, pointing at the pinned
+   CC0 fetch; set-but-wrong fails loudly, no silent fallback
+   to other data). Unset/empty, the local reference clone
+   ~/workspace/refs/mpfb2/src/mpfb/data is used only when the
+   rig file actually exists there; otherwise gen fails loudly
+   instead of reading a hardcoded home path that does not
+   exist on the runner (render run 24).
    Only the core body bones are extracted (23 declared: root,
    pelvis/spine/neck/head chain, left clavicle/arm/leg chains;
    fingers/toes/face bones are not declared in this example).
@@ -45,15 +51,32 @@ let pi = 4.0 *. atan 1.0
 (* ---------- mpfb rig extraction ---------- *)
 
 let rig_path =
-  let data =
-    match Sys.getenv_opt "MPFB_DATA" with
-    | Some d -> d
-    | None ->
-        (match Sys.getenv_opt "HOME" with
-         | Some home -> home ^ "/workspace/refs/mpfb2/src/mpfb/data"
-         | None -> fail "set $MPFB_DATA to the mpfb2 CC0 data directory")
+  let suffix = "/rigs/standard/rig.default.json" in
+  let nonempty key =
+    match Sys.getenv_opt key with
+    | Some value when value <> "" -> Some value
+    | _ -> None
   in
-  data ^ "/rigs/standard/rig.default.json"
+  match nonempty "MPFB_DATA" with
+  | Some data ->
+      let path = data ^ suffix in
+      if Sys.file_exists path then path
+      else
+        fail "$MPFB_DATA=%s has no rigs/standard/rig.default.json \
+              (point it at the mpfb2 CC0 data directory, \
+              src/mpfb/data)" data
+  | None ->
+      (match nonempty "HOME" with
+       | Some home ->
+           let local =
+             home ^ "/workspace/refs/mpfb2/src/mpfb/data" ^ suffix
+           in
+           if Sys.file_exists local then local
+           else
+             fail "mpfb2 CC0 rig data not found: set $MPFB_DATA \
+                   to the data directory (src/mpfb/data); local \
+                   default %s does not exist" local
+       | None -> fail "set $MPFB_DATA to the mpfb2 CC0 data directory")
 
 let read_file path =
   let ic =

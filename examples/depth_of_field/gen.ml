@@ -152,6 +152,14 @@ let () =
      #   --fast, unlike the other examples; full path tracing\n\
      #   at --spp 2 + denoise keeps 150 frames tractable\n\
      #   (spp16 probe frames took ~45 s each under load).\n\
+     #   Registered caliber, video AND preview still alike:\n\
+     #   --no-fast --spp 2, never --fast. GitHub Action run 24\n\
+     #   rendered every example --fast (per-example registry\n\
+     #   not landed yet) and this example failed fail-closed\n\
+     #   as expected: that is the caliber gap, not a scene\n\
+     #   defect. Do not claim Action render verify ok until\n\
+     #   the workflow passes --spp 2 for this example; local\n\
+     #   Extract equivalence is a separate, weaker claim.\n\
      # - DepthOfFieldExample.glb + CircuitBoardLightmap.hdr:\n\
      #   glTF/lightmap blocked, board approximated; shadow-\n\
      #   casting is bob path tracing's own.\n\
