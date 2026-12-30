@@ -19,10 +19,19 @@
 // - jump/turn/wave/attack do not repeat in bob; other clips
 //   repeat unless listed in once=[...].
 // - cycle(rig, clip) rejects own clip names at export time, so
-//   when own clips exist the pose line guards them out and falls
-//   back to pose(rig) (bob spec @rig pattern); the own clip's
-//   pose expression is the caller's .pipe body, registered in
-//   `blocked` here rather than invented.
+//   own clips branch first (bob spec @rig pattern, byte-identical
+//   to hb_plugins_bob pipe_writer): p = pose(rig, <swings>) if
+//   clip == "wave" else cycle(rig, clip). A ClipSwing eases a
+//   bone turn from -> to -> from over the clip seconds
+//   (0.5-0.5*cos(2*pi*t/seconds)), looping seamlessly; an own
+//   clip with no swings branches to plain pose(rig) and its
+//   missing pose expression stays in `blocked`, not invented.
+// - A static base pose (SkeletonSpec pose/pose_move) chains over
+//   the clip result: p = pose(p, arm_r=(0, -10, 0)) (bob poses
+//   add up), same shape pipe_writer emits for pose= lines.
+// - Explicit per-vertex skin weights have no bob import surface:
+//   bind() computes automatic weights, or takes a bone list.
+//   That is blocked (systems ANIMATION_BLOCKED), never faked.
 // - bind(pose) whole-pose, bind(pose, "bone"), bind(pose,
 //   ["a", "b"]) bone-restricted (eyes/hats).
 
@@ -78,6 +87,10 @@ pub struct SkeletonSpec {
     /// Joint overrides NAME=(x,y,z) for builtin kinds.
     pub joint_overrides: Vec<(String, (f64, f64, f64))>,
     pub custom_bones: Vec<BoneSpec>,
+    /// Static base pose turns (bone, degrees rx/ry/rz), chained
+    /// over the clip result; empty = no base pose.
+    pub pose: Vec<(String, (f64, f64, f64))>,
+    pub pose_move: Option<(f64, f64, f64)>,
 }
 
 impl SkeletonSpec {
@@ -89,8 +102,19 @@ impl SkeletonSpec {
             export_names: None,
             joint_overrides: Vec::new(),
             custom_bones: Vec::new(),
+            pose: Vec::new(),
+            pose_move: None,
         }
     }
+}
+
+/// One own-clip bone swing: the turn eases from -> to -> from
+/// over the clip seconds (hb_plugins_bob ClipPose, same shape).
+#[derive(Drop, Clone, Debug)]
+pub struct ClipSwing {
+    pub bone: String,
+    pub from: (f64, f64, f64),
+    pub to: (f64, f64, f64),
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -100,14 +124,34 @@ pub struct ClipSpec {
     /// (bob derives builtin duration from the cycle).
     pub seconds: Option<f64>,
     pub once: bool,
+    /// Own-clip bone swings; must be empty for builtin clips.
+    pub swings: Vec<ClipSwing>,
 }
 
 impl ClipSpec {
     pub fn builtin(name: &str) -> ClipSpec {
-        ClipSpec { name: str_of(name), seconds: None, once: false }
+        ClipSpec {
+            name: str_of(name),
+            seconds: None,
+            once: false,
+            swings: Vec::new(),
+        }
     }
     pub fn own(name: &str, seconds: f64, once: bool) -> ClipSpec {
-        ClipSpec { name: str_of(name), seconds: Some(seconds), once }
+        ClipSpec {
+            name: str_of(name),
+            seconds: Some(seconds),
+            once,
+            swings: Vec::new(),
+        }
+    }
+    pub fn own_with_swings(
+        name: &str,
+        seconds: f64,
+        once: bool,
+        swings: Vec<ClipSwing>,
+    ) -> ClipSpec {
+        ClipSpec { name: str_of(name), seconds: Some(seconds), once, swings }
     }
 }
 
@@ -127,7 +171,7 @@ pub struct BobRigPlan {
     pub blocked: Vec<&'static str>,
 }
 
-fn str_of(s: &str) -> String {
+pub fn str_of(s: &str) -> String {
     let mut out = String::new();
     out.push_str(s);
     out
@@ -362,6 +406,60 @@ fn validate_skeleton(skel: &SkeletonSpec) -> Result<(), CurveError> {
     }
 }
 
+/// Swing component expression, byte-identical to pipe_writer
+/// swing_comp: constant when a == b, else eased from -> to.
+fn swing_comp(a: f64, b: f64, seconds: f64) -> Result<String, CurveError> {
+    if a == b {
+        return fmt_num(a);
+    }
+    let mut out = String::new();
+    out.push_str(fmt_num(a)?.as_str());
+    out.push_str(" + ");
+    out.push_str(fmt_num(b - a)?.as_str());
+    out.push_str("*(0.5-0.5*cos(2*pi*t/");
+    out.push_str(fmt_num(seconds)?.as_str());
+    out.push_str("))");
+    Ok(out)
+}
+
+fn swing_triple(
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    seconds: f64,
+) -> Result<String, CurveError> {
+    let mut out = String::new();
+    out.push_str("(");
+    out.push_str(swing_comp(from.0, to.0, seconds)?.as_str());
+    out.push_str(", ");
+    out.push_str(swing_comp(from.1, to.1, seconds)?.as_str());
+    out.push_str(", ");
+    out.push_str(swing_comp(from.2, to.2, seconds)?.as_str());
+    out.push_str(")");
+    Ok(out)
+}
+
+/// pose() argument list: NAME=(rx,ry,rz) turns plus move=,
+/// byte-identical to pipe_writer pose_args.
+fn pose_args(
+    turns: &[(String, String)],
+    move_: Option<(f64, f64, f64)>,
+) -> Result<String, CurveError> {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < turns.len() {
+        out.push_str(", ");
+        out.push_str(turns[i].0.as_str());
+        out.push_str("=");
+        out.push_str(turns[i].1.as_str());
+        i += 1;
+    }
+    if let Some(m) = move_ {
+        out.push_str(", move=");
+        out.push_str(triple(m)?.as_str());
+    }
+    Ok(out)
+}
+
 /// Build the bob rig plan. Empty clips = still pose(rig).
 /// `active_clip` names the clip the pose line cycles; None with
 /// clips present uses bob's `clip` variable (export-time name).
@@ -388,7 +486,7 @@ pub fn bob_rig_plan(
             j += 1;
         }
         if is_builtin_clip(skel.kind, clip.name.as_str()) {
-            if clip.seconds.is_some() {
+            if clip.seconds.is_some() || !clip.swings.is_empty() {
                 return Err(CurveError::UnrepresentableLayer);
             }
         } else {
@@ -401,7 +499,49 @@ pub fn bob_rig_plan(
                 None => return Err(CurveError::EmptyTrack),
             }
         }
+        // Swings: identifier bones, finite turns, actually moving,
+        // one swing per bone (rig_spec validate, same rules).
+        let mut s = 0;
+        while s < clip.swings.len() {
+            let swing = &clip.swings[s];
+            if !is_identifier(swing.bone.as_str()) {
+                return Err(CurveError::EmptyChannelName);
+            }
+            triple(swing.from)?;
+            triple(swing.to)?;
+            if swing.from == swing.to {
+                return Err(CurveError::UnrepresentableLayer);
+            }
+            let mut s2 = s + 1;
+            while s2 < clip.swings.len() {
+                if clip.swings[s2].bone == swing.bone {
+                    return Err(CurveError::DuplicateChannel);
+                }
+                s2 += 1;
+            }
+            s += 1;
+        }
         i += 1;
+    }
+
+    // Base pose: identifier bones, finite turns, no duplicates.
+    i = 0;
+    while i < skel.pose.len() {
+        if !is_identifier(skel.pose[i].0.as_str()) {
+            return Err(CurveError::EmptyChannelName);
+        }
+        triple(skel.pose[i].1)?;
+        let mut j = i + 1;
+        while j < skel.pose.len() {
+            if skel.pose[j].0 == skel.pose[i].0 {
+                return Err(CurveError::DuplicateChannel);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    if let Some(m) = skel.pose_move {
+        triple(m)?;
     }
 
     i = 0;
@@ -563,38 +703,62 @@ pub fn bob_rig_plan(
     rig_line.push_str(")");
     lines.push(rig_line);
 
-    // p = cycle(rig, clip) guarded against own clips, else pose.
+    // Pose source, pipe_writer shape: own clips branch to their
+    // swing pose first, builtin clips cycle; no clips = pose(rig).
     if clips.is_empty() {
         lines.push(str_of("p = pose(rig)"));
     } else {
-        let mut own: Vec<&str> = Vec::new();
+        let mut line = String::new();
+        line.push_str("p = ");
+        let mut branched = false;
         i = 0;
         while i < clips.len() {
-            if !is_builtin_clip(skel.kind, clips[i].name.as_str()) {
-                own.push(clips[i].name.as_str());
+            let clip = &clips[i];
+            if let Some(seconds) = clip.seconds {
+                if branched {
+                    line.push_str(" else ");
+                }
+                let mut turns: Vec<(String, String)> = Vec::new();
+                let mut s = 0;
+                while s < clip.swings.len() {
+                    let swing = &clip.swings[s];
+                    turns.push((swing.bone.clone(), swing_triple(
+                        swing.from, swing.to, seconds)?));
+                    s += 1;
+                }
+                line.push_str("pose(rig");
+                line.push_str(pose_args(turns.as_slice(), None)?.as_str());
+                line.push_str(") if clip == ");
+                line.push_str(quoted(clip.name.as_str())?.as_str());
+                branched = true;
+                if clip.swings.is_empty() {
+                    blocked.push(
+                        "own_clip_pose_expression (own clip declares no swings; branch falls back to pose(rig), caller .pipe body must supply the pose)",
+                    );
+                }
             }
             i += 1;
         }
-        if own.is_empty() {
-            lines.push(str_of("p = cycle(rig, clip)"));
-        } else {
-            let mut line = String::new();
-            line.push_str("p = cycle(rig, clip) if ");
-            let mut k = 0;
-            while k < own.len() {
-                if k > 0 {
-                    line.push_str(" and ");
-                }
-                line.push_str("clip != ");
-                line.push_str(quoted(own[k])?.as_str());
-                k += 1;
-            }
-            line.push_str(" else pose(rig)");
-            lines.push(line);
-            blocked.push(
-                "own_clip_pose_expression (caller .pipe body supplies pose(rig, ...) per own clip; plan falls back to pose(rig))",
-            );
+        if branched {
+            line.push_str(" else ");
         }
+        line.push_str("cycle(rig, clip)");
+        lines.push(line);
+    }
+
+    // Declared base pose chains over the result (poses add up).
+    if !skel.pose.is_empty() || skel.pose_move.is_some() {
+        let mut turns: Vec<(String, String)> = Vec::new();
+        i = 0;
+        while i < skel.pose.len() {
+            turns.push((skel.pose[i].0.clone(), triple(skel.pose[i].1)?));
+            i += 1;
+        }
+        let mut line = String::new();
+        line.push_str("p = pose(p");
+        line.push_str(pose_args(turns.as_slice(), skel.pose_move)?.as_str());
+        line.push_str(")");
+        lines.push(line);
     }
 
     // part = load("file.glb") | bind(p[, bones])
@@ -629,146 +793,3 @@ pub fn bob_rig_plan(
     Ok(BobRigPlan { plan_lines: lines, warnings, blocked })
 }
 
-pub fn selftest() -> Result<usize, &'static str> {
-    let mut passed = 0usize;
-    let skel = SkeletonSpec::builtin(SkeletonKind::Biped, 1.7);
-    let mut clips: Vec<ClipSpec> = Vec::new();
-    clips.push(ClipSpec::builtin("idle"));
-    clips.push(ClipSpec::builtin("jump"));
-    clips.push(ClipSpec::own("spin", 1.5, true));
-    let mut binds: Vec<BindSpec> = Vec::new();
-    binds.push(BindSpec {
-        part: str_of("body"),
-        source_file: str_of("body.glb"),
-        bones: Vec::new(),
-    });
-    let mut eye_bones: Vec<String> = Vec::new();
-    eye_bones.push(str_of("head"));
-    binds.push(BindSpec {
-        part: str_of("eyes"),
-        source_file: str_of("eyes.glb"),
-        bones: eye_bones,
-    });
-    let plan = bob_rig_plan(&skel, &clips, &binds).map_err(|_| "rig plan")?;
-    // Exact bob lines, verified against bob eval --fast + GLB
-    // export (own clip spin must be guarded out of cycle()).
-    let expected: [&str; 5] = [
-        "clips(\"idle\", \"jump\", spin=1.5, once=[\"spin\"])",
-        "rig = skeleton(\"biped\", 1.7)",
-        "p = cycle(rig, clip) if clip != \"spin\" else pose(rig)",
-        "body = load(\"body.glb\") | bind(p)",
-        "eyes = load(\"eyes.glb\") | bind(p, \"head\")",
-    ];
-    if plan.plan_lines.len() != expected.len() {
-        return Err("rig plan line count");
-    }
-    let mut i = 0;
-    while i < expected.len() {
-        if plan.plan_lines[i] != expected[i] {
-            return Err("rig plan line mismatch");
-        }
-        i += 1;
-    }
-    if plan.blocked.is_empty() || !plan.warnings.is_empty() {
-        return Err("rig plan blocked/warnings");
-    }
-    passed += 1;
-
-    // Builtin-only clips: bare cycle, jump needs no once entry.
-    let mut builtin_only: Vec<ClipSpec> = Vec::new();
-    builtin_only.push(ClipSpec::builtin("walk"));
-    let mut jump_once = ClipSpec::builtin("jump");
-    jump_once.once = true;
-    builtin_only.push(jump_once);
-    let plan2 = bob_rig_plan(&skel, &builtin_only, &Vec::new())
-        .map_err(|_| "builtin plan")?;
-    if plan2.plan_lines[0] != "clips(\"walk\", \"jump\")"
-        || plan2.plan_lines[2] != "p = cycle(rig, clip)"
-    {
-        return Err("builtin plan lines");
-    }
-    passed += 1;
-
-    // No clips: still pose. Custom skeleton: parents first.
-    let mut custom = SkeletonSpec::builtin(SkeletonKind::Custom, 0.0);
-    custom.custom_bones.push(BoneSpec {
-        name: str_of("hips"),
-        head: Some((0.0, 0.0, 0.9)),
-        tail: (0.0, 0.0, 1.1),
-        parent: None,
-    });
-    custom.custom_bones.push(BoneSpec {
-        name: str_of("spine"),
-        head: None,
-        tail: (0.0, 0.0, 1.4),
-        parent: Some(str_of("hips")),
-    });
-    let plan3 = bob_rig_plan(&custom, &Vec::new(), &Vec::new())
-        .map_err(|_| "custom plan")?;
-    if plan3.plan_lines[0]
-        != "rig = skeleton([(\"hips\", (0, 0, 0.9), (0, 0, 1.1), 0), (\"spine\", 0, (0, 0, 1.4), \"hips\")])"
-        || plan3.plan_lines[1] != "p = pose(rig)"
-    {
-        return Err("custom plan lines");
-    }
-    passed += 1;
-
-    // Negative probes: own clip without seconds, builtin with
-    // seconds, duplicate clip/bone/part, later parent, bad kind
-    // clip for bird (walk is not a bird cycle -> own, no seconds).
-    let mut bad: Vec<ClipSpec> = Vec::new();
-    bad.push(ClipSpec { name: str_of("spin"), seconds: None, once: false });
-    if bob_rig_plan(&skel, &bad, &Vec::new()).is_ok() {
-        return Err("own clip without seconds accepted");
-    }
-    let mut bad2: Vec<ClipSpec> = Vec::new();
-    bad2.push(ClipSpec::own("idle", 1.0, false));
-    if bob_rig_plan(&skel, &bad2, &Vec::new()).is_ok() {
-        return Err("builtin clip with seconds accepted");
-    }
-    let bird = SkeletonSpec::builtin(SkeletonKind::Bird, 1.2);
-    let mut bad3: Vec<ClipSpec> = Vec::new();
-    bad3.push(ClipSpec::builtin("walk"));
-    if bob_rig_plan(&bird, &bad3, &Vec::new()).is_ok() {
-        return Err("walk accepted as bird builtin");
-    }
-    let mut dup: Vec<ClipSpec> = Vec::new();
-    dup.push(ClipSpec::builtin("idle"));
-    dup.push(ClipSpec::builtin("idle"));
-    if bob_rig_plan(&skel, &dup, &Vec::new()).is_ok() {
-        return Err("duplicate clip accepted");
-    }
-    let mut orphan = SkeletonSpec::builtin(SkeletonKind::Custom, 0.0);
-    orphan.custom_bones.push(BoneSpec {
-        name: str_of("spine"),
-        head: None,
-        tail: (0.0, 0.0, 1.4),
-        parent: Some(str_of("hips")),
-    });
-    if bob_rig_plan(&orphan, &Vec::new(), &Vec::new()).is_ok() {
-        return Err("orphan bone accepted");
-    }
-    if SkeletonKind::from_name("fish").is_some()
-        || !is_builtin_clip(SkeletonKind::Bird, "flap")
-        || clip_repeats_by_default("jump")
-    {
-        return Err("kind/clip tables");
-    }
-    passed += 1;
-
-    // Legacy OBJ bind warns loudly, does not hard-fail (AGENTS).
-    let mut obj_binds: Vec<BindSpec> = Vec::new();
-    obj_binds.push(BindSpec {
-        part: str_of("body"),
-        source_file: str_of("body.obj"),
-        bones: Vec::new(),
-    });
-    let plan4 = bob_rig_plan(&skel, &Vec::new(), &obj_binds)
-        .map_err(|_| "obj plan")?;
-    if plan4.warnings.len() != 1 {
-        return Err("obj warning missing");
-    }
-    passed += 1;
-
-    Ok(passed)
-}

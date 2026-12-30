@@ -1,0 +1,864 @@
+// ECS assembly operations over AnimColumns (ecs_columns.rt owns
+// the component manifest, typed columns and registration):
+// spawn character/target entities, play clip assets on them,
+// run the scheduled animation frame over the World, lower the
+// active clips to bob pipe lines, and register everything with
+// hb_app HumanApp. See ecs_columns.rt header for the full seam
+// contract and blocked surfaces.
+
+use hb_app::{AppError, HumanApp, ScheduleLabel, SystemDescriptor, SystemSet};
+use hb_ecs::component::{ComponentInfo, ResourceInfo, StorageType};
+use hb_ecs::entity::Entity;
+use hb_ecs::query::QuerySpec;
+use hb_ecs::tick::Tick;
+use hb_ecs::world::World;
+
+use crate::bob_rig::{
+    bob_rig_plan, is_builtin_clip, BindSpec, BobRigPlan, ClipSpec, ClipSwing,
+    SkeletonSpec,
+};
+use crate::curve::CurveError;
+use crate::ecs_columns::{
+    anim_components_registered, app_err, curve_err, ecs_err,
+    register_anim_components, str_of, AnimColumns, AssemblyError,
+    AssemblyResult, ANIMATED_BY_COMPONENT_ID, ANIMATION_CLIPS_RESOURCE,
+    ANIMATION_CLIPS_RESOURCE_ID, ANIMATION_PLAYER_COMPONENT_ID,
+    ANIMATION_TARGET_ID_COMPONENT_ID, ANIM_COMPONENTS, ANIM_COMPONENT_COUNT,
+    ANIM_OWNER, CHANNEL_VALUES_COMPONENT_ID,
+};
+use crate::layers::ChannelValues;
+use crate::player::{
+    AnimatedBy, AnimationClip, AnimationPlayer, AnimationTargetId,
+    RepeatAnimation,
+};
+use crate::systems::{AnimationEvent, ANIMATION_SYSTEMS};
+
+fn require_registered(world: &World) -> AssemblyResult<()> {
+    if anim_components_registered(world) {
+        Ok(())
+    } else {
+        Err(AssemblyError::new(
+            "animation components not registered in this World (call register_anim_components first)",
+        ))
+    }
+}
+
+fn desync(component: &str, entity: Entity) -> AssemblyError {
+    let mut msg = str_of("animation desync: presence without column value for ");
+    msg.push_str(component);
+    msg.push_str(" on entity ");
+    msg.push_str(format!("{}", entity.index()).as_str());
+    AssemblyError { message: msg }
+}
+
+/// Spawn the character entity carrying AnimationPlayer (bevy:
+/// commands.spawn(AnimationPlayer::default())). One player per
+/// entity is component semantics; insert_player on an entity
+/// that already has one replaces and reports was_present.
+pub fn spawn_player_entity(
+    world: &mut World,
+    columns: &mut AnimColumns,
+) -> AssemblyResult<Entity> {
+    require_registered(world)?;
+    let entity = world.spawn_empty();
+    columns.insert_player(world, entity, AnimationPlayer::new())?;
+    Ok(entity)
+}
+
+/// Spawn an animated part as a child entity of the player
+/// entity, carrying (AnimationTargetId, AnimatedBy,
+/// ChannelValues). The driving player must exist with a column
+/// value: dangling AnimatedBy is loud here, not a silent no-op
+/// in animate_targets.
+pub fn spawn_target_entity(
+    world: &mut World,
+    columns: &mut AnimColumns,
+    player_entity: Entity,
+    target_name: &str,
+) -> AssemblyResult<Entity> {
+    require_registered(world)?;
+    if columns.player(world, player_entity).is_none() {
+        return Err(AssemblyError::new(
+            "spawn target: player entity has no AnimationPlayer",
+        ));
+    }
+    let target_id = AnimationTargetId::from_name(target_name)
+        .map_err(|e| curve_err("spawn target name", e))?;
+    let entity = world.spawn_empty();
+    world
+        .set_parent(entity, Some(player_entity))
+        .map_err(|e| ecs_err("spawn target parent", e))?;
+    columns.insert_target_id(world, entity, target_id)?;
+    columns.insert_animated_by(world, entity, AnimatedBy(player_entity.to_bits()))?;
+    columns.insert_values(world, entity, ChannelValues::new())?;
+    Ok(entity)
+}
+
+/// bevy player.play(handle) on an ECS entity: resolve the clip
+/// asset by name, unknown asset or missing player fails loudly.
+/// Marks the player component changed so Changed queries see it.
+pub fn play_on_entity(
+    world: &mut World,
+    columns: &mut AnimColumns,
+    entity: Entity,
+    clip: &str,
+    repeat: RepeatAnimation,
+) -> AssemblyResult<()> {
+    require_registered(world)?;
+    let asset = match columns.clip(clip) {
+        Some(c) => c.clone(),
+        None => {
+            return Err(AssemblyError::new(
+                "play: unknown clip asset (add_clip first)",
+            ))
+        }
+    };
+    match columns.player_mut(world, entity) {
+        Some(p) => {
+            p.play(&asset).map_err(|e| curve_err("play clip", e))?;
+            match p.get_mut(clip) {
+                Some(a) => a.set_repeat(repeat),
+                None => return Err(AssemblyError::new("play: clip not active")),
+            }
+        }
+        None => {
+            return Err(AssemblyError::new(
+                "play: entity has no AnimationPlayer",
+            ))
+        }
+    }
+    world
+        .mark_component_changed(entity, ANIMATION_PLAYER_COMPONENT_ID)
+        .map_err(|e| ecs_err("play mark changed", e))?;
+    Ok(())
+}
+
+fn query_entities(world: &World, component: u32) -> AssemblyResult<Vec<Entity>> {
+    QuerySpec::since(world, Tick::ZERO)
+        .with(component)
+        .run(world)
+        .map_err(|e| ecs_err("animation query (register components first)", e))
+}
+
+/// One scheduled animation frame over the ECS World, manifest
+/// order: advance every AnimationPlayer entity by the fixed
+/// step dt (FixedUpdate/DynamicsSet; completion edges queue as
+/// AnimationEvents, player components marked changed), then
+/// sample every target entity from its player's active clips
+/// into its ChannelValues component (PostUpdate/DynamicsSet,
+/// bevy animate_targets shape; weighted normalized blend, no
+/// weighted active clip = empty values, never stale). Returns
+/// the number of targets sampled. One bad dt moves nothing;
+/// presence without a column value is a loud desync.
+pub fn run_ecs_animation_frame(
+    world: &mut World,
+    columns: &mut AnimColumns,
+    dt: f32,
+) -> AssemblyResult<usize> {
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(curve_err("animation frame dt", CurveError::NonFinite));
+    }
+    require_registered(world)?;
+
+    // advance_players: Query<&mut AnimationPlayer>.
+    let player_entities = query_entities(world, ANIMATION_PLAYER_COMPONENT_ID)?;
+    let mut pi = 0;
+    while pi < player_entities.len() {
+        let entity = player_entities[pi];
+        let mut names: Vec<String> = Vec::new();
+        match columns.player(world, entity) {
+            Some(p) => {
+                let active = p.active_animations();
+                let mut i = 0;
+                while i < active.len() {
+                    names.push(active[i].clip.clone());
+                    i += 1;
+                }
+            }
+            None => return Err(desync("AnimationPlayer", entity)),
+        }
+        let mut ni = 0;
+        while ni < names.len() {
+            let (completed, finished) = match columns.player_mut(world, entity) {
+                Some(p) => match p.get_mut(names[ni].as_str()) {
+                    Some(a) => {
+                        let done = a
+                            .advance(dt)
+                            .map_err(|e| curve_err("advance player", e))?;
+                        (done, a.just_finished())
+                    }
+                    None => (false, false),
+                },
+                None => return Err(desync("AnimationPlayer", entity)),
+            };
+            if completed {
+                columns.push_event(AnimationEvent {
+                    entity: entity.to_bits(),
+                    clip: names[ni].clone(),
+                    finished,
+                });
+            }
+            ni += 1;
+        }
+        world
+            .mark_component_changed(entity, ANIMATION_PLAYER_COMPONENT_ID)
+            .map_err(|e| ecs_err("advance mark changed", e))?;
+        pi += 1;
+    }
+
+    // animate_targets: Query<(&AnimationTargetId, &AnimatedBy,
+    // &mut ChannelValues)>.
+    let target_entities = query_entities(world, ANIMATED_BY_COMPONENT_ID)?;
+    let mut sampled = 0usize;
+    let mut ti = 0;
+    while ti < target_entities.len() {
+        let entity = target_entities[ti];
+        if columns.target_id(world, entity).is_none() {
+            return Err(desync("AnimationTargetId", entity));
+        }
+        let player_entity = match columns.animated_by_of(world, entity) {
+            Some(by) => Entity::from_bits(by.0),
+            None => return Err(desync("AnimatedBy", entity)),
+        };
+        let mut actives: Vec<(String, f32, f32)> = Vec::new();
+        match columns.player(world, player_entity) {
+            Some(p) => {
+                let active = p.active_animations();
+                let mut i = 0;
+                while i < active.len() {
+                    actives.push((
+                        active[i].clip.clone(),
+                        active[i].seek_time(),
+                        active[i].weight(),
+                    ));
+                    i += 1;
+                }
+            }
+            None => {
+                return Err(AssemblyError::new(
+                    "animate_targets: AnimatedBy player has no AnimationPlayer",
+                ))
+            }
+        }
+        let mut sums: Vec<(String, f32, f32)> = Vec::new();
+        let mut ai = 0;
+        while ai < actives.len() {
+            let (name, seek, weight) = &actives[ai];
+            if *weight > 0.0 {
+                let asset = match columns.clip(name.as_str()) {
+                    Some(c) => c.clone(),
+                    None => {
+                        return Err(AssemblyError::new(
+                            "animate_targets: active clip missing from asset store",
+                        ))
+                    }
+                };
+                let values = asset
+                    .sample_all(*seek)
+                    .map_err(|e| curve_err("sample clip", e))?;
+                let mut ei = 0;
+                while ei < values.entries.len() {
+                    let (channel, value) = &values.entries[ei];
+                    let mut found = false;
+                    let mut si = 0;
+                    while si < sums.len() {
+                        if sums[si].0 == *channel {
+                            sums[si].1 += weight * value;
+                            sums[si].2 += weight;
+                            found = true;
+                        }
+                        si += 1;
+                    }
+                    if !found {
+                        sums.push((channel.clone(), weight * value, *weight));
+                    }
+                    ei += 1;
+                }
+            }
+            ai += 1;
+        }
+        let mut values = ChannelValues::new();
+        let mut si = 0;
+        while si < sums.len() {
+            if sums[si].2 > 0.0 {
+                values
+                    .entries
+                    .push((sums[si].0.clone(), sums[si].1 / sums[si].2));
+            }
+            si += 1;
+        }
+        match columns.values_mut(world, entity) {
+            Some(slot) => *slot = values,
+            None => return Err(desync("ChannelValues", entity)),
+        }
+        world
+            .mark_component_changed(entity, CHANNEL_VALUES_COMPONENT_ID)
+            .map_err(|e| ecs_err("sample mark changed", e))?;
+        sampled += 1;
+        ti += 1;
+    }
+    Ok(sampled)
+}
+
+/// Despawn an entity subtree (character + part children) and
+/// clear every animation column slot it held, so no column
+/// keeps a dangling value for the reused index. Returns the
+/// despawned entities.
+pub fn despawn_animation_entity(
+    world: &mut World,
+    columns: &mut AnimColumns,
+    entity: Entity,
+) -> AssemblyResult<Vec<Entity>> {
+    let gone = world
+        .despawn_recursive(entity)
+        .map_err(|e| ecs_err("despawn animation entity", e))?;
+    let mut i = 0;
+    while i < gone.len() {
+        columns.clear_entity_slots(gone[i]);
+        i += 1;
+    }
+    Ok(gone)
+}
+
+/// Lower an ECS player entity's active clips to the bob pipe
+/// plan: clips() declaration first, skeleton, swing/cycle pose
+/// branch, base pose, bind lines (bob_rig_plan). Bob builtin
+/// cycles lower by name; own clips carry the asset duration
+/// (once unless RepeatAnimation::Forever) plus the caller's
+/// bone swings for that clip name (declared clippose shape;
+/// scalar AnimationClip tracks have no bone surface, a swingless
+/// own clip stays in the plan's blocked list). Unknown player
+/// or missing clip asset is loud.
+pub fn bob_plan_for_entity(
+    world: &World,
+    columns: &AnimColumns,
+    entity: Entity,
+    skel: &SkeletonSpec,
+    binds: &[BindSpec],
+    swings_by_clip: &[(String, Vec<ClipSwing>)],
+) -> AssemblyResult<BobRigPlan> {
+    let player = match columns.player(world, entity) {
+        Some(p) => p,
+        None => {
+            return Err(AssemblyError::new(
+                "bob plan: entity has no AnimationPlayer",
+            ))
+        }
+    };
+    let mut clips: Vec<ClipSpec> = Vec::new();
+    let active = player.active_animations();
+    let mut i = 0;
+    while i < active.len() {
+        let name = active[i].clip.as_str();
+        if is_builtin_clip(skel.kind, name) {
+            clips.push(ClipSpec::builtin(name));
+        } else {
+            let asset = match columns.clip(name) {
+                Some(c) => c,
+                None => {
+                    return Err(AssemblyError::new(
+                        "bob plan: active clip missing from asset store",
+                    ))
+                }
+            };
+            let once = active[i].repeat_mode() != RepeatAnimation::Forever;
+            let mut swings: Vec<ClipSwing> = Vec::new();
+            let mut s = 0;
+            while s < swings_by_clip.len() {
+                if swings_by_clip[s].0.as_str() == name {
+                    swings = swings_by_clip[s].1.clone();
+                }
+                s += 1;
+            }
+            clips.push(ClipSpec::own_with_swings(
+                name,
+                asset.duration as f64,
+                once,
+                swings,
+            ));
+        }
+        i += 1;
+    }
+    bob_rig_plan(skel, &clips, binds)
+        .map_err(|e| curve_err("bob plan for entity", e))
+}
+
+fn schedule_from_name(name: &str) -> Option<ScheduleLabel> {
+    match name {
+        "Startup" => Some(ScheduleLabel::Startup),
+        "PreUpdate" => Some(ScheduleLabel::PreUpdate),
+        "Update" => Some(ScheduleLabel::Update),
+        "FixedUpdate" => Some(ScheduleLabel::FixedUpdate),
+        "PostUpdate" => Some(ScheduleLabel::PostUpdate),
+        "Extract" => Some(ScheduleLabel::Extract),
+        "Bake" => Some(ScheduleLabel::Bake),
+        "Mount" => Some(ScheduleLabel::Mount),
+        "Verify" => Some(ScheduleLabel::Verify),
+        "Export" => Some(ScheduleLabel::Export),
+        "Last" => Some(ScheduleLabel::Last),
+        _ => None,
+    }
+}
+
+fn advance_transitions_note(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(str_of(
+        "hb_anim.advance_transitions: host-driven; call run_ecs_animation_frame(&mut world, &mut columns, dt) in the FixedUpdate slot",
+    ));
+    Ok(())
+}
+
+fn advance_players_note(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(str_of(
+        "hb_anim.advance_players: host-driven; call run_ecs_animation_frame(&mut world, &mut columns, dt) in the FixedUpdate slot",
+    ));
+    Ok(())
+}
+
+fn animate_targets_note(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(str_of(
+        "hb_anim.animate_targets: host-driven; call run_ecs_animation_frame(&mut world, &mut columns, dt) in the PostUpdate slot",
+    ));
+    Ok(())
+}
+
+/// Register the animation components, the AnimationClips
+/// resource and the three manifest systems with hb_app
+/// (Building/Finishing phase only, duplicates loud through both
+/// registries). Component rows land in the app's owned World
+/// registry too (register_component_info), so spawn/insert on
+/// app.world_mut() works immediately after. System bodies note
+/// the host contract (module header gap); reads/writes come
+/// from the systems.rt manifest unchanged.
+pub fn register_with_app(app: &mut HumanApp) -> AssemblyResult<()> {
+    let mut i = 0;
+    while i < ANIM_COMPONENTS.len() {
+        let info = &ANIM_COMPONENTS[i];
+        app.register_component_info(
+            ComponentInfo {
+                id: info.id,
+                name: info.name,
+                storage: StorageType::Table,
+                fields: info.fields,
+            },
+            ANIM_OWNER,
+        )
+        .map_err(|e| app_err("register animation component with app", e))?;
+        i += 1;
+    }
+    app.register_resource_info(
+        ResourceInfo {
+            id: ANIMATION_CLIPS_RESOURCE_ID,
+            name: ANIMATION_CLIPS_RESOURCE,
+        },
+        ANIM_OWNER,
+    )
+    .map_err(|e| app_err("register AnimationClips with app", e))?;
+    // The asset resource presence lives in the World; its typed
+    // value is AnimColumns.clips (caller-owned column).
+    app.insert_resource(ANIMATION_CLIPS_RESOURCE_ID)
+        .map_err(|e| app_err("insert AnimationClips resource", e))?;
+
+    i = 0;
+    while i < ANIMATION_SYSTEMS.len() {
+        let desc = &ANIMATION_SYSTEMS[i];
+        let schedule = match schedule_from_name(desc.schedule) {
+            Some(s) => s,
+            None => {
+                return Err(AssemblyError::new(
+                    "animation system schedule is not an hb_app ScheduleLabel",
+                ))
+            }
+        };
+        let set = match SystemSet::from_name(desc.set) {
+            Some(s) => s,
+            None => {
+                return Err(AssemblyError::new(
+                    "animation system set is not an hb_app SystemSet",
+                ))
+            }
+        };
+        let run = match desc.name {
+            "advance_transitions" => advance_transitions_note,
+            "advance_players" => advance_players_note,
+            "animate_targets" => animate_targets_note,
+            _ => {
+                return Err(AssemblyError::new(
+                    "animation system has no registered body",
+                ))
+            }
+        };
+        let mut name = str_of("hb_anim.");
+        name.push_str(desc.name);
+        let mut descriptor =
+            SystemDescriptor::new(name.as_str(), ANIM_OWNER, schedule, set, run);
+        let mut r = 0;
+        while r < desc.reads.len() {
+            descriptor.reads.push(str_of(desc.reads[r]));
+            r += 1;
+        }
+        let mut w = 0;
+        while w < desc.writes.len() {
+            descriptor.writes.push(str_of(desc.writes[w]));
+            w += 1;
+        }
+        app.add_system(descriptor)
+            .map_err(|e| app_err("add animation system to app", e))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    use crate::bob_rig::{BoneSpec, SkeletonKind};
+    use crate::curve::{key, Interp, Track};
+    let mut passed = 0usize;
+    let eps = 1e-5;
+
+    // Manifest pinned: ids claimed 410..=414, names match the
+    // systems.rt reads/writes vocabulary.
+    if ANIM_COMPONENT_COUNT != 4
+        || ANIMATION_PLAYER_COMPONENT_ID != 410
+        || ANIMATION_TARGET_ID_COMPONENT_ID != 411
+        || ANIMATED_BY_COMPONENT_ID != 412
+        || CHANNEL_VALUES_COMPONENT_ID != 413
+        || ANIMATION_CLIPS_RESOURCE_ID != 414
+        || ANIM_COMPONENTS[0].name != "AnimationPlayer"
+        || ANIM_COMPONENTS[3].name != "ChannelValues"
+    {
+        return Err("assembly manifest");
+    }
+    passed += 1;
+
+    // Unregistered World: assembly refuses loudly, nothing spawns.
+    let mut bare_world = World::new();
+    let mut bare_columns = AnimColumns::new();
+    if spawn_player_entity(&mut bare_world, &mut bare_columns).is_ok()
+        || bare_world.entity_count() != 0
+    {
+        return Err("unregistered world assembled");
+    }
+    passed += 1;
+
+    // Wave assembly (human_rig shape): clip asset wave 5s with a
+    // scalar arm-swing track, character entity + upperarm01_l
+    // child target, play Forever, frames真跑 to the swing peak.
+    let mut world = World::new();
+    register_anim_components(&mut world).map_err(|_| "register components")?;
+    if register_anim_components(&mut world).is_ok() {
+        return Err("duplicate registration accepted");
+    }
+    let mut columns = AnimColumns::new();
+    let mut swing_keys: Vec<crate::curve::Keyframe> = Vec::new();
+    swing_keys.push(key(0.0, -10.0));
+    swing_keys.push(key(2.5, -75.0));
+    swing_keys.push(key(5.0, -10.0));
+    let mut wave_tracks: Vec<Track> = Vec::new();
+    wave_tracks.push(Track::new(
+        String::from("upperarm01_l.swing_y"),
+        Interp::Linear,
+        swing_keys,
+    ));
+    columns
+        .add_clip(
+            AnimationClip::new(String::from("wave"), 5.0, wave_tracks)
+                .map_err(|_| "wave clip")?,
+        )
+        .map_err(|_| "add wave clip")?;
+    if columns
+        .add_clip(
+            AnimationClip::new(String::from("wave"), 5.0, Vec::new())
+                .map_err(|_| "dup wave clip")?,
+        )
+        .is_ok()
+    {
+        return Err("duplicate clip asset accepted");
+    }
+    let character = spawn_player_entity(&mut world, &mut columns)
+        .map_err(|_| "spawn character")?;
+    let arm = spawn_target_entity(&mut world, &mut columns, character, "upperarm01_l")
+        .map_err(|_| "spawn arm target")?;
+    if world.parent(arm) != Some(character)
+        || !world.has_component(character, ANIMATION_PLAYER_COMPONENT_ID)
+        || !world.has_component(arm, ANIMATION_TARGET_ID_COMPONENT_ID)
+        || !world.has_component(arm, ANIMATED_BY_COMPONENT_ID)
+        || columns.animated_by_of(&world, arm).unwrap().0 != character.to_bits()
+        || columns.target_id(&world, arm).unwrap().name != "upperarm01_l"
+    {
+        return Err("ecs assembly shape");
+    }
+    // Negative probes: dangling player, unknown clip, empty
+    // target name all loud, no entity leaked.
+    let entities_before = world.entity_count();
+    if spawn_target_entity(&mut world, &mut columns, arm, "hand_l").is_ok()
+        || play_on_entity(
+            &mut world,
+            &mut columns,
+            character,
+            "bogus",
+            RepeatAnimation::Forever,
+        )
+        .is_ok()
+        || spawn_target_entity(&mut world, &mut columns, character, "").is_ok()
+        || world.entity_count() != entities_before
+    {
+        return Err("assembly negative probe accepted");
+    }
+    passed += 1;
+
+    play_on_entity(
+        &mut world,
+        &mut columns,
+        character,
+        "wave",
+        RepeatAnimation::Forever,
+    )
+    .map_err(|_| "play wave")?;
+    if run_ecs_animation_frame(&mut world, &mut columns, 1.25)
+        .map_err(|_| "wave frame 1")?
+        != 1
+        || run_ecs_animation_frame(&mut world, &mut columns, 1.25)
+            .map_err(|_| "wave frame 2")?
+            != 1
+    {
+        return Err("wave frame target count");
+    }
+    let swing = columns
+        .values_of(&world, arm)
+        .unwrap()
+        .get("upperarm01_l.swing_y")
+        .unwrap_or(0.0);
+    if (swing - -75.0).abs() > eps
+        || (columns
+            .player(&world, character)
+            .unwrap()
+            .get("wave")
+            .unwrap()
+            .seek_time()
+            - 2.5)
+            .abs()
+            > eps
+    {
+        return Err("wave swing peak sample");
+    }
+    passed += 1;
+
+    // Pipe equivalence: the ECS player's active wave lowers to
+    // the exact clips()/skeleton/pose/bind lines pipe_writer
+    // emits for the same declaration (pinned in bob_rig and
+    // project_rig selftests).
+    let mut human = SkeletonSpec::builtin(SkeletonKind::Custom, 1.62352);
+    human.custom_bones.push(BoneSpec {
+        name: str_of("hips"),
+        head: Some((0.0, 0.0, 0.9)),
+        tail: (0.0, 0.0, 1.0),
+        parent: None,
+    });
+    human.custom_bones.push(BoneSpec {
+        name: str_of("arm_l"),
+        head: Some((0.2, 0.0, 1.28)),
+        tail: (0.5, 0.0, 1.28),
+        parent: Some(str_of("hips")),
+    });
+    human.pose.push((str_of("arm_r"), (0.0, -10.0, 0.0)));
+    let mut wave_swings: Vec<ClipSwing> = Vec::new();
+    wave_swings.push(ClipSwing {
+        bone: str_of("arm_l"),
+        from: (0.0, -10.0, 0.0),
+        to: (0.0, -75.0, 0.0),
+    });
+    let mut swings_by_clip: Vec<(String, Vec<ClipSwing>)> = Vec::new();
+    swings_by_clip.push((str_of("wave"), wave_swings));
+    let mut binds: Vec<BindSpec> = Vec::new();
+    let mut arm_bones: Vec<String> = Vec::new();
+    arm_bones.push(str_of("arm_l"));
+    binds.push(BindSpec {
+        part: str_of("arm"),
+        source_file: str_of("arm.glb"),
+        bones: arm_bones,
+    });
+    let plan = bob_plan_for_entity(
+        &world,
+        &columns,
+        character,
+        &human,
+        &binds,
+        &swings_by_clip,
+    )
+    .map_err(|_| "bob plan for character")?;
+    let expected: [&str; 5] = [
+        "clips(wave=5)",
+        "rig = skeleton([(\"hips\", (0, 0, 0.9), (0, 0, 1), 0), (\"arm_l\", (0.2, 0, 1.28), (0.5, 0, 1.28), \"hips\")])",
+        "p = pose(rig, arm_l=(0, -10 + -65*(0.5-0.5*cos(2*pi*t/5)), 0)) if clip == \"wave\" else cycle(rig, clip)",
+        "p = pose(p, arm_r=(0, -10, 0))",
+        "arm = load(\"arm.glb\") | bind(p, \"arm_l\")",
+    ];
+    if plan.plan_lines.len() != expected.len() || !plan.blocked.is_empty() {
+        return Err("ecs wave plan shape");
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if plan.plan_lines[i] != expected[i] {
+            return Err("ecs wave plan line mismatch");
+        }
+        i += 1;
+    }
+    if bob_plan_for_entity(&world, &columns, arm, &human, &binds, &swings_by_clip)
+        .is_ok()
+    {
+        return Err("bob plan for non-player accepted");
+    }
+    passed += 1;
+
+    // Builtin cycle through ECS: walk on a biped lowers to
+    // clips("walk") + bare cycle, no seconds, no blocked.
+    columns
+        .add_clip(
+            AnimationClip::new(String::from("walk"), 1.0, Vec::new())
+                .map_err(|_| "walk clip")?,
+        )
+        .map_err(|_| "add walk clip")?;
+    let walker = spawn_player_entity(&mut world, &mut columns)
+        .map_err(|_| "spawn walker")?;
+    play_on_entity(
+        &mut world,
+        &mut columns,
+        walker,
+        "walk",
+        RepeatAnimation::Forever,
+    )
+    .map_err(|_| "play walk")?;
+    let biped = SkeletonSpec::builtin(SkeletonKind::Biped, 1.7);
+    let walk_plan = bob_plan_for_entity(
+        &world,
+        &columns,
+        walker,
+        &biped,
+        &Vec::new(),
+        &Vec::new(),
+    )
+    .map_err(|_| "bob plan walker")?;
+    if walk_plan.plan_lines.len() != 3
+        || walk_plan.plan_lines[0] != "clips(\"walk\")"
+        || walk_plan.plan_lines[2] != "p = cycle(rig, clip)"
+        || !walk_plan.blocked.is_empty()
+    {
+        return Err("ecs walk plan lines");
+    }
+    passed += 1;
+
+    // Completion event + desync + bad dt: a Never clip finishes
+    // with the entity bits on the event; presence inserted
+    // directly on the World (bypassing columns) fails the frame
+    // loudly; NaN dt moves nothing.
+    play_on_entity(
+        &mut world,
+        &mut columns,
+        walker,
+        "wave",
+        RepeatAnimation::Never,
+    )
+    .map_err(|_| "play wave once")?;
+    let _ = columns.drain_events();
+    run_ecs_animation_frame(&mut world, &mut columns, 5.0)
+        .map_err(|_| "finish frame")?;
+    let events = columns.drain_events();
+    let mut saw_finish = false;
+    let mut ei = 0;
+    while ei < events.len() {
+        if events[ei].entity == walker.to_bits()
+            && events[ei].clip == "wave"
+            && events[ei].finished
+        {
+            saw_finish = true;
+        }
+        ei += 1;
+    }
+    if !saw_finish {
+        return Err("ecs finish event");
+    }
+    let seek_before = columns
+        .player(&world, character)
+        .unwrap()
+        .get("wave")
+        .unwrap()
+        .seek_time();
+    if run_ecs_animation_frame(&mut world, &mut columns, f32::NAN).is_ok()
+        || columns
+            .player(&world, character)
+            .unwrap()
+            .get("wave")
+            .unwrap()
+            .seek_time()
+            != seek_before
+    {
+        return Err("bad dt moved ecs state");
+    }
+    let orphan = world.spawn_empty();
+    world
+        .insert_component(orphan, ANIMATION_PLAYER_COMPONENT_ID)
+        .map_err(|_| "orphan presence")?;
+    if run_ecs_animation_frame(&mut world, &mut columns, 0.1).is_ok() {
+        return Err("desync presence sampled silently");
+    }
+    world.despawn(orphan).map_err(|_| "despawn orphan")?;
+    passed += 1;
+
+    // Despawn subtree: character + arm child go together, column
+    // slots cleared, a respawned entity reusing the index gets a
+    // fresh empty player (no leaked wave).
+    let gone = despawn_animation_entity(&mut world, &mut columns, character)
+        .map_err(|_| "despawn character")?;
+    if gone.len() != 2 || world.is_alive(character) || world.is_alive(arm) {
+        return Err("despawn subtree shape");
+    }
+    let fresh = spawn_player_entity(&mut world, &mut columns)
+        .map_err(|_| "respawn player")?;
+    if columns
+        .player(&world, fresh)
+        .unwrap()
+        .playing_count()
+        != 0
+    {
+        return Err("despawned player leaked into respawn");
+    }
+    passed += 1;
+
+    // HumanApp registration: components land in the app World,
+    // systems in FixedUpdate x2 + PostUpdate x1, duplicate
+    // registration loud, assembly works on app.world_mut().
+    let mut app = HumanApp::new();
+    register_with_app(&mut app).map_err(|_| "register with app")?;
+    if register_with_app(&mut app).is_ok()
+        || !anim_components_registered(app.world())
+        || app.system_count(ScheduleLabel::FixedUpdate) != 2
+        || app.system_count(ScheduleLabel::PostUpdate) != 1
+    {
+        return Err("app registration shape");
+    }
+    let mut app_columns = AnimColumns::new();
+    app_columns
+        .add_clip(
+            AnimationClip::new(String::from("wave"), 5.0, Vec::new())
+                .map_err(|_| "app wave clip")?,
+        )
+        .map_err(|_| "add app wave clip")?;
+    let app_character = spawn_player_entity(app.world_mut(), &mut app_columns)
+        .map_err(|_| "spawn on app world")?;
+    play_on_entity(
+        app.world_mut(),
+        &mut app_columns,
+        app_character,
+        "wave",
+        RepeatAnimation::Forever,
+    )
+    .map_err(|_| "play on app world")?;
+    if run_ecs_animation_frame(app.world_mut(), &mut app_columns, 0.5)
+        .map_err(|_| "app world frame")?
+        != 0
+    {
+        return Err("app world frame targets");
+    }
+    passed += 1;
+
+    Ok(passed)
+}
