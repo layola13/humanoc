@@ -19,10 +19,17 @@
 
 ## workflow 形态
 
-- 触发：push `main`；`workflow_dispatch` 可填
+- 触发：push `main`（`paths-ignore` docs/preview/*.md，
+  纯文档与预览图回仓不重渲，混合推送仍跑）；
+  `workflow_dispatch` 可填
   `only_examples`（逗号分隔例名，空 = 全部
   `examples/*/main.rt`，冒烟时填单例如 `cornell`）。
-- 并发：同 ref 新 run 取消旧 run（全量渲染不排队堆积）。
+- 并发：`cancel-in-progress: false`。原「新 push 取消旧
+  run」在 8 线每分钟推送下饿死渲染：run 1-3、5-10 全被
+  取消、无一跑完（setup-ocaml 单步约 4 分钟）。现口径：
+  正在跑的跑完，最多一个新 run pending，更新的 push
+  替换 pending、不堆队列。汇总 job 在 render 被取消时
+  不再误报红（报告注明 superseded）。
 - 矩阵：16 分片并行，例名排序后按下标取模分片，
   `fail-fast: false`；单 job 超时 330 分钟，单例视频
   渲染超时 1800 秒、预览静帧 600 秒，超时按失败登记。
@@ -89,12 +96,21 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   逐例口径表里补。
 - 视频为 gif（bob 原生 `--render *.gif`）；mp4 需额外
   转码工具，未引入，登记为未做。
-- 首跑未验项（本地无法等价验证，须看首个 run）：
-  setup-ocaml 在 runner 上装 4.14.1 的时长、预编译
-  资产解析与解包布局、16 片全量渲染总时长与单片
-  330 分钟上限是否够、artifact 总体积。deploy key
-  无 Actions 日志读权限时，本地只能验 workflow 文件
-  与触发状态，run 结果以 GitHub 页面 / artifact 为准。
+- 首跑台账（2026-12-30，公开 API 核查，gh 未登录）：
+  run 4（2ae23ff）16 片全在 pin verify 失败——stdlib
+  clone 的是移动 HEAD 而非 pinned commit，cd8ff56 已加
+  fetch+checkout pinned commit，本地等价模拟该序列
+  通过（HEAD 精确、rattle/library 齐全）；fetch/解包/
+  资产解析在 run 4 已成功（约 3 秒），setup-ocaml 约
+  3 分 50 秒/片。run 1-3、5-10 全因并发取消饿死，
+  已改 cancel-in-progress: false + paths-ignore +
+  汇总取消不误红 + 工具链缓存 key 升 v2。run 11
+  （1f1ce2a）排队中被后续修复 push 取代 pending。
+- 仍未验项（须看首个跑完的 run）：hb_cli/bob 在
+  runner 上编译、逐例渲染与 verify、16 片总时长与
+  单片 330 分钟上限、artifact 总体积。deploy key
+  无 Actions 日志读权限，run 状态走公开 API，
+  日志细节以 GitHub 页面 / artifact 为准。
 
 ## 校准例本地等价台账（2026-12-30，bob 1.4 后）
 

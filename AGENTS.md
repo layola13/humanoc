@@ -279,6 +279,9 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   标「待更新」。
 - **缓存**：Rattle 工具链与 hb_cli/bob 二进制走
   actions/cache（二进制精确 key、无 stale 回退，
-  是 Rattle 的 ccache 等价物）；并发同 ref 新 push
-  取消旧 run，避免全量渲染排队堆积。
+  是 Rattle 的 ccache 等价物）；并发同 ref
+  `cancel-in-progress: false`（8 线高频推送下取消旧
+  run 会饿死渲染，run 1-10 无一跑完）：正在跑的跑完，
+  最多一个 pending、更新 push 替换 pending 不堆队列；
+  纯 docs/preview/*.md 推送 paths-ignore 不触发。
 - 细节与未验项登记见 `docs/RENDER_CI.md`。
