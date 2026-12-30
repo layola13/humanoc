@@ -22,71 +22,13 @@
      AssetEvent name printing at runtime: not available.
    - Ambient 150 / directional rotation: bob area fill +
      sun from the side stand in.
-   Parts are GLB via tools/glb.ml; run with cwd = this
+   Parts are GLB via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this
    directory; generated .glb parts are gitignored. This
    script also writes morph_targets.humanoc. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
-let pi = 4.0 *. atan 1.0
 let radius = 1.9
-
-(* sphere with substitute morph fields baked at weight 0.5:
-   bulge: r *= 1 + 0.5*0.32*sin(phi)^2 (equator swell)
-   twist: rotate xy by 0.5*0.6*(z/radius) radians *)
-let write_morph_sphere file =
-  let rings = 24 and segs = 32 in
-  let vertex i j =
-    let phi = pi *. float i /. float rings in (* from +z *)
-    let theta = 2. *. pi *. float j /. float segs in
-    let bulge = 1. +. 0.16 *. (sin phi *. sin phi) in
-    let r = radius *. bulge in
-    let x = r *. sin phi *. cos theta in
-    let y = r *. sin phi *. sin theta in
-    let z = radius *. cos phi in
-    let twist = 0.3 *. (z /. radius) in
-    let (x, y) = (x *. cos twist -. y *. sin twist,
-                  x *. sin twist +. y *. cos twist) in
-    let n_len = sqrt (x *. x +. y *. y +. z *. z) in
-    ((x, y, z), (x /. n_len, y /. n_len, z /. n_len)) in
-  let vertices =
-    List.concat_map (fun i -> List.init segs (vertex i))
-      (List.init (rings + 1) (fun i -> i)) in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i -> List.concat_map
-          (fun j -> [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                      (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-          (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i)) in
-  Glb.write (Filename.concat dir file) vertices triangles
-
-(* small ellipsoid blob (eyes/nose), blend_graph form *)
-type vec = float * float * float
-let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
-let scale k (a, b, c) : vec = (k *. a, k *. b, k *. c)
-
-let write_blob file centre r =
-  let rings = 10 and segs = 14 in
-  let vertex i j =
-    let phi = pi *. float i /. float rings in
-    let theta = 2. *. pi *. float j /. float segs in
-    let dirv = (sin phi *. cos theta, sin phi *. sin theta,
-                cos phi) in
-    (add centre (scale r dirv), dirv) in
-  let vertices =
-    List.concat_map (fun i -> List.init segs (vertex i))
-      (List.init (rings + 1) (fun i -> i)) in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i -> List.concat_map
-          (fun j -> [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                      (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-          (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i)) in
-  Glb.write (Filename.concat dir file) vertices triangles
 
 let header = {|
 # Bevy examples/animation/morph_targets.rs semantic copy
@@ -134,11 +76,28 @@ part=eye_r:eye_r.glb:eye:0.07,0.07,0.07:slice3
 part=nose:nose.glb:matte:0.9,0.5,0.55:slice2
 |}
 
+
 let () =
-  write_morph_sphere "body.glb";
-  write_blob "eye_l.glb" (0.66, -1.76, 0.66) 0.17;
-  write_blob "eye_r.glb" (-0.66, -1.76, 0.66) 0.17;
-  write_blob "nose.glb" (0., -2.04, 0.03) 0.24;
+  (* Body: hb_geometry morph-sphere, substitute morph fields
+     baked at weight 0.5 (bulge 0.16 equator swell, twist
+     0.3 about the pole axis); frame basis puts the pole
+     on scene +Z. *)
+  Hb_geometry.geometry "morph-sphere"
+    (Filename.concat dir "body.glb")
+    (Some
+       (Printf.sprintf
+          "radius=%g,sectors=32,stacks=24,bulge=0.16,twist=0.3"
+          radius))
+    (0., 0., 0.)
+    (Hb_geometry.basis_arg
+       ((1., 0., 0.), (0., 0., -1.), (0., 1., 0.)));
+  (* Eyes/nose: hb_geometry spheres. *)
+  Hb_geometry.sphere_scene (Filename.concat dir "eye_l.glb")
+    (0.66, -1.76, 0.66) 0.17 14 10;
+  Hb_geometry.sphere_scene (Filename.concat dir "eye_r.glb")
+    (-0.66, -1.76, 0.66) 0.17 14 10;
+  Hb_geometry.sphere_scene (Filename.concat dir "nose.glb")
+    (0., -2.04, 0.03) 0.24 14 10;
   let oc = open_out (Filename.concat dir "morph_targets.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   close_out oc;

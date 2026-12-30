@@ -39,136 +39,41 @@
    precedent). Gizmo 1px lines are 0.01-section neon
    bars; hit spheres r=0.009 (upstream 0.005, ~1px here).
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory
+   hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored, regenerated each run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 type vec3 = float * float * float
-
 let add (a, b, c) (d, e, f) : vec3 = (a +. d, b +. e, c +. f)
 let sub (a, b, c) (d, e, f) : vec3 = (a -. d, b -. e, c -. f)
 let scale s (a, b, c) : vec3 = (s *. a, s *. b, s *. c)
-let cross (a, b, c) (d, e, f) : vec3 =
-  (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
 let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
-
 let normalize v =
-  let l = sqrt (dot v v) in
-  if l < 1e-12 then failwith "mesh_ray_cast gen: zero vector"
-  else scale (1. /. l) v
+  let l = sqrt (dot v v) in scale (1. /. l) v
+let fmt f = Printf.sprintf "%.9g" f
 
-(* Bevy y-up -> scene z-up *)
-let map (x, y, z) : vec3 = (x, -.z, y)
-
-(* Oriented box in Bevy coords (walls). *)
+(* Oriented box in Bevy coords: hb_geometry cuboid under
+   the (u,v,w) basis. *)
 let write_obox path centre (u, v, w) (ha, hb, hc) =
-  let corner (x, y, z) =
-    add centre (add (scale (x *. ha) u)
-                  (add (scale (y *. hb) v) (scale (z *. hc) w))) in
-  let faces =
-    [ (scale (-1.) w,
-       [ (-.1., -.1., -.1.); (-.1., 1., -.1.); (1., 1., -.1.);
-         (1., -.1., -.1.) ]);
-      (w,
-       [ (-.1., -.1., 1.); (1., -.1., 1.); (1., 1., 1.);
-         (-.1., 1., 1.) ]);
-      (scale (-1.) v,
-       [ (-.1., -.1., -.1.); (1., -.1., -.1.); (1., -.1., 1.);
-         (-.1., -.1., 1.) ]);
-      (v,
-       [ (-.1., 1., -.1.); (-.1., 1., 1.); (1., 1., 1.);
-         (1., 1., -.1.) ]);
-      (scale (-1.) u,
-       [ (-.1., -.1., -.1.); (-.1., -.1., 1.); (-.1., 1., 1.);
-         (-.1., 1., -.1.) ]);
-      (u,
-       [ (1., -.1., -.1.); (1., 1., -.1.); (1., 1., 1.);
-         (1., -.1., 1.) ]) ] in
-  let vertices =
-    List.concat_map
-      (fun (n, quad) ->
-         List.map (fun p -> (map (corner p), map n)) quad)
-      faces in
-  let triangles =
-    List.concat_map
-      (fun f -> let b = 4 * f in
-                [ (b, b + 1, b + 2); (b, b + 2, b + 3) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write path vertices triangles
-
-(* Square-section bar (gizmo linestrip stand-in). *)
+  Hb_geometry.geometry "cuboid" path
+    (Some
+       (Printf.sprintf "size=%s:%s:%s"
+          (fmt (2. *. ha)) (fmt (2. *. hb)) (fmt (2. *. hc))))
+    centre (Hb_geometry.basis_arg (u, v, w))
+(* Square-section bar a->b in Bevy coords: hb_geometry tube. *)
 let write_bar path a b h =
-  let u = normalize (sub b a) in
-  let seed = if abs_float (dot u (0., 1., 0.)) < 0.9
-             then (0., 1., 0.) else (1., 0., 0.) in
-  let v = normalize (cross u seed) in
-  let w = cross u v in
-  let corner p sv sw =
-    add p (add (scale (sv *. h) v) (scale (sw *. h) w)) in
-  let faces =
-    [ (scale (-1.) u,
-       [ corner a (-1.) (-1.); corner a 1. (-1.);
-         corner a 1. 1.; corner a (-1.) 1. ]);
-      (u,
-       [ corner b (-1.) (-1.); corner b (-1.) 1.;
-         corner b 1. 1.; corner b 1. (-1.) ]);
-      (scale (-1.) v,
-       [ corner a (-1.) (-1.); corner a (-1.) 1.;
-         corner b (-1.) 1.; corner b (-1.) (-1.) ]);
-      (v,
-       [ corner a 1. (-1.); corner b 1. (-1.);
-         corner b 1. 1.; corner a 1. 1. ]);
-      (scale (-1.) w,
-       [ corner a (-1.) (-1.); corner b (-1.) (-1.);
-         corner b 1. (-1.); corner a 1. (-1.) ]);
-      (w,
-       [ corner a (-1.) 1.; corner a 1. 1.;
-         corner b 1. 1.; corner b (-1.) 1. ]) ] in
-  let vertices =
-    List.concat_map
-      (fun (n, quad) -> List.map (fun p -> (map p, map n)) quad)
-      faces in
-  let triangles =
-    List.concat_map
-      (fun f -> let b0 = 4 * f in
-                [ (b0, b0 + 2, b0 + 1); (b0, b0 + 3, b0 + 2) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write path vertices triangles
-
+  let pt (x, y, z) = fmt x ^ ":" ^ fmt y ^ ":" ^ fmt z in
+  Hb_geometry.geometry "tube" path
+    (Some
+       (Printf.sprintf "points=%s|%s,half=%s,closed=0"
+          (pt a) (pt b) (fmt h)))
+    (0., 0., 0.) []
 (* Icosphere (subdiv 1), centre + radius, Bevy coords. *)
-let write_sphere path (cx, cy, cz) r =
-  let t = (1. +. sqrt 5.) /. 2. in
-  let raw =
-    [ (-1., t, 0.); (1., t, 0.); (-1., -.t, 0.); (1., -.t, 0.);
-      (0., -1., t); (0., 1., t); (0., -1., -.t); (0., 1., -.t);
-      (t, 0., -1.); (t, 0., 1.); (-.t, 0., -1.); (-.t, 0., 1.) ] in
-  let verts = ref (Array.of_list (List.map normalize raw)) in
-  let faces = ref
-    [ (0, 11, 5); (0, 5, 1); (0, 1, 7); (0, 7, 10); (0, 10, 11);
-      (1, 5, 9); (5, 11, 4); (11, 10, 2); (10, 7, 6); (7, 1, 8);
-      (3, 9, 4); (3, 4, 2); (3, 2, 6); (3, 6, 8); (3, 8, 9);
-      (4, 9, 5); (2, 4, 11); (6, 2, 10); (8, 6, 7); (9, 8, 1) ] in
-  let cache = Hashtbl.create 256 in
-  let mid a b =
-    let key = if a < b then (a, b) else (b, a) in
-    match Hashtbl.find_opt cache key with
-    | Some i -> i
-    | None ->
-        let p = normalize (scale 0.5 (add (!verts).(a) (!verts).(b))) in
-        verts := Array.append !verts [| p |];
-        let i = Array.length !verts - 1 in
-        Hashtbl.add cache key i;
-        i in
-  faces := List.concat_map (fun (a, b, c) ->
-    let ab = mid a b and bc = mid b c and ca = mid c a in
-    [ (a, ab, ca); (b, bc, ab); (c, ca, bc); (ab, bc, ca) ]) !faces;
-  let vertices =
-    Array.to_list (Array.map
-      (fun p -> (map (add (cx, cy, cz) (scale r p)), map p)) !verts) in
-  Glb.write path vertices !faces
-
-(* --- the ray cast itself (MeshRayCast semantics) --- *)
+let write_sphere path centre r =
+  Hb_geometry.geometry "sphere-ico" path
+    (Some (Printf.sprintf "radius=%s,subdivisions=1" (fmt r)))
+    centre []
 
 let max_bounces = 64
 

@@ -29,125 +29,69 @@
    - PointLight intensity/shadow units approximated in bob
      watts; no shadow-map surface claim.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir:
+   hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run cwd=this dir:
    (cd examples/movement_smooth_follow && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let pi = 4.0 *. atan 1.0
-
 type v3 = float * float * float
-
 let add (a, b, c) (d, e, f) : v3 = (a +. d, b +. e, c +. f)
 let sub (a, b, c) (d, e, f) : v3 = (a -. d, b -. e, c -. f)
-let scale s (a, b, c) : v3 = (s *. a, s *. b, s *. c)
+let scale k (a, b, c) : v3 = (k *. a, k *. b, k *. c)
 let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
 let cross (a, b, c) (d, e, f) : v3 =
   (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
 let len v = sqrt (dot v v)
-let norm v =
-  let l = len v in
-  if l < 1e-12 then failwith "degenerate vector" else scale (1. /. l) v
-(* Bevy y-up -> bob z-up *)
+let norm v = scale (1. /. len v) v
 let bob (x, y, z) : v3 = (x, -.z, y)
 
-type mesh = { mutable verts : (v3 * v3) list;
-              mutable tris : (int * int * int) list; mutable n : int }
+(* A part geometry is a writer: file name -> GLB via
+   hb_geometry primitives (hb_cli geometry). *)
+type writer = string -> unit
 
-let new_mesh () = { verts = []; tris = []; n = 0 }
-let vert m p n =
-  m.verts <- (p, n) :: m.verts; m.n <- m.n + 1; m.n - 1
-let tri m a b c = m.tris <- (a, b, c) :: m.tris
-let quad m a b c d = tri m a b c; tri m a c d
-
-let write_mesh name m =
-  let vs = Array.of_list (List.rev m.verts) in
-  let vol = List.fold_left (fun acc (a, b, c) ->
-    let (ax, ay, az) = fst vs.(a) and (bx, by, bz) = fst vs.(b)
-    and (cx, cy, cz) = fst vs.(c) in
-    acc +. (ax *. (by *. cz -. bz *. cy)
-            -. ay *. (bx *. cz -. bz *. cx)
-            +. az *. (bx *. cy -. by *. cx)) /. 6.) 0. m.tris in
-  let tris = if vol < 0. then List.map (fun (a, b, c) -> (a, c, b)) m.tris
-             else m.tris in
-  Glb.write (name ^ ".glb") (Array.to_list vs) tris
-
-let tube pts radius segs =
-  let m = new_mesh () in
-  let pts = Array.of_list pts in
-  let np = Array.length pts in
-  let tangent i =
-    let a = pts.(max 0 (i - 1)) and b = pts.(min (np - 1) (i + 1)) in
-    if len (sub b a) < 1e-9 then (1., 0., 0.) else norm (sub b a) in
-  let t0 = tangent 0 in
-  let seed = if abs_float (dot t0 (0., 0., 1.)) > 0.9
-             then (1., 0., 0.) else (0., 0., 1.) in
-  let normal = ref (norm (sub seed (scale (dot seed t0) t0))) in
-  let rings = Array.init np (fun i ->
-    let t = tangent i in
-    let n = sub !normal (scale (dot !normal t) t) in
-    if len n > 1e-9 then normal := norm n;
-    let b = cross t !normal in
-    Array.init segs (fun j ->
-      let a = 2. *. pi *. float j /. float segs in
-      let dir = add (scale (cos a) !normal) (scale (sin a) b) in
-      vert m (add pts.(i) (scale radius dir)) dir)) in
-  for i = 0 to np - 2 do
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      quad m rings.(i).(j) rings.(i).(j1) rings.(i + 1).(j1) rings.(i + 1).(j)
-    done
-  done;
-  let cap i flip =
-    let t = tangent i in
-    let c = vert m pts.(i) (scale flip t) in
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      if flip < 0. then tri m c rings.(i).(j1) rings.(i).(j)
-      else tri m c rings.(i).(j) rings.(i).(j1)
-    done in
-  cap 0 (-1.); cap (np - 1) 1.;
-  m
-
-let lathe centre profile segs =
-  let m = new_mesh () in
-  let prof = Array.of_list profile in
-  let np = Array.length prof in
-  let rings = Array.init np (fun i ->
-    let (r, h) = prof.(i) in
-    let (r0, h0) = prof.(max 0 (i - 1)) in
-    let (r1, h1) = prof.(min (np - 1) (i + 1)) in
-    let dr = r1 -. r0 and dh = h1 -. h0 in
-    let l = sqrt (dr *. dr +. dh *. dh) in
-    let (nr, nh) = if l < 1e-12 then (1., 0.) else (dh /. l, -.dr /. l) in
-    Array.init segs (fun j ->
-      let a = 2. *. pi *. float j /. float segs in
-      let radial = (cos a, sin a, 0.) in
-      vert m (add centre (add (scale r radial) (0., 0., h)))
-             (add (scale nr radial) (0., 0., nh)))) in
-  for i = 0 to np - 2 do
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      quad m rings.(i).(j) rings.(i).(j1) rings.(i + 1).(j1) rings.(i + 1).(j)
-    done
-  done;
-  m
-
-let sphere centre r =
-  let rings = 14 in
-  let profile = List.init (rings + 1) (fun i ->
-    let t = -.pi /. 2. +. pi *. float i /. float rings in
-    (r *. cos t, r *. sin t)) in
-  lathe centre profile 20
+let fmt f = Printf.sprintf "%.9g" f
+let tube_writer pts radii segs closed : writer =
+  let pts = if closed then pts @ [ List.hd pts ] else pts in
+  let radii =
+    if closed then radii @ [ List.hd radii ] else radii in
+  let points =
+    String.concat "|"
+      (List.map
+         (fun p ->
+            let (x, y, z) = Hb_geometry.to_bevy p in
+            fmt x ^ ":" ^ fmt y ^ ":" ^ fmt z)
+         pts) in
+  let radii_s = String.concat "|" (List.map fmt radii) in
+  fun out ->
+    Hb_geometry.geometry "tube-round" out
+      (Some
+         (Printf.sprintf "points=%s,radii=%s,resolution=%d"
+            points radii_s segs))
+      (0., 0., 0.) []
+let tube pts radius segs closed =
+  tube_writer pts (List.map (fun _ -> radius) pts) segs closed
+let lathe (cx, cy, cz) profile segs : writer =
+  fun out ->
+    Hb_geometry.lathe_scene out (cx, cy)
+      (List.map (fun (r, h) -> (r, cz +. h)) profile) segs
+let sphere centre r : writer =
+  fun out -> Hb_geometry.sphere_scene out centre r 20 14
 
 let parts : string list ref = ref []
 let part name mat colour =
   parts := Printf.sprintf "part=%s:%s.glb:%s:%s" name name mat colour
            :: !parts
 let box_part name centre size mat colour =
-  Glb.write_box (name ^ ".glb") centre size 0.0; part name mat colour
-let mesh_part name m mat colour =
-  write_mesh name m; part name mat colour
+  Hb_geometry.box_scene (name ^ ".glb") centre size 0.0;
+  part name mat colour
+let mesh_part name (w : writer) mat colour =
+  w (name ^ ".glb"); part name mat colour
+
+
+(* open tube call sites: tube pts radius segs *)
+let tube pts radius segs =
+  tube_writer pts (List.map (fun _ -> radius) pts) segs false
 
 let header = {|# Bevy examples/movement/smooth_follow.rs (MIT/Apache
 # upstream), humanoc form: plane 12x12 srgb(0.3,0.15,0.3) at

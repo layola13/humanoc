@@ -53,15 +53,13 @@
      Line3d (infinite) has no finite mesh/gizmo extent and
      is registered only, Segment3d shown instead.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir:
+   hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run cwd=this dir:
    (cd examples/math_render_primitives && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let pi = 4.0 *. atan 1.0
-
 type v3 = float * float * float
-
 let add (a, b, c) (d, e, f) : v3 = (a +. d, b +. e, c +. f)
 let sub (a, b, c) (d, e, f) : v3 = (a -. d, b -. e, c -. f)
 let scale k (a, b, c) : v3 = (k *. a, k *. b, k *. c)
@@ -69,113 +67,81 @@ let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
 let cross (a, b, c) (d, e, f) : v3 =
   (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
 let len v = sqrt (dot v v)
-let norm v =
-  let l = len v in
-  if l < 1e-12 then failwith "degenerate vector" else scale (1. /. l) v
+let norm v = scale (1. /. len v) v
 let bob (x, y, z) : v3 = (x, -.z, y)
 
-type mesh = { mutable verts : (v3 * v3) list;
-              mutable tris : (int * int * int) list; mutable n : int }
+(* A part geometry is a writer: file name -> GLB via
+   hb_geometry primitives (hb_cli geometry). *)
+type writer = string -> unit
 
-let new_mesh () = { verts = []; tris = []; n = 0 }
-let vert m p n =
-  m.verts <- (p, n) :: m.verts; m.n <- m.n + 1; m.n - 1
-let tri m a b c = m.tris <- (a, b, c) :: m.tris
-let quad m a b c d = tri m a b c; tri m a c d
-
-let write_mesh name m =
-  let vs = Array.of_list (List.rev m.verts) in
-  let vol = List.fold_left (fun acc (a, b, c) ->
-    let (ax, ay, az) = fst vs.(a) and (bx, by, bz) = fst vs.(b)
-    and (cx, cy, cz) = fst vs.(c) in
-    acc +. (ax *. (by *. cz -. bz *. cy)
-            -. ay *. (bx *. cz -. bz *. cx)
-            +. az *. (bx *. cy -. by *. cx)) /. 6.) 0. m.tris in
-  let tris = if vol < 0. then List.map (fun (a, b, c) -> (a, c, b)) m.tris
-             else m.tris in
-  Glb.write (name ^ ".glb") (Array.to_list vs) tris
-
+let fmt f = Printf.sprintf "%.9g" f
+let tube_writer pts radii segs closed : writer =
+  let pts = if closed then pts @ [ List.hd pts ] else pts in
+  let radii =
+    if closed then radii @ [ List.hd radii ] else radii in
+  let points =
+    String.concat "|"
+      (List.map
+         (fun p ->
+            let (x, y, z) = Hb_geometry.to_bevy p in
+            fmt x ^ ":" ^ fmt y ^ ":" ^ fmt z)
+         pts) in
+  let radii_s = String.concat "|" (List.map fmt radii) in
+  fun out ->
+    Hb_geometry.geometry "tube-round" out
+      (Some
+         (Printf.sprintf "points=%s,radii=%s,resolution=%d"
+            points radii_s segs))
+      (0., 0., 0.) []
 let tube pts radius segs closed =
-  let m = new_mesh () in
-  let pts = Array.of_list pts in
-  let np = Array.length pts in
-  let tangent i =
-    let a = if closed then pts.((i - 1 + np) mod np)
-            else pts.(max 0 (i - 1)) in
-    let b = if closed then pts.((i + 1) mod np)
-            else pts.(min (np - 1) (i + 1)) in
-    if len (sub b a) < 1e-9 then (1., 0., 0.) else norm (sub b a) in
-  let t0 = tangent 0 in
-  let seed = if abs_float (dot t0 (0., 0., 1.)) > 0.9
-             then (1., 0., 0.) else (0., 0., 1.) in
-  let normal = ref (norm (sub seed (scale (dot seed t0) t0))) in
-  let rings = Array.init np (fun i ->
-    let t = tangent i in
-    let n = sub !normal (scale (dot !normal t) t) in
-    if len n > 1e-9 then normal := norm n;
-    let b = cross t !normal in
-    Array.init segs (fun j ->
-      let a = 2. *. pi *. float j /. float segs in
-      let dir = add (scale (cos a) !normal) (scale (sin a) b) in
-      vert m (add pts.(i) (scale radius dir)) dir)) in
-  let last = if closed then np - 1 else np - 2 in
-  for i = 0 to last do
-    let i1 = (i + 1) mod np in
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      quad m rings.(i).(j) rings.(i).(j1) rings.(i1).(j1) rings.(i1).(j)
-    done
-  done;
-  if not closed then begin
-    let cap i flip =
-      let t = tangent i in
-      let c = vert m pts.(i) (scale flip t) in
-      for j = 0 to segs - 1 do
-        let j1 = (j + 1) mod segs in
-        if flip < 0. then tri m c rings.(i).(j1) rings.(i).(j)
-        else tri m c rings.(i).(j) rings.(i).(j1)
-      done in
-    cap 0 (-1.); cap (np - 1) 1.
-  end;
-  m
+  tube_writer pts (List.map (fun _ -> radius) pts) segs closed
+let lathe (cx, cy, cz) profile segs : writer =
+  fun out ->
+    Hb_geometry.lathe_scene out (cx, cy)
+      (List.map (fun (r, h) -> (r, cz +. h)) profile) segs
+let sphere centre r : writer =
+  fun out -> Hb_geometry.sphere_scene out centre r 20 14
 
-let lathe centre profile segs =
-  let m = new_mesh () in
-  let prof = Array.of_list profile in
-  let np = Array.length prof in
-  let rings = Array.init np (fun i ->
-    let (r, h) = prof.(i) in
-    let (r0, h0) = prof.(max 0 (i - 1)) in
-    let (r1, h1) = prof.(min (np - 1) (i + 1)) in
-    let dr = r1 -. r0 and dh = h1 -. h0 in
-    let l = sqrt (dr *. dr +. dh *. dh) in
-    let (nr, nh) = if l < 1e-12 then (1., 0.) else (dh /. l, -.dr /. l) in
-    Array.init segs (fun j ->
-      let a = 2. *. pi *. float j /. float segs in
-      let radial = (cos a, sin a, 0.) in
-      vert m (add centre (add (scale r radial) (0., 0., h)))
-             (add (scale nr radial) (0., 0., nh)))) in
-  for i = 0 to np - 2 do
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      quad m rings.(i).(j) rings.(i).(j1) rings.(i + 1).(j1) rings.(i + 1).(j)
-    done
-  done;
-  m
+let parts : string list ref = ref []
+let part name mat colour =
+  parts := Printf.sprintf "part=%s:%s.glb:%s:%s" name name mat colour
+           :: !parts
+let box_part name centre size mat colour =
+  Hb_geometry.box_scene (name ^ ".glb") centre size 0.0;
+  part name mat colour
+let mesh_part name (w : writer) mat colour =
+  w (name ^ ".glb"); part name mat colour
+
 
 let sphere_profile r rings =
   List.init (rings + 1) (fun i ->
     let t = -.pi /. 2. +. pi *. float i /. float rings in
     (r *. cos t, r *. sin t))
-
-let parts : string list ref = ref []
+(* grid parts carry the :grid bone suffix *)
 let part name mat colour =
   parts := Printf.sprintf "part=%s:%s.glb:%s:%s:grid" name name mat colour
            :: !parts
 let box_part name centre size mat colour =
-  Glb.write_box (name ^ ".glb") centre size 0.0; part name mat colour
-let mesh_part name m mat colour =
-  write_mesh name m; part name mat colour
+  Hb_geometry.box_scene (name ^ ".glb") centre size 0.0;
+  part name mat colour
+let mesh_part name (w : writer) mat colour =
+  w (name ^ ".glb"); part name mat colour
+(* triangle plate + tetrahedron as writers (hb_geometry
+   extrusion wedge / tetrahedron vertices) *)
+let tri_writer (a, b, c) : writer =
+  fun out -> Hb_geometry.wedge_scene out a b c 0.1
+let tet_writer pts : writer =
+  match pts with
+  | [ a; b; c; d ] ->
+    let v (x, y, z) =
+      let (x, y, z) = Hb_geometry.to_bevy (x, y, z) in
+      fmt x ^ ":" ^ fmt y ^ ":" ^ fmt z in
+    fun out ->
+      Hb_geometry.geometry "tetrahedron" out
+        (Some
+           (Printf.sprintf "a=%s,b=%s,c=%s,d=%s" (v a) (v b) (v c) (v d)))
+        (0., 0., 0.) []
+  | _ -> failwith "tet_writer: 4 points"
 
 let header = {|# Bevy examples/math/render_primitives.rs (MIT/Apache
 # upstream), humanoc form: 12 3D primitives (SMALL 0.5 /
@@ -241,7 +207,7 @@ let outline_rect name centre u v hu hv =
 let () =
   (* base is not bound to the grid bone: write it via a
      direct part line without the :grid suffix *)
-  Glb.write_box "base.glb" (0., 0.6, -1.35) (12.4, 4.6, 0.3) 0.0;
+  Hb_geometry.box_scene "base.glb" (0., 0.6, -1.35) (12.4, 4.6, 0.3) 0.0;
   parts := "part=base:base.glb:matte:0.16,0.17,0.20" :: !parts;
   let x = (1., 0., 0.) and y = (0., 1., 0.) and z = (0., 0., 1.) in
   (* row 0: cuboid, sphere, triangle, plane *)
@@ -258,18 +224,7 @@ let () =
   let c = cell 2 0 in
   let tri_pts = List.map (fun p -> add c (bob p))
       [ (1., 0., 0.); (0., 1., 0.); (-1., 0., 0.) ] in
-  let tri_mesh =
-    let m = new_mesh () in
-    let front = List.map (fun p ->
-      vert m (add p (0., -0.05, 0.)) (0., -1., 0.)) tri_pts in
-    let back = List.map (fun p ->
-      vert m (add p (0., 0.05, 0.)) (0., 1., 0.)) tri_pts in
-    (match front, back with
-     | [ a; b; cc ], [ d; e; f ] ->
-       tri m a cc b; tri m d e f;
-       quad m a b e d; quad m b cc f e; quad m cc a d f
-     | _ -> failwith "triangle");
-    m in
+  let tri_mesh = tri_writer (match tri_pts with [ a; b; c ] -> (a, b, c) | _ -> failwith "triangle") in
   mesh_part "triangle" tri_mesh "plastic" "0.95,0.80,0.35";
   mesh_part "triangle_gizmo"
     (tube (List.map (fun p -> add p (0., -0.09, 0.)) tri_pts)
@@ -336,16 +291,7 @@ let () =
   let c = cell 3 2 in
   let tet = List.map (fun p -> add c (bob p))
       [ (-1., 0., 0.); (1., 0., 0.); (0., 0., -1.67); (0., 1.67, -0.5) ] in
-  let tet_mesh =
-    let m = new_mesh () in
-    let faces = [ (0, 1, 2); (0, 3, 1); (1, 3, 2); (2, 3, 0) ] in
-    List.iter (fun (a, b, cc) ->
-      let pa = List.nth tet a and pb = List.nth tet b
-      and pc = List.nth tet cc in
-      let n = norm (cross (sub pb pa) (sub pc pa)) in
-      let ia = vert m pa n and ib = vert m pb n and ic = vert m pc n in
-      tri m ia ib ic) faces;
-    m in
+  let tet_mesh = tet_writer tet in
   mesh_part "tetrahedron" tet_mesh "plastic" "0.95,0.75,0.45";
   let tet_edges = [ (0,1); (0,2); (0,3); (1,2); (1,3); (2,3) ] in
   List.iteri (fun i (a, b) ->
