@@ -85,11 +85,14 @@ character_id=18
 topology=bevy-parallax-mapping/1
 params_hash=parallax_mapping
 rig=none
+ground=false
 camera=1.5,-1.5,1.5:0,0,0:45
-light=point:2,1.1,1:1,1,1:25:0.05
-light=area:0,-4,4:0,0,0:1,0.98,0.94:200:8,5
+light=point:2,1.1,1:1,1,1:70:0.05
+light=area:0,-4,4:0,0,0:1,0.98,0.94:450:8,5
+background=0.169,0.173,0.184:1.7
+exposure=0
 part=cube_base:cube_base.glb:matte:0.16,0.15,0.14
-part=plane:plane.glb:plastic:0,0.31,0
+part=plane:plane.glb:matte:0,0.31,0
 part=light_sphere:light_sphere.glb:neon:1,1,1
 part=bg_px:bg_px.glb:matte:0.45,0.42,0.38
 part=bg_nx:bg_nx.glb:matte:0.45,0.42,0.38
@@ -131,11 +134,12 @@ let () =
            let (r, g, bl) =
              if moss > 0.88 then (base *. 0.62, base *. 0.8, base *. 0.52)
              else (base, base *. 0.94, base *. 0.85) in
-           Printf.fprintf oc "part=%s:%s.glb:ceramic:%.3f,%.3f,%.3f\n"
+           Printf.fprintf oc "part=%s:%s.glb:matte:%.3f,%.3f,%.3f\n"
              name name r g bl;
            incr count
          done
        done)
     faces;
+  List.iter (fun n -> Printf.fprintf oc "mat=%s;emissive=0.45,0.42,0.38;emission=0.3\n" n) [ "bg_px"; "bg_nx"; "bg_py"; "bg_ny" ];
   close_out oc;
   Printf.printf "parallax_mapping: %d tile parts + 7 scene parts\n" !count

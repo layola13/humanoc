@@ -135,23 +135,25 @@ character_id=43
 topology=bevy-post-processing/1
 params_hash=post_processing
 rig=none
-camera=0.7,-1,0.7:0,0,0.3:45
-light=sun:0.45,0.45,-1:1,1,1:3
-light=area:-1.5,-2,2.5:0,0,0.3:0.95,0.98,1:120:2,1.2
+camera=0.95,-1.35,0.95:0.1,0,0.24:45
+light=sun:0.45,0.45,-1:1,1,1:5
+light=area:-1.5,-2,2.5:0,0,0.3:0.95,0.98,1:150:2,1.2
+background=0.169,0.173,0.184:1.7
 lens=0.85
-fog=0.03
+fog=0.02
 ground=false
+exposure=0
 |}
 
 let () =
   (* ground slab (TonemappingTest floor proxy) *)
   let g = new_mesh () in
   box g (move (0., -0.01, 0.) ident) (3., 0.02, 3.);
-  add_part "floor" "matte" "0.35,0.35,0.37" g;
+  add_part "floor" "matte" "0.22,0.22,0.24" g;
   (* back board so vignette/fringe read against a field *)
   let b = new_mesh () in
   box b (move (-0.15, 0.45, -0.55) ident) (1.7, 0.9, 0.04);
-  add_part "board" "matte" "0.55,0.57,0.6" b;
+  add_part "board" "matte" "0.35,0.37,0.4" b;
   (* saturated colour chart: 4x3 spheres, TonemappingTest
      proxy; high contrast edges show CA fringing *)
   let colours =

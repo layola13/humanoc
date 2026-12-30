@@ -61,9 +61,10 @@ character_id=17
 topology=bevy-order-independent-transparency/1
 params_hash=order_independent_transparency
 rig=none
+ground=false
 camera=0,-10,0:0,0,0:45
-light=point:4,-4,8:1,1,1:1500:0
-light=area:0,-9,5:0,0,0:1,0.98,0.95:400:12,6
+light=point:4,-4,8:1,1,1:1002:0
+background=0.169,0.173,0.184:1.7
 |}
 
 
@@ -72,12 +73,12 @@ let () =
   let parts = ref [] in
   let emit name preset colour centre =
     Hb_geometry.sphere_scene (dir ^ "/" ^ name ^ ".glb") centre 2. 56 40;
-    parts := Printf.sprintf "part=%s:%s.glb:%s:%s\n" name name preset colour
+    parts := Printf.sprintf "part=%s:%s.glb:%s:%s\nmat=%s;alpha=0.4\n" name name preset colour name
              :: !parts
   in
-  emit "ball_red" "glass" "1,0.55,0.55" (-1., 0., 0.75);
-  emit "ball_green" "glass" "0.55,1,0.55" (0., 0., -0.75);
-  emit "ball_blue" "glass" "0.55,0.55,1" (1., 0., 0.75);
+  emit "ball_red" "plastic" "1,0.15,0.15" (-1., 0., 0.75);
+  emit "ball_green" "plastic" "0.15,1,0.15" (0., 0., -0.75);
+  emit "ball_blue" "plastic" "0.15,0.15,1" (1., 0., 0.75);
   let oc = open_out (dir ^ "/order_independent_transparency.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter (output_string oc) (List.rev !parts);
