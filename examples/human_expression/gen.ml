@@ -34,12 +34,28 @@ let hb_cli () =
       if Sys.file_exists path then path
       else fail "hb_cli not found at %s (build: ocaml tools/build.ml)" path
 
+(* Sentinel: the base mesh solve-human reads first. Checking it
+   here turns a missing data tree into one clear gen error
+   naming $MPFB_DATA, instead of an hb_cli file-not-found on a
+   hardcoded path (run 38: workflow name registry missed this
+   example, so $MPFB_DATA was unset on the runner). *)
 let data_dir () =
+  let usable dir = Sys.file_exists (dir ^ "/3dobjs/base.obj") in
   match getenv_nonempty "MPFB_DATA" with
-  | Some dir -> dir
+  | Some dir ->
+      if usable dir then dir
+      else
+        fail "$MPFB_DATA=%s has no 3dobjs/base.obj (point it at \
+              the mpfb2 CC0 data directory, src/mpfb/data)" dir
   | None ->
       (match getenv_nonempty "HOME" with
-       | Some home -> home ^ "/workspace/refs/mpfb2/src/mpfb/data"
+       | Some home ->
+           let local = home ^ "/workspace/refs/mpfb2/src/mpfb/data" in
+           if usable local then local
+           else
+             fail "mpfb2 CC0 data not found: set $MPFB_DATA to \
+                   the data directory (src/mpfb/data); local \
+                   default %s does not exist" local
        | None -> fail "set $MPFB_DATA to the mpfb2 CC0 data directory")
 
 let run argv =

@@ -262,6 +262,21 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
 - 公开 API 限额：未认证 60 次/小时，轮询+注解易撞
   403 rate limit；跟进 run 时省着用（注解只查目标
   分片、轮询间隔拉长）。
+- human_expression rc=1 根因与修复（线5，2026-12-30）：
+  workflow 硬编码 MPFB_DATA 供给名单（7 例）漏了后加的
+  human_expression，其 gen.ml 未得 $MPFB_DATA 回退到
+  runner 不存在的 ~/workspace/refs/mpfb2 路径，
+  solve-human 读 base.obj NotFound rc=1（本地同口径
+  复现：无 MPFB_DATA + HOME 无 refs）。修复：供给名单
+  改为按 gen.ml 是否读 MPFB_DATA 动态派生（单一数据源，
+  新人体例自动供给、其余 unset；本地扫 290 例恰 8 例
+  得供给），human_expression gen.ml 加 base.obj 哨兵
+  （缺数据大声报 $MPFB_DATA，不再 hb_cli 文件未找到）。
+  本地已验：gen FIT a/b 过、Extract 等价 ok（37 语义
+  行）、host selftest 36 探针、单帧 verify ok（27
+  parts 全 watertight）；负向探针无数据/坏 MPFB_DATA/
+  空串均 rc=1 哨兵报错。Action 150 帧 verify 待含
+  本修复的 run 确认，不冒充已过。
 
 ## 校准例本地等价台账（2026-12-30，bob 1.4 后）
 
