@@ -34,9 +34,9 @@
    scene geometry/colours/light are copied exactly and the
    bright skybox is approximated by a neon panel + area light
    outside the slot (labelled in auto_exposure.humanoc).
-   Parts are GLB via tools/glb.ml; run with cwd = this directory:
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry cuboid); run with cwd = this directory:
      (cd examples/auto_exposure && ocaml gen.ml) *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -71,71 +71,17 @@ let walls =
   done;
   List.rev !acc
 
+(* Scene composition (camera/lights/exposure/parts) lives in
+   main.rt (Rattle ECS); this script only generates wall/panel
+   GLBs through hb_geometry. Wall colours above are the values
+   main.rt states per part. *)
 let () =
   List.iter
     (fun (name, centre, size, _) ->
-      Glb.write_box (dir ^ "/" ^ name ^ ".glb") centre size 0.)
+      Hb_geometry.box_scene (dir ^ "/" ^ name ^ ".glb") centre size 0.)
     walls;
   (* bright skybox stand-in outside the y=-2 slot *)
-  Glb.write_box (dir ^ "/sky_panel.glb") (0., -4.2, 0.) (11., 0.3, 6.5) 0.;
-  let oc = open_out (dir ^ "/auto_exposure.humanoc") in
-  output_string oc
-    "# Bevy examples/3d/auto_exposure.rs semantic copy\n\
-     # (MIT/Apache-2.0 bevy): dim coloured box around the camera\n\
-     # with a slot to a bright skybox; rotating swings metered\n\
-     # luminance and AutoExposure adapts like a human eye. Camera\n\
-     # bevy (1,0,0) looking at origin (fov 45 default) +\n\
-     # AutoExposure (basic_metering_mask.png) + Skybox pisa ktx2\n\
-     # brightness lux::DIRECT_SUNLIGHT; compensation curve\n\
-     # [(9,-2),(13,0),(15,0),(17,2)] EV100->stops; 11 walls\n\
-     # Plane3d half_size (2,0.5), levels -1..1, sides +-X/+-Z,\n\
-     # level-0 +Z skipped (slot), colour srgb(0.5+side.x*0.5,\n\
-     # 0.75-level*0.25, 0.5+side.z*0.5); ambient brightness 0;\n\
-     # PointLight intensity 2000 at origin. Bevy Y-up mapped to\n\
-     # humanoc Z-up: (x,y,z)->(x,-z,y); slot is the y=-2 wall,\n\
-     # wall planes are thin closed boxes (watertight GLB parts).\n\
-     # Approximations / blocked:\n\
-     # - exposure=-2 is the real project exposure key (bob\n\
-     #   exposure= stops, positive brighter), pinned to one\n\
-     #   frozen adapted state: static t=0 camera faces the dim\n\
-     #   -X walls, slot out of frame, i.e. the compensation\n\
-     #   curve's dim end EV100 9 -> -2 stops. Probe mean luma:\n\
-     #   no key 125.4, -2 stops 85.7, +2 stops 186.6.\n\
-     # - AutoExposure metering/adaptation itself: BLOCKED. bob\n\
-     #   renders one static exposure; there is no histogram\n\
-     #   metering loop, so nothing adapts when the view swings\n\
-     #   from dim wall to bright slot -- exposure=-2 does not\n\
-     #   meter. Metering mask texture, compensation curve as a\n\
-     #   live mapping, C/M/V toggles and the state UI text:\n\
-     #   BLOCKED / UI excluded. Left/Right camera rotation:\n\
-     #   static t=0 camera, input excluded.\n\
-     # - Skybox pisa ktx2 at DIRECT_SUNLIGHT brightness: BLOCKED\n\
-     #   asset; neon panel + warm area light outside the slot are\n\
-     #   the labelled bright-exterior approximation.\n\
-     # - PointLight 2000 calibrated to bob watts for this room;\n\
-     #   GlobalAmbientLight 0: bob world lighting is not\n\
-     #   project-controllable; the exposure=-2 pin above is what\n\
-     #   brings the walls back to bevy's dim-box level.\n\
-     # Regenerate: (cd examples/auto_exposure && ocaml gen.ml)\n\
-     # Run (480p, 5 s video):\n\
-     #   ocaml tools/humanoc.ml render --project examples/auto_exposure/auto_exposure.humanoc \\\n\
-     #     --out build/examples/auto_exposure --fast --size 854x480 \\\n\
-     #     --frames 150 --fps 30 --render auto_exposure.gif\n\
-     schema=humanoc-project/1\n\
-     character_id=13\n\
-     topology=bevy-auto-exposure/1\n\
-     params_hash=auto_exposure\n\
-     rig=none\n\
-     camera=1,0,0:0,0,0:45\n\
-     light=point:0,0,0:1,1,1:3:0\n\
-     light=area:0,-3.4,0:0,0,0:1,0.96,0.88:180:7,4\n\
-     exposure=-2\n\
-     part=sky_panel:sky_panel.glb:neon:1,0.97,0.9\n";
-  List.iter
-    (fun (name, _, _, (r, g, b)) ->
-      Printf.fprintf oc "part=%s:%s.glb:matte:%.3f,%.3f,%.3f\n" name name r
-        g b)
-    walls;
-  close_out oc;
+  Hb_geometry.box_scene (dir ^ "/sky_panel.glb") (0., -4.2, 0.)
+    (11., 0.3, 6.5) 0.;
   Printf.printf "auto_exposure: %d walls + sky panel written\n"
     (List.length walls)

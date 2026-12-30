@@ -23,10 +23,10 @@
    - Camera2d orthographic + unlit sprites: telephoto
      perspective camera and matte panels under an even
      frontal area light stand in; 2D excluded (AGENTS.md).
-   Parts are GLB via tools/glb.ml; run with cwd = this
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry cuboid); run with cwd = this
    directory; generated .glb parts are gitignored. This
    script also writes color_animation.humanoc. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -131,52 +131,15 @@ let rows =
       let h = hy +. dh /. 2. in
       to_srgb (oklab_to_lin (l, c *. cos h, c *. sin h)))) ]
 
-let header = {|
-# Bevy examples/animation/color_animation.rs semantic copy
-# (MIT/Apache bevy): Camera2d, six 75x75 sprites, x =
-# 600*(t-0.5), t=(sin(elapsed)+1)/2, rows y 275..-275;
-# curve rows CubicBezier [WHITE,yellow,RED,BLACK] in
-# LinearRgba/Xyza/Oklaba, mixed rows piecewise in
-# Hsla/Srgba/Oklcha. Scale 1 unit = 100 px, bob z-up.
-# Colours computed in each space at t=0.5 by gen.ml.
-# Motion: 12-long pendulum pivots, ry +-14.48 deg
-# (x -3..3, arc drop ~0.38 + tilt), cosine 5 s clip.
-# BLOCKED: per-frame colour animation (no material
-# animation surface; t=0.5 colours baked), true
-# translation + sin timing, Camera2d ortho/unlit sprite
-# (telephoto + matte panels under area light stand in).
-# Regenerate: (cd examples/color_animation && ocaml gen.ml)
-# Run (480p, 5 s video):
-#   ocaml tools/humanoc.ml render --project examples/color_animation/color_animation.humanoc \
-#     --out build/examples/color_animation --fast --size 854x480 \
-#     --frames 150 --fps 30 --render color_animation.gif
-schema=humanoc-project/1
-character_id=82
-topology=bevy-color-animation/1
-params_hash=color_animation
-rig=custom
-bone=root:-:0,0,-4:0,0,4
-|}
-
+(* Scene composition (bones/clip/camera/parts with the row
+   colours computed above) lives in main.rt (Rattle ECS); this
+   script only generates panel GLBs through hb_geometry and
+   prints the computed t=0.5 colours main.rt states, so the
+   derivation stays checkable. *)
 let () =
-  let swing = asin (3. /. 12.) *. 180. /. pi in
-  let oc = open_out (Filename.concat dir "color_animation.humanoc") in
-  output_string oc (String.sub header 1 (String.length header - 1));
-  List.iter (fun (name, z, _) ->
-      Printf.fprintf oc "bone=pivot_%s:root:0,0,%.4f:0,0,%.4f\n"
-        name (z -. 12.) z) rows;
-  Printf.fprintf oc "clip=slide\nclipdecl=slide:5\n";
-  List.iter (fun (name, _, _) ->
-      Printf.fprintf oc "clippose=slide:pivot_%s:0,%.4f,0:0,%.4f,0\n"
-        name (-.swing) swing) rows;
-  Printf.fprintf oc "ground=false\n";
-  Printf.fprintf oc "background=0.12,0.12,0.14:0.5\n";
-  Printf.fprintf oc "camera=0,-30,0:0,0,0:12.9\n";
-  Printf.fprintf oc "light=area:0,-8,0:0,0,0:1,1,1:900:12,8\n";
   List.iter (fun (name, z, (r, g, b)) ->
-      Glb.write_box (Filename.concat dir (name ^ ".glb"))
+      Hb_geometry.box_scene (Filename.concat dir (name ^ ".glb"))
         (0., 0., z) (0.75, 0.05, 0.75) 0.;
-      Printf.fprintf oc "part=%s:%s.glb:matte:%.4f,%.4f,%.4f:pivot_%s\n"
-        name name r g b name) rows;
-  close_out oc;
-  print_endline "color_animation: 6 glb parts + humanoc written"
+      Printf.printf "color_animation row %s colour %.4f,%.4f,%.4f\n"
+        name r g b) rows;
+  print_endline "color_animation: 6 glb parts written"
