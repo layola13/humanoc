@@ -220,6 +220,38 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   `$MPFB_DATA`（human/human_rig 带哨兵校验），
   workflow case 清单与 traced case 清单齐。
 
+## run 38 台账（2026-12-30，线1跟进，8 例转 ok 判定）
+
+- 并发组改名 `render-examples-v2-`（36fcc6f）逃逸 run 25
+  僵尸 shard 后，run 38（36fcc6f）立即启动，16/16 分片
+  success、summary 红（有失败例）：**288 ok / 2 fail /
+  290 例**（注解逐片计数求和）。run 24 的 8 失败例中
+  **7 例转 ok**：depth_of_field、clothing、human、
+  human_full、human_rig、human_skin、human_white
+  （MPFB_DATA 供给 + traced 注册表生效）；motion_blur
+  仍 rc=1；另新增 human_expression rc=1（新例，非
+  run 24 八例，归其线）。run 37 仍 pending 在旧并发组
+  排 run 25 后，僵尸 shard 自愈/330 分钟超时后会
+  重复渲染一遍，无害。
+- motion_blur 根因（本地同口径复现）：`part is not
+  watertight: car12_wheel0`，hb_cli verify-check
+  fail-close。轮毂 cylinder（hb_geometry capped_tube）
+  接缝顶点 theta=TAU 生成，f32 sin(TAU)≈-8.7e-8≠0，
+  basis 变换+平移后在场景量级舍入成 1-ulp 裂缝
+  （GLB 唯一顶点 35 vs 正常轮 34），bob 水密判定
+  失败；其余 79 个轮角度下恰好舍入重合。修复：
+  `ring_point` 把 theta>=TAU 回绕到 0，接缝顶点与
+  theta=0 位级一致（sphere/capsule/cone/cylinder/
+  frustum 共用此函数一并受益），hb_geometry selftest
+  加接缝位级相等探针。本地等价已验：hb_cli selftest
+  全绿（hb_geometry 53）；motion_blur 同 CI 口径
+  traced --spp 2、854x480/150 帧/30fps 视频 +
+  预览静帧均 verify ok（441 parts, 2 lights）。
+  Action 转 ok 待下个 run 注解确认，不预先计数。
+- 公开 API 限额：未认证 60 次/小时，轮询+注解易撞
+  403 rate limit；跟进 run 时省着用（注解只查目标
+  分片、轮询间隔拉长）。
+
 ## 校准例本地等价台账（2026-12-30，bob 1.4 后）
 
 灯光 / bloom / fog 校准（docs/LIGHT_CALIBRATION.md、
