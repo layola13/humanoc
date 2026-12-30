@@ -108,11 +108,11 @@ let atlas_pixel x y =
   let lx = x mod 64 and ly = y mod 64 in
   if lx < 3 || ly < 3 || lx > 60 || ly > 60 then (24, 24, 28)
   else
-    let r = (id * 67) mod 200 + 40
-    and g = (id * 131) mod 200 + 40
-    and b = (id * 197) mod 200 + 40 in
+    let r = (id * 67) mod 180 + 70
+    and g = (id * 131) mod 180 + 70
+    and b = (id * 197) mod 180 + 70 in
     if (lx / 8 + ly / 8 + id) mod 2 = 0 then (r, g, b)
-    else (r / 2, g / 2, b / 2)
+    else (r * 7 / 8, g * 7 / 8, b * 7 / 8)
 
 let humanoc = {|# Bevy examples/shader_advanced/texture_binding_array.rs
 # semantic copy (MIT/Apache bevy): 16 RPG tiles bound
@@ -127,6 +127,9 @@ let humanoc = {|# Bevy examples/shader_advanced/texture_binding_array.rs
 #   artwork not reproduced) via texture= boxed map
 #   tscale=1 (no UVs), matte + area fill for unlit.
 # Regenerate: (cd examples/shader_advanced_texture_binding_array && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, area fill up, atlas
+# checker dark half brightened.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_texture_binding_array/shader_advanced_texture_binding_array.humanoc \
 #     --out build/examples/shader_advanced_texture_binding_array --fast --size 854x480 \
@@ -138,8 +141,9 @@ params_hash=shader_advanced_texture_binding_array
 rig=none
 ground=false
 camera=2,-2,2:0,0,0:45
-light=area:2,-5,4:0,0,0:1,1,1:220:7,5
+light=area:2,-5,4:0,0,0:1,1,1:550:7,5
 light=sun:-0.35,0.3,-0.89:1,1,1:1.2
+background=0.169,0.173,0.184:1.7
 part=cube:cube.glb:matte:1,1,1
 texture=cube;file=atlas.png;tscale=1
 |}

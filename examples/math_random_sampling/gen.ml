@@ -97,8 +97,8 @@ let header = {|# Bevy examples/math/random_sampling.rs (MIT/Apache
 # 12x12 srgb(0.3,0.5,0.3) at Bevy y=-2.5, PointLight (4,8,4),
 # Camera3d (-2,3,5)->origin, Bevy (x,y,z)->bob (x,-z,y).
 # 100 interior samples pink srgb(1.0,0.8,0.8) r=0.03 (D key,
-# Interior mode) + 100 boundary samples cyan (Boundary mode,
-# recoloured to distinguish; upstream same pink), drawn by
+# Interior mode) + 100 boundary samples pink (Boundary mode,
+# same pink as upstream), drawn by
 # gen.ml with Cuboid interior/boundary sampling semantics.
 # BLOCKED / approximation (registered, not faked):
 # - ChaCha8Rng seed 19878367467712 replaced by deterministic
@@ -106,6 +106,10 @@ let header = {|# Bevy examples/math/random_sampling.rs (MIT/Apache
 # - M/R/S/D keys, mouse camera orbit, UI text: no surface.
 # - Blend transparency approximated by edge frame; metallic by plastic.
 # Regenerate: (cd examples/math_random_sampling && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, point 2000W, boundary
+# samples back to upstream pink, edge frame darker
+# purple plastic (was neon lavender).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/math_random_sampling/math_random_sampling.humanoc \
 #     --out build/examples/math_random_sampling --fast --size 854x480 \
@@ -117,8 +121,9 @@ params_hash=math_random_sampling
 rig=none
 ground=false
 camera=-2,-5,3:0,0,0:45
-light=point:4,-4,8:1,1,1:6000:0
-light=area:-2,-5,4:0,0,0:1,1,1:250:6,4
+light=point:4,-4,8:1,1,1:2000:0
+light=area:-2,-5,4:0,0,0:1,1,1:300:6,4
+background=0.169,0.173,0.184:1.7
 |}
 
 let rng_state = ref 19878367467712L
@@ -157,7 +162,7 @@ let () =
     mesh_part (Printf.sprintf "cuboid_edge_%d" i)
       (tube (bob (List.nth corners a)) (bob (List.nth corners b))
          0.025 8)
-      "neon" "0.45,0.30,0.95") edges;
+      "plastic" "0.45,0.30,0.90") edges;
   for i = 0 to 99 do
     mesh_part (Printf.sprintf "interior_%d" i)
       (sphere (bob (sample_interior ())) 0.03)
@@ -166,7 +171,7 @@ let () =
   for i = 0 to 99 do
     mesh_part (Printf.sprintf "boundary_%d" i)
       (sphere (bob (sample_boundary ())) 0.03)
-      "neon" "0.25,0.85,0.95"
+      "plastic" "1.0,0.8,0.8"
   done;
   let oc = open_out "math_random_sampling.humanoc" in
   output_string oc header;

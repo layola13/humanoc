@@ -45,6 +45,8 @@ let header = {|# Bevy examples/shader_advanced/custom_shader_instancing.rs
 #   instances baked as GLB parts, neon = unlit shader
 #   colour. Weak sun only so the project has a light.
 # Regenerate: (cd examples/shader_advanced_custom_shader_instancing && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background (was gradient world).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_custom_shader_instancing/shader_advanced_custom_shader_instancing.humanoc \
 #     --out build/examples/shader_advanced_custom_shader_instancing --fast --size 854x480 \
@@ -57,6 +59,7 @@ rig=none
 ground=false
 camera=0,-15,0:0,0,0:45
 light=sun:0,-1,-0.2:1,1,1:1
+background=0.169,0.173,0.184:1.7
 |}
 
 let () =

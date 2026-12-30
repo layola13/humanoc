@@ -31,6 +31,8 @@ let humanoc = {|# Bevy examples/shader_advanced/custom_vertex_attribute.rs
 #   surface; visible result (unlit red) = neon preset.
 #   Weak sun only so the project has a light.
 # Regenerate: (cd examples/shader_advanced_custom_vertex_attribute && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background (was gradient world).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_custom_vertex_attribute/shader_advanced_custom_vertex_attribute.humanoc \
 #     --out build/examples/shader_advanced_custom_vertex_attribute --fast --size 854x480 \
@@ -43,6 +45,7 @@ rig=none
 ground=false
 camera=-2,-5,2.5:0,0,0:45
 light=sun:-0.35,0.3,-0.89:1,1,1:1
+background=0.169,0.173,0.184:1.7
 part=cube:cube.glb:neon:1,0,0
 |}
 

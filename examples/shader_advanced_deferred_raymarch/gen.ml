@@ -271,6 +271,10 @@ let header = {|# Bevy examples/shader_advanced/deferred_raymarch.rs
 #   SDF surface, time animation frozen.
 # - FreeCamera excluded; ambient -> area fill.
 # Regenerate: (cd examples/shader_advanced_deferred_raymarch && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, sun 3 (8000 lux
+# calibration with tonemap compensation), area
+# ambient fill, gyroid plastic (palette lift).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_deferred_raymarch/shader_advanced_deferred_raymarch.humanoc \
 #     --out build/examples/shader_advanced_deferred_raymarch --fast --size 854x480 \
@@ -283,7 +287,8 @@ rig=none
 ground=false
 camera=4,-6,3:0,0,0.2:45
 light=sun:-0.408,0.408,-0.816:1,1,1:3
-light=area:0,-7,5:0,0,0:0.9,0.95,1:180:8,5
+light=area:0,-7,5:0,0,0:0.9,0.95,1:220:8,5
+background=0.169,0.173,0.184:1.7
 part=ground:ground.glb:matte:0.3,0.5,0.3
 part=cube:cube.glb:plastic:0.2,0.4,0.9
 |}
@@ -302,7 +307,7 @@ let () =
   in
   output_string oc header;
   let c = float cnt in
-  Printf.fprintf oc "part=gyroid:gyroid.glb:steel:%.4f,%.4f,%.4f\n"
+  Printf.fprintf oc "part=gyroid:gyroid.glb:plastic:%.4f,%.4f,%.4f\n"
     (sr /. c) (sg /. c) (sb /. c);
   close_out oc;
   Printf.printf

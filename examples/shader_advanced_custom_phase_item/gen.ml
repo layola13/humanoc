@@ -15,7 +15,7 @@
      surface; the triangle is baked to GLB.
    - per-vertex colour interpolation: bob parts carry a
      single material colour, so the triangle is
-     subdivided (n=8, 64 cells) and each cell coloured
+     subdivided (n=12, 144 cells) and each cell coloured
      by its centroid barycentric weights (neon = unlit).
      Gradient is quantised, not per-pixel.
    - 0.02 prism thickness so bob sees closed solids.
@@ -27,7 +27,7 @@ let dir = Filename.dirname Sys.argv.(0)
 (* subdivided RGB triangle as thin prisms, bob coords *)
 let write_triangle oc =
   let a = (-0.866, -0.5) and b = (0.866, -0.5) and c = (0., 1.) in
-  let n = 8 in
+  let n = 12 in
   let pt i j =
     (* barycentric grid point, i+j<=n; weights (wa,wb,wc) *)
     let wa = float (n - i - j) /. float n
@@ -82,11 +82,14 @@ let header = {|# Bevy examples/shader_advanced/custom_phase_item.rs
 # BLOCKED / approximation (registered, not faked):
 # - render phase / draw command / GPU vertex+index
 #   buffers / pipeline: no bob surface; geometry baked.
-# - vertex-colour gradient quantised to 64 subdivided
+# - vertex-colour gradient quantised to 144 subdivided
 #   neon cells (centroid barycentric colour), not
 #   per-pixel interpolation. Weak sun added only so the
 #   project has a light; neon parts are unlit.
 # Regenerate: (cd examples/shader_advanced_custom_phase_item && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# n=12 subdivision (finer vertex-colour gradient),
+# flat ClearColor background.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_custom_phase_item/shader_advanced_custom_phase_item.humanoc \
 #     --out build/examples/shader_advanced_custom_phase_item --fast --size 854x480 \
@@ -99,6 +102,7 @@ rig=none
 ground=false
 camera=0,-1,0:0,0,0:45
 light=sun:0,-1,-0.2:1,1,1:1
+background=0.169,0.173,0.184:1.7
 |}
 
 let () =

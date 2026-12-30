@@ -39,6 +39,10 @@ let humanoc = {|# Bevy examples/shader_advanced/custom_post_processing.rs
 #   channel offsets + intensity animation blocked).
 # - cube rotation (0.55/0.15 rad/s): t=0 pose baked.
 # Regenerate: (cd examples/shader_advanced_custom_post_processing && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# white clear strength 0.6->5 (was grey), sun
+# illuminance-1000 calibration 1.0 + area fill, cube
+# yaw 35deg representative rotation pose.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_custom_post_processing/shader_advanced_custom_post_processing.humanoc \
 #     --out build/examples/shader_advanced_custom_post_processing --fast --size 854x480 \
@@ -49,16 +53,17 @@ topology=bevy-shader-advanced-custom-post-processing/1
 params_hash=shader_advanced_custom_post_processing
 rig=none
 ground=false
-background=1,1,1:0.6
+background=1,1,1:5
 camera=0,-5,0:0,0,0:45
-light=sun:-0.35,0.3,-0.89:1,1,1:2.2
+light=sun:-0.35,0.3,-0.89:1,1,1:1
+light=area:0,-6,3:0,0,0.5:1,1,1:60:7,5
 lens=0.5
-part=cube:cube.glb:plastic:0.8,0.7,0.6
+part=cube:cube.glb:matte:0.8,0.7,0.6
 |}
 
 let () =
   Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.5)
-    (1., 1., 1.) 0.;
+    (1., 1., 1.) 35.;
   let oc =
     open_out
       (Filename.concat dir

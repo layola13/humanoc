@@ -190,6 +190,9 @@ let header = {|# Bevy examples/math/custom_primitives.rs (MIT/Apache
 #   time).
 # - 2D ortho camera + RED emissive approximated (neon red).
 # Regenerate: (cd examples/math_custom_primitives && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, base removed, camera
+# closer, point/area down (highlight blow-out).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/math_custom_primitives/math_custom_primitives.humanoc \
 #     --out build/examples/math_custom_primitives --fast --size 854x480 \
@@ -211,10 +214,10 @@ clippose=spin:ring:0,18,0:0,-18,0
 clippose=spin:extrusion:0,0,-18:0,0,18
 clippose=spin:ring_extrusion:0,0,18:0,0,-18
 ground=false
-background=0.08,0.09,0.11:0.6
-camera=0,-11.5,2.6:0,0,0.7:42
-light=point:8,-1,12:1,1,1:12000:0
-light=area:0,-8,6:0,0,0.5:1,1,1:500:12,7
+background=0.169,0.173,0.184:1.7
+camera=0,-9.5,2.2:0,0,0.7:42
+light=point:8,-1,12:1,1,1:4000:0
+light=area:0,-8,6:0,0,0.5:1,1,1:300:12,7
 |}
 
 let () =
@@ -225,8 +228,6 @@ let () =
     "heart r=0.5: perimeter %.4f area %.4f bounding_circle \
      centre (%.4f,%.4f) r %.4f aabb (%.3f,%.3f)-(%.3f,%.3f)\n"
     (heart_perimeter_len 0.5) (heart_area 0.5) bcx bcy br mnx mny mxx mxy;
-  box_part "base" (0., 0.4, -0.95) (11.4, 3.2, 0.3)
-    "matte" "0.16,0.17,0.20" None;
   (* panel basis: u = x, v = z (heart up), w = y (depth) *)
   let u = (1., 0., 0.) and v = (0., 0., 1.) and w = (0., 1., 0.) in
   let outer = heart_perimeter 0.5 in

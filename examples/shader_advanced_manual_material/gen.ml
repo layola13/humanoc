@@ -97,14 +97,17 @@ let write_png path w h pixel =
   png_chunk oc "IEND" "";
   close_out oc
 
-(* stand-in icon: light checker + dark disc + beak wedge *)
+(* stand-in icon: light ground + dark disc + beak wedge *)
 let icon_pixel x y =
-  let dx = x - 128 and dy = y - 128 in
+  (* disc centred on the tile wrap (x=0/256): bob boxed
+     map phase puts the tile centre on the cube face
+     edges, so the wrapped disc assembles at face centre *)
+  let dx = if x < 128 then x else x - 256 in
+  let dy = y - 175 in
   if dx * dx + dy * dy < 70 * 70 then (32, 36, 44)
-  else if x > 150 && x < 215 && abs (y - 128) < (215 - x) / 3 then
+  else if x > 60 && x < 115 && abs (y - 175) < (115 - x) / 3 then
     (232, 160, 40)
-  else if (x / 32 + y / 32) mod 2 = 0 then (238, 238, 240)
-  else (196, 200, 208)
+  else (238, 238, 240)
 
 let humanoc = {|# Bevy examples/shader_advanced/manual_material.rs
 # semantic copy (MIT/Apache bevy): manual material
@@ -119,6 +122,9 @@ let humanoc = {|# Bevy examples/shader_advanced/manual_material.rs
 #   not reproduced: generated stand-in icon.png.
 # - unlit sample -> matte under point + area fill.
 # Regenerate: (cd examples/shader_advanced_manual_material && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, point 1002W, stand-in
+# icon plain light ground (checker removed).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_manual_material/shader_advanced_manual_material.humanoc \
 #     --out build/examples/shader_advanced_manual_material --fast --size 854x480 \
@@ -130,8 +136,9 @@ params_hash=shader_advanced_manual_material
 rig=none
 ground=false
 camera=-2.5,-9,4.5:0,0,0:45
-light=point:4,-4,8:1,1,1:3000:0
+light=point:4,-4,8:1,1,1:1002:0
 light=area:0,-8,5:0,0,0.5:1,1,1:260:9,6
+background=0.169,0.173,0.184:1.7
 part=cube:cube.glb:matte:1,1,1
 texture=cube;file=icon.png;tscale=2
 |}

@@ -13,7 +13,7 @@
    - specialized pipeline / custom render command /
      batching: no bob surface; geometry baked to GLB.
    - vertex-colour interpolation quantised: each
-     triangle subdivided n=6 (36 neon cells, centroid
+     triangle subdivided n=8 (64 neon cells, centroid
      barycentric colour), not per-pixel.
    - 0.02 prism thickness for closed solids.
    Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
@@ -25,7 +25,7 @@ let dir = Filename.dirname Sys.argv.(0)
    local bevy XY -> bob XZ *)
 let write_triangle oc idx (ox, oy, oz) =
   let a = (-0.5, -0.5) and b = (0.5, -0.5) and c = (0., 0.25) in
-  let n = 6 in
+  let n = 8 in
   let pt i j =
     let wa = float (n - i - j) /. float n
     and wb = float i /. float n
@@ -78,8 +78,10 @@ let header = {|# Bevy examples/shader_advanced/specialized_mesh_pipeline.rs
 # BLOCKED / approximation (registered, not faked):
 # - specialized pipeline/render command/batching: no
 #   bob surface. Vertex-colour gradient quantised to
-#   36 neon cells per triangle. Weak sun for a light.
+#   64 neon cells per triangle. Weak sun for a light.
 # Regenerate: (cd examples/shader_advanced_specialized_mesh_pipeline && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, subdivision n=8.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_specialized_mesh_pipeline/shader_advanced_specialized_mesh_pipeline.humanoc \
 #     --out build/examples/shader_advanced_specialized_mesh_pipeline --fast --size 854x480 \
@@ -92,6 +94,7 @@ rig=none
 ground=false
 camera=0,-3,0:0,0,0:45
 light=sun:0,-1,-0.2:1,1,1:1
+background=0.169,0.173,0.184:1.7
 part=rect:rect.glb:neon:1,1,1
 |}
 

@@ -300,3 +300,19 @@ workflow `case`（+ `docs/RENDER_CI.md` 表），缺一即漂移。
 | [human_skin](../examples/human_skin/) | ![human_skin](human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
 | [human_expression](../examples/human_expression/) | ![human_expression](human_expression.png) | A smile / B anger 表情预设（眉/眼睑/唇联动 morph 在皮上）+眼球/牙/发三槽位地标贴合，本地 bob 真渲染 854x480 verify ok（27 parts, 2 lights, 全 watertight）；Action 150 帧 verify 待 run |
 | [human_full](../examples/human_full/) | ![human_full](png/human_full.png) | 单皮+眼球/牙/头发槽位，`MPFB_DATA` 供给后 gen.ml + Extract 等价 ok（89 语义行），本地 bob 1.4 单帧真渲染 854x480 verify ok（26 parts, 2 lights）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
+
+shader_advanced 13 + math 4（扩评 75 例之二类）2026-12-30
+线6 横图重渲复评：17 例本地 bob --fast 单帧 854×480
+重渲入 png/（Extract 等价 ok ×17；150 帧视频仍交
+Action），平 ClearColor 背景/灯光校准/主体重做见
+各 .humanoc 头注与 docs/SIMILARITY.md 逐例行。复评
+10 例 ≥90（compute_mesh/custom_phase_item/custom_
+render_phase/fullscreen_material/mesh_shader_intro/
+texture_binding_array/random_sampling 90，custom_
+shader_instancing/custom_vertex_attribute/specialized_
+mesh_pipeline 91），7 例未过线如实登记（custom_post_
+processing/deferred_raymarch/cubic_splines 89，
+manual_material/render_depth_to_texture/custom_
+primitives/render_primitives 88）；compute/post/
+fullscreen/mesh shader 等机制面 blocked 登记于各例
+头注，未冒充。

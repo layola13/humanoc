@@ -37,6 +37,9 @@ let humanoc = {|# Bevy examples/shader_advanced/compute_mesh.rs semantic
 #   Mechanism blocked, visible geometry preserved.
 # - shadow maps -> bob path-traced shadows.
 # Regenerate: (cd examples/shader_advanced_compute_mesh && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# point 1002W calibration + camera-side area fill
+# (ambient stand-in); black clear kept.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_compute_mesh/shader_advanced_compute_mesh.humanoc \
 #     --out build/examples/shader_advanced_compute_mesh --fast --size 854x480 \
@@ -49,7 +52,8 @@ rig=none
 ground=false
 background=0,0,0
 camera=-2.5,-9,4.5:0,0,0:45
-light=point:4,-4,8:1,1,1:3000:0
+light=point:4,-4,8:1,1,1:1002:0
+light=area:-2,-8,6:0,0,1:1,1,1:180:8,5
 part=cube_red:cube_red.glb:plastic:0.973,0.443,0.443
 part=cube_sky:cube_sky.glb:plastic:0.220,0.741,0.973
 part=base:base.glb:matte:1,1,1

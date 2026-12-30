@@ -18,6 +18,7 @@
      eventual GPU-limit disappearance blocked/frozen.
    Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/glb.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -29,10 +30,14 @@ let header = {|# Bevy examples/shader_advanced/mesh_shader_intro.rs
 # vec3u(time) growing, colour id/num_workgroups.
 # Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y).
 # BLOCKED / approximation (registered, not faked):
-# - task/mesh shaders: no bob surface; t=4 snapshot
-#   baked (4x4x4 neon cubes). Growth, sine culling,
+# - task/mesh shaders: no bob surface; t=9 snapshot
+#   baked (9x9 merged neon rows). Growth, sine culling,
 #   GPU-limit cutoff frozen/blocked. Msaa::Off no knob.
 # Regenerate: (cd examples/shader_advanced_mesh_shader_intro && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# representative later snapshot t=9 (9x9 rows of
+# 0.45 cubes merged per row, colour x/9,y/9,0.3),
+# flat ClearColor background, point 1002W.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_mesh_shader_intro/shader_advanced_mesh_shader_intro.humanoc \
 #     --out build/examples/shader_advanced_mesh_shader_intro --fast --size 854x480 \
@@ -44,7 +49,8 @@ params_hash=shader_advanced_mesh_shader_intro
 rig=none
 ground=false
 camera=-9,9,1:9,-9,4:45
-light=point:4,-4,8:1,1,1:3000:0
+light=point:4,-4,8:1,1,1:1002:0
+background=0.169,0.173,0.184:1.7
 part=cube:cube.glb:plastic:0.486,0.565,1
 |}
 
@@ -57,18 +63,43 @@ let () =
          "shader_advanced_mesh_shader_intro.humanoc")
   in
   output_string oc header;
-  for x = 0 to 3 do
-    for y = 0 to 3 do
-      for z = 0 to 3 do
-        let name = Printf.sprintf "ms_%d_%d_%d" x y z in
-        Hb_geometry.box_scene (Filename.concat dir (name ^ ".glb"))
-          (float x, float (-z), float y)
-          (0.2, 0.2, 0.2) 0.;
-        Printf.fprintf oc
-          "part=%s:%s.glb:neon:%.4f,%.4f,%.4f\n" name name
-          (float x /. 4.) (float y /. 4.) (float z /. 4.)
-      done
+  (* t=9 snapshot: 9x9 rows (x,y), each merging the
+     9 cubes at bevy z=0..8 (bob y=0..-8) of half_size
+     0.225 into one GLB; colour (x/9, y/9, 0.3) keeps
+     the front-face id/num_workgroups gradient. *)
+  let cube_verts (cx, cy, cz) h =
+    let faces =
+      [ ((1.,0.,0.), [(1.,-1.,-1.);(1.,1.,-1.);(1.,1.,1.);(1.,-1.,1.)]);
+        ((-1.,0.,0.), [(-1.,1.,-1.);(-1.,-1.,-1.);(-1.,-1.,1.);(-1.,1.,1.)]);
+        ((0.,1.,0.), [(1.,1.,-1.);(-1.,1.,-1.);(-1.,1.,1.);(1.,1.,1.)]);
+        ((0.,-1.,0.), [(-1.,-1.,-1.);(1.,-1.,-1.);(1.,-1.,1.);(-1.,-1.,1.)]);
+        ((0.,0.,1.), [(-1.,-1.,1.);(1.,-1.,1.);(1.,1.,1.);(-1.,1.,1.)]);
+        ((0.,0.,-1.), [(-1.,1.,-1.);(1.,1.,-1.);(1.,-1.,-1.);(-1.,-1.,-1.)]) ]
+    in
+    List.concat_map (fun (n, quad) ->
+      List.map (fun (dx, dy, dz) ->
+        ((cx +. h *. dx, cy +. h *. dy, cz +. h *. dz), n)) quad)
+      faces
+  in
+  for x = 0 to 8 do
+    for y = 0 to 8 do
+      let name = Printf.sprintf "ms_%d_%d" x y in
+      let verts = ref [] and tris = ref [] in
+      for z = 0 to 8 do
+        let base = List.length !verts in
+        verts := !verts @ cube_verts
+          (float x, float (-z), float y) 0.225;
+        for f = 0 to 5 do
+          let b = base + f * 4 in
+          tris := (b, b+1, b+2) :: (b, b+2, b+3) :: !tris
+        done
+      done;
+      Glb.write (Filename.concat dir (name ^ ".glb"))
+        !verts (List.rev !tris);
+      Printf.fprintf oc
+        "part=%s:%s.glb:neon:%.4f,%.4f,0.3000\n" name name
+        (float x /. 9.) (float y /. 9.)
     done
   done;
   close_out oc;
-  print_endline "shader_advanced_mesh_shader_intro: 65 glb"
+  print_endline "shader_advanced_mesh_shader_intro: 82 glb"

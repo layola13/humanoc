@@ -113,6 +113,11 @@ let header = {|# Bevy examples/math/cubic_splines.rs (MIT/Apache upstream),
 # - Cardinal endpoint tangents / B-spline trimming
 #   approximated vs bevy_math internals.
 # Regenerate: (cd examples/math_cubic_splines && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, panel/base removed
+# (curves on clear), lights down, camera closer,
+# non-default
+# modes dimmed (white Hermite = upstream default).
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/math_cubic_splines/math_cubic_splines.humanoc \
 #     --out build/examples/math_cubic_splines --fast --size 854x480 \
@@ -123,10 +128,10 @@ topology=bevy-math-cubic-splines/1
 params_hash=math_cubic_splines
 rig=none
 ground=false
-background=0.08,0.09,0.11:0.6
-camera=0,-7.5,0.9:0,0,0.1:42
-light=area:0,-6,4:0,0,0:1,1,1:800:10,6
-light=point:3,-3,5:1,1,1:400:0
+background=0.169,0.173,0.184:1.7
+camera=0,-5.6,0.7:0,0,0.15:42
+light=area:0,-6,4:0,0,0:1,1,1:250:10,6
+light=point:3,-3,5:1,1,1:150:0
 |}
 
 let points : v2 list =
@@ -194,13 +199,9 @@ let curve_part name depth colour pts closed =
   mesh_part name (tube pts3 radii 10 closed) "neon" colour
 
 let () =
-  box_part "base" (0., 0.5, -1.55) (5.6, 1.8, 0.3)
-    "matte" "0.16,0.17,0.20";
-  box_part "panel" (0., 0.62, 0.05) (5.2, 0.25, 3.0)
-    "matte" "0.13,0.14,0.17";
-  curve_part "curve_bspline" 0.38 "0.95,0.35,0.85" (bspline_curve ()) false;
-  curve_part "curve_cyclic" 0.20 "1.0,0.85,0.25" (hermite_curve true) true;
-  curve_part "curve_cardinal" (-0.20) "0.25,0.85,0.95"
+  curve_part "curve_bspline" 0.38 "0.20,0.08,0.18" (bspline_curve ()) false;
+  curve_part "curve_cyclic" 0.20 "0.20,0.17,0.05" (hermite_curve true) true;
+  curve_part "curve_cardinal" (-0.20) "0.05,0.18,0.20"
     (cardinal_curve ()) false;
   curve_part "curve_hermite" 0.0 "1.0,1.0,1.0" (hermite_curve false) false;
   List.iteri (fun i p ->

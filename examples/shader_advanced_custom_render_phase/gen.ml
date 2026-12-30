@@ -38,6 +38,8 @@ let humanoc = {|# Bevy examples/shader_advanced/custom_render_phase.rs
 #   too, so no visible loss. Shadow maps -> bob
 #   path-traced shadows; Msaa::Off no bob knob.
 # Regenerate: (cd examples/shader_advanced_custom_render_phase && ocaml gen.ml)
+# Similarity redo (2026-12-30, docs/SIMILARITY.md):
+# flat ClearColor background, point 1002W + area fill.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_custom_render_phase/shader_advanced_custom_render_phase.humanoc \
 #     --out build/examples/shader_advanced_custom_render_phase --fast --size 854x480 \
@@ -49,7 +51,9 @@ params_hash=shader_advanced_custom_render_phase
 rig=none
 ground=false
 camera=-2,-9,4.5:0,0,0:45
-light=point:4,-4,8:1,1,1:3000:0
+light=point:4,-4,8:1,1,1:1002:0
+light=area:-2,-8,6:0,0,0:1,1,1:150:8,5
+background=0.169,0.173,0.184:1.7
 part=base:base.glb:matte:1,1,1
 part=cube:cube.glb:neon:1,0,0
 part=ball:ball.glb:neon:1,0,0
