@@ -665,11 +665,11 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | ecs_hotpatching_systems † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption HOTPATCH TEXT、地板收缩、机位拉近，白 text 板+青 channel+橙 patch 球+红 click 球全可见。残差：窗口/点击输入排除、hotpatch 时序 blocked；±5 |
 | ecs_immutable_components | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 mutable + 蓝 immutable 锁框 + 紫 NameIndex 栏 + 三 name 球可读。残差：hook 维护索引过程 blocked |
 | ecs_iter_combinations | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 85）：caption 8 BODY PAIRS、地板收缩、机位拉近，黄 star+8 body 环+青配对杆可数。残差：iter_combinations 枚举时序 blocked；±5 |
-| ecs_message | 32 | 26 | 25 | 83 | 健康柱递减序清；后排块遮挡 |
-| ecs_nondeterministic_system_order | 31 | 25 | 26 | 82 | 双资源柱+乱序系统块；流向弱 |
-| ecs_observer_propagation | 29 | 25 | 24 | 78 | goblin+护甲环在；绿柱遮挡主体、色杂 |
-| ecs_observers † | 33 | 26 | 25 | 84 | 雷区网格+中心爆炸球同上游 2D 构图；前栏抢幅 |
-| ecs_one_shot_systems | 29 | 25 | 26 | 80 | callback 块行+trigger 球；主体偏小 |
+| ecs_message | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption DAMAGE HP 4、地板收缩、高机位角避前柱遮挡，红 attacker+灰 armor+蓝 defender+4 绿 HP 递减柱可读。残差：damage 球半露、消息时序 blocked；±5 |
+| ecs_nondeterministic_system_order | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption 6 SYSTEM RANDOM、地板收缩、机位拉近，双资源柱+6 乱序高低系统块可数。残差：并行非确定时序 blocked；±5 |
+| ecs_observer_propagation | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 78，未达线登记）：caption GOBLIN 3 ARMOR、地板收缩、高机位角，绿 goblin+3 armor+红 attack+3 HP 柱在。残差：棕 armor 半遮、caption 宽于地板左端悬空；±5 |
+| ecs_observers † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 16 MINE BOOM、地板收缩、机位拉近，4x4 雷区红/灰球+橙 explosion+黄 enabled 栏可读。残差：2D sprite 排除、explosion 遮 1-2 雷；±5 |
+| ecs_one_shot_systems | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 80，未达线登记）：caption 4 CALLBACK SHOT、地板收缩、机位拉近，4 callback 块+紫 one-shot 栏+红 trigger 全可见。残差：主体偏上、地板中段空、one-shot 时序 blocked；±5 |
 | ecs_parallel_query † | 33 | 26 | 26 | 85 | 三色 lane 网格同上游 sprite 阵；前栏抢幅 |
 | ecs_relationships | 33 | 26 | 26 | 85 | 环+黄 link 杆边可核；主体偏小 |
 | ecs_removal_detection † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 5.6×6.8，橙实体 + 灰已移除组件 + 青 observer 球 + 紫 remove 栏全可见。残差：上游 2D sprite 变色排除 |
