@@ -1,6 +1,16 @@
-(* Build hb_cli with the Rattle compiler, proofs skipped (--unproved).
-   Helper language: OCaml 4.14.1 (AGENTS.md). Usage:
-     ocaml tools/build.ml [output]
+(* Compile the Rattle Bevy framework (hb_cli) and/or bob itself,
+   proofs skipped (--unproved, AGENTS.md). Helper language:
+   OCaml 4.14.1. OCaml is the direct compiler driver for both:
+   no prebuilt hb_cli/bob is assumed by the example chain
+   (tools/humanoc.ml example), which calls this script first.
+
+   Usage:
+     ocaml tools/build.ml              (* hb_cli -> build/hb_cli *)
+     ocaml tools/build.ml <output>     (* hb_cli -> <output>, legacy *)
+     ocaml tools/build.ml hb_cli [output]
+     ocaml tools/build.ml bob [output] (* bob/ submodule -> build/bob *)
+     ocaml tools/build.ml all [hb_cli_output] [bob_output]
+   Unknown modes / extra arguments fail loudly.
    Env: RATTLE (default ~/workspace/rattle/rattle),
         RATTLE_SRC (default ~/workspace/rattle-src/rattle). *)
 let getenv_or k d = try Sys.getenv k with Not_found -> d
@@ -8,14 +18,24 @@ let home = getenv_or "HOME" ""
 let rattle = getenv_or "RATTLE" (home ^ "/workspace/rattle/rattle")
 let src = getenv_or "RATTLE_SRC" (home ^ "/workspace/rattle-src/rattle")
 let lib = src ^ "/library"
-let out = if Array.length Sys.argv > 1 then Sys.argv.(1) else "build/hb_cli"
-(* crate name, root file, deps (hb crates after stdlib) *)
-let crates = [
+
+let fail fmt =
+  Printf.ksprintf
+    (fun msg -> prerr_endline ("build: " ^ msg); exit 2)
+    fmt
+
+(* crate name, root file, deps (hb crates after stdlib).
+   Deps must cover every `use hb_*` in the crate: hb_anim grew
+   hb_ecs/hb_app uses and hb_render a hb_plugins_bob use in the
+   concurrent lines; undeclared deps are a loud rattle error,
+   so they are declared here, in the driver, not worked around. *)
+let hb_crates = [
   ("hb_ecs", "crates/hb_ecs/src/lib.rt", ["core"; "std"]);
   ("hb_math", "crates/hb_math/src/lib.rt", ["core"; "std"]);
   ("hb_app", "crates/hb_app/src/lib.rt", ["core"; "std"; "hb_ecs"]);
   ("hb_asset", "crates/hb_asset/src/lib.rt", ["core"; "std"]);
-  ("hb_anim", "crates/hb_anim/src/lib.rt", ["core"; "std"; "hb_math"]);
+  ("hb_anim", "crates/hb_anim/src/lib.rt",
+   ["core"; "std"; "hb_math"; "hb_ecs"; "hb_app"]);
   ("hb_domain", "crates/hb_domain/src/lib.rt", ["core"; "std"]);
   ("hb_plugins_eye", "crates/hb_plugins_eye/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_hair", "crates/hb_plugins_hair/src/lib.rt", ["core"; "std"; "hb_math"]);
@@ -27,7 +47,7 @@ let crates = [
   (* line 9 render interface: core+std only, snapshot types local so
      hb_cli can assemble hb_app/hb_plugins_bob/hb_render cycle-free *)
   ("hb_render", "crates/hb_render/src/lib.rt",
-   ["core"; "std"; "hb_ecs"; "hb_app"]);
+   ["core"; "std"; "hb_ecs"; "hb_app"; "hb_plugins_bob"]);
   (* Bevy 3D interface crates (lines 10-15): bob underlying *)
   ("hb_camera", "crates/hb_camera/src/lib.rt", ["core"; "std"]);
   ("hb_light", "crates/hb_light/src/lib.rt", ["core"; "std"]);
@@ -59,24 +79,73 @@ let crates = [
     "hb_image"; "hb_color"; "hb_shader"; "hb_shape"; "hb_gizmos";
     "hb_picking"; "hb_audio"; "hb_input"]);
 ]
+
+(* bob is Rattle too (bob/ submodule, read-only): its BUILD.bazel
+   declares deps //heap:pool + //kernel + std, root src/main.rt.
+   The same graph is spelled here so OCaml compiles bob directly,
+   no bazel, no prebuilt slabob binary. Crate name "pool" avoids
+   colliding with the stdlib "heap" library crate. *)
+let bob_crates = [
+  ("pool", "bob/heap/src/lib.rt", ["core"; "access"; "os"]);
+  ("kernel", "bob/kernel/src/lib.rt", ["core"; "std"]);
+  ("bob", "bob/src/main.rt", ["core"; "std"; "pool"; "kernel"]);
+]
+
+let stdlib_specs = [
+  "core=" ^ lib ^ "/core/src/lib.rt";
+  "os=" ^ lib ^ "/os/src/lib.rt,core";
+  "global=" ^ lib ^ "/global/src/lib.rt,core";
+  "access=" ^ lib ^ "/access/src/lib.rt,core,os";
+  "alloc=" ^ lib ^ "/alloc/src/lib.rt,core,global";
+  "heap=" ^ lib ^ "/heap/src/lib.rt,core,access,os";
+  "std=" ^ lib ^ "/std/src/lib.rt,core,access,alloc,global,heap,os";
+]
+
 let spec (name, path, deps) =
   name ^ "=" ^ path ^ (match deps with [] -> "" | _ -> "," ^ String.concat "," deps)
-let () =
-  ignore (Sys.command "mkdir -p build");
+
+let build crate_name crates out =
+  let dir = Filename.dirname out in
+  if dir <> "" && dir <> "." then
+    ignore (Sys.command ("mkdir -p " ^ Filename.quote dir));
   let args =
-    [ rattle; "build"; "--crate-name"; "hb_cli"; "--output"; out;
+    [ rattle; "build"; "--crate-name"; crate_name; "--output"; out;
       "--unproved"; (* dev build, no -O3: O3 miscompiled hb_domain sha256 (odd state
          words truncated, verified 2026-12-29); rattle has no -j flag:
          one serial invocation = low concurrency *)
-      "--library-crates"; "core,os,global,access,alloc,heap,std";
-      "core=" ^ lib ^ "/core/src/lib.rt";
-      "os=" ^ lib ^ "/os/src/lib.rt,core";
-      "global=" ^ lib ^ "/global/src/lib.rt,core";
-      "access=" ^ lib ^ "/access/src/lib.rt,core,os";
-      "alloc=" ^ lib ^ "/alloc/src/lib.rt,core,global";
-      "heap=" ^ lib ^ "/heap/src/lib.rt,core,access,os";
-      "std=" ^ lib ^ "/std/src/lib.rt,core,access,alloc,global,heap,os" ]
-    @ List.map spec crates
+      "--library-crates"; "core,os,global,access,alloc,heap,std" ]
+    @ stdlib_specs @ List.map spec crates
   in
   Printf.printf "+ %s\n%!" (String.concat " " args);
-  exit (Sys.command (String.concat " " (List.map Filename.quote args)))
+  let code = Sys.command (String.concat " " (List.map Filename.quote args)) in
+  if code <> 0 then begin
+    prerr_endline
+      (Printf.sprintf "build: %s compile failed (exit %d) -> %s"
+         crate_name code out);
+    exit code
+  end;
+  Printf.printf "build ok: %s -> %s\n%!" crate_name out
+
+let () =
+  let args = List.tl (Array.to_list Sys.argv) in
+  match args with
+  | [] -> build "hb_cli" hb_crates "build/hb_cli"
+  | [ "hb_cli" ] -> build "hb_cli" hb_crates "build/hb_cli"
+  | [ "hb_cli"; out ] -> build "hb_cli" hb_crates out
+  | [ "bob" ] -> build "bob" bob_crates "build/bob"
+  | [ "bob"; out ] -> build "bob" bob_crates out
+  | [ "all" ] ->
+      build "hb_cli" hb_crates "build/hb_cli";
+      build "bob" bob_crates "build/bob"
+  | [ "all"; hb_out ] ->
+      build "hb_cli" hb_crates hb_out;
+      build "bob" bob_crates "build/bob"
+  | [ "all"; hb_out; bob_out ] ->
+      build "hb_cli" hb_crates hb_out;
+      build "bob" bob_crates bob_out
+  | [ out ] when not (String.length out > 0 && out.[0] = '-') ->
+      (* legacy: ocaml tools/build.ml <output> *)
+      build "hb_cli" hb_crates out
+  | _ ->
+      fail "usage: ocaml tools/build.ml [hb_cli [output] | bob [output] \
+            | all [hb_cli_output] [bob_output] | <output>]"

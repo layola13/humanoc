@@ -19,6 +19,19 @@
        [--out DIR] [--fast|--preview] [--spp N] [--size WxH]
        [--frames N] [--fps F] [--render NAME.png|.gif|.y4m]
        [spec-topic]
+     ocaml tools/humanoc.ml example <name>
+       [--size WxH] [--frames N] [--fps F] [--out DIR]
+       [--bob PATH] [--hb-cli PATH] [--skip-build]
+   example is the one-chain entry: OCaml compiles the Rattle
+   Bevy framework (tools/build.ml hb_cli) and bob itself
+   (tools/build.ml bob, from the bob/ submodule), then
+   examples_rattle/build_example.ml compiles examples/<name>/
+   main.rt, runs its Extract system, and this driver spawns
+   bob eval with the video parameters (default 854x480,
+   150 frames, 30 fps = 480p 5 s) and verify-checks the gif.
+   An explicit --bob/--hb-cli is an override: that component
+   is not compiled, and the skip is printed, never silent.
+   --skip-build skips both compiles (prebuilt binaries).
    Defaults: bob = $BOB, else ~/workspace/slabob/build-daxiong/bob if
    it exists, else "bob" on PATH. hb_cli = $HB_CLI, else
    <repo>/build/hb_cli (repo from this script's path, then cwd).
@@ -34,7 +47,10 @@ let usage =
   "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp> \
    [--bob PATH] [--hb-cli PATH] [--project X.humanoc] [--out DIR] \
    [--fast|--preview] [--spp N] [--size WxH] [--frames N] [--fps F] \
-   [--render NAME.png|.gif|.y4m] [spec-topic]"
+   [--render NAME.png|.gif|.y4m] [spec-topic]\n\
+   \       ocaml tools/humanoc.ml example <name> [--size WxH] \
+   [--frames N] [--fps F] [--out DIR] [--bob PATH] [--hb-cli PATH] \
+   [--skip-build]"
 
 let fail code fmt =
   Printf.ksprintf
@@ -171,6 +187,8 @@ let run ?cwd ?stdin_text ~capture argv =
 
 let run_capture ?cwd ?stdin_text argv = run ?cwd ?stdin_text ~capture:true argv
 let run_inherit argv = let code, _, _ = run ~capture:false argv in code
+let run_inherit_cwd cwd argv =
+  let code, _, _ = run ~cwd ~capture:false argv in code
 
 (* Captured child failed: show everything it said, propagate code. *)
 let die_child what code out err =
@@ -184,6 +202,17 @@ let getenv_nonempty k =
   try let v = Sys.getenv k in if v = "" then None else Some v
   with Not_found -> None
 
+(* Repo root from this script's path (tools/humanoc.ml), so the
+   example chain works from any cwd. *)
+let repo_root () =
+  let a0 = Sys.argv.(0) in
+  let dir = Filename.dirname a0 in
+  let dir =
+    if Filename.is_relative dir then Filename.concat (Sys.getcwd ()) dir
+    else dir
+  in
+  Filename.dirname dir
+
 let resolve_bob flag =
   match flag with
   | Some p -> p
@@ -191,9 +220,12 @@ let resolve_bob flag =
       (match getenv_nonempty "BOB" with
        | Some p -> p
        | None ->
+           let compiled = Filename.concat (repo_root ()) "build/bob" in
            let home = try Sys.getenv "HOME" with Not_found -> "" in
            let slabob = home ^ "/workspace/slabob/build-daxiong/bob" in
-           if home <> "" && file_exists slabob then slabob else "bob")
+           if file_exists compiled then compiled
+           else if home <> "" && file_exists slabob then slabob
+           else "bob")
 
 let resolve_hb_cli flag =
   match flag with
@@ -449,6 +481,92 @@ let cmd_render bob hb_cli project out_dir fast preview spp size
   in
   cmd_mount bob hb_cli project out_dir final_name tail "render"
 
+(* ---------- example: the one OCaml chain ---------- *)
+
+(* OCaml compiles Bevy framework + bob, compiles the example's
+   main.rt, runs Extract, spawns bob with the video parameters,
+   verify-checks. Compilation is delegated to tools/build.ml
+   (hb_cli / bob modes) and examples_rattle/build_example.ml
+   (main.rt compile + Extract + equivalence + render call);
+   the bob eval spawn and verify stay in cmd_mount above via
+   the render command build_example invokes. Every stage is
+   printed and fail-loud; a red framework compile (concurrent
+   crates lines) stops the chain before any stale binary or
+   stale gif can pose as fresh evidence. *)
+let cmd_example bob hb_cli name out_dir size frames fps
+    skip_build bob_explicit hb_explicit =
+  let root = repo_root () in
+  let main_rt =
+    Filename.concat root ("examples/" ^ name ^ "/main.rt") in
+  if not (file_exists main_rt) then
+    fail 1 "example %s: %s not found (needs a Rattle main.rt; \
+            see docs/EXAMPLES_RATTLE.md)" name main_rt;
+  if not (file_exists (Filename.concat root "tools/build.ml")) then
+    fail 1 "tools/build.ml not found under repo root %s" root;
+  let w, h = size in
+  Printf.printf
+    "example chain: %s --size %dx%d --frames %d --fps %d (%.2fs)\n%!"
+    name w h frames fps (float_of_int frames /. float_of_int fps);
+  let stage n what = Printf.printf "[%d/3] %s\n%!" n what in
+  let run_stage what argv =
+    Printf.printf "+ %s\n%!" (String.concat " " argv);
+    let code = run_inherit_cwd root argv in
+    if code <> 0 then fail code "%s failed (exit %d)" what code
+  in
+  (* 1. Compile the Bevy framework (all hb crates -> hb_cli). *)
+  if skip_build then
+    stage 1 ("compile Bevy framework: SKIPPED (--skip-build), hb_cli=" ^ hb_cli)
+  else if hb_explicit then
+    stage 1 ("compile Bevy framework: SKIPPED (explicit --hb-cli), hb_cli="
+             ^ hb_cli)
+  else begin
+    stage 1 "compile Bevy framework (Rattle crates -> hb_cli)";
+    run_stage "ocaml tools/build.ml hb_cli"
+      [ "ocaml"; "tools/build.ml"; "hb_cli"; hb_cli ]
+  end;
+  (* 2. Compile bob itself from the bob/ submodule. *)
+  let bob =
+    if skip_build then begin
+      stage 2 ("compile bob: SKIPPED (--skip-build), bob=" ^ bob); bob
+    end else if bob_explicit then begin
+      stage 2 ("compile bob: SKIPPED (explicit --bob), bob=" ^ bob); bob
+    end else begin
+      let compiled = Filename.concat root "build/bob" in
+      stage 2 "compile bob (bob/ submodule, Rattle -> build/bob)";
+      run_stage "ocaml tools/build.ml bob"
+        [ "ocaml"; "tools/build.ml"; "bob"; compiled ];
+      compiled
+    end
+  in
+  require_program "bob" bob "pass --bob PATH or set $BOB";
+  require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
+  (* 3. Compile main.rt -> Extract -> spawn bob with the video
+        parameters -> verify (build_example + render above). *)
+  stage 3
+    "compile example main.rt -> Extract -> bob eval (video params) -> verify";
+  let render_dir =
+    match out_dir with
+    | Some d ->
+        if Filename.is_relative d then Filename.concat (Sys.getcwd ()) d
+        else d
+    | None ->
+        Filename.concat root ("build/examples_rattle_render/" ^ name)
+  in
+  run_stage "ocaml examples_rattle/build_example.ml"
+    [ "ocaml"; "examples_rattle/build_example.ml"; name; "--render";
+      "--size"; Printf.sprintf "%dx%d" w h;
+      "--frames"; string_of_int frames;
+      "--fps"; string_of_int fps;
+      "--bob"; bob; "--hb-cli"; hb_cli; "--out"; render_dir ];
+  let gif = Filename.concat render_dir (name ^ ".gif") in
+  if not (file_exists gif) then
+    fail 1 "example chain reported ok but wrote no %s" gif;
+  let bytes = (Unix.stat gif).Unix.st_size in
+  if bytes = 0 then fail 1 "example chain wrote an empty %s" gif;
+  Printf.printf
+    "example ok: %s (%dx%d, %d frames, %d fps, %d bytes, bob verify above)\n%!"
+    gif w h frames fps bytes
+
 (* ---------- argument parsing ---------- *)
 
 let () =
@@ -459,7 +577,8 @@ let () =
     | c :: rest -> (c, rest)
   in
   if not (List.mem command
-            [ "doctor"; "spec"; "build"; "render"; "selftest"; "mcp" ])
+            [ "doctor"; "spec"; "build"; "render"; "selftest"; "mcp";
+              "example" ])
   then fail 2 "unknown command: %s\n%s" command usage;
   let bob_flag = ref None in
   let hb_flag = ref None in
@@ -473,6 +592,7 @@ let () =
   let frames = ref None in
   let fps = ref None in
   let render_name = ref None in
+  let skip_build = ref false in
   let set_once what slot value =
     match !slot with
     | Some _ -> fail 2 "duplicate flag: %s" what
@@ -545,6 +665,7 @@ let () =
         set_once "--fps" fps (parse_bounded "--fps" 1 1000 v); parse rest
     | "--render" :: v :: rest ->
         set_once "--render" render_name v; parse rest
+    | "--skip-build" :: rest -> set_bool "--skip-build" skip_build; parse rest
     | [ ("--bob" | "--hb-cli" | "--project" | "--out" | "--spp" | "--size"
          | "--frames" | "--fps" | "--render") as f ] ->
         fail 2 "flag needs a value: %s" f
@@ -556,6 +677,12 @@ let () =
         parse rest
   in
   parse rest;
+  (* example defaults: 480p 5 s video, validated like render. *)
+  if command = "example" then begin
+    if !size = None then size := Some (854, 480);
+    if !frames = None then frames := Some 150;
+    if !fps = None then fps := Some 30
+  end;
   if !fast && !preview then
     fail 2 "--fast and --preview are exclusive";
   if !preview && (!spp <> None || !size <> None) then
@@ -565,6 +692,8 @@ let () =
   let frames_n = match !frames with Some n -> n | None -> 1 in
   if !fps <> None && frames_n <= 1 then
     fail 2 "--fps needs --frames > 1";
+  if command = "example" && frames_n <= 1 then
+    fail 2 "example renders a video; --frames must be > 1: %d" frames_n;
   (match !render_name with
    | None -> ()
    | Some name ->
@@ -584,19 +713,40 @@ let () =
   let hb_cli = absolutize (resolve_hb_cli !hb_flag) in
   (match command, !topic with
    | "spec", _ -> ()
-   | _, Some t -> fail 2 "spec topic only applies to spec: %s" t
+   | "example", Some _ -> ()
+   | "example", None ->
+       fail 2 "example needs a name: ocaml tools/humanoc.ml example <name>"
+   | _, Some t -> fail 2 "positional argument only applies to spec/example: %s" t
    | _, None -> ());
-  (match command, !project, !out_dir with
-   | ("build" | "render"), _, _ -> ()
-   | _, Some _, _ -> fail 2 "--project only applies to build/render"
-   | _, _, Some _ -> fail 2 "--out only applies to build/render"
+  (match command, !topic with
+   | "example", Some name ->
+       let ok_char c =
+         (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+         || c = '_' || c = '-'
+       in
+       if name = "" || not (String.for_all ok_char name) then
+         fail 2 "example name must be a plain [a-z0-9_-] name: %s" name
    | _ -> ());
-  if command <> "render"
+  (match command, !project, !out_dir with
+   | ("build" | "render" | "example"), _, _ -> ()
+   | _, Some _, _ -> fail 2 "--project only applies to build/render"
+   | _, _, Some _ -> fail 2 "--out only applies to build/render/example"
+   | _ -> ());
+  if command = "example" && !project <> None then
+    fail 2 "--project does not apply to example (name selects examples/<name>)";
+  if command = "example"
+     && (!preview || !spp <> None || !render_name <> None)
+  then
+    fail 2 "--preview/--spp/--render do not apply to example \
+            (video is --fast <name>.gif; use render for stills)";
+  if command <> "example" && !skip_build then
+    fail 2 "--skip-build only applies to example";
+  if command <> "render" && command <> "example"
      && (!fast || !preview || !spp <> None || !size <> None
          || !frames <> None || !fps <> None || !render_name <> None)
   then
     fail 2
-      "--fast/--preview/--spp/--size/--frames/--fps/--render only apply to render";
+      "--fast/--preview/--spp/--size/--frames/--fps/--render only apply to render/example";
   let need_project () =
     match !project with
     | Some p -> p
@@ -616,4 +766,11 @@ let () =
   | "mcp" ->
       require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
       exit (run_inherit [ hb_cli; "mcp" ])
+  | "example" ->
+      let name = match !topic with Some n -> n | None -> fail 2 "%s" usage in
+      let size = match !size with Some s -> s | None -> (854, 480) in
+      cmd_example bob hb_cli name !out_dir size frames_n
+        (match !fps with Some f -> f | None -> 30)
+        !skip_build (!bob_flag <> None || getenv_nonempty "BOB" <> None)
+        (!hb_flag <> None || getenv_nonempty "HB_CLI" <> None)
   | _ -> fail 2 "%s" usage
