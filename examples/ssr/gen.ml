@@ -60,6 +60,12 @@ let header = {|# Bevy examples/3d/ssr.rs semantic copy (MIT/Apache-2.0
 # - hidden model/base alternatives (helmet, capsules,
 #   metallic, red plane), Feathers UI, orbit/zoom keys,
 #   cube rotation: blocked/excluded, t=0 default shown.
+# Redo 2026-12-30 line3: pisa sky approximated by flat
+# sky-blue background (0.45,0.55,0.65:1.1), camera lower
+# closer (-1,-3.4,1.3), sun 3, water darkened
+# (0.02,0.05,0.08) so traced reflection reads. Icon
+# texture probed and reverted: bob alpha-mask cuts cube
+# faces to circles, worse than plain white cube.
 # Regenerate: (cd examples/ssr && ocaml gen.ml)
 # Run (480p, 5 s video, path-traced for real reflection):
 #   ocaml tools/humanoc.ml render --project examples/ssr/ssr.humanoc \
@@ -70,9 +76,10 @@ character_id=42
 topology=bevy-ssr/1
 params_hash=ssr
 rig=none
-camera=-1.25,-4.5,2.25:0,0,0:45
-light=sun:0.4,0.5,-1:1,0.98,0.94:1.6
+camera=-1,-3.4,1.3:0,0,0.5:45
+light=sun:0.4,0.5,-1:1,0.98,0.94:3
 light=area:-3,-4,6:0,0,0:0.95,0.98,1:500:8,4
+background=0.45,0.55,0.65:1.1
 bounces=4
 ground=false
 |}
@@ -86,6 +93,6 @@ let () =
   output_string oc header;
   output_string oc
     "part=cube:cube.glb:plastic:0.92,0.92,0.92\n\
-     part=water:water.glb:water:0.02,0.06,0.10\n";
+     part=water:water.glb:water:0.02,0.05,0.08\n";
   close_out oc;
   print_endline "ssr.humanoc: 2 parts"
