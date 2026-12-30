@@ -102,5 +102,5 @@ let () =
     "gender=1,age=0.5,muscle=0.9,weight=0.9,height=0.62"
     "HUMANOC_HUMAN_B" "0.65" "human_b.glb";
   run
-    [ hb_cli; "bake-box"; "--out"; "ground.glb";
-      "--center"; "0,0,-0.01"; "--box-size"; "6,6,0.02" ]
+    [ hb_cli; "geometry"; "cuboid"; "--out"; "ground.glb";
+      "--params"; "size=6:0.02:6"; "--center"; "0,-0.01,0" ]

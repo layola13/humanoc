@@ -17,7 +17,7 @@
    axis via a custom bone + clip (bob pose()/bind()).
    Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y); disc lies in
    the XZ plane, normal -Y toward camera.
-   Parts are GLB via tools/glb.ml; generated .glb are
+   Parts are GLB via hb_geometry (hb_cli geometry); generated .glb are
    gitignored. Run with cwd = this directory.
 
    BLOCKED / approximation (registered, not faked):
@@ -29,7 +29,7 @@
      shown as a 3D disc facing camera instead.
    - barycentric.gltf asset + vertex colours: not
      vendored; procedural wedges with authored hues. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -48,30 +48,9 @@ let norm v =
   if l < 1e-12 then failwith "degenerate vector"
   else scale (1. /. l) v
 
-(* Thin triangular prism in the XZ plane (thickness along
-   Y), CCW seen from -Y (camera side). *)
+(* Triangular prism via hb_geometry extrusion. *)
 let write_wedge file a b c thick =
-  let off = (0., thick /. 2., 0.) in
-  let a1 = sub a off and b1 = sub b off and c1 = sub c off in
-  let a2 = add a off and b2 = add b off and c2 = add c off in
-  let n_front = (0., -1., 0.) and n_back = (0., 1., 0.) in
-  let side p q =
-    norm (cross (sub q p) (0., 1., 0.))
-  in
-  let vertices =
-    [ (a1, n_front); (c1, n_front); (b1, n_front);
-      (a2, n_back); (b2, n_back); (c2, n_back);
-      (a1, side a b); (b1, side a b); (b2, side a b); (a2, side a b);
-      (b1, side b c); (c1, side b c); (c2, side b c); (b2, side b c);
-      (c1, side c a); (a1, side c a); (a2, side c a); (c2, side c a) ]
-  in
-  let triangles =
-    [ (0, 1, 2); (3, 4, 5);
-      (6, 7, 8); (6, 8, 9);
-      (10, 11, 12); (10, 12, 13);
-      (14, 15, 16); (14, 16, 17) ]
-  in
-  Glb.write (path file) vertices triangles
+  Hb_geometry.wedge_scene (path file) a b c thick
 
 let header = {|
 # Bevy examples/gltf/custom_gltf_vertex_attribute.rs

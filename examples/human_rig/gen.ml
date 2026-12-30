@@ -19,7 +19,7 @@
 
    Parts are simplified ellipsoid segments along the bones
    (torso whole-pose bind, limbs/head/eyes bound to single
-   bones, ground bound to root), GLB via tools/glb.ml (default
+   bones, ground bound to root), GLB via hb_geometry (default
    format, not OBJ). Explicit per-vertex skin weights from
    weights.default.json have no bob import surface (bind()
    computes automatic weights or takes a bone list), so they
@@ -33,7 +33,7 @@
      ocaml gen.ml
    Generated .glb parts are gitignored (examples/*/*.glb);
    human_rig.humanoc is rewritten identically every run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let fail fmt =
   Printf.ksprintf
@@ -189,51 +189,10 @@ let norm v =
   if l < 1e-12 then fail "degenerate segment axis" else scale (1. /. l) v
 let mid a b = scale 0.5 (add a b)
 
-(* ellipsoid from [a] to [b] with cross radius [r]: a lathe
-   profile along the segment axis, outward winding *)
+(* Ellipsoid segment via hb_geometry sphere-uv scaled
+   under the axis basis (16 sectors, 12 stacks). *)
 let write_segment file a b r =
-  let centre = mid a b in
-  let axis = sub b a in
-  let half = sqrt (dot axis axis) /. 2. in
-  let u = if half < 1e-9 then (0., 0., 1.) else norm axis in
-  let seed = if abs_float (dot u (0., 0., 1.)) > 0.9
-    then (1., 0., 0.) else (0., 0., 1.) in
-  let v = norm (cross seed u) in
-  let w = cross u v in
-  let axial = half +. r *. 0.7 in
-  let rings = 12 and segs = 16 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let radial = add (scale (cos s) v) (scale (sin s) w) in
-    let pos =
-      add centre
-        (add (scale (cos t *. axial) u)
-           (scale (sin t *. r) radial))
-    in
-    let normal =
-      norm (add (scale (cos t /. axial) u)
-              (scale (sin t /. r) radial))
-    in
-    (pos, normal)
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-           (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i))
-  in
-  Glb.write (Filename.concat dir file) vertices triangles;
+  Hb_geometry.segment_scene (Filename.concat dir file) a b r 16 12;
   Printf.printf "%s: ellipsoid r=%.3f\n" file r
 
 (* ---------- parts + project ---------- *)
@@ -274,7 +233,7 @@ let () =
       (m (head_of "foot_l")) (m (tail_of "foot_l")) 0.04
   in
   leg "l"; leg "r";
-  Glb.write_box (Filename.concat dir "ground.glb")
+  Hb_geometry.box_scene (Filename.concat dir "ground.glb")
     (0., 0., -0.01) (2.4, 2.4, 0.02) 0.;
   (* the project: declared skeleton + own clip + bound parts *)
   let oc = open_out (Filename.concat dir "human_rig.humanoc") in

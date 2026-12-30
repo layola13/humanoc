@@ -17,7 +17,7 @@
    header (below) since there is no text surface.
    Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y), camera
    (2.6,-2.6,2.6) -> origin-ish. Parts GLB via
-   tools/glb.ml, generated .glb gitignored, cwd = here.
+   hb_geometry, generated .glb gitignored, cwd = here.
 
    Extras payloads (authored stand-ins, upstream asset
    values not vendored): scene {"name":"extras_scene"},
@@ -32,7 +32,7 @@
      are procedural, payloads documented above only.
    - UI Text display of extras: UI excluded per
      AGENTS.md, not implemented. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -52,51 +52,10 @@ let norm v =
   else scale (1. /. l) v
 let mid a b = scale 0.5 (add a b)
 
-(* Ellipsoid segment a->b radius r (a = b gives a sphere). *)
+(* Ellipsoid segment a->b radius r via hb_geometry
+   (sphere-uv scaled under the axis basis). *)
 let write_segment file a b r =
-  let centre = mid a b in
-  let axis = sub b a in
-  let half = sqrt (dot axis axis) /. 2. in
-  let u = if half < 1e-9 then (0., 0., 1.) else norm axis in
-  let seed =
-    if abs_float (dot u (0., 0., 1.)) > 0.9 then (1., 0., 0.)
-    else (0., 0., 1.)
-  in
-  let v = norm (cross seed u) in
-  let w = cross u v in
-  let axial = if half < 1e-9 then r else half +. r *. 0.7 in
-  let rings = 16 and segs = 24 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let radial = add (scale (cos s) v) (scale (sin s) w) in
-    let pos =
-      add centre
-        (add (scale (cos t *. axial) u) (scale (sin t *. r) radial))
-    in
-    let normal =
-      norm
-        (add (scale (cos t /. axial) u) (scale (sin t /. r) radial))
-    in
-    (pos, normal)
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-           (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i))
-  in
-  Glb.write (path file) vertices triangles
+  Hb_geometry.segment_scene (path file) a b r 28 18
 
 let header = {|
 # Bevy examples/gltf/load_gltf_extras.rs (MIT/Apache
@@ -130,25 +89,25 @@ let () =
   in
   List.iter
     (fun (name, x, y) ->
-       Glb.write_box (path ("ped_" ^ name ^ ".glb"))
+       Hb_geometry.box_scene (path ("ped_" ^ name ^ ".glb"))
          (x, y, 0.18) (0.62, 0.62, 0.36) 0.)
     carriers;
-  Glb.write_box (path "scene_cube.glb") (0., 0.85, 0.95)
+  Hb_geometry.box_scene (path "scene_cube.glb") (0., 0.85, 0.95)
     (0.95, 0.95, 0.95) 18.;
   write_segment "node_sphere.glb"
     (-1.55, -0.15, 0.78) (-1.55, -0.15, 0.78) 0.40;
-  Glb.write_box (path "mesh_cube.glb") (-0.55, -0.35, 0.76)
+  Hb_geometry.box_scene (path "mesh_cube.glb") (-0.55, -0.35, 0.76)
     (0.72, 0.72, 0.72) (-14.);
   write_segment "material_sphere.glb"
     (0.55, -0.35, 0.78) (0.55, -0.35, 0.78) 0.40;
   (* primitive: stacked shrinking boxes (cone-like) *)
-  Glb.write_box (path "prim_0.glb") (1.55, -0.15, 0.52)
+  Hb_geometry.box_scene (path "prim_0.glb") (1.55, -0.15, 0.52)
     (0.72, 0.72, 0.30) 0.;
-  Glb.write_box (path "prim_1.glb") (1.55, -0.15, 0.82)
+  Hb_geometry.box_scene (path "prim_1.glb") (1.55, -0.15, 0.82)
     (0.50, 0.50, 0.30) 22.;
-  Glb.write_box (path "prim_2.glb") (1.55, -0.15, 1.12)
+  Hb_geometry.box_scene (path "prim_2.glb") (1.55, -0.15, 1.12)
     (0.28, 0.28, 0.30) 45.;
-  Glb.write_box (path "floor.glb") (0., 0.2, -0.05)
+  Hb_geometry.box_scene (path "floor.glb") (0., 0.2, -0.05)
     (4.6, 3.0, 0.10) 0.;
   let oc = open_out (path "gltf_load_gltf_extras.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));

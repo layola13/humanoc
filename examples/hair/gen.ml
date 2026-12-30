@@ -91,5 +91,5 @@ let () =
   groom_variant hb_cli "B" "length=150,density=8800,frizz=14,seed=42"
     "HUMANOC_HAIR_B" "0.30" "b" "hair_b.glb";
   run
-    [ hb_cli; "bake-box"; "--out"; "ground.glb";
-      "--center"; "0,0,-0.01"; "--box-size"; "2.4,1.6,0.02" ]
+    [ hb_cli; "geometry"; "cuboid"; "--out"; "ground.glb";
+      "--params"; "size=2.4:0.02:1.6"; "--center"; "0,-0.01,0" ]

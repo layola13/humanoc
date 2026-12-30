@@ -25,51 +25,11 @@
    Bevy Y-up -> bob Z-up: (x,y,z) -> (x,-z,y); parts below are
    already in bob scene coordinates (floor top at z=0, sphere
    centre (0,0,2) r=2, camera (-10.012,-13.281,4.8605)).
-   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry (tools/hb_geometry.ml -> hb_cli geometry);
    run with cwd = this directory:
      (cd examples/irradiance_volumes && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
-
-(* icosphere (subdiv 2 for the hero sphere, 1 for backdrop),
-   bob coords, smooth normals *)
-let sphere name (cx, cy, cz) r subdiv =
-  let t = (1. +. sqrt 5.) /. 2. in
-  let raw =
-    [ (-1., t, 0.); (1., t, 0.); (-1., -.t, 0.); (1., -.t, 0.);
-      (0., -1., t); (0., 1., t); (0., -1., -.t); (0., 1., -.t);
-      (t, 0., -1.); (t, 0., 1.); (-.t, 0., -1.); (-.t, 0., 1.) ] in
-  let norm (x, y, z) =
-    let l = sqrt (x *. x +. y *. y +. z *. z) in
-    (x /. l, y /. l, z /. l) in
-  let verts = ref (Array.of_list (List.map norm raw)) in
-  let faces = ref
-    [ (0, 11, 5); (0, 5, 1); (0, 1, 7); (0, 7, 10); (0, 10, 11);
-      (1, 5, 9); (5, 11, 4); (11, 10, 2); (10, 7, 6); (7, 1, 8);
-      (3, 9, 4); (3, 4, 2); (3, 2, 6); (3, 6, 8); (3, 8, 9);
-      (4, 9, 5); (2, 4, 11); (6, 2, 10); (8, 6, 7); (9, 8, 1) ] in
-  for _ = 1 to subdiv do
-    let cache = Hashtbl.create 1024 in
-    let mid a b =
-      let key = if a < b then (a, b) else (b, a) in
-      match Hashtbl.find_opt cache key with
-      | Some i -> i
-      | None ->
-          let (ax, ay, az) = (!verts).(a)
-          and (bx, by, bz) = (!verts).(b) in
-          let p = norm ((ax +. bx) /. 2., (ay +. by) /. 2.,
-                        (az +. bz) /. 2.) in
-          verts := Array.append !verts [| p |];
-          let i = Array.length !verts - 1 in
-          Hashtbl.add cache key i; i in
-    faces := List.concat_map (fun (a, b, c) ->
-      let ab = mid a b and bc = mid b c and ca = mid c a in
-      [ (a, ab, ca); (b, bc, ab); (c, ca, bc); (ab, bc, ca) ]) !faces
-  done;
-  let vertices =
-    Array.to_list (Array.map (fun (x, y, z) ->
-      ((cx +. r *. x, cy +. r *. y, cz +. r *. z), (x, y, z))) !verts) in
-  Glb.write name vertices !faces
+#use "../../tools/hb_geometry.ml";;
 
 let header = {|
 # Bevy examples/3d/irradiance_volumes.rs semantic copy
@@ -131,10 +91,10 @@ let () =
      teal  bevy x>0,z<0 -> bob x>0,y>0
      green bevy x>0,z>0 -> bob x>0,y<0 *)
   let q = 10.1 in
-  Glb.write_box "floor_red.glb" (-.q, -.q, -0.1) (20.2, 20.2, 0.2) 0.;
-  Glb.write_box "floor_blue.glb" (-.q, q, -0.1) (20.2, 20.2, 0.2) 0.;
-  Glb.write_box "floor_teal.glb" (q, q, -0.1) (20.2, 20.2, 0.2) 0.;
-  Glb.write_box "floor_green.glb" (q, -.q, -0.1) (20.2, 20.2, 0.2) 0.;
-  sphere "main_sphere.glb" (0., 0., 2.) 2. 3;
-  sphere "backdrop.glb" (0., 0., 0.) 55. 1;
+  Hb_geometry.box_scene "floor_red.glb" (-.q, -.q, -0.1) (20.2, 20.2, 0.2) 0.;
+  Hb_geometry.box_scene "floor_blue.glb" (-.q, q, -0.1) (20.2, 20.2, 0.2) 0.;
+  Hb_geometry.box_scene "floor_teal.glb" (q, q, -0.1) (20.2, 20.2, 0.2) 0.;
+  Hb_geometry.box_scene "floor_green.glb" (q, -.q, -0.1) (20.2, 20.2, 0.2) 0.;
+  Hb_geometry.sphere_ico_scene "main_sphere.glb" (0., 0., 2.) 2. 3;
+  Hb_geometry.sphere_ico_scene "backdrop.glb" (0., 0., 0.) 55. 1;
   print_endline "irradiance_volumes: 6 parts"

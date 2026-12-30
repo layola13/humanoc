@@ -15,7 +15,7 @@
    (diagonal leg swing, spine/head/tail sway) really
    driving bob pose()/bind(); camera/light scaled 1/100
    from upstream. Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y),
-   fox faces -Y. Parts GLB via tools/glb.ml, generated
+   fox faces -Y. Parts GLB via hb_geometry (hb_cli geometry), generated
    .glb gitignored, cwd = this directory.
 
    BLOCKED / approximation (registered, not faked):
@@ -27,7 +27,7 @@
    - Fox.glb skinned mesh + baked run clip: asset not
      vendored; own rig/clip, gait authored.
    - Ambient/cascade shadows: area fill + sun stand in. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -47,85 +47,14 @@ let norm v =
   else scale (1. /. l) v
 let mid a b = scale 0.5 (add a b)
 
-(* Ellipsoid segment a->b radius r (a = b gives a sphere). *)
+(* Ellipsoid segment a->b radius r via hb_geometry
+   (sphere-uv scaled under the axis basis). *)
 let write_segment file a b r =
-  let centre = mid a b in
-  let axis = sub b a in
-  let half = sqrt (dot axis axis) /. 2. in
-  let u = if half < 1e-9 then (0., 0., 1.) else norm axis in
-  let seed =
-    if abs_float (dot u (0., 0., 1.)) > 0.9 then (1., 0., 0.)
-    else (0., 0., 1.)
-  in
-  let v = norm (cross seed u) in
-  let w = cross u v in
-  let axial = if half < 1e-9 then r else half +. r *. 0.7 in
-  let rings = 14 and segs = 20 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let radial = add (scale (cos s) v) (scale (sin s) w) in
-    let pos =
-      add centre
-        (add (scale (cos t *. axial) u) (scale (sin t *. r) radial))
-    in
-    let normal =
-      norm
-        (add (scale (cos t /. axial) u) (scale (sin t /. r) radial))
-    in
-    (pos, normal)
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-           (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i))
-  in
-  Glb.write (path file) vertices triangles
+  Hb_geometry.segment_scene (path file) a b r 28 18
 
-(* Flat ground disc (cylinder, axis Z). *)
+(* Flat disc via hb_geometry cylinder. *)
 let write_disc file centre radius thick =
-  let (cx, cy, cz) = centre in
-  let segs = 36 in
-  let rim i z =
-    let t = 2. *. pi *. float i /. float segs in
-    (cx +. radius *. cos t, cy +. radius *. sin t, z)
-  in
-  let top = cz +. thick /. 2. and bot = cz -. thick /. 2. in
-  let vertices =
-    ((cx, cy, top), (0., 0., 1.)) :: ((cx, cy, bot), (0., 0., -1.))
-    :: List.concat_map
-         (fun i ->
-            let t = 2. *. pi *. float i /. float segs in
-            let n = (cos t, sin t, 0.) in
-            [ (rim i top, (0., 0., 1.)); (rim i bot, (0., 0., -1.));
-              (rim i top, n); (rim i bot, n) ])
-         (List.init segs (fun i -> i))
-  in
-  let top_i i = 2 + 4 * (i mod segs) in
-  let bot_i i = 3 + 4 * (i mod segs) in
-  let side_t i = 4 + 4 * (i mod segs) in
-  let side_b i = 5 + 4 * (i mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         [ (0, top_i i, top_i (i + 1));
-           (1, bot_i (i + 1), bot_i i);
-           (side_b i, side_b (i + 1), side_t (i + 1));
-           (side_b i, side_t (i + 1), side_t i) ])
-      (List.init segs (fun i -> i))
-  in
-  Glb.write (path file) vertices triangles
+  Hb_geometry.disc_scene (path file) centre radius thick 36
 
 let header = {|
 # Bevy examples/gltf/gltf_extension_blend_graph.rs

@@ -54,6 +54,7 @@
        --frames 150 --fps 30 --render human_full.gif *)
 #load "unix.cma";;
 #use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let fail fmt =
   Printf.ksprintf
@@ -909,7 +910,7 @@ let () =
     face_parts;
   Printf.printf "face parts: %d placed (skin-projected)\n%!"
     (List.length face_parts);
-  Glb.write_box "ground.glb" (0.0, 0.0, -0.01) (6.0, 6.0, 0.02) 0.0;
+  Hb_geometry.box_scene "ground.glb" (0.0, 0.0, -0.01) (6.0, 6.0, 0.02) 0.0;
   (* Contrast variants and bust/backdrop parts the siblings
      also baked into this directory are not part of the one
      character; remove exactly those generated names. *)

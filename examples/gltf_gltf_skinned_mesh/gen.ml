@@ -17,7 +17,7 @@
    Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y): upstream
    rotation about Bevy Z becomes rotation about bob -Y,
    camera (-2,-5,2.5) -> (0,0,1). Parts GLB via
-   tools/glb.ml, generated .glb gitignored, cwd = here.
+   hb_geometry, generated .glb gitignored, cwd = here.
 
    BLOCKED / approximation (registered, not faked):
    - SimpleSkin.gltf asset (exact mesh/weights/IBM): not
@@ -28,7 +28,7 @@
      named directly in clippose.
    - sin(elapsed) timing: 5 s cosine clip swing, same
      -90..+90 deg range, period stretched to the video. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -48,51 +48,10 @@ let norm v =
   else scale (1. /. l) v
 let mid a b = scale 0.5 (add a b)
 
-(* Ellipsoid segment a->b radius r (a = b gives a sphere). *)
+(* Ellipsoid segment a->b radius r via hb_geometry
+   (sphere-uv scaled under the axis basis). *)
 let write_segment file a b r =
-  let centre = mid a b in
-  let axis = sub b a in
-  let half = sqrt (dot axis axis) /. 2. in
-  let u = if half < 1e-9 then (0., 0., 1.) else norm axis in
-  let seed =
-    if abs_float (dot u (0., 0., 1.)) > 0.9 then (1., 0., 0.)
-    else (0., 0., 1.)
-  in
-  let v = norm (cross seed u) in
-  let w = cross u v in
-  let axial = if half < 1e-9 then r else half +. r *. 0.7 in
-  let rings = 14 and segs = 20 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let radial = add (scale (cos s) v) (scale (sin s) w) in
-    let pos =
-      add centre
-        (add (scale (cos t *. axial) u) (scale (sin t *. r) radial))
-    in
-    let normal =
-      norm
-        (add (scale (cos t /. axial) u) (scale (sin t /. r) radial))
-    in
-    (pos, normal)
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-           (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i))
-  in
-  Glb.write (path file) vertices triangles
+  Hb_geometry.segment_scene (path file) a b r 28 18
 
 let header = {|
 # Bevy examples/gltf/gltf_skinned_mesh.rs (MIT/Apache
@@ -120,7 +79,7 @@ let () =
   for i = 0 to 7 do
     let name = Printf.sprintf "seg_%d" i in
     let zc = 0.125 +. 0.25 *. float i in
-    Glb.write_box (path (name ^ ".glb")) (0., 0., zc)
+    Hb_geometry.box_scene (path (name ^ ".glb")) (0., 0., zc)
       (1.0, 0.10, 0.24) 0.;
     let colour =
       if i mod 2 = 0 then "0.85,0.45,0.20" else "0.25,0.55,0.85"
@@ -131,7 +90,7 @@ let () =
   done;
   write_segment "joint1_ball.glb" (0., -0.10, 0.) (0., -0.10, 0.) 0.11;
   write_segment "joint2_ball.glb" (0., -0.10, 1.) (0., -0.10, 1.) 0.11;
-  Glb.write_box (path "base.glb") (0., 0., -0.06) (1.6, 0.9, 0.12) 0.;
+  Hb_geometry.box_scene (path "base.glb") (0., 0., -0.06) (1.6, 0.9, 0.12) 0.;
   let oc = open_out (path "gltf_gltf_skinned_mesh.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   let line s = output_string oc (s ^ "\n") in

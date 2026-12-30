@@ -30,11 +30,11 @@
    omitted (upstream inverted cube is backface-culled from the
    camera outside it; bob has no culling, a solid front wall
    would block the view).
-   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry (tools/hb_geometry.ml -> hb_cli geometry);
    run with cwd = this directory:
      (cd examples/light_textures && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 type vec = float * float * float
 
@@ -49,40 +49,13 @@ let norm v =
   if l < 1e-12 then failwith "light_textures: zero vector"
   else scale (1. /. l) v
 
-(* Oriented box part: centre + three (axis, half-extent) pairs,
-   axes orthonormal. 24 vertices, flat outward normals. *)
+(* Oriented box part via hb_geometry cuboid --basis;
+   handedness swap keeps the (u,v,w) frame right-handed. *)
 let obox name centre (u, hu) (v, hv) (w, hw) =
-  (* face table below assumes a right-handed (u,v,w) frame *)
   let (v, hv), (w, hw) =
     if dot (cross u v) w < 0. then ((w, hw), (v, hv))
     else ((v, hv), (w, hw)) in
-  let corner su sv sw =
-    add centre (add (scale (su *. hu) u)
-                  (add (scale (sv *. hv) v) (scale (sw *. hw) w))) in
-  (* (normal, quad corners CCW from outside) in (u,v,w) frame *)
-  let faces =
-    [ (scale (-1.) w,
-       [ (-1., -1., -1.); (-1., 1., -1.); (1., 1., -1.); (1., -1., -1.) ]);
-      (w,
-       [ (-1., -1., 1.); (1., -1., 1.); (1., 1., 1.); (-1., 1., 1.) ]);
-      (scale (-1.) v,
-       [ (-1., -1., -1.); (1., -1., -1.); (1., -1., 1.); (-1., -1., 1.) ]);
-      (v,
-       [ (-1., 1., -1.); (-1., 1., 1.); (1., 1., 1.); (1., 1., -1.) ]);
-      (scale (-1.) u,
-       [ (-1., -1., -1.); (-1., -1., 1.); (-1., 1., 1.); (-1., 1., -1.) ]);
-      (u,
-       [ (1., -1., -1.); (1., 1., -1.); (1., 1., 1.); (1., -1., 1.) ]) ] in
-  let vertices =
-    List.concat_map
-      (fun (n, quad) ->
-         List.map (fun (su, sv, sw) -> (corner su sv sw, n)) quad)
-      faces in
-  let triangles =
-    List.concat_map
-      (fun f -> let b = 4 * f in [ (b, b + 1, b + 2); (b, b + 2, b + 3) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write name vertices triangles
+  Hb_geometry.obox_scene name centre (u, v, w) (hu, hv, hw)
 
 let header = {|
 # Bevy examples/3d/light_textures.rs semantic copy (MIT/Apache
@@ -158,13 +131,13 @@ let () =
   output_string oc (String.sub header 1 (String.length header - 1));
   close_out oc;
   (* silver cube 3^3, bevy rotate_y(pi/3) = bob rotate_z(60) *)
-  Glb.write_box "cube.glb" (0., 0., 0.) (3., 3., 3.) 60.;
+  Hb_geometry.box_scene "cube.glb" (0., 0., 0.) (3., 3., 3.) 60.;
   (* inverted 13^3 room as 5 solid walls (front omitted) *)
-  Glb.write_box "room_floor.glb" (0., 0., -6.6) (13., 13., 0.2) 0.;
-  Glb.write_box "room_ceiling.glb" (0., 0., 6.6) (13., 13., 0.2) 0.;
-  Glb.write_box "room_back.glb" (0., 6.6, 0.) (13., 0.2, 13.) 0.;
-  Glb.write_box "room_left.glb" (-6.6, 0., 0.) (0.2, 13., 13.) 0.;
-  Glb.write_box "room_right.glb" (6.6, 0., 0.) (0.2, 13., 13.) 0.;
+  Hb_geometry.box_scene "room_floor.glb" (0., 0., -6.6) (13., 13., 0.2) 0.;
+  Hb_geometry.box_scene "room_ceiling.glb" (0., 0., 6.6) (13., 13., 0.2) 0.;
+  Hb_geometry.box_scene "room_back.glb" (0., 6.6, 0.) (13., 0.2, 13.) 0.;
+  Hb_geometry.box_scene "room_left.glb" (-6.6, 0., 0.) (0.2, 13., 13.) 0.;
+  Hb_geometry.box_scene "room_right.glb" (6.6, 0., 0.) (0.2, 13., 13.) 0.;
   (* spotlight housing: point light at bevy (6,1,2) -> bob
      (6,-2,1), beam axis d toward origin *)
   let s = (6., -2., 1.) in

@@ -14,7 +14,7 @@
    (access-scene-entities path), all really driven by
    bob pose()/bind(). Ground plane + directional light,
    camera three-quarter view. Bevy Y-up -> bob Z-up
-   (x,y,z)->(x,-z,y). Parts GLB via tools/glb.ml,
+   (x,y,z)->(x,-z,y). Parts GLB via hb_geometry (tools/hb_geometry.ml -> hb_cli geometry),
    generated .glb gitignored, cwd = this directory.
 
    BLOCKED / approximation (registered, not faked):
@@ -24,7 +24,7 @@
    - Continuous parent rotation: clip swings there-and-
      back (bob clip surface), direction reverses at
      half period instead of seamless rotation. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let path f = Filename.concat dir f
@@ -50,13 +50,13 @@ let header = {|
 |}
 
 let () =
-  Glb.write_box (path "cube_red.glb") (-1.15, 0., 0.55)
+  Hb_geometry.box_scene (path "cube_red.glb") (-1.15, 0., 0.55)
     (1.1, 1.1, 1.1) 0.;
-  Glb.write_box (path "cube_blue.glb") (1.15, 0., 0.55)
+  Hb_geometry.box_scene (path "cube_blue.glb") (1.15, 0., 0.55)
     (1.1, 1.1, 1.1) 0.;
-  Glb.write_box (path "cube_green.glb") (0., 0., 1.55)
+  Hb_geometry.box_scene (path "cube_green.glb") (0., 0., 1.55)
     (0.72, 0.72, 0.72) 24.;
-  Glb.write_box (path "floor.glb") (0., 0., -0.06)
+  Hb_geometry.box_scene (path "floor.glb") (0., 0., -0.06)
     (5.4, 3.4, 0.12) 0.;
   let oc = open_out (path "gltf_update_gltf_scene.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));

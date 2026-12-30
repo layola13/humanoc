@@ -26,11 +26,13 @@
      UI excluded per AGENTS.md.
    - clear colour: dark backdrop sphere (bloom precedent);
      weak area fill approximates upstream ambient light.
-   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   Parts are GLB (AGENTS.md default, not OBJ): exact custom
+   cube via tools/glb.ml, tiles/backdrop via hb_geometry;
    run with cwd = this directory:
      (cd examples/generate_custom_mesh && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
 #use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 type v3 = float * float * float
 
@@ -84,58 +86,7 @@ let indices =
 
 let face_tags = [| "top"; "bottom"; "right"; "left"; "back"; "forward" |]
 
-(* Oriented box (mirror/parallax gen): centre, right-handed
-   axes u v w, half extents, flat outward normals. *)
-let write_obox path centre axes (hu, hv, hw) =
-  let ax = Array.of_list axes and ext = [| hu; hv; hw |] in
-  let specs =
-    [ (2, 1., 0, 1); (2, -1., 1, 0); (0, 1., 1, 2);
-      (0, -1., 2, 1); (1, 1., 2, 0); (1, -1., 0, 2) ] in
-  let verts =
-    List.concat_map
-      (fun (n, s, a, b) ->
-         let nrm = scale s ax.(n) in
-         let base = add centre (scale (s *. ext.(n)) ax.(n)) in
-         List.map
-           (fun (sa, sb) ->
-              (add base
-                 (add (scale (sa *. ext.(a)) ax.(a))
-                    (scale (sb *. ext.(b)) ax.(b))),
-               nrm))
-           [ (-1., -1.); (1., -1.); (1., 1.); (-1., 1.) ])
-      specs in
-  let tris =
-    List.concat_map
-      (fun f -> let b = 4 * f in [ (b, b + 1, b + 2); (b, b + 2, b + 3) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write path verts tris
-
 let pi = acos (-1.)
-
-(* Backdrop sphere (pbr sphere helper, bloom backdrop idea). *)
-let write_sphere path (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
 
 (* Deterministic shade hash (splitmix64, bloom precedent). *)
 let shade_hash face i j =
@@ -202,7 +153,7 @@ let () =
          (fun i p -> (to_scene p, to_scene normals.(i)))
          positions) in
   Glb.write "cube.glb" verts indices;
-  write_sphere "backdrop.glb" (0., 0., 0.) 12. 24 16;
+  Hb_geometry.sphere_scene "backdrop.glb" (0., 0., 0.) 12. 24 16;
   let oc = open_out "generate_custom_mesh.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
   let count = ref 0 in
@@ -230,7 +181,7 @@ let () =
             (uv_lerp uvs.(b + 3) uvs.(b + 2) s) t in
         let name =
           Printf.sprintf "tile_%s_%d_%d" face_tags.(face) i j in
-        write_obox (name ^ ".glb") centre [ u; v; w ]
+        Hb_geometry.obox_scene (name ^ ".glb") centre (u, v, w)
           (0.118, 0.118, 0.012);
         let (r, g, bl) = tile_colour vv (shade_hash face i j) in
         Printf.fprintf oc "part=%s:%s.glb:matte:%.3f,%.3f,%.3f\n"
