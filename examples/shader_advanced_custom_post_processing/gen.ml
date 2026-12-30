@@ -1,0 +1,69 @@
+(* Bevy examples/shader_advanced/custom_post_processing.rs
+   -> GLB parts (MIT/Apache upstream). Semantics copied:
+   Cuboid(1) srgb(0.8,0.7,0.6) at bevy (0,0.5,0),
+   DirectionalLight illuminance 1000, Camera3d (0,0,5)
+   ->origin with clear colour WHITE and a custom
+   post-processing pass (assets/shaders/
+   post_processing.wesl: chromatic aberration, intensity
+   animated sin-based, max 0.015). Cube rotates
+   (rotate_x 0.55 rad/s, rotate_z 0.15 rad/s).
+   Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y).
+   BLOCKED / approximation (registered, not faked):
+   - custom fullscreen post pass / bind groups / view
+     target ping-pong: no bob surface. Chromatic
+     aberration lowered to the project lens= key (bob
+     bundled vignette+fringes+grain; post_processing
+     precedent): fringes real, vignette/grain bob-extra,
+     per-channel offsets and intensity animation not
+     reproduced (static strength).
+   - cube rotation animation: no per-part animation
+     surface; t=0 pose baked, 5 s video holds it.
+   - directional illuminance has no bob unit; sun power
+     calibrated for this scale.
+   Parts are GLB via tools/glb.ml; cwd = this directory. *)
+#use "../../tools/glb.ml";;
+
+let dir = Filename.dirname Sys.argv.(0)
+
+let humanoc = {|# Bevy examples/shader_advanced/custom_post_processing.rs
+# semantic copy (MIT/Apache bevy): Cuboid(1)
+# srgb(0.8,0.7,0.6) at bevy (0,0.5,0), DirectionalLight
+# illuminance 1000, Camera3d (0,0,5)->origin, clear
+# WHITE, custom post pass = chromatic aberration
+# (intensity animated, max 0.015). Bevy Y-up -> bob
+# Z-up (x,y,z)->(x,-z,y): cube bob (0,0,0.5).
+# BLOCKED / approximation (registered, not faked):
+# - custom post-processing pass: no bob surface; CA
+#   lowered to lens=0.5 (bob vignette+fringes+grain
+#   bundle; fringes real, vignette/grain bob-extra,
+#   channel offsets + intensity animation blocked).
+# - cube rotation (0.55/0.15 rad/s): t=0 pose baked.
+# Regenerate: (cd examples/shader_advanced_custom_post_processing && ocaml gen.ml)
+# Run (480p, 5 s video):
+#   ocaml tools/humanoc.ml render --project examples/shader_advanced_custom_post_processing/shader_advanced_custom_post_processing.humanoc \
+#     --out build/examples/shader_advanced_custom_post_processing --fast --size 854x480 \
+#     --frames 150 --fps 30 --render shader_advanced_custom_post_processing.gif
+schema=humanoc-project/1
+character_id=703
+topology=bevy-shader-advanced-custom-post-processing/1
+params_hash=shader_advanced_custom_post_processing
+rig=none
+ground=false
+background=1,1,1:0.6
+camera=0,-5,0:0,0,0:45
+light=sun:-0.35,0.3,-0.89:1,1,1:2.2
+lens=0.5
+part=cube:cube.glb:plastic:0.8,0.7,0.6
+|}
+
+let () =
+  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.5)
+    (1., 1., 1.) 0.;
+  let oc =
+    open_out
+      (Filename.concat dir
+         "shader_advanced_custom_post_processing.humanoc")
+  in
+  output_string oc humanoc;
+  close_out oc;
+  print_endline "shader_advanced_custom_post_processing: 1 glb"
