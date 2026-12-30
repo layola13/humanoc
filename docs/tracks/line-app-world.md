@@ -84,3 +84,47 @@ World 接入解开；其 typed 值半边转入下方缺口登记，不冒充全�
   被他线在途改动挡住（hb_ecs bundle 中间态、后 hb_asset
   glb_json 13 错），均非 hb_app 路径；hb_cli 全量编测待树
   稳定后由协调者串行复跑，不冒充已过。
+
+## 线7/8 桥接节：components! 跨 crate + 参数注入 + 真值 resource（2026-12-30）
+
+上节缺口 1/2 的 crates 侧解开（host 静态桥切换见
+docs/EXAMPLES_RATTLE.md G1/G2，本节不冒充 host 已拆）：
+
+- **G1 销账**（eea2f4b）：hb_ecs `components!`/`resources!`/
+  `messages!` 加 `#[macro_export]`，展开内全部 kernel 路径
+  `crate::` → `$crate::`（含原未限定 Entity/World/EcsResult），
+  storage 路径由调用方拼写（跨 crate 写
+  `hb_ecs::component::StorageType::Table`）。新增生成函数
+  `component_infos()/resource_infos()/message_infos()` 描述行
+  值表，与 `register_*` 同一清单单一数据源。跨 crate 探针
+  crate 真编真跑（清单声明→注册进同一 World→typed 列读写）
+  + hb_app selftest 内跨 crate 清单（组 31）双证。
+  `TypedResource<T>`（hb_ecs typed_column.rt）补单 resource
+  通用列，与 TypedColumn<T> 对称，set 无 presence 大声失败、
+  desync 残值不回手。
+- **参数注入真路径**（baec285，hb_app params.rt 600 行）：
+  `CommandsParam` 只凭 `&mut HumanApp` 构造
+  （`app.commands_param()`，scheduled system 内真用，组 31
+  Startup spawn+insert+message 经同步点落地）；
+  `Query<T,C>/Query2<A,B,C>` 以 `app.query_param(&columns)`
+  把 App 的 World 与声明 crate 的 typed 列绑定，fetch 真值、
+  presence 无值大声 ColumnValueMissing；`Res<T>/ResMut<T>` 以
+  `app.res(&column)/app.res_mut(&mut column)` 校验
+  presence/value 一致（双向 desync 大声失败，ResMut 构造即
+  mark changed tick）。
+- **insert_resource 存真值**：`insert_resource_typed /
+  init_resource_typed / remove_resource_typed` presence 与
+  typed 列同动；init 遇 desync 半边大声拒绝不静默补齐。
+  presence-only `insert_resource` 保留兼容，登记不删。
+- **Plugin build 双注册清单批**：
+  `register_component_infos/resource_infos/message_infos`
+  整清单预检（phase/名形/批内与双注册表重复 id/名）后双落
+  host 冲突注册表 + World registry，拒绝零半注册（组 32
+  负向证）。
+- 残余登记：SystemFn 签名保持 `fn(&mut HumanApp)`（改签名
+  破全部已注册 system 与示例），typed Query/Res 参数由持有
+  列的 system/host 代码构造而非写进 fn 签名；typed 列仍在
+  声明 crate（移入 HumanApp 需 type erasure，铁律禁止）；
+  Local<T> 等价物仍缺。计数：hb_ecs 自测 198→201、
+  hb_app 30→32（组 31/32），hb_cli 全量 --unproved 编译 +
+  selftest 全绿（本节时点）。
