@@ -10,83 +10,10 @@
    sheen is a single scalar (no sheen-roughness/colour channel),
    subsurface amount alone is pixel-inert (plain parts need
    sss_radius; presets ignore the amount override).
-   Parts are GLB (AGENTS.md default), written via tools/glb.ml;
+   Parts are GLB (AGENTS.md default), written via tools/hb_geometry.ml (hb_geometry);
    run with cwd = this directory:
      (cd examples/sheen_subsurface && ocaml gen.ml) *)
-#use "../../tools/glb.ml";;
-
-let pi = acos (-1.)
-
-type vec = float * float * float
-
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-
-let cross (a, b, c) (d, e, f) : vec =
-  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
-
-(* Write a triangulated mesh with per-vertex averaged normals. *)
-let write_mesh path verts faces =
-  let nv = Array.length verts in
-  let normals = Array.make nv (0., 0., 0.) in
-  List.iter
-    (fun (a, b, c) ->
-      let n = cross (sub verts.(b) verts.(a)) (sub verts.(c) verts.(a)) in
-      List.iter
-        (fun i ->
-          let x, y, z = normals.(i) in
-          let nx, ny, nz = n in
-          normals.(i) <- (x +. nx, y +. ny, z +. nz))
-        [ a; b; c ])
-    faces;
-  let vertices =
-    Array.to_list
-      (Array.mapi
-         (fun i p ->
-           let x, y, z = normals.(i) in
-           let l = sqrt ((x *. x) +. (y *. y) +. (z *. z)) in
-           let l = if l < 1e-12 then 1. else l in
-           (p, (x /. l, y /. l, z /. l)))
-         verts)
-  in
-  Glb.write path vertices faces
-
-(* UV sphere centred (cx, 0, cz), radius r. *)
-let sphere cx cz r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th in
-      let nz = cos phi in
-      verts := (cx +. (r *. nx), r *. ny, cz +. (r *. nz)) :: !verts
-    done
-  done;
-  let verts = Array.of_list (List.rev !verts) in
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  (verts, List.rev !faces)
-
-(* Backdrop: thin closed box (watertight) at y=2.2 facing -Y. *)
-let backdrop () =
-  let verts =
-    [|
-      (-4., 2.2, -1.); (4., 2.2, -1.); (4., 2.2, 3.); (-4., 2.2, 3.);
-      (-4., 2.4, -1.); (4., 2.4, -1.); (4., 2.4, 3.); (-4., 2.4, 3.);
-    |]
-  in
-  ( verts,
-    [
-      (0, 1, 2); (0, 2, 3); (4, 6, 5); (4, 7, 6); (0, 5, 1); (0, 4, 5);
-      (3, 6, 7); (3, 2, 6); (0, 7, 4); (0, 3, 7); (1, 6, 2); (1, 5, 6);
-    ] )
+#use "../../tools/hb_geometry.ml";;
 
 let project =
   "# sheen/subsurface wiring proof (line 7): project mat= keys\n\
@@ -128,15 +55,16 @@ let project =
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
-  let write name cx =
-    let verts, faces = sphere cx 0.55 0.55 64 40 in
-    write_mesh (dir ^ "/" ^ name) verts faces
-  in
-  write "velvet.glb" (-1.3);
-  write "wax.glb" 0.;
-  write "control.glb" 1.3;
-  let verts, faces = backdrop () in
-  write_mesh (dir ^ "/backdrop.glb") verts faces;
+  (* r=0.55 spheres (hb_geometry sphere-uv 64x40) at z=0.55 *)
+  Hb_geometry.sphere_scene (dir ^ "/velvet.glb") (-1.3, 0., 0.55)
+    0.55 64 40;
+  Hb_geometry.sphere_scene (dir ^ "/wax.glb") (0., 0., 0.55)
+    0.55 64 40;
+  Hb_geometry.sphere_scene (dir ^ "/control.glb") (1.3, 0., 0.55)
+    0.55 64 40;
+  (* backdrop: thin closed box at y=2.2..2.4 facing -Y *)
+  Hb_geometry.box_scene (dir ^ "/backdrop.glb") (0., 2.3, 1.)
+    (8., 0.2, 4.) 0.;
   let oc = open_out (dir ^ "/sheen_subsurface.humanoc") in
   output_string oc project;
   close_out oc;

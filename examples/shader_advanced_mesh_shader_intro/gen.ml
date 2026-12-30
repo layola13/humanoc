@@ -16,8 +16,8 @@
      0.2 cubes at bevy integer coords 0..3, neon colour
      (x/4,y/4,z/4). Growth over time, sine culling and
      eventual GPU-limit disappearance blocked/frozen.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -49,7 +49,7 @@ part=cube:cube.glb:plastic:0.486,0.565,1
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.5)
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.5)
     (0.5, 0.5, 0.5) 0.;
   let oc =
     open_out
@@ -61,7 +61,7 @@ let () =
     for y = 0 to 3 do
       for z = 0 to 3 do
         let name = Printf.sprintf "ms_%d_%d_%d" x y z in
-        Glb.write_box (Filename.concat dir (name ^ ".glb"))
+        Hb_geometry.box_scene (Filename.concat dir (name ^ ".glb"))
           (float x, float (-z), float y)
           (0.2, 0.2, 0.2) 0.;
         Printf.fprintf oc

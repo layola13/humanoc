@@ -16,8 +16,8 @@
      triangle subdivided n=6 (36 neon cells, centroid
      barycentric colour), not per-pixel.
    - 0.02 prism thickness for closed solids.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -41,20 +41,19 @@ let write_triangle oc idx (ox, oy, oz) =
     and (rx, rz), (rwa, rwb, rwc) = r in
     let name = Printf.sprintf "tri%d_%02d" idx !cell in
     incr cell;
-    let y0 = oy -. 0.01 and y1 = oy +. 0.01 in
-    let front = [ (px, y0, pz); (qx, y0, qz); (rx, y0, rz) ]
-    and back = [ (px, y1, pz); (qx, y1, qz); (rx, y1, rz) ] in
-    let verts =
-      List.map (fun p -> (p, (0., -1., 0.))) front
-      @ List.map (fun p -> (p, (0., 1., 0.))) back
-    in
-    let tris =
-      [ (0, 1, 2); (3, 5, 4);
-        (0, 3, 4); (0, 4, 1);
-        (1, 4, 5); (1, 5, 2);
-        (2, 5, 3); (2, 3, 0) ]
-    in
-    Glb.write (Filename.concat dir (name ^ ".glb")) verts tris;
+    (* thin triangle prism: hb_geometry extrusion of the
+       (x,z) profile, depth in scene Y *)
+    let area2 = (qx -. px) *. (rz -. pz) -. (rx -. px) *. (qz -. pz) in
+    let (qx, qz, rx, rz) =
+      if area2 < 0. then (rx, rz, qx, qz) else (qx, qz, rx, rz) in
+    Hb_geometry.geometry "extrusion"
+      (Filename.concat dir (name ^ ".glb"))
+      (Some (Printf.sprintf
+               "profile=triangle2d,a=%s:%s,b=%s:%s,c=%s:%s,half_depth=0.01"
+               (Hb_geometry.num px) (Hb_geometry.num pz)
+               (Hb_geometry.num qx) (Hb_geometry.num qz)
+               (Hb_geometry.num rx) (Hb_geometry.num rz)))
+      (0., 0., -.oy) [];
     Printf.fprintf oc "part=%s:%s.glb:neon:%.4f,%.4f,%.4f\n" name
       name
       ((pwa +. qwa +. rwa) /. 3.)
@@ -98,7 +97,7 @@ part=rect:rect.glb:neon:1,1,1
 
 let () =
   (* rectangle bevy (0,-1/3,-1) -> bob (0,1,-1/3) *)
-  Glb.write_box (Filename.concat dir "rect.glb")
+  Hb_geometry.box_scene (Filename.concat dir "rect.glb")
     (0., 1., -1. /. 3.) (0.5, 0.02, 0.5) 0.;
   let oc =
     open_out

@@ -33,11 +33,11 @@
    Player 1 sees the side profile). Plane gets 0.5
    thickness, top at z=0.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run with cwd = this directory;
+   tools/hb_geometry.ml (hb_geometry); run with cwd = this directory;
    generated .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let box name centre size = Glb.write_box (name ^ ".glb") centre size 0.
+let box name centre size = Hb_geometry.box_scene (name ^ ".glb") centre size 0.
 
 let () =
   box "plane" (0., 0., -0.25) (100., 100., 0.5);

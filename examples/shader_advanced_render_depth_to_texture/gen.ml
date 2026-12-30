@@ -20,8 +20,8 @@
      render, and does not update with WASD/rotation.
    - cube rotation + WASD orbit: t=0 pose baked.
    - Text instructions excluded (UI).
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -54,7 +54,7 @@ part=cube:cube.glb:plastic:1,1,1
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.)
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.)
     (3., 3., 3.) 0.;
   let oc =
     open_out
@@ -69,7 +69,7 @@ let () =
       let name = Printf.sprintf "depth_%d_%d" i j in
       let x = 10. -. 5. +. (float i +. 0.5) *. 1.25
       and z = 4. -. 5. +. (float j +. 0.5) *. 1.25 in
-      Glb.write_box (Filename.concat dir (name ^ ".glb"))
+      Hb_geometry.box_scene (Filename.concat dir (name ^ ".glb"))
         (x, 0., z) (1.25, 0.05, 1.25) 0.;
       let dx = (float i -. 3.5) /. 4.
       and dz = (float j -. 3.5) /. 4. in

@@ -12,27 +12,27 @@
    - UI button/text, picking hover, sprite asset, keyboard:
    - excluded; states/gates schematic, colours upstream.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir: (cd examples/state_states && ocaml gen.ml)
+   tools/hb_geometry.ml (hb_geometry); run cwd=this dir: (cd examples/state_states && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
-  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
   (* AppState::Menu, Play button NORMAL 0.15 *)
-  Glb.write_box "menu.glb" (-3.200, 0.000, 1.500) (2.600, 0.700, 2.600) 0.0;
+  Hb_geometry.box_scene "menu.glb" (-3.200, 0.000, 1.500) (2.600, 0.700, 2.600) 0.0;
   (* Play text 0.9 *)
-  Glb.write_box "play_label.glb" (-3.200, 0.000, 1.500) (1.400, 0.700, 0.500) 0.0;
+  Hb_geometry.box_scene "play_label.glb" (-3.200, 0.000, 1.500) (1.400, 0.700, 0.500) 0.0;
   (* hover_style run_if in_state(Menu), hover 0.25 *)
-  Glb.write_box "hover_gate.glb" (-3.200, 0.000, 3.250) (2.200, 0.700, 0.450) 0.0;
+  Hb_geometry.box_scene "hover_gate.glb" (-3.200, 0.000, 3.250) (2.200, 0.700, 0.450) 0.0;
   (* Activate -> NextState InGame (OnExit cleanup) *)
-  Glb.write_box "activate_shaft.glb" (-1.200, 0.000, 1.500) (1.200, 0.700, 0.120) 0.0;
+  Hb_geometry.box_scene "activate_shaft.glb" (-1.200, 0.000, 1.500) (1.200, 0.700, 0.120) 0.0;
   (* Activate -> NextState InGame (OnExit cleanup) *)
-  Glb.write_box "activate_head.glb" (-0.600, 0.000, 1.500) (0.340, 0.500, 0.340) 45.0;
+  Hb_geometry.box_scene "activate_head.glb" (-0.600, 0.000, 1.500) (0.340, 0.500, 0.340) 45.0;
   (* AppState::InGame, sprite spawned OnEnter *)
-  Glb.write_box "ingame.glb" (1.400, 0.000, 1.500) (2.600, 0.700, 2.600) 0.0;
+  Hb_geometry.box_scene "ingame.glb" (1.400, 0.000, 1.500) (2.600, 0.700, 2.600) 0.0;
   (* (movement, change_color) run_if in_state(InGame) SPEED 100 *)
-  Glb.write_box "movement_gate.glb" (1.400, 0.000, 3.250) (2.600, 0.700, 0.450) 0.0;
+  Hb_geometry.box_scene "movement_gate.glb" (1.400, 0.000, 3.250) (2.600, 0.700, 0.450) 0.0;
   (* Camera2d (Startup setup) *)
-  Glb.write_box "camera2d.glb" (3.900, 0.000, 1.000) (1.200, 0.700, 1.600) 0.0;
+  Hb_geometry.box_scene "camera2d.glb" (3.900, 0.000, 1.000) (1.200, 0.700, 1.600) 0.0;
   print_endline "state_states: 9 glb parts written"

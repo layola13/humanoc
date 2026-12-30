@@ -18,63 +18,10 @@
      either (overdrawn), so nothing visible is lost.
    - shadow maps -> bob path-traced shadows; Msaa::Off
      has no bob knob (bob AA is its own).
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
-let pi = 4.0 *. atan 1.0
-
-let write_disc path r z =
-  let n = 48 in
-  let ring zz =
-    List.init n (fun i ->
-      let a = 2. *. pi *. float i /. float n in
-      (r *. cos a, r *. sin a, zz))
-  in
-  let top = ring (z +. 0.01) and bot = ring (z -. 0.01) in
-  let verts =
-    ((0., 0., z +. 0.01), (0., 0., 1.))
-    :: ((0., 0., z -. 0.01), (0., 0., -1.))
-    :: List.map (fun p -> (p, (0., 0., 1.))) top
-    @ List.map (fun p -> (p, (0., 0., -1.))) bot
-  in
-  let tris = ref [] in
-  for i = 0 to n - 1 do
-    let j = (i + 1) mod n in
-    tris := (0, 2 + i, 2 + j) :: (1, 2 + n + j, 2 + n + i) :: !tris;
-    tris :=
-      (2 + i, 2 + n + i, 2 + n + j) :: (2 + i, 2 + n + j, 2 + j)
-      :: !tris
-  done;
-  Glb.write path verts !tris
-
-(* UV sphere, centre (cx,cy,cz) bob coords, radius r *)
-let write_sphere path (cx, cy, cz) r =
-  let nu = 24 and nv = 16 in
-  let pt i j =
-    let th = 2. *. pi *. float i /. float nu
-    and ph = pi *. float j /. float nv in
-    let d =
-      (sin ph *. cos th, sin ph *. sin th, cos ph)
-    in
-    let (dx, dy, dz) = d in
-    ((cx +. r *. dx, cy +. r *. dy, cz +. r *. dz), d)
-  in
-  let verts =
-    List.concat_map
-      (fun j -> List.init nu (fun i -> pt i j))
-      (List.init (nv + 1) (fun j -> j))
-  in
-  let tris = ref [] in
-  for j = 0 to nv - 1 do
-    for i = 0 to nu - 1 do
-      let i2 = (i + 1) mod nu in
-      let a = j * nu + i and b = j * nu + i2
-      and c = (j + 1) * nu + i and d = (j + 1) * nu + i2 in
-      tris := (a, c, b) :: (b, c, d) :: !tris
-    done
-  done;
-  Glb.write path verts !tris
 
 let humanoc = {|# Bevy examples/shader_advanced/custom_render_phase.rs
 # semantic copy (MIT/Apache bevy): Circle r=4 white,
@@ -109,11 +56,11 @@ part=ball:ball.glb:neon:1,0,0
 |}
 
 let () =
-  write_disc (Filename.concat dir "base.glb") 4. 0.;
-  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.5)
+  Hb_geometry.disc_scene (Filename.concat dir "base.glb") (0., 0., 0.) 4. 0.02 48;
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.5)
     (1., 1., 1.) 0.;
-  write_sphere (Filename.concat dir "ball.glb") (2., 0., 0.5)
-    0.5;
+  Hb_geometry.sphere_scene (Filename.concat dir "ball.glb") (2., 0., 0.5)
+    0.5 24 16;
   let oc =
     open_out
       (Filename.concat dir

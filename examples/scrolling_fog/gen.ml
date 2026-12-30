@@ -16,47 +16,22 @@
    scrolling offset and VolumetricFog are blocked /
    approximated by fog= in the .humanoc, not geometry.
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory
+   tools/hb_geometry.ml (hb_geometry); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = acos (-1.)
 
-(* UV sphere, scene Z-up centre + radius, smooth outward
-   normals; [segs] around Z, [rings] pole to pole. *)
-let write_sphere path (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
+(* Spheres/boxes: hb_geometry sphere-uv/cuboid via Hb_geometry. *)
 
 let () =
-  Glb.write_box "ground.glb" (0., 0., -0.5) (64., 64., 1.) 0.;
-  Glb.write_box "pillar.glb" (-10., 11., 4.5) (2., 2., 9.) 0.;
-  write_sphere "backdrop.glb" (0., 0., 0.) 60. 48 32;
+  Hb_geometry.box_scene "ground.glb" (0., 0., -0.5) (64., 64., 1.) 0.;
+  Hb_geometry.box_scene "pillar.glb" (-10., 11., 4.5) (2., 2., 9.) 0.;
+  Hb_geometry.sphere_scene "backdrop.glb" (0., 0., 0.) 60. 48 32;
   (* Sun disc: pillar centre + 26 * (direction to the sun).
      Sun at bevy (-5,5,-7) shining at origin, so toward-sun
      bevy (-0.495,0.495,-0.693) -> scene (-0.495,0.693,0.495);
      disc centre (-10,11,4.5) + 26*that, offset +x a touch
      so it peeks past the pillar edge as upstream. *)
-  write_sphere "sun_disc.glb" (-20.9, 29., 17.4) 2.2 32 24;
+  Hb_geometry.sphere_scene "sun_disc.glb" (-20.9, 29., 17.4) 2.2 32 24;
   print_endline "scrolling_fog: 4 glb parts written"

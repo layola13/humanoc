@@ -313,4 +313,39 @@ module Hb_geometry = struct
       (Some (Printf.sprintf "half=%s,half_width=%s,half_depth=%s"
                (num half) (num half_width) (num half_thick)))
       (to_bevy centre) []
+
+  (* ---- scene-frame cylinder / polygon prism (E group q-s) ---- *)
+
+  (* Capped cylinder, axis scene +Z: bevy cylinder axis +Y
+     lands on scene +Z, centre converts with to_bevy. *)
+  let cylinder_scene out centre r height resolution =
+    cylinder_bevy out (to_bevy centre) r height resolution
+
+  (* Polygon prism: (x,z) profile points extruded in scene Y
+     from y0 to y1 (showcase wing/beak/flag). hb_geometry
+     extrusion profile=polygon in bevy XY, depth bevy Z =
+     scene -Y, so the bevy centre z is -(y0+y1)/2 and
+     half_depth (y1-y0)/2. Profile is normalised to CCW in
+     (x,z) here; hb_geometry refuses CW/degenerate loudly. *)
+  let prism_scene out pts y0 y1 =
+    let area =
+      let rec go acc = function
+        | (x1, z1) :: ((x2, z2) :: _ as rest) ->
+            go (acc +. x1 *. z2 -. x2 *. z1) rest
+        | [ (x1, z1) ] ->
+            let (x2, z2) = List.hd pts in
+            acc +. x1 *. z2 -. x2 *. z1
+        | [] -> acc in
+      go 0. pts in
+    if abs_float area < 1e-12 then fail "prism profile is degenerate";
+    let pts = if area < 0. then List.rev pts else pts in
+    let points =
+      String.concat "|"
+        (List.map
+           (fun (x, z) -> Printf.sprintf "%s:%s" (num x) (num z))
+           pts) in
+    geometry "extrusion" out
+      (Some (Printf.sprintf "profile=polygon,points=%s,half_depth=%s"
+               points (num ((y1 -. y0) /. 2.))))
+      (0., 0., -.((y0 +. y1) /. 2.)) []
 end

@@ -18,8 +18,8 @@
      a generated checker + disc stand-in icon.png
      (generated asset, never committed).
    - unlit sample -> matte under point + area fill.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -137,7 +137,7 @@ texture=cube;file=icon.png;tscale=2
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.5)
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.5)
     (2., 2., 2.) 0.;
   write_png (Filename.concat dir "icon.png") 256 256 icon_pixel;
   let oc =

@@ -13,8 +13,8 @@
      100 instances baked as 100 GLB parts (neon = unlit).
      Visible grid/colours preserved, one-draw-call
      mechanism blocked.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -70,7 +70,7 @@ let () =
     for yi = 1 to 10 do
       let x = float xi /. 10. and y = float yi /. 10. in
       let name = Printf.sprintf "inst_%d_%d" xi yi in
-      Glb.write_box (Filename.concat dir (name ^ ".glb"))
+      Hb_geometry.box_scene (Filename.concat dir (name ^ ".glb"))
         (x *. 10. -. 5., 0., y *. 10. -. 5.)
         (0.5, 0.5, 0.5) 0.;
       let (r, g, b) = hsl_rgb (x *. 360.) y in

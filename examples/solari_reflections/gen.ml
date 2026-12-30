@@ -19,39 +19,12 @@
    dropped, yaw kept as scene-Z rotation (sign flips under
    the frame change). Bevy y-up -> bob z-up: (x,y,z)->
    (x,-z,y). Default part format is GLB, not OBJ
-   (AGENTS.md), via tools/glb.ml; run with cwd = this
+   (AGENTS.md), via tools/hb_geometry.ml (hb_geometry); run with cwd = this
    directory; generated .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let pi = acos (-1.)
-let box name centre size = Glb.write_box name centre size 0.
-
-let write_ellipsoid path (cx, cy, cz) (rx, ry, rz) segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      let gx = nx /. rx and gy = ny /. ry and gz = nz /. rz in
-      let gl = sqrt (gx *. gx +. gy *. gy +. gz *. gz) in
-      verts :=
-        ( (cx +. rx *. nx, cy +. ry *. ny, cz +. rz *. nz),
-          (gx /. gl, gy /. gl, gz /. gl) )
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
+let box name centre size = Hb_geometry.box_scene name centre size 0.
 
 let () =
   (* Checker floor tiles: scene x -9..9, y -12..9, top z=0. *)
@@ -71,19 +44,20 @@ let () =
   box "ceiling.glb" (0., -1.5, 8.05) (18., 21., 0.1);
   box "lamp.glb" (0., -0.5, 7.8) (3.5, 3.5, 0.12);
   (* Mirrors: yaw about bevy Y = -yaw about scene Z. *)
-  Glb.write_box "mirror_panel.glb" (2.4, 3., 1.7) (4., 0.08, 3.)
+  Hb_geometry.box_scene "mirror_panel.glb" (2.4, 3., 1.7) (4., 0.08, 3.)
     (-0.22 *. 180. /. pi);
-  Glb.write_box "mirror_nested_l.glb" (-5.2, 3.5, 2.) (2.6, 0.08, 3.8)
+  Hb_geometry.box_scene "mirror_nested_l.glb" (-5.2, 3.5, 2.) (2.6, 0.08, 3.8)
     (-1.04 *. 180. /. pi);
-  Glb.write_box "mirror_nested_r.glb" (-1.8, 3.5, 2.) (2.6, 0.08, 3.8)
+  Hb_geometry.box_scene "mirror_nested_r.glb" (-1.8, 3.5, 2.) (2.6, 0.08, 3.8)
     (1.04 *. 180. /. pi);
-  write_ellipsoid "test_sphere.glb" (0., -3.6, 0.9) (0.8, 0.8, 0.8) 48 32;
+  Hb_geometry.ellipsoid_scene "test_sphere.glb" (0., -3.6, 0.9)
+    (0.8, 0.8, 0.8) 48 32;
   box "cube_red.glb" (3.5, -3.1, 1.5) (0.6, 0.6, 0.6);
   box "cube_yellow.glb" (-3.5, 4., 2.) (0.36, 0.36, 0.36);
   (* FlightHelmet stand-in at scene (4.8,1.6,0). *)
-  write_ellipsoid "helmet_shell.glb" (4.8, 1.6, 1.05)
+  Hb_geometry.ellipsoid_scene "helmet_shell.glb" (4.8, 1.6, 1.05)
     (0.95, 1.05, 1.05) 40 28;
-  write_ellipsoid "helmet_visor.glb" (4.8, 0.72, 1.15)
+  Hb_geometry.ellipsoid_scene "helmet_visor.glb" (4.8, 0.72, 1.15)
     (0.72, 0.42, 0.62) 36 24;
   box "helmet_base.glb" (4.8, 1.6, 0.12) (1.5, 1.7, 0.24);
   print_endline "solari_reflections: 57 glb parts written"

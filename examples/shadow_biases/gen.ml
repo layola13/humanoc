@@ -14,40 +14,14 @@
    the row runs along +y (0..300), heights become z. The
    ground slab top is at z=0, 0.1 thick, so every part is
    a closed solid (verify: volume > 0). Default part
-   format is GLB, not OBJ (AGENTS.md), via tools/glb.ml;
+   format is GLB, not OBJ (AGENTS.md), via tools/hb_geometry.ml (hb_geometry);
    run with cwd = this directory (tools/humanoc.ml does
    that on every build/render); generated .glb parts are
    gitignored and regenerated each run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = acos (-1.)
 
-(* UV sphere, scene Z-up centre + radius, smooth outward
-   normals; [segs] around Z, [rings] pole to pole, seam
-   wrapped. *)
-let write_sphere path (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
+(* Spheres/boxes: hb_geometry sphere-uv/cuboid via Hb_geometry. *)
 
 let () =
   (* bevy z_i32 = -300..0 step 2, i.e. humanoc y = 300..0;
@@ -56,10 +30,10 @@ let () =
   for k = 0 to 150 do
     let y = 2 * k in
     let z = if k mod 2 = 0 then 2. else 0.25 in
-    write_sphere
+    Hb_geometry.sphere_scene
       (Printf.sprintf "sphere_y%03d.glb" y)
       (0., float_of_int y, z) 0.25 16 12
   done;
   (* white ground plane, bevy size 600x600 at origin *)
-  Glb.write_box "ground.glb" (0., 0., -0.05) (600., 600., 0.1) 0.;
+  Hb_geometry.box_scene "ground.glb" (0., 0., -0.05) (600., 600., 0.1) 0.;
   print_endline "shadow_biases: 152 glb parts written (151 spheres + ground)"

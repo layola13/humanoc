@@ -17,8 +17,8 @@
      not reproduced) via texture= boxed photo map
      (no UVs: tiles at tscale=1 m, manual_material
      precedent), matte under area fill for unlit.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -145,7 +145,7 @@ texture=cube;file=atlas.png;tscale=1
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.)
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.)
     (1., 1., 1.) 0.;
   write_png (Filename.concat dir "atlas.png") 256 256 atlas_pixel;
   let oc =

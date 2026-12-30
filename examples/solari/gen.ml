@@ -16,63 +16,27 @@
    Bevy y-up -> bob z-up: (x,y,z)->(x,-z,y): robot scene
    (-2,2.1,0.05) facing +x, camera (0.219,-6.972,2.576).
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory; generated
+   tools/hb_geometry.ml (hb_geometry); run with cwd = this directory; generated
    .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = acos (-1.)
-let box name centre size = Glb.write_box name centre size 0.
-
-let write_ellipsoid path (cx, cy, cz) (rx, ry, rz) segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      let gx = nx /. rx and gy = ny /. ry and gz = nz /. rz in
-      let gl = sqrt (gx *. gx +. gy *. gy +. gz *. gz) in
-      verts :=
-        ( (cx +. rx *. nx, cy +. ry *. ny, cz +. rz *. nz),
-          (gx /. gl, gy /. gl, gz /. gl) )
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
+let box name centre size = Hb_geometry.box_scene name centre size 0.
 
 (* Triangular prism roof: ridge along x, base centre
-   (cx,cy,cz), footprint (sx,sy), height h. Flat normals. *)
+   (cx,cy,cz), footprint (sx,sy), height h. hb_geometry
+   extrusion of the (scene y,z) triangle profile, basis-mapped
+   to bevy: local X (scene y) -> bevy -Z, local Y (scene z)
+   -> bevy +Y, local Z (depth, scene x) -> bevy +X. *)
 let write_roof path (cx, cy, cz) (sx, sy) h =
-  let hx = sx /. 2. and hy = sy /. 2. in
-  let a = (cx -. hx, cy -. hy, cz) and b = (cx +. hx, cy -. hy, cz) in
-  let c = (cx +. hx, cy +. hy, cz) and d = (cx -. hx, cy +. hy, cz) in
-  let e = (cx -. hx, cy, cz +. h) and f = (cx +. hx, cy, cz +. h) in
-  let slope = sqrt (hy *. hy +. h *. h) in
-  let n_front = (0., -.h /. slope, hy /. slope) in
-  let n_back = (0., h /. slope, hy /. slope) in
-  let verts =
-    [ (a, n_front); (b, n_front); (f, n_front); (e, n_front);
-      (c, n_back); (d, n_back); (e, n_back); (f, n_back);
-      (d, (-1., 0., 0.)); (a, (-1., 0., 0.)); (e, (-1., 0., 0.));
-      (b, (1., 0., 0.)); (c, (1., 0., 0.)); (f, (1., 0., 0.));
-      (a, (0., 0., -1.)); (d, (0., 0., -1.)); (c, (0., 0., -1.));
-      (b, (0., 0., -1.)) ]
-  in
-  let faces =
-    [ (0, 1, 2); (0, 2, 3); (4, 5, 6); (4, 6, 7); (8, 9, 10);
-      (11, 12, 13); (14, 15, 16); (14, 16, 17) ]
-  in
-  Glb.write path verts faces
+  let hy = sy /. 2. in
+  Hb_geometry.geometry "extrusion" path
+    (Some (Printf.sprintf
+             "profile=triangle2d,a=%s:0,b=%s:0,c=0:%s,half_depth=%s"
+             (Hb_geometry.num (-.hy)) (Hb_geometry.num hy)
+             (Hb_geometry.num h) (Hb_geometry.num (sx /. 2.))))
+    (cx, cz, -.cy)
+    (Hb_geometry.basis_arg
+       ((0., 0., -1.), (0., 1., 0.), (1., 0., 0.)))
 
 let house prefix x y w d wall_h roof_h =
   box (prefix ^ "_walls.glb") (x, y, wall_h /. 2.) (w, d, wall_h);
@@ -86,7 +50,7 @@ let house prefix x y w d wall_h roof_h =
 
 let tree prefix x y s =
   box (prefix ^ "_trunk.glb") (x, y, 0.3 *. s) (0.14 *. s, 0.14 *. s, 0.6 *. s);
-  write_ellipsoid (prefix ^ "_canopy.glb") (x, y, 0.95 *. s)
+  Hb_geometry.ellipsoid_scene (prefix ^ "_canopy.glb") (x, y, 0.95 *. s)
     (0.42 *. s, 0.42 *. s, 0.5 *. s) 28 20
 
 let () =
@@ -107,7 +71,7 @@ let () =
     (fun i x ->
       box (Printf.sprintf "lamp%d_post.glb" i) (x, -1.25, 0.55)
         (0.07, 0.07, 1.1);
-      write_ellipsoid (Printf.sprintf "lamp%d_globe.glb" i)
+      Hb_geometry.ellipsoid_scene (Printf.sprintf "lamp%d_globe.glb" i)
         (x, -1.25, 1.22) (0.13, 0.13, 0.13) 24 18)
     [ -1.9; 2.1 ];
   (* Robot at patrol start, facing +x: legs, torso, head,

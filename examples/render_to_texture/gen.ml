@@ -27,51 +27,26 @@
      holds that frame.
    Bevy y-up -> bob z-up: (x,y,z) -> (x,-z,y) applied to
    centres and axes below. Parts are GLB (AGENTS.md
-   default, not OBJ) via tools/glb.ml; run with cwd =
+   default, not OBJ) via tools/hb_geometry.ml (hb_geometry); run with cwd =
    this directory; generated .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 type vec = float * float * float
 
 let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
 let scale s (a, b, c) : vec = (s *. a, s *. b, s *. c)
 let neg v = scale (-1.) v
+let cross (a, b, c) (d, e, f) : vec =
+  (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
+let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
 
-(* oriented box: centre + three unit axes (scene frame) +
-   half sizes; winding fixed by signed-volume check *)
-let oriented_box name centre ax ay az (hx, hy, hz) =
-  let corner sx sy sz =
-    add centre (add (scale (sx *. hx) ax)
-                  (add (scale (sy *. hy) ay) (scale (sz *. hz) az))) in
-  let faces =
-    [ (neg az, [ corner (-1.) (-1.) (-1.); corner (-1.) 1. (-1.);
-                 corner 1. 1. (-1.); corner 1. (-1.) (-1.) ]);
-      (az, [ corner (-1.) (-1.) 1.; corner 1. (-1.) 1.;
-             corner 1. 1. 1.; corner (-1.) 1. 1. ]);
-      (neg ay, [ corner (-1.) (-1.) (-1.); corner 1. (-1.) (-1.);
-                 corner 1. (-1.) 1.; corner (-1.) (-1.) 1. ]);
-      (ay, [ corner (-1.) 1. (-1.); corner (-1.) 1. 1.;
-             corner 1. 1. 1.; corner 1. 1. (-1.) ]);
-      (neg ax, [ corner (-1.) (-1.) (-1.); corner (-1.) (-1.) 1.;
-                 corner (-1.) 1. 1.; corner (-1.) 1. (-1.) ]);
-      (ax, [ corner 1. (-1.) (-1.); corner 1. 1. (-1.);
-             corner 1. 1. 1.; corner 1. (-1.) 1. ]) ] in
-  let vertices =
-    List.concat_map (fun (n, quad) -> List.map (fun p -> (p, n)) quad)
-      faces in
-  let tris =
-    List.concat_map (fun f -> let b = 4 * f in
-      [ (b, b + 1, b + 2); (b, b + 2, b + 3) ]) [ 0; 1; 2; 3; 4; 5 ] in
-  let vs = Array.of_list (List.map fst vertices) in
-  let vol = List.fold_left (fun acc (a, b, c) ->
-    let (ax, ay, az) = vs.(a) and (bx, by, bz) = vs.(b)
-    and (cx, cy, cz) = vs.(c) in
-    acc +. (ax *. (by *. cz -. bz *. cy)
-            -. ay *. (bx *. cz -. bz *. cx)
-            +. az *. (bx *. cy -. by *. cx)) /. 6.) 0. tris in
-  let tris = if vol < 0.
-    then List.map (fun (a, b, c) -> (a, c, b)) tris else tris in
-  Glb.write (name ^ ".glb") vertices tris
+(* Oriented box via hb_geometry cuboid under --basis. A box is
+   invariant under axis sign flips, so a left-handed axis triple
+   flips its third axis to the right-handed basis hb_geometry
+   requires -- same solid, no winding fix-up needed. *)
+let oriented_box name centre ax ay az half =
+  let az = if dot (cross ax ay) az < 0. then neg az else az in
+  Hb_geometry.obox_scene (name ^ ".glb") centre (ax, ay, az) half
 
 let () =
   let pi = 4.0 *. atan 1.0 in

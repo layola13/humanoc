@@ -23,8 +23,9 @@
      colour cycle) frozen.
    - FreeCamera interaction excluded; ambient 200 ->
      weak area fill; illuminance calibrated.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
+#use "../../tools/glb.ml";; (* gyroid SDF mesh only: not a regular primitive *)
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -288,9 +289,9 @@ part=cube:cube.glb:plastic:0.2,0.4,0.9
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "ground.glb")
+  Hb_geometry.box_scene (Filename.concat dir "ground.glb")
     (0., 0., -1.51) (20., 20., 0.02) 0.;
-  Glb.write_box (Filename.concat dir "cube.glb")
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb")
     (2.2, -0.5, -0.9) (1.2, 1.2, 1.2) 0.;
   let (verts, tris, (sr, sg, sb), cnt) = polygonise () in
   Glb.write (Filename.concat dir "gyroid.glb") verts tris;

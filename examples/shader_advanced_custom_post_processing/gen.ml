@@ -20,8 +20,8 @@
      surface; t=0 pose baked, 5 s video holds it.
    - directional illuminance has no bob unit; sun power
      calibrated for this scale.
-   Parts are GLB via tools/glb.ml; cwd = this directory. *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -57,7 +57,7 @@ part=cube:cube.glb:plastic:0.8,0.7,0.6
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "cube.glb") (0., 0., 0.5)
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.5)
     (1., 1., 1.) 0.;
   let oc =
     open_out

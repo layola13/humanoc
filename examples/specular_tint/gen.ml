@@ -24,39 +24,14 @@
      excluded/blocked; static SOLID hue=0 snapshot (upstream
      hue only shifts on toggle; camera rotation 0.005 rad/
      frame is a static project, snapshot at start).
-   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   Parts are GLB (AGENTS.md default, not OBJ) via tools/hb_geometry.ml (hb_geometry);
    run with cwd = this directory:
      (cd examples/specular_tint && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = acos (-1.)
 
-(* UV sphere, scene z-up centre + radius, smooth outward
-   normals (pbr precedent); segs/rings copy upstream uv(32,18). *)
-let write_sphere path (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
+(* Spheres/boxes: hb_geometry sphere-uv/cuboid via Hb_geometry. *)
 
 let header = {|
 # Bevy examples/3d/specular_tint.rs semantic copy (MIT/Apache
@@ -98,14 +73,14 @@ part=env_strip_front:env_strip_front.glb:neon:0.95,0.95,0.95
 |}
 
 let () =
-  write_sphere "tint_sphere.glb" (0., 0., 0.) 0.5 32 18;
-  write_sphere "backdrop.glb" (0., 0., 0.) 12. 24 16;
+  Hb_geometry.sphere_scene "tint_sphere.glb" (0., 0., 0.) 0.5 32 18;
+  Hb_geometry.sphere_scene "backdrop.glb" (0., 0., 0.) 12. 24 16;
   (* Env-map bright features for the chrome to reflect; all
      outside the camera frustum centre or behind the camera. *)
-  Glb.write_box "env_strip_top.glb" (0., -0.6, 2.4) (4.5, 0.06, 0.4) 0.;
-  Glb.write_box "env_strip_left.glb" (-2.8, -0.4, 0.2) (0.06, 0.4, 3.2) 0.;
-  Glb.write_box "env_strip_right.glb" (4.5, -3.5, -0.4) (0.06, 0.4, 2.6) 0.;
-  Glb.write_box "env_strip_front.glb" (-0.4, -4.6, 1.4) (3.6, 0.06, 0.35) 0.;
+  Hb_geometry.box_scene "env_strip_top.glb" (0., -0.6, 2.4) (4.5, 0.06, 0.4) 0.;
+  Hb_geometry.box_scene "env_strip_left.glb" (-2.8, -0.4, 0.2) (0.06, 0.4, 3.2) 0.;
+  Hb_geometry.box_scene "env_strip_right.glb" (4.5, -3.5, -0.4) (0.06, 0.4, 2.6) 0.;
+  Hb_geometry.box_scene "env_strip_front.glb" (-0.4, -4.6, 1.4) (3.6, 0.06, 0.35) 0.;
   let oc = open_out "specular_tint.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
   close_out oc;
