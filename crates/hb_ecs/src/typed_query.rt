@@ -1,0 +1,356 @@
+// Typed query fetch, transcribed from bevy_ecs `query/mod.rs` +
+// `system/query.rs` (`Query<(&Transform, &mut Velocity), With<Player>>`).
+//
+// Bevy fetch tuples imply presence: querying `&T` only matches
+// entities that have `T`, and yields the value. `TypedQuery<A>` /
+// `TypedQuery2<A, B>` are that shape over this kernel: construction
+// adds the implied `With<A>` (and `With<B>`) to the caller's
+// `QuerySpec` filter chain (With/Without/Added/Changed/Removed/
+// Allow/Or groups all compose), and fetch reads the real typed
+// values out of the清单 columns — no ids spelled by the caller, no
+// downcasting anywhere.
+//
+// Presence without a column value is a desync Bevy cannot express
+// (its values live in the archetype). Here it is a loud
+// `ColumnValueMissing`, never a silently skipped entity: if World
+// presence was inserted bypassing the columns, the query says so.
+//
+// Mutable fetch marks the component changed in the World tick, like
+// Bevy `Mut<T>` deref-mut: `for_each_mut` / `single_mut` take
+// `&mut World` for exactly that, so a later `Changed<T>` query in
+// the window sees the write. Plain `get_typed_mut` on the columns
+// remains the unmarked escape hatch, documented as such.
+//
+// Iteration order is entity index order (determinism contract).
+// There is no parallel iteration (serial first version, ledger).
+
+use std::marker::PhantomData;
+
+use crate::component::Component;
+use crate::entity::Entity;
+use crate::error::{EcsError, EcsResult};
+use crate::macros::TypedComponentColumn;
+use crate::query::QuerySpec;
+use crate::tick::Tick;
+use crate::world::World;
+
+/// `Query<&A, Filters>` direction.
+#[derive(Drop)]
+pub struct TypedQuery<A> {
+    spec: QuerySpec,
+    marker: PhantomData<*mut A>,
+}
+
+impl<A: Component> TypedQuery<A> {
+    /// Wrap a filter spec; `With<A>` is implied by the fetch and
+    /// added here, so callers only write the extra filters.
+    pub fn new(spec: QuerySpec) -> TypedQuery<A> {
+        TypedQuery {
+            spec: spec.with(A::component_id()),
+            marker: PhantomData,
+        }
+    }
+
+    /// All entities in the change window, no extra filters.
+    pub fn since(world: &World, last_run: Tick) -> TypedQuery<A> {
+        TypedQuery::new(QuerySpec::since(world, last_run))
+    }
+
+    pub fn spec(&self) -> &QuerySpec {
+        &self.spec
+    }
+
+    /// Matching entities, index order. Loud `ColumnValueMissing`
+    /// if a matched entity has presence but no column value.
+    pub fn entities<C: TypedComponentColumn<A>>(
+        &self,
+        world: &World,
+        columns: &C,
+    ) -> EcsResult<Vec<Entity>> {
+        let found = self.spec.run(world)?;
+        let mut i = 0usize;
+        while i < found.len() {
+            if let Some(entity) = found.get(i) {
+                if columns.get_typed(*entity).is_none() {
+                    return Err(EcsError::ColumnValueMissing {
+                        entity_index: entity.index(),
+                        component: A::component_id(),
+                    });
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(found)
+    }
+
+    pub fn count<C: TypedComponentColumn<A>>(
+        &self,
+        world: &World,
+        columns: &C,
+    ) -> EcsResult<usize> {
+        Ok(self.entities(world, columns)?.len())
+    }
+
+    pub fn is_empty<C: TypedComponentColumn<A>>(
+        &self,
+        world: &World,
+        columns: &C,
+    ) -> EcsResult<bool> {
+        Ok(self.count(world, columns)? == 0)
+    }
+
+    /// Fetch one entity: `None` if it does not match (absent,
+    /// filtered out, or dead), the typed value if it does, loud
+    /// `ColumnValueMissing` on presence/value desync.
+    pub fn get<'a, C: TypedComponentColumn<A>>(
+        &self,
+        world: &World,
+        columns: &'a C,
+        entity: Entity,
+    ) -> EcsResult<Option<&'a A>> {
+        if !self.spec.matches(world, entity)? {
+            return Ok(None);
+        }
+        match columns.get_typed(entity) {
+            Some(value) => Ok(Some(value)),
+            None => Err(EcsError::ColumnValueMissing {
+                entity_index: entity.index(),
+                component: A::component_id(),
+            }),
+        }
+    }
+
+    /// Exactly one match with its value (Bevy `Query::single`).
+    pub fn single<'a, C: TypedComponentColumn<A>>(
+        &self,
+        world: &World,
+        columns: &'a C,
+    ) -> EcsResult<(Entity, &'a A)> {
+        let found = self.entities(world, columns)?;
+        if found.len() != 1 {
+            return Err(EcsError::QueryNotSingle { found: found.len() });
+        }
+        match found.get(0) {
+            Some(entity) => match columns.get_typed(*entity) {
+                Some(value) => Ok((*entity, value)),
+                None => Err(EcsError::ColumnValueMissing {
+                    entity_index: entity.index(),
+                    component: A::component_id(),
+                }),
+            },
+            None => Err(EcsError::QueryNotSingle { found: 0 }),
+        }
+    }
+
+    /// Exactly one match, mutably, marking it changed (Bevy
+    /// `single_mut` + `Mut` change marking).
+    pub fn single_mut<'a, C: TypedComponentColumn<A>>(
+        &self,
+        world: &mut World,
+        columns: &'a mut C,
+    ) -> EcsResult<(Entity, &'a mut A)> {
+        let entity = {
+            let found = self.entities(world, columns)?;
+            if found.len() != 1 {
+                return Err(EcsError::QueryNotSingle { found: found.len() });
+            }
+            match found.get(0) {
+                Some(entity) => *entity,
+                None => return Err(EcsError::QueryNotSingle { found: 0 }),
+            }
+        };
+        world.mark_component_changed(entity, A::component_id())?;
+        match columns.get_typed_mut(entity) {
+            Some(value) => Ok((entity, value)),
+            None => Err(EcsError::ColumnValueMissing {
+                entity_index: entity.index(),
+                component: A::component_id(),
+            }),
+        }
+    }
+
+    /// Visit every match with its value, index order. The visitor
+    /// is a plain fn pointer (no captured state — collect into the
+    /// caller's own structures via `entities` + `get` when state is
+    /// needed; fn-pointer systems are this kernel's serial shape).
+    pub fn for_each<C: TypedComponentColumn<A>>(
+        &self,
+        world: &World,
+        columns: &C,
+        visit: fn(Entity, &A),
+    ) -> EcsResult<usize> {
+        let found = self.entities(world, columns)?;
+        let mut visited = 0usize;
+        let mut i = 0usize;
+        while i < found.len() {
+            if let Some(entity) = found.get(i) {
+                if let Some(value) = columns.get_typed(*entity) {
+                    visit(*entity, value);
+                    visited = visited.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(visited)
+    }
+
+    /// Visit every match mutably, marking each changed in the
+    /// World tick before the visit (Bevy `Mut` semantics), so a
+    /// `Changed<A>` query over the window observes the writes.
+    pub fn for_each_mut<C: TypedComponentColumn<A>>(
+        &self,
+        world: &mut World,
+        columns: &mut C,
+        visit: fn(Entity, &mut A),
+    ) -> EcsResult<usize> {
+        let found = self.entities(world, columns)?;
+        let mut visited = 0usize;
+        let mut i = 0usize;
+        while i < found.len() {
+            if let Some(entity) = found.get(i) {
+                world.mark_component_changed(*entity, A::component_id())?;
+                if let Some(value) = columns.get_typed_mut(*entity) {
+                    visit(*entity, value);
+                    visited = visited.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(visited)
+    }
+}
+
+/// `Query<(&A, &B), Filters>` direction: both presences implied.
+#[derive(Drop)]
+pub struct TypedQuery2<A, B> {
+    spec: QuerySpec,
+    marker_a: PhantomData<*mut A>,
+    marker_b: PhantomData<*mut B>,
+}
+
+impl<A: Component, B: Component> TypedQuery2<A, B> {
+    pub fn new(spec: QuerySpec) -> TypedQuery2<A, B> {
+        TypedQuery2 {
+            spec: spec.with(A::component_id()).with(B::component_id()),
+            marker_a: PhantomData,
+            marker_b: PhantomData,
+        }
+    }
+
+    pub fn since(world: &World, last_run: Tick) -> TypedQuery2<A, B> {
+        TypedQuery2::new(QuerySpec::since(world, last_run))
+    }
+
+    pub fn spec(&self) -> &QuerySpec {
+        &self.spec
+    }
+
+    pub fn entities<C: TypedComponentColumn<A> + TypedComponentColumn<B>>(
+        &self,
+        world: &World,
+        columns: &C,
+    ) -> EcsResult<Vec<Entity>> {
+        let found = self.spec.run(world)?;
+        let mut i = 0usize;
+        while i < found.len() {
+            if let Some(entity) = found.get(i) {
+                let a: Option<&A> = columns.get_typed(*entity);
+                if a.is_none() {
+                    return Err(EcsError::ColumnValueMissing {
+                        entity_index: entity.index(),
+                        component: A::component_id(),
+                    });
+                }
+                let b: Option<&B> = columns.get_typed(*entity);
+                if b.is_none() {
+                    return Err(EcsError::ColumnValueMissing {
+                        entity_index: entity.index(),
+                        component: B::component_id(),
+                    });
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(found)
+    }
+
+    pub fn count<C: TypedComponentColumn<A> + TypedComponentColumn<B>>(
+        &self,
+        world: &World,
+        columns: &C,
+    ) -> EcsResult<usize> {
+        Ok(self.entities(world, columns)?.len())
+    }
+
+    pub fn get<'a, C: TypedComponentColumn<A> + TypedComponentColumn<B>>(
+        &self,
+        world: &World,
+        columns: &'a C,
+        entity: Entity,
+    ) -> EcsResult<Option<(&'a A, &'a B)>> {
+        if !self.spec.matches(world, entity)? {
+            return Ok(None);
+        }
+        let a: Option<&A> = columns.get_typed(entity);
+        let b: Option<&B> = columns.get_typed(entity);
+        match (a, b) {
+            (Some(a), Some(b)) => Ok(Some((a, b))),
+            (None, _) => Err(EcsError::ColumnValueMissing {
+                entity_index: entity.index(),
+                component: A::component_id(),
+            }),
+            (_, None) => Err(EcsError::ColumnValueMissing {
+                entity_index: entity.index(),
+                component: B::component_id(),
+            }),
+        }
+    }
+
+    pub fn single<'a, C: TypedComponentColumn<A> + TypedComponentColumn<B>>(
+        &self,
+        world: &World,
+        columns: &'a C,
+    ) -> EcsResult<(Entity, &'a A, &'a B)> {
+        let found = self.entities(world, columns)?;
+        if found.len() != 1 {
+            return Err(EcsError::QueryNotSingle { found: found.len() });
+        }
+        match found.get(0) {
+            Some(entity) => {
+                let a: Option<&A> = columns.get_typed(*entity);
+                let b: Option<&B> = columns.get_typed(*entity);
+                match (a, b) {
+                    (Some(a), Some(b)) => Ok((*entity, a, b)),
+                    _ => Err(EcsError::ColumnValueMissing {
+                        entity_index: entity.index(),
+                        component: A::component_id(),
+                    }),
+                }
+            }
+            None => Err(EcsError::QueryNotSingle { found: 0 }),
+        }
+    }
+
+    pub fn for_each<C: TypedComponentColumn<A> + TypedComponentColumn<B>>(
+        &self,
+        world: &World,
+        columns: &C,
+        visit: fn(Entity, &A, &B),
+    ) -> EcsResult<usize> {
+        let found = self.entities(world, columns)?;
+        let mut visited = 0usize;
+        let mut i = 0usize;
+        while i < found.len() {
+            if let Some(entity) = found.get(i) {
+                let a: Option<&A> = columns.get_typed(*entity);
+                let b: Option<&B> = columns.get_typed(*entity);
+                if let (Some(a), Some(b)) = (a, b) {
+                    visit(*entity, a, b);
+                    visited = visited.saturating_add(1);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(visited)
+    }
+}

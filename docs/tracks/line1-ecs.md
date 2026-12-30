@@ -369,3 +369,90 @@ stringify! / $crate / #[macro_use] / #[test] / 泛型 struct /
 不变；本节新写法均沿用既有先例（`while let` + `Vec::pop`、
 数组字面量、`.get()` 检查式索引、saturating 计数、`u64::MAX`
 同 `u32::MAX` 先例），未引入新语法形态。
+
+## 10. 类型化 Query/Bundle P0（2026-12-30，直接写编测）
+
+用户优先 Bevy+Bob 真联动旅程：App/ECS 真驱动 bob
+mesh/material/light/camera。本节把 ECS 半边补齐到能支撑该旅程
+（spawn 场景 Entity、Query 类型化取出），bob 驱动本身归
+app/render 线，不在本线冒充。
+
+新增/改动（只 `crates/hb_ecs/` + 本台账）：
+
+1. **Query 组合过滤补全**（`query.rt` 230→411 行）：`Filter::Allow`
+   （Bevy Allow 语义；本内核暂无默认禁用过滤，故恒匹配但 id 仍
+   校验、未知大声失败）；`QuerySpec::any_of/or2` = Bevy `Or<(...)>`
+   组（组内析取、组间与普通过滤合取，空组恒不匹配不静默丢弃）；
+   类型化 builder `with_typed/without_typed/added_typed/
+   changed_typed/removed_typed/allow_typed::<T>()` 与类型化标记
+   `With<T>/Without<T>/Added<T>/Changed<T>/Removed<T>/Allow<T>`
+   （`::filter()` 降为 plain-data Filter，供 Or 组类型化书写）。
+   With/Without/Added/Changed 原有 id 形保留，全部入口仍先
+   validate。台账 #29 Or/Allow 后置→已转写。
+2. **类型化 fetch**（新 `typed_query.rt` 356 行）：`TypedQuery<A>` /
+   `TypedQuery2<A,B>`，构造即隐含 `With<A>`（+`With<B>`，Bevy
+   fetch 元组语义），与任意 QuerySpec 过滤组合；`entities/count/
+   is_empty/get/single/for_each` 取真类型值，`single_mut/
+   for_each_mut` 可变访问并标 World changed tick（Bevy Mut 语义，
+   后续 `Changed<T>` 窗口可见）。presence 有而列值无（绕列直插
+   presence 的 desync）大声 `ColumnValueMissing`，不静默跳过。
+   台账 #30 后置→已转写；#34 Ref/Mut 包装类型仍后置（变更标记
+   语义已落地：另有列层 `get_mut_changed`，`get_typed_mut` 明示为
+   未标记逃生口）。
+3. **Bundle**（新 `bundle.rt` 523 行）：`Bundle<V>`（V 为清单闭合
+   `ComponentValue`，经新 trait `BundleValue`/`ComponentStore`，
+   清单宏生成 impl）`spawn/insert_into/remove_from/extend`
+   （嵌套 bundle 展平）+ `spawn_batch`。整包预检后才动 World：
+   重复组件（Bevy panic → 大声 `DuplicateComponentInBundle`）、
+   未知/保留 id、死目标一律零插入失败；batch 任一包坏则整批
+   零 spawn；spawn 中途失败回滚 despawn 不留半成品。空 bundle =
+   Bevy `()`。台账 #24/#50 后置→已转写。
+4. **Commands 延迟类型化应用**（同 `bundle.rt`）：`TypedCommands<V>`
+   自持 raw `Commands` + 类型化 staging，`spawn_bundle/
+   insert_bundle/insert_value/remove_typed/despawn(_recursive)/
+   set_parent/mark_dirty/clear`；enqueue 时整包校验 fail-fast；
+   `apply(world, columns)` 在 sync 点按序应用并自同步列（Insert
+   移 staged 值入列、Remove/Despawn/Recursive 清列），调用方不再
+   手解 ApplyReport 同步（原 payload-slot seam 的 desync 面）。
+   失败语义沿 raw Commands：已应用前缀同步、失败尾部+staging
+   保留（slot 索引不变）；raw `commands_mut` 塞入的 bogus slot
+   在 apply 前预检大声失败、零应用。台账 #38 后置→已转写。
+   Resource/Message 类型化 staging 仍走 raw payload slot（残余，
+   见下）。
+5. **类型化存储列补面**（`macros.rt`）：`ComponentColumns::
+   entities_with(world, component)` 活值实体 index 序（stale
+   generation/绕过 presence 的残值不出现）；`BundleValue`/
+   `ComponentStore` 生成 impl；`get_mut_changed` 生成 impl。
+6. **场景旅程 fixture**（`fixture.rt`）：新增 MeshRef(104)/
+   MaterialRef(105)/LightRef(106)/CameraRef(107)（asset handle id /
+   intensity / fov），自测含完整旅程数据：TypedCommands 延迟
+   spawn renderable(Mesh+Material+Label)/light/camera → apply 前
+   不活 → apply 后 TypedQuery2/TypedQuery 类型化取出
+   mesh_id/material_id/intensity/fov 逐值断言。真 bob 渲染验收
+   归 app/render 线，本线只证 ECS 数据半边，不冒充已驱动 bob。
+
+计数（本线独立）：分母 56 不变；已转写 33→**38**（#24/#29/#30/
+#38/#50）、后置 17→**12**、舍 5、blocked 1（#46 observer 回调）。
+产出 18 文件 / 6,646 行，单文件最大 world.rt 999 行（≤1000 ✓，
+本节未动 world.rt）。自测 138→**191**（+53，`selftest_bundle.rt`
+505 行：场景旅程 9 / bundle 增删替 9 / 负向重复·死目标·batch
+原子 6 / Or·Allow·Added·Changed 8 / typed get·single·desync·
+mut 标记 7 / typed commands 同步·clear·失败尾·bogus slot 12 /
+recursive 清列 2）。
+
+测试证据（真跑）：基线全量 `ocaml tools/build.ml build/hb_cli`
++ `hb_cli selftest` 全绿（hb_ecs 138）。改后全量 build 被并发线
+在途文件挡住（hb_render `extract_world.rt` 未接 build.ml、后
+hb_asset `selftest_glb.rt` 缺失，均非本线路径，未碰）；改用
+/tmp 隔离入口只编 hb_ecs（同 build.ml 的 rattle `--unproved`
+参数与 stdlib crate 规格）真跑：`selftest hb_ecs: 191` exit 0。
+协调者合并后须复跑全量 hb_cli selftest 确认无跨线回归。
+
+残余 blocked/后置（明示不假装）：#46 observer 回调 blocked 不变；
+Resource/Message 无类型化 staging（raw slot）；TypedQuery 只到
+2 元 fetch（3+ 元组未做）、for_each 为 fn 指针无捕获状态（需状态
+走 entities+get）；Allow 无默认禁用过滤可绕（entity disabling
+#49 后置，Allow 现为校验过的恒匹配）；archetype 物理布局 #15、
+required components #11、泛型 relationship #51 等后置不变；
+§5 语法不确定中泛型 struct/关联类型/泛型方法/turbofish 本节已
+真编通过（bundle/typed_query 全用），其余条目不变。

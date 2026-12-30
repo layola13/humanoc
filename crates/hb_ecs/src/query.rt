@@ -23,6 +23,7 @@
 // silent empty `With` or — worse — an all-matching `Without`
 // (direct-write section, ledger §7 candidate 3).
 
+use crate::component::Component;
 use crate::entity::Entity;
 use crate::error::{EcsError, EcsResult};
 use crate::tick::Tick;
@@ -37,11 +38,20 @@ pub enum Filter {
     Removed(u32),
     /// Entity was spawned inside the window (Bevy `Spawned`).
     Spawned,
+    /// Bevy `Allow<T>`: bypasses default query filters for T. This
+    /// kernel has no default (entity-disabling) filter yet, so Allow
+    /// matches everything — but the id is still validated, so a typo
+    /// fails loudly instead of silently allowing nothing.
+    Allow(u32),
 }
 
 #[derive(Drop)]
 pub struct QuerySpec {
     filters: Vec<Filter>,
+    /// Bevy `Or<(...)>` groups: an entity must match at least one
+    /// filter in each group, in addition to every plain filter
+    /// (conjunction of disjunctions, as in Bevy filter composition).
+    any_of_groups: Vec<Vec<Filter>>,
     last_run: Tick,
     this_run: Tick,
 }
@@ -52,6 +62,7 @@ impl QuerySpec {
     pub fn new(last_run: Tick, this_run: Tick) -> QuerySpec {
         QuerySpec {
             filters: Vec::new(),
+            any_of_groups: Vec::new(),
             last_run,
             this_run,
         }
@@ -92,8 +103,70 @@ impl QuerySpec {
         self
     }
 
+    pub fn allow(mut self, component: u32) -> QuerySpec {
+        self.filters.push(Filter::Allow(component));
+        self
+    }
+
+    /// Append one already-built filter (typed markers below build
+    /// these without the caller spelling component ids).
+    pub fn filter(mut self, filter: Filter) -> QuerySpec {
+        self.filters.push(filter);
+        self
+    }
+
+    /// Bevy `Or<(A, B, ...)>`: match at least one of `filters`.
+    /// An empty group matches nothing (Bevy `Or<()>` likewise never
+    /// matches); it is not silently dropped. Groups compose by
+    /// conjunction with each other and with the plain filters.
+    pub fn any_of(mut self, filters: Vec<Filter>) -> QuerySpec {
+        self.any_of_groups.push(filters);
+        self
+    }
+
+    /// Two-filter `Or` shorthand, the common Bevy shape
+    /// `Or<(Changed<A>, Changed<B>)>`.
+    pub fn or2(mut self, first: Filter, second: Filter) -> QuerySpec {
+        let mut group = Vec::new();
+        group.push(first);
+        group.push(second);
+        self.any_of_groups.push(group);
+        self
+    }
+
+    // Typed builders: the component type names the id, so callers
+    // never spell registry ids (Bevy `With<T>` direction). The id is
+    // still validated against the World registry on every run.
+    pub fn with_typed<T: Component>(self) -> QuerySpec {
+        self.with(T::component_id())
+    }
+
+    pub fn without_typed<T: Component>(self) -> QuerySpec {
+        self.without(T::component_id())
+    }
+
+    pub fn added_typed<T: Component>(self) -> QuerySpec {
+        self.added(T::component_id())
+    }
+
+    pub fn changed_typed<T: Component>(self) -> QuerySpec {
+        self.changed(T::component_id())
+    }
+
+    pub fn removed_typed<T: Component>(self) -> QuerySpec {
+        self.removed(T::component_id())
+    }
+
+    pub fn allow_typed<T: Component>(self) -> QuerySpec {
+        self.allow(T::component_id())
+    }
+
     pub fn filters(&self) -> &Vec<Filter> {
         &self.filters
+    }
+
+    pub fn any_of_groups(&self) -> &Vec<Vec<Filter>> {
+        &self.any_of_groups
     }
 
     /// Fail loudly if any filter names a component id the World does
@@ -102,24 +175,13 @@ impl QuerySpec {
     /// no id. Every query entry point runs this first; call it
     /// directly to fail fast when a system is registered.
     pub fn validate(&self, world: &World) -> EcsResult<()> {
-        let mut i = 0usize;
-        while i < self.filters.len() {
-            if let Some(filter) = self.filters.get(i) {
-                let component = match *filter {
-                    Filter::With(component) => Some(component),
-                    Filter::Without(component) => Some(component),
-                    Filter::Added(component) => Some(component),
-                    Filter::Changed(component) => Some(component),
-                    Filter::Removed(component) => Some(component),
-                    Filter::Spawned => None,
-                };
-                if let Some(component) = component {
-                    if !world.registry().has_component(component) {
-                        return Err(EcsError::UnknownComponentId(component));
-                    }
-                }
+        validate_filters(world, &self.filters)?;
+        let mut g = 0usize;
+        while g < self.any_of_groups.len() {
+            if let Some(group) = self.any_of_groups.get(g) {
+                validate_filters(world, group)?;
             }
-            i = i.saturating_add(1);
+            g = g.saturating_add(1);
         }
         Ok(())
     }
@@ -141,6 +203,26 @@ impl QuerySpec {
                 }
             }
             i = i.saturating_add(1);
+        }
+        let mut g = 0usize;
+        while g < self.any_of_groups.len() {
+            if let Some(group) = self.any_of_groups.get(g) {
+                let mut any = false;
+                let mut j = 0usize;
+                while j < group.len() {
+                    if let Some(filter) = group.get(j) {
+                        if self.matches_one(world, entity, *filter) {
+                            any = true;
+                            break;
+                        }
+                    }
+                    j = j.saturating_add(1);
+                }
+                if !any {
+                    return false;
+                }
+            }
+            g = g.saturating_add(1);
         }
         true
     }
@@ -170,6 +252,7 @@ impl QuerySpec {
                 }
                 false
             }
+            Filter::Allow(_) => true,
             Filter::Spawned => match world.spawn_tick(entity) {
                 Some(tick) => tick.is_newer_than(self.last_run, self.this_run),
                 None => false,
@@ -226,5 +309,103 @@ impl QuerySpec {
             Some(entity) => Ok(Some(*entity)),
             None => Ok(None),
         }
+    }
+}
+
+fn validate_filters(world: &World, filters: &Vec<Filter>) -> EcsResult<()> {
+    let mut i = 0usize;
+    while i < filters.len() {
+        if let Some(filter) = filters.get(i) {
+            let component = match *filter {
+                Filter::With(component) => Some(component),
+                Filter::Without(component) => Some(component),
+                Filter::Added(component) => Some(component),
+                Filter::Changed(component) => Some(component),
+                Filter::Removed(component) => Some(component),
+                Filter::Allow(component) => Some(component),
+                Filter::Spawned => None,
+            };
+            if let Some(component) = component {
+                if !world.registry().has_component(component) {
+                    return Err(EcsError::UnknownComponentId(component));
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Typed filter markers (Bevy `With<T>` / `Without<T>` / `Added<T>` /
+/// `Changed<T>` / `Removed<T>` / `Allow<T>`): zero-size types whose
+/// only job is naming the component at compile time. `filter()`
+/// lowers a marker to the plain-data `Filter` the kernel runs, so
+/// `QuerySpec::any_of` / `or2` groups can be written typed:
+/// `spec.or2(Changed::<Label>::filter(), Changed::<Weight>::filter())`.
+/// No reflection: the id comes from the清单-generated `Component`
+/// impl, exactly like the typed builders above.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct With<T> {
+    marker: std::marker::PhantomData<*mut T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Without<T> {
+    marker: std::marker::PhantomData<*mut T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Added<T> {
+    marker: std::marker::PhantomData<*mut T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Changed<T> {
+    marker: std::marker::PhantomData<*mut T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Removed<T> {
+    marker: std::marker::PhantomData<*mut T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Allow<T> {
+    marker: std::marker::PhantomData<*mut T>,
+}
+
+impl<T: Component> With<T> {
+    pub fn filter() -> Filter {
+        Filter::With(T::component_id())
+    }
+}
+
+impl<T: Component> Without<T> {
+    pub fn filter() -> Filter {
+        Filter::Without(T::component_id())
+    }
+}
+
+impl<T: Component> Added<T> {
+    pub fn filter() -> Filter {
+        Filter::Added(T::component_id())
+    }
+}
+
+impl<T: Component> Changed<T> {
+    pub fn filter() -> Filter {
+        Filter::Changed(T::component_id())
+    }
+}
+
+impl<T: Component> Removed<T> {
+    pub fn filter() -> Filter {
+        Filter::Removed(T::component_id())
+    }
+}
+
+impl<T: Component> Allow<T> {
+    pub fn filter() -> Filter {
+        Filter::Allow(T::component_id())
     }
 }
