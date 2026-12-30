@@ -29,89 +29,35 @@
    - on(PointerPress) observers / printing: no input surface;
      press shown as alternating bone swing only.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir:
+   tools/hb_geometry.ml (hb_geometry); run cwd=this dir:
    (cd examples/scene_bsn && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = 4.0 *. atan 1.0
-
+(* Geometry via hb_geometry (hb_cli geometry): box_part =
+   cuboid, tube = tube-round (round section, per-point
+   radius, capped), sphere = sphere-uv. Specs are in scene
+   Z-up coords; no mesh data is generated in OCaml. *)
 type v3 = float * float * float
+type mesh =
+  | Tube of v3 list * float list * int
+  | Sphere of v3 * float
 
-let add (a, b, c) (d, e, f) : v3 = (a +. d, b +. e, c +. f)
-let sub (a, b, c) (d, e, f) : v3 = (a -. d, b -. e, c -. f)
-let scale s (a, b, c) : v3 = (s *. a, s *. b, s *. c)
-let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
-let cross (a, b, c) (d, e, f) : v3 =
-  (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
-let norm v =
-  let l = sqrt (dot v v) in
-  if l < 1e-12 then failwith "degenerate vector" else scale (1. /. l) v
+let tube pts radii segs = Tube (pts, radii, segs)
+let sphere centre r = Sphere (centre, r)
 
-type mesh = { mutable verts : (v3 * v3) list;
-              mutable tris : (int * int * int) list; mutable n : int }
-
-let new_mesh () = { verts = []; tris = []; n = 0 }
-let vert m p n =
-  m.verts <- (p, n) :: m.verts; m.n <- m.n + 1; m.n - 1
-let tri m a b c = m.tris <- (a, b, c) :: m.tris
-let quad m a b c d = tri m a b c; tri m a c d
-
-let write_mesh name m =
-  let vs = Array.of_list (List.rev m.verts) in
-  let vol = List.fold_left (fun acc (a, b, c) ->
-    let (ax, ay, az) = fst vs.(a) and (bx, by, bz) = fst vs.(b)
-    and (cx, cy, cz) = fst vs.(c) in
-    acc +. (ax *. (by *. cz -. bz *. cy)
-            -. ay *. (bx *. cz -. bz *. cx)
-            +. az *. (bx *. cy -. by *. cx)) /. 6.) 0. m.tris in
-  let tris = if vol < 0. then List.map (fun (a, b, c) -> (a, c, b)) m.tris
-             else m.tris in
-  Glb.write (name ^ ".glb") (Array.to_list vs) tris
-
-(* tube along a polyline, per-point radius, capped ends *)
-let tube pts radii segs =
-  let m = new_mesh () in
-  let pts = Array.of_list pts and radii = Array.of_list radii in
-  let np = Array.length pts in
-  let tangent i =
-    let a = pts.(max 0 (i - 1)) and b = pts.(min (np - 1) (i + 1)) in
-    norm (sub b a) in
-  let t0 = tangent 0 in
-  let seed = if abs_float (dot t0 (0., 0., 1.)) > 0.9
-             then (1., 0., 0.) else (0., 0., 1.) in
-  let normal = ref (norm (sub seed (scale (dot seed t0) t0))) in
-  let rings = Array.init np (fun i ->
-    let t = tangent i in
-    normal := norm (sub !normal (scale (dot !normal t) t));
-    let b = cross t !normal in
-    Array.init segs (fun j ->
-      let a = 2. *. pi *. float j /. float segs in
-      let dir = add (scale (cos a) !normal) (scale (sin a) b) in
-      vert m (add pts.(i) (scale radii.(i) dir)) dir)) in
-  for i = 0 to np - 2 do
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      quad m rings.(i).(j) rings.(i).(j1) rings.(i + 1).(j1) rings.(i + 1).(j)
-    done
-  done;
-  let cap i flip =
-    let t = tangent i in
-    let c = vert m pts.(i) (scale flip t) in
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      if flip < 0. then tri m c rings.(i).(j1) rings.(i).(j)
-      else tri m c rings.(i).(j) rings.(i).(j1)
-    done in
-  cap 0 (-1.); cap (np - 1) 1.;
-  m
+let write_mesh name = function
+  | Tube (pts, radii, segs) ->
+      Hb_geometry.tube_round_scene (name ^ ".glb") pts radii segs
+  | Sphere (centre, r) ->
+      Hb_geometry.sphere_scene (name ^ ".glb") centre r 20 14
 
 let parts : string list ref = ref []
 let part name mat colour bone =
   parts := Printf.sprintf "part=%s:%s.glb:%s:%s%s" name name mat colour
              (match bone with None -> "" | Some b -> ":" ^ b) :: !parts
 let box_part name centre size mat colour bone =
-  Glb.write_box (name ^ ".glb") centre size 0.0; part name mat colour bone
+  Hb_geometry.box_scene (name ^ ".glb") centre size 0.0; part name mat colour bone
 let mesh_part name m mat colour bone =
   write_mesh name m; part name mat colour bone
 

@@ -14,123 +14,62 @@
    (track + fill), fox tail bone wagging, helmet bone slowly
    yaw-swinging; camera follows level-1 direction scaled.
    Upstream glTF models are not vendored. Parts are GLB via
-   tools/glb.ml, gitignored.
+   tools/hb_geometry.ml (hb_geometry), gitignored.
    EXCLUDED (registered): loading-screen UI node/text, prompt
    text, Camera2d overlay.
    BLOCKED: asset loading/pipeline-ready tracking, level
    selection keys, one-level-at-a-time switching (both shown
    for acceptance), fox skeletal animation. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
-let pi = 4.0 *. atan 1.0
 
+(* Geometry via hb_geometry (hb_cli geometry): each primitive
+   added to a mesh is recorded as a piece spec (centre/size in
+   scene Z-up coords) and write_mesh generates it with the
+   matching hb_geometry builder -- cuboid / ellipsoid
+   (sphere-uv under scale) / cylinder / polygon prism
+   (extrusion profile=polygon). bob verify requires pieces = 1
+   per part, so multi-piece meshes split into <prefix>_NNN.glb
+   parts; part() below expands the registration to match
+   (split_registry). No mesh data is generated in OCaml. *)
 type vec = float * float * float
-type mesh = { mutable verts : (vec * vec) list;
-              mutable tris : (int * int * int) list;
-              mutable n : int; mutable tn : int;
-              mutable pieces : (int * int * int * int) list }
+type piece =
+  | Box of vec * vec
+  | Ellipsoid of vec * vec
+  | Cylinder of vec * float * float
+  | Prism of (float * float) list * float * float
+type mesh = { mutable pieces : piece list }
 
-let new_mesh () = { verts = []; tris = []; n = 0; tn = 0; pieces = [] }
-let vert m p nrm =
-  let i = m.n in m.n <- i + 1; m.verts <- (p, nrm) :: m.verts; i
-let tri m a b c =
-  m.tn <- m.tn + 1; m.tris <- (a, b, c) :: m.tris
-let quad m a b c d = tri m a b c; tri m a c d
+let new_mesh () = { pieces = [] }
+let add_piece m p = m.pieces <- p :: m.pieces
+let add_box m centre size = add_piece m (Box (centre, size))
+let add_ellipsoid m centre radii =
+  add_piece m (Ellipsoid (centre, radii))
+let add_cylinder m centre r h = add_piece m (Cylinder (centre, r, h))
+let add_prism m pts y0 y1 = add_piece m (Prism (pts, y0, y1))
 
-(* bob verify requires pieces = 1 per part, so every primitive
-   added to a mesh is recorded as a piece and write_mesh splits
-   multi-piece meshes into <prefix>_NNN.glb parts; part() below
-   expands the registration to match (split_registry). *)
-let piece_begin m = (m.n, m.tn)
-let piece_end m (vs, ts) =
-  m.pieces <- (vs, m.n - vs, ts, m.tn - ts) :: m.pieces
 let split_registry : (string * int) list ref = ref []
+
+let write_piece path = function
+  | Box (centre, size) -> Hb_geometry.box_scene path centre size 0.
+  | Ellipsoid (centre, radii) ->
+      Hb_geometry.ellipsoid_scene path centre radii 20 14
+  | Cylinder (centre, r, h) ->
+      Hb_geometry.cylinder_scene path centre r h 24
+  | Prism (pts, y0, y1) -> Hb_geometry.prism_scene path pts y0 y1
 
 let write_mesh file m =
   let prefix =
     if Filename.check_suffix file ".glb"
     then Filename.chop_suffix file ".glb" else file in
-  let verts = Array.of_list (List.rev m.verts) in
-  let tris = Array.of_list (List.rev m.tris) in
   let pieces = List.rev m.pieces in
   split_registry := (prefix, List.length pieces) :: !split_registry;
-  List.iteri (fun i (vs, vc, ts, tc) ->
+  List.iteri (fun i piece ->
     let name =
       if List.length pieces = 1 then file
       else Printf.sprintf "%s_%03d.glb" prefix i in
-    let sub_verts =
-      Array.to_list (Array.sub verts vs vc) in
-    let sub_tris =
-      List.map (fun (a, b, c) -> (a - vs, b - vs, c - vs))
-        (Array.to_list (Array.sub tris ts tc)) in
-    Glb.write (Filename.concat dir name) sub_verts sub_tris) pieces
-
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
-let scale s (a, b, c) : vec = (s *. a, s *. b, s *. c)
-let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
-let cross (a, b, c) (d, e, f) : vec =
-  (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
-let norm v =
-  let l = sqrt (dot v v) in
-  if l < 1e-12 then (0., 0., 1.) else scale (1. /. l) v
-
-let add_box m (cx, cy, cz) (sx, sy, sz) =
-  let mark = piece_begin m in
-  let faces =
-    [ ((0., 0., -1.), [ (-0.5,-0.5,-0.5); (-0.5,0.5,-0.5); (0.5,0.5,-0.5); (0.5,-0.5,-0.5) ]);
-      ((0., 0., 1.),  [ (-0.5,-0.5,0.5); (0.5,-0.5,0.5); (0.5,0.5,0.5); (-0.5,0.5,0.5) ]);
-      ((0., -1., 0.), [ (-0.5,-0.5,-0.5); (0.5,-0.5,-0.5); (0.5,-0.5,0.5); (-0.5,-0.5,0.5) ]);
-      ((0., 1., 0.),  [ (-0.5,0.5,-0.5); (-0.5,0.5,0.5); (0.5,0.5,0.5); (0.5,0.5,-0.5) ]);
-      ((-1., 0., 0.), [ (-0.5,-0.5,-0.5); (-0.5,-0.5,0.5); (-0.5,0.5,0.5); (-0.5,0.5,-0.5) ]);
-      ((1., 0., 0.),  [ (0.5,-0.5,-0.5); (0.5,0.5,-0.5); (0.5,0.5,0.5); (0.5,-0.5,0.5) ]) ]
-  in
-  List.iter (fun (nrm, corners) ->
-    let ids = List.map (fun (x, y, z) ->
-      vert m (cx +. x *. sx, cy +. y *. sy, cz +. z *. sz) nrm) corners in
-    match ids with [ a; b; c; d ] -> quad m a b c d | _ -> ()) faces;
-  piece_end m mark
-
-let add_ellipsoid m (cx, cy, cz) (rx, ry, rz) =
-  let mark = piece_begin m in
-  let rings = 14 and segs = 20 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let dx = sin t *. cos s and dy = sin t *. sin s and dz = cos t in
-    vert m (cx +. rx *. dx, cy +. ry *. dy, cz +. rz *. dz)
-      (norm (dx /. rx, dy /. ry, dz /. rz)) in
-  let grid = Array.init (rings + 1) (fun i ->
-    Array.init segs (fun j -> vertex i j)) in
-  for i = 0 to rings - 1 do
-    for j = 0 to segs - 1 do
-      let j1 = (j + 1) mod segs in
-      quad m grid.(i).(j) grid.(i + 1).(j) grid.(i + 1).(j1) grid.(i).(j1)
-    done
-  done;
-  piece_end m mark
-
-let add_cylinder m (cx, cy, cz) r h =
-  let mark = piece_begin m in
-  let segs = 24 in
-  let ring z nz =
-    Array.init segs (fun j ->
-      let s = 2. *. pi *. float j /. float segs in
-      vert m (cx +. r *. cos s, cy +. r *. sin s, z)
-        (if nz = 0. then (cos s, sin s, 0.) else (0., 0., nz))) in
-  let side_b = ring (cz -. h /. 2.) 0. and side_t = ring (cz +. h /. 2.) 0. in
-  let cap_b = ring (cz -. h /. 2.) (-1.) and cap_t = ring (cz +. h /. 2.) 1. in
-  let cb = vert m (cx, cy, cz -. h /. 2.) (0., 0., -1.) in
-  let ct = vert m (cx, cy, cz +. h /. 2.) (0., 0., 1.) in
-  for j = 0 to segs - 1 do
-    let j1 = (j + 1) mod segs in
-    quad m side_b.(j) side_b.(j1) side_t.(j1) side_t.(j);
-    tri m cb cap_b.(j1) cap_b.(j);
-    tri m ct cap_t.(j) cap_t.(j1)
-  done;
-  piece_end m mark
-
+    write_piece (Filename.concat dir name) piece) pieces
 
 (* ---- project assembly ---- *)
 let parts = ref []

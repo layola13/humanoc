@@ -348,4 +348,23 @@ module Hb_geometry = struct
       (Some (Printf.sprintf "profile=polygon,points=%s,half_depth=%s"
                points (num ((y1 -. y0) /. 2.))))
       (0., 0., -.((y0 +. y1) /. 2.)) []
+
+  (* Round-section tube along a scene polyline with per-point
+     radii (arrow shaft+head, tapered lens): hb_geometry
+     tube-round, points converted to bevy frame. Duplicate
+     consecutive points are allowed for a radius jump. *)
+  let tube_round_scene out pts radii resolution =
+    let points =
+      String.concat "|"
+        (List.map
+           (fun p ->
+              let (x, y, z) = to_bevy p in
+              Printf.sprintf "%s:%s:%s" (num x) (num y) (num z))
+           pts) in
+    let radii =
+      String.concat "|" (List.map num radii) in
+    geometry "tube-round" out
+      (Some (Printf.sprintf "points=%s,radii=%s,resolution=%d"
+               points radii resolution))
+      (0., 0., 0.) []
 end
