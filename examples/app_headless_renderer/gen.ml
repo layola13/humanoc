@@ -15,6 +15,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_headless_renderer && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -47,4 +48,12 @@ let () =
   Hb_geometry.box_scene "exit_single.glb" (3.750, 0.000, 0.700) (1.600, 0.700, 0.450) 0.0;
   (* pre_roll_frames before Render state *)
   Hb_geometry.box_scene "pre_roll.glb" (-0.700, 0.000, 0.700) (2.300, 0.700, 0.550) 0.0;
-  print_endline "app_headless_renderer: 15 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-3.977, -0.62, 1.350) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "SCENE";
+  Stroke_scene.text "white" (-1.175, -0.48, 1.850) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "GPU";
+  Stroke_scene.text "white" (1.131, -0.48, 1.880) (0.165, 0., 0.) (0., 0., 0.250) 0.035 "BUFFER";
+  Stroke_scene.text "white" (3.168, -0.48, 1.850) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "SAVE";
+  Stroke_scene.text "white" (3.265, -0.48, 0.520) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "EXIT";
+  Printf.printf "app_headless_renderer: %d glb parts written\n" (15 + Stroke_scene.count ())

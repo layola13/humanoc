@@ -14,6 +14,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_logs && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -62,4 +63,15 @@ let () =
   Hb_geometry.box_scene "once_block.glb" (2.200, 0.000, 1.900) (1.500, 0.700, 1.000) 0.0;
   (* panic_on_p: KeyP -> panic! *)
   Hb_geometry.box_scene "panic_p.glb" (4.000, 0.000, 1.400) (1.100, 0.700, 2.400) 0.0;
-  print_endline "app_logs: 23 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.532, -0.48, 0.780) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "TRACE";
+  Stroke_scene.text "white" (-3.582, -0.48, 1.180) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "DEBUG";
+  Stroke_scene.text "white" (-2.520, -0.48, 1.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "INFO";
+  Stroke_scene.text "white" (-1.570, -0.48, 2.380) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "WARN";
+  Stroke_scene.text "white" (-0.732, -0.48, 2.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ERROR";
+  Stroke_scene.text "white" (-2.650, -0.48, 3.620) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "ONCE";
+  Stroke_scene.text "white" (1.383, -0.48, 1.140) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ONCE X10";
+  Stroke_scene.text "white" (3.304, -0.48, 1.220) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PANIC";
+  Printf.printf "app_logs: %d glb parts written\n" (23 + Stroke_scene.count ())

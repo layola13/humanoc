@@ -575,7 +575,7 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 |---|---|---|---|---|---|---|
 | state_computed_states | B | 28 | 20 | 22 | 70 | 横图状态块阵不裁切；无状态名。队列：bg 提亮+拉近+状态标签 |
 | state_custom_transitions | B | 28 | 20 | 22 | 70 | Menu→InGame 箭头+回环在；无标签。队列同上 |
-| state_states | B | 28 | 20 | 22 | 70 | 双状态块+箭头在；Play/hover 不可辨。队列同上 |
+| state_states | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景强度 1.3→1.7，MENU/PLAY/INGAME/HOVER/MOVE（深字）/CAM2D 标签；play_label 白板移出 menu 块内（原埋没不可见）。残差：UI button/hover picking 排除；±5 |
 | state_sub_states | B | 28 | 20 | 22 | 70 | 子状态框+双块在；Paused/Running 不可辨。队列同上 |
 | time_time | B | 28 | 20 | 22 | 70 | 三时钟条+速度块在；无数值。队列：刻度+倍速标签 |
 | time_timers | B | 28 | 20 | 22 | 70 | 计时条+percent 刻度在；无数值。队列同上 |
@@ -685,16 +685,16 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| app_custom_loop | 32 | 23 | 26 | 81 | stdin→update→exit 流块清；黑底、主体偏下 |
-| app_drag_and_drop † | 31 | 23 | 25 | 79 | 窗口框+拖入文件块；黑底稀疏 |
+| app_custom_loop | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景强度 0.5→2.8、机位拉近 (0,-9.5,4.6)，STDIN/INPUT/PRINT/CHECK/EXIT/FINISH stroke 标签全可读。残差：stdin/控制台文本 blocked、标签霓虹辉光偏重；±5 |
+| app_drag_and_drop † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 79）：背景 2.8+拉近，WINDOW/FILE/READER/INFO 标签。残差：winit/OS 拖放事件排除、文件卡无文件名；±5 |
 | app_empty | 36 | 27 | 27 | 90 | 复评（首批重做，初评 72）：斜机位拉近+背景强度 2.8，孤 App 块居中占幅即全部语义（无插件/系统/窗口）。残差：黑底座占下幅 |
-| app_empty_defaults | 32 | 23 | 26 | 81 | App 块+插件弧环清；黑底 |
-| app_externally_driven_headless_renderer ‡ | 30 | 23 | 25 | 78 | 场景块+渲染框+泵 tick 在；真场景（圆盘+蓝立方）被缩在左侧、黑底 |
-| app_headless | 31 | 23 | 26 | 80 | 双 app 块+tick 列；黑底 |
-| app_headless_renderer ‡ | 30 | 23 | 26 | 79 | GPU 图像→buffer→存文件管线清；真场景缩在左侧、黑底 |
-| app_log_layers | 33 | 24 | 27 | 84 | 日志级别柱色序清；黑底 |
-| app_log_layers_ecs | 33 | 24 | 27 | 84 | 捕获→channel→ECS→分级行流清；黑底 |
-| app_logs † | 32 | 23 | 26 | 81 | 级别柱+once 列在；黑底、Text 排除 |
+| app_empty_defaults | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，DEFAULT/APP/PLUGINS 标签、插件弧环占幅。残差：插件块为示意成员非上游逐个清单；±5 |
+| app_externally_driven_headless_renderer ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 78）：背景 2.8+拉近，真场景立方放大可读（白圆盘+srgb(124,144,255) 立方），SCENE/TARGET/10 PUMPS/ORBIT 标签。残差：wgpu poll/Screenshot readback blocked、轨道冻结；±5 |
+| app_headless | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，HEADLESS/ONCE/LOOP/TICKS 标签。残差：60fps 时序/打印文本 blocked；±5 |
+| app_headless_renderer ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 79）：背景 2.8+拉近，SCENE/GPU/BUFFER/SAVE/EXIT 标签管线全程可读。残差：wgpu/buffer map/channel blocked、真场景为源码构图块编码；±5 |
+| app_log_layers | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，五级别柱 ERROR..TRACE 逐柱标签+LAYERS/FMT。残差：tracing layer 格式化 blocked、secret_debug 柱无标签；±5 |
+| app_log_layers_ecs | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，CAPTURE/MPSC/RESOURCE/ECS/VIEWER 标签流向可读。残差：mpsc/transfer 过程 blocked；±5 |
+| app_logs † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，五级别+ONCE/ONCE X10/PANIC 标签。残差：Text/P 键 panic 排除、TRACE/DEBUG 标签相邻略挤；±5 |
 | app_no_renderer † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，空窗口框+5 插件块+红叉 renderer 全可见。残差：winit 窗口面排除 |
 | app_plugin | 32 | 23 | 26 | 81 | 插件框双块+timer tick 列；黑底 |
 | app_plugin_group | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，灰 DefaultPlugins + 蓝组框内 hello/world 双插件 + ghost 块可读。残差：info! 文本 blocked |

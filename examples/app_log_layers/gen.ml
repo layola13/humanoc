@@ -14,6 +14,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_log_layers && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -36,4 +37,14 @@ let () =
   Hb_geometry.box_scene "custom_layer_slab.glb" (3.400, -0.350, 1.500) (2.000, 0.250, 3.000) 0.0;
   (* fmt_layer: without_time + debug_alt + stderr *)
   Hb_geometry.box_scene "fmt_override.glb" (3.400, 0.000, 3.350) (2.200, 0.700, 0.400) 0.0;
-  print_endline "app_log_layers: 10 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.214, -0.48, 3.120) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "ERROR";
+  Stroke_scene.text "white" (-3.035, -0.48, 2.620) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "WARN";
+  Stroke_scene.text "white" (-1.985, -0.48, 2.120) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "INFO";
+  Stroke_scene.text "white" (-1.064, -0.48, 1.620) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "DEBUG";
+  Stroke_scene.text "white" (-0.014, -0.48, 1.120) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "TRACE";
+  Stroke_scene.text "white" (2.509, -0.62, 3.680) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "LAYERS";
+  Stroke_scene.text "white" (2.925, -0.62, 1.300) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "FMT";
+  Printf.printf "app_log_layers: %d glb parts written\n" (10 + Stroke_scene.count ())

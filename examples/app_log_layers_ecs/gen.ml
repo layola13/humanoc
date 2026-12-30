@@ -14,6 +14,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_log_layers_ecs && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -50,4 +51,12 @@ let () =
   Hb_geometry.box_scene "viewer_row_3.glb" (3.300, 0.000, 1.200) (1.800, 0.700, 0.380) 0.0;
   (* viewer row, level_color tailwind 400 *)
   Hb_geometry.box_scene "viewer_row_4.glb" (3.300, 0.000, 0.650) (1.800, 0.700, 0.380) 0.0;
-  print_endline "app_log_layers_ecs: 17 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.671, -0.48, 2.950) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "CAPTURE";
+  Stroke_scene.text "white" (-2.767, -0.48, 1.850) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "MPSC";
+  Stroke_scene.text "white" (-2.167, -0.48, 0.780) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "RESOURCE";
+  Stroke_scene.text "white" (0.525, -0.48, 1.380) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "ECS";
+  Stroke_scene.text "white" (2.409, -0.48, 3.420) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "VIEWER";
+  Printf.printf "app_log_layers_ecs: %d glb parts written\n" (17 + Stroke_scene.count ())

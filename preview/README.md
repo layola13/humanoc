@@ -330,3 +330,13 @@ manual_material/render_depth_to_texture/custom_
 primitives/render_primitives 88）；compute/post/
 fullscreen/mesh shader 等机制面 blocked 登记于各例
 头注，未冒充。
+
+app/state/time 线4 重做第一批（2026-12-30）：app 9 例
+（custom_loop/drag_and_drop/empty_defaults/externally_
+driven_headless_renderer/headless/headless_renderer/
+log_layers/log_layers_ecs/logs）+ state_states，本地 bob
+--fast 单帧 854x480 重渲入 png/（Extract 等价 ok ×10；
+150 帧视频仍交 Action）。无预览图口径（ecs/app 节）：
+背景强度 app 0.5→2.8、state 1.3→1.7，机位拉近，stroke
+标签破无标签构图封顶，复评 10/10 达 90±5，残差登记
+docs/SIMILARITY.md 逐例行。

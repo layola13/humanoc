@@ -16,6 +16,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_externally_driven_headless_renderer && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -66,4 +67,11 @@ let () =
   Hb_geometry.box_scene "camera_orbit_3.glb" (-0.450, 0.000, 3.350) (0.320, 0.700, 0.320) 0.0;
   (* update_camera orbit radius 10 angle=frame*0.3 *)
   Hb_geometry.box_scene "camera_orbit_4.glb" (0.700, 0.000, 3.350) (0.320, 0.700, 0.320) 0.0;
-  print_endline "app_externally_driven_headless_renderer: 24 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-2.377, -0.85, 2.320) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "SCENE";
+  Stroke_scene.text "white" (2.009, -0.48, 2.020) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "TARGET";
+  Stroke_scene.text "white" (1.767, -0.48, 0.020) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "10 PUMPS";
+  Stroke_scene.text "white" (-2.296, -0.48, 3.620) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "ORBIT";
+  Printf.printf "app_externally_driven_headless_renderer: %d glb parts written\n" (24 + Stroke_scene.count ())
