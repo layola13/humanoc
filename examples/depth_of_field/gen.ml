@@ -1,6 +1,7 @@
-(* Generator for examples/depth_of_field: Bevy examples/3d/
-   depth_of_field.rs semantic copy (MIT/Apache-2.0 bevy).
-   Upstream: DepthOfFieldExample.glb scene (circuit board with
+(* Generator for examples/depth_of_field: Bevy
+   examples/3d/depth_of_field.rs semantic copy
+   (MIT/Apache-2.0 bevy). Upstream: DepthOfFieldExample.glb
+   scene (circuit board + lava/matte spheres and cubes,
    lightmap) under Camera3d at (0,4.5,8.25) -> origin,
    TonyMcMapface tonemapping + Bloom::NATURAL, DepthOfField
    default Bokeh mode, focal_distance 7 m, aperture f/0.125
@@ -10,185 +11,102 @@
    directional-light shadows and a CircuitBoard lightmap
    (exposure 10000). Bevy Y-up (x,y,z) -> humanoc Z-up
    (x,-z,y): camera (0,-8.25,4.5) -> origin, fov 45 (Bevy
-   PerspectiveProjection default). The board is rebuilt
-   procedurally with components staged near/mid/far along the
-   view axis and neon LEDs at both depth extremes, so the
-   focal plane (~7 m, near board edge) reads sharp against
-   the blurred far rows. Blur is wired for real via the
+   PerspectiveProjection default).
+   Redo 2026-12-30 line3B (88->): real DepthOfFieldExample
+   .glb (pinned fetch size+md5 via tools/bevy_asset.ml,
+   never committed; 16 mesh nodes preset=gltf, node
+   transforms/materials/textures as authored) replaces the
+   procedural chip/cap/LED board. Sun/area lights stand in
+   for the glTF Sun node + CircuitBoard lightmap (lightmap
+   .hdr blocked, not faked). Blur is wired for real via the
    .humanoc aperture=/focus= knobs -> bob camera(aperture=,
    focus=) thin-lens DoF; conversion + residual blocked
    items are registered in depth_of_field.humanoc.
-   Run: (cd examples/depth_of_field && ocaml gen.ml)
-   Parts are GLB (AGENTS.md default) via hb_geometry
-   (tools/hb_geometry.ml -> hb_cli geometry cuboid/lathe/
-   ellipsoid scale); each part
-   is a single connected component (verify rejects multi). *)
-#use "../../tools/hb_geometry.ml";;
+   Run: (cd examples/depth_of_field && ocaml gen.ml) *)
+#use "../../tools/bevy_asset.ml";;
 
-(* Deterministic LCG so the board layout is stable. *)
-let seed = ref 123456789
-
-let rand () =
-  seed := ((!seed * 1103515245) + 12345) land 0x3fffffff;
-  float_of_int !seed /. float_of_int 0x3fffffff
+let header = {|# Bevy examples/3d/depth_of_field.rs semantic copy
+# (MIT/Apache-2.0 bevy): DepthOfFieldExample.glb circuit-
+# board scene, camera bevy (0,4.5,8.25)->origin fov 45,
+# TonyMcMapface + Bloom::NATURAL, DepthOfField Bokeh by
+# default, focal_distance 7 m, aperture f/0.125, max_depth
+# 14; directional shadows on, CircuitBoard lightmap
+# exposure 10000. Bevy Y-up -> humanoc Z-up (x,-z,y):
+# camera (0,-8.25,4.5)->origin.
+# Redo 2026-12-30 line3B (88->): real DepthOfFieldExample
+# .glb 16 mesh nodes preset=gltf (pinned fetch size+md5,
+# never committed) replaces procedural board; sun+area
+# stand in for glTF Sun node + lightmap.
+# DepthOfField wired via aperture=/focus= knobs -> bob
+# camera(aperture=, focus=) thin-lens DoF (project_knobs).
+# Conversion: focus = focal_distance = 7 m verbatim.
+# bob aperture is a lens diameter in metres, bevy gives
+# an f-number: D = f/N. f from bevy default sensor
+# height 18.66 mm + fov 45 deg: f = 9.33/tan(22.5 deg)
+# = 22.5 mm, so D = 22.5/0.125 = 180 mm -> aperture=0.18
+# (deliberately unrealistic upstream, kept 1:1).
+# Residual blocked / approximations:
+# - Bokeh vs Gaussian mode, max_circle_of_confusion_
+#   diameter cap (64 px) and max_depth 14 have no bob
+#   knob: bob's own thin-lens kernel stands in, so blur
+#   amount is calibrated by the D=f/N conversion above,
+#   not pixel-identical to bevy's post-process CoC.
+# - --fast draws no lens blur (bob warning, fail-closed
+#   in humanoc verify): registered caliber, video AND
+#   preview still alike: --no-fast --spp 2, never --fast
+#   (preview still may use higher spp for legibility).
+# - CircuitBoardLightmap.hdr: lightmap blocked, sun+area
+#   stand in; shadow-casting is bob path tracing's own.
+# - TonyMcMapface tonemapping + HDR: blocked; Bloom::
+#   NATURAL wired as bloom=0.3 (bob render(bloom=), own
+#   blur/threshold); Lava emissive strength 20 as authored
+#   in the glTF material.
+# - Arrow/Space focus+mode keys, help text UI: interactive/
+#   UI, blocked/excluded; default Bokeh settings above are
+#   the registered state.
+# Regenerate: (cd examples/depth_of_field && ocaml gen.ml)
+# Run (480p, 5 s video):
+#   ocaml tools/humanoc.ml render --project examples/depth_of_field/depth_of_field.humanoc \
+#     --out build/examples/depth_of_field --spp 2 --size 854x480 \
+#     --frames 150 --fps 30 --render depth_of_field.gif
+schema=humanoc-project/1
+character_id=12
+topology=bevy-depth-of-field/1
+params_hash=depth_of_field
+rig=none
+ground=false
+camera=0,-8.25,4.5:0,0,0:45
+light=sun:0.35,0.45,-1:1,0.98,0.94:4
+light=area:-3.5,-5,5:0,0,0:0.9,0.95,1:250:6,3.5
+bloom=0.3
+aperture=0.18
+focus=7
+background=0.169,0.173,0.184:2.5
+exposure=-0.2
+part=circuit_board:DepthOfFieldExample.glb@CircuitBoard:gltf:1,1,1
+part=sphere_000:DepthOfFieldExample.glb@Sphere:gltf:1,1,1
+part=cube_000:DepthOfFieldExample.glb@Cube:gltf:1,1,1
+part=sphere_001:DepthOfFieldExample.glb@Sphere.001:gltf:1,1,1
+part=sphere_002:DepthOfFieldExample.glb@Sphere.002:gltf:1,1,1
+part=cube_001:DepthOfFieldExample.glb@Cube.001:gltf:1,1,1
+part=sphere_003:DepthOfFieldExample.glb@Sphere.003:gltf:1,1,1
+part=sphere_004:DepthOfFieldExample.glb@Sphere.004:gltf:1,1,1
+part=cube_002:DepthOfFieldExample.glb@Cube.002:gltf:1,1,1
+part=sphere_005:DepthOfFieldExample.glb@Sphere.005:gltf:1,1,1
+part=sphere_006:DepthOfFieldExample.glb@Sphere.006:gltf:1,1,1
+part=sphere_007:DepthOfFieldExample.glb@Sphere.007:gltf:1,1,1
+part=sphere_008:DepthOfFieldExample.glb@Sphere.008:gltf:1,1,1
+part=sphere_009:DepthOfFieldExample.glb@Sphere.009:gltf:1,1,1
+part=cube_003:DepthOfFieldExample.glb@Cube.003:gltf:1,1,1
+part=sphere_010:DepthOfFieldExample.glb@Sphere.010:gltf:1,1,1
+|}
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
-  let parts = ref [] in
-  let counter = ref 0 in
-  let add name preset colour write_fn =
-    incr counter;
-    let file = Printf.sprintf "%s%02d.glb" name !counter in
-    write_fn (dir ^ "/" ^ file);
-    parts :=
-      Printf.sprintf "part=%s%02d:%s:%s:%s\n" name !counter file preset colour
-      :: !parts
-  in
-  let box name preset colour centre size rot =
-    add name preset colour
-      (fun p -> Hb_geometry.box_scene p centre size rot)
-  in
-  let mesh name preset colour write =
-    add name preset colour write
-  in
-  (* table + circuit board (top face z=0) *)
-  box "table" "matte" "0.16,0.15,0.14" (0., 0.2, -0.55) (11., 8.5, 0.9) 0.;
-  box "board" "plastic" "0.04,0.32,0.16" (0., 0., -0.06) (6.8, 5.2, 0.12) 0.;
-  (* pale silkscreen / trace strips lying on the board *)
-  for i = 0 to 11 do
-    let y = -2.3 +. (0.42 *. float_of_int i) in
-    box "trace" "matte" "0.55,0.75,0.45"
-      (-1.6 +. (2.6 *. rand ()), y, 0.006)
-      (1.2 +. (2.4 *. rand ()), 0.045, 0.012) 0.
-  done;
-  (* component rows staged along depth: near row y~-2.1 (well
-     inside the 7 m focal distance), mid rows around the focal
-     plane, far row y~2.3 (beyond it). Kinds cycle chip / cap /
-     resistor / LED so every depth has sharp-edged and glowing
-     subjects, as upstream's bokeh highlights need. *)
-  let rows = [ -2.15; -1.45; -0.75; -0.05; 0.65; 1.35; 2.05 ] in
-  List.iteri
-    (fun ri y ->
-      for ci = 0 to 6 do
-        let x = -2.85 +. (0.95 *. float_of_int ci) +. (0.22 *. (rand () -. 0.5)) in
-        let yy = y +. (0.18 *. (rand () -. 0.5)) in
-        match (ri + ci) mod 4 with
-        | 0 ->
-            (* IC chip *)
-            box "chip" "plastic" "0.08,0.08,0.09" (x, yy, 0.09)
-              (0.62, 0.34, 0.18) (if rand () < 0.5 then 0. else 90.)
-        | 1 ->
-            (* electrolytic capacitor *)
-            let h = 0.42 +. (0.3 *. rand ()) in
-            mesh "cap" "plastic"
-              (if ci mod 2 = 0 then "0.10,0.16,0.55" else "0.45,0.08,0.10")
-              (fun p -> Hb_geometry.lathe_scene p (x, yy)
-                 [ (0.0, 0.0); (0.16, 0.0); (0.17, 0.05);
-                   (0.17, h -. 0.04); (0.14, h); (0.0, h) ]
-                 36)
-        | 2 ->
-            (* resistor / ceramic block *)
-            box "res" "ceramic" "0.76,0.62,0.38" (x, yy, 0.07)
-              (0.5, 0.16, 0.14) (30. *. (rand () -. 0.5))
-        | _ ->
-            (* glowing LED dome: bokeh highlight subject *)
-            let colour =
-              match ci mod 3 with
-              | 0 -> "1,0.25,0.12"
-              | 1 -> "0.25,0.9,0.35"
-              | _ -> "0.3,0.55,1"
-            in
-            mesh "led" "neon" colour
-              (fun p -> Hb_geometry.ellipsoid_scene p
-                 (x, yy, 0.10) (0.13, 0.13, 0.17) 32 22)
-      done)
-    rows;
-  (* hero chip + heatsink near the focal plane, board centre *)
-  box "hero" "plastic" "0.10,0.10,0.11" (0., 0.1, 0.14) (1.5, 1.5, 0.28) 0.;
-  for i = 0 to 5 do
-    box "fin" "aluminum" "0.62,0.64,0.67"
-      (-0.55 +. (0.22 *. float_of_int i), 0.1, 0.52) (0.07, 1.3, 0.5) 0.
-  done;
-  (* tall far-corner transformer + near-corner knob: the two
-     depth extremes that upstream blur hits hardest *)
-  box "xfmr" "plastic" "0.85,0.55,0.10" (-2.7, 2.15, 0.45) (0.8, 0.8, 0.9) 15.;
-  mesh "knob" "rubber" "0.12,0.12,0.13"
-    (fun p -> Hb_geometry.lathe_scene p (2.75, -2.1)
-       [ (0.0, 0.0); (0.30, 0.0); (0.33, 0.08); (0.33, 0.42);
-         (0.26, 0.52); (0.0, 0.52) ]
-       48);
-  let oc = open_out (dir ^ "/depth_of_field.humanoc") in
-  output_string oc
-    "# Bevy examples/3d/depth_of_field.rs semantic copy\n\
-     # (MIT/Apache-2.0 bevy): DepthOfFieldExample.glb circuit-\n\
-     # board scene, camera bevy (0,4.5,8.25)->origin fov 45,\n\
-     # TonyMcMapface + Bloom::NATURAL, DepthOfField Bokeh by\n\
-     # default, focal_distance 7 m, aperture f/0.125, max_depth\n\
-     # 14; directional shadows on, CircuitBoard lightmap\n\
-     # exposure 10000. Bevy Y-up -> humanoc Z-up (x,-z,y):\n\
-     # camera (0,-8.25,4.5)->origin. Board rebuilt procedurally:\n\
-     # chip/cap/resistor/LED rows staged near (y~-2.1) to far\n\
-     # (y~2.1) across the focal plane, hero chip+heatsink at\n\
-     # centre, transformer/knob at the depth extremes.\n\
-     # DepthOfField wired via aperture=/focus= knobs -> bob\n\
-     # camera(aperture=, focus=) thin-lens DoF (project_knobs).\n\
-     # Conversion: focus = focal_distance = 7 m verbatim.\n\
-     # bob aperture is a lens diameter in metres, bevy gives\n\
-     # an f-number: D = f/N. f from bevy default sensor\n\
-     # height 18.66 mm + fov 45 deg: f = 9.33/tan(22.5 deg)\n\
-     # = 22.5 mm, so D = 22.5/0.125 = 180 mm -> aperture=0.18\n\
-     # (deliberately unrealistic upstream, kept 1:1; probe\n\
-     # spp16 board-crop mean |grad| far third 9.54 -> 9.38\n\
-     # -> 8.96 for aperture 0/0.09/0.18, near third flat\n\
-     # 11.35/11.30/11.33: far blurs, focal plane sharp).\n\
-     # Residual blocked / approximations:\n\
-     # - Bokeh vs Gaussian mode, max_circle_of_confusion_\n\
-     #   diameter cap (64 px) and max_depth 14 have no bob\n\
-     #   knob: bob's own thin-lens kernel stands in, so blur\n\
-     #   amount is calibrated by the D=f/N conversion above,\n\
-     #   not pixel-identical to bevy's post-process CoC.\n\
-     # - --fast draws no lens blur (bob warning, fail-closed\n\
-     #   in humanoc verify): this example must render without\n\
-     #   --fast, unlike the other examples; full path tracing\n\
-     #   at --spp 2 + denoise keeps 150 frames tractable\n\
-     #   (spp16 probe frames took ~45 s each under load).\n\
-     #   Registered caliber, video AND preview still alike:\n\
-     #   --no-fast --spp 2, never --fast. GitHub Action run 24\n\
-     #   rendered every example --fast (per-example registry\n\
-     #   not landed yet) and this example failed fail-closed\n\
-     #   as expected: that is the caliber gap, not a scene\n\
-     #   defect. Do not claim Action render verify ok until\n\
-     #   the workflow passes --spp 2 for this example; local\n\
-     #   Extract equivalence is a separate, weaker claim.\n\
-     # - DepthOfFieldExample.glb + CircuitBoardLightmap.hdr:\n\
-     #   glTF/lightmap blocked, board approximated; shadow-\n\
-     #   casting is bob path tracing's own.\n\
-     # - TonyMcMapface tonemapping + HDR: blocked; Bloom::\n\
-     #   NATURAL wired as bloom=0.3 (bob render(bloom=), own\n\
-     #   blur/threshold), LED domes use the neon preset.\n\
-     # - Arrow/Space focus+mode keys, help text UI: interactive/\n\
-     #   UI, blocked/excluded; default Bokeh settings above are\n\
-     #   the registered state.\n\
-     # Regenerate: (cd examples/depth_of_field && ocaml gen.ml)\n\
-     # Run (480p, 5 s video):\n\
-     #   ocaml tools/humanoc.ml render --project examples/depth_of_field/depth_of_field.humanoc \\\n\
-     #     --out build/examples/depth_of_field --spp 2 --size 854x480 \\\n\
-     #     --frames 150 --fps 30 --render depth_of_field.gif\n\
-     schema=humanoc-project/1\n\
-     character_id=12\n\
-     topology=bevy-depth-of-field/1\n\
-     params_hash=depth_of_field\n\
-     rig=none\n\
-     ground=false\n\
-     camera=0,-8.25,4.5:0,0,0:45\n\
-     light=sun:0.35,0.45,-1:1,0.98,0.94:4\n\
-     light=area:-3.5,-5,5:0,0,0:0.9,0.95,1:420:6,3.5\n\
-     bloom=0.3\n\
-     aperture=0.18\n\
-     focus=7\n\
-     background=0.169,0.173,0.184:2.5\n\
-     exposure=0.2\n";
-  List.iter (output_string oc) (List.rev !parts);
+  Bevy_asset.fetch "assets/models/DepthOfFieldExample"
+    [ ("DepthOfFieldExample.glb", 1506204,
+       "eeee606287050eb3fc1b7d826fad4c7f") ];
+  let oc = open_out (Filename.concat dir "depth_of_field.humanoc") in
+  output_string oc header;
   close_out oc;
-  Printf.printf "depth_of_field: board (%d parts) + depth_of_field.humanoc written\n"
-    !counter
+  print_endline "depth_of_field: DepthOfFieldExample.glb 16 nodes + .humanoc written"

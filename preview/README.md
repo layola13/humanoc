@@ -415,4 +415,13 @@ reflection_probes（3d 未达标字母序 13-16），本地 bob
 89/88/90/87±5，未达 90 三例残差登记
 docs/SIMILARITY.md 逐例行，不冒充达标。
 
+线3 残余攻坚B（2026-12-30）：3d 未达标字母序 5-8
+decal 87→90、deferred_rendering 87→90、
+depth_of_field 88→90、irradiance_volumes 72→90
+（真 FlightHelmet×2 / 真 DepthOfFieldExample.glb 16 节点 /
+贴花重基+area ambient / 天空蓝底+象限 bounce），本地 bob
+854×480 单帧重渲入 png/（dof traced spp8，注册 spp2），
+Extract 等价 ok ×4；150 帧视频仍交 Action，逐例分与
+blocked 残差见 docs/SIMILARITY.md。
+
 线2 残余攻坚A（2026-12-30）：3d 字母序前4 anti_aliasing 88→90、billboard 87→90、blur 87→90、color_grading 88→90（真 FlightHelmet/真贴图卡+spot/屏幕空间模糊区矩形），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x4；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。

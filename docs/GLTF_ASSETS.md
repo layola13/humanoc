@@ -78,6 +78,20 @@ size 162852 / MD5 `bb9a8a062c578f4e7531a979ab7d922d`、
 AsoboStudio / scurest CC-BY-4.0），节点 fox
 preset=gltf、scale 0.01，gen.ml 钉版抓取校验不入仓，
 程序化代理狐已删除。残余同 blend_graph：bob load()
+
+非 gltf 类复用登记续（2026-12-30 线3 残余B）：
+`deferred_rendering` 真加载 FlightHelmet×2（同上 pin/
+size/MD5/许可，6 节点×2 preset=gltf，近 rot_z180、远
+pos=-4,3,0+rot_z180，白蛋代理删除；deferred 管线/
+pisa env blocked 登记于 .humanoc 头注）；
+`depth_of_field` 真加载 models/DepthOfFieldExample/
+DepthOfFieldExample.glb（同 pin，1506204 /
+`eeee606287050eb3fc1b7d826fad4c7f`，16 网格节点
+preset=gltf，节点变换/材质/纹理如作者；许可按 bevy
+仓 MIT/Apache 登记，资产为上游 original，见
+depth_of_field.rs 头注；CircuitBoardLightmap.hdr
+lightmap blocked、sun+area stand-in）。两例 gen.ml
+钉版抓取校验、不入仓，不计入上表 gltf 类 8 例计数。
 不导入 skin 与 animation 2「run」clip（bind pose
 站立），observer/AnimationPlayer/BlendGraph blocked。
 不计入上表 gltf 类 8 例计数。

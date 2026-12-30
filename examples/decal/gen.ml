@@ -95,6 +95,12 @@ let header = {|
 # in upstream ranges (ChaCha8 seed 19878367467713 not in
 # OCaml stdlib), exact rotations differ. FreeCamera
 # input blocked; shadow map -> bob point-light shadows.
+# Redo 2026-12-30 line3B (87->): camera-side area ambient
+# stand-in (600W) + exposure 0.35 lifts white cubes/floor
+# out of grey; tile composites re-based on lit-white ~0.95
+# (red Add white texel pinker 1,0.7,0.7, black texel back
+# to near-white floor; green Blend lightened; blue tint
+# brightened) matching upstream checker read.
 # Regenerate: (cd examples/decal && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/decal/decal.humanoc \
@@ -108,8 +114,9 @@ rig=none
 ground=false
 camera=2,-2.5,9.5:0,0,0:45
 light=point:4,-4,8:1,1,1:1002:0
+light=area:2,-6,12:0,0,0:0.95,0.98,1:600:8,8
 background=0.169,0.173,0.184:2.5
-exposure=0.2
+exposure=0.35
 part=floor:floor.glb:matte:1,1,1
 |}
 
@@ -133,10 +140,10 @@ let () =
   (* baked checker decals: (tag, centre xz, stack y,
      white-texel colour, black-texel colour) *)
   let decals =
-    [ ("blue", -1., -1., 0.008, "0.3,0.5,0.8", "0,0,0");
-      ("green", 1., -1., 0.016, "0.375,0.875,0.375",
-       "0.375,0.375,0.375");
-      ("red", 0., 1., 0.024, "1,0.75,0.75", "0.75,0.75,0.75") ] in
+    [ ("blue", -1., -1., 0.008, "0.35,0.55,0.95", "0.02,0.02,0.05");
+      ("green", 1., -1., 0.016, "0.45,0.95,0.45",
+       "0.45,0.45,0.45");
+      ("red", 0., 1., 0.024, "1,0.7,0.7", "0.95,0.95,0.95") ] in
   List.iter
     (fun (tag, cx, cz, y, white_c, black_c) ->
        for i = 0 to 7 do
