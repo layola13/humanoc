@@ -306,3 +306,38 @@ verify 未完成——渲染队列拥堵（多线并发），前任 3 路
 `ocaml tools/humanoc.ml example <name> --size 854x480
 --frames 150 --fps 30` 补 verify 再更新本台账；等价已过
 不等于 verify 已过。
+
+## 迁移台账：A 组（a–c，73 例）
+
+2026-12-30 接替线核对：a–c 共 73 例，先行已提交 35 例
+（batch1–14 等），在途未提交 38 例（app_plugin..
+custom_skinned_mesh）本线接续完成：batch15–23
+（`9fc19fc`/`87504a0`/`9664c99`/`f3b72ad`/`6c38ab9`/
+`68aff7b`/`2fa3337`/`89e999c`/`58a9e86`），a–c
+`main.rt` 73/73 在仓。`gen.ml` 全面改用 `hb_geometry`
+（clothing 例外：hb_cli clothing-fit/bake 真链路、单皮
+macro body + 独立 garment，符合人模口径整身一张皮禁切
+禁 CSG、服装非人体本体独立）；blend_modes 同步
+obj->glb；auto_exposure/color_animation 修 `#use` 路径。
+每例头注释登记 blocked。
+
+验收（OCaml 驱动）：38 例编译（Rattle `--unproved`）+
+Extract 等价 + gen GLB staging **38/38 全过**
+（equivalence ok）。框架+bob 由统一入口全链编译一次
+（app_plugin 首跑 [1/3][2/3] build ok），其余例
+`--skip-build` 明示复用。bob 150 帧渲染 verify 已过
+2 例：asset_web_asset `verify ok (4 parts, 2 lights)`、
+blend_graph `verify ok (18 parts, 2 lights)`，均
+example ok 854x480/150/30；同款 bob 预览图已生成
+`preview/png/{asset_web_asset,blend_graph}.png`
+（`56e6f6d`，854x480 静帧 verify ok），画廊 README
+正与 origin preview-gallery 合并中，合并后登记行。
+**verify 残余登记（不冒充）**：其余 36 例 150 帧渲染
+verify 未完成——多线并发渲染拥堵 + 间歇 Disk quota
+（EDQUOT，df 仍有余量），3 路队列仍在跑
+（`/tmp/ac_verify/*.log`，quota 自动重试）；等价已过
+不等于 verify 已过，队列跑完逐例补 verify + 预览图
++ 画廊行再更新本台账。push 残余：本地 main 与
+origin/main 分叉（本地领先含他组提交、origin 含
+preview-gallery 合并 3 提交），共享工作树有他组
+在途改动，本线未强行 rebase/push，候协调者合并推送。
