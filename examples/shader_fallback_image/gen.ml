@@ -355,15 +355,27 @@ let () =
   ex_camera := "0,-11,4.2:0,0,1.4:45";
   ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
-  ex_header := "# Bevy examples/shader/fallback_image.rs (MIT/Apache upstream):\n# FallbackImage test binding None textures of all 6 dimensions\n# (1d/2d/2d_array/cube/cube_array/3d, bindings 0..11); empty fragment\n# shader, upstream frame is clear colour only; redo shows exactly\n# that clear frame (no diagram parts).\n# BLOCKED: bob has NO FallbackImage/texture-binding/shader surface;\n# the no-panic test does not execute; diagram is not upstream shading.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_fallback_image/shader_fallback_image.humanoc \\\n#     --out build/examples/shader_fallback_image --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_fallback_image.gif\n"
+  ex_header := "# Bevy examples/shader/fallback_image.rs (MIT/Apache upstream):\n# FallbackImage test binding None textures of all 6 dimensions\n# (1d/2d/2d_array/cube/cube_array/3d, bindings 0..11); empty fragment\n# shader, upstream frame is clear colour only (bevy.org has\n# no showcase image for this example). Hard-flaw fix line1\n# (2026-12-30): plain clear frame is indistinguishable from a\n# failed render; ClearColor kept, bottom stroke caption +\n# 6 dimension squares stand in for the no-panic test result.\n# Caption/squares are NOT upstream window content (deviation\n# registered).\n# BLOCKED: bob has NO FallbackImage/texture-binding/shader surface;\n# the no-panic test does not execute; diagram is not upstream shading.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_fallback_image/shader_fallback_image.humanoc \\\n#     --out build/examples/shader_fallback_image --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_fallback_image.gif\n"
 
 let label x z s =
   named "white";
   text "white" (x,0.,z) (0.26,0.,0.) (0.,0.,0.4) 0.028 s
 
 let () =
-  (* no geometry upstream: clear-colour frame only; one tiny
-     off-frame cube (Extract rejects zero parts) as binding
-     stand-in, below the frame and never visible *)
-  boxc "plastic" (0.169,0.173,0.184) (0.,0.,-8.) (0.1,0.1,0.1);
+  (* ClearColor frame kept (upstream). 6 squares = the 6
+     texture dimensions bound to None (1d/2d/2d_array/cube/
+     cube_array/3d); caption names the mechanism. Neon =
+     unlit stand-in readable on the clear colour. *)
+  let dims =
+    [ (1., 0.15, 0.15); (0.15, 1., 0.25); (0.25, 0.45, 1.);
+      (1., 0.85, 0.15); (0.15, 0.9, 1.); (1., 0.3, 0.9) ]
+  in
+  List.iteri
+    (fun i rgb ->
+      boxc "neon" rgb (-2.5 +. float i *. 1.0, 0., 0.35)
+        (0.62, 0.05, 0.62))
+    dims;
+  col "neon" 0.95 0.95 0.95;
+  text "label" (-3.39, 0., -0.95) (0.32, 0., 0.) (0., 0., 0.5)
+    0.035 "FALLBACK IMAGE X6";
   write_all "shader_fallback_image"

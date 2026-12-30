@@ -31,12 +31,12 @@ let header = {|# Bevy examples/shader_advanced/mesh_shader_intro.rs
 # Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y).
 # BLOCKED / approximation (registered, not faked):
 # - task/mesh shaders: no bob surface; t=9 snapshot
-#   baked (9x9 merged neon rows). Growth, sine culling,
+#   baked (9x9x9 neon cubes, one part each). Growth, sine culling,
 #   GPU-limit cutoff frozen/blocked. Msaa::Off no knob.
 # Regenerate: (cd examples/shader_advanced_mesh_shader_intro && ocaml gen.ml)
 # Similarity redo (2026-12-30, docs/SIMILARITY.md):
-# representative later snapshot t=9 (9x9 rows of
-# 0.45 cubes merged per row, colour x/9,y/9,0.3),
+# representative later snapshot t=9 (9x9x9
+# 0.45 cubes one part each (verify pieces=1), colour x/9,y/9,0.3),
 # flat ClearColor background, point 1002W.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/shader_advanced_mesh_shader_intro/shader_advanced_mesh_shader_intro.humanoc \
@@ -63,10 +63,13 @@ let () =
          "shader_advanced_mesh_shader_intro.humanoc")
   in
   output_string oc header;
-  (* t=9 snapshot: 9x9 rows (x,y), each merging the
-     9 cubes at bevy z=0..8 (bob y=0..-8) of half_size
-     0.225 into one GLB; colour (x/9, y/9, 0.3) keeps
-     the front-face id/num_workgroups gradient. *)
+  (* t=9 snapshot: 9x9x9 cubes (x,y,z) of half_size
+     0.225, ONE cube per GLB part (ms_x_y_z): merged-row
+     parts have components=9 and bob verify-check
+     fail-closes on pieces != 1 (Action runs 87/88 rc=1,
+     local repro "part pieces != 1: ms_0_0"); geometry
+     and colour (x/9, y/9, 0.3) unchanged from the
+     merged-row form, so the picture is identical. *)
   let cube_verts (cx, cy, cz) h =
     let faces =
       [ ((1.,0.,0.), [(1.,-1.,-1.);(1.,1.,-1.);(1.,1.,1.);(1.,-1.,1.)]);
@@ -83,23 +86,24 @@ let () =
   in
   for x = 0 to 8 do
     for y = 0 to 8 do
-      let name = Printf.sprintf "ms_%d_%d" x y in
-      let verts = ref [] and tris = ref [] in
       for z = 0 to 8 do
-        let base = List.length !verts in
-        verts := !verts @ cube_verts
-          (float x, float (-z), float y) 0.225;
+        let name = Printf.sprintf "ms_%d_%d_%d" x y z in
+        let verts =
+          cube_verts (float x, float (-z), float y) 0.225 in
+        let tris = ref [] in
         for f = 0 to 5 do
-          let b = base + f * 4 in
+          let b = f * 4 in
           tris := (b, b+1, b+2) :: (b, b+2, b+3) :: !tris
-        done
-      done;
-      Glb.write (Filename.concat dir (name ^ ".glb"))
-        !verts (List.rev !tris);
-      Printf.fprintf oc
-        "part=%s:%s.glb:neon:%.4f,%.4f,0.3000\n" name name
-        (float x /. 9.) (float y /. 9.)
+        done;
+        Glb.write (Filename.concat dir (name ^ ".glb"))
+          verts (List.rev !tris);
+        (* %.10g matches the Extract colour format
+           (0.1111111111), unlike the old %.4f literals. *)
+        Printf.fprintf oc
+          "part=%s:%s.glb:neon:%.10g,%.10g,0.3\n" name name
+          (float x /. 9.) (float y /. 9.)
+      done
     done
   done;
   close_out oc;
-  print_endline "shader_advanced_mesh_shader_intro: 82 glb"
+  print_endline "shader_advanced_mesh_shader_intro: 730 glb"

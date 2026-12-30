@@ -353,11 +353,24 @@ let () =
   ex_camera := "0,-11,4.0:0,0,1.5:45";
   ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
   ex_extra := [ "background=0,0,0:1" ];
-  ex_header := "# Bevy examples/shader/gpu_readback.rs (MIT/Apache upstream):\n# black clear, no geometry; compute shader increments 16 u32s (0..15)\n# in a storage buffer + 16x1 R32Uint storage texture; Readback copies\n# buffer / range 4..12 / texture to CPU and logs, Space = one-shot.\n# Redo shows exactly that black clear frame (no diagram parts).\n# BLOCKED: bob has NO compute/storage/Readback surface; nothing is\n# computed or read back, no log produced. Visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_readback/shader_gpu_readback.humanoc \\\n#     --out build/examples/shader_gpu_readback --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_readback.gif\n"
+  ex_header := "# Bevy examples/shader/gpu_readback.rs (MIT/Apache upstream):\n# black clear, no geometry; compute shader increments 16 u32s (0..15)\n# in a storage buffer + 16x1 R32Uint storage texture; Readback copies\n# buffer / range 4..12 / texture to CPU and logs, Space = one-shot.\n# Hard-flaw fix line1 (2026-12-30): upstream window is pure\n# black (ClearColor BLACK, no geometry; bevy.org has no\n# showcase image for this example), indistinguishable from a\n# failed render in the gallery. Black clear kept; a bottom\n# stroke caption + 16 value bars (range 4..12 highlighted)\n# stand in for the console log upstream prints. Caption/bars\n# are NOT upstream window content (registered deviation).\n# BLOCKED: bob has NO compute/storage/Readback surface; nothing is\n# computed or read back, no log produced. Visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_readback/shader_gpu_readback.humanoc \\\n#     --out build/examples/shader_gpu_readback --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_readback.gif\n"
 
 let () =
-  (* no geometry upstream: black clear frame only; one tiny
-     off-frame cube (Extract rejects zero parts) as buffer
-     stand-in, below the frame and never visible *)
-  boxc "plastic" (0.,0.,0.) (0.,0.,-8.) (0.1,0.1,0.1);
+  (* Black clear kept (upstream). 16 bars = incremented buffer
+     values 1..16 (height proportional), elements 4..12 in
+     yellow = the range readback; caption names the mechanism.
+     Neon preset = unlit console-output stand-in, readable on
+     black without inventing a light rig upstream lacks. *)
+  for i = 0 to 15 do
+    let h = 0.12 +. float i *. 0.055 in
+    let rgb =
+      if i >= 4 && i < 12 then (1., 0.85, 0.15) else (0.15, 0.9, 1.)
+    in
+    boxc "neon" rgb
+      (-3.2 +. float i *. 0.427, 0., 0.1 +. h /. 2.)
+      (0.32, 0.05, h)
+  done;
+  col "neon" 0.95 0.95 0.95;
+  text "label" (-3.07, 0., -0.95) (0.32, 0., 0.) (0., 0., 0.5)
+    0.035 "GPU READBACK 16";
   write_all "shader_gpu_readback"

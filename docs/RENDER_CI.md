@@ -330,3 +330,47 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   run 38 同口径（human_expression 当时已在
   workflow 例内、只是画廊清单未收录，本轮已补，
   见 preview/README.md）。
+
+## run 87/88 台账（2026-12-30 线8，公开 API 核查）
+
+- 来源：未认证公开 API（actions runs/jobs +
+  check-runs annotations，2026-12-30 15:47–16:04 UTC
+  抓取）；gh 未登录、deploy key 无 Action 日志/artifact
+  读权限，逐例日志不可读，失败根因靠注解 + 本地同口径
+  复现，不编造日志内容。未认证限额间歇 403（出口 IP
+  轮换），缺片注解重试补齐。
+- run 87（8ca66e1，14:05–14:41 UTC）completed/failure：
+  270 ok / 1 fail / 19 未跑（分母 290）。shard 1 整片
+  未跑：apt 装 OCaml 步 failure（14:19:59–14:30:11，
+  撞 10 分钟步超时，infra 抖动；run 88 shard 1 正常
+  ok=19）。唯一真失败 shader_advanced_mesh_shader_intro
+  rc=1（shard 9，17 ok / 1 fail）。
+- run 88（135d85c，15:25–15:57 UTC）completed/failure：
+  **289 ok / 1 fail / 290 例**，16/16 分片 success、
+  summary 红，失败仍仅 shader_advanced_mesh_shader_intro
+  rc=1。run 89–106/111–113 为 pending 被更新 push
+  替换取消（非渲染失败）；16:04 UTC 时 run 110
+  in_progress、run 114 pending，后续结果待验不预先计数。
+- human_expression 转 ok：run 87 与 88 shard 14 均
+  ok=18 fail=0（含 human_expression / depth_of_field /
+  ssr），MPFB_DATA 派生供给修复（线5）经 Action 确认。
+- traced 例无超时：motion_blur（shard 0）、
+  volumetric_fog（2）、fog（7）、fog_volumes（8）、
+  spherical_area_lights（10）、ssao（13）、
+  depth_of_field + ssr（14）在 run 87/88 全部 ok，
+  无 rc=124；shard 14 两 traced 例同片最慢
+  （run 88 15:25:08–15:57:34，约 32 分钟），仍远低于
+  单例 video timeout 1800s / job 330 分钟。
+- shader_advanced_mesh_shader_intro 根因与修复（线8）：
+  相似度重做把 9 立方合并成一行 part（components=9），
+  verify-check fail-close `part pieces != 1: ms_0_0`
+  （本地 frames=2 同口径复现 rc=1；Extract 等价与
+  gen 本身 ok）。修法按仓内惯例一立方一 part
+  （ms_x_y_z，730 parts，几何/颜色不变、画面不变），
+  gen.ml 颜色改 %.10g 对齐 Extract 全精度；本地
+  Extract 等价 ok（739 语义行）、frames=2 verify ok
+  （730 parts）、854×480 预览静帧 verify ok。
+  150 帧 Action 转 ok 待含修复的 run 确认，不预先计数。
+- workflow 可诊断性：example failed 注解加日志尾
+  3 行（注解公开 API 可读、日志/artifact 不可读，
+  rc 单独无法定根因，runs 87/88 实证）。
