@@ -9,14 +9,25 @@
 缺许可/credit 大声失败，程序化等价缺 blocked 理由大声失败；
 翻真资产必须同提交翻登记行）。
 
+2026-12-30 线3 A 已翻前 4 例（load_gltf /
+edit_material_on_gltf / gltf_extension_blend_graph /
+gltf_skinned_mesh）：钉版抓取 size+MD5 校验、
+preset=gltf 逐节点 load、854×480 预览重渲、
+SIMILARITY 复评 90–92（±5 目检）；登记行同步翻
+RealExternal（hb_gltf selftest 计数 4 真 / 4 程序化）。
+edit 的 LeatherParts 改色按 Bevy 语义烘焙为
+baseColorFactor（线性色 × 贴图）；Fox skin/Run clip、
+SimpleSkin 精确权重仍 blocked 登记，不冒充导入。
+余 4 例仍程序化等价，待各自翻。
+
 ## 逐例登记（形态 / 上游资产 / 许可）
 
 | 例 | 形态 | 上游资产（bevy assets/） | 许可 | credit |
 |---|---|---|---|---|
-| gltf_load_gltf | 程序化等价 | models/FlightHelmet/FlightHelmet.gltf | CC0-1.0 | Microsoft / Gary Hsu 转换，Khronos glTF Sample Assets |
-| gltf_edit_material_on_gltf | 程序化等价 | 同上 ×3 | CC0-1.0 | 同上 |
-| gltf_gltf_extension_blend_graph | 程序化等价 | models/animated/Fox.glb | CC0-1.0 AND CC-BY-4.0 | 模型 PixelMannen (CC0)；绑定/动画 tomkranis (CC-BY 4.0)；转换 AsoboStudio、scurest (CC-BY 4.0) |
-| gltf_gltf_skinned_mesh | 程序化等价 | models/SimpleSkin/SimpleSkin.gltf | MIT OR Apache-2.0（bevy 仓资产，逐文件 copyright 未核实） | bevyengine/bevy assets |
+| gltf_load_gltf | 真资产（2026-12-30 线3 A 翻） | models/FlightHelmet/FlightHelmet.gltf | CC0-1.0 | Microsoft / Gary Hsu 转换，Khronos glTF Sample Assets |
+| gltf_edit_material_on_gltf | 真资产（同上；改色以 baseColorFactor 烘焙） | 同上 ×3 | CC0-1.0 | 同上 |
+| gltf_gltf_extension_blend_graph | 真资产（同上；skin/clip blocked） | models/animated/Fox.glb | CC0-1.0 AND CC-BY-4.0 | 模型 PixelMannen (CC0)；绑定/动画 tomkranis (CC-BY 4.0)；转换 AsoboStudio、scurest (CC-BY 4.0) |
+| gltf_gltf_skinned_mesh | 真资产（同上；精确权重 blocked） | models/SimpleSkin/SimpleSkin.gltf | MIT OR Apache-2.0（bevy 仓资产；文件内无 asset.copyright，2026-12-30 已核钉版字节） | bevyengine/bevy assets（Khronos glTF 教程 SimpleSkin） |
 | gltf_custom_gltf_vertex_attribute | 程序化等价 | models/barycentric/barycentric.gltf | MIT OR Apache-2.0 | mk_bary_gltf（bevy CREDITS.md） |
 | gltf_load_gltf_extras | 程序化等价 | models/extras/gltf_extras.glb | MIT OR Apache-2.0（同上未核实） | bevyengine/bevy assets |
 | gltf_query_gltf_primitives | 程序化等价 | models/GltfPrimitives/gltf_primitives.glb | MIT OR Apache-2.0（同上未核实） | bevyengine/bevy assets |

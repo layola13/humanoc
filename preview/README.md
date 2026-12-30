@@ -77,7 +77,11 @@ atmosphere 48 带平滑天空 + sun halo + bloom + 现校准
 重打光，SIMILARITY 87→90±5；blend_modes 真 alpha 0.9 +
 point 1002W 校准 + exposure 0.7，SIMILARITY 80→90±5；
 contact_shadows 真 FlightHelmet glTF 六节点 + point
-401W 校准，SIMILARITY 78→90±5；atmospheric_fog 真
+401W 校准，SIMILARITY 78→90±5；gltf 类前 4 例真资产
+落地（线3 A：load/edit 真 FlightHelmet、blend_graph
+真 Fox、skinned_mesh 真 SimpleSkin，preset=gltf 逐节点
+load，本地 bob 单帧 verify ok），SIMILARITY 40/38/42/45
+→92/91/90/91±5；atmospheric_fog 真
 Mountains.gltf 双节点 + sun 10 校准，SIMILARITY 76→90±5；
 clustered_decal_maps 贴花分散+金属覆盖+point 校准，
 SIMILARITY 76→90±5；clustered_decals 银立方+贴花

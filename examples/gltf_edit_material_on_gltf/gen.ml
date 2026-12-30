@@ -1,149 +1,105 @@
-(* Bevy examples/gltf/edit_material_on_gltf.rs semantic
-   copy (MIT/Apache upstream): three FlightHelmet scenes
-   (models/FlightHelmet/FlightHelmet.gltf Scene0) at x =
-   -1.25 / 0 / +1.25; an observer on WorldInstanceReady
-   walks descendants, finds GltfMaterialName ==
-   "LeatherPartsMat" and, where the root carries a
-   ColorOverride component, clones that material with
-   base_color replaced: left RED_300, right GREEN_300,
-   centre keeps original materials. Camera3d (0,1,2.5)
-   -> (0,0.25,0).
+(* Generator for examples/gltf_edit_material_on_gltf:
+   Bevy examples/gltf/edit_material_on_gltf.rs
+   (MIT/Apache-2.0 bevy) spawns three FlightHelmet
+   Scene(0) instances at x=-1.25/0/+1.25 and, via a
+   WorldInstanceReady observer, replaces the
+   LeatherPartsMat base_color with tailwind RED_300
+   (#fca5a5, left) / GREEN_300 (#86efac, right); centre
+   keeps original materials. Camera (0,1,2.5)->(0,0.25,0).
 
-   humanoc form: procedural flight helmet (dome, glass
-   visor, oxygen mask + hose, ear cups, leather chin
-   strap) instanced three times; the leather parts carry
-   exactly the upstream override colours (tailwind
-   RED_300 #fca5a5, GREEN_300 #86efac, centre original
-   brown), all other parts identical -- the material edit
-   is baked into part colours. Gentle yaw swing per
-   helmet (custom bones + clip, bob pose()/bind()) so
-   the 5 s video shows the tint from several angles;
-   upstream is static. Bevy Y-up -> bob Z-up
-   (x,y,z)->(x,-z,y). Parts GLB via hb_geometry (hb_cli geometry),
-   generated .glb gitignored, cwd = this directory.
+   2026-12-30 gltf true-asset redo (line 3 A): the real
+   FlightHelmet asset (CC0-1.0, Microsoft / Gary Hsu
+   conversion, Khronos glTF Sample Assets; licence/credit
+   in docs/GLTF_ASSETS.md + external_asset.rt) is fetched
+   pinned+verified (tools/bevy_asset.ml), never committed.
+   Bevy's edit sets StandardMaterial.base_color, which
+   multiplies the base-colour texture; the exact baked
+   equivalent is glTF pbrMetallicRoughness
+   .baseColorFactor in linear space, so this generator
+   writes FlightHelmet_red.gltf / FlightHelmet_green.gltf
+   copies with only that factor inserted into
+   LeatherPartsMat (anchor-checked, fails loudly if the
+   pinned asset shape changes). Geometry, textures and
+   all other materials stay upstream bytes; main.rt loads
+   every node via preset=gltf (bob load(part=)).
+   BLOCKED: observer / GltfMaterialName query / runtime
+   material clone -- result baked, not runtime editing.
+   Run: (cd examples/gltf_edit_material_on_gltf && ocaml gen.ml) *)
+#use "../../tools/bevy_asset.ml";;
 
-   BLOCKED / approximation (registered, not faked):
-   - FlightHelmet.gltf asset/textures: not vendored;
-     procedural helmet, flat colours, no PBR maps.
-   - WorldInstanceReady observer / GltfMaterialName query
-     / material clone at runtime: no scene-instance or
-     material-edit surface offline; override result baked.
-   - Static upstream scene: yaw swing added for video. *)
-#use "../../tools/hb_geometry.ml";;
+let read_file f =
+  let ic = open_in_bin f in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic; s
 
-let dir = Filename.dirname Sys.argv.(0)
-let pi = 4.0 *. atan 1.0
-let path f = Filename.concat dir f
+let write_file f s =
+  let oc = open_out_bin f in output_string oc s; close_out oc
 
-type vec = float * float * float
-
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
-let scale s (a, b, c) : vec = (s *. a, s *. b, s *. c)
-let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
-let cross (a, b, c) (d, e, f) : vec =
-  (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
-let norm v =
-  let l = sqrt (dot v v) in
-  if l < 1e-12 then failwith "degenerate segment axis"
-  else scale (1. /. l) v
-let mid a b = scale 0.5 (add a b)
-
-(* Ellipsoid segment a->b radius r via hb_geometry
-   (sphere-uv scaled under the axis basis). *)
-let write_segment file a b r =
-  Hb_geometry.segment_scene (path file) a b r 28 18
-
-let header = {|
-# Bevy examples/gltf/edit_material_on_gltf.rs
-# (MIT/Apache upstream): three FlightHelmet scenes at
-# x=-1.25/0/+1.25; WorldInstanceReady observer replaces
-# LeatherPartsMat base_color where ColorOverride present:
-# left RED_300, right GREEN_300, centre original.
-# Camera3d (0,1,2.5)->(0,0.25,0).
-# humanoc form: procedural helmet x3, leather parts carry
-# the exact override colours (baked), rest identical;
-# gentle yaw swing (custom bones+clip, bob pose()/bind())
-# for the video, upstream static. Bevy Y-up -> bob Z-up
-# (x,y,z)->(x,-z,y).
-# BLOCKED: FlightHelmet asset/textures (procedural, flat
-# colours), runtime material edit/observer/name query
-# (result baked, no such surface offline).
-# Regenerate: (cd examples/gltf_edit_material_on_gltf && ocaml gen.ml)
-# Run (480p, 5 s video):
-#   ocaml tools/humanoc.ml render --project examples/gltf_edit_material_on_gltf/gltf_edit_material_on_gltf.humanoc \
-#     --out build/examples/gltf_edit_material_on_gltf --fast --size 854x480 \
-#     --frames 150 --fps 30 --render gltf_edit_material_on_gltf.gif
-|}
-
-(* One helmet centred at x; leather colour (lr,lg,lb);
-   returns part= lines bound to bone [bone]. *)
-let helmet prefix x bone (lr, lg, lb) =
-  let part name mat colour =
-    Printf.sprintf "part=%s_%s:%s_%s.glb:%s:%s:%s"
-      prefix name prefix name mat colour bone
+(* Insert [insert] before the unique [anchor]; loud on
+   zero or multiple anchors (pinned asset changed). *)
+let insert_before_unique src anchor insert =
+  let la = String.length anchor and ls = String.length src in
+  let rec find i acc =
+    if i + la > ls then acc
+    else if String.sub src i la = anchor then find (i + 1) (i :: acc)
+    else find (i + 1) acc
   in
-  write_segment (prefix ^ "_dome.glb")
-    (x, 0., 0.30) (x, 0., 0.62) 0.36;
-  write_segment (prefix ^ "_mask.glb")
-    (x, -0.30, 0.20) (x, -0.30, 0.20) 0.17;
-  write_segment (prefix ^ "_ear_l.glb")
-    (x -. 0.36, 0., 0.42) (x -. 0.36, 0., 0.42) 0.14;
-  write_segment (prefix ^ "_ear_r.glb")
-    (x +. 0.36, 0., 0.42) (x +. 0.36, 0., 0.42) 0.14;
-  write_segment (prefix ^ "_hose1.glb")
-    (x +. 0.14, -0.34, 0.10) (x +. 0.14, -0.34, 0.10) 0.07;
-  write_segment (prefix ^ "_hose2.glb")
-    (x +. 0.26, -0.28, -0.04) (x +. 0.26, -0.28, -0.04) 0.07;
-  write_segment (prefix ^ "_hose3.glb")
-    (x +. 0.34, -0.16, -0.16) (x +. 0.34, -0.16, -0.16) 0.07;
-  Hb_geometry.box_scene (path (prefix ^ "_visor.glb"))
-    (x, -0.30, 0.58) (0.46, 0.16, 0.30) 0.;
-  Hb_geometry.box_scene (path (prefix ^ "_strap.glb"))
-    (x, -0.10, 0.06) (0.56, 0.42, 0.10) 0.;
-  Hb_geometry.box_scene (path (prefix ^ "_ridge.glb"))
-    (x, 0.02, 0.94) (0.16, 0.52, 0.10) 0.;
-  let leather = Printf.sprintf "%.3f,%.3f,%.3f" lr lg lb in
-  [ part "dome" "plastic" "0.42,0.45,0.38";
-    part "visor" "glass" "0.10,0.16,0.22";
-    part "mask" "rubber" "0.25,0.26,0.27";
-    part "ear_l" "leather" leather;
-    part "ear_r" "leather" leather;
-    part "strap" "leather" leather;
-    part "ridge" "leather" leather;
-    part "hose1" "rubber" "0.20,0.20,0.21";
-    part "hose2" "rubber" "0.20,0.20,0.21";
-    part "hose3" "rubber" "0.20,0.20,0.21" ]
+  match find 0 [] with
+  | [ i ] ->
+      String.sub src 0 i ^ insert
+      ^ String.sub src i (ls - i)
+  | hits ->
+      failwith
+        (Printf.sprintf "LeatherPartsMat anchor hits=%d (want 1)"
+           (List.length hits))
 
 let () =
-  (* tailwind RED_300 #fca5a5, GREEN_300 #86efac *)
-  let left = helmet "hl" (-1.25) "helm_l" (0.988, 0.647, 0.647) in
-  let centre = helmet "hc" 0. "helm_c" (0.45, 0.30, 0.18) in
-  let right = helmet "hr" 1.25 "helm_r" (0.525, 0.937, 0.675) in
-  let oc = open_out (path "gltf_edit_material_on_gltf.humanoc") in
-  output_string oc (String.sub header 1 (String.length header - 1));
-  let line s = output_string oc (s ^ "\n") in
-  List.iter line
-    [ "schema=humanoc-project/1";
-      "character_id=611";
-      "topology=bevy-gltf-edit-material-on-gltf/1";
-      "params_hash=gltf_edit_material_on_gltf";
-      "height=1";
-      "rig=custom";
-      "ground=false";
-      "background=0.12,0.12,0.14:0.5";
-      "bone=root:-:0,0,-0.3:0,0,0.7";
-      "bone=helm_l:root:-1.25,0,-0.3:-1.25,0,0.7";
-      "bone=helm_c:root:0,0,-0.3:0,0,0.7";
-      "bone=helm_r:root:1.25,0,-0.3:1.25,0,0.7";
-      "clip=tint";
-      "clipdecl=tint:5";
-      "clippose=tint:helm_l:0,0,-16:0,0,16";
-      "clippose=tint:helm_c:0,0,16:0,0,-16";
-      "clippose=tint:helm_r:0,0,-16:0,0,16";
-      "camera=0,-4.4,1.15:0,0,0.35:45";
-      "light=sun:0.45,0.75,-0.6:1,1,1:2.2";
-      "light=area:0,-3.6,2.2:0,0,0.3:1,1,1:220:5,3" ];
-  List.iter line (left @ centre @ right);
-  close_out oc;
-  print_endline "gltf_edit_material_on_gltf: parts + humanoc written"
+  Bevy_asset.fetch "assets/models/FlightHelmet"
+    [ ("FlightHelmet.gltf", 18511, "4c28b942352dcfcf6c73fdd3d7023f7e");
+      ("FlightHelmet.bin", 3227148, "df18920bf2ceeb0ebe12418cee17f805");
+      ("FlightHelmet_Materials_GlassPlasticMat_BaseColor.png", 217227,
+       "151577847c706bdc6013e2e2ef57ae80");
+      ("FlightHelmet_Materials_GlassPlasticMat_Normal.png", 248241,
+       "11ab59d7e0498410a5c7f2ca4ffcae05");
+      ("FlightHelmet_Materials_GlassPlasticMat_OcclusionRoughMetal.png",
+       289819, "ba8e0e0bc13c68fc7ae046b609d31278");
+      ("FlightHelmet_Materials_LeatherPartsMat_BaseColor.png", 313659,
+       "57608f440f2348720a058d9b0bfbb994");
+      ("FlightHelmet_Materials_LeatherPartsMat_Normal.png", 365647,
+       "7c8d21a0e4f7fbdd8a60fd0d2564a53d");
+      ("FlightHelmet_Materials_LeatherPartsMat_OcclusionRoughMetal.png",
+       335246, "9aba89fa197fbc49d0dc4f8eef6dbdf8");
+      ("FlightHelmet_Materials_LensesMat_BaseColor.png", 244032,
+       "1ecb9b0f5ffd8f622d2232663f082228");
+      ("FlightHelmet_Materials_LensesMat_Normal.png", 1322,
+       "4a3df689dfbc3581bce07631ac441e67");
+      ("FlightHelmet_Materials_LensesMat_OcclusionRoughMetal.png", 183549,
+       "93c3f9c72b405c7cec78644757d55450");
+      ("FlightHelmet_Materials_MetalPartsMat_BaseColor.png", 294185,
+       "3f64bc62c864924468853a9171c8a219");
+      ("FlightHelmet_Materials_MetalPartsMat_Normal.png", 297070,
+       "67cfe304a454c44fcbbbecb859c1241c");
+      ("FlightHelmet_Materials_MetalPartsMat_OcclusionRoughMetal.png",
+       317273, "81d356505ce1cfb21c842f19fbabf965");
+      ("FlightHelmet_Materials_RubberWoodMat_BaseColor.png", 255194,
+       "194943aa67d8ebd204fcd9da78fbffe9");
+      ("FlightHelmet_Materials_RubberWoodMat_Normal.png", 259025,
+       "b4d62794316e542fecad706dbafed690");
+      ("FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png",
+       301613, "fede4016ca9a2693d2c9aa7e357070b5") ];
+  let src = read_file "FlightHelmet.gltf" in
+  (* LeatherPartsMat is the material whose base-colour
+     texture is index 11 in the pinned asset. *)
+  let anchor =
+    "\"baseColorTexture\": {\n                    \"index\": 11"
+  in
+  let variant file factor =
+    write_file file
+      (insert_before_unique src anchor
+         ("\"baseColorFactor\": " ^ factor ^ ",\n                "))
+  in
+  (* RED_300 #fca5a5 and GREEN_300 #86efac, sRGB -> linear. *)
+  variant "FlightHelmet_red.gltf" "[0.972, 0.376, 0.376, 1.0]";
+  variant "FlightHelmet_green.gltf" "[0.238, 0.866, 0.409, 1.0]";
+  print_endline
+    "gltf_edit_material_on_gltf: FlightHelmet + red/green variants ready"
