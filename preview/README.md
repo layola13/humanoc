@@ -1,11 +1,12 @@
 # preview/ — 示例预览画廊（bob 真渲染）
 
-这里是 humanoc 全部示例的静态预览。当前计数（2026-12-30 线2
-缺图回仓后核对）：examples 共 289 目录（288 例有 `main.rt`，
+这里是 humanoc 全部示例的静态预览。当前计数（2026-12-30 线6
+`human_full` 补图后核对）：examples 共 289 目录（288 例有 `main.rt`，
 1 例 `gltf_gltf_extension_mesh_2d` 为 EXCLUDED 登记、无图）；
-`png/<example>.png` 画廊图 287 张，仅 `human_full` 1 例真缺
-（gen.ml 当前失败：cannot open part body_a.glb，待该例修复后
-补渲，不放占位图）；平铺 `preview/<example>.png` 图 9 张
+`png/<example>.png` 画廊图 288 张，有 `main.rt` 的例已全覆盖
+（`human_full` 以 `MPFB_DATA` 指向 mpfb2 CC0 数据跑 gen.ml +
+Extract 等价校验后本地 bob 1.4 真渲染单帧补齐，见下表）；
+平铺 `preview/<example>.png` 图 9 张
 （均为 png/ 已有例的重复）。预览图由 bob 真渲染生成，
 不是截图拼贴，也不是外部模型渲染。
 本轮补图来源：Action render-examples run 1–10 均被新 push
@@ -39,7 +40,7 @@ instabox-port serve preview --port 9101
 然后在浏览器打开：
 
 - <http://localhost:9101/> — 入口页 `index.html`（three.js 画廊，见下）
-- <http://localhost:9101/gallery.html> — 图片画廊：287 张预览图按类别分组，
+- <http://localhost:9101/gallery.html> — 图片画廊：288 张预览图按类别分组，
   可按名字过滤；不依赖 WebGL，是最稳的看图入口
 - <http://localhost:9101/viewer.html> — 独立 GLB 查看器（拖放本地 `.glb`）
 
@@ -58,8 +59,8 @@ instabox-port serve preview --port 9101
 
 ## 内容
 
-- `png/<example>.png` — 287 张 bob 预览图（289 例中 287 例，2 例无图见下）。
-- `gallery.html` — 纯图片画廊（287 图 / 2 例无图），按类别分组、可过滤，
+- `png/<example>.png` — 288 张 bob 预览图（289 例中 288 例，1 例无图见下）。
+- `gallery.html` — 纯图片画廊（288 图 / 1 例无图），按类别分组、可过滤，
   无 WebGL 也能看。
 - `index.html` + `gallery.js` — three.js 交互画廊：加载导出的场景 GLB，
   支持 orbit、动画播放、工程自带相机；无 WebGL 时回退到静态 PNG。
@@ -69,16 +70,22 @@ instabox-port serve preview --port 9101
 - `examples_list.txt` — 289 例清单（画廊生成的数据源）。
 - `logs/` — 每例的抽取（export）与渲染（png）日志。
 
-未出图 2 例（如实标注、不假造图）：
-`gltf_gltf_extension_mesh_2d` 为 2D EXCLUDED 登记（无 main.rt）；
-`human_full` gen.ml 当前失败（cannot open part body_a.glb），
-待该例修复后补渲。`human`/`human_rig`/`human_white`/
-`human_skin`/`showcase_mines` 已于本轮本地 bob 真渲染出图。
+未出图 1 例（如实标注、不假造图）：
+`gltf_gltf_extension_mesh_2d` 为 2D EXCLUDED 登记（无 main.rt）。
+`human_full` 已补图：`MPFB_DATA` 指向 mpfb2 CC0 数据后 gen.ml
+成功（此前 cannot open part body_a.glb 是缺数据供给），Extract
+等价校验 ok（89 语义行），本地 bob 1.4 单帧真渲染 verify ok
+（26 parts, 2 lights），入 `png/human_full.png`；150 帧视频
+verify 仍交 Action（Action 无 MPFB 数据供给时该例登记待数据）。
+`human`/`human_rig`/`human_white`/`human_skin`/`showcase_mines`
+已于此前本地 bob 真渲染出图。
 
 ## 来源与 GLB 不进仓
 
-- 预览图来源：bob 真渲染（`build/bob eval --fast`，工程自身相机/分辨率，
-  动画取第 0 帧），日志在 `logs/<example>.png.log` 可核。
+- 预览图来源：bob 真渲染（默认 `build/bob eval --fast`，工程自身
+  相机/分辨率，动画取第 0 帧），日志在 `logs/<example>.png.log` 可核；
+  例外是下节登记的 5 例 traced 例，`--fast` 画不出其主体，必须走
+  路径追踪（`--spp` / `--no-fast`），不得用 drawn 帧冒充。
 - 场景 GLB 导出物**不进仓**（约 69 MB，生成产物不提交）；需要 three.js
   交互画廊时在本地用 `tools/preview/` 脚本重新生成到 `preview/*.glb`，
   生成后刷新 `index.html` 即可，GLB 本身不要提交。
@@ -90,16 +97,84 @@ instabox-port serve preview --port 9101
 
 ```sh
 tools/preview/render_png.sh <example>   # bob 渲染 -> preview/png/<example>.png
-tools/preview/gen_gallery.sh            # 从 preview/png 重建 gallery.html
-# 新示例还要先把名字加进 preview/examples_list.txt；
-# 本地生成了 GLB 时再跑 tools/preview/gen_index.sh 重建 index.html
+                                        # traced 例自动走路径追踪（见下节）
+ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画廊
+# （tools/preview/gen_gallery.sh 为同义包装；新示例由 gen_gallery.ml
+#   从 examples/ 目录自动收录，不再手改 examples_list.txt；
+#   本地生成了 GLB 时再跑 tools/preview/gen_index.sh 重建 index.html）
 ```
 
 - 同款口径：bob `--fast`、工程自身相机与分辨率、动画第 0 帧，与现有
-  287 张一致；不要用外部渲染、截图或占位图冒充。
+  288 张一致；不要用外部渲染、截图或占位图冒充。traced 例同款指
+  相机/分辨率/帧号同款、渲染模式按注册口径走路径追踪（下节），
+  不是强行 `--fast`。
 - 出不了图的（缺外部数据、抽取不确定等）要在本文件「未出图」一节如实
   登记原因，画廊里标 failed，不要留空冒充完成。
 - 改动已有示例导致画面变化时，同样重渲该例预览图并更新画廊。
+
+## traced 例登记（须 `--no-fast` / `--spp`，非 `--fast`）
+
+下列 5 例的注册渲染是 bob 路径追踪：`--fast`（drawn）画不出其
+主体，drawn 预览图等于没图。注册口径的源头是各例
+`examples/<example>/<example>.humanoc` 头注（与 `main.rt` 同步）；
+`tools/preview/traced_examples.txt` 是其镜像注册表，
+`tools/preview/render_png.sh` 据此自动选模式（`--list-traced`
+可查清单；对登记例显式 `--fast` 会被脚本拒绝，不静默降级）。
+新例若在 `.humanoc` 头注注册 `--spp`/`--no-fast`，必须同节登记
+进注册表与本表；反之不得只登记注册表而头注未注册。
+
+| 例 | `--fast` 缺什么 | 注册口径 | 现 `png/` 图状态（据 `logs/<example>.png.log`） |
+|---|---|---|---|
+| [depth_of_field](../examples/depth_of_field/) | 无镜头模糊，bob 警告、verify fail-close | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
+| [motion_blur](../examples/motion_blur/) | 无运动模糊，bob 警告、verify fail-close | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
+| [ssao](../examples/ssao/) | 无遮蔽（真 AO 是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
+| [ssr](../examples/ssr/) | 无反射（真反射是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
+| [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 640×800 spp16 图已有；但顶部校准改动（bloom）待更新，旧图不代表新画面 |
+
+重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
+不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：
+
+```sh
+# 前置：Extract 工程在 build/examples_rattle/<example>/（缺则先抽取）
+ocaml examples_rattle/build_example.ml <example>
+# 预览静帧 -> preview/png/<example>.png（模式由注册表自动选）
+tools/preview/render_png.sh --force depth_of_field
+tools/preview/render_png.sh --force motion_blur
+tools/preview/render_png.sh --force ssao
+tools/preview/render_png.sh --force ssr
+tools/preview/render_png.sh --force --spp 16 volumetric_fog
+#   volumetric_fog 注册口径无 --spp（bob 默认）；--spp 16 是与现图
+#   同款的质量档，省略则按注册口径默认 spp。先 --dry-run 可只看
+#   模式与 bob argv 不渲染。
+ocaml tools/preview/gen_gallery.ml   # 重渲后重建画廊并更新本表状态
+```
+
+150 帧视频 verify 同理沿用注册口径（`render` 子命令默认即非
+`--fast`，切勿加 `--fast`；`example` 子命令默认 `--fast`，必须
+显式 `--no-fast`/`--spp`）：
+
+```sh
+ocaml tools/humanoc.ml example depth_of_field --spp 2 --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example motion_blur    --spp 2 --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example ssao           --spp 2 --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example ssr            --spp 2 --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example volumetric_fog --no-fast --size 854x480 --frames 150 --fps 30
+# 等价直渲（.humanoc 头注原命令）：ocaml tools/humanoc.ml render
+#   --project examples/<example>/<example>.humanoc
+#   --out build/examples/<example> --spp 2 --size 854x480
+#   --frames 150 --fps 30 --render <example>.gif
+#   （volumetric_fog 去掉 --spp 2）
+```
+
+Action 口径残余（本节只登记、不改 workflow）：render-examples
+workflow 是否已逐例读本注册表以 `docs/RENDER_CI.md` 已知口径
+登记为准（登记时为统一 `--fast`、未读注册表）。未落地前后果
+分两类：depth_of_field/motion_blur 在 Action
+verify fail-close 如实变红；ssao/ssr/volumetric_fog 的 `--fast`
+不 fail-close，Action 图/视频会过 verify 但无主体（无遮蔽/
+反射/光束），回仓时不得冒充 traced 图。workflow 逐例口径表
+落地前，这 5 例的预览图与视频以本地 traced 重渲为准并在本表
+注明来源。
 
 ## 本地登记（main.rt 完成例）
 
@@ -117,3 +192,4 @@ tools/preview/gen_gallery.sh            # 从 preview/png 重建 gallery.html
 | [part_transforms](../examples/part_transforms/) | ![part_transforms](png/part_transforms.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
 | [human_white](../examples/human_white/) | ![human_white](png/human_white.png) | 整身白模单皮，本地 bob 单帧真渲染 verify ok；Action 无 MPFB 数据 |
 | [human_skin](../examples/human_skin/) | ![human_skin](human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
+| [human_full](../examples/human_full/) | ![human_full](png/human_full.png) | 单皮+眼球/牙/头发槽位，`MPFB_DATA` 供给后 gen.ml + Extract 等价 ok（89 语义行），本地 bob 1.4 单帧真渲染 854x480 verify ok（26 parts, 2 lights）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
