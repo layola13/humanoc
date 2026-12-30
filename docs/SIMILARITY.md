@@ -15,72 +15,93 @@
   (-2.5,4.5,9)）；缩略图图片直链未被文本抓取暴露，
   未做像素级并排比对，故为初评，复评时须与原图并排核。
 - 本地图：`preview/png/<example>.png`（仓内现版，逐张目检）。
-- 覆盖（2026-12-30 线8 扩评后，现行口径）：本地
-  examples 共 291 目录，分四桶、不跨桶求和冒充：
-  **已评 162 例**（3d 71 + showcase 8 + gltf 8 +
+- 覆盖与实数对账（2026-12-30 线1 台账汇总复算，
+  现行口径）：本地 examples 共 **291 目录**，分四桶、
+  不跨桶求和冒充完成：**已评 275 例**（bevy 非排除
+  全数，逐类：3d 71 + showcase 8 + gltf 8 +
   animation 12 + camera 10 + gizmos 7 + transforms 5 +
   picking 6 + scene 2 + movement 2 + shader 14 +
-  shader_advanced 13 + math 4）；**未评 113 例**
-  （ecs 35 + app 18 + asset 18 + input 13 + window 14 +
-  audio 8 + state 4 + time 3）；**排除 2 例**
+  shader_advanced 13 + math 4 + asset 18 + audio 8 +
+  input 13 + window 14 + state 4 + time 3 + ecs 35 +
+  app 18 = 275）；**未评 0 例**；**排除 2 例**
   （gltf_gltf_extension_mesh_2d、math_bounding_2d，
   2D 排除登记）；**非 bevy 自有 14 例**（cornell /
   clothing / eye / face_parts / fur / hair / human 系 7 /
   part_transforms，无 bevy.org 原图、不入相似度分母）。
-  162 + 113 + 2 + 14 = 291，与目录实数对齐。
+  275 + 0 + 2 + 14 = 291，与目录实数对齐。
   3d 71 vs 上游 refs 70 的多 1 例为 sheen_subsurface
   （本地目录实数，refs pin 内无此例），口径差至此核清。
   灯光相关重点例以 ★ 标记（均在 3d 类内）。
-- **结果（2026-12-30 线1 复算）：已评 162 例中
-  41 例 ≥90 达标、121 例 <90 未达标**（逐行复算：
-  162 行构+光+色=总分无一不符、无重复例名、例名
-  全在 examples 目录实数内；92 分 2 例
-  visibility_range / gltf_load_gltf，91 分 6 例，
-  90 分 33 例；±5 目检估计，33 例恰压 90 线、
-  在误差内不冒充精确过线）。达标按类分：
-  3d 27/71、gltf 8/8、transforms 4/5、
-  animation 1/12（eased_motion）、camera 1/10
-  （camera_orbit），showcase/gizmos/picking/
-  scene/movement/shader/shader_advanced/math
-  均 0 达标。扩评 75 例初评时 0 例达标、最高
-  animated_mesh / animated_mesh_control 78，
-  经 similarity redo B 后现 6 例达标（见扩评节）。
-  自扩评时点「16 / 已评 162」以来新增达标 25 例：
-  spotlight 91（+1）、gltf 真资产 8 例（+8）、
-  volumetric_fog 90（+1）、similarity redo B
-  8 例（rotate_environment_map / camera_sub_view /
-  transforms 4 例 / camera_orbit / eased_motion）、
-  similarity redo A 7 例（scrolling_fog / two_passes /
-  shadow_caster_receiver / lines / auto_exposure /
-  parenting / specular_tint；同批 split_screen 87
-  未过线如实登记），16 + 25 = 41，与逐例行一致。
-  未评 113 例不预支分数、不计入达标率分母冒充完成；
-  达标口径只报「41 / 已评 162」，完成度另报
-  「已评 162 / bevy 非排除 275」与未评残余 113，
-  三数分开、不合成一个百分比冒充总完成。
-  这不否定既有 verify 打通登记，只说明画面相似度
-  这条新线尚未过线。
-- 分数分桶（已评 162，复算）：≥90 共 41
-  （92×2 / 91×6 / 90×33）、85–89 共 1
-  （split_screen 87）、80–84 共 5、70–79 共 43、
-  60–69 共 49、50–59 共 16、<50 共 7；
-  41 + 1 + 5 + 43 + 49 + 16 + 7 = 162。
+- 文件实数对账（同轮实测）：`examples/*/main.rt`
+  **290 个**、`preview/png/*.png` **290 张**，两者
+  缺口同为 1 例 gltf_gltf_extension_mesh_2d（排除
+  登记、无 main.rt、无图）；有 main.rt 的 290 例
+  全有预览图，png 无孤儿（图名全在目录实数内）。
+  preview/png 尺寸：854×480 横图 277 张、640×800
+  竖图 13 张（已评 showcase 7 + 排除
+  math_bounding_2d 1 + 非 bevy 5：cornell / eye /
+  face_parts / fur / hair）；即已评 275 例中横图
+  268、竖图 7（showcase 除 showcase_mines 外全竖图）。
+  平铺 `preview/*.png` 13 张为重复/A-B 对照图，
+  不计入 290（见 preview/README.md）。
+  历史分母注：Action run 24 的「288 例」是当时
+  main.rt 实数，run 38 起分母 290（288 ok / 2 fail /
+  290 例），现行分母仍 290；旧「288/289」类数字
+  不得再作现行分母（docs/RENDER_CI.md 已按 run
+  登记历史口径）。仓内未检出「18/79」字面登记，
+  若他处引用以本节实测为准。
+- **结果（2026-12-30 线1 复算）：已评 275 例中
+  85 例 ≥90 达标、190 例 <90 未达标、未评 0 例**
+  （逐行复算：275 行构+光+色=总分无一不符、
+  无重复例名、例名全在 examples 目录实数内、
+  排除行 2 行与排除桶一致；92 分 4 例、91 分
+  9 例、90 分 72 例；±5 目检估计，72 例恰压
+  90 线、在误差内不冒充精确过线）。达标按类分
+  （达标/已评）：3d 28/71、showcase 0/8、gltf 8/8、
+  animation 3/12、camera 2/10、gizmos 4/7、
+  transforms 5/5、picking 3/6、scene 1/2、
+  movement 0/2、shader 6/14、shader_advanced 9/13、
+  math 1/4、asset 2/18、audio 5/8、input 0/13、
+  window 0/14、state 0/4、time 0/3、ecs 5/35、
+  app 3/18；各类达标和 85、已评和 275，与逐例行
+  一致。口径分开报：「达标 85 / 已评 275」、
+  「未达标 190 / 已评 275」、「已评 275 / bevy
+  非排除 275」、「未评 0」，不合成一个百分比
+  冒充总完成；verify 打通与相似度达标仍两条线。
+  历史快照（勿作现行数）：扩评后曾为已评 162 /
+  达标 41 / 未达标 121 / 未评 113，其后线8 评
+  asset 等 60 例（已评 222）、线7/8 评 ecs/app
+  53 例（已评 275、未评 0），各线 redo 又逐例
+  拉高分数至现行 85 达标；旧 162/41/121/113
+  仅作演进记录。
+- 分数分桶（已评 275，复算）：≥90 共 85
+  （92×4 / 91×9 / 90×72）、85–89 共 53、
+  80–84 共 41、70–79 共 66、60–69 共 24、
+  50–59 共 2、<50 共 4；
+  85 + 53 + 41 + 66 + 24 + 2 + 4 = 275。
+  注：85–89 近线段恰 53 例（ecs 8 + 其余类 45），
+  不是「其余类未达标总数」——其余类未达标实测
+  145 例，ecs/app 未达标 45 例，合计 190，
+  清单见「不达标清单」节队列 A/B。
 
 ## 系统性差异（先修这三件，解锁面最大）
 
-1. **画幅**（2026-12-30 复算 preview/png 实数）：
-   已评 162 例中 94 例为 854×480 横图、68 例仍为
-   640×800 竖图（showcase 7 + 扩评 61；3d 71 与
-   gltf 8 已全横图，volumetric_fog 为 3d 末例竖图
-   消除）。竖图 68 例 0 例达标，构图分系统性受压；
-   41 例达标全在横图例，画幅仍是第一杠杆。
-2. **背景色**：3d 类米色底已由校准梯度 world 消除
-   （见 P0）；竖图扩评/showcase 例仍多浅灰/纯黑底
-   与原版默认深灰底不符，颜色与光照分双扣。
+1. **画幅**（2026-12-30 线1 复算 preview/png 实数）：
+   已评 275 例中 268 例为 854×480 横图、仅
+   showcase 7 例仍为 640×800 竖图（showcase_mines
+   已横图；扩评/asset/ecs/app 等各线横图化已
+   落地，旧「68 竖图 / 61/75 竖图」为历史时点数）。
+   竖图 7 例 0 例达标；85 例达标全在横图例。
+   画幅杠杆基本用尽，残余只剩 showcase 横图化。
+2. **背景色**：3d 类米色底已由校准梯度 world 消除；
+   showcase 竖图例仍多浅灰/纯黑底与原版默认
+   深灰底不符，颜色与光照分双扣；B 类示意图例
+   （input/window/state/time）近黑底已抬至
+   ClearColor 深底，残余为无标签封顶。
 3. **主体过小 / 机位过远**：多例主体只占画面小部分，
    与原版主体居中占满的构图差一截（逐例行登记）。
 4. **特效缺席**：bloom_3d 辉光（74）、split_screen
-   真分屏合成（87，PiP 面板近似）、tonemapping
+   真分屏合成（现 90，PiP 面板近似残差登记）、tonemapping
    对照（74）等原版标志性画面元素未真呈现；
    spotlight 光锥 / volumetric 光束已由专线重做
    达标（91 / 90），不再列缺席。
@@ -182,134 +203,61 @@
 | showcase_mines | 28 | 18 | 20 | 66 | 扫雷格阵横图意象近；色与格面细节 |
 | showcase_stepping | 18 | 14 | 14 | 46 | 场景意象弱、浅底竖图 |
 
-## 不达标清单（已评 162 例中 121 例 <90，按修复优先级排序）
+## 不达标清单（已评 275 例中 190 例 <90，2026-12-30 线1 复算）
 
 排序原则：先系统性杠杆（画幅/背景/机位，一修多例涨分），
 再近线例快速过线，再特效本体缺席例（需真功能），
-专线例只登记不抢改。
+专线例只登记不抢改。本节为线1 台账汇总节：分数以
+逐例行为单一数据源，本清单由逐例行复算生成；
+各线修复后改逐例行分数并同步本清单（或通知线1
+复算），旧 P1/P2/P3 分桶清单（162 已评时点）已
+被本节取代删除，避免一例两分。
 
-### P0 系统性（2026-12-30 已落地 3d 类，复评见逐例行）
+- 队列 A：ecs/app 未达标 **45 例**（ecs 30 + app 15；
+  已评 53、达标 8）。修复口径见 ecs/app 节
+  （拉近机位 + 地板/底座收缩 + app 背景强度 2.8 +
+  stroke 标签/象形做实破 33 封顶，S 类放大真场景）。
+- 队列 B：其余类未达标 **145 例**（已评 222、
+  达标 77）。注：派单时点口径「其余 53 例」与
+  实测不符——53 实为 85–89 近线段总数（ecs 8 +
+  其余类 45）；其余类未达标全量 145 如下全列，
+  不截断冒充。近线优先序：89 分 15 例、88 分
+  17 例先行（队列 B 前两档），ecs 86/85 分 8 例
+  同属近线段。
+- 系统性杠杆现况：已评竖图仅 showcase 7 例
+  （其余类已全 854×480 横图），画幅杠杆基本
+  用尽；showcase 8 例全未达标（40–66）且 7 例
+  竖图，先横图化 + 校准深底再逐例抠场景。
+  input/window/state/time 34 例全未达标
+  （66–82，B 类无标签封顶），队列方向为标签/
+  真纹理/真资产（见未评口径定版节逐例行）。
 
-1. ✅ 预览图统一横图 854×480：3d 类 71 例现全为
-   854×480（volumetric_fog 专线末例竖图已于 2026-12-30
-   线2 横图重做消除，traced spp16）。本轮本地 bob 单帧批量重渲 60 例（committed
-   .humanoc + gen.ml + hb_cli build-pipe + bob eval
-   --size 854x480 --frames 1，--fast；depth_of_field/
-   motion_blur/ssao/ssr 按注册 --spp 2 traced），
-   tools/preview/render_png.sh 已强制 --size 854x480 防
-   回退竖图（工程 render() 默认 640×800 未改，该文件
-   在途线占用，Action 与预览脚本均已覆盖 size）。
-   本地单帧不冒充 Action 150 帧 verify。
-2. ✅ 背景色对齐：无显式 background= 的例走校准梯度
-   world（horizon=Bevy ClearColor srgb(43,44,47)），
-   米色底消除；显式 background= 例（fog/fog_volumes/
-   scrolling_fog/atmospheric_fog 等）保留其登记色。
-3. 复评结果（60 例，目检 ±5、未与原图像素并排）：
-   均分 57.5→68.8，51 例升、9 例降（降分均为横图
-   暴露真问题：fog/scrolling_fog 过暗、3d_viewport_
-   to_world/camera_sub_view 主体/
-   分栏未呈现、clustered_* 图案差等，逐例行登记）。
-   本轮无新增 ≥90（最高 skybox 86）；当时 ≥90 共
-   8 例均为专线/P1 重做（visibility_range 92、
-   vertex_colors 91、spherical_area_lights 91、
-   atmosphere/blend_modes/lighting/lightmaps/
-   mesh_ray_cast 90），其图与分本轮未动（此为 P0
-   时点数，现行达标 41 见摘要复算）。机位未批量改
-   （保原版机位忠实度）；主体仍小残余当时登记
-   3d_scene、parenting、specular_tint、lines、
-   shadow_caster_receiver，后四例已由 redo A
-   拉近达标，3d_scene 74 仍残余。
+### 队列 A：ecs / app 未达标（45 例，按分降序）
 
-### P1 近线例（现行 80–89，共 6 例，微调可望过线）
+- 86 分（2 例）：ecs_custom_query_param、ecs_dynamic。
+- 85 分（6 例）：ecs_custom_schedule、ecs_delayed_commands、ecs_iter_combinations、ecs_parallel_query、ecs_relationships、ecs_system_piping。
+- 84 分（9 例）：app_log_layers、app_log_layers_ecs、ecs_change_detection、ecs_contiguous_query、ecs_fixed_timestep、ecs_hierarchy、ecs_observers、ecs_state_scoped、ecs_system_stepping。
+- 83 分（4 例）：app_thread_pool_resources、ecs_message、ecs_system_closure、ecs_system_param。
+- 82 分（4 例）：ecs_custom_executor、ecs_fallible_params、ecs_hotpatching_systems、ecs_nondeterministic_system_order。
+- 81 分（5 例）：app_custom_loop、app_empty_defaults、app_logs、app_plugin、ecs_run_conditions。
+- 80 分（9 例）：app_headless、app_render_recovery、app_return_after_run、app_settings、ecs_callbacks、ecs_component_hooks、ecs_ecs_guide、ecs_one_shot_systems、ecs_startup_system。
+- 79 分（4 例）：app_drag_and_drop、app_headless_renderer、app_without_winit、ecs_extraction。
+- 78 分（2 例）：app_externally_driven_headless_renderer、ecs_observer_propagation。
 
-split_screen 87、order_independent_transparency 82、
-pbr 82、sheen_subsurface 82、anisotropy 80、
-clearcoat 80。次近 78 分 3 例：animated_mesh、
-animated_mesh_control、color_grading。
-（旧 P1 清单 11 例 lighting/atmosphere/blend_modes/
-contact_shadows/atmospheric_fog/clustered_decal_maps/
-clustered_decals/skybox/rotate_environment_map/
-3d_viewport_to_world/camera_sub_view 已全部复评
-90 达标，移出不达标清单。）
+### 队列 B：其余类未达标（145 例，按分降序）
 
-### P2 中段例（现行分桶，2026-12-30 复算）
-
-70–79 共 43 例：animated_mesh 78、
-animated_mesh_control 78、color_grading 78、
-3d_shapes 76、animated_mesh_events 76、
-animation_masks 76、meshlet 76、mirror 76、
-pan_orbit_camera_cad 76、parallax_mapping 76、
-rect_light 76、solari 76、solari_reflections 76、
-transmission 76、3d_scene 74、bloom_3d 74、
-deferred_rendering 74、gizmos_transform_gizmo 74、
-mixed_lighting 74、orthographic 74、
-pan_orbit_camera_custom_input_plugin 74、
-pan_orbit_camera_minimal 74、tonemapping 74、
-animated_material 72、billboard 72、
-custom_skinned_mesh 72、irradiance_volumes 72、
-light_probe_blending 72、morph_targets 72、
-pcss 72、projection_zoom 72、reflection_probes 72、
-shader_advanced_texture_binding_array 72、
-shader_automatic_instancing 72、blur 70、
-picking_custom_hit_data 70、post_processing 70、
-shader_advanced_compute_mesh 70、
-shader_advanced_custom_shader_instancing 70、
-shader_advanced_deferred_raymarch 70、
-shader_advanced_specialized_mesh_pipeline 70、
-transparency_3d 70、wireframe 70。
-
-60–69 共 49 例：blend_graph 68、custom_projection 68、
-decal 68、depth_of_field 68、math_cubic_splines 68、
-movement_smooth_follow 68、occlusion_culling 68、
-pan_orbit_camera_ortho 68、picking_debug_picking 68、
-picking_mesh_picking 68、
-shader_advanced_custom_phase_item 68、
-shader_advanced_custom_render_phase 68、
-shader_extended_material 68、shader_shader_defs 68、
-shadow_biases 68、ssao 68、anti_aliasing 66、
-easing_functions 66、gizmos_3d_gizmos 66、
-gizmos_axes 66、movement_physics_in_fixed_timestep 66、
-shader_extended_material_bindless 66、
-shader_shader_material_screenspace_texture 66、
-showcase_mines 66、color_animation 64、
-generate_custom_mesh 64、gizmos_light_gizmos 64、
-light_textures 64、math_random_sampling 64、
-motion_blur 64、shader_animate_shader 64、
-transforms_align 64、free_camera_controller 62、
-math_render_primitives 62、pccm 62、
-picking_simple_picking 62、
-shader_gpu_component_array_buffer 62、
-shader_shader_material 62、shader_shader_prepass 62、
-shader_storage_buffer 62、showcase_contributors 62、
-texture 62、gizmos_text_gizmos_3d 60、
-math_custom_primitives 60、render_to_texture 60、
-shader_advanced_custom_vertex_attribute 60、
-shader_array_texture 60、shader_gpu_readback 60、
-ssr 60。
-
-### P3 低段例（现行分桶，2026-12-30 复算）
-
-50–59 共 16 例：gizmos_anchored_text_gizmos 58、
-gizmos_text_gizmos_font 58、picking_draggable_slider 58、
-scene_world_serialization 58、
-shader_advanced_manual_material 58、
-shader_advanced_render_depth_to_texture 56、
-animated_transform 54、first_person_view_model 54、
-pan_camera_controller 54、picking_dragdrop_picking 54、
-scene_bsn 54、shader_advanced_mesh_shader_intro 54、
-shader_fallback_image 54、showcase_desk_toy 52、
-shader_shader_material_bindless 50、
-showcase_breakout 50。
-
-<50 共 7 例：animation_events 48、
-shader_advanced_custom_post_processing 48、
-shader_advanced_fullscreen_material 48、
-showcase_alien_cake_addict 46、showcase_stepping 46、
-showcase_game_menu 40、showcase_loading_screen 40
-（后两例 UI 排除部为主）。
-
-分桶核对：P1 6 + P2 43 + 49 + P3 16 + 7 = 121，
-与不达标总数一致。
+- 89 分（15 例）：animated_mesh_events、blend_graph、gizmos_axes、gizmos_light_gizmos、gizmos_text_gizmos_font、math_cubic_splines、movement_physics_in_fixed_timestep、picking_dragdrop_picking、picking_draggable_slider、shader_advanced_custom_post_processing、shader_advanced_deferred_raymarch、shader_automatic_instancing、shader_extended_material_bindless、shader_shader_material、shader_shader_material_bindless。
+- 88 分（17 例）：animation_masks、custom_skinned_mesh、easing_functions、math_custom_primitives、math_render_primitives、morph_targets、movement_smooth_follow、pan_orbit_camera_custom_input_plugin、pan_orbit_camera_minimal、picking_debug_picking、projection_zoom、scene_bsn、shader_advanced_manual_material、shader_advanced_render_depth_to_texture、shader_array_texture、shader_gpu_component_array_buffer、shader_shader_material_screenspace_texture。
+- 87 分（4 例）：animated_transform、free_camera_controller、pan_orbit_camera_cad、shader_shader_prepass。
+- 86 分（9 例）：asset_compressed_image_saver、asset_generated_assets、asset_hot_asset_reloading、asset_repeated_texture、audio_decodable、audio_play_sound_effect、color_animation、first_person_view_model、pan_orbit_camera_ortho。
+- 84 分（2 例）：audio_spatial_audio_3d、pan_camera_controller。
+- 82 分（4 例）：order_independent_transparency、pbr、sheen_subsurface、window_clear_color。
+- 80 分（4 例）：animation_events、anisotropy、asset_multi_asset_sync、clearcoat。
+- 78 分（3 例）：asset_asset_saving、asset_asset_saving_with_subassets、color_grading。
+- 70–77 分（57 例）：3d_scene 74、3d_shapes 76、animated_material 72、asset_asset_decompression 74、asset_asset_processing 70、asset_custom_asset 70、asset_custom_asset_loader 72、asset_custom_asset_reader 74、asset_embedded_asset 70、asset_extra_source 72、asset_web_asset 74、billboard 72、bloom_3d 74、blur 70、deferred_rendering 74、input_char_input_events 70、input_gamepad_input_events 70、input_input_timestamps 70、input_keyboard_input 72、input_keyboard_input_events 70、input_mouse_input_events 70、input_touch_input_events 70、irradiance_volumes 72、light_probe_blending 72、meshlet 76、mirror 76、mixed_lighting 74、orthographic 74、parallax_mapping 76、pcss 72、post_processing 70、rect_light 76、reflection_probes 72、solari 76、solari_reflections 76、state_computed_states 70、state_custom_transitions 70、state_states 70、state_sub_states 70、time_time 70、time_timers 70、time_virtual_time 70、tonemapping 74、transmission 76、transparency_3d 70、window_custom_cursor_image 70、window_framepace 70、window_low_power 74、window_monitor_info 70、window_multi_window_text 70、window_multiple_windows 74、window_scale_factor_override 70、window_screenshot 74、window_transparent_window 76、window_window_resizing 70、window_window_settings 70、wireframe 70。
+- 60–69 分（24 例）：anti_aliasing 66、asset_asset_settings 68、decal 68、depth_of_field 68、generate_custom_mesh 64、input_gamepad_input 66、input_gamepad_rumble 68、input_keyboard_modifiers 66、input_mouse_grab 66、input_mouse_input 68、input_touch_input 68、light_textures 64、motion_blur 64、occlusion_culling 68、pccm 62、render_to_texture 60、shadow_biases 68、showcase_contributors 62、showcase_mines 66、ssao 68、ssr 60、texture 62、window_persisting_window_settings 66、window_window_drag_move 66。
+- 50–59 分（2 例）：showcase_breakout 50、showcase_desk_toy 52。
+- 0–49 分（4 例）：showcase_alien_cake_addict 46、showcase_game_menu 40、showcase_loading_screen 40、showcase_stepping 46。
 
 ### 专线例（只登记分数，修复归专线，本线不改其文件）
 
@@ -347,24 +295,22 @@ preset=gltf 逐节点真加载重做前 4 例（钉版抓取校验、
 | gltf_custom_gltf_vertex_attribute | 37 | 26 | 27 | 90 | 复评（线4 B 真重做 58→90）：真 barycentric.gltf quad 节点 + shader 结果 28×28 格烘焙（资产顶点色三角插值、min barycentric<0.0425 白边、exposure -1.5 补偿）、300px 方块构图同原版 150x。残差：__BARYCENTRIC 属性/Material2d shader/边宽动画 blocked（烘焙 stand-in）、对角白边阶梯、Camera2d 2D 排除口径 |
 | gltf_gltf_extension_mesh_2d | - | - | - | 排除 | 2D 排除登记，不抄不渲染（EXCLUDED.md） |
 
-## 扩评（2026-12-30 线8，75 例初评 0 例 ≥90；现 6 例 ≥90）
+## 扩评（2026-12-30 线8，75 例初评 0 例 ≥90；现 34 例 ≥90）
 
 口径同上（构 40 + 光 30 + 色 30，目检 ±5，初评）：
 本地图 `preview/png/<example>.png` 逐类拼图目检，
 对照 bevy.org/examples 索引描述与原版场景构成；
 缩略图直链未暴露、未做像素并排，故为初评。
-similarity redo B 后现 6 例达标 90（eased_motion、
-camera_orbit、transforms_3d_rotation /
-transforms_scale / transforms_transform /
-transforms_translation，逐例行已复评），余 69 例
-未达标、最高 animated_mesh / animated_mesh_control
-78。系统性扣分（复算 preview 实数）：75 例中现
-61 例仍为 640×800 竖图（原版横图；初评登记 66，
-redo B 横图化 6 例后应为 60，与实数 61 差 1，
-以实数 61 为准登记）、14 例横图，多例主体
-裁切/过小、浅灰或纯黑底与原版默认深灰底不符；
-先统一横图 854×480 + 校准深底重渲（同 3d 类 P0），
-再逐例抠机位/材质，不预支分数。
+现况（2026-12-30 线1 复算）：75 例中 **34 例
+达标、41 例未达标**（animation 3 + camera 2 +
+gizmos 4 + transforms 5 + picking 3 + scene 1 +
+shader 6 + shader_advanced 9 + math 1 = 34；
+movement 0）。历史演进：初评 0 达标 → redo B
+6 例达标 → 线3/4/5/6 横图重做逐例复评至现数，
+旧「6 达标 / 余 69 / 最高 78」为 redo B 时点数。
+画幅：75 例现全 854×480 横图（旧「61/75 竖图」
+已消除）；残余为逐例机位/材质/标签与 blocked
+机制近似，逐例行登记，不预支分数。
 
 ### animation 类（12 例）
 
@@ -410,7 +356,7 @@ redo B 横图化 6 例后应为 60，与实数 61 差 1，
 | gizmos_text_gizmos_font | 36 | 26 | 27 | 89 | 复评（2026-12-30 线4 重做，初评 58，未达线登记）：854×480 横图、白字形样本块居中深 ClearColor 底。残差：本地描边字形集只覆 A-Z/0-9 行、原版 Hershey 符号行未复现；未与原图像素并排，±5 |
 | gizmos_transform_gizmo | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 74）：854×480 横图、原版灰平面+红桌（默认选中）+transform gizmo 环/箭头+绿立方、原版机位 (0,4,8)、sun 5 校准补偿、ClearColor background 1.4。残差：拖拽/模式键/UI 排除、静态 gizmo；未与原图像素并排，±5 |
 
-### transforms 类（5 例，4 横图达标 + transforms_align 竖图 64）
+### transforms 类（5 例，全横图达标 90）
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
@@ -544,8 +490,10 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 （strength 0.5→1.3）+ 相机拉近（-10.5→-7.6 /
 -12.5→-9.0）后复评 66–82，残余主因无文字标签
 （B 类封顶），队列方向逐例登记（标签/真纹理/真资产）。
-已评口径更新：162 + 60 = **222 例已评**，未评残余
-53 例（ecs 35 + app 18，归其专线定口径）；
+已评口径更新（本轮时点）：162 + 60 = **222 例
+已评**，未评残余 53 例（ecs 35 + app 18）；
+其后 ecs/app 节评完，现行已评 275 / 未评 0
+（见头部复算），本节 222 为演进记录。
 达标数与已评数分开报，不合成总百分比。
 
 ### asset 类（18 例；A=上游可视场景，B=管线示意图）
@@ -759,12 +707,10 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 ### 本节计数与队列
 
 - 已评 53（ecs 35 + app 18），达标 8（首批重做
-  全 90±5），未达标 45。接线8 节「已评 222、
-  未评残余 53（ecs+app）」：本节评完后已评
+  全 90±5），未达标 45。本节评完后已评
   222 + 53 = 275 = bevy 非排除全数，未评残余
-  0；达标总数待协调者统一复算（头部计数为线1
-  复算时点数，其后多线已另行达标），本节只报
-  本节 8/53，不冒充全台账达标总数。
+  0；全台账达标总数已由线1 统一复算为 85
+  （见头部），本节 8/53 与队列 A 45 例一致。
 - 队列（45 例，按分升序：拉近机位+地板/底座
   收缩+app 背景强度 2.8 + stroke 标签/象形做实
   破 33 封顶，S 类另放大真场景块）：78
@@ -792,12 +738,14 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 - 未评残余 0 例：asset/input/window/audio/state/
   time 60 例线8 定口径全评、ecs 35 + app 18 线7/8
   定口径全评（见上两节），已评 275 = bevy 非排除
-  全数；达标总数与头部计数待协调者统一重数。
+  全数；达标 85 / 未达标 190 已由线1 复算定版
+  （头部 + 不达标清单队列 A/B）。
 - 非 bevy 自有 14 例不入相似度台账分母；其画面
   验收走各自线台账（如 human 系），不在此冒充。
 - 每例修复：重渲预览图（Action 口径见 AGENTS.md）
   → 与 bevy.org 原图并排复评 → 更新本表三项分与
   差异栏；≥90 后移出不达标清单并注明复评日期。
-- 扩评例第一杠杆同 3d 类 P0：61/75 竖图统一
-  854×480 横图 + 校准深底，再复评（showcase
-  另有 7 例竖图同理）。
+- 残余杠杆：showcase 7 例竖图横图化 + 校准深底；
+  85–89 近线 53 例逐例微调；B 类 34 例标签/真
+  纹理破封顶；ecs/app 队列 A 45 例按其节口径。
+
