@@ -425,14 +425,25 @@ let () =
   in
   run_in_env example_dir gen_env [ "ocaml"; "gen.ml" ];
   let staged = ref 0 in
+  let staged_assets = ref 0 in
   Array.iter
     (fun f ->
       if Filename.check_suffix f ".glb" then begin
         copy_file (Filename.concat example_dir f) (Filename.concat out_dir f);
         incr staged
+      end
+      else if
+        Filename.check_suffix f ".png" || Filename.check_suffix f ".hdr"
+      then begin
+        (* texture= picture assets (gen.ml-generated, never
+           committed) stage beside the extract like GLB parts,
+           or the render's #hb-asset manifest cannot find them. *)
+        copy_file (Filename.concat example_dir f) (Filename.concat out_dir f);
+        incr staged_assets
       end)
     (Sys.readdir example_dir);
-  Printf.printf "staged %d GLB parts beside %s\n%!" !staged extracted;
+  Printf.printf "staged %d GLB parts + %d texture assets beside %s\n%!"
+    !staged !staged_assets extracted;
   (* 5. Real bob render of the extracted project, 480p 5 s. *)
   if render then begin
     let render_dir =
