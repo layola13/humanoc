@@ -259,3 +259,35 @@ tonemapping 的已提交 `.humanoc` 由 gen.ml 以 `%.3f` 写色值
 再生仍写 `%.3f`，改已提交文件会被再生覆盖），或 host
 `fmt_num` 改固定三位小数（会影响已迁例的等价面，须全量
 复核）。修复后两例应以统一入口重跑验收再记 exit 0。
+
+## 迁移台账：B 组（d–f，47 例）
+
+2026-12-30 接替线核对：d–f 共 47 例 `main.rt` 已全部在仓
+（`88df762` 46 例 decal..fur + fog 先行 `af9ee46`），无尚缺
+例，不重做。`gen.ml` 全面改用 `hb_geometry`
+（`4bcdd85` ecs_* 35 + eased/first_person/fur/free_camera、
+`ec65cf1` decal/deferred/depth/easing/fog_volumes、
+`f950b40` fog）；例外 eye/face_parts 参数化曲面
+hb_geometry 原语不覆盖、保持 custom、Glb.write 只序列化
+（`9657fd4` 登记）。
+
+人模口径（AGENTS.md 整身一张皮禁切禁 CSG、仅眼球/牙/头发
+独立）：eye 眼球归独立槽位、独立 lid 几何登记为待重组残余；
+face_parts 独立拼装路线废弃、仅历史实验（teeth 归牙槽、
+beard/moustache 归头发类，tongue/brow/lash/lip/nose 独立
+几何不再沿用），登记于两例 `main.rt` 头（`11ae5c1`）。
+
+验收（OCaml 驱动，854x480/150 帧/30fps）：编译
+（Rattle `--unproved`）+ Extract 等价 **47/47 全过**
+（`build_example.ml` equivalence ok，含 eye 44 行 /
+face_parts 107 行语义行）。bob 渲染 verify 已过 3 例：
+decal `verify ok (293 parts, 1 lights)`、easing_functions
+`verify ok (210 parts, 1 lights)`、ecs_callbacks
+`verify ok (8 parts, 2 lights)`，均 example ok 854x480/
+150/30。**verify 残余登记（不冒充）**：其余 44 例渲染
+verify 未完成——渲染队列拥堵（多线并发），前任 3 路
+`build/df_render.ml` 车道仍在跑（已启动 9 例、完成 3 例，
+日志 `build/df_logs/`），队列跑完后逐例以
+`ocaml tools/humanoc.ml example <name> --size 854x480
+--frames 150 --fps 30` 补 verify 再更新本台账；等价已过
+不等于 verify 已过。
