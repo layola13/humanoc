@@ -476,3 +476,46 @@ required components #11、泛型 relationship #51 等后置不变；
   #46 回调式 observer 仍 blocked 不变（内置反应+日志分发）。
 - 测试证据：`ocaml tools/build.ml hb_cli` + `hb_cli selftest`
   全绿，hb_ecs 211、hb_app 32。
+
+## 2026-12-30 续节：observer 回调落地（#46 解 blocked）
+
+- **回调式 observer**（observer.rt，713 行）：`ObserverFn =
+  fn(&mut World, ObserverTrigger, &mut Commands) -> EcsResult<()>`
+  纯 fn 指针无捕获（同 hb_app SystemFn 约束，状态走 World）。
+  注册三形态：`observers!` X-macro 清单（名字表 + register fn，
+  镜像 systems!）、`World::register_observer(ObserverDescriptor)`、
+  `add_observer_fn` / `add_observer_fn_for_entity`；hb_app 接线
+  `HumanApp::add_observer` / `unregister_observer`。
+- **语义**：OnAdd/OnInsert（含 replace）/OnDiscard/OnRemove/
+  OnDespawn（逐组件）/Message/Custom 全事件可挂回调；全局与
+  entity 目标（generation 含）并存，dispatch = 注册序、触发开始
+  时快照（handler 内注册/注销下一次触发才生效，自注销探针
+  真验）。内置反应（MarkDirty/SendMessage）与日志保留，回调在
+  同 dispatch 位反应之后执行。
+- **commands 延迟防重入**：handler 结构变更走 `&mut Commands`，
+  World 持队列、仅最外层 dispatch 结束后 flush（结构变更永不
+  落在 dispatch 中途）；flush 应用再触发 observer 时入同一队列
+  循环，轮次上限 8（`ObserverDeferredLimit` 大声失败、尾部留
+  队可 `pending_observer_commands` 查 / `clear_observer_commands`
+  清）。dispatch 出错时队列不半应用、留 pending。顺序口径明示：
+  insert 的 Add dispatch 后先 flush 延迟命令、再 Insert dispatch。
+- **负向探针**（selftest_observer.rt，27 探针）：重复注册
+  （同名+事件+过滤+目标，含整份清单重注册）`DuplicateObserver`
+  拒且不增数；未知组件 9999 拒；死实体目标拒；注销未知/重复
+  id `UnknownObserverId` 拒；deferred ping-pong 撞轮次上限。
+  真旅程：spawn→insert Label→延迟 insert Selected→再触发延迟
+  insert NeedsSolve 两轮链真应用且日志序真验；Insert replace
+  双触发+handler 标 Dirty；entity 目标不误触发他实体且注册序
+  真验；Remove 一次、Despawn/Remove 逐组件计数；Custom 延迟
+  despawn / 延迟 spawn 子实体带组件+parent 真落地。
+- **测试证据**：全量 hb_cli build 被并发线在途文件挡住
+  （hb_cli `skin_morph` 未接线，非本线路径未碰）；/tmp 隔离
+  入口同 rattle `--unproved` 参数真编真跑：hb_ecs 238
+  （211+27）、hb_app 32，exit 0。协调者合并后须复跑全量
+  hb_cli selftest。
+- **残余（明示不假装）**：Bevy observer propagation/bubbling
+  （父链冒泡）未做；trigger 载荷只有 id、无类型化组件值
+  （handler 自行从 World/列读，禁反射口径）；handler 仍可经
+  `&mut World` 直接结构写（深度上限兜底，文档明示应走
+  Commands）；despawn 阶段延迟 insert 到将死实体，presence
+  随 despawn 清除、不再补发 Remove。#46 由 blocked 转已转写。

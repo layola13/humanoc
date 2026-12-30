@@ -2,18 +2,33 @@
 // bevy_ecs `observer/mod.rs` + `lifecycle.rs` (Add / Insert / Remove /
 // Despawn events).
 //
-// Bevy observers are systems with callbacks. A callback field type
-// (`fn(&mut World, ...)`) has no precedent in the bob reference sources,
-// so instead of guessing that syntax the kernel splits the mechanism in
-// two deterministic halves:
-//   * built-in reactions (mark Dirty, send a message) execute immediately
-//     inside the triggering operation, in registration order — this is
-//     the PLAN 3.5 use (parameter change marks Dirty, schedules Bake);
-//   * every trigger is also appended to an observer log that the host
-//     drains and dispatches to its own handlers by observer id, so
-//     arbitrary handler code stays possible without callbacks.
-// Reaction chains are depth-limited and fail loudly past the limit.
+// Bevy observers are systems with callbacks. The fn-pointer form is
+// now proven in-tree (hb_app SystemFn, typed_query visit fns), so the
+// callback surface is real (ledger #46 unblocked):
+//   * `ObserverFn` is a plain fn pointer — no captures, no trait
+//     objects, no reflection. State a handler needs lives in the
+//     World/Resources it reaches, exactly like SystemFn.
+//   * handlers are declared in an `observers!`清单 (X-macro, single
+//     registration source) or registered by descriptor; duplicate
+//     name+event+filter+target registration fails loudly.
+//   * a handler receives `&mut World` for reads/immediate marks and
+//     `&mut Commands` for structural change. Commands are DEFERRED:
+//     the World owns the queue and applies it only after the
+//     outermost trigger dispatch finishes, so a handler can never
+//     mutate structure mid-dispatch or re-enter its own trigger.
+//     Applying deferred commands may fire further observers; those
+//     enqueue into the same queue and the flush loops, round-limited.
+//   * built-in reactions (mark Dirty, send a message) still execute
+//     immediately inside the triggering operation, in registration
+//     order — the PLAN 3.5 use (parameter change marks Dirty).
+//   * every trigger is also appended to an observer log the host can
+//     drain (diagnostics / dispatch audit).
+// Dispatch order is registration order over a snapshot taken at
+// trigger start: registering/unregistering inside a handler takes
+// effect from the next trigger, never mid-dispatch. Reaction chains
+// are depth-limited and fail loudly past the limit.
 
+use crate::commands::Commands;
 use crate::component::Registry;
 use crate::entity::Entity;
 use crate::error::{EcsError, EcsResult};
@@ -56,9 +71,64 @@ pub enum ObserverReaction {
     SendMessage(u32),
 }
 
+/// What a callback observer is told about one trigger (Bevy
+/// `On<Add, T>` trigger payload, reduced to ids: no reflection, the
+/// handler reads typed values from the World/columns itself).
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ObserverTrigger {
+    pub observer_id: u32,
+    pub name: &'static str,
+    pub event: ObserverEvent,
+    pub entity: Option<Entity>,
+    pub component: Option<u32>,
+    pub tick: u32,
+}
+
+/// A callback observer body. Plain fn pointer: no closures/captures
+/// (same constraint as hb_app SystemFn). Structural change goes
+/// through the deferred `Commands`; direct World writes are for
+/// reads and immediate marks, and re-entrant triggers they cause are
+/// depth-limited like reactions.
+pub type ObserverFn =
+    fn(&mut World, ObserverTrigger, &mut Commands) -> EcsResult<()>;
+
+/// One callback observer as declared in an `observers!`清单 row.
+#[derive(Clone, Copy)]
+pub struct ObserverDescriptor {
+    pub name: &'static str,
+    pub event: ObserverEvent,
+    pub component: Option<u32>,
+    pub entity: Option<Entity>,
+    pub handler: ObserverFn,
+}
+
+impl ObserverDescriptor {
+    pub fn new(
+        name: &'static str,
+        event: ObserverEvent,
+        component: Option<u32>,
+        handler: ObserverFn,
+    ) -> ObserverDescriptor {
+        ObserverDescriptor {
+            name,
+            event,
+            component,
+            entity: None,
+            handler,
+        }
+    }
+
+    pub fn for_entity(mut self, entity: Entity) -> ObserverDescriptor {
+        self.entity = Some(entity);
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Observer {
     pub id: u32,
+    ///清单 name; empty for legacy reaction-only observers.
+    pub name: &'static str,
     pub event: ObserverEvent,
     /// Component filter; None matches any component (and despawn/message
     /// events, which carry no component or carry the message id instead).
@@ -68,11 +138,15 @@ pub struct Observer {
     /// included, so a reused slot never inherits observers).
     pub entity: Option<Entity>,
     pub reaction: ObserverReaction,
+    /// Callback body; None for reaction-only observers. When Some,
+    /// it runs after the built-in reaction, same dispatch slot.
+    pub handler: Option<ObserverFn>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ObserverRecord {
     pub observer_id: u32,
+    pub name: &'static str,
     pub event: ObserverEvent,
     pub entity: Option<Entity>,
     pub component: Option<u32>,
@@ -81,6 +155,10 @@ pub struct ObserverRecord {
 
 /// Maximum observer reaction chain depth before failing loudly.
 pub const MAX_OBSERVER_DEPTH: u32 = 8;
+
+/// Maximum deferred-command flush rounds (apply -> observers enqueue
+/// more -> apply ...) before failing loudly.
+pub const MAX_OBSERVER_DEFERRED_ROUNDS: u32 = 8;
 
 #[derive(Drop)]
 pub struct ObserverRegistry {
@@ -129,12 +207,64 @@ impl ObserverRegistry {
         self.next_id = self.next_id.saturating_add(1);
         self.observers.push(Observer {
             id,
+            name: "",
             event,
             component,
             entity,
             reaction,
+            handler: None,
         });
         id
+    }
+
+    /// Register a callback observer from its清单 descriptor.
+    /// Duplicate name+event+component+entity is refused loudly
+    /// (double registration would double-fire); the same name on a
+    /// different event/filter/target is a different observer.
+    /// Low-level like `add`: caller validates ids first
+    /// (`World::register_observer` does).
+    pub fn add_descriptor(
+        &mut self,
+        descriptor: ObserverDescriptor,
+    ) -> EcsResult<u32> {
+        let mut i = 0usize;
+        while i < self.observers.len() {
+            if let Some(existing) = self.observers.get(i) {
+                if existing.name == descriptor.name
+                    && existing.event == descriptor.event
+                    && existing.component == descriptor.component
+                    && existing.entity == descriptor.entity
+                {
+                    return Err(EcsError::DuplicateObserver(descriptor.name));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.observers.push(Observer {
+            id,
+            name: descriptor.name,
+            event: descriptor.event,
+            component: descriptor.component,
+            entity: descriptor.entity,
+            reaction: ObserverReaction::None,
+            handler: Some(descriptor.handler),
+        });
+        Ok(id)
+    }
+
+    pub fn get(&self, id: u32) -> Option<Observer> {
+        let mut i = 0usize;
+        while i < self.observers.len() {
+            if let Some(observer) = self.observers.get(i) {
+                if observer.id == id {
+                    return Some(*observer);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
     }
 
     /// Remove an observer by id. Returns false if there was no such id;
@@ -280,6 +410,89 @@ impl World {
             .add_for_entity(event, component, Some(entity), reaction))
     }
 
+    /// Register a callback observer from its清单 descriptor
+    /// (Bevy `world.add_observer` / `entity.observe`): ids are
+    /// validated, a dead entity target and duplicate registration
+    /// fail loudly, and on error nothing is registered.
+    pub fn register_observer(
+        &mut self,
+        descriptor: ObserverDescriptor,
+    ) -> EcsResult<u32> {
+        if let Some(entity) = descriptor.entity {
+            if !self.is_alive(entity) {
+                return Err(EcsError::EntityNotAlive {
+                    index: entity.index(),
+                    generation: entity.generation(),
+                });
+            }
+        }
+        validate_observer(
+            &self.registry,
+            descriptor.event,
+            descriptor.component,
+            ObserverReaction::None,
+        )?;
+        self.observers.add_descriptor(descriptor)
+    }
+
+    /// Global callback observer shorthand (any entity).
+    pub fn add_observer_fn(
+        &mut self,
+        name: &'static str,
+        event: ObserverEvent,
+        component: Option<u32>,
+        handler: ObserverFn,
+    ) -> EcsResult<u32> {
+        self.register_observer(ObserverDescriptor::new(
+            name, event, component, handler,
+        ))
+    }
+
+    /// Entity-targeted callback observer (Bevy `entity.observe`).
+    pub fn add_observer_fn_for_entity(
+        &mut self,
+        entity: Entity,
+        name: &'static str,
+        event: ObserverEvent,
+        component: Option<u32>,
+        handler: ObserverFn,
+    ) -> EcsResult<u32> {
+        self.register_observer(
+            ObserverDescriptor::new(name, event, component, handler)
+                .for_entity(entity),
+        )
+    }
+
+    /// Unregister by id, loudly: an unknown/already-removed id is
+    /// an error, not a silent no-op. Takes effect from the next
+    /// trigger (dispatch runs over a snapshot).
+    pub fn unregister_observer(&mut self, id: u32) -> EcsResult<()> {
+        if self.observers.remove(id) {
+            Ok(())
+        } else {
+            Err(EcsError::UnknownObserverId(id))
+        }
+    }
+
+    pub fn observer_count(&self) -> usize {
+        self.observers.len()
+    }
+
+    /// Deferred commands handlers have queued but not yet applied
+    /// (nonzero only mid-dispatch, or after a flush error left a
+    /// tail queued).
+    pub fn pending_observer_commands(&self) -> usize {
+        self.observer_commands.len()
+    }
+
+    /// Drop the deferred tail left by a failed flush, releasing any
+    /// reserved spawn handles. Returns handles released.
+    pub fn clear_observer_commands(&mut self) -> EcsResult<usize> {
+        let mut queue =
+            std::mem::replace(&mut self.observer_commands, Commands::new());
+        queue.clear(self)
+    }
+
     /// Fire a custom event (Bevy `world.trigger` / `On<E>`):
     /// matching Custom observers run immediately in registration
     /// order and land in the dispatch log. `entity` None is a
@@ -337,14 +550,16 @@ impl World {
         let mut i = 0usize;
         while i < matching.len() {
             if let Some(observer) = matching.get(i) {
+                let observer = *observer;
                 self.observer_log.push(ObserverRecord {
                     observer_id: observer.id,
+                    name: observer.name,
                     event,
                     entity,
                     component,
                     tick: self.tick.get(),
                 });
-                let step = match observer.reaction {
+                let mut step = match observer.reaction {
                     ObserverReaction::None => Ok(()),
                     ObserverReaction::MarkDirty(reason) => match entity {
                         Some(target) => {
@@ -366,6 +581,35 @@ impl World {
                         }
                     }
                 };
+                if step.is_ok() {
+                    if let Some(handler) = observer.handler {
+                        // The deferred queue is taken out of the World
+                        // so the handler can hold &mut World and
+                        // &mut Commands at once. Commands enqueued by
+                        // nested triggers during the handler land in
+                        // the fresh field queue and are merged after
+                        // this handler's queue, preserving order.
+                        let mut queue = std::mem::replace(
+                            &mut self.observer_commands,
+                            Commands::new(),
+                        );
+                        let trigger = ObserverTrigger {
+                            observer_id: observer.id,
+                            name: observer.name,
+                            event,
+                            entity,
+                            component,
+                            tick: self.tick.get(),
+                        };
+                        step = handler(self, trigger, &mut queue);
+                        let nested = std::mem::replace(
+                            &mut self.observer_commands,
+                            Commands::new(),
+                        );
+                        queue.absorb(nested);
+                        self.observer_commands = queue;
+                    }
+                }
                 if step.is_err() {
                     result = step;
                     break;
@@ -374,6 +618,96 @@ impl World {
             i = i.saturating_add(1);
         }
         self.observer_depth = self.observer_depth.saturating_sub(1);
+        // Deferred application point: only the outermost dispatch
+        // flushes, so structural change never lands mid-dispatch.
+        // On dispatch error the queue stays pending (visible via
+        // pending_observer_commands, droppable via
+        // clear_observer_commands) instead of half-applying.
+        if result.is_ok()
+            && self.observer_depth == 0
+            && !self.observer_applying
+            && !self.observer_commands.is_empty()
+        {
+            result = self.flush_observer_commands();
+        }
         result
     }
+
+    /// Apply handler-deferred commands in enqueue order, looping
+    /// while applying fires observers that enqueue more. Round
+    /// limit fails loudly with the tail still queued. Also callable
+    /// by the host as an explicit sync point (e.g. after clearing
+    /// an error); a no-op while a flush is already running.
+    pub fn flush_observer_commands(&mut self) -> EcsResult<()> {
+        if self.observer_applying {
+            return Ok(());
+        }
+        self.observer_applying = true;
+        let mut rounds = 0u32;
+        let mut result = Ok(());
+        while !self.observer_commands.is_empty() {
+            rounds = rounds.saturating_add(1);
+            if rounds > MAX_OBSERVER_DEFERRED_ROUNDS {
+                result = Err(EcsError::ObserverDeferredLimit);
+                break;
+            }
+            let mut queue =
+                std::mem::replace(&mut self.observer_commands, Commands::new());
+            let report = queue.apply(self);
+            if let Some(error) = report.error {
+                // Unapplied tail first, then anything observers
+                // enqueued during this round: order preserved,
+                // nothing silently dropped.
+                let nested = std::mem::replace(
+                    &mut self.observer_commands,
+                    Commands::new(),
+                );
+                queue.absorb(nested);
+                self.observer_commands = queue;
+                result = Err(error);
+                break;
+            }
+        }
+        self.observer_applying = false;
+        result
+    }
+}
+
+/// The observers! X-macro清单 (iron rule 2: no reflection, one list
+/// is the registration source of truth, mirroring hb_app systems!).
+///
+/// Row grammar (every field explicit):
+///   "name" => handler_fn @ (ObserverEvent::Add) component (Some(100));
+///   "name" => handler_fn @ (ObserverEvent::Despawn) component (None);
+///
+/// Expands to a name table plus a register fn that hands each row to
+/// `World::register_observer`, where unknown component ids and
+/// duplicate rows fail loudly. Entity-targeted observers are
+/// registered per entity at runtime (`add_observer_fn_for_entity`),
+/// since the target does not exist at清单 time.
+#[macro_export]
+macro_rules! observers {
+    (
+        register fn $register:ident;
+        names const $names:ident;
+        $(
+            $name:literal => $handler:path
+            @ ($event:expr) component ($component:expr);
+        )*
+    ) => {
+        pub const $names: &[&str] = &[$($name),*];
+
+        pub fn $register(
+            world: &mut $crate::world::World,
+        ) -> $crate::error::EcsResult<()> {
+            $(
+                world.register_observer(
+                    $crate::observer::ObserverDescriptor::new(
+                        $name, $event, $component, $handler,
+                    ),
+                )?;
+            )*
+            Ok(())
+        }
+    };
 }
