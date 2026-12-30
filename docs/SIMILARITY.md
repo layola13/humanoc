@@ -88,7 +88,7 @@
 | lighting ★ | 37 | 26 | 27 | 90 | 复评（2026-12-30 重做）：根因相机 fov=85（原版默认 π/4=45）致主体小+橙 ambient 带；改 fov45 后构图与原版同机位（靛蓝双墙占满上部、粉立方居中、绿球右、logo 左前、蓝标记同原版裁出框外）。曝光物理 2.73 档 bob ACES 冲白地面/墙转品红，登记 -2 档 tonemap 补偿至 0.73（功率仍 998 校准），墙回靛蓝、地面粉色光池分明；logo 真 alpha 纹理（bevy_logo_light.png uv=true，gen 钉版拉取）、标记 emissive（红/绿 4、蓝 713 封顶 51）、roughness 按原版 1.0/0.5。残差：ambient 与背景同 world（fov45 下几乎不可见）、spot 锥曲线近似、logo 板厚边、绿标记球≠胶囊、UI 文字排除、太阳静态；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计非精确测量 |
 | lightmaps ★ | 24 | 20 | 18 | 62 | 室内烘焙意象在；明暗层次与色 |
 | lines | 20 | 16 | 18 | 54 | 线条主体小竖图；拉近+深底 |
-| mesh_ray_cast | 22 | 16 | 16 | 54 | 球阵浅底；射线/命中呈现弱（bloom 图待重渲） |
+| mesh_ray_cast | 36 | 27 | 27 | 90 | 复评（2026-12-30 重做）：854×480 横图黑底、64 反弹红色对角激光网填满盒体（snapshot elapsed=31.96s t=2.10，代表帧登记）、白线框原点球（三环 r=0.1，原实心大球已改）、细线 0.0044 + emissive 梯度 5.0→0.15（HDR 11→1.16 近似）+ bloom 0.3、alpha=0.05 墙面 faint 盒框（原 glass 反射 streak 已去）、background=0,0,0。残差：绿色 cursor 射线缺席（无 RayMap）、snapshot 帧与原版缩略图帧不同、TonyMcMapface 以 exposure=2 近似；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 |
 | meshlet | 18 | 14 | 12 | 44 | 主体灰团难辨；模型与机位 |
 | mirror | 24 | 18 | 16 | 58 | 镜面意象在；反射内容与底色 |
 | mixed_lighting ★ | 22 | 16 | 16 | 54 | 室内浅底；烘焙+动态光对照弱 |
@@ -124,7 +124,7 @@
 | transmission | 20 | 14 | 16 | 50 | 玻璃透射感弱、浅底 |
 | transparency_3d | 24 | 16 | 18 | 58 | 透明立方意象在；竖图+底色 |
 | two_passes | 14 | 14 | 14 | 42 | 双 pass 双视角未呈现（单画面） |
-| vertex_colors | 20 | 16 | 20 | 56 | 顶点色网格在但小；拉近+深底 |
+| vertex_colors | 38 | 26 | 27 | 91 | 复评（2026-12-30 重做）：854×480 横图、原版机位/平面/立方构图（投影核对：立方顶 y≈145、平面角点同原版裁切）、10×10×10 表面层 488 cell 顶点色阶梯（原 4 阶粗格，公式逐 cell 精确）、point 1002W（1e6 lm/998 校准）、ground=false 去 bob 默认地面冲洗、无 background 行走校准梯度 world（ClearColor+ambient 80）。残差：连续插值仍为 10 阶阶梯、梯度 world 天顶/底部亮于原版平色 clear、阴影偏黑；未与原图像素并排，±5 |
 | visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
 | volumetric_fog ★ | 26 | 22 | 22 | 70 | 专线复评 2026-12-30：暗厅 + 5 条分离平行光柱（4 横肋切缝，登记偏离，见 FOG_CALIBRATION 多柱节）+ 红晕 + spot 光点，traced spp16 重渲；残余竖图 640×800（原版横图）、spot 锥弱、TonyMcMapface/skybox 缺席；未与原图像素并排，±5 |
 | wireframe | 20 | 16 | 16 | 52 | 线框主体小竖图；拉近+深底 |
@@ -175,9 +175,9 @@ lightmaps 62、showcase_contributors 62、3d_scene 62、
 mirror 58、pcss 58、shadow_caster_receiver 58、
 solari 58、transparency_3d 58、fog_volumes 56、
 anti_aliasing 56、scrolling_fog 56、specular_tint 56、
-texture 56、vertex_colors 56、irradiance_volumes 56、
+texture 56、irradiance_volumes 56、
 animated_material 54、light_probe_blending 54、lines 54、
-mesh_ray_cast 54、mixed_lighting 54、occlusion_culling 54、
+mixed_lighting 54、occlusion_culling 54、
 pccm 54、reflection_probes 54、render_to_texture 54、
 shadow_biases 54、sheen_subsurface 54、solari_reflections 54、
 ssao 54、wireframe 52、billboard 52、decal 52、

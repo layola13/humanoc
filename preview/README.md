@@ -32,7 +32,7 @@ docs/BLOOM_CALIBRATION.md k=2·intensity 同步），旧预览图
 不代表新画面，待 Action 重渲 artifact 回仓后替换：
 rect_light、3d_scene（灯光）、
 contact_shadows、depth_of_field、pan_orbit_camera_cad、
-scrolling_fog、mesh_ray_cast、
+scrolling_fog、
 animation_events（bloom）。bloom_3d/fog/lightmaps
 参数未变，图仍有效。spotlight 已于 2026-12-30 专线降亮
 重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
@@ -52,6 +52,13 @@ docs/FOG_CALIBRATION.md 多柱节；横肋为登记偏离）；
 旧图构图/橙背景带根因）、曝光 2.73→0.73（-2 档 tonemap
 补偿，功率仍 998 校准）、logo 真 alpha 纹理、标记
 emissive、roughness 按原版；SIMILARITY 复评 58→90±5。
+vertex_colors / mesh_ray_cast 已于 2026-12-30 重做重渲
+（854×480 横图，本地 bob --fast 单帧，verify ok，Extract
+等价 ok；150 帧视频仍交 Action）：vertex_colors 10 阶
+表面层顶点色 + point 1002W + ground=false + 校准梯度
+world，SIMILARITY 56→91±5；mesh_ray_cast 黑底 64 反弹
+细线激光网（snapshot t=2.10）+ 白线框原点球 + emissive
+梯度 + alpha 墙，SIMILARITY 54→90±5。
 
 ## 启动预览
 

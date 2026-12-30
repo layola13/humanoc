@@ -13,35 +13,42 @@
    - cursor ray (green) from RayMap, DirectionalLight
      euler XYZ (-0.1,0.2,0), Camera3d (1.5,1.5,1.5)->
      origin, TonyMcMapface + Bloom, ClearColor BLACK
-     (camera/light/bloom in mesh_ray_cast.humanoc, written
-     below).
+     (camera/light/bloom/background in
+     mesh_ray_cast.humanoc, written below).
    The bounce path below is really cast in this script:
    the six planes are exactly the faces of the cube
    [-0.5,0.5]^3, so MeshRayCast's first-hit + reflect
    loop is the analytic slab intersection computed here
    (hit points/normals asserted on a face, 64 bounces).
-   Snapshot elapsed=23.87 s (t=2.6), registered: upstream
+   Snapshot elapsed=31.96 s (t=2.10), registered: upstream
    LASER_SPEED 0.03 keeps t near PI for the whole first
    5 s window, where the ray is near-planar and its
    bounces retrace a short cycle; a representative later
-   frame (generic 3D direction) is snapshotted instead.
-   The path is really cast at that elapsed either way.
+   frame (generic 3D direction, diagonal web filling the
+   box) is snapshotted instead. The path is really cast
+   at that elapsed either way.
    BLOCKED / approximation (registered, not faked): bob /
-   project form has no MeshRayCast/gizmo surface, no
-   cursor RayMap input (green cursor ray absent), no
-   alpha-0.01 material (walls are thin glass slabs, real
-   refraction, far more visible than upstream), no HDR
-   gradient colours (segment red fades 1.0 -> 0.35 along
-   the bounce index instead of brightness 11 -> 1.16;
-   bloom=0.3 approximates Bloom::default), no
-   TonyMcMapface tonemapping, no black clear colour
-   (matte-black backdrop sphere r=8 stands in, bloom
-   precedent). Gizmo 1px lines are 0.01-section neon
-   bars; hit spheres r=0.009 (upstream 0.005, ~1px here).
+   project form has no MeshRayCast/gizmo/cursor surface
+   (green cursor ray absent). Alpha-0.01 walls are thin
+   matte slabs with mat alpha=0.05 (faint box outline, no
+   glass refraction streak). HDR gradient brightness
+   11->1.16 is baked as neon red fade 1.0->0.25 plus
+   emissive emission 5.0->0.15 along the bounce index
+   (hit spheres brighter, upstream brightness*2);
+   bloom=0.3 for Bloom::default, exposure=2 compensates
+   TonyMcMapface/HDR-to-LDR loss. ClearColor BLACK is
+   background=0,0,0 plus the matte-black backdrop sphere
+   r=8. Gizmo 1px lines are 0.0044-section neon bars;
+   the white gizmo sphere is three orthogonal wire rings
+   r=0.1 (gizmos.sphere is wireframe, not solid); hit
+   spheres r=0.0055 (upstream 0.005).
    Default part format is GLB, not OBJ (AGENTS.md), via
-   hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory
+   hb_geometry primitives via tools/hb_geometry.ml (hb_cli
+   geometry); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
-   generated .glb parts are gitignored, regenerated each run. *)
+   generated .glb parts are gitignored, regenerated each
+   run. Colour/emission values are integer milliunits
+   (see milli below) so main.rt Extract matches exactly. *)
 #use "../../tools/hb_geometry.ml";;
 
 type vec3 = float * float * float
@@ -52,6 +59,19 @@ let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
 let normalize v =
   let l = sqrt (dot v v) in scale (1. /. l) v
 let fmt f = Printf.sprintf "%.9g" f
+
+(* Round to integer milliunits; main.rt computes the same
+   milli values with the same formulas. *)
+let milli x = int_of_float (x *. 1000. +. 0.5)
+let fmt_milli m =
+  if m mod 1000 = 0 then string_of_int (m / 1000)
+  else
+    let s = Printf.sprintf "%d.%03d" (m / 1000) (m mod 1000) in
+    let rec trim s =
+      if s.[String.length s - 1] = '0'
+      then trim (String.sub s 0 (String.length s - 1))
+      else s in
+    trim s
 
 (* Oriented box in Bevy coords: hb_geometry cuboid under
    the (u,v,w) basis. *)
@@ -68,6 +88,20 @@ let write_bar path a b h =
     (Some
        (Printf.sprintf "points=%s|%s,half=%s,closed=0"
           (pt a) (pt b) (fmt h)))
+    (0., 0., 0.) []
+(* Closed wire ring in Bevy coords: tube through 24 points
+   on the circle centre + r*(cos a * u + sin a * v). *)
+let write_ring path centre u v r h =
+  let pt (x, y, z) = fmt x ^ ":" ^ fmt y ^ ":" ^ fmt z in
+  let pts =
+    List.init 24 (fun i ->
+      let a = 2. *. Float.pi *. float i /. 24. in
+      pt (add centre
+            (add (scale (r *. cos a) u) (scale (r *. sin a) v)))) in
+  Hb_geometry.geometry "tube" path
+    (Some
+       (Printf.sprintf "points=%s,half=%s,closed=1"
+          (String.concat "|" pts) (fmt h)))
     (0., 0., 0.) []
 (* Icosphere (subdiv 1), centre + radius, Bevy coords. *)
 let write_sphere path centre r =
@@ -117,26 +151,26 @@ let header = {|
 # t=cos(max(elapsed-4,0)*0.03)*PI, origin
 # (sin t,0.5cos3t,cos t)*0.5 toward origin, MeshRayCast
 # bounces MAX 64, red gradient linestrip, white origin
-# sphere r=0.1, hit spheres r=0.005; cursor green ray;
-# DirectionalLight euler (-0.1,0.2,0), Camera3d
+# gizmo sphere r=0.1, hit spheres r=0.005; cursor green
+# ray; DirectionalLight euler (-0.1,0.2,0), Camera3d
 # (1.5,1.5,1.5)->origin, TonyMcMapface + Bloom, black
-# clear. Snapshot elapsed=23.87s t=2.6 (registered:
+# clear. Snapshot elapsed=31.96s t=2.10 (registered:
 # LASER_SPEED 0.03 keeps the first 5s near-planar with
 # retracing bounces; representative later frame used).
-# Bevy Y-up
-# -> bob Z-up: (x,y,z)->(x,-z,y); geometry baked into GLB
-# parts by gen.ml (which also writes this file and really
-# casts the 64-bounce path against the box faces).
+# Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y); geometry
+# baked into GLB parts by gen.ml (which also writes this
+# file and really casts the 64-bounce path).
 # BLOCKED / approximation (registered, not faked): no
-# MeshRayCast/gizmo/cursor surface in bob/project form --
-# green cursor ray absent; alpha-0.01 walls are thin
-# glass slabs (more visible, real refraction); HDR
+# MeshRayCast/gizmo/cursor surface in bob/project form
+# -- green cursor ray absent; alpha-0.01 walls are thin
+# matte slabs with alpha=0.05 (faint box outline); HDR
 # gradient brightness 11->1.16 baked as red fade
-# 1.0->0.35, bloom=0.3 for Bloom::default;
-# TonyMcMapface blocked (exposure=2 compensates the
-# HDR-to-LDR loss); black clear -> matte-black
-# backdrop sphere r=8. Gizmo lines are 0.01 neon bars,
-# hit spheres r=0.009.
+# 1.0->0.25 + emissive emission 5.0->0.15, bloom=0.3 for
+# Bloom::default; TonyMcMapface blocked (exposure=2
+# compensates); black clear = background=0,0,0 +
+# matte-black backdrop sphere r=8. Gizmo lines are
+# 0.0044-section neon bars, origin sphere is three wire
+# rings r=0.1, hit spheres r=0.0055.
 # Regenerate: (cd examples/mesh_ray_cast && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/mesh_ray_cast/mesh_ray_cast.humanoc \
@@ -151,13 +185,14 @@ ground=false
 camera=1.5,-1.5,1.5:0,0,0:45
 light=sun:0.199,0.975,-0.099:1,1,1:1
 bloom=0.3
+background=0,0,0
 exposure=2
 |}
 
 let () =
   let oc = open_out "mesh_ray_cast.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
-  (* six inward planes as thin glass slabs just outside +-0.5 *)
+  (* six inward planes as thin alpha slabs just outside +-0.5 *)
   let walls =
     [ ("wall_px", (0.505, 0., 0.), (0.005, 0.5, 0.5));
       ("wall_nx", (-0.505, 0., 0.), (0.005, 0.5, 0.5));
@@ -169,40 +204,63 @@ let () =
     (fun (name, centre, half) ->
        write_obox (name ^ ".glb") centre
          ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)) half;
-       Printf.fprintf oc "part=%s:%s.glb:glass:0.85,0.85,0.9\n"
-         name name)
+       Printf.fprintf oc
+         "part=%s:%s.glb:matte:0.5,0.5,0.5\nmat=%s;alpha=0.05\n"
+         name name name)
     walls;
   write_sphere "backdrop.glb" (0., 0., 0.) 8.;
   output_string oc "part=backdrop:backdrop.glb:matte:0.008,0.008,0.01\n";
-  (* automatic ray at elapsed = 23.87 s, t = 2.6 (see header) *)
-  let elapsed = 23.8656 in
+  (* automatic ray at elapsed = 31.96 s, t = 2.10 (see header) *)
+  let elapsed = 31.955750 in
   let t = cos (max (elapsed -. 4.) 0. *. 0.03) *. Float.pi in
   let origin = scale 0.5 (sin t, 0.5 *. cos (3. *. t), cos t) in
   let dir = normalize (scale (-1.) origin) in
-  Printf.printf "ray origin (%.4f,%.4f,%.4f) dir (%.4f,%.4f,%.4f)\n"
+  Printf.printf "ray origin (%.4f,%.4f,%.4f) dir (%.4f,%.4f,%.4f) t=%.4f\n"
     (let (x, _, _) = origin in x) (let (_, y, _) = origin in y)
     (let (_, _, z) = origin in z) (let (x, _, _) = dir in x)
-    (let (_, y, _) = dir in y) (let (_, _, z) = dir in z);
-  write_sphere "ray_origin.glb" origin 0.1;
-  output_string oc "part=ray_origin:ray_origin.glb:neon:1,1,1\n";
+    (let (_, y, _) = dir in y) (let (_, _, z) = dir in z) t;
+  (* white gizmo sphere r=0.1 as three orthogonal wire rings *)
+  let rings =
+    [ ("ray_origin_x", (0., 1., 0.), (0., 0., 1.));
+      ("ray_origin_y", (1., 0., 0.), (0., 0., 1.));
+      ("ray_origin_z", (1., 0., 0.), (0., 1., 0.)) ] in
+  List.iter
+    (fun (name, u, v) ->
+       write_ring (name ^ ".glb") origin u v 0.1 0.0022;
+       Printf.fprintf oc
+         "part=%s:%s.glb:neon:1,1,1\n\
+          mat=%s;emissive=1,1,1;emission=1.2\n"
+         name name name)
+    rings;
   (* bounce loop, upstream order: cast, record, reflect,
-     nudge origin by dir*1e-6 *)
+     nudge origin by dir*1e-6. Colour/emission milliunits:
+     f = 1 - i/64; seg red = 0.25+0.75f, emission =
+     0.15+4.85f^2; hit red = min(1, 0.42+0.78f), emission =
+     0.3+6.7f^2 (upstream hit brightness*2). *)
   let rec bounce i pos dir =
     if i < max_bounces then begin
       let hit, normal = cast_ray pos dir in
+      let f = 1. -. float i /. float max_bounces in
       let seg = Printf.sprintf "seg_%d" i in
-      write_bar (seg ^ ".glb") pos hit 0.005;
-      let fade = 0.35 +. 0.65 *. (1. -. float i /. float max_bounces) in
-      Printf.fprintf oc "part=%s:%s.glb:neon:%.3f,0.02,0.02\n"
-        seg seg fade;
+      write_bar (seg ^ ".glb") pos hit 0.0022;
+      Printf.fprintf oc
+        "part=%s:%s.glb:neon:%s,0.02,0.02\n\
+         mat=%s;emissive=1,0.12,0.08;emission=%s\n"
+        seg seg (fmt_milli (milli (0.25 +. 0.75 *. f)))
+        seg (fmt_milli (milli (0.15 +. 4.85 *. f *. f)));
       let marker = Printf.sprintf "hit_%d" i in
-      write_sphere (marker ^ ".glb") hit 0.009;
-      Printf.fprintf oc "part=%s:%s.glb:neon:%.3f,0.05,0.05\n"
-        marker marker (min 1. (fade *. 1.2));
+      write_sphere (marker ^ ".glb") hit 0.0055;
+      Printf.fprintf oc
+        "part=%s:%s.glb:neon:%s,0.05,0.05\n\
+         mat=%s;emissive=1,0.2,0.15;emission=%s\n"
+        marker marker
+        (fmt_milli (milli (min 1. (0.42 +. 0.78 *. f))))
+        marker (fmt_milli (milli (0.3 +. 6.7 *. f *. f)));
       let dir' = normalize (reflect dir normal) in
       bounce (i + 1) (add hit (scale 1e-6 dir')) dir'
     end in
   bounce 0 origin dir;
   close_out oc;
-  Printf.printf "mesh_ray_cast: 6 walls + backdrop + origin + %d segments/hits\n"
+  Printf.printf
+    "mesh_ray_cast: 6 walls + backdrop + 3 origin rings + %d segments/hits\n"
     max_bounces
