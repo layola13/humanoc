@@ -381,10 +381,10 @@ movement 0）。历史演进：初评 0 达标 → redo B
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| scene_bsn | 35 | 26 | 27 | 88 | 复评（线5 重做 54→88，未过 90 如实登记）：854×480 横图、原版 UI 真布局（150×65 双按钮居中行、约 36% 宽/14% 高）、ClearColor 背景（像素 42,43,48≈srgb 43,44,47）、面板/相机/观察者示意件已删。残差：UI 排除口径下 slab stand-in、label 为白条非 Text、按钮平色近似；未与原图像素并排，±5 |
+| scene_bsn | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 88→90）：标签条改真描边字 OK/CANCEL（25 笔画件、字高 0.62）可读、原版双按钮布局/ClearColor 背景不变。残差：UI 排除口径 slab stand-in、描边字非 Text、按钮平色近似；未与原图像素并排，±5 |
 | scene_world_serialization | 37 | 26 | 27 | 90 | 复评（线5 重做 58→90）：横图、原版机位 Camera3d (1,1,1)->(0,0.25,0)、真 FlightHelmet CC0 资产（钉版 fetch、per-node gltf）替代流程示意图、sun 5 校准+ClearColor 背景。残差：RON/DynamicWorldRoot/反射 blocked、infotext UI 排除、载入场景其余实体不可见；未与原图像素并排，±5 |
 | movement_physics_in_fixed_timestep | 36 | 26 | 27 | 89 | 复评（线5 重做 66→89，未过 90 如实登记）：横图、240 球 SKY_200 原版位置填满画面、轨迹/幽灵/玩家标记示意已删、ClearColor 背景+sun 8。残差：机位沿玩家视轴后撤（原版在玩家处）、广角边缘球拉伸、FixedUpdate/插值 blocked；未与原图像素并排，±5 |
-| movement_smooth_follow | 36 | 26 | 26 | 88 | 复评（线5 重做 68→88，未过 90 如实登记）：横图、原版紫平面+蓝/红球（路径管/幽灵/合法框已删）、point 14000（15M lm 校准量级）+ClearColor 背景。残差：LCG 替代 ChaCha8 致 t=5s 球位与原版不同、阴影偏黑、smooth_nudge 实时系统 blocked；未与原图像素并排，±5 |
+| movement_smooth_follow | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (-1.7,-4.2,2.6) 双球放大、point 14000→4000+area fill 800 柔化黑影、紫平面/蓝红球同原版。残差：LCG 替代 ChaCha8 球位差、smooth_nudge 实时系统 blocked；未与原图像素并排，±5 |
 
 ### shader 类（14 例，2026-12-30 线5 横图重渲复评）
 
@@ -428,9 +428,9 @@ movement 0）。历史演进：初评 0 达标 → redo B
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | math_cubic_splines | 35 | 27 | 27 | 89 | 复评（线6 重做 68→89，未过 90 如实登记）：横图平 ClearColor 背景、panel/base 移除（曲线浮于 clear）、白 Hermite 主导+非默认模式调暗、绿控制点/红切线箭头、机位拉近。残差：Camera2d/gizmos/UI 排除、模式切换 blocked（四模式同框）；未与原图像素并排，±5 |
-| math_custom_primitives | 34 | 27 | 27 | 88 | 复评（线6 重做 60→88，未过 90 如实登记）：横图四红心状态行完整入画、平 ClearColor 背景、base 移除、机位拉近、灯光降曝。残差：原版单状态居中（四状态同框构图差）、Tab 切换/UI blocked；未与原图像素并排，±5 |
+| math_custom_primitives | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (0,-8.6,2) 四心状态行放大填幅、point 4000→2000 减高光冲白、area 300→450。残差：原版单状态居中（四状态同框）、Tab 切换/UI blocked；未与原图像素并排，±5 |
 | math_random_sampling | 36 | 27 | 27 | 90 | 复评（线6 重做 64→90）：横图平 ClearColor 背景、紫边框立方+粉采样点（boundary 回原版粉）+绿平面。残差：透明体积以边框近似、ChaCha8 以 LCG 代、模式键 blocked；未与原图像素并排，±5 |
-| math_render_primitives | 34 | 27 | 27 | 88 | 复评（线6 重做 62→88，未过 90 如实登记）：横图 12 形体网格全入画（遮挡 base 移除）、平 ClearColor 背景、粉彩向原版 WHITE 提白、白 gizmo 描边。残差：原版单形体居中（网格同框构图差）、2D 半排除、循环切换 blocked；未与原图像素并排，±5 |
+| math_render_primitives | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (0,-8.2,5.9) 12 形体网格放大、point 300→100 减高光斑、area 450→650 提白。残差：原版单形体居中（网格同框）、2D 半排除、循环切换 blocked；未与原图像素并排，±5 |
 | math_bounding_2d | - | - | - | 排除 | 2D 排除登记（本地有图不入分母） |
 
 ## 未评口径定版（2026-12-30 线8：asset/input/window/audio/state/time 60 例）

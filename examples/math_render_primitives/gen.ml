@@ -185,9 +185,9 @@ clipdecl=rotate:5
 clippose=rotate:grid:0,0,-5:0,0,5
 ground=false
 background=0.169,0.173,0.184:1.7
-camera=0,-9,6.5:0,0,0.1:45
-light=point:-2,0,4:1,1,1:300:0
-light=area:0,-8,9:0,0,0:1,1,1:450:14,8
+camera=0,-8.2,5.9:0,0,0.1:45
+light=point:-2,0,4:1,1,1:100:0
+light=area:0,-8,9:0,0,0:1,1,1:650:14,8
 |}
 
 let white = "1.0,1.0,1.0"

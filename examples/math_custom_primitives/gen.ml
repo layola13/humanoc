@@ -215,9 +215,9 @@ clippose=spin:extrusion:0,0,-18:0,0,18
 clippose=spin:ring_extrusion:0,0,18:0,0,-18
 ground=false
 background=0.169,0.173,0.184:1.7
-camera=0,-9.5,2.2:0,0,0.7:42
-light=point:8,-1,12:1,1,1:4000:0
-light=area:0,-8,6:0,0,0.5:1,1,1:300:12,7
+camera=0,-8.6,2:0,0,0.65:42
+light=point:8,-1,12:1,1,1:2000:0
+light=area:0,-8,6:0,0,0.5:1,1,1:450:12,7
 |}
 
 let () =

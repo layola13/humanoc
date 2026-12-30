@@ -104,23 +104,41 @@ light=point:4,-4,7:1,1,1:500:0
 
 let () =
   (* ui() full-screen Node has no background: ClearColor frame *)
-  let button name cx bg bone label_bars =
+  (* Stroke glyphs (unit cell) for the Text(label) stand-in:
+     one tube part per segment, same vocabulary as
+     tools/stroke_scene.ml glyphs. *)
+  let glyph = function
+    | 'O' -> [ (0.,0.,0.,1.); (0.,1.,1.,1.); (1.,1.,1.,0.); (1.,0.,0.,0.) ]
+    | 'K' -> [ (0.,0.,0.,1.); (1.,1.,0.,0.5); (0.,0.5,1.,0.) ]
+    | 'C' -> [ (1.,1.,0.,1.); (0.,1.,0.,0.); (0.,0.,1.,0.) ]
+    | 'A' -> [ (0.,0.,0.5,1.); (0.5,1.,1.,0.); (0.25,0.5,0.75,0.5) ]
+    | 'N' -> [ (0.,0.,0.,1.); (0.,1.,1.,0.); (1.,0.,1.,1.) ]
+    | 'E' -> [ (1.,1.,0.,1.); (0.,1.,0.,0.); (0.,0.,1.,0.);
+               (0.,0.5,0.7,0.5) ]
+    | 'L' -> [ (0.,1.,0.,0.); (0.,0.,1.,0.) ]
+    | _ -> [] in
+  let button name cx bg bone label =
     (* black border frame: 5px = 0.1, slightly larger slab *)
     box_part (name ^ "_border") (cx, 0.30, 1.35) (3.2, 0.30, 1.5)
       "matte" "0,0,0" (Some bone);
     box_part name (cx, 0.16, 1.35) (3.0, 0.30, 1.3)
       "matte" bg (Some bone);
-    (* Text(label) bars: one bar per character, 33px font *)
-    let bw = 0.18 in
-    let total = float label_bars *. bw +. float (label_bars - 1) *. 0.06 in
-    for i = 0 to label_bars - 1 do
-      let x = cx -. total /. 2. +. bw /. 2. +. float i *. (bw +. 0.06) in
-      box_part (Printf.sprintf "%s_label_%d" name i)
-        (x, -0.03, 1.35) (bw, 0.08, 0.40)
-        "neon" "0.9,0.9,0.9" (Some bone)
-    done in
-  button "button_ok" (-1.55) "0.15,0.15,0.15" "ok_btn" 2;
-  button "button_cancel" 1.55 "0.4,0.15,0.15" "cancel_btn" 6;
+    (* Text(label): stroke letters, 33px font ~0.44 cap height *)
+    let gw = 0.36 and gh = 0.62 and gap = 0.09 in
+    let n = String.length label in
+    let total = float n *. gw +. float (n - 1) *. gap in
+    let counter = ref 0 in
+    String.iteri (fun i ch ->
+      let x0 = cx -. total /. 2. +. float i *. (gw +. gap) in
+      List.iter (fun (ax, az, bx, bz) ->
+        let seg = !counter in incr counter;
+        mesh_part (Printf.sprintf "%s_label_%d" name seg)
+          (tube [ (x0 +. ax *. gw, -0.03, 1.35 -. gh /. 2. +. az *. gh);
+                  (x0 +. bx *. gw, -0.03, 1.35 -. gh /. 2. +. bz *. gh) ]
+             [ 0.045; 0.045 ] 8)
+          "neon" "0.9,0.9,0.9" (Some bone)) (glyph ch)) label in
+  button "button_ok" (-1.55) "0.15,0.15,0.15" "ok_btn" "OK";
+  button "button_cancel" 1.55 "0.4,0.15,0.15" "cancel_btn" "CANCEL";
   let oc = open_out "scene_bsn.humanoc" in
   output_string oc header;
   List.iter (fun l -> output_string oc (l ^ "\n")) (List.rev !parts);

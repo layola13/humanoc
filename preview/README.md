@@ -53,6 +53,7 @@ P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
 线7 相似度重做批3（2026-12-30）：morph_targets/pan_orbit_camera_custom_input_plugin/pan_orbit_camera_minimal/projection_zoom/shader_array_texture/shader_gpu_component_array_buffer 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action。
 线7 相似度重做批2（2026-12-30）：free_camera_controller/pan_orbit_camera_cad/shader_shader_prepass 87→90、animation_masks/custom_skinned_mesh/easing_functions 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action。
 线8 相似度重做批1（2026-12-30）：audio_spatial_audio_3d 84→90、audio_decodable/audio_play_sound_effect 86→90、gizmos_axes/gizmos_light_gizmos/gizmos_text_gizmos_font 89→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
+线8 相似度重做批2（2026-12-30）：math_custom_primitives/math_render_primitives/scene_bsn/movement_smooth_follow 88→90（scene 标签改描边字 OK/CANCEL），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x4；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
 线7 相似度重做批1（2026-12-30）：animation_events 80→90、pan_camera_controller 84→90、color_animation/first_person_view_model/pan_orbit_camera_ortho 86→90、animated_transform 87→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
 校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
 参数已改，旧预览图不代表新画面，待 Action 重渲
