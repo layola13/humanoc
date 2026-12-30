@@ -73,6 +73,15 @@ light=area:2,-6,4:0,0,0:1,0.98,0.94:260:9,6
 light=sun:-0.4,0.35,-0.85:1,1,1:1.4
 |}
 
+(* %.4f with trailing zeros/dot trimmed, matching hb_example_host
+   Extract fmt_num spelling (1, 0.2918) for main.rt equivalence. *)
+let fmt_num v =
+  let s = Printf.sprintf "%.4f" v in
+  let n = ref (String.length s) in
+  while !n > 0 && s.[!n - 1] = '0' do decr n done;
+  if !n > 0 && s.[!n - 1] = '.' then decr n;
+  String.sub s 0 !n
+
 let () =
   let oc = open_out (Filename.concat dir "animated_material.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
@@ -85,8 +94,8 @@ let () =
       Glb.write_box (Filename.concat dir (name ^ ".glb"))
         (float x, float (-z), 0.) (0.5, 0.5, 0.5) 0.;
       let (r, g, b) = hsl_rgb !hue in
-      Printf.fprintf oc "part=%s:%s.glb:plastic:%.4f,%.4f,%.4f\n"
-        name name r g b;
+      Printf.fprintf oc "part=%s:%s.glb:plastic:%s,%s,%s\n"
+        name name (fmt_num r) (fmt_num g) (fmt_num b);
       hue := !hue +. 137.50777
     done
   done;
