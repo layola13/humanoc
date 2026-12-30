@@ -568,3 +568,30 @@ required components #11、泛型 relationship #51 等后置不变；
 - **残余（明示不假装）**：7+ 元未做（一行清单可扩，不嵌套
   冒充）；同时多 &mut / &mut+& 混合 fetch 未做（见上）；
   for_each 仍 fn 指针无捕获；hb_app Query4/5/6 param 未接。
+
+## 2026-12-30 续节：TypedQuery 7/8 元，统一 2..=8 清单宏
+
+- **TypedQuery7/8<A..H>**（typed_query.rt 683→704 行）：同一
+  `typed_query!` 清单宏各加一行（槽 g/h + `TypedQuery7/8Columns`
+  blanket 列 trait），2..=8 元同源生成、语义零漂移；lib.rt
+  导出 7/8 + Columns。fetch 真值/隐含 With/过滤合取/逐槽 Mut
+  tick（`get_g_mut/single_g_mut/for_each_g_mut`、
+  `get_h_mut/single_h_mut/for_each_h_mut`）与 2..6 同口径，
+  无手抄新体。
+- **负向探针**（selftest_typed_query.rt 580→936 行，本节 +29）：
+  Q7 重复非相邻槽（g==a）、Q8 重复末槽（h==g）全入口
+  `DuplicateComponentInQuery(id)` 大声拒（validate/entities/
+  get/for_each_g_mut/single_h_mut），拒后零标记零访问真验；
+  Q8 第八槽 desync（绕列插 Selected presence）entities/get/
+  for_each_a_mut 全拒命名实体+组件、不部分标记、恢复后
+  count 回 1；Q7 未知过滤 id、Q8 隐含 With+Without 恒空、
+  空世界 single 大声、缺第七/八 presence get=None 不部分
+  元组、Mut 只标被访槽/实体逐项真验。fetch 真值逐值断言
+  （Q7 七值/Q8 八值，fixture 八组件全用）。
+- **测试证据**：`ocaml tools/build.ml hb_cli` --unproved 编过；
+  `./build/hb_cli selftest` exit 0，hb_ecs 286→315（+29），
+  hb_app 32 不回归，selftest: ok。
+- **残余（明示不假装）**：9+ 元未做（一行清单可扩，不嵌套
+  冒充）；同时多 &mut / &mut+& 混合 fetch 未做（同上节）；
+  for_each 仍 fn 指针无捕获；hb_app Query4+ param 未接
+  （归 app 线）。
