@@ -1,30 +1,47 @@
 // DistanceFog / FogFalloff: bevy_pbr fog.rs config surface
-// (MIT/Apache-2.0), execution lowered to bob world(fog=,
-// fog_color=) where a counterpart exists, blocked where none
-// does. Colours are linear RGBA f32 tuples at this layer (same
-// convention as StandardMaterial); bob fog_color= is sRGB, so
-// the caller declares colour already in bob terms at lowering,
-// exactly as bob_mat.rt declares base_color.
+// (MIT/Apache-2.0), execution lowered to bob fog(amount=)
+// plus a background= colour compensation. Colours are linear
+// RGBA f32 tuples at this layer (same convention as
+// StandardMaterial).
 //
-// Bob mapping, honestly graded:
-// - Exponential{density} -> world(fog=density*alpha,
-//   fog_color=rgb): APPROXIMATE. Bevy blends toward the fog
-//   colour by 1-exp(-distance*density); bob's fog is a lit
-//   volumetric medium (spec @scene: fog(density=0.02) hides
-//   what is 200 m off, lamps/sun light it with halos). Same
-//   density knob and colour, different transport. Verified
-//   against the real bob binary: world(fog=0.05,
-//   fog_color=(0.7,0.8,0.9)) renders ok under --strict.
-// - alpha == 0 or density == 0 -> no fog: exact.
-// - Linear / ExponentialSquared / Atmospheric and a non-NONE
-//   directional_light_color (sun glow): no bob counterpart,
-//   refused by name (blocked), never folded into Exponential.
+// Calibration (docs/FOG_CALIBRATION.md, tools/fog_probe.ml,
+// pixel probe of bob 1.3.3): bob fog amount IS the extinction
+// coefficient sigma, T = exp(-amount*distance) within ~2%
+// over amount 0.01..0.2, distance 5..40. fog(height=h) is a
+// scale height, rho(z) = amount*exp(-z/h), not a ceiling.
+// fog() has NO colour parameter (strict probe: unknown
+// keyword 'color', valid: wind amount height gust); without
+// a background= the default bob world lights the fog to
+// near-white (measured asymptote sRGB ~(0.89,0.91,0.96)),
+// which was the big visible difference from Bevy. Setting
+// background= to the Bevy fog colour (sRGB values, strength
+// 1) makes the measured inscatter asymptote equal that
+// colour; the cost is the same colour as ambient world
+// light, registered, not hidden.
 //
-// Seam: this module produces a structured BobFog value only.
-// hb_plugins_bob pipe_writer is the sole .pipe writer; it has
-// no world()/fog emission yet, so carrying BobFog into
-// BuildSnapshot + pipe_writer is registered demand on that
-// line, not done here.
+// Bob mapping, honestly graded (all APPROXIMATE except the
+// exact no-fog cases; curve residuals in the calibration doc):
+// - Exponential{density} -> amount = density*alpha (sigma
+//   identity; alpha truly multiplies intensity in bevy, so
+//   folding it into density is a small-depth approximation).
+// - ExponentialSquared{density} -> amount =
+//   density*sqrt(ln2)*alpha (half-intensity distance matched).
+// - Linear{start,end} -> amount = ln2/((start+end)/2)*alpha
+//   (midpoint intensity 0.5 matched; near end over-fogs and
+//   far end never saturates, curve-shape residual).
+// - Atmospheric{extinction,inscattering} -> amount =
+//   luminance(extinction)*alpha; per-channel extinction /
+//   inscattering split has no bob surface (blocked detail,
+//   scalar magnitude matched).
+// - alpha == 0 or amount == 0 -> no fog: exact.
+// - Non-NONE directional_light_color (sun glow lobe): no bob
+//   counterpart, refused by name (blocked); bob's sun halo in
+//   fog is the example-layer approximation, not this lowering.
+//
+// Seam: this module produces a structured BobFog value only
+// (amount + sRGB background compensation colour). Carrying it
+// into BuildSnapshot fog=/background= is the caller's seam;
+// pipe_writer already emits both lines.
 
 use crate::error::{PbrError, PbrResult};
 
@@ -93,6 +110,49 @@ impl FogFalloff {
             (FogFalloff::koschmieder(visibility, contrast_threshold)? / visibility)
                 .sqrt();
         Ok(FogFalloff::ExponentialSquared { density })
+    }
+
+    /// bevy from_visibility_colors: per-channel Atmospheric
+    /// coefficients from a visibility distance and linear-RGBA
+    /// extinction / inscattering colours. extinction =
+    /// (1-c)^e * koschmieder * a^e, inscattering = c^e *
+    /// koschmieder * a^e (e = Euler's number, bevy fog.rs).
+    /// Note the scalar koschmieder beta is NOT the extinction
+    /// sigma: atmospheric_fog visibility 15 gives extinction
+    /// ~(0.150, 0.104, 0.050), luminance 0.110, not 0.20.
+    pub fn from_visibility_colors(
+        visibility: f32,
+        extinction_color: (f32, f32, f32, f32),
+        inscattering_color: (f32, f32, f32, f32),
+    ) -> PbrResult<FogFalloff> {
+        let beta = FogFalloff::koschmieder(
+            visibility,
+            FogFalloff::REVISED_KOSCHMIEDER_CONTRAST_THRESHOLD,
+        )?;
+        let pow_e = |x: f32| -> PbrResult<f32> {
+            if !x.is_finite() || x < 0.0 || x > 1.0 {
+                return Err(PbrError::new(
+                    "atmospheric fog colour components must be in [0, 1]",
+                ));
+            }
+            if x == 0.0 {
+                Ok(0.0)
+            } else {
+                Ok((2.7182817 * x.ln()).exp())
+            }
+        };
+        Ok(FogFalloff::Atmospheric {
+            extinction: (
+                pow_e(1.0 - extinction_color.0)? * beta * pow_e(extinction_color.3)?,
+                pow_e(1.0 - extinction_color.1)? * beta * pow_e(extinction_color.3)?,
+                pow_e(1.0 - extinction_color.2)? * beta * pow_e(extinction_color.3)?,
+            ),
+            inscattering: (
+                pow_e(inscattering_color.0)? * beta * pow_e(inscattering_color.3)?,
+                pow_e(inscattering_color.1)? * beta * pow_e(inscattering_color.3)?,
+                pow_e(inscattering_color.2)? * beta * pow_e(inscattering_color.3)?,
+            ),
+        })
     }
 
     pub fn name(&self) -> &'static str {
@@ -235,16 +295,27 @@ impl DistanceFog {
     }
 }
 
-/// Structured bob world(fog=, fog_color=) value for the
-/// pipe_writer seam. None from to_bob_fog means exactly no fog.
+/// Structured bob fog(amount=) + background= compensation.
+/// None from to_bob_fog means exactly no fog. `background`
+/// is the Bevy fog colour sRGB-encoded for the project
+/// background=r,g,b key (strength 1): measured inscatter
+/// asymptote equals it (docs/FOG_CALIBRATION.md).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BobFog {
-    pub density: f64,
-    pub color: (f64, f64, f64),
+    pub amount: f64,
+    pub background: (f64, f64, f64),
 }
 
-/// Lower to bob, exact-or-loud except the labelled Exponential
-/// approximation in the module header.
+fn srgb_encode(c: f32) -> f64 {
+    if c <= 0.0031308 {
+        (12.92 * c) as f64
+    } else {
+        (1.055 * (c.ln() / 2.4).exp() - 0.055) as f64
+    }
+}
+
+/// Calibrated lowering (module header + calibration doc).
+/// Directional-light glow stays loud-blocked.
 pub fn to_bob_fog(fog: &DistanceFog) -> PbrResult<Option<BobFog>> {
     fog.validate()?;
     if fog.directional_light_color != (0.0, 0.0, 0.0, 0.0) {
@@ -255,35 +326,40 @@ pub fn to_bob_fog(fog: &DistanceFog) -> PbrResult<Option<BobFog>> {
     if fog.color.3 == 0.0 {
         return Ok(None);
     }
-    match fog.falloff {
-        FogFalloff::Exponential { density } => {
-            if density == 0.0 {
-                return Ok(None);
-            }
-            let rgb = [fog.color.0, fog.color.1, fog.color.2];
-            let mut i = 0;
-            while i < rgb.len() {
-                if rgb[i] < 0.0 || rgb[i] > 1.0 {
-                    return Err(PbrError::new(
-                        "bob fog_color components must be in [0, 1]",
-                    ));
-                }
-                i += 1;
-            }
-            Ok(Some(BobFog {
-                density: (density * fog.color.3) as f64,
-                color: (
-                    fog.color.0 as f64,
-                    fog.color.1 as f64,
-                    fog.color.2 as f64,
-                ),
-            }))
+    let rgb = [fog.color.0, fog.color.1, fog.color.2];
+    let mut i = 0;
+    while i < rgb.len() {
+        if rgb[i] < 0.0 || rgb[i] > 1.0 {
+            return Err(PbrError::new(
+                "fog colour components must be in [0, 1] for background compensation",
+            ));
         }
-        other => Err(PbrError::named(
-            "fog falloff has no bob counterpart (blocked)",
-            other.name(),
-        )),
+        i += 1;
     }
+    // Equivalent extinction sigma per falloff (calibration doc).
+    let sigma = match fog.falloff {
+        FogFalloff::Linear { start, end } => {
+            0.6931472 / ((start + end) / 2.0)
+        }
+        FogFalloff::Exponential { density } => density,
+        FogFalloff::ExponentialSquared { density } => density * 0.8325546,
+        FogFalloff::Atmospheric { extinction, .. } => {
+            0.2126 * extinction.0 + 0.7152 * extinction.1
+                + 0.0722 * extinction.2
+        }
+    };
+    let amount = sigma * fog.color.3;
+    if amount == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(BobFog {
+        amount: amount as f64,
+        background: (
+            srgb_encode(fog.color.0),
+            srgb_encode(fog.color.1),
+            srgb_encode(fog.color.2),
+        ),
+    }))
 }
 
 pub fn selftest() -> PbrResult<usize> {
@@ -324,15 +400,19 @@ pub fn selftest() -> PbrResult<usize> {
         return Err(PbrError::new("selftest: squared visibility wrong"));
     }
     passed += 1;
-    // Bob lowering: exponential carries density*alpha + colour;
-    // alpha 0 / density 0 are exact no-fog.
+    // Bob lowering, calibrated (docs/FOG_CALIBRATION.md):
+    // exponential amount = density*alpha (sigma identity),
+    // background = fog colour sRGB-encoded; alpha 0 and
+    // density 0 are exact no-fog.
     let mut fog = DistanceFog::defaults();
     fog.color = (0.7, 0.8, 0.9, 0.5);
     fog.falloff = FogFalloff::Exponential { density: 0.04 };
-    let bob = to_bob_fog(&fog)?;
-    match bob {
+    match to_bob_fog(&fog)? {
         Some(b) => {
-            if b.density != (0.02f32 as f64) || b.color.2 != (0.9f32 as f64) {
+            if b.amount != (0.02f32 as f64)
+                || b.background.2 < 0.95
+                || b.background.2 > 0.96
+            {
                 return Err(PbrError::new("selftest: bob fog value wrong"));
             }
         }
@@ -342,28 +422,70 @@ pub fn selftest() -> PbrResult<usize> {
     if to_bob_fog(&fog)?.is_some() {
         return Err(PbrError::new("selftest: alpha-0 fog lowered to bob"));
     }
-    passed += 1;
-    // Negative probes: linear/squared/atmospheric blocked by
-    // name, sun glow blocked, bad ranges refused.
+    // Linear 5..20 (bevy fog example) -> ln2/12.5 = 0.0555,
+    // background grey 0.25 from linear 0.051.
     fog = DistanceFog::defaults();
-    if to_bob_fog(&fog).is_ok() {
-        return Err(PbrError::new("selftest: linear fog lowered to bob"));
-    }
-    fog.falloff = FogFalloff::ExponentialSquared { density: 0.01 };
-    if to_bob_fog(&fog).is_ok() {
-        return Err(PbrError::new("selftest: squared fog lowered to bob"));
-    }
-    fog.falloff = FogFalloff::Atmospheric {
-        extinction: (0.01, 0.01, 0.01),
-        inscattering: (0.01, 0.01, 0.01),
+    fog.color = (0.051, 0.051, 0.051, 1.0);
+    fog.falloff = FogFalloff::Linear {
+        start: 5.0,
+        end: 20.0,
     };
-    if to_bob_fog(&fog).is_ok() || fog.falloff.intensity_at(10.0).is_ok() {
-        return Err(PbrError::new("selftest: atmospheric fog lowered"));
+    match to_bob_fog(&fog)? {
+        Some(b) => {
+            if b.amount < 0.055 || b.amount > 0.056
+                || b.background.0 < 0.24 || b.background.0 > 0.26
+            {
+                return Err(PbrError::new("selftest: linear fog lowering wrong"));
+            }
+        }
+        None => return Err(PbrError::new("selftest: linear fog missing")),
     }
+    // ExponentialSquared half-intensity matched: 0.07 -> 0.0583.
+    fog.falloff = FogFalloff::ExponentialSquared { density: 0.07 };
+    match to_bob_fog(&fog)? {
+        Some(b) => {
+            if b.amount < 0.058 || b.amount > 0.059 {
+                return Err(PbrError::new("selftest: squared fog lowering wrong"));
+            }
+        }
+        None => return Err(PbrError::new("selftest: squared fog missing")),
+    }
+    // Atmospheric visibility 15 (bevy atmospheric_fog example,
+    // colours linear): extinction luminance 0.110, NOT the
+    // koschmieder beta 0.20.
+    fog.color = (0.100, 0.197, 0.398, 1.0);
+    fog.falloff = FogFalloff::from_visibility_colors(
+        15.0,
+        (0.100, 0.214, 0.398, 1.0),
+        (0.604, 0.688, 1.0, 1.0),
+    )?;
+    match to_bob_fog(&fog)? {
+        Some(b) => {
+            if b.amount < 0.105 || b.amount > 0.115
+                || b.background.2 < 0.64 || b.background.2 > 0.68
+            {
+                return Err(PbrError::new(
+                    "selftest: atmospheric fog lowering wrong",
+                ));
+            }
+        }
+        None => return Err(PbrError::new("selftest: atmospheric fog missing")),
+    }
+    if fog.falloff.intensity_at(10.0).is_ok() {
+        return Err(PbrError::new("selftest: atmospheric scalar intensity"));
+    }
+    passed += 1;
+    // Negative probes retained: sun glow blocked by name,
+    // out-of-range colour refused, bad ranges refused.
     fog.falloff = FogFalloff::Exponential { density: 0.01 };
     fog.directional_light_color = (1.0, 0.8, 0.6, 1.0);
     if to_bob_fog(&fog).is_ok() {
         return Err(PbrError::new("selftest: sun-glow fog lowered to bob"));
+    }
+    fog.directional_light_color = (0.0, 0.0, 0.0, 0.0);
+    fog.color = (1.5, 0.0, 0.0, 1.0);
+    if to_bob_fog(&fog).is_ok() {
+        return Err(PbrError::new("selftest: fog colour >1 lowered to bob"));
     }
     let bad_linear = FogFalloff::Linear {
         start: 50.0,
@@ -373,6 +495,12 @@ pub fn selftest() -> PbrResult<usize> {
     if FogFalloff::from_visibility(0.0).is_ok()
         || FogFalloff::koschmieder(100.0, 0.0).is_ok()
         || FogFalloff::koschmieder(100.0, 1.5).is_ok()
+        || FogFalloff::from_visibility_colors(
+            15.0,
+            (2.0, 0.0, 0.0, 1.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        .is_ok()
         || bad_linear.validate().is_ok()
         || bad_exp.validate().is_ok()
     {
