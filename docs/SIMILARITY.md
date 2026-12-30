@@ -661,13 +661,13 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | ecs_fallible_params † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：stroke caption FALLIBLE PARAMS 破无标签封顶、地板按主体 bbox+caption 带收缩、机位拉近，蓝 player 中心+6 敌环+红/黄 gate 全可见。残差：2D/UI 排除、fallible 查询时序 blocked；±5 |
 | ecs_fixed_timestep | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 8 FRAME 4 FIXED、地板收缩、机位拉近，8 小 frame tick 列 vs 4 高 fixed tick 对照可数。残差：累加器时序 blocked；±5 |
 | ecs_generic_system | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 8.0×5.6，粉/绿双 marker 簇 + 紫 generic 球 + 黄 printer 球全可见。残差：OnExit 时序 blocked |
-| ecs_hierarchy | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 84，未达线登记）：caption 1-4-4 HIERARCHY、地板收缩、机位拉近，橙 parent+4 child+前孙球可读。残差：后排 2 孙球被 parent 半遮、showcase 栏仍抢幅；±5 |
+| ecs_hierarchy | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径无 bevy.org 图）：子/孙轨道摆幅 50→35° 使后排绿 child 与粉孙球错出 parent 轮廓、孙球放大抬高（0.55→0.7/z0.8）1-4-4 全可数、showcase 栏压扁为薄条、caption 放大。残差：后粉孙球仍半露、传播以轨道近似 blocked；±5 |
 | ecs_hotpatching_systems † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption HOTPATCH TEXT、地板收缩、机位拉近，白 text 板+青 channel+橙 patch 球+红 click 球全可见。残差：窗口/点击输入排除、hotpatch 时序 blocked；±5 |
 | ecs_immutable_components | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 mutable + 蓝 immutable 锁框 + 紫 NameIndex 栏 + 三 name 球可读。残差：hook 维护索引过程 blocked |
 | ecs_iter_combinations | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 85）：caption 8 BODY PAIRS、地板收缩、机位拉近，黄 star+8 body 环+青配对杆可数。残差：iter_combinations 枚举时序 blocked；±5 |
 | ecs_message | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption DAMAGE HP 4、地板收缩、高机位角避前柱遮挡，红 attacker+灰 armor+蓝 defender+4 绿 HP 递减柱可读。残差：damage 球半露、消息时序 blocked；±5 |
 | ecs_nondeterministic_system_order | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption 6 SYSTEM RANDOM、地板收缩、机位拉近，双资源柱+6 乱序高低系统块可数。残差：并行非确定时序 blocked；±5 |
-| ecs_observer_propagation | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 78，未达线登记）：caption GOBLIN 3 ARMOR、地板收缩、高机位角，绿 goblin+3 armor+红 attack+3 HP 柱在。残差：棕 armor 半遮、caption 宽于地板左端悬空；±5 |
+| ecs_observer_propagation | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径）：地板回正加宽 caption 不再悬空、HP 柱收窄拉开间距露棕 armor、attack 轨道 55→25° 红球移至右翼全露、armor 自转 35→15°。残差：observer 传播时序 blocked、goblin 为方块编码；±5 |
 | ecs_observers † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 16 MINE BOOM、地板收缩、机位拉近，4x4 雷区红/灰球+橙 explosion+黄 enabled 栏可读。残差：2D sprite 排除、explosion 遮 1-2 雷；±5 |
 | ecs_one_shot_systems | 36 | 27 | 27 | 90 | 复评（线3 B 重做+机位再拉近，初评 80）：caption 4 CALLBACK SHOT、地板收缩，4 callback 块+紫 one-shot 栏+红 trigger 占幅可数。残差：地板中段空、one-shot 时序 blocked；±5 |
 | ecs_parallel_query † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 85）：caption 3 LANE QUERY、地板收缩、机位拉近，三色 lane 3x5 网格+青 velocity 栏可数。残差：2D sprite 排除、并行调度 blocked；±5 |
@@ -678,7 +678,7 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | ecs_state_scoped | 36 | 27 | 27 | 90 | 复评（线3 B 重做+机位再拉近，初评 84）：caption 3 STATE 9、地板收缩，三状态色区 9 块+黄 timer 球占幅可数。残差：地板下半空、state 切换 blocked；±5 |
 | ecs_system_closure | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption CLOSURE COUNT 5、地板收缩、机位拉近，紫 closure 球+青 captured 块+5 橙计数柱升序可数。残差：闭包捕获时序 blocked；±5 |
 | ecs_system_param | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption 5 PLAYER PARAM、地板收缩、机位拉近，5 player 块+紫 custom param 栏+黄 count 柱可读。残差：SystemParam 注入 blocked；±5 |
-| ecs_system_piping | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 85，未达线登记）：caption 5 STAGE PIPE、地板收缩、机位拉近，5 阶段块升序+橙 piped 球在。残差：piped 球遮 caption 的 P、pipe 传值时序 blocked；±5 |
+| ecs_system_piping | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径）：piped 球轨道摆幅 40→15° 移至 caption 右侧全露、5 阶段块升序+caption 完整可读。残差：pipe 传值时序 blocked；±5 |
 | ecs_system_stepping | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 6 SYSTEM STEP、地板收缩、机位拉近，6 系统块+黄高亮步+红 cursor+紫 debugger 栏可读。残差：stepping 交互 blocked；±5 |
 
 ### app 类（18 例，N1 为主，N2 标 †，S 标 ‡）
