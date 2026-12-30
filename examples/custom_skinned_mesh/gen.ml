@@ -27,14 +27,20 @@
      scale/vertical strips hold still.
    - sin(elapsed) timing (period 2pi s, +-90 deg): 5 s
      cosine clip swing -90..90 stands in.
-   - ChaCha8 seed-42 colours + uv_checker texture +
-     gizmo axes: deterministic LCG colours, plain matte,
-     no gizmos (texture/gizmo surfaces not in project
-     form for these parts).
+   - ChaCha8 seed-42 colours + gizmo axes:
+     deterministic LCG colours, no gizmos. The
+     uv_checker_bw.png texture IS the real upstream
+     asset (2026-12-30 true-asset re-audit: fetched
+     pinned+verified via tools/bevy_asset.ml, bevy repo
+     asset MIT/Apache, never committed) applied per
+     strip via texture=; bob boxed mapping (tscale)
+     stands in for upstream per-strip UVs (blocked:
+     exact UV mapping).
    Geometry via hb_geometry subdivided cuboid; run with cwd = this
    directory; generated .glb parts are gitignored. This
    .humanoc / main.rt are committed, not written here. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -54,4 +60,7 @@ let () =
         (Some "size=1:2:0.04,subdivisions_y=4")
         (Hb_geometry.to_bevy (x, y, 0.)) [])
     (List.init 10 (fun k -> k - 5));
-  print_endline "custom_skinned_mesh: 10 strip glb parts written"
+  Bevy_asset.fetch "assets/textures"
+    [ ("uv_checker_bw.png", 84853,
+       "23d0adf5c3f9028e7869b9c61b03a68b") ];
+  print_endline "custom_skinned_mesh: 10 strip glb parts + uv_checker_bw.png ready"
