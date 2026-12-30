@@ -52,17 +52,52 @@
   禁证明验证。workflow 内无 Python：shell + OCaml。
 - 编译：`ocaml tools/build.ml all` 出 `build/hb_cli` +
   `build/bob`（串行单次调用，低并发口径不变）。
+- mpfb2 CC0 数据：sparse（`--no-cone '/src/mpfb/data/'`，
+  只落 CC0 数据树、工作区零 `.py`、GPL 代码不进渲染路径）
+  + shallow fetch pinned commit
+  `74b8ef2fde85032d874160f626a8ea36b0980753`
+  （本地参考 clone `~/workspace/refs/mpfb2` 的 HEAD，
+  人体例校准所据版本）到 `.ci/mpfb2`，每 run 校验
+  HEAD 精确 + 哨兵文件（`3dobjs/base.obj`、
+  `rigs/standard/rig.default.json`），缓存命中也验。
+  逐例循环内仅对 clothing / human / human_full /
+  human_rig / human_skin / human_white 六例 export
+  `MPFB_DATA=<workspace>/.ci/mpfb2/src/mpfb/data`
+  （其 gen.ml 读此 env，缺省回退
+  `~/workspace/refs/mpfb2/src/mpfb/data`，runner 上不存在，
+  即 run 24 六例全 fail 的根因），其余例 unset，
+  不让其他例静默吃到数据。
 - 逐例：`ocaml examples_rattle/build_example.ml <name>
-  --render --size 854x480 --frames 150 --fps 30 --bob …
-  --hb-cli … --out artifact/video/<name>`（编译 main.rt →
-  Extract 等价 → gen.ml 再生 GLB → bob eval gif → verify），
-  成功后再 `ocaml tools/humanoc.ml render --project
+  --render --size 854x480 --frames 150 --fps 30 [注册口径]
+  --bob … --hb-cli … --out artifact/video/<name>`
+  （编译 main.rt → Extract 等价 → gen.ml 再生 GLB →
+  bob eval gif → verify），成功后再
+  `ocaml tools/humanoc.ml render --project
   build/examples_rattle/<name>/<name>.humanoc --out
-  artifact/preview --fast --size 854x480 --frames 1
+  artifact/preview [注册口径] --size 854x480 --frames 1
   --render <name>.png` 出同 Extract 工程的预览静帧。
   gif 与 png 都在、且两段退出码为 0 才记 ok；任一段失败
   登记 `fail` + 退出码 + 秒数进 results TSV，日志留
   `artifact/logs/<name>.log`，整批不中断。
+- 逐例渲染口径注册表（workflow 循环内 `case`，日志首行
+  记录实际 args）：
+
+  | 例 | 视频 | 预览静帧 | 依据 |
+  |---|---|---|---|
+  | motion_blur | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无运动模糊面，verify fail-close |
+  | depth_of_field | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 不画镜头模糊（build_example.ml 注册注释） |
+  | volumetric_fog | traced `--no-fast --spp 2` | traced `--spp 2` | fog 光束只在 path tracer 存在（docs/FOG_CALIBRATION.md：traced 束/背景 4.5×，`--fast` 0.42× 无束）；预览同 traced |
+  | ssao / ssr | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无遮蔽/反射面（不 fail-close 但图无主体，preview traced 登记同表） |
+  | 其余全部 | `--fast`（缺省） | `--fast` | 既有口径不变 |
+
+  形态注：`build_example.ml` 的 `--spp` 本身即关 fast，
+  workflow 显式带 `--no-fast` 使日志自明；
+  `humanoc.ml render` 缺省 traced 且拒绝 `--fast`+`--spp`
+  组合，故 traced 预览只带 `--spp 2`、去掉 `--fast`。
+  volumetric_fog 画廊回仓静帧曾用 traced 640×800 spp16
+  （FOG_CALIBRATION.md），CI 预览为统一规格
+  854×480 spp2 traced，噪声口径不同，回仓时按 AGENTS.md
+  注明来源 run 与口径，不冒充 spp16 图。
 - 汇总 job（`if: always()`）：合并各片 artifact，生成
   `summary.md`（commit、run 链接、total/ok/fail、失败
   清单、全例表）写入 step summary；有失败或零例时
@@ -88,15 +123,20 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   的 hashFiles 精确 key，**无 restore-keys 回退**——
   源码一变必重编，旧二进制永不渲染新源码。16 片同
   key 并发写缓存由 Actions 自身仲裁，先到者胜。
+- mpfb2 CC0 数据（`.ci/mpfb2`，约 95MB 含 .git）：
+  actions/cache，key 含 pinned commit；命中后仍跑
+  HEAD + 哨兵校验，坏缓存大声失败、不静默降级。
 - OCaml 4.14.1 每片 apt 安装（无缓存，包小）。
 
 ## 已知口径与未验项
 
-- 注册 `--spp` / `--no-fast` 的例（如 depth_of_field
-  类全路径追踪口径）仓内无注册表文件，workflow 统一
-  `--fast`；这类例 verify fail-close 时按失败登记，
-  不静默降级、不冒充通过。注册表落地后在 workflow
-  逐例口径表里补。
+- 逐例渲染口径注册表已落地 workflow 循环内 `case`
+  （见上表）：motion_blur / depth_of_field /
+  volumetric_fog traced `--spp 2`（视频 + 预览），
+  其余 `--fast`。新例若注册 traced 口径，须同步改
+  workflow `case` 与上表，缺一即口径漂移。
+  traced 三例 150 帧 854×480 spp2 的实际耗时未验，
+  单例 1800 秒超时未放宽，超时仍按失败登记。
 - 视频为 gif（bob 原生 `--render *.gif`）；mp4 需额外
   转码工具，未引入，登记为未做。
 - 首跑台账（2026-12-30，公开 API 核查，gh 未登录）：
@@ -135,6 +175,18 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   注册表未落地）、clothing、human、human_full、
   human_rig、human_skin、human_white（日志在
   artifact/logs/，归各线修，CI 侧已如实登记不中断）。
+  8 fail 修复登记（2026-12-30，线8，未跑 Action 验证）：
+  人体六例 = runner 无 mpfb2 CC0 数据、gen.ml 回退路径
+  不存在 → workflow 新增 pinned sparse fetch +
+  逐例 `MPFB_DATA`（见上）；motion_blur /
+  depth_of_field = 统一 `--fast` 与注册 traced 口径
+  冲突 → 注册表落地 traced `--spp 2`，volumetric_fog
+  同表（run 24 未 fail，但 `--fast` 无光束、画面与
+  FOG_CALIBRATION.md 注册口径不符，一并修正）。
+  本地等价已验：YAML 解析、render/fetch/verify 步
+  `bash -n`、注册表 case 模拟、mpfb2 fetch 序列对
+  GitHub 实跑（HEAD 精确、哨兵齐、零 `.py`）。
+  8 例是否转 ok 待下个 Action run，不预先计数。
 - 残余：失败例根因在各线（日志需 artifact 下载/
   admin 权限，公开 API 只能看注解）；fetch/verify
   诊断注解保留（公开 API 唯一日志通道）；单片最长
