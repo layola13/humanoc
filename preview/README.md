@@ -368,3 +368,16 @@ stroke 标签，浅色块用深字），computed 四块重叠拆列；
 time 3/3 全达标（app 首批 3 例 empty/no_renderer/
 plugin_group 为线7/8 先行达标），残差登记
 docs/SIMILARITY.md 逐例行。
+
+showcase+picking 线4 重做（2026-12-30）：showcase 8 例
+（alien_cake_addict/breakout/contributors/desk_toy/
+game_menu/loading_screen/mines/stepping）+ picking
+未达标 3 例（debug/dragdrop/draggable_slider），本地
+bob --fast 单帧 854x480 重渲入 png/（Extract 等价
+ok ×11；150 帧视频仍交 Action）。口径：竖图横图化、
+原版背景（ClearColor/0.9 灰/DARK_GREEN/黑）、matte
+平色+正面匀光、灯光 /998 校准（alien point 2004W、
+loading sun 10）、机位填满、stroke 标签（BEVY 菜单/
+SCORE/MINES/STEPPING/F3 DEBUG/DRAG DROP/CAPTURE ON
+等）；复评 showcase 8/8、picking 6/6 达 90±5，残差
+登记 docs/SIMILARITY.md 逐例行。

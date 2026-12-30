@@ -19,6 +19,7 @@
    BLOCKED: pointer reveal/flag, hover, difficulty menu,
    win/lose state -- frozen mid-game board. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -239,7 +240,7 @@ let () =
     done
   done;
   write_mesh "covered.glb" covered;
-  part "covered" "plastic" (0.18, 0.545, 0.341) (Some "scene");
+  part "covered" "matte" (0.18, 0.545, 0.341) (Some "scene");
   write_mesh "open_tiles.glb" open_tiles;
   part "open_tiles" "matte" (0.05, 0.3, 0.08) (Some "scene");
   let pip_colors =
@@ -263,8 +264,19 @@ let () =
   end;
   if flags.pieces <> [] then begin
     write_mesh "flags.glb" flags;
-    part "flags" "plastic" (0.9, 0.1, 0.1) (Some "flags")
+    part "flags" "matte" (0.9, 0.1, 0.1) (Some "flags")
   end;
+  let label name mat (r, g, b) bone (x, y, z) s str =
+    let before = Stroke_scene.count () in
+    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+      (s *. 0.16) str;
+    for i = before + 1 to Stroke_scene.count () do
+      part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
+    done in
+  label "lbl" "matte" (1.0, 1.0, 1.0) (Some "scene")
+    (-3.6, -0.4, 3.05) 0.28 "MINES";
+  label "lbl" "matte" (1.0, 0.85, 0.2) (Some "scene")
+    (2.9, -0.4, 3.05) 0.28 "50";
   let oc = open_out (Filename.concat dir "showcase_mines.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   output_string oc
@@ -276,15 +288,15 @@ let () =
   line "height=1";
   line "rig=custom";
   line "ground=false";
-  line "background=0.04,0.12,0.05";
+  line "background=0,0.35,0";
   line "bone=scene:-:0,0,-2.8:0,0,2.8";
   line "bone=flags:scene:0,0,-2.8:0,0,2.8";
   line "clip=flags";
   line "clipdecl=flags:5";
   line "clippose=flags:flags:0,0,-3:0,0,3";
-  line "camera=0,-10.5,2.6:0,0,0:45";
-  line "light=area:0,-7,6:0,0,0:1,1,1:700:8,5";
-  line "light=point:-4,-5,4:1,1,1:300:0.1";
+  line "camera=0,-8.8,0.4:0,0,0:45";
+  line "light=area:0,-11,1:0,0,0:1,1,1:1400:12,8";
+  line "light=point:-4,-5,4:1,1,1:80:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b

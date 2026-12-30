@@ -15,6 +15,7 @@
    hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory; generated
    .glb parts are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "board.glb" (0., 0., -0.03) (9.6, 5.2, 0.06) 0.;
@@ -36,10 +37,10 @@ let () =
   Hb_geometry.cone_scene "cursor.glb" (0., -0.75, 2.5) (0., -0.75, 1.95)
     0.22 24;
   (* Capture lamp + CaptureEnabled toggle tile. *)
-  Hb_geometry.box_scene "capture_lamp.glb" (-3.6, -1.8, 0.5)
-    (1.15, 0.18, 0.62) 0.;
-  Hb_geometry.box_scene "capture_toggle.glb" (3.6, -1.8, 0.5)
-    (1.15, 0.18, 0.62) 0.;
+  Hb_geometry.box_scene "capture_lamp.glb" (-3.3, -1.8, 0.42)
+    (0.95, 0.16, 0.5) 0.;
+  Hb_geometry.box_scene "capture_toggle.glb" (3.3, -1.8, 0.42)
+    (0.95, 0.16, 0.5) 0.;
   (* Value readout bars behind the track. *)
   for i = 0 to 4 do
     Hb_geometry.box_scene
@@ -48,4 +49,6 @@ let () =
        0.55 +. 0.24 *. float_of_int i)
       (0.8, 0.14, 0.16) 0.
   done;
+  Stroke_scene.text "lbl" (-2.2, 1.8, 2.6) (0.35, 0., 0.)
+    (0., 0., 0.35) 0.056 "CAPTURE ON";
   print_endline "picking_draggable_slider: 16 glb parts written"

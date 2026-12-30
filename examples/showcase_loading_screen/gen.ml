@@ -21,6 +21,7 @@
    selection keys, one-level-at-a-time switching (both shown
    for acceptance), fox skeletal animation. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -108,7 +109,7 @@ let () =
   let ground = new_mesh () in
   add_cylinder ground (-1.9, 0., -0.06) 1.7 0.12;
   write_mesh "ground.glb" ground;
-  part "ground" "matte" (0.35, 0.55, 0.35) (Some "scene");
+  part "ground" "matte" (0.25, 0.28, 0.25) (Some "scene");
   (* fox, facing camera-left *)
   let fx = -1.9 in
   let body = new_mesh () in
@@ -172,6 +173,15 @@ let () =
   add_box fill (-1.05, -0.52, -0.75) (3.5, 0.1, 0.22);
   write_mesh "loading_fill.glb" fill;
   part "loading_fill" "neon" (0.35, 0.85, 0.45) (Some "scene");
+  let label name mat (r, g, b) bone (x, y, z) s str =
+    let before = Stroke_scene.count () in
+    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+      (s *. 0.16) str;
+    for i = before + 1 to Stroke_scene.count () do
+      part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
+    done in
+  label "lbl" "matte" (0.9, 0.9, 0.9) (Some "scene")
+    (-1.32, -0.7, -1.55) 0.3 "LOADING";
   let oc = open_out (Filename.concat dir
     "showcase_loading_screen.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
@@ -184,7 +194,7 @@ let () =
   line "height=1";
   line "rig=custom";
   line "ground=false";
-  line "background=0.08,0.09,0.12";
+  line "background=0.169,0.173,0.184:1.4";
   line "bone=scene:-:0,0,-1:0,0,0";
   line "bone=tail:scene:%.4g,0,0.9:%.4g,0,1.9" (fx +. 0.85) (fx +. 0.85);
   line "bone=helmet:scene:%.4g,0,0.6:%.4g,0,2.3" hx hx;
@@ -192,9 +202,9 @@ let () =
   line "clipdecl=loading:5";
   line "clippose=loading:tail:0,0,-22:0,0,22";
   line "clippose=loading:helmet:0,0,-30:0,0,30";
-  line "camera=3.4,-8.5,3.4:0,0,0.7:45";
-  line "light=sun:-0.55,0.55,-0.62:1,1,1:2.2";
-  line "light=area:-3,-7,5:0,0,0.8:1,1,1:500:7,4";
+  line "camera=2.6,-6.8,2.6:0,0,0.7:45";
+  line "light=sun:-0.55,0.55,-0.62:1,1,1:10";
+  line "light=area:-3,-7,5:0,0,0.8:1,1,1:60:7,4";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b

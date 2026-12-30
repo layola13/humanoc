@@ -17,6 +17,7 @@
    BLOCKED: git-log contributor list, gravity/collision/selection
    runtime, sprite flip/rotation -- frozen seeded frame. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -176,11 +177,20 @@ let () =
     write_mesh (name ^ ".glb") m;
     let color =
       if selected then hsl hue 0.9 0.7 else hsl hue 0.3 0.2 in
-    part name "plastic" color (Some name);
+    part name "matte" color (Some name);
     let amp = 4. +. rand_float 5. in
     let amp = if k mod 2 = 0 then amp else -.amp in
     bones := (name, x, z, amp) :: !bones
   done;
+  let label name mat (r, g, b) bone (x, y, z) s str =
+    let before = Stroke_scene.count () in
+    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+      (s *. 0.16) str;
+    for i = before + 1 to Stroke_scene.count () do
+      part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
+    done in
+  label "lbl" "matte" (0.9, 0.9, 0.9) (Some "scene")
+    (-2.1, -0.5, -2.95) 0.22 "CARTER ANDERSON";
   let oc = open_out (Filename.concat dir
     "showcase_contributors.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
@@ -193,7 +203,7 @@ let () =
   line "height=1";
   line "rig=custom";
   line "ground=false";
-  line "background=0.12,0.12,0.16";
+  line "background=0.169,0.173,0.184:1.4";
   line "bone=scene:-:0,0,-1:0,0,0";
   List.iter (fun (name, x, z, _) ->
     line "bone=%s:scene:%.4g,0,%.4g:%.4g,1,%.4g"
@@ -203,9 +213,9 @@ let () =
   List.iter (fun (name, _, _, amp) ->
     line "clippose=bounce:%s:0,%.4g,0:0,%.4g,0" name (-.amp) amp)
     (List.rev !bones);
-  line "camera=0,-11.5,0.6:0,0,0.2:45";
-  line "light=area:0,-7,5:0,0,0:1,1,1:700:9,5";
-  line "light=point:-4,-5,4:1,1,1:400:0.1";
+  line "camera=0,-8.6,0.4:0,0,0.2:45";
+  line "light=area:0,-7,1.5:0,0,0:1,1,1:1400:10,6";
+  line "light=point:-4,-5,4:1,1,1:200:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b

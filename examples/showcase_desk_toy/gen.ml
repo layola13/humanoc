@@ -107,18 +107,18 @@ let () =
   let logo = new_mesh () in
   add_ellipsoid logo (0., 0., 0.) (2., 0.22, 2.);
   write_mesh "logo.glb" logo;
-  part "logo" "plastic" (0.07, 0.08, 0.13) (Some "scene");
+  part "logo" "matte" (0.07, 0.08, 0.13) (Some "scene");
   let wing = new_mesh () in
   add_prism wing
     [ (-1.5, -0.9); (-0.2, 0.5); (0.9, 0.9); (0.4, -0.2); (-0.6, -1.2) ]
     (-0.3) (-0.2);
   write_mesh "wing.glb" wing;
-  part "wing" "plastic" (0.3, 0.42, 0.62) (Some "scene");
+  part "wing" "matte" (0.3, 0.42, 0.62) (Some "scene");
   let beak = new_mesh () in
   add_prism beak [ (1.15, -0.55); (2.05, -0.95); (1.2, -1.25) ]
     (-0.3) (-0.18);
   write_mesh "beak.glb" beak;
-  part "beak" "plastic" (0.95, 0.55, 0.15) (Some "scene");
+  part "beak" "matte" (0.95, 0.55, 0.15) (Some "scene");
   let eyes = [ (17., 72., 12.); (70., 41., 10.); (94., -12., 8.) ] in
   let bones = ref [] in
   List.iteri (fun k (ex, ez, er) ->
@@ -163,9 +163,9 @@ let () =
   line "clipdecl=googly:5";
   List.iter (fun (name, _, _) ->
     line "clippose=googly:%s:0,-70,0:0,70,0" name) (List.rev !bones);
-  line "camera=0.4,-7.5,0.5:0.2,0,0:45";
-  line "light=area:0,-6,4:0,0,0:1,1,1:450:6,4";
-  line "light=point:3,-4,3:1,1,1:250:0.1";
+  line "camera=0.4,-6.4,0.3:0.2,0,0:45";
+  line "light=area:0,-6,1:0,0,0:1,1,1:450:7,5";
+  line "light=point:3,-4,3:1,1,1:80:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b

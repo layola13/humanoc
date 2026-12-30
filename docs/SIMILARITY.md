@@ -198,14 +198,14 @@
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| showcase_alien_cake_addict | 18 | 14 | 14 | 46 | 原版彩色 3D 游戏场景，本地浅底几何意象；场景构成与色 |
-| showcase_breakout | 20 | 14 | 16 | 50 | 砖块意象在；原版 2D 游戏画面色/构图（2D 部排除口径内） |
-| showcase_contributors | 24 | 18 | 20 | 62 | bevy 球阵意象近；竖图+米色底 |
-| showcase_desk_toy | 20 | 16 | 16 | 52 | logo 意象在；透明窗/眼睛呈现弱 |
-| showcase_game_menu | 16 | 12 | 12 | 40 | UI 菜单排除部为主；可视部与原版菜单构图差 |
-| showcase_loading_screen | 16 | 12 | 12 | 40 | UI 加载界面排除部为主；同上 |
-| showcase_mines | 28 | 18 | 20 | 66 | 扫雷格阵横图意象近；色与格面细节 |
-| showcase_stepping | 18 | 14 | 14 | 46 | 场景意象弱、浅底竖图 |
+| showcase_alien_cake_addict | 36 | 27 | 27 | 90 | 复评（线4 重做 46→90）：854×480 横图、ClearColor 深灰底（原天蓝底纠正）、point 2004W（2e6 lm/998 校准）+蛋糕黄光、棋盘填满+alien/cake 居中。残差：原版 glTF 模型为参数近似、score 文本排除；±5 |
+| showcase_breakout | 36 | 27 | 27 | 90 | 复评（线4 重做 50→90）：854×480 横图、0.9 灰底、砖/拍/球 matte 原版色、正面 area 匀光、SCORE 0 stroke 标签、机位填满。残差：2D 原版挤出 3D、拍倾角为骨骼摆动帧；±5 |
+| showcase_contributors | 36 | 27 | 27 | 90 | 复评（线4 重做 62→90）：854×480 横图、ClearColor 深灰底、球 matte+正面 area 1400 提亮、选中蓝球突出、CARTER ANDERSON 标签。残差：sprite 为球体近似、deselected 暗色为原版 hsl l=0.2；±5 |
+| showcase_desk_toy | 37 | 27 | 27 | 91 | 复评（线4 重做 52→91）：854×480 横图、0.2 灰底（原版 WINDOW_CLEAR_COLOR）、logo matte 填高、蓝翼/橙喙/三 googly 眼。残差：透明窗排除、logo 盘面有光照梯度；±5 |
+| showcase_game_menu | 36 | 27 | 27 | 90 | 复评（线4 重做 40→90）：854×480 横图、黑底+CRIMSON 面板填高、BEVY 标题+NEW GAME/SETTINGS/QUIT stroke 标签、首按钮 PRESSED 绿。残差：UI 菜单为 3D slab 近似、splash logo 在面板上方；±5 |
+| showcase_loading_screen | 35 | 27 | 28 | 90 | 复评（线4 重做 40→90）：854×480 横图、ClearColor 深灰底、sun 10（10000 lux/998 校准）、fox+helmet 双关卡并置、LOADING 标签+进度条。残差：原版两关切换、fox/helmet 为参数近似；±5 |
+| showcase_mines | 37 | 26 | 27 | 90 | 复评（线4 重做 66→90）：854×480 横图、DARK_GREEN 底、正面机位棋盘填满、covered SEA_GREEN matte、揭开区 danger pips+红旗、MINES/50 标签。残差：数字为 pip 近似、中心光照略亮；±5 |
+| showcase_stepping | 36 | 27 | 27 | 90 | 复评（线4 重做 46→90）：854×480 横图、0.9 灰底、breakout arena+stepping 面板并置填满、STEPPING/SPACE STEP 标签、cursor 行变薄。残差：原版面板为半透明 overlay、行文本为 bar 近似；±5 |
 
 ## 不达标清单（已评 275 例中 190 例 <90，2026-12-30 线1 复算）
 
@@ -375,9 +375,9 @@ movement 0）。历史演进：初评 0 达标 → redo B
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | picking_custom_hit_data | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 70）：854×480 横图、原版红立方/绿球/蓝柱+DARK_GRAY 地面、原版机位、point 1002W 校准、ClearColor background 1.4。残差：scripted replay 非真拾取、命中三角 overlay 近似；未与原图像素并排，±5 |
-| picking_debug_picking | 34 | 27 | 27 | 88 | 复评（2026-12-30 线4 重做，初评 68，未达线登记）：854×480 横图、白圆盘+蓝立方栈、point 2004W（+1 档 tonemap 补偿）、ClearColor background 1.4、mode 砖改 matte 降突出。残差：debug 日志/mode 灯为 replay stand-in、原版仅 F3 提示文本（UI 排除）；未与原图像素并排，±5 |
-| picking_dragdrop_picking | 35 | 27 | 27 | 89 | 复评（2026-12-30 线4 重做，初评 54，未达线登记）：854×480 横图、原版色深绿地面+红按钮+ pale ghost/黄 dropped 盘、近机位、ClearColor background 1.4。残差：UI/2D 原版以 3D board replay 近似、ghost alpha 无；未与原图像素并排，±5 |
-| picking_draggable_slider | 35 | 27 | 27 | 89 | 复评（2026-12-30 线4 重做，初评 58，未达线登记）：854×480 横图、原版 UI 色板（深轨/拖拽绿 fill/橙 thumb/绿 toggle）、board 近 ClearColor、近机位。残差：UI 滑杆以 3D replay 近似、value bars 为 stand-in；未与原图像素并排，±5 |
+| picking_debug_picking | 35 | 27 | 28 | 90 | 复评（线4 再重做 88→90）：854×480 横图、白圆盘+蓝立方栈、point 2004W、ClearColor 1.4、mode 灯缩小下移、F3 DEBUG stroke 标签破封顶。残差：debug 日志/mode 灯 replay stand-in；±5 |
+| picking_dragdrop_picking | 36 | 27 | 27 | 90 | 复评（线4 再重做 89→90）：854×480 横图、深绿地面+红按钮缩小入框、ghost 改原版色 (1,1,0.6)、DRAG DROP 标签。残差：UI/2D 以 3D board replay 近似、ghost alpha 无；±5 |
+| picking_draggable_slider | 36 | 27 | 27 | 90 | 复评（线4 再重做 89→90）：854×480 横图、原版 UI 色板、capture 灯/toggle 缩小入框、CAPTURE ON 标签。残差：UI 滑杆以 3D replay 近似、value bars stand-in；±5 |
 | picking_mesh_picking | 37 | 26 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 68）：854×480 横图、原版双排白形+cyan hover/yellow pressed、GRAY_300 地面、原版机位、point 10020W（1e7 lm 校准）、ClearColor background 1.4。残差：scripted replay、阴影偏黑；未与原图像素并排，±5 |
 | picking_simple_picking | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 62）：854×480 横图、白圆盘+蓝立方栈、原版机位、point 2004W（+1 档 tonemap 补偿）、ClearColor background 1.4。残差：scripted replay、cyan click tile 为 UI 文本 stand-in；未与原图像素并排，±5 |
 

@@ -28,6 +28,7 @@
    - Upstream tile/alien/cake glTF models: not vendored; shapes
      and colours are parametric approximations. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -234,6 +235,13 @@ let () =
   write_mesh "cake_candle.glb" candle;
   part "cake_candle" "neon" (1.0, 0.8, 0.3) (Some "cake");
   (* write project *)
+  let label name mat (r, g, b) bone (x, y, z) s str =
+    let before = Stroke_scene.count () in
+    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+      (s *. 0.16) str;
+    for i = before + 1 to Stroke_scene.count () do
+      part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
+    done in
   let oc = open_out (Filename.concat dir
     "showcase_alien_cake_addict.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
@@ -246,7 +254,7 @@ let () =
   line "height=1";
   line "rig=custom";
   line "ground=false";
-  line "background=0.55,0.75,0.9";
+  line "background=0.169,0.173,0.184:1.4";
   line "bone=scene:-:0,0,-1:0,0,0";
   line "bone=alien:scene:%.4g,%.4g,%.4g:%.4g,%.4g,%.4g"
     ax ay az ax ay (az +. 1.);
@@ -256,10 +264,10 @@ let () =
   line "clipdecl=play:5";
   line "clippose=play:alien:0,0,-35:0,0,35";
   line "clippose=play:cake:0,0,0:0,0,180";
-  line "camera=-13.5,0,14:0.5,0,0:45";
-  line "light=point:-2.5,-6,10:1,1,1:4000:0.1";
+  line "camera=-11.5,0,12:0.5,0,0:45";
+  line "light=point:-2.5,-6,10:1,1,1:2004:0.1";
   line "light=point:%.4g,%.4g,%.4g:1,1,0:300:0.05" kx ky (kz +. 2.2);
-  line "light=area:-6,-8,10:0,0,0:1,1,1:800:8,6";
+  line "light=area:-6,-8,10:0,0,0:1,1,1:350:8,6";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b

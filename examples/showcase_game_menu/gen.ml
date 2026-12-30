@@ -19,6 +19,7 @@
    BLOCKED: state machine, button interaction, settings
    resources, AppExit -- no UI/input runtime offline. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -101,7 +102,7 @@ let () =
   let title = new_mesh () in
   add_box title (0., -0.2, 1.55) (3.6, 0.18, 0.62);
   write_mesh "title_bar.glb" title;
-  part "title_bar" "matte" (0.9, 0.9, 0.9) (Some "menu");
+  part "title_bar" "matte" (0.863, 0.078, 0.235) (Some "menu");
   let button_z = [ 0.55; -0.55; -1.65 ] in
   List.iteri (fun k z ->
     let b = new_mesh () in
@@ -110,7 +111,7 @@ let () =
     write_mesh (name ^ ".glb") b;
     let color =
       if k = 0 then (0.35, 0.75, 0.35) else (0.15, 0.15, 0.15) in
-    part name "plastic" color (Some "menu");
+    part name "matte" color (Some "menu");
     let icon = new_mesh () in
     add_box icon (-1.0, -0.36, z) (0.4, 0.1, 0.4);
     let iname = Printf.sprintf "button_icon_%d" k in
@@ -119,7 +120,22 @@ let () =
   let logo = new_mesh () in
   add_ellipsoid logo (0., -0.1, 3.15) (0.62, 0.16, 0.62);
   write_mesh "splash_logo.glb" logo;
-  part "splash_logo" "plastic" (0.07, 0.08, 0.13) (Some "menu");
+  part "splash_logo" "matte" (0.07, 0.08, 0.13) (Some "menu");
+  let label name mat (r, g, b) bone (x, y, z) s str =
+    let before = Stroke_scene.count () in
+    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+      (s *. 0.16) str;
+    for i = before + 1 to Stroke_scene.count () do
+      part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
+    done in
+  label "lbl" "matte" (0.9, 0.9, 0.9) (Some "menu")
+    (-1.03, -0.42, 1.32) 0.42 "BEVY";
+  label "lbl" "matte" (0.9, 0.9, 0.9) (Some "menu")
+    (-0.75, -0.42, 0.45) 0.2 "NEW GAME";
+  label "lbl" "matte" (0.9, 0.9, 0.9) (Some "menu")
+    (-0.75, -0.42, -0.65) 0.2 "SETTINGS";
+  label "lbl" "matte" (0.9, 0.9, 0.9) (Some "menu")
+    (-0.2, -0.42, -1.75) 0.2 "QUIT";
   let oc = open_out (Filename.concat dir "showcase_game_menu.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   output_string oc
@@ -131,12 +147,12 @@ let () =
   line "height=1";
   line "rig=custom";
   line "ground=false";
-  line "background=0.05,0.05,0.07";
+  line "background=0.02,0.02,0.02";
   line "bone=menu:-:0,0,-2.8:0,0,2.8";
   line "clip=menu";
   line "clipdecl=menu:5";
   line "clippose=menu:menu:0,0,-8:0,0,8";
-  line "camera=0,-10.5,0.8:0,0,0.3:45";
+  line "camera=0,-7.6,0.5:0,0,0.3:45";
   line "light=area:0,-7,5:0,0,0:1,1,1:650:7,5";
   line "light=point:-4,-5,4:1,1,1:300:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->

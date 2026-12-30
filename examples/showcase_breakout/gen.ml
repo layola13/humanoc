@@ -20,6 +20,7 @@
    destruction/score -- no input/ECS runtime offline; frozen
    opening layout with swing motion only. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -120,15 +121,24 @@ let () =
     done
   done;
   write_mesh "bricks.glb" bricks;
-  part "bricks" "plastic" (0.5, 0.5, 1.0) (Some "scene");
+  part "bricks" "matte" (0.5, 0.5, 1.0) (Some "scene");
   let paddle = new_mesh () in
   add_box paddle (0., 0., -2.4) (1.2, depth, 0.2);
   write_mesh "paddle.glb" paddle;
-  part "paddle" "plastic" (0.3, 0.3, 0.7) (Some "paddle");
+  part "paddle" "matte" (0.3, 0.3, 0.7) (Some "paddle");
   let ball = new_mesh () in
   add_ellipsoid ball (0., 0., -0.5) (0.15, 0.15, 0.15);
   write_mesh "ball.glb" ball;
-  part "ball" "plastic" (1.0, 0.5, 0.5) (Some "ball");
+  part "ball" "matte" (1.0, 0.5, 0.5) (Some "ball");
+  let label name mat (r, g, b) bone (x, y, z) s str =
+    let before = Stroke_scene.count () in
+    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+      (s *. 0.16) str;
+    for i = before + 1 to Stroke_scene.count () do
+      part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
+    done in
+  label "lbl" "matte" (0.5, 0.5, 1.0) (Some "scene")
+    (-4.2, -0.3, 2.68) 0.22 "SCORE 0";
   let oc = open_out (Filename.concat dir "showcase_breakout.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   output_string oc
@@ -149,10 +159,10 @@ let () =
   line "clip=play";
   line "clipdecl=play:5";
   line "clippose=play:ball:0,-38,0:0,38,0";
-  line "clippose=play:paddle:0,-14,0:0,14,0";
-  line "camera=0,-8.6,0.4:0,0,0:45";
-  line "light=area:0,-6,4:0,0,0:1,1,1:500:7,4";
-  line "light=point:3,-4,4:1,1,1:300:0.1";
+  line "clippose=play:paddle:0,-5,0:0,5,0";
+  line "camera=0,-7.4,0.15:0,0,0:45";
+  line "light=area:0,-9,2:0,0,0:1,1,1:700:10,7";
+  line "light=point:3,-4,4:1,1,1:120:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b
