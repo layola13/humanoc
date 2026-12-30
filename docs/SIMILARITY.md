@@ -350,10 +350,10 @@ movement 0）。历史演进：初评 0 达标 → redo B
 |---|---|---|---|---|---|
 | gizmos_3d_gizmos | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 66）：854×480 横图、原版构图绿 5×5 平面+米色立方+黑 gizmo 框+红球/绿松石框/lime rect/品红 cross/黄箭头/黑蓝地面圆、原版机位 (0,1.5,6)、point 1002W 校准、ClearColor background 1.7。残差：动画冻结代表帧、霓虹条非 1px 线、UI 排除；未与原图像素并排，±5 |
 | gizmos_anchored_text_gizmos | 37 | 26 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 58）：854×480 横图、Camera2d 原版五锚点标签 left红/right橙/center黄/top绿/bottom蓝+白 + 标记、深 ClearColor 底。残差：描边字体条非真字形、标签旋转动画冻结水平；未与原图像素并排，±5 |
-| gizmos_axes | 35 | 26 | 28 | 89 | 复评（2026-12-30 线4 重做，初评 66，未达线登记）：854×480 横图、原版双立方（米色/钢蓝，代表缩放姿态）+RGB 轴+暗平面、原版机位 (0,1.5,-8)、point 1002W+area ambient stand-in、ClearColor background 1.7。残差：蓝轴朝相机被遮、平面偏黑、随机变换动画冻结；未与原图像素并排，±5 |
-| gizmos_light_gizmos | 36 | 26 | 27 | 89 | 复评（2026-12-30 线4 重做，初评 64，未达线登记）：854×480 横图、原版白圆盘+三蓝立方+暗青 point/紫 spot 锥/金 directional 箭头/橙 rect 框、原版机位、point 1002W/rect 40W（200k lm 校准后 tonemap 补偿）/sun 0.15。残差：圆盘彩色光池偏重、立方偏暗、spot 照明近似；未与原图像素并排，±5 |
+| gizmos_axes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机偏移拉近 (1.8,7,1.5)、area 500→1000、平面色 0.18→0.32 去近黑、蓝轴改对角露出（原朝内被立方遮没）RGB 三轴齐。残差：蓝轴为代表姿态对角近似、随机变换动画冻结；未与原图像素并排，±5 |
+| gizmos_light_gizmos | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机拉近 (-2.2,-8,4.2)、rect area 40→200W（200k lm/998 校准）、sun 0.15→0.5（0.05×10000/998 校准）、立方蓝提亮。残差：圆盘光池偏重、立方正面偏暗、spot 照明近似；未与原图像素并排，±5 |
 | gizmos_text_gizmos_3d | 37 | 26 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 60）：854×480 横图、原版 Hello 红/Text 橙/Gizmos 黄三行居中、深 ClearColor 底、原版机位 (0,0,10)。残差：描边字体条、Y 旋转动画冻结正对、橙色偏黄；未与原图像素并排，±5 |
-| gizmos_text_gizmos_font | 36 | 26 | 27 | 89 | 复评（2026-12-30 线4 重做，初评 58，未达线登记）：854×480 横图、白字形样本块居中深 ClearColor 底。残差：本地描边字形集只覆 A-Z/0-9 行、原版 Hershey 符号行未复现；未与原图像素并排，±5 |
+| gizmos_text_gizmos_font | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机拉近 (0,-6.8,0)、背景 1.4→1.7、补第 7 行符号字形 56789+-/:.（269 件）样本块填幅。残差：Hershey 原字形/全符号集未复现、描边条近似；未与原图像素并排，±5 |
 | gizmos_transform_gizmo | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 74）：854×480 横图、原版灰平面+红桌（默认选中）+transform gizmo 环/箭头+绿立方、原版机位 (0,4,8)、sun 5 校准补偿、ClearColor background 1.4。残差：拖拽/模式键/UI 排除、静态 gizmo；未与原图像素并排，±5 |
 
 ### transforms 类（5 例，全横图达标 90）
@@ -525,12 +525,12 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 |---|---|---|---|---|---|---|
 | audio_audio | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+相机拉近，扬声器+声弧+均衡条+loop 环带标题；残差地面 slab 占下幅、ogg 播放 blocked（无声） |
 | audio_audio_control | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，波形+playhead+play/pause+音量滑杆+速度表+mute 齐带标题；残差 AudioSink 控制 blocked（无声） |
-| audio_decodable | C | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+拉近，采样点→DEC→扬声器管线在；残差采样点偏小、Decodable blocked。队列：采样放大 |
+| audio_decodable | C | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 86→90）：背景强度 1.3→1.7、相机拉近 (0,-8,3.8) 采样条/DEC/扬声器主体放大填幅、标题完整。残差：Decodable blocked（无声）、采样条示意；未与原图像素并排，±5 |
 | audio_pitch | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，四行倍频波形 220/440/880/1760 带数值标签齐；残差 Pitch 合成 blocked（无声） |
-| audio_play_sound_effect | C | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+拉近，EVENT→星爆环→SFX 在；残差主体偏散、one-shot 播放 blocked。队列：收拢构图 |
+| audio_play_sound_effect | C | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 86→90）：背景 1.7、相机拉近 (0,-8.2,3.8) EVENT/星爆环/SFX 收拢填幅。残差：one-shot 播放 blocked（无声）；未与原图像素并排，±5 |
 | audio_soundtrack | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，CALM/BATTLE 双轨波形交叉淡化带标签；残差状态驱动淡化 blocked（无声） |
 | audio_spatial_audio_2d | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，俯视网格+listener L/R+emitter 轨道+距离环齐；残差上游 2D 部排除、pan/衰减 blocked（无声） |
-| audio_spatial_audio_3d | C | 32 | 26 | 26 | 84 | 复评（线8 首批重做）：深底+拉近，listener 球+emitter 轨道环在；残差主体偏小、SpatialListener blocked。队列：拉近主体 |
+| audio_spatial_audio_3d | C | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 84→90）：背景 1.7、相机拉近上移 (0,-8.4,4.2)->(0,0,1.9) listener 球/轨道环/emitter 放大、L/R 双标签齐、标题完整不裁。残差：SpatialListener blocked（无声）、地面 slab 占下幅；未与原图像素并排，±5 |
 
 ### input 类（13 例，B 类；真设备 blocked，横图重渲初评）
 

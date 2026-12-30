@@ -190,7 +190,7 @@ let palette = [
   ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
   ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
   ("darkplane","matte","0.1,0.1,0.1"); ("grayplane","matte","0.3,0.3,0.3");
-  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("cubeblue","matte","0.55,0.65,1"); ("steelblue","matte","0.6,0.7,0.8");
   ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
   ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
   ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
@@ -222,8 +222,8 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_light_gizmos"; ex_id := 412; ex_camera := "-2.5,-9,4.5:0,0,0.6:45";
-  ex_lights := ["light=point:0,0,1.5:0.3,0.7,0.7:1002:0"; "light=area:0,3,3:0,0,0:1,0.8,0.6:40:1.5,0.8"; "light=sun:0.78,0,-0.62:1,0.84,0:0.15"];
+  ex_name := "gizmos_light_gizmos"; ex_id := 412; ex_camera := "-2.2,-8,4.2:0,0,0.6:45";
+  ex_lights := ["light=point:0,0,1.5:0.3,0.7,0.7:1002:0"; "light=area:0,3,3:0,0,0:1,0.8,0.6:200:1.5,0.8"; "light=sun:0.78,0,-0.62:1,0.84,0:0.5"];
   ex_background := "0.169,0.173,0.184:1.7";
   ex_header := "# Bevy examples/gizmos/light_gizmos.rs (MIT/Apache upstream), humanoc form:\n# gizmos_light_gizmos\n# Semantics: upstream scene: white circle r=4, three blue cubes x=-2/0/2, dark-cyan point gizmo at (0,1.5,0) bevy, purple spot cone from (4,2,0), gold directional arrows at (-4,2,0), orange rect wire at (0,3,-3); camera (-2.5,4.5,9) bevy; point 1e6 lm -> 1002 W, rect 200k lm -> 200 W, directional 0.05x10000 lux -> sun 0.5\n# BLOCKED/approx: no Gizmos surface/1px lines; neon bar gizmos, spot illumination approximated (no bob spot cone in project form claimed), config toggles/UI excluded\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.7, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_light_gizmos/gizmos_light_gizmos.humanoc \\\n#     --out build/examples/gizmos_light_gizmos --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_light_gizmos.gif\n"
 

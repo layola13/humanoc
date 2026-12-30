@@ -189,7 +189,7 @@ let palette = [
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
   ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
   ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
-  ("darkplane","matte","0.18,0.18,0.18"); ("grayplane","matte","0.3,0.3,0.3");
+  ("darkplane","matte","0.32,0.32,0.32"); ("grayplane","matte","0.3,0.3,0.3");
   ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
   ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
   ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
@@ -222,8 +222,8 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_axes"; ex_id := 411; ex_camera := "0,8,1.5:0,0,-0.5:45";
-  ex_lights := ["light=point:2,0,6:1,1,1:1002:0"; "light=area:0,7,4:0,0,0:1,1,1:500:6,4"];
+  ex_name := "gizmos_axes"; ex_id := 411; ex_camera := "1.8,7,1.5:0,0,-0.4:45";
+  ex_lights := ["light=point:2,0,6:1,1,1:1002:0"; "light=area:0,7,4:0,0,0:1,1,1:1000:6,4"];
   (* area fill = ambient stand-in, registered *)
   ex_background := "0.169,0.173,0.184:1.7";
   ex_header := "# Bevy examples/gizmos/axes.rs (MIT/Apache upstream), humanoc form:\n# gizmos_axes\n# Semantics: upstream scene: beige 1.0 cube and steel-blue 0.5 cube with RGB axes gizmos (X red, Y green up, Z blue), dark 0.1 plane 20x20 at y=-2 bevy, camera (0,1.5,-8) bevy, point light (2,6,0) default -> 1002 W; representative cube poses\n# BLOCKED/approx: no Gizmos immediate-mode/1px-line surface; neon bar+cone axes, seeded random transform animation frozen at representative poses\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.7, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_axes/gizmos_axes.humanoc \\\n#     --out build/examples/gizmos_axes --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_axes.gif\n"
@@ -231,7 +231,7 @@ let () =
 let triad c len =
   arrow "red" c (add c (len,0.,0.)) 0.03 0.11;
   arrow "green" c (add c (0.,0.,len)) 0.03 0.11;
-  arrow "blue" c (add c (0.,-.len,0.)) 0.03 0.11;
+  arrow "blue" c (add c (-.len*.0.7,0.02,-.len*.0.7)) 0.03 0.11;
   sphere "white" c 0.06
 let () =
   box "darkplane" (0.,0.,-2.03) (20.,20.,0.06);
