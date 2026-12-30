@@ -105,8 +105,9 @@ SIMILARITY 70→83±5（未过线）。
 单帧，Extract 等价 ok；150 帧视频仍交 Action）：
 scrolling_fog 注册 traced（--spp 2，预览 spp8）+ fog
 0.03 + sun 10 校准，SIMILARITY 46→90±5；split_screen
-四象限 PiP 面板（绿平面菱形+狐复制），52→87±5
-（未过线，平面近似残差登记）；two_passes 叠加微缩
+四象限 PiP 面板（绿平面菱形+狐复制），52→87±5；
+线2 攻坚四玩家相机真投影+狐剪影分层明暗，87→90±5
+（平面剪影残差登记）；two_passes 叠加微缩
 复制，52→90±5；shadow_caster_receiver ground=false +
 机位/球 emissive，54→90±5；lines 质心机位+平暗底+
 bloom，56→90±5；auto_exposure 转向亮槽+墙 emissive，

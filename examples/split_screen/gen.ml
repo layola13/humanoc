@@ -47,8 +47,9 @@ let box name centre size = Hb_geometry.box_scene (name ^ ".glb") centre size 0.
    fox replica at that player's facing/scale (camera_sub_view
    precedent). Registered approximation, not true viewport
    compositing. Camera C=(0,150,200) looking at origin;
-   panels 160 units in front, half-height 66.3, half-width
-   117.9 at fov 45 / 854x480. *)
+   panel coords are at 160 units in front (half-height
+   66.3, half-width 117.9 at fov 45 / 854x480), placed
+   at half scale / 80 units by panel_point. *)
 type vec = float * float * float
 let add (a,b,c) (d,e,f) : vec = (a+.d, b+.e, c+.f)
 let scale s (a,b,c) : vec = (s*.a, s*.b, s*.c)
@@ -66,8 +67,8 @@ let up = cross right fwd
 
 let panel_point x y z =
   add cam
-    (add (scale (160. +. z) fwd)
-       (add (scale x right) (scale y up)))
+    (add (scale (80. +. (0.5 *. z)) fwd)
+       (add (scale (0.5 *. x) right) (scale (0.5 *. y) up)))
 
 let write_box_basis name centre (sx, sy, sz) =
   let (cx, cy, cz) = centre in
@@ -98,30 +99,85 @@ let write_box_basis name centre (sx, sy, sz) =
   Glb.write name !verts !tris
 
 
-(* Flat polygon prism in panel coords (plane diamond, fox
-   tail, shadow): points are (x, y) panel-local, extruded
-   0.4 toward the scene. *)
-let write_poly_basis name pts z =
-  let n = List.length pts in
-  let front = List.map (fun (x, y) -> panel_point x y z) pts in
-  let back = List.map (fun (x, y) -> panel_point x y (z +. 0.4)) pts in
-  let fn = scale (-1.) fwd and bn = fwd in
-  let verts =
-    List.map (fun p -> (p, fn)) front @ List.map (fun p -> (p, bn)) back in
-  let tris = ref [] in
-  for i = 1 to n - 2 do
-    tris := (0, i + 1, i) :: (n, n + i, n + i + 1) :: !tris
-  done;
-  for i = 0 to n - 1 do
-    let j = (i + 1) mod n in
-    tris := (i, j, n + j) :: (i, n + j, n + i) :: !tris
-  done;
-  Glb.write name verts !tris
+(* Flat polygon prisms in panel coords, several disjoint
+   polygons per part (fox silhouette pieces), extruded 0.3
+   toward the scene. Winding normalised to CCW in panel
+   (right, up) coords so the camera-facing side is front
+   regardless of the projecting camera's handedness. *)
+let signed_area pts =
+  let rec go acc = function
+    | (x1, y1) :: ((x2, y2) :: _ as rest) ->
+        go (acc +. ((x2 -. x1) *. (y2 +. y1))) rest
+    | [ (x1, y1) ] ->
+        let (x0, y0) = List.hd pts in
+        acc +. ((x0 -. x1) *. (y0 +. y1))
+    | [] -> acc
+  in
+  go 0. pts
 
-(* (cx, cy, head_dir, fox_scale) per quadrant *)
-let quadrants =
-  [ (-59., 33.15, 1., 1.0); (59., 33.15, -1., 0.85);
-    (-59., -33.15, 1., 0.9); (59., -33.15, -1., 1.1) ]
+let write_polys_basis name polys z =
+  let verts = ref [] and tris = ref [] and next = ref 0 in
+  List.iter
+    (fun pts0 ->
+      let pts =
+        if signed_area pts0 < 0. then List.rev pts0 else pts0 in
+      let n = List.length pts in
+      let front = List.map (fun (x, y) -> panel_point x y z) pts in
+      let back =
+        List.map (fun (x, y) -> panel_point x y (z +. 0.3)) pts in
+      let fn = scale (-1.) fwd and bn = fwd in
+      verts :=
+        !verts
+        @ List.map (fun p -> (p, fn)) front
+        @ List.map (fun p -> (p, bn)) back;
+      let b = !next in
+      for i = 1 to n - 2 do
+        tris :=
+          (b, b + i + 1, b + i)
+          :: (b + n, b + n + i, b + n + i + 1) :: !tris
+      done;
+      for i = 0 to n - 1 do
+        let j = (i + 1) mod n in
+        tris :=
+          (b + i, b + j, b + n + j)
+          :: (b + i, b + n + j, b + n + i) :: !tris
+      done;
+      next := b + (2 * n))
+    polys;
+  Glb.write name !verts !tris
+
+(* True per-player projection (2026-12-30 line2 redo,
+   87 -> >=90): each quadrant panel is the player's own
+   Camera3d view of the upstream scene, computed here --
+   eye positions from split_screen.rs, looking at origin,
+   fov pi/4, viewport aspect 854/480 (half-window
+   quadrant). The 100x100 plane corners and every fox
+   silhouette vertex (fox-local Bevy coords: u = +x head
+   direction, v = +y height, w = z lateral; fox ~100
+   long, ~50 to ear tip, matching the asset's scale on
+   the 100 plane) are projected through that camera into
+   panel coords, so plane-diamond shape, fox facing,
+   foreshortening and subject size per quadrant are the
+   upstream ones, not hand-tuned. Panels tile the frame
+   (half-extents 117.9 x 66.3 in panel coords, fov 45).
+   Still PiP panels, not true viewport
+   compositing (blocked, registered in main.rt). *)
+let players =
+  [ (0., 200., -150.); (150., 150., 50.);
+    (100., 150., -150.); (-100., 80., 150.) ]
+
+let project eye (cx, cy) (px, py, pz) =
+  let (ex, ey, ez) = eye in
+  let zc = norm (ex, ey, ez) in
+  let xc = norm (cross (0., 1., 0.) zc) in
+  let yc = cross zc xc in
+  let d = (px -. ex, py -. ey, pz -. ez) in
+  let dot (a, b, c) (e, f, g) = (a *. e) +. (b *. f) +. (c *. g) in
+  let cz = -.dot d zc in
+  let tanf = 0.41421356 (* tan(pi/8), fov pi/4 *) in
+  let nx = dot d xc /. (cz *. tanf *. (854. /. 480.)) in
+  let ny = dot d yc /. (cz *. tanf) in
+  (cx +. (nx *. 58.95), cy +. (ny *. 33.14))
 
 let () =
   box "plane" (0., 0., -0.25) (100., 100., 0.5);
@@ -139,40 +195,96 @@ let () =
   box "fox_tail_b" (-33., 0., 26.) (13., 8., 8.);
   box "fox_tail_tip" (-41., 0., 31.) (10., 7., 7.);
   List.iteri
-    (fun i (cx, cy, dir, s) ->
+    (fun i eye ->
+      let cx = if i mod 2 = 0 then -58.95 else 58.95 in
+      let cy = if i < 2 then 33.14 else -33.14 in
       let p suffix = Printf.sprintf "q%d_%s.glb" i suffix in
-      write_box_basis (p "bg") (cx, cy, 0.4) (116., 64.5, 0.4);
-      (* green plane as a perspective diamond *)
-      write_poly_basis (p "plane")
-        (List.rev [ (cx -. 52., cy -. 31.); (cx +. 52., cy -. 31.);
-          (cx +. 34., cy -. 6.); (cx -. 34., cy -. 6.) ]) 0.;
-      write_poly_basis (p "shadow")
-        (List.rev [ (cx -. (34. *. s), cy -. 18.); (cx +. (34. *. s), cy -. 18.);
-          (cx +. (26. *. s), cy -. 12.); (cx -. (26. *. s), cy -. 12.) ])
-        (-0.2);
-      write_box_basis (p "leg_f")
-        (cx +. (dir *. 16. *. s), cy -. (10. *. s), -0.4)
-        (5. *. s, 11. *. s, 0.4);
-      write_box_basis (p "leg_b")
-        (cx -. (dir *. 16. *. s), cy -. (10. *. s), -0.4)
-        (5. *. s, 11. *. s, 0.4);
-      write_box_basis (p "body") (cx, cy -. (1. *. s), -0.8)
-        (44. *. s, 13. *. s, 0.4);
-      write_poly_basis (p "tail")
-        (let pts = [ (cx -. (dir *. 20. *. s), cy +. (2. *. s));
-          (cx -. (dir *. 40. *. s), cy +. (14. *. s));
-          (cx -. (dir *. 34. *. s), cy +. (18. *. s));
-          (cx -. (dir *. 18. *. s), cy +. (7. *. s)) ] in
-         if dir < 0. then List.rev pts else pts) (-0.8);
-      write_box_basis (p "head")
-        (cx +. (dir *. 28. *. s), cy +. (7. *. s), -0.8)
-        (14. *. s, 14. *. s, 0.4);
-      write_box_basis (p "ear")
-        (cx +. (dir *. 24. *. s), cy +. (17. *. s), -0.8)
-        (4. *. s, 7. *. s, 0.4);
-      write_box_basis (p "snout")
-        (cx +. (dir *. 38. *. s), cy +. (4. *. s), -0.8)
-        (8. *. s, 5. *. s, 0.4))
-    quadrants;
-
-  print_endline "split_screen: 53 glb parts written"
+      let pr pt = project eye (cx, cy) pt in
+      let poly w pts =
+        List.map (fun (u, v) -> pr (u, v, w)) pts in
+      let (_, _, ez) = eye in
+      let near = if ez >= 0. then 6. else -6. in
+      let far = -.near in
+      (* quadrant background in 4 cells, each kept just
+         inside the frame: a background triangle crossing
+         the frame edge is culled whole by bob (black
+         triangle, verified 2026-12-30), so cells are
+         0.15 short of their pitch, ~1px seams *)
+      List.iteri
+        (fun k (ox, oy) ->
+          write_polys_basis
+            (p (if k = 0 then "bg" else Printf.sprintf "bg%d" (k + 1)))
+            [ [ (cx +. ox +. 29.3, cy +. oy -. 16.4);
+                (cx +. ox +. 29.3, cy +. oy +. 16.4);
+                (cx +. ox -. 29.3, cy +. oy +. 16.4);
+                (cx +. ox -. 29.3, cy +. oy -. 16.4) ] ]
+            (0.4 +. (0.02 *. float_of_int i)))
+        [ (-29.45, -16.55); (29.45, -16.55);
+          (-29.45, 16.55); (29.45, 16.55) ];
+      (* green plane: projected 100x100 corners *)
+      write_polys_basis (p "plane")
+        [ List.map pr
+            [ (-50., 0., -50.); (50., 0., -50.);
+              (50., 0., 50.); (-50., 0., 50.) ] ]
+        0.;
+      (* contact shadow: flattened ellipse on the plane,
+         offset along the sun's ground direction *)
+      let shadow =
+        List.init 12 (fun k ->
+            let a = float_of_int k *. 3.14159265 /. 6. in
+            pr (6. +. (40. *. cos a), 0.3, 5. +. (13. *. sin a))) in
+      write_polys_basis (p "shadow") [ shadow ] (-0.2);
+      (* one polygon per part: verify rejects multi-piece
+         parts, so each silhouette piece is its own part *)
+      let one name w pts z =
+        write_polys_basis (p name) [ poly w pts ] z in
+      (* far legs (darker, running-pose offset) *)
+      one "leg_b" far
+        [ (24., 15.); (27., 15.); (26., 2.); (29., 0.5);
+          (23., 0.5); (23., 7.) ] (-0.55);
+      one "leg_b2" far
+        [ (-30., 17.); (-25., 15.); (-26., 2.); (-23., 0.5);
+          (-29., 0.5); (-31., 8.) ] (-0.55);
+      (* bushy tail, darker than body *)
+      one "tail" 0.
+        [ (-27., 31.); (-42., 35.); (-52., 27.); (-51., 15.);
+          (-40., 11.); (-29., 17.); (-26., 24.) ] (-0.65);
+      (* torso + neck, upper legs *)
+      one "body" 0.
+        [ (-31., 29.); (-14., 33.); (12., 33.); (23., 30.);
+          (27., 21.); (21., 15.); (-16., 14.); (-29., 17.);
+          (-32., 23.) ] (-0.8);
+      one "body_f" near
+        [ (15., 20.); (23., 19.); (22., 12.); (16., 12.) ] (-0.8);
+      one "body_b" near
+        [ (-27., 22.); (-16., 20.); (-17., 12.); (-26., 12.) ]
+        (-0.8);
+      (* near legs, dark stockings with paws *)
+      one "leg_f" near
+        [ (16., 14.); (21., 14.); (20., 2.); (24., 0.);
+          (16., 0.); (15., 7.) ] (-0.9);
+      one "leg_f2" near
+        [ (-26., 15.); (-19., 14.); (-20., 2.); (-16., 0.);
+          (-24., 0.); (-27., 7.) ] (-0.9);
+      (* head with cheek ruff *)
+      one "head" 0.
+        [ (21., 37.); (28., 42.); (35., 39.); (38., 31.);
+          (33., 24.); (25., 25.); (20., 30.) ] (-1.0);
+      (* pointed ears (near + far) + eye + nose, dark *)
+      one "ear" near [ (23., 40.); (26., 50.); (30., 41.) ] (-1.1);
+      one "ear2" far [ (19., 39.); (21., 47.); (25., 40.) ] (-1.05);
+      one "eye" near
+        [ (32., 35.); (34.5, 35.); (33.5, 33.); (32., 33.5) ]
+        (-1.15);
+      one "nose" 0. [ (46., 31.); (49., 28.5); (45., 27.) ] (-1.25);
+      (* cream muzzle, chest and tail tip *)
+      one "snout" 0.
+        [ (33., 33.); (46., 30.5); (47., 27.); (37., 23.5);
+          (32., 27.) ] (-1.2);
+      one "chest" near
+        [ (24., 24.); (28., 18.); (22., 12.); (17., 18.) ] (-1.2);
+      one "tail_tip" 0.
+        [ (-52., 27.); (-51., 15.); (-44., 13.); (-45., 29.) ]
+        (-1.2))
+    players;
+  print_endline "split_screen: 101 glb parts written"
