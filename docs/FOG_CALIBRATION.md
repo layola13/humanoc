@@ -317,3 +317,36 @@ FogVolume 盒形、asymmetry/absorption/scattering
 分离、逐光 opt-in、TonyMcMapface、pisa skybox 仍
 blocked。上节残余「四缝投影重叠为一条」已被本节
 横肋方案取代。
+
+## fog / fog_volumes 重做探针（2026-12-30，fog 类重做线）
+
+对照 bevy.org 原图重做（atmospheric_fog 已由 P1 线以真
+Mountains.gltf 重做至 90，本线未覆盖其成果；volumetric_fog
+专线未碰）。两例均注册 traced（`--spp 2`，四处同步）：
+`--fast` 只有雾消光、无 inscatter（fog 台阶近黑；
+fog_volumes 黑色轮廓光实心、无 SSS）。
+
+- **fog**：轨道角机位 scale 11/方位 38°，相机 bob
+  `(8.67,-6.77,6.5):0,0,0:45`。point 物理值 1002W
+  （1e6 lm/998）把柱内面冲白，降至 450W 保留暖平台
+  光池+内面渐变（登记偏离）。fog 中点值 0.055
+  （Linear 5–20）traced 下台阶过黑，0.075 时台阶渐隐
+  入 0.25 灰与原图一致（登记偏离中点公式）。
+  `background=0.25,0.25,0.25`、`ground=false`、
+  `exposure=0.4`，orb 用 glass 预设 +
+  `metallic=0.5;roughness=0;alpha=0.8`。
+- **fog_volumes**：bob 全局 fog + sun 的 traced
+  inscatter 把全场洗白（fog 0.025–0.30、sun 13–32
+  探针均洗白，天空距离无穷全 inscatter）；有限黑
+  backdrop 平面（中心 (-0.64,2.6,0.5)、尺寸
+  (11,0.3,8)、rot -20°、alpha 0.9）封住雾程保纯黑
+  背景，但会阴影掉 sun，故去 sun、右前 area 60W
+  代偿 directional（方向/强度登记近似）。兔部件
+  matte (0.92,0.95,1) +
+  `roughness=1;subsurface=1;sss_radius=0.08`：SSS-only
+  灰雾感优于 alpha-only 实心淡蓝（host 无 alpha+SSS
+  组合形式）。`fog=0.06`、`background=0,0,0`、
+  `ground=false`、`exposure=0.3`。
+- 预览图为本地 traced spp16 854×480 单帧；150 帧视频
+  verify 交 render Action（注册口径 `--spp 2`），与
+  相似度分开报。

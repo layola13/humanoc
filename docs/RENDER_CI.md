@@ -88,6 +88,7 @@
   | depth_of_field | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 不画镜头模糊（build_example.ml 注册注释） |
   | volumetric_fog | traced `--no-fast --spp 2` | traced `--spp 2` | fog 光束只在 path tracer 存在（docs/FOG_CALIBRATION.md：traced 束/背景 4.5×，`--fast` 0.42× 无束）；预览同 traced |
   | ssao / ssr | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无遮蔽/反射面（不 fail-close 但图无主体，preview traced 登记同表） |
+  | fog / fog_volumes | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无 fog inscatter/SSS（fog 类重做 2026-12-30，docs/FOG_CALIBRATION.md 重做节；preview traced 登记同表） |
   | 其余全部 | `--fast`（缺省） | `--fast` | 既有口径不变 |
 
   形态注：`build_example.ml` 的 `--spp` 本身即关 fast，

@@ -180,6 +180,8 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [ssr](../examples/ssr/) | 无反射（真反射是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 640×800 spp16 图已按多光柱分离（4 横肋，5 柱）本地重渲（2026-12-30，扫描线峰 2→5）；150 帧视频 verify 交 Action |
 | [spherical_area_lights](../examples/spherical_area_lights/) | 只有针尖高光，无镜面盘（半径递增看不见） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30，镜面盘递增+长春花蓝球）；150 帧视频 verify 交 Action |
+| [fog](../examples/fog/) | 只有雾消光、无 inscatter（台阶近黑、无雾霾） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，角机位+glass orb）；150 帧视频 verify 交 Action |
+| [fog_volumes](../examples/fog_volumes/) | 黑色轮廓光实心兔（无 SSS、无雾 inscatter） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，SSS 雾兔+黑背景）；150 帧视频 verify 交 Action |
 
 重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
 不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：
