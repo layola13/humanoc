@@ -198,4 +198,41 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   生成网格 .gitignore（examples/*/*.obj 忽略仅防 legacy
   生成物误入仓），只提交 gen.ml + .humanoc；驱动
   build/render 前自动跑 gen.ml 重新生成。提交前 git status
-  核对无生成 glb/obj。
+  核对无生成 glb/obj。唯一例外：`preview/` 预览图
+  png/jpg + 画廊 README 进仓（见下「示例预览图与画廊」），
+  GLB/gif/mp4 仍不进仓。
+
+## 示例预览图与画廊（永久规则，用户 2026-12-30 新规）
+
+- **每例完成后必须生成同款 bob 预览图到 `preview/`
+  文件夹并更新画廊。** 触发：main.rt 迁移完成、新例
+  完成、改几何（及改场景构成 / 材质 / 灯光 / camera 等
+  影响画面的变更）完成；已有预览图的例改动后须同节
+  重渲更新，旧图不得冒充新几何 / 新画面。例完成 =
+  main.rt 迁移（或新例落地）+ Extract 等价 + bob 真渲染
+  854×480/150 帧/30fps verify ok；完成后随即用同一
+  Extract 工程、同一相机 / 场景经 OCaml 驱动 bob 真渲染
+  一张 854×480 静帧 `preview/<example>.png`
+  （`ocaml tools/humanoc.ml render --project
+  build/examples_rattle/<example>/<example>.humanoc
+  --out preview --fast --size 854x480 --frames 1
+  --render <example>.png`，motion_blur 等注册 --spp /
+  --no-fast 的例沿用其注册口径）。规格口径与画廊既有图
+  完全同款：854×480、平铺 `preview/` 一层、文件名 =
+  示例目录名 `<example>.png`，不得自创尺寸 / 子目录 /
+  命名。预览图必须是 bob 真渲染，禁止用大模型生成图、
+  截图冒充或旧图改名充数。
+- **画廊**：`preview/README.md` 为画廊入口 / 索引，每例
+  一行（例名链接 `examples/<example>/`、预览图、生成
+  来源命令、verify 口径）；新增 / 更新预览图须在同一
+  小节提交内更新画廊行，图与画廊行不得脱节。
+  verify 未过的例不放图、不放占位图 / 旧图冒充，但在
+  画廊登记一行「预览图待补（verify 未过）」；改几何后
+  verify 未过的，旧图须撤下或明确标「待更新」，verify
+  过后同节补图并改登记状态。
+- **进仓口径**：`preview/*.png`（及同规格 `.jpg`）与
+  `preview/README.md` 进仓，本节为「生成物不进仓」的
+  唯一例外；GLB / gif / mp4 / y4m / `.pipe` / `.staging`
+  等生成物与中间物仍不进仓，预览图不得附带 GLB 入仓，
+  `preview/` 内中间物提交前清理，提交前 `git status`
+  核对 `preview/` 只含预览图 + 画廊 README。

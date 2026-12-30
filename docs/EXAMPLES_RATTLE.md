@@ -113,11 +113,26 @@ rig=none、camera、lights、bloom、background、parts，parts/lights
 3. `ocaml examples_rattle/build_example.ml <name> --render`：
    等价 diff 必须为零、bob `verify ok`、480p 5s gif 产出。
    diff 非零先修 main.rt，不改已提交 `.humanoc` 迁就 Extract。
-4. 提交只 add 自己路径：`examples/<name>/main.rt`（+ 必要的
-   host 扩展）。已提交 `.humanoc`/`gen.ml` 本轮保留作等价基准；
+4. 预览图与画廊（AGENTS.md「示例预览图与画廊」永久规则）：
+   verify ok 后同节用同一 Extract 工程经 OCaml 驱动 bob
+   真渲染 854×480 静帧 `preview/<name>.png`
+   （`ocaml tools/humanoc.ml render --project
+   build/examples_rattle/<name>/<name>.humanoc --out preview
+   --fast --size 854x480 --frames 1 --render <name>.png`，
+   注册 --spp/--no-fast 的例沿用其口径；与画廊既有图
+   同规格 / 同命名 / 同平铺目录，禁模型生成图冒充），
+   并更新画廊入口 `preview/README.md` 该例行（例名链接、
+   预览图、来源命令、verify 口径）。新例 / 改几何同此；
+   verify 未过则画廊登记「预览图待补（verify 未过）」
+   无图一行，不放占位 / 旧图冒充。`preview/` 预览图
+   png/jpg + README 进仓（生成物不进仓的唯一例外），
+   GLB/gif/mp4/`.pipe` 等仍不进仓。
+5. 提交只 add 自己路径：`examples/<name>/main.rt`（+ 必要的
+   host 扩展）与 `preview/<name>.png`、`preview/README.md`。
+   已提交 `.humanoc`/`gen.ml` 本轮保留作等价基准；
    全量迁移后 `.humanoc` 转生成物、移出仓是独立决策，不在本规范
    预设。
-5. 示例用到的 project 键若 host 尚不支持（mat=/fur=/texture=/
+6. 示例用到的 project 键若 host 尚不支持（mat=/fur=/texture=/
    fog/tonemap/exposure/ortho/clip/rig 等），先在 host 加组件/
    SceneSettings 字段 + Extract 行 + 负向探针，再迁该例；禁止在
    示例里拼字符串绕过 Extract。
