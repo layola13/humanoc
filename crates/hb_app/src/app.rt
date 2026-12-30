@@ -9,17 +9,18 @@
 // single World + Extract snapshot per COPYPLAN line 2).
 //
 // Adaptations (PLAN 4.1-4.5, 5.1-5.3, iron rules 2/6/7):
-// - HumanApp owns registries, schedules, clocks, state machine and
-//   diagnostics. The ECS World itself is line 1 (hb_ecs); until its
-//   interface lands, resource *values* are not stored here, only
-//   resource *names* are registered for conflict checking. That seam
-//   is registered blocked in the line-2 ledger, not faked.
+// - HumanApp owns the ECS World (hb_ecs) — Bevy App { world, .. }.
+//   World/Commands/Query access and descriptor-row registration
+//   live in world_host.rt; deferred commands apply at every
+//   schedule sync point (Bevy ApplyDeferred).
 // - Runner is a closed enum of PLAN's four runners, not a boxed
 //   closure. Editor/Batch run the real schedule loop bounded by
 //   caller-supplied limits; window/input sources do not exist yet
 //   and asking for unbounded editor operation fails loudly.
 // - Executor is deterministic serial: schedule layers in enum order,
 //   systems in resolved order, FixedUpdate repeated per fixed step.
+
+use hb_ecs::{Commands, World};
 
 use crate::clock::{Clocks, FixedStepBatch, DEFAULT_FIXED_TIMESTEP_MICROS};
 use crate::error::{AppError, Namespace, Registry};
@@ -53,6 +54,12 @@ struct StateHook {
 /// then run one runner exactly once.
 #[derive(Drop)]
 pub struct HumanApp {
+    /// The one ECS World this app owns (Bevy App.world). Access
+    /// through world()/world_mut() in world_host.rt.
+    pub(crate) world: World,
+    /// Deferred structural-change queue (Bevy Commands), applied
+    /// at every schedule sync point. See world_host.rt.
+    pub(crate) commands: Commands,
     phase: AppPhase,
     plugins_state: PluginsState,
     plugins: Vec<PluginDescriptor>,
@@ -92,6 +99,8 @@ impl HumanApp {
             i = i + 1;
         }
         HumanApp {
+            world: World::new(),
+            commands: Commands::new(),
             phase: AppPhase::Building,
             plugins_state: PluginsState::Adding,
             plugins: Vec::new(),
@@ -311,8 +320,9 @@ impl HumanApp {
         self.register_named(Namespace::McpTool, name, owner)
     }
 
-    /// Register a resource name. Values live in hb_ecs World (line 1);
-    /// see the blocked seam note at the top of this file.
+    /// Register a resource name for conflict checking only. The
+    /// real World registration is register_resource_info
+    /// (world_host.rt); this name-only form creates no World entry.
     pub fn register_resource(&mut self, name: &str, owner: &str) -> Result<(), AppError> {
         self.register_named(Namespace::Resource, name, owner)
     }
@@ -394,6 +404,10 @@ impl HumanApp {
 
     pub fn registered_names(&self, namespace: Namespace) -> Vec<String> {
         self.registry.names_in(namespace)
+    }
+
+    pub fn registration_owner(&self, namespace: Namespace, name: &str) -> Option<String> {
+        self.registry.owner_of(namespace, name)
     }
 
     pub fn system_count(&self, schedule: ScheduleLabel) -> usize {
@@ -594,11 +608,15 @@ impl HumanApp {
         Ok(())
     }
 
-    /// Run one schedule layer once, in resolved order. Systems whose
-    /// state gate excludes the current state are skipped and counted.
-    /// A system error forces Error state and propagates.
+    /// Run one schedule layer in resolved order; state-gated systems
+    /// are skipped and counted. World tick advances once per run;
+    /// deferred commands apply at the end (ApplyDeferred sync
+    /// point: visible to the next schedule, never mid-schedule).
+    /// A system/apply error forces Error; a system error leaves the
+    /// queue unapplied and pending (visible, not dropped).
     pub fn run_schedule(&mut self, schedule: ScheduleLabel) -> Result<(), AppError> {
         self.require_phase("run a schedule", &[AppPhase::Running])?;
+        self.world.increment_change_tick();
         let index = schedule.index();
         // Snapshot the order; descriptors are cloned out one at a time
         // so a system can take &mut HumanApp without aliasing.
@@ -624,6 +642,10 @@ impl HumanApp {
                 }
             }
             i = i + 1;
+        }
+        if let Err(e) = self.apply_commands() {
+            self.state.force_error();
+            return Err(e);
         }
         Ok(())
     }
@@ -667,6 +689,12 @@ impl HumanApp {
         self.run_schedule(ScheduleLabel::Verify)?;
         self.run_schedule(ScheduleLabel::Export)?;
         self.run_schedule(ScheduleLabel::Last)?;
+        // Frame boundary (Bevy clear_trackers + message buffer
+        // rotation): removed records age one buffer, messages age
+        // one frame, last_change_tick advances. After Last, so
+        // systems this update still saw this frame's trackers.
+        self.world.clear_trackers();
+        self.world.update_messages();
         // Clear before the end-of-update apply, so a transition
         // applied here keeps state_changed true through the whole
         // next update (P2 scan: P1 cleared after, erasing it before
@@ -890,6 +918,18 @@ impl HumanApp {
             s = s + 1;
         }
 
+        let mut line = String::from("world entities=");
+        push_usize(&mut line, self.world.entity_count());
+        line.push_str(" components=");
+        push_usize(&mut line, self.world.registry().component_count());
+        line.push_str(" resources=");
+        push_usize(&mut line, self.world.registry().resource_count());
+        line.push_str(" messages=");
+        push_usize(&mut line, self.world.registry().message_count());
+        line.push_str(" pending_commands=");
+        push_usize(&mut line, self.pending_commands());
+        out.push(line);
+
         let mut line = String::from("clock fixed_timestep_micros=");
         push_u64(&mut line, self.clocks.fixed.timestep_micros());
         line.push_str(" overstep_micros=");
@@ -914,6 +954,10 @@ impl HumanApp {
         push_u64(&mut line, self.diagnostics.systems_skipped_by_state);
         line.push_str(" transitions=");
         push_u64(&mut line, self.diagnostics.transitions_applied);
+        line.push_str(" commands_applied=");
+        push_u64(&mut line, self.diagnostics.commands_applied);
+        line.push_str(" command_sync_points=");
+        push_u64(&mut line, self.diagnostics.command_sync_points);
         out.push(line);
 
         let mut i = 0;
