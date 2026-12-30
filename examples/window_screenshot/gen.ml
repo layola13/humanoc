@@ -7,16 +7,16 @@
    swings across = capture instant, counter tiles tick.
    SCRIPTED REPLAY, not real interaction: see window_screenshot.humanoc
    header. Parts are GLB (AGENTS.md default, not OBJ)
-   via tools/glb.ml; run with cwd = this directory;
+   via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
    generated .glb parts are gitignored, regenerated
    every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
-  Glb.write_box "cube.glb" (0., 0., 0.5) (1., 1., 1.) 0.;
-  Glb.write_box "shutter_frame.glb" (0., 0.5, 2.3) (3.6, 0.16, 2.2) 0.;
-  Glb.write_box "shot_counter_0.glb" (-1.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
-  Glb.write_box "shot_counter_1.glb" (0., 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
-  Glb.write_box "shot_counter_2.glb" (1.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
+  Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
+  Hb_geometry.box_scene "cube.glb" (0., 0., 0.5) (1., 1., 1.) 0.;
+  Hb_geometry.box_scene "shutter_frame.glb" (0., 0.5, 2.3) (3.6, 0.16, 2.2) 0.;
+  Hb_geometry.box_scene "shot_counter_0.glb" (-1.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
+  Hb_geometry.box_scene "shot_counter_1.glb" (0., 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
+  Hb_geometry.box_scene "shot_counter_2.glb" (1.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
   print_endline "window_screenshot: 6 glb parts written"

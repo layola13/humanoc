@@ -20,36 +20,11 @@
    (-1.7,-4.5,1.5)->(-1.5,-3.5,1.7), red point
    (-0.4,-1,1.9), spot (-1.8,2.7,3.9)->origin.
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory; generated
+   hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory; generated
    .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = acos (-1.)
-let box name centre size = Glb.write_box name centre size 0.
-
-let write_sphere path (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
+let box name centre size = Hb_geometry.box_scene name centre size 0.
 
 let () =
   box "floor.glb" (0., 0., -0.05) (9., 10., 0.1);
@@ -72,6 +47,6 @@ let () =
   box "crate1.glb" (-0.15, 1.15, 0.28) (0.56, 0.56, 0.56);
   box "crate2.glb" (1.35, -0.7, 0.4) (0.8, 0.8, 0.8);
   (* Red lamp globe at the volumetric point light. *)
-  write_sphere "red_globe.glb" (-0.4, -1., 1.9) 0.11 28 20;
+  Hb_geometry.sphere_scene "red_globe.glb" (-0.4, -1., 1.9) 0.11 28 20;
   box "lamp_cord.glb" (-0.4, -1., 3.25) (0.03, 0.03, 2.5);
   print_endline "volumetric_fog: 18 glb parts written"

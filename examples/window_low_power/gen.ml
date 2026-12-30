@@ -6,16 +6,16 @@
    rotates; four mode bars = the update-mode cycle.
    SCRIPTED REPLAY, not real interaction: see window_low_power.humanoc
    header. Parts are GLB (AGENTS.md default, not OBJ)
-   via tools/glb.ml; run with cwd = this directory;
+   via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
    generated .glb parts are gitignored, regenerated
    every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
-  Glb.write_box "rotator_cube.glb" (0., 0., 1.5) (0.9, 0.9, 0.9) 0.;
-  Glb.write_box "mode_game.glb" (-2.2, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  Glb.write_box "mode_desktop_app.glb" (-0.75, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  Glb.write_box "mode_request_redraw.glb" (0.75, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  Glb.write_box "mode_wake_up.glb" (2.2, 0., 0.55) (1.7, 0.22, 0.34) 0.;
+  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
+  Hb_geometry.box_scene "rotator_cube.glb" (0., 0., 1.5) (0.9, 0.9, 0.9) 0.;
+  Hb_geometry.box_scene "mode_game.glb" (-2.2, 0., 0.55) (1.7, 0.22, 0.34) 0.;
+  Hb_geometry.box_scene "mode_desktop_app.glb" (-0.75, 0., 0.55) (1.7, 0.22, 0.34) 0.;
+  Hb_geometry.box_scene "mode_request_redraw.glb" (0.75, 0., 0.55) (1.7, 0.22, 0.34) 0.;
+  Hb_geometry.box_scene "mode_wake_up.glb" (2.2, 0., 0.55) (1.7, 0.22, 0.34) 0.;
   print_endline "window_low_power: 6 glb parts written"

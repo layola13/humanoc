@@ -16,11 +16,11 @@
    Bevy y-up -> bob z-up: (x,y,z) -> (x,-z,y); the plane
    gets 0.02 thickness so bob sees a closed solid (top
    face at z=0). Parts are GLB (AGENTS.md default, not
-   OBJ) via tools/glb.ml; run with cwd = this directory;
+   OBJ) via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
    generated .glb parts are gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
-  Glb.write_box "cube.glb" (0., 0., 0.5) (1., 1., 1.) 0.;
+  Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
+  Hb_geometry.box_scene "cube.glb" (0., 0., 0.5) (1., 1., 1.) 0.;
   print_endline "two_passes: 2 glb parts written"

@@ -6,13 +6,13 @@
    around it (decorations off).
    SCRIPTED REPLAY, not real interaction: see window_transparent_window.humanoc
    header. Parts are GLB (AGENTS.md default, not OBJ)
-   via tools/glb.ml; run with cwd = this directory;
+   via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
    generated .glb parts are gitignored, regenerated
    every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
-  Glb.write_box "icon_cube.glb" (0., 0., 1.7) (1.3, 1.3, 1.3) 0.;
-  Glb.write_box "clear_alpha_zero.glb" (0., 0., 0.55) (3.2, 0.22, 0.34) 0.;
+  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
+  Hb_geometry.box_scene "icon_cube.glb" (0., 0., 1.7) (1.3, 1.3, 1.3) 0.;
+  Hb_geometry.box_scene "clear_alpha_zero.glb" (0., 0., 0.55) (3.2, 0.22, 0.34) 0.;
   print_endline "window_transparent_window: 3 glb parts written"

@@ -11,51 +11,51 @@
    - Sprite asset/UI text/keyboard: excluded; GOLD colour and
    - 2x phase kept, lanes schematic.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir: (cd examples/time_virtual_time && ocaml gen.ml)
+   hb_geometry (tools/hb_geometry.ml glue); run cwd=this dir: (cd examples/time_virtual_time && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
-  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
   (* Real time lane (unscaled, unpaused) *)
-  Glb.write_box "real_lane.glb" (0.000, 0.000, 2.700) (8.800, 0.700, 0.140) 0.0;
+  Hb_geometry.box_scene "real_lane.glb" (0.000, 0.000, 2.700) (8.800, 0.700, 0.140) 0.0;
   (* Virtual time lane (scaled/paused), sprite y=-160 upstream *)
-  Glb.write_box "virtual_lane.glb" (0.000, 0.000, 1.200) (8.800, 0.700, 0.140) 0.0;
+  Hb_geometry.box_scene "virtual_lane.glb" (0.000, 0.000, 1.200) (8.800, 0.700, 0.140) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_0.glb" (0.000, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_0.glb" (0.000, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_0.glb" (0.000, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_0.glb" (0.000, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_1.glb" (1.726, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_1.glb" (1.726, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_1.glb" (3.029, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_1.glb" (3.029, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_2.glb" (3.029, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_2.glb" (3.029, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_2.glb" (3.273, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_2.glb" (3.273, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_3.glb" (3.591, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_3.glb" (3.591, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_3.glb" (0.508, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_3.glb" (0.508, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_4.glb" (3.273, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_4.glb" (3.273, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_4.glb" (-2.724, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_4.glb" (-2.724, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_5.glb" (2.154, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_5.glb" (2.154, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_5.glb" (-3.452, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_5.glb" (-3.452, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Real sprite x=sin(elapsed)*500 (samples) *)
-  Glb.write_box "real_sprite_6.glb" (0.508, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "real_sprite_6.glb" (0.508, 0.000, 2.700) (0.550, 0.700, 0.550) 0.0;
   (* Virtual GOLD sprite, relative_speed=2 phase *)
-  Glb.write_box "virtual_sprite_6.glb" (-1.006, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
+  Hb_geometry.box_scene "virtual_sprite_6.glb" (-1.006, 0.000, 1.200) (0.550, 0.700, 0.550) 0.0;
   (* Space: toggle pause Virtual *)
-  Glb.write_box "pause_toggle.glb" (-3.400, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
+  Hb_geometry.box_scene "pause_toggle.glb" (-3.400, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
   (* Up: speed +1 (clamp 0.25..5) *)
-  Glb.write_box "speed_up.glb" (-1.200, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
+  Hb_geometry.box_scene "speed_up.glb" (-1.200, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
   (* Down: speed -1 *)
-  Glb.write_box "speed_down.glb" (1.000, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
+  Hb_geometry.box_scene "speed_down.glb" (1.000, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
   (* info text on_real_timer 250ms *)
-  Glb.write_box "info_refresh.glb" (3.300, 0.000, 0.400) (2.000, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "info_refresh.glb" (3.300, 0.000, 0.400) (2.000, 0.700, 0.350) 0.0;
   print_endline "time_virtual_time: 21 glb parts written"

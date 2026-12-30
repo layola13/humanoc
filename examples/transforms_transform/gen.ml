@@ -19,45 +19,13 @@
    has no scale surface; sphere stays at scale 1 (t=0
    size, r=3). Ico-sphere tessellation -> UV sphere here.
    Directional illuminance -> bob sun power 3.
-   Default part format is GLB via tools/glb.ml; run with
+   Default part format is GLB via hb_geometry (tools/hb_geometry.ml glue); run with
    cwd = this directory; generated .glb are gitignored. *)
-#use "../../tools/glb.ml";;
-
-let pi = 4.0 *. atan 1.0
-
-(* UV sphere, smooth normals, CCW from outside. *)
-let write_sphere path (cx, cy, cz) r =
-  let rings = 24 and segs = 36 in
-  let vertex i j =
-    let phi = pi *. float_of_int i /. float_of_int rings in
-    let th = 2.0 *. pi *. float_of_int j /. float_of_int segs in
-    let n =
-      (sin phi *. cos th, sin phi *. sin th, cos phi)
-    in
-    let (nx, ny, nz) = n in
-    ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), n)
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-           (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i))
-  in
-  Glb.write path vertices triangles
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  write_sphere "sphere.glb" (0., 0., 0.) 3.0;
+  Hb_geometry.sphere_scene "sphere.glb" (0., 0., 0.) 3.0 36 24;
   (* cube spawn bevy (0,0,-10) -> scene (0,10,0); rotY(PI/2)
      is axis-symmetric on a cube, baked as rotZ 90. *)
-  Glb.write_box "cube.glb" (0., 10., 0.) (1., 1., 1.) 90.;
+  Hb_geometry.box_scene "cube.glb" (0., 10., 0.) (1., 1., 1.) 90.;
   print_endline "transforms_transform: 2 glb parts written"

@@ -12,10 +12,10 @@
    the 5 s video, seamless) has no surface; the cube turns
    180 deg and back instead. Directional illuminance has no
    bob unit; sun power is bob's default 3.
-   Default part format is GLB via tools/glb.ml; run with
+   Default part format is GLB via hb_geometry (tools/hb_geometry.ml glue); run with
    cwd = this directory; generated .glb is gitignored. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "cube.glb" (0., 0., 0.) (1., 1., 1.) 0.;
+  Hb_geometry.box_scene "cube.glb" (0., 0., 0.) (1., 1., 1.) 0.;
   print_endline "transforms_3d_rotation: 1 glb part written"

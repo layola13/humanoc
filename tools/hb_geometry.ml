@@ -82,15 +82,11 @@ module Hb_geometry = struct
 
   let euler_arg (x, y, z) = [ "--euler-deg"; triple (x, y, z) ]
 
-  let basis_arg (bx, by, bz) =
+  let basis_arg ((bxx, bxy, bxz), (byx, byy, byz), (bzx, bzy, bzz)) =
     [ "--basis";
       String.concat ","
         (List.map num
-           [ fst3 bx; snd3 bx; thd3 bx; fst3 by; snd3 by; thd3 by;
-             fst3 bz; snd3 bz; thd3 bz ]) ]
-  and fst3 (a, _, _) = a
-  and snd3 (_, b, _) = b
-  and thd3 (_, _, c) = c
+           [ bxx; bxy; bxz; byx; byy; byz; bzx; bzy; bzz ]) ]
 
   let scale_arg s = [ "--scale"; triple s ]
 
@@ -156,4 +152,165 @@ module Hb_geometry = struct
   let obox_scene out centre (u, v, n) half =
     obox_bevy out (to_bevy centre)
       (to_bevy u, to_bevy v, to_bevy n) half
+
+  (* ---- scene-frame oriented primitives (C group) ----
+     Each is an existing hb_geometry primitive under --basis /
+     --scale; the frame math here only states placement, the
+     mesh is generated in Rattle. Scene vectors convert with
+     to_bevy (a proper rotation, handedness preserved). *)
+
+  let sub (a, b, c) (d, e, f) = (a -. d, b -. e, c -. f)
+  let add (a, b, c) (d, e, f) = (a +. d, b +. e, c +. f)
+  let scale s (a, b, c) = (s *. a, s *. b, s *. c)
+  let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
+  let cross (a, b, c) (d, e, f) =
+    (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
+  let norm v =
+    let l = sqrt (dot v v) in
+    if l < 1e-12 then fail "zero-length geometry axis"
+    else scale (1. /. l) v
+  let mid a b = scale 0.5 (add a b)
+
+  (* Right-handed frame with [axis] as the second column
+     (local +Y, the cone/cylinder/cuboid-length axis). *)
+  let frame_y axis =
+    let u = norm axis in
+    let seed =
+      if abs_float (dot u (0., 0., 1.)) > 0.9 then (1., 0., 0.)
+      else (0., 0., 1.) in
+    let v = norm (cross seed u) in
+    let w = cross v u in
+    (v, u, w)
+
+  (* Square-section bar a->b, half-thickness h: cuboid under
+     basis (the gizmo/line stroke primitive). *)
+  let bar_scene out a b h =
+    let axis = sub b a in
+    let len = sqrt (dot axis axis) in
+    if len < 1e-12 then fail "bar with coincident endpoints";
+    let (v, u, w) = frame_y axis in
+    obox_scene out (mid a b) (v, u, w) (h, len /. 2., h)
+
+  (* Closed cone, circular base at [base], apex at [tip]. *)
+  let cone_scene out base tip r resolution =
+    let axis = sub tip base in
+    let len = sqrt (dot axis axis) in
+    if len < 1e-12 then fail "cone with coincident base/tip";
+    let (v, u, w) = frame_y axis in
+    geometry "cone" out
+      (Some (Printf.sprintf "radius=%s,height=%s,resolution=%d"
+               (num r) (num len) resolution))
+      (to_bevy (mid base tip))
+      (basis_arg (to_bevy v, to_bevy u, to_bevy w))
+
+  (* Ellipsoid segment a->b radius r (a = b is a sphere):
+     unit sphere scaled (axial, r, r) under the axis basis,
+     axial = half-length + 0.7r, the helmet/limb shape the
+     gltf/human_rig examples hand-rolled. *)
+  let segment_scene out a b r sectors stacks =
+    let axis = sub b a in
+    let half = sqrt (dot axis axis) /. 2. in
+    let (v, u, w) =
+      if half < 1e-9 then ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+      else frame_y axis in
+    let axial = if half < 1e-9 then r else half +. r *. 0.7 in
+    geometry "sphere-uv" out
+      (Some (Printf.sprintf "radius=1,sectors=%d,stacks=%d"
+               sectors stacks))
+      (to_bevy (mid a b))
+      (scale_arg (r, axial, r)
+       @ basis_arg (to_bevy v, to_bevy u, to_bevy w))
+
+  (* Flat disc in the scene XY plane: cylinder axis bevy +Y
+     lands on scene +Z. *)
+  let disc_scene out centre r thick resolution =
+    cylinder_bevy out (to_bevy centre) r thick resolution
+
+  (* Triangular prism: scene triangle a b c (y = 0 plane)
+     extruded +-thick/2 in scene Y. Bevy profile is the
+     (x, z) triangle extruded in bevy Z (= scene -Y). *)
+  let wedge_scene out a b c thick =
+    let (ax, _, az) = a and (bx, _, bz) = b and (cx, _, cz) = c in
+    let area2 = (bx -. ax) *. (cz -. az) -. (cx -. ax) *. (bz -. az) in
+    if abs_float area2 < 1e-12 then fail "wedge triangle is degenerate";
+    let (b, c) = if area2 < 0. then (c, b) else (b, c) in
+    let (bx, _, bz) = b and (cx, _, cz) = c in
+    geometry "extrusion" out
+      (Some (Printf.sprintf
+               "profile=triangle2d,a=%s:%s,b=%s:%s,c=%s:%s,half_depth=%s"
+               (num ax) (num az) (num bx) (num bz) (num cx) (num cz)
+               (num (thick /. 2.))))
+      (0., 0., 0.) []
+
+  let sphere_ico_scene out centre r subdivisions =
+    geometry "sphere-ico" out
+      (Some (Printf.sprintf "radius=%s,subdivisions=%d" (num r)
+               subdivisions))
+      (to_bevy centre) []
+
+  (* Square-section tube along a scene polyline (hb_geometry
+     tube primitive; points convert to bevy frame). *)
+  let tube_scene out pts h closed =
+    let points =
+      String.concat ";"
+        (List.map (fun p ->
+           let (x, y, z) = to_bevy p in
+           Printf.sprintf "%s:%s:%s" (num x) (num y) (num z)) pts) in
+    geometry "tube" out
+      (Some (Printf.sprintf "points=%s,half=%s,closed=%d" points
+               (num h) (if closed then 1 else 0)))
+      (0., 0., 0.) []
+
+  (* ---- scene-frame profile sweeps (B group d-f) ---- *)
+
+  (* Ellipsoid tilted about the scene X axis (fog_volumes
+     ears/body): scene radii convert as ellipsoid_scene, the
+     tilt is a bevy rotX of the same angle (conjugation by
+     the frame rotation, which is itself about X). *)
+  let ellipsoid_scene_tilt out centre (rx, ry, rz) sectors stacks
+      tilt_deg =
+    geometry "sphere-uv" out
+      (Some (Printf.sprintf "radius=1,sectors=%d,stacks=%d" sectors
+               stacks))
+      (to_bevy centre)
+      (scale_arg (rx, rz, ry) @ euler_arg (tilt_deg, 0., 0.))
+
+  (* Lathe about the scene Z axis at (cx, cy): profile is
+     (radius, scene z) bottom-to-top, revolved about bevy +Y
+     and centred at bevy (cx, 0, -cy) (depth_of_field caps). *)
+  let lathe_scene out (cx, cy) profile resolution =
+    let text =
+      String.concat "|"
+        (List.map
+           (fun (r, z) -> Printf.sprintf "%s:%s" (num r) (num z))
+           profile) in
+    geometry "lathe" out
+      (Some (Printf.sprintf "profile=%s,resolution=%d" text resolution))
+      (cx, 0., -.cy) []
+
+  (* Ribbon in the scene XZ plane: points are (x, z), the
+     prism spans scene y in [y_front, y_back] (easing curve /
+     bar / dot; a two-point ribbon is a segment prism).
+     Bevy points are (x, z), depth is (-y_back, -y_front). *)
+  let ribbon_scene out points half_width y_front y_back =
+    let text =
+      String.concat "|"
+        (List.map
+           (fun (x, z) -> Printf.sprintf "%s:%s" (num x) (num z))
+           points) in
+    geometry "ribbon" out
+      (Some (Printf.sprintf "points=%s,half_width=%s,depth=%s:%s"
+               text (num half_width) (num (-.y_back))
+               (num (-.y_front))))
+      (0., 0., 0.) []
+
+  (* Square ring frame in the scene XZ plane at centre
+     (cx, cy, cz), centreline half-extent [half], ring
+     half-width [half_width], scene-Y half-thickness
+     [half_thick] (easing plot frame). *)
+  let frame_scene out centre half half_width half_thick =
+    geometry "frame" out
+      (Some (Printf.sprintf "half=%s,half_width=%s,half_depth=%s"
+               (num half) (num half_width) (num half_thick)))
+      (to_bevy centre) []
 end
