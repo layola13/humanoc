@@ -80,7 +80,7 @@ spp 是路径追踪每像素采样，**不是 MSAA、不是 TAA 累积**。
 | Linear/Reinhard/ReinhardLuminance/SomewhatBoringDisplayTransform/TonyMcMapface/KhronosPbrNeutral | 无 | **blocked**（6/10，严格降级大声失败） |
 | DebandDither::Enabled | 无 | blocked（Disabled 为 exact no-op） |
 | Msaa::Sample2/4/8 | 无（spp 不是 MSAA） | blocked（Off 为 exact） |
-| Bloom intensity 0..1 | bloom=<intensity> | approximate（0 为 exact）；>1 超 bob 范围 blocked |
+| Bloom intensity 0..1 | bloom=<k>，k=min(1,2*scattered) 校准换算（docs/BLOOM_CALIBRATION.md，NATURAL→0.3） | approximate（0 为 exact）；Additive 总量需 k>1 时 blocked |
 | Bloom 其余字段偏离 NATURAL | 无 | blocked_fields 逐项报，严格降级拒绝 |
 | Fxaa enabled | 无（spp/denoise 不是 FXAA） | blocked（disabled 为 exact） |
 | TemporalAntiAliasing 存在 | 无（无时域历史/运动向量） | blocked |
