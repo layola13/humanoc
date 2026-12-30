@@ -92,9 +92,12 @@ character_id=18
 topology=bevy-occlusion-culling/1
 params_hash=occlusion_culling
 rig=none
+ground=false
 camera=0,-9,0:0,0,0:45
-light=sun:-0.4,0.3,-0.85:1,1,1:3
-light=area:0,-8,4:0,0,0:1,0.98,0.95:350:10,6
+light=sun:-0.4,0.3,-0.85:1,1,1:5
+light=area:0,-8,4:0,0,0:1,0.98,0.95:600:10,6
+background=0.169,0.173,0.184:1.7
+exposure=0.2
 |}
 
 
@@ -113,11 +116,9 @@ let () =
     (fun i (x, y, z) ->
        emit (Printf.sprintf "cube_%03d" i) "plastic" "0.75,0.75,0.75"
          (fun path ->
-            Hb_geometry.box_scene path (x, -.z, y) (0.1, 0.1, 0.1) 0.))
+            Hb_geometry.box_scene path (x, -.z, y) (0.15, 0.15, 0.15) 0.))
     vs;
   (* backdrop sphere, matte dark (see header) *)
-  emit "backdrop" "matte" "0.16,0.17,0.2" (fun path ->
-    Hb_geometry.sphere_scene path (0., 0., 0.) 25. 40 28);
   let oc = open_out (dir ^ "/occlusion_culling.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter (output_string oc) (List.rev !parts);

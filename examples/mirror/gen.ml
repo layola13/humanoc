@@ -77,12 +77,14 @@ character_id=16
 topology=bevy-mirror/1
 params_hash=mirror
 rig=none
-camera=3.8,7.8,3.0:-0.5,0,0.4:45
-light=area:5,7,4:-0.5,0,0.5:1,0.98,0.94:800:8,4
-light=area:-3,3,8:-0.5,0,0:0.94,0.96,1:800:10,6
+ground=false
+camera=-4.6,6.4,2.7:-0.7,0.2,0.7:45
+light=sun:-0.55,0.75,-0.35:1,0.98,0.94:2.5
+light=area:-3,6,5:-0.7,0,0.5:0.94,0.96,1:150:8,4
+background=0.169,0.173,0.184:1.7
 part=mirror_plane:mirror_plane.glb:glass:0.96,0.97,0.98
 part=ground:ground.glb:matte:0,0.36,0
-part=backdrop:backdrop.glb:matte:0.2,0.27,0.4
+mat=ground;metallic=0;roughness=1
 |}
 (* Fox stand-in parts: (name, (preset, colour), centre, size,
    pitch deg about Y). Fox faces -x, feet on z=0 at the
@@ -122,7 +124,6 @@ let () =
   Hb_geometry.box_scene "mirror_plane.glb" (-0.5, 0., 1.5)
     (6., 0.06, 3.) 0.;
   Hb_geometry.disc_scene "ground.glb" (-0.5, 0., -0.02) 4. 0.04 48;
-  Hb_geometry.sphere_scene "backdrop.glb" (-0.5, 0., 0.) 14. 24 16;
   let oc = open_out "mirror.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter
@@ -137,4 +138,4 @@ let () =
     [ ("", 1.); ("refl_", -1.) ];
   close_out oc;
   Printf.printf "mirror: %d glb parts written\n"
-    (3 + (2 * List.length fox_parts))
+    (2 + (2 * List.length fox_parts))

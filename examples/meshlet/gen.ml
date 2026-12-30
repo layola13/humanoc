@@ -25,16 +25,16 @@
    (ellipsoid_scene), floor cuboid. *)
 let bunny prefix x y dir =
   let p name = prefix ^ "_" ^ name ^ ".glb" in
-  Hb_geometry.ellipsoid_scene (p "body") (x, y, 0.17)
-    (0.115, 0.15, 0.17) 36 24;
+  Hb_geometry.ellipsoid_scene (p "body") (x, y, 0.11)
+    (0.075, 0.10, 0.11) 36 24;
   Hb_geometry.ellipsoid_scene (p "head")
-    (x, y +. dir *. 0.13, 0.36) (0.095, 0.095, 0.10) 36 24;
+    (x, y +. dir *. 0.085, 0.24) (0.062, 0.062, 0.066) 36 24;
   Hb_geometry.ellipsoid_scene (p "ear_l")
-    (x -. 0.045, y +. dir *. 0.09, 0.53) (0.032, 0.038, 0.12) 24 18;
+    (x -. 0.03, y +. dir *. 0.06, 0.35) (0.021, 0.025, 0.08) 24 18;
   Hb_geometry.ellipsoid_scene (p "ear_r")
-    (x +. 0.045, y +. dir *. 0.09, 0.53) (0.032, 0.038, 0.12) 24 18;
+    (x +. 0.03, y +. dir *. 0.06, 0.35) (0.021, 0.025, 0.08) 24 18;
   Hb_geometry.ellipsoid_scene (p "tail")
-    (x, y -. dir *. 0.16, 0.20) (0.055, 0.055, 0.055) 24 18
+    (x, y -. dir *. 0.105, 0.13) (0.036, 0.036, 0.036) 24 18
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;

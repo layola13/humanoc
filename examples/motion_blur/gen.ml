@@ -184,15 +184,16 @@ topology=bevy-motion-blur/1
 params_hash=motion_blur
 rig=none
 camera=%s:%s:57.3
-light=sun:-1,1,-0.7:1,1,1:3
+light=sun:-1,1,-0.7:1,1,1:1.5
 light=point:%.3f,%.3f,4:1,1,1:400:0
+background=0.32,0.62,1:0.8
 shutter=1
 ground=false
 |} (bob cam) (bob look) cx (-.cz) in
   (* ground + sky backdrop *)
   let g = new_mesh () in
   box g (move (0., -0.66, 0.) ident) (80., 0.02, 80.);
-  add_part "ground" "matte" "0.62,0.62,0.62" g;
+  add_part "ground" "matte" "0.55,0.53,0.5" g;
   (* cars *)
   let colours =
     [| "1,0,0"; "1,1,0"; "0.02,0.02,0.02"; "0,0,1";
@@ -239,10 +240,10 @@ ground=false
       let leaves = new_mesh () in
       ico_sphere leaves (move (x, -0.3, z) ident) 0.15;
       add_part (Printf.sprintf "tree_%s_%d_leaves" side i)
-        "matte" "0,0.85,0" leaves;
+        "matte" "0.12,0.55,0.12" leaves;
       let trunk = new_mesh () in
       capsule trunk (move (x, -0.5, z) ident) 0.025 0.55;
       add_part (Printf.sprintf "tree_%s_%d_trunk" side i)
-        "matte" "0.63,0.45,0.45" trunk
+        "matte" "0.4,0.25,0.18" trunk
     done) [ ("out", 0.07); ("in", -0.07) ];
   finish header "motion_blur.humanoc"
