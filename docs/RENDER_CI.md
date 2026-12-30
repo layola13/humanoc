@@ -248,7 +248,17 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   全绿（hb_geometry 53）；motion_blur 同 CI 口径
   traced --spp 2、854x480/150 帧/30fps 视频 +
   预览静帧均 verify ok（441 parts, 2 lights）。
-  Action 转 ok 待下个 run 注解确认，不预先计数。
+  Action 转 ok 已由 run 39 确认（见下）。
+- run 39（549d950，含接缝修复）：shard 0 ok=19
+  fail=0，**motion_blur 转 ok**；clothing / human /
+  human_full / human_rig / human_skin / human_white
+  所在分片（3/12/15/0/1/2）同 run 亦 fail=0，
+  depth_of_field 已在 run 38 转 ok。**run 24 八例
+  至此全部 Action verify ok**。run 39 其余分片
+  15/16 fail=0，shard 14（depth_of_field +
+  human_expression）收尾时 API 限额撞 403，未取到
+  该片最终计数与 summary 结论，不预先计数；
+  human_expression 在 run 38 为 rc=1，归其线。
 - 公开 API 限额：未认证 60 次/小时，轮询+注解易撞
   403 rate limit；跟进 run 时省着用（注解只查目标
   分片、轮询间隔拉长）。
