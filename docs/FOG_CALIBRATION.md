@@ -162,3 +162,38 @@ bunny 可见雾感与 backdrop 不洗白的折中，体积形状/纹理
   bob 雾层全场填充、所有光都散射。
 - alpha 乘 intensity vs 乘 density 的差异（alpha<1 时
   bob 远端仍全雾、Bevy 封顶 alpha）：登记，未建模。
+
+## volumetric_fog 重做（2026-12-30，用户对比原版）
+
+旧预览与 Bevy 原版完全不同样，根因三层：(1) 场景是臆造的
+窗户房间（原版 glTF 实测为空的人字屋顶长厅 x±3.16、檐高
+4.75、脊高 6.32、长 13.48，+x 屋面开口四条宽板条，sun
+68300 lux 暖色自板条缝入）；(2) 窗面 emission=26 + sun
+洗白全场；(3) preview 走 bob `--fast`，而 bob fog 光束只在
+path tracer 存在。
+
+bob 1.4 能力结论（spec fog + 像素探针）：`fog(amount=)` 是
+真体积散射——"lit by lamps, sun and glowing parts, with
+halos and beams"，聚光锥与红点光晕均为 bob 真计算，非几何
+光锥冒充。但 `--fast` 完全不画光束：同场景 320×400 spp8
+光束区/背景亮度 traced 109/24（4.5×），--fast 29/68
+（0.42×，无束）。故本例注册渲染为 traced（--no-fast，同
+depth_of_field 先例），preview png 以 traced 640×800 spp16
+回仓，画廊条目不变。
+
+新参数：fog=0.06 均匀（σ=0.1×(0.3+0.3)，去 height 层，
+FogVolume 本均匀）、background=0.02（clear+ambient 0）、
+bloom=0.3；灯功率按光束探针校准 point 25 / spot 300 /
+sun 4——表面校准值（lumens/lux÷998=10/50/68）实测 sun 68
+把厅洗成米色（背景亮度 95、束/背景 1.6）、spot 50 锥弱，
+弃用并登记。终图探针：束 (117,107,106) lum 109、背景
+lum 25、红晕 (193,27,24)。
+
+Blocked 残余（不冒充）：FogVolume 盒形（scale 35）、
+density/absorption/scattering 分离、各向异性/相位函数、
+raymarch 步数、逐光 VolumetricLight opt-in 无 bob 面
+（bob 雾填满全厅、所有光都散射；本例 t=0 三光在原版皆
+volumetric，opt-in 恰合）；TonyMcMapface、pisa skybox、
+glTF 墙面 normal map 未抄；点光运动/WASD/P/L/N/帮助
+文字静态 t=0。旧表 volumetric 行 fog=0.085:4.2 已被
+fog=0.06 取代。

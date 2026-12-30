@@ -1,52 +1,71 @@
 (* Bevy examples/3d/volumetric_fog.rs -> GLB parts
    (MIT/Apache-2.0 upstream bevy; attribution retained).
-   Semantics copied (default settings: volumetric spot +
-   point on, non-volumetric directional off): camera bevy
-   (-1.7,1.5,4.5)->(-1.5,1.7,3.5), Tonemapping::
-   TonyMcMapface, Bloom::default, pisa skybox brightness
-   1000, VolumetricFog ambient_intensity 0,
-   GlobalAmbientLight::NONE, clear colour srgb
-   (0.02,0.02,0.02); red PointLight bevy (-0.4,1.9,1)
-   intensity 10000 range 150 shadows on + VolumetricLight,
-   moving x -1.93..-0.4; white SpotLight bevy
-   (-1.8,3.9,-2.7)->origin intensity 50000 inner 0.76
-   outer 0.94 rad shadows on + VolumetricLight; FogVolume
-   scale 35; glTF scene VolumetricFogExample.glb (with its
-   own directional light made volumetric) NOT copied --
-   a dark room is rebuilt procedurally: floor, back wall
-   with a bright window opening, side walls, pillars,
-   crates, red lamp globe at the point-light position.
-   Bevy y-up -> bob z-up: (x,y,z)->(x,-z,y): camera
-   (-1.7,-4.5,1.5)->(-1.5,-3.5,1.7), red point
-   (-0.4,-1,1.9), spot (-1.8,2.7,3.9)->origin.
-   Default part format is GLB, not OBJ (AGENTS.md), via
-   hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory; generated
-   .glb parts are gitignored. *)
+   The glTF scene VolumetricFogExample.glb is NOT copied;
+   its measured geometry is rebuilt procedurally: a long
+   gable-roof hall (outer x +-3.16, eaves y 4.75, ridge
+   y 6.32, z +-6.74 in bevy frame; inner shell inset
+   ~0.3) whose right roof slope has an opening
+   (bevy z -5.85..-3.02) covered by four wide slats
+   (0.544 wide, 0.217 gaps) that the glTF directional
+   sun (68300 lux, warm) shines through. One grey
+   material (baseColor 0.8, roughness 0.5, double-sided,
+   wall normal map not copied). Bevy y-up -> bob z-up:
+   (x,y,z)->(x,-z,y), so the slat opening lands at bob
+   y 3.02..5.85 on the +x roof slope, camera at bob
+   (-1.7,-4.5,1.5) looking +y. Default part format is
+   GLB, not OBJ (AGENTS.md), via hb_geometry
+   (tools/hb_geometry.ml glue); run with cwd = this
+   directory; generated .glb parts are gitignored. *)
 #use "../../tools/hb_geometry.ml";;
 
 let box name centre size = Hb_geometry.box_scene name centre size 0.
 
+(* Roof slope frame: u along the slope (ridge->eave),
+   v along the hall, n = u x v. Slope drops 1.57 over
+   run 3.16 (ridge z 6.32, eave z 4.75). *)
+let slope_len = sqrt (3.16 *. 3.16 +. 1.57 *. 1.57)
+let ux = 3.16 /. slope_len
+let uz = 1.57 /. slope_len
+
+let roof_slab name sign y0 y1 =
+  let u = (sign *. ux, 0., -.uz) in
+  let v = (0., 1., 0.) in
+  let n = (uz, 0., sign *. ux) in
+  (* Centre offset along the outward normal
+     (sign*uz, 0, ux) so the inner face lies on the
+     measured slope line. *)
+  let cx = sign *. 1.58 +. sign *. uz *. 0.09 in
+  let cz = 5.535 +. ux *. 0.09 in
+  Hb_geometry.obox_scene name (cx, (y0 +. y1) /. 2., cz) (u, v, n)
+    (slope_len /. 2., (y1 -. y0) /. 2., 0.09)
+
+let slat name yc =
+  let u = (ux, 0., -.uz) in
+  let v = (0., 1., 0.) in
+  let n = (uz, 0., ux) in
+  Hb_geometry.obox_scene name (1.5, yc, 5.32) (u, v, n)
+    (1.49, 0.272, 0.07)
+
 let () =
-  box "floor.glb" (0., 0., -0.05) (9., 10., 0.1);
-  box "ceiling.glb" (0., 0., 4.55) (9., 10., 0.1);
-  box "wall_left.glb" (-3.55, 0., 2.25) (0.1, 10., 4.5);
-  box "wall_right.glb" (3.55, 0., 2.25) (0.1, 10., 4.5);
-  (* Back wall (scene y=3.5) around a window opening
-     x -0.2..1.8, z 1.2..3.4, bright pane behind it. *)
-  box "back_left.glb" (-1.85, 3.5, 2.25) (3.3, 0.15, 4.5);
-  box "back_right.glb" (2.65, 3.5, 2.25) (1.7, 0.15, 4.5);
-  box "back_below.glb" (0.8, 3.5, 0.6) (2., 0.15, 1.2);
-  box "back_above.glb" (0.8, 3.5, 3.95) (2., 0.15, 1.1);
-  box "window_pane.glb" (0.8, 3.72, 2.3) (2., 0.08, 2.2);
-  box "window_bar_v.glb" (0.8, 3.5, 2.3) (0.09, 0.18, 2.2);
-  box "window_bar_h.glb" (0.8, 3.5, 2.3) (2., 0.18, 0.09);
-  (* Pillars the light shafts break around + crates. *)
-  box "pillar_l.glb" (-1.9, 1.2, 2.25) (0.45, 0.45, 4.5);
-  box "pillar_r.glb" (2.1, 0.6, 2.25) (0.45, 0.45, 4.5);
-  box "crate0.glb" (-0.9, 0.9, 0.35) (0.7, 0.7, 0.7);
-  box "crate1.glb" (-0.15, 1.15, 0.28) (0.56, 0.56, 0.56);
-  box "crate2.glb" (1.35, -0.7, 0.4) (0.8, 0.8, 0.8);
-  (* Red lamp globe at the volumetric point light. *)
-  Hb_geometry.sphere_scene "red_globe.glb" (-0.4, -1., 1.9) 0.11 28 20;
-  box "lamp_cord.glb" (-0.4, -1., 3.25) (0.03, 0.03, 2.5);
-  print_endline "volumetric_fog: 18 glb parts written"
+  (* Inner floor top at z 0.25, walls at x +-2.84. *)
+  box "floor.glb" (0., 0., 0.125) (6.32, 13.48, 0.25);
+  box "wall_l.glb" (-3.0, 0., 2.375) (0.32, 13.48, 4.75);
+  box "wall_r.glb" (3.0, 0., 2.375) (0.32, 13.48, 4.75);
+  (* Gable end walls (pentagon profile extruded in y). *)
+  let gable =
+    [ (-3.16, 0.); (3.16, 0.); (3.16, 4.75); (0., 6.32);
+      (-3.16, 4.75) ] in
+  Hb_geometry.prism_scene "gable_near.glb" gable (-6.74) (-6.5);
+  Hb_geometry.prism_scene "gable_far.glb" gable 6.5 6.74;
+  (* Left roof slope solid; right slope split around the
+     slat opening y 3.02..5.85. *)
+  roof_slab "roof_l.glb" (-1.) (-6.74) 6.74;
+  roof_slab "roof_r_near.glb" 1. (-6.74) 3.02;
+  roof_slab "roof_r_far.glb" 1. 5.85 6.74;
+  (* Four slats over the opening (centres measured from
+     the glTF: bevy z -3.295/-4.056/-4.818/-5.579). *)
+  slat "slat0.glb" 3.295;
+  slat "slat1.glb" 4.056;
+  slat "slat2.glb" 4.818;
+  slat "slat3.glb" 5.579;
+  print_endline "volumetric_fog: 12 glb parts written"
