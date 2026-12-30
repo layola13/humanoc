@@ -1,7 +1,7 @@
 (* Generator for examples/sheen_subsurface: wiring proof for the
    project mat= sheen= / subsurface= / sss_radius= keys (bob
    mat(sheen=, subsurface=, sss_radius=), spec @materials).
-   Three r=0.55 spheres on a backdrop: velvet (fabric preset,
+   Three r=0.55 spheres on a floor slab: velvet (fabric preset,
    roughness 0.92, sheen 1), wax (plain, roughness 0.55,
    subsurface 0.95, sss_radius 0.06 m) and its plain twin as
    control (same colour/roughness, no subsurface). A back point
@@ -22,7 +22,12 @@ let project =
    # velvet: fabric preset, roughness 0.92, sheen 1 (grazing\n\
    # velvet lobe). wax: plain, roughness 0.55, subsurface 0.95,\n\
    # sss_radius 0.06 m. control: wax twin without subsurface.\n\
-   # Back point light makes the wax scatter against control.\n\
+   # Back point light (hidden behind the wax sphere) makes\n\
+   # the wax scatter against control; floor slab grounds the\n\
+   # spheres; no backdrop part -- its box front face\n\
+   # rendered one triangle only (diagonal seam, probed by\n\
+   # removal), the ClearColor world is the studio backdrop\n\
+   # (similarity redo).\n\
    # Blocked / probed (bob 1.3.3, registered not faked):\n\
    # - sheen is one scalar: no sheen-roughness/colour channel\n\
    #   (sheen_roughness= is an unknown keyword, loud error);\n\
@@ -44,16 +49,18 @@ let project =
    ground=false\n\
    camera=0,-3.6,1:0,0,0.55:38\n\
    light=area:-2,-2.5,2.5:0,0,0.55:1,0.98,0.94:120:1.5,1.5\n\
-   light=point:0,1.6,1.4:1,0.85,0.7:25:0\n\
+   light=point:0,0.95,0.75:1,0.8,0.62:40:0\n\
    light=area:2.5,-2,1.5:0,0,0.55:0.9,0.93,1:40:1.2,1.2\n\
    background=0.169,0.173,0.184:1.4\n\
-   part=backdrop:backdrop.glb:matte:0.32,0.34,0.4\n\
+   part=floor:floor.glb:matte:0.2,0.22,0.28\n\
+\
    part=velvet:velvet.glb:fabric:0.72,0.22,0.28\n\
    part=wax:wax.glb::0.88,0.58,0.46\n\
    part=control:control.glb::0.88,0.58,0.46\n\
-   mat=backdrop;roughness=1;emissive=0.32,0.34,0.4;emission=0.55\n\
+   mat=floor;roughness=1\n\
+\
    mat=velvet;roughness=0.92;sheen=1\n\
-   mat=wax;roughness=0.55;subsurface=0.95;sss_radius=0.06\n\
+   mat=wax;roughness=0.55;subsurface=0.95;sss_radius=0.12\n\
    mat=control;roughness=0.55\n"
 
 let () =
@@ -65,11 +72,16 @@ let () =
     0.55 64 40;
   Hb_geometry.sphere_scene (dir ^ "/control.glb") (1.3, 0., 0.55)
     0.55 64 40;
-  (* backdrop: thin closed box at y=2.2..2.4 facing -Y *)
-  Hb_geometry.box_scene (dir ^ "/backdrop.glb") (0., 2.3, 1.)
-    (8., 0.2, 4.) 0.;
+  (* floor slab: spheres rest on z=0, contact shadows
+     ground the row (old frame had a dark void band) *)
+  Hb_geometry.box_scene (dir ^ "/floor.glb") (0., 3., -0.06)
+    (14., 13., 0.12) 0.;
+  (* No backdrop part: the old backdrop box front face
+     rendered one triangle only (diagonal seam across the
+     frame, probed by removal in /tmp); the ClearColor
+     world background is the studio backdrop. *)
   let oc = open_out (dir ^ "/sheen_subsurface.humanoc") in
   output_string oc project;
   close_out oc;
   Printf.printf
-    "sheen_subsurface: 3 spheres + backdrop + sheen_subsurface.humanoc written\n"
+    "sheen_subsurface: 3 spheres + floor + sheen_subsurface.humanoc written\n"

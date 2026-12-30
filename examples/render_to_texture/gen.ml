@@ -55,9 +55,18 @@ let () =
   (* Bevy local axes after rot_x(-PI/5), mapped (x,-z,y):
      ex=(1,0,0); ey=(0,ca,sa)->(0,-sa,ca);
      ez=(0,-sa,ca)->(0,-ca,-sa) *)
-  let ex = (1., 0., 0.) in
-  let ey = (0., -.sa, ca) in
-  let ez = (0., -.ca, -.sa) in
+  (* Representative rotation snapshot: the outer cube also
+     rotates about Bevy Y at 0.7 rad/s, so a still frame
+     generally shows three faces; bake yaw -0.6 rad about
+     scene Z on top of the exact -PI/5 tilt (the old
+     tilt-only pose showed one dominant top face, unlike
+     the bevy.org rotating-cube preview). *)
+  let yaw = -0.6 in
+  let cy = cos yaw and sy = sin yaw in
+  let rotz (x, y, z) = (x *. cy -. y *. sy, x *. sy +. y *. cy, z) in
+  let ex = rotz (1., 0., 0.) in
+  let ey = rotz (0., -.sa, ca) in
+  let ez = rotz (0., -.ca, -.sa) in
   (* main cube centre Bevy (0,0,1.5) -> scene (0,-1.5,0) *)
   let centre = (0., -1.5, 0.) in
   oriented_box "main_cube" centre ex ey ez (2., 2., 2.);
@@ -72,8 +81,13 @@ let () =
       (add centre (scale 2.02 dir)) u v dir (1.8, 1.8, 0.03);
     (* inset half-size: first-pass cube 4 wide at distance
        14 from its fov-45 camera fills 4/(2*14*tan(22.5deg))
-       = 0.345 of the texture, so 0.345*1.8 = 0.62 here *)
+       = 0.345 of the texture for the face alone; the
+       first-pass cube also rotates, so its silhouette in
+       the texture is wider -- 0.8 half-size here *)
+    (* shallow relief cube, not a flat square: its own
+       shaded side faces mimic the first-pass cube's
+       2-3 visible faces inside the texture image *)
     oriented_box ("inset_" ^ tag)
-      (add centre (scale 2.07 dir)) u v dir (0.62, 0.62, 0.03))
+      (add centre (scale 2.24 dir)) u v dir (0.72, 0.72, 0.22))
     face_dirs;
   print_endline "render_to_texture: 13 glb parts written"
