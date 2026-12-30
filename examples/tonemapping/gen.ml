@@ -27,86 +27,22 @@
    signature behaviour). Scene 1 is proxied by a helmet-like
    form + material spheres in front of the board; scene 2's
    gradient is the ramp itself; scene 3 blocked.
-   Parts are GLB (AGENTS.md default), written via tools/glb.ml;
-   run with cwd = this directory:
+   Parts are GLB (AGENTS.md default) via hb_geometry
+   (tools/hb_geometry.ml glue: cuboid patches/board, sphere-uv
+   ellipsoids, scene Z-up frame); the tonemapping curves and
+   .humanoc write-out stay here. Run with cwd = this directory:
    (cd examples/tonemapping && ocaml gen.ml) *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
-let pi = acos (-1.)
 let dir = Filename.dirname Sys.argv.(0)
 
-(* Flat-shaded GLB from 1-based polygon faces: fan-triangulated
-   with duplicated vertices carrying the face normal, same
-   verts/winding as the old OBJ parts. Scene Z-up coordinates
-   (glb.ml converts to glTF Y-up). *)
-type vec = float * float * float
-
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-
-let cross (a, b, c) (d, e, f) : vec =
-  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
-
-let write_mesh name verts faces =
-  let va = Array.of_list verts in
-  let out = ref [] and tris = ref [] and next = ref 0 in
-  List.iter
-    (fun face ->
-      match face with
-      | a :: rest ->
-          let rec fan = function
-            | b :: c :: tl ->
-                let pa = va.(a - 1) and pb = va.(b - 1) in
-                let pc = va.(c - 1) in
-                let nx, ny, nz = cross (sub pb pa) (sub pc pa) in
-                let l = sqrt ((nx *. nx) +. (ny *. ny) +. (nz *. nz)) in
-                let l = if l < 1e-12 then 1. else l in
-                let n = (nx /. l, ny /. l, nz /. l) in
-                List.iter (fun p -> out := (p, n) :: !out) [ pa; pb; pc ];
-                tris := (!next, !next + 1, !next + 2) :: !tris;
-                next := !next + 3;
-                fan (c :: tl)
-            | _ -> ()
-          in
-          fan rest
-      | [] -> failwith ("tonemapping gen: empty face in " ^ name))
-    faces;
-  Glb.write (dir ^ "/" ^ name) (List.rev !out) (List.rev !tris)
-
 let box name cx cy cz sx sy sz =
-  let x0 = cx -. sx /. 2. and x1 = cx +. sx /. 2. in
-  let y0 = cy -. sy /. 2. and y1 = cy +. sy /. 2. in
-  let z0 = cz -. sz /. 2. and z1 = cz +. sz /. 2. in
-  write_mesh name
-    [ (x0, y0, z0); (x1, y0, z0); (x1, y1, z0); (x0, y1, z0);
-      (x0, y0, z1); (x1, y0, z1); (x1, y1, z1); (x0, y1, z1) ]
-    [ [ 5; 6; 7; 8 ]; [ 2; 1; 4; 3 ]; [ 1; 2; 6; 5 ];
-      [ 3; 4; 8; 7 ]; [ 2; 3; 7; 6 ]; [ 4; 1; 5; 8 ] ]
+  Hb_geometry.box_scene (dir ^ "/" ^ name) (cx, cy, cz)
+    (sx, sy, sz) 0.
 
 let ellipsoid name cx cy cz rx ry rz =
-  let segs = 28 and rings = 18 in
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th in
-      let nz = cos phi in
-      verts :=
-        ( (cx +. rx *. nx, cy +. ry *. ny, cz +. rz *. nz),
-          (nx, ny, nz) )
-        :: !verts
-    done
-  done;
-  let idx i j = (j * (segs + 1)) + i in
-  let tris = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      tris := (a, c, d) :: (a, b, c) :: !tris
-    done
-  done;
-  Glb.write (dir ^ "/" ^ name) (List.rev !verts) (List.rev !tris)
+  Hb_geometry.ellipsoid_scene (dir ^ "/" ^ name) (cx, cy, cz)
+    (rx, ry, rz) 28 18
 
 (* ---- tonemapping curves: HDR (r,g,b) -> display (r,g,b) ---- *)
 
