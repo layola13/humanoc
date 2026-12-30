@@ -171,7 +171,14 @@ let header = {|
 # E/(1+luma(E)/4): blue 150 -> 40.5, white 1000 -> 4, red
 # 50 -> 13.7, base colour black as upstream. bob's blur
 # support (<= ~42px) cannot reproduce bevy's wide mip wash:
-# blocked, registered in the calibration doc. TonyMcMapface
+# blocked, registered in the calibration doc. Near-black
+# preview fix (2026-12-30 hard-flaw line4): an interim tuning
+# (bloom=0.38, emission red 7 / blue 18, exposure=0.2) read
+# near-black (mean luma 4.4/255, 7.9% pixels >16); restored
+# Karis emission + k=0.30 and exposure=1.0 (registered +1
+# stop compensation for the missing wide wash / ACES vs
+# TonyMcMapface) -> mean 7.0, 13.6% >16, cores defined.
+# TonyMcMapface
 # tonemapping + HDR + keyboard
 # tuning (Space/QA/WS/ED/RF/TG/YH/UJ/IK): blocked, not faked.
 # - bounce animation + UI text: static project, t=0 snapshot;
@@ -200,9 +207,9 @@ rig=none
 ground=false
 camera=-2,-5,2.5:0,0,0:45
 light=point:0,0,6:1,1,1:2:0
-bloom=0.38
+bloom=0.3
 background=0,0,0
-exposure=0.2
+exposure=1.0
 |}
 
 let () =
@@ -216,9 +223,9 @@ let () =
       (* Karis-effective emission, see header; black base *)
       let mat, scale, slot =
         match cell_rand x z with
-        | 0 -> (Some "emissive=0,0,1;emission=18", 0.5, 0)
+        | 0 -> (Some "emissive=0,0,1;emission=40.5", 0.5, 0)
         | 1 -> (Some "emissive=1,1,1;emission=4", 0.1, 1)
-        | 2 -> (Some "emissive=1,0,0;emission=7", 1.0, 2)
+        | 2 -> (Some "emissive=1,0,0;emission=13.7", 1.0, 2)
         | _ -> (None, 1.5, 3) in
       counts.(slot) <- counts.(slot) + 1;
       let tag n = if n < 0 then Printf.sprintf "m%d" (-n)

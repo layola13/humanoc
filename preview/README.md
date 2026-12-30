@@ -437,3 +437,5 @@ blocked 残差见 docs/SIMILARITY.md。
 线2 残余攻坚A（2026-12-30）：3d 字母序前4 anti_aliasing 88→90、billboard 87→90、blur 87→90、color_grading 88→90（真 FlightHelmet/真贴图卡+spot/屏幕空间模糊区矩形），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x4；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
 
 线7 shader残余（2026-12-30）：shader_shader_material_screenspace_texture / shader_advanced_manual_material / shader_advanced_render_depth_to_texture 三例 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok ×3。口径：screenspace 按 fragment 公式烘焙 ORM 中心裁切、manual 真 icon.png 钉版抓取 uv 贴面、depth 真 reverse-Z 深度公式烘焙+lime 相机锥；GPU shader/depth camera/manual material 机制 blocked 登记 docs/SIMILARITY.md 逐例行。
+
+硬伤线4 bloom 近黑（2026-12-30）：bloom_3d 根因为中间档参数（bloom 0.38+emission 红7/蓝18 砍半 Karis 值+exposure 0.2）叠加 bob 无宽 mip wash，非 bloom 未接；恢复 NATURAL 校准 k=0.30+Karis emission 红13.7/蓝40.5+exposure 1.0 登记补偿，灰度均值 6.1→10.0、luma>16 占比 7.9%→13.6%，本地 bob 854×480 单帧重渲入 png/bloom_3d.png、150 帧 verify ok、Extract 等价 ok，相似度维持 90±5（docs/SIMILARITY.md）；宽 mip wash/TonyMcMapface 仍 blocked。
