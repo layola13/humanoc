@@ -204,6 +204,12 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
 
 ## 示例预览图与画廊（永久规则，用户 2026-12-30 新规）
 
+> 产出口径已按用户 2026-12-30「效果渲染放 GitHub Action」
+> 改为 Action 产出（见下「效果渲染走 GitHub Action」）：
+> 本节的规格 / 命名 / 画廊登记口径不变，但预览图与
+> verify 视频不再要求本地渲染；本地只做编译 + Extract
+> 等价校验，图从 Action artifact 下载回仓更新画廊。
+
 - **每例完成后必须生成同款 bob 预览图到 `preview/`
   文件夹并更新画廊。** 触发：main.rt 迁移完成、新例
   完成、改几何（及改场景构成 / 材质 / 灯光 / camera 等
@@ -236,3 +242,43 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   等生成物与中间物仍不进仓，预览图不得附带 GLB 入仓，
   `preview/` 内中间物提交前清理，提交前 `git status`
   核对 `preview/` 只含预览图 + 画廊 README。
+
+## 效果渲染走 GitHub Action（用户 2026-12-30）
+
+- **分工**：本地只做等价校验——Rattle `--unproved` 编译
+  （hb_cli / bob / 示例 main.rt）+ Extract 等价 diff；
+  效果渲染与 verify 视频（854×480 / 150 帧 / 30fps gif
+  + 854×480 预览静帧）一律走 GitHub Action
+  `.github/workflows/render-examples.yml`，不在本地批量
+  渲染。本地单例冒烟渲染不算验收证据，不得冒充
+  Action verify 已过；汇报时分开写「本地等价已验」与
+  「Action 渲染 verify（run 链接 / 状态）」。
+- **workflow 形态**：push main 与 workflow_dispatch
+  （可填 `only_examples` 逗号清单，只跑指定例）触发；
+  16 分片矩阵并行遍历全部 `examples/*/main.rt`（按名
+  排序取模分片），每片 OCaml 4.14.1 驱动编译 hb_cli +
+  bob（bob submodule 只读 checkout，不改指针）后逐例
+  `build_example.ml --render` + 预览静帧；单例失败登记
+  进 results TSV 与日志、不中断整批，汇总 job 出
+  verify 报告并在有失败（或零例）时让 run 变红。
+  Rattle 固定预编译 3237c1496（Abreto/rattle-prebuilt
+  `build-3237c1496`，二进制 SHA-256 校验）+ 标准库源码
+  anthropics/rattle 同 commit；编译一律 `--unproved`，
+  禁证明验证。workflow 内无 Python（shell + OCaml）。
+- **artifact**：每片 `render-shard-<n>-attempt-<a>`
+  （preview/*.png + video/*.gif + logs/ + results TSV，
+  保留 14 天）；汇总 `render-summary-attempt-<a>`
+  （summary.md + results.tsv + 全部日志，保留 30 天）。
+  GLB / gif / mp4 仍不进仓，artifact 是其唯一交付面。
+- **预览图回仓**：Action run 中该例 verify ok 后，从
+  artifact 下载 `preview/<example>.png` 回仓（平铺、
+  同名同规格，口径同上节），画廊行注明来源为 Action
+  run（run id / commit）与 verify 结果；verify 未过的
+  例按上节登记「预览图待补（verify 未过）」，不放
+  旧图 / 本地图冒充。改几何后旧图在新 run 通过前
+  标「待更新」。
+- **缓存**：Rattle 工具链与 hb_cli/bob 二进制走
+  actions/cache（二进制精确 key、无 stale 回退，
+  是 Rattle 的 ccache 等价物）；并发同 ref 新 push
+  取消旧 run，避免全量渲染排队堆积。
+- 细节与未验项登记见 `docs/RENDER_CI.md`。

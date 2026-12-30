@@ -1,0 +1,276 @@
+# humanoc effect rendering on GitHub Actions (user directive
+# 2026-12-30: rendering moves to Actions; local machines only do
+# the equivalent compile + Extract check, see AGENTS.md
+# "效果渲染走 GitHub Action" and docs/RENDER_CI.md).
+#
+# Pipeline per shard: OCaml 4.14.1 driver compiles hb_cli and bob
+# (bob/ submodule, read-only checkout) with the pinned Rattle
+# prebuilt 3237c1496 (--unproved, proof verification prohibited),
+# then every examples/<name>/main.rt in the shard slice goes
+# through examples_rattle/build_example.ml --render (compile
+# main.rt -> Extract equivalence -> gen.ml GLB -> bob eval
+# 854x480/150 frames/30fps gif -> verify) plus one 854x480
+# preview still from the same Extract project. A failing example
+# is registered in the shard results TSV and never aborts the
+# batch; the summary job aggregates all shards and fails the run
+# if any example failed, after uploading the report.
+# No Python anywhere in this workflow: shell + OCaml only.
+name: render-examples
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      only_examples:
+        description: "Comma-separated example names (empty = all examples with main.rt)"
+        required: false
+        default: ""
+        type: string
+
+# Newest push wins: a superseded full render is cancelled instead
+# of queueing behind itself.
+concurrency:
+  group: render-examples-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Pinned Rattle toolchain (repo record: PLAN.md / BUILD-INFO of
+  # the local install). Prebuilt compiler from
+  # Abreto/rattle-prebuilt release build-3237c1496, stdlib source
+  # from anthropics/rattle at the same commit; the extracted
+  # compiler binary must match this SHA-256 or the job fails.
+  RATTLE_RELEASE_TAG: build-3237c1496
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  RATTLE_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+  SHARD_COUNT: "16"
+  ONLY_EXAMPLES: ${{ inputs.only_examples }}
+
+jobs:
+  render:
+    name: render shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    env:
+      RATTLE: ${{ github.workspace }}/.ci/rattle/rattle
+      RATTLE_SRC: ${{ github.workspace }}/.ci/rattle-src/rattle
+    steps:
+      - name: Checkout (bob submodule, read-only)
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: OCaml 4.14.1 (driver/glue language)
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 4.14.1
+
+      - name: Cache Rattle toolchain
+        id: rattle-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci/rattle
+            .ci/rattle-src
+          key: rattle-3237c1496-${{ env.RATTLE_SHA256 }}-v1
+
+      - name: Fetch pinned Rattle prebuilt + stdlib source
+        if: steps.rattle-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p .ci/rattle .ci/rattle-dist
+          asset_url="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/Abreto/rattle-prebuilt/releases/tags/${RATTLE_RELEASE_TAG}" \
+            | jq -r '[.assets[] | select(.name | endswith(".tar.gz"))][0].browser_download_url')"
+          test -n "${asset_url}" && test "${asset_url}" != "null"
+          echo "rattle asset: ${asset_url}"
+          curl -fsSL -o .ci/rattle.tar.gz "${asset_url}"
+          tar -xzf .ci/rattle.tar.gz -C .ci/rattle-dist
+          found="$(find .ci/rattle-dist -type f -name rattle -printf '%d %p\n' | sort -n | head -n 1 | cut -d' ' -f2-)"
+          test -n "${found}"
+          cp "${found}" .ci/rattle/rattle
+          chmod +x .ci/rattle/rattle
+          notices="$(find .ci/rattle-dist -type d -name notices | head -n 1)"
+          if [ -n "${notices}" ]; then cp -R "${notices}" .ci/rattle/notices; fi
+          rm -rf .ci/rattle-dist .ci/rattle.tar.gz
+          # stdlib source only: sparse checkout of rattle/library
+          # (the only part tools/build.ml specs reference).
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/anthropics/rattle.git .ci/rattle-src
+          git -C .ci/rattle-src sparse-checkout set rattle/library
+
+      - name: Verify Rattle pin (compiler hash + stdlib commit)
+        run: |
+          set -eu
+          echo "${RATTLE_SHA256}  ${RATTLE}" | sha256sum -c -
+          head_commit="$(git -C .ci/rattle-src rev-parse HEAD)"
+          echo "rattle-src HEAD: ${head_commit}"
+          test "${head_commit}" = "${RATTLE_COMMIT}"
+          ocaml -version
+
+      # ccache equivalent for Rattle: exact-key binary cache of
+      # hb_cli+bob. No restore-keys fallback on purpose: a stale
+      # binary must never render new sources.
+      - name: Cache hb_cli + bob binaries
+        id: binary-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/hb_cli
+            build/bob
+          key: hb-bob-rattle3237c1496-${{ hashFiles('crates/**/*.rt', 'tools/build.ml', 'bob/src/**/*.rt', 'bob/kernel/**/*.rt', 'bob/heap/**/*.rt') }}
+
+      - name: Compile hb_cli + bob (Rattle --unproved via OCaml driver)
+        if: steps.binary-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          ocaml tools/build.ml all
+          test -x build/hb_cli
+          test -x build/bob
+
+      - name: Render shard slice (video + preview, failures registered)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -u
+          mkdir -p artifact/preview artifact/video artifact/logs
+          results="artifact/results-shard-${SHARD}.tsv"
+          : > "${results}"
+          if [ -n "${ONLY_EXAMPLES}" ]; then
+            names="$(printf '%s' "${ONLY_EXAMPLES}" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u)"
+          else
+            names="$(for f in examples/*/main.rt; do basename "$(dirname "${f}")"; done | sort -u)"
+          fi
+          total="$(printf '%s\n' "${names}" | grep -c . || true)"
+          echo "shard ${SHARD}/${SHARD_COUNT}: ${total} candidate examples"
+          index=0
+          ok=0
+          failed=0
+          for name in ${names}; do
+            slice=$((index % SHARD_COUNT))
+            index=$((index + 1))
+            if [ "${slice}" -ne "${SHARD}" ]; then continue; fi
+            log="artifact/logs/${name}.log"
+            start="$(date +%s)"
+            echo "=== ${name} ===" | tee "${log}"
+            timeout 1800 ocaml examples_rattle/build_example.ml "${name}" \
+              --render --size 854x480 --frames 150 --fps 30 \
+              --bob "${GITHUB_WORKSPACE}/build/bob" \
+              --hb-cli "${GITHUB_WORKSPACE}/build/hb_cli" \
+              --out "${GITHUB_WORKSPACE}/artifact/video/${name}" \
+              >> "${log}" 2>&1
+            rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              timeout 600 ocaml tools/humanoc.ml render \
+                --project "build/examples_rattle/${name}/${name}.humanoc" \
+                --out artifact/preview --fast --size 854x480 \
+                --frames 1 --render "${name}.png" \
+                --bob "${GITHUB_WORKSPACE}/build/bob" \
+                --hb-cli "${GITHUB_WORKSPACE}/build/hb_cli" \
+                >> "${log}" 2>&1
+              rc=$?
+            fi
+            if [ -f "artifact/video/${name}/${name}.gif" ]; then
+              mv "artifact/video/${name}/${name}.gif" "artifact/video/${name}.gif"
+            fi
+            rmdir "artifact/video/${name}" 2>/dev/null || true
+            seconds=$(( $(date +%s) - start ))
+            if [ "${rc}" -eq 0 ] && [ -f "artifact/video/${name}.gif" ] \
+               && [ -f "artifact/preview/${name}.png" ]; then
+              status=ok
+              ok=$((ok + 1))
+            else
+              status=fail
+              if [ "${rc}" -eq 0 ]; then rc=1; fi
+              failed=$((failed + 1))
+              echo "::warning title=example failed::${name} rc=${rc} (see artifact/logs/${name}.log)"
+            fi
+            printf '%s\t%s\t%s\t%s\n' "${name}" "${status}" "${rc}" "${seconds}" >> "${results}"
+            echo "${name}: ${status} rc=${rc} ${seconds}s"
+          done
+          echo "shard ${SHARD} done: ok=${ok} fail=${failed}"
+          cat "${results}"
+
+      - name: Upload shard artifact (preview png + video gif + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: artifact/
+          retention-days: 14
+          if-no-files-found: warn
+
+  summary:
+    name: verify summary
+    needs: render
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: render-shard-*-attempt-${{ github.run_attempt }}
+          path: merged
+          merge-multiple: true
+
+      - name: Aggregate verify report
+        run: |
+          set -u
+          mkdir -p summary
+          cat merged/results-shard-*.tsv > summary/results.tsv 2>/dev/null || : > summary/results.tsv
+          sort -o summary/results.tsv summary/results.tsv
+          total="$(grep -c . summary/results.tsv || true)"
+          ok="$(awk -F '\t' '$2 == "ok"' summary/results.tsv | grep -c . || true)"
+          failed="$(awk -F '\t' '$2 == "fail"' summary/results.tsv | grep -c . || true)"
+          {
+            echo "# render-examples verify summary"
+            echo
+            echo "- commit: ${GITHUB_SHA}"
+            echo "- run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} (attempt ${GITHUB_RUN_ATTEMPT})"
+            echo "- spec: bob eval 854x480, 150 frames, 30 fps gif + 854x480 preview png, per-example verify in logs"
+            echo "- total: ${total}  ok: ${ok}  fail: ${failed}"
+            echo
+            echo "## failures (registered, batch not aborted)"
+            echo
+            awk -F '\t' '$2 == "fail" { printf "- %s (rc=%s, %ss, logs/%s.log)\n", $1, $3, $4, $1 }' summary/results.tsv
+            echo
+            echo "## all examples"
+            echo
+            echo "| example | status | rc | seconds |"
+            echo "|---|---|---|---|"
+            awk -F '\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }' summary/results.tsv
+          } > summary/summary.md
+          cat summary/summary.md >> "${GITHUB_STEP_SUMMARY}"
+          cat summary/summary.md
+          echo "FAILED_COUNT=${failed}" >> "${GITHUB_ENV}"
+          echo "TOTAL_COUNT=${total}" >> "${GITHUB_ENV}"
+
+      - name: Upload summary artifact (report + results + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-summary-attempt-${{ github.run_attempt }}
+          path: |
+            summary/
+            merged/logs/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Fail run if any example failed or none ran
+        run: |
+          set -eu
+          test "${TOTAL_COUNT}" -gt 0
+          test "${FAILED_COUNT}" -eq 0

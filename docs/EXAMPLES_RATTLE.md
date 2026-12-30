@@ -113,8 +113,13 @@ rig=none、camera、lights、bloom、background、parts，parts/lights
 3. `ocaml examples_rattle/build_example.ml <name> --render`：
    等价 diff 必须为零、bob `verify ok`、480p 5s gif 产出。
    diff 非零先修 main.rt，不改已提交 `.humanoc` 迁就 Extract。
-4. 预览图与画廊（AGENTS.md「示例预览图与画廊」永久规则）：
-   verify ok 后同节用同一 Extract 工程经 OCaml 驱动 bob
+4. 预览图与画廊（AGENTS.md「示例预览图与画廊」永久规则；
+   产出口径 2026-12-30 起改为 GitHub Action，见 AGENTS.md
+   「效果渲染走 GitHub Action」与 docs/RENDER_CI.md：本地
+   只做编译 + Extract 等价，verify 视频与预览静帧由
+   Action 产出 artifact，下载回仓更新画廊并注 run 来源；
+   下面命令是 Action 内同款口径，本地跑不算验收证据）：
+   verify ok 后用同一 Extract 工程经 OCaml 驱动 bob
    真渲染 854×480 静帧 `preview/<name>.png`
    （`ocaml tools/humanoc.ml render --project
    build/examples_rattle/<name>/<name>.humanoc --out preview

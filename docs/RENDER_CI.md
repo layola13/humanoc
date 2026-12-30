@@ -1,0 +1,97 @@
+# 效果渲染 CI（GitHub Action）
+
+用户 2026-12-30 定：效果渲染放 GitHub Action，本地只做等价
+校验。本文是 `.github/workflows/render-examples.yml` 的形态
+与口径登记；规则层以 AGENTS.md「效果渲染走 GitHub Action」
+为准。
+
+## 分工口径
+
+| 面 | 本地 | GitHub Action |
+|---|---|---|
+| hb_cli / bob / main.rt 编译（Rattle `--unproved`） | 等价校验 | 每片编译（或精确缓存命中） |
+| Extract 等价 diff | 等价校验 | 渲染链内同样执行 |
+| 854×480/150 帧/30fps 视频 + verify | 不做批量；单例冒烟不算验收 | 验收面，逐例登记 ok/fail |
+| 854×480 预览静帧 | 不产出 | artifact 产出，下载回仓更新画廊 |
+
+汇报口径：本地等价已验 ≠ 渲染 verify 已过。Action 未跑完 /
+未过时如实写 run 状态，不拿本地冒烟图或旧图冒充。
+
+## workflow 形态
+
+- 触发：push `main`；`workflow_dispatch` 可填
+  `only_examples`（逗号分隔例名，空 = 全部
+  `examples/*/main.rt`，冒烟时填单例如 `cornell`）。
+- 并发：同 ref 新 run 取消旧 run（全量渲染不排队堆积）。
+- 矩阵：16 分片并行，例名排序后按下标取模分片，
+  `fail-fast: false`；单 job 超时 330 分钟，单例视频
+  渲染超时 1800 秒、预览静帧 600 秒，超时按失败登记。
+- 环境：ubuntu-24.04，OCaml 4.14.1（setup-ocaml 固定
+  版本）；bob 以 submodule 只读 checkout（不改指针）。
+- Rattle：预编译 Abreto/rattle-prebuilt release
+  `build-3237c1496` 的 `.tar.gz` 资产（经 GitHub API 按
+  tag 解析资产 URL，不硬编码资产名），解出编译器二进制
+  必须匹配 SHA-256
+  `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`
+  （仓内 BUILD-INFO 记录值），否则 job 失败；标准库源码
+  clone anthropics/rattle 并校验 HEAD =
+  `3237c1496bb7566637d2bacf51c67d8c984d4e56`。
+  `RATTLE` / `RATTLE_SRC` 环境变量指向上述两处，与
+  `tools/build.ml`、`examples_rattle/build_example.ml`
+  的既有约定一致。编译一律 `--unproved`（驱动内写死），
+  禁证明验证。workflow 内无 Python：shell + OCaml。
+- 编译：`ocaml tools/build.ml all` 出 `build/hb_cli` +
+  `build/bob`（串行单次调用，低并发口径不变）。
+- 逐例：`ocaml examples_rattle/build_example.ml <name>
+  --render --size 854x480 --frames 150 --fps 30 --bob …
+  --hb-cli … --out artifact/video/<name>`（编译 main.rt →
+  Extract 等价 → gen.ml 再生 GLB → bob eval gif → verify），
+  成功后再 `ocaml tools/humanoc.ml render --project
+  build/examples_rattle/<name>/<name>.humanoc --out
+  artifact/preview --fast --size 854x480 --frames 1
+  --render <name>.png` 出同 Extract 工程的预览静帧。
+  gif 与 png 都在、且两段退出码为 0 才记 ok；任一段失败
+  登记 `fail` + 退出码 + 秒数进 results TSV，日志留
+  `artifact/logs/<name>.log`，整批不中断。
+- 汇总 job（`if: always()`）：合并各片 artifact，生成
+  `summary.md`（commit、run 链接、total/ok/fail、失败
+  清单、全例表）写入 step summary；有失败或零例时
+  run 变红（报告先上传，不被红吞掉）。
+
+## artifact 与保留期
+
+| artifact | 内容 | 保留 |
+|---|---|---|
+| `render-shard-<n>-attempt-<a>` | `preview/<example>.png`、`video/<example>.gif`、`logs/<example>.log`、`results-shard-<n>.tsv` | 14 天 |
+| `render-summary-attempt-<a>` | `summary.md`、`results.tsv`、全部 `logs/` | 30 天 |
+
+GLB / gif / mp4 不进仓（AGENTS.md 生成物口径不变），
+artifact 是视频唯一交付面；预览 png 经 artifact 下载
+回仓是唯一例外路径，画廊行须注 Action run 来源。
+
+## 缓存（ccache 等价物）
+
+- Rattle 工具链（预编译二进制 + 标准库源码）：
+  actions/cache，key 含版本与二进制 SHA-256。
+- hb_cli/bob 二进制：actions/cache，key 为
+  `crates/**/*.rt` + `tools/build.ml` + bob 三棵源码树
+  的 hashFiles 精确 key，**无 restore-keys 回退**——
+  源码一变必重编，旧二进制永不渲染新源码。16 片同
+  key 并发写缓存由 Actions 自身仲裁，先到者胜。
+- OCaml 4.14.1 由 setup-ocaml 自带缓存。
+
+## 已知口径与未验项
+
+- 注册 `--spp` / `--no-fast` 的例（如 depth_of_field
+  类全路径追踪口径）仓内无注册表文件，workflow 统一
+  `--fast`；这类例 verify fail-close 时按失败登记，
+  不静默降级、不冒充通过。注册表落地后在 workflow
+  逐例口径表里补。
+- 视频为 gif（bob 原生 `--render *.gif`）；mp4 需额外
+  转码工具，未引入，登记为未做。
+- 首跑未验项（本地无法等价验证，须看首个 run）：
+  setup-ocaml 在 runner 上装 4.14.1 的时长、预编译
+  资产解析与解包布局、16 片全量渲染总时长与单片
+  330 分钟上限是否够、artifact 总体积。deploy key
+  无 Actions 日志读权限时，本地只能验 workflow 文件
+  与触发状态，run 结果以 GitHub 页面 / artifact 为准。
