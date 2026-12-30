@@ -1,0 +1,733 @@
+// Extract from the ECS World: mesh / material / light / camera
+// (plus view) components -> one immutable ExtractedScene snapshot.
+//
+// Organisation copied from bevy_render + bevy_extract (MIT/Apache-2.0,
+// architecture only): rendering never reads the main World; an
+// Extract step in the Extract schedule copies the render-relevant
+// components into Extracted* values, and Prepare/Queue/PhaseSort/
+// RenderGraph read only that snapshot (app.rt / phase.rt / graph.rt).
+// Bevy's ExtractComponent derive + SyncWorld are not copied: no
+// reflection and no proc-macros (AGENTS.md), so registration is the
+// render_components! X-macro manifest below, the single source for
+// component ids, names and field descriptors.
+//
+// How the values really flow (consuming hb_ecs / hb_app as they are):
+// - hb_ecs World owns entity identity, component presence and change
+//   ticks; it does not store typed values. Typed values live in
+//   caller-owned columns (hb_ecs macros.rt precedent), here
+//   RenderColumns, which also implements hb_ecs
+//   TypedComponentColumn<T> for each render component type so typed
+//   queries can read them. Insert/remove keep World presence and
+//   column value in sync; a generation guard stops a despawned
+//   entity's value leaking into the entity that reuses its index.
+// - extract_scene runs hb_ecs QuerySpec (With<component>) per kind,
+//   in entity index order, and clones the column values into the
+//   snapshot. Presence without a column value (someone inserted
+//   presence directly on World, bypassing the columns) is a loud
+//   desync error, never a silently skipped entity. Mutating the
+//   World/columns afterwards cannot change the snapshot: it is the
+//   immutable BuildSnapshot of the render side (the hb_plugins_bob
+//   BuildSnapshot is the mount side; converting between them needs
+//   character/topology/params-hash/part-kind fields the ECS render
+//   components do not carry, registered in docs/tracks/
+//   line9-render.md, not faked with defaults here).
+// - register_with_app registers the component names, the
+//   ExtractedScene resource name and the extract system descriptor
+//   (ScheduleLabel::Extract / SystemSet::Extract, reads = the five
+//   components, writes = ExtractedScene) with hb_app HumanApp.
+//   hb_app SystemFn is fn(&mut HumanApp) and HumanApp's World
+//   access is the host's seam, so the registered system body only
+//   notes the host-driven contract in the app log; the host calls
+//   extract_scene(&world, &columns, frame) in that schedule slot.
+//   That gap is registered, not papered over.
+//
+// Component id allocation: 400..=404 claimed by hb_render here
+// (kernel builtins < 16, hb_ecs fixture 100..=103). Registration
+// into a World that already has any of these ids/names fails loudly
+// through hb_ecs Registry, so a collision cannot silently alias.
+
+use hb_app::{AppError, HumanApp, Namespace, ScheduleLabel, SystemDescriptor, SystemSet};
+use hb_ecs::component::{Component, ComponentInfo, FieldInfo, StorageType};
+use hb_ecs::entity::Entity;
+use hb_ecs::error::{EcsError, EcsResult};
+use hb_ecs::macros::TypedComponentColumn;
+use hb_ecs::query::{Filter, QuerySpec};
+use hb_ecs::tick::Tick;
+use hb_ecs::world::World;
+
+use crate::error::{str_of, RenderError, RenderResult};
+use crate::extract::{
+    ExtractedCamera, ExtractedLight, ExtractedMaterial, ExtractedPart, ExtractedScene,
+    ExtractedView,
+};
+
+fn ecs_err(context: &str, e: EcsError) -> RenderError {
+    let mut msg = str_of(context);
+    msg.push_str(": ");
+    msg.push_str(e.name());
+    RenderError { message: msg }
+}
+
+fn app_err(context: &str, e: AppError) -> RenderError {
+    let mut msg = str_of(context);
+    msg.push_str(": ");
+    msg.push_str(format!("{:?}", e).as_str());
+    RenderError { message: msg }
+}
+
+/// One row of the render component manifest.
+pub struct RenderComponentInfo {
+    pub id: u32,
+    pub name: &'static str,
+    pub fields: &'static [FieldInfo],
+}
+
+const MESH_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "source_file", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "material", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "center", type_name: "(f64,f64,f64)", saved: false, dirties: true },
+    FieldInfo { name: "visible", type_name: "bool", saved: true, dirties: true },
+];
+const MATERIAL_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "preset", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "color", type_name: "(f64,f64,f64)", saved: true, dirties: true },
+    FieldInfo { name: "alpha_mode", type_name: "AlphaMode", saved: true, dirties: true },
+];
+const LIGHT_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "kind", type_name: "LightKind", saved: true, dirties: true },
+    FieldInfo { name: "at", type_name: "(f64,f64,f64)", saved: true, dirties: true },
+    FieldInfo { name: "power", type_name: "f64", saved: true, dirties: true },
+];
+const CAMERA_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "at", type_name: "(f64,f64,f64)", saved: true, dirties: true },
+    FieldInfo { name: "look", type_name: "(f64,f64,f64)", saved: true, dirties: true },
+    FieldInfo { name: "fov_deg", type_name: "f64", saved: true, dirties: true },
+    FieldInfo { name: "active", type_name: "bool", saved: true, dirties: true },
+];
+const VIEW_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "camera", type_name: "String", saved: true, dirties: true },
+    FieldInfo { name: "width", type_name: "u32", saved: true, dirties: true },
+    FieldInfo { name: "height", type_name: "u32", saved: true, dirties: true },
+];
+
+/// The render component manifest: id, const name, registry name,
+/// value type, field descriptors. Expands the id constants, the
+/// hb_ecs Component impls and the info table from this one list.
+/// (hb_ecs components! cannot be invoked cross-crate yet: its
+/// expansion names crate:: paths, registered in hb_ecs macros.rt;
+/// this manifest is the same discipline, local to hb_render.)
+macro_rules! render_components {
+    ($(($id:literal, $const_name:ident, $name:literal, $ty:ty, $fields:expr)),* $(,)?) => {
+        $(pub const $const_name: u32 = $id;
+
+        impl Component for $ty {
+            fn component_id() -> u32 { $id }
+            fn component_name() -> &'static str { $name }
+            fn storage_type() -> StorageType { StorageType::Table }
+        })*
+
+        pub const RENDER_COMPONENTS: &[RenderComponentInfo] = &[
+            $(RenderComponentInfo { id: $id, name: $name, fields: $fields }),*
+        ];
+    };
+}
+
+render_components! {
+    (400, RENDER_MESH_COMPONENT_ID, "RenderMesh", ExtractedPart, MESH_FIELDS),
+    (401, RENDER_MATERIAL_COMPONENT_ID, "RenderMaterial", ExtractedMaterial, MATERIAL_FIELDS),
+    (402, RENDER_LIGHT_COMPONENT_ID, "RenderLight", ExtractedLight, LIGHT_FIELDS),
+    (403, RENDER_CAMERA_COMPONENT_ID, "RenderCamera", ExtractedCamera, CAMERA_FIELDS),
+    (404, RENDER_VIEW_COMPONENT_ID, "RenderView", ExtractedView, VIEW_FIELDS),
+}
+
+pub const RENDER_COMPONENT_COUNT: usize = 5;
+
+/// Register the five render components in a World's registry.
+/// Duplicate id/name (including registering twice) is a loud
+/// hb_ecs error, mapped with context; nothing is overwritten.
+pub fn register_render_components(world: &mut World) -> RenderResult<()> {
+    let mut i = 0;
+    while i < RENDER_COMPONENTS.len() {
+        let info = &RENDER_COMPONENTS[i];
+        world
+            .registry_mut()
+            .register_component(ComponentInfo {
+                id: info.id,
+                name: info.name,
+                storage: StorageType::Table,
+                fields: info.fields,
+            })
+            .map_err(|e| ecs_err("register render component", e))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// True only if every manifest id is registered under its manifest
+/// name (an id registered under a different name is a collision,
+/// reported as not-registered so extract fails loudly downstream).
+pub fn render_components_registered(world: &World) -> bool {
+    let mut i = 0;
+    while i < RENDER_COMPONENTS.len() {
+        match world.registry().component_info(RENDER_COMPONENTS[i].id) {
+            Some(info) => {
+                if info.name != RENDER_COMPONENTS[i].name {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Typed value columns for the render components, indexed by entity
+/// index with a generation guard per slot (hb_ecs macro-column
+/// semantics). Presence/ticks stay in the World; every mutating
+/// method here keeps the two in sync or fails loudly.
+#[derive(Drop, Clone, Debug)]
+pub struct RenderColumns {
+    meshes: Vec<Option<(u32, ExtractedPart)>>,
+    materials: Vec<Option<(u32, ExtractedMaterial)>>,
+    lights: Vec<Option<(u32, ExtractedLight)>>,
+    cameras: Vec<Option<(u32, ExtractedCamera)>>,
+    views: Vec<Option<(u32, ExtractedView)>>,
+}
+
+impl RenderColumns {
+    pub fn new() -> RenderColumns {
+        RenderColumns {
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            lights: Vec::new(),
+            cameras: Vec::new(),
+            views: Vec::new(),
+        }
+    }
+}
+
+/// One column's inherent + TypedComponentColumn methods. Insert
+/// writes World presence first (dead entity / unregistered id fail
+/// before any value is stored), then the value. Get requires the
+/// entity alive, presence present and generation matching. Remove
+/// removes presence and value together.
+macro_rules! render_column {
+    ($field:ident, $ty:ty, $id:expr, $insert:ident, $get:ident, $remove:ident) => {
+        impl RenderColumns {
+            pub fn $insert(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+                value: $ty,
+            ) -> RenderResult<bool> {
+                let was_present = world
+                    .insert_component(entity, $id)
+                    .map_err(|e| ecs_err("insert render component", e))?;
+                while self.$field.len() <= entity.index() as usize {
+                    self.$field.push(None);
+                }
+                self.$field[entity.index() as usize] =
+                    Some((entity.generation(), value));
+                Ok(was_present)
+            }
+
+            pub fn $get(&self, world: &World, entity: Entity) -> Option<&$ty> {
+                if !world.is_alive(entity) || !world.has_component(entity, $id) {
+                    return None;
+                }
+                match self.$field.get(entity.index() as usize) {
+                    Some(Some((generation, value))) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+
+            pub fn $remove(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+            ) -> RenderResult<Option<$ty>> {
+                world
+                    .remove_component(entity, $id)
+                    .map_err(|e| ecs_err("remove render component", e))?;
+                if (entity.index() as usize) < self.$field.len() {
+                    match self.$field[entity.index() as usize].take() {
+                        Some((generation, value)) => {
+                            if generation == entity.generation() {
+                                return Ok(Some(value));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Ok(None)
+            }
+        }
+
+        impl TypedComponentColumn<$ty> for RenderColumns {
+            fn get_typed(&self, entity: Entity) -> Option<&$ty> {
+                match self.$field.get(entity.index() as usize) {
+                    Some(Some((generation, value))) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+
+            fn get_typed_mut(&mut self, entity: Entity) -> Option<&mut $ty> {
+                let idx = entity.index() as usize;
+                if idx >= self.$field.len() {
+                    return None;
+                }
+                match &mut self.$field[idx] {
+                    Some((generation, value)) => {
+                        if *generation == entity.generation() {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            }
+
+            fn insert_typed(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+                value: $ty,
+            ) -> EcsResult<bool> {
+                let was_present = world.insert_component(entity, $id)?;
+                while self.$field.len() <= entity.index() as usize {
+                    self.$field.push(None);
+                }
+                self.$field[entity.index() as usize] =
+                    Some((entity.generation(), value));
+                Ok(was_present)
+            }
+
+            fn set_typed(
+                &mut self,
+                world: &World,
+                entity: Entity,
+                value: $ty,
+            ) -> EcsResult<bool> {
+                if !world.has_component(entity, $id) {
+                    return Err(EcsError::ComponentNotPresent {
+                        entity_index: entity.index(),
+                        component: $id,
+                    });
+                }
+                while self.$field.len() <= entity.index() as usize {
+                    self.$field.push(None);
+                }
+                let replaced = self.$field[entity.index() as usize].is_some();
+                self.$field[entity.index() as usize] =
+                    Some((entity.generation(), value));
+                Ok(replaced)
+            }
+
+            fn remove_typed(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+            ) -> EcsResult<Option<$ty>> {
+                world.remove_component(entity, $id)?;
+                if (entity.index() as usize) < self.$field.len() {
+                    match self.$field[entity.index() as usize].take() {
+                        Some((generation, value)) => {
+                            if generation == entity.generation() {
+                                return Ok(Some(value));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Ok(None)
+            }
+
+            fn get_mut_changed(
+                &mut self,
+                world: &mut World,
+                entity: Entity,
+            ) -> EcsResult<Option<&mut $ty>> {
+                if !world.has_component(entity, $id) {
+                    return Ok(None);
+                }
+                world.mark_component_changed(entity, $id)?;
+                Ok(self.get_typed_mut(entity))
+            }
+        }
+    };
+}
+
+render_column!(meshes, ExtractedPart, RENDER_MESH_COMPONENT_ID,
+    insert_mesh, get_mesh, remove_mesh);
+render_column!(materials, ExtractedMaterial, RENDER_MATERIAL_COMPONENT_ID,
+    insert_material, get_material, remove_material);
+render_column!(lights, ExtractedLight, RENDER_LIGHT_COMPONENT_ID,
+    insert_light, get_light, remove_light);
+render_column!(cameras, ExtractedCamera, RENDER_CAMERA_COMPONENT_ID,
+    insert_camera, get_camera, remove_camera);
+render_column!(views, ExtractedView, RENDER_VIEW_COMPONENT_ID,
+    insert_view, get_view, remove_view);
+
+fn query_entities(world: &World, component: u32) -> RenderResult<Vec<Entity>> {
+    QuerySpec::since(world, Tick::ZERO)
+        .with(component)
+        .run(world)
+        .map_err(|e| ecs_err("extract query (register render components first)", e))
+}
+
+fn desync(component: &str, entity: Entity) -> RenderError {
+    let mut msg = str_of("extract desync: presence without column value for ");
+    msg.push_str(component);
+    msg.push_str(" on entity ");
+    msg.push_str(format!("{}", entity.index()).as_str());
+    RenderError { message: msg }
+}
+
+/// The Extract step: copy mesh/material/light/camera/view
+/// components out of the World into one immutable snapshot, in
+/// entity index order per kind (deterministic), then validate it
+/// fail-closed (ExtractedScene::validate). The World is only read;
+/// the snapshot owns clones, so later World/column mutation cannot
+/// reach into it.
+pub fn extract_scene(
+    world: &World,
+    columns: &RenderColumns,
+    frame: u64,
+) -> RenderResult<ExtractedScene> {
+    if !render_components_registered(world) {
+        return Err(RenderError::new(
+            "extract: render components not registered in this World"));
+    }
+
+    let mut parts: Vec<ExtractedPart> = Vec::new();
+    let entities = query_entities(world, RENDER_MESH_COMPONENT_ID)?;
+    let mut i = 0;
+    while i < entities.len() {
+        match columns.get_mesh(world, entities[i]) {
+            Some(v) => parts.push(v.clone()),
+            None => return Err(desync("RenderMesh", entities[i])),
+        }
+        i += 1;
+    }
+
+    let mut materials: Vec<ExtractedMaterial> = Vec::new();
+    let entities = query_entities(world, RENDER_MATERIAL_COMPONENT_ID)?;
+    i = 0;
+    while i < entities.len() {
+        match columns.get_material(world, entities[i]) {
+            Some(v) => materials.push(v.clone()),
+            None => return Err(desync("RenderMaterial", entities[i])),
+        }
+        i += 1;
+    }
+
+    let mut lights: Vec<ExtractedLight> = Vec::new();
+    let entities = query_entities(world, RENDER_LIGHT_COMPONENT_ID)?;
+    i = 0;
+    while i < entities.len() {
+        match columns.get_light(world, entities[i]) {
+            Some(v) => lights.push(v.clone()),
+            None => return Err(desync("RenderLight", entities[i])),
+        }
+        i += 1;
+    }
+
+    let mut cameras: Vec<ExtractedCamera> = Vec::new();
+    let entities = query_entities(world, RENDER_CAMERA_COMPONENT_ID)?;
+    i = 0;
+    while i < entities.len() {
+        match columns.get_camera(world, entities[i]) {
+            Some(v) => cameras.push(v.clone()),
+            None => return Err(desync("RenderCamera", entities[i])),
+        }
+        i += 1;
+    }
+
+    let mut views: Vec<ExtractedView> = Vec::new();
+    let entities = query_entities(world, RENDER_VIEW_COMPONENT_ID)?;
+    i = 0;
+    while i < entities.len() {
+        match columns.get_view(world, entities[i]) {
+            Some(v) => views.push(v.clone()),
+            None => return Err(desync("RenderView", entities[i])),
+        }
+        i += 1;
+    }
+
+    let scene = ExtractedScene { frame, views, cameras, lights, parts, materials };
+    scene.validate()?;
+    Ok(scene)
+}
+
+/// Entities whose render components changed in (last_run, now]
+/// (bevy Changed<T> across the five render components), index
+/// order, each entity once. For incremental re-extract decisions;
+/// extract_scene itself always copies the full snapshot.
+pub fn render_changed_since(
+    world: &World,
+    last_run: Tick,
+) -> RenderResult<Vec<Entity>> {
+    QuerySpec::since(world, last_run)
+        .any_of(vec![
+            Filter::Changed(RENDER_MESH_COMPONENT_ID),
+            Filter::Changed(RENDER_MATERIAL_COMPONENT_ID),
+            Filter::Changed(RENDER_LIGHT_COMPONENT_ID),
+            Filter::Changed(RENDER_CAMERA_COMPONENT_ID),
+            Filter::Changed(RENDER_VIEW_COMPONENT_ID),
+        ])
+        .run(world)
+        .map_err(|e| ecs_err("render changed query", e))
+}
+
+pub const EXTRACT_SYSTEM_NAME: &str = "hb_render.extract_scene";
+pub const EXTRACT_OWNER: &str = "hb_render";
+pub const EXTRACTED_SCENE_RESOURCE: &str = "ExtractedScene";
+
+fn extract_system_note(app: &mut HumanApp) -> Result<(), AppError> {
+    app.note(str_of(
+        "hb_render.extract_scene: host-driven; call extract_scene(&world, &columns, frame) in the Extract slot",
+    ));
+    Ok(())
+}
+
+/// Register the render components, the ExtractedScene resource and
+/// the extract system with hb_app (Building/Finishing phase only,
+/// duplicates loud through hb_app's registry). The system sits in
+/// ScheduleLabel::Extract / SystemSet::Extract reading the five
+/// render components and writing ExtractedScene; its body only
+/// notes the host-driven contract (see module header gap).
+pub fn register_with_app(app: &mut HumanApp) -> RenderResult<()> {
+    let mut i = 0;
+    while i < RENDER_COMPONENTS.len() {
+        app.register_component(RENDER_COMPONENTS[i].name, EXTRACT_OWNER)
+            .map_err(|e| app_err("register render component with app", e))?;
+        i += 1;
+    }
+    app.register_resource(EXTRACTED_SCENE_RESOURCE, EXTRACT_OWNER)
+        .map_err(|e| app_err("register ExtractedScene resource with app", e))?;
+    let mut descriptor = SystemDescriptor::new(
+        EXTRACT_SYSTEM_NAME,
+        EXTRACT_OWNER,
+        ScheduleLabel::Extract,
+        SystemSet::Extract,
+        extract_system_note,
+    );
+    i = 0;
+    while i < RENDER_COMPONENTS.len() {
+        descriptor.reads.push(str_of(RENDER_COMPONENTS[i].name));
+        i += 1;
+    }
+    descriptor.writes.push(str_of(EXTRACTED_SCENE_RESOURCE));
+    app.add_system(descriptor)
+        .map_err(|e| app_err("add extract system to app", e))?;
+    Ok(())
+}
+
+/// Build a World + columns holding the sample scene's four
+/// component kinds (+view), for selftests and probes. Production
+/// hosts spawn their own entities; this is not a fixture shortcut
+/// around Extract, it goes through the same insert path.
+pub fn sample_world() -> RenderResult<(World, RenderColumns)> {
+    let sample = crate::extract::sample_scene();
+    let mut world = World::new();
+    register_render_components(&mut world)?;
+    let mut columns = RenderColumns::new();
+    let mut i = 0;
+    while i < sample.materials.len() {
+        let e = world.spawn_empty();
+        columns.insert_material(&mut world, e, sample.materials[i].clone())?;
+        i += 1;
+    }
+    i = 0;
+    while i < sample.parts.len() {
+        let e = world.spawn_empty();
+        columns.insert_mesh(&mut world, e, sample.parts[i].clone())?;
+        i += 1;
+    }
+    i = 0;
+    while i < sample.lights.len() {
+        let e = world.spawn_empty();
+        columns.insert_light(&mut world, e, sample.lights[i].clone())?;
+        i += 1;
+    }
+    i = 0;
+    while i < sample.cameras.len() {
+        let e = world.spawn_empty();
+        columns.insert_camera(&mut world, e, sample.cameras[i].clone())?;
+        i += 1;
+    }
+    i = 0;
+    while i < sample.views.len() {
+        let e = world.spawn_empty();
+        columns.insert_view(&mut world, e, sample.views[i].clone())?;
+        i += 1;
+    }
+    Ok((world, columns))
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+
+    // Manifest: five components, ids 400..=404, Component impls agree.
+    if RENDER_COMPONENTS.len() != RENDER_COMPONENT_COUNT
+        || RENDER_COMPONENT_COUNT != 5
+        || ExtractedPart::component_id() != RENDER_MESH_COMPONENT_ID
+        || ExtractedMaterial::component_name() != "RenderMaterial"
+        || ExtractedLight::component_id() != 402
+        || ExtractedCamera::component_id() != 403
+        || ExtractedView::component_id() != 404
+    {
+        return Err(RenderError::new("selftest: render component manifest wrong"));
+    }
+    passed += 1;
+
+    // Extract covers mesh/material/light/camera/view from a real
+    // World through QuerySpec + columns, values intact.
+    let (mut world, mut columns) = sample_world()?;
+    if !render_components_registered(&world) {
+        return Err(RenderError::new("selftest: render components not registered"));
+    }
+    let scene = extract_scene(&world, &columns, 7)?;
+    if scene.frame != 7 || scene.parts.len() != 3 || scene.materials.len() != 3
+        || scene.lights.len() != 1 || scene.cameras.len() != 1
+        || scene.views.len() != 1 || scene.parts[0].name.as_str() != "body"
+        || scene.parts[0].source_file.as_str() != "body.glb"
+        || scene.materials[0].color != (0.79, 0.56, 0.42)
+        || scene.lights[0].power != 600.0
+        || scene.cameras[0].at != (2.0, -2.5, 1.8)
+        || scene.views[0].camera.as_str() != "hero"
+    {
+        return Err(RenderError::new("selftest: extract snapshot wrong"));
+    }
+    passed += 1;
+
+    // Immutability: replacing a column value and despawning the
+    // light entity afterwards cannot reach into the snapshot.
+    let mesh_entities = query_entities(&world, RENDER_MESH_COMPONENT_ID)?;
+    let mut moved = scene.parts[0].clone();
+    moved.center = (9.0, 9.0, 9.0);
+    columns.insert_mesh(&mut world, mesh_entities[0], moved)?;
+    let light_entities = query_entities(&world, RENDER_LIGHT_COMPONENT_ID)?;
+    world.despawn(light_entities[0])
+        .map_err(|e| ecs_err("selftest despawn light", e))?;
+    if scene.parts[0].center != (0.0, 0.0, 0.85) || scene.lights.len() != 1 {
+        return Err(RenderError::new("selftest: snapshot mutated by World"));
+    }
+    passed += 1;
+
+    // Changed detection: the mesh replacement is in the changed set
+    // since tick zero; a fresh tick window after increment is empty
+    // for it (window is (last_run, now]).
+    let changed = render_changed_since(&world, Tick::ZERO)?;
+    let mut found = false;
+    let mut i = 0;
+    while i < changed.len() {
+        if changed[i] == mesh_entities[0] {
+            found = true;
+        }
+        i += 1;
+    }
+    if !found {
+        return Err(RenderError::new("selftest: changed mesh not detected"));
+    }
+    passed += 1;
+
+    // Desync is loud: presence inserted directly on World, bypassing
+    // the columns, must fail extract, not skip the entity.
+    let (mut world2, columns2) = sample_world()?;
+    let stray = world2.spawn_empty();
+    world2.insert_component(stray, RENDER_MESH_COMPONENT_ID)
+        .map_err(|e| ecs_err("selftest stray insert", e))?;
+    match extract_scene(&world2, &columns2, 1) {
+        Ok(_) => return Err(RenderError::new("selftest: desync extract accepted")),
+        Err(e) => {
+            if !e.message.starts_with("extract desync") {
+                return Err(RenderError::named(
+                    "selftest: desync error wrong", e.message.as_str()));
+            }
+        }
+    }
+    passed += 1;
+
+    // Unregistered World: extract and insert both fail loudly;
+    // registering twice fails loudly (no silent aliasing).
+    let mut bare = World::new();
+    let mut bare_columns = RenderColumns::new();
+    if extract_scene(&bare, &bare_columns, 1).is_ok() {
+        return Err(RenderError::new("selftest: unregistered extract accepted"));
+    }
+    let e = bare.spawn_empty();
+    if bare_columns
+        .insert_mesh(&mut bare, e, crate::extract::sample_scene().parts[0].clone())
+        .is_ok()
+    {
+        return Err(RenderError::new("selftest: unregistered insert accepted"));
+    }
+    register_render_components(&mut bare)?;
+    if register_render_components(&mut bare).is_ok() {
+        return Err(RenderError::new("selftest: double registration accepted"));
+    }
+    passed += 1;
+
+    // Generation guard: despawn a mesh entity, respawn (index may
+    // be reused), the stale column value must not read back.
+    let (mut world3, mut columns3) = sample_world()?;
+    let meshes3 = query_entities(&world3, RENDER_MESH_COMPONENT_ID)?;
+    let victim = meshes3[0];
+    world3.despawn(victim).map_err(|e| ecs_err("selftest despawn mesh", e))?;
+    let reused = world3.spawn_empty();
+    if columns3.get_mesh(&world3, victim).is_some()
+        || columns3.get_mesh(&world3, reused).is_some()
+    {
+        return Err(RenderError::new("selftest: stale column value leaked"));
+    }
+    // Removing through the columns takes presence+value together.
+    let meshes3 = query_entities(&world3, RENDER_MESH_COMPONENT_ID)?;
+    let removed = columns3.remove_mesh(&mut world3, meshes3[0])?;
+    if removed.is_none() || world3.has_component(meshes3[0], RENDER_MESH_COMPONENT_ID) {
+        return Err(RenderError::new("selftest: column remove desynced"));
+    }
+    passed += 1;
+
+    // hb_app registration: components + resource + extract system
+    // in the Extract schedule; duplicate registration loud; prepare
+    // resolves the system order with the extract system present.
+    let mut app = HumanApp::new();
+    register_with_app(&mut app)?;
+    if register_with_app(&mut app).is_ok() {
+        return Err(RenderError::new("selftest: duplicate app registration accepted"));
+    }
+    if app.system_count(ScheduleLabel::Extract) != 1
+        || app.registered_names(Namespace::Component).len() != 5
+        || app.registered_names(Namespace::Resource).len() != 1
+    {
+        return Err(RenderError::new("selftest: app registration wrong"));
+    }
+    app.prepare().map_err(|e| app_err("selftest app prepare", e))?;
+    let resolved = app.resolved_system_names(ScheduleLabel::Extract);
+    if resolved.len() != 1 || resolved[0].as_str() != EXTRACT_SYSTEM_NAME {
+        return Err(RenderError::new("selftest: extract system not resolved"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}

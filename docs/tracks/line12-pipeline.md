@@ -163,3 +163,22 @@ tools/build.ml crates 表加：
 hb_cli deps 追加两 crate 后在 selftest 入口调用两 `selftest()`。
 之后再谈 hb_app 插件组装与 hb_plugins_bob 消费
 BobRenderSpec/PostProcessConfig::bob_render_args 的接缝。
+
+## 追加（线7，2026-12-30）：pass 显式边表 + 序校验
+
+- hb_core_pipeline `passes.rt`：`CORE_PASS_EDGES` 10 边（prepass
+  链、copy_deferred_lighting_id/msaa_writeback→MainPass、MainPass
+  链+oit、tonemapping→upscaling）为独立于表序的 bevy
+  before/after 约束数据；`validate_pass_order(order,known,edges)`
+  未知/重复/逆边大声失败并点名，`core_pass_names()` 供调用方。
+- hb_post_process `passes.rt`：`POST_PASS_EDGES` 12 边（TAA
+  EarlyPostProcess 槽、motion_blur<bloom<dof<effect_stack<
+  tonemapping、auto_exposure<tonemapping、tonemapping<fxaa/smaa
+  <cas<upscaling；auto_exposure 与 bloom 侧无 bevy 边，只记
+  before-tonemapping）；`merged_pass_edges()` = core 10 + post
+  12 = 22 边，`validate_merged_pass_order` 校验合并序。
+- 证据：selftest hb_core_pipeline 25→26、hb_post_process 27→28
+  真跑通过（全量 hb_cli selftest ok，见 line9 台账 §7）；负向：
+  逆序、未知 pass（core_2d/dlss）、重复、bloom↔tonemapping
+  交换均大声失败。pass 普查口径不变（20 = bob-backed 2 +
+  config-only 2 + blocked 16），边表不冒充 pass 执行。

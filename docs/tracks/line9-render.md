@@ -91,3 +91,103 @@
   填充（工程文件/ECS→ExtractedScene）+ OCaml 驱动 spawn bob +
   selftest 汇总接线；Overlay 相位无生产者（UI 舍弃登记）。
 - 真差异：本节新线无扫描（直接写）；回退 0。
+
+## 7. 线7 Extract 真接通（2026-12-30，App/ECS 真驱动 bob 验收）
+
+用户优先项：App/ECS 真驱动 bob mesh/material/light/camera 渲染验收，
+Extract 快照覆盖 mesh/material/light/camera 四类组件。本节只改
+crates/hb_render/ + hb_core_pipeline/ + hb_post_process/ + 台账；
+hb_ecs/hb_app 只消费不改，缺口登记于下。
+
+### 落码
+
+- `extract_world.rt`（733 行）：`render_components!` 清单宏单一数据源
+  （id 400..=404 = RenderMesh/RenderMaterial/RenderLight/RenderCamera/
+  RenderView，值类型即 ExtractedPart/Material/Light/Camera/View，
+  impl hb_ecs `Component` + 字段描述符表）。`RenderColumns` typed
+  列（generation 守卫，insert/remove 与 World presence 同步，另 impl
+  hb_ecs `TypedComponentColumn<T>` 五类，含并发线新增的
+  `get_mut_changed`）。`extract_scene(&World,&RenderColumns,frame)`
+  经 hb_ecs `QuerySpec::with` 按 entity index 序抽四类+view 组件，
+  clone 成不可变 `ExtractedScene` 并 fail-closed validate；presence
+  无列值（绕列直插 World）大声 desync 失败，不跳过。`render_changed_
+  since` 用 Changed 过滤五类。`register_with_app(&mut HumanApp)`
+  注册五组件名 + `ExtractedScene` 资源名 + extract system 描述符
+  （ScheduleLabel::Extract/SystemSet::Extract，reads 五组件、
+  writes ExtractedScene），重复注册大声失败。
+- `phase.rt`：Queue 改 per-view（bevy 每 view 一组 phase items，
+  距离按该 view camera；PhaseItem 加 view/view_index，sort 以
+  view 序为最外键，view 不交错）。
+- `graph.rt`：边不得逆 RenderSet 链（Cleanup→Extract 注册期大声
+  失败，hand-built 图 validate 同查）；BobRender 节点不在
+  RenderGraph set 时 validate 失败。
+- hb_core_pipeline/hb_post_process：显式 before/after 边表
+  （core 10 边 + post 12 边，见 line12 台账追加节）+
+  `validate_pass_order`/`validate_merged_pass_order`。
+
+### 证据（真编译/真跑/真渲染，2026-12-30）
+
+- 编译：Rattle `--unproved` 串行。探针 crate（/tmp，未入仓）deps
+  hb_ecs/hb_app/hb_plugins_bob/hb_render/hb_core_pipeline/
+  hb_post_process 编译过；全量 hb_cli 用 build.ml 等价副本（仅
+  hb_render deps 加 hb_ecs/hb_app 一处）编译过，`selftest: ok`，
+  其中 hb_render 59（基线 48 + extract_world 8 + phase per-view 1
+  + graph 链序 2）、hb_core_pipeline 26、hb_post_process 28。
+- App/ECS 探针：HumanApp 注册+prepare 后 Extract schedule 解析为
+  `["hb_render.extract_scene"]`；World 5 entity（material/mesh/
+  light/camera/view 各一）extract 得 meshes=1 materials=1 lights=1
+  cameras=1 views=1；RenderApp 节点序 extract_scene→prepare_views→
+  queue_parts→phase_sort→bob_fast_render→cleanup_frame；phase
+  shadow+opaque 两项；BobFastBackend argv 为 bob eval --json
+  --strict --scene --fast --render scene.png scene.pipe。
+- bob 真渲染：探针显式组 hb_plugins_bob BuildSnapshot（见缺口 3），
+  pipe_writer（唯一 .pipe 写者）出 scene.pipe，含
+  `crate_box = load("crate_box.glb") | mat(color=(0.8,0.2,0.15),
+  roughness=0.4)`、`light("area", at=(-2,-3,4), look=(0,0,0.5),
+  power=600, size=(1,1))`、`camera((2.2,-2.8,1.8),(0,0,0.5),
+  fov=35)`、`render(size=(320,240),spp=8,...)`；GLB 由 hb_cli
+  bake-box 生成（1608 B，GLB 默认）。bob 1.3.3 eval --fast 真跑：
+  ok:true、parts crate_box faces=12 watertight、lights=1、
+  320x240 PNG 19657 B。材质颜色改蓝后同链路重渲染 PNG sha256
+  变化（2d0e4fa2…→ab419512…），材质真驱动像素。
+- 负向探针（selftest 内）：desync presence、未注册 World extract/
+  insert、重复注册（World 与 App 两侧）、despawn 后 stale 列值
+  不泄漏、快照不可变（改列+despawn light 后快照不变）、逆链边、
+  BobRender 节点错位、逆序/未知/重复 pass 序。
+
+### 缺口登记（不改 hb_ecs/hb_app/build.ml，协调者接线）
+
+1. **build.ml 一处**：hb_render deps 须由 `["core";"std"]` 改为
+   `["core";"std";"hb_ecs";"hb_app"]`，否则 stock build 报
+   `nothing named hb_ecs is in scope`（已实测）。本线按任务只改
+   三 crate+台账，未动 build.ml；等价副本全量编译/selftest 已验。
+2. **hb_app SystemFn 够不到 World/列**：`SystemFn =
+   fn(&mut HumanApp)`，注册的 extract system 体只能在 app log
+   注明 host-driven 契约；真抽取由 host 在 Extract 槽调用
+   `extract_scene(&world,&columns,frame)`。HumanApp 持 World 的
+   world_host 面为并发线未提交工作，本线未依赖其 API 以免耦合
+   未定面；其落地后 extract system 体可改真调用。
+3. **ExtractedScene → hb_plugins_bob BuildSnapshot 转换未入仓**：
+   需 character_id/topology_version/params_hash/part-kind/bind/
+   rig 等 ECS render 组件不携带的字段，探针里显式组装验证了
+   pipe_writer+bob 链路；入仓转换应由协调者定 MountMeta 形态，
+   不在此编造默认值。hb_render 不依赖 hb_plugins_bob（保
+   pipe_writer 唯一写者与无环组装）。
+4. **hb_ecs components! 不能跨 crate 调用**（展开名 crate:: 路径，
+   hb_ecs macros.rt 已登记）：render 组件清单为 hb_render 本地
+   同纪律清单宏；$crate 面验证后可合并。World 只存 presence/
+   ticks、typed 值在调用方列是既有架构，RenderColumns 照此。
+5. **Transform/父子传播无**：ExtractedPart.center 为世界坐标
+   预计算；人体部件为子 Entity 时父变换传播无组件面（hb_math
+   Transform 未进 ECS），登记待 transform 线。Overlay 相位仍无
+   生产者（UI 舍弃，见 §6）。
+
+### 计数（线7独立口径）
+
+- hb_render selftest 48→59（+11，真跑通过）；core_pipeline
+  25→26、post_process 27→28（边表探针各 +1）。
+- Extract 组件面 5/5（mesh/material/light/camera/view），
+  四类验收真渲染 1 场景（320x240 fast PNG + 材质变色对照）。
+- 文件均 ≤1000 行（最大 extract_world.rt 733）；无 .py、无反射
+  （清单宏）、bob submodule 零改动、GLB 默认。回退 0（全量
+  selftest ok，既有 48 项未破）。
