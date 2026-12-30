@@ -38,6 +38,7 @@
    - animated_ui.rs: UI, excluded per AGENTS.md, not
      implemented (registered here only). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 (* Scene composition (bones/clip/camera/parts) lives in
    main.rt (Rattle ECS); this script only generates the two
@@ -49,4 +50,9 @@ let () =
     (-0.85, 0., 0.1) (1.4, 0.08, 0.7) 0.;
   Hb_geometry.box_scene (Filename.concat dir "bye.glb")
     (0.85, 0., 0.1) (1.4, 0.08, 0.7) 0.;
+  (* Similarity redo (line7): HELLO/BYE stroke letters on the
+     panels (Text2d glyphs blocked; stroke bars stand in),
+     bound to the same bones so they swing with the panels. *)
+  Stroke_scene.text "hellotxt" (-1.345, -0.07, -0.07) (0.16, 0., 0.) (0., 0., 0.34) 0.03 "HELLO";
+  Stroke_scene.text "byetxt" (0.562, -0.07, -0.07) (0.16, 0., 0.) (0., 0., 0.34) 0.03 "BYE";
   print_endline "animation_events: 2 glb parts written"

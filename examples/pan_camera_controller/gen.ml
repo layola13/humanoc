@@ -15,7 +15,8 @@
 #use "../../tools/hb_geometry.ml";;
 
 let () =
-  Hb_geometry.box_scene "panel.glb" (0., 0., 2.) (6., 0.1, 4.) 0.;
+  (* Similarity redo (line7): panel removed -- upstream sprite
+     sits directly on the clear colour, no panel border. *)
   (* emblem boxes: centre (x,z), size (sx,sz), depth 0.1 with
      back flush on the panel front face y=-0.05 *)
   (* base layer flush on the panel, detail layer flush on the

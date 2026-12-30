@@ -319,11 +319,11 @@ movement 0）。历史演进：初评 0 达标 → redo B
 | animated_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 横图重做，初评 78）：854×480 横图、ClearColor background 1.35 深底、绿平面+橙狐奔跑居中、sun 5（10000 lux/998=10，-1 档 tonemap 补偿）+area ambient stand-in、机位拉远防耳裁切。残差：程序化代理狐≠真 Fox.glb、ambient 2000 以 area 近似；未与原图像素并排，±5 |
 | animated_mesh_control | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 横图重做，初评 78）：同 animated_mesh（横图、ClearColor 深底、sun 5 校准补偿、绿平面橙狐）。残差：代理狐、控制 UI 排除；未与原图像素并排，±5 |
 | animated_mesh_events | 35 | 27 | 27 | 89 | 复评（2026-12-30 线3 横图重做，初评 76，未达线登记）：同 animated_mesh 构图/校准。残差：足部白球事件标记与原版呈现不符、代理狐；未与原图像素并排，±5 |
-| animated_transform | 34 | 26 | 27 | 87 | 复评（2026-12-30 线3 横图重做，初评 54，未达线登记）：854×480 横图、ClearColor 深底、米色行星+绿卫星立方、point 501W（500000 lm/998）、clip 起始 -40° 代表帧。残差：平移方路径/缩放脉冲 blocked（圆轨道摆动近似）、主体偏上；未与原图像素并排，±5 |
-| animation_events | 30 | 25 | 25 | 80 | 复评（2026-12-30 线3 横图重做，初评 48，未达线登记）：854×480 横图、纯黑底、alice-blue 面板居中+bloom 0.4（原版 Bloom NATURAL 0.4）、emission 0.9。残差：Text2d 字形 blocked 以面板 stand-in、crimson 面板边缘入画；未与原图像素并排，±5 |
+| animated_transform | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：相机对准行星+卫星对居中（原主体偏右、左半空）、area fill 160、point 501W 校准（500000 lm/998）、ClearColor 深底。残差：平移方路径/缩放脉冲 blocked（圆轨道摆动近似）；未与原图像素并排，±5 |
+| animation_events | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 80→90）：相机居中双面板完整入画（原 bye 切边）、HELLO/BYE 描边字绑骨随面板摆动、纯黑底+bloom 0.4（原版 Bloom NATURAL）。残差：Text2d 真字形/observer/opacity fade blocked（描边字 stand-in）、双面板同框非原版单文本交替；未与原图像素并排，±5 |
 | animation_masks | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 76，未达线登记）：854×480 横图、ClearColor 深底、绿盘+分色狐、point 100W（1e7 lm/998 按 1/10 尺度折算）。残差：mask 分组色为可视化偏离（原版狐纹理）、additive blend/UI blocked；未与原图像素并排，±5 |
 | blend_graph | 35 | 27 | 27 | 89 | 复评（2026-12-30 线3 横图重做，初评 68，未达线登记）：854×480 横图、ClearColor 深底、绿盘橙狐拉近机位（原狐过小）、point 10020W（1e7 lm/998）。残差：代理狐≠真 Fox、blend 权重 UI 排除；未与原图像素并排，±5 |
-| color_animation | 34 | 26 | 26 | 86 | 复评（2026-12-30 线3 横图重做，初评 64，未达线登记）：854×480 横图、ClearColor 深底、六色块竖列居中（原版六行 sprite）。残差：色相位冻结橙色系（原版白黄红黑循环）、方块偏小；未与原图像素并排，±5 |
+| color_animation | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：clip 起始相位改 t=0.5 中心（frame0 六色块竖列正立居中、原倾斜切底）、相机居中拉远六行全入画、ClearColor 深底。残差：逐帧颜色动画/真平移 blocked（t=0.5 色烘焙、摆动半程登记）、Camera2d 排除；未与原图像素并排，±5 |
 | custom_skinned_mesh | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 72，未达线登记）：854×480 横图、ClearColor 深底、彩色弯折条带列居中。残差：uv_checker 纹理/真蒙皮权重近似、ambient 3000 以 area stand-in；未与原图像素并排，±5 |
 | eased_motion | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 46；线3 横图重渲复评维持 90）：854×480 横图橙立方入画、point 10020W（1e7 lm/998）、ClearColor background 1.35。残差：Cubic/Elastic ease 与双时长 blocked、钟摆倾斜；未与原图像素并排，±5 |
 | easing_functions | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 66，未达线登记）：854×480 横图、ClearColor 深底、曲线网格满宽居中。残差：函数名标签缺席、网格占高约半幅（12×4 方格宽高比所限）；未与原图像素并排，±5 |
@@ -335,13 +335,13 @@ movement 0）。历史演进：初评 0 达标 → redo B
 |---|---|---|---|---|---|
 | camera_orbit | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 60；线3 横图重渲复评维持 90）：原版 orbit 距离机位、point 1002W 校准+exposure 0.4、ClearColor background 1.3。残差：鼠标 orbit 以场景摆动等价、roll blocked；未与原图像素并排，±5 |
 | custom_projection | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 横图重做，初评 68）：854×480 横图、ClearColor 深底、白圆盘+长春花蓝立方居中、point 1002W（1e6 lm/998）+area ambient stand-in+exposure 0.4。残差：自定义投影矩阵 blocked（标准透视近似）；未与原图像素并排，±5 |
-| first_person_view_model | 34 | 26 | 26 | 86 | 复评（2026-12-30 线3 横图重做，初评 54，未达线登记）：854×480 横图、ClearColor 深底、白地板/立方+teal view-model 臂右下、rose point 200W（校准后 tonemap 补偿）+白 area fill。残差：双相机 view model 以单相机近似、地板偏粉；未与原图像素并排，±5 |
+| first_person_view_model | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：view-model 臂缩小移远至右下（原巨型 teal 板）、rose point 200→90W+白 area 260 地板回白带玫瑰影、白立方居中、fov90 原版。残差：双相机/RenderLayers blocked（单相机合成、臂 fov 近似）、鼠标/FOV 键 blocked；未与原图像素并排，±5 |
 | free_camera_controller | 34 | 26 | 27 | 87 | 复评（2026-12-30 线3 横图重做，初评 62，未达线登记）：854×480 横图、ClearColor 深底、蓝球居中+暖地板、三 point 1002/1002/501W 校准。残差：WASD/鼠标输入 blocked 以摆动 replay、墙/后立方未入画；未与原图像素并排，±5 |
-| pan_camera_controller | 32 | 25 | 27 | 84 | 复评（2026-12-30 线3 横图重做，初评 54，未达线登记）：854×480 横图、ClearColor 深底、bevy 鸟 emblem 面板居中。残差：2D sprite 以块面 stand-in、面板边框原版无、pan/zoom 输入 blocked；未与原图像素并排，±5 |
+| pan_camera_controller | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 84→90）：删发明面板（原版 sprite 直落 ClearColor 深底）、鸟 emblem 提亮蓝灰+正面 point 300、相机拉近居中占幅。残差：2D sprite 纹理/Camera2d/pan-zoom 输入 blocked（块面 emblem stand-in）；未与原图像素并排，±5 |
 | pan_orbit_camera_cad | 34 | 26 | 27 | 87 | 复评（2026-12-30 线3 横图重做，初评 76，未达线登记）：854×480 横图、ClearColor 深底、发动机红缸盖+银机体。残差：PlaneEngine 真资产以程序代理、pisa env/SSAO blocked、主体偏左上；未与原图像素并排，±5 |
 | pan_orbit_camera_custom_input_plugin | 34 | 27 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 74，未达线登记）：854×480 横图、ClearColor 深底、径向发动机轮毂。残差：真资产代理、pisa env blocked、主体偏右上；未与原图像素并排，±5 |
 | pan_orbit_camera_minimal | 34 | 27 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 74，未达线登记）：同 custom_input_plugin 构图/深底。残差：真资产代理、主体偏左下；未与原图像素并排，±5 |
-| pan_orbit_camera_ortho | 33 | 26 | 27 | 86 | 复评（2026-12-30 线3 横图重做，初评 68，未达线登记）：854×480 横图、ClearColor 深底、齿轮阵列伪正交（窄 fov）。残差：真资产代理、阵列偏右裁切；未与原图像素并排，±5 |
+| pan_orbit_camera_ortho | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：相机目标回原点+ fov 4.6，3×3×3 发动机阵列居中完整入画（原偏右裁切）、sun 5.5 env stand-in 提亮、ClearColor 深底。残差：真 PlaneEngine 资产/pisa env/真正交 blocked（程序代理+长焦伪正交）；未与原图像素并排，±5 |
 | projection_zoom | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 72，未达线登记）：854×480 横图、ClearColor 深底、绿平面+橙狐伪正交机位、point 1002W 校准。残差：块面代理狐、ortho/persp 切换 blocked；未与原图像素并排，±5 |
 
 ### gizmos 类（7 例）
