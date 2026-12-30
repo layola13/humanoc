@@ -11,31 +11,31 @@
    - Log text output: no bob surface. Commented-out group
    - modification is not executed upstream; dim ghost only.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir: (cd examples/app_plugin_group && ocaml gen.ml)
+   tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_plugin_group && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
-  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
   (* DefaultPlugins group *)
-  Glb.write_box "default_plugins.glb" (-3.500, 0.000, 1.500) (1.900, 0.700, 2.600) 0.0;
+  Hb_geometry.box_scene "default_plugins.glb" (-3.500, 0.000, 1.500) (1.900, 0.700, 2.600) 0.0;
   (* HelloWorldPlugins (PluginGroupBuilder) *)
-  Glb.write_box "hello_world_group_top.glb" (1.200, 0.000, 3.400) (5.600, 0.700, 0.140) 0.0;
+  Hb_geometry.box_scene "hello_world_group_top.glb" (1.200, 0.000, 3.400) (5.600, 0.700, 0.140) 0.0;
   (* HelloWorldPlugins (PluginGroupBuilder) *)
-  Glb.write_box "hello_world_group_bot.glb" (1.200, 0.000, 0.200) (5.600, 0.700, 0.140) 0.0;
+  Hb_geometry.box_scene "hello_world_group_bot.glb" (1.200, 0.000, 0.200) (5.600, 0.700, 0.140) 0.0;
   (* HelloWorldPlugins (PluginGroupBuilder) *)
-  Glb.write_box "hello_world_group_left.glb" (-1.600, 0.000, 1.800) (0.140, 0.700, 3.200) 0.0;
+  Hb_geometry.box_scene "hello_world_group_left.glb" (-1.600, 0.000, 1.800) (0.140, 0.700, 3.200) 0.0;
   (* HelloWorldPlugins (PluginGroupBuilder) *)
-  Glb.write_box "hello_world_group_right.glb" (4.000, 0.000, 1.800) (0.140, 0.700, 3.200) 0.0;
+  Hb_geometry.box_scene "hello_world_group_right.glb" (4.000, 0.000, 1.800) (0.140, 0.700, 3.200) 0.0;
   (* PrintHelloPlugin -> print_hello_system *)
-  Glb.write_box "hello_plugin.glb" (-0.200, 0.000, 1.800) (1.700, 0.700, 2.200) 0.0;
+  Hb_geometry.box_scene "hello_plugin.glb" (-0.200, 0.000, 1.800) (1.700, 0.700, 2.200) 0.0;
   (* PrintWorldPlugin -> print_world_system *)
-  Glb.write_box "world_plugin.glb" (2.000, 0.000, 1.800) (1.700, 0.700, 2.200) 0.0;
+  Hb_geometry.box_scene "world_plugin.glb" (2.000, 0.000, 1.800) (1.700, 0.700, 2.200) 0.0;
   (* info!("hello") every Update *)
-  Glb.write_box "hello_log.glb" (-0.200, 0.000, 3.250) (1.200, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "hello_log.glb" (-0.200, 0.000, 3.250) (1.200, 0.700, 0.350) 0.0;
   (* info!("world") every Update *)
-  Glb.write_box "world_log.glb" (2.000, 0.000, 3.250) (1.200, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "world_log.glb" (2.000, 0.000, 3.250) (1.200, 0.700, 0.350) 0.0;
   (* commented .disable::<PrintWorldPlugin>() (not run) *)
-  Glb.write_box "disabled_ghost.glb" (4.100, 0.000, 0.700) (1.200, 0.700, 1.000) 0.0;
+  Hb_geometry.box_scene "disabled_ghost.glb" (4.100, 0.000, 0.700) (1.200, 0.700, 1.000) 0.0;
   print_endline "app_plugin_group: 11 glb parts written"
