@@ -352,8 +352,8 @@ let write_all label =
 
 let () =
   ex_name := "shader_gpu_component_array_buffer"; ex_id := 707;
-  ex_camera := "-2.6,-3.6,2.2:0,0,0.4:45";
-  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:5" ];
+  ex_camera := "-1.9,-2.7,1.7:0,0,0.3:45";
+  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:7" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
   ex_header := "# Bevy examples/shader/gpu_component_array_buffer.rs (MIT/Apache):\n# per-instance colour via GpuComponentArrayBuffer/ShaderBuffer/MeshTag;\n# 0.1-scale tinted cubes spawn 0.3s / despawn 1s in x,z in -1..1 at\n# y=0.5, light/dark bird textures. Snapshot: 84 LCG-tinted cubes (0.16 enlarged).\n# BLOCKED: bob has NO GpuComponentArrayBuffer/ShaderBuffer/MeshTag/\n# bindless/shader surface; spawn/despawn/index management do not\n# execute, ChaCha8 sequence and textures not reproduced.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_component_array_buffer/shader_gpu_component_array_buffer.humanoc \\\n#     --out build/examples/shader_gpu_component_array_buffer --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_component_array_buffer.gif\n"
 
