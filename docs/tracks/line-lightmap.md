@@ -78,3 +78,15 @@ blocked，残余逐项登记，不冒充。
   呈现（build/lm_probe/scene1/scene1.png，曝光调参前）。
 - 150 帧 verify + preview/lightmaps.png + 画廊：见
   git log 本线提交（完成后回填 hash 于汇报）。
+
+## 2026-12-30 续节：hb_pbr Lightmap 层落地
+
+`crates/hb_pbr/src/lightmap.rt`：Bevy Lightmap 组件形
+（image/uv_rect/bicubic_sampling）+ `to_bob_mat_lightmapped`
+——lightmap_exposure 不再按名拒绝（有 Lightmap 时载为 bob
+emission=，texture= lightmap 图、emissive=(1,1,1)、漫反射
+清零，与 examples/lightmaps project 形同口径）；无 Lightmap
+的孤儿 lightmap_exposure 仍拒绝；uv_rect atlas、bicubic、
+base_color_texture/emissive 槽位冲突、空图全部按名拒绝。
+UV0 代 UV1、烘焙图须含 albedo、bob emissive bounce 三项
+差异在模块头明示。hb_pbr selftest 49→56 全绿。
