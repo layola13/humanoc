@@ -1,0 +1,600 @@
+// System parameter injection (bevy_ecs system params), bridged to
+// the HumanApp-owned World.
+//
+// Bevy injects Query/Res/ResMut/Commands into system fn signatures
+// because its World owns the typed storage and TypeId finds it.
+// Here typed values live in the declaring crate's清单 columns
+// (hb_ecs macros.rt) and type erasure/reflection are forbidden, so
+// HumanApp cannot hold every crate's columns. The bridge is
+// explicit and still one true path per parameter kind:
+//
+// - CommandsParam is built from &mut HumanApp alone
+//   (app.commands_param()): spawn reserves through the app's World
+//   allocator, structural change queues into the app's Commands and
+//   applies at the schedule sync points. A scheduled system calls
+//   it with no other state — this is the injection path that needs
+//   nothing outside the app (gap G2, Commands half, closed).
+// - Query<T, C> / Query2<A, B, C> bind the app's World to the
+//   declaring crate's columns C at construction
+//   (app.query_param(&columns)): entities/get/count/single fetch
+//   true typed values, presence without a value is the loud
+//   ColumnValueMissing, exactly TypedQuery semantics.
+// - Res<T> / ResMut<T> bind app World presence to a
+//   TypedResource<T> (or a resources! ResourceColumns) at
+//   construction (app.res(&column) / app.res_mut(&mut column)):
+//   presence/value desync in either direction is a loud AppError,
+//   never a default or a stale value. ResMut marks the resource
+//   changed tick on construction (Bevy Mut).
+// - insert_resource_typed / init_resource_typed /
+//   remove_resource_typed are App::insert_resource with the true
+//   value: presence and column value move together, so the older
+//   presence-only insert_resource (world_host.rt) is no longer the
+//   only form. It stays for presence-only registrations.
+// - register_component_infos / register_resource_infos /
+//   register_message_infos take a whole清单's descriptor rows
+//   (hb_ecs macros component_infos() etc.) and dual-register them
+//   — host conflict registry + World registry — as one batch:
+//   every row is pre-checked (phase, name shape, duplicate id or
+//   name within the batch or against either registry) before any
+//   row lands, so a refused清单 registers nothing. This is the
+//   plugin-build form: build() hands over its清单 rows once.
+//
+// Registered residual: SystemFn stays fn(&mut HumanApp) (changing
+// it would break every registered system and example), so typed
+// Query/Res parameters are constructed by the system/host code
+// that owns the columns, not spelled in the fn signature. The
+// columns themselves stay in the declaring crate; moving them
+// into HumanApp would need type erasure, which the iron rules
+// forbid. What is closed: one shared World, dual registration of
+//清单 rows into it, true-value resources, and parameter objects
+// that validate presence/value agreement loudly.
+
+use std::marker::PhantomData;
+
+use hb_ecs::{
+    Commands, Component, ComponentInfo, Entity, MessageInfo, QuerySpec, Resource,
+    ResourceInfo, Tick, TypedComponentColumn, TypedQuery, TypedQuery2, TypedResource,
+    TypedResourceColumn, World,
+};
+
+use crate::app::{AppPhase, HumanApp};
+use crate::error::{validate_name, AppError, Namespace};
+use crate::world_host::ecs_app_error;
+
+/// Bevy `Query<&T, Filters>`: the app World plus the declaring
+/// crate's columns, bound once. Fetch semantics are TypedQuery's.
+#[derive(Drop)]
+pub struct Query<'a, T, C> {
+    world: &'a World,
+    columns: &'a C,
+    query: TypedQuery<T>,
+}
+
+impl<'a, T: Component, C: TypedComponentColumn<T>> Query<'a, T, C> {
+    pub fn entities(&self) -> Result<Vec<Entity>, AppError> {
+        self.query
+            .entities(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query param", e))
+    }
+
+    pub fn count(&self) -> Result<usize, AppError> {
+        self.query
+            .count(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query param", e))
+    }
+
+    pub fn is_empty(&self) -> Result<bool, AppError> {
+        self.query
+            .is_empty(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query param", e))
+    }
+
+    /// One entity's typed value; None if it does not match, loud
+    /// ColumnValueMissing on presence/value desync.
+    pub fn get(&self, entity: Entity) -> Result<Option<&'a T>, AppError> {
+        self.query
+            .get(self.world, self.columns, entity)
+            .map_err(|e| ecs_app_error("query param", e))
+    }
+
+    /// Exactly one match with its value (Bevy Query::single).
+    pub fn single(&self) -> Result<(Entity, &'a T), AppError> {
+        self.query
+            .single(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query param", e))
+    }
+}
+
+/// Bevy `Query<(&A, &B), Filters>` form.
+#[derive(Drop)]
+pub struct Query2<'a, A, B, C> {
+    world: &'a World,
+    columns: &'a C,
+    query: TypedQuery2<A, B>,
+}
+
+impl<'a, A: Component, B: Component, C: TypedComponentColumn<A> + TypedComponentColumn<B>>
+    Query2<'a, A, B, C>
+{
+    pub fn entities(&self) -> Result<Vec<Entity>, AppError> {
+        self.query
+            .entities(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query2 param", e))
+    }
+
+    pub fn count(&self) -> Result<usize, AppError> {
+        self.query
+            .count(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query2 param", e))
+    }
+
+    pub fn get(&self, entity: Entity) -> Result<Option<(&'a A, &'a B)>, AppError> {
+        self.query
+            .get(self.world, self.columns, entity)
+            .map_err(|e| ecs_app_error("query2 param", e))
+    }
+
+    pub fn single(&self) -> Result<(Entity, &'a A, &'a B), AppError> {
+        self.query
+            .single(self.world, self.columns)
+            .map_err(|e| ecs_app_error("query2 param", e))
+    }
+}
+
+/// Bevy `Res<T>`: a true resource value whose World presence was
+/// validated at construction.
+#[derive(Drop)]
+pub struct Res<'a, T> {
+    value: &'a T,
+    marker: PhantomData<*mut T>,
+}
+
+impl<'a, T> Res<'a, T> {
+    pub fn get(&self) -> &'a T {
+        self.value
+    }
+}
+
+/// Bevy `ResMut<T>`: construction marked the resource changed.
+#[derive(Drop)]
+pub struct ResMut<'a, T> {
+    value: &'a mut T,
+}
+
+impl<'a, T> ResMut<'a, T> {
+    pub fn get(&self) -> &T {
+        self.value
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value
+    }
+}
+
+/// Bevy `Commands`: deferred structural change against the app's
+/// World, applied at schedule sync points (or apply_commands).
+/// Built from &mut HumanApp alone; spawn reserves the handle in
+/// the World allocator immediately, alive at the sync point.
+#[derive(Drop)]
+pub struct CommandsParam<'a> {
+    commands: &'a mut Commands,
+    world: &'a mut World,
+}
+
+impl<'a> CommandsParam<'a> {
+    pub fn spawn(&mut self) -> Entity {
+        self.commands.spawn(self.world)
+    }
+
+    pub fn insert(&mut self, entity: Entity, component: u32, payload_slot: u32) {
+        self.commands.insert(entity, component, payload_slot);
+    }
+
+    pub fn remove(&mut self, entity: Entity, component: u32) {
+        self.commands.remove(entity, component);
+    }
+
+    pub fn despawn(&mut self, entity: Entity) {
+        self.commands.despawn(entity);
+    }
+
+    pub fn despawn_recursive(&mut self, entity: Entity) {
+        self.commands.despawn_recursive(entity);
+    }
+
+    pub fn insert_resource(&mut self, resource: u32, payload_slot: u32) {
+        self.commands.insert_resource(resource, payload_slot);
+    }
+
+    pub fn remove_resource(&mut self, resource: u32) {
+        self.commands.remove_resource(resource);
+    }
+
+    pub fn send_message(
+        &mut self,
+        message: u32,
+        target: Option<Entity>,
+        payload_slot: u32,
+    ) {
+        self.commands.send_message(message, target, payload_slot);
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+}
+
+fn desync_error(what: &str, name: &str, presence: bool, value: bool) -> AppError {
+    AppError::Ecs {
+        detail: format!(
+            "{} {}: world/columns desync presence={} value={}",
+            what, name, presence, value
+        ),
+    }
+}
+
+impl HumanApp {
+    /// Inject Commands (see module header). The returned param
+    /// borrows the app's queue and World disjointly.
+    pub fn commands_param(&mut self) -> CommandsParam<'_> {
+        CommandsParam {
+            commands: &mut self.commands,
+            world: &mut self.world,
+        }
+    }
+
+    /// Inject Query<&T> over the declaring crate's columns, all
+    /// entities in the change window since Tick::ZERO.
+    pub fn query_param<'a, T: Component, C: TypedComponentColumn<T>>(
+        &'a self,
+        columns: &'a C,
+    ) -> Query<'a, T, C> {
+        Query {
+            world: &self.world,
+            columns,
+            query: TypedQuery::since(&self.world, Tick::ZERO),
+        }
+    }
+
+    /// Query param with caller filters (With/Without/Added/...).
+    pub fn query_param_spec<'a, T: Component, C: TypedComponentColumn<T>>(
+        &'a self,
+        columns: &'a C,
+        spec: QuerySpec,
+    ) -> Query<'a, T, C> {
+        Query {
+            world: &self.world,
+            columns,
+            query: TypedQuery::new(spec),
+        }
+    }
+
+    /// Inject Query<(&A, &B)> over the declaring crate's columns.
+    pub fn query2_param<
+        'a,
+        A: Component,
+        B: Component,
+        C: TypedComponentColumn<A> + TypedComponentColumn<B>,
+    >(
+        &'a self,
+        columns: &'a C,
+    ) -> Query2<'a, A, B, C> {
+        Query2 {
+            world: &self.world,
+            columns,
+            query: TypedQuery2::since(&self.world, Tick::ZERO),
+        }
+    }
+
+    /// Inject Res<T>: loud if the resource is absent, and loud
+    /// desync if World presence and column value disagree.
+    pub fn res<'a, T: Resource, C: TypedResourceColumn<T>>(
+        &'a self,
+        column: &'a C,
+    ) -> Result<Res<'a, T>, AppError> {
+        let presence = self.world.has_resource(T::resource_id());
+        match column.get_typed() {
+            Some(value) if presence => Ok(Res {
+                value,
+                marker: PhantomData,
+            }),
+            Some(_) => Err(desync_error("res param", T::resource_name(), false, true)),
+            None if presence => {
+                Err(desync_error("res param", T::resource_name(), true, false))
+            }
+            None => Err(AppError::Ecs {
+                detail: format!(
+                    "res param {}: resource not present",
+                    T::resource_name()
+                ),
+            }),
+        }
+    }
+
+    /// Inject ResMut<T>: as res, plus the changed tick is marked
+    /// before the value is handed out (Bevy Mut).
+    pub fn res_mut<'a, T: Resource, C: TypedResourceColumn<T>>(
+        &'a mut self,
+        column: &'a mut C,
+    ) -> Result<ResMut<'a, T>, AppError> {
+        let presence = self.world.has_resource(T::resource_id());
+        if column.get_typed().is_none() {
+            if presence {
+                return Err(desync_error(
+                    "res_mut param",
+                    T::resource_name(),
+                    true,
+                    false,
+                ));
+            }
+            return Err(AppError::Ecs {
+                detail: format!(
+                    "res_mut param {}: resource not present",
+                    T::resource_name()
+                ),
+            });
+        }
+        if !presence {
+            return Err(desync_error(
+                "res_mut param",
+                T::resource_name(),
+                false,
+                true,
+            ));
+        }
+        self.world
+            .mark_resource_changed(T::resource_id())
+            .map_err(|e| ecs_app_error("res_mut param", e))?;
+        match column.get_typed_mut() {
+            Some(value) => Ok(ResMut { value }),
+            None => Err(desync_error(
+                "res_mut param",
+                T::resource_name(),
+                true,
+                false,
+            )),
+        }
+    }
+
+    /// Bevy App::insert_resource with the true value: World
+    /// presence and the typed column move together. True if an
+    /// existing resource was replaced. Unknown id fails loudly
+    /// and stores nothing.
+    pub fn insert_resource_typed<T: Resource, C: TypedResourceColumn<T>>(
+        &mut self,
+        column: &mut C,
+        value: T,
+    ) -> Result<bool, AppError> {
+        column
+            .insert_typed(&mut self.world, value)
+            .map_err(|e| ecs_app_error("insert resource typed", e))
+    }
+
+    /// Bevy App::init_resource with the true value: insert only
+    /// if absent (presence and value agree absent). A desynced
+    /// half (presence without value or value without presence)
+    /// is loud, never silently completed. True if inserted.
+    pub fn init_resource_typed<T: Resource + Drop, C: TypedResourceColumn<T>>(
+        &mut self,
+        column: &mut C,
+        value: T,
+    ) -> Result<bool, AppError> {
+        let presence = self.world.has_resource(T::resource_id());
+        let has_value = column.get_typed().is_some();
+        if presence && has_value {
+            return Ok(false);
+        }
+        if presence != has_value {
+            return Err(desync_error(
+                "init resource typed",
+                T::resource_name(),
+                presence,
+                has_value,
+            ));
+        }
+        self.insert_resource_typed(column, value)?;
+        Ok(true)
+    }
+
+    /// Remove presence and true value together; the value is
+    /// returned only if presence was actually removed.
+    pub fn remove_resource_typed<T: Resource, C: TypedResourceColumn<T>>(
+        &mut self,
+        column: &mut C,
+    ) -> Result<Option<T>, AppError> {
+        column
+            .remove_typed(&mut self.world)
+            .map_err(|e| ecs_app_error("remove resource typed", e))
+    }
+
+    /// Dual-register a whole component清单 (plugin build form).
+    /// All rows pre-checked; a refused batch registers nothing.
+    pub fn register_component_infos(
+        &mut self,
+        infos: &[ComponentInfo],
+        owner: &str,
+    ) -> Result<(), AppError> {
+        self.check_batch_phase()?;
+        let mut i = 0;
+        while i < infos.len() {
+            validate_name(Namespace::Component, infos[i].name)?;
+            if self.world.registry().has_component(infos[i].id) {
+                return Err(AppError::Ecs {
+                    detail: format!(
+                        "register component infos: duplicate component id {} ({})",
+                        infos[i].id, infos[i].name
+                    ),
+                });
+            }
+            if self.name_taken(Namespace::Component, infos[i].name) {
+                return Err(self.duplicate_error(
+                    Namespace::Component,
+                    infos[i].name,
+                    owner,
+                ));
+            }
+            let mut j = 0;
+            while j < i {
+                if infos[j].id == infos[i].id || infos[j].name == infos[i].name {
+                    return Err(AppError::Ecs {
+                        detail: format!(
+                            "register component infos: duplicate row {} ({}) in batch",
+                            infos[i].id, infos[i].name
+                        ),
+                    });
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        let mut i = 0;
+        while i < infos.len() {
+            self.register_component_info(infos[i], owner)?;
+            i = i + 1;
+        }
+        Ok(())
+    }
+
+    /// Dual-register a whole resource清单; see component form.
+    pub fn register_resource_infos(
+        &mut self,
+        infos: &[ResourceInfo],
+        owner: &str,
+    ) -> Result<(), AppError> {
+        self.check_batch_phase()?;
+        let mut i = 0;
+        while i < infos.len() {
+            validate_name(Namespace::Resource, infos[i].name)?;
+            if self.world.registry().has_resource(infos[i].id) {
+                return Err(AppError::Ecs {
+                    detail: format!(
+                        "register resource infos: duplicate resource id {} ({})",
+                        infos[i].id, infos[i].name
+                    ),
+                });
+            }
+            if self.name_taken(Namespace::Resource, infos[i].name) {
+                return Err(self.duplicate_error(
+                    Namespace::Resource,
+                    infos[i].name,
+                    owner,
+                ));
+            }
+            let mut j = 0;
+            while j < i {
+                if infos[j].id == infos[i].id || infos[j].name == infos[i].name {
+                    return Err(AppError::Ecs {
+                        detail: format!(
+                            "register resource infos: duplicate row {} ({}) in batch",
+                            infos[i].id, infos[i].name
+                        ),
+                    });
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        let mut i = 0;
+        while i < infos.len() {
+            self.register_resource_info(infos[i], owner)?;
+            i = i + 1;
+        }
+        Ok(())
+    }
+
+    /// Dual-register a whole message清单; see component form.
+    pub fn register_message_infos(
+        &mut self,
+        infos: &[MessageInfo],
+        owner: &str,
+    ) -> Result<(), AppError> {
+        self.check_batch_phase()?;
+        let mut i = 0;
+        while i < infos.len() {
+            validate_name(Namespace::Message, infos[i].name)?;
+            if self.world.registry().has_message(infos[i].id) {
+                return Err(AppError::Ecs {
+                    detail: format!(
+                        "register message infos: duplicate message id {} ({})",
+                        infos[i].id, infos[i].name
+                    ),
+                });
+            }
+            if self.name_taken(Namespace::Message, infos[i].name) {
+                return Err(self.duplicate_error(
+                    Namespace::Message,
+                    infos[i].name,
+                    owner,
+                ));
+            }
+            let mut j = 0;
+            while j < i {
+                if infos[j].id == infos[i].id || infos[j].name == infos[i].name {
+                    return Err(AppError::Ecs {
+                        detail: format!(
+                            "register message infos: duplicate row {} ({}) in batch",
+                            infos[i].id, infos[i].name
+                        ),
+                    });
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        let mut i = 0;
+        while i < infos.len() {
+            self.register_message_info(infos[i], owner)?;
+            i = i + 1;
+        }
+        Ok(())
+    }
+
+    fn check_batch_phase(&self) -> Result<(), AppError> {
+        let phase = self.phase();
+        if phase != AppPhase::Building && phase != AppPhase::Finishing {
+            return Err(AppError::LifecycleViolation {
+                phase: String::from(phase.name()),
+                action: String::from("register"),
+            });
+        }
+        Ok(())
+    }
+
+    fn name_taken(&self, namespace: Namespace, name: &str) -> bool {
+        let names = self.registered_names(namespace);
+        let mut i = 0;
+        while i < names.len() {
+            if names[i].as_str() == name {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn duplicate_error(
+        &self,
+        namespace: Namespace,
+        name: &str,
+        owner: &str,
+    ) -> AppError {
+        let first_owner = match self.registration_owner(namespace, name) {
+            Some(owner) => owner,
+            None => String::from("host"),
+        };
+        AppError::DuplicateRegistration {
+            namespace,
+            name: String::from(name),
+            first_owner,
+            second_owner: String::from(owner),
+        }
+    }
+}
+
+/// Convenience alias: the single-resource column form most
+/// plugins use with Res/ResMut/insert_resource_typed.
+pub type ResourceColumn<T> = TypedResource<T>;
