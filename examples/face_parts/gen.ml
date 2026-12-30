@@ -1,75 +1,43 @@
-(* Face parts wiring (line 7 human domain: teeth / brow / lash):
-   the parts human_full lacks (teeth, tongue, brow, lash; beard
-   still missing, registered in face_parts.humanoc), generated
-   procedurally as GLB parts on two mannequin faces through the
-   existing project form (part= + mat=, rig=custom jaw bone).
-   No project parsing was changed and hb_cli gained no new
-   solver surface: there is no teeth/brow/lash parameter crate
-   yet, so this OCaml glue owns the parameter registry below
-   (same pattern as examples/eye mirroring hb_plugins_eye,
-   except here the registry itself is new -- promoting it into
-   a hb_plugins_face Rattle crate + hb_cli bake command is the
-   registered follow-up, not faked here).
-
-   What is real:
-   - Teeth: upper/lower dental arches. Per-quadrant tooth type
-     sequence (central, lateral, canine, premolar x2, molar x3;
-     teeth_per_arch 12/14/16 drops molars from the back), type
-     widths fitted by arc length onto a U arch curve
-     (arch_width/arch_depth), per-type crown height factor and
-     tip profile (incisor flat, canine point, premolar/molar
-     cusps), interdental grooves (gap_depth), labial bulge,
-     gum band as its own part/colour, overbite offset of the
-     lower arch. Lower arch + tongue + lower lip bind to a
-     jaw bone; clip jaw_open rotates it (static parts bind to
-     the head bone), so the 5 s video shows the mouth opening.
-   - Brow: guide curve (span/arch/angle) -> strand ribbons,
-     the hair groom idea (guides -> strands) at brow scale:
-     each strand roots on one segment of a hidden base band
-     along the guide (face glue, as examples/eye veins and
-     examples/hair scalp cap: bob Verify demands every part
-     watertight, one piece, volume > 0), sweeps toward the
-     tail (brow_sweep), length profile + deterministic jitter.
-   - Lash: lid-arc guide -> strand ribbons, upper and lower
-     rows as separate parts, length profile, curl rotating
-     the strand direction along its length, outward flare.
-   - Context parts (not the subject): ellipsoid face panel
-     with a mouth hole, nose, lips, mouth cavity, tongue,
-     simple sclera/iris/pupil (the full eye is examples/eye).
-
-   Two parameter sets side by side, as eye/hair A/B:
-     A (left,  x=-95mm): natural -- 16 teeth/arch, brow 110
-        strands/side, lash 70+36, moderate lengths/curl
-     B (right, x=+95mm): dramatic -- 14 teeth/arch (no wisdom
-        molars), wider arch, taller crowns, brow 150 strands
-        thicker/longer/more arched, lash 90+48 longer/curlier
-   Override per run (unknown keys / out-of-range fail loudly,
-   no silent clamping):
-     HUMANOC_FACE_A="teeth_per_arch=12,brow_strands=80"
-     HUMANOC_FACE_B="lash_length_mm=13,lash_curl=90"
-   Colours live in face_parts.humanoc part= lines.
-
-   Approximations / blocked (full ledger in the .humanoc):
-   tooth crowns are a front shell thickened inward (uniform
-   slab depth, no roots, no lingual cusp anatomy, no enamel
-   translucency/texture -- mat= has no texture key); brow/lash
-   strands are tapered ribbons, not round tubes or bob fur()
+(* Face parts (line 8: teeth/brow/lash/tongue/beard): GLB
+   parts on two mannequin faces, existing project form
+   (part= + mat=, rig=custom jaw bone). Parameter registry
+   and solve semantics live in crates/hb_plugins_face
+   (37 keys: teeth 10, brow 7, lash 6, tongue 4, beard 9,
+   seed; params! X-macro single source, hb_cli selftest);
+   this OCaml glue mirrors that table to bake geometry, as
+   examples/eye mirrors hb_plugins_eye. An hb_cli face-bake
+   command is the registered next step, not faked.
+   Real: tooth sequence/widths arc-fitted to a U arch,
+   crown/tip profiles, gap grooves, gum scallop, overbite;
+   brow guide -> strand ribbons (sweep/length profile);
+   lash lid-arc strands (curl/flare, upper+lower); tongue
+   ellipsoid from tongue_* params; beard/moustache strand
+   ribbons rooted on a hidden jaw/lip base grid (region
+   coverage angle, length profile, density/thickness ribbon
+   width, curl, grey fraction baked as beard_grey /
+   moustache_grey parts) -- hair groom guides->strands at
+   face scale. Lower teeth/gum/tongue/lower lip/beard bind
+   to the jaw bone (clip jaw_open), the rest to head.
+   A (x=-95mm) natural: 16 teeth, brow 110, lash 70+36,
+   beard 900 strands len 18mm grey 10%, moustache 180.
+   B (x=+95mm) dramatic: 14 teeth, brow 150, lash 90+48,
+   beard 1400 len 32mm coverage 90 grey 35%, moustache 260.
+   Override: HUMANOC_FACE_A="beard_length_mm=40" etc;
+   unknown/out-of-range/odd teeth/tongue-too-wide/strand
+   budget fail loudly. Colours in face_parts.humanoc.
+   Approximations/blocked (ledger in .humanoc + track doc):
+   crowns are a thickened front shell (no roots/lingual
+   anatomy/enamel texture; mat= has no texture= key);
+   strands are tapered ribbons, not tubes or bob fur()
    (project form cannot emit fur, as registered for hair);
-   jaw motion is one rigid bone rotation with bob automatic
-   weights (no TMJ translation, no lip/cheek soft tissue);
-   face is a mannequin panel, not fitted to the mpfb2 head
-   (socket/mouth landmarks are authored constants here);
-   beard/moustache not generated this round.
-
-   Coordinates: metres, Z up, front toward -Y (as eye/hair).
-   Generated .glb parts are gitignored and regenerated on
-   every build/render by tools/humanoc.ml (cwd = this dir).
-   Run (480p, 5 s video):
-     ocaml tools/humanoc.ml render \
-       --project examples/face_parts/face_parts.humanoc \
-       --out build/examples/face_parts --fast \
-       --size 854x480 --frames 150 --fps 30 \
-       --render face_parts.gif *)
+   jaw is one rigid bone; face is a mannequin panel, not
+   fitted to the mpfb2 head. Coordinates: metres, Z up,
+   front -Y. Generated .glb gitignored, regenerated on
+   every build/render (cwd = this dir).
+   Run: ocaml tools/humanoc.ml render --project
+     examples/face_parts/face_parts.humanoc --out
+     build/examples/face_parts --fast --size 854x480
+     --frames 150 --fps 30 --render face_parts.gif *)
 #use "../../tools/glb.ml";;
 
 let fail fmt =
@@ -112,6 +80,21 @@ let registry =
     ("lash_curl", 0., 100., 45., 80.);
     ("lash_flare", 0., 100., 40., 65.);
     ("lash_thickness", 20., 200., 95., 120.);
+    (* tongue *)
+    ("tongue_length_mm", 30., 70., 52., 54.);
+    ("tongue_width_mm", 24., 48., 38., 40.);
+    ("tongue_thickness_mm", 8., 26., 17., 18.);
+    ("tongue_protrusion_mm", 0., 15., 0., 2.);
+    (* beard + moustache *)
+    ("beard_strands", 0., 3000., 900., 1400.);
+    ("beard_length_mm", 2., 80., 18., 32.);
+    ("beard_density", 0., 100., 65., 85.);
+    ("beard_coverage", 0., 100., 70., 90.);
+    ("beard_thickness", 20., 200., 110., 140.);
+    ("beard_curl", 0., 100., 30., 55.);
+    ("beard_grey", 0., 100., 10., 35.);
+    ("moustache_strands", 0., 600., 180., 260.);
+    ("moustache_length_mm", 2., 30., 9., 13.);
     (* shared *)
     ("seed", 0., 99999., 7101., 7202.) ]
 
@@ -162,6 +145,16 @@ let variant_params variant =
   let n = geti p "teeth_per_arch" in
   if n mod 2 <> 0 then
     fail "%s: teeth_per_arch=%d must be even (12/14/16)" env n;
+  if get p "tongue_width_mm" > get p "arch_width_mm" -. 4.0 then
+    fail "%s: tongue_width_mm=%g too wide for arch_width_mm=%g"
+      env (get p "tongue_width_mm") (get p "arch_width_mm");
+  let strands =
+    2 * geti p "brow_strands"
+    + 2 * (geti p "lash_strands_upper" + geti p "lash_strands_lower")
+    + geti p "beard_strands" + geti p "moustache_strands"
+  in
+  if strands > 4200 then
+    fail "%s: strand total %d over budget 4200" env strands;
   p
 
 (* ---------- vec3 / mesh builder (eye pattern) ---------- *)
@@ -400,10 +393,14 @@ let build_cavity cx suffix =
   orient m (fun _ -> (0.0, -1.0, 0.0));
   write_solid ("cavity_" ^ suffix ^ ".glb") m 0.004
 
-let build_tongue cx suffix =
+let build_tongue p cx suffix =
   let m =
-    ellipsoid_cap (cx, -0.016, -0.062) (0.019, 0.026, 0.0085) 1.35
-      (-1.0)
+    ellipsoid_cap
+      (cx, -0.016 -. mm (get p "tongue_protrusion_mm"), -0.062)
+      ( mm (get p "tongue_width_mm") /. 2.0,
+        mm (get p "tongue_length_mm") /. 2.0,
+        mm (get p "tongue_thickness_mm") /. 2.0 )
+      1.35 (-1.0)
   in
   orient m (fun _ -> (0.0, -1.0, 0.0));
   write_solid ("tongue_" ^ suffix ^ ".glb") m 0.005
@@ -812,6 +809,128 @@ let build_lash p cx suffix side_sign side_name upper =
       (root_w *. 0.2) 0.00013
   end
 
+(* ---------- beard / moustache (guide-band strand ribbons) ---------- *)
+
+(* Hidden placeholder when a strand part has zero strands
+   (grey fraction 0, beard_strands=0): part= still loads. *)
+let placeholder path cx =
+  let m = ellipsoid_cap (cx, 0.03, -0.06) (0.002, 0.002, 0.002) 1.2 (-1.0) in
+  orient m (fun _ -> (0.0, -1.0, 0.0)); write_solid path m 0.0005
+
+(* Centre points: root swept along [dir], curl bends the
+   tip forward (-Y) and outward (x sign [out]). *)
+let strand_pts root dir out curl len =
+  List.init 4 (fun k ->
+      let t = float_of_int (k + 1) /. 4.0 in
+      add root (add (scale (len *. t) dir)
+        (out *. 0.25 *. curl *. len *. t *. t,
+         -0.38 *. curl *. len *. t *. t, 0.10 *. curl *. len *. t *. t)))
+
+let ribbon_w p =
+  0.00115 *. (0.35 +. ratio p "beard_density") *. ratio p "beard_thickness"
+
+(* One strand part from strands sorted along their guide:
+   each strand roots on its own guide-band segment (the
+   brow/lash strand_part machine -- a 2D root grid would
+   share segments/edges and break watertightness).
+   Strand = (guide coord, centre pts, width dir, root w);
+   [guide_pt] maps a guide coord to the band point. *)
+let sorted_strand_part path cx guide_pt strands =
+  match strands with
+  | [] -> placeholder path cx
+  | [ _ ] -> placeholder path cx (* 1 strand: no band; registered *)
+  | _ ->
+      let arr = Array.of_list strands in
+      let n = Array.length arr in
+      let coord i = let (c, _, _, _) = arr.(i) in c in
+      let guide i =
+        let c =
+          if i = 0 then coord 0 -. (coord 1 -. coord 0) /. 2.0
+          else if i = n then coord (n - 1) +. (coord (n - 1) -. coord (n - 2)) /. 2.0
+          else (coord (i - 1) +. coord i) /. 2.0
+        in
+        guide_pt c
+      in
+      strand_part path n guide
+        (fun i -> let (_, pts, _, _) = arr.(i) in pts)
+        (fun i -> let (_, _, wd, _) = arr.(i) in wd)
+        (0.0, -1.0, 0.0)
+        (let (_, _, _, w) = arr.(0) in w)
+        (let (_, _, _, w) = arr.(0) in w *. 0.25)
+        0.00016
+
+(* Beard guide root on the jaw line: angle 0 = chin front,
+   coverage sets half-angle 25..90 deg (solve.rt); centre
+   below the lower lip, sides rise to the cheeks. Strand
+   bodies hang from the guide and cover the jaw/chin;
+   band jitter scales length (root depth variation). *)
+let beard_root cx half a_deg =
+  let a = a_deg *. pi /. 180.0 in
+  let dx = 0.062 *. sin a in
+  let side = abs_float a_deg /. half in
+  let z = -0.070 +. 0.032 *. (side ** 1.5) in
+  (cx +. dx, panel_y dx z -. 0.0005, z)
+
+let build_beard p cx suffix =
+  let n = geti p "beard_strands" in
+  let half = 25.0 +. 65.0 *. ratio p "beard_coverage" in
+  let curl = ratio p "beard_curl" in
+  let base = ref [] and grey = ref [] in
+  for i = 0 to n - 1 do
+    let u = (float_of_int i +. rng_unit ()) /. float_of_int n in
+    let a_deg = (2.0 *. u -. 1.0) *. half in
+    let band = rng_unit () in
+    let is_grey = rng_unit () < ratio p "beard_grey" in
+    let centre = 1.0 -. abs_float a_deg /. half in
+    let len = mm (get p "beard_length_mm") *. (0.45 +. 0.55 *. centre)
+              *. (0.7 +. 0.6 *. band) *. (0.8 +. 0.4 *. rng_unit ()) in
+    let (rx, ry, rz) = beard_root cx half a_deg in
+    let a = a_deg *. pi /. 180.0 in
+    let dir = unit (0.38 *. sin a, -0.30, -1.0) in
+    let wd = unit (sub (beard_root cx half (a_deg +. 1.0))
+                     (beard_root cx half (a_deg -. 1.0))) in
+    let strand = (a_deg,
+      strand_pts (rx, ry -. 0.0005, rz) dir (sin a) curl len, wd, ribbon_w p) in
+    if is_grey then grey := strand :: !grey else base := strand :: !base
+  done;
+  let by_angle l =
+    List.sort (fun (a, _, _, _) (b, _, _, _) -> compare a b) l in
+  Printf.printf "  beard: %d strands (%d grey) half-angle=%.0fdeg\n%!"
+    n (List.length !grey) half;
+  sorted_strand_part ("beard_" ^ suffix ^ ".glb") cx
+    (beard_root cx half) (by_angle !base);
+  sorted_strand_part ("beard_grey_" ^ suffix ^ ".glb") cx
+    (beard_root cx half) (by_angle !grey)
+
+let build_moustache p cx suffix =
+  let n = geti p "moustache_strands" in
+  let per_side = (n + 1) / 2 in
+  let curl = 0.6 *. ratio p "beard_curl" in
+  let base = ref [] and grey = ref [] in
+  for i = 0 to n - 1 do
+    let side = if i < per_side then 1.0 else -1.0 in
+    let local = if i < per_side then i else i - per_side in
+    let denom = if side > 0.0 then per_side else n - per_side in
+    let f = (float_of_int local +. rng_unit ()) /. float_of_int (max 1 denom) in
+    let band = rng_unit () in
+    let is_grey = rng_unit () < ratio p "beard_grey" in
+    let dx = side *. (0.002 +. 0.024 *. f) in
+    let z = -0.035 -. 0.003 *. band in
+    let root = (cx +. dx, panel_y dx z -. 0.001, z) in
+    let len = mm (get p "moustache_length_mm") *. (0.55 +. 0.65 *. f)
+              *. (0.8 +. 0.4 *. rng_unit ()) in
+    let dir = unit (side *. (0.20 +. 0.60 *. f), -0.38, -1.0) in
+    let strand = (dx, strand_pts root dir side curl len,
+                  (1.0, 0.0, 0.0), ribbon_w p *. 0.9) in
+    if is_grey then grey := strand :: !grey else base := strand :: !base
+  done;
+  let by_dx l = List.sort (fun (a, _, _, _) (b, _, _, _) -> compare a b) l in
+  Printf.printf "  moustache: %d strands (%d grey)\n%!" n (List.length !grey);
+  let guide_pt dx = (cx +. dx, panel_y dx (-0.035) -. 0.0005, -0.035) in
+  sorted_strand_part ("moustache_" ^ suffix ^ ".glb") cx guide_pt (by_dx !base);
+  sorted_strand_part ("moustache_grey_" ^ suffix ^ ".glb") cx guide_pt
+    (by_dx !grey)
+
 (* ---------- one face ---------- *)
 
 let build_face variant cx =
@@ -829,7 +948,7 @@ let build_face variant cx =
   build_face_panel cx variant;
   build_nose cx variant;
   build_cavity cx variant;
-  build_tongue cx variant;
+  build_tongue p cx variant;
   build_lip cx variant true 0.0036;
   build_lip cx variant false 0.0044;
   (* upper gumline behind the upper lip; lower crowns start
@@ -851,7 +970,9 @@ let build_face variant cx =
   build_lash p cx variant 1.0 "l" true;
   build_lash p cx variant (-1.0) "r" true;
   build_lash p cx variant 1.0 "l" false;
-  build_lash p cx variant (-1.0) "r" false
+  build_lash p cx variant (-1.0) "r" false;
+  build_beard p cx variant;
+  build_moustache p cx variant
 
 let () =
   build_face "a" (-0.095);

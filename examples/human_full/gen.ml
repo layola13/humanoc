@@ -1,129 +1,57 @@
-(* Human full (line 8, human-domain integration): ONE complete
-   character assembled from the five landed human examples,
-   through the existing project form only (part= + mat= +
-   rig=custom bone=/clipdecl=/clippose=/pose=; no project
-   parsing changed, no shared code touched).
-
-   Integration path -- reuse, not reimplementation. This glue
-   runs the sibling example generators with cwd = this
-   directory, so their GLB parts land here, then translates
-   the parts of the one chosen character onto a single body
-   and deletes the contrast variants the siblings also bake:
-     ../clothing/gen.ml  hb_cli solve-human parameterized
-       body A (gender=0 age=0.5 muscle=0.15 weight=0.1
-       height=0.42, the clothing bind body, delete-verts
-       recessed) + mhclo-anchor fitted garment A, both
-       baked at x=-0.65 -> translated to x=0 here.
-     ../eye/gen.ml       procedural eye parts (sclera, veins,
-       iris, iris_inner, limbal, pupil, cornea, lid, both
-       sides) baked around the origin -> translated to the
-       measured eye position on the body head. Defaults are
-       normalised to one person (right eye = left parameter
-       set, fixation = this scene's camera distance) via
-       env defaults below; HUMANOC_EYE_L/_R/
-       HUMANOC_EYE_FIXATION_M still override per run.
-     ../hair/gen.ml      hb_cli groom-bake strand-tube
-       bake, variant A (length=55% density=3800 frizz=14
-       seed=42; HUMANOC_HAIR_A overrides) on a mannequin
-       bust at x=-0.30 -> translated onto the body head.
-     human_rig form      core bones extracted here from the
-       same CC0 rig.default.json with the same wanted table
-       and parent validation as ../human_rig/gen.ml (that
-       generator writes beside its own script, so it cannot
-       be run into this directory), uniformly scaled from
-       rig height to the measured body height; wave clip +
-       base pose copied from human_rig.humanoc.
-   Placement is fitted, not eyeballed constants (method +
-   measured values: docs/tracks/line-eye-fitting.md).
-   Eyes: the CC0 rig eye.L/eye.R joint-cube landmarks
-   (rig.default.json, same uniform rig->body transform as
-   the bones) give the prior centre and gaze axis; the
-   baked body GLB is then raycast in a window around that
-   prior to measure the actual eye-socket opening (cells
-   whose first hit lands inside the head) -- fitted x/z
-   are the opening centroid, fitted y puts the cornea
-   front 2 mm proud of the measured rim median depth
-   (asserted recessed behind the brow), and a yaw
-   correction re-aims the baked vergence from the eye
-   example's 63 mm IPD to the fitted IPD at the fixation
-   distance. Hair: the mannequin scalp ellipsoid
-   (85,95,115 mm radii, centre y=0 z=1.45 in hair_a) is
-   anisotropically scaled onto the measured cranium
-   ellipsoid (bbox of body verts in the top 90 mm, +6 mm
-   clearance, centre anchored at the fitted eye height).
-   All measurements print every run and implausible values
-   fail loudly. Parts keep their sibling
-   materials via the part=/mat= lines in human_full.humanoc
-   (eye colours = eye example left set on both sides).
-   Bind form: body and garment whole-pose bind (bob
-   automatic weights, kind body/wear), hair and every eye
-   part bound rigidly to the head bone (kind hair/eye),
-   ground bound to root. The wave clip therefore swings
-   the body's left arm and the garment with it, head parts
-   follow the head swing.
-
-   BLOCKED / approximation ledger (registered, not faked;
-   mirrored in human_full.humanoc header):
-   - Body parameters are fixed to clothing variant A:
-     clothing gen.ml exposes no parameter env and the
-     garment is anchor-fitted to A, so HUMANOC_HUMAN_A/B
-     (examples/human) are NOT consumed here. A different
-     body needs the garment re-fit (hb_cli has no clothing
-     command yet, see clothing.humanoc).
-   - Hair coverage/volume/part/curl groom keys are not
-     consumed by groom-bake yet (refused loudly there).
-     The scalp cap is ellipsoid-fitted to the measured
-     cranium (above), but strand roots are not re-solved
-     or projected onto the mpfb scalp surface and not
-     root-bound to body verts; lock width/length scale
-     with the cap. bob fur() has no project/pipe surface
-     and strand dynamics are blocked (see hair.humanoc).
-   - Eye placement is fitted to the socket opening +
-     rig joint landmark (above); the eye bones themselves
-     are still not declared in the project (parts stay
-     rigid on the head bone) and the rig eye axis
-     (outward/down target cubes) is measured and printed
-     but not followed -- gaze stays fixation-aimed at
-     the camera. Globe diameter is the eye example's
-     fixed 26.18 mm, not scaled to the socket. Iris/
-     sclera texture bake
-     cannot reach bob mat() (no texture= key), cornea is
-     alpha+clearcoat without refraction, blink/gaze
-     animation has no bob surface, and the right lid
-     openness is hard-coded lower in eye gen.ml (static
-     asymmetric lid inherited). Eye/hair parts are rigid
-     on the head bone while the body head deforms by
-     automatic weights, so small relative drift under the
-     head swing is possible.
-   - Rig is the 23-bone core (fingers/toes/face bones not
-     declared), uniformly scaled to body height, not
-     fitted per-bone to the morphed proportions. Explicit
-     skin weights (weights.default.json) have no bob
-     import surface; automatic weights stand in. The
-     garment follows the clip by automatic weights, not
-     by re-applying its mhclo anchors under pose; cloth
-     simulation is blocked on bob (see clothing.humanoc).
-   - No teeth/tongue/brow/lash/beard parts; the parametric
-     Extract/ECS build is not consumed by the project
-     form (part= declared parts only, see project.rt).
-
-   Data (CC0 only, read-only, never copied into this repo):
-   $MPFB_DATA or ~/workspace/refs/mpfb2/src/mpfb/data
-   (rig.default.json here; solve-human/clothing read the
-   rest). GPL code: none read/copied. hb_cli location is
-   clothing gen.ml's business ($HB_CLI else
-   ../../build/hb_cli relative to this directory).
-   Generated .glb parts are gitignored (examples/*/*.glb)
-   and regenerated on every build/render by
-   tools/humanoc.ml (cwd = this directory);
-   human_full.humanoc is rewritten identically every run
-   (bone scale derives from the measured body height).
-   Run (480p, 5 s video):
-     ocaml tools/humanoc.ml render \
-       --project examples/human_full/human_full.humanoc \
-       --out build/examples/human_full --fast \
-       --size 854x480 --frames 150 --fps 30 \
-       --render human_full.gif *)
+(* Human full (line 8 integration): ONE complete character
+   assembled from the landed human examples through the
+   existing project form only (part= + mat= + rig=custom;
+   no project parsing changed, no shared code touched).
+   Reuse, not reimplementation: sibling generators run with
+   cwd = this directory, variant A of each translated onto
+   one body, contrast variants deleted:
+     clothing  hb_cli solve-human body A + mhclo garment,
+       baked x=-0.65 -> x=0.
+     eye       procedural parts, left set on both eyes,
+       fixation = camera distance (env overrides pass).
+     hair      groom-bake A on mannequin bust -> scalp
+       ellipsoid fitted to the measured cranium.
+     face_parts teeth/gum/tongue/brow/lash/beard/
+       moustache (+grey parts) variant A, registry+solve
+       in hb_plugins_face (HUMANOC_FACE_A overrides pass);
+       mannequin face/nose/lips/eyes/cavity not taken
+       (body + eye parts already there).
+     human_rig 23 core bones from CC0 rig.default.json,
+       uniformly scaled to body height, wave clip.
+   Placement fitted, not eyeballed (eye method:
+   docs/tracks/line-eye-fitting.md): eye centre from rig
+   landmark + socket raycast; scalp from cranium bbox;
+   face parts scaled by fitted-IPD/mannequin-IPD about the
+   eye centre in x/z, and y skin-projected: a measured
+   body front-depth grid (8mm, raycast) plus each vertex's
+   depth offset from the mannequin panel, so brow/lash/
+   beard/moustache roots sit on the measured skin and
+   teeth/gum/tongue sit 14mm behind it (inside the closed
+   mouth). All measurements print; implausible fails loud.
+   Bind: body/garment whole-pose (automatic weights),
+   hair/eye/face parts rigid on head bone, ground root.
+   BLOCKED / approximation (mirrored in .humanoc):
+   body fixed to clothing A (no parameter env, garment
+   anchor-fitted to A); hair coverage/curl keys not
+   consumed by groom-bake, strand roots not re-solved on
+   scalp, fur()/dynamics blocked; eye bones not declared,
+   gaze fixation-aimed, texture/blink blocked, lid
+   asymmetry inherited; rig 23-bone core (no fingers/toes/
+   face/jaw bones -- face parts bind head, jaw_open clip
+   of face_parts cannot play here), explicit skin weights
+   blocked (automatic weights), garment follows by
+   automatic weights not mhclo anchors, cloth sim blocked;
+   teeth/tongue assembled but occluded by the closed
+   mouth (no mouth-opening morph surface); face-part
+   normals not re-derived after skin projection; Extract/
+   ECS parametric build not consumed by project form.
+   Data CC0 read-only ($MPFB_DATA); GPL code none.
+   Generated .glb gitignored; human_full.humanoc rewritten
+   identically every run. Run (480p 5s video):
+     ocaml tools/humanoc.ml render --project
+       examples/human_full/human_full.humanoc --out
+       build/examples/human_full --fast --size 854x480
+       --frames 150 --fps 30 --render human_full.gif *)
 #load "unix.cma";;
 #use "../../tools/glb.ml";;
 
@@ -573,6 +501,33 @@ let eye_layers =
   [ "sclera"; "veins"; "iris"; "iris_inner"; "limbal"; "pupil";
     "cornea"; "lid" ]
 
+(* Face parts transplanted from face_parts variant A:
+   stem, extra inward offset (m; teeth/gum/tongue sit
+   inside the closed mouth), preset, colour, mat, kind.
+   Colours are face_parts A's part= lines. *)
+let face_parts =
+  [ ("teeth_upper", 0.014, "ceramic", "0.93,0.90,0.82",
+     "clearcoat=0.4;roughness=0.25", "teeth");
+    ("gum_upper", 0.014, "matte", "0.78,0.42,0.42",
+     "clearcoat=0.5;roughness=0.35", "teeth");
+    ("teeth_lower", 0.014, "ceramic", "0.93,0.90,0.82",
+     "clearcoat=0.4;roughness=0.25", "teeth");
+    ("gum_lower", 0.014, "matte", "0.78,0.42,0.42",
+     "clearcoat=0.5;roughness=0.35", "teeth");
+    ("tongue", 0.014, "matte", "0.72,0.35,0.38",
+     "clearcoat=0.6;roughness=0.3", "tongue");
+    ("brow_l", 0.0, "matte", "0.10,0.06,0.04", "roughness=0.6", "brow");
+    ("brow_r", 0.0, "matte", "0.10,0.06,0.04", "roughness=0.6", "brow");
+    ("lash_upper_l", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
+    ("lash_upper_r", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
+    ("lash_lower_l", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
+    ("lash_lower_r", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
+    ("beard", 0.0, "matte", "0.12,0.07,0.04", "roughness=0.65", "beard");
+    ("beard_grey", 0.0, "matte", "0.55,0.54,0.52", "roughness=0.65", "beard");
+    ("moustache", 0.0, "matte", "0.12,0.07,0.04", "roughness=0.65", "beard");
+    ("moustache_grey", 0.0, "matte", "0.55,0.54,0.52",
+     "roughness=0.65", "beard") ]
+
 (* part=/mat= colour lines: eye colours are the eye example's
    left set on both sides (one person); body/garment/hair
    colours are their sibling examples' variant-A lines. *)
@@ -581,7 +536,7 @@ let write_project bones body_top =
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   let fmt (x, y, z) = Printf.sprintf "%.6g,%.6g,%.6g" x y z in
   line "# Human full (line 8, human-domain integration): one";
-  line "# complete character from the five landed human";
+  line "# complete character from the landed human";
   line "# examples, existing project form only. gen.ml runs";
   line "# the sibling generators into this directory and";
   line "# translates variant A of each onto one body:";
@@ -593,10 +548,14 @@ let write_project bones body_top =
   line "#   hair: groom strand bake A (length=55%%";
   line "#     density=3800) scalp-ellipsoid fitted to the";
   line "#     measured cranium (docs/tracks/line-eye-fitting.md)";
+  line "#   face_parts: teeth/gum/tongue/brow/lash/beard/";
+  line "#     moustache A (hb_plugins_face registry), scaled";
+  line "#     by fitted IPD, y skin-projected on measured";
+  line "#     body front-depth grid; teeth inside closed mouth";
   line "#   human_rig: 23 core bones from CC0 rig.default.json";
   line "#     uniformly scaled to body height, wave clip +";
-  line "#     base pose; body/garment whole-pose bind, hair";
-  line "#     and eye parts rigid on the head bone";
+  line "#     base pose; body/garment whole-pose bind, hair,";
+  line "#     eye and face parts rigid on the head bone";
   line "# BLOCKED / approximation (gen.ml header has the";
   line "# full ledger): body parameters fixed to clothing";
   line "# variant A (no parameter env there; eye/hair env";
@@ -610,8 +569,9 @@ let write_project bones body_top =
   line "# explicit skin weights have no bob import surface";
   line "# (automatic weights); garment follows the clip by";
   line "# automatic weights, not mhclo anchors under pose;";
-  line "# fingers/toes/face bones not declared; no teeth/";
-  line "# tongue/brow/lash/beard parts. Generated by gen.ml";
+  line "# fingers/toes/face/jaw bones not declared (face";
+  line "# parts bind head; teeth/tongue occluded by closed";
+  line "# mouth). Generated by gen.ml";
   line "# from $MPFB_DATA (CC0, read-only); do not edit by";
   line "# hand. Run (480p, 5 s video):";
   line "#   ocaml tools/humanoc.ml render \\";
@@ -673,6 +633,11 @@ let write_project bones body_top =
        eye_part side "lid" "skin" "0.79,0.56,0.42"
          (Some "roughness=0.65"))
     [ "l"; "r" ];
+  List.iter
+    (fun (stem, _, preset, colour, mat, kind) ->
+       line "part=%s:%s.glb:%s:%s:head:%s" stem stem preset colour kind;
+       line "mat=%s;%s" stem mat)
+    face_parts;
   close_out oc
 
 (* ---------- main ---------- *)
@@ -682,6 +647,7 @@ let () =
   run_sibling "clothing";
   run_sibling "eye";
   run_sibling "hair";
+  run_sibling "face_parts";
   (* Body + garment: variant A baked at x=-0.65 -> x=0. *)
   let body = move_part "body_a.glb" "body.glb" (0.65, 0.0, 0.0) in
   ignore (move_part "garment_a.glb" "garment.glb" (0.65, 0.0, 0.0));
@@ -830,6 +796,119 @@ let () =
              cranium_cy +. y *. hair_sy,
              fit_z +. (z -. 1.45) *. hair_sz),
             (ux /. len, uy /. len, uz /. len) )));
+  (* --- face fitting: IPD scale + skin projection ---
+     Mannequin A eye dx=31.5mm, eye_z=18mm (face_parts
+     gen.ml landmarks). x/z scale about the fitted eye
+     centre; y = measured body front depth at (x,z) plus
+     the vertex's depth offset from the mannequin panel
+     (panel_y mirrored), so strand roots sit on skin
+     despite the body's pitched profile. *)
+  let face_s = fit_x /. 0.0315 in
+  if not (face_s > 0.8 && face_s < 1.2) then
+    fail "face scale %.3f outside plausible range" face_s;
+  let gx0 = -0.08 and gstep = 0.008 and gnx = 21 in
+  let gz0 = fit_z -. 0.14 and gnz = 24 in
+  let head_tris =
+    List.filter
+      (fun (a, b, c) ->
+         List.exists
+           (fun i ->
+              let (x, y, z) = fst body.(i) in
+              z > gz0 -. 0.01 && z < gz0 +. 0.20
+              && abs_float x < 0.10 && y < 0.0)
+           [ a; b; c ])
+      body_tris
+  in
+  let front_ray x z =
+    let best = ref infinity in
+    List.iter
+      (fun (a, b, c) ->
+         let (ax, ay, az) = fst body.(a) in
+         let (bx, by, bz) = fst body.(b) in
+         let (cx, cy, cz) = fst body.(c) in
+         if x >= min ax (min bx cx) && x <= max ax (max bx cx)
+            && z >= min az (min bz cz) && z <= max az (max bz cz)
+         then begin
+           let d = (bz -. cz) *. (ax -. cx) +. (cx -. bx) *. (az -. cz) in
+           if abs_float d > 1e-12 then begin
+             let w0 = ((bz -. cz) *. (x -. cx) +. (cx -. bx) *. (z -. cz)) /. d in
+             let w1 = ((cz -. az) *. (x -. cx) +. (ax -. cx) *. (z -. cz)) /. d in
+             let w2 = 1.0 -. w0 -. w1 in
+             if w0 >= -1e-9 && w1 >= -1e-9 && w2 >= -1e-9 then
+               best := min !best (w0 *. ay +. w1 *. by +. w2 *. cy)
+           end
+         end)
+      head_tris;
+    !best
+  in
+  let grid =
+    Array.init gnz (fun zi ->
+        Array.init gnx (fun xi ->
+            front_ray (gx0 +. gstep *. float_of_int xi)
+              (gz0 +. gstep *. float_of_int zi)))
+  in
+  let finite = ref 0 in
+  Array.iter (Array.iter (fun v -> if v < infinity then incr finite)) grid;
+  if !finite < gnx * gnz / 2 then
+    fail "face front-depth grid only %d/%d finite" !finite (gnx * gnz);
+  (* Fill silhouette misses from finite neighbours. *)
+  for _ = 1 to 40 do
+    for zi = 0 to gnz - 1 do
+      for xi = 0 to gnx - 1 do
+        if grid.(zi).(xi) = infinity then begin
+          let sum = ref 0.0 and cnt = ref 0 in
+          List.iter
+            (fun (dxi, dzi) ->
+               let (xj, zj) = (xi + dxi, zi + dzi) in
+               if xj >= 0 && xj < gnx && zj >= 0 && zj < gnz
+                  && grid.(zj).(xj) < infinity
+               then begin
+                 sum := !sum +. grid.(zj).(xj); incr cnt
+               end)
+            [ (1, 0); (-1, 0); (0, 1); (0, -1) ];
+          if !cnt > 0 then grid.(zi).(xi) <- !sum /. float_of_int !cnt
+        end
+      done
+    done
+  done;
+  let front_at x z =
+    let fx = max 0.0 (min (float_of_int (gnx - 1)) ((x -. gx0) /. gstep)) in
+    let fz = max 0.0 (min (float_of_int (gnz - 1)) ((z -. gz0) /. gstep)) in
+    let xi = min (gnx - 2) (int_of_float fx) in
+    let zi = min (gnz - 2) (int_of_float fz) in
+    let (tx, tz) = (fx -. float_of_int xi, fz -. float_of_int zi) in
+    let lerp a b t = a +. (b -. a) *. t in
+    lerp
+      (lerp grid.(zi).(xi) grid.(zi).(xi + 1) tx)
+      (lerp grid.(zi + 1).(xi) grid.(zi + 1).(xi + 1) tx) tz
+  in
+  let panel_y dx z =
+    let q = 1.0 -. (dx /. 0.075) ** 2.0 -. (z /. 0.105) ** 2.0 in
+    0.015 -. 0.065 *. sqrt (max 0.02 q)
+  in
+  Printf.printf
+    "face fit: scale=%.3f front grid %d/%d finite head_tris=%d \
+     front brow=%.4f mouth=%.4f chin=%.4f\n%!"
+    face_s !finite (gnx * gnz) (List.length head_tris)
+    (front_at fit_x (fit_z +. 0.024))
+    (front_at 0.0 (fit_z -. 0.064))
+    (front_at 0.0 (fit_z -. 0.081));
+  List.iter
+    (fun (stem, inward, _, _, _, _) ->
+       ignore
+         (transform_part (stem ^ "_a.glb") (stem ^ ".glb")
+            (fun ((x, y, z), n) ->
+               let dx = (x +. 0.095) *. face_s in
+               let zz = fit_z +. (z -. 0.018) *. face_s in
+               let yy =
+                 front_at dx zz
+                 +. (y -. panel_y (x +. 0.095) z) *. face_s
+                 +. inward -. 0.002
+               in
+               ((dx, yy, zz), n))))
+    face_parts;
+  Printf.printf "face parts: %d placed (skin-projected)\n%!"
+    (List.length face_parts);
   Glb.write_box "ground.glb" (0.0, 0.0, -0.01) (6.0, 6.0, 0.02) 0.0;
   (* Contrast variants and bust/backdrop parts the siblings
      also baked into this directory are not part of the one
@@ -841,6 +920,18 @@ let () =
       "eye_la.glb"; "eye_ra.glb"; "stand_a.glb";
       "head_b.glb"; "neck_b.glb"; "shoulders_b.glb";
       "eye_lb.glb"; "eye_rb.glb"; "stand_b.glb" ];
+  (* face_parts sources (A transplanted above, B contrast)
+     and its mannequin context parts are not taken. *)
+  List.iter remove
+    (List.concat_map
+       (fun (stem, _, _, _, _, _) -> [ stem ^ "_a.glb"; stem ^ "_b.glb" ])
+       face_parts);
+  List.iter remove
+    (List.concat_map
+       (fun stem -> [ stem ^ "_a.glb"; stem ^ "_b.glb" ])
+       [ "face"; "nose"; "cavity"; "lip_upper"; "lip_lower";
+         "sclera_l"; "sclera_r"; "iris_l"; "iris_r";
+         "pupil_l"; "pupil_r" ]);
   write_project bones body_top;
   Printf.printf
     "human_full: body_top=%.3f eye_centre=(+/-%.4f, %.4f, %.4f) \

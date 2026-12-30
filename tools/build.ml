@@ -19,6 +19,7 @@ let crates = [
   ("hb_domain", "crates/hb_domain/src/lib.rt", ["core"; "std"]);
   ("hb_plugins_eye", "crates/hb_plugins_eye/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_hair", "crates/hb_plugins_hair/src/lib.rt", ["core"; "std"; "hb_math"]);
+  ("hb_plugins_face", "crates/hb_plugins_face/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_clothing", "crates/hb_plugins_clothing/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_material", "crates/hb_plugins_material/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_bob", "crates/hb_plugins_bob/src/lib.rt", ["core"; "std"]);
@@ -49,7 +50,8 @@ let crates = [
   ("hb_input", "crates/hb_input/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
-    "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_clothing";
+    "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_face";
+    "hb_plugins_clothing";
     "hb_plugins_material"; "hb_plugins_bob"; "hb_tools"; "hb_render";
     "hb_camera"; "hb_light"; "hb_mesh"; "hb_material"; "hb_pbr";
     "hb_core_pipeline"; "hb_post_process"; "hb_scene"; "hb_gltf";
