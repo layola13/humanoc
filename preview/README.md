@@ -69,7 +69,9 @@ P1 近线例（SIMILARITY ≥70 十例）2026-12-30 逐例重做
 Extract 等价 ok；150 帧视频仍交 Action）：
 atmosphere 48 带平滑天空 + sun halo + bloom + 现校准
 重打光，SIMILARITY 87→90±5；blend_modes 真 alpha 0.9 +
-point 1002W 校准 + exposure 0.7，SIMILARITY 80→90±5。
+point 1002W 校准 + exposure 0.7，SIMILARITY 80→90±5；
+contact_shadows 真 FlightHelmet glTF 六节点 + point
+401W 校准，SIMILARITY 78→90±5。
 
 ## 启动预览
 
