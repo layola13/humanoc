@@ -11,6 +11,7 @@
    generated .glb parts are gitignored, regenerated
    every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
@@ -19,4 +20,9 @@ let () =
   Hb_geometry.box_scene "shot_counter_0.glb" (-1.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "shot_counter_1.glb" (0., 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "shot_counter_2.glb" (1.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
+  (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
+     stroke label naming the mechanism (no-label cap), white neon
+     on dark plate; each stroke segment is its own part. *)
+  Hb_geometry.box_scene "caption_plate.glb" (0.000, -1.900, 0.320) (7.900, 0.160, 0.560) 0.;
+  Stroke_scene.text "white" (-3.650, -2.020, 0.140) (0.3561, 0., 0.) (0., 0., 0.380) 0.035 "SPACE SCREENSHOT";
   print_endline "window_screenshot: 6 glb parts written"

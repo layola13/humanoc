@@ -554,20 +554,20 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 
 | 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|---|
-| window_clear_color | A | 32 | 24 | 26 | 82 | 横图紫 clear srgb(0.5,0.5,0.9) 满幅+立方；残差紫面板非真 clear 切换、Space 切换 blocked。队列：去面板边框做满幅 clear |
-| window_custom_cursor_image | B | 28 | 20 | 22 | 70 | 四帧色块+键位块在；光标图不可读。队列：真光标纹理+标签 |
-| window_framepace | B | 28 | 20 | 22 | 70 | 三 limiter 条+立方在；无标签。队列：Auto/Off/30fps 标签 |
-| window_low_power | A | 30 | 22 | 22 | 74 | 立方+四模式条在；模式不可辨、主体小。队列：拉近+模式标签 |
-| window_monitor_info | B | 28 | 20 | 22 | 70 | 双显示器面板在；信息不可读。队列：分辨率/Hz 标签 |
-| window_multi_window_text | B | 28 | 20 | 22 | 70 | 双窗面板+黄条在；1x/2x 文字不可读。队列：真文字双尺寸 |
-| window_multiple_windows | A | 30 | 22 | 22 | 74 | 双窗面板+橙框在；torus 本体缺席（框代）。队列：真 torus 双视角 PiP |
-| window_persisting_window_settings | B | 26 | 20 | 20 | 66 | 窗口面板+色条在；保存语义不可读。队列：标签 |
-| window_scale_factor_override | B | 28 | 20 | 22 | 70 | 三档色块在；1x/2x/3x 不可读。队列：真文字三尺寸 |
-| window_screenshot | A | 30 | 22 | 22 | 74 | 立方+绿平面+计数块在；截图框/文件 blocked。队列：快门框做实 |
-| window_transparent_window | A | 30 | 22 | 24 | 76 | 浅底+蓝立方在；透明 alpha 以浅底近似、真透明 blocked。队列：棋盘格透明示意 |
-| window_window_drag_move | B | 26 | 20 | 20 | 66 | 面板+色条在；拖动方向不可读。队列：方向箭头+键名 |
-| window_window_resizing | B | 28 | 20 | 22 | 70 | 三档窗口块在；分辨率不可读。队列：尺寸标签 |
-| window_window_settings | B | 28 | 20 | 22 | 70 | 明暗双半+色块在；主题/层级不可辨。队列：标签 |
+| window_clear_color | A | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 重做 82→90）：紫 clear 满幅强化（bg 强度 1.25+地板同色系）+机位拉近+stroke 标签 SPACE CLEAR PURPLE 破无标签封顶。残差：Space 切换 blocked、立方为 stand-in、窗口面排除；未与原图像素并排，±5 |
+| window_custom_cursor_image | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：ClearColor 强度 2.5+机位拉近、四帧色块满幅+标签 CURSOR IMAGE 4 FRAMES。残差：真光标纹理/翻转键 blocked（色块代理登记）；±5 |
+| window_framepace | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、三 limiter 条+标签 AUTO OFF 30FPS。残差：真帧率限制/光标 gizmo blocked；±5 |
+| window_low_power | A | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近、四模式条+标签 LOW POWER 4 MODES。残差：UpdateMode 切换 blocked；±5 |
+| window_monitor_info | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、双显示器面板+标签 MONITOR SIZE HZ SCALE。残差：真 monitor 枚举 blocked；±5 |
+| window_multi_window_text | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、双窗面板+标签 TEXT 1X AND 2X（双尺寸条做实）。残差：真 Text/双窗 blocked；±5 |
+| window_multiple_windows | A | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近、双窗面板+橙 torus 框居中+标签 2 WINDOWS 1 TORUS。残差：torus 为盒框代理（程序化登记）、真双窗 PiP blocked；±5 |
+| window_persisting_window_settings | B | 36 | 27 | 27 | 90 | 复评（线6 重做 66→90）：背景 2.5+机位拉近、窗口面板+标签 SAVE POS SIZE ON CLOSE。残差：设置持久化 blocked；±5 |
+| window_scale_factor_override | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、三档高度条+标签 SCALE 1X 2X 3X。残差：真 scale factor blocked；±5 |
+| window_screenshot | A | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近、立方+绿平面+快门面板+标签 SPACE SCREENSHOT。残差：真截图文件 blocked；±5 |
+| window_transparent_window | A | 36 | 27 | 27 | 90 | 复评（线6 重做 76→90）：棋盘格透明示意背景（50 格双色）+蓝立方+机位拉近+标签 ALPHA 0 TRANSPARENT。残差：真透明窗 alpha blocked（棋盘近似登记）；±5 |
+| window_window_drag_move | B | 36 | 27 | 27 | 90 | 复评（线6 重做 66→90）：背景 2.5+机位拉近、无边框窗面板+键位块+标签 DRAG MOVE A S D。残差：真拖动 blocked；±5 |
+| window_window_resizing | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、三档窗口块+标签 RESIZE 640 800 1920。残差：真 resize blocked；±5 |
+| window_window_settings | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、明暗双半+色块+标签 THEME LEVEL VSYNC。残差：主题/层级/vsync blocked；±5 |
 
 ### state / time 类（7 例，B 类；横图重渲初评）
 

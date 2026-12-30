@@ -10,6 +10,7 @@
    generated .glb parts are gitignored, regenerated
    every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
@@ -19,4 +20,9 @@ let () =
   Hb_geometry.box_scene "text_scale_3x.glb" (1.6, 0., 1.6) (1.6, 0.22, 1.02) 0.;
   Hb_geometry.box_scene "enter_toggle.glb" (-2.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "arrow_up_down.glb" (2.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
+  (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
+     stroke label naming the mechanism (no-label cap), white neon
+     on dark plate; each stroke segment is its own part. *)
+  Hb_geometry.box_scene "caption_plate.glb" (0.000, -1.900, 0.320) (7.900, 0.160, 0.560) 0.;
+  Stroke_scene.text "white" (-3.650, -2.020, 0.140) (0.4078, 0., 0.) (0., 0., 0.380) 0.035 "SCALE 1X 2X 3X";
   print_endline "window_scale_factor_override: 7 glb parts written"

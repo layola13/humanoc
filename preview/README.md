@@ -144,6 +144,15 @@ ecs_error_handling 78→90、ecs_generic_system
 ecs_removal_detection 78→90，拉近机位+地板收缩+
 app 背景强度 2.8），其余 45 例队列登记台账。
 
+window 类重做（2026-12-30 线6，854×480 横图，
+本地 bob 单帧 verify ok ×14、Extract 等价 ok ×14；
+150 帧视频交 Action）：window 14 例 66–82→90
+（ClearColor 强度 2.5+机位拉近+stroke 标签条
+命名机制破无标签封顶；transparent 棋盘格
+透明示意、clear_color 紫 clear 满幅强化；
+窗口面/UI 排除与 blocked 逐例登记
+docs/SIMILARITY.md）。
+
 ## 启动预览
 
 在仓库根目录执行：
