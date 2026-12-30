@@ -6,8 +6,10 @@
 `png/<example>.png` 画廊图 288 张，有 `main.rt` 的例已全覆盖
 （`human_full` 以 `MPFB_DATA` 指向 mpfb2 CC0 数据跑 gen.ml +
 Extract 等价校验后本地 bob 1.4 真渲染单帧补齐，见下表）；
-平铺 `preview/<example>.png` 图 9 张
-（均为 png/ 已有例的重复）。预览图由 bob 真渲染生成，
+平铺 `preview/<example>.png` 图 12 张
+（10 张为 png/ 已有例的重复，另 `human_full_a.png` /
+`human_full_b.png` 为线7 morph-fit 的 human_full A/B 对照图，
+非画廊例图、不计入 288）。预览图由 bob 真渲染生成，
 不是截图拼贴，也不是外部模型渲染。
 本轮补图来源：Action render-examples run 1–10 均被新 push
 取消、无 artifact 可下载回仓，故 67 张缺图为本地 bob 1.4
@@ -17,7 +19,12 @@ Extract 等价校验后本地 bob 1.4 真渲染单帧补齐，见下表）；
 verify ok 后入 `png/`）；本地单帧不冒充 Action 150 帧
 视频 verify，视频验收仍交 Action。画廊数据由
 `ocaml tools/preview/gen_gallery.ml` 从 examples 目录与
-png/ 实际文件重建（examples_list/gallery/index 同步）。
+png/ 实际文件重建（examples_list/gallery/index 同步）；
+重建幂等（树未变不写文件、无时间戳 churn），并校验
+孤儿 png 与 traced 注册表/头注漂移，异常大声失败。
+2026-12-30 线8 重建校验：288 png / 1 missing
+（`gltf_gltf_extension_mesh_2d`，EXCLUDED 登记）/ 289 例，
+5 traced 注册，缺口清零口径为「有 main.rt 的 288 例全有图」。
 
 校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
 参数已改（docs/LIGHT_CALIBRATION.md 除数 276→998 更正、
@@ -166,15 +173,20 @@ ocaml tools/humanoc.ml example volumetric_fog --no-fast --size 854x480 --frames 
 #   （volumetric_fog 去掉 --spp 2）
 ```
 
-Action 口径残余（本节只登记、不改 workflow）：render-examples
-workflow 是否已逐例读本注册表以 `docs/RENDER_CI.md` 已知口径
-登记为准（登记时为统一 `--fast`、未读注册表）。未落地前后果
-分两类：depth_of_field/motion_blur 在 Action
-verify fail-close 如实变红；ssao/ssr/volumetric_fog 的 `--fast`
-不 fail-close，Action 图/视频会过 verify 但无主体（无遮蔽/
-反射/光束），回仓时不得冒充 traced 图。workflow 逐例口径表
-落地前，这 5 例的预览图与视频以本地 traced 重渲为准并在本表
-注明来源。
+Action 口径（2026-12-30 线8 核对）：render-examples workflow
+循环内 `case` 已落地本注册表 5 例 traced 口径（f287d9a，
+视频 `--no-fast --spp 2`、预览 `--spp 2`，表见
+`docs/RENDER_CI.md` 逐例渲染口径注册表），与
+`tools/preview/traced_examples.txt` 及各 `.humanoc` 头注三方
+一致（`gen_gallery.ml` 重建时校验注册表与头注集合相等，
+漂移大声失败；孤儿 png 同样大声失败）。按 AGENTS.md
+「效果渲染走 GitHub Action」，上表 4 例 drawn 旧帧待 Action
+run verify ok 后从 artifact 下载 854×480 spp2 traced 静帧回仓
+替换并注 run 来源，volumetric_fog 待同口径回仓替换 spp16
+旧图（校准改动一并）；本地 traced 重渲命令只作冒烟、不算
+验收证据，不得冒充 Action verify 已过。新例注册 traced
+口径须同节同步四处：`.humanoc` 头注、本注册表、本表、
+workflow `case`（+ `docs/RENDER_CI.md` 表），缺一即漂移。
 
 ## 本地登记（main.rt 完成例）
 
