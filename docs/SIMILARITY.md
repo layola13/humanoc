@@ -21,7 +21,7 @@
   灯光相关重点例以 ★ 标记（均在 3d 类内）。
   其余类（animation/camera/ecs/app/asset 等）未评，
   后续轮次补，不在本轮计数内冒充。
-- **结果：79 例中 0 例 ≥90 达标。** 最高 atmosphere 87。
+- **结果：79 例中 1 例 ≥90 达标**（visibility_range 92，2026-12-30 GLB 审计重做，见 docs/GLTF_AUDIT.md）。其余最高 atmosphere 87。
   （初评时点；2026-12-30 lighting 重做复评 90±5，见逐例行。）
   这不否定既有 verify 打通登记，只说明画面相似度
   这条新线尚未过线。
@@ -125,7 +125,7 @@
 | transparency_3d | 24 | 16 | 18 | 58 | 透明立方意象在；竖图+底色 |
 | two_passes | 14 | 14 | 14 | 42 | 双 pass 双视角未呈现（单画面） |
 | vertex_colors | 20 | 16 | 20 | 56 | 顶点色网格在但小；拉近+深底 |
-| visibility_range | 20 | 16 | 16 | 52 | 距离淡出对照弱 |
+| visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
 | volumetric_fog ★ | 26 | 22 | 22 | 70 | 专线复评 2026-12-30：暗厅 + 5 条分离平行光柱（4 横肋切缝，登记偏离，见 FOG_CALIBRATION 多柱节）+ 红晕 + spot 光点，traced spp16 重渲；残余竖图 640×800（原版横图）、spot 锥弱、TonyMcMapface/skybox 缺席；未与原图像素并排，±5 |
 | wireframe | 20 | 16 | 16 | 52 | 线框主体小竖图；拉近+深底 |
 
@@ -181,7 +181,7 @@ mesh_ray_cast 54、mixed_lighting 54、occlusion_culling 54、
 pccm 54、reflection_probes 54、render_to_texture 54、
 shadow_biases 54、sheen_subsurface 54、solari_reflections 54、
 ssao 54、wireframe 52、billboard 52、decal 52、
-depth_of_field 52、rect_light 52、visibility_range 52、
+depth_of_field 52、rect_light 52、
 showcase_desk_toy 52、deferred_rendering 50、
 showcase_breakout 50、transmission 50。
 
@@ -223,6 +223,26 @@ spotlight 74 ★（2026-12-30 专线降亮复评，40→74，
 修复顺序：真资产逐节点加载（docs/GLTF_ASSETS.md 保真
 路径）→ 横图 854×480 重渲 → 逐例复评；程序化形态下
 微调机位/颜色不预支分数。
+
+
+### gltf 类（9 例，2026-12-30 GLB 审计补评；全为程序化代理，<90 未完成）
+
+审计结论见 docs/GLTF_AUDIT.md：原资产从未真加载，
+代理冒充完成面；新 preset=gltf 通道已通
+（visibility_range 真重做 92 分为证），逐例待真重做
+或登记 blocked。竖图 640×800 + 黑底为系统性扣分。
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| gltf_load_gltf | 18 | 10 | 12 | 40 | 代理椭球头盔 vs 真 FlightHelmet 纹理模型；用新通道真重做 |
+| gltf_edit_material_on_gltf | 18 | 10 | 10 | 38 | 代理头盔×3、左右裁切；真资产×3 + LeatherParts 改色语义待探 |
+| gltf_gltf_extension_blend_graph | 20 | 10 | 12 | 42 | 代理狐狸特写裁切 vs Fox.glb 全身；资产可抓，clip/蒙皮 blocked |
+| gltf_gltf_skinned_mesh | 22 | 11 | 12 | 45 | 代理彩条 vs SimpleSkin 蒙皮条；资产可抓，权重 blocked |
+| gltf_load_gltf_extras | 20 | 10 | 10 | 40 | 代理彩色载体 vs extras 场景+UI 文字（UI 排除）；资产可抓 |
+| gltf_query_gltf_primitives | 20 | 10 | 12 | 42 | 代理 3×3 发光体 vs 原 primitive 网格；资产可抓，查询 blocked |
+| gltf_update_gltf_scene | 26 | 14 | 15 | 55 | 代理红蓝绿立方意象近；Cubes.glb 真资产可抓 |
+| gltf_custom_gltf_vertex_attribute | 28 | 14 | 16 | 58 | 代理彩扇白边意象近（2D 面排除口径）；自定义属性/shader blocked |
+| gltf_gltf_extension_mesh_2d | - | - | - | 排除 | 2D 排除登记，不抄不渲染（EXCLUDED.md） |
 
 ## 后续轮次
 

@@ -428,7 +428,12 @@ let () =
   let staged_assets = ref 0 in
   Array.iter
     (fun f ->
-      if Filename.check_suffix f ".glb" then begin
+      if
+        Filename.check_suffix f ".glb" || Filename.check_suffix f ".gltf"
+        || Filename.check_suffix f ".bin"
+      then begin
+        (* Loose glTF parts (preset=gltf) stage with their .bin
+           buffer; texture pictures stage below as assets. *)
         copy_file (Filename.concat example_dir f) (Filename.concat out_dir f);
         incr staged
       end

@@ -307,7 +307,12 @@ let parse_manifest pipe_text =
            let rest = String.sub line 9 (String.length line - 9) in
            match String.split_on_char ' ' rest with
            | [ name; file ] when name <> "" && file <> "" ->
-               (name, file) :: acc
+               (name, file, false) :: acc
+           | [ name; file; "gltf" ] when name <> "" && file <> "" ->
+               (* Declared glTF-node part: verify-check relaxes
+                  watertight/pieces for it (real upstream nodes
+                  are multi-piece); token passes through below. *)
+               (name, file, true) :: acc
            | _ -> fail 1 "bad manifest line from hb_cli build-pipe: %s" line
          end else if starts_with line "#hb-asset " then begin
            let file = String.sub line 10 (String.length line - 10) in
@@ -340,8 +345,8 @@ let parse_manifest pipe_text =
   in
   let rec dup = function
     | [] -> ()
-    | (name, _) :: rest ->
-        if List.exists (fun (n, _) -> n = name) rest then
+    | (name, _, _) :: rest ->
+        if List.exists (fun (n, _, _) -> n = name) rest then
           fail 1 "duplicate part in manifest: %s" name;
         dup rest
   in
@@ -393,7 +398,7 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   mkdir_p staging;
   write_file (Filename.concat staging "mount.pipe") pipe_text;
   List.iter
-    (fun (name, file) ->
+    (fun (name, file, _gltf) ->
        let src = Filename.concat project_dir file in
        if not (file_exists src) then
          fail 1 "part %s: source file not found: %s" name src;
@@ -430,7 +435,10 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   if code <> 0 then die_child "bob eval" code bob_json err;
   let manifest =
     String.concat ""
-      (List.map (fun (name, file) -> "#hb-part " ^ name ^ " " ^ file ^ "\n")
+      (List.map
+         (fun (name, file, gltf) ->
+            "#hb-part " ^ name ^ " " ^ file
+            ^ (if gltf then " gltf" else "") ^ "\n")
          parts)
     ^ Printf.sprintf "#hb-lights %d\n#hb-written %s\n" lights final_name
   in
