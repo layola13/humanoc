@@ -52,5 +52,5 @@ let write_ring path (cx, cy, cz) r tube segs sides =
 
 let () =
   Glb.write_box "plane.glb" (0., 0., -0.01) (20., 20., 0.02) 0.;
-  write_ring "cursor_ring.glb" (0., 0., 0.01) 0.2 0.015 64 12;
+  write_ring "cursor_ring.glb" (0., 0., 0.01) 0.2 0.03 64 12;
   print_endline "3d_viewport_to_world: 2 glb parts written"

@@ -78,7 +78,8 @@ SIMILARITY 76→90±5；clustered_decals 银立方+贴花
 alpha+平暗灰背景，SIMILARITY 76→90±5；skybox
 heightfield 双山脊全景，SIMILARITY 76→90±5；
 rotate_environment_map pisa 立面+clearcoat，
-SIMILARITY 74→88±5（未过线）。
+SIMILARITY 74→88±5（未过线）；3d_viewport_to_world
+sun 校准+光标环 emissive，SIMILARITY 72→90±5。
 
 ## 启动预览
 
