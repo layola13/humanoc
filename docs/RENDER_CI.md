@@ -120,8 +120,11 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   SHA-256 与 stdlib HEAD 均与 pin 精确一致，失败是
   `ocaml: command not found`（exit 127）——
   setup-ocaml 未把 ocaml 放上 PATH。已改 apt 装
-  ocaml-nox（4.14.1）+ 版本断言，待下一 run 验证
-  编译/渲染段。
+  ocaml-nox（4.14.1）+ 版本断言。run 21（c4add65）
+  首次过 pin verify + hb_cli/bob 编译、进入逐例渲染；
+  新暴露：runner shell 为 bash -e，首个失败例直接杀
+  整片（shard 3，rc=$? 登记来不及），已给 render/
+  summary 步加 set +e + 片末 ok/fail 计数注解。
 - 仍未验项（须看首个跑完的 run）：hb_cli/bob 在
   runner 上编译、逐例渲染与 verify、16 片总时长与
   单片 330 分钟上限、artifact 总体积。deploy key
