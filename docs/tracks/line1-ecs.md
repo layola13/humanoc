@@ -595,3 +595,52 @@ required components #11、泛型 relationship #51 等后置不变；
   冒充）；同时多 &mut / &mut+& 混合 fetch 未做（同上节）；
   for_each 仍 fn 指针无捕获；hb_app Query4+ param 未接
   （归 app 线）。
+
+## 2026-12-30 续节：observer propagation（父链冒泡 + stop + 载荷评估）
+
+- **传播语义**（observer.rt 头部定版，派发拆 observer_dispatch.rt
+  297 行，observer.rt 775 行）：Custom 实体事件沿 Parent 链冒泡，
+  origin（global+实体定向，注册序）→ 最近祖先 → …；opt-in 按
+  observer（`ObserverDescriptor::propagating()` /
+  `add_observer_fn_for_entity_propagating` /
+  `add_observer_for_entity_propagating` 反应型），因 Custom id 无
+  事件类型注册表可挂 Bevy per-type `auto_propagate`。global 只在
+  origin 触发一次、不逐跳重复；lifecycle/Message 永不冒泡。
+  整份派发计划（祖先链+observer 表）触发时快照：handler 内
+  reparent/注册只影响下次触发；中途被 despawn 的祖先跳过、链
+  其余继续；deferred Commands 全程传播完才 flush、不在跳间落。
+  跳数上限 `MAX_OBSERVER_PROPAGATION_HOPS=64`，超限在任何
+  observer 触发前大声失败（无 propagating observer 时不走链、
+  深层级普通触发不受影响）。
+- **stop 语义**：`ObserverFn` 改收 `&mut ObserverTrigger`
+  （全树 handler 仅 hb_ecs 自测，已同步）；handler 调
+  `trigger.stop_propagation()` 后同节点其余 observer 照常跑、
+  祖先不再收（Bevy `propagate(false)`/DOM stopPropagation，
+  非 immediate）；origin 处 stop 则全不冒泡；嵌套触发 stop
+  与外层互不干扰（stop 状态在 trigger 值内）。trigger 新增
+  `original_entity`/`hops`，`entity` 为当前交付节点；log
+  record 同步带 original/hops/payload。
+- **类型化载荷评估**（结论登记 observer.rt 头部）：泛型
+  `ObserverFn<T>` 需每载荷类型一份清单生成注册表+派发（fn
+  指针、禁反射、无 trait object），可行但当前不成比例；采用
+  `ObserverPayload{a,b,c: u32}` 三槽（id/标量/打包值，与
+  message payload_slot、MarkDirty reason 同词汇），
+  `trigger_custom_with_payload` 携带、handler 可读可改、修改
+  对后续跳可见（同 Bevy `&mut` 事件）；富类型值仍由 handler
+  按 `original_entity` 从类型列/resource 读。真类型化事件的
+  扩展点是旁置 per-type 清单注册表，不做 type-erased 载荷。
+- **负向探针**（selftest_observer.rt 902 行，本节 +22）：
+  冒泡序/hops/original/载荷变异、global 不冒泡、lifecycle
+  不冒泡、parent/origin stop、反应型冒泡标祖先 Dirty、
+  reparent 快照链、祖先中途 despawn 跳过、deferred 跳间不落
+  +传播后落、嵌套 stop 隔离；拒：无实体 propagating、lifecycle
+  propagating（回调+反应型）、重复/孪生注册、死实体注册、
+  70 深链超跳限全不触发 + 无 propagating 时深链正常。
+- **测试证据**：/tmp 隔离入口同 build.ml rattle `--unproved`
+  参数只编 hb_ecs 真跑：基线 315 → 337（+22），exit 0。
+  共享树有他线在途文件（typed_query/macros 等），全量 hb_cli
+  待协调者合并后复跑。
+- **残余（明示不假装）**：#46 残余中 propagation/bubbling 已
+  关闭；类型化载荷为三槽评估结论、非泛型 typed event（见上）；
+  handler 仍可经 `&mut World` 直接结构写（深度上限兜底）；
+  hb_app 未接 propagating 注册面（归 app 线按需接）。

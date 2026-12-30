@@ -27,6 +27,50 @@
 // trigger start: registering/unregistering inside a handler takes
 // effect from the next trigger, never mid-dispatch. Reaction chains
 // are depth-limited and fail loudly past the limit.
+//
+// Propagation (Bevy `EntityEvent` + `auto_propagate`, reduced to
+// this kernel's id vocabulary): a Custom event triggered on an
+// entity bubbles up the Parent chain, nearest ancestor first.
+// Opt-in is per observer (`ObserverDescriptor::propagating` /
+// `add_observer_fn_for_entity_propagating`), because Custom ids
+// have no event-type registry to hang Bevy's per-type
+// `auto_propagate` on: a propagating entity observer receives
+// Custom triggers from its entity and every descendant; a
+// non-propagating one only from its entity itself. Global
+// observers fire exactly once, at the origin, never per hop
+// (registering `propagate` without an entity target is refused).
+// Lifecycle and Message events never propagate (Bevy lifecycle
+// observers do not bubble; Message is already broadcast), and
+// registering `propagate` for them is refused loudly.
+// Stop semantics: a handler calls `trigger.stop_propagation()`;
+// the remaining observers on the same node still run (Bevy
+// `propagate(false)` / DOM stopPropagation, not
+// stopImmediatePropagation), ancestors above that node do not.
+// The whole dispatch plan (ancestor chain + observer list) is
+// snapshotted at trigger start: reparenting or registering inside
+// a handler affects the next trigger, not this one. An ancestor
+// despawned mid-dispatch is skipped when its turn comes; the rest
+// of the snapshot chain still runs. Deferred Commands flush only
+// after the outermost propagation finishes, never between hops.
+// A chain longer than MAX_OBSERVER_PROPAGATION_HOPS fails loudly
+// before anything fires (only when a propagating observer for the
+// event exists; otherwise no walk happens at all).
+//
+// Typed payload evaluation: Bevy `On<E>` carries a typed event
+// value. A generic `ObserverFn<T>` here would need one descriptor
+// table + dispatch per payload type (fn pointers, no reflection,
+// no trait objects), i.e. a清单 macro generating a typed registry
+// per event type — feasible later, disproportionate now. The
+// adopted middle ground is `ObserverPayload`: three u32 slots
+// (ids / scalars / packed small values, same vocabulary as
+// message payload_slot and MarkDirty reasons) carried by the
+// trigger, readable and mutable by each handler, mutations
+// visible to later hops exactly like Bevy's `&mut` event. Rich
+// typed values stay where they already live: the handler reads
+// them from typed columns / resources keyed by
+// `trigger.original_entity`. If a domain needs a real typed
+// event, the extension point is a per-type清单-generated
+// registry beside this one, not a type-erased payload here.
 
 use crate::commands::Commands;
 use crate::component::Registry;
@@ -71,17 +115,63 @@ pub enum ObserverReaction {
     SendMessage(u32),
 }
 
+/// Custom-event payload: three u32 slots (see the typed-payload
+/// evaluation in the module header). Slots are domain vocabulary —
+/// an entity index+generation, a reason code, a packed scalar —
+/// documented by whoever owns the Custom id. Lifecycle/Message
+/// triggers carry `ObserverPayload::ZERO`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ObserverPayload {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+impl ObserverPayload {
+    pub const ZERO: ObserverPayload = ObserverPayload { a: 0, b: 0, c: 0 };
+
+    pub fn new(a: u32, b: u32, c: u32) -> ObserverPayload {
+        ObserverPayload { a, b, c }
+    }
+}
+
 /// What a callback observer is told about one trigger (Bevy
-/// `On<Add, T>` trigger payload, reduced to ids: no reflection, the
+/// `On<Add, T>` / `On<E>`, reduced to ids: no reflection, the
 /// handler reads typed values from the World/columns itself).
+/// Passed by `&mut` so a handler can `stop_propagation()` and
+/// mutate `payload` for later hops, like Bevy's mutable event.
+/// `entity` is the node currently being delivered to (the origin
+/// at hops 0, then each ancestor); `original_entity` never changes
+/// during one trigger. One trigger value is shared across the
+/// whole propagation, updated per observer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ObserverTrigger {
     pub observer_id: u32,
     pub name: &'static str,
     pub event: ObserverEvent,
     pub entity: Option<Entity>,
+    pub original_entity: Option<Entity>,
+    /// Ancestor hops from the origin (0 at the origin itself).
+    pub hops: u32,
     pub component: Option<u32>,
+    pub payload: ObserverPayload,
     pub tick: u32,
+    pub(crate) stopped_at_hops: Option<u32>,
+}
+
+impl ObserverTrigger {
+    /// Stop this trigger bubbling past the current node. Remaining
+    /// observers on the same node still run; ancestors do not.
+    /// No-op for non-propagating triggers beyond recording intent.
+    pub fn stop_propagation(&mut self) {
+        if self.stopped_at_hops.is_none() {
+            self.stopped_at_hops = Some(self.hops);
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped_at_hops.is_some()
+    }
 }
 
 /// A callback observer body. Plain fn pointer: no closures/captures
@@ -90,7 +180,7 @@ pub struct ObserverTrigger {
 /// reads and immediate marks, and re-entrant triggers they cause are
 /// depth-limited like reactions.
 pub type ObserverFn =
-    fn(&mut World, ObserverTrigger, &mut Commands) -> EcsResult<()>;
+    fn(&mut World, &mut ObserverTrigger, &mut Commands) -> EcsResult<()>;
 
 /// One callback observer as declared in an `observers!`清单 row.
 #[derive(Clone, Copy)]
@@ -99,6 +189,11 @@ pub struct ObserverDescriptor {
     pub event: ObserverEvent,
     pub component: Option<u32>,
     pub entity: Option<Entity>,
+    /// Receive Custom triggers bubbling up from descendants of
+    /// `entity`, not only from `entity` itself. Requires an entity
+    /// target and a Custom event; anything else is refused at
+    /// registration (see `validate_observer`).
+    pub propagate: bool,
     pub handler: ObserverFn,
 }
 
@@ -114,12 +209,20 @@ impl ObserverDescriptor {
             event,
             component,
             entity: None,
+            propagate: false,
             handler,
         }
     }
 
     pub fn for_entity(mut self, entity: Entity) -> ObserverDescriptor {
         self.entity = Some(entity);
+        self
+    }
+
+    /// Opt into descendant bubbling (Custom events only, entity
+    /// target required — combine with `for_entity`).
+    pub fn propagating(mut self) -> ObserverDescriptor {
+        self.propagate = true;
         self
     }
 }
@@ -137,6 +240,8 @@ pub struct Observer {
     /// entity, Some(e) fires only for triggers on e (generation
     /// included, so a reused slot never inherits observers).
     pub entity: Option<Entity>,
+    /// Descendant bubbling opt-in (see ObserverDescriptor).
+    pub propagate: bool,
     pub reaction: ObserverReaction,
     /// Callback body; None for reaction-only observers. When Some,
     /// it runs after the built-in reaction, same dispatch slot.
@@ -148,8 +253,14 @@ pub struct ObserverRecord {
     pub observer_id: u32,
     pub name: &'static str,
     pub event: ObserverEvent,
+    /// Node delivered to (ancestor when hops > 0).
     pub entity: Option<Entity>,
+    /// Entity the trigger originated on.
+    pub original_entity: Option<Entity>,
+    pub hops: u32,
     pub component: Option<u32>,
+    /// Payload as this observer saw it (before its own mutation).
+    pub payload: ObserverPayload,
     pub tick: u32,
 }
 
@@ -159,6 +270,12 @@ pub const MAX_OBSERVER_DEPTH: u32 = 8;
 /// Maximum deferred-command flush rounds (apply -> observers enqueue
 /// more -> apply ...) before failing loudly.
 pub const MAX_OBSERVER_DEFERRED_ROUNDS: u32 = 8;
+
+/// Maximum ancestor hops one propagating Custom trigger walks.
+/// Hierarchies deeper than this still work for every other
+/// observer kind; only a trigger that would bubble past the cap
+/// fails, loudly and before firing anything.
+pub const MAX_OBSERVER_PROPAGATION_HOPS: u32 = 64;
 
 #[derive(Drop)]
 pub struct ObserverRegistry {
@@ -192,15 +309,17 @@ impl ObserverRegistry {
         component: Option<u32>,
         reaction: ObserverReaction,
     ) -> u32 {
-        self.add_for_entity(event, component, None, reaction)
+        self.add_for_entity(event, component, None, false, reaction)
     }
 
-    /// As `add`, with an entity filter (Bevy entity observer).
+    /// As `add`, with an entity filter (Bevy entity observer) and
+    /// the descendant-bubbling opt-in.
     pub fn add_for_entity(
         &mut self,
         event: ObserverEvent,
         component: Option<u32>,
         entity: Option<Entity>,
+        propagate: bool,
         reaction: ObserverReaction,
     ) -> u32 {
         let id = self.next_id;
@@ -211,6 +330,7 @@ impl ObserverRegistry {
             event,
             component,
             entity,
+            propagate,
             reaction,
             handler: None,
         });
@@ -219,7 +339,9 @@ impl ObserverRegistry {
 
     /// Register a callback observer from its清单 descriptor.
     /// Duplicate name+event+component+entity is refused loudly
-    /// (double registration would double-fire); the same name on a
+    /// (double registration would double-fire; `propagate` is not
+    /// part of the key, so a propagating twin of an existing
+    /// observer is still a duplicate); the same name on a
     /// different event/filter/target is a different observer.
     /// Low-level like `add`: caller validates ids first
     /// (`World::register_observer` does).
@@ -248,6 +370,7 @@ impl ObserverRegistry {
             event: descriptor.event,
             component: descriptor.component,
             entity: descriptor.entity,
+            propagate: descriptor.propagate,
             reaction: ObserverReaction::None,
             handler: Some(descriptor.handler),
         });
@@ -305,6 +428,46 @@ impl ObserverRegistry {
         }
         out
     }
+
+    /// Propagating observers targeted at one ancestor node, in
+    /// registration order. Component filters cannot occur here
+    /// (Custom-only, enforced at registration).
+    pub fn matching_propagating(
+        &self,
+        event: ObserverEvent,
+        ancestor: Entity,
+    ) -> Vec<Observer> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < self.observers.len() {
+            if let Some(observer) = self.observers.get(i) {
+                if observer.event == event
+                    && observer.propagate
+                    && observer.entity == Some(ancestor)
+                {
+                    out.push(*observer);
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        out
+    }
+
+    /// Whether any propagating observer exists for `event`; when
+    /// none does, a Custom trigger skips the ancestor walk (and
+    /// its hop cap) entirely.
+    pub fn has_propagating(&self, event: ObserverEvent) -> bool {
+        let mut i = 0usize;
+        while i < self.observers.len() {
+            if let Some(observer) = self.observers.get(i) {
+                if observer.event == event && observer.propagate {
+                    return true;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        false
+    }
 }
 
 /// Check every id an observer mentions against the registry, so a
@@ -322,12 +485,27 @@ impl ObserverRegistry {
 /// `MarkDirty(reason)` is not checked: reason codes are domain
 /// vocabulary with no registry. `None` component filter (any
 /// component) is always valid for the lifecycle events.
+/// Propagation is checked too: `propagate` needs an entity target
+/// and a Custom event, else the observer could never bubble (or
+/// would double-fire per hop) — refused here, not silently dead.
 pub fn validate_observer(
     registry: &Registry,
+    name: &'static str,
     event: ObserverEvent,
     component: Option<u32>,
+    entity: Option<Entity>,
+    propagate: bool,
     reaction: ObserverReaction,
 ) -> EcsResult<()> {
+    if propagate {
+        if entity.is_none() {
+            return Err(EcsError::ObserverPropagateWithoutEntity(name));
+        }
+        match event {
+            ObserverEvent::Custom(_) => {}
+            _ => return Err(EcsError::ObserverPropagateOnNonCustom),
+        }
+    }
     if let ObserverEvent::Message(message) = event {
         if !registry.has_message(message) {
             return Err(EcsError::UnknownMessageId(message));
@@ -383,7 +561,9 @@ impl World {
         component: Option<u32>,
         reaction: ObserverReaction,
     ) -> EcsResult<u32> {
-        validate_observer(&self.registry, event, component, reaction)?;
+        validate_observer(
+            &self.registry, "", event, component, None, false, reaction,
+        )?;
         Ok(self.observers.add(event, component, reaction))
     }
 
@@ -398,16 +578,52 @@ impl World {
         component: Option<u32>,
         reaction: ObserverReaction,
     ) -> EcsResult<u32> {
+        self.add_observer_for_entity_inner(entity, event, component, false, reaction)
+    }
+
+    /// As `add_observer_for_entity`, but the observer also receives
+    /// Custom triggers bubbling up from descendants of `entity`.
+    /// Non-Custom events are refused (lifecycle never bubbles).
+    pub fn add_observer_for_entity_propagating(
+        &mut self,
+        entity: Entity,
+        event: ObserverEvent,
+        component: Option<u32>,
+        reaction: ObserverReaction,
+    ) -> EcsResult<u32> {
+        self.add_observer_for_entity_inner(entity, event, component, true, reaction)
+    }
+
+    fn add_observer_for_entity_inner(
+        &mut self,
+        entity: Entity,
+        event: ObserverEvent,
+        component: Option<u32>,
+        propagate: bool,
+        reaction: ObserverReaction,
+    ) -> EcsResult<u32> {
         if !self.is_alive(entity) {
             return Err(EcsError::EntityNotAlive {
                 index: entity.index(),
                 generation: entity.generation(),
             });
         }
-        validate_observer(&self.registry, event, component, reaction)?;
-        Ok(self
-            .observers
-            .add_for_entity(event, component, Some(entity), reaction))
+        validate_observer(
+            &self.registry,
+            "",
+            event,
+            component,
+            Some(entity),
+            propagate,
+            reaction,
+        )?;
+        Ok(self.observers.add_for_entity(
+            event,
+            component,
+            Some(entity),
+            propagate,
+            reaction,
+        ))
     }
 
     /// Register a callback observer from its清单 descriptor
@@ -428,8 +644,11 @@ impl World {
         }
         validate_observer(
             &self.registry,
+            descriptor.name,
             descriptor.event,
             descriptor.component,
+            descriptor.entity,
+            descriptor.propagate,
             ObserverReaction::None,
         )?;
         self.observers.add_descriptor(descriptor)
@@ -463,6 +682,24 @@ impl World {
         )
     }
 
+    /// Entity-targeted callback observer that also receives Custom
+    /// triggers bubbling up from descendants of `entity`; the
+    /// handler may `stop_propagation()` for ancestors above it.
+    pub fn add_observer_fn_for_entity_propagating(
+        &mut self,
+        entity: Entity,
+        name: &'static str,
+        event: ObserverEvent,
+        component: Option<u32>,
+        handler: ObserverFn,
+    ) -> EcsResult<u32> {
+        self.register_observer(
+            ObserverDescriptor::new(name, event, component, handler)
+                .for_entity(entity)
+                .propagating(),
+        )
+    }
+
     /// Unregister by id, loudly: an unknown/already-removed id is
     /// an error, not a silent no-op. Takes effect from the next
     /// trigger (dispatch runs over a snapshot).
@@ -493,184 +730,6 @@ impl World {
         queue.clear(self)
     }
 
-    /// Fire a custom event (Bevy `world.trigger` / `On<E>`):
-    /// matching Custom observers run immediately in registration
-    /// order and land in the dispatch log. `entity` None is a
-    /// global trigger (entity-targeted observers do not match);
-    /// a dead target fails loudly.
-    pub fn trigger_custom(
-        &mut self,
-        custom: u32,
-        entity: Option<Entity>,
-    ) -> EcsResult<()> {
-        if let Some(target) = entity {
-            if !self.is_alive(target) {
-                return Err(EcsError::EntityNotAlive {
-                    index: target.index(),
-                    generation: target.generation(),
-                });
-            }
-        }
-        self.fire_observers(ObserverEvent::Custom(custom), entity, None)
-    }
-
-    pub fn remove_observer(&mut self, id: u32) -> bool {
-        self.observers.remove(id)
-    }
-
-    /// Drain the observer trigger log for host-side dispatch.
-    pub fn drain_observer_log(&mut self) -> Vec<ObserverRecord> {
-        let mut out = Vec::new();
-        let mut i = 0usize;
-        while i < self.observer_log.len() {
-            if let Some(record) = self.observer_log.get(i) {
-                out.push(*record);
-            }
-            i = i.saturating_add(1);
-        }
-        self.observer_log.clear();
-        out
-    }
-
-    pub(crate) fn fire_observers(
-        &mut self,
-        event: ObserverEvent,
-        entity: Option<Entity>,
-        component: Option<u32>,
-    ) -> EcsResult<()> {
-        let matching = self.observers.matching(event, component, entity);
-        if matching.is_empty() {
-            return Ok(());
-        }
-        if self.observer_depth >= MAX_OBSERVER_DEPTH {
-            return Err(EcsError::ObserverRecursionLimit);
-        }
-        self.observer_depth = self.observer_depth.saturating_add(1);
-        let mut result = Ok(());
-        let mut i = 0usize;
-        while i < matching.len() {
-            if let Some(observer) = matching.get(i) {
-                let observer = *observer;
-                self.observer_log.push(ObserverRecord {
-                    observer_id: observer.id,
-                    name: observer.name,
-                    event,
-                    entity,
-                    component,
-                    tick: self.tick.get(),
-                });
-                let mut step = match observer.reaction {
-                    ObserverReaction::None => Ok(()),
-                    ObserverReaction::MarkDirty(reason) => match entity {
-                        Some(target) => {
-                            if self.is_alive(target) {
-                                match self.mark_dirty(target, reason, false) {
-                                    Ok(_) => Ok(()),
-                                    Err(e) => Err(e),
-                                }
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        None => Ok(()),
-                    },
-                    ObserverReaction::SendMessage(message) => {
-                        match self.send_message(message, entity, 0) {
-                            Ok(_) => Ok(()),
-                            Err(e) => Err(e),
-                        }
-                    }
-                };
-                if step.is_ok() {
-                    if let Some(handler) = observer.handler {
-                        // The deferred queue is taken out of the World
-                        // so the handler can hold &mut World and
-                        // &mut Commands at once. Commands enqueued by
-                        // nested triggers during the handler land in
-                        // the fresh field queue and are merged after
-                        // this handler's queue, preserving order.
-                        let mut queue = std::mem::replace(
-                            &mut self.observer_commands,
-                            Commands::new(),
-                        );
-                        let trigger = ObserverTrigger {
-                            observer_id: observer.id,
-                            name: observer.name,
-                            event,
-                            entity,
-                            component,
-                            tick: self.tick.get(),
-                        };
-                        step = handler(self, trigger, &mut queue);
-                        let nested = std::mem::replace(
-                            &mut self.observer_commands,
-                            Commands::new(),
-                        );
-                        queue.absorb(nested);
-                        self.observer_commands = queue;
-                    }
-                }
-                if step.is_err() {
-                    result = step;
-                    break;
-                }
-            }
-            i = i.saturating_add(1);
-        }
-        self.observer_depth = self.observer_depth.saturating_sub(1);
-        // Deferred application point: only the outermost dispatch
-        // flushes, so structural change never lands mid-dispatch.
-        // On dispatch error the queue stays pending (visible via
-        // pending_observer_commands, droppable via
-        // clear_observer_commands) instead of half-applying.
-        if result.is_ok()
-            && self.observer_depth == 0
-            && !self.observer_applying
-            && !self.observer_commands.is_empty()
-        {
-            result = self.flush_observer_commands();
-        }
-        result
-    }
-
-    /// Apply handler-deferred commands in enqueue order, looping
-    /// while applying fires observers that enqueue more. Round
-    /// limit fails loudly with the tail still queued. Also callable
-    /// by the host as an explicit sync point (e.g. after clearing
-    /// an error); a no-op while a flush is already running.
-    pub fn flush_observer_commands(&mut self) -> EcsResult<()> {
-        if self.observer_applying {
-            return Ok(());
-        }
-        self.observer_applying = true;
-        let mut rounds = 0u32;
-        let mut result = Ok(());
-        while !self.observer_commands.is_empty() {
-            rounds = rounds.saturating_add(1);
-            if rounds > MAX_OBSERVER_DEFERRED_ROUNDS {
-                result = Err(EcsError::ObserverDeferredLimit);
-                break;
-            }
-            let mut queue =
-                std::mem::replace(&mut self.observer_commands, Commands::new());
-            let report = queue.apply(self);
-            if let Some(error) = report.error {
-                // Unapplied tail first, then anything observers
-                // enqueued during this round: order preserved,
-                // nothing silently dropped.
-                let nested = std::mem::replace(
-                    &mut self.observer_commands,
-                    Commands::new(),
-                );
-                queue.absorb(nested);
-                self.observer_commands = queue;
-                result = Err(error);
-                break;
-            }
-        }
-        self.observer_applying = false;
-        result
-    }
 }
 
 /// The observers! X-macro清单 (iron rule 2: no reflection, one list
@@ -684,7 +743,10 @@ impl World {
 /// `World::register_observer`, where unknown component ids and
 /// duplicate rows fail loudly. Entity-targeted observers are
 /// registered per entity at runtime (`add_observer_fn_for_entity`),
-/// since the target does not exist at清单 time.
+/// since the target does not exist at清单 time — propagating
+/// observers likewise (`add_observer_fn_for_entity_propagating` /
+/// descriptor `.for_entity(e).propagating()`), as propagation
+/// without an entity target is refused by design.
 #[macro_export]
 macro_rules! observers {
     (
