@@ -367,4 +367,33 @@ module Hb_geometry = struct
       (Some (Printf.sprintf "points=%s,radii=%s,resolution=%d"
                points radii resolution))
       (0., 0., 0.) []
+
+  (* ---- scene-frame field primitives (A group a-c) ---- *)
+
+  (* Heightfield solid over local [0,w]x[0,d]: scene origin,
+     unit axes (ux,uy)/(vx,vy) with U x V = +Z, top
+     z = height u v, skirt/base at z = base (atmosphere /
+     atmospheric_fog terrain). The height function stays in
+     the example; the mesh is hb_geometry's heightfield. *)
+  let heightfield_scene out origin (ux, uy) (vx, vy) w d nx ny base
+      height =
+    let heights = Buffer.create 8192 in
+    for j = 0 to ny do
+      for i = 0 to nx do
+        if i > 0 || j > 0 then Buffer.add_char heights '|';
+        let u = w *. float_of_int i /. float_of_int nx in
+        let v = d *. float_of_int j /. float_of_int ny in
+        Buffer.add_string heights (num (height u v))
+      done
+    done;
+    let (ox, oy, oz) = to_bevy origin in
+    geometry "heightfield" out
+      (Some (Printf.sprintf
+               "origin=%s:%s:%s,u=%s:0:%s,v=%s:0:%s,up=0:1:0,nu=%d,nv=%d,heights=%s,base=%s"
+               (num ox) (num oy) (num oz)
+               (num (w *. ux)) (num (-.w *. uy))
+               (num (d *. vx)) (num (-.d *. vy))
+               (nx + 1) (ny + 1) (Buffer.contents heights)
+               (num base)))
+      (0., 0., 0.) []
 end

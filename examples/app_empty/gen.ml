@@ -9,13 +9,13 @@
    - Nothing to render upstream; no bob surface needed.
    - Runner immediately exits (no winit plugin added).
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run cwd=this dir: (cd examples/app_empty && ocaml gen.ml)
+   tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_empty && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
-  Glb.write_box "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
   (* App::new().run() - empty application *)
-  Glb.write_box "app.glb" (0.000, 0.000, 1.000) (2.000, 0.700, 2.000) 0.0;
+  Hb_geometry.box_scene "app.glb" (0.000, 0.000, 1.000) (2.000, 0.700, 2.000) 0.0;
   print_endline "app_empty: 2 glb parts written"
