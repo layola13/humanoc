@@ -24,10 +24,11 @@
      colour per part, whole plot uses the column colour.
    - Camera2d orthographic/unlit: telephoto perspective
      + matte ribbons under frontal area light stand in.
-   Parts are GLB via tools/glb.ml; run with cwd = this
+   Parts are GLB via hb_geometry (tools/hb_geometry.ml ->
+   hb_cli geometry ribbon/frame); run with cwd = this
    directory; generated .glb parts are gitignored. This
    script also writes easing_functions.humanoc. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -155,148 +156,42 @@ let hsl_rgb h =
     else if h < 300. then (x, 0., c) else (c, 0., x) in
   (r +. m, g +. m, b +. m)
 
-(* Ribbon geometry in the x-z plane, thickness in y.
-   Each plot is a few watertight components with no
-   coincident edges (verify fail-closes on non-manifold
-   joins): the curve is one continuous indexed ribbon,
-   the frame one rectangular ring prism, the progress
-   bar a prism behind the ribbon, dots prisms in front. *)
-type builder = { mutable verts : ((float * float * float)
-                                   * (float * float * float)) list;
-                 mutable tris : (int * int * int) list;
-                 mutable count : int }
-let new_builder () = { verts = []; tris = []; count = 0 }
-let add_vertex b v =
-  let i = b.count in
-  b.count <- i + 1;
-  b.verts <- v :: b.verts;
-  i
-let tri b a c d = b.tris <- (a, c, d) :: b.tris
-let quad_idx b a c d e = tri b a c d; tri b a d e
-let quad b normal p1 p2 p3 p4 =
-  let a = add_vertex b (p1, normal) in
-  let c = add_vertex b (p2, normal) in
-  let d = add_vertex b (p3, normal) in
-  let e = add_vertex b (p4, normal) in
-  quad_idx b a c d e
-
-(* thick segment prism (x1,z1)->(x2,z2), half-width w,
-   y in [yf,yb], with end caps *)
-let segment b w yf yb (x1, z1) (x2, z2) =
-  let dx = x2 -. x1 and dz = z2 -. z1 in
-  let len = sqrt (dx *. dx +. dz *. dz) in
-  if len > 1e-9 then begin
-    let nx = -.dz /. len *. w and nz = dx /. len *. w in
-    quad b (0., -1., 0.)
-      (x1 -. nx, yf, z1 -. nz) (x2 -. nx, yf, z2 -. nz)
-      (x2 +. nx, yf, z2 +. nz) (x1 +. nx, yf, z1 +. nz);
-    quad b (0., 1., 0.)
-      (x2 -. nx, yb, z2 -. nz) (x1 -. nx, yb, z1 -. nz)
-      (x1 +. nx, yb, z1 +. nz) (x2 +. nx, yb, z2 +. nz);
-    quad b (nx /. w, 0., nz /. w)
-      (x1 +. nx, yf, z1 +. nz) (x2 +. nx, yf, z2 +. nz)
-      (x2 +. nx, yb, z2 +. nz) (x1 +. nx, yb, z1 +. nz);
-    quad b (-.nx /. w, 0., -.nz /. w)
-      (x2 -. nx, yf, z2 -. nz) (x1 -. nx, yf, z1 -. nz)
-      (x1 -. nx, yb, z1 -. nz) (x2 -. nx, yb, z2 -. nz);
-    let ux = dx /. len and uz = dz /. len in
-    quad b (-.ux, 0., -.uz)
-      (x1 -. nx, yf, z1 -. nz) (x1 +. nx, yf, z1 +. nz)
-      (x1 +. nx, yb, z1 +. nz) (x1 -. nx, yb, z1 -. nz);
-    quad b (ux, 0., uz)
-      (x2 +. nx, yf, z2 +. nz) (x2 -. nx, yf, z2 -. nz)
-      (x2 -. nx, yb, z2 -. nz) (x2 +. nx, yb, z2 +. nz)
-  end
-
-(* continuous ribbon along points, half-width w, y +-0.01;
-   shared indexed vertices, caps only at the two ends *)
-let ribbon b w points =
-  let n = Array.length points in
-  let normal_at i =
-    let (x0, z0) = points.(max 0 (i - 1)) in
-    let (x1, z1) = points.(min (n - 1) (i + 1)) in
-    let dx = x1 -. x0 and dz = z1 -. z0 in
-    let len = sqrt (dx *. dx +. dz *. dz) in
-    if len < 1e-12 then (0., w)
-    else (-.dz /. len *. w, dx /. len *. w) in
-  (* per point: front-left, front-right, back-left, back-right *)
-  let idx = Array.init n (fun i ->
-      let (x, z) = points.(i) in
-      let (nx, nz) = normal_at i in
-      let fl = add_vertex b ((x -. nx, -0.01, z -. nz), (0., -1., 0.)) in
-      let fr = add_vertex b ((x +. nx, -0.01, z +. nz), (0., -1., 0.)) in
-      let bl = add_vertex b ((x -. nx, 0.01, z -. nz), (0., 1., 0.)) in
-      let br = add_vertex b ((x +. nx, 0.01, z +. nz), (0., 1., 0.)) in
-      (fl, fr, bl, br)) in
-  for i = 0 to n - 2 do
-    let (fl0, fr0, bl0, br0) = idx.(i) in
-    let (fl1, fr1, bl1, br1) = idx.(i + 1) in
-    quad_idx b fl0 fl1 fr1 fr0;   (* front *)
-    quad_idx b bl1 bl0 br0 br1;   (* back *)
-    quad_idx b fl0 bl0 bl1 fl1;   (* left wall *)
-    quad_idx b br0 fr0 fr1 br1    (* right wall *)
-  done;
-  let (fl0, fr0, bl0, br0) = idx.(0) in
-  let (fl1, fr1, bl1, br1) = idx.(n - 1) in
-  quad_idx b fl0 fr0 br0 bl0;
-  quad_idx b fr1 fl1 bl1 br1
-
-(* rectangular ring prism: frame line at half h, width
-   2*d, y +-0.01, one watertight component *)
-let frame_ring b cx cz h d =
-  let corner half sx sz = (cx +. sx *. half, cz +. sz *. half) in
-  let signs = [ (-1., -1.); (1., -1.); (1., 1.); (-1., 1.) ] in
-  let ring half y normal =
-    List.map (fun (sx, sz) ->
-        let (x, z) = corner half sx sz in
-        add_vertex b ((x, y, z), normal)) signs in
-  let ofr = ring (h +. d) (-0.01) (0., -1., 0.) in
-  let ifr = ring (h -. d) (-0.01) (0., -1., 0.) in
-  let obk = ring (h +. d) 0.01 (0., 1., 0.) in
-  let ibk = ring (h -. d) 0.01 (0., 1., 0.) in
-  let nth l i = List.nth l (i mod 4) in
-  for i = 0 to 3 do
-    quad_idx b (nth ofr i) (nth ofr (i + 1))
-      (nth ifr (i + 1)) (nth ifr i);
-    quad_idx b (nth obk (i + 1)) (nth obk i)
-      (nth ibk i) (nth ibk (i + 1));
-    quad_idx b (nth ofr i) (nth obk i)
-      (nth obk (i + 1)) (nth ofr (i + 1));
-    quad_idx b (nth ifr (i + 1)) (nth ibk (i + 1))
-      (nth ibk i) (nth ifr i)
-  done
-
 (* One GLB per component: verify requires each part to
    be a single watertight piece, so frame/curve/bar/dot/
-   marker are separate parts (same colour) per plot. *)
+   marker are separate parts (same colour) per plot.
+   Geometry is hb_geometry ribbon/frame (profile.rt): the
+   curve one continuous ribbon, the frame one square ring
+   prism, bar/dot/marker two-point ribbon prisms. *)
 let write_plot base cx cz f =
   let h = 0.4 in (* PLOT_SIZE/2 at 1 unit = 100 px *)
-  let emit suffix build =
-    let b = new_builder () in
-    build b;
-    Glb.write (Filename.concat dir (base ^ suffix ^ ".glb"))
-      (List.rev b.verts) (List.rev b.tris) in
-  emit "_frame" (fun b -> frame_ring b cx cz h 0.008);
+  let emit suffix write =
+    write (Filename.concat dir (base ^ suffix ^ ".glb")) in
+  emit "_frame" (fun out ->
+    Hb_geometry.frame_scene out (cx, 0., cz) h 0.008 0.01);
   (* curve, 64 samples (upstream gizmo: 100; bob weld
      tolerance merges closer ribbon vertices, so sample
      spacing stays >0.012) *)
   let samples = 64 in
-  let points = Array.init (samples + 1) (fun i ->
+  let points = List.init (samples + 1) (fun i ->
       let t = float i /. float samples in
       (cx -. h +. t *. 2. *. h, cz -. h +. f t *. 2. *. h)) in
-  emit "_curve" (fun b -> ribbon b 0.011 points);
+  emit "_curve" (fun out ->
+    Hb_geometry.ribbon_scene out points 0.011 (-0.01) 0.01);
   (* progress at now=0.5: bar behind, dots in front *)
   let y = f 0.5 *. 2. *. h in
-  emit "_bar" (fun b ->
-      segment b 0.006 0.012 0.028
-        (cx -. h, cz -. h +. y) (cx +. h, cz -. h +. y));
-  emit "_dot" (fun b ->
-      segment b 0.02 (-0.04) (-0.012)
-        (cx -. 0.02, cz -. h +. y) (cx +. 0.02, cz -. h +. y));
-  emit "_marker" (fun b ->
-      segment b 0.025 (-0.04) (-0.012)
-        (cx +. h +. 0.025, cz -. h +. y)
-        (cx +. h +. 0.075, cz -. h +. y))
+  emit "_bar" (fun out ->
+    Hb_geometry.ribbon_scene out
+      [ (cx -. h, cz -. h +. y); (cx +. h, cz -. h +. y) ]
+      0.006 0.012 0.028);
+  emit "_dot" (fun out ->
+    Hb_geometry.ribbon_scene out
+      [ (cx -. 0.02, cz -. h +. y); (cx +. 0.02, cz -. h +. y) ]
+      0.02 (-0.04) (-0.012));
+  emit "_marker" (fun out ->
+    Hb_geometry.ribbon_scene out
+      [ (cx +. h +. 0.025, cz -. h +. y);
+        (cx +. h +. 0.075, cz -. h +. y) ]
+      0.025 (-0.04) (-0.012))
 
 let header = {|
 # Bevy examples/animation/easing_functions.rs copy

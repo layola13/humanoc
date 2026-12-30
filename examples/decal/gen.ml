@@ -30,10 +30,11 @@
    splitmix64 stream with the same ranges stands in --
    exact rotations differ. FreeCamera input: blocked.
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory
+   hb_geometry (tools/hb_geometry.ml -> hb_cli geometry
+   cuboid under --basis); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored, regenerated each run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 type vec3 = float * float * float
 
@@ -46,46 +47,6 @@ let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
 let normalize v =
   let l = sqrt (dot v v) in
   if l < 1e-12 then (0., 1., 0.) else scale (1. /. l) v
-
-(* Bevy y-up -> scene z-up *)
-let map (x, y, z) : vec3 = (x, -.z, y)
-
-(* Oriented box in Bevy coords: centre, right-handed axes
-   (u,v,w), half extents. 24 vertices, flat outward normals. *)
-let write_obox path centre (u, v, w) (ha, hb, hc) =
-  let corner (x, y, z) =
-    add centre (add (scale (x *. ha) u)
-                  (add (scale (y *. hb) v) (scale (z *. hc) w))) in
-  let faces =
-    [ (scale (-1.) w,
-       [ (-.1., -.1., -.1.); (-.1., 1., -.1.); (1., 1., -.1.);
-         (1., -.1., -.1.) ]);
-      (w,
-       [ (-.1., -.1., 1.); (1., -.1., 1.); (1., 1., 1.);
-         (-.1., 1., 1.) ]);
-      (scale (-1.) v,
-       [ (-.1., -.1., -.1.); (1., -.1., -.1.); (1., -.1., 1.);
-         (-.1., -.1., 1.) ]);
-      (v,
-       [ (-.1., 1., -.1.); (-.1., 1., 1.); (1., 1., 1.);
-         (1., 1., -.1.) ]);
-      (scale (-1.) u,
-       [ (-.1., -.1., -.1.); (-.1., -.1., 1.); (-.1., 1., 1.);
-         (-.1., 1., -.1.) ]);
-      (u,
-       [ (1., -.1., -.1.); (1., 1., -.1.); (1., 1., 1.);
-         (1., -.1., 1.) ]) ] in
-  let vertices =
-    List.concat_map
-      (fun (n, quad) ->
-         List.map (fun p -> (map (corner p), map n)) quad)
-      faces in
-  let triangles =
-    List.concat_map
-      (fun f -> let b = 4 * f in
-                [ (b, b + 1, b + 2); (b, b + 2, b + 3) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write path vertices triangles
 
 let identity = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
 
@@ -153,7 +114,7 @@ part=floor:floor.glb:matte:1,1,1
 let () =
   let oc = open_out "decal.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
-  write_obox "floor.glb" (0., -0.01, 0.) identity (5., 0.01, 5.);
+  Hb_geometry.obox_bevy "floor.glb" (0., -0.01, 0.) identity (5., 0.01, 5.);
   (* 10x10 randomly rotated white cubes *)
   for i = 0 to 9 do
     for j = 0 to 9 do
@@ -161,7 +122,7 @@ let () =
       let angle = float_of_int (int_of_float (rand01 () *. 360.))
                   *. Float.pi /. 180. in
       let name = Printf.sprintf "cube_%d_%d" i j in
-      write_obox (name ^ ".glb")
+      Hb_geometry.obox_bevy (name ^ ".glb")
         (-4.5 +. float i, -0.2, -4.5 +. float j)
         (rotated_axes axis angle) (0.3, 0.3, 0.3);
       Printf.fprintf oc "part=%s:%s.glb:matte:1,1,1\n" name name
@@ -179,7 +140,7 @@ let () =
        for i = 0 to 7 do
          for j = 0 to 7 do
            let name = Printf.sprintf "decal_%s_%d_%d" tag i j in
-           write_obox (name ^ ".glb")
+           Hb_geometry.obox_bevy (name ^ ".glb")
              (cx -. 1.75 +. 0.5 *. float i, y,
               cz -. 1.75 +. 0.5 *. float j)
              identity (0.25, 0.006, 0.25);

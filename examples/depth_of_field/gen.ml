@@ -19,85 +19,11 @@
    focus=) thin-lens DoF; conversion + residual blocked
    items are registered in depth_of_field.humanoc.
    Run: (cd examples/depth_of_field && ocaml gen.ml)
-   Parts are GLB (AGENTS.md default) via tools/glb.ml; each part
+   Parts are GLB (AGENTS.md default) via hb_geometry
+   (tools/hb_geometry.ml -> hb_cli geometry cuboid/lathe/
+   ellipsoid scale); each part
    is a single connected component (verify rejects multi). *)
-#use "../../tools/glb.ml";;
-
-let pi = acos (-1.)
-
-type vec = float * float * float
-
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-
-let cross (a, b, c) (d, e, f) : vec =
-  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
-
-let write_mesh path verts faces =
-  let nv = Array.length verts in
-  let normals = Array.make nv (0., 0., 0.) in
-  List.iter
-    (fun (a, b, c) ->
-      let n = cross (sub verts.(b) verts.(a)) (sub verts.(c) verts.(a)) in
-      List.iter
-        (fun i ->
-          let x, y, z = normals.(i) in
-          let nx, ny, nz = n in
-          normals.(i) <- (x +. nx, y +. ny, z +. nz))
-        [ a; b; c ])
-    faces;
-  let vertices =
-    Array.to_list
-      (Array.mapi
-         (fun i p ->
-           let x, y, z = normals.(i) in
-           let l = sqrt ((x *. x) +. (y *. y) +. (z *. z)) in
-           let l = if l < 1e-12 then 1. else l in
-           (p, (x /. l, y /. l, z /. l)))
-         verts)
-  in
-  Glb.write path vertices faces
-
-let grid rows segs point flip =
-  let verts = ref [] in
-  for j = 0 to rows - 1 do
-    for i = 0 to segs - 1 do
-      verts := point j i :: !verts
-    done
-  done;
-  let verts = Array.of_list (List.rev !verts) in
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rows - 2 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      if flip then faces := (a, c, b) :: (a, d, c) :: !faces
-      else faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  (verts, List.rev !faces)
-
-(* Ellipsoid, winding for positive volume (contact_shadows). *)
-let ellipsoid cx cy cz rx ry rz segs rings =
-  grid (rings + 1) segs
-    (fun j i ->
-      let phi = pi *. float_of_int j /. float_of_int rings in
-      let th = 2. *. pi *. float_of_int i /. float_of_int (segs - 1) in
-      ( cx +. (rx *. sin phi *. sin th),
-        cy +. (ry *. sin phi *. cos th),
-        cz +. (rz *. cos phi) ))
-    true
-
-(* Lathe (radius,z) profile around Z at (cx,cy), bottom->top:
-   capacitors, LED domes' bases, knob. *)
-let lathe cx cy profile segs =
-  let prof = Array.of_list profile in
-  grid (Array.length prof) segs
-    (fun j i ->
-      let r, z = prof.(j) in
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      (cx +. (r *. cos th), cy +. (r *. sin th), z))
-    true
+#use "../../tools/hb_geometry.ml";;
 
 (* Deterministic LCG so the board layout is stable. *)
 let seed = ref 123456789
@@ -119,12 +45,11 @@ let () =
       :: !parts
   in
   let box name preset colour centre size rot =
-    add name preset colour (fun p -> Glb.write_box p centre size rot)
+    add name preset colour
+      (fun p -> Hb_geometry.box_scene p centre size rot)
   in
-  let mesh name preset colour m =
-    add name preset colour (fun p ->
-        let verts, faces = m in
-        write_mesh p verts faces)
+  let mesh name preset colour write =
+    add name preset colour write
   in
   (* table + circuit board (top face z=0) *)
   box "table" "matte" "0.16,0.15,0.14" (0., 0.2, -0.55) (11., 8.5, 0.9) 0.;
@@ -157,9 +82,9 @@ let () =
             let h = 0.42 +. (0.3 *. rand ()) in
             mesh "cap" "plastic"
               (if ci mod 2 = 0 then "0.10,0.16,0.55" else "0.45,0.08,0.10")
-              (lathe x yy
-                 [ (0.0, 0.0); (0.16, 0.0); (0.17, 0.05); (0.17, h -. 0.04);
-                   (0.14, h); (0.0, h) ]
+              (fun p -> Hb_geometry.lathe_scene p (x, yy)
+                 [ (0.0, 0.0); (0.16, 0.0); (0.17, 0.05);
+                   (0.17, h -. 0.04); (0.14, h); (0.0, h) ]
                  36)
         | 2 ->
             (* resistor / ceramic block *)
@@ -174,7 +99,8 @@ let () =
               | _ -> "0.3,0.55,1"
             in
             mesh "led" "neon" colour
-              (ellipsoid x yy 0.10 0.13 0.13 0.17 32 22)
+              (fun p -> Hb_geometry.ellipsoid_scene p
+                 (x, yy, 0.10) (0.13, 0.13, 0.17) 32 22)
       done)
     rows;
   (* hero chip + heatsink near the focal plane, board centre *)
@@ -187,9 +113,9 @@ let () =
      depth extremes that upstream blur hits hardest *)
   box "xfmr" "plastic" "0.85,0.55,0.10" (-2.7, 2.15, 0.45) (0.8, 0.8, 0.9) 15.;
   mesh "knob" "rubber" "0.12,0.12,0.13"
-    (lathe 2.75 (-2.1)
-       [ (0.0, 0.0); (0.30, 0.0); (0.33, 0.08); (0.33, 0.42); (0.26, 0.52);
-         (0.0, 0.52) ]
+    (fun p -> Hb_geometry.lathe_scene p (2.75, -2.1)
+       [ (0.0, 0.0); (0.30, 0.0); (0.33, 0.08); (0.33, 0.42);
+         (0.26, 0.52); (0.0, 0.52) ]
        48);
   let oc = open_out (dir ^ "/depth_of_field.humanoc") in
   output_string oc

@@ -20,85 +20,24 @@
    blocked (fog_volumes.humanoc registers them, nothing is
    faked as a density-textured FogVolume).
    Run: (cd examples/fog_volumes && ocaml gen.ml)
-   Parts are GLB (AGENTS.md default) via tools/glb.ml; each part
+   Parts are GLB (AGENTS.md default) via hb_geometry
+   (tools/hb_geometry.ml -> hb_cli geometry ellipsoid
+   scale+euler tilt); each part
    is a single connected component (verify rejects multi). *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let pi = acos (-1.)
 
-type vec = float * float * float
-
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-
-let cross (a, b, c) (d, e, f) : vec =
-  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
-
-let write_mesh path verts faces =
-  let nv = Array.length verts in
-  let normals = Array.make nv (0., 0., 0.) in
-  List.iter
-    (fun (a, b, c) ->
-      let n = cross (sub verts.(b) verts.(a)) (sub verts.(c) verts.(a)) in
-      List.iter
-        (fun i ->
-          let x, y, z = normals.(i) in
-          let nx, ny, nz = n in
-          normals.(i) <- (x +. nx, y +. ny, z +. nz))
-        [ a; b; c ])
-    faces;
-  let vertices =
-    Array.to_list
-      (Array.mapi
-         (fun i p ->
-           let x, y, z = normals.(i) in
-           let l = sqrt ((x *. x) +. (y *. y) +. (z *. z)) in
-           let l = if l < 1e-12 then 1. else l in
-           (p, (x /. l, y /. l, z /. l)))
-         verts)
-  in
-  Glb.write path vertices faces
-
-let grid rows segs point flip =
-  let verts = ref [] in
-  for j = 0 to rows - 1 do
-    for i = 0 to segs - 1 do
-      verts := point j i :: !verts
-    done
-  done;
-  let verts = Array.of_list (List.rev !verts) in
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rows - 2 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      if flip then faces := (a, c, b) :: (a, d, c) :: !faces
-      else faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  (verts, List.rev !faces)
-
 (* Ellipsoid centred (cx,cy,cz), radii (rx,ry,rz), tilted
-   [tilt] radians about the X axis through its centre (ears
-   leaning back, body pitched). Positive-volume winding. *)
-let ellipsoid cx cy cz rx ry rz tilt segs rings =
-  let ct = cos tilt and st = sin tilt in
-  grid (rings + 1) segs
-    (fun j i ->
-      let phi = pi *. float_of_int j /. float_of_int rings in
-      let th = 2. *. pi *. float_of_int i /. float_of_int (segs - 1) in
-      let lx = rx *. sin phi *. sin th in
-      let ly = ry *. sin phi *. cos th in
-      let lz = rz *. cos phi in
-      (cx +. lx, cy +. ((ly *. ct) -. (lz *. st)), cz +. ((ly *. st) +. (lz *. ct))))
-    true
+   [tilt] radians about the scene X axis: hb_geometry
+   sphere-uv under --scale/--euler-deg (glue conversion). *)
+let ellipsoid cx cy cz rx ry rz tilt segs rings path =
+  Hb_geometry.ellipsoid_scene_tilt path (cx, cy, cz)
+    (rx, ry, rz) segs rings (tilt *. 180. /. pi)
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
-  let write name m =
-    let verts, faces = m in
-    write_mesh (dir ^ "/" ^ name) verts faces
-  in
+  let write name write_fn = write_fn (dir ^ "/" ^ name) in
   (* Stanford-bunny proportions, sitting, facing -y (camera):
      haunched body, chest, head + muzzle, long ears leaning
      back, front paws, round tail. Overall height ~1.05 with
