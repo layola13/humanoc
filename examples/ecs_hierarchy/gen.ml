@@ -23,6 +23,7 @@
    - instead of continuous per-frame updates. Text/console output
    - of the upstream example has no bob surface (no UI/text). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -30,7 +31,7 @@ let dir = Filename.dirname Sys.argv.(0)
    motion 's' static on root, 'z' spin in place, 'x' nod,
    'o' orbit about the scene centre (carrier bone). *)
 let entities =
-  [ ("floor", "box", 0.000, 0.000, -0.060, 9.500, 9.500, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
+  [ ("floor", "box", 0.000, -0.425, -0.060, 8.550, 9.400, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
     ("parent", "box", 0.000, 0.000, 1.700, 1.500, 1.500, 1.500, 0.950, 0.550, 0.150, 'z', 50.0);
     ("showcase_bar", "box", 0.000, -3.300, 0.300, 6.000, 0.500, 0.600, 0.450, 0.450, 0.480, 's', 0.0);
     ("child_0", "box", 2.200, 0.000, 0.850, 0.900, 0.900, 0.900, 0.250, 0.450, 0.950, 'o', 50.0);
@@ -77,7 +78,7 @@ let () =
     | 'x' ->
         p "clippose=ecs:b_%s:%s,0,0:%s,0,0\n" label (f (-.ang)) (f ang)
     | _ -> ()) entities;
-  p "camera=0,-11.5,7.5:0,0,0.7:45\n";
+  p "camera=0,-11.018,7.27:0,-0.65,1.05:45\n";
   p "light=point:4,-4,8:1,1,1:2600:0\n";
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
@@ -91,5 +92,15 @@ let () =
     let bone = if motion = 's' then "root" else "b_" ^ label in
     p "part=%s:%s:matte:%s,%s,%s:%s\n" label file (f r) (f g) (f b) bone)
     entities;
+  (* Similarity redo (line3 ecs B): stroke caption naming the
+     mechanism + count, breaking the unlabeled-block-array
+     composition cap (docs/SIMILARITY.md ecs caliber); floor
+     shrunk to subject bbox + caption strip, camera pulled in
+     so the subject fills the frame width. *)
+  Stroke_scene.text "label" (-2.880, -4.755, 0.140) (0.300, 0., 0.)
+    (0., 0., 0.480) 0.032 "1-4-4 HIERARCHY";
+  for i = 1 to Stroke_scene.count () do
+    p "part=label_%d:label_%d.glb:matte:0.95,0.95,0.95:root\n" i i
+  done;
   close_out oc;
   Printf.printf "ecs_hierarchy: %d parts\n" (List.length entities)

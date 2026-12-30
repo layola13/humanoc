@@ -658,13 +658,13 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | ecs_entity_disabling † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+地板 8.6×5.4 收缩，3 绿 enabled + 3 灰 sunk disabled + reenable 球全可见。残差：2D sprite/文字列表排除、click 输入 blocked |
 | ecs_error_handling | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 ok/红 Err/橙 observer 三球 + 紫 handler 栏 + 灰 missing 资源可读。残差：日志/panic 文本 blocked |
 | ecs_extraction | 29 | 25 | 25 | 79 | 主/渲染双世界+桥在；主体稀疏偏小 |
-| ecs_fallible_params † | 31 | 25 | 26 | 82 | 玩家中心+敌环+红 gate；布局散 |
-| ecs_fixed_timestep | 32 | 26 | 26 | 84 | 小 frame tick 列 vs 高 fixed tick 对照清 |
+| ecs_fallible_params † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：stroke caption FALLIBLE PARAMS 破无标签封顶、地板按主体 bbox+caption 带收缩、机位拉近，蓝 player 中心+6 敌环+红/黄 gate 全可见。残差：2D/UI 排除、fallible 查询时序 blocked；±5 |
+| ecs_fixed_timestep | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 8 FRAME 4 FIXED、地板收缩、机位拉近，8 小 frame tick 列 vs 4 高 fixed tick 对照可数。残差：累加器时序 blocked；±5 |
 | ecs_generic_system | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 8.0×5.6，粉/绿双 marker 簇 + 紫 generic 球 + 黄 printer 球全可见。残差：OnExit 时序 blocked |
-| ecs_hierarchy | 32 | 26 | 26 | 84 | 父块居中+子/孙环；后排子块半遮、showcase 栏抢幅 |
-| ecs_hotpatching_systems † | 31 | 26 | 25 | 82 | text 板+patch 球+栏；主体偏小 |
+| ecs_hierarchy | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 84，未达线登记）：caption 1-4-4 HIERARCHY、地板收缩、机位拉近，橙 parent+4 child+前孙球可读。残差：后排 2 孙球被 parent 半遮、showcase 栏仍抢幅；±5 |
+| ecs_hotpatching_systems † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption HOTPATCH TEXT、地板收缩、机位拉近，白 text 板+青 channel+橙 patch 球+红 click 球全可见。残差：窗口/点击输入排除、hotpatch 时序 blocked；±5 |
 | ecs_immutable_components | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 mutable + 蓝 immutable 锁框 + 紫 NameIndex 栏 + 三 name 球可读。残差：hook 维护索引过程 blocked |
-| ecs_iter_combinations | 33 | 26 | 26 | 85 | 星居中+行星环+配对杆；主体偏小 |
+| ecs_iter_combinations | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 85）：caption 8 BODY PAIRS、地板收缩、机位拉近，黄 star+8 body 环+青配对杆可数。残差：iter_combinations 枚举时序 blocked；±5 |
 | ecs_message | 32 | 26 | 25 | 83 | 健康柱递减序清；后排块遮挡 |
 | ecs_nondeterministic_system_order | 31 | 25 | 26 | 82 | 双资源柱+乱序系统块；流向弱 |
 | ecs_observer_propagation | 29 | 25 | 24 | 78 | goblin+护甲环在；绿柱遮挡主体、色杂 |
