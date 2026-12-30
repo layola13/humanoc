@@ -26,8 +26,13 @@
         and mount.pipe
      3. equivalence: extracted non-comment lines must equal the
         committed examples/<name>/<name>.humanoc non-comment lines
-        exactly, in order (migration proof; comment headers differ
-        by design)
+        in order (migration proof; comment headers differ by
+        design). Comparison is verbatim except numeric field
+        tokens, which compare by exact decimal value, so the
+        extractor's 0.84 / 1 match a committed 0.840 / 1.000
+        while a real value change (0.841) still fails; digits
+        inside identifiers (sky_band_00, bevy-skybox/1) are not
+        numeric tokens and stay verbatim.
      4. (cd examples/<name> && ocaml gen.ml) regenerates GLB parts;
         copy them beside the extracted project (generated meshes
         stay in build/ and the gitignored example dir, never
@@ -77,6 +82,138 @@ let semantic_lines path =
   read_lines path
   |> List.map String.trim
   |> List.filter (fun l -> l <> "" && l.[0] <> '#')
+
+(* Equivalence comparison: a line is split into verbatim text
+   segments and numeric field tokens. A numeric token is a
+   decimal literal ([+-]?digits[.digits] / [+-]?.digits, with
+   optional exponent) standing as a whole field: preceded by
+   start-of-line or one of =:,;([ and followed by end-of-line
+   or one of ,:;)] -- the .humanoc field separators. Anything
+   else (digits glued to identifier characters, '/', '-',
+   '.', e.g. sky_band_00, patch_c0_r00.glb, bevy-skybox/1,
+   1.2.3) is verbatim text, never normalized, so renaming a
+   part or bumping a version still fails equivalence.
+   Numeric tokens compare by exact decimal value, computed on
+   the digit string (no float rounding: distinct values never
+   merge): 0.840 = 0.84, 1.000 = 1, -0 = 0, 1e2 = 100, while
+   0.841 <> 0.84. Canonical form is sign + significant digits
+   (leading/trailing zeros stripped) + decimal exponent. *)
+type segment = Text of string | Num of string
+
+let is_digit c = c >= '0' && c <= '9'
+
+let canonical_number tok =
+  let n = String.length tok in
+  let neg, start =
+    if n > 0 && tok.[0] = '-' then (true, 1)
+    else if n > 0 && tok.[0] = '+' then (false, 1)
+    else (false, 0)
+  in
+  let epos = ref n in
+  for i = start to n - 1 do
+    if (tok.[i] = 'e' || tok.[i] = 'E') && !epos = n then epos := i
+  done;
+  let mantissa = String.sub tok start (!epos - start) in
+  let exp10 =
+    if !epos = n then 0
+    else int_of_string (String.sub tok (!epos + 1) (n - !epos - 1))
+  in
+  let int_part, frac_part =
+    match String.index_opt mantissa '.' with
+    | Some d ->
+        ( String.sub mantissa 0 d,
+          String.sub mantissa (d + 1) (String.length mantissa - d - 1) )
+    | None -> (mantissa, "")
+  in
+  let digits = int_part ^ frac_part in
+  let exp10 = exp10 - String.length frac_part in
+  let lo = ref 0 and hi = ref (String.length digits) in
+  while !lo < !hi && digits.[!lo] = '0' do incr lo done;
+  if !lo = !hi then "0"
+  else begin
+    while digits.[!hi - 1] = '0' do decr hi done;
+    let exp10 = exp10 + (String.length digits - !hi) in
+    (if neg then "-" else "")
+    ^ String.sub digits !lo (!hi - !lo)
+    ^ "e" ^ string_of_int exp10
+  end
+
+(* If a numeric field token starts at [i], return its end index
+   (exclusive). The caller guarantees the preceding character
+   is a field separator (or start-of-line); here the token
+   itself and its following character are validated. An
+   exponent with more than 9 digits is left verbatim rather
+   than overflowing int_of_string. *)
+let numeric_token_end line i =
+  let n = String.length line in
+  let j = ref i in
+  if !j < n && (line.[!j] = '+' || line.[!j] = '-') then incr j;
+  let int_digits = ref 0 in
+  while !j < n && is_digit line.[!j] do incr j; incr int_digits done;
+  let frac_digits = ref 0 in
+  if !j < n && line.[!j] = '.' then begin
+    let k = ref (!j + 1) in
+    while !k < n && is_digit line.[!k] do incr k; incr frac_digits done;
+    (* "5." is a number; a bare "." or "5.glb" is not. *)
+    if !frac_digits > 0 || !int_digits > 0 then j := !k
+  end;
+  if !int_digits = 0 && !frac_digits = 0 then None
+  else begin
+    if !j < n && (line.[!j] = 'e' || line.[!j] = 'E') then begin
+      let k = ref (!j + 1) in
+      if !k < n && (line.[!k] = '+' || line.[!k] = '-') then incr k;
+      let exp_digits = ref 0 in
+      while !k < n && is_digit line.[!k] do
+        incr k; incr exp_digits
+      done;
+      if !exp_digits > 0 && !exp_digits <= 9 then j := !k
+    end;
+    let followed_ok =
+      !j = n
+      || (match line.[!j] with
+          | ',' | ':' | ';' | ')' | ']' | ' ' | '\t' -> true
+          | _ -> false)
+    in
+    if followed_ok then Some !j else None
+  end
+
+let segmentize line =
+  let n = String.length line in
+  let text = Buffer.create n in
+  let segments = ref [] in
+  let flush () =
+    if Buffer.length text > 0 then begin
+      segments := Text (Buffer.contents text) :: !segments;
+      Buffer.clear text
+    end
+  in
+  let rec loop i =
+    if i < n then begin
+      let preceded_ok =
+        i = 0
+        || (match line.[i - 1] with
+            | '=' | ':' | ',' | ';' | '(' | '[' | ' ' | '\t' -> true
+            | _ -> false)
+      in
+      match
+        if preceded_ok then numeric_token_end line i else None
+      with
+      | Some j ->
+          flush ();
+          segments :=
+            Num (canonical_number (String.sub line i (j - i)))
+            :: !segments;
+          loop j
+      | None ->
+          Buffer.add_char text line.[i];
+          loop (i + 1)
+    end
+  in
+  loop 0;
+  flush ();
+  List.rev !segments
+
+let line_equiv a b = a = b || segmentize a = segmentize b
 
 let copy_file src dst =
   let ic = open_in_bin src and oc = open_out_bin dst in
@@ -194,17 +331,22 @@ let () =
   let extracted = Filename.concat out_dir (name ^ ".humanoc") in
   let pipe = Filename.concat out_dir "mount.pipe" in
   run [ binary; "--out"; extracted; "--pipe"; pipe ];
-  (* 3. Equivalence against the committed project. *)
+  (* 3. Equivalence against the committed project (verbatim
+     except numeric field tokens, by exact decimal value). *)
   let want = semantic_lines committed in
   let got = semantic_lines extracted in
-  if want <> got then begin
+  let equivalent =
+    List.length want = List.length got
+    && List.for_all2 line_equiv want got
+  in
+  if not equivalent then begin
     let rec diff i a b =
       match a, b with
       | [], [] -> ()
       | x :: _, [] -> Printf.eprintf "  line %d: committed only: %s\n" i x
       | [], y :: _ -> Printf.eprintf "  line %d: extracted only: %s\n" i y
       | x :: xs, y :: ys ->
-          if x <> y then
+          if not (line_equiv x y) then
             Printf.eprintf "  line %d:\n    committed: %s\n    extracted: %s\n" i x y;
           diff (i + 1) xs ys
     in
