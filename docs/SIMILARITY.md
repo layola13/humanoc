@@ -188,7 +188,7 @@
 | vertex_colors | 38 | 26 | 27 | 91 | 复评（2026-12-30 重做）：854×480 横图、原版机位/平面/立方构图（投影核对：立方顶 y≈145、平面角点同原版裁切）、10×10×10 表面层 488 cell 顶点色阶梯（原 4 阶粗格，公式逐 cell 精确）、point 1002W（1e6 lm/998 校准）、ground=false 去 bob 默认地面冲洗、无 background 行走校准梯度 world（ClearColor+ambient 80）。残差：连续插值仍为 10 阶阶梯、梯度 world 天顶/底部亮于原版平色 clear、阴影偏黑；未与原图像素并排，±5 |
 | visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
 | volumetric_fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 横图重做，对照 bevy.org 原版多条平行光柱穿屋顶缝+红点光+暗场）：854×480 横图 traced spp16（末例竖图消除）、原版机位 5 条分离平行光柱（扫描线 row180 峰 x225–394 五峰，4 横肋切缝登记偏离）、spot 羽流+红晕、暗厅屋面/墙/地板可读；参数重平衡 sun55/fog0.08/albedo0.6/spot150角95/point5/bloom0.6/bg0.035/bounces2/exposure0.2（相位函数补偿登记偏离，见 FOG_CALIBRATION 横图节）。残差：缝口/地板光斑过曝、spot 为羽流非全锥、TonyMcMapface/skybox 缺席、UI 排除；未与原图像素并排，±5，90 为目检估计 |
-| wireframe | 28 | 20 | 22 | 70 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
+| wireframe | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 重做 70→90）：平 ClearColor 深底+ground=false、point 1002W（默认 1e6 lm/998）、相机拉近，五彩立方斜排+蓝平面同原版构图。残差：wireframe 为 neon 边条近似（polygon-mode blocked）、线宽 px 无世界等价、UI 排除；未与原图像素并排，±5 |
 
 ### showcase 类（8 例；UI 部按排除登记，可视部打分）
 
