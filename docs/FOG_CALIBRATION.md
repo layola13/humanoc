@@ -197,3 +197,16 @@ volumetric，opt-in 恰合）；TonyMcMapface、pisa skybox、
 glTF 墙面 normal map 未抄；点光运动/WASD/P/L/N/帮助
 文字静态 t=0。旧表 volumetric 行 fog=0.085:4.2 已被
 fog=0.06 取代。
+
+## bob 1.4 复验（2026-12-30，tools/fog_probe.ml 全网格）
+
+amount×distance 网格、height 梯度、world 颜色探针全部
+重跑，与上表一致（1.4 未改 fog 通道）：T 实测
+amount=0.08,d=10 → 0.441（exp(-0.8)=0.449）；
+0.04,d=20 → 0.440；0.2,d=5 → 0.364（exp(-1)=0.368）；
+height=1.4（amount=0.08,d=10,z=2）T=0.822 与首测
+相同；world_fogcolor_red_plus_fog 与纯 fog() 逐值
+相同（覆盖关系不变）；world_dark 黑墙线性 0.0014。
+amount=σ 恒等与 background 补偿维持不变，示例参数
+（fog 0.055、atmospheric 0.11、fog_volumes 0.12:1.4、
+scrolling 0.015）不改；volumetric 行已被上节重做取代。

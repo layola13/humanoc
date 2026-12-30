@@ -9,7 +9,7 @@
 
    humanoc form: text/2D is UI-class and excluded per
    AGENTS.md, so the message becomes two emissive 3D
-   panels on a black background with bloom=0.4: alice-
+   panels on a black background with bloom=0.8: alice-
    blue panel left (HELLO), crimson panel right (BYE),
    each bound to its own bone in a declared custom
    skeleton. Own clip "message" (2 s = upstream clip
@@ -33,7 +33,7 @@
    - Opacity fade (alpha -= dt): no per-frame material
      animation surface; emissive strength is constant.
    - Camera2d: approximated by a front 3D camera;
-     bloom 0.4 is the real bob bloom knob, its blur/
+     bloom 0.8 is the real bob bloom knob, its blur/
      threshold is bob's own algorithm.
    - animated_ui.rs: UI, excluded per AGENTS.md, not
      implemented (registered here only). *)

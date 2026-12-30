@@ -90,3 +90,15 @@ emission=，texture= lightmap 图、emissive=(1,1,1)、漫反射
 base_color_texture/emissive 槽位冲突、空图全部按名拒绝。
 UV0 代 UV1、烘焙图须含 albedo、bob emissive bounce 三项
 差异在模块头明示。hb_pbr selftest 49→56 全绿。
+
+## bob 1.4 复验（2026-12-30，tools/calibration_probe.ml lightmap）
+
+渐变+红带烘焙纹理、零灯黑 world、exposure=0
+tonemap=none 像素探针：texture-only（无 emissive）
+全黑 0.0000（负向 ✓，纹理是 albedo 不是光源）；
+emission=0 全黑；emission 0.5/1/2 右半线性
+0.397/0.783/0.952（梯度单调、2 档近饱和），左半
+0.005/0.013/0.029，红带 R 线性 0.233/0.464/0.648。
+emission= 即 lightmap_exposure 线性缩放成立，1.4
+通道不变。残余同上（UV0 代 UV1、uv_rect/bicubic/
+HDR ktx2 blocked、emissive bounce、一跳烘焙）。

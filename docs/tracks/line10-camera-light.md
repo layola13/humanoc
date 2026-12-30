@@ -74,13 +74,14 @@ bevy panic，本线返回错误（同为大声失败）。
   near/far、ortho area/scaling_mode、viewport、order、clear_color、
   exposure、physical 参数、range、shadow_config、cascade、sun_disk、
   affects_* 等），绝不静默丢弃；ortho 恒报 area/scaling_mode。
-- `notes`：已校准映射（2026-12-30 像素探针，
-  docs/LIGHT_CALIBRATION.md）——lumens→bob watts
-  （`LUMENS_PER_BOB_WATT=276`，1e6 lm→3623 W）、lux→sun power
-  （`LUX_PER_BOB_SUN_POWER=276`，10000 lux→36.2）、ambient
-  brightness→world strength（820，80→0.098）、spot inner→blend
-  （近似）、ortho 取景。旧猜值 10000/3333/80 使直射光约
-  36× 过暗、ambient 约 10× 过亮，已废弃。
+- `notes`：已校准映射（2026-12-30 bob 1.4 正对像素探针
+  复验，docs/LIGHT_CALIBRATION.md）——lumens→bob watts
+  （`LUMENS_PER_BOB_WATT=998`，1e6 lm→1002 W）、lux→sun power
+  （`LUX_PER_BOB_SUN_POWER=998`，10000 lux→10.02）、ambient
+  brightness→world strength（998，80→0.0802）、spot inner→blend
+  （近似）、ortho 取景。首版除数 276/820 因探针平板斜打
+  cos≈0.28 未计入、直射光偏亮 3.6×，已更正废弃；
+  更早猜值 10000/3333/80 约 10× 过暗/过亮。
 - bob `camera(aperture=,focus=)` 单位未核实与 f-stop/米等价，
   PhysicalCameraParameters 只校验+报 dropped，不猜映射。
 - 集合不变量大声失败：bob `camera()`/`world()` 单数——多个 active

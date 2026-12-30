@@ -156,7 +156,7 @@ let () =
      #   glTF/lightmap blocked, board approximated; shadow-\n\
      #   casting is bob path tracing's own.\n\
      # - TonyMcMapface tonemapping + HDR: blocked; Bloom::\n\
-     #   NATURAL wired as bloom=0.15 (bob render(bloom=), own\n\
+     #   NATURAL wired as bloom=0.3 (bob render(bloom=), own\n\
      #   blur/threshold), LED domes use the neon preset.\n\
      # - Arrow/Space focus+mode keys, help text UI: interactive/\n\
      #   UI, blocked/excluded; default Bokeh settings above are\n\
@@ -174,7 +174,7 @@ let () =
      camera=0,-8.25,4.5:0,0,0:45\n\
      light=sun:0.35,0.45,-1:1,0.98,0.94:2.4\n\
      light=area:-3.5,-5,5:0,0,0:0.9,0.95,1:420:6,3.5\n\
-     bloom=0.15\n\
+     bloom=0.3\n\
      aperture=0.18\n\
      focus=7\n";
   List.iter (output_string oc) (List.rev !parts);

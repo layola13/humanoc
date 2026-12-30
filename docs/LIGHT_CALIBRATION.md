@@ -1,11 +1,20 @@
 # 灯光校准表（Bevy 物理单位 → bob power）
 
-2026-12-30 实测校准。旧系数是猜的：sun/point/spot/rect 约
-36× 过暗、ambient 约 10× 过亮，用户肉眼可见与 Bevy 原版
-差别很大。本表是新系数的依据，代码在
+2026-12-30 bob 1.4 复验重测（探针工具
+`tools/calibration_probe.ml`，OCaml 胶水驱动真 bob）。
+**更正**：同日首版校准的除数 276（ambient 820）是错的——
+首版探针平板被光以 cos≈0.28 斜打而未计入，直接光因此
+偏亮 3.6×。本次正对探针（白 matte 板法线正对光源、
+中心 20×20 像素均值、`render(exposure=0, tonemap=none)`、
+sRGB 解码线性）测得 bob power 本身就是物理单位
+（lux/lumens），换算除数 = Bevy 默认曝光因子倒数
+998 = 1.2·2^9.7。bob 1.3.3 官方二进制同探针数值逐位
+相同，确认不是 bob 1.4 变更，是首版探针几何错误。
+旧系数（猜的 3333/10000/80）约 10× 过暗/过亮，
+首版 276 约 3.6× 过亮，本表为现行依据，代码在
 `crates/hb_light/src/bob_pipe.rt`（常量
 `LUX_PER_BOB_SUN_POWER` / `LUMENS_PER_BOB_WATT` /
-`AMBIENT_BRIGHTNESS_PER_WORLD_STRENGTH`）。
+`AMBIENT_BRIGHTNESS_PER_WORLD_STRENGTH`，均为 998）。
 
 ## Bevy 侧（原版参考 ~/workspace/refs/bevy）
 
@@ -29,65 +38,61 @@
   TonyMcMapface。白漫反射正对光源的 tonemap 前线性值
   = illuminance/π × exposure ≈ 3.19e-4 × lux。
 
-## bob 侧实测（bob 1.3.3 像素探针）
+## bob 侧实测（bob 1.4 正对像素探针，2026-12-30 复验）
 
-白 matte 平板、中心 20×20 像素均值、
-`render(exposure=0, tonemap="none")`、sRGB 解码为线性：
+| bob 光源 | 参数 | 线性值 | 拟合 |
+|---|---|---|---|
+| （关） | — | 0.0000 | 黑底真黑 ✓ |
+| sun | power=0.3 / 1 / 3 | 0.0915 / 0.3158 / 0.9323 | ≈ power/π（0.316·p） |
+| point @2m | power=3 / 10 / 30 / 100 | 0.0143 / 0.0581 / 0.1855 / 0.6175 | ≈ power/(4π²d²)（0.00618·p） |
+| spot @2m | power=30 | 0.1846 | 与 point 中心一致 ✓ |
+| area 1×1 @2m | power=10 / 30 | 0.2294 / 0.6834 | ≈3.7× point（Bevy 理论 4，有限尺寸差） |
+| world | strength=0.03 / 0.098 / 0.3 | 0.0265 / 0.0987 / 0.3112 | ≈1.01·strength |
 
-| bob 光源 | 参数 | 中心像素 | 线性值 | 线性/参数 |
-|---|---|---|---|---|
-| sun | power=0.1 | 27.2 | 0.0111 | 0.111 |
-| sun | power=0.3 | 47.8 | 0.0293 | 0.098 |
-| sun | power=1 | 84.4 | 0.0895 | 0.090 |
-| sun | power=3 | 137.1 | 0.2506 | 0.084 |
-| point @2m | power=3 | 20.0 | 0.0070 | 0.00233 |
-| point @2m | power=10 | 37.8 | 0.0192 | 0.00192 |
-| point @2m | power=30 | 64.5 | 0.0521 | 0.00174 |
-| point @2m | power=100 | 112.3 | 0.1630 | 0.00163 |
-| area 1×1 @2m | power=3 | 39.7 | 0.0209 | 0.00698 |
-| area 1×1 @2m | power=10 | 70.9 | 0.0628 | 0.00628 |
-| area 1×1 @2m | power=30 | 117.4 | 0.1792 | 0.00597 |
-| world | strength=0.03 | 41.1 | 0.0223 | 0.742 |
-| world | strength=0.1 | 77.2 | 0.0746 | 0.746 |
-| world | strength=0.3 | 129.3 | 0.2206 | 0.735 |
+即 bob 在 exposure=0 时 power 即物理量：sun 线性 =
+lux/π、point 线性 = lumens/(4π²d²)（= E/π，E =
+lumens/(4πd²)），与 Bevy 公式同形，差的只是 Bevy
+默认曝光因子 1.002e-3。强度梯度全程线性（饱和端
+字节截断除外），开/关探针真黑。
 
-拟合：sun 线性 ≈ 0.088·power；point/spot 线性 ≈
-0.0070·power/d²（spot 中心与 point 实测一致：30W@2m
-68.4 vs 68.5 像素）；area 同 power/d 约 point 的 3.5×
-（与 Bevy rect/point 理论比 4 接近，差为有限尺寸）；
-world 线性 ≈ 0.74·strength。
+默认 render()（无 exposure=）自动压暗复测：sun
+power 1/3 中心字节与 exposure=0 相同（164/222），
+power 10 起压暗（234 vs 248）、30（249 vs 255）——
+自动压暗只咬线性 >~3 的高光，中调校准锚点不受影响。
 
-默认 render()（无 exposure=）的自动压暗另测：sun
-power 3/10/30/100/300 → 115/122/147/187/221 像素，
-高光被压得比 Bevy TonyMcMapface 狠得多。
+## 换算（等 tonemap 前线性辐射率，Bevy 默认曝光）
 
-## 换算（等线性辐射率）
-
-| Bevy 值 | bob 值 | 旧（错）值 |
-|---|---|---|
-| illuminance lux | sun power = lux / 276 | lux / 3333 |
-| intensity lumens（point/spot/rect） | power = lumens / 276 | lumens / 10000 |
-| ambient brightness | world strength = brightness / 820 | brightness / 80 |
+| Bevy 值 | bob 值 | 首版（错） | 猜测旧值 |
+|---|---|---|---|
+| illuminance lux | sun power = lux / 998 | lux / 276（3.6× 亮） | lux / 3333 |
+| intensity lumens（point/spot/rect） | power = lumens / 998 | lumens / 276 | lumens / 10000 |
+| ambient brightness | world strength = brightness / 998 | brightness / 820（1.2× 亮） | brightness / 80 |
 
 锚点对照（白面正对、默认曝光）：
 
 | 场景 | Bevy 线性 | bob 参数 | bob 线性 |
 |---|---|---|---|
-| Directional 默认 10000 lux | 3.19 | sun power=36.2 | ≈3.19（tonemap 后 bob 更暗，高光压缩差） |
-| Directional overcast 1000 lux | 0.319 | sun power=3.62 | ≈0.32 |
-| Point 默认 1e6 lm @2m | 6.36 | power=3623 | ≈6.3 |
-| Point 100000 lm @2m | 0.636 | power=362 | ≈0.63 |
-| Ambient 默认 80 | ≈0.072 | world strength=0.098 | ≈0.072 |
+| Directional 默认 10000 lux | 3.19 | sun power=10.02 | 3.19（自动压暗/tonemap 后更暗） |
+| Directional overcast 1000 lux | 0.319 | sun power=1.002 | 0.316（实测 p=1） |
+| Point 默认 1e6 lm @2m | 6.36 | power=1002 | ≈6.2 |
+| Point 100000 lm @2m | 0.636 | power=100.2 | 0.62（实测 p=100） |
+| Ambient 默认 80 | 0.080 | world strength=0.0802 | ≈0.081 |
 
 非默认曝光：Bevy Exposure ev100 每降 1 档全场 ×2，
 bob 侧等价于所有 power ×2^(9.7-ev100)，或 project
 `exposure=` 加 (9.7-ev100) 档（如 lighting 例物理相机
-f/1、1/125、ISO100 → ev100=6.97 → exposure=2.73）。
+f/1、1/125、ISO100 → ev100=6.97 → exposure=2.73，
+power 仍按 /998）。
+
+已按 998 修正的示例：lighting（100.2 W / sun 1.002 /
+ambient 0.2004）、spotlight（40.08 W / 0.02）、
+rect_light（100.2/801.6 W / 0.0802）、3d_scene
+（1002 W / 0.0802）；Extract 等价逐例复验。
 
 ## 已知残差 / blocked（不冒充）
 
-- 高光：bob 默认 tonemap + 自动曝光压缩远强于
-  TonyMcMapface，>~3000 lux 或近距离 cinema 灯在 bob
+- 高光：bob 默认 tonemap（ACES）+ 自动曝光压缩强于
+  TonyMcMapface，>~10000 lux 或近距离 cinema 灯在 bob
   里不会像 Bevy 那样冲白；中调量级一致。project
   `exposure=` 定档可关自动压暗（lighting 例已用）。
 - range 硬截断：bob light() 无 range 参数，>range 处
@@ -98,13 +103,16 @@ f/1、1/125、ISO100 → ev100=6.97 → exposure=2.73）。
   background=color:strength 承载 ambient 时背景色被
   ambient 色污染（Bevy ClearColor 与 ambient 分离），
   近似登记；不设 background 时 bob 默认 world
-  （strength≈1）相当于 ambient brightness≈820，
-  比 Bevy 默认 80 亮约 10×，凡 Bevy 例无 ambient
+  （strength≈1）相当于 ambient brightness≈998，
+  比 Bevy 默认 80 亮约 12×，凡 Bevy 例无 ambient
   说明的都应显式给 background。
 - spot cone：blend=(outer-inner)/outer 近似 Bevy 的
   attenuation² 曲线，锥形不完全一致。
 - SunDisk / gobos / volumetric / light probe 强度：
   bob 无对应面，blocked（hb_light dropped 登记）。
+- 其余示例的硬编码灯功率多为 bob 原生手调值（非
+  Bevy 物理量换算），未逐例按 998 重算；只有上列
+  四例与 hb_light 换算层是校准口径。
 
 ## 负向探针
 
@@ -112,4 +120,5 @@ hb_light validate 大声拒绝：负 illuminance/intensity/
 brightness、NaN、超物理上限（illuminance>2e6 lux、
 intensity>1e9 lm、brightness>1e5、range>1000、
 radius>10、rect 边>100）。project 形 power 上限
-1e6 W（scene_spec MAX_LIGHT_POWER）不变。
+1e6 W（scene_spec MAX_LIGHT_POWER）不变。探针关灯
+（无 light 行 + 黑 world）中心线性 0.0000。

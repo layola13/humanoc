@@ -135,13 +135,25 @@ bloom_3d 已按此修正：`bloom=0.3`，mat= emissive
   真光源，Bevy emissive 不照亮他人；Karis 缩放同时
   把这项压小，`--fast` 验收口径下不显。
 
-## 待同步的旧示例（本线未改，登记）
+## bob 1.4 复验（2026-12-30，tools/calibration_probe.ml bloom）
 
-下列示例仍写校准前的值（多为 NATURAL → 0.15），按新
-换算应为 0.3（mesh_ray_cast 的 0.1、animation_events
-的 0.4 需先核对其原版 intensity 再换算）；改动涉及
-各自 main.rt/gen.ml/.humanoc 三件套 + 重渲染 verify，
-留待各示例线或后续小节：contact_shadows、
-depth_of_field、fog_volumes、pan_orbit_camera_cad、
-scrolling_fog、volumetric_fog、mesh_ray_cast、
-animation_events。
+同探针场景重测与上表逐项吻合（1.4 未改 bloom 通道）：
+E=1 任意 k 零晕（core 198.4）；E=5 k=0/0.15/0.3/0.8
+近晕 0/17.4/33.1/70.1；E=40.5（蓝 150 的 Karis 有效值）
+k=0.3 近晕 144.1、45–90px 5.4；E=150 k=0.15/0.3 近晕
+181.0/213.6；90px 以外恒 0。k=0 时 core 228.7（E=40.5）
+为自动压暗，k>0 后 core 回升至 254——bloom 通道在
+压暗前取 excess，登记为观感残差。NATURAL k=0.30
+维持不变。
+
+## 旧示例同步（2026-12-30 已改）
+
+原登记的校准前旧值已全部同步（main.rt/gen.ml/.humanoc
+三件套，Extract 等价复验；预览图待 Action 重渲回仓）：
+contact_shadows、depth_of_field、pan_orbit_camera_cad、
+scrolling_fog、volumetric_fog 由 0.15 → 0.3（原版
+Bloom::default/NATURAL，intensity 0.15）；mesh_ray_cast
+由 0.1 → 0.3（原版 Bloom::default）；animation_events
+由 0.4 → 0.8（原版 intensity=0.4 的 NATURAL 变体，
+k=2·0.4）。fog_volumes 原版无 Bloom、仓内亦无 bloom=
+行，自登记表移除。

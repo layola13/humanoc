@@ -33,7 +33,7 @@
    refraction, far more visible than upstream), no HDR
    gradient colours (segment red fades 1.0 -> 0.35 along
    the bounce index instead of brightness 11 -> 1.16;
-   bloom=0.1 approximates Bloom::default), no
+   bloom=0.3 approximates Bloom::default), no
    TonyMcMapface tonemapping, no black clear colour
    (matte-black backdrop sphere r=8 stands in, bloom
    precedent). Gizmo 1px lines are 0.01-section neon
@@ -132,7 +132,7 @@ let header = {|
 # green cursor ray absent; alpha-0.01 walls are thin
 # glass slabs (more visible, real refraction); HDR
 # gradient brightness 11->1.16 baked as red fade
-# 1.0->0.35, bloom=0.1 for Bloom::default;
+# 1.0->0.35, bloom=0.3 for Bloom::default;
 # TonyMcMapface blocked (exposure=2 compensates the
 # HDR-to-LDR loss); black clear -> matte-black
 # backdrop sphere r=8. Gizmo lines are 0.01 neon bars,
@@ -150,7 +150,7 @@ rig=none
 ground=false
 camera=1.5,-1.5,1.5:0,0,0:45
 light=sun:0.199,0.975,-0.099:1,1,1:1
-bloom=0.1
+bloom=0.3
 exposure=2
 |}
 
