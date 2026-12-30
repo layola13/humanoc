@@ -1,0 +1,407 @@
+// Named construction surface: build_named(shape, params)
+// where params is "k=v,k=v" (vectors as "a:b:c", since commas
+// separate pairs). This is the surface hb_cli `geometry`
+// exposes to example gen.ml glue, so every key is validated:
+// unknown shape, unknown key, duplicate key, malformed value
+// and out-of-range dimension all fail loudly with the shape
+// and key named. Defaults are the bevy defaults pinned in
+// solids.rt / flat.rt; an empty params string builds the
+// default mesh (selftest pins build_named(name,"") counts
+// against the registry default builders).
+//
+// Keys per shape (all optional):
+//   cuboid            size=x:y:z (full size)
+//   sphere-uv         radius, sectors, stacks
+//   sphere-ico        radius, subdivisions
+//   capsule           radius, half_length, longitudes, latitudes
+//   cylinder          radius, half_height, resolution, segments
+//   cone              radius, height, resolution
+//   conical-frustum   radius_bottom, radius_top, height,
+//                     resolution, segments
+//   torus             minor_radius, major_radius,
+//                     major_resolution, minor_resolution
+//   tetrahedron       (default vertices only)
+//   plane             size=x:z (full), subdivisions_x/z
+//   circle            radius, resolution
+//   annulus           inner_radius, outer_radius, resolution
+//   triangle          a=x:y:z, b=x:y:z, c=x:y:z
+//   rectangle         size=x:y (full)
+//   ellipse           half_size=x:y, resolution
+//   regular-polygon   radius, sides, phase
+//   capsule2d         radius, half_length, resolution
+//   triangle2d        a=x:y, b=x:y, c=x:y (CCW)
+//   extrusion         profile=circle|ellipse|rectangle|
+//                     regular-polygon|capsule2d|triangle2d|
+//                     annulus, half_depth, plus the profile's
+//                     own keys above
+
+use crate::flat;
+use crate::mesh::{geo_err, geo_err_named, GeoResult, GeometryMesh};
+use crate::solids;
+use hb_math::vec3::vec3;
+use hb_shape::primitives3d::{
+    Capsule3d, Cone, ConicalFrustum, Cuboid, Cylinder, Sphere, Torus,
+    Triangle3d,
+};
+
+#[derive(Drop)]
+struct Params {
+    entries: Vec<(String, String)>,
+    used: Vec<bool>,
+    shape: String,
+}
+
+impl Params {
+    fn parse(shape: &str, text: &str) -> GeoResult<Params> {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        if !text.is_empty() {
+            for pair in text.split(',') {
+                let mut parts = pair.split('=');
+                let key = match parts.next() {
+                    Some(k) if !k.is_empty() => k,
+                    _ => {
+                        return Err(geo_err_named(
+                            "malformed params (want k=v,k=v)",
+                            pair,
+                        ))
+                    }
+                };
+                let value = match parts.next() {
+                    Some(v) if !v.is_empty() => v,
+                    _ => {
+                        return Err(geo_err_named(
+                            "param needs a value",
+                            key,
+                        ))
+                    }
+                };
+                if parts.next().is_some() {
+                    return Err(geo_err_named("malformed param", pair));
+                }
+                let mut i = 0;
+                while i < entries.len() {
+                    if entries[i].0.as_str() == key {
+                        return Err(geo_err_named("duplicate param", key));
+                    }
+                    i += 1;
+                }
+                let mut k = String::new();
+                k.push_str(key);
+                let mut v = String::new();
+                v.push_str(value);
+                entries.push((k, v));
+            }
+        }
+        let mut used: Vec<bool> = Vec::new();
+        let mut i = 0;
+        while i < entries.len() {
+            used.push(false);
+            i += 1;
+        }
+        let mut shape_name = String::new();
+        shape_name.push_str(shape);
+        Ok(Params { entries, used, shape: shape_name })
+    }
+
+    fn raw(&mut self, key: &str) -> Option<String> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].0.as_str() == key {
+                self.used[i] = true;
+                return Some(self.entries[i].1.clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn f32(&mut self, key: &str, default: f32) -> GeoResult<f32> {
+        match self.raw(key) {
+            None => Ok(default),
+            Some(v) => match v.as_str().parse::<f32>() {
+                Ok(x) if x.is_finite() => Ok(x),
+                _ => Err(self.bad_value(key, v.as_str())),
+            },
+        }
+    }
+
+    fn u32(&mut self, key: &str, default: u32) -> GeoResult<u32> {
+        match self.raw(key) {
+            None => Ok(default),
+            Some(v) => match v.as_str().parse::<u32>() {
+                Ok(x) => Ok(x),
+                _ => Err(self.bad_value(key, v.as_str())),
+            },
+        }
+    }
+
+    fn vec(&mut self, key: &str, default: &[f32]) -> GeoResult<Vec<f32>> {
+        match self.raw(key) {
+            None => {
+                let mut out: Vec<f32> = Vec::new();
+                let mut i = 0;
+                while i < default.len() {
+                    out.push(default[i]);
+                    i += 1;
+                }
+                Ok(out)
+            }
+            Some(v) => {
+                let mut out: Vec<f32> = Vec::new();
+                for part in v.split(':') {
+                    match part.parse::<f32>() {
+                        Ok(x) if x.is_finite() => out.push(x),
+                        _ => return Err(self.bad_value(key, v.as_str())),
+                    }
+                }
+                if out.len() != default.len() {
+                    return Err(self.bad_value(key, v.as_str()));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn text(&mut self, key: &str, default: &str) -> String {
+        match self.raw(key) {
+            None => {
+                let mut out = String::new();
+                out.push_str(default);
+                out
+            }
+            Some(v) => v,
+        }
+    }
+
+    fn bad_value(&self, key: &str, value: &str) -> String {
+        let mut msg = String::new();
+        msg.push_str("bad value for ");
+        msg.push_str(self.shape.as_str());
+        msg.push_str(" param ");
+        msg.push_str(key);
+        msg.push_str("=");
+        msg.push_str(value);
+        geo_err(msg.as_str())
+    }
+
+    fn finish(&self) -> GeoResult<()> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if !self.used[i] {
+                let mut msg = String::new();
+                msg.push_str("unknown param for ");
+                msg.push_str(self.shape.as_str());
+                msg.push_str(": ");
+                msg.push_str(self.entries[i].0.as_str());
+                return Err(geo_err(msg.as_str()));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Build a registered primitive by name with k=v params.
+/// The mesh is validated before return.
+pub fn build_named(shape: &str, params: &str) -> GeoResult<GeometryMesh> {
+    let mut p = Params::parse(shape, params)?;
+    let mesh = match shape {
+        "cuboid" => {
+            let size = p.vec("size", &[1.0, 1.0, 1.0])?;
+            let shape = Cuboid::from_size(vec3(size[0], size[1], size[2]))
+                .ok_or_else(|| geo_err("cuboid size must be finite"))?;
+            solids::cuboid_mesh(shape)?
+        }
+        "sphere-uv" => {
+            let radius = p.f32("radius", 0.5)?;
+            let sectors = p.u32("sectors", 32)?;
+            let stacks = p.u32("stacks", 18)?;
+            solids::sphere_uv_mesh(sphere(radius)?, sectors, stacks)?
+        }
+        "sphere-ico" => {
+            let radius = p.f32("radius", 0.5)?;
+            let subdivisions = p.u32("subdivisions", 2)?;
+            solids::sphere_ico_mesh(sphere(radius)?, subdivisions)?
+        }
+        "capsule" => {
+            let radius = p.f32("radius", 0.5)?;
+            let half_length = p.f32("half_length", 0.5)?;
+            let longitudes = p.u32("longitudes", 32)?;
+            let latitudes = p.u32("latitudes", 16)?;
+            let shape = Capsule3d::new(radius, half_length)
+                .ok_or_else(|| geo_err("capsule dimensions must be >= 0"))?;
+            solids::capsule_mesh(shape, longitudes, latitudes)?
+        }
+        "cylinder" => {
+            let radius = p.f32("radius", 0.5)?;
+            let half_height = p.f32("half_height", 0.5)?;
+            let resolution = p.u32("resolution", 32)?;
+            let segments = p.u32("segments", 1)?;
+            let shape = Cylinder::new(radius, half_height)
+                .ok_or_else(|| geo_err("cylinder dimensions must be >= 0"))?;
+            solids::cylinder_mesh(shape, resolution, segments)?
+        }
+        "cone" => {
+            let radius = p.f32("radius", 0.5)?;
+            let height = p.f32("height", 1.0)?;
+            let resolution = p.u32("resolution", 32)?;
+            let shape = Cone::new(radius, height)
+                .ok_or_else(|| geo_err("cone dimensions must be >= 0"))?;
+            solids::cone_mesh(shape, resolution)?
+        }
+        "conical-frustum" => {
+            let radius_bottom = p.f32("radius_bottom", 0.5)?;
+            let radius_top = p.f32("radius_top", 0.25)?;
+            let height = p.f32("height", 0.5)?;
+            let resolution = p.u32("resolution", 32)?;
+            let segments = p.u32("segments", 1)?;
+            let shape = ConicalFrustum::new(radius_bottom, radius_top, height)
+                .ok_or_else(|| geo_err("frustum dimensions must be >= 0"))?;
+            solids::conical_frustum_mesh(shape, resolution, segments)?
+        }
+        "torus" => {
+            let minor = p.f32("minor_radius", 0.25)?;
+            let major = p.f32("major_radius", 0.75)?;
+            let major_res = p.u32("major_resolution", 32)?;
+            let minor_res = p.u32("minor_resolution", 24)?;
+            let shape = Torus::new(minor, major)
+                .ok_or_else(|| geo_err("torus radii must be >= 0"))?;
+            solids::torus_mesh(shape, major_res, minor_res)?
+        }
+        "tetrahedron" => solids::tetrahedron_default()?,
+        "plane" => {
+            let size = p.vec("size", &[1.0, 1.0])?;
+            let sub_x = p.u32("subdivisions_x", 0)?;
+            let sub_z = p.u32("subdivisions_z", 0)?;
+            flat::plane_mesh(size[0] * 0.5, size[1] * 0.5, sub_x, sub_z)?
+        }
+        "circle" => {
+            let radius = p.f32("radius", 0.5)?;
+            let resolution = p.u32("resolution", 32)?;
+            flat::circle_mesh(radius, resolution)?
+        }
+        "annulus" => {
+            let inner = p.f32("inner_radius", 0.5)?;
+            let outer = p.f32("outer_radius", 1.0)?;
+            let resolution = p.u32("resolution", 32)?;
+            flat::annulus_mesh(inner, outer, resolution)?
+        }
+        "triangle" => {
+            let a = p.vec("a", &[0.0, 0.5, 0.0])?;
+            let b = p.vec("b", &[-0.5, -0.5, 0.0])?;
+            let c = p.vec("c", &[0.5, -0.5, 0.0])?;
+            let shape = Triangle3d::new([
+                vec3(a[0], a[1], a[2]),
+                vec3(b[0], b[1], b[2]),
+                vec3(c[0], c[1], c[2]),
+            ])
+            .ok_or_else(|| geo_err("triangle vertices must be finite"))?;
+            flat::triangle_mesh(shape)?
+        }
+        "rectangle" => {
+            let size = p.vec("size", &[1.0, 1.0])?;
+            flat::rectangle_mesh(size[0] * 0.5, size[1] * 0.5)?
+        }
+        "ellipse" => {
+            let half = p.vec("half_size", &[1.0, 0.5])?;
+            let resolution = p.u32("resolution", 32)?;
+            flat::ellipse_mesh(half[0], half[1], resolution)?
+        }
+        "regular-polygon" => {
+            let radius = p.f32("radius", 0.5)?;
+            let sides = p.u32("sides", 6)?;
+            let phase = p.f32("phase", solids::PI * 0.5)?;
+            flat::regular_polygon_mesh(radius, sides, phase)?
+        }
+        "capsule2d" => {
+            let radius = p.f32("radius", 0.5)?;
+            let half_length = p.f32("half_length", 0.5)?;
+            let resolution = p.u32("resolution", 16)?;
+            flat::capsule2d_mesh(radius, half_length, resolution)?
+        }
+        "triangle2d" => {
+            let a = p.vec("a", &[0.0, 0.5])?;
+            let b = p.vec("b", &[-0.5, -0.5])?;
+            let c = p.vec("c", &[0.5, -0.5])?;
+            flat::triangle2d_mesh([[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]])?
+        }
+        "extrusion" => build_extrusion(&mut p)?,
+        _ => return Err(geo_err_named("unknown primitive", shape)),
+    };
+    p.finish()?;
+    mesh.validate()?;
+    Ok(mesh)
+}
+
+fn sphere(radius: f32) -> GeoResult<Sphere> {
+    Sphere::new(radius)
+        .ok_or_else(|| geo_err("sphere radius must be >= 0"))
+}
+
+fn build_extrusion(p: &mut Params) -> GeoResult<GeometryMesh> {
+    let profile = p.text("profile", "circle");
+    let half_depth = p.f32("half_depth", 0.5)?;
+    match profile.as_str() {
+        "circle" => {
+            let radius = p.f32("radius", 0.5)?;
+            let resolution = p.u32("resolution", 32)?;
+            flat::extrude_profile_mesh(
+                &flat::circle_profile(radius, resolution)?,
+                half_depth,
+            )
+        }
+        "ellipse" => {
+            let half = p.vec("half_size", &[0.5, 0.25])?;
+            let resolution = p.u32("resolution", 32)?;
+            flat::extrude_profile_mesh(
+                &flat::ellipse_profile(half[0], half[1], resolution)?,
+                half_depth,
+            )
+        }
+        "rectangle" => {
+            let size = p.vec("size", &[1.0, 1.0])?;
+            flat::extrude_profile_mesh(
+                &flat::rectangle_profile(size[0] * 0.5, size[1] * 0.5)?,
+                half_depth,
+            )
+        }
+        "regular-polygon" => {
+            let radius = p.f32("radius", 0.5)?;
+            let sides = p.u32("sides", 6)?;
+            let phase = p.f32("phase", solids::PI * 0.5)?;
+            flat::extrude_profile_mesh(
+                &flat::regular_polygon_profile(radius, sides, phase)?,
+                half_depth,
+            )
+        }
+        "capsule2d" => {
+            let radius = p.f32("radius", 0.5)?;
+            let half_length = p.f32("half_length", 0.5)?;
+            let resolution = p.u32("resolution", 16)?;
+            flat::extrude_profile_mesh(
+                &flat::capsule2d_profile(radius, half_length, resolution)?,
+                half_depth,
+            )
+        }
+        "triangle2d" => {
+            let a = p.vec("a", &[0.0, 0.5])?;
+            let b = p.vec("b", &[-0.5, -0.5])?;
+            let c = p.vec("c", &[0.5, -0.5])?;
+            flat::extrude_profile_mesh(
+                &flat::triangle2d_profile([
+                    [a[0], a[1]],
+                    [b[0], b[1]],
+                    [c[0], c[1]],
+                ])?,
+                half_depth,
+            )
+        }
+        "annulus" => {
+            let inner = p.f32("inner_radius", 0.25)?;
+            let outer = p.f32("outer_radius", 0.5)?;
+            let resolution = p.u32("resolution", 32)?;
+            flat::extrude_annulus_mesh(inner, outer, resolution, half_depth)
+        }
+        _ => Err(geo_err_named("unknown extrusion profile", profile.as_str())),
+    }
+}

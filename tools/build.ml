@@ -63,6 +63,8 @@ let hb_crates = [
   ("hb_color", "crates/hb_color/src/lib.rt", ["core"; "std"]);
   ("hb_shader", "crates/hb_shader/src/lib.rt", ["core"; "std"]);
   ("hb_shape", "crates/hb_shape/src/lib.rt", ["core"; "std"; "hb_math"]);
+  ("hb_geometry", "crates/hb_geometry/src/lib.rt",
+   ["core"; "std"; "hb_math"; "hb_shape"]);
   ("hb_gizmos", "crates/hb_gizmos/src/lib.rt",
    ["core"; "std"; "hb_math"; "hb_shape"]);
   ("hb_picking", "crates/hb_picking/src/lib.rt",
@@ -77,7 +79,7 @@ let hb_crates = [
     "hb_camera"; "hb_light"; "hb_mesh"; "hb_material"; "hb_pbr";
     "hb_core_pipeline"; "hb_post_process"; "hb_scene"; "hb_gltf";
     "hb_image"; "hb_color"; "hb_shader"; "hb_shape"; "hb_gizmos";
-    "hb_picking"; "hb_audio"; "hb_input"]);
+    "hb_picking"; "hb_audio"; "hb_input"; "hb_geometry"]);
 ]
 
 (* bob is Rattle too (bob/ submodule, read-only): its BUILD.bazel
