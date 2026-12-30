@@ -22,6 +22,11 @@
      ocaml tools/humanoc.ml example <name>
        [--size WxH] [--frames N] [--fps F] [--out DIR]
        [--bob PATH] [--hb-cli PATH] [--skip-build]
+       [--no-fast] [--spp N]
+   example renders --fast by default; --no-fast/--spp select
+   the full path tracer for examples whose registered render
+   needs it (depth_of_field lens blur, verify fail-closes
+   under --fast).
    example is the one-chain entry: OCaml compiles the Rattle
    Bevy framework (tools/build.ml hb_cli) and bob itself
    (tools/build.ml bob, from the bob/ submodule), then
@@ -494,7 +499,7 @@ let cmd_render bob hb_cli project out_dir fast preview spp size
    crates lines) stops the chain before any stale binary or
    stale gif can pose as fresh evidence. *)
 let cmd_example bob hb_cli name out_dir size frames fps
-    skip_build bob_explicit hb_explicit =
+    skip_build bob_explicit hb_explicit no_fast spp =
   let root = repo_root () in
   let main_rt =
     Filename.concat root ("examples/" ^ name ^ "/main.rt") in
@@ -553,11 +558,15 @@ let cmd_example bob hb_cli name out_dir size frames fps
         Filename.concat root ("build/examples_rattle_render/" ^ name)
   in
   run_stage "ocaml examples_rattle/build_example.ml"
-    [ "ocaml"; "examples_rattle/build_example.ml"; name; "--render";
-      "--size"; Printf.sprintf "%dx%d" w h;
-      "--frames"; string_of_int frames;
-      "--fps"; string_of_int fps;
-      "--bob"; bob; "--hb-cli"; hb_cli; "--out"; render_dir ];
+    ([ "ocaml"; "examples_rattle/build_example.ml"; name; "--render";
+       "--size"; Printf.sprintf "%dx%d" w h;
+       "--frames"; string_of_int frames;
+       "--fps"; string_of_int fps;
+       "--bob"; bob; "--hb-cli"; hb_cli; "--out"; render_dir ]
+     @ (if no_fast then [ "--no-fast" ] else [])
+     @ (match spp with
+        | Some n -> [ "--spp"; string_of_int n ]
+        | None -> []));
   let gif = Filename.concat render_dir (name ^ ".gif") in
   if not (file_exists gif) then
     fail 1 "example chain reported ok but wrote no %s" gif;
@@ -593,6 +602,7 @@ let () =
   let fps = ref None in
   let render_name = ref None in
   let skip_build = ref false in
+  let no_fast = ref false in
   let set_once what slot value =
     match !slot with
     | Some _ -> fail 2 "duplicate flag: %s" what
@@ -666,6 +676,7 @@ let () =
     | "--render" :: v :: rest ->
         set_once "--render" render_name v; parse rest
     | "--skip-build" :: rest -> set_bool "--skip-build" skip_build; parse rest
+    | "--no-fast" :: rest -> set_bool "--no-fast" no_fast; parse rest
     | [ ("--bob" | "--hb-cli" | "--project" | "--out" | "--spp" | "--size"
          | "--frames" | "--fps" | "--render") as f ] ->
         fail 2 "flag needs a value: %s" f
@@ -735,10 +746,14 @@ let () =
   if command = "example" && !project <> None then
     fail 2 "--project does not apply to example (name selects examples/<name>)";
   if command = "example"
-     && (!preview || !spp <> None || !render_name <> None)
+     && (!preview || !render_name <> None)
   then
-    fail 2 "--preview/--spp/--render do not apply to example \
-            (video is --fast <name>.gif; use render for stills)";
+    fail 2 "--preview/--render do not apply to example \
+            (video is <name>.gif; use render for stills)";
+  if command = "example" && !fast && (!no_fast || !spp <> None) then
+    fail 2 "--fast conflicts with --no-fast/--spp";
+  if command <> "example" && !no_fast then
+    fail 2 "--no-fast only applies to example (render is non-fast by default)";
   if command <> "example" && !skip_build then
     fail 2 "--skip-build only applies to example";
   if command <> "render" && command <> "example"
@@ -773,4 +788,5 @@ let () =
         (match !fps with Some f -> f | None -> 30)
         !skip_build (!bob_flag <> None || getenv_nonempty "BOB" <> None)
         (!hb_flag <> None || getenv_nonempty "HB_CLI" <> None)
+        (!no_fast || !spp <> None) !spp
   | _ -> fail 2 "%s" usage

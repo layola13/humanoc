@@ -7,7 +7,17 @@
    Usage (from repo root):
      ocaml examples_rattle/build_example.ml <name> [--render] [--selftest]
        [--size WxH] [--frames N] [--fps F] [--bob PATH]
-       [--hb-cli PATH] [--out DIR]
+       [--hb-cli PATH] [--out DIR] [--no-fast] [--spp N]
+   --no-fast/--spp are for examples whose registered render is
+   the full path tracer (depth_of_field: --fast draws no lens
+   blur and verify fail-closes); default stays --fast.
+   The committed project is examples/<name>/<name>.humanoc when
+   present, else the sole *.humanoc in the directory (the ecs_*
+   examples drop the ecs_ prefix: ecs_callbacks/callbacks.humanoc);
+   zero or several candidates fail loudly. gen.ml runs with
+   $HB_CLI set to the resolved hb_cli (absolute), so geometry
+   glue (tools/geometry.ml) spawns the same binary the render
+   verify uses, never a stale ../../build/hb_cli guess.
    Video parameters are validated here, before any compile, and
    passed through to tools/humanoc.ml render, which spawns bob
    eval with --size/--frames/--fps and verify-checks its output.
@@ -68,6 +78,28 @@ let run_in dir argv =
   in
   let code = Sys.command cmd in
   if code <> 0 then fail "command failed (%d) in %s" code dir
+
+(* run_in with extra environment assignments (HB_CLI for gen.ml). *)
+let run_in_env dir env argv =
+  Printf.printf "+ (cd %s && %s %s)\n%!" dir
+    (String.concat " "
+       (List.map (fun (k, v) -> k ^ "=" ^ v) env))
+    (String.concat " " argv);
+  let cmd =
+    "cd " ^ Filename.quote dir ^ " && "
+    ^ String.concat " "
+        (List.map
+           (fun (k, v) -> k ^ "=" ^ Filename.quote v)
+           env)
+    ^ " " ^ String.concat " " (List.map Filename.quote argv)
+  in
+  let code = Sys.command cmd in
+  if code <> 0 then fail "command failed (%d) in %s" code dir
+
+let absolute path =
+  if Filename.is_relative path then
+    Filename.concat (Sys.getcwd ()) path
+  else path
 
 let read_lines path =
   let ic = open_in path in
@@ -257,6 +289,8 @@ let () =
   let bob = ref None in
   let hb_cli = ref None in
   let out = ref None in
+  let fast = ref true in
+  let spp = ref None in
   let name = ref None in
   let set_once what slot v =
     match !slot with
@@ -276,8 +310,12 @@ let () =
     | "--bob" :: v :: rest -> set_once "--bob" bob v; parse rest
     | "--hb-cli" :: v :: rest -> set_once "--hb-cli" hb_cli v; parse rest
     | "--out" :: v :: rest -> set_once "--out" out v; parse rest
+    | "--no-fast" :: rest -> fast := false; render := true; parse rest
+    | "--spp" :: v :: rest ->
+        spp := Some (parse_bounded "--spp" 1 65536 v);
+        fast := false; render := true; parse rest
     | [ ("--size" | "--frames" | "--fps" | "--bob" | "--hb-cli"
-         | "--out") as f ] ->
+         | "--out" | "--spp") as f ] ->
         fail "flag needs a value: %s" f
     | arg :: rest ->
         if String.length arg > 0 && arg.[0] = '-' then
@@ -301,9 +339,26 @@ let () =
     fail "example name must be a plain [a-z0-9_-] name: %s" name;
   let example_dir = Filename.concat "examples" name in
   let main_rt = Filename.concat example_dir "main.rt" in
-  let committed = Filename.concat example_dir (name ^ ".humanoc") in
   if not (Sys.file_exists main_rt) then
     fail "%s not found (run from repo root; flagship examples only)" main_rt;
+  (* Committed project: <name>.humanoc, else the sole *.humanoc
+     in the directory (ecs_callbacks/callbacks.humanoc shape). *)
+  let committed =
+    let named = Filename.concat example_dir (name ^ ".humanoc") in
+    if Sys.file_exists named then named
+    else
+      let candidates =
+        Sys.readdir example_dir |> Array.to_list
+        |> List.filter (fun f -> Filename.check_suffix f ".humanoc")
+        |> List.sort String.compare
+      in
+      match candidates with
+      | [ only ] -> Filename.concat example_dir only
+      | [] -> fail "no .humanoc project in %s" example_dir
+      | many ->
+          fail "several .humanoc projects in %s (%s); name one %s.humanoc"
+            example_dir (String.concat ", " many) name
+  in
   let out_dir = Filename.concat "build/examples_rattle" name in
   run [ "mkdir"; "-p"; out_dir ];
   let binary = Filename.concat out_dir name in
@@ -356,8 +411,19 @@ let () =
   Printf.printf
     "equivalence ok: %s extracted == committed %s (%d semantic lines)\n%!"
     name committed (List.length got);
-  (* 4. Regenerate GLB parts and stage them beside the extract. *)
-  run_in example_dir [ "ocaml"; "gen.ml" ];
+  (* 4. Regenerate GLB parts and stage them beside the extract.
+     gen.ml geometry glue spawns $HB_CLI (tools/geometry.ml):
+     hand it the same hb_cli the render verify will use --
+     the explicit --hb-cli, else build/hb_cli when present. *)
+  let gen_env =
+    match !hb_cli with
+    | Some p -> [ ("HB_CLI", absolute p) ]
+    | None ->
+        if Sys.file_exists "build/hb_cli" then
+          [ ("HB_CLI", absolute "build/hb_cli") ]
+        else []
+  in
+  run_in_env example_dir gen_env [ "ocaml"; "gen.ml" ];
   let staged = ref 0 in
   Array.iter
     (fun f ->
@@ -382,11 +448,15 @@ let () =
     run
       ([ "ocaml"; "tools/humanoc.ml"; "render";
          "--project"; extracted;
-         "--out"; render_dir;
-         "--fast"; "--size"; Printf.sprintf "%dx%d" w h;
-         "--frames"; string_of_int !frames;
-         "--fps"; string_of_int !fps;
-         "--render"; name ^ ".gif" ]
+         "--out"; render_dir ]
+       @ (if !fast then [ "--fast" ] else [])
+       @ (match !spp with
+          | Some n -> [ "--spp"; string_of_int n ]
+          | None -> [])
+       @ [ "--size"; Printf.sprintf "%dx%d" w h;
+           "--frames"; string_of_int !frames;
+           "--fps"; string_of_int !fps;
+           "--render"; name ^ ".gif" ]
        @ (match !bob with Some p -> [ "--bob"; p ] | None -> [])
        @ (match !hb_cli with Some p -> [ "--hb-cli"; p ] | None -> []));
     Printf.printf "render ok: %s/%s.gif (bob verify line above)\n%!"
