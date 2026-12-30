@@ -1,57 +1,27 @@
-(* Human full (line 8 integration): ONE complete character
-   assembled from the landed human examples through the
-   existing project form only (part= + mat= + rig=custom;
-   no project parsing changed, no shared code touched).
-   Reuse, not reimplementation: sibling generators run with
-   cwd = this directory, variant A of each translated onto
-   one body, contrast variants deleted:
-     clothing  hb_cli solve-human body A + mhclo garment,
-       baked x=-0.65 -> x=0.
-     eye       procedural parts, left set on both eyes,
-       fixation = camera distance (env overrides pass).
-     hair      groom-bake A on mannequin bust -> scalp
-       ellipsoid fitted to the measured cranium.
-     face_parts teeth/gum/tongue/brow/lash/beard/
-       moustache (+grey parts) variant A, registry+solve
-       in hb_plugins_face (HUMANOC_FACE_A overrides pass);
-       mannequin face/nose/lips/eyes/cavity not taken
-       (body + eye parts already there).
-     human_rig 23 core bones from CC0 rig.default.json,
-       uniformly scaled to body height, wave clip.
-   Placement fitted, not eyeballed (eye method:
-   docs/tracks/line-eye-fitting.md): eye centre from rig
-   landmark + socket raycast; scalp from cranium bbox;
-   face parts scaled by fitted-IPD/mannequin-IPD about the
-   eye centre in x/z, and y skin-projected: a measured
-   body front-depth grid (8mm, raycast) plus each vertex's
-   depth offset from the mannequin panel, so brow/lash/
-   beard/moustache roots sit on the measured skin and
-   teeth/gum/tongue sit 14mm behind it (inside the closed
-   mouth). All measurements print; implausible fails loud.
-   Bind: body/garment whole-pose (automatic weights),
-   hair/eye/face parts rigid on head bone, ground root.
-   BLOCKED / approximation (mirrored in .humanoc):
-   body fixed to clothing A (no parameter env, garment
-   anchor-fitted to A); hair coverage/curl keys not
-   consumed by groom-bake, strand roots not re-solved on
-   scalp, fur()/dynamics blocked; eye bones not declared,
-   gaze fixation-aimed, texture/blink blocked, lid
-   asymmetry inherited; rig 23-bone core (no fingers/toes/
-   face/jaw bones -- face parts bind head, jaw_open clip
-   of face_parts cannot play here), explicit skin weights
-   blocked (automatic weights), garment follows by
-   automatic weights not mhclo anchors, cloth sim blocked;
-   teeth/tongue assembled but occluded by the closed
-   mouth (no mouth-opening morph surface); face-part
-   normals not re-derived after skin projection; Extract/
-   ECS parametric build not consumed by project form.
-   Data CC0 read-only ($MPFB_DATA); GPL code none.
-   Generated .glb gitignored; human_full.humanoc rewritten
-   identically every run. Run (480p 5s video):
-     ocaml tools/humanoc.ml render --project
-       examples/human_full/human_full.humanoc --out
-       build/examples/human_full --fast --size 854x480
-       --frames 150 --fps 30 --render human_full.gif *)
+(* Human full: single skin + eyeball/teeth/hair slots only
+   (AGENTS.md, line 7 morph-fit; beard/moustache = hair slot;
+   lid/brow/lash/tongue/nose/lips = skin morph+texture, the
+   deprecated face_parts feature parts are deleted, not
+   assembled). HUMANOC_HUMAN_FULL_VARIANT=a|b (default a;
+   A muscle=0.15 weight=0.1, B muscle=0.9 weight=0.9) switches
+   body/garment/hair/teeth sources and every slot re-fits to
+   the morphed skin: eye centre socket-raycast + landmark +
+   vergence re-aim, scalp ellipsoid from measured cranium,
+   teeth/beard IPD-scaled + skin-projected. HUMANOC_JAW_OPEN
+   0..1 pitches lower teeth/gum about TMJ (28deg full,
+   hb_plugins_face morph_fit); no mouth-opening skin morph
+   yet, open teeth clip closed lips (reported, not hidden).
+   FIT measurements (mm) print each run; implausible fails
+   loud. Bind: body/garment whole-pose, slots rigid on head.
+   BLOCKED: strand roots not re-solved on skin, fur/dynamics,
+   eye bones/gaze/blink/texture no project surface (lid =
+   skin weights, hb_plugins_eye morph_fit), explicit skin
+   weights (automatic), cloth sim, teeth behind closed
+   mouth, normals not re-derived. CC0 data read-only.
+   Run: ocaml tools/humanoc.ml render --project
+     examples/human_full/human_full.humanoc --out
+     build/examples/human_full --fast --size 854x480
+     --frames 150 --fps 30 --render human_full.gif *)
 #load "unix.cma";;
 #use "../../tools/glb.ml";;
 #use "../../tools/hb_geometry.ml";;
@@ -81,6 +51,29 @@ let eye_env_defaults () =
      inner_mix=35,cornea_size=0.165,rotation=0,seed=80997,\
      crypts=50";
   set_default "HUMANOC_EYE_FIXATION_M" "3.1"
+
+let variant =
+  match Sys.getenv_opt "HUMANOC_HUMAN_FULL_VARIANT" with
+  | None | Some "" | Some "a" | Some "A" -> "a"
+  | Some "b" | Some "B" -> "b"
+  | Some other ->
+      fail "HUMANOC_HUMAN_FULL_VARIANT=%S (want a or b)" other
+
+let () =
+  if variant = "b" && Sys.getenv_opt "HUMANOC_HAIR_B" = None then
+    Unix.putenv "HUMANOC_HAIR_B" "length=55,density=3800"
+
+let jaw_open =
+  match Sys.getenv_opt "HUMANOC_JAW_OPEN" with
+  | None | Some "" -> 0.0
+  | Some text ->
+      let v =
+        try float_of_string text
+        with _ -> fail "HUMANOC_JAW_OPEN=%S is not a number" text
+      in
+      if not (v >= 0.0 && v <= 1.0) then
+        fail "HUMANOC_JAW_OPEN=%S outside 0..1" text;
+      v
 
 let run_sibling name =
   let path = "../" ^ name ^ "/gen.ml" in
@@ -500,12 +493,8 @@ let eye_landmarks text scaled =
 
 let eye_layers =
   [ "sclera"; "veins"; "iris"; "iris_inner"; "limbal"; "pupil";
-    "cornea"; "lid" ]
+    "cornea" ]
 
-(* Face parts transplanted from face_parts variant A:
-   stem, extra inward offset (m; teeth/gum/tongue sit
-   inside the closed mouth), preset, colour, mat, kind.
-   Colours are face_parts A's part= lines. *)
 let face_parts =
   [ ("teeth_upper", 0.014, "ceramic", "0.93,0.90,0.82",
      "clearcoat=0.4;roughness=0.25", "teeth");
@@ -515,14 +504,6 @@ let face_parts =
      "clearcoat=0.4;roughness=0.25", "teeth");
     ("gum_lower", 0.014, "matte", "0.78,0.42,0.42",
      "clearcoat=0.5;roughness=0.35", "teeth");
-    ("tongue", 0.014, "matte", "0.72,0.35,0.38",
-     "clearcoat=0.6;roughness=0.3", "tongue");
-    ("brow_l", 0.0, "matte", "0.10,0.06,0.04", "roughness=0.6", "brow");
-    ("brow_r", 0.0, "matte", "0.10,0.06,0.04", "roughness=0.6", "brow");
-    ("lash_upper_l", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
-    ("lash_upper_r", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
-    ("lash_lower_l", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
-    ("lash_lower_r", 0.0, "matte", "0.10,0.07,0.05", "roughness=0.55", "lash");
     ("beard", 0.0, "matte", "0.12,0.07,0.04", "roughness=0.65", "beard");
     ("beard_grey", 0.0, "matte", "0.55,0.54,0.52", "roughness=0.65", "beard");
     ("moustache", 0.0, "matte", "0.12,0.07,0.04", "roughness=0.65", "beard");
@@ -536,54 +517,20 @@ let write_project bones body_top =
   let oc = open_out "human_full.humanoc" in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   let fmt (x, y, z) = Printf.sprintf "%.6g,%.6g,%.6g" x y z in
-  line "# Human full (line 8, human-domain integration): one";
-  line "# complete character from the landed human";
-  line "# examples, existing project form only. gen.ml runs";
-  line "# the sibling generators into this directory and";
-  line "# translates variant A of each onto one body:";
-  line "#   clothing: hb_cli solve-human body A (gender=0";
-  line "#     age=0.5 muscle=0.15 weight=0.1 height=0.42,";
-  line "#     delete-verts recessed) + mhclo fitted garment";
-  line "#   eye: procedural parts both sides, left parameter";
-  line "#     set on both eyes, fixation = camera distance";
-  line "#   hair: groom strand bake A (length=55%%";
-  line "#     density=3800) scalp-ellipsoid fitted to the";
-  line "#     measured cranium (docs/tracks/line-eye-fitting.md)";
-  line "#   face_parts: teeth/gum/tongue/brow/lash/beard/";
-  line "#     moustache A (hb_plugins_face registry), scaled";
-  line "#     by fitted IPD, y skin-projected on measured";
-  line "#     body front-depth grid; teeth inside closed mouth";
-  line "#   human_rig: 23 core bones from CC0 rig.default.json";
-  line "#     uniformly scaled to body height, wave clip +";
-  line "#     base pose; body/garment whole-pose bind, hair,";
-  line "#     eye and face parts rigid on the head bone";
-  line "# BLOCKED / approximation (gen.ml header has the";
-  line "# full ledger): body parameters fixed to clothing";
-  line "# variant A (no parameter env there; eye/hair env";
-  line "# overrides pass through); scalp ellipsoid-fitted,";
-  line "# strand roots not re-solved on the scalp surface;";
-  line "# eye placement fitted to the measured socket";
-  line "# opening + CC0 rig joint landmark, eye bones not";
-  line "# declared, gaze fixation-aimed not rig-axis;";
-  line "# eye texture bake / blink /";
-  line "# gaze / fur() / cloth sim have no project surface;";
-  line "# explicit skin weights have no bob import surface";
-  line "# (automatic weights); garment follows the clip by";
-  line "# automatic weights, not mhclo anchors under pose;";
-  line "# fingers/toes/face/jaw bones not declared (face";
-  line "# parts bind head; teeth/tongue occluded by closed";
-  line "# mouth). Generated by gen.ml";
-  line "# from $MPFB_DATA (CC0, read-only); do not edit by";
-  line "# hand. Run (480p, 5 s video):";
-  line "#   ocaml tools/humanoc.ml render \\";
-  line "#     --project examples/human_full/human_full.humanoc \\";
-  line "#     --out build/examples/human_full --fast \\";
-  line "#     --size 854x480 --frames 150 --fps 30 \\";
-  line "#     --render human_full.gif";
+  line "# Human full: single skin + eyeball/teeth/hair only";
+  line "# (lid/brow/lash/tongue = skin morph+texture).";
+  line "# Variant %s jaw_open=%.2f; slots re-fit to morphed" variant jaw_open;
+  line "# skin: eye socket-raycast+vergence, scalp ellipsoid";
+  line "# from cranium, teeth IPD-scaled+skin-projected+TMJ";
+  line "# pitch, beard hair slot; 23-bone rig, wave clip.";
+  line "# BLOCKED: roots not re-solved on skin, eye bones/";
+  line "# gaze/blink/texture, explicit skin weights, teeth";
+  line "# behind closed mouth, cloth/fur. Gen by gen.ml";
+  line "# (CC0 read-only); do not edit by hand.";
   line "schema=humanoc-project/1";
   line "character_id=8";
   line "topology=mpfb-base/1";
-  line "params_hash=human-full-a-v1";
+  line "params_hash=human-full-%s-v2" variant;
   line "height=%.6g" body_top;
   line "rig=custom";
   List.iter
@@ -630,9 +577,7 @@ let write_project bones body_top =
        eye_part side "pupil" "matte" "0.01,0.01,0.01"
          (Some "roughness=0.25");
        eye_part side "cornea" "glass" "0.95,0.97,1.0"
-         (Some "alpha=0.10;clearcoat=1;roughness=0.05;metallic=0");
-       eye_part side "lid" "skin" "0.79,0.56,0.42"
-         (Some "roughness=0.65"))
+         (Some "alpha=0.10;clearcoat=1;roughness=0.05;metallic=0"))
     [ "l"; "r" ];
   List.iter
     (fun (stem, _, preset, colour, mat, kind) ->
@@ -649,9 +594,15 @@ let () =
   run_sibling "eye";
   run_sibling "hair";
   run_sibling "face_parts";
-  (* Body + garment: variant A baked at x=-0.65 -> x=0. *)
-  let body = move_part "body_a.glb" "body.glb" (0.65, 0.0, 0.0) in
-  ignore (move_part "garment_a.glb" "garment.glb" (0.65, 0.0, 0.0));
+  (* Body/garment/hair/face B bakes sit at +x, A at -x. *)
+  let sgn = if variant = "a" then 1.0 else -1.0 in
+  Printf.printf "human_full variant=%s jaw_open=%.2f\n%!" variant jaw_open;
+  let body =
+    move_part ("body_" ^ variant ^ ".glb") "body.glb" (sgn *. 0.65, 0.0, 0.0)
+  in
+  ignore
+    (move_part ("garment_" ^ variant ^ ".glb") "garment.glb"
+       (sgn *. 0.65, 0.0, 0.0));
   let (_, body_tris) = read_glb "body.glb" in
   let (body_top, cranium_cy, cranium_rx, cranium_ry) = cranium body in
   let (bones, rig_height, scale, rig_to_body, rig_text) =
@@ -760,7 +711,8 @@ let () =
               (Array.to_list (Array.map place verts)) tris)
          eye_layers)
     [ "l"; "r" ];
-  Printf.printf "eye parts: 16 placed at fitted centres\n%!";
+  Printf.printf "eye parts: %d placed at fitted centres\n%!"
+    (2 * List.length eye_layers);
   (* --- scalp fitting: mannequin ellipsoid -> cranium --- *)
   (* hair_a scalp ellipsoid: centre (-0.30, 0, 1.45), radii
      (85, 95, 115) mm (groom_bake scalp_radii_mm, scene
@@ -785,18 +737,18 @@ let () =
     cranium_cy cranium_rx cranium_ry body_top fit_z
     cranium_cy fit_z hair_sx hair_sy hair_sz
     (0.085 *. hair_sx) (0.095 *. hair_sy) (0.115 *. hair_sz);
-  ignore
-    (transform_part "hair_a.glb" "hair.glb"
+  let hair_verts =
+    transform_part ("hair_" ^ variant ^ ".glb") "hair.glb"
        (fun ((x, y, z), (nx, ny, nz)) ->
           let (ux, uy, uz) =
             (nx /. hair_sx, ny /. hair_sy, nz /. hair_sz)
           in
           let len = sqrt (ux *. ux +. uy *. uy +. uz *. uz) in
           if len = 0.0 then fail "hair vertex with zero normal";
-          ( ((x +. 0.30) *. hair_sx,
+          ( ((x +. sgn *. 0.30) *. hair_sx,
              cranium_cy +. y *. hair_sy,
              fit_z +. (z -. 1.45) *. hair_sz),
-            (ux /. len, uy /. len, uz /. len) )));
+            (ux /. len, uy /. len, uz /. len) )) in
   (* --- face fitting: IPD scale + skin projection ---
      Mannequin A eye dx=31.5mm, eye_z=18mm (face_parts
      gen.ml landmarks). x/z scale about the fitted eye
@@ -894,22 +846,124 @@ let () =
     (front_at fit_x (fit_z +. 0.024))
     (front_at 0.0 (fit_z -. 0.064))
     (front_at 0.0 (fit_z -. 0.081));
+  let placed = ref [] in
   List.iter
     (fun (stem, inward, _, _, _, _) ->
-       ignore
-         (transform_part (stem ^ "_a.glb") (stem ^ ".glb")
+       let moved =
+         transform_part (stem ^ "_" ^ variant ^ ".glb") (stem ^ ".glb")
             (fun ((x, y, z), n) ->
-               let dx = (x +. 0.095) *. face_s in
+               let dx = (x +. sgn *. 0.095) *. face_s in
                let zz = fit_z +. (z -. 0.018) *. face_s in
                let yy =
                  front_at dx zz
-                 +. (y -. panel_y (x +. 0.095) z) *. face_s
+                 +. (y -. panel_y (x +. sgn *. 0.095) z) *. face_s
                  +. inward -. 0.002
                in
-               ((dx, yy, zz), n))))
+               ((dx, yy, zz), n))
+       in
+       placed := (stem, moved) :: !placed)
     face_parts;
-  Printf.printf "face parts: %d placed (skin-projected)\n%!"
+  Printf.printf "slot parts: %d placed (skin-projected)\n%!"
     (List.length face_parts);
+  let tmj = (0.0, cranium_cy, fit_z -. 0.010) in
+  let pitch = jaw_open *. 28.0 *. pi /. 180.0 in
+  let front_drop stem =
+    match List.assoc_opt stem !placed with
+    | None -> fail "placed part %s missing" stem
+    | Some verts ->
+        Array.fold_left
+          (fun acc ((x, y, z), _) ->
+             if abs_float x < 0.012 && y < acc then y else acc)
+          infinity verts
+        |> fun front_y ->
+        let (_, ty, tz) = tmj in
+        (* incisor z before/after pitch at the front point *)
+        let rel_y = front_y -. ty in
+        (front_y, rel_y *. sin pitch, tz)
+  in
+  if jaw_open > 0.0 then begin
+    let (cos_p, sin_p) = (cos pitch, sin pitch) in
+    List.iter
+      (fun stem ->
+         let (verts, tris) = read_glb (stem ^ ".glb") in
+         let (_, ty, tz) = tmj in
+         let moved =
+           Array.map
+             (fun ((x, y, z), (nx, ny, nz)) ->
+                let (ry, rz) = (y -. ty, z -. tz) in
+                ( (x, ty +. ry *. cos_p -. rz *. sin_p,
+                   tz +. ry *. sin_p +. rz *. cos_p),
+                  (nx, ny *. cos_p -. nz *. sin_p,
+                   ny *. sin_p +. nz *. cos_p) ))
+             verts
+         in
+         Glb.write (stem ^ ".glb") (Array.to_list moved) tris)
+      [ "teeth_lower"; "gum_lower" ]
+  end;
+  (* --- fit measurements (mm), printed every run --- *)
+  let eye_err_mm =
+    let dx = (fit_x -. landmark_x) *. 1000.0 in
+    let dy = (fit_y -. landmark_y) *. 1000.0 in
+    let dz = (fit_z -. landmark_z) *. 1000.0 in
+    sqrt (dx *. dx +. dy *. dy +. dz *. dz)
+  in
+  let scalp_rz = body_top -. fit_z in
+  let gaps =
+    Array.to_list hair_verts
+    |> List.map (fun ((x, y, z), _) ->
+           let (dx, dy, dz) =
+             (x, y -. cranium_cy, z -. fit_z)
+           in
+           let q =
+             sqrt
+               ((dx /. cranium_rx) ** 2.0 +. (dy /. cranium_ry) ** 2.0
+                +. (dz /. scalp_rz) ** 2.0)
+           in
+           if q <= 0.0 then (999.0, z)
+           else
+             let gx = dx /. (cranium_rx *. cranium_rx *. q) in
+             let gy = dy /. (cranium_ry *. cranium_ry *. q) in
+             let gz = dz /. (scalp_rz *. scalp_rz *. q) in
+             let grad = sqrt (gx *. gx +. gy *. gy +. gz *. gz) in
+             ((q -. 1.0) /. grad *. 1000.0, z))
+    |> List.filter (fun (g, z) -> g < 25.0 && z >= fit_z)
+    |> List.map fst
+    |> List.sort compare
+  in
+  if gaps = [] then fail "scalp gap: no hair verts in root band";
+  let pct q =
+    List.nth gaps
+      (min (List.length gaps - 1)
+         (int_of_float (q *. float_of_int (List.length gaps))))
+  in
+  let arch_w stem =
+    match List.assoc_opt stem !placed with
+    | None -> fail "placed part %s missing" stem
+    | Some verts ->
+        let ((x0, _, _), (x1, _, _)) = bbox verts in
+        (x1 -. x0) *. 1000.0
+  in
+  let (lower_front_y, incisor_drop, _) = front_drop "teeth_lower" in
+  let mouth_front = front_at 0.0 (fit_z -. 0.064) in
+  Printf.printf
+    "FIT variant=%s eye_err_vs_landmark=%.2fmm cornea_proud=%.1fmm \
+     brow_recess=%.1fmm ipd=%.1fmm vergence_yaw=%.3fdeg\n%!"
+    variant eye_err_mm
+    ((rim_y -. cornea_front) *. 1000.0)
+    ((cornea_front -. brow_y) *. 1000.0)
+    (fit_x *. 2000.0) (yaw_fitted *. 180.0 /. pi);
+  Printf.printf
+    "FIT variant=%s scalp_root_gap_mm min=%.2f p10=%.2f median=%.2f \
+     p90=%.2f (root band n=%d, clearance target 6.0)\n%!"
+    variant (pct 0.0) (pct 0.10) (pct 0.50) (pct 0.90)
+    (List.length gaps);
+  Printf.printf
+    "FIT variant=%s teeth arch_w upper=%.1fmm lower=%.1fmm \
+     lower_front_behind_lip=%.1fmm jaw_open=%.2f pitch=%.1fdeg \
+     incisor_drop=%.1fmm\n%!"
+    variant (arch_w "teeth_upper") (arch_w "teeth_lower")
+    ((lower_front_y -. mouth_front) *. 1000.0) jaw_open
+    (jaw_open *. 28.0) (-. incisor_drop *. 1000.0);
   Hb_geometry.box_scene "ground.glb" (0.0, 0.0, -0.01) (6.0, 6.0, 0.02) 0.0;
   (* Contrast variants and bust/backdrop parts the siblings
      also baked into this directory are not part of the one
@@ -932,7 +986,11 @@ let () =
        (fun stem -> [ stem ^ "_a.glb"; stem ^ "_b.glb" ])
        [ "face"; "nose"; "cavity"; "lip_upper"; "lip_lower";
          "sclera_l"; "sclera_r"; "iris_l"; "iris_r";
-         "pupil_l"; "pupil_r" ]);
+         "pupil_l"; "pupil_r";
+         (* deprecated independent features: skin, not parts *)
+         "tongue"; "brow_l"; "brow_r"; "lash_upper_l";
+         "lash_upper_r"; "lash_lower_l"; "lash_lower_r" ]);
+  List.iter remove [ "lid_l.glb"; "lid_r.glb" ];
   write_project bones body_top;
   Printf.printf
     "human_full: body_top=%.3f eye_centre=(+/-%.4f, %.4f, %.4f) \
