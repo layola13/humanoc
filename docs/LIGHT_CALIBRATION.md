@@ -85,7 +85,8 @@ f/1、1/125、ISO100 → ev100=6.97 → exposure=2.73，
 power 仍按 /998）。
 
 已按 998 修正的示例：lighting（100.2 W / sun 1.002 /
-ambient 0.2004）、spotlight（40.08 W / 0.02）、
+ambient 0.2004）、spotlight（物理 40.08 W，实装 -1 档
+20.04 W / 0.02，见下专线降亮）、
 rect_light（100.2/801.6 W / 0.0802）、3d_scene
 （1002 W / 0.0802）；Extract 等价逐例复验。
 
@@ -177,9 +178,16 @@ tonemapping sun 1.1→15.03（15000 lux，13.7× 偏暗）。
   灯光中心例 + 默认 world 根因。137 例无 background 例的
   预览图因默认 world 变更全部待 Action 重渲（本轮 8 例
   已本地重渲），旧图不代表新画面。
-- spotlight/volumetric_fog 为专线文件，本轮未碰：spotlight
-  的 spot 仍旧几何 blend 口径（inner 0.85·outer →
-  拟合 blend 应为 0.24、angle 87.75），待专线按上表改；
-  台账在此协调，不直接改其文件。
+- spotlight 专线降亮已落地（2026-12-30，用户反馈光斑
+  太亮）：拟合锥 angle=2·45·(0.9+0.1·0.85)=88.65、
+  blend=1.6·0.15=0.24（上文 87.75 为笔误，以公式为准）；
+  power 物理 40.08 W 时 16 锥叠加光池冲成平板白
+  （854×480：YMAX 219、>200px 0.95%），降 -1 档至
+  20.04 W 后 YMAX 198、>200px 0.09%、蓝方块可读、
+  光池层次保留（-1.5 档 YMAX 183 光池发灰，-0.5 档
+  YMAX 209 仍偏曝）。这是 bob ACES/锥曲线对 Bevy
+  TonyMcMapface 的 tonemap 补偿，不改 998 除数口径；
+  预览图已重渲、SIMILARITY 复评 40→74（仍 <90）。
+  volumetric_fog 仍专线文件。
 - range 截断、SunDisk/gobo/volumetric、per-camera ambient
   作用域、ACES 高光压缩：blocked/近似登记不变（见上）。

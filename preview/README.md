@@ -34,11 +34,14 @@ lighting、rect_light、3d_scene（灯光）、
 contact_shadows、depth_of_field、pan_orbit_camera_cad、
 scrolling_fog、mesh_ray_cast、
 animation_events（bloom）。bloom_3d/fog/lightmaps
-参数未变，图仍有效。spotlight 已于 2026-12-30 按校准
-参数（16×40.08 W、angle 90、blend 0.15、world 0.02）
-本地 bob 真渲染重做：暗场 + 16 锥合并光池落点 + 蓝方块
-（锥半径 tan45°×2.35≈2.35、间距 1，落点本就合并，
-与原版几何一致），YAVG 172→40、YMAX 199→228。volumetric_fog 已于
+参数未变，图仍有效。spotlight 已于 2026-12-30 专线降亮
+重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
+150 帧视频仍交 Action）：16×20.04 W（物理校准 40.08 W
+-1 档，用户反馈光斑太亮；YMAX 219→198、>200px
+0.95%→0.09%，蓝方块可读、光池保留层次）、拟合锥
+angle 88.65/blend 0.24、world 0.02，暗场 + 16 锥合并
+光池 + 蓝方块（锥半径 tan44.3°×2.35≈2.3、间距 1，
+落点本就合并，与原版几何一致）。volumetric_fog 已于
 2026-12-30 光柱重平衡后本地 bob traced spp16 重渲
 （sun68/spot50/angle108/point10/fog0.06/bounces1，
 shaft/off 亮度比 1.23→3.58，docs/FOG_CALIBRATION.md）；
