@@ -16,7 +16,7 @@ Bevy y-up -> bob z-up `(x,y,z)->(x,-z,y)`；
 |---|---|---|---|---|
 | 3d_rotation | examples/transforms_3d_rotation/ | build/examples/transforms_3d_rotation/transforms_3d_rotation.gif（620703 B）| ok（1 parts, 1 lights） | 白立方 rig=custom 竖骨 clippose 0->180° 真转 |
 | translation | examples/transforms_translation/ | build/examples/transforms_translation/transforms_translation.gif（619443 B）| ok（1 parts, 1 lights） | 25 m 杠杆骨摆 ±11.54°，立方 x∈[-5,5] 浅弧巡逻 |
-| scale | examples/transforms_scale/ | build/examples/transforms_scale/transforms_scale.gif（655551 B）| ok（1 parts, 1 lights） | rig=none，烘焙中间姿态 scale(3,1,1)+rotZ45 |
+| scale | examples/transforms_scale/ | build/examples/transforms_scale/transforms_scale.gif（655551 B）| ok（1 parts, 1 lights） | rig=none，hb_geometry 单位 cube + transform= scale(3,1,1)+rotZ45（per-part transform 线更新，视频同字节数） |
 | transform | examples/transforms_transform/ | build/examples/transforms_transform/transforms_transform.gif（1564382 B）| ok（2 parts, 1 lights） | 黄球 r=3 静骨 + 白立方轨道骨 r=10 摆 0->180° |
 | align | examples/transforms_align/ | build/examples/transforms_align/transforms_align.gif（4564551 B）| ok（8 parts, 2 lights） | align 数学 gen.ml 真算，程序化飞船替身+四轴箭头+绿平面 |
 
@@ -27,9 +27,11 @@ Bevy y-up -> bob z-up `(x,y,z)->(x,-z,y)`；
 - translation：无逐 part 平移面；直线匀速 2 m/s + ±5
   反弹未复现，为浅弧（极端处 0.5 m 弧垂）余弦往返，
   起点 x=-5。
-- scale：无逐 part scale 面（pose/bind 只带旋转）；
-  X->Y->Z 循环缩放动画不能跑，烘焙 (3,1,1) 中间姿态
-  静帧 5 s。
+- scale：逐 part scale 面已接通（transform= -> bob
+  scale()|rot()|move()，见 transform_spec.rt；
+  examples/part_transforms 为同 cube 多 part 验收例）；
+  X->Y->Z 循环缩放动画仍不能跑（transform= 为静态 TRS，
+  无时间面），(3,1,1) 中间姿态静帧 5 s。
 - transform：forward+lerp 转向的连续圆轨道 -> 余弦
   半圆往返；中心球随行程缩小（1->0.1）无 scale 面，
   保持 r=3（t=0）；ico 球 -> UV 球。

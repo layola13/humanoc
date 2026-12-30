@@ -6,20 +6,47 @@
    bounded [1,5] with floor/ceil snaps at the bounds;
    Camera3d (0,10,20) -> origin, DirectionalLight default
    at (3,3,3) -> origin. Bevy y-up -> bob z-up
-   (x,y,z)->(x,-z,y): rotY(45 deg) becomes rotZ(+45 deg)
-   (write_box rot_deg), camera/light in the .humanoc.
-   BLOCKED / approximation (registered, not faked): bob /
-   project form has no per-part scale surface (pose()/bind()
-   carry rotation only), so the cycling scale animation
-   cannot run; a representative mid-cycle pose is baked:
-   scale (3,1,1) in the cube's local frame (first X leg,
-   halfway to max 5), i.e. box size (3,1,1) rotated 45 deg
-   about scene Z. The 5 s video holds that frame.
-   Directional illuminance -> bob sun power 3.
-   Default part format is GLB via tools/glb.ml; run with
-   cwd = this directory; generated .glb is gitignored. *)
-#use "../../tools/glb.ml";;
+   (x,y,z)->(x,-z,y): rotY(45 deg) becomes rotZ(+45 deg),
+   camera/light in the .humanoc.
+
+   Per-part transform form: the unit cube is hb_geometry's
+   cuboid (hb_cli geometry, origin-centred, unrotated); the
+   representative mid-cycle pose scale (3,1,1) + rotZ45 is
+   NOT baked into the mesh any more -- it is the project
+   transform=cube;rot=0,0,45;scale=3,1,1 line, emitted by
+   pipe_writer as bob scale()|rot() on the loaded part.
+   BLOCKED / approximation (registered, not faked): the
+   cycling scale animation still cannot run (transform= is
+   a static per-part TRS, no time surface), so the 5 s
+   video holds the mid-cycle frame. Directional
+   illuminance -> bob sun power 3.
+
+   hb_cli location mirrors tools/humanoc.ml: $HB_CLI, else
+   ../../build/hb_cli relative to this directory (cwd when
+   tools/humanoc.ml runs gen.ml). Generated .glb is
+   gitignored, regenerated every render. *)
+
+let fail fmt =
+  Printf.ksprintf
+    (fun msg -> prerr_endline ("transforms_scale gen: " ^ msg); exit 1) fmt
+
+let hb_cli () =
+  match Sys.getenv_opt "HB_CLI" with
+  | Some path when path <> "" -> path
+  | _ ->
+      let path = "../../build/hb_cli" in
+      if Sys.file_exists path then path
+      else
+        fail "hb_cli not found at %s (build: ocaml tools/build.ml \
+              from repo root, or set $HB_CLI)" path
 
 let () =
-  Glb.write_box "cube.glb" (0., 0., 0.) (3., 1., 1.) 45.;
-  print_endline "transforms_scale: 1 glb part written"
+  let argv =
+    [ hb_cli (); "geometry"; "cuboid"; "--out"; "cube.glb";
+      "--center"; "0,0,0"; "--rot-deg"; "0" ]
+  in
+  let command = String.concat " " (List.map Filename.quote argv) in
+  Printf.printf "+ %s\n%!" command;
+  match Sys.command command with
+  | 0 -> print_endline "transforms_scale: 1 glb part written"
+  | code -> fail "hb_cli geometry cuboid failed (exit %d)" code
