@@ -32,13 +32,17 @@ docs/BLOOM_CALIBRATION.md k=2·intensity 同步），旧预览图
 不代表新画面，待 Action 重渲 artifact 回仓后替换：
 lighting、rect_light、3d_scene（灯光）、
 contact_shadows、depth_of_field、pan_orbit_camera_cad、
-scrolling_fog、volumetric_fog、mesh_ray_cast、
+scrolling_fog、mesh_ray_cast、
 animation_events（bloom）。bloom_3d/fog/lightmaps
 参数未变，图仍有效。spotlight 已于 2026-12-30 按校准
 参数（16×40.08 W、angle 90、blend 0.15、world 0.02）
 本地 bob 真渲染重做：暗场 + 16 锥合并光池落点 + 蓝方块
 （锥半径 tan45°×2.35≈2.35、间距 1，落点本就合并，
-与原版几何一致），YAVG 172→40、YMAX 199→228。
+与原版几何一致），YAVG 172→40、YMAX 199→228。volumetric_fog 已于
+2026-12-30 光柱重平衡后本地 bob traced spp16 重渲
+（sun68/spot50/angle108/point10/fog0.06/bounces1，
+shaft/off 亮度比 1.23→3.58，docs/FOG_CALIBRATION.md）；
+150 帧视频 verify 仍交 Action。
 
 ## 启动预览
 
@@ -140,7 +144,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [motion_blur](../examples/motion_blur/) | 无运动模糊，bob 警告、verify fail-close | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [ssao](../examples/ssao/) | 无遮蔽（真 AO 是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [ssr](../examples/ssr/) | 无反射（真反射是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
-| [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 640×800 spp16 图已有；但顶部校准改动（bloom）待更新，旧图不代表新画面 |
+| [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 640×800 spp16 图已按光柱重平衡参数本地重渲（2026-12-30，shaft/off 比 3.58）；150 帧视频 verify 交 Action |
 
 重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
 不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：
@@ -186,8 +190,9 @@ Action 口径（2026-12-30 线8 核对）：render-examples workflow
 漂移大声失败；孤儿 png 同样大声失败）。按 AGENTS.md
 「效果渲染走 GitHub Action」，上表 4 例 drawn 旧帧待 Action
 run verify ok 后从 artifact 下载 854×480 spp2 traced 静帧回仓
-替换并注 run 来源，volumetric_fog 待同口径回仓替换 spp16
-旧图（校准改动一并）；本地 traced 重渲命令只作冒烟、不算
+替换并注 run 来源；volumetric_fog 本地 spp16 静帧已按
+光柱重平衡参数更新，Action 854×480 静帧/视频仍待 run
+回仓替换。本地 traced 重渲命令只作冒烟、不算
 验收证据，不得冒充 Action verify 已过。新例注册 traced
 口径须同节同步四处：`.humanoc` 头注、本注册表、本表、
 workflow `case`（+ `docs/RENDER_CI.md` 表），缺一即漂移。

@@ -210,3 +210,70 @@ height=1.4（amount=0.08,d=10,z=2）T=0.822 与首测
 amount=σ 恒等与 background 补偿维持不变，示例参数
 （fog 0.055、atmospheric 0.11、fog_volumes 0.12:1.4、
 scrolling 0.015）不改；volumetric 行已被上节重做取代。
+
+## volumetric_fog 光柱重平衡（2026-12-30，用户反馈「有感觉但不对，没有光柱投射，是雾灯不是体积」）
+
+探针 `tools/volumetric_fog_probe.ml`（OCaml 驱动真 bob 1.4，
+区域均值 320×400 spp8 traced：光柱区 x45-105/y230-320、
+离柱右墙 x240-300/y190-290、spot 锥 x45-90/y150-225、
+红晕 x215-250/y225-260）。
+
+### bob 散射面结论
+
+- fog 关键字面只有 `wind amount height gust`（--strict 负向
+  探针：anisotropy/asymmetry/scattering/absorption/phase/
+  color/density 全拒；light 的 volumetric= 同拒，valid:
+  kind size at dir color radius angle blend power strength
+  look）。Bevy FogVolume 的 scattering_asymmetry（默认
+  0.5）、absorption/scattering 分离、逐光 VolumetricLight
+  opt-in 均无 bob 面，登记 blocked 不冒充。
+- 相位函数实测（fog 0.1、sun power 1、exposure 0、
+  tonemap none、黑 world、中心亮度）：forward（迎光）
+  218、side 62、back 59、down 62。强前向瓣、side≈back，
+  不是 Bevy HG g=0.5（其 side/back 相位比约 2.4）；无
+  控制面，只能靠功率/密度配平。
+- gust/wind 静帧逐像素无变化（gust=1、gust=0.5+wind 与
+  基线区域均值全同），静态光柱纹理无此面。
+- sun-only 扫功率（fog 0.06）：shaft/off 亮度比随功率
+  上升而下降（p4: 21/7=2.84，p12: 55/23=2.35，p40:
+  127/66=1.93，p68: 165/96=1.71）——光柱一直存在，是
+  被 spot/point 的雾洗 + 厅内互反射淹没，不是 bob 不画
+  方向光体积。fog 密度升则对比升（sun40 only：0.03
+  比 1.53，0.06 比 1.93，0.12 比 3.28，0.2 比 6.77）。
+
+### 根因三层与修正
+
+1. **功率比倒置**：旧 point 25 / spot 300 / sun 4。原版
+   sun 68300 lux，spot 50000 lm 在原点照度约 1/55 sun，
+   point 10000 lm 更弱；旧配比把主光柱源压到最弱、
+   spot/point 雾洗全厅（shaft 51 / off 42 = 1.23）。
+   改全表面校准 /998：point 10（radius 0 = Bevy 默认，
+   旧 0.11 无据）、spot 50、sun 68。此前「sun 68 洗白
+   米色、spot 50 锥弱」是在 fog 0.06 + angle 54 +
+   bounces 6 下测的，三处修正后不成立。
+2. **spot 锥角半角 bug**：bob `angle=` 是全锥角
+   （hb_light `outer_angle_deg` = outer×2），旧 54 是
+   outer 0.94 rad 的半角值，锥宽减半。改 108
+   （=2×0.94 rad），blend 0.19 不变。同功率下锥区
+   亮度 113→173（sun40/spot100/point10/fog0.12）。
+3. **互反射洗**：bounces=1。Bevy 为直接光 + 单次散射
+   体积、无 GI；bob 默认 6 次互反射把暗厅洗亮
+   （终参：b6 shaft/off 170/107=1.59、b2 154/67
+   =2.30、b1 84/23=3.58）。
+
+fog 保持 0.06 = Bevy σ_ext=0.1×(0.3+0.3)（amount=σ
+恒等实测；σ_scat=0.03 分离无面）。密度扫（终参
+lights/bounces1）：0.06 shaft/off 84/23=**3.58**、
+0.09 94/29=3.21、0.12 98/34=2.92——加密只把光柱片
+提亮、对比反降（离柱雾洗同步升），故不做消光补偿。
+终参（sun68/spot50/angle108/point10/fog0.06/bounces1）
+实测锥 136、红晕 (154,32,26)；改前同口径 shaft/off
+51/42=1.23、锥 83、红晕 (203,27,23)。
+
+残余（不冒充）：四条板条缝沿厅长（深度）分离，平行
+光柱片在此机位投影重叠为一条斜光柱带，bob denoise
+再合并，逐缝光柱不分离；FogVolume 盒形、密度纹理、
+asymmetry/absorption/scattering 分离、逐光 opt-in、
+TonyMcMapface、pisa skybox 仍 blocked（同上节）。
+上节「point 25/spot 300/sun 4、angle 54」已被本节取代
+（fog=0.06 不变）。
