@@ -52,7 +52,7 @@ let engine_body out c r =
           points (fmt (0.16 *. r))))
     (Hb_geometry.to_bevy c)
     (Hb_geometry.basis_arg
-       ((1., 0., 0.), (0., 1., 0.), (0., 0., -1.)))
+       ((-1., 0., 0.), (0., 1., 0.), (0., 0., -1.)))
 
 let () =
   let idx = ref 0 in

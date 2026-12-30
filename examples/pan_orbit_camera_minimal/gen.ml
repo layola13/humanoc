@@ -56,7 +56,7 @@ let engine c r =
           (fmt (0.96 *. r)) (fmt (1.02 *. r)) (fmt (0.05 *. r))))
     (Hb_geometry.to_bevy (cx, cy +. 0.10 *. r, cz))
     (Hb_geometry.basis_arg
-       ((1., 0., 0.), (0., 1., 0.), (0., 0., -1.)))
+       ((-1., 0., 0.), (0., 1., 0.), (0., 0., -1.)))
 
 
 let () =
