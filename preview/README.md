@@ -26,14 +26,19 @@ png/ 实际文件重建（examples_list/gallery/index 同步）；
 （`gltf_gltf_extension_mesh_2d`，EXCLUDED 登记）/ 289 例，
 5 traced 注册，缺口清零口径为「有 main.rt 的 288 例全有图」。
 
+P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
+统一 854×480 横图 + 校准深底重渲入 png/（committed
+.humanoc + gen.ml + hb_cli build-pipe + bob eval
+--size 854x480 --frames 1，--fast，traced 注册例
+--spp 2；docs/SIMILARITY.md P0 复评均分 57.5→68.8）。
+3d 类现 70/71 为 854×480，仅 volumetric_fog 专线
+640×800。本地单帧不冒充 Action 150 帧 verify。
 校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
-参数已改（docs/LIGHT_CALIBRATION.md 除数 276→998 更正、
-docs/BLOOM_CALIBRATION.md k=2·intensity 同步），旧预览图
-不代表新画面，待 Action 重渲 artifact 回仓后替换：
-rect_light、3d_scene（灯光）、
-contact_shadows、depth_of_field、pan_orbit_camera_cad、
-scrolling_fog、
-animation_events（bloom）。bloom_3d/fog/lightmaps
+参数已改，旧预览图不代表新画面，待 Action 重渲
+artifact 回仓后替换：pan_orbit_camera_cad、
+animation_events（bloom）。（rect_light、3d_scene、
+depth_of_field、scrolling_fog 已由
+上 P0 本地单帧重渲更新。）bloom_3d/fog/lightmaps
 参数未变，图仍有效。spotlight 已于 2026-12-30 专线降亮
 重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
 150 帧视频仍交 Action）：16×20.04 W（物理校准 40.08 W

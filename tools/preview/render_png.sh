@@ -1,7 +1,12 @@
 #!/bin/bash
 # Render one static preview PNG per example with bob, for the
 # no-WebGL fallback of the gallery: preview/png/<example>.png,
-# project camera/size, animation frame 0.
+# project camera, animation frame 0. Size is forced 854x480
+# (AGENTS.md preview spec, matching the bevy.org landscape
+# previews and the 480p video): the project render() default
+# is 640x800 portrait, which systematically cropped subjects
+# and sank the SIMILARITY composition score (docs/SIMILARITY.md
+# P0); --size overrides it here so previews cannot regress.
 #
 # Mode: --fast (drawn) by default, EXCEPT examples registered in
 # tools/preview/traced_examples.txt (depth_of_field, motion_blur,
@@ -88,7 +93,7 @@ fi
 echo "$name mode=$mode $mode_args -> $out"
 
 if [ "$dry" = 1 ]; then
-  echo "dry-run: (cd $dir && $bob eval $mode_args --frames 1 --render $root/$tmp/$name.png mount.pipe) > $log"
+  echo "dry-run: (cd $dir && $bob eval $mode_args --size 854x480 --frames 1 --render $root/$tmp/$name.png mount.pipe) > $log"
   [ -d "$dir" ] || echo "dry-run: note: $dir missing, extract first (build_example.ml $name)"
   [ -f "$out" ] && [ "$force" = 0 ] && echo "dry-run: note: $out exists, real run would skip without --force"
   exit 0
@@ -103,7 +108,7 @@ mkdir -p preview/png preview/logs
 rm -rf "$tmp"; mkdir -p "$tmp"
 if (cd "$dir" && "$bob" eval $([ "$mode" = fast ] && echo --fast) \
       $([ "$mode" = traced ] && [ -n "$spp" ] && echo --spp "$spp") \
-      --frames 1 --render "$root/$tmp/$name.png" mount.pipe \
+      --size 854x480 --frames 1 --render "$root/$tmp/$name.png" mount.pipe \
       > "$root/$log" 2>&1); then
   if [ -f "$tmp/$name.png" ]; then
     mv "$tmp/$name.png" "$out"
