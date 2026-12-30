@@ -333,11 +333,17 @@ example ok 854x480/150/30；同款 bob 预览图已生成
 （`56e6f6d`，854x480 静帧 verify ok），画廊 README
 正与 origin preview-gallery 合并中，合并后登记行。
 **verify 残余登记（不冒充）**：其余 36 例 150 帧渲染
-verify 未完成——多线并发渲染拥堵 + 间歇 Disk quota
-（EDQUOT，df 仍有余量），3 路队列仍在跑
-（`/tmp/ac_verify/*.log`，quota 自动重试）；等价已过
-不等于 verify 已过，队列跑完逐例补 verify + 预览图
-+ 画廊行再更新本台账。push 残余：本地 main 与
+verify 未完成。用户新分工（2026-12-30）：效果渲染放
+GitHub Action，本地只做等价校验——本地长时批量渲染
+队列已停（3 路全杀，含在途 app_plugin_group/
+audio_audio/blur/atmospheric_fog 子进程），不再本地
+补渲染；36 例渲染 verify + 同款预览图 + 画廊行交
+GitHub Action（命令口径
+`ocaml tools/humanoc.ml example <name> --size 854x480
+--frames 150 --fps 30`），Action 结果回来再更新本
+台账。本地口径到此为止：编译+Extract 等价 38/38 过
+即提交（batch15–23），等价已过不等于 verify 已过。
+push 残余：本地 main 与
 origin/main 分叉（本地领先含他组提交、origin 含
 preview-gallery 合并 3 提交），共享工作树有他组
 在途改动，本线未强行 rebase/push，候协调者合并推送。
