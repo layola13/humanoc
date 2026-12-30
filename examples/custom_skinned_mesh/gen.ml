@@ -19,6 +19,15 @@
    (centre->z-1), joint1 up (centre->z+1), so weights
    grade bottom->joint0, top->joint1 like upstream rows
    (exact per-vertex weights have no import surface).
+   Fragmentation fix (2026-12-30): automatic-weight
+   gradient concentrates near the joint (probed via bob
+   --out GLB weights: row z=-0.2 already ~48% joint1-half,
+   z=+0.2 ~52% half + 48% joint1), so the old
+   subdivisions_y=4 strip (6 rows, none at the pivot)
+   tore into a bowtie/crease at +-90 deg. subdivisions_y
+   =39 (41 rows, z step 0.05, centre row at the pivot)
+   samples the same gradient finely: bend/twist/fold
+   render continuous (probed front-view renders).
    BLOCKED / approximation (registered, not faked):
    - Scale animation (i=-2,-1,3) and vertical/depth
      translation (i=0 y, i=1, i=3): clippose swings bone
@@ -49,15 +58,17 @@ let tag i = if i < 0 then Printf.sprintf "m%d" (-i)
 
 let () =
   (* subdivided strip: scene x in [cx-0.5,cx+0.5], z rows
-     -1..1 step 0.5 (skin-weight grading), thickness y +-0.02
-     at depth cy; bevy cuboid size (1,2,0.04) subdivisions_y=4 *)
+     -1..1 step 0.05 (41 rows; fine sampling of the bob
+     automatic-weight gradient, see header), thickness
+     y +-0.02 at depth cy; bevy cuboid size (1,2,0.04)
+     subdivisions_y=39 *)
   List.iter
     (fun i ->
       let x = float i *. 1.5 in
       let y = float (abs i) *. 0.01 in
       Hb_geometry.geometry "cuboid"
         (Filename.concat dir ("strip_" ^ tag i ^ ".glb"))
-        (Some "size=1:2:0.04,subdivisions_y=4")
+        (Some "size=1:2:0.04,subdivisions_y=39")
         (Hb_geometry.to_bevy (x, y, 0.)) [])
     (List.init 10 (fun k -> k - 5));
   Bevy_asset.fetch "assets/textures"

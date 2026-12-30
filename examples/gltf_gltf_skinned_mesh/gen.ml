@@ -14,8 +14,9 @@
    external_asset.rt) is fetched pinned+verified
    (tools/bevy_asset.ml), never committed. Buffers are
    embedded data URIs, so no sidecars. main.rt loads the
-   unnamed mesh node via preset=gltf bound to
-   joint1+joint2; bob pose()/bind() skins it.
+   unnamed mesh node via preset=gltf bound to the
+   bend0..bend3 chain (fragmentation fix 2026-12-30,
+   see .humanoc header); bob pose()/bind() skins it.
    BLOCKED: exact skin weights/inverse-bind + asset
    animation not imported by bob load() (automatic
    weights grade the bend instead).
