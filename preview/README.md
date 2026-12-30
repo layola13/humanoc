@@ -50,6 +50,7 @@ P0 系统性重渲（2026-12-30）：3d 类 60 例本地 bob 单帧
 --spp 2；docs/SIMILARITY.md P0 复评均分 57.5→68.8）。
 3d 类现 71/71 为 854×480（volumetric_fog 末例竖图
 已于 2026-12-30 线2 横图重做消除）。本地单帧不冒充 Action 150 帧 verify。
+线7 相似度重做批2（2026-12-30）：free_camera_controller/pan_orbit_camera_cad/shader_shader_prepass 87→90、animation_masks/custom_skinned_mesh/easing_functions 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action。
 线7 相似度重做批1（2026-12-30）：animation_events 80→90、pan_camera_controller 84→90、color_animation/first_person_view_model/pan_orbit_camera_ortho 86→90、animated_transform 87→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x6；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
 校准改动待更新（2026-12-30 线8）：下列例的灯光/bloom
 参数已改，旧预览图不代表新画面，待 Action 重渲

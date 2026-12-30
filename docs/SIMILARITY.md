@@ -321,12 +321,12 @@ movement 0）。历史演进：初评 0 达标 → redo B
 | animated_mesh_events | 35 | 27 | 27 | 89 | 复评（2026-12-30 线3 横图重做，初评 76，未达线登记）：同 animated_mesh 构图/校准。残差：足部白球事件标记与原版呈现不符、代理狐；未与原图像素并排，±5 |
 | animated_transform | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：相机对准行星+卫星对居中（原主体偏右、左半空）、area fill 160、point 501W 校准（500000 lm/998）、ClearColor 深底。残差：平移方路径/缩放脉冲 blocked（圆轨道摆动近似）；未与原图像素并排，±5 |
 | animation_events | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 80→90）：相机居中双面板完整入画（原 bye 切边）、HELLO/BYE 描边字绑骨随面板摆动、纯黑底+bloom 0.4（原版 Bloom NATURAL）。残差：Text2d 真字形/observer/opacity fade blocked（描边字 stand-in）、双面板同框非原版单文本交替；未与原图像素并排，±5 |
-| animation_masks | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 76，未达线登记）：854×480 横图、ClearColor 深底、绿盘+分色狐、point 100W（1e7 lm/998 按 1/10 尺度折算）。残差：mask 分组色为可视化偏离（原版狐纹理）、additive blend/UI blocked；未与原图像素并排，±5 |
+| animation_masks | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机拉近分色狐居中占幅（耳完整入画）、绿盘+ClearColor 深底、point 100W（1e7 lm/998 按 1/10 尺度折算）。残差：mask 分组色为可视化偏离（原版狐纹理）、additive blend/UI blocked、真 Fox 资产 blocked；未与原图像素并排，±5 |
 | blend_graph | 35 | 27 | 27 | 89 | 复评（2026-12-30 线3 横图重做，初评 68，未达线登记）：854×480 横图、ClearColor 深底、绿盘橙狐拉近机位（原狐过小）、point 10020W（1e7 lm/998）。残差：代理狐≠真 Fox、blend 权重 UI 排除；未与原图像素并排，±5 |
 | color_animation | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：clip 起始相位改 t=0.5 中心（frame0 六色块竖列正立居中、原倾斜切底）、相机居中拉远六行全入画、ClearColor 深底。残差：逐帧颜色动画/真平移 blocked（t=0.5 色烘焙、摆动半程登记）、Camera2d 排除；未与原图像素并排，±5 |
-| custom_skinned_mesh | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 72，未达线登记）：854×480 横图、ClearColor 深底、彩色弯折条带列居中。残差：uv_checker 纹理/真蒙皮权重近似、ambient 3000 以 area stand-in；未与原图像素并排，±5 |
+| custom_skinned_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机对准十条彩色弯折条带列居中完整入画、area 1800 ambient stand-in（原版 ambient 3000）提亮、ClearColor 深底。残差：uv_checker 纹理/真蒙皮权重近似、scale/平移关节 blocked；未与原图像素并排，±5 |
 | eased_motion | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 46；线3 横图重渲复评维持 90）：854×480 横图橙立方入画、point 10020W（1e7 lm/998）、ClearColor background 1.35。残差：Cubic/Elastic ease 与双时长 blocked、钟摆倾斜；未与原图像素并排，±5 |
-| easing_functions | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 66，未达线登记）：854×480 横图、ClearColor 深底、曲线网格满宽居中。残差：函数名标签缺席、网格占高约半幅（12×4 方格宽高比所限）；未与原图像素并排，±5 |
+| easing_functions | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机回网格中心（原左裁+下半空）42 曲线网格满宽居中完整入画、ClearColor 深底、Hsla 列色同原版公式。残差：函数名标签缺席（Text2d blocked）、进度点动画冻结 now=0.5；未与原图像素并排，±5 |
 | morph_targets | 35 | 26 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 72，未达线登记）：854×480 横图、ClearColor 深底、紫脸居中放大、sun 5 校准补偿。残差：非真 MorphStressTest glTF、morph 权重动画以切片摆动近似；未与原图像素并排，±5 |
 
 ### camera 类（10 例）
@@ -336,9 +336,9 @@ movement 0）。历史演进：初评 0 达标 → redo B
 | camera_orbit | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 60；线3 横图重渲复评维持 90）：原版 orbit 距离机位、point 1002W 校准+exposure 0.4、ClearColor background 1.3。残差：鼠标 orbit 以场景摆动等价、roll blocked；未与原图像素并排，±5 |
 | custom_projection | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 横图重做，初评 68）：854×480 横图、ClearColor 深底、白圆盘+长春花蓝立方居中、point 1002W（1e6 lm/998）+area ambient stand-in+exposure 0.4。残差：自定义投影矩阵 blocked（标准透视近似）；未与原图像素并排，±5 |
 | first_person_view_model | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：view-model 臂缩小移远至右下（原巨型 teal 板）、rose point 200→90W+白 area 260 地板回白带玫瑰影、白立方居中、fov90 原版。残差：双相机/RenderLayers blocked（单相机合成、臂 fov 近似）、鼠标/FOV 键 blocked；未与原图像素并排，±5 |
-| free_camera_controller | 34 | 26 | 27 | 87 | 复评（2026-12-30 线3 横图重做，初评 62，未达线登记）：854×480 横图、ClearColor 深底、蓝球居中+暖地板、三 point 1002/1002/501W 校准。残差：WASD/鼠标输入 blocked 以摆动 replay、墙/后立方未入画；未与原图像素并排，±5 |
+| free_camera_controller | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：机位微抬蓝球居中、橙 point 1002W 校准（1e6 lm/998）地板暖光池+球影同原版初始视角、ClearColor 深底。残差：WASD/鼠标输入 blocked 以摆动 replay、墙/后立方未入画（原版初始帧亦然）；未与原图像素并排，±5 |
 | pan_camera_controller | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 84→90）：删发明面板（原版 sprite 直落 ClearColor 深底）、鸟 emblem 提亮蓝灰+正面 point 300、相机拉近居中占幅。残差：2D sprite 纹理/Camera2d/pan-zoom 输入 blocked（块面 emblem stand-in）；未与原图像素并排，±5 |
-| pan_orbit_camera_cad | 34 | 26 | 27 | 87 | 复评（2026-12-30 线3 横图重做，初评 76，未达线登记）：854×480 横图、ClearColor 深底、发动机红缸盖+银机体。残差：PlaneEngine 真资产以程序代理、pisa env/SSAO blocked、主体偏左上；未与原图像素并排，±5 |
+| pan_orbit_camera_cad | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：相机拉近居中红缸盖+银机体占满画面、sun 5+area 700 env stand-in 提亮、bloom 0.3、ClearColor 深底。残差：PlaneEngine 真资产/pisa env/SSAO blocked（程序代理）、pan/zoom 输入 blocked；未与原图像素并排，±5 |
 | pan_orbit_camera_custom_input_plugin | 34 | 27 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 74，未达线登记）：854×480 横图、ClearColor 深底、径向发动机轮毂。残差：真资产代理、pisa env blocked、主体偏右上；未与原图像素并排，±5 |
 | pan_orbit_camera_minimal | 34 | 27 | 27 | 88 | 复评（2026-12-30 线3 横图重做，初评 74，未达线登记）：同 custom_input_plugin 构图/深底。残差：真资产代理、主体偏左下；未与原图像素并排，±5 |
 | pan_orbit_camera_ortho | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：相机目标回原点+ fov 4.6，3×3×3 发动机阵列居中完整入画（原偏右裁切）、sun 5.5 env stand-in 提亮、ClearColor 深底。残差：真 PlaneEngine 资产/pisa env/真正交 blocked（程序代理+长焦伪正交）；未与原图像素并排，±5 |
@@ -402,7 +402,7 @@ movement 0）。历史演进：初评 0 达标 → redo B
 | shader_shader_material | 36 | 26 | 27 | 89 | 复评（线5 重做 62→89，未过 90 如实登记）：横图、蓝立方鸟图标面片、标题/地面已删、ClearColor+sun 5。残差：custom material/uniform/sampler blocked、icon.png 未抄面片近似、AlphaMode::Blend 缺席；未与原图像素并排，±5 |
 | shader_shader_material_bindless | 36 | 26 | 27 | 89 | 复评（线5 重做 50→89，未过 90 如实登记）：横图、蓝立方+红圆柱双主体完整入画、标题/地面已删、ClearColor+sun 5。残差：bindless binding array blocked、logo 面片为等价可视化非原图；未与原图像素并排，±5 |
 | shader_shader_material_screenspace_texture | 36 | 26 | 26 | 88 | 复评（线5 重做 66→88，未过 90 如实登记）：横图、绿平面+彩纹立方、黄色屏框/标题已删、point 1002W 校准+ClearColor。残差：viewport UV/screenspace 采样 blocked、图案烘焙非屏固定、轨道相机冻结、FlightHelmet ORM 纹理未抄；未与原图像素并排，±5 |
-| shader_shader_prepass | 35 | 26 | 26 | 87 | 复评（线5 重做 62→87，未过 90 如实登记）：横图、绿平面+三立方（不透明/alpha-mask 棋盘/alpha-blend）原版场景、深度/法线/运动面板与标签已删、point 1002W+ClearColor。残差：prepass 纹理/MSAA/alpha-mask shader blocked、全屏 prepass 输出模式未呈现（只呈现底层场景）、icon 面片近似；未与原图像素并排，±5 |
+| shader_shader_prepass | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：相机拉近三立方（不透明/alpha-mask 棋盘/alpha-blend）+绿平面占幅、point 2004W（1002 校准 +1 档 tonemap 补偿）图标面片可读、ClearColor 背景。残差：prepass 纹理/MSAA/alpha-mask shader blocked、全屏 prepass 输出模式未呈现（只呈现底层场景）、icon 面片近似；未与原图像素并排，±5 |
 | shader_storage_buffer | 37 | 26 | 27 | 90 | 复评（线5 重做 62→90）：横图、13×7 彩立方网格填满画面、标题已删、ClearColor+sun 5。残差：storage buffer/MeshTag/vertex shader blocked、t=1.0 公式色静态快照；未与原图像素并排，±5 |
 
 ### shader_advanced 类（13 例，2026-12-30 线6 横图重渲复评）
