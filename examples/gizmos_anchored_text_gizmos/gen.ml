@@ -1,16 +1,6 @@
-(* Bevy examples/gizmos/anchored_text_gizmos.rs -> GLB parts (MIT/Apache upstream).
-   anchored text gizmos
-   Semantics: Anchor markers (crosses) with text placed by anchor: top-left, centre, bottom-right and right-anchored labels, each with its bounding rect wireframe.
-   BLOCKED/approx: bob/project form has no font/text-gizmo surface and no anchor layout; text is stroke-font bar geometry (geometric approximation, labelled as such), anchor placement computed in gen.ml. No real glyph rendering is claimed.
-   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry;
-   each primitive is its own part (intersecting components in
-   one part fail bob verify: negative genus). gen.ml also
-   writes the .humanoc part list deterministically.
-   Run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are gitignored.
-   Scene coords are bob Z-up; static example -- 5 s video holds
-   the frame (project form has no camera-move/animation key,
-   so no motion is faked). *)
+(* Bevy examples/gizmos/anchored_text_gizmos.rs -> GLB parts.
+   Similarity redo line4: upstream five anchored labels on dark
+   clear colour; stroke-font bars, see .humanoc header. *)
 
 #use "../../tools/hb_geometry.ml";;
 
@@ -197,10 +187,21 @@ let palette = [
   ("cyan","neon","0.15,0.9,1"); ("magenta","neon","1,0.3,0.9");
   ("orange","neon","1,0.55,0.15"); ("white","neon","0.95,0.95,0.95");
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
-  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3") ]
+  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
+  ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
+  ("darkplane","matte","0.1,0.1,0.1"); ("grayplane","matte","0.3,0.3,0.3");
+  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
+  ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
+  ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
+  ("turquoise","neon","0.25,0.88,0.82"); ("lime","neon","0,1,0");
+  ("fuchsia","neon","1,0,1"); ("purple","neon","0.5,0,0.5");
+  ("gold","neon","1,0.84,0"); ("darkcyan","neon","0,0.55,0.55");
+  ("navy","neon","0,0,0.5") ]
 (* Set by the per-example prologue below the common block. *)
 let ex_name = ref "" and ex_id = ref 0 and ex_camera = ref ""
 let ex_lights : string list ref = ref []
+let ex_background = ref ""
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
@@ -211,6 +212,8 @@ let write_all label =
     "schema=humanoc-project/1\ncharacter_id=%d\ntopology=bevy-%s/1\nparams_hash=%s\nrig=none\nground=false\ncamera=%s\n"
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
+  if !ex_background <> "" then
+    Printf.fprintf oc "background=%s\n" !ex_background;
   List.iter (fun (name, colour, _p) ->
     let (_, mat, col) =
       List.find (fun (n,_,_) -> n = colour) palette in
@@ -219,32 +222,21 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_anchored_text_gizmos"; ex_id := 410; ex_camera := "0,-10.5,4.8:0,0,1.6:45";
+  ex_name := "gizmos_anchored_text_gizmos"; ex_id := 410; ex_camera := "0,-5.5,0:0,0,0:45";
   ex_lights := [];
-  ex_header := "# Bevy examples/gizmos/anchored_text_gizmos.rs (MIT/Apache upstream), humanoc form:\n# anchored text gizmos\n# Semantics: Anchor markers (crosses) with text placed by anchor: top-left, centre, bottom-right and right-anchored labels, each with its bounding rect wireframe.\n# BLOCKED/approx: bob/project form has no font/text-gizmo surface and no anchor layout; text is stroke-font bar geometry (geometric approximation, labelled as such), anchor placement computed in gen.ml. No real glyph rendering is claimed.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_anchored_text_gizmos/gizmos_anchored_text_gizmos.humanoc \\\n#     --out build/examples/gizmos_anchored_text_gizmos --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_anchored_text_gizmos.gif\n"
+  ex_background := "0.169,0.173,0.184:1.4";
+  ex_header := "# Bevy examples/gizmos/anchored_text_gizmos.rs (MIT/Apache upstream), humanoc form:\n# gizmos_anchored_text_gizmos\n# Semantics: Camera2d upstream: five anchored labels left(red)/right(orange)/center(yellow)/top(green)/bottom(blue) at anchor*350px with white + markers on dark clear colour; 100px = 1 scene unit, label height 0.25\n# BLOCKED/approx: no font/text-gizmo surface; stroke-font bar geometry, upstream label rotation over time frozen horizontal, no real glyphs claimed\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_anchored_text_gizmos/gizmos_anchored_text_gizmos.humanoc \\\n#     --out build/examples/gizmos_anchored_text_gizmos --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_anchored_text_gizmos.gif\n"
 
-let anchor name (x,z) =
-  bar name (x -. 0.22,0.,z) (x +. 0.22,0.,z) 0.04;
-  bar name (x,0.,z -. 0.22) (x,0.,z +. 0.22) 0.04;
-  sphere name (x,0.,z) 0.09
+let plus (x,z) =
+  bar "white" (x-.0.09,0.,z) (x+.0.09,0.,z) 0.022;
+  bar "white" (x,0.,z-.0.09) (x,0.,z+.0.09) 0.022
 let () =
-  ground_plate ();
-  box "panel" (0.,0.45,2.0) (10.,0.25,4.4);
-  (* top-left anchor: text grows right/down from anchor *)
-  anchor "red" (-4.4,3.8);
-  text "cyan" (-4.4,0.,3.15) (0.3,0.,0.) (0.,0.,0.42) 0.03 "TOP LEFT";
-  rect_wire "gray" (-3.05,0.,3.36) (1.,0.,0.) (0.,0.,1.) 1.45 0.32 0.025;
-  (* centre anchor *)
-  anchor "red" (0.,2.1);
-  text "yellow" (-1.35,0.,1.85) (0.3,0.,0.) (0.,0.,0.42) 0.03 "CENTER";
-  rect_wire "gray" (0.,0.,2.06) (1.,0.,0.) (0.,0.,1.) 1.45 0.32 0.025;
-  (* bottom-right anchor: text ends at anchor *)
-  anchor "red" (4.4,0.55);
-  text "green" (1.15,0.,0.55) (0.3,0.,0.) (0.,0.,0.42) 0.03 "BOT RIGHT";
-  rect_wire "gray" (2.85,0.,0.76) (1.,0.,0.) (0.,0.,1.) 1.65 0.32 0.025;
-  (* right anchor, mid height *)
-  anchor "red" (4.4,3.4);
-  text "white" (3.15,0.,3.2) (0.3,0.,0.) (0.,0.,0.42) 0.03 "RIGHT";
-  text "white" (-3.6,0.,4.75) (0.34,0.,0.) (0.,0.,0.48) 0.032
-    "ANCHORED TEXT";
+  let u = (0.17,0.,0.) and v = (0.,0.,0.25) in
+  plus (-1.75,0.); plus (1.75,0.); plus (0.,0.);
+  plus (0.,1.75); plus (0.,-1.75);
+  text "red" (-1.75,0.,-0.125) u v 0.02 "LEFT";
+  text "orange" (0.87,0.,-0.125) u v 0.02 "RIGHT";
+  text "yellow" (-0.66,0.,-0.125) u v 0.02 "CENTER";
+  text "green" (-0.33,0.,1.5) u v 0.02 "TOP";
+  text "blue" (-0.55,0.,-1.75) u v 0.02 "BOTTOM";
   write_all "gizmos_anchored_text_gizmos"

@@ -1,16 +1,6 @@
-(* Bevy examples/gizmos/text_gizmos_3d.rs -> GLB parts (MIT/Apache upstream).
-   3D text gizmos
-   Semantics: Text labels on three 3D planes (front wall, floor, side wall) at different scales/colours, showing text gizmo orientation in space.
-   BLOCKED/approx: bob/project form has NO font/text-gizmo surface; text is stroke-font bar geometry (geometric approximation, labelled), no billboarding/real glyphs claimed; animation upstream not copied.
-   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry;
-   each primitive is its own part (intersecting components in
-   one part fail bob verify: negative genus). gen.ml also
-   writes the .humanoc part list deterministically.
-   Run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are gitignored.
-   Scene coords are bob Z-up; static example -- 5 s video holds
-   the frame (project form has no camera-move/animation key,
-   so no motion is faked). *)
+(* Bevy examples/gizmos/3d_text_gizmos.rs -> GLB parts.
+   Similarity redo line4: upstream Hello/Text/Gizmos rows;
+   stroke-font bars, see .humanoc header. *)
 
 #use "../../tools/hb_geometry.ml";;
 
@@ -197,10 +187,21 @@ let palette = [
   ("cyan","neon","0.15,0.9,1"); ("magenta","neon","1,0.3,0.9");
   ("orange","neon","1,0.55,0.15"); ("white","neon","0.95,0.95,0.95");
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
-  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3") ]
+  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
+  ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
+  ("darkplane","matte","0.1,0.1,0.1"); ("grayplane","matte","0.3,0.3,0.3");
+  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
+  ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
+  ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
+  ("turquoise","neon","0.25,0.88,0.82"); ("lime","neon","0,1,0");
+  ("fuchsia","neon","1,0,1"); ("purple","neon","0.5,0,0.5");
+  ("gold","neon","1,0.84,0"); ("darkcyan","neon","0,0.55,0.55");
+  ("navy","neon","0,0,0.5") ]
 (* Set by the per-example prologue below the common block. *)
 let ex_name = ref "" and ex_id = ref 0 and ex_camera = ref ""
 let ex_lights : string list ref = ref []
+let ex_background = ref ""
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
@@ -211,6 +212,8 @@ let write_all label =
     "schema=humanoc-project/1\ncharacter_id=%d\ntopology=bevy-%s/1\nparams_hash=%s\nrig=none\nground=false\ncamera=%s\n"
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
+  if !ex_background <> "" then
+    Printf.fprintf oc "background=%s\n" !ex_background;
   List.iter (fun (name, colour, _p) ->
     let (_, mat, col) =
       List.find (fun (n,_,_) -> n = colour) palette in
@@ -219,16 +222,14 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_text_gizmos_3d"; ex_id := 413; ex_camera := "0,-11,6:0,0,1.2:45";
+  ex_name := "gizmos_text_gizmos_3d"; ex_id := 413; ex_camera := "0,-10,0:0,0,0:45";
   ex_lights := [];
-  ex_header := "# Bevy examples/gizmos/text_gizmos_3d.rs (MIT/Apache upstream), humanoc form:\n# 3D text gizmos\n# Semantics: Text labels on three 3D planes (front wall, floor, side wall) at different scales/colours, showing text gizmo orientation in space.\n# BLOCKED/approx: bob/project form has NO font/text-gizmo surface; text is stroke-font bar geometry (geometric approximation, labelled), no billboarding/real glyphs claimed; animation upstream not copied.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_text_gizmos_3d/gizmos_text_gizmos_3d.humanoc \\\n#     --out build/examples/gizmos_text_gizmos_3d --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_text_gizmos_3d.gif\n"
+  ex_background := "0.169,0.173,0.184:1.4";
+  ex_header := "# Bevy examples/gizmos/3d_text_gizmos.rs (MIT/Apache upstream), humanoc form:\n# gizmos_text_gizmos_3d\n# Semantics: upstream scene: Hello (red, y=1.5), Text (orange, y=0), Gizmos (yellow, y=-1.5) size 1 on dark clear colour, camera (0,0,10) bevy\n# BLOCKED/approx: no font/text-gizmo surface; stroke-font bar geometry, upstream Y-rotation animation frozen front-facing, line width 4 approximated by bar thickness\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_text_gizmos_3d/gizmos_text_gizmos_3d.humanoc \\\n#     --out build/examples/gizmos_text_gizmos_3d --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_text_gizmos_3d.gif\n"
 
 let () =
-  ground_plate ();
-  grid "gray" (0.,0.,0.02) 5.5 3.5 1. 0.018;
-  text "cyan" (-3.6,1.8,3.2) (0.42,0.,0.) (0.,0.,0.62) 0.04 "TEXT 3D";
-  text "yellow" (-3.4,-2.6,0.06) (0.42,0.,0.) (0.,0.62,0.) 0.04 "FLOOR";
-  text "magenta" (4.6,1.6,1.2) (0.,-0.42,0.) (0.,0.,0.62) 0.04 "SIDE";
-  text "white" (-2.2,0.,1.7) (0.3,0.,0.) (0.,0.,0.44) 0.032 "GIZMO";
-  text "white" (-1.1,0.,0.75) (0.2,0.,0.) (0.,0.,0.3) 0.025 "SMALL";
+  let u = (0.42,0.,0.) and v = (0.,0.,0.62) in
+  text "red" (-1.36,0.,1.19) u v 0.04 "HELLO";
+  text "orange" (-1.09,0.,-0.31) u v 0.04 "TEXT";
+  text "yellow" (-1.64,0.,-1.81) u v 0.04 "GIZMOS";
   write_all "gizmos_text_gizmos_3d"

@@ -1,16 +1,6 @@
-(* Bevy examples/gizmos/transform_gizmo.rs -> GLB parts (MIT/Apache upstream).
-   interactive transform gizmo (translate/rotate/scale)
-   Semantics: Selected cuboid wireframe with translate arrows (X/Y/Z), rotate rings (three planes) and scale handles (lines ending in cubes) around a centre sphere.
-   BLOCKED/approx: no Gizmos/picking/drag interaction in bob/project form -- gizmo is static neon bar geometry, dragging/hover/mode keys upstream not copied and not claimed; 1px lines approximated by bars.
-   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry;
-   each primitive is its own part (intersecting components in
-   one part fail bob verify: negative genus). gen.ml also
-   writes the .humanoc part list deterministically.
-   Run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are gitignored.
-   Scene coords are bob Z-up; static example -- 5 s video holds
-   the frame (project form has no camera-move/animation key,
-   so no motion is faked). *)
+(* Bevy examples/gizmos/transform_gizmo.rs -> GLB parts.
+   Similarity redo line4: upstream table + green cube + gizmo;
+   neon bar geometry, see .humanoc header. *)
 
 #use "../../tools/hb_geometry.ml";;
 
@@ -197,10 +187,21 @@ let palette = [
   ("cyan","neon","0.15,0.9,1"); ("magenta","neon","1,0.3,0.9");
   ("orange","neon","1,0.55,0.15"); ("white","neon","0.95,0.95,0.95");
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
-  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3") ]
+  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
+  ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
+  ("darkplane","matte","0.1,0.1,0.1"); ("grayplane","matte","0.3,0.3,0.3");
+  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
+  ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
+  ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
+  ("turquoise","neon","0.25,0.88,0.82"); ("lime","neon","0,1,0");
+  ("fuchsia","neon","1,0,1"); ("purple","neon","0.5,0,0.5");
+  ("gold","neon","1,0.84,0"); ("darkcyan","neon","0,0.55,0.55");
+  ("navy","neon","0,0,0.5") ]
 (* Set by the per-example prologue below the common block. *)
 let ex_name = ref "" and ex_id = ref 0 and ex_camera = ref ""
 let ex_lights : string list ref = ref []
+let ex_background = ref ""
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
@@ -211,6 +212,8 @@ let write_all label =
     "schema=humanoc-project/1\ncharacter_id=%d\ntopology=bevy-%s/1\nparams_hash=%s\nrig=none\nground=false\ncamera=%s\n"
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
+  if !ex_background <> "" then
+    Printf.fprintf oc "background=%s\n" !ex_background;
   List.iter (fun (name, colour, _p) ->
     let (_, mat, col) =
       List.find (fun (n,_,_) -> n = colour) palette in
@@ -219,30 +222,24 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_transform_gizmo"; ex_id := 415; ex_camera := "0,-10.5,5.5:0,0,1.4:45";
-  ex_lights := [];
-  ex_header := "# Bevy examples/gizmos/transform_gizmo.rs (MIT/Apache upstream), humanoc form:\n# interactive transform gizmo (translate/rotate/scale)\n# Semantics: Selected cuboid wireframe with translate arrows (X/Y/Z), rotate rings (three planes) and scale handles (lines ending in cubes) around a centre sphere.\n# BLOCKED/approx: no Gizmos/picking/drag interaction in bob/project form -- gizmo is static neon bar geometry, dragging/hover/mode keys upstream not copied and not claimed; 1px lines approximated by bars.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_transform_gizmo/gizmos_transform_gizmo.humanoc \\\n#     --out build/examples/gizmos_transform_gizmo --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_transform_gizmo.gif\n"
+  ex_name := "gizmos_transform_gizmo"; ex_id := 415; ex_camera := "0,-8,4:0,0,0.5:45";
+  ex_lights := ["light=sun:0.35,0.65,-1:1,1,1:5"];
+  ex_background := "0.169,0.173,0.184:1.4";
+  ex_header := "# Bevy examples/gizmos/transform_gizmo.rs (MIT/Apache upstream), humanoc form:\n# gizmos_transform_gizmo\n# Semantics: upstream scene: gray 10x10 plane, red table (top 1.5x0.15x1 at (-2,1,0) bevy + 4 legs, selected by default) with transform gizmo rings/arrows around it, green cube at (2,0.5,0), directional light default 10000 lux -> sun 5 with tonemap compensation, camera (0,4,8) bevy\n# BLOCKED/approx: no picking/drag interaction; static neon gizmo geometry, mode keys/UI panel excluded, 1px lines approximated by bars\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_transform_gizmo/gizmos_transform_gizmo.humanoc \\\n#     --out build/examples/gizmos_transform_gizmo --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_transform_gizmo.gif\n"
 
 let () =
-  ground_plate ();
-  grid "gray" (0.,0.,0.02) 5.5 3.5 1. 0.018;
-  let c = (0.,0.,1.9) in
-  cuboid_wire "white" c (1.7,1.7,1.7) 0.035;
-  sphere "yellow" c 0.16;
-  (* translate arrows *)
-  arrow "red" c (3.1,0.,1.9) 0.05 0.2;
-  arrow "green" c (0.,3.1,1.9) 0.05 0.2;
-  arrow "blue" c (0.,0.,5.0) 0.05 0.2;
-  (* rotate rings *)
-  circle "red" c 2.15 (0.,1.,0.) (0.,0.,1.) 0.04;
-  circle "green" c 2.15 (1.,0.,0.) (0.,0.,1.) 0.04;
-  circle "blue" c 2.15 (1.,0.,0.) (0.,1.,0.) 0.04;
-  (* scale handles: diagonal lines ending in cubes *)
-  List.iter (fun (name,d) ->
-    let e = add c (scale 2.7 (normalize d)) in
-    bar name c e 0.035;
-    box name e (0.34,0.34,0.34))
-    [("red",(1.,0.,1.)); ("green",(0.,1.,1.)); ("blue",(-1.,0.,1.))];
-  text "white" (-3.4,0.,5.7) (0.34,0.,0.) (0.,0.,0.48) 0.032
-    "TRANSFORM GIZMO";
+  box "grayplane" (0.,0.,-0.03) (10.,10.,0.06);
+  box "tabletop" (-2.,0.,1.) (1.5,1.,0.15);
+  List.iter (fun (dx,dy) ->
+    box "tableleg" (-2.+.dx,dy,0.5) (0.1,0.1,0.85))
+    [(-0.6,-0.4);(0.6,-0.4);(-0.6,0.4);(0.6,0.4)];
+  box "greencube" (2.,0.,0.5) (1.,1.,1.);
+  let c = (-2.,0.,1.) in
+  sphere "white" c 0.09;
+  arrow "red" c (-0.4,0.,1.) 0.04 0.16;
+  arrow "green" c (-2.,0.,2.6) 0.04 0.16;
+  arrow "blue" c (-2.,-1.6,1.) 0.04 0.16;
+  circle "red" c 1.3 (0.,1.,0.) (0.,0.,1.) 0.035;
+  circle "green" c 1.3 (1.,0.,0.) (0.,1.,0.) 0.035;
+  circle "blue" c 1.3 (1.,0.,0.) (0.,0.,1.) 0.035;
   write_all "gizmos_transform_gizmo"

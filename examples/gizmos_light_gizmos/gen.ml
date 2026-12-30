@@ -1,16 +1,6 @@
-(* Bevy examples/gizmos/light_gizmos.rs -> GLB parts (MIT/Apache upstream).
-   light gizmos
-   Semantics: Point-light gizmo (sphere+rays), spot-light cone wireframe, directional-light parallel arrows, rect-light rect wireframe; matching real bob lights (point/area/sun in .humanoc) light the ground.
-   BLOCKED/approx: no Gizmos surface/1px lines in bob/project form (neon bar geometry); spot cone is wireframe only -- bob spot form not claimed, spot illumination approximated by area light; gizmo config toggles/UI upstream not copied.
-   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry;
-   each primitive is its own part (intersecting components in
-   one part fail bob verify: negative genus). gen.ml also
-   writes the .humanoc part list deterministically.
-   Run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are gitignored.
-   Scene coords are bob Z-up; static example -- 5 s video holds
-   the frame (project form has no camera-move/animation key,
-   so no motion is faked). *)
+(* Bevy examples/gizmos/light_gizmos.rs -> GLB parts.
+   Similarity redo line4: upstream white disc, blue cubes, four
+   light gizmos in upstream colours; see .humanoc header. *)
 
 #use "../../tools/hb_geometry.ml";;
 
@@ -197,10 +187,21 @@ let palette = [
   ("cyan","neon","0.15,0.9,1"); ("magenta","neon","1,0.3,0.9");
   ("orange","neon","1,0.55,0.15"); ("white","neon","0.95,0.95,0.95");
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
-  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3") ]
+  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
+  ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
+  ("darkplane","matte","0.1,0.1,0.1"); ("grayplane","matte","0.3,0.3,0.3");
+  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
+  ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
+  ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
+  ("turquoise","neon","0.25,0.88,0.82"); ("lime","neon","0,1,0");
+  ("fuchsia","neon","1,0,1"); ("purple","neon","0.5,0,0.5");
+  ("gold","neon","1,0.84,0"); ("darkcyan","neon","0,0.55,0.55");
+  ("navy","neon","0,0,0.5") ]
 (* Set by the per-example prologue below the common block. *)
 let ex_name = ref "" and ex_id = ref 0 and ex_camera = ref ""
 let ex_lights : string list ref = ref []
+let ex_background = ref ""
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
@@ -211,6 +212,8 @@ let write_all label =
     "schema=humanoc-project/1\ncharacter_id=%d\ntopology=bevy-%s/1\nparams_hash=%s\nrig=none\nground=false\ncamera=%s\n"
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
+  if !ex_background <> "" then
+    Printf.fprintf oc "background=%s\n" !ex_background;
   List.iter (fun (name, colour, _p) ->
     let (_, mat, col) =
       List.find (fun (n,_,_) -> n = colour) palette in
@@ -219,38 +222,34 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_light_gizmos"; ex_id := 412; ex_camera := "0,-11.5,5.5:0,0,1.2:45";
-  ex_lights := ["light=point:-4,0,3.2:1,0.85,0.4:200:0"; "light=area:0.2,0,3.6:0.2,0,0:0.6,0.8,1:120:1.2,1.2"; "light=sun:0.4,0.3,-1:1,1,1:0.25"];
-  ex_header := "# Bevy examples/gizmos/light_gizmos.rs (MIT/Apache upstream), humanoc form:\n# light gizmos\n# Semantics: Point-light gizmo (sphere+rays), spot-light cone wireframe, directional-light parallel arrows, rect-light rect wireframe; matching real bob lights (point/area/sun in .humanoc) light the ground.\n# BLOCKED/approx: no Gizmos surface/1px lines in bob/project form (neon bar geometry); spot cone is wireframe only -- bob spot form not claimed, spot illumination approximated by area light; gizmo config toggles/UI upstream not copied.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_light_gizmos/gizmos_light_gizmos.humanoc \\\n#     --out build/examples/gizmos_light_gizmos --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_light_gizmos.gif\n"
+  ex_name := "gizmos_light_gizmos"; ex_id := 412; ex_camera := "-2.5,-9,4.5:0,0,0.6:45";
+  ex_lights := ["light=point:0,0,1.5:0.3,0.7,0.7:1002:0"; "light=area:0,3,3:0,0,0:1,0.8,0.6:40:1.5,0.8"; "light=sun:0.78,0,-0.62:1,0.84,0:0.15"];
+  ex_background := "0.169,0.173,0.184:1.7";
+  ex_header := "# Bevy examples/gizmos/light_gizmos.rs (MIT/Apache upstream), humanoc form:\n# gizmos_light_gizmos\n# Semantics: upstream scene: white circle r=4, three blue cubes x=-2/0/2, dark-cyan point gizmo at (0,1.5,0) bevy, purple spot cone from (4,2,0), gold directional arrows at (-4,2,0), orange rect wire at (0,3,-3); camera (-2.5,4.5,9) bevy; point 1e6 lm -> 1002 W, rect 200k lm -> 200 W, directional 0.05x10000 lux -> sun 0.5\n# BLOCKED/approx: no Gizmos surface/1px lines; neon bar gizmos, spot illumination approximated (no bob spot cone in project form claimed), config toggles/UI excluded\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.7, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_light_gizmos/gizmos_light_gizmos.humanoc \\\n#     --out build/examples/gizmos_light_gizmos --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_light_gizmos.gif\n"
 
 let () =
-  ground_plate ();
-  (* point light gizmo *)
-  sphere "yellow" (-4.,0.,3.2) 0.3;
+  new_part "whitematte"
+    (fun out -> Hb_geometry.disc_scene out (0.,0.,0.02) 4. 0.04 64);
+  List.iter (fun x -> box "cubeblue" (x,0.,0.5) (1.,1.,1.))
+    [-2.;0.;2.];
+  sphere "darkcyan" (0.,0.,1.5) 0.16;
   for i = 0 to 7 do
     let t = float i *. pi /. 4. in
-    bar "yellow" (-4.+.0.45*.cos t,0.,3.2 +. 0.45*.sin t)
-                 (-4.+.0.8*.cos t,0.,3.2 +. 0.8*.sin t) 0.04
+    bar "darkcyan" (0.3*.cos t,0.,1.5+.0.3*.sin t)
+      (0.55*.cos t,0.,1.5+.0.55*.sin t) 0.03
   done;
-  text "yellow" (-4.7,0.,1.9) (0.26,0.,0.) (0.,0.,0.38) 0.03 "POINT";
-  (* spot cone wireframe *)
-  sphere "cyan" (0.2,0.,3.6) 0.22;
-  circle "cyan" (0.2,0.,0.7) 1.25 (1.,0.,0.) (0.,1.,0.) 0.04;
+  bar "darkcyan" (0.,0.3,1.5) (0.,0.55,1.5) 0.03;
+  bar "darkcyan" (0.,-0.3,1.5) (0.,-0.55,1.5) 0.03;
+  sphere "purple" (4.,0.,2.) 0.14;
+  circle "purple" (1.5,0.,0.6) 1.1 (0.,1.,0.) (0.,0.,1.) 0.03;
   List.iter (fun t ->
-    bar "cyan" (0.2,0.,3.6)
-      (0.2 +. 1.25*.cos t, 1.25*.sin t, 0.7) 0.03)
+    bar "purple" (4.,0.,2.)
+      (1.5, 1.1*.cos t, 0.6+.1.1*.sin t) 0.025)
     [0.; pi/.2.; pi; 1.5*.pi; pi/.4.; 1.25*.pi];
-  text "cyan" (-0.45,0.,4.35) (0.26,0.,0.) (0.,0.,0.38) 0.03 "SPOT";
-  (* directional arrows *)
-  List.iter (fun x ->
-    arrow "orange" (x,0.,4.3) (x +. 0.7,0.,3.1) 0.04 0.15)
-    [2.6;3.5;4.4];
-  text "orange" (2.7,0.,4.75) (0.26,0.,0.) (0.,0.,0.38) 0.03 "DIR";
-  (* rect light wireframe *)
-  rect_wire "magenta" (3.6,0.,1.6) (1.,0.,0.) (0.,0.,1.) 1.1 0.65 0.045;
-  bar "magenta" (2.5,0.,2.25) (4.7,0.,0.95) 0.03;
-  bar "magenta" (2.5,0.,0.95) (4.7,0.,2.25) 0.03;
-  text "magenta" (3.05,0.,0.35) (0.26,0.,0.) (0.,0.,0.38) 0.03 "RECT";
-  text "white" (-2.6,0.,5.6) (0.34,0.,0.) (0.,0.,0.48) 0.032
-    "LIGHT GIZMOS";
+  List.iter (fun y ->
+    arrow "gold" (-4.,y,2.6) (-2.9,y,1.8) 0.035 0.13)
+    [-0.7;0.;0.7];
+  rect_wire "orange" (0.,2.6,2.6) (1.,0.,0.) (0.,0.7,0.7) 0.75 0.4 0.035;
+  bar "orange" (-0.75,2.32,2.32) (0.75,2.88,2.88) 0.025;
+  bar "orange" (-0.75,2.88,2.88) (0.75,2.32,2.32) 0.025;
   write_all "gizmos_light_gizmos"

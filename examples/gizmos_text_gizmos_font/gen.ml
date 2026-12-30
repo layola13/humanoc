@@ -1,16 +1,6 @@
-(* Bevy examples/gizmos/text_gizmos_font.rs -> GLB parts (MIT/Apache upstream).
-   font used by text gizmos (specimen)
-   Semantics: Character specimen grid A-Z / 0-9 rows showing the glyph set a text-gizmo font must cover.
-   BLOCKED/approx: bob/project form has NO font surface -- the upstream gizmo font itself cannot be shown; glyphs are stroke-font bar geometry (geometric approximation, labelled), NOT the upstream font shapes.
-   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry;
-   each primitive is its own part (intersecting components in
-   one part fail bob verify: negative genus). gen.ml also
-   writes the .humanoc part list deterministically.
-   Run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are gitignored.
-   Scene coords are bob Z-up; static example -- 5 s video holds
-   the frame (project form has no camera-move/animation key,
-   so no motion is faked). *)
+(* Bevy examples/gizmos/text_gizmos_font.rs -> GLB parts.
+   Similarity redo line4: white specimen rows on dark clear;
+   stroke-font bars, see .humanoc header. *)
 
 #use "../../tools/hb_geometry.ml";;
 
@@ -197,10 +187,21 @@ let palette = [
   ("cyan","neon","0.15,0.9,1"); ("magenta","neon","1,0.3,0.9");
   ("orange","neon","1,0.55,0.15"); ("white","neon","0.95,0.95,0.95");
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
-  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3") ]
+  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
+  ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
+  ("darkplane","matte","0.1,0.1,0.1"); ("grayplane","matte","0.3,0.3,0.3");
+  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
+  ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
+  ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
+  ("turquoise","neon","0.25,0.88,0.82"); ("lime","neon","0,1,0");
+  ("fuchsia","neon","1,0,1"); ("purple","neon","0.5,0,0.5");
+  ("gold","neon","1,0.84,0"); ("darkcyan","neon","0,0.55,0.55");
+  ("navy","neon","0,0,0.5") ]
 (* Set by the per-example prologue below the common block. *)
 let ex_name = ref "" and ex_id = ref 0 and ex_camera = ref ""
 let ex_lights : string list ref = ref []
+let ex_background = ref ""
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
@@ -211,6 +212,8 @@ let write_all label =
     "schema=humanoc-project/1\ncharacter_id=%d\ntopology=bevy-%s/1\nparams_hash=%s\nrig=none\nground=false\ncamera=%s\n"
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
+  if !ex_background <> "" then
+    Printf.fprintf oc "background=%s\n" !ex_background;
   List.iter (fun (name, colour, _p) ->
     let (_, mat, col) =
       List.find (fun (n,_,_) -> n = colour) palette in
@@ -219,19 +222,16 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_text_gizmos_font"; ex_id := 414; ex_camera := "0,-10.5,5:0,0,1.8:45";
+  ex_name := "gizmos_text_gizmos_font"; ex_id := 414; ex_camera := "0,-7.5,0:0,0,0:45";
   ex_lights := [];
-  ex_header := "# Bevy examples/gizmos/text_gizmos_font.rs (MIT/Apache upstream), humanoc form:\n# font used by text gizmos (specimen)\n# Semantics: Character specimen grid A-Z / 0-9 rows showing the glyph set a text-gizmo font must cover.\n# BLOCKED/approx: bob/project form has NO font surface -- the upstream gizmo font itself cannot be shown; glyphs are stroke-font bar geometry (geometric approximation, labelled), NOT the upstream font shapes.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_text_gizmos_font/gizmos_text_gizmos_font.humanoc \\\n#     --out build/examples/gizmos_text_gizmos_font --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_text_gizmos_font.gif\n"
+  ex_background := "0.169,0.173,0.184:1.4";
+  ex_header := "# Bevy examples/gizmos/text_gizmos_font.rs (MIT/Apache upstream), humanoc form:\n# gizmos_text_gizmos_font\n# Semantics: Camera2d upstream: white glyph specimen block centred on dark clear colour (ALL_GLYPHS rows); local stroke glyph set covers A-Z/0-9 rows centred the same way\n# BLOCKED/approx: no font surface; upstream Hershey glyph shapes and symbol rows not reproduced, stroke-font bar geometry only\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_text_gizmos_font/gizmos_text_gizmos_font.humanoc \\\n#     --out build/examples/gizmos_text_gizmos_font --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_text_gizmos_font.gif\n"
 
 let () =
-  ground_plate ();
-  box "panel" (0.,0.45,2.2) (10.4,0.25,4.6);
-  text "white" (-4.7,0.,3.55) (0.36,0.,0.) (0.,0.,0.52) 0.035
-    "ABCDEFGHIJKLM";
-  text "cyan" (-4.7,0.,2.55) (0.36,0.,0.) (0.,0.,0.52) 0.035
-    "NOPQRSTUVWXYZ";
-  text "yellow" (-4.7,0.,1.55) (0.36,0.,0.) (0.,0.,0.52) 0.035
-    "0123456789";
-  text "white" (-4.7,0.,0.55) (0.3,0.,0.) (0.,0.,0.44) 0.032
-    "FONT SPECIMEN";
+  let u = (0.3,0.,0.) and v = (0.,0.,0.44) in
+  List.iteri (fun i row ->
+    let w = text_width (String.length row) *. 0.3 in
+    text "white" (-.w/.2.,0.,1.9-.0.62*.float i) u v 0.032 row)
+    ["ABCDEFGHIJK"; "LMNOPQRSTUV"; "WXYZ0123456";
+     "789ABCDEFGHI"; "JKLMNOPQRST"; "UVWXYZ01234"];
   write_all "gizmos_text_gizmos_font"

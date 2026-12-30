@@ -1,16 +1,6 @@
 (* Bevy examples/gizmos/axes.rs -> GLB parts (MIT/Apache upstream).
-   axes gizmos
-   Semantics: Axes triads (X red/Y green/Z blue in Bevy gizmo colours, mapped to scene Z-up) at several positions, lengths and rotations, with X/Y/Z labels.
-   BLOCKED/approx: no Gizmos immediate-mode/1px-line surface in bob/project form; axes are neon bar+cone geometry. Animation upstream not copied.
-   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry;
-   each primitive is its own part (intersecting components in
-   one part fail bob verify: negative genus). gen.ml also
-   writes the .humanoc part list deterministically.
-   Run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are gitignored.
-   Scene coords are bob Z-up; static example -- 5 s video holds
-   the frame (project form has no camera-move/animation key,
-   so no motion is faked). *)
+   Similarity redo line4: upstream two cubes + axes on dark plane;
+   neon bar geometry, see .humanoc header. *)
 
 #use "../../tools/hb_geometry.ml";;
 
@@ -197,10 +187,21 @@ let palette = [
   ("cyan","neon","0.15,0.9,1"); ("magenta","neon","1,0.3,0.9");
   ("orange","neon","1,0.55,0.15"); ("white","neon","0.95,0.95,0.95");
   ("gray","neon","0.55,0.58,0.62"); ("dark","neon","0.16,0.17,0.2");
-  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3") ]
+  ("panel","neon","0.13,0.16,0.22"); ("skin","neon","0.55,0.4,0.3");
+  ("beige","matte","0.8,0.7,0.6"); ("planegreen","matte","0.3,0.5,0.3");
+  ("darkplane","matte","0.18,0.18,0.18"); ("grayplane","matte","0.3,0.3,0.3");
+  ("cubeblue","matte","0.486,0.565,1"); ("steelblue","matte","0.6,0.7,0.8");
+  ("tabletop","matte","0.8,0.3,0.3"); ("tableleg","matte","0.6,0.2,0.2");
+  ("greencube","matte","0.3,0.8,0.3"); ("whitematte","matte","1,1,1");
+  ("black","neon","0.05,0.05,0.05"); ("crimson","neon","0.86,0.08,0.24");
+  ("turquoise","neon","0.25,0.88,0.82"); ("lime","neon","0,1,0");
+  ("fuchsia","neon","1,0,1"); ("purple","neon","0.5,0,0.5");
+  ("gold","neon","1,0.84,0"); ("darkcyan","neon","0,0.55,0.55");
+  ("navy","neon","0,0,0.5") ]
 (* Set by the per-example prologue below the common block. *)
 let ex_name = ref "" and ex_id = ref 0 and ex_camera = ref ""
 let ex_lights : string list ref = ref []
+let ex_background = ref ""
 let ex_header = ref ""
 let write_all label =
   let ps = List.rev !parts in
@@ -211,6 +212,8 @@ let write_all label =
     "schema=humanoc-project/1\ncharacter_id=%d\ntopology=bevy-%s/1\nparams_hash=%s\nrig=none\nground=false\ncamera=%s\n"
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
+  if !ex_background <> "" then
+    Printf.fprintf oc "background=%s\n" !ex_background;
   List.iter (fun (name, colour, _p) ->
     let (_, mat, col) =
       List.find (fun (n,_,_) -> n = colour) palette in
@@ -219,30 +222,21 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_axes"; ex_id := 411; ex_camera := "0,-11,5.5:0,0,1.2:45";
-  ex_lights := [];
-  ex_header := "# Bevy examples/gizmos/axes.rs (MIT/Apache upstream), humanoc form:\n# axes gizmos\n# Semantics: Axes triads (X red/Y green/Z blue in Bevy gizmo colours, mapped to scene Z-up) at several positions, lengths and rotations, with X/Y/Z labels.\n# BLOCKED/approx: no Gizmos immediate-mode/1px-line surface in bob/project form; axes are neon bar+cone geometry. Animation upstream not copied.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_axes/gizmos_axes.humanoc \\\n#     --out build/examples/gizmos_axes --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_axes.gif\n"
+  ex_name := "gizmos_axes"; ex_id := 411; ex_camera := "0,8,1.5:0,0,-0.5:45";
+  ex_lights := ["light=point:2,0,6:1,1,1:1002:0"; "light=area:0,7,4:0,0,0:1,1,1:500:6,4"];
+  (* area fill = ambient stand-in, registered *)
+  ex_background := "0.169,0.173,0.184:1.7";
+  ex_header := "# Bevy examples/gizmos/axes.rs (MIT/Apache upstream), humanoc form:\n# gizmos_axes\n# Semantics: upstream scene: beige 1.0 cube and steel-blue 0.5 cube with RGB axes gizmos (X red, Y green up, Z blue), dark 0.1 plane 20x20 at y=-2 bevy, camera (0,1.5,-8) bevy, point light (2,6,0) default -> 1002 W; representative cube poses\n# BLOCKED/approx: no Gizmos immediate-mode/1px-line surface; neon bar+cone axes, seeded random transform animation frozen at representative poses\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.7, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_axes/gizmos_axes.humanoc \\\n#     --out build/examples/gizmos_axes --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_axes.gif\n"
 
-let triad c len (ux,uy,uz) =
-  let rot (x,y,z) =
-    (* rotate about scene Z by uz, then tilt about X by ux *)
-    let x1 = x*.cos uz -. y*.sin uz and y1 = x*.sin uz +. y*.cos uz in
-    (x1, y1*.cos ux -. z*.sin ux, y1*.sin ux +. z*.cos ux) in
-  ignore uy;
-  arrow "red" c (add c (rot (len,0.,0.))) 0.04 0.15;
-  arrow "green" c (add c (rot (0.,len,0.))) 0.04 0.15;
-  arrow "blue" c (add c (rot (0.,0.,len))) 0.04 0.15;
-  sphere "white" c 0.1
+let triad c len =
+  arrow "red" c (add c (len,0.,0.)) 0.03 0.11;
+  arrow "green" c (add c (0.,0.,len)) 0.03 0.11;
+  arrow "blue" c (add c (0.,-.len,0.)) 0.03 0.11;
+  sphere "white" c 0.06
 let () =
-  ground_plate ();
-  grid "gray" (0.,0.,0.02) 5.5 3.5 1. 0.018;
-  triad (-3.8,0.,0.4) 1.9 (0.,0.,0.);
-  triad (0.,0.,0.4) 1.4 (0.,0.,0.7);
-  triad (3.6,0.,0.4) 1.1 (0.6,0.,-0.5);
-  triad (-1.8,0.,3.2) 0.8 (0.,0.,2.4);
-  triad (2.2,0.,3.4) 1.6 (-0.5,0.,1.2);
-  text "red" (-1.7,0.,0.5) (0.3,0.,0.) (0.,0.,0.42) 0.03 "X";
-  text "green" (-3.95,-1.6,0.5) (0.3,0.,0.) (0.,0.,0.42) 0.03 "Y";
-  text "blue" (-3.95,0.,2.6) (0.3,0.,0.) (0.,0.,0.42) 0.03 "Z";
-  text "white" (-1.0,0.,5.3) (0.42,0.,0.) (0.,0.,0.6) 0.035 "AXES";
+  box "darkplane" (0.,0.,-2.03) (20.,20.,0.06);
+  box "beige" (-2.1,0.,0.2) (1.8,1.8,1.8);
+  triad (-2.1,0.95,0.2) 1.5;
+  box "steelblue" (1.9,0.5,-0.6) (0.95,0.95,0.95);
+  triad (1.9,1.0,-0.6) 0.85;
   write_all "gizmos_axes"
