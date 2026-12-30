@@ -6,13 +6,17 @@
    rough/metal map) with viewport UVs, so the pattern is
    fixed to the screen while the camera orbits at
    45 deg/s. Camera starts (4,2.5,4)->origin.
-   Baked here: green plane, cube with a screen-aligned
-   gradient/noise tile pattern on the visible faces.
+   Baked here: green plane, cube face tiles evaluating
+   the fragment formula at the snapshot viewport UVs:
+   the centre crop of the ORM map (dark-red/green-rim
+   upper lens, orange rays, bright lower lens), neon
+   unlit as the shader returns the sample directly.
    BLOCKED: bob/project form has NO viewport-UV /
    screenspace texture sampling or custom shader surface;
-   the helmet texture is not copied and the camera orbit
-   is a static snapshot, so screen-fixity cannot be
-   demonstrated in motion -- registered, not faked.
+   the ORM map itself is not sampled (formula crop
+   approximation) and the camera orbit is a static
+   snapshot, so screen-fixity cannot be demonstrated
+   in motion -- registered, not faked.
    Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y).
    Parts are GLB via tools/hb_geometry.ml (hb_geometry), one part per primitive;
    gen.ml also writes the .humanoc. .glb are gitignored. *)
@@ -353,20 +357,40 @@ let () =
   ex_name := "shader_shader_material_screenspace_texture";
   ex_id := 712;
   ex_camera := "4,-4,2.5:0,0,0.25:45";
-  ex_lights := [ "light=point:4,-4,8:1,1,1:1002:0" ];
-  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
-  ex_header := "# Bevy examples/shader/shader_material_screenspace_texture.rs:\n# green plane 5x5 srgb(0.3,0.5,0.3), point light (4,8,4), cube\n# (0,0.5,0) sampling FlightHelmet ORM texture by viewport UV (pattern\n# screen-fixed), camera orbiting 45deg/s from (4,2.5,4). Baked:\n# screen-aligned gradient/noise face tiles.\n# BLOCKED: bob has NO viewport-UV/screenspace sampling/shader surface;\n# texture not copied, orbit static snapshot, screen-fixity not shown\n# in motion.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material_screenspace_texture/shader_shader_material_screenspace_texture.humanoc \\\n#     --out build/examples/shader_shader_material_screenspace_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material_screenspace_texture.gif\n"
+  ex_lights := [ "light=point:4,-4,8:1,1,1:1002:0";
+                 "light=area:4,-6,5:0,0,0:1,1,1:220:7,5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7";
+                "exposure=0.3" ];
+  ex_header := "# Bevy examples/shader/shader_material_screenspace_texture.rs:\n# green plane 5x5 srgb(0.3,0.5,0.3), point light (4,8,4), cube\n# (0,0.5,0) sampling FlightHelmet ORM texture by viewport UV (pattern\n# screen-fixed), camera orbiting 45deg/s from (4,2.5,4). Baked:\n# fragment formula at snapshot viewport UVs = ORM centre crop\n# (dark-red/green-rim upper lens, orange rays, bright lower\n# lens), neon unlit tiles 12x12 per visible face.\n# BLOCKED: bob has NO viewport-UV/screenspace sampling/shader surface;\n# ORM map not sampled (formula crop approx), orbit static\n# snapshot, screen-fixity not shown in motion.\n# Similarity redo line7 (2026-12-30): invented rainbow gradient\n# retired for the ORM centre-crop formula, area fill +\n# exposure 0.3 lift the green plane, point 1002W (/998),\n# flat ClearColor bg; GPU shader still blocked.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material_screenspace_texture/shader_shader_material_screenspace_texture.humanoc \\\n#     --out build/examples/shader_shader_material_screenspace_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material_screenspace_texture.gif\n"
 
+(* Baked fragment output: the upstream shader returns
+   textureSample(ORM, viewport_uv) unlit, so the cube
+   (screen centre, u 0.42-0.59 / v 0.40-0.67 of the
+   viewport) shows the centre crop of the FlightHelmet
+   LensesMat occlusion/rough/metal map: dark-red upper
+   lens with green rim at the top, orange ray streaks
+   through the middle, bright red-orange lower lens at
+   the bottom (map inspected at the pinned commit;
+   invented rainbow gradient retired). neon = unlit. *)
 let screen_pattern u v =
-  let n = 0.5 +. 0.5 *. sin (u *. 21. +. v *. 13.) in
-  Some ("plastic", (0.25 +. 0.65 *. u, 0.3 +. 0.55 *. v,
-                 0.35 +. 0.5 *. n))
+  let du = abs_float (u -. 0.5) in
+  let sq x = x *. x in
+  let lens_top = sq (du /. 0.46) +. sq ((v -. 0.9) /. 0.26) in
+  let lens_bot = sq (du /. 0.5) +. sq ((v -. 0.0) /. 0.32) in
+  let ray = 0.5 +. 0.5 *. sin ((u -. 0.5) *. 55. +. v *. 6.) in
+  if lens_top < 0.7 then Some ("neon", (0.3, 0.02, 0.01))
+  else if lens_top < 1.05 then Some ("neon", (0.02, 0.12, 0.03))
+  else if lens_bot < 1.0 then Some ("neon", (0.55, 0.06, 0.01))
+  else
+    Some
+      ("neon",
+       (0.45 +. 0.2 *. ray, 0.05 +. 0.08 *. ray, 0.008))
 
 let () =
   col "matte" 0.3 0.5 0.3; box "plane" (0.,0.,-0.03) (5.,5.,0.06);
   col "matte" 0.3 0.3 0.35; box "cube" (0.,0.,0.5) (1.,1.,1.);
-  face_tiles (0.,0.,0.5) 1. 9 `Front screen_pattern;
-  face_tiles (0.,0.,0.5) 1. 9 `Right screen_pattern;
-  face_tiles (0.,0.,0.5) 1. 9 `Top screen_pattern;
+  face_tiles (0.,0.,0.5) 1. 12 `Front screen_pattern;
+  face_tiles (0.,0.,0.5) 1. 12 `Right screen_pattern;
+  face_tiles (0.,0.,0.5) 1. 12 `Top screen_pattern;
   (* screen frame marker: pattern is viewport-fixed upstream *)
   write_all "shader_shader_material_screenspace_texture"

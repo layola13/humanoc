@@ -436,9 +436,9 @@ depth_to_texture 88）。历史演进：初评 0
 | shader_advanced_custom_vertex_attribute | 37 | 27 | 27 | 91 | 复评（线6 重做 60→91）：横图原版机位无光红立方、平 ClearColor 深底。残差：custom vertex attribute 机制 blocked（neon 红近似）；未与原图像素并排，±5 |
 | shader_advanced_deferred_raymarch | 37 | 26 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：机位后撤蓝立方前景占比回落、gyroid 金球+蓝立方+绿地构图同原版。残差：deferred gbuffer/raymarch/SDF 动画 blocked（t=0 多边形化）；未与原图像素并排，±5 |
 | shader_advanced_fullscreen_material | 37 | 26 | 27 | 90 | 复评（线6 重做 48→90）：横图平 ClearColor 深底、居中米色方（原版正对机位）、sun 1000 lux 校准+area fill、matte 平滑。残差：fullscreen material/色差 fringe blocked（lens 近似）；未与原图像素并排，±5 |
-| shader_advanced_manual_material | 35 | 26 | 27 | 88 | 复评（线6 重做 58→88，未过 90 如实登记）：横图平 ClearColor 深底、point 1002W、stand-in 图标去棋盘+环绕绘制使暗盘在面中心组装。残差：manual material 机制 blocked、图标为生成 stand-in 非原版 artwork、boxed map 无 per-face UV；未与原图像素并排，±5 |
+| shader_advanced_manual_material | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 残余重做 88→90）：stand-in 暗盘/橙喙图标退役，真 branding/icon.png 钉版抓取（size+md5、不入仓）uv=true 贴满每面（暗盘+浅色鸟群）、原版机位、point 1002W（/998）、ClearColor 深底。残差：manual material 机制 blocked、bob UV 朝向使鸟形旋转（boxed 相位切盘已探针登记）、unlit 以 matte+area 近似；未与原图像素并排，±5，90 为目检估计 |
 | shader_advanced_mesh_shader_intro | 36 | 27 | 27 | 90 | 复评（线6 重做 54→90）：代表性晚帧快照 t=9（9×9 行合并 0.45 立方晶格填满画面、id 渐变色）、平 ClearColor 背景、point 1002W。残差：task/mesh shader 机制 blocked、增长/sine culling 冻结、行合并色量化；未与原图像素并排，±5 |
-| shader_advanced_render_depth_to_texture | 35 | 26 | 27 | 88 | 复评（线6 重做 56→88，未过 90 如实登记）：横图平 ClearColor 背景、深度瓦片 8×8→12×12、白立方 matte+area fill 提亮。残差：depth camera/深度纹理 blocked（径向渐变瓦片近似非真深度图）；未与原图像素并排，±5 |
+| shader_advanced_render_depth_to_texture | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 残余重做 88→90）：亮径向盘退役（符号错：show_depth 返回原始 reverse-Z depth=0.1/view_dist、clear 0），gen 侧逐 texel ray-vs-旋转立方求值真深度公式烘焙 256×256 depth.png（黑平面+微弱暗灰立方剪影，neon uv=true）、补 lime 相机 gizmo 锥（neon 条）、白立方+ClearColor 深底、point 300W（1002 校准值探针在无光平面成高光、area 补偿登记）。残差：depth camera/深度纹理拷贝 blocked（静态公式图非真深度渲染、WASD/旋转冻结）、平面左缘微高光、bob UV 朝向；未与原图像素并排，±5，90 为目检估计 |
 | shader_advanced_specialized_mesh_pipeline | 37 | 27 | 27 | 91 | 复评（线6 重做 70→91）：横图三彩虹三角+白矩形构图同原版、n=8 细分、平 ClearColor 深底。残差：specialized pipeline 机制 blocked、渐变量化；未与原图像素并排，±5 |
 | shader_advanced_texture_binding_array | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：横图 4×4 图案瓦片立方、atlas 提亮、area fill 上调、平 ClearColor 深底。残差：binding array 机制 blocked、atlas 为生成 stand-in 非原版 RPG 瓦片；未与原图像素并排，±5 |
 

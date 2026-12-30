@@ -435,3 +435,5 @@ Extract 等价 ok ×4；150 帧视频仍交 Action，逐例分与
 blocked 残差见 docs/SIMILARITY.md。
 
 线2 残余攻坚A（2026-12-30）：3d 字母序前4 anti_aliasing 88→90、billboard 87→90、blur 87→90、color_grading 88→90（真 FlightHelmet/真贴图卡+spot/屏幕空间模糊区矩形），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x4；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
+
+线7 shader残余（2026-12-30）：shader_shader_material_screenspace_texture / shader_advanced_manual_material / shader_advanced_render_depth_to_texture 三例 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok ×3。口径：screenspace 按 fragment 公式烘焙 ORM 中心裁切、manual 真 icon.png 钉版抓取 uv 贴面、depth 真 reverse-Z 深度公式烘焙+lime 相机锥；GPU shader/depth camera/manual material 机制 blocked 登记 docs/SIMILARITY.md 逐例行。
