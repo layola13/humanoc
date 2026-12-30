@@ -122,3 +122,64 @@ intensity>1e9 lm、brightness>1e5、range>1000、
 radius>10、rect 边>100）。project 形 power 上限
 1e6 W（scene_spec MAX_LIGHT_POWER）不变。探针关灯
 （无 light 行 + 黑 world）中心线性 0.0000。
+
+## 全量响应曲线复验（2026-12-30 灯光优先线，bob 1.4）
+
+探针工具 `tools/light_probe.ml`（OCaml 胶水驱动真 bob，正对白
+matte 板、中心像素、sRGB 分段解码线性值；
+`render(exposure=0, tonemap=none)` 除注明外）。首轮 gamma-2.2
+解码在暗部造出假「颜色暗化」，已改 sRGB 分段解码重测。
+
+| 光源 | 实测 | 结论 |
+|---|---|---|
+| sun power 0.1/0.3/1/3 | 0.031/0.093/0.310/0.930 | =power/π（97-98%），除数 998 成立 |
+| sun 入射角 30/60/80° | 0.266/0.156/0.055 | =cos 精确 |
+| point p30 d=1/2/4/8 | 0.715/0.183/0.046/0.012 | =p/(4π²d²)，1/d² 精确到 20m（d20 p1200: 0.074 vs 理论 0.076），无 range 截断（Bevy range=20 在 d=15 已衰减到 0.47，bob 同处亮 2.1×，blocked 登记） |
+| point radius 0/0.1/0.5/1 | 全 0.183 | 漫反射不受 radius 影响，与 Bevy 一致（只影响高光/软影） |
+| spot 中心 | 与同位 point 逐位相同 | 锥角不集中强度，与 Bevy 一致 |
+| spot angle=30/60/90 | 截断于 15/30/45° | angle=全锥角；blend 软边始于 outer·(1-blend) |
+| spot 锥形 | bob ≈ cos 线性衰减，Bevy = attenuation² | 几何 blend 使边缘带亮 ~2×；拟合 blend'=min(1,1.6·blend)、angle'=2·outer·(0.9+0.1·inner/outer)（hb_light `bob_blend`/`outer_angle_deg`，lighting 锥 91.67/0.25→89.38/0.4，中带误差 ~15% 内；inner=0 残差仍偏亮，登记） |
+| area p30 d2 size 0.1/0.5/1/2/4 | 0.736/0.723/0.683/0.563/0.329 | 小尺寸 =4×point（Bevy rect 半球发射理论），有限尺寸降中心，与 LTC 同向；d4 size1: 0.184 vs 理论 Φ/(π²d²)=0.190 |
+| ambient world strength 0.01/0.03/0.0802/0.3 | 0.007/0.027/0.082/0.311 | ≈1.02·strength，除数 998 成立 |
+| 颜色灰阶 0.1/0.25/0.5/0.75（sun/world/mat） | 比值 0.010/0.052/0.215/0.523 | =sRGB→linear 精确，三处输入均为 sRGB 三元组，无额外暗化 |
+| exposure -2/-1/+1 档 | 0.076/0.154/0.625（p1 基准 0.310） | 每档 ×2 精确 |
+| 默认 render（ACES+自动压暗）sun p0.3/1/3/10/30 | 0.078/0.379/0.737/0.828/0.949 | 高光压缩强于 TonyMcMapface，中调一致（残差登记不变） |
+| 无 world() 默认天空 | 面板线性 0.60、背景浅灰蓝 | ≈ambient brightness 600（Bevy 默认 80 的 7.5×）+ 背景远亮于 ClearColor srgb(43,44,47)——**严重错误主因**：137/290 例未声明 background，全被默认天空冲洗 |
+
+### 默认 world 修复（pipe_writer）
+
+未声明 background 时 pipe_writer 不再留空（bob 默认天空），改发
+校准梯度 world：
+`world(top=(1,1,1), horizon=(0.169,0.173,0.184), bottom=(1,1,1), strength=0.12)`
+实测面板线性 0.078（ambient 80 目标 0.080）、horizon 背景
+0.022（ClearColor 线性 0.024）；天顶背景 0.055 亮于 Bevy 平
+色，登记残差。平色 world 无法同时对齐 ambient 与背景
+（strength=0.0802 白：面板 0.082 但背景同亮 0.080），梯度是
+解耦手段。3d_scene/rect_light 已删平白 background 行走默认
+梯度；lighting 的橙红 ambient 仍平色（背景橙带残差登记）。
+
+### 本轮重校示例（main.rt+.humanoc 同步，Extract 等价复验）
+
+lighting spot 89.38/0.4；3d_scene、rect_light 去平背景；
+pbr sun 2.5→1.503（1500 lux）；shadow_biases sun 2.6→10.02
+（DirectionalLight 默认 10000 lux）；shadow_caster_receiver
+sun 2.2→1.002（OVERCAST 1000）；spherical_area_lights point
+14→1002 W（默认 1e6 lm，71× 偏暗）并删发明 area fill；
+tonemapping sun 1.1→15.03（15000 lux，13.7× 偏暗）。
+8 例预览图已本地 bob 1.4 单帧重渲入 `preview/png/`
+（verify ok；150 帧视频仍交 Action）。
+
+### 残差 / 待办（不冒充 90% 全覆盖）
+
+- 其余示例 sun 功率多为手调 1-4（全仓 light=sun 分布
+  0.25-4.0，无一例 10.02 默认值），point/area 发明 fill
+  普遍；逐例对照原版 lux/lumens 重算是下一节，本轮只修
+  灯光中心例 + 默认 world 根因。137 例无 background 例的
+  预览图因默认 world 变更全部待 Action 重渲（本轮 8 例
+  已本地重渲），旧图不代表新画面。
+- spotlight/volumetric_fog 为专线文件，本轮未碰：spotlight
+  的 spot 仍旧几何 blend 口径（inner 0.85·outer →
+  拟合 blend 应为 0.24、angle 87.75），待专线按上表改；
+  台账在此协调，不直接改其文件。
+- range 截断、SunDisk/gobo/volumetric、per-camera ambient
+  作用域、ACES 高光压缩：blocked/近似登记不变（见上）。
