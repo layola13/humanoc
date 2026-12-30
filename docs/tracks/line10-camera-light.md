@@ -108,3 +108,73 @@ orbit 前/侧位、片段文本逐字与确定性（同输入同字节）。
 - 与 hb_render ExtractedCamera/ExtractedLight 的字段对齐（name/at/
   look/fov_deg/ortho、kind/power/size）已按其形状预留，Extract
   接线归 render 线协调。
+
+## 7. 真发射探针 + 修复（2026-12-30，线6）
+
+状态更正：两 crate 已挂 `tools/build.ml` 并由 hb_cli selftest 执行
+（§6「未编译」已过期）。本轮编译 `--unproved` + selftest：
+hb_camera 30、hb_light 23（独立 probe crate 只依赖两 crate 编译
+通过；全仓 hb_cli 构建本轮两次被并发线中间态打断——hb_ecs/
+hb_asset 缺 selftest 文件，非本线；改动前全仓 selftest 全绿
+camera 29/light 22）。真探针对齐 App/ECS 渲染旅程形状：
+box part + mat + world + 本线发射片段 + camera + render(64×64,
+spp=16)，bob 1.3.3 `eval --json --strict --scene --visibility
+--render`，像素均值 gm identify。片段由 Rattle probe 程序调用
+`camera_fragment`/`light_fragment` 真发射，非手写。
+
+| 变体 | 结果 |
+|---|---|
+| persp fov45 + sun(10000 lux→power=3) | ok, lights=1, bbox [21,21,43,43], mean 0.419 |
+| persp fov10 + sun | bbox 满幅 [0,0,64,64], mean 0.711 |
+| ortho + sun | bbox [15,15,49,49], mean 0.200 |
+| sun 1000 lux→power=0.3 | mean 0.104（≈1/4，单调） |
+| point 1e6 lm→100W | mean 0.188 |
+| spot outer π/4 angle=90 blend=1 | mean 0.082 |
+| spot outer 0.1/inner 0.05 angle=11.46 blend=0.5 | mean 0.005 |
+| area(Rect 1×1) 100W | mean 0.261 |
+| ambient 80→world strength=1 | mean 0.738 |
+| ambient 8→strength=0.1 | mean 0.273 |
+| sun+point+spot+area 同场 | ok, lights=4, mean 0.466 |
+
+bob 语义探针（手写 .pipe 核实后落码）：
+- `light("sun",dir=)` dir = 光行方向（spec「shines along dir」；
+  dir=(0,0,-1) mean 0.359 vs (0,0,1) mean 0.000），与 bevy
+  DirectionalLight direction 同向，不翻转。
+- `camera(fov=)` = 垂直度数，与 bevy 一致（128×64、fov=45、
+  1m box@4m 高 22px = 垂直预测；水平预测 44px）。
+- `ortho=true` 自动适配场景 bbox：距离 4/8、box 1m/2m、双 box
+  拉开均同取景。bevy area/scale/viewport_origin 无 bob 参数，
+  dropped + note（note 已按探针改写）。
+- spot `blend=` 省略默认仅微软（地板 mean：blend=0→0.261、
+  省略→0.219、0.25→0.196、0.9→0.129）。bevy inner=0 是全渐变
+  （blend=1）非硬边——旧码 inner=0 时省略 blend 会静默变硬，
+  本轮改恒发射 `blend=(outer-inner)/outer`。
+- `camera(aperture=,focus=)` 存在且改变像素（aperture 0 vs 2
+  md5 不同），但单位与 f-stop/米等价未核实，physical 参数
+  继续 dropped，不猜映射。
+
+本轮修复（只动 hb_camera/hb_light + 本台账）：
+- `Camera` 挂 `camera3d: Camera3d` 字段（原 Camera3d 组件游离、
+  未校验未记账）；非默认 dropped；validate 串联。
+- `msaa_writeback` 非 Auto 原静默丢失 → dropped。
+- perspective aspect≠1 → note（aspect 归 render(size=)，拼接方
+  须保持一致）；ortho scale/viewport_origin 非默认具名 dropped。
+- spot blend 恒发射（上）；range 截断、bob 恒光追阴影 vs bevy
+  shadow_maps 开关面 → 每片段 notes（非默认仍 dropped）；
+  per-camera AmbientLight → dropped `ambient.per_camera_scope`
+  （world 是场景全局，作用域变宽明说）。
+- 校准常量 LUMENS_PER_BOB_WATT/LUX_PER_BOB_SUN_POWER/
+  AMBIENT_BRIGHTNESS_PER_WORLD_STRENGTH 从 lib 导出。
+
+blocked / 残余（不冒充已驱动）：
+- 片段尚无生产消费者：全仓 grep `camera_fragment`/
+  `light_fragment` 除本线 selftest 外零调用，pipe_writer 拼接
+  归协调者/App-ECS 线；本线证据是片段真发射 + 真 bob 渲染，
+  不是 ECS 实体已自动驱动。
+- 单位校准仍未验：lumens→W、lux→sun power、ambient→strength
+  只有单调性证据，亮度一致未宣称。
+- bob 无面：near/far、viewport、order、clear_color（world 归
+  ambient 片段、冲突未解）、exposure（render(exposure=) 归
+  render 线）、physical aperture/focus 单位、shadow/cascade/
+  range/sun_disk/lightmapped、Custom 投影（大声失败）。
+- 全仓 hb_cli 复跑待并发线中间态恢复后由协调者确认。
