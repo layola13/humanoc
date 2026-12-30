@@ -519,3 +519,52 @@ required components #11、泛型 relationship #51 等后置不变；
   `&mut World` 直接结构写（深度上限兜底，文档明示应走
   Commands）；despawn 阶段延迟 insert 到将死实体，presence
   随 despawn 清除、不再补发 Remove。#46 由 blocked 转已转写。
+
+## 2026-12-30 续节：TypedQuery 4/5/6 元 + 清单宏生成 + 重复槽位拒
+
+- **TypedQuery4/5/6<A..F>**（typed_query.rt 528→683 行）：fetch
+  真值（entities/count/is_empty/get/single/for_each，逐槽隐含
+  With、index 序、缺任一 presence 即不匹配不部分元组、空世界
+  single 大声 QueryNotSingle）、过滤组合（With/Without/Added/
+  Changed/Removed/Allow/Or 全与 fetch 合取，隐含 With+Without
+  同组件恒空不报错，未知过滤 id 大声 UnknownComponentId）、
+  desync 大声 ColumnValueMissing 命名实体+组件。
+- **清单宏生成**：2..=6 元全部由 `typed_query!` 一行一元清单
+  生成（结构体名+列 trait 名+逐槽类型/槽名/三 mutable 方法名，
+  无反射、无标识符粘贴故清单明写）；列 bound 收进生成 trait
+  `TypedQuery{2..6}Columns`（blanket impl，调用方不手实现），
+  因 macro_rules 不支持同变量嵌套重复、逐槽 mutable 方法须
+  命名全槽 bound。手抄漂移顺带消除：2 元补 is_empty，2/3 元
+  补 mutable 路径。1 元手写保留（fetch 为裸 &A 非 1-元组），
+  补 get_mut/validate_fetch 与宏元同口径。hb_app Query2/Query3
+  API 不变（hb_app 32 不回归）；hb_app 侧 Query4+ param 未做，
+  归 app 线按需接（本线只交 hb_ecs 面）。
+- **逐槽 Mut tick**：`get_<slot>_mut/single_<slot>_mut/
+  for_each_<slot>_mut`（slot=a..f 位置名），一槽可变+其余
+  presence/过滤门控（Bevy `Query<(&mut A, With<B>,…)>` 形），
+  标 World changed tick、Changed 窗口只见被访实体；失败
+  （重复槽/desync/非 single/非匹配）零标记零访问，校验先于
+  标记。**同时多 &mut fetch 登记残余不假装**：单列对象上
+  两 mutable 借用不交叠性无法经 TypedComponentColumn trait
+  证明（借用检查真编探针确认拒绝），内核无 unsafe split 面；
+  需列层 disjoint split 表面后另节做。
+- **负向探针**（selftest_typed_query.rt 580 行，48 探针）：
+  重复组件类型（Q4 中槽重复/Q6 末槽重复/Q2 重复）全入口
+  `DuplicateComponentInQuery(id)` 大声拒（新错误变体，读/可变
+  冲突同拒，mutable 拒后零标记零访问真验）；desync 绕列插
+  presence 后 entities/get/for_each_a_mut 全拒且不部分标记、
+  恢复后 count 回 1；未知过滤 id、single 0/2/3 匹配、死实体
+  get=None、Added 窗口关闭、Removed 组合、Mut 只标被访槽/实体
+  逐项真验。fetch 真值逐值断言（Label/Weight/Mesh/Material/
+  Light/Camera 六值）。
+- **测试证据**：基线 hb_ecs 211；本线 +48（observer 线并发
+  +27 先落，合计 286）。共享树全量 hb_cli build 过、selftest
+  红在 solve-human（他线在途 hb_cli，非本线路径未碰）；
+  HEAD+本线文件 /tmp 隔离副本全量 `ocaml tools/build.ml hb_cli`
+  --unproved + selftest exit 0（hb_ecs 286、hb_app 32、
+  selftest: ok）。注：新错误变体 DuplicateComponentInQuery
+  被 observer 线提交 7d7ebf3 顺带带入（同文件并发），本节
+  提交只含本线其余路径。
+- **残余（明示不假装）**：7+ 元未做（一行清单可扩，不嵌套
+  冒充）；同时多 &mut / &mut+& 混合 fetch 未做（见上）；
+  for_each 仍 fn 指针无捕获；hb_app Query4/5/6 param 未接。
