@@ -24,32 +24,12 @@
    t=0 snapshot (large cube axis-aligned); dark backdrop
    sphere approximates the default clear colour.
    Run: (cd examples/occlusion_culling && ocaml gen.ml)
-   Parts are GLB via tools/glb.ml (AGENTS.md default). *)
-#use "../../tools/glb.ml";;
+   Parts are GLB via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry) (AGENTS.md default). *)
+#use "../../tools/hb_geometry.ml";;
 
-type vec = float * float * float
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-let cross (a, b, c) (d, e, f) : vec =
-  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
-
-type mesh = { mutable verts : vec list; mutable faces : (int * int * int) list }
-let new_mesh () = { verts = []; faces = [] }
-let add_solid m (verts, faces) =
-  let base = List.length m.verts in
-  m.verts <- m.verts @ verts;
-  m.faces <-
-    m.faces @ List.map (fun (a, b, c) -> (a + base, b + base, c + base)) faces
-
-let box (cx, cy, cz) (sx, sy, sz) =
-  let x0 = cx -. sx /. 2. and x1 = cx +. sx /. 2. in
-  let y0 = cy -. sy /. 2. and y1 = cy +. sy /. 2. in
-  let z0 = cz -. sz /. 2. and z1 = cz +. sz /. 2. in
-  ( [ (x0, y0, z0); (x1, y0, z0); (x1, y1, z0); (x0, y1, z0);
-      (x0, y0, z1); (x1, y0, z1); (x1, y1, z1); (x0, y1, z1) ],
-    [ (0, 2, 1); (0, 3, 2); (4, 5, 6); (4, 6, 7); (0, 1, 5); (0, 5, 4);
-      (2, 3, 7); (2, 7, 6); (0, 4, 7); (0, 7, 3); (1, 2, 6); (1, 6, 5) ] )
-
-(* ico-sphere vertices (Bevy Sphere::ico), subdiv 2 *)
+(* ico-sphere vertices (Bevy Sphere::ico), subdiv 2: placement
+   math for the small cubes; meshes are hb_geometry cuboid /
+   sphere-uv via the glue. *)
 let ico_verts radius =
   let t = (1. +. sqrt 5.) /. 2. in
   let norm (x, y, z) =
@@ -82,32 +62,6 @@ let ico_verts radius =
       [ (a, ab, ca); (b, bc, ab); (c, ca, bc); (ab, bc, ca) ]) !faces
   done;
   Array.map (fun (x, y, z) -> (radius *. x, radius *. y, radius *. z)) !verts
-
-let write_mesh path m =
-  let verts = Array.of_list m.verts in
-  let nv = Array.length verts in
-  let normals = Array.make nv (0., 0., 0.) in
-  List.iter
-    (fun (a, b, c) ->
-      let n = cross (sub verts.(b) verts.(a)) (sub verts.(c) verts.(a)) in
-      List.iter
-        (fun i ->
-          let x, y, z = normals.(i) in
-          let nx, ny, nz = n in
-          normals.(i) <- (x +. nx, y +. ny, z +. nz))
-        [ a; b; c ])
-    m.faces;
-  let vertices =
-    Array.to_list
-      (Array.mapi
-         (fun i p ->
-           let x, y, z = normals.(i) in
-           let l = sqrt ((x *. x) +. (y *. y) +. (z *. z)) in
-           let l = if l < 1e-12 then 1. else l in
-           (p, (x /. l, y /. l, z /. l)))
-         verts)
-  in
-  Glb.write path vertices m.faces
 
 let header = {|
 # Bevy examples/3d/occlusion_culling.rs semantic copy
@@ -143,49 +97,27 @@ light=sun:-0.4,0.3,-0.85:1,1,1:3
 light=area:0,-8,4:0,0,0:1,0.98,0.95:350:10,6
 |}
 
+
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
   let parts = ref [] in
-  let emit name preset colour solid =
-    let m = new_mesh () in
-    add_solid m solid;
-    write_mesh (dir ^ "/" ^ name ^ ".glb") m;
+  let emit name preset colour write =
+    write (dir ^ "/" ^ name ^ ".glb");
     parts := Printf.sprintf "part=%s:%s.glb:%s:%s\n" name name preset colour
              :: !parts
   in
-  emit "large_cube" "plastic" "1,1,1" (box (0., 0., 0.) (2., 2., 2.));
+  emit "large_cube" "plastic" "1,1,1" (fun path ->
+    Hb_geometry.box_scene path (0., 0., 0.) (2., 2., 2.) 0.);
   let vs = ico_verts 3. in
   Array.iteri
     (fun i (x, y, z) ->
        emit (Printf.sprintf "cube_%03d" i) "plastic" "0.75,0.75,0.75"
-         (box (x, -.z, y) (0.1, 0.1, 0.1)))
+         (fun path ->
+            Hb_geometry.box_scene path (x, -.z, y) (0.1, 0.1, 0.1) 0.))
     vs;
-  (* backdrop: big box shell approximated by inverted-scale
-     sphere substitute -- plain large sphere, matte dark *)
-  let pi = acos (-1.) in
-  let sphere (cx, cy, cz) r segs rings =
-    let verts = ref [] in
-    for j = 0 to rings do
-      let phi = pi *. float_of_int j /. float_of_int rings in
-      for i = 0 to segs - 1 do
-        let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-        verts := (cx +. (r *. sin phi *. cos th),
-                  cy +. (r *. sin phi *. sin th),
-                  cz +. (r *. cos phi)) :: !verts
-      done
-    done;
-    let idx i j = (j * segs) + (i mod segs) in
-    let faces = ref [] in
-    for j = 0 to rings - 1 do
-      for i = 0 to segs - 1 do
-        let a = idx i j and b = idx i (j + 1) in
-        let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-        faces := (a, b, c) :: (a, c, d) :: !faces
-      done
-    done;
-    (List.rev !verts, List.rev !faces)
-  in
-  emit "backdrop" "matte" "0.16,0.17,0.2" (sphere (0., 0., 0.) 25. 40 28);
+  (* backdrop sphere, matte dark (see header) *)
+  emit "backdrop" "matte" "0.16,0.17,0.2" (fun path ->
+    Hb_geometry.sphere_scene path (0., 0., 0.) 25. 40 28);
   let oc = open_out (dir ^ "/occlusion_culling.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter (output_string oc) (List.rev !parts);

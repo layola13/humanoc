@@ -28,71 +28,11 @@
      cycling, 1/2 depth, 3/4 layers, Space method switch and
      the instruction text: static t=0 project; UI excluded
      per AGENTS.md.
-   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry);
    run with cwd = this directory:
      (cd examples/parallax_mapping && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
-
-type v3 = float * float * float
-
-let add (a, b, c) (d, e, f) : v3 = (a +. d, b +. e, c +. f)
-let scale s (a, b, c) : v3 = (s *. a, s *. b, s *. c)
-
-(* Oriented box: centre, orthonormal right-handed axes u v w,
-   half extents; 24 verts, flat outward normals (mirror gen). *)
-let write_obox path centre axes (hu, hv, hw) =
-  let ax = Array.of_list axes and ext = [| hu; hv; hw |] in
-  let specs =
-    [ (2, 1., 0, 1); (2, -1., 1, 0); (0, 1., 1, 2);
-      (0, -1., 2, 1); (1, 1., 2, 0); (1, -1., 0, 2) ] in
-  let verts =
-    List.concat_map
-      (fun (n, s, a, b) ->
-         let nrm = scale s ax.(n) in
-         let base = add centre (scale (s *. ext.(n)) ax.(n)) in
-         List.map
-           (fun (sa, sb) ->
-              (add base
-                 (add (scale (sa *. ext.(a)) ax.(a))
-                    (scale (sb *. ext.(b)) ax.(b))),
-               nrm))
-           [ (-1., -1.); (1., -1.); (1., 1.); (-1., 1.) ])
-      specs in
-  let tris =
-    List.concat_map
-      (fun f -> let b = 4 * f in [ (b, b + 1, b + 2); (b, b + 2, b + 3) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write path verts tris
-
-let pi = acos (-1.)
-
-(* UV sphere (pbr precedent) for the light-marker sphere;
-   upstream Sphere::new(0.05).ico(3). *)
-let write_sphere path (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
-
+#use "../../tools/hb_geometry.ml";;
 (* Deterministic tile hash (splitmix64, bloom precedent):
    depth fraction + stone shade from (face, i, j). *)
 let tile_hash face i j =
@@ -115,7 +55,6 @@ let faces =
     ("ny", (1., 0., 0.), (0., 0., 1.), (0., -1., 0.));
     ("pz", (1., 0., 0.), (0., 1., 0.), (0., 0., 1.));
     ("nz", (1., 0., 0.), (0., -1., 0.), (0., 0., -1.)) ]
-
 let header = {|
 # Bevy examples/3d/parallax_mapping.rs semantic copy
 # (MIT/Apache bevy): 1x1x1 cube, parallax material (color/
@@ -158,15 +97,17 @@ part=bg_py:bg_py.glb:matte:0.45,0.42,0.38
 part=bg_ny:bg_ny.glb:matte:0.45,0.42,0.38
 |}
 
+type v3 = float * float * float
+let add (a, b, c) (d, e, f) : v3 = (a +. d, b +. e, c +. f)
+let scale s (a, b, c) : v3 = (s *. a, s *. b, s *. c)
+
 let () =
-  Glb.write_box "cube_base.glb" (0., 0., 0.) (1., 1., 1.) 0.;
-  Glb.write_box "plane.glb" (0., 0., -1.01) (10., 10., 0.02) 0.;
-  write_sphere "light_sphere.glb" (2., 1.1, 1.) 0.05 16 12;
-  (* Background cubes: upstream four at bevy +-45 x/z; scene
-     (+-45,0,0) and (0,+-45,0). *)
+  Hb_geometry.box_scene "cube_base.glb" (0., 0., 0.) (1., 1., 1.) 0.;
+  Hb_geometry.box_scene "plane.glb" (0., 0., -1.01) (10., 10., 0.02) 0.;
+  Hb_geometry.sphere_scene "light_sphere.glb" (2., 1.1, 1.) 0.05 16 12;
   List.iter
     (fun (name, centre) ->
-       Glb.write_box (name ^ ".glb") centre (40., 40., 40.) 0.)
+       Hb_geometry.box_scene (name ^ ".glb") centre (40., 40., 40.) 0.)
     [ ("bg_px", (45., 0., 0.)); ("bg_nx", (-45., 0., 0.));
       ("bg_py", (0., 45., 0.)); ("bg_ny", (0., -45., 0.)) ];
   let oc = open_out "parallax_mapping.humanoc" in
@@ -177,7 +118,6 @@ let () =
        for i = 0 to 3 do
          for j = 0 to 3 do
            let (d, shade, moss) = tile_hash fi i j in
-           (* raised 0.02..0.09 = upstream depth_scale range *)
            let raise_ = 0.02 +. (0.07 *. d) in
            let a = -0.375 +. (0.25 *. float_of_int i) in
            let b = -0.375 +. (0.25 *. float_of_int j) in
@@ -185,7 +125,7 @@ let () =
              add (scale (0.5 +. (raise_ /. 2.)) w)
                (add (scale a u) (scale b v)) in
            let name = Printf.sprintf "tile_%s_%d_%d" tag i j in
-           write_obox (name ^ ".glb") centre [ u; v; w ]
+           Hb_geometry.obox_scene (name ^ ".glb") centre (u, v, w)
              (0.115, 0.115, raise_ /. 2.);
            let base = 0.42 +. (0.3 *. shade) in
            let (r, g, bl) =

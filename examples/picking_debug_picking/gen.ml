@@ -14,63 +14,30 @@
    rising/falling like log lines. Bevy y-up -> bob z-up
    (x,y,z)->(x,-z,y) baked into part positions.
    Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/glb.ml; run with cwd = this directory; generated
+   hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory; generated
    .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
-
-let pi = 4.0 *. atan 1.0
-
-(* Lathe about scene Z: rings (radius, z, normal_r,
-   normal_z) bottom -> top around centre (cx,cy). *)
-let write_lathe path (cx, cy) segs rings =
-  let nr = List.length rings in
-  let vertex i j =
-    let (r, z, n_r, n_z) = List.nth rings i in
-    let th = 2.0 *. pi *. float_of_int j /. float_of_int segs in
-    ((cx +. r *. cos th, cy +. r *. sin th, z),
-     (n_r *. cos th, n_r *. sin th, n_z))
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init nr (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx i (j + 1), idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx (i + 1) j) ])
-           (List.init segs (fun j -> j)))
-      (List.init (nr - 1) (fun i -> i))
-  in
-  Glb.write path vertices triangles
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  write_lathe "base.glb" (0., 0.) 64
-    [ (0., 0., 0., -1.); (4., 0., 0., -1.);
-      (4., 0.04, 1., 0.); (0., 0.04, 0., 1.) ];
+  Hb_geometry.disc_scene "base.glb" (0., 0., 0.02) 4. 0.04 64;
   for n = 0 to 2 do
-    Glb.write_box
+    Hb_geometry.box_scene
       (Printf.sprintf "cube_%d.glb" n)
       (0., 0., 0.25 +. 0.55 *. float_of_int n)
       (0.5, 0.5, 0.5) 0.
   done;
-  write_lathe "cursor.glb" (0., -1.5) 24
-    [ (0., 2.05, 0., -1.); (0.2, 2.55, 0.93, -0.37);
-      (0., 2.55, 0., 1.) ];
+  Hb_geometry.cone_scene "cursor.glb" (0., -1.5, 2.55) (0., -1.5, 2.05)
+    0.2 24;
   (* Debug mode lamps: Disabled / Normal / Noisy tiles. *)
-  Glb.write_box "mode_disabled.glb" (-1.8, -2.6, 0.8)
+  Hb_geometry.box_scene "mode_disabled.glb" (-1.8, -2.6, 0.8)
     (1.1, 0.18, 0.62) 0.;
-  Glb.write_box "mode_normal.glb" (0., -2.6, 0.8)
+  Hb_geometry.box_scene "mode_normal.glb" (0., -2.6, 0.8)
     (1.1, 0.18, 0.62) 0.;
-  Glb.write_box "mode_noisy.glb" (1.8, -2.6, 0.8)
+  Hb_geometry.box_scene "mode_noisy.glb" (1.8, -2.6, 0.8)
     (1.1, 0.18, 0.62) 0.;
   (* Event-log bars behind the stack (debug/trace lines). *)
   for i = 0 to 4 do
-    Glb.write_box
+    Hb_geometry.box_scene
       (Printf.sprintf "log_bar_%d.glb" i)
       (-2.4 +. 1.2 *. float_of_int i, 2.2,
        0.7 +. 0.22 *. float_of_int (i mod 3))

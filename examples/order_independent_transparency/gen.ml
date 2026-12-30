@@ -27,72 +27,8 @@
    the default clear colour (no background key); a dark
    enclosing sphere made the glass balls read black.
    Run: (cd examples/order_independent_transparency && ocaml gen.ml)
-   Parts are GLB via tools/glb.ml (AGENTS.md default). *)
-#use "../../tools/glb.ml";;
-
-let pi = acos (-1.)
-type vec = float * float * float
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-let cross (a, b, c) (d, e, f) : vec =
-  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
-
-type mesh = { mutable verts : vec list; mutable faces : (int * int * int) list }
-let new_mesh () = { verts = []; faces = [] }
-let add_solid m (verts, faces) =
-  let base = List.length m.verts in
-  m.verts <- m.verts @ verts;
-  m.faces <-
-    m.faces @ List.map (fun (a, b, c) -> (a + base, b + base, c + base)) faces
-
-let sphere (cx, cy, cz) r segs rings =
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      verts :=
-        ( cx +. (r *. sin phi *. cos th),
-          cy +. (r *. sin phi *. sin th),
-          cz +. (r *. cos phi) )
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  (List.rev !verts, List.rev !faces)
-
-let write_mesh path m =
-  let verts = Array.of_list m.verts in
-  let nv = Array.length verts in
-  let normals = Array.make nv (0., 0., 0.) in
-  List.iter
-    (fun (a, b, c) ->
-      let n = cross (sub verts.(b) verts.(a)) (sub verts.(c) verts.(a)) in
-      List.iter
-        (fun i ->
-          let x, y, z = normals.(i) in
-          let nx, ny, nz = n in
-          normals.(i) <- (x +. nx, y +. ny, z +. nz))
-        [ a; b; c ])
-    m.faces;
-  let vertices =
-    Array.to_list
-      (Array.mapi
-         (fun i p ->
-           let x, y, z = normals.(i) in
-           let l = sqrt ((x *. x) +. (y *. y) +. (z *. z)) in
-           let l = if l < 1e-12 then 1. else l in
-           (p, (x /. l, y /. l, z /. l)))
-         verts)
-  in
-  Glb.write path vertices m.faces
+   Parts are GLB via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry) (AGENTS.md default). *)
+#use "../../tools/hb_geometry.ml";;
 
 let header = {|
 # Bevy examples/3d/order_independent_transparency.rs
@@ -130,19 +66,18 @@ light=point:4,-4,8:1,1,1:1500:0
 light=area:0,-9,5:0,0,0:1,0.98,0.95:400:12,6
 |}
 
+
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
   let parts = ref [] in
-  let emit name preset colour solid =
-    let m = new_mesh () in
-    add_solid m solid;
-    write_mesh (dir ^ "/" ^ name ^ ".glb") m;
+  let emit name preset colour centre =
+    Hb_geometry.sphere_scene (dir ^ "/" ^ name ^ ".glb") centre 2. 56 40;
     parts := Printf.sprintf "part=%s:%s.glb:%s:%s\n" name name preset colour
              :: !parts
   in
-  emit "ball_red" "glass" "1,0.55,0.55" (sphere (-1., 0., 0.75) 2. 56 40);
-  emit "ball_green" "glass" "0.55,1,0.55" (sphere (0., 0., -0.75) 2. 56 40);
-  emit "ball_blue" "glass" "0.55,0.55,1" (sphere (1., 0., 0.75) 2. 56 40);
+  emit "ball_red" "glass" "1,0.55,0.55" (-1., 0., 0.75);
+  emit "ball_green" "glass" "0.55,1,0.55" (0., 0., -0.75);
+  emit "ball_blue" "glass" "0.55,0.55,1" (1., 0., 0.75);
   let oc = open_out (dir ^ "/order_independent_transparency.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter (output_string oc) (List.rev !parts);

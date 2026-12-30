@@ -34,121 +34,10 @@
      the fox); UI excluded per AGENTS.md. Dark backdrop
      sphere: bob's bright world washes the reflection out
      (probe-verified); directional light -> area panels.
-   Parts are GLB (AGENTS.md default, not OBJ) via tools/glb.ml;
+   Parts are GLB (AGENTS.md default, not OBJ) via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry);
    run with cwd = this directory: (cd examples/mirror && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
-
-type v3 = float * float * float
-
-let add (a, b, c) (d, e, f) : v3 = (a +. d, b +. e, c +. f)
-let scale s (a, b, c) : v3 = (s *. a, s *. b, s *. c)
-let neg v = scale (-1.) v
-
-(* Oriented box: centre, orthonormal axes u v w (right-handed,
-   u x v = w), half extents along each axis. 24 verts, flat
-   outward normals, CCW from outside. *)
-let write_obox path centre axes (hu, hv, hw) =
-  let ax = Array.of_list axes and ext = [| hu; hv; hw |] in
-  (* (normal axis, sign, tangent a, tangent b) with a x b = sign*n *)
-  let specs =
-    [ (2, 1., 0, 1); (2, -1., 1, 0); (0, 1., 1, 2);
-      (0, -1., 2, 1); (1, 1., 2, 0); (1, -1., 0, 2) ] in
-  let verts =
-    List.concat_map
-      (fun (n, s, a, b) ->
-         let nrm = scale s ax.(n) in
-         let base = add centre (scale (s *. ext.(n)) ax.(n)) in
-         List.map
-           (fun (sa, sb) ->
-              (add base
-                 (add (scale (sa *. ext.(a)) ax.(a))
-                    (scale (sb *. ext.(b)) ax.(b))),
-               nrm))
-           [ (-1., -1.); (1., -1.); (1., 1.); (-1., 1.) ])
-      specs in
-  let tris =
-    List.concat_map
-      (fun f -> let b = 4 * f in [ (b, b + 1, b + 2); (b, b + 2, b + 3) ])
-      [ 0; 1; 2; 3; 4; 5 ] in
-  Glb.write path verts tris
-
-(* Axis-aligned box shorthand (scene z-up). *)
-let box path (cx, cy, cz) (sx, sy, sz) =
-  write_obox path (cx, cy, cz)
-    [ (1., 0., 0.); (0., 1., 0.); (0., 0., 1.) ]
-    (sx /. 2., sy /. 2., sz /. 2.)
-
-(* Box pitched about scene Y by [deg] (fox head/tail/ears). *)
-let pitched_box path centre (sx, sy, sz) deg =
-  let th = deg *. acos (-1.) /. 180. in
-  let c = cos th and s = sin th in
-  write_obox path centre
-    [ (c, 0., -.s); (0., 1., 0.); (s, 0., c) ]
-    (sx /. 2., sy /. 2., sz /. 2.)
-
-(* Ground disc: cylinder axis z, flat top/bottom, radial side
-   normals; upstream Circle r=200 gets 0.04 thickness so bob
-   sees a closed solid (orthographic precedent). *)
-let write_disc path (cx, cy, cz) r h segs =
-  let pi = acos (-1.) in
-  let ring z =
-    List.init segs (fun i ->
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      (cx +. r *. cos th, cy +. r *. sin th, z, cos th, sin th)) in
-  let top = ring (cz +. h /. 2.) and bot = ring (cz -. h /. 2.) in
-  let side_v =
-    List.concat_map
-      (fun (x, y, z, nx, ny) -> [ ((x, y, z), (nx, ny, 0.)) ])
-      (top @ bot) in
-  let cap_v z nz ring_pts =
-    ((cx, cy, z), (0., 0., nz))
-    :: List.map (fun (x, y, _, _, _) -> ((x, y, z), (0., 0., nz))) ring_pts in
-  let verts =
-    side_v @ cap_v (cz +. h /. 2.) 1. top @ cap_v (cz -. h /. 2.) (-1.) bot in
-  let side_tris =
-    List.concat_map
-      (fun i ->
-         let j = (i + 1) mod segs in
-         [ (i, segs + i, segs + j); (i, segs + j, j) ])
-      (List.init segs Fun.id) in
-  let top_base = 2 * segs and bot_base = 2 * segs + 1 + segs in
-  let cap_tris base flip =
-    List.init segs (fun i ->
-      let j = (i + 1) mod segs in
-      if flip then (base, base + 1 + j, base + 1 + i)
-      else (base, base + 1 + i, base + 1 + j)) in
-  Glb.write path verts
-    (side_tris @ cap_tris top_base false @ cap_tris bot_base true)
-
-(* Backdrop sphere (pbr sphere helper, bloom backdrop idea):
-   encloses the scene; bob's bright default world otherwise
-   washes the mirror reflection out (verified by probe). *)
-let write_sphere path (cx, cy, cz) r segs rings =
-  let pi = acos (-1.) in
-  let verts = ref [] in
-  for j = 0 to rings do
-    let phi = pi *. float_of_int j /. float_of_int rings in
-    for i = 0 to segs - 1 do
-      let th = 2. *. pi *. float_of_int i /. float_of_int segs in
-      let nx = sin phi *. cos th and ny = sin phi *. sin th
-      and nz = cos phi in
-      verts :=
-        ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), (nx, ny, nz))
-        :: !verts
-    done
-  done;
-  let idx i j = (j * segs) + (i mod segs) in
-  let faces = ref [] in
-  for j = 0 to rings - 1 do
-    for i = 0 to segs - 1 do
-      let a = idx i j and b = idx i (j + 1) in
-      let c = idx (i + 1) (j + 1) and d = idx (i + 1) j in
-      faces := (a, b, c) :: (a, c, d) :: !faces
-    done
-  done;
-  Glb.write path (List.rev !verts) !faces
-
+#use "../../tools/hb_geometry.ml";;
 let header = {|
 # Bevy examples/3d/mirror.rs semantic copy (MIT/Apache-2.0
 # bevy), scaled 1/50: mirror plane 300x150 at bevy (-25,75,0)
@@ -195,7 +84,6 @@ part=mirror_plane:mirror_plane.glb:glass:0.96,0.97,0.98
 part=ground:ground.glb:matte:0,0.36,0
 part=backdrop:backdrop.glb:matte:0.2,0.27,0.4
 |}
-
 (* Fox stand-in parts: (name, (preset, colour), centre, size,
    pitch deg about Y). Fox faces -x, feet on z=0 at the
    upstream spot scene (-1,2,0). Written twice: the fox itself
@@ -220,10 +108,21 @@ let fox_parts =
     ("fox_tail", orange, (-0.18, 2., 0.78), (0.62, 0.26, 0.3), -32.);
     ("fox_tail_tip", white, (0.14, 2., 0.98), (0.26, 0.22, 0.24), -32.) ]
 
+let pi = acos (-1.)
+
+(* Box pitched about scene Y: hb_geometry cuboid under basis. *)
+let pitched_box path centre (sx, sy, sz) deg =
+  let th = deg *. pi /. 180. in
+  let c = cos th and s = sin th in
+  Hb_geometry.obox_scene path centre
+    ((c, 0., -.s), (0., 1., 0.), (s, 0., c))
+    (sx /. 2., sy /. 2., sz /. 2.)
+
 let () =
-  box "mirror_plane.glb" (-0.5, 0., 1.5) (6., 0.06, 3.);
-  write_disc "ground.glb" (-0.5, 0., -0.02) 4. 0.04 48;
-  write_sphere "backdrop.glb" (-0.5, 0., 0.) 14. 24 16;
+  Hb_geometry.box_scene "mirror_plane.glb" (-0.5, 0., 1.5)
+    (6., 0.06, 3.) 0.;
+  Hb_geometry.disc_scene "ground.glb" (-0.5, 0., -0.02) 4. 0.04 48;
+  Hb_geometry.sphere_scene "backdrop.glb" (-0.5, 0., 0.) 14. 24 16;
   let oc = open_out "mirror.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter
