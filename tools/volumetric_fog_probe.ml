@@ -12,6 +12,10 @@
        variants of build/examples_rattle/volumetric_fog/
        mount.pipe (run build_example.ml volumetric_fog first;
        320x400 spp8 traced, ~15 s per variant)
+     ocaml tools/volumetric_fog_probe.ml columns [bob] [out-dir]
+       multi-column separation: scanline (row 200) luminance
+       peaks/valleys for no-ribs vs final (4 cross-ribs)
+       vs denoise=false vs diagonal camera
 
    Regions (320x400): shaft sheet mid-left x45-105 y230-320,
    off-shaft right wall x240-300 y190-290, spot cone
@@ -21,6 +25,7 @@ let argv = Array.to_list Sys.argv |> List.tl
 let mode, rest =
   match argv with
   | "variants" :: r -> ("variants", r)
+  | "columns" :: r -> ("columns", r)
   | r -> ("phase", r)
 let bob = match rest with b :: _ -> b | [] -> "build/bob"
 let outdir = match rest with _ :: o :: _ -> o | _ -> "/tmp/volumetric_fog_probe"
@@ -160,9 +165,75 @@ let variants () =
     replace s ", bounces=1" "" in
   variant "pre_rebalance" old
 
+(* Scanline separation metric: smoothed luminance profile,
+   peaks = local maxima (+-10 px, lum > 60, >= 20 px apart),
+   valley depth = min between peaks / lower peak. One merged
+   sheet reads peaks=2 (sheet + red halo); separated columns
+   read one peak per column. *)
+let scanline name =
+  let path = outdir ^ "/" ^ name ^ ".ppm" in
+  let row = 200 and w = 320 in
+  let px x =
+    let (r, g, b) = ppm_mean path x x row row in
+    lum (r, g, b) in
+  let prof = Array.init w (fun x ->
+    let s = ref 0. in
+    for d = -2 to 2 do
+      s := !s +. px (max 0 (min (w - 1) (x + d)))
+    done; !s /. 5.) in
+  let peaks = ref [] in
+  for x = 10 to w - 11 do
+    let is_max = ref true in
+    for d = -10 to 10 do
+      if prof.(x + d) > prof.(x) +. 0.5 then is_max := false
+    done;
+    if !is_max && prof.(x) > 60. then
+      match !peaks with
+      | (px0, _) :: _ when x - px0 < 20 -> ()
+      | _ -> peaks := (x, prof.(x)) :: !peaks
+  done;
+  let peaks = List.rev !peaks in
+  Printf.printf "%-16s peaks=%d" name (List.length peaks);
+  List.iter (fun (x, v) -> Printf.printf " x%d=%.0f" x v) peaks;
+  let rec valleys = function
+    | (x1, v1) :: ((x2, v2) :: _ as rest) ->
+        let m = ref 1e9 in
+        for x = x1 to x2 do
+          if prof.(x) < !m then m := prof.(x)
+        done;
+        Printf.printf " valley=%.2f" (!m /. min v1 v2);
+        valleys rest
+    | _ -> () in
+  valleys peaks;
+  print_newline ()
+
+let strip_ribs pipe =
+  String.split_on_char '\n' pipe
+  |> List.filter (fun l ->
+       not (String.length l >= 3 && String.sub l 0 3 = "rib"))
+  |> String.concat "\n"
+
+let columns () =
+  let base = read (mount_dir ^ "/mount.pipe") in
+  let no_ribs = strip_ribs base in
+  if no_ribs = base then
+    failwith "columns: no rib lines in mount.pipe (stale extract?)";
+  let cam_diag =
+    replace no_ribs
+      "camera((-1.7, -4.5, 1.5), (-1.5, -3.5, 1.7), fov=45)"
+      "camera((-2.7, -1.5, 1.6), (2.0, 4.0, 2.8), fov=50)" in
+  List.iter (fun (name, pipe) ->
+    render name pipe 320 400 8; scanline name)
+    [ ("col_no_ribs", no_ribs);
+      ("col_final_ribs", base);
+      ("col_nodenoise",
+       replace base "bounces=1)" "bounces=1, denoise=false)");
+      ("col_cam_diag", cam_diag) ]
+
 let () =
   run (Printf.sprintf "mkdir -p %s" outdir);
-  if mode = "variants" then variants ()
+  if mode = "columns" then columns ()
+  else if mode = "variants" then variants ()
   else begin
     phase "phase_forward" "(0,-1,-0.2)";
     phase "phase_side" "(1,0,-0.2)";

@@ -46,6 +46,23 @@ let slat name yc =
   Hb_geometry.obox_scene name (1.5, yc, 5.32) (u, v, n)
     (1.49, 0.272, 0.07)
 
+(* Cross-rib along the hall (y) over the slat opening at
+   slope distance t from the ridge. Registered deviation
+   (docs/FOG_CALIBRATION.md, multi-column section): the
+   glTF has no ribs, but without them the four slat-gap
+   shaft slabs overlap in projection into one sheet in
+   bob; four ribs (spacing 0.7, width 0.42 along the
+   slope) cut each gap strip into five holes and the
+   shafts separate into five parallel columns. *)
+let rib name t =
+  let u = (ux, 0., -.uz) in
+  let v = (0., 1., 0.) in
+  let n = (uz, 0., ux) in
+  let cx = t *. ux +. uz *. 0.02 in
+  let cz = 6.32 -. t *. uz +. ux *. 0.02 in
+  Hb_geometry.obox_scene name (cx, 4.435, cz) (u, v, n)
+    (0.21, 1.415, 0.09)
+
 let () =
   (* Inner floor top at z 0.25, walls at x +-2.84. *)
   box "floor.glb" (0., 0., 0.125) (6.32, 13.48, 0.25);
@@ -68,4 +85,8 @@ let () =
   slat "slat1.glb" 4.056;
   slat "slat2.glb" 4.818;
   slat "slat3.glb" 5.579;
-  print_endline "volumetric_fog: 12 glb parts written"
+  rib "rib0.glb" 0.55;
+  rib "rib1.glb" 1.25;
+  rib "rib2.glb" 1.95;
+  rib "rib3.glb" 2.65;
+  print_endline "volumetric_fog: 16 glb parts written"

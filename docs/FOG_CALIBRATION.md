@@ -277,3 +277,43 @@ asymmetry/absorption/scattering 分离、逐光 opt-in、
 TonyMcMapface、pisa skybox 仍 blocked（同上节）。
 上节「point 25/spot 300/sun 4、angle 54」已被本节取代
 （fog=0.06 不变）。
+
+## volumetric_fog 多光柱分离（2026-12-30，用户反馈「有进步但还是1条，原版多条平行光柱穿屋顶缝」）
+
+探针 `tools/volumetric_fog_probe.ml columns`（320×400
+spp8 traced，扫描线 row200 平滑亮度峰/谷量测：峰 =
+±10px 局部极大、亮度 >60、间距 ≥20px；谷深比 =
+峰间最小值/较低峰）。
+
+根因：四条板条缝沿厅长（深度 y）分离，每条缝的光柱
+是沿坡面长向的宽片（坡长 ~3），四片投影重叠为一条
+斜带，denoise 再合并台阶。实测无效杠杆（同口径）：
+斜机位（cam (-2.7,-1.5,1.6)->(2,4,2.8) fov50）峰=3
+谷深比 1.00/0.98（无分离）；denoise=false spp8 纯噪
+点；bloom 0/0.1、exposure -1、材质 0.8->0.3、fog/
+sun 等比缩放（0.015/68、0.03/136、0.06/17）均不
+分离；扩展板条场（开口 y0.6..5.85、6 板条间距
+0.85）近相机板条洗白左场、谷深比恶化。
+
+有效杠杆 = 加横肋切缝（登记偏离：原版 glTF 无横
+肋）：开口上加 4 条沿厅长方向横肋（gen.ml rib0..3，
+坡面间距 0.7、宽 0.42、厚 0.18），把每条长缝切成
+5 个孔洞，光柱沿坡面方向分离为 5 条平行柱。量测：
+无肋峰=2（光片 x52=172 + 红晕 x235=98，谷深比
+0.67）；4 肋峰=5（x53=172、x100=88、x148=62、
+x193=70、x239=80，谷深比 0.58/0.51/0.36/0.33）；
+3 肋峰=4、5 肋（间距 0.58）峰=4（柱过窄合并）。
+终参不变 sun68/spot50/angle108/point10/fog0.06/
+bounces1，原机位，denoise 开（关 = 噪点，峰形不
+靠它）。preview/png/volumetric_fog.png 已 traced
+640×800 spp16 重渲（5 柱分离、地板条纹成格）；
+Extract 等价 30 语义行/16 部件 ok。SIMILARITY 复评
+36->70（构26/光22/色22，±5，未像素并排）。
+
+残余（不冒充）：横肋为偏离原版几何的近似（原版靠
+raymarch 影图台阶分柱，bob 相位/denoise 无此面）；
+竖图 640×800 vs 原版横图；spot 锥弱于原版；
+FogVolume 盒形、asymmetry/absorption/scattering
+分离、逐光 opt-in、TonyMcMapface、pisa skybox 仍
+blocked。上节残余「四缝投影重叠为一条」已被本节
+横肋方案取代。
