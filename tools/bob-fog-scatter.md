@@ -18,8 +18,12 @@ What it changes (`src/render.rt`):
    whole scene, and `albedo=` is how much of it scatters on rather
    than absorbs. Outside the box the sky shows as usual.
 4. `light(scatter=)`: how much of a light's power the fog takes up.
+5. `fog(density="f.png")`: the picture's grey at each point of the box
+   is the fog's density there (a FogVolume's density texture; a 2D
+   picture is held up through the box).
 
-The patch is two commits on `fog-enhance` (`4e4c7a9`, `4cb7cf4`).
+The patch is three commits on `fog-enhance` (`4e4c7a9`, `4cb7cf4`,
+`914d6b4`).
 
 ## Evidence
 
@@ -40,10 +44,18 @@ Built with the local Rattle toolchain (`ocaml tools/build.ml bob`),
   `shape=(2.4, 2.4, 2.6), center=(0, 0, 0.7)` has a lit volume around
   the bunny instead of a grey wash everywhere
 
-What is still not matched to Bevy: a density *texture* (a voxel grid as
-input), and per-light volumetric flags beyond `scatter=`. Matching those
-exactly also needs Bevy's own renderer to compare against, which this
-machine does not have.
+The evidence pictures are in `tools/bob-fog-evidence/`: `density.png`
+vs `no-density.png` (a fog box with a vertical density picture against
+the same fog even), `fog_volume_boxed.png` vs
+`fog_volume_unbounded.png` (fog_volumes with a box around the bunny
+against the layer filling the scene), `spot_beam.png` (a spot's cone in
+fog), and the density picture itself.
+
+What is still not matched to Bevy: a true 3D (voxel) density grid (a 2D
+picture held up is what a PNG gives), and per-light volumetric flags
+beyond `scatter=`. Matching those exactly also needs Bevy's own renderer
+to compare against, which this machine does not have: the refs are not
+here, and no Rust/Bevy toolchain is installed.
 
 ## Applying
 
