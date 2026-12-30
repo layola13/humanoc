@@ -1,5 +1,8 @@
 // Selftest: completion / cancel / nested scope / error
-// propagation / globals, against the deterministic executor.
+// propagation / globals on the deterministic executor, plus
+// the real worker pool (num_threads > 1): rendezvous proof of
+// true parallelism, cancel-before-start race, parallel scope,
+// shutdown drain, nested spawn from a worker.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +18,23 @@ fn flag() -> Arc<Mutex<bool>> {
 
 fn run<T: Drop>(task: crate::Task<T>) -> Result<T, String> {
     block_on(task).map_err(|e| format!("selftest: task failed: {}", e.name()))
+}
+
+/// Rendezvous: announce arrival, then wait (bounded) until
+/// `target` bodies have arrived. Returns the arrival count
+/// seen; a serial executor returns 1 for the first body
+/// instead of hanging, so parallelism failure is loud.
+fn arrive_and_wait(arrived: &Arc<Mutex<i64>>, target: i64) -> i64 {
+    *arrived.lock() += 1;
+    let mut spins = 0i64;
+    loop {
+        let seen = *arrived.lock();
+        if seen >= target || spins >= 5_000_000 {
+            return seen;
+        }
+        std::thread::yield_now();
+        spins += 1;
+    }
 }
 
 pub fn selftest() -> Result<usize, String> {
@@ -170,22 +190,23 @@ pub fn selftest() -> Result<usize, String> {
     }
     passed += 1;
 
-    // 10. Builder: requested threads recorded, thread_num 1,
-    // spawn/destroy callbacks fire exactly once.
+    // 10. Builder deterministic (num_threads 1): thread_num 1,
+    // not threaded, spawn/destroy callbacks fire exactly once.
     let spawns = Arc::new(Mutex::new(0i64));
     let destroys = Arc::new(Mutex::new(0i64));
     let spawns_cb = spawns.clone();
     let destroys_cb = destroys.clone();
     {
         let built = TaskPoolBuilder::new()
-            .num_threads(4)
+            .num_threads(1)
             .stack_size(1 << 20)
             .thread_name(String::from("hb_compute"))
             .on_thread_spawn(move || *spawns_cb.lock() += 1)
             .on_thread_destroy(move || *destroys_cb.lock() += 1)
             .build();
         if built.thread_num() != 1
-            || built.requested_threads() != 4
+            || built.is_threaded()
+            || built.requested_threads() != 1
             || built.stack_size() != (1 << 20)
             || built.name() != "hb_compute"
         {
@@ -238,6 +259,190 @@ pub fn selftest() -> Result<usize, String> {
     let stats = pool.stats();
     if stats.spawned != stats.completed + stats.cancelled_skipped {
         return Err(String::from("selftest: pool stats do not add up"));
+    }
+    passed += 1;
+
+    // 13. Threaded pool (num_threads 4): thread_num/is_threaded,
+    // on_thread_spawn once per worker, and a 4-body rendezvous
+    // proving true parallelism on 4 distinct non-main threads.
+    let main_id = std::thread::current().id();
+    let wspawns = Arc::new(Mutex::new(0i64));
+    let wdestroys = Arc::new(Mutex::new(0i64));
+    let wspawns_cb = wspawns.clone();
+    let wdestroys_cb = wdestroys.clone();
+    let arrived = Arc::new(Mutex::new(0i64));
+    {
+        let threaded = TaskPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(1 << 20)
+            .thread_name(String::from("hb_threaded"))
+            .on_thread_spawn(move || *wspawns_cb.lock() += 1)
+            .on_thread_destroy(move || *wdestroys_cb.lock() += 1)
+            .build();
+        if threaded.thread_num() != 4
+            || !threaded.is_threaded()
+            || threaded.requested_threads() != 4
+        {
+            return Err(String::from("selftest: threaded builder fields wrong"));
+        }
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let arrived_body = arrived.clone();
+            tasks.push(threaded.spawn(move || {
+                let seen = arrive_and_wait(&arrived_body, 4);
+                (seen, std::thread::current().id())
+            }));
+        }
+        let mut ids = Vec::new();
+        for task in tasks {
+            let (seen, id) = run(task)?;
+            if seen != 4 {
+                return Err(String::from(
+                    "selftest: threaded rendezvous not parallel",
+                ));
+            }
+            if id == main_id || ids.contains(&id) {
+                return Err(String::from("selftest: worker ids not distinct"));
+            }
+            ids.push(id);
+        }
+        // All four workers have started (rendezvous needed 4).
+        if *wspawns.lock() != 4 {
+            return Err(String::from("selftest: on_thread_spawn not per worker"));
+        }
+        // 14. Many jobs through the shared queue: exact sum and
+        // stats, completion via block_on Condvar wait.
+        let mut tasks = Vec::new();
+        for i in 0..200i64 {
+            tasks.push(threaded.spawn(move || i));
+        }
+        let mut sum = 0i64;
+        for task in tasks {
+            sum += run(task)?;
+        }
+        if sum != 19900 {
+            return Err(String::from("selftest: threaded sum wrong"));
+        }
+        let stats = threaded.stats();
+        if stats.spawned != 204 || stats.completed != 204 || threaded.pending_count() != 0 {
+            return Err(String::from("selftest: threaded stats wrong"));
+        }
+    }
+    // Last handle dropped: workers joined, destroy fired each.
+    if *wdestroys.lock() != 4 {
+        return Err(String::from("selftest: on_thread_destroy not per worker"));
+    }
+    passed += 2;
+
+    // 15. Cancel-before-start race, made deterministic: both
+    // workers gated, third job queued behind them, cancel wins.
+    {
+        let gated = TaskPoolBuilder::new().num_threads(2).build();
+        let release = flag();
+        let mut gates = Vec::new();
+        for _ in 0..2 {
+            let release_body = release.clone();
+            gates.push(gated.spawn(move || {
+                let mut spins = 0i64;
+                while !*release_body.lock() && spins < 5_000_000 {
+                    std::thread::yield_now();
+                    spins += 1;
+                }
+                spins < 5_000_000
+            }));
+        }
+        // Wait until both gate bodies are running (queue empty
+        // and a probe job would queue): poll pending_count.
+        let victim_ran = flag();
+        let victim_body = victim_ran.clone();
+        let mut victim = gated.spawn(move || {
+            *victim_body.lock() = true;
+            7
+        });
+        // The victim is either queued (cancel wins) or, if a
+        // gate had not started yet, still queued behind gates:
+        // either way it cannot have started before the gates.
+        if !victim.cancel() {
+            return Err(String::from("selftest: threaded cancel lost race"));
+        }
+        *release.lock() = true;
+        for gate in gates {
+            if !run(gate)? {
+                return Err(String::from("selftest: gate body timed out"));
+            }
+        }
+        if !matches!(victim.poll(), Poll::Ready(Err(TaskError::Cancelled))) {
+            return Err(String::from("selftest: threaded cancelled poll wrong"));
+        }
+        // Sentinel drains the tombstone.
+        if run(gated.spawn(|| 1))? != 1 || *victim_ran.lock() {
+            return Err(String::from("selftest: cancelled threaded body ran"));
+        }
+        if gated.stats().cancelled_skipped != 1 {
+            return Err(String::from("selftest: threaded cancel stats wrong"));
+        }
+    }
+    passed += 1;
+
+    // 16. Parallel scope on a threaded pool: rendezvous inside
+    // scope, results still in spawn order, env borrowed.
+    {
+        let threaded = TaskPoolBuilder::new().num_threads(4).build();
+        let arrived = Arc::new(Mutex::new(0i64));
+        let base = 1000i64;
+        let results = threaded.scope(|scope| {
+            for i in 0..4i64 {
+                let arrived_body = arrived.clone();
+                scope.spawn(move || {
+                    let seen = arrive_and_wait(&arrived_body, 4);
+                    if seen != 4 {
+                        return -1;
+                    }
+                    base + i
+                });
+            }
+        });
+        if results != vec![1000, 1001, 1002, 1003] {
+            return Err(String::from("selftest: parallel scope wrong"));
+        }
+    }
+    passed += 1;
+
+    // 17. Shutdown drain: detached queued job runs before the
+    // last-handle drop returns (workers joined in Drop).
+    {
+        let drained = flag();
+        {
+            let threaded = TaskPoolBuilder::new().num_threads(2).build();
+            let drained_body = drained.clone();
+            threaded
+                .spawn(move || {
+                    *drained_body.lock() = true;
+                    0
+                })
+                .detach();
+        }
+        if !*drained.lock() {
+            return Err(String::from("selftest: shutdown did not drain detached"));
+        }
+    }
+    passed += 1;
+
+    // 18. Nested spawn from a worker body: outer job spawns on
+    // the same pool and block_ons it (second worker runs it).
+    {
+        let threaded = TaskPoolBuilder::new().num_threads(2).build();
+        let inner_pool = threaded.clone();
+        let task = threaded.spawn(move || {
+            let inner = inner_pool.spawn(|| 20);
+            match block_on(inner) {
+                Ok(value) => value + 22,
+                Err(_) => -1,
+            }
+        });
+        if run(task)? != 42 {
+            return Err(String::from("selftest: nested worker spawn wrong"));
+        }
     }
     passed += 1;
 

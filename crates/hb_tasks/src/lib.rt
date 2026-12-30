@@ -2,19 +2,32 @@
 // (MIT OR Apache-2.0, Bevy contributors; reference
 // ~/workspace/refs/bevy/crates/bevy_tasks, read-only).
 //
-// Execution model (honest label): DETERMINISTIC SINGLE-THREAD
-// executor, like bevy_tasks' single_threaded_task_pool variant
-// (wasm / no multi_threaded), except lazy: spawn() only enqueues
-// FIFO, the queue is driven by poll()/tick()/block_on()/scope().
-// Differences from Bevy multi_threaded semantics, registered in
-// docs/tracks/line5-tasks.md:
-//   * no worker threads: thread_num() == 1 always; the builder's
-//     num_threads is recorded (requested_threads) not honoured
-//     as parallelism. Rattle std DOES have real threads
-//     (std::thread::spawn + Arc/Mutex/Condvar, probed), but
-//     AGENTS.md determinism ("serial executor first") wins;
-//     job/state types are Send so a worker backend can replace
-//     the driver without changing this API.
+// Execution model (honest label): two drivers behind one API.
+// Default (builder num_threads 0/1) is the DETERMINISTIC
+// SINGLE-THREAD executor, like bevy_tasks'
+// single_threaded_task_pool variant, except lazy: spawn() only
+// enqueues FIFO, driven by poll()/tick()/block_on()/scope().
+// AGENTS.md determinism ("serial executor first") is the
+// default. Builder num_threads > 1 opts into a REAL worker
+// pool: that many std::thread workers share one
+// Mutex<VecDeque> + Condvar FIFO queue; spawn notifies a
+// worker, block_on waits on the task Condvar, scope runs on
+// scoped threads, dropping the last pool handle drains queued
+// detached jobs and joins the workers. Rattle std thread
+// capability was probed standalone 2026-12-30 (spawn/join,
+// Builder stack_size, Barrier rendezvous, Mutex contention,
+// Condvar queue, thread::scope borrowing, park/unpark, nested
+// spawn; evidence in docs/tracks/line5-tasks.md).
+// Differences from Bevy multi_threaded semantics, registered
+// in docs/tracks/line5-tasks.md:
+//   * shared FIFO queue, not work-stealing; completion order
+//     on a threaded pool is scheduling order, not spawn order
+//     (scope results are still collected in spawn order).
+//   * worker threads are unnamed: Rattle std Builder::name is
+//     ignored by the runtime (probed current().name() == None);
+//     thread_name is kept as the pool name only.
+//   * spawn_local joins the same queue (Send + 'static bound),
+//     so on a threaded pool it may run on a worker.
 //   * task bodies are FnOnce() -> T closures, not async futures:
 //     a body runs to completion in one tick, there is no await
 //     point, so cancel() only wins before the body starts
@@ -96,8 +109,8 @@ impl TaskError {
 }
 
 /// bevy_tasks::available_parallelism: logical CPUs, at least 1.
-/// (The executor is still single-thread; this is the host fact
-/// builders size requested_threads from.)
+/// (Host fact builders size num_threads from; the default pool
+/// is still the deterministic single-thread driver.)
 pub fn available_parallelism() -> usize {
     match std::thread::available_parallelism() {
         Ok(n) => {
@@ -112,8 +125,12 @@ pub fn available_parallelism() -> usize {
     }
 }
 
-/// bevy block_on equivalent: drive the task's pool until the
-/// task completes. Jobs queued ahead of it run first (FIFO).
+/// bevy block_on equivalent: wait/drive until the task
+/// completes. Deterministic pool: drives the FIFO queue (jobs
+/// ahead run first), loud Deadlock when nothing can drive it.
+/// Threaded pool: blocks on the task Condvar while workers
+/// run it (a worker block_on-ing a task queued behind a full
+/// pool can still deadlock, as in Bevy; size pools for it).
 pub fn block_on<T>(mut task: Task<T>) -> Result<T, TaskError>
 where
     T: Drop,
@@ -122,7 +139,9 @@ where
         match task.poll() {
             Poll::Ready(result) => return result,
             Poll::Pending => {
-                if task.pool_pending_count() == 0 {
+                if task.pool_is_threaded() {
+                    task.wait_finished();
+                } else if task.pool_pending_count() == 0 {
                     return Err(TaskError::Deadlock);
                 }
             }
