@@ -191,3 +191,13 @@ tonemapping sun 1.1→15.03（15000 lux，13.7× 偏暗）。
   volumetric_fog 仍专线文件。
 - range 截断、SunDisk/gobo/volumetric、per-camera ambient
   作用域、ACES 高光压缩：blocked/近似登记不变（见上）。
+- lighting 重做（2026-12-30，用户指构图/颜色全错）：根因
+  相机 fov=85（原版 Camera3d 默认 π/4=45），主体小、橙红
+  ambient 平色背景成带；fov45 后地面/双墙填满画面、背景
+  几乎不可见。物理曝光 2.73 档在 bob ACES 下地面冲白、
+  靛蓝墙转品红（TonyMcMapface 压得住），登记 -2 档
+  tonemap 补偿 exposure=0.73，灯功率仍 998 校准不变
+  （同 spotlight -1 档先例）；logo alpha 纹理、标记
+  emissive、roughness 原版值一并接通。预览图本地 bob
+  --fast 单帧重渲 verify ok，SIMILARITY 复评 58→90±5
+  （未与原图像素并排）。

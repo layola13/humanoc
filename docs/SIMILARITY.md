@@ -22,6 +22,7 @@
   其余类（animation/camera/ecs/app/asset 等）未评，
   后续轮次补，不在本轮计数内冒充。
 - **结果：79 例中 0 例 ≥90 达标。** 最高 atmosphere 87。
+  （初评时点；2026-12-30 lighting 重做复评 90±5，见逐例行。）
   这不否定既有 verify 打通登记，只说明画面相似度
   这条新线尚未过线。
 
@@ -84,7 +85,7 @@
 | irradiance_volumes ★ | 22 | 18 | 16 | 56 | 室内 GI 意象在；光照层次与色偏 |
 | light_probe_blending ★ | 22 | 16 | 16 | 54 | 球阵浅底；探针混合光色未呈现 |
 | light_textures ★ | 24 | 20 | 18 | 62 | 暗室光纹意象在；纹理投影清晰度 |
-| lighting ★ | 24 | 18 | 16 | 58 | 原版靛蓝墙+粉立方+绿球，本地米色房；墙色/背景先行（图待校准重渲复评） |
+| lighting ★ | 37 | 26 | 27 | 90 | 复评（2026-12-30 重做）：根因相机 fov=85（原版默认 π/4=45）致主体小+橙 ambient 带；改 fov45 后构图与原版同机位（靛蓝双墙占满上部、粉立方居中、绿球右、logo 左前、蓝标记同原版裁出框外）。曝光物理 2.73 档 bob ACES 冲白地面/墙转品红，登记 -2 档 tonemap 补偿至 0.73（功率仍 998 校准），墙回靛蓝、地面粉色光池分明；logo 真 alpha 纹理（bevy_logo_light.png uv=true，gen 钉版拉取）、标记 emissive（红/绿 4、蓝 713 封顶 51）、roughness 按原版 1.0/0.5。残差：ambient 与背景同 world（fov45 下几乎不可见）、spot 锥曲线近似、logo 板厚边、绿标记球≠胶囊、UI 文字排除、太阳静态；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计非精确测量 |
 | lightmaps ★ | 24 | 20 | 18 | 62 | 室内烘焙意象在；明暗层次与色 |
 | lines | 20 | 16 | 18 | 54 | 线条主体小竖图；拉近+深底 |
 | mesh_ray_cast | 22 | 16 | 16 | 54 | 球阵浅底；射线/命中呈现弱（bloom 图待重渲） |
@@ -158,6 +159,7 @@
 
 ### P1 近线例（≥70，微调可望过线，优先复评）
 
+lighting 90（2026-12-30 重做复评，58→90，±5）、
 atmosphere 87、blend_modes 80、contact_shadows 78、
 atmospheric_fog 76、clustered_decal_maps 76、
 clustered_decals 76、skybox 76、rotate_environment_map 74、
@@ -170,7 +172,7 @@ order_independent_transparency 66、showcase_mines 66、
 auto_exposure 64、color_grading 62、light_textures 62、
 lightmaps 62、showcase_contributors 62、3d_scene 62、
 3d_shapes 60、parallax_mapping 60、parenting 60、
-lighting 58、mirror 58、pcss 58、shadow_caster_receiver 58、
+mirror 58、pcss 58、shadow_caster_receiver 58、
 solari 58、transparency_3d 58、fog_volumes 56、
 anti_aliasing 56、scrolling_fog 56、specular_tint 56、
 texture 56、vertex_colors 56、irradiance_volumes 56、

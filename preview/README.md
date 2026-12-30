@@ -30,7 +30,7 @@ png/ 实际文件重建（examples_list/gallery/index 同步）；
 参数已改（docs/LIGHT_CALIBRATION.md 除数 276→998 更正、
 docs/BLOOM_CALIBRATION.md k=2·intensity 同步），旧预览图
 不代表新画面，待 Action 重渲 artifact 回仓后替换：
-lighting、rect_light、3d_scene（灯光）、
+rect_light、3d_scene（灯光）、
 contact_shadows、depth_of_field、pan_orbit_camera_cad、
 scrolling_fog、mesh_ray_cast、
 animation_events（bloom）。bloom_3d/fog/lightmaps
@@ -46,7 +46,12 @@ angle 88.65/blend 0.24、world 0.02，暗场 + 16 锥合并
 （sun68/spot50/angle108/point10/fog0.06/bounces1
 不变，4 横肋切缝出 5 条分离光柱，扫描线峰 2→5，
 docs/FOG_CALIBRATION.md 多柱节；横肋为登记偏离）；
-150 帧视频 verify 仍交 Action。
+150 帧视频 verify 仍交 Action。lighting 已于 2026-12-30
+重做重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
+150 帧视频仍交 Action）：相机 fov 85→45（原版默认 π/4，
+旧图构图/橙背景带根因）、曝光 2.73→0.73（-2 档 tonemap
+补偿，功率仍 998 校准）、logo 真 alpha 纹理、标记
+emissive、roughness 按原版；SIMILARITY 复评 58→90±5。
 
 ## 启动预览
 
