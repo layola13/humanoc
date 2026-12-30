@@ -252,7 +252,7 @@ module Hb_geometry = struct
      tube primitive; points convert to bevy frame). *)
   let tube_scene out pts h closed =
     let points =
-      String.concat ";"
+      String.concat "|"
         (List.map (fun p ->
            let (x, y, z) = to_bevy p in
            Printf.sprintf "%s:%s:%s" (num x) (num y) (num z)) pts) in
