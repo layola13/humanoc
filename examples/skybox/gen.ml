@@ -19,6 +19,7 @@
    tools/glb.ml; run with cwd = this directory:
    (cd examples/skybox && ocaml gen.ml) *)
 #use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let pi = acos (-1.)
 let dir = Filename.dirname Sys.argv.(0)
@@ -178,7 +179,7 @@ let () =
       preset r g b
   in
   (* sky gradient bands, horizon z=-2 up to z=12 at y=18 *)
-  let horizon = (0.84, 0.89, 0.95) and zenith = (0.15, 0.32, 0.63) in
+  let horizon = (0.85, 0.90, 0.95) and zenith = (0.20, 0.38, 0.68) in
   for i = 0 to 27 do
     let t = float_of_int i /. 27. in
     let file = Printf.sprintf "sky_band_%02d.glb" i in
@@ -187,48 +188,47 @@ let () =
       (mix3 horizon zenith (t ** 0.75))
   done;
   (* sun disc + halo, upper right *)
-  ellipsoid "sun_halo.glb" 8. 17.4 6.8 1.9 0.15 1.9;
-  part "sun_halo" "sun_halo.glb" "neon" (0.85, 0.78, 0.55);
-  ellipsoid "sun_disc.glb" 8. 17.1 6.8 1.05 0.15 1.05;
+  ellipsoid "sun_halo.glb" 8. 17.4 7.4 1.0 0.15 1.0;
+  part "sun_halo" "sun_halo.glb" "neon" (0.70, 0.68, 0.55);
+  ellipsoid "sun_disc.glb" 8. 17.1 7.4 0.55 0.15 0.55;
   part "sun_disc" "sun_disc.glb" "neon" (1.0, 0.92, 0.62);
-  (* far ridge, paler (aerial perspective) *)
-  let far_peaks =
-    [ (-19., 2.2); (-15.5, 3.4); (-12., 2.6); (-8.5, 4.2);
-      (-5., 3.0); (-1.5, 4.6); (2., 3.2); (5.5, 4.4); (9., 2.8);
-      (12.5, 3.8); (16., 2.6); (19.5, 3.4) ]
+  (* mountain ridges as heightfields (2026-12-30 P1 redo:
+     prism peaks read as cartoon triangles; gaussian peaks +
+     ridged sine detail read as a mountain panorama) *)
+  let ridge_height seed max_h w d u v =
+    let peak cx amp sigma =
+      let du = u -. cx in
+      amp *. exp (-.(du *. du) /. (2. *. sigma *. sigma))
+    in
+    let h =
+      peak (0.12 *. w) 0.72 (0.07 *. w)
+      +. peak (0.30 *. w) 1.0 (0.09 *. w)
+      +. peak (0.47 *. w) 0.80 (0.06 *. w)
+      +. peak (0.63 *. w) 0.95 (0.08 *. w)
+      +. peak (0.80 *. w) 0.75 (0.07 *. w)
+      +. peak (0.94 *. w) 0.88 (0.06 *. w)
+      +. 0.16 *. (1. -. abs_float (sin ((u *. 1.15) +. seed)))
+      +. 0.07 *. (1. -. abs_float (sin ((u *. 3.1) -. seed)))
+    in
+    let across =
+      let t = v /. d in
+      sin (pi *. (0.15 +. (0.7 *. t)))
+    in
+    max 0. ((max_h *. (h ** 1.35) *. across) -. 0.05)
   in
-  List.iteri
-    (fun i (ax, az) ->
-      let file = Printf.sprintf "far_peak_%02d.glb" i in
-      prism file ax az (-2.2) 3.4 14.5 2.0;
-      part (Printf.sprintf "far_peak_%02d" i) file "matte"
-        (0.47, 0.57, 0.70))
-    far_peaks;
-  (* near ridge, darker slate, with snow caps *)
-  let near_peaks =
-    [ (-17., 1.6); (-13., 3.2); (-9.5, 2.2); (-6., 4.0);
-      (-2.5, 2.6); (1., 4.4); (4.5, 2.8); (8., 3.8); (11.5, 2.4);
-      (15., 3.4); (18.5, 2.0) ]
-  in
-  List.iteri
-    (fun i (ax, az) ->
-      let file = Printf.sprintf "near_peak_%02d.glb" i in
-      prism file ax az (-2.2) 3.0 11. 2.5;
-      part (Printf.sprintf "near_peak_%02d" i) file "matte"
-        (0.24, 0.33, 0.46);
-      (* snow cap: top 38% of the peak, slightly in front *)
-      let cap_z0 = az -. (0.38 *. (az +. 2.2)) in
-      let cap_hw = 3.0 *. 0.38 in
-      let cfile = Printf.sprintf "snow_cap_%02d.glb" i in
-      prism cfile ax az cap_z0 cap_hw 10.85 2.7;
-      part (Printf.sprintf "snow_cap_%02d" i) cfile "matte"
-        (0.94, 0.96, 0.99))
-    near_peaks;
+  Hb_geometry.heightfield_scene (dir ^ "/far_ridge.glb")
+    (-20., 13.5, -2.2) (1., 0.) (0., 1.) 40. 3. 160 12 (-0.5)
+    (ridge_height 5.1 6.8 40. 3.);
+  part "far_ridge" "far_ridge.glb" "matte" (0.65, 0.72, 0.82);
+  Hb_geometry.heightfield_scene (dir ^ "/near_ridge.glb")
+    (-20., 9.8, -2.2) (1., 0.) (0., 1.) 40. 3.2 160 12 (-0.5)
+    (ridge_height 2.9 6.4 40. 3.2);
+  part "near_ridge" "near_ridge.glb" "matte" (0.45, 0.55, 0.68);
   (* snow field + frozen lake *)
   box "snow_field.glb" 0. 7. (-2.6) 50. 26. 1.2;
-  part "snow_field" "snow_field.glb" "matte" (0.87, 0.91, 0.96);
+  part "snow_field" "snow_field.glb" "matte" (0.82, 0.87, 0.93);
   ellipsoid "frozen_lake.glb" (-1.) 3.5 (-1.96) 6.5 2.6 0.09;
-  part "frozen_lake" "frozen_lake.glb" "plastic" (0.62, 0.76, 0.88);
+  part "frozen_lake" "frozen_lake.glb" "plastic" (0.45, 0.62, 0.78);
   (* pines framing the foreground *)
   let pines =
     [ (-7.8, 0.5, 2.3); (-6.7, 2.6, 1.7); (-8.9, 3.2, 1.9);
@@ -243,10 +243,10 @@ let () =
       part (Printf.sprintf "pine_trunk_%02d" i) tfile "matte"
         (0.32, 0.22, 0.14);
       let file = Printf.sprintf "pine_%02d.glb" i in
-      cone file cx cy (-1.7) (0.34 *. h) h;
+      cone file cx cy (-1.7) (0.30 *. h) (0.82 *. h);
       part (Printf.sprintf "pine_%02d" i) file "matte"
-        (0.09, 0.26, 0.17))
+        (0.07, 0.20, 0.13))
     pines;
   close_out oc;
   Printf.printf "skybox: %d parts + skybox.humanoc written\n"
-    (28 + 2 + 12 + 22 + 2 + 20)
+    (28 + 2 + 2 + 2 + 20)

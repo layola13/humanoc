@@ -75,7 +75,8 @@ contact_shadows 真 FlightHelmet glTF 六节点 + point
 Mountains.gltf 双节点 + sun 10 校准，SIMILARITY 76→90±5；
 clustered_decal_maps 贴花分散+金属覆盖+point 校准，
 SIMILARITY 76→90±5；clustered_decals 银立方+贴花
-alpha+平暗灰背景，SIMILARITY 76→90±5。
+alpha+平暗灰背景，SIMILARITY 76→90±5；skybox
+heightfield 双山脊全景，SIMILARITY 76→90±5。
 
 ## 启动预览
 
