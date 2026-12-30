@@ -73,7 +73,7 @@
 | camera_sub_view | 22 | 18 | 18 | 58 | P0复评降分：单立方+绿平面，子视图分栏未呈现 |
 | clearcoat | 32 | 24 | 24 | 80 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | clustered_decal_maps | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位深红平面+5 贴花分散分布（快照种子登记）+金 gizmo 框、贴花 metallic/roughness 覆盖（金属粗糙贴图 stand-in）、平面光泽、point 10020W 校准（1e7 lm/998）+exposure 0.5、平暗灰背景。残差：鸟纹理/法线贴图以菱形徽记近似、贴花为凸起块非投影、UI 排除；未与原图像素并排，±5，90 为目检估计 |
-| clustered_decals | 26 | 20 | 22 | 68 | P0复评：横图深底，贴花投影框呈现、原版贴花面差 |
+| clustered_decals | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位银立方+红/蓝贴花面+橙/绿 gizmo 投影框、立方 plastic 低金属、贴花 alpha 0.92、sun 校准档+exposure -0.5 tonemap 补偿、平暗灰背景。残差：贴花为凸起块非投影、图标以菱形近似、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | color_grading | 32 | 22 | 24 | 78 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | contact_shadows ★ | 37 | 27 | 26 | 90 | 复评（2026-12-30 P1 重做）：真 FlightHelmet glTF 六节点（钉版 CC0 资产、rot_z180=原版 rot_y π）替代程序代理头盔、原版机位、暗地面圆、point 401W 校准（0.4e6 lm/998）+bloom，bob 真接触阴影。残差：pisa skybox 照片以平色 background 近似、ContactShadows 屏幕空间 pass/TAA/SSAO blocked、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | decal | 28 | 20 | 20 | 68 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
@@ -182,7 +182,7 @@
 lighting 90（2026-12-30 重做复评，58→90，±5）、
 atmosphere 90（2026-12-30 P1 重做复评，87→90，±5）、blend_modes 90（P1 重做，80→90，±5）、contact_shadows 90（P1 重做，78→90，±5）、
 atmospheric_fog 90（P1 重做，76→90，±5）、clustered_decal_maps 90（P1 重做，76→90，±5）、
-clustered_decals 76、skybox 76、rotate_environment_map 74、
+clustered_decals 90（P1 重做，76→90，±5）、skybox 76、rotate_environment_map 74、
 3d_viewport_to_world 72、camera_sub_view 70。
 
 ### P2 中段例（54–68，系统性修复后逐例抠细节）
