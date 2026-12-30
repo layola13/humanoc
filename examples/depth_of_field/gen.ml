@@ -179,12 +179,15 @@ let () =
      topology=bevy-depth-of-field/1\n\
      params_hash=depth_of_field\n\
      rig=none\n\
+     ground=false\n\
      camera=0,-8.25,4.5:0,0,0:45\n\
-     light=sun:0.35,0.45,-1:1,0.98,0.94:2.4\n\
+     light=sun:0.35,0.45,-1:1,0.98,0.94:4\n\
      light=area:-3.5,-5,5:0,0,0:0.9,0.95,1:420:6,3.5\n\
      bloom=0.3\n\
      aperture=0.18\n\
-     focus=7\n";
+     focus=7\n\
+     background=0.169,0.173,0.184:2.5\n\
+     exposure=0.2\n";
   List.iter (output_string oc) (List.rev !parts);
   close_out oc;
   Printf.printf "depth_of_field: board (%d parts) + depth_of_field.humanoc written\n"
