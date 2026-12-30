@@ -68,19 +68,24 @@
 
 ## gltf 类逐例登记（相似度见 SIMILARITY.md gltf 节）
 
+下表为翻真资产后的现行状态；上文「结论」为审计时点
+（翻转前）的历史记录，勿当现行状态读。
+
 | 例 | 原资产 | 现状 | 处置 |
 |---|---|---|---|
-| gltf_load_gltf | FlightHelmet | 代理头盔 40 分 | 可用新通道真重做（同 visibility 资产） |
-| gltf_edit_material_on_gltf | FlightHelmet×3 | 代理×3 38 分 | 真重做；LeatherParts 改色需 mat 覆盖语义（丢贴图风险，须先探 bob tint） |
-| gltf_gltf_extension_blend_graph | Fox.glb clip2 | 代理狐狸 42 分 | Fox 资产可抓；clip/蒙皮 bob load 不导入，blocked 部分保留 |
-| gltf_gltf_skinned_mesh | SimpleSkin | 代理条带 45 分 | 资产可抓；权重/关节查询 blocked |
+| gltf_load_gltf | FlightHelmet | 真资产 92 分（线3 A） | env IBL/灯光旋转/label blocked 登记 |
+| gltf_edit_material_on_gltf | FlightHelmet×3 实例（抓取 1 份，红/绿为派生变体） | 真资产 91 分（线3 A） | 改色构建期烘焙 baseColorFactor；observer/运行时编辑 blocked |
+| gltf_gltf_extension_blend_graph | Fox.glb clip2 | 真资产 90 分（线3 A） | skin/Run clip 未导入（bind pose），blocked 保留 |
+| gltf_gltf_skinned_mesh | SimpleSkin | 真资产 91 分（线3 A） | 精确权重/逆绑定未导入（bob 自动权重），blocked 保留 |
 | gltf_load_gltf_extras | gltf_extras.glb | 真资产 90 分（线4 B） | extras 查询/UI blocked 登记 |
 | gltf_query_gltf_primitives | gltf_primitives.glb | 真资产 90 分（线4 B） | name 查询/hue 动画 blocked 登记 |
 | gltf_update_gltf_scene | FlightHelmet.gltf×2（上游已换，非 Cubes） | 真资产 91 分（线4 B） | scene 实例/name 访问/wiggle blocked 登记 |
 | gltf_custom_gltf_vertex_attribute | barycentric.gltf | 真资产 90 分（线4 B） | 2D 面排除口径；自定义属性/shader 烘焙格 stand-in 登记 |
 | gltf_gltf_extension_mesh_2d | barycentric.gltf | 2D 排除登记 | 不抄不渲染（EXCLUDED.md） |
 
-其余 19 例外部资产引用（Fox/FlightHelmet/TonemappingTest
-等）同处置：有新通道后逐例真重做或登记 blocked，
-不得再以代理计完成。Fox.glb 等资产许可逐个核对后
-再抓（FlightHelmet CC0 已核）。
+gltf 类 8 例已于 2026-12-30 线3 A / 线4 B 全部翻真资产
+（逐例钉版 hash/许可/残余见 docs/GLTF_ASSETS.md，线8
+复核）。其余外部资产引用例（animated_mesh*、mirror、
+tonemapping 等，见上 28 例清单）不在 gltf 类登记内，
+同处置：逐例真重做或登记 blocked，不得再以代理计
+完成；各例资产许可逐个核对后再抓。
