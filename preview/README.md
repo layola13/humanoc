@@ -209,4 +209,5 @@ workflow `case`（+ `docs/RENDER_CI.md` 表），缺一即漂移。
 | [human_white](../examples/human_white/) | ![human_white](png/human_white.png) | 整身白模单皮，本地 bob 单帧真渲染 verify ok；Action 无 MPFB 数据 |
 | [human_anim](../examples/human_anim/) | ![human_anim](png/human_anim.png) | 单皮 morph+骨骼 wave/walk 双 clip，本地 bob 真渲染 854x480 verify ok（2 parts, 2 lights, body watertight；Extract 等价 48 语义行，150 帧本地冒烟 verify ok）；显式权重 sidecar 导出、bob 导入 blocked（docs/tracks/line7-human-anim.md）；150 帧 Action verify 待 run |
 | [human_skin](../examples/human_skin/) | ![human_skin](human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
+| [human_expression](../examples/human_expression/) | ![human_expression](human_expression.png) | A smile / B anger 表情预设（眉/眼睑/唇联动 morph 在皮上）+眼球/牙/发三槽位地标贴合，本地 bob 真渲染 854x480 verify ok（27 parts, 2 lights, 全 watertight）；Action 150 帧 verify 待 run |
 | [human_full](../examples/human_full/) | ![human_full](png/human_full.png) | 单皮+眼球/牙/头发槽位，`MPFB_DATA` 供给后 gen.ml + Extract 等价 ok（89 语义行），本地 bob 1.4 单帧真渲染 854x480 verify ok（26 parts, 2 lights）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |

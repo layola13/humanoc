@@ -70,3 +70,33 @@
   本节未动）；表情滑杆对偶解析（target.json 正/负槽）未接
   CLI，现为 stem 直选；皮肤细节纹理绘画/uv_layers 未接；
   眼球/牙/头发三槽位不在本节。
+
+## 表情 morph 联动深化 A（2026-12-30）
+
+- 预设展开（`skin_morph.rt`，提交 aab228f）：`--morph
+  expression/<preset>=w` 展开眉+眼睑+唇联动组合（CC0
+  expression units caucasian 集 + race-neutral detail morph，
+  全稀疏 delta 落单皮，无切/CSG/五官部件）：smile 8 行、
+  anger 8、surprise 6、sad 6、blink 3。实测 w=0.9
+  morph_max_disp：smile 11.54mm / anger 6.68 / surprise
+  31.66 / sad 6.09 / blink 14.32；未知预设、越界、预设分量
+  重复命名均大声失败（selftest 探针）。残余：african/asian
+  units 未按 race 参数选集，现固定 caucasian。
+- A/B 例 `examples/human_expression`（character_id 804，
+  27 parts）：同中性 macro，A smile=0.9 / B anger=0.9，
+  眉/睑/唇差异同帧可读。眼球/牙/发三槽位按变形后皮面
+  地标逐变体贴合（gen.ml FIT 打印、越界大声失败）：
+  rim_l/r=-0.1409（A/B 同，眼睑 morph 不移 rim 窗前缘）、
+  lip A=-0.1493 B=-0.1449（唇 morph 真移地标 4.4mm）、
+  cornea_proud=0.0mm、teeth_gap=18.0mm（闭唇后，量测贴合
+  非可见）、cranium 172x213mm、hair_shift=(0,-0.061,0.111)
+  （groom 刚性移位+发帽 dome 遮冠，strand roots 未重解）。
+- 本地等价已验：Extract 等价 diff 零、bob 真渲染
+  854x480 静帧 verify ok（27 parts 全 watertight、2 lights、
+  tris=289732），`preview/human_expression.png` 为本地帧；
+  Action 150 帧 verify 待 push 后 run（MPFB 数据已由 CI
+  供给，见 RENDER_CI），不冒充 Action 已过。
+- 残余登记：眼球为地标球+虹膜/瞳孔透镜（非 human_full
+  socket raycast 精度）、牙为连续弓带藏闭唇后（mouth-open
+  可见性未验）、眉/睫纹理绘画未做、表情滑杆对偶
+  （target.json 正/负槽）仍未接 CLI。
