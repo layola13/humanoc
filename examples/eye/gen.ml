@@ -27,6 +27,9 @@
        and bob clips are bone-only (no morph/lid channels).
 
    Geometry per eye (GLB via tools/glb.ml, never OBJ): sclera
+   hb_geometry note: these are parametric eye surfaces
+   (iris/cornea/lid), not regular primitives -- the mesh
+   stays custom here, Glb.write only serializes it.
    shell with the front cap cut at the limbus, vessel ribbons on
    the sclera, iris annulus with relief noise + collarette bump
    (stroma approximation -- the 768px texture bake has no

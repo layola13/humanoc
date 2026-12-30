@@ -22,6 +22,10 @@
    beard 900 strands len 18mm grey 10%, moustache 180.
    B (x=+95mm) dramatic: 14 teeth, brow 150, lash 90+48,
    beard 1400 len 32mm coverage 90 grey 35%, moustache 260.
+   hb_geometry note: teeth/brow/lash/tongue/beard are
+   parametric surfaces/strand ribbons, not regular
+   primitives -- meshes stay custom here, Glb.write only
+   serializes them.
    Override: HUMANOC_FACE_A="beard_length_mm=40" etc;
    unknown/out-of-range/odd teeth/tongue-too-wide/strand
    budget fail loudly. Colours in face_parts.humanoc.
