@@ -1,50 +1,20 @@
-(* Bevy examples/camera/projection_zoom.rs -> GLB parts
-   (MIT/Apache upstream, attribution retained). Semantics
-   copied: Plane3d 5x5 srgb(0.3,0.5,0.3) cull_mode None, the
-   animated Fox.glb at the origin scaled 0.025, PointLight at
-   Bevy (3,8,5), orthographic camera at Bevy (5,5,5) looking
-   at origin (projection/zoom semantics in the .humanoc).
-   Fox.glb is an external animated asset not in this repo
-   (blocked), so the fox is a low-poly box stand-in (mirror
-   example precedent), head toward +X, ~1.9 long / 1.35 tall
-   on the plane, static. Bevy y-up -> bob z-up
-   (x,y,z)->(x,-z,y): plane is a thin box centred
-   (0,0,-0.01) size (5,5,0.02), fox parts below are already
-   in scene Z-up coordinates (z = height). Each fox piece is
-   its own part (verify rejects multi-piece parts). Default
-   part format is GLB, not OBJ (AGENTS.md), via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry);
-   run with cwd = this directory (tools/humanoc.ml does that
-   on every build/render); generated .glb parts are
-   gitignored. *)
+(* Bevy examples/camera/projection_zoom.rs (MIT/Apache
+   upstream): Plane3d 5x5 srgb(0.3,0.5,0.3), Fox.glb at origin
+   scaled 0.025, PointLight Bevy (3,8,5), ortho camera (5,5,5).
+   2026-12-30 asset audit C true-asset redo: Fox is the real
+   upstream models/animated/Fox.glb (model PixelMannen CC0;
+   rigging/animation tomkranis CC-BY-4.0; conversion
+   AsoboStudio/scurest CC-BY-4.0; licence docs/ASSET_AUDIT.md),
+   fetched pinned+verified, never committed; node fox
+   preset=gltf scale 0.025 in main.rt. Plane is a generated
+   GLB thin box. BLOCKED: skin/clip import (bind pose),
+   ortho/persp switch + zoom input (replay in .humanoc).
+   Run: (cd examples/projection_zoom && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
-
-let pi = 4.0 *. atan 1.0
-
-(* Box pitched about scene Y by [deg]: hb_geometry cuboid under
-   the pitched basis (obox_scene). *)
-let pitched_box name centre (sx, sy, sz) deg =
-  let th = deg *. pi /. 180. in
-  let c = cos th and s = sin th in
-  Hb_geometry.obox_scene name centre
-    ((c, 0., -.s), (0., 1., 0.), (s, 0., c))
-    (sx /. 2., sy /. 2., sz /. 2.)
+#use "../../tools/bevy_asset.ml";;
 
 let () =
   Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
-  (* name, centre, size, pitch deg; head toward +X *)
-  List.iter
-    (fun (name, c, s, deg) -> pitched_box name c s deg)
-    [ ("fox_body.glb", (-0.1, 0., 0.66), (1.15, 0.44, 0.52), 0.);
-      ("fox_chest.glb", (0.42, 0., 0.6), (0.28, 0.4, 0.55), 0.);
-      ("fox_head.glb", (0.72, 0., 0.92), (0.42, 0.36, 0.38), -12.);
-      ("fox_snout.glb", (1.02, 0., 0.82), (0.3, 0.2, 0.2), -12.);
-      ("fox_nose.glb", (1.18, 0., 0.86), (0.07, 0.1, 0.09), -12.);
-      ("fox_ear_l.glb", (0.62, -0.12, 1.24), (0.1, 0.07, 0.3), 14.);
-      ("fox_ear_r.glb", (0.62, 0.12, 1.24), (0.1, 0.07, 0.3), 14.);
-      ("fox_leg_fl.glb", (0.38, -0.14, 0.22), (0.13, 0.13, 0.44), 0.);
-      ("fox_leg_fr.glb", (0.38, 0.14, 0.22), (0.13, 0.13, 0.44), 0.);
-      ("fox_leg_bl.glb", (-0.5, -0.14, 0.22), (0.15, 0.14, 0.44), 0.);
-      ("fox_leg_br.glb", (-0.5, 0.14, 0.22), (0.15, 0.14, 0.44), 0.);
-      ("fox_tail.glb", (-0.88, 0., 0.78), (0.62, 0.26, 0.3), 32.);
-      ("fox_tail_tip.glb", (-1.18, 0., 0.98), (0.26, 0.22, 0.24), 32.) ];
-  print_endline "projection_zoom: 14 glb parts written"
+  Bevy_asset.fetch "assets/models/animated"
+    [ ("Fox.glb", 162852, "bb9a8a062c578f4e7531a979ab7d922d") ];
+  print_endline "projection_zoom: plane.glb + Fox.glb ready"

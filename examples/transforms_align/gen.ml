@@ -13,14 +13,17 @@
    humanoc form: the align math is really computed below
    (aligned_by(NEG_Z, first, X, second): R*Z = -first,
    R*X = component of second orthogonal to R*Z,
-   normalised, R*Y = R*Z x R*X) and baked into a procedural
-   speeder stand-in (hull/wing/canopy oriented boxes);
+   normalised, R*Y = R*Z x R*X); 2026-12-30 asset audit C:
+   ship is the real craft_speederD.gltf (Kenney Simple
+   Space Kit CC0, pinned fetch, 4 primitive parts
+   preset=gltf), rotation R_bob = M R_bevy M^-1
+   (M: bevy->bob (x,y,z)->(x,-z,y)) as transform rot
+   Euler XYZ (149.127,-28.459,157.744) in main.rt;
    gizmo arrows become thin box parts (white/gray targets
    1.5 long, ship -Z bright red / X dark red 1.3 long so
    both coincident primary arrows stay visible).
    BLOCKED / approximation (registered, not faked):
-   craft_speederD.gltf asset (external glTF) -> procedural
-   stand-in, not the asset; seeded ChaCha8 Dir3 sequence
+   seeded ChaCha8 Dir3 sequence
    not reproduced -- deterministic representative target
    axes first=norm(0.55,0.45,-0.70),
    second=norm(-0.75,0.35,-0.20) (bevy frame); R/T/H keys,
@@ -34,6 +37,7 @@
    Default part format is GLB via hb_geometry (tools/hb_geometry.ml glue); run with
    cwd = this directory; generated .glb are gitignored. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 (* Align math (bevy frame) stays here; every mesh is
    hb_geometry's cuboid placed by --basis / box_scene. *)
@@ -74,13 +78,10 @@ let () =
   let local (x, y, z) =
     add (scale x rx) (add (scale y ry) (scale z rz))
   in
-  (* ship stand-in: nose toward local -Z (= first) *)
-  Hb_geometry.obox_bevy "ship_hull.glb" (0., 0., 0.) basis
-    (0.32, 0.16, 0.85);
-  Hb_geometry.obox_bevy "ship_wing.glb" (local (0., -0.02, 0.62)) basis
-    (0.78, 0.04, 0.26);
-  Hb_geometry.obox_bevy "ship_canopy.glb" (local (0., 0.20, -0.15)) basis
-    (0.18, 0.10, 0.32);
+  ignore basis; ignore local;
+  Bevy_asset.fetch "assets/models/ship"
+    [ ("craft_speederD.gltf", 5060, "34e0fbd17a932731fce64249488e1c2c");
+      ("craft_speederD_data.bin", 20120, "0c961bf051e662963d7ab04d79cd9083") ];
   (* target arrows (white primary, gray secondary) *)
   write_arrow "axis_primary.glb" first 1.5 0.022;
   write_arrow "axis_secondary.glb" second 1.5 0.022;
@@ -90,4 +91,4 @@ let () =
   write_arrow "axis_ship_x.glb" rx 1.3 0.034;
   (* Plane3d 100x100 at bevy y=-2 -> scene z=-2 *)
   Hb_geometry.box_scene "plane.glb" (0., 0., -2.01) (100., 100., 0.02) 0.;
-  print_endline "transforms_align: 8 glb parts written"
+  print_endline "transforms_align: true ship + arrows/plane ready"
