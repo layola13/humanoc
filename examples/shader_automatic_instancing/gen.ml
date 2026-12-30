@@ -352,7 +352,7 @@ let write_all label =
 let () =
   ex_name := "shader_automatic_instancing"; ex_id := 703;
   ex_camera := "0,-6.5,0.4:0,0,0.2:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
+  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5"; "light=area:0,-7,3:0,0,0.2:1,1,1:250:8,5" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
   ex_header := "# Bevy examples/shader/automatic_instancing.rs (MIT/Apache upstream):\n# 65536 cubes (256x256, size 0.01, 5.12 grid) sharing mesh+material,\n# instanced in one draw call; vertex shader samples icon.png by MeshTag\n# texel; z=sin(t+index*0.01) spiral. Downsampled here to a 28x28\n# sampled-cube bird-icon pattern (dark texels omitted), depth at t=0.\n# Added sun lights plastic tiles approximating unlit shader output.\n# BLOCKED: bob has NO instancing/MeshTag/vertex textureLoad surface;\n# instance count and exact icon texels not reproduced, animation is a\n# static snapshot. Equivalent visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_automatic_instancing/shader_automatic_instancing.humanoc \\\n#     --out build/examples/shader_automatic_instancing --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_automatic_instancing.gif\n"
 

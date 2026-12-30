@@ -53,10 +53,10 @@ topology=bevy-shader-advanced-custom-post-processing/1
 params_hash=shader_advanced_custom_post_processing
 rig=none
 ground=false
-background=1,1,1:5
-camera=0,-5,0:0,0,0:45
+background=1,1,1:3
+camera=0,-3.6,0:0,0,0:45
 light=sun:-0.35,0.3,-0.89:1,1,1:1
-light=area:0,-6,3:0,0,0.5:1,1,1:60:7,5
+light=area:0,-6,3:0,0,0.5:1,1,1:30:7,5
 lens=0.5
 part=cube:cube.glb:matte:0.8,0.7,0.6
 |}

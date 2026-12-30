@@ -129,7 +129,7 @@ params_hash=math_cubic_splines
 rig=none
 ground=false
 background=0.169,0.173,0.184:1.7
-camera=0,-5.6,0.7:0,0,0.15:42
+camera=0,-4.4,0.55:0,0,0.15:42
 light=area:0,-6,4:0,0,0:1,1,1:250:10,6
 light=point:3,-3,5:1,1,1:150:0
 |}
