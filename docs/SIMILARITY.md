@@ -203,7 +203,7 @@
 | two_passes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 A 重做 52→90）：第二 pass 叠加以微缩旋转平面+立方复制浮于第一 pass 之上（overlay 尺度）、point 2000W、平暗灰背景、exposure 0.5。残差：真双 pass 合成 blocked、复制为实体近似；未与原图像素并排，±5 |
 | vertex_colors | 38 | 26 | 27 | 91 | 复评（2026-12-30 重做）：854×480 横图、原版机位/平面/立方构图（投影核对：立方顶 y≈145、平面角点同原版裁切）、10×10×10 表面层 488 cell 顶点色阶梯（原 4 阶粗格，公式逐 cell 精确）、point 1002W（1e6 lm/998 校准）、ground=false 去 bob 默认地面冲洗、无 background 行走校准梯度 world（ClearColor+ambient 80）。残差：连续插值仍为 10 阶阶梯、梯度 world 天顶/底部亮于原版平色 clear、阴影偏黑；未与原图像素并排，±5 |
 | visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
-| volumetric_fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 横图重做，对照 bevy.org 原版多条平行光柱穿屋顶缝+红点光+暗场）：854×480 横图 traced spp16（末例竖图消除）、原版机位 5 条分离平行光柱（扫描线 row180 峰 x225–394 五峰，4 横肋切缝登记偏离）、spot 羽流+红晕、暗厅屋面/墙/地板可读；参数重平衡 sun55/fog0.08/albedo0.6/spot150角95/point5/bloom0.6/bg0.035/bounces2/exposure0.2（相位函数补偿登记偏离，见 FOG_CALIBRATION 横图节）。残差：缝口/地板光斑过曝、spot 为羽流非全锥、TonyMcMapface/skybox 缺席、UI 排除；未与原图像素并排，±5，90 为目检估计 |
+| volumetric_fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 光入口遮挡修复，对照 bevy.org 原版多条平行光柱穿屋顶缝+spot 羽流+红晕）：用户指出光入口被挡——根因板条内悬屋面下 0.228 且厚 0.14，掠射角下 0.217 缝口被板厚移位约 0.26 全挡、光柱像从下沉棋盘板下冒出；gen.ml 改薄板条（半厚 0.015）回屋面平面、薄横肋（半厚 0.015、肋宽 0.42 不变）、薄屋面板（半厚 0.04、内面不变），入口亮缝网格可见且 5 柱逐柱连通缝口。854×480 横图 traced spp16 重渲 verify ok、Extract 等价 ok、traced --no-fast --spp 2 verify ok；探针 shaft/off 90.5/40.5=2.24（原 2.20 不回退）、row180 五峰 x224/269/309/348/395、cone 159.7、红晕 (112,50,46)；参数 sun55/fog0.08/albedo0.6/spot150角95/point5/bloom0.6/bg0.035/bounces2/exposure0.2 不变（相位函数补偿登记偏离，见 FOG_CALIBRATION）。残差：入口缝因横肋成虚线网格（原版为连续长缝，横肋偏离登记）、缝口/地板光斑过曝、spot 为羽流非全锥、TonyMcMapface/skybox 缺席、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | wireframe | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 重做 70→90）：平 ClearColor 深底+ground=false、point 1002W（默认 1e6 lm/998）、相机拉近，五彩立方斜排+蓝平面同原版构图。残差：wireframe 为 neon 边条近似（polygon-mode blocked）、线宽 px 无世界等价、UI 排除；未与原图像素并排，±5 |
 
 ### showcase 类（8 例；UI 部按排除登记，可视部打分）
@@ -267,9 +267,10 @@ pccm / light_textures / reflection_probes），
 
 ### 专线例（只登记分数，修复归专线，本线不改其文件）
 
-volumetric_fog 90 ★（2026-12-30 线2 横图重做复评，
-70→90±5：854×480 横图、5 柱+spot 羽流+红晕+暗厅，
-参数重平衡登记偏离；缝口光斑过曝为残差）、
+volumetric_fog 90 ★（2026-12-30 光入口遮挡修复复评，
+90±5 不回退：薄板条回屋面平面+薄肋/薄屋面，
+入口亮缝网格可见、5 柱连通缝口、shaft/off 2.24；
+入口虚线网格与缝口光斑过曝为残差）、
 spotlight 91 ★（2026-12-30 线1 重做复评，74→91±5：
 fov 75→45 原版默认、ClearColor 深灰背景、标记
 emissive+alpha 去影斑；sway 未呈现为残差）。

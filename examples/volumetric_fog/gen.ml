@@ -33,18 +33,35 @@ let roof_slab name sign y0 y1 =
   let n = (uz, 0., sign *. ux) in
   (* Centre offset along the outward normal
      (sign*uz, 0, ux) so the inner face lies on the
-     measured slope line. *)
-  let cx = sign *. 1.58 +. sign *. uz *. 0.09 in
-  let cz = 5.535 +. ux *. 0.09 in
+     measured slope line. Thin slab (half 0.04, was
+     0.09): the thick end faces at the slat opening
+     (y 3.02 / 5.85) occluded the shaft entrances at
+     the camera's grazing angle (user 2026-12-30:
+     light entrance blocked). Inner face unchanged. *)
+  let cx = sign *. 1.58 +. sign *. uz *. 0.04 in
+  let cz = 5.535 +. ux *. 0.04 in
   Hb_geometry.obox_scene name (cx, (y0 +. y1) /. 2., cz) (u, v, n)
-    (slope_len /. 2., (y1 -. y0) /. 2., 0.09)
+    (slope_len /. 2., (y1 -. y0) /. 2., 0.04)
 
+(* Slats are thin planes on the roof slope line
+   (centre = slope midpoint (1.58, 5.535), half-normal
+   0.015). They used to hang 0.228 inside below the
+   slope at (1.5, 5.32) with half-normal 0.07: at the
+   camera's grazing view angle the 0.14 thickness
+   shifted the 0.217 gaps shut (lateral shift ~0.26),
+   so the bright shaft entrances were hidden behind a
+   dropped checkerboard slab and the columns appeared
+   to start mid-air under it. The glTF slats are
+   double-sided planes; thin + on-plane restores the
+   visible entrance slots. Width/gap unchanged, sun
+   is near-normal to the slope, so shaft separation
+   and patches are unchanged. *)
 let slat name yc =
   let u = (ux, 0., -.uz) in
   let v = (0., 1., 0.) in
   let n = (uz, 0., ux) in
-  Hb_geometry.obox_scene name (1.5, yc, 5.32) (u, v, n)
-    (1.49, 0.272, 0.07)
+  Hb_geometry.obox_scene name (1.58, yc, 5.535) (u, v, n)
+    (1.49, 0.272, 0.015)
 
 (* Cross-rib along the hall (y) over the slat opening at
    slope distance t from the ridge. Registered deviation
@@ -53,15 +70,22 @@ let slat name yc =
    shaft slabs overlap in projection into one sheet in
    bob; four ribs (spacing 0.7, width 0.42 along the
    slope) cut each gap strip into five holes and the
-   shafts separate into five parallel columns. *)
+   shafts separate into five parallel columns. Ribs
+   are thin (half-normal 0.015, centre 0.03 above the
+   slope plane, inner face just above the slats):
+   the old half 0.09 ribs protruded 0.07 below the
+   plane and, with the thick dropped slats, blocked
+   the shaft entrances from the camera (user
+   2026-12-30). Slope width 0.42 unchanged, so the
+   five-column shadow separation is unchanged. *)
 let rib name t =
   let u = (ux, 0., -.uz) in
   let v = (0., 1., 0.) in
   let n = (uz, 0., ux) in
-  let cx = t *. ux +. uz *. 0.02 in
-  let cz = 6.32 -. t *. uz +. ux *. 0.02 in
+  let cx = t *. ux +. uz *. 0.03 in
+  let cz = 6.32 -. t *. uz +. ux *. 0.03 in
   Hb_geometry.obox_scene name (cx, 4.435, cz) (u, v, n)
-    (0.21, 1.415, 0.09)
+    (0.21, 1.415, 0.015)
 
 let () =
   (* Inner floor top at z 0.25, walls at x +-2.84. *)

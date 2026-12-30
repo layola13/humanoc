@@ -77,7 +77,10 @@ spp16 重渲（末例竖图消除；sun55/fog0.08/albedo0.6/
 spot150角95/point5/bloom0.6/bg0.035/bounces2/
 exposure0.2 相位补偿重平衡，4 横肋切缝 5 条分离
 光柱+spot 羽流+红晕+暗厅，docs/FOG_CALIBRATION.md
-横图节；SIMILARITY 70→90±5）；
+横图节；SIMILARITY 70→90±5）；同日光入口遮挡修复
+后 traced spp16 重渲（薄板条回屋面平面+薄肋/薄
+屋面，入口亮缝网格可见、5 柱连通缝口，shaft/off
+2.24，SIMILARITY 维持 90±5）；
 150 帧视频 verify 仍交 Action。lighting 已于 2026-12-30
 重做重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
 150 帧视频仍交 Action）：相机 fov 85→45（原版默认 π/4，
