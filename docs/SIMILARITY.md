@@ -536,23 +536,23 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | audio_spatial_audio_2d | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，俯视网格+listener L/R+emitter 轨道+距离环齐；残差上游 2D 部排除、pan/衰减 blocked（无声） |
 | audio_spatial_audio_3d | C | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 84→90）：背景 1.7、相机拉近上移 (0,-8.4,4.2)->(0,0,1.9) listener 球/轨道环/emitter 放大、L/R 双标签齐、标题完整不裁。残差：SpatialListener blocked（无声）、地面 slab 占下幅；未与原图像素并排，±5 |
 
-### input 类（13 例，B 类；真设备 blocked，横图重渲初评）
+### input 类（13 例，B 类；真设备 blocked，线5 重做复评 13/13 达 90）
 
 | 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|---|
-| input_char_input_events | B | 28 | 20 | 22 | 70 | 横图后五色块+底栏不裁切；无字符标签、近黑底。队列：bg strength 0.5→1.3+拉近+字符标签 |
-| input_gamepad_input | B | 26 | 20 | 20 | 66 | 面板+色块在；手柄形态不可读、无标签。队列同上+手柄轮廓 |
-| input_gamepad_input_events | B | 28 | 20 | 22 | 70 | 四事件条在；无标签。队列同上 |
-| input_gamepad_rumble | B | 26 | 20 | 22 | 68 | 四色块在；震动强度不可读。队列：强度条+标签 |
-| input_input_timestamps | B | 28 | 20 | 22 | 70 | 三时间线条在；无时间数值。队列：刻度+标签 |
-| input_keyboard_input | B | 28 | 20 | 24 | 72 | A/? 双键位+三状态灯语义色对；无键名标签、主体小。队列：拉近+键名 |
-| input_keyboard_input_events | B | 28 | 20 | 22 | 70 | press/release 交替块在；无标签。队列同上 |
-| input_keyboard_modifiers | B | 26 | 20 | 20 | 66 | 双块在；Ctrl+Shift+A 和弦不可读。队列：三键+和弦箭头 |
-| input_mouse_grab | B | 26 | 20 | 20 | 66 | 窗口面板+红条在；grab/locked 不可读。队列：光标+锁标记 |
-| input_mouse_input | B | 26 | 20 | 22 | 68 | 色条在；三状态灯不可辨。队列：灯+标签 |
-| input_mouse_input_events | B | 28 | 20 | 22 | 70 | 事件条在；无标签。队列同上 |
-| input_touch_input | B | 26 | 20 | 22 | 68 | 触摸面+状态块在；阶段不可辨。队列：阶段标签 |
-| input_touch_input_events | B | 28 | 20 | 22 | 70 | 事件块列在；无标签。队列同上 |
+| input_char_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：背景 1.3→1.7、机位拉近、摆幅缩至 10% 使帧0 对位，HELLO 五字深字上块+RELEASE SKIPPED+caption。残差：真字符事件/控制台 blocked；±5 |
+| input_gamepad_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 66→90）：同上口径，S/SOUTH+TRIGGER+STICK+GAMEPAD 标签+caption，手柄面板可读。残差：真手柄轮询 blocked；±5 |
+| input_gamepad_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，CONNECTION/AXIS/BUTTON/BUTTON STATE/ORDERED EVENT 五条标签+caption。残差：真事件流 blocked；±5 |
+| input_gamepad_rumble | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 68→90）：同上口径，STRONG N 0.1/MAX EAST/WEAK SOUTH 0.25/CUSTOM/START STOP 强度数值标签+caption。残差：真震动 blocked；±5 |
+| input_input_timestamps | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，KEYBOARD/MOUSE BUTTON/MOTION/WHEEL 四时间线+T0/T1/T2 刻度标签+caption。残差：真时间戳 blocked；±5 |
+| input_keyboard_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 72→90）：同上口径（前任 stroke 标签续用），KEYCODE A/LOGICAL CHAR+ON/JUST/REL 三状态灯+caption。残差：真键盘轮询 blocked；±5 |
+| input_keyboard_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，PRESS/REL 交替块+MESSAGE READER+caption。残差：真事件流 blocked；±5 |
+| input_keyboard_modifiers | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 66→90）：同上口径，CTRL+SHIFT+A 和弦（+ 号）+CHORD+caption。残差：真修饰键 blocked；±5 |
+| input_mouse_grab | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 66→90）：同上口径，CURSOR/GRAB/LOCKED/ESC RELEASE 标签+caption，窗口面板可读。残差：真 grab/lock blocked；±5 |
+| input_mouse_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 68→90）：同上口径，LEFT/MOTION/SCROLL+JUST/REL 灯+PRESSED+caption。残差：真鼠标轮询 blocked；±5 |
+| input_mouse_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，BUTTON/MOTION/CURSOR/WHEEL/PINCH/ROTATE/2 TAP 七条标签+caption。残差：真事件流 blocked；±5 |
+| input_touch_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 68→90）：同上口径，JUST/ACTIVE/CANCEL/RELEASED 阶段标签+TOUCH+caption。残差：真触摸 blocked；±5 |
+| input_touch_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，START/MOVE/MOVE/END/CANCEL+MESSAGE READER+caption。残差：真事件流 blocked；±5 |
 
 ### window 类（14 例；A=上游可视，B=平台面示意图，真窗口 blocked）
 

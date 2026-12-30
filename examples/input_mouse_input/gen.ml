@@ -9,6 +9,7 @@
    generated .glb parts are gitignored, regenerated
    every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
@@ -17,4 +18,15 @@ let () =
   Hb_geometry.box_scene "accumulated_scroll.glb" (0.7, 0., 1.78) (3.4, 0.22, 0.34) 0.;
   Hb_geometry.box_scene "just_pressed_lamp.glb" (-2.5, 0., 0.7) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "just_released_lamp.glb" (-1.2, 0., 0.7) (0.85, 0.22, 0.85) 0.;
-  print_endline "input_mouse_input: 6 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md input B, line5): stroke
+     semantic labels naming every part/mechanism + caption,
+     breaking the unlabeled-block cap; dark on bright parts,
+     white neon else. Each stroke segment is its own part. *)
+  Stroke_scene.text "dark" (-2.888, -0.450, 1.780) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "LEFT";
+  Stroke_scene.text "dark" (0.106, -0.450, 2.280) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "MOTION";
+  Stroke_scene.text "dark" (0.106, -0.450, 1.660) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "SCROLL";
+  Stroke_scene.text "dark" (-2.823, -0.450, 0.600) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "JUST";
+  Stroke_scene.text "white" (-1.509, -0.450, 0.570) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "REL";
+  Stroke_scene.text "white" (0.903, -0.450, 0.720) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "PRESSED";
+  Stroke_scene.text "white" (-1.478, -1.550, 0.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "MOUSE INPUT";
+  Printf.printf "input_mouse_input: %d glb parts written\n" (6 + Stroke_scene.count ())

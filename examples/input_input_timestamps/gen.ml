@@ -9,6 +9,7 @@
    generated .glb parts are gitignored, regenerated
    every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
@@ -19,4 +20,16 @@ let () =
   Hb_geometry.box_scene "tick_a.glb" (-1.8, 0., 0.8592245605) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "tick_b.glb" (0., 0., 0.8592245605) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "tick_c.glb" (1.8, 0., 0.8592245605) (0.85, 0.22, 0.85) 0.;
-  print_endline "input_input_timestamps: 8 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md input B, line5): stroke
+     semantic labels naming every part/mechanism + caption,
+     breaking the unlabeled-block cap; dark on bright parts,
+     white neon else. Each stroke segment is its own part. *)
+  Stroke_scene.text "dark" (-0.800, -0.450, 2.780) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "KEYBOARD";
+  Stroke_scene.text "dark" (-1.111, -0.450, 2.180) (0.145, 0., 0.) (0., 0., 0.220) 0.035 "MOUSE BUTTON";
+  Stroke_scene.text "dark" (-1.111, -0.450, 1.580) (0.145, 0., 0.) (0., 0., 0.220) 0.035 "MOUSE MOTION";
+  Stroke_scene.text "white" (-1.016, -0.450, 0.980) (0.145, 0., 0.) (0., 0., 0.220) 0.035 "MOUSE WHEEL";
+  Stroke_scene.text "dark" (-1.997, -0.450, 0.580) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "T0";
+  Stroke_scene.text "dark" (-0.197, -0.450, 0.580) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "T1";
+  Stroke_scene.text "dark" (1.603, -0.450, 0.580) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "T2";
+  Stroke_scene.text "white" (-2.165, -1.550, 0.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "INPUT TIMESTAMPS";
+  Printf.printf "input_input_timestamps: %d glb parts written\n" (8 + Stroke_scene.count ())

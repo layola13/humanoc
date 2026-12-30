@@ -10,6 +10,7 @@
    generated .glb parts are gitignored, regenerated
    every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
@@ -18,4 +19,14 @@ let () =
   Hb_geometry.box_scene "button_changed.glb" (0., 0., 1.8) (3.2, 0.22, 0.34) 0.;
   Hb_geometry.box_scene "button_state_changed.glb" (0., 0., 1.25) (3.2, 0.22, 0.34) 0.;
   Hb_geometry.box_scene "ordered_gamepad_event.glb" (0., 0., 0.735371801455) (4.2, 0.22, 0.34) 0.;
-  print_endline "input_gamepad_input_events: 6 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md input B, line5): stroke
+     semantic labels naming every part/mechanism + caption,
+     breaking the unlabeled-block cap; dark on bright parts,
+     white neon else. Each stroke segment is its own part. *)
+  Stroke_scene.text "dark" (-1.006, -0.450, 2.780) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "CONNECTION";
+  Stroke_scene.text "dark" (-0.388, -0.450, 2.230) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "AXIS";
+  Stroke_scene.text "dark" (-0.594, -0.450, 1.680) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "BUTTON";
+  Stroke_scene.text "white" (-1.212, -0.450, 1.130) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "BUTTON STATE";
+  Stroke_scene.text "dark" (-1.315, -0.450, 0.615) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "ORDERED EVENT";
+  Stroke_scene.text "white" (-1.890, -1.550, 0.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "GAMEPAD EVENTS";
+  Printf.printf "input_gamepad_input_events: %d glb parts written\n" (6 + Stroke_scene.count ())

@@ -9,6 +9,7 @@
    generated .glb parts are gitignored, regenerated
    every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
@@ -19,4 +20,16 @@ let () =
   Hb_geometry.box_scene "pinch_gesture.glb" (0., 0., 1.3) (3.4, 0.22, 0.34) 0.;
   Hb_geometry.box_scene "rotation_gesture.glb" (0., 0., 0.85) (3.4, 0.22, 0.34) 0.;
   Hb_geometry.box_scene "double_tap_gesture.glb" (0., 0., 0.537817402247) (3.4, 0.22, 0.34) 0.;
-  print_endline "input_mouse_input_events: 8 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md input B, line5): stroke
+     semantic labels naming every part/mechanism + caption,
+     breaking the unlabeled-block cap; dark on bright parts,
+     white neon else. Each stroke segment is its own part. *)
+  Stroke_scene.text "dark" (-0.644, -0.450, 2.970) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "BUTTON";
+  Stroke_scene.text "dark" (-0.644, -0.450, 2.520) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "MOTION";
+  Stroke_scene.text "dark" (-0.644, -0.450, 2.070) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "CURSOR";
+  Stroke_scene.text "dark" (-0.532, -0.450, 1.620) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "WHEEL";
+  Stroke_scene.text "white" (-0.532, -0.450, 1.170) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "PINCH";
+  Stroke_scene.text "white" (-0.644, -0.450, 0.720) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ROTATE";
+  Stroke_scene.text "white" (-0.532, -0.450, 0.410) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "2 TAP";
+  Stroke_scene.text "white" (-1.616, -1.550, 0.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "MOUSE EVENTS";
+  Printf.printf "input_mouse_input_events: %d glb parts written\n" (8 + Stroke_scene.count ())

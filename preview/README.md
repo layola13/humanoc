@@ -381,3 +381,12 @@ loading sun 10）、机位填满、stroke 标签（BEVY 菜单/
 SCORE/MINES/STEPPING/F3 DEBUG/DRAG DROP/CAPTURE ON
 等）；复评 showcase 8/8、picking 6/6 达 90±5，残差
 登记 docs/SIMILARITY.md 逐例行。
+
+input 线5 B 重做（2026-12-30）：input 13 例全量，本地
+bob --fast 单帧 854x480 重渲入 png/（Extract 等价
+ok ×13；150 帧视频仍交 Action）。口径：无 bevy.org
+图按编码忠实度+语义标签，背景强度 1.3→1.7
+（ClearColor 深底）、机位拉近、clip 摆幅缩至 10%
+使帧0 部件与静态标签对位、stroke 标签逐件命名
+（深字上亮块/白霓虹其余）+caption；复评 13/13
+达 90±5，残差登记 docs/SIMILARITY.md 逐例行。
