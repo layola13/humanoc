@@ -243,3 +243,58 @@ hb_color 60 / hb_shader 38），全部为返回 Result 的检查函数，
     `str::ends_with`（hb_cli 有先例）、`Vec::insert/remove`
     （hb_app 有先例）、`checked_add/checked_mul`
     （hb_asset/hb_domain 有先例）。
+
+## 6. 线4真接通：Transform 层级传播 System（2026-12-30）
+
+任务：Transform 层级传播 System 真跑，接口抄 bevy_transform。
+此前缺口实测：hb_scene 只有 transform 组件词汇与 bob 降低，
+父变换未合成（bob_scene blocked
+`parent_transform_not_composed`，子 part 按局部变换摆放）；
+hb_math 有 f32 传播但 hb_scene 无 build 依赖、接不上。
+
+落地（只改 crates/hb_scene/ + 本台账）：
+
+- `transform.rt`（656 行）：Vec3/Quat（f64，scene FieldValue
+  世界；bevy/hb_math 为 f32，登记差异）、Transform/
+  GlobalTransform（IDENTITY/from_*/with_*/validate/
+  mul_transform/transform_point/try_inverse 非均匀旋转大声
+  拒绝/reparented_to）、Euler XYZ 弧度对 + degrees 助手
+  （registry rotation_euler 为 degrees，bob rot 词汇；
+  atan2/asin 确定性近似，同 hb_color 先例）。
+- `TransformPropagation` 系统体（bevy
+  propagate_parent_transforms + sync_simple_transforms 合并
+  一趟确定性 pass）：add_root/add_child/set_local/reparent
+  （keep_global 经 reparented_to，环/自亲/越界大声且不改
+  状态）、run() 一 tick 返回重算数——只重算 changed 子树，
+  全森林先校验、侧表计算、全成功才提交（剪切拒绝时全局
+  原子不变）。GlobalTransform 为分解 TRS 非 Affine3A：
+  非均匀祖先 scale + 旋转子节点需剪切，大声拒绝不近似
+  （同 hb_math 规则）。
+- `transforms_from_spawn_plan` 桥：SpawnPlan 的 transform
+  组件 + parent 链建森林（父必须先于子，违者大声）。
+- bob_scene 改走全局变换：plan 先跑传播，part 的
+  scale/rot/move 与 point_light at= 均为 GlobalTransform，
+  `parent_transform_not_composed` blocked 销账（真合成，
+  非改名）；剪切层级整 plan 大声失败（旧行为是发未合成
+  行 + blocked 注记，现拒绝发错位行）。
+- 自测 `selftest_transform.rt`（204）+26 项：Euler 往返、
+  三级层级已知值（root t(1,0,0) rotZ90 scale2 → arm
+  (1,2,0) → hand (-1,2,0)）、settled 重算 0 / 叶编辑 1 /
+  根编辑子树 3、reparent keep_global 到新父与到根、环/
+  自亲/越界拒绝、剪切拒绝原子性、零 scale/非单位旋转
+  拒绝、SpawnPlan 桥 + bob 精确行
+  `crate_a = load("meshes/crate.glb") | scale(2, 2, 2) | rot(0, 0, 90) | move(10, 2, 0)`
+  且 blocked 为空。hb_scene 自测 35→61；bob_scene 既有
+  精确行自测不变绿（恒等祖先时全局=局部）。
+
+验证证据：隔离编译（rattle --unproved，hb_asset+hb_scene+
+临时 main）hb_scene 61 / hb_asset 198 全绿；全仓 hb_cli
+待并行线 hb_render 在途接线修复后协调者复跑（基线全绿）。
+
+残余 blocked（明示）：hb_ecs World 应用与 hb_app 调度接线
+不在本线路径（build.ml 依赖登记归协调者：hb_scene 现仅
+core/std，系统体为可 tick 的普通 struct）；与 hb_math f32
+Transform 的统一待接线裁决；bob rot() 多轴 Euler 顺序与
+本线 XYZ 的一致性未对 bob 二进制复验（单轴精确，多轴
+登记待验）；camera look target / directional_light 方向 /
+point_light range / material asset 解析 blocked 不变。

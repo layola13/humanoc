@@ -1,0 +1,204 @@
+// Transform propagation selftests (line 4): known-value
+// hierarchy composition, change-detection counts, reparenting,
+// shear/cycle refusals with atomicity, spawn-plan bridge, and
+// bob lowering with a transformed ancestor (the previously
+// blocked parent_transform_not_composed case, now composed).
+
+use crate::component::{ComponentEntry, FieldValue};
+use crate::error::{str_of, SceneError, SceneResult};
+use crate::patch::ScenePatch;
+use crate::scene::Scene;
+use crate::spawn::plan_spawn;
+use crate::transform::{
+    transforms_from_spawn_plan, GlobalTransform, Quat, Transform,
+    TransformPropagation, Vec3,
+};
+
+fn check(ok: bool, what: &str) -> SceneResult<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(SceneError::named("selftest failed", what))
+    }
+}
+
+fn expect_err<T: Drop>(result: SceneResult<T>, what: &str) -> SceneResult<()> {
+    match result {
+        Ok(_) => Err(SceneError::named("selftest expected failure", what)),
+        Err(_) => Ok(()),
+    }
+}
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+fn vec_approx(v: Vec3, x: f64, y: f64, z: f64) -> bool {
+    approx(v.x, x) && approx(v.y, y) && approx(v.z, z)
+}
+
+pub fn run() -> SceneResult<usize> {
+    let mut n = 0usize;
+
+    // Euler round-trip, including a gimbal-adjacent triple.
+    let q = Quat::from_euler_xyz_degrees(10.0, 20.0, 30.0);
+    let (ex, ey, ez) = q.to_euler_xyz_degrees();
+    check(
+        approx(ex, 10.0) && approx(ey, 20.0) && approx(ez, 30.0),
+        "euler xyz round-trip",
+    )?;
+    n += 1;
+
+    // Three-level hierarchy with known globals:
+    // root: t(1,0,0) rotZ90 scale2; arm: t(1,0,0); hand: t(0,1,0).
+    // arm global t = (1,0,0) + Rz90*(2,0,0) = (1,2,0), scale 2.
+    // hand global t = (1,2,0) + Rz90*(0,2,0) = (-1,2,0).
+    let mut system = TransformPropagation::new();
+    let root = system.add_root(
+        Transform::from_xyz(1.0, 0.0, 0.0)
+            .with_rotation(Quat::from_euler_xyz_degrees(0.0, 0.0, 90.0))
+            .with_scale(Vec3::new(2.0, 2.0, 2.0)),
+    )?;
+    let arm = system.add_child(root, Transform::from_xyz(1.0, 0.0, 0.0))?;
+    let hand = system.add_child(arm, Transform::from_xyz(0.0, 1.0, 0.0))?;
+    check(system.run()? == 3, "first propagation recomputes all")?;
+    check(
+        vec_approx(system.global(arm)?.translation, 1.0, 2.0, 0.0),
+        "arm global translation composed",
+    )?;
+    check(
+        vec_approx(system.global(hand)?.translation, -1.0, 2.0, 0.0),
+        "hand global translation composed",
+    )?;
+    check(
+        vec_approx(system.global(hand)?.scale, 2.0, 2.0, 2.0),
+        "hand global scale composed",
+    )?;
+    let hand_euler = system.global(hand)?.rotation.to_euler_xyz_degrees();
+    check(approx(hand_euler.2, 90.0), "hand global rotation composed")?;
+    // Settled: a second tick recomputes nothing.
+    check(system.run()? == 0, "settled propagation recomputes none")?;
+    // Leaf edit recomputes only the leaf; root edit the subtree.
+    system.set_local(hand, Transform::from_xyz(0.0, 2.0, 0.0))?;
+    check(system.run()? == 1, "leaf edit recomputes leaf only")?;
+    check(
+        vec_approx(system.global(hand)?.translation, -3.0, 2.0, 0.0),
+        "hand moved by leaf edit",
+    )?;
+    system.set_local(
+        root,
+        Transform::from_xyz(0.0, 0.0, 0.0)
+            .with_rotation(Quat::from_euler_xyz_degrees(0.0, 0.0, 90.0))
+            .with_scale(Vec3::new(2.0, 2.0, 2.0)),
+    )?;
+    check(system.run()? == 3, "root edit recomputes subtree")?;
+    n += 9;
+
+    // Reparent keeping the world transform, then to root.
+    let mut sys2 = TransformPropagation::new();
+    let a = sys2.add_root(Transform::from_xyz(10.0, 0.0, 0.0))?;
+    let b = sys2.add_root(
+        Transform::from_xyz(0.0, 5.0, 0.0)
+            .with_rotation(Quat::from_euler_xyz_degrees(0.0, 0.0, 90.0)),
+    )?;
+    let child = sys2.add_child(a, Transform::from_xyz(1.0, 0.0, 0.0))?;
+    sys2.run()?;
+    check(
+        vec_approx(sys2.global(child)?.translation, 11.0, 0.0, 0.0),
+        "pre-reparent global",
+    )?;
+    sys2.reparent(child, Some(b), true)?;
+    sys2.run()?;
+    check(
+        vec_approx(sys2.global(child)?.translation, 11.0, 0.0, 0.0),
+        "reparent keep_global preserves world position",
+    )?;
+    check(sys2.parent(child)? == Some(b), "reparent link updated")?;
+    sys2.reparent(child, None, true)?;
+    sys2.run()?;
+    check(
+        vec_approx(sys2.global(child)?.translation, 11.0, 0.0, 0.0),
+        "reparent to root keep_global",
+    )?;
+    expect_err(sys2.reparent(child, Some(child), false), "self parent refused")?;
+    expect_err(sys2.reparent(b, Some(99), false), "parent out of range refused")?;
+    // Cycle: a under its own descendant.
+    let grandchild = sys2.add_child(a, Transform::IDENTITY)?;
+    expect_err(
+        sys2.reparent(a, Some(grandchild), false),
+        "reparent cycle refused",
+    )?;
+    n += 7;
+
+    // Shear refusal is atomic: globals keep their old values.
+    let mut sys3 = TransformPropagation::new();
+    let parent = sys3.add_root(
+        Transform::IDENTITY.with_scale(Vec3::new(2.0, 1.0, 1.0)),
+    )?;
+    let kid = sys3.add_child(parent, Transform::from_xyz(1.0, 0.0, 0.0))?;
+    sys3.run()?;
+    let before = sys3.global(kid)?;
+    sys3.set_local(
+        kid,
+        Transform::from_xyz(1.0, 0.0, 0.0)
+            .with_rotation(Quat::from_euler_xyz_degrees(0.0, 0.0, 45.0)),
+    )?;
+    expect_err(sys3.run(), "shear hierarchy refused")?;
+    check(sys3.global(kid)? == before, "failed propagation is atomic")?;
+    // Zero scale / non-unit rotation refused at the door.
+    expect_err(
+        sys3.add_root(Transform::IDENTITY.with_scale(Vec3::new(0.0, 1.0, 1.0))),
+        "zero scale refused",
+    )?;
+    expect_err(
+        Transform::from_rotation(Quat::from_xyzw(0.0, 0.0, 0.0, 2.0)).validate(),
+        "non-unit rotation refused",
+    )?;
+    // GlobalTransform identity / point transform sanity.
+    check(
+        GlobalTransform::IDENTITY.transform_point(Vec3::new(1.0, 2.0, 3.0))
+            == Vec3::new(1.0, 2.0, 3.0),
+        "identity global transform_point",
+    )?;
+    n += 5;
+
+    // Spawn-plan bridge + bob lowering with a transformed
+    // ancestor: room t(10,0,0) rotZ90 scale2 > crate t(1,0,0).
+    // Crate world: t = (10,0,0) + Rz90*(2,0,0) = (10,2,0),
+    // rotZ 90, scale 2. This exact line was previously emitted
+    // un-composed with a parent_transform_not_composed blocked.
+    let mut room = Scene::named("room")?;
+    let mut room_t = ComponentEntry::new("transform");
+    room_t.set("translation", FieldValue::Vec3(10.0, 0.0, 0.0))?;
+    room_t.set("rotation_euler", FieldValue::Vec3(0.0, 0.0, 90.0))?;
+    room_t.set("scale", FieldValue::Vec3(2.0, 2.0, 2.0))?;
+    room.add_component(room_t)?;
+    let mut crate_scene = Scene::named("crate_a")?;
+    let mut mesh = ComponentEntry::new("mesh");
+    mesh.set("asset", FieldValue::AssetPath(str_of("meshes/crate.glb")))?;
+    crate_scene.add_component(mesh)?;
+    let mut crate_t = ComponentEntry::new("transform");
+    crate_t.set("translation", FieldValue::Vec3(1.0, 0.0, 0.0))?;
+    crate_scene.add_component(crate_t)?;
+    room.add_child(crate_scene)?;
+    let mut patch = ScenePatch::load(room)?;
+    patch.resolve(&[str_of("meshes/crate.glb")])?;
+    let spawn = plan_spawn(patch.resolved_root()?)?;
+    let mut bridged = transforms_from_spawn_plan(&spawn)?;
+    check(bridged.run()? == 2, "spawn bridge propagation count")?;
+    check(
+        vec_approx(bridged.global(1)?.translation, 10.0, 2.0, 0.0),
+        "spawn bridge global translation",
+    )?;
+    let plan = crate::bob_scene::bob_scene_plan(&spawn)?;
+    check(
+        plan.plan_lines.len() == 2
+            && plan.plan_lines[0]
+                == "crate_a = load(\"meshes/crate.glb\") | scale(2, 2, 2) | rot(0, 0, 90) | move(10, 2, 0)",
+        "bob line carries composed global transform",
+    )?;
+    check(plan.blocked.is_empty(), "no parent-transform blocked entry")?;
+    n += 4;
+
+    Ok(n)
+}

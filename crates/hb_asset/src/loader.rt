@@ -26,6 +26,11 @@ use crate::util;
 pub struct LoadContext {
     path: AssetPath,
     dependencies: Vec<AssetPath>,
+    /// Dependencies with a pinned asset type (bevy
+    /// `load_context.load::<T>(path)` shape): needed when the
+    /// extension alone is ambiguous, e.g. scene asset_refs pinning
+    /// `hair-preset` on a `.packed` path.
+    typed_dependencies: Vec<(AssetPath, String)>,
     labeled: Vec<LabeledAsset>,
 }
 
@@ -41,7 +46,12 @@ pub struct LabeledAsset {
 
 impl LoadContext {
     pub fn new(path: AssetPath) -> LoadContext {
-        LoadContext { path, dependencies: Vec::new(), labeled: Vec::new() }
+        LoadContext {
+            path,
+            dependencies: Vec::new(),
+            typed_dependencies: Vec::new(),
+            labeled: Vec::new(),
+        }
     }
 
     pub fn path(&self) -> &AssetPath {
@@ -69,6 +79,51 @@ impl LoadContext {
             return Err(AssetError::DependencyCycle(s));
         }
         self.dependencies.push(dep);
+        Ok(())
+    }
+
+    /// Declare a dependency with its asset type pinned by registry
+    /// name. The server creates/reuses the (path, type) entry
+    /// directly instead of guessing from the extension. Unknown
+    /// type names and duplicates are loud.
+    pub fn depend_on_typed(
+        &mut self,
+        dep: AssetPath,
+        type_name: &str,
+    ) -> Result<(), AssetError> {
+        if asset_type_by_name(type_name).is_none() {
+            return Err(crate::error::err_unknown(type_name));
+        }
+        for existing in self.dependencies.iter() {
+            if existing.to_text().as_str() == dep.to_text().as_str() {
+                return Err(crate::error::err_duplicate(
+                    "loader dependency",
+                    dep.to_text().as_str(),
+                ));
+            }
+        }
+        for (existing, existing_type) in self.typed_dependencies.iter() {
+            if existing.to_text().as_str() == dep.to_text().as_str() {
+                if existing_type.as_str() == type_name {
+                    return Err(crate::error::err_duplicate(
+                        "loader dependency",
+                        dep.to_text().as_str(),
+                    ));
+                }
+                let mut s = util::text("dependency declared with two types: ");
+                s.push_str(dep.to_text().as_str());
+                return Err(AssetError::TypeMismatch(s));
+            }
+        }
+        if dep.without_label().to_text().as_str()
+            == self.path.without_label().to_text().as_str()
+            && dep.label().is_none()
+        {
+            let mut s = util::text("asset depends on itself: ");
+            s.push_str(dep.to_text().as_str());
+            return Err(AssetError::DependencyCycle(s));
+        }
+        self.typed_dependencies.push((dep, util::text(type_name)));
         Ok(())
     }
 
@@ -102,15 +157,22 @@ impl LoadContext {
         &self.dependencies
     }
 
+    pub fn typed_dependencies(&self) -> &Vec<(AssetPath, String)> {
+        &self.typed_dependencies
+    }
+
     pub fn labeled(&self) -> &Vec<LabeledAsset> {
         &self.labeled
     }
 
     /// Drain declarations after the loader returns (server side).
-    pub fn take_declarations(&mut self) -> (Vec<AssetPath>, Vec<LabeledAsset>) {
+    pub fn take_declarations(
+        &mut self,
+    ) -> (Vec<AssetPath>, Vec<(AssetPath, String)>, Vec<LabeledAsset>) {
         let deps = std::mem::replace(&mut self.dependencies, Vec::new());
+        let typed = std::mem::replace(&mut self.typed_dependencies, Vec::new());
         let labeled = std::mem::replace(&mut self.labeled, Vec::new());
-        (deps, labeled)
+        (deps, typed, labeled)
     }
 }
 
@@ -131,6 +193,8 @@ pub struct ErasedLoadedAsset {
     pub type_name: String,
     pub bytes: Vec<u8>,
     pub dependencies: Vec<AssetPath>,
+    /// Dependencies with pinned type names (depend_on_typed).
+    pub typed_dependencies: Vec<(AssetPath, String)>,
     /// Dependencies declared as handles (`Asset::dependencies` /
     /// `LoadedAsset::dependencies`), by id. Kept separate from
     /// path dependencies: a uuid handle has no path to declare.
@@ -171,7 +235,7 @@ pub fn erased_load<L: AssetLoader>(
     let loader = L::create();
     let settings = L::default_settings();
     let loaded = loader.load(bytes, &settings, ctx)?;
-    let (dependencies, labeled) = ctx.take_declarations();
+    let (dependencies, typed_dependencies, labeled) = ctx.take_declarations();
     let mut dependency_ids: Vec<UntypedAssetId> = Vec::new();
     for handle in loaded.dependencies.iter() {
         dependency_ids.push(handle.id());
@@ -181,6 +245,7 @@ pub fn erased_load<L: AssetLoader>(
         type_name: util::text(<L::Asset as Asset>::TYPE_NAME),
         bytes: loaded.value.encode(),
         dependencies,
+        typed_dependencies,
         dependency_ids,
         labeled,
     })
@@ -387,7 +452,17 @@ asset_types! {
     // no file loader below, like bevy's init_asset-only folder.
     // The carrier struct only pins the id/name in this table; the
     // real value type is folder::LoadedFolder under the same id.
-    14 LoadedFolderAsset "loaded-folder"
+    14 LoadedFolderAsset "loaded-folder";
+    // glTF family (glb.rt): carriers pin id/name; the real value
+    // types are glb::GlbAsset / GlbSceneAsset / GlbMeshAsset under
+    // the same ids (LoadedFolder precedent). Scene/Mesh are
+    // labeled-only sub-assets, no file loader.
+    15 GltfPacked "gltf";
+    16 GltfScenePacked "gltf-scene";
+    17 GltfMeshPacked "gltf-mesh";
+    // Raw dependency bytes (external glTF buffers/images): the
+    // carrier is the value; decoding belongs to bob / hb_image.
+    18 RawBytes "raw-bytes"
 }
 
 /// Generic packed loader: validates non-empty bytes and decodes.
@@ -445,7 +520,41 @@ packed_loader!(WearPresetLoader, WearPreset, "wear-preset-packed");
 packed_loader!(AccessoryPresetLoader, AccessoryPreset, "accessory-preset-packed");
 packed_loader!(CurvePresetLoader, CurvePreset, "curve-preset-packed");
 packed_loader!(MaterialPresetLoader, MaterialPreset, "material-preset-packed");
-packed_loader!(SceneArchiveLoader, SceneArchiveAsset, "scene-archive-packed");
+// SceneArchiveLoader is the real archive loader in scene_asset.rt
+// (parse + params validation + asset_ref dependencies), no longer
+// the generic packed carrier. GlbLoader lives in glb.rt.
+
+/// Raw-bytes loader for external glTF buffers/images (.bin and
+/// image files): bytes are the asset; image/buffer decoding is
+/// bob / hb_image territory, registered in the ledger.
+#[derive(Drop)]
+pub struct RawBytesLoader {
+    marker: [RawBytes; 0],
+}
+
+impl AssetLoader for RawBytesLoader {
+    type Asset = RawBytes;
+    type Settings = ();
+    const NAME: &'static str = "raw-bytes";
+    const EXTENSIONS: &'static [&'static str] =
+        &["bin", "png", "jpg", "jpeg", "webp", "ktx2"];
+
+    fn create() -> RawBytesLoader {
+        RawBytesLoader { marker: [] }
+    }
+    fn default_settings() -> () {
+        ()
+    }
+    fn load(
+        &self,
+        bytes: &[u8],
+        _settings: &(),
+        _ctx: &mut LoadContext,
+    ) -> Result<LoadedAsset<RawBytes>, AssetError> {
+        let value = RawBytes::decode(bytes)?;
+        Ok(LoadedAsset { value, dependencies: Vec::new() })
+    }
+}
 
 // The loader list: single data source for the built-in registry.
 loaders! {
@@ -461,7 +570,9 @@ loaders! {
     accessory_preset: AccessoryPresetLoader;
     curve_preset: CurvePresetLoader;
     material_preset: MaterialPresetLoader;
-    scene_archive: SceneArchiveLoader
+    scene_archive: crate::scene_asset::SceneArchiveLoader;
+    gltf: crate::glb_loader::GlbLoader;
+    raw_bytes: RawBytesLoader
 }
 
 /// Validate one loader descriptor's shape: registry-id name, at

@@ -421,3 +421,71 @@ server 侧全部语义，folder.rs 由 blocked 重分类为概念转写，
 口径，provide_bytes 重供才转 Loading）；folder 句柄全放手后
 目录条目仍持成员句柄（全线 poll_unused 只报告不回收的既有
 偏差，folder 继承之）。
+
+## 10. 线4真接通：GLB 加载 + Scene 存档 loader（2026-12-30）
+
+任务：AssetServer Handle/Loader 真加载 GLB、Scene 存档
+round-trip（参数+结构）。此前缺口实测：hb_asset 无 glTF 资产
+类型/loader（`load("x.glb")` 必 MissingLoader，hb_gltf 的信封
+解析与 AssetServer 无接线）；SceneArchiveAsset 走通用 packed
+loader，任意非空字节都"加载成功"，垃圾存档不拒。
+
+落地（只改 crates/hb_asset/ + 本台账）：
+
+- 新资产类型尾部追加（id 稳定）：15 `gltf`、16 `gltf-scene`、
+  17 `gltf-mesh`（16/17 为 labeled 子资产、无 file loader，同
+  loaded-folder 先例 carrier 只钉 id/name，真值类型在 glb.rt）、
+  18 `raw-bytes`（外部 buffer/image 依赖载体）。类型 14→18，
+  loader 13→15（gltf + raw-bytes；scene-archive 换真实现）。
+- `glb.rt`（925 行）+ `glb_json.rt`（442，严格 JSON：重复键/
+  尾随内容/非有限数/裸控制字节大声拒绝，深度上限 64）+
+  `glb_loader.rt`（82）：GLB 信封（magic/version2/长度/JSON
+  首块/BIN 次块/4 对齐/严密平铺）与 .gltf 文本双入口；
+  asset.version 必须 "2.0"；extensionsRequired 不支持
+  （draco/meshopt/未知）或未声明 used 大声拒绝（支持集镜像
+  hb_gltf manifest required_ok，两 crate 无 build 依赖故转写，
+  协调者接线时可去重）；节点层级单亲/无环/根非子、scene/
+  mesh/skin/camera 索引界内、TRS 有限且旋转单位化（容差
+  0.01 后归一）、node matrix 分解 TRS（镜像/剪切大声拒绝）；
+  buffers/images 外部 URI 经 `depend_on_typed(.., "raw-bytes")`
+  进依赖图（data: URI Blocked 大声、绝对/百分号/冒号 URI
+  拒绝）；labeled 子资产 bevy 拼写 `#Scene{i}` / `#Mesh{i}`。
+  encode 为原字节恒等，bob `load()` 消费同一 payload。
+- `LoadContext::depend_on_typed(path, type_name)` 新增（bevy
+  `load::<T>` 形）：扩展名歧义时按 pinned type 建条目，
+  server_pump 与 metadata 依赖同路。未知类型/重复/双类型/
+  自依赖大声拒绝。
+- `scene_asset.rt`（136）：SceneArchiveLoader 替 packed 空壳——
+  严格 UTF-8 + SceneArchive::parse（校验和/schema/结构）+
+  参数对 params! 注册表校验（未知/越界/错型大声）+
+  asset_ref 类型名对资产类型注册表校验 + asset_ref 逐条
+  depend_on_typed 进依赖图（递归状态真门控）；存 canonical
+  序列化，load→decode→serialize 逐字节稳定；扩展名
+  `scene` + 兼容 `packed`。组件/字段描述符校验仍需
+  hb_domain components! 表（线5），loader 不伪造描述符，
+  该半边留在 spawn 时 SceneArchive::validate（残余登记）。
+- 自测 `selftest_glb.rt`（398）+38 项：合成 GLB 全结构/
+  matrix 分解、typed Handle load→provide→pump→Loaded→decode、
+  同路径去重、untyped 按扩展名选 gltf、#Scene0/#Mesh0
+  labeled、#Scene9 pump 失败且 Failed、外部 buf.bin/tex.png
+  依赖递归状态 Loading→Loaded、存档经 server round-trip
+  （参数+结构+morph+asset_ref 依赖递归 Loaded）、12 项负例
+  （坏 magic/截断/version 1.0/缺 version/required draco/
+  子索引越界/环/根亦子/非单位旋转/data URI/重复 JSON 键/
+  垃圾存档）。hb_asset 自测 160→198。
+
+验证证据：隔离编译（rattle --unproved，只含 hb_asset+
+hb_scene+临时 main，避开并行线 hb_render 在途改动致全仓
+hb_ecs 作用域红——非本线路径，未碰）自测 hb_asset 198 /
+hb_scene 61 全绿；仓内真生成 GLB 经 AssetServer 真加载：
+examples/3d_scene/base.glb（10144 B）scenes=1 nodes=1
+meshes=1 bin=9264 state=loaded、cube.glb 同理 loaded。
+全仓 hb_cli 编译待并行线 hb_render 接线修复后由协调者复跑
+（基线时全仓 selftest 全绿，hb_asset 160 / hb_scene 35）。
+
+残余 blocked（明示）：几何/材质/动画通道解码归 bob load 与
+hb_gltf/hb_anim（本线只到资产图）；data: URI 不支持；
+percent-encoded URI 不支持；labeled 只有 Scene/Mesh
+（Material/Animation/Skin label 未做）；组件描述符校验待
+hb_domain 表；文件 IO/watcher 仍归 cli（provide_bytes 供字节）；
+异步加载仍 blocked（确定性 pump）。
