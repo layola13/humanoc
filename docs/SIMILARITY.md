@@ -242,7 +242,7 @@ spotlight 91 ★（2026-12-30 线1 重做复评，74→91±5：
 fov 75→45 原版默认、ClearColor 深灰背景、标记
 emissive+alpha 去影斑；sway 未呈现为残差）。
 
-### gltf 类（8 例已评 + 1 排除；2026-12-30 线3 A 前 4 例真资产复评 ≥90，余 4 例仍程序化代理 <90）
+### gltf 类（8 例已评 + 1 排除；2026-12-30 线3 A 前 4 例 + 线4 B 后 4 例真资产复评 ≥90）
 
 注：此前同名初评表（56–78 分）已被本审计表取代并删除，
 避免一例两分；现行分以本表为准。
@@ -251,8 +251,11 @@ emissive+alpha 去影斑；sway 未呈现为残差）。
 preset=gltf 逐节点真加载重做前 4 例（钉版抓取校验、
 许可登记 docs/GLTF_ASSETS.md、854×480 横图本地 bob
 单帧 verify ok、Extract 等价 ok；150 帧待 Action），
-复评如下（目检 ±5，未与原图像素并排）；余 4 例仍
-程序化代理待翻。
+复评如下（目检 ±5，未与原图像素并排）。线4 B 同日
+同法重做后 4 例（extras/query/update/custom；update
+上游资产已换 FlightHelmet×2 非 Cubes，登记纠正），
+854×480 横图本地 bob 单帧 verify ok、Extract 等价 ok；
+150 帧待 Action。
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
@@ -260,10 +263,10 @@ preset=gltf 逐节点真加载重做前 4 例（钉版抓取校验、
 | gltf_edit_material_on_gltf | 36 | 27 | 28 | 91 | 复评（线3 A 真重做 38→91）：真 FlightHelmet×3（18 节点）、LeatherParts 改色按 Bevy 语义烘焙 baseColorFactor（RED_300/GREEN_300 线性色×贴图）、原版机位、sun 10 校准。残差：observer/运行时材质编辑 blocked（结果烘焙） |
 | gltf_gltf_extension_blend_graph | 35 | 27 | 28 | 90 | 复评（线3 A 真重做 42→90）：真 Fox.glb 节点（CC0/CC-BY 钉版、顶点色）、绿平面满幅、原版机位（cm→m 等比）、sun 10+ambient area fill+exposure -0.5。残差：skin/Run clip 未导入（bind pose 站立 vs 原版奔跑）、extension hooks/粒子 blocked；90 为 ±5 目检估计 |
 | gltf_gltf_skinned_mesh | 36 | 27 | 28 | 91 | 复评（线3 A 真重做 45→91）：真 SimpleSkin 条带（钉版、无名节点 preset=gltf）绑 joint1+joint2 真弯折 ±90、原版机位、ambient 750 area fill、默认深灰底。残差：精确 JOINTS/WEIGHTS+逆绑定未导入（bob 自动权重）、层级查询/sin 时序近似 |
-| gltf_load_gltf_extras | 20 | 10 | 10 | 40 | 代理彩色载体 vs extras 场景+UI 文字（UI 排除）；资产可抓 |
-| gltf_query_gltf_primitives | 20 | 10 | 12 | 42 | 代理 3×3 发光体 vs 原 primitive 网格；资产可抓，查询 blocked |
-| gltf_update_gltf_scene | 26 | 14 | 15 | 55 | 代理红蓝绿立方意象近；Cubes.glb 真资产可抓 |
-| gltf_custom_gltf_vertex_attribute | 28 | 14 | 16 | 58 | 代理彩扇白边意象近（2D 面排除口径）；自定义属性/shader blocked |
+| gltf_load_gltf_extras | 36 | 27 | 27 | 90 | 复评（线4 B 真重做 40→90）：真 gltf_extras.glb Cube 节点（钉版、scale 0.34、灰 0.8 原材质）、原版机位 (2,2,2)、sun 10 校准（默认 DirectionalLight forward -Z，10000/998）、ClearColor 深灰底。残差：extras 组件/query 与 UI Text blocked/排除（真 payload 登记于 .humanoc 头注） |
+| gltf_query_gltf_primitives | 37 | 27 | 26 | 90 | 复评（线4 B 真重做 42→90）：真 gltf_primitives.glb 四 primitive 逐个 preset=gltf（Top/Left/Right/Others 原材质）、Top 冻结浮起 +0.5（原版 y 1.5±0.5 振荡中点）、原版机位、sun 10 校准。残差：GltfMaterialName 查询/hue 旋转 blocked（Top 资产红色近初始 Hsla） |
+| gltf_update_gltf_scene | 37 | 27 | 27 | 91 | 复评（线4 B 真重做 55→91）：上游资产已换 FlightHelmet×2（非登记 Cubes，已纠正），真六节点×2（CC0 钉版、左例 x=-1 子场景位）、原版机位、sun 10 校准+area env fill。残差：scene 实例/name 访问与逐后代 wiggle blocked（右例冻结完整帧）、pisa env ktx2 近似 |
+| gltf_custom_gltf_vertex_attribute | 37 | 26 | 27 | 90 | 复评（线4 B 真重做 58→90）：真 barycentric.gltf quad 节点 + shader 结果 28×28 格烘焙（资产顶点色三角插值、min barycentric<0.0425 白边、exposure -1.5 补偿）、300px 方块构图同原版 150x。残差：__BARYCENTRIC 属性/Material2d shader/边宽动画 blocked（烘焙 stand-in）、对角白边阶梯、Camera2d 2D 排除口径 |
 | gltf_gltf_extension_mesh_2d | - | - | - | 排除 | 2D 排除登记，不抄不渲染（EXCLUDED.md） |
 
 ## 扩评（2026-12-30 线8，75 例初评，0 例 ≥90）

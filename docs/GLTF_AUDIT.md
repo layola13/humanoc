@@ -74,10 +74,10 @@
 | gltf_edit_material_on_gltf | FlightHelmet×3 | 代理×3 38 分 | 真重做；LeatherParts 改色需 mat 覆盖语义（丢贴图风险，须先探 bob tint） |
 | gltf_gltf_extension_blend_graph | Fox.glb clip2 | 代理狐狸 42 分 | Fox 资产可抓；clip/蒙皮 bob load 不导入，blocked 部分保留 |
 | gltf_gltf_skinned_mesh | SimpleSkin | 代理条带 45 分 | 资产可抓；权重/关节查询 blocked |
-| gltf_load_gltf_extras | gltf_extras.glb | 代理载体 40 分 | 资产可抓；extras 查询 blocked |
-| gltf_query_gltf_primitives | gltf_primitives.glb | 代理网格 42 分 | 资产可抓；name 查询/hue 动画 blocked |
-| gltf_update_gltf_scene | Cubes.glb | 代理立方 55 分 | 资产可抓；scene 实例/name 访问 blocked |
-| gltf_custom_gltf_vertex_attribute | barycentric.gltf | 代理扇形 58 分 | 2D 面排除口径；自定义属性/shader blocked |
+| gltf_load_gltf_extras | gltf_extras.glb | 真资产 90 分（线4 B） | extras 查询/UI blocked 登记 |
+| gltf_query_gltf_primitives | gltf_primitives.glb | 真资产 90 分（线4 B） | name 查询/hue 动画 blocked 登记 |
+| gltf_update_gltf_scene | FlightHelmet.gltf×2（上游已换，非 Cubes） | 真资产 91 分（线4 B） | scene 实例/name 访问/wiggle blocked 登记 |
+| gltf_custom_gltf_vertex_attribute | barycentric.gltf | 真资产 90 分（线4 B） | 2D 面排除口径；自定义属性/shader 烘焙格 stand-in 登记 |
 | gltf_gltf_extension_mesh_2d | barycentric.gltf | 2D 排除登记 | 不抄不渲染（EXCLUDED.md） |
 
 其余 19 例外部资产引用（Fox/FlightHelmet/TonemappingTest

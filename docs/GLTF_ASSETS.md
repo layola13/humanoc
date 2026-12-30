@@ -20,6 +20,19 @@ baseColorFactor（线性色 × 贴图）；Fox skin/Run clip、
 SimpleSkin 精确权重仍 blocked 登记，不冒充导入。
 余 4 例仍程序化等价，待各自翻。
 
+2026-12-30 线4 B 已翻后 4 例（load_gltf_extras /
+query_gltf_primitives / update_gltf_scene /
+custom_gltf_vertex_attribute）：同法钉版抓取校验、
+preset=gltf 逐节点/逐 primitive load、854×480 预览
+重渲、SIMILARITY 复评 90–91（±5 目检）；登记行同步
+翻 RealExternal（hb_gltf selftest 计数 8 真 / 0 程序化）。
+update 上游资产已由 Cubes.glb 换为 FlightHelmet.gltf×2
+（钉版源码核实，旧登记纠正）；custom 的
+__BARYCENTRIC/Material2d shader 仍 blocked，shader
+结果以 28×28 格烘焙于真 quad 前，不冒充 shader 面。
+extras/query 的 extras 查询、name 查询、hue 旋转仍
+blocked 登记。
+
 ## 逐例登记（形态 / 上游资产 / 许可）
 
 | 例 | 形态 | 上游资产（bevy assets/） | 许可 | credit |
@@ -28,20 +41,20 @@ SimpleSkin 精确权重仍 blocked 登记，不冒充导入。
 | gltf_edit_material_on_gltf | 真资产（同上；改色以 baseColorFactor 烘焙） | 同上 ×3 | CC0-1.0 | 同上 |
 | gltf_gltf_extension_blend_graph | 真资产（同上；skin/clip blocked） | models/animated/Fox.glb | CC0-1.0 AND CC-BY-4.0 | 模型 PixelMannen (CC0)；绑定/动画 tomkranis (CC-BY 4.0)；转换 AsoboStudio、scurest (CC-BY 4.0) |
 | gltf_gltf_skinned_mesh | 真资产（同上；精确权重 blocked） | models/SimpleSkin/SimpleSkin.gltf | MIT OR Apache-2.0（bevy 仓资产；文件内无 asset.copyright，2026-12-30 已核钉版字节） | bevyengine/bevy assets（Khronos glTF 教程 SimpleSkin） |
-| gltf_custom_gltf_vertex_attribute | 程序化等价 | models/barycentric/barycentric.gltf | MIT OR Apache-2.0 | mk_bary_gltf（bevy CREDITS.md） |
-| gltf_load_gltf_extras | 程序化等价 | models/extras/gltf_extras.glb | MIT OR Apache-2.0（同上未核实） | bevyengine/bevy assets |
-| gltf_query_gltf_primitives | 程序化等价 | models/GltfPrimitives/gltf_primitives.glb | MIT OR Apache-2.0（同上未核实） | bevyengine/bevy assets |
-| gltf_update_gltf_scene | 程序化等价 | models/cubes/Cubes.glb | MIT OR Apache-2.0（同上未核实） | bevyengine/bevy assets |
+| gltf_custom_gltf_vertex_attribute | 真资产（2026-12-30 线4 B 翻；shader 烘焙格） | models/barycentric/barycentric.gltf | MIT OR Apache-2.0 | mk_bary_gltf（bevy CREDITS.md） |
+| gltf_load_gltf_extras | 真资产（同上；extras 查询 blocked） | models/extras/gltf_extras.glb | MIT OR Apache-2.0（bevy 仓资产；文件内无 copyright，2026-12-30 已核） | bevyengine/bevy assets |
+| gltf_query_gltf_primitives | 真资产（同上；name 查询/hue blocked） | models/GltfPrimitives/gltf_primitives.glb | MIT OR Apache-2.0（bevy 仓资产；文件内无 copyright，2026-12-30 已核） | bevyengine/bevy assets |
+| gltf_update_gltf_scene | 真资产（同上；scene/wiggle blocked） | models/FlightHelmet/FlightHelmet.gltf ×2（上游已换，非 Cubes） | CC0-1.0 | Microsoft / Gary Hsu 转换，Khronos glTF Sample Assets |
 | gltf_gltf_extension_mesh_2d | 排除 | — | — | 2D 排除（AGENTS.md） |
 
 许可核实来源（2026-12-30）：FlightHelmet CC0（Khronos
 glTF Sample Assets，Microsoft/Gary Hsu）；Fox 三段许可
 （bevy CREDITS.md + Khronos 模型页）；barycentric
-MIT/Apache（bevy CREDITS.md）。SimpleSkin / Cubes /
+MIT/Apache（bevy CREDITS.md）。SimpleSkin /
 gltf_extras / gltf_primitives 在 bevy CREDITS.md 无独立
-行，按 bevy 仓 MIT/Apache 登记并标「逐文件 copyright
-未核实」——真加载前须读文件内 asset.copyright 复核，
-不得把未核实报成已核实。CC-BY 部分（Fox）要求 credit
+行，按 bevy 仓 MIT/Apache 登记；2026-12-30 已读钉版
+文件内 asset 字段复核（均无 copyright 字段），仍标
+「逐文件 copyright 未核实」，不得报成已核实。CC-BY 部分（Fox）要求 credit
 随交付保留，本表 + external_asset.rt 即 credit 落点。
 
 ## 获取路径（真资产不进仓）

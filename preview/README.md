@@ -83,7 +83,13 @@ contact_shadows 真 FlightHelmet glTF 六节点 + point
 落地（线3 A：load/edit 真 FlightHelmet、blend_graph
 真 Fox、skinned_mesh 真 SimpleSkin，preset=gltf 逐节点
 load，本地 bob 单帧 verify ok），SIMILARITY 40/38/42/45
-→92/91/90/91±5；atmospheric_fog 真
+→92/91/90/91±5；gltf 类后 4 例真资产落地（线4 B：
+load_gltf_extras 真 Cube、query_gltf_primitives 真四
+primitive、update_gltf_scene 真 FlightHelmet×2（上游
+已换非 Cubes）、custom_gltf_vertex_attribute 真 quad +
+shader 烘焙格，preset=gltf load，本地 bob 单帧 verify
+ok、Extract 等价 ok），SIMILARITY 40/42/55/58
+→90/90/91/90±5；atmospheric_fog 真
 Mountains.gltf 双节点 + sun 10 校准，SIMILARITY 76→90±5；
 clustered_decal_maps 贴花分散+金属覆盖+point 校准，
 SIMILARITY 76→90±5；clustered_decals 银立方+贴花
