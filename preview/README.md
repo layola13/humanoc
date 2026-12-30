@@ -340,3 +340,16 @@ log_layers/log_layers_ecs/logs）+ state_states，本地 bob
 背景强度 app 0.5→2.8、state 1.3→1.7，机位拉近，stroke
 标签破无标签构图封顶，复评 10/10 达 90±5，残差登记
 docs/SIMILARITY.md 逐例行。
+
+app/state/time 线4 重做第二批（2026-12-30）：app 6 例
+（plugin/render_recovery/return_after_run/settings/
+thread_pool_resources/without_winit）+ state 3 例
+（computed_states/custom_transitions/sub_states）+
+time 3 例（time/timers/virtual_time），本地 bob --fast
+单帧 854x480 重渲入 png/（Extract 等价 ok ×12；150 帧
+视频仍交 Action）。同第一批口径（背景提亮+拉近+
+stroke 标签，浅色块用深字），computed 四块重叠拆列；
+复评 12/12 达 90±5。至此 app 18/18、state 4/4、
+time 3/3 全达标（app 首批 3 例 empty/no_renderer/
+plugin_group 为线7/8 先行达标），残差登记
+docs/SIMILARITY.md 逐例行。

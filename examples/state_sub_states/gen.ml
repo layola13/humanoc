@@ -14,6 +14,7 @@
    tools/hb_geometry.ml (hb_geometry); run cwd=this dir: (cd examples/state_sub_states && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -42,4 +43,13 @@ let () =
   Hb_geometry.box_scene "toggle_head.glb" (0.850, 0.000, 2.900) (0.340, 0.500, 0.340) 45.0;
   (* sub-state destroyed on exit to Menu *)
   Hb_geometry.box_scene "despawn_note.glb" (3.900, 0.000, 0.800) (1.600, 0.700, 1.200) 0.0;
-  print_endline "state_sub_states: 13 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.579, -0.48, 1.320) (0.277, 0., 0.) (0., 0., 0.420) 0.035 "MENU";
+  Stroke_scene.text "white" (-0.390, -0.48, 3.520) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "INGAME";
+  Stroke_scene.text "white" (-1.371, -0.48, 1.520) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUNNING";
+  Stroke_scene.text "white" (0.858, -0.48, 1.520) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PAUSED";
+  Stroke_scene.text "white" (-0.014, -0.48, 2.480) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "SPACE";
+  Stroke_scene.text "white" (3.153, -0.48, 0.620) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "DESPAWN";
+  Printf.printf "state_sub_states: %d glb parts written\n" (13 + Stroke_scene.count ())

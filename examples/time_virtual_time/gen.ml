@@ -14,6 +14,7 @@
    hb_geometry (tools/hb_geometry.ml glue); run cwd=this dir: (cd examples/time_virtual_time && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -58,4 +59,13 @@ let () =
   Hb_geometry.box_scene "speed_down.glb" (1.000, 0.000, 0.400) (1.700, 0.700, 0.600) 0.0;
   (* info text on_real_timer 250ms *)
   Hb_geometry.box_scene "info_refresh.glb" (3.300, 0.000, 0.400) (2.000, 0.700, 0.350) 0.0;
-  print_endline "time_virtual_time: 21 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.282, -0.48, 2.920) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "REAL";
+  Stroke_scene.text "white" (-4.641, -0.48, 1.420) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "VIRTUAL 2X";
+  Stroke_scene.text "white" (-4.014, -0.48, 0.240) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "PAUSE";
+  Stroke_scene.text "white" (-1.943, -0.48, 0.240) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "+SPEED";
+  Stroke_scene.text "white" (0.257, -0.48, 0.240) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "-SPEED";
+  Stroke_scene.text "dark" (2.847, -0.48, 0.220) (0.185, 0., 0.) (0., 0., 0.280) 0.035 "INFO";
+  Printf.printf "time_virtual_time: %d glb parts written\n" (21 + Stroke_scene.count ())

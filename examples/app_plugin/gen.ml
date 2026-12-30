@@ -13,6 +13,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_plugin && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -51,4 +52,13 @@ let () =
   Hb_geometry.box_scene "message_4.glb" (4.200, 0.000, 1.500) (0.550, 0.700, 0.350) 0.0;
   (* App + DefaultPlugins + PrintMessagePlugin *)
   Hb_geometry.box_scene "app_block.glb" (3.200, 0.000, 0.550) (2.600, 0.700, 0.700) 0.0;
-  print_endline "app_plugin: 18 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-3.141, -0.48, 3.520) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGIN";
+  Stroke_scene.text "white" (-3.937, -0.48, 1.520) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "STATE";
+  Stroke_scene.text "white" (-1.837, -0.48, 1.520) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "PRINT";
+  Stroke_scene.text "white" (1.963, -0.48, 2.980) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "TIMER";
+  Stroke_scene.text "white" (2.150, -0.48, 0.980) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "INFO";
+  Stroke_scene.text "white" (2.844, -0.48, 0.380) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "APP";
+  Printf.printf "app_plugin: %d glb parts written\n" (18 + Stroke_scene.count ())

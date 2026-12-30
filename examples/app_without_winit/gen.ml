@@ -12,6 +12,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_without_winit && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -34,4 +35,11 @@ let () =
   Hb_geometry.box_scene "single_tick.glb" (-2.200, 0.000, 0.800) (3.400, 0.700, 0.400) 0.0;
   (* setup_system spawns Camera3d::default() *)
   Hb_geometry.box_scene "camera3d.glb" (2.900, 0.000, 0.850) (1.500, 0.700, 1.300) 0.0;
-  print_endline "app_without_winit: 10 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-3.104, -0.48, 3.080) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGINS";
+  Stroke_scene.text "white" (0.467, -0.48, 3.180) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "NO WINIT";
+  Stroke_scene.text "dark" (-3.200, -0.48, 0.620) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUN ONCE";
+  Stroke_scene.text "white" (2.058, -0.48, 0.680) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "CAMERA";
+  Printf.printf "app_without_winit: %d glb parts written\n" (10 + Stroke_scene.count ())

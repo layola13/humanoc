@@ -573,13 +573,13 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 
 | 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|---|
-| state_computed_states | B | 28 | 20 | 22 | 70 | 横图状态块阵不裁切；无状态名。队列：bg 提亮+拉近+状态标签 |
-| state_custom_transitions | B | 28 | 20 | 22 | 70 | Menu→InGame 箭头+回环在；无标签。队列同上 |
+| state_computed_states | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景 1.7，MENU/RUN/TURBO/PAUSED/P+TURBO/COMPUTED/TUTORIAL/100/300 标签；computed 四块原两两同位重叠已拆四列。残差：键盘切换/派生过程 blocked；±5 |
+| state_custom_transitions | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景 1.7，MENU/INGAME/REENTER 回环/RESTART/PLUGIN 标签。残差：OnReenter 调度过程 blocked；±5 |
 | state_states | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景强度 1.3→1.7，MENU/PLAY/INGAME/HOVER/MOVE（深字）/CAM2D 标签；play_label 白板移出 menu 块内（原埋没不可见）。残差：UI button/hover picking 排除；±5 |
-| state_sub_states | B | 28 | 20 | 22 | 70 | 子状态框+双块在；Paused/Running 不可辨。队列同上 |
-| time_time | B | 28 | 20 | 22 | 70 | 三时钟条+速度块在；无数值。队列：刻度+倍速标签 |
-| time_timers | B | 28 | 20 | 22 | 70 | 计时条+percent 刻度在；无数值。队列同上 |
-| time_virtual_time | B | 28 | 20 | 22 | 70 | real/virtual 双道在；无标签。队列同上 |
+| state_sub_states | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景 1.7，MENU/INGAME 框内 RUNNING/PAUSED+SPACE/DESPAWN 标签。残差：Space 输入/DespawnOnExit 过程 blocked；±5 |
+| time_time | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景 1.7，REAL（深字）/FIXED/VIRTUAL 三时钟+0.5/1X/2X 倍速+PAUSE/STDIN 标签。残差：stdin 命令/时钟推进 blocked；±5 |
+| time_timers | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景 1.7，MAIN 20S+20/40/60/80 percent 刻度+4S REPEAT/5S ONCE（深字）/PAUSE 标签。残差：计时推进/打印 blocked、主体偏上半幅；±5 |
+| time_virtual_time | B | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 70）：背景 1.7，REAL/VIRTUAL 2X 双道+PAUSE/+SPEED/-SPEED/INFO（深字）标签。残差：sin 运动/键盘调速 blocked（静态相位样本）；±5 |
 
 ## ecs / app 类（53 例，2026-12-30 线7/8 定口径 + 首批重做）
 
@@ -696,13 +696,13 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | app_log_layers_ecs | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，CAPTURE/MPSC/RESOURCE/ECS/VIEWER 标签流向可读。残差：mpsc/transfer 过程 blocked；±5 |
 | app_logs † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，五级别+ONCE/ONCE X10/PANIC 标签。残差：Text/P 键 panic 排除、TRACE/DEBUG 标签相邻略挤；±5 |
 | app_no_renderer † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，空窗口框+5 插件块+红叉 renderer 全可见。残差：winit 窗口面排除 |
-| app_plugin | 32 | 23 | 26 | 81 | 插件框双块+timer tick 列；黑底 |
+| app_plugin | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，PLUGIN/STATE/PRINT/TIMER/INFO/APP 标签。残差：1s Timer/info! 文本 blocked；±5 |
 | app_plugin_group | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，灰 DefaultPlugins + 蓝组框内 hello/world 双插件 + ghost 块可读。残差：info! 文本 blocked |
-| app_render_recovery ‡ | 31 | 23 | 26 | 80 | 错误键/策略块阵在；真场景仅左蓝块、黑底 |
-| app_return_after_run † | 32 | 23 | 25 | 80 | 前 println→窗口→后 println 流清；黑底 |
-| app_settings † | 31 | 23 | 26 | 80 | counter/settings 块+显示框；黑底、窗口文字排除 |
-| app_thread_pool_resources | 33 | 24 | 26 | 83 | 四线程等高柱+顶栏清；黑底 |
-| app_without_winit | 31 | 23 | 25 | 79 | 插件行+红叉 winit+camera 块；黑底散 |
+| app_render_recovery ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，SCENE 立方+OOM/VALID/LOST/LOOP 触发键+POLICY 1-5 五策略逐块标签。残差：键盘触发/轨道动画 blocked、策略标签小字；±5 |
+| app_return_after_run † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，BEFORE/RUN/RETURN/AFTER 标签流向可读。残差：winit 窗口/println 文本排除；±5 |
+| app_settings † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，COUNTER/OTHER/TOML/COUNT（深字）/+1/-1/SAVE/EXIT 标签。残差：TOML 持久化/键盘输入 blocked；±5 |
+| app_thread_pool_resources | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 83）：背景 2.8+拉近，APP+1/2/3/4 线程柱+4 THREADS 顶栏标签，计数可核。残差：任务池并行执行 blocked；±5 |
+| app_without_winit | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 79）：背景 2.8+拉近，PLUGINS/NO WINIT/RUN ONCE（深字）/CAMERA 标签、红叉象形。残差：winit 事件循环按上游设计排除；±5 |
 
 ### 本节计数与队列
 

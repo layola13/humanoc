@@ -13,6 +13,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_return_after_run && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -35,4 +36,11 @@ let () =
   Hb_geometry.box_scene "return_arrow_head.glb" (2.700, 0.000, 1.200) (0.340, 0.500, 0.340) 45.0;
   (* println! back in main function *)
   Hb_geometry.box_scene "after.glb" (3.700, 0.000, 1.200) (1.800, 0.700, 1.600) 0.0;
-  print_endline "app_return_after_run: 10 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.392, -0.48, 1.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "BEFORE";
+  Stroke_scene.text "white" (-0.499, -0.48, 2.450) (0.277, 0., 0.) (0., 0., 0.420) 0.035 "RUN";
+  Stroke_scene.text "white" (1.757, -0.48, 2.180) (0.185, 0., 0.) (0., 0., 0.280) 0.035 "RETURN";
+  Stroke_scene.text "white" (2.963, -0.48, 1.020) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "AFTER";
+  Printf.printf "app_return_after_run: %d glb parts written\n" (10 + Stroke_scene.count ())

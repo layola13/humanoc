@@ -15,6 +15,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_render_recovery && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -43,4 +44,18 @@ let () =
   Hb_geometry.box_scene "policy_5_recover.glb" (3.700, 0.000, 1.350) (1.050, 0.700, 1.150) 0.0;
   (* RenderErrorHandler resource (ExtractResource to RenderApp) *)
   Hb_geometry.box_scene "handler_bar.glb" (1.200, 0.000, 0.450) (6.200, 0.700, 0.300) 0.0;
-  print_endline "app_render_recovery: 13 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "white" (-4.077, -0.72, 2.320) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "SCENE";
+  Stroke_scene.text "white" (-1.256, -0.48, 2.720) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "OOM";
+  Stroke_scene.text "white" (-0.141, -0.48, 2.720) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "VALID";
+  Stroke_scene.text "white" (1.115, -0.48, 2.720) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "LOST";
+  Stroke_scene.text "white" (2.365, -0.48, 2.720) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "LOOP";
+  Stroke_scene.text "white" (-1.795, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "IGNORE";
+  Stroke_scene.text "white" (-0.459, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "PANIC";
+  Stroke_scene.text "white" (0.877, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "EXIT";
+  Stroke_scene.text "white" (2.127, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "STOP";
+  Stroke_scene.text "white" (3.177, -0.48, 1.220) (0.119, 0., 0.) (0., 0., 0.180) 0.035 "RECOVER";
+  Stroke_scene.text "white" (-0.057, -0.48, 0.020) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "POLICY 1-5";
+  Printf.printf "app_render_recovery: %d glb parts written\n" (13 + Stroke_scene.count ())

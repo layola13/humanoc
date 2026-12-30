@@ -14,6 +14,7 @@
    hb_geometry (tools/hb_geometry.ml glue); run cwd=this dir: (cd examples/time_time && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -34,4 +35,15 @@ let () =
   Hb_geometry.box_scene "pause_gate.glb" (3.200, 0.000, 3.150) (2.600, 0.700, 0.500) 0.0;
   (* custom runner: Enter=update, q=quit *)
   Hb_geometry.box_scene "stdin_runner.glb" (-1.400, 0.000, 3.350) (5.600, 0.700, 0.300) 0.0;
-  print_endline "time_time: 9 glb parts written"
+  (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
+     encoding reads from the frame (no-label cap), white neon
+     on the front plane; each stroke segment is its own part. *)
+  Stroke_scene.text "dark" (-4.079, -0.48, 1.120) (0.277, 0., 0.) (0., 0., 0.420) 0.035 "REAL";
+  Stroke_scene.text "white" (-2.137, -0.48, 0.720) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "FIXED";
+  Stroke_scene.text "white" (-0.271, -0.48, 1.420) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "VIRTUAL";
+  Stroke_scene.text "white" (1.844, -0.48, 0.140) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "0.5";
+  Stroke_scene.text "white" (2.977, -0.48, 0.420) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "1X";
+  Stroke_scene.text "white" (3.996, -0.48, 0.920) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "2X";
+  Stroke_scene.text "white" (2.504, -0.48, 2.980) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PAUSE";
+  Stroke_scene.text "white" (-2.096, -0.48, 3.620) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "STDIN";
+  Printf.printf "time_time: %d glb parts written\n" (9 + Stroke_scene.count ())
