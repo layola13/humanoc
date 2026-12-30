@@ -35,6 +35,7 @@
    Run: (cd examples/texture && ocaml gen.ml)
    Parts are GLB via hb_geometry (tools/hb_geometry.ml glue) (AGENTS.md default). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 (* Quad geometry is hb_geometry's cuboid under --basis
    (scene axes u/v/n); the logo picture is generated here
@@ -139,16 +140,22 @@ let logo_pixel x y =
 
 let () =
   let u = (1., 0., 0.) in
-  let v = (0., sin (pi /. 5.), cos (pi /. 5.)) in
-  let n = (0., -.cos (pi /. 5.), sin (pi /. 5.)) in
+  let v = (0., -.sin (pi /. 5.), cos (pi /. 5.)) in
+  let n = (0., -.cos (pi /. 5.), -.sin (pi /. 5.)) in
   let quads =
-    [ ("quad_normal.glb", (0., -1.5, 0.));
+    [ ("quad_normal.glb", (0., 1.5, 0.));
       ("quad_red.glb", (0., 0., 0.));
-      ("quad_blue.glb", (0., 1.5, 0.)) ]
+      ("quad_blue.glb", (0., -1.5, 0.)) ]
   in
   List.iter
     (fun (name, centre) ->
       Hb_geometry.obox_scene name centre (u, v, n) (4., 1., 0.03))
     quads;
-  write_png "logo.png" 256 64 logo_pixel;
-  print_endline "texture: 3 quads + logo.png written"
+  (* Real upstream logo (redo 2026-12-30 line3): pinned
+     branding/bevy_logo_dark.png, size+md5 verified, never
+     committed; sampled by quad UV (texture uv=true). The
+     checker wordmark generator above is retired. *)
+  Bevy_asset.fetch "assets/branding"
+    [ ("bevy_logo_dark.png", 15161,
+       "349e63bd89af69ef8301f7a4f167a699") ];
+  print_endline "texture: 3 quads + bevy_logo_dark.png ready"
