@@ -1,0 +1,350 @@
+// hb_diagnostic: diagnostics store, transcribed from
+// bevy_diagnostic (MIT/Apache-2.0): DiagnosticPath,
+// Diagnostic (history + average + EMA smoothed value),
+// DiagnosticsStore, FrameCount, and the frame-time /
+// entity-count diagnostic paths. Plugin/system wiring is
+// the app line's surface (systems call add_measurement);
+// log/system-information plugins are registered residual
+// (bob has no sysinfo surface, logging is the driver).
+// Deterministic: measurement time is caller-supplied
+// seconds (f64), no wall clock read inside.
+
+pub const DEFAULT_MAX_HISTORY_LENGTH: usize = 120;
+
+#[derive(Drop, Clone, Debug)]
+pub struct DiagnosticError {
+    pub message: String,
+}
+
+pub type DiagnosticResult<T> = Result<T, DiagnosticError>;
+
+fn err(message: &str) -> DiagnosticError {
+    DiagnosticError {
+        message: String::from(message),
+    }
+}
+
+/// Unique diagnostic path, `/`-separated (bevy DiagnosticPath).
+/// Validation is loud here (bevy debug_asserts): empty, leading
+/// or trailing `/`, and empty components refuse.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct DiagnosticPath {
+    path: String,
+    hash: u64,
+}
+
+fn fnv1a64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        hash = (hash ^ (bytes[i] as u64)).wrapping_mul(0x100000001b3);
+        i = i.saturating_add(1);
+    }
+    hash
+}
+
+impl DiagnosticPath {
+    pub fn new(path: &str) -> DiagnosticResult<DiagnosticPath> {
+        if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+            return Err(err("diagnostic path empty or slash-boundary"));
+        }
+        if path.contains("//") {
+            return Err(err("diagnostic path has empty component"));
+        }
+        Ok(DiagnosticPath {
+            hash: fnv1a64(path),
+            path: String::from(path),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.path.as_str()
+    }
+
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DiagnosticMeasurement {
+    /// Caller-supplied time in seconds (deterministic).
+    pub time: f64,
+    pub value: f64,
+}
+
+/// One diagnostic timeline (bevy Diagnostic): bounded history,
+/// running sum for average, EMA with bevy's smoothing rule
+/// alpha = clamp(delta / smoothing_factor, 0, 1).
+#[derive(Drop)]
+pub struct Diagnostic {
+    path: DiagnosticPath,
+    pub suffix: String,
+    history: Vec<DiagnosticMeasurement>,
+    sum: f64,
+    ema: f64,
+    ema_smoothing_factor: f64,
+    max_history_length: usize,
+    pub is_enabled: bool,
+}
+
+impl Diagnostic {
+    pub fn new(path: DiagnosticPath) -> Diagnostic {
+        Diagnostic {
+            path,
+            suffix: String::new(),
+            history: Vec::new(),
+            sum: 0.0,
+            ema: 0.0,
+            ema_smoothing_factor: 0.1,
+            max_history_length: DEFAULT_MAX_HISTORY_LENGTH,
+            is_enabled: true,
+        }
+    }
+
+    pub fn path(&self) -> &DiagnosticPath {
+        &self.path
+    }
+
+    pub fn set_max_history_length(&mut self, length: usize) {
+        self.max_history_length = length;
+    }
+
+    pub fn add_measurement(&mut self, measurement: DiagnosticMeasurement) {
+        if !self.is_enabled {
+            return;
+        }
+        if measurement.value.is_nan() {
+            // Skip the moving average (bevy rule).
+        } else if let Some(previous) = self.measurement() {
+            let delta = measurement.time - previous.time;
+            let alpha = (delta / self.ema_smoothing_factor).clamp(0.0, 1.0);
+            self.ema += alpha * (measurement.value - self.ema);
+        } else {
+            self.ema = measurement.value;
+        }
+        if self.max_history_length > 1 {
+            if self.history.len() >= self.max_history_length {
+                let removed = self.history.remove(0);
+                if !removed.value.is_nan() {
+                    self.sum -= removed.value;
+                }
+            }
+            if measurement.value.is_finite() {
+                self.sum += measurement.value;
+            }
+            self.history.push(measurement);
+        } else if self.history.is_empty() {
+            self.history.push(measurement);
+        } else {
+            self.history[0] = measurement;
+        }
+    }
+
+    pub fn measurement(&self) -> Option<DiagnosticMeasurement> {
+        self.history.last().copied()
+    }
+
+    pub fn value(&self) -> Option<f64> {
+        self.measurement().map(|m| m.value)
+    }
+
+    pub fn average(&self) -> Option<f64> {
+        if self.history.is_empty() {
+            None
+        } else {
+            Some(self.sum / (self.history.len() as f64))
+        }
+    }
+
+    /// EMA smoothed value (bevy smoothed_value).
+    pub fn smoothed_value(&self) -> Option<f64> {
+        if self.history.is_empty() {
+            None
+        } else {
+            Some(self.ema)
+        }
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+}
+
+/// Registry of diagnostics by path (bevy DiagnosticsStore).
+#[derive(Drop)]
+pub struct DiagnosticsStore {
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl DiagnosticsStore {
+    pub fn new() -> DiagnosticsStore {
+        DiagnosticsStore {
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// Register; duplicate path refuses loudly.
+    pub fn register(&mut self, diagnostic: Diagnostic) -> DiagnosticResult<()> {
+        let mut i = 0usize;
+        while i < self.diagnostics.len() {
+            if self.diagnostics[i].path() == diagnostic.path() {
+                return Err(err("diagnostic path already registered"));
+            }
+            i = i.saturating_add(1);
+        }
+        self.diagnostics.push(diagnostic);
+        Ok(())
+    }
+
+    pub fn get(&self, path: &DiagnosticPath) -> Option<&Diagnostic> {
+        let mut i = 0usize;
+        while i < self.diagnostics.len() {
+            if self.diagnostics[i].path() == path {
+                return Some(&self.diagnostics[i]);
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    /// Add a measurement by path; unknown path refuses loudly
+    /// (bevy panics on unregistered diagnostics).
+    pub fn add_measurement(
+        &mut self,
+        path: &DiagnosticPath,
+        measurement: DiagnosticMeasurement,
+    ) -> DiagnosticResult<()> {
+        let mut i = 0usize;
+        while i < self.diagnostics.len() {
+            if self.diagnostics[i].path() == path {
+                self.diagnostics[i].add_measurement(measurement);
+                return Ok(());
+            }
+            i = i.saturating_add(1);
+        }
+        Err(err("diagnostic not registered"))
+    }
+
+    pub fn len(&self) -> usize {
+        self.diagnostics.len()
+    }
+}
+
+/// Bevy FrameCount resource shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameCount {
+    pub count: u64,
+}
+
+impl FrameCount {
+    pub fn new() -> FrameCount {
+        FrameCount { count: 0 }
+    }
+
+    pub fn update(&mut self) {
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+/// Well-known diagnostic paths (frame-time + entity-count
+/// plugins): fps, frame_time (ms), frame_count, entity_count.
+pub fn frame_time_paths() -> DiagnosticResult<Vec<DiagnosticPath>> {
+    Ok(vec![
+        DiagnosticPath::new("fps")?,
+        DiagnosticPath::new("frame_time")?,
+        DiagnosticPath::new("frame_count")?,
+        DiagnosticPath::new("entity_count")?,
+    ])
+}
+
+pub fn selftest() -> DiagnosticResult<usize> {
+    let mut passed = 0usize;
+    // Path validation loud.
+    if DiagnosticPath::new("").is_ok()
+        || DiagnosticPath::new("/fps").is_ok()
+        || DiagnosticPath::new("fps/").is_ok()
+        || DiagnosticPath::new("a//b").is_ok()
+    {
+        return Err(err("selftest: bad diagnostic path accepted"));
+    }
+    passed += 1;
+    let fps = DiagnosticPath::new("fps")?;
+    if fps.as_str() != "fps" || fps.hash() != fnv1a64("fps") {
+        return Err(err("selftest: diagnostic path wrong"));
+    }
+    passed += 1;
+    // History/average/EMA: values 10, 20 at t=0, 0.1
+    // (alpha = clamp(0.1/0.1)=1, ema jumps to 20).
+    let mut store = DiagnosticsStore::new();
+    store.register(Diagnostic::new(fps.clone()))?;
+    if store.register(Diagnostic::new(fps.clone())).is_ok() {
+        return Err(err("selftest: duplicate diagnostic accepted"));
+    }
+    passed += 1;
+    store.add_measurement(
+        &fps,
+        DiagnosticMeasurement {
+            time: 0.0,
+            value: 10.0,
+        },
+    )?;
+    store.add_measurement(
+        &fps,
+        DiagnosticMeasurement {
+            time: 0.1,
+            value: 20.0,
+        },
+    )?;
+    let d = match store.get(&fps) {
+        Some(d) => d,
+        None => return Err(err("selftest: diagnostic missing")),
+    };
+    if d.value() != Some(20.0)
+        || d.average() != Some(15.0)
+        || d.smoothed_value() != Some(20.0)
+        || d.history_len() != 2
+    {
+        return Err(err("selftest: diagnostic stats wrong"));
+    }
+    passed += 1;
+    // Unknown path measurement refuses; disabled skips.
+    let unknown = DiagnosticPath::new("nope")?;
+    if store
+        .add_measurement(
+            &unknown,
+            DiagnosticMeasurement {
+                time: 0.0,
+                value: 1.0,
+            },
+        )
+        .is_ok()
+    {
+        return Err(err("selftest: unknown diagnostic measured"));
+    }
+    passed += 1;
+    // Bounded history evicts oldest and keeps sum exact.
+    let mut bounded = Diagnostic::new(DiagnosticPath::new("frame_time")?);
+    bounded.set_max_history_length(2);
+    let mut t = 0.0;
+    while t < 3.0 {
+        bounded.add_measurement(DiagnosticMeasurement {
+            time: t,
+            value: t + 1.0,
+        });
+        t += 1.0;
+    }
+    if bounded.history_len() != 2 || bounded.average() != Some(2.5) {
+        return Err(err("selftest: bounded history wrong"));
+    }
+    passed += 1;
+    let mut frames = FrameCount::new();
+    frames.update();
+    frames.update();
+    if frames.count != 2 || frame_time_paths()?.len() != 4 {
+        return Err(err("selftest: frame count/paths wrong"));
+    }
+    passed += 1;
+    Ok(passed)
+}
