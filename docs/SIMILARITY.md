@@ -645,19 +645,19 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| ecs_callbacks | 29 | 25 | 26 | 80 | 6 callback 块成行在；主体偏小偏上、地板空 |
-| ecs_change_detection | 32 | 26 | 26 | 84 | 双值柱列升序可读；拉近可望过线 |
-| ecs_component_hooks | 30 | 25 | 25 | 80 | 四 hook 门环实体；后门被遮 |
-| ecs_contiguous_query | 33 | 26 | 25 | 84 | 4×4 表格+健康衰减+红 despawn 格；底栏抢幅 |
-| ecs_custom_executor | 31 | 25 | 26 | 82 | executor 球+系统行+计数柱；主体偏小 |
-| ecs_custom_query_param | 33 | 26 | 27 | 86 | 组件色叠块计数可核；前栏抢幅 |
-| ecs_custom_schedule | 33 | 26 | 26 | 85 | 7 阶段柱序+橙自定义段；拉近可望过线 |
-| ecs_delayed_commands † | 33 | 26 | 26 | 85 | 5×5 网格+涟漪色环同上游 2D 构图；中心球小 |
-| ecs_dynamic | 33 | 26 | 27 | 86 | 运行时类型列色分明；拉近可望过线 |
-| ecs_ecs_guide | 30 | 25 | 25 | 80 | 玩家/分数柱在；后排遮挡 |
+| ecs_callbacks | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 80）：caption CALLBACK X6 RUN 破无标签封顶、地板按主体 bbox+caption 带收缩、机位拉近，6 色 callback 块成行+红 runner 球全可见。残差：存储系统执行/SystemId 注册表 blocked；±5 |
+| ecs_change_detection | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 84）：caption COMP+RES CHANGED、布局横拉+地板收缩+机位拉近，蓝 component/橙 resource 双值柱列升序+黄 detector 球可数。残差：Changed 检测时序 blocked；±5 |
+| ecs_component_hooks | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 80）：caption HOOKS X4 INDEX、布局横拉、后门斜移避遮、index 栏后移抬高，蓝 hooked 实体+4 色 hook 门+灰 index 栏+黄 message 球全可见。残差：hook 触发/index 维护时序 blocked；±5 |
+| ecs_contiguous_query | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 84）：caption HEALTH 4X4 SLICE、网格横拉、slice 栏压低前置不遮标签，4×4 健康柱衰减+红 despawn 格+青 slice 栏可数。残差：contiguous slice/SIMD 迭代 blocked；±5 |
+| ecs_custom_executor | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 82）：caption EXECUTOR COUNT 3、布局横拉、counter 柱压低避遮系统行，紫 executor 球+4 系统块+3 橙 counter 柱全可见。残差：自定义 executor 调度时序 blocked；±5 |
+| ecs_custom_query_param | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 86）：caption QUERY A B C D、叠块列横拉+机位拉近，5 实体组件色叠块计数（2/3/4/2/3）+青 custom query 栏可核。残差：QueryData derive/过滤语义 blocked；±5 |
+| ecs_custom_schedule | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 85）：caption SCHEDULE 7 STAGE、机位拉近，7 阶段柱升序+2 橙自定义段+黄 main loop 球可数。残差：schedule 插入顺序执行 blocked；±5 |
+| ecs_delayed_commands † | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 85）：caption DELAY RIPPLE 5X5、地板收缩+机位拉近，5×5 网格黄/橙涟漪色环+红中心+白 click 球同上游 2D 构图。残差：2D sprite/点击与延迟命令时序排除/blocked；±5 |
+| ecs_dynamic | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 86）：caption DYNAMIC TYPES X4、四列横拉、observer 摆幅减小避遮，4 运行时类型列（蓝/橙/紫/青）各 3+黄 observer 球可数。残差：运行时注册/query blocked；±5 |
+| ecs_ecs_guide | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 80）：caption PLAYER SCORE X4、布局横拉、score 柱压低避遮玩家，4 色 player+4 黄 score 柱+紫 state/灰 rules 栏全可见。残差：guide 教学时序 blocked；±5 |
 | ecs_entity_disabling † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+地板 8.6×5.4 收缩，3 绿 enabled + 3 灰 sunk disabled + reenable 球全可见。残差：2D sprite/文字列表排除、click 输入 blocked |
 | ecs_error_handling | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 ok/红 Err/橙 observer 三球 + 紫 handler 栏 + 灰 missing 资源可读。残差：日志/panic 文本 blocked |
-| ecs_extraction | 29 | 25 | 25 | 79 | 主/渲染双世界+桥在；主体稀疏偏小 |
+| ecs_extraction | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 79）：caption MAIN TO RENDER A、地板收缩+机位拉近，主世界 A/B/C 三块+黄 extract 桥+渲染世界 A/B+橙 message 球全可见。残差：ExtractComponent 同步时序 blocked；±5 |
 | ecs_fallible_params † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：stroke caption FALLIBLE PARAMS 破无标签封顶、地板按主体 bbox+caption 带收缩、机位拉近，蓝 player 中心+6 敌环+红/黄 gate 全可见。残差：2D/UI 排除、fallible 查询时序 blocked；±5 |
 | ecs_fixed_timestep | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 8 FRAME 4 FIXED、地板收缩、机位拉近，8 小 frame tick 列 vs 4 高 fixed tick 对照可数。残差：累加器时序 blocked；±5 |
 | ecs_generic_system | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 8.0×5.6，粉/绿双 marker 簇 + 紫 generic 球 + 黄 printer 球全可见。残差：OnExit 时序 blocked |

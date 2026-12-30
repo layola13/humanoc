@@ -22,6 +22,7 @@
    - instead of continuous per-frame updates. Text/console output
    - of the upstream example has no bob surface (no UI/text). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -29,17 +30,17 @@ let dir = Filename.dirname Sys.argv.(0)
    motion 's' static on root, 'z' spin in place, 'x' nod,
    'o' orbit about the scene centre (carrier bone). *)
 let entities =
-  [ ("floor", "box", 0.000, 0.000, -0.060, 9.500, 9.500, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
-    ("player_0", "box", -2.025, 0.800, 0.600, 1.000, 1.000, 1.000, 0.250, 0.450, 0.950, 'z', 40.0);
-    ("player_1", "box", -0.675, 0.800, 0.600, 1.000, 1.000, 1.000, 0.200, 0.750, 0.300, 'z', -40.0);
-    ("player_2", "box", 0.675, 0.800, 0.600, 1.000, 1.000, 1.000, 0.950, 0.550, 0.150, 'z', 40.0);
-    ("player_3", "box", 2.025, 0.800, 0.600, 1.000, 1.000, 1.000, 0.950, 0.450, 0.700, 'z', -40.0);
-    ("score_0", "box", -1.950, -1.400, 0.600, 0.800, 0.800, 1.200, 0.950, 0.850, 0.200, 's', 0.0);
-    ("score_1", "box", -0.650, -1.400, 1.100, 0.800, 0.800, 2.200, 0.950, 0.850, 0.200, 's', 0.0);
-    ("score_2", "box", 0.650, -1.400, 0.800, 0.800, 0.800, 1.600, 0.950, 0.850, 0.200, 's', 0.0);
-    ("score_3", "box", 1.950, -1.400, 1.400, 0.800, 0.800, 2.800, 0.950, 0.850, 0.200, 's', 0.0);
-    ("game_state", "box", -2.800, 2.700, 0.500, 1.800, 0.600, 1.000, 0.600, 0.300, 0.900, 's', 0.0);
-    ("game_rules", "box", 2.800, 2.700, 0.500, 1.800, 0.600, 1.000, 0.450, 0.450, 0.480, 's', 0.0) ]
+  [ ("floor", "box", 0.000, 0.175, -0.060, 11.000, 7.050, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
+    ("player_0", "box", -2.531, 0.800, 0.600, 1.000, 1.000, 1.000, 0.250, 0.450, 0.950, 'z', 40.0);
+    ("player_1", "box", -0.844, 0.800, 0.600, 1.000, 1.000, 1.000, 0.200, 0.750, 0.300, 'z', -40.0);
+    ("player_2", "box", 0.844, 0.800, 0.600, 1.000, 1.000, 1.000, 0.950, 0.550, 0.150, 'z', 40.0);
+    ("player_3", "box", 2.531, 0.800, 0.600, 1.000, 1.000, 1.000, 0.950, 0.450, 0.700, 'z', -40.0);
+    ("score_0", "box", -2.438, -1.400, 0.390, 0.800, 0.800, 0.780, 0.950, 0.850, 0.200, 's', 0.0);
+    ("score_1", "box", -0.812, -1.400, 0.715, 0.800, 0.800, 1.430, 0.950, 0.850, 0.200, 's', 0.0);
+    ("score_2", "box", 0.812, -1.400, 0.520, 0.800, 0.800, 1.040, 0.950, 0.850, 0.200, 's', 0.0);
+    ("score_3", "box", 2.438, -1.400, 0.910, 0.800, 0.800, 1.820, 0.950, 0.850, 0.200, 's', 0.0);
+    ("game_state", "box", -3.500, 2.700, 0.500, 1.800, 0.600, 1.000, 0.600, 0.300, 0.900, 's', 0.0);
+    ("game_rules", "box", 3.500, 2.700, 0.500, 1.800, 0.600, 1.000, 0.450, 0.450, 0.480, 's', 0.0) ]
 
 let f = Printf.sprintf "%.4g"
 
@@ -76,7 +77,7 @@ let () =
     | 'x' ->
         p "clippose=ecs:b_%s:%s,0,0:%s,0,0\n" label (f (-.ang)) (f ang)
     | _ -> ()) entities;
-  p "camera=0,-11.5,7.5:0,0,0.7:45\n";
+  p "camera=0,-7.6,6.6:0,-0.5,1.05:45\n";
   p "light=point:4,-4,8:1,1,1:2600:0\n";
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
@@ -90,5 +91,15 @@ let () =
     let bone = if motion = 's' then "root" else "b_" ^ label in
     p "part=%s:%s:matte:%s,%s,%s:%s\n" label file (f r) (f g) (f b) bone)
     entities;
+  (* Similarity redo (line2 ecs A): stroke caption naming the
+     mechanism + count, breaking the unlabeled-block-array
+     composition cap (docs/SIMILARITY.md ecs caliber); floor
+     shrunk to subject bbox + caption strip, camera pulled in
+     so the subject fills the frame width. *)
+  Stroke_scene.text "label" (-2.880, -2.980, 0.140) (0.300, 0., 0.)
+    (0., 0., 0.480) 0.032 "PLAYER SCORE X4";
+  for i = 1 to Stroke_scene.count () do
+    p "part=label_%d:label_%d.glb:matte:0.95,0.95,0.95:root\n" i i
+  done;
   close_out oc;
   Printf.printf "ecs_ecs_guide: %d parts\n" (List.length entities)
