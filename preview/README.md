@@ -45,14 +45,14 @@ artifact 回仓后替换：pan_orbit_camera_cad、
 animation_events（bloom）。（rect_light、3d_scene、
 depth_of_field、scrolling_fog 已由
 上 P0 本地单帧重渲更新。）bloom_3d/fog/lightmaps
-参数未变，图仍有效。spotlight 已于 2026-12-30 专线降亮
-重渲（854×480 横图，本地 bob --fast 单帧，verify ok；
-150 帧视频仍交 Action）：16×20.04 W（物理校准 40.08 W
--1 档，用户反馈光斑太亮；YMAX 219→198、>200px
-0.95%→0.09%，蓝方块可读、光池保留层次）、拟合锥
-angle 88.65/blend 0.24、world 0.02，暗场 + 16 锥合并
-光池 + 蓝方块（锥半径 tan44.3°×2.35≈2.3、间距 1，
-落点本就合并，与原版几何一致）。volumetric_fog 已于
+参数未变，图仍有效。spotlight 已于 2026-12-30 线1 重做
+重渲（854×480 横图，本地 bob 1.4 --fast 单帧，verify ok、
+Extract 等价 ok；150 帧视频仍交 Action）：相机 fov
+75→45（原版默认 π/4，旧图主体偏小根因）、背景 ClearColor
+srgb(43,44,47)×2.5 平深灰兼 ambient、16×20.04 W（物理
+40.08 W -1 档，YMAX 203 光池不过曝保留层次）、拟合锥
+angle 88.65/blend 0.24、标记 emissive+alpha 0.5 去池内
+灰影斑、cube 微蓝 emission 0.07；SIMILARITY 74→91±5。volumetric_fog 已于
 2026-12-30 多光柱分离后本地 bob traced spp16 重渲
 （sun68/spot50/angle108/point10/fog0.06/bounces1
 不变，4 横肋切缝出 5 条分离光柱，扫描线峰 2→5，
