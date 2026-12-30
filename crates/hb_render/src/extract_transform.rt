@@ -1,0 +1,205 @@
+// Component -> propagation -> Extract seam for per-part
+// transform: hb_scene Transform (local, bevy-shaped) propagates
+// through TransformPropagation to a GlobalTransform (world TRS,
+// shear refused there); this module is the one conversion of
+// that global into the Extract snapshot's PartTransform, which
+// build_snapshot carries to MountPart.transform and pipe_writer
+// emits as bob scale()|rot()|move() after load(). Rotation
+// crosses as XYZ Euler degrees (hb_scene rotation_euler / bob
+// rot() vocabulary), the same triples hb_scene::bob_scene emits
+// for its synthetic scene, so both paths place parts identically.
+//
+// Dependency: hb_render -> hb_scene (core+std only, no cycle);
+// tools/build.ml lists hb_scene in hb_render's deps.
+
+use hb_plugins_bob::snapshot::PartTransform;
+use hb_scene::transform::{GlobalTransform, TransformPropagation};
+
+use crate::error::{RenderError, RenderResult};
+use crate::extract::ExtractedPart;
+
+/// One propagated GlobalTransform as an Extract part transform.
+/// Range-gated by the same transform_spec rule Mount applies:
+/// a zero-scale or NaN global fails here by part name, never
+/// reaching the snapshot as a silent identity.
+pub fn part_transform_from_global(
+    part_name: &str,
+    global: GlobalTransform,
+) -> RenderResult<PartTransform> {
+    let transform = PartTransform {
+        translation: (
+            global.translation.x, global.translation.y, global.translation.z),
+        rotation_deg: global.rotation.to_euler_xyz_degrees(),
+        scale: (global.scale.x, global.scale.y, global.scale.z),
+    };
+    match hb_plugins_bob::transform_spec::validate_part_transform(
+        part_name, &transform) {
+        Ok(()) => Ok(transform),
+        Err(e) => Err(RenderError::named(
+            "global transform rejected at Extract", e.message.as_str())),
+    }
+}
+
+/// Stamp one extracted part with its entity's propagated global.
+/// center/bounds stay the caller's phase-sort data (they may
+/// describe the baked geometry); only the placement crosses.
+pub fn apply_global_transform(
+    part: &mut ExtractedPart,
+    global: GlobalTransform,
+) -> RenderResult<()> {
+    part.transform = part_transform_from_global(part.name.as_str(), global)?;
+    Ok(())
+}
+
+/// Stamp every part from a propagation forest by node index:
+/// `nodes[i]` is parts[i]'s transform node. A length mismatch
+/// is a loud Extract bug, never a partial stamp.
+pub fn apply_propagation(
+    parts: &mut Vec<ExtractedPart>,
+    system: &TransformPropagation,
+    nodes: &[usize],
+) -> RenderResult<()> {
+    if parts.len() != nodes.len() {
+        return Err(RenderError::new(
+            "extract transform node count != part count"));
+    }
+    // Convert all first: one bad global fails whole, no part is
+    // stamped with a mix of old and new placements.
+    let mut converted: Vec<PartTransform> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let global = match system.global(nodes[i]) {
+            Ok(g) => g,
+            Err(e) => return Err(RenderError::named(
+                "extract transform node lookup failed", e.message.as_str())),
+        };
+        converted.push(
+            part_transform_from_global(parts[i].name.as_str(), global)?);
+        i += 1;
+    }
+    i = 0;
+    while i < parts.len() {
+        parts[i].transform = converted[i];
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    use hb_scene::transform::{Quat, Transform, Vec3};
+    let mut passed = 0usize;
+
+    // Full chain: parent Transform (pos/rotZ90/uniform scale 2)
+    // + child local (pos x0.5, scale y0.5) -> propagation ->
+    // GlobalTransform -> ExtractedPart -> BuildSnapshot ->
+    // pipe_writer bob chain. Global by hand: translation
+    // (1,0,0) + Rz90*(2*(0.5,0,0)) = (1,1,0), rotZ 90,
+    // scale (2,1,2).
+    let mut system = TransformPropagation::new();
+    let parent = match system.add_root(Transform {
+        translation: Vec3::new(1.0, 0.0, 0.0),
+        rotation: Quat::from_euler_xyz_degrees(0.0, 0.0, 90.0),
+        scale: Vec3::new(2.0, 2.0, 2.0),
+    }) {
+        Ok(i) => i,
+        Err(e) => return Err(RenderError::named(
+            "selftest: add_root failed", e.message.as_str())),
+    };
+    let child = match system.add_child(parent, Transform {
+        translation: Vec3::new(0.5, 0.0, 0.0),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::new(1.0, 0.5, 1.0),
+    }) {
+        Ok(i) => i,
+        Err(e) => return Err(RenderError::named(
+            "selftest: add_child failed", e.message.as_str())),
+    };
+    match system.run() {
+        Ok(_) => {}
+        Err(e) => return Err(RenderError::named(
+            "selftest: propagation failed", e.message.as_str())),
+    }
+    let global = match system.global(child) {
+        Ok(g) => g,
+        Err(e) => return Err(RenderError::named(
+            "selftest: global lookup failed", e.message.as_str())),
+    };
+    let transform = part_transform_from_global("body", global)?;
+    let near = |a: f64, b: f64| (a - b).abs() < 0.000001;
+    if !near(transform.translation.0, 1.0)
+        || !near(transform.translation.1, 1.0)
+        || !near(transform.translation.2, 0.0)
+        || !near(transform.rotation_deg.2, 90.0)
+        || transform.scale != (2.0, 1.0, 2.0) {
+        return Err(RenderError::new(
+            "selftest: propagated global -> part transform wrong"));
+    }
+    passed += 1;
+
+    // Stamp into an Extract scene, convert, and read the bob
+    // chain pipe_writer emits for exactly that part.
+    let mut scene = crate::build_snapshot::sample_convertible();
+    apply_global_transform(&mut scene.parts[0], global)?;
+    scene.validate()?;
+    let snap = crate::build_snapshot::to_build_snapshot(
+        &scene, &crate::build_snapshot::sample_meta())?;
+    if snap.parts[0].transform != transform
+        || !snap.parts[1].transform.is_identity() {
+        return Err(RenderError::new(
+            "selftest: build snapshot transform carry wrong"));
+    }
+    passed += 1;
+    let pipe = match hb_plugins_bob::pipe_writer::render_pipe(&snap) {
+        Ok(p) => p,
+        Err(e) => return Err(RenderError::named(
+            "selftest: pipe_writer rejected transformed snapshot",
+            e.message.as_str())),
+    };
+    if !crate::build_snapshot::contains(pipe.as_str(),
+            "body = load(\"body.glb\") | scale(2, 1, 2) | rot(0, 0, 90) | move(1, 1, 0) | mat(")
+        || !crate::build_snapshot::contains(pipe.as_str(),
+            "visor = load(\"visor.glb\") | mat(") {
+        return Err(RenderError::new(
+            "selftest: transformed part pipe chain wrong"));
+    }
+    passed += 1;
+
+    // apply_propagation stamps by node index; count mismatch
+    // and a bad node index fail whole.
+    let mut parts = scene.parts.clone();
+    apply_propagation(&mut parts, &system, &[child, parent, parent])?;
+    if parts[0].transform != transform
+        || parts[1].transform.translation != (1.0, 0.0, 0.0) {
+        return Err(RenderError::new(
+            "selftest: apply_propagation stamp wrong"));
+    }
+    passed += 1;
+    if apply_propagation(&mut parts, &system, &[child]).is_ok()
+        || apply_propagation(&mut parts, &system, &[child, parent, 99]).is_ok() {
+        return Err(RenderError::new(
+            "selftest: apply_propagation mismatch accepted"));
+    }
+    passed += 1;
+
+    // Negative probes: zero scale and NaN globals refuse.
+    let zero = GlobalTransform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::new(0.0, 1.0, 1.0),
+    };
+    if part_transform_from_global("body", zero).is_ok() {
+        return Err(RenderError::new(
+            "selftest: zero-scale global accepted"));
+    }
+    passed += 1;
+    let nan = GlobalTransform {
+        translation: Vec3::new(f64::NAN, 0.0, 0.0),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+    if part_transform_from_global("body", nan).is_ok() {
+        return Err(RenderError::new("selftest: NaN global accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

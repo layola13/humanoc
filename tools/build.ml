@@ -44,10 +44,11 @@ let hb_crates = [
   ("hb_plugins_material", "crates/hb_plugins_material/src/lib.rt", ["core"; "std"; "hb_math"]);
   ("hb_plugins_bob", "crates/hb_plugins_bob/src/lib.rt", ["core"; "std"]);
   ("hb_tools", "crates/hb_tools/src/lib.rt", ["core"; "std"; "hb_domain"]);
-  (* line 9 render interface: core+std only, snapshot types local so
-     hb_cli can assemble hb_app/hb_plugins_bob/hb_render cycle-free *)
+  ("hb_scene", "crates/hb_scene/src/lib.rt", ["core"; "std"]);
+  (* line 9 render interface: snapshot types local so hb_cli can
+     assemble cycle-free; hb_scene feeds extract_transform *)
   ("hb_render", "crates/hb_render/src/lib.rt",
-   ["core"; "std"; "hb_ecs"; "hb_app"; "hb_plugins_bob"]);
+   ["core"; "std"; "hb_ecs"; "hb_app"; "hb_plugins_bob"; "hb_scene"]);
   (* Bevy 3D interface crates (lines 10-15): bob underlying *)
   ("hb_camera", "crates/hb_camera/src/lib.rt", ["core"; "std"]);
   ("hb_light", "crates/hb_light/src/lib.rt", ["core"; "std"]);
@@ -57,7 +58,6 @@ let hb_crates = [
   ("hb_core_pipeline", "crates/hb_core_pipeline/src/lib.rt", ["core"; "std"]);
   ("hb_post_process", "crates/hb_post_process/src/lib.rt",
    ["core"; "std"; "hb_core_pipeline"]);
-  ("hb_scene", "crates/hb_scene/src/lib.rt", ["core"; "std"]);
   ("hb_gltf", "crates/hb_gltf/src/lib.rt", ["core"; "std"]);
   ("hb_image", "crates/hb_image/src/lib.rt", ["core"; "std"]);
   ("hb_color", "crates/hb_color/src/lib.rt", ["core"; "std"]);
