@@ -21,14 +21,14 @@ System 驱动，不交静帧冒充）。
 | animation | 13 | ✅ 12/12 非UI打通（animated_ui UI排除） |
 | camera | 13 | ✅ 10/10 非2D打通（2d_* 3例排除） |
 | gizmos | 9 | ✅ 7/9 非2D打通（2d_gizmos/text_gizmos_2d排除） |
-| gltf | 9 | 📋 |
-| scene | 2 | 📋 |
-| shader | 19 | 📋 |
-| shader_advanced | 13 | 📋 |
+| gltf | 9 | ✅ 8/8 非2D打通（extension_mesh_2d排除；custom_vertex_attribute上游2D作3D等价登记） |
+| scene | 2 | ✅ 2/2 打通 |
+| shader | 19 | ✅ 14/14 非2D打通（5例2D/sprite排除） |
+| shader_advanced | 13 | ✅ 13/13 打通 |
 | transforms | 5 | ✅ 5/5 打通 |
-| picking | 7 | 📋 |
-| movement | 2 | 📋 |
-| showcase | 8 | 📋 |
+| picking | 7 | ✅ 6/6 非2D打通（sprite_picking排除） |
+| movement | 2 | ✅ 2/2 打通 |
+| showcase | 8 | ✅ 8/8 打通（UI部排除登记） |
 | large_scenes | 11 | 📋 资产外置登记 |
 | stress_tests | 21 | 📋 |
 | testbed | 6 | 📋 |
@@ -37,7 +37,7 @@ System 驱动，不交静帧冒充）。
 | asset | 19 | ✅ 18/18 非2D打通（alter_sprite排除） |
 | audio | 8 | ✅ 8/8 画面可视化打通（bob无音频面，blocked登记不冒充出声） |
 | input | 13 | ✅ 13/13 脚本回放打通 |
-| math | 5 | 📋 |
+| math | 5 | ✅ 4/4 非2D打通（bounding_2d排除登记） |
 | state | 4 | ✅ 4/4 打通 |
 | time | 3 | ✅ 3/3 打通 |
 | diagnostics | 3 | 📋 |

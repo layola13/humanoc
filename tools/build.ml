@@ -26,7 +26,8 @@ let crates = [
   ("hb_tools", "crates/hb_tools/src/lib.rt", ["core"; "std"; "hb_domain"]);
   (* line 9 render interface: core+std only, snapshot types local so
      hb_cli can assemble hb_app/hb_plugins_bob/hb_render cycle-free *)
-  ("hb_render", "crates/hb_render/src/lib.rt", ["core"; "std"]);
+  ("hb_render", "crates/hb_render/src/lib.rt",
+   ["core"; "std"; "hb_ecs"; "hb_app"]);
   (* Bevy 3D interface crates (lines 10-15): bob underlying *)
   ("hb_camera", "crates/hb_camera/src/lib.rt", ["core"; "std"]);
   ("hb_light", "crates/hb_light/src/lib.rt", ["core"; "std"]);
