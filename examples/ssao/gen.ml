@@ -54,6 +54,9 @@ let header = {|# Bevy examples/3d/ssao.rs semantic copy (MIT/Apache-2.0
 #   excluded per AGENTS.md. Hdr: blocked (bob fixed
 #   transform). Ambient 1000 -> frontal area fill +
 #   bounces; directional lux calibrated to bob sun.
+# Redo 2026-12-30 line3: flat ClearColor background
+# (0.169,0.173,0.184:1.3) replaces world gradient, sun 4
+# (directional ~4000/998 calibrated档), area fill 150.
 # Regenerate: (cd examples/ssao && ocaml gen.ml)
 # Run (480p, 5 s video, path-traced for real AO):
 #   ocaml tools/humanoc.ml render --project examples/ssao/ssao.humanoc \
@@ -65,8 +68,9 @@ topology=bevy-ssao/1
 params_hash=ssao
 rig=none
 camera=-2,2,2:0,0,0:45
-light=sun:0.45,0.45,-1:1,1,1:2.2
-light=area:-3,3,4:0,0,0:1,1,1:260:5,3
+light=sun:0.45,0.45,-1:1,1,1:4
+light=area:-3,3,4:0,0,0:1,1,1:150:5,3
+background=0.169,0.173,0.184:1.3
 bounces=8
 ground=false
 |}
