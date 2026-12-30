@@ -105,7 +105,15 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   3 分 50 秒/片。run 1-3、5-10 全因并发取消饿死，
   已改 cancel-in-progress: false + paths-ignore +
   汇总取消不误红 + 工具链缓存 key 升 v2。run 11
-  （1f1ce2a）排队中被后续修复 push 取代 pending。
+  （1f1ce2a，含 cd8ff56）未被后续 push 取消（新并发
+  口径生效）、run 12 pending；但 run 11 分片 pin verify
+  仍失败（fetch 步成功、缓存未命中），日志需 admin
+  权限不可读。本地等价核查：release 资产内 rattle
+  二进制 SHA-256 与 pin 精确一致，stdlib fetch 序列
+  本地模拟 HEAD 精确。已改 fetch 为 --no-checkout +
+  直接 checkout pinned SHA 并当场断言，verify 全部
+  不匹配项以 ::error 注解上报（公开 annotations API
+  可见），待下一 run 定位。
 - 仍未验项（须看首个跑完的 run）：hb_cli/bob 在
   runner 上编译、逐例渲染与 verify、16 片总时长与
   单片 330 分钟上限、artifact 总体积。deploy key
