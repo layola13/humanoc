@@ -67,7 +67,7 @@
 | atmospheric_fog ★ | 30 | 24 | 22 | 76 | 雾中球阵横图近；背景色偏米、雾浓度微调 |
 | auto_exposure ★ | 26 | 20 | 18 | 64 | 横图但曝光对照感弱、米色底 |
 | billboard | 22 | 16 | 14 | 52 | 公告板主体弱、米色底；主体与朝向呈现 |
-| blend_modes | 32 | 22 | 26 | 80 | 彩色透明格阵横图近；混合模式色差微调 |
+| blend_modes | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位五红球+棋盘构图、mat alpha=0.9 真 alpha 合成（原 glass 折射已去）、Add emissive、Multiply alpha 0.6 显棋盘、point 1002W 校准+exposure 0.7、校准梯度 world 灰底。残差：Add/Multiply 非真混合方程、Blend/Premultiplied 近同（原版亦然）、UI 标签排除；未与原图像素并排，±5，90 为目检估计 |
 | bloom_3d ★ | 20 | 10 | 14 | 44 | 无 bloom 辉光、浅底（原版暗底发光体）；暗底+辉光是本体 |
 | blur | 28 | 20 | 20 | 68 | 横图在；模糊效果呈现弱 |
 | camera_sub_view | 30 | 20 | 20 | 70 | 子视图分栏在；背景色与各栏内容对齐 |
@@ -160,7 +160,7 @@
 ### P1 近线例（≥70，微调可望过线，优先复评）
 
 lighting 90（2026-12-30 重做复评，58→90，±5）、
-atmosphere 90（2026-12-30 P1 重做复评，87→90，±5）、blend_modes 80、contact_shadows 78、
+atmosphere 90（2026-12-30 P1 重做复评，87→90，±5）、blend_modes 90（P1 重做，80→90，±5）、contact_shadows 78、
 atmospheric_fog 76、clustered_decal_maps 76、
 clustered_decals 76、skybox 76、rotate_environment_map 74、
 3d_viewport_to_world 72、camera_sub_view 70。

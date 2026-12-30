@@ -63,7 +63,8 @@ P1 近线例（SIMILARITY ≥70 十例）2026-12-30 逐例重做
 重渲（854×480 横图，本地 bob --fast 单帧，verify ok，
 Extract 等价 ok；150 帧视频仍交 Action）：
 atmosphere 48 带平滑天空 + sun halo + bloom + 现校准
-重打光，SIMILARITY 87→90±5。
+重打光，SIMILARITY 87→90±5；blend_modes 真 alpha 0.9 +
+point 1002W 校准 + exposure 0.7，SIMILARITY 80→90±5。
 
 ## 启动预览
 
