@@ -71,11 +71,13 @@ character_id=16
 topology=bevy-deferred-rendering/1
 params_hash=deferred_rendering
 rig=none
+ground=false
 camera=0.7,-1,0.7:0,0,0.3:45
-light=sun:-0.7,0.3,-0.65:1,1,1:3
+light=sun:-0.7,0.3,-0.65:1,1,1:8
 light=point:0.4,0.8,0.5:1,0.4,0.1:2.5:0.125
-light=area:0.7,-2.2,1.6:0,0,0.3:0.9,0.95,1:7:3,2
-fog=0.05
+light=area:0.7,-2.2,1.6:0,0,0.3:0.9,0.95,1:30:3,2
+background=0.169,0.173,0.184:2.5
+exposure=0.6
 |}
 
 let () =
@@ -115,7 +117,6 @@ let () =
   in
   helmet "helmet_near" (0., 0.);
   helmet "helmet_far" (-4., 3.);
-  emit "backdrop" "matte" "0.32,0.33,0.35" (fun out -> Hb_geometry.sphere_scene out (0., 0., 0.) 20. 40 28);
   let oc = open_out (dir ^ "/deferred_rendering.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter (output_string oc) (List.rev !parts);

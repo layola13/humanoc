@@ -138,11 +138,13 @@ character_id=19
 topology=bevy-generate-custom-mesh/1
 params_hash=generate_custom_mesh
 rig=none
+ground=false
 camera=1.8,-1.8,1.8:0,0,0:45
-light=point:1.8,-1.8,1.8:1,1,1:45:0
+light=point:1.8,-1.8,1.8:1,1,1:250:0
 light=area:0,-5,5:0,0,0:1,0.98,0.94:150:8,5
+background=0.169,0.173,0.184:2.5
+exposure=0.3
 part=cube:cube.glb:matte:0.4,0.27,0.16
-part=backdrop:backdrop.glb:matte:0.24,0.24,0.28
 |}
 
 let () =

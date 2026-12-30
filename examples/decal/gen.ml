@@ -107,7 +107,9 @@ params_hash=decal
 rig=none
 ground=false
 camera=2,-2.5,9.5:0,0,0:45
-light=point:4,-4,8:1,1,1:2000:0
+light=point:4,-4,8:1,1,1:1002:0
+background=0.169,0.173,0.184:2.5
+exposure=0.2
 part=floor:floor.glb:matte:1,1,1
 |}
 
