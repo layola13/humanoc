@@ -33,5 +33,5 @@ let () =
      bevy (-0.495,0.495,-0.693) -> scene (-0.495,0.693,0.495);
      disc centre (-10,11,4.5) + 26*that, offset +x a touch
      so it peeks past the pillar edge as upstream. *)
-  Hb_geometry.sphere_scene "sun_disc.glb" (-20.9, 29., 17.4) 2.2 32 24;
+  Hb_geometry.sphere_scene "sun_disc.glb" (-20.9, 29., 17.4) 1.6 32 24;
   print_endline "scrolling_fog: 4 glb parts written"

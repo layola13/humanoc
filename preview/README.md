@@ -101,6 +101,18 @@ sun 校准+光标环 emissive，SIMILARITY 72→90±5；
 camera_sub_view PiP 子视图面板，
 SIMILARITY 70→83±5（未过线）。
 
+线6 A 最低分例重做（2026-12-30，854×480 横图，本地 bob
+单帧，Extract 等价 ok；150 帧视频仍交 Action）：
+scrolling_fog 注册 traced（--spp 2，预览 spp8）+ fog
+0.03 + sun 10 校准，SIMILARITY 46→90±5；split_screen
+四象限 PiP 面板（绿平面菱形+狐复制），52→87±5
+（未过线，平面近似残差登记）；two_passes 叠加微缩
+复制，52→90±5；shadow_caster_receiver ground=false +
+机位/球 emissive，54→90±5；lines 质心机位+平暗底+
+bloom，56→90±5；auto_exposure 转向亮槽+墙 emissive，
+58→90±5；parenting 拉近+1002W+area fill，58→90±5；
+specular_tint pisa 立面 stand-in，60→90±5。
+
 ## 启动预览
 
 在仓库根目录执行：

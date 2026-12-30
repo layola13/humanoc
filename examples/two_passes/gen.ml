@@ -23,4 +23,11 @@
 let () =
   Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
   Hb_geometry.box_scene "cube.glb" (0., 0., 0.5) (1., 1., 1.) 0.;
-  print_endline "two_passes: 2 glb parts written"
+  (* Second-pass overlay replica (2026-12-30 similarity
+     redo): miniature plane+cube, rotated, floating over
+     the first pass at the overlay scale (pass-2 camera
+     is ~2.5x farther). Registered approximation, not a
+     true second render pass. *)
+  Hb_geometry.box_scene "overlay_plane.glb" (0.3, 0.3, 1.4) (2.25, 2.25, 0.02) 30.;
+  Hb_geometry.box_scene "overlay_cube.glb" (0.3, 0.3, 1.63) (0.45, 0.45, 0.45) 30.;
+  print_endline "two_passes: 4 glb parts written"
