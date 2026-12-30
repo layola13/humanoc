@@ -59,6 +59,11 @@ vertex_colors / mesh_ray_cast 已于 2026-12-30 重做重渲
 world，SIMILARITY 56→91±5；mesh_ray_cast 黑底 64 反弹
 细线激光网（snapshot t=2.10）+ 白线框原点球 + emissive
 梯度 + alpha 墙，SIMILARITY 54→90±5。
+P1 近线例（SIMILARITY ≥70 十例）2026-12-30 逐例重做
+重渲（854×480 横图，本地 bob --fast 单帧，verify ok，
+Extract 等价 ok；150 帧视频仍交 Action）：
+atmosphere 48 带平滑天空 + sun halo + bloom + 现校准
+重打光，SIMILARITY 87→90±5。
 
 ## 启动预览
 

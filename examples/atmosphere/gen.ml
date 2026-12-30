@@ -59,12 +59,14 @@ let () =
     (44., 60., 0.1) 0.;
   (* sun disk along bevy sun dir (1,0.4,0) -> humanoc
      (0.928,0,0.371), placed low so the disk stays in frame *)
+  Hb_geometry.sphere_scene (path "sun_halo.glb") (20.5, 0., 7.6)
+    0.85 32 24;
   Hb_geometry.sphere_scene (path "sun_disk.glb") (19.5, 0., 7.6)
     0.5 32 24;
-  for k = 0 to 15 do
-    let z0 = -2. +. (2. *. float_of_int k) in
+  for k = 0 to 47 do
+    let z0 = -2. +. ((32. /. 48.) *. float_of_int k) in
     Hb_geometry.box_scene
       (path (Printf.sprintf "sky_band%d.glb" k))
-      (32., 0., z0 +. 1.) (0.5, 90., 2.02) 0.
+      (32., 0., z0 +. (16. /. 48.)) (0.5, 90., 0.68) 0.
   done;
-  Printf.printf "atmosphere: terrain+water+sun+16 sky bands written\n"
+  Printf.printf "atmosphere: terrain+water+sun+48 sky bands written\n"

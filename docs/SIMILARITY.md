@@ -63,7 +63,7 @@
 | animated_material | 20 | 18 | 16 | 54 | 主体小、材质动画色未呈现；拉近+材质色 |
 | anisotropy | 26 | 20 | 20 | 66 | 模型主体在、暗底近；各向异性高光弱、竖图 |
 | anti_aliasing | 20 | 18 | 18 | 56 | 原版对照式构图未呈现；分栏对照+横图 |
-| atmosphere ★ | 34 | 26 | 27 | 87 | 天空渐变+地平线横图最接近；太阳/散射细节微调可望过线 |
+| atmosphere ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：48 带平滑天空（原 16 带条纹）、sun halo+bloom 0.3（原 Bloom::NATURAL）、按现灯光校准重打光（sun 10、相机侧 area 2500 IBL stand-in、background 环境 0.5；旧图在现工具链重渲近黑，校准漂移已核）、水面/地形色压回。残差：散射/aerial perspective/水面波纹反射 blocked、太阳偏大、水面偏平；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 |
 | atmospheric_fog ★ | 30 | 24 | 22 | 76 | 雾中球阵横图近；背景色偏米、雾浓度微调 |
 | auto_exposure ★ | 26 | 20 | 18 | 64 | 横图但曝光对照感弱、米色底 |
 | billboard | 22 | 16 | 14 | 52 | 公告板主体弱、米色底；主体与朝向呈现 |
@@ -160,7 +160,7 @@
 ### P1 近线例（≥70，微调可望过线，优先复评）
 
 lighting 90（2026-12-30 重做复评，58→90，±5）、
-atmosphere 87、blend_modes 80、contact_shadows 78、
+atmosphere 90（2026-12-30 P1 重做复评，87→90，±5）、blend_modes 80、contact_shadows 78、
 atmospheric_fog 76、clustered_decal_maps 76、
 clustered_decals 76、skybox 76、rotate_environment_map 74、
 3d_viewport_to_world 72、camera_sub_view 70。
