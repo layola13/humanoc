@@ -37,6 +37,15 @@ helper-hair。顶点组 144 个（`basemesh_vertex_groups.json`，区间表）�
 19,158 行（`.json.gz`）。所有 target/weights/mirror/UV 索引都只对
 这套顶点序有意义——拓扑版本锁定、计数不等即大声失败。
 
+人模口径（AGENTS.md，2026-12-30 用户确认）：此基模是整身
+一张皮（头 / 脸 / 躯干 / 四肢同一拓扑），禁止切分、禁止
+CSG 拼头 / 拼脸 / 拼五官；形变只走 morph 位移（macro +
+targets）+ 纹理，五官在皮上成形。上述 helper 分组
+（helper-tongue / helper-eye / eyelashes / teeth 等）只是
+拓扑内作用域标记，不授权拆皮或开独立五官槽位；独立元件
+槽位仅眼球（左 / 右）、牙（上下牙列）、头发（发型 / groom，
+含胡须）三类。
+
 ### 1.2 targets：1,258 个稀疏 delta 文件
 
 形态：gzip 文本，行 = `vertex dx dy dz`。全量 **6,079,585 条**

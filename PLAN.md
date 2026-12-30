@@ -216,19 +216,19 @@ Component，Entity 只负责把两者对上号。
 despawn，不存在全局单例人体。
 
 **顶点不进 ECS。** 基模 19,158 顶点是 Component 内部的 dense
-array，不是 Entity。Entity 粒度 = 人体部件：
+array，不是 Entity。Entity 粒度按 AGENTS.md 人模口径定：
+人体本体是整身一张皮（禁止切 / CSG、五官在皮上 morph +
+纹理），独立元件仅眼球 / 牙 / 头发三类；头 / 脸 / 鼻 / 耳 /
+唇 / 眉 / 睫 / 舌 / 眼睑不是子 Entity、没有部件槽位，只是
+皮面 morph 作用域与纹理区：
 
 ```text
 Character            ← 人体 Entity（带 ID，空逻辑部件 + Component 组合）
-  Body               ← 子 Entity
-  Head / Face
-  Eye.L / Eye.R
-  Teeth / Tongue
-  Hair
-  Brow.L / Brow.R
-  Lash.L / Lash.R
-  Beard
-  Wear.*            （每件服装一个 Entity）
+  Body               ← 子 Entity：整身一张皮（含头/脸/五官，mpfb-base/1）
+  Eye.L / Eye.R      ← 独立槽位：眼球
+  Teeth              ← 独立槽位：上下牙列
+  Hair               ← 独立槽位：发型/groom（含胡须）
+  Wear.*            （每件服装一个 Entity，非人体本体）
   Accessory.*       （每件配饰一个 Entity）
   Rig
   ExpressionRig
@@ -630,9 +630,12 @@ targets 68（mpfb2 管眼眶，算法管眼球）：
    fractal / relief / iris depth / wetness / pupil response /
    seed / rotation，左右独立）；巩膜血管噪声 + 肤色渗透染色；
    整球图集烘焙，眼球滚动时眼角血管不穿帮。
-3. **眼睑联动与泪膜**：眼睑边缘曲线实时构建遮蔽片 + 泪液
-   弯月面；EyeShell 接触阴影、LacrimalFluid 泪膜；水线跟随
-   自身边缘。眼周 16 参数 / 侧（globe spacing/height/depth、
+3. **眼睑联动与泪膜**：眼睑是整身皮的一部分（AGENTS.md
+   人模口径：禁止切皮 / CSG、五官在皮上），联动走皮面
+   morph（眨眼 / 眼睑跟随权重），不构建独立遮蔽片网格；
+   泪膜走皮面材质标量（clearcoat）+ 接触阴影，水线跟随
+   皮面眼睑边缘。眼周 16 参数 / 侧
+   （globe spacing/height/depth、
    lid lift、crease、hood、tear trough、canthus 等）映射到
    mpfb2 eyes targets + deltas，通用面部雕刻 mask 掉眼周区。
 4. **运动节律**（FixedUpdate）：注视-扫视节律、微扫视
@@ -656,12 +659,15 @@ targets 68（mpfb2 管眼眶，算法管眼球）：
   HumanBuild 侧复跑）。
 - 表情库 / 过渡状态机 / 微表情 / 主播预设三层播放 / TTS
   双轨，全部展开为 §5.4 曲线消费。
-- 元件参数面（牙齿逐牙 32 颗 352 控制、眉睫胡须六区、唇
-  上下半唇、皱纹十区、皮肤痣斑痘疤、舌、耳穿孔 19 位点、
-  性别 / 年龄 / 八族裔混血、发型预设、光泽、视力、口罩
-  面纱、strand groom）按 E5 顺序逐件接入 sidecar 槽位契约，
-  每件独立 manifest 条目，换体型锚点跟随，参数调整只重
-  烘焙该件。
+- 元件参数面按 AGENTS.md 人模口径分流（整身一张皮、禁止
+  切 / CSG、五官在皮上）：独立元件槽位仅三类——眼球
+  （左 / 右）、牙（上下牙列，含逐牙 32 颗 352 控制）、头发
+  （发型 / strand groom，胡须归头发类），每类独立 manifest
+  条目、换体型锚点跟随、参数调整只重烘焙该件；其余参数
+  （眉睫、唇上下半唇、皱纹十区、皮肤痣斑痘疤、舌、性别 /
+  年龄 / 八族裔混血、光泽、视力等）不设部件槽位，落点是
+  皮面 morph 权重 / delta 或纹理 / 材质标量。耳穿孔位点、
+  口罩面纱等配饰 / 非人体本体按各自口径独立，不承载五官。
 - 成人限定 / genre 等特殊包走独立 sidecar 包 + 自有 manifest
   声明，不进基座。
 
@@ -714,10 +720,18 @@ manifest 每件声明：id、网格文件、锚点（骨骼名或基模三角面
 morph 集引用、可见性、LOD、校验和。
 
 钉死四条：坐标系冻结（米、Y-up、原点地面中心、左右
-`*.l / *.r`）；元件不合并（眼球 7 UV 件、牙齿、头发、服装
-各自独立网格，组装靠 manifest）；拓扑版本 `mpfb-base/1`
-钉死顶点数与索引序，升级 = 大版本 + 迁移工具；权威数据只认
-资产包，预览网格不进存档 / 导出。
+`*.l / *.r`）；人模口径（AGENTS.md 永久规则）：整身一张皮
+MPFB2 白模（`mpfb-base/1`，19,158 顶点）+ morph 位移 +
+纹理，五官在皮上，禁止切皮、禁止 CSG 拼头 / 拼脸 / 拼
+五官，独立元件槽位仅眼球（左 / 右）、牙（上下牙列）、
+头发（发型 / groom，胡须归头发类）三类，鼻 / 耳 / 唇 /
+眉 / 睫 / 舌 / 眼睑等不设独立槽位；服装等非人体本体不在
+此规则内、各自独立网格，组装靠 manifest；拓扑版本
+`mpfb-base/1` 钉死顶点数与索引序，升级 = 大版本 + 迁移
+工具；权威数据只认资产包，预览网格不进存档 / 导出。
+`face_parts` 独立拼装路线已废弃、仅历史实验（人头重启
+换方法：皮上 morph + 纹理塑五官 + 三槽位）；`human_full`
+按此重组未完成前登记残余，不冒充已完成。
 
 ---
 
@@ -882,7 +896,8 @@ age / sex / weight 体型正确变化（差分断言）；Bob 检查
 
 - [ ] EyePlugin：巩膜球 + 角膜壳 + 虹膜盘程序化几何
 - [ ] 虹膜 / 巩膜程序化贴图 + 整球图集烘焙
-- [ ] 眼睑遮蔽片 / 泪膜 / 接触阴影材质承载
+- [ ] 眼睑皮面 morph 联动（不做独立遮蔽片）/ 泪膜 /
+      接触阴影材质承载
 - [ ] 眼周 16 参数 / 侧映射 mpfb2 eyes targets
 - [ ] eye-motion FixedUpdate：扫视 / 微扫视 / 眨眼 /
       瞳孔振荡 / 眼睑联动 / **双眼辐辏**
@@ -899,8 +914,12 @@ age / sex / weight 体型正确变化（差分断言）；Bob 检查
 - [ ] 表情 112/123 权重 sidecar 落地 + 求值顺序复验
       （2000 随机组合有界不穿帮）
 - [ ] 表情库 / 过渡 / 微表情 / TTS 双轨曲线接入
-- [ ] 元件逐件接入（序：牙齿 → 眉睫胡须 → 皮肤皱纹 →
-      耳首饰 → 口罩面纱 → strand groom → 服装贴合）
+- [ ] 元件按人模口径接入（AGENTS.md：单皮 + morph + 纹理、
+      禁止切 / CSG）：独立槽位仅牙 → 头发（胡须归头发类、
+      strand groom）两类在此接入（眼球见 E4）；眉睫 / 唇 /
+      舌等五官与皮肤皱纹走皮面 morph + 纹理，不开部件
+      槽位；耳首饰 → 口罩面纱 → 服装贴合为非人体本体，
+      按各自口径独立
 - [ ] MCP 并入 validate / solve / eye_motion
 
 验收：权重顺序 / 哈希 / sidecar 与导出一致；每件独立

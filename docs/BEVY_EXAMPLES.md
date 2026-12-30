@@ -100,4 +100,7 @@ verify ok；无画面例以 3D 场景可视化、input 脚本回放、
 audio 无声可视化，bob 无对应面逐例头注释 + docs/tracks/
 line-*.md 台账登记 blocked，不冒充。人体域同轮：眼位
 landmark+眼窝拟合（d6635ef）、teeth/brow/lash face_parts
-A/B（98b6e03），均 verify ok 480p 5s。
+A/B（98b6e03），均 verify ok 480p 5s。（口径注 2026-12-30：
+face_parts 独立拼装路线已废弃、仅历史实验，见 AGENTS.md
+「人模口径」；人头改整身单皮 morph + 纹理塑五官 + 眼球 /
+牙 / 头发三槽位，human_full 待按此重组、登记残余。）

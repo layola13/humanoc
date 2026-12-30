@@ -1,5 +1,17 @@
 # 线 8 人体域：teeth / brow / lash / tongue / beard 台账
 
+> **口径变更（2026-12-30，用户确认，见 AGENTS.md「人模
+> 口径」）**：人模禁止切、禁止 CSG，整身一张皮 MPFB2 白模
+> + morph 位移 + 纹理，五官在皮上，仅眼球 / 牙 / 头发独立。
+> 本台账的 `face_parts` 独立拼装路线（独立 tongue / brow /
+> lash 等部件贴到人台 / human_full）作为人头方案**已废弃、
+> 仅历史实验**，代码与记录保留不删、不再沿此推进；新方法
+> = 皮上 morph + 纹理塑五官 + 眼球 / 牙 / 头发三槽位。
+> 本线资产按新口径归类：teeth → 牙槽位，beard / moustache
+> → 头发类，brow / lash / tongue 独立几何不再沿用（改皮面
+> 纹理 / morph）。`human_full` 中已并入的 face_parts 部件
+> 是待重组残余，未重组前不算按新口径完成。
+
 阶段：晋升 `hb_plugins_face` Rattle crate + beard/moustache
 落地 + face_parts 并入 human_full，bob 真渲染验收。
 未 commit / 未 push（协调者统一核对提交）。

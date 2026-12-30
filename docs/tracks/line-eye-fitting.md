@@ -1,5 +1,13 @@
 # 线8 眼位拟合 + human_full 整合
 
+> **口径变更（2026-12-30，见 AGENTS.md「人模口径」）**：
+> 整身一张皮、禁止切 / CSG、五官在皮上，仅眼球 / 牙 /
+> 头发独立；眼位拟合的对象是眼球槽位（左 / 右）相对单皮
+> 眼窝（皮面 morph）的放置，此口径不变。`human_full`
+> 后续按单皮 + 三槽位重组，其中 face_parts 独立五官部件
+> 的并入是待重组残余（face_parts 路线已废弃、仅历史
+> 实验），未重组前不冒充已按新口径完成。
+
 范围：只改 `examples/human_full/gen.ml`（+ 其生成的
 `human_full.humanoc` 头注释）；`examples/eye/` 未改（眼部件
 仍按眼例自身的 63 mm IPD 烘焙，human_full 侧重新放置）；
