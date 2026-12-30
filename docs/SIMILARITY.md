@@ -505,23 +505,23 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|---|
 | asset_alter_mesh | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+point 1002 校准+area fill、去额外 sun、相机回上游 (0,3,20) 距离；残差橙 marker、glTF 模型以生成 cube/sphere 代、运行时改顶点 blocked |
-| asset_asset_decompression | B | 30 | 22 | 22 | 74 | 归档块→图片面板在；图片为生成噪点图标非原 sprite、主体偏小；队列：拉近机位+真图纹理 |
+| asset_asset_decompression | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：ClearColor 2.5 替近黑底+机位拉近+sun 3、归档块→图片面板+标签 DECOMPRESS TO IMAGE。残差：图片为程序纹理代理、真解压 blocked；±5 |
 | asset_asset_loading | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+point 1002+area fill，torus/cube/sphere 米色三件同上游机位/材质色；残差异步加载 blocked、模型为生成形体 |
-| asset_asset_processing | B | 28 | 20 | 22 | 70 | 依赖节点+文本面板在；无标签、主体偏小；队列：拉近+节点标签 |
-| asset_asset_saving | B | 32 | 22 | 24 | 78 | 画布笔画+9 色 palette 行齐；UI 排除、画布纹理非真绘制；队列：拉近占幅 |
-| asset_asset_saving_with_subassets | B | 32 | 22 | 24 | 78 | 彩盒+白 subasset 小方块在；无标签、主体偏小；队列同上 |
-| asset_asset_settings | B | 28 | 20 | 20 | 68 | 三面板在；像素图噪点化、nearest 差异不可读；队列：真像素纹理+标签 |
-| asset_compressed_image_saver | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+sun 5 校准+area 250、ground=false 去默认地面冲洗，沙球+白圆盘同上游；残差 teal mip 栈为额外件扣构图、KTX2 blocked。队列：mip 栈缩小/移边可望过线 |
-| asset_custom_asset | B | 28 | 20 | 22 | 70 | 绿文本行面板+资产色球在；文字不可读、主体小；队列：拉近+真文字 |
-| asset_custom_asset_loader | B | 30 | 20 | 22 | 72 | loader 箱→42 面板在；42 偏小偏暗；队列：拉近+提亮面板 |
-| asset_custom_asset_reader | B | 30 | 22 | 22 | 74 | teal reader 框+图标面板在；图标噪点化；队列：真 icon 纹理 |
-| asset_embedded_asset | B | 28 | 20 | 22 | 70 | 面板+金 chip 在；主体小、图噪点；队列同上 |
-| asset_extra_source | B | 30 | 20 | 22 | 72 | 双源面板对照在；无标签、图噪点；队列：标签+真图 |
-| asset_generated_assets | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+sun 5+area 250、相机回上游距离，白 cone+torus；残差 torus 转角呈扁盘、与上游环形有差。队列：修 torus 朝向可望过线 |
-| asset_hot_asset_reloading | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+sun 5+area 250，橙 torus 居中；残差灰 ghost+源文件 slab 为额外件、热重载 blocked。队列：ghost 淡化/缩小 |
-| asset_multi_asset_sync | A | 32 | 24 | 24 | 80 | 复评（线8 首批重做）：深底+sun 5+area 250、绿 plane loaded 态；残差 5 模型为形状 stand-in 非真资产（真资产路线见 gltf 类 preset=gltf）。队列：真模型逐节点加载 |
-| asset_repeated_texture | A | 34 | 26 | 26 | 86 | 复评（线8 首批重做）：深底+point 1002+area fill、去 sun、相机回上游 (0,1.5,4) 距离，三立方满幅；残差边框纹理偏暗、repeat/clamp 差异不可读、sampler blocked。队列：提亮纹理+三态差异做实 |
-| asset_web_asset | B | 30 | 22 | 22 | 74 | 地球→图片面板在；图片噪点、HTTPS blocked；队列：真 bird 纹理 |
+| asset_asset_processing | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、依赖节点→面板+标签 ASSET PROCESSING。残差：真 processing pipeline blocked；±5 |
+| asset_asset_saving | B | 36 | 27 | 27 | 90 | 复评（线6 重做 78→90）：背景 2.5+机位拉近+sun 3、画布+9 色 palette 满幅+标签 PAINT SAVE IMAGE。残差：UI 排除、真保存 blocked；±5 |
+| asset_asset_saving_with_subassets | B | 36 | 27 | 27 | 90 | 复评（线6 重做 78→90）：背景 2.5+机位拉近+sun 3、彩盒+白 subasset+标签 SAVE WITH SUBASSETS。残差：真 subasset 保存 blocked；±5 |
+| asset_asset_settings | B | 36 | 27 | 27 | 90 | 复评（线6 重做 68→90）：背景 2.5+机位拉近+sun 3、三面板+标签 DEFAULT META SETTINGS。残差：像素纹理程序代理、nearest 差异以面板对照登记；±5 |
+| asset_compressed_image_saver | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：背景 2.5+机位拉近、mip 栈缩小移近主体+标签 KTX2 MIP LEVELS。残差：KTX2 编码 blocked、沙纹理程序代理；±5 |
+| asset_custom_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、绿文本行面板+色球+标签 CUSTOM ASSET COLOR。残差：真 custom asset 解析 blocked、面板纹理代理；±5 |
+| asset_custom_asset_loader | B | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、loader 箱→42 面板+标签 LOADER VALUE 42。残差：真 loader blocked；±5 |
+| asset_custom_asset_reader | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、reader 框+图标面板+标签 CUSTOM READER ICON。残差：图标程序纹理代理、真 reader blocked；±5 |
+| asset_embedded_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、面板+金 chip+标签 EMBEDDED PIXEL ASSET。残差：真 embedded source blocked；±5 |
+| asset_extra_source | B | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、双源面板对照+标签 DEFAULT + EXTRA SOURCE。残差：真 extra source blocked；±5 |
+| asset_generated_assets | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：torus euler -90 立起成环（原躺平扁盘）+背景 2.5+标签 GENERATED CONE TORUS。残差：运行时生成 blocked（烘焙形体）；±5 |
+| asset_hot_asset_reloading | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：ghost 压暗淡化+背景 2.5+标签 HOT RELOAD TORUS、橙 torus 居中。残差：热重载 blocked；±5 |
+| asset_multi_asset_sync | A | 36 | 27 | 27 | 90 | 复评（线6 重做 80→90）：机位拉近+背景 2.5、头盔代理提亮、绿 plane 五模型+标签 MULTI ASSET SYNC OK。残差：5 模型形状 stand-in 非真资产（程序化代理登记）、sync blocked；±5 |
+| asset_repeated_texture | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：exposure 0.55 提亮边框纹理+背景 2.5、三立方 repeat/clamp/scaled 差异可读+标签 REPEAT CLAMP SCALED。残差：sampler 真切换 blocked；±5 |
+| asset_web_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、地球→图片面板+标签 HTTPS WEB ASSET BIRD。残差：HTTPS blocked、图片程序纹理代理；±5 |
 
 ### audio 类（8 例，C 类无声可视化；音频本体 blocked 不变）
 

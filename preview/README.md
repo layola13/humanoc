@@ -154,6 +154,16 @@ window 类重做（2026-12-30 线6，854×480 横图，
 窗口面/UI 排除与 blocked 逐例登记
 docs/SIMILARITY.md）。
 
+asset 类重做（2026-12-30 线6，854×480 横图，
+本地 bob 单帧 verify ok ×16、Extract 等价
+ok ×16；150 帧视频交 Action）：asset 未达标
+16 例 68–86→90，asset 18/18 ≥90（B 类近黑底
+改 ClearColor 强度 2.5+机位拉近+sun 3+stroke
+标签命名机制；generated torus 立起成环、
+compressed mip 栈缩小、hot ghost 压暗、
+repeated exposure 提亮；程序纹理/形状代理
+与 blocked 逐例登记 docs/SIMILARITY.md）。
+
 ## 启动预览
 
 在仓库根目录执行：

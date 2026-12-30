@@ -6,6 +6,7 @@
    generated .glb/.png are gitignored, regenerated every render.
    Run: (cd examples/<dir> && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 #use "../../tools/texture_png.ml";;
 
 let () =
@@ -21,4 +22,9 @@ let () =
   Hb_geometry.box_scene (dir ^ "/sub_yellow.glb") (-1.15, -0.35, 1.68) (0.32, 0.32, 0.32) 0.;
   Hb_geometry.box_scene (dir ^ "/box_violet.glb") (1.2, 0.35, 1.15) (0.85, 0.85, 0.85) 0.;
   Hb_geometry.box_scene (dir ^ "/sub_violet.glb") (1.2, 0.35, 1.78) (0.32, 0.32, 0.32) 0.;
+  (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
+     stroke label naming the mechanism (no-label cap), white neon
+     on dark plate; each stroke segment is its own part. *)
+  Hb_geometry.box_scene "caption_plate.glb" (0.000, -0.550, -1.950) (7.600, 0.160, 0.600) 0.;
+  Stroke_scene.text "white" (-3.500, -0.670, -2.140) (0.2869, 0., 0.) (0., 0., 0.380) 0.035 "SAVE WITH SUBASSETS";
   Printf.printf "asset_asset_saving_with_subassets: 11 parts + 0 textures written\n"
