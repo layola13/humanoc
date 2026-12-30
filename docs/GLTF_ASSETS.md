@@ -58,9 +58,8 @@ gltf_extras / gltf_primitives 在 bevy CREDITS.md 无独立
 | 材质运行时编辑 | 无 observer/查询面 | edit_material_on_gltf 真加载后 override 仍是烘焙结果，登记不冒充运行时编辑 |
 
 注：hb_gltf bob_drive 头注旧登记「textures are not
-imported」已被逐节点探针修正为上表口径（整文件丢、
-逐节点保）；bob_drive 头注待真加载线落地后同步修正，
-在此之前以本表为准并登记差异。
+imported」已按逐节点探针修正为上表口径（整文件丢、
+逐节点保）。
 
 ## 程序化等价标注纪律
 
