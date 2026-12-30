@@ -20,9 +20,10 @@
    - The blur itself: bob/project form has no UI layer, no
      BlurRegion/BlurRegionCamera and no Gaussian/box/Kawase/
      bokeh post pass -- all four algorithms blocked, not
-     faked. The 75% region is shown as a frosted glass panel
-     (bob glass preset, real refraction) with the upstream
-     pale border frame, centred in front of the scene.
+     faked. The 75% region is shown as a screen-space
+     rectangle perpendicular to the camera axis (redo
+     line2) with pale alpha wash + 12px-equivalent border
+     frame alpha 0.3 (upstream 0.45 comp.).
    - Feathers control panel (algorithm radios + parameter
      sliders), spin/orbit animation, Hdr/TonyMcMapface:
      interactive/animation/post, blocked/excluded.
@@ -56,18 +57,29 @@ let () =
     (3., 3., 3.) 0.;
   Hb_geometry.sphere_scene (path "sphere_gold.glb") (7.5, 13., 2.6)
     2.0 48 32;
-  (* frosted BlurRegion panel + border frame, in front of scene *)
-  Hb_geometry.box_scene (path "blur_panel.glb") (0., -8.5, 3.93)
-    (6.2, 0.06, 3.5) 0.;
-  (* frame as 4 single-piece parts (verify requirement) *)
-  Hb_geometry.box_scene (path "blur_frame_top.glb")
-    (0., -8.56, 5.75) (6.44, 0.08, 0.14) 0.;
-  Hb_geometry.box_scene (path "blur_frame_bottom.glb")
-    (0., -8.56, 2.11) (6.44, 0.08, 0.14) 0.;
-  Hb_geometry.box_scene (path "blur_frame_left.glb")
-    (-3.17, -8.56, 3.93) (0.14, 0.08, 3.78) 0.;
-  Hb_geometry.box_scene (path "blur_frame_right.glb")
-    (3.17, -8.56, 3.93) (0.14, 0.08, 3.78) 0.;
+  (* BlurRegion panel + border (redo line2): screen-space
+     rectangle, so the panel is perpendicular to the camera
+     axis (0,-14,5.5)->(0,0,1.5): u = screen right,
+     v = screen up (0,0.275,0.962), n = u x v toward camera.
+     Centre on axis at y=-8.5 (z=3.93); size 6.32x3.55 =
+     75% of the 854x480 frame at that depth (fov 45);
+     border 0.118 = 12px at panel scale. Panel is a pale
+     alpha wash (main.rt mat alpha), not dark glass. *)
+  let c = (0., -8.5, 3.93) in
+  let u = (1., 0., 0.) and v = (0., 0.274721, 0.961524)
+  and n = (0., -0.961524, 0.274721) in
+  let add (ax, ay, az) (bx, by, bz) = (ax +. bx, ay +. by, az +. bz) in
+  let mul s (ax, ay, az) = (s *. ax, s *. ay, s *. az) in
+  Hb_geometry.obox_scene (path "blur_panel.glb") c (u, v, n)
+    (3.16, 1.78, 0.03);
+  Hb_geometry.obox_scene (path "blur_frame_top.glb")
+    (add c (mul 1.72 v)) (u, v, n) (3.16, 0.059, 0.035);
+  Hb_geometry.obox_scene (path "blur_frame_bottom.glb")
+    (add c (mul (-1.72) v)) (u, v, n) (3.16, 0.059, 0.035);
+  Hb_geometry.obox_scene (path "blur_frame_left.glb")
+    (add c (mul (-3.10) u)) (u, v, n) (0.059, 1.78, 0.035);
+  Hb_geometry.obox_scene (path "blur_frame_right.glb")
+    (add c (mul 3.10 u)) (u, v, n) (0.059, 1.78, 0.035);
   (* fairy lights: bevy positions -> humanoc, r=0.09 *)
   let fairy =
     [ (-1., 0.4, 7.); (2.8, 0.6, 4.); (-5.8, 0.5, 2.5);
