@@ -125,11 +125,22 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   新暴露：runner shell 为 bash -e，首个失败例直接杀
   整片（shard 3，rc=$? 登记来不及），已给 render/
   summary 步加 set +e + 片末 ok/fail 计数注解。
-- 仍未验项（须看首个跑完的 run）：hb_cli/bob 在
-  runner 上编译、逐例渲染与 verify、16 片总时长与
-  单片 330 分钟上限、artifact 总体积。deploy key
-  无 Actions 日志读权限，run 状态走公开 API，
-  日志细节以 GitHub 页面 / artifact 为准。
+  run 21（c4add65）完成：11 成功 / 6 失败（失败片
+  死于首个失败例），约 27 分钟，15 个 shard artifact
+  已产（5-53MB/片）。run 24（405cedb，含 set +e）
+  首个全量跑完：16/16 分片 success，280 ok / 8 fail
+  / 288 例，summary 按口径变红，17 个 artifact
+  （16 shard + summary）共约 687MB。8 个失败例：
+  motion_blur、depth_of_field（已知 --spp/--no-fast
+  注册表未落地）、clothing、human、human_full、
+  human_rig、human_skin、human_white（日志在
+  artifact/logs/，归各线修，CI 侧已如实登记不中断）。
+- 残余：失败例根因在各线（日志需 artifact 下载/
+  admin 权限，公开 API 只能看注解）；fetch/verify
+  诊断注解保留（公开 API 唯一日志通道）；单片最长
+  约 25 分钟，330 分钟上限充足；artifact 约
+  687MB/run、保留 14 天，注意配额。deploy key 无
+  Actions 日志读权限，run 状态走公开 API。
 
 ## 校准例本地等价台账（2026-12-30，bob 1.4 后）
 
