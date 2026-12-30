@@ -12,14 +12,15 @@
    the arm is shifted 0.02 away from the eye so its near end
    does not sit exactly in the camera plane.
    Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/glb.ml; run with cwd = this directory
+   hb_geometry (tools/hb_geometry.ml -> hb_cli geometry
+   cuboid); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored and regenerated each run. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let () =
-  Glb.write_box "floor.glb" (0., 0., -0.01) (10., 10., 0.02) 0.;
-  Glb.write_box "cube_front.glb" (0., 3., 0.25) (2., 1., 0.5) 0.;
-  Glb.write_box "cube_side.glb" (0.75, 0., 1.75) (2., 1., 0.5) 0.;
-  Glb.write_box "arm.glb" (0.2, 0.27, 0.9) (0.1, 0.5, 0.1) 0.;
+  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (10., 10., 0.02) 0.;
+  Hb_geometry.box_scene "cube_front.glb" (0., 3., 0.25) (2., 1., 0.5) 0.;
+  Hb_geometry.box_scene "cube_side.glb" (0.75, 0., 1.75) (2., 1., 0.5) 0.;
+  Hb_geometry.box_scene "arm.glb" (0.2, 0.27, 0.9) (0.1, 0.5, 0.1) 0.;
   print_endline "first_person_view_model: 4 glb parts written"

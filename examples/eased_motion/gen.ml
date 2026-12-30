@@ -24,10 +24,11 @@
    - True translation: pendulum arc + tilt stand in (above).
    - PointLight intensity/range/shadow-map flags: bob point
      watts tuned for this scale, shadows are bob's own.
-   Parts are GLB via tools/glb.ml; run with cwd = this
+   Parts are GLB via hb_geometry (tools/hb_geometry.ml ->
+   hb_cli geometry cuboid); run with cwd = this
    directory; generated .glb parts are gitignored. This
    script also writes eased_motion.humanoc. *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -64,9 +65,9 @@ clipdecl=eased:5
 |}
 
 let () =
-  Glb.write_box (Filename.concat dir "cube.glb")
+  Hb_geometry.box_scene (Filename.concat dir "cube.glb")
     (0., 0., 2.) (2., 2., 2.) 0.;
-  Glb.write_box (Filename.concat dir "plane.glb")
+  Hb_geometry.box_scene (Filename.concat dir "plane.glb")
     (0., 0., -0.01) (50., 50., 0.02) 0.;
   let swing = asin (6. /. 30.) *. 180. /. pi in
   let oc = open_out (Filename.concat dir "eased_motion.humanoc") in

@@ -7,7 +7,9 @@
    scene -- entity = box/sphere, component = colour/size,
    system = layout/bone-swing motion (rig=custom clip "ecs",
    cosine swing there-and-back over the 5 s video). Parts are
-   GLB via tools/glb.ml (default, not OBJ); generated .glb are
+   GLB via hb_geometry (tools/hb_geometry.ml -> hb_cli
+   geometry cuboid/sphere-uv; default GLB, not OBJ);
+   generated .glb are
    gitignored and regenerated on render. This gen.ml is the
    source of truth: it writes the .glb parts AND run_conditions.humanoc.
    Run with cwd = this directory: ocaml gen.ml
@@ -19,10 +21,9 @@
    - not executed. Swing eases there-and-back over the 5 s video
    - instead of continuous per-frame updates. Text/console output
    - of the upstream example has no bob surface (no UI/text). *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
-let pi = 4.0 *. atan 1.0
 
 (* (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, angle):
    motion 's' static on root, 'z' spin in place, 'x' nod,
@@ -40,27 +41,6 @@ let entities =
     ("input_counter_0", "box", -1.300, -3.100, 0.350, 0.800, 0.800, 0.700, 0.550, 0.900, 0.250, 's', 0.0);
     ("input_counter_1", "box", 0.000, -3.100, 0.700, 0.800, 0.800, 1.400, 0.550, 0.900, 0.250, 's', 0.0);
     ("input_counter_2", "box", 1.300, -3.100, 1.050, 0.800, 0.800, 2.100, 0.550, 0.900, 0.250, 's', 0.0) ]
-
-let write_sphere file (cx, cy, cz) r =
-  let rings = 14 and segs = 20 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let n = (sin t *. cos s, sin t *. sin s, cos t) in
-    let (nx, ny, nz) = n in
-    ((cx +. r *. nx, cy +. r *. ny, cz +. r *. nz), n) in
-  let vertices =
-    List.concat_map (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i)) in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map (fun i ->
-      List.concat_map (fun j ->
-        [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-          (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-        (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i)) in
-  Glb.write (Filename.concat dir file) vertices triangles
 
 let f = Printf.sprintf "%.4g"
 
@@ -102,8 +82,12 @@ let () =
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
     let file = label ^ ".glb" in
-    if shape = "sphere" then write_sphere file (x, y, z) (sx /. 2.)
-    else Glb.write_box (Filename.concat dir file) (x, y, z) (sx, sy, sz) 0.;
+    if shape = "sphere" then
+      Hb_geometry.sphere_scene (Filename.concat dir file)
+        (x, y, z) (sx /. 2.) 20 14
+    else
+      Hb_geometry.box_scene (Filename.concat dir file)
+        (x, y, z) (sx, sy, sz) 0.;
     let bone = if motion = 's' then "root" else "b_" ^ label in
     p "part=%s:%s:matte:%s,%s,%s:%s\n" label file (f r) (f g) (f b) bone)
     entities;
