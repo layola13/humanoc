@@ -17,7 +17,7 @@
    a baked static frame. Bevy Y-up -> bob Z-up
    (x,y,z)->(x,-z,y); the fox faces -Y, camera/light below
    are the upstream values scaled by 1/100 (fox ~1 m).
-   Parts are GLB via tools/glb.ml (AGENTS.md default, not
+   Parts are GLB via tools/hb_geometry.ml (AGENTS.md default, not
    OBJ); generated .glb parts are gitignored. Run with
    cwd = this directory (tools/humanoc.ml does that).
 
@@ -36,79 +36,26 @@
      shadows are bob path tracing's own.
    - animated_ui.rs is UI: excluded per AGENTS.md, not
      implemented (registered here only). *)
-#use "../../tools/glb.ml";;
+#use "../../tools/hb_geometry.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
+
+(* Scene composition (bones/clip/camera/parts) lives in
+   main.rt (Rattle ECS); geometry through hb_geometry:
+   ellipsoid segments + disc + box primitives. *)
+let write_segment file a b r =
+  Hb_geometry.segment_scene (Filename.concat dir file) a b r 16 12
+
+let write_disc file r =
+  Hb_geometry.disc_scene (Filename.concat dir file)
+    (0., 0., -0.01) r 0.02 40
 let pi = 4.0 *. atan 1.0
 
 (* ---------- example configuration ---------- *)
 
-let base = "animated_mesh"
-let character_id = 71
-let topology = "bevy-animated-mesh/1"
-let params_hash = "animated_mesh"
 let ground_circle = false (* false: plane box; true: disc *)
 let mask_colors = false (* colour parts by mask group *)
 let step_puffs = false (* white puffs at the paws *)
-
-let clip_lines =
-  [ "clip=run";
-    "clipdecl=run:1";
-    (* diagonal pairs in antiphase: a swing from a to b is
-       a+(b-a)*(0.5-0.5cos(2pi t/seconds)), so swapping
-       from/to gives the opposite phase *)
-    "clippose=run:frontupper_l:-35,0,0:35,0,0";
-    "clippose=run:frontupper_r:35,0,0:-35,0,0";
-    "clippose=run:hindupper_l:35,0,0:-35,0,0";
-    "clippose=run:hindupper_r:-35,0,0:35,0,0";
-    "clippose=run:frontfore_l:5,0,0:45,0,0";
-    "clippose=run:frontfore_r:45,0,0:5,0,0";
-    "clippose=run:hindlower_l:-40,0,0:-5,0,0";
-    "clippose=run:hindlower_r:-5,0,0:-40,0,0";
-    "clippose=run:spine:-5,0,0:5,0,0";
-    "clippose=run:chest:-4,0,0:4,0,0";
-    "clippose=run:head:7,0,0:-7,0,0";
-    "clippose=run:tail1:0,0,-14:0,0,14";
-    "clippose=run:tail2:0,0,-20:0,0,20" ]
-
-let camera_line = "camera=1.18,-1.75,1.05:0,0,0.3:45"
-
-let light_lines =
-  [ "light=sun:0.55,-0.45,-0.7:1,0.97,0.92:2.6";
-    "light=area:0.6,-2.2,1.8:0,0,0.3:1,1,1:120:2.4,1.6" ]
-
-let project_header = {|
-# Bevy examples/animation/animated_mesh.rs semantic copy
-# (MIT/Apache bevy): skinned fox plays glTF animation 2
-# ("run") on repeat, green ground plane, directional
-# light + ambient 2000, Camera3d (100,100,150)->(0,20,0)
-# fov 45. humanoc form: own quadruped custom skeleton
-# (bob mirrors x_l to x_r) + ellipsoid GLB parts bound
-# per bone, own clip run (bob stretches it over the
-# 150 frames: one stride cycle per 5 s video, gif
-# loops it) really drives bob pose()/bind(). Bevy Y-up
-# -> bob Z-up (x,y,z)->(x,-z,y), upstream camera/light
-# scaled 1/100, fox faces -Y. gen.ml writes this file.
-# BLOCKED / approximation (registered, not faked):
-# - Fox.glb skinned mesh + baked run clip: asset not
-#   vendored, no glTF skin/clip import in project form;
-#   own rig/clip stand in, gait authored not upstream
-#   keyframes.
-# - WorldInstanceReady observer, AnimationPlayer search,
-#   BlendGraph: no asset/player surface offline; clip=
-#   selects the clip, own-clip loop is the repeat.
-# - Ambient 2000 / cascade shadows: area fill + sun
-#   stand in; shadows are bob path tracing's own.
-# - animated_ui.rs: UI, excluded per AGENTS.md, not
-#   implemented (registered here only).
-# Regenerate: (cd examples/animated_mesh && ocaml gen.ml)
-# Run (480p, 5 s video):
-#   ocaml tools/humanoc.ml render --project examples/animated_mesh/animated_mesh.humanoc \
-#     --out build/examples/animated_mesh --fast --size 854x480 \
-#     --frames 150 --fps 30 --render animated_mesh.gif
-|}
-
-(* ---------- fox skeleton (Z up, faces -Y, left +X) ---------- *)
 
 type vec = float * float * float
 
@@ -150,104 +97,6 @@ let mirror (x, y, z) : vec = (-.x, y, z)
 
 (* ---------- ellipsoid segment parts (human_rig form) ---------- *)
 
-let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
-let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
-let scale s (a, b, c) : vec = (s *. a, s *. b, s *. c)
-let dot (a, b, c) (d, e, f) = a *. d +. b *. e +. c *. f
-let cross (a, b, c) (d, e, f) : vec =
-  (b *. f -. c *. e, c *. d -. a *. f, a *. e -. b *. d)
-let norm v =
-  let l = sqrt (dot v v) in
-  if l < 1e-12 then failwith "degenerate segment axis"
-  else scale (1. /. l) v
-let mid a b = scale 0.5 (add a b)
-
-let write_segment file a b r =
-  let centre = mid a b in
-  let axis = sub b a in
-  let half = sqrt (dot axis axis) /. 2. in
-  let u = if half < 1e-9 then (0., 0., 1.) else norm axis in
-  let seed = if abs_float (dot u (0., 0., 1.)) > 0.9
-    then (1., 0., 0.) else (0., 0., 1.) in
-  let v = norm (cross seed u) in
-  let w = cross u v in
-  let axial = if half < 1e-9 then r else half +. r *. 0.7 in
-  let rings = 12 and segs = 16 in
-  let vertex i j =
-    let t = pi *. float i /. float rings in
-    let s = 2. *. pi *. float j /. float segs in
-    let radial = add (scale (cos s) v) (scale (sin s) w) in
-    let pos =
-      add centre
-        (add (scale (cos t *. axial) u)
-           (scale (sin t *. r) radial))
-    in
-    let normal =
-      norm (add (scale (cos t /. axial) u)
-              (scale (sin t /. r) radial))
-    in
-    (pos, normal)
-  in
-  let vertices =
-    List.concat_map
-      (fun i -> List.init segs (fun j -> vertex i j))
-      (List.init (rings + 1) (fun i -> i))
-  in
-  let idx i j = i * segs + (j mod segs) in
-  let triangles =
-    List.concat_map
-      (fun i ->
-         List.concat_map
-           (fun j ->
-              [ (idx i j, idx (i + 1) j, idx (i + 1) (j + 1));
-                (idx i j, idx (i + 1) (j + 1), idx i (j + 1)) ])
-           (List.init segs (fun j -> j)))
-      (List.init rings (fun i -> i))
-  in
-  Glb.write (Filename.concat dir file) vertices triangles
-
-(* flat cylinder (Circle ground) top at z=0, radius r,
-   watertight so verify passes *)
-let write_disc file r =
-  let segs = 40 and h = 0.02 in
-  let rim z nz =
-    List.init segs (fun j ->
-        let s = 2. *. pi *. float j /. float segs in
-        ((r *. cos s, r *. sin s, z), (0., 0., nz)))
-  in
-  let side =
-    List.init segs (fun j ->
-        let s = 2. *. pi *. float j /. float segs in
-        let n = (cos s, sin s, 0.) in
-        [ ((r *. cos s, r *. sin s, 0.), n);
-          ((r *. cos s, r *. sin s, -.h), n) ])
-    |> List.concat
-  in
-  (* vertices: 0 top centre, 1 bottom centre, then top rim,
-     bottom rim, side pairs *)
-  let vertices =
-    ((0., 0., 0.), (0., 0., 1.))
-    :: ((0., 0., -.h), (0., 0., -1.))
-    :: rim 0. 1. @ rim (-.h) (-1.) @ side
-  in
-  let top j = 2 + (j mod segs) in
-  let bot j = 2 + segs + (j mod segs) in
-  let side_top j = 2 + 2 * segs + 2 * (j mod segs) in
-  let side_bot j = side_top j + 1 in
-  let triangles =
-    List.concat_map
-      (fun j ->
-         [ (0, top j, top (j + 1));
-           (1, bot (j + 1), bot j);
-           (side_top j, side_bot j, side_bot (j + 1));
-           (side_top j, side_bot (j + 1), side_top (j + 1)) ])
-      (List.init segs (fun j -> j))
-  in
-  Glb.write (Filename.concat dir file) vertices triangles
-
-(* ---------- parts table ---------- *)
-
-(* name, segment a, segment b, radius, colour, bind bone *)
 type part = string * vec * vec * float * vec * string
 
 let orange = (0.85, 0.42, 0.13)
@@ -336,8 +185,6 @@ let parts : part list =
 
 (* ---------- write parts + project ---------- *)
 
-let fmt (x, y, z) = Printf.sprintf "%.6g,%.6g,%.6g" x y z
-
 let () =
   List.iter
     (fun (name, a, b, r, _, _) ->
@@ -345,34 +192,6 @@ let () =
     parts;
   if ground_circle then write_disc "ground.glb" 1.9
   else
-    Glb.write_box (Filename.concat dir "ground.glb")
+    Hb_geometry.box_scene (Filename.concat dir "ground.glb")
       (0., 0., -0.011) (30., 30., 0.02) 0.;
-  let oc = open_out (Filename.concat dir (base ^ ".humanoc")) in
-  let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
-  output_string oc
-    (String.sub project_header 1
-       (String.length project_header - 1));
-  line "schema=humanoc-project/1";
-  line "character_id=%d" character_id;
-  line "topology=%s" topology;
-  line "params_hash=%s" params_hash;
-  line "height=1.04";
-  line "rig=custom";
-  line "ground=false";
-  List.iter
-    (fun (name, parent, head, tail) ->
-       line "bone=%s:%s:%s:%s" name parent (fmt head)
-         (fmt tail))
-    bones;
-  List.iter (line "%s") clip_lines;
-  line "%s" camera_line;
-  List.iter (line "%s") light_lines;
-  line "part=ground:ground.glb:matte:0.3,0.5,0.3:root";
-  List.iter
-    (fun (name, _, _, _, colour, bone) ->
-       line "part=%s:%s.glb::%s:%s" name name (fmt colour)
-         bone)
-    parts;
-  close_out oc;
-  Printf.printf "%s: %d parts + %s.humanoc written\n" base
-    (List.length parts + 1) base
+  print_endline "animated_mesh: glb parts written (scene in main.rt)"
