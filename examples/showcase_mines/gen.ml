@@ -57,12 +57,41 @@ let write_piece path = function
       Hb_geometry.cylinder_scene path centre r h 24
   | Prism (pts, y0, y1) -> Hb_geometry.prism_scene path pts y0 y1
 
+(* Remove <prefix>_NNN.glb with NNN >= keep: numbering from an
+   older gen (different part count) must not linger and get staged
+   beside the extract, masking a missing/renumbered part. *)
+let remove_stale_split prefix keep =
+  let pre = prefix ^ "_" in
+  Array.iter (fun f ->
+    if String.length f > String.length pre + 4
+       && String.sub f 0 (String.length pre) = pre
+       && Filename.check_suffix f ".glb" then begin
+      let num =
+        String.sub f (String.length pre)
+          (String.length f - String.length pre - 4) in
+      match int_of_string_opt num with
+      | Some i when i >= keep ->
+          Sys.remove (Filename.concat dir f)
+      | _ -> ()
+    end) (Sys.readdir dir)
+
 let write_mesh file m =
   let prefix =
     if Filename.check_suffix file ".glb"
     then Filename.chop_suffix file ".glb" else file in
   let pieces = List.rev m.pieces in
+  if pieces = [] then
+    failwith ("write_mesh " ^ file
+              ^ ": empty mesh would register a part with no GLB");
   split_registry := (prefix, List.length pieces) :: !split_registry;
+  (* A split mesh owns only <prefix>_NNN.glb; drop a stale unsplit
+     <prefix>.glb from an older gen so staging copies exactly the
+     referenced parts (no masked missing/renumbered GLB). *)
+  if List.length pieces > 1 then begin
+    let stale = Filename.concat dir file in
+    if Sys.file_exists stale then Sys.remove stale
+  end;
+  remove_stale_split prefix (List.length pieces);
   List.iteri (fun i piece ->
     let name =
       if List.length pieces = 1 then file
@@ -74,13 +103,33 @@ let parts = ref []
 let part name mat (r, g, b) bone =
   let count =
     try List.assoc name !split_registry with Not_found -> 1 in
-  if count <= 1 then
+  if count = 0 then
+    failwith ("part " ^ name ^ ": zero pieces, no GLB generated");
+  if count = 1 then
     parts := (name, mat, r, g, b, bone) :: !parts
   else
     for i = count - 1 downto 0 do
       parts := (Printf.sprintf "%s_%03d" name i, mat, r, g, b, bone)
         :: !parts
     done
+
+(* Deterministic splitmix64 stream (bloom_3d / decal precedent),
+   seeded 20261230. OCaml Random draws are version-dependent: gen.ml run
+   under another OCaml rewrote the .humanoc with different values
+   and broke Extract equivalence against main.rt. This explicit
+   stream is identical on every OCaml; main.rt freezes its draws
+   (%.4g) in the same order. *)
+let rng_state = ref 20261230L
+let rand01 () =
+  let open Int64 in
+  rng_state := add !rng_state 0x9E3779B97F4A7C15L;
+  let h = ref !rng_state in
+  h := mul (logxor !h (shift_right_logical !h 30)) 0xBF58476D1CE4E5B9L;
+  h := mul (logxor !h (shift_right_logical !h 27)) 0x94D049BB133111EBL;
+  h := logxor !h (shift_right_logical !h 31);
+  float_of_int (to_int (logand !h 0xffffffL)) /. 16777216.
+let rand_float bound = bound *. rand01 ()
+let rand_int bound = int_of_float (float bound *. rand01 ())
 
 let project_header = {|
 # Bevy examples/showcase/mines.rs (MIT/Apache upstream),
@@ -104,12 +153,11 @@ let project_header = {|
 |}
 
 let () =
-  Random.init 20261230;
   let w = 20 and h = 15 and nmines = 50 in
   let mined = Array.make_matrix h w false in
   let placed = ref 0 in
   while !placed < nmines do
-    let x = Random.int w and y = Random.int h in
+    let x = rand_int w and y = rand_int h in
     if not mined.(y).(x) then begin mined.(y).(x) <- true; incr placed end
   done;
   let adjacent x y =
@@ -196,14 +244,27 @@ let () =
   part "open_tiles" "matte" (0.05, 0.3, 0.08) (Some "scene");
   let pip_colors =
     [ (1., 1., 0.); (1., 0.647, 0.); (1., 0.271, 0.); (1., 0., 0.) ] in
+  (* A danger class with no revealed cell (e.g. no adjacent >= 4)
+     has no pips: skip it entirely instead of registering a part
+     whose GLB is never generated. Same for flags if none placed. *)
   List.iteri (fun k color ->
     let name = Printf.sprintf "pips_%d" (k + 1) in
-    write_mesh (name ^ ".glb") pips.(k);
-    part name "neon" color (Some "scene")) pip_colors;
-  write_mesh "flag_poles.glb" poles;
-  part "flag_poles" "matte" (0.9, 0.9, 0.9) (Some "flags");
-  write_mesh "flags.glb" flags;
-  part "flags" "plastic" (0.9, 0.1, 0.1) (Some "flags");
+    if pips.(k).pieces <> [] then begin
+      write_mesh (name ^ ".glb") pips.(k);
+      part name "neon" color (Some "scene")
+    end else begin
+      remove_stale_split name 0;
+      let stale = Filename.concat dir (name ^ ".glb") in
+      if Sys.file_exists stale then Sys.remove stale
+    end) pip_colors;
+  if poles.pieces <> [] then begin
+    write_mesh "flag_poles.glb" poles;
+    part "flag_poles" "matte" (0.9, 0.9, 0.9) (Some "flags")
+  end;
+  if flags.pieces <> [] then begin
+    write_mesh "flags.glb" flags;
+    part "flags" "plastic" (0.9, 0.1, 0.1) (Some "flags")
+  end;
   let oc = open_out (Filename.concat dir "showcase_mines.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   output_string oc

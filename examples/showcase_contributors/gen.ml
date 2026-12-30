@@ -55,12 +55,41 @@ let write_piece path = function
       Hb_geometry.cylinder_scene path centre r h 24
   | Prism (pts, y0, y1) -> Hb_geometry.prism_scene path pts y0 y1
 
+(* Remove <prefix>_NNN.glb with NNN >= keep: numbering from an
+   older gen (different part count) must not linger and get staged
+   beside the extract, masking a missing/renumbered part. *)
+let remove_stale_split prefix keep =
+  let pre = prefix ^ "_" in
+  Array.iter (fun f ->
+    if String.length f > String.length pre + 4
+       && String.sub f 0 (String.length pre) = pre
+       && Filename.check_suffix f ".glb" then begin
+      let num =
+        String.sub f (String.length pre)
+          (String.length f - String.length pre - 4) in
+      match int_of_string_opt num with
+      | Some i when i >= keep ->
+          Sys.remove (Filename.concat dir f)
+      | _ -> ()
+    end) (Sys.readdir dir)
+
 let write_mesh file m =
   let prefix =
     if Filename.check_suffix file ".glb"
     then Filename.chop_suffix file ".glb" else file in
   let pieces = List.rev m.pieces in
+  if pieces = [] then
+    failwith ("write_mesh " ^ file
+              ^ ": empty mesh would register a part with no GLB");
   split_registry := (prefix, List.length pieces) :: !split_registry;
+  (* A split mesh owns only <prefix>_NNN.glb; drop a stale unsplit
+     <prefix>.glb from an older gen so staging copies exactly the
+     referenced parts (no masked missing/renumbered GLB). *)
+  if List.length pieces > 1 then begin
+    let stale = Filename.concat dir file in
+    if Sys.file_exists stale then Sys.remove stale
+  end;
+  remove_stale_split prefix (List.length pieces);
   List.iteri (fun i piece ->
     let name =
       if List.length pieces = 1 then file
@@ -72,7 +101,9 @@ let parts = ref []
 let part name mat (r, g, b) bone =
   let count =
     try List.assoc name !split_registry with Not_found -> 1 in
-  if count <= 1 then
+  if count = 0 then
+    failwith ("part " ^ name ^ ": zero pieces, no GLB generated");
+  if count = 1 then
     parts := (name, mat, r, g, b, bone) :: !parts
   else
     for i = count - 1 downto 0 do
@@ -90,6 +121,24 @@ let hsl h s l =
     else if h < 3. then (0., c, x) else if h < 4. then (0., x, c)
     else if h < 5. then (x, 0., c) else (c, 0., x) in
   (r +. m, g +. m, b +. m)
+
+(* Deterministic splitmix64 stream (bloom_3d / decal precedent),
+   seeded 10223163. OCaml Random draws are version-dependent: gen.ml run
+   under another OCaml rewrote the .humanoc with different values
+   and broke Extract equivalence against main.rt. This explicit
+   stream is identical on every OCaml; main.rt freezes its draws
+   (%.4g) in the same order. *)
+let rng_state = ref 10223163L
+let rand01 () =
+  let open Int64 in
+  rng_state := add !rng_state 0x9E3779B97F4A7C15L;
+  let h = ref !rng_state in
+  h := mul (logxor !h (shift_right_logical !h 30)) 0xBF58476D1CE4E5B9L;
+  h := mul (logxor !h (shift_right_logical !h 27)) 0x94D049BB133111EBL;
+  h := logxor !h (shift_right_logical !h 31);
+  float_of_int (to_int (logand !h 0xffffffL)) /. 16777216.
+let rand_float bound = bound *. rand01 ()
+let rand_int bound = int_of_float (float bound *. rand01 ())
 
 let project_header = {|
 # Bevy examples/showcase/contributors.rs (MIT/Apache
@@ -111,15 +160,14 @@ let project_header = {|
 |}
 
 let () =
-  Random.init 10223163;
   let nballs = 24 in
   let bones = ref [] in
   for k = 0 to nballs - 1 do
-    let x = -5.6 +. Random.float 11.2 in
-    let z = -2.6 +. Random.float 5.4 in
-    let hue = Random.float 360. in
+    let x = -5.6 +. rand_float 11.2 in
+    let z = -2.6 +. rand_float 5.4 in
+    let hue = rand_float 360. in
     let selected = k = 0 in
-    let y = if selected then -0.7 else Random.float 0.8 -. 0.4 in
+    let y = if selected then -0.7 else rand_float 0.8 -. 0.4 in
     let name = Printf.sprintf "ball_%02d" k in
     let m = new_mesh () in
     add_ellipsoid m (x, y, z) (0.375, 0.375, 0.375);
@@ -129,7 +177,7 @@ let () =
     let color =
       if selected then hsl hue 0.9 0.7 else hsl hue 0.3 0.2 in
     part name "plastic" color (Some name);
-    let amp = 4. +. Random.float 5. in
+    let amp = 4. +. rand_float 5. in
     let amp = if k mod 2 = 0 then amp else -.amp in
     bones := (name, x, z, amp) :: !bones
   done;

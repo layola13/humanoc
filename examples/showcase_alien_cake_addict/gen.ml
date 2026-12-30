@@ -66,12 +66,41 @@ let write_piece path = function
       Hb_geometry.cylinder_scene path centre r h 24
   | Prism (pts, y0, y1) -> Hb_geometry.prism_scene path pts y0 y1
 
+(* Remove <prefix>_NNN.glb with NNN >= keep: numbering from an
+   older gen (different part count) must not linger and get staged
+   beside the extract, masking a missing/renumbered part. *)
+let remove_stale_split prefix keep =
+  let pre = prefix ^ "_" in
+  Array.iter (fun f ->
+    if String.length f > String.length pre + 4
+       && String.sub f 0 (String.length pre) = pre
+       && Filename.check_suffix f ".glb" then begin
+      let num =
+        String.sub f (String.length pre)
+          (String.length f - String.length pre - 4) in
+      match int_of_string_opt num with
+      | Some i when i >= keep ->
+          Sys.remove (Filename.concat dir f)
+      | _ -> ()
+    end) (Sys.readdir dir)
+
 let write_mesh file m =
   let prefix =
     if Filename.check_suffix file ".glb"
     then Filename.chop_suffix file ".glb" else file in
   let pieces = List.rev m.pieces in
+  if pieces = [] then
+    failwith ("write_mesh " ^ file
+              ^ ": empty mesh would register a part with no GLB");
   split_registry := (prefix, List.length pieces) :: !split_registry;
+  (* A split mesh owns only <prefix>_NNN.glb; drop a stale unsplit
+     <prefix>.glb from an older gen so staging copies exactly the
+     referenced parts (no masked missing/renumbered GLB). *)
+  if List.length pieces > 1 then begin
+    let stale = Filename.concat dir file in
+    if Sys.file_exists stale then Sys.remove stale
+  end;
+  remove_stale_split prefix (List.length pieces);
   List.iteri (fun i piece ->
     let name =
       if List.length pieces = 1 then file
@@ -83,13 +112,33 @@ let parts = ref []
 let part name mat (r, g, b) bone =
   let count =
     try List.assoc name !split_registry with Not_found -> 1 in
-  if count <= 1 then
+  if count = 0 then
+    failwith ("part " ^ name ^ ": zero pieces, no GLB generated");
+  if count = 1 then
     parts := (name, mat, r, g, b, bone) :: !parts
   else
     for i = count - 1 downto 0 do
       parts := (Printf.sprintf "%s_%03d" name i, mat, r, g, b, bone)
         :: !parts
     done
+
+(* Deterministic splitmix64 stream (bloom_3d / decal precedent),
+   seeded 19878367. OCaml Random draws are version-dependent: gen.ml run
+   under another OCaml rewrote the .humanoc with different values
+   and broke Extract equivalence against main.rt. This explicit
+   stream is identical on every OCaml; main.rt freezes its draws
+   (%.4g) in the same order. *)
+let rng_state = ref 19878367L
+let rand01 () =
+  let open Int64 in
+  rng_state := add !rng_state 0x9E3779B97F4A7C15L;
+  let h = ref !rng_state in
+  h := mul (logxor !h (shift_right_logical !h 30)) 0xBF58476D1CE4E5B9L;
+  h := mul (logxor !h (shift_right_logical !h 27)) 0x94D049BB133111EBL;
+  h := logxor !h (shift_right_logical !h 31);
+  float_of_int (to_int (logand !h 0xffffffL)) /. 16777216.
+let rand_float bound = bound *. rand01 ()
+let rand_int bound = int_of_float (float bound *. rand01 ())
 
 let project_header = {|
 # Bevy examples/showcase/alien_cake_addict.rs (MIT/Apache
@@ -113,13 +162,12 @@ let project_header = {|
 |}
 
 let () =
-  Random.init 19878367;
   (* board: 14 x 21 tiles, checker two merged meshes *)
   let board_a = new_mesh () and board_b = new_mesh () in
   let heights = Array.make_matrix 21 14 0. in
   for j = 0 to 20 do
     for i = 0 to 13 do
-      let h = Random.float 0.2 -. 0.1 in
+      let h = rand_float 0.2 -. 0.1 in
       heights.(j).(i) <- h;
       let m = if (i + j) mod 2 = 0 then board_a else board_b in
       add_box m (float i -. 6.5, float j -. 10., h -. 0.3)
