@@ -17,30 +17,55 @@ examples_rattle/hb_example_host/  示例侧共享 host crate
 crates/hb_ecs  World/Registry    crates/hb_app  HumanApp/schedule
 crates/hb_plugins_bob            parse_project / pipe_writer（唯一 .pipe 写者）
         │ OCaml 胶水（Rattle 无 subprocess API）
-examples_rattle/build_example.ml 编译 -> Extract -> 等价 diff -> 暂存 GLB
-tools/humanoc.ml render          hb_cli build-pipe -> bob eval -> verify
+tools/humanoc.ml example         统一入口：编译框架+bob -> 下两行 -> verify
+tools/build.ml hb_cli|bob        OCaml 直接编译 Bevy 框架与 bob 本体
+examples_rattle/build_example.ml 编译 main.rt -> Extract -> 等价 diff -> 暂存 GLB
+tools/humanoc.ml render          hb_cli build-pipe -> bob eval（视频参数）-> verify
 ```
 
 旗舰例：`examples/3d_scene/main.rt`、`examples/cornell/main.rt`、
 `examples/bloom_3d/main.rt`（100 细胞 + backdrop + bloom）。
 
-## 一条命令验收
+## 一条命令验收（OCaml 驱动链）
+
+统一入口是 `tools/humanoc.ml example`：OCaml 直接编译 Bevy
+框架与 bob 本体、编译示例 `main.rt`、运行 Extract、spawn bob
+并传递视频参数、verify，一条链走完，不假设任何预编译二进制：
 
 ```sh
-ocaml examples_rattle/build_example.ml 3d_scene --render
-ocaml examples_rattle/build_example.ml cornell --render
-ocaml examples_rattle/build_example.ml bloom_3d --render
-ocaml examples_rattle/build_example.ml 3d_scene --selftest   # 负向探针
+ocaml tools/humanoc.ml example 3d_scene --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example cornell            # 默认即 854x480/150/30
+ocaml tools/humanoc.ml example bloom_3d --out build/examples_rattle_render/bloom_3d
 ```
 
-每步 fail-loud：rattle `--unproved` 编译示例 crate → 运行示例
-（Startup spawn、Extract 写 `build/examples_rattle/<name>/<name>.humanoc`
-与 `mount.pipe`）→ Extract 与仓内已提交 `.humanoc` 非注释行逐行
-等价 diff（顺序敏感）→ `gen.ml` 再生 GLB 并暂存到 Extract 旁 →
-`tools/humanoc.ml render` 渲染 **Extract 出的**项目（不是仓内那份）
-854x480、150 帧、30fps，driver 的 `verify ok` 为 bob 证据。
-生成物（`.humanoc` Extract、`.pipe`、GLB、gif）全在 `build/`，
-不进仓（AGENTS.md）。
+链上三段（每段打印、fail-loud，任一段红即停，不拿旧二进制/
+旧 gif 冒充新证据）：
+
+1. `ocaml tools/build.ml hb_cli` — Rattle `--unproved` 编译全部
+   hb Bevy 框架 crate → `build/hb_cli`；
+2. `ocaml tools/build.ml bob` — 同样直接编译 `bob/` submodule
+   （`bob/src/main.rt` + `kernel` + `heap:pool`，即其
+   BUILD.bazel 的依赖图）→ `build/bob`，不用预编译 slabob；
+3. `ocaml examples_rattle/build_example.ml <name> --render
+   --size/--frames/--fps …` — 编译 `main.rt` → 运行示例
+   （Startup spawn、Extract 写
+   `build/examples_rattle/<name>/<name>.humanoc` 与
+   `mount.pipe`）→ Extract 与仓内已提交 `.humanoc` 非注释行
+   逐行等价 diff（顺序敏感）→ `gen.ml` 再生 GLB 并暂存到
+   Extract 旁 → `tools/humanoc.ml render` 渲染 **Extract 出的**
+   项目（不是仓内那份），把 `--size/--frames/--fps` 传给
+   `bob eval`，driver 的 `verify ok` 为 bob 证据，gif 落
+   `build/examples_rattle_render/<name>/<name>.gif`（或 `--out`）。
+
+视频参数在编译前校验（坏尺寸/帧数/fps 大声失败、退出码非零，
+不进渲染才发现）；`--frames` 必须 >1（example 产视频）。
+显式 `--bob PATH`/`--hb-cli PATH` 是覆盖：该组件不编译且
+打印跳过，不静默；`--skip-build` 跳过两段编译用预编译二进制
+（隔离验证时用，须明示）。`build_example.ml` 单独跑仍可用
+（`--render/--selftest/--size/--frames/--fps/--bob/--hb-cli/
+--out`），但不编译框架/bob——验收口径以统一入口为准。
+生成物（hb_cli、bob、Extract `.humanoc`、`.pipe`、GLB、gif）
+全在 `build/`，不进仓（AGENTS.md）。
 
 ## 示例形态（迁移模板）
 
@@ -140,3 +165,75 @@ rig=none、camera、lights、bloom、background、parts，parts/lights
   hb_render extract_world 等，2026-12-30 观察到未提交改动）：
   G1/G2 可能被其修复；host 桥接在修复落地并验证后再拆，
   不预先假设新 API。
+
+## 迁移台账：C 组（skybox / spotlight / tonemapping / rect_light）
+
+2026-12-30。验收一律经 OCaml 驱动链（OCaml 直接编译 Bevy
+框架 + bob 本体 + 示例 `main.rt`，Extract 后把视频参数
+854x480 / 150 帧 / 30fps 传给 bob eval，verify 收尾），逐例
+驱动命令：
+
+```sh
+ocaml tools/humanoc.ml example skybox      --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example spotlight   --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example tonemapping --size 854x480 --frames 150 --fps 30
+ocaml tools/humanoc.ml example rect_light  --size 854x480 --frames 150 --fps 30
+```
+
+- **rect_light**（`examples/rect_light/main.rt`）：统一入口
+  exit 0；`equivalence ok`（10 语义行逐行一致）；
+  `video params: --size 854x480 --frames 150 --fps 30 (5.00s)
+  -> bob eval`；`verify ok (2 parts, 2 lights)`；gif
+  `build/examples_rattle_render/rect_light/rect_light.gif`。
+  host 负向探针 6/6。blocked 沿用已提交口径：RectLight
+  range 20 无 area 形态、粗糙度键调/gizmo/FreeCamera/UI
+  排除（见 main.rt 头注）。
+- **spotlight**（`examples/spotlight/main.rt`，40 立方散布在
+  setup 内复刻 gen.ml 的 MMIX LCG 同种子同抽取序，标记/灯
+  4x4 网格循环）：统一入口 exit 0；`equivalence ok`
+  （96 语义行）；同上 video params 行；
+  `verify ok (73 parts, 17 lights)`；gif
+  `build/examples_rattle_render/spotlight/spotlight.gif`。
+  host 负向探针 9/9。blocked 沿用已提交口径：16 SpotLight
+  锥角/sway/阴影图语义未落地（area 灯近似，不冒充 spot）、
+  ChaCha8 精确序列未复刻、emissive/Hdr/UI/移动排除。
+- **skybox**（`examples/skybox/main.rt`，28 渐变带
+  horizon->zenith t^0.75 + 双山脊/雪帽/松树循环，色值按
+  gen.ml 公式 round3）：统一入口 exit 1，停在等价 diff
+  （65 行不同，见下 blocked）；数值等价核查（语义行按
+  `:=,` 切 token、数值 token 按 float 比较）94 行
+  numeric diff = 0。渲染证据经同一 OCaml 驱动的 render
+  段对 Extract 项目取得：
+  `ocaml tools/humanoc.ml render --project
+  build/examples_rattle/skybox/skybox.humanoc --out
+  build/examples_rattle_render/skybox --fast --size 854x480
+  --frames 150 --fps 30 --render skybox.gif`
+  -> `verify ok (86 parts, 2 lights)`，gif 同目录
+  `skybox.gif`。host 负向探针 9/9。blocked：cubemap 照片/
+  压缩格式轮换/TAA/SSAO/FreeCamera 沿用已提交口径；
+  gen.ml 仍写 skybox.humanoc（冗余，删除是后续小节）。
+- **tonemapping**（`examples/tonemapping/main.rt`，9 条曲线
+  在 setup 内复刻 gen.ml 公式：Linear/Reinhard/
+  ReinhardLuminance/Khronos 精确式、ACES Narkowicz、AgX/
+  SomewhatBoring/Tony/BlenderFilmic sigmoid 近似，含推荐
+  曝光与 AgX 饱和，色值 round3）：统一入口 exit 1，停在
+  等价 diff（56 行不同，见下 blocked）；数值等价核查
+  152 行 numeric diff = 0。渲染证据同 skybox 方式经
+  `tools/humanoc.ml render`（同视频参数）对 Extract 项目：
+  `verify ok (144 parts, 2 lights)`，gif
+  `build/examples_rattle_render/tonemapping/tonemapping.gif`。
+  host 负向探针 11/11。blocked：HDR 管线/自定义 shader/
+  glTF 纹理/fog/按键切换/场景 3 沿用已提交口径；gen.ml
+  仍写 tonemapping.humanoc（冗余，删除是后续小节）。
+
+**C 组 blocked（等价 diff 形态，非语义差异）**：skybox /
+tonemapping 的已提交 `.humanoc` 由 gen.ml 以 `%.3f` 写色值
+（`0.840,0.890,0.950`、`1.000`），host Extract 的
+`fmt_num` 去尾零（`0.84,0.89,0.95`、`1`），
+`build_example.ml` 的逐行字符串 diff 因此红，统一入口在
+渲染前停（fail-loud 正确，但挡住真等价例）。两例数值等价
+已证（上），bob 真渲染 verify 已过。修复不在本组路径内，
+候选：`build_example.ml` diff 做数值归一（推荐，gen.ml
+再生仍写 `%.3f`，改已提交文件会被再生覆盖），或 host
+`fmt_num` 改固定三位小数（会影响已迁例的等价面，须全量
+复核）。修复后两例应以统一入口重跑验收再记 exit 0。
