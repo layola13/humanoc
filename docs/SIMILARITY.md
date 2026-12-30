@@ -329,17 +329,17 @@ depth_to_texture 88）。历史演进：初评 0
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | animated_mesh | 35 | 27 | 28 | 90 | 复评（2026-12-30 真狐狸重做，旧代理分 90 作废重评）：真 Fox.glb 节点 preset=gltf（钉版 size/MD5 校验、CC0+CC-BY credit 登记 docs/GLTF_ASSETS.md）替代程序化椭球代理狐、绿平面满幅+原版机位（cm→m 等比）、sun 10 校准（10000/998）+ambient area fill+exposure -0.5，854×480 本地 bob 单帧 verify ok、Extract 等价 ok。残差：skin/animation 2「run」clip 未导入（bind pose 站立 vs 原版奔跑，构图扣分）、observer/AnimationPlayer/BlendGraph blocked、150 帧待 Action；未与原图像素并排，±5，90 为目检估计 |
-| animated_mesh_control | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 横图重做，初评 78）：同 animated_mesh（横图、ClearColor 深底、sun 5 校准补偿、绿平面橙狐）。残差：代理狐、控制 UI 排除；未与原图像素并排，±5 |
-| animated_mesh_events | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：机位拉近狐主体占比回原版、area 80→35 减绿盘冲洗。残差：足部白球事件标记、代理狐≠真 Fox；未与原图像素并排，±5 |
+| animated_mesh_control | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧代理分作废重评）：真 Fox.glb preset=gltf 钉版校验替代椭球代理狐、绿平面满幅+原版机位、sun 10（10000/998）+area ambient+exposure -0.5，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/Run-Walk-Survey clip 未导入（bind pose vs 原版奔跑）、键盘控制/Text UI blocked/排除；未与原图像素并排，±5，90 为目检估计 |
+| animated_mesh_events | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧代理分作废重评）：真 Fox.glb preset=gltf 钉版校验替代代理狐+白球标记、绿平面满幅+原版机位、sun 10（10000/998）+area ambient，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/run clip、Step 事件/粒子 blocked（bind pose、无粒子）；未与原图像素并排，±5，90 为目检估计 |
 | animated_transform | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：相机对准行星+卫星对居中（原主体偏右、左半空）、area fill 160、point 501W 校准（500000 lm/998）、ClearColor 深底。残差：平移方路径/缩放脉冲 blocked（圆轨道摆动近似）；未与原图像素并排，±5 |
 | animation_events | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 80→90）：相机居中双面板完整入画（原 bye 切边）、HELLO/BYE 描边字绑骨随面板摆动、纯黑底+bloom 0.4（原版 Bloom NATURAL）。残差：Text2d 真字形/observer/opacity fade blocked（描边字 stand-in）、双面板同框非原版单文本交替；未与原图像素并排，±5 |
-| animation_masks | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机拉近分色狐居中占幅（耳完整入画）、绿盘+ClearColor 深底、point 100W（1e7 lm/998 按 1/10 尺度折算）。残差：mask 分组色为可视化偏离（原版狐纹理）、additive blend/UI blocked、真 Fox 资产 blocked；未与原图像素并排，±5 |
-| blend_graph | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：机位回正狐居中放大、area fill 500→900 抬黑影、point 10020W 校准保留。残差：代理狐≠真 Fox、blend 权重 UI 排除；未与原图像素并排，±5 |
+| animation_masks | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧分色代理分作废重评）：真 Fox.glb preset=gltf scale 0.07+Circle(7) 绿盘、原版机位 (-15,10,20)、point 10020W（1e7/998）+area ambient、ClearColor 深底，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/clips、mask/additive blend/radio UI blocked/排除（bind pose vs 原版奔跑）；未与原图像素并排，±5，90 为目检估计 |
+| blend_graph | 36 | 27 | 27 | 90 | 复评（2026-12-30 真资产复查A，旧代理分作废重评）：真 Fox.glb preset=gltf scale 0.07+Circle(7)、原版机位 (-10,5,13)、point 10020W（1e7/998）+area ambient，Fox.blendgraph.ron 钉版抓取校验，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/clips、blend 执行/ron load-save/feathers UI blocked/排除；未与原图像素并排，±5，90 为目检估计 |
 | color_animation | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 86→90）：clip 起始相位改 t=0.5 中心（frame0 六色块竖列正立居中、原倾斜切底）、相机居中拉远六行全入画、ClearColor 深底。残差：逐帧颜色动画/真平移 blocked（t=0.5 色烘焙、摆动半程登记）、Camera2d 排除；未与原图像素并排，±5 |
-| custom_skinned_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机对准十条彩色弯折条带列居中完整入画、area 1800 ambient stand-in（原版 ambient 3000）提亮、ClearColor 深底。残差：uv_checker 纹理/真蒙皮权重近似、scale/平移关节 blocked；未与原图像素并排，±5 |
+| custom_skinned_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 真资产复查A）：真 uv_checker_bw.png 钉版校验 texture= 挂十条彩色弯折条带（boxed tscale=1）、area 1800 ambient stand-in、ClearColor 深底，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：精确 UV/ChaCha8 颜色/真权重近似、scale/平移关节 blocked；未与原图像素并排，±5 |
 | eased_motion | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 46；线3 横图重渲复评维持 90）：854×480 横图橙立方入画、point 10020W（1e7 lm/998）、ClearColor background 1.35。残差：Cubic/Elastic ease 与双时长 blocked、钟摆倾斜；未与原图像素并排，±5 |
 | easing_functions | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机回网格中心（原左裁+下半空）42 曲线网格满宽居中完整入画、ClearColor 深底、Hsla 列色同原版公式。残差：函数名标签缺席（Text2d blocked）、进度点动画冻结 now=0.5；未与原图像素并排，±5 |
-| morph_targets | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：相机居中紫脸占满画面、sun 5 校准补偿+area 220、ClearColor 深底。残差：非真 MorphStressTest glTF、morph 权重动画以切片摆动近似、真 morph 权重 blocked；未与原图像素并排，±5 |
+| morph_targets | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧紫球代理分作废重评）：真 MorphStressTest.gltf 两 primitive preset=gltf（八色条+底板、原材质纹理）、原版机位 (3,2.1,10.2)、sun 10（10000/998）+area ambient、ClearColor 深底，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：morph targets/TheWave weights 未导入（base 几何、条高静态）、主体占比小同原版机位；未与原图像素并排，±5，90 为目检估计 |
 
 ### camera 类（10 例）
 

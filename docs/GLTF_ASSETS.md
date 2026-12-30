@@ -96,6 +96,37 @@ lightmap blocked、sun+area stand-in）。两例 gen.ml
 站立），observer/AnimationPlayer/BlendGraph blocked。
 不计入上表 gltf 类 8 例计数。
 
+## animation 类真资产复查（2026-12-30 线A）
+
+逐例核原版 Bevy 源码（钉版 commit 同上）是否
+asset_server.load 外部资产、我方是否真加载。结论：
+12 例中 7 例原版加载外部资产（Fox.glb×5、
+MorphStressTest.gltf、uv_checker_bw.png，blend_graph
+另加载 Fox.blendgraph.ron），复查前除 animated_mesh
+外均为程序化代理（椭球狐/紫球/平色条带）；本轮全部
+改真加载（钉版 size+MD5、preset=gltf / texture=、
+许可登记下表、854×480 预览重渲、Extract 等价）。
+5 例原版无外部资产（animated_transform、
+animation_events、color_animation、eased_motion、
+easing_functions：代码定义 clip/几何/颜色，字体为
+默认内嵌），程序化几何即原版形态，非代理冒充；
+其 Text2d/Camera2d 等排除/blocked 登记不变。
+
+| 例 | 上游资产 | size / MD5 | 真加载形态 | 许可 / credit | 残余 blocked |
+|---|---|---|---|---|---|
+| animated_mesh | models/animated/Fox.glb | 162852 / `bb9a8a062c578f4e7531a979ab7d922d` | 节点 fox preset=gltf scale 0.01 | CC0-1.0 AND CC-BY-4.0；PixelMannen / tomkranis / AsoboStudio / scurest | skin/run clip 未导入（bind pose）、observer/BlendGraph |
+| animated_mesh_control | 同上 | 同上 | 同上 | 同上 | skin/三 clip、键盘控制/过渡、Text UI 排除 |
+| animated_mesh_events | 同上 | 同上 | 同上 | 同上 | skin/run clip、Step 事件/粒子模拟 |
+| animation_masks | 同上 | 同上 | 节点 fox preset=gltf scale 0.07、Circle(7) disc | 同上 | skin/clips、mask 分组/additive blend、radio UI 排除 |
+| blend_graph | 同上 + blend_graphs/Fox.blendgraph.ron | Fox 同上；ron 986 / `39e2ea35408aa6be2ff6fe4636cc444d` | 节点 fox preset=gltf scale 0.07；ron 钉版抓取校验（不执行） | Fox 同上；ron 按 bevy 仓 MIT/Apache | skin/clips、blend graph 执行/ron load-save、feathers UI 排除 |
+| morph_targets | models/animated/MorphStressTest.gltf | 764797 / `525ad48eef5b3b95b4c7470c31759818`（buffer/纹理内嵌） | 节点 Main 两 primitive preset=gltf（Main + Main_1，12+2400 面） | CC-BY-4.0；Analytical Graphics, Inc，模型与纹理 Ed Mackey（bevy CREDITS.md） | morph targets/weights clip（TheWave）未导入（base 几何八色条+底板）、运行时 morph 名打印 |
+| custom_skinned_mesh | textures/uv_checker_bw.png | 84853 / `23d0adf5c3f9028e7869b9c61b03a68b` | 十条 strip texture= 真纹理（tscale=1 boxed） | bevy 仓 MIT/Apache（CREDITS 无独立行，逐文件许可未独立核实） | 精确 per-strip UV（boxed stand-in）、ChaCha8 颜色、scale/平移关节、gizmo |
+
+注：external_asset.rt 机器登记仍为 gltf 类 9 行口径，
+animation 七例以本表为许可/credit 登记落点，不计入
+gltf 类 8 例计数。本地单帧 verify 不冒充 Action
+150 帧 verify。
+
 2026-12-30 线8 复核记录：8 例 gen.ml 逐例重跑，
 全部缓存 size+MD5 校验过（FlightHelmet 16 文件/例）；
 8 张预览图均为 854×480；.humanoc 的 preset=gltf
