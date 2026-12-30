@@ -216,8 +216,8 @@ topology=bevy-easing-functions/1
 params_hash=easing_functions
 rig=none
 ground=false
-background=0.12,0.12,0.14:0.5
-camera=0,-30,0:0,0,0:14
+background=0.169,0.173,0.184:1.35
+camera=1.5,-30,-1.9:1.5,0,-1.9:14
 light=area:0,-8,0:0,0,0:1,1,1:1100:14,8
 |}
 

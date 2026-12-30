@@ -353,50 +353,17 @@ let write_all label =
 let () =
   ex_name := "shader_fallback_image"; ex_id := 706;
   ex_camera := "0,-11,4.2:0,0,1.4:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:2.6" ];
-  ex_extra := [ "background=0.10,0.11,0.14:0.5" ];
-  ex_header := "# Bevy examples/shader/fallback_image.rs (MIT/Apache upstream):\n# FallbackImage test binding None textures of all 6 dimensions\n# (1d/2d/2d_array/cube/cube_array/3d, bindings 0..11); empty fragment\n# shader, upstream frame is clear colour only. Diagram here: one glyph\n# per dimension with labels.\n# BLOCKED: bob has NO FallbackImage/texture-binding/shader surface;\n# the no-panic test does not execute; diagram is not upstream shading.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_fallback_image/shader_fallback_image.humanoc \\\n#     --out build/examples/shader_fallback_image --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_fallback_image.gif\n"
+  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/fallback_image.rs (MIT/Apache upstream):\n# FallbackImage test binding None textures of all 6 dimensions\n# (1d/2d/2d_array/cube/cube_array/3d, bindings 0..11); empty fragment\n# shader, upstream frame is clear colour only; redo shows exactly\n# that clear frame (no diagram parts).\n# BLOCKED: bob has NO FallbackImage/texture-binding/shader surface;\n# the no-panic test does not execute; diagram is not upstream shading.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_fallback_image/shader_fallback_image.humanoc \\\n#     --out build/examples/shader_fallback_image --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_fallback_image.gif\n"
 
 let label x z s =
   named "white";
   text "white" (x,0.,z) (0.26,0.,0.) (0.,0.,0.4) 0.028 s
 
 let () =
-  ground_sized 15. 7.;
-  (* 1d: gradient bar *)
-  panel_tiles (-5.4,0.,1.6) 1.8 0.35 12 1 (fun u _ ->
-    Some ("plastic", mix3 (0.15,0.3,0.95) (0.2,0.95,0.9) u));
-  label (-5.9) 0.75 "1D";
-  (* 2d: checker panel *)
-  panel_tiles (-3.2,0.,1.6) 1.5 1.5 6 6 (fun u v ->
-    let i = int_of_float (u*.6.) and j = int_of_float (v*.6.) in
-    Some ("plastic", if (i+j) mod 2 = 0 then (0.2,0.85,0.35)
-                  else (0.08,0.3,0.14)));
-  label (-3.7) 0.55 "2D";
-  (* 2d_array: stacked panels *)
-  for k = 0 to 2 do
-    let c = List.nth [(0.9,0.3,0.2);(0.95,0.75,0.2);(0.3,0.6,0.95)] k in
-    boxc "plastic" c (-1.0 +. float k *. 0.22, float k *. 0.3,
-                       1.45 +. float k *. 0.22) (1.4,0.08,1.4)
-  done;
-  label (-1.9) 0.55 "2D ARRAY";
-  (* cube: wire cube *)
-  named "cyan"; cuboid_wire "cyan" (1.6,0.,1.6) (1.5,1.5,1.5) 0.045;
-  label (1.15) 0.55 "CUBE";
-  (* cube_array: twin wire cubes *)
-  named "magenta";
-  cuboid_wire "magenta" (3.6,-0.35,1.45) (1.15,1.15,1.15) 0.04;
-  cuboid_wire "magenta" (4.25,0.4,1.85) (1.15,1.15,1.15) 0.04;
-  label (3.15) 0.55 "CUBE ARRAY";
-  (* 3d: voxel block *)
-  for i = 0 to 2 do for j = 0 to 2 do for k = 0 to 2 do
-    boxc "plastic"
-      (0.35 +. 0.2 *. float i, 0.45, 0.75 +. 0.2 *. float k)
-      (5.9 +. (float i -. 1.) *. 0.42, (float j -. 1.) *. 0.42,
-       1.6 +. (float k -. 1.) *. 0.42) (0.36,0.36,0.36)
-  done done done;
-  label (5.55) 0.55 "3D";
-  named "white";
-  text "white" (-3.2,0.,3.3) (0.42,0.,0.) (0.,0.,0.6) 0.04
-    "FALLBACK";
+  (* no geometry upstream: clear-colour frame only; one tiny
+     off-frame cube (Extract rejects zero parts) as binding
+     stand-in, below the frame and never visible *)
+  boxc "plastic" (0.169,0.173,0.184) (0.,0.,-8.) (0.1,0.1,0.1);
   write_all "shader_fallback_image"

@@ -352,9 +352,9 @@ let write_all label =
 let () =
   ex_name := "shader_animate_shader"; ex_id := 701;
   ex_camera := "-2,-5,2.5:0,0,0.25:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:2.6" ];
-  ex_extra := [ "background=0.10,0.11,0.14:0.5" ];
-  ex_header := "# Bevy examples/shader/animate_shader.rs (MIT/Apache upstream), humanoc form:\n# Cuboid at bevy (0,0.5,0), camera (-2,2.5,5)->origin; fragment shader mixes\n# oklab red/blue by sin(2t) and green/white by cos(2t) over UV distance to\n# centre. Shader maths evaluated in gen.ml at t=0.8, baked into plastic face\n# tiles (unlit equivalent) on front/right/top faces.\n# Added sun lights plastic tiles approximating unlit shader output.\n# BLOCKED: bob has NO custom-shader surface (no WESL/MaterialPlugin/\n# AsBindGroup/globals.time uniform); no GPU shader runs and the time\n# animation is a static snapshot, not faked motion.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_animate_shader/shader_animate_shader.humanoc \\\n#     --out build/examples/shader_animate_shader --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_animate_shader.gif\n"
+  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/animate_shader.rs (MIT/Apache upstream), humanoc form:\n# Cuboid at bevy (0,0.5,0), camera (-2,2.5,5)->origin; fragment shader mixes\n# oklab red/blue by sin(2t) and green/white by cos(2t) over UV distance to\n# centre. Shader maths evaluated in gen.ml at t=0.8, baked into plastic face\n# tiles (unlit equivalent) on front/right/top faces.\n# Added sun lights plastic tiles approximating unlit shader output.\n# BLOCKED: bob has NO custom-shader surface (no WESL/MaterialPlugin/\n# AsBindGroup/globals.time uniform); no GPU shader runs and the time\n# animation is a static snapshot, not faked motion.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_animate_shader/shader_animate_shader.humanoc \\\n#     --out build/examples/shader_animate_shader --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_animate_shader.gif\n"
 
 (* oklab -> linear sRGB, same constants as animate_shader.wesl,
    then gamma-approximated for bob colour input. *)
@@ -369,7 +369,6 @@ let oklab (l,a,b) =
    gam (-.0.0041960863*.l -. 0.7034186147*.m +. 1.7076147010*.s))
 
 let () =
-  ground_sized 7. 5.;
   col "matte" 0.2 0.2 0.22; box "cube" (0.,0.,0.5) (1.,1.,1.);
   let t = 0.8 in
   let t1 = sin (t *. 2.) *. 0.5 +. 0.5 in
@@ -385,7 +384,4 @@ let () =
   face_tiles (0.,0.,0.5) 1. 8 `Front shade;
   face_tiles (0.,0.,0.5) 1. 8 `Right shade;
   face_tiles (0.,0.,0.5) 1. 8 `Top shade;
-  named "white";
-  text "white" (-1.55,0.,1.75) (0.34,0.,0.) (0.,0.,0.5) 0.03
-    "TIME";
   write_all "shader_animate_shader"

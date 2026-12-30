@@ -9,7 +9,7 @@
 
    humanoc form: text/2D is UI-class and excluded per
    AGENTS.md, so the message becomes two emissive 3D
-   panels on a black background with bloom=0.8: alice-
+   panels on a black background with bloom=0.4: alice-
    blue panel left (HELLO), crimson panel right (BYE),
    each bound to its own bone in a declared custom
    skeleton. Own clip "message" (2 s = upstream clip

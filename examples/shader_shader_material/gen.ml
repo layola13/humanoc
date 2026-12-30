@@ -350,9 +350,9 @@ let write_all label =
 let () =
   ex_name := "shader_shader_material"; ex_id := 710;
   ex_camera := "-2,-5,2.5:0,0,0.25:45";
-  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:2.0" ];
-  ex_extra := [ "background=0.12,0.12,0.16:0.5" ];
-  ex_header := "# Bevy examples/shader/shader_material.rs (MIT/Apache upstream):\n# cube (0,0.5,0), CustomMaterial BLUE uniform x icon.png texture x\n# COLOR_MULTIPLIER, AlphaMode::Blend. Baked: blue glass cube + blue/\n# white bird-icon face tiles on visible faces.\n# BLOCKED: bob has NO custom-material/uniform/texture-sampler/shader-\n# import surface; icon.png not copied, alpha blend approximated by\n# glass preset only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material/shader_shader_material.humanoc \\\n#     --out build/examples/shader_shader_material --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material.gif\n"
+  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/shader_material.rs (MIT/Apache upstream):\n# cube (0,0.5,0), CustomMaterial BLUE uniform x icon.png texture x\n# COLOR_MULTIPLIER, AlphaMode::Blend. Baked: blue glass cube + blue/\n# white bird-icon face tiles on visible faces.\n# BLOCKED: bob has NO custom-material/uniform/texture-sampler/shader-\n# import surface; icon.png not copied, alpha blend approximated by\n# glass preset only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material/shader_shader_material.humanoc \\\n#     --out build/examples/shader_shader_material --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material.gif\n"
 
 let icon_face u v =
   let ellipse cx cy rx ry =
@@ -365,12 +365,8 @@ let icon_face u v =
   else Some ("plastic",(0.1,0.22,0.75))
 
 let () =
-  ground_sized 7. 5.;
   col "glass" 0.2 0.35 0.95; box "cube" (0.,0.,0.5) (1.,1.,1.);
   face_tiles (0.,0.,0.5) 1. 9 `Front icon_face;
   face_tiles (0.,0.,0.5) 1. 9 `Right icon_face;
   face_tiles (0.,0.,0.5) 1. 9 `Top icon_face;
-  named "white";
-  text "white" (-1.85,0.,1.8) (0.4,0.,0.) (0.,0.,0.55) 0.035
-    "MATERIAL";
   write_all "shader_shader_material"

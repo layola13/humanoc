@@ -351,34 +351,13 @@ let write_all label =
 let () =
   ex_name := "shader_gpu_readback"; ex_id := 708;
   ex_camera := "0,-11,4.0:0,0,1.5:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:2.6" ];
-  ex_extra := [ "background=0.03,0.03,0.04:0.5" ];
-  ex_header := "# Bevy examples/shader/gpu_readback.rs (MIT/Apache upstream):\n# black clear, no geometry; compute shader increments 16 u32s (0..15)\n# in a storage buffer + 16x1 R32Uint storage texture; Readback copies\n# buffer / range 4..12 / texture to CPU and logs, Space = one-shot.\n# Diagram: 16 value bars, texture strip, range bracket, GPU->CPU arrows.\n# BLOCKED: bob has NO compute/storage/Readback surface; nothing is\n# computed or read back, no log produced. Visualisation only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_readback/shader_gpu_readback.humanoc \\\n#     --out build/examples/shader_gpu_readback --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_readback.gif\n"
+  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
+  ex_extra := [ "background=0,0,0:1" ];
+  ex_header := "# Bevy examples/shader/gpu_readback.rs (MIT/Apache upstream):\n# black clear, no geometry; compute shader increments 16 u32s (0..15)\n# in a storage buffer + 16x1 R32Uint storage texture; Readback copies\n# buffer / range 4..12 / texture to CPU and logs, Space = one-shot.\n# Redo shows exactly that black clear frame (no diagram parts).\n# BLOCKED: bob has NO compute/storage/Readback surface; nothing is\n# computed or read back, no log produced. Visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_readback/shader_gpu_readback.humanoc \\\n#     --out build/examples/shader_gpu_readback --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_readback.gif\n"
 
 let () =
-  ground_sized 13. 6.;
-  (* buffer bars: values 1..16 after one compute increment *)
-  for i = 0 to 15 do
-    let h = 0.25 +. float (i+1) *. 0.16 in
-    let x = -4.5 +. float i *. 0.6 in
-    boxc "plastic" (mix3 (0.15,0.35,0.95) (0.2,0.95,0.85)
-                   (float i /. 15.))
-      (x, 0., h/.2.) (0.44,0.44,h)
-  done;
-  (* range bracket over elements 4..12 *)
-  named "yellow";
-  rect_wire "yellow" (0.3,0.,1.55) (1.,0.,0.) (0.,0.,1.)
-    2.35 1.45 0.035;
-  (* texture strip: 16 cells, same values *)
-  panel_tiles (0.,-1.15,0.45) 9.6 0.55 16 1 (fun u _ ->
-    Some ("plastic", mix3 (0.95,0.55,0.15) (0.95,0.9,0.2) u));
-  (* GPU -> CPU arrows *)
-  named "cyan";
-  arrow "cyan" (-3.4,-0.4,3.35) (-1.2,-0.4,3.35) 0.05 0.18;
-  arrow "cyan" (1.2,-0.4,3.35) (3.4,-0.4,3.35) 0.05 0.18;
-  named "white";
-  text "white" (-4.6,0.,3.85) (0.4,0.,0.) (0.,0.,0.55) 0.035 "GPU";
-  text "white" (3.55,0.,3.85) (0.4,0.,0.) (0.,0.,0.55) 0.035 "CPU";
-  text "white" (-2.6,0.,4.75) (0.42,0.,0.) (0.,0.,0.6) 0.04
-    "READBACK";
+  (* no geometry upstream: black clear frame only; one tiny
+     off-frame cube (Extract rejects zero parts) as buffer
+     stand-in, below the frame and never visible *)
+  boxc "plastic" (0.,0.,0.) (0.,0.,-8.) (0.1,0.1,0.1);
   write_all "shader_gpu_readback"

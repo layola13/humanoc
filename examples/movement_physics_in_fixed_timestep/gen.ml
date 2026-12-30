@@ -114,13 +114,11 @@ let header = {|# Bevy examples/movement/physics_in_fixed_timestep.rs
 # (MIT/Apache upstream), humanoc form: 6x4x10 = 240 spheres
 # r=0.3 tailwind SKY_200 spacing 3.0 at exact upstream
 # positions, Bevy (x,y,z)->bob (x,-z,y); DirectionalLight
-# looking_to (-1,-3,0.5) -> sun. Orange marker cube = player
-# (no mesh upstream, Transform scale 0.3) swinging x=-6..6
-# (SPEED 4.0 WASD stand-in); trail pips = fixed-step
-# PhysicalTranslation positions, ghosts at swing ends =
-# Previous/CurrentPhysicalTranslation; rendered Transform
-# interpolates between them (lerp by overstep_fraction).
-# Camera pulled back (upstream camera sits at the player).
+# looking_to (-1,-3,0.5) -> sun. Similarity redo line5: camera
+# pulled back along the player view axis (upstream camera sits
+# at the player, no player mesh), looking down the sphere
+# field; trail/ghost/marker diagram removed, ClearColor bg,
+# sun 8 calibrated.
 # BLOCKED (registered, not faked):
 # - WASD/mouse input, camera rotate/follow: no surface.
 # - FixedUpdate/RunFixedMainLoop schedules, interpolation
@@ -143,10 +141,9 @@ clip=physics
 clipdecl=physics:5
 clippose=physics:pivot:0,-11.537,0:0,11.537,0
 ground=false
-background=0.08,0.09,0.11:0.6
-camera=0,-20,7.5:0,0,0:45
-light=sun:-0.316,-0.158,-0.949:1,1,1:2.6
-light=area:0,-12,9:0,0,0:1,1,1:900:16,9
+background=0.169,0.173,0.184:1.7
+camera=0,-9,2.5:0,6,0:45
+light=sun:-0.316,-0.158,-0.949:1,1,1:8
 |}
 
 let () =
@@ -166,20 +163,6 @@ let () =
       done
     done
   done;
-  (* fixed-step trail pips along the player's path y=0,z=0 *)
-  for i = 0 to 16 do
-    let x = -6. +. 0.75 *. float i in
-    mesh_part (Printf.sprintf "trail_%d" i)
-      (sphere (x, 0., 0.) 0.07 8 10) "neon" "1.0,0.55,0.15" None
-  done;
-  (* Previous / Current physical translation ghosts *)
-  box_part "ghost_previous" (-6., 0., 0.) (0.34, 0.34, 0.34)
-    "glass" "1.0,0.75,0.40" None;
-  box_part "ghost_current" (6., 0., 0.) (0.34, 0.34, 0.34)
-    "glass" "1.0,0.45,0.15" None;
-  (* player marker (interpolated rendered Transform) *)
-  box_part "player" (0., 0., 0.) (0.42, 0.42, 0.42)
-    "neon" "1.0,0.50,0.10" (Some "player");
   let oc = open_out "movement_physics_in_fixed_timestep.humanoc" in
   output_string oc header;
   List.iter (fun l -> output_string oc (l ^ "\n")) (List.rev !parts);

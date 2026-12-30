@@ -35,8 +35,8 @@
    - RON serialize/deserialize, DynamicWorld/DynamicWorldRoot
      spawning + hot reload, asset loading: no bob/project
      surface; file slabs + line bars only.
-   - FlightHelmet glTF asset not available: dome+visor
-     stand-in, not the model.
+   - FlightHelmet is the real CC0 asset (pinned fetch, licence
+     registry in docs/GLTF_ASSETS.md), per-node gltf parts.
    - IoTaskPool async file write, Changed<T> change
      detection/logging, panic_on_fail, UI infotext: no
      surface / UI excluded.
@@ -45,6 +45,7 @@
    (cd examples/scene_world_serialization && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 (* Geometry via hb_geometry (hb_cli geometry): box_part =
    cuboid, tube = tube-round (round section, per-point
@@ -74,21 +75,17 @@ let mesh_part name m mat colour bone =
   write_mesh name m; part name mat colour bone
 
 let header = {|# Bevy examples/scene/world_serialization.rs (MIT/Apache
-# upstream), humanoc form: load_scene_example.scn.ron slab
-# (left) -> DynamicWorldRoot world (centre: entity "joe" with
-# ComponentB "hello" + ComponentA x=1,y=2 chips + helmet
-# stand-in for FlightHelmet WorldAssetRoot, second entity
-# ComponentA x=3,y=4, ResourceA score=1) -> saved
-# load_scene_example-new.scn.ron slab (right). Arrows = load /
-# serialize+save flow; bars on slabs = RON lines. Camera
-# widened from upstream (1,1,1)->(0,0.25,0); DirectionalLight
-# looking_to (0,-1,-1) -> sun, Bevy (x,y,z)->bob (x,-z,y).
+# upstream). Similarity redo line5: upstream frame only --
+# Camera3d (1,1,1)->(0,0.25,0) (bob (1,-1,1)->(0,0,0.25)),
+# DirectionalLight looking_to (0,-1,-1) -> sun 5 calibrated,
+# Bevy ClearColor bg, real FlightHelmet (CC0, pinned fetch via
+# tools/bevy_asset.ml, per-node gltf parts) at identity as the
+# WorldAssetRoot on entity "joe". Flow-diagram slabs removed.
 # BLOCKED (registered, not faked):
 # - Reflection registration prohibited (AGENTS.md no-reflection
 #   rule): Reflect/AppTypeRegistry not copied.
 # - RON (de)serialization, DynamicWorldRoot spawn/hot-reload,
 #   asset loading: no bob/project surface.
-# - FlightHelmet glTF unavailable: dome+visor stand-in.
 # - IoTaskPool async write, Changed<T> logging, panic_on_fail,
 #   UI infotext: no surface / UI excluded.
 # Regenerate: (cd examples/scene_world_serialization && ocaml gen.ml)
@@ -100,17 +97,33 @@ schema=humanoc-project/1
 character_id=702
 topology=bevy-scene-world-serialization/1
 params_hash=scene_world_serialization
-rig=custom
-bone=root:-:0,0,0:0,0,1
-bone=save_arrow:root:2.2,0,1.5:2.2,0,2.5
-clip=flow
-clipdecl=flow:5
-clippose=flow:save_arrow:0,-4,0:0,4,0
+rig=none
 ground=false
-background=0.08,0.09,0.11:0.6
-camera=0,-12.5,5.4:0,0,1.1:42
-light=sun:0,0.707,-0.707:1,1,1:2.2
-light=area:0,-7,6:0,0,0.8:1,1,1:700:12,7
+camera=1,-1,1:0,0,0.25:45
+light=sun:0,0.707,-0.707:1,1,1:5
+background=0.169,0.173,0.184:1.7
+asset=FlightHelmet.bin
+asset=FlightHelmet_Materials_GlassPlasticMat_BaseColor.png
+asset=FlightHelmet_Materials_GlassPlasticMat_Normal.png
+asset=FlightHelmet_Materials_GlassPlasticMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_LeatherPartsMat_BaseColor.png
+asset=FlightHelmet_Materials_LeatherPartsMat_Normal.png
+asset=FlightHelmet_Materials_LeatherPartsMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_LensesMat_BaseColor.png
+asset=FlightHelmet_Materials_LensesMat_Normal.png
+asset=FlightHelmet_Materials_LensesMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_MetalPartsMat_BaseColor.png
+asset=FlightHelmet_Materials_MetalPartsMat_Normal.png
+asset=FlightHelmet_Materials_MetalPartsMat_OcclusionRoughMetal.png
+asset=FlightHelmet_Materials_RubberWoodMat_BaseColor.png
+asset=FlightHelmet_Materials_RubberWoodMat_Normal.png
+asset=FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png
+part=hose_low:FlightHelmet.gltf@Hose_low:gltf:1,1,1
+part=rubber_wood_low:FlightHelmet.gltf@RubberWood_low:gltf:1,1,1
+part=glass_plastic_low:FlightHelmet.gltf@GlassPlastic_low:gltf:1,1,1
+part=metal_parts_low:FlightHelmet.gltf@MetalParts_low:gltf:1,1,1
+part=leather_parts_low:FlightHelmet.gltf@LeatherParts_low:gltf:1,1,1
+part=lenses_low:FlightHelmet.gltf@Lenses_low:gltf:1,1,1
 |}
 
 let file_slab name cx colour ron_lines =
@@ -123,50 +136,27 @@ let file_slab name cx colour ron_lines =
   done
 
 let () =
-  box_part "base" (0., 0.3, -0.16) (12.6, 3.6, 0.32)
-    "matte" "0.16,0.17,0.20" None;
-  (* WORLD_FILE_PATH / NEW_WORLD_FILE_PATH slabs *)
-  file_slab "load_file" (-4.6) "0.25,0.45,0.90" 7;
-  file_slab "save_file" 4.6 "0.25,0.75,0.40" 7;
-  (* load arrow: DynamicWorldRoot spawn into world *)
-  mesh_part "load_arrow"
-    (tube [ (-3.3, 0., 1.5); (-2.45, 0., 1.5); (-2.45, 0., 1.5);
-            (-1.95, 0., 1.5) ] [ 0.09; 0.09; 0.24; 0.01 ] 12)
-    "neon" "0.35,0.60,1.0" None;
-  (* save arrow: serialize + IoTaskPool write *)
-  mesh_part "save_arrow"
-    (tube [ (1.95, 0., 1.5); (2.8, 0., 1.5); (2.8, 0., 1.5);
-            (3.3, 0., 1.5) ] [ 0.09; 0.09; 0.24; 0.01 ] 12)
-    "neon" "0.35,0.95,0.50" (Some "save_arrow");
-  (* entity "joe": body block + ComponentB chip ("hello") +
-     ComponentA chips (heights ~ x=1, y=2) + helmet stand-in *)
-  box_part "entity_joe" (-0.95, 0., 0.75) (1.15, 0.8, 1.5)
-    "plastic" "0.90,0.60,0.25" None;
-  box_part "joe_component_b" (-0.95, -0.48, 0.45) (0.95, 0.1, 0.34)
-    "neon" "0.95,0.85,0.35" None;
-  box_part "joe_component_a_x" (-1.28, -0.48, 1.02) (0.3, 0.1, 0.3)
-    "neon" "0.40,0.85,0.95" None;
-  box_part "joe_component_a_y" (-0.72, -0.48, 1.17) (0.3, 0.1, 0.6)
-    "neon" "0.40,0.85,0.95" None;
-  mesh_part "helmet_dome" (sphere (-0.95, 0., 1.95) 0.52)
-    "ceramic" "0.85,0.85,0.88" None;
-  box_part "helmet_visor" (-0.95, -0.42, 1.95) (0.72, 0.22, 0.34)
-    "glass" "0.25,0.35,0.45" None;
-  (* second entity: ComponentA {x:3, y:4} only *)
-  box_part "entity_second" (0.75, 0., 0.55) (1.0, 0.8, 1.1)
-    "plastic" "0.55,0.45,0.90" None;
-  box_part "second_component_a_x" (0.48, -0.48, 0.85) (0.3, 0.1, 0.9)
-    "neon" "0.40,0.85,0.95" None;
-  box_part "second_component_a_y" (1.02, -0.48, 1.0) (0.3, 0.1, 1.2)
-    "neon" "0.40,0.85,0.95" None;
-  (* ResourceA {score: 1}: single score pip on a resource block *)
-  box_part "resource_a" (0.75, 0.1, 1.75) (1.0, 0.6, 0.55)
-    "plastic" "0.30,0.80,0.55" None;
-  mesh_part "resource_score_pip" (sphere (0.75, -0.28, 1.75) 0.16)
-    "neon" "0.95,0.95,0.40" None;
+  Bevy_asset.fetch "assets/models/FlightHelmet"
+[
+("FlightHelmet.gltf", 18511, "4c28b942352dcfcf6c73fdd3d7023f7e");
+("FlightHelmet.bin", 3227148, "df18920bf2ceeb0ebe12418cee17f805");
+("FlightHelmet_Materials_GlassPlasticMat_BaseColor.png", 217227, "151577847c706bdc6013e2e2ef57ae80");
+("FlightHelmet_Materials_GlassPlasticMat_Normal.png", 248241, "11ab59d7e0498410a5c7f2ca4ffcae05");
+("FlightHelmet_Materials_GlassPlasticMat_OcclusionRoughMetal.png", 289819, "ba8e0e0bc13c68fc7ae046b609d31278");
+("FlightHelmet_Materials_LeatherPartsMat_BaseColor.png", 313659, "57608f440f2348720a058d9b0bfbb994");
+("FlightHelmet_Materials_LeatherPartsMat_Normal.png", 365647, "7c8d21a0e4f7fbdd8a60fd0d2564a53d");
+("FlightHelmet_Materials_LeatherPartsMat_OcclusionRoughMetal.png", 335246, "9aba89fa197fbc49d0dc4f8eef6dbdf8");
+("FlightHelmet_Materials_LensesMat_BaseColor.png", 244032, "1ecb9b0f5ffd8f622d2232663f082228");
+("FlightHelmet_Materials_LensesMat_Normal.png", 1322, "4a3df689dfbc3581bce07631ac441e67");
+("FlightHelmet_Materials_LensesMat_OcclusionRoughMetal.png", 183549, "93c3f9c72b405c7cec78644757d55450");
+("FlightHelmet_Materials_MetalPartsMat_BaseColor.png", 294185, "3f64bc62c864924468853a9171c8a219");
+("FlightHelmet_Materials_MetalPartsMat_Normal.png", 297070, "67cfe304a454c44fcbbbecb859c1241c");
+("FlightHelmet_Materials_MetalPartsMat_OcclusionRoughMetal.png", 317273, "81d356505ce1cfb21c842f19fbabf965");
+("FlightHelmet_Materials_RubberWoodMat_BaseColor.png", 255194, "194943aa67d8ebd204fcd9da78fbffe9");
+("FlightHelmet_Materials_RubberWoodMat_Normal.png", 259025, "b4d62794316e542fecad706dbafed690");
+("FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png", 301613, "fede4016ca9a2693d2c9aa7e357070b5") ];
   let oc = open_out "scene_world_serialization.humanoc" in
   output_string oc header;
   List.iter (fun l -> output_string oc (l ^ "\n")) (List.rev !parts);
   close_out oc;
-  Printf.printf "scene_world_serialization: %d glb parts written\n"
-    (List.length !parts)
+  Printf.printf "scene_world_serialization: FlightHelmet asset ready\n"

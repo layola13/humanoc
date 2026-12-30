@@ -431,33 +431,33 @@ redo B 横图化 6 例后应为 60，与实数 61 差 1，
 | picking_mesh_picking | 37 | 26 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 68）：854×480 横图、原版双排白形+cyan hover/yellow pressed、GRAY_300 地面、原版机位、point 10020W（1e7 lm 校准）、ClearColor background 1.4。残差：scripted replay、阴影偏黑；未与原图像素并排，±5 |
 | picking_simple_picking | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 62）：854×480 横图、白圆盘+蓝立方栈、原版机位、point 2004W（+1 档 tonemap 补偿）、ClearColor background 1.4。残差：scripted replay、cyan click tile 为 UI 文本 stand-in；未与原图像素并排，±5 |
 
-### scene / movement 类（4 例，全竖图）
+### scene / movement 类（4 例，2026-12-30 线5 横图重渲复评）
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| scene_bsn | 20 | 16 | 18 | 54 | 暗面板窗格；原版场景构成弱 |
-| scene_world_serialization | 22 | 16 | 20 | 58 | 图标行裁切；序列化场景意象 |
-| movement_physics_in_fixed_timestep | 26 | 20 | 20 | 66 | 粒子场黑底在；原版物理场景构成差 |
-| movement_smooth_follow | 26 | 20 | 22 | 68 | 紫橙节点网在；跟随主体意象 |
+| scene_bsn | 35 | 26 | 27 | 88 | 复评（线5 重做 54→88，未过 90 如实登记）：854×480 横图、原版 UI 真布局（150×65 双按钮居中行、约 36% 宽/14% 高）、ClearColor 背景（像素 42,43,48≈srgb 43,44,47）、面板/相机/观察者示意件已删。残差：UI 排除口径下 slab stand-in、label 为白条非 Text、按钮平色近似；未与原图像素并排，±5 |
+| scene_world_serialization | 37 | 26 | 27 | 90 | 复评（线5 重做 58→90）：横图、原版机位 Camera3d (1,1,1)->(0,0.25,0)、真 FlightHelmet CC0 资产（钉版 fetch、per-node gltf）替代流程示意图、sun 5 校准+ClearColor 背景。残差：RON/DynamicWorldRoot/反射 blocked、infotext UI 排除、载入场景其余实体不可见；未与原图像素并排，±5 |
+| movement_physics_in_fixed_timestep | 36 | 26 | 27 | 89 | 复评（线5 重做 66→89，未过 90 如实登记）：横图、240 球 SKY_200 原版位置填满画面、轨迹/幽灵/玩家标记示意已删、ClearColor 背景+sun 8。残差：机位沿玩家视轴后撤（原版在玩家处）、广角边缘球拉伸、FixedUpdate/插值 blocked；未与原图像素并排，±5 |
+| movement_smooth_follow | 36 | 26 | 26 | 88 | 复评（线5 重做 68→88，未过 90 如实登记）：横图、原版紫平面+蓝/红球（路径管/幽灵/合法框已删）、point 14000（15M lm 校准量级）+ClearColor 背景。残差：LCG 替代 ChaCha8 致 t=5s 球位与原版不同、阴影偏黑、smooth_nudge 实时系统 blocked；未与原图像素并排，±5 |
 
-### shader 类（14 例，全竖图）
+### shader 类（14 例，2026-12-30 线5 横图重渲复评）
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| shader_animate_shader | 24 | 18 | 22 | 64 | 像素立方小、标题裁切 |
-| shader_array_texture | 22 | 16 | 22 | 60 | 棋盘条斜列裁切 |
-| shader_automatic_instancing | 28 | 20 | 24 | 72 | 点阵球主体在；竖图空黑 |
-| shader_extended_material | 26 | 18 | 24 | 68 | 紫色螺纹球在；主体偏小 |
-| shader_extended_material_bindless | 26 | 18 | 22 | 66 | 红黑刺球在；偏暗 |
-| shader_fallback_image | 20 | 14 | 20 | 54 | 图标行裁切、主体小 |
-| shader_gpu_component_array_buffer | 24 | 16 | 22 | 62 | 彩色小立方群偏小 |
-| shader_gpu_readback | 24 | 16 | 20 | 60 | 柱状图意象；原版立方画面差 |
-| shader_shader_defs | 26 | 18 | 24 | 68 | 蓝/红立方在；标题裁切 |
-| shader_shader_material | 24 | 16 | 22 | 62 | 蓝像素立方小 |
-| shader_shader_material_bindless | 18 | 14 | 18 | 50 | 两立方贴边裁切、中间空黑 |
-| shader_shader_material_screenspace_texture | 26 | 18 | 22 | 66 | 黄框+像素立方绿地在；竖图 |
-| shader_shader_prepass | 24 | 16 | 22 | 62 | 面板+图案盒在；标题裁切 |
-| shader_storage_buffer | 24 | 16 | 22 | 62 | 彩点网格在；主体为意象 |
+| shader_animate_shader | 37 | 26 | 27 | 90 | 复评（线5 重做 64→90）：横图、原版机位单立方 oklab 渐变烘焙、自创地面/标题已删、ClearColor 背景+sun 5。残差：custom shader/globals.time blocked、t=0.8 静态快照、面片量化；未与原图像素并排，±5 |
+| shader_array_texture | 36 | 26 | 26 | 88 | 复评（线5 重做 60→88，未过 90 如实登记）：横图、11 立方斜列原版机位、标题/地面已删、ClearColor+sun 5。残差：texture_2d_array/MeshTag blocked、4 层图案为等价可视化非 array_texture.png 原图、tag 轮换冻结；未与原图像素并排，±5 |
+| shader_automatic_instancing | 36 | 26 | 27 | 89 | 复评（线5 重做 72→89，未过 90 如实登记）：横图、蓝/白鸟图标点阵主体居中、标题已删、ClearColor+sun 5。残差：instancing/MeshTag/vertex textureLoad blocked、65536 降采样 28×28、spiral 深度冻结；未与原图像素并排，±5 |
+| shader_extended_material | 37 | 26 | 27 | 90 | 复评（线5 重做 68→90）：横图、品红球居中+量化色带、标题/地面已删、ClearColor+sun 5。残差：ExtendedMaterial/fragment shader blocked、色带环为量化近似、光源旋转冻结；未与原图像素并排，±5 |
+| shader_extended_material_bindless | 36 | 26 | 27 | 89 | 复评（线5 重做 66→89，未过 90 如实登记）：横图、红/灰棋盘球居中提亮、标题/地面已删、ClearColor+sun 5。残差：bindless ExtendedMaterial blocked、棋盘面片粗于 uv_checker、旋转冻结；未与原图像素并排，±5 |
+| shader_fallback_image | 37 | 27 | 28 | 92 | 复评（线5 重做 54→92）：横图、原版画面即 ClearColor 纯色帧（背景像素 42,43,48≈srgb 43,44,47 实测）、六维示意图已删。残差：FallbackImage/纹理绑定 blocked（不执行 no-panic 测试）、画外小立方为 Extract 零部件限制的 stand-in；未与原图像素并排，±5 |
+| shader_gpu_component_array_buffer | 36 | 26 | 26 | 88 | 复评（线5 重做 62→88，未过 90 如实登记）：横图、彩色小立方群居中、标题/地面已删、ClearColor+sun 5。残差：GpuComponentArrayBuffer/MeshTag blocked、立方放大 0.16 且 LCG 染色、鸟纹理缺席、spawn/despawn 冻结；未与原图像素并排，±5 |
+| shader_gpu_readback | 37 | 27 | 28 | 92 | 复评（线5 重做 60→92）：横图、原版画面即黑 clear 无几何（像素 0,0,0 实测）、柱状示意图已删。残差：compute/storage/Readback blocked（不计算不回读）、画外小立方 stand-in；未与原图像素并排，±5 |
+| shader_shader_defs | 37 | 26 | 27 | 90 | 复评（线5 重做 68→90）：横图、蓝/红双立方原版机位、标题/地面/绿线框已删、ClearColor+sun 5。残差：shader def/pipeline specialization blocked、颜色逐件烘焙；未与原图像素并排，±5 |
+| shader_shader_material | 36 | 26 | 27 | 89 | 复评（线5 重做 62→89，未过 90 如实登记）：横图、蓝立方鸟图标面片、标题/地面已删、ClearColor+sun 5。残差：custom material/uniform/sampler blocked、icon.png 未抄面片近似、AlphaMode::Blend 缺席；未与原图像素并排，±5 |
+| shader_shader_material_bindless | 36 | 26 | 27 | 89 | 复评（线5 重做 50→89，未过 90 如实登记）：横图、蓝立方+红圆柱双主体完整入画、标题/地面已删、ClearColor+sun 5。残差：bindless binding array blocked、logo 面片为等价可视化非原图；未与原图像素并排，±5 |
+| shader_shader_material_screenspace_texture | 36 | 26 | 26 | 88 | 复评（线5 重做 66→88，未过 90 如实登记）：横图、绿平面+彩纹立方、黄色屏框/标题已删、point 1002W 校准+ClearColor。残差：viewport UV/screenspace 采样 blocked、图案烘焙非屏固定、轨道相机冻结、FlightHelmet ORM 纹理未抄；未与原图像素并排，±5 |
+| shader_shader_prepass | 35 | 26 | 26 | 87 | 复评（线5 重做 62→87，未过 90 如实登记）：横图、绿平面+三立方（不透明/alpha-mask 棋盘/alpha-blend）原版场景、深度/法线/运动面板与标签已删、point 1002W+ClearColor。残差：prepass 纹理/MSAA/alpha-mask shader blocked、全屏 prepass 输出模式未呈现（只呈现底层场景）、icon 面片近似；未与原图像素并排，±5 |
+| shader_storage_buffer | 37 | 26 | 27 | 90 | 复评（线5 重做 62→90）：横图、13×7 彩立方网格填满画面、标题已删、ClearColor+sun 5。残差：storage buffer/MeshTag/vertex shader blocked、t=1.0 公式色静态快照；未与原图像素并排，±5 |
 
 ### shader_advanced 类（13 例，2026-12-30 线6 横图重渲复评）
 
@@ -633,14 +633,166 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | time_timers | B | 28 | 20 | 22 | 70 | 计时条+percent 刻度在；无数值。队列同上 |
 | time_virtual_time | B | 28 | 20 | 22 | 70 | real/virtual 双道在；无标签。队列同上 |
 
+## ecs / app 类（53 例，2026-12-30 线7/8 定口径 + 首批重做）
+
+### 无预览图例口径（可核查）
+
+- **bevy.org 有无预览图**：2026-12-30 文本抓取
+  https://bevy.org/examples/ 索引核对，Application 与
+  ECS 两节标题下**无任何例条目**（无 showcase 图、无
+  WASM 运行入口；3D/Animation 等节则逐例有图）。故
+  ecs 35 + app 18 **无 bevy.org 预览图可比**，不与
+  有图例混报同一「像原图」口径，单独按下列编码口径
+  打分，分数与有图例同为 40+30+30、≥90 达标，但
+  含义是「可视化编码忠实且可读」，不是像素相似。
+- **分类**：N1 纯控制台/headless（上游只有
+  println/info!/日志，无画面）；N2 上游有 2D/UI/
+  窗口画面但按 AGENTS.md 排除表不抄（ecs_delayed_
+  commands、ecs_entity_disabling、ecs_fallible_
+  params、ecs_hotpatching_systems、ecs_observers、
+  ecs_parallel_query、ecs_removal_detection、
+  app_drag_and_drop、app_logs、app_no_renderer、
+  app_return_after_run、app_settings）；S 上游有真
+  3D 场景源码构图（app_headless_renderer、
+  app_externally_driven_headless_renderer、
+  app_render_recovery：白 Circle + srgb(124,144,255)
+  Cuboid + PointLight (4,8,4)，以源码构图为准，
+  本地以场景块 + 管线阶段块编码）。
+- **打分**：构图 40 = 编码构图（源码实体/组件/
+  系统/关系的数量、拓扑、顺序在布局中可核对，
+  以各例 gen.ml 头注语义登记为准）+ 主体占比/
+  无裁切/关键节点无遮挡 + 流向/层级可读；光照 30
+  = 可读性光照（曝光/对比、阴影不吞主体、背景
+  深色可辨、不过曝不近黑）；颜色 30 = 颜色编码
+  （同角色同色、异角色可分、底座/背景不抢主体）。
+  ≥90 硬门槛：关键节点全可见、主体宽约 ≥55%
+  画幅、编码计数与头注一致。目检 ±5。与线8
+  asset/audio/input/window/state/time 节 B 类口径
+  对齐：无文字标签的纯色块阵列构图封顶 33/40
+  （观众无法从图面读出语义，不因头注写了语义
+  给满）；仅形态象形本身可读（孤块=空 app、空
+  窗口框+红叉=无 renderer、锁框=immutable、
+  灰块沉降=disabled、组件块脱离实体=removal）
+  且计数可核时构图可至 36。队列例过线须加
+  stroke 标签（同 audio 类标题/数值标签先例）
+  或做实象形，不靠拉近机位 alone 冲 90。
+- **不可视面 blocked 登记**（不扣分也不冒充）：
+  控制台文本/日志原文、live ECS runtime 执行、
+  窗口/OS 事件、键盘/点击输入、时序与并行非确定
+  性，均已在各例 gen.ml 头注 BLOCKED 节登记；
+  静态帧只评 t=0 编码，5 秒视频的 bone-swing/
+  阶段运动不进本分。编码若与头注计数不符则构图
+  分直接扣至 <90，不以 blocked 豁免。
+- **本轮动作**：53 例全量 854×480 横图本地 bob
+  单帧重渲（ecs 35 竖图 + app 4 竖图消除，app 其余
+  14 横图同口径重渲确认；Extract 等价 ok ×53，
+  本地单帧不冒充 Action 150 帧 verify），逐例
+  拼图目检初评：72–86 分、0 例达标（主因主体
+  占比小、9.5² 地板/黑底占幅）。首批最低 8 例
+  重做（拉近机位、ecs 地板按主体范围收缩、app
+  背景强度 0.5→2.8 抬离近黑）后复评 8/8 达 90；
+  其余 45 例入队（见节末队列），不预支分数。
+
+### ecs 类（35 例，N1 为主，N2 标 †）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| ecs_callbacks | 29 | 25 | 26 | 80 | 6 callback 块成行在；主体偏小偏上、地板空 |
+| ecs_change_detection | 32 | 26 | 26 | 84 | 双值柱列升序可读；拉近可望过线 |
+| ecs_component_hooks | 30 | 25 | 25 | 80 | 四 hook 门环实体；后门被遮 |
+| ecs_contiguous_query | 33 | 26 | 25 | 84 | 4×4 表格+健康衰减+红 despawn 格；底栏抢幅 |
+| ecs_custom_executor | 31 | 25 | 26 | 82 | executor 球+系统行+计数柱；主体偏小 |
+| ecs_custom_query_param | 33 | 26 | 27 | 86 | 组件色叠块计数可核；前栏抢幅 |
+| ecs_custom_schedule | 33 | 26 | 26 | 85 | 7 阶段柱序+橙自定义段；拉近可望过线 |
+| ecs_delayed_commands † | 33 | 26 | 26 | 85 | 5×5 网格+涟漪色环同上游 2D 构图；中心球小 |
+| ecs_dynamic | 33 | 26 | 27 | 86 | 运行时类型列色分明；拉近可望过线 |
+| ecs_ecs_guide | 30 | 25 | 25 | 80 | 玩家/分数柱在；后排遮挡 |
+| ecs_entity_disabling † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+地板 8.6×5.4 收缩，3 绿 enabled + 3 灰 sunk disabled + reenable 球全可见。残差：2D sprite/文字列表排除、click 输入 blocked |
+| ecs_error_handling | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 ok/红 Err/橙 observer 三球 + 紫 handler 栏 + 灰 missing 资源可读。残差：日志/panic 文本 blocked |
+| ecs_extraction | 29 | 25 | 25 | 79 | 主/渲染双世界+桥在；主体稀疏偏小 |
+| ecs_fallible_params † | 31 | 25 | 26 | 82 | 玩家中心+敌环+红 gate；布局散 |
+| ecs_fixed_timestep | 32 | 26 | 26 | 84 | 小 frame tick 列 vs 高 fixed tick 对照清 |
+| ecs_generic_system | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 8.0×5.6，粉/绿双 marker 簇 + 紫 generic 球 + 黄 printer 球全可见。残差：OnExit 时序 blocked |
+| ecs_hierarchy | 32 | 26 | 26 | 84 | 父块居中+子/孙环；后排子块半遮、showcase 栏抢幅 |
+| ecs_hotpatching_systems † | 31 | 26 | 25 | 82 | text 板+patch 球+栏；主体偏小 |
+| ecs_immutable_components | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 mutable + 蓝 immutable 锁框 + 紫 NameIndex 栏 + 三 name 球可读。残差：hook 维护索引过程 blocked |
+| ecs_iter_combinations | 33 | 26 | 26 | 85 | 星居中+行星环+配对杆；主体偏小 |
+| ecs_message | 32 | 26 | 25 | 83 | 健康柱递减序清；后排块遮挡 |
+| ecs_nondeterministic_system_order | 31 | 25 | 26 | 82 | 双资源柱+乱序系统块；流向弱 |
+| ecs_observer_propagation | 29 | 25 | 24 | 78 | goblin+护甲环在；绿柱遮挡主体、色杂 |
+| ecs_observers † | 33 | 26 | 25 | 84 | 雷区网格+中心爆炸球同上游 2D 构图；前栏抢幅 |
+| ecs_one_shot_systems | 29 | 25 | 26 | 80 | callback 块行+trigger 球；主体偏小 |
+| ecs_parallel_query † | 33 | 26 | 26 | 85 | 三色 lane 网格同上游 sprite 阵；前栏抢幅 |
+| ecs_relationships | 33 | 26 | 26 | 85 | 环+黄 link 杆边可核；主体偏小 |
+| ecs_removal_detection † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 5.6×6.8，橙实体 + 灰已移除组件 + 青 observer 球 + 紫 remove 栏全可见。残差：上游 2D sprite 变色排除 |
+| ecs_run_conditions | 30 | 25 | 26 | 81 | gate 柱+系统块在；后排遮挡 |
+| ecs_startup_system | 30 | 25 | 25 | 80 | 高 startup 柱 vs update tick 行；tick 过小 |
+| ecs_state_scoped | 32 | 26 | 26 | 84 | 三状态区色分+timer 球；拉近可望过线 |
+| ecs_system_closure | 32 | 26 | 25 | 83 | 捕获球+计数柱升序清 |
+| ecs_system_param | 31 | 26 | 26 | 83 | 玩家行+param 板+计数柱；板抢幅 |
+| ecs_system_piping | 33 | 26 | 26 | 85 | 阶段块升序+结果球；球偏离主体 |
+| ecs_system_stepping | 32 | 26 | 26 | 84 | 系统行+高亮步+debugger 栏清 |
+
+### app 类（18 例，N1 为主，N2 标 †，S 标 ‡）
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| app_custom_loop | 32 | 23 | 26 | 81 | stdin→update→exit 流块清；黑底、主体偏下 |
+| app_drag_and_drop † | 31 | 23 | 25 | 79 | 窗口框+拖入文件块；黑底稀疏 |
+| app_empty | 36 | 27 | 27 | 90 | 复评（首批重做，初评 72）：斜机位拉近+背景强度 2.8，孤 App 块居中占幅即全部语义（无插件/系统/窗口）。残差：黑底座占下幅 |
+| app_empty_defaults | 32 | 23 | 26 | 81 | App 块+插件弧环清；黑底 |
+| app_externally_driven_headless_renderer ‡ | 30 | 23 | 25 | 78 | 场景块+渲染框+泵 tick 在；真场景（圆盘+蓝立方）被缩在左侧、黑底 |
+| app_headless | 31 | 23 | 26 | 80 | 双 app 块+tick 列；黑底 |
+| app_headless_renderer ‡ | 30 | 23 | 26 | 79 | GPU 图像→buffer→存文件管线清；真场景缩在左侧、黑底 |
+| app_log_layers | 33 | 24 | 27 | 84 | 日志级别柱色序清；黑底 |
+| app_log_layers_ecs | 33 | 24 | 27 | 84 | 捕获→channel→ECS→分级行流清；黑底 |
+| app_logs † | 32 | 23 | 26 | 81 | 级别柱+once 列在；黑底、Text 排除 |
+| app_no_renderer † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，空窗口框+5 插件块+红叉 renderer 全可见。残差：winit 窗口面排除 |
+| app_plugin | 32 | 23 | 26 | 81 | 插件框双块+timer tick 列；黑底 |
+| app_plugin_group | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，灰 DefaultPlugins + 蓝组框内 hello/world 双插件 + ghost 块可读。残差：info! 文本 blocked |
+| app_render_recovery ‡ | 31 | 23 | 26 | 80 | 错误键/策略块阵在；真场景仅左蓝块、黑底 |
+| app_return_after_run † | 32 | 23 | 25 | 80 | 前 println→窗口→后 println 流清；黑底 |
+| app_settings † | 31 | 23 | 26 | 80 | counter/settings 块+显示框；黑底、窗口文字排除 |
+| app_thread_pool_resources | 33 | 24 | 26 | 83 | 四线程等高柱+顶栏清；黑底 |
+| app_without_winit | 31 | 23 | 25 | 79 | 插件行+红叉 winit+camera 块；黑底散 |
+
+### 本节计数与队列
+
+- 已评 53（ecs 35 + app 18），达标 8（首批重做
+  全 90±5），未达标 45。接线8 节「已评 222、
+  未评残余 53（ecs+app）」：本节评完后已评
+  222 + 53 = 275 = bevy 非排除全数，未评残余
+  0；达标总数待协调者统一复算（头部计数为线1
+  复算时点数，其后多线已另行达标），本节只报
+  本节 8/53，不冒充全台账达标总数。
+- 队列（45 例，按分升序：拉近机位+地板/底座
+  收缩+app 背景强度 2.8 + stroke 标签/象形做实
+  破 33 封顶，S 类另放大真场景块）：78
+  observer_propagation /
+  externally_driven_headless_renderer；79
+  extraction / drag_and_drop / headless_renderer /
+  without_winit；80 callbacks / component_hooks /
+  ecs_guide / one_shot_systems / startup_system /
+  headless / render_recovery / return_after_run /
+  settings；81 run_conditions / custom_loop /
+  empty_defaults / logs / plugin；82 custom_
+  executor / fallible_params / hotpatching /
+  nondeterministic_system_order；83 message /
+  system_closure / system_param / thread_pool_
+  resources；84 change_detection / fixed_
+  timestep / hierarchy / observers / state_scoped /
+  system_stepping / log_layers / log_layers_ecs /
+  contiguous_query；85 iter_combinations /
+  relationships / system_piping / custom_schedule /
+  parallel_query / delayed_commands；86 custom_
+  query_param / dynamic。
+
 ## 后续轮次
 
-- 未评残余 53 例：ecs 35、app 18（asset/input/
-  window/audio/state/time 60 例已于 2026-12-30 线8
-  定口径全评，见上节；已评 162+60=222，头部计数
-  待协调者统一重数）。ecs/app 多为控制台/ECS 面、
-  无 bevy.org 3D 预览图；补评前须先定口径，未定
-  口径前不打分、不得报相似度完成。
+- 未评残余 0 例：asset/input/window/audio/state/
+  time 60 例线8 定口径全评、ecs 35 + app 18 线7/8
+  定口径全评（见上两节），已评 275 = bevy 非排除
+  全数；达标总数与头部计数待协调者统一重数。
 - 非 bevy 自有 14 例不入相似度台账分母；其画面
   验收走各自线台账（如 human 系），不在此冒充。
 - 每例修复：重渲预览图（Action 口径见 AGENTS.md）

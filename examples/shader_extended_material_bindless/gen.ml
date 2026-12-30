@@ -351,18 +351,14 @@ let write_all label =
 let () =
   ex_name := "shader_extended_material_bindless"; ex_id := 705;
   ex_camera := "-2,-5,2.5:0,0,0.25:45";
-  ex_lights := [ "light=sun:-0.58,0.58,-0.58:1,1,1:2.4" ];
-  ex_extra := [ "background=0.12,0.12,0.16:0.5" ];
-  ex_header := "# Bevy examples/shader/extended_material_bindless.rs (MIT/Apache):\n# GRAY_600 UV sphere r=1 modulated by RED x uv_checker_bw via bindless\n# ExtendedMaterial (index table 50..53 @binding100, data @101), rotating.\n# Baked: dark red-gray sphere + red/dark checker hemisphere tiles.\n# BLOCKED: bob has NO bindless/storage-array/ExtendedMaterial/shader\n# surface; checker texture not copied, rotation static snapshot.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_extended_material_bindless/shader_extended_material_bindless.humanoc \\\n#     --out build/examples/shader_extended_material_bindless --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_extended_material_bindless.gif\n"
+  ex_lights := [ "light=sun:-0.58,0.58,-0.58:1,1,1:5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/extended_material_bindless.rs (MIT/Apache):\n# GRAY_600 UV sphere r=1 modulated by RED x uv_checker_bw via bindless\n# ExtendedMaterial (index table 50..53 @binding100, data @101), rotating.\n# Baked: dark red-gray sphere + red/dark checker hemisphere tiles.\n# BLOCKED: bob has NO bindless/storage-array/ExtendedMaterial/shader\n# surface; checker texture not copied, rotation static snapshot.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_extended_material_bindless/shader_extended_material_bindless.humanoc \\\n#     --out build/examples/shader_extended_material_bindless --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_extended_material_bindless.gif\n"
 
 let () =
-  ground_sized 8. 6.;
-  spherec "plastic" (0.32,0.1,0.1) (0.,0.,0.5) 1.0;
+  spherec "plastic" (0.45,0.2,0.2) (0.,0.,0.5) 1.0;
   sphere_tiles (0.,0.,0.5) 1.0 12 9 (fun u v ->
     let i = int_of_float (u *. 12.) and j = int_of_float (v *. 9.) in
     if (i + j) mod 2 = 0 then Some ("plastic", (0.85,0.16,0.14))
-    else Some ("plastic", (0.22,0.07,0.07)));
-  named "white";
-  text "white" (-2.3,0.,2.05) (0.4,0.,0.) (0.,0.,0.55) 0.035
-    "BINDLESS";
+    else Some ("plastic", (0.42,0.42,0.45)));
   write_all "shader_extended_material_bindless"

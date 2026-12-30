@@ -355,12 +355,11 @@ let write_all label =
 let () =
   ex_name := "shader_extended_material"; ex_id := 704;
   ex_camera := "-2,-5,2.5:0,0,0.25:45";
-  ex_lights := [ "light=sun:-0.58,0.58,-0.58:1,1,1:2.4" ];
-  ex_extra := [ "background=0.12,0.12,0.16:0.5" ];
-  ex_header := "# Bevy examples/shader/extended_material.rs (MIT/Apache upstream):\n# red Sphere r=1, ExtendedMaterial extension (quantize_steps=1, binding\n# 100) sets base_color.b=base_color.r (red->magenta) pre-lighting and\n# quantizes lit colour post-lighting; rotating directional light.\n# Baked: magenta plastic sphere + quantized-shade band rings.\n# BLOCKED: bob has NO ExtendedMaterial/MaterialExtension/custom\n# fragment shader/uniform surface; extension does not execute, rings\n# are equivalent visualisation; light rotation static snapshot.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_extended_material/shader_extended_material.humanoc \\\n#     --out build/examples/shader_extended_material --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_extended_material.gif\n"
+  ex_lights := [ "light=sun:-0.58,0.58,-0.58:1,1,1:5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/extended_material.rs (MIT/Apache upstream):\n# red Sphere r=1, ExtendedMaterial extension (quantize_steps=1, binding\n# 100) sets base_color.b=base_color.r (red->magenta) pre-lighting and\n# quantizes lit colour post-lighting; rotating directional light.\n# Baked: magenta plastic sphere + quantized-shade band rings.\n# BLOCKED: bob has NO ExtendedMaterial/MaterialExtension/custom\n# fragment shader/uniform surface; extension does not execute, rings\n# are equivalent visualisation; light rotation static snapshot.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_extended_material/shader_extended_material.humanoc \\\n#     --out build/examples/shader_extended_material --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_extended_material.gif\n"
 
 let () =
-  ground_sized 8. 6.;
   spherec "plastic" (0.9,0.08,0.85) (0.,0.,0.5) 1.0;
   (* Quantized shade bands: latitude rings in posterized
      magenta steps, brightest toward the light. *)
@@ -371,7 +370,4 @@ let () =
     col "plastic" shade 0.05 shade;
     circle "band" (0.,0.,z) r (1.,0.,0.) (0.,1.,0.) 0.028)
     [-0.95;-0.55;-0.15;0.25;0.65;1.0];
-  named "white";
-  text "white" (-1.9,0.,2.05) (0.4,0.,0.) (0.,0.,0.55) 0.035
-    "EXTENDED";
   write_all "shader_extended_material"

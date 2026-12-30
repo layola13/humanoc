@@ -62,8 +62,10 @@ let mesh_part name m mat colour bone =
   write_mesh name m; part name mat colour bone
 
 let header = {|# Bevy examples/scene/bsn.rs (MIT/Apache upstream), humanoc form:
-# BSN composition visualised as nested slabs (1 unit = 50px):
-# SceneList [Camera2d marker, ui() full-screen Node panel],
+# Similarity redo line5: true upstream UI layout -- two 150x65
+# buttons centred in a row on the Bevy ClearColor frame (854x480:
+# buttons ~36% width, ~14% height), slab stand-ins (1 unit = 50px).
+# SceneList [Camera2d, ui() full-screen Node],
 # Children [button("Ok"), button("Cancel") with BackgroundColor
 # patch srgb(0.4,0.15,0.15)]; button() = 150x65 Node, 5px black
 # border, BackgroundColor srgb(0.15,0.15,0.15), Text label bars
@@ -94,51 +96,31 @@ clipdecl=press:5
 clippose=press:ok_btn:0,0,0:6,0,0
 clippose=press:cancel_btn:6,0,0:0,0,0
 ground=false
-background=0.08,0.09,0.11:0.6
-camera=0,-11,3.4:0,0,1.0:42
+background=0.169,0.173,0.184:1.7
+camera=0,-11.5,1.35:0,0,1.35:45
 light=area:0,-7,6:0,0,0.8:1,1,1:900:12,7
 light=point:4,-4,7:1,1,1:500:0
 |}
 
 let () =
-  (* SceneList root plinth + Camera2d marker (left, small) *)
-  box_part "base" (0., 0.35, -0.16) (10.4, 3.4, 0.32)
-    "matte" "0.16,0.17,0.20" None;
-  box_part "camera2d" (-4.3, 0., 0.55) (0.7, 0.5, 0.7)
-    "plastic" "0.35,0.55,0.95" None;
-  mesh_part "camera_lens"
-    (tube [ (-4.3, -0.25, 0.55); (-4.3, -0.62, 0.55) ] [ 0.2; 0.26 ] 16)
-    "plastic" "0.10,0.12,0.16" None;
-  (* ui() full-screen Node panel: 100% x 100% centred row *)
-  box_part "ui_panel" (0.4, 0.55, 1.35) (7.6, 0.35, 3.1)
-    "matte" "0.22,0.23,0.27" None;
-  (* button(label) reused twice: 150x65px = 3.0x1.3, gap 5px;
-     centres x = 0.4 -/+ (1.5 + 0.05 + 1.5) + ... row centred
-     on panel: total width 3+0.1+3 = 6.1, centres 0.4-/+1.55 *)
+  (* ui() full-screen Node has no background: ClearColor frame *)
   let button name cx bg bone label_bars =
     (* black border frame: 5px = 0.1, slightly larger slab *)
     box_part (name ^ "_border") (cx, 0.30, 1.35) (3.2, 0.30, 1.5)
       "matte" "0,0,0" (Some bone);
     box_part name (cx, 0.16, 1.35) (3.0, 0.30, 1.3)
-      "plastic" bg (Some bone);
+      "matte" bg (Some bone);
     (* Text(label) bars: one bar per character, 33px font *)
-    let bw = 0.30 in
-    let total = float label_bars *. bw +. float (label_bars - 1) *. 0.09 in
+    let bw = 0.18 in
+    let total = float label_bars *. bw +. float (label_bars - 1) *. 0.06 in
     for i = 0 to label_bars - 1 do
-      let x = cx -. total /. 2. +. bw /. 2. +. float i *. (bw +. 0.09) in
+      let x = cx -. total /. 2. +. bw /. 2. +. float i *. (bw +. 0.06) in
       box_part (Printf.sprintf "%s_label_%d" name i)
-        (x, -0.03, 1.35) (bw, 0.08, 0.55)
+        (x, -0.03, 1.35) (bw, 0.08, 0.40)
         "neon" "0.9,0.9,0.9" (Some bone)
     done in
-  button "button_ok" (-1.15) "0.15,0.15,0.15" "ok_btn" 2;
-  button "button_cancel" 1.95 "0.4,0.15,0.15" "cancel_btn" 6;
-  (* on(PointerPress) observer markers under each button *)
-  mesh_part "observer_ok"
-    (tube [ (-1.15, 0., 0.45); (-1.15, 0., 0.12) ] [ 0.05; 0.16 ] 12)
-    "neon" "0.95,0.75,0.25" None;
-  mesh_part "observer_cancel"
-    (tube [ (1.95, 0., 0.45); (1.95, 0., 0.12) ] [ 0.05; 0.16 ] 12)
-    "neon" "0.95,0.75,0.25" None;
+  button "button_ok" (-1.55) "0.15,0.15,0.15" "ok_btn" 2;
+  button "button_cancel" 1.55 "0.4,0.15,0.15" "cancel_btn" 6;
   let oc = open_out "scene_bsn.humanoc" in
   output_string oc header;
   List.iter (fun l -> output_string oc (l ^ "\n")) (List.rev !parts);

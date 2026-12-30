@@ -353,9 +353,9 @@ let () =
   ex_name := "shader_shader_material_screenspace_texture";
   ex_id := 712;
   ex_camera := "4,-4,2.5:0,0,0.25:45";
-  ex_lights := [ "light=point:4,-4,8:1,1,1:2500:0" ];
-  ex_extra := [ "background=0.12,0.12,0.16:0.5" ];
-  ex_header := "# Bevy examples/shader/shader_material_screenspace_texture.rs:\n# green plane 5x5 srgb(0.3,0.5,0.3), point light (4,8,4), cube\n# (0,0.5,0) sampling FlightHelmet ORM texture by viewport UV (pattern\n# screen-fixed), camera orbiting 45deg/s from (4,2.5,4). Baked:\n# screen-aligned gradient/noise face tiles.\n# BLOCKED: bob has NO viewport-UV/screenspace sampling/shader surface;\n# texture not copied, orbit static snapshot, screen-fixity not shown\n# in motion.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material_screenspace_texture/shader_shader_material_screenspace_texture.humanoc \\\n#     --out build/examples/shader_shader_material_screenspace_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material_screenspace_texture.gif\n"
+  ex_lights := [ "light=point:4,-4,8:1,1,1:1002:0" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/shader_material_screenspace_texture.rs:\n# green plane 5x5 srgb(0.3,0.5,0.3), point light (4,8,4), cube\n# (0,0.5,0) sampling FlightHelmet ORM texture by viewport UV (pattern\n# screen-fixed), camera orbiting 45deg/s from (4,2.5,4). Baked:\n# screen-aligned gradient/noise face tiles.\n# BLOCKED: bob has NO viewport-UV/screenspace sampling/shader surface;\n# texture not copied, orbit static snapshot, screen-fixity not shown\n# in motion.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material_screenspace_texture/shader_shader_material_screenspace_texture.humanoc \\\n#     --out build/examples/shader_shader_material_screenspace_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material_screenspace_texture.gif\n"
 
 let screen_pattern u v =
   let n = 0.5 +. 0.5 *. sin (u *. 21. +. v *. 13.) in
@@ -369,10 +369,4 @@ let () =
   face_tiles (0.,0.,0.5) 1. 9 `Right screen_pattern;
   face_tiles (0.,0.,0.5) 1. 9 `Top screen_pattern;
   (* screen frame marker: pattern is viewport-fixed upstream *)
-  named "yellow";
-  rect_wire "yellow" (0.,-1.6,1.35) (1.,0.,0.) (0.,0.,1.)
-    1.7 1.15 0.03;
-  named "white";
-  text "white" (-2.5,-1.2,2.9) (0.4,0.,0.) (0.,0.,0.55) 0.035
-    "SCREEN UV";
   write_all "shader_shader_material_screenspace_texture"

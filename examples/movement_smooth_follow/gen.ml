@@ -97,8 +97,9 @@ let header = {|# Bevy examples/movement/smooth_follow.rs (MIT/Apache
 # (4,8,4), Camera3d (-2,3,5)->origin, Bevy (x,y,z)->bob
 # (x,-z,y). gen.ml replays move_target (speed 5 toward random
 # points in Cuboid(4), framed) + move_follower smooth_nudge
-# (decay 2) for 150 steps dt=1/30: blue/red path tubes,
-# ghosts every 0.5 s, spheres at t=5 s.
+# (decay 2) for 150 steps dt=1/30; similarity redo line5 shows
+# only the upstream plane + target/follower spheres at t=5 s
+# (path tubes/ghosts/legal frame removed), ClearColor bg.
 # BLOCKED / approximation (registered, not faked):
 # - Real-time smooth_nudge systems: no runtime surface;
 #   trajectories precomputed with the same equations.
@@ -118,7 +119,7 @@ rig=none
 ground=false
 camera=-2,-5,3:0,0,0:45
 light=point:4,-4,8:1,1,1:14000:0
-light=area:-2,-5,4:0,0,0:1,1,1:250:6,4
+background=0.169,0.173,0.184:1.7
 |}
 
 (* deterministic LCG standing in for ChaCha8Rng (registered) *)
@@ -160,34 +161,6 @@ let () =
   (* plane 12x12 at Bevy y=-2.5 -> bob z=-2.5 *)
   box_part "plane" (0., 0., -2.56) (12., 12., 0.12)
     "matte" "0.3,0.15,0.3";
-  (* Cuboid(4) legal-region frame edges *)
-  let c = 2.0 in
-  let corners = [ (-.c,-.c,-.c); (c,-.c,-.c); (c,c,-.c); (-.c,c,-.c);
-                  (-.c,-.c,c); (c,-.c,c); (c,c,c); (-.c,c,c) ] in
-  let edges = [ (0,1); (1,2); (2,3); (3,0); (4,5); (5,6); (6,7); (7,4);
-                (0,4); (1,5); (2,6); (3,7) ] in
-  List.iteri (fun i (a, b) ->
-    mesh_part (Printf.sprintf "legal_edge_%d" i)
-      (tube [ bob (List.nth corners a); bob (List.nth corners b) ]
-         0.02 8)
-      "neon" "0.55,0.58,0.62") edges;
-  (* path tubes (every 3rd step to keep the mesh light) *)
-  let thin path =
-    List.filteri (fun i _ -> i mod 3 = 0 || i = 150) path
-    |> List.map bob in
-  mesh_part "target_path" (tube (thin target_path) 0.035 10)
-    "neon" "0.3,0.15,0.9";
-  mesh_part "follower_path" (tube (thin follower_path) 0.035 10)
-    "neon" "0.9,0.3,0.3";
-  (* ghosts every 15 steps = 0.5 s *)
-  List.iteri (fun i p ->
-    if i mod 15 = 0 && i < 150 then
-      mesh_part (Printf.sprintf "target_ghost_%d" i)
-        (sphere (bob p) 0.14) "plastic" "0.3,0.15,0.9") target_path;
-  List.iteri (fun i p ->
-    if i mod 15 = 0 && i < 150 then
-      mesh_part (Printf.sprintf "follower_ghost_%d" i)
-        (sphere (bob p) 0.14) "plastic" "0.9,0.3,0.3") follower_path;
   (* final spheres at t = 5 s, r = 0.3 upstream *)
   mesh_part "target_sphere" (sphere (bob !target) 0.3)
     "plastic" "0.3,0.15,0.9";

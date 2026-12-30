@@ -352,9 +352,9 @@ let write_all label =
 let () =
   ex_name := "shader_array_texture"; ex_id := 702;
   ex_camera := "5,-7.5,5:0.5,0,0:45";
-  ex_lights := [ "light=sun:-0.55,0.18,-0.37:1,1,1:2.2" ];
-  ex_extra := [ "background=0.12,0.12,0.16:0.5" ];
-  ex_header := "# Bevy examples/shader/array_texture.rs (MIT/Apache upstream), humanoc form:\n# 11 cubes x=-4.5..5.5, directional light, camera (5,5,5)->(1.5,0,0);\n# texture_2d_array of 4 layers selected per cube by MeshTag (x mod 4),\n# tags cycling every 1.5 s. Layers baked as 4 face-tile patterns\n# (red checker / green stripes / blue diagonal / yellow cross) at t=0.\n# BLOCKED: bob has NO texture_2d_array/MeshTag/sampler/shader surface;\n# array_texture.png not copied, pattern texels are equivalent\n# visualisation only, tag cycling is a static snapshot.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_array_texture/shader_array_texture.humanoc \\\n#     --out build/examples/shader_array_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_array_texture.gif\n"
+  ex_lights := [ "light=sun:-0.55,0.18,-0.37:1,1,1:5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/array_texture.rs (MIT/Apache upstream), humanoc form:\n# 11 cubes x=-4.5..5.5, directional light, camera (5,5,5)->(1.5,0,0);\n# texture_2d_array of 4 layers selected per cube by MeshTag (x mod 4),\n# tags cycling every 1.5 s. Layers baked as 4 face-tile patterns\n# (red checker / green stripes / blue diagonal / yellow cross) at t=0.\n# BLOCKED: bob has NO texture_2d_array/MeshTag/sampler/shader surface;\n# array_texture.png not copied, pattern texels are equivalent\n# visualisation only, tag cycling is a static snapshot.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_array_texture/shader_array_texture.humanoc \\\n#     --out build/examples/shader_array_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_array_texture.gif\n"
 
 let layer_pattern layer u v =
   let i = int_of_float (u *. 6.) and j = int_of_float (v *. 6.) in
@@ -371,7 +371,6 @@ let layer_pattern layer u v =
   Some ("plastic", if on then base else alt)
 
 let () =
-  named "ground"; box "ground" (0.,0.,-0.56) (15.,7.,0.12);
   for x = -5 to 5 do
     let cx = float x +. 0.5 in
     let tag = ((x mod 4) + 4) mod 4 in
@@ -379,7 +378,4 @@ let () =
     face_tiles (cx,0.,0.) 1. 4 `Front (layer_pattern tag);
     face_tiles (cx,0.,0.) 1. 4 `Top (layer_pattern tag)
   done;
-  named "white";
-  text "white" (-3.4,0.,1.6) (0.4,0.,0.) (0.,0.,0.55) 0.035
-    "ARRAY 4";
   write_all "shader_array_texture"

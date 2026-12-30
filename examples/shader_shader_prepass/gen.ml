@@ -354,10 +354,10 @@ let write_all label =
 
 let () =
   ex_name := "shader_shader_prepass"; ex_id := 713;
-  ex_camera := "-2.5,-7.5,3.6:0,0,0.9:45";
-  ex_lights := [ "light=point:4,-4,8:1,1,1:2500:0" ];
-  ex_extra := [ "background=0.12,0.12,0.16:0.5" ];
-  ex_header := "# Bevy examples/shader/shader_prepass.rs (MIT/Apache upstream):\n# Depth+Normal+MotionVector prepass, Msaa::Off, green plane, cubes\n# x=-1 opaque(rotating)/0 alpha-mask/1 alpha-blend with icon.png,\n# shadow point light, fullscreen quad shows prepass output cycled by\n# Space. Baked: 3 cubes + depth/normal/motion inset panels.\n# BLOCKED: bob has NO prepass textures/MSAA/alpha-mask/shader surface;\n# icon not copied, Space/UI excluded, panels are visualisation only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_prepass/shader_shader_prepass.humanoc \\\n#     --out build/examples/shader_shader_prepass --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_prepass.gif\n"
+  ex_camera := "-2,-5,2.5:0,0,0.25:45";
+  ex_lights := [ "light=point:4,-4,8:1,1,1:1002:0" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_header := "# Bevy examples/shader/shader_prepass.rs (MIT/Apache upstream):\n# Depth+Normal+MotionVector prepass, Msaa::Off, green plane, cubes\n# x=-1 opaque(rotating)/0 alpha-mask/1 alpha-blend with icon.png,\n# shadow point light, fullscreen quad shows prepass output cycled by\n# Space. Baked: 3 cubes + depth/normal/motion inset panels.\n# BLOCKED: bob has NO prepass textures/MSAA/alpha-mask/shader surface;\n# icon not copied, Space/UI excluded, panels are visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_prepass/shader_shader_prepass.humanoc \\\n#     --out build/examples/shader_shader_prepass --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_prepass.gif\n"
 
 let icon_face u v =
   let bird = ((u-.0.5)/.0.32)**2. +. ((v-.0.52)/.0.34)**2. < 1. in
@@ -383,18 +383,4 @@ let () =
     match icon_face u v with
     | Some (_, rgb) -> Some ("glass", rgb) | None -> None);
   (* prepass output panels: depth / normals / motion *)
-  panel_tiles (-2.1,1.3,2.6) 1.9 1.4 8 6 (fun u v ->
-    let d = 0.15 +. 0.8 *. (1. -. sqrt ((u-.0.5)**2. +. (v-.0.5)**2.)) in
-    Some ("plastic", (d,d,d)));
-  panel_tiles (0.,1.3,2.6) 1.9 1.4 8 6 (fun u v ->
-    Some ("plastic", (u, v, 0.85)));
-  panel_tiles (2.1,1.3,2.6) 1.9 1.4 8 6 (fun u v ->
-    Some ("plastic", (0.5 +. 0.5 *. sin (u *. 9.), 0.5 +. 0.5 *. cos (v *. 9.), 0.1)));
-  named "white";
-  text "white" (-2.85,1.2,3.65) (0.3,0.,0.) (0.,0.,0.42) 0.028
-    "DEPTH";
-  text "white" (-0.85,1.2,3.65) (0.3,0.,0.) (0.,0.,0.42) 0.028
-    "NORMAL";
-  text "white" (1.35,1.2,3.65) (0.3,0.,0.) (0.,0.,0.42) 0.028
-    "MOTION";
   write_all "shader_shader_prepass"
