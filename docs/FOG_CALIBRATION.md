@@ -1,0 +1,164 @@
+# Fog 校准：Bevy DistanceFog / FogVolume → bob fog(amount=, height=)
+
+2026-12-30，用户指出 fog 与 Bevy 原版差别很大。对照
+`~/workspace/refs/bevy`（`crates/bevy_pbr/src/fog.rs`、
+`crates/bevy_pbr/src/render/fog.wesl`、examples/3d/{fog,
+atmospheric_fog,fog_volumes,volumetric_fog,scrolling_fog}.rs）
+像素探针校准 bob 1.3.3 真通道。探针工具 `tools/fog_probe.ml`
+（OCaml 胶水驱动真 bob，黑/白墙对，256×144 spp16 --fast，
+tonemap=none exposure=0，像素线性化后取面板中心均值）；
+对比透射率 `T=(W-B)/(W0-B0)`（同距离 amount=0 基线）消去
+inscatter 与面板光照，Bevy fog intensity = 1-T。
+
+## bob 真通道实测
+
+### amount = 消光系数 σ（恒等，±2%）
+
+| amount | d=5 T | d=10 T | d=20 T | d=40 T | σ/amount |
+|---|---|---|---|---|---|
+| 0.01 | 0.957 | 0.909 | 0.817 | 0.665 | 0.88–1.02 |
+| 0.02 | 0.912 | 0.818 | 0.666 | 0.440 | 0.93–1.03 |
+| 0.04 | 0.818 | 0.667 | 0.440 | 0.193 | 1.01–1.03 |
+| 0.08 | 0.671 | 0.441 | 0.193 | 0.036 | 1.00–1.04 |
+| 0.16 | 0.445 | 0.194 | 0.037 | 0.008 | 1.01–1.03 |
+| 0.20 | 0.364 | 0.129 | 0.015 | 0.008 | 1.01–1.05 |
+
+T ≈ exp(-amount·d) 全表成立（饱和端 d·amount≥3.2 除外，
+对比已近噪声底）。**Bevy Exponential density → bob amount
+恒等**，不需要经验系数；spec「0.02 hides 200 m」即
+exp(-0.02·200)=0.018，与实测一致。
+
+### height = 标高，不是天花板
+
+amount=0.08、d=10、视线 z=2 水平：
+
+| height | T | 有效密度因子 | exp(-z/height) |
+|---|---|---|---|
+| 0.5 | 0.986 | 0.017 | 0.018 |
+| 1.0 | 0.894 | 0.140 | 0.135 |
+| 1.4 | 0.822 | 0.246 | 0.240 |
+| 3.0 | 0.658 | 0.523 | 0.513 |
+| 10 | 0.513 | 0.835 | 0.819 |
+| 无 | 0.441 | 1.0 | — |
+
+即 ρ(z) = amount·exp(-z/height)，无 height = 均匀。
+旧注释「fog ceiling」错误，已修正：带 height 的示例有效
+密度要除以视线高度处的 exp(-z/height) 因子补偿。
+
+### 颜色：fog() 无颜色面（blocked），背景补偿实测精确
+
+负向探针（--strict）：`fog(amount=0.08, color=(1,0,0))` →
+`unknown keyword 'color' (valid: wind amount height gust)`；
+`fog(density=…)` 同样拒绝（spec 文案 density= 与二进制不符，
+amount= 为准）。
+
+无 background= 时 bob 默认 world 把 fog inscatter 点到近白：
+amount=0.08、d=40（T≈0.04，黑墙≈inscatter 渐近）实测线性
+(0.774, 0.817, 0.922)，即 sRGB 约 (0.89, 0.91, 0.96)。
+**这就是与原版差别大的主因**：Bevy fog 例颜色 sRGB 0.25 灰、
+atmospheric (0.35,0.48,0.66)，旧示例却用近白亮雾。
+
+补偿方案实测：`background=<Bevy fog 颜色 sRGB 值>`（strength
+缺省 1，即 world(color=c, strength=1)）时 inscatter 渐近
+恰好等于该颜色：
+
+| background | d=40 黑墙线性 | 换算 sRGB | 目标 |
+|---|---|---|---|
+| 0.25,0.25,0.25 | (0.047,0.047,0.047) | 0.25 | 0.25 ✓ |
+| 0.35,0.48,0.66 | (0.098,0.194,0.394) | (0.348,0.476,0.655) | (0.35,0.48,0.66) ✓ |
+| 0.25 灰 strength=0.3 | 0.011 | 0.13 | 过暗 |
+| 0.25 灰 strength=0.1 | 0.0023 | 0.063 | 过暗 |
+| 0.05 灰 strength=1 | d=10 黑墙 0.0014 | — | fog 近黑 |
+| 默认 world | (0.774,0.817,0.922) | ~(0.89,0.91,0.96) | 近白 ✗ |
+
+代价（登记）：background= 同时是 ambient world 光，会给
+场景表面加一层该颜色的环境光（Bevy fog 例 ambient=NONE、
+atmospheric 为默认 ambient）；fog 颜色/背景与 ambient 不能
+独立控制，这是 bob 无 fog 颜色面的结构性近似。反向用法：
+Bevy VolumetricFog ambient_intensity=0 的示例用
+background=0,0,0（或 clear 色）关掉 ambient 点亮的雾，只剩
+sun/point/spot 的 halo/光束，与原版语义对齐。
+
+world(fog=, fog_color=) 是另一条通道（实测 fog_color 红
+确实染红，T 量级与 amount 相同、inscatter 更亮），但
+fog() 存在时它被完全覆盖（实测与纯 fog() 逐像素同值），
+且 pipe_writer 不为 fog 发 world(fog_color=)；本线按
+fog(amount,height) 通道校准，world fog 通道登记为未用面。
+
+## Bevy → bob 换算表（hb_pbr/src/fog.rt to_bob_fog 实现）
+
+Bevy shader（fog.wesl）：intensity 乘 color.alpha 后
+mix(原色, fog_color+directional_lobe, intensity·alpha)；
+Atmospheric 为逐通道 extinction/inscattering 两因子。
+
+| Bevy falloff | bob amount | 依据 |
+|---|---|---|
+| Exponential{density} | density·alpha | σ 恒等实测；alpha 本应乘 intensity，乘 density 为小光学深度近似（登记） |
+| ExponentialSquared{density} | density·sqrt(ln2)·alpha ≈ 0.833·density·alpha | 半强度距离对齐：Bevy I=0.5 于 d=sqrt(ln2)/density，bob 同点 |
+| Linear{start,end} | ln2/((start+end)/2)·alpha | 中点强度 0.5 对齐；近端过雾、远端不满为曲线形残差（下表） |
+| Atmospheric{extinction,inscattering} | luminance(extinction)·alpha | 逐通道消光的亮度加权标量；inscattering 逐通道差异 blocked，颜色走 background 补偿 |
+| FogVolume{density_factor,absorption,scattering} | density_factor·(absorption+scattering)·纹理均值，再除 exp(-z_ray/height) | Bevy 体积消光 σ=density·(abs+scat)；纹理均值未知处登记假设 |
+
+directional_light_color/exponent（sun glow lobe）：bob fog()
+无此面，hb_pbr 层 loud blocked（负向探针保留）；示例层靠
+bob sun 在雾中的天然 halo 近似，颜色/指数不冒充。
+fog color 本身：blocked，background=补偿（上表实测）。
+
+### Linear 5–20（fog 例）曲线
+
+| d | Bevy Linear | bob 0.055（新） | bob 0.08（旧） |
+|---|---|---|---|
+| 5 | 0.000 | 0.240 | 0.330 |
+| 10 | 0.333 | 0.423 | 0.551 |
+| 12.5 | 0.500 | 0.497 | 0.632 |
+| 20 | 1.000 | 0.667 | 0.798 |
+| 30 | 1.000 | 0.808 | 0.909 |
+
+旧 0.08 注释称「midpoint transmittance matched」实测不符
+（中点 0.63 vs 0.50）；新 0.055=ln2/12.5 中点对齐。
+
+### Atmospheric visibility=15（atmospheric_fog 例）曲线
+
+from_visibility_colors(15, extinction sRGB(0.35,0.5,0.66),
+inscattering sRGB(0.8,0.844,1)) 的逐通道消光不是
+ln20/15=0.20：extinction=(1-c_linear)^e·0.1997
+=(0.150,0.104,0.050)，亮度加权 0.110。旧 fog=0.200 把
+Koschmieder β 直接当 σ，消光过强近一倍。
+
+| d | Bevy 消光强度(亮度) | bob 0.11（新） | bob 0.20（旧） |
+|---|---|---|---|
+| 4（near ridge） | 0.35 | 0.36 | 0.55 |
+| 7（mid） | 0.53 | 0.54 | 0.75 |
+| 11（far） | 0.69 | 0.70 | 0.89 |
+| 16（horizon） | 0.81 | 0.83 | 0.96 |
+
+## 示例参数修正
+
+| 示例 | Bevy 原版 | 旧 | 新 |
+|---|---|---|---|
+| fog | Linear 5–20，色 sRGB 0.25 灰，ambient NONE | fog=0.08，无背景（近白雾） | fog=0.055，background=0.25,0.25,0.25 |
+| atmospheric_fog | visibility 15，色 (0.35,0.48,0.66)，dir 色 alpha 0.5 指数 30 | fog=0.200，无背景 | fog=0.11，background=0.35,0.48,0.66 |
+| fog_volumes | FogVolume density_factor 1、scattering 1、absorption 0.3（默认），ambient 0，黑背景 | fog=0.04:1.4（视线 z≈0.8 有效 σ≈0.023，I@bunny≈5%） | fog=0.12:1.4（有效 σ≈0.068，I@bunny≈14%，backdrop 有雾层），background=0,0,0 |
+| volumetric_fog | FogVolume 默认 density_factor 0.1、abs/scat 0.3/0.3 → σ=0.06，ambient 0，clear 0.02 | fog=0.05:4.2（有效 σ≈0.035） | fog=0.085:4.2（视线 z≈1.5，exp(-1.5/4.2)=0.70，有效 σ≈0.060），background=0.02,0.02,0.02 |
+| scrolling_fog | FogVolume density_factor 0.05、abs/scat 默认、噪声纹理（均值假设 0.5）→ σ≈0.015，ambient 0 | fog=0.012，无背景 | fog=0.015，background=0,0,0 |
+
+fog_volumes 的 σ 换算登记：Bevy 雾只在 bunny 体素体积内
+（σ_inside=1.3·纹理值，路径 ~0.6 m），bob 雾层填满全场，
+无法同时对齐 bunny 光学深度与 backdrop 清晰度；0.12 取
+bunny 可见雾感与 backdrop 不洗白的折中，体积形状/纹理
+仍 blocked。scrolling 纹理均值 0.5 为假设（ktx2 未解码），
+σ 量级对齐，滚动/纹理仍 blocked。
+
+## Blocked 登记（不冒充）
+
+- fog 颜色本体、directional_light_color/exponent lobe、
+  Atmospheric 逐通道 extinction/inscattering 分离：bob
+  fog() 无面（负向探针：color= 关键字被 --strict 拒绝）。
+  近似 = background=补偿（inscatter 渐近实测等于目标色）
+  + sun 天然 halo；ambient 副作用如上。
+- Linear 的零雾近端与全雾远端、ExponentialSquared 近端
+  慢升曲线形：单 σ 指数曲线形残差见上表。
+- FogVolume 形状/密度纹理/逐光 VolumetricLight opt-in：
+  bob 雾层全场填充、所有光都散射。
+- alpha 乘 intensity vs 乘 density 的差异（alpha<1 时
+  bob 远端仍全雾、Bevy 封顶 alpha）：登记，未建模。
