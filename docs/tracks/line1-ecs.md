@@ -456,3 +456,23 @@ Resource/Message 无类型化 staging（raw slot）；TypedQuery 只到
 required components #11、泛型 relationship #51 等后置不变；
 §5 语法不确定中泛型 struct/关联类型/泛型方法/turbofish 本节已
 真编通过（bundle/typed_query 全用），其余条目不变。
+
+## 2026-12-30 续节：Query 3 元 + observer entity/custom
+
+- **TypedQuery3<A,B,C>**（typed_query.rt）：三元 fetch
+  entities/count/is_empty/get/single/for_each，三 presence
+  隐含 With，desync 大声 ColumnValueMissing；hb_app 侧
+  **Query3 + query3_param** 同步落地。探针：mesh+material+
+  label 三元 single 真值、换 LightRef 三元 count=0/get=None
+  （三 presence 须同实体）。残余：4+ 元组仍未做，不嵌套冒充。
+- **observer entity 目标 + Custom trigger**（observer.rt）：
+  Observer 加 entity 过滤（generation 含，槽位复用不继承）、
+  `add_observer_for_entity`（死实体大声 EntityNotAlive）、
+  `ObserverEvent::Custom(id)` + `World::trigger_custom`
+  （Bevy On<E>/world.trigger；全局触发不命中 entity 目标，
+  component 过滤的 Custom observer 注册期拒绝，新错误
+  ObserverComponentFilterOnCustom）。World 的 observer impl
+  按语义拆入 observer.rt（world.rt 999→908 行）。
+  #46 回调式 observer 仍 blocked 不变（内置反应+日志分发）。
+- 测试证据：`ocaml tools/build.ml hb_cli` + `hb_cli selftest`
+  全绿，hb_ecs 211、hb_app 32。

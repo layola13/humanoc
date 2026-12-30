@@ -1,9 +1,15 @@
 # preview/ — 示例预览画廊（bob 真渲染）
 
-这里是 humanoc 全部示例的静态预览：**218 张 bob 真渲染预览图**（共 222 例，
-`png/<example>.png`），外加图片画廊和 three.js 查看页。预览图由本地 Rattle
-工具链（`build/hb_cli`、`build/bob`）生成：bob `--fast` 按每个示例工程自身
-的相机与分辨率渲染，动画工程取第 0 帧。不是截图拼贴，也不是外部模型渲染。
+这里是 humanoc 全部示例的静态预览。当前计数（2026-12-30 核对）：
+examples 共 288 目录（287 例有 `main.rt`，1 例
+`gltf_gltf_extension_mesh_2d` 为 EXCLUDED 登记）；
+`png/<example>.png` 旧画廊图 220 张（68 例尚无图），
+平铺 `preview/<example>.png` 新口径图 9 张。预览图由 bob
+真渲染生成，不是截图拼贴，也不是外部模型渲染。
+新口径（AGENTS.md）：每例 854×480 静帧平铺 `preview/`，
+由 GitHub Action render-examples 产出 artifact 后下载回仓；
+68 例缺图与旧 `png/` 画廊（222 例清单）待 Action 首跑
+artifact 回仓后统一补齐/重建，本地不批量渲染冒充。
 
 ## 启动预览
 
