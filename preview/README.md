@@ -125,6 +125,20 @@ bloom，56→90±5；auto_exposure 转向亮槽+墙 emissive，
 58→90±5；parenting 拉近+1002W+area fill，58→90±5；
 specular_tint pisa 立面 stand-in，60→90±5。
 
+ecs/app 无图例定口径+首批重做（2026-12-30 线7/8，
+854×480 横图，本地 bob 单帧，Extract 等价 ok ×53；
+150 帧视频仍交 Action）：bevy.org/examples 的
+Application/ECS 两节无例条目、无预览图，按
+docs/SIMILARITY.md ecs/app 节编码口径（N1 控制台/
+N2 2D·UI 排除/S 真场景源码）全量横图重渲初评
+53 例 72–86 分；首批最低 8 例重做（app_empty
+72→90、ecs_entity_disabling 77→90、app_no_
+renderer 77→90、app_plugin_group 77→90、
+ecs_error_handling 78→90、ecs_generic_system
+78→90、ecs_immutable_components 78→90、
+ecs_removal_detection 78→90，拉近机位+地板收缩+
+app 背景强度 2.8），其余 45 例队列登记台账。
+
 ## 启动预览
 
 在仓库根目录执行：

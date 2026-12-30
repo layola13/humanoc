@@ -29,7 +29,7 @@ let dir = Filename.dirname Sys.argv.(0)
    motion 's' static on root, 'z' spin in place, 'x' nod,
    'o' orbit about the scene centre (carrier bone). *)
 let entities =
-  [ ("floor", "box", 0.000, 0.000, -0.060, 9.500, 9.500, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
+  [ ("floor", "box", 0.000, 0.200, -0.060, 6.800, 6.600, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
     ("ok_system", "sphere", -2.400, 0.600, 0.900, 1.000, 1.000, 1.000, 0.200, 0.750, 0.300, 'z', 40.0);
     ("failing_system", "sphere", 0.000, 0.600, 0.900, 1.000, 1.000, 1.000, 0.860, 0.150, 0.150, 'x', 40.0);
     ("fallible_observer", "sphere", 2.400, 0.600, 0.900, 1.000, 1.000, 1.000, 0.950, 0.550, 0.150, 'x', 40.0);
@@ -71,7 +71,7 @@ let () =
     | 'x' ->
         p "clippose=ecs:b_%s:%s,0,0:%s,0,0\n" label (f (-.ang)) (f ang)
     | _ -> ()) entities;
-  p "camera=0,-11.5,7.5:0,0,0.7:45\n";
+  p "camera=0,-8.5,5.8:0,0,0.6:45\n";
   p "light=point:4,-4,8:1,1,1:2600:0\n";
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
