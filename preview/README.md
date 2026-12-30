@@ -12,3 +12,4 @@ OCaml 驱动 bob 真渲染 854×480 静帧预览图
 | [pan_camera_controller](../examples/pan_camera_controller/) | ![pan_camera_controller](pan_camera_controller.png) | verify ok (7 parts, 1 lights) |
 | [pan_orbit_camera_cad](../examples/pan_orbit_camera_cad/) | ![pan_orbit_camera_cad](pan_orbit_camera_cad.png) | verify ok (10 parts, 2 lights) |
 | [picking_simple_picking](../examples/picking_simple_picking/) | ![picking_simple_picking](picking_simple_picking.png) | verify ok (7 parts, 1 lights) |
+| [rotate_environment_map](../examples/rotate_environment_map/) | ![rotate_environment_map](rotate_environment_map.png) | verify ok (11 parts, 2 lights) |
