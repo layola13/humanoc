@@ -33,8 +33,11 @@
 - 矩阵：16 分片并行，例名排序后按下标取模分片，
   `fail-fast: false`；单 job 超时 330 分钟，单例视频
   渲染超时 1800 秒、预览静帧 600 秒，超时按失败登记。
-- 环境：ubuntu-24.04，OCaml 4.14.1（setup-ocaml 固定
-  版本）；bob 以 submodule 只读 checkout（不改指针）。
+- 环境：ubuntu-24.04，OCaml 4.14.1（apt ocaml-nox，
+  noble 包版本正是 4.14.1-1ubuntu1，装后断言版本；
+  ocaml/setup-ocaml@v3 在本仓未把 ocaml 放上 PATH，
+  run 17 诊断注解实证，已弃用）；bob 以 submodule
+  只读 checkout（不改指针）。
 - Rattle：预编译 Abreto/rattle-prebuilt release
   `build-3237c1496` 的 `.tar.gz` 资产（经 GitHub API 按
   tag 解析资产 URL，不硬编码资产名），解出编译器二进制
@@ -85,7 +88,7 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   的 hashFiles 精确 key，**无 restore-keys 回退**——
   源码一变必重编，旧二进制永不渲染新源码。16 片同
   key 并发写缓存由 Actions 自身仲裁，先到者胜。
-- OCaml 4.14.1 由 setup-ocaml 自带缓存。
+- OCaml 4.14.1 每片 apt 安装（无缓存，包小）。
 
 ## 已知口径与未验项
 
@@ -113,7 +116,12 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   本地模拟 HEAD 精确。已改 fetch 为 --no-checkout +
   直接 checkout pinned SHA 并当场断言，verify 全部
   不匹配项以 ::error 注解上报（公开 annotations API
-  可见），待下一 run 定位。
+  可见）。run 16/17 诊断注解定位真根因：rattle
+  SHA-256 与 stdlib HEAD 均与 pin 精确一致，失败是
+  `ocaml: command not found`（exit 127）——
+  setup-ocaml 未把 ocaml 放上 PATH。已改 apt 装
+  ocaml-nox（4.14.1）+ 版本断言，待下一 run 验证
+  编译/渲染段。
 - 仍未验项（须看首个跑完的 run）：hb_cli/bob 在
   runner 上编译、逐例渲染与 verify、16 片总时长与
   单片 330 分钟上限、artifact 总体积。deploy key
