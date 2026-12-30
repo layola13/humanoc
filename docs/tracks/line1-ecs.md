@@ -644,3 +644,46 @@ required components #11、泛型 relationship #51 等后置不变；
   关闭；类型化载荷为三槽评估结论、非泛型 typed event（见上）；
   handler 仍可经 `&mut World` 直接结构写（深度上限兜底）；
   hb_app 未接 propagating 注册面（归 app 线按需接）。
+
+## 2026-12-30 续节：Query 多 &mut fetch（*_mut_all，借用冲突大声拒）
+
+- **形态**：TypedQuery2..8 新增 `get_mut_all/single_mut_all/
+  for_each_mut_all`（清单宏生成，visitor 同时拿到全部槽位
+  `&mut`，Bevy `Query<(&mut A, &mut B)>`/`iter_mut` 形，可跨槽
+  互改：先改 Weight 再以新值派生 Label 真验）。不相交性无
+  unsafe 证明：新分离借用面 `TypedComponentColumnTake`
+  （macros.rt，take/restore 两半，presence/observer/tick 不动），
+  query 把各槽值 take 成 owned locals（平凡不相交）→ 全槽标
+  changed tick → visitor → restore 回原槽。清单宏
+  ComponentColumns 与 TypedColumn<T> 均实现 take 面；bound 为
+  生成 trait `TypedQuery{2..8}ColumnsMut`（blanket impl）。
+  手写列（hb_anim/hb_render）未实现 take 面前不满足 bound，
+  多 &mut 对其不可用、不假装，读/逐槽 mut 不受影响（新 trait
+  而非给 TypedComponentColumn 加必填方法，故不破他线编译）。
+- **借用冲突检测**：同组件双 mut（同类型两槽或两类型共用
+  清单 id）在 take/标 tick/访问之前由 validate_fetch 大声拒
+  `DuplicateComponentInQuery(id)`，get/single/for_each 三入口
+  同拒（Q2 双 Label、Q4 末槽重复真验），拒后零标记零访问；
+  不存在交出两个同组件 &mut 的路径。desync
+  （ColumnValueMissing 命名实体+组件）、非 single、空 single
+  同样校验先于标记；非匹配/死实体 get_mut_all 为 Ok(false)
+  不标记。visitor panic 则该实体值未 restore，下次 query 以
+  ColumnValueMissing 大声报 desync、不静默消失（登记残余）。
+- **tick 标记**：被访实体每个被 fetch 槽位全标 changed，
+  Changed 窗口逐组件只见被访集；未 fetch 槽不标、过滤
+  （Without 等）门控访问与标记，presence 不因 take/restore
+  移动，restore 后读 fetch 真值完整。
+- **负向探针**（selftest_multi_mut.rt 535 行，+31）：跨槽互改
+  链（Q2/Q3/Q4/Q6/Q8）、全槽标记/未 fetch 不标、single 过滤
+  与非 single 零标记、双 mut 三入口大声拒、desync 零标记
+  （含先行实体不部分访问）、空世界、TypedColumn
+  take/restore（presence 留、缺槽 None）。
+- **测试证据**：先走 HEAD+本线文件隔离副本全量编译 +
+  selftest（hb_ecs 315→346，+31），后共享树他线落定再全量
+  复跑 `ocaml tools/build.ml hb_cli` --unproved + selftest
+  exit 0：hb_ecs 368（315 + observer 节 22 + 本节 31），
+  hb_app 32/hb_anim 52/hb_render 89 不回归，selftest: ok。
+- **残余（明示不假装）**：&mut+& 混合 fetch 未做（visitor
+  全 mut 可读，混合形按需另节）；hb_anim/hb_render 手写列
+  未接 take 面；hb_app Query param 未接 mut_all（归 app 线）；
+  visitor panic 不 restore（上）；9+ 元仍一行清单可扩。

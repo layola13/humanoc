@@ -38,12 +38,32 @@
 // presences and filters gate the match (Bevy
 // `Query<(&mut A, With<B>, ...)>` shape; the other values are read
 // through `get`/`for_each`, not yielded beside the `&mut`).
-// Simultaneous multi-`&mut` fetch (`Query<(&mut A, &mut B)>`) is
-// registered residual, not faked: disjointness of two mutable
-// column borrows cannot be proven through the
-// `TypedComponentColumn` trait over one columns object, and this
-// kernel has no unsafe split surface to prove it with. A mutable
-// fetch that fails (duplicate slot, desync, not single) marks no
+// Simultaneous multi-`&mut` fetch (`Query<(&mut A, &mut B)>`,
+// Bevy `iter_mut`) is the `*_mut_all` family on arities 2..=8:
+// `get_mut_all` / `single_mut_all` / `for_each_mut_all` hand the
+// visitor every fetched component mutably at once, so a system
+// can cross-mutate (`velocity += accel; position += velocity`)
+// in one pass. Disjointness is proven without unsafe by the
+// take/restore split surface (`TypedComponentColumnTake`,
+// macros.rt): values are taken out of their columns into owned
+// locals (trivially disjoint `&mut`s), every slot is marked
+// changed, the visitor runs, values are restored into the same
+// slots. Presence/observers never move during take/restore.
+// Borrow conflicts are refused loudly before anything is taken,
+// marked or visited: the same component in two mutable slots
+// (same type twice, or two types sharing one清单 id) is
+// `DuplicateComponentInQuery` via the same `validate_fetch`
+// every entry point runs — there is no path that hands out two
+// `&mut` to one component. Columns that do not implement the
+// take surface (hand-written hb_anim/hb_render columns today)
+// simply do not satisfy the `TypedQuery{2..8}ColumnsMut` bound;
+// read and per-slot mutable fetch keep working for them, and
+// multi-`&mut` is unavailable rather than faked. A visitor that
+// panics leaves its entity's values unrestored: the next query
+// reports that as loud `ColumnValueMissing` desync, never a
+// silent absence (registered residual; fn-pointer visitors in
+// this kernel do not panic on the happy path). A mutable fetch
+// that fails (duplicate slot, desync, not single) marks no
 // tick and visits nothing — validation runs before any marking.
 // Plain `get_typed_mut` on the columns remains the unmarked escape
 // hatch, documented as such.
@@ -56,7 +76,7 @@ use std::marker::PhantomData;
 use crate::component::Component;
 use crate::entity::Entity;
 use crate::error::{EcsError, EcsResult};
-use crate::macros::TypedComponentColumn;
+use crate::macros::{TypedComponentColumn, TypedComponentColumnTake};
 use crate::query::QuerySpec;
 use crate::tick::Tick;
 use crate::world::World;
@@ -307,6 +327,7 @@ macro_rules! typed_query {
     (
         $Name:ident,
         $ColsTrait:ident,
+        $MutColsTrait:ident,
         $(($T:ident, $slot:ident, $get_mut:ident, $single_mut:ident, $for_each_mut:ident)),+
         $(,)?
     ) => {
@@ -325,9 +346,29 @@ macro_rules! typed_query {
         {
         }
 
+        /// Columns bound for simultaneous multi-`&mut` fetch
+        /// (`*_mut_all`): the take/restore split surface for
+        /// every fetched slot (which itself implies
+        /// `TypedComponentColumn` per slot). Blanket
+        /// implemented; never implement by hand. Columns
+        /// without the take surface do not satisfy this bound —
+        /// multi-`&mut` is then unavailable, not faked.
+        pub trait $MutColsTrait<$($T),*>
+        where
+            $(Self: TypedComponentColumnTake<$T>,)*
+        {
+        }
+
+        impl<Cols, $($T),*> $MutColsTrait<$($T),*> for Cols
+        where
+            $(Cols: TypedComponentColumnTake<$T>,)*
+        {
+        }
+
         typed_query_impl! {
             $Name,
             bound: $ColsTrait<$($T),*>,
+            mut_bound: $MutColsTrait<$($T),*>,
             slots: [$(($T, $slot, $get_mut, $single_mut, $for_each_mut)),+]
         }
     };
@@ -337,6 +378,7 @@ macro_rules! typed_query_impl {
     (
         $Name:ident,
         bound: $bound:ty,
+        mut_bound: $mut_bound:ty,
         slots: [$(($T:ident, $slot:ident, $get_mut:ident, $single_mut:ident, $for_each_mut:ident)),+]
     ) => {
         /// Typed fetch tuple: every fetched presence is implied
@@ -532,6 +574,161 @@ macro_rules! typed_query_impl {
                 Ok(visited)
             }
 
+            /// Simultaneous multi-`&mut` visit of one matched
+            /// entity: take every fetched value out of its
+            /// column (owned locals, trivially disjoint), mark
+            /// every slot changed, run the visitor with all
+            /// `&mut`s at once, restore every value into its
+            /// slot. Caller has already run `validate_fetch`
+            /// (duplicate-slot / double-`&mut` refusal) and the
+            /// match check. Any failure before the visit
+            /// (desync, take disagreement, tick mark) restores
+            /// whatever was taken and visits nothing; a tick
+            /// mark failure may leave earlier slots of this
+            /// entity marked, which presence checks make
+            /// unreachable on a matched entity.
+            fn visit_mut_all<Cols>(
+                &self,
+                world: &mut World,
+                columns: &mut Cols,
+                entity: Entity,
+                visit: fn(Entity, $(&mut $T),*),
+            ) -> EcsResult<()>
+            where
+                Cols: $mut_bound,
+            {
+                self.check_values(&*columns, entity)?;
+                $(let mut $slot: Option<$T> = columns.take_typed(entity);)*
+                let mut missing: Option<u32> = None;
+                $(
+                    if $slot.is_none() && missing.is_none() {
+                        missing = Some($T::component_id());
+                    }
+                )*
+                if let Some(component) = missing {
+                    $(
+                        if let Some(value) = $slot {
+                            columns.restore_typed(entity, value);
+                        }
+                    )*
+                    return Err(EcsError::ColumnValueMissing {
+                        entity_index: entity.index(),
+                        component,
+                    });
+                }
+                $(
+                    let mut $slot = match $slot {
+                        Some(value) => value,
+                        None => panic!(
+                            "hb_ecs: take_typed disagrees with get_typed (desync)"
+                        ),
+                    };
+                )*
+                let mut mark_result: EcsResult<()> = Ok(());
+                $(
+                    if mark_result.is_ok() {
+                        mark_result = world
+                            .mark_component_changed(entity, $T::component_id());
+                    }
+                )*
+                if let Err(error) = mark_result {
+                    $(columns.restore_typed(entity, $slot);)*
+                    return Err(error);
+                }
+                visit(entity, $(&mut $slot),*);
+                $(columns.restore_typed(entity, $slot);)*
+                Ok(())
+            }
+
+            /// Fetch one entity with every component mutably at
+            /// once (Bevy `Query::get_mut` on
+            /// `(&mut A, &mut B, ...)`): `Ok(false)` if it does
+            /// not match (nothing taken, marked or visited),
+            /// `Ok(true)` after the visitor ran with all
+            /// `&mut`s and every slot was marked changed. The
+            /// same component in two slots is loud
+            /// `DuplicateComponentInQuery` — double `&mut` to
+            /// one component is never handed out.
+            pub fn get_mut_all<Cols>(
+                &self,
+                world: &mut World,
+                columns: &mut Cols,
+                entity: Entity,
+                visit: fn(Entity, $(&mut $T),*),
+            ) -> EcsResult<bool>
+            where
+                Cols: $mut_bound,
+            {
+                self.validate_fetch()?;
+                if !self.spec.matches(world, entity)? {
+                    return Ok(false);
+                }
+                self.visit_mut_all(world, columns, entity, visit)?;
+                Ok(true)
+            }
+
+            /// Exactly one match, every component mutably at
+            /// once, every slot marked changed (Bevy
+            /// `single_mut` on a multi-`&mut` fetch). A
+            /// non-single match takes, marks and visits nothing.
+            pub fn single_mut_all<Cols>(
+                &self,
+                world: &mut World,
+                columns: &mut Cols,
+                visit: fn(Entity, $(&mut $T),*),
+            ) -> EcsResult<Entity>
+            where
+                Cols: $mut_bound,
+            {
+                let entity = {
+                    let found = self.entities(world, columns)?;
+                    if found.len() != 1 {
+                        return Err(EcsError::QueryNotSingle {
+                            found: found.len(),
+                        });
+                    }
+                    match found.get(0) {
+                        Some(entity) => *entity,
+                        None => {
+                            return Err(EcsError::QueryNotSingle { found: 0 });
+                        }
+                    }
+                };
+                self.visit_mut_all(world, columns, entity, visit)?;
+                Ok(entity)
+            }
+
+            /// Visit every match with every component mutably at
+            /// once, index order (Bevy `iter_mut`), marking
+            /// every fetched slot of every visited entity
+            /// changed before its visit, so `Changed` queries
+            /// over the window observe exactly the visited set
+            /// per component. All matches are validated
+            /// (duplicate slot, desync) before the first take,
+            /// mark or visit: a validation failure visits and
+            /// marks nothing.
+            pub fn for_each_mut_all<Cols>(
+                &self,
+                world: &mut World,
+                columns: &mut Cols,
+                visit: fn(Entity, $(&mut $T),*),
+            ) -> EcsResult<usize>
+            where
+                Cols: $mut_bound,
+            {
+                let found = self.entities(world, columns)?;
+                let mut visited = 0usize;
+                let mut i = 0usize;
+                while i < found.len() {
+                    if let Some(entity) = found.get(i) {
+                        self.visit_mut_all(world, columns, *entity, visit)?;
+                        visited = visited.saturating_add(1);
+                    }
+                    i = i.saturating_add(1);
+                }
+                Ok(visited)
+            }
+
             $(
                 /// Fetch this slot mutably on one matched entity,
                 /// marking it changed (Bevy `Mut`): `None` if the
@@ -647,25 +844,25 @@ macro_rules! typed_query_impl {
 // The清单: one line per arity. Slot names a..h are positional —
 // `get_c_mut` on any arity is the third fetched component.
 typed_query! {
-    TypedQuery2, TypedQuery2Columns,
+    TypedQuery2, TypedQuery2Columns, TypedQuery2ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut)
 }
 typed_query! {
-    TypedQuery3, TypedQuery3Columns,
+    TypedQuery3, TypedQuery3Columns, TypedQuery3ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut),
     (C, c, get_c_mut, single_c_mut, for_each_c_mut)
 }
 typed_query! {
-    TypedQuery4, TypedQuery4Columns,
+    TypedQuery4, TypedQuery4Columns, TypedQuery4ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut),
     (C, c, get_c_mut, single_c_mut, for_each_c_mut),
     (D, d, get_d_mut, single_d_mut, for_each_d_mut)
 }
 typed_query! {
-    TypedQuery5, TypedQuery5Columns,
+    TypedQuery5, TypedQuery5Columns, TypedQuery5ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut),
     (C, c, get_c_mut, single_c_mut, for_each_c_mut),
@@ -673,7 +870,7 @@ typed_query! {
     (E, e, get_e_mut, single_e_mut, for_each_e_mut)
 }
 typed_query! {
-    TypedQuery6, TypedQuery6Columns,
+    TypedQuery6, TypedQuery6Columns, TypedQuery6ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut),
     (C, c, get_c_mut, single_c_mut, for_each_c_mut),
@@ -682,7 +879,7 @@ typed_query! {
     (F, f, get_f_mut, single_f_mut, for_each_f_mut)
 }
 typed_query! {
-    TypedQuery7, TypedQuery7Columns,
+    TypedQuery7, TypedQuery7Columns, TypedQuery7ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut),
     (C, c, get_c_mut, single_c_mut, for_each_c_mut),
@@ -692,7 +889,7 @@ typed_query! {
     (G, g, get_g_mut, single_g_mut, for_each_g_mut)
 }
 typed_query! {
-    TypedQuery8, TypedQuery8Columns,
+    TypedQuery8, TypedQuery8Columns, TypedQuery8ColumnsMut,
     (A, a, get_a_mut, single_a_mut, for_each_a_mut),
     (B, b, get_b_mut, single_b_mut, for_each_b_mut),
     (C, c, get_c_mut, single_c_mut, for_each_c_mut),
