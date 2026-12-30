@@ -194,6 +194,32 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
   687MB/run、保留 14 天，注意配额。deploy key 无
   Actions 日志读权限，run 状态走公开 API。
 
+## run 25 / 33 台账（2026-12-30，线1跟进）
+
+- run 25（176440f，8 例修复 f287d9a/6b64ea1 之前 head）：
+  15/16 分片 success，注解逐例 fail 仍是同一 8 例
+  （motion_blur / depth_of_field / clothing / human /
+  human_full / human_rig / human_skin / human_white，
+  rc=1），与修复前口径一致，不作修复证据。注解通道
+  （check-runs annotations）可读逐例 fail + 分片
+  ok/fail 计数，无需 artifact 即可定 8 例状态。
+- run 25 shard 2 卡死：apt 装 OCaml 步自 10:48:49 UTC
+  起 24+ 分钟无进展（其余 15 片已完），该步无超时、
+  job 超时 330 分钟，`cancel-in-progress: false` 下
+  一片卡死堵住整个并发队列（run 26-32 pending 逐个
+  被替换取消）。已修：apt 步 `timeout-minutes: 10` +
+  `Acquire::Retries=3` / http(s) Timeout=30，卡死片
+  快速失败登记红、不再堵队列（随 8084a7b 入仓，
+  YAML 本地解析过）。run 25 本身仍按旧 workflow
+  跑，shard 2 何时自愈/超时以 API 为准。
+- 含 8 例修复的验证 run = run 33（8084a7b，含
+  f287d9a MPFB_DATA 供给 + traced 注册表 + apt 超时
+  + human_anim 入 MPFB 清单），pending 排在 run 25
+  后；8 例转 ok 与否以 run 33 注解为准，未跑完
+  不预先计数。本地等价核查：六人体例 gen.ml 均读
+  `$MPFB_DATA`（human/human_rig 带哨兵校验），
+  workflow case 清单与 traced case 清单齐。
+
 ## 校准例本地等价台账（2026-12-30，bob 1.4 后）
 
 灯光 / bloom / fog 校准（docs/LIGHT_CALIBRATION.md、
