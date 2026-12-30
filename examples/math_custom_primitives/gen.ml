@@ -62,9 +62,6 @@ type writer = string -> unit
 
 let fmt f = Printf.sprintf "%.9g" f
 let tube_writer pts radii segs closed : writer =
-  let pts = if closed then pts @ [ List.hd pts ] else pts in
-  let radii =
-    if closed then radii @ [ List.hd radii ] else radii in
   let points =
     String.concat "|"
       (List.map
@@ -76,8 +73,8 @@ let tube_writer pts radii segs closed : writer =
   fun out ->
     Hb_geometry.geometry "tube-round" out
       (Some
-         (Printf.sprintf "points=%s,radii=%s,resolution=%d"
-            points radii_s segs))
+         (Printf.sprintf "points=%s,radii=%s,resolution=%d,closed=%d"
+            points radii_s segs (if closed then 1 else 0)))
       (0., 0., 0.) []
 let tube pts radius segs closed =
   tube_writer pts (List.map (fun _ -> radius) pts) segs closed
@@ -118,7 +115,9 @@ let points_s poly =
   String.concat "|"
     (List.map (fun (x, y) -> fmt x ^ ":" ^ fmt y) poly)
 (* prism of a 2D polygon: basis u (x), v (y), w (depth),
-   centred at [centre], total depth [depth] *)
+   centred at [centre], total depth [depth]. Scene (u,v,w)
+   is left-handed (u x v = -w); extrusion is symmetric in
+   depth, so the basis uses -w to stay right-handed. *)
 let prism centre u v w poly depth : writer =
   let poly = ccw poly in
   fun out ->
@@ -129,7 +128,7 @@ let prism centre u v w poly depth : writer =
       (Hb_geometry.to_bevy centre)
       (Hb_geometry.basis_arg
          (Hb_geometry.to_bevy u, Hb_geometry.to_bevy v,
-          Hb_geometry.to_bevy w))
+          Hb_geometry.to_bevy (scale (-1.) w)))
 (* ring prism: outer loop minus inner loop, same point count *)
 let ring_prism centre u v w outer inner depth : writer =
   let outer = ccw outer and inner = ccw inner in
@@ -142,7 +141,7 @@ let ring_prism centre u v w outer inner depth : writer =
       (Hb_geometry.to_bevy centre)
       (Hb_geometry.basis_arg
          (Hb_geometry.to_bevy u, Hb_geometry.to_bevy v,
-          Hb_geometry.to_bevy w))
+          Hb_geometry.to_bevy (scale (-1.) w)))
 
 (* Heart perimeter, upstream HeartMeshBuilder vertex order,
    resolution 50: origin, left wing, tip, right wing.

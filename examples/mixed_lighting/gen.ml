@@ -24,6 +24,10 @@
    piece per part (bob verify): each solid its own part. *)
 #use "../../tools/hb_geometry.ml";;
 
+(* capped cylinder a->b: hb_geometry tube-round *)
+let cyl out a b r seg =
+  Hb_geometry.tube_round_scene out [ a; b ] [ r; r ] seg
+
 (* One connected piece per part (bob verify): every cushion /
    leg / rail is its own GLB part, hb_geometry primitive. *)
 let () =
@@ -58,41 +62,41 @@ let () =
        let s = side_name sx in
        List.iter
          (fun sy ->
-            Hb_geometry.segment_scene
+            cyl
               ("wood_leg_" ^ s ^ end_name sy ^ ".glb")
               (sx *. 0.34, sy *. 0.25, 0.0)
-              (sx *. 0.30, sy *. 0.21, 0.34) 0.028 12 1)
+              (sx *. 0.30, sy *. 0.21, 0.34) 0.028 12)
          [ -1.; 1. ];
-       Hb_geometry.segment_scene ("wood_rail_" ^ s ^ ".glb")
+       cyl ("wood_rail_" ^ s ^ ".glb")
          (sx *. 0.33, -0.24, 0.30) (sx *. 0.33, 0.24, 0.30)
-         0.024 12 1;
+         0.024 12;
        List.iter
          (fun sy ->
-            Hb_geometry.segment_scene
+            cyl
               ("wood_arm_post_" ^ s ^ end_name sy ^ ".glb")
               (sx *. 0.35, sy *. 0.21, 0.30)
-              (sx *. 0.35, sy *. 0.21, 0.52) 0.022 12 1)
+              (sx *. 0.35, sy *. 0.21, 0.52) 0.022 12)
          [ -1.; 1. ];
-       Hb_geometry.segment_scene ("wood_back_post_" ^ s ^ ".glb")
+       cyl ("wood_back_post_" ^ s ^ ".glb")
          (sx *. 0.30, 0.24, 0.32) (sx *. 0.30, 0.34, 0.66)
-         0.024 12 1)
+         0.024 12)
     [ -1.; 1. ];
-  Hb_geometry.segment_scene "wood_rail_front.glb"
-    (-0.33, -0.24, 0.30) (0.33, -0.24, 0.30) 0.024 12 1;
+  cyl "wood_rail_front.glb"
+    (-0.33, -0.24, 0.30) (0.33, -0.24, 0.30) 0.024 12;
   (* Metal sled base: two side rails + two crossbars. *)
   List.iter
     (fun sx ->
-       Hb_geometry.segment_scene
+       cyl
          ("metal_rail_" ^ side_name sx ^ ".glb")
          (sx *. 0.34, -0.28, 0.025) (sx *. 0.34, 0.28, 0.025)
-         0.016 12 1)
+         0.016 12)
     [ -1.; 1. ];
   List.iter
     (fun sy ->
-       Hb_geometry.segment_scene
+       cyl
          ("metal_cross_" ^ end_name sy ^ ".glb")
          (-0.34, sy *. 0.28, 0.025) (0.34, sy *. 0.28, 0.025)
-         0.016 12 1)
+         0.016 12)
     [ -1.; 1. ];
   (* Label plate on the back of the backrest. *)
   Hb_geometry.obox_scene "chair_label.glb" (0., 0.30, 0.52)

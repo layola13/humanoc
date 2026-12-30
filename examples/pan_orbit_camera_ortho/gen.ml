@@ -17,6 +17,10 @@
    build/render); generated .glb parts are gitignored. *)
 #use "../../tools/hb_geometry.ml";;
 
+(* capped cylinder a->b: hb_geometry tube-round *)
+let cyl out a b r seg =
+  Hb_geometry.tube_round_scene out [ a; b ] [ r; r ] seg
+
 let pi = 4.0 *. atan 1.0
 type vec = float * float * float
 let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
@@ -58,9 +62,9 @@ let () =
         (* Bevy centre (2x,2y,2z) -> bob (2x,-2z,2y) *)
         let c = (2. *. float x, -2. *. float z, 2. *. float y) in
         engine_body (Printf.sprintf "engine_%d.glb" !idx) c 0.65;
-        Hb_geometry.segment_scene
+        cyl
           (Printf.sprintf "hub_%d.glb" !idx)
-          (add c (0., -0.30, 0.)) (add c (0., 0.14, 0.)) 0.24 20 1;
+          (add c (0., -0.30, 0.)) (add c (0., 0.14, 0.)) 0.24 20;
         incr idx
       done
     done

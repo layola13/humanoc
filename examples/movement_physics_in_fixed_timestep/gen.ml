@@ -65,9 +65,6 @@ type writer = string -> unit
 
 let fmt f = Printf.sprintf "%.9g" f
 let tube_writer pts radii segs closed : writer =
-  let pts = if closed then pts @ [ List.hd pts ] else pts in
-  let radii =
-    if closed then radii @ [ List.hd radii ] else radii in
   let points =
     String.concat "|"
       (List.map
@@ -79,8 +76,8 @@ let tube_writer pts radii segs closed : writer =
   fun out ->
     Hb_geometry.geometry "tube-round" out
       (Some
-         (Printf.sprintf "points=%s,radii=%s,resolution=%d"
-            points radii_s segs))
+         (Printf.sprintf "points=%s,radii=%s,resolution=%d,closed=%d"
+            points radii_s segs (if closed then 1 else 0)))
       (0., 0., 0.) []
 let tube pts radius segs closed =
   tube_writer pts (List.map (fun _ -> radius) pts) segs closed

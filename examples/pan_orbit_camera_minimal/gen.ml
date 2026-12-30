@@ -14,6 +14,10 @@
    build/render); generated .glb parts are gitignored. *)
 #use "../../tools/hb_geometry.ml";;
 
+(* capped cylinder a->b: hb_geometry tube-round *)
+let cyl out a b r seg =
+  Hb_geometry.tube_round_scene out [ a; b ] [ r; r ] seg
+
 let pi = 4.0 *. atan 1.0
 type vec = float * float * float
 let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
@@ -28,20 +32,20 @@ let engine c r =
   for i = 0 to 8 do
     let a = 2. *. pi *. float i /. 9. +. pi /. 2. in
     let d = (cos a, 0., sin a) in
-    Hb_geometry.segment_scene (Printf.sprintf "cyl_%d.glb" i)
+    cyl (Printf.sprintf "cyl_%d.glb" i)
       (add c (mul (0.30 *. r) d)) (add c (mul (0.88 *. r) d))
-      (0.14 *. r) 10 1;
+      (0.14 *. r) 10;
     let tangent = (-. sin a, 0., cos a) in
     Hb_geometry.obox_scene (Printf.sprintf "head_%d.glb" i)
       (add c (mul (0.92 *. r) d))
       (d, (0., 1., 0.), tangent) (0.10 *. r, 0.13 *. r, 0.16 *. r)
   done;
-  Hb_geometry.segment_scene "hub.glb"
+  cyl "hub.glb"
     (add c (0., -0.20 *. r, 0.)) (add c (0., 0.20 *. r, 0.))
-    (0.36 *. r) 24 1;
-  Hb_geometry.segment_scene "cap.glb"
+    (0.36 *. r) 24;
+  cyl "cap.glb"
     (add c (0., -0.34 *. r, 0.)) (add c (0., -0.18 *. r, 0.))
-    (0.15 *. r) 16 1;
+    (0.15 *. r) 16;
   (* annulus ring in the XZ plane, y in [0.05r, 0.15r]:
      hb_geometry annulus extrusion, depth along scene Y *)
   let (cx, cy, cz) = c in
