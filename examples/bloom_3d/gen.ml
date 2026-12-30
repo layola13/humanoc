@@ -163,13 +163,16 @@ let header = {|
 # (x,y,z)->(x,-z,y); geometry baked into GLB parts by gen.ml
 # (which also writes this file), one part per cell (100 parts,
 # verify rejects multi-component parts), bounce at t=0.
-# Bloom: WIRED. bloom=0.15 below is Bevy Bloom::NATURAL
-# intensity lowered to bob render(bloom=0.15) via RenderSpec /
-# pipe_writer (project key bloom=auto|0..1); bob's blur and
-# threshold are its own algorithm, so the halo is approximate,
-# not Bevy's parametric mip blend. Emissive spheres use bob
-# "neon" preset (no HDR emissive values; mat() emissive= is
-# still unexposed). TonyMcMapface tonemapping + HDR + keyboard
+# Bloom: WIRED, calibrated 2026-12-30
+# (docs/BLOOM_CALIBRATION.md). bloom=0.3 below is Bloom::NATURAL
+# lowered by k = 2*intensity (hb_post_process::bob_bloom) to
+# bob render(bloom=0.3); HDR emissive goes through mat=
+# overrides at bevy's Karis firefly-capped effective strength
+# E/(1+luma(E)/4): blue 150 -> 40.5, white 1000 -> 4, red
+# 50 -> 13.7, base colour black as upstream. bob's blur
+# support (<= ~42px) cannot reproduce bevy's wide mip wash:
+# blocked, registered in the calibration doc. TonyMcMapface
+# tonemapping + HDR + keyboard
 # tuning (Space/QA/WS/ED/RF/TG/YH/UJ/IK): blocked, not faked.
 # - bounce animation + UI text: static project, t=0 snapshot;
 #   UI excluded per AGENTS.md.
@@ -179,7 +182,7 @@ let header = {|
 #   assignment differs.
 # - no lights upstream (dark env): one near-zero point light
 #   declared so bob does not add its studio default; black
-#   spheres read as silhouettes against neon, as upstream.
+#   spheres read as silhouettes against emissive, as upstream.
 # - black clear colour: no project background key and bob
 #   defaults to a light world/ground, so a matte-black
 #   backdrop sphere r=25 encloses the scene (approximation;
@@ -196,7 +199,7 @@ params_hash=bloom_3d
 rig=none
 camera=-2,-5,2.5:0,0,0:45
 light=point:0,0,6:1,1,1:2:0
-bloom=0.15
+bloom=0.3
 |}
 
 let () =
@@ -207,12 +210,13 @@ let () =
     for z = -5 to 4 do
       let fx = float x *. 2. and fz = float z *. 2. in
       let cy = sin (fx +. fz) in (* bounce snapshot t=0 *)
-      let preset, colour, scale, slot =
+      (* Karis-effective emission, see header; black base *)
+      let mat, scale, slot =
         match cell_rand x z with
-        | 0 -> ("neon", "0.05,0.15,1", 0.5, 0)
-        | 1 -> ("neon", "1,1,1", 0.1, 1)
-        | 2 -> ("neon", "1,0.05,0.03", 1.0, 2)
-        | _ -> ("matte", "0.03,0.03,0.035", 1.5, 3) in
+        | 0 -> (Some "emissive=0,0,1;emission=40.5", 0.5, 0)
+        | 1 -> (Some "emissive=1,1,1;emission=4", 0.1, 1)
+        | 2 -> (Some "emissive=1,0,0;emission=13.7", 1.0, 2)
+        | _ -> (None, 1.5, 3) in
       counts.(slot) <- counts.(slot) + 1;
       let tag n = if n < 0 then Printf.sprintf "m%d" (-n)
                   else Printf.sprintf "p%d" n in
@@ -220,13 +224,16 @@ let () =
       let m = new_mesh () in
       ico_sphere m (fx, cy, fz) (0.4 *. scale);
       write_glb (name ^ ".glb") m;
-      Printf.fprintf oc "part=%s:%s.glb:%s:%s\n" name name preset colour
+      Printf.fprintf oc "part=%s:%s.glb:matte:0,0,0\n" name name;
+      (match mat with
+       | Some fields -> Printf.fprintf oc "mat=%s;%s\n" name fields
+       | None -> ())
     done
   done;
   let backdrop = new_mesh () in
   ico_sphere backdrop (0., 0., 0.) 25.;
   write_glb "backdrop.glb" backdrop;
-  output_string oc "part=backdrop:backdrop.glb:matte:0.008,0.008,0.01\n";
+  output_string oc "part=backdrop:backdrop.glb:matte:0,0,0\n";
   close_out oc;
   Printf.printf "cells blue=%d white=%d red=%d black=%d\n"
     counts.(0) counts.(1) counts.(2) counts.(3)

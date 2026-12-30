@@ -7,13 +7,26 @@
 // chain, textures and shaders are not copied.
 //
 // bob mapping: render(bloom=auto|0..1) is a single strength
-// scalar. Bloom::intensity maps onto it approximately (bob's
-// bloom algorithm is not bevy's parametric mip blend). Every
-// other field that differs from the NATURAL preset has no bob
-// counterpart and is reported in blocked_fields; strict lowering
-// refuses while that list is non-empty instead of silently
-// dropping the authored look. intensity > 1 (legal in bevy's
-// additive mode) exceeds bob's 0..1 range and refuses outright.
+// scalar k. Calibrated 2026-12-30 (docs/BLOOM_CALIBRATION.md):
+// bob scatters only the excess above its implicit threshold
+// (thr = 1/exposure gain, measured between emission 1 and 2;
+// emission <= 1 blooms not at all at any k) over three tight
+// box blurs (weights 0.55/0.30/0.15, radii 1/4/16 px at 480p,
+// support <= ~42 px), while bevy NATURAL scatters intensity
+// of the whole HDR image over an 8-mip pyramid with most
+// weight in wide mips. Matching the near-halo (25-45 px) band
+// against a bevy-chain simulation + bob pixel probe gives
+// k = min(1, 2 * scattered), where scattered is bevy's total
+// scattered fraction (energy-conserving: the final blend
+// factor, = intensity) or total added weight (additive: the
+// mip weight sum, OLD_SCHOOL 0.174, not its 0.05 intensity).
+// NATURAL therefore lowers to k = 0.30, not 0.15. The wide
+// wash (45+ px), threshold/softness, composite mode, scale
+// and low-frequency profile shape have no bob counterpart:
+// fields differing from NATURAL are reported in
+// blocked_fields and strict lowering refuses while that list
+// is non-empty instead of silently dropping the authored
+// look. Additive totals needing k > 1 refuse outright.
 
 use hb_core_pipeline::error::{
     check_non_negative, check_unit, PipelineError, PipelineResult,
@@ -209,14 +222,73 @@ impl Bloom {
         out
     }
 
-    /// bob render(bloom=<value>) lowering report. Approximate
-    /// even when blocked_fields is empty; intensity 0 is the one
-    /// exact case (no bloom either side).
+    /// bevy compute_blend_factor (bloom/mod.rs), copied: blend
+    /// factor of mip `mip` (0 = final pass into the original
+    /// image) out of `max_mip` = mip_count - 1.
+    pub fn blend_factor(&self, mip: u32, max_mip: u32) -> f64 {
+        let x = mip as f64 / max_mip as f64;
+        let mut lf_boost = (1.0
+            - (1.0 - x).powf(1.0 / (1.0 - self.low_frequency_boost_curvature)))
+            * self.low_frequency_boost;
+        let high_pass_lq = 1.0
+            - ((x - self.high_pass_frequency) / self.high_pass_frequency)
+                .clamp(0.0, 1.0);
+        if self.composite_mode == BloomCompositeMode::EnergyConserving {
+            lf_boost *= 1.0 - self.intensity;
+        }
+        (self.intensity + lf_boost) * high_pass_lq
+    }
+
+    /// bevy mip_count: max_mip_dimension.ilog2().max(2) - 1
+    /// (512 -> 8 mips).
+    pub fn mip_count(&self) -> u32 {
+        let mut ilog2 = 0u32;
+        let mut v = self.max_mip_dimension;
+        while v > 1 {
+            v /= 2;
+            ilog2 += 1;
+        }
+        ilog2.max(2) - 1
+    }
+
+    /// Total light bevy scatters: energy-conserving keeps
+    /// 1 - f(0) of the original, so the scattered fraction is
+    /// f(0) (= intensity); additive adds the mip weights
+    /// f(0), f(0)f(1), f(0)f(1)f(2), ... (OLD_SCHOOL sums to
+    /// 0.174 at intensity 0.05).
+    pub fn scattered_total(&self) -> f64 {
+        let max_mip = self.mip_count() - 1;
+        if self.composite_mode == BloomCompositeMode::EnergyConserving {
+            return self.blend_factor(0, max_mip);
+        }
+        let mut total = 0.0;
+        let mut weight = self.blend_factor(0, max_mip);
+        let mut mip = 0u32;
+        while mip < max_mip {
+            total += weight;
+            weight *= self.blend_factor(mip + 1, max_mip);
+            mip += 1;
+        }
+        total + weight
+    }
+
+    /// bob render(bloom=<value>) lowering report, calibrated
+    /// (docs/BLOOM_CALIBRATION.md): k = min(1, 2 * scattered).
+    /// The factor 2 matches the near-halo band because bob
+    /// scatters only the above-threshold excess over tight
+    /// blurs where bevy spreads the whole image over wide
+    /// mips; it assumes HDR emissive is Karis-scaled at
+    /// authoring time (E / (1 + luma(E)/4)) since bob has no
+    /// firefly cap. Approximate even when blocked_fields is
+    /// empty; intensity 0 is the one exact case.
     pub fn bob_bloom(&self, hdr: bool) -> PipelineResult<BobBloom> {
         self.validate(hdr)?;
-        if self.intensity > 1.0 {
+        let scattered = self.scattered_total();
+        if self.composite_mode == BloomCompositeMode::Additive
+            && 2.0 * scattered > 1.0
+        {
             return Err(PipelineError::new(
-                "bloom.intensity > 1 exceeds bob render(bloom=0..1) (blocked)"));
+                "bloom additive total exceeds bob render(bloom=0..1) (blocked)"));
         }
         let mapping = if self.intensity == 0.0 {
             BobMapping::Exact
@@ -224,7 +296,7 @@ impl Bloom {
             BobMapping::Approximate
         };
         Ok(BobBloom {
-            value: self.intensity,
+            value: (2.0 * scattered).min(1.0),
             mapping,
             blocked_fields: self.blocked_fields(),
         })
@@ -313,19 +385,28 @@ pub fn selftest() -> PipelineResult<usize> {
     }
     passed += 1;
 
-    // bob lowering: NATURAL is approximate with no blocked
-    // fields; OLD_SCHOOL / ANAMORPHIC report their dropped
-    // fields and strict lowering refuses; additive intensity
-    // above bob's range refuses outright.
+    // bob lowering, calibrated k = min(1, 2 * scattered):
+    // NATURAL 0.15 intensity -> k 0.30, approximate, no blocked
+    // fields; OLD_SCHOOL additive weight sum 0.174 -> k 0.349
+    // (not its 0.05 intensity); SCREEN_BLUR saturates at 1;
+    // OLD_SCHOOL / ANAMORPHIC report their dropped fields and
+    // strict lowering refuses; additive totals above bob's
+    // range refuse outright.
     let report = Bloom::NATURAL.require_bob_bloom(true)?;
-    if report.value != 0.15
+    if (report.value - 0.30).abs() > 1e-9
         || report.mapping != BobMapping::Approximate
         || !report.blocked_fields.is_empty()
+        || Bloom::NATURAL.mip_count() != 8
+        || (Bloom::NATURAL.scattered_total() - 0.15).abs() > 1e-9
+        || (Bloom::OLD_SCHOOL.scattered_total() - 0.1743).abs() > 1e-3
+        || (Bloom::SCREEN_BLUR.bob_bloom(true)?.value - 1.0).abs() > 1e-9
+        || (Bloom::ANAMORPHIC.bob_bloom(true)?.value - 0.30).abs() > 1e-9
     {
         return Err(PipelineError::new("selftest: NATURAL bob bloom wrong"));
     }
     let report = Bloom::OLD_SCHOOL.bob_bloom(true)?;
-    if report.blocked_fields.len() != 2
+    if (report.value - 0.3486).abs() > 2e-3
+        || report.blocked_fields.len() != 2
         || Bloom::OLD_SCHOOL.require_bob_bloom(true).is_ok()
         || Bloom::ANAMORPHIC.require_bob_bloom(true).is_ok()
     {
