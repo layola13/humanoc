@@ -76,7 +76,9 @@ Mountains.gltf 双节点 + sun 10 校准，SIMILARITY 76→90±5；
 clustered_decal_maps 贴花分散+金属覆盖+point 校准，
 SIMILARITY 76→90±5；clustered_decals 银立方+贴花
 alpha+平暗灰背景，SIMILARITY 76→90±5；skybox
-heightfield 双山脊全景，SIMILARITY 76→90±5。
+heightfield 双山脊全景，SIMILARITY 76→90±5；
+rotate_environment_map pisa 立面+clearcoat，
+SIMILARITY 74→88±5（未过线）。
 
 ## 启动预览
 
