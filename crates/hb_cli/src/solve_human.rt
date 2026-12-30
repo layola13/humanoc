@@ -1,59 +1,21 @@
-// hb_cli solve-human: macro parameters -> baked body GLB.
-//
-// This wires the hb_domain solver into the project build path
-// (the registered gap examples/human/human.humanoc used to
-// carry): hb_domain::macro_solve solves the five combination
-// families, hb_domain::morph_blend blends the sparse deltas, and
-// this module owns only the IO around them -- reading the mpfb2
-// CC0 data tree (read-only, never vendored; GPL code none),
-// inflating the .target.gz corners (inflate.rt), compacting to
-// the body group, smooth normals, scene-frame mapping, GLB bake
-// (glb_bake.rt). Parameter keys/ranges/defaults come from the
-// hb_domain body_params `params!` registry, so CLI, registry and
-// solver cannot drift apart silently.
-//
-// Command shape (args.rt):
-//   hb_cli solve-human --data DIR --out PART.glb
-//       [--params "gender=0,age=0.5,..."] [--offset-x -0.65]
-//       [--label A]
-//   hb_cli bake-box --out PART.glb --center x,y,z --size x,y,z
-//       [--rot-deg D]
-// --params layers over registry defaults; unknown keys and
-// out-of-range values fail loudly (never clamped). The example
-// presets and HUMANOC_HUMAN_A/B env overrides live in the thin
-// OCaml glue (examples/human/gen.ml), which passes the merged
-// preset+override text through --params; validation happens
-// here, in Rattle, either way.
-//
-// Data contract (mpfb-base/1, hb_domain::topology): base.obj has
-// exactly VERTEX_COUNT verts; only the `body` group is emitted
-// (helper/joint groups are rigging aids, not skin), 13,378 body
-// quads; morph deltas are indexed by original vertex number and
-// applied before compaction. Target file layout by family:
-//   racegenderage                       targets/macrodetails/<stem>.target.gz
-//   genderagemuscleweight               targets/macrodetails/<stem>.target.gz
-//   genderagemuscleweightproportions    targets/macrodetails/proportions/<stem>.target.gz
-//   genderagemuscleweightheight         targets/macrodetails/height/<stem>.target.gz
-//   genderagemuscleweightcupsizefirmness targets/breast/<stem>.target.gz
-// (stems are macro_solve's target names). A missing corner file
-// is a loud error naming the path, never a skipped morph.
-//
-// Coordinates: base.obj is decimetres, Y up, +Z front, origin at
-// body centre. Scene frame is metres, Z up, front toward -Y:
-// (x, y, z) -> (0.1x + offset_x, -0.1z, 0.1(y - ymin)) so feet
-// stand on z=0. Proper rotation + scale, winding stays outward.
-// Arithmetic is f32 end to end (solver/blend types); the old
-// OCaml pipeline used f64, so baked vertices can differ at
-// ~1e-7 m level -- measured and registered, not hidden.
-// Vertex numbering also differs from the old GLB: compaction
-// here numbers first-use in face corner order a,b,c,d, while
-// the OCaml tuple evaluation interned d,c,b,a. Measured
-// 2026-12-30 against the old pipeline output (A/B presets):
-// same 13,380 verts / 26,756 tris, targets 60/60,
-// delta_lines+dropped_zero identical (516,730 / 484,592),
-// bbox/volume/identity identical at print precision, triangles
-// exact under the numbering permutation, max position diff
-// 4.8e-7 m, max normal diff 1.7e-4.
+// hb_cli solve-human: macro params + skin morphs -> baked body GLB.
+// One skin (mpfb-base/1, 19,158 verts; AGENTS.md: no cut/CSG,
+// features on skin via morph+texture). hb_domain::macro_solve
+// solves the five families, morph_blend blends sparse deltas;
+// this module owns IO: CC0 data tree (read-only, not vendored),
+// inflate, body-group compaction, normals, scene mapping, GLB.
+// --params layers over registry defaults; --morph adds detail/
+// expression targets (skin_morph.rt); --uv splits UV seams and
+// bakes TEXCOORD_0; --skin-out bakes the skin texture PNG.
+// Unknown keys / out-of-range fail loudly, never clamped.
+// Data: only `body` group emitted (13,378 quads, 21,334 vt);
+// deltas indexed by original vertex, applied pre-compaction.
+// Family layout: racegenderage + genderagemuscleweight under
+// targets/macrodetails/, proportions/height subdirs, cupsize/
+// firmness under targets/breast/. Missing corner = loud error.
+// Coordinates: base dm Y-up +Z front -> scene m Z-up front -Y:
+// (x,y,z)->(0.1x+offset_x,-0.1z,0.1(y-ymin)), feet on z=0.
+// f32 end to end (old OCaml f64 differed ~1e-7 m, registered).
 
 use hb_domain::body_params::{body_param_defaults, BodyParam};
 use hb_domain::macro_solve::{solve_macro, MacroError, MacroFamily, MacroParams};
@@ -64,6 +26,7 @@ use hb_domain::topology::VERTEX_COUNT;
 
 use crate::glb_bake::{self, Vertex};
 use crate::inflate;
+use crate::skin_morph;
 
 /// Body-group quad count in base.obj (mpfb-base/1; counted from
 /// the CC0 data, same pin the old OCaml pipeline enforced).
@@ -198,7 +161,13 @@ pub struct BaseMesh {
     pub verts: Vec<f32>,
     pub faces: Vec<[u32; 4]>,
     pub helper_faces: Vec<[u32; 4]>,
+    /// OBJ vt table (skin UVs) + per-body-face-corner vt indices.
+    pub uvs: Vec<[f32; 2]>,
+    pub face_uvs: Vec<[u32; 4]>,
 }
+
+/// vt count in base.obj (mpfb-base/1 pin, same ledger as verts).
+const VT_COUNT: usize = 21334;
 
 pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
     let path = join_path(data_dir, "3dobjs/base.obj");
@@ -210,6 +179,8 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
     let mut verts: Vec<f32> = Vec::new();
     let mut faces: Vec<[u32; 4]> = Vec::new();
     let mut helper_faces: Vec<[u32; 4]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut face_uvs: Vec<[u32; 4]> = Vec::new();
     // 0 = other group, 1 = body, 2 = helper-tights.
     let mut group = 0u32;
     for line in text.lines() {
@@ -248,6 +219,30 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
             verts.push(coords[0]);
             verts.push(coords[1]);
             verts.push(coords[2]);
+        } else if head == "vt" {
+            let mut uv = [0.0f32; 2];
+            let mut axis = 0;
+            while axis < 2 {
+                let field = match fields.next() {
+                    Some(f) => f,
+                    None => {
+                        return Err(err(format!(
+                            "{}: bad vt line {:?}", path, line)))
+                    }
+                };
+                uv[axis] = match field.parse::<f32>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 && v <= 1.0 => v,
+                    _ => {
+                        return Err(err(format!(
+                            "{}: vt out of [0,1] in {:?}", path, line)))
+                    }
+                };
+                axis += 1;
+            }
+            if fields.next().is_some() {
+                return Err(err(format!("{}: bad vt line {:?}", path, line)));
+            }
+            uvs.push(uv);
         } else if head == "g" {
             group = match fields.next() {
                 Some("body") => 1,
@@ -256,6 +251,7 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
             };
         } else if head == "f" && group != 0 {
             let mut quad = [0u32; 4];
+            let mut quad_uv = [0u32; 4];
             let mut corner = 0;
             while corner < 4 {
                 let field = match fields.next() {
@@ -267,12 +263,11 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
                         )))
                     }
                 };
-                // Corner is "v", "v/vt", "v//vn" or "v/vt/vn";
-                // only the vertex index matters here.
-                let index_text = match field.split('/').next() {
-                    Some(t) => t,
-                    None => field,
-                };
+                // Corner is "v/vt" in mpfb-base/1; the vt index
+                // is the skin UV channel and is required on body
+                // faces (missing UV = loud, not a silent seam).
+                let mut parts = field.split('/');
+                let index_text = parts.next().unwrap_or(field);
                 let index = match index_text.parse::<u32>() {
                     Ok(v) if v >= 1 && v <= VERTEX_COUNT => v - 1,
                     _ => {
@@ -283,6 +278,24 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
                     }
                 };
                 quad[corner] = index;
+                if group == 1 {
+                    let vt_text = match parts.next() {
+                        Some(t) if !t.is_empty() => t,
+                        _ => {
+                            return Err(err(format!(
+                                "{}: body face corner lacks vt in {:?}",
+                                path, line)))
+                        }
+                    };
+                    quad_uv[corner] = match vt_text.parse::<u32>() {
+                        Ok(v) if v >= 1 && (v as usize) <= VT_COUNT => v - 1,
+                        _ => {
+                            return Err(err(format!(
+                                "{}: vt index out of range in {:?}",
+                                path, line)))
+                        }
+                    };
+                }
                 corner += 1;
             }
             if fields.next().is_some() {
@@ -293,6 +306,7 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
             }
             if group == 1 {
                 faces.push(quad);
+                face_uvs.push(quad_uv);
             } else {
                 helper_faces.push(quad);
             }
@@ -317,7 +331,16 @@ pub fn load_base(data_dir: &str) -> Result<BaseMesh, String> {
             BODY_FACE_COUNT
         )));
     }
-    Ok(BaseMesh { verts, faces, helper_faces })
+    if uvs.len() != VT_COUNT || face_uvs.len() != faces.len() {
+        return Err(err(format!(
+            "{}: {} vt / {} face-uv quads, topology mpfb-base/1 pins {} vt",
+            path,
+            uvs.len(),
+            face_uvs.len(),
+            VT_COUNT
+        )));
+    }
+    Ok(BaseMesh { verts, faces, helper_faces, uvs, face_uvs })
 }
 
 /// Parse one decompressed .target text ("idx dx dy dz" sparse
@@ -453,6 +476,14 @@ pub struct SolvedBody {
     pub dropped_zero: u64,
     pub skipped_epsilon: u32,
     pub identity: String,
+    /// Skin UVs aligned with pos (empty unless want_uv); glTF
+    /// V-flipped. UV mode splits seam vertices by (vertex, vt),
+    /// so pos grows past the welded count -- topology/vertex
+    /// order of the skin itself is unchanged.
+    pub uv: Vec<[f32; 2]>,
+    pub morph_targets: u32,
+    /// Largest weighted skin-morph displacement, mm.
+    pub morph_max_disp_mm: f32,
 }
 
 /// Solve + blend one body variant (no GLB write).
@@ -460,6 +491,18 @@ pub fn solve_body_mesh(
     data_dir: &str,
     params_text: Option<&str>,
     offset_x: f32,
+) -> Result<SolvedBody, String> {
+    solve_body_mesh_ext(data_dir, params_text, None, offset_x, false)
+}
+
+/// As solve_body_mesh, plus skin detail/expression morphs
+/// (--morph, skin_morph.rt) and optional UV seam splitting.
+pub fn solve_body_mesh_ext(
+    data_dir: &str,
+    params_text: Option<&str>,
+    morph_text: Option<&str>,
+    offset_x: f32,
+    want_uv: bool,
 ) -> Result<SolvedBody, String> {
     if !offset_x.is_finite() {
         return Err(err(String::from("--offset-x must be finite")));
@@ -507,6 +550,49 @@ pub fn solve_body_mesh(
         });
         i += 1;
     }
+    // Skin detail/expression morphs (--morph): same sparse-delta
+    // path, applied to skin vertices only. Missing file = loud
+    // (unknown morph), weight range checked in parse_morphs.
+    let mut morph_targets: u32 = 0;
+    let mut morph_max_disp_mm: f32 = 0.0;
+    if let Some(text) = morph_text {
+        for m in skin_morph::parse_morphs(text)? {
+            let relpath = skin_morph::morph_relpath(&m);
+            let path = join_path(data_dir, relpath.as_str());
+            let compressed = read_file(path.as_str(), "skin morph target")?;
+            let plain = match inflate::gunzip(&compressed) {
+                Ok(p) => p,
+                Err(e) => return Err(err(format!("{}: {}", path, e))),
+            };
+            let plain_text = match String::from_utf8(plain) {
+                Ok(t) => t,
+                Err(_) => {
+                    return Err(err(format!("{}: target text not UTF-8", path)))
+                }
+            };
+            let (target, dropped) = parse_target(
+                path.as_str(),
+                m.category.as_str(),
+                m.stem.as_str(),
+                plain_text.as_str(),
+            )?;
+            dropped_zero += dropped;
+            for d in &target.deltas {
+                let mag = (d.dx * d.dx + d.dy * d.dy + d.dz * d.dz).sqrt()
+                    * m.weight * 100.0;
+                if mag > morph_max_disp_mm {
+                    morph_max_disp_mm = mag;
+                }
+            }
+            weights.push(MorphWeight {
+                category: m.category.clone(),
+                target: m.stem.clone(),
+                weight: m.weight,
+            });
+            targets.push(target);
+            morph_targets += 1;
+        }
+    }
     let set = match MorphTargetSet::new(targets) {
         Ok(s) => s,
         Err(e) => return Err(err(blend_error_text(&e))),
@@ -523,11 +609,15 @@ pub fn solve_body_mesh(
         Err(e) => return Err(err(blend_error_text(&e))),
     };
     // Compact to body-referenced vertices, remap faces (first-use
-    // order, same as the old pipeline).
+    // order, same as the old pipeline). UV mode keys compaction
+    // by (vertex, vt) so UV seams split; welded mode is unchanged.
     let n = VERTEX_COUNT as usize;
     let mut remap: Vec<i64> = Vec::new();
     remap.resize(n, -1);
+    let mut seam_remap: Vec<Vec<(u32, u32)>> = Vec::new();
+    seam_remap.resize(n, Vec::new());
     let mut order: Vec<u32> = Vec::new();
+    let mut order_uv: Vec<[f32; 2]> = Vec::new();
     let mut quads: Vec<[u32; 4]> = Vec::new();
     let mut f = 0;
     while f < base.faces.len() {
@@ -535,11 +625,33 @@ pub fn solve_body_mesh(
         let mut corner = 0;
         while corner < 4 {
             let original = base.faces[f][corner];
-            if remap[original as usize] < 0 {
-                remap[original as usize] = order.len() as i64;
-                order.push(original);
+            if want_uv {
+                let vt = base.face_uvs[f][corner];
+                let mut found: Option<u32> = None;
+                for pair in &seam_remap[original as usize] {
+                    if pair.0 == vt {
+                        found = Some(pair.1);
+                    }
+                }
+                quad[corner] = match found {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = order.len() as u32;
+                        seam_remap[original as usize].push((vt, idx));
+                        order.push(original);
+                        let uv = base.uvs[vt as usize];
+                        // OBJ vt V is bottom-up; glTF is top-down.
+                        order_uv.push([uv[0], 1.0 - uv[1]]);
+                        idx
+                    }
+                };
+            } else {
+                if remap[original as usize] < 0 {
+                    remap[original as usize] = order.len() as i64;
+                    order.push(original);
+                }
+                quad[corner] = remap[original as usize] as u32;
             }
-            quad[corner] = remap[original as usize] as u32;
             corner += 1;
         }
         quads.push(quad);
@@ -599,6 +711,9 @@ pub fn solve_body_mesh(
         dropped_zero,
         skipped_epsilon: report.skipped_epsilon,
         identity,
+        uv: order_uv,
+        morph_targets,
+        morph_max_disp_mm,
     })
 }
 
@@ -608,11 +723,16 @@ pub fn solve_body_mesh(
 pub fn solve_human(
     data_dir: &str,
     params_text: Option<&str>,
+    morph_text: Option<&str>,
     offset_x: f32,
     label: &str,
     out_path: &str,
+    want_uv: bool,
+    skin_out: Option<&str>,
+    skin_tone_text: Option<&str>,
 ) -> Result<String, String> {
-    let body = solve_body_mesh(data_dir, params_text, offset_x)?;
+    let body = solve_body_mesh_ext(
+        data_dir, params_text, morph_text, offset_x, want_uv)?;
     let pos = &body.pos;
     let triangles = &body.triangles;
     // Smooth normals: accumulate face crosses, normalise.
@@ -688,13 +808,39 @@ pub fn solve_human(
             / 6.0;
         t += 1;
     }
-    let written = glb_bake::write_glb(out_path, &vertices, triangles)?;
+    let written = if want_uv {
+        glb_bake::write_glb_uv(out_path, &vertices, &body.uv, triangles)?
+    } else {
+        glb_bake::write_glb(out_path, &vertices, triangles)?
+    };
+    let skin_note = match skin_out {
+        Some(path) => {
+            if !want_uv {
+                return Err(err(String::from(
+                    "--skin-out needs --uv (texture maps through skin UVs)")));
+            }
+            let tone = match skin_tone_text {
+                Some(text) => skin_morph::parse_tone(text)?,
+                None => [0.79, 0.56, 0.42],
+            };
+            let bytes = skin_morph::write_skin_png(path, tone)?;
+            format!(" skin={} ({} bytes)", path, bytes)
+        }
+        None => {
+            if skin_tone_text.is_some() {
+                return Err(err(String::from(
+                    "--skin-tone needs --skin-out")));
+            }
+            String::new()
+        }
+    };
     Ok(format!(
         "human {}: {}\n  targets={} delta_lines={} dropped_zero={} \
-         skipped_epsilon={} identity=[{}]\n  verts={} tris={} \
+         skipped_epsilon={} identity=[{}]\n  morph_targets={} \
+         morph_max_disp_mm={:.2} uv={}\n  verts={} tris={} \
          degenerate_normals={}\n  bbox x[{:.3},{:.3}] y[{:.3},{:.3}] \
          z[{:.3},{:.3}] height={:.3} width={:.3} depth={:.3} \
-         volume={:.4} -> {} ({} bytes)",
+         volume={:.4} -> {} ({} bytes){}",
         label,
         show_params(&body.params),
         body.targets_applied,
@@ -702,6 +848,9 @@ pub fn solve_human(
         body.dropped_zero,
         body.skipped_epsilon,
         body.identity,
+        body.morph_targets,
+        body.morph_max_disp_mm,
+        want_uv,
         pos.len(),
         triangles.len(),
         degenerate,
@@ -716,7 +865,8 @@ pub fn solve_human(
         hi[1] - lo[1],
         volume,
         out_path,
-        written
+        written,
+        skin_note
     ))
 }
 

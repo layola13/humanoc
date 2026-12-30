@@ -97,3 +97,4 @@ tools/preview/gen_gallery.sh            # 从 preview/png 重建 gallery.html
 | [3d_viewport_to_world](../examples/3d_viewport_to_world/) | 预览图待补（verify 未过） | main.rt 已迁，本地等价 ok（10 语义行），渲染 verify 交 GitHub Action render-examples |
 | [part_transforms](../examples/part_transforms/) | 预览图待补（verify 未过） | main.rt 已迁，本地等价 ok（18 语义行），渲染 verify 交 GitHub Action render-examples |
 | [human_white](../examples/human_white/) | 预览图待补（verify 未过） | 整身白模单皮，本地等价 ok（10 语义行）+ solve-human 真跑；Action 无 MPFB 数据，渲染 verify 待数据供给 |
+| [human_skin](../examples/human_skin/) | ![human_skin](human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
