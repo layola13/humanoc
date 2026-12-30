@@ -30,11 +30,15 @@ png/ 实际文件重建（examples_list/gallery/index 同步）；
 参数已改（docs/LIGHT_CALIBRATION.md 除数 276→998 更正、
 docs/BLOOM_CALIBRATION.md k=2·intensity 同步），旧预览图
 不代表新画面，待 Action 重渲 artifact 回仓后替换：
-lighting、spotlight、rect_light、3d_scene（灯光）、
+lighting、rect_light、3d_scene（灯光）、
 contact_shadows、depth_of_field、pan_orbit_camera_cad、
 scrolling_fog、volumetric_fog、mesh_ray_cast、
 animation_events（bloom）。bloom_3d/fog/lightmaps
-参数未变，图仍有效。
+参数未变，图仍有效。spotlight 已于 2026-12-30 按校准
+参数（16×40.08 W、angle 90、blend 0.15、world 0.02）
+本地 bob 真渲染重做：暗场 + 16 锥合并光池落点 + 蓝方块
+（锥半径 tan45°×2.35≈2.35、间距 1，落点本就合并，
+与原版几何一致），YAVG 172→40、YMAX 199→228。
 
 ## 启动预览
 
