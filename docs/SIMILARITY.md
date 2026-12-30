@@ -64,7 +64,7 @@
 | anisotropy | 32 | 24 | 24 | 80 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | anti_aliasing | 26 | 20 | 20 | 66 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | atmosphere ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：48 带平滑天空（原 16 带条纹）、sun halo+bloom 0.3（原 Bloom::NATURAL）、按现灯光校准重打光（sun 10、相机侧 area 2500 IBL stand-in、background 环境 0.5；旧图在现工具链重渲近黑，校准漂移已核）、水面/地形色压回。残差：散射/aerial perspective/水面波纹反射 blocked、太阳偏大、水面偏平；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 |
-| atmospheric_fog ★ | 32 | 24 | 24 | 80 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
+| atmospheric_fog ★ | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：真 Mountains.gltf 双节点（钉版抓取、原材质）替代程序山脊/天空带、原版机位地形填满画面、sun 10 校准（10000 lux/998）、fog=0.11 校准保留、background 雾色。残差：逐通道消光/内散射与方向光 lobe blocked、天空 cuboid 以 background 近似、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | auto_exposure ★ | 22 | 18 | 18 | 58 | P0复评：横图绿幕式曝光面，曝光对照感弱 |
 | billboard | 30 | 20 | 22 | 72 | P0复评（2026-12-30）：854×480横图+校准深底/原版背景色重渲，主体占比与构图对齐原版画幅；残余为逐例光照/材质/特效细节，未与原图像素并排，±5 |
 | blend_modes | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位五红球+棋盘构图、mat alpha=0.9 真 alpha 合成（原 glass 折射已去）、Add emissive、Multiply alpha 0.6 显棋盘、point 1002W 校准+exposure 0.7、校准梯度 world 灰底。残差：Add/Multiply 非真混合方程、Blend/Premultiplied 近同（原版亦然）、UI 标签排除；未与原图像素并排，±5，90 为目检估计 |
@@ -181,7 +181,7 @@
 
 lighting 90（2026-12-30 重做复评，58→90，±5）、
 atmosphere 90（2026-12-30 P1 重做复评，87→90，±5）、blend_modes 90（P1 重做，80→90，±5）、contact_shadows 90（P1 重做，78→90，±5）、
-atmospheric_fog 76、clustered_decal_maps 76、
+atmospheric_fog 90（P1 重做，76→90，±5）、clustered_decal_maps 76、
 clustered_decals 76、skybox 76、rotate_environment_map 74、
 3d_viewport_to_world 72、camera_sub_view 70。
 
