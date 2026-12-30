@@ -74,11 +74,13 @@ bevy panic，本线返回错误（同为大声失败）。
   near/far、ortho area/scaling_mode、viewport、order、clear_color、
   exposure、physical 参数、range、shadow_config、cascade、sun_disk、
   affects_* 等），绝不静默丢弃；ortho 恒报 area/scaling_mode。
-- `notes`：已发射但尺度未校准的映射——lumens→bob watts
-  （`LUMENS_PER_BOB_WATT=10000`，1e6 lm→100 W）、lux→sun power
-  （10000 lux→power=3，bob 规格默认值）、ambient brightness→world
-  strength（80→1.0）、spot inner→blend、ortho 取景。均为具名常量，
-  待 bob 真渲染对拍后校准；在此之前不得宣称已校准。
+- `notes`：已校准映射（2026-12-30 像素探针，
+  docs/LIGHT_CALIBRATION.md）——lumens→bob watts
+  （`LUMENS_PER_BOB_WATT=276`，1e6 lm→3623 W）、lux→sun power
+  （`LUX_PER_BOB_SUN_POWER=276`，10000 lux→36.2）、ambient
+  brightness→world strength（820，80→0.098）、spot inner→blend
+  （近似）、ortho 取景。旧猜值 10000/3333/80 使直射光约
+  36× 过暗、ambient 约 10× 过亮，已废弃。
 - bob `camera(aperture=,focus=)` 单位未核实与 f-stop/米等价，
   PhysicalCameraParameters 只校验+报 dropped，不猜映射。
 - 集合不变量大声失败：bob `camera()`/`world()` 单数——多个 active
@@ -171,8 +173,10 @@ blocked / 残余（不冒充已驱动）：
   `light_fragment` 除本线 selftest 外零调用，pipe_writer 拼接
   归协调者/App-ECS 线；本线证据是片段真发射 + 真 bob 渲染，
   不是 ECS 实体已自动驱动。
-- 单位校准仍未验：lumens→W、lux→sun power、ambient→strength
-  只有单调性证据，亮度一致未宣称。
+- 单位校准已实测（2026-12-30，docs/LIGHT_CALIBRATION.md）：
+  中调量级一致；残差为 bob tonemap/自动曝光高光压缩强于
+  TonyMcMapface、range 无 bob 参数、ambient 与背景共用
+  world()。
 - bob 无面：near/far、viewport、order、clear_color（world 归
   ambient 片段、冲突未解）、exposure（render(exposure=) 归
   render 线）、physical aperture/focus 单位、shadow/cascade/
