@@ -48,6 +48,36 @@ let flat_box name (cx, cy, cz) (sx, sy, sz) =
       next := !next + 4)
     faces;
   Glb.write name !verts !tris
+(* Arch-shaped inset: rectangle + semicircular top, prism
+   extruded in y. Centre (cx, cz), width 1.5, total height
+   2.95 (straight sides 2.2 + arch radius 0.75). *)
+let arch_prism name cx cz =
+  let hw = 0.75 and bottom = cz -. 1.475 in
+  let spring = bottom +. 2.2 in
+  let arc =
+    List.init 9 (fun i ->
+      let a = Float.pi *. float_of_int i /. 8. in
+      (cx +. (hw *. cos a), spring +. (hw *. sin a))) in
+  let pts =
+    (cx -. hw, bottom) :: (cx +. hw, bottom) :: arc in
+  let m = List.length pts in
+  let verts = ref [] and tris = ref [] in
+  List.iter
+    (fun y ->
+      let n = if y < 13.8 then (0., -1., 0.) else (0., 1., 0.) in
+      verts := !verts @ List.map (fun (x, z) -> ((x, y, z), n)) pts)
+    [ 13.7; 13.9 ];
+  for i = 1 to m - 2 do
+    tris := (0, i, i + 1) :: !tris;
+    tris := (m, m + i + 1, m + i) :: !tris
+  done;
+  for i = 0 to m - 1 do
+    let j = (i + 1) mod m in
+    tris := (i, m + i, m + j) :: !tris;
+    tris := (i, m + j, j) :: !tris
+  done;
+  Glb.write name !verts !tris
+
 (* Gold sphere + backdrop sphere; pisa courtyard facade behind
    the sphere, front panels behind the camera for reflections.
    Each panel is its own part. *)
@@ -67,15 +97,13 @@ let () =
         (2., 0.2, 1.83)
     done
   done;
-  flat_box "sky_strip.glb" (0., 13.9, 6.2) (26., 0.2, 2.4);
-  flat_box "plaza_strip.glb" (0., 13.8, -4.2) (26., 0.2, 2.6);
+  flat_box "sky_strip.glb" (0., 13.9, 7.5) (40., 0.2, 5.4);
+  flat_box "plaza_strip.glb" (0., 13.8, -6.) (40., 0.2, 4.8);
   for row = 0 to 2 do
     for col = 0 to 5 do
       let x = -10. +. (4. *. float_of_int col) in
-      let z = -2.6 +. (3.4 *. float_of_int row) in
-      flat_box
-        (Printf.sprintf "arch_%d%d.glb" row col)
-        (x, 13.8, z) (2.2, 0.2, 2.6)
+      let z = -2.4 +. (3.3 *. float_of_int row) in
+      arch_prism (Printf.sprintf "arch_%d%d.glb" row col) x z
     done
   done;
   for frow = 0 to 3 do
