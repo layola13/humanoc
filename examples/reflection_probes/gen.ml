@@ -102,15 +102,27 @@ topology=bevy-reflection-probes/1
 params_hash=reflection_probes
 rig=none
 ground=false
-camera=-4.4,-3.15,0.6:0,0,0:45
+camera=-3.883,-2.781,0.325:0,0,0:45
 light=point:-0.516,0.832,3.767:1,1,1:320:0.05
-light=area:-2,-4,5:0,0,0:0.9,0.94,1:260:6,4
-background=0.169,0.173,0.184:1.4
+light=area:-2,-4,5:0,0,0:0.9,0.94,1:500:6,4
+light=area:4,4,6:0,0,0:1,0.95,0.85:350:6,4
+background=0.55,0.65,0.78:1.8
+exposure=0
 part=probe_sphere:probe_sphere.glb:chrome:1,1,1
 part=cube_red:cube_red.glb:matte:0.8,0.057,0.107
+mat=cube_red;emissive=0.8,0.057,0.107;emission=0.15
 part=cube_blue:cube_blue.glb:matte:0.044,0.081,0.8
+mat=cube_blue;emissive=0.044,0.081,0.8;emission=0.15
 part=cube_green:cube_green.glb:matte:0.131,0.8,0.155
-part=backdrop:backdrop.glb:neon:0.32,0.4,0.52
+mat=cube_green;emissive=0.131,0.8,0.155;emission=0.15
+part=refl_red:refl_red.glb:neon:0.8,0.057,0.107
+mat=refl_red;emissive=0.8,0.057,0.107;emission=2
+part=refl_blue:refl_blue.glb:neon:0.044,0.081,0.8
+mat=refl_blue;emissive=0.044,0.081,0.8;emission=2
+part=refl_green:refl_green.glb:neon:0.131,0.8,0.155
+mat=refl_green;emissive=0.131,0.8,0.155;emission=2
+part=backdrop:backdrop.glb:neon:0.55,0.65,0.78
+mat=backdrop;emissive=0.55,0.65,0.78;emission=1.2
 |}
 
 let () =
@@ -126,6 +138,11 @@ let () =
     (0.0310, -0.2223, 0.1346, 0.9651);
   cube "cube_green.glb" (2.7713, -0.4082, 0.9074) 1.0955
     (-0.0421, -0.3712, 0.2087, 0.9038);
+  (* pisa courtyard stand-in: coloured reflector panels behind camera so the
+     chrome sphere reflects red/blue/green like the probe. *)
+  Hb_geometry.box_scene "refl_red.glb" (-4., -9., 2.) (3., 0.5, 3.) 0.;
+  Hb_geometry.box_scene "refl_blue.glb" (0., -9., 4.) (3., 0.5, 3.) 0.;
+  Hb_geometry.box_scene "refl_green.glb" (4., -9., 1.) (3., 0.5, 3.) 0.;
   (* backdrop sphere r=30 *)
   Hb_geometry.sphere_ico_scene "backdrop.glb" (0., 0., 0.) 30. 3;
-  print_endline "reflection_probes: 5 parts"
+  print_endline "reflection_probes: 8 parts"

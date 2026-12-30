@@ -402,3 +402,12 @@ ok ×13；150 帧视频仍交 Action）。口径：无 bevy.org
 使帧0 部件与静态标签对位、stroke 标签逐件命名
 （深字上亮块/白霓虹其余）+caption；复评 13/13
 达 90±5，残差登记 docs/SIMILARITY.md 逐例行。
+
+3d 残余线5 D 重做（2026-12-30）：pccm/pcss/rect_light/
+reflection_probes（3d 未达标字母序 13-16），本地 bob
+--fast 单帧 854x480 重渲入 png/（Extract 等价 ok ×4；
+150 帧视频仍交 Action）。pccm 按 outer_cube 资产真相
+改黑白棋盘房、pcss 蓝天水面+双层棕榈叶、rect_light
+抬地板光池、reflection_probes pisa 蓝底+反射板；复评
+89/88/90/87±5，未达 90 三例残差登记
+docs/SIMILARITY.md 逐例行，不冒充达标。

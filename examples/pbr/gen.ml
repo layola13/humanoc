@@ -167,13 +167,10 @@ character_id=5
 topology=bevy-pbr/1
 params_hash=pbr
 rig=none
-ground=false
-camera=0,-15.5,-0.25:0,0,-0.25:26
+camera=0,-14,0:0,0,0:26
 light=sun:-0.577,0.577,-0.577:1,1,1:1.503
-light=area:0,-9,3:0,0,0:1,0.97,0.92:600:12,7
-light=area:0,2,9:0,0,0:0.92,0.95,1:350:12,6
-background=0.169,0.173,0.184:2.5
-exposure=0.35
+light=area:0,-9,3:0,0,0:1,0.97,0.92:900:12,7
+light=area:0,2,9:0,0,0:0.92,0.95,1:500:12,6
 |}
 
 let write_humanoc () =
@@ -186,7 +183,7 @@ let write_humanoc () =
         col row col row preset (fmt_num r) (fmt_num g) (fmt_num b)
     done
   done;
-  Printf.fprintf oc "part=s_unlit:sphere_unlit.glb:matte:%s,%s,%s\n"
+  Printf.fprintf oc "part=s_unlit:sphere_unlit.glb:neon:%s,%s,%s\n"
     (fmt_num 1.) (fmt_num 0.847) (fmt_num 0.569);
   close_out oc
 

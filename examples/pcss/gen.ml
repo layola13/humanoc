@@ -49,9 +49,9 @@ let () =
   (* Curved trunk: hb_geometry tube-round along the
      centreline with per-point radii (watertight genus 0). *)
   let pts =
-    [ ((0.9, 0.8, -0.1), 0.17); ((0.85, 0.78, 0.7), 0.16);
-      ((0.72, 0.72, 1.5), 0.15); ((0.52, 0.66, 2.3), 0.14);
-      ((0.28, 0.60, 3.0), 0.125); ((0.05, 0.55, 3.4), 0.11) ] in
+    [ ((0.9, 0.8, -0.1), 0.24); ((0.85, 0.78, 0.7), 0.23);
+      ((0.72, 0.72, 1.5), 0.21); ((0.52, 0.66, 2.3), 0.20);
+      ((0.28, 0.60, 3.0), 0.18); ((0.05, 0.55, 3.4), 0.16) ] in
   Hb_geometry.geometry "tube-round" "trunk.glb"
     (Some
        (Printf.sprintf "points=%s,radii=%s,resolution=14"
@@ -64,24 +64,24 @@ let () =
        Hb_geometry.sphere_scene (Printf.sprintf "coconut%d.glb" i)
          c 0.15 20 14)
     [ (0.12, 0.42, 3.28); (-0.14, 0.62, 3.30); (0.02, 0.72, 3.22) ];
-  (* 7 fronds: hb_geometry ribbon3d blade each (stations
+  (* 14 fronds (two layers): hb_geometry ribbon3d blade each (stations
      along an arc, width tapering 0.52 -> 0.14 total,
      thickness 0.024; watertight, one piece). *)
-  for k = 0 to 6 do
-    let az = (2. *. pi *. float_of_int k /. 7.) +. 0.35 in
+  for k = 0 to 13 do
+    let az = (2. *. pi *. float_of_int (k mod 7) /. 7.) +. 0.35 +. (if k >= 7 then 0.45 else 0.) in
     let dir = (cos az, sin az, 0.) in
     let side = (-.sin az, cos az, 0.) in
     let n = 8 in
     let station i =
       let t = float_of_int i /. float_of_int n in
-      let along = 2.4 *. t in
+      let along = 2.9 *. t in
       let height = 3.42 +. (1.15 *. t) -. (1.75 *. t *. t) in
       add (0.05, 0.55, 0.) (add (scale along dir) (0., 0., height)) in
     let pts = List.init (n + 1) station in
     let widths =
       List.init (n + 1) (fun i ->
         let t = float_of_int i /. float_of_int n in
-        (0.52 -. (0.38 *. t)) /. 2.) in
+        (0.95 -. (0.55 *. t)) /. 2.) in
     Hb_geometry.geometry "ribbon3d"
       (Printf.sprintf "frond%d.glb" k)
       (Some
@@ -92,4 +92,4 @@ let () =
             (String.concat "|" (List.map fmt widths))))
       (0., 0., 0.) []
   done;
-  print_endline "pcss: 13 glb parts written"
+  print_endline "pcss: 20 glb parts written"
