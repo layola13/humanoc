@@ -86,7 +86,7 @@
 | light_probe_blending ★ | 22 | 16 | 16 | 54 | 球阵浅底；探针混合光色未呈现 |
 | light_textures ★ | 24 | 20 | 18 | 62 | 暗室光纹意象在；纹理投影清晰度 |
 | lighting ★ | 37 | 26 | 27 | 90 | 复评（2026-12-30 重做）：根因相机 fov=85（原版默认 π/4=45）致主体小+橙 ambient 带；改 fov45 后构图与原版同机位（靛蓝双墙占满上部、粉立方居中、绿球右、logo 左前、蓝标记同原版裁出框外）。曝光物理 2.73 档 bob ACES 冲白地面/墙转品红，登记 -2 档 tonemap 补偿至 0.73（功率仍 998 校准），墙回靛蓝、地面粉色光池分明；logo 真 alpha 纹理（bevy_logo_light.png uv=true，gen 钉版拉取）、标记 emissive（红/绿 4、蓝 713 封顶 51）、roughness 按原版 1.0/0.5。残差：ambient 与背景同 world（fov45 下几乎不可见）、spot 锥曲线近似、logo 板厚边、绿标记球≠胶囊、UI 文字排除、太阳静态；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计非精确测量 |
-| lightmaps ★ | 24 | 20 | 18 | 62 | 室内烘焙意象在；明暗层次与色 |
+| lightmaps ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 重做）：854×480 横图、Cornell 盒居中占比与原版相机一致、ClearColor 深灰边、红/绿墙去霓虹、盒正面经 open-front spill bounce 提亮、顶/侧面 overlay 独立烘焙、roughness=1 杀高光斑。残差：大盒正面偏白平、小盒正面渐变、软阴影弱于原版烘焙；±5 |
 | lines | 20 | 16 | 18 | 54 | 线条主体小竖图；拉近+深底 |
 | mesh_ray_cast | 36 | 27 | 27 | 90 | 复评（2026-12-30 重做）：854×480 横图黑底、64 反弹红色对角激光网填满盒体（snapshot elapsed=31.96s t=2.10，代表帧登记）、白线框原点球（三环 r=0.1，原实心大球已改）、细线 0.0044 + emissive 梯度 5.0→0.15（HDR 11→1.16 近似）+ bloom 0.3、alpha=0.05 墙面 faint 盒框（原 glass 反射 streak 已去）、background=0,0,0。残差：绿色 cursor 射线缺席（无 RayMap）、snapshot 帧与原版缩略图帧不同、TonyMcMapface 以 exposure=2 近似；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 |
 | meshlet | 18 | 14 | 12 | 44 | 主体灰团难辨；模型与机位 |
@@ -114,7 +114,7 @@
 | solari ★ | 24 | 18 | 16 | 58 | 室内意象在；光追明暗层次与色 |
 | solari_reflections ★ | 22 | 16 | 16 | 54 | 球阵室内浅底；反射呈现弱 |
 | specular_tint | 22 | 16 | 18 | 56 | 球阵在；高光染色弱 |
-| spherical_area_lights ★ | 20 | 14 | 14 | 48 | 原版暗场面光，本地浅底球阵 |
+| spherical_area_lights ★ | 36 | 27 | 28 | 91 | 复评（2026-12-30 重做，对照 bevy.org 原图并排）：traced 注册（--spp 2，预览 spp16）、长春花蓝平球（emission 6→1、漫反射关）、地板半金属出递增镜面盘、深灰背景、前景深蓝。残差：背景上部略暗于原版、球列略高；±5 |
 | split_screen | 14 | 14 | 14 | 42 | 分屏未呈现（单画面竖图）；双视口本体 |
 | spotlight ★ | 28 | 22 | 24 | 74 | 复评（2026-12-30 专线降亮）：854×480 横图暗场、16 锥合并光池+蓝方块+红标记已呈现；spot 20.04 W（物理 40.08 W -1 档 tonemap 补偿，YMAX 219→198、>200px 0.95%→0.09%）+拟合锥 88.65/0.24，光池不过曝、蓝方块可读。残差：主体偏小/偏左、sway 动画与锥角振荡未呈现（静态朝下）、散布位置 LCG≠ChaCha8、标记 emissive 仅 matte、UI 文字排除；未与原图像素并排，±5 |
 | ssao | 22 | 16 | 16 | 54 | 室内意象在；AO 明暗弱 |
@@ -170,7 +170,7 @@ clustered_decals 76、skybox 76、rotate_environment_map 74、
 fog 68、pbr 68、blur 68、anisotropy 66、clearcoat 66、
 order_independent_transparency 66、showcase_mines 66、
 auto_exposure 64、color_grading 62、light_textures 62、
-lightmaps 62、showcase_contributors 62、3d_scene 62、
+showcase_contributors 62、3d_scene 62、
 3d_shapes 60、parallax_mapping 60、parenting 60、
 mirror 58、pcss 58、shadow_caster_receiver 58、
 solari 58、transparency_3d 58、fog_volumes 56、
@@ -187,7 +187,7 @@ showcase_breakout 50、transmission 50。
 
 ### P3 特效/构成本体缺席例（<50，需真功能或重做构图）
 
-post_processing 48、spherical_area_lights 48、ssr 48、
+post_processing 48、ssr 48、
 motion_blur 46、showcase_alien_cake_addict 46、
 showcase_stepping 46、bloom_3d 44、meshlet 44、
 tonemapping 44、generate_custom_mesh 42、split_screen 42、

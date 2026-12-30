@@ -120,7 +120,7 @@ verify 仍交 Action（Action 无 MPFB 数据供给时该例登记待数据）�
 
 - 预览图来源：bob 真渲染（默认 `build/bob eval --fast`，工程自身
   相机/分辨率，动画取第 0 帧），日志在 `logs/<example>.png.log` 可核；
-  例外是下节登记的 5 例 traced 例，`--fast` 画不出其主体，必须走
+  例外是下节登记的 6 例 traced 例，`--fast` 画不出其主体，必须走
   路径追踪（`--spp` / `--no-fast`），不得用 drawn 帧冒充。
 - 场景 GLB 导出物**不进仓**（约 69 MB，生成产物不提交）；需要 three.js
   交互画廊时在本地用 `tools/preview/` 脚本重新生成到 `preview/*.glb`，
@@ -150,7 +150,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 
 ## traced 例登记（须 `--no-fast` / `--spp`，非 `--fast`）
 
-下列 5 例的注册渲染是 bob 路径追踪：`--fast`（drawn）画不出其
+下列 6 例的注册渲染是 bob 路径追踪：`--fast`（drawn）画不出其
 主体，drawn 预览图等于没图。注册口径的源头是各例
 `examples/<example>/<example>.humanoc` 头注（与 `main.rt` 同步）；
 `tools/preview/traced_examples.txt` 是其镜像注册表，
@@ -166,6 +166,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [ssao](../examples/ssao/) | 无遮蔽（真 AO 是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [ssr](../examples/ssr/) | 无反射（真反射是路径追踪的） | `--spp 2` | drawn（`--fast`）旧帧，**待 traced 重渲** |
 | [volumetric_fog](../examples/volumetric_fog/) | 无雾光束（束区 = 背景） | `--no-fast`（无 `--spp`，bob 默认 spp） | traced 640×800 spp16 图已按多光柱分离（4 横肋，5 柱）本地重渲（2026-12-30，扫描线峰 2→5）；150 帧视频 verify 交 Action |
+| [spherical_area_lights](../examples/spherical_area_lights/) | 只有针尖高光，无镜面盘（半径递增看不见） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30，镜面盘递增+长春花蓝球）；150 帧视频 verify 交 Action |
 
 重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
 不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：
