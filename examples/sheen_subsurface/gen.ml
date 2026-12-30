@@ -41,14 +41,17 @@ let project =
    topology=sheen-subsurface/1\n\
    params_hash=sheen_subsurface\n\
    rig=none\n\
+   ground=false\n\
    camera=0,-3.6,1:0,0,0.55:38\n\
    light=area:-2,-2.5,2.5:0,0,0.55:1,0.98,0.94:120:1.5,1.5\n\
    light=point:0,1.6,1.4:1,0.85,0.7:25:0\n\
    light=area:2.5,-2,1.5:0,0,0.55:0.9,0.93,1:40:1.2,1.2\n\
+   background=0.169,0.173,0.184:1.4\n\
    part=backdrop:backdrop.glb:matte:0.32,0.34,0.4\n\
    part=velvet:velvet.glb:fabric:0.72,0.22,0.28\n\
    part=wax:wax.glb::0.88,0.58,0.46\n\
    part=control:control.glb::0.88,0.58,0.46\n\
+   mat=backdrop;roughness=1;emissive=0.32,0.34,0.4;emission=0.55\n\
    mat=velvet;roughness=0.92;sheen=1\n\
    mat=wax;roughness=0.55;subsurface=0.95;sss_radius=0.06\n\
    mat=control;roughness=0.55\n"
