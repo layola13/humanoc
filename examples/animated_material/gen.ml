@@ -71,6 +71,8 @@ ground=false
 camera=3,-3,1:0,0,-0.5:45
 light=area:2,-6,4:0,0,0:1,0.98,0.94:260:9,6
 light=sun:-0.4,0.35,-0.85:1,1,1:1.4
+background=0.169,0.173,0.184:2.5
+exposure=0.4
 |}
 
 (* %.4f with trailing zeros/dot trimmed, matching hb_example_host
