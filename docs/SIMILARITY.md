@@ -199,9 +199,32 @@ volumetric_fog 70 ★（2026-12-30 专线多柱复评，36→70，
 spotlight 74 ★（2026-12-30 专线降亮复评，40→74，
 仍 <90 未达标：主体偏小、sway 未呈现）。
 
+### gltf 类（8 例，2026-12-30 初评，资产审计见 docs/GLTF_ASSETS.md）
+
+口径同上（构 40 + 光 30 + 色 30，目检 ±5，初评）。
+本地图 `preview/png/gltf_*.png` 全为 640×800 竖图，
+原版横图，构图系统性扣分。**8 例全部程序化等价、
+真资产未加载**（登记 crates/hb_gltf/src/external_asset.rt），
+材质/纹理保真封顶颜色与光照分；0/8 ≥90，全部未完成。
+
+| 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
+|---|---|---|---|---|---|
+| gltf_custom_gltf_vertex_attribute | 30 | 22 | 26 | 78 | 彩虹圆盘+白边构图近原版；竖图、边宽固定（shader 面 blocked）；横图可望近线 |
+| gltf_update_gltf_scene | 26 | 20 | 24 | 70 | 红蓝绿三立方近；竖图、多灰色地台、真 Cubes 未加载 |
+| gltf_gltf_extension_blend_graph | 24 | 20 | 24 | 68 | 橙狐+绿地在，但特写裁切（原版整狐入画）；程序化狐非 Fox.glb、竖图 |
+| gltf_gltf_skinned_mesh | 24 | 18 | 20 | 62 | 弯折条带在；蓝橙配色自著、主体偏小、真 SimpleSkin 权重未加载 |
+| gltf_query_gltf_primitives | 24 | 16 | 20 | 60 | 3×3 阵列在；顶排自发光悬浮与原版不符、真 primitives 未加载 |
+| gltf_load_gltf | 24 | 16 | 16 | 56 | 程序化头盔平色无 PBR 纹理/木架细节；真 FlightHelmet 未加载是本体差距 |
+| gltf_edit_material_on_gltf | 22 | 16 | 18 | 56 | 三盔+粉/绿 override 可见；两侧裁切、平色程序化盔 |
+| gltf_load_gltf_extras | 20 | 18 | 18 | 56 | 五载体裁切入画、配色自著、UI extras 文本排除未呈现 |
+
+修复顺序：真资产逐节点加载（docs/GLTF_ASSETS.md 保真
+路径）→ 横图 854×480 重渲 → 逐例复评；程序化形态下
+微调机位/颜色不预支分数。
+
 ## 后续轮次
 
-- 其余类（animation 12、camera 10、gizmos、gltf、
+- 其余类（animation 12、camera 10、gizmos、
   shader、ecs、app、asset、audio、input、window、
   transforms、picking、movement、scene、math、state、
   time 等已打通例）逐类补评入本台账，口径同上；
