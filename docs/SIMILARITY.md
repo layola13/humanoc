@@ -676,10 +676,10 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | ecs_run_conditions | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 81）：caption 4 GATE SYSTEM、地板收缩、机位拉近，4 gate 柱+4 gated system 块+3 input 计数柱可读。残差：run condition 求值时序 blocked；±5 |
 | ecs_startup_system | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 80）：caption STARTUP 5 TICK、地板收缩、机位拉近，高橙 startup 柱+紫 app 球+5 update tick 可数。残差：Startup/Update 调度时序 blocked；±5 |
 | ecs_state_scoped | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 84，未达线登记）：caption 3 STATE 9、地板收缩、机位拉近，三状态色区 9 块+黄 timer 球可数。残差：主体成带偏上、地板下半空、state 切换 blocked；±5 |
-| ecs_system_closure | 32 | 26 | 25 | 83 | 捕获球+计数柱升序清 |
-| ecs_system_param | 31 | 26 | 26 | 83 | 玩家行+param 板+计数柱；板抢幅 |
-| ecs_system_piping | 33 | 26 | 26 | 85 | 阶段块升序+结果球；球偏离主体 |
-| ecs_system_stepping | 32 | 26 | 26 | 84 | 系统行+高亮步+debugger 栏清 |
+| ecs_system_closure | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption CLOSURE COUNT 5、地板收缩、机位拉近，紫 closure 球+青 captured 块+5 橙计数柱升序可数。残差：闭包捕获时序 blocked；±5 |
+| ecs_system_param | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption 5 PLAYER PARAM、地板收缩、机位拉近，5 player 块+紫 custom param 栏+黄 count 柱可读。残差：SystemParam 注入 blocked；±5 |
+| ecs_system_piping | 35 | 27 | 27 | 89 | 复评（线3 B 重做，初评 85，未达线登记）：caption 5 STAGE PIPE、地板收缩、机位拉近，5 阶段块升序+橙 piped 球在。残差：piped 球遮 caption 的 P、pipe 传值时序 blocked；±5 |
+| ecs_system_stepping | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 6 SYSTEM STEP、地板收缩、机位拉近，6 系统块+黄高亮步+红 cursor+紫 debugger 栏可读。残差：stepping 交互 blocked；±5 |
 
 ### app 类（18 例，N1 为主，N2 标 †，S 标 ‡）
 
