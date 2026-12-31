@@ -20,9 +20,8 @@
    committed, and spawned per node preset=gltf in
    main.rt at scene (4.8,1.6,0) scale 4 rot_z 180,
    replacing the shell+visor ellipsoid proxy. Panels are thin boxes
-   (bob verify needs watertight pieces); panel pitch is
-   dropped, yaw kept as scene-Z rotation (sign flips under
-   the frame change). Bevy y-up -> bob z-up: (x,y,z)->
+   (bob verify needs watertight pieces); panel pitch -0.16 restored batch E 2026-12-31 via obox
+   (yaw sign flips under the frame change). Bevy y-up -> bob z-up: (x,y,z)->
    (x,-z,y). Default part format is GLB, not OBJ
    (AGENTS.md), via tools/hb_geometry.ml (hb_geometry); run with cwd = this
    directory; generated .glb parts are gitignored. *)
@@ -30,6 +29,9 @@
 #use "../../tools/bevy_asset.ml";;
 
 let pi = acos (-1.)
+let fst3 (a, _, _) = a
+let snd3 (_, b, _) = b
+let thd3 (_, _, c) = c
 let box name centre size = Hb_geometry.box_scene name centre size 0.
 
 let () =
@@ -49,9 +51,23 @@ let () =
   box "wall_right.glb" (9.1, -1.5, 4.) (0.2, 21., 8.);
   box "ceiling.glb" (0., -1.5, 8.05) (18., 21., 0.1);
   box "lamp.glb" (0., -0.5, 7.8) (3.5, 3.5, 0.12);
-  (* Mirrors: yaw about bevy Y = -yaw about scene Z. *)
-  Hb_geometry.box_scene "mirror_panel.glb" (2.4, 3., 1.7) (4., 0.08, 3.)
-    (-0.22 *. 180. /. pi);
+  (* Mirrors: yaw about bevy Y = -yaw about scene Z.
+     Batch E 2026-12-31: test panel pitch -0.16 restored
+     via obox (was dropped, panel read matte grey reflecting
+     the back wall; pitched normal tilts up and reflects the
+     checker floor / lamp toward camera like upstream). *)
+  let yaw = -0.22 and pitch = 0.16 in
+  let u = (cos yaw, sin yaw, 0.) in
+  let n0 = (0., -. cos pitch, sin pitch) in
+  let n =
+    (fst3 n0 *. cos yaw -. snd3 n0 *. sin yaw,
+     fst3 n0 *. sin yaw +. snd3 n0 *. cos yaw, thd3 n0) in
+  let v =
+    (snd3 n *. thd3 u -. thd3 n *. snd3 u,
+     thd3 n *. fst3 u -. fst3 n *. thd3 u,
+     fst3 n *. snd3 u -. snd3 n *. fst3 u) in
+  Hb_geometry.obox_scene "mirror_panel.glb" (2.4, 3., 1.7)
+    (u, v, n) (2., 1.5, 0.04);
   Hb_geometry.box_scene "mirror_nested_l.glb" (-5.2, 3.5, 2.) (2.6, 0.08, 3.8)
     (-1.04 *. 180. /. pi);
   Hb_geometry.box_scene "mirror_nested_r.glb" (-1.8, 3.5, 2.) (2.6, 0.08, 3.8)
