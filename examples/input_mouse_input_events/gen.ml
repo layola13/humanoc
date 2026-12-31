@@ -24,12 +24,12 @@ let () =
      semantic labels naming every part/mechanism + caption,
      breaking the unlabeled-block cap; dark on bright parts,
      white neon else. Each stroke segment is its own part. *)
-  Stroke_scene.text "dark" (-0.644, -0.450, 2.970) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "BUTTON";
-  Stroke_scene.text "dark" (-0.644, -0.450, 2.520) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "MOTION";
-  Stroke_scene.text "dark" (-0.644, -0.450, 2.070) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "CURSOR";
-  Stroke_scene.text "dark" (-0.532, -0.450, 1.620) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "WHEEL";
-  Stroke_scene.text "white" (-0.532, -0.450, 1.170) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "PINCH";
-  Stroke_scene.text "white" (-0.644, -0.450, 0.720) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ROTATE";
-  Stroke_scene.text "white" (-0.532, -0.450, 0.410) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "2 TAP";
-  Stroke_scene.text "white" (-1.616, -1.550, 0.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "MOUSE EVENTS";
+  Stroke_scene.text "dark" (-0.713, -0.200, 2.990) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "BUTTON";
+  Stroke_scene.text "dark" (-0.713, -0.200, 2.540) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "MOTION";
+  Stroke_scene.text "dark" (-0.713, -0.200, 2.090) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "CURSOR";
+  Stroke_scene.text "dark" (-0.589, -0.200, 1.640) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "WHEEL";
+  Stroke_scene.text "white" (-0.589, -0.200, 1.190) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "PINCH";
+  Stroke_scene.text "white" (-0.713, -0.200, 0.740) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "ROTATE";
+  Stroke_scene.text "white" (-0.589, -0.200, 0.430) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "2 TAP";
+  Stroke_scene.text "white" (-1.530, -1.550, 0.040) (0.200, 0., 0.) (0., 0., 0.280) 0.020 "MOUSE EVENTS";
   Printf.printf "input_mouse_input_events: %d glb parts written\n" (8 + Stroke_scene.count ())

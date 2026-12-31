@@ -23,10 +23,10 @@ let () =
      semantic labels naming every part/mechanism + caption,
      breaking the unlabeled-block cap; dark on bright parts,
      white neon else. Each stroke segment is its own part. *)
-  Stroke_scene.text "dark" (-1.006, -0.450, 2.780) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "CONNECTION";
-  Stroke_scene.text "dark" (-0.388, -0.450, 2.230) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "AXIS";
-  Stroke_scene.text "dark" (-0.594, -0.450, 1.680) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "BUTTON";
-  Stroke_scene.text "white" (-1.212, -0.450, 1.130) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "BUTTON STATE";
-  Stroke_scene.text "dark" (-1.315, -0.450, 0.615) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "ORDERED EVENT";
-  Stroke_scene.text "white" (-1.890, -1.550, 0.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "GAMEPAD EVENTS";
+  Stroke_scene.text "dark" (-1.206, -0.200, 2.790) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "CONNECTION";
+  Stroke_scene.text "dark" (-0.466, -0.200, 2.240) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "AXIS";
+  Stroke_scene.text "dark" (-0.713, -0.200, 1.690) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "BUTTON";
+  Stroke_scene.text "white" (-1.454, -0.200, 1.140) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "BUTTON STATE";
+  Stroke_scene.text "dark" (-1.577, -0.200, 0.625) (0.190, 0., 0.) (0., 0., 0.220) 0.020 "ORDERED EVENT";
+  Stroke_scene.text "white" (-1.790, -1.550, 0.040) (0.200, 0., 0.) (0., 0., 0.280) 0.020 "GAMEPAD EVENTS";
   Printf.printf "input_gamepad_input_events: %d glb parts written\n" (6 + Stroke_scene.count ())
