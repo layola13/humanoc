@@ -13,7 +13,7 @@ bob 帧（AGENTS.md GPU 节）。机械守卫+负向探针：
 | | PlayCanvas 上游 | humanoc 对应面 | 状态/残余 |
 |---|---|---|---|
 | **A. envAtlas 全局 IBL** | `studio-env-atlas`（RGBP 环境图集）做全局环境照明+镜面反射，roughness 选预过滤 mip；welcome intensity **0.25**、car **2.6 且 box-projected**（反射方向按探针盒 AABB 校正，PLAYCANVAS_FAST_REDO §3/§4） | **数据面已落（线2）、真 atlas 采样已落（线6）**：Extract scene 级 environment 扩 `use_env`（默认开可关）/`env_kind`（procedural-studio/atlas）/`env_atlas` 文件/`env_intensity`（skyboxIntensity 语义，welcome 0.25/car 2.6 钉版）/box center+half extents（可选成对，car 盒 Y-up [0,2.5,0]/[9,2.5,11] 逐值）；gpu-scene 包 writer/checker（hb_render env_ibl）/consumer（hb_gpu scene_env+uniform 尾槽）三门同步，旧包整组缺失兼容、半组/未知 kind/越界大声拒；默认开+未声明 resolved procedural-studio/1（线3 env_ibl 同源，env3.zw stated 面已接），bob 降低对声明 env 大声拒不静默丢。project/host environment= 声明（线6）经 EnvDecl 落 snapshot、exporter 逐值接进包 env 组（线2，welcome 无旗标自动 0.25 逐字节同旗标帧、car 2.6+box 包面钉版）、atlas 真采样已落（线6：启动时把注册 studio 分布烘进 PlayCanvas RGBP 布局 atlas——shiny 对角链+roughness 左列链+ambient 区，env_atlas.rt；RGBA8 上传 set0 binding4 全 package-fragment pass 绑，env_atlas_gpu.rt；双 fragment 程序化 studio 段删除换真纹理采样+RGBP 解码，tools/env_atlas_patch.ml，4174→4043 / 3907→3776 words；不抄上游 atlas 资产，studio 函数降为烘焙源；注册名 studio/showroom 暂共用同一烘焙 atlas 保 0.25/2.6 锚点；文件形态 envAtlas 无解码器，消费面大声拒不静默近似）；traced 面仍以 area 灯填充/条灯功率+exposure 校准代偿。SSR pass 的 miss 回退是常数 env 色（FAST_PIPELINE §2 pass 4），不是 envAtlas 采样，不冒充 A | 残余：代偿灯回收防双计（traced 面）、文件形态 atlas 解码（package_texture 线）、shiny 链导数 mip（近镜面 shiny0 与 rough1 按 level 小数 mix 代替）、注册名共用烘焙（showroom 独立分布未烘）、per-material useSkybox=false、env occlusion；box projection 采样已随真采样生效（上游 bend/box 段未动）；合成序：planar 替换地板镜面、env ambient 保留（既有口径），SSR miss 仍常数 env 色登记差异。§4 接入门执行记录见 §4 |
-| **B. planar 地板反射** | welcome/car 地面 planar reflection（反射相机重渲地面镜面） | **已真跑**：hb_gpu `planar_floor*.rt` 镜像几何半分辨率重渲 + Schlick Fresnel（strength **2.0** 校准、权重 cap **0.85**）+ 5-tap roughness blur（半径 roughness×8 半分辨率 texel）composite，welcome 场景包实测见 FAST_PIPELINE §7；car fast 场景包 planar 帧亦已真跑（线2）。PLAYCANVAS_FAST_REDO §3「planar 未落」为 §7 落地前登记，已被 §7 超越，待该文线更新 | 残余见 FAST_PIPELINE §7：mask 为 mutation 绘制非 MRT、回读+上传 composite、无 oblique clip、gamma 空间混合、--fog 未合链、主帧曝光校准归灯光线。planar 帧只作 fast 对照证据，不进验收面 |
+| **B. planar 地板反射** | welcome/car 地面 planar reflection（反射相机重渲地面镜面） | **已真跑并进 fast 主帧**：welcome 线4 镜像相机半分辨率、真 RGBA16F RT 直绑+oblique clip、HDR 9 级 mip + planarReflectionMatrix 赋 floor gloss0.93、composite 并入默认主帧（FAST_PLANAR_MAIN，橙色倒影 269px@env0.25）；car 线5 `--planar-main` 双 slab、共享 RGBA16F planar map 427×240 + 9 级 mip + oblique clip、法线扰动+roughness 预过滤近似（FAST_PIPELINE §10）；早期 `planar_floor*.rt` composite 形见 FAST_PIPELINE §8 | 残余：welcome mask mutation 非 MRT、car 程序化法线梯度非 slab normal map/5-tap 非 GGX 积分、--fog 与 planar 互斥未合链、env+planar specular 双计登记。planar 帧只作 fast 对照证据，不进验收面 |
 
 两套的合成口径（落地 env 时钉死，防双计）：planar 管
 地板镜面（真几何倒影），envAtlas 管其余镜面/环境照明；
@@ -47,8 +47,11 @@ bob 帧（AGENTS.md GPU 节）。机械守卫+负向探针：
 
 `ocaml tools/env_ibl_probe.ml --selftest` **29/29 ok**；
 真仓 `ocaml tools/env_ibl_probe.ml .` **25/25 ok**
-（preview_files=747、ledger_lines=2335、violations=0）；
-`tools/gpu_truth_guard.ml .` 复跑 ok 不回退。探针为
+（preview_files=747、ledger_lines=2336、violations=0）；
+`tools/gpu_truth_guard.ml --selftest` 4/4（PPM 入
+preview、GPU 标记 PNG、台账记 GPU 来源三负向全触发）、
+真仓复跑 ok（preview_png=297、violations=0）——线8
+于 58fa8af staged 树复跑同口径不回退。探针为
 确定性 CPU 契约参考（解析 env 采样替图集，见工具头
 注释），无 RNG、双跑逐值一致：
 
@@ -86,8 +89,10 @@ box 开关）并登记字节级数值，CPU 契约过不算数；
 ② 更新本文 §1 A 行状态与 FAST_PIPELINE §2 pass 2；
 ③ env/planar/SSR 合成序登记；④ 守卫标记表若新增
 产物名形态（如 env 帧 PPM 名）同节补标记+fixture。
-在此之前 env IBL 一律报「未落、area 代偿」，不因
-本探针存在而升级口径。
+真 atlas 采样已按本门落地（执行记录下节）；仍
+pending 的面（showroom 独立分布、文件形态 atlas
+解码、per-material useSkybox=false、area sizeY
+包面）一律报 pending，不因相邻面已落而升级口径。
 
 ### §4 执行记录（线6 真 atlas 采样，2026-12-31）
 
