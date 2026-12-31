@@ -124,3 +124,30 @@ the PlayCanvas readback is flat 191/0. So the PlayCanvas side draws the
 slab but its picture does not carry the pattern's shading, and the
 pattern A/B remains unproven; the bob render is the reference that the
 PlayCanvas picture does not yet match.
+
+## Why the pattern cannot be pixel-proven here (final probe)
+
+A readback taken in `app.on('postrender')` (read the frame after the
+mutation, stop the app from inside the loop) is reliable, but it shows
+the material's shader is never compiled in this environment:
+
+```
+REPORT shader={"hasShader":false,"fragLen":null,"boxInFrag":null,"patternInFrag":null,
+               "keys":["patternDark","patternScale","patternKind"]}
+       frames=3 slabMean=2,2,2 slabPx=10123
+```
+
+and an A/B that changes `patternScale` from 1 to 8 after the first frame
+reports exactly the same histogram as the control that changes nothing:
+
+```
+control:  frames=3 slabMean=1,1,1 slabPx=42354 top=[["191,191,191",298506],["0,0,0",41867],["48,48,48",257],["96,96,96",121],["144,144,144",109]]
+pattern8: frames=3 slabMean=1,1,1 slabPx=42354 top=[["191,191,191",298506],["0,0,0",41867],["48,48,48",257],["96,96,96",121],["144,144,144",109]]
+```
+
+So the uniform is bound and the chunk is attached, but the software
+renderer here never compiles the material's shader, and the slab reads
+near black while bob renders the same project as a shaded 352-colour
+picture. The pixel A/B needs a machine with a real GPU (or a working
+shader-compiling WebGL stack); it is registered as unproven, not
+claimed.
