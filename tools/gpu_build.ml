@@ -137,6 +137,13 @@ let build_crate (name, root, deps, is_lib) =
                "fog_chain_frame.rt"; "fog_device.rt";
                "ssao.rt"; "ssao_spirv.rt";
                "ssao_frame.rt"; "ssao_selftest.rt";
+               "ssr_pass.rt"; "ssr_spirv.rt";
+               "ssr_pipeline.rt"; "ssr_frame.rt";
+               "ssr_selftest.rt";
+               "planar_floor.rt"; "planar_floor_spirv.rt";
+               "planar_floor_composite.rt";
+               "planar_floor_frame.rt";
+               "planar_floor_selftest.rt";
                "scene_package.rt"; "scene_glb.rt";
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";
