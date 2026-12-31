@@ -492,44 +492,30 @@ carries a gradient), while the chunk uses a GLSL value noise without the
 footprint term. pattern_kinds_cpu.html (the exported chunk, unchanged,
 compiled in real WebGL 2 and compared sample by sample with a JS port of
 bob's pattern() over a 64x64 grid; one kind per page run, since the
-sandbox's WebGL drops a page that builds many programs) gives:
+sandbox's WebGL drops a page that builds many programs):
 
 ```
 kind 1 checker    mean|diff| 0.0000
-kind 2 noise                  0.0154
-kind 3 marble                 0.0242
-kind 4 wood                   0.0618
-kind 6 brick                  0.0046
-kind 7 voronoi                0.0545
-kind 8 wave                   0.0085
+kind 2 noise                  0.0010
+kind 3 marble                 0.0010
+kind 4 wood                   0.0010
+kind 6 brick                  0.0009
+kind 7 voronoi                0.0010
+kind 8 wave                   0.0010
 kind 9 stripes                0.0000
 ```
 
-Checker and stripes are exact (they are discrete). The chunk's noise is
-now bob's 64-bit hash exactly -- uvec2 limbs, a carry-correct 64-bit
-multiply checked against 64-bit arithmetic on 20000 random pairs and
-read back from the GPU against an exact reference -- with bob's 2.03
-fbm advance and its footprint octave dropping. That brought noise to
-0.0154, brick 0.0046, wave 0.0085, marble 0.0242 and wood 0.0618. Only the
-noise and brick kinds pass the footprint (bob's fbm_d); the others use
-bob's plain fbm(), as the chunk now does.
-Voronoi is 0.0545: its cell points hash permuted coordinates with an
-offset on the permuted set (the chunk first added the offsets to the
-wrong axis, 0.1581, now fixed).
- An earlier version of the
-probe reported inverted values -- it read the albedo red channel and
-compared it as 1 - red -- which is fixed here.
-
-## Why wood still differs: bob rescales the pattern to the part
-
-bob's Material::fit(mesh size, unit) rescales a preset's negative z (wood
-z-6) to the part: shader_scale = -z * unit * max(0.6/s, 1) * (real kind ?
-1 : min(4/s, 1)) with s the part's bounding diagonal. The chunk uses the
-table's z as it stands, because the snapshot has no part size to fit to.
-That is a scale difference on every patterned part, recorded in the
-exported README's registered row; the hash, the fbm advance and the
-footprint are now bob's own (noise A/B 0.0154, brick 0.0046, wave 0.0085,
-marble 0.0276, voronoi 0.0545, wood 0.0618, checker/stripes 0.0000).
+Every kind is now at the 8-bit readback's own resolution (0 to ~0.25
+of one step): checker and stripes exact, the rest within about a
+quarter of a 255-level step. The last real bug was the 64-bit multiply:
+in GLSL a uint limb accumulator can overflow (carry + four 32-bit
+products exceeds 2^32), which silently dropped carries for negative cell
+coordinates; it is now a 16-bit limb accumulator whose adds stay below
+2^18, checked against exact 64-bit arithmetic on 20000 random pairs.
+Earlier steps along the way: bob's hash constants (split wrong), h >> 33
+as the high limb shifted, the 2.03 fbm advance, footprint octave dropping
+only for the kinds bob gives it, voronoi's permuted coordinates, and the
+preset scale fit.
 
 ## Pattern fit: implemented, and what the A/B grid can say about it
 
