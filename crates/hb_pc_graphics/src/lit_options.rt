@@ -1,0 +1,437 @@
+// Lit program assembly plan face (line 6): options ->
+// ordered chunk closure -> complete vertex/fragment shader
+// TEXT, transcribed from refs/playcanvas (MIT)
+// scene/shader-lib/programs/lit-shader.js (LitShader
+// constructor + generateVertexShader + prepareForwardPass /
+// preparePrepassPass / prepareShadowPass +
+// _setupLightingDefines + generateFragmentShader) and the
+// name tables in scene/constants.js (fresnelNames, blendNames,
+// reflectionSrcNames, ambientSrcNames, ditherNames,
+// specularOcclusionNames, cubemaProjectionNames,
+// spriteRenderModeNames, lightTypeNames, lightShapeNames,
+// lightFalloffNames).
+//
+// Honesty: this assembles text only. `executed` is always
+// false, `validated` is always false and `compile_blocked`
+// is always true: no WGSL/GLSL validator or compiler is
+// linked (validate_shader_text / compile_lit_program are
+// loud blocked, backend.rt registry), and bob traced remains
+// the sole acceptance truth. Assembled text is never
+// acceptance evidence.
+//
+// The ordered chunk lists are the static #include closure of
+// litMainVS / litMainPS in first-appearance order (all
+// conditional branches, count-form includes by chunk name);
+// the assembled text is the conditional truth after
+// preprocessor.rt evaluation. Chunks whose bodies are not in
+// the scene collection (feature collections, e.g.
+// litShadowMainPS) land in `missing_chunks` at plan time and
+// make assembly loud-fail naming them, never empty-string
+// substituted. The material-side chunk-name plan
+// (hb_pc_material chunk_plan.rt) is the front-end consumption
+// order; this module is the lit back-end program assembly
+// that consumes a frontend through the runtime chunks
+// (runtime_chunks.rt).
+
+// Options half of the lit assembly face; plan/assembly/
+// validator live in lit_assembly.rt.
+
+use crate::constants::ShaderLanguage;
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+
+// ---- pass ---------------------------------------------------
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum LitPass {
+    Forward,
+    Prepass,
+    Shadow,
+    Pick,
+}
+
+impl LitPass {
+    // SHADER_FORWARD/PREPASS/SHADOW/PICK codes
+    // (scene/constants.js).
+    pub fn code(&self) -> u32 {
+        match self {
+            LitPass::Forward => 0,
+            LitPass::Prepass => 1,
+            LitPass::Shadow => 2,
+            LitPass::Pick => 3,
+        }
+    }
+    pub fn from_code(code: u32) -> GraphicsResult<LitPass> {
+        match code {
+            0 => Ok(LitPass::Forward),
+            1 => Ok(LitPass::Prepass),
+            2 => Ok(LitPass::Shadow),
+            3 => Ok(LitPass::Pick),
+            _ => Err(GraphicsError::named(
+                "unknown lit shader pass code",
+                format!("{}", code).as_str(),
+            )),
+        }
+    }
+    // ShaderPassInfo keyword define (scene/shader-pass.js:
+    // `${keyword}_PASS`).
+    pub fn pass_define(&self) -> &'static str {
+        match self {
+            LitPass::Forward => "FORWARD_PASS",
+            LitPass::Prepass => "PREPASS_PASS",
+            LitPass::Shadow => "SHADOW_PASS",
+            LitPass::Pick => "PICK_PASS",
+        }
+    }
+    pub fn is_forward(&self) -> bool {
+        *self == LitPass::Forward
+    }
+    pub fn is_shadow(&self) -> bool {
+        *self == LitPass::Shadow
+    }
+}
+
+// ---- validated name tables (X-macro single source) ----------
+
+macro_rules! name_table {
+    ($name:ident, [$($value:literal),* $(,)?]) => {
+        pub const $name: &[&str] = &[$($value),*];
+    };
+}
+
+name_table!(FRESNEL_NAMES, ["NONE", "SCHLICK"]);
+name_table!(BLEND_NAMES, [
+    "SUBTRACTIVE", "ADDITIVE", "NORMAL", "NONE",
+    "PREMULTIPLIED", "MULTIPLICATIVE", "ADDITIVEALPHA",
+    "MULTIPLICATIVE2X", "SCREEN", "MIN", "MAX"
+]);
+name_table!(REFLECTION_SOURCE_NAMES, [
+    "NONE", "ENVATLAS", "ENVATLASHQ", "CUBEMAP",
+    "SPHEREMAP", "PLANAR"
+]);
+name_table!(AMBIENT_SOURCE_NAMES, [
+    "AMBIENTSH", "ENVALATLAS", "CONSTANT"
+]);
+name_table!(DITHER_NAMES, [
+    "NONE", "BAYER2", "BAYER4", "BAYER8", "BAYER16",
+    "BLUENOISE", "IGNNOISE"
+]);
+name_table!(SPECULAR_OCCLUSION_NAMES, [
+    "NONE", "AO", "GLOSSDEPENDENT"
+]);
+name_table!(CUBE_PROJECTION_NAMES, ["NONE", "BOX"]);
+name_table!(NINE_SLICE_NAMES, ["SIMPLE", "SLICED", "TILED"]);
+name_table!(LIGHT_TYPE_NAMES, ["DIRECTIONAL", "OMNI", "SPOT"]);
+name_table!(LIGHT_SHAPE_NAMES, [
+    "PUNCTUAL", "RECT", "DISK", "SPHERE"
+]);
+name_table!(LIGHT_FALLOFF_NAMES, ["LINEAR", "INVERSESQUARED"]);
+
+fn check_name(
+    table: &[&str],
+    what: &str,
+    value: &str,
+) -> GraphicsResult<()> {
+    let mut i = 0;
+    while i < table.len() {
+        if table[i] == value {
+            return Ok(());
+        }
+        i += 1;
+    }
+    Err(GraphicsError::named(what, value))
+}
+
+fn is_identifier(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() == 0 {
+        return false;
+    }
+    let first = bytes[0];
+    if !((first >= b'a' && first <= b'z')
+        || (first >= b'A' && first <= b'Z')
+        || first == b'_')
+    {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !((b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'_')
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ---- options ------------------------------------------------
+
+// One non-clustered light slot (lit-shader.js
+// _setupLightingDefines per-light defines; sparse slots are
+// the caller's Vec order, holes are not modelled here).
+#[derive(Drop, Clone, Debug)]
+pub struct LitLightOptions {
+    pub light_type: String,
+    pub shape: String,
+    pub falloff: String,
+    pub shadow_type: String,
+    pub shadow_kind: String,
+    pub cast_shadow: bool,
+    pub affect_specularity: bool,
+    pub cookie: bool,
+    pub cookie_channel: String,
+}
+
+impl LitLightOptions {
+    pub fn new(light_type: &str) -> LitLightOptions {
+        LitLightOptions {
+            light_type: str_of(light_type),
+            shape: str_of("PUNCTUAL"),
+            falloff: str_of("INVERSESQUARED"),
+            shadow_type: str_of("PCF3"),
+            shadow_kind: str_of("PCF"),
+            cast_shadow: false,
+            affect_specularity: true,
+            cookie: false,
+            cookie_channel: str_of("r"),
+        }
+    }
+}
+
+// LitShaderOptions subset that drives defines / varyings /
+// attributes in lit-shader.js. Defaults are the unlit,
+// no-env, forward, GLSL material.
+#[derive(Drop, Clone, Debug)]
+pub struct LitAssemblyOptions {
+    pub language: ShaderLanguage,
+    pub pass: LitPass,
+    pub lights: Vec<LitLightOptions>,
+    pub clustered_lighting: bool,
+    pub clustered_cookies: bool,
+    pub dir_light_map: bool,
+    pub reflection_source: String,
+    pub ambient_source: String,
+    pub ambient_sh: bool,
+    pub use_specular: bool,
+    pub use_refraction: bool,
+    pub use_dynamic_refraction: bool,
+    pub use_clear_coat: bool,
+    pub use_clear_coat_normals: bool,
+    pub use_sheen: bool,
+    pub use_iridescence: bool,
+    pub use_metalness: bool,
+    pub enable_ggx_specular: bool,
+    pub use_anisotropy: bool,
+    pub use_specularity_factor: bool,
+    pub use_cube_map_rotation: bool,
+    pub use_normals: bool,
+    pub use_heights: bool,
+    pub has_tangents: bool,
+    pub use_diffuse_transmission: bool,
+    pub dispersion: bool,
+    pub alpha_test: bool,
+    pub alpha_to_coverage: bool,
+    pub opacity_fades_specular: bool,
+    pub opacity_dither: String,
+    pub fresnel_model: String,
+    pub blend_type: String,
+    pub cube_map_projection: String,
+    pub occlude_specular: String,
+    pub nine_sliced_mode: String,
+    pub light_map: bool,
+    pub light_map_without_ambient: bool,
+    pub skybox_intensity_positive: bool,
+    pub separate_ambient: bool,
+    pub occlude_specular_float: bool,
+    pub ssao: bool,
+    pub use_ao: bool,
+    pub use_clip_planes: bool,
+    pub use_scene_env: bool,
+    pub no_shadow: bool,
+    // vertex side
+    pub use_uv: Vec<bool>,
+    pub use_unmodified_uv: Vec<bool>,
+    pub vertex_colors: bool,
+    pub use_vertex_color_gamma: bool,
+    pub use_instancing: bool,
+    pub screen_space: bool,
+    pub pixel_snap: bool,
+    pub linear_depth: bool,
+    pub skin: bool,
+    pub batch: bool,
+    pub use_morph_position: bool,
+    pub use_morph_normal: bool,
+    pub use_morph_texture_based_int: bool,
+    pub use_msdf: bool,
+    pub msdf_text_attribute: bool,
+    // frontend + injection defines
+    pub frontend_decl: Option<String>,
+    pub frontend_code: Option<String>,
+    pub lighting_uv: String,
+    pub reflection_decode: String,
+    pub reflection_cubemap_decode: String,
+    pub ambient_decode: String,
+    // user chunk overrides (upstream options.shaderChunks,
+    // applied with Map.set semantics before runtime chunks)
+    pub chunk_overrides: Vec<(String, String)>,
+}
+
+impl LitAssemblyOptions {
+    pub fn new() -> LitAssemblyOptions {
+        LitAssemblyOptions {
+            language: ShaderLanguage::Glsl,
+            pass: LitPass::Forward,
+            lights: Vec::new(),
+            clustered_lighting: false,
+            clustered_cookies: false,
+            dir_light_map: false,
+            reflection_source: str_of("NONE"),
+            ambient_source: str_of("CONSTANT"),
+            ambient_sh: false,
+            use_specular: false,
+            use_refraction: false,
+            use_dynamic_refraction: false,
+            use_clear_coat: false,
+            use_clear_coat_normals: false,
+            use_sheen: false,
+            use_iridescence: false,
+            use_metalness: false,
+            enable_ggx_specular: false,
+            use_anisotropy: false,
+            use_specularity_factor: false,
+            use_cube_map_rotation: false,
+            use_normals: false,
+            use_heights: false,
+            has_tangents: false,
+            use_diffuse_transmission: false,
+            dispersion: false,
+            alpha_test: false,
+            alpha_to_coverage: false,
+            opacity_fades_specular: true,
+            opacity_dither: str_of("NONE"),
+            fresnel_model: str_of("SCHLICK"),
+            blend_type: str_of("NONE"),
+            cube_map_projection: str_of("NONE"),
+            occlude_specular: str_of("NONE"),
+            nine_sliced_mode: str_of("SIMPLE"),
+            light_map: false,
+            light_map_without_ambient: false,
+            skybox_intensity_positive: false,
+            separate_ambient: false,
+            occlude_specular_float: false,
+            ssao: false,
+            use_ao: false,
+            use_clip_planes: false,
+            use_scene_env: true,
+            no_shadow: false,
+            use_uv: Vec::new(),
+            use_unmodified_uv: Vec::new(),
+            vertex_colors: false,
+            use_vertex_color_gamma: false,
+            use_instancing: false,
+            screen_space: false,
+            pixel_snap: false,
+            linear_depth: false,
+            skin: false,
+            batch: false,
+            use_morph_position: false,
+            use_morph_normal: false,
+            use_morph_texture_based_int: false,
+            use_msdf: false,
+            msdf_text_attribute: false,
+            frontend_decl: None,
+            frontend_code: None,
+            lighting_uv: str_of(""),
+            reflection_decode: str_of("decodeGamma"),
+            reflection_cubemap_decode: str_of("decodeGamma"),
+            ambient_decode: str_of("decodeGamma"),
+            chunk_overrides: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> GraphicsResult<()> {
+        check_name(FRESNEL_NAMES, "unknown fresnel model",
+            self.fresnel_model.as_str())?;
+        check_name(BLEND_NAMES, "unknown blend type",
+            self.blend_type.as_str())?;
+        check_name(REFLECTION_SOURCE_NAMES,
+            "unknown reflection source",
+            self.reflection_source.as_str())?;
+        check_name(AMBIENT_SOURCE_NAMES,
+            "unknown ambient source",
+            self.ambient_source.as_str())?;
+        check_name(DITHER_NAMES, "unknown opacity dither",
+            self.opacity_dither.as_str())?;
+        check_name(SPECULAR_OCCLUSION_NAMES,
+            "unknown specular occlusion",
+            self.occlude_specular.as_str())?;
+        check_name(CUBE_PROJECTION_NAMES,
+            "unknown cube map projection",
+            self.cube_map_projection.as_str())?;
+        check_name(NINE_SLICE_NAMES, "unknown nine-slice mode",
+            self.nine_sliced_mode.as_str())?;
+        if self.use_uv.len() > 8
+            || self.use_unmodified_uv.len() > 8
+        {
+            return Err(GraphicsError::new(
+                "lit assembly supports at most 8 UV sets",
+            ));
+        }
+        let decodes = [
+            self.reflection_decode.as_str(),
+            self.reflection_cubemap_decode.as_str(),
+            self.ambient_decode.as_str(),
+        ];
+        let mut i = 0;
+        while i < decodes.len() {
+            if !is_identifier(decodes[i]) {
+                return Err(GraphicsError::named(
+                    "invalid decode function name", decodes[i],
+                ));
+            }
+            i += 1;
+        }
+        if self.lighting_uv != ""
+            && !is_identifier(self.lighting_uv.as_str())
+        {
+            return Err(GraphicsError::named(
+                "invalid lightingUv name",
+                self.lighting_uv.as_str(),
+            ));
+        }
+        let mut l = 0;
+        while l < self.lights.len() {
+            let light = &self.lights[l];
+            check_name(LIGHT_TYPE_NAMES, "unknown light type",
+                light.light_type.as_str())?;
+            check_name(LIGHT_SHAPE_NAMES, "unknown light shape",
+                light.shape.as_str())?;
+            check_name(LIGHT_FALLOFF_NAMES,
+                "unknown light falloff", light.falloff.as_str())?;
+            if !is_identifier(light.shadow_type.as_str())
+                || !is_identifier(light.shadow_kind.as_str())
+            {
+                return Err(GraphicsError::named(
+                    "invalid shadow type/kind",
+                    light.shadow_type.as_str(),
+                ));
+            }
+            l += 1;
+        }
+        let mut o = 0;
+        while o < self.chunk_overrides.len() {
+            if self.chunk_overrides[o].0 == "" {
+                return Err(GraphicsError::new(
+                    "chunk override name is empty",
+                ));
+            }
+            o += 1;
+        }
+        Ok(())
+    }
+}
+

@@ -48,6 +48,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js / scene/shader-lib/glsl/collections/ | 12 个 built-in collection 清单（4 个 device header + shaderChunksGLSL 159 名 + composeChunksGLSL 10 上游名与本地 composeBloomPS 键 + shadowChunksGLSL 8 名 + areaLightChunksGLSL 2 名 + shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名与本地 composeBloomPS 键 + shadowChunksWGSL 8 名 + areaLightChunksWGSL 2 名）、已转写名 get/include 返回真 body、未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填未转写 seeded 名允许）、merge_under 优先级（own include 胜）、#include 递归展开吃真 body（cycle/unknown loud；count 形 `"name, COUNT_DEFINE"` 在 expand_includes 入口 loud 指 preprocess）、set_chunk 覆盖安装（上游 Map.set）、preprocess 装配入口（defines code 前置 + 条件求值，seeded 未转写名 loud blocked、缺名 loud unknown）、conditional directive 检测、`transcribed_body`（scene GLSL 名作用域）/ `transcribed_body_in`（collection 作用域）/ `chunk_body_ledger` / `wgsl_chunk_body_ledger` / `device_header_ledger` / `feature_chunk_body_ledger` 台账 |
 | `preprocessor.rt` / `preprocessor_eval.rt` | core/preprocessor.js + shader-definition-utils.js getDefinesCode | Preprocessor.run 语义转写：#define/#undef/#ifdef/#ifndef/#if/#elif/#else/#endif/#extension 条件求值、count include（`{i}` 索引替换）、{NAME} 注入 define、整数 define 数组尺寸替换、注释剥离（`://` 保留）、空行折叠、stripDefines/stripUnusedColorAttachments；表达式求值含上游怪癖（define 值字符串比较 `"10" < "2"`、defined()/!defined()、&&/||/括号、数值/布尔字面量、+/- loud）；defines_code（caps + defines 两段） |
 | `runtime_chunks.rt` | scene/shader-lib/programs/lit-shader.js + constants.js primitiveGlslToWgslTypeMap | 运行时生成 chunk：varyings_code（GLSL `varying type name;` / WGSL `varying name: type;` + VARYING_ define，重复/非法名/WGSL 无映射类型 loud）、install_lit_runtime_chunks 把 varyingsVS/varyingsPS/frontendDeclPS/frontendCodePS 以覆盖语义装入 collection（frontend 缺省空串是真 chunk）；litShadowMainPS 非运行时 chunk（shadow feature collection 静态 body，已转写，merge 该 collection 后 shadow pass 可装配、未 merge 时 loud 点名） |
+| `lit_options.rt` / `lit_assembly.rt` | scene/shader-lib/programs/lit-shader.js + scene/constants.js 名表 | lit 程序组装计划面：LitAssemblyOptions（pass/灯/clustered/env/specular/refraction/clearcoat/uv/skin/morph/frontend/用户 chunk override，枚举名 X-macro 表校验 loud）→ plan_lit_program（lighting/reflections/needsNormal 推导、v/f defines、varyings、attributes、litMainVS/PS 静态 #include 闭包有序 chunk 清单 + missing_chunks 点名）→ assemble_lit_program（scene collection + runtime chunk + preprocessor 真装配完整 VS/PS 文本，executed=false/validated=false/compile_blocked=true）；validate_shader_text/compile_lit_program loud blocked（naga/tint/wgpu/glslangValidator/spirv-val/cargo/rustc 2026-12-31 `command -v` 实测全缺失，VALIDATOR_CANDIDATES 登记）；shadow pass 与定向阴影（shadowCascadesPS）因 feature collection body 不在 scene collection 内 loud 点名 |
 | `chunk_bodies_wgsl_common_frag.rt` / `chunk_bodies_wgsl_common_vert.rt` / `chunk_bodies_wgsl_post.rt` | scene/shader-lib/wgsl/chunks/{common,skybox} + render-pass compose + extras bloom wgsl | WGSL 真 body 53 条（common frag 18 + common vert/compute/skybox 15 + tonemapping/compose/bloom 20，含 compose 空钩子 4） |
 | `chunk_bodies_wgsl_lit_*.rt`（lighting_terms/reflection/clustered/lighting/pass） | scene/shader-lib/wgsl/chunks/lit | WGSL lit 真 body 78 条（lighting terms 27 + reflection 20 + clustered 3 与 litUser 空钩子 8 + lighting 5 + pass/vert/uv 15） |
 | `chunk_bodies_wgsl_standard_surface.rt` / `chunk_bodies_wgsl_standard_frontend.rt` / `chunk_bodies_wgsl_internal.rt` | scene/shader-lib/wgsl/chunks/{standard,internal,lightmapper} | WGSL 真 body 42 条（standard surface 26 + standard frontend 5 + internal/lightmapper 11），scene WGSL 台账清零 |
@@ -65,7 +66,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `chunk_bodies_internal.rt` | 同上 internal + common | 残余 76 后半：morphPS/VS、msdfPS/VS、pick、reprojectPS/VS、reversibleTonemap 真 body 8 个 |
 | `chunk_bodies_feature_shadow.rt` / `chunk_bodies_feature_area.rt` / `chunk_bodies_wgsl_feature_shadow.rt` / `chunk_bodies_wgsl_feature_area.rt` | scene/shader-lib/{glsl,wgsl}/collections/{shadow,area-light}-chunks-*.js + chunks（MIT） | feature collection shadow+area 真 body 20 条（GLSL shadow 8 + area 2、WGSL shadow 8 + area 2，含 litShadowMainPS/ltcPS，逐字转写、每条注上游源文件），`feature_chunk_body_ledger()` = 20/20/0/0，collection 作用域解析、跨 scope 不泄漏 |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `main.rt` | — | 280 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess 守 1000 行）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `selftest_lit_assembly.rt` / `main.rt` | — | 302 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess、lit 组装段拆 selftest_lit_assembly 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -267,7 +268,17 @@ collection（local/directional/pcss/particle/gsplat）
   loud unknown、跨 scope 查名 None，不返回空串；
   运行时生成 chunk 与 #if/#define/count 条件求值已落地
   为文本装配面，真 body 的唯一消费方 shader 编译
-  仍 blocked，装配不冒充编译。
+  仍 blocked，装配不冒充编译。lit 程序组装计划面已落地
+  （lit_options/lit_assembly：options→defines/varyings/
+  有序 chunk 闭包→完整 VS/PS 文本，executed=false）；
+  WGSL/GLSL 校验器实测不可用（naga/tint/wgpu/
+  glslangValidator/spirv-val/cargo/rustc 2026-12-31
+  `command -v` 全缺失），validate/compile loud blocked，
+  装配文本未校验、不冒充编译；lit 组装只吃 scene
+  collection，shadow pass（litShadowMainPS）与定向阴影
+  （shadowCascadesPS）等 feature chunk 须 merge 对应
+  feature collection 才可装配，未 merge 时 loud 点名、
+  plan.missing_chunks 登记。
 - 未转写文件面：storage-buffer（对象本体）、dynamic-
   buffer(s)、draw-commands、frame-pass/render-pass、
   compute(-pass)、transform-feedback、shader-processor
@@ -291,7 +302,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 280
+# => selftest hb_pc_graphics: 302
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
@@ -328,4 +339,11 @@ varyings_code GLSL/WGSL 逐字与负向、runtime chunk
 装配、feature shadow+area 台账 20/20/0/0 与双语真 body
 关键符号、未知 collection loud、跨 scope 查名 None、
 shadow pass 未 merge loud 点名 litShadowMainPS、merge
-shadowChunksGLSL 后真装配。
+shadowChunksGLSL 后真装配；lit 组装段（22 项）：pass
+码往返、默认 plan（无 lighting/normal、有序闭包入口序、
+missing 点名）、GLSL/WGSL 完整文本装配（无残留
+#include、WGSL varying 语法、确定性）、options 门控
+defines/varyings、frontend+用户 override 进文本、
+shadow/定向阴影 loud 点名 feature chunk、prepass
+defines、非法枚举名/灯型/UV>8/decode 名 loud、validator/
+compiler loud blocked 与空源码非 blocked。
