@@ -848,3 +848,88 @@ SPIR-V；真 GPU 帧率未验（SwiftShader 48 帧
 march+composite 约 58s 墙钟，CPU ICD 数不冒充
 帧率）。bob traced 仍唯一验收真相，GPU/fast
 帧不进 preview/台账/verify。
+
+## 20. point/area omni cube slot shadow（2026-12-31 线5）
+
+形态：cube slot（dual paraboloid 否决：非线性投影
+骑不了 producer 的 plain VP vertex 形、边缘深度
+畸变）。point/area 六面 90° 透视 slot，面序 march
+Z-up +X,-X,+Y,-Y,+Z,-Z，tap 按 point-light_pos 主轴
+选面（tie x→y→z，fog_pass cube_face 为 CPU 形，
+GLSL/WGSL/SPIR-V 三处同形；SPIR-V 手写 tap 插入
+选面计算 160 词，2368 词）。appendix 预算 8 条目：
+sun/spot 单 slot 先分配，cube 占连续 6 条目按包序
+填（volumetric_fog sun+spot+point=8 恰满，2048×1024
+atlas 网格按纵横比取方槽 4×2，面 512×512 达
+FAST_FOG_FIX §2.1 下限）；填不下的 cube 命名降级
+OmniCubeSlotBudget、仍无影 inscatter，不静默缩
+slot。head/slot 分离：atlas.lights 为 per-light
+head（misc.w=slot_base+cube?16:0），atlas.slots 为
+appendix 条目，validate 查分配重叠/孤儿条目/越界
+loud 拒绝。producer 按 plan.slots 逐 slot 渲染
+casters（cube 六面各一遍）。near 下限
+max(far·1e-4,1cm)（贴灯 occluder 漏光登记），far=
+最远 caster 角+far extension 影体积形（past far
+读 lit，1/d² 已小登记）；窄 slot 纵向 fov 放宽保
+水平 90° 覆盖。area→point 近似不变、其 shadow
+按 point cube 形。
+
+实测（SwiftShader CPU ICD 可逆指向，非真 GPU）：
+hb_gpu selftest 556 过（含 cube 面几何 producer
+Y-up clip==march Z-up clip 六面、预算降级、分配
+负向探针、CPU mirror 选面）；--fog 探针回归数字
+不变（occ gain +3.2 vs clear +23.8、左 +0.0、右
+lit +8.7、wall/control delta 0.00，单 slot tap
+未回退）；volumetric_fog 包 --fog exit 0，shadow
+lights 3/3 slots 8（point 红灯 cube 真接）、双 σ
+误差 ≤0.88 字节、presented mean 168.73。负向
+A/B（同包 point 功率 5→500、sun/spot shadow 关，
+只变 point shadow）：cube 开 slots 6 presented
+mean 69.61 vs 关 slots 0 mean 71.78（−2.17 字节，
+occluder 真杀 point inscatter；原包 point 功率 5
+时差仅 0.01 字节量级、slot 网格混杂，不冒充
+量测）。无 ICD BLOCKED 口径不变。
+
+残余 blocked（如实登记）：appendix 预算 8 条目
+上限（多 omni 包只有第一个 cube，其余命名降级；
+扩 appendix 须重生 march uniform/SPIR-V 布局）；
+per-light quad 局部 pass（§12）omni 仍 CPU 契约、
+未接 cube；sun 多级联、硬件 PCF、raster slope
+bias 未落；GLSL/WGSL 源未编译（无工具链），真跑
+手写 SPIR-V；真 GPU 帧率未验。bob traced 仍唯一
+验收真相，GPU/fast 帧不进 preview/台账/verify。
+
+## 20. HDR ACES/sRGB present 链（2026-12-31 线2）
+
+FAST_FOG_FIX §3 落地（tonemap 形态按本线 brief 用
+ACES fitted，非 neutral，偏离登记）：Reinhard 尾巴
+退役。链：scene uniform 颜色三元组（clear/bg/灯/
+材质 base，包内 sRGB）CPU 侧 sRGB→linear 解码一次
+（scene_consume）→ 包 fragment 线性 HDR 着色 →
+无雾路径 fragment 尾 present；雾路径 MRT 写
+RGBA16F 线性 L_surf（无曝光无 tonemap）、march 源
+不带曝光（灯/ambient 颜色 linear）、composite-
+present（hdr_present 手写 SPIR-V，push 曝光因子）
+算 L=L_surf·T+L_ins 后曝光 exp2(e)·trim 恰一次 →
+ACES fitted → sRGB encode → RGBA8。inscatter 与
+表面同乘曝光、同进 tonemap（旧链 inscatter 在
+Reinhard 后叠加未 tonemap）。探针 fog/chain 帧保
+线性闭式 composite（注册探针形，门不变）。bloom
+仍未消费登记。
+
+曝光校准对 bob 均值：trim=0.087（-3.52 档，
+hdr_present::EXPOSURE_TRIM_FACTOR，package fragment
+尾常量同值）。实测 SwiftShader volumetric_fog 包
+雾帧（854×480，fast_fog_metrics）：trim 1.0 均值
+168.65、0.08→70.32、0.087→72.64 字节，bob traced
+preview 均值 73.35。分布仍差（fast p50 13 vs bob
+52、dark<16 0.55 vs 0.11、sat>250 0 vs 0）：表面
+无 shadow 遮挡/ambient 残余，trim 只对均值不掩盖
+分布。双 σ 闭式改 presented 形（surf 字节
+unpresent 回 linear 再 present）：err low
+(0.22,0.18,0.15)/high (0.21,0.15,0.09) 字节（门
+2.5），截断分离 140.8 vs 预测 141.2，lights delta
+6.80。无雾包帧 mean rgb(78,77,71)、三 mutation 全
+过、逆序字节等同。hb_gpu selftest 556（hdr 纯探针
++7）。bob traced 仍唯一验收真相，fast 帧不进
+preview/台账/verify。

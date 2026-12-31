@@ -26,7 +26,7 @@
 // Uniform is the 720B prefix plus the shadow appendix
 // (atlas_params + shadow_lights). Default: every light
 // scatters (bob alignment), per-light volumetric flag is
-// the opt-out switch, misc.y/z shadow enable/intensity.
+// the opt-out switch, misc.y/z/w shadow enable/intensity/slot allocation.
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_fog;
@@ -44,7 +44,7 @@ struct FogLight {
     vec4 dir_volumetric;
     // rgb: colour * intensity; a: cos_outer (spot)
     vec4 color_cos_outer;
-    // x: cos_inner (spot), y: shadow enable, z: intensity
+    // x: cos_inner (spot), y: shadow enable, z: intensity, w: slot allocation
     vec4 misc;
 };
 
@@ -104,12 +104,33 @@ vec2 spiral_offset(int step) {
 // slot transform, spiral offset in texels, clamped inside
 // the slot inset half a texel, bias + intensity folding.
 // Disabled light / outside frustum = exactly lit.
+// misc.w encodes the appendix allocation: slot_base, plus
+// 16 for a cube (omni) light owning six consecutive face
+// slots (+X,-X,+Y,-Y,+Z,-Z march Z-up, major-axis select
+// on point - light_pos, ties x then y then z; fog_pass
+// cube_face is the CPU form of this selection).
 float shadow_atlas_tap(int li, vec3 point, int step) {
     FogLight light = u.lights[li];
     if (light.misc.y <= 0.5) {
         return 1.0;
     }
-    FogShadowLight sl = u.shadow_lights[li];
+    float code = light.misc.w;
+    bool cube = code >= 16.0;
+    int slot_index = int(cube ? code - 16.0 : code);
+    if (cube) {
+        vec3 dir = point - light.pos_kind.xyz;
+        vec3 adir = abs(dir);
+        int face;
+        if (adir.x >= adir.y && adir.x >= adir.z) {
+            face = dir.x >= 0.0 ? 0 : 1;
+        } else if (adir.y >= adir.z) {
+            face = dir.y >= 0.0 ? 2 : 3;
+        } else {
+            face = dir.z >= 0.0 ? 4 : 5;
+        }
+        slot_index += face;
+    }
+    FogShadowLight sl = u.shadow_lights[slot_index];
     vec4 clip = sl.shadow_view_proj * vec4(point, 1.0);
     if (clip.w <= 0.0) {
         return 1.0;

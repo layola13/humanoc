@@ -90,7 +90,7 @@ PlayCanvas 数值不能原样搬：场景尺度、灯功率单位、增益面都
 |---|---|---|---|---|
 | volumetric_fog 包 | sun 55 | **开**（级联/正交 slot） | 1.0 | 板条缝分柱靠它；当前洗白第一修复点 |
 | | spot 150 | **开**（透视 slot） | 1.0 | 锥内 inscatter 被厅几何裁 |
-| | point 5（红） | 开（omni 面 slot）；omni slot 未真跑前登记 blocked，**不许以 disabled 冒充已接**，系数先压（下行） | 0.2–0.5 登记值 | 红晕是 halo 不是全场红雾 |
+| | point 5（红） | **开（cube 六面 slot，线5 已真跑 FOG_CHANNEL §20：sun+spot+point 占满 8 条目预算、面 512×512、A/B 负向 −2.17 字节）**；系数先压（下行） | 0.2–0.5 登记值 | 红晕是 halo 不是全场红雾；多 omni 超预算命名降级 OmniCubeSlotBudget |
 | shafts 包 | 双 spot | **开**，slot ≥1024²（4096 atlas 内） | 1.0 | 孔洞塑形光柱，锥宽覆盖整球（inner/outer 14°/23° 上游形） |
 | | 中心 omni | 开（默认关灯、开关登记同上游） | **0.2** | 上游原值与理由直搬 |
 | 通用 | area 灯 | march 无 area kind，现 area→point 近似登记不变；其 shadow 按 point 形或 loud 拒绝，不静默无影 | 登记 | §13 残余 |
@@ -311,9 +311,10 @@ SwiftShader 墙钟不冒充帧率（既定口径）。
 
 ## 7. Blocked / 不冒充
 
-- omni 立方体面 slot、sun 多级联、硬件 PCF、raster
-  slope bias：CPU 契约或登记残余，未真跑前逐项标
-  blocked（§12/§15/§17 口径不变）。
+- omni 立方体面 slot 已真跑（§20，appendix 8 条目
+  预算内；超预算 cube 命名降级、局部 quad pass
+  omni 仍 CPU 契约）；sun 多级联、硬件 PCF、raster
+  slope bias：登记残余，未真跑前逐项标 blocked。
 - reprojection/运动历史失效、σ_d 相对量、history
   RGBA16F：§5.1 目标，未落前不宣称运动形达标。
 - 真 GPU 帧率、与 PlayCanvas 真机并排画质：未验，

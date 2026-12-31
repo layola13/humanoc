@@ -453,12 +453,58 @@ pub fn validate_fog_camera(cam: &FogCameraInput) -> FogPassResult<()> {
 /// contract). Applies to every light kind (dir/point/
 /// spot): the CPU reference shadows all kinds, the old
 /// GLSL directional-only form is superseded.
+///
+/// Omni (point/area) form, line5 2026-12-31: cube slots.
+/// The appendix holds FOG_MAX_LIGHTS slot entries total;
+/// a single-slot light (sun/spot) owns one, a cube light
+/// owns FOG_CUBE_FACES consecutive entries (faces
+/// +X,-X,+Y,-Y,+Z,-Z in march Z-up space, cube_face
+/// below, mirrored in the march GLSL/WGSL/SPIR-V tap).
+/// FogShadowAtlas.lights[i] is the per-light head
+/// (enabled/intensity + slot_base/cube allocation;
+/// view_proj/slot mirror the first owned appendix entry
+/// for single-slot readers), FogShadowAtlas.slots[k] is
+/// the appendix entry actually packed. The head rides
+/// the light misc vec4: misc.y enable, misc.z intensity,
+/// misc.w = slot_base + (cube ? 16 : 0), exact small
+/// integers in f32. Allocation over the 8-entry budget
+/// is the caller's named downgrade, never a silent
+/// shrink (fog_package_shadow OmniCubeSlotBudget);
+/// validate() refuses overlapping allocations and
+/// appendix entries no enabled head owns.
+pub const FOG_CUBE_FACES: usize = 6;
+/// misc.w cube flag offset (slot_base stays < 16).
+pub const FOG_SHADOW_CUBE_FLAG: f32 = 16.0;
+
+/// Cube face for a march-space direction (point minus
+/// light position, Z-up): major axis, ties broken
+/// x then y then z, sign picks the face. The march
+/// shader tap implements this exact selection; the
+/// CPU mirror (fog_shadow sample_visibility) calls
+/// this. Zero direction reads +X (the tap point at the
+/// light itself contributes no inscatter, 1/d^2 guard).
+pub fn cube_face(dir: [f32; 3]) -> usize {
+    let ax = dir[0].abs();
+    let ay = dir[1].abs();
+    let az = dir[2].abs();
+    if ax >= ay && ax >= az {
+        if dir[0] >= 0.0 { 0 } else { 1 }
+    } else if ay >= az {
+        if dir[1] >= 0.0 { 2 } else { 3 }
+    } else if dir[2] >= 0.0 { 4 } else { 5 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FogLightShadow {
     pub enabled: bool,
     pub intensity: f32,
     pub view_proj: [f32; 16],
     pub slot: [f32; 4],
+    /// First owned appendix entry (head form; appendix
+    /// entries themselves carry 0/false, unused).
+    pub slot_base: u32,
+    /// Head owns FOG_CUBE_FACES entries from slot_base.
+    pub cube: bool,
 }
 
 impl FogLightShadow {
@@ -471,20 +517,67 @@ impl FogLightShadow {
                 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
             slot: [0.0, 0.0, 1.0, 1.0],
+            slot_base: 0,
+            cube: false,
         }
+    }
+
+    /// Appendix entries this head owns when enabled.
+    pub fn slot_count(&self) -> usize {
+        if self.cube { FOG_CUBE_FACES } else { 1 }
+    }
+
+    /// Light misc.w packing (see header).
+    pub fn misc_w(&self) -> f32 {
+        self.slot_base as f32
+            + if self.cube { FOG_SHADOW_CUBE_FLAG } else { 0.0 }
     }
 }
 
 /// The atlas bound at march set0/binding2 (D32 comparison
-/// sampler) plus its per-light slots. Dimensions/bias
-/// ranges mirror hb_volumetric_fog shadow_atlas::validate
-/// (bias [0,0.1], intensity [0,1], dim cap 8192).
+/// sampler): per-light heads plus the appendix slot
+/// entries they own (single slots and cube faces).
+/// Dimensions/bias ranges mirror hb_volumetric_fog
+/// shadow_atlas::validate (bias [0,0.1], intensity
+/// [0,1], dim cap 8192).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FogShadowAtlas {
     pub width: u32,
     pub height: u32,
     pub bias: f32,
+    /// Per-light heads, march light order.
     pub lights: [FogLightShadow; FOG_MAX_LIGHTS],
+    /// Appendix entries packed verbatim; enabled =
+    /// owned by an enabled head (validate enforces the
+    /// exact correspondence, no orphan face can leak).
+    pub slots: [FogLightShadow; FOG_MAX_LIGHTS],
+}
+
+fn validate_shadow_entry(s: &FogLightShadow) -> FogPassResult<()> {
+    if !(s.intensity >= 0.0 && s.intensity <= 1.0) {
+        return Err(fog_pass_err(
+            "fog shadow intensity out of [0,1]"));
+    }
+    let mut c = 0usize;
+    while c < 16 {
+        if !s.view_proj[c].is_finite() {
+            return Err(fog_pass_err(
+                "fog shadow view_proj must be finite"));
+        }
+        c += 1;
+    }
+    let slot = s.slot;
+    if !finite3([slot[0], slot[1], slot[2]])
+        || !slot[3].is_finite()
+        || !(slot[0] >= 0.0 && slot[1] >= 0.0
+            && slot[2] > 0.0 && slot[3] > 0.0
+            && slot[0] + slot[2] <= 1.0001
+            && slot[1] + slot[3] <= 1.0001)
+    {
+        return Err(fog_pass_err(
+            "fog shadow slot escapes the atlas"));
+    }
+    Ok(())
 }
 
 impl FogShadowAtlas {
@@ -496,6 +589,7 @@ impl FogShadowAtlas {
             height: 128,
             bias: 0.001,
             lights: [FogLightShadow::disabled(); FOG_MAX_LIGHTS],
+            slots: [FogLightShadow::disabled(); FOG_MAX_LIGHTS],
         }
     }
 
@@ -508,37 +602,44 @@ impl FogShadowAtlas {
         if !(self.bias >= 0.0 && self.bias <= 0.1) {
             return Err(fog_pass_err("fog shadow atlas bias out of [0,0.1]"));
         }
+        // Heads: allocation inside the appendix budget,
+        // ranges pairwise disjoint.
+        let mut owned = [false; FOG_MAX_LIGHTS];
         let mut i = 0usize;
         while i < FOG_MAX_LIGHTS {
             let s = self.lights[i];
-            if s.enabled && i >= light_count {
-                return Err(fog_pass_err(
-                    "fog shadow slot enabled for absent light"));
-            }
-            if !(s.intensity >= 0.0 && s.intensity <= 1.0) {
-                return Err(fog_pass_err(
-                    "fog shadow intensity out of [0,1]"));
-            }
-            let mut c = 0usize;
-            while c < 16 {
-                if !s.view_proj[c].is_finite() {
+            validate_shadow_entry(&s)?;
+            if s.enabled {
+                if i >= light_count {
                     return Err(fog_pass_err(
-                        "fog shadow view_proj must be finite"));
+                        "fog shadow slot enabled for absent light"));
                 }
-                c += 1;
-            }
-            let slot = s.slot;
-            if !finite3([slot[0], slot[1], slot[2]])
-                || !slot[3].is_finite()
-                || !(slot[0] >= 0.0 && slot[1] >= 0.0
-                    && slot[2] > 0.0 && slot[3] > 0.0
-                    && slot[0] + slot[2] <= 1.0001
-                    && slot[1] + slot[3] <= 1.0001)
-            {
-                return Err(fog_pass_err(
-                    "fog shadow slot escapes the atlas"));
+                let base = s.slot_base as usize;
+                if base + s.slot_count() > FOG_MAX_LIGHTS {
+                    return Err(fog_pass_err(
+                        "fog shadow allocation escapes appendix budget"));
+                }
+                let mut k = base;
+                while k < base + s.slot_count() {
+                    if owned[k] {
+                        return Err(fog_pass_err(
+                            "fog shadow allocations overlap"));
+                    }
+                    owned[k] = true;
+                    k += 1;
+                }
             }
             i += 1;
+        }
+        // Appendix entries: enabled exactly where owned.
+        let mut k = 0usize;
+        while k < FOG_MAX_LIGHTS {
+            validate_shadow_entry(&self.slots[k])?;
+            if self.slots[k].enabled != owned[k] {
+                return Err(fog_pass_err(
+                    "fog shadow appendix entry ownership mismatch"));
+            }
+            k += 1;
         }
         Ok(())
     }
@@ -673,19 +774,20 @@ pub fn pack_march_uniform_atlas(
         put_vec4(&mut buf, base + 32,
             [l.color_times_intensity[0], l.color_times_intensity[1],
              l.color_times_intensity[2], l.cos_outer]);
-        // misc.y/z: shadow enable / intensity for this
-        // light (appendix slot below carries VP + rect).
+        // misc.y/z/w: shadow enable / intensity /
+        // appendix allocation (slot_base + cube flag;
+        // appendix entries below carry VP + rect).
         let s = shadow.lights[li];
         put_vec4(&mut buf, base + 48,
             [l.cos_inner, if s.enabled { 1.0 } else { 0.0 },
-             s.intensity, 0.0]);
+             s.intensity, s.misc_w()]);
         li += 1;
     }
     put_vec4(&mut buf, OFF_ATLAS_PARAMS,
         [shadow.width as f32, shadow.height as f32, shadow.bias, 0.0]);
     let mut si = 0usize;
     while si < FOG_MAX_LIGHTS {
-        let s = shadow.lights[si];
+        let s = shadow.slots[si];
         let base = OFF_SHADOW_LIGHTS + si * FOG_SHADOW_LIGHT_BYTES;
         let mut c = 0usize;
         while c < 16 {
