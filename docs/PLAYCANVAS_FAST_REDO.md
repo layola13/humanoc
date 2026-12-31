@@ -10,7 +10,7 @@ playcanvas/engine `demos/welcome`）与
 本文只登记 **fast 重做口径、残余、与 PlayCanvas
 差异**，不改分数、不冒充已重做。
 
-## 1. 现行口径（重做前，HEAD 7d1c88b）
+## 1. 现行口径（重做前，HEAD 7d1c88b；fast 进度见 §3/§6 更新）
 
 - 两例均为 main.rt ECS + Extract 等价 ok，注册
   **bob traced spp4**（`tools/preview/
@@ -64,8 +64,8 @@ env 图集/探针、屏幕空间步进、TAA/FXAA——速度与
 
 | pass | 状态 | 与两例关系 |
 |---|---|---|
-| planar 反射相机 | **welcome 已落进 fast 主帧**（线4，[FAST_PLANAR_MAIN.md](FAST_PLANAR_MAIN.md)：镜像相机渲 World 层地板排除、HDR mip map + planarReflectionMatrix 每帧赋 floor 材质 gloss0.93、composite 并入默认主帧，橙色倒影像素 528 vs 主帧 0 @env0.25）；car 双 slab 组线5 planar_main 在途 | welcome 地面反射已真出现（cube 本体暗红残余归 env/area 校准）；car 展台/地面待线5 落定同口径量化 |
-| env 图集/探针 cubemap | **未落** | welcome env IBL 0.25、car env IBL 2.6 box-projected 现以 area 灯填充/条灯功率校准代偿 |
+| planar 反射相机 | **welcome+car 均已落进 fast 主帧**：welcome 线4 b269491（[FAST_PLANAR_MAIN.md](FAST_PLANAR_MAIN.md)：镜像相机渲 World 层地板排除、HDR 9 级 mip map + planarReflectionMatrix 每帧赋 floor 材质 gloss0.93 lod0.560、specular Fresnel composite 并入默认主帧，橙色倒影像素 528 vs 主帧 0 @env0.25、212761 像素 delta>=2、非地板 moved 0）；car 线5 652b81c `--planar-main`（镜像相机渲 World 116 draws、oblique 近平面 y=0.12、共享 RGBA16F 线性 HDR planar map 427×240+9 级 mip、主帧 fragment 运行时 SPIR-V patch 按 slab 材质 metalness/roughness 加权 Floor 0.7/0.16 PlatformTop 0.85/0.12、roughness mip lod、线性 HDR 混合后单次 ACES，changed 37.0%、红倒影 45217px、mean luma 31.21→40.87） | 两例地面/展台反射已真出现；welcome cube 本体仍暗红（「welcome 黑」残余，env/area/exposure 校准归灯光线）、map 源 presented RGBA8 unpresent 量化（真 RGBA16F RT bind 待）、welcome 无 oblique clip、mask mutation 非 MRT、derived package 剥 rig/clip/clearcoat/texture 待 export 面；car 无 normal perturbation、roughness-linear lod 非 GGX prefilter、半分辨率 map、metallic>=0.5 slab 门。fast 帧不进 preview/台账/verify，bob traced 唯一验收 |
+| env 图集/探针 cubemap | **声明+数据面+程序化 studio 采样已落，真图集采样未落**：线6 ad428a0 工程声明（main.rt set_environment→Extract→project environment=，welcome studio 0.25+floor gloss0.93 metal0、car showroom 2.6+box (0,2.5,0)/(9,2.5,11) y-up）；线2 1bb271f 数据面（Extract use_env/env_kind/env_intensity/box、gpu-scene writer/checker/consumer 三门、uniform env3.zw+尾槽 envIbl0/1/2）；线3 191e080 package fragment 程序化 studio specular+diffuse irradiance（useSkybox 默认开、env_intensity、box projection 读尾槽 centre/half） | **关键残余：exporter 未接 EnvDecl→Extract**（gpu_scene_export 仍 defaults，package 声明面未 stated，fragment 走默认 studio/1，welcome 0.25/car 2.6 声明尚未真达 package）；atlas RGBP 解码/预过滤 mip/真图集采样未落（atlas kind stated 仍采 studio，env_ibl 头登记）；代偿 area 灯/条灯回收防双计未做，traced 面仍代偿。守卫 tools/env_ibl_probe.ml 29/29+仓 25/25（ENV_IBL_GUARD） |
 | shadow atlas+PCF | 生产者/采样已真跑（f5f6545、ae4adac、6f1a486，fog/包面） | welcome 软盒 PCF5 阴影可接；car 上游无阴影（shadowsEnabled=false），**不许给 car 加阴影**冒充更真 |
 | SSR | GPU pass 已真跑（71b8394，探针 G-buffer） | 场景包 depth/normal 生产者链入、半分辨率/mask 调度未落；SSR 是 planar 的补充不是替代（地面镜面主反射认 planar） |
 | SSAO | 半分辨率 pass 已真跑（e0faa9c） | 双边上采样、场景 G-buffer 生产者、ambient 合成未落；两例接地感收益项，非验收门 |
@@ -92,8 +92,8 @@ lightmap bob 丢弃，gen.ml 重写暖奶油面板渐变+
 
 | 面 | PlayCanvas 上游 | 现行 humanoc（traced 代偿） | fast 重做目标 | 残余差异登记 |
 |---|---|---|---|---|
-| 地面反射 | planar reflection 反射相机 | traced 金属地面/展台真反射（spp4） | planar 反射相机半分辨率 | welcome 已落（线4 FAST_PLANAR_MAIN：半分辨率 HDR mip、gloss0.93 lod0.560、specular 叠加；map 源 8-bit unpresent 量化、无 oblique clip 登记）；car 待线5 |
-| 环境照明 | studio-env-atlas IBL（welcome 0.25 / car 2.6 box-projected） | area 灯填充 / 条灯功率+exposure 校准 | env 图集/探针采样 | 图集资产无项目键；box-projected 校正未落 |
+| 地面反射 | planar reflection 反射相机 | traced 金属地面/展台真反射（spp4） | planar 反射相机半分辨率 | welcome+car 均已落 fast 主帧（welcome 线4 b269491、car 线5 652b81c，量化见 §3）；welcome cube 暗红/map 8-bit 量化/无 oblique clip、car 无 normal perturbation/非 GGX lod 登记 |
+| 环境照明 | studio-env-atlas IBL（welcome 0.25 / car 2.6 box-projected） | area 灯填充 / 条灯功率+exposure 校准 | env 图集/探针采样 | 声明（线6）+数据面（线2）+程序化 studio fragment（线3）已落；exporter 未接 EnvDecl（声明未达 package、默认 1）、真 atlas RGBP 采样未落、代偿灯未回收 |
 | 阴影 | welcome 软盒 PCF5；car 无阴影 | bob 路径追踪真阴影 | shadow atlas+PCF（仅 welcome） | car 加阴影即违规登记 |
 | 灯光形状 | 矩形 spot 软盒 / 天花板矩形条灯 | area 灯同位姿 | area/rect 解析高光（LTC 近似） | 形状高光近似，非上游 rect 采样 |
 | 色调/后期 | neutral tonemap、bloom 0.03/0.04、vignette 0.25/0.3、car TAA | exposure 代偿、bloom 标量校准（0.35/0.3） | ACES present（已落）+bloom/vignette/TAA pass | 标量语义不同不得写等值；vignette/TAA 未落 |
@@ -111,3 +111,31 @@ lightmap bob 丢弃，gen.ml 重写暖奶油面板渐变+
   不得宣称两例 fast 重做完成。
 - 相似度分数只随 traced preview 变更更新
   （SIMILARITY.md），fast 进度不改分。
+
+## 6. 整合对账（线8，2026-12-31 夜）
+
+共享树本地 main ahead 12 / behind 17（多等价异
+哈希，共享树 WIP 未动）。逐提交核对：**10 个已
+等价在 origin/main，不重复提交**——7d1c88b=
+b4b3cff（fog bilateral+TAA）、55a8f8d=2dd5346
+（本台账）、a8624b0=1cbe141（car 机位/墙校准）、
+79bea49≈f69ba59（welcome planar 地板；origin 版
+emissive mask 更新，本地版被取代不回灌）、
+1f562df=5cea4e2（car 场景包）、7a5638f≈33a24a0
+（env guard；仅 preview_files 计数 840/747 差）、
+77fdf74=b744ab4（反射分析）、3eabab3=652b81c
+（car planar 主帧）、2222038=b269491（welcome
+planar 主帧）、b351f20=191e080（env IBL fragment）。
+**真缺失 2 个已 cherry-pick 进 origin/main**：
+c98643e→ad428a0（线6 env 声明）、76f7aec→
+1bb271f（线2 env 数据面；与线3 fragment 冲突
+仅 uniform 尾槽注释/layout——envIbl1/2 同为
+centre/half 实兼容，union 解冲突、去重 const）。
+验证：hb_gpu selftest 641 ok、env_ibl_probe
+29/29+仓 25/25、hb_cli 全建+selftest ok（此前
+c98643e 登记的 hb_cli 被 line2 WIP 挡已解除）。
+GitHub Action（render-examples.yml）最新 run
+状态：公开 API 未认证查询 rate limit exceeded
+（2026-12-31 夜两次），**状态未核到，不编造**；
+待限额恢复或带认证再查。bob traced 唯一验收，
+fast 帧不进 preview/台账/verify 不变。
