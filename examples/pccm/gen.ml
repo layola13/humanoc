@@ -34,12 +34,12 @@ character_id=62
 topology=bevy-pccm/1
 params_hash=pccm
 rig=none
-camera=0,-4,0:0,0,-2.5:45
+camera=0,-4.4,-0.8:0,1.2,-3.6:45
 ground=false
-light=area:0,0.5,4.4:0,0.5,-4:1,0.97,0.92:350:5,5
+light=area:0,0.5,4.4:0,0.5,-4:1,0.97,0.92:250:5,5
 light=point:3.49,3.56,1.83:1,1,1:109:0.2
-light=point:0,-2.5,3:0.9,0.94,1:160:0.2
-exposure=-0.5
+light=point:0,-2.5,3:0.9,0.94,1:100:0.2
+exposure=-0.2
 part=inner_cube:inner_cube.glb:chrome:1,1,1
 mat=inner_cube;metallic=1;roughness=0
 part=outer_cube:outer_cube.glb@Cube:gltf:1,1,1

@@ -40,10 +40,10 @@ let () =
     (44., 60., 0.1) 0.;
   (* sun disk along bevy sun dir (1,0.4,0) -> humanoc
      (0.928,0,0.371), placed low so the disk stays in frame *)
-  Hb_geometry.sphere_scene (path "sun_halo.glb") (20.5, 0., 7.6)
-    0.85 32 24;
-  Hb_geometry.sphere_scene (path "sun_disk.glb") (19.5, 0., 7.6)
-    0.5 32 24;
+  Hb_geometry.sphere_scene (path "sun_halo.glb") (20.5, 0., 6.2)
+    0.55 32 24;
+  Hb_geometry.sphere_scene (path "sun_disk.glb") (19.5, 0., 6.2)
+    0.32 32 24;
   for k = 0 to 47 do
     let z0 = -2. +. ((32. /. 48.) *. float_of_int k) in
     Hb_geometry.box_scene

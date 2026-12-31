@@ -15,7 +15,7 @@
    Blocked: LensDistortion geometric distortion (bob lens=
    vignette/fringe/grain only), separate CA/vignette params,
    pisa ktx2 env (area fill), Hdr/TonyMcMapface, UI excluded.
-   Fog fog=0.02 volumetric approx of linear 1..8.
+   Fog fog=0.035 volumetric approx of linear 1..8.
    Run with cwd = this directory; fetched assets gitignored. *)
 #use "../../tools/bevy_asset.ml";;
 
@@ -41,12 +41,12 @@ character_id=43
 topology=bevy-post-processing/1
 params_hash=post_processing
 rig=none
-camera=0.7,-1,0.7:0,0,0.3:45
-light=sun:0.45,0.45,-1:1,1,1:5
-light=area:-1.5,-2,2.5:0,0,0.3:0.95,0.98,1:150:2,1.2
-background=0.169,0.173,0.184:1.7
+camera=0.65,-0.95,0.65:0,0,0.28:45
+light=sun:0.45,0.45,-1:1,1,1:4
+light=area:-1.5,-2,2.5:0,0,0.3:0.95,0.98,1:100:2,1.2
+background=0.169,0.173,0.184:1.4
 lens=0.85
-fog=0.02
+fog=0.035
 ground=false
 exposure=0
 asset=TonemappingTest.bin
