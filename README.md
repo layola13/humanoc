@@ -175,6 +175,34 @@ preview/台账来源扫描）。两个入口名字相近、形态完全不同，
 | `ocaml tools/humanoc.ml gpu [--size WxH] [--out FILE.ppm]` | 原生 Vulkan 探针（`crates/hb_gpu/` 自有薄绑定，extern 只在 `sys.rt`，不链入 hb_cli） | offscreen 清屏帧回读校验已通（SwiftShader CPU ICD 可逆指向，非真 GPU）；`build/hb_gpu_probe --triangle` 图形管线三角帧、`--geometry` 几何/相机上传冒烟亦已实测。无 ICD/无设备大声 BLOCKED exit 3，不出帧、不回退 bob；`--out` 落入 `preview/` 构建前拒绝 exit 2 |
 | `ocaml tools/humanoc.ml render --project X.humanoc --webgpu`（`--gpu` 同义别名） | WebGPU **选项/导出面**：导出 `scene.json` + WGSL 资产（`webgpu/shaders/`）+ part GLB | 浏览器 JS 宿主不存在（仓内禁 JS），导出后大声登记缺口 **exit 3**，没有渲染任何一帧、没有回落 bob。宿主落地须用户另批 JS 例外或仓外宿主，见 docs/WEBGPU.md |
 
+### `--fastpl`：我们额外的 fast（非 bob 原生开关）
+
+`--fastpl` 是 humanoc 自有 fast 路径的入口名：走 GPU
+scene-package 管线（Extract 场景包 → GPU 实时绘制），
+形态学 PlayCanvas 的实时近似（确定性步进 / 屏幕空间
+raymarch、shadow atlas、planar 反射等），目标是干净的
+实时画面、尽量不用光线追踪。它与另两个相近名字严格
+分开，不要混读：
+
+- `--fast` 仍是 **bob 原生 drawn**（绘制模式、无采样）：
+  语义、默认值与行为一律保持 bob 原生，不改名、不劫持、
+  不以 `--fastpl` 逻辑替换；`--fast` 帧是 bob 画的，
+  不是 GPU scene-package 管线画的。
+- **bob traced 仍是唯一验收真相**（或各例注册口径）：
+  preview / 画廊 / 相似度台账 / verify 只认 bob traced
+  帧，调参终值只认 bob 帧。
+- **`--fastpl` 帧非验收**：永不进 `preview/`、画廊、
+  相似度台账与 verify，永不冒充验收证据；与 bob 的
+  近似差异如实登记，不冒充等价。输出只落普通构建
+  目录（如 `build/`），不要指向 `preview/`。
+
+用法示例（`render` 单工程 / `example` 单例两入口）：
+
+```
+ocaml tools/humanoc.ml render --project examples/smoke.humanoc --out build/human-fastpl --fastpl
+ocaml tools/humanoc.ml example <name> --out build/example-fastpl --fastpl
+```
+
 现状边界（如实登记，不夸大）：Extract environment 面
 （fog σ/height、background、exposure、bloom 单一数据源）与
 GPU 场景包契约（`humanoc-gpu-scene/1` + 严格校验器）已落，

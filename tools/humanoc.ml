@@ -13,6 +13,14 @@
    --no-fast/--spp select the path tracer where registered.
    example/render --gpu-scene-out FILE.json writes the gpu-scene/2
    package (gate-validated, GLBs beside it); nothing rendered.
+   render/example --fastpl is our extra GPU fast pipeline (not
+   bob --fast, which stays bob-native): gpu-scene package ->
+   tools/gpu_build.ml builds build/hb_gpu_probe -> probe
+   --scene-package (package environment fogSigma>0 adds --fog),
+   single-frame PPM out (render --render x.png ffmpeg-converts
+   to PNG). FASTPL frames are never acceptance evidence, never
+   land in preview/, and a blocked probe (no ICD, exit 3)
+   propagates as-is with no bob fallback.
    Explicit --bob/--hb-cli/--skip-build skips compiles (printed).
    Defaults bob=$BOB/build/bob/slabob/PATH, hb_cli=$HB_CLI/build.
    --out defaults build/human; --frames always passed to bob. *)
@@ -22,16 +30,22 @@
 let usage =
   "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp|playcanvas> \
    [--bob PATH] [--hb-cli PATH] [--project X.humanoc] [--out DIR] \
-   [--fast|--preview] [--spp N] [--size WxH] [--frames N] [--fps F] \
+   [--fast|--preview|--fastpl] [--spp N] [--size WxH] [--frames N] [--fps F] \
    [--render NAME.png|.gif|.y4m] [--webgpu|--gpu] [spec-topic]\n\
    \       ocaml tools/humanoc.ml example <name> [--size WxH] \
    [--frames N] [--fps F] [--out DIR] [--bob PATH] [--hb-cli PATH] \
-   [--skip-build]\n\
+   [--skip-build] [--fastpl]\n\
    \       ocaml tools/humanoc.ml playcanvas --project X.humanoc \
    [--out DIR] [--hb-cli PATH]\n\
    \       ocaml tools/humanoc.ml gpu [--size WxH] [--out FILE.ppm]\n\
    \       ocaml tools/humanoc.ml example <name> --gpu-scene-out FILE.json [--size WxH]\n\
-   \       ocaml tools/humanoc.ml render --project X.humanoc --gpu-scene-out FILE.json [--size WxH]"
+   \       ocaml tools/humanoc.ml render --project X.humanoc --gpu-scene-out FILE.json [--size WxH]\n\
+   \       ocaml tools/humanoc.ml render --project X.humanoc --fastpl \
+   [--size WxH] [--out DIR] [--render NAME.png] \
+   (FASTPL single-frame PPM, not acceptance)\n\
+   \       ocaml tools/humanoc.ml example <name> --fastpl [--size WxH] \
+   [--out DIR] (FASTPL single frame to out/<name>_fastpl.ppm, \
+   not acceptance; bob not compiled)"
 
 let fail code fmt =
   Printf.ksprintf
@@ -544,7 +558,7 @@ let cmd_gpu_scene hb_cli project out_path size gen =
    1 error; PPM never acceptance evidence. Anti-dual-truth:
    reject gpu --out landing in preview/ (normalised + symlink
    parent), guard half tools/gpu_truth_guard.ml. *)
-let reject_gpu_preview_out root ppm =
+let reject_gpu_preview_out ?(what = "gpu") root ppm =
   let normalize p =
     let abs =
       if Filename.is_relative p then Filename.concat (Sys.getcwd ()) p else p
@@ -578,9 +592,10 @@ let reject_gpu_preview_out root ppm =
   in
   if List.mem "preview" rel_comps || under_preview then
     fail 2
-      "gpu --out must not land in preview/: %s (GPU frames are \
-       preview-only, bob is the sole acceptance truth; use build/)"
-      ppm
+      "%s --out must not land in preview/: %s (GPU/FASTPL frames \
+       are not acceptance evidence; bob traced is the sole \
+       acceptance truth; use build/)"
+      what ppm
 
 let cmd_gpu size out_ppm =
   let root = repo_root () in
@@ -598,6 +613,133 @@ let cmd_gpu size out_ppm =
   exit
     (run_inherit
        [ probe; "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ])
+
+(* render --fastpl output names: PPM always; --render x.png
+   keeps x_fastpl.ppm and ffmpeg-converts it to x.png. *)
+let fastpl_render_names render_name =
+  match render_name with
+  | None -> ("render_fastpl.ppm", None)
+  | Some name ->
+      (Filename.remove_extension name ^ "_fastpl.ppm", Some name)
+
+(* Package environment.fogSigma (null or number, gate-validated
+   on export): >0 selects the probe fog chain. Missing or
+   malformed fails loudly; fog is never guessed. *)
+let package_fog_sigma pkg =
+  let text = read_file pkg in
+  let find key from =
+    try Str.search_forward (Str.regexp_string key) text from
+    with Not_found ->
+      fail 1
+        "FASTPL: gpu-scene package %s lacks %s; refusing to guess fog"
+        pkg key
+  in
+  let env = find "\"environment\"" 0 in
+  let i = find "\"fogSigma\"" env + String.length "\"fogSigma\"" in
+  let n = String.length text in
+  let rec skip j =
+    if j < n
+       && (text.[j] = ' ' || text.[j] = '\t' || text.[j] = '\n'
+           || text.[j] = '\r' || text.[j] = ':')
+    then skip (j + 1) else j
+  in
+  let j = skip i in
+  if j + 4 <= n && String.sub text j 4 = "null" then 0.0
+  else begin
+    let is_num c =
+      (c >= '0' && c <= '9') || c = '.' || c = 'e' || c = 'E'
+      || c = '+' || c = '-'
+    in
+    let rec scan k = if k < n && is_num text.[k] then scan (k + 1) else k in
+    let tok = String.sub text j (scan j - j) in
+    try float_of_string tok
+    with _ ->
+      fail 1 "FASTPL: bad environment.fogSigma in %s: %S" pkg tok
+  end
+
+(* --fastpl: our extra GPU fast pipeline, single frame.
+   gpu-scene package (out/.fastpl/scene.json + GLBs) ->
+   tools/gpu_build.ml builds build/hb_gpu_probe -> probe
+   --scene-package [--fog iff fogSigma>0] -> PPM (ffmpeg PNG
+   when png_name given). FASTPL is never acceptance evidence,
+   never lands in preview/ (reject gate above), and child
+   failures propagate as-is -- exit 3 (no ICD) included --
+   with no bob fallback. bob is never spawned here. *)
+let cmd_fastpl hb_cli project out_dir size ppm_name png_name gen =
+  let root = repo_root () in
+  let abs_out =
+    if Filename.is_relative out_dir
+    then Filename.concat (Sys.getcwd ()) out_dir else out_dir
+  in
+  let ppm = Filename.concat abs_out ppm_name in
+  reject_gpu_preview_out ~what:"FASTPL" root ppm;
+  (match png_name with
+   | Some name ->
+       reject_gpu_preview_out ~what:"FASTPL" root
+         (Filename.concat abs_out name)
+   | None -> ());
+  mkdir_p abs_out;
+  (* A blocked/failed run must not leave stale finals fresh. *)
+  remove_if_exists ppm;
+  (match png_name with
+   | Some name -> remove_if_exists (Filename.concat abs_out name)
+   | None -> ());
+  let (w, h) = size in
+  Printf.printf
+    "FASTPL: extra GPU fast pipeline (gpu-scene package -> \
+     hb_gpu_probe --scene-package), single frame %dx%d; NOT \
+     acceptance evidence (bob traced is the sole acceptance \
+     truth), no bob fallback\n%!"
+    w h;
+  let pkg_dir = Filename.concat abs_out ".fastpl" in
+  mkdir_p pkg_dir;
+  let pkg = Filename.concat pkg_dir "scene.json" in
+  remove_if_exists pkg;
+  cmd_gpu_scene hb_cli project pkg size gen;
+  let sigma = package_fog_sigma pkg in
+  let fog = sigma > 0.0 in
+  Printf.printf "FASTPL: environment fogSigma=%g -> probe %s\n%!"
+    sigma (if fog then "--fog" else "(no --fog)");
+  mkdir_p (Filename.concat root "build");
+  let build_ml = Filename.concat root "tools/gpu_build.ml" in
+  let probe = Filename.concat root "build/hb_gpu_probe" in
+  Printf.printf "+ ocaml %s %s\n%!" build_ml probe;
+  let code = run_inherit_cwd root [ "ocaml"; build_ml; probe ] in
+  if code <> 0 then
+    fail code "FASTPL gpu_build failed (exit %d); no bob fallback" code;
+  let argv =
+    [ probe; "--scene-package"; pkg;
+      "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ]
+    @ (if fog then [ "--fog" ] else [])
+  in
+  Printf.printf "+ %s\n%!" (String.concat " " argv);
+  let code = run_inherit_cwd root argv in
+  if code <> 0 then
+    fail code
+      "FASTPL probe %s (exit %d); nothing rendered, no bob fallback"
+      (if code = 3 then "BLOCKED (no ICD/device)" else "failed")
+      code;
+  if not (file_exists ppm) || (Unix.stat ppm).Unix.st_size = 0 then
+    fail 1 "FASTPL probe reported ok but wrote no/empty %s" ppm;
+  (match png_name with
+   | None -> ()
+   | Some name ->
+       let png = Filename.concat abs_out name in
+       Printf.printf "+ ffmpeg -y -v error -i %s %s\n%!" ppm png;
+       let code =
+         run_inherit [ "ffmpeg"; "-y"; "-v"; "error"; "-i"; ppm; png ]
+       in
+       if code <> 0 then
+         fail code
+           "FASTPL ffmpeg PPM->PNG failed (exit %d); PPM kept at %s"
+           code ppm;
+       if not (file_exists png) || (Unix.stat png).Unix.st_size = 0 then
+         fail 1 "FASTPL ffmpeg reported ok but wrote no/empty %s" png;
+       Printf.printf "FASTPL png: %s (converted from %s)\n%!" png ppm);
+  Printf.printf
+    "FASTPL ok: %s (%dx%d, %d bytes%s); NOT acceptance evidence\n%!"
+    ppm w h (Unix.stat ppm).Unix.st_size
+    (if fog then ", fog chain" else "")
 
 (* Shared build/render: build-pipe -> staging -> bob eval ->
    verify-check -> finals. Any failure leaves no finals. *)
@@ -733,7 +875,8 @@ let cmd_render bob hb_cli project out_dir fast preview spp size
    Extract (+ equivalence), bob eval video params, verify. Every
    stage printed/fail-loud; red compile stops before stale gif. *)
 let cmd_example bob hb_cli name out_dir size frames fps
-    skip_build bob_explicit hb_explicit no_fast spp gpu_scene_out =
+    skip_build bob_explicit hb_explicit no_fast spp gpu_scene_out
+    fastpl =
   let root = repo_root () in
   let main_rt =
     Filename.concat root ("examples/" ^ name ^ "/main.rt") in
@@ -743,12 +886,28 @@ let cmd_example bob hb_cli name out_dir size frames fps
   if not (file_exists (Filename.concat root "tools/build.ml")) then
     fail 1 "tools/build.ml not found under repo root %s" root;
   let w, h = size in
-  (match gpu_scene_out with
-   | Some path ->
+  let render_dir =
+    match out_dir with
+    | Some d ->
+        if Filename.is_relative d then Filename.concat (Sys.getcwd ()) d
+        else d
+    | None ->
+        Filename.concat root ("build/examples_rattle_render/" ^ name)
+  in
+  (match gpu_scene_out, fastpl with
+   | Some path, _ ->
        ignore (check_gpu_scene_out path);
        Printf.printf "example gpu-scene chain: %s --size %dx%d -> %s\n%!"
          name w h path
-   | None ->
+   | None, true ->
+       reject_gpu_preview_out ~what:"FASTPL" root
+         (Filename.concat render_dir (name ^ "_fastpl.ppm"));
+       Printf.printf
+         "example FASTPL chain: %s --size %dx%d single frame -> %s \
+          (extra GPU fast pipeline, NOT acceptance; bob not \
+          compiled or run)\n%!"
+         name w h (Filename.concat render_dir (name ^ "_fastpl.ppm"))
+   | None, false ->
        Printf.printf
          "example chain: %s --size %dx%d --frames %d --fps %d (%.2fs)\n%!"
          name w h frames fps (float_of_int frames /. float_of_int fps));
@@ -774,6 +933,9 @@ let cmd_example bob hb_cli name out_dir size frames fps
     if gpu_scene_out <> None then begin
       stage 2 "compile bob: SKIPPED (--gpu-scene-out renders nothing)";
       bob
+    end else if fastpl then begin
+      stage 2 "compile bob: SKIPPED (--fastpl renders via GPU probe)";
+      bob
     end else if skip_build then begin
       stage 2 ("compile bob: SKIPPED (--skip-build), bob=" ^ bob); bob
     end else if bob_explicit then begin
@@ -786,14 +948,21 @@ let cmd_example bob hb_cli name out_dir size frames fps
       compiled
     end
   in
-  if gpu_scene_out = None then
+  if gpu_scene_out = None && not fastpl then
     require_program "bob" bob "pass --bob PATH or set $BOB";
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
   (* 3. Compile main.rt -> Extract -> bob eval + verify, or with
-        --gpu-scene-out: Extract -> gpu-scene package, no render. *)
-  (match gpu_scene_out with
-   | Some path ->
-       stage 3 "compile main.rt -> Extract -> gpu-scene package";
+        --gpu-scene-out: Extract -> gpu-scene package, no render,
+        or with --fastpl: Extract -> package -> FASTPL probe
+        single frame to render_dir/<name>_fastpl.ppm. *)
+  (match gpu_scene_out, fastpl with
+   | None, false -> ()
+   | _ ->
+       stage 3
+         (if fastpl then
+            "compile main.rt -> Extract -> gpu-scene package -> \
+             FASTPL probe (single frame)"
+          else "compile main.rt -> Extract -> gpu-scene package");
        run_stage "ocaml examples_rattle/build_example.ml"
          [ "ocaml"; "examples_rattle/build_example.ml"; name;
            "--hb-cli"; hb_cli ];
@@ -803,19 +972,18 @@ let cmd_example bob hb_cli name out_dir size frames fps
          Filename.concat extract_dir (name ^ ".humanoc") in
        if not (file_exists extracted) then
          fail 1 "example chain wrote no extracted project %s" extracted;
-       cmd_gpu_scene hb_cli extracted path size false;
-       exit 0
-   | None -> ());
+       (match gpu_scene_out with
+        | Some path -> cmd_gpu_scene hb_cli extracted path size false
+        | None ->
+            cmd_fastpl hb_cli extracted render_dir size
+              (name ^ "_fastpl.ppm") None false;
+            Printf.printf
+              "example FASTPL ok: %s (single frame, NOT acceptance \
+               evidence)\n%!"
+              (Filename.concat render_dir (name ^ "_fastpl.ppm")));
+       exit 0);
   stage 3
     "compile example main.rt -> Extract -> bob eval (video params) -> verify";
-  let render_dir =
-    match out_dir with
-    | Some d ->
-        if Filename.is_relative d then Filename.concat (Sys.getcwd ()) d
-        else d
-    | None ->
-        Filename.concat root ("build/examples_rattle_render/" ^ name)
-  in
   run_stage "ocaml examples_rattle/build_example.ml"
     ([ "ocaml"; "examples_rattle/build_example.ml"; name; "--render";
        "--size"; Printf.sprintf "%dx%d" w h;
@@ -863,6 +1031,7 @@ let () =
   let no_fast = ref false in
   let webgpu = ref false in
   let gpu_scene_out = ref None in
+  let fastpl = ref false in
   let set_once what slot value =
     match !slot with
     | Some _ -> fail 2 "duplicate flag: %s" what
@@ -941,6 +1110,7 @@ let () =
     | "--gpu" :: rest -> set_bool "--webgpu/--gpu" webgpu; parse rest
     | "--skip-build" :: rest -> set_bool "--skip-build" skip_build; parse rest
     | "--no-fast" :: rest -> set_bool "--no-fast" no_fast; parse rest
+    | "--fastpl" :: rest -> set_bool "--fastpl" fastpl; parse rest
     | [ ("--bob" | "--hb-cli" | "--project" | "--out" | "--spp" | "--size"
          | "--frames" | "--fps" | "--render" | "--gpu-scene-out") as f ] ->
         fail 2 "flag needs a value: %s" f
@@ -952,6 +1122,27 @@ let () =
         parse rest
   in
   parse rest;
+  (* --fastpl: render/example only, single GPU-fast frame.
+     Conflicts fail loudly (exit 2) before any compile; --fast
+     stays bob-native and is never reinterpreted as FASTPL. *)
+  if !fastpl then begin
+    if command <> "render" && command <> "example" then
+      fail 2 "--fastpl only applies to render/example";
+    if !fast || !preview || !spp <> None || !webgpu
+       || !gpu_scene_out <> None || !no_fast then
+      fail 2
+        "--fastpl conflicts with --fast/--preview/--spp/\
+         --webgpu/--gpu/--gpu-scene-out/--no-fast (FASTPL is the \
+         extra GPU fast pipeline; --fast is bob-native); drop them";
+    if !fps <> None then
+      fail 2 "--fastpl renders a single frame; --fps does not apply";
+    (match !frames with
+     | Some n when n > 1 ->
+         fail 2
+           "--fastpl renders a single frame; --frames must be 1 \
+            (got %d)" n
+     | _ -> ())
+  end;
   (* --gpu-scene-out: example/render only, package not a render:
      bob/video flags conflict loudly, path checked pre-compile. *)
   (match !gpu_scene_out with
@@ -967,11 +1158,17 @@ let () =
             --spp/--no-fast/--frames/--fps/--render/--out/--bob \
             (nothing is rendered; drop them)";
        ignore (check_gpu_scene_out path));
-  (* example defaults: 480p 5 s video, validated like render. *)
+  (* example defaults: 480p 5 s video, validated like render;
+     --fastpl instead defaults to a single frame (explicit
+     --frames > 1 / --fps already rejected above). *)
   if command = "example" then begin
     if !size = None then size := Some (854, 480);
-    if !frames = None then frames := Some 150;
-    if !fps = None then fps := Some 30
+    if !fastpl then begin
+      if !frames = None then frames := Some 1
+    end else begin
+      if !frames = None then frames := Some 150;
+      if !fps = None then fps := Some 30
+    end
   end;
   if !fast && !preview then
     fail 2 "--fast and --preview are exclusive";
@@ -991,8 +1188,17 @@ let () =
   let frames_n = match !frames with Some n -> n | None -> 1 in
   if !fps <> None && frames_n <= 1 then
     fail 2 "--fps needs --frames > 1";
-  if command = "example" && frames_n <= 1 then
+  if command = "example" && not !fastpl && frames_n <= 1 then
     fail 2 "example renders a video; --frames must be > 1: %d" frames_n;
+  if !fastpl && !render_name <> None then begin
+    let _, is_video =
+      check_render_name
+        (match !render_name with Some n -> n | None -> "") in
+    if is_video then
+      fail 2
+        "--fastpl outputs a single-frame PPM (PNG via --render \
+         NAME.png); .gif/.y4m do not apply"
+  end;
   (match !render_name with
    | None -> ()
    | Some name ->
@@ -1063,12 +1269,34 @@ let () =
     | None -> fail 2 "%s needs --project FILE.humanoc" command
   in
   let out = match !out_dir with Some d -> d | None -> "build/human" in
+  (* FASTPL preview/ gate, pre-compile (cmd_fastpl re-checks). *)
+  if !fastpl then
+    (match command, !topic with
+     | "render", _ ->
+         let ppm_name, _ = fastpl_render_names !render_name in
+         reject_gpu_preview_out ~what:"FASTPL" (repo_root ())
+           (Filename.concat out ppm_name)
+     | "example", Some name ->
+         let dir =
+           match !out_dir with
+           | Some d -> d
+           | None ->
+               Filename.concat (repo_root ())
+                 ("build/examples_rattle_render/" ^ name)
+         in
+         reject_gpu_preview_out ~what:"FASTPL" (repo_root ())
+           (Filename.concat dir (name ^ "_fastpl.ppm"))
+     | _ -> ());
   match command with
   | "doctor" -> cmd_doctor bob hb_cli
   | "spec" -> cmd_spec bob hb_cli !topic
   | "build" -> cmd_build bob hb_cli (need_project ()) out
   | "playcanvas" -> cmd_playcanvas hb_cli (need_project ()) out
   | "gpu" -> cmd_gpu !size !out_dir
+  | "render" when !fastpl ->
+      let ppm_name, png_name = fastpl_render_names !render_name in
+      let size = match !size with Some s -> s | None -> (854, 480) in
+      cmd_fastpl hb_cli (need_project ()) out size ppm_name png_name true
   | "render" when !webgpu -> cmd_webgpu hb_cli (need_project ()) out
   | "render" when !gpu_scene_out <> None ->
       let path = match !gpu_scene_out with
@@ -1091,5 +1319,5 @@ let () =
         (match !fps with Some f -> f | None -> 30)
         !skip_build (!bob_flag <> None || getenv_nonempty "BOB" <> None)
         (!hb_flag <> None || getenv_nonempty "HB_CLI" <> None)
-        (!no_fast || !spp <> None) !spp !gpu_scene_out
+        (!no_fast || !spp <> None) !spp !gpu_scene_out !fastpl
   | _ -> fail 2 "%s" usage
