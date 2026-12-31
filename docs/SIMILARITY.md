@@ -4,6 +4,23 @@
 本台账是相似度分数的单一数据源；verify ok ≠ 相似度达标，
 两条线分开报。
 
+## 恰90池逐批复核认领（防重叠）
+
+- **第3批（线5，2026-12-31 认领）**：恰90例字母序
+  第57–84例，共28例：auto_exposure、billboard、
+  blend_graph、blend_modes、bloom_3d、blur、
+  camera_orbit、camera_sub_view、clearcoat、
+  clustered_decal_maps、clustered_decals、
+  color_animation、color_grading、contact_shadows、
+  custom_projection、custom_skinned_mesh、decal、
+  deferred_rendering、depth_of_field、eased_motion、
+  easing_functions、ecs_callbacks、
+  ecs_change_detection、ecs_component_hooks、
+  ecs_contiguous_query、ecs_custom_executor、
+  ecs_custom_query_param、ecs_custom_schedule。
+  （字母序按认领时台账恰90池257例排序；他线勿重复
+  改此区间，复核结论逐例记入各行。）
+
 ## 协调复算（2026-12-31 下调6+细节10轮，现行口径）
 
 - **本轮**：用户批准 rebase 推送（83fcde7）后 8 线+细节
