@@ -90,7 +90,7 @@
   | ssao / ssr | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无遮蔽/反射面（不 fail-close 但图无主体，preview traced 登记同表） |
   | fog / fog_volumes | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无 fog inscatter/SSS（fog 类重做 2026-12-30，docs/FOG_CALIBRATION.md 重做节；preview traced 登记同表） |
   | spherical_area_lights | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 只有针尖高光、无镜面盘（半径递增看不见） |
-  | scrolling_fog | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 只有雾消光、无 inscatter（近黑无雾霾）；2026-12-31 协调收尾补 workflow case（此前 tools 注册表有、workflow 缺，Action 会以 --fast 渲） |
+  | scrolling_fog | `--fast`（超时治理，见下） | traced `--spp 2` | `--fast` 只有雾消光、无 inscatter；traced spp2 本地实测约 72 秒/帧（spp1 36 秒/帧），150 帧远超单例 1800 秒超时（run 241 rc=124），视频改 `--fast`（本地约 5.4 秒/帧，画质残余登记：柱体过曝、halo 盘可见），预览静帧保持 traced spp2（相似度帧，600 秒超时内） |
 | skybox | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` denoise 在真 Ryfjallet 纹理背景板留暗对角三角（线6 2026-12-31 实测，traced 干净） |
   | pan_orbit_camera_cad / pan_orbit_camera_custom_input_plugin / pan_orbit_camera_minimal | traced `--no-fast --spp 8` | traced `--spp 8` | `--fast` denoise 在 PlaneEngine 叶片留白方块（线7 批3 实测）；minimal `--fast` 金属发动机近黑、env stand-in 需 traced 反弹（线3 2026-12-31 实测注册四处同步） |
   | reflection_probes | traced `--no-fast --spp 4` | traced `--spp 4` | `--fast` 铬球 pale、无真立方反射（线3 2026-12-31 实测注册） |
@@ -600,3 +600,46 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   同上；本地等价/单帧不冒充 Action verify，
   meshlet/scrolling_fog 待含修复/治理的完整
   run 确认。
+
+## run 256 失败例修复登记（2026-12-31 线4，本地等价/2 帧）
+
+- texture（b10581f）：开放 UV quad 改薄水密 slab
+  （正面角点/UV 不变、沿 -n 挤出 0.01、背面/侧面
+  UV 塌到 logo 透明角、无镜像鬼影）；本地 Extract
+  等价 ok、bob 854×480 2 帧 verify ok（3 parts
+  全水密）+ 单帧预览重渲。150 帧待含修复 run
+  确认，不预先计数。
+- specular_tint（5f86de3）：pisa backdrop 开放
+  quad 同法 slab 化（挤出 0.05）；本地等价 ok、
+  2 帧 verify ok（7 parts 全水密）+ 单帧预览。
+  150 帧待确认。
+- split_screen（e0faa9c）：平面色组多边形改一
+  多边形一水密棱柱 part（981 parts，正面不变、
+  背面沿相机射线 depth+2、轮廓不变）；本地等价
+  ok（990 语义行）、2 帧 verify ok（981 parts
+  全水密）+ 单帧预览四象限完整。150 帧待确认。
+- meshlet：水密修复 6be8a81（线3）含于 run 274
+  （in_progress），转 ok 待其注解确认。
+- scrolling_fog 超时治理（本节）：traced spp2
+  本地实测约 72 秒/帧（spp1 单帧 trace 35.8 秒），
+  150 帧远超单例 1800 秒（run 241 rc=124）；
+  workflow 注册表拆分：视频 `--fast`（本地 2 帧
+  trace 10.9 秒、约 5.4 秒/帧，150 帧约 810 秒
+  本地口径；画质残余登记：雾只有消光无
+  inscatter、柱体过曝、halo 盘可见），预览静帧
+  保持 traced `--spp 2`（相似度帧不变，600 秒
+  超时内）。注册表三处同步：workflow case、
+  本表、scrolling_fog.humanoc/main.rt 头注；
+  tools/preview/traced_examples.txt 为预览注册表
+  不变。本地 `--fast` 2 帧 verify ok（11 parts）；
+  Action 150 帧转 ok 待含治理 run 确认。
+- occlusion_culling 仍 fail、未假修：small_cubes
+  合并 part pieces=10242（components 为拓扑计数，
+  立方放大重叠探针仍 10242）；一立方一 part
+  （10242 parts）本地 gen 写到 4729 个 GLB 即撞
+  workspace 磁盘配额、无法本地验完，未提交未验
+  形态；ico(4)=2562 一立方一 part 有密度/相似度
+  代价；declared-components 精确计数通道
+  （project 声明 + verify pieces==声明数、水密
+  仍 fail-close）需跨 crate 改 verify 语义，
+  登记待协调者定。run 256 后此例预计仍红。
