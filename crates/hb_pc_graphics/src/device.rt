@@ -1,0 +1,904 @@
+// GraphicsDevice (graphics-device.js): init options, capability
+// flags, render-state cache, resource registry, frame counters
+// and draw validation/recording. The base class upstream is
+// abstract (draw() asserts); the WebGL/WebGPU subclasses execute.
+// Here the only backend is Null (backend.rt): draw() validates
+// like the renderer would, records a DrawRecord with
+// executed=false, and submit()/present() are loud blocked errors.
+
+use crate::backend::BackendKind;
+use crate::buffer::{IndexBuffer, VertexBuffer};
+use crate::constants::{
+    BlendEquation, BlendMode, BufferUsage, CompareFunc, CullFace, FrontFace,
+    IndexFormat, PrimitiveType,
+};
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::render_target::RenderTarget;
+use crate::shader::Shader;
+use crate::state::{BlendState, DepthState, StencilParameters};
+use crate::texture::Texture;
+use crate::vertex_format::VertexFormat;
+
+#[derive(Drop, Clone, Debug)]
+pub struct DeviceOptions {
+    pub alpha: bool,
+    pub depth: bool,
+    pub stencil: bool,
+    pub antialias: bool,
+    pub power_preference: String,
+    pub backend: BackendKind,
+}
+
+impl DeviceOptions {
+    // GraphicsDevice constructor initOptions defaults.
+    pub fn new() -> DeviceOptions {
+        DeviceOptions {
+            alpha: true,
+            depth: true,
+            stencil: true,
+            antialias: true,
+            power_preference: str_of("high-performance"),
+            backend: BackendKind::Null,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct DeviceCaps {
+    pub max_samples: usize,
+    pub supports_compute: bool,
+    pub supports_instancing: bool,
+    pub supports_mrt: bool,
+    pub texture_float_filterable: bool,
+    pub texture_float_renderable: bool,
+    pub max_texture_size: usize,
+}
+
+impl DeviceCaps {
+    // Conservative Null-backend caps: nothing is claimed that no
+    // execution path backs. max_samples=4 mirrors the WebGPU
+    // 1-or-4 rule used by Texture/RenderTarget validation.
+    pub fn null_backend() -> DeviceCaps {
+        DeviceCaps {
+            max_samples: 4,
+            supports_compute: false,
+            supports_instancing: false,
+            supports_mrt: false,
+            texture_float_filterable: false,
+            texture_float_renderable: false,
+            max_texture_size: 8192,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct Primitive {
+    pub primitive_type: PrimitiveType,
+    pub base: usize,
+    pub count: usize,
+    pub indexed: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct DrawRecord {
+    pub primitive: Primitive,
+    pub index_buffer_id: Option<u64>,
+    pub vertex_buffer_ids: Vec<u64>,
+    pub shader_id: Option<u64>,
+    pub render_target_id: Option<u64>,
+    pub num_instances: usize,
+    pub blend_key: u64,
+    pub depth_key: u64,
+    pub cull_mode: CullFace,
+    pub executed: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum UniformValue {
+    Float(f32),
+    Vec2(f32, f32),
+    Vec3(f32, f32, f32),
+    Vec4(f32, f32, f32, f32),
+    Int(i32),
+    TextureId(u64),
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct VramUsage {
+    pub vb: usize,
+    pub ib: usize,
+    pub tex: usize,
+}
+
+impl VramUsage {
+    pub fn total(&self) -> usize {
+        self.vb + self.ib + self.tex
+    }
+}
+
+#[derive(Drop)]
+pub struct GraphicsDevice {
+    pub options: DeviceOptions,
+    pub caps: DeviceCaps,
+    pub width: usize,
+    pub height: usize,
+    // Render-state cache (initializeRenderState defaults:
+    // BlendState(), DepthState(), CULLFACE_BACK, FRONTFACE_CCW).
+    pub blend_state: BlendState,
+    pub depth_state: DepthState,
+    pub stencil_front: Option<StencilParameters>,
+    pub stencil_back: Option<StencilParameters>,
+    pub cull_mode: CullFace,
+    pub front_face: FrontFace,
+    pub alpha_to_coverage: bool,
+    pub blend_color: (f32, f32, f32, f32),
+    pub viewport: (i32, i32, usize, usize),
+    pub scissor: (i32, i32, usize, usize),
+    pub reverse_z: bool,
+    // Registries (upstream buffers/textures/targets/shaders sets).
+    pub vertex_buffers: Vec<VertexBuffer>,
+    pub index_buffers: Vec<IndexBuffer>,
+    pub textures: Vec<Texture>,
+    pub render_targets: Vec<RenderTarget>,
+    pub shaders: Vec<Shader>,
+    // Binding state.
+    pub bound_vertex_buffers: Vec<u64>,
+    pub bound_shader: Option<u64>,
+    pub current_render_target: Option<u64>,
+    pub uniforms: Vec<(String, UniformValue)>,
+    // Frame state.
+    pub render_version: u64,
+    pub draw_calls_per_frame: usize,
+    pub shader_switches_per_frame: usize,
+    pub primitive_count: usize,
+    pub draw_log: Vec<DrawRecord>,
+    pub context_lost: bool,
+    pub destroyed: bool,
+    next_id: u64,
+}
+
+impl GraphicsDevice {
+    pub fn new(
+        options: DeviceOptions,
+        width: usize,
+        height: usize,
+    ) -> GraphicsResult<GraphicsDevice> {
+        if options.backend != BackendKind::Null {
+            return Err(GraphicsError::blocked(
+                "Vulkan hb_gpu backend wiring (only Null state \
+                 machine landed)",
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(GraphicsError::new(
+                "GraphicsDevice width/height must be > 0",
+            ));
+        }
+        Ok(GraphicsDevice {
+            options: options,
+            caps: DeviceCaps::null_backend(),
+            width: width,
+            height: height,
+            blend_state: BlendState::new(),
+            depth_state: DepthState::new(),
+            stencil_front: None,
+            stencil_back: None,
+            cull_mode: CullFace::Back,
+            front_face: FrontFace::Ccw,
+            alpha_to_coverage: false,
+            blend_color: (0.0, 0.0, 0.0, 0.0),
+            viewport: (0, 0, 0, 0),
+            scissor: (0, 0, 0, 0),
+            reverse_z: false,
+            vertex_buffers: Vec::new(),
+            index_buffers: Vec::new(),
+            textures: Vec::new(),
+            render_targets: Vec::new(),
+            shaders: Vec::new(),
+            bound_vertex_buffers: Vec::new(),
+            bound_shader: None,
+            current_render_target: None,
+            uniforms: Vec::new(),
+            render_version: 0,
+            draw_calls_per_frame: 0,
+            shader_switches_per_frame: 0,
+            primitive_count: 0,
+            draw_log: Vec::new(),
+            context_lost: false,
+            destroyed: false,
+            next_id: 1,
+        })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn check_live(&self) -> GraphicsResult<()> {
+        if self.destroyed {
+            return Err(GraphicsError::new(
+                "GraphicsDevice used after destroy",
+            ));
+        }
+        if self.context_lost {
+            return Err(GraphicsError::new("graphics context is lost"));
+        }
+        Ok(())
+    }
+
+    // ---- resource creation (registry owns the objects) ----
+
+    pub fn create_vertex_buffer(
+        &mut self,
+        format: VertexFormat,
+        num_vertices: usize,
+        usage: BufferUsage,
+    ) -> GraphicsResult<u64> {
+        self.check_live()?;
+        let id = self.alloc_id();
+        let buffer = VertexBuffer::new(id, format, num_vertices, usage)?;
+        self.vertex_buffers.push(buffer);
+        Ok(id)
+    }
+
+    pub fn create_index_buffer(
+        &mut self,
+        format: IndexFormat,
+        num_indices: usize,
+        usage: BufferUsage,
+    ) -> GraphicsResult<u64> {
+        self.check_live()?;
+        let id = self.alloc_id();
+        let buffer = IndexBuffer::new(id, format, num_indices, usage)?;
+        self.index_buffers.push(buffer);
+        Ok(id)
+    }
+
+    pub fn create_texture(
+        &mut self,
+        options: &crate::texture::TextureOptions,
+    ) -> GraphicsResult<u64> {
+        self.check_live()?;
+        if options.width > self.caps.max_texture_size
+            || options.height > self.caps.max_texture_size
+        {
+            return Err(GraphicsError::named(
+                "texture size past device maximum",
+                format!("{}", self.caps.max_texture_size).as_str(),
+            ));
+        }
+        let id = self.alloc_id();
+        let texture = Texture::new(id, options, self.caps.max_samples)?;
+        self.textures.push(texture);
+        Ok(id)
+    }
+
+    pub fn create_render_target(
+        &mut self,
+        options: &crate::render_target::RenderTargetOptions,
+    ) -> GraphicsResult<u64> {
+        self.check_live()?;
+        let id = self.alloc_id();
+        let target = RenderTarget::new(
+            id,
+            options,
+            self.caps.max_samples,
+            false,
+        )?;
+        self.render_targets.push(target);
+        Ok(id)
+    }
+
+    pub fn create_shader(
+        &mut self,
+        definition: &crate::shader::ShaderDefinition,
+    ) -> GraphicsResult<u64> {
+        self.check_live()?;
+        let id = self.alloc_id();
+        let shader =
+            Shader::new(id, definition, self.caps.supports_compute)?;
+        self.shaders.push(shader);
+        Ok(id)
+    }
+
+    pub fn vertex_buffer(&self, id: u64) -> Option<&VertexBuffer> {
+        let mut i = 0;
+        while i < self.vertex_buffers.len() {
+            if self.vertex_buffers[i].id == id {
+                return Some(&self.vertex_buffers[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn vertex_buffer_mut(
+        &mut self,
+        id: u64,
+    ) -> Option<&mut VertexBuffer> {
+        let mut i = 0;
+        while i < self.vertex_buffers.len() {
+            if self.vertex_buffers[i].id == id {
+                return Some(&mut self.vertex_buffers[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn index_buffer_mut(
+        &mut self,
+        id: u64,
+    ) -> Option<&mut IndexBuffer> {
+        let mut i = 0;
+        while i < self.index_buffers.len() {
+            if self.index_buffers[i].id == id {
+                return Some(&mut self.index_buffers[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn texture(&self, id: u64) -> Option<&Texture> {
+        let mut i = 0;
+        while i < self.textures.len() {
+            if self.textures[i].id == id {
+                return Some(&self.textures[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn destroy_vertex_buffer(&mut self, id: u64) -> GraphicsResult<()> {
+        match self.vertex_buffer_mut(id) {
+            Some(buffer) => {
+                buffer.destroy();
+                Ok(())
+            }
+            None => Err(GraphicsError::named(
+                "unknown vertex buffer id",
+                format!("{}", id).as_str(),
+            )),
+        }
+    }
+
+    pub fn vram_usage(&self) -> VramUsage {
+        let mut usage = VramUsage { vb: 0, ib: 0, tex: 0 };
+        let mut i = 0;
+        while i < self.vertex_buffers.len() {
+            if !self.vertex_buffers[i].destroyed {
+                usage.vb += self.vertex_buffers[i].num_bytes;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.index_buffers.len() {
+            if !self.index_buffers[i].destroyed {
+                usage.ib += self.index_buffers[i].num_bytes;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.textures.len() {
+            if !self.textures[i].destroyed {
+                usage.tex += self.textures[i].gpu_size();
+            }
+            i += 1;
+        }
+        usage
+    }
+
+    // ---- render state setters (deprecated individual setters
+    // upstream; set_draw_states is the current face) ----
+
+    pub fn set_blend_state(&mut self, state: BlendState) {
+        self.blend_state = state;
+    }
+
+    pub fn set_depth_state(&mut self, state: DepthState) {
+        self.depth_state = if self.reverse_z {
+            state.reversed_z()
+        } else {
+            state
+        };
+    }
+
+    pub fn set_cull_mode(&mut self, mode: CullFace) {
+        self.cull_mode = mode;
+    }
+
+    pub fn set_front_face(&mut self, face: FrontFace) {
+        self.front_face = face;
+    }
+
+    pub fn set_stencil_state(
+        &mut self,
+        front: Option<StencilParameters>,
+        back: Option<StencilParameters>,
+    ) {
+        self.stencil_front = front;
+        self.stencil_back = back;
+    }
+
+    pub fn set_blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
+        self.blend_color = (r, g, b, a);
+    }
+
+    pub fn set_reverse_z(&mut self, reverse_z: bool) {
+        if self.reverse_z != reverse_z {
+            self.reverse_z = reverse_z;
+            self.depth_state = self.depth_state.reversed_z();
+        }
+    }
+
+    // setDrawStates defaults: NOBLEND, NODEPTH, CULLFACE_NONE,
+    // FRONTFACE_CCW, no stencil. Note these differ from the
+    // initializeRenderState defaults; both transcribed.
+    pub fn set_draw_states_default(&mut self) {
+        self.set_draw_states(
+            BlendState::noblend(),
+            DepthState::nodepth(),
+            CullFace::None,
+            FrontFace::Ccw,
+            None,
+            None,
+        );
+    }
+
+    pub fn set_draw_states(
+        &mut self,
+        blend_state: BlendState,
+        depth_state: DepthState,
+        cull_mode: CullFace,
+        front_face: FrontFace,
+        stencil_front: Option<StencilParameters>,
+        stencil_back: Option<StencilParameters>,
+    ) {
+        self.set_blend_state(blend_state);
+        self.set_depth_state(depth_state);
+        self.set_cull_mode(cull_mode);
+        self.set_front_face(front_face);
+        self.set_stencil_state(stencil_front, stencil_back);
+    }
+
+    // Legacy individual setters kept for transcription parity.
+    pub fn set_blending(&mut self, blending: bool) {
+        self.blend_state.blend = blending;
+    }
+
+    pub fn get_blending(&self) -> bool {
+        self.blend_state.blend
+    }
+
+    pub fn set_blend_function(&mut self, src: BlendMode, dst: BlendMode) {
+        self.blend_state.set_color_blend(
+            self.blend_state.color_op,
+            src,
+            dst,
+        );
+        self.blend_state.set_alpha_blend(
+            self.blend_state.alpha_op,
+            src,
+            dst,
+        );
+    }
+
+    pub fn set_blend_equation(&mut self, equation: BlendEquation) {
+        self.blend_state.set_color_blend(
+            equation,
+            self.blend_state.color_src,
+            self.blend_state.color_dst,
+        );
+        self.blend_state.set_alpha_blend(
+            equation,
+            self.blend_state.alpha_src,
+            self.blend_state.alpha_dst,
+        );
+    }
+
+    pub fn set_color_write(&mut self, r: bool, g: bool, b: bool, a: bool) {
+        self.blend_state.set_color_write(r, g, b, a);
+    }
+
+    pub fn set_depth_write(&mut self, write: bool) {
+        self.depth_state.write = write;
+    }
+
+    pub fn set_depth_func(&mut self, func: CompareFunc) {
+        self.depth_state.func = func;
+    }
+
+    pub fn set_depth_test(&mut self, test: bool) {
+        self.depth_state.set_test(test);
+    }
+
+    pub fn set_viewport(&mut self, x: i32, y: i32, w: usize, h: usize) {
+        self.viewport = (x, y, w, h);
+    }
+
+    pub fn set_scissor(&mut self, x: i32, y: i32, w: usize, h: usize) {
+        self.scissor = (x, y, w, h);
+    }
+
+    // ---- binding + frame ----
+
+    pub fn set_render_target(
+        &mut self,
+        target_id: Option<u64>,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        match target_id {
+            Some(id) => {
+                let mut found = false;
+                let mut i = 0;
+                while i < self.render_targets.len() {
+                    if self.render_targets[i].id == id {
+                        if self.render_targets[i].destroyed {
+                            return Err(GraphicsError::new(
+                                "render target used after destroy",
+                            ));
+                        }
+                        self.render_targets[i].init()?;
+                        found = true;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    return Err(GraphicsError::named(
+                        "unknown render target id",
+                        format!("{}", id).as_str(),
+                    ));
+                }
+                self.current_render_target = Some(id);
+            }
+            None => {
+                self.current_render_target = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_vertex_buffer(&mut self, id: u64) -> GraphicsResult<()> {
+        self.check_live()?;
+        match self.vertex_buffer(id) {
+            Some(buffer) => {
+                if buffer.destroyed {
+                    return Err(GraphicsError::new(
+                        "vertex buffer used after destroy",
+                    ));
+                }
+            }
+            None => {
+                return Err(GraphicsError::named(
+                    "unknown vertex buffer id",
+                    format!("{}", id).as_str(),
+                ));
+            }
+        }
+        self.bound_vertex_buffers.push(id);
+        Ok(())
+    }
+
+    pub fn clear_vertex_buffer(&mut self) {
+        self.bound_vertex_buffers.clear();
+    }
+
+    pub fn set_shader(&mut self, id: u64) -> GraphicsResult<()> {
+        self.check_live()?;
+        let mut found = false;
+        let mut i = 0;
+        while i < self.shaders.len() {
+            if self.shaders[i].id == id {
+                if self.shaders[i].destroyed {
+                    return Err(GraphicsError::new(
+                        "shader used after destroy",
+                    ));
+                }
+                found = true;
+            }
+            i += 1;
+        }
+        if !found {
+            return Err(GraphicsError::named(
+                "unknown shader id",
+                format!("{}", id).as_str(),
+            ));
+        }
+        if self.bound_shader != Some(id) {
+            self.shader_switches_per_frame += 1;
+            self.bound_shader = Some(id);
+        }
+        Ok(())
+    }
+
+    pub fn set_uniform(&mut self, name: &str, value: UniformValue) {
+        let mut i = 0;
+        while i < self.uniforms.len() {
+            if self.uniforms[i].0.as_str() == name {
+                self.uniforms[i].1 = value;
+                return;
+            }
+            i += 1;
+        }
+        self.uniforms.push((str_of(name), value));
+    }
+
+    pub fn get_uniform(&self, name: &str) -> Option<&UniformValue> {
+        let mut i = 0;
+        while i < self.uniforms.len() {
+            if self.uniforms[i].0.as_str() == name {
+                return Some(&self.uniforms[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn frame_start(&mut self) -> GraphicsResult<()> {
+        self.check_live()?;
+        self.render_version += 1;
+        self.draw_calls_per_frame = 0;
+        self.shader_switches_per_frame = 0;
+        self.primitive_count = 0;
+        Ok(())
+    }
+
+    pub fn frame_end(&mut self) {
+        // Upstream expires frame-scoped draw commands; the log is
+        // kept here as the record of what was validated.
+    }
+
+    pub fn resize_canvas(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> GraphicsResult<()> {
+        if width == 0 || height == 0 {
+            return Err(GraphicsError::new(
+                "resizeCanvas dimensions must be > 0",
+            ));
+        }
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    // draw(): validate + record, executed=false. Validation mirrors
+    // renderer expectations: bound vertex buffer, indexed draws
+    // need an index buffer and stay in range, count covers whole
+    // primitives, instances >= 1 unless zero (renders nothing).
+    pub fn draw(
+        &mut self,
+        primitive: Primitive,
+        index_buffer_id: Option<u64>,
+        num_instances: usize,
+    ) -> GraphicsResult<DrawRecord> {
+        self.check_live()?;
+        if self.bound_vertex_buffers.is_empty() {
+            return Err(GraphicsError::new(
+                "draw with no vertex buffer bound",
+            ));
+        }
+        if primitive.count < primitive.primitive_type.min_count() {
+            return Err(GraphicsError::new(
+                "draw count below one complete primitive",
+            ));
+        }
+        if primitive.primitive_type == PrimitiveType::Triangles
+            && primitive.count % 3 != 0
+        {
+            return Err(GraphicsError::new(
+                "PRIMITIVE_TRIANGLES count must be a multiple of 3",
+            ));
+        }
+        if primitive.primitive_type == PrimitiveType::Lines
+            && primitive.count % 2 != 0
+        {
+            return Err(GraphicsError::new(
+                "PRIMITIVE_LINES count must be a multiple of 2",
+            ));
+        }
+        if primitive.indexed {
+            let ib_id = match index_buffer_id {
+                Some(id) => id,
+                None => {
+                    return Err(GraphicsError::new(
+                        "indexed draw without an index buffer",
+                    ));
+                }
+            };
+            let mut found = false;
+            let mut i = 0;
+            while i < self.index_buffers.len() {
+                if self.index_buffers[i].id == ib_id {
+                    let buffer = &self.index_buffers[i];
+                    if buffer.destroyed {
+                        return Err(GraphicsError::new(
+                            "index buffer used after destroy",
+                        ));
+                    }
+                    if primitive.base + primitive.count
+                        > buffer.num_indices
+                    {
+                        return Err(GraphicsError::new(
+                            "indexed draw range past index buffer",
+                        ));
+                    }
+                    found = true;
+                }
+                i += 1;
+            }
+            if !found {
+                return Err(GraphicsError::named(
+                    "unknown index buffer id",
+                    format!("{}", ib_id).as_str(),
+                ));
+            }
+        } else {
+            // Non-indexed range must fit the first bound buffer.
+            let vb_id = self.bound_vertex_buffers[0];
+            match self.vertex_buffer(vb_id) {
+                Some(buffer) => {
+                    if primitive.base + primitive.count
+                        > buffer.num_vertices
+                    {
+                        return Err(GraphicsError::new(
+                            "draw range past vertex buffer",
+                        ));
+                    }
+                }
+                None => {
+                    return Err(GraphicsError::new(
+                        "bound vertex buffer missing from registry",
+                    ));
+                }
+            }
+        }
+        if num_instances > 1 && !self.caps.supports_instancing {
+            return Err(GraphicsError::blocked(
+                "instanced draw (caps.supports_instancing=false on \
+                 Null backend)",
+            ));
+        }
+        let record = DrawRecord {
+            primitive: primitive,
+            index_buffer_id: index_buffer_id,
+            vertex_buffer_ids: self.bound_vertex_buffers.clone(),
+            shader_id: self.bound_shader,
+            render_target_id: self.current_render_target,
+            num_instances: num_instances,
+            blend_key: self.blend_state.key(),
+            depth_key: self.depth_state.key(),
+            cull_mode: self.cull_mode,
+            executed: false,
+        };
+        if num_instances > 0 {
+            self.draw_calls_per_frame += 1;
+            self.primitive_count += primitive.count;
+        }
+        self.draw_log.push(record.clone());
+        Ok(record)
+    }
+
+    pub fn submit(&mut self) -> GraphicsResult<()> {
+        Err(GraphicsError::blocked(
+            "command submission / present (no GPU backend wired)",
+        ))
+    }
+
+    pub fn generate_mipmaps(
+        &mut self,
+        texture_id: u64,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        match self.texture(texture_id) {
+            Some(_) => Err(GraphicsError::blocked(
+                "generateMipmaps (texture GPU face not wired)",
+            )),
+            None => Err(GraphicsError::named(
+                "unknown texture id",
+                format!("{}", texture_id).as_str(),
+            )),
+        }
+    }
+
+    pub fn lose_context(&mut self) {
+        self.context_lost = true;
+        let mut i = 0;
+        while i < self.vertex_buffers.len() {
+            self.vertex_buffers[i].lose_context();
+            i += 1;
+        }
+        i = 0;
+        while i < self.index_buffers.len() {
+            self.index_buffers[i].lose_context();
+            i += 1;
+        }
+        i = 0;
+        while i < self.textures.len() {
+            self.textures[i].lose_context();
+            i += 1;
+        }
+        i = 0;
+        while i < self.render_targets.len() {
+            self.render_targets[i].lose_context();
+            i += 1;
+        }
+        i = 0;
+        while i < self.shaders.len() {
+            self.shaders[i].lose_context();
+            i += 1;
+        }
+    }
+
+    pub fn restore_context(&mut self) -> GraphicsResult<()> {
+        self.context_lost = false;
+        let mut i = 0;
+        while i < self.vertex_buffers.len() {
+            if !self.vertex_buffers[i].destroyed {
+                self.vertex_buffers[i].restore_context()?;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.index_buffers.len() {
+            if !self.index_buffers[i].destroyed {
+                self.index_buffers[i].restore_context()?;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.textures.len() {
+            self.textures[i].restore_context();
+            i += 1;
+        }
+        i = 0;
+        while i < self.render_targets.len() {
+            self.render_targets[i].restore_context();
+            i += 1;
+        }
+        i = 0;
+        while i < self.shaders.len() {
+            self.shaders[i].restore_context();
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn is_context_lost(&self) -> bool {
+        self.context_lost
+    }
+
+    pub fn destroy(&mut self) {
+        let mut i = 0;
+        while i < self.vertex_buffers.len() {
+            self.vertex_buffers[i].destroy();
+            i += 1;
+        }
+        i = 0;
+        while i < self.index_buffers.len() {
+            self.index_buffers[i].destroy();
+            i += 1;
+        }
+        i = 0;
+        while i < self.textures.len() {
+            self.textures[i].destroy();
+            i += 1;
+        }
+        i = 0;
+        while i < self.render_targets.len() {
+            self.render_targets[i].destroy();
+            i += 1;
+        }
+        i = 0;
+        while i < self.shaders.len() {
+            self.shaders[i].destroy();
+            i += 1;
+        }
+        self.destroyed = true;
+    }
+}

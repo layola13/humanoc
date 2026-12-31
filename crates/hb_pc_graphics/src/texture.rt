@@ -1,0 +1,377 @@
+// Texture (texture.js): descriptor + sampler state + lifecycle.
+// No GPU image exists behind it yet (backend.rt blocked registry);
+// gpu_size accounting follows TextureUtils exactly so VRAM numbers
+// stay honest. Defaults transcribed from the constructor:
+// 4x4 RGBA8, mipmaps on, min LINEAR_MIPMAP_LINEAR, mag LINEAR,
+// address REPEAT x3, anisotropy 1, compareFunc FUNC_LESS.
+
+use crate::constants::{
+    AddressMode, CompareFunc, FilterMode, MipmapFilter, TextureProjection,
+    TextureType,
+};
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::pixel_format::{gpu_size, mip_levels_count, PixelFormat};
+
+#[derive(Drop, Clone, Debug)]
+pub struct TextureOptions {
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub format: PixelFormat,
+    pub srgb: bool,
+    pub volume: bool,
+    pub depth: usize,
+    pub array_length: usize,
+    pub storage: bool,
+    pub cubemap: bool,
+    pub flip_y: bool,
+    pub premultiply_alpha: bool,
+    pub samples: usize,
+    pub mipmaps: bool,
+    pub mipmap_filter: MipmapFilter,
+    // 0 = unspecified (upstream numLevels undefined)
+    pub num_levels: usize,
+    pub min_filter: FilterMode,
+    pub mag_filter: FilterMode,
+    pub anisotropy: usize,
+    pub address_u: AddressMode,
+    pub address_v: AddressMode,
+    pub address_w: AddressMode,
+    pub compare_on_read: bool,
+    pub compare_func: CompareFunc,
+    pub texture_type: TextureType,
+    pub projection: TextureProjection,
+    pub profiler_hint: u32,
+}
+
+impl TextureOptions {
+    pub fn new() -> TextureOptions {
+        TextureOptions {
+            name: String::new(),
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba8,
+            srgb: false,
+            volume: false,
+            depth: 1,
+            array_length: 0,
+            storage: false,
+            cubemap: false,
+            flip_y: false,
+            premultiply_alpha: false,
+            samples: 1,
+            mipmaps: true,
+            mipmap_filter: MipmapFilter::Box,
+            num_levels: 0,
+            min_filter: FilterMode::LinearMipmapLinear,
+            mag_filter: FilterMode::Linear,
+            anisotropy: 1,
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::Repeat,
+            address_w: AddressMode::Repeat,
+            compare_on_read: false,
+            compare_func: CompareFunc::Less,
+            texture_type: TextureType::Default,
+            projection: TextureProjection::None,
+            profiler_hint: 0,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct Texture {
+    pub id: u64,
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub format: PixelFormat,
+    pub volume: bool,
+    pub depth: usize,
+    pub array_length: usize,
+    pub storage: bool,
+    pub cubemap: bool,
+    pub flip_y: bool,
+    pub premultiply_alpha: bool,
+    pub samples: usize,
+    pub mipmaps: bool,
+    pub mipmap_filter: MipmapFilter,
+    pub num_levels: usize,
+    pub min_filter: FilterMode,
+    pub mag_filter: FilterMode,
+    pub anisotropy: usize,
+    pub address_u: AddressMode,
+    pub address_v: AddressMode,
+    pub address_w: AddressMode,
+    pub compare_on_read: bool,
+    pub compare_func: CompareFunc,
+    pub texture_type: TextureType,
+    pub projection: TextureProjection,
+    pub profiler_hint: u32,
+    // Sampler/descriptor changed since last (would-be) upload.
+    pub dirty: bool,
+    pub needs_mipmaps_upload: bool,
+    pub destroyed: bool,
+    pub context_lost: bool,
+}
+
+impl Texture {
+    // max_samples is the device cap (GraphicsDevice.maxSamples).
+    // samples > 1 is the WebGPU MSAA-texture face upstream; here it
+    // validates the same rules but execution stays blocked.
+    pub fn new(
+        id: u64,
+        options: &TextureOptions,
+        max_samples: usize,
+    ) -> GraphicsResult<Texture> {
+        if options.width == 0 || options.height == 0 {
+            return Err(GraphicsError::new(
+                "Texture width/height must be > 0",
+            ));
+        }
+        if options.depth == 0 {
+            return Err(GraphicsError::new("Texture depth must be > 0"));
+        }
+        if options.anisotropy == 0 {
+            return Err(GraphicsError::new(
+                "Texture anisotropy must be >= 1",
+            ));
+        }
+        let format = if options.srgb {
+            options.format.linear_to_gamma()
+        } else {
+            options.format
+        };
+        // Integer formats force NEAREST filtering upstream.
+        let mut min_filter = options.min_filter;
+        let mut mag_filter = options.mag_filter;
+        if format.is_integer() {
+            min_filter = FilterMode::Nearest;
+            mag_filter = FilterMode::Nearest;
+        }
+        let mut samples = 1usize;
+        if options.samples > 1 {
+            if options.volume || options.cubemap || options.array_length > 0 {
+                return Err(GraphicsError::new(
+                    "multisampled texture must be 2D non-array",
+                ));
+            }
+            if options.storage {
+                return Err(GraphicsError::new(
+                    "multisampled texture cannot be a storage texture",
+                ));
+            }
+            if options.num_levels != 0 {
+                return Err(GraphicsError::new(
+                    "multisampled texture always has a single mip level",
+                ));
+            }
+            if !format.is_multisample_capable() {
+                return Err(GraphicsError::named(
+                    "format does not support multisampling",
+                    format.name(),
+                ));
+            }
+            // WebGPU sample counts are 1 or 4: upstream takes the
+            // device maximum whenever > 1 is requested.
+            samples = if max_samples > 1 { max_samples } else { 1 };
+        }
+        let mipmaps = options.mipmaps && samples == 1;
+        let max_levels =
+            mip_levels_count(options.width, options.height, options.depth)?;
+        let num_levels = if !mipmaps {
+            1
+        } else if options.num_levels != 0 {
+            if options.num_levels < max_levels {
+                options.num_levels
+            } else {
+                max_levels
+            }
+        } else {
+            max_levels
+        };
+        let projection = if options.cubemap {
+            TextureProjection::Cube
+        } else if options.projection != TextureProjection::Cube {
+            options.projection
+        } else {
+            TextureProjection::None
+        };
+        Ok(Texture {
+            id: id,
+            name: options.name.clone(),
+            width: options.width,
+            height: options.height,
+            format: format,
+            volume: options.volume,
+            depth: options.depth,
+            array_length: options.array_length,
+            storage: options.storage,
+            cubemap: options.cubemap,
+            flip_y: options.flip_y,
+            premultiply_alpha: options.premultiply_alpha,
+            samples: samples,
+            mipmaps: mipmaps && num_levels > 1,
+            mipmap_filter: options.mipmap_filter,
+            num_levels: num_levels,
+            min_filter: min_filter,
+            mag_filter: mag_filter,
+            anisotropy: options.anisotropy,
+            address_u: options.address_u,
+            address_v: options.address_v,
+            address_w: options.address_w,
+            compare_on_read: options.compare_on_read,
+            compare_func: options.compare_func,
+            texture_type: options.texture_type,
+            projection: projection,
+            profiler_hint: options.profiler_hint,
+            dirty: true,
+            needs_mipmaps_upload: mipmaps && num_levels > 1,
+            destroyed: false,
+            context_lost: false,
+        })
+    }
+
+    fn check_live(&self) -> GraphicsResult<()> {
+        if self.destroyed {
+            return Err(GraphicsError::new("Texture used after destroy"));
+        }
+        Ok(())
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.format.is_compressed()
+    }
+
+    pub fn is_integer_format(&self) -> bool {
+        self.format.is_integer()
+    }
+
+    // Texture.gpuSize: mip chain x layers x samples.
+    pub fn gpu_size(&self) -> usize {
+        let layers = if self.array_length > 0 {
+            self.array_length
+        } else {
+            1
+        };
+        gpu_size(
+            self.width,
+            self.height,
+            self.depth,
+            self.format,
+            self.mipmaps,
+            self.cubemap,
+        ) * layers
+            * self.samples
+    }
+
+    // resize() recreates the impl upstream; here it revalidates and
+    // marks dirty. Cubemap/volume rules stay.
+    pub fn resize(
+        &mut self,
+        width: usize,
+        height: usize,
+        depth: usize,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        if width == 0 || height == 0 || depth == 0 {
+            return Err(GraphicsError::new(
+                "Texture resize dimensions must be > 0",
+            ));
+        }
+        self.width = width;
+        self.height = height;
+        self.depth = depth;
+        let max_levels = mip_levels_count(width, height, depth)?;
+        if self.num_levels > max_levels {
+            self.num_levels = max_levels;
+        }
+        if self.mipmaps && self.num_levels < max_levels {
+            self.num_levels = max_levels;
+        }
+        self.mipmaps = self.mipmaps && self.num_levels > 1;
+        self.dirty = true;
+        self.needs_mipmaps_upload = self.mipmaps;
+        Ok(())
+    }
+
+    pub fn set_min_filter(&mut self, filter: FilterMode) {
+        if self.min_filter != filter {
+            self.min_filter = filter;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_mag_filter(&mut self, filter: FilterMode) {
+        // Mipmap filters are min-only upstream (debug assert).
+        if self.mag_filter != filter {
+            self.mag_filter = filter;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_address(
+        &mut self,
+        u: AddressMode,
+        v: AddressMode,
+        w: AddressMode,
+    ) {
+        if self.address_u != u || self.address_v != v || self.address_w != w {
+            self.address_u = u;
+            self.address_v = v;
+            self.address_w = w;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_anisotropy(&mut self, value: usize) -> GraphicsResult<()> {
+        if value == 0 {
+            return Err(GraphicsError::new(
+                "Texture anisotropy must be >= 1",
+            ));
+        }
+        if self.anisotropy != value {
+            self.anisotropy = value;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn set_mipmaps(&mut self, value: bool) {
+        let effective = value && self.samples == 1;
+        if self.mipmaps != effective {
+            self.mipmaps = effective;
+            self.needs_mipmaps_upload = effective;
+            self.dirty = true;
+        }
+    }
+
+    // Upload would clear dirty on a real backend; here it is the
+    // blocked boundary, named so callers cannot fake it.
+    pub fn upload(&mut self) -> GraphicsResult<()> {
+        self.check_live()?;
+        Err(GraphicsError::blocked(
+            "Texture upload (hb_gpu texture face not wired)",
+        ))
+    }
+
+    pub fn lose_context(&mut self) {
+        self.context_lost = true;
+        self.dirty = true;
+    }
+
+    pub fn restore_context(&mut self) {
+        self.context_lost = false;
+        self.dirty = true;
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = str_of("Texture ");
+        s.push_str(format!("{} {}x{} {}", self.id, self.width, self.height,
+            self.format.name()).as_str());
+        s
+    }
+}
