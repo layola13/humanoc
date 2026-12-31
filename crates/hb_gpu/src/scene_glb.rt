@@ -42,11 +42,15 @@
 // child cycles / shared children / out-of-range children),
 // skins/animations/morph targets present -- refuses loudly
 // instead of silently rendering a different mesh.
-// Attributes beyond
-// POSITION/NORMAL (TEXCOORD_0, COLOR_0, JOINTS_0, ...) are
-// NOT consumed (no texture/skin pipeline yet): they are
-// counted and named in GlbMesh::unconsumed_attributes so
-// the drop is registered in every report, never silent.
+// TEXCOORD_0 (float VEC2) is consumed into GlbMesh::uvs
+// (texture pipeline, line 2): has_uv is true only when
+// every primitive carries it, so a uv=true / normal_tex
+// material on a UV-less part refuses by name downstream
+// (bob semantics) instead of sampling invented UVs.
+// Attributes beyond POSITION/NORMAL/TEXCOORD_0 (COLOR_0,
+// JOINTS_0, ...) are NOT consumed: they are counted and
+// named in GlbMesh::unconsumed_attributes so the drop is
+// registered in every report, never silent.
 // GLB material is likewise not read: scene.json material
 // (Extract) is the single material source, the GLB default
 // material tools/glb.ml writes is overridden there exactly
@@ -65,6 +69,11 @@ pub struct GlbMesh {
     /// world transform, renormalised (zero stays zero so
     /// mesh validation downstream fails loudly).
     pub normals: Vec<[f32; 3]>,
+    /// TEXCOORD_0 per vertex, verbatim (glTF UV origin
+    /// top-left); (0,0) where a primitive carries none.
+    pub uvs: Vec<[f32; 2]>,
+    /// True only when every primitive carried TEXCOORD_0.
+    pub has_uv: bool,
     pub indices: Vec<u32>,
     pub primitive_count: usize,
     /// Mesh instances read (selected node = 1; whole-scene
@@ -138,7 +147,8 @@ struct Accessor {
     byte_offset: usize,
     component_type: usize,
     count: usize,
-    vec3: bool,
+    /// Component count per element: 1 SCALAR, 2 VEC2, 3 VEC3.
+    dims: usize,
 }
 
 fn read_accessor(root: &Json, index: usize, what: &str)
@@ -159,9 +169,10 @@ fn read_accessor(root: &Json, index: usize, what: &str)
         Some(Json::Str(s)) => s.as_str(),
         _ => return Err(err_at("accessor type missing", what)),
     };
-    let vec3 = match type_s {
-        "VEC3" => true,
-        "SCALAR" => false,
+    let dims = match type_s {
+        "VEC3" => 3usize,
+        "VEC2" => 2usize,
+        "SCALAR" => 1usize,
         _ => return Err(err_at("accessor type unsupported", type_s)),
     };
     Ok(Accessor {
@@ -170,7 +181,7 @@ fn read_accessor(root: &Json, index: usize, what: &str)
         component_type: as_count(a.get("componentType"),
             "accessor.componentType")?,
         count: as_count(a.get("count"), "accessor.count")?,
-        vec3,
+        dims,
     })
 }
 
@@ -231,7 +242,7 @@ fn read_vec3(root: &Json, bin: &[u8], index: usize, what: &str)
     -> Result<Vec<[f32; 3]>, String>
 {
     let acc = read_accessor(root, index, what)?;
-    if !acc.vec3 || acc.component_type != 5126 {
+    if acc.dims != 3 || acc.component_type != 5126 {
         return Err(err_at(
             "attribute must be float VEC3 (5126)", what));
     }
@@ -258,11 +269,37 @@ fn read_vec3(root: &Json, bin: &[u8], index: usize, what: &str)
     Ok(out)
 }
 
+fn read_vec2(root: &Json, bin: &[u8], index: usize, what: &str)
+    -> Result<Vec<[f32; 2]>, String>
+{
+    let acc = read_accessor(root, index, what)?;
+    if acc.dims != 2 || acc.component_type != 5126 {
+        return Err(err_at(
+            "attribute must be float VEC2 (5126)", what));
+    }
+    if acc.count == 0 {
+        return Err(err_at("attribute count is zero", what));
+    }
+    let view = read_buffer_view(root, acc.buffer_view)?;
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    let mut i = 0;
+    while i < acc.count {
+        let off = element_offset(&view, &acc, i, 8, bin.len())?;
+        let v = [f32_le(bin, off)?, f32_le(bin, off + 4)?];
+        if !v[0].is_finite() || !v[1].is_finite() {
+            return Err(err_at("non-finite attribute value", what));
+        }
+        out.push(v);
+        i += 1;
+    }
+    Ok(out)
+}
+
 fn read_indices(root: &Json, bin: &[u8], index: usize,
     vertex_count: usize) -> Result<Vec<u32>, String>
 {
     let acc = read_accessor(root, index, "indices")?;
-    if acc.vec3 {
+    if acc.dims != 1 {
         return Err(err("indices accessor must be SCALAR"));
     }
     let elem = match acc.component_type {
@@ -404,6 +441,8 @@ pub fn parse_glb_node(
     }
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut has_uv = true;
     let mut indices: Vec<u32> = Vec::new();
     let mut primitive_count = 0usize;
     let mut node_transform_applied = false;
@@ -444,7 +483,8 @@ pub fn parse_glb_node(
                 let mut k = 0;
                 while k < pairs.len() {
                     let name = pairs[k].0.as_str();
-                    if name != "POSITION" && name != "NORMAL" {
+                    if name != "POSITION" && name != "NORMAL"
+                        && name != "TEXCOORD_0" {
                         let mut known = false;
                         let mut u = 0;
                         while u < unconsumed.len() {
@@ -469,6 +509,32 @@ pub fn parse_glb_node(
             if pos.len() != norm.len() {
                 return Err(err("POSITION/NORMAL count mismatch"));
             }
+            // TEXCOORD_0 optional per primitive; absent fills
+            // (0,0) and clears has_uv for the whole mesh, so
+            // uv=true downstream refuses instead of sampling
+            // invented coordinates on part of the part.
+            let uv: Vec<[f32; 2]> = match attrs.get("TEXCOORD_0") {
+                Some(v) => {
+                    let read = read_vec2(&root, bin,
+                        as_count(Some(v), "attributes.TEXCOORD_0")?,
+                        "TEXCOORD_0")?;
+                    if read.len() != pos.len() {
+                        return Err(err(
+                            "POSITION/TEXCOORD_0 count mismatch"));
+                    }
+                    read
+                }
+                None => {
+                    has_uv = false;
+                    let mut fill: Vec<[f32; 2]> = Vec::new();
+                    let mut s = 0;
+                    while s < pos.len() {
+                        fill.push([0.0, 0.0]);
+                        s += 1;
+                    }
+                    fill
+                }
+            };
             let base = positions.len() as u32;
             let prim_indices = match prim.get("indices") {
                 Some(v) => read_indices(&root, bin,
@@ -531,6 +597,7 @@ pub fn parse_glb_node(
                 } else {
                     normals.push([0.0, 0.0, 0.0]);
                 }
+                uvs.push(uv[v]);
                 v += 1;
             }
             // Mirrored node: swap winding so front faces
@@ -557,7 +624,7 @@ pub fn parse_glb_node(
         return Err(err("GLB geometry is empty"));
     }
     Ok(GlbMesh {
-        positions, normals, indices, primitive_count,
+        positions, normals, uvs, has_uv, indices, primitive_count,
         node_instances: instances.len(),
         node_transform_applied,
         unconsumed_attributes: unconsumed,

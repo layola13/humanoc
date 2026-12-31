@@ -1,0 +1,264 @@
+// hb_gpu texture atlas (line 2 texture exporter): every
+// distinct picture file a package's materials state,
+// decoded (texture_image) and shelf-packed into one RGBA8
+// atlas the package fragment samples through a single
+// combined-image-sampler binding. One atlas instead of a
+// sampler array: dynamic indexing of sampler arrays is a
+// device feature this backend does not assume, and the
+// material uniform carries one atlas rect per channel
+// (base/rough/bump/normal) either way.
+//
+// Packing contract: deterministic shelf packing (height
+// descending, file name tiebreak), each picture padded by
+// PAD texels of edge-replicated pixels so hardware
+// bilinear at a rect edge reads the picture's own edge
+// (repeat-wrap approximation) instead of a neighbour.
+// The fragment computes rect.xy + fract(coord) * rect.zw
+// for both UV and boxed mapping, so wrap is exact in
+// coordinate space and only the bilinear footprint at the
+// seam is approximated by the replicated edge -- registered
+// in docs/FAST_TEXTURE.md, not hidden. Atlas side caps at
+// 4096 (registered backend limit); overflow refuses loudly
+// naming the file that did not fit, never a dropped map.
+// bob remains the sole acceptance truth; a GPU frame
+// sampling this atlas never enters preview/ledger/verify.
+
+use crate::texture_image::TextureImage;
+
+/// Edge-replication padding around each packed picture.
+pub const ATLAS_PAD: u32 = 2;
+/// Registered atlas side cap (texels).
+pub const ATLAS_MAX_SIDE: u32 = 4096;
+
+#[derive(Drop, Clone, Debug)]
+pub struct AtlasEntry {
+    pub file: String,
+    /// Normalised rect [x, y, w, h] of the picture itself
+    /// (padding excluded), y=0 at the atlas top row.
+    pub rect: [f32; 4],
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct TextureAtlas {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 row-major, row 0 = top.
+    pub rgba: Vec<u8>,
+    pub entries: Vec<AtlasEntry>,
+}
+
+impl TextureAtlas {
+    pub fn entry(&self, file: &str) -> Option<&AtlasEntry> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].file.as_str() == file {
+                return Some(&self.entries[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+    /// 1x1 opaque white atlas: the binding is always valid,
+    /// materials without maps carry zero rects and the
+    /// fragment never samples for them (has-flag gated).
+    pub fn empty() -> TextureAtlas {
+        TextureAtlas {
+            width: 1, height: 1,
+            rgba: vec![255, 255, 255, 255],
+            entries: Vec::new(),
+        }
+    }
+}
+
+fn err_at(what: &str, name: &str) -> String {
+    format!("gpu texture atlas: {}: {}", what, name)
+}
+
+/// Pack distinct (file, image) pairs. Caller dedups by
+/// file (same path stated by many materials packs once);
+/// a duplicate here refuses instead of double-packing.
+pub fn pack_atlas(images: Vec<(String, TextureImage)>)
+    -> Result<TextureAtlas, String>
+{
+    if images.is_empty() {
+        return Ok(TextureAtlas::empty());
+    }
+    let mut items = images;
+    // Deterministic order: height desc, then file name.
+    let mut i = 0;
+    while i < items.len() {
+        let mut j = i + 1;
+        while j < items.len() {
+            let swap = items[j].1.height > items[i].1.height
+                || (items[j].1.height == items[i].1.height
+                    && items[j].0.as_str() < items[i].0.as_str());
+            if swap {
+                items.swap(i, j);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < items.len() {
+        if items[i].1.width + 2 * ATLAS_PAD > ATLAS_MAX_SIDE
+            || items[i].1.height + 2 * ATLAS_PAD > ATLAS_MAX_SIDE
+        {
+            return Err(err_at(
+                "texture picture exceeds atlas side cap 4096",
+                items[i].0.as_str()));
+        }
+        let mut j = i + 1;
+        while j < items.len() {
+            if items[j].0 == items[i].0 {
+                return Err(err_at(
+                    "duplicate texture file in atlas pack",
+                    items[i].0.as_str()));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    // Atlas width: smallest power of two covering the
+    // widest picture and roughly square total area.
+    let mut area: u64 = 0;
+    let mut widest = 0u32;
+    i = 0;
+    while i < items.len() {
+        let w = items[i].1.width + 2 * ATLAS_PAD;
+        let h = items[i].1.height + 2 * ATLAS_PAD;
+        area += w as u64 * h as u64;
+        if w > widest { widest = w; }
+        i += 1;
+    }
+    let mut side = 256u32;
+    while side < widest
+        || (side as u64) * (side as u64) < area
+    {
+        side *= 2;
+        if side > ATLAS_MAX_SIDE {
+            return Err(err_at(
+                "texture atlas area exceeds 4096x4096 cap",
+                items[0].0.as_str()));
+        }
+    }
+    let width = side;
+    // Shelf pack: rows left-to-right, row height = tallest
+    // picture in the row (items are height-sorted).
+    let mut placed: Vec<(u32, u32)> = Vec::new();
+    let mut x = 0u32;
+    let mut y = 0u32;
+    let mut row_h = 0u32;
+    i = 0;
+    while i < items.len() {
+        let w = items[i].1.width + 2 * ATLAS_PAD;
+        let h = items[i].1.height + 2 * ATLAS_PAD;
+        if x + w > width {
+            y += row_h;
+            x = 0;
+            row_h = 0;
+        }
+        if y + h > ATLAS_MAX_SIDE {
+            return Err(err_at(
+                "texture atlas height exceeds 4096 cap",
+                items[i].0.as_str()));
+        }
+        placed.push((x, y));
+        x += w;
+        if h > row_h { row_h = h; }
+        i += 1;
+    }
+    let height = y + row_h;
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let mut entries: Vec<AtlasEntry> = Vec::new();
+    i = 0;
+    while i < items.len() {
+        let img = &items[i].1;
+        let (px, py) = placed[i];
+        // Blit with edge replication into the pad border.
+        let mut dy = 0u32;
+        while dy < img.height + 2 * ATLAS_PAD {
+            let sy = if dy < ATLAS_PAD { 0 }
+                else if dy >= ATLAS_PAD + img.height {
+                    img.height - 1
+                } else { dy - ATLAS_PAD };
+            let mut dx = 0u32;
+            while dx < img.width + 2 * ATLAS_PAD {
+                let sx = if dx < ATLAS_PAD { 0 }
+                    else if dx >= ATLAS_PAD + img.width {
+                        img.width - 1
+                    } else { dx - ATLAS_PAD };
+                let src = (sy as usize * img.width as usize
+                    + sx as usize) * 4;
+                let dst = ((py + dy) as usize * width as usize
+                    + (px + dx) as usize) * 4;
+                let mut c = 0;
+                while c < 4 {
+                    rgba[dst + c] = img.rgba[src + c];
+                    c += 1;
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+        entries.push(AtlasEntry {
+            file: items[i].0.clone(),
+            rect: [
+                (px + ATLAS_PAD) as f32 / width as f32,
+                (py + ATLAS_PAD) as f32 / height as f32,
+                img.width as f32 / width as f32,
+                img.height as f32 / height as f32,
+            ],
+            width: img.width,
+            height: img.height,
+        });
+        i += 1;
+    }
+    Ok(TextureAtlas { width, height, rgba, entries })
+}
+
+/// CPU mirror of the fragment atlas tap: fract-wrap the
+/// picture coordinate into the entry rect, bilinear with
+/// clamp at the atlas edge (the pad makes the seam read
+/// edge-replicated pixels, same as hardware). Encoded
+/// space RGBA in [0,1]; v=0 is the picture top row.
+pub fn sample_atlas(
+    atlas: &TextureAtlas,
+    entry: &AtlasEntry,
+    u: f64,
+    v: f64,
+) -> [f64; 4] {
+    let fu = u - u.floor();
+    let fv = v - v.floor();
+    let au = entry.rect[0] as f64 + fu * entry.rect[2] as f64;
+    let av = entry.rect[1] as f64 + fv * entry.rect[3] as f64;
+    let x = au * atlas.width as f64 - 0.5;
+    let y = av * atlas.height as f64 - 0.5;
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let clamp_i = |n: f64, m: u32| -> usize {
+        if n < 0.0 { 0 }
+        else if n > (m - 1) as f64 { (m - 1) as usize }
+        else { n as usize }
+    };
+    let mut out = [0.0f64; 4];
+    let mut c = 0;
+    while c < 4 {
+        let p = |xx: f64, yy: f64| -> f64 {
+            let xi = clamp_i(xx, atlas.width);
+            let yi = clamp_i(yy, atlas.height);
+            atlas.rgba[(yi * atlas.width as usize + xi) * 4 + c]
+                as f64 / 255.0
+        };
+        out[c] = p(x0, y0) * (1.0 - fx) * (1.0 - fy)
+            + p(x0 + 1.0, y0) * fx * (1.0 - fy)
+            + p(x0, y0 + 1.0) * (1.0 - fx) * fy
+            + p(x0 + 1.0, y0 + 1.0) * fx * fy;
+        c += 1;
+    }
+    out
+}

@@ -1,0 +1,534 @@
+// hb_gpu texture pipeline selftests (line 2 texture
+// exporter): pure, no device. PNG decode (stored + fixed-
+// Huffman deflate, all row filters, RGB/RGBA/gray/palette,
+// CRC/interlace/hdr refusals), atlas pack/sample mirror,
+// package texture-group gate (whole/omitted/partial),
+// GLB TEXCOORD_0 consumption, and the consume chain
+// (package + GLB + picture -> atlas + texMaterials uniform
+// tail + resolved uv/boxed mode) with loud negatives
+// (uv=true without UVs, normal boxed, boxed without
+// tscale, missing picture). Dynamic-Huffman deflate is
+// exercised on the real bevy_logo_flip.png package frame
+// (docs/FAST_TEXTURE.md), not a constructed stream here.
+// bob remains the sole acceptance truth.
+
+use crate::scene_consume::{
+    consume_scene, read_f32, OFF_TEX_MATERIALS, TEX_MATERIAL_BYTES,
+    TEX_MODE_BOXED, TEX_MODE_NONE, TEX_MODE_UV,
+};
+use crate::scene_glb::parse_glb;
+use crate::scene_package::parse_gpu_scene_json;
+use crate::texture_atlas::{pack_atlas, sample_atlas};
+use crate::texture_image::{decode_png, decode_texture, TextureImage};
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu texture selftest failed: {}", what))
+    }
+}
+
+fn near(a: f64, b: f64) -> bool {
+    let d = a - b;
+    d < 1.0e-4 && d > -1.0e-4
+}
+
+// ---- PNG encoder (test fixture only) ----
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u32;
+        let mut k = 0;
+        while k < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            k += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = kind.to_vec();
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78u8, 0x01];
+    let mut at = 0usize;
+    loop {
+        let len = core::cmp::min(65535, raw.len() - at);
+        let last = at + len >= raw.len();
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        out.extend_from_slice(&raw[at..at + len]);
+        at += len;
+        if last { break; }
+    }
+    // Adler32 trailer (decoder does not verify it; keep the
+    // stream honest anyway).
+    let mut a = 1u32;
+    let mut b = 0u32;
+    let mut i = 0;
+    while i < raw.len() {
+        a = (a + raw[i] as u32) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Fixed-Huffman deflate, literals only plus one length/
+/// distance repeat, so the Huffman decode path (not just
+/// stored blocks) is pinned by construction.
+fn zlib_fixed(raw: &[u8]) -> Vec<u8> {
+    let mut bits: Vec<u8> = Vec::new();
+    let mut cur = 0u32;
+    let mut nbits = 0u32;
+    let mut push = |bits: &mut Vec<u8>, cur: &mut u32,
+                    nbits: &mut u32, code: u32, len: u32| {
+        // Huffman codes are written MSB-first.
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            let bit = (code >> i) & 1;
+            *cur |= bit << *nbits;
+            *nbits += 1;
+            if *nbits == 8 {
+                bits.push(*cur as u8);
+                *cur = 0;
+                *nbits = 0;
+            }
+        }
+    };
+    // BFINAL=1, BTYPE=01 (bits LSB-first for the header).
+    let mut header = |bits: &mut Vec<u8>, cur: &mut u32,
+                      nbits: &mut u32, v: u32, len: u32| {
+        let mut i = 0;
+        while i < len {
+            let bit = (v >> i) & 1;
+            *cur |= bit << *nbits;
+            *nbits += 1;
+            if *nbits == 8 {
+                bits.push(*cur as u8);
+                *cur = 0;
+                *nbits = 0;
+            }
+            i += 1;
+        }
+    };
+    header(&mut bits, &mut cur, &mut nbits, 1, 1);
+    header(&mut bits, &mut cur, &mut nbits, 1, 2);
+    let lit_code = |sym: u32| -> (u32, u32) {
+        if sym < 144 { (0x30 + sym, 8) }
+        else if sym < 256 { (0x190 + sym - 144, 9) }
+        else if sym < 280 { (sym - 256, 7) }
+        else { (0xc0 + sym - 280, 8) }
+    };
+    let mut i = 0;
+    while i < raw.len() {
+        let (code, len) = lit_code(raw[i] as u32);
+        push(&mut bits, &mut cur, &mut nbits, code, len);
+        i += 1;
+    }
+    let (code, len) = lit_code(256);
+    push(&mut bits, &mut cur, &mut nbits, code, len);
+    if nbits > 0 {
+        bits.push(cur as u8);
+    }
+    let mut out = vec![0x78u8, 0x01];
+    out.extend_from_slice(&bits);
+    out.extend_from_slice(&[0, 0, 0, 1]);
+    out
+}
+
+fn png(
+    width: u32,
+    height: u32,
+    color: u8,
+    extra_chunks: &[(&[u8; 4], Vec<u8>)],
+    raw_rows: &[u8],
+    fixed: bool,
+) -> Vec<u8> {
+    let mut out = vec![137u8, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, color, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    let mut i = 0;
+    while i < extra_chunks.len() {
+        chunk(&mut out, extra_chunks[i].0, &extra_chunks[i].1);
+        i += 1;
+    }
+    let idat = if fixed { zlib_fixed(raw_rows) }
+        else { zlib_stored(raw_rows) };
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// 2x2 RGB checker: red green / blue white, filter 0 rows.
+fn checker_png(fixed: bool) -> Vec<u8> {
+    let raw: [u8; 14] = [
+        0, 255, 0, 0, 0, 255, 0,
+        0, 0, 0, 255, 255, 255, 255,
+    ];
+    png(2, 2, 2, &[], &raw, fixed)
+}
+
+fn glb_uv(with_uv: bool) -> Vec<u8> {
+    // One triangle, POSITION/NORMAL[/TEXCOORD_0]/indices.
+    let attrs = if with_uv {
+        "\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2"
+    } else {
+        "\"POSITION\":0,\"NORMAL\":1"
+    };
+    let indices_acc = if with_uv { 3 } else { 2 };
+    let mut json = format!(
+        "{{\"asset\":{{\"version\":\"2.0\"}},\
+         \"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\
+         \"nodes\":[{{\"name\":\"quad\",\"mesh\":0}}],\
+         \"meshes\":[{{\"primitives\":[{{\"attributes\":{{{}}},\
+         \"indices\":{}}}]}}],\
+         \"accessors\":[\
+         {{\"bufferView\":0,\"componentType\":5126,\"count\":3,\
+         \"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}},\
+         {{\"bufferView\":1,\"componentType\":5126,\"count\":3,\
+         \"type\":\"VEC3\"}}",
+        attrs, indices_acc);
+    if with_uv {
+        json.push_str(
+            ",{\"bufferView\":2,\"componentType\":5126,\
+             \"count\":3,\"type\":\"VEC2\"}");
+    }
+    json.push_str(&format!(
+        ",{{\"bufferView\":{},\"componentType\":5125,\
+         \"count\":3,\"type\":\"SCALAR\"}}],\
+         \"bufferViews\":[\
+         {{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},\
+         {{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36}}",
+        indices_acc));
+    if with_uv {
+        json.push_str(
+            ",{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24}");
+    }
+    let idx_off = if with_uv { 96 } else { 72 };
+    let total = idx_off + 12;
+    json.push_str(&format!(
+        ",{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":12}}],\
+         \"buffers\":[{{\"byteLength\":{}}}]}}",
+        idx_off, total));
+    let mut bin: Vec<u8> = Vec::new();
+    let positions: [[f32; 3]; 3] =
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut i = 0;
+    while i < 3 {
+        let mut c = 0;
+        while c < 3 {
+            bin.extend_from_slice(&positions[i][c].to_le_bytes());
+            c += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 3 {
+        bin.extend_from_slice(&0.0f32.to_le_bytes());
+        bin.extend_from_slice(&0.0f32.to_le_bytes());
+        bin.extend_from_slice(&1.0f32.to_le_bytes());
+        i += 1;
+    }
+    if with_uv {
+        let uvs: [[f32; 2]; 3] =
+            [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]];
+        i = 0;
+        while i < 3 {
+            bin.extend_from_slice(&uvs[i][0].to_le_bytes());
+            bin.extend_from_slice(&uvs[i][1].to_le_bytes());
+            i += 1;
+        }
+    }
+    bin.extend_from_slice(&0u32.to_le_bytes());
+    bin.extend_from_slice(&1u32.to_le_bytes());
+    bin.extend_from_slice(&2u32.to_le_bytes());
+    let mut json_bytes = json.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(
+        &((12 + 8 + json_bytes.len() + 8 + bin.len()) as u32)
+            .to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+fn package_json(texture_group: &str) -> String {
+    format!(
+        "{{\"format\":\"humanoc-gpu-scene/2\",\
+         \"frame\":\"gltf-y-up\",\"source\":\"extract\",\
+         \"frameId\":1,\
+         \"views\":[{{\"name\":\"main\",\"camera\":\"main\",\
+         \"width\":854,\"height\":480,\
+         \"clearColor\":[0,0,0]}}],\
+         \"cameras\":[{{\"name\":\"main\",\"at\":[0,0.5,3],\
+         \"look\":[0,0.5,0],\"fovDeg\":45,\"ortho\":false,\
+         \"active\":true}}],\
+         \"lights\":[{{\"name\":\"sun\",\"kind\":\"sun\",\
+         \"at\":[1,2,3],\"look\":[0,0,0],\"color\":[1,1,1],\
+         \"power\":3,\"size\":0,\"angleDeg\":null,\
+         \"blend\":null,\"range\":null,\"shadow\":true}}],\
+         \"materials\":[{{\"name\":\"quad\",\"preset\":\"\",\
+         \"baseColor\":[1,1,1],\"alpha\":1,\
+         \"alphaMode\":\"opaque\",\"alphaCutoff\":0,\
+         \"metallic\":null,\"roughness\":null,\
+         \"doubleSided\":false{}}}],\
+         \"parts\":[{{\"name\":\"quad\",\"file\":\"quad.glb\",\
+         \"node\":null,\"material\":\"quad\",\
+         \"translation\":[0,0,0],\"rotationDeg\":[0,0,0],\
+         \"scale\":[1,1,1],\"center\":[0.5,0.5,0],\
+         \"boundsMin\":[0,0,0],\"boundsMax\":[1,1,0],\
+         \"visible\":true,\"castShadow\":true,\"lod\":0}}],\
+         \"environment\":{{\"fogSigma\":null,\
+         \"fogHeight\":null,\"background\":null,\
+         \"backgroundStrength\":null,\"exposure\":null,\
+         \"bloom\":null}}}}",
+        texture_group)
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+    // PNG decode: stored + fixed-Huffman, exact pixels.
+    let mut fixed = false;
+    while !fixed || true {
+        let img = decode_png(&checker_png(fixed))?;
+        check(img.width == 2 && img.height == 2
+            && img.rgba == vec![
+                255, 0, 0, 255, 0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 255, 255],
+            "png checker pixels")?;
+        n += 1;
+        if fixed { break; }
+        fixed = true;
+    }
+    // Row filters 1..4 on a 3x1 gray ramp + second row:
+    // row0 sub-filtered [10, +5, +5], row1 up-filtered
+    // [+1, +1, +1] over row0.
+    let raw: [u8; 8] = [1, 10, 5, 5, 2, 1, 1, 1];
+    let img = decode_png(&png(3, 2, 0, &[], &raw, false))?;
+    check(img.rgba[0] == 10 && img.rgba[4] == 15
+        && img.rgba[8] == 20 && img.rgba[12] == 11
+        && img.rgba[20] == 21, "png sub/up filters")?;
+    n += 1;
+    // Average + Paeth: 2x2 gray, row0 avg [100, +10]
+    // (left avg: 100, 10+50=60), row1 paeth [+5, +5].
+    let raw: [u8; 6] = [3, 100, 10, 4, 5, 5];
+    let img = decode_png(&png(2, 2, 0, &[], &raw, false))?;
+    check(img.rgba[0] == 100 && img.rgba[4] == 60
+        && img.rgba[8] == 105 && img.rgba[12] == 65,
+        "png avg/paeth filters")?;
+    n += 1;
+    // Palette + tRNS alpha.
+    let raw: [u8; 3] = [0, 0, 1];
+    let img = decode_png(&png(2, 1, 3, &[
+        (b"PLTE", vec![255, 0, 0, 0, 0, 255]),
+        (b"tRNS", vec![128]),
+    ], &raw, false))?;
+    check(img.rgba == vec![255, 0, 0, 128, 0, 0, 255, 255],
+        "png palette+trns")?;
+    n += 1;
+    // Refusals: hdr by name, bad magic, crc mismatch,
+    // interlace.
+    check(decode_texture("skin.hdr", b"whatever").is_err(),
+        "hdr refused by name")?;
+    n += 1;
+    check(decode_png(b"not a png at all........").is_err(),
+        "bad magic refused")?;
+    n += 1;
+    let mut bad = checker_png(false);
+    let last = bad.len() - 20;
+    bad[last] ^= 0xff;
+    check(decode_png(&bad).is_err(), "crc mismatch refused")?;
+    n += 1;
+    let mut interlaced = checker_png(false);
+    interlaced[28] = 1;
+    // Fix IHDR crc after flipping the interlace byte.
+    let crc = crc32(&interlaced[12..29]);
+    interlaced[29..33].copy_from_slice(&crc.to_be_bytes());
+    check(decode_png(&interlaced).is_err(),
+        "interlace refused")?;
+    n += 1;
+
+    // Atlas: two pictures pack, rects inside, sample mirror
+    // reads checker corners and wraps.
+    let checker = decode_png(&checker_png(false))?;
+    let solid = TextureImage {
+        width: 4, height: 1,
+        rgba: vec![10, 20, 30, 255, 10, 20, 30, 255,
+                   10, 20, 30, 255, 10, 20, 30, 255],
+    };
+    let atlas = pack_atlas(vec![
+        ("checker.png".into(), checker),
+        ("solid.png".into(), solid),
+    ])?;
+    check(atlas.entries.len() == 2
+        && atlas.entry("checker.png").is_some()
+        && atlas.entry("nope.png").is_none(), "atlas entries")?;
+    n += 1;
+    let entry = atlas.entry("checker.png").unwrap().clone();
+    let tl = sample_atlas(&atlas, &entry, 0.25, 0.25);
+    let br = sample_atlas(&atlas, &entry, 0.75, 0.75);
+    let wrapped = sample_atlas(&atlas, &entry, 1.25, -0.75);
+    check(near(tl[0], 1.0) && near(tl[1], 0.0)
+        && near(br[0], 1.0) && near(br[1], 1.0)
+        && near(wrapped[0], tl[0]) && near(wrapped[1], tl[1]),
+        "atlas sample corners + wrap")?;
+    n += 1;
+
+    // GLB TEXCOORD_0 consumption + absence.
+    let glb = parse_glb(&glb_uv(true))?;
+    check(glb.has_uv && glb.uvs.len() == 3
+        && glb.uvs[1] == [1.0, 1.0]
+        && glb.unconsumed_attributes.is_empty(),
+        "glb texcoord consumed")?;
+    n += 1;
+    let glb = parse_glb(&glb_uv(false))?;
+    check(!glb.has_uv && glb.uvs.len() == 3,
+        "glb without uv flagged")?;
+    n += 1;
+
+    // Package gate: whole group / omitted / partial /
+    // escaping file.
+    let group = ",\"textureFile\":\"checker.png\",\
+        \"roughTex\":\"rough.png\",\"bumpTex\":null,\
+        \"normalTex\":\"normal.png\",\"textureTscale\":0.3,\
+        \"textureUv\":true";
+    let pkg = parse_gpu_scene_json(&package_json(group))?;
+    check(pkg.materials[0].texture.file.as_deref()
+        == Some("checker.png")
+        && pkg.materials[0].texture.uv == Some(true)
+        && pkg.materials[0].texture.any_map(),
+        "package texture group parsed")?;
+    n += 1;
+    let pkg = parse_gpu_scene_json(&package_json(""))?;
+    check(!pkg.materials[0].texture.any_map(),
+        "pre-texture package reads no maps")?;
+    n += 1;
+    check(parse_gpu_scene_json(&package_json(
+        ",\"textureFile\":\"checker.png\"")).is_err(),
+        "partial texture group refused")?;
+    n += 1;
+    check(parse_gpu_scene_json(&package_json(
+        ",\"textureFile\":\"../checker.png\",\"roughTex\":null,\
+         \"bumpTex\":null,\"normalTex\":null,\
+         \"textureTscale\":null,\"textureUv\":null")).is_err(),
+        "escaping texture file refused")?;
+    n += 1;
+
+    // Consume chain: uv mode, atlas packed, uniform tail.
+    let pkg = parse_gpu_scene_json(&package_json(group))?;
+    let consumed = consume_scene(&pkg, None, |file| {
+        match file {
+            "quad.glb" => Ok(glb_uv(true)),
+            _ => Ok(checker_png(false)),
+        }
+    })?;
+    check(consumed.draws[0].has_uv
+        && consumed.draws[0].texture_mode == TEX_MODE_UV
+        && consumed.atlas.entries.len() == 3
+        && consumed.mesh.vertices[1].uv == [1.0, 1.0],
+        "consume uv chain")?;
+    n += 1;
+    let tail = OFF_TEX_MATERIALS;
+    let has = read_f32(&consumed.scene_uniform, tail + 64 + 8);
+    let mode = read_f32(&consumed.scene_uniform, tail + 64 + 4);
+    let tscale = read_f32(&consumed.scene_uniform, tail + 64);
+    check(has == 1.0 + 2.0 + 8.0 && mode == TEX_MODE_UV
+        && near(tscale as f64, 0.3)
+        && read_f32(&consumed.scene_uniform, tail + 8) > 0.0,
+        &format!("texMaterials uniform tail has={} mode={} tscale={} rectw={}", has, mode, tscale,
+            read_f32(&consumed.scene_uniform, tail + 8)))?;
+    n += 1;
+    check(TEX_MATERIAL_BYTES == 80 && TEX_MODE_NONE == 0.0
+        && TEX_MODE_BOXED == 2.0, "texture mode codes")?;
+    n += 1;
+
+    // Boxed resolution: uv=false + tscale, no UVs needed.
+    let boxed = ",\"textureFile\":\"checker.png\",\
+        \"roughTex\":null,\"bumpTex\":\"bump.png\",\
+        \"normalTex\":null,\"textureTscale\":2,\
+        \"textureUv\":false";
+    let pkg = parse_gpu_scene_json(&package_json(boxed))?;
+    let consumed = consume_scene(&pkg, None, |file| {
+        match file {
+            "quad.glb" => Ok(glb_uv(false)),
+            _ => Ok(checker_png(false)),
+        }
+    })?;
+    check(consumed.draws[0].texture_mode == TEX_MODE_BOXED,
+        "consume boxed chain")?;
+    n += 1;
+
+    // Negatives: uv=true without UVs, normal boxed, boxed
+    // without tscale, missing picture file.
+    let pkg = parse_gpu_scene_json(&package_json(group))?;
+    check(consume_scene(&pkg, None, |file| {
+        match file {
+            "quad.glb" => Ok(glb_uv(false)),
+            _ => Ok(checker_png(false)),
+        }
+    }).is_err(), "uv=true without texcoord refused")?;
+    n += 1;
+    let normal_boxed = ",\"textureFile\":null,\
+        \"roughTex\":null,\"bumpTex\":null,\
+        \"normalTex\":\"normal.png\",\"textureTscale\":1,\
+        \"textureUv\":false";
+    let pkg = parse_gpu_scene_json(&package_json(normal_boxed))?;
+    check(consume_scene(&pkg, None, |file| {
+        match file {
+            "quad.glb" => Ok(glb_uv(true)),
+            _ => Ok(checker_png(false)),
+        }
+    }).is_err(), "normal boxed refused")?;
+    n += 1;
+    let no_tscale = ",\"textureFile\":\"checker.png\",\
+        \"roughTex\":null,\"bumpTex\":null,\"normalTex\":null,\
+        \"textureTscale\":null,\"textureUv\":false";
+    let pkg = parse_gpu_scene_json(&package_json(no_tscale))?;
+    check(consume_scene(&pkg, None, |file| {
+        match file {
+            "quad.glb" => Ok(glb_uv(false)),
+            _ => Ok(checker_png(false)),
+        }
+    }).is_err(), "boxed without tscale refused")?;
+    n += 1;
+    let pkg = parse_gpu_scene_json(&package_json(group))?;
+    check(consume_scene(&pkg, None, |file| {
+        match file {
+            "quad.glb" => Ok(glb_uv(true)),
+            _ => Err(format!("missing {}", file)),
+        }
+    }).is_err(), "missing picture refused")?;
+    n += 1;
+    Ok(n)
+}

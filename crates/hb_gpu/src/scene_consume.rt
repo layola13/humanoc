@@ -105,7 +105,17 @@ pub const MAX_SCENE_MATERIALS: usize = 64;
 // procedural-studio. The
 // atlas file itself rides in ConsumedScene.environment for
 // the texture-binding section; it has no uniform face.
-pub const SCENE_UNIFORM_BYTES: usize = 1120 + 64 * 64 + 48;
+//   5264 texMaterials 64 x 80B (texture pipeline, line 2):
+//                baseRect, roughRect, bumpRect, normalRect
+//                (atlas uv rects, zero when unstated),
+//                params tscale|0, mode (0 none / 1 uv /
+//                2 boxed, resolved per part in consume),
+//                has flags base+2*rough+4*bump+8*normal, 0
+// Texture slots append after envIbl so every existing
+// offset is unchanged; the atlas pixels ride in
+// ConsumedScene.atlas for the binding-2 sampler upload.
+pub const SCENE_UNIFORM_BYTES: usize =
+    1120 + 64 * 64 + 48 + 64 * 80;
 pub const OFF_COUNTS: usize = 0;
 pub const OFF_CLEAR: usize = 16;
 pub const OFF_ENV: usize = 32;
@@ -114,6 +124,12 @@ pub const SCENE_LIGHT_BYTES: usize = 64;
 pub const OFF_MATERIALS: usize = 1120;
 pub const SCENE_MATERIAL_BYTES: usize = 64;
 pub const OFF_ENV_IBL: usize = 1120 + 64 * 64;
+pub const OFF_TEX_MATERIALS: usize = 1120 + 64 * 64 + 48;
+pub const TEX_MATERIAL_BYTES: usize = 80;
+/// Resolved texture mapping modes (uniform params.y).
+pub const TEX_MODE_NONE: f32 = 0.0;
+pub const TEX_MODE_UV: f32 = 1.0;
+pub const TEX_MODE_BOXED: f32 = 2.0;
 
 #[derive(Drop, Clone, Debug)]
 pub struct SceneDraw {
@@ -132,6 +148,11 @@ pub struct SceneDraw {
     pub node_instances: usize,
     pub node_transform_applied: bool,
     pub unconsumed_attributes: Vec<String>,
+    /// Every primitive of the part GLB carried TEXCOORD_0.
+    pub has_uv: bool,
+    /// Resolved texture mapping for this draw's material
+    /// (TEX_MODE_*; bob uv= semantics, see consume_scene).
+    pub texture_mode: f32,
 }
 
 #[derive(Drop)]
@@ -148,6 +169,9 @@ pub struct ConsumedScene {
     pub mvp_uniform: Vec<u8>,
     pub scene_uniform: Vec<u8>,
     pub environment: SceneEnvironment,
+    /// Packed texture atlas (1x1 white when no material
+    /// states a map; binding 2 upload in scene_setup).
+    pub atlas: crate::texture_atlas::TextureAtlas,
     pub fog_plan: FogPassPlan,
     pub light_count: usize,
     pub material_count: usize,
@@ -361,7 +385,60 @@ pub fn fog_environment(env: &SceneEnvironment) -> FogEnvironmentInput {
     }
 }
 
+/// Pack the texMaterials uniform tail (layout above) into
+/// an already-packed scene uniform: atlas rect per stated
+/// channel (zero rect + has-flag 0 when unstated, the
+/// fragment branches on the flag), tscale verbatim (0 when
+/// unstated), resolved mode per material. A stated file
+/// missing from the atlas is a gate breach, loud.
+pub fn pack_texture_tail(
+    buf: &mut [u8],
+    package: &GpuScenePackage,
+    atlas: &crate::texture_atlas::TextureAtlas,
+    modes: &[f32],
+) -> Result<(), String> {
+    if buf.len() != SCENE_UNIFORM_BYTES {
+        return Err(err("scene uniform size mismatch in texture tail"));
+    }
+    let mut i = 0;
+    while i < package.materials.len() {
+        let tex = &package.materials[i].texture;
+        let base = OFF_TEX_MATERIALS + i * TEX_MATERIAL_BYTES;
+        let files = tex.files();
+        let mut has = 0.0f32;
+        let mut f = 0;
+        while f < files.len() {
+            let rect = match files[f] {
+                Some(file) => {
+                    has += (1u32 << f) as f32;
+                    match atlas.entry(file.as_str()) {
+                        Some(entry) => entry.rect,
+                        None => return Err(format!(
+                            "gpu scene consume: texture {} stated \
+                             but not in atlas (gate breach)", file)),
+                    }
+                }
+                None => [0.0, 0.0, 0.0, 0.0],
+            };
+            put_vec4(buf, base + f * 16, rect);
+            f += 1;
+        }
+        let mode = if i < modes.len() && modes[i] >= 0.0 {
+            modes[i]
+        } else {
+            TEX_MODE_NONE
+        };
+        put_vec4(buf, base + 64, [
+            match tex.tscale { Some(t) => t as f32, None => 0.0 },
+            mode, has, 0.0,
+        ]);
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Consume one package. `glb_for` supplies GLB bytes per part
+/// file or texture picture file
 /// file (probe_main reads beside scene.json; selftest feeds
 /// constructed bytes) -- a missing/unreadable part is the
 /// caller's loud error, never a bounds proxy here.
@@ -410,6 +487,44 @@ where
     let aspect = view.width as f64 / view.height as f64;
     let mvp_uniform = camera.uniform_bytes(aspect, &Mat4::identity())?;
 
+    // Texture atlas: every distinct picture file the
+    // materials state, read beside the package through the
+    // same supplier as part GLBs, decoded and packed once.
+    // A missing/undecodable picture refuses here naming the
+    // file -- never a grey stand-in map.
+    let mut atlas_images: Vec<(
+        String, crate::texture_image::TextureImage,
+    )> = Vec::new();
+    let mut mi = 0;
+    while mi < package.materials.len() {
+        let files = package.materials[mi].texture.files();
+        let mut f = 0;
+        while f < files.len() {
+            if let Some(file) = files[f] {
+                let mut known = false;
+                let mut k = 0;
+                while k < atlas_images.len() {
+                    if atlas_images[k].0.as_str() == file.as_str() {
+                        known = true;
+                    }
+                    k += 1;
+                }
+                if !known {
+                    let bytes = glb_for(file.as_str())?;
+                    let image = crate::texture_image::decode_texture(
+                        file.as_str(), &bytes)?;
+                    atlas_images.push((file.clone(), image));
+                }
+            }
+            f += 1;
+        }
+        mi += 1;
+    }
+    let atlas = crate::texture_atlas::pack_atlas(atlas_images)?;
+    // Resolved mapping mode per material (TEX_MODE_*),
+    // filled as parts are consumed; -1 = not yet resolved.
+    let mut tex_modes = vec![-1.0f32; package.materials.len()];
+
     let mut mesh = Mesh { vertices: Vec::new(), indices: Vec::new() };
     let mut draws: Vec<SceneDraw> = Vec::new();
     let mut invisible_parts = 0usize;
@@ -436,6 +551,59 @@ where
                 Some(n) => Some(n.as_str()),
                 None => None,
             })?;
+        // Texture mapping resolution (bob mat(uv=)
+        // semantics): uv=true needs TEXCOORD_0 on every
+        // primitive, uv=false forces boxed, unstated takes
+        // UV when present else boxed. normal_tex needs UV
+        // (bob fails loudly otherwise, probed); boxed
+        // without tscale refuses (bob's default tile is
+        // unprobed, never invented here). Parts sharing one
+        // material must resolve to the same mode.
+        let tex = &material.texture;
+        let texture_mode = if !tex.any_map() {
+            TEX_MODE_NONE
+        } else {
+            let mode = match tex.uv {
+                Some(true) => {
+                    if !glb.has_uv {
+                        return Err(format!(
+                            "gpu scene consume: part {} states \
+                             texture uv=true but its GLB carries \
+                             no TEXCOORD_0 on every primitive",
+                            part.name));
+                    }
+                    TEX_MODE_UV
+                }
+                Some(false) => TEX_MODE_BOXED,
+                None => if glb.has_uv {
+                    TEX_MODE_UV
+                } else {
+                    TEX_MODE_BOXED
+                },
+            };
+            if tex.normal.is_some() && mode != TEX_MODE_UV {
+                return Err(format!(
+                    "gpu scene consume: part {} states normal_tex \
+                     but mapping resolves boxed; bob normal maps \
+                     need a UV part", part.name));
+            }
+            if mode == TEX_MODE_BOXED && tex.tscale.is_none() {
+                return Err(format!(
+                    "gpu scene consume: part {} boxed texture \
+                     mapping without tscale; bob default tile \
+                     unprobed, refusing to invent one",
+                    part.name));
+            }
+            mode
+        };
+        if tex_modes[material_index] < 0.0 {
+            tex_modes[material_index] = texture_mode;
+        } else if tex_modes[material_index] != texture_mode {
+            return Err(format!(
+                "gpu scene consume: material {} shared by parts \
+                 resolving to different texture modes (uv vs \
+                 boxed); split the material", material.name));
+        }
         let rot = euler_matrix(part.rotation_deg);
         let mut part_mesh = Mesh {
             vertices: Vec::new(), indices: Vec::new(),
@@ -481,6 +649,7 @@ where
                 color: [material.base_color.0 as f32,
                     material.base_color.1 as f32,
                     material.base_color.2 as f32],
+                uv: glb.uvs[v],
             });
             v += 1;
         }
@@ -534,6 +703,8 @@ where
             node_instances: glb.node_instances,
             node_transform_applied: glb.node_transform_applied,
             unconsumed_attributes: glb.unconsumed_attributes.clone(),
+            has_uv: glb.has_uv,
+            texture_mode,
         });
         p += 1;
     }
@@ -542,8 +713,10 @@ where
     }
     mesh.validate()?;
 
-    let scene_uniform = pack_scene_uniform(
+    let mut scene_uniform = pack_scene_uniform(
         package, view.clear_color, draws.len())?;
+    pack_texture_tail(&mut scene_uniform, package, &atlas,
+        &tex_modes)?;
     let fog_plan = resolve_fog_pass(
         &fog_environment(&package.environment),
         &FogPresentation::defaults(),
@@ -564,6 +737,7 @@ where
         mvp_uniform,
         scene_uniform,
         environment: package.environment.clone(),
+        atlas,
         fog_plan,
         light_count: package.lights.len(),
         material_count: package.materials.len(),
