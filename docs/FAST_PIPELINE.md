@@ -34,7 +34,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | 桶 | 例数 | 例 | 去光追形态 | 状态 |
 |---|---|---|---|---|
 | fog-inscatter | 5 | volumetric_fog, fog, fog_volumes, scrolling_fog, playcanvas_volumetric_fog_shafts | 确定性步进+屏幕空间 raymarch（FOG_CHANNEL 定版） | GPU 探针/场景包深度/per-light quad/反射段已真跑（线1/2/7）；shadow atlas 生产者、双边上采样、场景合成进 fast 帧未落 |
-| reflection | 7 | ssr, reflection_probes, pccm, rotate_environment_map, playcanvas_welcome, playcanvas_car, solari_reflections | SSR 屏幕空间 raymarch + planar 反射相机 + probe cubemap | 本节首切片：SSR CPU 参考+探针（tools/fast_probe.ml）；GPU pass/planar/probe 未落 |
+| reflection | 7 | ssr, reflection_probes, pccm, rotate_environment_map, playcanvas_welcome, playcanvas_car, solari_reflections | SSR 屏幕空间 raymarch + planar 反射相机 + probe cubemap | SSR GPU pass 已真跑（线3，hb_gpu ssr_*，--ssr 探针）；planar/probe 未落 |
 | fast-denoise-artifact | 3 | pan_orbit_camera_cad, pan_orbit_camera_custom_input_plugin, skybox | fast 绘制内 denoise 伪影（白方块/暗三角），非缺效果 | blocked：bob fast 内部，无仓内开关；GPU fast 路径自有 AA（TAA/FXAA）绕开 |
 | shadow | 2 | shadow_caster_receiver, light_textures | shadow atlas + PCF（PlayCanvas 软盒 PCF5 形） | atlas 采样契约已落（fog 线）；atlas 生产者（阴影渲染 pass）未落；gobo alpha 贴图进 atlas 未落 |
 | ao | 1 | ssao | 屏幕空间 AO（半分辨率+双边上采样） | 半分辨率 AO GPU 真跑（线8，§6）；双边上采样/场景 G-buffer 生产者未落 |
@@ -53,7 +53,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | 1 | shadow atlas | 每灯 slot 渲染深度，PCF/螺旋单 tap 采样 | atlas | 采样契约落、生产者未落 |
 | 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑（解析雾标志清零形） |
 | 3 | planar 反射 | 反射相机重渲镜面面（welcome/car 地面） | 半 | 未落 |
-| 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | CPU 参考+探针落（本节），GPU 未落 |
+| 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | GPU pass 真跑（线3）：32 步+4 二分精修、thickness 拒穿、edge fade、Schlick Fresnel、5-tap roughness blur、env 回退，SwiftShader 854x480 三案例（wall-hit/sky-env/thin-reject）mirror mean err 0.000B、wall bad px 23、复跑逐字节一致；探针 G-buffer 为 CPU 上传，场景包 depth/normal 生产者链入未落，半分辨率/mask 调度未落 |
 | 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
 | 6 | 雾 raymarch | 主 pass + per-light quad + 独立 composite（FOG_CHANNEL §5） | 半 | GPU 探针链落，场景合成残余见 FOG_CHANNEL §13 |
 | 7 | 透明/玻璃 | 前向 alpha，折射用屏幕空间偏移近似 | 全 | 包 draw blend 残余登记 |
@@ -106,9 +106,14 @@ jitter（IGN/黄金比轮换），同输入同输出可探针。
 
 ## 5. Blocked / 残余（如实登记）
 
-- GPU SSR pass 未落：需 depth+normal G-buffer 喂
-  origin/dir、roughness blur mip 链、与 env 回退合成；
-  CPU 参考是算术真相，不冒充 GPU 已接通。
+- GPU SSR pass 已落（线3，hb_gpu ssr_pass/ssr_spirv/
+  ssr_pipeline/ssr_frame，probe --ssr）：depth+normal
+  G-buffer 喂 origin/dir、env 回退合成真跑；残余：
+  G-buffer 生产者是 CPU 上传探针场景（场景包几何
+  depth/normal 链入未落）、roughness blur 是 5-tap
+  十字近似非 mip 链、半分辨率/mask 调度未落、
+  refine 在 loop 后一次（CPU loop 内精修失败续 march，
+  GPU 回退 env，登记偏差，mirror 门钉净效应）。
 - planar 反射相机、probe cubemap、SSAO 上采样与场景
   G-buffer 生产者（§6）、SSS wrap、
   LTC area 高光、TAA/FXAA 执行、shadow atlas 生产者

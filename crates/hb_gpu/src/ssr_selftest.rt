@@ -1,0 +1,210 @@
+// hb_gpu::ssr_selftest — pure checks for the fast SSR
+// pass (line3): contract pins, Fresnel/edge endpoints,
+// analytic wall hit (march_cpu vs z=10 plane), sky miss,
+// thickness reject, determinism, uniform layout, CPU-
+// mirror case gates at small size (floor-red separation
+// holds without a device), SPIR-V pin, negative probes.
+// No Vulkan call; the device path is --ssr.
+
+use crate::fog_upsample::abs_f32;
+use crate::shader::validate_spirv;
+use crate::ssr_pass::*;
+use crate::ssr_spirv::{SSR_FRAGMENT_SPIRV, SSR_WORDS};
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu ssr selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    abs_f32(a - b) < eps
+}
+
+fn f32_at(bytes: &[u8], off: usize) -> f32 {
+    let bits = (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // Contract pins (FAST_PIPELINE budget: 32 steps,
+    // half-res 25% mask < 1M samples/frame).
+    check(SSR_STEPS == 32, "steps pin")?;
+    n += 1;
+    check(near(ssr_step_len(), 0.9375, 1e-6), "step len pin")?;
+    n += 1;
+    check(
+        near(ssr_thickness(), ssr_step_len(), 1e-6),
+        "thickness floored at one step",
+    )?;
+    n += 1;
+    check(
+        427 * 240 / 4 * SSR_STEPS < 1_000_000,
+        "march sample budget < 1M",
+    )?;
+    n += 1;
+    check(
+        SSR_BINDING_UNIFORM == 0
+            && SSR_BINDING_SCENE == 1
+            && SSR_BINDING_DEPTH == 2
+            && SSR_BINDING_NORMAL == 3,
+        "bindings registered",
+    )?;
+    n += 1;
+
+    // Fresnel / edge endpoints (fast_probe pins).
+    check(near(fresnel(0.04, 1.0), 0.04, 1e-6), "fresnel normal = F0")?;
+    n += 1;
+    check(near(fresnel(0.04, 0.0), 1.0, 1e-6), "fresnel grazing = 1")?;
+    n += 1;
+    check(edge_weight(0.0, 0.0) == 1.0, "edge centre = 1")?;
+    n += 1;
+    check(
+        edge_weight(0.0, 0.0) > edge_weight(0.9, 0.0)
+            && edge_weight(0.9, 0.0) > edge_weight(0.99, 0.0),
+        "edge fade monotonic",
+    )?;
+    n += 1;
+    check(
+        edge_weight(1.0, 0.0) == 0.0 && edge_weight(1.2, 0.0) == 0.0,
+        "edge fade zero at/outside border",
+    )?;
+    n += 1;
+
+    // Analytic march: floor origin (0,-1,5), reflected
+    // dir from view (0,-0.2,1) about up; wall case hits
+    // near z=10 (hit uv maps back to ndc, z from ray).
+    let scene = ssr_scene(854, 480)?;
+    let origin = [0.0, -1.0, 5.0];
+    let view_len = (0.2f32 * 0.2 + 1.0).sqrt();
+    let dir = [0.0, 0.2 / view_len, 1.0 / view_len];
+    match march_cpu(&scene, &SSR_CASES[0], origin, dir) {
+        Some((uv, steps)) => {
+            check(steps <= SSR_STEPS, "wall hit within step budget")?;
+            n += 1;
+            // Hit point z: uv -> ndc_y, ray y/z relation
+            // y = -1 + dir_y*t, z = 5 + dir_z*t, ndc_y=y/z.
+            let ndc_y = 1.0 - uv[1] * 2.0;
+            let t = (ndc_y * 5.0 + 1.0) / (dir[1] - ndc_y * dir[2]);
+            let hit_z = 5.0 + dir[2] * t;
+            check(
+                near(hit_z, SSR_WALL_Z, 0.6),
+                "wall hit z ~ analytic 10",
+            )?;
+            n += 1;
+        }
+        None => {
+            check(false, "wall hit exists")?;
+        }
+    }
+    // Sky miss and thin-reject (thickness negative probe).
+    check(
+        march_cpu(&scene, &SSR_CASES[1], origin, dir).is_none(),
+        "sky miss to env",
+    )?;
+    n += 1;
+    check(
+        march_cpu(&scene, &SSR_CASES[2], origin, dir).is_none(),
+        "thickness rejects thin wall",
+    )?;
+    n += 1;
+    // Toward-camera ray never hits.
+    check(
+        march_cpu(&scene, &SSR_CASES[0], origin, [0.0, 0.5, -1.0])
+            .is_none(),
+        "toward-camera miss",
+    )?;
+    n += 1;
+    // Determinism: identical inputs, identical hit.
+    check(
+        march_cpu(&scene, &SSR_CASES[0], origin, dir)
+            == march_cpu(&scene, &SSR_CASES[0], origin, dir),
+        "march deterministic",
+    )?;
+    n += 1;
+
+    // Uniform layout: 32B, fields in registered order.
+    let uniform = pack_ssr_uniform();
+    check(uniform.len() == SSR_UNIFORM_BYTES, "uniform 32B")?;
+    n += 1;
+    check(near(f32_at(&uniform, 0), ssr_step_len(), 1e-6), "uniform step")?;
+    n += 1;
+    check(
+        near(f32_at(&uniform, 4), ssr_thickness(), 1e-6),
+        "uniform thickness",
+    )?;
+    n += 1;
+    check(near(f32_at(&uniform, 28), 32.0, 1e-6), "uniform steps")?;
+    n += 1;
+
+    // CPU-mirror case gates at small size: mirror vs
+    // itself is exact, floor-red separation is the claim.
+    let small = ssr_scene(256, 144)?;
+    let mut metrics: [SsrMetrics; 3] = [SsrMetrics {
+        mean_err_bytes: 0.0,
+        max_err_bytes: 0.0,
+        bad_pixels: 0,
+        floor_red: 0.0,
+    }; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let bytes = cpu_ssr_bytes(&small, &SSR_CASES[i]);
+        check(
+            bytes.len() == (small.width * small.height * 4) as usize,
+            "mirror frame size",
+        )?;
+        n += 1;
+        metrics[i] = metrics_of(&small, &bytes, &bytes)?;
+        check(metrics[i].mean_err_bytes == 0.0, "mirror self exact")?;
+        n += 1;
+        i += 1;
+    }
+    verify_ssr_cases(&small, &metrics)?;
+    n += 1;
+    // Mirror determinism byte-for-byte.
+    check(
+        cpu_ssr_bytes(&small, &SSR_CASES[0])
+            == cpu_ssr_bytes(&small, &SSR_CASES[0]),
+        "mirror deterministic",
+    )?;
+    n += 1;
+
+    // SPIR-V pin + structure.
+    check(
+        SSR_FRAGMENT_SPIRV.len() == SSR_WORDS,
+        "spirv word count pin",
+    )?;
+    n += 1;
+    validate_spirv(SSR_FRAGMENT_SPIRV, "ssr")?;
+    n += 1;
+
+    // Negative probes: bad params/size refused loudly.
+    check(validate_ssr(0, 30.0, 0.5, 0.15).is_err(), "steps 0 refused")?;
+    n += 1;
+    check(
+        validate_ssr(32, -1.0, 0.5, 0.15).is_err(),
+        "max_distance refused",
+    )?;
+    n += 1;
+    check(
+        validate_ssr(32, 30.0, 0.0, 0.15).is_err(),
+        "thickness refused",
+    )?;
+    n += 1;
+    check(
+        validate_ssr(32, 30.0, 0.5, 0.0).is_err(),
+        "edge_fade refused",
+    )?;
+    n += 1;
+    check(ssr_scene(32, 32).is_err(), "tiny size refused")?;
+    n += 1;
+
+    Ok(n)
+}
