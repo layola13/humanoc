@@ -7,19 +7,22 @@
    to a hidden r=0.1 sphere (GRAY_300, anisotropy_strength 1,
    anisotropy_rotation 0.5). Camera bevy (-0.4,0,0) -> origin,
    ScreenSpaceTransmission. Bevy Y-up (x,y,z) -> humanoc Z-up
-   (x,-z,y); the lamp is rebuilt procedurally at ~10x scale
-   (brushed-metal barn shade, glass bulb, glowing filament, stem
-   and base) and the Q-alternate sphere is shown beside it, since
+   (x,-z,y); Asset audit B (2026-12-31): the lamp is the
+   TRUE AnisotropyBarnLamp glTF (pinned fetch size+md5,
+   never committed; copyright in glTF: (c) 2023 Wayfair,
+   model/textures Eric Chadwick, CC BY 4.0), 3 nodes
+   preset=gltf at 7x beside the Q-alternate sphere, since
    a static rig=none project has no keyboard toggles.
    Run: (cd examples/anisotropy && ocaml gen.ml)
-   Project form carries only material preset+colour, so
-   anisotropy is expressed by the brushed_steel preset (bob's
-   brushed-metal/aniso look); numeric anisotropy_strength /
-   rotation / texture, the glTF asset, env-map/skybox ktx2 and
-   UI text are blocked / excluded, registered in
-   anisotropy.humanoc. Parts are GLB (AGENTS.md default), written
+   KHR anisotropy (strength/rotation/ktx2 texture) and
+   ktx2 normal/ORM pictures are blocked in bob: derived
+   glTF drops those references (see write_derived_lamp),
+   geometry + basecolor jpeg stay true; sphere keeps
+   brushed_steel preset. Env-map/skybox ktx2 + UI text
+   blocked/excluded, registered in anisotropy.humanoc. Parts are GLB (AGENTS.md default), written
    via tools/glb.ml; run with cwd = this directory. *)
 #use "../../tools/glb.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let pi = acos (-1.)
 
@@ -105,57 +108,70 @@ let sphere cx cy cz r segs rings =
   done;
   (verts, List.rev !faces)
 
-(* Barn shade: flared cone/dome shell, outer profile up then inner
-   profile back down so the underside is visible. Lamp axis x=-0.55. *)
-let shade_profile =
-  [
-    (0.98, 1.55);
-    (0.94, 1.72);
-    (0.82, 1.95);
-    (0.64, 2.18);
-    (0.44, 2.38);
-    (0.30, 2.52);
-    (0.24, 2.66);
-    (0.24, 2.78);
-    (0.19, 2.78);
-    (0.19, 2.62);
-    (0.26, 2.48);
-    (0.40, 2.34);
-    (0.60, 2.14);
-    (0.78, 1.92);
-    (0.90, 1.70);
-    (0.93, 1.55);
-    (0.98, 1.55);
-  ]
-
-(* Stem + weighted base as one lathe. *)
-let stand_profile =
-  [
-    (0.0, 0.0);
-    (0.62, 0.0);
-    (0.62, 0.10);
-    (0.40, 0.20);
-    (0.14, 0.28);
-    (0.09, 0.40);
-    (0.09, 2.55);
-    (0.22, 2.62);
-    (0.22, 2.80);
-    (0.0, 2.80);
-  ]
-
-(* Socket collar between stem top and shade neck. *)
-let socket_profile =
-  [ (0.21, 2.30); (0.21, 2.62); (0.12, 2.66); (0.12, 2.30); (0.21, 2.30) ]
+(* Derived glTF: upstream node names contain spaces
+   ("Lamp Metal" etc.), which the project @node token
+   rejects, and LampMetal references ktx2 normal/ORM/
+   anisotropy pictures bob cannot read (verify fail-closed
+   on left-out pictures, probed). Derived copy renames
+   nodes spaceless and drops only the ktx2 texture
+   references + anisotropy/clearcoat extensions; geometry,
+   materials and the basecolor jpeg stay upstream-true
+   (byte-identical copy named .png: build staging copies
+   only .png/.hdr pictures beside the extract, bob sniffs
+   the JPEG content; probed verify ok).
+   KHR anisotropy itself is blocked in bob (registered). *)
+let write_derived_lamp dir =
+  let src = Filename.concat dir "AnisotropyBarnLamp.gltf" in
+  let ic = open_in src in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  let s = List.fold_left (fun s (a, b) ->
+    let la = String.length a in
+    let buf = Buffer.create (String.length s) in
+    let rec go i =
+      if i >= String.length s then ()
+      else if i + la <= String.length s
+              && String.sub s i la = a then
+        (Buffer.add_string buf b; go (i + la))
+      else (Buffer.add_char buf s.[i]; go (i + 1)) in
+    go 0; Buffer.contents buf) s
+    [ ("Lamp Metal", "LampMetal");
+      ("Lamp Filament", "LampFilament");
+      ("Lamp Glass", "LampGlass");
+      ("AnisotropyBarnLamp_basecolor.jpeg",
+       "AnisotropyBarnLamp_basecolor.png");
+      (",\n        \"metallicRoughnessTexture\": {\n          \"index\": 1\n        }", "");
+      (",\n      \"normalTexture\": {\n        \"index\": 0\n      }", "");
+      (",\n      \"occlusionTexture\": {\n        \"index\": 1\n      }", "");
+      ("      \"extensions\": {\n        \"KHR_materials_anisotropy\": {\n          \"anisotropyStrength\": 1,\n          \"anisotropyRotation\": 0,\n          \"anisotropyTexture\": {\n            \"index\": 3\n          }\n        },\n        \"KHR_materials_clearcoat\": {\n          \"clearcoatFactor\": 0.25,\n          \"clearcoatRoughnessFactor\": 0.15,\n          \"clearcoatNormalTexture\": {\n            \"index\": 0\n          }\n        }\n      }\n", "") ] in
+  let oc = open_out
+      (Filename.concat dir "AnisotropyBarnLamp_derived.gltf") in
+  output_string oc s; close_out oc;
+  let ic = open_in_bin
+      (Filename.concat dir "AnisotropyBarnLamp_basecolor.jpeg") in
+  let jpg = really_input_string ic (in_channel_length ic) in
+  close_in ic;
+  let oc = open_out_bin
+      (Filename.concat dir "AnisotropyBarnLamp_basecolor.png") in
+  output_string oc jpg; close_out oc
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
   let write name (verts, faces) = write_mesh (dir ^ "/" ^ name) verts faces in
-  write "lamp_shade.glb" (lathe (-0.55) 0. shade_profile 64);
-  write "lamp_stand.glb" (lathe (-0.55) 0. stand_profile 48);
-  write "lamp_socket.glb" (lathe (-0.55) 0. socket_profile 32);
-  (* glass bulb hanging below the shade rim, filament inside *)
-  write "lamp_bulb.glb" (sphere (-0.55) 0. 1.38 0.30 40 28);
-  write "lamp_filament.glb" (sphere (-0.55) 0. 1.38 0.10 24 16);
+  Bevy_asset.fetch "assets/models/AnisotropyBarnLamp"
+    [ ("AnisotropyBarnLamp.gltf", 6813,
+       "6a66dd53b4fc59d95640dd83be8fc22a");
+      ("AnisotropyBarnLamp.bin", 409580,
+       "ab2a0937ffebb31948f25412590e92d7");
+      ("AnisotropyBarnLamp_basecolor.jpeg", 259889,
+       "60813f6d9cd3ae14d9b28faa278a46c3");
+      ("AnisotropyBarnLamp_normalbump.ktx2", 56297,
+       "98e9a582a2d84b94326aaaeb3b84bbf2");
+      ("AnisotropyBarnLamp_occlusionroughnessmetal.ktx2", 291027,
+       "4effdd713df2e3b5b0a6935398c1f781");
+      ("AnisotropyBarnLamp_anisotropy.ktx2", 150304,
+       "9d3f6edaff6a27a7547952eb3b2c806f") ];
+  write_derived_lamp dir;
   (* Q-alternate anisotropic sphere, GRAY_300, shown beside lamp *)
   write "aniso_sphere.glb" (sphere 1.15 0. 1.05 0.72 56 40);
   (* floor disc to catch the brushed highlights' context *)
@@ -168,24 +184,21 @@ let () =
      # under a rotating directional light (illuminance 3000), plus\n\
      # the Q-alternate r=0.1 GRAY_300 sphere (anisotropy_strength\n\
      # 1, anisotropy_rotation 0.5) shown beside the lamp because a\n\
-     # static project has no toggles. Lamp rebuilt procedurally at\n\
-     # ~10x scale: brushed barn shade, glass bulb, glowing\n\
-     # filament, stem+base. Bevy Y-up mapped to humanoc Z-up:\n\
-     # (x,y,z)->(x,-z,y); camera reframed front-on for the pair.\n\
-     # Approximations / blocked (project form = preset+colour only):\n\
-     # - numeric anisotropy_strength/rotation and the anisotropy\n\
-     #   texture (KHR_materials_anisotropy): no project form (bob\n\
-     #   mat aniso= is not reachable); brushed_steel preset is the\n\
-     #   brushed-metal anisotropic look for shade and sphere.\n\
-     # - AnisotropyBarnLamp.gltf asset + basecolor/normal/ORM ktx2\n\
-     #   textures: glTF/texture blocked, geometry approximated.\n\
+     # static project has no toggles. Asset audit B: TRUE\n\
+     # AnisotropyBarnLamp glTF 3 nodes preset=gltf at 7x\n\
+     # (pinned fetch size+md5, never committed; (c) 2023\n\
+     # Wayfair / Eric Chadwick CC BY 4.0 in glTF copyright).\n\
+     # Derived glTF: spaceless node names, ktx2 normal/ORM/\n\
+     # anisotropy references dropped (bob cannot read ktx2,\n\
+     # verify fail-closed probed); geometry + basecolor jpeg\n\
+     # true. KHR anisotropy blocked; sphere brushed_steel.\n\
      # - Space light cycling (directional/point/pisa env-map +\n\
      #   skybox ktx2), Enter anisotropy toggle, Q scene swap, help\n\
      #   text UI: interactive/UI, blocked/excluded; directional\n\
      #   mode fixed at t=0, bevy light (3,4,0) -> sun dir\n\
      #   (-0.6,0,-0.8), illuminance 3000 calibrated to bob sun.\n\
-     # - ScreenSpaceTransmission: post-process, blocked; bulb uses\n\
-     #   glass preset, filament neon preset + warm point light.\n\
+     # - ScreenSpaceTransmission: post-process, blocked;\n\
+     #   warm point light at true filament position.\n\
      # Regenerate: (cd examples/anisotropy && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/anisotropy/anisotropy.humanoc \\\n\
@@ -200,15 +213,18 @@ let () =
      camera=0.1,-6.2,1.7:0.1,0,1.25:40\n\
      light=sun:-0.6,0,-0.8:1,1,1:2.2\n\
      light=area:0,-5,3.2:0,0,1.2:0.95,0.97,1:260:7,4\n\
-     light=point:-0.55,0,1.38:1,0.75,0.45:6:0.05\n\
+     light=point:-0.56,-0.13,0.52:1,0.75,0.45:6:0.05\n\
      background=0.169,0.173,0.184:2.5\n\
      exposure=0.2\n\
+     asset=AnisotropyBarnLamp.bin\n\
+     asset=AnisotropyBarnLamp_basecolor.png\n\
      part=floor:floor.glb:matte:0.32,0.33,0.36\n\
-     part=lamp_shade:lamp_shade.glb:brushed_steel:0.45,0.47,0.5\n\
-     part=lamp_stand:lamp_stand.glb:steel:0.3,0.31,0.34\n\
-     part=lamp_socket:lamp_socket.glb:brass:0.72,0.55,0.28\n\
-     part=lamp_bulb:lamp_bulb.glb:glass:1,0.92,0.78\n\
-     part=lamp_filament:lamp_filament.glb:neon:1,0.72,0.35\n\
+     part=lamp_metal:AnisotropyBarnLamp_derived.gltf@LampMetal:gltf:1,1,1\n\
+     transform=lamp_metal;pos=-0.49,0.79,1.54;scale=7,7,7\n\
+     part=lamp_filament:AnisotropyBarnLamp_derived.gltf@LampFilament:gltf:1,1,1\n\
+     transform=lamp_filament;pos=-0.49,0.79,1.54;scale=7,7,7\n\
+     part=lamp_glass:AnisotropyBarnLamp_derived.gltf@LampGlass:gltf:1,1,1\n\
+     transform=lamp_glass;pos=-0.49,0.79,1.54;scale=7,7,7\n\
      part=aniso_sphere:aniso_sphere.glb:brushed_steel:0.82,0.84,0.86\n";
   close_out oc;
-  Printf.printf "anisotropy: lamp + sphere + anisotropy.humanoc written\n"
+  Printf.printf "anisotropy: true lamp + sphere + anisotropy.humanoc written\n"
