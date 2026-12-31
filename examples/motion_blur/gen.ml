@@ -60,7 +60,10 @@ let finish header filename =
   let oc = open_out (Filename.concat dir filename) in
   output_string oc header;
   List.iter (fun (name, preset, colour) ->
-    Printf.fprintf oc "part=%s:%s.glb:%s:%s\n" name name preset colour)
+    let bone =
+      if String.length name >= 5 && String.sub name 0 5 = "car0_" then ""
+      else ":world" in
+    Printf.fprintf oc "part=%s:%s.glb:%s:%s%s\n" name name preset colour bone)
     (List.rev !parts);
   for i = 0 to 19 do
     for w = 0 to 3 do
@@ -193,7 +196,11 @@ schema=humanoc-project/1
 character_id=44
 topology=bevy-motion-blur/1
 params_hash=motion_blur
-rig=none
+rig=custom
+bone=world:-:3.19,-6.64,-0.59:3.19,-6.64,0.41
+clip=chase
+clipdecl=chase:5
+clippose=chase:world:0,0,0:0,0,-60
 camera=%s:%s:57.3
 light=sun:-1,1,-0.7:1,1,1:1.5
 light=point:%.3f,%.3f,4:1,1,1:150:0
@@ -204,7 +211,7 @@ ground=false
   (* ground + sky backdrop *)
   let g = new_mesh () in
   box g (move (0., -0.66, 0.) ident) (80., 0.02, 80.);
-  add_part "ground" "matte" "0.74,0.68,0.56" g;
+  add_part "ground" "matte" "0.62,0.62,0.62" g;
   (* cars *)
   let colours =
     [| "1,0,0"; "1,1,0"; "0.02,0.02,0.02"; "0,0,1";
