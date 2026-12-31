@@ -457,3 +457,14 @@ solari 86→90，本地 bob 854×480 重渲入 png/（Extract
 硬伤线2 skinned 碎片（2026-12-30）：gltf_gltf_skinned_mesh / custom_skinned_mesh 根因为 bob 自动权重梯度集中关节且左右不对称（探针权重实测），旧图条带撕成缺口块/蝴蝶结；SimpleSkin 改 bend0..bend3 四骨链分级累计 ±90，custom 改 41 行细分 + 三条旋转条四骨链，折/扭/弯连续。本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x2，相似度维持 91/90±5（docs/SIMILARITY.md）；精确 JOINTS/WEIGHTS/逆绑定/资产 clip 仍 blocked 未导入，150 帧视频仍交 Action。
 
 硬伤线4 bloom 近黑（2026-12-30）：bloom_3d 根因为中间档参数（bloom 0.38+emission 红7/蓝18 砍半 Karis 值+exposure 0.2）叠加 bob 无宽 mip wash，非 bloom 未接；恢复 NATURAL 校准 k=0.30+Karis emission 红13.7/蓝40.5+exposure 1.0 登记补偿，灰度均值 6.1→10.0、luma>16 占比 7.9%→13.6%，本地 bob 854×480 单帧重渲入 png/bloom_3d.png、150 帧 verify ok、Extract 等价 ok，相似度维持 90±5（docs/SIMILARITY.md）；宽 mip wash/TonyMcMapface 仍 blocked。
+
+PlayCanvas 新增线（2026-12-31）：playcanvas_welcome /
+playcanvas_car 两例（非 bevy 自有，2D UI 排除只做 3D）
+本地 bob 854×480 traced spp4 单帧入 png/（verify ok
+18/118 parts，Extract 等价 ok x2）；150 帧交 Action。
+welcome 90 恰线 ±5，car 89 未达线，残差见
+docs/SIMILARITY.md 非 bevy 节。画廊数据重建
+（gen_gallery.ml）被既有 skybox traced 注册漂移挡
+（registry 有 skybox、其 .humanoc 头无 --spp，非本线
+文件未碰），待该线修复后重建同步 examples_list/
+gallery/index。

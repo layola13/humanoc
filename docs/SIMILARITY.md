@@ -879,3 +879,29 @@ input/window/state/time 34 例横图化 + ClearColor 深底
   → 与 bevy.org 原图并排复评 → 更新逐例行三项分
   与差异栏、移出不达标清单、同步审计节计数；
   ≥90 须有画面证据，不预支分数。
+
+## 非 bevy 自有新增：PlayCanvas welcome / car（2026-12-31）
+
+用户确认追加，2D UI 不做只做 3D（UI/HUD/按钮/文字叠加
+排除登记、不扣分、不做 stand-in）。对照基准为上游
+thumbnail-large + 源码参数（playcanvas/engine c76b6ff
+demos/welcome、demos/car-showcase），打分口径同上
+（构40+光30+色30，目检 ±5）。两例不入 bevy 275 分母，
+不改 bevy 汇总计数。底层评估见 docs/PLAYCANVAS_EVAL.md。
+
+| 例 | 构 | 光 | 色 | 总 | 形态/残差 |
+|---|---|---|---|---|---|
+| playcanvas_welcome | 36 | 27 | 27 | **90 恰线 ±5** | 程序几何真做（超椭球圆角盒/chevron 挤出/椭球眼颊/软盒发光面），traced spp4 金属地面真反射代偿 planar，渐变贴图代偿顶点色，clip yaw 转身真；hop/squash/眨眼无通道 blocked，env-atlas 以 area 填充代偿，软盒外移对齐缩略图分离度 |
+| playcanvas_car | 37 | 26 | 26 | **89 未达线** | 真资产：Khronos CarConcept 原版 GLB 109 part + PlayCanvas 展厅 GLB 9 part（preset=gltf，钉版 size+md5 不入仓，CC BY 4.0/MIT 登记），traced spp4 真反射；残差：石板面板灰白 vs 原版暖奶油渐变（WebP 烘焙图 bob 部分丢弃）、天花板条灯未入画、地面砖反射缺、配置器/材质扫掠/座舱飞行 blocked（UI 排除） |
+
+- welcome Extract 等价 ok（55 语义行），本地 bob
+  854×480 traced spp4 单帧 verify ok（18 parts）入
+  preview/png/；150 帧交 Action，不冒充。
+- car Extract 等价 ok（243 语义行），本地 bob
+  854×480 traced spp4 单帧 verify ok（118 parts）入
+  preview/png/；150 帧交 Action。verify 前置修复：
+  bob_json genus 负值解析 + glTF 图片警告窄豁免
+  （crates/hb_plugins_bob，selftest 探针）。
+- car 89 分如实登记未达 90，修复方向：面板暖色
+  （bob WebP/第二 UV 图片面或 emissive 轴）、条灯入画
+  机位、地面砖反射；不注水改分。
