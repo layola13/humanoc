@@ -18,7 +18,11 @@
        [--bob PATH] [--hb-cli PATH] [--project X.humanoc]
        [--out DIR] [--fast|--preview] [--spp N] [--size WxH]
        [--frames N] [--fps F] [--render NAME.png|.gif|.y4m]
-       [spec-topic]
+       [--webgpu|--gpu] [spec-topic]
+   render --webgpu/--gpu exports the WebGPU scene + registered
+   WGSL (docs/WEBGPU.md) and then fails loudly: the browser JS
+   host does not exist in this repo (no JS in the own tree), so
+   nothing is rendered and there is no silent bob fallback.
      ocaml tools/humanoc.ml example <name>
        [--size WxH] [--frames N] [--fps F] [--out DIR]
        [--bob PATH] [--hb-cli PATH] [--skip-build]
@@ -52,7 +56,7 @@ let usage =
   "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp|playcanvas> \
    [--bob PATH] [--hb-cli PATH] [--project X.humanoc] [--out DIR] \
    [--fast|--preview] [--spp N] [--size WxH] [--frames N] [--fps F] \
-   [--render NAME.png|.gif|.y4m] [spec-topic]\n\
+   [--render NAME.png|.gif|.y4m] [--webgpu|--gpu] [spec-topic]\n\
    \       ocaml tools/humanoc.ml example <name> [--size WxH] \
    [--frames N] [--fps F] [--out DIR] [--bob PATH] [--hb-cli PATH] \
    [--skip-build]\n\
@@ -391,6 +395,70 @@ let cmd_playcanvas hb_cli project out_dir =
   print_string (ensure_newline out);
   flush stdout
 
+(* render --webgpu/--gpu: export the WebGPU option surface
+   (scene.json + shaders.json + README-WEBGPU.md + part GLBs via
+   hb_cli webgpu-export, same snapshot as the bob pipe), copy the
+   registered WGSL assets from webgpu/shaders/ beside them, then
+   register the JS host gap LOUDLY and exit 3. No JS is written
+   (AGENTS.md bans JS in the own tree), nothing is rendered, and
+   there is no silent fallback to bob: a green exit here would
+   claim a GPU frame that never happened (docs/WEBGPU.md). *)
+let cmd_webgpu hb_cli project out_dir =
+  require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
+  if not (Filename.check_suffix project ".humanoc") then
+    fail 1 "--project must name a .humanoc file: %s" project;
+  let project_dir = Filename.dirname project in
+  let gen = Filename.concat project_dir "gen.ml" in
+  if file_exists gen then begin
+    let code, out, err =
+      run_capture ~cwd:project_dir [ "ocaml"; "gen.ml" ]
+    in
+    if code <> 0 then die_child "ocaml gen.ml" code out err
+  end;
+  if not (file_exists project) then
+    fail 1 "project file not found: %s" project;
+  let project_text = read_file project in
+  mkdir_p out_dir;
+  let abs_out =
+    if Filename.is_relative out_dir then Filename.concat (Sys.getcwd ()) out_dir
+    else out_dir
+  in
+  let code, out, err =
+    run_capture ~stdin_text:project_text
+      ~cwd:project_dir [ hb_cli; "webgpu-export"; "--out"; abs_out ]
+  in
+  if code <> 0 then die_child "hb_cli webgpu-export" code out err;
+  print_string (ensure_newline out);
+  (* Registered WGSL assets: single source in webgpu/shaders/,
+     copied verbatim; a missing file or entry point is a loud
+     registry break, not a shrug. *)
+  let shader_dir = Filename.concat (repo_root ()) "webgpu/shaders" in
+  List.iter
+    (fun name ->
+       let src = Filename.concat shader_dir name in
+       if not (file_exists src) then
+         fail 1 "registered WGSL asset missing: %s" src;
+       let text = read_file src in
+       let has needle =
+         let n = String.length needle and m = String.length text in
+         let rec scan i =
+           i + n <= m && (String.sub text i n = needle || scan (i + 1))
+         in
+         scan 0
+       in
+       if not (has "fn vs_main" && has "fn fs_main") then
+         fail 1 "registered WGSL asset %s lacks vs_main/fs_main entry points" src;
+       copy_file src (Filename.concat abs_out name);
+       Printf.printf "webgpu shader: %s -> %s\n%!" src
+         (Filename.concat abs_out name))
+    [ "pbr_lite.wgsl"; "fog_raymarch.wgsl" ];
+  prerr_endline
+    "humanoc: webgpu BLOCKED: JS host missing: no browser host in repo \
+     (AGENTS.md bans JS in the own tree); scene + WGSL exported to the \
+     --out dir, nothing rendered, no bob fallback. Host contract and \
+     gap registry: docs/WEBGPU.md + README-WEBGPU.md in the export.";
+  exit 3
+
 (* Shared build/render pipeline: build-pipe -> staging -> real bob
    eval -> verify-check -> finals move out. [final_name] is the
    one file bob must write in staging (human.glb / render.png /
@@ -649,6 +717,7 @@ let () =
   let render_name = ref None in
   let skip_build = ref false in
   let no_fast = ref false in
+  let webgpu = ref false in
   let set_once what slot value =
     match !slot with
     | Some _ -> fail 2 "duplicate flag: %s" what
@@ -721,6 +790,8 @@ let () =
         set_once "--fps" fps (parse_bounded "--fps" 1 1000 v); parse rest
     | "--render" :: v :: rest ->
         set_once "--render" render_name v; parse rest
+    | "--webgpu" :: rest -> set_bool "--webgpu/--gpu" webgpu; parse rest
+    | "--gpu" :: rest -> set_bool "--webgpu/--gpu" webgpu; parse rest
     | "--skip-build" :: rest -> set_bool "--skip-build" skip_build; parse rest
     | "--no-fast" :: rest -> set_bool "--no-fast" no_fast; parse rest
     | [ ("--bob" | "--hb-cli" | "--project" | "--out" | "--spp" | "--size"
@@ -746,6 +817,15 @@ let () =
     fail 2 "--preview fixes 400px/8spp; drop --spp/--size";
   if !fast && !spp <> None then
     fail 2 "--fast draws without sampling; drop --spp";
+  if !webgpu && command <> "render" then
+    fail 2 "--webgpu/--gpu only applies to render";
+  if !webgpu
+     && (!fast || !preview || !spp <> None || !size <> None
+         || !frames <> None || !fps <> None || !render_name <> None)
+  then
+    fail 2
+      "--webgpu conflicts with --fast/--preview/--spp/--size/--frames/--fps/--render \
+       (bob flags); drop them";
   let frames_n = match !frames with Some n -> n | None -> 1 in
   if !fps <> None && frames_n <= 1 then
     fail 2 "--fps needs --frames > 1";
@@ -819,6 +899,7 @@ let () =
   | "spec" -> cmd_spec bob hb_cli !topic
   | "build" -> cmd_build bob hb_cli (need_project ()) out
   | "playcanvas" -> cmd_playcanvas hb_cli (need_project ()) out
+  | "render" when !webgpu -> cmd_webgpu hb_cli (need_project ()) out
   | "render" ->
       cmd_render bob hb_cli (need_project ()) out !fast !preview !spp
         !size !frames !fps !render_name
