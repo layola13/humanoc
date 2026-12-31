@@ -41,6 +41,7 @@
    Generated .glb parts are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 
 type vec = float * float * float
 
@@ -86,10 +87,13 @@ let header = {|
 #   the actual cubes and environment in the chrome sphere
 #   live -- the same reflected image the probe pre-bakes,
 #   with exact parallax instead of ParallaxCorrection::None.
-# - Pisa skybox photo: neon pale backdrop sphere r=30 (its
-#   emission is the env/skybox light the chrome reflects);
-#   an area fill from above-front stands in for env-map
-#   diffuse intensity. Metallic/roughness 1.0/0.2 -> bob
+# - Line4 residual 2026-12-31: TRUE pisa specular cubemap
+#   (pisa_specular_rgb9e5_zstd.ktx2, pinned size+md5,
+#   never committed) decoded in gen.ml (zstd level0,
+#   rgb9e5 -> PNG faces, skybox true-face precedent);
+#   six 28x28 panels at +-14 form the skybox box the
+#   chrome sphere reflects live. Area fills stand in for
+#   env-map diffuse. Metallic/roughness 1.0/0.2 -> bob
 #   chrome preset (no numeric PBR knobs in project form).
 # - Hdr/Exposure/AcesFitted, Space mode cycling, Enter
 #   rotation, Up/Down roughness, UI text: static project,
@@ -107,31 +111,26 @@ rig=none
 ground=false
 camera=-3.883,-2.781,0.325:0,0,0:45
 light=point:-0.516,0.832,3.767:1,1,1:320:0.05
-light=area:-2,-4,5:0,0,0:0.9,0.94,1:500:6,4
-light=area:4,4,6:0,0,0:1,0.95,0.85:350:6,4
-background=0.55,0.65,0.78:1.8
-exposure=0
+light=area:-2,-4,5:0,0,0:0.9,0.94,1:180:6,4
+light=area:4,4,6:0,0,0:1,0.95,0.85:120:6,4
+background=0.55,0.65,0.78:1
+exposure=-0.8
 part=probe_sphere:probe_sphere.glb:chrome:1,1,1
 part=cube_red:Cubes.glb@Cube.001:gltf:1,1,1
 part=cube_blue:Cubes.glb@Cube.002:gltf:1,1,1
 part=cube_green:Cubes.glb@Cube.003:gltf:1,1,1
-part=refl_red:refl_red.glb:neon:0.8,0.057,0.107
-mat=refl_red;emissive=0.8,0.057,0.107;emission=2
-part=refl_blue:refl_blue.glb:neon:0.044,0.081,0.8
-mat=refl_blue;emissive=0.044,0.081,0.8;emission=2
-part=refl_green:refl_green.glb:neon:0.131,0.8,0.155
-mat=refl_green;emissive=0.131,0.8,0.155;emission=2
-part=backdrop:backdrop.glb:neon:0.55,0.65,0.78
-mat=backdrop;emissive=0.55,0.65,0.78;emission=1.2
-part=sky_band:sky_band.glb:neon:0.2,0.35,0.6
-part=facade:facade.glb:neon:0.35,0.32,0.27
-part=plaza:plaza.glb:neon:0.32,0.3,0.28
-part=arch0:arch0.glb:neon:0.1,0.09,0.08
-part=arch1:arch1.glb:neon:0.1,0.09,0.08
-part=arch2:arch2.glb:neon:0.1,0.09,0.08
-part=arch3:arch3.glb:neon:0.1,0.09,0.08
-part=arch4:arch4.glb:neon:0.1,0.09,0.08
-part=arch5:arch5.glb:neon:0.1,0.09,0.08
+part=pisa_posx:pisa_posx.glb:neon:0.82,0.82,0.82
+texture=pisa_posx;file=pisa_posx.png;tscale=1;uv=true
+part=pisa_negz:pisa_negz.glb:neon:0.82,0.82,0.82
+texture=pisa_negz;file=pisa_negz.png;tscale=1;uv=true
+part=pisa_negx:pisa_negx.glb:neon:0.82,0.82,0.82
+texture=pisa_negx;file=pisa_negx.png;tscale=1;uv=true
+part=pisa_posy:pisa_posy.glb:neon:0.82,0.82,0.82
+texture=pisa_posy;file=pisa_posy.png;tscale=1;uv=true
+part=pisa_negy:pisa_negy.glb:neon:0.82,0.82,0.82
+texture=pisa_negy;file=pisa_negy.png;tscale=1;uv=true
+part=pisa_posz:pisa_posz.glb:neon:0.82,0.82,0.82
+texture=pisa_posz;file=pisa_posz.png;tscale=1;uv=true
 |}
 
 let () =
@@ -144,22 +143,79 @@ let () =
   (* Real Cubes.glb, pinned + verified, never committed. *)
   Bevy_asset.fetch "assets/models/cubes"
     [ ("Cubes.glb", 6104, "a00674fb9db561f48cb1a27b6722f860") ];
-  (* pisa courtyard stand-in: coloured reflector panels behind camera so the
-     chrome sphere reflects red/blue/green like the probe. *)
-  Hb_geometry.box_scene "refl_red.glb" (-4., -9., 2.) (3., 0.5, 3.) 0.;
-  Hb_geometry.box_scene "refl_blue.glb" (0., -9., 4.) (3., 0.5, 3.) 0.;
-  Hb_geometry.box_scene "refl_green.glb" (4., -9., 1.) (3., 0.5, 3.) 0.;
-  (* backdrop sphere r=30 *)
-  Hb_geometry.sphere_ico_scene "backdrop.glb" (0., 0., 0.) 30. 3;
-  (* line3 redo: pisa courtyard facade bands behind subject *)
-  let rot = -54.4 in
-  Hb_geometry.box_scene "sky_band.glb" (6.5, 4.65, 3.5) (30., 0.1, 3.) rot;
-  Hb_geometry.box_scene "facade.glb" (6.5, 4.65, 0.5) (30., 0.1, 3.) rot;
-  Hb_geometry.box_scene "plaza.glb" (6.5, 4.65, -3.) (30., 0.1, 4.) rot;
+  (* TRUE pisa cubemap faces: fetch pinned, zstd-decode
+     level0 (512x512x6 rgb9e5), tone-map to PNG panels. *)
+  Bevy_asset.fetch "assets/environment_maps"
+    [ ("pisa_specular_rgb9e5_zstd.ktx2", 6792052,
+       "8cc9eaee2fb6b8a2b82dd34a30277957") ];
+  let ktx = Png_palette.read_file "pisa_specular_rgb9e5_zstd.ktx2" in
+  let u32 i =
+    Char.code ktx.[i] lor (Char.code ktx.[i + 1] lsl 8)
+    lor (Char.code ktx.[i + 2] lsl 16)
+    lor (Char.code ktx.[i + 3] lsl 24)
+  in
+  if u32 20 <> 512 || u32 36 <> 6 || u32 44 <> 2 then
+    failwith "reflection_probes: pisa ktx2 header mismatch";
+  (* mip level1 (256px faces): same image, far less
+     transient disk than level0 under workspace quota *)
+  let level_off = u32 104 and level_len = u32 112 in
+  let oc = open_out_bin "pisa_level0.zst" in
+  output_string oc (String.sub ktx level_off level_len);
+  close_out oc;
+  if Sys.command "zstd -dfq pisa_level0.zst -o pisa_level0.raw" <> 0
+  then failwith "reflection_probes: zstd decode failed";
+  let raw = Png_palette.read_file "pisa_level0.raw" in
+  if String.length raw <> 256 * 256 * 6 * 4 then
+    failwith "reflection_probes: pisa level0 size mismatch";
+  let faces =
+    [ "posx"; "negx"; "posy"; "negy"; "posz"; "negz" ]
+  in
   List.iteri
-    (fun i off ->
-      Hb_geometry.box_scene (Printf.sprintf "arch%d.glb" i)
-        (6.5 -. (0.58 *. off) -. 0.05, 4.65 +. (0.81 *. off) -. 0.07, 0.3)
-        (1.6, 0.1, 2.2) rot)
-    [ -7.5; -4.5; -1.5; 1.5; 4.5; 7.5 ];
-  print_endline "reflection_probes: 5 glb parts + Cubes.glb asset ready"
+    (fun face name ->
+       let out = Bytes.create (256 * 256 * 3) in
+       for y = 0 to 255 do
+         for x = 0 to 255 do
+           let i = (((face * 256) + y) * 256 + x) * 4 in
+           let v =
+             Char.code raw.[i]
+             lor (Char.code raw.[i + 1] lsl 8)
+             lor (Char.code raw.[i + 2] lsl 16)
+             lor (Char.code raw.[i + 3] lsl 24)
+           in
+           let scale =
+             ldexp 1.0 (((v lsr 27) land 31) - 24)
+           in
+           let ch bits =
+             int_of_float
+               ((min 1. (float bits *. scale *. 1.2))
+                ** 0.4545 *. 255.)
+           in
+           let o = ((y * 256) + x) * 3 in
+           Bytes.set out o (Char.chr (ch (v land 511)));
+           Bytes.set out (o + 1)
+             (Char.chr (ch ((v lsr 9) land 511)));
+           Bytes.set out (o + 2)
+             (Char.chr (ch ((v lsr 18) land 511)))
+         done
+       done;
+       Png_palette.write_png_rgb8
+         ("pisa_" ^ name ^ ".png") 256 256
+         (Bytes.to_string out))
+    faces;
+  Sys.remove "pisa_level0.zst";
+  Sys.remove "pisa_level0.raw";
+  (* Skybox box panels at +-14 (scene: bevy +z -> -y). *)
+  Hb_geometry.box_scene "pisa_posx.glb" (14., 0., 0.)
+    (0.1, 28., 28.) 0.;
+  Hb_geometry.box_scene "pisa_negz.glb" (0., 14., 0.)
+    (28., 0.1, 28.) 0.;
+  Hb_geometry.box_scene "pisa_negx.glb" (-14., 0., 0.)
+    (0.1, 28., 28.) 0.;
+  Hb_geometry.box_scene "pisa_posy.glb" (0., 0., 14.)
+    (28., 28., 0.1) 0.;
+  Hb_geometry.box_scene "pisa_negy.glb" (0., 0., -14.)
+    (28., 28., 0.1) 0.;
+  Hb_geometry.box_scene "pisa_posz.glb" (0., -14., 0.)
+    (28., 0.1, 28.) 0.;
+  print_endline
+    "reflection_probes: sphere + Cubes.glb + true pisa faces ready"
