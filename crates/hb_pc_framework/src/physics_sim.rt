@@ -15,21 +15,30 @@
 // orientation integration from angular velocity
 // (quaternion derivative, renormalised), force / impulse
 // application at the centre of mass (impulse divides by
-// mass), group/mask pair filtering, and contact response
-// for a dynamic sphere against static planes and static
-// AABBs (positional depenetration, restitution on the
-// normal component, Coulomb-clamped tangential friction
-// impulse). Kinematic bodies move by their velocity and
-// are not pushed; static bodies never move. Contact
-// records are returned per step so callers can fire their
-// own events.
+// mass), group/mask pair filtering, contact response for
+// a dynamic sphere against static planes and static AABBs
+// and sphere-vs-sphere pair contact between two bodies
+// (positional depenetration split by inverse mass,
+// restitution on the normal component, Coulomb-clamped
+// tangential friction impulse, momentum conserved), and
+// Bullet-style sleeping (activation states, linear/angular
+// sleeping thresholds, deactivation timer; a sleeping
+// dynamic body skips integration until applyForce /
+// applyImpulse / a closing pair contact wakes it, as
+// upstream applyForce/applyImpulse call activate()).
+// Kinematic bodies move by their velocity, are never
+// pushed and never deactivate (upstream addBody forces
+// DISABLE_DEACTIVATION for kinematic); static bodies never
+// move. Contact records are returned per step so callers
+// can fire their own events.
 //
 // BLOCKED, registered not faked: Ammo wasm world, capsule /
-// cylinder / cone / compound / mesh shape contact, dynamic
-// vs dynamic contact, joints (framework/components/joint),
+// cylinder / cone / compound / mesh shape contact (sphere
+// pairs only), joints (framework/components/joint),
 // trigger volumes and collision/trigger event dispatch,
-// CCD, sleeping/islands, solver iteration/stacking,
-// rolling friction torque, off-centre impulses and angular
+// CCD, island sleeping (per-body deactivation only, no
+// island grouping), solver iteration/stacking, rolling
+// friction torque, off-centre impulses and angular
 // impulse response. simulation_enabled on the typed row
 // stays false: this module is an explicit caller-driven
 // stepper, not the component system claiming a live world.
@@ -40,6 +49,39 @@ use crate::physics_data::{PcBodyType, PcRigidBodyData};
 /// RigidBodyComponentSystem default gravity.
 pub const PC_PHYSICS_GRAVITY: [f32; 3] = [0.0, -9.81, 0.0];
 
+/// Bullet activation states (physics/ammo/constants.js
+/// ACTIVE_TAG..DISABLE_SIMULATION, values verbatim).
+#[derive(Drop, Clone, Copy, PartialEq, Debug)]
+pub enum PcActivationState {
+    Active,
+    IslandSleeping,
+    WantsDeactivation,
+    DisableDeactivation,
+    DisableSimulation,
+}
+
+impl PcActivationState {
+    /// Bullet numeric tag (1..5).
+    pub fn tag(&self) -> u32 {
+        match self {
+            PcActivationState::Active => 1,
+            PcActivationState::IslandSleeping => 2,
+            PcActivationState::WantsDeactivation => 3,
+            PcActivationState::DisableDeactivation => 4,
+            PcActivationState::DisableSimulation => 5,
+        }
+    }
+}
+
+/// Bullet btRigidBodyConstructionInfo sleeping thresholds
+/// (PlayCanvas never overrides them): below both speeds
+/// the deactivation timer accumulates; after
+/// PC_DEACTIVATION_TIME continuous seconds the body sleeps.
+pub const PC_LINEAR_SLEEPING_THRESHOLD: f32 = 0.8;
+pub const PC_ANGULAR_SLEEPING_THRESHOLD: f32 = 1.0;
+/// Bullet gDeactivationTime.
+pub const PC_DEACTIVATION_TIME: f32 = 2.0;
+
 #[derive(Drop, Clone)]
 pub struct PcBodyState {
     pub position: [f32; 3],
@@ -49,6 +91,13 @@ pub struct PcBodyState {
     pub angular_velocity: [f32; 3],
     /// Accumulated centre-of-mass force for the next step.
     pub force: [f32; 3],
+    /// Bullet activation state; new bodies enter Active
+    /// (upstream addBody forceActivationState(ACTIVE_TAG),
+    /// kinematic DISABLE_DEACTIVATION at first step).
+    pub activation: PcActivationState,
+    /// Continuous seconds spent below both sleeping
+    /// thresholds (Bullet m_deactivationTime).
+    pub deactivation_time: f32,
 }
 
 impl PcBodyState {
@@ -59,11 +108,37 @@ impl PcBodyState {
             linear_velocity: [0.0, 0.0, 0.0],
             angular_velocity: [0.0, 0.0, 0.0],
             force: [0.0, 0.0, 0.0],
+            activation: PcActivationState::Active,
+            deactivation_time: 0.0,
         }
     }
 
-    /// applyForce at centre of mass: accumulates until step.
+    /// RigidBodyComponent.isActive: not sleeping and not
+    /// simulation-disabled (Bullet isActive).
+    pub fn is_active(&self) -> bool {
+        self.activation != PcActivationState::IslandSleeping
+            && self.activation != PcActivationState::DisableSimulation
+    }
+
+    /// RigidBodyComponent.activate: wake a sleeping or
+    /// deactivating body. DisableDeactivation /
+    /// DisableSimulation are sticky (Bullet activate
+    /// without force leaves them).
+    pub fn activate(&mut self) {
+        match self.activation {
+            PcActivationState::IslandSleeping
+            | PcActivationState::WantsDeactivation => {
+                self.activation = PcActivationState::Active;
+                self.deactivation_time = 0.0;
+            }
+            _ => {}
+        }
+    }
+
+    /// applyForce at centre of mass: accumulates until
+    /// step. Upstream applyForce activates the body first.
     pub fn apply_force(&mut self, force: [f32; 3]) {
+        self.activate();
         self.force[0] += force[0];
         self.force[1] += force[1];
         self.force[2] += force[2];
@@ -87,6 +162,8 @@ impl PcBodyState {
                 "impulse on massless dynamic body",
             ));
         }
+        // Upstream applyImpulse activates the body first.
+        self.activate();
         self.linear_velocity[0] += impulse[0] / data.mass;
         self.linear_velocity[1] += impulse[1] / data.mass;
         self.linear_velocity[2] += impulse[2] / data.mass;
@@ -161,12 +238,24 @@ pub fn pc_step_body(
             "non-finite body state",
         ));
     }
+    // Sleeping / simulation-disabled bodies are not
+    // integrated (Bullet skips inactive islands); the
+    // force accumulator still clears so a later wake does
+    // not replay stale force.
+    if !state.is_active() && data.body_type == PcBodyType::Dynamic {
+        state.force = [0.0, 0.0, 0.0];
+        return Ok(());
+    }
     match data.body_type {
         PcBodyType::Static => {
             state.force = [0.0, 0.0, 0.0];
             return Ok(());
         }
-        PcBodyType::Kinematic => {}
+        PcBodyType::Kinematic => {
+            // Upstream addBody: kinematic never deactivates.
+            state.activation = PcActivationState::DisableDeactivation;
+            state.deactivation_time = 0.0;
+        }
         PcBodyType::Dynamic => {
             if data.mass <= 0.0 {
                 return Err(PcError::invalid_data(
@@ -227,6 +316,45 @@ pub fn pc_step_body(
             state.rotation = nq;
         }
     }
+    // Deactivation bookkeeping (Bullet updateDeactivation):
+    // dynamic only, never for DisableDeactivation. Below
+    // both sleeping thresholds the timer accumulates and
+    // the body wants deactivation; past gDeactivationTime
+    // it sleeps with velocities zeroed. Any faster step
+    // resets the timer and reactivates.
+    if data.body_type == PcBodyType::Dynamic
+        && state.activation != PcActivationState::DisableDeactivation
+        && dt > 0.0
+    {
+        let lin_sq = state.linear_velocity[0]
+            * state.linear_velocity[0]
+            + state.linear_velocity[1] * state.linear_velocity[1]
+            + state.linear_velocity[2] * state.linear_velocity[2];
+        let ang_sq = state.angular_velocity[0]
+            * state.angular_velocity[0]
+            + state.angular_velocity[1] * state.angular_velocity[1]
+            + state.angular_velocity[2] * state.angular_velocity[2];
+        if lin_sq
+            < PC_LINEAR_SLEEPING_THRESHOLD
+                * PC_LINEAR_SLEEPING_THRESHOLD
+            && ang_sq
+                < PC_ANGULAR_SLEEPING_THRESHOLD
+                    * PC_ANGULAR_SLEEPING_THRESHOLD
+        {
+            state.deactivation_time += dt;
+            if state.deactivation_time > PC_DEACTIVATION_TIME {
+                state.activation = PcActivationState::IslandSleeping;
+                state.linear_velocity = [0.0, 0.0, 0.0];
+                state.angular_velocity = [0.0, 0.0, 0.0];
+            } else {
+                state.activation =
+                    PcActivationState::WantsDeactivation;
+            }
+        } else {
+            state.deactivation_time = 0.0;
+            state.activation = PcActivationState::Active;
+        }
+    }
     Ok(())
 }
 
@@ -249,7 +377,7 @@ pub fn pc_resolve_sphere_contacts(
         ));
     }
     let mut contacts: Vec<PcContact> = Vec::new();
-    if data.body_type != PcBodyType::Dynamic {
+    if data.body_type != PcBodyType::Dynamic || !state.is_active() {
         return Ok(contacts);
     }
     let mut i = 0usize;
@@ -387,4 +515,191 @@ fn sphere_penetration(
             }
         }
     }
+}
+
+/// One resolved sphere-vs-sphere pair contact. Normal
+/// points from body A to body B; impact_speed is the
+/// relative normal velocity (vb - va) . n before response
+/// (negative = closing).
+#[derive(Drop, Clone)]
+pub struct PcPairContact {
+    pub normal: [f32; 3],
+    pub penetration: f32,
+    pub impact_speed: f32,
+    /// Normal impulse magnitude applied (0 when separating).
+    pub normal_impulse: f32,
+}
+
+fn inverse_mass(data: &PcRigidBodyData, state: &PcBodyState) -> f32 {
+    // Static/kinematic bodies are immovable in pair
+    // response; a sleeping dynamic body is immovable
+    // until a closing contact wakes it (handled by the
+    // caller before masses are read for the impulse).
+    if data.body_type == PcBodyType::Dynamic && state.is_active() {
+        1.0 / data.mass
+    } else {
+        0.0
+    }
+}
+
+/// Resolve sphere-vs-sphere contact between two bodies
+/// after integration (dynamic-dynamic, dynamic-kinematic
+/// and dynamic-static all share this path; two immovable
+/// bodies never respond). Group/mask filtering applies
+/// both ways. Depenetration splits by inverse-mass share;
+/// the normal impulse uses restitution = max of the pair
+/// and conserves momentum; tangential friction is
+/// Coulomb-clamped at mu * jn with mu = friction product
+/// (Bullet combining rules, same as the static path). A
+/// closing contact wakes a sleeping dynamic body before
+/// the impulse; a separating overlap against a sleeping
+/// body only moves the awake side. Coincident centres
+/// separate along +Y (deterministic stand-in for Bullet's
+/// manifold normal, registered). Returns None when the
+/// spheres do not overlap, the pair is filtered out, or
+/// neither side can move. Loud on invalid data/radii and
+/// on a massless dynamic body.
+pub fn pc_resolve_sphere_pair(
+    data_a: &PcRigidBodyData,
+    state_a: &mut PcBodyState,
+    radius_a: f32,
+    data_b: &PcRigidBodyData,
+    state_b: &mut PcBodyState,
+    radius_b: f32,
+) -> PcResult<Option<PcPairContact>> {
+    data_a.validate()?;
+    data_b.validate()?;
+    if !radius_a.is_finite() || radius_a < 0.0 {
+        return Err(PcError::invalid_data(
+            "collision",
+            "radius",
+            "negative or non-finite",
+        ));
+    }
+    if !radius_b.is_finite() || radius_b < 0.0 {
+        return Err(PcError::invalid_data(
+            "collision",
+            "radius",
+            "negative or non-finite",
+        ));
+    }
+    if (data_a.body_type == PcBodyType::Dynamic && data_a.mass <= 0.0)
+        || (data_b.body_type == PcBodyType::Dynamic && data_b.mass <= 0.0)
+    {
+        return Err(PcError::invalid_data(
+            "rigidbody",
+            "mass",
+            "dynamic body needs mass > 0",
+        ));
+    }
+    if !pc_bodies_collide(
+        data_a.group,
+        data_a.mask,
+        data_b.group,
+        data_b.mask,
+    ) {
+        return Ok(None);
+    }
+    let delta = [
+        state_b.position[0] - state_a.position[0],
+        state_b.position[1] - state_a.position[1],
+        state_b.position[2] - state_a.position[2],
+    ];
+    let dist_sq =
+        delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    let radii = radius_a + radius_b;
+    if dist_sq >= radii * radii {
+        return Ok(None);
+    }
+    let dist = dist_sq.sqrt();
+    let normal = if dist > 0.0 {
+        [delta[0] / dist, delta[1] / dist, delta[2] / dist]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let penetration = radii - dist;
+    let rel = [
+        state_b.linear_velocity[0] - state_a.linear_velocity[0],
+        state_b.linear_velocity[1] - state_a.linear_velocity[1],
+        state_b.linear_velocity[2] - state_a.linear_velocity[2],
+    ];
+    let vn = rel[0] * normal[0] + rel[1] * normal[1] + rel[2] * normal[2];
+    // A closing contact wakes sleeping dynamic bodies so
+    // they take their inverse-mass share of the impulse.
+    if vn < 0.0 {
+        if data_a.body_type == PcBodyType::Dynamic {
+            state_a.activate();
+        }
+        if data_b.body_type == PcBodyType::Dynamic {
+            state_b.activate();
+        }
+    }
+    let inv_a = inverse_mass(data_a, state_a);
+    let inv_b = inverse_mass(data_b, state_b);
+    let inv_sum = inv_a + inv_b;
+    if inv_sum <= 0.0 {
+        return Ok(None);
+    }
+    // Depenetrate split by inverse-mass share.
+    let share_a = penetration * inv_a / inv_sum;
+    let share_b = penetration * inv_b / inv_sum;
+    let mut a = 0usize;
+    while a < 3 {
+        state_a.position[a] -= normal[a] * share_a;
+        state_b.position[a] += normal[a] * share_b;
+        a += 1;
+    }
+    let mut normal_impulse = 0.0f32;
+    if vn < 0.0 {
+        let restitution = data_a.restitution.max(data_b.restitution);
+        normal_impulse = -(1.0 + restitution) * vn / inv_sum;
+        let mut b = 0usize;
+        while b < 3 {
+            state_a.linear_velocity[b] -=
+                normal[b] * normal_impulse * inv_a;
+            state_b.linear_velocity[b] +=
+                normal[b] * normal_impulse * inv_b;
+            b += 1;
+        }
+        // Coulomb friction on the tangential relative
+        // velocity, clamped at mu * jn.
+        let mu = data_a.friction * data_b.friction;
+        if mu > 0.0 {
+            let rel2 = [
+                state_b.linear_velocity[0] - state_a.linear_velocity[0],
+                state_b.linear_velocity[1] - state_a.linear_velocity[1],
+                state_b.linear_velocity[2] - state_a.linear_velocity[2],
+            ];
+            let vn2 = rel2[0] * normal[0]
+                + rel2[1] * normal[1]
+                + rel2[2] * normal[2];
+            let tangent = [
+                rel2[0] - normal[0] * vn2,
+                rel2[1] - normal[1] * vn2,
+                rel2[2] - normal[2] * vn2,
+            ];
+            let t_len = (tangent[0] * tangent[0]
+                + tangent[1] * tangent[1]
+                + tangent[2] * tangent[2])
+                .sqrt();
+            if t_len > 0.0 {
+                // Impulse that would cancel the tangential
+                // relative velocity, Coulomb-clamped.
+                let jt = (t_len / inv_sum).min(mu * normal_impulse);
+                let s = jt / t_len;
+                let mut c = 0usize;
+                while c < 3 {
+                    state_a.linear_velocity[c] += tangent[c] * s * inv_a;
+                    state_b.linear_velocity[c] -= tangent[c] * s * inv_b;
+                    c += 1;
+                }
+            }
+        }
+    }
+    Ok(Some(PcPairContact {
+        normal,
+        penetration,
+        impact_speed: vn,
+        normal_impulse,
+    }))
 }

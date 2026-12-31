@@ -479,11 +479,14 @@ constants、sprite-animation-clip）。新增
   enable→initialize、波后 postInitialize、disable 先于
   destroy；`script_effectively_enabled`、`script_attribute`/
   `set_script_attribute` typed 读写、entity 属性写时验活）。
-  残余（component_store 面，本轮未动）：`set_script_enabled`
-  首次启用序为 initialize/postInitialize 先于 on_enable
-  （上游 enable 事件先）、`destroy_script` 不先发 on_disable
-  且未 initialize 实例不收 destroy 钩子、`create_script`
-  entity 属性不验活，待 store 线合并时对齐。
+  component_store 面三处已对齐（2026-12-31 线5 执行深化）：
+  `set_script_enabled` 首次启用序改上游 setter 序
+  （enable 事件→initialize→postInitialize）、
+  `destroy_script` 先发 on_disable（有效启用时）且
+  未 initialize 实例也收 destroy 钩子（removeComponent/
+  destroy_entity 路径同义，gamma 类自禁用实例只收
+  destroy）、`create_script` entity 属性（覆盖值与
+  schema 默认）验活大声且不半应用。
 - **template / scene-registry / bundle**：未抄，归资产/场景线。
 - **clone 的 entity-reference 属性重映射**
   （`resolveDuplicatedEntityReferenceProperties`）：已落两遍
@@ -591,6 +594,51 @@ active 表 priority 序、clone 复制+rootBone 重映射、行生命
   堆叠求解、rolling friction、偏心冲量；
   simulation_enabled 仍恒 false，本模块是调用方显式
   步进器，不冒充组件系统已接活世界。
+
+## 执行面深化第二轮（2026-12-31 线5）：双体接触 + 休眠 + script 序
+
+`physics_sim.rt` 扩 + `component_store.rt` 三处对齐 +
+`selftest_execution.rt` 新增 29 检查（981→1010），
+main.rt 独立 probe 与 lib.rt 外部引用 probe 均实测
+`selftest hb_pc_framework: 1010` 全过（rattle
+--unproved，预编译 std .rti；hb_cli 全量未复跑，
+仓内有他线 hb_pc_graphics WIP，未冒充）。
+
+- **sphere-vs-sphere 双体接触**
+  （`pc_resolve_sphere_pair`）：dynamic-dynamic /
+  dynamic-kinematic / dynamic-static 同路，group/mask
+  双向过滤，去穿透按逆质量分摊，法向冲量
+  restitution=max 组合且动量守恒（弹性等质量交换
+  速度、非弹性不等质量共速均 pin），切向 Coulomb
+  摩擦 mu=乘积钳制；两不可动体不响应，分离/过滤
+  返回 None，负半径/无质量 dynamic 大声。同心分离
+  沿 +Y（确定性替代 Bullet manifold 法线，登记）。
+- **Bullet 休眠**（`PcActivationState` tag 1–5 逐字
+  physics/ammo/constants.js）：线/角休眠阈值
+  0.8/1.0（btRigidBodyConstructionInfo 默认，
+  PlayCanvas 未覆盖）、deactivation 2.0s
+  （gDeactivationTime）；低于双阈值累积计时进
+  WantsDeactivation，超时 IslandSleeping 且速度
+  清零，休眠体不积分；applyForce/applyImpulse 先
+  activate（上游同），闭合双体接触唤醒休眠体并
+  按逆质量分摊、分离重叠不唤醒不动它；
+  kinematic 步进强制 DisableDeactivation（上游
+  addBody 同），DisableDeactivation 永不休眠，
+  `is_active()` = 非 sleeping 且非
+  DisableSimulation。**blocked 不冒充**：island
+  分组休眠（仅 per-body deactivation）、joint、
+  CCD、堆叠/迭代求解、capsule/cylinder/cone/
+  compound/mesh 接触、trigger/事件派发、rolling
+  friction、偏心冲量、Ammo 世界；
+  simulation_enabled 仍恒 false。
+- **script 生命周期序三处对齐**：见残余节 script
+  条（set_script_enabled enable→init→post、
+  destroy_script/removeComponent disable→destroy
+  且未 initialize 也收 destroy、create_script
+  entity 属性验活）。粒子 emitter 形状/力场本轮
+  未动：box/sphere spawn 已真模拟，力场上游无
+  对应面（只有 velocity/radial 图），emitter 基
+  世界变换仍归场景图线，GPU updater 仍 blocked。
 
 ## 待协调者事项
 
