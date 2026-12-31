@@ -39,12 +39,34 @@
 //   layout(set=0,binding=2) uniform sampler2D planar_map;
 //   layout(set=0,binding=3) uniform PlanarMain {
 //     mat4 tex_matrix; vec4 params; uvec4 slabs;
+//     vec4 quality;
 //   }; // params: strength, max_weight, max_lod, plane_y
+//      // quality: perturb, prefilter, texel_u, texel_v
 //   vec4 pclip = tex_matrix * vec4(v_world, 1.0);
 //   vec2 puv = pclip.xy / pclip.w; // bias in matrix
-//   vec3 refl = textureLod(planar_map, puv,
-//                 roughness * params.z).rgb;
-//   float cos_t = clamp(dot(n, view), 0.0, 1.0);
+//   // procedural micro-normal gradient (planar_main.rt
+//   // contract, CPU reference planar_perturb_gradient)
+//   vec2 g = vec2(
+//     sin(x*2.1+z*1.3) + 0.5*sin(x*5.7-z*3.1),
+//     cos(z*1.9-x*1.1) + 0.5*cos(z*4.9+x*2.7));
+//   puv += g * (0.005 * roughness * quality.x);
+//   vec3 np = normalize(n + vec3(g.x, 0.0, g.y) *
+//             (0.10 * roughness * quality.x));
+//   float cos_t = clamp(dot(np, view), 0.0, 1.0);
+//   // roughness prefilter approximation: 5 anisotropic
+//   // taps, weights 0.40/0.15, lod drop 0.5*prefilter,
+//   // radius 0.65*2^lod texels, v stretched by grazing
+//   // elongation clamp(1/max(cos_t,0.25),1,1.8);
+//   // quality (0,0) collapses to the legacy single tap
+//   float lod = clamp(roughness*params.z -
+//                     0.5*quality.y, 0.0, params.z);
+//   vec2 rad = vec2(0.65*exp2(lod)*quality.y) *
+//              quality.zw * vec2(1.0, elong);
+//   vec3 refl = 0.40*textureLod(map, puv, lod).rgb
+//     + 0.15*(textureLod(map, puv+vec2(rad.x,0), lod)
+//           + textureLod(map, puv-vec2(rad.x,0), lod)
+//           + textureLod(map, puv+vec2(0,rad.y), lod)
+//           + textureLod(map, puv-vec2(0,rad.y), lod)).rgb;
 //   float t = 1.0 - cos_t;
 //   vec3 f = f0 + (1.0 - f0) * (t*t*t*t*t);
 //   vec3 w = clamp(f * params.x, vec3(0), vec3(params.y));
@@ -61,7 +83,10 @@
 
 use crate::package_shader::PACKAGE_FRAGMENT_SPIRV;
 use crate::planar_main::{
+    PERTURB_TILT_PER_ROUGHNESS, PERTURB_UV_PER_ROUGHNESS,
     PLANAR_MAIN_BINDING_MAP, PLANAR_MAIN_BINDING_UNIFORM,
+    PREFILTER_CENTER_WEIGHT, PREFILTER_LOD_DROP,
+    PREFILTER_RADIUS_TEXELS, PREFILTER_RING_WEIGHT,
 };
 
 // SPIR-V opcodes used by the patch (driver-validated).
@@ -303,6 +328,25 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
     let id_ptr_uvec4 = fresh();
     let id_ptr_uint = fresh();
     let id_const_half = fresh();
+    let id_const_3u = fresh();
+    // Quality constants (contract in planar_main.rt;
+    // gradient frequencies pinned by selftest words).
+    let id_c_perturb_uv = fresh();
+    let id_c_perturb_tilt = fresh();
+    let id_c_lod_drop = fresh();
+    let id_c_radius = fresh();
+    let id_c_center_w = fresh();
+    let id_c_ring_w = fresh();
+    let id_c_quarter = fresh();
+    let id_c_elong_max = fresh();
+    let id_c_f21 = fresh();
+    let id_c_f13 = fresh();
+    let id_c_f57 = fresh();
+    let id_c_f31 = fresh();
+    let id_c_f19 = fresh();
+    let id_c_f11 = fresh();
+    let id_c_f49 = fresh();
+    let id_c_f27 = fresh();
     let id_map_var = fresh();
     let id_uniform_var = fresh();
 
@@ -320,6 +364,8 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
         &[id_struct, 1, 35, 64]);
     ins(&mut decorations, OP_MEMBER_DECORATE,
         &[id_struct, 2, 35, 80]);
+    ins(&mut decorations, OP_MEMBER_DECORATE,
+        &[id_struct, 3, 35, 96]);
     ins(&mut decorations, OP_DECORATE,
         &[id_map_var, 34, 0]);
     ins(&mut decorations, OP_DECORATE,
@@ -341,7 +387,7 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
     ins(&mut globals, OP_TYPE_SAMPLED_IMAGE,
         &[id_sampled, id_image]);
     ins(&mut globals, OP_TYPE_STRUCT,
-        &[id_struct, id_mat4, ID_VEC4, id_uvec4]);
+        &[id_struct, id_mat4, ID_VEC4, id_uvec4, ID_VEC4]);
     // Storage: UniformConstant 0, Uniform 2.
     ins(&mut globals, OP_TYPE_POINTER,
         &[id_ptr_sampled, 0, id_sampled]);
@@ -355,6 +401,31 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
         &[id_ptr_uint, 2, ID_UINT]);
     ins(&mut globals, OP_CONSTANT,
         &[ID_FLOAT, id_const_half, 0x3f00_0000]);
+    ins(&mut globals, OP_CONSTANT, &[ID_UINT, id_const_3u, 3]);
+    let consts: [(u32, f32); 16] = [
+        (id_c_perturb_uv, PERTURB_UV_PER_ROUGHNESS),
+        (id_c_perturb_tilt, PERTURB_TILT_PER_ROUGHNESS),
+        (id_c_lod_drop, PREFILTER_LOD_DROP),
+        (id_c_radius, PREFILTER_RADIUS_TEXELS),
+        (id_c_center_w, PREFILTER_CENTER_WEIGHT),
+        (id_c_ring_w, PREFILTER_RING_WEIGHT),
+        (id_c_quarter, 0.25),
+        (id_c_elong_max, 1.8),
+        (id_c_f21, 2.1),
+        (id_c_f13, 1.3),
+        (id_c_f57, 5.7),
+        (id_c_f31, 3.1),
+        (id_c_f19, 1.9),
+        (id_c_f11, 1.1),
+        (id_c_f49, 4.9),
+        (id_c_f27, 2.7),
+    ];
+    let mut ci = 0usize;
+    while ci < consts.len() {
+        ins(&mut globals, OP_CONSTANT,
+            &[ID_FLOAT, consts[ci].0, consts[ci].1.to_bits()]);
+        ci += 1;
+    }
     ins(&mut globals, OP_VARIABLE,
         &[id_ptr_sampled, id_map_var, 0]);
     ins(&mut globals, OP_VARIABLE,
@@ -378,6 +449,24 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
         &[id_ptr_uvec4, ac_slabs, id_uniform_var, ID_CONST_2U]);
     let slabs = fresh();
     ins(&mut code, OP_LOAD, &[id_uvec4, slabs, ac_slabs]);
+    let ac_quality = fresh();
+    ins(&mut code, OP_ACCESS_CHAIN,
+        &[ID_PTR_UNIFORM_VEC4, ac_quality, id_uniform_var,
+          id_const_3u]);
+    let quality = fresh();
+    ins(&mut code, OP_LOAD, &[ID_VEC4, quality, ac_quality]);
+    let q_perturb = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, q_perturb, quality, 0]);
+    let q_prefilter = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, q_prefilter, quality, 1]);
+    let q_texel_u = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, q_texel_u, quality, 2]);
+    let q_texel_v = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, q_texel_v, quality, 3]);
     let world1 = fresh();
     ins(&mut code, OP_COMPOSITE_CONSTRUCT,
         &[ID_VEC4, world1, ID_V_WORLD, ID_CONST_1F]);
@@ -399,31 +488,289 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
     ins(&mut code, OP_FDIV, &[ID_FLOAT, pu, px, pw]);
     let pv = fresh();
     ins(&mut code, OP_FDIV, &[ID_FLOAT, pv, py, pw]);
+    // Material + uv gate on the unperturbed uv, then a
+    // structured branch: non-slab pixels skip the
+    // perturbation gradient and all five taps (the
+    // PlayCanvas per-material form; speed contract).
+    // Slab pixels compute exactly the header form.
+    let slab0 = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_UINT, slab0, slabs, 0]);
+    let slab1 = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_UINT, slab1, slabs, 1]);
+    let eq0 = fresh();
+    ins(&mut code, OP_I_EQUAL,
+        &[ID_BOOL, eq0, ID_MATERIAL, slab0]);
+    let eq1 = fresh();
+    ins(&mut code, OP_I_EQUAL,
+        &[ID_BOOL, eq1, ID_MATERIAL, slab1]);
+    let is_slab = fresh();
+    ins(&mut code, OP_LOGICAL_OR, &[ID_BOOL, is_slab, eq0, eq1]);
+    let ge0 = fresh();
+    ins(&mut code, OP_F_ORD_GREATER_THAN,
+        &[ID_BOOL, ge0, pu, ID_CONST_0F]);
+    let le1 = fresh();
+    ins(&mut code, OP_F_ORD_LESS_THAN,
+        &[ID_BOOL, le1, pu, ID_CONST_1F]);
+    let ge0y = fresh();
+    ins(&mut code, OP_F_ORD_GREATER_THAN,
+        &[ID_BOOL, ge0y, pv, ID_CONST_0F]);
+    let le1y = fresh();
+    ins(&mut code, OP_F_ORD_LESS_THAN,
+        &[ID_BOOL, le1y, pv, ID_CONST_1F]);
+    let wpos = fresh();
+    ins(&mut code, OP_F_ORD_GREATER_THAN,
+        &[ID_BOOL, wpos, pw, ID_CONST_0F]);
+    let g1 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g1, ge0, le1]);
+    let g2 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g2, ge0y, le1y]);
+    let g3 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g3, g1, g2]);
+    let g4 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g4, g3, wpos]);
+    let gate_b = fresh();
+    ins(&mut code, OP_LOGICAL_AND,
+        &[ID_BOOL, gate_b, is_slab, g4]);
+    let label_quality = fresh();
+    let label_skip = fresh();
+    let label_merge = fresh();
+    // OpSelectionMerge 247, OpBranchConditional 250,
+    // OpLabel 248, OpBranch 249, OpPhi 245.
+    ins(&mut code, 247, &[label_merge, 0]);
+    ins(&mut code, 250,
+        &[gate_b, label_quality, label_skip]);
+    ins(&mut code, 248, &[label_quality]);
+    // Procedural micro-normal gradient g(world.xz),
+    // header form. GLSL.std.450 Sin = 13, Cos = 14.
+    let wx = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, wx, ID_V_WORLD, 0]);
+    let wz = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, wz, ID_V_WORLD, 2]);
+    let ga1 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, ga1, wx, id_c_f21]);
+    let ga2 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, ga2, wz, id_c_f13]);
+    let ga = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, ga, ga1, ga2]);
+    let gs1 = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, gs1, ID_GLSL, 13, ga]);
+    let gb1 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, gb1, wx, id_c_f57]);
+    let gb2 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, gb2, wz, id_c_f31]);
+    let gb = fresh();
+    ins(&mut code, OP_FSUB, &[ID_FLOAT, gb, gb1, gb2]);
+    let gs2 = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, gs2, ID_GLSL, 13, gb]);
+    let gs2h = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, gs2h, gs2, id_const_half]);
+    let gx = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, gx, gs1, gs2h]);
+    let gc1 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, gc1, wz, id_c_f19]);
+    let gc2 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, gc2, wx, id_c_f11]);
+    let gc = fresh();
+    ins(&mut code, OP_FSUB, &[ID_FLOAT, gc, gc1, gc2]);
+    let gco1 = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, gco1, ID_GLSL, 14, gc]);
+    let gd1 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, gd1, wz, id_c_f49]);
+    let gd2 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, gd2, wx, id_c_f27]);
+    let gd = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, gd, gd1, gd2]);
+    let gco2 = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, gco2, ID_GLSL, 14, gd]);
+    let gco2h = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, gco2h, gco2, id_const_half]);
+    let gz = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, gz, gco1, gco2h]);
+    // uv perturbation: puv += g * amp (gate below reads
+    // the perturbed pu/pv, so edge behaviour follows).
+    let uv_amp0 = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, uv_amp0, id_c_perturb_uv, ID_ROUGHNESS]);
+    let uv_amp = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, uv_amp, uv_amp0, q_perturb]);
+    let du = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, du, gx, uv_amp]);
+    let dv = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, dv, gz, uv_amp]);
+    let pu_p = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, pu_p, pu, du]);
+    let pv_p = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, pv_p, pv, dv]);
+    let pu = pu_p;
+    let pv = pv_p;
     let puv = fresh();
     ins(&mut code, OP_COMPOSITE_CONSTRUCT,
         &[id_vec2, puv, pu, pv]);
+    // Perturbed normal for Fresnel + elongation.
+    let tilt_amp0 = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, tilt_amp0, id_c_perturb_tilt,
+          ID_ROUGHNESS]);
+    let tilt_amp = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, tilt_amp, tilt_amp0, q_perturb]);
+    let tilt_x = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, tilt_x, gx, tilt_amp]);
+    let tilt_z = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, tilt_z, gz, tilt_amp]);
+    let tilt = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[ID_VEC3, tilt, tilt_x, ID_CONST_0F, tilt_z]);
+    let np_raw = fresh();
+    ins(&mut code, OP_FADD, &[ID_VEC3, np_raw, ID_NORMAL, tilt]);
+    let np_len2 = fresh();
+    ins(&mut code, OP_DOT,
+        &[ID_FLOAT, np_len2, np_raw, np_raw]);
+    let np_inv = fresh();
+    // GLSL.std.450 InverseSqrt = 32.
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, np_inv, ID_GLSL, 32, np_len2]);
+    let np = fresh();
+    ins(&mut code, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, np, np_raw, np_inv]);
+    let ndv = fresh();
+    ins(&mut code, OP_DOT, &[ID_FLOAT, ndv, np, ID_VIEW]);
+    let cos_q = fresh();
+    // GLSL.std.450 FClamp = 43, FMax = 40, Exp2 = 29.
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, cos_q, ID_GLSL, 43, ndv, ID_CONST_0F,
+          ID_CONST_1F]);
+    let elong_den = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, elong_den, ID_GLSL, 40, cos_q,
+          id_c_quarter]);
+    let elong_raw = fresh();
+    ins(&mut code, OP_FDIV,
+        &[ID_FLOAT, elong_raw, ID_CONST_1F, elong_den]);
+    let elong = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, elong, ID_GLSL, 43, elong_raw,
+          ID_CONST_1F, id_c_elong_max]);
+    // Roughness prefilter approximation (header): lod
+    // drop + anisotropic 5-tap kernel; quality (0,0)
+    // collapses every tap onto the legacy sample.
     let max_lod = fresh();
     ins(&mut code, OP_COMPOSITE_EXTRACT,
         &[ID_FLOAT, max_lod, params, 2]);
-    let lod = fresh();
+    let lod_legacy = fresh();
     ins(&mut code, OP_FMUL,
-        &[ID_FLOAT, lod, ID_ROUGHNESS, max_lod]);
+        &[ID_FLOAT, lod_legacy, ID_ROUGHNESS, max_lod]);
+    let lod_drop = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, lod_drop, id_c_lod_drop, q_prefilter]);
+    let lod_raw = fresh();
+    ins(&mut code, OP_FSUB,
+        &[ID_FLOAT, lod_raw, lod_legacy, lod_drop]);
+    let lod = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, lod, ID_GLSL, 43, lod_raw, ID_CONST_0F,
+          max_lod]);
+    let lod_pow = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, lod_pow, ID_GLSL, 29, lod]);
+    let rad0 = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, rad0, id_c_radius, lod_pow]);
+    let rad_tex = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, rad_tex, rad0, q_prefilter]);
+    let rad_u = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, rad_u, rad_tex, q_texel_u]);
+    let rad_v0 = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, rad_v0, rad_tex, q_texel_v]);
+    let rad_v = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, rad_v, rad_v0, elong]);
+    let pu_r = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, pu_r, pu, rad_u]);
+    let pu_l = fresh();
+    ins(&mut code, OP_FSUB, &[ID_FLOAT, pu_l, pu, rad_u]);
+    let pv_u = fresh();
+    ins(&mut code, OP_FADD, &[ID_FLOAT, pv_u, pv, rad_v]);
+    let pv_d = fresh();
+    ins(&mut code, OP_FSUB, &[ID_FLOAT, pv_d, pv, rad_v]);
+    let puv_r = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[id_vec2, puv_r, pu_r, pv]);
+    let puv_l = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[id_vec2, puv_l, pu_l, pv]);
+    let puv_u = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[id_vec2, puv_u, pu, pv_u]);
+    let puv_d = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[id_vec2, puv_d, pu, pv_d]);
     let sampled = fresh();
     ins(&mut code, OP_LOAD, &[id_sampled, sampled, id_map_var]);
-    let refl4 = fresh();
-    // ImageOperands Lod = 0x2.
-    ins(&mut code, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-        &[ID_VEC4, refl4, sampled, puv, 2, lod]);
+    // ImageOperands Lod = 0x2. Five explicit-lod taps.
+    let tap_uvs = [puv, puv_r, puv_l, puv_u, puv_d];
+    let mut tap_rgb: [u32; 5] = [0; 5];
+    let mut ti = 0usize;
+    while ti < 5 {
+        let tap4 = fresh();
+        ins(&mut code, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+            &[ID_VEC4, tap4, sampled, tap_uvs[ti], 2, lod]);
+        let tap3 = fresh();
+        // VectorShuffle rgb of the sampled vec4.
+        ins(&mut code, 79,
+            &[ID_VEC3, tap3, tap4, tap4, 0, 1, 2]);
+        tap_rgb[ti] = tap3;
+        ti += 1;
+    }
+    let ring01 = fresh();
+    ins(&mut code, OP_FADD,
+        &[ID_VEC3, ring01, tap_rgb[1], tap_rgb[2]]);
+    let ring23 = fresh();
+    ins(&mut code, OP_FADD,
+        &[ID_VEC3, ring23, tap_rgb[3], tap_rgb[4]]);
+    let ring = fresh();
+    ins(&mut code, OP_FADD, &[ID_VEC3, ring, ring01, ring23]);
+    let center_w = fresh();
+    ins(&mut code, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, center_w, tap_rgb[0], id_c_center_w]);
+    let ring_w = fresh();
+    ins(&mut code, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, ring_w, ring, id_c_ring_w]);
+    let refl_q = fresh();
+    ins(&mut code, OP_FADD,
+        &[ID_VEC3, refl_q, center_w, ring_w]);
+    ins(&mut code, 249, &[label_merge]);
+    ins(&mut code, 248, &[label_skip]);
+    let refl_s = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[ID_VEC3, refl_s, ID_CONST_0F, ID_CONST_0F,
+          ID_CONST_0F]);
+    ins(&mut code, 249, &[label_merge]);
+    ins(&mut code, 248, &[label_merge]);
     let refl = fresh();
-    // VectorShuffle rgb of the sampled vec4.
-    ins(&mut code, 79, &[ID_VEC3, refl, refl4, refl4, 0, 1, 2]);
-    let ndv = fresh();
-    ins(&mut code, OP_DOT, &[ID_FLOAT, ndv, ID_NORMAL, ID_VIEW]);
+    ins(&mut code, 245,
+        &[ID_VEC3, refl, refl_q, label_quality, refl_s,
+          label_skip]);
     let cos_t = fresh();
-    // GLSL.std.450 FClamp = 43.
-    ins(&mut code, OP_EXT_INST,
-        &[ID_FLOAT, cos_t, ID_GLSL, 43, ndv, ID_CONST_0F,
-          ID_CONST_1F]);
+    ins(&mut code, 245,
+        &[ID_FLOAT, cos_t, cos_q, label_quality,
+          ID_CONST_1F, label_skip]);
     let t1 = fresh();
     ins(&mut code, OP_FSUB, &[ID_FLOAT, t1, ID_CONST_1F, cos_t]);
     let t2 = fresh();
@@ -460,48 +807,6 @@ pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
     let w_clamped = fresh();
     ins(&mut code, OP_EXT_INST,
         &[ID_VEC3, w_clamped, ID_GLSL, 43, w_raw, zero3, maxw3]);
-    // Material gate: pc.material in {slabs.x, slabs.y}.
-    let slab0 = fresh();
-    ins(&mut code, OP_COMPOSITE_EXTRACT,
-        &[ID_UINT, slab0, slabs, 0]);
-    let slab1 = fresh();
-    ins(&mut code, OP_COMPOSITE_EXTRACT,
-        &[ID_UINT, slab1, slabs, 1]);
-    let eq0 = fresh();
-    ins(&mut code, OP_I_EQUAL,
-        &[ID_BOOL, eq0, ID_MATERIAL, slab0]);
-    let eq1 = fresh();
-    ins(&mut code, OP_I_EQUAL,
-        &[ID_BOOL, eq1, ID_MATERIAL, slab1]);
-    let is_slab = fresh();
-    ins(&mut code, OP_LOGICAL_OR, &[ID_BOOL, is_slab, eq0, eq1]);
-    // uv-in gate + in front of the mirrored camera.
-    let ge0 = fresh();
-    ins(&mut code, OP_F_ORD_GREATER_THAN,
-        &[ID_BOOL, ge0, pu, ID_CONST_0F]);
-    let le1 = fresh();
-    ins(&mut code, OP_F_ORD_LESS_THAN,
-        &[ID_BOOL, le1, pu, ID_CONST_1F]);
-    let ge0y = fresh();
-    ins(&mut code, OP_F_ORD_GREATER_THAN,
-        &[ID_BOOL, ge0y, pv, ID_CONST_0F]);
-    let le1y = fresh();
-    ins(&mut code, OP_F_ORD_LESS_THAN,
-        &[ID_BOOL, le1y, pv, ID_CONST_1F]);
-    let wpos = fresh();
-    ins(&mut code, OP_F_ORD_GREATER_THAN,
-        &[ID_BOOL, wpos, pw, ID_CONST_0F]);
-    let g1 = fresh();
-    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g1, ge0, le1]);
-    let g2 = fresh();
-    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g2, ge0y, le1y]);
-    let g3 = fresh();
-    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g3, g1, g2]);
-    let g4 = fresh();
-    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g4, g3, wpos]);
-    let gate_b = fresh();
-    ins(&mut code, OP_LOGICAL_AND,
-        &[ID_BOOL, gate_b, is_slab, g4]);
     let gate = fresh();
     ins(&mut code, OP_SELECT,
         &[ID_FLOAT, gate, gate_b, ID_CONST_1F, ID_CONST_0F]);

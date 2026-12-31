@@ -14,7 +14,13 @@
 //      weight — Floor 0.7 / PlatformTop 0.85 on car;
 //   4. main rerun byte-identical (determinism gate), then
 //      strength-0 off frame through the same pipeline for
-//      on/off quantification (verify_planar_main).
+//      on/off quantification (verify_planar_main), and,
+//      when quality is on, a legacy-quality frame
+//      (perturb/prefilter scales 0, same map) for the
+//      quality delta: floor-band luma, red reflection,
+//      changed and PSNR (planar_quality_delta).
+// Reflection resolution: half by default, full with
+// divisor 1 (--planar-full, 4x reflection texels).
 // Same degradation contract as package_frame: no ICD /
 // no device / no graphics queue is Blocked (exit 3 in
 // probe_main), never a fake frame, never a bob fallback.
@@ -47,9 +53,10 @@ use crate::pipeline::err_at;
 use crate::planar_main::{
     detect_slabs, mip_levels, mirrored_view,
     oblique_projection, pack_planar_main_uniform,
-    texture_matrix, verify_planar_main, PlanarMain,
+    planar_quality_delta, texture_matrix,
+    verify_planar_main, PlanarMain, PlanarQuality,
     PLANAR_MAIN_BINDING_MAP, PLANAR_MAIN_BINDING_UNIFORM,
-    PLANAR_MAIN_DIVISOR, PLANAR_MAIN_STRENGTH,
+    PLANAR_MAIN_STRENGTH, PLANAR_QUALITY_LEGACY,
 };
 use crate::planar_main_device::run_device;
 use crate::planar_main_setup::{
@@ -92,7 +99,16 @@ pub fn run_planar_main_frame(
     consumed: &ConsumedScene,
     width: u32,
     height: u32,
+    divisor: u32,
+    quality: PlanarQuality,
 ) -> ProbeOutcome {
+    if divisor != 1 && divisor != 2 {
+        return ProbeOutcome::Err(format!(
+            "gpu planar main: divisor {} not in {{1, 2}}; \
+             refusing an unstated reflection scale",
+            divisor
+        ));
+    }
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return ProbeOutcome::Err(format!(
             "size {}x{} out of spike bounds (1..=8192)",
@@ -156,8 +172,9 @@ pub fn run_planar_main_frame(
         run_device(move |device, queue, family, type_flags, name, device_type, api_version| {
             render(
                 device, queue, family, type_flags, consumed,
-                &slabs, &main_fragment, width, height, name,
-                device_type, api_version,
+                &slabs, &main_fragment, width, height,
+                divisor, quality, name, device_type,
+                api_version,
             )
         })
     }
@@ -196,6 +213,8 @@ unsafe fn render(
     main_fragment: &[u32],
     width: u32,
     height: u32,
+    divisor: u32,
+    quality: PlanarQuality,
     name: String,
     device_type: u32,
     api_version: u32,
@@ -203,7 +222,8 @@ unsafe fn render(
     let mut chain = Chain::new();
     let outcome = render_inner(
         device, queue, family, type_flags, consumed, slabs,
-        main_fragment, width, height, &mut chain,
+        main_fragment, width, height, divisor, quality,
+        &mut chain,
     );
     chain.destroy(device);
     match outcome {
@@ -230,14 +250,16 @@ unsafe fn render_inner(
     main_fragment: &[u32],
     width: u32,
     height: u32,
+    divisor: u32,
+    quality: PlanarQuality,
     chain: &mut Chain,
 ) -> Result<Vec<u8>, ProbeOutcome> {
-    let refl_w = width / PLANAR_MAIN_DIVISOR;
-    let refl_h = height / PLANAR_MAIN_DIVISOR;
+    let refl_w = width / divisor;
+    let refl_h = height / divisor;
     if refl_w == 0 || refl_h == 0 {
         return Err(ProbeOutcome::Err(format!(
-            "size {}x{} too small for half-res planar map",
-            width, height
+            "size {}x{} too small for planar map divisor {}",
+            width, height, divisor
         )));
     }
     let levels = mip_levels(refl_w, refl_h);
@@ -320,6 +342,9 @@ unsafe fn render_inner(
         max_lod,
         PLANAR_MAIN_STRENGTH,
         slabs,
+        quality,
+        refl_w,
+        refl_h,
     );
     chain.planar_buf = map_geometry(upload_host_buffer(
         device,
@@ -684,8 +709,44 @@ unsafe fn render_inner(
         "gpu: planar main rerun byte-identical \
          (deterministic, no noise)"
     );
+    // Legacy-quality A/B frame (same map, scales 0):
+    // only when quality is on; legacy mode's on frame
+    // already is that frame.
+    let quality_on =
+        quality.perturb != 0.0 || quality.prefilter != 0.0;
+    let legacy = if quality_on {
+        let planar_legacy = pack_planar_main_uniform(
+            &tex_matrix,
+            slabs.plane_y,
+            max_lod,
+            PLANAR_MAIN_STRENGTH,
+            slabs,
+            PLANAR_QUALITY_LEGACY,
+            refl_w,
+            refl_h,
+        );
+        rewrite_buffer(
+            device,
+            chain.planar_buf.memory,
+            chain.planar_buf.memory_flags,
+            &planar_legacy,
+        )?;
+        Some(submit_main(
+            device, queue, family, chain, consumed, width,
+            height, main_clear,
+        )?)
+    } else {
+        None
+    };
     let planar_off = pack_planar_main_uniform(
-        &tex_matrix, slabs.plane_y, max_lod, 0.0, slabs,
+        &tex_matrix,
+        slabs.plane_y,
+        max_lod,
+        0.0,
+        slabs,
+        quality,
+        refl_w,
+        refl_h,
     );
     rewrite_buffer(
         device,
@@ -722,6 +783,50 @@ unsafe fn render_inner(
         metrics.changed_lower_half,
         metrics.changed
     );
+    println!(
+        "gpu: planar main quality divisor {} perturb {:.2} \
+         prefilter {:.2} map {}x{} floor-band luma \
+         on {:.2} off {:.2} band red reflection {} px \
+         psnr on/off {:.2}dB band {:.2}dB",
+        divisor,
+        quality.perturb,
+        quality.prefilter,
+        refl_w,
+        refl_h,
+        metrics.band_luma_on,
+        metrics.band_luma_off,
+        metrics.band_red_reflection,
+        metrics.psnr_on_off,
+        metrics.band_psnr_on_off
+    );
+    if let Some(legacy_frame) = &legacy {
+        let delta = planar_quality_delta(
+            &on, legacy_frame, width, height,
+        )
+        .map_err(ProbeOutcome::Err)?;
+        let legacy_metrics =
+            verify_planar_main(legacy_frame, &off, width, height)
+                .map_err(ProbeOutcome::Err)?;
+        println!(
+            "gpu: planar main quality-vs-legacy changed \
+             {}/{} ge2 {} band changed {} ge2 {} mean|d| \
+             {:.3}B psnr {:.2}dB band {:.2}dB band luma \
+             quality {:.2} legacy {:.2} band red quality \
+             {} legacy {} (same map, scales 0 legacy)",
+            delta.changed,
+            metrics.total_pixels,
+            delta.changed_ge2,
+            delta.band_changed,
+            delta.band_changed_ge2,
+            delta.mean_abs_delta,
+            delta.psnr,
+            delta.band_psnr,
+            delta.band_luma_quality,
+            delta.band_luma_legacy,
+            metrics.band_red_reflection,
+            legacy_metrics.band_red_reflection
+        );
+    }
     Ok(on)
 }
 

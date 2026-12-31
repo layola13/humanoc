@@ -380,3 +380,96 @@ per-material useSkybox=false 无包面；area 补偿灯回收
 （env 落地后 welcome/car fill 灯）归校准线，未动。
 bob traced 唯一验收真相不变，fast 帧永不进
 preview/台账/verify。
+
+## 10. car planar 反射质量（线5，2026-12-31）
+
+对象：car 双 slab planar_main（§3 pass 3）的三项质量
+残余——半分辨率 map、无 normal perturbation、
+roughness 线性 lod 非 GGX 预过滤。本节三项全落：
+程序化微法线扰动 + roughness 预过滤近似为默认质量
+形，全分辨率 map 为显式可选。**bob traced 仍是唯一
+验收真相**：fast 帧永不进 preview/画廊/相似度台账/
+verify。
+
+形态（契约 `crates/hb_gpu/src/planar_main.rt`，
+fragment patch `planar_main_spirv.rt`）：
+
+1. **normal 扰动**：程序化微法线梯度
+   g(world.xz)（两正弦倍频，波长约 3m/1.1m，确定性、
+   无纹理、无 RNG、无闪烁），planar uv 偏移
+   g·0.005·roughness，Fresnel 法线 xz 倾斜
+   g·0.10·roughness（抛光混凝土地面起伏形，
+   PlayCanvas distortion 形）。slab stated normal
+   map 仍未被 package fragment 采样（纹理线通道），
+   本形是登记的近似、不是冒充 map。幅值经目检
+   校准：初版 0.016/0.30 成哈哈镜波纹，降至
+   0.005/0.10 后面板倒影条直、地板无波带。
+2. **roughness 预过滤近似**：5-tap 各向异性核
+   （中心 0.40、环 0.15×4，权重和 1 能量守恒）
+   替代 box mip 单 tap：base lod =
+   clamp(roughness·max_lod − 0.5, 0, max_lod)
+   （floor 1.28→0.78、platform 0.96→0.46），tap
+   半径 0.65·2^lod texel，v 向按掠射拉长
+   clamp(1/max(cos,0.25),1,1.8)——GGX lobe 形的
+   各向异性核，登记为近似、非重要性积分。
+3. **全分辨率可选**：`--planar-full` map 854×480
+   （默认半分 427×240，4× 反射 texel）；
+   `--planar-legacy` 质量 scale (0,0) 回旧形
+   （单 tap roughness 线性 lod、无扰动，同管线
+   A/B 对照）。uniform 扩 112B 带 quality vec4
+   (perturb, prefilter, texel_u, texel_v)。
+4. **速度形**：material+uv gate 前移后结构化分支，
+   非 slab 像素跳过梯度与全部 5 tap（PlayCanvas
+   按材质着色形）；slab 像素计算与契约逐字一致，
+   legacy 帧与分支前逐字节相同实测。
+
+量化（SwiftShader 854×480，car 包，env 2.6 声明值；
+地板带 = 底部 34% 行，线8 同口径。派生包口径：
+origin/main 的 exporter 仍拒绝 car 非方形 area 灯、
+共享树包含未落 main 的 sizeY/emissive/texture 通道，
+量化包在 build/ 内剥未知键、emissive 折进 baseColor
+×0.045——相对 A/B 有效，绝对亮度非校准帧，
+band luma 5.78 vs bob traced 38.87 即此因，
+PSNR vs traced 11.01dB 只登记不作质量判据）：
+
+| 形 | map | changed vs off | 红倒影 px | band luma | band 红 px | PSNR on/off (band) |
+|---|---|---|---|---|---|---|
+| legacy 半分 | 427×240 | 133357 | 31279 | 5.81 | 12536 | 35.41 (35.76) |
+| quality 半分（默认） | 427×240 | 133846 | 29734 | 5.78 | 11127 | 35.48 (35.85) |
+| quality 全分 | 854×480 | 132911 | 30017 | 5.78 | 11450 | 35.24 (35.48) |
+| legacy 全分 | 854×480 | 132490 | 31496 | 5.81 | 12852 | 35.22 (35.51) |
+
+- quality vs legacy（同 map）：半分 changed
+  64232/409920、ge2 16353、band changed 39688、
+  mean|d| 0.118B、PSNR 54.43dB（band 52.21）；
+  全分 changed 60210、PSNR 54.36dB（band 52.55）。
+  扰动+预过滤是细腻化不是改画面：band luma
+  5.81→5.78（能量基本守恒），band 红像素
+  12536→11127（核扩散摊薄峰值红、阈值口径下
+  减少，目检红车/轮倒影仍可读、面板条更干净）。
+- 半分 vs 全分（同质量形）：changed 36372、
+  mean|d| 0.107B、PSNR 51.87dB（band 48.68）；
+  legacy 半/全 PSNR 51.08dB。半分已接近全分，
+  全分只作可选质量档、不改默认（速度预算）。
+- 确定性：quality 主帧复跑逐字节一致（链内门）；
+  legacy 形与旧 binary 指标逐项相同、分支后帧
+  逐字节相同。负向：`--planar-full` 无
+  `--planar-main` exit 2；无 ICD BLOCKED exit 3。
+- 速度（SwiftShader CPU 链时间，含 selftest+解析+
+  反射+mip+3~4 次主帧提交，user 时间 2 跑）：
+  旧 1-tap binary 7.8/8.0s，新 legacy（5-tap
+  分支形）7.7/7.8s——分支跳过非 slab 后与旧形
+  同速；quality 默认链 9.8/11.3s（多一次 legacy
+  A/B 主帧提交，生产帧无此项）；全分链
+  11.3/10.9s。真 GPU 帧时未验，不宣称 fps。
+- selftest 658（rebase 后基线，本线 +12：质量契约 pin、预过滤
+  lod/radius/拉长、梯度有界/平滑、uniform
+  quality vec4、patch 5 采样+Sin/Cos、band
+  luma/红/PSNR、quality delta 正负例）。
+
+残余（登记不假修）：扰动是程序化梯度非 slab
+normal map；预过滤是 5-tap 核近似非 GGX 积分；
+car 包生成仍依赖未落 main 的 exporter 通道
+（sizeY/emissive/texture），量化为派生包相对
+A/B；真 GPU 帧时未验。bob traced 唯一验收
+真相，fast 帧永不进 preview/台账/verify。

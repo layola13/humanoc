@@ -34,8 +34,33 @@
 // Blend form (fragment patch + this contract, one source):
 //   gate   pc.material in {slab0, slab1} (uniform uvec4)
 //   puv    (tex_matrix * vec4(v_world,1)).xy/w (bias in matrix)
-//   refl   textureLod(planar_map, puv,
-//                     roughness * max_lod).rgb   (HDR)
+//   grad   procedural micro-normal gradient g(v_world.xz)
+//          (planar_perturb_gradient: two smooth sine
+//          octaves, wavelengths ~3m/~1.1m, deterministic,
+//          no texture, no RNG, no sparkle); puv +=
+//          g * PERTURB_UV_PER_ROUGHNESS * roughness *
+//          quality.perturb, and the Fresnel normal tilts
+//          by g * PERTURB_TILT_PER_ROUGHNESS * roughness
+//          * quality.perturb in xz (polished-concrete
+//          undulation, PlayCanvas distortion form; the
+//          slab normal map is still not sampled, so this
+//          is the stated approximation, not the map)
+//   refl   roughness prefilter approximation, 5 taps
+//          (centre 0.40, ring 0.15 each): base lod =
+//          clamp(roughness*max_lod -
+//          PREFILTER_LOD_DROP*quality.prefilter, 0,
+//          max_lod), tap radius =
+//          PREFILTER_RADIUS_TEXELS * 2^lod texels,
+//          stretched along v by the grazing elongation
+//          clamp(1/max(cos_t,0.25),1,1.8) — a GGX-lobe
+//          shaped anisotropic kernel standing in for
+//          the prefilter integral the box mip chain
+//          cannot state (energy preserved: weights sum
+//          to 1, total blur matched to the legacy
+//          roughness-linear lod by the lod drop).
+//          quality (0,0) is the legacy form exactly:
+//          one effective tap at roughness*max_lod,
+//          unperturbed uv (A/B control, same pipeline)
 //   F      f0 + (1-f0) * (1-clamp(dot(n,view),0,1))^5,
 //          f0 = package fragment's own mix(0.04, base,
 //          metallic) — per material, so Floor 0.7 and
@@ -49,12 +74,15 @@
 // preview/ledger/verify. Registered residuals: reflection
 // pass shades with the fog-MRT fragment (linear L_surf,
 // analytic fog stated-flag cleared in its scene-uniform
-// copy so fog applies once, in the main frame); no
-// normal perturbation of the planar uv (floor normal maps
-// are not sampled by the package fragment yet — texture
-// line's channel); mip lod is roughness-linear, not a
-// GGX prefilter integral; reflection resolution is half
-// the main frame per axis (FAST_PIPELINE pass 3 budget).
+// copy so fog applies once, in the main frame); the
+// normal perturbation is procedural, not the slab's
+// stated normal map (package fragment does not sample
+// it yet — texture line's channel); the prefilter is a
+// 5-tap anisotropic kernel approximation, not a GGX
+// importance integral; reflection resolution is half
+// the main frame per axis by default (FAST_PIPELINE
+// pass 3 budget), full resolution is the explicit
+// --planar-full option (4x reflection texels).
 
 use crate::camera::{look_at, GpuCamera, Mat4};
 use crate::scene_consume::{
@@ -66,10 +94,86 @@ use crate::scene_consume::{
 /// (set 0; 0 = MVP uniform, 1 = scene uniform, existing).
 pub const PLANAR_MAIN_BINDING_MAP: u32 = 2;
 pub const PLANAR_MAIN_BINDING_UNIFORM: u32 = 3;
-/// Planar uniform bytes: mat4 + vec4 params + uvec4 slabs.
-pub const PLANAR_MAIN_UNIFORM_BYTES: usize = 96;
-/// Reflection render scale: half resolution each axis.
+/// Planar uniform bytes: mat4 + vec4 params + uvec4
+/// slabs + vec4 quality.
+pub const PLANAR_MAIN_UNIFORM_BYTES: usize = 112;
+/// Reflection render scale: half resolution each axis
+/// by default; --planar-full uses divisor 1.
 pub const PLANAR_MAIN_DIVISOR: u32 = 2;
+pub const PLANAR_MAIN_DIVISOR_FULL: u32 = 1;
+/// Quality contract (header): uv offset per unit
+/// roughness at gradient 1, normal tilt per unit
+/// roughness, prefilter lod drop and tap radius.
+pub const PERTURB_UV_PER_ROUGHNESS: f32 = 0.005;
+pub const PERTURB_TILT_PER_ROUGHNESS: f32 = 0.10;
+pub const PREFILTER_LOD_DROP: f32 = 0.5;
+pub const PREFILTER_RADIUS_TEXELS: f32 = 0.65;
+pub const PREFILTER_CENTER_WEIGHT: f32 = 0.40;
+pub const PREFILTER_RING_WEIGHT: f32 = 0.15;
+/// Floor band for quantification: bottom 34% of rows
+/// (line8 triple-compare band, one definition).
+pub const FLOOR_BAND_TOP_FRACTION: f64 = 0.66;
+
+/// Quality scales in the uniform quality vec4:
+/// (perturb, prefilter, texel_u, texel_v). (1,1) is
+/// the shipped quality form, (0,0) the legacy A/B.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarQuality {
+    pub perturb: f32,
+    pub prefilter: f32,
+}
+
+pub const PLANAR_QUALITY_DEFAULT: PlanarQuality =
+    PlanarQuality { perturb: 1.0, prefilter: 1.0 };
+pub const PLANAR_QUALITY_LEGACY: PlanarQuality =
+    PlanarQuality { perturb: 0.0, prefilter: 0.0 };
+
+/// Procedural micro-normal gradient at world xz
+/// (header). CPU reference for the fragment form;
+/// components bounded by 1.5, smooth, deterministic.
+pub fn planar_perturb_gradient(x: f64, z: f64) -> (f64, f64) {
+    let gx = (x * 2.1 + z * 1.3).sin()
+        + 0.5 * (x * 5.7 - z * 3.1).sin();
+    let gz = (z * 1.9 - x * 1.1).cos()
+        + 0.5 * (z * 4.9 + x * 2.7).cos();
+    (gx, gz)
+}
+
+/// Prefilter base lod (header): legacy roughness-linear
+/// lod minus the drop the tap kernel replaces.
+pub fn planar_prefilter_lod(
+    roughness: f32,
+    max_lod: f32,
+    prefilter: f32,
+) -> f32 {
+    let lod = roughness * max_lod
+        - PREFILTER_LOD_DROP * prefilter;
+    if lod < 0.0 {
+        0.0
+    } else if lod > max_lod {
+        max_lod
+    } else {
+        lod
+    }
+}
+
+/// Tap radius in map texels at the base lod.
+pub fn planar_tap_radius_texels(lod: f32, prefilter: f32) -> f32 {
+    PREFILTER_RADIUS_TEXELS * (2.0f32).powf(lod) * prefilter
+}
+
+/// Grazing elongation of the kernel along v (header).
+pub fn planar_elongation(cos_t: f32) -> f32 {
+    let c = if cos_t < 0.25 { 0.25 } else { cos_t };
+    let e = 1.0 / c;
+    if e < 1.0 {
+        1.0
+    } else if e > 1.8 {
+        1.8
+    } else {
+        e
+    }
+}
 /// PlayCanvas planar-intensity calibration (header),
 /// shared with planar_floor's composite form.
 pub const PLANAR_MAIN_STRENGTH: f32 = 2.0;
@@ -423,15 +527,20 @@ fn put_u32(buf: &mut [u8], offset: usize, v: u32) {
 
 /// Planar uniform lowering (std140): mat4 tex_matrix @0,
 /// vec4 params (strength, max_weight, max_lod, plane_y)
-/// @64, uvec4 slabs (mat0, mat1, 0, 0) @80. A single
-/// slab material repeats in both slots. strength 0 is
-/// the A/B off state (same pipeline, gate weight zero).
+/// @64, uvec4 slabs (mat0, mat1, 0, 0) @80, vec4
+/// quality (perturb, prefilter, texel_u, texel_v) @96.
+/// A single slab material repeats in both slots.
+/// strength 0 is the A/B off state (same pipeline, gate
+/// weight zero); quality (0,0) is the legacy A/B.
 pub fn pack_planar_main_uniform(
     tex_matrix: &Mat4,
     plane_y: f64,
     max_lod: f32,
     strength: f32,
     slabs: &PlanarMain,
+    quality: PlanarQuality,
+    refl_width: u32,
+    refl_height: u32,
 ) -> Vec<u8> {
     let mut buf = vec![0u8; PLANAR_MAIN_UNIFORM_BYTES];
     let mut i = 0usize;
@@ -454,6 +563,26 @@ pub fn pack_planar_main_uniform(
     }
     put_u32(&mut buf, 80, mat0);
     put_u32(&mut buf, 84, mat1);
+    put_f32(&mut buf, 96, quality.perturb);
+    put_f32(&mut buf, 100, quality.prefilter);
+    put_f32(
+        &mut buf,
+        104,
+        if refl_width > 0 {
+            1.0 / refl_width as f32
+        } else {
+            0.0
+        },
+    );
+    put_f32(
+        &mut buf,
+        108,
+        if refl_height > 0 {
+            1.0 / refl_height as f32
+        } else {
+            0.0
+        },
+    );
     buf
 }
 
@@ -477,6 +606,136 @@ pub struct PlanarMainMetrics {
     /// Changed pixels in the lower half (floor region
     /// sanity: reflection must live there, not sky).
     pub changed_lower_half: usize,
+    /// Floor-band (bottom 34%) mean luma, on frame.
+    pub band_luma_on: f64,
+    /// Floor-band mean luma, off frame.
+    pub band_luma_off: f64,
+    /// Red-reflection pixels inside the floor band.
+    pub band_red_reflection: usize,
+    /// PSNR on vs off, whole frame (dB; 99 if identical).
+    pub psnr_on_off: f64,
+    /// PSNR on vs off, floor band only.
+    pub band_psnr_on_off: f64,
+}
+
+/// Quality A/B delta (quality frame vs legacy frame,
+/// same map/pipeline): how much the perturbation +
+/// prefilter moved the picture, and where.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarQualityDelta {
+    pub changed: usize,
+    pub changed_ge2: usize,
+    pub band_changed: usize,
+    pub band_changed_ge2: usize,
+    pub mean_abs_delta: f64,
+    pub psnr: f64,
+    pub band_psnr: f64,
+    pub band_luma_quality: f64,
+    pub band_luma_legacy: f64,
+}
+
+fn luma(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
+}
+
+fn psnr_from_mse(mse: f64) -> f64 {
+    if mse <= 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    }
+}
+
+fn band_top(height: u32) -> u32 {
+    (height as f64 * FLOOR_BAND_TOP_FRACTION) as u32
+}
+
+/// Compare two presented frames (quality vs legacy, or
+/// full vs half across runs via the same definition).
+pub fn planar_quality_delta(
+    a: &[u8],
+    b: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<PlanarQualityDelta, String> {
+    let total = (width * height) as usize;
+    if a.len() != total * 4 || b.len() != total * 4 {
+        return Err(err(format!(
+            "quality delta inputs {} {} vs {}x{}",
+            a.len(),
+            b.len(),
+            width,
+            height
+        )));
+    }
+    let top = band_top(height);
+    let mut d = PlanarQualityDelta {
+        changed: 0,
+        changed_ge2: 0,
+        band_changed: 0,
+        band_changed_ge2: 0,
+        mean_abs_delta: 0.0,
+        psnr: 99.0,
+        band_psnr: 99.0,
+        band_luma_quality: 0.0,
+        band_luma_legacy: 0.0,
+    };
+    let mut abs_sum = 0.0f64;
+    let mut sq_sum = 0.0f64;
+    let mut band_sq = 0.0f64;
+    let mut band_px = 0usize;
+    let mut p = 0usize;
+    while p < total {
+        let base = p * 4;
+        let in_band = (p as u32 / width) >= top;
+        let mut moved = false;
+        let mut moved_ge2 = false;
+        let mut c = 0usize;
+        while c < 3 {
+            let diff = a[base + c] as f64 - b[base + c] as f64;
+            abs_sum += if diff < 0.0 { -diff } else { diff };
+            sq_sum += diff * diff;
+            if in_band {
+                band_sq += diff * diff;
+            }
+            if diff != 0.0 {
+                moved = true;
+            }
+            if diff >= 2.0 || diff <= -2.0 {
+                moved_ge2 = true;
+            }
+            c += 1;
+        }
+        if moved {
+            d.changed += 1;
+        }
+        if moved_ge2 {
+            d.changed_ge2 += 1;
+        }
+        if in_band {
+            band_px += 1;
+            if moved {
+                d.band_changed += 1;
+            }
+            if moved_ge2 {
+                d.band_changed_ge2 += 1;
+            }
+            d.band_luma_quality +=
+                luma(a[base], a[base + 1], a[base + 2]);
+            d.band_luma_legacy +=
+                luma(b[base], b[base + 1], b[base + 2]);
+        }
+        p += 1;
+    }
+    d.mean_abs_delta = abs_sum / (total * 3) as f64;
+    d.psnr = psnr_from_mse(sq_sum / (total * 3) as f64);
+    if band_px > 0 {
+        d.band_psnr =
+            psnr_from_mse(band_sq / (band_px * 3) as f64);
+        d.band_luma_quality /= band_px as f64;
+        d.band_luma_legacy /= band_px as f64;
+    }
+    Ok(d)
 }
 
 fn abs_i32(v: i32) -> i32 {
@@ -519,15 +778,38 @@ pub fn verify_planar_main(
         changed_mean_rgb: [0.0; 3],
         off_mean_rgb: [0.0; 3],
         changed_lower_half: 0,
+        band_luma_on: 0.0,
+        band_luma_off: 0.0,
+        band_red_reflection: 0,
+        psnr_on_off: 99.0,
+        band_psnr_on_off: 99.0,
     };
+    let top = band_top(height);
     let mut delta_sum = 0.0f64;
+    let mut sq_sum = 0.0f64;
+    let mut band_sq = 0.0f64;
+    let mut band_px = 0usize;
     let mut p = 0usize;
     while p < total {
         let base = p * 4;
+        let in_band = (p as u32 / width) >= top;
+        if in_band {
+            band_px += 1;
+            m.band_luma_on +=
+                luma(on[base], on[base + 1], on[base + 2]);
+            m.band_luma_off +=
+                luma(off[base], off[base + 1], off[base + 2]);
+        }
         let mut moved = false;
         let mut moved_ge2 = false;
         let mut a = 0usize;
         while a < 3 {
+            let diff =
+                on[base + a] as f64 - off[base + a] as f64;
+            sq_sum += diff * diff;
+            if in_band {
+                band_sq += diff * diff;
+            }
             let d =
                 abs_i32(on[base + a] as i32 - off[base + a] as i32);
             if d > 0 {
@@ -558,6 +840,9 @@ pub fn verify_planar_main(
                 && on[base] as i32 - on[base + 1] as i32 >= 8
             {
                 m.red_reflection += 1;
+                if in_band {
+                    m.band_red_reflection += 1;
+                }
             }
             if (p as u32 / width) >= height / 2 {
                 m.changed_lower_half += 1;
@@ -573,6 +858,14 @@ pub fn verify_planar_main(
     }
     m.mean_delta_changed =
         delta_sum / (m.changed * 3) as f64;
+    m.psnr_on_off =
+        psnr_from_mse(sq_sum / (total * 3) as f64);
+    if band_px > 0 {
+        m.band_psnr_on_off =
+            psnr_from_mse(band_sq / (band_px * 3) as f64);
+        m.band_luma_on /= band_px as f64;
+        m.band_luma_off /= band_px as f64;
+    }
     let mut a = 0usize;
     while a < 3 {
         m.changed_mean_rgb[a] /= m.changed as f64;
