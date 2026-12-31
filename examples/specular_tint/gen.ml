@@ -89,7 +89,9 @@ let decode_pisa_face ~face ~exposure dst =
       Bytes.set out (o + 2) (Char.chr (ch 18))
     done
   done;
-  Png_palette.write_png_rgb8 dst 512 512 (Bytes.to_string out)
+  Png_palette.write_png_rgb8 dst 512 512 (Bytes.to_string out);
+  (try Sys.remove "pisa_l0.zst" with _ -> ());
+  (try Sys.remove "pisa_l0.raw" with _ -> ())
 
 (* Single-sided UV quad GLB, scene Z-up -> glTF Y-up. *)
 let write_quad path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv =
