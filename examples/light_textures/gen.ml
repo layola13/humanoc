@@ -18,9 +18,9 @@
    beam; here that modulation is done physically: a point
    light inside a square housing tube (aperture half-angle
    atan(0.3/1.2) = 0.245 rad ~ outer_angle 0.25) shining
-   through a gobo grid of blocker bars at the aperture, so bob
+   through a true-torch gobo plate at the aperture, so bob
    path tracing casts the patterned beam/shadow for real. The
-   pattern is a grid, not the torch PNG (no texture surface);
+   pattern is the TRUE torch PNG (pinned size+md5, alpha plate, traced spp2 registered);
    the housing/gobo are visible geometry at frame right where
    upstream draws only the gizmo cone (kept as yellow edge
    bars on the housing). This script also writes
@@ -35,6 +35,128 @@
      (cd examples/light_textures && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
+
+(* Line4 residual: TRUE torch_spotlight_texture.png as a
+   physical gobo -- decode the pinned PNG, write a black
+   RGBA plate whose alpha = 255 - luminance, so the point
+   light shining through it casts the real torch pattern. *)
+let write_png_rgba path w h raw =
+  let scan = Buffer.create (h * (1 + w * 4)) in
+  for y = 0 to h - 1 do
+    Buffer.add_char scan '\000';
+    Buffer.add_substring scan raw (y * w * 4) (w * 4)
+  done;
+  let scan = Buffer.contents scan in
+  let z = Buffer.create (String.length scan + 64) in
+  Buffer.add_string z "\120\001";
+  let pos = ref 0 in
+  while !pos < String.length scan do
+    let len = min 65535 (String.length scan - !pos) in
+    Buffer.add_char z
+      (Char.chr (if !pos + len = String.length scan then 1 else 0));
+    Buffer.add_char z (Char.chr (len land 0xFF));
+    Buffer.add_char z (Char.chr ((len lsr 8) land 0xFF));
+    let nlen = len lxor 0xFFFF in
+    Buffer.add_char z (Char.chr (nlen land 0xFF));
+    Buffer.add_char z (Char.chr ((nlen lsr 8) land 0xFF));
+    Buffer.add_substring z scan !pos len;
+    pos := !pos + len
+  done;
+  let a = ref 1 and bb = ref 0 in
+  String.iter
+    (fun ch ->
+       a := (!a + Char.code ch) mod 65521;
+       bb := (!bb + !a) mod 65521)
+    scan;
+  Buffer.add_string z (Png_palette.be32_bytes ((!bb lsl 16) lor !a));
+  let chunk oc typ data =
+    output_string oc (Png_palette.be32_bytes (String.length data));
+    output_string oc typ;
+    output_string oc data;
+    output_string oc
+      (Png_palette.be32_bytes (Png_palette.crc32 (typ ^ data)))
+  in
+  let oc = open_out_bin path in
+  output_string oc "\137PNG\r\n\026\n";
+  chunk oc "IHDR"
+    (Png_palette.be32_bytes w ^ Png_palette.be32_bytes h
+     ^ "\008\006\000\000\000");
+  chunk oc "IDAT" (Buffer.contents z);
+  chunk oc "IEND" "";
+  close_out oc
+
+let torch_gobo () =
+  Bevy_asset.fetch "assets/lightmaps"
+    [ ("torch_spotlight_texture.png", 94995,
+       "7bd81aaa5f2e0073898b8e1f94b0af12") ];
+  let s = Png_palette.read_file "torch_spotlight_texture.png" in
+  let w = ref 0 and h = ref 0 in
+  let idat = Buffer.create 65536 in
+  let pos = ref 8 in
+  while !pos + 8 <= String.length s do
+    let len = Png_palette.be32 s !pos in
+    let typ = String.sub s (!pos + 4) 4 in
+    let data = String.sub s (!pos + 8) len in
+    (match typ with
+     | "IHDR" ->
+         w := Png_palette.be32 data 0;
+         h := Png_palette.be32 data 4;
+         if Char.code data.[8] <> 8 || Char.code data.[9] <> 2
+            || Char.code data.[12] <> 0 then
+           failwith "light_textures: want non-interlaced RGB8 torch"
+     | "IDAT" -> Buffer.add_string idat data
+     | _ -> ());
+    pos := !pos + 12 + len
+  done;
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let stride = !w * 3 in
+  let out = Bytes.create (!w * !h * 4) in
+  let prev = ref (Bytes.make stride '\000') in
+  for y = 0 to !h - 1 do
+    let filter = Char.code raw.[y * (stride + 1)] in
+    let row =
+      Bytes.of_string
+        (String.sub raw ((y * (stride + 1)) + 1) stride)
+    in
+    for x = 0 to stride - 1 do
+      let a =
+        if x < 3 then 0 else Char.code (Bytes.get row (x - 3))
+      in
+      let b = Char.code (Bytes.get !prev x) in
+      let c =
+        if x < 3 then 0 else Char.code (Bytes.get !prev (x - 3))
+      in
+      let v = Char.code (Bytes.get row x) in
+      let r =
+        match filter with
+        | 0 -> v
+        | 1 -> v + a
+        | 2 -> v + b
+        | 3 -> v + ((a + b) / 2)
+        | 4 ->
+            let p = a + b - c in
+            let pa = abs (p - a) and pb = abs (p - b)
+            and pc = abs (p - c) in
+            v + (if pa <= pb && pa <= pc then a
+                 else if pb <= pc then b else c)
+        | _ -> failwith "light_textures: bad PNG filter"
+      in
+      Bytes.set row x (Char.chr (r land 0xFF))
+    done;
+    prev := row;
+    for x = 0 to !w - 1 do
+      let lum = Char.code (Bytes.get row (x * 3)) in
+      let o = ((y * !w) + x) * 4 in
+      Bytes.set out o '\000';
+      Bytes.set out (o + 1) '\000';
+      Bytes.set out (o + 2) '\000';
+      Bytes.set out (o + 3) (Char.chr (255 - lum))
+    done
+  done;
+  write_png_rgba "torch_gobo.png" !w !h (Bytes.to_string out)
+
 
 type vec = float * float * float
 
@@ -93,7 +215,7 @@ let header = {|
 # Regenerate: (cd examples/light_textures && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/light_textures/light_textures.humanoc \
-#     --out build/examples/light_textures --fast --size 854x480 \
+#     --out build/examples/light_textures --spp 2 --size 854x480 \
 #     --frames 150 --fps 30 --render light_textures.gif
 schema=humanoc-project/1
 character_id=20
@@ -118,12 +240,8 @@ part=housing_bottom:housing_bottom.glb:matte:0.25,0.25,0.27
 part=housing_side_a:housing_side_a.glb:matte:0.25,0.25,0.27
 part=housing_side_b:housing_side_b.glb:matte:0.25,0.25,0.27
 part=housing_back:housing_back.glb:matte:0.25,0.25,0.27
-part=gobo_v0:gobo_v0.glb:matte:0.05,0.05,0.05
-part=gobo_v1:gobo_v1.glb:matte:0.05,0.05,0.05
-part=gobo_v2:gobo_v2.glb:matte:0.05,0.05,0.05
-part=gobo_h0:gobo_h0.glb:matte:0.05,0.05,0.05
-part=gobo_h1:gobo_h1.glb:matte:0.05,0.05,0.05
-part=gobo_h2:gobo_h2.glb:matte:0.05,0.05,0.05
+part=gobo:gobo.glb:matte:0.05,0.05,0.05
+texture=gobo;file=torch_gobo.png;tscale=1;uv=true
 part=gizmo_0:gizmo_0.glb:neon:1,0.85,0.1
 part=gizmo_1:gizmo_1.glb:neon:1,0.85,0.1
 part=gizmo_2:gizmo_2.glb:neon:1,0.85,0.1
@@ -161,20 +279,16 @@ let () =
   (* back cap behind the light *)
   obox "housing_back.glb" (add s (scale (-0.28) d))
     (u, 0.33) (v, 0.33) (d, 0.03);
-  (* gobo grid at the aperture plane (1.2 ahead of the light):
-     bars at offsets -0.18/0/0.18, thickness 0.055; the beam
-     pattern magnifies ~4x by the cube, like a torch texture *)
+  (* TRUE torch gobo plate at the aperture plane (1.2
+     ahead of the light): alpha = 255 - luminance of the
+     pinned torch PNG, pattern magnifies ~4x by the cube. *)
+  torch_gobo ();
   let g = add s (scale 1.2 d) in
-  List.iteri (fun i off ->
-    obox (Printf.sprintf "gobo_v%d.glb" i)
-      (add g (scale off u)) (v, 0.3) (u, 0.0275) (d, 0.03);
-    obox (Printf.sprintf "gobo_h%d.glb" i)
-      (add g (scale off v)) (u, 0.3) (v, 0.0275) (d, 0.03))
-    [ -0.18; 0.; 0.18 ];
+  obox "gobo.glb" g (u, 0.3) (v, 0.3) (d, 0.01);
   (* yellow gizmo cone edges along the housing corners *)
   List.iteri (fun i (su, sv) ->
     let corner = add (scale (su *. 0.33) u) (scale (sv *. 0.33) v) in
     obox (Printf.sprintf "gizmo_%d.glb" i)
       (add tube_centre corner) (d, 0.725) (u, 0.012) (v, 0.012))
     [ (1., 1.); (1., -1.); (-1., 1.); (-1., -1.) ];
-  print_endline "light_textures: 21 parts"
+  print_endline "light_textures: 16 parts + true torch gobo"
