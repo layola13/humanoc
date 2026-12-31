@@ -275,8 +275,9 @@ roughness 0.06、F0 (0.007,0.008,0.008)（floor albedo
 exit 1。SSR 回归 ok；selftest 585（planar +26）。
 
 welcome 包口径（如实登记）：全量工程 gpu-scene-export
-仍大声拒绝 rig/clip、clearcoat、emissive、texture、
-area 非方形（无包面，他线在途）；量化用线1 fast 包
+仍大声拒绝 rig/clip、clearcoat、texture、
+area 非方形（无包面，他线在途；emissive 面已落，
+见 §11）；量化用线1 fast 包
 （clip 烘焙 frame0、gradient→均值 albedo、emissive→
 albedo、area 方形化、亮度校准旋钮），不进仓。
 scene_consume 材质步长 48B 与 package fragment 材质
@@ -285,7 +286,9 @@ scene_consume 材质步长 48B 与 package fragment 材质
 
 残余：地平线两侧暗椭圆是软盒面板背面（emissive
 剥离后 albedo 受光面）在掠射角的镜像，bob traced
-为自发光亮柱——emissive 通道落地后应消；mask 是
+为自发光亮柱——emissive 通道已落（§11），fast.ml
+派生包仍 emissive→albedo 校准形、未切真通道，
+切后应消（welcome 重校准节）；mask 是
 mutation 绘制非 MRT material-id；主/mask/反射经
 回读+上传进 composite，非 render-target 直绑；无
 oblique clip 平面（平面下几何会漏入反射纹理）；
@@ -496,6 +499,51 @@ PSNR vs traced 11.01dB 只登记不作质量判据）：
 残余（登记不假修）：扰动是程序化梯度非 slab
 normal map；预过滤是 5-tap 核近似非 GGX 积分；
 car 包生成仍依赖未落 main 的 exporter 通道
-（sizeY/emissive/texture），量化为派生包相对
+（sizeY/texture；emissive 已落 §11），量化为派生包相对
 A/B；真 GPU 帧时未验。bob traced 唯一验收
 真相，fast 帧永不进 preview/台账/verify。
+
+## 11. emissive 接包 exporter（线1，2026-12-31）
+
+形态（全链，契约 docs/WEBGPU.md emissive 面）：
+snapshot mat= emissive/emission → gpu-scene-export
+原样进 ExtractedMaterial（新字段，validate：发光色
+[0,1] 三元组、强度 [0,1000]、emission 无 emissive
+孤儿大声拒）→ 包 JSON additive 双键组
+`"emissive": [r,g,b]|null, "emission": n|null`
+（旧包双键缺失读未声明、半组拒，env 组先例）→
+checker 与 hb_gpu consumer 同规则三门 → scene_consume
+pack 材质 uniform 64B emissive vec4（+48，发光色
+sRGB→linear 一次解码、w=resolved strength：
+emission 未声明 resolved=1 登记，未声明 emissive
+恰零）→ package fragment 既有 emissive 项
+（不吃阴影/灯光）。build_snapshot 回 bob 侧同字段
+携带（pipe mat(emission=, emissive=) 真出），防双真相。
+exporter 不再拒 emissive/emission（texture 面线2
+已落 exporter，hb_gpu texture consumer 已落线2，stated texture 与 emissive 组共存自测过，fragment 采样待
+consumer 节）；仍拒 clearcoat/
+sheen/sub-surface/aniso/transmission/ior/
+rig/clip（welcome 全量导出首拒 rig/clip 实测）。
+
+自测：hb_cli selftest ok（hb_render 132，含 Extract/
+writer/checker/exporter emissive 正负例）；hb_gpu
+selftest 699（解析/pack 回读 0.75→0.522522、
+0.95→0.890005、w=3、旧包零、默认强度 1、半组/
+孤儿/HDR/>1000 拒）。真导出探针（build/emissive-probe，
+welcome softbox 形 emissive 0.75,1,0.95×3 面板+地板，
+不进仓）：包文本逐值、消费门过；SwiftShader
+854×480 on/off（同包 emissive 改 null/null）changed≥2
+48932/409920（11.94%，恰面板像素）、mean|d| 17.87B、
+max 168B、mean channel 18.90 vs 1.03，复跑逐字节
+一致，mutation 门全过。fast 帧不进 preview/台账。
+
+残余（登记不假修）：GLB 内材质 emissiveFactor/
+emissiveTexture（preset=gltf car 展厅 Panel/Wall）
+仍不读，归 texture/GLB 材质面，car 包该面未通；
+clearcoat 通道未落；welcome fast.ml 派生包仍
+emissive→albedo 校准形（panel/logo gain），切真
+emissive 通道须 welcome 重校准一节（软盒暗椭圆
+残余同节消）；emission 未声明的 bob 默认强度
+未实测，resolved=1 为 glTF/PlayCanvas 缺省登记。
+bob traced 唯一验收真相，fast 帧永不进
+preview/台账/verify。

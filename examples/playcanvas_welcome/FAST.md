@@ -20,8 +20,10 @@ VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json \
 scene.json + GLB、fast.ppm、bob_traced.ppm），不进仓。
 SwiftShader 是 CPU ICD 探针证据，不报真 GPU 帧率。
 
-## 静态降低（producer 无 rig/clip/clearcoat/emissive/
-texture 面，大声拒绝，故 fast 包明示近似）
+## 静态降低（producer 无 rig/clip/clearcoat/
+texture 面，大声拒绝，故 fast 包明示近似；
+emissive 面已落 FAST_PIPELINE §11，本派生包
+仍 albedo 校准形未切，见下）
 
 - clip turn 烘焙 frame 0（yaw −18°，preview 帧）：
   boned part 去 bone + `transform=…;rot=0,0,-18`；
@@ -30,11 +32,11 @@ texture 面，大声拒绝，故 fast 包明示近似）
   hop/squash/blink 仍 blocked（无通道）。
 - body 渐变贴图 → 均值橙 albedo ×0.8，clearcoat 丢弃
   （roughness 保留）；顶点渐变回归是残余。
-- emissive logo/高光/青光板 → albedo（exporter 仍拒
-  emissive 通道，包 fragment 虽有 emissive 槽；同位
-  area 灯保留，板为受光漫反射非自发光，albedo >1
-  被 sRGB 解码 clamp 顶不住自发光）。emissive 面是
-  残余（他线在做 texture/emissive 通道）。
+- emissive logo/高光/青光板 → albedo（exporter
+  emissive 通道已落全链 FAST_PIPELINE §11；本派生包
+  仍 albedo 校准形，切真通道须 welcome 重校准一节；
+  同位 area 灯保留，板为受光漫反射非自发光，
+  albedo >1 被 sRGB 解码 clamp 顶不住自发光）。
 - area 灯非方板 → 方边 sqrt(w·h)（Extract 单 extent；
   consumer area rect 因子 3.9 已落，FAST_PIPELINE）。
 - 地板 PlayCanvas gloss 形：metallic 0 / roughness

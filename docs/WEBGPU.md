@@ -164,7 +164,10 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
                  "baseColor": [r,g,b], "alpha": 1,
                  "alphaMode": "opaque|mask|blend",
                  "alphaCutoff": 0, "metallic": null,
-                 "roughness": 0.6, "doubleSided": false}],
+                 "roughness": 0.6,
+                 "emissive": [0.75, 1, 0.95]|null,
+                 "emission": 3|null,
+                 "doubleSided": false}],
   "parts":     [{"name": "body", "file": "body.glb",
                  "node": null, "material": "skin", "translation": [x,y,z],
                  "rotationDeg": [x,y,z], "scale": [x,y,z],
@@ -232,6 +235,25 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   是已登记差异、不在此节静默改）；材质标量全字段含
   alphaMode/alphaCutoff/doubleSided（bob mount 拒绝的
   mask/double-sided 在 GPU 包里如实携带，不丢弃）。
+- **emissive 面（线1）**：`emissive`（bob mat(emissive=)
+  发光色 sRGB 三元组 [0,1]）+ `emission`（bob
+  mat(emission=) 强度 [0,1000]）为 /2 内加法双键组
+  （同 env 组先例）：writer 恒写、值各自可 null（未声明
+  与声明 0 严格区分）；旧包双键整组缺失读作未声明，
+  半组大声拒。`emission` 声明而 `emissive` null=孤儿
+  大声拒（无发光色，不发明 baseColor 发光，Extract/
+  checker/consumer 三门同规则）；`emissive` 声明而
+  `emission` null=未声明强度，consumer resolved=1
+  （glTF emissiveStrength/PlayCanvas emissiveIntensity
+  缺省，登记；包内 null 仍可区分）。consumer pack 进
+  材质 uniform 64B 的 emissive vec4（+48）：发光色
+  sRGB→linear 一次解码（同 baseColor 规则）、w=resolved
+  strength，未声明恰零（旧包帧逐字节不变）；fragment
+  emissive 项不吃阴影/灯光。exporter 不再拒
+  emissive/emission 通道（snapshot 原样进 Extract）；
+  GLB 内材质 emissiveFactor/emissiveTexture
+  （preset=gltf 的 car 展厅）仍不读——snapshot 材质是
+  单一数据源，GLB 材质消费归 texture 面登记，不冒充。
 - **灯**：at/look 保持 Extract 语义（sun 亦然：at=位置、
   look=瞄点），与 webgpu /1 的 sun vector=指向太阳方向不同
   拼写，以 format 标签区分、禁止混读。v2 起 spot 锥角
