@@ -30,6 +30,35 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 每项写明 reason 与 next_step。离开清单的条件是真执行路径 +
 负向探针齐备，不许改名出清。
 
+## shader 编译路径实测（2026-12-31，线5）
+
+条件预处理（#if/#ifdef/#define/count include）此前已落地
+（`preprocessor.rt`/`preprocessor_eval.rt` + 48 项探针），
+残余是 shader 编译本身。本机路径逐条实测（复跑：
+`ocaml tools/pc_glsl_probe.ml`，注册表单一数据源
+`backend.rt` 的 `COMPILE_PATHS`，自测 9 项钉住注册表）：
+
+| 路径 | 实测 | 结论 |
+|---|---|---|
+| glslangValidator / glslc / spirv-val | PATH 无 | GLSL→SPIR-V 路由缺失；装不装是工具链决定，不臆测 |
+| tint / naga | PATH 无 | WGSL→SPIR-V 无路径，WGSL chunk 仍是文本 |
+| SwiftShader Vulkan ICD（`/opt/meta-chromium/vk_swiftshader_icd.json`） | 在 | 只执行 SPIR-V（hb_gpu 手写 SPIR-V 已在跑），不编译 GLSL |
+| Chromium ANGLE `libEGL.so`/`libGLESv2.so` | 在但 dlopen 无 `eglInitialize`/`glCompileShader` 导出 | Chromium 内部构建，不可作独立 GLSL 编译器链接 |
+| **Mesa GLX GLES（llvmpipe + Xvfb）** | **真编译**：OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5、llvmpipe (LLVM 20.1.2)、GLSL ES 3.20；vertex + fragment GLSL ES 3.00（PlayCanvas 形：`vertex_position`/matrix uniform/gamma 形 fragment）`GL_COMPILE_STATUS=1`，坏 fragment 被拒并出驱动日志（负向探针） | 唯一可用路径，但只是**校验 oracle** |
+
+Mesa 路径的边界（不冒充接通）：编译目标是 GL context、
+不产 SPIR-V，喂不了 hb_gpu Vulkan 面；需 Xvfb + cc 生成
+harness（`tools/pc_glsl_probe.ml` 把 harness 生成到
+gitignored 的 `build/pc-glsl-probe/`，仓内无 .c 文件；
+`--vert/--frag` 可喂预处理装配出的真源码）；extern 隔离
+（foreign 声明只许 hb_gpu）使它进不了本 crate；compute
+stage 未探。故 `Shader.ready` 仍恒 false、
+`compile_blocked=true`、BLOCKED_ITEMS 的 shader compilation
+项不离开清单；真接通仍等 SPIR-V emitter 或 glslang 级
+工具决策。探针退出码：0 编译+负向拒绝、3 BLOCKED
+（cc/Xvfb/Mesa 缺失大声）、1 verdict 不符。bob traced
+仍是唯一验收真相，探针帧/编译结果不进 preview。
+
 ## 模块面
 
 | 模块 | PlayCanvas 源 | 落地内容 |
@@ -66,7 +95,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `chunk_bodies_internal.rt` | 同上 internal + common | 残余 76 后半：morphPS/VS、msdfPS/VS、pick、reprojectPS/VS、reversibleTonemap 真 body 8 个 |
 | `chunk_bodies_feature_shadow.rt` / `chunk_bodies_feature_area.rt` / `chunk_bodies_wgsl_feature_shadow.rt` / `chunk_bodies_wgsl_feature_area.rt` | scene/shader-lib/{glsl,wgsl}/collections/{shadow,area-light}-chunks-*.js + chunks（MIT） | feature collection shadow+area 真 body 20 条（GLSL shadow 8 + area 2、WGSL shadow 8 + area 2，含 litShadowMainPS/ltcPS，逐字转写、每条注上游源文件），`feature_chunk_body_ledger()` = 20/20/0/0，collection 作用域解析、跨 scope 不泄漏 |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `selftest_lit_assembly.rt` / `main.rt` | — | 302 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess、lit 组装段拆 selftest_lit_assembly 守 1000 行）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `selftest_lit_assembly.rt` / `main.rt` | — | 311 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess、lit 组装段拆 selftest_lit_assembly 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -250,7 +279,11 @@ collection（local/directional/pcss/particle/gsplat）
   编译（GLSL/WGSL→SPIR-V）、compute dispatch、present：
   等 hb_gpu Vulkan 面接线（geometry_upload/pipeline/render
   pass 面已在 hb_gpu 存在，但跨 crate 链接需协调者定
-  extern 隔离方案，本线不擅自改构建图）。
+  extern 隔离方案，本线不擅自改构建图）。shader 编译路径
+  已实测（见上「shader 编译路径实测」）：Mesa GLX 是唯一
+  真编译 GLSL 的路径但只作校验 oracle、不产 SPIR-V，
+  glslang/glslc/tint/naga 缺失，SwiftShader 只执行
+  SPIR-V，ANGLE 无导出；编译项不离开 blocked 清单。
 - MRT/independent blending 执行：per-attachment overrides 与
   single-attachment 掩码已落地为 state 面，无 pipeline/RT
   执行消费，caps 仍保守 false。
@@ -302,7 +335,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 302
+# => selftest hb_pc_graphics: 311
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
