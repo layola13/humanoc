@@ -195,8 +195,9 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   HG g、raymarch 步数）不进包，归后端登记、不回写场景源。
 - **env IBL 数据面（线2，scene 级非逐例）**：`useEnv`
   默认 true 可关；`envKind`=`procedural-studio`（后端程序
-  化 studio，无资产）/`atlas`（`envAtlas` 为包旁相对路径
-  图集文件，两者 iff 绑定）/null（未声明 resolved=
+  化 studio，无资产）/`atlas`（`envAtlas` 为注册名
+  studio/showroom 或包旁相对 .png/.jpg 图集文件，两者
+  iff 绑定，未注册裸名大声拒）/null（未声明 resolved=
   procedural-studio，PlayCanvas useSkybox 默认开形，
   与 hb_gpu env_ibl 程序化 studio 同源）；`envIntensity`
   对齐 PlayCanvas `scene.skyboxIntensity` 语义（env 照明/
@@ -217,11 +218,14 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   全未声明保持 0/0 mode0 默认 studio）。bob 无 env 面
   （world(hdri=) 项目键够不着）：声明 env IBL 的场景
   build_snapshot 大声拒、不静默丢；project/host
-  environment= 声明已由线6 落地（welcome studio:0.25、
-  car showroom:2.6+box），但 exporter 尚未把 EnvDecl
-  （atlas 标识符形）接进 Extract envAtlas 文件形、
-  atlas 真采样/RGBP 解码、代偿灯回收为登记残余
-  （ENV_IBL_GUARD §1A），不宣称 atlas 已渲染。
+  environment= 声明（线6，welcome studio:0.25、car
+  showroom:2.6+box）经 EnvDecl 落 BuildSnapshot、exporter
+  逐值接进包 env 组（线2），consumer 无 CLI 旗标自动
+  resolve（welcome 无旗标帧与 --env-intensity 0.25
+  逐字节同；旗标只作 A/B override，日志 env_source
+  标 package/flag-override/default）；atlas 真采样/RGBP
+  解码、代偿灯回收为登记残余（ENV_IBL_GUARD §1A），
+  不宣称 atlas 已渲染。
 - **几何/材质**：mesh 几何 = part GLB 文件（`file`，相对
   路径）+ TRS/center/bounds（bounds 已换 Y-up 并重取
   min/max，scale 轴序置换 (sx,sz,sy)；/1 出口 scale 未置换

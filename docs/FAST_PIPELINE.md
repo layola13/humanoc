@@ -357,9 +357,12 @@ SwiftShader 854×480 真跑量化（env 关对照同包同帧）：
   12.3)/(30.0,33.3,36.8)，橙色倒影像素 0/175/0
   （planar 门仅 0.25 过）。即默认 intensity 1 对
   welcome 过亮约 4×，上游声明 0.25 正是校准锚——
-  exporter EnvDecl 接线后 welcome 包自带 0.25 落地，
-  在此之前 welcome fast 帧须 `--env-intensity 0.25`
-  才对锚；car 反之声明 2.6（上条）。env 校准结论：
+  exporter EnvDecl 接线已落（线2）：welcome 包自带
+  envAtlas=studio/envIntensity=0.25，无旗标帧与
+  `--env-intensity 0.25` 逐字节同（md5 3a10ce41…），
+  旗标只作 A/B override；car 包自带 showroom/2.6+box
+  （包面+uniform 自测钉版，car 帧待材质去重/area
+  sizeY 面落 origin）。env 校准结论：
   studio 辐射尺度与 atlas intensity 锚同量级可用，
   逐例 intensity 必须走声明面、不能全局一值。
 
@@ -371,9 +374,8 @@ roughness 展宽压峰/条灯/irradiance 上>前>下/Fresnel
 残余（登记不假修）：程序化 studio 非上游 env atlas
 （atlas kind 声明包仍采 studio，atlas 纹理绑定节未落；
 welcome 0.25/car 2.6 为 atlas 尺度锚，本 studio 按包
-灯光线性尺度校准 intensity 1）；exporter EnvDecl
-接线未落（在途包仍 mode 0 默认 1，声明面靠包 JSON
-直写验证）；env 项无遮蔽/AO（SSAO composite 未合链）；
+灯光线性尺度校准 intensity 1）；env 项无遮蔽/AO
+（SSAO composite 未合链）；
 per-material useSkybox=false 无包面；area 补偿灯回收
 （env 落地后 welcome/car fill 灯）归校准线，未动。
 bob traced 唯一验收真相不变，fast 帧永不进
