@@ -104,7 +104,9 @@ let build_crate (name, root, deps, _) =
              (fun f -> newer ("crates/hb_gpu/src/" ^ f) rts)
              [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt";
                "shader.rt"; "coverage.rt"; "resources.rt"; "pipeline.rt";
-               "camera.rt"; "geometry.rt" ])
+               "camera.rt"; "geometry.rt"; "geometry_upload.rt";
+               "fog_pass.rt"; "scene_package.rt"; "scene_glb.rt";
+               "scene_consume.rt"; "scene_selftest.rt" ])
   in
   if not stale then
     Printf.printf "gpu_build: %s cached\n%!" name

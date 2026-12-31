@@ -1,0 +1,448 @@
+// hb_gpu GLB geometry loader for the scene package (line 5,
+// 2026-12-31): part.file GLBs beside scene.json -> positions/
+// normals/indices in glTF Y-up metres, the frame the package
+// already states. This is the mesh half of scene consumption:
+// geometry is read from the real asset, never proxied from
+// bounds (bounds stay culling/report data in scene_consume).
+//
+// Supported, loudly bounded: GLB 2.0 container, JSON chunk
+// first, one BIN chunk, buffers[0] without uri (external
+// buffers refuse), every mesh primitive with POSITION
+// (float VEC3) + NORMAL (float VEC3) + optional indices
+// (u8/u16/u32 SCALAR; absent = sequential), bufferView
+// byteStride honoured, accessor byteOffset honoured,
+// primitive mode absent or 4 (TRIANGLES). Anything else --
+// sparse accessors, normalized/integer positions, other
+// modes, node matrix/TRS (package TRS is the placement;
+// a second transform in the GLB would double-apply),
+// skins/animations present -- refuses loudly instead of
+// silently rendering a different mesh. Attributes beyond
+// POSITION/NORMAL (TEXCOORD_0, COLOR_0, JOINTS_0, ...) are
+// NOT consumed (no texture/skin pipeline yet): they are
+// counted and named in GlbMesh::unconsumed_attributes so
+// the drop is registered in every report, never silent.
+// GLB material is likewise not read: scene.json material
+// (Extract) is the single material source, the GLB default
+// material tools/glb.ml writes is overridden there exactly
+// as bob's mat() chain overrides it.
+// bob remains the sole acceptance truth.
+
+use crate::scene_package::{parse_json, Json};
+
+#[derive(Drop, Clone, Debug)]
+pub struct GlbMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    pub primitive_count: usize,
+    /// Attribute names present but not consumed, deduplicated,
+    /// in first-seen order (registered residual, see header).
+    pub unconsumed_attributes: Vec<String>,
+}
+
+fn err(msg: &str) -> String {
+    format!("gpu scene glb: {}", msg)
+}
+
+fn err_at(what: &str, name: &str) -> String {
+    format!("gpu scene glb: {}: {}", what, name)
+}
+
+fn u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
+    if off + 4 > bytes.len() {
+        return Err(err("truncated glb"));
+    }
+    Ok((bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24))
+}
+
+fn f32_le(bytes: &[u8], off: usize) -> Result<f32, String> {
+    Ok(f32::from_bits(u32_le(bytes, off)?))
+}
+
+fn as_arr<'a>(v: Option<&'a Json>, what: &str)
+    -> Result<&'a Vec<Json>, String>
+{
+    match v {
+        Some(Json::Arr(items)) => Ok(items),
+        _ => Err(err_at("missing or not an array", what)),
+    }
+}
+
+fn as_num(v: Option<&Json>, what: &str) -> Result<f64, String> {
+    match v {
+        Some(Json::Num(n)) => Ok(*n),
+        _ => Err(err_at("missing or not a number", what)),
+    }
+}
+
+fn as_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
+    let n = as_num(v, what)?;
+    if n < 0.0 || n != n.floor() || n > 1.0e9 {
+        return Err(err_at("not a non-negative integer", what));
+    }
+    Ok(n as usize)
+}
+
+fn opt_count(v: Option<&Json>, what: &str) -> Result<usize, String> {
+    match v {
+        None => Ok(0),
+        Some(_) => as_count(v, what),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Accessor {
+    buffer_view: usize,
+    byte_offset: usize,
+    component_type: usize,
+    count: usize,
+    vec3: bool,
+}
+
+fn read_accessor(root: &Json, index: usize, what: &str)
+    -> Result<Accessor, String>
+{
+    let accessors = as_arr(root.get("accessors"), "accessors")?;
+    if index >= accessors.len() {
+        return Err(err_at("accessor index out of range", what));
+    }
+    let a = &accessors[index];
+    if a.get("sparse").is_some() {
+        return Err(err_at("sparse accessor unsupported", what));
+    }
+    if let Some(Json::Bool(true)) = a.get("normalized") {
+        return Err(err_at("normalized accessor unsupported", what));
+    }
+    let type_s = match a.get("type") {
+        Some(Json::Str(s)) => s.as_str(),
+        _ => return Err(err_at("accessor type missing", what)),
+    };
+    let vec3 = match type_s {
+        "VEC3" => true,
+        "SCALAR" => false,
+        _ => return Err(err_at("accessor type unsupported", type_s)),
+    };
+    Ok(Accessor {
+        buffer_view: as_count(a.get("bufferView"), "accessor.bufferView")?,
+        byte_offset: opt_count(a.get("byteOffset"), "accessor.byteOffset")?,
+        component_type: as_count(a.get("componentType"),
+            "accessor.componentType")?,
+        count: as_count(a.get("count"), "accessor.count")?,
+        vec3,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct BufferView {
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: usize,
+}
+
+fn read_buffer_view(root: &Json, index: usize)
+    -> Result<BufferView, String>
+{
+    let views = as_arr(root.get("bufferViews"), "bufferViews")?;
+    if index >= views.len() {
+        return Err(err("bufferView index out of range"));
+    }
+    let v = &views[index];
+    let buffer = opt_count(v.get("buffer"), "bufferView.buffer")?;
+    if buffer != 0 {
+        return Err(err("only buffers[0] (BIN chunk) is consumed"));
+    }
+    Ok(BufferView {
+        byte_offset: opt_count(v.get("byteOffset"),
+            "bufferView.byteOffset")?,
+        byte_length: as_count(v.get("byteLength"),
+            "bufferView.byteLength")?,
+        byte_stride: opt_count(v.get("byteStride"),
+            "bufferView.byteStride")?,
+    })
+}
+
+/// Byte offset of element i, bounds-checked against both the
+/// bufferView length and the BIN chunk.
+fn element_offset(view: &BufferView, acc: &Accessor, i: usize,
+    elem_bytes: usize, bin_len: usize) -> Result<usize, String>
+{
+    let stride = if view.byte_stride == 0 {
+        elem_bytes
+    } else {
+        view.byte_stride
+    };
+    if stride < elem_bytes {
+        return Err(err("bufferView byteStride smaller than element"));
+    }
+    let rel = acc.byte_offset + i * stride;
+    if rel + elem_bytes > view.byte_length {
+        return Err(err("accessor overruns its bufferView"));
+    }
+    let abs = view.byte_offset + rel;
+    if abs + elem_bytes > bin_len {
+        return Err(err("accessor overruns the BIN chunk"));
+    }
+    Ok(abs)
+}
+
+fn read_vec3(root: &Json, bin: &[u8], index: usize, what: &str)
+    -> Result<Vec<[f32; 3]>, String>
+{
+    let acc = read_accessor(root, index, what)?;
+    if !acc.vec3 || acc.component_type != 5126 {
+        return Err(err_at(
+            "attribute must be float VEC3 (5126)", what));
+    }
+    if acc.count == 0 {
+        return Err(err_at("attribute count is zero", what));
+    }
+    let view = read_buffer_view(root, acc.buffer_view)?;
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    let mut i = 0;
+    while i < acc.count {
+        let off = element_offset(&view, &acc, i, 12, bin.len())?;
+        let v = [f32_le(bin, off)?, f32_le(bin, off + 4)?,
+            f32_le(bin, off + 8)?];
+        let mut c = 0;
+        while c < 3 {
+            if !v[c].is_finite() {
+                return Err(err_at("non-finite attribute value", what));
+            }
+            c += 1;
+        }
+        out.push(v);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn read_indices(root: &Json, bin: &[u8], index: usize,
+    vertex_count: usize) -> Result<Vec<u32>, String>
+{
+    let acc = read_accessor(root, index, "indices")?;
+    if acc.vec3 {
+        return Err(err("indices accessor must be SCALAR"));
+    }
+    let elem = match acc.component_type {
+        5121 => 1usize,
+        5123 => 2usize,
+        5125 => 4usize,
+        _ => return Err(err("indices componentType must be u8/u16/u32")),
+    };
+    if acc.count == 0 || acc.count % 3 != 0 {
+        return Err(err("index count must be a positive multiple of 3"));
+    }
+    let view = read_buffer_view(root, acc.buffer_view)?;
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < acc.count {
+        let off = element_offset(&view, &acc, i, elem, bin.len())?;
+        let v = match elem {
+            1 => bin[off] as u32,
+            2 => (bin[off] as u32) | ((bin[off + 1] as u32) << 8),
+            _ => u32_le(bin, off)?,
+        };
+        if v as usize >= vertex_count {
+            return Err(err("index out of range for its primitive"));
+        }
+        out.push(v);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Parse one GLB file's bytes into merged primitive geometry.
+pub fn parse_glb(bytes: &[u8]) -> Result<GlbMesh, String> {
+    if bytes.len() < 20 {
+        return Err(err("file too short for a GLB header"));
+    }
+    if &bytes[0..4] != b"glTF" {
+        return Err(err("magic mismatch (expected glTF)"));
+    }
+    if u32_le(bytes, 4)? != 2 {
+        return Err(err("only GLB version 2 is consumed"));
+    }
+    let total = u32_le(bytes, 8)? as usize;
+    if total != bytes.len() {
+        return Err(err("GLB total length does not match file size"));
+    }
+    // Chunk 0 must be JSON.
+    let json_len = u32_le(bytes, 12)? as usize;
+    if &bytes[16..20] != b"JSON" {
+        return Err(err("first chunk is not JSON"));
+    }
+    if 20 + json_len > bytes.len() {
+        return Err(err("JSON chunk overruns file"));
+    }
+    let mut json_text = String::new();
+    let mut i = 0;
+    while i < json_len {
+        json_text.push(bytes[20 + i] as char);
+        i += 1;
+    }
+    let root = parse_json(json_text.trim_end())?;
+    // Remaining chunks: exactly one BIN, no unknown chunk types
+    // silently skipped.
+    let mut at = 20 + json_len;
+    let mut bin: &[u8] = &[];
+    let mut bin_seen = false;
+    while at < bytes.len() {
+        if at + 8 > bytes.len() {
+            return Err(err("truncated chunk header"));
+        }
+        let len = u32_le(bytes, at)? as usize;
+        let kind = &bytes[at + 4..at + 8];
+        if at + 8 + len > bytes.len() {
+            return Err(err("chunk overruns file"));
+        }
+        if kind == b"BIN\0" {
+            if bin_seen {
+                return Err(err("duplicate BIN chunk"));
+            }
+            bin_seen = true;
+            bin = &bytes[at + 8..at + 8 + len];
+        } else {
+            return Err(err("unknown GLB chunk type"));
+        }
+        at += 8 + len;
+    }
+    if !bin_seen {
+        return Err(err("no BIN chunk (external buffers unsupported)"));
+    }
+    let buffers = as_arr(root.get("buffers"), "buffers")?;
+    if buffers.len() != 1 || buffers[0].get("uri").is_some() {
+        return Err(err("exactly one uri-less buffer (BIN) required"));
+    }
+    let declared = as_count(buffers[0].get("byteLength"),
+        "buffers[0].byteLength")?;
+    if declared > bin.len() {
+        return Err(err("buffers[0].byteLength overruns BIN chunk"));
+    }
+    if root.get("skins").is_some() || root.get("animations").is_some() {
+        return Err(err(
+            "skins/animations present: not consumed, refusing \
+             to render the bind pose as if it were the asset"));
+    }
+    // Node transforms would double-apply with package TRS.
+    if let Some(Json::Arr(nodes)) = root.get("nodes") {
+        let mut n = 0;
+        while n < nodes.len() {
+            let node = &nodes[n];
+            if node.get("matrix").is_some()
+                || node.get("translation").is_some()
+                || node.get("rotation").is_some()
+                || node.get("scale").is_some()
+            {
+                return Err(err(
+                    "node transform present: package TRS is the \
+                     placement, refusing to double-apply"));
+            }
+            n += 1;
+        }
+    }
+
+    let meshes = as_arr(root.get("meshes"), "meshes")?;
+    if meshes.is_empty() {
+        return Err(err("GLB has no meshes"));
+    }
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut primitive_count = 0usize;
+    let mut unconsumed: Vec<String> = Vec::new();
+    let mut m = 0;
+    while m < meshes.len() {
+        let prims = as_arr(meshes[m].get("primitives"),
+            "mesh.primitives")?;
+        if prims.is_empty() {
+            return Err(err("mesh has no primitives"));
+        }
+        let mut p = 0;
+        while p < prims.len() {
+            let prim = &prims[p];
+            if let Some(mode) = prim.get("mode") {
+                if as_count(Some(mode), "primitive.mode")? != 4 {
+                    return Err(err(
+                        "primitive mode is not TRIANGLES (4)"));
+                }
+            }
+            let attrs = match prim.get("attributes") {
+                Some(a @ Json::Obj(_)) => a,
+                _ => return Err(err("primitive has no attributes")),
+            };
+            if let Json::Obj(pairs) = attrs {
+                let mut k = 0;
+                while k < pairs.len() {
+                    let name = pairs[k].0.as_str();
+                    if name != "POSITION" && name != "NORMAL" {
+                        let mut known = false;
+                        let mut u = 0;
+                        while u < unconsumed.len() {
+                            if unconsumed[u].as_str() == name {
+                                known = true;
+                            }
+                            u += 1;
+                        }
+                        if !known {
+                            unconsumed.push(String::from(name));
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            let pos_acc = as_count(attrs.get("POSITION"),
+                "attributes.POSITION")?;
+            let norm_acc = as_count(attrs.get("NORMAL"),
+                "attributes.NORMAL")?;
+            let pos = read_vec3(&root, bin, pos_acc, "POSITION")?;
+            let norm = read_vec3(&root, bin, norm_acc, "NORMAL")?;
+            if pos.len() != norm.len() {
+                return Err(err("POSITION/NORMAL count mismatch"));
+            }
+            let base = positions.len() as u32;
+            let prim_indices = match prim.get("indices") {
+                Some(v) => read_indices(&root, bin,
+                    as_count(Some(v), "primitive.indices")?,
+                    pos.len())?,
+                None => {
+                    if pos.len() % 3 != 0 {
+                        return Err(err(
+                            "non-indexed primitive vertex count \
+                             not a multiple of 3"));
+                    }
+                    let mut seq: Vec<u32> = Vec::new();
+                    let mut s = 0;
+                    while s < pos.len() {
+                        seq.push(s as u32);
+                        s += 1;
+                    }
+                    seq
+                }
+            };
+            let mut v = 0;
+            while v < pos.len() {
+                positions.push(pos[v]);
+                normals.push(norm[v]);
+                v += 1;
+            }
+            let mut t = 0;
+            while t < prim_indices.len() {
+                indices.push(prim_indices[t] + base);
+                t += 1;
+            }
+            primitive_count += 1;
+            p += 1;
+        }
+        m += 1;
+    }
+    if positions.is_empty() || indices.is_empty() {
+        return Err(err("GLB geometry is empty"));
+    }
+    Ok(GlbMesh {
+        positions, normals, indices, primitive_count,
+        unconsumed_attributes: unconsumed,
+    })
+}

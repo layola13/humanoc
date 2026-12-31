@@ -1,0 +1,475 @@
+// hb_gpu scene-package consumption (line 5, 2026-12-31):
+// GpuScenePackage + part GLBs -> upload-ready GPU data.
+//   mesh        real GLB geometry (scene_glb), visible parts
+//               only, package TRS applied (Euler XYZ degrees
+//               in the Y-up frame, same matrix convention as
+//               hb_render gpu_scene euler_matrix), normals
+//               inverse-transpose corrected, merged into one
+//               geometry::Mesh with per-part draw ranges;
+//               vertex colour = material baseColor verbatim.
+//               Invisible parts are counted, never uploaded.
+//   material    uniform array (below); metallic/roughness
+//               null packs value 0 WITH stated flag 0 -- the
+//               shader must branch on the flag, no default
+//               is invented here. preset name is carried in
+//               the draw report, not packed (no shader face
+//               for preset strings; registered).
+//   light       uniform array, at/look/power/size/color
+//               verbatim; direction = normalize(look-at)
+//               derived for aim kinds, zero + has_look=0 for
+//               point. No 998 calibration applied here: the
+//               shared calibration constant has no code home
+//               yet (docs/GPU_EVAL.md 2.3), so power stays
+//               package units and the fragment line applies
+//               calibration once, registered.
+//   camera      selected view's camera verbatim Y-up into
+//               GpuCamera (NOT from_extract: that converts
+//               Z-up and would double-convert), aspect from
+//               the view, MVP uniform via camera.rt. near/far
+//               and ortho half-height are camera.rt's
+//               registered defaults (package carries none).
+//   environment FogEnvironmentInput verbatim + resolve_fog_
+//               pass plan; scene uniform carries every field
+//               with stated flags. Fog march uniform is NOT
+//               packed here: fog_pass camera/height axis is
+//               the Z-up convention while this world is Y-up,
+//               and fog lights need the 998 calibration +
+//               a volumetric subset rule the package does
+//               not state (>8 lights must not truncate).
+//               Both registered residuals, plan still fed.
+// Bounds/center are report data: transformed GLB bbox vs
+// package bounds delta is computed per draw (bounds are not
+// guaranteed GLB-derived in Extract, so a delta is reported,
+// never a loud failure and never silently "corrected").
+// Upload goes through geometry::run_buffer_upload (host-
+// visible, byte-readback-verified, depth + MVP descriptor).
+// No draw/frame is claimed: vertex-input pipeline + fragment
+// light/material/environment consumption is the pipeline
+// line's integration. bob is the sole acceptance truth.
+
+use crate::camera::{GpuCamera, Mat4, DEFAULT_FAR, DEFAULT_NEAR};
+use crate::fog_pass::{
+    resolve_fog_pass, FogEnvironmentInput, FogPassPlan, FogPresentation,
+};
+use crate::geometry::{
+    append_mesh, run_buffer_upload, DrawRange, GeometryOutcome, Mesh, Vertex,
+};
+use crate::scene_glb::GlbMesh;
+use crate::scene_package::{
+    GpuScenePackage, SceneEnvironment, MAX_SCENE_LIGHTS,
+};
+
+/// Registered material uniform cap; overflow refuses loudly
+/// (package itself is uncapped, this backend array is not).
+pub const MAX_SCENE_MATERIALS: usize = 64;
+// Scene uniform layout, std140 all-vec4 (offsets pinned in
+// scene_selftest readback probes):
+//   0   counts   light_count, material_count, draw_count, frame_id
+//   16  clear    clear rgb, 1
+//   32  env0     fog_sigma|0, sigma_stated, fog_height|0, height_stated
+//   48  env1     background rgb|0, background_stated
+//   64  env2     bg_strength|0, stated, exposure|0, exposure_stated
+//   80  env3     bloom|0, bloom_stated, 0, 0
+//   96  lights   16 x 64B: at+kind, dir+has_look,
+//                color+power, size+0+0+0
+//   1120 materials 64 x 48B: base+alpha,
+//                alpha_mode+cutoff+double_sided+0,
+//                metallic|0+stated, roughness|0+stated
+pub const SCENE_UNIFORM_BYTES: usize = 1120 + 64 * 48;
+pub const OFF_COUNTS: usize = 0;
+pub const OFF_CLEAR: usize = 16;
+pub const OFF_ENV: usize = 32;
+pub const OFF_LIGHTS: usize = 96;
+pub const SCENE_LIGHT_BYTES: usize = 64;
+pub const OFF_MATERIALS: usize = 1120;
+pub const SCENE_MATERIAL_BYTES: usize = 48;
+
+#[derive(Drop, Clone, Debug)]
+pub struct SceneDraw {
+    pub part_name: String,
+    pub material_name: String,
+    pub material_index: usize,
+    pub range: DrawRange,
+    pub cast_shadow: bool,
+    pub lod: u32,
+    /// Transformed GLB bbox vs package bounds, max abs delta
+    /// per component (report only, see header).
+    pub bounds_delta: f64,
+    pub unconsumed_attributes: Vec<String>,
+}
+
+#[derive(Drop)]
+pub struct ConsumedScene {
+    pub frame_id: u64,
+    pub view_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub clear_color: (f64, f64, f64),
+    pub camera: GpuCamera,
+    pub mesh: Mesh,
+    pub draws: Vec<SceneDraw>,
+    pub invisible_parts: usize,
+    pub mvp_uniform: Vec<u8>,
+    pub scene_uniform: Vec<u8>,
+    pub environment: SceneEnvironment,
+    pub fog_plan: FogPassPlan,
+    pub light_count: usize,
+    pub material_count: usize,
+}
+
+fn err(msg: &str) -> String {
+    format!("gpu scene consume: {}", msg)
+}
+
+fn euler_matrix(deg: (f64, f64, f64)) -> [[f64; 3]; 3] {
+    // Same convention as hb_render gpu_scene::euler_matrix
+    // (XYZ Euler degrees), applied in the package Y-up frame.
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+     [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+     [-sy, cy * sx, cy * cx]]
+}
+
+fn apply(m: &[[f64; 3]; 3], v: (f64, f64, f64)) -> (f64, f64, f64) {
+    (m[0][0] * v.0 + m[0][1] * v.1 + m[0][2] * v.2,
+     m[1][0] * v.0 + m[1][1] * v.1 + m[1][2] * v.2,
+     m[2][0] * v.0 + m[2][1] * v.1 + m[2][2] * v.2)
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f32; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+pub fn read_f32(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([buf[offset], buf[offset + 1],
+        buf[offset + 2], buf[offset + 3]])
+}
+
+fn opt(v: Option<f64>) -> (f32, f32) {
+    match v {
+        Some(n) => (n as f32, 1.0),
+        None => (0.0, 0.0),
+    }
+}
+
+/// Pack lights/materials/environment/clear/counts. Every
+/// package field lands exactly once; unstated = 0 + flag 0.
+pub fn pack_scene_uniform(
+    package: &GpuScenePackage,
+    clear_color: (f64, f64, f64),
+    draw_count: usize,
+) -> Result<Vec<u8>, String> {
+    if package.lights.len() > MAX_SCENE_LIGHTS {
+        return Err(err("lights exceed uniform array cap 16"));
+    }
+    if package.materials.len() > MAX_SCENE_MATERIALS {
+        return Err(err(
+            "materials exceed uniform array cap 64; refusing \
+             to truncate"));
+    }
+    let mut buf = vec![0u8; SCENE_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_COUNTS, [
+        package.lights.len() as f32,
+        package.materials.len() as f32,
+        draw_count as f32,
+        package.frame_id as f32,
+    ]);
+    put_vec4(&mut buf, OFF_CLEAR, [
+        clear_color.0 as f32, clear_color.1 as f32,
+        clear_color.2 as f32, 1.0,
+    ]);
+    let env = &package.environment;
+    let (sigma, sigma_stated) = opt(env.fog_sigma);
+    let (height, height_stated) = opt(env.fog_height);
+    put_vec4(&mut buf, OFF_ENV, [sigma, sigma_stated, height,
+        height_stated]);
+    let (bg, bg_stated) = match env.background {
+        Some(c) => ([c.0 as f32, c.1 as f32, c.2 as f32], 1.0f32),
+        None => ([0.0, 0.0, 0.0], 0.0f32),
+    };
+    put_vec4(&mut buf, OFF_ENV + 16, [bg[0], bg[1], bg[2], bg_stated]);
+    let (strength, strength_stated) = opt(env.background_strength);
+    let (exposure, exposure_stated) = opt(env.exposure);
+    put_vec4(&mut buf, OFF_ENV + 32, [strength, strength_stated,
+        exposure, exposure_stated]);
+    let (bloom, bloom_stated) = opt(env.bloom);
+    put_vec4(&mut buf, OFF_ENV + 48, [bloom, bloom_stated, 0.0, 0.0]);
+
+    let mut i = 0;
+    while i < package.lights.len() {
+        let l = &package.lights[i];
+        let base = OFF_LIGHTS + i * SCENE_LIGHT_BYTES;
+        put_vec4(&mut buf, base, [l.at.0 as f32, l.at.1 as f32,
+            l.at.2 as f32, l.kind.code() as f32]);
+        let (dir, has_look) = match l.look {
+            Some(look) => {
+                let d = (look.0 - l.at.0, look.1 - l.at.1,
+                    look.2 - l.at.2);
+                let len = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt();
+                if !(len > 0.0) {
+                    return Err(err(
+                        "light look == at (no aim direction)"));
+                }
+                ([(d.0 / len) as f32, (d.1 / len) as f32,
+                  (d.2 / len) as f32], 1.0f32)
+            }
+            None => ([0.0, 0.0, 0.0], 0.0f32),
+        };
+        put_vec4(&mut buf, base + 16, [dir[0], dir[1], dir[2],
+            has_look]);
+        put_vec4(&mut buf, base + 32, [l.color.0 as f32,
+            l.color.1 as f32, l.color.2 as f32, l.power as f32]);
+        put_vec4(&mut buf, base + 48, [l.size as f32, 0.0, 0.0, 0.0]);
+        i += 1;
+    }
+
+    i = 0;
+    while i < package.materials.len() {
+        let m = &package.materials[i];
+        let base = OFF_MATERIALS + i * SCENE_MATERIAL_BYTES;
+        put_vec4(&mut buf, base, [m.base_color.0 as f32,
+            m.base_color.1 as f32, m.base_color.2 as f32,
+            m.alpha as f32]);
+        put_vec4(&mut buf, base + 16, [m.alpha_mode.code() as f32,
+            m.alpha_cutoff as f32,
+            if m.double_sided { 1.0 } else { 0.0 }, 0.0]);
+        let (metallic, metallic_stated) = opt(m.metallic);
+        let (roughness, roughness_stated) = opt(m.roughness);
+        put_vec4(&mut buf, base + 32, [metallic, metallic_stated,
+            roughness, roughness_stated]);
+        i += 1;
+    }
+    Ok(buf)
+}
+
+/// Environment verbatim into the fog contract mirror.
+pub fn fog_environment(env: &SceneEnvironment) -> FogEnvironmentInput {
+    FogEnvironmentInput {
+        fog_sigma: env.fog_sigma,
+        fog_height: env.fog_height,
+        background: env.background,
+        background_strength: env.background_strength,
+        exposure: env.exposure,
+        bloom: env.bloom,
+    }
+}
+
+/// Consume one package. `glb_for` supplies GLB bytes per part
+/// file (probe_main reads beside scene.json; selftest feeds
+/// constructed bytes) -- a missing/unreadable part is the
+/// caller's loud error, never a bounds proxy here.
+/// `view_name` None selects views[0].
+pub fn consume_scene<F>(
+    package: &GpuScenePackage,
+    view_name: Option<&str>,
+    mut glb_for: F,
+) -> Result<ConsumedScene, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String> + Drop,
+{
+    let view = match view_name {
+        Some(name) => {
+            let mut found = None;
+            let mut i = 0;
+            while i < package.views.len() {
+                if package.views[i].name.as_str() == name {
+                    found = Some(&package.views[i]);
+                }
+                i += 1;
+            }
+            match found {
+                Some(v) => v,
+                None => return Err(format!(
+                    "gpu scene consume: unknown view {}", name)),
+            }
+        }
+        None => &package.views[0],
+    };
+    let cam = match package.camera(view.camera.as_str()) {
+        Some(c) => c,
+        None => return Err(err("view camera missing (gate breach)")),
+    };
+    // Package values are already GPU Y-up: construct directly.
+    let camera = GpuCamera {
+        eye: cam.at,
+        target: cam.look,
+        fov_deg: cam.fov_deg,
+        near: DEFAULT_NEAR,
+        far: DEFAULT_FAR,
+        ortho: cam.ortho,
+        ortho_half_height: 1.0,
+    };
+    camera.validate()?;
+    let aspect = view.width as f64 / view.height as f64;
+    let mvp_uniform = camera.uniform_bytes(aspect, &Mat4::identity())?;
+
+    let mut mesh = Mesh { vertices: Vec::new(), indices: Vec::new() };
+    let mut draws: Vec<SceneDraw> = Vec::new();
+    let mut invisible_parts = 0usize;
+    let mut p = 0;
+    while p < package.parts.len() {
+        let part = &package.parts[p];
+        if !part.visible {
+            invisible_parts += 1;
+            p += 1;
+            continue;
+        }
+        let material_index = match package
+            .material_index(part.material.as_str())
+        {
+            Some(i) => i,
+            None => return Err(err(
+                "part material missing (gate breach)")),
+        };
+        let material = &package.materials[material_index];
+        let bytes = glb_for(part.file.as_str())?;
+        let glb: GlbMesh = crate::scene_glb::parse_glb(&bytes)?;
+        let rot = euler_matrix(part.rotation_deg);
+        let mut part_mesh = Mesh {
+            vertices: Vec::new(), indices: Vec::new(),
+        };
+        let mut bbox_min = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut bbox_max = (f64::NEG_INFINITY, f64::NEG_INFINITY,
+            f64::NEG_INFINITY);
+        let mut v = 0;
+        while v < glb.positions.len() {
+            let pos = glb.positions[v];
+            let scaled = (pos[0] as f64 * part.scale.0,
+                pos[1] as f64 * part.scale.1,
+                pos[2] as f64 * part.scale.2);
+            let rotated = apply(&rot, scaled);
+            let world = (rotated.0 + part.translation.0,
+                rotated.1 + part.translation.1,
+                rotated.2 + part.translation.2);
+            if world.0 < bbox_min.0 { bbox_min.0 = world.0; }
+            if world.1 < bbox_min.1 { bbox_min.1 = world.1; }
+            if world.2 < bbox_min.2 { bbox_min.2 = world.2; }
+            if world.0 > bbox_max.0 { bbox_max.0 = world.0; }
+            if world.1 > bbox_max.1 { bbox_max.1 = world.1; }
+            if world.2 > bbox_max.2 { bbox_max.2 = world.2; }
+            // Inverse-transpose for diagonal scale + rotation:
+            // R * (n / scale), renormalised. A zero-length GLB
+            // normal fails mesh.validate below, loudly.
+            let n = glb.normals[v];
+            let inv = (n[0] as f64 / part.scale.0,
+                n[1] as f64 / part.scale.1,
+                n[2] as f64 / part.scale.2);
+            let rn = apply(&rot, inv);
+            let len = (rn.0 * rn.0 + rn.1 * rn.1 + rn.2 * rn.2).sqrt();
+            let normal = if len > 0.0 {
+                [(rn.0 / len) as f32, (rn.1 / len) as f32,
+                 (rn.2 / len) as f32]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            part_mesh.vertices.push(Vertex {
+                position: [world.0 as f32, world.1 as f32,
+                    world.2 as f32],
+                normal,
+                color: [material.base_color.0 as f32,
+                    material.base_color.1 as f32,
+                    material.base_color.2 as f32],
+            });
+            v += 1;
+        }
+        let mut t = 0;
+        while t < glb.indices.len() {
+            part_mesh.indices.push(glb.indices[t]);
+            t += 1;
+        }
+        part_mesh.validate().map_err(|e| format!(
+            "gpu scene consume: part {}: {}", part.name, e))?;
+        let range = append_mesh(&mut mesh, &part_mesh);
+        let mut bounds_delta = 0.0f64;
+        let deltas = [
+            (bbox_min.0 - part.bounds_min.0).abs(),
+            (bbox_min.1 - part.bounds_min.1).abs(),
+            (bbox_min.2 - part.bounds_min.2).abs(),
+            (bbox_max.0 - part.bounds_max.0).abs(),
+            (bbox_max.1 - part.bounds_max.1).abs(),
+            (bbox_max.2 - part.bounds_max.2).abs(),
+        ];
+        let mut d = 0;
+        while d < 6 {
+            if deltas[d] > bounds_delta {
+                bounds_delta = deltas[d];
+            }
+            d += 1;
+        }
+        draws.push(SceneDraw {
+            part_name: part.name.clone(),
+            material_name: part.material.clone(),
+            material_index,
+            range,
+            cast_shadow: part.cast_shadow,
+            lod: part.lod,
+            bounds_delta,
+            unconsumed_attributes: glb.unconsumed_attributes.clone(),
+        });
+        p += 1;
+    }
+    if draws.is_empty() {
+        return Err(err("no visible parts consumed"));
+    }
+    mesh.validate()?;
+
+    let scene_uniform = pack_scene_uniform(
+        package, view.clear_color, draws.len())?;
+    let fog_plan = resolve_fog_pass(
+        &fog_environment(&package.environment),
+        &FogPresentation::defaults(),
+        view.width,
+        view.height,
+    ).map_err(|e| format!("gpu scene consume: {}", e.msg))?;
+
+    Ok(ConsumedScene {
+        frame_id: package.frame_id,
+        view_name: view.name.clone(),
+        width: view.width,
+        height: view.height,
+        clear_color: view.clear_color,
+        camera,
+        mesh,
+        draws,
+        invisible_parts,
+        mvp_uniform,
+        scene_uniform,
+        environment: package.environment,
+        fog_plan,
+        light_count: package.lights.len(),
+        material_count: package.materials.len(),
+    })
+}
+
+/// Upload a consumed scene to the device (byte-verified).
+/// Blocked (no ICD) is GeometryOutcome::Blocked, exit 3 at
+/// the entry; no frame is produced or claimed.
+pub fn upload_consumed(scene: &ConsumedScene) -> GeometryOutcome {
+    run_buffer_upload(
+        scene.width,
+        scene.height,
+        scene.mesh.vertices.len(),
+        scene.mesh.indices.len(),
+        &scene.mesh.vertex_bytes(),
+        &scene.mesh.index_bytes(),
+        &scene.mvp_uniform,
+        &scene.scene_uniform,
+    )
+}

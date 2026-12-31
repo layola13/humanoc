@@ -102,7 +102,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 |---|---|---|---|
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
-| 场景（Extract environment 面 D2 + GPU 消费） | 未登记，待该线实测回填 | — | D2 未落前 GPU 不消费场景（AGENTS.md） |
+| 场景（Extract environment 面 D2 + GPU 消费） | scene.json 消费端实测通过，上传无帧（下条，线5） | --scene-package SwiftShader exit 0 / 无 ICD exit 3 / selftest 171 | 管线 draw + fragment light/material/env 消费、fog march 轴向/998 校准、producer CLI 入口未落 |
 | fog（raymarch 体积，σ 原样映射） | 未登记，待该线实测回填 | — | 步数/相位 g 等呈现近似须逐项登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，实测通过（下条） | 本节守卫证据 | 见下条残余 |
@@ -187,6 +187,46 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   另登记：`--triangle` 本机 SwiftShader 实跑 segfault
   （SPIR-V OpName word count 报错，线3 shader 在修中），
   非本线改动面，clear/geometry 两模式不受影响。
+
+### scene.json 消费端实测（线5，2026-12-31）
+
+- 形态：`scene_package.rt` 严格解析 humanoc-gpu-scene/1
+  （规则逐条镜像 hb_render gpu_scene_check：缺/未知/重复键、
+  悬空引用、孤儿 env 修饰、越界、尾随垃圾全大声失败；
+  null 保持 None、stated 0 与 null 区分、坐标已 Y-up 不再
+  转换、σ 原样、sun at/look 语义不混 webgpu-scene/1）；
+  `scene_glb.rt` 真读 part GLB（POSITION/NORMAL/index，
+  byteStride/accessor offset honoured；sparse/外部 buffer/
+  node TRS/skins/animations 大声拒，TEXCOORD 等未消费属性
+  具名登记不静默丢，GLB material 不读、scene.json 为单源）；
+  `scene_consume.rt` 降级：可见 part TRS（Euler XYZ Y-up
+  同 producer 矩阵约定）+ 法线逆转置 + material baseColor
+  入顶点色、draw range/material/shadow/lod、camera verbatim
+  入 GpuCamera+MVP uniform、light/material/environment/
+  clear/counts 入 scene uniform 4192B（null=0+stated flag 0，
+  power 原样未发明 998 校准，material cap 64 大声拒）、
+  environment verbatim 入 fog plan（σ/1/h/exposure/bloom）。
+  上传经 geometry_upload 通用链（geometry.rt 拆分守 1000
+  行）host-visible 逐字节 readback + depth + MVP descriptor。
+- 实测：selftest 171 checks ok（本线 scene_selftest 36：
+  样本包=producer sample_convertible 值逐字段、visor TRS/
+  法线、uniform readback pin、null/stated-zero、12 包负向
+  + GLB/消费负向）；fixture 包（frame7，tools/glb.ml 真
+  GLB）`--scene-package` SwiftShader exit 0：draws 2
+  （hat invisible 跳过且不读其 GLB）48 verts/72 idx、
+  uniform 4336B、depth 854x480；无 ICD exit 3 BLOCKED；
+  缺文件/未知 view exit 1。--geometry/--triangle 回归
+  exit 0。无帧宣称，bob 唯一验收真相。
+- 残余（如实登记）：pipeline draw 与 fragment
+  light/material/environment 真消费未接（scene uniform
+  已上传待 shader 绑定）；fog march uniform 未打包
+  （fog_pass 相机/高度轴 Z-up 约定 vs 本世界 Y-up、fog
+  lights 需 998 校准单源 + volumetric 子集规则，>8 不截断）；
+  material preset 字符串无 shader 面、只入 draw 报告；
+  bounds_delta 只报告（Extract bounds 非保证 GLB 派生）；
+  producer 侧 gpu-scene 包尚无 CLI 出口（hb_render writer
+  库面已落，入口待线2/协调）；near/far/ortho 半高用
+  camera.rt 登记默认（包内无此面）。
 
 ## 残余 / 下一节门槛
 
