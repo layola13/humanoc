@@ -1,6 +1,9 @@
-# PlayCanvas examples 映射台账（线8，playcanvas 分支）
+# PlayCanvas examples 映射台账（线8，线7复算，playcanvas 分支）
 
-2026-12-31。清点工具 `tools/pc_ledger.ml examples
+2026-12-31，线7台账复算（基线 65a46f2）：examples 清点
+复跑与首版逐数一致；welcome/car 已真接 hb_pc_* 框架面
+（4d26b2d，详 PC_DEMOS.md，接线≠执行），shafts 仍零
+hb_pc_* 调用。清点工具 `tools/pc_ledger.ml examples
 ~/workspace/refs/playcanvas/examples/src/examples`（只读文本）。
 本地参考仓为稀疏检出：examples 只有 **camera-frame（14 例）
 + demos（6 例）= 20 例**，88 文件 / 28546 文本行 / 40 二进制
@@ -34,8 +37,11 @@
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表） |
 
-已建例 3/20，未映射 17/20。已建例是形态重建（main.rt +
-gen.ml + .humanoc），不是上游 example.mjs 抄码；相似度/
+已建例 3/20，未映射 17/20（另 volumetric-fog 两例仅
+crate 形态面，不算建例）。已建例是形态重建（main.rt +
+gen.ml + .humanoc），不是上游 example.mjs 抄码；其中
+welcome/car 已真接 hb_pc_* 校验/声明面（Extract 等价
+56/246 语义行），shafts 未接；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -68,8 +74,8 @@ TONEMAP_NEUTRAL/vignette/TAA 无项目键。详 PLAYCANVAS_EVAL。
 ## car（demos/car-showcase → examples/playcanvas_car）
 
 上游：example.mjs+camera-path+configurator-ui+material-sweep
-1985 行。humanoc：main.rt 679 + gen.ml 841 + .humanoc 319 +
-FAST.md 171 行。
+1985 行。humanoc：main.rt 841（真接 hb_pc_* 后，
+PC_DEMOS.md）+ gen.ml 841 + .humanoc 319 + FAST.md 171 行。
 
 依赖面（import 标识 36 个 + material-sweep 的 MeshInstance/
 SHADERLANGUAGE_GLSL/WGSL、camera-path 的 Vec3）：
@@ -107,7 +113,8 @@ light（spot+omni）/render/camera/script。
 映射/残余：体积雾光束形态 hb_volumetric_fog raymarch+
 shadow atlas+upsample 已落（traced 可见、fast 近似登记）；
 WasmModule 上游用途（雾计算 wasm 面）未抄、CameraFrame
-类面未抄、controls UI 排除、真资产 carbon-sphere 未本地
+语义面已在 hb_pc_post 落地但本例未接线（零 hb_pc_*
+调用）、controls UI 排除、真资产 carbon-sphere 未本地
 核验（程序几何/代偿须以 gen.ml 登记为准，不冒充真载）。
 
 ## 残余
