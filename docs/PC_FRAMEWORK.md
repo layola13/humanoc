@@ -555,6 +555,43 @@ active 表 priority 序、clone 复制+rootBone 重映射、行生命
 非本线文件）挡住，未冒充 hb_cli 已验；待该线绿后协调者
 复跑 hb_cli 自测面应为 548。
 
+## 执行面深化（2026-12-31 线8）：粒子 CPU 模拟 + 刚体步进子集
+
+新增 `particle_sim.rt` / `physics_sim.rt` /
+`selftest_execution.rt`（37 检查），main.rt 独立 probe
+（rattle --unproved，预编译 std .rti）实测
+`selftest hb_pc_framework: 981` 全过。hb_cli 全量构建本轮
+被并发线 hb_pc_material 中途未绿（bob_fragment.rt Drop
+错误，非本线文件）挡住，未冒充 hb_cli 已验。
+
+- **粒子真模拟**（`PcParticleSim`，消费 typed 行）：
+  box 轮廓/sphere 壳层 spawn（含 inner ratio）、
+  `-rate*i` 交错发射、precision-32 quantize 图求值
+  （smoothstep 默认曲线型）、velocity/localVelocity/
+  radial/rotation/scale/alpha/color 图按上游随机因子
+  混合（含 frac(rnd*100/1000/10000)）、initialVelocity、
+  wrap glMod、loop/单发死亡簿记、prewarm、三 sort 键 +
+  稳定排序索引。偏差登记：Math.random 换种子 xorshift
+  （确定性）、PcCurveData 无曲线型故非默认型未支持、
+  emitter 基是单位阵+调用方位置（node 世界变换归
+  场景图线）。**blocked 不冒充**：GPU updater、quad/mesh
+  几何、材质/批处理、anim-tile UV、depth softening、
+  align-to-motion 角度。
+- **刚体真步进子集**（`pc_step_body` +
+  `pc_resolve_sphere_contacts`）：dynamic 半隐式积分
+  （gravity*gravityScale、force/mass、Bullet
+  pow(1-damping,dt)、linear/angular factor）、角速度
+  四元数积分、质心 force/impulse、group/mask 双向过滤、
+  dynamic sphere 对 static plane/AABB 接触（去穿透、
+  restitution max 组合、friction 乘积组合的 Coulomb
+  切向削减、接触记录返回）。kinematic 只按速度动、
+  static 不动。**blocked 不冒充**：Ammo 世界、capsule/
+  cylinder/cone/compound/mesh 接触、dynamic-dynamic
+  接触、joint、trigger 与事件派发、CCD、sleeping、
+  堆叠求解、rolling friction、偏心冲量；
+  simulation_enabled 仍恒 false，本模块是调用方显式
+  步进器，不冒充组件系统已接活世界。
+
 ## 待协调者事项
 
 1. ~~接线 build.ml + hb_cli~~ 已完成（cff89fa）。
