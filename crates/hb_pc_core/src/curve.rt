@@ -1,0 +1,324 @@
+// Curve / CurveSet, PlayCanvas semantics
+// (src/core/math/curve.js + curve-set.js + curve-evaluator.js,
+// MIT, PlayCanvas contributors). Keys are (time, value) kept
+// sorted by add(); value() clamps outside the key range to the
+// end values, empty curve evaluates to 0. Types carry upstream
+// numeric codes: LINEAR 0, SMOOTHSTEP 1 (default), SPLINE 4
+// (cardinal/Hermite, tension default 0.5 = Catmull-Rom),
+// STEP 5. The upstream evaluator caches a segment; here value()
+// is a pure function of the keys (same result, no cache state
+// to go stale when keys change -- registered simplification).
+
+use crate::scalar::lerp;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurveType {
+    Linear,
+    Smoothstep,
+    Spline,
+    Step,
+}
+
+impl CurveType {
+    pub fn code(self) -> i32 {
+        match self {
+            CurveType::Linear => 0,
+            CurveType::Smoothstep => 1,
+            CurveType::Spline => 4,
+            CurveType::Step => 5,
+        }
+    }
+    /// Unknown codes are None (loud), upstream would fall into
+    /// the spline branch of the evaluator.
+    pub fn from_code(code: i32) -> Option<CurveType> {
+        match code {
+            0 => Some(CurveType::Linear),
+            1 => Some(CurveType::Smoothstep),
+            4 => Some(CurveType::Spline),
+            5 => Some(CurveType::Step),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Curve {
+    pub keys: Vec<(f64, f64)>,
+    pub kind: CurveType,
+    pub tension: f64,
+}
+
+impl Curve {
+    pub fn new() -> Curve {
+        Curve {
+            keys: Vec::new(),
+            kind: CurveType::Smoothstep,
+            tension: 0.5,
+        }
+    }
+    pub fn with_type(kind: CurveType) -> Curve {
+        Curve {
+            keys: Vec::new(),
+            kind,
+            tension: 0.5,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.keys.len() == 0
+    }
+    /// Upstream add: inserts keeping time order, after any
+    /// existing keys at the same time. Returns the index.
+    pub fn add(&mut self, time: f64, value: f64) -> usize {
+        let mut i = 0;
+        while i < self.keys.len() && self.keys[i].0 <= time {
+            i += 1;
+        }
+        // Manual insert (Vec::insert surface not witnessed).
+        self.keys.push((time, value));
+        let mut j = self.keys.len() - 1;
+        while j > i {
+            let tmp = self.keys[j - 1];
+            self.keys[j - 1] = self.keys[j];
+            self.keys[j] = tmp;
+            j -= 1;
+        }
+        i
+    }
+    /// Upstream remove takes the key object; here by index.
+    /// Out of range is None, curve unchanged.
+    pub fn remove(&mut self, index: usize) -> Option<(f64, f64)> {
+        if index >= self.keys.len() {
+            return None;
+        }
+        let removed = self.keys[index];
+        let mut i = index;
+        while i + 1 < self.keys.len() {
+            self.keys[i] = self.keys[i + 1];
+            i += 1;
+        }
+        self.keys.pop();
+        Some(removed)
+    }
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+    /// Upstream sort (stable by time); add() already maintains
+    /// order, this repairs direct keys manipulation.
+    pub fn sort(&mut self) {
+        let mut i = 1;
+        while i < self.keys.len() {
+            let key = self.keys[i];
+            let mut j = i;
+            while j > 0 && self.keys[j - 1].0 > key.0 {
+                self.keys[j] = self.keys[j - 1];
+                j -= 1;
+            }
+            self.keys[j] = key;
+            i += 1;
+        }
+    }
+    /// Upstream closest: nearest key by time, ties to the later
+    /// key (upstream `min >= diff`), time clamped into range
+    /// first. Empty curve is None.
+    pub fn closest(&self, time: f64) -> Option<(f64, f64)> {
+        if self.keys.len() == 0 {
+            return None;
+        }
+        let lo = self.keys[0].0;
+        let hi = self.keys[self.keys.len() - 1].0;
+        let t = if time < lo {
+            lo
+        } else if time > hi {
+            hi
+        } else {
+            time
+        };
+        let mut best = self.keys[0];
+        let mut best_diff = (t - best.0).abs();
+        let mut i = 1;
+        while i < self.keys.len() {
+            let diff = (t - self.keys[i].0).abs();
+            if best_diff >= diff {
+                best_diff = diff;
+                best = self.keys[i];
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        Some(best)
+    }
+
+    fn hermite(p0: f64, p1: f64, m0: f64, m1: f64, t: f64) -> f64 {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        (2.0 * t3 - 3.0 * t2 + 1.0) * p0
+            + (t3 - 2.0 * t2 + t) * m0
+            + (-2.0 * t3 + 3.0 * t2) * p1
+            + (t3 - t2) * m1
+    }
+
+    /// Upstream Curve.value via CurveEvaluator.evaluate.
+    pub fn value(&self, time: f64) -> f64 {
+        let n = self.keys.len();
+        if n == 0 {
+            return 0.0;
+        }
+        if time < self.keys[0].0 {
+            return self.keys[0].1;
+        }
+        if time >= self.keys[n - 1].0 {
+            return self.keys[n - 1].1;
+        }
+        let mut index = 0;
+        while time >= self.keys[index + 1].0 {
+            index += 1;
+        }
+        let left = self.keys[index].0;
+        let right = self.keys[index + 1].0;
+        let p0 = self.keys[index].1;
+        let p1 = self.keys[index + 1].1;
+        match self.kind {
+            CurveType::Step => p0,
+            CurveType::Linear | CurveType::Smoothstep | CurveType::Spline => {
+                let diff = 1.0 / (right - left);
+                let recip = if diff.is_finite() { diff } else { 0.0 };
+                let t = if recip == 0.0 {
+                    0.0
+                } else {
+                    (time - left) * recip
+                };
+                match self.kind {
+                    CurveType::Linear => lerp(p0, p1, t),
+                    CurveType::Smoothstep => {
+                        lerp(p0, p1, t * t * (3.0 - 2.0 * t))
+                    }
+                    _ => {
+                        // Cardinal tangents with upstream endpoint
+                        // reflection and non-uniform knot scaling.
+                        let b = self.keys[index];
+                        let c = self.keys[index + 1];
+                        let a = if index == 0 {
+                            (
+                                self.keys[0].0
+                                    + (self.keys[0].0 - self.keys[1].0),
+                                self.keys[0].1
+                                    + (self.keys[0].1 - self.keys[1].1),
+                            )
+                        } else {
+                            self.keys[index - 1]
+                        };
+                        let d = if index == n - 2 {
+                            (
+                                self.keys[n - 1].0
+                                    + (self.keys[n - 1].0
+                                        - self.keys[n - 2].0),
+                                self.keys[n - 1].1
+                                    + (self.keys[n - 1].1
+                                        - self.keys[n - 2].1),
+                            )
+                        } else {
+                            self.keys[index + 2]
+                        };
+                        let s1 = 2.0 * (c.0 - b.0) / (c.0 - a.0);
+                        let s2 = 2.0 * (c.0 - b.0) / (d.0 - b.0);
+                        let m0 = self.tension
+                            * if s1.is_finite() { s1 } else { 0.0 }
+                            * (c.1 - a.1);
+                        let m1 = self.tension
+                            * if s2.is_finite() { s2 } else { 0.0 }
+                            * (d.1 - b.1);
+                        Curve::hermite(p0, p1, m0, m1, t)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Upstream quantize: precision clamped to >= 2 samples
+    /// over t in [0, 1]. f64 samples (upstream Float32Array).
+    pub fn quantize(&self, precision: usize) -> Vec<f64> {
+        let precision = if precision < 2 { 2 } else { precision };
+        let step = 1.0 / ((precision - 1) as f64);
+        let mut out: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < precision {
+            out.push(self.value(step * (i as f64)));
+            i += 1;
+        }
+        out
+    }
+    /// Upstream quantizeClamped: samples clamped to [min, max]
+    /// (upstream defaults 0..1 in particle use).
+    pub fn quantize_clamped(
+        &self,
+        precision: usize,
+        min: f64,
+        max: f64,
+    ) -> Vec<f64> {
+        let mut out = self.quantize(precision);
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = crate::scalar::clamp(out[i], min, max);
+            i += 1;
+        }
+        out
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct CurveSet {
+    pub curves: Vec<Curve>,
+}
+
+impl CurveSet {
+    pub fn new(count: usize) -> CurveSet {
+        let mut curves: Vec<Curve> = Vec::new();
+        let mut i = 0;
+        while i < count {
+            curves.push(Curve::new());
+            i += 1;
+        }
+        CurveSet { curves }
+    }
+    pub fn len(&self) -> usize {
+        self.curves.len()
+    }
+    /// Upstream CurveSet.value(time, result): one value per
+    /// curve, in order.
+    pub fn value(&self, time: f64) -> Vec<f64> {
+        let mut out: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < self.curves.len() {
+            out.push(self.curves[i].value(time));
+            i += 1;
+        }
+        out
+    }
+    pub fn quantize(&self, precision: usize) -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = Vec::new();
+        let mut i = 0;
+        while i < self.curves.len() {
+            out.push(self.curves[i].quantize(precision));
+            i += 1;
+        }
+        out
+    }
+    pub fn quantize_clamped(
+        &self,
+        precision: usize,
+        min: f64,
+        max: f64,
+    ) -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = Vec::new();
+        let mut i = 0;
+        while i < self.curves.len() {
+            out.push(self.curves[i].quantize_clamped(precision, min, max));
+            i += 1;
+        }
+        out
+    }
+}
