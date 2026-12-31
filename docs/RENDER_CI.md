@@ -681,3 +681,65 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   旋转/开关 UI 仍 blocked（bob 无此面，未冒充）；
   150 帧 Action 转 ok 待含本治理的完整 run 注解
   确认，不预先计数。
+
+## run 274 定版台账（2026-12-31 线4，网页注解核查）
+
+- 来源：github.com Actions 网页注解（2026-12-31
+  06:37–07:05 UTC 抓取）；公开 API 未认证限额
+  403（rate limit，出口 IP 轮换均撞）、gh 未登录、
+  日志/artifact 不可读，逐例状态靠注解（example
+  failed 尾行 + verify diag 片数 + job 页状态），
+  不编造日志。run 275–286 为 pending 被更新 push
+  替换取消（非渲染失败）；06:37 时 run 287
+  （a9b5dce）pending，其后 origin/main 已推进到
+  3d47aaa（07:06 UTC），实际下一全量 run 的 head
+  更新、run 号因 API 限额/列表页缓存未核实，不编
+  号；其含下述全部修复，转 ok 待其注解确认，
+  不预先计数。
+- run 274（83250d7，06:09 起、shard 2 最慢
+  55m43s）16 片注解齐（verify diag ×16，抽查
+  shard 2/12 job succeeded）：**287 ok / 6 fail /
+  0 未跑 / 293 例**（分母 = 该 head main.rt 数
+  293，较 run 256 的 292 多 playcanvas_
+  volumetric_fog_shafts 一例，该例无 fail 注解
+  计 ok；ok 数 = 分母 − fail 注解数，shard done
+  计数注解网页不展示、API 限额未取到，如实登记
+  推导口径）。
+- **meshlet 转 ok 确认**：shard 12 succeeded
+  （16m12s，4 warnings），该片唯一 fail 注解为
+  specular_tint，meshlet 同片无 fail 注解，150 帧
+  verify ok；水密修复 6be8a81 经 Action 确认
+  关闭（run 256 仍红、run 274 转 ok）。
+- 仍 fail 4 例（修复均在 83250d7 之后、本 run
+  红符合预期）：texture（quad_normal 非水密，
+  修复 b10581f）、specular_tint（backdrop 非
+  水密，5f86de3）、split_screen（q0_plane 非
+  水密，e0faa9c）、occlusion_culling（small_
+  cubes pieces!=1，declared-components 治理
+  a7134e8 线6，见上节）。四例本地 2 帧 verify
+  ok 已登记，150 帧转 ok 待下一全量 run。
+- scrolling_fog rc=124 再现（shard 2，traced
+  `--spp 2` 150 帧撞单例 1800 秒超时，同
+  run 241）：视频改 `--fast` 治理 a9b5dce 不在
+  本 run head 内，仍红符合预期；转 ok 待含治理
+  的下一 run，不预先计数。
+- **新增 fail：pan_orbit_camera_ortho rc=124**
+  （shard 10，`--fast` 150 帧撞单例 1800 秒
+  超时，注解尾行只见 render 命令）：该例
+  run 256 shard 10 ok=18 fail=0 时为 ok，本 run
+  超时是回退还是 runner 抖动未定位（日志不可
+  读），登记未假修、未计数为 ok，下一 run 复核；
+  若再 rc=124 需查该例 `--fast` 帧耗时（本地
+  同口径计时）再定治理，不预先归因。
+- 与 run 256（268 ok / 5 fail / 19 未跑 / 292）
+  对账：meshlet fail→ok（+1 确认）；scrolling_
+  fog 未跑→fail rc=124（治理待验）；
+  pan_orbit_camera_ortho ok→fail rc=124（新增，
+  待复核）；texture / specular_tint /
+  split_screen / occlusion_culling 仍 fail（修复
+  待下一 run）；分母 +1 新例计 ok。下一全量 run
+  含 texture/specular_tint/split_screen 水密
+  修复 + scrolling_fog `--fast` 治理 +
+  occlusion_culling declared-components，五例
+  转 ok 与 pan_orbit_camera_ortho 超时复核一律
+  以其注解为准，未跑完不预先计数。
