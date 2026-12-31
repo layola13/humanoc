@@ -352,9 +352,9 @@ let write_all label =
 
 let () =
   ex_name := "shader_shader_material_bindless"; ex_id := 711;
-  ex_camera := "-1.6,-4.8,2:0,0,0.25:45";
-  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:5" ];
-  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_camera := "-1.35,-4.1,1.7:0,0,0.3:45";
+  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:7" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.3" ];
   ex_header := "# Bevy examples/shader/shader_material_bindless.rs (MIT/Apache):\n# bindless(limit 4) material, colour uniform array @binding10; blue\n# cube (-2,0.5,0) x bevy_logo_dark, red cylinder (2,0.5,0) x\n# bevy_logo_light; fragment = colour x texture. Baked tiles on both.\n# BLOCKED: bob has NO bindless binding-array/index-table/shader\n# surface; logo PNGs not copied, tiles are equivalent visualisation.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material_bindless/shader_shader_material_bindless.humanoc \\\n#     --out build/examples/shader_shader_material_bindless --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material_bindless.gif\n"
 
 let logo_tiles dark u v =
