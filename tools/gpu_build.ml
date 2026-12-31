@@ -115,6 +115,9 @@ let build_crate (name, root, deps, _) =
                "fog_spirv.rt"; "fog_reflection.rt";
                "fog_reflection_spirv.rt"; "fog_reflection_frame.rt";
                "fog_reflection_selftest.rt";
+               "fog_upsample.rt"; "fog_upsample_spirv.rt";
+               "fog_upsample_pipeline.rt"; "fog_upsample_frame.rt";
+               "fog_upsample_selftest.rt";
                "scene_package.rt"; "scene_glb.rt";
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";

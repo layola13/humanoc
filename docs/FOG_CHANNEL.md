@@ -657,3 +657,71 @@ slot 投影）；nearest 比较单 tap 无硬件 PCF；
 旧残余不变；真 GPU 帧率未验。bob traced 仍
 唯一验收真相，GPU/fast 帧不进
 preview/台账/verify。
+
+## 16. 双边上采样 + TAA history（2026-12-31 线2）
+
+§10/§13/§15 登记的「同分辨率 composite 无双边
+上采样/history」残余本节真跑落地：半分辨率雾
+缓冲（427×240）深度感知双边上采样到全分辨率
+（854×480）+ IGN jitter 黄金比时域累积。手写
+SPIR-V composite 922 词（fog_upsample_spirv.rt，
+公式逐条对注册 GLSL volumetric_fog_composite：
+binding0 uniform alpha_sigma_fogsize、1 scene、
+2 fog_half、3 depth_full、4 depth_half、
+5 fog_history，2×2 tap 权重=双线性×
+exp(−|depth_tap−depth_full|/depth_sigma)，全 tap
+深度拒绝走最近 texel（branchless select），
+fog=history·(1−α)+upsampled·α 写 MRT out1、
+colour=scene·T+L_ins 写 out0）；history 双图
+ping-pong（out1 final layout shader-read-only，
+下帧 binding5 采样），fog_half 逐帧重上传。
+CPU 参考 + 探针判据 fog_upsample.rt（与
+hb_volumetric_fog upsample.rt 同公式；RGBA8
+量化逐帧建模进 mirror，history 生产形
+RGBA16F 仍残余），6-binding descriptor/MRT
+render pass/upload 在 fog_upsample_pipeline.rt
+（fog_depth descriptor 上限 2 binding，本 pass
+自有 builder），编排 fog_upsample_frame.rt，
+入口 `--fog-upsample`。探针场景合成登记：竖直
+深度阶跃（近 2m 遮挡 | 远 30m 墙，edge 对齐
+条纹 trough 32k+24 使 signed 渗漏指标只量跨
+深度串雾、不量条纹斜率，曲率地板 ~0.002 登记
+进门限），解析真值 T=exp(−σd) σ=0.06、
+L_ins 条纹周期 32px；半分辨率输入逐帧 =
+texel 中心真值 × IGN dither（frame×0.61803399
+黄金比轮换，L×(0.75+0.5·ign)、T×(0.92+0.16·ign)
+均值 1）——量的是 jitter dither 被 TAA 平均、
+双边 tap 不串边，不是 march 本体（march 已
+§10 真绑）。教训登记：image type 须带 format
+（Rgba8/R32f，Unknown 在 SwiftShader segfault）、
+OpImageSampleImplicitLod 是 opcode 87（98 静默
+采样零）。
+
+探针证据（SwiftShader CPU ICD 可逆指向，非真
+GPU、不报帧率）：--fog-upsample 854×480 四案例
+exit 0——bilinear-single 条纹 RMSE 0.03201、
+signed 渗漏 +0.01147；bilateral-single RMSE
+0.03201、渗漏 −0.00154；bilinear-taa16（α 首帧
+1 后 0.2×15）RMSE 0.01065、渗漏 +0.01106；
+bilateral-taa16 RMSE 0.01065（单帧 0.33×，门
+<0.55× 且 <0.02）、渗漏 −0.00203（双线性
+0.18×，门 |渗漏|<0.003 且 <0.3×）。四案例
+回读 vs CPU mirror mean err ≤0.231B、max ≤2B
+（门 mean≤1、max≤4）。无 ICD BLOCKED exit 3；
+小尺寸 loud 拒绝；--fog/--fog-local 回归
+exit 0 数字不变。hb_gpu selftest 本节
+fog_upsample 自测 34（IGN/黄金轮换、量化、
+uniform 布局、CPU 四案例同门、α=1 history
+恒等、负向门、SPIR-V 词数钉）。
+
+残余 blocked（如实登记）：半分辨率雾生产者
+仍 CPU 上传探针 texel，未与 fog_frame march
+输出真接（march→bilateral composite 一条链
+待接，语义/绑定已是注册形）；history RGBA8
+探针形，生产 RGBA16F 未落；相机运动
+reprojection/历史失效（cut/disocclusion）未做，
+α 固定 EMA；depth_sigma 固定 1m，未按深度
+相对量调；GLSL/WGSL composite 源未编译（无
+glslang/WGSL 工具链），真跑手写 SPIR-V；真
+GPU 帧率未验。bob traced 仍唯一验收真相，
+GPU/fast 帧不进 preview/台账/verify。

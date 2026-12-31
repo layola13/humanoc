@@ -1,0 +1,262 @@
+// hb_gpu::fog_upsample_selftest — pure checks for the
+// bilateral upsample + TAA composite (line2): IGN/golden
+// pins, quantization, uniform layout, CPU-mirror case
+// metrics at small size (leakage/RMSE gates hold without
+// a device), alpha=1 history identity, SPIR-V pin, and
+// negative probes. No Vulkan call; the device path is
+// --fog-upsample.
+
+use crate::fog_upsample::*;
+use crate::fog_upsample_spirv::{
+    FOG_UPSAMPLE_FRAGMENT_SPIRV, FOG_UPSAMPLE_WORDS,
+};
+use crate::shader::validate_spirv;
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu fog upsample selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    abs_f32(a - b) < eps
+}
+
+fn f32_at(bytes: &[u8], off: usize) -> f32 {
+    let bits = (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // IGN: range, determinism, golden rotation moves the
+    // dither (frame 1 != frame 0 at most pixels), and the
+    // rotation constant is the march shader's.
+    check(near(UPSAMPLE_GOLDEN, 0.61803399, 1e-8), "golden pin")?;
+    n += 1;
+    let mut moved = 0usize;
+    let mut total = 0usize;
+    let mut y = 0u32;
+    while y < 32 {
+        let mut x = 0u32;
+        while x < 32 {
+            let g0 = ign_jitter(x, y, 0);
+            let g1 = ign_jitter(x, y, 1);
+            check(
+                g0 >= 0.0 && g0 < 1.0 && g1 >= 0.0 && g1 < 1.0,
+                "ign in [0,1)",
+            )?;
+            check(g0 == ign_jitter(x, y, 0), "ign deterministic")?;
+            if abs_f32(g1 - g0) > 0.01 {
+                moved += 1;
+            }
+            total += 1;
+            x += 1;
+        }
+        y += 1;
+    }
+    n += 2;
+    check(moved * 2 > total, "golden rotation moves dither")?;
+    n += 1;
+    // Rotation is additive mod 1: ign(f) = fract(ign(0) +
+    // f*golden) up to f32 rounding in the inner fract.
+    check(
+        near(
+            ign_jitter(7, 3, 5),
+            {
+                let v = ign_jitter(7, 3, 0) + 5.0 * UPSAMPLE_GOLDEN;
+                v - v.floor()
+            },
+            1e-4,
+        ),
+        "ign golden rotation form",
+    )?;
+    n += 1;
+
+    // Quantization round trip + clamps.
+    check(quantize_byte(0.0) == 0 && quantize_byte(1.0) == 255,
+        "quantize ends")?;
+    n += 1;
+    check(quantize_byte(-0.5) == 0 && quantize_byte(1.5) == 255,
+        "quantize clamps")?;
+    n += 1;
+    check(near(quantize(0.5), 128.0 / 255.0, 1e-7), "quantize half")?;
+    n += 1;
+
+    // Scene geometry + loud size refusal.
+    let scene = upsample_scene(854, 480)?;
+    check(
+        scene.fog_width == 427 && scene.fog_height == 240,
+        "half res 427x240",
+    )?;
+    n += 1;
+    check(scene.edge_x % 2 == 0, "edge even column")?;
+    n += 1;
+    check(upsample_scene(32, 480).is_err(), "tiny width refused")?;
+    n += 1;
+    check(upsample_scene(854, 8).is_err(), "tiny height refused")?;
+    n += 1;
+
+    // Uniform layout: alpha_sigma_fogsize vec4.
+    let uni = pack_upsample_uniform(&scene, 0.2, 1.0);
+    check(uni.len() == UPSAMPLE_UNIFORM_BYTES, "uniform 16B")?;
+    n += 1;
+    check(
+        near(f32_at(&uni, 0), 0.2, 1e-7)
+            && near(f32_at(&uni, 4), 1.0, 1e-7)
+            && near(f32_at(&uni, 8), 427.0, 1e-4)
+            && near(f32_at(&uni, 12), 240.0, 1e-4),
+        "uniform alpha/sigma/fogsize offsets",
+    )?;
+    n += 1;
+    check(
+        UPSAMPLE_BINDING_UNIFORM == 0
+            && UPSAMPLE_BINDING_SCENE == 1
+            && UPSAMPLE_BINDING_FOG_HALF == 2
+            && UPSAMPLE_BINDING_DEPTH_FULL == 3
+            && UPSAMPLE_BINDING_DEPTH_HALF == 4
+            && UPSAMPLE_BINDING_HISTORY == 5,
+        "composite bindings 0..5 registered",
+    )?;
+    n += 1;
+
+    // Upload byte sizes.
+    check(
+        scene_bytes(&scene).len() == (854 * 480 * 4) as usize,
+        "scene bytes full RGBA8",
+    )?;
+    n += 1;
+    check(
+        depth_bytes(&scene, false).len() == (854 * 480 * 4) as usize
+            && depth_bytes(&scene, true).len()
+                == (427 * 240 * 4) as usize,
+        "depth bytes R32F full+half",
+    )?;
+    n += 1;
+    check(
+        half_frame_bytes(&scene, 0).len() == (427 * 240 * 4) as usize,
+        "half frame bytes RGBA8",
+    )?;
+    n += 1;
+    // Depth step in the upload itself: near then far.
+    let db = depth_bytes(&scene, false);
+    check(
+        near(f32_at(&db, 0), UPSAMPLE_NEAR_DEPTH, 1e-6)
+            && near(
+                f32_at(&db, ((scene.edge_x + 4) * 4) as usize),
+                UPSAMPLE_FAR_DEPTH,
+                1e-6,
+            ),
+        "depth upload step",
+    )?;
+    n += 1;
+
+    // Alpha = 1 ignores history exactly (two different
+    // histories, same output); alpha < 1 blends toward it.
+    let small = upsample_scene(256, 144)?;
+    let half = half_frame_texels(&small, 0);
+    let hist_a: Vec<[f32; 4]> =
+        vec![[0.0; 4]; (small.width * small.height) as usize];
+    let hist_b: Vec<[f32; 4]> =
+        vec![[1.0; 4]; (small.width * small.height) as usize];
+    let out_a = cpu_composite_frame(
+        &small, &half, &hist_a, 1.0, UPSAMPLE_DEPTH_SIGMA,
+    );
+    let out_b = cpu_composite_frame(
+        &small, &half, &hist_b, 1.0, UPSAMPLE_DEPTH_SIGMA,
+    );
+    check(out_a == out_b, "alpha=1 history identity")?;
+    n += 1;
+    let out_blend = cpu_composite_frame(
+        &small, &half, &hist_b, 0.2, UPSAMPLE_DEPTH_SIGMA,
+    );
+    check(
+        out_blend[0][0] > out_a[0][0],
+        "alpha<1 blends toward history",
+    )?;
+    n += 1;
+
+    // CPU-mirror cases at small size: the same gates the
+    // GPU readback must pass (mirror vs itself = 0 error).
+    let mut metrics: [UpsampleMetrics; 4] = [UpsampleMetrics {
+        stripe_rmse: 0.0,
+        leak: 0.0,
+        mean_err_bytes: 0.0,
+        max_err_bytes: 0.0,
+    }; 4];
+    let mut ci = 0usize;
+    while ci < UPSAMPLE_CASES.len() {
+        let color = cpu_case_color(&small, &UPSAMPLE_CASES[ci]);
+        metrics[ci] = metrics_of(&small, &color, &color)?;
+        check(
+            metrics[ci].mean_err_bytes == 0.0
+                && metrics[ci].max_err_bytes == 0.0,
+            "mirror self error zero",
+        )?;
+        n += 1;
+        ci += 1;
+    }
+    check(
+        verify_upsample_cases(&metrics).is_ok(),
+        "cpu cases pass leak/rmse gates",
+    )?;
+    n += 1;
+    // Bilateral really is the leak killer, TAA really is
+    // the dither killer (directional pins, not just gates).
+    check(
+        abs_f32(metrics[3].leak) < abs_f32(metrics[2].leak) * 0.3,
+        "bilateral leak << bilinear leak",
+    )?;
+    n += 1;
+    check(
+        metrics[3].stripe_rmse < metrics[1].stripe_rmse * 0.55,
+        "taa stripe rmse << single",
+    )?;
+    n += 1;
+
+    // Negative probes: gates can fail, size mismatch loud.
+    let mut bad = metrics;
+    bad[3].leak = 0.01;
+    check(
+        verify_upsample_cases(&bad).is_err(),
+        "gate refuses bilateral leak",
+    )?;
+    n += 1;
+    let mut bad2 = metrics;
+    bad2[3].stripe_rmse = bad2[1].stripe_rmse;
+    check(
+        verify_upsample_cases(&bad2).is_err(),
+        "gate refuses no-rmse-improvement",
+    )?;
+    n += 1;
+    let mut bad3 = metrics;
+    bad3[0].mean_err_bytes = 2.0;
+    check(
+        verify_upsample_cases(&bad3).is_err(),
+        "gate refuses mirror byte error",
+    )?;
+    n += 1;
+    check(
+        metrics_of(&small, &[0u8; 16], &[0u8; 16]).is_err(),
+        "metrics size mismatch refused",
+    )?;
+    n += 1;
+
+    // SPIR-V pin + structure.
+    check(
+        FOG_UPSAMPLE_FRAGMENT_SPIRV.len() == FOG_UPSAMPLE_WORDS,
+        "upsample spirv word count pin",
+    )?;
+    n += 1;
+    validate_spirv(FOG_UPSAMPLE_FRAGMENT_SPIRV, "fog upsample")
+        .map_err(|e| format!("hb_gpu fog upsample selftest: {}", e))?;
+    n += 1;
+
+    Ok(n)
+}
