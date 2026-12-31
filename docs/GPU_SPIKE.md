@@ -103,7 +103,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
 | 场景（Extract environment 面 D2 + GPU 消费） | scene.json 消费端实测通过，上传无帧（下条，线5） | --scene-package SwiftShader exit 0 / 无 ICD exit 3 / selftest 171 | 管线 draw + fragment light/material/env 消费、fog march 轴向/998 校准、producer CLI 入口未落 |
-| fog（raymarch 体积，σ 原样映射） | 未登记，待该线实测回填 | — | 步数/相位 g 等呈现近似须逐项登记 |
+| fog（raymarch 体积，σ 原样映射，线3） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，32 步确定性步进，双 σ 闭式误差 ≤0.44 字节、光柱增益 +13.0/+23.8）/ 无 ICD exit 3 / fog 自测 68 | 解析深度代场景深度纹理、无 shadow atlas、composite 折叠、逐灯 quad 未拆、反射步进未落；呈现近似 g=0.5/albedo=0.5 登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，实测通过（下条） | 本节守卫证据 | 见下条残余 |
 | 真 GPU / llvmpipe 帧率 | 未验 | — | D7：形态预检与帧率宣称分开 |

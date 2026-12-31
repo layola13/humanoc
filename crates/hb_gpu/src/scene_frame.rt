@@ -1,0 +1,702 @@
+// hb_gpu::scene_frame — the GPU pipeline draws a real scene
+// (line2, 2026-12-31): geometry.rt's occlusion cubes through
+// camera.rt's MVP uniform, pipeline.rt's render-pass shape
+// extended with a depth attachment, scene_shader.rt's
+// attribute/uniform SPIR-V, readback judged by scene_verify.rt.
+//
+// What is integrated here, each piece previously proven alone:
+//   vertex/index/uniform host-visible uploads (geometry.rt,
+//     byte-readback-verified at upload), MVP descriptor set
+//     0/binding 0, D32 depth image (geometry.rt allocation +
+//     view/framebuffer here), graphics pipeline with vertex
+//     input (binding 0 stride 36, loc0/1/2 vec3), depth test
+//     LESS + write, back-face culling with frontFace COUNTER_CLOCKWISE
+//     (camera Y-flip consequence, registered in camera.rt),
+//     indexed draws of both cube ranges.
+// Depth proof, not painter's order: the frame is rendered
+// twice, back-first and front-first, each readback verified
+// per-pixel, and the two frames must be byte-identical. With
+// depth test/write off the front-first frame would show the
+// green cube over the overlap and the frames would differ.
+// A third frame from an offset eye (uniform rewritten) proves
+// per-face normal/colour shading on the +X/+Y faces the
+// head-on camera cannot see. Depth attachment is stored,
+// sampled-usage and left read-only as the fog hybrid
+// composite reserve (scene_setup.rt header: bob surface/
+// reflection truth, deterministic HG march, L = T*L_surface
+// + L_inscatter, reflection rays march the same fog).
+//
+// Same degradation contract as probe/pipeline: no ICD / no
+// device / no graphics queue is Blocked (exit 3 in
+// probe_main), never a fake frame. bob remains the sole
+// acceptance truth; this frame enters no preview/ledger and
+// the PPM is a spike artefact only.
+//
+// Known duplication: instance/device bring-up repeats
+// pipeline.rt's shape (its helpers are private); extracting a
+// shared device context stays registered residual, not hidden.
+
+use crate::geometry::{
+    occlusion_scene, DrawRange, MappedMemoryRange, OcclusionScene,
+    DEPTH_CLEAR, INDEX_TYPE, UNIFORM_SET, VERTEX_BINDING,
+};
+use crate::pipeline::err_at;
+use crate::probe::{
+    device_type_name, version_parts, ClearFrame, ProbeOutcome, CLEAR_RGBA,
+};
+use crate::scene_setup::{check, setup_scene, SceneHandles};
+use crate::scene_shader::{SCENE_FRAGMENT_SPIRV, SCENE_VERTEX_SPIRV};
+use crate::scene_verify::verify_scene_pixels;
+use crate::shader::validate_spirv;
+use crate::sys::*;
+fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no frame produced, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+fn device_name(buf: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = buf[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("(unnamed device)");
+    }
+    s
+}
+
+/// Run the occlusion scene frame (both draw orders, verified).
+/// SPIR-V structure is checked before any Vulkan call.
+pub fn run_scene_frame(width: u32, height: u32) -> ProbeOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return ProbeOutcome::Err(format!(
+            "size {}x{} out of spike bounds (1..=8192)",
+            width, height
+        ));
+    }
+    if let Err(e) = validate_spirv(SCENE_VERTEX_SPIRV, "scene vertex") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(SCENE_FRAGMENT_SPIRV, "scene fragment") {
+        return ProbeOutcome::Err(e);
+    }
+    let scene = occlusion_scene();
+    if let Err(e) = scene.mesh.validate() {
+        return ProbeOutcome::Err(e);
+    }
+    unsafe { run_scene_unsafe(width, height, &scene) }
+}
+
+unsafe fn run_scene_unsafe(
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+) -> ProbeOutcome {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+
+    let app_name = b"humanoc-gpu-scene\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(instance, width, height, scene);
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(
+    instance: VkHandle,
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present but no \
+             ICD/device on this machine; registered degradation, no frame \
+             produced, bob remains the acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical,
+            &mut family_count,
+            families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut i = 0;
+    while i < families.len() {
+        if families[i].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(i as u32);
+            break;
+        }
+        i += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; a scene frame \
+                 cannot run here, registered degradation",
+            ));
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+
+    let outcome = render_scene(
+        device,
+        queue,
+        family,
+        &type_flags,
+        width,
+        height,
+        scene,
+        name,
+        device_type,
+        api_version,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+unsafe fn render_scene(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+    name: String,
+    device_type: u32,
+    api_version: u32,
+) -> ProbeOutcome {
+    let mut h = SceneHandles::new();
+    let setup = setup_scene(device, family, type_flags, width, height, scene, &mut h);
+    if let Err(outcome) = setup {
+        h.destroy(device);
+        return outcome;
+    }
+    // Depth proof: both draw orders, each verified, frames
+    // byte-identical (header). Back-first is the frame returned.
+    let back_first = submit_scene(device, queue, &h, width, height, scene, false);
+    let back_first = match back_first {
+        Ok(p) => p,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    };
+    let front_first = submit_scene(device, queue, &h, width, height, scene, true);
+    let front_first = match front_first {
+        Ok(p) => p,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    };
+    // Third frame, offset eye: head-on only +Z faces show, so
+    // per-face normal/colour variation (+X/+Y faces) is proven
+    // here by rewriting the MVP uniform and re-submitting.
+    let offset_camera = crate::camera::GpuCamera {
+        eye: (2.2, 1.2, 4.0),
+        target: (0.0, 0.0, 0.0),
+        fov_deg: 45.0,
+        near: crate::camera::DEFAULT_NEAR,
+        far: crate::camera::DEFAULT_FAR,
+        ortho: false,
+        ortho_half_height: 1.0,
+    };
+    let aspect = width as f64 / height as f64;
+    let offset_uniform =
+        match offset_camera.uniform_bytes(aspect, &crate::camera::Mat4::identity()) {
+            Ok(b) => b,
+            Err(e) => {
+                h.destroy(device);
+                return ProbeOutcome::Err(e);
+            }
+        };
+    if let Err(outcome) = rewrite_uniform(device, &h, &offset_uniform) {
+        h.destroy(device);
+        return outcome;
+    }
+    let offset = submit_scene(device, queue, &h, width, height, scene, false);
+    let offset = match offset {
+        Ok(p) => p,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    };
+    h.destroy(device);
+    let offset_stats =
+        match crate::scene_verify::verify_offset_pixels(&offset, width, height, &offset_camera) {
+            Ok(s) => s,
+            Err(e) => return ProbeOutcome::Err(format!("offset: {}", e)),
+        };
+
+    let stats = match verify_scene_pixels(&back_first, width, height, scene) {
+        Ok(s) => s,
+        Err(e) => return ProbeOutcome::Err(format!("back-first: {}", e)),
+    };
+    if let Err(e) = verify_scene_pixels(&front_first, width, height, scene) {
+        return ProbeOutcome::Err(format!("front-first: {}", e));
+    }
+    if back_first != front_first {
+        let mut diff = 0usize;
+        let mut i = 0usize;
+        while i < back_first.len() {
+            if back_first[i] != front_first[i] {
+                diff += 1;
+            }
+            i += 1;
+        }
+        return ProbeOutcome::Err(format!(
+            "gpu scene: draw-order frames differ in {} of {} bytes \
+             (depth test/write not deciding occlusion)",
+            diff,
+            back_first.len()
+        ));
+    }
+    println!(
+        "gpu: scene frame {}x{} readback ok subject {}/{} red {} green {} \
+         front@({},{}) rgb({},{},{}) back@({},{}) rgb({},{},{}); \
+         back-first == front-first byte-identical (depth LESS proven)",
+        width,
+        height,
+        stats.subject,
+        stats.total,
+        stats.red,
+        stats.green,
+        stats.front_x,
+        stats.front_y,
+        stats.front_rgb[0],
+        stats.front_rgb[1],
+        stats.front_rgb[2],
+        stats.back_x,
+        stats.back_y,
+        stats.back_rgb[0],
+        stats.back_rgb[1],
+        stats.back_rgb[2]
+    );
+    println!(
+        "gpu: scene offset frame readback ok subject {}/{} \
+         +X@({},{}) rgb({},{},{}) +Y@({},{}) rgb({},{},{}) \
+         (per-face normal/colour shading proven)",
+        offset_stats.subject,
+        offset_stats.total,
+        offset_stats.front_x,
+        offset_stats.front_y,
+        offset_stats.front_rgb[0],
+        offset_stats.front_rgb[1],
+        offset_stats.front_rgb[2],
+        offset_stats.back_x,
+        offset_stats.back_y,
+        offset_stats.back_rgb[0],
+        offset_stats.back_rgb[1],
+        offset_stats.back_rgb[2]
+    );
+    ProbeOutcome::Ok(ClearFrame {
+        width,
+        height,
+        device_name: name,
+        device_type,
+        api_version,
+        queue_family: family,
+        pixels: back_first,
+    })
+}
+
+unsafe fn draw_range(cmd: VkHandle, range: DrawRange) {
+    vkCmdDrawIndexed(
+        cmd,
+        range.index_count,
+        1,
+        range.first_index,
+        range.vertex_offset,
+        0,
+    );
+}
+
+unsafe fn submit_scene(
+    device: VkHandle,
+    queue: VkHandle,
+    h: &SceneHandles,
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+    front_first: bool,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: h.pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    check(
+        vkAllocateCommandBuffers(device, &alloc_info, &mut cmd),
+        "vkAllocateCommandBuffers(scene)",
+    )?;
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    check(vkBeginCommandBuffer(cmd, &begin_info), "vkBeginCommandBuffer(scene)")?;
+
+    // Two clear values: colour RGBA, then depth (f32) + stencil
+    // (u32 0) padded to the 16-byte VkClearValue union.
+    let clear_values: [f32; 8] = [
+        CLEAR_RGBA[0],
+        CLEAR_RGBA[1],
+        CLEAR_RGBA[2],
+        CLEAR_RGBA[3],
+        DEPTH_CLEAR,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    let render_pass_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: h.render_pass,
+        framebuffer: h.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 2,
+        p_clear_values: clear_values.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &render_pass_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, h.pipeline);
+    let vertex_buffers = [h.vertex_buffer];
+    let vertex_offsets: [u64; 1] = [0];
+    vkCmdBindVertexBuffers(
+        cmd,
+        VERTEX_BINDING,
+        1,
+        vertex_buffers.as_ptr(),
+        vertex_offsets.as_ptr(),
+    );
+    vkCmdBindIndexBuffer(cmd, h.index_buffer, 0, INDEX_TYPE);
+    let descriptor_sets = [h.desc_set];
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        h.layout,
+        UNIFORM_SET,
+        1,
+        descriptor_sets.as_ptr(),
+        0,
+        std::ptr::null(),
+    );
+    if front_first {
+        draw_range(cmd, scene.front);
+        draw_range(cmd, scene.back);
+    } else {
+        draw_range(cmd, scene.back);
+        draw_range(cmd, scene.front);
+    }
+    vkCmdEndRenderPass(cmd);
+
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dst_access_mask: VK_ACCESS_TRANSFER_READ,
+        old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image: h.color_image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        h.color_image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        h.readback_buffer,
+        1,
+        &region,
+    );
+    check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(scene)")?;
+
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    check(
+        vkCreateFence(device, &fence_info, std::ptr::null(), &mut fence),
+        "vkCreateFence(scene)",
+    )?;
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(scene)", r));
+    }
+    // 10 s fence timeout, same contract as probe/pipeline.
+    let r = vkWaitForFences(device, 1, &fence, 1, 10_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    check(r, "vkWaitForFences(scene)")?;
+
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    check(
+        vkMapMemory(device, h.readback_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped),
+        "vkMapMemory(scene readback)",
+    )?;
+    if h.readback_flags & VK_MEMORY_PROPERTY_HOST_COHERENT == 0 {
+        let range = MappedMemoryRange {
+            s_type: ST_MAPPED_MEMORY_RANGE,
+            p_next: std::ptr::null(),
+            memory: h.readback_memory,
+            offset: 0,
+            size: VK_WHOLE_SIZE,
+        };
+        let r = vkInvalidateMappedMemoryRanges(
+            device,
+            1,
+            &range as *const MappedMemoryRange as *const u8,
+        );
+        if r != VK_SUCCESS {
+            vkUnmapMemory(device, h.readback_memory);
+            return Err(err_at("vkInvalidateMappedMemoryRanges(scene)", r));
+        }
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, h.readback_memory);
+    Ok(pixels)
+}
+
+/// Rewrite the host-visible MVP uniform in place (offset-camera
+/// frame). Flushes when the memory type is not host-coherent.
+unsafe fn rewrite_uniform(
+    device: VkHandle,
+    h: &SceneHandles,
+    bytes: &[u8],
+) -> Result<(), ProbeOutcome> {
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    check(
+        vkMapMemory(device, h.uniform_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped),
+        "vkMapMemory(scene uniform rewrite)",
+    )?;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        *mapped.add(i) = bytes[i];
+        i += 1;
+    }
+    if h.uniform_flags & VK_MEMORY_PROPERTY_HOST_COHERENT == 0 {
+        let range = MappedMemoryRange {
+            s_type: ST_MAPPED_MEMORY_RANGE,
+            p_next: std::ptr::null(),
+            memory: h.uniform_memory,
+            offset: 0,
+            size: VK_WHOLE_SIZE,
+        };
+        let r = vkFlushMappedMemoryRanges(
+            device,
+            1,
+            &range as *const MappedMemoryRange as *const u8,
+        );
+        if r != VK_SUCCESS {
+            vkUnmapMemory(device, h.uniform_memory);
+            return Err(err_at("vkFlushMappedMemoryRanges(scene uniform)", r));
+        }
+    }
+    vkUnmapMemory(device, h.uniform_memory);
+    Ok(())
+}

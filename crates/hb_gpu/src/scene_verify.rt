@@ -1,0 +1,394 @@
+// hb_gpu::scene_verify — per-pixel readback criteria for the
+// occlusion scene frame (line2, 2026-12-31). Pure: no Vulkan
+// call, so selftest pins it on synthetic frames and the device
+// path (scene_frame.rt) runs the identical check on real
+// readback bytes. Criteria were registered in geometry.rt when
+// the scene was defined; this module is their executable form:
+//
+//   subject (non-clear) ratio in (0.03, 0.60);
+//   red-dominant and green-dominant pixels both present in
+//     bulk (front cube really drew, back cube really drew);
+//   the projected front-face centre pixel equals the CPU
+//     shade_face pin for the red +Z face within +-3 per channel
+//     (MVP, vertex colour, normal shading and format all agree
+//     end to end, and depth kept the nearer cube there);
+//   a projected back-only +Z face pixel equals the green
+//     shade_face pin within +-3;
+//   all four corners are exactly the clear colour and every
+//     alpha byte is 255 (a swapped format or untouched buffer
+//     fails here, not silently).
+//
+// Draw-order independence (depth, not painter's order) is
+// proven in scene_frame.rt by rendering front-first and
+// back-first and requiring byte-identical frames; this module
+// judges each frame on its own.
+//
+// bob remains the sole acceptance truth; these pixels are a
+// pipeline probe, never preview/ledger evidence.
+
+use crate::camera::Mat4;
+use crate::geometry::{occlusion_scene, shade_face, OcclusionScene};
+use crate::probe::{clear_byte, CLEAR_RGBA};
+
+/// Front cube +Z face centre (centre (-0.35,0,0.6), half 0.45).
+pub const FRONT_SAMPLE: (f64, f64, f64) = (-0.35, 0.0, 1.05);
+/// Back cube +Z face point clear of the front cube from the
+/// scene camera (face z=-0.1, x in [-0.35,1.25], y in
+/// [-0.65,0.95]; the eye ray passes right of the front cube).
+pub const BACK_SAMPLE: (f64, f64, f64) = (0.9, 0.6, -0.1);
+/// Expected shaded +Z face colours (CPU pin, geometry.rt).
+pub fn front_expected() -> [u8; 3] {
+    let c = shade_face([1.0, 0.15, 0.10], [0.0, 0.0, 1.0]);
+    [clear_byte(c[0]), clear_byte(c[1]), clear_byte(c[2])]
+}
+pub fn back_expected() -> [u8; 3] {
+    let c = shade_face([0.10, 0.90, 0.20], [0.0, 0.0, 1.0]);
+    [clear_byte(c[0]), clear_byte(c[1]), clear_byte(c[2])]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneStats {
+    pub subject: usize,
+    pub red: usize,
+    pub green: usize,
+    pub total: usize,
+    pub front_x: u32,
+    pub front_y: u32,
+    pub front_rgb: [u8; 3],
+    pub back_x: u32,
+    pub back_y: u32,
+    pub back_rgb: [u8; 3],
+}
+
+/// Project a GPU-world point to a framebuffer pixel via the
+/// same MVP the uniform carries. None behind the camera or
+/// outside the frame.
+pub fn sample_pixel(
+    mvp: &Mat4,
+    point: (f64, f64, f64),
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32)> {
+    let ndc = mvp.project_ndc(point)?;
+    if ndc.0 < -1.0 || ndc.0 >= 1.0 || ndc.1 < -1.0 || ndc.1 >= 1.0 {
+        return None;
+    }
+    let x = ((ndc.0 + 1.0) * 0.5 * width as f64) as u32;
+    let y = ((ndc.1 + 1.0) * 0.5 * height as f64) as u32;
+    if x >= width || y >= height {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+fn close_rgb(got: [u8; 4], want: [u8; 3]) -> bool {
+    let mut c = 0;
+    while c < 3 {
+        let d = got[c] as i32 - want[c] as i32;
+        if d < -3 || d > 3 {
+            return false;
+        }
+        c += 1;
+    }
+    got[3] == 255
+}
+
+pub fn verify_scene_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+) -> Result<SceneStats, String> {
+    let total = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || pixels.len() != total * 4 {
+        return Err(format!(
+            "gpu scene verify: {} bytes for {}x{} (want {})",
+            pixels.len(),
+            width,
+            height,
+            total * 4
+        ));
+    }
+    let clear = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        clear_byte(CLEAR_RGBA[3]),
+    ];
+    let corners = [
+        (0u32, 0u32),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ];
+    let mut ci = 0;
+    while ci < 4 {
+        let (x, y) = corners[ci];
+        if pixel_at(pixels, width, x, y) != clear {
+            return Err(format!(
+                "gpu scene verify: corner ({},{}) is {:?}, want clear {:?}",
+                x,
+                y,
+                pixel_at(pixels, width, x, y),
+                clear
+            ));
+        }
+        ci += 1;
+    }
+    let mut subject = 0usize;
+    let mut red = 0usize;
+    let mut green = 0usize;
+    let mut bad_alpha = 0usize;
+    let mut i = 0usize;
+    while i < total {
+        let r = pixels[i * 4] as i32;
+        let g = pixels[i * 4 + 1] as i32;
+        let b = pixels[i * 4 + 2] as i32;
+        if pixels[i * 4 + 3] != 255 {
+            bad_alpha += 1;
+        }
+        if pixels[i * 4] != clear[0]
+            || pixels[i * 4 + 1] != clear[1]
+            || pixels[i * 4 + 2] != clear[2]
+        {
+            subject += 1;
+            if r > g + 40 && r > b + 40 {
+                red += 1;
+            }
+            if g > r + 40 && g > b + 40 {
+                green += 1;
+            }
+        }
+        i += 1;
+    }
+    if bad_alpha > 0 {
+        return Err(format!(
+            "gpu scene verify: {} pixels with alpha != 255",
+            bad_alpha
+        ));
+    }
+    let ratio = subject as f64 / total as f64;
+    if !(ratio > 0.03 && ratio < 0.60) {
+        return Err(format!(
+            "gpu scene verify: subject {}/{} ratio {:.4} outside (0.03, 0.60)",
+            subject, total, ratio
+        ));
+    }
+    if red <= total / 200 || green <= total / 200 {
+        return Err(format!(
+            "gpu scene verify: red {} green {} of {} (both cubes must draw in bulk)",
+            red, green, total
+        ));
+    }
+    let aspect = width as f64 / height as f64;
+    let mvp = scene.camera.mvp(aspect, &Mat4::identity())?;
+    let (fx, fy) = match sample_pixel(&mvp, FRONT_SAMPLE, width, height) {
+        Some(p) => p,
+        None => {
+            return Err(String::from(
+                "gpu scene verify: front sample projects outside frame",
+            ))
+        }
+    };
+    let (bx, by) = match sample_pixel(&mvp, BACK_SAMPLE, width, height) {
+        Some(p) => p,
+        None => {
+            return Err(String::from(
+                "gpu scene verify: back sample projects outside frame",
+            ))
+        }
+    };
+    let front_px = pixel_at(pixels, width, fx, fy);
+    if !close_rgb(front_px, front_expected()) {
+        return Err(format!(
+            "gpu scene verify: front sample ({},{}) is {:?}, want {:?} +-3 \
+             (depth/MVP/shading disagree)",
+            fx,
+            fy,
+            front_px,
+            front_expected()
+        ));
+    }
+    let back_px = pixel_at(pixels, width, bx, by);
+    if !close_rgb(back_px, back_expected()) {
+        return Err(format!(
+            "gpu scene verify: back sample ({},{}) is {:?}, want {:?} +-3",
+            bx,
+            by,
+            back_px,
+            back_expected()
+        ));
+    }
+    // Self-consistency of the registered scene itself: the
+    // verifier must judge the scene geometry.rt defines, not a
+    // drifted copy. (Cheap; runs once per frame.)
+    let registered = occlusion_scene();
+    if registered.mesh.vertices.len() != scene.mesh.vertices.len()
+        || registered.front != scene.front
+        || registered.back != scene.back
+    {
+        return Err(String::from(
+            "gpu scene verify: scene differs from registered occlusion_scene()",
+        ));
+    }
+    Ok(SceneStats {
+        subject,
+        red,
+        green,
+        total,
+        front_x: fx,
+        front_y: fy,
+        front_rgb: [front_px[0], front_px[1], front_px[2]],
+        back_x: bx,
+        back_y: by,
+        back_rgb: [back_px[0], back_px[1], back_px[2]],
+    })
+}
+
+/// Offset-camera samples: the head-on scene camera sees only
+/// +Z faces (side faces project inside the front silhouette),
+/// so per-face normal/colour variation is proven from an
+/// offset eye where the front cube's +X and +Y faces show.
+/// Front cube centre (-0.35,0,0.6), half 0.45.
+pub const OFFSET_X_SAMPLE: (f64, f64, f64) = (0.1, 0.0, 0.6);
+pub const OFFSET_Y_SAMPLE: (f64, f64, f64) = (-0.35, 0.45, 0.6);
+pub fn offset_x_expected() -> [u8; 3] {
+    // +X face tint 0.80, normal (1,0,0).
+    let c = shade_face([0.80, 0.12, 0.08], [1.0, 0.0, 0.0]);
+    [clear_byte(c[0]), clear_byte(c[1]), clear_byte(c[2])]
+}
+pub fn offset_y_expected() -> [u8; 3] {
+    // +Y face tint 0.90, normal (0,1,0).
+    let c = shade_face([0.90, 0.135, 0.09], [0.0, 1.0, 0.0]);
+    [clear_byte(c[0]), clear_byte(c[1]), clear_byte(c[2])]
+}
+
+/// Verify the offset-camera frame: subject ratio sane, corners
+/// clear, +X/+Y face centre pixels match their shade_face pins
+/// within +-3 (attribute fetch + normal shading vary per face,
+/// not just the +Z constant the head-on frame can see).
+pub fn verify_offset_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    camera: &crate::camera::GpuCamera,
+) -> Result<SceneStats, String> {
+    let total = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || pixels.len() != total * 4 {
+        return Err(format!(
+            "gpu scene offset verify: {} bytes for {}x{}",
+            pixels.len(),
+            width,
+            height
+        ));
+    }
+    let clear = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        clear_byte(CLEAR_RGBA[3]),
+    ];
+    let corners = [
+        (0u32, 0u32),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ];
+    let mut ci = 0;
+    while ci < 4 {
+        let (x, y) = corners[ci];
+        if pixel_at(pixels, width, x, y) != clear {
+            return Err(format!(
+                "gpu scene offset verify: corner ({},{}) is {:?}, want clear",
+                x,
+                y,
+                pixel_at(pixels, width, x, y)
+            ));
+        }
+        ci += 1;
+    }
+    let mut subject = 0usize;
+    let mut red = 0usize;
+    let mut green = 0usize;
+    let mut i = 0usize;
+    while i < total {
+        let r = pixels[i * 4] as i32;
+        let g = pixels[i * 4 + 1] as i32;
+        let b = pixels[i * 4 + 2] as i32;
+        if pixels[i * 4] != clear[0]
+            || pixels[i * 4 + 1] != clear[1]
+            || pixels[i * 4 + 2] != clear[2]
+        {
+            subject += 1;
+            if r > g + 40 && r > b + 40 {
+                red += 1;
+            }
+            if g > r + 40 && g > b + 40 {
+                green += 1;
+            }
+        }
+        i += 1;
+    }
+    let ratio = subject as f64 / total as f64;
+    if !(ratio > 0.03 && ratio < 0.60) {
+        return Err(format!(
+            "gpu scene offset verify: subject {}/{} ratio {:.4} outside (0.03, 0.60)",
+            subject, total, ratio
+        ));
+    }
+    let aspect = width as f64 / height as f64;
+    let mvp = camera.mvp(aspect, &Mat4::identity())?;
+    let (xx, xy) = match sample_pixel(&mvp, OFFSET_X_SAMPLE, width, height) {
+        Some(p) => p,
+        None => {
+            return Err(String::from(
+                "gpu scene offset verify: +X sample outside frame",
+            ))
+        }
+    };
+    let (yx, yy) = match sample_pixel(&mvp, OFFSET_Y_SAMPLE, width, height) {
+        Some(p) => p,
+        None => {
+            return Err(String::from(
+                "gpu scene offset verify: +Y sample outside frame",
+            ))
+        }
+    };
+    let x_px = pixel_at(pixels, width, xx, xy);
+    if !close_rgb(x_px, offset_x_expected()) {
+        return Err(format!(
+            "gpu scene offset verify: +X sample ({},{}) is {:?}, want {:?} +-3",
+            xx,
+            xy,
+            x_px,
+            offset_x_expected()
+        ));
+    }
+    let y_px = pixel_at(pixels, width, yx, yy);
+    if !close_rgb(y_px, offset_y_expected()) {
+        return Err(format!(
+            "gpu scene offset verify: +Y sample ({},{}) is {:?}, want {:?} +-3",
+            yx,
+            yy,
+            y_px,
+            offset_y_expected()
+        ));
+    }
+    Ok(SceneStats {
+        subject,
+        red,
+        green,
+        total,
+        front_x: xx,
+        front_y: xy,
+        front_rgb: [x_px[0], x_px[1], x_px[2]],
+        back_x: yx,
+        back_y: yy,
+        back_rgb: [y_px[0], y_px[1], y_px[2]],
+    })
+}

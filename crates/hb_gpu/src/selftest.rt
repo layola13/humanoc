@@ -56,6 +56,16 @@ use crate::shader::{
     validate_spirv, FRAGMENT_SPIRV, SPIRV_MAGIC, SPIRV_VERSION_1_0, TRIANGLE_NDC,
     TRIANGLE_RGBA, VERTEX_SPIRV,
 };
+use crate::scene_setup::{
+    VertexInputAttributeDescription, VertexInputBindingDescription,
+    CULL_MODE_BACK, FOG_MARCH_DEPTH_BINDING, FOG_MARCH_SHADOW_BINDING,
+    FOG_MARCH_UNIFORM_BINDING, IMAGE_USAGE_SAMPLED, LAYOUT_DEPTH_READ_ONLY,
+};
+use crate::scene_shader::{SCENE_FRAGMENT_SPIRV, SCENE_VERTEX_SPIRV};
+use crate::scene_verify::{
+    back_expected, front_expected, offset_x_expected, offset_y_expected,
+    sample_pixel, verify_scene_pixels, BACK_SAMPLE, FRONT_SAMPLE,
+};
 use crate::sys::*;
 
 fn check(ok: bool, what: &str) -> Result<(), String> {
@@ -523,6 +533,97 @@ pub fn run_all() -> Result<usize, String> {
     // bbox area overestimates, so pin the looser bound here).
     let area = (fb.2 - fb.0) * (fb.3 - fb.1) + (bb.2 - bb.0) * (bb.3 - bb.1);
     check(area / 4.0 > 0.03 && area / 4.0 < 0.60, "occlusion subject area sane")?; n += 1;
+    // Scene integration (line2): shader modules structurally
+    // valid, id bounds pinned, normalised light constants baked
+    // (geometry LIGHT_DIR (0.5,0.8,0.6)/sqrt(1.25) bit patterns).
+    check(validate_spirv(SCENE_VERTEX_SPIRV, "scene vertex").is_ok(), "scene vertex spirv valid")?; n += 1;
+    check(validate_spirv(SCENE_FRAGMENT_SPIRV, "scene fragment").is_ok(), "scene fragment spirv valid")?; n += 1;
+    check(SCENE_VERTEX_SPIRV[3] == 45 && SCENE_FRAGMENT_SPIRV[3] == 15, "scene spirv id bounds")?; n += 1;
+    let mut light_bits = 0;
+    let mut wi = 0;
+    while wi < SCENE_VERTEX_SPIRV.len() {
+        let w = SCENE_VERTEX_SPIRV[wi];
+        if w == 0x3ee4_f92e || w == 0x3f37_2dbf || w == 0x3f09_624f {
+            light_bits += 1;
+        }
+        wi += 1;
+    }
+    check(light_bits == 3, "scene shader normalised light constants")?; n += 1;
+    check(std::mem::size_of::<VertexInputBindingDescription>() == 12, "VertexInputBindingDescription 12")?; n += 1;
+    check(std::mem::size_of::<VertexInputAttributeDescription>() == 16, "VertexInputAttributeDescription 16")?; n += 1;
+    check(CULL_MODE_BACK == 2 && VK_FRONT_FACE_COUNTER_CLOCKWISE == 0, "cull back + counter-clockwise front")?; n += 1;
+    // Expected shaded +Z colours: red front, green back.
+    let fe = front_expected();
+    let be = back_expected();
+    check(fe[0] > 150 && fe[1] < 40 && fe[2] < 40, "front expected red")?; n += 1;
+    check(be[1] > 130 && be[0] < 40 && be[2] < 60, "back expected green")?; n += 1;
+    // Sample projection lands inside the 854x480 frame, front
+    // left of back (scene layout), front nearer in depth.
+    let fp = sample_pixel(&smvp, FRONT_SAMPLE, 854, 480).unwrap();
+    let bp = sample_pixel(&smvp, BACK_SAMPLE, 854, 480).unwrap();
+    check(fp.0 < bp.0 && fp.0 > 200 && bp.0 < 700, "scene sample pixels ordered")?; n += 1;
+    // Synthetic frame: clear fill + expected-colour blocks
+    // around both samples must verify; all-clear must not.
+    let clear_px = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        255u8,
+    ];
+    let mut synth: Vec<u8> = Vec::new();
+    let mut pi = 0usize;
+    while pi < 854 * 480 {
+        synth.extend_from_slice(&clear_px);
+        pi += 1;
+    }
+    check(verify_scene_pixels(&synth, 854, 480, &scene).is_err(), "all-clear scene rejected")?; n += 1;
+    let blocks = [(fp, fe), (bp, be)];
+    let mut bi = 0;
+    while bi < 2 {
+        let (centre, rgb) = blocks[bi];
+        let mut dy = 0u32;
+        while dy < 160 {
+            let mut dx = 0u32;
+            while dx < 160 {
+                let x = centre.0 - 80 + dx;
+                let y = centre.1 - 80 + dy;
+                let idx = ((y * 854 + x) * 4) as usize;
+                synth[idx] = rgb[0];
+                synth[idx + 1] = rgb[1];
+                synth[idx + 2] = rgb[2];
+                synth[idx + 3] = 255;
+                dx += 1;
+            }
+            dy += 1;
+        }
+        bi += 1;
+    }
+    let synth_stats = match verify_scene_pixels(&synth, 854, 480, &scene) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    check(synth_stats.subject == 2 * 160 * 160, "synthetic scene subject count")?; n += 1;
+    check(synth_stats.front_rgb == fe && synth_stats.back_rgb == be, "synthetic scene samples")?; n += 1;
+    // Negative probe: front sample painted back colour (depth
+    // failure shape) must be rejected.
+    let fidx = ((fp.1 * 854 + fp.0) * 4) as usize;
+    synth[fidx] = be[0];
+    synth[fidx + 1] = be[1];
+    synth[fidx + 2] = be[2];
+    check(verify_scene_pixels(&synth, 854, 480, &scene).is_err(), "occlusion-swapped scene rejected")?; n += 1;
+    // Offset-face shade pins (+X tint .8, +Y tint .9).
+    let ox = offset_x_expected();
+    let oy = offset_y_expected();
+    check(ox[0] > 110 && ox[0] < 130 && oy[0] > 170 && oy[0] < 190, "offset face expected shades")?; n += 1;
+    // Fog hybrid reserve registration: march bindings 0/1/2
+    // (uniform/depth/shadow), depth sampled + read-only layout.
+    check(
+        FOG_MARCH_UNIFORM_BINDING == 0
+            && FOG_MARCH_DEPTH_BINDING == 1
+            && FOG_MARCH_SHADOW_BINDING == 2,
+        "fog march bindings registered",
+    )?; n += 1;
+    check(IMAGE_USAGE_SAMPLED == 0x4 && LAYOUT_DEPTH_READ_ONLY == 4, "depth sampled/read-only reserve")?; n += 1;
     // Scene-package consumption (line5): strict gate + GLB +
     // camera/material/light/environment lowering + probes.
     n += crate::scene_selftest::run_all()?;
