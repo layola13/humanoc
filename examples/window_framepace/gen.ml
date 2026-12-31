@@ -13,10 +13,10 @@
 #use "../../tools/stroke_scene.ml";;
 
 let () =
-  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
-  Hb_geometry.box_scene "limiter_auto.glb" (0., 0., 2.9) (4.6, 0.22, 0.42) 0.;
-  Hb_geometry.box_scene "limiter_off.glb" (0., 0., 2.35) (4.6, 0.22, 0.42) 0.;
-  Hb_geometry.box_scene "limiter_manual_30fps.glb" (0., 0., 1.8) (4.6, 0.22, 0.42) 0.;
+  Hb_geometry.box_scene "floor.glb" (0., -0.7, -0.01) (6.4, 1.0, 0.02) 0.;
+  Hb_geometry.box_scene "limiter_auto.glb" (0., 0., 2.9) (3.4, 0.22, 0.2) 0.;
+  Hb_geometry.box_scene "limiter_off.glb" (0., 0., 2.35) (3.4, 0.22, 0.2) 0.;
+  Hb_geometry.box_scene "limiter_manual_30fps.glb" (0., 0., 1.8) (3.4, 0.22, 0.2) 0.;
   Hb_geometry.box_scene "cursor_gizmo_circle.glb" (0., 0., 0.946567621663) (0.85, 0.22, 0.85) 0.;
   Hb_geometry.box_scene "cube.glb" (-2.6, 0., 0.5) (1., 1., 1.) 0.;
   (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
