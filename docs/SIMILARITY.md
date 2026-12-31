@@ -1053,7 +1053,7 @@ shadow atlas 单 tap 螺旋偏移 + HG 相位 + TAA 轮换噪声
 
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
-| playcanvas_volumetric_fog_shafts | 35 | 27 | 26 | **88 ±5 未达90** | 线4 蓝扇轮对照上游 thumbnail-large：球占比~37%居中右、孔放大笼状（pent .20/hex .24/vert .07，watertight，上游 Draco 资产未用非代理登记）不变，蓝 spot 由前右下改远置右下下方（5.85,-2.39,-8.92）窄锥 3° 强功率、暖 spot 左后窄锥 12°、双色饱和补偿 bob 逆平方/消光（登记偏离轨道 r2.4 与上游 spot 色），穿孔蓝扇左上已现（主条纹+faint 平行条，跨暖锥至上缘）+暖锥三角左+穿孔条纹扇右下+孔内暖光、远置 area fill+壳低 emissive 近似 ambient、中心 omni 同开，Extract 等价 ok 20 行，bob traced spp8 854×480；残差：蓝预锥束球下过亮青、蓝扇条纹分离糊仅主条清晰（denoise/无 HG g 面）、暖锥尖点仍过左、球面中蓝灰不及淡蓝面、视频 cookie/轨道动画 blocked，150 帧交 Action |
+| playcanvas_volumetric_fog_shafts | 36 | 27 | 26 | **89 ±5 未达90** | 线3 尖点轮对照上游 thumbnail-large：球占比~38%居中左、孔放大笼状（pent .20/hex .24/vert .07，watertight，上游 Draco 资产未用非代理登记）不变，暖 spot 改远置球正后方（5.29,7.89,0.15）瞄点右下偏置锥 10.5° 使尖点藏球左上缘、宽坦扇填右半（远左后尖点过左、近置被壳挡成分离带均已试弃），蓝 spot 改近置球后右低位（1.9,0.55,-0.3）锥 13° 预锥藏球后、穿孔扇淡出左侧（球下过亮青预锥已消），双色饱和补偿 bob 逆平方/消光（登记偏离轨道 r2.4 与上游 spot 色），fog 0.1、远置 area fill+壳 emissive 提亮近似 ambient、中心 omni 同开，Extract 等价 ok 20 行，bob traced spp8 854×480 preview 重渲 verify ok 2 parts/4 lights；残差：暖尖点球缘仍过亮白、扇条纹分离糊（denoise/无 HG g 面）、球面仍蓝灰不及淡奶油面、蓝扇偏灰带状、视频 cookie/轨道动画 blocked，150 帧交 Action |
 
 - Extract 等价 ok（20 语义行），本地 bob 854×480
   traced spp8 单帧 verify ok（2 parts/4 lights）入
