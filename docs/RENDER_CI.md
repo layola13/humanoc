@@ -859,3 +859,68 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   raymarch/TAA 仍 blocked。两例 150 帧转 ok
   待含本治理的完整 Action run 注解确认，
   不预先计数。
+
+## run 299 台账（2026-12-31 线4，网页 job 页核查）
+
+- 来源：github.com Actions 网页（2026-12-31
+  07:48–08:12 UTC 抓取，run 列表 + run 页注解 +
+  16 个 shard job 页逐片核对）；公开 API 未认证
+  限额 403（rate limit，remaining=0，reset
+  08:38 UTC）、gh 未登录、日志/artifact 不可读，
+  不编造日志。run 页注解列表只展示先到的
+  shard 1 错误 + 15 片 verify diag，逐例状态改
+  由 job 页注解计数推导（口径见下），如实登记。
+- run 299（3d47aaa，含 texture b10581f /
+  specular_tint 5f86de3 / split_screen e0faa9c
+  水密修复、occlusion_culling a7134e8
+  declared-components、scrolling_fog a9b5dce
+  视频 `--fast` 治理，本地 merge-base 核对齐）
+  已跑完，总时长 49m01s：15/16 分片 success，
+  shard 1 failed——apt 装 OCaml 步 10 分钟超时
+  （job 10m21s，`No files were found` 无
+  artifact），整片 19 例未跑（infra 抖动，
+  同 run 256 shard 1 型）：3d_shapes /
+  app_headless / asset_asset_processing /
+  atmospheric_fog / camera_sub_view /
+  ecs_callbacks / ecs_hierarchy /
+  ecs_system_param / gizmos_text_gizmos_font /
+  human_skin / light_probe_blending /
+  movement_physics_in_fixed_timestep /
+  picking_custom_hit_data /
+  scene_world_serialization /
+  shader_array_texture / showcase_alien_cake_
+  addict / ssr / transparency_3d /
+  window_window_drag_move。19 例本 run 未验、
+  不计 ok，待下一完整 run 补验。
+- 逐片 fail 推导口径：该 head workflow 每片
+  固定 3 条 warning 注解（fetch diag / verify
+  diag / shard done），每例 fail 另加 1 条
+  `example failed` warning。15 个成功分片 job
+  页均为恰 3 warnings，故逐片 fail=0。合计
+  **274 ok / 0 fail / 19 未跑 / 293 例**
+  （分母 = 该 head examples/*/main.rt 数
+  293，ok = 293 − 19 未跑 − 0 fail）。
+  最慢 shard 13（47m41s），其余 14m53s–
+  44m02s。
+- **run 274 六 fail 全部转 ok 确认**（150 帧
+  verify，所在分片 fail=0）：texture（shard 6，
+  14m53s）、specular_tint（12，15m23s，
+  meshlet 同片亦 ok 无回退）、split_screen
+  （14，18m09s）、occlusion_culling（3，
+  24m34s）、scrolling_fog（2，23m58s；
+  run 274 同片 55m43s 且 rc=124，视频
+  `--fast` 治理生效）、pan_orbit_camera_ortho
+  （10，44m02s；旧 1800 秒单例超时下本 run
+  未 rc=124，临界口径不变）。五例修复/治理
+  经 Action 确认关闭，ortho 超时复核本 run
+  过、但线6 `video_timeout` 治理 673b7d2
+  不在 3d47aaa 内，其余量效果仍待含治理的
+  完整 run 确认（见上节），不预先计数。
+- 时点状态（08:11 UTC 列表页）：run 310
+  （47479af）in_progress、run 317（673b7d2）
+  pending，run 300–309、311–316 为 pending
+  被更新 push 替换取消（非渲染失败）；
+  in_progress/pending 不报完成、不预先计数。
+  shard 1 的 19 例补验与 673b7d2 超时治理
+  确认以 run 310/317 中先跑完的完整 run
+  注解为准。
