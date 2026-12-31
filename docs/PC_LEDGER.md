@@ -167,3 +167,14 @@ extras 214/47156、framework 275/84756、platform
 - bob traced 仍是唯一验收真相；本台账的语义/形态证据
   多为 CPU 探针与 fast/GPU 帧，永不进 preview/相似度/
   verify。
+
+## 未抄 22 模块认领（2026-12-31，线4/线5对半分）
+
+按上表序：前 11 个（(root) index、extras/(root)、
+extras/debug、extras/exporters、extras/grid、
+extras/probe-volume、extras/renderers、extras/voxel、
+framework/bundle、framework/features、framework/graphics）
+归线4，落点 `crates/hb_pc_extras/`，登记
+`docs/PC_CLAIM_LINE4.md`；后 11 个归线5，登记
+`docs/PC_CLAIM_LINE5.md`。认领 ≠ 已抄：状态升级仍须
+逐模块落点文件 + selftest 实跑为据，形态落地不计已抄。
