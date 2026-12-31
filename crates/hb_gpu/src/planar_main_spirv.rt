@@ -1,0 +1,544 @@
+// hb_gpu::planar_main_spirv — runtime SPIR-V patch that
+// wires the shared planar map + matrix into the package
+// main-frame fragment (line5, 2026-12-31; contract in
+// planar_main.rt). Why a patcher, not a committed word
+// copy: package_fog_shader's copied words drift every
+// time package_shader changes (its header registers the
+// re-apply duty); this patch derives from the live
+// PACKAGE_FRAGMENT_SPIRV words at startup, so texture /
+// emissive / clearcoat edits to the base fragment flow
+// through, and anchor checks fail loudly the moment the
+// base fragment's shape moves (never a silent wrong
+// shader). The driver is the validator, same contract
+// as every hand-assembled module in this crate.
+//
+// Patch, three insertions + one operand rewrite:
+//   decorations  planar struct Block + member offsets /
+//                ColMajor / MatrixStride, map var
+//                DescriptorSet 0 Binding 2, uniform var
+//                DescriptorSet 0 Binding 3 (inserted
+//                before the first type instruction)
+//   globals      vec2/mat4/uvec4/image/sampled-image
+//                types, planar struct {mat4, vec4,
+//                uvec4}, pointers, 0.5 constant, the
+//                two variables (before OpFunction)
+//   code         inserted at the analytic-fog entry
+//                (CompositeExtract env0.x anchor), so
+//                reflection blends in linear HDR before
+//                fog + the single present; the fog mix
+//                multiply's colour operand is rewritten
+//                to the blended colour id
+// Anchors pinned by exact instruction words: v_world
+// load, normal select, view normalize multiply, f0 add,
+// roughness extract, material load, fog entry, fog mix.
+// Any mismatch is Err naming the anchor — the base
+// fragment changed shape and this patch must be
+// re-derived, not guessed.
+//
+// Inserted GLSL equivalent:
+//   layout(set=0,binding=2) uniform sampler2D planar_map;
+//   layout(set=0,binding=3) uniform PlanarMain {
+//     mat4 tex_matrix; vec4 params; uvec4 slabs;
+//   }; // params: strength, max_weight, max_lod, plane_y
+//   vec4 pclip = tex_matrix * vec4(v_world, 1.0);
+//   vec2 puv = pclip.xy / pclip.w; // bias in matrix
+//   vec3 refl = textureLod(planar_map, puv,
+//                 roughness * params.z).rgb;
+//   float cos_t = clamp(dot(n, view), 0.0, 1.0);
+//   float t = 1.0 - cos_t;
+//   vec3 f = f0 + (1.0 - f0) * (t*t*t*t*t);
+//   vec3 w = clamp(f * params.x, vec3(0), vec3(params.y));
+//   float gate = (pc.material == slabs.x ||
+//                 pc.material == slabs.y) ? 1.0 : 0.0;
+//   gate *= (puv.x >= 0.0 && puv.x <= 1.0 &&
+//            puv.y >= 0.0 && puv.y <= 1.0 &&
+//            pclip.w > 0.0) ? 1.0 : 0.0;
+//   col = mix(col, refl, w * gate);
+// f0 / n / view / roughness / v_world are the base
+// fragment's own ids (per-material metalness already in
+// f0), so Floor 0.7 and PlatformTop 0.85 share the map
+// and matrix but weigh by their own stated material.
+
+use crate::package_shader::PACKAGE_FRAGMENT_SPIRV;
+use crate::planar_main::{
+    PLANAR_MAIN_BINDING_MAP, PLANAR_MAIN_BINDING_UNIFORM,
+};
+
+// SPIR-V opcodes used by the patch (driver-validated).
+const OP_TYPE_VOID: u32 = 19;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_MATRIX: u32 = 24;
+const OP_TYPE_IMAGE: u32 = 25;
+const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const OP_VARIABLE: u32 = 59;
+const OP_LOAD: u32 = 61;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+const OP_EXT_INST: u32 = 12;
+const OP_FADD: u32 = 129;
+const OP_FSUB: u32 = 131;
+const OP_FMUL: u32 = 133;
+const OP_FDIV: u32 = 136;
+const OP_VECTOR_TIMES_SCALAR: u32 = 142;
+const OP_MATRIX_TIMES_VECTOR: u32 = 145;
+const OP_DOT: u32 = 148;
+const OP_LOGICAL_AND: u32 = 167;
+const OP_LOGICAL_OR: u32 = 166;
+const OP_SELECT: u32 = 169;
+const OP_I_EQUAL: u32 = 170;
+const OP_F_ORD_LESS_THAN: u32 = 184;
+const OP_F_ORD_GREATER_THAN: u32 = 186;
+
+// Base fragment ids the patch reads (anchor-checked).
+const ID_FLOAT: u32 = 5;
+const ID_VEC3: u32 = 6;
+const ID_VEC4: u32 = 7;
+const ID_UINT: u32 = 8;
+const ID_BOOL: u32 = 10;
+const ID_PTR_UNIFORM_VEC4: u32 = 21;
+const ID_CONST_0F: u32 = 0x1f;
+const ID_CONST_1F: u32 = 0x20;
+const ID_CONST_0U: u32 = 0x2a;
+const ID_CONST_1U: u32 = 0x2b;
+const ID_CONST_2U: u32 = 0x2c;
+const ID_V_WORLD: u32 = 0x43;
+const ID_NORMAL: u32 = 0x4f;
+const ID_MATERIAL: u32 = 0x5b;
+const ID_ROUGHNESS: u32 = 0x6b;
+const ID_VIEW: u32 = 0x74;
+const ID_F0: u32 = 0x82;
+const ID_GLSL: u32 = 1;
+
+fn err(msg: String) -> String {
+    format!("gpu planar main spirv: {}", msg)
+}
+
+fn ins(words: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
+    words.push(((operands.len() as u32 + 1) << 16) | opcode);
+    let mut i = 0usize;
+    while i < operands.len() {
+        words.push(operands[i]);
+        i += 1;
+    }
+}
+
+/// Find an exact instruction (opcode + operands) in the
+/// word stream; returns its word offset. Loud on zero or
+/// multiple matches: anchors must be unique.
+fn find_anchor(
+    words: &[u32],
+    opcode: u32,
+    operands: &[u32],
+    what: &str,
+) -> Result<usize, String> {
+    let mut found: Option<usize> = None;
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            return Err(err(format!(
+                "base fragment word stream malformed at {} \
+                 (wc {}); cannot patch",
+                i, wc
+            )));
+        }
+        if op == opcode && wc == operands.len() + 1 {
+            let mut same = true;
+            let mut k = 0usize;
+            while k < operands.len() {
+                if words[i + 1 + k] != operands[k] {
+                    same = false;
+                }
+                k += 1;
+            }
+            if same {
+                if found.is_some() {
+                    return Err(err(format!(
+                        "anchor {} matches twice; base \
+                         fragment shape changed, re-derive \
+                         the planar patch",
+                        what
+                    )));
+                }
+                found = Some(i);
+            }
+        }
+        i += wc;
+    }
+    match found {
+        Some(at) => Ok(at),
+        None => Err(err(format!(
+            "anchor {} not found; base fragment shape \
+             changed, re-derive the planar patch",
+            what
+        ))),
+    }
+}
+
+/// Derive the planar main-frame fragment from the live
+/// package fragment words (header). Returns patched
+/// words; validate_spirv + driver creation judge them.
+pub fn planar_main_fragment() -> Result<Vec<u32>, String> {
+    let base = PACKAGE_FRAGMENT_SPIRV;
+    if base.len() < 5 || base[0] != 0x0723_0203 {
+        return Err(err(String::from(
+            "base fragment header is not SPIR-V",
+        )));
+    }
+    // Anchor checks: the ids the inserted code reads.
+    find_anchor(base, OP_LOAD, &[ID_VEC3, ID_V_WORLD, 0x19],
+        "v_world load")?;
+    find_anchor(base, OP_SELECT,
+        &[ID_VEC3, ID_NORMAL, 0x45, 0x4e, 0x4a],
+        "normal select")?;
+    // View normalize is VectorTimesScalar in the
+    // regenerated fragment, FMul in the older one;
+    // either shape pins the same ids.
+    if find_anchor(base, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, ID_VIEW, 0x70, 0x73], "view normalize")
+        .is_err()
+    {
+        find_anchor(base, OP_FMUL,
+            &[ID_VEC3, ID_VIEW, 0x70, 0x73],
+            "view normalize")?;
+    }
+    find_anchor(base, OP_LOAD, &[ID_UINT, ID_MATERIAL, 0x5a],
+        "material load")?;
+    find_anchor(base, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, ID_ROUGHNESS, 0x64, 2], "roughness")?;
+    find_anchor(base, OP_FADD, &[ID_VEC3, ID_F0, 0x81, 0x7e],
+        "f0 add")?;
+    let fog_at = find_anchor(base, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, 0xe8, 0x55, 0], "fog entry")?;
+    // Fog mix multiply: FMul vec3 ff = col * fb; col is
+    // the operand this patch rewrites.
+    let mut col_id: Option<u32> = None;
+    let mut fog_mix_at = 0usize;
+    let mut i = 5usize;
+    while i < base.len() {
+        let wc = (base[i] >> 16) as usize;
+        if wc == 0 || i + wc > base.len() {
+            return Err(err(format!(
+                "base fragment malformed at {}", i
+            )));
+        }
+        if ((base[i] & 0xffff) == OP_VECTOR_TIMES_SCALAR
+            || (base[i] & 0xffff) == OP_FMUL) && wc == 5
+            && base[i + 1] == ID_VEC3 && base[i + 2] == 0xff
+            && base[i + 4] == 0xfb
+        {
+            col_id = Some(base[i + 3]);
+            fog_mix_at = i;
+        }
+        i += wc;
+    }
+    let col_id = match col_id {
+        Some(c) => c,
+        None => {
+            return Err(err(String::from(
+                "anchor fog mix not found; base fragment \
+                 shape changed, re-derive the planar patch",
+            )))
+        }
+    };
+    if fog_mix_at <= fog_at {
+        return Err(err(String::from(
+            "fog mix precedes fog entry; base fragment \
+             shape changed",
+        )));
+    }
+    let type_at = find_anchor(base, OP_TYPE_VOID, &[3],
+        "first type")?;
+    // First OpFunction: globals insert before it. It is
+    // not unique, so scan instead of find_anchor.
+    let mut function_at: Option<usize> = None;
+    i = 5;
+    while i < base.len() {
+        let wc = (base[i] >> 16) as usize;
+        if wc == 0 || i + wc > base.len() {
+            return Err(err(format!(
+                "base fragment malformed at {}", i
+            )));
+        }
+        if (base[i] & 0xffff) == OP_FUNCTION {
+            function_at = Some(i);
+            break;
+        }
+        i += wc;
+    }
+    let function_at = match function_at {
+        Some(at) => at,
+        None => {
+            return Err(err(String::from(
+                "base fragment has no OpFunction",
+            )))
+        }
+    };
+
+    // Fresh ids above the base bound.
+    let mut next = base[3];
+    let mut fresh = || {
+        let id = next;
+        next += 1;
+        id
+    };
+    let id_vec2 = fresh();
+    let id_mat4 = fresh();
+    let id_uvec4 = fresh();
+    let id_image = fresh();
+    let id_sampled = fresh();
+    let id_struct = fresh();
+    let id_ptr_sampled = fresh();
+    let id_ptr_struct = fresh();
+    let id_ptr_mat4 = fresh();
+    let id_ptr_uvec4 = fresh();
+    let id_ptr_uint = fresh();
+    let id_const_half = fresh();
+    let id_map_var = fresh();
+    let id_uniform_var = fresh();
+
+    // Decorations (Block=2, ColMajor=5, MatrixStride=7,
+    // Binding=33, DescriptorSet=34, Offset=35).
+    let mut decorations: Vec<u32> = Vec::new();
+    ins(&mut decorations, OP_DECORATE, &[id_struct, 2]);
+    ins(&mut decorations, OP_MEMBER_DECORATE,
+        &[id_struct, 0, 35, 0]);
+    ins(&mut decorations, OP_MEMBER_DECORATE,
+        &[id_struct, 0, 5]);
+    ins(&mut decorations, OP_MEMBER_DECORATE,
+        &[id_struct, 0, 7, 16]);
+    ins(&mut decorations, OP_MEMBER_DECORATE,
+        &[id_struct, 1, 35, 64]);
+    ins(&mut decorations, OP_MEMBER_DECORATE,
+        &[id_struct, 2, 35, 80]);
+    ins(&mut decorations, OP_DECORATE,
+        &[id_map_var, 34, 0]);
+    ins(&mut decorations, OP_DECORATE,
+        &[id_map_var, 33, PLANAR_MAIN_BINDING_MAP]);
+    ins(&mut decorations, OP_DECORATE,
+        &[id_uniform_var, 34, 0]);
+    ins(&mut decorations, OP_DECORATE,
+        &[id_uniform_var, 33, PLANAR_MAIN_BINDING_UNIFORM]);
+
+    // Globals: types, constant, variables.
+    let mut globals: Vec<u32> = Vec::new();
+    ins(&mut globals, OP_TYPE_VECTOR, &[id_vec2, ID_FLOAT, 2]);
+    ins(&mut globals, OP_TYPE_MATRIX, &[id_mat4, ID_VEC4, 4]);
+    ins(&mut globals, OP_TYPE_VECTOR, &[id_uvec4, ID_UINT, 4]);
+    // Image: sampled float, 2D(1), depth 0, arrayed 0,
+    // ms 0, sampled 1, format unknown 0.
+    ins(&mut globals, OP_TYPE_IMAGE,
+        &[id_image, ID_FLOAT, 1, 0, 0, 0, 1, 0]);
+    ins(&mut globals, OP_TYPE_SAMPLED_IMAGE,
+        &[id_sampled, id_image]);
+    ins(&mut globals, OP_TYPE_STRUCT,
+        &[id_struct, id_mat4, ID_VEC4, id_uvec4]);
+    // Storage: UniformConstant 0, Uniform 2.
+    ins(&mut globals, OP_TYPE_POINTER,
+        &[id_ptr_sampled, 0, id_sampled]);
+    ins(&mut globals, OP_TYPE_POINTER,
+        &[id_ptr_struct, 2, id_struct]);
+    ins(&mut globals, OP_TYPE_POINTER,
+        &[id_ptr_mat4, 2, id_mat4]);
+    ins(&mut globals, OP_TYPE_POINTER,
+        &[id_ptr_uvec4, 2, id_uvec4]);
+    ins(&mut globals, OP_TYPE_POINTER,
+        &[id_ptr_uint, 2, ID_UINT]);
+    ins(&mut globals, OP_CONSTANT,
+        &[ID_FLOAT, id_const_half, 0x3f00_0000]);
+    ins(&mut globals, OP_VARIABLE,
+        &[id_ptr_sampled, id_map_var, 0]);
+    ins(&mut globals, OP_VARIABLE,
+        &[id_ptr_struct, id_uniform_var, 2]);
+
+    // Inserted code at the fog entry (header GLSL).
+    let mut code: Vec<u32> = Vec::new();
+    let ac_mat = fresh();
+    ins(&mut code, OP_ACCESS_CHAIN,
+        &[id_ptr_mat4, ac_mat, id_uniform_var, ID_CONST_0U]);
+    let tex_mat = fresh();
+    ins(&mut code, OP_LOAD, &[id_mat4, tex_mat, ac_mat]);
+    let ac_params = fresh();
+    ins(&mut code, OP_ACCESS_CHAIN,
+        &[ID_PTR_UNIFORM_VEC4, ac_params, id_uniform_var,
+          ID_CONST_1U]);
+    let params = fresh();
+    ins(&mut code, OP_LOAD, &[ID_VEC4, params, ac_params]);
+    let ac_slabs = fresh();
+    ins(&mut code, OP_ACCESS_CHAIN,
+        &[id_ptr_uvec4, ac_slabs, id_uniform_var, ID_CONST_2U]);
+    let slabs = fresh();
+    ins(&mut code, OP_LOAD, &[id_uvec4, slabs, ac_slabs]);
+    let world1 = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[ID_VEC4, world1, ID_V_WORLD, ID_CONST_1F]);
+    let pclip = fresh();
+    ins(&mut code, OP_MATRIX_TIMES_VECTOR,
+        &[ID_VEC4, pclip, tex_mat, world1]);
+    let px = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, px, pclip, 0]);
+    let py = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, py, pclip, 1]);
+    let pw = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, pw, pclip, 3]);
+    // Bias is in the texture matrix (planar_main.rt):
+    // projective divide only, no second 0.5 scale/offset.
+    let pu = fresh();
+    ins(&mut code, OP_FDIV, &[ID_FLOAT, pu, px, pw]);
+    let pv = fresh();
+    ins(&mut code, OP_FDIV, &[ID_FLOAT, pv, py, pw]);
+    let puv = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[id_vec2, puv, pu, pv]);
+    let max_lod = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, max_lod, params, 2]);
+    let lod = fresh();
+    ins(&mut code, OP_FMUL,
+        &[ID_FLOAT, lod, ID_ROUGHNESS, max_lod]);
+    let sampled = fresh();
+    ins(&mut code, OP_LOAD, &[id_sampled, sampled, id_map_var]);
+    let refl4 = fresh();
+    // ImageOperands Lod = 0x2.
+    ins(&mut code, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+        &[ID_VEC4, refl4, sampled, puv, 2, lod]);
+    let refl = fresh();
+    // VectorShuffle rgb of the sampled vec4.
+    ins(&mut code, 79, &[ID_VEC3, refl, refl4, refl4, 0, 1, 2]);
+    let ndv = fresh();
+    ins(&mut code, OP_DOT, &[ID_FLOAT, ndv, ID_NORMAL, ID_VIEW]);
+    let cos_t = fresh();
+    // GLSL.std.450 FClamp = 43.
+    ins(&mut code, OP_EXT_INST,
+        &[ID_FLOAT, cos_t, ID_GLSL, 43, ndv, ID_CONST_0F,
+          ID_CONST_1F]);
+    let t1 = fresh();
+    ins(&mut code, OP_FSUB, &[ID_FLOAT, t1, ID_CONST_1F, cos_t]);
+    let t2 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, t2, t1, t1]);
+    let t4 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, t4, t2, t2]);
+    let t5 = fresh();
+    ins(&mut code, OP_FMUL, &[ID_FLOAT, t5, t4, t1]);
+    let one3 = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[ID_VEC3, one3, ID_CONST_1F, ID_CONST_1F, ID_CONST_1F]);
+    let omf = fresh();
+    ins(&mut code, OP_FSUB, &[ID_VEC3, omf, one3, ID_F0]);
+    let omf_t = fresh();
+    ins(&mut code, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, omf_t, omf, t5]);
+    let fres = fresh();
+    ins(&mut code, OP_FADD, &[ID_VEC3, fres, ID_F0, omf_t]);
+    let strength = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, strength, params, 0]);
+    let w_raw = fresh();
+    ins(&mut code, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, w_raw, fres, strength]);
+    let max_w = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_FLOAT, max_w, params, 1]);
+    let zero3 = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[ID_VEC3, zero3, ID_CONST_0F, ID_CONST_0F, ID_CONST_0F]);
+    let maxw3 = fresh();
+    ins(&mut code, OP_COMPOSITE_CONSTRUCT,
+        &[ID_VEC3, maxw3, max_w, max_w, max_w]);
+    let w_clamped = fresh();
+    ins(&mut code, OP_EXT_INST,
+        &[ID_VEC3, w_clamped, ID_GLSL, 43, w_raw, zero3, maxw3]);
+    // Material gate: pc.material in {slabs.x, slabs.y}.
+    let slab0 = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_UINT, slab0, slabs, 0]);
+    let slab1 = fresh();
+    ins(&mut code, OP_COMPOSITE_EXTRACT,
+        &[ID_UINT, slab1, slabs, 1]);
+    let eq0 = fresh();
+    ins(&mut code, OP_I_EQUAL,
+        &[ID_BOOL, eq0, ID_MATERIAL, slab0]);
+    let eq1 = fresh();
+    ins(&mut code, OP_I_EQUAL,
+        &[ID_BOOL, eq1, ID_MATERIAL, slab1]);
+    let is_slab = fresh();
+    ins(&mut code, OP_LOGICAL_OR, &[ID_BOOL, is_slab, eq0, eq1]);
+    // uv-in gate + in front of the mirrored camera.
+    let ge0 = fresh();
+    ins(&mut code, OP_F_ORD_GREATER_THAN,
+        &[ID_BOOL, ge0, pu, ID_CONST_0F]);
+    let le1 = fresh();
+    ins(&mut code, OP_F_ORD_LESS_THAN,
+        &[ID_BOOL, le1, pu, ID_CONST_1F]);
+    let ge0y = fresh();
+    ins(&mut code, OP_F_ORD_GREATER_THAN,
+        &[ID_BOOL, ge0y, pv, ID_CONST_0F]);
+    let le1y = fresh();
+    ins(&mut code, OP_F_ORD_LESS_THAN,
+        &[ID_BOOL, le1y, pv, ID_CONST_1F]);
+    let wpos = fresh();
+    ins(&mut code, OP_F_ORD_GREATER_THAN,
+        &[ID_BOOL, wpos, pw, ID_CONST_0F]);
+    let g1 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g1, ge0, le1]);
+    let g2 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g2, ge0y, le1y]);
+    let g3 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g3, g1, g2]);
+    let g4 = fresh();
+    ins(&mut code, OP_LOGICAL_AND, &[ID_BOOL, g4, g3, wpos]);
+    let gate_b = fresh();
+    ins(&mut code, OP_LOGICAL_AND,
+        &[ID_BOOL, gate_b, is_slab, g4]);
+    let gate = fresh();
+    ins(&mut code, OP_SELECT,
+        &[ID_FLOAT, gate, gate_b, ID_CONST_1F, ID_CONST_0F]);
+    let w = fresh();
+    ins(&mut code, OP_VECTOR_TIMES_SCALAR,
+        &[ID_VEC3, w, w_clamped, gate]);
+    let new_col = fresh();
+    // GLSL.std.450 FMix = 46.
+    ins(&mut code, OP_EXT_INST,
+        &[ID_VEC3, new_col, ID_GLSL, 46, col_id, refl, w]);
+
+    // Assemble: header (bound raised), base with the
+    // three insertions, fog mix operand rewritten.
+    let mut out: Vec<u32> = Vec::new();
+    i = 0;
+    while i < base.len() {
+        if i == type_at {
+            out.extend_from_slice(&decorations[..]);
+        }
+        if i == function_at {
+            out.extend_from_slice(&globals[..]);
+        }
+        if i == fog_at {
+            out.extend_from_slice(&code[..]);
+        }
+        if i == fog_mix_at {
+            out.push(base[i]);
+            out.push(base[i + 1]);
+            out.push(base[i + 2]);
+            out.push(new_col);
+            out.push(base[i + 4]);
+            i += 5;
+            continue;
+        }
+        out.push(base[i]);
+        i += 1;
+    }
+    out[3] = next;
+    Ok(out)
+}

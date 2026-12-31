@@ -1,0 +1,938 @@
+// hb_gpu::planar_main_setup — Vulkan resources for the
+// planar main frame (line5, 2026-12-31; contract in
+// planar_main.rt): mip-chained HDR image creation, linear
+// mip sampler, package-vertex pipeline builder (colour
+// attachment count + cull parameterised, the two passes
+// differ only there), main render pass (RGBA8 + D32),
+// fence-separated submission, and mip generation by
+// linear blits with per-level barriers. Split from
+// planar_main_frame at the 1000-line cap. bob traced
+// remains the sole acceptance truth.
+
+use crate::fog_depth::{
+    FogImage, PassDescriptor, SamplerCreateInfo,
+};
+use crate::geometry::{
+    HostBuffer, DEPTH_COMPARE_OP, DEPTH_FORMAT, VERTEX_STRIDE,
+};
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::resources::allocate;
+use crate::scene_setup::{
+    VertexInputAttributeDescription,
+    VertexInputBindingDescription,
+};
+use crate::sys::*;
+
+/// VK_FILTER_LINEAR / VK_SAMPLER_MIPMAP_MODE_LINEAR;
+/// sys.rt carries the NEAREST forms only so far.
+pub const FILTER_LINEAR: u32 = 1;
+pub const MIPMAP_MODE_LINEAR: u32 = 1;
+
+/// VkImageBlit mirror (Vulkan 1.0, 64B): extern stays in
+/// sys.rt, the struct lives here like fog_depth's sampler
+/// mirror.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageBlit {
+    pub src_subresource: ImageSubresourceLayers,
+    pub src_offsets: [Offset3D; 2],
+    pub dst_subresource: ImageSubresourceLayers,
+    pub dst_offsets: [Offset3D; 2],
+}
+
+pub fn check(r: VkResult, step: &str) -> Result<(), ProbeOutcome> {
+    if r == VK_SUCCESS {
+        Ok(())
+    } else {
+        Err(err_at(step, r))
+    }
+}
+
+/// Image with a full mip chain; view covers every level
+/// (sampling form). The reflection framebuffer needs a
+/// level-0 view separately (create_level_view).
+pub unsafe fn create_mip_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    format: u32,
+    usage: u32,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+) -> Result<FogImage, ProbeOutcome> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    check(
+        vkCreateImage(device, &info, std::ptr::null(), &mut image),
+        "vkCreateImage(planar main)",
+    )?;
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = match allocate(
+        device,
+        type_flags,
+        &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "planar main image",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(e);
+        }
+    };
+    if let Err(e) = check(
+        vkBindImageMemory(device, image, memory, 0),
+        "vkBindImageMemory(planar main)",
+    ) {
+        vkDestroyImage(device, image, std::ptr::null());
+        vkFreeMemory(device, memory, std::ptr::null());
+        return Err(e);
+    }
+    let view = match create_level_view(
+        device, image, format, 0, mip_levels,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            vkFreeMemory(device, memory, std::ptr::null());
+            return Err(e);
+        }
+    };
+    Ok(FogImage { image, memory, view })
+}
+
+pub unsafe fn create_level_view(
+    device: VkHandle,
+    image: VkHandle,
+    format: u32,
+    base_level: u32,
+    level_count: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let aspect = if format == DEPTH_FORMAT {
+        VK_IMAGE_ASPECT_DEPTH
+    } else {
+        VK_IMAGE_ASPECT_COLOR
+    };
+    let info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: base_level,
+            level_count,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkHandle = 0;
+    check(
+        vkCreateImageView(
+            device, &info, std::ptr::null(), &mut view,
+        ),
+        "vkCreateImageView(planar main)",
+    )?;
+    Ok(view)
+}
+
+/// Linear/linear mip sampler, clamp-to-edge (planar uv
+/// gate in the fragment handles out-of-frustum; clamp is
+/// the edge safety net, PlayCanvas form).
+pub unsafe fn create_mip_sampler(
+    device: VkHandle,
+    max_lod: f32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: FILTER_LINEAR,
+        min_filter: FILTER_LINEAR,
+        mipmap_mode: MIPMAP_MODE_LINEAR,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    check(
+        vkCreateSampler(
+            device,
+            &info as *const SamplerCreateInfo as *const u8,
+            std::ptr::null(),
+            &mut sampler,
+        ),
+        "vkCreateSampler(planar main)",
+    )?;
+    Ok(sampler)
+}
+
+fn attachment(format: u32, final_layout: u32) -> AttachmentDescription {
+    AttachmentDescription {
+        flags: 0,
+        format,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout,
+    }
+}
+
+/// Main pass render pass: RGBA8 presented colour (left in
+/// colour-attachment layout for the readback copy) + D32.
+pub unsafe fn create_main_render_pass(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let attachments = [
+        attachment(
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ),
+        attachment(
+            DEPTH_FORMAT,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        ),
+    ];
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let depth_ref = AttachmentReference {
+        attachment: 1,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: &depth_ref,
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependencies = [
+        SubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+            src_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dependency_flags: 0,
+        },
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_TRANSFER,
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_TRANSFER_READ,
+            dependency_flags: 0,
+        },
+    ];
+    let info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 2,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 2,
+        p_dependencies: dependencies.as_ptr(),
+    };
+    let mut rp: VkHandle = 0;
+    check(
+        vkCreateRenderPass(device, &info, std::ptr::null(), &mut rp),
+        "vkCreateRenderPass(planar main)",
+    )?;
+    Ok(rp)
+}
+
+/// Package geometry pipeline: vertex loc0/1 stride 44,
+/// D32 LESS test+write, frontFace COUNTER_CLOCKWISE (the
+/// package draw's empirically pinned form, scene_setup
+/// header), colour attachment count and cull parameterised
+/// (reflection MRT 2 / main 1).
+pub unsafe fn create_package_pipeline(
+    device: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    width: u32,
+    height: u32,
+    color_attachments: u32,
+    cull_mode: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding = VertexInputBindingDescription {
+        binding: 0,
+        stride: VERTEX_STRIDE,
+        input_rate: 0,
+    };
+    let attributes = [
+        VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: 12,
+        },
+    ];
+    let vertex_input = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 1,
+        p_vertex_binding_descriptions: &binding
+            as *const VertexInputBindingDescription as *const u8,
+        vertex_attribute_description_count: 2,
+        p_vertex_attribute_descriptions: attributes.as_ptr()
+            as *const u8,
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 1,
+        depth_write_enable: 1,
+        depth_compare_op: DEPTH_COMPARE_OP,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let blends = [blend, blend];
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: color_attachments,
+        p_attachments: blends.as_ptr(),
+        blend_constants: [0.0; 4],
+    };
+    let info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout,
+        render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkHandle = 0;
+    check(
+        vkCreateGraphicsPipelines(
+            device, 0, 1, &info, std::ptr::null(), &mut pipeline,
+        ),
+        "vkCreateGraphicsPipelines(planar main)",
+    )?;
+    Ok(pipeline)
+}
+
+/// One fence-separated submission; `record` fills the
+/// command buffer (fog_package_chain submit_recorded form,
+/// own copy: that one is module-private).
+pub unsafe fn submit_recorded<F>(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    what: &str,
+    record: F,
+) -> Result<(), ProbeOutcome>
+where
+    F: FnOnce(VkHandle) + Drop,
+{
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    check(
+        vkCreateCommandPool(
+            device, &pool_info, std::ptr::null(), &mut pool,
+        ),
+        "vkCreateCommandPool(planar main)",
+    )?;
+    let result =
+        submit_recorded_inner(device, queue, pool, what, record);
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    result
+}
+
+unsafe fn submit_recorded_inner<F>(
+    device: VkHandle,
+    queue: VkHandle,
+    pool: VkHandle,
+    what: &str,
+    record: F,
+) -> Result<(), ProbeOutcome>
+where
+    F: FnOnce(VkHandle) + Drop,
+{
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    check(
+        vkAllocateCommandBuffers(
+            device, &alloc_info, &mut cmd,
+        ),
+        "vkAllocateCommandBuffers(planar main)",
+    )?;
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    check(
+        vkBeginCommandBuffer(cmd, &begin_info),
+        "vkBeginCommandBuffer(planar main)",
+    )?;
+    record(cmd);
+    check(
+        vkEndCommandBuffer(cmd),
+        "vkEndCommandBuffer(planar main)",
+    )?;
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    check(
+        vkCreateFence(
+            device, &fence_info, std::ptr::null(), &mut fence,
+        ),
+        "vkCreateFence(planar main)",
+    )?;
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at(
+            format!("vkQueueSubmit(planar main {})", what)
+                .as_str(),
+            r,
+        ));
+    }
+    let r = vkWaitForFences(device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    check(r, "vkWaitForFences(planar main)")
+}
+
+/// Image layout barrier for a mip range.
+pub unsafe fn image_barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    base_level: u32,
+    level_count: u32,
+    old_layout: u32,
+    new_layout: u32,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) {
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: base_level,
+            level_count,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        src_stage,
+        dst_stage,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+}
+
+/// Generate the mip chain of the HDR reflection map by
+/// linear blits (level i-1 -> i), leaving every level in
+/// SHADER_READ_ONLY for the main frame. Level 0 arrives in
+/// COLOR_ATTACHMENT layout from the reflection render
+/// pass. Blit linear filtering of RGBA16F is the format
+/// feature this relies on; a device without it fails the
+/// blit loudly at submit/validation, never silently.
+pub unsafe fn generate_mips(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    image: VkHandle,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+) -> Result<(), ProbeOutcome> {
+    submit_recorded(device, queue, family, "mips", move |cmd| {
+        let mut level = 1u32;
+        let mut src_w = width as i32;
+        let mut src_h = height as i32;
+        while level < mip_levels {
+            let dst_w = if src_w > 1 { src_w / 2 } else { 1 };
+            let dst_h = if src_h > 1 { src_h / 2 } else { 1 };
+            image_barrier(
+                cmd, image, level - 1, 1,
+                if level == 1 {
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                } else {
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                },
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                    | VK_PIPELINE_STAGE_TRANSFER,
+                VK_PIPELINE_STAGE_TRANSFER,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                    | VK_ACCESS_TRANSFER_WRITE,
+                VK_ACCESS_TRANSFER_READ,
+            );
+            image_barrier(
+                cmd, image, level, 1,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE,
+                VK_PIPELINE_STAGE_TRANSFER,
+                0,
+                VK_ACCESS_TRANSFER_WRITE,
+            );
+            let region = ImageBlit {
+                src_subresource: ImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                    mip_level: level - 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offsets: [
+                    Offset3D { x: 0, y: 0, z: 0 },
+                    Offset3D { x: src_w, y: src_h, z: 1 },
+                ],
+                dst_subresource: ImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                    mip_level: level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offsets: [
+                    Offset3D { x: 0, y: 0, z: 0 },
+                    Offset3D { x: dst_w, y: dst_h, z: 1 },
+                ],
+            };
+            vkCmdBlitImage(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &region as *const ImageBlit as *const u8,
+                FILTER_LINEAR,
+            );
+            image_barrier(
+                cmd, image, level - 1, 1,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+                VK_ACCESS_TRANSFER_READ,
+                VK_ACCESS_SHADER_READ,
+            );
+            src_w = dst_w;
+            src_h = dst_h;
+            level += 1;
+        }
+        image_barrier(
+            cmd, image, mip_levels - 1, 1,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+            VK_ACCESS_TRANSFER_WRITE,
+            VK_ACCESS_SHADER_READ,
+        );
+    })
+}
+
+/// Every handle the planar main chain creates; zero =
+/// not created yet, destroy() runs on every path
+/// (planar_main_frame orchestration owns the sequence).
+fn empty_image() -> FogImage {
+    FogImage { image: 0, memory: 0, view: 0 }
+}
+
+fn empty_descriptor() -> PassDescriptor {
+    PassDescriptor { layout: 0, pool: 0, set: 0 }
+}
+
+fn empty_buffer() -> HostBuffer {
+    HostBuffer {
+        buffer: 0,
+        memory: 0,
+        size: 0,
+        memory_flags: 0,
+    }
+}
+
+/// Every handle the chain creates; zero = not created
+/// yet, destroy() runs on every path.
+#[derive(Drop)]
+pub struct Chain {
+    pub vertex_buf: HostBuffer,
+    pub index_buf: HostBuffer,
+    pub refl_mvp_buf: HostBuffer,
+    pub refl_scene_buf: HostBuffer,
+    pub main_mvp_buf: HostBuffer,
+    pub main_scene_buf: HostBuffer,
+    pub planar_buf: HostBuffer,
+    pub readback_buf: HostBuffer,
+    pub refl_map: FogImage,
+    pub refl_map_level0_view: VkHandle,
+    pub refl_depth32: FogImage,
+    pub refl_d32: FogImage,
+    pub main_color: FogImage,
+    pub main_d32: FogImage,
+    pub sampler: VkHandle,
+    pub refl_desc: PassDescriptor,
+    pub main_desc: PassDescriptor,
+    pub refl_layout: VkHandle,
+    pub main_layout: VkHandle,
+    pub vertex_module: VkHandle,
+    pub refl_fragment_module: VkHandle,
+    pub main_fragment_module: VkHandle,
+    pub refl_rp: VkHandle,
+    pub main_rp: VkHandle,
+    pub refl_fb: VkHandle,
+    pub main_fb: VkHandle,
+    pub refl_pipeline: VkHandle,
+    pub main_pipeline: VkHandle,
+}
+
+impl Chain {
+    pub fn new() -> Chain {
+        Chain {
+            vertex_buf: empty_buffer(),
+            index_buf: empty_buffer(),
+            refl_mvp_buf: empty_buffer(),
+            refl_scene_buf: empty_buffer(),
+            main_mvp_buf: empty_buffer(),
+            main_scene_buf: empty_buffer(),
+            planar_buf: empty_buffer(),
+            readback_buf: empty_buffer(),
+            refl_map: empty_image(),
+            refl_map_level0_view: 0,
+            refl_depth32: empty_image(),
+            refl_d32: empty_image(),
+            main_color: empty_image(),
+            main_d32: empty_image(),
+            sampler: 0,
+            refl_desc: empty_descriptor(),
+            main_desc: empty_descriptor(),
+            refl_layout: 0,
+            main_layout: 0,
+            vertex_module: 0,
+            refl_fragment_module: 0,
+            main_fragment_module: 0,
+            refl_rp: 0,
+            main_rp: 0,
+            refl_fb: 0,
+            main_fb: 0,
+            refl_pipeline: 0,
+            main_pipeline: 0,
+        }
+    }
+
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        let pipelines = [self.refl_pipeline, self.main_pipeline];
+        let framebuffers = [self.refl_fb, self.main_fb];
+        let render_passes = [self.refl_rp, self.main_rp];
+        let layouts = [self.refl_layout, self.main_layout];
+        let mut i = 0usize;
+        while i < 2 {
+            if pipelines[i] != 0 {
+                vkDestroyPipeline(
+                    device, pipelines[i], std::ptr::null(),
+                );
+            }
+            if framebuffers[i] != 0 {
+                vkDestroyFramebuffer(
+                    device, framebuffers[i], std::ptr::null(),
+                );
+            }
+            if render_passes[i] != 0 {
+                vkDestroyRenderPass(
+                    device, render_passes[i], std::ptr::null(),
+                );
+            }
+            if layouts[i] != 0 {
+                vkDestroyPipelineLayout(
+                    device, layouts[i], std::ptr::null(),
+                );
+            }
+            i += 1;
+        }
+        let modules = [
+            self.vertex_module,
+            self.refl_fragment_module,
+            self.main_fragment_module,
+        ];
+        i = 0;
+        while i < modules.len() {
+            if modules[i] != 0 {
+                vkDestroyShaderModule(
+                    device, modules[i], std::ptr::null(),
+                );
+            }
+            i += 1;
+        }
+        self.refl_desc.destroy(device);
+        self.main_desc.destroy(device);
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if self.refl_map_level0_view != 0 {
+            vkDestroyImageView(
+                device,
+                self.refl_map_level0_view,
+                std::ptr::null(),
+            );
+        }
+        self.main_d32.destroy(device);
+        self.main_color.destroy(device);
+        self.refl_d32.destroy(device);
+        self.refl_depth32.destroy(device);
+        self.refl_map.destroy(device);
+        let buffers = [
+            self.readback_buf,
+            self.planar_buf,
+            self.main_scene_buf,
+            self.main_mvp_buf,
+            self.refl_scene_buf,
+            self.refl_mvp_buf,
+            self.index_buf,
+            self.vertex_buf,
+        ];
+        i = 0;
+        while i < buffers.len() {
+            if buffers[i].buffer != 0 {
+                vkDestroyBuffer(
+                    device, buffers[i].buffer, std::ptr::null(),
+                );
+            }
+            if buffers[i].memory != 0 {
+                vkFreeMemory(
+                    device, buffers[i].memory, std::ptr::null(),
+                );
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Draw a consumed package with planar reflection in the
+/// main frame at width x height. Slab detection, the
+/// fragment patch and SPIR-V structure are checked before
+/// any Vulkan call, so a package without reflective slabs
+/// fails loudly even with no ICD.
