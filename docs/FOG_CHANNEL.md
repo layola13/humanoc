@@ -480,6 +480,59 @@ nearest 比较采样（硬件 PCF 线性形未跑）。确定性步进/
 （用户 2026-12-31 fast 口径）；bob 仍表面/反射唯一
 验收真相，GPU 帧不进 preview/台账。
 
+## 13. scene 包几何深度接 march（2026-12-31 线1）
+
+§10 探针几何的下一节落地：深度来源换成 scene 包真
+几何。入口 `hb_gpu_probe --scene-package scene.json
+--fog`（包由 producer CLI `--gpu-scene-out` 出口，
+gpu-scene/2）。链：包 draw MRT（out0 L_surf 包
+fragment 原样着色、out1 R32F 线性 forward 深度
+`dot(world-camera, forward)`，push 块扩
+material/camera/forward 48B，mask discard 不写深度）
+→ march binding1 采样该深度截断（32 步确定性步进、
+HG、无 Monte Carlo/真光追，fast 目标口径）→ 独立
+composite `L_surf·T+L_ins`。几何/march/composite
+同在雾分辨率（scale 0.5），同分辨率 composite
+残余不变。
+
+口径：包世界 Y-up、march 高度密度读 point.z
+（Z-up），故 march 在 Extract Z-up 帧运行（相机基/
+灯位/灯向经 (x,-z,y) 旋转，高度=包 Y 精确，屏幕
+射线与 forward 深度旋转不变）。包灯 lowering：
+sun→directional、point→point、spot→spot（v2 锥
+inner=angle·(1-blend)，blend 未述/0 时 inner=
+angle·0.999 登记）、area→point（march 无 area
+kind，size/facing 丢弃登记近似）；>8 灯 loud
+拒绝不截断。校准与包 fragment 共用 SUN_ATTEN
+（998·3.19e-4，march 相位含 1/4π 落 POINT_ATTEN
+尺度）；几何 pass 场景 uniform 副本清解析雾
+stated 标志（雾只由 march 施加一次），exposure
+由 march 源携带 exp2(e)。无 σ/ortho 相机 loud
+拒绝，不发明雾。
+
+证据（SwiftShader，volumetric_fog producer 包
+σ0.08、3 灯、1 draw hall）：427×240 exit 0，
+双 σ（场景 σ0.08 + ×3 探针 0.24，lights-off
+闭式对回读深度纹理逐像素）误差
+(0.25,0.25,0.25)/(0.25,0.25,0.25) 字节（门
+2.5）；前景 102227px 深度均值 7.12m、sky
+253px；遮挡截断探针 67083px 分离 46.2 字节
+vs 预测 46.4（雾穿透包前景即落未截断形失败）；
+lights-on vs off delta 108.74 字节。无 ICD
+BLOCKED exit 3；无 σ 包 exit 1 loud。探针帧
+--fog 回归 exit 0（双 σ 误差 ≤0.46、分离
+B +9.9 不变）。
+
+残余：无 shadow atlas（sun/spot inscatter 无遮挡，
+本例 lights delta 大、帧均值 192 vs 无雾包帧
+107，洗白含无 tonemap 呈现校准，未冒充
+PlayCanvas 画质达标）；同分辨率 composite 无
+双边上采样/history；area→point 近似；bloom
+未消费；blend 真混合未落（包 draw 既有残余）；
+真 GPU 帧率未验（SwiftShader CPU 证据）。
+bob traced 仍唯一验收真相，GPU/fast 帧不进
+preview/台账/verify。
+
 ## 14. 反射段步进 GPU 落地（2026-12-31 线7）
 
 §11 契约的 GPU 小节落地：反射段与主射线同一确定性

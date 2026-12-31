@@ -1,0 +1,753 @@
+// hb_gpu::fog_package_frame — fog march over real
+// scene-package geometry (line1, 2026-12-31): the package
+// draw writes L_surf + R32F linear depth (MRT,
+// package_fog_shader.rt), the march samples that depth at
+// set0/binding1 and truncates at the true package surface,
+// the separate composite computes L_surf * T + L_ins.
+// Pure lowering/criteria in fog_package.rt; pass resources
+// shared with the probe fog frame (fog_depth/fog_pipeline).
+//
+// Chain at fog-buffer resolution (scale 0.5, same-res
+// composite residual as the probe frame): geometry indexed
+// draws per package part (D32 occlusion, analytic fog flag
+// cleared in the scene-uniform copy) -> depth texture copy
+// readback (verification input, layout then barriered to
+// shader-read) -> march+composite four times on the same
+// geometry: sigma=0 (L_surf), lights-off sigma_low,
+// lights-off sigma_high, lights-on package sigma (the
+// scene frame returned). Dual-sigma closed-form error and
+// occlusion-truncation separation judged in fog_package.
+//
+// Same degradation contract as probe/package frames: no
+// ICD / no device / no graphics queue is Blocked (exit 3
+// in probe_main), never a fake frame, never a bob
+// fallback. bob remains the sole acceptance truth; this
+// frame enters no preview/ledger/verify.
+// Known duplication: instance/device bring-up repeats
+// package_frame's shape; shared device context stays
+// registered residual.
+
+use crate::camera::Mat4;
+use crate::fog_depth::{
+    buffer_write, create_color_render_pass, create_fog_image,
+    create_framebuffer, create_geometry_render_pass,
+    create_nearest_sampler, create_pass_descriptor,
+    create_pass_pipeline, create_pipeline_layout,
+};
+use crate::fog_package_chain::{
+    copy_image_readback, create_geometry_pipeline,
+    create_layout_with_push, march_composite, submit_barrier,
+    submit_geometry, Chain,
+};
+use crate::fog_package::{
+    march_uniform, resolve_package_fog,
+    scene_uniform_for_fog, verify_package_fog, PackageFog,
+};
+use crate::fog_pipeline::{
+    create_composite_descriptor, create_march_descriptor,
+    rewrite_uniform, submit_image_barriers,
+};
+use crate::fog_spirv::{
+    FOG_COMPOSITE_FRAGMENT_SPIRV, FOG_FRAGMENT_SPIRV,
+    FOG_VERTEX_SPIRV,
+};
+use crate::geometry::{
+    upload_host_buffer, DescriptorBufferInfo, GeometryOutcome,
+    HostBuffer, DEPTH_FORMAT,
+};
+use crate::package_fog_shader::PACKAGE_FOG_FRAGMENT_SPIRV;
+use crate::package_shader::PACKAGE_VERTEX_SPIRV;
+use crate::pipeline::err_at;
+use crate::probe::{
+    device_type_name, version_parts, ClearFrame, ProbeOutcome,
+};
+use crate::resources::create_shader_module;
+use crate::scene_consume::{
+    read_f32, ConsumedScene, OFF_MATERIALS, SCENE_MATERIAL_BYTES,
+};
+use crate::scene_frame::{blocked_at, device_name, read_u32};
+use crate::scene_package::GpuScenePackage;
+use crate::scene_setup::CULL_MODE_BACK;
+use crate::shader::validate_spirv;
+use crate::sys::*;
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(
+            String::from("package fog: geometry outcome misuse"),
+        )),
+    }
+}
+
+fn any_double_sided(consumed: &ConsumedScene) -> bool {
+    let mut i = 0;
+    while i < consumed.draws.len() {
+        let base = OFF_MATERIALS
+            + consumed.draws[i].material_index * SCENE_MATERIAL_BYTES;
+        if read_f32(&consumed.scene_uniform, base + 16 + 8) > 0.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Run the package fog frame at full view size; rendering
+/// at the plan's fog-buffer size. Package/lowering refusals
+/// (no sigma, ortho, >8 lights) fail before any Vulkan
+/// call, so they are loud even with no ICD.
+pub fn run_package_fog_frame(
+    package: &GpuScenePackage,
+    consumed: &ConsumedScene,
+    width: u32,
+    height: u32,
+) -> ProbeOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return ProbeOutcome::Err(format!(
+            "size {}x{} out of spike bounds (1..=8192)",
+            width, height
+        ));
+    }
+    if consumed.light_count != package.lights.len() {
+        return ProbeOutcome::Err(String::from(
+            "gpu package fog: consumed/package light count \
+             mismatch (caller paired wrong package)",
+        ));
+    }
+    for (words, what) in [
+        (PACKAGE_VERTEX_SPIRV, "package vertex"),
+        (PACKAGE_FOG_FRAGMENT_SPIRV, "package fog fragment"),
+        (FOG_VERTEX_SPIRV, "fog vertex"),
+        (FOG_FRAGMENT_SPIRV, "fog march"),
+        (FOG_COMPOSITE_FRAGMENT_SPIRV, "fog composite"),
+    ] {
+        if let Err(e) = validate_spirv(words, what) {
+            return ProbeOutcome::Err(e);
+        }
+    }
+    let fog = match resolve_package_fog(package, consumed, width, height)
+    {
+        Ok(f) => f,
+        Err(e) => return ProbeOutcome::Err(e),
+    };
+    unsafe { run_unsafe(package, consumed, &fog) }
+}
+
+unsafe fn run_unsafe(
+    package: &GpuScenePackage,
+    consumed: &ConsumedScene,
+    fog: &PackageFog,
+) -> ProbeOutcome {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+    let app_name = b"humanoc-gpu-package-fog\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER
+        || r == VK_ERROR_INITIALIZATION_FAILED
+    {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(instance, package, consumed, fog);
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(
+    instance: VkHandle,
+    package: &GpuScenePackage,
+    consumed: &ConsumedScene,
+    fog: &PackageFog,
+) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r =
+        vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader \
+             present but no ICD/device on this machine; \
+             registered degradation, no frame produced, bob \
+             remains the acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(
+        instance,
+        &mut count,
+        devices.as_mut_ptr(),
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical,
+            &mut family_count,
+            families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut fi = 0usize;
+    while fi < families.len() {
+        if families[fi].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(fi as u32);
+            break;
+        }
+        fi += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; a \
+                 package fog frame cannot run here, registered \
+                 degradation",
+            ))
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut ti = 0usize;
+    while ti < type_count && ti < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + ti * 8));
+        ti += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+    let outcome = render(
+        device, queue, family, &type_flags, package, consumed, fog,
+        name, device_type, api_version,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+unsafe fn render(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    _package: &GpuScenePackage,
+    consumed: &ConsumedScene,
+    fog: &PackageFog,
+    name: String,
+    device_type: u32,
+    api_version: u32,
+) -> ProbeOutcome {
+    let width = fog.plan_low.fog_width;
+    let height = fog.plan_low.fog_height;
+    let aspect = width as f64 / height as f64;
+    let mvp_bytes = match consumed
+        .camera
+        .uniform_bytes(aspect, &Mat4::identity())
+    {
+        Ok(b) => b,
+        Err(e) => return ProbeOutcome::Err(e),
+    };
+    // Uploads first (byte-verified by geometry.rt): march
+    // uniform (sigma=0 variant), MVP, scene uniform copy,
+    // package vertex/index buffers.
+    let uniform0 = match march_uniform(fog, &fog.plan_low, false, true) {
+        Ok(b) => b,
+        Err(e) => return ProbeOutcome::Err(e),
+    };
+    let mut uploads: Vec<HostBuffer> = Vec::new();
+    let specs: [(u32, Vec<u8>, &str); 5] = [
+        (VK_BUFFER_USAGE_UNIFORM_BUFFER, uniform0, "package fog march uniform"),
+        (VK_BUFFER_USAGE_UNIFORM_BUFFER, mvp_bytes, "package fog mvp uniform"),
+        (
+            VK_BUFFER_USAGE_UNIFORM_BUFFER,
+            scene_uniform_for_fog(consumed),
+            "package fog scene uniform",
+        ),
+        (
+            VK_BUFFER_USAGE_VERTEX_BUFFER,
+            consumed.mesh.vertex_bytes(),
+            "package fog vertex buffer",
+        ),
+        (
+            VK_BUFFER_USAGE_INDEX_BUFFER,
+            consumed.mesh.index_bytes(),
+            "package fog index buffer",
+        ),
+    ];
+    let mut si = 0;
+    while si < specs.len() {
+        match map_geometry(upload_host_buffer(
+            device,
+            type_flags,
+            specs[si].0,
+            &specs[si].1,
+            specs[si].2,
+        )) {
+            Ok(u) => uploads.push(u),
+            Err(outcome) => {
+                let mut j = 0;
+                while j < uploads.len() {
+                    uploads[j].destroy(device);
+                    j += 1;
+                }
+                return outcome;
+            }
+        }
+        si += 1;
+    }
+    let mut chain = Chain::new();
+    let outcome = render_inner(
+        device, queue, family, type_flags, &mut chain, &uploads,
+        consumed, fog, width, height,
+    );
+    chain.destroy(device);
+    let mut j = 0;
+    while j < uploads.len() {
+        uploads[j].destroy(device);
+        j += 1;
+    }
+    match outcome {
+        Ok(pixels) => ProbeOutcome::Ok(ClearFrame {
+            width,
+            height,
+            device_name: name,
+            device_type,
+            api_version,
+            queue_family: family,
+            pixels,
+        }),
+        Err(outcome) => outcome,
+    }
+}
+
+unsafe fn render_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    chain: &mut Chain,
+    uploads: &[HostBuffer],
+    consumed: &ConsumedScene,
+    fog: &PackageFog,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let (uniform, mvp, scene_buf, vertex_buf, index_buf) = (
+        &uploads[0],
+        &uploads[1],
+        &uploads[2],
+        &uploads[3],
+        &uploads[4],
+    );
+    chain.sampler = create_nearest_sampler(device)?;
+    chain.scene = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "package fog L_surf",
+    )?;
+    chain.linear_depth = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_SAMPLED
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "package fog linear depth",
+    )?;
+    chain.d32 = create_fog_image(
+        device,
+        type_flags,
+        DEPTH_FORMAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH,
+        width,
+        height,
+        "package fog D32 depth",
+    )?;
+    chain.fog_buf = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "package fog buffer L_ins/T",
+    )?;
+    chain.out_img = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        "package fog composite out",
+    )?;
+    let readback_len = (width as usize) * (height as usize) * 4;
+    let zeros: Vec<u8> = vec![0; readback_len];
+    let readback = map_geometry(upload_host_buffer(
+        device,
+        type_flags,
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &zeros,
+        "package fog readback buffer",
+    ))?;
+    chain.readback_buffer = readback.buffer;
+    chain.readback_memory = readback.memory;
+    // Descriptors: geometry MVP+scene uniform / march
+    // uniform+depth / composite scene+fog, all truly bound.
+    let mvp_info = DescriptorBufferInfo {
+        buffer: mvp.buffer,
+        offset: 0,
+        range: mvp.size,
+    };
+    let scene_info = DescriptorBufferInfo {
+        buffer: scene_buf.buffer,
+        offset: 0,
+        range: scene_buf.size,
+    };
+    chain.geo_desc = create_pass_descriptor(
+        device,
+        &[
+            (0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_VERTEX),
+            (
+                1,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                VK_SHADER_STAGE_FRAGMENT,
+            ),
+        ],
+        &[buffer_write(0, &mvp_info), buffer_write(1, &scene_info)],
+        0,
+    )?;
+    chain.march_desc = create_march_descriptor(
+        device,
+        uniform,
+        chain.sampler,
+        chain.linear_depth.view,
+    )?;
+    chain.comp_desc = create_composite_descriptor(
+        device,
+        chain.sampler,
+        chain.scene.view,
+        chain.fog_buf.view,
+    )?;
+    chain.geo_layout =
+        create_layout_with_push(device, chain.geo_desc.layout)?;
+    chain.march_layout =
+        create_pipeline_layout(device, chain.march_desc.layout)?;
+    chain.comp_layout =
+        create_pipeline_layout(device, chain.comp_desc.layout)?;
+    chain.fullscreen_module = create_shader_module(
+        device,
+        FOG_VERTEX_SPIRV,
+        "vkCreateShaderModule(package fog fullscreen)",
+    )?;
+    chain.march_module = create_shader_module(
+        device,
+        FOG_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(package fog march)",
+    )?;
+    chain.geo_vertex_module = create_shader_module(
+        device,
+        PACKAGE_VERTEX_SPIRV,
+        "vkCreateShaderModule(package fog geometry vertex)",
+    )?;
+    chain.geo_fragment_module = create_shader_module(
+        device,
+        PACKAGE_FOG_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(package fog geometry fragment)",
+    )?;
+    chain.composite_module = create_shader_module(
+        device,
+        FOG_COMPOSITE_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(package fog composite)",
+    )?;
+    chain.geo_rp = create_geometry_render_pass(device)?;
+    chain.march_rp = create_color_render_pass(
+        device,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.comp_rp = create_color_render_pass(
+        device,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.geo_fb = create_framebuffer(
+        device,
+        chain.geo_rp,
+        &[chain.scene.view, chain.linear_depth.view, chain.d32.view],
+        width,
+        height,
+    )?;
+    chain.march_fb = create_framebuffer(
+        device,
+        chain.march_rp,
+        &[chain.fog_buf.view],
+        width,
+        height,
+    )?;
+    chain.comp_fb = create_framebuffer(
+        device,
+        chain.comp_rp,
+        &[chain.out_img.view],
+        width,
+        height,
+    )?;
+    let cull_mode = if any_double_sided(consumed) {
+        VK_CULL_MODE_NONE
+    } else {
+        CULL_MODE_BACK
+    };
+    chain.geo_pipeline = create_geometry_pipeline(
+        device,
+        chain.geo_vertex_module,
+        chain.geo_fragment_module,
+        chain.geo_layout,
+        chain.geo_rp,
+        width,
+        height,
+        cull_mode,
+    )?;
+    chain.march_pipeline = create_pass_pipeline(
+        device,
+        chain.fullscreen_module,
+        chain.march_module,
+        chain.march_layout,
+        chain.march_rp,
+        width,
+        height,
+        1,
+        false,
+        false,
+    )?;
+    chain.comp_pipeline = create_pass_pipeline(
+        device,
+        chain.fullscreen_module,
+        chain.composite_module,
+        chain.comp_layout,
+        chain.comp_rp,
+        width,
+        height,
+        1,
+        false,
+        false,
+    )?;
+    // Geometry once: package draws write L_surf + linear
+    // depth; sky clears to max_distance depth.
+    submit_geometry(
+        device,
+        queue,
+        family,
+        chain,
+        vertex_buf,
+        index_buf,
+        consumed,
+        fog,
+        width,
+        height,
+    )?;
+    // Depth texture copy for verification, then both sampled
+    // images barriered to shader-read for march/composite.
+    let depth_bytes = copy_image_readback(
+        device,
+        queue,
+        family,
+        chain.linear_depth.image,
+        width,
+        height,
+        chain.readback_buffer,
+        chain.readback_memory,
+    )?;
+    submit_image_barriers(device, queue, family, &[chain.scene.image])?;
+    submit_barrier(
+        device,
+        queue,
+        family,
+        chain.linear_depth.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_ACCESS_TRANSFER_READ,
+        VK_PIPELINE_STAGE_TRANSFER,
+    )?;
+    // Four march+composite variants on the same geometry.
+    let surf = march_composite(device, queue, family, chain, width, height)?;
+    let low_bytes = march_uniform(fog, &fog.plan_low, false, false)
+        .map_err(ProbeOutcome::Err)?;
+    rewrite_uniform(device, uniform, &low_bytes)?;
+    let low_off =
+        march_composite(device, queue, family, chain, width, height)?;
+    let high_bytes = march_uniform(fog, &fog.plan_high, false, false)
+        .map_err(ProbeOutcome::Err)?;
+    rewrite_uniform(device, uniform, &high_bytes)?;
+    let high_off =
+        march_composite(device, queue, family, chain, width, height)?;
+    let scene_plan = if fog.scene_is_high {
+        &fog.plan_high
+    } else {
+        &fog.plan_low
+    };
+    let scene_bytes = march_uniform(fog, scene_plan, true, false)
+        .map_err(ProbeOutcome::Err)?;
+    rewrite_uniform(device, uniform, &scene_bytes)?;
+    let scene_on =
+        march_composite(device, queue, family, chain, width, height)?;
+    match verify_package_fog(
+        fog,
+        &surf,
+        &depth_bytes,
+        &low_off,
+        &high_off,
+        &scene_on,
+        width,
+        height,
+    ) {
+        Ok(rep) => {
+            println!(
+                "gpu: package fog frame {}x{} (fog buffer, scale \
+                 0.5) package draw MRT L_surf+linear-depth -> \
+                 march(binding1 depth)->composite readback ok \
+                 sigma_scene {} sigma_low {:.4} err({:.2},{:.2},{:.2}) \
+                 sigma_high {:.4} err({:.2},{:.2},{:.2}) bytes; \
+                 foreground {} px depth_mean {:.2}m sky {} px; \
+                 truncation {} px sep {:.1} predicted {:.1} bytes; \
+                 lights {} delta {:.2} bytes; draws {}",
+                width,
+                height,
+                fog.sigma_scene,
+                fog.plan_low.sigma,
+                rep.err_low[0],
+                rep.err_low[1],
+                rep.err_low[2],
+                fog.plan_high.sigma,
+                rep.err_high[0],
+                rep.err_high[1],
+                rep.err_high[2],
+                rep.foreground_pixels,
+                rep.foreground_depth_mean,
+                rep.sky_pixels,
+                rep.truncation_pixels,
+                rep.truncation_sep,
+                rep.truncation_predicted,
+                fog.lights.len(),
+                rep.lights_delta,
+                consumed.draws.len()
+            );
+            Ok(scene_on)
+        }
+        Err(e) => Err(ProbeOutcome::Err(e)),
+    }
+}
+

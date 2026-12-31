@@ -103,7 +103,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
 | 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合 |
-| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，几何深度 pass→march binding1 深度截断→独立 composite L_surf·T+L_ins，32 步确定性步进，双 σ 闭式误差 ≤0.46 字节、光柱增益 +13.1/+23.8、遮挡截断 err ≤0.27 分离 B +9.9）/ 无 ICD exit 3 / fog 自测 79 / hb_gpu 自测 200 | 探针几何代场景包几何、无 shadow atlas、同分辨率 composite 无双边上采样、逐灯 quad 未拆（GPU 真跑）、反射步进未落（GPU）；呈现近似 g=0.5/albedo=0.5 登记 |
+| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑+包几何） | 真雾帧实测通过（探针场景 §10 + scene 包真几何 §13，docs/FOG_CHANNEL.md） | --fog SwiftShader exit 0（双 σ 误差 ≤0.46、截断分离 B +9.9）；--scene-package volumetric_fog 包 --fog SwiftShader exit 0（427×240，包 draw MRT 线性深度→march binding1 截断→composite，σ0.08/0.24 误差 0.25 字节、截断分离 46.2 vs 预测 46.4、前景 102227px 深度均值 7.12m）/ 无 ICD exit 3 / 无 σ 包 exit 1 | 无 shadow atlas（inscatter 无遮挡洗白登记）、同分辨率 composite 无双边上采样、area→point 近似、bloom 未消费；呈现近似 g=0.5/albedo=0.5 登记，bob 唯一验收真相 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，收尾复跑实测通过（下条） | 真仓 violations=0（preview_png=297、ledger_lines=2334）/ 自测负向 4/4 / 入口负向 exit 2 | 见下条残余（zTXt 不解码、无标记冒充测不出） |
 | sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出；gpu_build stale 清单已补 sys/pipeline_types.rt 并实证触发重编（下条） | selftest 200 / touch pipeline_types 后 hb_gpu 非 cached 重编 exit 0 | 无（本项残余关闭） |
@@ -412,6 +412,32 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   步数，SwiftShader CPU 证据不宣称真 GPU 帧率）、
   近似清单与 bob traced 差异登记。未实测项写
   「未登记，待该线实测回填」，不写推算数字。
+
+### scene 包几何雾深度实测（线1，2026-12-31）
+
+- 形态：`--scene-package scene.json --fog`，包 draw MRT
+  写 L_surf + R32F 线性 forward 深度（package_fog_shader
+  为包 fragment 五处机械补丁：out1/push forward 48B/
+  深度 compute-store，1673 词自测钉），march 在 Z-up
+  帧采样 binding1 深度截断（包 Y-up 经 (x,-z,y) 旋转，
+  高度=包 Y 精确），独立 composite L_surf·T+L_ins。
+  确定性 32 步屏幕空间 raymarch + HG，无真光追
+  （fast 目标口径）；解析雾标志在几何 uniform 副本
+  清除，雾只施加一次。细节/口径 docs/FOG_CHANNEL.md §13。
+- 证据：producer 出口 volumetric_fog 包（σ0.08、3 灯、
+  hall 1 draw）SwiftShader 427×240 exit 0；双 σ
+  lights-off 闭式（对回读深度纹理）误差 0.25 字节
+  （门 2.5，σ0.08 场景原样 + σ0.24 ×3 探针登记）；
+  遮挡截断 67083px 分离 46.2 vs 预测 46.4 字节；
+  前景 102227px/深度均值 7.12m、sky 253px；
+  lights delta 108.74 字节。无 ICD BLOCKED exit 3，
+  无 σ 包 loud exit 1，探针 --fog 回归 exit 0。
+- 残余：无 shadow atlas 致 sun/spot inscatter 无遮挡
+  （帧均值 192 vs 无雾包帧 107，含无 tonemap 呈现
+  校准，未冒充 PlayCanvas 画质）；同分辨率 composite
+  无双边/history；area→point 近似；>8 灯 loud 拒绝；
+  bloom/blend 既有残余；真 GPU 帧率未验。bob traced
+  唯一验收真相，GPU 帧不进 preview/台账/verify。
 
 ### 反射段雾步进 GPU 实测（线7，2026-12-31）
 
