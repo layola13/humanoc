@@ -86,6 +86,19 @@ let hb_crates = [
   ("hb_diagnostic", "crates/hb_diagnostic/src/lib.rt", ["core"; "std"]);
   ("hb_log", "crates/hb_log/src/lib.rt", ["core"; "std"]);
   ("hb_tasks", "crates/hb_tasks/src/lib.rt", ["core"; "std"]);
+  (* PlayCanvas compat crates (playcanvas branch lines 1-7,
+     docs/PC_*.md): organisation/registry surface only, bob
+     traced stays sole acceptance; framework alone rides the
+     existing hb_ecs/hb_app (no duplicate ECS), the rest are
+     dependency-free core/std per their ledgers *)
+  ("hb_pc_core", "crates/hb_pc_core/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_material", "crates/hb_pc_material/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_renderer", "crates/hb_pc_renderer/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_framework", "crates/hb_pc_framework/src/lib.rt",
+   ["core"; "std"; "hb_ecs"; "hb_app"]);
+  ("hb_pc_asset", "crates/hb_pc_asset/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_post", "crates/hb_pc_post/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_face";
@@ -96,7 +109,10 @@ let hb_crates = [
     "hb_scene"; "hb_gltf";
     "hb_image"; "hb_color"; "hb_shader"; "hb_shape"; "hb_gizmos";
     "hb_picking"; "hb_audio"; "hb_input"; "hb_geometry";
-    "hb_diagnostic"; "hb_log"; "hb_tasks"]);
+    "hb_diagnostic"; "hb_log"; "hb_tasks";
+    "hb_pc_core"; "hb_pc_graphics"; "hb_pc_material";
+    "hb_pc_renderer"; "hb_pc_framework"; "hb_pc_asset";
+    "hb_pc_post"]);
 ]
 
 (* bob is Rattle too (bob/ submodule, read-only): its BUILD.bazel
