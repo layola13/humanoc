@@ -151,3 +151,25 @@ near black while bob renders the same project as a shaded 352-colour
 picture. The pixel A/B needs a machine with a real GPU (or a working
 shader-compiling WebGL stack); it is registered as unproven, not
 claimed.
+
+## Readback method: do not re-navigate between set and read
+
+`navwait.mjs <tab> "" <expr>` evaluates on the tab as it is. Calling it
+with the page URL instead reloads the page, so every material change made
+in an earlier call is gone by the next one -- that is why an earlier
+emissive/gloss check looked like the engine ignored the change:
+
+```
+navwait <tab> <url> "mi.material.gloss = 0.9"        -> "gloss=0.9"
+navwait <tab> <url> "mi.material.gloss"              -> "gloss now 0.45"   (page reloaded)
+navwait <tab> ""    "mi.material.gloss = 0.9"        -> "gloss=0.9"
+navwait <tab> ""    "mi.material.gloss"              -> "gloss now 0.9"    (same page)
+```
+
+With that fixed, the remaining pattern gap is the environment, not the
+method: in this software renderer `app.renderer.library` is absent, so a
+material's compiled `shader` is never created (`marble` and `wood` both
+report `shader: false` after `update()`), and no uniform change can show
+up in the pixels. The pattern chunk itself compiles (see above), and the
+exported material carries it; a pixel A/B needs a renderer that compiles
+lit shaders.
