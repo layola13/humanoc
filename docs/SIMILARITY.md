@@ -1052,7 +1052,7 @@ shadow atlas 单 tap 螺旋偏移 + HG 相位 + TAA 轮换噪声
 
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
-| playcanvas_volumetric_fog_shafts | 33 | 25 | 26 | **84 ±5 未达90** | 碳60 壳程序化真几何（12 五边+20 六边面孔+60 顶点孔切双层 icosphere 壳+孔沿，watertight；上游 Draco 资产未用、非代理登记），双 spot+中心 omni（上游默认 omni 关、本例同开）bob traced spp8 真穿孔成柱、画面干净；残差：光柱条纹分离弱于上游长扇（bob denoise/相位无 HG g 面）、孔内远壁亮斑、球面材质非原版、视频 cookie/轨道动画 blocked |
+| playcanvas_volumetric_fog_shafts | 35 | 26 | 26 | **87 ±5 未达90** | 线6 对照上游 thumbnail-large 攻90：机位拉远球占比~37%居中右、孔放大笼状（pent .20/hex .24/vert .07，watertight，上游 Draco 资产未用非代理登记）、暖 spot 远置左后+蓝远置前右下窄锥补偿 bob 逆平方/消光（登记偏离轨道 r2.4），暖锥三角左+穿孔条纹扇右下+孔内暖光+球左暗右淡蓝、中心 omni 同开，bob traced spp8 854×480；残差：蓝光左上条纹缺失（bob 预锥压穿孔扇、蓝被迫压弱）、暖锥尖点过左过亮、扇条纹分离糊（denoise/无 HG g 面）、球面蓝略饱和、视频 cookie/轨道动画 blocked |
 
 - Extract 等价 ok（20 语义行），本地 bob 854×480
   traced spp8 单帧 verify ok（2 parts/4 lights）入

@@ -97,9 +97,9 @@ let verts60 =
 
 (* holes: (centre direction, cos of angular radius) *)
 let holes =
-  List.map (fun d -> (rot d, cos 0.145)) pent
-  @ List.map (fun d -> (rot d, cos 0.17)) hex
-  @ List.map (fun d -> (rot d, cos 0.04)) verts60
+  List.map (fun d -> (rot d, cos 0.20)) pent
+  @ List.map (fun d -> (rot d, cos 0.24)) hex
+  @ List.map (fun d -> (rot d, cos 0.07)) verts60
 
 let in_hole (d : v) =
   List.exists (fun (c, cosr) -> dot d c > cosr) holes
