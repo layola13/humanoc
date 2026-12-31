@@ -36,3 +36,25 @@ blocked 登记，语义抄入不冒充已执行/已渲染；bob traced
 已暂存文件被一并提交推送。内容完整保留、未改写已推送历史
 （避免 force-push 扰动他线）；此后线5提交一律用 pathspec
 限定自己路径。归属以文件路径为准，不以该提交信息为准。
+
+## 完成登记（2026-12-31）
+
+11 模块全部语义抄入子面落地 `crates/hb_pc_scene_ext/`
+（probe 自测 106 探针绿，`ocaml -I tools
+crates/hb_pc_scene_ext/probe.ml`，--unproved + 预编译 std）：
+
+| 模块 | 文件 | 提交 |
+|---|---|---|
+| scene/compress + scene/animation | compress.rt / animation.rt | 178495a |
+| scene/features + scene/immediate | features.rt / immediate.rt | b2326c3 |
+| scene/batching | batching.rt | be33abb |
+| scene/particle-system | particle_system.rt | fcbb3ce |
+| framework/input | element_input.rt | 48db4de |
+| framework/lightmapper | lightmapper.rt | 5f2f5f9（混提交见上） |
+| scene/gsplat + framework/gsplat | gsplat.rt / gsplat_processor.rt | 2ceec43+3bbe981 |
+| scene/gsplat-unified | gsplat_unified.rt | 本提交 |
+
+残余（不注水）：各模块 GPU/DOM/Worker/wasm 执行面 loud
+blocked 登记在文件头；hb_cli/tools/build.ml 接线未做
+（避并发冲突，待协调者合并）；语义子面 ≠ 整模块抄完，
+台账状态升级待线7复算。bob traced 唯一验收。
