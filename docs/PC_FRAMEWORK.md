@@ -18,7 +18,7 @@
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |
-| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone typed 行在 `PcComponentDataStore`（entity 键）；其余 11 kind 待各线 | 本 crate（十二 kind）/ 各组件线 |
+| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone/sound/particlesystem typed 行在 `PcComponentDataStore`（entity 键）；其余 9 kind 待各线 | 本 crate（十四 kind）/ 各组件线 |
 | `ComponentSystemRegistry`（`app.systems`） | `PcSystemRegistry`，注册序 = dispatch 序 | 本 crate |
 | 系统订阅 app 事件（构造器 `app.on`） | `PcSystem` 钩子 fn 指针（无捕获、无 trait object） | 本 crate；钩子收 `&mut HumanApp` |
 | `app._entityIndex` guid 索引 | records 扫描 + `get_entity_from_index` | 本 crate |
@@ -242,6 +242,45 @@ constants）。新增 `typed_properties.rt`（后续组清单同
   active_* 只是 enabled 集。zone `contains_local`
   是 size 盒的局部几何读法，世界变换归 transform 线。
 
+## 深化第四轮（2026-12-31 线3）：sound/particlesystem
+
+对象：`src/framework/components/{sound,particle-system}/
+{component,system}.js`（+ sound slot、platform/sound
+constants、scene constants）。新增 `sound_data.rt` /
+`particle_data.rt` / `sound_particle_store.rt` /
+`selftest_sound_particle.rt`，清单追加
+`typed_properties.rt`。typed 残余 11→9。
+
+- **typed 数据行**：两 kind 与 presence 同生共死，
+  `counts()` 扩为 14 元组（前十二位不变）。清单序逐字
+  抄 `_properties`：sound 8、particlesystem 63。
+  默认值逐字抄字段初值（sound volume/pitch 1、
+  positional、refDistance 1、maxDistance 10000、
+  distanceModel linear、slots 空；slot volume/pitch 1、
+  duration None；particle autoPlay、numParticles 1、
+  lifetime 50、rate 1、rate2/startAngle2 None、loop、
+  useFog/useTonemap、blendType BLEND_NORMAL=2、box
+  emitter、screen orientation、particleNormal +Y、
+  图/贴图 None、animTiles 1、layers [world]）。
+  slot asset 与 particle 资产/mesh/map 引用是不透明
+  u64 id；graph 是 Curve/CurveSet 通道键数据
+  （`PcCurveData`），clone 随行复制（上游 clone 图）。
+- **校验大声化**：sound volume 出 0..1、pitch≤0、
+  refDistance≤0、maxDistance<refDistance、负
+  rollOffFactor、slot 重名/空名/duration≤0/负
+  startTime；particle numParticles 0、lifetime/rate≤0、
+  负 extents/radius、radiusInner>radius、sort/blendType/
+  emitterShape/orientation 出常量域、零 particleNormal、
+  anim 计数 0、animIndex≥animNumAnimations、graph 键
+  时间递减、重复 layer、NaN——一律
+  `InvalidComponentData`，原行不变（上游 slot volume/
+  pitch 是 clamp，这里大声，偏差 9 同形）。
+- **执行 blocked（登记，不冒充）**：sound manager/
+  instance/位置声像、particle emitter 分配与 CPU/GPU
+  updater/排序/批处理均未做，归音频/粒子线；
+  `active_sounds/active_particle_systems` 只是
+  enabled 集。
+
 ## 注册偏差（与上游不同，均为大声化或去陈旧化）
 
 1. 上游 `Debug.error/warn + return null/no-op`（release 构建
@@ -295,12 +334,11 @@ constants）。新增 `typed_properties.rt`（后续组清单同
 
 ## 未抄 / 残余（登记，不冒充）
 
-- **其余 11 kind 的 typed 数据**：camera/light/render/anim/
+- **其余 9 kind 的 typed 数据**：camera/light/render/anim/
   script/model/collision/rigidbody/joint/animation/
-  audiolistener/zone 已落（见深化节）；
-  sound/particlesystem/screen/element/button/scrollview/
-  scrollbar/sprite/layoutgroup/layoutchild/gsplat
-  仍只有 presence +
+  audiolistener/zone/sound/particlesystem 已落（见深化节）；
+  screen/element/button/scrollview/scrollbar/sprite/
+  layoutgroup/layoutchild/gsplat 仍只有 presence +
   enabled + 钩子面，typed 行归各线按同形态补。物理执行
   （shape/body/步进/接触/trigger/compound 同步）blocked
   登记见深化第二轮，不冒充。`ComponentSystem.schema / DataType /
