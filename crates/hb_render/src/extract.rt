@@ -18,7 +18,10 @@
 // Coordinates are bob's: metres, Z up, f64 (the .pipe world), not
 // bevy's Y-up f32. Alpha/material fields mirror bob mat() vocabulary.
 
-use hb_plugins_bob::snapshot::PartTransform;
+use hb_plugins_bob::snapshot::{
+    PartTransform, MAX_EXPOSURE, MAX_FOG_DENSITY, MAX_FOG_HEIGHT,
+    MAX_WORLD_STRENGTH,
+};
 
 use crate::error::{
     check_color, check_finite3, check_unit, is_identifier, str_of, RenderError,
@@ -144,6 +147,106 @@ pub struct ExtractedView {
     pub clear_color: (f64, f64, f64),
 }
 
+/// Scene environment: fog / background / exposure / bloom, the
+/// render state docs/GPU_EVAL.md section 2.2 found missing from
+/// Extract (it lived only on the mount side, injected past this
+/// snapshot by the project layer, so a second backend consuming
+/// ExtractedScene saw a scene with no fog, no exposure and no
+/// background). Every field is Option: None = not stated, the
+/// backend default stands (bob fog/world/render argument omitted,
+/// exactly the pre-environment behaviour); Some(v) = stated,
+/// carried verbatim by build_snapshot into FogSpec / WorldSpec /
+/// RenderSpec exposure+bloom, never re-derived or clamped.
+/// Ranges mirror the mount-side guards (hb_plugins_bob snapshot /
+/// scene_spec constants, single source), so a value accepted here
+/// is accepted there. Calibration stays where it was measured:
+/// fog_sigma is bob fog(amount=) sigma (hb_pbr to_bob_fog lowers
+/// bevy DistanceFog to it, amount = sigma identity,
+/// docs/FOG_CALIBRATION.md); bloom is the bob render(bloom=0..1)
+/// strength (hb_post_process bob_bloom lowers bevy Bloom to it).
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct ExtractedEnvironment {
+    /// Extinction coefficient sigma per metre, bob fog(amount=);
+    /// Some(0.0) = explicitly no fog (stated, emitted as such).
+    pub fog_sigma: Option<f64>,
+    /// Fog scale height in metres, rho(z)=sigma*exp(-z/height);
+    /// None = uniform density. Requires fog_sigma stated: a
+    /// height with no fog is a contradiction, refused below.
+    pub fog_height: Option<f64>,
+    /// Background colour (sRGB, [0,1] per channel): bob
+    /// world(color=), background AND ambient in one (WorldSpec
+    /// note). When stated it must equal the mounted view's
+    /// clear_color -- build_snapshot refuses a mismatch rather
+    /// than silently dropping one of the two stated colours.
+    pub background: Option<(f64, f64, f64)>,
+    /// bob world(strength=); requires background stated.
+    pub background_strength: Option<f64>,
+    /// Manual exposure stops, bob render(exposure=).
+    pub exposure: Option<f64>,
+    /// Bloom strength, bob render(bloom=0..1); Some(0.0) =
+    /// explicitly no bloom, distinct from None (bob auto).
+    pub bloom: Option<f64>,
+}
+
+impl ExtractedEnvironment {
+    /// Nothing stated: every backend default stands.
+    pub fn defaults() -> ExtractedEnvironment {
+        ExtractedEnvironment {
+            fog_sigma: None,
+            fog_height: None,
+            background: None,
+            background_strength: None,
+            exposure: None,
+            bloom: None,
+        }
+    }
+
+    /// Fail-closed range/consistency gate, run from
+    /// ExtractedScene::validate. NaN fails every range compare
+    /// below by construction (same idiom as mount validation).
+    pub fn validate(&self) -> RenderResult<()> {
+        if let Some(sigma) = self.fog_sigma {
+            if !(sigma >= 0.0 && sigma <= MAX_FOG_DENSITY) {
+                return Err(RenderError::new(
+                    "environment fog_sigma out of [0,1] (bob fog(amount=))"));
+            }
+        }
+        if let Some(height) = self.fog_height {
+            if self.fog_sigma.is_none() {
+                return Err(RenderError::new(
+                    "environment fog_height stated without fog_sigma"));
+            }
+            if !(height > 0.0 && height <= MAX_FOG_HEIGHT) {
+                return Err(RenderError::new(
+                    "environment fog_height out of (0,1000] metres"));
+            }
+        }
+        if let Some(color) = self.background {
+            check_color("environment.background", color)?;
+        }
+        if let Some(strength) = self.background_strength {
+            if self.background.is_none() {
+                return Err(RenderError::new(
+                    "environment background_strength stated without background"));
+            }
+            if !(strength >= 0.0 && strength <= MAX_WORLD_STRENGTH) {
+                return Err(RenderError::new(
+                    "environment background_strength out of [0,100]"));
+            }
+        }
+        if let Some(exposure) = self.exposure {
+            if !(exposure >= -MAX_EXPOSURE && exposure <= MAX_EXPOSURE) {
+                return Err(RenderError::new(
+                    "environment exposure out of [-16,16] stops"));
+            }
+        }
+        if let Some(bloom) = self.bloom {
+            check_unit("environment.bloom", bloom)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Drop, Clone, Debug)]
 pub struct ExtractedScene {
     /// Monotonic snapshot id from Extract; plans echo it for tracing.
@@ -153,6 +256,10 @@ pub struct ExtractedScene {
     pub lights: Vec<ExtractedLight>,
     pub parts: Vec<ExtractedPart>,
     pub materials: Vec<ExtractedMaterial>,
+    /// Fog/background/exposure/bloom (GPU_EVAL section 2.2):
+    /// part of the snapshot, so every backend consuming this
+    /// scene sees the same environment bob renders.
+    pub environment: ExtractedEnvironment,
 }
 
 fn check_unique(names: &[String], what: &str) -> RenderResult<()> {
@@ -237,6 +344,7 @@ impl ExtractedScene {
         if self.materials.is_empty() {
             return Err(RenderError::new("extracted scene has no materials"));
         }
+        self.environment.validate()?;
 
         let mut names: Vec<String> = Vec::new();
         let mut i = 0;
@@ -470,6 +578,7 @@ pub fn sample_scene() -> ExtractedScene {
         }],
         parts: vec![body, hair_part, visor],
         materials: vec![skin, hair, glass],
+        environment: ExtractedEnvironment::defaults(),
     }
 }
 
@@ -545,6 +654,101 @@ pub fn selftest() -> RenderResult<usize> {
     bad.lights[0].look = None;
     if bad.validate().is_ok() {
         return Err(RenderError::new("selftest: look-less area light accepted"));
+    }
+    passed += 1;
+
+    // Environment (GPU_EVAL 2.2): defaults state nothing; a full
+    // stated environment validates verbatim.
+    if scene.environment != ExtractedEnvironment::defaults()
+        || scene.environment.fog_sigma.is_some()
+        || scene.environment.background.is_some()
+        || scene.environment.exposure.is_some()
+        || scene.environment.bloom.is_some()
+    {
+        return Err(RenderError::new("selftest: environment defaults stated"));
+    }
+    passed += 1;
+    let mut full = sample_scene();
+    full.environment = ExtractedEnvironment {
+        fog_sigma: Some(0.08),
+        fog_height: Some(3.0),
+        background: Some((0.05, 0.05, 0.08)),
+        background_strength: Some(0.5),
+        exposure: Some(-0.3),
+        bloom: Some(0.15),
+    };
+    full.validate()?;
+    passed += 1;
+
+    // Environment negative probes: out-of-range / NaN scalars and
+    // orphan modifiers (height/strength without their base value)
+    // must fail at Extract, not clamp or drop downstream.
+    let mut bad = sample_scene();
+    bad.environment.fog_sigma = Some(-0.1);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: negative fog_sigma accepted"));
+    }
+    bad.environment.fog_sigma = Some(MAX_FOG_DENSITY + 0.1);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: fog_sigma > 1 accepted"));
+    }
+    bad.environment.fog_sigma = Some(f64::NAN);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: NaN fog_sigma accepted"));
+    }
+    passed += 1;
+    let mut bad = sample_scene();
+    bad.environment.fog_height = Some(3.0);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: orphan fog_height accepted"));
+    }
+    bad.environment.fog_sigma = Some(0.08);
+    bad.environment.fog_height = Some(0.0);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: fog_height 0 accepted"));
+    }
+    bad.environment.fog_height = Some(MAX_FOG_HEIGHT + 1.0);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: fog_height > 1000 accepted"));
+    }
+    passed += 1;
+    let mut bad = sample_scene();
+    bad.environment.background_strength = Some(0.5);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new(
+            "selftest: orphan background_strength accepted"));
+    }
+    bad.environment.background = Some((1.5, 0.0, 0.0));
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: background colour >1 accepted"));
+    }
+    bad.environment.background = Some((0.0, 0.0, 0.0));
+    bad.environment.background_strength = Some(MAX_WORLD_STRENGTH + 1.0);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: background_strength >100 accepted"));
+    }
+    bad.environment.background_strength = Some(f64::NAN);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: NaN background_strength accepted"));
+    }
+    passed += 1;
+    let mut bad = sample_scene();
+    bad.environment.exposure = Some(MAX_EXPOSURE + 1.0);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: exposure >16 accepted"));
+    }
+    bad.environment.exposure = Some(f64::NAN);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: NaN exposure accepted"));
+    }
+    bad.environment.exposure = None;
+    bad.environment.bloom = Some(1.5);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: bloom >1 accepted"));
+    }
+    bad.environment.bloom = Some(-0.1);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: negative bloom accepted"));
     }
     passed += 1;
 

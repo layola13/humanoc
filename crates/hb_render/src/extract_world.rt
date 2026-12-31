@@ -1,5 +1,6 @@
 // Extract from the ECS World: mesh / material / light / camera
-// (plus view) components -> one immutable ExtractedScene snapshot.
+// (plus view, plus the singleton environment) components -> one
+// immutable ExtractedScene snapshot.
 //
 // Organisation copied from bevy_render + bevy_extract (MIT/Apache-2.0,
 // architecture only): rendering never reads the main World; an
@@ -33,7 +34,7 @@
 //   explicit caller MountMeta, never faked defaults).
 // - register_with_app registers the component names, the
 //   ExtractedScene resource name and the extract system descriptor
-//   (ScheduleLabel::Extract / SystemSet::Extract, reads = the five
+//   (ScheduleLabel::Extract / SystemSet::Extract, reads = the six
 //   components, writes = ExtractedScene) with hb_app HumanApp.
 //   hb_app SystemFn is fn(&mut HumanApp) and HumanApp's World
 //   access is the host's seam, so the registered system body only
@@ -41,7 +42,7 @@
 //   extract_scene(&world, &columns, frame) in that schedule slot.
 //   That gap is registered, not papered over.
 //
-// Component id allocation: 400..=404 claimed by hb_render here
+// Component id allocation: 400..=405 claimed by hb_render here
 // (kernel builtins < 16, hb_ecs fixture 100..=103). Registration
 // into a World that already has any of these ids/names fails loudly
 // through hb_ecs Registry, so a collision cannot silently alias.
@@ -57,8 +58,8 @@ use hb_ecs::world::World;
 
 use crate::error::{str_of, RenderError, RenderResult};
 use crate::extract::{
-    ExtractedCamera, ExtractedLight, ExtractedMaterial, ExtractedPart, ExtractedScene,
-    ExtractedView,
+    ExtractedCamera, ExtractedEnvironment, ExtractedLight, ExtractedMaterial,
+    ExtractedPart, ExtractedScene, ExtractedView,
 };
 
 fn ecs_err(context: &str, e: EcsError) -> RenderError {
@@ -108,6 +109,14 @@ const CAMERA_FIELDS: &[FieldInfo] = &[
     FieldInfo { name: "fov_deg", type_name: "f64", saved: true, dirties: true },
     FieldInfo { name: "active", type_name: "bool", saved: true, dirties: true },
 ];
+const ENVIRONMENT_FIELDS: &[FieldInfo] = &[
+    FieldInfo { name: "fog_sigma", type_name: "Option<f64>", saved: true, dirties: true },
+    FieldInfo { name: "fog_height", type_name: "Option<f64>", saved: true, dirties: true },
+    FieldInfo { name: "background", type_name: "Option<(f64,f64,f64)>", saved: true, dirties: true },
+    FieldInfo { name: "background_strength", type_name: "Option<f64>", saved: true, dirties: true },
+    FieldInfo { name: "exposure", type_name: "Option<f64>", saved: true, dirties: true },
+    FieldInfo { name: "bloom", type_name: "Option<f64>", saved: true, dirties: true },
+];
 const VIEW_FIELDS: &[FieldInfo] = &[
     FieldInfo { name: "name", type_name: "String", saved: true, dirties: true },
     FieldInfo { name: "camera", type_name: "String", saved: true, dirties: true },
@@ -143,11 +152,12 @@ render_components! {
     (402, RENDER_LIGHT_COMPONENT_ID, "RenderLight", ExtractedLight, LIGHT_FIELDS),
     (403, RENDER_CAMERA_COMPONENT_ID, "RenderCamera", ExtractedCamera, CAMERA_FIELDS),
     (404, RENDER_VIEW_COMPONENT_ID, "RenderView", ExtractedView, VIEW_FIELDS),
+    (405, RENDER_ENVIRONMENT_COMPONENT_ID, "RenderEnvironment", ExtractedEnvironment, ENVIRONMENT_FIELDS),
 }
 
-pub const RENDER_COMPONENT_COUNT: usize = 5;
+pub const RENDER_COMPONENT_COUNT: usize = 6;
 
-/// Register the five render components in a World's registry.
+/// Register the six render components in a World's registry.
 /// Duplicate id/name (including registering twice) is a loud
 /// hb_ecs error, mapped with context; nothing is overwritten.
 pub fn register_render_components(world: &mut World) -> RenderResult<()> {
@@ -198,6 +208,7 @@ pub struct RenderColumns {
     lights: Vec<Option<(u32, ExtractedLight)>>,
     cameras: Vec<Option<(u32, ExtractedCamera)>>,
     views: Vec<Option<(u32, ExtractedView)>>,
+    environments: Vec<Option<(u32, ExtractedEnvironment)>>,
 }
 
 impl RenderColumns {
@@ -208,6 +219,7 @@ impl RenderColumns {
             lights: Vec::new(),
             cameras: Vec::new(),
             views: Vec::new(),
+            environments: Vec::new(),
         }
     }
 }
@@ -386,6 +398,8 @@ render_column!(cameras, ExtractedCamera, RENDER_CAMERA_COMPONENT_ID,
     insert_camera, get_camera, remove_camera);
 render_column!(views, ExtractedView, RENDER_VIEW_COMPONENT_ID,
     insert_view, get_view, remove_view);
+render_column!(environments, ExtractedEnvironment, RENDER_ENVIRONMENT_COMPONENT_ID,
+    insert_environment, get_environment, remove_environment);
 
 fn query_entities(world: &World, component: u32) -> RenderResult<Vec<Entity>> {
     QuerySpec::since(world, Tick::ZERO)
@@ -402,8 +416,9 @@ fn desync(component: &str, entity: Entity) -> RenderError {
     RenderError { message: msg }
 }
 
-/// The Extract step: copy mesh/material/light/camera/view
-/// components out of the World into one immutable snapshot, in
+/// The Extract step: copy mesh/material/light/camera/view/
+/// environment components out of the World into one immutable
+/// snapshot, in
 /// entity index order per kind (deterministic), then validate it
 /// fail-closed (ExtractedScene::validate). The World is only read;
 /// the snapshot owns clones, so later World/column mutation cannot
@@ -473,13 +488,32 @@ pub fn extract_scene(
         i += 1;
     }
 
-    let scene = ExtractedScene { frame, views, cameras, lights, parts, materials };
+    // Environment is a singleton (docs/GPU_EVAL.md 2.2): zero
+    // entities = nothing stated (defaults, backend defaults
+    // stand); exactly one = its stated fog/background/exposure/
+    // bloom; more than one is ambiguous dual truth, loud.
+    let entities = query_entities(world, RENDER_ENVIRONMENT_COMPONENT_ID)?;
+    let environment = if entities.is_empty() {
+        ExtractedEnvironment::defaults()
+    } else if entities.len() == 1 {
+        match columns.get_environment(world, entities[0]) {
+            Some(v) => *v,
+            None => return Err(desync("RenderEnvironment", entities[0])),
+        }
+    } else {
+        return Err(RenderError::new(
+            "extract: multiple RenderEnvironment entities (singleton)"));
+    };
+
+    let scene = ExtractedScene {
+        frame, views, cameras, lights, parts, materials, environment,
+    };
     scene.validate()?;
     Ok(scene)
 }
 
 /// Entities whose render components changed in (last_run, now]
-/// (bevy Changed<T> across the five render components), index
+/// (bevy Changed<T> across the six render components), index
 /// order, each entity once. For incremental re-extract decisions;
 /// extract_scene itself always copies the full snapshot.
 pub fn render_changed_since(
@@ -493,6 +527,7 @@ pub fn render_changed_since(
             Filter::Changed(RENDER_LIGHT_COMPONENT_ID),
             Filter::Changed(RENDER_CAMERA_COMPONENT_ID),
             Filter::Changed(RENDER_VIEW_COMPONENT_ID),
+            Filter::Changed(RENDER_ENVIRONMENT_COMPONENT_ID),
         ])
         .run(world)
         .map_err(|e| ecs_err("render changed query", e))
@@ -512,7 +547,7 @@ fn extract_system_note(app: &mut HumanApp) -> Result<(), AppError> {
 /// Register the render components, the ExtractedScene resource and
 /// the extract system with hb_app (Building/Finishing phase only,
 /// duplicates loud through hb_app's registry). The system sits in
-/// ScheduleLabel::Extract / SystemSet::Extract reading the five
+/// ScheduleLabel::Extract / SystemSet::Extract reading the six
 /// render components and writing ExtractedScene; its body only
 /// notes the host-driven contract (see module header gap).
 pub fn register_with_app(app: &mut HumanApp) -> RenderResult<()> {
@@ -581,20 +616,24 @@ pub fn sample_world() -> RenderResult<(World, RenderColumns)> {
         columns.insert_view(&mut world, e, sample.views[i].clone())?;
         i += 1;
     }
+    let e = world.spawn_empty();
+    columns.insert_environment(&mut world, e, sample.environment)?;
     Ok((world, columns))
 }
 
 pub fn selftest() -> RenderResult<usize> {
     let mut passed = 0usize;
 
-    // Manifest: five components, ids 400..=404, Component impls agree.
+    // Manifest: six components, ids 400..=405, Component impls agree.
     if RENDER_COMPONENTS.len() != RENDER_COMPONENT_COUNT
-        || RENDER_COMPONENT_COUNT != 5
+        || RENDER_COMPONENT_COUNT != 6
         || ExtractedPart::component_id() != RENDER_MESH_COMPONENT_ID
         || ExtractedMaterial::component_name() != "RenderMaterial"
         || ExtractedLight::component_id() != 402
         || ExtractedCamera::component_id() != 403
         || ExtractedView::component_id() != 404
+        || ExtractedEnvironment::component_id() != 405
+        || ExtractedEnvironment::component_name() != "RenderEnvironment"
     {
         return Err(RenderError::new("selftest: render component manifest wrong"));
     }
@@ -617,6 +656,53 @@ pub fn selftest() -> RenderResult<usize> {
         || scene.views[0].camera.as_str() != "hero"
     {
         return Err(RenderError::new("selftest: extract snapshot wrong"));
+    }
+    passed += 1;
+
+    // Environment singleton (GPU_EVAL 2.2): sample world states
+    // nothing; stating fog/background/exposure/bloom on the one
+    // RenderEnvironment entity extracts verbatim; a second
+    // environment entity is loud dual truth; removing the one
+    // entity returns to defaults (nothing stated).
+    if scene.environment != ExtractedEnvironment::defaults() {
+        return Err(RenderError::new("selftest: sample environment stated"));
+    }
+    let env_entities = query_entities(&world, RENDER_ENVIRONMENT_COMPONENT_ID)?;
+    if env_entities.len() != 1 {
+        return Err(RenderError::new("selftest: environment entity count wrong"));
+    }
+    columns.insert_environment(&mut world, env_entities[0], ExtractedEnvironment {
+        fog_sigma: Some(0.08),
+        fog_height: Some(3.0),
+        background: Some((0.05, 0.05, 0.08)),
+        background_strength: Some(0.5),
+        exposure: Some(-0.3),
+        bloom: Some(0.15),
+    })?;
+    let scene_env = extract_scene(&world, &columns, 8)?;
+    if scene_env.environment.fog_sigma != Some(0.08)
+        || scene_env.environment.fog_height != Some(3.0)
+        || scene_env.environment.background != Some((0.05, 0.05, 0.08))
+        || scene_env.environment.background_strength != Some(0.5)
+        || scene_env.environment.exposure != Some(-0.3)
+        || scene_env.environment.bloom != Some(0.15)
+    {
+        return Err(RenderError::new("selftest: environment extract wrong"));
+    }
+    passed += 1;
+    let second = world.spawn_empty();
+    columns.insert_environment(
+        &mut world, second, ExtractedEnvironment::defaults())?;
+    if extract_scene(&world, &columns, 9).is_ok() {
+        return Err(RenderError::new(
+            "selftest: duplicate environment extract accepted"));
+    }
+    columns.remove_environment(&mut world, second)?;
+    columns.remove_environment(&mut world, env_entities[0])?;
+    let scene_none = extract_scene(&world, &columns, 10)?;
+    if scene_none.environment != ExtractedEnvironment::defaults() {
+        return Err(RenderError::new(
+            "selftest: environment-less extract not defaults"));
     }
     passed += 1;
 
@@ -717,7 +803,7 @@ pub fn selftest() -> RenderResult<usize> {
         return Err(RenderError::new("selftest: duplicate app registration accepted"));
     }
     if app.system_count(ScheduleLabel::Extract) != 1
-        || app.registered_names(Namespace::Component).len() != 5
+        || app.registered_names(Namespace::Component).len() != 6
         || app.registered_names(Namespace::Resource).len() != 1
     {
         return Err(RenderError::new("selftest: app registration wrong"));
