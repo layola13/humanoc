@@ -40,8 +40,12 @@ let () =
     (44., 60., 0.1) 0.;
   (* sun disk along bevy sun dir (1,0.4,0) -> humanoc
      (0.928,0,0.371), placed low so the disk stays in frame *)
+  (* detail B: layered sun glow (outer glow / halo / disk)
+     so the sun reads as a blooming disk, not a moon *)
+  Hb_geometry.sphere_scene (path "sun_glow.glb") (21., 0., 5.6)
+    0.55 32 24;
   Hb_geometry.sphere_scene (path "sun_halo.glb") (20., 0., 5.6)
-    0.34 32 24;
+    0.28 32 24;
   Hb_geometry.sphere_scene (path "sun_disk.glb") (19.6, 0., 5.6)
     0.14 32 24;
   for k = 0 to 47 do
