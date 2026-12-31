@@ -253,7 +253,7 @@ let fixture_png text_opt =
      | None -> "")
   ^ png_chunk "IEND" ""
 
-let make_fixture base ~ppm ~marked_png ~ledger_line =
+let make_fixture base ~ppm ~marked_png ~ledger_line ~fastpl_reject =
   ignore (Sys.command ("rm -rf " ^ Filename.quote base));
   mkdir_p (Filename.concat base "preview/png");
   mkdir_p (Filename.concat base "docs");
@@ -273,23 +273,29 @@ let make_fixture base ~ppm ~marked_png ~ledger_line =
   write_file (Filename.concat base "preview/index.html") "<html>\n";
   write_file (Filename.concat base "preview/examples_list.txt") "fog\n";
   write_file (Filename.concat base "tools/humanoc.ml")
-    "gpu --out must not land in preview/ build/gpu-clear.ppm\n"
+    ("gpu --out must not land in preview/ build/gpu-clear.ppm\n"
+     ^ if fastpl_reject then
+         "reject_gpu_preview_out ~what:\"FASTPL\" out_dir\n"
+       else "")
 
 let selftest () =
   let base =
     Printf.sprintf "/tmp/gpu_truth_guard_selftest_%d" (Unix.getpid ())
   in
   let cases =
-    [ ("clean fixture passes", false, false, "", 0);
-      ("PPM in preview fires", true, false, "", 1);
-      ("GPU-marked PNG text fires", false, true, "", 1);
+    [ ("clean fixture passes", false, false, "", true, 0);
+      ("PPM in preview fires", true, false, "", true, 1);
+      ("GPU-marked PNG text fires", false, true, "", true, 1);
       ("GPU-credited ledger line fires", false, false,
-       "| fog | 90 | swiftshader frame |", 1) ]
+       "| fog | 90 | swiftshader frame |", true, 1);
+      ("fastpl preview rejection missing fires", false, false,
+       "", false, 1) ]
   in
   let failed = ref 0 in
   List.iter
-    (fun (name, ppm, marked, ledger, expect) ->
-       make_fixture base ~ppm ~marked_png:marked ~ledger_line:ledger;
+    (fun (name, ppm, marked, ledger, fastpl_reject, expect) ->
+       make_fixture base ~ppm ~marked_png:marked ~ledger_line:ledger
+         ~fastpl_reject;
        let (v, _, _, _) = run base in
        let ok = List.length v = expect in
        Printf.printf "selftest %-32s violations=%d expect=%d %s\n%!"
@@ -302,7 +308,7 @@ let selftest () =
     prerr_endline "gpu_truth_guard selftest: FAIL";
     exit 1
   end;
-  print_endline "gpu_truth_guard selftest: ok (4/4)"
+  print_endline "gpu_truth_guard selftest: ok (5/5)"
 
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
