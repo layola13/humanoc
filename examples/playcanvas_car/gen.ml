@@ -19,7 +19,14 @@
    2026-12-31), material sweep animation, door/clamshell
    hinge animation, cabin camera flight, idle orbit
    input, env-atlas box-projected IBL (area strip lights
-   compensate), volumetric headlight beams (fog would
+   compensate; global environment declaration in main.rt:
+   showroom envAtlas, skyboxIntensity 2.6, roomBox centre
+   (0,2.5,0) half (9,2.5,11) y-up -> environment=
+   showroom:2.6:0,0,2.5:9,11,2.5 bob z-up, single source
+   for the fast/GPU env pass, never shader-hardcoded;
+   Floor metalness 0.7 / PlatformTop 0.85 upstream are
+   written by the showroom material patch below),
+   volumetric headlight beams (fog would
    haze the room; spot headlights only), iridescence /
    material variants switching (bob takes base variant).
    Run: (cd examples/playcanvas_car && ocaml gen.ml) *)

@@ -17,9 +17,15 @@
    ellipsoid eyes/cheeks, oriented softbox glow panels,
    floor slab. BLOCKED/compensation (PLAYCANVAS_EVAL.md):
    hop/squash/blink scale-translation no project channel
-   (clip yaw turn real); planar reflection -> traced metal
-   floor; env-atlas -> area fill; vertex gradient ->
-   gradient texture boxed; tonemap/vignette -> exposure.
+   (clip yaw turn real); planar reflection -> traced
+   dielectric floor (upstream gloss 0.93 metalness 0,
+   roughness 0.07, declared in main.rt); env-atlas ->
+   area fill, with the global environment declaration
+   (studio envAtlas, skyboxIntensity 0.25) in main.rt ->
+   environment=studio:0.25, single source for the
+   fast/GPU env pass, never shader-hardcoded; vertex
+   gradient -> gradient texture boxed; tonemap/vignette
+   -> exposure.
    Run: (cd examples/playcanvas_welcome && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/glb.ml";;
