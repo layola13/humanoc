@@ -190,7 +190,7 @@ light=point:-2,0,4:1,1,1:35:0
 light=area:0,-8,9:0,0,0:1,1,1:260:14,8
 |}
 
-let white = "1.0,1.0,1.0"
+let white = "0.9,0.9,0.9"
 let cell col row = (-4.2 +. 2.8 *. float col, 0., 2.9 -. 2.8 *. float row)
 
 let circle_pts centre u v r segs =
@@ -215,12 +215,12 @@ let () =
   let x = (1., 0., 0.) and y = (0., 1., 0.) and z = (0., 0., 1.) in
   (* row 0: cuboid, sphere, triangle, plane *)
   let c = cell 0 0 in
-  box_part "cuboid" c (2., 2., 1.) "plastic" "0.9,0.62,0.6";
+  box_part "cuboid" c (2., 2., 1.) "plastic" "0.92,0.93,0.95";
   outline_rect "cuboid_gizmo_front" (add c (0., -1.02, 0.)) x z 1. 0.5;
   outline_rect "cuboid_gizmo_top" (add c (0., 0., 0.52)) x y 1. 1.;
   let c = cell 1 0 in
   mesh_part "sphere_prim" (lathe c (sphere_profile 1. 16) 24)
-    "plastic" "0.55,0.7,0.95";
+    "plastic" "0.92,0.93,0.95";
   outline_circle "sphere_gizmo_xy" c x y 1.02;
   outline_circle "sphere_gizmo_xz" c x z 1.02;
   outline_circle "sphere_gizmo_yz" c y z 1.02;
@@ -228,18 +228,18 @@ let () =
   let tri_pts = List.map (fun p -> add c (bob p))
       [ (1., 0., 0.); (0., 1., 0.); (-1., 0., 0.) ] in
   let tri_mesh = tri_writer (match tri_pts with [ a; b; c ] -> (a, b, c) | _ -> failwith "triangle") in
-  mesh_part "triangle" tri_mesh "plastic" "0.95,0.8,0.45";
+  mesh_part "triangle" tri_mesh "plastic" "0.92,0.93,0.95";
   mesh_part "triangle_gizmo"
     (tube (List.map (fun p -> add p (0., -0.09, 0.)) tri_pts)
        0.014 8 true) "neon" white;
   let c = cell 3 0 in
-  box_part "plane" c (2., 2., 0.07) "plastic" "0.55,0.85,0.6";
+  box_part "plane" c (2., 2., 0.07) "plastic" "0.92,0.93,0.95";
   outline_rect "plane_gizmo" (add c (0., 0., 0.06)) x y 1. 1.;
   (* row 1: segment, polyline, capsule, cylinder *)
   let c = cell 0 1 in
   mesh_part "segment"
     (tube [ add c (-0.5, 0., -0.5); add c (0.5, 0., 0.5) ] 0.09 12 false)
-    "plastic" "0.9,0.6,0.85";
+    "plastic" "0.92,0.93,0.95";
   mesh_part "segment_gizmo"
     (tube [ add c (-0.5, -0.16, -0.5); add c (0.5, -0.16, 0.5) ]
        0.014 8 false) "neon" white;
@@ -248,7 +248,7 @@ let () =
       [ (-1., -0.5, -0.5); (0.5, 0.5, 0.); (-0.5, -0.5, 0.);
         (1., 0.5, 0.5) ] in
   mesh_part "polyline" (tube poly 0.09 12 false)
-    "plastic" "0.5,0.85,0.85";
+    "plastic" "0.92,0.93,0.95";
   mesh_part "polyline_gizmo"
     (tube (List.map (fun p -> add p (0., -0.18, 0.)) poly) 0.014 8 false)
     "neon" white;
@@ -259,20 +259,20 @@ let () =
       (0.5 *. cos a, cz +. 0.5 *. sin a)) in
     arc (-0.5) (-.pi /. 2.) @ arc 0.5 0. in
   mesh_part "capsule" (lathe c capsule_profile 24)
-    "plastic" "0.92,0.68,0.5";
+    "plastic" "0.92,0.93,0.95";
   outline_circle "capsule_gizmo_mid" c x y 0.52;
   outline_circle "capsule_gizmo_side" c x z 1.02;
   let c = cell 3 1 in
   mesh_part "cylinder"
     (lathe c [ (0., -0.5); (0.5, -0.5); (0.5, 0.5); (0., 0.5) ] 24)
-    "plastic" "0.6,0.65,0.95";
+    "plastic" "0.92,0.93,0.95";
   outline_circle "cylinder_gizmo_top" (add c (0., 0., 0.5)) x y 0.52;
   outline_circle "cylinder_gizmo_bottom" (add c (0., 0., -0.5)) x y 0.52;
   (* row 2: cone, frustum, torus, tetrahedron *)
   let c = cell 0 2 in
   mesh_part "cone"
     (lathe c [ (0., -0.5); (1., -0.5); (0., 0.5) ] 28)
-    "plastic" "0.9,0.55,0.7";
+    "plastic" "0.92,0.93,0.95";
   outline_circle "cone_gizmo_base" (add c (0., 0., -0.5)) x y 1.02;
   mesh_part "cone_gizmo_side"
     (tube [ add c (-1., 0., -0.5); add c (0., 0., 0.5);
@@ -280,7 +280,7 @@ let () =
   let c = cell 1 2 in
   mesh_part "conical_frustum"
     (lathe c [ (0., -0.5); (0.5, -0.5); (1., 0.5); (0., 0.5) ] 28)
-    "plastic" "0.65,0.88,0.55";
+    "plastic" "0.92,0.93,0.95";
   outline_circle "frustum_gizmo_top" (add c (0., 0., 0.5)) x y 1.02;
   outline_circle "frustum_gizmo_bottom" (add c (0., 0., -0.5)) x y 0.52;
   let c = cell 2 2 in
@@ -288,14 +288,14 @@ let () =
     let a = 2. *. pi *. float i /. 16. in
     (0.75 +. 0.25 *. cos a, 0.25 *. sin a)) in
   mesh_part "torus" (lathe c torus_profile 32)
-    "plastic" "0.5,0.78,0.95";
+    "plastic" "0.92,0.93,0.95";
   outline_circle "torus_gizmo_major" c x y 0.75;
   outline_circle "torus_gizmo_outer" c x y 1.02;
   let c = cell 3 2 in
   let tet = List.map (fun p -> add c (bob p))
       [ (-1., 0., 0.); (1., 0., 0.); (0., 0., -1.67); (0., 1.67, -0.5) ] in
   let tet_mesh = tet_writer tet in
-  mesh_part "tetrahedron" tet_mesh "plastic" "0.95,0.78,0.5";
+  mesh_part "tetrahedron" tet_mesh "plastic" "0.92,0.93,0.95";
   let tet_edges = [ (0,1); (0,2); (0,3); (1,2); (1,3); (2,3) ] in
   List.iteri (fun i (a, b) ->
     mesh_part (Printf.sprintf "tetrahedron_gizmo_%d" i)
