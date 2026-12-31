@@ -29,7 +29,12 @@
    gen.ml + <name>.humanoc (flagships: 3d_scene, cornell,
    bloom_3d). Steps, each fail-loud with the child's output:
      1. rattle build --unproved the example crate (deps hb_ecs,
-        hb_app, hb_plugins_bob, hb_example_host) to
+        hb_app, hb_plugins_bob, hb_example_host; the two
+        PlayCanvas demos playcanvas_welcome / playcanvas_car
+        additionally link the seven hb_pc_* crates, same specs
+        as tools/build.ml, so their main.rt can truly call the
+        PlayCanvas framework/material/asset/post/renderer
+        surface -- docs/PC_DEMOS.md G0) to
         build/examples_rattle/<name>/<name>
      2. run it: HumanApp Startup spawns ECS entities, Extract
         system writes build/examples_rattle/<name>/<name>.humanoc
@@ -368,7 +373,32 @@ let () =
   let binary = Filename.concat out_dir name in
   (* crate names must be identifiers: 3d_scene -> ex_3d_scene *)
   let crate = "ex_" ^ name in
-  (* 1. Rattle build, proofs skipped, serial = low concurrency. *)
+  (* 1. Rattle build, proofs skipped, serial = low concurrency.
+     PlayCanvas demos only: link the seven hb_pc_* crates
+     (specs mirror tools/build.ml; hb_pc_framework alone rides
+     hb_ecs/hb_app, the rest are core/std). Other examples keep
+     the lean graph so the 290-example render matrix does not
+     recompile the PlayCanvas surface per example. *)
+  let pc_example =
+    name = "playcanvas_welcome" || name = "playcanvas_car"
+  in
+  let pc_specs =
+    if pc_example then
+      [ "hb_pc_core=crates/hb_pc_core/src/lib.rt,core,std";
+        "hb_pc_graphics=crates/hb_pc_graphics/src/lib.rt,core,std";
+        "hb_pc_material=crates/hb_pc_material/src/lib.rt,core,std";
+        "hb_pc_renderer=crates/hb_pc_renderer/src/lib.rt,core,std";
+        "hb_pc_framework=crates/hb_pc_framework/src/lib.rt,core,std,hb_ecs,hb_app";
+        "hb_pc_asset=crates/hb_pc_asset/src/lib.rt,core,std";
+        "hb_pc_post=crates/hb_pc_post/src/lib.rt,core,std" ]
+    else []
+  in
+  let pc_deps =
+    if pc_example then
+      ",hb_pc_core,hb_pc_graphics,hb_pc_material,hb_pc_renderer,\
+       hb_pc_framework,hb_pc_asset,hb_pc_post"
+    else ""
+  in
   run
     ([ rattle; "build"; "--crate-name"; crate; "--output"; binary;
        "--unproved";
@@ -378,8 +408,10 @@ let () =
        "hb_ecs=crates/hb_ecs/src/lib.rt,core,std";
        "hb_app=crates/hb_app/src/lib.rt,core,std,hb_ecs";
        "hb_plugins_bob=crates/hb_plugins_bob/src/lib.rt,core,std";
-       "hb_example_host=examples_rattle/hb_example_host/src/lib.rt,core,std,hb_ecs,hb_app,hb_plugins_bob";
-       crate ^ "=" ^ main_rt ^ ",core,std,hb_ecs,hb_app,hb_example_host" ]);
+       "hb_example_host=examples_rattle/hb_example_host/src/lib.rt,core,std,hb_ecs,hb_app,hb_plugins_bob" ]
+    @ pc_specs
+    @ [ crate ^ "=" ^ main_rt
+        ^ ",core,std,hb_ecs,hb_app,hb_example_host" ^ pc_deps ]);
   if selftest then run [ binary; "--selftest" ];
   (* 2. Run the example: Startup spawn -> Extract system. *)
   let extracted = Filename.concat out_dir (name ^ ".humanoc") in
