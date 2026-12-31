@@ -32,6 +32,31 @@ examples_list/gallery 内，现将同一 bob 真渲染图
 `preview/png/human_expression.png` 并重建画廊，
 examples_list/gallery/index 三处同步至 291 例。
 
+画廊重建（2026-12-31 线8，现行计数）：examples 293 目录
+（条目 299 含 6 个根文件）、`png/` 292 张、缺图 1 例
+`gltf_gltf_extension_mesh_2d`（EXCLUDED 登记、无图）、
+孤儿 png 0；examples_list/gallery/index 由 291 例/290 图
+重建至 293 例/292 图，补登记 playcanvas_car /
+playcanvas_welcome 两例（图已在 png/、此前未入画廊），
+human 系 7 例（human/human_anim/human_expression/
+human_full/human_rig/human_skin/human_white）均已登记
+且有图。重建二次运行幂等（md5 不变）。skybox traced
+注册漂移已由协调者修复（skybox.humanoc/gen.ml 头注
+--fast 改 --no-fast --spp 2 对齐注册表），仓内直跑
+`ocaml tools/preview/gen_gallery.ml` 复验通过：
+292 png、1 missing / 293 examples、19 traced。
+残余缺口登记：human 系 7 张 +
+clothing 共 8 张 png 为 640×800 竖图（余 284 张
+854×480），与横图口径不符、待重渲（本轮禁改 png）；
+平铺 preview/*.png 13 张中 11 张为 png/ 例图的过期
+重复（md5 全异）、human_full_a/b 为 A/B 对照非例图，
+本表 11 处旧平铺链接已改指 png/ 现行图，平铺旧图
+待清理线处置；gallery 模板两处失效链接待模板线修：
+caption 的 `?model=<name>.glb`（preview/ 无 glb、
+gallery.html 不处理该参数）与 fail 例的
+`../examples_logs/<name>.export.log`（目录不存在），
+模板在 tools/preview/gallery_template.html、本轮未改。
+
 未评 60 例横图重渲与首批重做（2026-12-30 线8）：
 asset 18 + input 13 + window 14 + audio 8 + state 4 +
 time 3 共 60 例全部本地 bob 单帧 854×480 横图重渲入
@@ -345,21 +370,21 @@ workflow `case`（+ `docs/RENDER_CI.md` 表），缺一即漂移。
 ## 本地登记（main.rt 完成例）
 
 |---|---|---|
-| [parenting](../examples/parenting/) | ![parenting](parenting.png) | verify ok (2 parts, 1 lights) |
-| [pan_camera_controller](../examples/pan_camera_controller/) | ![pan_camera_controller](pan_camera_controller.png) | verify ok (7 parts, 1 lights) |
-| [pan_orbit_camera_cad](../examples/pan_orbit_camera_cad/) | ![pan_orbit_camera_cad](pan_orbit_camera_cad.png) | verify ok (10 parts, 2 lights) |
-| [picking_simple_picking](../examples/picking_simple_picking/) | ![picking_simple_picking](picking_simple_picking.png) | verify ok (7 parts, 1 lights) |
-| [rotate_environment_map](../examples/rotate_environment_map/) | ![rotate_environment_map](rotate_environment_map.png) | verify ok (11 parts, 2 lights) |
-| [reflection_probes](../examples/reflection_probes/) | ![reflection_probes](reflection_probes.png) | verify ok (5 parts, 2 lights) |
-| [render_to_texture](../examples/render_to_texture/) | ![render_to_texture](render_to_texture.png) | verify ok (13 parts, 1 lights) |
-| [asset_web_asset](../examples/asset_web_asset/) | ![asset_web_asset](asset_web_asset.png) | verify ok (4 parts, 2 lights) |
-| [blend_graph](../examples/blend_graph/) | ![blend_graph](blend_graph.png) | verify ok (18 parts, 2 lights) |
+| [parenting](../examples/parenting/) | ![parenting](png/parenting.png) | verify ok (2 parts, 1 lights) |
+| [pan_camera_controller](../examples/pan_camera_controller/) | ![pan_camera_controller](png/pan_camera_controller.png) | verify ok (7 parts, 1 lights) |
+| [pan_orbit_camera_cad](../examples/pan_orbit_camera_cad/) | ![pan_orbit_camera_cad](png/pan_orbit_camera_cad.png) | verify ok (10 parts, 2 lights) |
+| [picking_simple_picking](../examples/picking_simple_picking/) | ![picking_simple_picking](png/picking_simple_picking.png) | verify ok (7 parts, 1 lights) |
+| [rotate_environment_map](../examples/rotate_environment_map/) | ![rotate_environment_map](png/rotate_environment_map.png) | verify ok (11 parts, 2 lights) |
+| [reflection_probes](../examples/reflection_probes/) | ![reflection_probes](png/reflection_probes.png) | verify ok (5 parts, 2 lights) |
+| [render_to_texture](../examples/render_to_texture/) | ![render_to_texture](png/render_to_texture.png) | verify ok (13 parts, 1 lights) |
+| [asset_web_asset](../examples/asset_web_asset/) | ![asset_web_asset](png/asset_web_asset.png) | verify ok (4 parts, 2 lights) |
+| [blend_graph](../examples/blend_graph/) | ![blend_graph](png/blend_graph.png) | verify ok (18 parts, 2 lights) |
 | [3d_viewport_to_world](../examples/3d_viewport_to_world/) | ![3d_viewport_to_world](png/3d_viewport_to_world.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
 | [part_transforms](../examples/part_transforms/) | ![part_transforms](png/part_transforms.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
 | [human_white](../examples/human_white/) | ![human_white](png/human_white.png) | 整身白模单皮，本地 bob 单帧真渲染 verify ok；Action 无 MPFB 数据 |
 | [human_anim](../examples/human_anim/) | ![human_anim](png/human_anim.png) | 单皮 morph+骨骼 wave/walk 双 clip，本地 bob 真渲染 854x480 verify ok（2 parts, 2 lights, body watertight；Extract 等价 48 语义行，150 帧本地冒烟 verify ok）；显式权重 sidecar 导出、bob 导入 blocked（docs/tracks/line7-human-anim.md）；150 帧 Action verify 待 run |
-| [human_skin](../examples/human_skin/) | ![human_skin](human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
-| [human_expression](../examples/human_expression/) | ![human_expression](human_expression.png) | A smile / B anger 表情预设（眉/眼睑/唇联动 morph 在皮上）+眼球/牙/发三槽位地标贴合，本地 bob 真渲染 854x480 verify ok（27 parts, 2 lights, 全 watertight）；Action 150 帧 verify 待 run |
+| [human_skin](../examples/human_skin/) | ![human_skin](png/human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
+| [human_expression](../examples/human_expression/) | ![human_expression](png/human_expression.png) | A smile / B anger 表情预设（眉/眼睑/唇联动 morph 在皮上）+眼球/牙/发三槽位地标贴合，本地 bob 真渲染 854x480 verify ok（27 parts, 2 lights, 全 watertight）；Action 150 帧 verify 待 run |
 | [human_full](../examples/human_full/) | ![human_full](png/human_full.png) | 单皮+眼球/牙/头发槽位，`MPFB_DATA` 供给后 gen.ml + Extract 等价 ok（89 语义行），本地 bob 1.4 单帧真渲染 854x480 verify ok（26 parts, 2 lights）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
 
 shader_advanced 13 + math 4（扩评 75 例之二类）2026-12-30
@@ -462,9 +487,10 @@ PlayCanvas 新增线（2026-12-31）：playcanvas_welcome /
 playcanvas_car 两例（非 bevy 自有，2D UI 排除只做 3D）
 本地 bob 854×480 traced spp4 单帧入 png/（verify ok
 18/118 parts，Extract 等价 ok x2）；150 帧交 Action。
-welcome 90 恰线 ±5，car 89 未达线，残差见
-docs/SIMILARITY.md 非 bevy 节。画廊数据重建
-（gen_gallery.ml）被既有 skybox traced 注册漂移挡
-（registry 有 skybox、其 .humanoc 头无 --spp，非本线
-文件未碰），待该线修复后重建同步 examples_list/
-gallery/index。
+welcome 90 恰线 ±5，car 89→91 攻坚达线（2026-12-31
+线7，暖奶油面板渐变+地面砖反射+条灯入画），残差见
+docs/SIMILARITY.md 非 bevy 节。画廊数据已于
+2026-12-31 线8 重建同步 examples_list/gallery/index
+至 293 例/292 图（两例已登记）；skybox traced 注册
+漂移已修复、仓内直跑 gen_gallery.ml 复验通过，
+残余缺口见文首「画廊重建」段。

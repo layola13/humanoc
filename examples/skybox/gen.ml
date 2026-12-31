@@ -117,7 +117,7 @@ let () =
      # Regenerate: (cd examples/skybox && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/skybox/skybox.humanoc \\\n\
-     #     --out build/examples/skybox --fast --size 854x480 \\\n\
+     #     --out build/examples/skybox --no-fast --spp 2 --size 854x480 \\\n\
      #     --frames 150 --fps 30 --render skybox.gif\n\
      schema=humanoc-project/1\n\
      character_id=7\n\

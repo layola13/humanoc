@@ -40,10 +40,12 @@ let () =
         let cx = (float_of_int x *. 1.5) -. 6. in
         let card = Printf.sprintf "card_r%d_%d" row x in
         (* 180 deg about depth axis: cancels bob uv=true
-           vertical flip (residual: horizontal mirror) *)
+           vertical flip (residual: horizontal mirror).
+           Line6: card 1.0->1.12 (half 0.56) framing
+           compensation, cards read small at 854x480. *)
         Hb_geometry.obox_scene (path (card ^ ".glb")) (cx, y, 1.)
           ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.))
-          (0.5, 0.5, 0.02)
+          (0.56, 0.56, 0.02)
       done)
     [ (0, -2.); (1, 2.) ];
   Bevy_asset.fetch "assets/branding"
