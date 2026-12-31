@@ -426,33 +426,49 @@ let () =
   run_in_env example_dir gen_env [ "ocaml"; "gen.ml" ];
   let staged = ref 0 in
   let staged_assets = ref 0 in
-  Array.iter
-    (fun f ->
-      if
-        Filename.check_suffix f ".glb" || Filename.check_suffix f ".gltf"
-        || Filename.check_suffix f ".bin"
-      then begin
-        (* Loose glTF parts (preset=gltf) stage with their .bin
-           buffer; texture pictures stage below as assets. *)
-        copy_file (Filename.concat example_dir f) (Filename.concat out_dir f);
-        incr staged
-      end
-      else if
-        Filename.check_suffix f ".png" || Filename.check_suffix f ".hdr"
-        || Filename.check_suffix f ".jpeg"
-        || Filename.check_suffix f ".jpg"
-      then begin
-        (* texture= picture assets (gen.ml-generated or pinned-
-           fetched, never committed) stage beside the extract
-           like GLB parts, or the render's #hb-asset manifest
-           cannot find them. bob reads JPEG pictures (CMYK
-           excepted, bob/docs/FAQ.md); .ktx2 has no bob surface
-           and is deliberately not staged (blocked, registered
-           in docs/ASSET_AUDIT.md). *)
-        copy_file (Filename.concat example_dir f) (Filename.concat out_dir f);
-        incr staged_assets
-      end)
-    (Sys.readdir example_dir);
+  (* Stage recursively, preserving relative paths: asset= lines
+     may name subdirectory files (pan_orbit_camera_* stage
+     textures/AppC7_baseColor.jpeg, the PlaneEngine baseColor
+     sidecar; top-level-only staging left it behind and the
+     render died "asset source file not found", Action
+     run 213 four pan_orbit fails, line8 batch6). *)
+  let rec stage_dir rel =
+    Array.iter
+      (fun f ->
+        let rel_f = if rel = "" then f else Filename.concat rel f in
+        let src = Filename.concat example_dir rel_f in
+        if Sys.is_directory src then stage_dir rel_f
+        else if
+          Filename.check_suffix f ".glb" || Filename.check_suffix f ".gltf"
+          || Filename.check_suffix f ".bin"
+        then begin
+          (* Loose glTF parts (preset=gltf) stage with their .bin
+             buffer; texture pictures stage below as assets. *)
+          let dst = Filename.concat out_dir rel_f in
+          ignore (Sys.command ("mkdir -p " ^ Filename.quote (Filename.dirname dst)));
+          copy_file src dst;
+          incr staged
+        end
+        else if
+          Filename.check_suffix f ".png" || Filename.check_suffix f ".hdr"
+          || Filename.check_suffix f ".jpeg"
+          || Filename.check_suffix f ".jpg"
+        then begin
+          (* texture= picture assets (gen.ml-generated or pinned-
+             fetched, never committed) stage beside the extract
+             like GLB parts, or the render's #hb-asset manifest
+             cannot find them. bob reads JPEG pictures (CMYK
+             excepted, bob/docs/FAQ.md); .ktx2 has no bob surface
+             and is deliberately not staged (blocked, registered
+             in docs/ASSET_AUDIT.md). *)
+          let dst = Filename.concat out_dir rel_f in
+          ignore (Sys.command ("mkdir -p " ^ Filename.quote (Filename.dirname dst)));
+          copy_file src dst;
+          incr staged_assets
+        end)
+      (Sys.readdir (Filename.concat example_dir rel))
+  in
+  stage_dir "";
   Printf.printf "staged %d GLB parts + %d texture assets beside %s\n%!"
     !staged !staged_assets extracted;
   (* 5. Real bob render of the extracted project, 480p 5 s. *)
