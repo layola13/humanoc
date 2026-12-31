@@ -145,6 +145,9 @@ let build_crate (name, root, deps, is_lib) =
                "package_verify.rt"; "package_frame.rt";
                "package_fog_shader.rt"; "fog_package.rt";
                "fog_package_chain.rt"; "fog_package_frame.rt";
+               "fog_package_shadow.rt";
+               "fog_shadow_producer/multi.rt";
+               "package_surface_shadow.rt";
                "sys/pipeline_types.rt" ])
   in
   if not stale then

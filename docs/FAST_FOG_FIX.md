@@ -367,3 +367,28 @@ shader 既登记残余）+ 真被照亮的雾；峰 188.84 vs bob
 159.46 同源（表面 Reinhard vs Tony、sun 表面无遮挡）。
 这两项在表面/HDR 线，不许用降 σ、降 shadowIntensity
 或关 TAA 凑（§6 总验收口径不变）。
+## 9. 表面 shadow 落地（线1，2026-12-31 实测）
+
+§2 的 atlas 此前只喂 march，表面直接光仍无遮挡：
+volumetric_fog 包帧左墙/地板整片白爆、无窗格光斑
+（用户追加验收点）。现 MRT 表面 fragment 同采样
+producer atlas（binding2 atlas + binding3
+SurfaceShadow uniform，producer Y-up VP 逐灯、
+3×3 PCF、normal offset 约 1.5 texel 防 acne、
+intensity 1.0、ambient/emissive 不遮；
+package_surface_shadow.rt + package_fog_shader.rt）。
+SwiftShader 同包同机位实测（427×240）：单加表面
+shadow 时帧均值 94.3→50.7 字节、左墙区均值
+192.8→26.6、地板出现与 bob 同位置的窗格光斑阵列
+（目检对比图仓外）；与 §8 光柱校准叠加后均值
+36.4、左墙 21.1、光斑仍清晰但整体偏暗（bob
+traced 预览 73.4）——§8 的 ambient/系数是在无
+表面 shadow 的帧上调的，按 §0 顺序应在 shadow
+接通后重扫 gain/albedo 登记，不在此调 σ 凑亮。
+σ 双闭式误差 0.24/0.25 字节不回退、截断分离
+10.1 vs 预测 10.3、selftest 525。
+残余：plain 非雾包帧表面仍无 shadow（producer/
+descriptor 链未接）；omni point 灯表面不遮（同
+march 口径）；spot 宽锥 slot 分辨率低、光斑边缘
+靠 PCF 软化。bob traced 仍唯一验收真相，fast 帧
+不进 preview/台账/verify。

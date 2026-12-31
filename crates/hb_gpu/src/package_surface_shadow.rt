@@ -1,0 +1,547 @@
+// hb_gpu::package_surface_shadow — surface shadow term
+// for the scene-package draw (line1, 2026-12-31): the
+// producer shadow atlas (fog_package_shadow plan, already
+// rendered before the geometry pass in fog_package_frame)
+// sampled in the package fragment per light, so direct
+// light is occluded on walls/floor and window-slit light
+// patches land on the floor instead of the whole hall
+// interior reading sun-lit (docs/FAST_FOG_FIX.md section
+// 2: shadowIntensity 1.0, casters shape the light; the
+// march tap alone cannot darken the surface term).
+//
+// Frame trap (same as fog_package_shadow): the surface
+// fragment's v_world is glTF Y-up, so this uniform carries
+// producer_view_proj (clip = VP * p_yup), NOT the march
+// contract's Z-up shadow.view_proj. The two give identical
+// clip positions only under their own input frames;
+// swapping them shadows the wrong place (selftest pins
+// the Y-up form against a synthetic atlas).
+//
+// Uniform contract (set0, package_fog_shader MRT fragment):
+//   binding2: D32 shadow atlas, comparison sampler
+//     (LESS_OR_EQUAL, nearest; same image/sampler the
+//     march binds at its binding2).
+//   binding3: SurfaceShadow uniform, std140:
+//     vec4 atlas_params @0 (width, height, bias, 0)
+//     SurfLight lights[16] @16, stride 96:
+//       mat4 producer_view_proj @+0
+//       vec4 slot @+64 (uv offset xy, uv scale zw)
+//       vec4 ctrl @+80 (enabled, intensity,
+//                       normal_offset_m, 0)
+//   16 entries match the scene uniform light cap; the
+//   shadow plan itself refuses >8 lights, entries past
+//   the plan (and every non-enabled disposition: point/
+//   area omni, shadow=false, no casters) pack enabled=0
+//   and the fragment returns visibility exactly 1 for
+//   them — named degradation, never a fabricated cone.
+//
+// Fragment form (package_fog_shader header has the GLSL):
+// per light, atten *= visibility where visibility is a
+// 3x3 PCF (1-texel taps, clamped inside the slot inset
+// half a texel) of comparison samples at
+// p = v_world + n * normal_offset_m, ref = ndc.z - bias,
+// outside-frustum/behind = lit, mixed
+// 1-intensity+intensity*pcf. Normal offset is the
+// surface acne guard (the march has no normal and uses
+// bias only): ~1.5 shadow texels in world units, derived
+// per light below and capped, so a floor texel does not
+// shadow itself while a roof/slat texel still occludes
+// the floor point behind it. Ambient/background and
+// emissive terms are NOT shadowed (only the per-light
+// direct atten, diffuse+specular together).
+//
+// bob traced remains the sole acceptance truth; this
+// fast frame enters no preview/ledger/verify.
+
+use crate::fog_package_shadow::{
+    PackageLightShadow, PackageShadowDisposition, PackageShadowPlan,
+};
+use crate::fog_shadow::project;
+
+/// Descriptor bindings in the package geometry set0:
+/// 0 MVP (vertex), 1 scene uniform, 2 shadow atlas,
+/// 3 this uniform.
+pub const SURFACE_SHADOW_ATLAS_BINDING: u32 = 2;
+pub const SURFACE_SHADOW_UNIFORM_BINDING: u32 = 3;
+/// Scene-uniform light cap; uniform array size.
+pub const SURFACE_SHADOW_MAX_LIGHTS: usize = 16;
+pub const SURFACE_SHADOW_LIGHT_BYTES: usize = 96;
+pub const SURFACE_SHADOW_UNIFORM_BYTES: usize =
+    16 + SURFACE_SHADOW_MAX_LIGHTS * SURFACE_SHADOW_LIGHT_BYTES;
+pub const OFF_SURF_ATLAS_PARAMS: usize = 0;
+pub const OFF_SURF_LIGHTS: usize = 16;
+
+/// Normal-offset cap/floor in metres: below 5mm acne
+/// returns on grazing floors; above 5cm patches leak
+/// visibly past slat edges (peter-panning).
+pub const NORMAL_OFFSET_MIN_M: f32 = 0.005;
+pub const NORMAL_OFFSET_MAX_M: f32 = 0.05;
+
+/// World-space size of one shadow texel for this light,
+/// from the plan's fit: sun ortho spans 2*half_height
+/// over the slot height; spot perspective spans
+/// 2*tan(fov/2)*d over the slot height at the geometric
+/// mean caster depth d = sqrt(near*far) (per-pixel depth
+/// would be exact, the uniform carries one offset; the
+/// cap bounds the error at both ends).
+pub fn normal_offset_m(
+    plan: &PackageShadowPlan,
+    entry: &PackageLightShadow,
+) -> f32 {
+    if entry.disposition != PackageShadowDisposition::Enabled {
+        return 0.0;
+    }
+    let slot_h_px = (plan.atlas.height as f64
+        * entry.shadow.slot[3] as f64)
+        .max(1.0);
+    let texel_m = if entry.half_height_m > 0.0 {
+        2.0 * entry.half_height_m / slot_h_px
+    } else if entry.fov_deg > 0.0 {
+        let d = (entry.near_m.max(1.0e-3)
+            * entry.far_m.max(entry.near_m.max(1.0e-3)))
+        .sqrt();
+        2.0 * (entry.fov_deg * std::f64::consts::PI / 360.0).tan()
+            * d
+            / slot_h_px
+    } else {
+        0.0
+    };
+    let off = (1.5 * texel_m) as f32;
+    if off < NORMAL_OFFSET_MIN_M {
+        NORMAL_OFFSET_MIN_M
+    } else if off > NORMAL_OFFSET_MAX_M {
+        NORMAL_OFFSET_MAX_M
+    } else {
+        off
+    }
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+/// Pack the binding3 uniform from the shadow plan.
+/// Disabled entries keep identity VP / full slot /
+/// enabled=0 (the fragment still evaluates the tap
+/// branchlessly and selects visibility 1).
+pub fn pack_surface_shadow_uniform(
+    plan: &PackageShadowPlan,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; SURFACE_SHADOW_UNIFORM_BYTES];
+    put_f32(&mut buf, OFF_SURF_ATLAS_PARAMS, plan.atlas.width as f32);
+    put_f32(
+        &mut buf,
+        OFF_SURF_ATLAS_PARAMS + 4,
+        plan.atlas.height as f32,
+    );
+    put_f32(&mut buf, OFF_SURF_ATLAS_PARAMS + 8, plan.atlas.bias);
+    let mut i = 0usize;
+    while i < SURFACE_SHADOW_MAX_LIGHTS {
+        let base = OFF_SURF_LIGHTS + i * SURFACE_SHADOW_LIGHT_BYTES;
+        // Identity VP + full slot default (disabled form).
+        put_f32(&mut buf, base, 1.0);
+        put_f32(&mut buf, base + 20, 1.0);
+        put_f32(&mut buf, base + 40, 1.0);
+        put_f32(&mut buf, base + 60, 1.0);
+        put_f32(&mut buf, base + 64 + 8, 1.0);
+        put_f32(&mut buf, base + 64 + 12, 1.0);
+        if i < plan.lights.len() {
+            let entry = &plan.lights[i];
+            if entry.disposition
+                == PackageShadowDisposition::Enabled
+            {
+                let mut k = 0usize;
+                while k < 16 {
+                    put_f32(
+                        &mut buf,
+                        base + k * 4,
+                        entry.producer_view_proj[k],
+                    );
+                    k += 1;
+                }
+                let mut k = 0usize;
+                while k < 4 {
+                    put_f32(
+                        &mut buf,
+                        base + 64 + k * 4,
+                        entry.shadow.slot[k],
+                    );
+                    k += 1;
+                }
+                put_f32(&mut buf, base + 80, 1.0);
+                put_f32(
+                    &mut buf,
+                    base + 84,
+                    entry.shadow.intensity,
+                );
+                put_f32(
+                    &mut buf,
+                    base + 88,
+                    normal_offset_m(plan, entry),
+                );
+            }
+        }
+        i += 1;
+    }
+    buf
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// CPU mirror of the fragment visibility for one light:
+/// normal-offset point (Y-up), producer VP projection,
+/// 3x3 PCF comparison taps clamped inside the slot,
+/// bias, intensity mix; disabled/outside = exactly 1.
+/// `depths` is the atlas texel slice (row-major f32),
+/// nearest texel like the comparison sampler.
+pub fn surface_visibility(
+    plan: &PackageShadowPlan,
+    light: usize,
+    depths: &[f32],
+    point_yup: [f32; 3],
+    normal_yup: [f32; 3],
+) -> f32 {
+    if light >= plan.lights.len() {
+        return 1.0;
+    }
+    let entry = &plan.lights[light];
+    if entry.disposition != PackageShadowDisposition::Enabled {
+        return 1.0;
+    }
+    let off = normal_offset_m(plan, entry);
+    let p = [
+        point_yup[0] + normal_yup[0] * off,
+        point_yup[1] + normal_yup[1] * off,
+        point_yup[2] + normal_yup[2] * off,
+    ];
+    let (uv, depth) = match project(&entry.producer_view_proj, p) {
+        Some(v) => v,
+        None => return 1.0,
+    };
+    let slot = entry.shadow.slot;
+    let aw = plan.atlas.width as f32;
+    let ah = plan.atlas.height as f32;
+    let base = [slot[0] + uv[0] * slot[2], slot[1] + uv[1] * slot[3]];
+    let lo = [slot[0] + 0.5 / aw, slot[1] + 0.5 / ah];
+    let hi = [
+        slot[0] + slot[2] - 0.5 / aw,
+        slot[1] + slot[3] - 0.5 / ah,
+    ];
+    let ref_depth = depth - plan.atlas.bias;
+    let mut sum = 0.0f32;
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let tap = [
+                clamp_f32(base[0] + dx as f32 / aw, lo[0], hi[0]),
+                clamp_f32(base[1] + dy as f32 / ah, lo[1], hi[1]),
+            ];
+            let ix = ((tap[0] * aw) as u32).min(plan.atlas.width - 1);
+            let iy = ((tap[1] * ah) as u32).min(plan.atlas.height - 1);
+            let stored =
+                depths[(iy * plan.atlas.width + ix) as usize];
+            if ref_depth <= stored {
+                sum += 1.0;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let pcf = sum / 9.0;
+    1.0 - entry.shadow.intensity + entry.shadow.intensity * pcf
+}
+
+/// Pure selftest (no device): uniform layout pins,
+/// normal-offset derivation/caps, and the visibility
+/// mirror on a synthetic atlas (occluded floor point,
+/// lit patch point, disabled light, outside frustum,
+/// PCF edge partial, Y-up frame trap).
+pub fn selftest() -> Result<usize, String> {
+    use crate::fog_package_shadow::{
+        resolve_package_shadow, PackageShadowConfig,
+    };
+    use crate::scene_package::{
+        GpuScenePackage, SceneAlphaMode, SceneCamera,
+        SceneEnvironment, SceneLight, SceneLightKind, SceneMaterial,
+        ScenePart, SceneView,
+    };
+    fn check(ok: bool, what: &str) -> Result<(), String> {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "hb_gpu surface shadow selftest failed: {}",
+                what
+            ))
+        }
+    }
+    fn f32_at(buf: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+        ])
+    }
+    // Hall-like package: sun above, caster box (roof/slat
+    // stand-in) over half the floor, point light omni.
+    let sun = SceneLight {
+        name: String::from("sun"),
+        kind: SceneLightKind::Sun,
+        at: (0.0, 10.0, 0.0),
+        look: Some((0.0, 0.0, 0.0)),
+        color: (1.0, 1.0, 1.0),
+        power: 55.0,
+        size: 0.0,
+        angle_deg: None,
+        blend: None,
+        range: None,
+        shadow: true,
+    };
+    let point = SceneLight {
+        name: String::from("point"),
+        kind: SceneLightKind::Point,
+        at: (0.0, 2.0, 0.0),
+        look: None,
+        color: (1.0, 0.0, 0.0),
+        power: 5.0,
+        size: 0.0,
+        angle_deg: None,
+        blend: None,
+        range: None,
+        shadow: true,
+    };
+    let part = |name: &str, lo: (f64, f64, f64), hi: (f64, f64, f64)| {
+        ScenePart {
+            name: String::from(name),
+            file: String::from("x.glb"),
+            node: None,
+            material: String::from("m"),
+            translation: (0.0, 0.0, 0.0),
+            rotation_deg: (0.0, 0.0, 0.0),
+            scale: (1.0, 1.0, 1.0),
+            center: (
+                (lo.0 + hi.0) * 0.5,
+                (lo.1 + hi.1) * 0.5,
+                (lo.2 + hi.2) * 0.5,
+            ),
+            bounds_min: lo,
+            bounds_max: hi,
+            visible: true,
+            cast_shadow: true,
+            lod: 0,
+        }
+    };
+    let package = GpuScenePackage {
+        frame_id: 1,
+        views: vec![SceneView {
+            name: String::from("main"),
+            camera: String::from("cam"),
+            width: 854,
+            height: 480,
+            clear_color: (0.0, 0.0, 0.0),
+        }],
+        cameras: vec![SceneCamera {
+            name: String::from("cam"),
+            at: (0.0, 2.0, 5.0),
+            look: (0.0, 1.0, 0.0),
+            fov_deg: 40.0,
+            ortho: false,
+            active: true,
+        }],
+        lights: vec![sun, point],
+        materials: vec![SceneMaterial {
+            name: String::from("m"),
+            preset: String::from(""),
+            base_color: (1.0, 1.0, 1.0),
+            alpha: 1.0,
+            alpha_mode: SceneAlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            metallic: None,
+            roughness: None,
+            double_sided: false,
+        }],
+        parts: vec![
+            part("floor", (-3.0, 0.0, -3.0), (3.0, 0.1, 3.0)),
+            part("roof", (-3.0, 3.0, -3.0), (0.0, 3.2, 3.0)),
+        ],
+        environment: SceneEnvironment {
+            fog_sigma: Some(0.08),
+            fog_height: None,
+            background: None,
+            background_strength: None,
+            exposure: None,
+            bloom: None,
+        },
+    };
+    let cfg = PackageShadowConfig::defaults();
+    let plan = resolve_package_shadow(&package, &cfg)?;
+    let mut n = 0usize;
+    check(
+        plan.lights[0].disposition
+            == PackageShadowDisposition::Enabled
+            && plan.lights[1].disposition
+                == PackageShadowDisposition::OmniNoCubeSlot,
+        "sun enabled, point omni disposition",
+    )?;
+    n += 1;
+    let buf = pack_surface_shadow_uniform(&plan);
+    check(
+        buf.len() == SURFACE_SHADOW_UNIFORM_BYTES
+            && SURFACE_SHADOW_UNIFORM_BYTES == 1552
+            && SURFACE_SHADOW_ATLAS_BINDING == 2
+            && SURFACE_SHADOW_UNIFORM_BINDING == 3,
+        "uniform size/binding pins",
+    )?;
+    n += 1;
+    check(
+        f32_at(&buf, 0) == plan.atlas.width as f32
+            && f32_at(&buf, 4) == plan.atlas.height as f32
+            && f32_at(&buf, 8) == plan.atlas.bias,
+        "atlas_params packed",
+    )?;
+    n += 1;
+    // Light 0: producer VP verbatim (Y-up), slot, ctrl.
+    let mut vp_ok = true;
+    let mut k = 0usize;
+    while k < 16 {
+        if f32_at(&buf, OFF_SURF_LIGHTS + k * 4)
+            != plan.lights[0].producer_view_proj[k]
+        {
+            vp_ok = false;
+        }
+        k += 1;
+    }
+    check(vp_ok, "producer VP packed verbatim")?;
+    n += 1;
+    check(
+        f32_at(&buf, OFF_SURF_LIGHTS + 80) == 1.0
+            && f32_at(&buf, OFF_SURF_LIGHTS + 84) == 1.0
+            && f32_at(&buf, OFF_SURF_LIGHTS + 88)
+                == normal_offset_m(&plan, &plan.lights[0]),
+        "enabled/intensity/normal-offset ctrl packed",
+    )?;
+    n += 1;
+    // Light 1 (omni) + light 15 (past plan): disabled form.
+    check(
+        f32_at(&buf, OFF_SURF_LIGHTS + 96 + 80) == 0.0
+            && f32_at(&buf, OFF_SURF_LIGHTS + 15 * 96 + 80) == 0.0
+            && f32_at(&buf, OFF_SURF_LIGHTS + 15 * 96) == 1.0,
+        "omni/past-plan entries disabled identity",
+    )?;
+    n += 1;
+    let off = normal_offset_m(&plan, &plan.lights[0]);
+    check(
+        off >= NORMAL_OFFSET_MIN_M && off <= NORMAL_OFFSET_MAX_M,
+        "normal offset within caps",
+    )?;
+    n += 1;
+    // Synthetic atlas: clear (depth 1) except the sun
+    // slot texels covering x<0 floor are occluded by a
+    // closer stored depth. Build it from the projection
+    // itself: sample grid points, mark texels whose
+    // floor point is under the roof half.
+    let w = plan.atlas.width as usize;
+    let h = plan.atlas.height as usize;
+    let mut depths = vec![1.0f32; w * h];
+    let slot = plan.lights[0].shadow.slot;
+    let mut gy = 0usize;
+    while gy < 64 {
+        let mut gx = 0usize;
+        while gx < 64 {
+            // Floor points across the hall, y=0.1 top.
+            let px = -2.9 + gx as f32 * (5.8 / 63.0);
+            let pz = -2.9 + gy as f32 * (5.8 / 63.0);
+            if px < -0.2 {
+                if let Some((uv, d)) = project(
+                    &plan.lights[0].producer_view_proj,
+                    [px, 0.1 + off, pz],
+                ) {
+                    let tx = ((slot[0] + uv[0] * slot[2])
+                        * plan.atlas.width as f32)
+                        as usize;
+                    let ty = ((slot[1] + uv[1] * slot[3])
+                        * plan.atlas.height as f32)
+                        as usize;
+                    // Stored occluder depth: roof is closer
+                    // to the sun, so smaller NDC depth.
+                    let occ = (d - 0.2).max(0.0);
+                    let mut yy = ty.saturating_sub(8);
+                    while yy <= (ty + 8).min(h - 1) {
+                        let mut xx = tx.saturating_sub(8);
+                        while xx <= (tx + 8).min(w - 1) {
+                            if depths[yy * w + xx] > occ {
+                                depths[yy * w + xx] = occ;
+                            }
+                            xx += 1;
+                        }
+                        yy += 1;
+                    }
+                }
+            }
+            gx += 1;
+        }
+        gy += 1;
+    }
+    let up = [0.0f32, 1.0, 0.0];
+    let under_roof =
+        surface_visibility(&plan, 0, &depths, [-1.5, 0.1, 0.0], up);
+    let in_patch =
+        surface_visibility(&plan, 0, &depths, [1.5, 0.1, 0.0], up);
+    check(under_roof == 0.0, "floor under roof fully shadowed")?;
+    n += 1;
+    check(in_patch == 1.0, "floor light patch fully lit")?;
+    n += 1;
+    check(
+        surface_visibility(&plan, 1, &depths, [-1.5, 0.1, 0.0], up)
+            == 1.0,
+        "omni point light unshadowed exactly",
+    )?;
+    n += 1;
+    check(
+        surface_visibility(&plan, 0, &depths, [100.0, 0.1, 0.0], up)
+            == 1.0,
+        "outside frustum lit",
+    )?;
+    n += 1;
+    // Clear atlas: everything lit (no casters rendered).
+    let clear = vec![1.0f32; w * h];
+    check(
+        surface_visibility(&plan, 0, &clear, [-1.5, 0.1, 0.0], up)
+            == 1.0,
+        "clear atlas lit",
+    )?;
+    n += 1;
+    // Frame trap: the march (Z-up) VP on the same Y-up
+    // floor point must not reproduce the patch result —
+    // if it did, the two frames would be interchangeable
+    // and this module could have packed the wrong one.
+    let march_uv = project(
+        &plan.lights[0].shadow.view_proj,
+        [1.5, 0.1 + off, 0.0],
+    );
+    let yup_uv = project(
+        &plan.lights[0].producer_view_proj,
+        [1.5, 0.1 + off, 0.0],
+    );
+    check(
+        march_uv != yup_uv && yup_uv.is_some(),
+        "producer Y-up VP distinct from march Z-up VP",
+    )?;
+    n += 1;
+    Ok(n)
+}
