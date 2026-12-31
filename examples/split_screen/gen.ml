@@ -399,24 +399,67 @@ let () =
          ((nx +. (if qx = 0 then -1. else 1.)) /. 2.,
           (ny +. (if qy = 0 then 1. else -1.)) /. 2.)
        in
+       (* One watertight prism part per polygon (line4
+          Action fix, run 256: flat colour-group parts
+          failed bob verify-check "part is not
+          watertight", q0_plane first; groups also had
+          pieces != 1). Front face unchanged at depth d;
+          back face at d+2 along the same camera rays, so
+          the silhouette from the main camera is identical
+          and sides are edge-on. Polygon oriented CCW in
+          NDC (consistent winding, bob volume > 0);
+          degenerate clipped polygons are dropped. *)
        let emit_p preset name color d polys =
-         let verts = ref [] and tris = ref [] in
+         let idx = ref 0 in
          List.iter
            (fun poly ->
-              let base = List.length !verts in
-              List.iter
-                (fun p ->
-                   verts := (unproject d (to_full p), (0., 0.6, 0.8)) :: !verts)
-                poly;
-              for k = 1 to List.length poly - 2 do
-                tris := (base, base + k, base + k + 1) :: !tris
-              done)
+              let pts = List.map to_full poly in
+              let area2 =
+                let rec go acc = function
+                  | (x1, y1) :: ((x2, y2) :: _ as rest) ->
+                      go (acc +. ((x2 -. x1) *. (y2 +. y1))) rest
+                  | [ (x1, y1) ] ->
+                      let (x2, y2) = List.hd pts in
+                      acc +. ((x2 -. x1) *. (y2 +. y1))
+                  | [] -> acc
+                in
+                go 0. pts
+              in
+              (* shoelace sum < 0 <=> CCW in NDC; CCW front
+                 + consistent sides gives bob volume > 0
+                 (probed: CW consistent prism is watertight
+                 but volume < 0) *)
+              if List.length pts >= 3 && abs_float area2 > 1e-12 then begin
+                let pts = if area2 < 0. then pts else List.rev pts in
+                let n = List.length pts in
+                let front =
+                  List.map
+                    (fun p -> (unproject d p, (0., 0.6, 0.8)))
+                    pts in
+                let back =
+                  List.map
+                    (fun p -> (unproject (d +. 2.) p, (0., 0.6, 0.8)))
+                    pts in
+                let tris = ref [] in
+                for k = 1 to n - 2 do
+                  tris := (0, k, k + 1) :: !tris;
+                  tris := (n, n + k + 1, n + k) :: !tris
+                done;
+                for k = 0 to n - 1 do
+                  let k2 = (k + 1) mod n in
+                  (* side shares front edge k->k2 in the
+                     opposite direction (consistent winding;
+                     with CCW pts bob volume > 0, probed) *)
+                  tris := (k2, k, n + k) :: !tris;
+                  tris := (k2, n + k, n + k2) :: !tris
+                done;
+                let pname = Printf.sprintf "%s_p%d" name !idx in
+                incr idx;
+                Glb.write (pname ^ ".glb") (front @ back) !tris;
+                part_lines := (pname, preset, color) :: !part_lines
+              end)
            polys;
-         if !tris <> [] then begin
-           Glb.write (name ^ ".glb") (List.rev !verts) !tris;
-           part_lines :=
-             (name, preset, color) :: !part_lines
-         end
+         Printf.printf "GROUP %s %d\n" name !idx
        in
        (* background + plane *)
        let plane_pts =
