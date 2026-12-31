@@ -1,5 +1,9 @@
 # FangEngine / fangvk 实时预览评估（结论先行，未接入）
 
+> 后续：2026-12-31 用户批准重新开 GPU 评估，全路线对比
+> （WebGPU vs Vulkan）、fog 体积近似与决策点见
+> `docs/GPU_EVAL.md`；本文 fangvk 接口映射/拆分成本仍有效。
+
 评估对象：`Amir-BK/FangEngine`（MIT，Copyright (c) 2026 Amir Ben-Kiki），
 参考克隆 `~/workspace/refs/FangEngine`（depth 1，HEAD `0693fa8`）。
 本节只出结论，不改代码、不接入、不动 bob 路径。
