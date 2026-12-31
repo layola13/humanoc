@@ -15,45 +15,26 @@
    Bevy Y-up (x,y,z) -> humanoc Z-up (x,-z,y): camera (-2.8,0,0.045).
    bob/project form has no atmosphere scattering surface, so the
    sky is approximated (labelled, not faked) by horizontal gradient
-   bands + a neon sun disk + sun/area lights calibrated by eye;
-   terrain glTF asset is blocked and replaced by a procedural
-   heightfield solid; water ripples/shader blocked, glossy dark
-   plane stands in. Full blocked list in atmosphere.humanoc.
+   bands + a neon sun disk + sun/area lights calibrated by eye.
+   Asset audit B (2026-12-31): terrain.glb TRUE glTF node +
+   water_normals.png TRUE normal texture (bump=), pinned fetch
+   size+md5, never committed (CREDITS.md no independent
+   lines, bevy MIT/Apache); water wesl shader blocked.
+   Full blocked list in atmosphere.humanoc.
    Parts are GLB via tools/glb.ml; run with cwd = this directory:
      (cd examples/atmosphere && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let path name = Filename.concat dir name
 
-let smoothstep a b x =
-  let t = max 0. (min 1. ((x -. a) /. (b -. a))) in
-  t *. t *. (3. -. (2. *. t))
-
-(* Procedural stand-in for terrain.glb: gaussian peaks + ridged
-   sine detail, falling to water level at every border. *)
-let terrain_height u v =
-  let peak cx cy amp sigma =
-    let du = u -. cx and dv = v -. cy in
-    amp *. exp (-.((du *. du) +. (dv *. dv)) /. (2. *. sigma *. sigma))
-  in
-  let h =
-    peak 7. 9. 2.6 2.2 +. peak 11. 5. 2.1 1.9 +. peak 5. 13. 1.8 1.8
-    +. peak 12.5 12. 2.9 2.6 +. peak 3.5 6. 1.1 1.3
-    +. 0.55 *. (1. -. abs_float (sin (u *. 1.9 +. (v *. 1.15))))
-    +. 0.30 *. (1. -. abs_float (sin (u *. 3.7 -. (v *. 2.6))))
-    +. 0.16 *. sin (u *. 7.1) *. cos (v *. 5.3)
-  in
-  let edge =
-    smoothstep 0. 2.5 u *. smoothstep 16. 13.5 u *. smoothstep 0. 2.5 v
-    *. smoothstep 18. 15.5 v
-  in
-  max 0. ((0.62 *. h *. edge) -. 0.05)
-
 let () =
-  Hb_geometry.heightfield_scene (path "terrain.glb")
-    (0.5, -9., 0.) (1., 0.) (0., 1.) 16. 18. 64 72 (-0.4)
-    terrain_height;
+  Bevy_asset.fetch "assets/models/terrain"
+    [ ("terrain.glb", 2896908, "ae9024484537ad8d01dd1bd3a1d809a0") ];
+  Bevy_asset.fetch "assets/textures"
+    [ ("water_normals.png", 480610,
+       "1fd2e37e8fc4600080636d10142bc48d") ];
   (* water: bevy Plane3d scale 100 -> humanoc slab, top z=0 *)
   Hb_geometry.box_scene (path "water.glb") (10., 0., -0.05)
     (44., 60., 0.1) 0.;
@@ -69,4 +50,4 @@ let () =
       (path (Printf.sprintf "sky_band%d.glb" k))
       (32., 0., z0 +. (16. /. 48.)) (0.5, 90., 0.68) 0.
   done;
-  Printf.printf "atmosphere: terrain+water+sun+48 sky bands written\n"
+  Printf.printf "atmosphere: true terrain+water normals+sun+48 sky bands\n"
