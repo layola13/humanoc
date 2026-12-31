@@ -1,0 +1,217 @@
+// hb_gpu::fog_chain — march -> bilateral upsample + TAA
+// composite true-chain contract and readback criteria
+// (line1, 2026-12-31; docs/FOG_CHANNEL.md section 17).
+// Pure: no Vulkan, no extern. The GPU orchestration is
+// fog_chain_frame.rt: full-resolution geometry (scene +
+// linear depth) and half-resolution geometry depth feed
+// the half-resolution march (fog_spirv, shadow atlas
+// binding2), whose RGBA16F (L_ins, T) output is bound
+// directly as the bilateral composite's fog_half
+// (binding2, fog_upsample_spirv) with depth_full /
+// depth_half / ping-pong history — no CPU-uploaded fog,
+// scene or depth texels anywhere in the chain (the
+// --fog-upsample probe remains the composite-math unit
+// probe with synthetic dithered input, not a producer).
+//
+// What readback must prove beyond fog_scene's dual-sigma
+// / shaft / truncation / shadow-atlas gates, now judged
+// on the full-resolution composite output:
+//   1. bilateral edge discipline: a band just inside the
+//      occluder silhouette must match the truncated
+//      (9.8 m) closed form, not the wall-distance form —
+//      plain bilinear taps would leak far fog across the
+//      depth step into those pixels.
+//   2. TAA history truly consumed: after an occluded-
+//      atlas frame seeds history (alpha = 1), one clear-
+//      atlas frame at alpha = 0.2 must still lag near
+//      the occluded shaft gain (history weight 0.8), and
+//      fifteen clear frames must recover to the clear
+//      gain (history weight 0.8^15 ~= 0.035). A composite
+//      ignoring history fails the lag gate; one stuck on
+//      history fails recovery.
+// March jitter is on in the chain presentation (IGN,
+// golden-ratio frame rotation in the march shader), so
+// the EMA averages real march dither, PlayCanvas form.
+// bob remains the sole acceptance truth; GPU/fast frames
+// enter no preview/ledger/verify.
+
+use crate::fog_pass::{FogCameraInput, FogPassPlan, FogPresentation};
+use crate::fog_scene::{
+    fog_shaft_gain, occluder_edge_report, probe_presentation,
+    verify_fog_pixels, verify_fog_shadow_pixels, FogEdgeReport,
+    FogShadowReport, FogVerifyReport,
+};
+
+/// Frames per chain case (alpha 1 seed + 15 EMA frames),
+/// same accumulation length as the upsample probe.
+pub const CHAIN_TAA_FRAMES: u32 = 16;
+/// Current-frame EMA weight after the seed frame.
+pub const CHAIN_TAA_ALPHA: f32 = 0.2;
+
+/// Chain presentation: probe march (32 steps, scale 0.5)
+/// with IGN jitter on and the TAA/depth-sigma dials the
+/// composite uniform carries.
+pub fn chain_presentation() -> FogPresentation {
+    let mut p = probe_presentation();
+    p.jitter = true;
+    p.temporal_alpha = CHAIN_TAA_ALPHA;
+    p.depth_sigma = 1.0;
+    p
+}
+
+/// Composite alpha for frame `frame` of a case: the seed
+/// frame replaces history outright (case switch / cut),
+/// later frames EMA-blend.
+pub fn chain_alpha(frame: u32) -> f32 {
+    if frame == 0 {
+        1.0
+    } else {
+        CHAIN_TAA_ALPHA
+    }
+}
+
+/// Weight of the seed frame's fog still present after
+/// `frames` EMA frames at `alpha`: (1 - alpha)^frames.
+pub fn chain_history_weight(frames: u32, alpha: f32) -> f32 {
+    let mut w = 1.0f32;
+    let mut i = 0;
+    while i < frames {
+        w *= 1.0 - alpha;
+        i += 1;
+    }
+    w
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainTaaReport {
+    /// Shaft R gain (bytes) clear / occluded / one clear
+    /// frame after the occluded seed (lag) / fifteen
+    /// clear frames after it (recovered).
+    pub clear_gain: f32,
+    pub occ_gain: f32,
+    pub lag_gain: f32,
+    pub recovered_gain: f32,
+}
+
+/// Judge the TAA transition frames. Gates sit between
+/// the EMA prediction (lag = occ + 0.2*(clear-occ),
+/// recovered = occ + (1-0.8^15)*(clear-occ)) and the
+/// failure shapes: history ignored (lag == clear),
+/// history stuck (recovered == occ), history sign-flip
+/// (lag below occ).
+pub fn verify_chain_taa(
+    clear: &[u8],
+    occ: &[u8],
+    lag: &[u8],
+    recovered: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<ChainTaaReport, String> {
+    let want_len = (width as usize) * (height as usize) * 4;
+    if width < 64 || height < 64
+        || clear.len() != want_len
+        || occ.len() != want_len
+        || lag.len() != want_len
+        || recovered.len() != want_len
+    {
+        return Err(format!(
+            "fog chain taa verify: frame size {}x{} lens {}/{}/{}/{} want {}",
+            width, height, clear.len(), occ.len(), lag.len(),
+            recovered.len(), want_len
+        ));
+    }
+    let report = ChainTaaReport {
+        clear_gain: fog_shaft_gain(clear, width),
+        occ_gain: fog_shaft_gain(occ, width),
+        lag_gain: fog_shaft_gain(lag, width),
+        recovered_gain: fog_shaft_gain(recovered, width),
+    };
+    let span = report.clear_gain - report.occ_gain;
+    if !(span >= 6.0) {
+        return Err(format!(
+            "fog chain taa verify: clear-occ shaft span {:.1} R bytes, \
+             gate 6 (no transition to accumulate)",
+            span
+        ));
+    }
+    if !(report.lag_gain <= report.occ_gain + 0.45 * span) {
+        return Err(format!(
+            "fog chain taa verify: lag gain {:.1} vs occ {:.1} clear {:.1} \
+             R bytes (history not consumed? one alpha=0.2 frame must \
+             stay near the occluded seed)",
+            report.lag_gain, report.occ_gain, report.clear_gain
+        ));
+    }
+    if !(report.lag_gain >= report.occ_gain - 1.5) {
+        return Err(format!(
+            "fog chain taa verify: lag gain {:.1} below occ {:.1} R bytes \
+             (history blending the wrong way)",
+            report.lag_gain, report.occ_gain
+        ));
+    }
+    if !(report.recovered_gain >= report.occ_gain + 0.80 * span
+        && report.recovered_gain <= report.clear_gain + 2.0)
+    {
+        return Err(format!(
+            "fog chain taa verify: recovered gain {:.1} vs occ {:.1} \
+             clear {:.1} R bytes (history stuck or overshooting after \
+             15 EMA frames)",
+            report.recovered_gain, report.occ_gain, report.clear_gain
+        ));
+    }
+    Ok(report)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainReport {
+    pub fog: FogVerifyReport,
+    pub shadow: FogShadowReport,
+    pub edge: FogEdgeReport,
+    pub taa: ChainTaaReport,
+}
+
+/// Full chain judgement on full-resolution composite
+/// readback: dual-sigma/shaft/truncation (fog_scene),
+/// shadow atlas, bilateral silhouette edge, TAA lag /
+/// recovery. `low`/`high` are the two sigma cases after
+/// 16 accumulated frames, `occ` the occluded seed frame,
+/// `lag` one clear frame after it, `recovered` fifteen.
+pub fn verify_chain_pixels(
+    low: &[u8],
+    high: &[u8],
+    occ: &[u8],
+    lag: &[u8],
+    recovered: &[u8],
+    plan_low: &FogPassPlan,
+    plan_high: &FogPassPlan,
+    cam: &FogCameraInput,
+    width: u32,
+    height: u32,
+) -> Result<ChainReport, String> {
+    let fog = verify_fog_pixels(
+        low, high, plan_low, plan_high, cam, width, height,
+    )?;
+    let shadow = verify_fog_shadow_pixels(high, occ, width, height)?;
+    let edge = occluder_edge_report(high, plan_high, cam, width, height)?;
+    let mut c = 0usize;
+    while c < 3 {
+        if !(edge.err[c] <= 2.5) {
+            return Err(format!(
+                "fog chain verify: occluder edge band off truncated \
+                 closed form err=({:.2},{:.2},{:.2}) bytes, gate 2.5 \
+                 (bilateral taps leaking far fog across the depth step?)",
+                edge.err[0], edge.err[1], edge.err[2]
+            ));
+        }
+        c += 1;
+    }
+    if !(edge.sep_b >= 6.0) {
+        return Err(format!(
+            "fog chain verify: occluder edge truncation separation \
+             {:.1} B bytes, gate 6 (edge pixels carrying wall fog?)",
+            edge.sep_b
+        ));
+    }
+    let taa = verify_chain_taa(high, occ, lag, recovered, width, height)?;
+    Ok(ChainReport { fog, shadow, edge, taa })
+}

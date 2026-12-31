@@ -1,0 +1,244 @@
+// hb_gpu::fog_chain_selftest — pure checks for the
+// march -> bilateral + TAA chain contract (fog_chain.rt):
+// alpha schedule, history-weight decay, chain
+// presentation pins, composite alpha pack, and painted
+// full-resolution frames through verify_chain_pixels
+// plus negative probes (history ignored / stuck, edge
+// band carrying wall fog). No Vulkan call; the device
+// path is --fog-chain.
+
+use crate::fog_chain::{
+    chain_alpha, chain_history_weight, chain_presentation,
+    verify_chain_pixels, verify_chain_taa, CHAIN_TAA_ALPHA,
+    CHAIN_TAA_FRAMES,
+};
+use crate::fog_pass::{
+    pack_composite_uniform_alpha, read_f32, resolve_fog_pass,
+    COMPOSITE_UNIFORM_BYTES,
+};
+use crate::fog_scene::{
+    fog_shaft_gain, probe_camera, probe_environment,
+    FOG_SIGMA_HIGH, FOG_SIGMA_LOW,
+};
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu fog chain selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b;
+    d < eps && d > -eps
+}
+
+/// Painted full-res frame in the fog_selftest shape:
+/// wall colour everywhere, shaft box R, occluder
+/// interior + silhouette edge band colour.
+fn paint(
+    width: u32,
+    height: u32,
+    wall: [u8; 3],
+    shaft_r: u8,
+    occ: [u8; 3],
+) -> Vec<u8> {
+    let mut px = vec![0u8; (width * height * 4) as usize];
+    let mut i = 0usize;
+    while i < px.len() {
+        px[i] = wall[0];
+        px[i + 1] = wall[1];
+        px[i + 2] = wall[2];
+        px[i + 3] = 255;
+        i += 4;
+    }
+    let fill = |px: &mut Vec<u8>, box_frac: [f32; 4], rgb: [u8; 3]| {
+        let xa = (box_frac[0] * width as f32) as u32;
+        let xb = (box_frac[1] * width as f32) as u32;
+        let ya = (box_frac[2] * height as f32) as u32;
+        let yb = (box_frac[3] * height as f32) as u32;
+        let mut y = ya;
+        while y <= yb {
+            let mut x = xa;
+            while x <= xb {
+                let o = ((y * width + x) * 4) as usize;
+                px[o] = rgb[0];
+                px[o + 1] = rgb[1];
+                px[o + 2] = rgb[2];
+                x += 1;
+            }
+            y += 1;
+        }
+    };
+    fill(&mut px, [0.274, 0.321, 0.137, 0.221], [shaft_r, wall[1], wall[2]]);
+    fill(&mut px, [0.65, 0.72, 0.45, 0.55], occ);
+    fill(&mut px, [0.56, 0.59, 0.45, 0.55], occ);
+    px
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // Alpha schedule + history decay arithmetic.
+    check(chain_alpha(0) == 1.0, "seed frame alpha 1")?;
+    n += 1;
+    check(
+        chain_alpha(1) == CHAIN_TAA_ALPHA
+            && chain_alpha(CHAIN_TAA_FRAMES - 1) == CHAIN_TAA_ALPHA,
+        "ema frames alpha 0.2",
+    )?;
+    n += 1;
+    check(
+        near(chain_history_weight(0, CHAIN_TAA_ALPHA), 1.0, 1e-7)
+            && near(chain_history_weight(1, CHAIN_TAA_ALPHA), 0.8, 1e-7)
+            && near(
+                chain_history_weight(15, CHAIN_TAA_ALPHA),
+                0.035184,
+                1e-5,
+            ),
+        "history weight (1-alpha)^frames",
+    )?;
+    n += 1;
+
+    // Chain presentation: jitter on (real march dither for
+    // the EMA to average), half-res, alpha/depth-sigma
+    // dials the composite uniform carries.
+    let pres = chain_presentation();
+    check(
+        pres.jitter && pres.steps == 32 && pres.scale == 0.5
+            && pres.temporal_alpha == CHAIN_TAA_ALPHA
+            && pres.depth_sigma == 1.0,
+        "chain presentation jitter/steps/scale/alpha/sigma",
+    )?;
+    n += 1;
+    let (w, h) = (854u32, 480u32);
+    let plan_lo = resolve_fog_pass(
+        &probe_environment(FOG_SIGMA_LOW), &pres, w, h,
+    )
+    .map_err(|e| String::from(e.msg))?;
+    let plan_hi = resolve_fog_pass(
+        &probe_environment(FOG_SIGMA_HIGH), &pres, w, h,
+    )
+    .map_err(|e| String::from(e.msg))?;
+    check(
+        plan_hi.fog_width == 427 && plan_hi.fog_height == 240
+            && plan_hi.full_width == w && plan_hi.full_height == h,
+        "chain plan half march / full composite sizes",
+    )?;
+    n += 1;
+
+    // Composite uniform alpha override pack + refusal.
+    let seed = pack_composite_uniform_alpha(&plan_hi, 1.0)
+        .map_err(|e| String::from(e.msg))?;
+    let ema = pack_composite_uniform_alpha(&plan_hi, CHAIN_TAA_ALPHA)
+        .map_err(|e| String::from(e.msg))?;
+    check(
+        seed.len() == COMPOSITE_UNIFORM_BYTES
+            && near(read_f32(&seed, 0), 1.0, 1e-7)
+            && near(read_f32(&ema, 0), CHAIN_TAA_ALPHA, 1e-7)
+            && near(read_f32(&ema, 4), 1.0, 1e-7)
+            && near(read_f32(&ema, 8), 427.0, 1e-4)
+            && near(read_f32(&ema, 12), 240.0, 1e-4),
+        "composite uniform alpha/sigma/fogsize offsets",
+    )?;
+    n += 1;
+    check(
+        pack_composite_uniform_alpha(&plan_hi, 0.0).is_err()
+            && pack_composite_uniform_alpha(&plan_hi, 1.5).is_err(),
+        "composite alpha out of (0,1] refused",
+    )?;
+    n += 1;
+
+    // Painted chain frames (region values from the
+    // fog_frame CPU mirror, full resolution): dual sigma,
+    // occluded seed (shaft killed), lag one clear frame
+    // after it (gain near occ), recovered fifteen after
+    // (gain near clear).
+    let cam = probe_camera(w as f32 / h as f32);
+    let low = paint(w, h, [33, 35, 42], 50, [11, 13, 19]);
+    let high = paint(w, h, [27, 35, 53], 56, [16, 21, 32]);
+    let mut occ = paint(w, h, [27, 35, 53], 32, [16, 21, 32]);
+    // Right shaft subregion stays lit under the occluded
+    // atlas (shadow verify), left killed.
+    {
+        let xa = (0.305 * w as f32) as u32;
+        let xb = (0.321 * w as f32) as u32;
+        let ya = (0.137 * h as f32) as u32;
+        let yb = (0.221 * h as f32) as u32;
+        let mut y = ya;
+        while y <= yb {
+            let mut x = xa;
+            while x <= xb {
+                occ[((y * w + x) * 4) as usize] = 40;
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    // Control R is wall 27: clear gain 29, occ gain ~7
+    // (shaft box mostly 32, right strip 40), lag paints
+    // shaft 36 (gain 9, near occ), recovered shaft 55.
+    let lag = paint(w, h, [27, 35, 53], 36, [16, 21, 32]);
+    let recovered = paint(w, h, [27, 35, 53], 55, [16, 21, 32]);
+    check(
+        fog_shaft_gain(&high, w) > fog_shaft_gain(&occ, w) + 6.0,
+        "painted shaft span measurable",
+    )?;
+    n += 1;
+    let rep = verify_chain_pixels(
+        &low, &high, &occ, &lag, &recovered,
+        &plan_lo, &plan_hi, &cam, w, h,
+    )?;
+    check(
+        rep.taa.lag_gain < rep.taa.clear_gain
+            && rep.taa.recovered_gain > rep.taa.lag_gain
+            && rep.edge.sep_b >= 6.0,
+        "painted chain frames pass chain verify",
+    )?;
+    n += 1;
+
+    // Negative probes: history ignored (lag already
+    // clear), history stuck (recovered still occluded),
+    // edge band carrying wall fog (bilateral leak shape).
+    check(
+        verify_chain_taa(&high, &occ, &high, &recovered, w, h).is_err(),
+        "history-ignored lag refused",
+    )?;
+    n += 1;
+    check(
+        verify_chain_taa(&high, &occ, &lag, &occ, w, h).is_err(),
+        "history-stuck recovery refused",
+    )?;
+    n += 1;
+    let mut leaky = high.clone();
+    {
+        let xa = (0.56 * w as f32) as u32;
+        let xb = (0.59 * w as f32) as u32;
+        let ya = (0.45 * h as f32) as u32;
+        let yb = (0.55 * h as f32) as u32;
+        let mut y = ya;
+        while y <= yb {
+            let mut x = xa;
+            while x <= xb {
+                let o = ((y * w + x) * 4) as usize;
+                leaky[o] = 27;
+                leaky[o + 1] = 35;
+                leaky[o + 2] = 53;
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+    check(
+        verify_chain_pixels(
+            &low, &leaky, &occ, &lag, &recovered,
+            &plan_lo, &plan_hi, &cam, w, h,
+        )
+        .is_err(),
+        "edge band with wall fog refused",
+    )?;
+    n += 1;
+
+    Ok(n)
+}
