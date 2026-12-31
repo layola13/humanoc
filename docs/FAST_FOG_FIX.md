@@ -243,8 +243,12 @@ g 改对后柱会变暗约 25%，**补偿只许走散射增益（§4.2），
 ### 5.1 目标参数
 
 现状：探针链已真接（§18：427×240 march RGBA16F 直绑
-双边 composite、EMA history、IGN 黄金比轮换），包帧仍
-同分辨率 composite。目标 = 包帧接同一条链，参数定版：
+双边 composite、EMA history、IGN 黄金比轮换），包帧已
+接同一条链（FOG_CHANNEL §19，线6：全分辨率几何 +
+半分辨率 jitter march 双边+TAA 上采样 854×480、
+history RGBA16F、present 曝光恰一次；均值差 0.05
+字节、收敛差 0.021、transition lag/recovered 过门；
+scale 1.0 同跑对照与 reprojection 仍残余）。参数定版：
 
 | 项 | 目标 | 依据 |
 |---|---|---|

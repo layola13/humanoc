@@ -7,16 +7,21 @@
 // Pure lowering/criteria in fog_package.rt; pass resources
 // shared with the probe fog frame (fog_depth/fog_pipeline).
 //
-// Chain at fog-buffer resolution (scale 0.5, same-res
-// composite residual as the probe frame): geometry indexed
-// draws per package part (D32 occlusion, analytic fog flag
-// cleared in the scene-uniform copy) -> depth texture copy
-// readback (verification input, layout then barriered to
+// Verification chain at fog-buffer resolution (scale
+// 0.5): geometry indexed draws per package part (D32
+// occlusion, analytic fog flag cleared in the
+// scene-uniform copy) -> depth texture copy readback
+// (verification input, layout then barriered to
 // shader-read) -> march+composite four times on the same
 // geometry: sigma=0 (L_surf), lights-off sigma_low,
-// lights-off sigma_high, lights-on package sigma (the
-// scene frame returned). Dual-sigma closed-form error and
-// occlusion-truncation separation judged in fog_package.
+// lights-off sigma_high, lights-on package sigma.
+// Dual-sigma closed-form error and occlusion-truncation
+// separation judged in fog_package. Then the bilateral
+// upsample + TAA stage (fog_package_upsample_frame.rt,
+// section 19) redraws geometry at full view size and
+// accumulates 16 jittered half-res march frames through
+// the depth-aware bilateral composite; the full-res
+// frame (854x480 at the acceptance size) is returned.
 // The march shadow atlas (binding2) is producer-
 // rendered from package casters: per-light VPs derived
 // in fog_package_shadow, sun/spot shadow-enabled
@@ -60,6 +65,8 @@ use crate::fog_package::{
     scene_uniform_for_fog, verify_package_fog, PackageFog,
 };
 use crate::fog_local_pipeline::create_compare_sampler;
+use crate::fog_package_upsample_frame::run_package_upsample_stage;
+use crate::fog_upsample_spirv::FOG_UPSAMPLE_FRAGMENT_SPIRV;
 use crate::fog_shadow_producer::multi::{
     create_shadow_producer_multi, render_shadow_atlas_multi,
     ShadowCasterDraw, ShadowLight,
@@ -155,6 +162,7 @@ pub fn run_package_fog_frame(
         (FOG_VERTEX_SPIRV, "fog vertex"),
         (FOG_FRAGMENT_SPIRV, "fog march"),
         (HDR_COMPOSITE_FRAGMENT_SPIRV, "hdr composite-present"),
+        (FOG_UPSAMPLE_FRAGMENT_SPIRV, "fog upsample composite"),
     ] {
         if let Err(e) = validate_spirv(words, what) {
             return ProbeOutcome::Err(e);
@@ -454,8 +462,8 @@ unsafe fn render(
             api_version,
             queue_family: family,
             pixels,
-            width,
-            height,
+            width: fog.plan_low.full_width,
+            height: fog.plan_low.full_height,
         }),
         Err(outcome) => outcome,
     }
@@ -784,6 +792,8 @@ unsafe fn render_inner(
         queue,
         family,
         chain,
+        chain.geo_fb,
+        chain.geo_pipeline,
         vertex_buf,
         index_buf,
         consumed,
@@ -897,7 +907,38 @@ unsafe fn render_inner(
                 fog.plan_low.presentation.albedo,
                 fog.plan_low.presentation.anisotropy_g
             );
-            Ok(scene_on)
+            // Bilateral upsample + TAA stage: full-res
+            // geometry, 16 jittered half-res march frames
+            // per case, presented full-res frame returned.
+            let up = run_package_upsample_stage(
+                device, queue, family, type_flags, chain,
+                uniform, vertex_buf, index_buf, consumed, fog,
+                &scene_on, cull_mode,
+            )?;
+            println!(
+                "gpu: package fog upsample frame {}x{} full from \
+                 {}x{} half march (geometry full HDR -> march \
+                 depth_half+atlas jitter rotating -> bilateral \
+                 2x2 depth-aware + TAA EMA alpha 0.2 history \
+                 RGBA16F ping-pong -> present exposure once \
+                 ACES/sRGB) readback ok full mean {:.2} vs half \
+                 scene mean {:.2} bytes; seed->final diff {:.3} \
+                 frame14->15 diff {:.3} bytes; transition off \
+                 {:.2} lag {:.2} recovered {:.2} on {:.2} bytes",
+                fog.plan_low.full_width,
+                fog.plan_low.full_height,
+                width,
+                height,
+                up.report.full_mean,
+                up.report.half_mean,
+                up.report.seed_diff,
+                up.report.converge_diff,
+                up.report.off_mean,
+                up.report.lag_mean,
+                up.report.recovered_mean,
+                up.report.full_mean
+            );
+            Ok(up.pixels)
         }
         Err(e) => Err(ProbeOutcome::Err(e)),
     }
