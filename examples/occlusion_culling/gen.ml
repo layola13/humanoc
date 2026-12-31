@@ -113,6 +113,16 @@ let header = {|
 #   pieces == 10242 exactly (watertight/volume still
 #   fail-close), instead of pieces!=1 fail or 10242
 #   one-cube part files (local disk quota at 4729 GLBs).
+# - Line7 2026-12-31 recheck: declared-components
+#   channel (line6 a7134e8) re-verified -- Extract
+#   equivalence ok (16 semantic lines), bob 854x480
+#   --fast 2f/10f verify ok (small_cubes pieces=10242
+#   exact, watertight, faces 122904), hb_cli selftest
+#   ok; 10f wall 42-44s local incl. fixed overhead,
+#   so 150f sits well under the 1800s single-example
+#   Action timeout and needs no render-registry
+#   change. 150f turn-ok still pending a complete
+#   Action run containing a7134e8, not pre-counted.
 # Regenerate: (cd examples/occlusion_culling && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/occlusion_culling/occlusion_culling.humanoc \
