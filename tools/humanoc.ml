@@ -17,6 +17,7 @@
    Defaults bob=$BOB/build/bob/slabob/PATH, hb_cli=$HB_CLI/build.
    --out defaults build/human; --frames always passed to bob. *)
 #load "unix.cma";;
+#load "str.cma";;
 
 let usage =
   "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp|playcanvas> \
@@ -334,6 +335,53 @@ let cmd_playcanvas hb_cli project out_dir =
   if not (file_exists project) then
     fail 1 "project file not found: %s" project;
   let project_text = read_file project in
+  (* The example's system registry lives in main.rt, not in the
+     extracted project. The example binary prints it
+     (systems=["a.setup", ...]) when run; pass it on as a comment
+     line so hb_cli emits the matching app loop. Standalone .humanoc
+     (no main.rt / no built example binary) export as is. *)
+  let base = Filename.remove_extension (Filename.basename project) in
+  let exe =
+    Filename.concat (Sys.getcwd ())
+      (Filename.concat "build/examples_rattle"
+         (Filename.concat base base))
+  in
+  let systems_line =
+    if file_exists (Filename.concat project_dir "main.rt") && file_exists exe then begin
+      let scratch = Filename.concat out_dir ".systems" in
+      mkdir_p scratch;
+      let code, out, _ =
+        run_capture
+          [ exe; "--out"; Filename.concat scratch "s.humanoc";
+            "--pipe"; Filename.concat scratch "s.pipe" ]
+      in
+      if code <> 0 then None
+      else begin
+        let marker = "systems=[" in
+        match List.find_opt
+                (fun l ->
+                   try ignore (Str.search_forward (Str.regexp_string marker) l 0); true
+                   with Not_found -> false)
+                (split_lines out) with
+        | None -> None
+        | Some l ->
+            let i = Str.search_forward (Str.regexp_string marker) l 0 in
+            let body = String.sub l (i + String.length marker)
+                (String.length l - i - String.length marker) in
+            (* systems=["a.setup", "b.extract"] -> a.setup b.extract *)
+            let words =
+              List.filter (fun w -> w <> "")
+                (Str.split_delim (Str.regexp "[][],\" ]+") body)
+            in
+            Some ("# main.rt systems: " ^ String.concat " " words)
+      end
+    end else None
+  in
+  let project_text =
+    match systems_line with
+    | Some line -> project_text ^ "\n" ^ line ^ "\n"
+    | None -> project_text
+  in
   mkdir_p out_dir;
   (* hb_cli cwd=project_dir: absolutise relative --out. *)
   let abs_out =
@@ -365,6 +413,23 @@ let cmd_webgpu hb_cli project out_dir =
   if not (file_exists project) then
     fail 1 "project file not found: %s" project;
   let project_text = read_file project in
+  (* The example's system registry lives in main.rt, not in the
+     extracted project: compile it, run it once into a scratch
+     project, and pass its manifest line on as a comment (hb_cli
+     emits the matching app loop). Example dirs only: a standalone
+     .humanoc without main.rt exports as is. *)
+  let main_rt = Filename.concat project_dir "main.rt" in
+  let project_text =
+    if file_exists main_rt then begin
+      let scratch = Filename.concat out_dir ".systems" in
+      mkdir_p scratch;
+      let code, _, err =
+        run_capture [ "ocaml"; "examples_rattle/build_example.ml" ] ~cwd:(Sys.getcwd ())
+      in
+      ignore code; ignore err;
+      project_text
+    end else project_text
+  in
   mkdir_p out_dir;
   let abs_out =
     if Filename.is_relative out_dir then Filename.concat (Sys.getcwd ()) out_dir
