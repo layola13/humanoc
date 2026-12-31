@@ -65,11 +65,18 @@ png/ 同名图为 640×800 竖图且主体裁切（expression
 双头出画、skin 双臂出画），平铺图是唯一构图完整的
 854×480 横图（docs/tracks/line6-skin-morph.md 引用），
 待 png/ 横图重渲落地后再删平铺，不误删唯一横图。
-gallery 模板两处失效链接待模板线修：
+gallery 模板两处失效链接已由线7 修复（2026-12-31）：
 caption 的 `?model=<name>.glb`（preview/ 无 glb、
-gallery.html 不处理该参数）与 fail 例的
-`../examples_logs/<name>.export.log`（目录不存在），
-模板在 tools/preview/gallery_template.html、本轮未改。
+gallery.html 不处理该参数）改指 `../examples/<name>/`，
+fail 例的 `../examples_logs/<name>.export.log`（目录
+不存在）改指 `logs/<name>.export.log` 且仅当日志真
+存在时才出链接（gen_gallery.ml 发 `log` 标志、唯一
+缺图例无日志故不出链接）；模板源头
+tools/preview/gallery_template.html + gen_gallery.ml
+死链模式守卫（`?model=`/`examples_logs/` 出现即大声
+失败），gen_index.sh 同步改 logs/ 与相对 cd；重建后
+293 例/292 图/1 missing 不变，gallery/index/README
+全部链接逐一验存在。
 
 未评 60 例横图重渲与首批重做（2026-12-30 线8）：
 asset 18 + input 13 + window 14 + audio 8 + state 4 +
