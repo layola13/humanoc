@@ -4,7 +4,7 @@
 # Right: one shared viewer canvas that loads the picked GLB, with
 # orbit controls, animation playback and the file's own camera.
 # Idempotent; safe to run while the export batch is still writing.
-cd /data/workspace/humanoc || exit 1
+cd "$(dirname "$0")/../.." || exit 1
 out=preview/index.html
 list=preview/examples_list.txt
 dir=preview
@@ -20,7 +20,7 @@ while IFS= read -r name; do
     items="$items<li data-cat=\"$cat\" data-status=\"ok\" data-name=\"$name\"><a href=\"#\" data-glb=\"$name.glb\">$name</a><span class=\"b ok\">glb</span></li>"$'\n'
   elif [ -s "$logs/$name.export.log" ] && ! grep -q 'wrote .*\.glb' "$logs/$name.export.log" && grep -qi 'fail\|error' "$logs/$name.export.log"; then
     status=fail; fail=$((fail+1))
-    items="$items<li data-cat=\"$cat\" data-status=\"fail\" data-name=\"$name\">$name<span class=\"b fail\"><a href=\"../examples_logs/$name.export.log\">log</a></span></li>"$'\n'
+    items="$items<li data-cat=\"$cat\" data-status=\"fail\" data-name=\"$name\">$name<span class=\"b fail\"><a href=\"logs/$name.export.log\">log</a></span></li>"$'\n'
   else
     status=pending; pending=$((pending+1))
     items="$items<li data-cat=\"$cat\" data-status=\"pending\" data-name=\"$name\">$name<span class=\"b pend\">pending</span></li>"$'\n'

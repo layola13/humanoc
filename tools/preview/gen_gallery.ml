@@ -93,6 +93,15 @@ let check_completeness names =
     failwith (Printf.sprintf
       "gen_gallery: traced registry drift: registry=[%s] .humanoc=[%s]"
       (String.concat "," registry) (String.concat "," traced_headers));
+  (* Dead-link guard: preview/ holds no .glb and no examples_logs/
+     dir; gallery captions link ../examples/<name>/, png/<name>.png
+     and (only when present) logs/<name>.export.log. *)
+  let tpl = read_file "tools/preview/gallery_template.html" in
+  List.iter (fun dead ->
+    if contains tpl dead then
+      failwith ("gen_gallery: dead link pattern in gallery template: "
+                ^ dead))
+    [ "?model="; "examples_logs/" ];
   List.length registry
 
 let () =
@@ -116,11 +125,15 @@ let () =
     Hashtbl.replace groups cat (n :: prev)) names;
   let cats = Hashtbl.fold (fun k _ acc -> k :: acc) groups []
              |> List.sort compare in
+  (* log link only when the export log actually exists: the sole
+     missing-png example (EXCLUDED 2D) has no log, and a template
+     link to a nonexistent file is a dead link. *)
+  let has_log n =
+    Sys.file_exists ("preview/logs/" ^ n ^ ".export.log") in
   let item_json n =
-    if has_png n then
-      Printf.sprintf "{\"name\": \"%s\", \"status\": \"img\", \"png\": true}" n
-    else
-      Printf.sprintf "{\"name\": \"%s\", \"status\": \"fail\", \"png\": false}" n in
+    Printf.sprintf
+      "{\"name\": \"%s\", \"status\": \"%s\", \"png\": %b, \"log\": %b}"
+      n (if has_png n then "img" else "fail") (has_png n) (has_log n) in
   let groups_json =
     cats |> List.map (fun cat ->
       let items = Hashtbl.find groups cat |> List.rev in
