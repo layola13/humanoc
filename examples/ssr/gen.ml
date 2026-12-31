@@ -270,7 +270,7 @@ light=area:-3,-4,6:0,0,0:0.95,0.98,1:550:8,4
 background=0.5,0.58,0.66:1
 bounces=4
 ground=false
-exposure=0.35
+exposure=0.2
 |}
 
 let () =

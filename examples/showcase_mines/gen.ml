@@ -310,7 +310,7 @@ let () =
   line "clip=flags";
   line "clipdecl=flags:5";
   line "clippose=flags:flags:0,0,-3:0,0,3";
-  line "camera=0,-7.9,0.65:0,0,0.3:45";
+  line "camera=0,-8.6,0.75:0,0,0.42:45";
   line "light=area:0,-11,1:0,0,0:1,1,1:1400:12,8";
   line "light=point:-4,-5,4:1,1,1:80:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
