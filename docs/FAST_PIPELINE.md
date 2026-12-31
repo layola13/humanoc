@@ -52,7 +52,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 |---|---|---|---|---|
 | 1 | shadow atlas | 每灯 slot 渲染深度，PCF/螺旋单 tap 采样 | atlas | 采样契约落、生产者未落 |
 | 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑（解析雾标志清零形） |
-| 3 | planar 反射 | 反射相机重渲镜面面（welcome/car 地面） | 半 | 未落 |
+| 3 | planar 反射 | 反射相机重渲镜面面（welcome/car 地面） | 半 | 未落（两例 fast 重做口径/残余/PlayCanvas 差异台账见 PLAYCANVAS_FAST_REDO.md） |
 | 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | GPU pass 真跑（线3）：32 步+4 二分精修、thickness 拒穿、edge fade、Schlick Fresnel、5-tap roughness blur、env 回退，SwiftShader 854x480 三案例（wall-hit/sky-env/thin-reject）mirror mean err 0.000B、wall bad px 23、复跑逐字节一致；探针 G-buffer 为 CPU 上传，场景包 depth/normal 生产者链入未落，半分辨率/mask 调度未落 |
 | 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
 | 6 | 雾 raymarch | 主 pass + per-light quad + 独立 composite（FOG_CHANNEL §5） | 半 | GPU 探针链落，场景合成残余见 FOG_CHANNEL §13 |

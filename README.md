@@ -184,6 +184,15 @@ PBR-lite 场景帧、立方体未真画（几何层只有上传+深度附件
 宣称。路线评估与决策点状态见 docs/GPU_EVAL.md，spike
 实测证据见 docs/GPU_SPIKE.md。
 
+PlayCanvas 两例 fast 重做台账：`playcanvas_welcome` /
+`playcanvas_car` 现行注册 bob traced spp4（`--fast`
+探针实测无地面反射，上游靠 planar reflection），
+fast 重做口径（planar 反射相机等确定性机制、验收门、
+双真相不变）、残余清单与 PlayCanvas 机制差异对照见
+[docs/PLAYCANVAS_FAST_REDO.md](docs/PLAYCANVAS_FAST_REDO.md)；
+底层评估见 docs/PLAYCANVAS_EVAL.md，管线清单见
+docs/FAST_PIPELINE.md。
+
 fog 口径：bob `fog(amount=σ)` 是真体积散射，但 `--fast`
 完全不画光束（同场景光束区/背景亮度 traced 4.5× vs
 `--fast` 0.42×，docs/FOG_CALIBRATION.md 实测），故 fog 类

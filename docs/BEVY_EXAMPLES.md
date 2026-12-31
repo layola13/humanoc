@@ -17,7 +17,7 @@ System 驱动，不交静帧冒充）。
 | 类 | 数量 | 状态 |
 |---|---|---|
 | cornell_box（本仓里程碑，非 bevy 例） | 1 | 🔨 bob 直跑已验，humanoc 管线接线中 |
-| playcanvas_welcome / playcanvas_car（非 bevy 自有，2026-12-31 用户确认追加，2D UI 排除只做 3D） | 2 | ✅ main.rt ECS + Extract 等价 ok + bob traced spp4 单帧 preview 入仓（welcome 90 恰线 ±5，car 89 未达线登记残差，见 docs/SIMILARITY.md 非 bevy 节与 docs/PLAYCANVAS_EVAL.md）；150 帧交 Action |
+| playcanvas_welcome / playcanvas_car（非 bevy 自有，2026-12-31 用户确认追加，2D UI 排除只做 3D） | 2 | ✅ main.rt ECS + Extract 等价 ok + bob traced spp4 单帧 preview 入仓（welcome 90 恰线 ±5，car 89→91 攻坚达线，见 docs/SIMILARITY.md 非 bevy 节、docs/PLAYCANVAS_EVAL.md 与 fast 重做台账 docs/PLAYCANVAS_FAST_REDO.md）；150 帧交 Action |
 | 3d | 70 | ✅ 70/70 全部打通（2026-12-30 剩余 13 例两批清完，逐例登记见各 examples/<例>/<例>.humanoc 头注释与 git log） |
 | animation | 13 | ✅ 12/12 非UI打通（animated_ui UI排除） |
 | camera | 13 | ✅ 10/10 非2D打通（2d_* 3例排除） |
