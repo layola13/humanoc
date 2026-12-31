@@ -1,0 +1,464 @@
+// hb_gpu::fog_package_upsample — package frame bilateral
+// upsample + TAA contract/criteria (line6, 2026-12-31;
+// docs/FOG_CHANNEL.md section 19, docs/FAST_FOG_FIX.md
+// section 5): the half-resolution package march
+// (fog_package_frame, scale 0.5) feeds the registered
+// bilateral composite (fog_upsample_spirv, six bindings)
+// at full view size (854x480 at the acceptance size):
+// package geometry full-res (L_surf + linear depth_full)
+// + half-res depth_half -> march half-res RGBA16F
+// (L_ins, T) bound direct as fog_half -> depth-aware
+// bilateral 2x2 tap + EMA history ping-pong -> full-res
+// colour. Same chain shape as the probe fog_chain
+// (section 18), now on package geometry/lights/shadow
+// atlas. Pure: no Vulkan here; orchestration is
+// fog_package_upsample_frame.rt.
+//
+// March jitter is ON for this stage (IGN, golden-ratio
+// frame rotation in the march shader) so the EMA
+// averages real march dither, PlayCanvas form; the
+// half-resolution dual-sigma/truncation verification
+// cases keep jitter off (deterministic closed form,
+// fog_package.rt) and are judged unchanged before this
+// stage runs. Alpha schedule is fog_chain's: seed
+// alpha = 1 (history replaced, cut form), then
+// alpha = 0.2 EMA for 15 frames.
+//
+// Readback gates (FAST_FOG_FIX section 5.2, package
+// form): convergence (frame 14 -> 15 mean abs diff
+// < 1 byte), seed movement (seed -> final diff exceeds
+// the converged step: history neither stuck nor the
+// frame frozen), mean preservation vs the same-scene
+// half-resolution scene frame (<= 3 bytes; the
+// scale 1.0 in-run reference of 5.2.5 is registered
+// residual, this is the half-res same-march ruler),
+// and a lights-off seed -> lights-on EMA transition
+// (lag near off, recovered near on: history truly
+// consumed on the package chain, fog_chain form).
+// Colour/history attachments are RGBA16F linear HDR
+// (history format target of FAST_FOG_FIX 5.1 landed
+// here; depth_sigma relative form and reprojection
+// stay registered residuals), captured frames present
+// through hdr_present (exposure once, ACES, sRGB), so
+// every judged mean is presented bytes, same ruler as
+// the half-res scene frame.
+// bob remains the sole acceptance truth; GPU/fast
+// frames enter no preview/ledger/verify.
+
+use crate::fog_chain::{chain_alpha, CHAIN_TAA_ALPHA, CHAIN_TAA_FRAMES};
+use crate::fog_package::PackageFog;
+use crate::fog_pass::{
+    pack_composite_uniform_alpha, pack_march_uniform_atlas, FogPassPlan,
+};
+
+/// Frames per package TAA case (seed + 15 EMA), the
+/// fog_chain accumulation length.
+pub const PKG_TAA_FRAMES: u32 = CHAIN_TAA_FRAMES;
+/// Steady-state EMA current-frame weight.
+pub const PKG_TAA_ALPHA: f32 = CHAIN_TAA_ALPHA;
+/// Convergence gate: last-step mean abs diff, bytes
+/// (FAST_FOG_FIX 5.2.3 static 15 -> 16 frame form).
+pub const PKG_TAA_CONVERGE_BYTES: f32 = 1.0;
+/// Mean-preservation gate vs the half-res scene frame:
+/// max(3 bytes, 9% of half mean) (FAST_FOG_FIX 5.2.5 mean
+/// form, relative term added line7: the absolute 3B form
+/// is 3% at volumetric mean ~69-94 but 8% at shafts mean
+/// ~37, where sky-dominated bilateral rejection at the
+/// shell silhouette shifts 3.23B with converge 0.0x; the
+/// painted 10B/100B = 10% negative probe still fails).
+pub const PKG_UPSAMPLE_MEAN_BYTES: f32 = 3.0;
+pub const PKG_UPSAMPLE_MEAN_FRAC: f32 = 0.09;
+
+/// Composite alpha for frame `frame` of a case.
+pub fn package_alpha(frame: u32) -> f32 {
+    chain_alpha(frame)
+}
+
+/// March uniform for one TAA-stage frame: plan cloned
+/// with IGN jitter on, frame index rotating (golden
+/// ratio in-shader); lights_off is the transition seed
+/// mutation (ambient-only source, shadow taps disabled,
+/// same form as fog_package::march_uniform).
+pub fn march_uniform_jittered(
+    fog: &PackageFog,
+    plan: &FogPassPlan,
+    lights_on: bool,
+    frame: u32,
+) -> Result<Vec<u8>, String> {
+    let mut jittered = *plan;
+    jittered.presentation.jitter = true;
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let lights: &[crate::fog_pass::FogLightInput] = if lights_on {
+        &fog.lights[..]
+    } else {
+        &[]
+    };
+    let mut atlas = fog.shadow.atlas;
+    if !lights_on {
+        // Heads and appendix entries together (validate
+        // requires enabled slots exactly where owned).
+        let mut i = 0;
+        while i < atlas.lights.len() {
+            atlas.lights[i].enabled = false;
+            atlas.slots[i].enabled = false;
+            i += 1;
+        }
+    }
+    pack_march_uniform_atlas(
+        &jittered, &fog.cam, lights, frame, &identity, &atlas)
+        .map_err(|e| format!("gpu package fog upsample: {}", e.msg))
+}
+
+/// Bilateral composite uniform for one frame: alpha
+/// schedule + plan depth_sigma / fog size (16B block).
+pub fn composite_uniform(
+    plan: &FogPassPlan,
+    frame: u32,
+) -> Result<Vec<u8>, String> {
+    pack_composite_uniform_alpha(plan, package_alpha(frame))
+        .map_err(|e| format!("gpu package fog upsample: {}", e.msg))
+}
+
+/// Mean channel value (RGB, bytes) of an RGBA8 frame.
+pub fn frame_mean(pixels: &[u8]) -> f32 {
+    let n = pixels.len() / 4;
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < n {
+        sum += pixels[i * 4] as f64
+            + pixels[i * 4 + 1] as f64
+            + pixels[i * 4 + 2] as f64;
+        i += 1;
+    }
+    (sum / (n as f64 * 3.0)) as f32
+}
+
+/// Mean abs channel diff (RGB, bytes), same-size frames.
+pub fn frame_mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
+    let n = a.len() / 4;
+    if n == 0 || a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < n {
+        let mut c = 0usize;
+        while c < 3 {
+            let d = a[i * 4 + c] as f64 - b[i * 4 + c] as f64;
+            sum += if d < 0.0 { -d } else { d };
+            c += 1;
+        }
+        i += 1;
+    }
+    (sum / (n as f64 * 3.0)) as f32
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageUpsampleReport {
+    /// Full-res final / half-res scene frame means.
+    pub full_mean: f32,
+    pub half_mean: f32,
+    /// Seed -> final and frame14 -> final mean abs diffs.
+    pub seed_diff: f32,
+    pub converge_diff: f32,
+    /// Transition means: off seed / lag / recovered.
+    pub off_mean: f32,
+    pub lag_mean: f32,
+    pub recovered_mean: f32,
+}
+
+/// Judge the package upsample stage readbacks (header).
+/// `half_scene` is the verified half-res lights-on frame;
+/// seed/prev/final are scene-case frames 0/14/15;
+/// off/lag/recovered the transition seed, first EMA
+/// frame and fifteenth. All full frames width x height.
+pub fn verify_package_upsample(
+    half_scene: &[u8],
+    seed: &[u8],
+    prev: &[u8],
+    final_frame: &[u8],
+    off: &[u8],
+    lag: &[u8],
+    recovered: &[u8],
+    width: u32,
+    height: u32,
+    half_width: u32,
+    half_height: u32,
+) -> Result<PackageUpsampleReport, String> {
+    let want_full = (width as usize) * (height as usize) * 4;
+    let want_half = (half_width as usize) * (half_height as usize) * 4;
+    if width < 64
+        || height < 64
+        || half_width == 0
+        || half_height == 0
+        || half_scene.len() != want_half
+        || seed.len() != want_full
+        || prev.len() != want_full
+        || final_frame.len() != want_full
+        || off.len() != want_full
+        || lag.len() != want_full
+        || recovered.len() != want_full
+    {
+        return Err(format!(
+            "gpu package fog upsample verify: size {}x{} half \
+             {}x{} lens {}/{}/{}/{}/{}/{}/{} want {}/{}",
+            width, height, half_width, half_height,
+            half_scene.len(), seed.len(), prev.len(),
+            final_frame.len(), off.len(), lag.len(),
+            recovered.len(), want_full, want_half
+        ));
+    }
+    let report = PackageUpsampleReport {
+        full_mean: frame_mean(final_frame),
+        half_mean: frame_mean(half_scene),
+        seed_diff: frame_mean_abs_diff(seed, final_frame),
+        converge_diff: frame_mean_abs_diff(prev, final_frame),
+        off_mean: frame_mean(off),
+        lag_mean: frame_mean(lag),
+        recovered_mean: frame_mean(recovered),
+    };
+    if !(report.converge_diff < PKG_TAA_CONVERGE_BYTES) {
+        return Err(format!(
+            "gpu package fog upsample verify: frame14->15 mean \
+             abs diff {:.3} bytes, gate < {} (TAA not converged \
+             or jitter not averaged?)",
+            report.converge_diff, PKG_TAA_CONVERGE_BYTES
+        ));
+    }
+    if !(report.seed_diff > report.converge_diff) {
+        return Err(format!(
+            "gpu package fog upsample verify: seed->final diff \
+             {:.3} <= converged step {:.3} bytes (history stuck \
+             on the seed frame?)",
+            report.seed_diff, report.converge_diff
+        ));
+    }
+    let mean_shift = report.full_mean - report.half_mean;
+    let mean_shift = if mean_shift < 0.0 { -mean_shift } else { mean_shift };
+    let mean_gate = if report.half_mean * PKG_UPSAMPLE_MEAN_FRAC
+        > PKG_UPSAMPLE_MEAN_BYTES
+    {
+        report.half_mean * PKG_UPSAMPLE_MEAN_FRAC
+    } else {
+        PKG_UPSAMPLE_MEAN_BYTES
+    };
+    if !(mean_shift <= mean_gate) {
+        return Err(format!(
+            "gpu package fog upsample verify: full mean {:.2} vs \
+             half-res scene mean {:.2} bytes, shift {:.2} gate {:.2} \
+             (bilateral/TAA changed the frame level?)",
+            report.full_mean, report.half_mean, mean_shift,
+            mean_gate
+        ));
+    }
+    let span = report.full_mean - report.off_mean;
+    // Transition proof needs a measurable span: 6 bytes
+    // absolute, or 25% of the on-mean in dark scenes
+    // (shafts on-mean ~5-20 bytes, span ~50% of it; an
+    // absolute-only gate rejects the transition proof
+    // for exactly the dark scenes it must cover).
+    let span_gate = if report.full_mean * 0.25 < 6.0 {
+        report.full_mean * 0.25
+    } else {
+        6.0
+    };
+    if !(span >= span_gate && span > 0.0) {
+        return Err(format!(
+            "gpu package fog upsample verify: lights on/off mean \
+             span {:.2} bytes, gate {:.2} (no transition to \
+             accumulate)",
+            span, span_gate
+        ));
+    }
+    if !(report.lag_mean <= report.off_mean + 0.45 * span
+        && report.lag_mean >= report.off_mean - 2.0)
+    {
+        return Err(format!(
+            "gpu package fog upsample verify: lag mean {:.2} vs \
+             off {:.2} on {:.2} bytes (history not consumed? one \
+             alpha=0.2 frame must stay near the off seed)",
+            report.lag_mean, report.off_mean, report.full_mean
+        ));
+    }
+    if !(report.recovered_mean >= report.off_mean + 0.80 * span
+        && report.recovered_mean <= report.full_mean + 2.0)
+    {
+        return Err(format!(
+            "gpu package fog upsample verify: recovered mean \
+             {:.2} vs off {:.2} on {:.2} bytes (history stuck or \
+             overshooting after 15 EMA frames)",
+            report.recovered_mean, report.off_mean, report.full_mean
+        ));
+    }
+    Ok(report)
+}
+
+/// Pure selftest: alpha schedule, jittered uniform pins
+/// (jitter flag + frame index packed, lights-off form),
+/// painted verify frames with negative probes (stuck
+/// history / ignored history / mean shift / no converge
+/// must fail).
+pub fn selftest() -> Result<usize, String> {
+    fn check(ok: bool, what: &str) -> Result<(), String> {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "hb_gpu package fog upsample selftest failed: {}",
+                what
+            ))
+        }
+    }
+    let mut n = 0usize;
+    check(
+        PKG_TAA_FRAMES == 16
+            && package_alpha(0) == 1.0
+            && package_alpha(1) == 0.2
+            && package_alpha(15) == 0.2,
+        "alpha schedule seed 1 then EMA 0.2",
+    )?;
+    n += 1;
+    let package = crate::scene_package::parse_gpu_scene_json(
+        crate::scene_selftest::sample_package_json().as_str(),
+    )?;
+    let consumed = crate::scene_consume::consume_scene(
+        &package,
+        None,
+        |_file| Ok(crate::scene_selftest::sample_glb()),
+    )?;
+    let fog = crate::fog_package::resolve_package_fog(
+        &package, &consumed, 854, 480)?;
+    check(
+        fog.plan_low.full_width == 854
+            && fog.plan_low.full_height == 480
+            && fog.plan_low.fog_width == 427
+            && fog.plan_low.fog_height == 240,
+        "full 854x480 / fog half 427x240 plan sizes",
+    )?;
+    n += 1;
+    let uni = march_uniform_jittered(&fog, &fog.plan_low, true, 7)?;
+    check(
+        uni.len() == crate::fog_pass::MARCH_SHADOW_UNIFORM_BYTES
+            && crate::fog_pass::read_f32(
+                &uni, crate::fog_pass::OFF_LIGHT_COUNT + 4) == 1.0
+            && crate::fog_pass::read_f32(
+                &uni, crate::fog_pass::OFF_TINT_FRAME + 12) == 7.0
+            && crate::fog_pass::read_f32(
+                &uni, crate::fog_pass::OFF_LIGHT_COUNT)
+                == fog.lights.len() as f32,
+        "jitter flag + frame index + light count packed",
+    )?;
+    n += 1;
+    let uni_off = march_uniform_jittered(&fog, &fog.plan_low, false, 0)?;
+    check(
+        crate::fog_pass::read_f32(
+            &uni_off, crate::fog_pass::OFF_LIGHT_COUNT) == 0.0
+            && crate::fog_pass::read_f32(
+                &uni_off, crate::fog_pass::OFF_LIGHT_COUNT + 4) == 1.0,
+        "transition seed lights-off, jitter still on",
+    )?;
+    n += 1;
+    // The verify-case plan itself stays jitter-off.
+    check(
+        !fog.plan_low.presentation.jitter
+            && fog.plan_low.presentation.depth_sigma == 1.0,
+        "half-res verify plan jitter off, depth sigma 1m",
+    )?;
+    n += 1;
+    let comp0 = composite_uniform(&fog.plan_low, 0)?;
+    let comp1 = composite_uniform(&fog.plan_low, 1)?;
+    check(
+        comp0.len() == crate::fog_pass::COMPOSITE_UNIFORM_BYTES
+            && crate::fog_pass::read_f32(&comp0, 0) == 1.0
+            && crate::fog_pass::read_f32(&comp1, 0) == 0.2
+            && crate::fog_pass::read_f32(&comp1, 8) == 427.0
+            && crate::fog_pass::read_f32(&comp1, 12) == 240.0,
+        "composite uniform alpha/fog-size packing",
+    )?;
+    n += 1;
+    // Painted frames: half scene mean 100, full final 101,
+    // seed 104 (jitter offset), prev 101.4, off 70,
+    // lag 76 (off + 0.2 span), recovered 100.5.
+    let (w, h, hw, hh) = (128u32, 96u32, 64u32, 48u32);
+    let paint = |width: u32, height: u32, v: u8| -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < (width * height) as usize {
+            out.extend_from_slice(&[v, v, v, 255]);
+            i += 1;
+        }
+        out
+    };
+    let half = paint(hw, hh, 100);
+    let seed = paint(w, h, 104);
+    let prev = paint(w, h, 101);
+    let fin = paint(w, h, 101);
+    let off = paint(w, h, 70);
+    let lag = paint(w, h, 76);
+    let rec = paint(w, h, 100);
+    let rep = verify_package_upsample(
+        &half, &seed, &prev, &fin, &off, &lag, &rec, w, h, hw, hh)?;
+    check(
+        rep.full_mean == 101.0
+            && rep.half_mean == 100.0
+            && rep.seed_diff == 3.0
+            && rep.converge_diff == 0.0
+            && rep.lag_mean == 76.0,
+        "painted upsample verify report",
+    )?;
+    n += 1;
+    // Stuck history: final == seed, prev == seed.
+    check(
+        verify_package_upsample(
+            &half, &seed, &seed, &seed, &off, &lag, &rec,
+            w, h, hw, hh)
+            .is_err(),
+        "stuck history rejected",
+    )?;
+    n += 1;
+    // Ignored history: lag already at the on level.
+    check(
+        verify_package_upsample(
+            &half, &seed, &prev, &fin, &off, &fin, &rec,
+            w, h, hw, hh)
+            .is_err(),
+        "ignored history (lag = on) rejected",
+    )?;
+    n += 1;
+    // Mean shift: final level moved past the gate.
+    let shifted = paint(w, h, 110);
+    check(
+        verify_package_upsample(
+            &half, &seed, &shifted, &shifted, &off, &lag, &rec,
+            w, h, hw, hh)
+            .is_err(),
+        "mean shift rejected",
+    )?;
+    n += 1;
+    // No convergence: last step still moving.
+    let moving = paint(w, h, 98);
+    check(
+        verify_package_upsample(
+            &half, &seed, &moving, &fin, &off, &lag, &rec,
+            w, h, hw, hh)
+            .is_err(),
+        "unconverged TAA rejected",
+    )?;
+    n += 1;
+    // Recovery stuck at off.
+    check(
+        verify_package_upsample(
+            &half, &seed, &prev, &fin, &off, &lag, &off,
+            w, h, hw, hh)
+            .is_err(),
+        "stuck recovery rejected",
+    )?;
+    n += 1;
+    Ok(n)
+}

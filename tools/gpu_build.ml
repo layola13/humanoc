@@ -146,6 +146,8 @@ let build_crate (name, root, deps, is_lib) =
                "package_fog_shader.rt"; "fog_package.rt";
                "hdr_present.rt";
                "fog_package_chain.rt"; "fog_package_frame.rt";
+               "fog_package_upsample.rt";
+               "fog_package_upsample_frame.rt";
                "fog_package_shadow.rt";
                "fog_shadow_producer/multi.rt";
                "package_surface_shadow.rt";

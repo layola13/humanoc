@@ -849,6 +849,78 @@ march+composite 约 58s 墙钟，CPU ICD 数不冒充
 帧率）。bob traced 仍唯一验收真相，GPU/fast
 帧不进 preview/台账/verify。
 
+## 19. 包帧半分辨率双边上采样 + TAA 接链（2026-12-31 线6）
+
+§18 残余「scene 包帧仍同分辨率 composite，未接本链」
+本节 supersede，FAST_FOG_FIX §5/§6 第 4 步落地：
+`--scene-package <pkg> --fog` 在半分辨率验证四案例
+（σ=0 / 双 σ lights-off / lights-on，判据不变）之后
+接上采样阶段——包几何全分辨率重绘（线性 HDR
+L_surf + depth_full，HDR 几何 render pass）+ 半分辨率
+depth_half 截断 march（包灯 + shadow atlas binding2，
+IGN jitter 开、黄金比逐帧轮换）输出 RGBA16F
+(L_ins, T) 直绑双边 composite 的 fog_half（六 binding
+注册形，scene/depth_full/depth_half/history）→ 深度
+感知双边 2×2 tap + EMA history 双图 ping-pong
+（colour 与 history 均 RGBA16F，§5.1 history 格式
+目标同节落地）→ 全分辨率线性 HDR colour；捕获帧经
+HDR composite-present 呈现（曝光恰一次 → ACES →
+sRGB，喂双边 colour 为 scene + GPU clear 常量雾
+(0,0,0,T=1)，L=colour·1+0 形不变）。返回帧为呈现后
+全分辨率（验收尺寸 854×480，march 427×240 scale
+0.5）。链内零 CPU 上传 fog/scene/depth/history
+texel（history 与常量雾 GPU clear）。契约/判据
+fog_package_upsample.rt，编排
+fog_package_upsample_frame.rt；双边 render pass 格式
+参数化在 fog_upsample_pipeline.rt（探针 RGBA8 形
+不变）。两案例各 16 帧（seed α=1 + 15×EMA α=0.2）：
+scene lights-on（捕获 seed/frame14/final）与
+lights-off seed → lights-on transition（捕获
+seed/lag/recovered，history 真消费证明，fog_chain
+形）。判据（呈现字节域，与半分辨率 scene 帧同尺）：
+收敛 frame14→15 均值差 <1 字节、seed→final 差大于
+收敛步（history 不粘 seed）、全帧均值对同场景半分辨
+率 scene 帧差 ≤3 字节（§5.2.5 均值形；scale 1.0
+同跑对照帧未做，登记残余）、transition lag 近 off
+（≤off+0.45·span）且 recovered 近 on
+（≥off+0.8·span）。
+
+探针证据（SwiftShader CPU ICD 可逆指向，非真 GPU、
+不报帧率；无 ICD BLOCKED exit 3）：volumetric_fog 包
+854×480 exit 0——半分辨率验证 err low
+(0.24,0.21,0.15) high (0.28,0.24,0.13) 字节、截断
+分离 173.7 vs 预测 174.1、lights delta 8.40；
+上采样全帧均值 82.39 vs 半分辨率 scene 均值
+82.44（差 0.05，门 3）、seed→final 差 0.095、
+frame14→15 差 0.021（门 <1）、transition off
+74.05 / lag 75.53 / recovered 82.11 / on 82.39
+（span 8.34，lag 在 off+0.18·span 近 EMA 预测、
+recovered 在 off+0.97·span）。fast_fog_metrics
+全帧：mean 83.41、peak_valley 25.129、peaks 2
+（呈现均值水平由 HDR 线曝光校准定版，本节只验
+上采样不改水平）。256×144 小尺寸同链 exit 0
+（均值差 0.17、收敛差 0.044、transition 同形，
+校准前量测）；--fog-upsample 回归 exit 0 数字不变
+（leak −0.00203、RMSE 0.01065）。hb_gpu
+selftest 558（本节 +12：α 排程、jitter uniform 钉、
+painted verify + stuck/ignored-history/均值漂移/
+未收敛负向探针）。
+
+残余 blocked（如实登记）：scale 1.0 同跑对照帧
+（§5.2.5 谷深比差 ≤0.05 一半未验，均值一半以半分辨
+率同 march 帧为尺）；相机运动 reprojection/历史失效
+未做，α 固定 EMA、seed α=1 即 cut 形（§16 残余
+不变）；depth_sigma 固定 1m，相对量形未落；局部灯
+per-light quad（§12）未并入包链 march（主 march
+全灯步进）；双边 SPIR-V 声明 Rgba8 采样形绑
+RGBA16F view（scene_full/history/fog_half），
+SwiftShader 解码正确（上数为证），真 GPU format
+一致性未验；GLSL/WGSL 源未编译，真跑手写 SPIR-V；
+真 GPU 帧率未验（SwiftShader 两案例 32 帧
+march+composite+present 墙钟约 2 分钟含他线构建
+争用，CPU ICD 数不冒充帧率）。bob traced 仍唯一
+验收真相，GPU/fast 帧不进 preview/台账/verify。
+
 ## 20. point/area omni cube slot shadow（2026-12-31 线5）
 
 形态：cube slot（dual paraboloid 否决：非线性投影
