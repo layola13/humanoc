@@ -291,3 +291,26 @@ The picture is also far flatter than bob's: 7 colours against 2660,
 which is the lit-shader question from above (the sandbox renderer does
 not compile the full lit shader with its textures), not a camera
 mismatch. So no registered row is removed on this evidence.
+
+## Why the 3d_shapes picture is sparse: the scene, not the camera
+
+The exported scene really is in front of the camera for some parts but
+not all: in camera space the cuboid centre (-7, 2, 4) projects to
+ndcX -1.89 at a 640x800 viewport, and the camera's own frustum agrees
+(its right plane puts the cuboid outside). Recomputing with bob's own
+camera and the z-up bounds from bob's eval gives the same ndcX (-1.51
+with bob's vertical default, -1.89 at this viewport's aspect), so the
+3D shapes example is laid out wider than a 45 degree camera shows at
+this aspect -- it is not an export error.
+
+Two measurement mistakes were fixed here, both in the probes:
+`camera.camera` is the component's `_camera` (a getter), and
+`Frustum.planes` always returns `[]` -- the real test is
+`containsPoint`/`intersectsSphere` over `planeData`. With that, the
+camera does render (its clear colour is the 114,115,119 backdrop now
+taken from bob's world colour) and the parts that are in view draw.
+
+The colour gap remains: 7 colours against bob's 2660, because the
+sandbox's WebGL 2 (SwiftShader) does not compile the standard lit
+shader -- `material.shader` is null and `getProgramLibrary(device)` has
+no library to give a program.
