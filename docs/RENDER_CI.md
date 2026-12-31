@@ -682,6 +682,62 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   150 帧 Action 转 ok 待含本治理的完整 run 注解
   确认，不预先计数。
 
+## run 274 台账（2026-12-31 线3，公开 API + 网页注解核查）
+
+- 来源：未认证公开 API（actions runs/jobs，
+  2026-12-31 07:12–07:15 UTC 抓取，限额间歇
+  403、重试补齐）+ github.com run 页注解
+  （example failed 尾行）；gh 未登录、日志/
+  artifact 不可读，不编造日志。时点状态：
+  run 299（3d47aaa）in_progress、run 304
+  （c994676）pending，run 275–298、300–303
+  为 pending 被更新 push 替换取消（非渲染
+  失败）；in_progress/pending 不报完成、
+  不预先计数。
+- run 274（83250d7，06:09 起、58m02s）是
+  run 256 后最近完整跑完的全量 run：
+  16/16 分片 success、summary 红，
+  **287 ok / 6 fail / 0 未跑 / 293 例**
+  （分母 = 该 head examples/*/main.rt 数
+  293，比 run 256 的 292 多 1；6 失败注解
+  齐、无整片未跑，ok = 293 − 6）。
+- 6 失败例：texture（quad_normal 非水密，
+  shard 6）、specular_tint（backdrop 非
+  水密，12）、split_screen（q0_plane 非
+  水密，14）、occlusion_culling（small_cubes
+  pieces!=1，3）四例与 run 241/256 同例
+  同因，修复 b10581f / 5f86de3 / e0faa9c /
+  a7134e8 均不在 83250d7 内（本地
+  merge-base 核对），仍红符合预期；
+  scrolling_fog rc=124（shard 2，traced
+  `--spp 2` 150 帧撞单例 1800 秒超时，
+  超时治理 a9b5dce 不在 83250d7 内）；
+  pan_orbit_camera_ortho rc=124（shard 10，
+  `--fast` 150 帧撞 1800 秒超时——run 256
+  该例同口径 ok，本 run 超时回退，登记
+  未假修；ortho 未注册 traced 口径）。
+- **meshlet 转 ok 确认**：shard 12 注解
+  失败仅 specular_tint，meshlet（同片）
+  150 帧 verify ok，水密修复 6be8a81
+  （含于 83250d7）经 Action 确认关闭。
+- pan_orbit 其余三例 cad（shard 7）/
+  custom_input_plugin（8）/ minimal（9）
+  无失败注解、150 帧 verify ok（run 256
+  转 ok 后本 run 无回退）；ortho 见上
+  rc=124 超时回退，四例本 run 3 ok /
+  1 fail。
+- 此前 fail 对账至 run 274：转 ok =
+  meshlet + pan_orbit cad/custom/minimal
+  （run 256 已确认、本 run 复验）；
+  仍 fail = texture / specular_tint /
+  split_screen / occlusion_culling /
+  scrolling_fog（修复/治理均在 83250d7
+  之后、含于在跑的 run 299 head
+  3d47aaa，转 ok 待 run 299 或其后完整
+  run 注解确认）+ pan_orbit_camera_ortho
+  （超时回退，待新 run 复验）；未跑 = 0。
+  本地等价/单帧不冒充 Action verify。
+
 ## run 274 定版台账（2026-12-31 线4，网页注解核查）
 
 - 来源：github.com Actions 网页注解（2026-12-31
