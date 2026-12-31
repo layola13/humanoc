@@ -27,7 +27,7 @@
 | camera-frame/lens-flare | 4 | 553 | — | 未映射 |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例） |
-| camera-frame/volumetric-fog | 4 | 418 | hb_volumetric_fog（crate 面） | 形态落地，未建独立例 |
+| camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 线5认领建第7例（2026-01-01，与线4第6例不同例；terrain.glb 真资产 pinned fetch 不进仓，hb_volumetric_fog 形态面已有）；认领≠已建 |
 | camera-frame/volumetric-fog-local-lights | 4 | 485 | hb_volumetric_fog local_light | 形态落地，未建独立例 |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表） |
