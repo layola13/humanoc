@@ -93,19 +93,49 @@ let decode_pisa_face ~face ~exposure dst =
   (try Sys.remove "pisa_l0.zst" with _ -> ());
   (try Sys.remove "pisa_l0.raw" with _ -> ())
 
-(* Single-sided UV quad GLB, scene Z-up -> glTF Y-up. *)
+(* UV quad GLB as a thin watertight slab (line4 Action
+   fix, run 256: open backdrop quad failed bob
+   verify-check "part is not watertight"): front face
+   unchanged (same corners/UV), extruded 0.05 backwards
+   along -n; back/side UVs collapse to (0,0), hidden
+   behind the opaque front. Scene Z-up -> glTF Y-up. *)
 let write_quad path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv =
-  let corner su sv =
-    (cx +. (su *. hu *. ux) +. (sv *. hv *. vx),
-     cy +. (su *. hu *. uy) +. (sv *. hv *. vy),
-     cz +. (su *. hu *. uz) +. (sv *. hv *. vz))
-  in
-  let verts =
-    [ (corner (-1.) (-1.), (0., 0.)); (corner 1. (-1.), (1., 0.));
-      (corner 1. 1., (1., 1.)); (corner (-1.) 1., (0., 1.)) ]
-  in
   let n =
     (uy *. vz -. uz *. vy, uz *. vx -. ux *. vz, ux *. vy -. uy *. vx)
+  in
+  let (nx, ny, nz) = n in
+  let corner su sv back =
+    let d = if back then -0.05 else 0. in
+    (cx +. (su *. hu *. ux) +. (sv *. hv *. vx) +. (d *. nx),
+     cy +. (su *. hu *. uy) +. (sv *. hv *. vy) +. (d *. ny),
+     cz +. (su *. hu *. uz) +. (sv *. hv *. vz) +. (d *. nz))
+  in
+  let neg (x, y, z) = (-.x, -.y, -.z) in
+  let u = (ux, uy, uz) and v = (vx, vy, vz) in
+  let faces =
+    [ (n, [ (-1., -1., false, (0., 0.)); (1., -1., false, (1., 0.));
+            (1., 1., false, (1., 1.)); (-1., 1., false, (0., 1.)) ]);
+      (neg n,
+       [ (-1., -1., true, (0., 0.)); (-1., 1., true, (0., 0.));
+         (1., 1., true, (0., 0.)); (1., -1., true, (0., 0.)) ]);
+      (neg v,
+       [ (-1., -1., false, (0., 0.)); (-1., -1., true, (0., 0.));
+         (1., -1., true, (0., 0.)); (1., -1., false, (0., 0.)) ]);
+      (u, [ (1., -1., false, (0., 0.)); (1., -1., true, (0., 0.));
+            (1., 1., true, (0., 0.)); (1., 1., false, (0., 0.)) ]);
+      (v, [ (1., 1., false, (0., 0.)); (1., 1., true, (0., 0.));
+            (-1., 1., true, (0., 0.)); (-1., 1., false, (0., 0.)) ]);
+      (neg u,
+       [ (-1., 1., false, (0., 0.)); (-1., 1., true, (0., 0.));
+         (-1., -1., true, (0., 0.)); (-1., -1., false, (0., 0.)) ]) ]
+  in
+  let verts =
+    List.concat_map
+      (fun (fn, quad) ->
+         List.map
+           (fun (su, sv, back, uv) -> (corner su sv back, fn, uv))
+           quad)
+      faces
   in
   let bin = Buffer.create 256 in
   let f32 v =
@@ -123,12 +153,16 @@ let write_quad path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv =
       Buffer.add_char buf (Char.chr ((v lsr (8 * i)) land 0xff))
     done
   in
-  List.iter (fun ((x, y, z), _) -> f32 x; f32 z; f32 (-.y)) verts;
+  List.iter (fun ((x, y, z), _, _) -> f32 x; f32 z; f32 (-.y)) verts;
   List.iter
-    (fun _ -> let (x, y, z) = n in f32 x; f32 z; f32 (-.y))
+    (fun (_, (x, y, z), _) -> f32 x; f32 z; f32 (-.y))
     verts;
-  List.iter (fun (_, (u, v)) -> f32 u; f32 v) verts;
-  List.iter (u32 bin) [ 0; 1; 2; 0; 2; 3 ];
+  List.iter (fun (_, _, (u, v)) -> f32 u; f32 v) verts;
+  List.iter
+    (fun f ->
+       let b = 4 * f in
+       List.iter (u32 bin) [ b; b + 1; b + 2; b; b + 2; b + 3 ])
+    [ 0; 1; 2; 3; 4; 5 ];
   let bin_s = Buffer.contents bin in
   let name = Filename.chop_suffix path ".glb" in
   let json =
@@ -143,17 +177,17 @@ let write_quad path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv =
        {\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0,\
        \"roughnessFactor\":0.5},\"doubleSided\":true}],\
        \"accessors\":[\
-       {\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\
-       \"min\":[-16,-16,-1],\"max\":[16,16,1]},\
-       {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\
-       {\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},\
-       {\"bufferView\":3,\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"}],\
+       {\"bufferView\":0,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\",\
+       \"min\":[-48,-48,-48.1],\"max\":[48.1,48,48]},\
+       {\"bufferView\":1,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},\
+       {\"bufferView\":2,\"componentType\":5126,\"count\":24,\"type\":\"VEC2\"},\
+       {\"bufferView\":3,\"componentType\":5125,\"count\":36,\"type\":\"SCALAR\"}],\
        \"bufferViews\":[\
-       {\"buffer\":0,\"byteOffset\":0,\"byteLength\":48,\"target\":34962},\
-       {\"buffer\":0,\"byteOffset\":48,\"byteLength\":48,\"target\":34962},\
-       {\"buffer\":0,\"byteOffset\":96,\"byteLength\":32,\"target\":34962},\
-       {\"buffer\":0,\"byteOffset\":128,\"byteLength\":24,\"target\":34963}],\
-       \"buffers\":[{\"byteLength\":152}]}"
+       {\"buffer\":0,\"byteOffset\":0,\"byteLength\":288,\"target\":34962},\
+       {\"buffer\":0,\"byteOffset\":288,\"byteLength\":288,\"target\":34962},\
+       {\"buffer\":0,\"byteOffset\":576,\"byteLength\":192,\"target\":34962},\
+       {\"buffer\":0,\"byteOffset\":768,\"byteLength\":144,\"target\":34963}],\
+       \"buffers\":[{\"byteLength\":912}]}"
       name name
   in
   let pad s c =
