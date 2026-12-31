@@ -173,6 +173,39 @@ let () =
     (value "taps_854x480_half24" *. 10.0 < value "taps_854x480_full64")
     (Printf.sprintf "ratio %.2fx"
        (value "taps_854x480_full64" /. value "taps_854x480_half24"));
+  (* Reflection segment marching (FOG_CHANNEL probe 7):
+     mirror d1=5 + reflected d2=15 to a black wall, uniform
+     sigma .06 albedo .5 S=1. Pixel telescopes over the
+     total path; fogged reflection brighter than no-fog
+     and than primary-only; truncation at max_distance=30
+     marches 30, not 1000. *)
+  let mirror_want = 0.5 *. (1.0 -. exp (-1.2)) in
+  check "mirror fog pixel = analytic over d1+d2"
+    (near (value "mirror_fog_pixel") mirror_want 1e-5)
+    (Printf.sprintf "got %.6f want %.6f"
+       (value "mirror_fog_pixel") mirror_want);
+  check "mirror fog brighter than no fog"
+    (value "mirror_fog_pixel" > value "mirror_no_fog"
+     && value "mirror_no_fog" = 0.0)
+    (Printf.sprintf "fog %.6f nofog %.6f"
+       (value "mirror_fog_pixel") (value "mirror_no_fog"));
+  check "mirror fog brighter than primary-only fog"
+    (value "mirror_fog_pixel" > value "mirror_primary_only" *. 1.5
+     && value "mirror_refl_inscatter" > 0.1)
+    (Printf.sprintf "pixel %.6f primary-only %.6f refl-ins %.6f"
+       (value "mirror_fog_pixel") (value "mirror_primary_only")
+       (value "mirror_refl_inscatter"));
+  check "mirror T1*T2 = exp(-sigma*(d1+d2))"
+    (near (value "mirror_t_product") (exp (-1.2)) 1e-5) "";
+  let trunc_want = 0.5 *. (1.0 -. exp (-1.8)) in
+  check "mirror segment truncated: fogged = analytic30"
+    (near (value "mirror_trunc_fogged") trunc_want 1e-5
+     && value "mirror_trunc_effective" = 30.0)
+    (Printf.sprintf "got %.6f want %.6f effective %.1f"
+       (value "mirror_trunc_fogged") trunc_want
+       (value "mirror_trunc_effective"));
+  check "truncated fog below untruncated asymptote (negative)"
+    (value "mirror_trunc_fogged" < 0.49) "";
   (* Shader parity: shared constants in GLSL, WGSL, Rattle *)
   let glsl = read_file (crate ^ "/shaders/volumetric_fog_march.frag.glsl") in
   let wgsl = read_file (crate ^ "/shaders/volumetric_fog_march.wgsl") in
@@ -196,14 +229,41 @@ let () =
     (contains glsl_c "exp(-abs(depth_tap - depth_full)"
      && contains wgsl_c "exp(-abs(depth_tap - depth_full)")
     "";
+  (* Reflection shader pair parity with reflection.rt:
+     composite formula, contract names, glossy blocked
+     sentinel in both languages. *)
+  let glsl_r =
+    read_file (crate ^ "/shaders/volumetric_fog_reflection.frag.glsl")
+  in
+  let wgsl_r =
+    read_file (crate ^ "/shaders/volumetric_fog_reflection.wgsl")
+  in
+  let reflection_src = read_file (crate ^ "/src/reflection.rt") in
+  List.iter
+    (fun token ->
+      check ("reflection parity " ^ token)
+        (contains glsl_r token && contains wgsl_r token
+         && contains reflection_src token)
+        "")
+    [ "L_refl_fogged = L_ins_refl(d2) + T(d2) * L_hit";
+      "segment_length"; "hit_radiance"; "max_distance" ];
+  check "reflection shaders glossy fail-close sentinel"
+    (contains glsl_r "vec4(0.0, 0.0, 0.0, -1.0)"
+     && contains wgsl_r "vec4<f32>(0.0, 0.0, 0.0, -1.0)"
+     && contains glsl_r "Glossy is BLOCKED"
+     && contains wgsl_r "Glossy is BLOCKED")
+    "";
   (* House rules inside the new crate *)
   let files =
     [ "src/params.rt"; "src/raymarch.rt"; "src/upsample.rt";
+      "src/reflection.rt";
       "src/probe.rt"; "src/selftest.rt"; "src/lib.rt"; "src/main.rt";
       "shaders/volumetric_fog_march.frag.glsl";
       "shaders/volumetric_fog_composite.frag.glsl";
+      "shaders/volumetric_fog_reflection.frag.glsl";
       "shaders/volumetric_fog_march.wgsl";
-      "shaders/volumetric_fog_composite.wgsl"; "probe.ml" ]
+      "shaders/volumetric_fog_composite.wgsl";
+      "shaders/volumetric_fog_reflection.wgsl"; "probe.ml" ]
   in
   List.iter
     (fun f ->

@@ -348,3 +348,32 @@ fps（GPU_EVAL 估，未验）——实时形帧率探针实测前
 GPU 帧仍不进 preview/台账/verify，bob 仍是表面/
 反射验收真相；雾通道验收按 §8 探针逐项推进，
 探针帧只证明步进数学与 σ 映射在 GPU 上成立。
+
+## 11. 反射段步进实现状态（2026-12-31 线6）
+
+§4「反射光线也步进」第一小节落地：契约 + Rattle CPU
+参考 `crates/hb_volumetric_fog/src/reflection.rt`
+（与主射线同一求积器沿反射射线再跑一段）+ GLSL/WGSL
+双 shader 登记 `shaders/volumetric_fog_reflection.*`
+（未编译未运行、无 pipeline 消费，probe.ml token
+parity；§10 GPU 探针帧仍无反射面，登记不变）。
+
+契约：起点为反射点（调用方沿法线偏移 0.001m 登记值，
+自交回避/反射体移出遮挡表归调用方）；方向为单位反射
+方向（非单位大声拒绝，HG 相位以反射方向为视线方向）；
+段长 d2 为起点到反射命中面距离，超 max_distance
+截断并报告（截断外雾不宣称），环境反射 d2 恰等于
+max_distance；合成 `L_refl_fogged = L_ins_refl(d2) +
+T(d2)·L_hit`、`L_pixel = L_ins(d1) + T(d1)·[surface +
+weight·L_refl_fogged]`（surface 不含反射防双计）。
+
+探针（§8.7，`ocaml crates/hb_volumetric_fog/probe.ml`，
+自测 65 项）：镜面映雾（σ0.06、d1=5、d2=15、黑墙）
+像素 0.349403 = 解析式 over d1+d2，无雾 0、仅主段
+0.129591，T 连乘对拍；截断负向 d2=100/1000 同果、
+effective=30、fogged 0.417351 = 解析式 over 30 且
+低于未截断渐近。glossy 路径长仍 blocked：CPU 契约
+大声拒绝、shader fail-close 哨兵 (0,0,0,−1)，有效
+程长近似不实现成真步进，待 bob 路径长度/AOV 面。
+CPU/GPU 参考帧不进 preview/台账，bob 仍表面/反射
+唯一验收真相。

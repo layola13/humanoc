@@ -1,0 +1,275 @@
+// Reflection-segment fog marching (docs/FOG_CHANNEL.md
+// section 4, "reflection rays also march"; acceptance
+// probe 7 in section 8). symplect3d-form deterministic
+// stepping did not march reflection segments; this module
+// fills that gap: the same segment integrator (raymarch::march)
+// run a second time along the reflected ray, so a mirror
+// seen through fog shows fog in the reflection, not a
+// clear window.
+//
+// Contract (caller supplies, this module validates loud):
+// - origin: the reflection point, already offset off the
+//   reflector surface by the caller (reflection_origin()
+//   below is the registered offset: hit + normal *
+//   REFLECTION_ORIGIN_EPSILON). The march itself does no
+//   scene intersection, so self-hit avoidance for the
+//   geometry query that produced segment_length, and
+//   excluding the reflector from the occluder list, are
+//   the caller's side of the contract.
+// - direction: unit reflected direction,
+//   reflect_dir(incident, normal) =
+//   incident - 2 * dot(incident, normal) * normal.
+//   Non-unit input is rejected, never silently normalised:
+//   segment_length is in metres along this direction, so
+//   a scaled direction would silently rescale the fog.
+//   The HG phase inside the march uses THIS direction as
+//   the view direction (cos_theta against dir_to_light),
+//   not the primary ray's: forward-scatter brightening in
+//   a mirror follows the reflected ray.
+// - segment_length d2: distance from origin to the
+//   reflected hit surface, metres, finite, >= 0. d2 = 0
+//   is the exact identity (fogged hit = hit radiance).
+//   Planar segments longer than params.max_distance are
+//   truncated to max_distance (cost bound, same clamp as
+//   the primary march; result.truncated reports it, the
+//   transmittance is the truncated one -- fog beyond
+//   max_distance is not marched and not claimed).
+//   Environment reflection has no hit surface: d2 must be
+//   params.max_distance exactly (loud otherwise) and
+//   hit_radiance is the environment/sky radiance.
+// - hit_radiance L_hit: fog-off radiance of the reflected
+//   hit (bob surface/reflection channel, fog not issued),
+//   linear HDR, finite, >= 0 per channel.
+//
+// Composite formula (FOG_CHANNEL section 4 verbatim):
+//   L_refl_fogged = L_ins_refl(d2) + T(d2) * L_hit
+//   L_pixel = L_ins(d1) + T(d1) * [ surface
+//                                  + weight * L_refl_fogged ]
+// surface excludes the reflection contribution (adding a
+// bob pixel that already contains the reflection would
+// double-count it); weight is the Fresnel/reflectance
+// weight in [0, 1]. Transmittances multiply across the
+// two segments and inscatter accumulates in segment
+// order, each segment's inscatter attenuated by every
+// segment in front of it. For uniform density and a
+// constant source the two segments telescope to the
+// single-segment closed form over d1 + d2 (probe-checked).
+//
+// Blocked, registered, not faked: glossy / multi-bounce
+// reflection inside bob. bob exposes no per-bounce ray or
+// path-length surface, so per-segment marching of a
+// glossy path is impossible from outside; march_reflection
+// rejects ReflectionKind::Glossy loud instead of quietly
+// marching a guessed segment. The FOG_CHANNEL section 4
+// approximation (single-segment T decay over an effective
+// length d1 + registered d2 estimate, per-example
+// registration) is a caller-side estimate, deliberately
+// NOT implemented here as if it were true segment
+// marching; it unblocks only when bob grows a path-length
+// / AOV surface. CPU reference frames from this module
+// never enter preview/ or the similarity ledger; bob
+// remains the surface/reflection acceptance truth and
+// the fog channel is accepted by the FOG_CHANNEL
+// section 8 probes.
+
+use crate::params::{fog_err, FogResult, VolumetricFogParams};
+use crate::raymarch::{march, v_add, v_dot, v_len, v_scale, Aabb, FogLight, MarchResult, Vec3};
+
+/// Registered origin offset off the reflector surface, in
+/// metres. Same epsilon the CPU shadow factor uses to
+/// keep a sample on an occluder surface from shadowing
+/// itself (raymarch::shadow_factor).
+pub const REFLECTION_ORIGIN_EPSILON: f32 = 0.001;
+
+/// Which reflection form a segment describes. Glossy is
+/// representable so callers must name it, and is rejected
+/// loud by march_reflection (blocked, see header).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReflectionKind {
+    /// Planar mirror / analytic reflection: hit surface
+    /// and d2 known, full formula holds.
+    Planar,
+    /// Environment reflection: no hit surface, d2 =
+    /// max_distance, hit_radiance = environment radiance.
+    Environment,
+    /// bob-internal glossy / multi-bounce path: path
+    /// length surface missing, blocked.
+    Glossy,
+}
+
+/// One reflection segment, per the header contract.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionSegment {
+    pub kind: ReflectionKind,
+    /// Reflection point, already offset off the surface.
+    pub origin: Vec3,
+    /// Unit reflected direction.
+    pub direction: Vec3,
+    /// d2, metres from origin to reflected hit surface
+    /// (Environment: exactly params.max_distance).
+    pub segment_length: f32,
+    /// Fog-off reflected hit radiance L_hit, linear HDR.
+    pub hit_radiance: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReflectionFog {
+    /// The segment march: inscatter L_ins_refl and
+    /// transmittance T(d2) over effective_length.
+    pub march: MarchResult,
+    /// Length actually marched: min(d2, max_distance).
+    pub effective_length: f32,
+    /// True when d2 exceeded max_distance and the segment
+    /// was truncated (fog beyond is not claimed).
+    pub truncated: bool,
+    /// L_refl_fogged = L_ins_refl(d2) + T(d2) * L_hit.
+    pub fogged_hit: Vec3,
+}
+
+fn finite3(v: Vec3) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+/// Registered origin offset: hit_point + normal * epsilon.
+/// normal must be finite and non-zero; it is normalised
+/// here because the offset magnitude is the contract, not
+/// the caller's normal scale.
+pub fn reflection_origin(hit_point: Vec3, normal: Vec3) -> FogResult<Vec3> {
+    if !finite3(hit_point) || !finite3(normal) {
+        return Err(fog_err("reflection origin inputs must be finite"));
+    }
+    let len = v_len(normal);
+    if len <= 0.0 {
+        return Err(fog_err("reflection normal must be non-zero"));
+    }
+    Ok(v_add(
+        hit_point,
+        v_scale(normal, REFLECTION_ORIGIN_EPSILON / len),
+    ))
+}
+
+/// Reflected direction incident - 2*dot(incident,normal)*normal.
+/// Both inputs must be unit (within 1e-3, loud otherwise)
+/// and incident must point into the surface
+/// (dot(incident, normal) <= 0; grazing 0 is allowed).
+pub fn reflect_dir(incident: Vec3, normal: Vec3) -> FogResult<Vec3> {
+    if !finite3(incident) || !finite3(normal) {
+        return Err(fog_err("reflect_dir inputs must be finite"));
+    }
+    let li = v_len(incident);
+    let ln = v_len(normal);
+    if (li - 1.0).abs() > 0.001 || (ln - 1.0).abs() > 0.001 {
+        return Err(fog_err("reflect_dir incident and normal must be unit"));
+    }
+    let d = v_dot(incident, normal);
+    if d > 0.0 {
+        return Err(fog_err("reflect_dir incident must point into the surface"));
+    }
+    Ok([
+        incident[0] - 2.0 * d * normal[0],
+        incident[1] - 2.0 * d * normal[1],
+        incident[2] - 2.0 * d * normal[2],
+    ])
+}
+
+/// March one reflection segment with the primary ray's
+/// integrator and composite its hit radiance:
+/// L_refl_fogged = L_ins_refl(d2) + T(d2) * L_hit.
+/// jitter01 in [0, 1) as in march (0.5 = centre rule).
+pub fn march_reflection(
+    p: &VolumetricFogParams,
+    segment: &ReflectionSegment,
+    lights: &[FogLight],
+    occluders: &[Aabb],
+    jitter01: f32,
+) -> FogResult<ReflectionFog> {
+    p.validate()?;
+    if segment.kind == ReflectionKind::Glossy {
+        return Err(fog_err(
+            "glossy reflection fog blocked: bob exposes no per-bounce path length",
+        ));
+    }
+    if !finite3(segment.origin) || !finite3(segment.direction) {
+        return Err(fog_err("reflection segment origin/direction must be finite"));
+    }
+    if (v_len(segment.direction) - 1.0).abs() > 0.001 {
+        return Err(fog_err("reflection direction must be unit"));
+    }
+    if !segment.segment_length.is_finite() || segment.segment_length < 0.0 {
+        return Err(fog_err("reflection segment_length d2 must be finite and >= 0"));
+    }
+    if !finite3(segment.hit_radiance)
+        || segment.hit_radiance[0] < 0.0
+        || segment.hit_radiance[1] < 0.0
+        || segment.hit_radiance[2] < 0.0
+    {
+        return Err(fog_err("reflection hit_radiance must be finite and >= 0"));
+    }
+    if !jitter01.is_finite() || jitter01 < 0.0 || jitter01 >= 1.0 {
+        return Err(fog_err("reflection jitter01 must be in [0, 1)"));
+    }
+    if segment.kind == ReflectionKind::Environment
+        && (segment.segment_length - p.max_distance).abs() > 0.001
+    {
+        return Err(fog_err(
+            "environment reflection d2 must equal max_distance",
+        ));
+    }
+    let truncated = segment.segment_length > p.max_distance;
+    let effective_length = if truncated {
+        p.max_distance
+    } else {
+        segment.segment_length
+    };
+    // Same integrator, same params, reflected ray: density,
+    // HG phase (view direction = reflected direction),
+    // shadow and early exit are march()'s, unchanged.
+    let m = march(
+        p,
+        segment.origin,
+        segment.direction,
+        effective_length,
+        lights,
+        occluders,
+        jitter01,
+    );
+    let fogged_hit = [
+        m.inscatter[0] + m.transmittance * segment.hit_radiance[0],
+        m.inscatter[1] + m.transmittance * segment.hit_radiance[1],
+        m.inscatter[2] + m.transmittance * segment.hit_radiance[2],
+    ];
+    Ok(ReflectionFog {
+        march: m,
+        effective_length,
+        truncated,
+        fogged_hit,
+    })
+}
+
+/// Full two-segment composite:
+/// L_pixel = L_ins(d1) + T(d1) * [surface + weight *
+/// L_refl_fogged]. surface excludes the reflection
+/// contribution. weight (Fresnel/reflectance) in [0, 1],
+/// loud outside; surface finite and >= 0.
+pub fn composite_with_reflection(
+    primary: &MarchResult,
+    surface: Vec3,
+    weight: f32,
+    reflection: &ReflectionFog,
+) -> FogResult<Vec3> {
+    if !weight.is_finite() || weight < 0.0 || weight > 1.0 {
+        return Err(fog_err("reflection weight must be in [0, 1]"));
+    }
+    if !finite3(surface) || surface[0] < 0.0 || surface[1] < 0.0 || surface[2] < 0.0 {
+        return Err(fog_err("surface radiance must be finite and >= 0"));
+    }
+    let t1 = primary.transmittance;
+    Ok([
+        primary.inscatter[0]
+            + t1 * (surface[0] + weight * reflection.fogged_hit[0]),
+        primary.inscatter[1]
+            + t1 * (surface[1] + weight * reflection.fogged_hit[1]),
+        primary.inscatter[2]
+            + t1 * (surface[2] + weight * reflection.fogged_hit[2]),
+    ])
+}

@@ -36,7 +36,8 @@ T=exp(-σd)、height=标高（FOG_CALIBRATION），本层零缩放。
 
 - `src/params.rt` 参数面+三预设+大声校验；`src/raymarch.rt`
   CPU 参考 march（方向/点/spot 三灯、HG、标高、IGN jitter、
-  早退）；`src/upsample.rt` 半分辨率双边上采样+时域累积；
+  早退）；`src/reflection.rt` 反射段步进（见文末节）；
+  `src/upsample.rt` 半分辨率双边上采样+时域累积；
   `src/probe.rt` 数值场景；`src/selftest.rt` 自测+负向探针；
   `src/lib.rt` / `src/main.rt` 双根（lib 已接 build.ml
   + hb_cli selftest，main 仍可独立编跑探针）。
@@ -130,3 +131,60 @@ hb_gpu sys 无 shader-module/pipeline/descriptor/draw 面，
 两环通后验收形：SwiftShader 出帧、光柱区亮度>背景
 回读断言（帧不进 preview/台账）。在此之前本 crate 与
 fog 契约不进任何验收链，bob 仍唯一验收真相。
+
+## 反射段步进（线6，2026-12-31，FOG_CHANNEL §4/§8 探针 7）
+
+混合雾定版下表面/反射 bob 路径追踪 fog-off、雾确定性步进
+合成；反射光线每段同样步进（symplect3d 没做、本节补）。
+`src/reflection.rt` 是契约 + Rattle CPU 参考：与主射线
+同一求积器 `raymarch::march` 沿反射射线再跑一段。
+
+契约：起点 = 反射点（调用方已沿法线偏移
+`hit + normal * 0.001`，`reflection_origin()` 为登记
+偏移；几何求交自交回避与反射体移出遮挡表归调用方）；
+方向 = 单位反射方向（`reflect_dir()`，非单位/入射背离
+表面大声拒绝、不静默归一化；HG 相位以反射方向为视线
+方向）；段长 d2 = 起点到反射命中面距离（米，≥0，
+d2=0 精确恒等；平面段超 `max_distance` 截断并在结果
+`truncated` 报告，截断外雾不宣称；环境反射 d2 必须
+恰等于 `max_distance`、命中辐亮度为环境色）；命中
+辐亮度 L_hit 为 bob fog-off 线性 HDR。合成定版式：
+`L_refl_fogged = L_ins_refl(d2) + T(d2) * L_hit`，
+`L_pixel = L_ins(d1) + T(d1) * [surface + weight *
+L_refl_fogged]`（surface 不含反射贡献防双计，weight
+∈[0,1] 越界大声失败）。透射率连乘、inscatter 按段序
+衰减相加。
+
+shader 登记：`shaders/volumetric_fog_reflection.
+frag.glsl` + `.wgsl` 双份手写（与主 march 同 FogParams
+布局、同一分段积分/HG/IGN/早退，输出
+`(L_refl_fogged, T(d2))`；GLSL binding 0/1/2 =
+params/shadow/segment，WGSL 因 texture/sampler 分离
+为 0/1/2/3）。**未编译未运行、无 pipeline 消费**，
+`probe.ml` 做公式/契约 token parity；CPU 参考是算术
+真相，参考帧不进 preview/台账。
+
+**glossy 路径长 blocked（如实登记）**：bob 不暴露逐弹
+射线/路径长度面，glossy/多弹反射无法逐段步进；
+`ReflectionKind::Glossy` 在 CPU 契约大声拒绝、shader
+返回 fail-close 哨兵 `(0,0,0,-1)`（负透射率不可能
+来自真步进，调用方须查），不冒充逐段真步进。
+FOG_CHANNEL §4 的有效程长单段近似是调用方逐例登记的
+估计，本 crate 不实现成真步进；待 bob 路径长度/AOV
+面再升级全式。GPU 探针帧（FOG_CHANNEL §10）仍无反射
+面，本节不改变该登记。
+
+实测（`ocaml crates/hb_volumetric_fog/probe.ml`，
+自测 45→65 项全过，OCaml 独立解析期望全对）：镜面映雾
+探针（均匀 σ0.06、albedo 0.5、常源 S=1，主段 d1=5m
+到镜面、反射段 d2=15m 到黑墙，weight=1）像素
+0.349403 = 解析式 albedo·(1−exp(−σ(d1+d2)))，无雾
+0.000000、仅主段雾 0.129591、反射段 inscatter
+0.296715（有雾反射区亮于无雾且亮于不步进反射段）；
+T1·T2 = exp(−1.2)。段长截断负向探针：
+max_distance=30、d2=100 与 d2=1000 结果相同、
+effective_length=30、fogged 0.417351 = 解析式
+albedo·(1−exp(−σ·30)) 且 <0.49 未截断渐近（截断外
+不宣称）。另有 d2 单调/T 下降、HG 随反射方向
+（前向 inscatter > 背向 4×）、环境段、非单位方向/
+负 d2/负命中/weight>1/glossy 全部大声拒绝探针。
