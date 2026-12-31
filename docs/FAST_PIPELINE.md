@@ -381,7 +381,10 @@ welcome 0.25/car 2.6 为 atlas 尺度锚，本 studio 按包
 灯光线性尺度校准 intensity 1）——此残余已被下方
 线6 修订关闭（真 atlas 采样）；env 项无遮蔽/AO
 （SSAO composite 未合链）；
-per-material useSkybox=false 无包面；area 补偿灯回收
+per-material useSkybox=false 已落包面（线3
+FAST_USESKYBOX.md：包键三态+mode.w 旗+shader
+intensity 门，welcome 地板声明关 env 只吃
+planar）；area 补偿灯回收
 （env 落地后 welcome/car fill 灯）归校准线，未动。
 bob traced 唯一验收真相不变，fast 帧永不进
 preview/台账/verify。
@@ -439,8 +442,9 @@ welcome 校准包 SwiftShader A/B：floor luma
 orange 20065 vs 20516，frame ok（详
 ENV_IBL_GUARD §4 执行记录；car 包版本差真帧
 blocked 登记）。残余：shiny 导数 mip、文件
-解码、代偿灯回收、per-material useSkybox、
-env occlusion。bob traced 唯一验收真相不变。
+解码、代偿灯回收、env occlusion
+（per-material useSkybox 已落，FAST_USESKYBOX.md）。
+bob traced 唯一验收真相不变。
 
 ## 10. car planar 反射质量（线5，2026-12-31）
 

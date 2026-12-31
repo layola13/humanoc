@@ -154,6 +154,26 @@ specular）；per-material useSkybox=false 包面
 落地后地板关 env specular 才能解耦，登记残余
 不假修。
 
+## useSkybox=false 地板关 env + 重校（线3，2026-12-31）
+
+per-material useSkybox 包面全链落地
+（docs/FAST_USESKYBOX.md：包键三态/三门/mode.w
+旗/shader intensity 门），地板声明
+useSkybox=false 只吃 planar + 直射（上游 ambient
+仍采 env 的偏离登记在该文档）。量化
+（SwiftShader 854×480）：关前 mean 70.55 /
+wallL 67.90 / floor 50.47；同旋钮关后 mean
+42.77 / wallL 63.15 / floor 26.03（env specular
+独占地板亮度，orange 逐值不变）；解耦重校
+exposure 0.85 / light_gain 19 / bg_color_gain
+9.5 / body_gain 0.85 后 mean 67.07（Δ−3.33）、
+wallL 98.36（Δ−33.52，关前 −63.99）、floor
+40.78（Δ+6.07，关前 +15.76）、orange 126.6 /
+teal 146.4 恰对齐 traced、p50 64.4、p90 133.7。
+planar 读回 mirror err 0.000B bad 0、非地板
+移动 0。负向：包内 useSkybox string 值 probe
+exit 1 大声拒。
+
 ## 残余（如实登记）
 
 - wallL −47 / teal 占比 0.060 vs 0.137 / p90 −24：

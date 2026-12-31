@@ -44,7 +44,11 @@
      roughness 0.07 = gloss 0.93) so the planar
      reflection composite in the fast main frame takes
      the dielectric Fresnel path; floor_gain only dims
-     the diffuse albedo under it.
+     the diffuse albedo under it. The floor declares
+     useSkybox=false (main.rt spawn_mat_override_env):
+     planar is its specular path, scene env IBL
+     (ambient+specular) is gated off for this material
+     only, ending the env+planar double-count.
    - env intensity is the stated 0.25 (PlayCanvas
      skyboxIntensity) carried by the package itself
      (main.rt set_environment -> environment=studio:0.25
@@ -69,8 +73,15 @@
      physical Fresnel (planar_floor.rt), compensation
      retired: light_gain 16 / exposure 0.135 / fog 1.8 /
      bg_color_gain 8.3 / body_gain 1.0, fill sun 0
-     (env v2 is the fill now). Mean 70.44 vs 70.40;
-     residuals in FAST.md.
+     (env v2 is the fill now). Mean 70.44 vs 70.40.
+     Line3 useSkybox pass then gated the floor out of
+     the env (mean 70.55 -> 42.77 at those knobs, floor
+     band 50.47 -> 26.03: env specular was carrying
+     the floor), decoupling floor from wall/orange;
+     recalibrated exposure 0.85 / light_gain 19 /
+     bg_color_gain 9.5 / body_gain 0.85: mean 67.07,
+     wallL 98.36 (was 67.90), floor 40.78 (was 50.47),
+     orange/teal on traced; residuals in FAST.md.
      Sweeps and before/after numbers are in FAST.md.
    Knob defaults below are the calibrated values; override
    with --knob name=value for sweeps. Residuals and the
@@ -157,9 +168,9 @@ let knob name default =
   try Hashtbl.find knobs name with Not_found -> default
 let () =
   List.iter (fun (k, v) -> Hashtbl.replace knobs k v)
-    [ ("exposure", 0.135); ("bg_gain", 1.0);
-      ("fog_gain", 1.8); ("bg_color_gain", 8.3);
-      ("light_gain", 16.0); ("body_gain", 1.0);
+    [ ("exposure", 0.85); ("bg_gain", 1.0);
+      ("fog_gain", 1.8); ("bg_color_gain", 9.5);
+      ("light_gain", 19.0); ("body_gain", 0.85);
       ("panel_gain", 1.0); ("logo_gain", 1.0);
       ("floor_gain", 0.05); ("floor_metallic", 0.0);
       ("floor_roughness", 0.07); ("yaw", -18.0);
@@ -275,7 +286,7 @@ let lower_line line =
            Some ("metallic=" ^ fmt (knob "floor_metallic" 0.9))
          | [ "roughness"; _ ] when name = "floor" ->
            Some ("roughness=" ^ fmt (knob "floor_roughness" 0.06))
-         | [ ("metallic" | "roughness"); _ ] -> Some ch
+         | [ ("metallic" | "roughness" | "useSkybox"); _ ] -> Some ch
          | _ -> fail "unhandled mat channel %s in %s" ch line)
          channels in
        (match keep with
