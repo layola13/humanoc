@@ -1,9 +1,14 @@
 (* Bevy examples/window/window_drag_move.rs (MIT/Apache upstream) -> GLB parts.
-   Upstream: undecorated window; A toggles left-click
-   action move/resize, S/D cycle resize direction, click
-   calls start_drag_move/start_drag_resize. Replay:
-   window panel drags in x; A/S/D tiles dip; direction
-   bar swings = resize direction cycling.
+   Upstream: undecorated window, empty dark frame with
+   top-left black alpha-0.75 text panel (drag move /
+   resize explanation + Controls A / S / D lines);
+   click calls start_drag_move/start_drag_resize.
+   Replay: panel drags in x (clip bone).
+   Line8 residual-58 redo 2026-12-31: invented floor +
+   A/S/D colour tiles + resize bar + caption plate
+   removed (not in upstream frame); panel moved to
+   top-left corner with four white text lines inside,
+   rest of frame empty dark as upstream.
    SCRIPTED REPLAY, not real interaction: see window_window_drag_move.humanoc
    header. Parts are GLB (AGENTS.md default, not OBJ)
    via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
@@ -13,15 +18,9 @@
 #use "../../tools/stroke_scene.ml";;
 
 let () =
-  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
-  Hb_geometry.box_scene "undecorated_window.glb" (-1.7, 0.5, 2.35) (3.9, 0.16, 1.7) 0.;
-  Hb_geometry.box_scene "key_a_toggle.glb" (-3.0, 0.3, 1.95) (0.6, 0.22, 0.5) 0.;
-  Hb_geometry.box_scene "key_s_direction.glb" (-2.2, 0.3, 1.95) (0.6, 0.22, 0.5) 0.;
-  Hb_geometry.box_scene "key_d_direction.glb" (-1.4, 0.3, 1.95) (0.6, 0.22, 0.5) 0.;
-  Hb_geometry.box_scene "resize_direction.glb" (-0.45, 0.3, 1.95) (0.9, 0.22, 0.3) 0.;
-  (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
-     stroke label naming the mechanism (no-label cap), white neon
-     on dark plate; each stroke segment is its own part. *)
-  Hb_geometry.box_scene "caption_plate.glb" (-1.7, 0.44, 2.82) (3.7, 0.05, 0.55) 0.;
-  Stroke_scene.text "white" (-3.45, 0.32, 2.68) (0.24, 0., 0.) (0., 0., 0.24) 0.025 "DRAG MOVE A S D";
-  print_endline "window_window_drag_move: 6 glb parts written"
+  Hb_geometry.box_scene "undecorated_window.glb" (-2.550, 0.500, 3.150) (5.200, 0.160, 1.750) 0.;
+  Stroke_scene.text "white" (-4.950, 0.320, 3.550) (0.170, 0., 0.) (0., 0., 0.240) 0.028 "DRAG MOVE + RESIZE";
+  Stroke_scene.text "white" (-4.950, 0.320, 3.170) (0.170, 0., 0.) (0., 0., 0.240) 0.028 "CONTROLS";
+  Stroke_scene.text "white" (-4.950, 0.320, 2.790) (0.170, 0., 0.) (0., 0., 0.240) 0.028 "A ACTION MOVE";
+  Stroke_scene.text "white" (-4.950, 0.320, 2.410) (0.170, 0., 0.) (0., 0., 0.240) 0.028 "S D DIRECTION NW";
+  print_endline "window_window_drag_move: glb parts written"

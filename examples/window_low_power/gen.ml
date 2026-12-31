@@ -1,9 +1,15 @@
 (* Bevy examples/window/low_power.rs (MIT/Apache upstream) -> GLB parts.
    Upstream scene: rotating Cuboid 0.5 srgb(0.8,0.7,0.6),
-   directional light, camera (-2,2,2); Space cycles
+   directional light, camera (-2,2,2), top-left text
+   (white prompt / LIME mode / YELLOW frame); Space cycles
    WinitSettings game/desktop_app(+RequestRedraw/WakeUp),
    PresentMode::AutoNoVsync. Replay: the cube really
-   rotates; four mode bars = the update-mode cycle.
+   rotates (clip bone); text lines are the upstream
+   overlay content as stroke parts (UI excluded).
+   Line8 residual-58 redo 2026-12-31: invented floor +
+   four mode bars + bottom caption removed (they are not
+   in the upstream frame); cube back to upstream 0.5
+   size, overlay text top-left as upstream.
    SCRIPTED REPLAY, not real interaction: see window_low_power.humanoc
    header. Parts are GLB (AGENTS.md default, not OBJ)
    via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
@@ -13,15 +19,8 @@
 #use "../../tools/stroke_scene.ml";;
 
 let () =
-  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
-  Hb_geometry.box_scene "rotator_cube.glb" (0., 0., 1.5) (0.9, 0.9, 0.9) 0.;
-  Hb_geometry.box_scene "mode_game.glb" (-2.2, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  Hb_geometry.box_scene "mode_desktop_app.glb" (-0.75, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  Hb_geometry.box_scene "mode_request_redraw.glb" (0.75, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  Hb_geometry.box_scene "mode_wake_up.glb" (2.2, 0., 0.55) (1.7, 0.22, 0.34) 0.;
-  (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
-     stroke label naming the mechanism (no-label cap), white neon
-     on dark plate; each stroke segment is its own part. *)
-  Hb_geometry.box_scene "caption_plate.glb" (0.000, -1.900, 0.320) (7.900, 0.160, 0.560) 0.;
-  Stroke_scene.text "white" (-3.650, -2.020, 0.140) (0.3349, 0., 0.) (0., 0., 0.380) 0.035 "LOW POWER 4 MODES";
-  print_endline "window_low_power: 6 glb parts written"
+  Hb_geometry.box_scene "rotator_cube.glb" (0., 0., 1.25) (0.5, 0.5, 0.5) 0.;
+  Stroke_scene.text "white" (-1.750, -0.800, 2.350) (0.065, 0., 0.) (0., 0., 0.095) 0.012 "PRESS SPACE BAR";
+  Stroke_scene.text "lime" (-1.750, -0.800, 2.180) (0.065, 0., 0.) (0., 0., 0.095) 0.012 "GAME CONTINUOUS";
+  Stroke_scene.text "yellow" (-1.750, -0.800, 2.010) (0.065, 0., 0.) (0., 0., 0.095) 0.012 "FRAME 0";
+  print_endline "window_low_power: glb parts written"
