@@ -57,7 +57,7 @@ let dir = Filename.dirname Sys.argv.(0)
    main.rt (Rattle ECS); geometry through hb_geometry:
    ellipsoid segments + disc + box primitives. *)
 let write_segment file a b r =
-  Hb_geometry.segment_scene (Filename.concat dir file) a b r 16 12
+  Hb_geometry.segment_scene (Filename.concat dir file) a b r 28 20
 
 let write_disc file r =
   Hb_geometry.disc_scene (Filename.concat dir file)
