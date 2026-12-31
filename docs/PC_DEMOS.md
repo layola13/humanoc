@@ -190,3 +190,47 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
   调度壳）仍与共享 World 分开（host G2 shim 残余的
   示例形态），pc typed 行仍在 framework 侧表非 World
   列；帧序合并仍待协调者裁定（PC_FRAMEWORK 登记）。
+
+## shafts（camera-frame/volumetric-fog-shafts → examples/playcanvas_volumetric_fog_shafts）
+
+线6真接（2026-12-31）：`build_example.ml` pc 依赖图扩到
+shafts；setup 先跑 `build_pc_scene()`——PcApp 四系统建
+8 实体（root + shell/spot_blue/spot_warm/omni/bulb/
+ambient_fill/camera，host 7 guid 同实体 matched、root
+foreign、alive=11 一 World）、typed spot（15/600/
+LINEAR/14/23/PCF3/cookie rgb·0）/omni（5/320/
+volumetricScattering 0.2）/camera（fov45/near1/far2000/
+clear/neutral）/render/script 行、bulb 材质 typed 值
+物化（diffuse 黑 + emissive 存储读回派生 host）、
+carbon-sphere container 登记 + ListLoader 停 Loading、
+Draco classify（used bob-blocked / required loud 拒）、
+LightingParams（shadow atlas 4096/cookie 2048/cookies
+开/PCF3）、CameraFrame 声明（neutral/sharpness0.5/
+bloom0.015/TAA/volFog density0.0015·extinction1·
+anisotropy0.6·max2500·steps10·localSteps32·scale0.5·
+tint/ambient 全参，localSpot 开/localOmni 关按上游
+默认），20 探针（含未知 kind/未注册系统/重复组件/
+未知材质参数/未知资产类型/anisotropy 越界/坏相机/
+未知与重复 script 负探针）Extract 前真跑。host 派生：
+camera fov、bulb emissive、omni 色（round6 保 Extract
+拼写）；标定代偿（远 spot/壳奶油/fog0.068/bloom0.16/
+exposure0.95、omni 上游默认关而 host 开）为 HOST_*
+常量 approx 对账。Extract 语义行不变（20），相似度
+91±5 估不硬报，不渲染不动 preview。
+
+残余：上游 localIntensity 22 超 hb_pc_post validate
+上限 16——loud 探针钉死、链按上限 16 声明，不冒充
+1:1（hb_pc_post 范围面待其线扩）；video cookie 纹理、
+orbit/tumble 动画、CameraControls 输入、资产真抓取/
+Draco 解码 blocked；ambient_fill 为 host 代偿实体无
+pc kind（不发明上游语义）；host 无 attach_point_light/
+set_bounces_in，omni 走 attach_bundle、settings 单例
+直 spawn（bounces=1），待 host 线补 app-bound 入口。
+
+验证：隔离 worktree（已提交 HEAD + 本节文件，因主
+工作区他线在途 material 未提交文件编译红、非本节）
+复跑 `ocaml examples_rattle/build_example.ml
+playcanvas_volumetric_fog_shafts --selftest --hb-cli
+<hb_cli>` 绿：host selftest 44、pc wiring entities=8
+probes=20 matched=7 shared_world=1、setup entities=11
+parts=2 lights=4、等价 20 语义行、gen/stage 2 GLB。

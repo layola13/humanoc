@@ -30,8 +30,9 @@
    bloom_3d). Steps, each fail-loud with the child's output:
      1. rattle build --unproved the example crate (deps hb_ecs,
         hb_app, hb_plugins_bob, hb_example_host; the two
-        PlayCanvas demos playcanvas_welcome / playcanvas_car
-        additionally link the seven hb_pc_* crates, same specs
+        PlayCanvas demos playcanvas_welcome / playcanvas_car /
+        playcanvas_volumetric_fog_shafts additionally link the
+        seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
         PlayCanvas framework/material/asset/post/renderer
         surface -- docs/PC_DEMOS.md G0) to
@@ -381,6 +382,7 @@ let () =
      recompile the PlayCanvas surface per example. *)
   let pc_example =
     name = "playcanvas_welcome" || name = "playcanvas_car"
+    || name = "playcanvas_volumetric_fog_shafts"
   in
   let pc_specs =
     if pc_example then

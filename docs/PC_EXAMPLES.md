@@ -2,8 +2,8 @@
 
 2026-12-31，线7台账复算（基线 65a46f2）：examples 清点
 复跑与首版逐数一致；welcome/car 已真接 hb_pc_* 框架面
-（4d26b2d，详 PC_DEMOS.md，接线≠执行），shafts 仍零
-hb_pc_* 调用。清点工具 `tools/pc_ledger.ml examples
+（4d26b2d，详 PC_DEMOS.md，接线≠执行），shafts 线6
+已真接（见下 shafts 节）。清点工具 `tools/pc_ledger.ml examples
 ~/workspace/refs/playcanvas/examples/src/examples`（只读文本）。
 本地参考仓为稀疏检出：examples 只有 **camera-frame（14 例）
 + demos（6 例）= 20 例**，88 文件 / 28546 文本行 / 40 二进制
@@ -40,8 +40,8 @@ hb_pc_* 调用。清点工具 `tools/pc_ledger.ml examples
 已建例 3/20，未映射 17/20（另 volumetric-fog 两例仅
 crate 形态面，不算建例）。已建例是形态重建（main.rt +
 gen.ml + .humanoc），不是上游 example.mjs 抄码；其中
-welcome/car 已真接 hb_pc_* 校验/声明面（Extract 等价
-56/246 语义行），shafts 未接；相似度/
+三例均已真接 hb_pc_* 校验/声明面（Extract 等价
+56/246/20 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -96,8 +96,8 @@ env 真采样残差。详 PLAYCANVAS_EVAL / FAST_PIPELINE。
 
 ## shafts（camera-frame/volumetric-fog-shafts → examples/playcanvas_volumetric_fog_shafts）
 
-上游：example.mjs+controls.jsx 478 行。humanoc：main.rt 237
-+ gen.ml 256 + .humanoc 111 行。
+上游：example.mjs+controls.jsx 478 行。humanoc：main.rt 577
+（线6 真接 hb_pc_* 后）+ gen.ml 256 + .humanoc 111 行。
 
 依赖面（import 标识 29 个）：AppBase/AppOptions/Asset/
 AssetListLoader/CameraFrame/Entity/StandardMaterial/Texture/
@@ -112,10 +112,19 @@ light（spot+omni）/render/camera/script。
 
 映射/残余：体积雾光束形态 hb_volumetric_fog raymarch+
 shadow atlas+upsample 已落（traced 可见、fast 近似登记）；
-WasmModule 上游用途（雾计算 wasm 面）未抄、CameraFrame
-语义面已在 hb_pc_post 落地但本例未接线（零 hb_pc_*
-调用）、controls UI 排除、真资产 carbon-sphere 未本地
-核验（程序几何/代偿须以 gen.ml 登记为准，不冒充真载）。
+线6 真接 hb_pc_*（详 PC_DEMOS.md shafts 节）：PcApp 四
+系统 + typed camera/light/render/script 行、bulb 材质
+typed 值物化、carbon-sphere container 登记+ListLoader
+停 Loading、Draco classify（used=bob-blocked/required
+loud 拒，WasmModule 为 Draco 解码配置面）、LightingParams
+atlas 4096/2048、CameraFrame 全参声明，共享 World
+matched=7/foreign=1/alive=11，probes=20、Extract 等价
+20 行不变，相似度 91±5 估不硬报。残余：上游
+localIntensity 22 超 hb_pc_post validate 上限 16（loud
+探针钉死、链按上限声明不冒充 1:1）、video cookie/
+orbit+tumble/CameraControls 输入 blocked、controls UI
+排除、真资产 carbon-sphere 未本地核验（程序几何/代偿
+以 gen.ml 登记为准，不冒充真载）。
 
 ## 残余
 
