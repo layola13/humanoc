@@ -268,29 +268,27 @@ the exported README's registered table.
 
 ## 3d_shapes against bob's own render: not matched yet
 
-The first real attempt at a full-scene comparison (bob's camera, lights,
-640x800, exposure -0.45 from the project, bob's own script settings).
-bob's render is 3d_shapes_bob.png (2660 colours, the shapes filling the
-frame). The PlayCanvas capture is 3d_shapes_pc.png (7 colours):
-the CDP screenshot of the tab comes out vertically flipped (its bright
-ground is at the top), and flipped it agrees with bob on 36.1% of
-pixels within 16/255 (up from 4.5% unflipped), so the picture is the
-scene, just wrong way up and far flatter.
+A full-scene comparison (bob's camera, lights, 640x800, exposure -0.45).
+bob's render is 3d_shapes_bob.png (2660 colours); the PlayCanvas tab
+capture is 3d_shapes_pc.png (7 colours), taken at 640x800 exactly as the
+CDP returns it. They agree on 4.5% of pixels within 16/255.
 
-The capture is now upright and repeatable: shot_tab_flip.mjs sets the
-viewport to 640x800 and reverses the rows the CDP tab capture returns
-(the same 36.1% result, 3d_shapes_pc.png). Reading the canvas inside the
-page is still not possible: with preserveDrawingBuffer passed through
-createGraphicsDevice (it reaches getContext, and the context reports
-preserve=true) a readPixels on the default framebuffer is
-INVALID_VALUE (the presented back buffer is not readable), toDataURL and
-a wrapped app.render read back black, and this page's device exposes no
-createRenderTarget to render into instead.
+An earlier note here claimed 36.1% after flipping the capture's rows.
+That was wrong and is retracted: the raw capture is already upright.
+A green emissive marker on one part lands at screen y 269 while the
+camera projection puts it at y 270, matching without any flip (with the
+rows reversed it would be at y 530). The 36.1% came from comparing a
+flipped capture taken while the viewport was offset.
 
-The picture is also far flatter than bob's: 7 colours against 2660,
-which is the lit-shader question from above (the sandbox renderer does
-not compile the full lit shader with its textures), not a camera
-mismatch. So no registered row is removed on this evidence.
+Reading the canvas inside the page is not possible: with
+preserveDrawingBuffer reaching getContext (context reports preserve=true)
+readPixels on the default framebuffer is INVALID_VALUE (the presented
+back buffer is not readable), toDataURL and a wrapped app.render read
+back black, and this page's device exposes no createRenderTarget.
+
+The picture is far flatter than bob's: 7 colours against 2660, the
+lit-shader question from above (the sandbox does not compile the full
+lit shader). So no registered row is removed on this evidence.
 
 ## Why the 3d_shapes picture is sparse: the scene, not the camera
 
@@ -314,3 +312,23 @@ The colour gap remains: 7 colours against bob's 2660, because the
 sandbox's WebGL 2 (SwiftShader) does not compile the standard lit
 shader -- `material.shader` is null and `getProgramLibrary(device)` has
 no library to give a program.
+
+## lighting: a compact example, still not matched
+
+The lighting example is a better test than 3d_shapes because its camera
+is close and most parts are in view. Exported and captured at
+640x800 (lighting_pc.png: 3432 colours) against bob rendered with the
+same camera, lights, world and size from the project's own script
+settings (lighting_bob.png: 20361 colours):
+
+```
+lighting_pc.png vs lighting_bob.png: 512000 px, exact 0.0%,
+within 16 0.1%, colours 3432 vs 2660... (20361)
+```
+
+Both pictures now have thousands of colours -- the shapes' 7-colour
+picture was mostly the 3d_shapes framing -- but they do not match: the
+colours and the lighting differ (bob's walls read dark and its ground
+bright, the export's ground saturates and the walls are lit flat). The
+remaining difference is the lit-shader and light units, not the camera
+(both frames put the parts in the same place).
