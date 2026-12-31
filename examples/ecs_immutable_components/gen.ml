@@ -22,6 +22,7 @@
    - instead of continuous per-frame updates. Text/console output
    - of the upstream example has no bob surface (no UI/text). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -29,7 +30,7 @@ let dir = Filename.dirname Sys.argv.(0)
    motion 's' static on root, 'z' spin in place, 'x' nod,
    'o' orbit about the scene centre (carrier bone). *)
 let entities =
-  [ ("floor", "box", 0.000, 0.300, -0.060, 6.800, 6.600, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
+  [ ("floor", "box", 0.000, -0.400, -0.060, 6.800, 8.000, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
     ("mutable", "box", -2.200, 0.600, 0.700, 1.100, 1.100, 1.100, 0.200, 0.750, 0.300, 'z', 70.0);
     ("immutable", "box", 2.200, 0.600, 0.700, 1.100, 1.100, 1.100, 0.250, 0.450, 0.950, 's', 0.0);
     ("lock_top", "box", 2.200, 0.600, 1.650, 1.500, 1.500, 0.180, 0.450, 0.450, 0.480, 's', 0.0);
@@ -74,7 +75,7 @@ let () =
     | 'x' ->
         p "clippose=ecs:b_%s:%s,0,0:%s,0,0\n" label (f (-.ang)) (f ang)
     | _ -> ()) entities;
-  p "camera=0,-8.5,5.8:0,0,0.6:45\n";
+  p "camera=0,-8.8,6:0,-0.8,0.5:45\n";
   p "light=point:4,-4,8:1,1,1:2600:0\n";
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
@@ -88,5 +89,15 @@ let () =
     let bone = if motion = 's' then "root" else "b_" ^ label in
     p "part=%s:%s:matte:%s,%s,%s:%s\n" label file (f r) (f g) (f b) bone)
     entities;
+  (* Detail review batch 4 (line6, exactly-90 pool #85-112):
+     stroke caption naming the immutable Name mechanism (this
+     example predated the caption standard and had no semantic
+     label); floor extended front for the caption strip,
+     camera retargeted. *)
+  Stroke_scene.text "label" (-2.685, -3.950, 0.140) (0.300, 0., 0.)
+    (0., 0., 0.480) 0.032 "IMMUTABLE NAME";
+  for i = 1 to Stroke_scene.count () do
+    p "part=label_%d:label_%d.glb:matte:0.95,0.95,0.95:root\n" i i
+  done;
   close_out oc;
   Printf.printf "ecs_immutable_components: %d parts\n" (List.length entities)

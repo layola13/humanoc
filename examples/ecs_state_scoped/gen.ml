@@ -96,7 +96,10 @@ let () =
      composition cap (docs/SIMILARITY.md ecs caliber); floor
      shrunk to subject bbox + caption strip, camera pulled in
      so the subject fills the frame width. *)
-  Stroke_scene.text "label" (-1.710, -4.405, 0.140) (0.300, 0., 0.)
+  (* Detail review batch 4 (line6): caption was at y=-4.405,
+     beyond the floor front edge (-3.95), half cropped at the
+     frame bottom; moved back onto the floor strip. *)
+  Stroke_scene.text "label" (-1.710, -3.600, 0.140) (0.300, 0., 0.)
     (0., 0., 0.480) 0.032 "3 STATE 9";
   for i = 1 to Stroke_scene.count () do
     p "part=label_%d:label_%d.glb:matte:0.95,0.95,0.95:root\n" i i
