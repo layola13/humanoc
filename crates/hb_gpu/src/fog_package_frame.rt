@@ -18,12 +18,12 @@
 // scene frame returned). Dual-sigma closed-form error and
 // occlusion-truncation separation judged in fog_package.
 // The march shadow atlas (binding2) is producer-
-// rendered clear (fog_shadow_producer.rt, line2) with
-// every package light shadow-disabled: per-light VPs
-// are not yet derived from package lights, so package
-// occluders do not shadow fog (registered residual,
-// inscatter unoccluded); producer+tap are proven on
-// the probe frame (fog_frame/fog_shadow).
+// rendered from package casters: per-light VPs derived
+// in fog_package_shadow, sun/spot shadow-enabled
+// (point/area omni and shadow=false named dispositions),
+// indexed caster draws into atlas slots, march taps it
+// per step. Surface shading still has no shadow term
+// (registered residual).
 //
 // Same degradation contract as probe/package frames: no
 // ICD / no device / no graphics queue is Blocked (exit 3
@@ -51,14 +51,16 @@ use crate::fog_package::{
     scene_uniform_for_fog, verify_package_fog, PackageFog,
 };
 use crate::fog_local_pipeline::create_compare_sampler;
-use crate::fog_shadow_producer::{
-    create_shadow_producer, render_shadow_atlas,
+use crate::fog_package_shadow::PackageShadowDisposition;
+use crate::fog_shadow_producer::multi::{
+    create_shadow_producer_multi, render_shadow_atlas_multi,
+    ShadowCasterDraw, ShadowLight,
 };
 use crate::fog_pipeline::{
     create_composite_descriptor, create_march_descriptor,
     rewrite_uniform, submit_image_barriers,
 };
-use crate::fog_shadow::{clear_shadow_uniform, ATLAS_HEIGHT, ATLAS_WIDTH};
+use crate::fog_shadow::clear_shadow_uniform;
 use crate::fog_spirv::{
     FOG_COMPOSITE_FRAGMENT_SPIRV, FOG_FRAGMENT_SPIRV,
     FOG_VERTEX_SPIRV,
@@ -453,7 +455,7 @@ unsafe fn render_inner(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, ProbeOutcome> {
-    let (uniform, mvp, scene_buf, vertex_buf, index_buf, shadow_uniform) = (
+    let (uniform, mvp, scene_buf, vertex_buf, index_buf, _shadow_uniform) = (
         &uploads[0],
         &uploads[1],
         &uploads[2],
@@ -469,20 +471,48 @@ unsafe fn render_inner(
         DEPTH_FORMAT,
         VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
         VK_IMAGE_ASPECT_DEPTH,
-        ATLAS_WIDTH,
-        ATLAS_HEIGHT,
-        "package fog shadow atlas clear",
+        fog.shadow.atlas.width,
+        fog.shadow.atlas.height,
+        "package fog shadow atlas",
     )?;
-    // Producer-rendered clear atlas (line2): depth
-    // render pass clear, no caster draws until
-    // per-light VPs exist (header residual).
-    chain.shadow_producer = create_shadow_producer(
-        device, shadow_uniform, ATLAS_WIDTH, ATLAS_HEIGHT,
-        [0.0, 0.0, 1.0, 1.0], VERTEX_STRIDE,
+    // Producer renders package casters per enabled light
+    // into its atlas slot; march taps binding2 per step.
+    let mut slots: Vec<[f32; 4]> = Vec::new();
+    let mut shadow_lights: Vec<ShadowLight> = Vec::new();
+    let mut casters: Vec<ShadowCasterDraw> = Vec::new();
+    let mut di = 0;
+    while di < consumed.draws.len() {
+        let d = &consumed.draws[di];
+        if d.cast_shadow {
+            casters.push(ShadowCasterDraw::indexed(
+                vertex_buf.buffer, index_buf.buffer,
+                d.range.first_index, d.range.index_count,
+                d.range.vertex_offset));
+        }
+        di += 1;
+    }
+    let mut li = 0;
+    while li < fog.shadow.lights.len() {
+        let entry = &fog.shadow.lights[li];
+        if entry.disposition == PackageShadowDisposition::Enabled {
+            shadow_lights.push(ShadowLight {
+                slot_index: slots.len() as u32,
+                view_proj: entry.producer_view_proj,
+                first_draw: 0,
+                draw_count: casters.len() as u32,
+            });
+            slots.push(entry.shadow.slot);
+        }
+        li += 1;
+    }
+    if slots.is_empty() { slots.push([0.0, 0.0, 1.0, 1.0]); }
+    chain.shadow_producer = create_shadow_producer_multi(
+        device, fog.shadow.atlas.width, fog.shadow.atlas.height,
+        VERTEX_STRIDE, &slots[..],
     )?;
-    render_shadow_atlas(
+    render_shadow_atlas_multi(
         device, queue, family, &chain.shadow_producer,
-        chain.atlas_clear.view, &[],
+        chain.atlas_clear.view, &shadow_lights[..], &casters[..],
     )?;
     chain.scene = create_fog_image(
         device,
@@ -760,7 +790,7 @@ unsafe fn render_inner(
             println!(
                 "gpu: package fog frame {}x{} (fog buffer, scale \
                  0.5) package draw MRT L_surf+linear-depth -> \
-                 march(binding1 depth+binding2 producer-clear atlas, lights shadow-disabled)->composite readback ok \
+                 march(binding1 depth+binding2 package-caster atlas, shadow lights {}/{})->composite readback ok \
                  sigma_scene {} sigma_low {:.4} err({:.2},{:.2},{:.2}) \
                  sigma_high {:.4} err({:.2},{:.2},{:.2}) bytes; \
                  foreground {} px depth_mean {:.2}m sky {} px; \
@@ -768,6 +798,8 @@ unsafe fn render_inner(
                  lights {} delta {:.2} bytes; draws {}",
                 width,
                 height,
+                fog.shadow.enabled_count,
+                fog.lights.len(),
                 fog.sigma_scene,
                 fog.plan_low.sigma,
                 rep.err_low[0],

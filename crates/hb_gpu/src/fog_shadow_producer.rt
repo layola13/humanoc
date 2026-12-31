@@ -22,16 +22,30 @@
 // uncompiled on this machine like the rest; the
 // SPIR-V form is the true-run one.
 //
-// Registered residuals, not claimed: one slot viewport
-// per producer instance (multi-light atlas = one
-// producer render per light into its slot, not yet
-// orchestrated; probe enables one light, package
-// lights stay shadow-disabled until per-light VPs are
-// derived from package lights); indexed package
-// geometry not yet drawn as casters (draw list is
-// non-indexed vertex ranges); omni cube-face/cascade
-// slots stay CPU contract; depth bias is the march
-// tap's constant bias, no slope-scaled raster bias.
+// Multi-light form (line2, same day): one depth
+// pipeline per atlas slot (viewport+scissor baked per
+// slot — sys.rt declares no vkCmdSetViewport/Scissor
+// or dynamic-state type and externs are sys-only, so
+// dynamic state is a sys-line residual, not faked
+// here), per-light view-proj as 64B vertex push
+// constants (SHADOW_PUSH_VERTEX_SPIRV in multi, no
+// per-light uniform/descriptor), caster draws indexed
+// (package geometry, u32 indices, vertex_offset) or
+// plain vertex ranges, all lights in one render pass
+// / one submission: whole-atlas clear 1.0, then each
+// light binds its slot pipeline, pushes its VP and
+// draws its caster range. Slots must be disjoint
+// (march clamp contract); overlap is refused loudly.
+// Caller wiring still owed outside this file: derive
+// per-light VPs + cast_shadow caster ranges from
+// package lights/draws and enable the lights in the
+// march uniform (fog_package_frame line; package
+// lights stay shadow-disabled until then), GLSL/WGSL
+// twin registration for the push vertex
+// (fog_shaders.rt), selftest registration. Omni
+// cube-face/cascade = caller passes one slot entry
+// per face/cascade; depth bias stays the march tap's
+// constant bias, no slope-scaled raster bias.
 // bob traced remains the sole acceptance truth; GPU
 // frames enter no preview/ledger/verify.
 
@@ -49,6 +63,18 @@ use crate::scene_setup::{
 };
 use crate::shader::validate_spirv;
 use crate::sys::*;
+
+/// Multi-light form (per-slot pipelines, push VP,
+/// indexed casters) in fog_shadow_producer/multi.rt
+/// (Rattle submodule layout, sys/pipeline_types
+/// precedent; no #[path] support), re-exported so the
+/// public surface stays crate::fog_shadow_producer::*.
+pub mod multi;
+pub use multi::{
+    create_shadow_producer_multi, render_shadow_atlas_multi,
+    ShadowCasterDraw, ShadowLight, SHADOW_PUSH_BYTES,
+    SHADOW_PUSH_VERTEX_SPIRV,
+};
 
 /// Depth-only fragment, hand SPIR-V 1.0.
 /// GLSL equivalent: `void main() {}` with no outputs;
@@ -96,6 +122,13 @@ pub struct ShadowProducer {
     fragment_module: VkHandle,
     atlas_width: u32,
     atlas_height: u32,
+    // Multi-light form (create_shadow_producer_multi):
+    // one pipeline per slot, push-constant layout, no
+    // descriptor. Empty/zero on the legacy form.
+    push_layout: VkHandle,
+    push_vertex_module: VkHandle,
+    slot_pipelines: Vec<VkHandle>,
+    slots: Vec<[f32; 4]>,
 }
 
 impl ShadowProducer {
@@ -109,10 +142,28 @@ impl ShadowProducer {
             fragment_module: 0,
             atlas_width,
             atlas_height,
+            push_layout: 0,
+            push_vertex_module: 0,
+            slot_pipelines: Vec::new(),
+            slots: Vec::new(),
         }
     }
 
+    /// Slot count of the multi-light form (0 = legacy
+    /// single-slot producer, render_shadow_atlas only).
+    pub fn slot_count(&self) -> usize {
+        self.slot_pipelines.len()
+    }
+
     pub unsafe fn destroy(&self, device: VkHandle) {
+        let mut i = 0usize;
+        while i < self.slot_pipelines.len() {
+            if self.slot_pipelines[i] != 0 {
+                vkDestroyPipeline(
+                    device, self.slot_pipelines[i], std::ptr::null());
+            }
+            i += 1;
+        }
         if self.pipeline != 0 {
             vkDestroyPipeline(device, self.pipeline, std::ptr::null());
         }
@@ -122,8 +173,16 @@ impl ShadowProducer {
         if self.layout != 0 {
             vkDestroyPipelineLayout(device, self.layout, std::ptr::null());
         }
+        if self.push_layout != 0 {
+            vkDestroyPipelineLayout(
+                device, self.push_layout, std::ptr::null());
+        }
         if self.vertex_module != 0 {
             vkDestroyShaderModule(device, self.vertex_module, std::ptr::null());
+        }
+        if self.push_vertex_module != 0 {
+            vkDestroyShaderModule(
+                device, self.push_vertex_module, std::ptr::null());
         }
         if self.fragment_module != 0 {
             vkDestroyShaderModule(
@@ -501,25 +560,68 @@ pub unsafe fn render_shadow_atlas(
         }
         i += 1;
     }
+    let outcome = submit_atlas(
+        device, queue, family, producer, atlas_view,
+        move |cmd| {
+            vkCmdBindPipeline(
+                cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, producer.pipeline);
+            vkCmdBindDescriptorSets(
+                cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, producer.layout,
+                0, 1, &producer.desc.set, 0, std::ptr::null(),
+            );
+            let mut i = 0usize;
+            while i < draws.len() {
+                let offset: u64 = 0;
+                vkCmdBindVertexBuffers(
+                    cmd, 0, 1, &draws[i].vertex_buffer, &offset);
+                vkCmdDraw(
+                    cmd, draws[i].vertex_count, 1,
+                    draws[i].first_vertex, 0);
+                i += 1;
+            }
+        },
+    );
+    outcome
+}
+
+/// Shared atlas submission (legacy + multi): framebuffer
+/// over `atlas_view`, one command buffer, whole-atlas
+/// clear 1.0 render pass with `record` issuing the
+/// binds/draws inside it, fence-waited. On return the
+/// atlas is depth-stencil-read-only for the march.
+unsafe fn submit_atlas<F>(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    producer: &ShadowProducer,
+    atlas_view: VkHandle,
+    record: F,
+) -> Result<(), ProbeOutcome>
+where
+    F: FnOnce(VkHandle) + Drop,
+{
     let framebuffer = create_framebuffer(
         device, producer.render_pass, &[atlas_view],
         producer.atlas_width, producer.atlas_height,
     )?;
-    let outcome = submit_shadow_atlas(
-        device, queue, family, producer, framebuffer, draws,
+    let outcome = submit_atlas_inner(
+        device, queue, family, producer, framebuffer, record,
     );
     vkDestroyFramebuffer(device, framebuffer, std::ptr::null());
     outcome
 }
 
-unsafe fn submit_shadow_atlas(
+unsafe fn submit_atlas_inner<F>(
     device: VkHandle,
     queue: VkHandle,
     family: u32,
     producer: &ShadowProducer,
     framebuffer: VkHandle,
-    draws: &[ShadowDraw],
-) -> Result<(), ProbeOutcome> {
+    record: F,
+) -> Result<(), ProbeOutcome>
+where
+    F: FnOnce(VkHandle) + Drop,
+{
     let pool_info = CommandPoolCreateInfo {
         s_type: ST_COMMAND_POOL_CREATE_INFO,
         p_next: std::ptr::null(),
@@ -532,20 +634,23 @@ unsafe fn submit_shadow_atlas(
         return Err(err_at("vkCreateCommandPool(shadow producer)", r));
     }
     let outcome = record_and_submit(
-        device, queue, pool, producer, framebuffer, draws,
+        device, queue, pool, producer, framebuffer, record,
     );
     vkDestroyCommandPool(device, pool, std::ptr::null());
     outcome
 }
 
-unsafe fn record_and_submit(
+unsafe fn record_and_submit<F>(
     device: VkHandle,
     queue: VkHandle,
     pool: VkHandle,
     producer: &ShadowProducer,
     framebuffer: VkHandle,
-    draws: &[ShadowDraw],
-) -> Result<(), ProbeOutcome> {
+    record: F,
+) -> Result<(), ProbeOutcome>
+where
+    F: FnOnce(VkHandle) + Drop,
+{
     let alloc_info = CommandBufferAllocateInfo {
         s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
         p_next: std::ptr::null(),
@@ -585,20 +690,7 @@ unsafe fn record_and_submit(
         p_clear_values: clear.as_ptr(),
     };
     vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, producer.pipeline);
-    vkCmdBindDescriptorSets(
-        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, producer.layout, 0, 1,
-        &producer.desc.set, 0, std::ptr::null(),
-    );
-    let mut i = 0usize;
-    while i < draws.len() {
-        let offset: u64 = 0;
-        vkCmdBindVertexBuffers(
-            cmd, 0, 1, &draws[i].vertex_buffer, &offset);
-        vkCmdDraw(
-            cmd, draws[i].vertex_count, 1, draws[i].first_vertex, 0);
-        i += 1;
-    }
+    record(cmd);
     vkCmdEndRenderPass(cmd);
     let r = vkEndCommandBuffer(cmd);
     if r != VK_SUCCESS {

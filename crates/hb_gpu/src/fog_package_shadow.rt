@@ -1,0 +1,800 @@
+// hb_gpu::fog_package_shadow — per-light shadow view-proj
+// derivation from a scene package (line1, 2026-12-31).
+// Pure: no Vulkan, no extern, no device.
+//
+// Why: user judged the fast frame washed out, no light
+// pillar. Registered root cause (fog_package.rt /
+// fog_package_frame.rt): package lights are shadow-
+// disabled and the march atlas is producer-rendered
+// clear, so the tap returns visibility exactly 1 for
+// every light at every step (fog_pass FogLightShadow
+// disabled form). Inscatter is unoccluded everywhere;
+// no occluder can carve a shaft. This module is the
+// missing derivation: GpuScenePackage lights + part
+// bounds -> per-light VP / atlas slot / intensity in
+// the exact fog_pass contract (FogLightShadow +
+// FogShadowAtlas, packed by pack_march_uniform_atlas
+// at march set0/binding2, one slot-clamped tap per
+// light per step, outside-frustum = lit, visibility
+// mixed 1-intensity+intensity*lit).
+//
+// Frame trap: package lights/bounds/geometry vertices
+// are glTF Y-up metres (scene_package.rt), but the
+// march point the tap projects is Z-up (fog_package
+// rotates Y-up -> Z-up by (x,-z,y)). One matrix cannot
+// serve both inputs, so each enabled light carries two
+// matrices giving identical clip positions:
+//   producer_view_proj: clip = VP * p_yup, for the
+//     producer drawing package casters into the slot;
+//   shadow.view_proj: clip = VP * p_zup, the march
+//     contract, = producer VP * R^-1 with R^-1 mapping
+//     march point to Y-up: (x,y,z) -> (x,z,-y).
+// Selftest pins project(producer,p) ==
+// project(march,to_zup(p)) and that the swapped frame
+// differs. Both are camera.rt Vulkan form (column-
+// major, NDC y down, depth 0..1, right-handed look_at),
+// matching producer raster depth and the tap's
+// uv = ndc*0.5+0.5, depth = ndc.z (fog_shadow.rt).
+//
+// Occluders: parts with cast_shadow=true (visible or
+// not; invisible cast-only is the PlayCanvas form
+// fog_shadow already uses; including it only loosens
+// the fit). bounds_min/max are world Y-up AABBs
+// (scene_consume validates vs transformed GLB). No
+// casters -> all disabled, disposition NoCasters
+// (clear-atlas equivalent, stated, not an error).
+//
+// Sun (march kind 0): ortho, only aim direction
+// normalize(look-at) matters (translation-invariant,
+// pinned). Basis matches camera::look_at (+Y up hint,
+// +Z fallback). Caster-AABB corners in light space:
+// half_height = max(max|v|, max|u|/slot_aspect) *
+// (1+margin_frac), floored 1cm. Eye on the aim axis
+// through bounds centre, pad_depth before the nearest
+// corner, near = pad_depth/2. Far extends past the
+// farthest corner by far_extension (default bounds
+// diagonal): the shadow volume is the caster extruded
+// along the aim, so a fog point behind the caster has
+// its uv but larger depth; far fitted to the AABB
+// alone would project it depth>1 = outside = lit,
+// killing the shaft where it should be darkest.
+//
+// Spot (kind 2): perspective at->look, vertical fov
+// covering the outer cone (angle_deg is the half-
+// angle; fog_package cos_outer = cos(angle)), widened
+// by 1/min(1,slot_aspect) so a narrow slot does not
+// clip cone sides, clamped at 170deg with fov_clamped
+// recorded (angle>=85deg is not a perspective frustum;
+// inner cone still shadows, rim reads lit, stated).
+// Near/far from caster-corner depths along aim, near
+// floored max(far*1e-4,1mm), far extended as above.
+// All casters behind (max corner depth <= 0) ->
+// disabled CastersBehindLight. Casters outside the
+// cone need no fit: an occluder of an in-cone point
+// lies on the light->point segment, inside the cone.
+//
+// Point/area (kind 1; area lowers to point in
+// fog_package): explicitly downgraded shadow-disabled,
+// disposition OmniNoCubeSlot. One slot holds one VP;
+// omni needs cube faces neither the march appendix
+// nor the producer (one slot viewport per render) can
+// express. Aiming one VP at the bounds centre would
+// fabricate a cone the light does not have. The light
+// still inscatters unshadowed; sun/spot pillars in
+// the same package are unaffected. Refusing the whole
+// frame over one point light would lose the pillar.
+//
+// Slots: enabled lights only, compacted in package
+// order (disabled keep the disabled-contract slot),
+// ceil(sqrt(n)) grid. plan.lights[i]/atlas.lights[i]
+// aligns with fog_package lights[i]. >FOG_MAX_LIGHTS
+// refuses loudly (fog_package rule). Intensity default
+// 1.0 (full occlusion, probe form), bias 0.001. Atlas
+// default 1024x1024 (256x128 probe atlas over 8 slots
+// leaves ~85px slots, blocky shaft edge); wiring must
+// size atlas/producer from plan.atlas, not probe consts.
+//
+// Wiring (coordinator): register in lib.rt;
+// fog_package_frame resolves this plan, packs march
+// uniform via pack_march_uniform_atlas(plan.atlas),
+// creates atlas/producer at plan dimensions, renders
+// each enabled light's cast_shadow parts with
+// producer_view_proj into its slot (clear once, then
+// load; indexed casters + multi-slot orchestration are
+// producer residuals). Ambient inscatter stays
+// unshadowed by contract, bounding pillar contrast if
+// ambient dominates; this removes visibility=1 washout,
+// it does not retune exposure/ambient. bob remains the
+// sole acceptance truth; no preview/ledger/verify.
+
+use crate::camera::{look_at, ortho_vulkan, perspective_vulkan, Mat4, PI};
+use crate::fog_pass::{FogLightShadow, FogShadowAtlas, FOG_MAX_LIGHTS};
+use crate::scene_package::{GpuScenePackage, SceneLightKind};
+
+/// Presentation dials. Defaults: 1024x1024 atlas, probe
+/// bias/intensity, 5% margin, far extension auto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageShadowConfig {
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    /// March tap depth bias, fog_pass range [0, 0.1].
+    pub bias: f32,
+    /// Visibility mix [0, 1]; 1 = full occlusion.
+    pub intensity: f32,
+    /// Frustum fit margin fraction [0, 0.5].
+    pub margin_frac: f64,
+    /// Shadow-volume depth past casters, metres;
+    /// 0 = auto (caster bounds diagonal).
+    pub far_extension_m: f64,
+}
+
+impl PackageShadowConfig {
+    pub fn defaults() -> PackageShadowConfig {
+        PackageShadowConfig {
+            atlas_width: 1024, atlas_height: 1024, bias: 0.001,
+            intensity: 1.0, margin_frac: 0.05, far_extension_m: 0.0,
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.atlas_width == 0 || self.atlas_height == 0
+            || self.atlas_width > 8192 || self.atlas_height > 8192 {
+            return Err(String::from(
+                "gpu package shadow: atlas dimensions out of [1,8192]"));
+        }
+        if !(self.bias >= 0.0 && self.bias <= 0.1) {
+            return Err(String::from("gpu package shadow: bias out of [0,0.1]"));
+        }
+        if !(self.intensity >= 0.0 && self.intensity <= 1.0) {
+            return Err(String::from(
+                "gpu package shadow: intensity out of [0,1]"));
+        }
+        if !(self.margin_frac >= 0.0 && self.margin_frac <= 0.5) {
+            return Err(String::from(
+                "gpu package shadow: margin_frac out of [0,0.5]"));
+        }
+        if !(self.far_extension_m >= 0.0 && self.far_extension_m <= 1.0e6) {
+            return Err(String::from(
+                "gpu package shadow: far_extension_m out of [0,1e6]"));
+        }
+        Ok(())
+    }
+}
+
+/// Why a light is/is not shadowed; nothing degrades silently.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PackageShadowDisposition {
+    Enabled,
+    /// Package states shadow=false for this light.
+    ShadowDisabled,
+    /// Point/area omni: no cube slots in the contract.
+    OmniNoCubeSlot,
+    /// No cast_shadow parts in the package.
+    NoCasters,
+    /// Spot with every caster behind the light.
+    CastersBehindLight,
+}
+
+impl PackageShadowDisposition {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PackageShadowDisposition::Enabled => "enabled",
+            PackageShadowDisposition::ShadowDisabled => "shadow-disabled",
+            PackageShadowDisposition::OmniNoCubeSlot => "omni-no-cube-slot",
+            PackageShadowDisposition::NoCasters => "no-casters",
+            PackageShadowDisposition::CastersBehindLight => {
+                "casters-behind-light"
+            }
+        }
+    }
+}
+
+/// One package light's derivation, package-order aligned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageLightShadow {
+    pub light_index: usize,
+    pub disposition: PackageShadowDisposition,
+    /// March contract: view_proj takes a Z-up march point.
+    pub shadow: FogLightShadow,
+    /// Producer contract: same clip from Y-up vertex.
+    /// Identity if disabled.
+    pub producer_view_proj: [f32; 16],
+    /// Frustum near/far metres; 0 if disabled.
+    pub near_m: f64,
+    pub far_m: f64,
+    /// Spot vertical fov degrees; 0 for sun/disabled.
+    pub fov_deg: f64,
+    pub fov_clamped: bool,
+    /// Sun ortho half-height metres; 0 otherwise.
+    pub half_height_m: f64,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct PackageShadowPlan {
+    /// Ready for pack_march_uniform_atlas.
+    pub atlas: FogShadowAtlas,
+    pub lights: Vec<PackageLightShadow>,
+    pub enabled_count: usize,
+    pub caster_count: usize,
+    /// World Y-up caster AABB union; None if no casters.
+    pub bounds_min: Option<(f64, f64, f64)>,
+    pub bounds_max: Option<(f64, f64, f64)>,
+}
+
+type V3 = (f64, f64, f64);
+
+fn sub(a: V3, b: V3) -> V3 { (a.0 - b.0, a.1 - b.1, a.2 - b.2) }
+fn add(a: V3, b: V3) -> V3 { (a.0 + b.0, a.1 + b.1, a.2 + b.2) }
+fn scale(a: V3, s: f64) -> V3 { (a.0 * s, a.1 * s, a.2 * s) }
+fn dot(a: V3, b: V3) -> f64 { a.0 * b.0 + a.1 * b.1 + a.2 * b.2 }
+fn cross(a: V3, b: V3) -> V3 {
+    (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0)
+}
+fn norm(a: V3) -> V3 {
+    let len = dot(a, a).sqrt();
+    if len > 0.0 { scale(a, 1.0 / len) } else { (0.0, 0.0, 0.0) }
+}
+fn finite3(p: V3) -> bool {
+    p.0.is_finite() && p.1.is_finite() && p.2.is_finite()
+}
+
+/// World Y-up AABB union of cast_shadow parts.
+/// Ok(None) when the package has no casters.
+pub fn caster_bounds(
+    package: &GpuScenePackage,
+) -> Result<Option<(V3, V3, usize)>, String> {
+    let mut lo: V3 = (0.0, 0.0, 0.0);
+    let mut hi: V3 = (0.0, 0.0, 0.0);
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < package.parts.len() {
+        let p = &package.parts[i];
+        if p.cast_shadow {
+            if !finite3(p.bounds_min) || !finite3(p.bounds_max) {
+                return Err(format!(
+                    "gpu package shadow: caster {} bounds not finite", p.name));
+            }
+            if p.bounds_min.0 > p.bounds_max.0
+                || p.bounds_min.1 > p.bounds_max.1
+                || p.bounds_min.2 > p.bounds_max.2 {
+                return Err(format!(
+                    "gpu package shadow: caster {} bounds inverted", p.name));
+            }
+            if count == 0 {
+                lo = p.bounds_min;
+                hi = p.bounds_max;
+            } else {
+                lo = (lo.0.min(p.bounds_min.0), lo.1.min(p.bounds_min.1),
+                      lo.2.min(p.bounds_min.2));
+                hi = (hi.0.max(p.bounds_max.0), hi.1.max(p.bounds_max.1),
+                      hi.2.max(p.bounds_max.2));
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    if count == 0 { Ok(None) } else { Ok(Some((lo, hi, count))) }
+}
+
+/// Atlas slot rect (uv offset xy, scale zw) for k-th
+/// enabled light of enabled_count, ceil(sqrt(n)) grid.
+pub fn slot_rect(k: usize, enabled_count: usize) -> [f32; 4] {
+    if enabled_count == 0 { return [0.0, 0.0, 1.0, 1.0]; }
+    let cols = (enabled_count as f64).sqrt().ceil() as usize;
+    let rows = (enabled_count + cols - 1) / cols;
+    [(k % cols) as f32 / cols as f32, (k / cols) as f32 / rows as f32,
+     1.0 / cols as f32, 1.0 / rows as f32]
+}
+
+fn slot_aspect(config: &PackageShadowConfig, slot: [f32; 4]) -> f64 {
+    (config.atlas_width as f64 * slot[2] as f64)
+        / (config.atlas_height as f64 * slot[3] as f64)
+}
+
+/// March VP from producer VP: VP_yup * R^-1,
+/// R^-1: (x,y,z)_zup -> (x,z,-y)_yup. Column-major.
+pub fn march_view_proj(producer_view_proj: &[f32; 16]) -> [f32; 16] {
+    let mut rinv = [0.0f32; 16];
+    rinv[0] = 1.0;
+    rinv[6] = -1.0;
+    rinv[9] = 1.0;
+    rinv[15] = 1.0;
+    Mat4 { m: *producer_view_proj }.mul(&Mat4 { m: rinv }).m
+}
+
+/// Basis matching camera::look_at (+Y hint, +Z fallback).
+fn light_basis(forward: V3) -> (V3, V3) {
+    let mut right = cross(forward, (0.0, 1.0, 0.0));
+    if dot(right, right) < 1.0e-12 {
+        right = cross(forward, (0.0, 0.0, 1.0));
+    }
+    let right = norm(right);
+    (right, cross(right, forward))
+}
+
+fn corners(lo: V3, hi: V3) -> [V3; 8] {
+    [(lo.0, lo.1, lo.2), (hi.0, lo.1, lo.2), (lo.0, hi.1, lo.2),
+     (hi.0, hi.1, lo.2), (lo.0, lo.1, hi.2), (hi.0, lo.1, hi.2),
+     (lo.0, hi.1, hi.2), (hi.0, hi.1, hi.2)]
+}
+
+fn disabled_light(
+    light_index: usize,
+    disposition: PackageShadowDisposition,
+    intensity: f32,
+) -> PackageLightShadow {
+    let mut shadow = FogLightShadow::disabled();
+    shadow.intensity = intensity;
+    PackageLightShadow {
+        light_index, disposition, shadow,
+        producer_view_proj: shadow.view_proj,
+        near_m: 0.0, far_m: 0.0, fov_deg: 0.0,
+        fov_clamped: false, half_height_m: 0.0,
+    }
+}
+
+/// Derive the per-light shadow plan. Refuses loudly:
+/// >FOG_MAX_LIGHTS, sun/spot without usable look, spot
+/// angle unstated/out of (0,180), non-finite values,
+/// invalid config. Point/area, no-caster, casters-
+/// behind degrade per light with named disposition.
+pub fn resolve_package_shadow(
+    package: &GpuScenePackage,
+    config: &PackageShadowConfig,
+) -> Result<PackageShadowPlan, String> {
+    config.validate()?;
+    if package.lights.len() > FOG_MAX_LIGHTS {
+        return Err(format!(
+            "gpu package shadow: {} lights exceed march cap {}; \
+             refusing to truncate the shadow subset",
+            package.lights.len(), FOG_MAX_LIGHTS));
+    }
+    // Validate every light first, even ones that will
+    // degrade: a gate breach must not hide behind a disposition.
+    let mut i = 0;
+    while i < package.lights.len() {
+        let l = &package.lights[i];
+        if !finite3(l.at) {
+            return Err(format!(
+                "gpu package shadow: light {} at not finite", l.name));
+        }
+        if l.kind != SceneLightKind::Point {
+            let look = match l.look {
+                Some(v) if finite3(v) => v,
+                _ => return Err(format!(
+                    "gpu package shadow: light {} look unstated/not \
+                     finite (gate breach)", l.name)),
+            };
+            if l.kind != SceneLightKind::Area && look == l.at {
+                return Err(format!(
+                    "gpu package shadow: light {} look == at (no aim)",
+                    l.name));
+            }
+        }
+        if l.kind == SceneLightKind::Spot {
+            match l.angle_deg {
+                Some(a) if a > 0.0 && a < 180.0 => {}
+                _ => return Err(format!(
+                    "gpu package shadow: spot {} angle unstated/out \
+                     of (0,180) (gate breach)", l.name)),
+            }
+        }
+        i += 1;
+    }
+    let (lo, hi, caster_count) = match caster_bounds(package)? {
+        Some(v) => v,
+        None => ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0),
+    };
+    let center = scale(add(lo, hi), 0.5);
+    let diag = dot(sub(hi, lo), sub(hi, lo)).sqrt();
+    let far_ext = if config.far_extension_m > 0.0 {
+        config.far_extension_m
+    } else { diag };
+    let pad_depth = (config.margin_frac * diag).max(0.01);
+    let pts = corners(lo, hi);
+
+    // First pass dispositions; slots over enabled only.
+    let mut dispositions: Vec<PackageShadowDisposition> = Vec::new();
+    let mut enabled_count = 0usize;
+    i = 0;
+    while i < package.lights.len() {
+        let l = &package.lights[i];
+        let d = if !l.shadow {
+            PackageShadowDisposition::ShadowDisabled
+        } else { match l.kind {
+            SceneLightKind::Point | SceneLightKind::Area => {
+                PackageShadowDisposition::OmniNoCubeSlot
+            }
+            SceneLightKind::Sun | SceneLightKind::Spot => {
+                if caster_count == 0 {
+                    PackageShadowDisposition::NoCasters
+                } else if l.kind == SceneLightKind::Spot {
+                    let aim = norm(sub(l.look.unwrap(), l.at));
+                    let mut t_max = f64::NEG_INFINITY;
+                    let mut c = 0;
+                    while c < 8 {
+                        t_max = t_max.max(dot(sub(pts[c], l.at), aim));
+                        c += 1;
+                    }
+                    if t_max <= 0.0 {
+                        PackageShadowDisposition::CastersBehindLight
+                    } else { PackageShadowDisposition::Enabled }
+                } else { PackageShadowDisposition::Enabled }
+            }
+        } };
+        if d == PackageShadowDisposition::Enabled { enabled_count += 1; }
+        dispositions.push(d);
+        i += 1;
+    }
+
+    let mut atlas = FogShadowAtlas {
+        width: config.atlas_width, height: config.atlas_height,
+        bias: config.bias,
+        lights: [FogLightShadow::disabled(); FOG_MAX_LIGHTS],
+    };
+    let mut lights: Vec<PackageLightShadow> = Vec::new();
+    let mut slot_k = 0usize;
+    i = 0;
+    while i < package.lights.len() {
+        let l = &package.lights[i];
+        let disposition = dispositions[i];
+        if disposition != PackageShadowDisposition::Enabled {
+            let entry = disabled_light(i, disposition, config.intensity);
+            atlas.lights[i] = entry.shadow;
+            lights.push(entry);
+            i += 1;
+            continue;
+        }
+        let slot = slot_rect(slot_k, enabled_count);
+        slot_k += 1;
+        let aspect = slot_aspect(config, slot);
+        let aim = norm(sub(l.look.unwrap(), l.at));
+        let (producer_vp, near_m, far_m, fov_deg, fov_clamped, half_h) =
+            if l.kind == SceneLightKind::Sun {
+                let (right, up) = light_basis(aim);
+                let (mut u_max, mut v_max) = (0.0f64, 0.0f64);
+                let (mut w_min, mut w_max) =
+                    (f64::INFINITY, f64::NEG_INFINITY);
+                let mut c = 0;
+                while c < 8 {
+                    let rel = sub(pts[c], center);
+                    u_max = u_max.max(dot(rel, right).abs());
+                    v_max = v_max.max(dot(rel, up).abs());
+                    let w = dot(rel, aim);
+                    w_min = w_min.min(w);
+                    w_max = w_max.max(w);
+                    c += 1;
+                }
+                let half = (v_max.max(u_max / aspect)
+                    * (1.0 + config.margin_frac)).max(0.01);
+                let eye = sub(center, scale(aim, -w_min + pad_depth));
+                let near = (pad_depth * 0.5).max(1.0e-4);
+                let far = ((w_max - w_min) + pad_depth + far_ext)
+                    .max(near + 0.01);
+                let vp = ortho_vulkan(half, aspect, near, far)
+                    .mul(&look_at(eye, center, (0.0, 1.0, 0.0))).m;
+                (vp, near, far, 0.0, false, half)
+            } else {
+                let (mut t_min, mut t_max) =
+                    (f64::INFINITY, f64::NEG_INFINITY);
+                let mut c = 0;
+                while c < 8 {
+                    let t = dot(sub(pts[c], l.at), aim);
+                    t_min = t_min.min(t);
+                    t_max = t_max.max(t);
+                    c += 1;
+                }
+                let far = (t_max + far_ext).max(0.02);
+                let near_floor = (far * 1.0e-4).max(1.0e-3);
+                let mut near = t_min - pad_depth;
+                if near < near_floor { near = near_floor; }
+                if near >= far { near = far * 0.5; }
+                let angle = l.angle_deg.unwrap();
+                let half_deg = if angle >= 90.0 { 180.0 } else {
+                    ((angle * PI / 180.0).tan() / aspect.min(1.0))
+                        .atan2(1.0) * 180.0 / PI
+                };
+                let mut fov = half_deg * 2.0;
+                let clamped = fov > 170.0;
+                if clamped { fov = 170.0; }
+                let vp = perspective_vulkan(fov, aspect, near, far)
+                    .mul(&look_at(l.at, l.look.unwrap(), (0.0, 1.0, 0.0))).m;
+                (vp, near, far, fov, clamped, 0.0)
+            };
+        let shadow = FogLightShadow {
+            enabled: true, intensity: config.intensity,
+            view_proj: march_view_proj(&producer_vp), slot,
+        };
+        atlas.lights[i] = shadow;
+        lights.push(PackageLightShadow {
+            light_index: i, disposition, shadow,
+            producer_view_proj: producer_vp, near_m, far_m,
+            fov_deg, fov_clamped, half_height_m: half_h,
+        });
+        i += 1;
+    }
+    atlas.validate(package.lights.len())
+        .map_err(|e| format!("gpu package shadow: {}", e.msg))?;
+    Ok(PackageShadowPlan {
+        atlas, lights, enabled_count, caster_count,
+        bounds_min: if caster_count > 0 { Some(lo) } else { None },
+        bounds_max: if caster_count > 0 { Some(hi) } else { None },
+    })
+}
+
+/// Pure selftest (no device): sun ortho/shadow volume,
+/// spot cone, omni downgrade, frame equivalence, slot
+/// grid, refusals, sample package.
+pub fn selftest() -> Result<usize, String> {
+    use crate::fog_shadow::project;
+    use crate::scene_package::{
+        SceneAlphaMode, SceneCamera, SceneEnvironment, SceneLight,
+        SceneMaterial, ScenePart, SceneView,
+    };
+    fn check(ok: bool, what: &str) -> Result<(), String> {
+        if ok { Ok(()) } else {
+            Err(format!("hb_gpu package shadow selftest failed: {}", what))
+        }
+    }
+    fn near(a: f64, b: f64, eps: f64) -> bool { (a - b).abs() < eps }
+    fn light(name: &str, kind: SceneLightKind, at: V3,
+             look: Option<V3>, angle_deg: Option<f64>) -> SceneLight {
+        SceneLight {
+            name: String::from(name), kind, at, look,
+            color: (1.0, 1.0, 1.0), power: 1.0, size: 0.0,
+            angle_deg, blend: None, range: None, shadow: true,
+        }
+    }
+    fn part(name: &str, lo: V3, hi: V3, cast: bool) -> ScenePart {
+        ScenePart {
+            name: String::from(name), file: String::from("x.glb"),
+            node: None, material: String::from("m"),
+            translation: (0.0, 0.0, 0.0), rotation_deg: (0.0, 0.0, 0.0),
+            scale: (1.0, 1.0, 1.0), center: scale(add(lo, hi), 0.5),
+            bounds_min: lo, bounds_max: hi, visible: true,
+            cast_shadow: cast, lod: 0,
+        }
+    }
+    fn package(lights: Vec<SceneLight>,
+               parts: Vec<ScenePart>) -> GpuScenePackage {
+        GpuScenePackage {
+            frame_id: 1,
+            views: vec![SceneView {
+                name: String::from("main"), camera: String::from("cam"),
+                width: 854, height: 480, clear_color: (0.0, 0.0, 0.0),
+            }],
+            cameras: vec![SceneCamera {
+                name: String::from("cam"), at: (0.0, 2.0, 5.0),
+                look: (0.0, 1.0, 0.0), fov_deg: 40.0,
+                ortho: false, active: true,
+            }],
+            lights,
+            materials: vec![SceneMaterial {
+                name: String::from("m"), preset: String::from(""),
+                base_color: (1.0, 1.0, 1.0), alpha: 1.0,
+                alpha_mode: SceneAlphaMode::Opaque, alpha_cutoff: 0.5,
+                metallic: None, roughness: None, double_sided: false,
+            }],
+            parts,
+            environment: SceneEnvironment {
+                fog_sigma: Some(0.08), fog_height: None, background: None,
+                background_strength: None, exposure: None, bloom: None,
+            },
+        }
+    }
+    fn to_zup(p: V3) -> [f32; 3] { [p.0 as f32, (-p.2) as f32, p.1 as f32] }
+    fn proj_yup(e: &PackageLightShadow, p: V3) -> Option<([f32; 2], f32)> {
+        project(&e.producer_view_proj, [p.0 as f32, p.1 as f32, p.2 as f32])
+    }
+
+    let mut n = 0usize;
+    let cfg = PackageShadowConfig::defaults();
+    let bx = part("box", (-1.0, 0.0, -1.0), (1.0, 2.0, 1.0), true);
+    let sun_light = |at: V3, look: V3| {
+        light("sun", SceneLightKind::Sun, at, Some(look), None)
+    };
+
+    // Sun straight down: ortho fit + shadow volume.
+    let pkg = package(vec![sun_light((0.0, 10.0, 0.0), (0.0, 0.0, 0.0))],
+                      vec![bx.clone()]);
+    let plan = resolve_package_shadow(&pkg, &cfg)?;
+    let sun = plan.lights[0];
+    check(plan.enabled_count == 1 && plan.caster_count == 1
+        && sun.disposition == PackageShadowDisposition::Enabled
+        && sun.shadow.enabled && sun.shadow.slot == [0.0, 0.0, 1.0, 1.0]
+        && sun.shadow.intensity == 1.0 && plan.atlas.validate(1).is_ok()
+        && plan.atlas.lights[0] == sun.shadow,
+        "sun enabled, full slot, atlas aligned")?; n += 1;
+    check(sun.far_m > sun.near_m && sun.near_m > 0.0
+        && sun.half_height_m > 1.0 && sun.half_height_m < 1.2,
+        "sun ortho half-height fits 2m box with margin")?; n += 1;
+    let (uv, depth) = proj_yup(&sun, (0.0, 1.0, 0.0))
+        .ok_or_else(|| String::from("sun centre None"))?;
+    check(near(uv[0] as f64, 0.5, 1e-5) && near(uv[1] as f64, 0.5, 1e-5)
+        && depth > 0.0 && depth < 1.0, "sun centre at slot centre")?;
+    n += 1;
+    let pts = corners((-1.0, 0.0, -1.0), (1.0, 2.0, 1.0));
+    let mut c = 0;
+    while c < 8 {
+        check(proj_yup(&sun, pts[c]).is_some(),
+              "caster corner inside sun frustum")?;
+        c += 1;
+    }
+    n += 1;
+    let (_, d_top) = proj_yup(&sun, (0.0, 2.0, 0.0)).unwrap();
+    let (_, d_bot) = proj_yup(&sun, (0.0, 0.0, 0.0)).unwrap();
+    check(d_top < d_bot, "sun depth grows away from light")?; n += 1;
+    check(proj_yup(&sun, (0.0, -2.0, 0.0)).is_some()
+        && proj_yup(&sun, (0.0, -100.0, 0.0)).is_none(),
+        "shadow volume extends past casters, bounded far")?; n += 1;
+    check(proj_yup(&sun, (50.0, 1.0, 0.0)).is_none(),
+          "outside sun ortho box projects None")?; n += 1;
+    let pkg2 = package(vec![sun_light((7.0, 13.0, -4.0), (7.0, 3.0, -4.0))],
+                       vec![bx.clone()]);
+    let sun2 = resolve_package_shadow(&pkg2, &cfg)?.lights[0];
+    check(sun2.producer_view_proj == sun.producer_view_proj
+        && sun2.shadow.view_proj == sun.shadow.view_proj,
+        "sun VP translation invariant")?; n += 1;
+
+    // Frame equivalence; swapped frame differs.
+    let probe_pt: V3 = (0.4, 0.7, -0.3);
+    let (uv_y, d_y) = proj_yup(&sun, probe_pt).unwrap();
+    let (uv_z, d_z) = project(&sun.shadow.view_proj, to_zup(probe_pt)).unwrap();
+    check(near(uv_y[0] as f64, uv_z[0] as f64, 1e-6)
+        && near(uv_y[1] as f64, uv_z[1] as f64, 1e-6)
+        && near(d_y as f64, d_z as f64, 1e-6),
+        "producer Y-up clip == march Z-up clip")?; n += 1;
+    check(match project(&sun.producer_view_proj, to_zup(probe_pt)) {
+        Some((uv_w, d_w)) => !near(uv_w[0] as f64, uv_y[0] as f64, 1e-3)
+            || !near(uv_w[1] as f64, uv_y[1] as f64, 1e-3)
+            || !near(d_w as f64, d_y as f64, 1e-3),
+        None => true,
+    }, "producer VP on Z-up point differs (frame pin)")?; n += 1;
+
+    // Spot perspective cone.
+    let spot_pkg = |angle: f64, look: V3| package(
+        vec![light("spot", SceneLightKind::Spot, (0.0, 5.0, 0.0),
+                   Some(look), Some(angle))], vec![bx.clone()]);
+    let pkg = spot_pkg(30.0, (0.0, 0.0, 0.0));
+    let spot = resolve_package_shadow(&pkg, &cfg)?.lights[0];
+    check(spot.shadow.enabled && near(spot.fov_deg, 60.0, 1e-9)
+        && !spot.fov_clamped && spot.far_m > spot.near_m
+        && spot.near_m > 0.0, "spot fov = 2*angle at aspect 1")?; n += 1;
+    let (uv, _) = proj_yup(&spot, (0.0, 1.0, 0.0)).unwrap();
+    check(near(uv[0] as f64, 0.5, 1e-5) && near(uv[1] as f64, 0.5, 1e-5),
+          "spot axis at slot centre")?; n += 1;
+    let (_, d_near) = proj_yup(&spot, (0.0, 2.0, 0.0)).unwrap();
+    let (_, d_far) = proj_yup(&spot, (0.0, -1.0, 0.0)).unwrap();
+    check(d_near < d_far, "spot depth grows, volume past casters")?;
+    n += 1;
+    let cone_pt = |deg: f64| {
+        let a = deg * PI / 180.0;
+        (5.0 * a.sin(), 5.0 - 5.0 * a.cos(), 0.0)
+    };
+    check(proj_yup(&spot, cone_pt(29.0)).is_some()
+        && proj_yup(&spot, cone_pt(35.0)).is_none(),
+        "spot cone edge at stated angle")?; n += 1;
+    let mut narrow = cfg;
+    narrow.atlas_width = 512;
+    check(resolve_package_shadow(&pkg, &narrow)?.lights[0].fov_deg > 60.0,
+          "narrow slot widens spot fov")?; n += 1;
+    let wide = resolve_package_shadow(&spot_pkg(100.0, (0.0, 0.0, 0.0)),
+                                      &cfg)?.lights[0];
+    check(wide.shadow.enabled && wide.fov_clamped
+        && near(wide.fov_deg, 170.0, 1e-9),
+        "wide spot fov clamped at 170, recorded")?; n += 1;
+    let back = resolve_package_shadow(&spot_pkg(30.0, (0.0, 10.0, 0.0)),
+                                      &cfg)?.lights[0];
+    check(!back.shadow.enabled && back.disposition
+        == PackageShadowDisposition::CastersBehindLight,
+        "casters behind spot downgraded by name")?; n += 1;
+
+    // Point/area downgrade; sun compacted to slot0.
+    let pkg = package(vec![
+        light("fill", SceneLightKind::Point, (2.0, 2.0, 1.0), None, None),
+        light("key", SceneLightKind::Area, (-2.0, 4.0, 3.0),
+              Some((0.0, 1.0, 0.0)), None),
+        sun_light((5.0, 10.0, 5.0), (0.0, 0.0, 0.0)),
+    ], vec![bx.clone()]);
+    let plan = resolve_package_shadow(&pkg, &cfg)?;
+    check(plan.enabled_count == 1 && !plan.lights[0].shadow.enabled
+        && !plan.lights[1].shadow.enabled
+        && plan.lights[0].disposition
+            == PackageShadowDisposition::OmniNoCubeSlot
+        && plan.lights[1].disposition
+            == PackageShadowDisposition::OmniNoCubeSlot
+        && plan.lights[2].shadow.enabled
+        && plan.lights[2].shadow.slot == [0.0, 0.0, 1.0, 1.0]
+        && plan.atlas.validate(3).is_ok(),
+        "point/area omni downgrade, sun slot0")?; n += 1;
+    check(plan.lights[0].producer_view_proj
+            == FogLightShadow::disabled().view_proj
+        && plan.lights[0].near_m == 0.0,
+        "omni downgrade carries no fabricated VP")?; n += 1;
+
+    // No casters.
+    let pkg = package(vec![sun_light((0.0, 10.0, 0.0), (0.0, 0.0, 0.0))],
+        vec![part("ghost", (-1.0, 0.0, -1.0), (1.0, 2.0, 1.0), false)]);
+    let plan = resolve_package_shadow(&pkg, &cfg)?;
+    check(plan.enabled_count == 0 && plan.caster_count == 0
+        && plan.bounds_min.is_none()
+        && plan.lights[0].disposition
+            == PackageShadowDisposition::NoCasters
+        && plan.atlas.validate(1).is_ok(),
+        "no casters downgraded by name")?; n += 1;
+
+    // Slot grid.
+    check(slot_rect(0, 4) == [0.0, 0.0, 0.5, 0.5]
+        && slot_rect(3, 4) == [0.5, 0.5, 0.5, 0.5]
+        && slot_rect(0, 1) == [0.0, 0.0, 1.0, 1.0],
+        "slot grid quadrants/full")?; n += 1;
+    let mut suns: Vec<SceneLight> = Vec::new();
+    let mut i = 0;
+    while i < 8 {
+        suns.push(sun_light((i as f64, 10.0, 0.0), (i as f64, 0.0, 0.0)));
+        i += 1;
+    }
+    let pkg8 = package(suns, vec![bx.clone()]);
+    let plan = resolve_package_shadow(&pkg8, &cfg)?;
+    let mut slots_ok = plan.enabled_count == 8 && plan.atlas.validate(8).is_ok();
+    let mut a = 0;
+    while a < 8 {
+        let sa = plan.lights[a].shadow.slot;
+        if sa[0] + sa[2] > 1.0001 || sa[1] + sa[3] > 1.0001 {
+            slots_ok = false;
+        }
+        let mut b = a + 1;
+        while b < 8 {
+            let sb = plan.lights[b].shadow.slot;
+            if sa[0] < sb[0] + sb[2] && sb[0] < sa[0] + sa[2]
+                && sa[1] < sb[1] + sb[3] && sb[1] < sa[1] + sa[3] {
+                slots_ok = false;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    check(slots_ok, "8 suns: 3x3 slots inside atlas, disjoint")?; n += 1;
+
+    // Refusals.
+    let mut many: Vec<SceneLight> = Vec::new();
+    i = 0;
+    while i < 9 {
+        many.push(sun_light((0.0, 10.0, 0.0), (0.0, 0.0, 0.0)));
+        i += 1;
+    }
+    check(resolve_package_shadow(&package(many, vec![bx.clone()]), &cfg)
+        .is_err(), "9 lights refused, not truncated")?; n += 1;
+    check(resolve_package_shadow(&package(vec![
+        light("spot", SceneLightKind::Spot, (0.0, 5.0, 0.0),
+              Some((0.0, 0.0, 0.0)), None)], vec![bx.clone()]), &cfg)
+        .is_err(), "spot without angle refused")?; n += 1;
+    check(resolve_package_shadow(&package(vec![
+        light("sun", SceneLightKind::Sun, (0.0, 10.0, 0.0), None, None)],
+        vec![bx.clone()]), &cfg).is_err(),
+        "sun without look refused")?; n += 1;
+    let mut bad = cfg;
+    bad.intensity = 1.5;
+    check(resolve_package_shadow(&pkg8, &bad).is_err(),
+          "intensity > 1 refused")?; n += 1;
+    bad = cfg;
+    bad.bias = 0.2;
+    check(resolve_package_shadow(&pkg8, &bad).is_err(),
+          "bias > 0.1 refused")?; n += 1;
+
+    // Sample package: area+point downgrade, sun enabled;
+    // caster union body+hat, visor excluded (cast=false).
+    let sample = crate::scene_package::parse_gpu_scene_json(
+        crate::scene_selftest::sample_package_json().as_str())?;
+    let plan = resolve_package_shadow(&sample, &cfg)?;
+    check(plan.caster_count == 2
+        && plan.bounds_min == Some((-0.25, 0.0, -0.15))
+        && plan.bounds_max == Some((0.25, 1.7, 0.16))
+        && plan.enabled_count == 1 && plan.lights[2].shadow.enabled
+        && plan.lights[0].disposition
+            == PackageShadowDisposition::OmniNoCubeSlot
+        && plan.lights[1].disposition
+            == PackageShadowDisposition::OmniNoCubeSlot
+        && plan.atlas.validate(3).is_ok(),
+        "sample package: sun shadowed, area/point downgraded")?; n += 1;
+    Ok(n)
+}

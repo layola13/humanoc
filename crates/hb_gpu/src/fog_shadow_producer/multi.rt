@@ -1,0 +1,486 @@
+// hb_gpu::fog_shadow_producer::multi — multi-light
+// shadow atlas producer (line2, 2026-12-31): one
+// depth pipeline per atlas slot (viewport+scissor
+// baked per slot; sys.rt has no dynamic viewport/
+// scissor declarations and externs are sys-only, so
+// dynamic state stays a sys-line residual), per-light
+// view-proj as 64B vertex push constants, indexed
+// package caster draws (u32, vertex_offset) mixed
+// with plain vertex ranges, every light in one
+// render pass / one submission over the shared
+// submit_atlas clear. Legacy single-slot uniform
+// form stays in fog_shadow_producer.rt unchanged.
+// Caller wiring owed outside this file: per-light VPs
+// + cast_shadow ranges from package lights/draws and
+// march-uniform enable (fog_package_frame line),
+// GLSL/WGSL twin in fog_shaders.rt, selftest
+// registration. bob traced remains the sole
+// acceptance truth; GPU frames enter no
+// preview/ledger/verify.
+
+use super::{
+    create_shadow_pipeline, create_shadow_render_pass, slot_rect,
+    submit_atlas, ShadowProducer, SHADOW_DEPTH_FRAGMENT_SPIRV,
+};
+use crate::geometry::INDEX_TYPE;
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::resources::create_shader_module;
+use crate::scene_setup::PushConstantRange;
+use crate::shader::validate_spirv;
+use crate::sys::*;
+
+/// Push-constant bytes of the multi-light vertex:
+/// one column-major mat4 light view-proj (<= the
+/// 128B guaranteed push range).
+pub const SHADOW_PUSH_BYTES: u32 = 64;
+
+/// Multi-light depth vertex, hand SPIR-V 1.0.
+/// GLSL equivalent:
+///   layout(location=0) in vec3 pos;
+///   layout(push_constant) uniform Push { mat4 vp; } push;
+///   void main() { gl_Position = push.vp * vec4(pos, 1.0); }
+/// Pos only: the pipeline still declares loc1 (colour
+/// at offset 12) for the legacy vertex, unconsumed
+/// here. Id map: 1 main, 2 void, 3 fn type, 4 label,
+/// 5 f32, 6 vec3, 7 vec4, 8 mat4, 9 Push block,
+/// 10 ptr PushConstant block, 11 push, 12 ptr Input
+/// vec3, 13 pos, 14 ptr Output vec4, 15 gl_Position,
+/// 16 ptr PushConstant mat4, 17 const 1.0, 18 u32,
+/// 19 const 0, 20..27 body temps. Bound 28.
+pub const SHADOW_PUSH_VERTEX_SPIRV: &[u32] = &[
+    0x0723_0203, 0x0001_0000, 0, 28, 0,
+    // OpCapability Shader(1)
+    0x0002_0011, 1,
+    // OpMemoryModel Logical(0) GLSL450(1)
+    0x0003_000e, 0, 1,
+    // OpEntryPoint Vertex(0) %1 "main" %13 %15
+    0x0007_000f, 0, 1, 0x6e69_616d, 0, 13, 15,
+    // OpDecorate %13 Location(30) 0
+    0x0004_0047, 13, 30, 0,
+    // OpDecorate %15 BuiltIn(11) Position(0)
+    0x0004_0047, 15, 11, 0,
+    // OpDecorate %9 Block(2)
+    0x0003_0047, 9, 2,
+    // OpMemberDecorate %9 0 Offset(35) 0 / ColMajor(5)
+    // / MatrixStride(7) 16
+    0x0005_0048, 9, 0, 35, 0,
+    0x0004_0048, 9, 0, 5,
+    0x0005_0048, 9, 0, 7, 16,
+    // Types: f32, vec3, vec4, mat4, Push{%8}, u32,
+    // void, fn, pointers (PushConstant=9, Input=1,
+    // Output=3)
+    0x0003_0016, 5, 32,
+    0x0004_0017, 6, 5, 3,
+    0x0004_0017, 7, 5, 4,
+    0x0004_0018, 8, 7, 4,
+    0x0003_001e, 9, 8,
+    0x0004_0015, 18, 32, 0,
+    0x0002_0013, 2,
+    0x0003_0021, 3, 2,
+    0x0004_0020, 10, 9, 9,
+    0x0004_0020, 12, 1, 6,
+    0x0004_0020, 14, 3, 7,
+    0x0004_0020, 16, 9, 8,
+    // Constants 1.0f32, 0u32
+    0x0004_002b, 5, 17, 0x3f80_0000,
+    0x0004_002b, 18, 19, 0,
+    // Variables: push, pos, gl_Position
+    0x0004_003b, 10, 11, 9,
+    0x0004_003b, 12, 13, 1,
+    0x0004_003b, 14, 15, 3,
+    // main: clip = push.vp * vec4(pos, 1)
+    0x0005_0036, 2, 1, 0, 3,
+    0x0002_00f8, 4,
+    0x0004_003d, 6, 20, 13,
+    0x0005_0051, 5, 21, 20, 0,
+    0x0005_0051, 5, 22, 20, 1,
+    0x0005_0051, 5, 23, 20, 2,
+    0x0007_0050, 7, 24, 21, 22, 23, 17,
+    0x0005_0041, 16, 25, 11, 19,
+    0x0004_003d, 8, 26, 25,
+    0x0005_0091, 7, 27, 26, 24,
+    0x0003_003e, 15, 27,
+    0x0001_00fd,
+    0x0001_0038,
+];
+
+/// One caster draw for the multi-light form.
+/// `index_buffer != 0`: indexed package geometry,
+/// first/count = first_index/index_count (u32 indices,
+/// geometry INDEX_TYPE), vertex_offset as in
+/// geometry DrawRange. `index_buffer == 0`: plain
+/// range, first/count = first_vertex/vertex_count,
+/// vertex_offset ignored. Stride fixed at create
+/// (package 36, probe 24; pos at offset 0 either way).
+#[derive(Drop, Clone, Copy)]
+pub struct ShadowCasterDraw {
+    pub vertex_buffer: VkHandle,
+    pub index_buffer: VkHandle,
+    pub first: u32,
+    pub count: u32,
+    pub vertex_offset: i32,
+}
+
+impl ShadowCasterDraw {
+    pub fn indexed(
+        vertex_buffer: VkHandle,
+        index_buffer: VkHandle,
+        first_index: u32,
+        index_count: u32,
+        vertex_offset: i32,
+    ) -> ShadowCasterDraw {
+        ShadowCasterDraw {
+            vertex_buffer,
+            index_buffer,
+            first: first_index,
+            count: index_count,
+            vertex_offset,
+        }
+    }
+
+    pub fn range(
+        vertex_buffer: VkHandle,
+        first_vertex: u32,
+        vertex_count: u32,
+    ) -> ShadowCasterDraw {
+        ShadowCasterDraw {
+            vertex_buffer,
+            index_buffer: 0,
+            first: first_vertex,
+            count: vertex_count,
+            vertex_offset: 0,
+        }
+    }
+}
+
+/// One light of the multi-light render: slot pipeline
+/// index (into the slots given at create), column-
+/// major light view-proj pushed per light, and its
+/// caster range inside the shared draw list (package
+/// casters are the same range for every light; probe
+/// casters likewise). draw_count 0 = slot stays clear.
+#[derive(Drop, Clone, Copy)]
+pub struct ShadowLight {
+    pub slot_index: u32,
+    pub view_proj: [f32; 16],
+    pub first_draw: u32,
+    pub draw_count: u32,
+}
+
+
+/// Slot rects (uv) overlap with positive area; shared
+/// edges are disjoint (adjacent atlas slots).
+fn slots_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2]
+        && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+fn validate_slots(
+    atlas_width: u32,
+    atlas_height: u32,
+    slots: &[[f32; 4]],
+) -> Result<(), ProbeOutcome> {
+    if slots.len() == 0 {
+        return Err(ProbeOutcome::Err(String::from(
+            "shadow producer multi: no slots")));
+    }
+    let mut i = 0usize;
+    while i < slots.len() {
+        slot_rect(atlas_width, atlas_height, slots[i])?;
+        let mut j = i + 1;
+        while j < slots.len() {
+            if slots_overlap(slots[i], slots[j]) {
+                return Err(ProbeOutcome::Err(format!(
+                    "shadow producer multi: slots {} and {} overlap",
+                    i, j
+                )));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Push-only pipeline layout: no descriptor sets, one
+/// vertex push range of SHADOW_PUSH_BYTES.
+unsafe fn create_push_layout(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let push_range = PushConstantRange {
+        stage_flags: VK_SHADER_STAGE_VERTEX,
+        offset: 0,
+        size: SHADOW_PUSH_BYTES,
+    };
+    let info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 0,
+        p_set_layouts: std::ptr::null(),
+        push_constant_range_count: 1,
+        p_push_constant_ranges: &push_range as *const PushConstantRange
+            as *const u8,
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreatePipelineLayout(
+        device, &info, std::ptr::null(), &mut layout);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreatePipelineLayout(shadow producer multi)", r));
+    }
+    Ok(layout)
+}
+
+/// Create the multi-light producer: one depth pipeline
+/// per slot in `slots` (uv rects, disjoint, inside the
+/// atlas), viewport+scissor baked per slot, per-light
+/// VP pushed at render. No uniform buffer needed.
+pub unsafe fn create_shadow_producer_multi(
+    device: VkHandle,
+    atlas_width: u32,
+    atlas_height: u32,
+    vertex_stride: u32,
+    slots: &[[f32; 4]],
+) -> Result<ShadowProducer, ProbeOutcome> {
+    if vertex_stride < 24 {
+        return Err(ProbeOutcome::Err(format!(
+            "shadow producer: vertex stride {} < pos+colour 24",
+            vertex_stride
+        )));
+    }
+    validate_slots(atlas_width, atlas_height, slots)?;
+    if let Err(e) = validate_spirv(
+        SHADOW_PUSH_VERTEX_SPIRV, "shadow push vertex",
+    ) {
+        return Err(ProbeOutcome::Err(e));
+    }
+    if let Err(e) = validate_spirv(
+        SHADOW_DEPTH_FRAGMENT_SPIRV, "shadow depth fragment",
+    ) {
+        return Err(ProbeOutcome::Err(e));
+    }
+    let mut producer = ShadowProducer::zero(atlas_width, atlas_height);
+    let outcome = create_shadow_producer_multi_inner(
+        device, vertex_stride, slots, &mut producer,
+    );
+    match outcome {
+        Ok(()) => Ok(producer),
+        Err(e) => {
+            producer.destroy(device);
+            Err(e)
+        }
+    }
+}
+
+unsafe fn create_shadow_producer_multi_inner(
+    device: VkHandle,
+    vertex_stride: u32,
+    slots: &[[f32; 4]],
+    producer: &mut ShadowProducer,
+) -> Result<(), ProbeOutcome> {
+    producer.push_layout = create_push_layout(device)?;
+    producer.push_vertex_module = create_shader_module(
+        device, SHADOW_PUSH_VERTEX_SPIRV,
+        "vkCreateShaderModule(shadow producer push vertex)",
+    )?;
+    producer.fragment_module = create_shader_module(
+        device, SHADOW_DEPTH_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(shadow producer fragment)",
+    )?;
+    producer.render_pass = create_shadow_render_pass(device)?;
+    let mut i = 0usize;
+    while i < slots.len() {
+        let rect = slot_rect(
+            producer.atlas_width, producer.atlas_height, slots[i])?;
+        let pipeline = create_shadow_pipeline(
+            device, producer.push_vertex_module,
+            producer.fragment_module, producer.push_layout,
+            producer.render_pass, rect, vertex_stride,
+        )?;
+        producer.slot_pipelines.push(pipeline);
+        producer.slots.push(slots[i]);
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate_lights(
+    slot_count: usize,
+    lights: &[ShadowLight],
+    draws: &[ShadowCasterDraw],
+) -> Result<(), ProbeOutcome> {
+    let mut i = 0usize;
+    while i < lights.len() {
+        let light = &lights[i];
+        if (light.slot_index as usize) >= slot_count {
+            return Err(ProbeOutcome::Err(format!(
+                "shadow producer multi: light {} slot {} of {} slots",
+                i, light.slot_index, slot_count
+            )));
+        }
+        let mut k = 0usize;
+        while k < 16 {
+            if !light.view_proj[k].is_finite() {
+                return Err(ProbeOutcome::Err(format!(
+                    "shadow producer multi: light {} view-proj \
+                     [{}] not finite",
+                    i, k
+                )));
+            }
+            k += 1;
+        }
+        let first = light.first_draw as usize;
+        let end = first + light.draw_count as usize;
+        if end > draws.len() {
+            return Err(ProbeOutcome::Err(format!(
+                "shadow producer multi: light {} draws {}..{} \
+                 of {} casters",
+                i, first, end, draws.len()
+            )));
+        }
+        let mut d = first;
+        while d < end {
+            if draws[d].vertex_buffer == 0 || draws[d].count == 0 {
+                return Err(ProbeOutcome::Err(format!(
+                    "shadow producer multi: caster {} has no \
+                     vertices/indices",
+                    d
+                )));
+            }
+            d += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Render every light's casters into its atlas slot:
+/// whole-atlas clear 1.0, then per light bind the slot
+/// pipeline (its viewport/scissor), push the light
+/// view-proj, draw its caster range (indexed package
+/// geometry or plain ranges). Empty `lights` = clear
+/// atlas only. Fence-waited; on return the atlas is
+/// depth-stencil-read-only, ready for the march
+/// descriptor. Re-render re-clears (initial layout
+/// undefined), same contract as the legacy form.
+pub unsafe fn render_shadow_atlas_multi(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    producer: &ShadowProducer,
+    atlas_view: VkHandle,
+    lights: &[ShadowLight],
+    draws: &[ShadowCasterDraw],
+) -> Result<(), ProbeOutcome> {
+    if producer.slot_count() == 0 {
+        return Err(ProbeOutcome::Err(String::from(
+            "shadow producer multi: producer has no slots \
+             (legacy single-slot form, use render_shadow_atlas)",
+        )));
+    }
+    validate_lights(producer.slot_count(), lights, draws)?;
+    submit_atlas(
+        device, queue, family, producer, atlas_view,
+        move |cmd| {
+            let mut i = 0usize;
+            while i < lights.len() {
+                let light = &lights[i];
+                vkCmdBindPipeline(
+                    cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    producer.slot_pipelines[light.slot_index as usize],
+                );
+                vkCmdPushConstants(
+                    cmd, producer.push_layout, VK_SHADER_STAGE_VERTEX,
+                    0, SHADOW_PUSH_BYTES,
+                    light.view_proj.as_ptr() as *const u8,
+                );
+                let mut d = light.first_draw as usize;
+                let end = d + light.draw_count as usize;
+                while d < end {
+                    let offset: u64 = 0;
+                    vkCmdBindVertexBuffers(
+                        cmd, 0, 1, &draws[d].vertex_buffer, &offset);
+                    if draws[d].index_buffer != 0 {
+                        vkCmdBindIndexBuffer(
+                            cmd, draws[d].index_buffer, 0, INDEX_TYPE);
+                        vkCmdDrawIndexed(
+                            cmd, draws[d].count, 1, draws[d].first,
+                            draws[d].vertex_offset, 0);
+                    } else {
+                        vkCmdDraw(cmd, draws[d].count, 1, draws[d].first, 0);
+                    }
+                    d += 1;
+                }
+                i += 1;
+            }
+        },
+    )
+}
+
+/// Pure probes: push SPIR-V shape, slot disjointness
+/// (adjacent ok, overlap/escape refused), light/draw
+/// validation (slot range, draw range, empty caster,
+/// non-finite VP). Registration in selftest.rt is the
+/// coordinator's line (dirty file, not touched here).
+pub fn run_selftest() -> Result<usize, String> {
+    fn check(ok: bool, what: &str) -> Result<(), String> {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "hb_gpu fog shadow producer multi selftest: {}", what))
+        }
+    }
+    let mut n = 0usize;
+    check(validate_spirv(SHADOW_PUSH_VERTEX_SPIRV, "push").is_ok(),
+        "push vertex spirv validates")?; n += 1;
+    check(SHADOW_PUSH_BYTES == 64, "push bytes 64")?; n += 1;
+    let slots = [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]];
+    check(validate_slots(256, 128, &slots).is_ok(),
+        "adjacent slots disjoint")?; n += 1;
+    let overlap = [[0.0, 0.0, 0.5, 1.0], [0.25, 0.0, 0.5, 1.0]];
+    check(validate_slots(256, 128, &overlap).is_err(),
+        "overlapping slots refused")?; n += 1;
+    check(validate_slots(256, 128, &[[0.6, 0.0, 0.5, 1.0]]).is_err(),
+        "escaping slot refused")?; n += 1;
+    check(validate_slots(256, 128, &[]).is_err(),
+        "no slots refused")?; n += 1;
+    let draws = [
+        ShadowCasterDraw::indexed(11, 12, 0, 36, 0),
+        ShadowCasterDraw::range(13, 6, 30),
+    ];
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let lights = [
+        ShadowLight {
+            slot_index: 0, view_proj: identity,
+            first_draw: 0, draw_count: 2,
+        },
+        ShadowLight {
+            slot_index: 1, view_proj: identity,
+            first_draw: 0, draw_count: 0,
+        },
+    ];
+    check(validate_lights(2, &lights, &draws).is_ok(),
+        "two lights, shared casters validate")?; n += 1;
+    let mut bad = lights;
+    bad[0].slot_index = 2;
+    check(validate_lights(2, &bad, &draws).is_err(),
+        "slot out of range refused")?; n += 1;
+    bad = lights;
+    bad[0].draw_count = 3;
+    check(validate_lights(2, &bad, &draws).is_err(),
+        "draw range past casters refused")?; n += 1;
+    bad = lights;
+    bad[0].view_proj[0] = f32::NAN;
+    check(validate_lights(2, &bad, &draws).is_err(),
+        "non-finite view-proj refused")?; n += 1;
+    let empty = [ShadowCasterDraw::indexed(11, 12, 0, 0, 0)];
+    check(validate_lights(2, &lights[0..1], &empty).is_err(),
+        "empty caster refused")?; n += 1;
+    Ok(n)
+}
