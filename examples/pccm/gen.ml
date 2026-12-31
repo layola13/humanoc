@@ -1,56 +1,55 @@
-(* Bevy examples/3d/pccm.rs -> GLB parts (MIT/Apache-2.0
-   upstream bevy; attribution retained).
-   Semantics copied: inner reflective cuboid half_size
-   bevy (5,1,2) at bevy (0,-4,-2.5), white metallic 1
-   reflectance 1 perceptual_roughness 0 (material in
-   pccm.humanoc); outer_cube.glb room (remote asset, NOT
-   copied) rebuilt as a 10x10x10 room (the light-probe
-   influence volume is scale 10.01, so the room is ~10):
-   black-white checker back-wall panels, quadrant floor, tinted side
-   walls, ceiling with a bright panel, front wall behind
-   the camera -- all so the chrome slab has a room to
-   reflect, which is the whole point of the example.
-   Bevy y-up -> bob z-up: (x,y,z)->(x,-z,y): slab centre
-   scene (0,2.5,-4) size (10,4,2), room x/y/z in +-5.
-   Default part format is GLB, not OBJ (AGENTS.md), via
-   hb_geometry cuboid via tools/hb_geometry.ml (hb_cli geometry); run with cwd = this directory; generated
-   .glb parts are gitignored. *)
+(* Bevy examples/3d/pccm.rs -> true outer_cube.glb + inner
+   chrome slab (MIT/Apache upstream). Inner cuboid half_size
+   bevy (5,1,2) at bevy (0,-4,-2.5), metallic 1 roughness 0;
+   camera bevy (0,0,4)->(0,-2.5,0); reflection probe scale
+   10.01, env intensity 100.
+   Asset audit B (3d i-p) flip: outer_cube.glb Cube node
+   (TestMaterial uv_checker_bw embedded) is the TRUE remote
+   asset from bevyengine/bevy_asset_files pccm_example/
+   (pinned fetch size+md5 via tools/bevy_asset_files.ml,
+   never committed; that repo has no licence file found
+   2026-12-30, registered not redistributed), preset=gltf,
+   retiring procedural checker-panel room.
+   Blocked: PCCM parallax-corrected cubemap probe itself,
+   env_diffuse/env_specular ktx2 (area+point stand-ins,
+   point at asset Point node bevy (3.49,1.83,-3.56)),
+   UI excluded.
+   Inner slab GLB via hb_geometry; run cwd = this dir. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset_files.ml";;
 
-let box name centre size = Hb_geometry.box_scene name centre size 0.
+let header = {|
+# Bevy examples/3d/pccm.rs semantic copy (MIT/Apache):
+# inner chrome cuboid half (5,1,2) at bevy (0,-4,-2.5),
+# camera bevy (0,0,4)->(0,-2.5,0), probe scale 10.01.
+# TRUE asset (audit B flip): outer_cube.glb Cube node
+# preset=gltf, pinned bevy_asset_files fetch size+md5,
+# never committed, licence unregistered in that repo;
+# checker-panel room proxy retired.
+# Blocked: PCCM cubemap probe, env ktx2 (area/point
+# stand-ins), UI excluded.
+# Regenerate: (cd examples/pccm && ocaml gen.ml)
+schema=humanoc-project/1
+character_id=62
+topology=bevy-pccm/1
+params_hash=pccm
+rig=none
+camera=0,-4,0:0,0,-2.5:45
+ground=false
+light=area:0,0.5,4.4:0,0.5,-4:1,0.97,0.92:350:5,5
+light=point:3.49,3.56,1.83:1,1,1:109:0.2
+light=point:0,-2.5,3:0.9,0.94,1:160:0.2
+exposure=-0.5
+part=inner_cube:inner_cube.glb:chrome:1,1,1
+mat=inner_cube;metallic=1;roughness=0
+part=outer_cube:outer_cube.glb@Cube:gltf:1,1,1
+|}
 
 let () =
-  (* Inner chrome slab (the PCCM test surface). *)
-  box "inner_cube.glb" (0., 2.5, -4.) (10., 4., 2.);
-  (* Back wall (bevy z=-5): 4x4 uv_checker_bw checker panels
-     (asset TestMaterial truth), row-major from floor. *)
-  for row = 0 to 3 do
-    for col = 0 to 3 do
-      box
-        (Printf.sprintf "back_panel%d.glb" ((row * 4) + col))
-        (-3.75 +. (2.5 *. float_of_int col), 5.05,
-         -3.75 +. (2.5 *. float_of_int row))
-        (2.5, 0.1, 2.5)
-    done
-  done;
-  (* Quadrant floor (bevy y=-5). *)
-  List.iter
-    (fun (name, x, y) -> box name (x, y, -5.05) (5., 5., 0.1))
-    [ ("floor_fl.glb", -2.5, -2.5); ("floor_fr.glb", 2.5, -2.5);
-      ("floor_bl.glb", -2.5, 2.5); ("floor_br.glb", 2.5, 2.5) ];
-  (* Side walls, ceiling + bright panel, front wall. *)
-  for row = 0 to 3 do
-    for col = 0 to 3 do
-      let y = -3.75 +. (2.5 *. float_of_int col) in
-      let z = -3.75 +. (2.5 *. float_of_int row) in
-      box (Printf.sprintf "wall_left%d.glb" ((row * 4) + col))
-        (-5.05, y, z) (0.1, 2.5, 2.5);
-      box (Printf.sprintf "wall_right%d.glb" ((row * 4) + col))
-        (5.05, y, z) (0.1, 2.5, 2.5)
-    done
-  done;
-  box "ceiling.glb" (0., 0., 5.05) (10., 10., 0.1);
-  box "ceiling_panel.glb" (0., 0.5, 4.92) (4.5, 4.5, 0.12);
-  box "front_wall.glb" (0., -5.05, 0.) (10., 0.1, 10.);
-  box "front_panel.glb" (0., -4.92, 1.5) (5., 0.12, 3.);
-  print_endline "pccm: 57 glb parts written"
+  Bevy_asset_files.fetch "pccm_example"
+    [ ("outer_cube.glb", 87528, "7f982af9ba449ce4c2cd7cec01b703f1") ];
+  Hb_geometry.box_scene "inner_cube.glb" (0., 2.5, -4.) (10., 4., 2.) 0.;
+  let oc = open_out "pccm.humanoc" in
+  output_string oc (String.sub header 1 (String.length header - 1));
+  close_out oc;
+  print_endline "pccm: outer_cube true asset + inner slab ready"
