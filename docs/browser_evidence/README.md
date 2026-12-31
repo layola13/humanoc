@@ -438,3 +438,23 @@ bob's negative-tscale branch (a picture indexed by a triangle-edge UV
 set) is not reproduced: the project's `uv=false` clears the UVs, so bob
 boxes, and the export's triplanar is that boxed path. A project that
 gives a negative tscale would take bob's other branch.
+
+## The lighting path in the sandbox: what is and is not there
+
+Follow-ups on the slab project (one slab, one point light in front of
+it, bob's world colour):
+
+- emissive on the slab's material shows (white fills the slab), so the
+  mesh, its material and the camera are right;
+- the light does not: a point light, then a directional light, then
+  material ambient set to white all leave the slab at (0,0,0). The light
+  component is enabled, on the camera's layer, `visibleThisFrame`, and
+  4.5 m from the slab; the material reports useLighting, blend NONE,
+  opacity 1, depth write/test on, cull on (turning culling off changes
+  nothing).
+- so in this sandbox only unlit/emissive output reaches the pixels; the
+  lit term is zero however it is fed.
+
+That bounds what a pixel comparison can prove here: the picture geometry,
+placement, materials' base colours and clear colour can be checked, but
+not the lighting, so no registered row is removed on a picture.
