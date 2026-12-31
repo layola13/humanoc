@@ -435,15 +435,18 @@ Extract 等价 ok ×4；150 帧视频仍交 Action，逐例分与
 blocked 残差见 docs/SIMILARITY.md。
 
 线2 残余攻坚A（2026-12-30）：3d 字母序前4 anti_aliasing 88→90、billboard 87→90、blur 87→90、color_grading 88→90（真 FlightHelmet/真贴图卡+spot/屏幕空间模糊区矩形），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x4；150 帧视频仍交 Action，逐例分见 docs/SIMILARITY.md。
-
-线7 shader残余（2026-12-30）：shader_shader_material_screenspace_texture / shader_advanced_manual_material / shader_advanced_render_depth_to_texture 三例 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok ×3。口径：screenspace 按 fragment 公式烘焙 ORM 中心裁切、manual 真 icon.png 钉版抓取 uv 贴面、depth 真 reverse-Z 深度公式烘焙+lime 相机锥；GPU shader/depth camera/manual material 机制 blocked 登记 docs/SIMILARITY.md 逐例行。
-
-硬伤线4 bloom 近黑（2026-12-30）：bloom_3d 根因为中间档参数（bloom 0.38+emission 红7/蓝18 砍半 Karis 值+exposure 0.2）叠加 bob 无宽 mip wash，非 bloom 未接；恢复 NATURAL 校准 k=0.30+Karis emission 红13.7/蓝40.5+exposure 1.0 登记补偿，灰度均值 6.1→10.0、luma>16 占比 7.9%→13.6%，本地 bob 854×480 单帧重渲入 png/bloom_3d.png、150 帧 verify ok、Extract 等价 ok，相似度维持 90±5（docs/SIMILARITY.md）；宽 mip wash/TonyMcMapface 仍 blocked。
-
 线6 残余攻坚E（2026-12-30）：3d 未达标字母序 17-19
 render_to_texture 82→90、sheen_subsurface 87→90、
 solari 86→90，本地 bob 854×480 重渲入 png/（Extract
-等价 ok ×3，150 帧 bob verify ok ×3 本地；Action 仍
-为交付面）。口径：rtt 原版机位+三面旋转快照+浮雕
-inset，sheen 撤单三角 backdrop+地板接地，solari 黑
-clear+机器人前场+bloom；残差登记 docs/SIMILARITY.md。
+等价 ok ×3；150 帧 verify 本地跑，Action 仍为交付面）。
+口径：rtt 原版机位+三面旋转快照+浮雕 inset，sheen
+撤单三角 backdrop+地板接地，solari 黑 clear+机器人
+前场+bloom；残差登记 docs/SIMILARITY.md 逐例行。
+
+线7 shader残余（2026-12-30）：shader_shader_material_screenspace_texture / shader_advanced_manual_material / shader_advanced_render_depth_to_texture 三例 88→90，本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok ×3。口径：screenspace 按 fragment 公式烘焙 ORM 中心裁切、manual 真 icon.png 钉版抓取 uv 贴面、depth 真 reverse-Z 深度公式烘焙+lime 相机锥；GPU shader/depth camera/manual material 机制 blocked 登记 docs/SIMILARITY.md 逐例行。
+
+硬伤线1 shader 纯黑（2026-12-30）：shader 27 例逐例量亮度（YAVG/blackdetect），唯一纯黑 shader_gpu_readback（上游 ClearColor BLACK 无几何）与纯色帧 shader_fallback_image（上游空 fragment、ClearColor 帧）根因为上游画面本身、非灯光/材质故障；保留黑/ClearColor 背景，加底部 stroke caption+语义条/方（控制台 log / no-panic 测试 stand-in，非上游窗口内容登记），本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x2，相似度 92→90±5（docs/SIMILARITY.md）；150 帧视频仍交 Action。shader 其余 25 例非纯黑（黑底 compute_mesh 为上游 ClearColor BLACK、主体可见），manual_material/render_depth/screenspace 三例暗主体由线7 在途重做、本线未碰。
+
+硬伤线2 skinned 碎片（2026-12-30）：gltf_gltf_skinned_mesh / custom_skinned_mesh 根因为 bob 自动权重梯度集中关节且左右不对称（探针权重实测），旧图条带撕成缺口块/蝴蝶结；SimpleSkin 改 bend0..bend3 四骨链分级累计 ±90，custom 改 41 行细分 + 三条旋转条四骨链，折/扭/弯连续。本地 bob 854×480 单帧重渲入 png/，Extract 等价 ok x2，相似度维持 91/90±5（docs/SIMILARITY.md）；精确 JOINTS/WEIGHTS/逆绑定/资产 clip 仍 blocked 未导入，150 帧视频仍交 Action。
+
+硬伤线4 bloom 近黑（2026-12-30）：bloom_3d 根因为中间档参数（bloom 0.38+emission 红7/蓝18 砍半 Karis 值+exposure 0.2）叠加 bob 无宽 mip wash，非 bloom 未接；恢复 NATURAL 校准 k=0.30+Karis emission 红13.7/蓝40.5+exposure 1.0 登记补偿，灰度均值 6.1→10.0、luma>16 占比 7.9%→13.6%，本地 bob 854×480 单帧重渲入 png/bloom_3d.png、150 帧 verify ok、Extract 等价 ok，相似度维持 90±5（docs/SIMILARITY.md）；宽 mip wash/TonyMcMapface 仍 blocked。

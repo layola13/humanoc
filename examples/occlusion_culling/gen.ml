@@ -19,13 +19,16 @@
    is impractical in project form (verify rejects
    multi-component parts), so ico(2) = 162 cubes at the
    same radius/size/colour -- density reduced, declared;
-   icon texture not copied (plain white cube); spin
+   icon.png TRUE texture (pinned fetch size+md5
+   via tools/bevy_asset.ml, never committed, MIT/Apache
+   bevy branding; audit B i-p flip); spin
    animation + status text + radio UI blocked/excluded,
    t=0 snapshot (large cube axis-aligned); dark backdrop
    sphere approximates the default clear colour.
    Run: (cd examples/occlusion_culling && ocaml gen.ml)
    Parts are GLB via hb_geometry primitives via tools/hb_geometry.ml (hb_cli geometry) (AGENTS.md default). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 (* ico-sphere vertices (Bevy Sphere::ico), subdiv 2: placement
    math for the small cubes; meshes are hb_geometry cuboid /
@@ -79,8 +82,8 @@ let header = {|
 # culling preserves. Not a claim of culling execution.
 # Approximations: ico(2)=162 cubes instead of ico(5)
 # 10242 (one part per cube; density reduced, same
-# radius/size/colour); icon texture not copied (plain
-# white); spin + status text + UI blocked/excluded,
+# radius/size/colour); icon.png TRUE texture
+# (pinned fetch size+md5, never committed); spin + status text + UI blocked/excluded,
 # t=0 snapshot; backdrop sphere ~ default clear colour.
 # Regenerate: (cd examples/occlusion_culling && ocaml gen.ml)
 # Run (480p, 5 s video):
@@ -109,6 +112,8 @@ let () =
     parts := Printf.sprintf "part=%s:%s.glb:%s:%s\n" name name preset colour
              :: !parts
   in
+  Bevy_asset.fetch "assets/branding"
+    [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
   emit "large_cube" "plastic" "1,1,1" (fun path ->
     Hb_geometry.box_scene path (0., 0., 0.) (2., 2., 2.) 0.);
   let vs = ico_verts 3. in
@@ -118,6 +123,7 @@ let () =
          (fun path ->
             Hb_geometry.box_scene path (x, -.z, y) (0.15, 0.15, 0.15) 0.))
     vs;
+  parts := "texture=large_cube;file=icon.png;tscale=1;uv=true\n" :: !parts;
   (* backdrop sphere, matte dark (see header) *)
   let oc = open_out (dir ^ "/occlusion_culling.humanoc") in
   output_string oc (String.sub header 1 (String.length header - 1));
