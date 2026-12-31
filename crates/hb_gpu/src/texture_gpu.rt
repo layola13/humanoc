@@ -1,0 +1,204 @@
+// hb_gpu::texture_gpu — GPU upload + binding for the
+// material texture atlas (line2 texture pipeline):
+// ConsumedScene.atlas (texture_atlas shelf pack of the
+// package's stated picture files) uploaded as one RGBA8
+// sampled image, handed to every package-fragment pass
+// at set0 binding5 (TEXTURE_ATLAS_BINDING; 0 MVP,
+// 1 scene uniform, 2/3 planar/shadow in the passes that
+// carry them, 4 env atlas). Linear filter, clamp both
+// axes (wrap is fract() in the fragment coord, the pad
+// edge-replication covers the bilinear seam), no
+// mipmaps -- registered residual: minification aliasing
+// on distant textured surfaces, hardware mips would
+// bleed across atlas rects.
+//
+// Every pass drawing with a package fragment
+// (package_frame via scene_setup, fog geometry via
+// fog_package_frame, planar main, planar HDR) creates
+// one of these from the same consumed atlas and adds
+// binding5; a package with no maps uploads the 1x1
+// white empty atlas and the fragment's has-flags keep
+// every tap unselected, never a different code path.
+// bob traced remains sole acceptance truth; the atlas
+// only shapes the fast frame, never preview/ledger.
+
+use crate::fog_depth::{
+    create_fog_image, DescriptorImageInfo, FogImage, SamplerCreateInfo,
+};
+use crate::geometry::{upload_host_buffer, HostBuffer};
+use crate::pipeline::err_at;
+use crate::planar_main_setup::{image_barrier, submit_recorded};
+use crate::probe::ProbeOutcome;
+use crate::scene_setup::map_geometry;
+use crate::sys::*;
+use crate::texture_atlas::TextureAtlas;
+
+/// Package-fragment texture atlas descriptor binding.
+pub const TEXTURE_ATLAS_BINDING: u32 = 5;
+/// VK_FILTER_LINEAR (sys.rt carries NEAREST only).
+const FILTER_LINEAR: u32 = 1;
+
+#[derive(Drop, Clone, Copy)]
+pub struct TextureAtlasGpu {
+    pub image: FogImage,
+    pub sampler: VkHandle,
+    pub staging: HostBuffer,
+}
+
+impl TextureAtlasGpu {
+    pub fn zero() -> TextureAtlasGpu {
+        TextureAtlasGpu {
+            image: FogImage { image: 0, memory: 0, view: 0 },
+            sampler: 0,
+            staging: HostBuffer {
+                buffer: 0, memory: 0, memory_flags: 0, size: 0,
+            },
+        }
+    }
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler,
+                std::ptr::null());
+        }
+        self.image.destroy(device);
+        if self.staging.buffer != 0 {
+            self.staging.destroy(device);
+        }
+    }
+    pub fn descriptor_info(&self) -> DescriptorImageInfo {
+        DescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: self.image.view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        }
+    }
+}
+
+/// Upload the consumed atlas, leaving it SHADER_READ_ONLY
+/// for the fragment. One-shot fence-waited submission,
+/// same shape as env_atlas_gpu.
+pub unsafe fn create_texture_atlas_gpu(
+    device: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    atlas: &TextureAtlas,
+) -> Result<TextureAtlasGpu, ProbeOutcome> {
+    let image = create_fog_image(
+        device,
+        type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_COLOR,
+        atlas.width,
+        atlas.height,
+        "texture atlas image",
+    )?;
+    let staging = match map_geometry(upload_host_buffer(
+        device,
+        type_flags,
+        VK_BUFFER_USAGE_TRANSFER_SRC,
+        &atlas.rgba,
+        "texture atlas staging",
+    )) {
+        Ok(s) => s,
+        Err(e) => {
+            image.destroy(device);
+            return Err(e);
+        }
+    };
+    let sampler_info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: FILTER_LINEAR,
+        min_filter: FILTER_LINEAR,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &sampler_info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        staging.destroy(device);
+        image.destroy(device);
+        return Err(err_at("vkCreateSampler(texture atlas)", r));
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+    let staging_buffer = staging.buffer;
+    let atlas_image = image.image;
+    let (width, height) = (atlas.width, atlas.height);
+    let uploaded = submit_recorded(
+        device,
+        queue,
+        family,
+        "texture atlas upload",
+        move |cmd| {
+            image_barrier(
+                cmd, atlas_image, 0, 1,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE,
+                VK_PIPELINE_STAGE_TRANSFER,
+                0,
+                VK_ACCESS_TRANSFER_WRITE,
+            );
+            let region = BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: ImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: Extent3D {
+                    width, height, depth: 1,
+                },
+            };
+            vkCmdCopyBufferToImage(
+                cmd,
+                staging_buffer,
+                atlas_image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1,
+                &region,
+            );
+            image_barrier(
+                cmd, atlas_image, 0, 1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+                VK_ACCESS_TRANSFER_WRITE,
+                VK_ACCESS_SHADER_READ,
+            );
+        },
+    );
+    match uploaded {
+        Ok(()) => Ok(TextureAtlasGpu { image, sampler, staging }),
+        Err(e) => {
+            vkDestroySampler(device, sampler, std::ptr::null());
+            staging.destroy(device);
+            image.destroy(device);
+            Err(e)
+        }
+    }
+}

@@ -33,6 +33,10 @@ use crate::geometry::{
     OcclusionScene, WriteDescriptorSet, DEPTH_COMPARE_OP, DEPTH_FORMAT,
     UNIFORM_BINDING, VERTEX_BINDING, VERTEX_COLOR_OFFSET,
     VERTEX_NORMAL_OFFSET, VERTEX_POS_OFFSET, VERTEX_STRIDE,
+    VERTEX_UV_OFFSET,
+};
+use crate::texture_gpu::{
+    create_texture_atlas_gpu, TextureAtlasGpu, TEXTURE_ATLAS_BINDING,
 };
 use crate::env_atlas::ENV_ATLAS_BINDING;
 use crate::env_atlas_gpu::{create_env_atlas_gpu, EnvAtlasGpu};
@@ -156,6 +160,9 @@ pub struct SceneHandles {
     /// Env atlas RGBP texture at binding4 (package
     /// draws only; zero for the occlusion scene).
     pub env_atlas: EnvAtlasGpu,
+    /// Material texture atlas at binding5 (package draws
+    /// only; zero for the occlusion scene).
+    pub texture_atlas: TextureAtlasGpu,
     pub render_pass: VkHandle,
     pub framebuffer: VkHandle,
     pub vertex_module: VkHandle,
@@ -191,6 +198,7 @@ pub fn new() -> SceneHandles {
             desc_pool: 0,
             desc_set: 0,
             env_atlas: EnvAtlasGpu::zero(),
+            texture_atlas: TextureAtlasGpu::zero(),
             render_pass: 0,
             framebuffer: 0,
             vertex_module: 0,
@@ -230,6 +238,7 @@ pub fn new() -> SceneHandles {
             vkDestroyDescriptorSetLayout(device, self.desc_layout, std::ptr::null());
         }
         self.env_atlas.destroy(device);
+        self.texture_atlas.destroy(device);
         let buffers = [
             (self.scene_uniform_buffer, self.scene_uniform_memory),
             (self.uniform_buffer, self.uniform_memory),
@@ -285,16 +294,17 @@ pub unsafe fn setup_scene(
     };
     setup_common(
         device, family, type_flags, width, height, &scene.mesh,
-        &uniform_bytes, None, SCENE_VERTEX_SPIRV, SCENE_FRAGMENT_SPIRV,
-        CULL_MODE_BACK, 3, h,
+        &uniform_bytes, None, None, SCENE_VERTEX_SPIRV,
+        SCENE_FRAGMENT_SPIRV, CULL_MODE_BACK, false, h,
     )
 }
 
 /// Scene-package setup: same colour/depth/render-pass/
 /// pipeline shape, package shaders, scene uniform at set0
 /// binding1 (fragment), push-constant range declared, vertex
-/// input loc0/1 only (material baseColor is the colour
-/// source). Cull is NONE when any drawn material is
+/// input loc0/1/2 (position/normal/TEXCOORD_0; material
+/// baseColor is the colour source, texture atlas at
+/// binding5). Cull is NONE when any drawn material is
 /// double-sided (single pipeline; per-draw pipeline switch
 /// registered residual), BACK otherwise.
 pub unsafe fn setup_package(
@@ -318,7 +328,9 @@ pub unsafe fn setup_package(
     setup_common(
         device, family, type_flags, width, height, &consumed.mesh,
         &uniform_bytes, Some(&consumed.scene_uniform),
-        PACKAGE_VERTEX_SPIRV, PACKAGE_FRAGMENT_SPIRV, cull_mode, 2, h,
+        Some(&consumed.atlas),
+        PACKAGE_VERTEX_SPIRV, PACKAGE_FRAGMENT_SPIRV, cull_mode,
+        true, h,
     )
 }
 
@@ -331,10 +343,11 @@ unsafe fn setup_common(
     mesh: &Mesh,
     uniform_bytes: &[u8],
     scene_uniform: Option<&[u8]>,
+    texture_atlas: Option<&crate::texture_atlas::TextureAtlas>,
     vertex_spirv: &[u32],
     fragment_spirv: &[u32],
     cull_mode: u32,
-    attribute_count: u32,
+    uv_attribute: bool,
     h: &mut SceneHandles,
 ) -> Result<(), ProbeOutcome> {
     // Colour attachment image, also transfer source for readback.
@@ -468,6 +481,13 @@ unsafe fn setup_common(
             h.scene_uniform_flags = scene_buf.memory_flags;
             h.env_atlas =
                 create_env_atlas_gpu(device, family, type_flags)?;
+            let empty_atlas = crate::texture_atlas::TextureAtlas::empty();
+            let atlas = match texture_atlas {
+                Some(a) => a,
+                None => &empty_atlas,
+            };
+            h.texture_atlas = create_texture_atlas_gpu(
+                device, family, type_flags, atlas)?;
             create_package_descriptor(device, &uniform, &scene_buf, h)?;
         }
     }
@@ -656,8 +676,18 @@ unsafe fn setup_common(
         VertexInputAttributeDescription {
             location: 2,
             binding: VERTEX_BINDING,
-            format: VK_FORMAT_R32G32B32_SFLOAT,
-            offset: VERTEX_COLOR_OFFSET,
+            // Package pipeline: TEXCOORD_0 vec2 at the uv
+            // offset. Occlusion scene: vertex colour vec3.
+            format: if uv_attribute {
+                VK_FORMAT_R32G32_SFLOAT
+            } else {
+                VK_FORMAT_R32G32B32_SFLOAT
+            },
+            offset: if uv_attribute {
+                VERTEX_UV_OFFSET
+            } else {
+                VERTEX_COLOR_OFFSET
+            },
         },
     ];
     let vertex_input = PipelineVertexInputStateCreateInfo {
@@ -666,7 +696,7 @@ unsafe fn setup_common(
         flags: 0,
         vertex_binding_description_count: 1,
         p_vertex_binding_descriptions: &binding as *const VertexInputBindingDescription as *const u8,
-        vertex_attribute_description_count: attribute_count,
+        vertex_attribute_description_count: 3,
         p_vertex_attribute_descriptions: attributes.as_ptr() as *const u8,
     };
     let input_assembly = PipelineInputAssemblyStateCreateInfo {
@@ -827,7 +857,7 @@ unsafe fn setup_common(
         width,
         height,
         VERTEX_STRIDE,
-        attribute_count,
+        3,
         cull_mode,
         if scene_uniform.is_some() {
             ", scene uniform binding1 + push constants"
@@ -878,7 +908,9 @@ unsafe fn create_view(
 /// (vertex stage, geometry.rt pin) + binding1 scene uniform
 /// (fragment stage, package_shader.rt) + binding4 env
 /// atlas RGBP sampler (fragment, env_atlas_gpu; 2/3 stay
-/// free for planar/shadow in the passes that carry them).
+/// free for planar/shadow in the passes that carry them)
+/// + binding5 material texture atlas sampler
+/// (texture_gpu).
 /// One layout/pool/set in the shared handles.
 unsafe fn create_package_descriptor(
     device: VkHandle,
@@ -908,12 +940,19 @@ unsafe fn create_package_descriptor(
             stage_flags: VK_SHADER_STAGE_FRAGMENT,
             p_immutable_samplers: std::ptr::null(),
         },
+        DescriptorSetLayoutBinding {
+            binding: TEXTURE_ATLAS_BINDING,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        },
     ];
     let layout_info = DescriptorSetLayoutCreateInfo {
         s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         p_next: std::ptr::null(),
         flags: 0,
-        binding_count: 3,
+        binding_count: 4,
         p_bindings: bindings.as_ptr(),
     };
     check(
@@ -932,7 +971,7 @@ unsafe fn create_package_descriptor(
         },
         DescriptorPoolSize {
             descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 1,
+            descriptor_count: 2,
         },
     ];
     let pool_info = DescriptorPoolCreateInfo {
@@ -980,6 +1019,7 @@ unsafe fn create_package_descriptor(
         },
     ];
     let atlas_info = h.env_atlas.descriptor_info();
+    let texture_info = h.texture_atlas.descriptor_info();
     let writes = [
         WriteDescriptorSet {
             s_type: ST_WRITE_DESCRIPTOR_SET,
@@ -1018,10 +1058,23 @@ unsafe fn create_package_descriptor(
             p_buffer_info: std::ptr::null(),
             p_texel_buffer_view: std::ptr::null(),
         },
+        WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: h.desc_set,
+            dst_binding: TEXTURE_ATLAS_BINDING,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            p_image_info: &texture_info as *const DescriptorImageInfo
+                as *const u8,
+            p_buffer_info: std::ptr::null(),
+            p_texel_buffer_view: std::ptr::null(),
+        },
     ];
     vkUpdateDescriptorSets(
         device,
-        3,
+        4,
         writes.as_ptr() as *const WriteDescriptorSet as *const u8,
         0,
         std::ptr::null(),
