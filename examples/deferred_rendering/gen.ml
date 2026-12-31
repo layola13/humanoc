@@ -22,11 +22,16 @@
    designed to produce the same opaque image, so the
    baked frame is the shared visual result; no claim of
    deferred execution. Also blocked/approximated:
-   - FlightHelmet glTF + pisa env maps are upstream
-     assets not copied: helmet = proxy dome/visor/base
-     parts, env light = weak area fill.
-   - parallax cube colour/normal/depth textures +
-     relief mapping + spin: plain ceramic cube, t=0.
+   - pisa env maps ktx2 blocked: env light = weak area
+     fill. FlightHelmet glTF is the true pinned asset
+     (below, CC0).
+   - Asset audit B (2026-12-31): parallax cube colour/
+     normal/depth textures are TRUE upstream files
+     (pinned fetch size+md5, never committed; CREDITS.md
+     no independent line, MIT/Apache登记) sampled as
+     texture file/normal/bump; relief parallax mapping
+     (depth_scale 0.09, Relief 4 steps) + spin blocked,
+     t=0 static.
    - fog colour/linear falloff -> bob fog density
      (volumetric, no fog colour); light pause/rotate
      (Space), UI text: static project, excluded.
@@ -37,6 +42,7 @@
    AGENTS.md default). *)
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 
 let header = {|
 # Bevy examples/3d/deferred_rendering.rs semantic copy
@@ -62,7 +68,10 @@ let header = {|
 # proxy helmets; sun calibrated 15000/998=15.03, point
 # 800/998=0.8, area env fill 60, exposure 0.15, plane darkened vs fog.
 # Approximations: pisa env map -> area fill;
-# parallax textures/relief/spin -> plain ceramic cube t=0;
+# parallax cube: TRUE cube_color/normal/depth textures
+# (audit B pinned fetch, Adam7 lossless RGB8 recode,
+# file/normal/bump sampling);
+# relief parallax mapping + spin blocked, t=0;
 # fog -> bob fog density (no fog colour); HDR emissive ->
 # neon; sky cuboid -> grey backdrop sphere; light
 # pause/rotate + UI text blocked/excluded (static).
@@ -101,6 +110,85 @@ asset=FlightHelmet_Materials_RubberWoodMat_Normal.png
 asset=FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png
 |}
 
+
+(* bob's picture reader rejects interlaced PNG; all three
+   parallax textures are Adam7 (color RGBA8, normal RGB8,
+   depth gray8). Lossless recode to RGB8 (same pixels,
+   alpha dropped, gray replicated; derived files never
+   committed), reusing tools/png_palette.ml inflate +
+   PNG writer (parallax_mapping precedent). *)
+let deinterlace_rgb8 src dst =
+  let s = Png_palette.read_file src in
+  let w = ref 0 and h = ref 0 and ch = ref 0 in
+  let idat = Buffer.create 65536 in
+  let pos = ref 8 in
+  while !pos + 8 <= String.length s do
+    let len = Png_palette.be32 s !pos in
+    let typ = String.sub s (!pos + 4) 4 in
+    let data = String.sub s (!pos + 8) len in
+    (match typ with
+     | "IHDR" ->
+         w := Png_palette.be32 data 0;
+         h := Png_palette.be32 data 4;
+         ch := (match Char.code data.[9] with
+                | 6 -> 4 | 2 -> 3 | 0 -> 1
+                | _ -> failwith (src ^ ": want gray/RGB/RGBA PNG"));
+         if Char.code data.[8] <> 8 || Char.code data.[12] <> 1 then
+           failwith (src ^ ": want interlaced 8-bit PNG")
+     | "IDAT" -> Buffer.add_string idat data
+     | _ -> ());
+    pos := !pos + 12 + len
+  done;
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let out = Bytes.make (!w * !h * 3) '\000' in
+  let off = ref 0 in
+  List.iter
+    (fun (x0, y0, dx, dy) ->
+       let pw = if !w > x0 then (!w - x0 + dx - 1) / dx else 0 in
+       let ph = if !h > y0 then (!h - y0 + dy - 1) / dy else 0 in
+       let prev = ref (Bytes.make (pw * !ch) '\000') in
+       for py = 0 to ph - 1 do
+         let filter = Char.code raw.[!off] in
+         let row = Bytes.of_string
+             (String.sub raw (!off + 1) (pw * !ch)) in
+         off := !off + 1 + pw * !ch;
+         for x = 0 to pw * !ch - 1 do
+           let a = if x < !ch then 0
+             else Char.code (Bytes.get row (x - !ch)) in
+           let b = Char.code (Bytes.get !prev x) in
+           let c = if x < !ch then 0
+             else Char.code (Bytes.get !prev (x - !ch)) in
+           let v = Char.code (Bytes.get row x) in
+           let r = match filter with
+             | 0 -> v | 1 -> v + a | 2 -> v + b
+             | 3 -> v + (a + b) / 2
+             | 4 ->
+                 let p = a + b - c in
+                 let pa = abs (p - a) and pb = abs (p - b)
+                 and pc = abs (p - c) in
+                 v + (if pa <= pb && pa <= pc then a
+                      else if pb <= pc then b else c)
+             | _ -> failwith (src ^ ": bad filter") in
+           Bytes.set row x (Char.chr (r land 0xFF))
+         done;
+         prev := row;
+         let y = y0 + py * dy in
+         for px = 0 to pw - 1 do
+           let x = x0 + px * dx in
+           let o = (y * !w + x) * 3 and i = px * !ch in
+           Bytes.set out o (Bytes.get row i);
+           Bytes.set out (o + 1)
+             (Bytes.get row (i + min 1 (!ch - 1)));
+           Bytes.set out (o + 2)
+             (Bytes.get row (i + min 2 (!ch - 1)))
+         done
+       done)
+    [ (0,0,8,8); (4,0,8,8); (0,4,4,8); (2,0,4,4);
+      (0,2,2,4); (1,0,2,2); (0,1,1,2) ];
+  Png_palette.write_png_rgb8 dst !w !h (Bytes.to_string out);
+  Printf.printf "deferred_rendering: %s -> %s (%dx%d deinterlaced)\n%!"
+    src dst !w !h
+
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
   let parts = ref [] in
@@ -125,8 +213,16 @@ let () =
     emit (Printf.sprintf "sphere_%d" i) "plastic" cols.(i)
       (fun out -> Hb_geometry.sphere_scene out (bx, -.bz, 0.125) 0.125 40 28)
   done;
-  emit "parallax_cube" "ceramic" "0.72,0.62,0.5"
+  emit "parallax_cube" "ceramic" "1,1,1"
     (fun out -> Hb_geometry.box_scene out (0.4, 0.8, 0.2) (0.15, 0.15, 0.15) 0.);
+  parts := "texture=parallax_cube;file=cube_color_rgb.png;bump=cube_depth_rgb.png;normal=cube_normal_rgb.png;tscale=1;uv=true\n" :: !parts;
+  Bevy_asset.fetch "assets/textures/parallax_example"
+    [ ("cube_color.png", 685833, "3081f3fc84c6865f8de29bdfb149d9c2");
+      ("cube_normal.png", 33731, "f595298032c55a4157432657b90f1a37");
+      ("cube_depth.png", 10735, "3029a424aa69e2bbe6797ddeb9ad32a2") ];
+  deinterlace_rgb8 "cube_color.png" "cube_color_rgb.png";
+  deinterlace_rgb8 "cube_normal.png" "cube_normal_rgb.png";
+  deinterlace_rgb8 "cube_depth.png" "cube_depth_rgb.png";
   (* real FlightHelmet x2: near origin rot_z180, far
      bevy (-4,0,-3) -> bob pos (-4,3,0) + rot_z180 *)
   Bevy_asset.fetch "assets/models/FlightHelmet"
