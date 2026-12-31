@@ -94,6 +94,7 @@
 | skybox | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` denoise 在真 Ryfjallet 纹理背景板留暗对角三角（线6 2026-12-31 实测，traced 干净） |
   | pan_orbit_camera_cad / pan_orbit_camera_custom_input_plugin / pan_orbit_camera_minimal | traced `--no-fast --spp 8` | traced `--spp 8` | `--fast` denoise 在 PlaneEngine 叶片留白方块（线7 批3 实测）；minimal `--fast` 金属发动机近黑、env stand-in 需 traced 反弹（线3 2026-12-31 实测注册四处同步） |
   | reflection_probes | traced `--no-fast --spp 4` | traced `--spp 4` | `--fast` 铬球 pale、无真立方反射（线3 2026-12-31 实测注册） |
+| rotate_environment_map | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 金球无真 pisa 面板反射（线6 2026-12-31 实测注册，真 ktx2 解码贴面） |
   | 其余全部 | `--fast`（缺省） | `--fast` | 既有口径不变 |
 
   形态注：`build_example.ml` 的 `--spp` 本身即关 fast，

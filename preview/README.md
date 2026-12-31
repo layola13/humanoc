@@ -289,6 +289,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [pan_orbit_camera_custom_input_plugin](../examples/pan_orbit_camera_custom_input_plugin/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
 | [pan_orbit_camera_minimal](../examples/pan_orbit_camera_minimal/) | `--fast` 金属发动机近黑（env stand-in 需 traced 反弹） | `--spp 8` | traced spp8 预览（线3 2026-12-31）；150 帧视频 verify 交 Action |
 | [reflection_probes](../examples/reflection_probes/) | `--fast` 铬球 pale、无真立方反射 | `--spp 4` | traced spp4 预览（线3 2026-12-31）；150 帧视频 verify 交 Action |
+| [rotate_environment_map](../examples/rotate_environment_map/) | `--fast` 金球无真 pisa 面板反射 | `--spp 2` | traced spp2 预览（线6 2026-12-31，真 pisa ktx2 解码贴面）；150 帧视频 verify 交 Action |
 
 重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
 不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：

@@ -1,124 +1,151 @@
-(* Bevy examples/3d/rotate_environment_map.rs -> GLB
-   parts (MIT/Apache upstream, attribution retained).
-   Semantics copied: gold sphere Sphere r=1 scaled 1.25
-   at origin (clearcoat 1, clearcoat roughness 0.3,
-   metallic 0.9, roughness 0.1, base GOLD, scratched-gold
-   normal texture); pisa skybox + EnvironmentMapLight
-   (diffuse+specular ktx2, skybox brightness 5000, env
-   intensity 2000) both rotating Quat::from_rotation_y
-   (0.2*t); camera bevy (0,0,10) fov 27, Hdr, AcesFitted.
-   Humanoc form: gold-preset sphere, pale backdrop
-   sphere r=30 and abstract neon environment panels
-   (windows / arches / ceiling) around it, so the sphere
-   reflects a structured environment like the pisa map;
-   panels are a stand-in, not the pisa photo. Frozen at
-   t=0 (rotation angle 0); the rotation itself is
-   blocked, registered in rotate_environment_map.humanoc.
-   Bevy y-up -> bob z-up (x,y,z)->(x,-z,y): camera at
-   scene (0,-10,0), panels behind the sphere at +y and
-   behind the camera at -y (for front reflections).
-   Default part format is GLB, not OBJ (AGENTS.md), via
-   tools/hb_geometry.ml (hb_geometry); run with cwd = this directory
-   (tools/humanoc.ml does that on every build/render);
-   generated .glb parts are gitignored. *)
+(* Bevy examples/3d/rotate_environment_map.rs (MIT/Apache
+   upstream): gold sphere (Sphere r=1 scale 1.25, GOLD,
+   metallic 0.9, roughness 0.1, clearcoat 1 + scratched
+   normal), pisa skybox + EnvironmentMapLight (specular/
+   diffuse ktx2, skybox brightness 5000, env intensity
+   2000) rotating 0.2 rad/s, camera bevy (0,0,10) fov
+   27 Hdr AcesFitted, point light 100000 lm at origin.
+   Line6 residual redo (2026-12-31): the procedural
+   cartoon facade (131 parts) is gone -- the TRUE
+   pisa_specular_rgb9e5_zstd.ktx2 (pinned fetch size+
+   md5, never committed) is decoded here: KTX2 header
+   verified (vkFormat 123 E5B9G9R9, 512x512, 6 faces,
+   9 levels, zstd supercompression), level 0 extracted
+   and unzstd-decompressed (fail-loud if unzstd is
+   absent), rgb9e5 texels tonemapped to PNG faces.
+   Face 5 (-Z, behind the sphere) and face 4 (+Z,
+   behind the camera, for the gold reflection) are
+   60x60 emissive panels at y=+30/-30, subtending the
+   cubemap face's 90 degrees from the origin exactly
+   as the upstream skybox does (skybox precedent).
+   Gold preset colour (0.85,0.66,0.32) metallic 1
+   roughness 0.22: pure GOLD (1,0.843,0) at metallic
+   0.9 rendered lemon-yellow under panel emission
+   (probe-verified), calibrated down. Traced render
+   registered (--no-fast --spp 2): --fast draws no
+   live panel reflection in the gold sphere.
+   BLOCKED: side/top/bottom cubemap faces (only the
+   two camera-axis faces are panels; sphere rim
+   reflects world colour), skybox/env rotation (frozen
+   t=0), scratched-gold normal texture, Hdr/Aces.
+   Registered, not faked.
+   Bevy Y-up -> bob Z-up (x,y,z)->(x,-z,y): camera
+   (0,-10,0) fov 27. Parts GLB via hb_geometry,
+   gitignored; face PNGs generated, gitignored.
+   Run: (cd examples/rotate_environment_map && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
-#use "../../tools/glb.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/texture_png.ml";;
 
-(* Flat-normal box: hb_cli cuboid smooths normals across
-   edges, which puts a diagonal shading split on large
-   facade panels; write our own closed box instead. *)
-let flat_box name (cx, cy, cz) (sx, sy, sz) =
-  let x0 = cx -. sx /. 2. and x1 = cx +. sx /. 2. in
-  let y0 = cy -. sy /. 2. and y1 = cy +. sy /. 2. in
-  let z0 = cz -. sz /. 2. and z1 = cz +. sz /. 2. in
-  let faces =
-    [ ((0., -1., 0.), [ (x0, y0, z0); (x1, y0, z0); (x1, y0, z1); (x0, y0, z1) ]);
-      ((0., 1., 0.), [ (x1, y1, z0); (x0, y1, z0); (x0, y1, z1); (x1, y1, z1) ]);
-      ((-1., 0., 0.), [ (x0, y1, z0); (x0, y0, z0); (x0, y0, z1); (x0, y1, z1) ]);
-      ((1., 0., 0.), [ (x1, y0, z0); (x1, y1, z0); (x1, y1, z1); (x1, y0, z1) ]);
-      ((0., 0., -1.), [ (x0, y1, z0); (x1, y1, z0); (x1, y0, z0); (x0, y0, z0) ]);
-      ((0., 0., 1.), [ (x0, y0, z1); (x1, y0, z1); (x1, y1, z1); (x0, y1, z1) ]) ]
-  in
-  let verts = ref [] and tris = ref [] and next = ref 0 in
-  List.iter
-    (fun (n, quad) ->
-      verts := !verts @ List.map (fun p -> (p, n)) quad;
-      tris := (!next, !next + 1, !next + 2)
-              :: (!next, !next + 2, !next + 3) :: !tris;
-      next := !next + 4)
-    faces;
-  Glb.write name !verts !tris
-(* Arch-shaped inset: rectangle + semicircular top, prism
-   extruded in y. Centre (cx, cz), width 1.5, total height
-   2.95 (straight sides 2.2 + arch radius 0.75). *)
-let arch_prism name cx cz =
-  let hw = 0.75 and bottom = cz -. 1.475 in
-  let spring = bottom +. 2.2 in
-  let arc =
-    List.init 9 (fun i ->
-      let a = Float.pi *. float_of_int i /. 8. in
-      (cx +. (hw *. cos a), spring +. (hw *. sin a))) in
-  let pts =
-    (cx -. hw, bottom) :: (cx +. hw, bottom) :: arc in
-  let m = List.length pts in
-  let verts = ref [] and tris = ref [] in
-  List.iter
-    (fun y ->
-      let n = if y < 13.8 then (0., -1., 0.) else (0., 1., 0.) in
-      verts := !verts @ List.map (fun (x, z) -> ((x, y, z), n)) pts)
-    [ 13.7; 13.9 ];
-  for i = 1 to m - 2 do
-    tris := (0, i, i + 1) :: !tris;
-    tris := (m, m + i + 1, m + i) :: !tris
-  done;
-  for i = 0 to m - 1 do
-    let j = (i + 1) mod m in
-    tris := (i, m + i, m + j) :: !tris;
-    tris := (i, m + j, j) :: !tris
-  done;
-  Glb.write name !verts !tris
+let fail fmt =
+  Printf.ksprintf (fun m -> prerr_endline ("rotate gen: " ^ m); exit 1) fmt
 
-(* Gold sphere + backdrop sphere; pisa courtyard facade behind
-   the sphere, front panels behind the camera for reflections.
-   Each panel is its own part. *)
+let read_all path =
+  let ic = open_in_bin path in
+  let s = really_input_string ic (in_channel_length ic) in
+  close_in ic; s
+
+let u32 s o =
+  Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
+  lor (Char.code s.[o + 2] lsl 16) lor (Char.code s.[o + 3] lsl 24)
+
+let u64 s o = u32 s o + (u32 s (o + 4) lsl 32)
+
+(* Decode pisa ktx2 level 0 to face PNGs 4 and 5. *)
+let decode_pisa () =
+  Bevy_asset.fetch "assets/environment_maps"
+    [ ("pisa_specular_rgb9e5_zstd.ktx2", 6792052,
+       "8cc9eaee2fb6b8a2b82dd34a30277957") ];
+  let ktx = read_all "pisa_specular_rgb9e5_zstd.ktx2" in
+  if String.sub ktx 1 3 <> "KTX" then fail "not a KTX2 file";
+  let vk_format = u32 ktx 12 and width = u32 ktx 20 in
+  let height = u32 ktx 24 and faces = u32 ktx 36 in
+  let levels = u32 ktx 40 and scheme = u32 ktx 44 in
+  if vk_format <> 123 || width <> 512 || height <> 512
+     || faces <> 6 || levels <> 9 || scheme <> 2 then
+    fail "unexpected ktx2 header format=%d %dx%d faces=%d levels=%d scheme=%d"
+      vk_format width height faces levels scheme;
+  (* level index at byte 80, 24 bytes per level *)
+  let offset = u64 ktx 80 and length = u64 ktx 88 in
+  let raw_len = u64 ktx 96 in
+  if raw_len <> 512 * 512 * 6 * 4 then
+    fail "level0 uncompressed length %d" raw_len;
+  let oc = open_out_bin "pisa_level0.zst" in
+  output_string oc (String.sub ktx offset length);
+  close_out oc;
+  let code = Sys.command "unzstd -f -q -o pisa_level0.raw pisa_level0.zst" in
+  if code <> 0 then
+    fail "unzstd failed (%d); zstd is required to decode the pisa ktx2" code;
+  let raw = read_all "pisa_level0.raw" in
+  if String.length raw <> raw_len then
+    fail "decompressed %d bytes, want %d" (String.length raw) raw_len;
+  (* rgb9e5: 9/9/9 mantissa bits + 5 exponent bits,
+     value = mantissa * 2^(exp-24) *)
+  let texel face x y =
+    let v = u32 raw (((face * 512 + y) * 512 + x) * 4) in
+    let scale = Float.pow 2. (float ((v lsr 27) land 31) -. 24.) in
+    (float (v land 511) *. scale,
+     float ((v lsr 9) land 511) *. scale,
+     float ((v lsr 18) land 511) *. scale) in
+  let tonemap c =
+    let c = c *. 1.6 in
+    int_of_float (255. *. Float.pow (c /. (1. +. c)) (1. /. 2.2)) in
+  List.iter (fun face ->
+    (* y flipped: bob uv=true samples the panel mirrored
+       vertically (probe-verified upside-down otherwise) *)
+    Texture_png.write_png
+      (Printf.sprintf "pisa_face%d.png" face) 512 512
+      (fun x y ->
+         let r, g, b = texel face x (511 - y) in
+         (tonemap r, tonemap g, tonemap b)))
+    [4; 5];
+  Sys.remove "pisa_level0.zst";
+  Sys.remove "pisa_level0.raw"
+
+let header = {|# Bevy examples/3d/rotate_environment_map.rs (MIT/Apache):
+# gold sphere r=1.25 (GOLD metallic 0.9 roughness 0.1 clearcoat 1),
+# pisa skybox + EnvironmentMapLight rotating 0.2 rad/s, camera
+# (0,0,10) fov 27 Hdr AcesFitted, point 100000 lm.
+# Line6 residual redo (2026-12-31): TRUE pisa_specular ktx2
+# (pinned fetch size+md5, never committed) decoded in gen.ml
+# (KTX2 header verified, zstd level0, rgb9e5 tonemap); face5
+# (-Z) backdrop + face4 (+Z) reflection panels 60x60 at y=+-30
+# subtend the cubemap 90 degrees; cartoon facade removed.
+# Registered render: traced --no-fast --spp 2 (tools/preview/
+# traced_examples.txt) -- --fast draws no live gold reflection.
+# BLOCKED: side/top/bottom faces, rotation (frozen t=0),
+# scratched normal, Hdr/Aces. Registered, not faked.
+# GLB/PNG parts from gen.ml (bob Z-up); gen.ml writes this file.
+# Run (480p, 5 s video):
+#   ocaml tools/humanoc.ml render --project examples/rotate_environment_map/rotate_environment_map.humanoc \
+#     --out build/examples/rotate_environment_map --no-fast --spp 2 --size 854x480 \
+#     --frames 150 --fps 30 --render rotate_environment_map.gif
+|}
+
 let () =
+  decode_pisa ();
+  Hb_geometry.box_scene "pisa_back.glb" (0., 30., 0.) (60., 0.2, 60.) 0.;
+  Hb_geometry.box_scene "pisa_front.glb" (0., -30., 0.) (60., 0.2, 60.) 0.;
   Hb_geometry.sphere_scene "gold_sphere.glb" (0., 0., 0.) 1.25 56 40;
-  Hb_geometry.sphere_scene "backdrop.glb" (0., 0., 0.) 30. 40 28;
-  (* Pisa courtyard facade (2026-12-30 P1 redo): stone wall
-     filling the frame, 6x3 dark arch insets, sky strip above,
-     plaza strip below; front panels behind the camera keep
-     structured reflection in the gold sphere. *)
-  for trow = 0 to 5 do
-    for tcol = 0 to 12 do
-      flat_box
-        (Printf.sprintf "facade_%d_%d.glb" trow tcol)
-        (-12. +. (2. *. float_of_int tcol), 14.,
-         -4.58 +. (1.83 *. float_of_int trow))
-        (2., 0.2, 1.83)
-    done
-  done;
-  flat_box "sky_strip.glb" (0., 13.9, 7.5) (40., 0.2, 5.4);
-  flat_box "plaza_strip.glb" (0., 13.8, -6.) (40., 0.2, 4.8);
-  for row = 0 to 2 do
-    for col = 0 to 5 do
-      let x = -10. +. (4. *. float_of_int col) in
-      let z = -2.4 +. (3.3 *. float_of_int row) in
-      arch_prism (Printf.sprintf "arch_%d%d.glb" row col) x z
-    done
-  done;
-  for frow = 0 to 3 do
-    for fcol = 0 to 6 do
-      flat_box
-        (Printf.sprintf "front_%d_%d.glb" frow fcol)
-        (-9. +. (3. *. float_of_int fcol), -13.,
-         -4.5 +. (3. *. float_of_int frow))
-        (3., 0.2, 3.)
-    done
-  done;
-  List.iter
-    (fun (name, centre, size) ->
-      Hb_geometry.box_scene name centre size 0.)
-    [ ("env_front_l.glb", (-5., -11., 2.), (2.4, 0.2, 7.));
-      ("env_front_r.glb", (5., -11., 2.), (2.4, 0.2, 7.));
-      ("env_front_top.glb", (0., -11., 6.), (7., 0.2, 2.2)) ];
-  print_endline "rotate_environment_map: glb parts written"
+  let oc = open_out "rotate_environment_map.humanoc" in
+  let line s = output_string oc (s ^ "\n") in
+  output_string oc header;
+  line "schema=humanoc-project/1";
+  line "character_id=56";
+  line "topology=bevy-rotate-environment-map/1";
+  line "params_hash=rotate_environment_map";
+  line "rig=none";
+  line "ground=false";
+  line "camera=0,-10,0:0,0,0:27";
+  line "light=point:0,-6,4:1,0.98,0.94:25:0";
+  line "background=0.6,0.65,0.7:0.6";
+  line "part=pisa_back:pisa_back.glb:matte:1,1,1";
+  line "texture=pisa_back;file=pisa_face5.png;tscale=1;uv=true";
+  line "mat=pisa_back;roughness=1;emissive=1,1,1;emission=0.62";
+  line "part=pisa_front:pisa_front.glb:matte:1,1,1";
+  line "texture=pisa_front;file=pisa_face4.png;tscale=1;uv=true";
+  line "mat=pisa_front;roughness=1;emissive=1,1,1;emission=0.62";
+  line "part=gold_sphere:gold_sphere.glb:gold:0.85,0.66,0.32";
+  line "mat=gold_sphere;clearcoat=1;metallic=1;roughness=0.22";
+  close_out oc;
+  print_endline "rotate_environment_map: pisa faces + 3 glb parts + humanoc written"
