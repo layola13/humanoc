@@ -173,3 +173,28 @@ report `shader: false` after `update()`), and no uniform change can show
 up in the pixels. The pattern chunk itself compiles (see above), and the
 exported material carries it; a pixel A/B needs a renderer that compiles
 lit shaders.
+
+## The pattern itself, rendered and read back (A/B)
+
+The engine's Null device never compiles the lit shader (`impl:
+NullShader`), but the pattern is plain GLSL, so `pattern_ab.html` (the
+generated `presetPattern` source, unchanged, taken from the export)
+compiles the chunk in a real WebGL 2 context with a full-screen quad,
+draws it for `patternKind = 1` (wood) and `patternScale` 1 vs 8, and
+reads the pixels back:
+
+```
+RESULT scale=1 colours=166 top=[["38,15,5",948],["53,26,11",691],["45,20,8",670],["48,22,9",657]]
+    || scale=8 colours=168 top=[["38,15,5",1396],["53,26,11",611],["46,21,8",567],["56,28,12",549]]
+```
+
+The histograms differ (the dominant wood colour covers 948 pixels at
+scale 1 and 1396 at scale 8), so the pattern really renders and really
+responds to the scale -- this is the pixel A/B that the lit-scene probe
+could not give. Getting here also exposed a real export bug: the wood
+branch still called `hash13` after the helpers were renamed, which broke
+the shader; it is fixed in the exporter.
+
+What is still not proven: the pattern inside the complete lit scene
+(lighting, shadows, tonemap) against bob's render of the same example,
+because this sandbox's renderer never compiles the lit shader.
