@@ -21,8 +21,26 @@
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/bevy_asset.ml";;
 
+(* Detail-pool batch A (2026-12-31): upstream Step event spawns
+   14 white particles (Sphere r=10cm x size 0.2..1.0, WHITE) at
+   the foot. Frozen representative burst at the front paws in
+   scene units (fox scaled 0.01): deterministic cluster. *)
+let puffs =
+  [ (-0.30, -0.10, 0.05, 0.045); (-0.22, 0.08, 0.09, 0.03);
+    (-0.36, 0.05, 0.03, 0.06); (-0.18, -0.16, 0.04, 0.035);
+    (-0.26, -0.02, 0.13, 0.025); (-0.40, -0.14, 0.08, 0.03);
+    (-0.14, 0.02, 0.06, 0.05); (-0.33, 0.16, 0.05, 0.028);
+    (0.28, -0.12, 0.04, 0.04); (0.36, 0.04, 0.08, 0.03);
+    (0.22, 0.10, 0.03, 0.055); (0.32, -0.04, 0.12, 0.025);
+    (0.18, -0.18, 0.06, 0.032); (0.42, -0.16, 0.05, 0.045) ]
+
 let () =
   Hb_geometry.box_scene "ground.glb" (0., 0., -0.025) (400., 400., 0.05) 0.;
+  List.iteri
+    (fun i (x, y, z, r) ->
+      Hb_geometry.sphere_scene
+        (Printf.sprintf "puff_%d.glb" (i + 1)) (x, y, z) r 14 9)
+    puffs;
   Bevy_asset.fetch "assets/models/animated"
     [ ("Fox.glb", 162852, "bb9a8a062c578f4e7531a979ab7d922d") ];
   print_endline "animated_mesh_events: ground.glb + Fox.glb ready"

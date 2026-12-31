@@ -172,26 +172,23 @@ let () =
       ("AnisotropyBarnLamp_anisotropy.ktx2", 150304,
        "9d3f6edaff6a27a7547952eb3b2c806f") ];
   write_derived_lamp dir;
-  (* Q-alternate anisotropic sphere, GRAY_300, shown beside lamp *)
-  write "aniso_sphere.glb" (sphere 1.15 0. 1.05 0.72 56 40);
-  (* floor disc to catch the brushed highlights' context *)
-  write "floor.glb"
-    (lathe 0. 0. [ (0.0, -0.02); (3.2, -0.02); (3.2, 0.0); (0.0, 0.0) ] 64);
+  (* Detail-pool batch A: no Q-sphere / floor disc parts --
+     upstream initial scene is the lamp alone (sphere Hidden). *)
   let oc = open_out (dir ^ "/anisotropy.humanoc") in
   output_string oc
     "# Bevy examples/3d/anisotropy.rs semantic copy (MIT/Apache-2.0\n\
      # bevy): AnisotropyBarnLamp glTF (KHR_materials_anisotropy)\n\
-     # under a rotating directional light (illuminance 3000), plus\n\
-     # the Q-alternate r=0.1 GRAY_300 sphere (anisotropy_strength\n\
-     # 1, anisotropy_rotation 0.5) shown beside the lamp because a\n\
-     # static project has no toggles. Asset audit B: TRUE\n\
+     # under a rotating directional light (illuminance 3000).\n\
+     # Detail-pool batch A: lamp alone as upstream initial scene\n\
+     # (Q-alternate sphere Hidden, no floor); former beside-lamp\n\
+     # sphere + floor disc removed. Asset audit B: TRUE\n\
      # AnisotropyBarnLamp glTF 3 nodes preset=gltf at 7x\n\
      # (pinned fetch size+md5, never committed; (c) 2023\n\
      # Wayfair / Eric Chadwick CC BY 4.0 in glTF copyright).\n\
      # Derived glTF: spaceless node names, ktx2 normal/ORM/\n\
      # anisotropy references dropped (bob cannot read ktx2,\n\
      # verify fail-closed probed); geometry + basecolor jpeg\n\
-     # true. KHR anisotropy blocked; sphere brushed_steel.\n\
+     # true. KHR anisotropy blocked.\n\
      # - Space light cycling (directional/point/pisa env-map +\n\
      #   skybox ktx2), Enter anisotropy toggle, Q scene swap, help\n\
      #   text UI: interactive/UI, blocked/excluded; directional\n\
@@ -210,7 +207,7 @@ let () =
      params_hash=anisotropy\n\
      rig=none\n\
      ground=false\n\
-     camera=0.1,-6.2,1.7:0.1,0,1.25:40\n\
+     camera=-0.5,-3.3,1.45:-0.5,0,1.1:40\n\
      light=sun:-0.6,0,-0.8:1,1,1:2.2\n\
      light=area:0,-5,3.2:0,0,1.2:0.95,0.97,1:260:7,4\n\
      light=point:-0.56,-0.13,0.52:1,0.75,0.45:6:0.05\n\
@@ -218,13 +215,12 @@ let () =
      exposure=0.2\n\
      asset=AnisotropyBarnLamp.bin\n\
      asset=AnisotropyBarnLamp_basecolor.png\n\
-     part=floor:floor.glb:matte:0.32,0.33,0.36\n\
      part=lamp_metal:AnisotropyBarnLamp_derived.gltf@LampMetal:gltf:1,1,1\n\
      transform=lamp_metal;pos=-0.49,0.79,1.54;scale=7,7,7\n\
      part=lamp_filament:AnisotropyBarnLamp_derived.gltf@LampFilament:gltf:1,1,1\n\
      transform=lamp_filament;pos=-0.49,0.79,1.54;scale=7,7,7\n\
      part=lamp_glass:AnisotropyBarnLamp_derived.gltf@LampGlass:gltf:1,1,1\n\
      transform=lamp_glass;pos=-0.49,0.79,1.54;scale=7,7,7\n\
-     part=aniso_sphere:aniso_sphere.glb:brushed_steel:0.82,0.84,0.86\n";
+";
   close_out oc;
-  Printf.printf "anisotropy: true lamp + sphere + anisotropy.humanoc written\n"
+  Printf.printf "anisotropy: true lamp + anisotropy.humanoc written\n"

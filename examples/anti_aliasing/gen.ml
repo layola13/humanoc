@@ -4,8 +4,8 @@
    the 8-colour uv_debug_texture palette, FlightHelmet glTF at
    origin, DirectionalLight FULL_DAYLIGHT + pisa environment
    map, Camera3d (0.7,0.7,1.0) looking at (0,0.3,0).
-   Approximations (see anti_aliasing.humanoc): uv_debug texture
-   -> one palette colour per cube (3d_shapes precedent);
+   Approximations (see anti_aliasing.humanoc): uv_debug texture true (batch A)
+   on hb_geometry cuboid UVs;
    FlightHelmet: real asset (redo line2, pinned fetch
    size+md5 via tools/bevy_asset.ml, never committed),
    6 glTF nodes spawned in main.rt.
@@ -17,6 +17,8 @@
    Generated .glb parts are gitignored, regenerated every render. *)
 #use "../../tools/glb.ml";;
 #use "../../tools/bevy_asset.ml";;
+#use "../../tools/hb_geometry.ml";;
+#use "../../tools/texture_png.ml";;
 
 let pi = 4.0 *. atan 1.0
 let dir = Filename.dirname Sys.argv.(0)
@@ -156,12 +158,25 @@ let ring cx cy cz big_r small_r =
   done;
   m
 
+(* Upstream uv_debug_texture(): 8x8, palette rotated right by
+   one colour per row (same writer as 3d_shapes). 64x64, 8px
+   cells, generated each run, never committed. *)
+let write_uv_debug () =
+  let palette =
+    [| (255,102,159); (255,159,102); (236,255,102); (121,255,102);
+       (102,255,198); (102,198,255); (121,102,255); (236,102,255) |] in
+  Texture_png.write_png "uv_debug.png" 64 64 (fun x y ->
+      palette.((x / 8 + 8 - (y / 8)) mod 8))
+
 let () =
   write_glb "plane.glb" (box 0. (-0.01) 0. 20. 0.02 20.);
+  write_uv_debug ();
+  (* Cubes via hb_geometry cuboid (has UVs for uv_debug);
+     bevy (i*0.25-1, 0.125, -i*0.5) -> scene (x, i*0.5, 0.125). *)
   for i = 0 to 4 do
-    write_glb (Printf.sprintf "cube%d.glb" i)
-      (box (float i *. 0.25 -. 1.) 0.125 (-. float i *. 0.5)
-         0.25 0.25 0.25)
+    Hb_geometry.box_scene (Printf.sprintf "cube%d.glb" i)
+      (float i *. 0.25 -. 1., float i *. 0.5, 0.125)
+      (0.25, 0.25, 0.25) 0.
   done;
   Bevy_asset.fetch "assets/models/FlightHelmet"
     [ ("FlightHelmet.gltf", 18511, "4c28b942352dcfcf6c73fdd3d7023f7e");
