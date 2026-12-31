@@ -198,3 +198,26 @@ the shader; it is fixed in the exporter.
 What is still not proven: the pattern inside the complete lit scene
 (lighting, shadows, tonemap) against bob's render of the same example,
 because this sandbox's renderer never compiles the lit shader.
+
+## The complete lit frontend compiles, with and without the pattern
+
+The engine's generated fragment shader (24 KB, from
+`StandardMaterial.getShaderVariant(...).definition.fshader` on the Null
+device, which never compiles it itself) compiles in a real WebGL 2
+context:
+
+```
+RESULT lit-frontend ok=true log=""
+```
+
+and with the exported pattern spliced over the engine's `getAlbedo`
+(the same uniforms and helpers the export emits):
+
+```
+RESULT pattern-in-lit-frontend ok=true log=""
+```
+
+So `material.shader == null` in the sandbox is the Null device's lazy
+state, not a shader error: the lit shader, with the pattern, is valid
+GLSL for a real driver. What is still missing is a GPU that executes it
+and lets the lit picture be read back and compared with bob's render.
