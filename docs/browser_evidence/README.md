@@ -527,3 +527,14 @@ diagonal gives wood scale 6, where the A/B is 0.0849; the unscaled 1.0
 had 0.0618 there. The grid is not the part's real extent, so it neither
 confirms nor rejects the fit -- it only shows that the scale matters, and
 the implementation is bob's formula from render.rt/mesh.rt.
+
+## Pattern kinds: the residual was the 8-bit readback
+
+The ~0.0010 on the noisy kinds is the readback's quantisation, not the
+pattern. Encoding the pattern value as two bytes (high byte in red, the
+next in green) and comparing (r + g/255) against bob's formula gives
+0.0000 for noise, marble, wood, brick, voronoi and wave on the same
+64x64 grid (checker and stripes were already exact at 8 bits). So the
+exported chunk reproduces bob's pattern() to the precision it can be
+read back at, with bob's hash, fbm advance, footprint rule and voronoi
+permutation.
