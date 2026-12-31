@@ -285,10 +285,10 @@ topology=bevy-shader-advanced-deferred-raymarch/1
 params_hash=shader_advanced_deferred_raymarch
 rig=none
 ground=false
-camera=4.6,-6.9,3.45:0,0,0.2:45
+camera=3.4,-5.2,2.7:0.6,0,0.1:45
 light=sun:-0.408,0.408,-0.816:1,1,1:3
 light=area:0,-7,5:0,0,0:0.9,0.95,1:220:8,5
-background=0.169,0.173,0.184:1.7
+background=0.169,0.173,0.184:1.35
 part=ground:ground.glb:matte:0.3,0.5,0.3
 part=cube:cube.glb:plastic:0.2,0.4,0.9
 |}
