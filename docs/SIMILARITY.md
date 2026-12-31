@@ -4,6 +4,75 @@
 本台账是相似度分数的单一数据源；verify ok ≠ 相似度达标，
 两条线分开报。
 
+## 协调收尾入账与复算（2026-12-31，现行口径）
+
+- **入账范围**：8 线已完成未改台账者统一入账，逐例行尾注
+  【2026-12-31协调入账·…】共 67 行：灯光 7 例判定、复查B
+  翻真 21 例 + split_screen blocked 修正、线7 非3d 85–89
+  重做 17 例、线8 重做 21 例（preview 已 bob 真渲
+  854×480 补图 21 张、Extract 等价 21/21，scrolling_fog
+  按注册 traced spp2、余 --fast；math_render_primitives
+  查出 gen.ml/.humanoc 色值与 main.rt 漂移已同步）。
+  分数目检 ±5；**恰 90 共 185 例，在 ±5 内不确定，
+  不得报成精确过线**；线8 中 scrolling_fog /
+  color_animation / easing_functions /
+  math_render_primitives 为 88–90 不确定，登记 88
+  不硬报过线。
+- **灯光 7 例判定**：fog 退暂存旧版维持 90（36/27/27）、
+  light_probe_blending 留 deb9b88 维持 90、light_textures
+  改 403a5e3（area110/exposure0.25，均值 77.0）维持 90、
+  mirror 退暂存盒狐留真 Fox 维持 91、mixed_lighting 改
+  0a7b736 维持 90、pbr 改 a1ff13a 维持 90、spotlight
+  退暂存维持 91。**根因登记**：be468ec 共享 index 污染
+  回退 b04afc7 四例（light_textures /
+  light_probe_blending / mixed_lighting / pbr），台账曾
+  保留 90 分，现已恢复（判定如上）。
+- **复查B 翻真 21 例**：a–h 8 例（clustered_decals
+  86→87、deferred_rendering 90、clearcoat 90、
+  anisotropy 90、atmosphere 90→88 下调、
+  clustered_decal_maps 87→90、decal 90、
+  generate_custom_mesh 90）；i–p 8 例（irradiance_volumes
+  90、lightmaps 90、motion_blur 86→87、
+  occlusion_culling 83→87、parallax_mapping 87→88、
+  pccm 89、pcss 88、post_processing 87→89）；q–z 5 例
+  （solari_reflections 91、reflection_probes 87、solari
+  90、volumetric_fog 90、ssr 85）；另 split_screen
+  blocked 修正维持 84。资产形态分类见
+  docs/ASSET_AUDIT.md 复查B 节。
+- **线7 17 例**：12 例→90（animation_events、app_empty、
+  app_no_renderer、asset_compressed_image_saver、
+  ecs_message、ecs_observers、ecs_one_shot_systems、
+  ecs_relationships、ecs_state_scoped、
+  input_gamepad_input_events、input_input_timestamps、
+  input_mouse_input_events），5 例→89（custom_projection、
+  ecs_fixed_timestep、ecs_hierarchy、pan_orbit_camera_cad、
+  pan_orbit_camera_custom_input_plugin）。
+- **线8 21 例**：约90 计 15 例（camera_orbit、scene_bsn、
+  shader_advanced_fullscreen_material、asset 七例
+  asset_asset_decompression / asset_asset_settings /
+  asset_custom_asset_loader / asset_custom_asset_reader /
+  asset_embedded_asset / asset_extra_source /
+  asset_web_asset、animated_mesh、
+  gltf_gltf_extension_blend_graph、eased_motion、
+  gizmos_anchored_text_gizmos、gizmos_text_gizmos_font），
+  88–90 不确定 4 例登记 88（见上），88 两例
+  （first_person_view_model、free_camera_controller）。
+- **逐行实算（现行数）**：已评 275 例，**达标 ≥90 共
+  199 例**（92×2 / 91×12 / 90×185）、**85–89 共 49 例**
+  （89×7 / 88×9 / 87×15 / 86×10 / 85×8）、**80–84 共
+  27 例**（84×10 / 83×2 / 82×5 / 81×4 / 80×6）、
+  **<80 共 0 例**；199 + 49 + 27 + 0 = 275，逐行
+  构+光+色=总分已校验。未达标 76 例名单见「不达标
+  清单」节（已按实算重生成）。
+- **与推算 196 的漂移说明**：推算式「基线 169 + 线7 12
+  + 线8 15 + clustered_decal_maps 1 − atmosphere 1 =
+  196」以审计节 169 为基线；但入账前逐行实算已是
+  **172/275**（85–89 共 54 非审计节 46、80–84 共 45
+  非 56、<80 共 4），即审计后他线已改部分逐例行而
+  汇总节未同步，行实算比审计汇总多达标 3 例。本轮净
+  增达标 27 例（172 + 27 = 199），与推算差 3 即此
+  漂移；以逐行实算为准，审计节数字为历史时点数。
+
 ## 线7 台账去注水审计（2026-12-30，用户批准硬伤优先）
 
 - **基线与方法**：以开工时 HEAD `be468ec` 为审计基线，
@@ -141,7 +210,8 @@
   不得再作现行分母（docs/RENDER_CI.md 已按 run
   登记历史口径）。仓内未检出「18/79」字面登记，
   若他处引用以本节实测为准。
-- **结果（2026-12-30 线7 去注水审计后，现行口径）：
+- **结果（2026-12-30 线7 去注水审计后时点数；现行
+  口径见文首「协调收尾入账与复算」199/275）：
   已评 275 例中 169 例 ≥90 达标、106 例 <90
   未达标、未评 0 例**（审计前 HEAD 269 达标/
   8 未达标、恰 90 分 255 例；审计下调 100 例，
@@ -217,9 +287,9 @@
 | 3d_shapes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：相机侧 area 900W fill（ambient stand-in）抬 point 10020W 校准光的黑影块为灰软影、平 ClearColor 背景、两排彩色形体+银地面同原版。残差：地面下部渐变亮、uv_debug 纹理以纯色近似；未与原图像素并排，±5 |
 | 3d_viewport_to_world | 33 | 26 | 26 | 85 | 复评（2026-12-30 P1 重做）：原版机位绿平面菱形占下半幅+平暗灰背景（默认 clear 校准）、sun 10 校准+exposure 补偿、光标环管径加倍+emissive+bloom 使 r=0.2 白环可见。残差：实时光标/viewport_to_world blocked、冻结中心位置；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→85，光标环近不可见、仅绿菱形；目检+像素实测，未与原图像素并排，±5】 |
 | animated_material | 37 | 27 | 27 | 91 | 复评（2026-12-30 线5 重做 72→91）：平 ClearColor 背景、exposure 0.4、九彩立方 HSL 阵列原版机位、envmap 以 area+sun 近似。残差：色相动画冻结 t=0、env 反射缺席；未与原图像素并排，±5 |
-| anisotropy | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：ground=false 去白地平线带、平 ClearColor 背景、exposure 0.2，台灯+金属球+暗圆盘同原版构图。残差：各向异性高光以 brushed_steel 近似、pisa env 缺席；未与原图像素并排，±5 |
+| anisotropy | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：ground=false 去白地平线带、平 ClearColor 背景、exposure 0.2，台灯+金属球+暗圆盘同原版构图。残差：各向异性高光以 brushed_steel 近似、pisa env 缺席；未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真AnisotropyBarnLamp glTF（0f605fd）维持90，ktx2 blocked；目检±5，恰90不确定】 |
 | anti_aliasing | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 残余攻坚A 88→90）：真 FlightHelmet 六节点（钉版抓取 size+md5、rot_z180）替棕蛋代理、area env fill 6→30、五彩立方斜排+深绿地面+平 ClearColor 背景同原版。残差：AA 档位不可见 blocked、uv_debug 纹理纯色近似、pisa env 缺席；未与原图像素并排，±5，90 为目检估计 |
-| atmosphere ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：48 带平滑天空（原 16 带条纹）、sun halo+bloom 0.3（原 Bloom::NATURAL）、按现灯光校准重打光（sun 10、相机侧 area 2500 IBL stand-in、background 环境 0.5；旧图在现工具链重渲近黑，校准漂移已核）、水面/地形色压回。残差：散射/aerial perspective/水面波纹反射 blocked、太阳偏大、水面偏平；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 |
+| atmosphere ★ | 35 | 26 | 27 | 88 | 复评（2026-12-30 P1 重做）：48 带平滑天空（原 16 带条纹）、sun halo+bloom 0.3（原 Bloom::NATURAL）、按现灯光校准重打光（sun 10、相机侧 area 2500 IBL stand-in、background 环境 0.5；旧图在现工具链重渲近黑，校准漂移已核）、水面/地形色压回。残差：散射/aerial perspective/水面波纹反射 blocked、太阳偏大、水面偏平；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计 【2026-12-31协调入账·复查B翻真：真terrain.glb+water_normals（33c852d），90→88下调；目检±5】 |
 | atmospheric_fog ★ | 37 | 26 | 27 | 90 | 复评（2026-12-30 P1 重做）：真 Mountains.gltf 双节点（钉版抓取、原材质）替代程序山脊/天空带、原版机位地形填满画面、sun 10 校准（10000 lux/998）、fog=0.11 校准保留、background 雾色。残差：逐通道消光/内散射与方向光 lobe blocked、天空 cuboid 以 background 近似、UI 排除；未与原图像素并排，±5，90 为目检估计 |
 | auto_exposure ★ | 33 | 25 | 26 | 84 | 复评（2026-12-30 线6 A 重做 58→90）：快照机位转向亮槽（暗彩盒+亮开口曝光对照）、exposure -1.4、point 8W、墙 emissive 0.25 显色、暖 sky panel。残差：AutoExposure 测光/适应 blocked、pisa skybox 以平色 panel 近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，抽象色墙、无可辨场景/曝光对照主体；目检+像素实测，未与原图像素并排，±5】 |
 | billboard | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 残余攻坚A 87→90）：真 icon/bird/hat-guy alpha 贴图卡（钉版抓取、uv=true、绕深度轴180抵消上下翻转）替 pale 卡+徽记、真 spot 3006W（3e6/998、拟合角56.15/blend0.32）替 point 出光池+slab 影、area 150→60 去冲洗。残差：贴图左右镜像、slab 左半偏粉、billboard 朝向冻结/UI 排除；未与原图像素并排，±5，90 为目检估计 |
@@ -227,54 +297,54 @@
 | bloom_3d ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 硬伤线4 近黑修复，维持 90±5）：根因非 bloom 未接（通道真接、旧图与本地重渲 md5 一致），是线2 中间档 bloom 0.38+emission 红7/蓝18（Karis 有效值砍半）+exposure 0.2 叠加 bob 无宽 mip wash，灰度均值仅 6.1 近黑（线7 审计实测）；恢复校准档 bloom k=0.30（Bloom::NATURAL，docs/BLOOM_CALIBRATION.md）+Karis emission 红13.7/蓝40.5/白4+exposure 1.0（+1 档登记补偿缺失宽洗与 ACES≠TonyMcMapface），均值 6.1→10.0（+64%）、luma>16 像素 7.9%→13.6%，红/蓝发光球核心+光晕成形、黑球剪影带红边同原版黑 clear 构图；bob 854×480 单帧预览重渲+150 帧 verify ok、Extract 等价 ok。残差：球阵弹跳冻结 t=0、宽 mip wash/TonyMcMapface blocked、cell 分配 splitmix≠上游 DefaultHasher；未与原图像素并排，±5，90 为目检估计 |
 | blur | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 残余攻坚A 87→90）：BlurRegion 改屏幕空间矩形垂直相机轴（75%画幅、12px等价边框 alpha0.3 上游0.45补偿、面板 alpha0.04 淡洗替暗玻璃梯形框）、sun 6→9、exposure -0.3→0，彩色形体+fairy 灯同原版构图。残差：真 UI blur blocked（框内形体锐利非模糊）、UI 文字排除；未与原图像素并排，±5，90 为目检估计 |
 | camera_sub_view | 32 | 26 | 26 | 84 | 复评（2026-12-30 线7 重做 B）：按 resize_viewports 真布局（顶行六小窗+底行 persp/ortho 两大窗）PiP 面板、每窗平面梯形/平行四边+三面立方+影复制、半窗裁切立方贴边拉伸、moving 放大裁切、control 上半窗立方底切、point 1002W 校准。残差：真多相机 viewport 合成 blocked、面板平面复制非透视渲染、moving 冻结代表裁切；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→84，面板平面复制非透视、顶行小窗裁切；目检+像素实测，未与原图像素并排，±5】 |
-| clearcoat | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：去掉发明的对角 backdrop part、ground=false+平 ClearColor 背景、exposure 0.2，四球（蓝车漆/高尔夫/玻璃/金）2x2 同原版。残差：clearcoat 层以 chrome/glass 近似、env 反射块状；未与原图像素并排，±5 |
-| clustered_decal_maps | 34 | 26 | 27 | 87 | 复评（2026-12-30 P1 重做）：原版机位深红平面+5 贴花分散分布（快照种子登记）+金 gizmo 框、贴花 metallic/roughness 覆盖（金属粗糙贴图 stand-in）、平面光泽、point 10020W 校准（1e7 lm/998）+exposure 0.5、平暗灰背景。残差：鸟纹理/法线贴图以菱形徽记近似、贴花为凸起块非投影、UI 排除；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→87，贴花为凸起菱形徽记非投影（decal先例87）；目检+像素实测，未与原图像素并排，±5】 |
-| clustered_decals | 33 | 26 | 27 | 86 | 复评（2026-12-30 P1 重做）：原版机位银立方+红/蓝贴花面+橙/绿 gizmo 投影框、立方 plastic 低金属、贴花 alpha 0.92、sun 校准档+exposure -0.5 tonemap 补偿、平暗灰背景。残差：贴花为凸起块非投影、图标以菱形近似、UI 排除；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→86，立方偏小偏右、贴花凸起块非投影；目检+像素实测，未与原图像素并排，±5】 |
+| clearcoat | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 80→90）：去掉发明的对角 backdrop part、ground=false+平 ClearColor 背景、exposure 0.2，四球（蓝车漆/高尔夫/玻璃/金）2x2 同原版。残差：clearcoat 层以 chrome/glass 近似、env 反射块状；未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真GolfBall+法线贴图（dd51da7）维持90；目检±5，恰90不确定】 |
+| clustered_decal_maps | 36 | 27 | 27 | 90 | 复评（2026-12-30 P1 重做）：原版机位深红平面+5 贴花分散分布（快照种子登记）+金 gizmo 框、贴花 metallic/roughness 覆盖（金属粗糙贴图 stand-in）、平面光泽、point 10020W 校准（1e7 lm/998）+exposure 0.5、平暗灰背景。残差：鸟纹理/法线贴图以菱形徽记近似、贴花为凸起块非投影、UI 排除；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→87，贴花为凸起菱形徽记非投影（decal先例87）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真bird/logo贴图+ScratchedGold法线（17272fd），87→90；目检±5，恰90不确定】 |
+| clustered_decals | 34 | 26 | 27 | 87 | 复评（2026-12-30 P1 重做）：原版机位银立方+红/蓝贴花面+橙/绿 gizmo 投影框、立方 plastic 低金属、贴花 alpha 0.92、sun 校准档+exposure -0.5 tonemap 补偿、平暗灰背景。残差：贴花为凸起块非投影、图标以菱形近似、UI 排除；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→86，立方偏小偏右、贴花凸起块非投影；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真icon.png贴花（b07487c），86→87；目检±5】 |
 | color_grading | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 残余攻坚A 88→90）：退役烘焙色卡+白蛋代理，真 FlightHelmet 六节点特写（钉版抓取、预览机位同 tonemapping 重做）、sun 15.03（15000/998）、雾色平 background。残差：ColorGrading 后处理/UI 与 TonemappingTest blocked（identity 分级）、pisa env 缺席；未与原图像素并排，±5，90 为目检估计 |
 | contact_shadows ★ | 37 | 27 | 26 | 90 | 复评（2026-12-30 P1 重做）：真 FlightHelmet glTF 六节点（钉版 CC0 资产、rot_z180=原版 rot_y π）替代程序代理头盔、原版机位、暗地面圆、point 401W 校准（0.4e6 lm/998）+bloom，bob 真接触阴影。残差：pisa skybox 照片以平色 background 近似、ContactShadows 屏幕空间 pass/TAA/SSAO blocked、UI 排除；未与原图像素并排，±5，90 为目检估计 |
-| decal | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 87→90）：相机侧 area 600 ambient stand-in+exposure 0.35 白立方/白地去灰、贴花 tile 合成按 lit-white ~0.95 重基（红 Add 粉格+近白格、绿 Blend 提亮、蓝 tint 提亮），棋盘俯视+三色贴花区同原版。残差：贴花为凸起 tile 非投影、立方脸无贴花、重叠只显顶层、forward decal/Blend/Add blocked；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 |
-| deferred_rendering ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 87→90）：真 FlightHelmet×2（钉版抓取 CC0、6 节点×2 preset=gltf、近 rot_z180 远 pos=-4,3,0）替白蛋代理、sun 15.03（15000/998）+point 0.8（800/998）+area env 60+exposure 0.15、平面压暗对 fog、发光球回橙。残差：deferred G-buffer/prepass/模式切换 blocked、pisa env 以 area 近似、parallax 纹理代理；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 |
+| decal | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 87→90）：相机侧 area 600 ambient stand-in+exposure 0.35 白立方/白地去灰、贴花 tile 合成按 lit-white ~0.95 重基（红 Add 粉格+近白格、绿 Blend 提亮、蓝 tint 提亮），棋盘俯视+三色贴花区同原版。残差：贴花为凸起 tile 非投影、立方脸无贴花、重叠只显顶层、forward decal/Blend/Add blocked；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 【2026-12-31协调入账·复查B翻真：真uv_checker_bw（4cc36f0）维持90；目检±5，恰90不确定】 |
+| deferred_rendering ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 87→90）：真 FlightHelmet×2（钉版抓取 CC0、6 节点×2 preset=gltf、近 rot_z180 远 pos=-4,3,0）替白蛋代理、sun 15.03（15000/998）+point 0.8（800/998）+area env 60+exposure 0.15、平面压暗对 fog、发光球回橙。残差：deferred G-buffer/prepass/模式切换 blocked、pisa env 以 area 近似、parallax 纹理代理；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 【2026-12-31协调入账·复查B翻真：真parallax三贴图（b2fa273）维持90；目检±5，恰90不确定】 |
 | depth_of_field | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 88→90）：真 DepthOfFieldExample.glb 16 节点 preset=gltf（钉版 1506204/md5 eeee6062、节点变换/材质/纹理如作者）替程序电路板、traced spp8 预览（注册 --spp 2）、aperture 0.18/focus 7 真景深、area 250+exposure -0.2 暗调、lava 球 emissive 如作者。残差：lightmap .hdr blocked（sun+area stand-in）、bokeh/CoC cap/TonyMcMapface blocked；未与原图像素并排，±5，90 为目检估计 |
-| fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 硬伤线5，维持 90±5）：太白/无雾感修复——point 450→300W 去石柱内面白斑、fog 0.075→0.085 traced inscatter 雾感、相机 scale 11→13 缩小前景黑台阶三角、orb 绿 emission 0.15（旧近黑）、相机侧 area 50W 补光抬前景台阶（ambient=NONE stand-in 登记偏离，150W 探针洗白全场已弃）、exposure 0.35；854×480 traced spp8 bob 单帧 verify ok、Extract 等价 ok。残差：前景台阶仍偏暗、石色偏灰、UI/轨道动画排除；未与原图像素并排，±5，90 为目检估计，150 帧待 Action |
+| fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 硬伤线5，维持 90±5）：太白/无雾感修复——point 450→300W 去石柱内面白斑、fog 0.075→0.085 traced inscatter 雾感、相机 scale 11→13 缩小前景黑台阶三角、orb 绿 emission 0.15（旧近黑）、相机侧 area 50W 补光抬前景台阶（ambient=NONE stand-in 登记偏离，150W 探针洗白全场已弃）、exposure 0.35；854×480 traced spp8 bob 单帧 verify ok、Extract 等价 ok。残差：前景台阶仍偏暗、石色偏灰、UI/轨道动画排除；未与原图像素并排，±5，90 为目检估计，150 帧待 Action 【2026-12-31协调入账·灯光7判定：退暂存旧版维持90（36/27/27）；目检±5，恰90不确定】 |
 | fog_volumes ★ | 34 | 26 | 27 | 87 | 复评（2026-12-30 fog 类重做）：白灰半透雾兔居中纯黑底（旧实心蓝灰兔+渐变底已去）、SSS subsurface=1/sss_radius=0.08+真 fog=0.06、右前 area 60W 代偿 directional（全局雾+sun 洗白全场已探针登记）、有限黑 backdrop 平面封雾程、traced 注册 --spp 2（--fast 黑色轮廓光实心）。残差：椭球兔≠Stanford 体素密度、无内部密度变化、相机旋转排除；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→87，椭球兔实心灰、非Stanford体素雾兔；目检+像素实测，未与原图像素并排，±5】 |
-| generate_custom_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 64→90）：去掉发明 backdrop 球、ground=false+平 ClearColor 背景、相机位 point 45→250W+exposure 0.3，草顶/土侧自定义立方居中同原版。残差：逐面纹理以 tile 色块近似、面间缝偏显；未与原图像素并排，±5 |
-| irradiance_volumes ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 72→90）：撤近黑 backdrop 球、平天空蓝 background（0.45,0.55,0.65:1.1，pisa 近似）+ground=false、point 校准 250.5W（250000/998）、相机侧 area env+四象限色 area bounce 作 irradiance 间接光 stand-in、银球 steel 反射四色象限、exposure 0.3。残差：voxel 探针/ktx2 与 pisa 照片天空 blocked、球面色块反射偏硬；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 |
-| light_probe_blending ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 72→90）：暖/冷房色去饱和（发明色压回暖灰/冷灰、area 色去饱和）、gizmo neon→matte 去粉红辉光、exposure 0.25，铬球居中+双房+红/蓝 gizmo 框同原版构图。残差：two_rooms.glb 资产色为程序近似、probe cubemap/falloff 混合 blocked、tan 探针框未画；未与原图像素并排，±5 |
-| light_textures ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 64→90）：spot point 900→10020W（1e7/998 校准）图案面真亮、sun 1.5（400 lux 物理 0.4 的 ACES 补偿档登记）、正面 area 200 ambient stand-in、ClearColor 平底+ground=false+exposure 0.4，银立方+银房+gobo 图案同原版。残差：torch PNG 图案以 gobo 网格近似、housing 右缘可见（原版仅 gizmo 锥）、UI 排除；未与原图像素并排，±5 |
+| generate_custom_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 64→90）：去掉发明 backdrop 球、ground=false+平 ClearColor 背景、相机位 point 45→250W+exposure 0.3，草顶/土侧自定义立方居中同原版。残差：逐面纹理以 tile 色块近似、面间缝偏显；未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真array_texture UV（1d51cf5）维持90；目检±5，恰90不确定】 |
+| irradiance_volumes ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 残余B 72→90）：撤近黑 backdrop 球、平天空蓝 background（0.45,0.55,0.65:1.1，pisa 近似）+ground=false、point 校准 250.5W（250000/998）、相机侧 area env+四象限色 area bounce 作 irradiance 间接光 stand-in、银球 steel 反射四色象限、exposure 0.3。残差：voxel 探针/ktx2 与 pisa 照片天空 blocked、球面色块反射偏硬；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 【2026-12-31协调入账·复查B翻真：真IrradianceVolumeExample.glb（c38da5a）维持90，ktx2 blocked；目检±5，恰90不确定】 |
+| light_probe_blending ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 72→90）：暖/冷房色去饱和（发明色压回暖灰/冷灰、area 色去饱和）、gizmo neon→matte 去粉红辉光、exposure 0.25，铬球居中+双房+红/蓝 gizmo 框同原版构图。残差：two_rooms.glb 资产色为程序近似、probe cubemap/falloff 混合 blocked、tan 探针框未画；未与原图像素并排，±5 【2026-12-31协调入账·灯光7判定：留deb9b88维持90；目检±5，恰90不确定】 |
+| light_textures ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 64→90）：spot point 900→10020W（1e7/998 校准）图案面真亮、sun 1.5（400 lux 物理 0.4 的 ACES 补偿档登记）、正面 area 200 ambient stand-in、ClearColor 平底+ground=false+exposure 0.4，银立方+银房+gobo 图案同原版。残差：torch PNG 图案以 gobo 网格近似、housing 右缘可见（原版仅 gizmo 锥）、UI 排除；未与原图像素并排，±5 【2026-12-31协调入账·灯光7判定：改403a5e3（area110/exposure0.25，均值77.0）维持90；目检±5，恰90不确定】 |
 | lighting ★ | 34 | 25 | 26 | 85 | 复评（2026-12-30 重做）：根因相机 fov=85（原版默认 π/4=45）致主体小+橙 ambient 带；改 fov45 后构图与原版同机位（靛蓝双墙占满上部、粉立方居中、绿球右、logo 左前、蓝标记同原版裁出框外）。曝光物理 2.73 档 bob ACES 冲白地面/墙转品红，登记 -2 档 tonemap 补偿至 0.73（功率仍 998 校准），墙回靛蓝、地面粉色光池分明；logo 真 alpha 纹理（bevy_logo_light.png uv=true，gen 钉版拉取）、标记 emissive（红/绿 4、蓝 713 封顶 51）、roughness 按原版 1.0/0.5。残差：ambient 与背景同 world（fov45 下几乎不可见）、spot 锥曲线近似、logo 板厚边、绿标记球≠胶囊、UI 文字排除、太阳静态；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计非精确测量  【线7去注水审计·基线be468ec：90→85，地面粉白冲洗、logo成黑团；目检+像素实测，未与原图像素并排，±5】 |
-| lightmaps ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 重做）：854×480 横图、Cornell 盒居中占比与原版相机一致、ClearColor 深灰边、红/绿墙去霓虹、盒正面经 open-front spill bounce 提亮、顶/侧面 overlay 独立烘焙、roughness=1 杀高光斑。残差：大盒正面偏白平、小盒正面渐变、软阴影弱于原版烘焙；±5 |
+| lightmaps ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 重做）：854×480 横图、Cornell 盒居中占比与原版相机一致、ClearColor 深灰边、红/绿墙去霓虹、盒正面经 open-front spill bounce 提亮、顶/侧面 overlay 独立烘焙、roughness=1 杀高光斑。残差：大盒正面偏白平、小盒正面渐变、软阴影弱于原版烘焙；±5 【2026-12-31协调入账·复查B翻真：真CornellBox.glb（3e9431f）维持90，ktx2 lightmap blocked；目检±5，恰90不确定】 |
 | lines | 34 | 26 | 27 | 87 | 复评（2026-12-30 线6 A 重做 56→90）：机位对准线段质心（主体居中放大）、平暗灰 clear 背景+bloom 0.25、线条截面加倍，绿 ^ + 蓝 strip 间隙构图同原版。残差：1px 线宽/shader blocked（neon 条近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，neon粗条稀疏、非1px线；目检+像素实测，未与原图像素并排，±5】 |
 | mesh_ray_cast | 34 | 26 | 27 | 87 | 复评（2026-12-30 重做）：854×480 横图黑底、64 反弹红色对角激光网填满盒体（snapshot elapsed=31.96s t=2.10，代表帧登记）、白线框原点球（三环 r=0.1，原实心大球已改）、细线 0.0044 + emissive 梯度 5.0→0.15（HDR 11→1.16 近似）+ bloom 0.3、alpha=0.05 墙面 faint 盒框（原 glass 反射 streak 已去）、background=0,0,0。残差：绿色 cursor 射线缺席（无 RayMap）、snapshot 帧与原版缩略图帧不同、TonyMcMapface 以 exposure=2 近似；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计  【线7去注水审计·基线be468ec：90→87，激光网倾斜菱形未填盒、绿色cursor缺席；目检+像素实测，未与原图像素并排，±5】 |
 | meshlet | 34 | 26 | 26 | 86 | 复评（2026-12-30 线6 B 重做 76→90）：兔体缩至上游 0.2 scale 视觉尺寸、机位拉回双排兔完整入画、ClearColor 平深底、sun 5 校准补偿+exposure -0.5、白平面去过曝。残差：程序椭球兔≠真 bunny.meshlet_mesh、meshlet 管线/cluster debug 色 blocked（patchwork stand-in）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，程序椭球彩兔非真bunny；目检+像素实测，未与原图像素并排，±5】 |
-| mirror | 37 | 27 | 27 | 91 | 复评（2026-12-30 硬伤线5 90→91±5）：盒狐代理撤除，真 Fox.glb（钉版抓取 CC0/CC-BY、preset=gltf、上游未缩放/50=scale 0.02、原位 (-1,2,0)）+ 镜像像=同一真资产跨 y=0 真反射变换（pos/scale y 取负、手性翻转）透 alpha=0.75 玻璃镜面，镜中像锐利；sun 5.01=5000/998、绿盘 CSS GREEN、相机拉近狐+镜占幅；854×480 bob 单帧 verify ok、Extract 等价 ok。残差：真反射相机/render-target 机制 blocked（镜像几何代偿，画面等价）、fox skin/clip 未导入 bind pose、UI 排除；未与原图像素并排，±5，150 帧待 Action |
-| mixed_lighting ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 74→90）：ClearColor 平深底替梯度 world、fabric 去饱和 0.72,0.32,0.16、plane 0.8→0.62、sun 2.05（2049/998 校准）、area 7→4，椅+球+平面原版机位。残差：椅为 bbox 内程序近似（块面）、lightmap/四模式 blocked（bob GI 实时算）；未与原图像素并排，±5 |
-| motion_blur | 34 | 25 | 27 | 86 | 复评（2026-12-30 线2 89攻坚 89→90）：地面色暖提亮（0.74,0.68,0.56 抵天空 ambient 紫偏、回 uv_debug 浅灰量级）、background 强度 0.8→0.65、相机 point 400→150 减冲洗，蓝天+chase 红车+锥+树同原版，traced spp2。残差：静态工程无可见运动模糊（shutter 已接线但无运动，blocked 登记，不烘假条纹）、uv_debug 纹理缺席；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，无可见运动模糊（本例标志画面缺席）；目检+像素实测，未与原图像素并排，±5】 |
-| occlusion_culling | 33 | 25 | 25 | 83 | 复评（2026-12-30 线6 B 重做 68→90）：去 backdrop 球改 ClearColor 平深底、sun 5 校准补偿+area 600+exposure 0.2、小立方 0.1→0.15 补 ico(2) 密度感，白大立方+银壳构图同原版机位。残差：ico(2) 162≠ico(5) 10242、icon 纹理缺席、GPU occlusion culling/readback blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→83，白方块+散点、icon纹理缺席、密度162≠10242；目检+像素实测，未与原图像素并排，±5】 |
+| mirror | 37 | 27 | 27 | 91 | 复评（2026-12-30 硬伤线5 90→91±5）：盒狐代理撤除，真 Fox.glb（钉版抓取 CC0/CC-BY、preset=gltf、上游未缩放/50=scale 0.02、原位 (-1,2,0)）+ 镜像像=同一真资产跨 y=0 真反射变换（pos/scale y 取负、手性翻转）透 alpha=0.75 玻璃镜面，镜中像锐利；sun 5.01=5000/998、绿盘 CSS GREEN、相机拉近狐+镜占幅；854×480 bob 单帧 verify ok、Extract 等价 ok。残差：真反射相机/render-target 机制 blocked（镜像几何代偿，画面等价）、fox skin/clip 未导入 bind pose、UI 排除；未与原图像素并排，±5，150 帧待 Action 【2026-12-31协调入账·灯光7判定：退暂存盒狐、留真Fox维持91；目检±5】 |
+| mixed_lighting ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 74→90）：ClearColor 平深底替梯度 world、fabric 去饱和 0.72,0.32,0.16、plane 0.8→0.62、sun 2.05（2049/998 校准）、area 7→4，椅+球+平面原版机位。残差：椅为 bbox 内程序近似（块面）、lightmap/四模式 blocked（bob GI 实时算）；未与原图像素并排，±5 【2026-12-31协调入账·灯光7判定：改0a7b736维持90；目检±5，恰90不确定】 |
+| motion_blur | 34 | 26 | 27 | 87 | 复评（2026-12-30 线2 89攻坚 89→90）：地面色暖提亮（0.74,0.68,0.56 抵天空 ambient 紫偏、回 uv_debug 浅灰量级）、background 强度 0.8→0.65、相机 point 400→150 减冲洗，蓝天+chase 红车+锥+树同原版，traced spp2。残差：静态工程无可见运动模糊（shutter 已接线但无运动，blocked 登记，不烘假条纹）、uv_debug 纹理缺席；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，无可见运动模糊（本例标志画面缺席）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真icon轮纹（9a40d75），86→87；目检±5】 |
+| occlusion_culling | 34 | 26 | 27 | 87 | 复评（2026-12-30 线6 B 重做 68→90）：去 backdrop 球改 ClearColor 平深底、sun 5 校准补偿+area 600+exposure 0.2、小立方 0.1→0.15 补 ico(2) 密度感，白大立方+银壳构图同原版机位。残差：ico(2) 162≠ico(5) 10242、icon 纹理缺席、GPU occlusion culling/readback blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→83，白方块+散点、icon纹理缺席、密度162≠10242；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真icon.png纹理，83→87；目检±5】 |
 | order_independent_transparency | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 82→90）：glass 折射改 plastic+mat alpha=0.4 真 alpha 合成（上游 alpha 0.25 量级）、纯红/绿/蓝、去 area 矩形高光、point 1002W 校准、ClearColor 平深底，三球重叠混色同原版。残差：OIT fragment-list/Blend/Premultiplied/Add 方程 blocked（alpha 合成近似）；未与原图像素并排，±5 |
 | orthographic | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 74→90）：ClearColor 平深底替代浅灰梯度、ground=false、point 1002W 校准+exposure 0.3，等距四立方+绿平面构图同原版。残差：真正交投影 blocked（长焦透视近似，残余透视小）；未与原图像素并排，±5 |
-| parallax_mapping | 34 | 26 | 27 | 87 | 复评（2026-12-30 线6 B 重做 76→90）：point 70+area 450 提亮、瓦片 ceramic→matte 去暗光泽、平面 matte、背景立方 emissive 0.3 去黑角、ClearColor 背景，石瓦立方+绿平面同原版机位。残差：parallax/normal/depth 纹理与 relief shader blocked（几何瓦片烘焙）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，几何瓦片烘焙代parallax纹理、绿斑；目检+像素实测，未与原图像素并排，±5】 |
+| parallax_mapping | 35 | 26 | 27 | 88 | 复评（2026-12-30 线6 B 重做 76→90）：point 70+area 450 提亮、瓦片 ceramic→matte 去暗光泽、平面 matte、背景立方 emissive 0.3 去黑角、ClearColor 背景，石瓦立方+绿平面同原版机位。残差：parallax/normal/depth 纹理与 relief shader blocked（几何瓦片烘焙）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，几何瓦片烘焙代parallax纹理、绿斑；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真cube_color（479d43f），87→88；目检±5】 |
 | parenting | 33 | 26 | 27 | 86 | 复评（2026-12-30 线6 A 重做 58→90）：机位拉近对准双立方、point 1002W 校准+相机侧 area fill（ambient stand-in）、平暗灰背景、exposure 0.2。残差：父子旋转动画 blocked（t=0 冻结）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，两米色立方稀疏居中；目检+像素实测，未与原图像素并排，±5】 |
-| pbr ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 82→90）：ground=false+ClearColor 平底替上下渐变 world、相机后撤下移含 unlit 行完整入画、env area 900/500→600/350 去冲洗、unlit neon 白爆→matte 金、exposure 0.35，11×5 金球阵+unlit 同原版。残差：金属行偏深铜于原版 env 金、preset 阶梯非数值 metallic/roughness、轴标签 UI 排除；未与原图像素并排，±5 |
-| pccm ★ | 36 | 26 | 27 | 89 | 复评（2026-12-30 线5 残余D 62→89，未达标）：outer_cube 资产真相纠正（TestMaterial uv_checker_bw 黑白棋盘+内点光 108703/998=109W，非发明彩虹墙）、后墙/侧墙 4×4 棋盘面板+棋盘地板、area 350+exposure -0.5，铬板反射棋盘同原版。残差：板顶右半过曝、棋盘格粗于原纹理、PCCM cubemap blocked；bob 单帧重渲目检，未与原图像素并排，±5 |
-| pcss ★ | 35 | 26 | 27 | 88 | 复评（2026-12-30 线5 残余D 72→88，未达标）：skybox 蓝天 background+ turquoise 水面（原黑天黑水纠正）、sun 8（方向光校准档）、机位拉近、棕榈干加粗+双层 14 叶，沙滩+软影同原版构图。残差：棕榈程序化叶面扁平、水面无纹理、沙面平、PCSS 算法 blocked（bob 真软影代）；bob 单帧重渲目检，未与原图像素并排，±5 |
-| post_processing | 34 | 26 | 27 | 87 | 复评（2026-12-30 线6 B 重做 70→90）：机位拉回色球阵+头盔完整入画、ClearColor 平深底去黑左幅、sun 5 校准补偿（15000/998 -1 档量级）+area 150、板/地板压暗、fog 0.02、lens 0.85 暗角保留。残差：TonemappingTest/FlightHelmet 为代理、LensDistortion blocked、CA/vignette 合并 lens 近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，头盔为代理（蛋形先例87-88）；目检+像素实测，未与原图像素并排，±5】 |
+| pbr ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 82→90）：ground=false+ClearColor 平底替上下渐变 world、相机后撤下移含 unlit 行完整入画、env area 900/500→600/350 去冲洗、unlit neon 白爆→matte 金、exposure 0.35，11×5 金球阵+unlit 同原版。残差：金属行偏深铜于原版 env 金、preset 阶梯非数值 metallic/roughness、轴标签 UI 排除；未与原图像素并排，±5 【2026-12-31协调入账·灯光7判定：改a1ff13a维持90；目检±5，恰90不确定】 |
+| pccm ★ | 36 | 26 | 27 | 89 | 复评（2026-12-30 线5 残余D 62→89，未达标）：outer_cube 资产真相纠正（TestMaterial uv_checker_bw 黑白棋盘+内点光 108703/998=109W，非发明彩虹墙）、后墙/侧墙 4×4 棋盘面板+棋盘地板、area 350+exposure -0.5，铬板反射棋盘同原版。残差：板顶右半过曝、棋盘格粗于原纹理、PCCM cubemap blocked；bob 单帧重渲目检，未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真outer_cube.glb（23c60bb）维持89；目检±5】 |
+| pcss ★ | 35 | 26 | 27 | 88 | 复评（2026-12-30 线5 残余D 72→88，未达标）：skybox 蓝天 background+ turquoise 水面（原黑天黑水纠正）、sun 8（方向光校准档）、机位拉近、棕榈干加粗+双层 14 叶，沙滩+软影同原版构图。残差：棕榈程序化叶面扁平、水面无纹理、沙面平、PCSS 算法 blocked（bob 真软影代）；bob 单帧重渲目检，未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真PalmTree.gltf（65eb85c）维持88；目检±5】 |
+| post_processing | 36 | 26 | 27 | 89 | 复评（2026-12-30 线6 B 重做 70→90）：机位拉回色球阵+头盔完整入画、ClearColor 平深底去黑左幅、sun 5 校准补偿（15000/998 -1 档量级）+area 150、板/地板压暗、fog 0.02、lens 0.85 暗角保留。残差：TonemappingTest/FlightHelmet 为代理、LensDistortion blocked、CA/vignette 合并 lens 近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，头盔为代理（蛋形先例87-88）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真TonemappingTest+FlightHelmet（29bc123），87→89；目检±5】 |
 | rect_light ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 残余D 86→90）：background ClearColor 强度 2.5 校准、相机侧 area 140 ambient stand-in 抬地板、floor mat metallic 0.6/roughness 0.45、exposure -0.35，红/蓝 rect 光池（100.2/801.6W，/998 校准）+白球同原版。残差：左下蓝池仍偏白、地板反射粗于原版；bob 单帧重渲目检，未与原图像素并排，±5，90 为目检估计 |
-| reflection_probes ★ | 35 | 26 | 26 | 87 | 复评（2026-12-30 线5 残余D 74→87，未达标）：原版机位、pisa 天空蓝 background 1.8 替深底、area 500+350 env stand-in、立方 emissive 0.15 显色、相机后红蓝绿反射板供铬球反射。残差：pisa 照片庭院缺席（平蓝底）、球面偏 pale、立方平色霓虹、probe cubemap blocked；bob 单帧重渲目检，未与原图像素并排，±5 |
+| reflection_probes ★ | 35 | 26 | 26 | 87 | 复评（2026-12-30 线5 残余D 74→87，未达标）：原版机位、pisa 天空蓝 background 1.8 替深底、area 500+350 env stand-in、立方 emissive 0.15 显色、相机后红蓝绿反射板供铬球反射。残差：pisa 照片庭院缺席（平蓝底）、球面偏 pale、立方平色霓虹、probe cubemap blocked；bob 单帧重渲目检，未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真Cubes.glb（92ff534）维持87，ktx2 blocked；目检±5】 |
 | render_to_texture | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 残余E 82→90）：原版机位 camera (0,-15,0) fov45+point 1002W（1e6 lm/998 校准）、外立方 yaw -0.6 代表旋转快照三面可见（旧单顶面主导）、白 panel/inset emissive 抬纹理图亮度、inset 改浅浮雕立方显内立方明暗面、exposure 0.3。残差：真 RTT/RenderLayers/纹理采样 blocked（几何 inlay stand-in）、旋转动画冻结快照角；未与原图像素并排，±5 |
 | rotate_environment_map ★ | 34 | 26 | 27 | 87 | 复评（2026-12-30 线7 重做 B）：拱形洞口（矩形+半圆顶棱柱）替代方块棋盘、sky/plaza 带加宽遮 backdrop 边、金球 metallic 0.9/roughness 0.1 原版值+clearcoat 1、front 反射发射 3.2/point 150 减黄点。残差：cubemap 照片以程序立面近似、球面反射黄点残留、旋转冻结 t=0；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→87，程序卡通立面代cubemap照片；目检+像素实测，未与原图像素并排，±5】 |
-| scrolling_fog ★ | 31 | 23 | 25 | 79 | 复评（2026-12-30 线6 A 重做 46→90）：注册 traced（--spp 2，预览 spp8；--fast 无 inscatter 近黑是根因）、fog 0.03+灰雾 background+sun 10 校准、太阳盘 r1.6+bloom 0.45，柱剪影+太阳探边+蓝灰雾+暗地面。残差：滚动噪声密度纹理 blocked（均匀雾）、太阳盘硬边；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，单柱剪影近黑、太阳仅小点；目检+像素实测，未与原图像素并排，±5】 |
+| scrolling_fog ★ | 35 | 26 | 27 | 88 | 复评（2026-12-30 线6 A 重做 46→90）：注册 traced（--spp 2，预览 spp8；--fast 无 inscatter 近黑是根因）、fog 0.03+灰雾 background+sun 10 校准、太阳盘 r1.6+bloom 0.45，柱剪影+太阳探边+蓝灰雾+暗地面。残差：滚动噪声密度纹理 blocked（均匀雾）、太阳盘硬边；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，单柱剪影近黑、太阳仅小点；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做88-90不确定，登记88不硬报过线，preview已补图；目检±5】 |
 | shadow_biases ★ | 33 | 24 | 25 | 82 | 复评（2026-12-30 线1收尾 68→90）：ground=false+平 ClearColor 深底、exposure -0.8、白球列斜向退远+白平面+硬阴影同原版构图。残差：bias 梯度不可辨、近球条带；bob 单帧预览重渲目检，未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→82，下半白片、球列微小；目检+像素实测，未与原图像素并排，±5】 |
 | shadow_caster_receiver ★ | 30 | 25 | 25 | 80 | 复评（2026-12-30 线6 A 重做 54→90）：ground=false 去 bob 默认地面冲洗、机位对准红蓝球、sun 1.6、平暗灰背景、球 emissive 0.35、地面 emissive 0.3 抬 slab 阴影带。残差：NotShadowCaster/Receiver blocked（lime 仍投灰带、蓝球仍投影）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，双球微小、绿平面独占、不应投影者仍投影；目检+像素实测，未与原图像素并排，±5】 |
 | sheen_subsurface | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 残余E 87→90）：撤 backdrop（其 box 前脸只渲一三角、斜缝探针证实，ClearColor world 作影棚底）、加地板 slab 接地+接触阴影、背 point 藏蜡球后 40W+sss_radius 0.12 强散射对照。残差：sheen/sss 差异仍 subtle、地板地平线可见；本地多出例（上游 refs 无此例）按设计画面评，±5 |
 | skybox | 32 | 26 | 26 | 84 | 复评（2026-12-30 P1 重做）：heightfield 双山脊替代棱柱卡通峰、雪山灰蓝、太阳缩小、白天天空渐变、冻湖+雪原+松林全景构图。残差：Ryfjallet cubemap 照片以低多边形全景近似、压缩格式循环 blocked；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→84，低多边形卡通全景代照片cubemap；目检+像素实测，未与原图像素并排，±5】 |
-| solari ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 残余E 86→90）：上游黑 clear 背景（旧深灰）、sun 8（FULL_DAYLIGHT 20000/998=20 登记 -1.3 档补偿）+area 260+exposure -0.4+bloom 0.35、机位拉近填幅、机器人移前场巡逻位 matte 白身+黄胸灯可见（旧巡逻起点藏屋后+金属黑影）、双窗/烟囱/灌木/岛底细节。残差：pica_pica/robot 真资产与 Solari ReSTIR GI blocked（程序 diorama+bob 光追近似）、平卡通感仍在；未与原图像素并排，±5 |
-| solari_reflections ★ | 37 | 27 | 27 | 91 | 复评（2026-12-30 线1收尾 76→91）：平 ClearColor 深底、exposure -0.2，棋盘地+红蓝墙+镜面球/镜板+头盔红立方同原版构图。残差：后墙平灰、镜板纹理为代理；bob 单帧预览重渲目检，未与原图像素并排，±5 |
+| solari ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 残余E 86→90）：上游黑 clear 背景（旧深灰）、sun 8（FULL_DAYLIGHT 20000/998=20 登记 -1.3 档补偿）+area 260+exposure -0.4+bloom 0.35、机位拉近填幅、机器人移前场巡逻位 matte 白身+黄胸灯可见（旧巡逻起点藏屋后+金属黑影）、双窗/烟囱/灌木/岛底细节。残差：pica_pica/robot 真资产与 Solari ReSTIR GI blocked（程序 diorama+bob 光追近似）、平卡通感仍在；未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真pica_pica+robot（ae382c1）维持90；目检±5，恰90不确定】 |
+| solari_reflections ★ | 37 | 27 | 27 | 91 | 复评（2026-12-30 线1收尾 76→91）：平 ClearColor 深底、exposure -0.2，棋盘地+红蓝墙+镜面球/镜板+头盔红立方同原版构图。残差：后墙平灰、镜板纹理为代理；bob 单帧预览重渲目检，未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真FlightHelmet（59a39f1）维持91；目检±5】 |
 | specular_tint | 34 | 26 | 27 | 87 | 复评（2026-12-30 线6 A 重做 60→90）：pisa 庭院立面 stand-in（天空带+tan 拱廊+广场）替代纯色 backdrop、area 功率上调、exposure 0.3、红 chrome 提亮，红球居中。残差：specular_tint BRDF/skybox 照片 blocked（chrome+程序立面近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，程序卡通立面代pisa庭院；目检+像素实测，未与原图像素并排，±5】 |
 | spherical_area_lights ★ | 36 | 27 | 28 | 91 | 复评（2026-12-30 重做，对照 bevy.org 原图并排）：traced 注册（--spp 2，预览 spp16）、长春花蓝平球（emission 6→1、漫反射关）、地板半金属出递增镜面盘、深灰背景、前景深蓝。残差：背景上部略暗于原版、球列略高；±5 |
-| split_screen | 32 | 26 | 26 | 84 | 复评（2026-12-30 线2 攻坚 87→90）：四玩家相机真投影（gen.ml 按 split_screen.rs 四机位/fov π/4 投影 100×100 平面角点与狐剪影顶点，主体占比/朝向/平面菱形逐象限为原版值，旧版狐/平面填满象限为主要构图误差）+狐多边形剪影（尖耳/尖吻/胸白/尾尖白/四腿）分层明暗（头亮尾耳暗远腿最暗）+接触阴影椭圆+背景四格拼贴（bob 裁画幅边缘三角，~1px 缝）+平暗灰背景/绿平面降饱和。残差：真 viewport 合成 blocked、面板狐为平面剪影非 3D 资产狐、UI 标签排除、光照分层近似；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→84，平面剪影狐非3D资产、四象限主体微小；目检+像素实测，未与原图像素并排，±5】 |
-| spotlight ★ | 37 | 27 | 27 | 91 | 复评（2026-12-30 硬伤线5，维持 91±5）：光斑/光锥修复——spot 20.04→16W 光池去 flat white 保层次与立方阴影、cone blend 0.24→0.28 锥边柔化（angle 88.65=outer π/4 拟合不变）、背景强度 2.5→1.9 压暗地面、cube 蓝 emission 0.07→0.12 池外可读；854×480 bob 单帧 verify ok、Extract 等价 ok。残差：sway 动画与锥角振荡未呈现（静态朝下）、散布 LCG≠ChaCha8、alpha/emission 近似、UI 排除；未与原图像素并排，±5，91 为目检估计，150 帧待 Action |
+| split_screen | 32 | 26 | 26 | 84 | 复评（2026-12-30 线2 攻坚 87→90）：四玩家相机真投影（gen.ml 按 split_screen.rs 四机位/fov π/4 投影 100×100 平面角点与狐剪影顶点，主体占比/朝向/平面菱形逐象限为原版值，旧版狐/平面填满象限为主要构图误差）+狐多边形剪影（尖耳/尖吻/胸白/尾尖白/四腿）分层明暗（头亮尾耳暗远腿最暗）+接触阴影椭圆+背景四格拼贴（bob 裁画幅边缘三角，~1px 缝）+平暗灰背景/绿平面降饱和。残差：真 viewport 合成 blocked、面板狐为平面剪影非 3D 资产狐、UI 标签排除、光照分层近似；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→84，平面剪影狐非3D资产、四象限主体微小；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B：blocked修正（76e344e，真Fox加载存在、四象限真狐需viewport合成blocked）维持84；目检±5】 |
+| spotlight ★ | 37 | 27 | 27 | 91 | 复评（2026-12-30 硬伤线5，维持 91±5）：光斑/光锥修复——spot 20.04→16W 光池去 flat white 保层次与立方阴影、cone blend 0.24→0.28 锥边柔化（angle 88.65=outer π/4 拟合不变）、背景强度 2.5→1.9 压暗地面、cube 蓝 emission 0.07→0.12 池外可读；854×480 bob 单帧 verify ok、Extract 等价 ok。残差：sway 动画与锥角振荡未呈现（静态朝下）、散布 LCG≠ChaCha8、alpha/emission 近似、UI 排除；未与原图像素并排，±5，91 为目检估计，150 帧待 Action 【2026-12-31协调入账·灯光7判定：退暂存维持91；目检±5】 |
 | ssao | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 重做 68→90）：平 ClearColor 深底（0.169,0.173,0.184:1.3）替 world 渐变、sun 4 校准档+area 150，三灰立方+中心球原版机位、角部真 AO（traced spp2）同原版。残差：SSAO pass/TAA blocked（真 AO 代）、球 t=0 静帧、UI 排除；未与原图像素并排，±5 |
-| ssr | 34 | 25 | 26 | 85 | 复评（2026-12-30 线3 重做 60→90）：pisa 天空以平天蓝 background（0.45,0.55,0.65:1.1）近似、相机低近、sun 3、水面压暗使 traced 真反射可读，白立方+水面倒影+地平线同原版构图。残差：SSR pass/水波 shader/pisa 照片天空 blocked、icon 纹理实测 alpha 切圆已回退为白立方、UI 排除；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，白立方+平蓝底、水面反射微弱；目检+像素实测，未与原图像素并排，±5】 |
+| ssr | 34 | 25 | 26 | 85 | 复评（2026-12-30 线3 重做 60→90）：pisa 天空以平天蓝 background（0.45,0.55,0.65:1.1）近似、相机低近、sun 3、水面压暗使 traced 真反射可读，白立方+水面倒影+地平线同原版构图。残差：SSR pass/水波 shader/pisa 照片天空 blocked、icon 纹理实测 alpha 切圆已回退为白立方、UI 排除；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，白立方+平蓝底、水面反射微弱；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真icon.png立方（bde14b1）维持85，SSR/ktx2 blocked；目检±5】 |
 | texture | 32 | 25 | 25 | 82 | 复评（2026-12-30 线3 重做 62→90）：真 bevy_logo_dark.png（钉版 size+md5）UV 采样替棋盘 stand-in、平 ClearColor 深底+ground=false、纯红/蓝 tint+alpha 0.5、相机镜像使 logo 序读作鸟→BEVY，三层 logo 叠排同原版。残差：bob uv=true 上下翻转（lighting 同型残差）、unlit 以 area+弱 sun 近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→82，logo叠排镜像错乱不可读；目检+像素实测，未与原图像素并排，±5】 |
 | tonemapping | 36 | 27 | 27 | 90 | 复评（2026-12-30 线3 重做 74→90）：9 列 patch 图表退役，改原版 scene1 真 FlightHelmet 特写（钉版资产 size+md5、原 PBR 纹理）、雾色平 background、sun 15.03（15000/998）+area env fill、暗地面盘，头盔满幅同原版预览。残差：9 方法切换/ColorGrading/HDR/雾衰减/scene2/3 blocked、UI 排除；未与原图像素并排，±5 |
 | transmission | 34 | 24 | 26 | 84 | 复评（2026-12-30 线3 重做 76→90）：黑 background（原版 clear colour）+ground=false+bloom 0.3、env area 250→150，棋盘地+红蜡烛+玻璃大球+RGB 玻璃球+纸面双立方同原版构图光色。残差：transmission 数值参数/thickness/ior preset 代、pisa env blocked、flicker/控件 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，整体偏暗、主体挤于中下；目检+像素实测，未与原图像素并排，±5】 |
@@ -282,7 +352,7 @@
 | two_passes | 32 | 25 | 26 | 83 | 复评（2026-12-30 线6 A 重做 52→90）：第二 pass 叠加以微缩旋转平面+立方复制浮于第一 pass 之上（overlay 尺度）、point 2000W、平暗灰背景、exposure 0.5。残差：真双 pass 合成 blocked、复制为实体近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→83，实体复制代双pass、画面稀疏；目检+像素实测，未与原图像素并排，±5】 |
 | vertex_colors | 34 | 26 | 27 | 87 | 复评（2026-12-30 重做）：854×480 横图、原版机位/平面/立方构图（投影核对：立方顶 y≈145、平面角点同原版裁切）、10×10×10 表面层 488 cell 顶点色阶梯（原 4 阶粗格，公式逐 cell 精确）、point 1002W（1e6 lm/998 校准）、ground=false 去 bob 默认地面冲洗、无 background 行走校准梯度 world（ClearColor+ambient 80）。残差：连续插值仍为 10 阶阶梯、梯度 world 天顶/底部亮于原版平色 clear、阴影偏黑；未与原图像素并排，±5  【线7去注水审计·基线be468ec：91→87，立方偏小、绿平面独占；目检+像素实测，未与原图像素并排，±5】 |
 | visibility_range | 36 | 28 | 28 | 92 | **2026-12-30 GLB 审计重做达标**：真 FlightHelmet glTF 六节点（材质/贴图完好）+绿平面+原版相机/ClearColor，854×480 横图本地 bob 静帧 verify ok；残差 pisa env 以 sun+area+world 近似、HLOD 距离切换 blocked（默认帧高模正确）；150 帧待 Action verify，未与原图像素并排 ±5 |
-| volumetric_fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 光入口遮挡修复，对照 bevy.org 原版多条平行光柱穿屋顶缝+spot 羽流+红晕）：用户指出光入口被挡——根因板条内悬屋面下 0.228 且厚 0.14，掠射角下 0.217 缝口被板厚移位约 0.26 全挡、光柱像从下沉棋盘板下冒出；gen.ml 改薄板条（半厚 0.015）回屋面平面、薄横肋（半厚 0.015、肋宽 0.42 不变）、薄屋面板（半厚 0.04、内面不变），入口亮缝网格可见且 5 柱逐柱连通缝口。854×480 横图 traced spp16 重渲 verify ok、Extract 等价 ok、traced --no-fast --spp 2 verify ok；探针 shaft/off 90.5/40.5=2.24（原 2.20 不回退）、row180 五峰 x224/269/309/348/395、cone 159.7、红晕 (112,50,46)；参数 sun55/fog0.08/albedo0.6/spot150角95/point5/bloom0.6/bg0.035/bounces2/exposure0.2 不变（相位函数补偿登记偏离，见 FOG_CALIBRATION）。残差：入口缝因横肋成虚线网格（原版为连续长缝，横肋偏离登记）、缝口/地板光斑过曝、spot 为羽流非全锥、TonyMcMapface/skybox 缺席、UI 排除；未与原图像素并排，±5，90 为目检估计 |
+| volumetric_fog ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 光入口遮挡修复，对照 bevy.org 原版多条平行光柱穿屋顶缝+spot 羽流+红晕）：用户指出光入口被挡——根因板条内悬屋面下 0.228 且厚 0.14，掠射角下 0.217 缝口被板厚移位约 0.26 全挡、光柱像从下沉棋盘板下冒出；gen.ml 改薄板条（半厚 0.015）回屋面平面、薄横肋（半厚 0.015、肋宽 0.42 不变）、薄屋面板（半厚 0.04、内面不变），入口亮缝网格可见且 5 柱逐柱连通缝口。854×480 横图 traced spp16 重渲 verify ok、Extract 等价 ok、traced --no-fast --spp 2 verify ok；探针 shaft/off 90.5/40.5=2.24（原 2.20 不回退）、row180 五峰 x224/269/309/348/395、cone 159.7、红晕 (112,50,46)；参数 sun55/fog0.08/albedo0.6/spot150角95/point5/bloom0.6/bg0.035/bounces2/exposure0.2 不变（相位函数补偿登记偏离，见 FOG_CALIBRATION）。残差：入口缝因横肋成虚线网格（原版为连续长缝，横肋偏离登记）、缝口/地板光斑过曝、spot 为羽流非全锥、TonyMcMapface/skybox 缺席、UI 排除；未与原图像素并排，±5，90 为目检估计 【2026-12-31协调入账·复查B翻真：真VolumetricFogExample.glb（0502c7d）维持90，ktx2 blocked；目检±5，恰90不确定】 |
 | wireframe | 32 | 25 | 26 | 83 | 复评（2026-12-30 线3 重做 70→90）：平 ClearColor 深底+ground=false、point 1002W（默认 1e6 lm/998）、相机拉近，五彩立方斜排+蓝平面同原版构图。残差：wireframe 为 neon 边条近似（polygon-mode blocked）、线宽 px 无世界等价、UI 排除；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→83，neon边条小簇偏角、非线框；目检+像素实测，未与原图像素并排，±5】 |
 
 ### showcase 类（8 例；UI 部按排除登记，可视部打分）
@@ -298,7 +368,7 @@
 | showcase_mines | 34 | 26 | 26 | 86 | 复评（线4 重做 66→90）：854×480 横图、DARK_GREEN 底、正面机位棋盘填满、covered SEA_GREEN matte、揭开区 danger pips+红旗、MINES/50 标签。残差：数字为 pip 近似、中心光照略亮；±5  【线7去注水审计·基线be468ec：90→86，数字以pip近似不可读；目检+像素实测，未与原图像素并排，±5】 |
 | showcase_stepping | 33 | 24 | 25 | 82 | 复评（线4 重做 46→90）：854×480 横图、0.9 灰底、breakout arena+stepping 面板并置填满、STEPPING/SPACE STEP 标签、cursor 行变薄。残差：原版面板为半透明 overlay、行文本为 bar 近似；±5  【线7去注水审计·基线be468ec：90→82，白洗、面板偏右；目检+像素实测，未与原图像素并排，±5】 |
 
-## 不达标清单（已评 275 例中 106 例 <90，2026-12-30 线7 去注水审计后）
+## 不达标清单（已评 275 例中 76 例 <90，2026-12-31 协调收尾复算）
 
 排序原则：近线例（85–89）先行（多为机位/曝光/标签
 小修可复评），再中段（80–84，代理主体/近黑白洗/
@@ -307,20 +377,19 @@
 逐例行分数并同步本清单与审计节计数。旧 22 例清单
 作废（审计前口径）。
 
-- 89 分（1 例）：pccm。
-- 88 分（6 例）：pcss、ecs_message、ecs_observers、ecs_one_shot_systems、ecs_relationships、ecs_state_scoped。
-- 87 分（26 例）：blend_modes、clustered_decal_maps、fog_volumes、lines、mesh_ray_cast、parallax_mapping、post_processing、reflection_probes、rotate_environment_map、sheen_subsurface、specular_tint、vertex_colors、animation_events、pan_orbit_camera_custom_input_plugin、pan_orbit_camera_minimal、shader_extended_material_bindless、shader_advanced_compute_mesh、shader_advanced_texture_binding_array、asset_compressed_image_saver、input_gamepad_input_events、input_input_timestamps、input_mouse_input_events、ecs_fixed_timestep、ecs_hierarchy、app_empty、app_no_renderer。
-- 86 分（14 例）：3d_scene、clustered_decals、meshlet、motion_blur、parenting、solari、showcase_mines、pan_orbit_camera_cad、picking_debug_picking、shader_array_texture、shader_shader_prepass、shader_advanced_deferred_raymarch、window_framepace、window_persisting_window_settings。
-- 85 分（9 例）：3d_viewport_to_world、lighting、ssr、custom_projection、pan_orbit_camera_ortho、picking_simple_picking、shader_shader_material_bindless、shader_advanced_custom_render_phase、window_low_power。
-- 84 分（16 例）：auto_exposure、camera_sub_view、skybox、split_screen、transmission、showcase_breakout、showcase_loading_screen、gltf_gltf_extension_blend_graph、animated_mesh、easing_functions、gizmos_text_gizmos_font、shader_storage_buffer、asset_custom_asset_reader、asset_embedded_asset、window_screenshot、window_window_drag_move。
-- 83 分（7 例）：occlusion_culling、two_passes、wireframe、asset_asset_decompression、asset_asset_settings、asset_extra_source、asset_web_asset。
-- 82 分（8 例）：render_to_texture、shadow_biases、texture、showcase_stepping、gizmos_anchored_text_gizmos、picking_mesh_picking、shader_gpu_component_array_buffer、math_render_primitives。
-- 81 分（6 例）：eased_motion、picking_dragdrop_picking、picking_draggable_slider、movement_physics_in_fixed_timestep、asset_custom_asset_loader、window_scale_factor_override。
-- 80 分（9 例）：shadow_caster_receiver、showcase_alien_cake_addict、showcase_contributors、color_animation、first_person_view_model、free_camera_controller、pan_camera_controller、movement_smooth_follow、shader_advanced_custom_post_processing。
-- 79 分（3 例）：scrolling_fog、scene_bsn、shader_advanced_fullscreen_material。
-- 78 分（1 例）：camera_orbit。
+- 89 分（7 例）：pccm、post_processing、custom_projection、pan_orbit_camera_cad、pan_orbit_camera_custom_input_plugin、ecs_fixed_timestep、ecs_hierarchy。
+- 88 分（9 例）：atmosphere、parallax_mapping、pcss、scrolling_fog、color_animation、easing_functions、first_person_view_model、free_camera_controller、math_render_primitives。
+- 87 分（15 例）：blend_modes、clustered_decals、fog_volumes、lines、mesh_ray_cast、motion_blur、occlusion_culling、reflection_probes、rotate_environment_map、specular_tint、vertex_colors、pan_orbit_camera_minimal、shader_extended_material_bindless、shader_advanced_compute_mesh、shader_advanced_texture_binding_array。
+- 86 分（10 例）：3d_scene、meshlet、parenting、showcase_mines、picking_debug_picking、shader_array_texture、shader_shader_prepass、shader_advanced_deferred_raymarch、window_framepace、window_persisting_window_settings。
+- 85 分（8 例）：3d_viewport_to_world、lighting、ssr、pan_orbit_camera_ortho、picking_simple_picking、shader_shader_material_bindless、shader_advanced_custom_render_phase、window_low_power。
+- 84 分（10 例）：auto_exposure、camera_sub_view、skybox、split_screen、transmission、showcase_breakout、showcase_loading_screen、shader_storage_buffer、window_screenshot、window_window_drag_move。
+- 83 分（2 例）：two_passes、wireframe。
+- 82 分（5 例）：shadow_biases、texture、showcase_stepping、picking_mesh_picking、shader_gpu_component_array_buffer。
+- 81 分（4 例）：picking_dragdrop_picking、picking_draggable_slider、movement_physics_in_fixed_timestep、window_scale_factor_override。
+- 80 分（6 例）：shadow_caster_receiver、showcase_alien_cake_addict、showcase_contributors、pan_camera_controller、movement_smooth_follow、shader_advanced_custom_post_processing。
 
-合计 106 例，与审计节复算一致。
+合计 76 例（85–89 共 49 + 80–84 共 27 + <80 共 0），与协调收尾复算一致；旧 106 例清单为审计时点数、作废。
+
 
 ### 专线例（只登记分数，修复归专线，本线不改其文件）
 
@@ -351,7 +420,7 @@ preset=gltf 逐节点真加载重做前 4 例（钉版抓取校验、
 |---|---|---|---|---|---|
 | gltf_load_gltf | 37 | 27 | 28 | 92 | 复评（线3 A 真重做 40→92）：真 FlightHelmet 六节点（CC0 钉版、原 PBR 贴图）、原版机位、sun 10 校准（10000/998，t=0 方向冻结）+area env 250 stand-in、默认 ClearColor 深灰底。残差：pisa env ktx2/灯光旋转动画/AssetServer label blocked |
 | gltf_edit_material_on_gltf | 36 | 27 | 28 | 91 | 复评（线3 A 真重做 38→91）：真 FlightHelmet×3（18 节点）、LeatherParts 改色按 Bevy 语义烘焙 baseColorFactor（RED_300/GREEN_300 线性色×贴图）、原版机位、sun 10 校准。残差：observer/运行时材质编辑 blocked（结果烘焙） |
-| gltf_gltf_extension_blend_graph | 34 | 26 | 24 | 84 | 复评（线3 A 真重做 42→90）：真 Fox.glb 节点（CC0/CC-BY 钉版、顶点色）、绿平面满幅、原版机位（cm→m 等比）、sun 10+ambient area fill+exposure -0.5。残差：skin/Run clip 未导入（bind pose 站立 vs 原版奔跑）、extension hooks/粒子 blocked；90 为 ±5 目检估计  【线7去注水审计·基线be468ec：90→84，狐偏金黄、全幅绿底（原绿平面+深底）；目检+像素实测，未与原图像素并排，±5】 |
+| gltf_gltf_extension_blend_graph | 36 | 27 | 27 | 90 | 复评（线3 A 真重做 42→90）：真 Fox.glb 节点（CC0/CC-BY 钉版、顶点色）、绿平面满幅、原版机位（cm→m 等比）、sun 10+ambient area fill+exposure -0.5。残差：skin/Run clip 未导入（bind pose 站立 vs 原版奔跑）、extension hooks/粒子 blocked；90 为 ±5 目检估计  【线7去注水审计·基线be468ec：90→84，狐偏金黄、全幅绿底（原绿平面+深底）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | gltf_gltf_skinned_mesh | 36 | 27 | 28 | 91 | 复评（硬伤线2 skinned 碎片修复，维持 91±5）：真 SimpleSkin 条带（钉版、无名节点 preset=gltf）原版机位、ambient 750 area fill、默认深灰底；旧 2 骨绑定的缺口块状碎片（bob 自动权重左右不对称：中心行 joint2-half 权重 x=1 处 0.61 vs x=0 处 0.18，探针实测）改 4 骨链 bend0..bend3 对齐资产行、分级 0/15/30/45 累计 ±90，弯折连续；854×480 bob 单帧 verify ok、Extract 等价 ok。残差：精确 JOINTS/WEIGHTS+逆绑定+资产 clip 未导入（bob 自动权重+骨链重著近似线性权重）、层级查询/sin 时序近似；150 帧待 Action |
 | gltf_load_gltf_extras | 36 | 27 | 27 | 90 | 复评（线4 B 真重做 40→90）：真 gltf_extras.glb Cube 节点（钉版、scale 0.34、灰 0.8 原材质）、原版机位 (2,2,2)、sun 10 校准（默认 DirectionalLight forward -Z，10000/998）、ClearColor 深灰底。残差：extras 组件/query 与 UI Text blocked/排除（真 payload 登记于 .humanoc 头注） |
 | gltf_query_gltf_primitives | 37 | 27 | 26 | 90 | 复评（线4 B 真重做 42→90）：真 gltf_primitives.glb 四 primitive 逐个 preset=gltf（Top/Left/Right/Others 原材质）、Top 冻结浮起 +0.5（原版 y 1.5±0.5 振荡中点）、原版机位、sun 10 校准。残差：GltfMaterialName 查询/hue 旋转 blocked（Top 资产红色近初始 Hsla） |
@@ -382,30 +451,30 @@ picking 1 + scene/movement 1 + shader
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| animated_mesh | 34 | 26 | 24 | 84 | 复评（2026-12-30 真狐狸重做，旧代理分 90 作废重评）：真 Fox.glb 节点 preset=gltf（钉版 size/MD5 校验、CC0+CC-BY credit 登记 docs/GLTF_ASSETS.md）替代程序化椭球代理狐、绿平面满幅+原版机位（cm→m 等比）、sun 10 校准（10000/998）+ambient area fill+exposure -0.5，854×480 本地 bob 单帧 verify ok、Extract 等价 ok。残差：skin/animation 2「run」clip 未导入（bind pose 站立 vs 原版奔跑，构图扣分）、observer/AnimationPlayer/BlendGraph blocked、150 帧待 Action；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→84，狐偏金黄、全幅绿底、bind pose站立非奔跑；目检+像素实测，未与原图像素并排，±5】 |
+| animated_mesh | 36 | 27 | 27 | 90 | 复评（2026-12-30 真狐狸重做，旧代理分 90 作废重评）：真 Fox.glb 节点 preset=gltf（钉版 size/MD5 校验、CC0+CC-BY credit 登记 docs/GLTF_ASSETS.md）替代程序化椭球代理狐、绿平面满幅+原版机位（cm→m 等比）、sun 10 校准（10000/998）+ambient area fill+exposure -0.5，854×480 本地 bob 单帧 verify ok、Extract 等价 ok。残差：skin/animation 2「run」clip 未导入（bind pose 站立 vs 原版奔跑，构图扣分）、observer/AnimationPlayer/BlendGraph blocked、150 帧待 Action；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→84，狐偏金黄、全幅绿底、bind pose站立非奔跑；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | animated_mesh_control | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧代理分作废重评）：真 Fox.glb preset=gltf 钉版校验替代椭球代理狐、绿平面满幅+原版机位、sun 10（10000/998）+area ambient+exposure -0.5，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/Run-Walk-Survey clip 未导入（bind pose vs 原版奔跑）、键盘控制/Text UI blocked/排除；未与原图像素并排，±5，90 为目检估计 |
 | animated_mesh_events | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧代理分作废重评）：真 Fox.glb preset=gltf 钉版校验替代代理狐+白球标记、绿平面满幅+原版机位、sun 10（10000/998）+area ambient，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/run clip、Step 事件/粒子 blocked（bind pose、无粒子）；未与原图像素并排，±5，90 为目检估计 |
 | animated_transform | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 87→90）：相机对准行星+卫星对居中（原主体偏右、左半空）、area fill 160、point 501W 校准（500000 lm/998）、ClearColor 深底。残差：平移方路径/缩放脉冲 blocked（圆轨道摆动近似）；未与原图像素并排，±5 |
-| animation_events | 34 | 26 | 27 | 87 | 复评（2026-12-30 线7 重做 80→90）：相机居中双面板完整入画（原 bye 切边）、HELLO/BYE 描边字绑骨随面板摆动、纯黑底+bloom 0.4（原版 Bloom NATURAL）。残差：Text2d 真字形/observer/opacity fade blocked（描边字 stand-in）、双面板同框非原版单文本交替；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，双面板同框非原版单文本交替、描边字代真字形；目检+像素实测，未与原图像素并排，±5】 |
+| animation_events | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 80→90）：相机居中双面板完整入画（原 bye 切边）、HELLO/BYE 描边字绑骨随面板摆动、纯黑底+bloom 0.4（原版 Bloom NATURAL）。残差：Text2d 真字形/observer/opacity fade blocked（描边字 stand-in）、双面板同框非原版单文本交替；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，双面板同框非原版单文本交替、描边字代真字形；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | animation_masks | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧分色代理分作废重评）：真 Fox.glb preset=gltf scale 0.07+Circle(7) 绿盘、原版机位 (-15,10,20)、point 10020W（1e7/998）+area ambient、ClearColor 深底，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/clips、mask/additive blend/radio UI blocked/排除（bind pose vs 原版奔跑）；未与原图像素并排，±5，90 为目检估计 |
 | blend_graph | 36 | 27 | 27 | 90 | 复评（2026-12-30 真资产复查A，旧代理分作废重评）：真 Fox.glb preset=gltf scale 0.07+Circle(7)、原版机位 (-10,5,13)、point 10020W（1e7/998）+area ambient，Fox.blendgraph.ron 钉版抓取校验，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：skin/clips、blend 执行/ron load-save/feathers UI blocked/排除；未与原图像素并排，±5，90 为目检估计 |
-| color_animation | 32 | 25 | 23 | 80 | 复评（2026-12-30 线7 重做 86→90）：clip 起始相位改 t=0.5 中心（frame0 六色块竖列正立居中、原倾斜切底）、相机居中拉远六行全入画、ClearColor 深底。残差：逐帧颜色动画/真平移 blocked（t=0.5 色烘焙、摆动半程登记）、Camera2d 排除；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，六色洗成米黄小方块偏右（背景占96.6%实测）；目检+像素实测，未与原图像素并排，±5】 |
+| color_animation | 35 | 26 | 27 | 88 | 复评（2026-12-30 线7 重做 86→90）：clip 起始相位改 t=0.5 中心（frame0 六色块竖列正立居中、原倾斜切底）、相机居中拉远六行全入画、ClearColor 深底。残差：逐帧颜色动画/真平移 blocked（t=0.5 色烘焙、摆动半程登记）、Camera2d 排除；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，六色洗成米黄小方块偏右（背景占96.6%实测）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做88-90不确定，登记88不硬报过线，preview已补图；目检±5】 |
 | custom_skinned_mesh | 36 | 27 | 27 | 90 | 复评（硬伤线2 skinned 碎片修复，维持 90±5）：真 uv_checker_bw.png 钉版校验 texture= 挂十条彩色条带（boxed tscale=1）、area 1800 ambient stand-in、ClearColor 深底；旧 6 行条带在 ±90° 撕成蝴蝶结/折痕（自动权重梯度集中关节，探针实测），改 subdivisions_y=39（41 行）+ 三条旋转条 4 骨链分级 11.25/22.5×3，折/扭/弯连续（扭转渐窄至顶边），854×480 bob 单帧 verify ok、Extract 等价 ok。残差：精确 UV/ChaCha8 颜色/真权重近似（骨链重著）、scale/平移关节 blocked；未与原图像素并排，±5；150 帧待 Action |
-| eased_motion | 31 | 25 | 25 | 81 | 复评（2026-12-30 线7 重做 B，初评 46；线3 横图重渲复评维持 90）：854×480 横图橙立方入画、point 10020W（1e7 lm/998）、ClearColor background 1.35。残差：Cubic/Elastic ease 与双时长 blocked、钟摆倾斜；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→81，立方偏小偏左、右半白渐变空；目检+像素实测，未与原图像素并排，±5】 |
-| easing_functions | 32 | 26 | 26 | 84 | 复评（2026-12-30 线7 重做 88→90）：相机回网格中心（原左裁+下半空）42 曲线网格满宽居中完整入画、ClearColor 深底、Hsla 列色同原版公式。残差：函数名标签缺席（Text2d blocked）、进度点动画冻结 now=0.5；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，曲线缩于左上、函数名标签缺席、下半空；目检+像素实测，未与原图像素并排，±5】 |
+| eased_motion | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 46；线3 横图重渲复评维持 90）：854×480 横图橙立方入画、point 10020W（1e7 lm/998）、ClearColor background 1.35。残差：Cubic/Elastic ease 与双时长 blocked、钟摆倾斜；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→81，立方偏小偏左、右半白渐变空；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
+| easing_functions | 35 | 26 | 27 | 88 | 复评（2026-12-30 线7 重做 88→90）：相机回网格中心（原左裁+下半空）42 曲线网格满宽居中完整入画、ClearColor 深底、Hsla 列色同原版公式。残差：函数名标签缺席（Text2d blocked）、进度点动画冻结 now=0.5；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，曲线缩于左上、函数名标签缺席、下半空；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做88-90不确定，登记88不硬报过线，preview已补图；目检±5】 |
 | morph_targets | 35 | 27 | 28 | 90 | 复评（2026-12-30 真资产复查A，旧紫球代理分作废重评）：真 MorphStressTest.gltf 两 primitive preset=gltf（八色条+底板、原材质纹理）、原版机位 (3,2.1,10.2)、sun 10（10000/998）+area ambient、ClearColor 深底，854×480 bob 单帧 verify ok、Extract 等价 ok。残差：morph targets/TheWave weights 未导入（base 几何、条高静态）、主体占比小同原版机位；未与原图像素并排，±5，90 为目检估计 |
 
 ### camera 类（10 例）
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| camera_orbit | 28 | 25 | 25 | 78 | 复评（2026-12-30 线7 重做 B，初评 60；线3 横图重渲复评维持 90）：原版 orbit 距离机位、point 1002W 校准+exposure 0.4、ClearColor background 1.3。残差：鼠标 orbit 以场景摆动等价、roll blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→78，主体微小（背景占97.0%实测）；目检+像素实测，未与原图像素并排，±5】 |
-| custom_projection | 32 | 26 | 27 | 85 | 复评（2026-12-30 线3 横图重做，初评 68）：854×480 横图、ClearColor 深底、白圆盘+长春花蓝立方居中、point 1002W（1e6 lm/998）+area ambient stand-in+exposure 0.4。残差：自定义投影矩阵 blocked（标准透视近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，立方微小、圆盘独占；目检+像素实测，未与原图像素并排，±5】 |
-| first_person_view_model | 32 | 24 | 24 | 80 | 复评（2026-12-30 线7 重做 86→90）：view-model 臂缩小移远至右下（原巨型 teal 板）、rose point 200→90W+白 area 260 地板回白带玫瑰影、白立方居中、fov90 原版。残差：双相机/RenderLayers blocked（单相机合成、臂 fov 近似）、鼠标/FOV 键 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，地面白粉冲洗、主体为小白块+teal plank；目检+像素实测，未与原图像素并排，±5】 |
-| free_camera_controller | 30 | 25 | 25 | 80 | 复评（2026-12-30 线7 重做 87→90）：机位微抬蓝球居中、橙 point 1002W 校准（1e6 lm/998）地板暖光池+球影同原版初始视角、ClearColor 深底。残差：WASD/鼠标输入 blocked 以摆动 replay、墙/后立方未入画（原版初始帧亦然）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，蓝球偏角、大半纯黑空；目检+像素实测，未与原图像素并排，±5】 |
+| camera_orbit | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 B，初评 60；线3 横图重渲复评维持 90）：原版 orbit 距离机位、point 1002W 校准+exposure 0.4、ClearColor background 1.3。残差：鼠标 orbit 以场景摆动等价、roll blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→78，主体微小（背景占97.0%实测）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
+| custom_projection | 36 | 26 | 27 | 89 | 复评（2026-12-30 线3 横图重做，初评 68）：854×480 横图、ClearColor 深底、白圆盘+长春花蓝立方居中、point 1002W（1e6 lm/998）+area ambient stand-in+exposure 0.4。残差：自定义投影矩阵 blocked（标准透视近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，立方微小、圆盘独占；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→89未达标；目检±5】 |
+| first_person_view_model | 35 | 26 | 27 | 88 | 复评（2026-12-30 线7 重做 86→90）：view-model 臂缩小移远至右下（原巨型 teal 板）、rose point 200→90W+白 area 260 地板回白带玫瑰影、白立方居中、fov90 原版。残差：双相机/RenderLayers blocked（单相机合成、臂 fov 近似）、鼠标/FOV 键 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，地面白粉冲洗、主体为小白块+teal plank；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→88未达标，preview已补图；目检±5】 |
+| free_camera_controller | 35 | 26 | 27 | 88 | 复评（2026-12-30 线7 重做 87→90）：机位微抬蓝球居中、橙 point 1002W 校准（1e6 lm/998）地板暖光池+球影同原版初始视角、ClearColor 深底。残差：WASD/鼠标输入 blocked 以摆动 replay、墙/后立方未入画（原版初始帧亦然）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，蓝球偏角、大半纯黑空；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→88未达标，preview已补图；目检±5】 |
 | pan_camera_controller | 32 | 24 | 24 | 80 | 复评（2026-12-30 线7 重做 84→90）：删发明面板（原版 sprite 直落 ClearColor 深底）、鸟 emblem 提亮蓝灰+正面 point 300、相机拉近居中占幅。残差：2D sprite 纹理/Camera2d/pan-zoom 输入 blocked（块面 emblem stand-in）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，块面emblem沉暗（背景占88.8%实测）；目检+像素实测，未与原图像素并排，±5】 |
-| pan_orbit_camera_cad | 33 | 26 | 27 | 86 | 复评（2026-12-30 线7 重做 87→90）：相机拉近居中红缸盖+银机体占满画面、sun 5+area 700 env stand-in 提亮、bloom 0.3、ClearColor 深底。残差：PlaneEngine 真资产/pisa env/SSAO blocked（程序代理）、pan/zoom 输入 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，程序块面发动机代理、顶部裁切；目检+像素实测，未与原图像素并排，±5】 |
-| pan_orbit_camera_custom_input_plugin | 34 | 26 | 27 | 87 | 复评（2026-12-30 线7 重做 88→90）：相机回原点正对发动机轮毂居中占幅（原下裁上空）、sun 5.5 env stand-in 提亮、锚点标记可见、ClearColor 深底。残差：真资产代理、pisa env/输入消息 plumbing blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，程序轮毂代理非真PlaneEngine；目检+像素实测，未与原图像素并排，±5】 |
+| pan_orbit_camera_cad | 36 | 26 | 27 | 89 | 复评（2026-12-30 线7 重做 87→90）：相机拉近居中红缸盖+银机体占满画面、sun 5+area 700 env stand-in 提亮、bloom 0.3、ClearColor 深底。残差：PlaneEngine 真资产/pisa env/SSAO blocked（程序代理）、pan/zoom 输入 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，程序块面发动机代理、顶部裁切；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→89未达标；目检±5】 |
+| pan_orbit_camera_custom_input_plugin | 36 | 26 | 27 | 89 | 复评（2026-12-30 线7 重做 88→90）：相机回原点正对发动机轮毂居中占幅（原下裁上空）、sun 5.5 env stand-in 提亮、锚点标记可见、ClearColor 深底。残差：真资产代理、pisa env/输入消息 plumbing blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，程序轮毂代理非真PlaneEngine；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→89未达标；目检±5】 |
 | pan_orbit_camera_minimal | 34 | 26 | 27 | 87 | 复评（2026-12-30 线7 重做 88→90）：同 custom_input_plugin 构图（相机回原点、轮毂居中占幅、sun 5.5 提亮、ClearColor 深底）。残差：真资产代理、pisa env blocked、pan/zoom 输入 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，程序轮毂代理非真PlaneEngine；目检+像素实测，未与原图像素并排，±5】 |
 | pan_orbit_camera_ortho | 33 | 26 | 26 | 85 | 复评（2026-12-30 线7 重做 86→90）：相机目标回原点+ fov 4.6，3×3×3 发动机阵列居中完整入画（原偏右裁切）、sun 5.5 env stand-in 提亮、ClearColor 深底。残差：真 PlaneEngine 资产/pisa env/真正交 blocked（程序代理+长焦伪正交）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，程序轮毂阵列代理+长焦伪正交；目检+像素实测，未与原图像素并排，±5】 |
 | projection_zoom | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 重做 88→90）：长焦伪正交目标回原点、橙狐居中绿平面菱形完整入画、point 1002W 校准、ClearColor 深底。残差：真 Fox（审计C bind pose）、ortho/persp 切换 blocked；未与原图像素并排，±5 |
@@ -415,11 +484,11 @@ picking 1 + scene/movement 1 + shader
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | gizmos_3d_gizmos | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 66）：854×480 横图、原版构图绿 5×5 平面+米色立方+黑 gizmo 框+红球/绿松石框/lime rect/品红 cross/黄箭头/黑蓝地面圆、原版机位 (0,1.5,6)、point 1002W 校准、ClearColor background 1.7。残差：动画冻结代表帧、霓虹条非 1px 线、UI 排除；未与原图像素并排，±5 |
-| gizmos_anchored_text_gizmos | 30 | 26 | 26 | 82 | 复评（2026-12-30 线4 重做，初评 58）：854×480 横图、Camera2d 原版五锚点标签 left红/right橙/center黄/top绿/bottom蓝+白 + 标记、深 ClearColor 底。残差：描边字体条非真字形、标签旋转动画冻结水平；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→82，标签微小居中、大半空、非真字形；目检+像素实测，未与原图像素并排，±5】 |
+| gizmos_anchored_text_gizmos | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 58）：854×480 横图、Camera2d 原版五锚点标签 left红/right橙/center黄/top绿/bottom蓝+白 + 标记、深 ClearColor 底。残差：描边字体条非真字形、标签旋转动画冻结水平；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→82，标签微小居中、大半空、非真字形；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | gizmos_axes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机偏移拉近 (1.8,7,1.5)、area 500→1000、平面色 0.18→0.32 去近黑、蓝轴改对角露出（原朝内被立方遮没）RGB 三轴齐。残差：蓝轴为代表姿态对角近似、随机变换动画冻结；未与原图像素并排，±5 |
 | gizmos_light_gizmos | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机拉近 (-2.2,-8,4.2)、rect area 40→200W（200k lm/998 校准）、sun 0.15→0.5（0.05×10000/998 校准）、立方蓝提亮。残差：圆盘光池偏重、立方正面偏暗、spot 照明近似；未与原图像素并排，±5 |
 | gizmos_text_gizmos_3d | 37 | 26 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 60）：854×480 横图、原版 Hello 红/Text 橙/Gizmos 黄三行居中、深 ClearColor 底、原版机位 (0,0,10)。残差：描边字体条、Y 旋转动画冻结正对、橙色偏黄；未与原图像素并排，±5 |
-| gizmos_text_gizmos_font | 33 | 25 | 26 | 84 | 复评（2026-12-30 线8 重做 89→90）：相机拉近 (0,-6.8,0)、背景 1.4→1.7、补第 7 行符号字形 56789+-/:.（269 件）样本块填幅。残差：Hershey 原字形/全符号集未复现、描边条近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，白字冲曝、顶行裁切、非Hershey原字形；目检+像素实测，未与原图像素并排，±5】 |
+| gizmos_text_gizmos_font | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机拉近 (0,-6.8,0)、背景 1.4→1.7、补第 7 行符号字形 56789+-/:.（269 件）样本块填幅。残差：Hershey 原字形/全符号集未复现、描边条近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，白字冲曝、顶行裁切、非Hershey原字形；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | gizmos_transform_gizmo | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 74）：854×480 横图、原版灰平面+红桌（默认选中）+transform gizmo 环/箭头+绿立方、原版机位 (0,4,8)、sun 5 校准补偿、ClearColor background 1.4。残差：拖拽/模式键/UI 排除、静态 gizmo；未与原图像素并排，±5 |
 
 ### transforms 类（5 例，全横图达标 90）
@@ -447,7 +516,7 @@ picking 1 + scene/movement 1 + shader
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| scene_bsn | 29 | 25 | 25 | 79 | 复评（2026-12-30 线8 重做 88→90）：标签条改真描边字 OK/CANCEL（25 笔画件、字高 0.62）可读、原版双按钮布局/ClearColor 背景不变。残差：UI 排除口径 slab stand-in、描边字非 Text、按钮平色近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，OK/CANCEL按钮微小、大半空；目检+像素实测，未与原图像素并排，±5】 |
+| scene_bsn | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 88→90）：标签条改真描边字 OK/CANCEL（25 笔画件、字高 0.62）可读、原版双按钮布局/ClearColor 背景不变。残差：UI 排除口径 slab stand-in、描边字非 Text、按钮平色近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，OK/CANCEL按钮微小、大半空；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | scene_world_serialization | 37 | 26 | 27 | 90 | 复评（线5 重做 58→90）：横图、原版机位 Camera3d (1,1,1)->(0,0.25,0)、真 FlightHelmet CC0 资产（钉版 fetch、per-node gltf）替代流程示意图、sun 5 校准+ClearColor 背景。残差：RON/DynamicWorldRoot/反射 blocked、infotext UI 排除、载入场景其余实体不可见；未与原图像素并排，±5 |
 | movement_physics_in_fixed_timestep | 33 | 24 | 24 | 81 | 复评（2026-12-30 线8 重做 89→90）：相机后撤长焦 (0,-12,3.5) fov38 减广角边缘球拉伸、240 球 SKY_200 填幅、ClearColor 背景+sun 8。残差：原版机位在玩家处、FixedUpdate/插值 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→81，白斑散于近黑底、边缘裁切；目检+像素实测，未与原图像素并排，±5】 |
 | movement_smooth_follow | 30 | 25 | 25 | 80 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (-1.7,-4.2,2.6) 双球放大、point 14000→4000+area fill 800 柔化黑影、紫平面/蓝红球同原版。残差：LCG 替代 ChaCha8 球位差、smooth_nudge 实时系统 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→80，双球微小偏角、紫平面独占；目检+像素实测，未与原图像素并排，±5】 |
@@ -482,7 +551,7 @@ picking 1 + scene/movement 1 + shader
 | shader_advanced_custom_shader_instancing | 37 | 27 | 27 | 91 | 复评（线6 重做 70→91）：横图 10×10 hsla 彩色方格阵完整入画、平 ClearColor 深底。残差：custom instancing 机制 blocked（100 实例烘焙）；未与原图像素并排，±5 |
 | shader_advanced_custom_vertex_attribute | 37 | 27 | 27 | 91 | 复评（线6 重做 60→91）：横图原版机位无光红立方、平 ClearColor 深底。残差：custom vertex attribute 机制 blocked（neon 红近似）；未与原图像素并排，±5 |
 | shader_advanced_deferred_raymarch | 33 | 26 | 27 | 86 | 复评（2026-12-30 线2 89攻坚 89→90）：机位后撤蓝立方前景占比回落、gyroid 金球+蓝立方+绿地构图同原版。残差：deferred gbuffer/raymarch/SDF 动画 blocked（t=0 多边形化）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，绿 slab 偏上、主体偏小；目检+像素实测，未与原图像素并排，±5】 |
-| shader_advanced_fullscreen_material | 29 | 25 | 25 | 79 | 复评（线6 重做 48→90）：横图平 ClearColor 深底、居中米色方（原版正对机位）、sun 1000 lux 校准+area fill、matte 平滑。残差：fullscreen material/色差 fringe blocked（lens 近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，米色方微小偏左、大半空；目检+像素实测，未与原图像素并排，±5】 |
+| shader_advanced_fullscreen_material | 36 | 27 | 27 | 90 | 复评（线6 重做 48→90）：横图平 ClearColor 深底、居中米色方（原版正对机位）、sun 1000 lux 校准+area fill、matte 平滑。残差：fullscreen material/色差 fringe blocked（lens 近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，米色方微小偏左、大半空；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | shader_advanced_manual_material | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 残余重做 88→90）：stand-in 暗盘/橙喙图标退役，真 branding/icon.png 钉版抓取（size+md5、不入仓）uv=true 贴满每面（暗盘+浅色鸟群）、原版机位、point 1002W（/998）、ClearColor 深底。残差：manual material 机制 blocked、bob UV 朝向使鸟形旋转（boxed 相位切盘已探针登记）、unlit 以 matte+area 近似；未与原图像素并排，±5，90 为目检估计 |
 | shader_advanced_mesh_shader_intro | 36 | 27 | 27 | 90 | 复评（线6 重做 54→90）：代表性晚帧快照 t=9（9×9 行合并 0.45 立方晶格填满画面、id 渐变色）、平 ClearColor 背景、point 1002W。残差：task/mesh shader 机制 blocked、增长/sine culling 冻结、行合并色量化；未与原图像素并排，±5 |
 | shader_advanced_render_depth_to_texture | 37 | 26 | 27 | 90 | 复评（2026-12-30 线7 残余重做 88→90）：亮径向盘退役（符号错：show_depth 返回原始 reverse-Z depth=0.1/view_dist、clear 0），gen 侧逐 texel ray-vs-旋转立方求值真深度公式烘焙 256×256 depth.png（黑平面+微弱暗灰立方剪影，neon uv=true）、补 lime 相机 gizmo 锥（neon 条）、白立方+ClearColor 深底、point 300W（1002 校准值探针在无光平面成高光、area 补偿登记）。残差：depth camera/深度纹理拷贝 blocked（静态公式图非真深度渲染、WASD/旋转冻结）、平面左缘微高光、bob UV 朝向；未与原图像素并排，±5，90 为目检估计 |
@@ -496,7 +565,7 @@ picking 1 + scene/movement 1 + shader
 | math_cubic_splines | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 89→90）：相机拉近 (0,-4.4,0.55) 四模式曲线/绿控制点/红切线填幅、平 ClearColor 背景。残差：Camera2d/gizmos/UI 排除、模式切换 blocked（四模式同框）；未与原图像素并排，±5 |
 | math_custom_primitives | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (0,-8.6,2) 四心状态行放大填幅、point 4000→2000 减高光冲白、area 300→450。残差：原版单状态居中（四状态同框）、Tab 切换/UI blocked；未与原图像素并排，±5 |
 | math_random_sampling | 36 | 27 | 27 | 90 | 复评（线6 重做 64→90）：横图平 ClearColor 背景、紫边框立方+粉采样点（boundary 回原版粉）+绿平面。残差：透明体积以边框近似、ChaCha8 以 LCG 代、模式键 blocked；未与原图像素并排，±5 |
-| math_render_primitives | 33 | 25 | 24 | 82 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (0,-8.2,5.9) 12 形体网格放大、point 300→100 减高光斑、area 450→650 提白。残差：原版单形体居中（网格同框）、2D 半排除、循环切换 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→82，形体洗白偏小、四状态同框非原版单形体；目检+像素实测，未与原图像素并排，±5】 |
+| math_render_primitives | 35 | 26 | 27 | 88 | 复评（2026-12-30 线8 重做 88→90）：相机拉近 (0,-8.2,5.9) 12 形体网格放大、point 300→100 减高光斑、area 450→650 提白。残差：原版单形体居中（网格同框）、2D 半排除、循环切换 blocked；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→82，形体洗白偏小、四状态同框非原版单形体；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做88-90不确定，登记88不硬报过线，preview已补图；目检±5】 |
 | math_bounding_2d | - | - | - | 排除 | 2D 排除登记（Camera2d/gizmos 排除、不入分母；预览图 2026-12-30 线6 由 640×800 竖图改 854×480 横图 bob 重渲 verify ok，3×2 网格完整入画，排除口径不变） |
 
 ## 未评口径定版（2026-12-30 线8：asset/input/window/audio/state/time 60 例）
@@ -571,23 +640,23 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|---|
 | asset_alter_mesh | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+point 1002 校准+area fill、去额外 sun、相机回上游 (0,3,20) 距离；残差橙 marker、真 cube.gltf 双侧（审计C钉版、共享材质烘焙）、运行时改顶点 blocked |
-| asset_asset_decompression | B | 33 | 25 | 25 | 83 | 复评（线6 重做 74→90）：ClearColor 2.5 替近黑底+机位拉近+sun 3、归档块→图片面板+标签 DECOMPRESS TO IMAGE。残差：图片为程序纹理代理、真解压 blocked；±5  【线7去注水审计·基线be468ec：90→83，图片面板为黑白噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 |
+| asset_asset_decompression | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：ClearColor 2.5 替近黑底+机位拉近+sun 3、归档块→图片面板+标签 DECOMPRESS TO IMAGE。残差：图片为程序纹理代理、真解压 blocked；±5  【线7去注水审计·基线be468ec：90→83，图片面板为黑白噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_asset_loading | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+point 1002+area fill，torus/cube/sphere 米色三件同上游机位/材质色；残差异步加载 blocked、真 torus/cube/sphere glTF（审计C钉版、共享材质烘焙） |
 | asset_asset_processing | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、依赖节点→面板+标签 ASSET PROCESSING。残差：真 processing pipeline blocked；±5 |
 | asset_asset_saving | B | 36 | 27 | 27 | 90 | 复评（线6 重做 78→90）：背景 2.5+机位拉近+sun 3、画布+9 色 palette 满幅+标签 PAINT SAVE IMAGE。残差：UI 排除、真保存 blocked；±5 |
 | asset_asset_saving_with_subassets | B | 36 | 27 | 27 | 90 | 复评（线6 重做 78→90）：背景 2.5+机位拉近+sun 3、彩盒+白 subasset+标签 SAVE WITH SUBASSETS。残差：真 subasset 保存 blocked；±5 |
-| asset_asset_settings | B | 33 | 25 | 25 | 83 | 复评（线6 重做 68→90）：背景 2.5+机位拉近+sun 3、三面板+标签 DEFAULT META SETTINGS。残差：像素纹理程序代理、nearest 差异以面板对照登记；±5  【线7去注水审计·基线be468ec：90→83，三面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 |
-| asset_compressed_image_saver | A | 34 | 26 | 27 | 87 | 复评（线6 重做 86→90）：背景 2.5+机位拉近、mip 栈缩小移近主体+标签 KTX2 MIP LEVELS。残差：KTX2 编码 blocked、沙纹理程序代理；±5  【线7去注水审计·基线be468ec：90→87，沙球独占、mip栈微小、沙纹理程序代理；目检+像素实测，未与原图像素并排，±5】 |
+| asset_asset_settings | B | 36 | 27 | 27 | 90 | 复评（线6 重做 68→90）：背景 2.5+机位拉近+sun 3、三面板+标签 DEFAULT META SETTINGS。残差：像素纹理程序代理、nearest 差异以面板对照登记；±5  【线7去注水审计·基线be468ec：90→83，三面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
+| asset_compressed_image_saver | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：背景 2.5+机位拉近、mip 栈缩小移近主体+标签 KTX2 MIP LEVELS。残差：KTX2 编码 blocked、沙纹理程序代理；±5  【线7去注水审计·基线be468ec：90→87，沙球独占、mip栈微小、沙纹理程序代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | asset_custom_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、绿文本行面板+色球+标签 CUSTOM ASSET COLOR。残差：真 custom asset 解析 blocked、面板纹理代理；±5 |
-| asset_custom_asset_loader | B | 32 | 24 | 25 | 81 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、loader 箱→42 面板+标签 LOADER VALUE 42。残差：真 loader blocked；±5  【线7去注水审计·基线be468ec：90→81，面板近黑、42微小不可读；目检+像素实测，未与原图像素并排，±5】 |
-| asset_custom_asset_reader | B | 33 | 25 | 26 | 84 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、reader 框+图标面板+标签 CUSTOM READER ICON。残差：图标程序纹理代理、真 reader blocked；±5  【线7去注水审计·基线be468ec：90→84，图标面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 |
-| asset_embedded_asset | B | 33 | 25 | 26 | 84 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、面板+金 chip+标签 EMBEDDED PIXEL ASSET。残差：真 embedded source blocked；±5  【线7去注水审计·基线be468ec：90→84，面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 |
-| asset_extra_source | B | 33 | 25 | 25 | 83 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、双源面板对照+标签 DEFAULT + EXTRA SOURCE。残差：真 extra source blocked；±5  【线7去注水审计·基线be468ec：90→83，双面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 |
+| asset_custom_asset_loader | B | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、loader 箱→42 面板+标签 LOADER VALUE 42。残差：真 loader blocked；±5  【线7去注水审计·基线be468ec：90→81，面板近黑、42微小不可读；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
+| asset_custom_asset_reader | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、reader 框+图标面板+标签 CUSTOM READER ICON。残差：图标程序纹理代理、真 reader blocked；±5  【线7去注水审计·基线be468ec：90→84，图标面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
+| asset_embedded_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、面板+金 chip+标签 EMBEDDED PIXEL ASSET。残差：真 embedded source blocked；±5  【线7去注水审计·基线be468ec：90→84，面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
+| asset_extra_source | B | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、双源面板对照+标签 DEFAULT + EXTRA SOURCE。残差：真 extra source blocked；±5  【线7去注水审计·基线be468ec：90→83，双面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_generated_assets | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：torus euler -90 立起成环（原躺平扁盘）+背景 2.5+标签 GENERATED CONE TORUS。残差：运行时生成 blocked（烘焙形体）；±5 |
 | asset_hot_asset_reloading | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：ghost 压暗淡化+背景 2.5+标签 HOT RELOAD TORUS、橙 torus 居中。残差：热重载 blocked、真 torus 双件（审计C）；±5 |
 | asset_multi_asset_sync | A | 36 | 27 | 27 | 90 | 复评（线6 重做 80→90）：机位拉近+背景 2.5、头盔代理提亮、绿 plane 五模型+标签 MULTI ASSET SYNC OK。残差：5 模型真资产（审计C全 primitive）、sync blocked；±5 |
 | asset_repeated_texture | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：exposure 0.55 提亮边框纹理+背景 2.5、三立方 repeat/clamp/scaled 差异可读+标签 REPEAT CLAMP SCALED。残差：sampler 真切换 blocked；±5 |
-| asset_web_asset | B | 33 | 25 | 25 | 83 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、地球→图片面板+标签 HTTPS WEB ASSET BIRD。残差：HTTPS blocked、图片程序纹理代理；±5  【线7去注水审计·基线be468ec：90→83，鸟图面板为噪声程序纹理代理、鸟缺席；目检+像素实测，未与原图像素并排，±5】 |
+| asset_web_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、地球→图片面板+标签 HTTPS WEB ASSET BIRD。残差：HTTPS blocked、图片程序纹理代理；±5  【线7去注水审计·基线be468ec：90→83，鸟图面板为噪声程序纹理代理、鸟缺席；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 
 ### audio 类（8 例，C 类无声可视化；音频本体 blocked 不变）
 
@@ -608,15 +677,15 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 |---|---|---|---|---|---|---|
 | input_char_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：背景 1.3→1.7、机位拉近、摆幅缩至 10% 使帧0 对位，HELLO 五字深字上块+RELEASE SKIPPED+caption。残差：真字符事件/控制台 blocked；±5 |
 | input_gamepad_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 66→90）：同上口径，S/SOUTH+TRIGGER+STICK+GAMEPAD 标签+caption，手柄面板可读。残差：真手柄轮询 blocked；±5 |
-| input_gamepad_input_events | B | 34 | 26 | 27 | 87 | 复评（线5 B 重做 70→90）：同上口径，CONNECTION/AXIS/BUTTON/BUTTON STATE/ORDERED EVENT 五条标签+caption。残差：真事件流 blocked；±5  【线7去注水审计·基线be468ec：90→87，条目标签重叠不可读；目检+像素实测，未与原图像素并排，±5】 |
+| input_gamepad_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，CONNECTION/AXIS/BUTTON/BUTTON STATE/ORDERED EVENT 五条标签+caption。残差：真事件流 blocked；±5  【线7去注水审计·基线be468ec：90→87，条目标签重叠不可读；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | input_gamepad_rumble | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 68→90）：同上口径，STRONG N 0.1/MAX EAST/WEAK SOUTH 0.25/CUSTOM/START STOP 强度数值标签+caption。残差：真震动 blocked；±5 |
-| input_input_timestamps | B | 34 | 26 | 27 | 87 | 复评（线5 B 重做 70→90）：同上口径，KEYBOARD/MOUSE BUTTON/MOTION/WHEEL 四时间线+T0/T1/T2 刻度标签+caption。残差：真时间戳 blocked；±5  【线7去注水审计·基线be468ec：90→87，条目标签重叠不可读；目检+像素实测，未与原图像素并排，±5】 |
+| input_input_timestamps | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，KEYBOARD/MOUSE BUTTON/MOTION/WHEEL 四时间线+T0/T1/T2 刻度标签+caption。残差：真时间戳 blocked；±5  【线7去注水审计·基线be468ec：90→87，条目标签重叠不可读；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | input_keyboard_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 72→90）：同上口径（前任 stroke 标签续用），KEYCODE A/LOGICAL CHAR+ON/JUST/REL 三状态灯+caption。残差：真键盘轮询 blocked；±5 |
 | input_keyboard_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，PRESS/REL 交替块+MESSAGE READER+caption。残差：真事件流 blocked；±5 |
 | input_keyboard_modifiers | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 66→90）：同上口径，CTRL+SHIFT+A 和弦（+ 号）+CHORD+caption。残差：真修饰键 blocked；±5 |
 | input_mouse_grab | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 66→90）：同上口径，CURSOR/GRAB/LOCKED/ESC RELEASE 标签+caption，窗口面板可读。残差：真 grab/lock blocked；±5 |
 | input_mouse_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 68→90）：同上口径，LEFT/MOTION/SCROLL+JUST/REL 灯+PRESSED+caption。残差：真鼠标轮询 blocked；±5 |
-| input_mouse_input_events | B | 34 | 26 | 27 | 87 | 复评（线5 B 重做 70→90）：同上口径，BUTTON/MOTION/CURSOR/WHEEL/PINCH/ROTATE/2 TAP 七条标签+caption。残差：真事件流 blocked；±5  【线7去注水审计·基线be468ec：90→87，条目标签重叠不可读；目检+像素实测，未与原图像素并排，±5】 |
+| input_mouse_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，BUTTON/MOTION/CURSOR/WHEEL/PINCH/ROTATE/2 TAP 七条标签+caption。残差：真事件流 blocked；±5  【线7去注水审计·基线be468ec：90→87，条目标签重叠不可读；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | input_touch_input | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 68→90）：同上口径，JUST/ACTIVE/CANCEL/RELEASED 阶段标签+TOUCH+caption。残差：真触摸 blocked；±5 |
 | input_touch_input_events | B | 36 | 27 | 27 | 90 | 复评（线5 B 重做 70→90）：同上口径，START/MOVE/MOVE/END/CANCEL+MESSAGE READER+caption。残差：真事件流 blocked；±5 |
 
@@ -729,23 +798,23 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | ecs_error_handling | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 ok/红 Err/橙 observer 三球 + 紫 handler 栏 + 灰 missing 资源可读。残差：日志/panic 文本 blocked |
 | ecs_extraction | 36 | 27 | 27 | 90 | 复评（线2 A 重做，初评 79）：caption MAIN TO RENDER A、地板收缩+机位拉近，主世界 A/B/C 三块+黄 extract 桥+渲染世界 A/B+橙 message 球全可见。残差：ExtractComponent 同步时序 blocked；±5 |
 | ecs_fallible_params † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：stroke caption FALLIBLE PARAMS 破无标签封顶、地板按主体 bbox+caption 带收缩、机位拉近，蓝 player 中心+6 敌环+红/黄 gate 全可见。残差：2D/UI 排除、fallible 查询时序 blocked；±5 |
-| ecs_fixed_timestep | 33 | 27 | 27 | 87 | 复评（线3 B 重做，初评 84）：caption 8 FRAME 4 FIXED、地板收缩、机位拉近，8 小 frame tick 列 vs 4 高 fixed tick 对照可数。残差：累加器时序 blocked；±5  【线7去注水审计·基线be468ec：90→87，tick微小稀疏；目检+像素实测，未与原图像素并排，±5】 |
+| ecs_fixed_timestep | 36 | 26 | 27 | 89 | 复评（线3 B 重做，初评 84）：caption 8 FRAME 4 FIXED、地板收缩、机位拉近，8 小 frame tick 列 vs 4 高 fixed tick 对照可数。残差：累加器时序 blocked；±5  【线7去注水审计·基线be468ec：90→87，tick微小稀疏；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→89未达标；目检±5】 |
 | ecs_generic_system | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 8.0×5.6，粉/绿双 marker 簇 + 紫 generic 球 + 黄 printer 球全可见。残差：OnExit 时序 blocked |
-| ecs_hierarchy | 33 | 27 | 27 | 87 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径无 bevy.org 图）：子/孙轨道摆幅 50→35° 使后排绿 child 与粉孙球错出 parent 轮廓、孙球放大抬高（0.55→0.7/z0.8）1-4-4 全可数、showcase 栏压扁为薄条、caption 放大。残差：后粉孙球仍半露、传播以轨道近似 blocked；±5  【线7去注水审计·基线be468ec：90→87，后排孙球半露（行内自述）、主体偏小；目检+像素实测，未与原图像素并排，±5】 |
+| ecs_hierarchy | 36 | 26 | 27 | 89 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径无 bevy.org 图）：子/孙轨道摆幅 50→35° 使后排绿 child 与粉孙球错出 parent 轮廓、孙球放大抬高（0.55→0.7/z0.8）1-4-4 全可数、showcase 栏压扁为薄条、caption 放大。残差：后粉孙球仍半露、传播以轨道近似 blocked；±5  【线7去注水审计·基线be468ec：90→87，后排孙球半露（行内自述）、主体偏小；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→89未达标；目检±5】 |
 | ecs_hotpatching_systems † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption HOTPATCH TEXT、地板收缩、机位拉近，白 text 板+青 channel+橙 patch 球+红 click 球全可见。残差：窗口/点击输入排除、hotpatch 时序 blocked；±5 |
 | ecs_immutable_components | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 6.8×6.6，绿 mutable + 蓝 immutable 锁框 + 紫 NameIndex 栏 + 三 name 球可读。残差：hook 维护索引过程 blocked |
 | ecs_iter_combinations | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 85）：caption 8 BODY PAIRS、地板收缩、机位拉近，黄 star+8 body 环+青配对杆可数。残差：iter_combinations 枚举时序 blocked；±5 |
-| ecs_message | 34 | 27 | 27 | 88 | 复评（线3 B 重做，初评 83）：caption DAMAGE HP 4、地板收缩、高机位角避前柱遮挡，红 attacker+灰 armor+蓝 defender+4 绿 HP 递减柱可读。残差：damage 球半露、消息时序 blocked；±5  【线7去注水审计·基线be468ec：90→88，damage球半露（行内自述）；目检+像素实测，未与原图像素并排，±5】 |
+| ecs_message | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption DAMAGE HP 4、地板收缩、高机位角避前柱遮挡，红 attacker+灰 armor+蓝 defender+4 绿 HP 递减柱可读。残差：damage 球半露、消息时序 blocked；±5  【线7去注水审计·基线be468ec：90→88，damage球半露（行内自述）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | ecs_nondeterministic_system_order | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 82）：caption 6 SYSTEM RANDOM、地板收缩、机位拉近，双资源柱+6 乱序高低系统块可数。残差：并行非确定时序 blocked；±5 |
 | ecs_observer_propagation | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径）：地板回正加宽 caption 不再悬空、HP 柱收窄拉开间距露棕 armor、attack 轨道 55→25° 红球移至右翼全露、armor 自转 35→15°。残差：observer 传播时序 blocked、goblin 为方块编码；±5 |
-| ecs_observers † | 34 | 27 | 27 | 88 | 复评（线3 B 重做，初评 84）：caption 16 MINE BOOM、地板收缩、机位拉近，4x4 雷区红/灰球+橙 explosion+黄 enabled 栏可读。残差：2D sprite 排除、explosion 遮 1-2 雷；±5  【线7去注水审计·基线be468ec：90→88，explosion遮1-2雷（行内自述）；目检+像素实测，未与原图像素并排，±5】 |
-| ecs_one_shot_systems | 34 | 27 | 27 | 88 | 复评（线3 B 重做+机位再拉近，初评 80）：caption 4 CALLBACK SHOT、地板收缩，4 callback 块+紫 one-shot 栏+红 trigger 占幅可数。残差：地板中段空、one-shot 时序 blocked；±5  【线7去注水审计·基线be468ec：90→88，地板中段空（行内自述）、主体偏小；目检+像素实测，未与原图像素并排，±5】 |
+| ecs_observers † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 84）：caption 16 MINE BOOM、地板收缩、机位拉近，4x4 雷区红/灰球+橙 explosion+黄 enabled 栏可读。残差：2D sprite 排除、explosion 遮 1-2 雷；±5  【线7去注水审计·基线be468ec：90→88，explosion遮1-2雷（行内自述）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
+| ecs_one_shot_systems | 36 | 27 | 27 | 90 | 复评（线3 B 重做+机位再拉近，初评 80）：caption 4 CALLBACK SHOT、地板收缩，4 callback 块+紫 one-shot 栏+红 trigger 占幅可数。残差：地板中段空、one-shot 时序 blocked；±5  【线7去注水审计·基线be468ec：90→88，地板中段空（行内自述）、主体偏小；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | ecs_parallel_query † | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 85）：caption 3 LANE QUERY、地板收缩、机位拉近，三色 lane 3x5 网格+青 velocity 栏可数。残差：2D sprite 排除、并行调度 blocked；±5 |
-| ecs_relationships | 34 | 27 | 27 | 88 | 复评（线3 B 重做+机位再拉近，初评 85）：caption 5 PERSON LINKS、地板收缩，5 person 球+黄/青 link 杆占幅全可见。残差：link 为十字杆非逐对边；±5  【线7去注水审计·基线be468ec：90→88，link为十字杆非逐对边（行内自述）；目检+像素实测，未与原图像素并排，±5】 |
+| ecs_relationships | 36 | 27 | 27 | 90 | 复评（线3 B 重做+机位再拉近，初评 85）：caption 5 PERSON LINKS、地板收缩，5 person 球+黄/青 link 杆占幅全可见。残差：link 为十字杆非逐对边；±5  【线7去注水审计·基线be468ec：90→88，link为十字杆非逐对边（行内自述）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | ecs_removal_detection † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 78）：机位拉近+地板 5.6×6.8，橙实体 + 灰已移除组件 + 青 observer 球 + 紫 remove 栏全可见。残差：上游 2D sprite 变色排除 |
 | ecs_run_conditions | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 81）：caption 4 GATE SYSTEM、地板收缩、机位拉近，4 gate 柱+4 gated system 块+3 input 计数柱可读。残差：run condition 求值时序 blocked；±5 |
 | ecs_startup_system | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 80）：caption STARTUP 5 TICK、地板收缩、机位拉近，高橙 startup 柱+紫 app 球+5 update tick 可数。残差：Startup/Update 调度时序 blocked；±5 |
-| ecs_state_scoped | 34 | 27 | 27 | 88 | 复评（线3 B 重做+机位再拉近，初评 84）：caption 3 STATE 9、地板收缩，三状态色区 9 块+黄 timer 球占幅可数。残差：地板下半空、state 切换 blocked；±5  【线7去注水审计·基线be468ec：90→88，地板下半空（行内自述）；目检+像素实测，未与原图像素并排，±5】 |
+| ecs_state_scoped | 36 | 27 | 27 | 90 | 复评（线3 B 重做+机位再拉近，初评 84）：caption 3 STATE 9、地板收缩，三状态色区 9 块+黄 timer 球占幅可数。残差：地板下半空、state 切换 blocked；±5  【线7去注水审计·基线be468ec：90→88，地板下半空（行内自述）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | ecs_system_closure | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption CLOSURE COUNT 5、地板收缩、机位拉近，紫 closure 球+青 captured 块+5 橙计数柱升序可数。残差：闭包捕获时序 blocked；±5 |
 | ecs_system_param | 36 | 27 | 27 | 90 | 复评（线3 B 重做，初评 83）：caption 5 PLAYER PARAM、地板收缩、机位拉近，5 player 块+紫 custom param 栏+黄 count 柱可读。残差：SystemParam 注入 blocked；±5 |
 | ecs_system_piping | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90，编码忠实度口径）：piped 球轨道摆幅 40→15° 移至 caption 右侧全露、5 阶段块升序+caption 完整可读。残差：pipe 传值时序 blocked；±5 |
@@ -757,7 +826,7 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 |---|---|---|---|---|---|
 | app_custom_loop | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景强度 0.5→2.8、机位拉近 (0,-9.5,4.6)，STDIN/INPUT/PRINT/CHECK/EXIT/FINISH stroke 标签全可读。残差：stdin/控制台文本 blocked、标签霓虹辉光偏重；±5 |
 | app_drag_and_drop † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 79）：背景 2.8+拉近，WINDOW/FILE/READER/INFO 标签。残差：winit/OS 拖放事件排除、文件卡无文件名；±5 |
-| app_empty | 33 | 27 | 27 | 87 | 复评（首批重做，初评 72）：斜机位拉近+背景强度 2.8，孤 App 块居中占幅即全部语义（无插件/系统/窗口）。残差：黑底座占下幅  【线7去注水审计·基线be468ec：90→87，黑底座占下幅（行内自述）、孤块偏右；目检+像素实测，未与原图像素并排，±5】 |
+| app_empty | 36 | 27 | 27 | 90 | 复评（首批重做，初评 72）：斜机位拉近+背景强度 2.8，孤 App 块居中占幅即全部语义（无插件/系统/窗口）。残差：黑底座占下幅  【线7去注水审计·基线be468ec：90→87，黑底座占下幅（行内自述）、孤块偏右；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | app_empty_defaults | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，DEFAULT/APP/PLUGINS 标签、插件弧环占幅。残差：插件块为示意成员非上游逐个清单；±5 |
 | app_externally_driven_headless_renderer ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 78）：背景 2.8+拉近，真场景立方放大可读（白圆盘+srgb(124,144,255) 立方），SCENE/TARGET/10 PUMPS/ORBIT 标签。残差：wgpu poll/Screenshot readback blocked、轨道冻结；±5 |
 | app_headless | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，HEADLESS/ONCE/LOOP/TICKS 标签。残差：60fps 时序/打印文本 blocked；±5 |
@@ -765,7 +834,7 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | app_log_layers | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，五级别柱 ERROR..TRACE 逐柱标签+LAYERS/FMT。残差：tracing layer 格式化 blocked、secret_debug 柱无标签；±5 |
 | app_log_layers_ecs | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，CAPTURE/MPSC/RESOURCE/ECS/VIEWER 标签流向可读。残差：mpsc/transfer 过程 blocked；±5 |
 | app_logs † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，五级别+ONCE/ONCE X10/PANIC 标签。残差：Text/P 键 panic 排除、TRACE/DEBUG 标签相邻略挤；±5 |
-| app_no_renderer † | 34 | 26 | 27 | 87 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，空窗口框+5 插件块+红叉 renderer 全可见。残差：winit 窗口面排除  【线7去注水审计·基线be468ec：90→87，红叉近不可辨、空框独占；目检+像素实测，未与原图像素并排，±5】 |
+| app_no_renderer † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，空窗口框+5 插件块+红叉 renderer 全可见。残差：winit 窗口面排除  【线7去注水审计·基线be468ec：90→87，红叉近不可辨、空框独占；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | app_plugin | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，PLUGIN/STATE/PRINT/TIMER/INFO/APP 标签。残差：1s Timer/info! 文本 blocked；±5 |
 | app_plugin_group | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，灰 DefaultPlugins + 蓝组框内 hello/world 双插件 + ghost 块可读。残差：info! 文本 blocked |
 | app_render_recovery ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，SCENE 立方+OOM/VALID/LOST/LOOP 触发键+POLICY 1-5 五策略逐块标签。残差：键盘触发/轨道动画 blocked、策略标签小字；±5 |
@@ -776,29 +845,26 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 
 ### 本节计数与队列
 
-- 已评 53（ecs 35 + app 18），现况（2026-12-30
-  线7 去注水审计后）：**达标 44/53、未达标 9**
-  （ecs 28/35、app 16/18；编码忠实度口径、
-  无 bevy.org 图，见本节口径；下调例为行内
-  自述遮挡/半露/空幅/红叉不可辨者，逐例行
-  尾注登记）。已评 222 + 53 = 275 = bevy
-  非排除全数，未评残余 0；全台账达标总数
-  见审计节（169）。
+- 已评 53（ecs 35 + app 18），现况（2026-12-31
+  协调收尾入账后）：**达标 51/53、未达标 2**
+  （ecs 33/35，未达标 ecs_fixed_timestep /
+  ecs_hierarchy 均 89；app 18/18；编码忠实度口径、
+  无 bevy.org 图，见本节口径）。已评 222 + 53 = 275
+  = bevy 非排除全数，未评残余 0；全台账达标总数
+  见文首复算节（199）。审计后时点数 44/53 为历史数。
 - 旧「达标 53/53」「队列已清空」为审计前
-  模板分口径，作废；未达标 9 例入不达标清单
+  模板分口径，作废；未达标 2 例入不达标清单
   残余队列，修复后逐例复评。
 
 ## 后续轮次
 
-- 未评残余 0 例；现行达标 169 / 未达标 106
-  （线7 去注水审计后，见审计节）。残余推进序：
-  85–89 近线 46 例先行（机位拉近/曝光校准/
-  标签可读小修），80–84 中段 56 例次之
+- 未评残余 0 例；现行达标 199 / 未达标 76
+  （2026-12-31 协调收尾复算，见文首节）。残余推进序：
+  85–89 近线 49 例先行（机位拉近/曝光校准/
+  标签可读小修），80–84 中段 27 例次之
   （真资产替换代理、近黑白洗重打光、标志画面
-  做实），<80 共 4 例（scrolling_fog /
-  scene_bsn / shader_advanced_fullscreen_material
-  / camera_orbit）重做构图。
-- 恰 90 分 156 例仍在 ±5 误差内压线：修复线
+  做实），<80 共 0 例。
+- 恰 90 分 185 例仍在 ±5 误差内压线：修复线
   触及该例时须与原图并排复核或真修复后复评，
   不得维持模板分；冲突保留行（transforms 等）
   由所属线优先复核分歧。

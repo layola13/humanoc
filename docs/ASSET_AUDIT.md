@@ -3,8 +3,11 @@
 2026-12-30 用户要求全面复查：真资产例不得以程序化代理冒充，
 逐例真加载。本文件汇总逐例清单，分三线：
 
-- **A 线（3d 类）**：由他线负责，本文件占位，待其填入。
+- **A 线（3d 类）= 复查B**：2026-12-31 协调收尾入账，
+  71 例已核完（见「复查B（3d 类 71 例）」节）。
 - **B 线（gltf + animation 类）**：由他线负责，本文件占位，待其填入。
+  （注意与「复查B」命名不同：复查B 指 3d 类复查批次，
+  本文 B 线指 gltf+animation 审计线，勿混。）
 - **C 线（其余类）**：本文下表，185 例逐例核完。
 
 ## 口径（C 线）
@@ -54,9 +57,97 @@ shader_advanced manual_material 1 为审计前既有真加载）。
 其余为无资产 / 排除 / blocked 登记，无剩余程序化代理冒充
 3D 模型或 3D 纹理的例。
 
-## A 线（3d）
+## 复查B（3d 类 71 例，已核完，2026-12-31 协调收尾入账）
 
-占位：由 A 线负责填入。
+口径同 C 线（真 = 上游资产文件本身被 bob 加载，glTF 逐
+primitive `preset=gltf`/`:gltf:` 或纹理 `texture=` 真采样，
+钉版抓取 size+MD5、不入仓；原版程序化 = 上游无外部资产、
+程序化即原版形态；blocked = 上游资产/机制 bob 无面、
+代理或近似残余登记不冒充）。真例仍可有 blocked 残余
+（ktx2 env、wesl、机制面），逐例残余见 SIMILARITY.md
+逐例行与各例 .humanoc 头注；下表只计主形态一类，
+不重复计数。分类逐例核 gen.ml 抓取/preset/texture
+证据后实算，非推算。
+
+**实算：真 32 + 原版程序化 28 + blocked 11 = 71。**
+
+### 真（32 例）
+
+anisotropy（AnisotropyBarnLamp glTF，ktx2 残余 blocked）、
+anti_aliasing（FlightHelmet）、atmosphere（terrain.glb +
+water_normals）、atmospheric_fog（Mountains.gltf）、
+billboard（icon/bird/hat-guy 贴图）、clearcoat（GolfBall +
+法线贴图）、clustered_decal_maps（bird/logo 贴图 +
+ScratchedGold 法线）、clustered_decals（icon.png）、
+color_grading（FlightHelmet）、contact_shadows
+（FlightHelmet）、decal（uv_checker_bw）、
+deferred_rendering（parallax 三贴图）、depth_of_field
+（DepthOfFieldExample.glb）、generate_custom_mesh
+（array_texture UV）、irradiance_volumes
+（IrradianceVolumeExample.glb，ktx2 残余 blocked）、
+lighting（bevy_logo_light 贴图）、lightmaps
+（CornellBox.glb，ktx2 lightmap 残余 blocked）、mirror
+（Fox.glb）、motion_blur（icon 轮纹）、occlusion_culling
+（icon.png）、parallax_mapping（cube_color）、pccm
+（outer_cube.glb）、pcss（PalmTree.gltf）、post_processing
+（TonemappingTest + FlightHelmet）、reflection_probes
+（Cubes.glb，ktx2 残余 blocked）、solari（pica_pica +
+robot）、solari_reflections（FlightHelmet）、ssr
+（icon.png，SSR/ktx2 残余 blocked）、texture
+（bevy_logo_dark）、tonemapping（FlightHelmet）、
+visibility_range（FlightHelmet）、volumetric_fog
+（VolumetricFogExample.glb，ktx2 残余 blocked）。
+
+本轮翻真 21 例（此前程序化代理 → 真加载）：
+clustered_decals、deferred_rendering、clearcoat、
+anisotropy、atmosphere、clustered_decal_maps、decal、
+generate_custom_mesh、irradiance_volumes、lightmaps、
+motion_blur、occlusion_culling、parallax_mapping、pccm、
+pcss、post_processing、solari_reflections、
+reflection_probes、solari、volumetric_fog、ssr；
+相似度分变化见 SIMILARITY.md 协调收尾节。
+
+### 原版程序化（28 例）
+
+3d_scene、3d_shapes、3d_viewport_to_world、
+animated_material、blend_modes、bloom_3d、blur、
+camera_sub_view、fog、lines、mesh_ray_cast、
+order_independent_transparency、orthographic、parenting、
+pbr、rect_light、render_to_texture、shadow_biases、
+shadow_caster_receiver、sheen_subsurface（本地多出例，
+上游 refs 无此例）、spherical_area_lights、spotlight、
+ssao、transmission、transparency_3d、two_passes、
+vertex_colors、wireframe。上游场景即程序化几何/材质，
+无外部资产被代理；机制面 blocked（后处理 pass、投影、
+动画等）逐例登记在 .humanoc 头注，不计入资产 blocked。
+
+### blocked（11 例，主形态）
+
+- **ktx2**：auto_exposure（pisa skybox ktx2 + metering
+  mask）、fog_volumes（bunny.ktx2 体素密度）、
+  rotate_environment_map（pisa env ktx2）、scrolling_fog
+  （fog_noise.ktx2 密度纹理）、skybox（Ryfjallet cubemap
+  ktx2）、specular_tint（pisa env ktx2）。bob 无 ktx2 面
+  （.ktx2 不 staging、.gitignore 覆盖，2026-12-31
+  基础设施节登记）；画面以程序立面/均匀雾/椭球兔近似，
+  不冒充真资产。
+- **meshlet**：meshlet（bunny.meshlet_mesh + meshlet
+  管线，程序椭球兔 stand-in）。
+- **上游 glTF 未真加载（程序重建残余）**：
+  light_probe_blending（two_rooms.glb 程序双房 +
+  probe cubemap blocked）、mixed_lighting
+  （MixedLightingExample.gltf 椅 bbox 内程序重建 +
+  lightmap/模式 blocked）。
+- **光纹理面缺失**：light_textures（torch_spotlight_
+  texture.png 无 bob 光纹理面，gobo 网格物理近似）。
+- **viewport 合成**：split_screen（真 Fox 加载存在
+  ——mirror preset=gltf 先例——但四象限真狐需 viewport
+  合成 blocked，平面剪影残余；2026-12-31 blocked
+  登记修正 76e344e）。
+
+wesl 类 blocked 主要在 shader/shader_advanced（C 线表），
+3d 类内 wesl 残余（atmosphere 水面、clustered_decals
+tag 等）登记在各例头注，主形态已按真计、不重复计数。
 
 ## B 线（gltf + animation）
 
