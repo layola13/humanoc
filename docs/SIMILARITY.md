@@ -4,7 +4,27 @@
 本台账是相似度分数的单一数据源；verify ok ≠ 相似度达标，
 两条线分开报。
 
-## 协调复算（2026-12-31 未达标6+playcanvas_car攻坚轮，现行口径）
+## 协调复算（2026-12-31 下调6+细节10轮，现行口径）
+
+- **本轮**：用户批准 rebase 推送（83fcde7）后 8 线+细节
+  3 线。抽查下调 6 例全补细节→90恰90±5（mixed_lighting/
+  scrolling_fog/reflection_probes/shadow_biases/
+  shadow_caster_receiver/skybox，含 pisa 天空倒置、fast
+  零阴影、skybox 真 2048 面等根因修复）；线8 恰90 复核
+  12 例维持 2、建议下调 10，10 例逐例补材质/灯光/构图/
+  小件细节后回 90恰90±5（lighting/auto_exposure/ssr/
+  solari/atmosphere/camera_sub_view/wireframe/two_passes/
+  transparency_3d/blend_graph），审计见
+  docs/audits/exactly-ninety-lighting-gltf-review.md。
+  按上轮逐行复算 269/275 推算：**达标 275/275**
+  （92x2/91x12/恰90x261），恰90 共 261 例 ±5 不确定、
+  不得报精确过线——用户指出细节漏项属实，恰90 池须
+  继续逐批复核补细节，本数不作完成宣称。竖图 8 例
+  （clothing+human系7）全横图化 854×480 并补细节；
+  平铺图删 9 留 4；gallery 模板死链修复全链 bad=0。
+  150 帧交 Action，本地单帧不冒充。
+
+## 协调复算（2026-12-31 未达标6+playcanvas_car攻坚轮）
 
 - **本轮**：8线攻坚未达标6例+playcanvas_car+画廊重建/
   恰90抽查12例。6例全→90恰90±5（animated_mesh真Run

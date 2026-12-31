@@ -10,8 +10,9 @@ Extract 等价校验后本地 bob 1.4 真渲染单帧补齐，见下表）；
 清理后余 4 张（去留登记见下「画廊重建」段）：
 `human_full_a.png` / `human_full_b.png` 为线7 morph-fit 的
 human_full A/B 对照图，非画廊例图、不计入画廊计数；
-`human_expression.png` / `human_skin.png` 为 png/ 竖图
-重渲前的唯一 854×480 横图，暂留。预览图由 bob 真渲染生成，
+`human_expression.png` / `human_skin.png` 为 png/ 横图化
+前的 854×480 横图，png/ 同名图已横图化，暂留作历史
+对照（docs/tracks 引用）。预览图由 bob 真渲染生成，
 不是截图拼贴，也不是外部模型渲染。
 本轮补图来源：Action render-examples run 1–10 均被新 push
 取消、无 artifact 可下载回仓，故 67 张缺图为本地 bob 1.4
@@ -47,9 +48,10 @@ human_full/human_rig/human_skin/human_white）均已登记
 --fast 改 --no-fast --spp 2 对齐注册表），仓内直跑
 `ocaml tools/preview/gen_gallery.ml` 复验通过：
 292 png、1 missing / 293 examples、19 traced。
-残余缺口登记：human 系 7 张 +
-clothing 共 8 张 png 为 640×800 竖图（余 284 张
-854×480），与横图口径不符、待重渲（本轮禁改 png）；
+残余缺口登记：human 系 7 张 + clothing 共 8 张竖图
+已于 2026-12-31 线4/线5 全横图化 854×480 并补细节
+（相机拉近整身入画、ClearColor 深底、材质/补光），
+png/ 竖图清零；
 平铺 preview/*.png 清理（2026-12-31 线6，逐张核
 md5/尺寸/提交日期/全仓引用）：删 9 张过期重复
 asset_web_asset、blend_graph、pan_camera_controller、
@@ -61,10 +63,9 @@ rotate_environment_map——png/ 同名图均为更新的
 保留 4 张：human_full_a/b 无 png/ 同名图、为线7
 morph-fit 唯一 A/B 对照（docs/tracks/line7-morph-fit.md
 引用，非画廊例图）；human_expression/human_skin 的
-png/ 同名图为 640×800 竖图且主体裁切（expression
-双头出画、skin 双臂出画），平铺图是唯一构图完整的
-854×480 横图（docs/tracks/line6-skin-morph.md 引用），
-待 png/ 横图重渲落地后再删平铺，不误删唯一横图。
+png/ 同名图当时为 640×800 竖图且主体裁切，平铺图
+当时是唯一构图完整的 854×480 横图；png/ 已横图化
+（双头/双臂完整入画），平铺暂留作历史对照。
 gallery 模板两处失效链接已由线7 修复（2026-12-31）：
 caption 的 `?model=<name>.glb`（preview/ 无 glb、
 gallery.html 不处理该参数）改指 `../examples/<name>/`，
