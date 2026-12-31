@@ -105,7 +105,8 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 场景（Extract environment 面 D2 + GPU 消费） | scene.json 消费端实测通过，上传无帧（下条，线5） | --scene-package SwiftShader exit 0 / 无 ICD exit 3 / selftest 171 | 管线 draw + fragment light/material/env 消费、fog march 轴向/998 校准、producer CLI 入口未落 |
 | fog（raymarch 体积，σ 原样映射，线3） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，32 步确定性步进，双 σ 闭式误差 ≤0.44 字节、光柱增益 +13.0/+23.8）/ 无 ICD exit 3 / fog 自测 68 | 解析深度代场景深度纹理、无 shadow atlas、composite 折叠、逐灯 quad 未拆、反射步进未落；呈现近似 g=0.5/albedo=0.5 登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
-| 防双真相守卫（线8） | 已落可执行守卫，实测通过（下条） | 本节守卫证据 | 见下条残余 |
+| 防双真相守卫（线8） | 已落可执行守卫，复跑实测通过（下条） | 真仓 violations=0 / 自测 4/4 / 入口负向 exit 2 | 见下条残余 |
+| sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出（下条） | selftest 188 / SwiftShader 五模式 exit 0 / 无 ICD exit 3 | gpu_build stale 清单待加新文件（下条） |
 | 真 GPU / llvmpipe 帧率 | 未验 | — | D7：形态预检与帧率宣称分开 |
 
 ### 防双真相守卫实测（线8）
@@ -138,6 +139,39 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   ——主防线是入口拒绝 + 来源纪律，守卫是第二道；台账以
   无标记措辞记 GPU 来源测不出。verify 面未加 GPU 检查
   （GPU 帧不进 verify 靠入口/守卫前置拦截）。
+
+### sys.rt 拆分 + 守卫复核（线8，2026-12-31）
+
+- 拆分：`sys.rt` 998/1000 行（距上限 2 行）→ 643 行；图形
+  管线常量 + repr(C) create-info 镜像（ComponentMapping …
+  RenderPassBeginInfo）移至语义子模块
+  `crates/hb_gpu/src/sys/pipeline_types.rt`（372 行），
+  `sys.rt` 内 `pub mod pipeline_types; pub use
+  pipeline_types::*;` 门面 re-export，调用方
+  `use crate::sys::*` 与全部公开名不变（拆分前后公开
+  const/struct/fn/type 名单 diff 为空）。extern 声明仍只在
+  `sys.rt` 一处（新文件纯类型/常量，AGENTS extern 隔离
+  口径不变）；未动 lib.rt/probe_main.rt（他线 fog 接线
+  未提交改动在树上，保留未覆盖、未误提交）。
+- 实测：`ocaml tools/gpu_build.ml`（--unproved）构建 ok，
+  `--selftest` 188 checks ok；SwiftShader ICD 可逆指向
+  五模式回归 exit 0——clear 854x480 回读
+  rgba(13,140,191,255)、triangle 回读 inside 108228、
+  scene 双序 byte-identical（深度 LESS）、geometry 上传
+  48v/72i 逐字节、fog 427x240 双 σ 误差 ≤0.44 字节；
+  无 ICD `--triangle` BLOCKED exit 3 大声登记。GPU 帧只落
+  build/，不进 preview/台账，bob 唯一验收真相。
+- 守卫复跑：`ocaml tools/gpu_truth_guard.ml` 真仓 ok，
+  preview_png=297、preview_files=814、ledger_lines=2333、
+  violations=0，exit 0；`--selftest` 负向 4/4（PPM 入
+  preview、PNG hb_gpu 文本标记、台账 swiftshader 来源行
+  各恰 1 条）；入口负向 `gpu --out preview/x.ppm` 构建前
+  exit 2，preview/ 无文件落入。
+- 残余（如实登记）：tools/gpu_build.ml 的 hb_gpu stale
+  清单未含 `sys/pipeline_types.rt`——该文件当前有他线
+  未提交改动，本线未碰；单独改 pipeline_types.rt 时
+  缓存可能不重编，待该文件 owner/协调者补清单一行。
+  守卫残余同上条（zTXt 不解码、无标记冒充测不出）。
 
 ### 几何/相机层实测（线4，2026-12-31）
 
