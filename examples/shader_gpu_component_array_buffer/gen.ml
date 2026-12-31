@@ -346,8 +346,10 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
-  Printf.fprintf oc "texture=tile_1;file=bevy_bird_dark.png;tscale=1;uv=true\n";
-  Printf.fprintf oc "texture=tile_2;file=icon.png;tscale=1;uv=true\n";
+  List.iteri (fun i (name, _preset, _rgb, _p) ->
+    Printf.fprintf oc "texture=%s;file=%s;tscale=1;uv=true\n" name
+      (if i mod 2 = 0 then "bevy_bird_dark_rgb.png"
+       else "icon_rgb.png")) ps;
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
@@ -355,9 +357,9 @@ let write_all label =
 let () =
   ex_name := "shader_gpu_component_array_buffer"; ex_id := 707;
   ex_camera := "-1.4,-1.95,1.3:0.05,0.05,0.32:45";
-  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:5" ];
-  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
-  ex_header := "# Bevy examples/shader/gpu_component_array_buffer.rs (MIT/Apache):\n# per-instance colour via GpuComponentArrayBuffer/ShaderBuffer/MeshTag;\n# 0.1-scale tinted cubes spawn 0.3s / despawn 1s in x,z in -1..1 at\n# y=0.5, light/dark bird textures. Snapshot: 84 LCG-tinted cubes (0.16 enlarged).\n# BLOCKED: bob has NO GpuComponentArrayBuffer/ShaderBuffer/MeshTag/\n# bindless/shader surface; spawn/despawn/index management do not\n# execute, ChaCha8 sequence and textures not reproduced.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_component_array_buffer/shader_gpu_component_array_buffer.humanoc \\\n#     --out build/examples/shader_gpu_component_array_buffer --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_component_array_buffer.gif\n"
+  ex_lights := [ "light=sun:-0.4,0.5,-0.75:1,1,1:7" ];
+  ex_extra := [ "background=0.169,0.173,0.184:2" ];
+  ex_header := "# Bevy examples/shader/gpu_component_array_buffer.rs (MIT/Apache):\n# per-instance colour via GpuComponentArrayBuffer/ShaderBuffer/MeshTag;\n# 0.1-scale tinted cubes spawn 0.3s / despawn 1s in x,z in -1..1 at\n# y=0.5, light/dark bird textures. Snapshot: 84 LCG-tinted cubes (0.16 enlarged).\n# Line5 residual redo 2026-12-31: true bird/icon textures\n# (pinned fetch size+md5, never committed) on all 84 cubes,\n# alpha-dropped rgb recode = shader rgb sample alpha=1,\n# alternating dark/light snapshot; sun/bg calibrated.\n# BLOCKED: bob has NO GpuComponentArrayBuffer/ShaderBuffer/MeshTag/\n# bindless/shader surface; spawn/despawn/index management do not\n# execute, ChaCha8 sequence not reproduced, unlit shader lit here.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_gpu_component_array_buffer/shader_gpu_component_array_buffer.humanoc \\\n#     --out build/examples/shader_gpu_component_array_buffer --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_gpu_component_array_buffer.gif\n"
 
 let () =
   lcg_seed 12345;
@@ -371,6 +373,13 @@ let () =
   done;
   write_all "shader_gpu_component_array_buffer"
 ;;
-(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+(* Line5 residual redo 2026-12-31: true upstream textures,
+   pinned fetch, never committed; alpha-dropped rgb recode
+   = shader rgb sample with alpha=1. .wesl shader blocked. *)
 #use "../../tools/bevy_asset.ml";;
-let () = Bevy_asset.fetch "assets/branding" [("bevy_bird_dark.png", 10450, "7d5f57e1b8378d5be1da8368ffd74d65"); ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")]
+#use "../../tools/png_palette.ml";;
+let () =
+  Bevy_asset.fetch "assets/branding" [("bevy_bird_dark.png", 10450, "7d5f57e1b8378d5be1da8368ffd74d65"); ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")];
+  Png_palette.recode_rgba_rgb8 "bevy_bird_dark.png"
+    "bevy_bird_dark_rgb.png";
+  Png_palette.recode_rgba_rgb8 "icon.png" "icon_rgb.png"
