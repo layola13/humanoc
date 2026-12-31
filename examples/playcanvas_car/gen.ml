@@ -221,10 +221,33 @@ let panel_png =
     let v = float_of_int y /. 127.0 in
     let u = float_of_int x /. 63.0 in
     (* 0.55 base (line6): panel top luma 99 vs original
-       109, bottom 165 vs 169 -- flatten, not brighten. *)
+       109, bottom 165 vs 169 -- flatten, not brighten.
+       Divided by 1.62 (line2 GPU fast wall calibration):
+       panel emissiveStrength 7.5 -> 22 below; the divisor
+       is empirically tuned so bob's panel luma is
+       unchanged (153 vs 152 traced) while the GPU
+       fast frame, which drops emissiveTexture and reads
+       the flat factor x strength, gets panels at bob
+       brightness instead of 0.43x. Fast calibration value
+       registered in FAST.md, traced params unchanged. *)
     let grad = 0.55 +. 0.45 *. (v ** 1.5) in
     let edge = 0.78 +. 0.22 *. sin (3.14159265 *. u) in
-    clamp255 (grad *. edge))
+    clamp255 (grad *. edge /. 1.62))
+
+(* Flat dark emissive maps (line2 GPU fast wall
+   calibration): wall/ceiling/floor/platform emissive
+   factors are raised to fast-frame brightness below;
+   bob multiplies factor x map, so a flat dark map keeps
+   bob's effective emissive at the line6 values while the
+   GPU fast frame (emissiveTexture dropped, flat factor
+   read) sees the raised factor. The fast frame has no
+   GI/env bounce, so walls presented at luma ~1 vs bob
+   ~14-22 before this; see FAST.md. *)
+let flat_png byte = png_gray 8 8 (fun _ _ -> byte)
+let wall_map_png = flat_png 75
+let ceiling_map_png = flat_png 140
+let floor_map_png = flat_png 54
+let platform_map_png = flat_png 54
 
 (* Floor tiles: 8x8 over the room plane, dark grout. *)
 let floor_png =
@@ -235,7 +258,7 @@ let floor_png =
 let showroom_patched file =
   Sys.file_exists file
   && (let data = read_bin file in
-      let needle = "StonePanel-gradient" in
+      let needle = "Walls-fastcal" in
       let n = String.length needle and m = String.length data in
       let rec go i =
         i + n <= m
@@ -263,15 +286,22 @@ let patch_showroom file =
      flat factor alone left walls at luma ~21-24 vs the
      original thumbnail's ~32 while panels already matched
      (~144 vs ~146); distribution fix, not exposure. *)
+  (* Fast-raised factors (line2, see flat_png above):
+     ceiling [0.09,0.072,0.05] -> [0.55,0.45,0.32] with
+     map 140, wall [0.13,0.1,0.068] -> [1,0.85,0.6] x
+     strength 1.6 with map 75, floor [0.02,0.016,0.011]
+     -> [0.5,0.42,0.33] with map 54 (platform likewise);
+     map bytes empirically tuned so bob traced luma is
+     unchanged (mean 51.9 vs 51.7, wall 20.4 vs 20.7). *)
   let j = replace_once j
       "\"emissiveFactor\":[0.07782582938671112,0.07782582938671112,0.07782582938671112]"
-      "\"emissiveFactor\":[0.09,0.072,0.05]" in
+      "\"emissiveFactor\":[0.55,0.45,0.32]" in
   let j = replace_once j
-      "\"emissiveFactor\":[0.027691692113876343,0.027691692113876343,0.027691692113876343]"
-      "\"emissiveFactor\":[0.13,0.1,0.068]" in
+      "\"emissiveFactor\":[0.027691692113876343,0.027691692113876343,0.027691692113876343],\"emissiveTexture\":{\"index\":6}"
+      "\"emissiveFactor\":[1,0.85,0.6],\"emissiveTexture\":{\"index\":6},\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":1.6}}" in
   let j = replace_once j
       "\"emissiveFactor\":[0.06336459517478943,0.06336459517478943,0.06336459517478943]"
-      "\"emissiveFactor\":[0.02,0.016,0.011]" in
+      "\"emissiveFactor\":[0.5,0.42,0.33]" in
   (* Floor: upstream metalness 0.7 + tile map + sharp
      roughness (was default 1 once the map dropped).
      baseColor darkened (line6 fast calibration): at 0.22
@@ -290,14 +320,14 @@ let patch_showroom file =
       "\"baseColorFactor\":[0.09,0.09,0.095,1],\"roughnessFactor\":0.12,\"metallicFactor\":0.85" in
   let j = replace_once j
       "\"emissiveFactor\":[0.008115021511912346,0.008115021511912346,0.008115021511912346]"
-      "\"emissiveFactor\":[0.02,0.016,0.012]" in
+      "\"emissiveFactor\":[0.5,0.42,0.33]" in
   (* Light strips warm white; panels warm cream gradient *)
   let j = replace_once j
       "\"emissiveFactor\":[0.949999988079071,0.9700000286102295,1]"
       "\"emissiveFactor\":[1,0.96,0.9]" in
   let j = replace_once j
       "\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":4},\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":6.599999904632568}}"
-      "\"emissiveFactor\":[1,0.78,0.5],\"emissiveTexture\":{\"index\":4},\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":7.5}}" in
+      "\"emissiveFactor\":[1,0.78,0.5],\"emissiveTexture\":{\"index\":4},\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":22}}" in
   (* Repurpose dropped WebP slots 2 (Floor-normal) and
      4 (StonePanel) as standard PNG sources *)
   let j = replace_once j
@@ -312,6 +342,29 @@ let patch_showroom file =
   let j = replace_once j
       "{\"name\":\"StonePanel\",\"mimeType\":\"image/webp\",\"bufferView\":4}"
       "{\"name\":\"StonePanel-gradient\",\"mimeType\":\"image/png\",\"bufferView\":4}" in
+  (* Flat dark emissive maps in the dropped WebP lightmap
+     slots 0/1/5/6 (ceiling/floor/platform/wall), same
+     repurpose as slots 2/4 above. *)
+  let j =
+    List.fold_left
+      (fun j (slot, name) ->
+         let j = replace_once j
+             (Printf.sprintf
+                "{\"sampler\":0,\"extensions\":{\"EXT_texture_webp\":{\"source\":%d}}}"
+                slot)
+             (Printf.sprintf "{\"sampler\":0,\"source\":%d}" slot)
+         in
+         replace_once j
+           (Printf.sprintf
+              "\"name\":\"%s-lightmap\",\"mimeType\":\"image/webp\",\"bufferView\":%d"
+              name slot)
+           (Printf.sprintf
+              "\"name\":\"%s-fastcal\",\"mimeType\":\"image/png\",\"bufferView\":%d"
+              name slot))
+      j
+      [ (0, "Ceiling"); (1, "Floor"); (5, "PlatformTop");
+        (6, "Walls") ]
+  in
   (* bufferViews 2 (off 129504, len 21576) and 4 (off
      269624, len 8742): generated PNGs fit inside *)
   if String.length floor_png > 21576
@@ -325,10 +378,34 @@ let patch_showroom file =
       "\"byteOffset\":269624,\"byteLength\":8742"
       (Printf.sprintf "\"byteOffset\":269624,\"byteLength\":%d"
          (String.length panel_png)) in
+  let j =
+    List.fold_left
+      (fun j (off, len, png) ->
+         if String.length png > len then
+           fail "showroom patch: flat PNG exceeds its slot";
+         replace_once j
+           (Printf.sprintf "\"byteOffset\":%d,\"byteLength\":%d"
+              off len)
+           (Printf.sprintf "\"byteOffset\":%d,\"byteLength\":%d"
+              off (String.length png)))
+      j
+      [ (48816, 35818, ceiling_map_png);
+        (84640, 44862, floor_map_png);
+        (278368, 26822, platform_map_png);
+        (305192, 59174, wall_map_png) ]
+  in
   Bytes.blit_string floor_png 0 bin 129504
     (String.length floor_png);
   Bytes.blit_string panel_png 0 bin 269624
     (String.length panel_png);
+  Bytes.blit_string ceiling_map_png 0 bin 48816
+    (String.length ceiling_map_png);
+  Bytes.blit_string floor_map_png 0 bin 84640
+    (String.length floor_map_png);
+  Bytes.blit_string platform_map_png 0 bin 278368
+    (String.length platform_map_png);
+  Bytes.blit_string wall_map_png 0 bin 305192
+    (String.length wall_map_png);
   let pad = (4 - (String.length j mod 4)) mod 4 in
   let j = j ^ String.make pad ' ' in
   let bin = Bytes.to_string bin in
@@ -347,21 +424,401 @@ let patch_showroom file =
   Printf.printf
     "playcanvas_car: showroom materials patched (panel gradient + floor tiles PNG)\n%!"
 
+(* ---- CarConcept node split + glass normalization ----
+   bob splits multi-primitive meshes into Name_NN / part_NN
+   parts (12 nodes: interior panels, rims, tires), names
+   that exist in no GLB node, so the gpu-scene package
+   (@node per part, one material per part) cannot state
+   them. Rewrite the GLB JSON deterministically: one node
+   + one single-primitive mesh per bob part, named
+   Base / Base_p1 (unnamed tire nodes take their wheel
+   group name + Tire), node TRS/matrix and children
+   preserved (children ride the first primitive node),
+   primitives/materials/accessors/BIN verbatim. Geometry
+   and materials are untouched, so the bob traced frame
+   is unchanged; main.rt/.humanoc name the split parts.
+   Glass: transmission has no fast face, and the material
+   states no baseColorFactor (white), which would draw a
+   white canopy in the fast frame; state the dark tint
+   bob's transmission glass already reads as (upstream
+   tinted glass), roughness 0.05. Bob keeps transmission. *)
+
+type json = JNull | JBool of bool | JNum of float
+  | JStr of string | JArr of json list
+  | JObj of (string * json) list
+
+let json_parse s =
+  let n = String.length s and pos = ref 0 in
+  let ws () =
+    while !pos < n
+          && (s.[!pos] = ' ' || s.[!pos] = '\n'
+              || s.[!pos] = '\r' || s.[!pos] = '\t')
+    do incr pos done
+  in
+  let rec value () =
+    ws ();
+    match s.[!pos] with
+    | '{' ->
+      incr pos; ws ();
+      if s.[!pos] = '}' then (incr pos; JObj [])
+      else
+        let rec items acc =
+          ws ();
+          let k = string () in
+          ws ();
+          if s.[!pos] <> ':' then fail "car json: colon";
+          incr pos;
+          let v = value () in
+          ws ();
+          match s.[!pos] with
+          | ',' -> incr pos; items ((k, v) :: acc)
+          | '}' -> incr pos; JObj (List.rev ((k, v) :: acc))
+          | c -> fail "car json: obj %c" c
+        in items []
+    | '[' ->
+      incr pos; ws ();
+      if s.[!pos] = ']' then (incr pos; JArr [])
+      else
+        let rec items acc =
+          let v = value () in
+          ws ();
+          match s.[!pos] with
+          | ',' -> incr pos; items (v :: acc)
+          | ']' -> incr pos; JArr (List.rev (v :: acc))
+          | c -> fail "car json: arr %c" c
+        in items []
+    | '"' -> JStr (string ())
+    | 't' -> pos := !pos + 4; JBool true
+    | 'f' -> pos := !pos + 5; JBool false
+    | 'n' -> pos := !pos + 4; JNull
+    | _ ->
+      let start = !pos in
+      while !pos < n
+            && (match s.[!pos] with
+                | '0' .. '9' | '-' | '+' | '.' | 'e' | 'E' -> true
+                | _ -> false)
+      do incr pos done;
+      JNum (float_of_string (String.sub s start (!pos - start)))
+  and string () =
+    if s.[!pos] <> '"' then fail "car json: string";
+    incr pos;
+    let b = Buffer.create 32 in
+    while s.[!pos] <> '"' do
+      if s.[!pos] = '\\' then begin
+        incr pos;
+        (match s.[!pos] with
+         | 'n' -> Buffer.add_char b '\n'
+         | 't' -> Buffer.add_char b '\t'
+         | 'r' -> Buffer.add_char b '\r'
+         | 'u' ->
+           let h =
+             int_of_string ("0x" ^ String.sub s (!pos + 1) 4)
+           in
+           pos := !pos + 4;
+           if h < 128 then Buffer.add_char b (Char.chr h)
+           else if h < 2048 then begin
+             Buffer.add_char b (Char.chr (0xC0 lor (h lsr 6)));
+             Buffer.add_char b (Char.chr (0x80 lor (h land 63)))
+           end else begin
+             Buffer.add_char b (Char.chr (0xE0 lor (h lsr 12)));
+             Buffer.add_char b
+               (Char.chr (0x80 lor ((h lsr 6) land 63)));
+             Buffer.add_char b (Char.chr (0x80 lor (h land 63)))
+           end
+         | c -> Buffer.add_char b c);
+        incr pos
+      end else begin
+        Buffer.add_char b s.[!pos];
+        incr pos
+      end
+    done;
+    incr pos;
+    Buffer.contents b
+  in
+  value ()
+
+let json_print j =
+  let b = Buffer.create 65536 in
+  let rec go = function
+    | JNull -> Buffer.add_string b "null"
+    | JBool v -> Buffer.add_string b (if v then "true" else "false")
+    | JNum v ->
+      if v = floor v && abs_float v < 1.0e15 then
+        Buffer.add_string b (string_of_int (int_of_float v))
+      else
+        Buffer.add_string b (Printf.sprintf "%.17g" v)
+    | JStr s ->
+      Buffer.add_char b '"';
+      String.iter
+        (fun c ->
+           match c with
+           | '"' -> Buffer.add_string b "\\\""
+           | '\\' -> Buffer.add_string b "\\\\"
+           | c when Char.code c < 32 ->
+             Buffer.add_string b
+               (Printf.sprintf "\\u%04x" (Char.code c))
+           | c -> Buffer.add_char b c)
+        s;
+      Buffer.add_char b '"'
+    | JArr items ->
+      Buffer.add_char b '[';
+      List.iteri
+        (fun i v -> if i > 0 then Buffer.add_char b ','; go v)
+        items;
+      Buffer.add_char b ']'
+    | JObj pairs ->
+      Buffer.add_char b '{';
+      List.iteri
+        (fun i (k, v) ->
+           if i > 0 then Buffer.add_char b ',';
+           go (JStr k);
+           Buffer.add_char b ':';
+           go v)
+        pairs;
+      Buffer.add_char b '}'
+  in
+  go j;
+  Buffer.contents b
+
+let jget j k =
+  match j with
+  | JObj pairs ->
+    (try Some (List.assoc k pairs) with Not_found -> None)
+  | _ -> None
+
+let jarr = function Some (JArr l) -> l | _ -> []
+let jstr = function Some (JStr s) -> s | _ -> ""
+
+let jset j k v =
+  match j with
+  | JObj pairs ->
+    if List.mem_assoc k pairs then
+      JObj (List.map
+              (fun (k2, v2) -> if k2 = k then (k, v) else (k2, v2))
+              pairs)
+    else JObj (pairs @ [ (k, v) ])
+  | _ -> fail "car json: set on non-object"
+
+let car_split_done file =
+  Sys.file_exists file
+  && (let data = read_bin file in
+      let needle = "\"InteriorMid_p1\"" in
+      let n = String.length needle and m = String.length data in
+      let rec go i =
+        i + n <= m
+        && (String.sub data i n = needle || go (i + 1))
+      in
+      go 0)
+
+let split_car file =
+  let d = read_bin file in
+  let u32 off =
+    Char.code d.[off] + 256 * Char.code d.[off + 1]
+    + 65536 * Char.code d.[off + 2]
+    + 16777216 * Char.code d.[off + 3]
+  in
+  if String.sub d 0 4 <> "glTF" then fail "car: not a GLB";
+  let jl = u32 12 in
+  let root = json_parse (String.sub d 20 jl) in
+  let bin_chunk = String.sub d (20 + jl) (String.length d - 20 - jl) in
+  let nodes = jarr (jget root "nodes") in
+  let meshes = jarr (jget root "meshes") in
+  let parent = Array.make (List.length nodes) (-1) in
+  List.iteri
+    (fun i nd ->
+       List.iter
+         (function
+           | JNum c -> parent.(int_of_float c) <- i
+           | _ -> fail "car: child index not a number")
+         (jarr (jget nd "children")))
+    nodes;
+  let new_meshes = ref [] in
+  let new_nodes = ref [] in
+  let first_node = Array.make (List.length nodes) (-1) in
+  (* split sibling node indices per original node: they must
+     stay reachable in the scene graph (bob traverses it and
+     ignores unreachable nodes), as siblings of the first
+     primitive node under the same parent. *)
+  let siblings = Array.make (List.length nodes) [] in
+  let seen = ref [] in
+  List.iteri
+    (fun i nd ->
+       match jget nd "mesh" with
+       | Some (JNum mf) ->
+         let mesh = List.nth meshes (int_of_float mf) in
+         let prims = jarr (jget mesh "primitives") in
+         if prims = [] then fail "car: mesh without primitives";
+         let base =
+           let name = jstr (jget nd "name") in
+           if name <> "" then name
+           else if parent.(i) >= 0 then
+             jstr (jget (List.nth nodes parent.(i)) "name")
+             ^ "Tire"
+           else fail "car: unnamed root mesh node %d" i
+         in
+         List.iteri
+           (fun pi prim ->
+              let name =
+                if pi = 0 then base
+                else Printf.sprintf "%s_p%d" base pi
+              in
+              if List.mem name !seen then
+                fail "car: split name collision %s" name;
+              seen := name :: !seen;
+              let mesh_idx = List.length !new_meshes in
+              new_meshes :=
+                !new_meshes
+                @ [ JObj [ ("name", JStr name);
+                           ("primitives", JArr [ prim ]) ] ];
+              let node_idx = List.length !new_nodes in
+              if pi = 0 then first_node.(i) <- node_idx
+              else siblings.(i) <- siblings.(i) @ [ node_idx ];
+              let pairs =
+                [ ("name", JStr name);
+                  ("mesh", JNum (float_of_int mesh_idx)) ]
+              in
+              let pairs =
+                List.fold_left
+                  (fun acc k ->
+                     match jget nd k with
+                     | Some v -> acc @ [ (k, v) ]
+                     | None -> acc)
+                  pairs
+                  [ "translation"; "rotation"; "scale"; "matrix" ]
+              in
+              let pairs =
+                if pi = 0 then
+                  match jget nd "children" with
+                  | Some v -> pairs @ [ ("children", v) ]
+                  | None -> pairs
+                else pairs
+              in
+              new_nodes := !new_nodes @ [ JObj pairs ])
+           prims
+       | _ ->
+         first_node.(i) <- List.length !new_nodes;
+         new_nodes := !new_nodes @ [ nd ])
+    nodes;
+  (* remap children + scene roots to first-primitive nodes *)
+  let remap j =
+    JArr
+      (List.map
+         (function
+           | JNum c ->
+             JNum (float_of_int first_node.(int_of_float c))
+           | _ -> fail "car: node index not a number")
+         (jarr (Some j)))
+  in
+  let new_nodes =
+    List.map
+      (fun nd ->
+         match jget nd "children" with
+         | Some c -> jset nd "children" (remap c)
+         | None -> nd)
+      !new_nodes
+  in
+  (* attach split siblings under the original parent (or
+     scene roots when the original node was a root) *)
+  let extra_children = Array.make (List.length new_nodes) [] in
+  let extra_roots = ref [] in
+  Array.iteri
+    (fun i sibs ->
+       if sibs <> [] then
+         if parent.(i) >= 0 then
+           extra_children.(first_node.(parent.(i))) <-
+             extra_children.(first_node.(parent.(i))) @ sibs
+         else extra_roots := !extra_roots @ sibs)
+    siblings;
+  let new_nodes =
+    List.mapi
+      (fun idx nd ->
+         if extra_children.(idx) = [] then nd
+         else
+           let cur = jarr (jget nd "children") in
+           jset nd "children"
+             (JArr
+                (cur
+                 @ List.map
+                     (fun c -> JNum (float_of_int c))
+                     extra_children.(idx))))
+      new_nodes
+  in
+  let scenes =
+    List.map
+      (fun sc ->
+         match jget sc "nodes" with
+         | Some ns ->
+           jset sc "nodes"
+             (match remap ns with
+              | JArr roots ->
+                JArr
+                  (roots
+                   @ List.map
+                       (fun c -> JNum (float_of_int c))
+                       !extra_roots)
+              | _ -> fail "car: scene roots not array")
+         | None -> sc)
+      (jarr (jget root "scenes"))
+  in
+  (* glass dark tint (see header) *)
+  let materials =
+    List.map
+      (fun m ->
+         if jstr (jget m "name") = "Glass" then
+           let pbr =
+             match jget m "pbrMetallicRoughness" with
+             | Some p -> p
+             | None -> JObj []
+           in
+           let pbr =
+             jset pbr "baseColorFactor"
+               (JArr [ JNum 0.015; JNum 0.015; JNum 0.02; JNum 1.0 ])
+           in
+           let pbr = jset pbr "roughnessFactor" (JNum 0.05) in
+           jset m "pbrMetallicRoughness" pbr
+         else m)
+      (jarr (jget root "materials"))
+  in
+  let root = jset root "meshes" (JArr !new_meshes) in
+  let root = jset root "nodes" (JArr new_nodes) in
+  let root = jset root "scenes" (JArr scenes) in
+  let root = jset root "materials" (JArr materials) in
+  let j = json_print root in
+  let pad = (4 - (String.length j mod 4)) mod 4 in
+  let j = j ^ String.make pad ' ' in
+  let total = 20 + String.length j + String.length bin_chunk in
+  let hdr = Bytes.of_string (String.sub d 0 20) in
+  let put off v =
+    for k = 0 to 3 do
+      Bytes.set hdr (off + k)
+        (Char.chr ((v lsr (8 * k)) land 255))
+    done
+  in
+  put 8 total;
+  put 12 (String.length j);
+  write_bin file (Bytes.to_string hdr ^ j ^ bin_chunk);
+  Printf.printf
+    "playcanvas_car: CarConcept split %d nodes -> %d parts, \
+     glass tinted\n%!"
+    (List.length nodes) (List.length new_nodes)
+
 let () =
   (* Khronos original, uncompressed (PlayCanvas copy is
      Draco-compressed and bob refuses it, probed). *)
-  if Sys.file_exists "CarConcept.glb"
-     && (Unix.stat "CarConcept.glb").Unix.st_size = 11778688
-     && not (matches "CarConcept.glb" 11778688
-               "dee527d30d1989d6e5902e1c883b47b8")
-  then
-    Printf.printf "playcanvas_car: CarConcept.glb cached (patched)\n%!"
-  else
-    fetch
-      "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/CarConcept/glTF-Binary/CarConcept.glb"
-      "CarConcept.glb" 11778688
-      "dee527d30d1989d6e5902e1c883b47b8";
-  patch_license_plate "CarConcept.glb";
+  if car_split_done "CarConcept.glb" then
+    Printf.printf "playcanvas_car: CarConcept.glb cached (split)\n%!"
+  else begin
+    if not (Sys.file_exists "CarConcept.glb"
+            && (Unix.stat "CarConcept.glb").Unix.st_size
+               = 11778688)
+    then
+      fetch
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/CarConcept/glTF-Binary/CarConcept.glb"
+        "CarConcept.glb" 11778688
+        "dee527d30d1989d6e5902e1c883b47b8";
+    patch_license_plate "CarConcept.glb";
+    split_car "CarConcept.glb"
+  end;
   (* PlayCanvas showroom, pinned fetch + material
      compensation patch (see above); patched cache kept. *)
   if showroom_patched "car-showroom.glb" then
