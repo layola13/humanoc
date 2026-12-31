@@ -5,18 +5,22 @@
    the vertex shader samples branding/icon.png at the texel
    given by each cube's MeshTag, and z = sin(t + index*0.01)
    animates a spiral. Here the grid is downsampled to
-   28x28 sampled cubes forming a bird-icon-like pattern
-   (dark texels omitted), depth offset baked at t=0.
+   28x28 cubes whose colours are the true icon.png texels
+   (pinned fetch size+md5, never committed; per-cell
+   average of opaque texels, transparent cells omitted),
+   depth offset baked at t=0 (amplitude 0.35 registered).
    BLOCKED: bob/project form has NO instancing, MeshTag,
    vertex-shader textureLoad or single-draw-call surface;
    65536 instances are not reproduced (28x28 downsample,
-   registered), icon.png texels are not copied, and the
-   spiral animation is a static snapshot.
+   registered) and the spiral animation is a static
+   snapshot.
    Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y); grid plane
    becomes the bob XZ plane facing the camera.
    Parts are GLB via tools/hb_geometry.ml (hb_geometry), one part per primitive;
    gen.ml also writes the .humanoc. .glb are gitignored. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 type vec3 = float * float * float
 let pi = 4.0 *. atan 1.0
 let add (a,b,c) (d,e,f) : vec3 = (a+.d, b+.e, c+.f)
@@ -345,30 +349,93 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
-  Printf.fprintf oc "texture=tile_1;file=icon.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
-
 let () =
   ex_name := "shader_automatic_instancing"; ex_id := 703;
-  ex_camera := "0,-6.5,0.4:0,0,0.2:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5"; "light=area:0,-7,3:0,0,0.2:1,1,1:250:8,5" ];
+  ex_camera := "0,-5,0:0,0,0:45";
+  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:3"; "light=area:0,-6,2.5:0,0,0:1,1,1:350:8,5" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
-  ex_header := "# Bevy examples/shader/automatic_instancing.rs (MIT/Apache upstream):\n# 65536 cubes (256x256, size 0.01, 5.12 grid) sharing mesh+material,\n# instanced in one draw call; vertex shader samples icon.png by MeshTag\n# texel; z=sin(t+index*0.01) spiral. Downsampled here to a 28x28\n# sampled-cube bird-icon pattern (dark texels omitted), depth at t=0.\n# Added sun lights plastic tiles approximating unlit shader output.\n# BLOCKED: bob has NO instancing/MeshTag/vertex textureLoad surface;\n# instance count and exact icon texels not reproduced, animation is a\n# static snapshot. Equivalent visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_automatic_instancing/shader_automatic_instancing.humanoc \\\n#     --out build/examples/shader_automatic_instancing --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_automatic_instancing.gif\n"
+  ex_header := "# Bevy examples/shader/automatic_instancing.rs (MIT/Apache upstream):\n# 65536 cubes (256x256, size 0.01, 5.12 grid) sharing mesh+material,\n# instanced in one draw call; vertex shader samples icon.png by MeshTag\n# texel; z=sin(t+index*0.01) spiral; camera (0,0,5)->origin.\n# Downsampled here to 28x28 cubes coloured by the true icon.png texels\n# (pinned fetch size+md5, never committed; per-cell average of opaque\n# texels, transparent cells omitted), depth at t=0 amplitude 0.35.\n# Added sun/area lights plastic cubes approximating unlit shader output.\n# BLOCKED: bob has NO instancing/MeshTag/vertex textureLoad surface;\n# instance count not reproduced, animation is a static snapshot.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_automatic_instancing/shader_automatic_instancing.humanoc \\\n#     --out build/examples/shader_automatic_instancing --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_automatic_instancing.gif\n"
 
-(* Bird-icon-like sampled pattern in normalised coords:
-   body ellipse + head circle + wing sweep; colour by region. *)
-let icon_sample u v =
-  let ellipse cx cy rx ry =
-    ((u-.cx)/.rx)**2. +. ((v-.cy)/.ry)**2. < 1. in
-  if ellipse 0.62 0.78 0.16 0.16 then Some (0.95,0.97,1.0)
-  else if ellipse 0.45 0.42 0.34 0.30 then
-    if ellipse 0.40 0.48 0.22 0.16 then Some (0.55,0.75,1.0)
-    else Some (0.2,0.45,0.95)
-  else if ellipse 0.18 0.30 0.14 0.10 then Some (0.35,0.55,1.0)
-  else if ellipse 0.5 0.5 0.46 0.46 then Some (0.1,0.22,0.75)
-  else None
+(* True icon.png (256x256 RGBA8) decoded with png_palette's
+   inflate (pan_camera_controller precedent); rows top-down. *)
+let icon_rows =
+  Bevy_asset.fetch "assets/branding"
+    [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
+  let s = Png_palette.read_file "icon.png" in
+  let w = ref 0 and h = ref 0 in
+  let idat = Buffer.create 1024 in
+  let pos = ref 8 in
+  while !pos + 8 <= String.length s do
+    let len = Png_palette.be32 s !pos in
+    let typ = String.sub s (!pos + 4) 4 in
+    let data = String.sub s (!pos + 8) len in
+    (match typ with
+     | "IHDR" ->
+         w := Png_palette.be32 data 0;
+         h := Png_palette.be32 data 4;
+         if !w <> 256 || !h <> 256 || Char.code data.[8] <> 8
+            || Char.code data.[9] <> 6 || Char.code data.[12] <> 0
+         then failwith "icon.png: want 256x256 RGBA8 non-interlaced"
+     | "IDAT" -> Buffer.add_string idat data
+     | _ -> ());
+    pos := !pos + 12 + len
+  done;
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let rb = !w * 4 in
+  let rows = Array.make !h "" in
+  for y = 0 to !h - 1 do
+    let off = y * (1 + rb) in
+    let filter = Char.code raw.[off] in
+    let row = Bytes.of_string (String.sub raw (off + 1) rb) in
+    let prev =
+      if y = 0 then Bytes.make rb '\000'
+      else Bytes.of_string rows.(y - 1) in
+    for x = 0 to rb - 1 do
+      let a = if x < 4 then 0 else Char.code (Bytes.get row (x - 4)) in
+      let b = Char.code (Bytes.get prev x) in
+      let c = if x < 4 then 0 else Char.code (Bytes.get prev (x - 4)) in
+      let v = Char.code (Bytes.get row x) in
+      let r = match filter with
+        | 0 -> v | 1 -> v + a | 2 -> v + b
+        | 3 -> v + (a + b) / 2
+        | 4 ->
+            let p = a + b - c in
+            let pa = abs (p - a) and pb = abs (p - b)
+            and pc = abs (p - c) in
+            v + (if pa <= pb && pa <= pc then a
+                 else if pb <= pc then b else c)
+        | _ -> failwith "icon.png: bad PNG filter" in
+      Bytes.set row x (Char.chr (r land 0xFF))
+    done;
+    rows.(y) <- Bytes.to_string row
+  done;
+  rows
+
+(* Per-cell average colour of opaque texels; None when the
+   cell is mostly transparent (upstream texel alpha ~0). *)
+let cell_colour n ix iy =
+  let x0 = ix * 256 / n and x1 = (ix + 1) * 256 / n in
+  let y0 = (n - 1 - iy) * 256 / n and y1 = (n - iy) * 256 / n in
+  let (sr, sg, sb, cnt, tot) = (ref 0, ref 0, ref 0, ref 0, ref 0) in
+  for py = y0 to y1 - 1 do
+    for px = x0 to x1 - 1 do
+      incr tot;
+      let i = px * 4 in
+      if Char.code icon_rows.(py).[i + 3] > 127 then begin
+        incr cnt;
+        sr := !sr + Char.code icon_rows.(py).[i];
+        sg := !sg + Char.code icon_rows.(py).[i + 1];
+        sb := !sb + Char.code icon_rows.(py).[i + 2]
+      end
+    done
+  done;
+  if !cnt * 5 < !tot * 2 then None
+  else
+    let d = float !cnt *. 255. in
+    Some (float !sr /. d, float !sg /. d, float !sb /. d)
 
 let () =
   let n = 28 in
@@ -377,18 +444,17 @@ let () =
     for ix = 0 to n - 1 do
       let u = (float ix +. 0.5) /. float n in
       let v = (float iy +. 0.5) /. float n in
-      match icon_sample u v with
+      match cell_colour n ix iy with
       | None -> ()
       | Some rgb ->
-          let index = iy * 256 + ix * 6 in
-          let depth = sin (float index *. 0.01) *. 0.35 in
+          (* upstream index = image row * 256 + column *)
+          let px = (ix * 256 + 128) / n in
+          let py = ((n - 1 - iy) * 256 + 128) / n in
+          let index = py * 256 + px in
+          let depth = -. sin (float index *. 0.01) *. 0.35 in
           boxc "plastic" rgb
-            ((u -. 0.5) *. 5.12, depth, (v -. 0.5) *. 5.12 +. 0.2)
+            ((u -. 0.5) *. 5.12, depth, (v -. 0.5) *. 5.12)
             (spacing *. 0.82, spacing *. 0.82, spacing *. 0.82)
     done
   done;
   write_all "shader_automatic_instancing"
-;;
-(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
-#use "../../tools/bevy_asset.ml";;
-let () = Bevy_asset.fetch "assets/branding" [("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")]
