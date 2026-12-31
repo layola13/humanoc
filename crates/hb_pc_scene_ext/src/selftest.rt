@@ -5,6 +5,13 @@ use crate::animation::{
     blend_skeletons, slerp_quat, Animation, AnimationKey, AnimationNode,
     Skeleton,
 };
+use crate::batching::{
+    bone_index_stream, cleared_batch_group_id, collect_counts,
+    filter_batchable, index_is_u32, merge_indices, prepare,
+    skin_palette, transform_normal, transform_position,
+    union_aabb, BatchInstanceDesc, BatchManager, BatchObjectType,
+    PrimitiveType,
+};
 use crate::common::{pc_ext_err, PcExtResult};
 use crate::compress::{
     decompress_key, mult_char_to_key, one_char_to_key, prs_from_single,
@@ -387,6 +394,164 @@ pub fn run_all() -> PcExtResult<usize> {
     n += check(
         imm.batch(7, true).unwrap().vertex_count == 0,
         "immediate postRender clears",
+    )?;
+
+    // ---- scene/batching ----
+    let mut mgr = BatchManager::new();
+    let g0 = mgr.add_group(String::from("static"), false, 100.0, None, None)?;
+    let g1 = mgr.add_group(
+        String::from("dyn"),
+        true,
+        10.0,
+        Some(42),
+        Some(vec![0, 1]),
+    )?;
+    n += check(
+        g0 == 0 && g1 == 42
+            && mgr.get_group_by_id(0).unwrap().layers == vec![0]
+            && mgr.get_group_by_name("dyn").unwrap().id == 42
+            && mgr
+                .add_group(String::from("x"), false, 1.0, Some(42), None)
+                .is_err(),
+        "batching group registry + dup loud",
+    )?;
+    n += check(
+        mgr.insert(BatchObjectType::Render, 0, 11)?
+            && !mgr.insert(BatchObjectType::Render, 0, 11)?
+            && mgr.dirty_groups == vec![0]
+            && mgr.remove(BatchObjectType::Render, 0, 11)?
+            && !mgr.remove(BatchObjectType::Render, 0, 11)?
+            && mgr.insert(BatchObjectType::Model, 99, 1).is_err(),
+        "batching insert/remove dedupe + dirty",
+    )?;
+    n += check(
+        cleared_batch_group_id(42, 42) == -1
+            && cleared_batch_group_id(7, 42) == 7
+            && mgr.clone_removed().is_err()
+            && mgr.remove_group(42)? == 0
+            && mgr.remove_group(42).is_err(),
+        "batching removeGroup + cleared id + clone removed",
+    )?;
+    let (dirty, dyn_count) = mgr.update_all_plan();
+    n += check(
+        dirty == vec![0] && dyn_count == 0 && mgr.dirty_groups.is_empty(),
+        "batching updateAll plan",
+    )?;
+
+    let desc = |id: u64, mat: u64, x: f64| BatchInstanceDesc {
+        id,
+        material_id: mat,
+        layer: 0,
+        shader_defs_id: 0,
+        parameters: Vec::new(),
+        stencil: None,
+        scale_sign: 1.0,
+        cast_shadows: true,
+        shadow_cascade_mask: 0xff,
+        vertex_format_hash: 1,
+        indexed: true,
+        vertex_count: 24,
+        aabb_min: [x, 0.0, 0.0],
+        aabb_max: [x + 1.0, 1.0, 1.0],
+        draw_order: 0,
+        visible: true,
+        primitive_type: PrimitiveType::Triangles,
+        primitive_count: 36,
+        has_skin: false,
+        has_morph: false,
+        clipped: false,
+    };
+    let descs = vec![desc(1, 5, 0.0), desc(2, 5, 1.0), desc(3, 6, 2.0)];
+    let lists = prepare(&descs, false, f64::INFINITY, false);
+    n += check(
+        lists == vec![vec![0, 1], vec![2]],
+        "batching prepare material split",
+    )?;
+    // AABB split: maxAabbSize 3 -> half 1.5; 0..2 half=1 ok,
+    // adding third same-material 2..3 -> half 1.5 ok boundary,
+    // fourth 3..4 -> half 2 split
+    let descs2 = vec![
+        desc(1, 5, 0.0),
+        desc(2, 5, 1.0),
+        desc(3, 5, 2.0),
+        desc(4, 5, 3.0),
+    ];
+    n += check(
+        prepare(&descs2, false, 3.0, false)
+            == vec![vec![0, 1, 2], vec![3]],
+        "batching prepare AABB split",
+    )?;
+    // shadow flag + scale sign splits
+    let mut d_shadow = desc(9, 5, 0.0);
+    d_shadow.cast_shadows = false;
+    let mut d_neg = desc(10, 5, 0.0);
+    d_neg.scale_sign = -1.0;
+    n += check(
+        prepare(&[desc(1, 5, 0.0), d_shadow, d_neg], false, f64::INFINITY, false)
+            .len()
+            == 3,
+        "batching prepare shadow/scale splits",
+    )?;
+    // filter: skin excludes whole entity, mixed warns
+    let mut d_skin = desc(11, 5, 0.0);
+    d_skin.has_skin = true;
+    n += check(
+        filter_batchable(&[desc(1, 5, 0.0)]) == (true, false)
+            && filter_batchable(&[desc(1, 5, 0.0), d_skin.clone()])
+                == (false, true)
+            && filter_batchable(&[d_skin]) == (false, false),
+        "batching filter batchable",
+    )?;
+    // counts: invisible skipped, fan quad +6
+    let mut d_fan = desc(12, 5, 0.0);
+    d_fan.indexed = false;
+    d_fan.primitive_type = PrimitiveType::TriFan;
+    d_fan.primitive_count = 4;
+    d_fan.vertex_count = 4;
+    let mut d_hidden = desc(13, 5, 0.0);
+    d_hidden.visible = false;
+    n += check(
+        collect_counts(&[desc(1, 5, 0.0), d_fan, d_hidden])
+            == (28, 42, true)
+            && !index_is_u32(0xffff)
+            && index_is_u32(0x10000),
+        "batching collect counts + index width",
+    )?;
+    let src_a: &[u32] = &[0, 1, 2];
+    let (merged, skipped) = merge_indices(&[
+        (true, PrimitiveType::Triangles, 3, src_a, 0, 3),
+        (true, PrimitiveType::TriFan, 4, &[], 0, 4),
+        (true, PrimitiveType::TriStrip, 5, &[], 0, 5),
+    ]);
+    n += check(
+        merged == vec![0, 1, 2, 3, 4, 6, 5, 6, 4] && skipped == 1,
+        "batching merge indices fan table + skip quirk",
+    )?;
+    n += check(
+        bone_index_stream(&[2, 1]) == vec![0.0, 0.0, 1.0]
+            && union_aabb(&[([0.0; 3], [1.0; 3]), ([-1.0, 0.0, 0.0], [2.0, 1.0, 1.0])])?
+                == ([-1.0, 0.0, 0.0], [2.0, 1.0, 1.0])
+            && union_aabb(&[]).is_err(),
+        "batching bone stream + aabb union",
+    )?;
+    // static transforms: scale (2,1,1) + translate x=10
+    let m: [f64; 16] = [
+        2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        10.0, 0.0, 0.0, 1.0,
+    ];
+    n += check(
+        transform_position(m, [1.0, 2.0, 3.0]) == [12.0, 2.0, 3.0]
+            && transform_normal(m, [1.0, 0.0, 0.0])? == [0.5, 0.0, 0.0]
+            && transform_normal([0.0; 16], [1.0, 0.0, 0.0]).is_err(),
+        "batching static position/normal transforms",
+    )?;
+    let palette = skin_palette(&[m]);
+    n += check(
+        palette.len() == 12
+            && palette[0] == 2.0
+            && palette[3] == 10.0
+            && palette[5] == 1.0,
+        "batching skin palette transpose",
     )?;
 
     Ok(n)
