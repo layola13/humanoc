@@ -45,7 +45,8 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `device.rt` | graphics-device.js | initOptions 默认值、保守 caps、render-state cache（initializeRenderState 默认 CULLFACE_BACK/DepthState() 与 setDrawStates 默认 NOBLEND/NODEPTH/CULLFACE_NONE 两套都转写）、资源注册表 + VRAM 记账、绑定状态、frame 计数、draw 校验+记录、uniform 命名值存储、context lost/restore 全资源传播、destroy |
 | `uniform.rt` | uniform-buffer-format.js / uniform-buffer.js / scope-id.js / scope-space.js / versioned-object.js | UNIFORMTYPE 清单 50 码（GLSL 名/分量数/storage 家族）、UniformFormat（array update type、mat2/mat3 数组 loud）、std140 布局（vec3 按 vec4 对齐、数组 vec4 stride、byteSize 16 对齐）+ packUniforms 排序、UniformBuffer CPU storage typed 写（mat2/mat3 列 padding、bool 存 int32、家族/长度 loud）、ScopeSpace resolve/revision/removeValue、update_from_scope 写 CPU 后 upload loud blocked 计数 |
 | `bind_group.rt` | bind-group-format.js / bind-group.js / view-bind-group-format.js | BindFormat 四类（uniform/storage buffer、texture、storage texture）、visibility 校验、vertex storage 只读规则、multisampled 强制无 sampler + float→unfilterable、substitute white（uSceneDepthMap）/pink、slot 顺序分配（texture+sampler 占 2）、上游 key 形态、BindGroup 赋值/dirty（同值不脏、generation 变化脏、container 变化脏）、scope update 缺纹理 substitute 记录/缺 storage loud、commit 记录 executed=false、view format 排序 + key 缓存 |
-| `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js / scene/shader-lib/glsl/collections/ | 6 个 built-in collection 清单（4 个 device header + shaderChunksGLSL 159 名 + composeChunksGLSL 10 上游名与本地 composeBloomPS 键）、已转写名 get/include 返回真 body、未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填未转写 seeded 名允许）、merge_under 优先级（own include 胜）、#include 递归展开吃真 body（cycle/unknown loud；上游 count 形 `"name, COUNT_DEFINE"` loud blocked）、conditional directive 检测、`transcribed_body`（scene GLSL 名作用域）/ `transcribed_body_in`（collection 作用域）/ `chunk_body_ledger` / `device_header_ledger` 台账 |
+| `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js / scene/shader-lib/glsl/collections/ | 8 个 built-in collection 清单（4 个 device header + shaderChunksGLSL 159 名 + composeChunksGLSL 10 上游名与本地 composeBloomPS 键 + shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名与本地 composeBloomPS 键）、已转写名 get/include 返回真 body、未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填未转写 seeded 名允许）、merge_under 优先级（own include 胜）、#include 递归展开吃真 body（cycle/unknown loud；上游 count 形 `"name, COUNT_DEFINE"` loud blocked）、conditional directive 检测、`transcribed_body`（scene GLSL 名作用域）/ `transcribed_body_in`（collection 作用域）/ `chunk_body_ledger` / `wgsl_chunk_body_ledger` / `device_header_ledger` 台账 |
+| `chunk_bodies_wgsl_common_frag.rt` / `chunk_bodies_wgsl_common_vert.rt` / `chunk_bodies_wgsl_post.rt` | scene/shader-lib/wgsl/chunks/{common,skybox} + render-pass compose + extras bloom wgsl | WGSL 真 body 53 条（common frag 18 + common vert/compute/skybox 15 + tonemapping/compose/bloom 20，含 compose 空钩子 4） |
 | `chunk_bodies_device.rt` | platform/graphics/shader-chunks/{vert,frag,compute} | device header 真 body 14 条（webgl/webgpu GLSL + webgpu WGSL + compute WGSL，(collection,name,body) 三元组防同名串扰） |
 | `chunk_bodies_fog_env.rt` | scene/shader-lib/glsl/chunks/{common,lit,skybox}（MIT） | fog/env/planar 等反射/skybox 真 GLSL body 16 个，逐字转写、每条注上游源文件 |
 | `chunk_bodies_post.rt` | 同上 common/tonemapping + render-pass/compose + extras/effects/bloom/glsl | gamma/encode/decode/tonemapping×9/screenDepth/compose/bloom 真 body 23 个 + compose 空钩子 4 个 |
@@ -59,7 +60,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `chunk_bodies_std_frontend.rt` | 同上 standard/frag | 残余 76 后半：stdDeclaration/stdFrontEnd 真 body 2 个 |
 | `chunk_bodies_internal.rt` | 同上 internal + common | 残余 76 后半：morphPS/VS、msdfPS/VS、pick、reprojectPS/VS、reversibleTonemap 真 body 8 个 |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `selftest_deep.rt` / `main.rt` | — | 218 项自测（含负向探针，深化段拆 selftest_deep 守 1000 行）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `main.rt` | — | 223 项自测（含负向探针，深化段拆 selftest_deep 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -202,8 +203,9 @@ manifest 名序与上游 object 序一致（+ 本地 bloom 键）。
 particle/gsplat 不在本 collection 内亦未转。device header
 14/14 已转写（见上条 11）。scene WGSL 两 collection
 （shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名 +
-本地 composeBloomPS 键 = 173）转写进行中，台账见下
-「WGSL 台账」。真 body 内仍有运行时生成 chunk 的 #include
+本地 composeBloomPS 键 = 173）转写进行中：
+`wgsl_chunk_body_ledger()` = 173/53/4/120（common/post
+批已落地，残余 120 名 get/include loud blocked）。真 body 内仍有运行时生成 chunk 的 #include
 （如 litMainPS 的 varyingsPS/frontendDeclPS/
 frontendCodePS/litShadowMainPS、litMainVS 的 varyingsVS），
 不在 manifest 内，展开到其名 loud unknown，不冒充已备齐
@@ -253,7 +255,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 218
+# => selftest hb_pc_graphics: 223
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
