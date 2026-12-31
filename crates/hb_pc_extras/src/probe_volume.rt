@@ -1,0 +1,418 @@
+// hb_pc_extras probe_volume — PlayCanvas extras/probe-volume
+// (constants 12 + probe-volume 1204 + baker/chunks/shaders
+// rest of 3665 lines) semantic subface: ProbeVolume CPU
+// state/defaults, probe position/cell size, validity /
+// offsets / visibility / lightings storage, serialize +
+// deserialize byte layout (MAGIC 'PCPV' v3, 56-byte header),
+// halfToFloat, texture/uniform plans, PROBESOURCE constants.
+// Residual: baker capture rendering, chunk GLSL/WGSL bodies,
+// GPU texture upload/bind and material chunk replacement
+// BLOCKED/not transcribed; float2Half for visibility uses
+// a local IEEE round-to-nearest-even (upstream FloatPacking
+// in hb_pc_core packing is the shared face). bob traced
+// sole acceptance; probe plans never enter preview/verify.
+
+use crate::errors::{blocked, finite, pc_err, PcExtrasResult};
+
+pub const PROBESOURCE_GBUFFER: &str = "gbuffer";
+pub const PROBESOURCE_SCENE: &str = "scene";
+pub const FLOATS_PER_PROBE: usize = 12;
+pub const PROBE_MAGIC: u32 = 0x5650_4350; // 'PCPV'
+pub const PROBE_VERSION: u32 = 3;
+pub const PROBE_HEADER_SIZE: usize = 56;
+pub const FLAG_VALIDITY: u32 = 1;
+pub const FLAG_OFFSETS: u32 = 2;
+pub const FLAG_VISIBILITY: u32 = 4;
+pub const PROBE_DEFINE: &str = "PROBE_VOLUME";
+
+pub fn half_to_float(half: u16) -> f64 {
+    let sign = if half & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = ((half >> 10) & 0x1f) as i32;
+    let mantissa = (half & 0x3ff) as f64;
+    if exponent == 0 {
+        return sign * mantissa * 2f64.powi(-24);
+    }
+    if exponent == 31 {
+        return if mantissa != 0.0 { f64::NAN } else { sign * f64::INFINITY };
+    }
+    sign * (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15)
+}
+
+pub fn float_to_half(value: f64) -> u16 {
+    let bits = (value as f32).to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 112;
+    let frac = bits & 0x7f_ffff;
+    if exp >= 31 {
+        return sign | 0x7c00 | if frac != 0 { 0x200 } else { 0 };
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = frac | 0x80_0000;
+        let shift = (14 - exp) as u32;
+        let mut half = (m >> shift) as u16;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway || (rem == halfway && half & 1 == 1) {
+            half += 1;
+        }
+        return sign | half;
+    }
+    let mut half = sign | ((exp as u16) << 10) | ((frac >> 13) as u16);
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) {
+        half += 1;
+    }
+    half
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ProbeVolumeState {
+    pub resolution: [u32; 3],
+    pub aabb_min: [f64; 3],
+    pub aabb_max: [f64; 3],
+    /// PIXELFORMAT name; default RGBA16F upstream.
+    pub format: &'static str,
+    pub lightings: Vec<Vec<f64>>,
+    pub active_lighting: usize,
+    pub validity: Vec<u8>,
+    pub offsets: Option<Vec<f64>>,
+    pub visibility: Option<Vec<f64>>,
+    pub visibility_size: u32,
+    pub has_data: bool,
+    pub normal_bias: f64,
+    pub intensity: f64,
+    pub sh_sharpening: bool,
+    pub leak_reduction: bool,
+    pub use_visibility: bool,
+    pub reflection_occlusion: bool,
+    pub blend_distance: f64,
+    pub enabled: bool,
+}
+
+impl ProbeVolumeState {
+    pub fn new(
+        resolution: [u32; 3],
+        aabb_min: [f64; 3],
+        aabb_max: [f64; 3],
+    ) -> PcExtrasResult<ProbeVolumeState> {
+        if resolution[0] == 0 || resolution[1] == 0 || resolution[2] == 0 {
+            return Err(pc_err("ProbeVolume: resolution needs at least one probe on each axis"));
+        }
+        for a in 0..3 {
+            finite(aabb_min[a], "ProbeVolume: non-finite aabb")?;
+            finite(aabb_max[a], "ProbeVolume: non-finite aabb")?;
+            if aabb_max[a] < aabb_min[a] {
+                return Err(pc_err("ProbeVolume: aabb max < min"));
+            }
+        }
+        let count = (resolution[0] * resolution[1] * resolution[2]) as usize;
+        Ok(ProbeVolumeState {
+            resolution,
+            aabb_min,
+            aabb_max,
+            format: "PIXELFORMAT_RGBA16F",
+            lightings: vec![vec![0.0; count * FLOATS_PER_PROBE]],
+            active_lighting: 0,
+            validity: vec![1u8; count],
+            offsets: None,
+            visibility: None,
+            visibility_size: 0,
+            has_data: false,
+            normal_bias: 0.5,
+            intensity: 1.0,
+            sh_sharpening: true,
+            leak_reduction: true,
+            use_visibility: true,
+            reflection_occlusion: true,
+            blend_distance: 1.0,
+            enabled: true,
+        })
+    }
+
+    pub fn probe_count(&self) -> usize {
+        (self.resolution[0] * self.resolution[1] * self.resolution[2]) as usize
+    }
+
+    pub fn lighting_count(&self) -> usize {
+        self.lightings.len()
+    }
+
+    pub fn set_active_lighting(&mut self, value: usize) -> PcExtrasResult<()> {
+        if value >= self.lightings.len() {
+            return Err(pc_err("ProbeVolume.activeLighting: no such lighting"));
+        }
+        self.active_lighting = value;
+        Ok(())
+    }
+
+    pub fn get_data(&self, index: usize) -> PcExtrasResult<&Vec<f64>> {
+        self.lightings
+            .get(index)
+            .ok_or_else(|| pc_err("ProbeVolume.getData: no such lighting"))
+    }
+
+    pub fn set_data(&mut self, data: Vec<f64>, index: usize) -> PcExtrasResult<()> {
+        if data.len() != self.probe_count() * FLOATS_PER_PROBE {
+            return Err(pc_err("ProbeVolume.setData: length != probeCount*12"));
+        }
+        if index == self.lightings.len() {
+            self.lightings.push(data);
+        } else if index < self.lightings.len() {
+            self.lightings[index] = data;
+        } else {
+            return Err(pc_err("ProbeVolume.setData: lighting index gap"));
+        }
+        self.has_data = true;
+        Ok(())
+    }
+
+    pub fn set_validity(&mut self, validity: Vec<u8>) -> PcExtrasResult<()> {
+        if validity.len() != self.probe_count() {
+            return Err(pc_err("ProbeVolume.setValidity: length != probeCount"));
+        }
+        self.validity = validity;
+        Ok(())
+    }
+
+    pub fn set_offsets(&mut self, offsets: Option<Vec<f64>>) -> PcExtrasResult<()> {
+        if let Some(o) = &offsets {
+            if o.len() != self.probe_count() * 3 {
+                return Err(pc_err("ProbeVolume.setOffsets: length != probeCount*3"));
+            }
+        }
+        self.offsets = offsets;
+        Ok(())
+    }
+
+    pub fn set_visibility(&mut self, data: Option<Vec<f64>>, size: u32) -> PcExtrasResult<()> {
+        match data {
+            Some(d) => {
+                let expect = self.probe_count() * (size as usize) * (size as usize) * 2;
+                if size == 0 || d.len() != expect {
+                    return Err(pc_err("ProbeVolume.setVisibility: length != probeCount*size*size*2"));
+                }
+                self.visibility = Some(d);
+                self.visibility_size = size;
+            }
+            None => {
+                self.visibility = None;
+                self.visibility_size = 0;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn invalid_probe_count(&self) -> usize {
+        self.validity.iter().filter(|v| **v == 0).count()
+    }
+
+    /// getProbePosition: cell centers, x fastest.
+    pub fn probe_position(&self, index: usize) -> PcExtrasResult<[f64; 3]> {
+        if index >= self.probe_count() {
+            return Err(pc_err("ProbeVolume.getProbePosition: index out of range"));
+        }
+        let [nx, ny, nz] = self.resolution;
+        let ix = index % nx as usize;
+        let iy = (index / nx as usize) % ny as usize;
+        let iz = index / (nx as usize * ny as usize);
+        let idx = [ix, iy, iz];
+        let n = [nx, ny, nz];
+        let mut out = [0.0; 3];
+        for a in 0..3 {
+            out[a] = self.aabb_min[a]
+                + (self.aabb_max[a] - self.aabb_min[a]) * (idx[a] as f64 + 0.5) / n[a] as f64;
+        }
+        Ok(out)
+    }
+
+    pub fn cell_size(&self) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for a in 0..3 {
+            out[a] = (self.aabb_max[a] - self.aabb_min[a]) / self.resolution[a] as f64;
+        }
+        out
+    }
+
+    /// Probe texture plan: nx × ny × (nz*3) volume, linear,
+    /// clamp, no mips; validity texture nx×ny×nz RGBA8
+    /// nearest. Creation/upload BLOCKED.
+    pub fn texture_plan(&self) -> ProbeTexturePlan {
+        ProbeTexturePlan {
+            width: self.resolution[0],
+            height: self.resolution[1],
+            depth: self.resolution[2] * 3,
+            format: self.format,
+            validity_format: "PIXELFORMAT_RGBA8",
+            mipmaps: false,
+        }
+    }
+
+    /// 8-bit L0 scale: max over data[i] for i step 4 (L0 of
+    /// each channel group upstream), floored at 1e-6.
+    pub fn l0_scale_8bit(&self) -> f64 {
+        let data = &self.lightings[self.active_lighting];
+        let mut max_l0 = 0.0f64;
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] > max_l0 {
+                max_l0 = data[i];
+            }
+            i += 4;
+        }
+        max_l0.max(1e-6)
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let count = self.probe_count();
+        let validity_bytes = (count + 3) / 4 * 4;
+        let offsets_bytes = self.offsets.as_ref().map(|o| o.len() * 4).unwrap_or(0);
+        let visibility_bytes = self.visibility.as_ref().map(|v| 4 + v.len() * 2).unwrap_or(0);
+        let lighting_bytes = count * FLOATS_PER_PROBE * 4;
+        let total = PROBE_HEADER_SIZE + validity_bytes + offsets_bytes
+            + visibility_bytes + lighting_bytes * self.lightings.len();
+        let mut out = vec![0u8; total];
+        let put_u32 = |out: &mut Vec<u8>, at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_f32 = |out: &mut Vec<u8>, at: usize, v: f64| {
+            out[at..at + 4].copy_from_slice(&(v as f32).to_bits().to_le_bytes());
+        };
+        put_u32(&mut out, 0, PROBE_MAGIC);
+        put_u32(&mut out, 4, PROBE_VERSION);
+        for a in 0..3 {
+            put_u32(&mut out, 8 + a * 4, self.resolution[a]);
+        }
+        for a in 0..3 {
+            put_f32(&mut out, 20 + a * 4, self.aabb_min[a]);
+            put_f32(&mut out, 32 + a * 4, self.aabb_max[a]);
+        }
+        put_u32(&mut out, 44, FLOATS_PER_PROBE as u32);
+        let mut flags = FLAG_VALIDITY;
+        if self.offsets.is_some() {
+            flags |= FLAG_OFFSETS;
+        }
+        if self.visibility.is_some() {
+            flags |= FLAG_VISIBILITY;
+        }
+        put_u32(&mut out, 48, flags);
+        put_u32(&mut out, 52, self.lightings.len() as u32);
+        let mut offset = PROBE_HEADER_SIZE;
+        out[offset..offset + count].copy_from_slice(&self.validity);
+        offset += validity_bytes;
+        if let Some(offsets) = &self.offsets {
+            for (i, v) in offsets.iter().enumerate() {
+                put_f32(&mut out, offset + i * 4, *v);
+            }
+            offset += offsets_bytes;
+        }
+        if let Some(vis) = &self.visibility {
+            put_u32(&mut out, offset, self.visibility_size);
+            for (i, v) in vis.iter().enumerate() {
+                let h = float_to_half(*v);
+                out[offset + 4 + i * 2..offset + 6 + i * 2]
+                    .copy_from_slice(&h.to_le_bytes());
+            }
+            offset += visibility_bytes;
+        }
+        for lighting in self.lightings.iter() {
+            for (i, v) in lighting.iter().enumerate() {
+                put_f32(&mut out, offset + i * 4, *v);
+            }
+            offset += lighting_bytes;
+        }
+        out
+    }
+
+    pub fn deserialize(buffer: &[u8]) -> PcExtrasResult<ProbeVolumeState> {
+        if buffer.len() < PROBE_HEADER_SIZE {
+            return Err(pc_err("ProbeVolume.deserialize: buffer shorter than header"));
+        }
+        let get_u32 = |at: usize| -> u32 {
+            u32::from_le_bytes([buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]])
+        };
+        let get_f32 = |at: usize| -> f64 {
+            f32::from_bits(get_u32(at)) as f64
+        };
+        if get_u32(0) != PROBE_MAGIC || get_u32(4) != PROBE_VERSION {
+            return Err(pc_err("ProbeVolume.deserialize: unknown data"));
+        }
+        if get_u32(44) != FLOATS_PER_PROBE as u32 {
+            return Err(pc_err("ProbeVolume.deserialize: unsupported probe data"));
+        }
+        let resolution = [get_u32(8), get_u32(12), get_u32(16)];
+        let min = [get_f32(20), get_f32(24), get_f32(28)];
+        let max = [get_f32(32), get_f32(36), get_f32(40)];
+        let flags = get_u32(48);
+        let lighting_count = get_u32(52) as usize;
+        if lighting_count < 1 {
+            return Err(pc_err("ProbeVolume.deserialize: the data has no lighting"));
+        }
+        let mut volume = ProbeVolumeState::new(resolution, min, max)?;
+        let count = volume.probe_count();
+        let mut offset = PROBE_HEADER_SIZE;
+        let need = |offset: usize, bytes: usize| -> PcExtrasResult<()> {
+            if offset + bytes > buffer.len() {
+                Err(pc_err("ProbeVolume.deserialize: truncated buffer"))
+            } else {
+                Ok(())
+            }
+        };
+        if flags & FLAG_VALIDITY != 0 {
+            need(offset, count)?;
+            volume.set_validity(buffer[offset..offset + count].to_vec())?;
+            offset += (count + 3) / 4 * 4;
+        }
+        if flags & FLAG_OFFSETS != 0 {
+            need(offset, count * 3 * 4)?;
+            let mut offsets = Vec::new();
+            for i in 0..count * 3 {
+                offsets.push(get_f32(offset + i * 4));
+            }
+            volume.set_offsets(Some(offsets))?;
+            offset += count * 3 * 4;
+        }
+        if flags & FLAG_VISIBILITY != 0 {
+            need(offset, 4)?;
+            let size = get_u32(offset);
+            let halves = count * (size as usize) * (size as usize) * 2;
+            need(offset + 4, halves * 2)?;
+            let mut data = Vec::new();
+            for i in 0..halves {
+                let h = u16::from_le_bytes([
+                    buffer[offset + 4 + i * 2],
+                    buffer[offset + 5 + i * 2],
+                ]);
+                data.push(half_to_float(h));
+            }
+            volume.set_visibility(Some(data), size)?;
+            offset += 4 + halves * 2;
+        }
+        for i in 0..lighting_count {
+            need(offset, count * FLOATS_PER_PROBE * 4)?;
+            let mut data = Vec::new();
+            for j in 0..count * FLOATS_PER_PROBE {
+                data.push(get_f32(offset + j * 4));
+            }
+            volume.set_data(data, i)?;
+            offset += count * FLOATS_PER_PROBE * 4;
+        }
+        Ok(volume)
+    }
+
+    pub fn bake(&self) -> PcExtrasResult<()> {
+        Err(blocked("ProbeVolumeBaker capture rendering"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeTexturePlan {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub format: &'static str,
+    pub validity_format: &'static str,
+    pub mipmaps: bool,
+}

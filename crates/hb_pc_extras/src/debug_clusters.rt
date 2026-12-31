@@ -1,0 +1,213 @@
+// hb_pc_extras debug_clusters — PlayCanvas extras/debug
+// (world-clusters-debug.js, 318 lines) semantic subface:
+// cluster cell grid line plan + occupied-cell cube plan with
+// upstream colors/index winding, pure CPU. Residual: the
+// live app 'update' hook, drawLineArrays and Mesh/MeshInstance
+// GPU submission are BLOCKED (no device face here); layer
+// set/hide/destroy lifecycle is modelled as state only.
+// bob traced sole acceptance; debug plans never enter
+// preview/verify.
+
+use crate::errors::{blocked, pc_err, PcExtrasResult};
+
+/// Upstream gridColor = Color(0.3, 0.3, 0.3) (alpha 1).
+pub const GRID_COLOR: [f64; 4] = [0.3, 0.3, 0.3, 1.0];
+/// colorLow = Vec3(1,1,1), colorHigh = Vec3(40,0,0): cell
+/// color = lerp(low, high, count/limit).round() per channel.
+pub const COLOR_LOW: [f64; 3] = [1.0, 1.0, 1.0];
+pub const COLOR_HIGH: [f64; 3] = [40.0, 0.0, 0.0];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClusterGrid {
+    pub cells: [u32; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_delta: [f64; 3],
+}
+
+impl ClusterGrid {
+    pub fn validate(&self) -> PcExtrasResult<()> {
+        if self.cells[0] == 0 || self.cells[1] == 0 || self.cells[2] == 0 {
+            return Err(pc_err("WorldClustersDebug: cells must be >= 1 per axis"));
+        }
+        for a in 0..3 {
+            if !self.bounds_min[a].is_finite() || !self.bounds_delta[a].is_finite() {
+                return Err(pc_err("WorldClustersDebug: non-finite bounds"));
+            }
+        }
+        Ok(())
+    }
+
+    /// cellStep = boundsDelta / cells (upstream div).
+    pub fn step(&self) -> [f64; 3] {
+        [
+            self.bounds_delta[0] / self.cells[0] as f64,
+            self.bounds_delta[1] / self.cells[1] as f64,
+            self.bounds_delta[2] / self.cells[2] as f64,
+        ]
+    }
+
+    pub fn cell_count(&self) -> usize {
+        (self.cells[0] * self.cells[1] * self.cells[2]) as usize
+    }
+
+    /// counts index upstream: x + cells.x * (z + y * cells.z).
+    pub fn count_index(&self, x: u32, y: u32, z: u32) -> usize {
+        (x + self.cells[0] * (z + y * self.cells[2])) as usize
+    }
+}
+
+/// Grid line segments exactly in upstream _renderGrid order:
+/// x-slices (z lines then y lines), then y-slices (z lines).
+/// Returns packed xyz pairs (6 floats per segment).
+pub fn grid_line_positions(g: &ClusterGrid) -> PcExtrasResult<Vec<f64>> {
+    g.validate()?;
+    let step = g.step();
+    let min = g.bounds_min;
+    let max = [
+        min[0] + step[0] * g.cells[0] as f64,
+        min[1] + step[1] * g.cells[1] as f64,
+        min[2] + step[2] * g.cells[2] as f64,
+    ];
+    let mut out: Vec<f64> = Vec::new();
+    for a in 0..=g.cells[0] {
+        let x = min[0] + a as f64 * step[0];
+        for b in 0..=g.cells[2] {
+            let z = min[2] + b as f64 * step[2];
+            out.extend_from_slice(&[x, min[1], z, x, max[1], z]);
+        }
+        for b in 0..=g.cells[1] {
+            let y = min[1] + b as f64 * step[1];
+            out.extend_from_slice(&[x, y, min[2], x, y, max[2]]);
+        }
+    }
+    for a in 0..=g.cells[1] {
+        let y = min[1] + a as f64 * step[1];
+        for b in 0..=g.cells[2] {
+            let z = min[2] + b as f64 * step[2];
+            out.extend_from_slice(&[min[0], y, z, max[0], y, z]);
+        }
+    }
+    Ok(out)
+}
+
+/// Cell color: lerp(COLOR_LOW, COLOR_HIGH, count/limit)
+/// rounded per channel, alpha 1 (upstream cellColor.round()).
+pub fn cell_color(count: u32, limit: u32) -> PcExtrasResult<[f64; 4]> {
+    if limit == 0 {
+        return Err(pc_err("WorldClustersDebug: maxCellLightCount must be > 0"));
+    }
+    let t = count as f64 / limit as f64;
+    let mut c = [0.0; 4];
+    for a in 0..3 {
+        c[a] = (COLOR_LOW[a] + (COLOR_HIGH[a] - COLOR_LOW[a]) * t).round();
+    }
+    c[3] = 1.0;
+    Ok(c)
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct CellCubePlan {
+    pub positions: Vec<f64>,
+    pub colors: Vec<f64>,
+    pub indices: Vec<u32>,
+    pub cubes: usize,
+}
+
+/// Occupied-cell cubes in upstream x,z,y loop order with its
+/// 8-vertex layout and 36-index winding (back/front/top/
+/// bottom/right/left). Counts length must equal cell_count.
+pub fn cell_cube_plan(
+    g: &ClusterGrid,
+    counts: &[u32],
+    limit: u32,
+) -> PcExtrasResult<CellCubePlan> {
+    g.validate()?;
+    if counts.len() != g.cell_count() {
+        return Err(pc_err("WorldClustersDebug: counts length != cells product"));
+    }
+    if limit == 0 {
+        return Err(pc_err("WorldClustersDebug: maxCellLightCount must be > 0"));
+    }
+    let step = g.step();
+    let min = g.bounds_min;
+    let mut plan = CellCubePlan {
+        positions: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        cubes: 0,
+    };
+    for x in 0..g.cells[0] {
+        for z in 0..g.cells[2] {
+            for y in 0..g.cells[1] {
+                let count = counts[g.count_index(x, y, z)];
+                if count == 0 {
+                    continue;
+                }
+                let lo = [
+                    min[0] + step[0] * x as f64,
+                    min[1] + step[1] * y as f64,
+                    min[2] + step[2] * z as f64,
+                ];
+                let hi = [lo[0] + step[0], lo[1] + step[1], lo[2] + step[2]];
+                let verts: [[f64; 3]; 8] = [
+                    [lo[0], lo[1], hi[2]],
+                    [hi[0], lo[1], hi[2]],
+                    [hi[0], hi[1], hi[2]],
+                    [lo[0], hi[1], hi[2]],
+                    [hi[0], lo[1], lo[2]],
+                    [lo[0], lo[1], lo[2]],
+                    [lo[0], hi[1], lo[2]],
+                    [hi[0], hi[1], lo[2]],
+                ];
+                for v in verts.iter() {
+                    plan.positions.extend_from_slice(v);
+                }
+                let c = cell_color(count, limit)?;
+                for _ in 0..8 {
+                    plan.colors.extend_from_slice(&c);
+                }
+                let i = (plan.cubes * 8) as u32;
+                let idx: [u32; 36] = [
+                    i, i + 1, i + 3, i + 3, i + 1, i + 2,
+                    i + 4, i + 5, i + 7, i + 7, i + 5, i + 6,
+                    i + 3, i + 2, i + 6, i + 2, i + 7, i + 6,
+                    i + 1, i, i + 4, i, i + 5, i + 4,
+                    i + 1, i + 4, i + 2, i + 4, i + 7, i + 2,
+                    i + 5, i, i + 6, i, i + 3, i + 6,
+                ];
+                plan.indices.extend_from_slice(&idx);
+                plan.cubes += 1;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Lifecycle state: layer set (None hides cells upstream),
+/// destroy clears layer. GPU draw itself is loud BLOCKED.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldClustersDebugState {
+    pub has_layer: bool,
+    pub cells_visible: bool,
+    pub destroyed: bool,
+}
+
+impl WorldClustersDebugState {
+    pub fn new() -> Self {
+        WorldClustersDebugState { has_layer: false, cells_visible: false, destroyed: false }
+    }
+    pub fn set_layer(&mut self, present: bool) {
+        self.has_layer = present;
+        if !present {
+            self.cells_visible = false;
+        }
+    }
+    pub fn destroy(&mut self) {
+        self.has_layer = false;
+        self.cells_visible = false;
+        self.destroyed = true;
+    }
+    pub fn draw(&self) -> PcExtrasResult<()> {
+        Err(blocked("WorldClustersDebug drawLineArrays/MeshInstance"))
+    }
+}

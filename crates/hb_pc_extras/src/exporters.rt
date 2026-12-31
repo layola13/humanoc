@@ -1,0 +1,260 @@
+// hb_pc_extras exporters — PlayCanvas extras/exporters
+// (core 212 + gltf 1301 + usdz 615 lines) semantic subface:
+// CoreExporter.calcTextureSize, glTF mapping tables
+// (index/component/accessor/semantic/filter/wrap), padded
+// buffer + GLB container plan/build over caller-supplied
+// JSON/binary bytes, texture-semantic list, USDZ file-id
+// scheme + material map table. Residual: scene traversal
+// (collectResources/writeNodes/Meshes/Materials/Skins),
+// canvas texture conversion/readback, skinning, USD
+// templates and zip packaging are NOT copied — build()
+// over a live entity is BLOCKED; only the pure byte/table
+// layer below is claimed. bob traced sole acceptance;
+// GLB remains the default export form in this repo.
+
+use crate::errors::{blocked, pc_err, PcExtrasResult};
+
+pub const GLB_MAGIC: u32 = 0x4654_6c67; // 'glTF'
+pub const GLB_VERSION: u32 = 2;
+pub const ARRAY_BUFFER: u32 = 34962;
+pub const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+pub const GLTF_GENERATOR: &str = "PlayCanvas GltfExporter";
+pub const GLTF_ASSET_VERSION: &str = "2.0";
+
+/// calcTextureSize: scale = min(max/max(w,h), 1), round.
+pub fn calc_texture_size(
+    width: u32,
+    height: u32,
+    max_texture_size: Option<u32>,
+) -> PcExtrasResult<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return Err(pc_err("CoreExporter.calcTextureSize: size must be > 0"));
+    }
+    match max_texture_size {
+        None => Ok((width, height)),
+        Some(max) => {
+            if max == 0 {
+                return Err(pc_err("CoreExporter.calcTextureSize: maxTextureSize must be > 0"));
+            }
+            let scale = (max as f64 / width.max(height) as f64).min(1.0);
+            Ok((
+                (width as f64 * scale).round() as u32,
+                (height as f64 * scale).round() as u32,
+            ))
+        }
+    }
+}
+
+/// isCanvasTransparent CPU form: any alpha byte < 255 in
+/// RGBA8 pixels (canvas readback itself BLOCKED).
+pub fn rgba_has_transparency(pixels: &[u8]) -> PcExtrasResult<bool> {
+    if pixels.len() % 4 != 0 {
+        return Err(pc_err("isCanvasTransparent: pixel bytes must be RGBA quads"));
+    }
+    let mut i = 3;
+    while i < pixels.len() {
+        if pixels[i] < 255 {
+            return Ok(true);
+        }
+        i += 4;
+    }
+    Ok(false)
+}
+
+pub fn index_component_type(index_format: &str) -> u32 {
+    match index_format {
+        "INDEXFORMAT_UINT8" => 5121,
+        "INDEXFORMAT_UINT16" => 5123,
+        "INDEXFORMAT_UINT32" => 5125,
+        _ => 0,
+    }
+}
+
+pub fn component_type(data_type: &str) -> u32 {
+    match data_type {
+        "TYPE_INT8" => 5120,
+        "TYPE_UINT8" => 5121,
+        "TYPE_INT16" => 5122,
+        "TYPE_UINT16" => 5123,
+        "TYPE_INT32" => 5124,
+        "TYPE_UINT32" => 5125,
+        "TYPE_FLOAT32" => 5126,
+        _ => 0,
+    }
+}
+
+pub fn accessor_type(component_count: u32) -> &'static str {
+    match component_count {
+        1 => "SCALAR",
+        2 => "VEC2",
+        3 => "VEC3",
+        4 => "VEC4",
+        _ => "",
+    }
+}
+
+pub fn gltf_semantic(engine_semantic: &str) -> &'static str {
+    match engine_semantic {
+        "SEMANTIC_POSITION" => "POSITION",
+        "SEMANTIC_NORMAL" => "NORMAL",
+        "SEMANTIC_TANGENT" => "TANGENT",
+        "SEMANTIC_COLOR" => "COLOR_0",
+        "SEMANTIC_BLENDINDICES" => "JOINTS_0",
+        "SEMANTIC_BLENDWEIGHT" => "WEIGHTS_0",
+        "SEMANTIC_TEXCOORD0" => "TEXCOORD_0",
+        "SEMANTIC_TEXCOORD1" => "TEXCOORD_1",
+        "SEMANTIC_TEXCOORD2" => "TEXCOORD_2",
+        "SEMANTIC_TEXCOORD3" => "TEXCOORD_3",
+        "SEMANTIC_TEXCOORD4" => "TEXCOORD_4",
+        "SEMANTIC_TEXCOORD5" => "TEXCOORD_5",
+        "SEMANTIC_TEXCOORD6" => "TEXCOORD_6",
+        "SEMANTIC_TEXCOORD7" => "TEXCOORD_7",
+        _ => "",
+    }
+}
+
+pub fn gltf_filter(filter: &str) -> u32 {
+    match filter {
+        "FILTER_NEAREST" => 9728,
+        "FILTER_LINEAR" => 9729,
+        "FILTER_NEAREST_MIPMAP_NEAREST" => 9984,
+        "FILTER_LINEAR_MIPMAP_NEAREST" => 9985,
+        "FILTER_NEAREST_MIPMAP_LINEAR" => 9986,
+        "FILTER_LINEAR_MIPMAP_LINEAR" => 9987,
+        _ => 0,
+    }
+}
+
+pub fn gltf_wrap(wrap: &str) -> u32 {
+    match wrap {
+        "ADDRESS_CLAMP_TO_EDGE" => 33071,
+        "ADDRESS_MIRRORED_REPEAT" => 33648,
+        "ADDRESS_REPEAT" => 10497,
+        _ => 0,
+    }
+}
+
+/// getPaddedArrayBuffer: roundUp(len, 4), pad byte fill.
+pub fn padded_buffer(data: &[u8], padding_byte: u8) -> Vec<u8> {
+    let padded = (data.len() + 3) & !3;
+    let mut out = vec![padding_byte; padded];
+    out[0..data.len()].copy_from_slice(data);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlbPlan {
+    pub total_length: usize,
+    pub json_chunk_length: usize,
+    pub json_padding: usize,
+    pub binary_chunk_length: usize,
+}
+
+/// build() container arithmetic: 12 header + 8 JSON header +
+/// JSON + space padding to 4; optional BIN chunk (buffers
+/// each roundUp(total+len, 4) accumulated upstream).
+pub fn glb_plan(json_len: usize, buffer_lengths: &[usize]) -> GlbPlan {
+    let json_padding = (4 - (json_len & 3)) & 3;
+    let mut binary = 0usize;
+    for len in buffer_lengths {
+        binary = (binary + len + 3) & !3;
+    }
+    let mut total = 12 + 8 + json_len + json_padding;
+    if binary > 0 {
+        total += 8 + binary;
+    }
+    GlbPlan {
+        total_length: total,
+        json_chunk_length: json_len + json_padding,
+        json_padding,
+        binary_chunk_length: binary,
+    }
+}
+
+/// Assemble GLB bytes from caller JSON + concatenated binary
+/// payload (already the buffers' bytes). JSON pads with
+/// 0x20, BIN pads with 0x00 (glTF spec, upstream build()).
+pub fn build_glb(json: &[u8], binary: &[u8]) -> PcExtrasResult<Vec<u8>> {
+    if json.is_empty() {
+        return Err(pc_err("GltfExporter.build: empty JSON chunk"));
+    }
+    let lens: Vec<usize> = if binary.is_empty() { Vec::new() } else { vec![binary.len()] };
+    let plan = glb_plan(json.len(), &lens);
+    let mut out: Vec<u8> = Vec::new();
+    let push_u32 = |out: &mut Vec<u8>, v: u32| {
+        out.extend_from_slice(&v.to_le_bytes());
+    };
+    push_u32(&mut out, GLB_MAGIC);
+    push_u32(&mut out, GLB_VERSION);
+    push_u32(&mut out, plan.total_length as u32);
+    push_u32(&mut out, plan.json_chunk_length as u32);
+    push_u32(&mut out, 0x4e4f_534a); // 'JSON'
+    out.extend_from_slice(json);
+    for _ in 0..plan.json_padding {
+        out.push(0x20);
+    }
+    if plan.binary_chunk_length > 0 {
+        push_u32(&mut out, plan.binary_chunk_length as u32);
+        push_u32(&mut out, 0x004e_4942); // 'BIN\0'
+        out.extend_from_slice(binary);
+        for _ in binary.len()..plan.binary_chunk_length {
+            out.push(0);
+        }
+    }
+    if out.len() != plan.total_length {
+        return Err(pc_err("GltfExporter.build: GLB length mismatch"));
+    }
+    Ok(out)
+}
+
+/// buildJson skeleton facts: asset version/generator, scene 0
+/// with root node 0; empty images/samplers/textures deleted.
+pub fn gltf_json_skeleton(has_images: bool, has_samplers: bool, has_textures: bool) -> Vec<&'static str> {
+    let mut keys = vec!["asset", "scenes", "scene"];
+    if has_images {
+        keys.push("images");
+    }
+    if has_samplers {
+        keys.push("samplers");
+    }
+    if has_textures {
+        keys.push("textures");
+    }
+    keys
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExportOptions {
+    pub max_texture_size: Option<u32>,
+    /// GltfExporter only: strip unused vertex attributes.
+    pub strip_unused_attributes: bool,
+}
+
+impl ExportOptions {
+    pub fn defaults() -> ExportOptions {
+        ExportOptions { max_texture_size: None, strip_unused_attributes: false }
+    }
+}
+
+/// USDZ getFileIds scheme: category/name/ref.extension with
+/// usda default extension (upstream addFile registry key).
+pub fn usdz_file_id(category: &str, name: &str, reference: &str, extension: &str) -> String {
+    format!("{}/{}/{}.{}", category, name, reference, extension)
+}
+
+/// USDZ buildMaterial map table (map, usd type, input name):
+/// diffuse/opacity/normal/emissive/ao always; metalness only
+/// metalness workflow; gloss exported as roughness.
+pub const USDZ_MATERIAL_MAPS: &[(&str, &str, &str)] = &[
+    ("diffuseMap", "color3f", "diffuseColor"),
+    ("opacityMap", "float", "opacity"),
+    ("normalMap", "normal3f", "normal"),
+    ("emissiveMap", "color3f", "emissiveColor"),
+    ("aoMap", "float", "occlusion"),
+    ("metalnessMap", "float", "metallic"),
+    ("glossMap", "float", "roughness"),
+];
+
+pub fn exporter_build_entity() -> PcExtrasResult<()> {
+    Err(blocked("Gltf/UsdzExporter.build over live entity hierarchy + canvas textures"))
+}

@@ -1,0 +1,268 @@
+// hb_pc_extras fw_graphics — PlayCanvas framework/graphics
+// (picker 550 + primitive-cache 91 + render-pass-picker 211
+// + scene-depth-reader 560 = 1412 lines) semantic subface:
+// Picker rect sanitizing/flipping, RGBA8 index decode +
+// dedup selection, depth-bit float decode, world-point NDC
+// math, render-target plan (pick/pick-depth RGBA8, clear
+// white/depth 1, WebGPU sync-read refusal); primitive-cache
+// shape table with upstream area values + cache semantics;
+// depth-reader validity rule. Residual: RenderPassPicker
+// GPU pass, texture readback, SceneDepthReader shader/
+// hooks BLOCKED/not transcribed. bob traced sole
+// acceptance; picking plans never enter preview/verify.
+
+use crate::errors::{blocked, pc_err, PcExtrasResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickerRect {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    v.max(lo).min(hi)
+}
+
+/// sanitizeRect: floor+clamp origin into buffer, size at
+/// least 1 and clipped to remaining extent.
+pub fn sanitize_rect(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    buffer_width: i64,
+    buffer_height: i64,
+) -> PcExtrasResult<PickerRect> {
+    if buffer_width < 1 || buffer_height < 1 {
+        return Err(pc_err("Picker.sanitizeRect: empty render target"));
+    }
+    let x = clamp_i64(x.floor() as i64, 0, buffer_width - 1);
+    let y = clamp_i64(y.floor() as i64, 0, buffer_height - 1);
+    let width = ((width.max(1.0)).floor() as i64).min(buffer_width - x);
+    let height = ((height.max(1.0)).floor() as i64).min(buffer_height - y);
+    Ok(PickerRect { x, y, width, height })
+}
+
+/// _sanitizeFlippedRect (WebGL readback flip).
+pub fn sanitize_flipped_rect(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    buffer_width: i64,
+    buffer_height: i64,
+) -> PcExtrasResult<PickerRect> {
+    let mut rect = sanitize_rect(x, y, width, height, buffer_width, buffer_height)?;
+    rect.y = buffer_height - (rect.y + rect.height);
+    Ok(rect)
+}
+
+/// decodePixels: index = a<<24|r<<16|g<<8|b, white
+/// 0xFFFFFFFF = no selection, dedup via set preserving
+/// first-seen order, unmapped (null) entries dropped,
+/// invalid device -> empty selection.
+pub fn decode_pixels(
+    pixels: &[u8],
+    mapping: &[(u32, u32)],
+    device_valid: bool,
+) -> PcExtrasResult<Vec<u32>> {
+    if pixels.len() % 4 != 0 {
+        return Err(pc_err("Picker.decodePixels: pixels must be RGBA quads"));
+    }
+    let mut selection: Vec<u32> = Vec::new();
+    if !device_valid {
+        return Ok(selection);
+    }
+    let mut i = 0;
+    while i < pixels.len() {
+        let (r, g, b, a) = (
+            pixels[i] as u32,
+            pixels[i + 1] as u32,
+            pixels[i + 2] as u32,
+            pixels[i + 3] as u32,
+        );
+        let index = (a << 24) | (r << 16) | (g << 8) | b;
+        if index != 0xffff_ffff {
+            if let Some((_, id)) = mapping.iter().find(|(k, _)| *k == index) {
+                if !selection.contains(id) {
+                    selection.push(*id);
+                }
+            }
+        }
+        i += 4;
+    }
+    Ok(selection)
+}
+
+/// getPointDepthAsync decode: bits = r<<24|g<<16|b<<8|a,
+/// white = null, else reinterpret as f32.
+pub fn decode_depth_pixel(pixel: [u8; 4]) -> Option<f64> {
+    let bits = ((pixel[0] as u32) << 24)
+        | ((pixel[1] as u32) << 16)
+        | ((pixel[2] as u32) << 8)
+        | (pixel[3] as u32);
+    if bits == 0xffff_ffff {
+        None
+    } else {
+        Some(f32::from_bits(bits) as f64)
+    }
+}
+
+/// getWorldPointAsync NDC step: linear depth -> NDC depth
+/// (ortho identity; perspective far*d/(d*(far-near)+near)),
+/// pixel-center device coords. Inverse view-proj transform
+/// is caller math (hb_math), not copied here.
+pub fn world_point_ndc(
+    x: f64,
+    y: f64,
+    width: i64,
+    height: i64,
+    linear_depth: f64,
+    near: f64,
+    far: f64,
+    orthographic: bool,
+) -> PcExtrasResult<[f64; 3]> {
+    if width < 1 || height < 1 {
+        return Err(pc_err("Picker.getWorldPointAsync: empty picker"));
+    }
+    let ndc_depth = if orthographic {
+        linear_depth
+    } else {
+        far * linear_depth / (linear_depth * (far - near) + near)
+    };
+    let pixel_x = clamp_i64(x.floor() as i64, 0, width - 1) as f64 + 0.5;
+    let pixel_y = clamp_i64(y.floor() as i64, 0, height - 1) as f64 + 0.5;
+    Ok([
+        (pixel_x / width as f64) * 2.0 - 1.0,
+        (1.0 - pixel_y / height as f64) * 2.0 - 1.0,
+        ndc_depth * 2.0 - 1.0,
+    ])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickerPlan {
+    pub width: i64,
+    pub height: i64,
+    pub depth: bool,
+    pub color_buffer_name: &'static str,
+    pub depth_buffer_name: Option<&'static str>,
+    pub format: &'static str,
+    pub clear_color: [f64; 4],
+    pub clear_depth: f64,
+}
+
+pub fn picker_plan(width: f64, height: f64, depth: bool) -> PickerPlan {
+    PickerPlan {
+        width: width.floor() as i64,
+        height: height.floor() as i64,
+        depth,
+        color_buffer_name: "pick",
+        depth_buffer_name: if depth { Some("pick-depth") } else { None },
+        format: "PIXELFORMAT_RGBA8",
+        clear_color: [1.0, 1.0, 1.0, 1.0],
+        clear_depth: 1.0,
+    }
+}
+
+/// getSelection sync path is WebGPU-refused upstream
+/// (errorOnce + []); modelled loud instead of silent [].
+pub fn picker_sync_selection(is_webgpu: bool) -> PcExtrasResult<()> {
+    if is_webgpu {
+        Err(pc_err("Picker.getSelection is not supported on WebGPU, use Picker.getSelectionAsync instead"))
+    } else {
+        Err(blocked("Picker.getSelection GPU readPixels"))
+    }
+}
+
+/// primitive-cache area table (upstream literals/formulas).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrimitiveArea {
+    pub kind: &'static str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub uv: f64,
+    pub geometry: &'static str,
+}
+
+pub fn primitive_area(kind: &str) -> PcExtrasResult<PrimitiveArea> {
+    let pi = std::f64::consts::PI;
+    match kind {
+        "box" => Ok(PrimitiveArea {
+            kind: "box", x: 2.0, y: 2.0, z: 2.0, uv: 2.0 / 3.0,
+            geometry: "BoxGeometry()",
+        }),
+        "capsule" => Ok(PrimitiveArea {
+            kind: "capsule", x: pi * 2.0, y: pi, z: pi * 2.0,
+            uv: 1.0 / 3.0 + ((1.0 / 3.0) / 3.0) * 2.0,
+            geometry: "CapsuleGeometry({radius:0.5,height:2})",
+        }),
+        "cone" => Ok(PrimitiveArea {
+            kind: "cone", x: 2.54, y: 2.54, z: 2.54,
+            uv: 1.0 / 3.0 + (1.0 / 3.0) / 3.0,
+            geometry: "ConeGeometry({baseRadius:0.5,peakRadius:0,height:1})",
+        }),
+        "cylinder" => Ok(PrimitiveArea {
+            kind: "cylinder", x: pi, y: 0.79 * 2.0, z: pi,
+            uv: 1.0 / 3.0 + ((1.0 / 3.0) / 3.0) * 2.0,
+            geometry: "CylinderGeometry({radius:0.5,height:1})",
+        }),
+        "plane" => Ok(PrimitiveArea {
+            kind: "plane", x: 0.0, y: 1.0, z: 0.0, uv: 1.0,
+            geometry: "PlaneGeometry({halfExtents:(0.5,0.5),widthSegments:1,lengthSegments:1})",
+        }),
+        "sphere" => Ok(PrimitiveArea {
+            kind: "sphere", x: pi, y: pi, z: pi, uv: 1.0,
+            geometry: "SphereGeometry({radius:0.5})",
+        }),
+        "torus" => Ok(PrimitiveArea {
+            kind: "torus",
+            x: pi * 0.5 * 0.5 - pi * 0.1 * 0.1, y: 0.4, z: 0.4, uv: 1.0,
+            geometry: "TorusGeometry({tubeRadius:0.2,ringRadius:0.3})",
+        }),
+        _ => Err(pc_err("Invalid primitive type")),
+    }
+}
+
+/// DeviceCache-backed primitive cache semantics: per-device
+/// map, create-once with refcount increment, destroy drops
+/// all. Mesh creation itself is GPU-side BLOCKED; entries
+/// here are area plans keyed by (device, kind).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct PrimitiveCache {
+    pub entries: Vec<(u32, &'static str, u32)>, // device, kind, refcount
+}
+
+impl PrimitiveCache {
+    pub fn new() -> PrimitiveCache {
+        PrimitiveCache { entries: Vec::new() }
+    }
+
+    pub fn get(&mut self, device: u32, kind: &str) -> PcExtrasResult<PrimitiveArea> {
+        let area = primitive_area(kind)?;
+        if !self.entries.iter().any(|(d, k, _)| *d == device && *k == area.kind) {
+            self.entries.push((device, area.kind, 1));
+        }
+        Ok(area)
+    }
+
+    pub fn destroy_device(&mut self, device: u32) {
+        self.entries.retain(|(d, _, _)| *d != device);
+    }
+}
+
+/// SceneDepthReader validity: depth rendered iff handle has
+/// texture and its renderVersion equals device renderVersion.
+pub fn depth_reader_valid(
+    has_texture: bool,
+    handle_render_version: u64,
+    device_render_version: u64,
+) -> bool {
+    has_texture && handle_render_version == device_render_version
+}
+
+pub fn fw_graphics_render() -> PcExtrasResult<()> {
+    Err(blocked("RenderPassPicker/SceneDepthReader GPU passes"))
+}
