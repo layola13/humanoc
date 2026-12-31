@@ -505,3 +505,56 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   无修复提交（仅 review no-change），仍红。
   本地等价/单帧不冒充 Action verify，上述转 ok
   一律待含修复的完整 run 注解确认。
+
+## run 256 台账（2026-12-31 线1，公开 API 注解核查，未跑完）
+
+- 来源：未认证公开 API（actions runs/jobs +
+  check-runs annotations，2026-12-31 06:00 UTC
+  抓取）；gh 未登录、artifact/日志不可读，逐例
+  状态靠注解（shard done 计数 + example failed
+  尾行）+ 该 head（747e056）292 例 main.rt
+  字母序取模 16 的分片表对账，不编造日志。
+  时点状态：run 256（747e056，04:59 创建、
+  05:18 起跑）in_progress；run 257–270 为
+  pending 被更新 push 替换取消（非渲染失败），
+  run 271（c84996c）pending。in_progress/
+  pending 不报完成，下述为已完分片的实测计数，
+  不预先计数未完片。
+- 已完 14/16 片（0、2–9、11–15）success：
+  **250 ok / 5 fail / 255 例**。5 失败与
+  run 241 同例同因：texture（quad_normal
+  非水密，shard 5）、specular_tint（backdrop
+  非水密，11）、split_screen（q0_plane
+  非水密，13）、occlusion_culling（small_cubes
+  pieces!=1，3）、meshlet（front0 非水密，
+  12；水密修复 6be8a81 在 747e056 之后、
+  未含于本 run，仍红符合预期，转 ok 待含
+  修复的完整 run）。
+- shard 1 整片未跑（19 例）：apt 装 OCaml 步
+  撞 10 分钟步超时 failure（05:18:19–
+  05:28:32 UTC，注解明示 timed out，infra
+  抖动同 run 87/213 型），其余步 skipped、
+  无 artifact。scrolling_fog 在此片：run 241
+  的 rc=124（traced spp2 150 帧撞 1800 秒
+  超时）本 run 未验、不计转 ok；two_passes /
+  human_skin 等同片 19 例一并未跑。
+- shard 10（18 例）06:00 UTC 仍 in_progress
+  （渲染步 05:18:44 起），pan_orbit_camera_ortho
+  在此片，结果待其跑完补登，不预先计数。
+- **pan_orbit 转 ok 确认（3/4）**：cad
+  （shard 7 fail=0）、custom_input_plugin
+  （8 fail=0）、minimal（9 fail=0）150 帧
+  verify 在 run 256 已 ok，asset 子目录暂存
+  修复 cf6212e（含于 747e056）经 Action
+  确认；ortho 待 shard 10。
+- run 222 的 11 fail 对账（至 run 256 已完片）：
+  转 ok 5 例 = ssr / mesh_ray_cast（run 241
+  已确认，本 run shard 0/11 亦 ok）+
+  pan_orbit cad / custom_input_plugin /
+  minimal（本 run 确认）；仍 fail 5 例 =
+  texture / specular_tint / split_screen /
+  occlusion_culling / meshlet（同上）；
+  待定 1 例 = pan_orbit_camera_ortho
+  （shard 10 未完）。另 run 241 新增的
+  scrolling_fog rc=124 因 shard 1 未跑仍
+  未定。本地等价/单帧不冒充 Action verify。
