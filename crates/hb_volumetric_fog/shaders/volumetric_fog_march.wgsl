@@ -6,6 +6,14 @@
 // WGSL toolchain / GPU, docs/GPU_EVAL.md 1.2): compile
 // verification waits for the GPU spike.
 //
+// Registered in crates/hb_gpu/src/fog_shaders.rt (entry,
+// bindings, parity tokens validated there; uniform bytes
+// packed by fog_pass.rt). v_uv origin is top-left
+// (Vulkan/WebGPU texture convention, fullscreen vertex
+// shader); ndc y is flipped back below. light_count.y is
+// the jitter-enable flag (0 = segment-centre rule, the CPU
+// reference's jitter01 = 0.5).
+//
 // Runs at fog-buffer resolution (params.scale, 0.5 = half).
 // Output: vec4(premultiplied inscatter, transmittance).
 // Depth texture convention: R32F linear forward distance
@@ -121,7 +129,7 @@ fn light_source(light: FogLight, point: vec3<f32>, view_dir: vec3<f32>) -> vec3<
 @fragment
 fn fs_main(@location(0) v_uv: vec2<f32>,
            @builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
-    let ndc = v_uv * 2.0 - 1.0;
+    let ndc = vec2<f32>(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0);
     let dir = normalize(
         u.camera_forward.xyz
         + u.camera_right.xyz * ndc.x * u.camera_right.w * u.camera_pos.w
@@ -135,7 +143,10 @@ fn fs_main(@location(0) v_uv: vec2<f32>,
     }
     let steps = u32(u.height.w);
     let ds = dist / f32(steps);
-    let jitter = ign_jitter(frag_coord.xy, u.tint_frame.a);
+    var jitter = 0.5;
+    if (u.light_count.y > 0.5) {
+        jitter = ign_jitter(frag_coord.xy, u.tint_frame.a);
+    }
     var inscatter = vec3<f32>(0.0);
     var t_acc = 1.0;
     let light_count = u32(u.light_count.x);

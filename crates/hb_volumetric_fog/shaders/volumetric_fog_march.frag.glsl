@@ -7,6 +7,14 @@
 // glslangValidator / Vulkan ICD, docs/GPU_EVAL.md 1.2):
 // compile verification waits for the GPU spike.
 //
+// Registered in crates/hb_gpu/src/fog_shaders.rt (entry,
+// bindings, parity tokens validated there; uniform bytes
+// packed by fog_pass.rt). v_uv origin is top-left
+// (Vulkan/WebGPU texture convention, fullscreen vertex
+// shader); ndc y is flipped back below. light_count.y is
+// the jitter-enable flag (0 = segment-centre rule, the CPU
+// reference's jitter01 = 0.5).
+//
 // Runs at fog-buffer resolution (params.scale, 0.5 = half).
 // Output: vec4(premultiplied inscatter, transmittance).
 // Depth texture convention: R32F linear forward distance
@@ -47,7 +55,7 @@ layout(set = 0, binding = 0) uniform FogParams {
     vec4 camera_up;
     vec4 camera_forward;
     mat4 shadow_view_proj;
-    vec4 light_count;                // x count
+    vec4 light_count;                // x count, y jitter enable
     FogLight lights[MAX_LIGHTS];
 } u;
 
@@ -118,7 +126,7 @@ vec3 light_source(FogLight light, vec3 point, vec3 view_dir) {
 }
 
 void main() {
-    vec2 ndc = v_uv * 2.0 - 1.0;
+    vec2 ndc = vec2(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0);
     vec3 dir = normalize(
         u.camera_forward.xyz
         + u.camera_right.xyz * ndc.x * u.camera_right.w * u.camera_pos.w
@@ -133,7 +141,9 @@ void main() {
     }
     int steps = int(u.height.w);
     float ds = dist / float(steps);
-    float jitter = ign_jitter(gl_FragCoord.xy, u.tint_frame.a);
+    float jitter = u.light_count.y > 0.5
+        ? ign_jitter(gl_FragCoord.xy, u.tint_frame.a)
+        : 0.5;
     vec3 inscatter = vec3(0.0);
     float t_acc = 1.0;
     int light_count = int(u.light_count.x);

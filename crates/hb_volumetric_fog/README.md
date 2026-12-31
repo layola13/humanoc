@@ -4,9 +4,10 @@
 raymarch（Bevy 同法）+ PlayCanvas demos 真实参数对照。
 **bob 路径追踪 fog 仍是唯一验收真相**：本 crate 是 GPU 实时
 预览近似，不产 preview/png、不进相似度台账、不冒充 verify
-（GPU_EVAL §2.1/§2.3）。GPU 后端本体未接（决策点 D1/D2/D6
-待用户拍板、Extract environment 面未扩），本节只落
-shader + CPU 参考 + 数值探针，接线口径见文末。
+（GPU_EVAL §2.1/§2.3）。GPU 后端本体未接通雾帧（blocked 环节见文末登记），
+Extract environment 面已扩（hb_render
+ExtractedEnvironment），雾 pass 契约+shader 登记已接
+hb_gpu 执行面可达形态（文末）。
 
 ## PlayCanvas 对照（真实参数，速度/干净两条都按它调）
 
@@ -39,17 +40,15 @@ T=exp(-σd)、height=标高（FOG_CALIBRATION），本层零缩放。
   `src/probe.rt` 数值场景；`src/selftest.rt` 自测+负向探针；
   `src/lib.rt` / `src/main.rt` 双根（lib 已接 build.ml
   + hb_cli selftest，main 仍可独立编跑探针）。
-- `shaders/` **GLSL+WGSL 双份手写登记**（march+composite
-  各一对）：非单一源生成，靠 `probe.ml` 常量 parity 探针
-  锁共享常量（EARLY_EXIT_T、1/4π、IGN 四常量、双边权重式）
-  防双份漂移；公式与 Rattle CPU 参考逐行同式。
+- `shaders/` **GLSL+WGSL 双份手写登记**（march+composite+
+  fullscreen vertex 各一对）：非单一源生成，靠 `probe.ml`
+  常量 parity 探针 + hb_gpu `fog_shaders.rt` 登记校验
+  （入口名/binding 号/公式 token，含变异负向探针）防双份
+  漂移；公式与 Rattle CPU 参考逐项对齐见文末表。
   **shader 未编译未运行**：本机无 glslangValidator/WGSL
-  工具链、无 Vulkan ICD（GPU_EVAL §1.2），编译验证等 GPU
-  spike，不冒充已验。
-- CPU 与 shader 的登记差异：CPU 阴影为解析 AABB（精确 0/1，
-  三灯全遮），shader 为方向光 shadow map 单 tap 硬件 PCF、
-  点/spot 暂无阴影；CPU 直传 scene_distance，shader 由
-  线性前向深度纹理重建。march 算术本身同式。
+  工具链（`which` 实测无），不冒充已验。
+- CPU 与 shader 的登记差异见文末对齐表（阴影/深度重建/
+  灯数上限/depth_sigma 控制模式等逐项）。
 - 无 Python/JS；全文件 ≤1000 行（探针逐个核）；Rattle
   一律 `--unproved`。
 
@@ -82,3 +81,52 @@ GPU_EVAL D2（Extract environment 单一数据源）/D6
 （raymarch 方案）拍板与 spike；GLSL/WGSL shader 未编译
 未运行（仅 probe.ml 常量 parity）；在此之前本 crate
 不进任何验收链，bob 仍是唯一验收真相。
+
+## GPU pass 接线（线5，2026-12-31，上节 D2 残余更新）
+
+Extract environment 面已扩（hb_render
+ExtractedEnvironment），契约在 hb_gpu 新增 `fog*.rt`
+（不改线3/4 文件）：`fog_pass.rt`（单一数据源契约+校验+
+uniform 打包）、`fog_shaders.rt`（shader 登记+校验）、
+`fog_selftest.rt`/`fog_main.rt`（独立根自测，56 checks
+实测绿，构建命令见 fog_main 头注）。
+
+单一数据源映射（GPU_EVAL §2.3）：`fog_sigma`→σ **原样**
+（bob amount 恒等，不发明换算；None/0 = pass 关闭，不
+发明默认 σ）；`fog_height`→falloff=1/h（与 bob
+ρ(z)=σ·exp(-z/h) 同式，height_base 钉 0，PlayCanvas
+heightBase 钳制在 Extract 路径不可达）；`background`→
+ambient 色原样、`background_strength`→ambient 强度
+（缺省 1 = bob world 默认）；exposure/bloom 透传不消费
+（雾在 bloom 前，PlayCanvas 链序）。HG g/steps/scale/
+albedo 等为呈现近似参数（默认 g0.5、steps24、scale0.5，
+校验域照 PlayCanvas 钳制），不回写场景源。uniform 布局
+std140：march 720B（8 vec4+mat4+vec4+8 灯×64B）、
+composite 16B，offset 自测回读钉死。灯 >8 大声拒绝不
+截断；spot cos_inner≤cos_outer 拒绝（CPU smoothstep
+除零/shader 未定义）。
+
+CPU 参考 vs shader 逐项对齐（2026-12-31 核对）：
+
+| 项 | 结论 |
+|---|---|
+| density/HG/IGN/分段积分/早退 0.01/ambient/tint 折叠 | 同式（常量登记校验锁） |
+| jitter 关闭 | 本节补齐：light_count.y 使能位，关=0.5 中心规则（此前 shader 无关闭面、CPU 靠调用方传 0.5） |
+| v_uv 原点 | 本节定版：顶左（Vulkan/WebGPU 纹理约定），march 重建 ndc 时 y 翻转（此前未定、且无 vertex shader；本节补 fullscreen 双份） |
+| 阴影 | 差异登记：CPU 解析 AABB 三灯全遮精确 0/1；shader 仅方向光 shadow map 单 tap PCF+bias 0.0005，点/spot 无阴影；PlayCanvas 螺旋 tap 偏移未做 |
+| 深度 | 差异登记：CPU 直传 scene_distance；shader 前向深度纹理重建（分母钳 1e-4）；half-res depth 生产方式（中心采样/最小值）未定，调用方供 |
+| 灯数/逐灯 quad | shader 上限 8 灯单 pass 循环；PlayCanvas 逐灯包围 quad+锥裁剪未采（成本形态差异登记） |
+| composite | 双边权重/最近回退/时域/composite 式同式；CPU depth_sigma≤0 纯双线性控制模式无 shader 形，契约要求 >0；sampler 须 linear+clamp-to-edge |
+| ambient 色空间 | 残余：Extract background 为 sRGB、march 线性，现原样透传不发明换算，待线3/4 场景面定版 |
+| 早退阈值 | 0.01（PlayCanvas 0.005，呈现参数差异登记） |
+
+**真 GPU 雾帧 blocked 登记（不冒充）**：(1) SPIR-V 环：
+本机无 glslangValidator/glslc/spirv 工具（实测），fog
+march/composite 未手写 SPIR-V（线3 三角手写先例不覆盖
+纹理/descriptor 级雾 shader）；(2) 执行面环：HEAD 上
+hb_gpu sys 无 shader-module/pipeline/descriptor/draw 面，
+线3/4 的 pipeline/shader 面在途未提交、本线不改其文件
+也不依赖未提交物；lib.rt 的 fog mod 登记亦属线3/4。
+两环通后验收形：SwiftShader 出帧、光柱区亮度>背景
+回读断言（帧不进 preview/台账）。在此之前本 crate 与
+fog 契约不进任何验收链，bob 仍唯一验收真相。

@@ -7,6 +7,9 @@
 // out = scene * T + inscatter. Second output is the fog
 // history for next frame; alpha = 1 disables history
 // exactly. Not compiled on this machine (see march shader).
+// Registered in crates/hb_gpu/src/fog_shaders.rt; v_uv
+// origin top-left, textures sampled with v_uv directly.
+// Samplers must be linear + clamp-to-edge (contract).
 
 struct CompositeParams {
     // x: temporal alpha (current weight), y: depth sigma,
