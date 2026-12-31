@@ -40,20 +40,34 @@
    - area light non-square panels -> square side
      sqrt(w*h) (Extract size is one extent; consumer
      area->omni approximation registered in FAST_PIPELINE).
-   - floor metallic/roughness/albedo are calibration
-     knobs: fast has no planar reflection pass yet, so the
-     traced metallic mirror is approximated by a dimmer,
-     rougher diffuse floor whose band mean is calibrated
-     to bob (wall/floor brightness, user 2026-12-31).
+   - floor is the PlayCanvas gloss form (metallic 0,
+     roughness 0.07 = gloss 0.93) so the planar
+     reflection composite in the fast main frame takes
+     the dielectric Fresnel path; floor_gain only dims
+     the diffuse albedo under it.
+   - env intensity is the stated 0.25 (PlayCanvas
+     skyboxIntensity) carried by the package itself
+     (main.rt set_environment -> environment=studio:0.25
+     -> exporter env group -> consumer, no flag); the
+     env_intensity knob defaults to -1 (no override)
+     and only passes --env-intensity for A/B sweeps.
+     Unstated would default to 1, 4x the stated value,
+     but env is not the darkness root cause (raw pack
+     env 1 still mean 28.5 vs bob 70.4, FAST.md).
    - exposure/background/fog/light power knobs calibrate
-     wall brightness distribution to bob mean/p50/p90:
-     light_gain 42 (fast area rect attenuation plus
-     present trim underlights bob area power),
-     bg_color_gain 10 (analytic fog/clear has no traced
-     fog-glow volume, so wall brightness is stated in the
-     background colour), fog_gain 2.5, exposure 0.85 stops,
-     body/floor albedo gains 0.75/0.28. Sweeps and the
-     before/after numbers are in FAST.md.
+     wall brightness distribution to bob mean/p50/p90.
+     Root cause of the black raw pack: welcome lights
+     are bob-unit area power (70/42) while the package
+     present trim 0.087 (-3.52 stops, calibrated on
+     physical-unit volumetric_fog) attenuates again,
+     and the emissive panels/logo have no package
+     face. light_gain 22 + exposure 1.0 stops split
+     that compensation, bg_color_gain 7.5/fog_gain 2.7
+     state the traced fog-glow wall brightness in the
+     analytic fog/clear colour, body/floor albedo
+     gains 0.8/0.05, teal fill sun 2 for the env-atlas
+     fill the traced scene gets from the left softbox.
+     Sweeps and before/after numbers are in FAST.md.
    Knob defaults below are the calibrated values; override
    with --knob name=value for sweeps. Residuals and the
    measured numbers live in FAST.md beside this file.
@@ -139,13 +153,14 @@ let knob name default =
   try Hashtbl.find knobs name with Not_found -> default
 let () =
   List.iter (fun (k, v) -> Hashtbl.replace knobs k v)
-    [ ("exposure", 0.85); ("bg_gain", 1.0); ("fog_gain", 2.5);
-      ("bg_color_gain", 10.0);
-      ("light_gain", 42.0); ("body_gain", 0.75);
+    [ ("exposure", 1.0); ("bg_gain", 1.0); ("fog_gain", 2.7);
+      ("bg_color_gain", 7.5);
+      ("light_gain", 22.0); ("body_gain", 0.8);
       ("panel_gain", 1.0); ("logo_gain", 1.0);
-      ("floor_gain", 0.28); ("floor_metallic", 0.9);
-      ("floor_roughness", 0.06); ("yaw", -18.0);
-      ("fill_power", 0.0); ("logo_nudge", 0.004) ]
+      ("floor_gain", 0.05); ("floor_metallic", 0.0);
+      ("floor_roughness", 0.07); ("yaw", -18.0);
+      ("env_intensity", -1.0);
+      ("fill_power", 2.0); ("logo_nudge", 0.004) ]
 
 let fmt x =
   let s = Printf.sprintf "%.6f" x in
@@ -301,6 +316,7 @@ type stats = {
   dark16 : float; bright200 : float;
   wall_l : float; wall_r : float; floor_band : float;
   orange_mean : float; orange_frac : float;
+  orange_rgb : float * float * float;
   teal_mean : float; teal_frac : float;
 }
 
@@ -309,6 +325,8 @@ let stats_of (w, h, data, off) =
   let sum = ref 0.0 and dark = ref 0 and bright = ref 0 in
   let band_sum = Array.make 4 0.0 and band_n = Array.make 4 0 in
   let orange_sum = ref 0.0 and orange_n = ref 0 in
+  let orange_r = ref 0.0 and orange_g = ref 0.0
+  and orange_b = ref 0.0 in
   let teal_sum = ref 0.0 and teal_n = ref 0 in
   for y = 0 to h - 1 do
     for x = 0 to w - 1 do
@@ -329,7 +347,10 @@ let stats_of (w, h, data, off) =
         band_n.(band) <- band_n.(band) + 1
       end;
       if r > 150.0 && g > 60.0 && g < 210.0 && b < 130.0 then begin
-        orange_sum := !orange_sum +. yv; incr orange_n
+        orange_sum := !orange_sum +. yv; incr orange_n;
+        orange_r := !orange_r +. r;
+        orange_g := !orange_g +. g;
+        orange_b := !orange_b +. b
       end;
       if g > 90.0 && b > 90.0 && r < g -. 20.0 then begin
         teal_sum := !teal_sum +. yv; incr teal_n
@@ -350,6 +371,9 @@ let stats_of (w, h, data, off) =
     orange_mean = (if !orange_n = 0 then 0.0
                    else !orange_sum /. float_of_int !orange_n);
     orange_frac = float_of_int !orange_n /. n;
+    orange_rgb =
+      (let d = float_of_int (max 1 !orange_n) in
+       (!orange_r /. d, !orange_g /. d, !orange_b /. d));
     teal_mean = (if !teal_n = 0 then 0.0
                  else !teal_sum /. float_of_int !teal_n);
     teal_frac = float_of_int !teal_n /. n }
@@ -358,9 +382,12 @@ let print_stats label s =
   Printf.printf
     "%s mean=%.2f p50=%.1f p90=%.1f dark<16=%.3f bright>200=%.3f \
      wallL=%.2f wallR=%.2f floor=%.2f orange=%.1f/%.3f \
-     teal=%.1f/%.3f\n%!"
+     rgb=(%.0f,%.0f,%.0f) teal=%.1f/%.3f\n%!"
     label s.mean s.p50 s.p90 s.dark16 s.bright200 s.wall_l
     s.wall_r s.floor_band s.orange_mean s.orange_frac
+    (let (r, _, _) = s.orange_rgb in r)
+    (let (_, g, _) = s.orange_rgb in g)
+    (let (_, _, b) = s.orange_rgb in b)
     s.teal_mean s.teal_frac
 
 let () =
@@ -459,8 +486,12 @@ let () =
       "gpu-scene-export"; "--out"; abs_out ^ "/scene.json";
       "--size"; "854x480" ];
   let fast_ppm = !out_dir ^ "/fast.ppm" in
-  run [ "build/hb_gpu_probe"; "--scene-package"; scene;
-        "--size"; "854x480"; "--out"; fast_ppm ];
+  let env_override =
+    let v = knob "env_intensity" (-1.0) in
+    if v < 0.0 then [] else [ "--env-intensity"; fmt v ] in
+  run ([ "build/hb_gpu_probe"; "--scene-package"; scene ]
+       @ env_override
+       @ [ "--size"; "854x480"; "--out"; fast_ppm ]);
   (* bob traced preview -> PPM for the same ruler *)
   let bob_ppm = !out_dir ^ "/bob_traced.ppm" in
   run [ "ffmpeg"; "-v"; "error"; "-y"; "-i";

@@ -28,67 +28,113 @@ texture 面，大声拒绝，故 fast 包明示近似）
   logo_b/眼/颊/高光沿外法线微抬 4mm（共面/交线 depth
   tie，逆序读回曾差 5–6 字节，微抬后逐字节一致）。
   hop/squash/blink 仍 blocked（无通道）。
-- body 渐变贴图 → 均值橙 albedo ×0.75，clearcoat 丢弃
+- body 渐变贴图 → 均值橙 albedo ×0.8，clearcoat 丢弃
   （roughness 保留）；顶点渐变回归是残余。
-- emissive logo/高光/青光板 → albedo（包无 emissive
-  面；同位 area 灯保留，板为受光漫反射非自发光）。
-  emissive 面是残余（他线在做 texture/emissive 通道）。
+- emissive logo/高光/青光板 → albedo（exporter 仍拒
+  emissive 通道，包 fragment 虽有 emissive 槽；同位
+  area 灯保留，板为受光漫反射非自发光，albedo >1
+  被 sRGB 解码 clamp 顶不住自发光）。emissive 面是
+  残余（他线在做 texture/emissive 通道）。
 - area 灯非方板 → 方边 sqrt(w·h)（Extract 单 extent；
-  consumer area→point 近似登记在 FAST_PIPELINE）。
-- 地板 metallic 0.9/roughness 0.06 保留，albedo ×0.28：
-  fast 无 planar 反射 pass，镜面反射以高光 sheen 近似，
-  地板带均值校准到 bob（下）。
+  consumer area rect 因子 3.9 已落，FAST_PIPELINE）。
+- 地板 PlayCanvas gloss 形：metallic 0 / roughness
+  0.07（gloss 0.93），planar 反射 composite 已并入
+  fast 主帧（FAST_PLANAR_MAIN），albedo ×0.05 只压
+  反射下的漫反射底。
+- env intensity 为声明值 0.25（PlayCanvas
+  skyboxIntensity）：main.rt set_environment →
+  environment=studio:0.25 → exporter env 组 →
+  consumer，无旗标消费；fast.ml env_intensity
+  旋钮默认 −1（不覆盖），仅 A/B 扫参时传
+  `--env-intensity`。未声明默认 1 是声明值 4×，
+  不靠抬 env 到 1 冒充亮度。
 
-## 墙/地板亮度校准（用户追加：墙明暗度差距）
+## 曝光校准治黑（env+planar 落地后重校，2026-12-31）
 
-校准前（降低后原值，light_gain=1）：fast mean rgb(0,0,0)
-subject、整帧 mean 24.3（材质 stride 修复前）/ 墙
-wallL 0.05、wallR 0.06、floor 5.67，bob 为 131.89 /
-55.39 / 34.71。根因三条：(1) consumer 材质 uniform
-stride 48B 与 shader 材质 struct 64B（含 emissive vec4）
-错位，material i>0 读移位字节——地板/青光板（index
-15–17）读到零区全黑，眼/颊/logo 串色；已修
-`scene_consume` stride 64B。(2) fast area→point 衰减 +
-present trim 使 bob area 功率欠光约两个数量级。
-(3) 解析雾/清屏无 traced 雾辉光体积，墙面亮度须写进
-background 色。
+用户报 welcome fast 很黑（派生包 mean 17.07 vs bob
+traced 70.40、cube 暗红）。根因核查（SwiftShader
+854×480，同尺 stats，区域带定义在 fast.ml）：
 
-校准旋钮（fast.ml 默认值）：light_gain 42、
-bg_color_gain 10、fog_gain 2.5、exposure 0.85 stops、
-body_gain 0.75、floor_gain 0.28。量化（luminance 字节，
-同尺：bob preview PNG vs fast PPM，区域带定义在
-fast.ml stats）：
+1. **env 不是主因**：原始降低包（无增益、exposure
+   原值 0.25、地板 gloss 形）env 0.25 明示 mean
+   10.09、wallL/R 6.03/1.61、orange 占比 0；env
+   抬到 1 也只有 mean 28.49、orange 占比 0.000。
+   未声明默认 1 确实是声明 0.25 的 4×，但抬 env
+   治不了黑，故明示 0.25 不冒充。
+2. **area/exposure 双重衰减是主因**：welcome 灯是
+   bob 单位 area power（70/42，bob 线性辐亮度
+   ~power/(π²d²)），package present trim 0.087
+   （−3.52 stops，为物理单位 volumetric_fog 包
+   校准）再压一遍；派生包绕过 fast.ml 增益即全黑。
+   area rect 因子 3.9 本身与 bob 拟合一致，不动。
+3. **emissive 面缺失**：logo emission 2.5、软盒
+   emission 3 在 exporter 被拒，降为 albedo 受光面，
+   p90/左墙辉光先天缺一块（残余，见下）。
+4. 旧增益（light 42/bg 10/exposure 0.85）叠上新
+   env 默认 1 + planar 后反过亮：mean 101.09、
+   floor 77.31；env 明示 0.25 后 mean 95.01、
+   floor 76.00。须整体重校，不能只改 env。
+
+校准旋钮（fast.ml 默认值）：env 走包声明 0.25
+（无旗标）、light_gain 22、exposure 1.0 stops（与
+light_gain 分摊 trim 补偿）、bg_color_gain 7.5、
+fog_gain 2.7（traced 雾辉光墙亮写进解析雾/清屏
+色）、body_gain 0.8、floor_gain 0.05、fill_power 2
+（左软盒 env-atlas 填充的青色 sun 替身）。量化：
 
 | 指标 | bob traced spp4 | fast 校准后 | Δ |
 |---|---|---|---|
-| mean | 70.40 | 66.75 | −3.65 |
-| p50 | 52.8 | 44.4 | −8.4 |
-| p90 | 157.6 | 150.9 | −6.6 |
+| mean | 70.40 | 70.51 | +0.10 |
+| p50 | 52.8 | 54.6 | +1.7 |
+| p90 | 157.6 | 133.1 | −24.5 |
 | dark<16 | 0.088 | 0.000 | −0.088 |
-| bright>200 | 0.047 | 0.059 | +0.012 |
-| wallL（左上墙/青光） | 131.89 | 103.56 | −28.33 |
-| wallR（右上墙） | 55.39 | 69.36 | +13.97 |
-| floor 带 | 34.71 | 43.35 | +8.64 |
-| orange 均值/占比 | 126.6/0.033 | 143.7/0.112 | +17.1 |
-| teal 均值/占比 | 144.6/0.137 | 167.4/0.022 | +22.7 |
+| bright>200 | 0.047 | 0.034 | −0.013 |
+| wallL（左上墙/青光） | 131.89 | 84.52 | −47.37 |
+| wallR（右上墙） | 55.39 | 50.89 | −4.50 |
+| floor 带 | 34.71 | 54.27 | +19.56 |
+| orange 均值/占比 | 126.6/0.033 | 121.4/0.118 | −5.2 |
+| orange rgb | (183,117,52) | (193,108,41) | 色相近、略饱和 |
+| teal 均值/占比 | 144.6/0.137 | 184.3/0.060 | +39.6 |
 
-读回证明：逆序逐字节一致；lights-off mutation 动
-279924/330520 subject 像素、env-darken 动
-330521/330521、materials-invert 动 330519/330521；hb_gpu selftest 559。
+planar 复合读回：地板 264205/409920，composite
+mean delta 25.64B、delta≥2 263545、地板 mean rgb
+(48.4,63.2,70.8) vs 主帧 (26.1,37.1,42.4)、橙色
+地板像素 22770 vs 主帧 0、非地板移动 0、CPU
+mirror err 0.002B bad 0、复跑逐字节一致。主帧
+地板 luma ~37 与 bob 地板带 34.71 接近，planar
+叠加 +25.6B 是地板带偏亮的主项（反射图含亮
+雾色背景、Fresnel strength 2/cap 0.85 全地板
+掠射叠加；bob 反射只在软盒/cube 倒影处亮）。
 
 ## 残余（如实登记）
 
-- wallL −27：左墙青色雾辉光 + 地板 planar 反射无
-  fast 对应面（雾 raymarch/planar 未接场景包）；teal
-  占比 0.022 vs bob 0.137 同因。wallR +13：背景色
-  抬墙的副作用，左右墙梯度 fast 只有 104/69，
-  bob 132/55。地板带 +8.6：area rect 因子
-  落地后地板高光 sheen 偏亮，压 albedo 换均值。
-- dark<16 归零：无阴影遮挡（cube 下无接触影、显
-  悬浮）+ 背景抬升洗掉暗部；shadow atlas 未接包面。
-- 地平线硬边（地板远边/雾收敛线可见）；cube/青光板
-  无地板镜像反射；右青光板不在画内/暗（emissive 面
-  缺失）；body 无渐变、无 clearcoat 高光层。
+- wallL −47 / teal 占比 0.060 vs 0.137 / p90 −24：
+  左墙青色雾辉光 = emissive 软盒 + traced 雾
+  inscatter + bloom，fast 三者皆无对应面（emissive
+  exporter 拒、解析雾只有均匀雾色、bloom 未消费）；
+  均匀 bg 色抬 wallL 必同步抬 wallR/地板反射图，
+  扫参前沿（bg 11 档 wallL 114.67 但 mean 95.25、
+  wallR +32.88）证明单旋钮无解，不假修。
+- floor 带 +19.6：planar 叠加过强（上），strength/
+  cap 校准归 planar 线；本线只压 diffuse 底
+  （floor_gain 0.05），反射项不受 albedo 控制。
+- dark<16 归零：无阴影遮挡（cube 下无接触影）+
+  背景抬升洗掉暗部；shadow atlas 未接包面。
+- orange 占比 0.118 vs 0.033：mask 含地板橙色
+  倒影 + body 无渐变整面同色；均值/rgb 已对齐。
+- planar mirror 门（他线，新 HDR RT 基线）：校准
+  亮场景下 probe 以 mirror bad 4728/409920
+  （门 ≤4099，mean err 0.118B 在门内）exit 1、
+  帧不落盘；旧增益档同挂（bad 4783），暗派生包
+  bad 319 过门，mean ≤~50 的暗档才过（bad 3884）。
+  CPU mirror 与 GPU HDR mip 三线性采样漂移随
+  亮度放大，归 planar 线修门/mirror；上表量化为
+  HDR RT 前基线实测，新基线地板 rgb
+  (49.7,63.9,71.3) 与表内 (48.4,63.2,70.8) 同量级。
+- env atlas 真采样未落：声明 studio 仍采程序化
+  studio（他线残余），0.25 强度锚已进包。
+- 地平线硬边；body 无渐变、无 clearcoat 高光层；
+  hop/squash/blink blocked 不变。
 - bounds_delta：body 0.0606、logo_t 0.0917、眼/颊
   0.008–0.013（producer 旋转 AABB 角点近似 vs
   consumer 真顶点 bbox，只报告不门控）。
