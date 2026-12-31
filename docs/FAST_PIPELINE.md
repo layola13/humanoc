@@ -154,3 +154,83 @@ texel，门 mean≤0.05B + over2≤16 + max≤16B 登记）。
 可复用）；AO 合成进 fast 帧（乘 ambient）未落；
 真 GPU 帧时未验。bob traced 唯一验收真相不变，
 GPU/fast 帧永不进 preview/台账。
+
+## 7. welcome 立方动画帧序列（线5，2026-12-31）
+
+`tools/welcome_anim.ml`（OCaml）：PlayCanvas demos/welcome
+立方程序动画的确定性采样器 + 逐帧工程生成器，只分析上游
+参数、不抄代码资产。welcome 此前只有 clip yaw 转身
+（骨骼旋转通道），hop 位移 / squash 缩放 / 眨眼登记
+blocked；本节以 fast 帧序列绕开该通道：每帧一份独立
+`.humanoc`，立方 15 部件（body、8 logo、双眼、双
+sparkle、双颊）带扁平化 `transform=` TRS，clip 行移除，
+逐帧 `bob --fast` 绘制（无光追）。traced 验收面不变：
+preview/画廊/相似度/verify 不喂 fast 帧，welcome 仍注册
+traced（fast 地面无 planar 反射，§1 reflection 桶残余
+不变）。
+
+参数对齐上游 demo 源码（`examples/src/examples/demos/
+welcome`，行为重推导）：
+
+| 项 | 上游参数 |
+|---|---|
+| hop | 时长 0.55 s，抛物线 `4t(1-t)·0.55 m`；每第 4 跳（`hopCount%4=0`）双倍高 1.1 m + 额外 +360° spin |
+| rest/crouch | 首 rest 1.0 s，其后均匀 0.6–1.8 s；rest 末 0.18 s crouch |
+| squash 弹簧 | 静长 crouch 0.8 / 否则 1.0，刚度 320，阻尼 14；起跳冲量 +5（spin 跳 +7），落地 −5；`width=1/sqrt(squash)` 保体积 |
+| yaw | 空中 smoothstep `t²(3−2t)` 最短弧转向相机方位角 ±30° 均匀偏移 |
+| blink | 首眨 2.0 s，其后每均匀 2–5 s 一次，0.15 s 三角波，眼缩放下限 0.1 |
+| 步长 | dt 钳制 ≤1/30 s |
+
+唯一偏差：上游 `Math.random` 换种子 LCG（同均匀区间），
+同种子逐字节复现（确定性铁律）；相机方位角默认取
+humanoc 例补偿相机 `atan2(0.85,3.6)=13.28°`（上游相机
+`atan2(1.1,5)=12.41°`，`--camera-yaw` 可切）。层级扁平化：
+上游 cube 根（height+yaw）→ body（底部 pivot 缩放
+width/squash/width）→ logo/眼/颊；humanoc 部件烘焙在
+bob z-up 世界坐标且 pivot 在原点，故每部件一条
+`scale=(width,width,squash) rot=(0,0,yaw) pos=(0,0,height)`
+精确等价（`(x,y,z)->(x,-z,y)` 为真旋转，yaw 符号不变）。
+眼/sparkle 另绕眼心 z=0.58 眨眼缩放：
+`scale_z=squash·blink`、`pos_z=height+squash·0.58·(1−blink)`，
+眼心留在 squash 后的体面上、瞳孔压扁。floor/softbox
+非立方子件，无 transform。
+
+用法（默认 360 帧 @30 fps = 12 s，任意种子 spin 跳都
+在序列内落地：最坏 rest 下起跳 ≤8.6 s、落地 ≤9.15 s；
+帧 i 为 i+1 步积分后状态）：
+
+```
+ocaml tools/welcome_anim.ml --selftest
+ocaml tools/welcome_anim.ml \
+  --project-in examples/playcanvas_welcome/playcanvas_welcome.humanoc \
+  --out-dir build/welcome_anim
+ocaml tools/humanoc.ml render \
+  --project build/welcome_anim/frame_0206.humanoc \
+  --out build/welcome_anim/render_0206 --fast \
+  --size 854x480 --frames 1 --render frame_0206.png
+```
+
+实测（seed 20261231）：selftest 21 项全过（首起跳帧 30、
+普通跳 apex 0.5495 m 帧 38、spin 跳 apex 1.0990 m
+帧 206 且 yaw 扫过 +360°、crouch squash 0.774 帧 29、
+squash 范围 0.758–1.072、blink 下限 0.100 帧 184、
+体积 `width²·squash=1`、dt 钳制、双跑全等、异种子
+分叉、transform 串钉死）；360 帧工程 + `frames.tsv`
+生成，每帧 15 条 transform、0 条 clip。关键帧
+0/29/38/184/206 逐帧 `--fast` 854×480 真渲 verify ok
+（18 parts、3 lights，bob 报告 `drawn (--fast)`）：
+bbox 证据——apex 体底 z=0.530（height 0.5495−沉底
+0.02）、spin apex 体底 z=1.079 且眼转至背面
+（yaw≈198°，chevron 朝镜头）、眨眼帧眼高 0.017
+（常态 0.17 的 0.1 倍、眼心 z=0.58 不动）、crouch
+帧体宽 1.137×、高 0.774×。目检：浮空、压扁、眨眼缝、
+spin 背面 chevron 均成立。
+
+残余（如实登记）：fast 地面仍无 planar 反射（§2 第 3
+项未落，welcome traced 注册不变）；补偿相机（距 3.6，
+上游 5）使 spin apex 顶出画幅上沿——不动验收相机/
+预览图，登记不假修；drag orbit 输入无通道（原登记
+不变）；逐帧 bob fast 单帧实测约 6.7–16.4 s（CPU 绘制
++逐帧重载场景），360 帧全渲未在本地跑，属批处理/
+Action 面，不冒充已出全序列 png；traced clip 通道
+仍只有 yaw，hop/squash/blink 只在 fast 帧序列成立。
