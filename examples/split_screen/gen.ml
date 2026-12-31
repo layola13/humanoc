@@ -16,10 +16,12 @@
      viewport surface. Only Player 1's view is rendered
      full-frame; the other three cameras are registered
      here, not composited or faked.
-   - Fox.glb (animated, CC-BY PixelMannen/Asobo): asset
-     + skeletal animation blocked (no glTF asset/texture
-     or clip surface in project form; contact_shadows
-     precedent). A procedural low-poly fox stand-in from
+   - Fox.glb (animated, CC-BY PixelMannen/Asobo):
+     2026-12-31 asset audit B rechecked -- true Fox load
+     exists (mirror preset=gltf) but per-quadrant true
+     fox needs viewport compositing (blocked above);
+     quadrant panels hold projected silhouettes (below).
+     Skeletal animation blocked. Procedural fox from
      boxes (orange body/head/ears/tail, white snout and
      tail tip, dark legs; ~80 long, ~41 tall on the
      100x100 plane, matching the upstream model's huge
