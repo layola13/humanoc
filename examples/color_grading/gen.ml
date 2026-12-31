@@ -1,20 +1,24 @@
 (* Generator for examples/color_grading: Bevy
    examples/3d/color_grading.rs semantic copy (MIT/Apache
-   bevy). Redo line2: real FlightHelmet asset (CC0,
-   pinned fetch size+md5 via tools/bevy_asset.ml, never
-   committed) + dark ground disc; grading chart retired.
-   ColorGrading post pass/UI + TonemappingTest blocked.
+   bevy). Real FlightHelmet (CC0) + TonemappingTest
+   (bevy MIT/Apache) assets, pinned fetch size+md5 via
+   tools/bevy_asset.ml, never committed; grading chart
+   and ground disc retired (detail pool B 2026-12-31:
+   true camera (0.7,0.7,1)->(0,0.3,0), helmet bevy
+   (0.5,0,-0.5) rot_y -0.15pi = bob pos (0.5,0.5,0)
+   rot_z 207, same form as post_processing).
+   ColorGrading post pass/UI blocked (identity default).
    Run with cwd = this directory. *)
-#use "../../tools/hb_geometry.ml";;
 #use "../../tools/bevy_asset.ml";;
 
-let dir = Filename.dirname Sys.argv.(0)
-let path name = Filename.concat dir name
-
 let () =
-  (* dark ground disc under the helmet *)
-  Hb_geometry.lathe_scene (path "ground.glb") (0., 0.)
-    [ (0.0, -0.012); (0.8, -0.012); (0.8, 0.0); (0.0, 0.0) ] 72;
+  Bevy_asset.fetch "assets/models/TonemappingTest"
+    [ ("TonemappingTest.gltf", 9676,
+       "4f166a2cf41bba63c0820c96959674a9");
+      ("TonemappingTest.bin", 130868,
+       "a7466a707256b9dc970f09419eb154b2");
+      ("TestPattern.png", 361,
+       "759fbcf79bc67d1280e18c8565772c3d") ];
   Bevy_asset.fetch "assets/models/FlightHelmet"
     [ ("FlightHelmet.gltf", 18511, "4c28b942352dcfcf6c73fdd3d7023f7e");
       ("FlightHelmet.bin", 3227148, "df18920bf2ceeb0ebe12418cee17f805");
@@ -48,4 +52,4 @@ let () =
        "b4d62794316e542fecad706dbafed690");
       ("FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png",
        301613, "fede4016ca9a2693d2c9aa7e357070b5") ];
-  print_endline "color_grading: ground.glb + FlightHelmet asset ready"
+  print_endline "color_grading: TonemappingTest + FlightHelmet assets ready"

@@ -103,7 +103,7 @@ let write_glb name m =
   Glb.write (Filename.concat dir name) vertices triangles;
   Printf.printf "%s: %d verts %d faces\n" name nv (List.length m.faces)
 
-(* icosphere (upstream ico(5); subdiv 1 = 80 faces/sphere is
+(* icosphere (upstream ico(5); subdiv 2 = 320 faces/sphere (detail pool B: subdiv 1 read faceted on black silhouettes),
    plenty at 480p), centre + radius, Bevy coords *)
 let ico_sphere m (cx, cy, cz) r =
   let t = (1. +. sqrt 5.) /. 2. in
@@ -120,7 +120,7 @@ let ico_sphere m (cx, cy, cz) r =
       (1, 5, 9); (5, 11, 4); (11, 10, 2); (10, 7, 6); (7, 1, 8);
       (3, 9, 4); (3, 4, 2); (3, 2, 6); (3, 6, 8); (3, 8, 9);
       (4, 9, 5); (2, 4, 11); (6, 2, 10); (8, 6, 7); (9, 8, 1) ] in
-  for _ = 1 to 1 do
+  for _ = 1 to 2 do
     let cache = Hashtbl.create 1024 in
     let mid a b =
       let key = if a < b then (a, b) else (b, a) in
