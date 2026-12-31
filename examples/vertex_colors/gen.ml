@@ -71,7 +71,7 @@ ground=false
 background=0.169,0.173,0.184:1.7
 camera=-2,-5,2.5:0,0,0:45
 light=point:4,-4,5:1,1,1:1002:0
-light=area:-2,-6,4:0,0,0.5:1,1,1:160:6,4
+light=area:-2,-6,4:0,0,0.5:1,1,1:110:6,4
 part=plane:plane.glb:matte:0.3,0.5,0.3
 part=cube_core:cube_core.glb:matte:1,1,1
 |}
