@@ -17,19 +17,25 @@
    - Camera3d (0,2.5,9)->origin, DirectionalLight at
      (4,8,4) looking at origin (in clustered_decals.humanoc,
      written below).
+   Asset audit B (2026-12-31): icon.png is the TRUE upstream
+   texture (pinned fetch size+md5 via tools/bevy_asset.ml,
+   never committed; bevy branding, CREDITS.md no independent
+   line, MIT/Apache登记) sampled on both patch slabs
+   (texture=...;file=icon.png;uv=true in the project).
    BLOCKED / approximation (registered, not faked): bob and
    the .humanoc project form have no clustered-decal
    surface: no decal clustering/projection in the PBR
-   shader, no base_color_texture sampling, no custom WESL
-   material extension or tag field. Each decal is baked as
-   a tinted patch slab where its axis ray (start->origin)
-   enters the rotated cube (ray/OBB intersection computed
-   below), patch width = decal footprint size/2, colour =
-   the shader's mix(silver, red|blue, 0.5); a paler raised
-   diamond stands in for the icon.png artwork (bird glyph
-   not reproduced, alpha silhouette not clipped). The
-   patch is flat on the entry face: upstream wraps the
-   projection over every surface inside the decal box.
+   shader, no custom WESL material extension or tag field.
+   Each decal is baked as a tinted patch slab where its
+   axis ray (start->origin) enters the rotated cube
+   (ray/OBB intersection computed below), patch width =
+   decal footprint size/2, colour = the shader's
+   mix(silver, red|blue, 0.5) multiplying the true icon
+   texels (upstream shader discards icon RGB and fills the
+   alpha silhouette with the mix colour; bob texture=
+   multiplies, registered residual). The patch is flat on
+   the entry face: upstream wraps the projection over
+   every surface inside the decal box.
    Cube rotate_y(0.02/frame) animation, mouse drag
    move/scale/roll, feathers radio/number-input UI and
    help text: static t=0 snapshot, UI excluded per
@@ -39,6 +45,7 @@
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored, regenerated each run. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 type vec3 = float * float * float
 
@@ -97,7 +104,7 @@ let cube_entry origin dir =
   if !tmin < 0. then failwith "clustered_decals gen: entry behind start";
   (add origin (scale !tmin dir), scale !hit_sign axes.(!hit_axis))
 
-(* One decal: patch + emblem + 12 gizmo edge bars. *)
+(* One decal: true-icon patch + 12 gizmo edge bars. *)
 let emit_decal tag start size =
   let dir = normalize (scale (-1.) start) in
   let len = length start in
@@ -114,11 +121,6 @@ let emit_decal tag start size =
   write_obox (tag ^ "_patch.glb")
     (add entry (scale 0.012 normal)) (a1, a2, normal)
     (half, half, 0.01);
-  (* emblem diamond, rotated 45 deg in the patch plane *)
-  let d1 = normalize (add a1 a2) and d2 = normalize (sub a2 a1) in
-  write_obox (tag ^ "_emblem.glb")
-    (add entry (scale 0.03 normal)) (d1, d2, normal)
-    (half *. 0.55, half *. 0.55, 0.008);
   Printf.printf "%s: entry (%.3f,%.3f,%.3f) normal (%.3f,%.3f,%.3f)\n"
     tag (let (x, _, _) = entry in x) (let (_, y, _) = entry in y)
     (let (_, _, z) = entry in z) (let (x, _, _) = normal in x)
@@ -143,8 +145,10 @@ let emit_decal tag start size =
     edges
 
 let () =
+  Bevy_asset.fetch "assets/branding"
+    [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
   write_obox "cube.glb" (0., 0., 0.) cube_axes (1.5, 1.5, 1.5);
   (* A: tag 1 red tint; B: tag 2 blue tint *)
   emit_decal "decal_a" (1., 3., 5.) 1.1;
   emit_decal "decal_b" (-2., -1., 4.) 2.0;
-  print_endline "clustered_decals: cube + 2 patches/emblems + 24 gizmo bars"
+  print_endline "clustered_decals: cube + 2 true-icon patches + 24 gizmo bars"
