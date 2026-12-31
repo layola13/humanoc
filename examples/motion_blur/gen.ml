@@ -1,4 +1,5 @@
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -61,6 +62,12 @@ let finish header filename =
   List.iter (fun (name, preset, colour) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%s\n" name name preset colour)
     (List.rev !parts);
+  for i = 0 to 19 do
+    for w = 0 to 3 do
+      Printf.fprintf oc
+        "texture=car%d_wheel%d;file=icon.png;tscale=1;uv=true\n" i w
+    done
+  done;
   close_out oc;
   Printf.printf "%s: %d parts\n" filename (List.length !parts)
 
@@ -125,6 +132,8 @@ let car_pose i =
   (x, z, hx /. hl, hz /. hl)
 
 let () =
+  Bevy_asset.fetch "assets/branding"
+    [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
   (* chase camera on car 0, Bevy coords -> bob in header *)
   let (cx, cz, fx, fz) = car_pose 0 in
   let cam = (cx -. fx *. 0.6, -0.59 +. 0.15, cz -. fz *. 0.6) in
@@ -167,8 +176,10 @@ let () =
 #   keys: blocked/excluded. This render is the sharp
 #   chase framing the blur would act on, not a blurred
 #   frame; no fake streaks baked in.
-# - uv_debug ground texture + wheel logo texture:
-#   flat grey / white, textures blocked. Sky sphere
+# - TRUE asset (audit B flip): branding/icon.png wheel
+#   texture pinned fetch size+md5, never committed.
+#   uv_debug ground is code-generated 7x7 grey palette
+#   repeated 4000x (subpixel, flat grey equivalent). Sky sphere
 #   r=4000 unlit blue: backdrop sphere probed black
 #   (inside faces unlit, neon included), so bob's own
 #   world sky stands in; exact blue blocked.
