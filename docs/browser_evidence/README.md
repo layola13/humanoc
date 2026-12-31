@@ -332,3 +332,33 @@ colours and the lighting differ (bob's walls read dark and its ground
 bright, the export's ground saturates and the walls are lit flat). The
 remaining difference is the lit-shader and light units, not the camera
 (both frames put the parts in the same place).
+
+## Light units: what the sweep shows
+
+The exported lights were far too bright or far too dark depending on the
+unit path, so both were measured rather than assumed (ground pixel at
+(320, 700), 640x800, the lighting example):
+
+```
+non-physical intensity   ground pixel        bob's ground
+0.5                      (57, 57, 64)
+2                        (149, 150, 167)
+2.5                      (165, 165, 184)      (173, 140, 168)
+5                        (224, 224, 249)
+10                       (255, 255, 255)
+```
+
+So the project's 100.2, passed straight to PlayCanvas's non-physical
+intensity, saturates (it was the magenta/white picture), while physical
+units made the same lights almost black. The match is near intensity
+2.5 for this scene, i.e. roughly power / 40 -- an empirical scale, not a
+unit derivation, and only checked on one example.
+
+Also found and fixed: a directional light in physical units has its
+colour zeroed (its intensity is read as candela), so the sun now stays in
+non-physical units.
+
+`Material.shader` is always null in this PlayCanvas version (a stub
+getter), so it was never the compile signal it looked like: the lit
+program for the exported materials compiles and links in the page's own
+WebGL 2 (checked directly on the generated shader definition).
