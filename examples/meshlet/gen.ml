@@ -25,16 +25,20 @@
    (ellipsoid_scene), floor cuboid. *)
 let bunny prefix x y dir =
   let p name = prefix ^ "_" ^ name ^ ".glb" in
-  Hb_geometry.ellipsoid_scene (p "body") (x, y, 0.11)
-    (0.075, 0.10, 0.11) 36 24;
+  (* Line4 redo: horizontal body + low head + long thin ears
+     (Stanford-bunny silhouette, still ellipsoid stand-in,
+     real bunny.meshlet_mesh blocked) instead of upright
+     snowman ellipsoids. *)
+  Hb_geometry.ellipsoid_scene (p "body") (x, y -. dir *. 0.02, 0.09)
+    (0.072, 0.115, 0.082) 36 24;
   Hb_geometry.ellipsoid_scene (p "head")
-    (x, y +. dir *. 0.085, 0.24) (0.062, 0.062, 0.066) 36 24;
+    (x, y +. dir *. 0.105, 0.165) (0.055, 0.058, 0.058) 36 24;
   Hb_geometry.ellipsoid_scene (p "ear_l")
-    (x -. 0.03, y +. dir *. 0.06, 0.35) (0.021, 0.025, 0.08) 24 18;
+    (x -. 0.026, y +. dir *. 0.075, 0.29) (0.022, 0.024, 0.085) 24 18;
   Hb_geometry.ellipsoid_scene (p "ear_r")
-    (x +. 0.03, y +. dir *. 0.06, 0.35) (0.021, 0.025, 0.08) 24 18;
+    (x +. 0.026, y +. dir *. 0.075, 0.29) (0.022, 0.024, 0.085) 24 18;
   Hb_geometry.ellipsoid_scene (p "tail")
-    (x, y -. dir *. 0.105, 0.13) (0.036, 0.036, 0.036) 24 18
+    (x, y -. dir *. 0.13, 0.11) (0.03, 0.03, 0.03) 24 18
 
 let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;

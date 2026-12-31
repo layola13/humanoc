@@ -221,11 +221,27 @@ let () =
         add_box open_tiles (cx x, -0.02, cz y) (0.3, 0.08, 0.3);
         let c = adjacent x y in
         if c > 0 then begin
+          (* Line4 redo: readable seven-segment digit (upstream
+             danger number text) instead of pip count. Segments
+             a b c d e f g; digit 0.15 wide x 0.23 tall. *)
           let m = pips.(min c 4 - 1) in
-          for k = 0 to c - 1 do
-            let px = cx x +. (float k -. float (c - 1) /. 2.) *. 0.09 in
-            add_ellipsoid m (px, -0.1, cz y) (0.035, 0.035, 0.035)
-          done
+          let segs = match min c 8 with
+            | 1 -> [1;2] | 2 -> [0;1;6;4;3] | 3 -> [0;1;6;2;3]
+            | 4 -> [5;6;1;2] | 5 -> [0;5;6;2;3]
+            | 6 -> [0;5;6;4;2;3] | 7 -> [0;1;2]
+            | _ -> [0;1;2;3;4;5;6] in
+          let (ox, oz) = (cx x, cz y) in
+          List.iter (fun s ->
+            let (dx, dz, sx, sz) = match s with
+              | 0 -> (0., 0.1, 0.15, 0.035)
+              | 3 -> (0., -0.1, 0.15, 0.035)
+              | 6 -> (0., 0., 0.15, 0.035)
+              | 5 -> (-0.06, 0.05, 0.035, 0.1)
+              | 1 -> (0.06, 0.05, 0.035, 0.1)
+              | 4 -> (-0.06, -0.05, 0.035, 0.1)
+              | _ -> (0.06, -0.05, 0.035, 0.1) in
+            add_box m (ox +. dx, -0.1, oz +. dz) (sx, 0.05, sz))
+            segs
         end
       end else begin
         add_box covered (cx x, -0.08, cz y) (0.3, 0.2, 0.3);
@@ -294,7 +310,7 @@ let () =
   line "clip=flags";
   line "clipdecl=flags:5";
   line "clippose=flags:flags:0,0,-3:0,0,3";
-  line "camera=0,-8.8,0.4:0,0,0:45";
+  line "camera=0,-7.9,0.65:0,0,0.3:45";
   line "light=area:0,-11,1:0,0,0:1,1,1:1400:12,8";
   line "light=point:-4,-5,4:1,1,1:80:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->

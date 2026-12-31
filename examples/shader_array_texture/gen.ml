@@ -352,9 +352,9 @@ let write_all label =
 
 let () =
   ex_name := "shader_array_texture"; ex_id := 702;
-  ex_camera := "4.5,-6.8,4.5:0.3,0,0:45";
-  ex_lights := [ "light=sun:-0.55,0.18,-0.37:1,1,1:5" ];
-  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_camera := "2.6,-7.8,4.2:0.5,0,0:45";
+  ex_lights := [ "light=sun:-0.55,0.18,-0.37:1,1,1:3.5" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.35" ];
   ex_header := "# Bevy examples/shader/array_texture.rs (MIT/Apache upstream), humanoc form:\n# 11 cubes x=-4.5..5.5, directional light, camera (5,5,5)->(1.5,0,0);\n# texture_2d_array of 4 layers selected per cube by MeshTag (x mod 4),\n# tags cycling every 1.5 s. Layers baked as 4 face-tile patterns\n# (red checker / green stripes / blue diagonal / yellow cross) at t=0.\n# BLOCKED: bob has NO texture_2d_array/MeshTag/sampler/shader surface;\n# array_texture.png not copied, pattern texels are equivalent\n# visualisation only, tag cycling is a static snapshot.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_array_texture/shader_array_texture.humanoc \\\n#     --out build/examples/shader_array_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_array_texture.gif\n"
 
 let layer_pattern layer u v =

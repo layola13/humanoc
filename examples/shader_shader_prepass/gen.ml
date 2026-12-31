@@ -348,7 +348,6 @@ let write_all label =
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
       name name preset r g b) ps;
-  Printf.fprintf oc "texture=plane_1;file=icon.png;tscale=1;uv=true\n";
   Printf.fprintf oc "texture=cube_2;file=icon.png;tscale=1;uv=true\n";
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
@@ -356,9 +355,9 @@ let write_all label =
 
 let () =
   ex_name := "shader_shader_prepass"; ex_id := 713;
-  ex_camera := "-1.6,-4.2,2.2:0,0,0.25:45";
+  ex_camera := "-1.1,-3.8,2.4:0,0,0.3:45";
   ex_lights := [ "light=point:4,-4,8:1,1,1:2004:0" ];
-  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.35" ];
   ex_header := "# Bevy examples/shader/shader_prepass.rs (MIT/Apache upstream):\n# Depth+Normal+MotionVector prepass, Msaa::Off, green plane, cubes\n# x=-1 opaque(rotating)/0 alpha-mask/1 alpha-blend with icon.png,\n# shadow point light, fullscreen quad shows prepass output cycled by\n# Space. Baked: 3 cubes + depth/normal/motion inset panels.\n# BLOCKED: bob has NO prepass textures/MSAA/alpha-mask/shader surface;\n# icon not copied, Space/UI excluded, panels are visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_prepass/shader_shader_prepass.humanoc \\\n#     --out build/examples/shader_shader_prepass --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_prepass.gif\n"
 
 let icon_face u v =
@@ -380,10 +379,10 @@ let () =
     let i = int_of_float (u*.8.) and j = int_of_float (v*.8.) in
     if (i+j) mod 2 = 0 then icon_face u v else None);
   (* alpha-blend cube: glass approximation *)
-  col "glass" 0.55 0.7 0.95; box "cube" (1.,0.,0.5) (1.,1.,1.);
+  col "plastic" 0.55 0.7 0.95; box "cube" (1.,0.,0.5) (1.,1.,1.);
   face_tiles (1.,0.,0.5) 1. 8 `Front (fun u v ->
     match icon_face u v with
-    | Some (_, rgb) -> Some ("glass", rgb) | None -> None);
+    | Some (_, rgb) -> Some ("plastic", rgb) | None -> None);
   (* prepass output panels: depth / normals / motion *)
   write_all "shader_shader_prepass"
 ;;

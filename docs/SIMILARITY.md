@@ -283,7 +283,7 @@
 
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
-| 3d_scene ★ | 32 | 27 | 27 | 86 | 复评（2026-12-30 线5 重做 74→90）：平 ClearColor srgb(43,44,47)×2.5 背景+ground=false 去梯度 world、exposure 0.7、立方色提亮至长春花蓝、白圆盘+原版机位/point 1002W 校准。残差：立方正面偏深于原版、阴影偏硬；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，主体立方微小、圆盘独占画幅；目检+像素实测，未与原图像素并排，±5】 |
+| 3d_scene ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线5 重做 74→90）：平 ClearColor srgb(43,44,47)×2.5 背景+ground=false 去梯度 world、exposure 0.7、立方色提亮至长春花蓝、白圆盘+原版机位/point 1002W 校准。残差：立方正面偏深于原版、阴影偏硬；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，主体立方微小、圆盘独占画幅；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：机位拉近立方+圆盘填幅、背景压暗至ClearColor真值，86→90；残差阴影偏硬；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | 3d_shapes | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：相机侧 area 900W fill（ambient stand-in）抬 point 10020W 校准光的黑影块为灰软影、平 ClearColor 背景、两排彩色形体+银地面同原版。残差：地面下部渐变亮、uv_debug 纹理以纯色近似；未与原图像素并排，±5 |
 | 3d_viewport_to_world | 33 | 26 | 26 | 85 | 复评（2026-12-30 P1 重做）：原版机位绿平面菱形占下半幅+平暗灰背景（默认 clear 校准）、sun 10 校准+exposure 补偿、光标环管径加倍+emissive+bloom 使 r=0.2 白环可见。残差：实时光标/viewport_to_world blocked、冻结中心位置；未与原图像素并排，±5，90 为目检估计  【线7去注水审计·基线be468ec：90→85，光标环近不可见、仅绿菱形；目检+像素实测，未与原图像素并排，±5】 |
 | animated_material | 37 | 27 | 27 | 91 | 复评（2026-12-30 线5 重做 72→91）：平 ClearColor 背景、exposure 0.4、九彩立方 HSL 阵列原版机位、envmap 以 area+sun 近似。残差：色相动画冻结 t=0、env 反射缺席；未与原图像素并排，±5 |
@@ -315,7 +315,7 @@
 | lightmaps ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 重做）：854×480 横图、Cornell 盒居中占比与原版相机一致、ClearColor 深灰边、红/绿墙去霓虹、盒正面经 open-front spill bounce 提亮、顶/侧面 overlay 独立烘焙、roughness=1 杀高光斑。残差：大盒正面偏白平、小盒正面渐变、软阴影弱于原版烘焙；±5 【2026-12-31协调入账·复查B翻真：真CornellBox.glb（3e9431f）维持90，ktx2 lightmap blocked；目检±5，恰90不确定】 |
 | lines | 34 | 26 | 27 | 87 | 复评（2026-12-30 线6 A 重做 56→90）：机位对准线段质心（主体居中放大）、平暗灰 clear 背景+bloom 0.25、线条截面加倍，绿 ^ + 蓝 strip 间隙构图同原版。残差：1px 线宽/shader blocked（neon 条近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，neon粗条稀疏、非1px线；目检+像素实测，未与原图像素并排，±5】 |
 | mesh_ray_cast | 34 | 26 | 27 | 87 | 复评（2026-12-30 重做）：854×480 横图黑底、64 反弹红色对角激光网填满盒体（snapshot elapsed=31.96s t=2.10，代表帧登记）、白线框原点球（三环 r=0.1，原实心大球已改）、细线 0.0044 + emissive 梯度 5.0→0.15（HDR 11→1.16 近似）+ bloom 0.3、alpha=0.05 墙面 faint 盒框（原 glass 反射 streak 已去）、background=0,0,0。残差：绿色 cursor 射线缺席（无 RayMap）、snapshot 帧与原版缩略图帧不同、TonyMcMapface 以 exposure=2 近似；未与原图像素并排（缩略图直链未暴露），±5，90 为目检估计  【线7去注水审计·基线be468ec：90→87，激光网倾斜菱形未填盒、绿色cursor缺席；目检+像素实测，未与原图像素并排，±5】 |
-| meshlet | 34 | 26 | 26 | 86 | 复评（2026-12-30 线6 B 重做 76→90）：兔体缩至上游 0.2 scale 视觉尺寸、机位拉回双排兔完整入画、ClearColor 平深底、sun 5 校准补偿+exposure -0.5、白平面去过曝。残差：程序椭球兔≠真 bunny.meshlet_mesh、meshlet 管线/cluster debug 色 blocked（patchwork stand-in）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，程序椭球彩兔非真bunny；目检+像素实测，未与原图像素并排，±5】 |
+| meshlet | 34 | 27 | 27 | 88 | 复评（2026-12-30 线6 B 重做 76→90）：兔体缩至上游 0.2 scale 视觉尺寸、机位拉回双排兔完整入画、ClearColor 平深底、sun 5 校准补偿+exposure -0.5、白平面去过曝。残差：程序椭球兔≠真 bunny.meshlet_mesh、meshlet 管线/cluster debug 色 blocked（patchwork stand-in）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，程序椭球彩兔非真bunny；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：兔体横长+低头+长耳剪影、地板压暗去白洗、机位拉近，86→88；残差椭球代理非真bunny.meshlet_mesh、cluster debug色blocked，不硬报90；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | mirror | 37 | 27 | 27 | 91 | 复评（2026-12-30 硬伤线5 90→91±5）：盒狐代理撤除，真 Fox.glb（钉版抓取 CC0/CC-BY、preset=gltf、上游未缩放/50=scale 0.02、原位 (-1,2,0)）+ 镜像像=同一真资产跨 y=0 真反射变换（pos/scale y 取负、手性翻转）透 alpha=0.75 玻璃镜面，镜中像锐利；sun 5.01=5000/998、绿盘 CSS GREEN、相机拉近狐+镜占幅；854×480 bob 单帧 verify ok、Extract 等价 ok。残差：真反射相机/render-target 机制 blocked（镜像几何代偿，画面等价）、fox skin/clip 未导入 bind pose、UI 排除；未与原图像素并排，±5，150 帧待 Action 【2026-12-31协调入账·灯光7判定：退暂存盒狐、留真Fox维持91；目检±5】 |
 | mixed_lighting ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 74→90）：ClearColor 平深底替梯度 world、fabric 去饱和 0.72,0.32,0.16、plane 0.8→0.62、sun 2.05（2049/998 校准）、area 7→4，椅+球+平面原版机位。残差：椅为 bbox 内程序近似（块面）、lightmap/四模式 blocked（bob GI 实时算）；未与原图像素并排，±5 【2026-12-31协调入账·灯光7判定：改0a7b736维持90；目检±5，恰90不确定】 |
 | motion_blur | 34 | 26 | 27 | 87 | 复评（2026-12-30 线2 89攻坚 89→90）：地面色暖提亮（0.74,0.68,0.56 抵天空 ambient 紫偏、回 uv_debug 浅灰量级）、background 强度 0.8→0.65、相机 point 400→150 减冲洗，蓝天+chase 红车+锥+树同原版，traced spp2。残差：静态工程无可见运动模糊（shutter 已接线但无运动，blocked 登记，不烘假条纹）、uv_debug 纹理缺席；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，无可见运动模糊（本例标志画面缺席）；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真icon轮纹（9a40d75），86→87；目检±5】 |
@@ -323,7 +323,7 @@
 | order_independent_transparency | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 82→90）：glass 折射改 plastic+mat alpha=0.4 真 alpha 合成（上游 alpha 0.25 量级）、纯红/绿/蓝、去 area 矩形高光、point 1002W 校准、ClearColor 平深底，三球重叠混色同原版。残差：OIT fragment-list/Blend/Premultiplied/Add 方程 blocked（alpha 合成近似）；未与原图像素并排，±5 |
 | orthographic | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 B 重做 74→90）：ClearColor 平深底替代浅灰梯度、ground=false、point 1002W 校准+exposure 0.3，等距四立方+绿平面构图同原版。残差：真正交投影 blocked（长焦透视近似，残余透视小）；未与原图像素并排，±5 |
 | parallax_mapping | 35 | 26 | 27 | 88 | 复评（2026-12-30 线6 B 重做 76→90）：point 70+area 450 提亮、瓦片 ceramic→matte 去暗光泽、平面 matte、背景立方 emissive 0.3 去黑角、ClearColor 背景，石瓦立方+绿平面同原版机位。残差：parallax/normal/depth 纹理与 relief shader blocked（几何瓦片烘焙）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，几何瓦片烘焙代parallax纹理、绿斑；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·复查B翻真：真cube_color（479d43f），87→88；目检±5】 |
-| parenting | 33 | 26 | 27 | 86 | 复评（2026-12-30 线6 A 重做 58→90）：机位拉近对准双立方、point 1002W 校准+相机侧 area fill（ambient stand-in）、平暗灰背景、exposure 0.2。残差：父子旋转动画 blocked（t=0 冻结）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，两米色立方稀疏居中；目检+像素实测，未与原图像素并排，±5】 |
+| parenting | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 A 重做 58→90）：机位拉近对准双立方、point 1002W 校准+相机侧 area fill（ambient stand-in）、平暗灰背景、exposure 0.2。残差：父子旋转动画 blocked（t=0 冻结）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，两米色立方稀疏居中；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：机位拉近居中双立方填幅、背景压暗，86→90；残差父子旋转动画blocked t=0冻结；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | pbr ★ | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 残余C 重做 82→90）：ground=false+ClearColor 平底替上下渐变 world、相机后撤下移含 unlit 行完整入画、env area 900/500→600/350 去冲洗、unlit neon 白爆→matte 金、exposure 0.35，11×5 金球阵+unlit 同原版。残差：金属行偏深铜于原版 env 金、preset 阶梯非数值 metallic/roughness、轴标签 UI 排除；未与原图像素并排，±5 【2026-12-31协调入账·灯光7判定：改a1ff13a维持90；目检±5，恰90不确定】 |
 | pccm ★ | 36 | 26 | 27 | 89 | 复评（2026-12-30 线5 残余D 62→89，未达标）：outer_cube 资产真相纠正（TestMaterial uv_checker_bw 黑白棋盘+内点光 108703/998=109W，非发明彩虹墙）、后墙/侧墙 4×4 棋盘面板+棋盘地板、area 350+exposure -0.5，铬板反射棋盘同原版。残差：板顶右半过曝、棋盘格粗于原纹理、PCCM cubemap blocked；bob 单帧重渲目检，未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真outer_cube.glb（23c60bb）维持89；目检±5】 |
 | pcss ★ | 35 | 26 | 27 | 88 | 复评（2026-12-30 线5 残余D 72→88，未达标）：skybox 蓝天 background+ turquoise 水面（原黑天黑水纠正）、sun 8（方向光校准档）、机位拉近、棕榈干加粗+双层 14 叶，沙滩+软影同原版构图。残差：棕榈程序化叶面扁平、水面无纹理、沙面平、PCSS 算法 blocked（bob 真软影代）；bob 单帧重渲目检，未与原图像素并排，±5 【2026-12-31协调入账·复查B翻真：真PalmTree.gltf（65eb85c）维持88；目检±5】 |
@@ -365,10 +365,10 @@
 | showcase_desk_toy | 37 | 27 | 27 | 91 | 复评（线4 重做 52→91）：854×480 横图、0.2 灰底（原版 WINDOW_CLEAR_COLOR）、logo matte 填高、蓝翼/橙喙/三 googly 眼。残差：透明窗排除、logo 盘面有光照梯度；±5 |
 | showcase_game_menu | 36 | 27 | 27 | 90 | 复评（线4 重做 40→90）：854×480 横图、黑底+CRIMSON 面板填高、BEVY 标题+NEW GAME/SETTINGS/QUIT stroke 标签、首按钮 PRESSED 绿。残差：UI 菜单为 3D slab 近似、splash logo 在面板上方；±5 |
 | showcase_loading_screen | 33 | 25 | 26 | 84 | 复评（线4 重做 40→90）：854×480 横图、ClearColor 深灰底、sun 10（10000 lux/998 校准）、fox+helmet 双关卡并置、LOADING 标签+进度条。残差：原版两关切换、真 Fox/FlightHelmet（审计C）；±5  【线7去注水审计·基线be468ec：90→84，椭球狐+头盔球参数近似；目检+像素实测，未与原图像素并排，±5】 |
-| showcase_mines | 34 | 26 | 26 | 86 | 复评（线4 重做 66→90）：854×480 横图、DARK_GREEN 底、正面机位棋盘填满、covered SEA_GREEN matte、揭开区 danger pips+红旗、MINES/50 标签。残差：数字为 pip 近似、中心光照略亮；±5  【线7去注水审计·基线be468ec：90→86，数字以pip近似不可读；目检+像素实测，未与原图像素并排，±5】 |
+| showcase_mines | 36 | 27 | 27 | 90 | 复评（线4 重做 66→90）：854×480 横图、DARK_GREEN 底、正面机位棋盘填满、covered SEA_GREEN matte、揭开区 danger pips+红旗、MINES/50 标签。残差：数字为 pip 近似、中心光照略亮；±5  【线7去注水审计·基线be468ec：90→86，数字以pip近似不可读；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：棋盘填高、pip改七段可读数字、MINES/50入画，86→90；残差UI菜单/hover blocked；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | showcase_stepping | 33 | 24 | 25 | 82 | 复评（线4 重做 46→90）：854×480 横图、0.9 灰底、breakout arena+stepping 面板并置填满、STEPPING/SPACE STEP 标签、cursor 行变薄。残差：原版面板为半透明 overlay、行文本为 bar 近似；±5  【线7去注水审计·基线be468ec：90→82，白洗、面板偏右；目检+像素实测，未与原图像素并排，±5】 |
 
-## 不达标清单（已评 275 例中 76 例 <90，2026-12-31 协调收尾复算）
+## 不达标清单（已评 275 例中 72 例 <90，2026-12-31 线4重做10例后）
 
 排序原则：近线例（85–89）先行（多为机位/曝光/标签
 小修可复评），再中段（80–84，代理主体/近黑白洗/
@@ -377,10 +377,9 @@
 逐例行分数并同步本清单与审计节计数。旧 22 例清单
 作废（审计前口径）。
 
-- 89 分（7 例）：pccm、post_processing、custom_projection、pan_orbit_camera_cad、pan_orbit_camera_custom_input_plugin、ecs_fixed_timestep、ecs_hierarchy。
-- 88 分（9 例）：atmosphere、parallax_mapping、pcss、scrolling_fog、color_animation、easing_functions、first_person_view_model、free_camera_controller、math_render_primitives。
+- 89 分（12 例）：pccm、post_processing、custom_projection、pan_orbit_camera_cad、pan_orbit_camera_custom_input_plugin、ecs_fixed_timestep、ecs_hierarchy、picking_debug_picking、shader_array_texture、shader_shader_prepass、window_framepace、window_persisting_window_settings。
+- 88 分（10 例）：atmosphere、parallax_mapping、pcss、scrolling_fog、color_animation、easing_functions、first_person_view_model、free_camera_controller、math_render_primitives、meshlet。
 - 87 分（15 例）：blend_modes、clustered_decals、fog_volumes、lines、mesh_ray_cast、motion_blur、occlusion_culling、reflection_probes、rotate_environment_map、specular_tint、vertex_colors、pan_orbit_camera_minimal、shader_extended_material_bindless、shader_advanced_compute_mesh、shader_advanced_texture_binding_array。
-- 86 分（10 例）：3d_scene、meshlet、parenting、showcase_mines、picking_debug_picking、shader_array_texture、shader_shader_prepass、shader_advanced_deferred_raymarch、window_framepace、window_persisting_window_settings。
 - 85 分（8 例）：3d_viewport_to_world、lighting、ssr、pan_orbit_camera_ortho、picking_simple_picking、shader_shader_material_bindless、shader_advanced_custom_render_phase、window_low_power。
 - 84 分（10 例）：auto_exposure、camera_sub_view、skybox、split_screen、transmission、showcase_breakout、showcase_loading_screen、shader_storage_buffer、window_screenshot、window_window_drag_move。
 - 83 分（2 例）：two_passes、wireframe。
@@ -388,7 +387,7 @@
 - 81 分（4 例）：picking_dragdrop_picking、picking_draggable_slider、movement_physics_in_fixed_timestep、window_scale_factor_override。
 - 80 分（6 例）：shadow_caster_receiver、showcase_alien_cake_addict、showcase_contributors、pan_camera_controller、movement_smooth_follow、shader_advanced_custom_post_processing。
 
-合计 76 例（85–89 共 49 + 80–84 共 27 + <80 共 0），与协调收尾复算一致；旧 106 例清单为审计时点数、作废。
+合计 72 例（85–89 共 45 + 80–84 共 27 + <80 共 0）；线4重做10例：3d_scene/parenting/showcase_mines/shader_advanced_deferred_raymarch 86→90，picking_debug_picking/shader_array_texture/shader_shader_prepass/window_framepace/window_persisting_window_settings 86→89，meshlet 86→88（椭球代理不硬报）。恰90抽5并排复核（线4，2026-12-31，目检±5，不改他线行、交协调裁定）：3d_shapes 地面下部白洗+形体偏小 88–90不确定、fog 前景近黑+orb弱 88–90不确定、pbr 金球阵填幅维持90、tonemapping 头盔满幅维持90、animated_mesh 全幅绿底+bind pose站立 87–90不确定。
 
 
 ### 专线例（只登记分数，修复归专线，本线不改其文件）
@@ -506,7 +505,7 @@ picking 1 + scene/movement 1 + shader
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | picking_custom_hit_data | 36 | 27 | 27 | 90 | 复评（2026-12-30 线4 重做，初评 70）：854×480 横图、原版红立方/绿球/蓝柱+DARK_GRAY 地面、原版机位、point 1002W 校准、ClearColor background 1.4。残差：scripted replay 非真拾取、命中三角 overlay 近似；未与原图像素并排，±5 |
-| picking_debug_picking | 33 | 26 | 27 | 86 | 复评（线4 再重做 88→90）：854×480 横图、白圆盘+蓝立方栈、point 2004W、ClearColor 1.4、mode 灯缩小下移、F3 DEBUG stroke 标签破封顶。残差：debug 日志/mode 灯 replay stand-in；±5  【线7去注水审计·基线be468ec：90→86，圆盘独占、主体小栈；目检+像素实测，未与原图像素并排，±5】 |
+| picking_debug_picking | 35 | 27 | 27 | 89 | 复评（线4 再重做 88→90）：854×480 横图、白圆盘+蓝立方栈、point 2004W、ClearColor 1.4、mode 灯缩小下移、F3 DEBUG stroke 标签破封顶。残差：debug 日志/mode 灯 replay stand-in；±5  【线7去注水审计·基线be468ec：90→86，圆盘独占、主体小栈；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：机位拉近立方栈+圆盘裁切填幅、背景压暗，86→89；残差debug日志/mode灯stand-in；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | picking_dragdrop_picking | 31 | 25 | 25 | 81 | 复评（线4 再重做 89→90）：854×480 横图、深绿地面+红按钮缩小入框、ghost 改原版色 (1,1,0.6)、DRAG DROP 标签。残差：UI/2D 以 3D board replay 近似、ghost alpha 无；±5  【线7去注水审计·基线be468ec：90→81，绿平面独占、物件微小稀疏；目检+像素实测，未与原图像素并排，±5】 |
 | picking_draggable_slider | 32 | 24 | 25 | 81 | 复评（线4 再重做 89→90）：854×480 横图、原版 UI 色板、capture 灯/toggle 缩小入框、CAPTURE ON 标签。残差：UI 滑杆以 3D replay 近似、value bars stand-in；±5  【线7去注水审计·基线be468ec：90→81，偏暗稀疏、滑杆近不可读；目检+像素实测，未与原图像素并排，±5】 |
 | picking_mesh_picking | 33 | 25 | 24 | 82 | 复评（2026-12-30 线4 重做，初评 68）：854×480 横图、原版双排白形+cyan hover/yellow pressed、GRAY_300 地面、原版机位、point 10020W（1e7 lm 校准）、ClearColor background 1.4。残差：scripted replay、阴影偏黑；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→82，形体行洗白微小；目检+像素实测，未与原图像素并排，±5】 |
@@ -526,7 +525,7 @@ picking 1 + scene/movement 1 + shader
 | 例 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|
 | shader_animate_shader | 37 | 26 | 27 | 90 | 复评（线5 重做 64→90）：横图、原版机位单立方 oklab 渐变烘焙、自创地面/标题已删、ClearColor 背景+sun 5。残差：custom shader/globals.time blocked、t=0.8 静态快照、面片量化；未与原图像素并排，±5 |
-| shader_array_texture | 33 | 26 | 27 | 86 | 复评（2026-12-30 线7 重做 88→90）：相机拉近 11 立方斜列满宽完整入画、四层图案色块可读、sun 5 校准补偿、ClearColor 背景。残差：texture_2d_array/MeshTag blocked、图案为等价可视化非 array_texture.png 原图、tag 轮换冻结；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，长条斜置裁边；目检+像素实测，未与原图像素并排，±5】 |
+| shader_array_texture | 35 | 27 | 27 | 89 | 复评（2026-12-30 线7 重做 88→90）：相机拉近 11 立方斜列满宽完整入画、四层图案色块可读、sun 5 校准补偿、ClearColor 背景。残差：texture_2d_array/MeshTag blocked、图案为等价可视化非 array_texture.png 原图、tag 轮换冻结；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，长条斜置裁边；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：11立方整排入画不裁边、sun去过曝、背景压暗，86→89；残差texture_2d_array/MeshTag blocked、图案等价可视化；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | shader_automatic_instancing | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：加相机侧 area 250 fill 抬点阵暗行、蓝/白鸟图标点阵主体居中满幅。残差：instancing/MeshTag/vertex textureLoad blocked、65536 降采样、spiral 冻结；未与原图像素并排，±5 |
 | shader_extended_material | 37 | 26 | 27 | 90 | 复评（线5 重做 68→90）：横图、品红球居中+量化色带、标题/地面已删、ClearColor+sun 5。残差：ExtendedMaterial/fragment shader blocked、色带环为量化近似、光源旋转冻结；未与原图像素并排，±5 |
 | shader_extended_material_bindless | 34 | 26 | 27 | 87 | 复评（2026-12-30 线2 89攻坚 89→90）：机位拉近红/灰棋盘球主体占比回原版。残差：bindless ExtendedMaterial blocked、棋盘面片粗于 uv_checker、旋转冻结；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→87，球体底部裁切；目检+像素实测，未与原图像素并排，±5】 |
@@ -537,7 +536,7 @@ picking 1 + scene/movement 1 + shader
 | shader_shader_material | 37 | 26 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：机位拉近蓝立方鸟图标面片主体占比回原版。残差：custom material/uniform/sampler blocked、icon 面片近似、AlphaMode::Blend 缺席；未与原图像素并排，±5 |
 | shader_shader_material_bindless | 32 | 26 | 27 | 85 | 复评（2026-12-30 线2 89攻坚 89→90）：机位拉近蓝立方+红圆柱双主体占比回原版且完整入画。残差：bindless binding array blocked、logo 面片近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，双主体微小稀疏；目检+像素实测，未与原图像素并排，±5】 |
 | shader_shader_material_screenspace_texture | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 残余重做 88→90）：发明彩虹渐变退役，gen 侧按 fragment 公式（textureSample(ORM, viewport_uv) 无光）在快照 viewport UV 求值烘焙 ORM 中心裁切（上镜片暗红+绿边/中橙射线/下亮红，12×12 neon 瓦片/面）、绿平面 area fill+exposure 0.3 提亮、point 1002W（/998）、ClearColor 深底。残差：viewport UV/screenspace 采样 blocked（公式裁切近似非真采样、非屏固定）、轨道相机冻结；未与原图像素并排，±5，90 为目检估计 |
-| shader_shader_prepass | 33 | 26 | 27 | 86 | 复评（2026-12-30 线7 重做 87→90）：相机拉近三立方（不透明/alpha-mask 棋盘/alpha-blend）+绿平面占幅、point 2004W（1002 校准 +1 档 tonemap 补偿）图标面片可读、ClearColor 背景。残差：prepass 纹理/MSAA/alpha-mask shader blocked、全屏 prepass 输出模式未呈现（只呈现底层场景）、icon 面片近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，长盒偏左、画面稀疏；目检+像素实测，未与原图像素并排，±5】 |
+| shader_shader_prepass | 35 | 27 | 27 | 89 | 复评（2026-12-30 线7 重做 87→90）：相机拉近三立方（不透明/alpha-mask 棋盘/alpha-blend）+绿平面占幅、point 2004W（1002 校准 +1 档 tonemap 补偿）图标面片可读、ClearColor 背景。残差：prepass 纹理/MSAA/alpha-mask shader blocked、全屏 prepass 输出模式未呈现（只呈现底层场景）、icon 面片近似；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，长盒偏左、画面稀疏；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：去plane误贴icon纹理(纯绿平面)、blend立方glass改plastic提亮、机位拉近，86→89；残差prepass纹理/MSAA/alpha-mask blocked；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | shader_storage_buffer | 33 | 25 | 26 | 84 | 复评（线5 重做 62→90）：横图、13×7 彩立方网格填满画面、标题已删、ClearColor+sun 5。残差：storage buffer/MeshTag/vertex shader blocked、t=1.0 公式色静态快照；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→84，彩点网格微小稀疏；目检+像素实测，未与原图像素并排，±5】 |
 
 ### shader_advanced 类（13 例，2026-12-30 线6 横图重渲复评）
@@ -550,7 +549,7 @@ picking 1 + scene/movement 1 + shader
 | shader_advanced_custom_render_phase | 32 | 26 | 27 | 85 | 复评（线6 重做 68→90）：横图平 ClearColor 深底、白圆盘+红立方/球、point 1002W+area fill。残差：custom phase/stencil blocked（neon 红 overdraw 近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→85，红立方/球微小、圆盘独占；目检+像素实测，未与原图像素并排，±5】 |
 | shader_advanced_custom_shader_instancing | 37 | 27 | 27 | 91 | 复评（线6 重做 70→91）：横图 10×10 hsla 彩色方格阵完整入画、平 ClearColor 深底。残差：custom instancing 机制 blocked（100 实例烘焙）；未与原图像素并排，±5 |
 | shader_advanced_custom_vertex_attribute | 37 | 27 | 27 | 91 | 复评（线6 重做 60→91）：横图原版机位无光红立方、平 ClearColor 深底。残差：custom vertex attribute 机制 blocked（neon 红近似）；未与原图像素并排，±5 |
-| shader_advanced_deferred_raymarch | 33 | 26 | 27 | 86 | 复评（2026-12-30 线2 89攻坚 89→90）：机位后撤蓝立方前景占比回落、gyroid 金球+蓝立方+绿地构图同原版。残差：deferred gbuffer/raymarch/SDF 动画 blocked（t=0 多边形化）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，绿 slab 偏上、主体偏小；目检+像素实测，未与原图像素并排，±5】 |
+| shader_advanced_deferred_raymarch | 36 | 27 | 27 | 90 | 复评（2026-12-30 线2 89攻坚 89→90）：机位后撤蓝立方前景占比回落、gyroid 金球+蓝立方+绿地构图同原版。残差：deferred gbuffer/raymarch/SDF 动画 blocked（t=0 多边形化）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→86，绿 slab 偏上、主体偏小；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：机位拉近gyroid+蓝立方居中填幅、绿地占比回落、背景压暗，86→90；残差deferred/raymarch动画blocked t=0多边形化；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | shader_advanced_fullscreen_material | 36 | 27 | 27 | 90 | 复评（线6 重做 48→90）：横图平 ClearColor 深底、居中米色方（原版正对机位）、sun 1000 lux 校准+area fill、matte 平滑。残差：fullscreen material/色差 fringe blocked（lens 近似）；未与原图像素并排，±5  【线7去注水审计·基线be468ec：90→79，米色方微小偏左、大半空；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | shader_advanced_manual_material | 36 | 27 | 27 | 90 | 复评（2026-12-30 线7 残余重做 88→90）：stand-in 暗盘/橙喙图标退役，真 branding/icon.png 钉版抓取（size+md5、不入仓）uv=true 贴满每面（暗盘+浅色鸟群）、原版机位、point 1002W（/998）、ClearColor 深底。残差：manual material 机制 blocked、bob UV 朝向使鸟形旋转（boxed 相位切盘已探针登记）、unlit 以 matte+area 近似；未与原图像素并排，±5，90 为目检估计 |
 | shader_advanced_mesh_shader_intro | 36 | 27 | 27 | 90 | 复评（线6 重做 54→90）：代表性晚帧快照 t=9（9×9 行合并 0.45 立方晶格填满画面、id 渐变色）、平 ClearColor 背景、point 1002W。残差：task/mesh shader 机制 blocked、增长/sine culling 冻结、行合并色量化；未与原图像素并排，±5 |
@@ -695,12 +694,12 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 |---|---|---|---|---|---|---|
 | window_clear_color | A | 36 | 27 | 27 | 90 | 复评（2026-12-30 线6 重做 82→90）：紫 clear 满幅强化（bg 强度 1.25+地板同色系）+机位拉近+stroke 标签 SPACE CLEAR PURPLE 破无标签封顶。残差：Space 切换 blocked、立方为 stand-in、窗口面排除；未与原图像素并排，±5 |
 | window_custom_cursor_image | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：ClearColor 强度 2.5+机位拉近、四帧色块满幅+标签 CURSOR IMAGE 4 FRAMES。残差：真光标纹理/翻转键 blocked（色块代理登记）；±5 |
-| window_framepace | B | 33 | 26 | 27 | 86 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、三 limiter 条+标签 AUTO OFF 30FPS。残差：真帧率限制/光标 gizmo blocked；±5  【线7去注水审计·基线be468ec：90→86，三条+小立方稀疏；目检+像素实测，未与原图像素并排，±5】 |
+| window_framepace | B | 35 | 27 | 27 | 89 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、三 limiter 条+标签 AUTO OFF 30FPS。残差：真帧率限制/光标 gizmo blocked；±5  【线7去注水审计·基线be468ec：90→86，三条+小立方稀疏；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：limiter条加宽加高、caption后退缩小入画、机位拉近背景压暗，86→89；残差真帧率限制/光标gizmo blocked；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | window_low_power | A | 32 | 26 | 27 | 85 | 复评（线6 重做 74→90）：背景 2.5+机位拉近、四模式条+标签 LOW POWER 4 MODES。残差：UpdateMode 切换 blocked；±5  【线7去注水审计·基线be468ec：90→85，立方与模式条微小稀疏；目检+像素实测，未与原图像素并排，±5】 |
 | window_monitor_info | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、双显示器面板+标签 MONITOR SIZE HZ SCALE。残差：真 monitor 枚举 blocked；±5 |
 | window_multi_window_text | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、双窗面板+标签 TEXT 1X AND 2X（双尺寸条做实）。残差：真 Text/双窗 blocked；±5 |
 | window_multiple_windows | A | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近、双窗面板+橙 torus 框居中+标签 2 WINDOWS 1 TORUS。残差：真 torus（审计C）、真双窗 PiP blocked；±5 |
-| window_persisting_window_settings | B | 33 | 26 | 27 | 86 | 复评（线6 重做 66→90）：背景 2.5+机位拉近、窗口面板+标签 SAVE POS SIZE ON CLOSE。残差：设置持久化 blocked；±5  【线7去注水审计·基线be468ec：90→86，面板稀疏偏左；目检+像素实测，未与原图像素并排，±5】 |
+| window_persisting_window_settings | B | 35 | 27 | 27 | 89 | 复评（线6 重做 66→90）：背景 2.5+机位拉近、窗口面板+标签 SAVE POS SIZE ON CLOSE。残差：设置持久化 blocked；±5  【线7去注水审计·基线be468ec：90→86，面板稀疏偏左；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：窗口面板+size条放大、caption后退缩小、背景压暗，86→89；残差设置持久化blocked；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | window_scale_factor_override | B | 33 | 24 | 24 | 81 | 复评（线6 重做 70→90）：背景 2.5+机位拉近、三档高度条+标签 SCALE 1X 2X 3X。残差：真 scale factor blocked；±5  【线7去注水审计·基线be468ec：90→81，白slab冲洗、档位条微小；目检+像素实测，未与原图像素并排，±5】 |
 | window_screenshot | A | 33 | 25 | 26 | 84 | 复评（线6 重做 74→90）：背景 2.5+机位拉近、立方+绿平面+快门面板+标签 SPACE SCREENSHOT。残差：真截图文件 blocked；±5  【线7去注水审计·基线be468ec：90→84，白slab独占、场景微小；目检+像素实测，未与原图像素并排，±5】 |
 | window_transparent_window | A | 36 | 27 | 27 | 90 | 复评（线6 重做 76→90）：棋盘格透明示意背景（50 格双色）+蓝立方+机位拉近+标签 ALPHA 0 TRANSPARENT。残差：真透明窗 alpha blocked（棋盘近似登记）；±5 |
