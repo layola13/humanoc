@@ -220,7 +220,9 @@ let panel_png =
   png_gray 64 128 (fun x y ->
     let v = float_of_int y /. 127.0 in
     let u = float_of_int x /. 63.0 in
-    let grad = 0.45 +. 0.55 *. (v ** 1.5) in
+    (* 0.55 base (line6): panel top luma 99 vs original
+       109, bottom 165 vs 169 -- flatten, not brighten. *)
+    let grad = 0.55 +. 0.45 *. (v ** 1.5) in
     let edge = 0.78 +. 0.22 *. sin (3.14159265 *. u) in
     clamp255 (grad *. edge))
 
@@ -255,28 +257,37 @@ let patch_showroom file =
   let bin = Bytes.of_string
       (String.sub d bin_off (String.length d - bin_off)) in
   let j = json in
-  (* Ceiling / Wall / Floor baked emissive averages, warm *)
+  (* Ceiling / Wall / Floor baked emissive averages, warm.
+     Wall/ceiling raised (line6 fast wall calibration
+     2026-12-31): bob drops the WebP baked maps, so the
+     flat factor alone left walls at luma ~21-24 vs the
+     original thumbnail's ~32 while panels already matched
+     (~144 vs ~146); distribution fix, not exposure. *)
   let j = replace_once j
       "\"emissiveFactor\":[0.07782582938671112,0.07782582938671112,0.07782582938671112]"
-      "\"emissiveFactor\":[0.05,0.04,0.027]" in
+      "\"emissiveFactor\":[0.09,0.072,0.05]" in
   let j = replace_once j
       "\"emissiveFactor\":[0.027691692113876343,0.027691692113876343,0.027691692113876343]"
-      "\"emissiveFactor\":[0.055,0.042,0.028]" in
+      "\"emissiveFactor\":[0.13,0.1,0.068]" in
   let j = replace_once j
       "\"emissiveFactor\":[0.06336459517478943,0.06336459517478943,0.06336459517478943]"
       "\"emissiveFactor\":[0.02,0.016,0.011]" in
   (* Floor: upstream metalness 0.7 + tile map + sharp
-     roughness (was default 1 once the map dropped) *)
+     roughness (was default 1 once the map dropped).
+     baseColor darkened (line6 fast calibration): at 0.22
+     the drawn floor read mid-grey (p50 31-38 vs original
+     24, tiles washed); original floor is near-black
+     glossy, reflection carried by metalness. *)
   let j = replace_once j
       "\"baseColorFactor\":[0.029999999329447746,0.029999999329447746,0.03200000151991844,1],\"metallicRoughnessTexture\":{\"index\":3}"
-      "\"baseColorFactor\":[0.22,0.22,0.23,1],\"baseColorTexture\":{\"index\":2},\"roughnessFactor\":0.08,\"metallicFactor\":0.7" in
+      "\"baseColorFactor\":[0.07,0.07,0.075,1],\"baseColorTexture\":{\"index\":2},\"roughnessFactor\":0.16,\"metallicFactor\":0.7" in
   let j = replace_once j
       ",\"normalTexture\":{\"index\":2},\"occlusionTexture\":{\"index\":3}"
       "" in
   (* PlatformTop: upstream metalness 0.85 *)
   let j = replace_once j
       "\"baseColorFactor\":[0.012000000104308128,0.012000000104308128,0.013000000268220901,1],\"roughnessFactor\":0.05000000074505806,\"metallicFactor\":0"
-      "\"baseColorFactor\":[0.3,0.3,0.31,1],\"roughnessFactor\":0.05,\"metallicFactor\":0.85" in
+      "\"baseColorFactor\":[0.09,0.09,0.095,1],\"roughnessFactor\":0.12,\"metallicFactor\":0.85" in
   let j = replace_once j
       "\"emissiveFactor\":[0.008115021511912346,0.008115021511912346,0.008115021511912346]"
       "\"emissiveFactor\":[0.02,0.016,0.012]" in
