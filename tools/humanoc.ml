@@ -377,10 +377,40 @@ let cmd_playcanvas hb_cli project out_dir =
       end
     end else None
   in
+  (* main.rt input surface: the input_* examples describe a keyboard/
+     mouse poll (ButtonInput<KeyCode>, KeyboardInput, MouseButton...)
+     in their header comments; the file itself is a headless diagram.
+     The kinds named there become a real PlayCanvas input loop. *)
+  let input_line =
+    let main_rt = Filename.concat project_dir "main.rt" in
+    if file_exists main_rt then begin
+      let text = read_file main_rt in
+      let kinds =
+        [ ("KeyboardInput", "keyboard"); ("ButtonInput<KeyCode>", "keyboard");
+          ("ButtonInput<Key>", "keyboard"); ("MouseButton", "mouse");
+          ("MouseMotion", "motion"); ("MouseWheel", "wheel") ]
+      in
+      let found =
+        List.fold_left
+          (fun acc (pat, kind) ->
+             if List.mem kind acc then acc
+             else if
+               (try ignore (Str.search_forward (Str.regexp_string pat) text 0); true
+                with Not_found -> false)
+             then acc @ [ kind ]
+             else acc)
+          [] kinds
+      in
+      if found = [] then None
+      else Some ("# main.rt input: " ^ String.concat " " found)
+    end else None
+  in
   let project_text =
-    match systems_line with
-    | Some line -> project_text ^ "\n" ^ line ^ "\n"
-    | None -> project_text
+    match systems_line, input_line with
+    | Some line, Some input -> project_text ^ "\n" ^ line ^ "\n" ^ input ^ "\n"
+    | Some line, None -> project_text ^ "\n" ^ line ^ "\n"
+    | None, Some input -> project_text ^ "\n" ^ input ^ "\n"
+    | None, None -> project_text
   in
   mkdir_p out_dir;
   (* hb_cli cwd=project_dir: absolutise relative --out. *)
