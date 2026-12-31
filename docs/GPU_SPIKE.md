@@ -616,3 +616,22 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
    不许宣称（D7）。
 4. 探针只取 device[0]、单队列、单帧：多设备选择、
    时域累积、raymarch 体积（D6）均未做。
+
+### fast 去光追效果对比图（用户要看，2026-12-31 傍晚）
+
+- 现跑（SwiftShader ICD 可逆指向，build/hb_gpu_probe，
+  selftest 465）：--fog-chain / --fog-upsample / --fog /
+  --ssr / --ssao / --scene 及 --scene-package
+  volumetric_fog --fog、cornell 包，全部 exit 0 出帧。
+- 对比图仓外 proactivity/2026-12-31-evening/
+  fast_compare.png（1280x720 四宫格，标注 FAST 非验收）：
+  bob traced volumetric_fog（噪点糊）vs fast 同场景包
+  fog（干净无噪但洗白，producer-clear atlas+灯
+  shadow-disabled 已登记残余）；fast fog-chain 光柱
+  （干净锐、无噪，探针场景）vs bob traced shafts。
+- 诚实口径：fast 帧无蒙特卡洛噪点是真，画质未达
+  PlayCanvas 也是真（洗白、材质/纹理面未全接）；
+  shafts 同场景 fast 帧未出（OCaml 工具链本机消失，
+  producer 产不出 shafts scene 包，待恢复后补）。
+  bob traced 仍唯一验收真相，fast 帧不进
+  preview/台账/verify。
