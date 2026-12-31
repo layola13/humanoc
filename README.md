@@ -149,3 +149,41 @@ render 同流水线真跑 bob 渲染：缺省单帧 `render.png`，
 854x480、150 帧、30fps = 5 秒。驱动恒传 `--frames`，否则
 clip 工程会被 bob 渲成整周期编号 png 序列而非单文件。
 人体参数化构建（Extract 数据源）尚未接通，不冒充完成。
+
+## GPU 实时预览（非验收面，bob 仍是唯一验收真相）
+
+用户 2026-12-31 批准新增 GPU 实时预览执行面（原生 Vulkan
+路线 A、PlayCanvas 做法：能力探测、干净降级、速度与画面干净
+优先，见 AGENTS.md「GPU 实时预览后端」节）。**bob 路径追踪
+仍是唯一验收真相**：GPU 帧永不进 `preview/`、画廊、相似度
+台账与 verify，永不冒充验收证据，调参终值只认 bob 帧；
+`tools/gpu_truth_guard.ml` 机械守卫这条线（入口拒绝 +
+preview/台账来源扫描）。两个入口名字相近、形态完全不同，
+不要混读：
+
+| 入口 | 是什么 | 现状 |
+|---|---|---|
+| `ocaml tools/humanoc.ml gpu [--size WxH] [--out FILE.ppm]` | 原生 Vulkan 探针（`crates/hb_gpu/` 自有薄绑定，extern 只在 `sys.rt`，不链入 hb_cli） | offscreen 清屏帧回读校验已通（SwiftShader CPU ICD 可逆指向，非真 GPU）；`build/hb_gpu_probe --triangle` 图形管线三角帧、`--geometry` 几何/相机上传冒烟亦已实测。无 ICD/无设备大声 BLOCKED exit 3，不出帧、不回退 bob；`--out` 落入 `preview/` 构建前拒绝 exit 2 |
+| `ocaml tools/humanoc.ml render --project X.humanoc --webgpu`（`--gpu` 同义别名） | WebGPU **选项/导出面**：导出 `scene.json` + WGSL 资产（`webgpu/shaders/`）+ part GLB | 浏览器 JS 宿主不存在（仓内禁 JS），导出后大声登记缺口 **exit 3**，没有渲染任何一帧、没有回落 bob。宿主落地须用户另批 JS 例外或仓外宿主，见 docs/WEBGPU.md |
+
+现状边界（如实登记，不夸大）：Extract environment 面
+（fog σ/height、background、exposure、bloom 单一数据源）与
+GPU 场景包契约（`humanoc-gpu-scene/1` + 严格校验器）已落，
+但 hb_gpu 尚未消费场景包画场景——无窗口/swapchain、无
+PBR-lite 场景帧、立方体未真画（几何层只有上传+深度附件
+规格）、真 GPU/llvmpipe 帧率未验，「实时/scrub」收益不
+宣称。路线评估与决策点状态见 docs/GPU_EVAL.md，spike
+实测证据见 docs/GPU_SPIKE.md。
+
+fog 口径：bob `fog(amount=σ)` 是真体积散射，但 `--fast`
+完全不画光束（同场景光束区/背景亮度 traced 4.5× vs
+`--fast` 0.42×，docs/FOG_CALIBRATION.md 实测），故 fog 类
+示例注册渲染为 traced（`--no-fast`），preview/verify 认
+bob traced 帧。PlayCanvas 的体积雾**不是 froxel**（无 3D
+体素网格注入/积分），是半分辨率屏幕空间 raymarch + 每灯
+包围 quad + shadow atlas 单 tap 螺旋偏移 + HG 相位 +
+TAA 轮换噪声 + 深度感知上采样（docs/PLAYCANVAS_FOG_ANALYSIS.md）；
+仓内 `hb_volumetric_fog`（GLSL/WGSL 双 shader + Rattle CPU
+参考）与 hb_gpu `fog_pass` 契约按此形态、σ 原样映射，
+但真 GPU fog 帧仍 BLOCKED（无 SPIR-V 生成链、管线集成
+未落），不冒充已出帧。
