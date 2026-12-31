@@ -24,7 +24,7 @@
    (0,0,0), room 2 centre (0,11,0), sphere (0,5.5,0),
    interior 10-cubes x[-5,5], z[-5,5]. Gizmo frames:
    falloff cube side 15*(1-0.5)=7.5 and parallax cube
-   side 15*2*(10/15*0.5+0.01)=10.3 as thin neon edge
+   side 15*2*(10/15*0.5+0.01)=10.3 as thin matte edge
    bars; the 15-side probe-bounds frame would pierce both
    rooms and is registered, not drawn.
    Default part format is GLB, not OBJ (AGENTS.md), via
