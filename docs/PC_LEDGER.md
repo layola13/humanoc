@@ -1,6 +1,7 @@
 # PlayCanvas 全量清单台账（线7复算，playcanvas 分支）
 
-2026-12-31 复算，基线 HEAD `4d26b2d`。对象：本地只读参考
+2026-12-31 复算，基线 HEAD `92399cb`（前轮 `4d26b2d`）。
+对象：本地只读参考
 `~/workspace/refs/playcanvas`（PLAYCANVAS_EVAL 登记
 c76b6ff / 2.26.0-beta.5，浅克隆+稀疏检出）。清点工具
 `tools/pc_ledger.ml`（OCaml，只读文本计数，不执行/不导入/
@@ -18,6 +19,14 @@ PC_EXAMPLES.md）。变化在本地侧：首版落笔时（7e6711e）
 hb_cli selftest（cff89fa），welcome/car 两例已真接框架面
 （4d26b2d，PC_DEMOS.md）。本轮逐 crate 实数文件/行数、
 实跑 hb_cli selftest、对照各 PC_*.md 残余节重定状态。
+4d26b2d→92399cb 增量：framework typed 行残余 15→0
+（23/23 kind）、graphics GLSL chunk body 94→170/170、
+material 落 bob mat() 片段+map 名落地、两例共享 World
+（同一 HumanApp，welcome alive53/car alive240）、未抄
+22 模块线4/线5 认领（认领≠已抄，见文末）。守卫本轮
+实跑：gpu_truth_guard 自测修红后 5/5、真仓 ok
+（preview_png=297、violations=0），env_ibl_probe 自测
+29/真仓 25 ok；fast/GPU 帧不进 preview/台账。
 
 ## 口径（不注水）
 
@@ -46,25 +55,27 @@ hb_cli selftest（cff89fa），welcome/car 两例已真接框架面
 - 复算时他线在建未提交文件（如 hb_pc_graphics 新增
   chunk_bodies_*）不计数、不预支，提交后再复算入账。
 
-## 本地落点实数（HEAD 4d26b2d，本轮实测）
+## 本地落点实数（HEAD 92399cb，本轮实测）
 
-`ocaml tools/build.ml hb_cli build/hb_cli_ledger7` 构建
-（`--unproved`，预编译 std）后 `./build/hb_cli_ledger7
+`ocaml tools/build.ml hb_cli build/hb_cli_ledger7b` 构建
+（`--unproved`，预编译 std .rti）后 `./build/hb_cli_ledger7b
 selftest` 全绿，hb_pc_* 七行实数如下。行数 = crate 内
 全部 `.rt` 文本行（含 selftest/main），单文件均 ≤1000。
 
 | crate | .rt 文件 | 行 | selftest 实跑 | 上游面 / 文档 |
 |---|---:|---:|---:|---|
 | hb_pc_core | 24 | 7329 | 115 | core/math+shape+core 纯逻辑；PC_CORE.md |
-| hb_pc_graphics | 22 | 10147 | 207 | platform/graphics 抽象面（Null，执行 blocked）+ GLSL chunk body 94/170；PC_GRAPHICS.md |
-| hb_pc_material | 8 | 4148 | 46 | scene/materials 参数/值/options/env + chunk 登记 237 名；PC_MATERIAL.md |
+| hb_pc_graphics | 29 | 14970 | 214 | platform/graphics 抽象面（Null，执行 blocked）+ GLSL chunk body 170/170（158 非空+12 空钩子）；PC_GRAPHICS.md |
+| hb_pc_material | 9 | 5007 | 70 | scene/materials 参数/值/options/env + chunk 登记 237 名 + bob mat() 片段/map 名落地（exact-or-loud）；PC_MATERIAL.md |
 | hb_pc_renderer | 9 | 3795 | 51 | scene/renderer+lighting+composition 组织面；PC_RENDERER.md |
-| hb_pc_framework | 20 | 8675 | 713 | framework app/entity/组件系统（8/23 kind typed 行，残余 15）；PC_FRAMEWORK.md |
+| hb_pc_framework | 44 | 13770 | 944 | framework app/entity/组件系统（23/23 kind typed 行，残余 0；执行面 blocked 逐 kind 登记）+ 共享 World with_systems_on/adopt_entity；PC_FRAMEWORK.md |
 | hb_pc_asset | 19 | 10758 | 507 | framework/asset+handlers 注册面+parsers glTF 解码；PC_ASSET.md |
 | hb_pc_post | 6 | 1559 | 63 | extras/render-passes CameraFrame 链 + effects 参数/计划面（无 GPU 执行）；PC_POST.md |
 
-两例接线（PC_DEMOS.md）：welcome main.rt 776 行、car
-main.rt 841 行，真调用 hb_pc_* 校验/声明面，Extract
+两例接线（PC_DEMOS.md）：welcome main.rt 975 行、car
+main.rt 999 行，真调用 hb_pc_* 校验/声明面并注册进
+PcApp 同一 HumanApp/World（welcome alive53、car
+alive240，host 探针 welcome75/car196），Extract
 等价 welcome 56 / car 246 语义行不变；接线 ≠ 执行，
 资产抓取/script 执行/planar/LTC/PCF/post GPU 仍 blocked。
 
@@ -107,11 +118,11 @@ extras 214/47156、framework 275/84756、platform
 | extras/render-passes | 12 | 3673 | 27 | 11 | 语义抄入（子面） | hb_pc_post CameraFrame 阶段序/compose 槽/内置注册序/链构建，两例已接声明；GPU 执行 blocked |
 | extras/renderers | 6 | 3629 | 6 | 5 | 未抄 | planar renderer 在上游 scripts/esm（本地无源，见残余），hb_gpu planar 是自有形态 |
 | extras/voxel | 1 | 615 | 1 | 1 | 未抄 | — |
-| framework/(root) | 11 | 4998 | 15 | 18 | 语义抄入（子面） | hb_pc_framework PcApp/root/Entity 侧表/系统注册/帧阶段序；残余 canvas/device/assets/scene/input/XR/lightmapper/batcher/preload/loadScene 等归各线 |
+| framework/(root) | 11 | 4998 | 15 | 18 | 语义抄入（子面） | hb_pc_framework PcApp/root/Entity 侧表/系统注册/帧阶段序 + 共享 World（with_systems_on/new_on 建在调用方 HumanApp、adopt_entity，welcome/car 同 World 实证）；残余 canvas/device/assets/scene/input/XR/lightmapper/batcher/preload/loadScene 等归各线，runner-shell/typed-row side-table 残余登记 |
 | framework/anim | 25 | 3754 | 54 | 23 | 语义抄入（子面） | hb_pc_framework anim typed 行+animationUpdate 相位/parameters/layers 数据面；stateGraph 加载/layer controller/轨道绑定未抄（AnimTrack 求值在 hb_pc_asset） |
 | framework/asset | 7 | 2703 | 22 | 7 | 语义抄入（子面） | hb_pc_asset Asset/Registry/ListLoader 状态机+事件队列，两例已接登记；fetch/bundle/variants/localized 选择未接 |
 | framework/bundle | 2 | 495 | 2 | 2 | 未抄 | — |
-| framework/components | 77 | 41068 | 123 | 100 | 语义抄入（子面） | 23 kind 注册序+presence 全落；typed 行 8 kind（camera/light/render/anim/script/model/collision/rigidbody），残余 15 kind 仅 presence+enabled+钩子；物理执行 blocked，UI/音频/sprite/gsplat 组件 typed 面未抄 |
+| framework/components | 77 | 41068 | 123 | 100 | 语义抄入（子面） | 23 kind 注册序+presence 全落；typed 行 23/23 kind（clone-key/property 列表逐字、默认值、loud 校验、clone 拷贝/entity-ref 重映射、active lists，残余 0）；物理/UI 交互/音频播放/粒子模拟/sprite 渲染/layout reflow/gsplat streaming 执行 blocked 登记，不冒充已执行 |
 | framework/features | 3 | 80 | 4 | 0 | 未抄 | — |
 | framework/font | 3 | 628 | 4 | 3 | blocked | text/UI 排除面 |
 | framework/graphics | 4 | 1412 | 4 | 6 | 未抄 | picker/primitive-cache/scene-depth-reader 未抄 |
@@ -140,7 +151,7 @@ extras 214/47156、framework 275/84756、platform
 | scene/gsplat-unified | 34 | 14925 | 35 | 41 | 未抄 | 同上，统一渲染面 |
 | scene/immediate | 4 | 757 | 4 | 6 | 未抄 | immediate 绘制面 |
 | scene/lighting | 6 | 2162 | 6 | 13 | 语义抄入（子面） | hb_pc_renderer LightingParams/atlas 分槽/world clusters/shadow cascade 组织面 + area LTC 形态（sizeY 全链）；lights-buffer GPU 布局/cascade 拟合/VSM blur blocked |
-| scene/materials | 16 | 6718 | 16 | 15 | 语义抄入（子面） | hb_pc_material：279 参数注册表（removed 23 loud 拒）/typed 值面（两例用面子集）/options 派生/env 解析/chunk 名计划（executed=false）；其余参数无 typed 槽、序列化/uniform 上传/lit-shader 组装未做，iridescence 无 bob 轴 blocked |
+| scene/materials | 16 | 6718 | 16 | 15 | 语义抄入（子面） | hb_pc_material：279 参数注册表（removed 23 loud 拒）/typed 值面（两例 9+ 材质字面量经 registry-checked setter 物化）/options 派生/env 解析/chunk 名计划（executed=false）+ StandardMaterialValues→bob mat() 片段 exact-or-loud + map 名落地（diffuse/gloss/clearCoat，其余 map 槽按名 loud 拒）；vertexColorGamma/bumpiness 无 typed 槽 loud 登记，其余参数无 typed 槽、序列化/uniform 上传/lit-shader 组装未做，iridescence 无 bob 轴 blocked |
 | scene/particle-system | 4 | 1822 | 4 | 4 | 未抄 | — |
 | scene/renderer | 21 | 6778 | 21 | 25 | 语义抄入（子面） | hb_pc_renderer frame pass 序/layer composition/mesh-instance sort/shadow 组织/env-planar 选择；forward 执行归 bob，shadow/envAtlas 烘焙/planar RT/culler/picker blocked，fast 帧非验收 |
 | scene/shader-lib | 558 | 29948 | 572 | 16 | 语义抄入（子面） | chunk 名登记 237（双语 230/GLSL-only 2/WGSL-only 5，hb_pc_material）；GLSL body 转写 170/170 manifest（158 非空+12 上游空钩子，hb_pc_graphics，残余 76 前后两半各 38 条均落地），scene GLSL 未转写 0 名；WGSL/device header body 与运行时生成 chunk 全未转写，条件预处理未落地，shader 编译 blocked |
@@ -154,8 +165,10 @@ extras 214/47156、framework 275/84756、platform
   不升级为整模块完成，形态落地不升级为已抄，执行
   blocked 不因语义抄入而出清。
 - 大残余面（按模块行数序，仅排优先级不算完成率）：
-  framework/components 残余 15 kind typed 行、
-  platform/graphics GPU 执行接 hb_gpu、scene/shader-lib
+  未抄 22 模块（线4/线5 已认领、未落地）、
+  framework/components 各 kind 执行面（物理/UI/音频/
+  粒子/sprite/gsplat）、platform/graphics GPU 执行接
+  hb_gpu、scene/shader-lib
   WGSL/device header body + 运行时生成 chunk、extras/effects 其余 effect
   参数面、framework/parsers 抓取与 GPU 资源面、
   scene/gsplat+gsplat-unified、extras/gizmo 对齐。
