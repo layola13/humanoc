@@ -497,7 +497,7 @@ sandbox's WebGL drops a page that builds many programs) gives:
 ```
 kind 1 checker    mean|diff| 0.0000
 kind 2 noise                  0.0154
-kind 3 marble                 0.0276
+kind 3 marble                 0.0242
 kind 4 wood                   0.0618
 kind 6 brick                  0.0046
 kind 7 voronoi                0.0545
@@ -510,7 +510,9 @@ now bob's 64-bit hash exactly -- uvec2 limbs, a carry-correct 64-bit
 multiply checked against 64-bit arithmetic on 20000 random pairs and
 read back from the GPU against an exact reference -- with bob's 2.03
 fbm advance and its footprint octave dropping. That brought noise to
-0.0154, brick 0.0046, wave 0.0085, marble 0.0276 and wood 0.0618.
+0.0154, brick 0.0046, wave 0.0085, marble 0.0242 and wood 0.0618. Only the
+noise and brick kinds pass the footprint (bob's fbm_d); the others use
+bob's plain fbm(), as the chunk now does.
 Voronoi is 0.0545: its cell points hash permuted coordinates with an
 offset on the permuted set (the chunk first added the offsets to the
 wrong axis, 0.1581, now fixed).
