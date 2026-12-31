@@ -4,7 +4,26 @@
 本台账是相似度分数的单一数据源；verify ok ≠ 相似度达标，
 两条线分开报。
 
-## 协调收尾入账与复算（2026-12-31，现行口径）
+## 协调复算（2026-12-31 残余76重做轮，现行口径）
+
+- **本轮**：8线重做残余76例（85–89优先）+恰90抽查
+  约50例。逐行实算：已评275，**达标≥90共217例**
+  （92×2/91×12/90×203，恰90共203例±5不确定，
+  不得报精确过线）、**未达标58例**（89×28/88×24/
+  87×5/86×1，80–85清零）；217+58=275。
+  本轮76例中32例→90（恰90不确定），44例升至
+  86–89未硬报；恰90抽查下调14例（3d_shapes/
+  billboard/blur/deferred_rendering/camera_orbit/
+  clearcoat/light_textures/gltf_query/blend_graph/
+  pbr/decal/gltf_extras/animated_mesh/texture等，
+  含texture线7重做后线3复核维持88：白logo倾斜
+  裁切属实）。净达标199→217（+32−14）。
+  未与bevy.org原图像素并排（直链未暴露），
+  对照源码参数+preview目检±5。150帧交Action。
+  残余58例多为blocked封顶（ktx2 env/标签/双相机/
+  viewport合成/真资产缺席），下轮逐例攻坚。
+
+## 协调收尾入账与复算（2026-12-31，历史时点）
 
 - **入账范围**：8 线已完成未改台账者统一入账，逐例行尾注
   【2026-12-31协调入账·…】共 67 行：灯光 7 例判定、复查B
@@ -368,22 +387,15 @@
 | showcase_mines | 36 | 27 | 27 | 90 | 复评（线4 重做 66→90）：854×480 横图、DARK_GREEN 底、正面机位棋盘填满、covered SEA_GREEN matte、揭开区 danger pips+红旗、MINES/50 标签。残差：数字为 pip 近似、中心光照略亮；±5  【线7去注水审计·基线be468ec：90→86，数字以pip近似不可读；目检+像素实测，未与原图像素并排，±5】 【线4重做2026-12-31：棋盘填高、pip改七段可读数字、MINES/50入画，86→90；残差UI菜单/hover blocked；bob 854x480单帧重渲、Extract等价ok、150帧交Action，目检±5】 |
 | showcase_stepping | 35 | 28 | 27 | 90 | 复评（线4 重做 46→90）：854×480 横图、0.9 灰底、breakout arena+stepping 面板并置填满、STEPPING/SPACE STEP 标签、cursor 行变薄。残差：原版面板为半透明 overlay、行文本为 bar 近似；±5  【线7去注水审计·基线be468ec：90→82，白洗、面板偏右；目检+像素实测，未与原图像素并排，±5】 【线7重做2026-12-31：82→90，相机-6.9填幅+area900→320/point120→35去白洗、砖蓝饱和、STEPPING面板可读；残差面板右置非overlay、行bar近似；bob854x480单帧重渲目检±5恰90不确定，150帧交Action】 |
 
-## 不达标清单（已评 275 例，2026-12-31 线3重做11例后，计数交协调复算）
+## 不达标清单（已评 275 例中 58 例 <90，2026-12-31 协调复算）
 
-排序原则：近线例（85–89）先行（多为机位/曝光/标签
-小修可复评），再中段（80–84，代理主体/近黑白洗/
-标志缺席，需真资产或重做），最后 <80。本节由逐例行
-复算生成，分数以逐例行为单一数据源；各线修复后改
-逐例行分数并同步本清单与审计节计数。旧 22 例清单
-作废（审计前口径）。
-
-- 89 分（12 例）：pccm、atmosphere（线1 88→89）、picking_debug_picking、shader_array_texture、shader_shader_prepass、window_framepace、window_persisting_window_settings、clustered_decals、color_animation、easing_functions、first_person_view_model、free_camera_controller、math_render_primitives、scrolling_fog、showcase_breakout、showcase_loading_screen（线6 84→89）、showcase_contributors（线8 80→89）、movement_smooth_follow（线8 80→89）、shader_advanced_custom_post_processing（线8 80→89）、pbr（线8恰90复核90→89）、lighting/ssr/picking_simple_picking（线5 85→89）、reflection_probes/specular_tint（线3 87→89）。
-- 88 分（10 例）：deferred_rendering、camera_orbit（线1恰90抽查下调）、meshlet、fog_volumes、3d_shapes、split_screen、two_passes、window_window_drag_move（线6 83/84→88）、shadow_caster_receiver（线8 80→88）、clearcoat/light_textures/gltf_query_gltf_primitives/blend_graph（线8恰90复核90→88）、3d_viewport_to_world/pan_orbit_camera_ortho/shader_shader_material_bindless/window_low_power（线5 85→88）、auto_exposure/camera_sub_view（线5 84→88）、rotate_environment_map/motion_blur（线3 87→88）、texture（线3恰90抽查90→88）。
-- 87 分：blur、showcase_alien_cake_addict（线8 80→87）、decal/gltf_load_gltf_extras/animated_mesh（线8恰90复核90→87）。
+- 89 分（28 例）：atmosphere、clustered_decals、color_animation、easing_functions、first_person_view_model、free_camera_controller、lighting、math_render_primitives、movement_smooth_follow、pbr、pccm、picking_debug_picking、picking_draggable_slider、picking_simple_picking、reflection_probes、scrolling_fog、shader_advanced_custom_post_processing、shader_array_texture、shader_gpu_component_array_buffer、shader_shader_prepass、shadow_biases、showcase_breakout、showcase_contributors、showcase_loading_screen、specular_tint、ssr、window_framepace、window_persisting_window_settings。
+- 88 分（24 例）：3d_shapes、3d_viewport_to_world、auto_exposure、blend_graph、camera_orbit、camera_sub_view、clearcoat、deferred_rendering、fog_volumes、gltf_query_gltf_primitives、light_textures、meshlet、motion_blur、movement_physics_in_fixed_timestep、pan_orbit_camera_ortho、rotate_environment_map、shader_shader_material_bindless、shadow_caster_receiver、split_screen、texture、two_passes、window_low_power、window_scale_factor_override、window_window_drag_move。
+- 87 分（5 例）：animated_mesh、blur、decal、gltf_load_gltf_extras、showcase_alien_cake_addict。
 - 86 分（1 例）：billboard。
-- 85 分：线5重做后清零（shader_advanced_custom_render_phase 85→90恰90±5不确定，余见89/88行）。
-- 84 分：线5重做后清零。
-- 82/81 分：线7重做9例后清零（见合计段线7注）。
+- 80–85 分：清零。
+
+合计 58 例（89×28 + 88×24 + 87×5 + 86×1），与逐行实算一致。
 
 合计 72 例（85–89 共 45 + 80–84 共 27 + <80 共 0）；线4重做10例：3d_scene/parenting/showcase_mines/shader_advanced_deferred_raymarch 86→90，picking_debug_picking/shader_array_texture/shader_shader_prepass/window_framepace/window_persisting_window_settings 86→89，meshlet 86→88（椭球代理不硬报）。恰90抽5并排复核（线4，2026-12-31，目检±5，不改他线行、交协调裁定）：3d_shapes 地面下部白洗+形体偏小 88–90不确定、fog 前景近黑+orb弱 88–90不确定、pbr 金球阵填幅维持90、tonemapping 头盔满幅维持90、animated_mesh 全幅绿底+bind pose站立 87–90不确定。线8重做80分6例（2026-12-31）：pan_camera_controller 80→90恰90不确定、showcase_contributors/movement_smooth_follow/shader_advanced_custom_post_processing 80→89、shadow_caster_receiver 80→88、showcase_alien_cake_addict 80→87（80分清零）；恰90抽15复核（3d/lighting/gltf优先，目检±5，未与原图像素并排-直链未暴露，对照原版源码参数+本地preview）：维持90恰90不确定7例 anti_aliasing/ssao/anisotropy/bloom_3d/fog/volumetric_fog/morph_targets，下调8例 clearcoat/light_textures/gltf_query_gltf_primitives/blend_graph 90→88、pbr 90→89、decal/gltf_load_gltf_extras/animated_mesh 90→87（clearcoat/pbr与线1/线4维持意见分歧登记）。清单计数交协调复算。线3重做87分11例（2026-12-31）：7例→90恰90±5不确定（mesh_ray_cast/occlusion_culling/vertex_colors/pan_orbit_camera_minimal/shader_extended_material_bindless/shader_advanced_compute_mesh/shader_advanced_texture_binding_array）、reflection_probes/specular_tint→89、rotate_environment_map/motion_blur→88（87档本线清零；bob854x480单帧重渲、Extract等价11/11，150帧交Action）；恰90抽5复核：depth_of_field/generate_custom_mesh/parallax_mapping/parenting维持90恰90不确定、texture 90→88注水下调。线7重做81/82分9例（2026-12-31）：texture/showcase_stepping/picking_mesh_picking/picking_dragdrop_picking 82/81→90恰90±5不确定、shadow_biases/shader_gpu_component_array_buffer/picking_draggable_slider 82/81→89、movement_physics_in_fixed_timestep/window_scale_factor_override 81→88（81/82清零，逐例残差见行尾注；bob854x480单帧重渲入preview/png、Extract等价9/9，150帧交Action）。恰90抽5并排复核（线7，目检±5，对照上游源码参数+本地preview，未与原图像素并排-直链未暴露，不改他线行交协调裁定）：scene_bsn OK/CANCEL可读维持90恰90不确定、transforms_transform 主体微小稀疏建议90→86、orthographic/render_to_texture/sheen_subsurface 主体偏小/偏置88-90不确定建议88。线5重做85/84分10例（2026-12-31，灯光lighting优先校准）：shader_advanced_custom_render_phase 85→90恰90±5不确定、lighting/ssr/picking_simple_picking 85→89、3d_viewport_to_world/pan_orbit_camera_ortho/shader_shader_material_bindless/window_low_power 85→88、auto_exposure/camera_sub_view 84→88（85/84清零，未达标72→71，计数交协调复算；bob854x480单帧重渲入preview/png、Extract等价10/10，150帧交Action）。恰90抽5并排复核（线5，目检±5，对照上游源码参数+本地preview，未与原图像素并排-直链未暴露，不改他线行交协调裁定）：anti_aliasing/ssao维持90恰90不确定、anisotropy/orthographic 88-90不确定、depth_of_field电路板偏小空幅多建议90→88。
 
