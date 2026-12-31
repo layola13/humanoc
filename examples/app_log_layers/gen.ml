@@ -47,4 +47,5 @@ let () =
   Stroke_scene.text "white" (-0.014, -0.48, 1.120) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "TRACE";
   Stroke_scene.text "white" (2.509, -0.62, 3.680) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "LAYERS";
   Stroke_scene.text "white" (2.925, -0.62, 1.300) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "FMT";
+  Stroke_scene.text "white" (1.355, -0.48, 2.120) (0.145, 0., 0.) (0., 0., 0.220) 0.035 "SECRET";
   Printf.printf "app_log_layers: %d glb parts written\n" (10 + Stroke_scene.count ())

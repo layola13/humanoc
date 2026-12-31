@@ -28,9 +28,9 @@ let () =
   (* WinitPlugin disabled via .disable::<>() *)
   Hb_geometry.box_scene "winit_disabled.glb" (1.600, 0.000, 2.200) (1.300, 0.700, 1.700) 0.0;
   (* winit disabled *)
-  Hb_geometry.box_scene "winit_cross_a.glb" (1.600, 0.000, 2.200) (1.700, 0.500, 0.150) 35.0;
+  Hb_geometry.bar_scene "winit_cross_a.glb" (1.000, -0.420, 1.500) (2.200, -0.420, 2.900) 0.100;
   (* winit disabled *)
-  Hb_geometry.box_scene "winit_cross_b.glb" (1.600, 0.000, 2.200) (1.700, 0.500, 0.150) (-35.0);
+  Hb_geometry.bar_scene "winit_cross_b.glb" (1.000, -0.420, 2.900) (2.200, -0.420, 1.500) 0.100;
   (* runs single time, no event loop *)
   Hb_geometry.box_scene "single_tick.glb" (-2.200, 0.000, 0.800) (3.400, 0.700, 0.400) 0.0;
   (* setup_system spawns Camera3d::default() *)
@@ -40,6 +40,6 @@ let () =
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-3.104, -0.48, 3.080) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGINS";
   Stroke_scene.text "white" (0.467, -0.48, 3.180) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "NO WINIT";
-  Stroke_scene.text "dark" (-3.200, -0.48, 0.620) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUN ONCE";
+  Stroke_scene.text "dark" (-3.200, -0.40, 0.680) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUN ONCE";
   Stroke_scene.text "white" (2.058, -0.48, 0.680) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "CAMERA";
   Printf.printf "app_without_winit: %d glb parts written\n" (10 + Stroke_scene.count ())

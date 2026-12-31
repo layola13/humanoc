@@ -41,6 +41,6 @@ let () =
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-4.392, -0.48, 1.020) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "BEFORE";
   Stroke_scene.text "white" (-0.499, -0.48, 2.450) (0.277, 0., 0.) (0., 0., 0.420) 0.035 "RUN";
-  Stroke_scene.text "white" (1.757, -0.48, 2.180) (0.185, 0., 0.) (0., 0., 0.280) 0.035 "RETURN";
+  Stroke_scene.text "white" (1.950, -0.48, 2.180) (0.185, 0., 0.) (0., 0., 0.280) 0.035 "RETURN";
   Stroke_scene.text "white" (2.963, -0.48, 1.020) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "AFTER";
   Printf.printf "app_return_after_run: %d glb parts written\n" (10 + Stroke_scene.count ())

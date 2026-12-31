@@ -44,6 +44,6 @@ let () =
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-1.541, -0.48, 3.520) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "WINDOW";
   Stroke_scene.text "white" (-1.547, -0.48, 0.350) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "FILE";
-  Stroke_scene.text "white" (2.857, -0.48, 1.720) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "READER";
-  Stroke_scene.text "dark" (3.115, -0.48, 0.380) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "INFO";
+  Stroke_scene.text "white" (2.981, -0.48, 1.760) (0.165, 0., 0.) (0., 0., 0.250) 0.035 "READER";
+  Stroke_scene.text "dark" (3.115, -0.40, 0.420) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "INFO";
   Printf.printf "app_drag_and_drop: %d glb parts written\n" (12 + Stroke_scene.count ())

@@ -72,6 +72,6 @@ let () =
   Stroke_scene.text "white" (-1.570, -0.48, 2.380) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "WARN";
   Stroke_scene.text "white" (-0.732, -0.48, 2.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ERROR";
   Stroke_scene.text "white" (-2.650, -0.48, 3.620) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "ONCE";
-  Stroke_scene.text "white" (1.383, -0.48, 1.140) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ONCE X10";
-  Stroke_scene.text "white" (3.304, -0.48, 1.220) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PANIC";
+  Stroke_scene.text "white" (1.620, -0.48, 1.780) (0.145, 0., 0.) (0., 0., 0.220) 0.035 "ONCE X10";
+  Stroke_scene.text "white" (3.484, -0.48, 1.250) (0.165, 0., 0.) (0., 0., 0.260) 0.035 "PANIC";
   Printf.printf "app_logs: %d glb parts written\n" (23 + Stroke_scene.count ())

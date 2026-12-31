@@ -12,6 +12,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_no_renderer && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -40,4 +41,10 @@ let () =
   Hb_geometry.box_scene "default_plugin_3.glb" (-0.100, 0.000, 0.350) (0.800, 0.700, 0.500) 0.0;
   (* other DefaultPlugins still run [4] *)
   Hb_geometry.box_scene "default_plugin_4.glb" (1.000, 0.000, 0.350) (0.800, 0.700, 0.500) 0.0;
-  print_endline "app_no_renderer: 13 glb parts written"
+  (* detail batch1: labels (preview had none), white neon;
+     NONE sits in front of the red cross (y=-0.62) *)
+  Stroke_scene.text "white" (-2.141, -0.48, 3.620) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "WINDOW";
+  Stroke_scene.text "white" (-2.298, -0.48, 1.050) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGINS";
+  Stroke_scene.text "white" (2.646, -0.48, 3.300) (0.201, 0., 0.) (0., 0., 0.300) 0.035 "RENDER";
+  Stroke_scene.text "white" (2.898, -0.62, 0.620) (0.201, 0., 0.) (0., 0., 0.300) 0.035 "NONE";
+  Printf.printf "app_no_renderer: %d glb parts written\n" (13 + Stroke_scene.count ())

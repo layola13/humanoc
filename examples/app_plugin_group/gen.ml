@@ -14,6 +14,7 @@
    tools/hb_geometry.ml (hb_geometry cuboid); run cwd=this dir: (cd examples/app_plugin_group && ocaml gen.ml)
    Generated .glb are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
@@ -38,4 +39,11 @@ let () =
   Hb_geometry.box_scene "world_log.glb" (2.000, 0.000, 3.250) (1.200, 0.700, 0.350) 0.0;
   (* commented .disable::<PrintWorldPlugin>() (not run) *)
   Hb_geometry.box_scene "disabled_ghost.glb" (4.100, 0.000, 0.700) (1.200, 0.700, 1.000) 0.0;
-  print_endline "app_plugin_group: 11 glb parts written"
+  (* detail batch1: labels (ledger claimed them, preview had
+     none), white neon front plane *)
+  Stroke_scene.text "white" (-4.283, -0.48, 1.320) (0.179, 0., 0.) (0., 0., 0.270) 0.035 "DEFAULT";
+  Stroke_scene.text "white" (0.415, -0.48, 3.620) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "GROUP";
+  Stroke_scene.text "white" (-0.785, -0.48, 1.620) (0.234, 0., 0.) (0., 0., 0.350) 0.035 "HELLO";
+  Stroke_scene.text "white" (1.415, -0.48, 1.620) (0.234, 0., 0.) (0., 0., 0.350) 0.035 "WORLD";
+  Stroke_scene.text "white" (3.776, -0.48, 0.580) (0.173, 0., 0.) (0., 0., 0.260) 0.035 "OFF";
+  Printf.printf "app_plugin_group: %d glb parts written\n" (11 + Stroke_scene.count ())

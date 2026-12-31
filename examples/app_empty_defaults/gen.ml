@@ -40,6 +40,6 @@ let () =
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-0.535, -0.48, 0.880) (0.297, 0., 0.) (0., 0., 0.450) 0.035 "APP";
-  Stroke_scene.text "white" (-1.104, -0.48, 3.680) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "DEFAULT";
-  Stroke_scene.text "white" (-0.987, -0.48, 0.060) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PLUGINS";
+  Stroke_scene.text "white" (-1.104, -0.48, 3.880) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "DEFAULT";
+  Stroke_scene.text "white" (-0.987, -0.48, 0.200) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PLUGINS";
   Printf.printf "app_empty_defaults: %d glb parts written\n" (10 + Stroke_scene.count ())
