@@ -83,6 +83,9 @@ ocaml tools/humanoc.ml render --project X.humanoc --gpu    # 同义别名
              "scatteringAlbedo": 0.5, "phaseG": 0.5},
   "render": {"width": 854, "height": 480,
              "exposure": null, "bloom": null},
+  "environment": {"fogSigma": 0.06, "fogHeight": null,
+             "background": [r,g,b], "backgroundStrength": null,
+             "exposure": null, "bloom": null},
   "lights": [{"kind": "sun|point|spot|area", "vector": [x,y,z],
               "look": null, "color": [r,g,b], "power": 3,
               "radius": null, "size": null,
@@ -114,7 +117,94 @@ bob 侧场景语义、GPU 呈现系数须宿主落地时对 bob 帧登记，
 不许在导出层偷改）；null = 项目未声明，宿主取登记默认值
 （roughness 0.6 / metallic 0 / alpha 1 / exposure 1），不许
 把 null 当 0 画黑；灯 >16 大声失败（shader 数组上限），
-不静默截断；无 camera 大声失败。
+不静默截断；无 camera 大声失败。`environment` 块是 Extract
+environment 语义在 project 出口的同形投影（下节契约）：
+fogSigma=bob fog(amount=) σ 原样不换算、fogHeight 标高、
+background/backgroundStrength=bob world()、exposure/bloom=
+bob render()；project 未声明的字段为 null（后端缺省成立，
+不发明 0），与 world/fog/render 旧块同源同值、同一函数写出。
+
+## GPU 场景包契约（Extract 出口，humanoc-gpu-scene/1）
+
+原生 Vulkan 后端（hb_gpu）与未来 WebGPU 宿主消费同一场景包
+契约。包 = `scene.json` 文本（format `humanoc-gpu-scene/1`）
++ 每 part 一个 GLB 并排放置，与上节出口同文件角色、同
+glTF Y-up 帧、同 (x,z,-y) 换算（单一数据源
+`hb_render::gpu_scene::to_y_up/euler_to_y_up`，hb_cli webgpu
+出口已改调同一份；playcanvas JS 出口仍自带一份，登记残余）、
+同确定性 6 位小数。生产者两个、语义一份：project 出口
+（BuildSnapshot，上节 /1）与 Extract 出口（本节）输入不同
+（project 文本 vs ECS Extract），强行合并须发明对方没有的
+字段（project 侧无 part bounds/alphaMode，Extract 侧无
+clearcoat/贴图通道），故不合并、只统一 environment/帧/换算/
+灯上限语义；environment 块两边同形同义。
+
+Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
+（ExtractedScene 全字段，无一丢弃）：
+
+```json
+{
+  "format": "humanoc-gpu-scene/1", "frame": "gltf-y-up",
+  "source": "extract", "frameId": 7,
+  "views":     [{"name": "main", "camera": "hero", "width": 854,
+                 "height": 480, "clearColor": [r,g,b]}],
+  "cameras":   [{"name": "hero", "at": [x,y,z], "look": [x,y,z],
+                 "fovDeg": 35, "ortho": false, "active": true}],
+  "lights":    [{"name": "key", "kind": "area|point|spot|sun",
+                 "at": [x,y,z], "look": [x,y,z]|null,
+                 "color": [r,g,b], "power": 600, "size": 1}],
+  "materials": [{"name": "skin", "preset": "skin",
+                 "baseColor": [r,g,b], "alpha": 1,
+                 "alphaMode": "opaque|mask|blend",
+                 "alphaCutoff": 0, "metallic": null,
+                 "roughness": 0.6, "doubleSided": false}],
+  "parts":     [{"name": "body", "file": "body.glb",
+                 "material": "skin", "translation": [x,y,z],
+                 "rotationDeg": [x,y,z], "scale": [x,y,z],
+                 "center": [x,y,z], "boundsMin": [x,y,z],
+                 "boundsMax": [x,y,z], "visible": true,
+                 "castShadow": true, "lod": 0}],
+  "environment": {"fogSigma": 0.08, "fogHeight": 3,
+                 "background": [r,g,b], "backgroundStrength": 0.5,
+                 "exposure": -0.3, "bloom": 0.15}
+}
+```
+
+口径（防双真相，GPU_EVAL §2.3）：
+
+- **同源**：包是 bob 渲染所用同一 ExtractedScene 的逐字
+  降低（build_snapshot 另一降低），frameId 随包对账；GPU
+  帧永不进 preview/台账/verify，调参终值只认 bob。
+- **environment 原样**：fogSigma=bob σ 恒等不换算（不乘
+  albedo、不缩放）、fogHeight 标高、background/strength、
+  exposure、bloom 全抄；未声明=null（后端缺省成立），
+  声明 0 与 null 严格区分。呈现近似（scattering albedo、
+  HG g、raymarch 步数）不进包，归后端登记、不回写场景源。
+- **几何/材质**：mesh 几何 = part GLB 文件（`file`，相对
+  路径）+ TRS/center/bounds（bounds 已换 Y-up 并重取
+  min/max，scale 轴序置换 (sx,sz,sy)；/1 出口 scale 未置换
+  是已登记差异、不在此节静默改）；材质标量全字段含
+  alphaMode/alphaCutoff/doubleSided（bob mount 拒绝的
+  mask/double-sided 在 GPU 包里如实携带，不丢弃）。
+- **灯**：at/look 保持 Extract 语义（sun 亦然：at=位置、
+  look=瞄点），与 /1 的 sun vector=指向太阳方向不同拼写，
+  以 format 标签区分、禁止混读。ExtractedLight 无 spot
+  锥角/blend，包里也不发明；后端消费 spot 须大声拒绝或
+  登记降级（同 build_snapshot 对 spot 的拒绝纪律）。
+  灯 >16 写出器大声失败（shader 数组上限，单一数据源
+  `hb_render::MAX_GPU_LIGHTS`）。
+- **消费门**：`hb_render::gpu_scene_check::
+  validate_gpu_scene_json` 为参考校验器——缺字段/未知键/
+  重复键/错类型/越界标量/悬空引用（part→material、
+  view→camera）/孤儿修饰（fogHeight 无 fogSigma、
+  backgroundStrength 无 background）/尾随垃圾一律大声失败
+  并指名；范围与 ExtractedScene::validate 同常量。hb_gpu
+  开始消费包时按此契约移植或调用，不另写一份漂移规则。
+- **残余登记**：示例宿主（examples_rattle）尚未把 Extract
+  写成包文件、hb_gpu 尚未消费包（清屏探针形态不变）；
+  Extract 侧缺的材质通道（clearcoat/sheen/贴图等）与
+  spot 锥角不在包内，补齐须先扩 Extract、再扩包版本，
+  不许后端猜。
 
 ## 宿主契约（缺口本体，仓内不写 JS）
 
@@ -143,4 +233,4 @@ fog_raymarch composite 到 canvas（sRGB 画布格式负责编码）；
 | bloom | 强度导出进 uniform；无 blur pass，不假发光 |
 | shadow map | fog pass 已采样；生成 pass 待宿主 |
 | 光度校准（998 等） | 未做；power 原值导出，宿主对 bob 帧登记 |
-| Extract environment 面 | GPU_EVAL D2 未落；本导出走 BuildSnapshot（fog/world/exposure 现成），与 bob 同源但非 Extract 同源，登记 |
+| Extract environment 面 | D2 已落（d8bec13）；project 出口带 environment 块、Extract 出口为 gpu-scene 包（上节契约），示例宿主写包/hb_gpu 消费包未接，登记 |

@@ -1,0 +1,399 @@
+// GPU scene package: ExtractedScene -> scene.json text the GPU
+// backends consume (native Vulkan hb_gpu next, WebGPU host when it
+// exists). This extends the existing scene.json exit
+// (hb_cli webgpu.rt, humanoc-webgpu-scene/1 from the project
+// BuildSnapshot) to the Extract source: same file role (scene.json
+// beside the part GLBs), same glTF Y-up frame and (x,z,-y)
+// conversion, same deterministic 6-decimal numbers, but every
+// ExtractedScene field is carried -- views/cameras/lights/
+// materials/parts/environment, nothing dropped, nothing invented.
+// The two producers stay distinct because their inputs differ
+// (project text vs ECS Extract; merging them would invent the
+// fields one side does not carry, e.g. part bounds on the project
+// side, material clearcoat/textures on the Extract side); the
+// schema semantics below are the single source both follow, and
+// docs/WEBGPU.md is the contract text.
+//
+// Anti-double-truth (docs/GPU_EVAL.md 2.3): the package is a
+// verbatim lowering of the same ExtractedScene bob renders from
+// (build_snapshot), frame id included for reconciliation.
+// Environment scalars are copied, never converted: fogSigma is
+// bob fog(amount=) sigma identity (hb_pbr to_bob_fog already
+// lowered bevy DistanceFog to it), fogHeight its scale height,
+// background/backgroundStrength bob world(), exposure/bloom bob
+// render(). Unstated environment fields are JSON null -- the
+// backend default stands, exactly the Extract None semantics; a
+// stated 0.0 stays 0, distinct from null. Presentation
+// approximations (scattering albedo, HG g, step counts) are NOT
+// in the package: they belong to the backend and are registered
+// there, never written back into the scene source.
+//
+// Coordinates: Extract is bob Z-up metres; the package is glTF
+// Y-up like the existing scene.json (part GLBs are Y-up), via
+// to_y_up (x,y,z)->(x,z,-y) for points, bounds re-min/maxed,
+// scale axes permuted (sx,sz,sy), rotation Euler converted by
+// euler_to_y_up. Light at/look keep Extract semantics for every
+// kind (sun included: at = position, look = aim point) -- unlike
+// webgpu-scene/1, whose sun vector is the direction TO the sun;
+// consumers must not mix the two spellings, the format tag says
+// which one a file is.
+//
+// Fail-closed: scene.validate() runs first, >MAX_GPU_LIGHTS
+// lights refuse (the registered shader array cap, shared with
+// hb_cli webgpu MAX_LIGHTS), non-finite/oversize numbers refuse.
+// The consumer-side gate is gpu_scene_check::validate_gpu_scene_
+// json: missing/unknown/duplicate keys and out-of-range values
+// are loud errors there, so a hand-edited or truncated package
+// cannot silently render a different scene. bob stays the sole
+// acceptance truth; a GPU frame from this package never enters
+// preview/ledger/verify.
+
+use crate::error::{str_of, RenderError, RenderResult};
+use crate::extract::{AlphaMode, ExtractedScene};
+
+pub const GPU_SCENE_FORMAT: &str = "humanoc-gpu-scene/1";
+pub const GPU_SCENE_FRAME: &str = "gltf-y-up";
+pub const GPU_SCENE_SOURCE: &str = "extract";
+/// Registered shader light-array cap (webgpu/shaders pbr_lite
+/// array<Light,16>); the native backend shares the cap so one
+/// package serves both. Overflow refuses, never truncates.
+pub const MAX_GPU_LIGHTS: usize = 16;
+
+fn err(msg: &str) -> RenderError {
+    RenderError::named("gpu scene package", msg)
+}
+
+/// Scene-frame (Z up) point -> glTF Y-up frame, the same swap
+/// bob load() and the webgpu/playcanvas exports apply. Single
+/// source for the GPU exit: hb_cli webgpu.rt calls this instead
+/// of its playcanvas copy.
+pub fn to_y_up(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    (v.0, v.2, -v.1)
+}
+
+fn euler_matrix(deg: (f64, f64, f64)) -> [[f64; 3]; 3] {
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+     [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+     [-sy, cy * sx, cy * cx]]
+}
+
+fn matrix_euler(m: [[f64; 3]; 3]) -> (f64, f64, f64) {
+    let d = 180.0 / std::f64::consts::PI;
+    let ry = (-m[2][0]).asin();
+    let (rx, rz) = if ry.cos().abs() > 1.0e-9 {
+        (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
+    } else if m[2][0] < 0.0 {
+        (0.0, (-m[0][1]).atan2(m[1][1]))
+    } else {
+        (0.0, m[0][1].atan2(m[1][1]))
+    };
+    (rx * d, ry * d, rz * d)
+}
+
+/// XYZ Euler degrees (scene frame) -> Euler degrees in the Y-up
+/// frame: change of basis S R S^T with S the (x,z,-y) swap, back
+/// to angles. Same math as hb_cli playcanvas::euler_to_y_up;
+/// hb_cli webgpu.rt now calls this one (playcanvas JS export
+/// keeps its own copy, registered in docs/WEBGPU.md).
+pub fn euler_to_y_up(deg: (f64, f64, f64)) -> (f64, f64, f64) {
+    let m = euler_matrix(deg);
+    let n = [
+        [m[0][0], m[0][2], -m[0][1]],
+        [m[2][0], m[2][2], -m[2][1]],
+        [-m[1][0], -m[1][2], m[1][1]],
+    ];
+    matrix_euler(n)
+}
+
+/// Deterministic 6-decimal number, trailing zeros trimmed (same
+/// shape as the existing scene.json exit). Non-finite or oversize
+/// refuses instead of printing inf/NaN into JSON.
+pub fn num(v: f64) -> RenderResult<String> {
+    if !v.is_finite() || v.abs() > 1.0e12 {
+        return Err(err("non-finite or oversize number"));
+    }
+    let mut s = format!("{:.6}", v);
+    while s.ends_with("0") {
+        s.pop();
+    }
+    if s.ends_with(".") {
+        s.pop();
+    }
+    if s == "-0" {
+        s = str_of("0");
+    }
+    Ok(s)
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\\' {
+            out.push('\\');
+            out.push(c as char);
+        } else if c == b'\n' {
+            out.push_str("\\n");
+        } else if c < 0x20 {
+            out.push_str("\\u00");
+            let hex = b"0123456789abcdef";
+            out.push(hex[(c >> 4) as usize] as char);
+            out.push(hex[(c & 15) as usize] as char);
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    out.push('"');
+    out
+}
+
+fn arr3(v: (f64, f64, f64)) -> RenderResult<String> {
+    let mut out = str_of("[");
+    out.push_str(num(v.0)?.as_str());
+    out.push_str(", ");
+    out.push_str(num(v.1)?.as_str());
+    out.push_str(", ");
+    out.push_str(num(v.2)?.as_str());
+    out.push(']');
+    Ok(out)
+}
+
+fn opt_num(v: Option<f64>) -> RenderResult<String> {
+    match v {
+        Some(n) => num(n),
+        None => Ok(str_of("null")),
+    }
+}
+
+fn opt_arr3(v: Option<(f64, f64, f64)>) -> RenderResult<String> {
+    match v {
+        Some(p) => arr3(p),
+        None => Ok(str_of("null")),
+    }
+}
+
+fn boolean(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+fn alpha_mode_name(mode: AlphaMode) -> &'static str {
+    match mode {
+        AlphaMode::Opaque => "opaque",
+        AlphaMode::Mask => "mask",
+        AlphaMode::Blend => "blend",
+    }
+}
+
+/// scene.json text (humanoc-gpu-scene/1) for one ExtractedScene.
+/// Field order is fixed; every Extract field appears exactly
+/// once. The mesh geometry itself rides as the part GLB file
+/// beside the package (same as webgpu-scene/1 parts.file), with
+/// TRS/center/bounds here so a backend can cull and place it
+/// without opening the GLB first.
+pub fn gpu_scene_json(scene: &ExtractedScene) -> RenderResult<String> {
+    scene.validate()?;
+    if scene.lights.len() > MAX_GPU_LIGHTS {
+        let mut msg = str_of("too many lights for GPU array<Light,16>: ");
+        msg.push_str(scene.lights.len().to_string().as_str());
+        return Err(err(msg.as_str()));
+    }
+    let mut out = str_of("{\n  \"format\": ");
+    out.push_str(quoted(GPU_SCENE_FORMAT).as_str());
+    out.push_str(",\n  \"frame\": ");
+    out.push_str(quoted(GPU_SCENE_FRAME).as_str());
+    out.push_str(",\n  \"source\": ");
+    out.push_str(quoted(GPU_SCENE_SOURCE).as_str());
+    out.push_str(",\n  \"frameId\": ");
+    out.push_str(scene.frame.to_string().as_str());
+
+    out.push_str(",\n  \"views\": [");
+    let mut i = 0;
+    while i < scene.views.len() {
+        let v = &scene.views[i];
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        out.push_str(quoted(v.name.as_str()).as_str());
+        out.push_str(", \"camera\": ");
+        out.push_str(quoted(v.camera.as_str()).as_str());
+        out.push_str(", \"width\": ");
+        out.push_str(v.width.to_string().as_str());
+        out.push_str(", \"height\": ");
+        out.push_str(v.height.to_string().as_str());
+        out.push_str(", \"clearColor\": ");
+        out.push_str(arr3(v.clear_color)?.as_str());
+        out.push('}');
+        i += 1;
+    }
+
+    out.push_str("],\n  \"cameras\": [");
+    i = 0;
+    while i < scene.cameras.len() {
+        let c = &scene.cameras[i];
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        out.push_str(quoted(c.name.as_str()).as_str());
+        out.push_str(", \"at\": ");
+        out.push_str(arr3(to_y_up(c.at))?.as_str());
+        out.push_str(", \"look\": ");
+        out.push_str(arr3(to_y_up(c.look))?.as_str());
+        out.push_str(", \"fovDeg\": ");
+        out.push_str(num(c.fov_deg)?.as_str());
+        out.push_str(", \"ortho\": ");
+        out.push_str(boolean(c.ortho));
+        out.push_str(", \"active\": ");
+        out.push_str(boolean(c.active));
+        out.push('}');
+        i += 1;
+    }
+
+    out.push_str("],\n  \"lights\": [");
+    i = 0;
+    while i < scene.lights.len() {
+        let l = &scene.lights[i];
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        out.push_str(quoted(l.name.as_str()).as_str());
+        out.push_str(", \"kind\": ");
+        out.push_str(quoted(l.kind.bob_name()).as_str());
+        out.push_str(", \"at\": ");
+        out.push_str(arr3(to_y_up(l.at))?.as_str());
+        out.push_str(", \"look\": ");
+        out.push_str(match l.look {
+            Some(p) => arr3(to_y_up(p))?,
+            None => str_of("null"),
+        }.as_str());
+        out.push_str(", \"color\": ");
+        out.push_str(arr3(l.color)?.as_str());
+        out.push_str(", \"power\": ");
+        out.push_str(num(l.power)?.as_str());
+        out.push_str(", \"size\": ");
+        out.push_str(num(l.size)?.as_str());
+        out.push('}');
+        i += 1;
+    }
+
+    out.push_str("],\n  \"materials\": [");
+    i = 0;
+    while i < scene.materials.len() {
+        let m = &scene.materials[i];
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        out.push_str(quoted(m.name.as_str()).as_str());
+        out.push_str(", \"preset\": ");
+        out.push_str(quoted(m.preset.as_str()).as_str());
+        out.push_str(", \"baseColor\": ");
+        out.push_str(arr3(m.color)?.as_str());
+        out.push_str(", \"alpha\": ");
+        out.push_str(num(m.alpha)?.as_str());
+        out.push_str(", \"alphaMode\": ");
+        out.push_str(quoted(alpha_mode_name(m.alpha_mode)).as_str());
+        out.push_str(", \"alphaCutoff\": ");
+        out.push_str(num(m.alpha_cutoff)?.as_str());
+        out.push_str(", \"metallic\": ");
+        out.push_str(opt_num(m.metallic)?.as_str());
+        out.push_str(", \"roughness\": ");
+        out.push_str(opt_num(m.roughness)?.as_str());
+        out.push_str(", \"doubleSided\": ");
+        out.push_str(boolean(m.double_sided));
+        out.push('}');
+        i += 1;
+    }
+
+    out.push_str("],\n  \"parts\": [");
+    i = 0;
+    while i < scene.parts.len() {
+        let p = &scene.parts[i];
+        if i > 0 { out.push_str(", "); }
+        out.push_str("{\"name\": ");
+        out.push_str(quoted(p.name.as_str()).as_str());
+        out.push_str(", \"file\": ");
+        out.push_str(quoted(p.source_file.as_str()).as_str());
+        out.push_str(", \"material\": ");
+        out.push_str(quoted(p.material.as_str()).as_str());
+        out.push_str(", \"translation\": ");
+        out.push_str(arr3(to_y_up(p.transform.translation))?.as_str());
+        out.push_str(", \"rotationDeg\": ");
+        out.push_str(arr3(euler_to_y_up(p.transform.rotation_deg))?.as_str());
+        // Scale axes permute with the frame swap (sx,sz,sy);
+        // webgpu-scene/1 writes scale unpermuted, registered as
+        // a v1 discrepancy in docs/WEBGPU.md, not copied here.
+        out.push_str(", \"scale\": ");
+        out.push_str(arr3((
+            p.transform.scale.0, p.transform.scale.2, p.transform.scale.1,
+        ))?.as_str());
+        out.push_str(", \"center\": ");
+        out.push_str(arr3(to_y_up(p.center))?.as_str());
+        // Bounds under (x,z,-y): new min takes -old max y.
+        out.push_str(", \"boundsMin\": ");
+        out.push_str(arr3((
+            p.bounds_min.0, p.bounds_min.2, -p.bounds_max.1,
+        ))?.as_str());
+        out.push_str(", \"boundsMax\": ");
+        out.push_str(arr3((
+            p.bounds_max.0, p.bounds_max.2, -p.bounds_min.1,
+        ))?.as_str());
+        out.push_str(", \"visible\": ");
+        out.push_str(boolean(p.visible));
+        out.push_str(", \"castShadow\": ");
+        out.push_str(boolean(p.cast_shadow));
+        out.push_str(", \"lod\": ");
+        out.push_str(p.lod.to_string().as_str());
+        out.push('}');
+        i += 1;
+    }
+
+    // Environment verbatim: null = unstated (backend default
+    // stands), stated values copied with no conversion -- fog
+    // sigma in particular is NOT rescaled for the GPU.
+    let env = &scene.environment;
+    out.push_str("],\n  \"environment\": {\"fogSigma\": ");
+    out.push_str(opt_num(env.fog_sigma)?.as_str());
+    out.push_str(", \"fogHeight\": ");
+    out.push_str(opt_num(env.fog_height)?.as_str());
+    out.push_str(", \"background\": ");
+    out.push_str(opt_arr3(env.background)?.as_str());
+    out.push_str(", \"backgroundStrength\": ");
+    out.push_str(opt_num(env.background_strength)?.as_str());
+    out.push_str(", \"exposure\": ");
+    out.push_str(opt_num(env.exposure)?.as_str());
+    out.push_str(", \"bloom\": ");
+    out.push_str(opt_num(env.bloom)?.as_str());
+    out.push_str("}\n}\n");
+    Ok(out)
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+    // Frame conversion pins (shared with hb_cli webgpu exit).
+    if to_y_up((1.0, 2.0, 3.0)) != (1.0, 3.0, -2.0)
+        || euler_to_y_up((0.0, 0.0, 0.0)) != (0.0, 0.0, 0.0)
+    {
+        return Err(err("selftest: frame conversion"));
+    }
+    // A Z-up yaw (rz) becomes a Y-up yaw of the same angle about
+    // +Y: rz=90 in scene frame is ry=+90 in glTF frame (x axis
+    // maps to -z under S R S^T; pin the angle triple written).
+    let yaw = euler_to_y_up((0.0, 0.0, 90.0));
+    if (yaw.0).abs() > 1.0e-9 || (yaw.1 - 90.0).abs() > 1.0e-9
+        || (yaw.2).abs() > 1.0e-9
+    {
+        return Err(err("selftest: euler yaw conversion"));
+    }
+    passed += 1;
+    if num(0.08)?.as_str() != "0.08" || num(-0.0)?.as_str() != "0"
+        || num(f64::NAN).is_ok() || num(f64::INFINITY).is_ok()
+    {
+        return Err(err("selftest: num formatting/gate"));
+    }
+    passed += 1;
+    Ok(passed)
+}

@@ -1,0 +1,887 @@
+// Consumer-side gate for the GPU scene package (gpu_scene.rt):
+// strict JSON parse + exact-schema validation of a
+// humanoc-gpu-scene/1 scene.json before a GPU backend consumes
+// it. Missing keys, unknown keys, duplicate keys, wrong types,
+// out-of-range scalars, dangling references and trailing garbage
+// are all loud errors -- a truncated or hand-edited package must
+// never silently render a different scene than the Extract
+// snapshot bob renders (docs/GPU_EVAL.md 2.3 negative probes).
+// Ranges mirror ExtractedScene::validate / ExtractedEnvironment
+// (same mount-side constants), so a package the writer produced
+// always passes and a package that passes states a scene Extract
+// would have accepted. Unstated environment fields are null and
+// stay null here: the validator never fills a default in.
+//
+// This is the reference gate in hb_render; hb_gpu (extern-
+// isolated, not linked into hb_cli) ports or calls the same
+// rules when it starts consuming packages -- the schema in
+// docs/WEBGPU.md plus this file are the contract, not two
+// implementations drifting apart.
+
+use hb_plugins_bob::snapshot::{
+    MAX_EXPOSURE, MAX_FOG_DENSITY, MAX_FOG_HEIGHT, MAX_WORLD_STRENGTH,
+};
+
+use crate::error::{is_identifier, str_of, RenderError, RenderResult};
+use crate::gpu_scene::{GPU_SCENE_FORMAT, GPU_SCENE_FRAME, GPU_SCENE_SOURCE,
+    MAX_GPU_LIGHTS};
+
+fn err(msg: &str) -> RenderError {
+    RenderError::named("gpu scene package check", msg)
+}
+
+fn err_at(what: &str, name: &str) -> RenderError {
+    let mut msg = str_of("gpu scene package check: ");
+    msg.push_str(what);
+    RenderError::named(msg.as_str(), name)
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => {
+                let mut i = 0;
+                while i < pairs.len() {
+                    if pairs[i].0.as_str() == key {
+                        return Some(&pairs[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Parser {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, b: u8) -> RenderResult<()> {
+        self.skip_ws();
+        if self.peek() == Some(b) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(err("malformed json"))
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> RenderResult<Json> {
+        if depth > 64 {
+            return Err(err("json nesting too deep"));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => Ok(Json::Str(self.parse_string()?)),
+            Some(b't') => self.parse_lit("true", Json::Bool(true)),
+            Some(b'f') => self.parse_lit("false", Json::Bool(false)),
+            Some(b'n') => self.parse_lit("null", Json::Null),
+            Some(b) if b == b'-' || (b >= b'0' && b <= b'9') => {
+                self.parse_number()
+            }
+            _ => Err(err("unexpected json token")),
+        }
+    }
+
+    fn parse_lit(&mut self, lit: &str, value: Json) -> RenderResult<Json> {
+        let want = lit.as_bytes();
+        let mut i = 0;
+        while i < want.len() {
+            if self.bytes.get(self.at + i).copied() != Some(want[i]) {
+                return Err(err("malformed json literal"));
+            }
+            i += 1;
+        }
+        self.at += want.len();
+        Ok(value)
+    }
+
+    fn parse_object(&mut self, depth: usize) -> RenderResult<Json> {
+        self.expect(b'{')?;
+        let mut pairs: Vec<(String, Json)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(Json::Obj(pairs));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(err("object key is not a string"));
+            }
+            let key = self.parse_string()?;
+            let mut i = 0;
+            while i < pairs.len() {
+                if pairs[i].0 == key {
+                    return Err(err_at("duplicate key", key.as_str()));
+                }
+                i += 1;
+            }
+            self.expect(b':')?;
+            let value = self.parse_value(depth + 1)?;
+            pairs.push((key, value));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => { self.at += 1; }
+                Some(b'}') => {
+                    self.at += 1;
+                    return Ok(Json::Obj(pairs));
+                }
+                _ => return Err(err("malformed json object")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> RenderResult<Json> {
+        self.expect(b'[')?;
+        let mut items: Vec<Json> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(Json::Arr(items));
+        }
+        loop {
+            let value = self.parse_value(depth + 1)?;
+            items.push(value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => { self.at += 1; }
+                Some(b']') => {
+                    self.at += 1;
+                    return Ok(Json::Arr(items));
+                }
+                _ => return Err(err("malformed json array")),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> RenderResult<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let b = match self.peek() {
+                Some(b) => b,
+                None => return Err(err("unterminated json string")),
+            };
+            self.at += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = match self.peek() {
+                        Some(e) => e,
+                        None => return Err(err("unterminated json escape")),
+                    };
+                    self.at += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push(8 as char),
+                        b'f' => out.push(12 as char),
+                        b'u' => {
+                            // Writer emits \u00xx for control
+                            // bytes only; wider escapes refuse
+                            // loudly instead of approximating.
+                            let mut code = 0usize;
+                            let mut i = 0;
+                            while i < 4 {
+                                let h = match self.peek() {
+                                    Some(h) => h,
+                                    None => return Err(err("bad \\u escape")),
+                                };
+                                self.at += 1;
+                                let digit = if h >= b'0' && h <= b'9' {
+                                    (h - b'0') as usize
+                                } else if h >= b'a' && h <= b'f' {
+                                    (h - b'a' + 10) as usize
+                                } else if h >= b'A' && h <= b'F' {
+                                    (h - b'A' + 10) as usize
+                                } else {
+                                    return Err(err("bad \\u escape"));
+                                };
+                                code = code * 16 + digit;
+                                i += 1;
+                            }
+                            if code >= 128 {
+                                return Err(err("non-ascii \\u escape unsupported"));
+                            }
+                            out.push(code as u8 as char);
+                        }
+                        _ => return Err(err("unknown json escape")),
+                    }
+                }
+                _ => {
+                    if b < 0x20 {
+                        return Err(err("raw control byte in json string"));
+                    }
+                    out.push(b as char);
+                }
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> RenderResult<Json> {
+        let start = self.at;
+        while let Some(b) = self.peek() {
+            if (b >= b'0' && b <= b'9') || b == b'-' || b == b'+'
+                || b == b'.' || b == b'e' || b == b'E'
+            {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        let mut text = String::new();
+        let mut i = start;
+        while i < self.at {
+            text.push(self.bytes[i] as char);
+            i += 1;
+        }
+        match text.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Json::Num(v)),
+            _ => Err(err_at("bad json number", text.as_str())),
+        }
+    }
+}
+
+fn parse_package(text: &str) -> RenderResult<Json> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let raw = text.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let mut parser = Parser { bytes, at: 0 };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.at != parser.bytes.len() {
+        return Err(err("trailing content after json package"));
+    }
+    Ok(value)
+}
+
+/// Exact key set: every expected key present, no unknown key.
+/// (Duplicates already refused by the parser.)
+fn exact_keys(obj: &Json, expected: &[&str], what: &str) -> RenderResult<()> {
+    let pairs = match obj {
+        Json::Obj(pairs) => pairs,
+        _ => return Err(err_at("not an object", what)),
+    };
+    let mut i = 0;
+    while i < pairs.len() {
+        let mut known = false;
+        let mut j = 0;
+        while j < expected.len() {
+            if pairs[i].0.as_str() == expected[j] {
+                known = true;
+            }
+            j += 1;
+        }
+        if !known {
+            return Err(err_at("unknown key", pairs[i].0.as_str()));
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < expected.len() {
+        if obj.get(expected[j]).is_none() {
+            return Err(err_at("missing key", expected[j]));
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+fn field<'a>(obj: &'a Json, key: &str) -> RenderResult<&'a Json> {
+    match obj.get(key) {
+        Some(v) => Ok(v),
+        None => Err(err_at("missing key", key)),
+    }
+}
+
+fn as_str<'a>(v: &'a Json, what: &str) -> RenderResult<&'a str> {
+    match v {
+        Json::Str(s) => Ok(s.as_str()),
+        _ => Err(err_at("not a string", what)),
+    }
+}
+
+fn as_num(v: &Json, what: &str) -> RenderResult<f64> {
+    match v {
+        Json::Num(n) => Ok(*n),
+        _ => Err(err_at("not a number", what)),
+    }
+}
+
+fn as_bool(v: &Json, what: &str) -> RenderResult<bool> {
+    match v {
+        Json::Bool(b) => Ok(*b),
+        _ => Err(err_at("not a boolean", what)),
+    }
+}
+
+fn as_arr<'a>(v: &'a Json, what: &str) -> RenderResult<&'a Vec<Json>> {
+    match v {
+        Json::Arr(items) => Ok(items),
+        _ => Err(err_at("not an array", what)),
+    }
+}
+
+fn as_opt_num(v: &Json, what: &str) -> RenderResult<Option<f64>> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Num(n) => Ok(Some(*n)),
+        _ => Err(err_at("not a number or null", what)),
+    }
+}
+
+fn as_arr3(v: &Json, what: &str) -> RenderResult<(f64, f64, f64)> {
+    let items = as_arr(v, what)?;
+    if items.len() != 3 {
+        return Err(err_at("array is not length 3", what));
+    }
+    Ok((as_num(&items[0], what)?, as_num(&items[1], what)?,
+        as_num(&items[2], what)?))
+}
+
+fn as_opt_arr3(v: &Json, what: &str) -> RenderResult<Option<(f64, f64, f64)>> {
+    match v {
+        Json::Null => Ok(None),
+        _ => Ok(Some(as_arr3(v, what)?)),
+    }
+}
+
+fn check_unit(what: &str, v: f64) -> RenderResult<()> {
+    if v < 0.0 || v > 1.0 || v != v {
+        Err(err_at("scalar out of [0,1]", what))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_color(what: &str, c: (f64, f64, f64)) -> RenderResult<()> {
+    check_unit(what, c.0)?;
+    check_unit(what, c.1)?;
+    check_unit(what, c.2)
+}
+
+fn check_name(name: &str, seen: &mut Vec<String>, what: &str)
+    -> RenderResult<()>
+{
+    if !is_identifier(name) {
+        return Err(err_at("name is not an identifier", name));
+    }
+    let mut i = 0;
+    while i < seen.len() {
+        if seen[i].as_str() == name {
+            return Err(err_at("duplicate name", name));
+        }
+        i += 1;
+    }
+    let _ = what;
+    seen.push(str_of(name));
+    Ok(())
+}
+
+fn name_known(seen: &[String], name: &str) -> bool {
+    let mut i = 0;
+    while i < seen.len() {
+        if seen[i].as_str() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn as_count(v: &Json, what: &str) -> RenderResult<f64> {
+    let n = as_num(v, what)?;
+    if n < 0.0 || n != n.floor() || n > 1.0e9 {
+        return Err(err_at("not a non-negative integer", what));
+    }
+    Ok(n)
+}
+
+/// Validate one gpu-scene package; returns the number of scene
+/// objects checked (views+cameras+lights+materials+parts+
+/// environment). Any deviation from the schema is a loud error
+/// naming the key/object at fault.
+pub fn validate_gpu_scene_json(text: &str) -> RenderResult<usize> {
+    let root = parse_package(text)?;
+    exact_keys(&root, &["format", "frame", "source", "frameId", "views",
+        "cameras", "lights", "materials", "parts", "environment"], "package")?;
+    if as_str(field(&root, "format")?, "format")? != GPU_SCENE_FORMAT {
+        return Err(err_at("unknown format",
+            as_str(field(&root, "format")?, "format")?));
+    }
+    if as_str(field(&root, "frame")?, "frame")? != GPU_SCENE_FRAME {
+        return Err(err("frame is not gltf-y-up"));
+    }
+    if as_str(field(&root, "source")?, "source")? != GPU_SCENE_SOURCE {
+        return Err(err("source is not extract"));
+    }
+    as_count(field(&root, "frameId")?, "frameId")?;
+
+    let cameras = as_arr(field(&root, "cameras")?, "cameras")?;
+    if cameras.is_empty() {
+        return Err(err("package has no cameras"));
+    }
+    let mut camera_names: Vec<String> = Vec::new();
+    let mut active_cameras: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < cameras.len() {
+        let c = &cameras[i];
+        exact_keys(c, &["name", "at", "look", "fovDeg", "ortho", "active"],
+            "camera")?;
+        let name = as_str(field(c, "name")?, "camera.name")?;
+        check_name(name, &mut camera_names, "camera")?;
+        let at = as_arr3(field(c, "at")?, "camera.at")?;
+        let look = as_arr3(field(c, "look")?, "camera.look")?;
+        if at == look {
+            return Err(err_at("camera at == look", name));
+        }
+        let fov = as_num(field(c, "fovDeg")?, "camera.fovDeg")?;
+        if !(fov > 0.0 && fov < 180.0) {
+            return Err(err_at("camera fov out of (0,180)", name));
+        }
+        as_bool(field(c, "ortho")?, "camera.ortho")?;
+        if as_bool(field(c, "active")?, "camera.active")? {
+            active_cameras.push(str_of(name));
+        }
+        i += 1;
+    }
+    if active_cameras.is_empty() {
+        return Err(err("package has no active camera"));
+    }
+
+    let views = as_arr(field(&root, "views")?, "views")?;
+    if views.is_empty() {
+        return Err(err("package has no views"));
+    }
+    let mut view_names: Vec<String> = Vec::new();
+    i = 0;
+    while i < views.len() {
+        let v = &views[i];
+        exact_keys(v, &["name", "camera", "width", "height", "clearColor"],
+            "view")?;
+        check_name(as_str(field(v, "name")?, "view.name")?,
+            &mut view_names, "view")?;
+        let camera = as_str(field(v, "camera")?, "view.camera")?;
+        if !name_known(&camera_names, camera) {
+            return Err(err_at("view references unknown camera", camera));
+        }
+        if !name_known(&active_cameras, camera) {
+            return Err(err_at("view references inactive camera", camera));
+        }
+        if as_count(field(v, "width")?, "view.width")? == 0.0
+            || as_count(field(v, "height")?, "view.height")? == 0.0
+        {
+            return Err(err("view size is zero"));
+        }
+        check_color("view.clearColor",
+            as_arr3(field(v, "clearColor")?, "view.clearColor")?)?;
+        i += 1;
+    }
+
+    let lights = as_arr(field(&root, "lights")?, "lights")?;
+    if lights.len() > MAX_GPU_LIGHTS {
+        return Err(err("too many lights for GPU array<Light,16>"));
+    }
+    let mut light_names: Vec<String> = Vec::new();
+    i = 0;
+    while i < lights.len() {
+        let l = &lights[i];
+        exact_keys(l, &["name", "kind", "at", "look", "color", "power",
+            "size"], "light")?;
+        let name = as_str(field(l, "name")?, "light.name")?;
+        check_name(name, &mut light_names, "light")?;
+        let kind = as_str(field(l, "kind")?, "light.kind")?;
+        if kind != "area" && kind != "point" && kind != "spot"
+            && kind != "sun"
+        {
+            return Err(err_at("unknown light kind", kind));
+        }
+        as_arr3(field(l, "at")?, "light.at")?;
+        let look = as_opt_arr3(field(l, "look")?, "light.look")?;
+        if look.is_none() && kind != "point" {
+            return Err(err_at("light kind requires a look point", name));
+        }
+        check_color("light.color",
+            as_arr3(field(l, "color")?, "light.color")?)?;
+        let power = as_num(field(l, "power")?, "light.power")?;
+        if !(power > 0.0) {
+            return Err(err_at("light power must be positive", name));
+        }
+        let size = as_num(field(l, "size")?, "light.size")?;
+        if size < 0.0 {
+            return Err(err_at("light size must be >= 0", name));
+        }
+        i += 1;
+    }
+
+    let materials = as_arr(field(&root, "materials")?, "materials")?;
+    if materials.is_empty() {
+        return Err(err("package has no materials"));
+    }
+    let mut material_names: Vec<String> = Vec::new();
+    i = 0;
+    while i < materials.len() {
+        let m = &materials[i];
+        exact_keys(m, &["name", "preset", "baseColor", "alpha",
+            "alphaMode", "alphaCutoff", "metallic", "roughness",
+            "doubleSided"], "material")?;
+        let name = as_str(field(m, "name")?, "material.name")?;
+        check_name(name, &mut material_names, "material")?;
+        as_str(field(m, "preset")?, "material.preset")?;
+        check_color("material.baseColor",
+            as_arr3(field(m, "baseColor")?, "material.baseColor")?)?;
+        let alpha = as_num(field(m, "alpha")?, "material.alpha")?;
+        check_unit("material.alpha", alpha)?;
+        let mode = as_str(field(m, "alphaMode")?, "material.alphaMode")?;
+        if mode != "opaque" && mode != "mask" && mode != "blend" {
+            return Err(err_at("unknown alphaMode", mode));
+        }
+        if mode == "opaque" && alpha < 1.0 {
+            return Err(err_at("opaque material with alpha < 1", name));
+        }
+        check_unit("material.alphaCutoff",
+            as_num(field(m, "alphaCutoff")?, "material.alphaCutoff")?)?;
+        if let Some(v) = as_opt_num(field(m, "metallic")?,
+            "material.metallic")? {
+            check_unit("material.metallic", v)?;
+        }
+        if let Some(v) = as_opt_num(field(m, "roughness")?,
+            "material.roughness")? {
+            check_unit("material.roughness", v)?;
+        }
+        as_bool(field(m, "doubleSided")?, "material.doubleSided")?;
+        i += 1;
+    }
+
+    let parts = as_arr(field(&root, "parts")?, "parts")?;
+    if parts.is_empty() {
+        return Err(err("package has no parts"));
+    }
+    let mut part_names: Vec<String> = Vec::new();
+    let mut visible = 0usize;
+    i = 0;
+    while i < parts.len() {
+        let p = &parts[i];
+        exact_keys(p, &["name", "file", "material", "translation",
+            "rotationDeg", "scale", "center", "boundsMin", "boundsMax",
+            "visible", "castShadow", "lod"], "part")?;
+        let name = as_str(field(p, "name")?, "part.name")?;
+        check_name(name, &mut part_names, "part")?;
+        let file = as_str(field(p, "file")?, "part.file")?;
+        if file.is_empty() || file.starts_with('/')
+            || file.starts_with("../") || file == ".."
+        {
+            return Err(err_at("part file must be a relative path", name));
+        }
+        let material = as_str(field(p, "material")?, "part.material")?;
+        if !name_known(&material_names, material) {
+            return Err(err_at("part references unknown material", material));
+        }
+        as_arr3(field(p, "translation")?, "part.translation")?;
+        as_arr3(field(p, "rotationDeg")?, "part.rotationDeg")?;
+        let scale = as_arr3(field(p, "scale")?, "part.scale")?;
+        if scale.0 == 0.0 || scale.1 == 0.0 || scale.2 == 0.0 {
+            return Err(err_at("part scale has a zero component", name));
+        }
+        as_arr3(field(p, "center")?, "part.center")?;
+        let bmin = as_arr3(field(p, "boundsMin")?, "part.boundsMin")?;
+        let bmax = as_arr3(field(p, "boundsMax")?, "part.boundsMax")?;
+        if bmin.0 > bmax.0 || bmin.1 > bmax.1 || bmin.2 > bmax.2 {
+            return Err(err_at("part bounds inverted", name));
+        }
+        if as_bool(field(p, "visible")?, "part.visible")? {
+            visible += 1;
+        }
+        as_bool(field(p, "castShadow")?, "part.castShadow")?;
+        as_count(field(p, "lod")?, "part.lod")?;
+        i += 1;
+    }
+    if visible == 0 {
+        return Err(err("package has no visible parts"));
+    }
+
+    // Environment: null = unstated, never filled in here; stated
+    // values range-checked against the same constants Extract
+    // used, orphan modifiers (height/strength without their base)
+    // refused exactly as ExtractedEnvironment::validate does.
+    let env = field(&root, "environment")?;
+    exact_keys(env, &["fogSigma", "fogHeight", "background",
+        "backgroundStrength", "exposure", "bloom"], "environment")?;
+    let sigma = as_opt_num(field(env, "fogSigma")?, "environment.fogSigma")?;
+    if let Some(s) = sigma {
+        if !(s >= 0.0 && s <= MAX_FOG_DENSITY) {
+            return Err(err("environment fogSigma out of [0,1]"));
+        }
+    }
+    if let Some(h) = as_opt_num(field(env, "fogHeight")?,
+        "environment.fogHeight")? {
+        if sigma.is_none() {
+            return Err(err("environment fogHeight stated without fogSigma"));
+        }
+        if !(h > 0.0 && h <= MAX_FOG_HEIGHT) {
+            return Err(err("environment fogHeight out of (0,1000]"));
+        }
+    }
+    let background = as_opt_arr3(field(env, "background")?,
+        "environment.background")?;
+    if let Some(c) = background {
+        check_color("environment.background", c)?;
+    }
+    if let Some(s) = as_opt_num(field(env, "backgroundStrength")?,
+        "environment.backgroundStrength")? {
+        if background.is_none() {
+            return Err(err(
+                "environment backgroundStrength stated without background"));
+        }
+        if !(s >= 0.0 && s <= MAX_WORLD_STRENGTH) {
+            return Err(err("environment backgroundStrength out of [0,100]"));
+        }
+    }
+    if let Some(e) = as_opt_num(field(env, "exposure")?,
+        "environment.exposure")? {
+        if !(e >= -MAX_EXPOSURE && e <= MAX_EXPOSURE) {
+            return Err(err("environment exposure out of [-16,16]"));
+        }
+    }
+    if let Some(b) = as_opt_num(field(env, "bloom")?,
+        "environment.bloom")? {
+        check_unit("environment.bloom", b)?;
+    }
+
+    Ok(views.len() + cameras.len() + lights.len() + materials.len()
+        + parts.len() + 1)
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    crate::build_snapshot::contains(haystack, needle)
+}
+
+fn replace_once(text: &str, from: &str, to: &str) -> RenderResult<String> {
+    let h = text.as_bytes();
+    let n = from.as_bytes();
+    let mut at: Option<usize> = None;
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        while j < n.len() && h[i + j] == n[j] {
+            j += 1;
+        }
+        if j == n.len() {
+            at = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let at = match at {
+        Some(v) => v,
+        None => return Err(err_at("selftest replace target missing", from)),
+    };
+    let mut out = String::new();
+    let mut k = 0;
+    while k < at {
+        out.push(h[k] as char);
+        k += 1;
+    }
+    out.push_str(to);
+    k = at + n.len();
+    while k < h.len() {
+        out.push(h[k] as char);
+        k += 1;
+    }
+    Ok(out)
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+    // Full-environment convertible scene, field by field against
+    // the Extract values (build_snapshot::sample_convertible):
+    // frame id, Y-up camera/sun, bounds re-min/max, environment
+    // verbatim (fog sigma NOT rescaled), invisible part carried.
+    let scene = crate::build_snapshot::sample_convertible();
+    let json = crate::gpu_scene::gpu_scene_json(&scene)?;
+    let expected: [&str; 12] = [
+        "\"format\": \"humanoc-gpu-scene/1\"",
+        "\"frameId\": 7",
+        "\"at\": [2, 1.8, 2.5]",
+        "\"name\": \"sun\", \"kind\": \"sun\", \"at\": [5, 10, 5], \"look\": [0, 0, 0]",
+        "\"name\": \"body\", \"file\": \"body.glb\", \"material\": \"skin\"",
+        "\"boundsMin\": [-0.25, 0, -0.15], \"boundsMax\": [0.25, 1.7, 0.15]",
+        "\"name\": \"hat\"",
+        "\"visible\": false",
+        "\"fogSigma\": 0.08",
+        "\"fogHeight\": 3",
+        "\"background\": [0.05, 0.05, 0.08], \"backgroundStrength\": 0.5",
+        "\"exposure\": -0.3, \"bloom\": 0.15",
+    ];
+    let mut i = 0;
+    while i < expected.len() {
+        if !contains(json.as_str(), expected[i]) {
+            return Err(err_at("selftest package missing field", expected[i]));
+        }
+        i += 1;
+    }
+    // 1 view + 1 camera + 3 lights + 2 materials + 3 parts + env.
+    if validate_gpu_scene_json(json.as_str())? != 11 {
+        return Err(err("selftest: package object count"));
+    }
+    passed += 1;
+
+    // Unstated environment stays null (no invented defaults);
+    // mask/double-sided material state bob cannot mount IS
+    // carried for the GPU (sample_scene), validator accepts.
+    let plain = crate::extract::sample_scene();
+    let plain_json = crate::gpu_scene::gpu_scene_json(&plain)?;
+    if !contains(plain_json.as_str(),
+        "\"environment\": {\"fogSigma\": null, \"fogHeight\": null, \
+         \"background\": null, \"backgroundStrength\": null, \
+         \"exposure\": null, \"bloom\": null}")
+        || !contains(plain_json.as_str(), "\"alphaMode\": \"mask\"")
+        || !contains(plain_json.as_str(), "\"doubleSided\": true")
+        || !contains(plain_json.as_str(), "\"castShadow\": false")
+    {
+        return Err(err("selftest: unstated environment / mask material"));
+    }
+    validate_gpu_scene_json(plain_json.as_str())?;
+    passed += 1;
+
+    // Stated zero is stated: fogSigma 0 / bloom 0, not null.
+    let mut zeroed = crate::build_snapshot::sample_convertible();
+    zeroed.environment.fog_sigma = Some(0.0);
+    zeroed.environment.fog_height = None;
+    zeroed.environment.bloom = Some(0.0);
+    let zero_json = crate::gpu_scene::gpu_scene_json(&zeroed)?;
+    if !contains(zero_json.as_str(), "\"fogSigma\": 0, \"fogHeight\": null")
+        || !contains(zero_json.as_str(), "\"bloom\": 0}")
+    {
+        return Err(err("selftest: stated zero environment dropped"));
+    }
+    validate_gpu_scene_json(zero_json.as_str())?;
+    passed += 1;
+
+    // Negative probes: missing / unknown / duplicate keys,
+    // wrong format, orphan fogHeight, dangling references,
+    // unknown enum, trailing garbage -- all loud.
+    let missing = replace_once(json.as_str(), "\"fogSigma\": 0.08, ", "")?;
+    if validate_gpu_scene_json(missing.as_str()).is_ok() {
+        return Err(err("selftest: missing fogSigma accepted"));
+    }
+    let missing_env = replace_once(json.as_str(),
+        "\"environment\":", "\"env\":")?;
+    if validate_gpu_scene_json(missing_env.as_str()).is_ok() {
+        return Err(err("selftest: missing environment accepted"));
+    }
+    passed += 1;
+    let unknown = replace_once(json.as_str(), "\"frameId\": 7",
+        "\"frameId\": 7, \"bogus\": 1")?;
+    if validate_gpu_scene_json(unknown.as_str()).is_ok() {
+        return Err(err("selftest: unknown key accepted"));
+    }
+    let unknown_nested = replace_once(json.as_str(),
+        "\"lod\": 0}", "\"lod\": 0, \"fur\": true}")?;
+    if validate_gpu_scene_json(unknown_nested.as_str()).is_ok() {
+        return Err(err("selftest: unknown part key accepted"));
+    }
+    passed += 1;
+    let duplicate = replace_once(json.as_str(), "\"frameId\": 7",
+        "\"frameId\": 7, \"frameId\": 7")?;
+    if validate_gpu_scene_json(duplicate.as_str()).is_ok() {
+        return Err(err("selftest: duplicate key accepted"));
+    }
+    let wrong_format = replace_once(json.as_str(),
+        "humanoc-gpu-scene/1", "humanoc-webgpu-scene/1")?;
+    if validate_gpu_scene_json(wrong_format.as_str()).is_ok() {
+        return Err(err("selftest: webgpu-scene/1 accepted as gpu package"));
+    }
+    passed += 1;
+    let orphan = replace_once(json.as_str(),
+        "\"fogSigma\": 0.08", "\"fogSigma\": null")?;
+    if validate_gpu_scene_json(orphan.as_str()).is_ok() {
+        return Err(err("selftest: orphan fogHeight accepted"));
+    }
+    let bad_sigma = replace_once(json.as_str(),
+        "\"fogSigma\": 0.08", "\"fogSigma\": 2")?;
+    if validate_gpu_scene_json(bad_sigma.as_str()).is_ok() {
+        return Err(err("selftest: fogSigma 2 accepted"));
+    }
+    passed += 1;
+    let bad_ref = replace_once(json.as_str(),
+        "\"material\": \"skin\"", "\"material\": \"spleen\"")?;
+    if validate_gpu_scene_json(bad_ref.as_str()).is_ok() {
+        return Err(err("selftest: unknown material reference accepted"));
+    }
+    let bad_mode = replace_once(plain_json.as_str(),
+        "\"alphaMode\": \"mask\"", "\"alphaMode\": \"cutout\"")?;
+    if validate_gpu_scene_json(bad_mode.as_str()).is_ok() {
+        return Err(err("selftest: unknown alphaMode accepted"));
+    }
+    let mut trailing = json.clone();
+    trailing.push_str("{}");
+    if validate_gpu_scene_json(trailing.as_str()).is_ok() {
+        return Err(err("selftest: trailing garbage accepted"));
+    }
+    passed += 1;
+
+    // Writer-side refusals: >16 lights and NaN environment never
+    // reach the package text.
+    let mut many = crate::build_snapshot::sample_convertible();
+    let mut n = 0;
+    while many.lights.len() <= MAX_GPU_LIGHTS {
+        let mut light = many.lights[1].clone();
+        let mut name = str_of("fill_");
+        name.push_str(n.to_string().as_str());
+        light.name = name;
+        many.lights.push(light);
+        n += 1;
+    }
+    if crate::gpu_scene::gpu_scene_json(&many).is_ok() {
+        return Err(err("selftest: 17 lights packaged"));
+    }
+    let mut bad = crate::build_snapshot::sample_convertible();
+    bad.environment.fog_sigma = Some(f64::NAN);
+    if crate::gpu_scene::gpu_scene_json(&bad).is_ok() {
+        return Err(err("selftest: NaN fog_sigma packaged"));
+    }
+    passed += 1;
+
+    Ok(passed)
+}
