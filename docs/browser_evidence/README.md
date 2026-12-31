@@ -85,3 +85,24 @@ shader is valid GLSL and the material carries it; what is still missing
 is a pixel capture of the lit scene with patternScale 1 vs 8, which the
 software renderer on this sandbox does not give back reliably
 (readPixels returns the clear colour, tab captures are stale).
+
+## Lit-scene readback (patternScale A/B)
+
+A page that reads the framebuffer once inside its own render loop and
+writes the histogram into the DOM (read with `chromium --dump-dom`,
+`--allow-file-access-from-files` for the module import) gives a
+pixel-reliable capture where tab screenshots were stale:
+
+```
+patternScale 1: INFO {"scale":1,"hasChunk":true}  REPORT parts=camera:0,light0:0,wood#0:1,marble#1:1 frames=2 size=500x73 opaque=36500 top=[["191,191,191",34948],["0,0,0",1414],["96,96,96",78],["48,48,48",32],["144,144,144",28]]
+patternScale 8: INFO {"scale":8,"hasChunk":true}  REPORT parts=camera:0,light0:0,wood#0:1,marble#1:1 frames=2 size=500x73 opaque=36500 top=[["191,191,191",34948],["0,0,0",1414],["96,96,96",78],["48,48,48",32],["144,144,144",28]]
+```
+
+What this proves: the parts are in the scene (`wood#0:1`, `marble#1:1`),
+the pattern material carries the `diffusePS` chunk, and the pattern
+scale uniform really reaches the material (`scale` 1 vs 8). What it
+does not prove: the two histograms are identical, so the rendered
+picture did not change with the pattern scale in this readback -- with
+the slabs small in a 500x73 software-rendered frame the histogram is
+dominated by background and few pixels differ. A larger on-screen slab
+is needed before the pattern can be called pixel-proven.
