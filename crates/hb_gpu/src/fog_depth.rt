@@ -1,0 +1,985 @@
+// hb_gpu::fog_depth — pass resources for the depth-bound fog
+// chain (line1, 2026-12-31): geometry depth pass -> march
+// sampling the depth texture -> separate composite
+// (docs/FOG_CHANNEL.md sections 3-5, fog_spirv.rt header).
+// fog_frame.rt owns device bring-up + orchestration;
+// fog_scene.rt owns probe geometry + readback criteria;
+// fog_pipeline.rt owns the march descriptor/pipeline.
+//
+// Depth convention (registered march GLSL): R32F linear
+// forward distance, dot(surface - camera, forward), sampled
+// nearest/clamp at set0/binding1. The geometry pass writes
+// it as MRT out1 beside L_surf out0, with a D32 attachment
+// doing the occlusion test; the march truncates at that
+// depth, outputs (L_ins, T) to an RGBA16F fog buffer, and
+// the composite pass computes L_surf * T + L_ins. No
+// analytic depth, no folded composite.
+// bob remains the sole acceptance truth; GPU frames enter
+// no preview/ledger/verify.
+
+use crate::geometry::{
+    DescriptorBufferInfo, DescriptorPoolCreateInfo, DescriptorPoolSize,
+    DescriptorSetAllocateInfo, DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo, WriteDescriptorSet,
+    DEPTH_COMPARE_OP, DEPTH_FORMAT,
+};
+use crate::pipeline::err_at;
+use crate::probe::ProbeOutcome;
+use crate::resources::allocate;
+use crate::scene_setup::{
+    VertexInputAttributeDescription, VertexInputBindingDescription,
+};
+use crate::sys::*;
+
+// repr(C) mirrors (Vulkan 1.0); extern declarations stay in
+// sys.rt, create-info pointers cast to *const u8 at call
+// sites, same discipline as geometry.rt descriptor structs.
+#[repr(C)]
+#[derive(Drop, Clone, Copy)]
+pub struct SamplerCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const u8,
+    pub flags: u32,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub mip_lod_bias: f32,
+    pub anisotropy_enable: u32,
+    pub max_anisotropy: f32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+#[derive(Drop, Clone, Copy)]
+pub struct DescriptorImageInfo {
+    pub sampler: VkHandle,
+    pub image_view: VkHandle,
+    pub image_layout: u32,
+}
+
+/// One sampled/attachment image + memory + view.
+#[derive(Drop, Clone, Copy)]
+pub struct FogImage {
+    pub image: VkHandle,
+    pub memory: VkHandle,
+    pub view: VkHandle,
+}
+
+impl FogImage {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.view != 0 {
+            vkDestroyImageView(device, self.view, std::ptr::null());
+        }
+        if self.image != 0 {
+            vkDestroyImage(device, self.image, std::ptr::null());
+        }
+        if self.memory != 0 {
+            vkFreeMemory(device, self.memory, std::ptr::null());
+        }
+    }
+}
+
+pub unsafe fn create_fog_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    format: u32,
+    usage: u32,
+    aspect: u32,
+    width: u32,
+    height: u32,
+    what: &str,
+) -> Result<FogImage, ProbeOutcome> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(fog pass)", r));
+    }
+    let mut req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = match allocate(
+        device, type_flags, &req, VK_MEMORY_PROPERTY_DEVICE_LOCAL, 0, what,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(e);
+        }
+    };
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkBindImageMemory(fog pass)", r));
+    }
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = vkCreateImageView(device, &view_info, std::ptr::null(), &mut view);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkCreateImageView(fog pass)", r));
+    }
+    Ok(FogImage { image, memory, view })
+}
+
+/// Nearest/clamp sampler: depth must not bleed across the
+/// occluder edge (truncation probe), and scene/fog are
+/// sampled at the same resolution, so nearest is exact.
+pub unsafe fn create_nearest_sampler(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: VK_FILTER_NEAREST,
+        min_filter: VK_FILTER_NEAREST,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(fog)", r));
+    }
+    Ok(sampler)
+}
+
+/// Descriptor layout+pool+set for one pass.
+#[derive(Drop, Clone, Copy)]
+pub struct PassDescriptor {
+    pub layout: VkHandle,
+    pub pool: VkHandle,
+    pub set: VkHandle,
+}
+
+impl PassDescriptor {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.pool != 0 {
+            vkDestroyDescriptorPool(device, self.pool, std::ptr::null());
+        }
+        if self.layout != 0 {
+            vkDestroyDescriptorSetLayout(device, self.layout, std::ptr::null());
+        }
+    }
+}
+
+pub fn buffer_write(
+    binding: u32,
+    info: &DescriptorBufferInfo,
+) -> WriteDescriptorSet {
+    WriteDescriptorSet {
+        s_type: ST_WRITE_DESCRIPTOR_SET,
+        p_next: std::ptr::null(),
+        dst_set: 0,
+        dst_binding: binding,
+        dst_array_element: 0,
+        descriptor_count: 1,
+        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        p_image_info: std::ptr::null(),
+        p_buffer_info: info,
+        p_texel_buffer_view: std::ptr::null(),
+    }
+}
+
+pub fn image_write(
+    binding: u32,
+    info: &DescriptorImageInfo,
+) -> WriteDescriptorSet {
+    WriteDescriptorSet {
+        s_type: ST_WRITE_DESCRIPTOR_SET,
+        p_next: std::ptr::null(),
+        dst_set: 0,
+        dst_binding: binding,
+        dst_array_element: 0,
+        descriptor_count: 1,
+        descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        p_image_info: info as *const DescriptorImageInfo as *const u8,
+        p_buffer_info: std::ptr::null(),
+        p_texel_buffer_view: std::ptr::null(),
+    }
+}
+
+/// bindings: (binding, descriptor_type, stage_flags) triples;
+/// writes carry dst_set = 0 and are patched to the allocated
+/// set here. Pool sizes are derived from the bindings.
+pub unsafe fn create_pass_descriptor(
+    device: VkHandle,
+    bindings: &[(u32, u32, u32)],
+    writes: &[WriteDescriptorSet],
+    immutable_sampler: VkHandle,
+) -> Result<PassDescriptor, ProbeOutcome> {
+    let sampler_handle = immutable_sampler;
+    if bindings.len() == 0 || bindings.len() > 2 || writes.len() > 2 {
+        return Err(ProbeOutcome::Err(String::from(
+            "fog pass descriptor: 1..=2 bindings supported",
+        )));
+    }
+    // Fixed arrays, not Vec: descriptor create-info pointers
+    // must see plain C array layout.
+    let empty_binding = DescriptorSetLayoutBinding {
+        binding: 0,
+        descriptor_type: 0,
+        descriptor_count: 0,
+        stage_flags: 0,
+        p_immutable_samplers: std::ptr::null(),
+    };
+    let mut layout_bindings = [empty_binding, empty_binding];
+    let mut i = 0;
+    while i < bindings.len() {
+        layout_bindings[i] = DescriptorSetLayoutBinding {
+            binding: bindings[i].0,
+            descriptor_type: bindings[i].1,
+            descriptor_count: 1,
+            stage_flags: bindings[i].2,
+            p_immutable_samplers: if bindings[i].1
+                == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                && sampler_handle != 0
+            {
+                &sampler_handle
+            } else {
+                std::ptr::null()
+            },
+        };
+        i += 1;
+    }
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: bindings.len() as u32,
+        p_bindings: layout_bindings.as_ptr(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorSetLayout(fog pass)", r));
+    }
+    let empty_size = DescriptorPoolSize {
+        descriptor_type: 0,
+        descriptor_count: 0,
+    };
+    let mut pool_sizes = [empty_size, empty_size];
+    let mut i = 0;
+    while i < bindings.len() {
+        pool_sizes[i] = DescriptorPoolSize {
+            descriptor_type: bindings[i].1,
+            descriptor_count: 1,
+        };
+        i += 1;
+    }
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: bindings.len() as u32,
+        p_pool_sizes: pool_sizes.as_ptr(),
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut pool,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkCreateDescriptorPool(fog pass)", r));
+    }
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: pool,
+        descriptor_set_count: 1,
+        p_set_layouts: &layout,
+    };
+    let mut set: VkHandle = 0;
+    let r = vkAllocateDescriptorSets(
+        device,
+        &alloc_info as *const DescriptorSetAllocateInfo as *const u8,
+        &mut set,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorPool(device, pool, std::ptr::null());
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkAllocateDescriptorSets(fog pass)", r));
+    }
+    let mut patched = [writes[0], writes[0]];
+    let mut i = 0;
+    while i < writes.len() {
+        let mut w = writes[i];
+        w.dst_set = set;
+        patched[i] = w;
+        i += 1;
+    }
+    vkUpdateDescriptorSets(
+        device,
+        writes.len() as u32,
+        patched.as_ptr() as *const WriteDescriptorSet as *const u8,
+        0,
+        std::ptr::null(),
+    );
+    Ok(PassDescriptor { layout, pool, set })
+}
+
+pub unsafe fn create_pipeline_layout(
+    device: VkHandle,
+    desc_layout: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 1,
+        p_set_layouts: &desc_layout,
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreatePipelineLayout(device, &info, std::ptr::null(), &mut layout);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreatePipelineLayout(fog pass)", r));
+    }
+    Ok(layout)
+}
+
+fn attachment(format: u32, final_layout: u32) -> AttachmentDescription {
+    AttachmentDescription {
+        flags: 0,
+        format,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout,
+    }
+}
+
+unsafe fn make_render_pass(
+    device: VkHandle,
+    attachments: &[AttachmentDescription],
+    color_refs: &[AttachmentReference],
+    depth_ref: Option<AttachmentReference>,
+) -> Result<VkHandle, ProbeOutcome> {
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: color_refs.len() as u32,
+        p_color_attachments: color_refs.as_ptr(),
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: match &depth_ref {
+            Some(r) => r as *const AttachmentReference,
+            None => std::ptr::null(),
+        },
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    // External -> subpass: previous pass's shader reads of the
+    // sampled images finish before this pass writes; subpass
+    // -> external: writes visible to the next pass's fragment
+    // shader reads / transfer. Submissions are also fence-
+    // separated (submit_pass), these dependencies order the
+    // layout transitions inside each submission.
+    let dependencies = [
+        SubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+            src_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dependency_flags: 0,
+        },
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_TRANSFER,
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_SHADER_READ | VK_ACCESS_TRANSFER_READ,
+            dependency_flags: 0,
+        },
+    ];
+    let info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: dependencies.len() as u32,
+        p_dependencies: dependencies.as_ptr(),
+    };
+    let mut rp: VkHandle = 0;
+    let r = vkCreateRenderPass(device, &info, std::ptr::null(), &mut rp);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(fog pass)", r));
+    }
+    Ok(rp)
+}
+
+/// Geometry pass: L_surf RGBA8 + linear depth R32F, both left
+/// shader-read-only for march/composite, + D32 occlusion.
+pub unsafe fn create_geometry_render_pass(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let attachments = [
+        attachment(
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ),
+        attachment(
+            VK_FORMAT_R32_SFLOAT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ),
+        attachment(
+            DEPTH_FORMAT,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        ),
+    ];
+    let color_refs = [
+        AttachmentReference {
+            attachment: 0,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentReference {
+            attachment: 1,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+    ];
+    make_render_pass(
+        device,
+        &attachments,
+        &color_refs,
+        Some(AttachmentReference {
+            attachment: 2,
+            layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        }),
+    )
+}
+
+/// Single colour attachment pass (march fog buffer left
+/// shader-read-only; composite left colour-attachment for
+/// the transfer copy).
+pub unsafe fn create_color_render_pass(
+    device: VkHandle,
+    format: u32,
+    final_layout: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let attachments = [attachment(format, final_layout)];
+    let color_refs = [AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    make_render_pass(device, &attachments, &color_refs, None)
+}
+
+pub unsafe fn create_framebuffer(
+    device: VkHandle,
+    render_pass: VkHandle,
+    views: &[VkHandle],
+    width: u32,
+    height: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass,
+        attachment_count: views.len() as u32,
+        p_attachments: views.as_ptr(),
+        width,
+        height,
+        layers: 1,
+    };
+    let mut fb: VkHandle = 0;
+    let r = vkCreateFramebuffer(device, &info, std::ptr::null(), &mut fb);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(fog pass)", r));
+    }
+    Ok(fb)
+}
+
+/// Graphics pipeline for one fog pass. vertex_input=true is
+/// the geometry pass (pos loc0 / colour loc1, stride 24);
+/// false is the fullscreen triangle. depth_test=true enables
+/// D32 LESS test+write (geometry only).
+pub unsafe fn create_pass_pipeline(
+    device: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    width: u32,
+    height: u32,
+    color_attachments: u32,
+    depth_test: bool,
+    vertex_input: bool,
+) -> Result<VkHandle, ProbeOutcome> {
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding = VertexInputBindingDescription {
+        binding: 0,
+        stride: crate::fog_scene::PROBE_VERTEX_STRIDE as u32,
+        input_rate: 0,
+    };
+    let attributes = [
+        VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: 12,
+        },
+    ];
+    let vertex_input_state = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: if vertex_input { 1 } else { 0 },
+        p_vertex_binding_descriptions: if vertex_input {
+            &binding as *const VertexInputBindingDescription as *const u8
+        } else {
+            std::ptr::null()
+        },
+        vertex_attribute_description_count: if vertex_input { 2 } else { 0 },
+        p_vertex_attribute_descriptions: if vertex_input {
+            attributes.as_ptr() as *const u8
+        } else {
+            std::ptr::null()
+        },
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: if depth_test { 1 } else { 0 },
+        depth_write_enable: if depth_test { 1 } else { 0 },
+        depth_compare_op: DEPTH_COMPARE_OP,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let blends = [blend, blend];
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: color_attachments,
+        p_attachments: blends.as_ptr(),
+        blend_constants: [0.0; 4],
+    };
+    let info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input_state,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout,
+        render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkHandle = 0;
+    let r = vkCreateGraphicsPipelines(
+        device, 0, 1, &info, std::ptr::null(), &mut pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateGraphicsPipelines(fog pass)", r));
+    }
+    Ok(pipeline)
+}
+
+/// One pass submission. copy_image != 0 also barriers that
+/// image to transfer-src, copies it to the readback buffer
+/// and returns the mapped bytes (composite pass).
+#[derive(Drop, Clone, Copy)]
+pub struct PassSubmit {
+    pub render_pass: VkHandle,
+    pub framebuffer: VkHandle,
+    pub pipeline: VkHandle,
+    pub layout: VkHandle,
+    pub set: VkHandle,
+    pub vertex_buffer: VkHandle,
+    pub vertex_count: u32,
+    pub clear: [f32; 12],
+    pub clear_count: u32,
+    pub copy_image: VkHandle,
+}
+
+pub unsafe fn submit_pass(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    submit: &PassSubmit,
+    width: u32,
+    height: u32,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+) -> Result<Option<Vec<u8>>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(device, &pool_info, std::ptr::null(), &mut pool);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(fog pass)", r));
+    }
+    let result = submit_pass_inner(
+        device, queue, pool, submit, width, height,
+        readback_buffer, readback_memory,
+    );
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    result
+}
+
+unsafe fn submit_pass_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    pool: VkHandle,
+    submit: &PassSubmit,
+    width: u32,
+    height: u32,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+) -> Result<Option<Vec<u8>>, ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkAllocateCommandBuffers(fog pass)", r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(fog pass)", r));
+    }
+    let rp_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: submit.render_pass,
+        framebuffer: submit.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: submit.clear_count,
+        p_clear_values: submit.clear.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, submit.pipeline);
+    vkCmdBindDescriptorSets(
+        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, submit.layout, 0, 1,
+        &submit.set, 0, std::ptr::null(),
+    );
+    if submit.vertex_buffer != 0 {
+        let offset: u64 = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &submit.vertex_buffer, &offset);
+    }
+    vkCmdDraw(cmd, submit.vertex_count, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    if submit.copy_image != 0 {
+        let barrier = ImageMemoryBarrier {
+            s_type: ST_IMAGE_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_TRANSFER_READ,
+            old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: submit.copy_image,
+            subresource_range: ImageSubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        };
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+            VK_PIPELINE_STAGE_TRANSFER,
+            0, 0, std::ptr::null(), 0, std::ptr::null(), 1, &barrier,
+        );
+        let region = BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: ImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: Extent3D { width, height, depth: 1 },
+        };
+        vkCmdCopyImageToBuffer(
+            cmd, submit.copy_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            readback_buffer, 1, &region,
+        );
+    }
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(fog pass)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(fog pass)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(fog pass)", r));
+    }
+    // 30 s fence timeout: SwiftShader marches on CPU; a hang
+    // must fail loudly, not block forever.
+    let r = vkWaitForFences(device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(fog pass)", r));
+    }
+    if submit.copy_image == 0 {
+        return Ok(None);
+    }
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(fog readback)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, readback_memory);
+    Ok(Some(pixels))
+}

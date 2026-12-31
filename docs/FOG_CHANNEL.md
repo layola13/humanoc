@@ -305,12 +305,18 @@ fps（GPU_EVAL 估，未验）——实时形帧率探针实测前
   相似度复评（旧分不沿用），150 帧口径随通道
   切换重新注册。
 
-## 10. 实现状态（2026-12-31 线3，探针帧）
+## 10. 实现状态（2026-12-31 线3 探针帧 + 线1 深度真绑）
 
-实时形第一小节已在 Vulkan 真跑：`hb_gpu_probe --fog`
-（`crates/hb_gpu/src/fog_frame.rt` + `fog_pipeline.rt` +
-`fog_spirv.rt` + `fog_scene.rt`）。形态与本文定版的
-对应关系，逐项登记不冒充：
+实时形已在 Vulkan 真跑：`hb_gpu_probe --fog`
+（`crates/hb_gpu/src/fog_frame.rt` + `fog_depth.rt` +
+`fog_pipeline.rt` + `fog_spirv.rt` + `fog_scene.rt`）。
+线1 把解析深度换成真深度绑定合成：几何深度 pass
+（探针墙 + 前景遮挡盒真三角形，D32 遮挡，MRT 写
+L_surf + R32F 线性前向深度）→ march 采样
+set0/binding1 深度纹理按真深度截断、输出
+(L_ins, T) 到 RGBA16F 雾缓冲 → 独立 composite pass
+`L = L_surf·T + L_ins`（不再 folded）。形态与本文
+定版的对应关系，逐项登记不冒充：
 
 - **确定性步进 + 屏幕空间 raymarch**：全屏三角形
   fragment 沿视线定步长步进（32 步、段中心规则、
@@ -320,16 +326,22 @@ fps（GPU_EVAL 估，未验）——实时形帧率探针实测前
   登记、待对拍统一）。无蒙特卡洛、无随机散射、
   无逐样本阴影射线——避免真实光追，速度与画面
   干净优先（用户 2026-12-31 追加口径）。
-- **半分辨率雾缓冲**：854×480 视口 → 427×240
-  raymarch（scale 0.5，PlayCanvas 形）；合成
-  `L_ins + T·L_scene` 折叠进同一 pass 在雾分辨率
-  写出，独立 combine/深度感知上采样未落（残余）。
+- **半分辨率雾缓冲 + 独立合成**：854×480 视口 →
+  427×240（scale 0.5，PlayCanvas 形）；几何/march/
+  composite 三 pass 同在雾分辨率，composite 独立
+  pass 做 `L_surf·T + L_ins`；深度感知双边上采样/
+  temporal history 未落（残余），帧仍是雾分辨率。
 - **参数单源**：σ/height/background 经 fog_pass
   契约原样进 720B march uniform（set0/binding0
   真绑定 descriptor），σ 不缩放。
-- **深度**：探针场景解析深度（墙 forward 18m +
-  球遮挡体）替代深度纹理；场景深度纹理来源仍
-  按 §9 待定版，不冒充已接场景。
+- **深度真绑**：几何 pass 真画墙（forward 18m）+
+  前景遮挡盒（前脸 9.8m），线性深度 R32F 纹理
+  binding1 真绑定采样（nearest/clamp，immutable
+  sampler），march 终点 = 真深度截断、雾不穿透
+  前景；解析深度已从 shader 删除（自测钉旧字面量
+  不在 march 内）。深度来源仍是探针几何，场景包/
+  Extract 几何喂同一 binding 是下一节，不冒充已接
+  场景。
 - **遮挡**：无 shadow atlas（shadow 因子恒 1），
   光柱为锥形 inscatter；atlas 单 tap + 螺旋偏移
   未落（残余）。局部灯未拆包围 quad，主 pass
@@ -339,15 +351,19 @@ fps（GPU_EVAL 估，未验）——实时形帧率探针实测前
 
 探针证据（SwiftShader CPU ICD 可逆指向，非真 GPU、
 不报帧率；无 ICD loud BLOCKED exit 3）：双 σ 帧
-（0.025 / 0.075，h=8）readback 对解析闭式
-（常 ambient 源望远镜式，含标高积分）逐通道平均
-误差 ≤0.44 字节（门 2.5）；光柱区 R 增益
-+13.0 / +23.8 字节（门 6）；遮挡球剪影对比
-+12.6 字节（门 4）。fog 自测 68 检查（含 SPIR-V
-词数钉、探针常量位型钉、平帧/换 σ 负向探针）。
-GPU 帧仍不进 preview/台账/verify，bob 仍是表面/
-反射验收真相；雾通道验收按 §8 探针逐项推进，
-探针帧只证明步进数学与 σ 映射在 GPU 上成立。
+（0.025 / 0.075，h=8）readback 对解析闭式逐通道
+平均误差 ≤0.46 字节（门 2.5）；光柱区 R 增益
++13.1 / +23.8 字节（门 6）；深度截断负向探针：
+遮挡盒内部对截断闭式（9.8m）误差
+(0.11,0.22,0.27) 字节（门 2.5）、与墙距闭式
+（18m）的 B 通道分离 +9.9 字节（门 6，深度被
+忽略/雾穿透前景即落墙距形失败）、剪影对比
++24.1 字节。fog 自测 79 检查（SPIR-V 词数钉、
+采样指令钉、解析字面量缺席钉、平帧/换 σ 负向
+探针），hb_gpu 自测 200。GPU 帧仍不进 preview/
+台账/verify，bob 仍是表面/反射验收真相；探针帧
+证明步进数学、σ 映射、深度截断与分离合成在
+GPU 上成立。
 
 ## 11. 反射段步进实现状态（2026-12-31 线6）
 

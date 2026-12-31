@@ -103,7 +103,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
 | 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合 |
-| fog（raymarch 体积，σ 原样映射，线3） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，32 步确定性步进，双 σ 闭式误差 ≤0.44 字节、光柱增益 +13.0/+23.8）/ 无 ICD exit 3 / fog 自测 68 | 解析深度代场景深度纹理、无 shadow atlas、composite 折叠、逐灯 quad 未拆、反射步进未落；呈现近似 g=0.5/albedo=0.5 登记 |
+| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，几何深度 pass→march binding1 深度截断→独立 composite L_surf·T+L_ins，32 步确定性步进，双 σ 闭式误差 ≤0.46 字节、光柱增益 +13.1/+23.8、遮挡截断 err ≤0.27 分离 B +9.9）/ 无 ICD exit 3 / fog 自测 79 / hb_gpu 自测 200 | 探针几何代场景包几何、无 shadow atlas、同分辨率 composite 无双边上采样、逐灯 quad 未拆（GPU 真跑）、反射步进未落（GPU）；呈现近似 g=0.5/albedo=0.5 登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，复跑实测通过（下条） | 真仓 violations=0 / 自测 4/4 / 入口负向 exit 2 | 见下条残余 |
 | sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出（下条） | selftest 188 / SwiftShader 五模式 exit 0 / 无 ICD exit 3 | gpu_build stale 清单待加新文件（下条） |

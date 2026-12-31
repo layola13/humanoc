@@ -105,12 +105,13 @@ let build_crate (name, root, deps, _) =
              [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt";
                "shader.rt"; "coverage.rt"; "resources.rt"; "pipeline.rt";
                "camera.rt"; "geometry.rt"; "geometry_upload.rt";
-               "fog_pass.rt"; "fog_frame.rt"; "fog_pipeline.rt";
+               "fog_pass.rt"; "fog_depth.rt"; "fog_frame.rt"; "fog_pipeline.rt";
                "fog_scene.rt"; "fog_selftest.rt"; "fog_shaders.rt";
                "fog_spirv.rt"; "scene_package.rt"; "scene_glb.rt";
                "scene_consume.rt"; "scene_selftest.rt";
-               "package_shader.rt"; "package_verify.rt";
-               "package_frame.rt" ])
+               "scene_shader.rt"; "scene_setup.rt"; "scene_frame.rt";
+               "scene_verify.rt"; "package_shader.rt";
+               "package_verify.rt"; "package_frame.rt" ])
   in
   if not stale then
     Printf.printf "gpu_build: %s cached\n%!" name

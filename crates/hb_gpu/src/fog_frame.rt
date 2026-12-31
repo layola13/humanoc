@@ -2,24 +2,23 @@
 // raymarch at fog-buffer resolution (PlayCanvas half-res
 // style), on the fog_pass contract + fog_spirv shaders.
 //
-// Chain, each link previously proven alone: fog_pass plan
-// (sigma verbatim from the environment mirror, falloff =
-// 1/height) -> pack_march_uniform 720B -> host-visible uniform
-// upload byte-verified (geometry.rt) -> descriptor set 0
-// binding 0 (fragment stage) -> graphics pipeline, fullscreen
-// triangle, fragment raymarch (HG phase, height density,
-// dir/point/spot cone lights, early exit) -> readback judged
-// by fog_scene closed-form sigma criteria + shaft visibility.
-// The frame runs twice, sigma 0.025 then 0.075, uniform
-// rewritten between submissions; both must match their closed
-// form, so the sigma mapping is proven, not eyeballed.
+// Chain: fog_pass plan (sigma verbatim, falloff = 1/height)
+// -> 720B march uniform upload byte-verified -> geometry
+// depth pass (probe wall + occluder box triangles, D32
+// occlusion, MRT L_surf + R32F linear forward depth) ->
+// march sampling depth at set0/binding1, truncating at the
+// true surface, writing (L_ins, T) to RGBA16F fog buffer ->
+// separate composite pass L = L_surf * T + L_ins -> readback
+// judged by fog_scene (sigma closed form + shaft + depth-
+// truncation separation). March+composite run twice, sigma
+// 0.025 then 0.075, uniform rewritten between; geometry runs
+// once. No analytic depth, no folded composite.
 //
-// Registered approximations (fog_spirv.rt header): analytic
-// probe depth instead of a scene depth texture, no shadow map
-// (shafts are cone-only), composite folded in at fog-buffer
-// resolution (no bilateral upsample yet). Next sections: scene
-// depth texture + shadow + composite, then Extract scene
-// consumption. bob remains the sole acceptance truth; this
+// Registered residuals (fog_spirv.rt header): no shadow map
+// (shafts cone-only), same-resolution composite (no
+// bilateral upsample/history yet), probe geometry instead of
+// scene-package geometry. bob remains the sole acceptance
+// truth; this
 // frame enters no preview/ledger/verify and the PPM is a
 // spike artefact only.
 //
@@ -31,21 +30,33 @@
 // stays registered residual.
 
 use crate::fog_pass::{pack_march_uniform, resolve_fog_pass};
-use crate::fog_scene::{
-    probe_camera, probe_environment, probe_lights, probe_presentation,
-    verify_fog_pixels, FOG_SIGMA_HIGH, FOG_SIGMA_LOW,
+use crate::fog_depth::{
+    create_color_render_pass, create_fog_image, create_framebuffer,
+    create_geometry_render_pass, create_nearest_sampler,
+    create_pass_pipeline, create_pipeline_layout, submit_pass,
+    FogImage, PassDescriptor, PassSubmit,
 };
-use crate::fog_spirv::{FOG_FRAGMENT_SPIRV, FOG_VERTEX_SPIRV};
 use crate::fog_pipeline::{
-    create_fog_descriptor, create_fog_pipeline, rewrite_uniform,
-    submit_fog, FogDescriptor,
+    create_composite_descriptor, create_geometry_descriptor,
+    create_march_descriptor, rewrite_uniform, submit_image_barriers,
 };
-use crate::geometry::{upload_host_buffer, GeometryOutcome, HostBuffer};
+use crate::fog_scene::{
+    probe_camera, probe_environment, probe_lights, probe_mvp_uniform,
+    probe_presentation, probe_vertices, verify_fog_pixels,
+    FOG_SIGMA_HIGH, FOG_SIGMA_LOW, PROBE_VERTEX_COUNT,
+};
+use crate::fog_spirv::{
+    FOG_COMPOSITE_FRAGMENT_SPIRV, FOG_DEPTH_FRAGMENT_SPIRV,
+    FOG_DEPTH_VERTEX_SPIRV, FOG_FRAGMENT_SPIRV, FOG_VERTEX_SPIRV,
+};
+use crate::geometry::{
+    upload_host_buffer, GeometryOutcome, HostBuffer, DEPTH_FORMAT,
+};
 use crate::pipeline::err_at;
 use crate::probe::{
     device_type_name, version_parts, ClearFrame, ProbeOutcome,
 };
-use crate::resources::{allocate, Handles};
+use crate::resources::create_shader_module;
 use crate::shader::validate_spirv;
 use crate::sys::*;
 
@@ -116,7 +127,20 @@ pub fn run_fog_frame(width: u32, height: u32) -> ProbeOutcome {
     if let Err(e) = validate_spirv(FOG_VERTEX_SPIRV, "fog vertex") {
         return ProbeOutcome::Err(e);
     }
-    if let Err(e) = validate_spirv(FOG_FRAGMENT_SPIRV, "fog fragment") {
+    if let Err(e) = validate_spirv(FOG_FRAGMENT_SPIRV, "fog march") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(FOG_DEPTH_VERTEX_SPIRV, "fog depth vertex") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(
+        FOG_DEPTH_FRAGMENT_SPIRV, "fog depth fragment",
+    ) {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(
+        FOG_COMPOSITE_FRAGMENT_SPIRV, "fog composite",
+    ) {
         return ProbeOutcome::Err(e);
     }
     let pres = probe_presentation();
@@ -349,8 +373,8 @@ unsafe fn render_fog(
 ) -> ProbeOutcome {
     let width = plan_low.fog_width;
     let height = plan_low.fog_height;
-    let mut h = Handles::new();
-    // Uniform upload first (byte-verified by geometry.rt).
+    // Uploads first (byte-verified by geometry.rt): march
+    // uniform, geometry MVP uniform, probe vertices.
     let uniform = match map_geometry(upload_host_buffer(
         device, type_flags, VK_BUFFER_USAGE_UNIFORM_BUFFER,
         uniform_low, "fog march uniform",
@@ -358,19 +382,36 @@ unsafe fn render_fog(
         Ok(u) => u,
         Err(outcome) => return outcome,
     };
-    let descriptor = match create_fog_descriptor(device, &uniform) {
-        Ok(d) => d,
+    let mvp = match map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &probe_mvp_uniform(cam.aspect), "fog geometry mvp uniform",
+    )) {
+        Ok(u) => u,
         Err(outcome) => {
             uniform.destroy(device);
             return outcome;
         }
     };
+    let vertices = match map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_VERTEX_BUFFER,
+        &probe_vertices(), "fog probe vertices",
+    )) {
+        Ok(u) => u,
+        Err(outcome) => {
+            mvp.destroy(device);
+            uniform.destroy(device);
+            return outcome;
+        }
+    };
+    let mut chain = FogChain::new();
     let outcome = render_fog_inner(
-        device, queue, family, type_flags, &mut h, &uniform, &descriptor,
-        plan_low, plan_high, cam, uniform_high, width, height,
+        device, queue, family, type_flags, &mut chain, &uniform,
+        &mvp, &vertices, plan_low, plan_high, cam, uniform_high,
+        width, height,
     );
-    h.destroy(device);
-    descriptor.destroy(device);
+    chain.destroy(device);
+    vertices.destroy(device);
+    mvp.destroy(device);
     uniform.destroy(device);
     match outcome {
         Ok(pixels_high) => ProbeOutcome::Ok(ClearFrame {
@@ -386,14 +427,144 @@ unsafe fn render_fog(
     }
 }
 
+/// Every handle the three-pass chain creates; zero = not
+/// created yet, destroy() runs on every path.
+#[derive(Drop)]
+struct FogChain {
+    sampler: VkHandle,
+    scene: FogImage,
+    linear_depth: FogImage,
+    d32: FogImage,
+    fog_buf: FogImage,
+    out_img: FogImage,
+    readback_buffer: VkHandle,
+    readback_memory: VkHandle,
+    geo_desc: PassDescriptor,
+    march_desc: PassDescriptor,
+    comp_desc: PassDescriptor,
+    geo_layout: VkHandle,
+    march_layout: VkHandle,
+    comp_layout: VkHandle,
+    fullscreen_module: VkHandle,
+    march_module: VkHandle,
+    depth_vertex_module: VkHandle,
+    depth_fragment_module: VkHandle,
+    composite_module: VkHandle,
+    geo_rp: VkHandle,
+    march_rp: VkHandle,
+    comp_rp: VkHandle,
+    geo_fb: VkHandle,
+    march_fb: VkHandle,
+    comp_fb: VkHandle,
+    geo_pipeline: VkHandle,
+    march_pipeline: VkHandle,
+    comp_pipeline: VkHandle,
+}
+
+fn zero_image() -> FogImage {
+    FogImage { image: 0, memory: 0, view: 0 }
+}
+
+fn zero_descriptor() -> PassDescriptor {
+    PassDescriptor { layout: 0, pool: 0, set: 0 }
+}
+
+impl FogChain {
+    fn new() -> FogChain {
+        FogChain {
+            sampler: 0,
+            scene: zero_image(),
+            linear_depth: zero_image(),
+            d32: zero_image(),
+            fog_buf: zero_image(),
+            out_img: zero_image(),
+            readback_buffer: 0,
+            readback_memory: 0,
+            geo_desc: zero_descriptor(),
+            march_desc: zero_descriptor(),
+            comp_desc: zero_descriptor(),
+            geo_layout: 0,
+            march_layout: 0,
+            comp_layout: 0,
+            fullscreen_module: 0,
+            march_module: 0,
+            depth_vertex_module: 0,
+            depth_fragment_module: 0,
+            composite_module: 0,
+            geo_rp: 0,
+            march_rp: 0,
+            comp_rp: 0,
+            geo_fb: 0,
+            march_fb: 0,
+            comp_fb: 0,
+            geo_pipeline: 0,
+            march_pipeline: 0,
+            comp_pipeline: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        let pipelines = [self.geo_pipeline, self.march_pipeline, self.comp_pipeline];
+        let framebuffers = [self.geo_fb, self.march_fb, self.comp_fb];
+        let render_passes = [self.geo_rp, self.march_rp, self.comp_rp];
+        let modules = [
+            self.fullscreen_module, self.march_module,
+            self.depth_vertex_module, self.depth_fragment_module,
+            self.composite_module,
+        ];
+        let layouts = [self.geo_layout, self.march_layout, self.comp_layout];
+        let mut i = 0;
+        while i < pipelines.len() {
+            if pipelines[i] != 0 {
+                vkDestroyPipeline(device, pipelines[i], std::ptr::null());
+            }
+            if framebuffers[i] != 0 {
+                vkDestroyFramebuffer(device, framebuffers[i], std::ptr::null());
+            }
+            if render_passes[i] != 0 {
+                vkDestroyRenderPass(device, render_passes[i], std::ptr::null());
+            }
+            if layouts[i] != 0 {
+                vkDestroyPipelineLayout(device, layouts[i], std::ptr::null());
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < modules.len() {
+            if modules[i] != 0 {
+                vkDestroyShaderModule(device, modules[i], std::ptr::null());
+            }
+            i += 1;
+        }
+        self.geo_desc.destroy(device);
+        self.march_desc.destroy(device);
+        self.comp_desc.destroy(device);
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if self.readback_buffer != 0 {
+            vkDestroyBuffer(device, self.readback_buffer, std::ptr::null());
+        }
+        if self.readback_memory != 0 {
+            vkFreeMemory(device, self.readback_memory, std::ptr::null());
+        }
+        self.out_img.destroy(device);
+        self.fog_buf.destroy(device);
+        self.d32.destroy(device);
+        self.linear_depth.destroy(device);
+        self.scene.destroy(device);
+    }
+}
+
 unsafe fn render_fog_inner(
     device: VkHandle,
     queue: VkHandle,
     family: u32,
     type_flags: &[u32],
-    h: &mut Handles,
+    chain: &mut FogChain,
     uniform: &HostBuffer,
-    descriptor: &FogDescriptor,
+    mvp: &HostBuffer,
+    vertices: &HostBuffer,
     plan_low: &crate::fog_pass::FogPassPlan,
     plan_high: &crate::fog_pass::FogPassPlan,
     cam: &crate::fog_pass::FogCameraInput,
@@ -401,193 +572,154 @@ unsafe fn render_fog_inner(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, ProbeOutcome> {
-    // Colour attachment at fog-buffer resolution.
-    let image_info = ImageCreateInfo {
-        s_type: ST_IMAGE_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        image_type: VK_IMAGE_TYPE_2D,
-        format: VK_FORMAT_R8G8B8A8_UNORM,
-        extent: Extent3D { width, height, depth: 1 },
-        mip_levels: 1,
-        array_layers: 1,
-        samples: VK_SAMPLE_COUNT_1,
-        tiling: VK_IMAGE_TILING_OPTIMAL,
-        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
-        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-        queue_family_index_count: 0,
-        p_queue_family_indices: std::ptr::null(),
-        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-    };
-    let r = vkCreateImage(device, &image_info, std::ptr::null(), &mut h.image);
-    if r != VK_SUCCESS {
-        return Err(err_at("vkCreateImage(fog)", r));
-    }
-    let mut image_req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
-    vkGetImageMemoryRequirements(device, h.image, &mut image_req);
-    h.image_memory = allocate(
-        device, type_flags, &image_req,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL, 0, "fog image",
+    // Images at fog-buffer resolution: L_surf + linear depth
+    // (sampled by march/composite), D32 occlusion, RGBA16F
+    // fog buffer (L_ins, T), composite output for readback.
+    chain.sampler = create_nearest_sampler(device)?;
+    chain.scene = create_fog_image(
+        device, type_flags, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR, width, height, "fog scene L_surf",
     )?;
-    let r = vkBindImageMemory(device, h.image, h.image_memory, 0);
-    if r != VK_SUCCESS {
-        return Err(err_at("vkBindImageMemory(fog)", r));
-    }
-    let view_info = ImageViewCreateInfo {
-        s_type: ST_IMAGE_VIEW_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        image: h.image,
-        view_type: VK_IMAGE_VIEW_TYPE_2D,
-        format: VK_FORMAT_R8G8B8A8_UNORM,
-        components: ComponentMapping {
-            r: VK_COMPONENT_SWIZZLE_IDENTITY,
-            g: VK_COMPONENT_SWIZZLE_IDENTITY,
-            b: VK_COMPONENT_SWIZZLE_IDENTITY,
-            a: VK_COMPONENT_SWIZZLE_IDENTITY,
-        },
-        subresource_range: ImageSubresourceRange {
-            aspect_mask: VK_IMAGE_ASPECT_COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
-    };
-    let r = vkCreateImageView(device, &view_info, std::ptr::null(), &mut h.view);
-    if r != VK_SUCCESS {
-        return Err(err_at("vkCreateImageView(fog)", r));
-    }
-    // Readback buffer, host-visible.
-    let byte_len = (width as u64) * (height as u64) * 4;
-    let buffer_info = BufferCreateInfo {
-        s_type: ST_BUFFER_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        size: byte_len,
-        usage: VK_BUFFER_USAGE_TRANSFER_DST,
-        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-        queue_family_index_count: 0,
-        p_queue_family_indices: std::ptr::null(),
-    };
-    let r = vkCreateBuffer(device, &buffer_info, std::ptr::null(), &mut h.buffer);
-    if r != VK_SUCCESS {
-        return Err(err_at("vkCreateBuffer(fog readback)", r));
-    }
-    let mut buffer_req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
-    vkGetBufferMemoryRequirements(device, h.buffer, &mut buffer_req);
-    h.buffer_memory = allocate(
-        device, type_flags, &buffer_req,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE, "fog readback buffer",
+    chain.linear_depth = create_fog_image(
+        device, type_flags, VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR, width, height, "fog linear depth",
     )?;
-    let r = vkBindBufferMemory(device, h.buffer, h.buffer_memory, 0);
-    if r != VK_SUCCESS {
-        return Err(err_at("vkBindBufferMemory(fog)", r));
-    }
-    // Render pass: clear black on load; the march overwrites
-    // every pixel, so any clear colour left in readback is a
-    // dead pipeline and fails the closed-form gate.
-    let attachment = AttachmentDescription {
-        flags: 0,
-        format: VK_FORMAT_R8G8B8A8_UNORM,
-        samples: VK_SAMPLE_COUNT_1,
-        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
-        store_op: VK_ATTACHMENT_STORE_OP_STORE,
-        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-        final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    chain.d32 = create_fog_image(
+        device, type_flags, DEPTH_FORMAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH, width, height, "fog D32 depth",
+    )?;
+    chain.fog_buf = create_fog_image(
+        device, type_flags, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR, width, height, "fog buffer L_ins/T",
+    )?;
+    chain.out_img = create_fog_image(
+        device, type_flags, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR, width, height, "fog composite out",
+    )?;
+    // Readback buffer, host-visible (zero upload reuses the
+    // byte-verified path).
+    let readback_len = (width as usize) * (height as usize) * 4;
+    let zeros: Vec<u8> = vec![0; readback_len];
+    let readback = map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
+        &zeros, "fog readback buffer",
+    ))?;
+    chain.readback_buffer = readback.buffer;
+    chain.readback_memory = readback.memory;
+    // Descriptors: geometry MVP / march uniform+depth /
+    // composite scene+fog, all truly bound.
+    chain.geo_desc = create_geometry_descriptor(device, mvp)?;
+    chain.march_desc = create_march_descriptor(
+        device, uniform, chain.sampler, chain.linear_depth.view,
+    )?;
+    chain.comp_desc = create_composite_descriptor(
+        device, chain.sampler, chain.scene.view, chain.fog_buf.view,
+    )?;
+    chain.geo_layout = create_pipeline_layout(device, chain.geo_desc.layout)?;
+    chain.march_layout =
+        create_pipeline_layout(device, chain.march_desc.layout)?;
+    chain.comp_layout = create_pipeline_layout(device, chain.comp_desc.layout)?;
+    chain.fullscreen_module = create_shader_module(
+        device, FOG_VERTEX_SPIRV, "vkCreateShaderModule(fog fullscreen)",
+    )?;
+    chain.march_module = create_shader_module(
+        device, FOG_FRAGMENT_SPIRV, "vkCreateShaderModule(fog march)",
+    )?;
+    chain.depth_vertex_module = create_shader_module(
+        device, FOG_DEPTH_VERTEX_SPIRV, "vkCreateShaderModule(fog depth vertex)",
+    )?;
+    chain.depth_fragment_module = create_shader_module(
+        device, FOG_DEPTH_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(fog depth fragment)",
+    )?;
+    chain.composite_module = create_shader_module(
+        device, FOG_COMPOSITE_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(fog composite)",
+    )?;
+    chain.geo_rp = create_geometry_render_pass(device)?;
+    chain.march_rp = create_color_render_pass(
+        device, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.comp_rp = create_color_render_pass(
+        device, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.geo_fb = create_framebuffer(
+        device, chain.geo_rp,
+        &[chain.scene.view, chain.linear_depth.view, chain.d32.view],
+        width, height,
+    )?;
+    chain.march_fb = create_framebuffer(
+        device, chain.march_rp, &[chain.fog_buf.view], width, height,
+    )?;
+    chain.comp_fb = create_framebuffer(
+        device, chain.comp_rp, &[chain.out_img.view], width, height,
+    )?;
+    chain.geo_pipeline = create_pass_pipeline(
+        device, chain.depth_vertex_module, chain.depth_fragment_module,
+        chain.geo_layout, chain.geo_rp, width, height, 2, true, true,
+    )?;
+    chain.march_pipeline = create_pass_pipeline(
+        device, chain.fullscreen_module, chain.march_module,
+        chain.march_layout, chain.march_rp, width, height, 1, false, false,
+    )?;
+    chain.comp_pipeline = create_pass_pipeline(
+        device, chain.fullscreen_module, chain.composite_module,
+        chain.comp_layout, chain.comp_rp, width, height, 1, false, false,
+    )?;
+    // Geometry once: L_surf + linear depth + D32. Sky clears
+    // to max_distance depth (march clamps there anyway).
+    let max_dist = plan_low.presentation.max_distance;
+    let geo_submit = PassSubmit {
+        render_pass: chain.geo_rp,
+        framebuffer: chain.geo_fb,
+        pipeline: chain.geo_pipeline,
+        layout: chain.geo_layout,
+        set: chain.geo_desc.set,
+        vertex_buffer: vertices.buffer,
+        vertex_count: PROBE_VERTEX_COUNT as u32,
+        clear: [
+            0.0, 0.0, 0.0, 1.0,
+            max_dist, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0,
+        ],
+        clear_count: 3,
+        copy_image: 0,
     };
-    let color_ref = AttachmentReference {
-        attachment: 0,
-        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    };
-    let subpass = SubpassDescription {
-        flags: 0,
-        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
-        input_attachment_count: 0,
-        p_input_attachments: std::ptr::null(),
-        color_attachment_count: 1,
-        p_color_attachments: &color_ref,
-        p_resolve_attachments: std::ptr::null(),
-        p_depth_stencil_attachment: std::ptr::null(),
-        preserve_attachment_count: 0,
-        p_preserve_attachments: std::ptr::null(),
-    };
-    let dependency = SubpassDependency {
-        src_subpass: VK_SUBPASS_EXTERNAL,
-        dst_subpass: 0,
-        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
-        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
-        src_access_mask: 0,
-        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
-        dependency_flags: 0,
-    };
-    let render_pass_info = RenderPassCreateInfo {
-        s_type: ST_RENDER_PASS_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        attachment_count: 1,
-        p_attachments: &attachment,
-        subpass_count: 1,
-        p_subpasses: &subpass,
-        dependency_count: 1,
-        p_dependencies: &dependency,
-    };
-    let r = vkCreateRenderPass(
-        device, &render_pass_info, std::ptr::null(), &mut h.render_pass,
-    );
-    if r != VK_SUCCESS {
-        return Err(err_at("vkCreateRenderPass(fog)", r));
-    }
-    let framebuffer_info = FramebufferCreateInfo {
-        s_type: ST_FRAMEBUFFER_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        render_pass: h.render_pass,
-        attachment_count: 1,
-        p_attachments: &h.view,
-        width,
-        height,
-        layers: 1,
-    };
-    let r = vkCreateFramebuffer(
-        device, &framebuffer_info, std::ptr::null(), &mut h.framebuffer,
-    );
-    if r != VK_SUCCESS {
-        return Err(err_at("vkCreateFramebuffer(fog)", r));
-    }
-    crate::fog_pipeline::create_fog_shader_modules(device, h)?;
-    let layout_info = PipelineLayoutCreateInfo {
-        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
-        p_next: std::ptr::null(),
-        flags: 0,
-        set_layout_count: 1,
-        p_set_layouts: &descriptor.layout,
-        push_constant_range_count: 0,
-        p_push_constant_ranges: std::ptr::null(),
-    };
-    let r = vkCreatePipelineLayout(device, &layout_info, std::ptr::null(), &mut h.layout);
-    if r != VK_SUCCESS {
-        return Err(err_at("vkCreatePipelineLayout(fog)", r));
-    }
-    create_fog_pipeline(device, h, width, height)?;
-    // Two submissions: low sigma (uniform as uploaded), then
-    // high sigma after an in-place uniform rewrite.
-    let pixels_low = submit_fog(device, queue, family, h, descriptor, width, height)?;
+    submit_pass(
+        device, queue, family, &geo_submit, width, height,
+        chain.readback_buffer, chain.readback_memory,
+    )?;
+    submit_image_barriers(
+        device, queue, family,
+        &[chain.scene.image, chain.linear_depth.image],
+    )?;
+    // March + composite per sigma; uniform rewritten between.
+    let pixels_low = march_composite(
+        device, queue, family, chain, width, height,
+    )?;
     rewrite_uniform(device, uniform, uniform_high)?;
-    let pixels_high = submit_fog(device, queue, family, h, descriptor, width, height)?;
+    let pixels_high = march_composite(
+        device, queue, family, chain, width, height,
+    )?;
     match verify_fog_pixels(
         &pixels_low, &pixels_high, plan_low, plan_high, cam, width, height,
     ) {
         Ok(rep) => {
             println!(
-                "gpu: fog frame {}x{} (fog buffer, scale 0.5) readback ok \
+                "gpu: fog frame {}x{} (fog buffer, scale 0.5) depth-bound \
+                 geometry->march(binding1 depth)->composite readback ok \
                  sigma {}->{:.0},{:.0},{:.0} err({:.2},{:.2},{:.2}) \
                  sigma {}->{:.0},{:.0},{:.0} err({:.2},{:.2},{:.2}) bytes; \
                  shaft R {:.0}/{:.0} gain +{:.1}/+{:.1} bytes; \
-                 sphere contrast +{:.1} bytes",
+                 occluder contrast +{:.1} bytes, truncated err \
+                 ({:.2},{:.2},{:.2}), truncation sep B +{:.1} bytes",
                 width, height,
                 FOG_SIGMA_LOW,
                 rep.wall_low[0], rep.wall_low[1], rep.wall_low[2],
@@ -597,7 +729,10 @@ unsafe fn render_fog_inner(
                 rep.sigma_err_high[0], rep.sigma_err_high[1], rep.sigma_err_high[2],
                 rep.shaft_low_r, rep.shaft_high_r,
                 rep.shaft_gain_low, rep.shaft_gain_high,
-                rep.sphere_contrast_low
+                rep.occluder_contrast_low,
+                rep.occluder_err_high[0], rep.occluder_err_high[1],
+                rep.occluder_err_high[2],
+                rep.truncation_sep_b_high
             );
             Ok(pixels_high)
         }
@@ -605,3 +740,52 @@ unsafe fn render_fog_inner(
     }
 }
 
+/// March (depth-truncated, writes L_ins/T) then separate
+/// composite (L_surf * T + L_ins) with readback copy.
+unsafe fn march_composite(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    chain: &FogChain,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let march_submit = PassSubmit {
+        render_pass: chain.march_rp,
+        framebuffer: chain.march_fb,
+        pipeline: chain.march_pipeline,
+        layout: chain.march_layout,
+        set: chain.march_desc.set,
+        vertex_buffer: 0,
+        vertex_count: 3,
+        clear: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        clear_count: 1,
+        copy_image: 0,
+    };
+    submit_pass(
+        device, queue, family, &march_submit, width, height,
+        chain.readback_buffer, chain.readback_memory,
+    )?;
+    submit_image_barriers(device, queue, family, &[chain.fog_buf.image])?;
+    let comp_submit = PassSubmit {
+        render_pass: chain.comp_rp,
+        framebuffer: chain.comp_fb,
+        pipeline: chain.comp_pipeline,
+        layout: chain.comp_layout,
+        set: chain.comp_desc.set,
+        vertex_buffer: 0,
+        vertex_count: 3,
+        clear: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        clear_count: 1,
+        copy_image: chain.out_img.image,
+    };
+    match submit_pass(
+        device, queue, family, &comp_submit, width, height,
+        chain.readback_buffer, chain.readback_memory,
+    )? {
+        Some(pixels) => Ok(pixels),
+        None => Err(ProbeOutcome::Err(String::from(
+            "fog composite produced no readback pixels (bug)",
+        ))),
+    }
+}
