@@ -19,7 +19,7 @@
    Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y).
    Parts are GLB via tools/hb_geometry.ml (hb_geometry), one part per primitive;
    gen.ml also writes the .humanoc. .glb are gitignored. *)
-#use "../../tools/hb_geometry.ml";;
+#use "../../tools/hb_geometry.ml"
 type vec3 = float * float * float
 let pi = 4.0 *. atan 1.0
 let add (a,b,c) (d,e,f) : vec3 = (a+.d, b+.e, c+.f)
@@ -347,45 +347,38 @@ let write_all label =
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_extra;
   List.iter (fun (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
-      name name preset r g b) ps;
-  Printf.fprintf oc "texture=cube_2;file=icon.png;tscale=1;uv=true\n";
+      name name preset r g b;
+    (match name with
+     | "cube_2" ->
+         Printf.fprintf oc
+           "texture=cube_2;file=icon_rgb.png;tscale=1;uv=true\n"
+     | "cube_3" | "cube_4" ->
+         Printf.fprintf oc
+           "texture=%s;file=icon.png;tscale=1;uv=true\n" name
+     | _ -> ())) ps;
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 
 let () =
   ex_name := "shader_shader_prepass"; ex_id := 713;
-  ex_camera := "-1.1,-3.8,2.4:0,0,0.3:45";
+  ex_camera := "-2,-5,3:0,0,0:45";
   ex_lights := [ "light=point:4,-4,8:1,1,1:2004:0" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.35" ];
-  ex_header := "# Bevy examples/shader/shader_prepass.rs (MIT/Apache upstream):\n# Depth+Normal+MotionVector prepass, Msaa::Off, green plane, cubes\n# x=-1 opaque(rotating)/0 alpha-mask/1 alpha-blend with icon.png,\n# shadow point light, fullscreen quad shows prepass output cycled by\n# Space. Baked: 3 cubes + depth/normal/motion inset panels.\n# BLOCKED: bob has NO prepass textures/MSAA/alpha-mask/shader surface;\n# icon not copied, Space/UI excluded, panels are visualisation only.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_prepass/shader_shader_prepass.humanoc \\\n#     --out build/examples/shader_shader_prepass --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_prepass.gif\n"
+  ex_header := "# Bevy examples/shader/shader_prepass.rs (MIT/Apache upstream):\n# Depth+Normal+MotionVector prepass, Msaa::Off, green plane, cubes\n# x=-1 opaque(rotating)/0 alpha-mask/1 alpha-blend with icon.png,\n# shadow point light, fullscreen quad shows prepass output cycled by\n# Space. Line5 residual redo 2026-12-31: true icon.png (pinned\n# fetch size+md5, never committed) on 3 solid cubes: opaque\n# cube icon_rgb (alpha dropped = Opaque sample), mask/blend\n# cubes icon alpha; camera back to upstream (-2,3,5)->origin.\n# BLOCKED: bob has NO prepass textures/MSAA/shader surface;\n# mask-vs-blend distinction + Space/UI excluded, rotation frozen.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_prepass/shader_shader_prepass.humanoc \\\n#     --out build/examples/shader_shader_prepass --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_prepass.gif\n"
 
-let icon_face u v =
-  let bird = ((u-.0.5)/.0.32)**2. +. ((v-.0.52)/.0.34)**2. < 1. in
-  Some ("plastic", if bird then (0.95,0.6,0.2) else (0.2,0.35,0.8))
-
-let () =
-  col "matte" 0.3 0.5 0.3; box "plane" (0.,0.,-0.03) (5.,5.,0.06);
-  (* opaque cube *)
-  col "plastic" 0.2 0.35 0.8; box "cube" (-1.,0.,0.5) (1.,1.,1.);
-  face_tiles (-1.,0.,0.5) 1. 8 `Front icon_face;
-  face_tiles (-1.,0.,0.5) 1. 8 `Top icon_face;
-  (* alpha-mask cube: checker holes discarded *)
-  col "plastic" 0.25 0.25 0.3; box "cube" (0.,0.,0.5) (1.,1.,1.);
-  face_tiles (0.,0.,0.5) 1. 8 `Front (fun u v ->
-    let i = int_of_float (u*.8.) and j = int_of_float (v*.8.) in
-    if (i+j) mod 2 = 0 then icon_face u v else None);
-  face_tiles (0.,0.,0.5) 1. 8 `Top (fun u v ->
-    let i = int_of_float (u*.8.) and j = int_of_float (v*.8.) in
-    if (i+j) mod 2 = 0 then icon_face u v else None);
-  (* alpha-blend cube: glass approximation *)
-  col "plastic" 0.55 0.7 0.95; box "cube" (1.,0.,0.5) (1.,1.,1.);
-  face_tiles (1.,0.,0.5) 1. 8 `Front (fun u v ->
-    match icon_face u v with
-    | Some (_, rgb) -> Some ("plastic", rgb) | None -> None);
-  (* prepass output panels: depth / normals / motion *)
-  write_all "shader_shader_prepass"
 ;;
-(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
+(* Line5 residual redo 2026-12-31: true icon.png pinned
+   fetch (size+md5, never committed); icon_rgb.png is the
+   alpha-dropped recode the Opaque material samples. *)
 #use "../../tools/bevy_asset.ml";;
-let () = Bevy_asset.fetch "assets/branding" [("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")]
+#use "../../tools/png_palette.ml";;
+let () =
+  Bevy_asset.fetch "assets/branding"
+    [("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd")];
+  Png_palette.recode_rgba_rgb8 "icon.png" "icon_rgb.png";
+  col "matte" 0.3 0.5 0.3; box "plane" (0.,0.,-0.03) (5.,5.,0.06);
+  col "matte" 1. 1. 1.; box "cube" (-1.,0.,0.5) (1.,1.,1.);
+  col "matte" 1. 1. 1.; box "cube" (0.,0.,0.5) (1.,1.,1.);
+  col "matte" 1. 1. 1.; box "cube" (1.,0.,0.5) (1.,1.,1.);
+  write_all "shader_shader_prepass"
