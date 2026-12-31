@@ -635,3 +635,59 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   producer 产不出 shafts scene 包，待恢复后补）。
   bob traced 仍唯一验收真相，fast 帧不进
   preview/台账/verify。
+
+### SPIR-V 消费门 + 真创建（线2，2026-12-31）
+
+- 形态：`spirv_consume.rt` 严格 word 流消费面，
+  为 emitter（线1 hb_pc_spirv）输出进 hb_gpu 预备，
+  手写模块同门：header（magic/字节序翻转单独报、
+  version 1.0..=1.6 结构面、bound 1..=0x400000、
+  schema 0）、截断（header 不足/零 wc/指令越界/
+  字节流非 4 倍数不填充）、未知/不支持 opcode
+  （核心集至 332 减 spec 空洞，扩展 opcode 如
+  4416 大声拒、待登记 operand 形）、段序
+  （capability→memory model→entry→debug/annotation/
+  类型/全局→function）、entry 形（单 entry 契约、
+  模型须 Vulkan stage、name NUL 终止 printable、
+  interface id 界内不重复、fragment 须
+  OriginUpperLeft、entry id 须 OpFunction 定义）、
+  result id 非零/界内/SSA 不重复、Shader capability
+  与 Logical+GLSL450/Vulkan memory model 必备。
+  产出创建计划 SpirvPlan（stage flag/code_bytes/
+  bound/entry 名与 id/指令与函数数）；字节流入口
+  plan_spirv_bytes 同门。旧 validate_spirv 轻走查
+  不动，帧路径照旧。
+- 版本口径：结构面收 1.0..=1.6 并登记确切版本，
+  创建门 require_create_version 只放 1.0（现
+  Vulkan 1.0 instance pin）；1.3 模块计划通过、
+  创建大声拒，不降级。instance pin 移动前此为
+  登记残余。
+- 等价/差异登记：HAND_MODULES 登记仓内 23 个手写
+  const 模块（7 vertex + 16 fragment，generator 0、
+  SPIR-V 1.0、entry main），运行时 patch 的 planar
+  main fragment 另行严格计划；compare_spirv 给
+  word 级差异报告（identical/first_diff/差异词数/
+  bound/entry 同名/同 stage），任一侧非法大声 Err
+  不做 diff。identical 只指字节等同，不宣称语义
+  等价；emitter 首个模块落地后以此对登记表比对。
+- 实测：selftest 646→717（+71：登记表 23 严格
+  计划 + patch 模块 + 字节往返 + compare + 变异
+  电池约 30 项逐项拒且理由命名），--unproved
+  预编译 std .rti。`--spirv-module` SwiftShader
+  ICD 可逆指向真创建最小对 exit 0（vertex 142 词
+  bound 28、fragment 78 词 bound 14，未知 opcode
+  变异体在驱动前被门拒 mutant_refused true）；
+  无 ICD BLOCKED exit 3 不回落；--triangle 同对
+  SwiftShader 64x64 readback 回归 exit 0。
+  SwiftShader 是 CPU Vulkan，非真 GPU，帧率未验。
+- 残余（如实登记）：emitter 模块尚未真过此门
+  （线1 hb_pc_spirv 在建，未消费、未比对）；
+  SPIR-V >1.0 创建被 Vulkan 1.0 pin 挡；扩展
+  opcode >332 不支持大声拒；单 entry 契约（多
+  entry 模块拒）；门不做类型检查（驱动
+  vkCreateShaderModule 为类型校验者，本机无
+  spirv-val）；GLSL/WGSL chunk 编译仍 blocked
+  （Mesa 仅校验 oracle，无 SPIR-V 产出）；emitter
+  模块进 pipeline 绘制未落（现绘制仍手写对）。
+  bob traced 唯一验收真相，GPU/fast 帧不进
+  preview/台账/verify。
