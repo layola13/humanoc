@@ -29,6 +29,7 @@
    directory; generated .glb parts are gitignored. This
    script also writes easing_functions.humanoc. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/texture_png.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let pi = 4.0 *. atan 1.0
@@ -193,6 +194,110 @@ let write_plot base cx cz f =
         (cx +. h +. 0.075, cz -. h +. y) ]
       0.025 (-0.04) (-0.012))
 
+(* Text2d label stand-in (blocked surface, geometry
+   compensation): each plot name rendered as a 5x7 pixel
+   font texture on a thin plate below the plot, text in
+   the column colour on ClearColor ground, mirroring
+   upstream Text2d at (0,-half-15px) 10px. Generated
+   label PNGs are gitignored, regenerated each run. *)
+
+let glyphs =
+  [ ('A', [".#.";"#.#";"###";"#.#";"#.#";"#.#";"#.#"]);
+    ('B', ["##.";"#.#";"##.";"#.#";"#.#";"#.#";"##."]);
+    ('C', [".##";"#..";"#..";"#..";"#..";"#..";".##"]);
+    ('D', ["##.";"#.#";"#.#";"#.#";"#.#";"#.#";"##."]);
+    ('E', ["###";"#..";"##.";"#..";"#..";"#..";"###"]);
+    ('F', ["###";"#..";"##.";"#..";"#..";"#..";"#.."]);
+    ('G', [".##";"#..";"#..";"#.##";"#.#";"#.#";".#."]);
+    ('H', ["#.#";"#.#";"###";"#.#";"#.#";"#.#";"#.#"]);
+    ('I', ["###";".#.";".#.";".#.";".#.";".#.";"###"]);
+    ('L', ["#..";"#..";"#..";"#..";"#..";"#..";"###"]);
+    ('M', ["#.#";"###";"###";"#.#";"#.#";"#.#";"#.#"]);
+    ('N', ["#.#";"###";"###";"#.#";"#.#";"#.#";"#.#"]);
+    ('O', [".#.";"#.#";"#.#";"#.#";"#.#";"#.#";".#."]);
+    ('P', ["##.";"#.#";"##.";"#..";"#..";"#..";"#.."]);
+    ('Q', [".#.";"#.#";"#.#";"#.#";"#.##";".##";"..#"]);
+    ('R', ["##.";"#.#";"##.";"#.#";"#.#";"#.#";"#.#"]);
+    ('S', [".##";"#..";".#.";"..#";"..#";"#.#";".#."]);
+    ('T', ["###";".#.";".#.";".#.";".#.";".#.";".#."]);
+    ('U', ["#.#";"#.#";"#.#";"#.#";"#.#";"#.#";".#."]);
+    ('X', ["#.#";"#.#";".#.";".#.";".#.";"#.#";"#.#"]);
+    ('a', ["...";"...";".##";"..#";".##";"#.#";".##"]);
+    ('b', ["#..";"#..";"##.";"#.#";"#.#";"#.#";"##."]);
+    ('c', ["...";"...";".##";"#..";"#..";"#..";".##"]);
+    ('d', ["..#";"..#";".##";"#.#";"#.#";"#.#";".##"]);
+    ('e', ["...";"...";".#.";"###";"#..";"#..";".##"]);
+    ('f', ["..#";".#.";"###";".#.";".#.";".#.";".#."]);
+    ('g', ["...";".##";"#.#";"#.#";".##";"..#";".#."]);
+    ('h', ["#..";"#..";"##.";"#.#";"#.#";"#.#";"#.#"]);
+    ('i', [".#.";"...";"##.";".#.";".#.";".#.";"###"]);
+    ('k', ["#..";"#..";"#.#";"##.";"#.#";"#.#";"#.#"]);
+    ('l', ["##.";".#.";".#.";".#.";".#.";".#.";"###"]);
+    ('m', ["...";"...";"###";"###";"#.#";"#.#";"#.#"]);
+    ('n', ["...";"...";"##.";"#.#";"#.#";"#.#";"#.#"]);
+    ('o', ["...";"...";".#.";"#.#";"#.#";"#.#";".#."]);
+    ('p', ["...";"...";"##.";"#.#";"##.";"#..";"#.."]);
+    ('r', ["...";"...";"#.##";"##..";"#...";"#...";"#..."]);
+    ('s', ["...";"...";".##";"#..";".#.";"..#";"##."]);
+    ('t', [".#.";".#.";"###";".#.";".#.";".#";"..#"]);
+    ('u', ["...";"...";"#.#";"#.#";"#.#";"#.##";".##"]);
+    ('x', ["...";"...";"#.#";".#.";".#.";"#.#";"#.#"]);
+    ('4', ["..#";".##";"#.#";"###";"..#";"..#";"..#"]);
+    ('5', ["###";"#..";"##.";"..#";"..#";"#.#";".#."]);
+    ('0', [".#.";"#.#";"#.##";"##.#";"#.#";"#.#";".#."]);
+    ('(', ["..#";".#.";"#..";"#..";"#..";".#.";"..#"]);
+    (')', ["#..";".#.";"..#";"..#";"..#";".#.";"#.."]);
+    (',', ["...";"...";"...";"...";"...";".#.";"#.."]);
+    (' ', ["...";"...";"...";"...";"...";"...";"..."]) ]
+
+let label_text name =
+  match name with
+  | "steps_end" -> "Steps(4,End)"
+  | "steps_start" -> "Steps(4,Start)"
+  | "steps_both" -> "Steps(4,Both)"
+  | "steps_none" -> "Steps(4,None)"
+  | "elastic_50" -> "Elastic(50)"
+  | _ ->
+      String.concat ""
+        (List.map
+           (fun w ->
+             if w = "" then ""
+             else
+               String.make 1 (Char.uppercase_ascii w.[0])
+               ^ String.sub w 1 (String.length w - 1))
+           (String.split_on_char '_' name))
+
+let write_label part name cx cz (r, g, b) =
+  let text = label_text name in
+  let w = 288 and h = 288 in
+  let fg =
+    (int_of_float (r *. 255.), int_of_float (g *. 255.),
+     int_of_float (b *. 255.)) in
+  let cell = 4 in
+  let tw = String.length text * cell * 4 - cell in
+  let x0 = (w - tw) / 2 and y0 = 196 in
+  Texture_png.write_png
+    (Filename.concat dir (part ^ "_label.png")) w h
+    (fun xp y ->
+      let x = w - 1 - xp in
+      let gx = (x - x0) / cell and gy = (y - y0) / cell in
+      if x < x0 || y < y0 || gy > 6 then (58, 60, 66)
+      else
+        let ci = gx / 4 and px = gx mod 4 in
+        if ci >= String.length text || px > 2 then (58, 60, 66)
+        else
+          match List.assoc_opt text.[ci] glyphs with
+          | Some rows ->
+              let row = List.nth rows gy in
+              if px < String.length row && row.[px] = '#' then fg
+              else (58, 60, 66)
+          | None -> (58, 60, 66));
+  Hb_geometry.obox_scene
+    (Filename.concat dir (part ^ "_label.glb"))
+    (cx, 0.03, cz -. 0.56)
+    ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.))
+    (0.46, 0.46, 0.01)
+
 let header = {|
 # Bevy examples/animation/easing_functions.rs copy
 # (MIT/Apache bevy): 42 EaseFunction plots, 12 cols,
@@ -200,8 +305,9 @@ let header = {|
 # Hsla(col/12*360,0.8,0.75), box + curve + progress
 # dot/marker/bar. Scale 1 unit = 100 px, bob z-up;
 # formulas are Bevy's, geometry baked at now=0.5.
-# BLOCKED: gizmo lines/Text2d labels/UI progress text
-# (ribbon geometry, no labels), progress-dot animation
+# BLOCKED: gizmo lines/UI progress text (ribbon
+# geometry; Text2d labels as pixel-font texture plates
+# below each plot, geometry compensation), progress-dot animation
 # over the 3.5 s cycle (baked now=0.5, video holds),
 # darker frame/bar shades (one colour per part),
 # Camera2d ortho/unlit (telephoto + matte + area light).
@@ -217,7 +323,7 @@ params_hash=easing_functions
 rig=none
 ground=false
 background=0.169,0.173,0.184:1.1
-camera=0,-30,-0.2:0,0,-0.2:13.6
+camera=0,-30,-0.2:0,0,-0.2:15.2
 light=area:0,-8,0:0,0,0:1,1,1:600:14,8
 |}
 
@@ -239,5 +345,18 @@ let () =
             part suffix part suffix r g b)
         [ "_frame"; "_curve"; "_bar"; "_dot"; "_marker" ])
     functions;
+  List.iteri (fun idx (name, _) ->
+      let row = idx / 12 and col = idx mod 12 in
+      let cx = -5.86 +. 11.72 /. 11. *. float col in
+      let cz = 2.6 -. 5.2 /. 3. *. float row in
+      let part = Printf.sprintf "plot_%s" name in
+      write_label part name cx cz
+        (hsl_rgb (float col /. 12. *. 360.));
+      Printf.fprintf oc
+        "part=%s_label:%s_label.glb:matte:1,1,1\n\
+         texture=%s_label;file=%s_label.png;tscale=1;uv=true\n"
+        part part part part)
+    functions;
   close_out oc;
-  print_endline "easing_functions: 210 glb parts (42 plots x 5) + humanoc written"
+  print_endline
+    "easing_functions: 210 glb parts + 42 label plates + humanoc written"
