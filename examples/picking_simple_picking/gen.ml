@@ -27,9 +27,11 @@ let () =
       (0.5, 0.5, 0.5) 0.
   done;
   (* Pointer cone, tip down: hb_geometry cone base->tip. *)
-  Hb_geometry.cone_scene "cursor.glb" (0., -1.5, 2.8) (0., -1.5, 2.42)
-    0.13 24;
-  (* Click tile: replay stand-in for the UI text button. *)
-  Hb_geometry.box_scene "click_tile.glb" (-2.6, -2.2, 0.35)
-    (0.95, 0.12, 0.45) 0.;
+  Hb_geometry.cone_scene "cursor.glb" (0., -1.5, 2.62) (0., -1.5, 2.42)
+    0.07 24;
+  (* Click tile: replay stand-in for the UI text button.
+     Line4 residual: shrunk/moved to disc edge so the
+     invented tile/cursor no longer dominate frame 0. *)
+  Hb_geometry.box_scene "click_tile.glb" (-2.75, -2.15, 0.22)
+    (0.62, 0.1, 0.3) 0.;
   print_endline "picking_simple_picking: 7 glb parts written"
