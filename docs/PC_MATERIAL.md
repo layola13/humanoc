@@ -13,6 +13,7 @@ PlayCanvas 参数面/组织面登记，不驱动 bob、不冒充渲染完成。
 | `src/params.rt`（~810 行） | StandardMaterial 参数注册表：X-macro 清单 `pc_params!` 一处声明，展开枚举 `PcParam` + 描述表 `PC_PARAMS`（name/kind/default）+ 查找 |
 | `src/chunks.rt`（~870 行） | shader chunk 登记：X-macro 清单 `pc_chunks!`（name/stage/collection/lang）+ `ChunkMap`/`ShaderChunks` override 语义 |
 | `src/env.rt` | envAtlas / skyboxIntensity / useSkybox 解析（`resolve_env`） |
+| `src/options.rt`（~585 行） | 参数状态 → shader options 派生（`derive_options`）、clearcoat/planar 细节、dirty 规则、validator 枚举集 |
 | `src/error.rt` / `src/lib.rt` | loud error + `selftest()` 聚合 |
 
 ### 参数面（params.rt）
@@ -76,30 +77,64 @@ PlayCanvas 参数面/组织面登记，不驱动 bob、不冒充渲染完成。
 - 本层对负/NaN `skyboxIntensity` loud 拒绝（上游接受任意数；登记面
   不做静默 clamp，负环境缩放视为调用方 bug）。
 
+### options 派生（options.rt）——参数状态决定什么开
+
+来源 `standard-material-options-builder.js`
+`_updateMaterialOptions/_updateTexOptions/_updateUVOptions` +
+`standard-material.js` scalar setter + validator 枚举集，逐分支复刻：
+
+- `useSpecular` 七路或（metalness/specularMap/sphereMap/cubeMap/
+  planar/非黑 specular/GGX/`clearCoat > 0`）；`useClearCoat` 却是
+  `!!clearCoat`——**负 clearCoat 开层但不开 specular**，不对称钉死。
+- planar 强制 specular 且**堵 cube refraction**（planar 纹理只有镜像
+  场景），refraction 此时须 `useDynamicRefraction`；env/none 同理判定。
+  `planar_uniforms` 登记 map/matrix/mipmaps 三 uniform，matrix 未设
+  时是 identity 默认（陷阱显式标记，不静默）。
+- metalness/specularityFactor tint 链、anisotropy 须 GGX、
+  iridescence 须 flag+非零、sheen 纯 flag、transmission/dispersion
+  正值判定、fresnel 恒 Schlick(2)。
+- 贴图门：opacity early-out（无 blend/alphaTest/A2C/dither 时 opacity
+  map 根本不考虑）、map 须 mesh 有对应 UV 集、instance lightmap 跳过
+  材质 light map、vertexColor 须 slot 支持（height/diffuseDetail/
+  aoDetail 不支持）+ mesh 有 vcolor、parallax 自阴影三条件。
+- dirty 规则：clearCoat 零性或正性翻转、iridescence 零穿越（且
+  enabled）、diffuseTransmission 正性翻转、anisotropyIntensity 正性
+  翻转（且 GGX 无 map）；同值/区间内变化只走 uniform。
+- validator 枚举集（blendType 0–10/cull 0–3/depthFunc 0–7/
+  occludeSpecular 0–2）loud 拒绝（上游 warn+drop，本层不静默吞）；
+  scalar 不 clamp（上游 setter 也不 clamp），只拒非有限；UV 0–7。
+- slot 默认 channel 表（`_defineTex2D`：clearCoat/clearCoatGloss=`g`、
+  clearCoatNormal/anisotropy/normal=无、opacity=`a`…）+
+  `_correctChannel` 截断/末字填充；packed normal = DXT5 或
+  swizzleGGGR。clearcoat/planar chunk 名（`clearCoatPS` 等 4 +
+  `reflectionPlanarPS`）与 chunks.rt 注册表互钉防漂移。
+
 ## 自测
 
-独立 probe（/tmp，不进仓）以 `rattle build --unproved` 编
-`hb_pc_material` + probe main 并运行：
+已接进 `tools/build.ml` + `hb_cli` selftest 汇总（协调者接线）：
+`ocaml tools/build.ml hb_cli`（`--unproved`，预编译 std）后
+`hb_cli selftest`：
 
 ```
-hb_pc_material selftest ok 22
+selftest hb_pc_material: 32
+selftest: ok
 ```
 
-22 = error 1 + params 5 + chunks 7 + env 9，含负探针（removed/未知
-参数、未知 chunk、useSkybox=false、材质 env 不吃 skyboxIntensity、
-负 intensity、同值 set 不 dirty、delete 缺失不 dirty）。
-注：本线只 add 本 crate 与本文档，未改 `tools/build.ml` /
-`hb_cli` 接线（任务边界），故 probe 独立编译；接进 hb_cli selftest
-汇总是后续线/协调者事。
+32 = error 1 + params 5 + chunks 7 + env 9 + options 10，含负探针
+（removed/未知参数、未知 chunk、useSkybox=false、材质 env 不吃
+skyboxIntensity、负 intensity、同值 set 不 dirty、delete 缺失不
+dirty、负 clearCoat 不对称、planar 堵 refraction、枚举/UV/channel
+越界拒绝）。
 
 ## 残余（登记，不假修）
 
 - 参数**值**存储/序列化（load/save、map transforms 合并、uniform
-  上传）未做：本 crate 只有注册表与查找。
+  上传）未做：本 crate 有注册表/查找/options 派生，无值存储。
 - chunk **body** 与 lit shader 组装（`lit-shader.js` options→defines）
-  未抄；chunk validation（deprecation 回调）未登记。
+  未抄；chunk validation（deprecation 回调）未登记。options 派生
+  只到 litOptions 决策面，未生成 defines/key 字符串。
 - env 解析未带 encoding（只定 source 选择；encoding 选 decode chunk
-  是组装层事）、refraction 源、skybox 旋转矩阵本体未做。
+  是组装层事）、skybox 旋转矩阵本体未做。planar 只登记 uniform
+  面，镜像相机渲染（PlanarRenderer）不在本 crate。
 - 与 fast 路径现有 env IBL（`docs/ENV_IBL_GUARD.md` 等）的对接未做；
   本登记供其对齐 `useSkybox` 默认开、scene intensity 语义。
-- `hb_cli`/`tools/build.ml` 未接线（见上）。
