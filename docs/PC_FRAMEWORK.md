@@ -14,7 +14,7 @@
 
 | PlayCanvas | 本实现 | 真相所在 |
 |---|---|---|
-| `Application` / `AppBase` | `PcApp`（`app.rt`） | 内含一个 `hb_app::HumanApp` |
+| `Application` / `AppBase` | `PcApp`（`app.rt`） | 内含一个 `hb_app::HumanApp`；`with_systems_on/new_on` 建在调用方 HumanApp 上共享其 World（线4），`adopt_entity` 收编 World 既有实体 |
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |

@@ -19,11 +19,12 @@ preview/画廊/相似度/verify**（car 的 fast 链见其 FAST.md）。
 （其余示例保持瘦图），setup 先建 `PcApp::with_systems`
 四系统 + typed 行 + 材质/资产/post/renderer 校验声明，
 再走 `hb_example_host` spawn → Extract `.humanoc` → bob traced。
-host spawn 与 PcApp 实体以 guid 一一对应并在 Extract 前校验
-（含未知 kind 等负探针）；能由 typed 行/校验面派生的 host
+host bundle attach 到 PcApp 实体本身（同 Entity 载 pc.* +
+host 组件），Extract 前同实体对应校验（含未知 kind 等负探针）；能由 typed 行/校验面派生的 host
 值已派生（防双真相），标定代偿值仍是命名常量并逐行登记。
-**接线不等于执行**：PcApp 自有 HumanApp/World，host Extract
-走全局 World，桥是 guid 对应而非共享 World；资产真抓取、
+**接线不等于执行**：共享 World 已落（线4）：ExampleScene
+注册进 PcApp 的 HumanApp，host attach 同实体、PcApp-only 结构
+foreign 登记、Extract 读同一 World，全局 host shim 两例不用；资产真抓取、
 script 执行、planar/LTC/PCF/post GPU 执行仍 blocked，
 bob traced 仍是唯一验收，下表逐行登记。
 
@@ -124,7 +125,9 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
   camera/light/render/script 行、guid 一一对应、未知 kind 等
   负探针 Extract 前真跑。值口径：能派生的 host 值由 typed/
   校验面派生，标定代偿为命名常量并逐行登记，不冒充单真相；
-  PcApp 与 host 是两个 World，桥为 guid 对应（共享 World 未做）。
+  共享 World 已落（线4，见下验证）：同实体 attach +
+  foreign 记账（alive = spawn_order ∪ foreign 不交），
+  guid 只作查找键，不再是两 World 之间的桥。
 - **G1 typed 组件数据**：五 kind typed 行已落 framework 并被
   两例真用；残余为 render meshInstances/mask 真值、script
   生命周期执行（welcome 未 start/update）、transform 通道。
@@ -174,3 +177,16 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
   selftest 挂住、非本节文件）：welcome probes 60→75、
   等价 56 不变；car probes 176→196、等价 246 不变。
   不渲染、不动 preview（Extract 语义未变）。
+- 线4 共享 World 后复跑两例同命令（rattle `--unproved` +
+  Extract 等价）：framework `with_systems_on/new_on` +
+  `adopt_entity`（selftest 713→729 隔离探针）、host
+  `adopt_foreign/attach_bundle` + app-bound `*_in/attach_*`
+  （host selftest 38→44）；welcome matched=22 同实体、
+  foreign=8、alive=53 一 World，probes=75、等价 56 不变；
+  car matched=125（118 part + camera + 4 strip + 2
+  headlight）、foreign=4、alive=240，probes=196、等价
+  246 不变。不渲染、不动 preview（Extract 语义未变，
+  bob traced 仍唯一验收）。残余：runner HumanApp（系统
+  调度壳）仍与共享 World 分开（host G2 shim 残余的
+  示例形态），pc typed 行仍在 framework 侧表非 World
+  列；帧序合并仍待协调者裁定（PC_FRAMEWORK 登记）。
