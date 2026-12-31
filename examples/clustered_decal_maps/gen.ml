@@ -16,20 +16,16 @@
      clustered_decal_maps.humanoc, written below).
    Snapshot: t=5 s, so 5 decals have spawned (1..5 s) and
    all are idling at full size (idle is 10 s).
-   BLOCKED / approximation (registered, not faked): bob and
-   the .humanoc project form have no clustered-decal
-   surface and no texture maps at all: base-colour, normal,
-   metallic-roughness and emissive decal maps, the plane's
-   ScratchedGold normal map and Hdr are all blocked; the
-   web-asset maps are not fetched. Each decal is baked as
-   a raised patch slab on the plane (subtle dark-crimson
-   tint, brushed_steel preset hinting the metallic map)
-   with a darker raised diamond for the bird artwork
-   (glyph/alpha silhouette not reproduced, emboss is real
-   geometry instead of a normal map, no emissive glow --
-   upstream default is emissive off). Patch and diamond
-   are clipped to the 4x4 plane rect, as upstream clips
-   projection to the plane. Spawn randomness: upstream
+   Asset audit B (2026-12-31): TRUE textures -- bird base
+   + BevyLogo normal (bump=) + metallic-roughness (rough=,
+   palette lossless RGB recode) on patches, ScratchedGold
+   normal (bump=) on plane; pinned fetch size+md5, never
+   committed (bird/scratched bevy MIT/Apache CREDITS no
+   line; logo maps bevy_asset_files pinned, licence
+   unverified, not redistributed). BLOCKED: clustered
+   projection, emissive map (default off), Hdr. Each
+   decal is a raised patch slab clipped to the 4x4 plane
+   rect, as upstream clips projection to the plane. Spawn randomness: upstream
    ChaCha8Rng seed 19878367467712; splitmix64 with the
    same ranges stands in, exact positions/sizes/rolls
    differ. Spawn/animate/despawn cycle and the feathers
@@ -40,6 +36,9 @@
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored, regenerated each run. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/bevy_asset_files.ml";;
+#use "../../tools/png_palette.ml";;
 
 type vec3 = float * float * float
 
@@ -140,6 +139,19 @@ let rand01 () =
   float_of_int (to_int (logand !h 0xffffffL)) /. 16777216.
 
 let () =
+  Bevy_asset.fetch "assets/branding"
+    [ ("bevy_bird_dark.png", 10450,
+       "7d5f57e1b8378d5be1da8368ffd74d65") ];
+  Bevy_asset.fetch "assets/textures"
+    [ ("ScratchedGold-Normal.png", 1076429,
+       "bd46802bf343d4da9b29b07128c190ed") ];
+  Bevy_asset_files.fetch "clustered_decal_maps"
+    [ ("BevyLogo-Normal.png", 1031811,
+       "62c8c76efa5cb18e80991cf2b9727a2b");
+      ("BevyLogo-MetallicRoughness.png", 2549,
+       "b313bc75bdfb63508d678a53a5e4e754") ];
+  Png_palette.recode_rgb8 "BevyLogo-MetallicRoughness.png"
+    "BevyLogo-MetallicRoughness-rgb.png";
   write_obox "plane.glb" (0., 0., 0.01)
     ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)) (2., 2., 0.01);
   for k = 0 to 4 do
@@ -155,11 +167,6 @@ let () =
       [ (-.h, -.h); (-.h, h); (h, h); (h, -.h) ] in
     write_prism (Printf.sprintf "decal_%d_patch.glb" k)
       (clip_rect square) (-0.02) 0.;
-    let dh = h *. 0.62 in
-    let diamond = List.map rot
-      [ (0., -.dh); (-.dh, 0.); (0., dh); (dh, 0.) ] in
-    write_prism (Printf.sprintf "decal_%d_emblem.glb" k)
-      (clip_rect diamond) (-0.045) (-0.02);
     Printf.printf "decal %d: pos (%.2f,%.2f) size %.2f theta %.2f\n"
       k x y size theta;
     (* GOLD gizmo cuboid: half (size/2, size/2, 0.5) *)
@@ -180,4 +187,4 @@ let () =
            corners.(a) corners.(b) 0.0075)
       edges
   done;
-  print_endline "clustered_decal_maps: plane + 5 decals + 60 gizmo bars"
+  print_endline "clustered_decal_maps: plane + 5 true-texture decals + 60 gizmo bars"
