@@ -427,4 +427,4 @@ let () =
     "HUMANOC_EXPR_MORPH_B" 0.34;
   run
     [ hb_cli; "geometry"; "cuboid"; "--out"; "ground.glb";
-      "--params"; "size=6:0.02:6"; "--center"; "0,-0.01,0" ]
+      "--params"; "size=40:0.02:40"; "--center"; "0,-0.01,0" ]

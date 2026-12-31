@@ -108,4 +108,4 @@ let () =
   (try Sys.remove "clothing.fit" with Sys_error _ -> ());
   run
     [ hb_cli; "bake-box"; "--out"; "ground.glb"; "--center"; "0,0,-0.01";
-      "--box-size"; "6,6,0.02" ]
+      "--box-size"; "40,40,0.02" ]
