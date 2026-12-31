@@ -96,6 +96,12 @@ let header = {|
 #   camera orbited to the right-front so fox and mirror
 #   image separate (at exact start the reflection hides
 #   behind the fox); UI excluded per AGENTS.md.
+# - Detail pass line4 2026-12-31 (batch D): thin matte
+#   frame border around the mirror plane so its extent
+#   reads against the dark clear colour; reflection fox
+#   inside the frame. Present: true Fox + mirrored true
+#   asset, green disc, sun 5000/998. Missing/blocked:
+#   reflected-camera RTT mechanism, fox clip, orbit/UI.
 # Regenerate: (cd examples/mirror && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/mirror/mirror.humanoc \
@@ -114,6 +120,10 @@ background=0.169,0.173,0.184:1.7
 exposure=0.25
 part=mirror_plane:mirror_plane.glb:glass:0.96,0.97,0.98
 mat=mirror_plane;alpha=0.75
+part=frame_top:frame_top.glb:matte:0.5,0.52,0.55
+part=frame_bottom:frame_bottom.glb:matte:0.5,0.52,0.55
+part=frame_left:frame_left.glb:matte:0.5,0.52,0.55
+part=frame_right:frame_right.glb:matte:0.5,0.52,0.55
 part=ground:ground.glb:matte:0,0.45,0
 mat=ground;metallic=0;roughness=1
 part=fox:Fox.glb@fox:gltf:1,1,1
@@ -125,6 +135,12 @@ transform=refl_fox;pos=-1,-2,0;scale=0.02,-0.02,0.02
 let () =
   Hb_geometry.box_scene "mirror_plane.glb" (-0.5, 0., 1.5)
     (6., 0.06, 3.) 0.;
+  (* mirror frame: thin steel border so the mirror extent
+     reads against the dark clear colour (detail pass) *)
+  Hb_geometry.box_scene "frame_top.glb" (-0.5, 0., 3.04) (6.16, 0.1, 0.08) 0.;
+  Hb_geometry.box_scene "frame_bottom.glb" (-0.5, 0., 0.04) (6.16, 0.1, 0.08) 0.;
+  Hb_geometry.box_scene "frame_left.glb" (-3.54, 0., 1.5) (0.08, 0.1, 3.08) 0.;
+  Hb_geometry.box_scene "frame_right.glb" (2.54, 0., 1.5) (0.08, 0.1, 3.08) 0.;
   Hb_geometry.disc_scene "ground.glb" (-0.5, 0., -0.02) 4. 0.04 48;
   Bevy_asset.fetch "assets/models/animated"
     [ ("Fox.glb", 162852, "bb9a8a062c578f4e7531a979ab7d922d") ];

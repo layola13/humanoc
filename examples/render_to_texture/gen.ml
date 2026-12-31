@@ -84,10 +84,17 @@ let () =
        = 0.345 of the texture for the face alone; the
        first-pass cube also rotates, so its silhouette in
        the texture is wider -- 0.8 half-size here *)
-    (* shallow relief cube, not a flat square: its own
-       shaded side faces mimic the first-pass cube's
-       2-3 visible faces inside the texture image *)
+    (* relief cube tilted on two axes, not a flat square:
+       three shaded faces mimic the first-pass rotating
+       cube inside the texture image (detail pass; the
+       axis-aligned inset read as a flat beige square) *)
+    let c1 = cos 0.55 and s1 = sin 0.55 in
+    let c2 = cos 0.45 and s2 = sin 0.45 in
+    let u2 = add (scale c1 u) (scale s1 dir) in
+    let dir2 = add (scale (-.s1) u) (scale c1 dir) in
+    let v2 = add (scale c2 v) (scale s2 dir2) in
+    let dir3 = add (scale (-.s2) v) (scale c2 dir2) in
     oriented_box ("inset_" ^ tag)
-      (add centre (scale 2.24 dir)) u v dir (0.72, 0.72, 0.22))
+      (add centre (scale 2.02 dir)) u2 v2 dir3 (0.75, 0.75, 0.75))
     face_dirs;
   print_endline "render_to_texture: 13 glb parts written"

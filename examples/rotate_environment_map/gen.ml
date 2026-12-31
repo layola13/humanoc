@@ -116,6 +116,13 @@ let header = {|# Bevy examples/3d/rotate_environment_map.rs (MIT/Apache):
 # BLOCKED: side/top/bottom faces, rotation (frozen t=0),
 # scratched normal, Hdr/Aces. Registered, not faked.
 # GLB/PNG parts from gen.ml (bob Z-up); gen.ml writes this file.
+# - Detail pass line4 2026-12-31 (batch D): gold
+#   metallic 1->0.9 exact upstream, colour toward GOLD
+#   (1,0.8,0.35), roughness 0.22->0.18 (0.1 probed
+#   flat yellow disc under panel-only reflection).
+#   Present: true pisa faces backdrop+reflection, gold
+#   sphere r1.25, camera fov27. Missing/blocked: side/
+#   top/bottom faces, rotation, scratched normal, Hdr.
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/rotate_environment_map/rotate_environment_map.humanoc \
 #     --out build/examples/rotate_environment_map --no-fast --spp 2 --size 854x480 \
@@ -145,7 +152,7 @@ let () =
   line "part=pisa_front:pisa_front.glb:matte:1,1,1";
   line "texture=pisa_front;file=pisa_face4.png;tscale=1;uv=true";
   line "mat=pisa_front;roughness=1;emissive=1,1,1;emission=0.62";
-  line "part=gold_sphere:gold_sphere.glb:gold:0.85,0.66,0.32";
-  line "mat=gold_sphere;clearcoat=1;metallic=1;roughness=0.22";
+  line "part=gold_sphere:gold_sphere.glb:gold:1,0.8,0.35";
+  line "mat=gold_sphere;clearcoat=1;metallic=0.9;roughness=0.18";
   close_out oc;
   print_endline "rotate_environment_map: pisa faces + 3 glb parts + humanoc written"

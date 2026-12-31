@@ -115,6 +115,12 @@ let header = {|
 # stand-in), roughness numeric knob, Hdr/AcesFitted
 # camera pipeline, Space/Enter/Up/Down, bottom-left
 # help text UI (excluded).
+# - Detail pass line4 2026-12-31 (batch D): sphere
+#   metallic=1 roughness=0.2 numeric (upstream values),
+#   camera pulled to 1.29x upstream so cubes crop less.
+#   Present: chrome sphere live-reflecting true Cubes.glb
+#   + true pisa faces. Missing/blocked: probe cubemap
+#   sampling, Hdr/Aces, mode/roughness keys, UI.
 # Regenerate: (cd examples/reflection_probes && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/reflection_probes/reflection_probes.humanoc \
@@ -126,13 +132,14 @@ topology=bevy-reflection-probes/1
 params_hash=reflection_probes
 rig=none
 ground=false
-camera=-4.47,-3.2,0.37:0,0,0:45
+camera=-5.01,-3.58,0.41:0,0,0:45
 light=point:-0.516,0.832,3.767:1,1,1:200:0.05
 light=area:-2,-4,5:0,0,0:0.9,0.94,1:130:6,4
 light=area:4,4,6:0,0,0:1,0.95,0.85:90:6,4
 background=0.55,0.65,0.78:1
 exposure=-0.65
 part=probe_sphere:probe_sphere.glb:chrome:1,1,1
+mat=probe_sphere;metallic=1;roughness=0.2
 part=cube_red:Cubes.glb@Cube.001:gltf:1,1,1
 part=cube_blue:Cubes.glb@Cube.002:gltf:1,1,1
 part=cube_green:Cubes.glb@Cube.003:gltf:1,1,1

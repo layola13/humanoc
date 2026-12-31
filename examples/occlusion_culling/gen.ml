@@ -100,6 +100,14 @@ let header = {|
 # radius/size/colour); icon.png TRUE texture
 # (pinned fetch size+md5, never committed); spin + status text + UI blocked/excluded,
 # t=0 snapshot; backdrop sphere ~ default clear colour.
+# - Detail pass line4 2026-12-31 (batch D): small cubes
+#   SILVER-grey 0.85 plastic (upstream SILVER base colour,
+#   metallic 0 default; steel preset probed near-black
+#   without env and reverted). Present: true ico(5) 10242
+#   cubes r=3, icon-textured large cube (hidden behind
+#   the dense shell as upstream), camera/sun upstream.
+#   Missing/blocked: GPU occlusion culling/readback,
+#   spin, toggle UI.
 # Regenerate: (cd examples/occlusion_culling && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/occlusion_culling/occlusion_culling.humanoc \
@@ -138,7 +146,7 @@ let () =
   let vs = ico_verts 3. in
   if Array.length vs <> 10242 then
     failwith "occlusion ico(5) vertex count";
-  emit "small_cubes" "plastic" "0.75,0.75,0.75" (fun path ->
+  emit "small_cubes" "plastic" "0.85,0.85,0.85" (fun path ->
     let h = 0.05 in
     let faces =
       [ ((1., 0., 0.), [ (1., -1., -1.); (1., 1., -1.);
