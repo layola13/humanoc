@@ -266,3 +266,163 @@ pub fn depth_reader_valid(
 pub fn fw_graphics_render() -> PcExtrasResult<()> {
     Err(blocked("RenderPassPicker/SceneDepthReader GPU passes"))
 }
+
+// ---- line8 deepen: picker lifecycle + depth-reader pool ----
+// Picker allocate/release/prepare/resize plans, async read
+// error classification, SceneDepthReader grow-only target,
+// buffer pool, settle/invalidate and far-limit fractions.
+// GPU passes/readback stay BLOCKED (fw_graphics_render).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickerLifecyclePlan {
+    pub width: i64,
+    pub height: i64,
+    /// allocateRenderTarget: 'pick' RGBA8 always; 'pick-depth'
+    /// + depth-only RT only when depth enabled; main RT has
+    /// depth:true, depth RT depth:false.
+    pub color_buffers: usize,
+    pub main_target_depth: bool,
+    pub depth_target: bool,
+    pub depth_target_depth: bool,
+}
+
+/// constructor: resize(floor) then allocateRenderTarget.
+pub fn picker_lifecycle_plan(width: f64, height: f64, depth: bool) -> PickerLifecyclePlan {
+    PickerLifecyclePlan {
+        width: width.floor() as i64,
+        height: height.floor() as i64,
+        color_buffers: if depth { 2 } else { 1 },
+        main_target_depth: true,
+        depth_target: depth,
+        depth_target_depth: false,
+    }
+}
+
+/// releaseRenderTarget order: main RT texture buffers, main
+/// RT, depth RT (buffers NOT destroyed separately upstream,
+/// pinned), then null color/depth buffers.
+pub const PICKER_RELEASE_ORDER: &[&str] = &[
+    "renderTarget.destroyTextureBuffers",
+    "renderTarget.destroy",
+    "renderTargetDepth.destroy",
+    "colorBuffer=null",
+    "depthBuffer=null",
+];
+
+/// prepare() order: wrap single layer, resize both targets,
+/// clear mapping, init pass, clear white + depth 1, update,
+/// render. Clear values are the no-selection sentinel.
+pub const PICKER_PREPARE_ORDER: &[&str] = &[
+    "wrapLayers",
+    "resizeTargets",
+    "mapping.clear",
+    "renderPass.init",
+    "setClearColor(WHITE)",
+    "setClearDepth(1)",
+    "renderPass.update",
+    "renderPass.render",
+];
+
+/// getSelectionAsync/getPointDepthAsync error rule: a failed
+/// read reports empty/null only when the device is gone
+/// (invalid, context lost, or AbortError); every other
+/// failure propagates. Returns true = swallow to empty.
+pub fn picker_async_error_swallowed(
+    device_valid: bool,
+    context_lost: bool,
+    is_abort_error: bool,
+) -> bool {
+    !device_valid || context_lost || is_abort_error
+}
+
+/// _readTexture rect choice: WebGL2 flipped, else plain.
+pub fn picker_read_rect_flipped(is_webgl2: bool) -> bool {
+    is_webgl2
+}
+
+/// SceneDepthReader far-limit fractions (full/half float
+/// depth formats): depths at/above far*fraction read as far.
+pub const DEPTH_FAR_LIMIT_FRACTION_FULL: f64 = 1.0 - 1e-5;
+pub const DEPTH_FAR_LIMIT_FRACTION_HALF: f64 = 1.0 - 1.5e-3;
+
+/// _updateRenderTarget grow-only rule: keep current target
+/// when it already covers the request; otherwise grow each
+/// axis to max(request, current). Returns None = keep, or
+/// the new (width, height). Texture RGBA8 nearest/clamp,
+/// origin BOTTOM on every API (pinned upstream).
+pub fn depth_reader_target_size(
+    current: Option<(u32, u32)>,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32)> {
+    match current {
+        Some((cw, ch)) if cw >= width && ch >= height => None,
+        Some((cw, ch)) => Some((width.max(cw), height.max(ch))),
+        None => Some((width, height)),
+    }
+}
+
+/// _borrowBuffer/_returnBuffer pool: buffers pooled by exact
+/// byte length, LIFO pop; a miss allocates fresh. Modelled
+/// with caller buffer ids; counts only, bytes caller-side.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct DepthBufferPool {
+    pub pooled: Vec<(usize, u32)>, // (byte_length, buffer_id)
+    pub allocated: u32,
+}
+
+impl DepthBufferPool {
+    pub fn new() -> DepthBufferPool {
+        DepthBufferPool { pooled: Vec::new(), allocated: 0 }
+    }
+
+    /// Returns (buffer_id, was_pooled).
+    pub fn borrow(&mut self, byte_length: usize) -> (u32, bool) {
+        let mut i = self.pooled.len();
+        while i > 0 {
+            i -= 1;
+            if self.pooled[i].0 == byte_length {
+                let (_, id) = self.pooled.remove(i);
+                return (id, true);
+            }
+        }
+        self.allocated += 1;
+        (self.allocated, false)
+    }
+
+    pub fn give_back(&mut self, byte_length: usize, buffer_id: u32) {
+        self.pooled.push((byte_length, buffer_id));
+    }
+
+    /// destroy(): buffers.clear() drops the whole pool.
+    pub fn clear(&mut self) {
+        self.pooled.clear();
+    }
+}
+
+/// _settleRequests: every pending request target is filled
+/// with Infinity over width*height and resolved; the queue
+/// empties. _invalidate = valid=false + settle. Returns the
+/// fill value and settled count for a queue of (w, h).
+pub fn depth_reader_settle(requests: &[(usize, usize)]) -> (f64, usize, usize) {
+    let mut filled = 0usize;
+    for (w, h) in requests {
+        filled += w * h;
+    }
+    (f64::INFINITY, requests.len(), filled)
+}
+
+/// destroy() order upstream: unsubscribe postrender /
+/// beforeremove / device-destroy, invalidate (settle),
+/// clear pass shader, destroy pass, destroy target, clear
+/// buffer pool.
+pub const DEPTH_READER_DESTROY_ORDER: &[&str] = &[
+    "off:postrender",
+    "off:beforeremove",
+    "off:deviceDestroy",
+    "invalidate/settle",
+    "pass.shader=null",
+    "pass.destroy",
+    "destroyRenderTarget",
+    "buffers.clear",
+];

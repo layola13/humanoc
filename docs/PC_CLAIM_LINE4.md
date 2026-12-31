@@ -72,3 +72,36 @@ hb_cli selftest；独立 probe
 形态落地不计已抄；执行 blocked 不因语义抄入出清；
 bob traced 唯一验收。台账状态升级待复算线按落点+
 自测统一入账，本登记不改台账计数。
+
+## 线8深化登记（2026-12-31）
+
+未抄 22 子面已全落地（线4/线5），线8认领前半残余深化
+三模块（避 feature/hb_cli/shader/台账面），probe selftest
+132→162 绿（--unproved、std 预编译 .rti）：
+
+- extras/exporters：新增 `exporters_write.rt`（827 行，
+  exporters.rt 超 1000 行按语义拆分）——collectResources
+  buffer 序（vb unshift/ib push 去重）、writeBufferView
+  对齐怪癖、writeCameras、getExportedTexture 通道拷贝
+  决策+CPU 像素拷贝、attachTexture transform（offset.y
+  -1+scale.y）、writeStandardMaterial/writeMaterials
+  标量与扩展省略规则全表、writeNodes 省略规则、
+  stripUnusedAttributes 保留决策、POSITION min/max、
+  skin 关节名解析（缺失 -1 钉住）、纹理 mime 选择；
+  USDZ getFileIds 修正（旧 category/name/ref.ext 形态
+  与上游不符，已删旧函数）、buildArray2/3/buildMat4、
+  skinVertices CPU 权重混合（重归一/零权重塌陷钉住）。
+  残余：活实体遍历、canvas/blob/FileReader、USD 模板、
+  zip 仍 BLOCKED/未抄。
+- extras/grid：contrast/depthDither/depthTest material
+  define 计划（单/双 material 面）、setter 触达面表、
+  destroy/构造播种序。shader body 未转写、draw BLOCKED。
+- framework/graphics：Picker 生命周期/释放/prepare 序、
+  async 读错误吞没规则、SceneDepthReader grow-only
+  target、buffer 池（精确尺寸 LIFO）、settle Infinity
+  填充、far-limit 分数、destroy 序。GPU pass/readback
+  仍 BLOCKED。
+
+守卫：gpu_truth_guard 自测 5/5、真仓 ok（preview_png=297、
+violations=0）；fast/GPU 帧不进 preview，bob traced
+唯一验收。台账状态升级待复算线，本登记不改台账计数。

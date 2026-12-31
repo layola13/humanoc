@@ -12,8 +12,19 @@ use crate::exporters::{
     glb_plan, gltf_filter, gltf_json_skeleton, gltf_semantic,
     gltf_texture_channel, gltf_wrap, index_component_type, padded_buffer,
     GLTF_TEXTURE_SEMANTICS,
-    rgba_has_transparency, usdz_file_id, ExportOptions,
+    rgba_has_transparency, ExportOptions,
     USDZ_MATERIAL_MAPS,
+};
+use crate::exporters_write::{
+    attach_texture_plan, channel_copy_pixels, collect_buffer_order,
+    exported_texture_kind, extension_registry_add, position_min_max,
+    primitive_attribute_kept, roughness_attach_warns, skin_joint_indices,
+    srgb_to_linear, standard_material_plan, texture_compressible,
+    texture_mime_type, usdz_build_array2, usdz_build_array3,
+    usdz_build_mat4, usdz_file_ids, usdz_skin_positions, write_buffer_views,
+    write_camera, write_node_plan, ExportBufferDesc, ExportBufferKind,
+    ExportedTexture, StandardMaterialExport, BLEND_NONE, BLEND_NORMAL,
+    CULLFACE_NONE, PROJECTION_ORTHOGRAPHIC,
 };
 use crate::extras_index::{
     extras_has_named, extras_has_star, extras_named_count,
@@ -28,13 +39,18 @@ use crate::fw_features::{
     FEATURE_I18N,
 };
 use crate::fw_graphics::{
-    decode_depth_pixel, decode_pixels, depth_reader_valid,
-    picker_plan, picker_sync_selection, primitive_area,
+    decode_depth_pixel, decode_pixels, depth_reader_settle,
+    depth_reader_target_size, depth_reader_valid, picker_async_error_swallowed,
+    picker_lifecycle_plan, picker_plan, picker_read_rect_flipped,
+    picker_sync_selection, primitive_area,
     sanitize_flipped_rect, sanitize_rect, world_point_ndc,
-    PrimitiveCache,
+    DepthBufferPool, PrimitiveCache, DEPTH_FAR_LIMIT_FRACTION_FULL,
+    DEPTH_READER_DESTROY_ORDER, PICKER_PREPARE_ORDER, PICKER_RELEASE_ORDER,
 };
 use crate::grid::{
-    grid_instance_plans, grid_uniform_plan, GridParams, GridPlane,
+    grid_instance_plans, grid_material_plans, grid_setter_target,
+    grid_uniform_plan, GridParams, GridPlane, GridSetterTarget,
+    GRID_CONSTRUCTOR_SEED_ORDER, GRID_DESTROY_ORDER,
 };
 use crate::probe_volume::{
     float_to_half, half_to_float, ProbeVolumeState,
@@ -155,9 +171,181 @@ pub fn run_all() -> PcExtrasResult<usize> {
                "json skeleton delete-empty")?;
     n += check(ExportOptions::defaults().max_texture_size.is_none(),
                "export options defaults")?;
-    n += check(usdz_file_id("materials", "Mat", "mat1", "usda")
-                   == "materials/Mat/mat1.usda",
-               "usdz file id")?;
+    n += check(usdz_file_ids("materials", "Mat", "mat1", "usda")
+                   == ("materials/Mat.usda".to_string(),
+                       "@./materials/Mat.usda@</mat1>".to_string())
+                   && usdz_file_ids("", "Root", "root", "usda").0 == "Root.usda",
+               "usdz getFileIds corrected")?;
+    // 4b. exporters write-side deepen (line8)
+    n += check(collect_buffer_order(&[(10, 20), (11, 20), (10, 21)])
+                   == vec![11, 10, 20, 21],
+               "collect vb unshift/ib push dedupe")?;
+    n += check(!texture_compressible("normalMap")
+                   && texture_compressible("diffuseMap")
+                   && texture_mime_type(false, true) == "image/jpeg"
+                   && texture_mime_type(true, true) == "image/png"
+                   && texture_mime_type(false, false) == "image/png",
+               "texture compressible/mime")?;
+    let (groups, total_len) = write_buffer_views(&[
+        (ExportBufferDesc { kind: ExportBufferKind::VertexInterleaved,
+                            byte_length: 30, format_size_or_count: 12 }, &[]),
+        (ExportBufferDesc { kind: ExportBufferKind::Index,
+                            byte_length: 6, format_size_or_count: 0 }, &[]),
+        (ExportBufferDesc { kind: ExportBufferKind::ArrayImage,
+                            byte_length: 5, format_size_or_count: 0 }, &[]),
+    ]);
+    n += check(groups[0][0].byte_offset == 0 && groups[0][0].byte_stride == Some(12)
+                   && groups[1][0].byte_offset == 32
+                   && groups[1][0].target == Some(34963)
+                   && groups[2][0].byte_offset == 40
+                   && groups[2][0].target.is_none() && total_len == 45,
+               "writeBufferView align-before quirk")?;
+    let (elem_groups, _) = write_buffer_views(&[
+        (ExportBufferDesc { kind: ExportBufferKind::VertexElements,
+                            byte_length: 100, format_size_or_count: 10 },
+         &[(12, 0), (8, 120)]),
+    ]);
+    n += check(elem_groups[0].len() == 2
+                   && elem_groups[0][1].byte_offset == 120
+                   && elem_groups[0][1].byte_length == 80
+                   && elem_groups[0][1].byte_stride == Some(8),
+               "writeBufferView per-element")?;
+    let cam_o = write_camera(PROJECTION_ORTHOGRAPHIC, 45.0, 0.1, 100.0);
+    let cam_p = write_camera(99, 90.0, 0.1, 100.0);
+    n += check(cam_o.orthographic && cam_o.xmag == 1.0 && cam_o.ymag == 1.0
+                   && !cam_p.orthographic && approx(cam_p.yfov, std::f64::consts::PI / 2.0),
+               "writeCameras ortho mag1/persp yfov")?;
+    n += check(exported_texture_kind(true, "diffuseTransmissionMap", b'r')
+                   == ExportedTexture::ChannelCopy { source: b'r', target: b'a' }
+                   && exported_texture_kind(true, "diffuseTransmissionMap", b'a')
+                       == ExportedTexture::Original
+                   && exported_texture_kind(true, "diffuseMap", b'r')
+                       == ExportedTexture::Original
+                   && exported_texture_kind(false, "diffuseTransmissionMap", b'r')
+                       == ExportedTexture::None,
+               "getExportedTexture channel copy decision")?;
+    let mut px: Vec<u8> = vec![10, 20, 30, 40];
+    channel_copy_pixels(&mut px, b'r', b'a')?;
+    n += check(px == vec![10, 20, 30, 10]
+                   && channel_copy_pixels(&mut px, b'x', b'a').is_err(),
+               "channelCopy pixels + loud channel")?;
+    let att = attach_texture_plan(3, 1, Some([2.0, 0.5]), Some([0.25, 0.0]), 90.0)?;
+    n += check(att.tex_coord == Some(1) && att.transform_extension_required
+                   && att.transform.unwrap().offset == Some([0.25, -0.5])
+                   && approx(att.transform.unwrap().rotation_rad.unwrap(),
+                             std::f64::consts::PI / 2.0),
+               "attachTexture transform offset-y quirk")?;
+    let att0 = attach_texture_plan(-1, 0, Some([1.0, 1.0]), Some([0.0, 0.0]), 0.0)?;
+    n += check(att0.index == -1 && att0.tex_coord.is_none()
+                   && att0.transform.is_none()
+                   && attach_texture_plan(0, 0, None, Some([0.5, 0.0]), 0.0).is_err(),
+               "attachTexture defaults omitted/-1 pinned/offset-no-tiling loud")?;
+    n += check(roughness_attach_warns(true, false)
+                   && !roughness_attach_warns(true, true)
+                   && !roughness_attach_warns(false, false),
+               "attachRoughness warn decision")?;
+    let mut used: Vec<&'static str> = Vec::new();
+    n += check(extension_registry_add(&mut used, "KHR_materials_unlit")
+                   && !extension_registry_add(&mut used, "KHR_materials_unlit")
+                   && used.len() == 1,
+               "addExtension dedupe")?;
+    n += check(approx(srgb_to_linear(1.0), 1.0)
+                   && approx(srgb_to_linear(0.04045), 0.04045 / 12.92)
+                   && approx(srgb_to_linear(0.5), 0.21404114),
+               "srgbToLinear exact")?;
+    let mat = StandardMaterialExport {
+        use_lighting: true, diffuse: [1.0, 1.0, 1.0], emissive: [0.0, 0.0, 0.0],
+        opacity: 1.0, use_metalness: true, metalness: 1.0, gloss: 0.0,
+        gloss_invert: false, blend_type: BLEND_NONE, alpha_test: 0.0,
+        cull: 1, enable_ggx_specular: false, anisotropy_intensity: 0.0,
+        anisotropy_rotation_deg: 0.0, has_anisotropy_map: false,
+        clear_coat: 0.0, clear_coat_gloss: 0.0, clear_coat_gloss_invert: false,
+        diffuse_transmission: 0.0, diffuse_transmission_color: [1.0, 1.0, 1.0],
+        dispersion: 0.0, emissive_intensity: 1.0,
+        refraction_index: 1.0 / 1.5, use_iridescence: false, iridescence: 0.0,
+        iridescence_refraction_index: 1.3, iridescence_thickness_min: 100.0,
+        iridescence_thickness_max: 400.0, use_sheen: false,
+        sheen: [0.0, 0.0, 0.0], sheen_gloss: 0.0, sheen_gloss_invert: false,
+        use_metalness_specular_color: false, specular: [1.0, 1.0, 1.0],
+        specularity_factor: 1.0, use_dynamic_refraction: false, refraction: 0.0,
+        has_refraction_map: false, thickness: 0.0, attenuation_distance: 0.0,
+        attenuation: [1.0, 1.0, 1.0], has_thickness_map: false,
+    };
+    let plan = standard_material_plan(&mat, false, false, false);
+    n += check(plan.base_color_factor.is_none() && plan.metallic_factor.is_none()
+                   && plan.roughness_factor.is_none() && plan.alpha_mode.is_none()
+                   && !plan.double_sided && !plan.unlit && plan.ior.is_none(),
+               "standard material all-default omitted")?;
+    let mat2 = StandardMaterialExport {
+        diffuse: [0.5, 0.5, 0.5], opacity: 0.5, use_metalness: false,
+        gloss: 0.25, blend_type: BLEND_NORMAL, cull: CULLFACE_NONE,
+        clear_coat: 0.5, clear_coat_gloss: 0.2, refraction_index: 0.5,
+        emissive: [1.0, 0.0, 0.0], emissive_intensity: 2.0, ..mat
+    };
+    let plan2 = standard_material_plan(&mat2, false, false, false);
+    n += check(approx(plan2.base_color_factor.unwrap()[0], 0.21404114)
+                   && plan2.base_color_factor.unwrap()[3] == 0.5
+                   && plan2.metallic_factor == Some(0.0)
+                   && approx(plan2.roughness_factor.unwrap(), 0.75)
+                   && plan2.alpha_mode == Some("BLEND") && plan2.double_sided
+                   && plan2.clearcoat == Some((1.0, Some(0.8)))
+                   && plan2.ior == Some(2.0)
+                   && plan2.emissive_strength == Some(2.0)
+                   && plan2.specular.is_none(),
+               "standard material factor/extension rules")?;
+    let mat3 = StandardMaterialExport {
+        use_lighting: false, emissive: [0.0, 1.0, 0.0],
+        blend_type: BLEND_NONE, alpha_test: 0.5, ..mat
+    };
+    let plan3 = standard_material_plan(&mat3, false, false, false);
+    n += check(plan3.unlit && plan3.emissive_factor.is_none()
+                   && plan3.base_color_factor.unwrap()[1] == 1.0
+                   && plan3.alpha_mode == Some("MASK")
+                   && plan3.alpha_cutoff == Some(0.5),
+               "unlit base=emissive + MASK cutoff")?;
+    let node = write_node_plan("", [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3],
+                               Some((2, false)), None, Some(0), 0);
+    let node2 = write_node_plan("hip", [1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0],
+                                [1.0; 3], Some((2, true)), Some(0), Some(1), 2);
+    n += check(!node.has_name && node.translation.is_none() && node.camera.is_none()
+                   && node.skin.is_none()
+                   && node2.has_name && node2.camera == Some(2)
+                   && node2.skin == Some(1) && node2.has_children,
+               "writeNodes omission/camera-enabled/skin-first")?;
+    n += check(primitive_attribute_kept("TEXCOORD_1", true, &[0], false, false, false)
+                   == false
+                   && primitive_attribute_kept("TEXCOORD_0", true, &[0], false, false, false)
+                   && !primitive_attribute_kept("COLOR_0", true, &[], false, true, true)
+                   && !primitive_attribute_kept("TANGENT", true, &[], true, false, true)
+                   && !primitive_attribute_kept("JOINTS_0", true, &[], true, true, false)
+                   && primitive_attribute_kept("POSITION", true, &[], false, false, false)
+                   && primitive_attribute_kept("COLOR_0", false, &[], false, false, false),
+               "stripUnusedAttributes keep decision")?;
+    let (mn, mx) = position_min_max(&[[1.0, -2.0, 3.0], [-4.0, 5.0, 0.0]])?;
+    n += check(mn == [-4.0, -2.0, 0.0] && mx == [1.0, 5.0, 3.0]
+                   && position_min_max(&[]).is_err(),
+               "position min/max + empty loud")?;
+    n += check(skin_joint_indices(&["hip", "missing", "spine"],
+                                  &["root", "hip", "spine"]) == vec![1, -1, 2],
+               "skin joints by name, missing -1 pinned")?;
+    n += check(usdz_build_array2(&[0.0, 0.25, 1.0, 1.0])?
+                   == "(0, 0.75), (1, 0)"
+                   && usdz_build_array2(&[0.0]).is_err()
+                   && usdz_build_array3(&[1.0, 2.0, 3.0])? == "(1, 2, 3)",
+               "usdz buildArray2/3 v-flip")?;
+    let mut ident = [0.0f64; 16];
+    ident[0] = 1.0; ident[5] = 1.0; ident[10] = 1.0; ident[15] = 1.0;
+    n += check(usdz_build_mat4(&ident)
+                   == "( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) )",
+               "usdz buildMat4 storage order")?;
+    let mut shifted = ident;
+    shifted[12] = 10.0;
+    let skinned = usdz_skin_positions(
+        &[[1.0, 2.0, 3.0], [1.0, 0.0, 0.0]],
+        &[0, 1, 0, 1], &[2.0, 2.0, 0.0, 0.0], 2, &[ident, shifted])?;
+    n += check(skinned[0] == [6.0, 2.0, 3.0] && skinned[1] == [0.0, 0.0, 0.0]
+                   && usdz_skin_positions(&[[0.0; 3]], &[9], &[1.0], 1, &[ident]).is_err(),
+               "usdz skinVertices renormalize/zero-weight collapse")?;
     n += check(USDZ_MATERIAL_MAPS.len() == 7
                    && USDZ_MATERIAL_MAPS[6].2 == "roughness",
                "usdz material maps")?;
@@ -194,6 +382,28 @@ pub fn run_all() -> PcExtrasResult<usize> {
                "grid instance plans")?;
     grid.depth_write = true;
     n += check(grid_instance_plans(&grid)[1].visible, "grid depth instance visible")?;
+    grid.contrast = true;
+    grid.depth_dither = true;
+    grid.depth_test = false;
+    let mats = grid_material_plans(&grid);
+    n += check(mats[0].define_grid_contrast && !mats[0].define_grid_depth
+                   && !mats[0].define_grid_depth_dither
+                   && mats[1].define_grid_depth && mats[1].define_grid_depth_dither
+                   && !mats[1].define_grid_contrast
+                   && !mats[0].depth_test && !mats[1].depth_test
+                   && mats[0].blend_normal && mats[1].cull_none,
+               "grid define/depthTest material plans")?;
+    n += check(grid_setter_target("contrast") == Some(GridSetterTarget::ColorDefineUpdate)
+                   && grid_setter_target("depthDither")
+                       == Some(GridSetterTarget::DepthDefineUpdate)
+                   && grid_setter_target("depthTest")
+                       == Some(GridSetterTarget::BothDepthTestUpdate)
+                   && grid_setter_target("spacing") == Some(GridSetterTarget::BothUniform)
+                   && grid_setter_target("visible") == Some(GridSetterTarget::VisibilityOnly)
+                   && grid_setter_target("bogus").is_none()
+                   && GRID_DESTROY_ORDER[0] == "off:resizecanvas"
+                   && GRID_CONSTRUCTOR_SEED_ORDER.len() == 11,
+               "grid setter targets/destroy/seed order")?;
 
     // 6. extras/probe-volume
     n += check(PROBESOURCE_GBUFFER == "gbuffer" && PROBESOURCE_SCENE == "scene",
@@ -452,6 +662,42 @@ pub fn run_all() -> PcExtrasResult<usize> {
     n += check(depth_reader_valid(true, 5, 5) && !depth_reader_valid(true, 4, 5)
                    && !depth_reader_valid(false, 5, 5),
                "depth reader validity")?;
+    let life = picker_lifecycle_plan(800.9, 600.2, true);
+    let life0 = picker_lifecycle_plan(800.9, 600.2, false);
+    n += check(life.width == 800 && life.color_buffers == 2
+                   && life.main_target_depth && life.depth_target
+                   && !life.depth_target_depth
+                   && life0.color_buffers == 1 && !life0.depth_target
+                   && PICKER_RELEASE_ORDER.len() == 5
+                   && PICKER_PREPARE_ORDER[5] == "setClearDepth(1)",
+               "picker lifecycle/release/prepare plans")?;
+    n += check(!picker_async_error_swallowed(true, false, false)
+                   && picker_async_error_swallowed(false, false, false)
+                   && picker_async_error_swallowed(true, true, false)
+                   && picker_async_error_swallowed(true, false, true)
+                   && picker_read_rect_flipped(true) && !picker_read_rect_flipped(false),
+               "picker async error swallow rule")?;
+    n += check(depth_reader_target_size(Some((100, 50)), 80, 50).is_none()
+                   && depth_reader_target_size(Some((100, 50)), 80, 80)
+                       == Some((100, 80))
+                   && depth_reader_target_size(None, 10, 20) == Some((10, 20))
+                   && approx(DEPTH_FAR_LIMIT_FRACTION_FULL, 0.99999),
+               "depth reader grow-only target")?;
+    let mut pool = DepthBufferPool::new();
+    let (b1, pooled1) = pool.borrow(64);
+    let (b2, _) = pool.borrow(64);
+    pool.give_back(64, b1);
+    pool.give_back(64, b2);
+    let (b3, pooled3) = pool.borrow(64);
+    let (_, pooled_other) = pool.borrow(32);
+    n += check(!pooled1 && pooled3 && b3 == b2 && !pooled_other,
+               "depth buffer pool exact-size LIFO")?;
+    pool.clear();
+    n += check(pool.pooled.is_empty(), "depth buffer pool clear")?;
+    let (fill, settled, filled) = depth_reader_settle(&[(4, 3), (2, 2)]);
+    n += check(fill.is_infinite() && settled == 2 && filled == 16
+                   && DEPTH_READER_DESTROY_ORDER[3] == "invalidate/settle",
+               "depth reader settle infinity fill")?;
 
     n += check(GLTF_TEXTURE_SEMANTICS.len() == 20
                    && GLTF_TEXTURE_SEMANTICS[6] == "diffuseMap"
