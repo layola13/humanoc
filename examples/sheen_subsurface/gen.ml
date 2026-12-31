@@ -27,7 +27,10 @@ let project =
    # spheres; no backdrop part -- its box front face\n\
    # rendered one triangle only (diagonal seam, probed by\n\
    # removal), the ClearColor world is the studio backdrop\n\
-   # (similarity redo).\n\
+   # (similarity redo). Batch E detail 2026-12-31: camera\n\
+   # pulled back -3.6 -> -4.3 (row no longer frame-filling,\n\
+   # line7 88 suggestion addressed), back point 40 -> 70 W +\n\
+   # sss_radius 0.12 -> 0.18; traced spp2 registered (--fast wax/control near-identical probed, traced SSS glow reads).\n\
    # Blocked / probed (bob 1.3.3, registered not faked):\n\
    # - sheen is one scalar: no sheen-roughness/colour channel\n\
    #   (sheen_roughness= is an unknown keyword, loud error);\n\
@@ -39,7 +42,7 @@ let project =
    # Regenerate: (cd examples/sheen_subsurface && ocaml gen.ml)\n\
    # Run (480p, 5 s video):\n\
    #   ocaml tools/humanoc.ml render --project examples/sheen_subsurface/sheen_subsurface.humanoc \\\n\
-   #     --out build/examples/sheen_subsurface --fast --size 854x480 \\\n\
+   #     --out build/examples/sheen_subsurface --spp 2 --size 854x480 \\\n\
    #     --frames 150 --fps 30 --render sheen_subsurface.gif\n\
    schema=humanoc-project/1\n\
    character_id=71\n\
@@ -47,9 +50,9 @@ let project =
    params_hash=sheen_subsurface\n\
    rig=none\n\
    ground=false\n\
-   camera=0,-3.6,1:0,0,0.55:38\n\
+   camera=0,-4.3,1.15:0,0,0.55:38\n\
    light=area:-2,-2.5,2.5:0,0,0.55:1,0.98,0.94:120:1.5,1.5\n\
-   light=point:0,0.95,0.75:1,0.8,0.62:40:0\n\
+   light=point:0,0.95,0.75:1,0.8,0.62:70:0\n\
    light=area:2.5,-2,1.5:0,0,0.55:0.9,0.93,1:40:1.2,1.2\n\
    background=0.169,0.173,0.184:1.4\n\
    part=floor:floor.glb:matte:0.2,0.22,0.28\n\
@@ -60,7 +63,7 @@ let project =
    mat=floor;roughness=1\n\
 \
    mat=velvet;roughness=0.92;sheen=1\n\
-   mat=wax;roughness=0.55;subsurface=0.95;sss_radius=0.12\n\
+   mat=wax;roughness=0.55;subsurface=0.95;sss_radius=0.18\n\
    mat=control;roughness=0.55\n"
 
 let () =
