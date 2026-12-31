@@ -139,7 +139,7 @@ let rows =
 let () =
   List.iter (fun (name, z, (r, g, b)) ->
       Hb_geometry.box_scene (Filename.concat dir (name ^ ".glb"))
-        (0., 0., z) (0.75, 0.05, 0.75) 0.;
+        (0., 0., z) (0.85, 0.05, 0.85) 0.;
       Printf.printf "color_animation row %s colour %.4f,%.4f,%.4f\n"
         name r g b) rows;
   print_endline "color_animation: 6 glb parts written"
