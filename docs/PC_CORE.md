@@ -45,40 +45,34 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 | 上游 | 落地 | 面 |
 |---|---|---|
 | math.js | scalar.rt | clamp/clamp01、lerp（alpha 钳）/lerp_unclamped、lerp_angle、smoothstep/smootherstep、between、round_up、is/next/nearest/power_of_two、int↔bytes24/32、DEG_TO_RAD/RAD_TO_DEG |
-| vec2/3/4.js | vec.rt | add/sub/mul/div（分量）、*_scalar、add_scaled、dot、cross（Vec2 标量）、length(_sq)、distance(_sq)、normalize/try_normalize、lerp、min/max、floor/ceil/round、equals(_approx)、Vec3.project、Vec2.angle/angle_to/rotate、常量 ZERO/HALF/ONE/UP/DOWN/LEFT/RIGHT/FORWARD/BACK、to/from_array |
-| quat.js | quat.rt | mul/mul_scalar、conjugate、dot、length(_sq)、normalize、invert/try_invert、from_axis_angle（度）、from/get_euler_angles（XYZ 度、万向节分支）、get_axis_angle、from_directions（含反向分支）、from_mat4_data（剥缩放、负行列式翻 X、零列→identity）、transform_vector、lerp（nlerp 最短路）、slerp（含 sinHalf<0.001 中点回退） |
-| mat4.js | mat4.rt | add、mul、mul_affine、transpose、determinant、try_invert、from_translation/scale/axis_angle/euler/trs、get_translation/x/y/z/scale/euler、to_quat、transform_point/vector/vec4、frustum/perspective（fov 度、横/竖）/ortho、look_at（相机→世界，非 view）、reflection、viewport、is_identity/equals(_approx) |
-| color.js | color.rt | 常量 9 色、lerp、mul_scalar、linear/gamma（sRGB 精确分段）、from_string（#RGB/#RGBA/#RRGGBB/#RRGGBBAA，loud）、to_hex（HDR 出 "r, g, b, a" 三位小数形）、to/from_array、equals(_approx) |
-| curve.js/curve-set.js/curve-evaluator.js/constants.js | curve.rt | CurveType 码 0/1/4/5、add（保序插入）、remove（按索引）、clear、sort、closest、value（linear/smoothstep/spline cardinal 张力/ step）、quantize/quantize_clamped、CurveSet value/quantize(_clamped) |
+| vec2/3/4.js | vec.rt | add/sub/mul/div（分量）、*_scalar、add_scaled、dot、cross（Vec2 标量）、length(_sq)、distance(_sq)、normalize/try_normalize、lerp、min/max、floor/ceil/round、equals(_approx)、Vec3.project、Vec2.angle/angle_to/angle_rad/rotate、常量 ZERO/HALF/ONE/UP/DOWN/LEFT/RIGHT/FORWARD/BACK、to/from_array、to_string（"[x, y, …]"） |
+| quat.js | quat.rt | mul/mul_scalar、conjugate、dot、length(_sq)、normalize、invert/try_invert、from_axis_angle（度）、from/get_euler_angles（XYZ 度、万向节分支）、get_axis_angle、from_directions（含反向分支）、from_mat4_data（剥缩放、负行列式翻 X、零列→identity）、transform_vector、lerp（nlerp 最短路）、slerp（含 sinHalf<0.001 中点回退）、to_string |
+| mat4.js | mat4.rt | add、mul、mul_affine、transpose、determinant、try_invert、from_translation/scale/axis_angle/euler/trs、get_translation/x/y/z/scale/euler、to_quat、transform_point/vector/vec4、frustum/perspective（fov 度、横/竖）/perspective_half_size/ortho、look_at（相机→世界，非 view）、reflection、viewport、is_identity/equals(_approx)、to_string |
+| mat3.js | mat3.rt | 列主序 data[9]、IDENTITY/ZERO、from_data/from_mat4（左上 3x3）/from_quat、get_x/y/z、transpose、transform_vector、invert_mat4（上游静默：奇异→identity）+ try_invert_mat4/try_invert（loud）、determinant/mul/equals_approx（额外）、to_string；法线矩阵 = invert_mat4(m).transpose() |
+| bit-packing.js/float-packing.js | packing.rt | bit_set/get/all/any（u32，value 不掩码的溢出怪癖保留；shift≥32 loud 守卫不回绕）、float_to_half（上游舍入算法，f32 位面）、float_to_rgba8；half_to_float/rgba8_to_float 精确逆（额外） |
+| kernel.js | sampling.rt | kernel_concentric（中心+同心环平铺 [x,y,…]，rings=0 只中心、points=0 每环 1 点的上游行为保留）+ Vec2 形 |
+| color.js | color.rt | 常量 9 色、lerp、mul_scalar、linear/gamma（sRGB 精确分段）、from_string（#RGB/#RGBA/#RRGGBB/#RRGGBBAA，loud）、to_hex/to_string(alpha,as_array)（HDR/as_array 出 "r, g, b, a" 三位小数形）、to/from_array、equals(_approx) |
+| curve.js/curve-set.js/curve-evaluator.js/constants.js | curve.rt | CurveType 码 0/1/4/5、from_data（平铺键对、尾奇元丢弃）、add（保序插入）、get/remove（按索引）/clear/sort/closest、value（linear/smoothstep/spline cardinal 张力/step）、quantize/quantize_clamped、Clone=clone；CurveSet from_data/add_curve（继承 set kind）/remove_curve/clear_keys/clear/get/kind/set_type、value/quantize(_clamped)（quantize 为 Vec<Vec> 非上游平铺交织 Float32Array，登记；空 set set_type 不记忆，登记） |
 | random.js | random.rt | Rng（种子、next_f64 [0,1)、range、circle_point、sphere_point）、radical_inverse、circle/sphere_point_deterministic、hammersley_point（额外） |
 | hash.js/guid.js | types.rt | hash_code、hash32_fnv1a、guid_create（种子、v4 形）、guid_is_valid |
 
 ## 未抄（登记，不冒充）
 
-- `math/mat3.js`：法线矩阵面，等 renderer/graphics 线
-  需要时补（Mat4 逆转置可代偿，未做不冒充）。
-- `math/bit-packing.js`、`float-packing.js`、`kernel.js`、
-  `blue-noise.js`：打包/卷积核/蓝噪声纹理生成，归
-  graphics/renderer 线面；本线只给了 hammersley 采样点。
+- `math/blue-noise.js`：内嵌 32x32 纹理资产 base64，
+  资产不抄，blocked 于资产口径决定；不以种子伪造替代。
 - `core/event-handler.js`、`tags.js`、`indexed-list.js`、
   `object-pool.js`、`path.js`、`uri.js`、`string.js`、
-  `constants.js`（寻址/混合等场景常量）、`platform.js`
-  等 framework/platform 面：归 framework/scene 线，
-  本线只做 math/types 核心。
-- toString 的 Vec/Quat/Mat4 文本形：未抄（调试面，
-  需要时按上游格式补）；Color.to_hex 已抄。
+  `constants.js`、`platform.js` 等：本轮深化逐模块补
+  （见下节进度），platform/debug/tracing/wasm/zip 等
+  平台面登记不抄或后补。
 - CurveEvaluator 段缓存：不抄状态缓存，value() 纯函数
   同结果（改键无失效问题），登记为简化非缺口。
 
 ## blocked / 待接线
 
-- **构建接线未落**：本线路径范围只含 `crates/hb_pc_core`
-  与本文档，`tools/build.ml` 的 hb_crates 表与
-  `crates/hb_cli` selftest 注册不在本线路径内，需协调者
-  或后续小节把 `hb_pc_core` 加入构建图并在 hb_cli
-  selftest 中调用 `hb_pc_core::selftest::run_all()`。
-  在此之前以独立探针编译验证（见下），不冒充已进
-  hb_cli。
+- **构建接线已落**（cff89fa，协调者）：hb_pc_core 已进
+  构建图与 hb_cli selftest；本线深化仍以独立探针
+  （预编译 std）逐小节验证，不改他线文件。
 - 与 hb_math（f32 bevy 面）的互转桥未做：pc 线内部用
   f64 pc 类型，跨 bevy/ECS 面时再定 cast 桥，登记残余。
 
@@ -86,8 +80,8 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 
 独立探针（/tmp，不进仓）：rattle `--unproved` + 预编译
 std（build/rattle-std .rti 根）编译 hb_pc_core + 探针
-main 调用 `selftest::run_all()`，**42 项检查全过**
-（exit 42 = 检查数）。探针含负向项：奇异/零缩放矩阵
+main 调用 `selftest::run_all()`，**53 项检查全过**
+（exit 53 = 检查数；深化前基线 42）。探针含负向项：奇异/零缩放矩阵
 invert 为 None、非法 hex 四形拒绝、未知 curve code、
 零向量 try_normalize/try_invert 拒绝、NaN clamp 不掩盖、
 guid 非法形拒绝。已知点锚：yaw90 FORWARD→LEFT、
