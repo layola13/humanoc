@@ -18,7 +18,7 @@
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |
-| `ComponentSystem.store[guid]` | camera/light/render/anim/script typed 行在 `PcComponentDataStore`（entity 键）；其余 kind 待各线 | 本 crate（五 kind）/ 各组件线 |
+| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody typed 行在 `PcComponentDataStore`（entity 键）；其余 15 kind 待各线 | 本 crate（八 kind）/ 各组件线 |
 | `ComponentSystemRegistry`（`app.systems`） | `PcSystemRegistry`，注册序 = dispatch 序 | 本 crate |
 | 系统订阅 app 事件（构造器 `app.on`） | `PcSystem` 钩子 fn 指针（无捕获、无 trait object） | 本 crate；钩子收 `&mut HumanApp` |
 | `app._entityIndex` guid 索引 | records 扫描 + `get_entity_from_index` | 本 crate |
@@ -51,7 +51,7 @@ Bevy 侧组件名撞名。id 一经发布不重排、不复用——2000 段占�
   与 kind 面并存。顺序抄 `system.js`：presence 入 World →
   enabled 标志 → `enabled && entity.enabled` 时 onEnable →
   system `add` 事件/钩子。data 只取框架片 `data.enabled`；
-  五深化学 kind 的 typed 行默认创建后经 `set_*_data` 填
+  八深化学 kind 的 typed 行默认创建后经 `set_*_data` 填
   （见深化节），其余 kind typed data 归各组件线。
 - **removeComponent**：beforeremove（仍存在时）→ presence 删除
   → remove。**不发 onDisable**（上游如此；destroy 才先 disable）。
@@ -110,7 +110,8 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
   shadows/cascadeMask255/batchGroup-1；anim speed1/activate/
   offscreen full/interval1）。资产/材质/meshInstance/renderTarget
   引用是不透明 u64 id，归资产/渲染线解引用，本层不造第二真相；
-  rootBone 是 Entity，clone 时自引用重映射到 clone。
+  rootBone 是 Entity，clone 时子树内引用重映射到克隆体
+  （见残余节 clone 条）。
 - **校验大声化**：`set_*_data` 先 validate 后落行，失败原行不变：
   NaN/Inf、far≤near、fov∉(0,180)、重复 layer、clippingPlanes>8
   或零法线、inner>outer cone、numCascades∉1..4、mask 未知位、
@@ -144,10 +145,63 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
   ever-increasing 分配、clone 取新号；dispatch 在注册位：
   initialize 先结束 preloading、postInitialize、update/
   postUpdate 按 executionOrder × 实例创建序、仅 enabled；
-  start 后 create/首次 enable 立即 initialize+postInitialize；
-  entity/component enable 波后首个 update 前补 initialize
-  （上游 _checkState 的可观测序）；removeComponent 时实例收
-  destroy 钩子。钩子 fn 指针收 (&mut HumanApp, entity, name, dt)。
+  start 后 create 立即 initialize+postInitialize；
+  entity/component enable 波按上游 _checkState 当场交付
+  （每实例 enable→initialize、波后 postInitialize，disable
+  先于 destroy）；属性 typed 读写 `script_attribute`/
+  `set_script_attribute`。钩子 fn 指针收
+  (&mut HumanApp, entity, name, dt)。
+
+## 深化第二轮（2026-12-31 线5）：model/collision/rigidbody
+
+对象：`src/framework/components/{model,collision,rigid-body}/
+{component,system}.js`（+ rigid-body/constants.js）。新增
+`model_data.rt` / `physics_data.rt` / `model_physics_store.rt` /
+`selftest_model_physics.rt`；`component_data.rt` 属性清单扩到
+八 kind；active 列表拆 `active_components.rt`（component_store
+超 1000 行按语义拆分，八 kind 统一）。未动 entity_ops/script_data。
+
+- **typed 数据行**：三 kind 与 presence 同生共死（addComponent
+  默认行、beforeremove 后删行、clone 复制、destroy 清空，
+  `data_store().counts()` 扩为 8 元组，序 camera/light/render/
+  anim/script/model/collision/rigidbody，前五位不变）。属性
+  清单序逐字抄 `_properties`：model 13、collision 12（`type`
+  上游在清单外单独处理，照抄）、rigidbody 12；model
+  `extraDataProperties` aabbCenter/aabbHalfExtents 登记。
+  默认值逐字抄字段初值（model asset 型/cast+receive shadows/
+  layers [world]/batchGroup-1；collision box/halfExtents
+  0.5³/radius0.5/axis1/height2/checkVertexDuplicates；
+  rigidbody static/mass1/friction0.5/gravityScale1/group
+  BODYGROUP_STATIC/mask BODYMASK_NOT_STATIC=65533）。
+  material/asset/model/render/renderAsset 引用是不透明 u64
+  id，归资产/渲染线解引用。model mapping 为
+  (meshInstance 序, materialAsset id) 对表。
+- **setter 切片**：model set_material 清 materialAsset、
+  primitive type 不丢 asset 引用（与 render 不同，上游如此）；
+  rigidbody set_type 变更时重置 group/mask 为该 type 默认
+  （dynamic 1/65535、kinematic 4/65535、static 2/65533），
+  同 type no-op；effective_mass 仅 dynamic 非零；
+  collision has_offset = linear/angular offset 非恒等。
+- **校验大声化**：同第一轮形态，`set_*_data` 先 validate
+  后落行、失败原行不变：lightmapSizeMultiplier≤0、
+  batchGroupId<-1、primitive 型带 mapping、mapping 重复序、
+  负 halfExtents/radius/height、axis>2、零四元数
+  angularOffset、collision asset 与 model/render 并存
+  （上游 initialize 静默丢弃后者）、负 mass/damping、
+  friction/restitution 出文档 0..1、group/mask 超 16 位、
+  NaN 一律 `InvalidComponentData`。gravityScale 负值上游
+  允许（上浮），照抄不拦。
+- **enabled/active**：`active_models/collisions/rigidbodies`
+  = enabled 组件 ∧ 有效 enabled entity，插入序，计算式同
+  light/render。clone 复制三行（model 含 mapping/customAabb）；
+  rigidbody 速度与 simulation_enabled 克隆重置（上游 clone
+  只抄 `_properties`，速度是运行时 body 状态）。
+- **物理执行 blocked（登记，不冒充）**：无物理后端/Ammo
+  世界——不建 shape/body、不步进、不发 contact/trigger/
+  collision 事件；linear/angular velocity 只是行内存储，
+  simulation_enabled 恒 false，active_* 只是 enabled 集
+  不是「在模拟」。compound 子形状同步、mesh shape 构建、
+  trigger 体同属此 blocked 面，归物理线。
 
 ## 注册偏差（与上游不同，均为大声化或去陈旧化）
 
@@ -188,13 +242,24 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
 12. 同 kind 通用钩子与内建行为序：上游具体系统类即钩子
     本体 → 这里内建（anim/script dispatch）先、后加的
     通用 frame hook 后，注册位不变。
+13. model clone 的 material/materialAsset 二选一：上游比对
+    defaultMaterial 与 asset resource 决定抄哪个，不透明
+    id 无法判定 → 这里两字段都随行复制，渲染线解引用时
+    定夺（登记残余）。
+14. collision/rigidbody 物理执行 blocked（见深化第二轮）：
+    数据行与 enabled 面已落，shape/body/步进/接触事件
+    一律未做，不以 active_* 冒充模拟。
 
 ## 未抄 / 残余（登记，不冒充）
 
-- **其余 18 kind 的 typed 数据**：camera/light/render/anim/
-  script 已落（见深化节）；rigidbody/collision/model/sound/
-  element 等仍只有 presence + enabled + 钩子面，typed 行归
-  各线按同形态补。`ComponentSystem.schema / DataType /
+- **其余 15 kind 的 typed 数据**：camera/light/render/anim/
+  script/model/collision/rigidbody 已落（见深化节）；
+  joint/animation/sound/audiolistener/particlesystem/
+  screen/element/button/scrollview/scrollbar/sprite/
+  layoutgroup/layoutchild/zone/gsplat 仍只有 presence +
+  enabled + 钩子面，typed 行归各线按同形态补。物理执行
+  （shape/body/步进/接触/trigger/compound 同步）blocked
+  登记见深化第二轮，不冒充。`ComponentSystem.schema / DataType /
   convertValue` 的 JS 动态类型转换无对应物（typed struct
   即 schema，未知属性在构造期不存在）。`entity.camera` 等
   JS 属性快捷方式无对应物（用 `camera_data()` / find）。
@@ -216,14 +281,29 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
   尺寸/全屏、drawLine 等 immediate 绘制、stats——各归其线，
   本层只留 inputUpdate 事件槽位。
 - **script 其余面**：脚本资产加载、scriptsOrder、awaiting
-  延迟创建（偏差 10）、属性 entity/asset 引用的真解析、
-  ScriptType 事件（error 等）未抄，归资产/script 线。
+  延迟创建（偏差 10）、asset 属性真解析、ScriptType 事件
+  （error 等）、json/curve/rgba/array 属性型未抄，归资产/
+  script 线。实例有效 enabled（自标志∧组件∧entity）与
+  entity/组件波次序已对齐上游 _checkState（每实例
+  enable→initialize、波后 postInitialize、disable 先于
+  destroy；`script_effectively_enabled`、`script_attribute`/
+  `set_script_attribute` typed 读写、entity 属性写时验活）。
+  残余（component_store 面，本轮未动）：`set_script_enabled`
+  首次启用序为 initialize/postInitialize 先于 on_enable
+  （上游 enable 事件先）、`destroy_script` 不先发 on_disable
+  且未 initialize 实例不收 destroy 钩子、`create_script`
+  entity 属性不验活，待 store 线合并时对齐。
 - **template / scene-registry / bundle**：未抄，归资产/场景线。
 - **clone 的 entity-reference 属性重映射**
-  （`resolveDuplicatedEntityReferenceProperties`）：render/
-  anim rootBone 自引用已重映射；指向子树内其他 entity 的
-  引用、script 属性里的 entity 引用、anim mask 路径基名
-  重映射未做，登记残余。
+  （`resolveDuplicatedEntityReferenceProperties`）：已落两遍
+  形态——递归克隆建 original→clone map 后 resolve 全子树：
+  render/anim rootBone 指向子树内任意成员（自/祖先/后代/
+  兄弟）与 script entity 属性重映射到克隆体；子树外、null、
+  死引用保持原值（render/button/scrollview/scrollbar 上游
+  会把子树外引用清成 undefined，登记偏差：保持）。残余：
+  button imageEntity、joint entityA/B、scrollview/scrollbar
+  entity 字段随其 typed 行落地时补、anim mask 路径基名
+  重映射未做。
 - **帧序合并**：PcApp.update 直驱 PC 阶段，不连带 hb_app
   schedule（防双跑）；PC `animationUpdate` 在 hb_app
   ScheduleLabel 中无对应层（Update 与 PostUpdate 之间是
@@ -262,6 +342,16 @@ presence 交叉核对。`selftest()` 返回通过数，与其他 hb crate
 外部 main 引用 `hb_pc_framework::selftest()` 同样 430 全过
 （公开面验证）。协调者已接线 build.ml + hb_cli（430 入
 hb_cli 自测面）。
+
+深化第二轮（同日）：`src/selftest_model_physics.rt` 新增
+97 检查（属性清单数/序与 collision type 清单外 pin、三
+kind 默认值 pin、setter 切片、校验负向探针、行同生共死、
+clone 复制+速度重置、enabled/active、remove/destroy 删行）。
+main.rt 独立 probe 实测 `selftest hb_pc_framework: 645`
+全过（548+97）；lib.rt 外部 main 引用公开面（新类型 +
+`hb_pc_framework::selftest()`）同样 645。hb_cli 全量本轮
+未复跑（并发线在改 entity_ops/script_data 等文件），待
+协调者统一复跑应为 645。
 
 深化轮（同日）：`src/selftest_data.rt` 新增 118 检查
 （属性清单数/序、五组件默认值、校验负向探针、mask 同步、
