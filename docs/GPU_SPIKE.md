@@ -87,6 +87,57 @@ glslangValidator 本机未装、apt 无候选源。清屏帧不需要
 shader；下一节 PBR-lite 管线开工前须先定 SPIR-V 生成物
 进仓口径（GPU_EVAL 成本项）并验工具链，本节不冒充。
 
+## 本轮进展登记框架（2026-12-31，线8 守卫+文档整合）
+
+各线进展只按实测回填下表：状态列写实测结论，证据列写
+commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
+即未登记，不预填「完成」，不以计划代替证据。登记纪律
+（GPU_EVAL §2.3 五机制）：单一场景源（Extract 同 frame id
+对账）、校准常量共用（998/σ 恒等/bloom 0.3，GPU 侧新增
+呈现近似逐项登记）、bob/GPU 差异只登记不打分、未知面大声
+失败、调参终值只认 bob 帧。GPU 帧永不进 preview/画廊/
+台账/verify。
+
+| 线 | 状态（实测回填） | 证据（commit/命令/exit） | 残余 |
+|---|---|---|---|
+| 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
+| 场景（Extract environment 面 D2 + GPU 消费） | 未登记，待该线实测回填 | — | D2 未落前 GPU 不消费场景（AGENTS.md） |
+| fog（raymarch 体积，σ 原样映射） | 未登记，待该线实测回填 | — | 步数/相位 g 等呈现近似须逐项登记 |
+| shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
+| 防双真相守卫（线8） | 已落可执行守卫，实测通过（下条） | 本节守卫证据 | 见下条残余 |
+| 真 GPU / llvmpipe 帧率 | 未验 | — | D7：形态预检与帧率宣称分开 |
+
+### 防双真相守卫实测（线8）
+
+- `tools/gpu_truth_guard.ml`（OCaml）：扫 preview/ 全部文件
+  ——PPM/PGM/BMP/TGA 在 preview/ 即违规（探针出 PPM、bob
+  预览是 PNG），PNG 的 tEXt/iTXt/zTXt 文本块带 GPU 来源
+  标记（hb_gpu/swiftshader/vulkan/gpu-clear/gpu 帧）即违规
+  （shader_gpu_* 例名是 bob 渲染，不误报）；扫台账/画廊面
+  （docs/SIMILARITY.md、preview/README.md、gallery.html、
+  index.html、examples_list.txt）——行内以 GPU 帧/渲染/预览
+  为来源即违规（陈述禁令本身的行豁免）；并校验
+  tools/humanoc.ml 的 gpu 入口拒绝与 build/ 默认输出仍在。
+- 真仓实跑：`ocaml tools/gpu_truth_guard.ml` → ok，
+  preview_png=297、preview_files=814、ledger_lines=2332、
+  violations=0，exit 0。
+- 负向探针（守卫自带）：`--selftest` 4/4——干净夹具通过，
+  PPM 入 preview、PNG 文本块 hb_gpu 标记、台账 swiftshader
+  来源行各恰触发 1 条违规。
+- 负向探针（入口）：`ocaml tools/humanoc.ml gpu --out
+  preview/x.ppm` 及 `./preview/png/x.ppm`、
+  `preview/../preview/x.ppm`、仓内绝对路径、`/tmp/preview/
+  x.ppm`、指向 preview/ 的符号链接路径，全部在构建前大声
+  失败 exit 2（`gpu --out must not land in preview/`），
+  preview/ 无文件落入。正向对照 `--out
+  build/gpu-guard-probe.ppm` 不被守卫拦，探针如实 BLOCKED
+  exit 3（本机无 ICD），无帧产生、不回退 bob。
+- 守卫残余（如实登记）：zTXt 压缩载荷不解码（只扫明文
+  keyword）；无来源标记的 GPU 帧改名冒充 PNG 机械上测不出
+  ——主防线是入口拒绝 + 来源纪律，守卫是第二道；台账以
+  无标记措辞记 GPU 来源测不出。verify 面未加 GPU 检查
+  （GPU 帧不进 verify 靠入口/守卫前置拦截）。
+
 ## 残余 / 下一节门槛
 
 1. Extract environment 面（GPU_EVAL D2）未扩：GPU 场景

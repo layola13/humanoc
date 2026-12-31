@@ -468,18 +468,63 @@ let cmd_webgpu hb_cli project out_dir =
    (no ICD/device, registered loudly, no frame, no bob fallback),
    1 error. The PPM is a spike artefact, never acceptance
    evidence; bob remains the sole acceptance truth. *)
+(* Anti-dual-truth (AGENTS.md GPU, GPU_EVAL 2.3): reject, before
+   building, any gpu --out whose normalised path has a preview
+   component (relative/./../absolute) or whose parent resolves
+   (symlinks included) under <repo>/preview; preview/ is read as
+   bob evidence by gallery/ledger/verify. Guard half:
+   tools/gpu_truth_guard.ml. *)
+let reject_gpu_preview_out root ppm =
+  let normalize p =
+    let abs =
+      if Filename.is_relative p then Filename.concat (Sys.getcwd ()) p else p
+    in
+    List.rev
+      (List.fold_left
+         (fun acc c ->
+            match c with
+            | "" | "." -> acc
+            | ".." -> (match acc with _ :: t -> t | [] -> [])
+            | c -> c :: acc)
+         [] (String.split_on_char '/' abs))
+  in
+  let rec strip_prefix pre comps =
+    match pre, comps with
+    | [], rest -> rest
+    | x :: pre', y :: rest when x = y -> strip_prefix pre' rest
+    | _ -> comps
+  in
+  let rel_comps = strip_prefix (normalize root) (normalize ppm) in
+  let real p = try Some (Unix.realpath p) with _ -> None in
+  let under_preview =
+    match real (Filename.dirname ppm),
+          real (Filename.concat root "preview") with
+    | Some parent, Some preview ->
+        parent = preview
+        || (String.length parent > String.length preview
+            && String.sub parent 0 (String.length preview + 1)
+               = preview ^ "/")
+    | _ -> false
+  in
+  if List.mem "preview" rel_comps || under_preview then
+    fail 2
+      "gpu --out must not land in preview/: %s (GPU frames are \
+       preview-only, bob is the sole acceptance truth; use build/)"
+      ppm
+
 let cmd_gpu size out_ppm =
   let root = repo_root () in
-  let build_ml = Filename.concat root "tools/gpu_build.ml" in
-  let probe = Filename.concat root "build/hb_gpu_probe" in
-  let code = run_inherit [ "ocaml"; build_ml; probe ] in
-  if code <> 0 then fail code "gpu_build failed (exit %d)" code;
   let (w, h) = match size with Some s -> s | None -> (854, 480) in
   let ppm =
     match out_ppm with
     | Some p -> p
     | None -> Filename.concat root "build/gpu-clear.ppm"
   in
+  reject_gpu_preview_out root ppm;
+  let build_ml = Filename.concat root "tools/gpu_build.ml" in
+  let probe = Filename.concat root "build/hb_gpu_probe" in
+  let code = run_inherit [ "ocaml"; build_ml; probe ] in
+  if code <> 0 then fail code "gpu_build failed (exit %d)" code;
   exit
     (run_inherit
        [ probe; "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ])
