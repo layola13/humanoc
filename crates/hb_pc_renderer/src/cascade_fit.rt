@@ -1,0 +1,743 @@
+// Shadow execution-plan CPU evaluation, copied from
+// playcanvas/engine (MIT) c76b6ff:
+//   src/scene/renderer/shadow-renderer-directional.js
+//     cull() cascade fitting (frustum-slice bounding sphere,
+//     texel snap, depth-range tightening, PCSS union AABB),
+//     cullBounds() shadow-bounds fitting (border texels, texel
+//     snap, caster near/far tightening)
+//   src/scene/renderer/shadow-renderer-local.js
+//     local shadow camera near/far/fov (spot cone, omni face,
+//     clustered omni edge-expanded fov)
+//   src/scene/renderer/shadow-renderer.js dispatchUniforms()
+//     shadowMatrix = viewport * projection * view, directional
+//     shadowMatrixPalette (4 matrices, zero padded)
+//   src/scene/renderer/light-camera.js createShadowCamera()
+//     clear colour/buffer rules per shadow type
+//
+// This is the CPU half of shadow execution, evaluated for real:
+// given camera/light bases, split distances and caster AABBs it
+// produces the exact shadow camera placement and matrices a GPU
+// pass would consume. Rendering casters into the shadow map,
+// VSM blur and PCSS filtering stay GPU/blocked on bob (bob traced
+// evaluates shadows in the whole-scene pass); nothing here is
+// reported as a running shadow pass (docs/PC_RENDERER.md).
+//
+// Deviations, registered: non-orthonormal bases, inverted caster
+// AABBs, non-positive resolution/attenuation and a cascade with
+// no casters and no PCSS union are reported (tightened = false,
+// upstream far-away camera kept) instead of silently rendered.
+
+use crate::atlas::{cube_face_rect, spot_viewport_rect, AtlasRect};
+use crate::error::{check_finite3, PcError, PcResult};
+use crate::exec_math::{
+    aabb_center_half, aabb_union, check_aabb, check_camera_basis,
+    corners_to_world, depth_range, frustum_corners_local, mat_mul, mat_ortho,
+    mat_perspective, mat_view, mat_viewport, project_extent, v_add, v_dot,
+    v_len, v_scale, v_sub, Aabb, Mat4, Vec3, RAD_TO_DEG,
+};
+use crate::lighting::ShadowType;
+use crate::shadow::cascade_viewports;
+
+/// cullBounds border: empty texels around the shadow bounds.
+pub const BOUNDS_BORDER_TEXELS: i64 = 2;
+/// Light._vsmBlurSize default.
+pub const VSM_BLUR_SIZE_DEFAULT: i64 = 11;
+/// Shadow camera starts this far back for caster culling, then
+/// tightens (upstream translateLocal(0, 0, 1000000), near 0.01,
+/// far 2000000).
+pub const SHADOW_CAM_PULLBACK: f64 = 1000000.0;
+pub const SHADOW_CAM_NEAR: f64 = 0.01;
+pub const SHADOW_CAM_FAR_UNTIGHTENED: f64 = 2000000.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CascadeFit {
+    /// Frustum-slice centre before texel snap.
+    pub center: Vec3,
+    /// Bounding-sphere radius = orthoHeight of the shadow camera.
+    pub radius: f64,
+    /// Centre after upstream texel snap (shadow-map stable).
+    pub snapped_center: Vec3,
+    pub ortho_height: f64,
+    pub near_clip: f64,
+    pub far_clip: f64,
+    pub cam_pos: Vec3,
+    pub view: Mat4,
+    pub proj: Mat4,
+    /// viewport * proj * view (dispatchUniforms shadowMatrix).
+    pub shadow_matrix: Mat4,
+    pub viewport: (f64, f64, f64, f64),
+    /// PCSS world-space conversion factor (= radius here).
+    pub projection_compensation: f64,
+    /// False when no caster/union AABB tightened the depth range:
+    /// camera stays at the pullback position, far = 2000000.
+    pub tightened: bool,
+    pub caster_count: usize,
+    /// View-space depth range of the tightening AABB (0,0 if none).
+    pub depth_range: (f64, f64),
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct CascadeFitInput {
+    pub light_right: Vec3,
+    pub light_up: Vec3,
+    /// Direction the light shines (shadow camera forward).
+    pub light_dir: Vec3,
+    pub cam_pos: Vec3,
+    pub cam_right: Vec3,
+    pub cam_up: Vec3,
+    pub cam_forward: Vec3,
+    pub fov_deg: f64,
+    pub aspect: f64,
+    pub horizontal_fov: bool,
+    pub projection_offset: (f64, f64),
+    /// Frustum slice: cascade 0 near = camera near, else the
+    /// previous split; far = this cascade's split distance.
+    pub frustum_near: f64,
+    pub frustum_far: f64,
+    pub shadow_resolution: i64,
+    pub viewport: (f64, f64, f64, f64),
+    /// Visible caster AABBs for this cascade (already culled and
+    /// cascade-mask filtered by the caller, as upstream pass 1).
+    pub casters: Vec<Aabb>,
+    /// PCSS cross-cascade union AABB: when present it tightens
+    /// the depth range even if this cascade has no own casters.
+    pub union_aabb: Option<Aabb>,
+}
+
+/// One cascade of ShadowRendererDirectional.cull(), CPU part.
+pub fn fit_cascade(input: &CascadeFitInput) -> PcResult<CascadeFit> {
+    check_camera_basis(
+        "light basis",
+        input.light_right,
+        input.light_up,
+        input.light_dir,
+    )?;
+    check_camera_basis(
+        "camera basis",
+        input.cam_right,
+        input.cam_up,
+        input.cam_forward,
+    )?;
+    check_finite3("camera position", input.cam_pos)?;
+    if input.shadow_resolution <= 0 {
+        return Err(PcError::new("shadowResolution must be positive"));
+    }
+    let vp = input.viewport;
+    if !(vp.2 > 0.0 && vp.3 > 0.0) || !vp.0.is_finite() || !vp.1.is_finite() {
+        return Err(PcError::new("cascade viewport invalid"));
+    }
+    let local = frustum_corners_local(
+        input.fov_deg,
+        input.aspect,
+        input.frustum_near,
+        input.frustum_far,
+        input.horizontal_fov,
+        input.projection_offset,
+    )?;
+    let corners = corners_to_world(
+        &local,
+        input.cam_right,
+        input.cam_up,
+        input.cam_forward,
+        input.cam_pos,
+    );
+    let mut center = (0.0, 0.0, 0.0);
+    let mut i = 0;
+    while i < 8 {
+        center = v_add(center, corners[i]);
+        i += 1;
+    }
+    center = v_scale(center, 1.0 / 8.0);
+    let mut radius = 0.0f64;
+    i = 0;
+    while i < 8 {
+        let d = v_len(v_sub(corners[i], center));
+        if d > radius {
+            radius = d;
+        }
+        i += 1;
+    }
+    if radius <= 0.0 {
+        return Err(PcError::new("cascade frustum slice has zero radius"));
+    }
+    // Texel snap, copied including the upstream x<->up / y<->right
+    // pairing: x quantises the up component, y the right one.
+    let size_ratio = 0.25 * input.shadow_resolution as f64 / radius;
+    let x = (v_dot(center, input.light_up) * size_ratio).ceil() / size_ratio;
+    let y = (v_dot(center, input.light_right) * size_ratio).ceil() / size_ratio;
+    let snapped = v_add(
+        v_scale(input.light_up, x),
+        v_add(
+            v_scale(input.light_right, y),
+            v_scale(input.light_dir, v_dot(center, input.light_dir)),
+        ),
+    );
+    // Caster AABB union (pass 1) / PCSS union override (pass 2).
+    let mut own: Option<Aabb> = None;
+    i = 0;
+    while i < input.casters.len() {
+        check_aabb("caster AABB", input.casters[i])?;
+        own = Some(match own {
+            None => input.casters[i],
+            Some(acc) => aabb_union(acc, input.casters[i]),
+        });
+        i += 1;
+    }
+    let tightening = match input.union_aabb {
+        Some(u) => {
+            check_aabb("PCSS union AABB", u)?;
+            Some(u)
+        }
+        None => own,
+    };
+    // Pullback camera, then depth tightening exactly as upstream:
+    // translateLocal(0, 0, depthMax + 0.1) from the pullback spot.
+    let pullback_pos = v_sub(snapped, v_scale(input.light_dir, SHADOW_CAM_PULLBACK));
+    let (cam_pos, far_clip, tightened, drange) = match tightening {
+        Some(aabb) => {
+            let view = mat_view(
+                input.light_right,
+                input.light_up,
+                input.light_dir,
+                pullback_pos,
+            );
+            let (dmin, dmax) = depth_range(&view, aabb);
+            let pos = v_sub(pullback_pos, v_scale(input.light_dir, dmax + 0.1));
+            (pos, dmax - dmin + 0.2, true, (dmin, dmax))
+        }
+        None => (
+            pullback_pos,
+            SHADOW_CAM_FAR_UNTIGHTENED,
+            false,
+            (0.0, 0.0),
+        ),
+    };
+    let view = mat_view(input.light_right, input.light_up, input.light_dir, cam_pos);
+    let proj = mat_ortho(-radius, radius, -radius, radius, SHADOW_CAM_NEAR, far_clip)?;
+    let shadow_matrix = mat_mul(
+        &mat_viewport(vp.0, vp.1, vp.2, vp.3),
+        &mat_mul(&proj, &view),
+    );
+    Ok(CascadeFit {
+        center,
+        radius,
+        snapped_center: snapped,
+        ortho_height: radius,
+        near_clip: SHADOW_CAM_NEAR,
+        far_clip,
+        cam_pos,
+        view,
+        proj,
+        shadow_matrix,
+        viewport: vp,
+        projection_compensation: radius,
+        tightened,
+        caster_count: input.casters.len(),
+        depth_range: drange,
+    })
+}
+
+/// All cascades for one directional light + camera: splits from
+/// shadow::split_distances (4 entries), viewports from
+/// cascade_viewports, per-cascade caster lists supplied by caller.
+pub fn fit_all_cascades(
+    base: &CascadeFitInput,
+    num_cascades: i64,
+    camera_near: f64,
+    splits: &Vec<f64>,
+    casters_per_cascade: &Vec<Vec<Aabb>>,
+    union_aabb: Option<Aabb>,
+) -> PcResult<Vec<CascadeFit>> {
+    let viewports = cascade_viewports(num_cascades)?;
+    if splits.len() < num_cascades as usize
+        || casters_per_cascade.len() < num_cascades as usize
+    {
+        return Err(PcError::new("cascade splits/casters shorter than numCascades"));
+    }
+    let mut out: Vec<CascadeFit> = Vec::new();
+    let mut c = 0i64;
+    while c < num_cascades {
+        let mut input = base.clone();
+        input.frustum_near = if c == 0 {
+            camera_near
+        } else {
+            splits[(c - 1) as usize]
+        };
+        input.frustum_far = splits[c as usize];
+        input.viewport = viewports[c as usize];
+        input.casters = casters_per_cascade[c as usize].clone();
+        input.union_aabb = union_aabb;
+        out.push(fit_cascade(&input)?);
+        c += 1;
+    }
+    Ok(out)
+}
+
+/// Directional _shadowMatrixPalette: Float32Array(4 * 16), one
+/// shadow matrix per cascade, zero padded past the cascade count.
+pub fn shadow_matrix_palette(fits: &Vec<CascadeFit>) -> PcResult<Vec<f64>> {
+    if fits.len() > 4 {
+        return Err(PcError::new("more than 4 cascades for shadow palette"));
+    }
+    let mut out: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < 64 {
+        out.push(0.0);
+        i += 1;
+    }
+    let mut c = 0;
+    while c < fits.len() {
+        let mut k = 0;
+        while k < 16 {
+            out[c * 16 + k] = fits[c].shadow_matrix[k];
+            k += 1;
+        }
+        c += 1;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BoundsFit {
+    pub viewport: (f64, f64, f64, f64),
+    pub border_texels: i64,
+    /// Ortho half size after border/texel growth (orthoHeight).
+    pub half_size: f64,
+    pub cam_pos: Vec3,
+    pub near_clip: f64,
+    pub far_clip: f64,
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub shadow_matrix: Mat4,
+    /// halfSize / size: whole-map world half size incl. border.
+    pub projection_compensation: f64,
+    /// Casters kept (casterNear <= bounds far along the light).
+    pub kept_casters: usize,
+    /// Depth range along light dir after caster tightening.
+    pub depth_near: f64,
+    pub depth_far: f64,
+}
+
+/// ShadowRendererDirectional.cullBounds(), CPU part: square map
+/// over the bounds as seen from the light, border texels, centre
+/// snapped to whole texels, depth extended toward the light to
+/// the closest kept caster.
+pub fn fit_shadow_bounds(
+    light_right: Vec3,
+    light_up: Vec3,
+    light_dir: Vec3,
+    bounds: Aabb,
+    shadow_resolution: i64,
+    is_vsm: bool,
+    vsm_blur_size: i64,
+    casters: &Vec<Aabb>,
+) -> PcResult<BoundsFit> {
+    check_camera_basis("light basis", light_right, light_up, light_dir)?;
+    check_aabb("shadow bounds", bounds)?;
+    if shadow_resolution <= 0 || vsm_blur_size < 0 {
+        return Err(PcError::new("shadow bounds resolution/blur invalid"));
+    }
+    let (bounds_center, half_extents) = aabb_center_half(bounds);
+    let mut half_size = project_extent(light_right, half_extents)
+        .max(project_extent(light_up, half_extents))
+        .max(1e-4);
+    let half_depth = project_extent(light_dir, half_extents);
+    let mut x = v_dot(bounds_center, light_right);
+    let mut y = v_dot(bounds_center, light_up);
+    let z = v_dot(bounds_center, light_dir);
+    let border_texels = if is_vsm {
+        BOUNDS_BORDER_TEXELS.max((vsm_blur_size >> 1) + 1)
+    } else {
+        BOUNDS_BORDER_TEXELS
+    };
+    let border = border_texels as f64 / shadow_resolution as f64;
+    let size = 1.0 - 2.0 * border;
+    if size <= 0.0 {
+        return Err(PcError::new("shadow bounds border eats the whole map"));
+    }
+    let viewport = (border, border, size, size);
+    let texels = shadow_resolution as f64 * size;
+    half_size *= texels / (texels - 1.0);
+    let texel_size = 2.0 * half_size / texels;
+    x = (x / texel_size).round() * texel_size;
+    y = (y / texel_size).round() * texel_size;
+    let snapped_center = v_add(
+        v_scale(light_right, x),
+        v_add(v_scale(light_up, y), v_scale(light_dir, z)),
+    );
+    let far = z + half_depth;
+    let mut near = z - half_depth;
+    let mut kept = 0usize;
+    let mut i = 0;
+    while i < casters.len() {
+        check_aabb("caster AABB", casters[i])?;
+        let (cc, ch) = aabb_center_half(casters[i]);
+        let caster_near = v_dot(cc, light_dir) - project_extent(light_dir, ch);
+        if caster_near <= far {
+            kept += 1;
+            if caster_near < near {
+                near = caster_near;
+            }
+        }
+        i += 1;
+    }
+    // translateLocal(0, 0, z - near + 0.1) from the snapped centre.
+    let cam_pos = v_sub(snapped_center, v_scale(light_dir, z - near + 0.1));
+    let far_clip = far - near + 0.2;
+    let view = mat_view(light_right, light_up, light_dir, cam_pos);
+    let proj = mat_ortho(
+        -half_size,
+        half_size,
+        -half_size,
+        half_size,
+        SHADOW_CAM_NEAR,
+        far_clip,
+    )?;
+    let shadow_matrix = mat_mul(
+        &mat_viewport(viewport.0, viewport.1, viewport.2, viewport.3),
+        &mat_mul(&proj, &view),
+    );
+    Ok(BoundsFit {
+        viewport,
+        border_texels,
+        half_size,
+        cam_pos,
+        near_clip: SHADOW_CAM_NEAR,
+        far_clip,
+        view,
+        proj,
+        shadow_matrix,
+        projection_compensation: half_size / size,
+        kept_casters: kept,
+        depth_near: near,
+        depth_far: far,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalShadowCamera {
+    pub fov_deg: f64,
+    pub near_clip: f64,
+    pub far_clip: f64,
+    pub proj: Mat4,
+}
+
+/// Spot shadow camera (shadow-renderer-local cull): fov = twice
+/// the outer cone, near = attenuationEnd/1000, far =
+/// attenuationEnd, aspect 1 (LightCamera.create).
+pub fn spot_shadow_camera(
+    outer_cone_deg: f64,
+    attenuation_end: f64,
+) -> PcResult<LocalShadowCamera> {
+    if !(outer_cone_deg > 0.0 && outer_cone_deg < 90.0)
+        || attenuation_end <= 0.0 || !attenuation_end.is_finite()
+    {
+        return Err(PcError::new("spot shadow camera parameters invalid"));
+    }
+    let near = attenuation_end / 1000.0;
+    Ok(LocalShadowCamera {
+        fov_deg: outer_cone_deg * 2.0,
+        near_clip: near,
+        far_clip: attenuation_end,
+        proj: mat_perspective(
+            outer_cone_deg * 2.0,
+            1.0,
+            near,
+            attenuation_end,
+            false,
+            (0.0, 0.0),
+        )?,
+    })
+}
+
+/// Omni face shadow camera: fov 90, widened in clustered atlas
+/// mode by shadowEdgePixels texels so filtering stays on one
+/// face: atan(1 + (2/tileSize)*edgePixels) * 2 in degrees, where
+/// tileSize = atlasResolution * slotW / 3.
+pub fn omni_shadow_camera(
+    attenuation_end: f64,
+    clustered: bool,
+    atlas_resolution: i64,
+    slot_width: f64,
+    shadow_edge_pixels: f64,
+) -> PcResult<LocalShadowCamera> {
+    if attenuation_end <= 0.0 || !attenuation_end.is_finite() {
+        return Err(PcError::new("omni shadow camera range invalid"));
+    }
+    let fov_deg = if clustered {
+        if atlas_resolution <= 0 || slot_width <= 0.0 || shadow_edge_pixels < 0.0 {
+            return Err(PcError::new("omni clustered atlas parameters invalid"));
+        }
+        let tile_size = atlas_resolution as f64 * slot_width / 3.0;
+        let filter_size = (2.0 / tile_size) * shadow_edge_pixels;
+        (1.0 + filter_size).atan() * RAD_TO_DEG * 2.0
+    } else {
+        90.0
+    };
+    let near = attenuation_end / 1000.0;
+    Ok(LocalShadowCamera {
+        fov_deg,
+        near_clip: near,
+        far_clip: attenuation_end,
+        proj: mat_perspective(fov_deg, 1.0, near, attenuation_end, false, (0.0, 0.0))?,
+    })
+}
+
+/// LightCamera.createShadowCamera clear rules: VSM clears colour
+/// to (0,0,0,0), others (1,1,1,1); depth always cleared, stencil
+/// never; colour buffer cleared only for non-PCF (depth maps).
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowCameraClear {
+    pub clear_color: (f64, f64, f64, f64),
+    pub clear_color_buffer: bool,
+    pub clear_depth_buffer: bool,
+    pub clear_stencil_buffer: bool,
+}
+
+pub fn shadow_camera_clear(shadow_type: ShadowType) -> ShadowCameraClear {
+    let is_pcf = shadow_type.kind() == "PCF1" || shadow_type.kind() == "PCF3"
+        || shadow_type.kind() == "PCF5";
+    ShadowCameraClear {
+        clear_color: if shadow_type.is_vsm() {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            (1.0, 1.0, 1.0, 1.0)
+        },
+        clear_color_buffer: !is_pcf,
+        clear_depth_buffer: true,
+        clear_stencil_buffer: false,
+    }
+}
+
+/// Normalised atlas rect -> pixel rect at an atlas resolution
+/// (rounded, as a GPU viewport/scissor would take it).
+pub fn atlas_pixel_rect(
+    rect: AtlasRect,
+    atlas_resolution: i64,
+) -> PcResult<(i64, i64, i64, i64)> {
+    if atlas_resolution <= 0 || rect.w < 0.0 || rect.h < 0.0 {
+        return Err(PcError::new("atlas pixel rect parameters invalid"));
+    }
+    let r = atlas_resolution as f64;
+    Ok((
+        (rect.x * r).round() as i64,
+        (rect.y * r).round() as i64,
+        (rect.w * r).round() as i64,
+        (rect.h * r).round() as i64,
+    ))
+}
+
+/// Omni six face pixel rects inside an atlas slot (3x3 sub-grid,
+/// atlas::cube_face_rect), in face order.
+pub fn omni_face_pixel_rects(
+    slot: AtlasRect,
+    atlas_resolution: i64,
+) -> PcResult<Vec<(i64, i64, i64, i64)>> {
+    let mut out: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let mut face = 0;
+    while face < 6 {
+        out.push(atlas_pixel_rect(
+            cube_face_rect(slot, face)?,
+            atlas_resolution,
+        )?);
+        face += 1;
+    }
+    Ok(out)
+}
+
+/// Spot viewport pixel rect (slot inset by 4/resolution a side).
+pub fn spot_pixel_rect(
+    slot: AtlasRect,
+    atlas_resolution: i64,
+) -> PcResult<(i64, i64, i64, i64)> {
+    atlas_pixel_rect(spot_viewport_rect(slot, atlas_resolution)?, atlas_resolution)
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+fn base_input() -> CascadeFitInput {
+    CascadeFitInput {
+        light_right: (1.0, 0.0, 0.0),
+        light_up: (0.0, 0.0, -1.0),
+        light_dir: (0.0, -1.0, 0.0),
+        cam_pos: (0.0, 0.0, 0.0),
+        cam_right: (1.0, 0.0, 0.0),
+        cam_up: (0.0, 1.0, 0.0),
+        cam_forward: (0.0, 0.0, -1.0),
+        fov_deg: 90.0,
+        aspect: 1.0,
+        horizontal_fov: false,
+        projection_offset: (0.0, 0.0),
+        frustum_near: 1.0,
+        frustum_far: 11.0,
+        shadow_resolution: 1024,
+        viewport: (0.0, 0.0, 1.0, 1.0),
+        casters: Vec::new(),
+        union_aabb: None,
+    }
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // Slice near=1 far=11 fov90 aspect1 looking -Z: corners centre
+    // (0,0,-6), far corner offset (11,11,5) -> radius sqrt(267).
+    let mut input = base_input();
+    let fit = fit_cascade(&input)?;
+    if !close(fit.center.2, -6.0, 1e-9)
+        || !close(fit.radius, 267.0f64.sqrt(), 1e-9)
+        || fit.tightened || fit.far_clip != SHADOW_CAM_FAR_UNTIGHTENED
+        || fit.near_clip != SHADOW_CAM_NEAR
+    {
+        return Err(PcError::new("selftest: untightened cascade fit wrong"));
+    }
+    // snapped centre is a whole number of texels along light axes:
+    // texel = 2*radius/(0.25*res)... sizeRatio = 256/radius, snap
+    // quantum 1/sizeRatio; snapped up/right components are exact
+    // multiples (ceil), dir component untouched.
+    let quantum = fit.radius / 256.0;
+    let up_q = fit.snapped_center.2 / quantum;
+    if !close(up_q, up_q.round(), 1e-6)
+        || !close(fit.snapped_center.1, 0.0, 1e-9)
+    {
+        return Err(PcError::new("selftest: cascade texel snap wrong"));
+    }
+    passed += 1;
+    // With a caster box y in [-2, 2] (light dir -Y): depth range
+    // along light = 4, far_clip = 4.2, camera sits 0.1 before the
+    // caster near face: cam y = 2 + 0.1.
+    input.casters = vec![((-1.0, -2.0, -7.0), (1.0, 2.0, -5.0))];
+    let fit2 = fit_cascade(&input)?;
+    if !fit2.tightened || !close(fit2.far_clip, 4.2, 1e-6)
+        || !close(fit2.cam_pos.1, 2.1, 1e-6)
+        || fit2.caster_count != 1
+    {
+        return Err(PcError::new("selftest: tightened cascade fit wrong"));
+    }
+    // shadow matrix maps snapped centre to viewport centre UV.
+    let uv = crate::exec_math::mat_transform_point_w(
+        &fit2.shadow_matrix,
+        fit2.snapped_center,
+    )?;
+    if !close(uv.0, 0.5, 1e-9) || !close(uv.1, 0.5, 1e-9) {
+        return Err(PcError::new("selftest: shadow matrix centre UV wrong"));
+    }
+    passed += 1;
+    // PCSS union tightens a caster-less cascade; palette pads zero.
+    let mut input3 = base_input();
+    input3.union_aabb = Some(((-1.0, -2.0, -7.0), (1.0, 2.0, -5.0)));
+    let fit3 = fit_cascade(&input3)?;
+    if !fit3.tightened || !close(fit3.far_clip, 4.2, 1e-6) {
+        return Err(PcError::new("selftest: PCSS union tightening wrong"));
+    }
+    let splits = vec![5.0, 11.0, 11.0, 11.0];
+    let casters: Vec<Vec<Aabb>> = vec![Vec::new(), Vec::new()];
+    let fits = fit_all_cascades(&base_input(), 2, 1.0, &splits, &casters, None)?;
+    let palette = shadow_matrix_palette(&fits)?;
+    if fits.len() != 2 || fits[1].viewport != (0.0, 0.5, 0.5, 0.5)
+        || palette.len() != 64 || palette[63] != 0.0
+        || palette[0] != fits[0].shadow_matrix[0]
+    {
+        return Err(PcError::new("selftest: cascade palette wrong"));
+    }
+    passed += 1;
+    // Shadow bounds: box half (5,1,5) at origin, light down -Y,
+    // res 1024: border 2, size 1-4/1024, halfSize 5 grown by
+    // texels/(texels-1); caster above bounds extends near.
+    let bounds = ((-5.0, -1.0, -5.0), (5.0, 1.0, 5.0));
+    let casters2 = vec![
+        ((-1.0, 3.0, -1.0), (1.0, 4.0, 1.0)),
+        ((-1.0, -9.0, -1.0), (1.0, -8.0, 1.0)),
+    ];
+    let bf = fit_shadow_bounds(
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, -1.0),
+        (0.0, -1.0, 0.0),
+        bounds,
+        1024,
+        false,
+        VSM_BLUR_SIZE_DEFAULT,
+        &casters2,
+    )?;
+    // depth along -Y: bounds z-range in light space near=-1 far=1;
+    // kept caster y 3..4 -> casterNear=-4; behind caster dropped.
+    if bf.border_texels != 2 || bf.kept_casters != 1
+        || !close(bf.depth_near, -4.0, 1e-9) || !close(bf.depth_far, 1.0, 1e-9)
+        || !close(bf.far_clip, 5.2, 1e-9)
+        || !close(bf.viewport.0, 2.0 / 1024.0, 1e-12)
+        || bf.projection_compensation <= bf.half_size
+    {
+        return Err(PcError::new("selftest: shadow bounds fit wrong"));
+    }
+    // VSM border: max(2, (11>>1)+1) = 6.
+    let bf2 = fit_shadow_bounds(
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, -1.0),
+        (0.0, -1.0, 0.0),
+        bounds,
+        1024,
+        true,
+        VSM_BLUR_SIZE_DEFAULT,
+        &Vec::new(),
+    )?;
+    if bf2.border_texels != 6 {
+        return Err(PcError::new("selftest: VSM bounds border wrong"));
+    }
+    passed += 1;
+    // Local cameras: spot fov/near/far; omni clustered fov > 90.
+    let spot = spot_shadow_camera(30.0, 20.0)?;
+    let omni = omni_shadow_camera(20.0, false, 2048, 0.25, 3.0)?;
+    let omni_c = omni_shadow_camera(20.0, true, 2048, 0.25, 3.0)?;
+    if spot.fov_deg != 60.0 || !close(spot.near_clip, 0.02, 1e-12)
+        || omni.fov_deg != 90.0 || !(omni_c.fov_deg > 90.0 && omni_c.fov_deg < 92.0)
+    {
+        return Err(PcError::new("selftest: local shadow cameras wrong"));
+    }
+    passed += 1;
+    // Clear rules + atlas pixel rects.
+    let pcf = shadow_camera_clear(ShadowType::Pcf3_32f);
+    let vsm = shadow_camera_clear(ShadowType::Vsm32f);
+    if pcf.clear_color_buffer || pcf.clear_color != (1.0, 1.0, 1.0, 1.0)
+        || !vsm.clear_color_buffer || vsm.clear_color != (0.0, 0.0, 0.0, 0.0)
+        || !pcf.clear_depth_buffer || pcf.clear_stencil_buffer
+    {
+        return Err(PcError::new("selftest: shadow camera clear wrong"));
+    }
+    let slot = AtlasRect { x: 0.0, y: 0.0, w: 0.5, h: 0.5 };
+    let faces = omni_face_pixel_rects(slot, 2048)?;
+    let spot_px = spot_pixel_rect(slot, 2048)?;
+    if faces.len() != 6 || faces[0] != (0, 0, 341, 341)
+        || spot_px.0 != 4 || spot_px.2 != 1016
+    {
+        return Err(PcError::new("selftest: atlas pixel rects wrong"));
+    }
+    passed += 1;
+    // Negative probes.
+    let mut bad = base_input();
+    bad.light_dir = (0.0, 1.0, 0.0);
+    if fit_cascade(&bad).is_ok() {
+        return Err(PcError::new("selftest: mirrored light basis accepted"));
+    }
+    bad = base_input();
+    bad.casters = vec![((1.0, 0.0, 0.0), (0.0, 1.0, 1.0))];
+    if fit_cascade(&bad).is_ok()
+        || spot_shadow_camera(95.0, 20.0).is_ok()
+        || omni_shadow_camera(0.0, false, 2048, 0.25, 3.0).is_ok()
+        || fit_shadow_bounds(
+            (1.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0),
+            (0.0, -1.0, 0.0),
+            bounds,
+            4,
+            false,
+            11,
+            &Vec::new(),
+        )
+        .is_ok()
+    {
+        return Err(PcError::new("selftest: cascade_fit accepted bad input"));
+    }
+    passed += 1;
+    Ok(passed)
+}

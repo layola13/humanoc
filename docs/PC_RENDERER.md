@@ -145,3 +145,45 @@ PCSS、culler 视锥裁剪、picker、envAtlas/planar 的 GPU 生成与
 hb_cli 全量构建被他线未提交的 `hb_pc_post`（passes.rt 重复
 声明）挡住，非本 crate 问题；本 crate 独立 harness 绿。
 文件行数：layer 736 / shadow 515 / env_planar 450，均 ≤1000。
+
+## 执行计划深化轮（2026-12-31 线 4 第三节）
+
+组织/布局面之上补 CPU 真算的执行计划面：能算的矩阵、打包、
+计划全部真求值 + 探针，GPU 部分（shadow map 渲染、env
+reproject 烘焙、planar 镜像场景渲染、uniform 上传）loud
+blocked 登记，不冒充运行。bob traced 仍是唯一验收。对照
+上游 `shadow-renderer-{directional,local}.js`、
+`shadow-renderer.js` dispatchUniforms、`light-camera.js`、
+`lighting/{lights-buffer,light-slot-uniforms}.js`、`light.js`
+clustered flags/data/bias、`graphics/env-lighting.js`、
+shader chunk `common/frag/{encode,decode,envAtlas,spherical,
+envProc}.js`、`lit/frag/{reflectionEnv,cubeMapProject,
+reflectionPlanar}.js`、`core/math/{mat4,float-packing}.js`。
+
+| hb_pc_renderer | 内容 |
+|---|---|
+| `exec_math.rt` | Vec3/Mat4（列主序 [f64;16]，mul 序与 transformPoint 不除 w 照上游，除 w 版另名）；ortho/frustum/perspective/viewport/view/reflection 矩阵、frustum corners（上游角序）、AABB union/projectExtent/depthRange、camera basis 正交门控（镜像 basis 大声失败） |
+| `cascade_fit.rt` | cascade 拟合真算：frustum 切片包围球中心/半径、texel snap（照抄上游 x↔up/y↔right 配对）、caster AABB union 深度收紧（pullback 1e6 → translateLocal 语义、far=range+0.2）、PCSS 跨 cascade union 收紧、无 caster 时 tightened=false 保上游远置相机（far 2e6）如实报告；fit_all_cascades（splits+viewports 接线）、shadowMatrixPalette（4×16 零填充）；shadow bounds 拟合（border texels、VSM border max(2,blur/2+1)、texel snap、caster near 收紧、projectionCompensation）；spot/omni local shadow camera（fov/near/far、clustered omni 边缘扩 fov）；shadow camera clear 规则；atlas slot/omni face/spot viewport 像素 rect |
+| `reflection_exec.rt` | env 烘焙计划：lighting source（格式按 half/float renderable caps、mip 级数）+ 13 区 atlas 步序（分布/样本/specularPower/seam/每步 texel×samples 成本、每步 gpu_blocked=true）；prefiltered atlas 计划（10 级 mip、reflection 拷 sources[1..len-1]——6 源只拷 5 级照上游、legacy ambient）；RGBP 编解码真算 + 8bit 量化往返误差（>64 钳制如实报大误差）；spherical UV、atlas mapUv seam 内缩、roughness/shiny rect、gloss→level 采样计划；processEnvironment（skyboxIntensity 只缩放 scene env 两路、planar 不过此钮，welcome 0.25/car 2.6 探针）；CUBEPROJ_BOX 射线-AABB 真算（car 房间盒探针）；planar 镜像相机（pos/basis 镜像、winding_flip 登记）+ Lengyel 斜裁剪投影（平面点 NDC z=-1 探针；上游 planar 脚本不在本地树内，斜裁剪为我方执行计划非上游抄录，见 PLAYCANVAS_REFLECTION_ANALYSIS §7）+ planarReflectionMatrix、投影 UV（+reflDir×0.2、grab-screen UV、WebGPU y 翻转旗）、mip lod（welcome gloss 0.93@854 ≈0.68）、bicubic B-spline 权重 |
+| `uniform_pack.rt` | float2Half/ half2float（RNE，含 denormal/溢出/NaN；f64 算术实现，与上游 f32 双重舍入差异登记）；clustered flags 常量位（spot30/shape29-28/falloff27/cookie 通道26-23/dynamic22/lightmapped21）+ 动态 shadow/cookie 强度字节；clusteredData16（颜色/100 half、锥角 0.99 收缩 versine 混合编码）+ u32 打包；_getUniformBiasValues 三型规则；lights-buffer 行打包（9 texel×4 word，position/range、direction/flags、color/angles/bias、spot proj 矩阵、omni atlas viewport z/3、area 半轴、不支持 area 形状清 shape 位）；slot uniform 格式表（appendFormats 序、palette MAT4×4）+ 方向光 slot 值（shadowParams、cascade distances/bounds 1e30、blend=1-cascadeBlend、PCSS camera/cascade params、search area）+ local shadowParams |
+
+偏差登记：非正交 basis、反转 caster AABB、box 投影射线未命中、
+planar 零法线、锥角非法、未知 cookie 通道——大声失败（上游多
+静默/NaN/Inf）；lights-buffer 行未写 word 为 0（上游复用行留
+stale 数据）；mat_reflection 的 distance 用 n·x=d 约定（上游
+setReflection 为 n·x+d=0，符号差已在代码注明）。
+仍 blocked（GPU/bob 无对应面）：shadow map 实际渲染与 caster
+裁剪执行、VSM blur、PCSS 过滤、env reproject 烘焙、planar
+镜像场景渲染与 mip 生成、uniform/texture 上传与 lit shader
+采样、culler 视锥裁剪、picker。
+
+自测：独立 harness（预编译 std `.rti` 根，`rattle build
+--unproved`，harness 在 build/line4-harness 不入仓）
+`hb_pc_renderer::selftest()` 51→**81 项全过**（新增
+exec_math 6 / cascade_fit 7 / reflection_exec 9 /
+uniform_pack 8，含负向探针与数值探针：cascade 半径 √267、
+深度收紧 far 4.2、bounds border、斜裁剪平面 z=-1、RGBP
+往返、half 已知值）。文件行数：exec_math 519 / cascade_fit
+743 / reflection_exec 840 / uniform_pack 876，均 ≤1000。
+未碰 tools/build.ml 与 hb_cli 注册（线1 独占）；新模块经
+lib.rt 汇总，hb_cli 自测数随其接线自动并入。
