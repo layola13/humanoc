@@ -16,8 +16,8 @@
 
 | 上游例 | 文件 | 行 | humanoc 落点 | 状态 |
 |---|---:|---:|---|---|
-| camera-frame/ambient-occlusion | 4 | 380 | — | 未映射（SSAO 形态 hb_gpu 有，未建例） |
-| camera-frame/anti-aliasing | 4 | 365 | — | 未映射（TAA 形态有，未建例） |
+| camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
+| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 线6认领建第4例（2026-12-31，与线7第5例 taa 不同例；pbr-house/playcanvas-cube 真 GLB pinned fetch 校验不进仓，TAA/SMAA 形态有） |
 | camera-frame/auto-exposure | 4 | 464 | — | 未映射 |
 | camera-frame/custom-compose-shader | 4 | 341 | — | 未映射 |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
