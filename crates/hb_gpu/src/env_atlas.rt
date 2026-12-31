@@ -1,0 +1,515 @@
+// hb_gpu::env_atlas — true env atlas RGBP sampling data
+// (line6, 2026-12-31): the PlayCanvas envAtlas shape
+// (docs/PLAYCANVAS_REFLECTION_ANALYSIS.md section 1) as
+// our own baked asset, replacing per-pixel procedural
+// studio evaluation in the package fragment. One
+// 512x512 RGBA8 texture carries three prefiltered
+// equirect regions, sampled with clamp + linear, no
+// hardware mipmaps (the regions are the mip chain):
+//
+//   shiny chain    diagonal 512x256 @(0,0) halving to
+//                  16x8 @(496,496), 6 levels: sharp
+//                  specular environment.
+//   roughness chain left column x=0, 256x128 @(0,256)
+//                  halving down to 8x4 @(0,504), 6
+//                  levels: GGX-prefiltered specular,
+//                  level = roughness * 5, adjacent
+//                  levels mixed (reflectionEnv shape).
+//   ambient        64x32 @(128,384): cosine-weighted
+//                  irradiance along the normal.
+//
+// Texels are RGBP-encoded HDR (decodeRGBP shape):
+//   decode: c = (rgb * (8 - 7*a))^2
+//   encode: f = clamp(sqrt(max(c)), 1, 8),
+//           a = (8 - f) / 7, rgb = sqrt(c) / f
+// so radiance up to 64 fits RGBA8; the baked studio
+// peaks ~25 (selftest pins the headroom, loud if the
+// distribution ever outgrows the encoding).
+//
+// The atlas content is baked at startup from our own
+// registered studio distribution (env_ibl::studio_env /
+// studio_irradiance, the v2 showroom calibration) --
+// no upstream atlas asset is used (analysis doc:
+// analyse only, never copy assets). Baking moves the
+// procedural evaluation from per-pixel shader math to
+// a one-time CPU prefilter: each roughness level is
+// the studio sampled at that level's roughness
+// (level/5), the shiny chain at roughness 0.03, the
+// ambient region the studio irradiance. The fragment
+// then does true texture sampling + RGBP decode
+// (package_shader header; env_atlas_gpu binds it at
+// set0 binding4), and this module's CPU sampler is
+// the formula-for-formula mirror package_verify and
+// the selftest judge against.
+//
+// Direction -> equirect UV follows the upstream
+// convention (x flipped, then spherical): u =
+// atan2(-x, z) / (2*pi) + 0.5, v = 0.5 -
+// asin(y) / pi, so a future file atlas in upstream
+// layout samples correctly. Each region is sampled
+// with a 1-texel seam inset (upstream envAtlas
+// shape) so linear filtering never bleeds across
+// region borders; u wraps inside the region
+// (equirect seam), v clamps.
+//
+// Registered residuals: shiny-chain derivative mip
+// (upstream calcReflection ilevel==0 screen-space
+// footprint) is not implemented -- near-mirror
+// roughness mixes shiny level0 with roughness level1
+// by level fraction, so distant sharp reflections
+// can alias where upstream would blur; the bake
+// source is the analytic studio distribution, not a
+// captured room (welcome/car registered atlases
+// share it until per-scene captures land); file-form
+// envAtlas (.png/.jpg) has no decoder yet and is
+// refused loudly at consume, never silently
+// approximated. bob traced remains sole acceptance
+// truth; this only shapes the fast frame.
+
+use crate::env_ibl::{studio_env, studio_irradiance};
+
+/// Atlas edge (upstream envAtlas size, pinned).
+pub const ATLAS_SIZE: u32 = 512;
+/// Descriptor binding of the atlas sampler (set0).
+/// 0/1 are MVP/scene uniform, 2/3 are planar map /
+/// shadow atlas + their uniforms in the passes that
+/// carry them; 4 is free in every package pass.
+pub const ENV_ATLAS_BINDING: u32 = 4;
+/// Roughness levels in the prefilter chain (0..=5).
+pub const ATLAS_LEVELS: u32 = 6;
+
+/// One equirect region inside the atlas (texels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Shiny chain rects, level 0..5 (diagonal).
+pub const SHINY_RECTS: [AtlasRect; 6] = [
+    AtlasRect { x: 0, y: 0, w: 512, h: 256 },
+    AtlasRect { x: 256, y: 256, w: 256, h: 128 },
+    AtlasRect { x: 384, y: 384, w: 128, h: 64 },
+    AtlasRect { x: 448, y: 448, w: 64, h: 32 },
+    AtlasRect { x: 480, y: 480, w: 32, h: 16 },
+    AtlasRect { x: 496, y: 496, w: 16, h: 8 },
+];
+/// Roughness chain rects, level 0..5 (left column).
+pub const ROUGH_RECTS: [AtlasRect; 6] = [
+    AtlasRect { x: 0, y: 256, w: 256, h: 128 },
+    AtlasRect { x: 0, y: 384, w: 128, h: 64 },
+    AtlasRect { x: 0, y: 448, w: 64, h: 32 },
+    AtlasRect { x: 0, y: 480, w: 32, h: 16 },
+    AtlasRect { x: 0, y: 496, w: 16, h: 8 },
+    AtlasRect { x: 0, y: 504, w: 8, h: 4 },
+];
+/// Ambient irradiance rect.
+pub const AMBIENT_RECT: AtlasRect =
+    AtlasRect { x: 128, y: 384, w: 64, h: 32 };
+
+fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn maxf(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+fn absf(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// RGBP decode of one normalized texel (header).
+pub fn decode_rgbp(texel: [f32; 4]) -> [f32; 3] {
+    let f = 8.0 - 7.0 * texel[3];
+    let r = texel[0] * f;
+    let g = texel[1] * f;
+    let b = texel[2] * f;
+    [r * r, g * g, b * b]
+}
+
+/// RGBP encode of linear HDR radiance to RGBA8.
+/// Radiance above 64 saturates (bake selftest pins
+/// the studio distribution below that ceiling).
+pub fn encode_rgbp(c: [f32; 3]) -> [u8; 4] {
+    let m = maxf(maxf(c[0], c[1]), maxf(c[2], 0.0));
+    let f = clampf(m.sqrt(), 1.0, 8.0);
+    let a = (8.0 - f) / 7.0;
+    let q = |v: f32| -> u8 {
+        let s = clampf(maxf(v, 0.0).sqrt() / f, 0.0, 1.0);
+        (s * 255.0 + 0.5) as u8
+    };
+    [q(c[0]), q(c[1]), q(c[2]), (a * 255.0 + 0.5) as u8]
+}
+
+/// Direction (unit, Y-up world) -> equirect UV in
+/// [0,1]^2, upstream convention (header). atan2/asin
+/// via std math; the SPIR-V block uses GLSL.std.450
+/// Atan2/Asin with the same constants.
+pub fn dir_to_uv(dir: [f32; 3]) -> [f32; 2] {
+    let u = (-dir[0]).atan2(dir[2]) / 6.2831855 + 0.5;
+    let v = 0.5 - clampf(dir[1], -1.0, 1.0).asin() / 3.1415927;
+    [u, v]
+}
+
+/// Inverse of dir_to_uv at a region texel centre,
+/// for baking.
+fn uv_to_dir(u: f32, v: f32) -> [f32; 3] {
+    let theta = (u - 0.5) * 6.2831855;
+    let phi = (0.5 - v) * 3.1415927;
+    let cy = phi.cos();
+    [-theta.sin() * cy, phi.sin(), theta.cos() * cy]
+}
+
+/// The baked atlas: RGBA8 RGBP texels, row-major,
+/// ATLAS_SIZE^2. Baked once per process by callers
+/// that need it (GPU upload + CPU mirror share the
+/// same bytes, so they cannot drift).
+#[derive(Drop, Clone, Debug)]
+pub struct EnvAtlas {
+    pub rgba: Vec<u8>,
+}
+
+fn bake_region(
+    rgba: &mut [u8],
+    rect: AtlasRect,
+    rough: f32,
+    ambient: bool,
+) {
+    let mut ty = 0u32;
+    while ty < rect.h {
+        let v = (ty as f32 + 0.5) / rect.h as f32;
+        let mut tx = 0u32;
+        while tx < rect.w {
+            let u = (tx as f32 + 0.5) / rect.w as f32;
+            let dir = uv_to_dir(u, v);
+            let c = if ambient {
+                studio_irradiance(dir)
+            } else {
+                studio_env(dir, rough)
+            };
+            let texel = encode_rgbp(c);
+            let off = (((rect.y + ty) * ATLAS_SIZE
+                + rect.x + tx) * 4) as usize;
+            rgba[off] = texel[0];
+            rgba[off + 1] = texel[1];
+            rgba[off + 2] = texel[2];
+            rgba[off + 3] = texel[3];
+            tx += 1;
+        }
+        ty += 1;
+    }
+}
+
+/// Bake the registered studio distribution into the
+/// atlas layout (header). Deterministic: same bytes
+/// every run, no RNG. Unused atlas area (between
+/// regions) stays zero -- sampling never reaches it
+/// (seam inset), and a stray sample reads black
+/// rather than a neighbouring region.
+pub fn bake_env_atlas() -> EnvAtlas {
+    let mut rgba = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
+    let mut level = 0usize;
+    while level < 6 {
+        bake_region(&mut rgba, SHINY_RECTS[level], 0.03, false);
+        bake_region(
+            &mut rgba,
+            ROUGH_RECTS[level],
+            level as f32 / 5.0,
+            false,
+        );
+        level += 1;
+    }
+    bake_region(&mut rgba, AMBIENT_RECT, 1.0, true);
+    EnvAtlas { rgba }
+}
+
+impl EnvAtlas {
+    fn texel(&self, x: u32, y: u32) -> [f32; 4] {
+        let off = ((y * ATLAS_SIZE + x) * 4) as usize;
+        [
+            self.rgba[off] as f32 / 255.0,
+            self.rgba[off + 1] as f32 / 255.0,
+            self.rgba[off + 2] as f32 / 255.0,
+            self.rgba[off + 3] as f32 / 255.0,
+        ]
+    }
+
+    /// Bilinear RGBP sample of one region at equirect
+    /// UV, 1-texel seam inset, u wrap / v clamp
+    /// (header). Mirrors the fragment's texture()
+    /// with clamp+linear on the same rect math; the
+    /// GPU filters in encoded space then decodes,
+    /// this mirror does the same order.
+    pub fn sample_region(
+        &self,
+        rect: AtlasRect,
+        uv: [f32; 2],
+    ) -> [f32; 3] {
+        // Seam inset: shrink the sampled rect by one
+        // texel on every side (upstream envAtlas).
+        let inset_u = 1.0 / rect.w as f32;
+        let inset_v = 1.0 / rect.h as f32;
+        let su = inset_u + uv[0] * (1.0 - 2.0 * inset_u);
+        let sv = inset_v + uv[1] * (1.0 - 2.0 * inset_v);
+        // Texel-space position, centres at +0.5.
+        let px = su * rect.w as f32 - 0.5;
+        let py = sv * rect.h as f32 - 0.5;
+        let x0 = px.floor();
+        let y0 = py.floor();
+        let fx = px - x0;
+        let fy = py - y0;
+        let wrap_x = |x: f32| -> u32 {
+            let w = rect.w as i32;
+            let mut xi = x as i32 % w;
+            if xi < 0 {
+                xi += w;
+            }
+            rect.x + xi as u32
+        };
+        let clamp_y = |y: f32| -> u32 {
+            let yi = clampf(y, 0.0, (rect.h - 1) as f32);
+            rect.y + yi as u32
+        };
+        let c00 = self.texel(wrap_x(x0), clamp_y(y0));
+        let c10 = self.texel(wrap_x(x0 + 1.0), clamp_y(y0));
+        let c01 = self.texel(wrap_x(x0), clamp_y(y0 + 1.0));
+        let c11 = self.texel(wrap_x(x0 + 1.0), clamp_y(y0 + 1.0));
+        let mut enc = [0.0f32; 4];
+        let mut c = 0;
+        while c < 4 {
+            enc[c] = (c00[c] * (1.0 - fx) + c10[c] * fx)
+                * (1.0 - fy)
+                + (c01[c] * (1.0 - fx) + c11[c] * fx) * fy;
+            c += 1;
+        }
+        decode_rgbp(enc)
+    }
+
+    /// Specular env radiance in `dir` at `rough`:
+    /// level = rough*5, shiny/roughness chain mix
+    /// (header; reflectionEnv shape without the
+    /// derivative-mip term, registered).
+    pub fn sample_spec(
+        &self,
+        dir: [f32; 3],
+        rough: f32,
+    ) -> [f32; 3] {
+        let uv = dir_to_uv(dir);
+        let level = clampf(rough, 0.0, 1.0) * 5.0;
+        let ilevel = level.floor() as usize;
+        let frac = level - ilevel as f32;
+        let lo = if ilevel == 0 {
+            self.sample_region(SHINY_RECTS[0], uv)
+        } else {
+            self.sample_region(ROUGH_RECTS[ilevel], uv)
+        };
+        if frac <= 0.0 {
+            return lo;
+        }
+        let hi_level = if ilevel + 1 > 5 { 5 } else { ilevel + 1 };
+        let hi = self.sample_region(ROUGH_RECTS[hi_level], uv);
+        [
+            lo[0] + (hi[0] - lo[0]) * frac,
+            lo[1] + (hi[1] - lo[1]) * frac,
+            lo[2] + (hi[2] - lo[2]) * frac,
+        ]
+    }
+
+    /// Diffuse irradiance along `n` from the ambient
+    /// region (upstream ambient chunk shape).
+    pub fn sample_ambient(&self, n: [f32; 3]) -> [f32; 3] {
+        self.sample_region(AMBIENT_RECT, dir_to_uv(n))
+    }
+}
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu env atlas selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    absf(a - b) < eps
+}
+
+pub fn selftest() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // Layout: every region inside the atlas, shiny
+    // and roughness chains disjoint from ambient,
+    // binding registered free (header).
+    let mut inside = true;
+    let mut i = 0;
+    while i < 6 {
+        let s = SHINY_RECTS[i];
+        let r = ROUGH_RECTS[i];
+        inside = inside
+            && s.x + s.w <= ATLAS_SIZE && s.y + s.h <= ATLAS_SIZE
+            && r.x + r.w <= ATLAS_SIZE && r.y + r.h <= ATLAS_SIZE
+            && s.w == 2 * s.h && r.w == 2 * r.h;
+        i += 1;
+    }
+    check(
+        inside
+            && AMBIENT_RECT.x + AMBIENT_RECT.w <= ATLAS_SIZE
+            && AMBIENT_RECT.y + AMBIENT_RECT.h <= ATLAS_SIZE
+            && ENV_ATLAS_BINDING == 4,
+        "atlas layout inside 512",
+    )?;
+    n += 1;
+
+    // RGBP roundtrip across the radiance range the
+    // studio uses (dark floor to panel peak), plus
+    // the 64 ceiling saturating, never wrapping.
+    let cases: [[f32; 3]; 5] = [
+        [0.05, 0.04, 0.03],
+        [0.8, 0.78, 0.75],
+        [4.2, 3.65, 2.9],
+        [16.0, 15.0, 13.0],
+        [25.0, 12.0, 3.0],
+    ];
+    let mut rt_ok = true;
+    let mut ci = 0;
+    while ci < cases.len() {
+        let enc = encode_rgbp(cases[ci]);
+        let dec = decode_rgbp([
+            enc[0] as f32 / 255.0,
+            enc[1] as f32 / 255.0,
+            enc[2] as f32 / 255.0,
+            enc[3] as f32 / 255.0,
+        ]);
+        let mut c = 0;
+        while c < 3 {
+            let want = cases[ci][c];
+            // 8-bit RGBP: relative error grows in the
+            // dark; pin 6% + 0.01 absolute.
+            rt_ok = rt_ok
+                && absf(dec[c] - want) <= want * 0.06 + 0.01;
+            c += 1;
+        }
+        ci += 1;
+    }
+    let sat = encode_rgbp([200.0, 100.0, 50.0]);
+    let sat_dec = decode_rgbp([
+        sat[0] as f32 / 255.0,
+        sat[1] as f32 / 255.0,
+        sat[2] as f32 / 255.0,
+        sat[3] as f32 / 255.0,
+    ]);
+    check(
+        rt_ok && sat_dec[0] <= 64.5 && sat_dec[0] > 60.0,
+        "rgbp roundtrip + saturation ceiling",
+    )?;
+    n += 1;
+
+    // Direction/UV roundtrip (bake/sample inverse).
+    let dirs: [[f32; 3]; 4] = [
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.6, -0.3, -0.74],
+        [-0.4993, 0.7789, 0.3795],
+    ];
+    let mut uv_ok = true;
+    let mut di = 0;
+    while di < dirs.len() {
+        let d = dirs[di];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let dn = [d[0] / len, d[1] / len, d[2] / len];
+        let uv = dir_to_uv(dn);
+        let back = uv_to_dir(uv[0], uv[1]);
+        uv_ok = uv_ok
+            && near(back[0], dn[0], 0.01)
+            && near(back[1], dn[1], 0.01)
+            && near(back[2], dn[2], 0.01);
+        di += 1;
+    }
+    check(uv_ok, "dir/uv roundtrip")?;
+    n += 1;
+
+    // Bake + sample vs the analytic studio: panel
+    // direction reads panel radiance at low roughness
+    // (quantization + bilinear only), opposite reads
+    // dark, roughness dims the peak monotonically.
+    let atlas = bake_env_atlas();
+    let panel = crate::env_ibl::ENV_PANEL1_DIR;
+    let sharp = atlas.sample_spec(panel, 0.05);
+    let analytic = studio_env(panel, 0.05);
+    let away = atlas.sample_spec([0.4993, -0.7789, -0.3795], 0.05);
+    check(
+        absf(sharp[0] - analytic[0]) <= analytic[0] * 0.12
+            && sharp[0] > 12.0 && away[0] < 1.6,
+        "baked panel vs analytic studio",
+    )?;
+    n += 1;
+
+    let mut prev = 1.0e9f32;
+    let mut mono = true;
+    let mut ri = 0;
+    while ri <= 5 {
+        let rough = ri as f32 / 5.0;
+        let peak = atlas.sample_spec(panel, rough)[0];
+        mono = mono && peak < prev;
+        prev = peak;
+        ri += 1;
+    }
+    check(mono, "roughness chain peak monotonic")?;
+    n += 1;
+
+    // Ambient region: up > front > down, matching the
+    // analytic irradiance ordering and scale.
+    let irr_up = atlas.sample_ambient([0.0, 1.0, 0.0]);
+    let irr_front = atlas.sample_ambient([0.0, 0.0, 1.0]);
+    let irr_down = atlas.sample_ambient([0.0, -1.0, 0.0]);
+    let ana_up = studio_irradiance([0.0, 1.0, 0.0]);
+    check(
+        irr_up[0] > irr_front[0]
+            && irr_front[0] > irr_down[0]
+            && absf(irr_up[0] - ana_up[0]) <= ana_up[0] * 0.15,
+        "ambient region ordering/scale",
+    )?;
+    n += 1;
+
+    // Seam: sampling just either side of the u=0/1
+    // wrap agrees (no black seam stripe), and the
+    // bake is deterministic byte-for-byte.
+    let seam_a = atlas.sample_spec(
+        uv_to_dir(0.001, 0.4), 0.2,
+    );
+    let seam_b = atlas.sample_spec(
+        uv_to_dir(0.999, 0.4), 0.2,
+    );
+    let atlas2 = bake_env_atlas();
+    check(
+        absf(seam_a[0] - seam_b[0]) <= seam_a[0] * 0.25 + 0.05
+            && atlas.rgba == atlas2.rgba,
+        "equirect seam + deterministic bake",
+    )?;
+    n += 1;
+
+    // Encoding headroom: no baked texel saturates
+    // (alpha 0 = factor 8 = radiance at the 64
+    // ceiling); the distribution must stay under it.
+    let mut saturated = 0usize;
+    let mut ti = 0usize;
+    while ti < atlas.rgba.len() {
+        if atlas.rgba[ti + 3] == 0 && atlas.rgba[ti] == 255 {
+            saturated += 1;
+        }
+        ti += 4;
+    }
+    check(saturated == 0, "bake under rgbp ceiling")?;
+    n += 1;
+
+    Ok(n)
+}
