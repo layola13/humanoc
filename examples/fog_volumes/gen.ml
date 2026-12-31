@@ -34,16 +34,16 @@ let () =
      haunched body, chest, head + muzzle, long ears leaning
      back, front paws, round tail. Overall height ~1.05 with
      ears, centre of mass near z=0.5 as upstream. *)
-  ellipsoid 0. 0.10 0.34 0.30 0.36 0.34 0.35 56 40 (path "body.glb");
+  ellipsoid 0. 0.10 0.34 0.33 0.36 0.34 0.35 56 40 (path "body.glb");
   ellipsoid (-0.24) 0.16 0.20 0.15 0.24 0.20 0.2 40 28 (path "haunch_l.glb");
   ellipsoid 0.24 0.16 0.20 0.15 0.24 0.20 0.2 40 28 (path "haunch_r.glb");
   ellipsoid 0. (-0.16) 0.42 0.22 0.20 0.28 (-0.25) 48 34 (path "chest.glb");
   ellipsoid 0. (-0.20) 0.72 0.185 0.19 0.175 0. 56 40 (path "head.glb");
-  ellipsoid 0. (-0.35) 0.66 0.11 0.10 0.09 0. 40 28 (path "muzzle.glb");
-  ellipsoid (-0.10) (-0.10) 1.02 0.055 0.045 0.24 0.38 36 28 (path "ear_l.glb");
-  ellipsoid 0.10 (-0.08) 1.03 0.055 0.045 0.25 0.30 36 28 (path "ear_r.glb");
-  ellipsoid (-0.13) (-0.30) 0.10 0.07 0.16 0.09 0. 36 26 (path "paw_l.glb");
-  ellipsoid 0.13 (-0.30) 0.10 0.07 0.16 0.09 0. 36 26 (path "paw_r.glb");
+  ellipsoid 0. (-0.32) 0.68 0.08 0.07 0.06 0. 40 28 (path "muzzle.glb");
+  ellipsoid (-0.10) (-0.10) 0.95 0.07 0.045 0.19 0.38 36 28 (path "ear_l.glb");
+  ellipsoid 0.10 (-0.08) 0.96 0.07 0.045 0.20 0.30 36 28 (path "ear_r.glb");
+  ellipsoid (-0.13) (-0.28) 0.08 0.07 0.13 0.09 0. 36 26 (path "paw_l.glb");
+  ellipsoid 0.13 (-0.28) 0.08 0.07 0.13 0.09 0. 36 26 (path "paw_r.glb");
   ellipsoid 0. 0.42 0.22 0.11 0.11 0.11 0. 36 26 (path "tail.glb");
   (* finite black backdrop plane behind the bunny, rotated to
      face the camera: caps the global bob fog path so the

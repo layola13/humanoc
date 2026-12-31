@@ -141,7 +141,7 @@ let emit_decal tag start size =
   List.iteri
     (fun i (a, b) ->
        write_bar (Printf.sprintf "%s_gizmo_%d.glb" tag i)
-         corners.(a) corners.(b) 0.01)
+         corners.(a) corners.(b) 0.007)
     edges
 
 let () =

@@ -216,9 +216,9 @@ topology=bevy-easing-functions/1
 params_hash=easing_functions
 rig=none
 ground=false
-background=0.169,0.173,0.184:1.35
-camera=0,-30,-0.2:0,0,-0.2:14
-light=area:0,-8,0:0,0,0:1,1,1:800:14,8
+background=0.169,0.173,0.184:1.1
+camera=0,-30,-0.2:0,0,-0.2:13.6
+light=area:0,-8,0:0,0,0:1,1,1:600:14,8
 |}
 
 let () =

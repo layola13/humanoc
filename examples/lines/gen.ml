@@ -35,7 +35,7 @@
    Transform x offset. *)
 let bevy dx (x, y, z) = (x +. dx, -.z, y)
 
-let half = 0.028 (* 0.03 square section, see header *)
+let half = 0.013 (* 0.03 square section, see header *)
 
 let () =
   (* LineList (green), entity offset x=-1.5 *)

@@ -184,10 +184,10 @@ clip=rotate
 clipdecl=rotate:5
 clippose=rotate:grid:0,0,-5:0,0,5
 ground=false
-background=0.169,0.173,0.184:1.35
-camera=0,-8.2,5.9:0,0,0.1:45
-light=point:-2,0,4:1,1,1:60:0
-light=area:0,-8,9:0,0,0:1,1,1:320:14,8
+background=0.169,0.173,0.184:1.1
+camera=0,-8,6.2:0,0,0.1:45
+light=point:-2,0,4:1,1,1:35:0
+light=area:0,-8,9:0,0,0:1,1,1:220:14,8
 |}
 
 let white = "1.0,1.0,1.0"
@@ -199,7 +199,7 @@ let circle_pts centre u v r segs =
     add centre (add (scale (r *. cos a) u) (scale (r *. sin a) v)))
 
 let outline_circle name centre u v r =
-  mesh_part name (tube (circle_pts centre u v r 40) 0.025 8 true)
+  mesh_part name (tube (circle_pts centre u v r 40) 0.014 8 true)
     "neon" white
 
 let outline_rect name centre u v hu hv =
@@ -207,7 +207,7 @@ let outline_rect name centre u v hu hv =
               add centre (add (scale hu u) (scale (-.hv) v));
               add centre (add (scale hu u) (scale hv v));
               add centre (add (scale (-.hu) u) (scale hv v)) ] in
-  mesh_part name (tube pts 0.025 8 true) "neon" white
+  mesh_part name (tube pts 0.014 8 true) "neon" white
 
 let () =
   (* base is not bound to the grid bone: write it via a
@@ -231,26 +231,26 @@ let () =
   mesh_part "triangle" tri_mesh "plastic" "0.95,0.8,0.45";
   mesh_part "triangle_gizmo"
     (tube (List.map (fun p -> add p (0., -0.09, 0.)) tri_pts)
-       0.025 8 true) "neon" white;
+       0.014 8 true) "neon" white;
   let c = cell 3 0 in
   box_part "plane" c (2., 2., 0.07) "plastic" "0.55,0.85,0.6";
   outline_rect "plane_gizmo" (add c (0., 0., 0.06)) x y 1. 1.;
   (* row 1: segment, polyline, capsule, cylinder *)
   let c = cell 0 1 in
   mesh_part "segment"
-    (tube [ add c (-0.5, 0., 0.); add c (0.5, 0., 0.) ] 0.06 12 false)
+    (tube [ add c (-0.5, 0., -0.5); add c (0.5, 0., 0.5) ] 0.09 12 false)
     "plastic" "0.9,0.6,0.85";
   mesh_part "segment_gizmo"
-    (tube [ add c (-0.5, -0.16, 0.); add c (0.5, -0.16, 0.) ]
-       0.025 8 false) "neon" white;
+    (tube [ add c (-0.5, -0.16, -0.5); add c (0.5, -0.16, 0.5) ]
+       0.014 8 false) "neon" white;
   let c = cell 1 1 in
   let poly = List.map (fun p -> add c (bob p))
       [ (-1., -0.5, -0.5); (0.5, 0.5, 0.); (-0.5, -0.5, 0.);
         (1., 0.5, 0.5) ] in
-  mesh_part "polyline" (tube poly 0.06 12 false)
+  mesh_part "polyline" (tube poly 0.09 12 false)
     "plastic" "0.5,0.85,0.85";
   mesh_part "polyline_gizmo"
-    (tube (List.map (fun p -> add p (0., -0.18, 0.)) poly) 0.025 8 false)
+    (tube (List.map (fun p -> add p (0., -0.18, 0.)) poly) 0.014 8 false)
     "neon" white;
   let c = cell 2 1 in
   let capsule_profile =
@@ -276,7 +276,7 @@ let () =
   outline_circle "cone_gizmo_base" (add c (0., 0., -0.5)) x y 1.02;
   mesh_part "cone_gizmo_side"
     (tube [ add c (-1., 0., -0.5); add c (0., 0., 0.5);
-            add c (1., 0., -0.5) ] 0.025 8 false) "neon" white;
+            add c (1., 0., -0.5) ] 0.014 8 false) "neon" white;
   let c = cell 1 2 in
   mesh_part "conical_frustum"
     (lathe c [ (0., -0.5); (0.5, -0.5); (1., 0.5); (0., 0.5) ] 28)
@@ -299,7 +299,7 @@ let () =
   let tet_edges = [ (0,1); (0,2); (0,3); (1,2); (1,3); (2,3) ] in
   List.iteri (fun i (a, b) ->
     mesh_part (Printf.sprintf "tetrahedron_gizmo_%d" i)
-      (tube [ List.nth tet a; List.nth tet b ] 0.025 8 false)
+      (tube [ List.nth tet a; List.nth tet b ] 0.014 8 false)
       "neon" white) tet_edges;
   let oc = open_out "math_render_primitives.humanoc" in
   output_string oc header;
