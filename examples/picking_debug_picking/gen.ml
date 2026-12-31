@@ -28,22 +28,22 @@ let () =
       (0.5, 0.5, 0.5) 0.
   done;
   Hb_geometry.cone_scene "cursor.glb" (0., -1.5, 2.55) (0., -1.5, 2.05)
-    0.2 24;
+    0.13 24;
   (* Debug mode lamps: Disabled / Normal / Noisy tiles. *)
   Hb_geometry.box_scene "mode_disabled.glb" (-1.7, -3.1, 0.3)
-    (0.7, 0.14, 0.3) 0.;
+    (0.45, 0.14, 0.22) 0.;
   Hb_geometry.box_scene "mode_normal.glb" (0., -3.1, 0.3)
-    (0.7, 0.14, 0.3) 0.;
+    (0.45, 0.14, 0.22) 0.;
   Hb_geometry.box_scene "mode_noisy.glb" (1.7, -3.1, 0.3)
-    (0.7, 0.14, 0.3) 0.;
+    (0.45, 0.14, 0.22) 0.;
   (* Event-log bars behind the stack (debug/trace lines). *)
   for i = 0 to 4 do
     Hb_geometry.box_scene
       (Printf.sprintf "log_bar_%d.glb" i)
       (-2.4 +. 1.2 *. float_of_int i, 2.2,
        0.7 +. 0.22 *. float_of_int (i mod 3))
-      (0.85, 0.14, 0.16) 0.
+      (0.55, 0.14, 0.12) 0.
   done;
-  Stroke_scene.text "lbl" (-1.6, 2.6, 2.2) (0.35, 0., 0.)
-    (0., 0., 0.35) 0.056 "F3 DEBUG";
+  Stroke_scene.text "lbl" (-1.2, 2.6, 2.2) (0.26, 0., 0.)
+    (0., 0., 0.26) 0.042 "F3 DEBUG";
   print_endline "picking_debug_picking: 13 glb parts written"

@@ -5,16 +5,11 @@
    Bevy Y-up (x,y,z) -> humanoc Z-up (x,-z,y): grid lies in XZ
    plane at y=0, camera on -Y; sphere centres below are scene
    Z-up (col-5, 0, row-2+0.5), unlit at (-5,0,-2.5).
-   Numeric metallic/roughness are wired in the project form
-   (mat=<part>;metallic=..;roughness=.. -> bob mat()), but
-   pbr.humanoc still expresses the axes by the older preset
-   ladder (glossy dielectric ceramic/plastic -> rubber/clay;
-   metal chrome/gold/brass/aluminum -> brushed_steel/steel)
-   plus colour grading; unlit -> matte preset
-   (neon blew to white; matte keeps the #ffd891 read,
-   exact unlit semantics still blocked). That ladder is
-   the [cells] table below, verbatim from the committed scene;
-   this generator writes both the GLB parts and pbr.humanoc
+   Line3 2026-12-31: true numeric metallic/roughness mat=
+   axes (mat=<part>;metallic=row/4;roughness=col/10 -> bob
+   mat()) replace the older preset ladder + colour grading;
+   base #ffd891 all cells; unlit = emissive base x1.2.
+   This generator writes both the GLB parts and pbr.humanoc
    (animated_material precedent), with colour spelling
    normalised by [fmt_num] (trailing zeros trimmed) to match
    hb_example_host Extract, so main.rt equivalence is a zero
@@ -66,67 +61,6 @@ let fmt_num v =
   let s = String.sub s 0 !n in
   if s = "-0" || s = "" then "0" else s
 
-(* Preset-ladder cells, row-major (row = metallic 0..1 bottom to
-   top, col = roughness 0..1 left to right), values verbatim
-   from the committed pbr.humanoc / main.rt CELLS. *)
-let cells =
-  [|
-    ("ceramic", (1.000, 0.847, 0.569));
-    ("ceramic", (0.982, 0.837, 0.575));
-    ("ceramic", (0.964, 0.828, 0.581));
-    ("plastic", (0.946, 0.818, 0.587));
-    ("plastic", (0.928, 0.809, 0.592));
-    ("plastic", (0.911, 0.799, 0.597));
-    ("rubber", (0.893, 0.790, 0.601));
-    ("rubber", (0.876, 0.780, 0.605));
-    ("rubber", (0.859, 0.770, 0.609));
-    ("clay", (0.842, 0.761, 0.613));
-    ("clay", (0.825, 0.751, 0.616));
-    ("ceramic", (1.000, 0.847, 0.569));
-    ("ceramic", (0.976, 0.832, 0.570));
-    ("ceramic", (0.952, 0.816, 0.570));
-    ("plastic", (0.928, 0.801, 0.570));
-    ("plastic", (0.905, 0.786, 0.569));
-    ("leather", (0.882, 0.771, 0.568));
-    ("leather", (0.860, 0.756, 0.567));
-    ("leather", (0.838, 0.741, 0.566));
-    ("clay", (0.816, 0.727, 0.564));
-    ("clay", (0.795, 0.713, 0.562));
-    ("clay", (0.774, 0.698, 0.560));
-    ("aluminum", (1.000, 0.847, 0.569));
-    ("aluminum", (0.970, 0.826, 0.564));
-    ("brass", (0.940, 0.804, 0.558));
-    ("brass", (0.910, 0.783, 0.553));
-    ("brass", (0.881, 0.762, 0.546));
-    ("brushed_steel", (0.853, 0.742, 0.540));
-    ("brushed_steel", (0.824, 0.721, 0.533));
-    ("brushed_steel", (0.797, 0.701, 0.526));
-    ("steel", (0.770, 0.680, 0.518));
-    ("steel", (0.743, 0.660, 0.510));
-    ("steel", (0.717, 0.641, 0.502));
-    ("chrome", (1.000, 0.847, 0.569));
-    ("chrome", (0.963, 0.820, 0.558));
-    ("gold", (0.927, 0.792, 0.547));
-    ("gold", (0.891, 0.765, 0.535));
-    ("gold", (0.856, 0.738, 0.523));
-    ("brushed_steel", (0.821, 0.711, 0.511));
-    ("brushed_steel", (0.786, 0.684, 0.498));
-    ("brushed_steel", (0.752, 0.657, 0.485));
-    ("steel", (0.719, 0.631, 0.471));
-    ("steel", (0.685, 0.604, 0.457));
-    ("steel", (0.652, 0.578, 0.442));
-    ("chrome", (1.000, 0.847, 0.569));
-    ("chrome", (0.957, 0.813, 0.553));
-    ("gold", (0.914, 0.780, 0.536));
-    ("gold", (0.872, 0.746, 0.518));
-    ("brass", (0.829, 0.713, 0.500));
-    ("brass", (0.787, 0.679, 0.481));
-    ("brass", (0.746, 0.645, 0.462));
-    ("brushed_steel", (0.704, 0.611, 0.443));
-    ("brushed_steel", (0.663, 0.578, 0.423));
-    ("brushed_steel", (0.622, 0.544, 0.402));
-    ("steel", (0.581, 0.510, 0.381));
-  |]
 
 let header = {|
 # Bevy examples/3d/pbr.rs semantic copy (MIT/Apache-2.0 bevy):
@@ -136,32 +70,21 @@ let header = {|
 # directional light from bevy (50,50,50) + environment map.
 # Bevy Y-up mapped to humanoc Z-up: (x,y,z)->(x,-z,y).
 # Approximations / blocked (no env-map texture, no UI):
-# - metallic/roughness axes: WIRED in the project form --
-#   mat=<part>;metallic=0..1;roughness=0..1 (plus clearcoat/
-#   alpha/emissive/emission) lowers to bob mat() via
-#   MaterialSpec/pipe_writer, and background=r,g,b[:strength]
-#   lowers to bob world(color=) (clear colour + ambient, not a
-#   pure clear). This scene still uses the older preset ladder
-#   (ceramic/plastic/rubber/clay dielectric, chrome/gold/brass/
-#   aluminum/brushed_steel/steel metal) + colour grading;
-#   rebaking it onto numeric mat= axes is a scene change, not
-#   done here. Verified on a copy: numeric axes + black
-#   background render measurably different (corner 182,189,201
-#   -> 1,0,0; mean vs background-only 149,135,106 ->
-#   153,141,113 at 427x240 spp8).
-# - unlit:true -> matte preset in base colour (neon blew
-#   to white); not exact unlit, semantics still blocked.
+# - metallic/roughness axes: true numeric mat= lines
+#   (metallic=row/4, roughness=col/10) lowering to bob mat()
+#   (line3 2026-12-31, preset ladder retired); background
+#   lowers to bob world(color=) (clear colour + ambient).
+# - unlit:true -> emissive base colour, emission 1.2.
 # - ground=false + flat ClearColor background (0.169,0.173,
 #   0.184 @1.9) replaces the gradient world/ground shadow;
-#   exposure=0.9 registered compensation so the metallic
-#   rows read env-gold, not dark copper (2026-12-31 line3:
-#   interim 600/350 + exposure 0.35 + bg 2.5 was too dark).
+#   exposure=0.45 + area 450/250 (line3 probe: cream wash
+#   on dielectric rows and dark-copper metal rows reduced).
 # - pisa EnvironmentMapLight (intensity 900) -> two large area
 #   panels front/top as environment approximation; ktx2 blocked.
 # - orthographic camera -> perspective fov 26 at distance 15.5
 #   framing the same 11x~6 grid; axis labels (UI) excluded.
-# Parts are GLB from gen.ml; preset ladder + colour grading
-# below are written by gen.ml (fmt trims trailing zeros, the
+# Parts are GLB from gen.ml; numeric mat= axes below are
+# written by gen.ml (fmt trims trailing zeros, the
 # hb_example_host Extract spelling, so main.rt equivalence is
 # a zero diff).
 # Regenerate: (cd examples/pbr && ocaml gen.ml)
@@ -177,10 +100,10 @@ rig=none
 ground=false
 camera=0,-15.5,-0.25:0,0,-0.25:26
 light=sun:-0.577,0.577,-0.577:1,1,1:1.503
-light=area:0,-9,3:0,0,0:1,0.97,0.92:900:12,7
-light=area:0,2,9:0,0,0:0.92,0.95,1:500:12,6
+light=area:0,-9,3:0,0,0:1,0.97,0.92:450:12,7
+light=area:0,2,9:0,0,0:0.92,0.95,1:250:12,6
 background=0.169,0.173,0.184:1.9
-exposure=0.9
+exposure=0.45
 |}
 
 let write_humanoc () =
@@ -188,13 +111,15 @@ let write_humanoc () =
   output_string oc (String.sub header 1 (String.length header - 1));
   for row = 0 to 4 do
     for col = 0 to 10 do
-      let (preset, (r, g, b)) = cells.((row * 11) + col) in
-      Printf.fprintf oc "part=s_c%02d_r%d:sphere_c%02d_r%d.glb:%s:%s,%s,%s\n"
-        col row col row preset (fmt_num r) (fmt_num g) (fmt_num b)
+      Printf.fprintf oc "part=s_c%02d_r%d:sphere_c%02d_r%d.glb:matte:1,0.847,0.569\n"
+        col row col row;
+      Printf.fprintf oc "mat=s_c%02d_r%d;metallic=%s;roughness=%s\n"
+        col row (fmt_num (float_of_int row /. 4.))
+        (fmt_num (float_of_int col /. 10.))
     done
   done;
-  Printf.fprintf oc "part=s_unlit:sphere_unlit.glb:matte:%s,%s,%s\n"
-    (fmt_num 1.) (fmt_num 0.847) (fmt_num 0.569);
+  Printf.fprintf oc "part=s_unlit:sphere_unlit.glb:matte:1,0.847,0.569\n";
+  Printf.fprintf oc "mat=s_unlit;emissive=1,0.847,0.569;emission=1.2\n";
   close_out oc
 
 let () =
