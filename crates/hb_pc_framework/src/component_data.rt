@@ -1,0 +1,889 @@
+// Typed component data for the five deepened systems:
+// camera / light / render / anim (script data lives in
+// script_data.rt). Property清单 and order are copied from
+// each system's _properties list (playcanvas/engine MIT,
+// src/framework/components/{camera,light,render,anim}/
+// {system,component}.js); defaults from the component /
+// scene object constructors (scene/camera.js, scene/
+// light.js). Semantic reimplementation, not JS text.
+//
+// Authority split stays: presence + enabled in PcApp /
+// hb_ecs World; these structs are the per-instance data
+// rows PcApp stores beside presence (component_store.rt).
+// Asset / material / mesh-instance / render-target
+// references are opaque ids (u64) owned by the asset /
+// renderer lines; this layer never dereferences them, so
+// no second asset truth is created. Entity references
+// (rootBone) are hb_ecs Entity ids, remapped on clone.
+//
+// Validation is loud (PcError::InvalidComponentData):
+// upstream setters accept NaN, far <= near, inner cone
+// past outer and misbehave later; here set_*_data refuses
+// and the stored row is left unchanged.
+
+use hb_app::HumanApp;
+use hb_ecs::Entity;
+
+use crate::error::{PcError, PcResult};
+
+/// Layer ids (scene/constants.js LAYERID_*).
+pub const PC_LAYER_WORLD: u32 = 0;
+pub const PC_LAYER_DEPTH: u32 = 1;
+pub const PC_LAYER_SKYBOX: u32 = 2;
+pub const PC_LAYER_IMMEDIATE: u32 = 3;
+pub const PC_LAYER_UI: u32 = 4;
+
+/// Property清单 macro: one list per component, expanded to
+/// the name table + membership test (no reflection).
+macro_rules! pc_properties {
+    ($name:ident, $($prop:literal),* $(,)?) => {
+        pub fn $name() -> &'static [&'static str] {
+            &[$($prop),*]
+        }
+    };
+}
+
+// camera/system.js _properties, verbatim order (37).
+pc_properties!(
+    pc_camera_properties,
+    "aspectRatio", "aspectRatioMode", "calculateProjection",
+    "calculateTransform", "clearColor", "clearColorBuffer",
+    "clearDepth", "clearDepthBuffer", "clearStencilBuffer",
+    "clipIntersection", "clippingPlanes", "renderSceneColorMap",
+    "renderSceneDepthMap", "sceneColorMapMipmaps",
+    "sceneColorMapMipmapFilter", "cullFaces", "farClip",
+    "flipFaces", "fog", "fov", "frustumCulling",
+    "horizontalFov", "layers", "renderTarget", "nearClip",
+    "orthoHeight", "projection", "projectionOffset",
+    "priority", "rect", "reverseZ", "scissorRect", "aperture",
+    "shutter", "sensitivity", "gammaCorrection", "toneMapping"
+);
+
+// light/component.js _properties, verbatim order (47).
+pc_properties!(
+    pc_light_properties,
+    "type", "color", "intensity", "luminance", "shape",
+    "affectSpecularity", "castShadows", "shadowDistance",
+    "shadowBounds", "shadowIntensity", "shadowResolution",
+    "shadowBias", "numCascades", "cascadeBlend",
+    "bakeNumSamples", "bakeArea", "cascadeDistribution",
+    "normalOffsetBias", "range", "innerConeAngle",
+    "outerConeAngle", "falloffMode", "shadowType",
+    "vsmBlurSize", "vsmBlurMode", "vsmBias", "cookieAsset",
+    "cookie", "cookieIntensity", "cookieFalloff",
+    "cookieChannel", "cookieAngle", "cookieScale",
+    "cookieOffset", "shadowUpdateMode", "mask",
+    "affectDynamic", "affectLightmapped", "bake", "bakeDir",
+    "isStatic", "layers", "penumbraSize", "penumbraFalloff",
+    "shadowSamples", "shadowBlockerSamples",
+    "volumetricScattering"
+);
+
+// render/system.js _properties, verbatim order (18; order
+// matters upstream: material before type rebuilds meshes).
+pc_properties!(
+    pc_render_properties,
+    "material", "meshInstances", "asset", "materialAssets",
+    "castShadows", "shadowCascadeMask", "receiveShadows",
+    "clippingPlanes", "clipIntersection",
+    "castShadowsLightmap", "lightmapped",
+    "lightmapSizeMultiplier", "renderStyle", "type", "layers",
+    "isStatic", "batchGroupId", "rootBone"
+);
+
+// anim cloneComponent data keys (anim/system.js), the
+// serialised surface; layers/masks are extraDataProperties.
+pc_properties!(
+    pc_anim_properties,
+    "stateGraphAsset", "animationAssets", "speed", "activate",
+    "playing", "offscreenUpdate", "evaluationInterval",
+    "rootBone", "stateGraph", "layers", "layerIndices",
+    "parameters", "normalizeWeights", "masks"
+);
+
+/// extraDataProperties per system: consumed by
+/// initializeComponentData, not settable properties.
+pub fn pc_extra_data_properties(kind_name: &str) -> &'static [&'static str] {
+    match kind_name {
+        "light" => &["enable"],
+        "render" => &["aabbCenter", "aabbHalfExtents"],
+        "anim" => &["layers", "masks"],
+        "script" => &["order"],
+        _ => &[],
+    }
+}
+
+pub(crate) fn finite(
+    kind: &str,
+    prop: &str,
+    value: f32,
+) -> PcResult<()> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(PcError::invalid_data(kind, prop, "not finite"))
+    }
+}
+
+fn check_layers(kind: &str, layers: &Vec<u32>) -> PcResult<()> {
+    let mut i = 0usize;
+    while i < layers.len() {
+        let mut j = i + 1;
+        while j < layers.len() {
+            if layers[i] == layers[j] {
+                return Err(PcError::invalid_data(
+                    kind,
+                    "layers",
+                    "duplicate layer id",
+                ));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_planes(kind: &str, planes: &Vec<[f32; 4]>) -> PcResult<()> {
+    // Upstream silently ignores planes past 8; loud here.
+    if planes.len() > 8 {
+        return Err(PcError::invalid_data(
+            kind,
+            "clippingPlanes",
+            "more than 8 planes",
+        ));
+    }
+    let mut i = 0usize;
+    while i < planes.len() {
+        let p = planes[i];
+        finite(kind, "clippingPlanes", p[0])?;
+        finite(kind, "clippingPlanes", p[1])?;
+        finite(kind, "clippingPlanes", p[2])?;
+        finite(kind, "clippingPlanes", p[3])?;
+        if p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0 {
+            return Err(PcError::invalid_data(
+                kind,
+                "clippingPlanes",
+                "zero normal",
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// ---- camera -------------------------------------------------
+
+/// PROJECTION_PERSPECTIVE / PROJECTION_ORTHOGRAPHIC.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcProjection {
+    Perspective,
+    Orthographic,
+}
+
+impl PcProjection {
+    pub fn value(&self) -> u32 {
+        match self {
+            PcProjection::Perspective => 0,
+            PcProjection::Orthographic => 1,
+        }
+    }
+}
+
+/// FogParams slice (scene fog): kind strings are FOG_*.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PcFogData {
+    /// 0 none, 1 linear, 2 exp, 3 exp2 (FOG_* order here;
+    /// upstream values are the strings, see fog_name).
+    pub kind: u32,
+    pub color: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    pub density: f32,
+}
+
+impl PcFogData {
+    pub fn fog_name(&self) -> &'static str {
+        match self.kind {
+            1 => "linear",
+            2 => "exp",
+            3 => "exp2",
+            _ => "none",
+        }
+    }
+}
+
+/// calculateProjection / calculateTransform callback slot:
+/// plain fn pointer, no capture (framework hook rule). The
+/// matrix it would compute belongs to the renderer line;
+/// presence + invocation surface is recorded here.
+pub type PcCalculateHook =
+    fn(&mut HumanApp, Entity) -> PcResult<()>;
+
+#[derive(Drop, Clone)]
+pub struct PcCameraData {
+    pub aspect_ratio: f32,
+    /// ASPECT_AUTO 0 / ASPECT_MANUAL 1.
+    pub aspect_ratio_mode: u32,
+    pub calculate_projection: Option<PcCalculateHook>,
+    pub calculate_transform: Option<PcCalculateHook>,
+    pub clear_color: [f32; 4],
+    pub clear_color_buffer: bool,
+    pub clear_depth: f32,
+    pub clear_depth_buffer: bool,
+    pub clear_stencil_buffer: bool,
+    pub clip_intersection: bool,
+    /// World-space planes [nx, ny, nz, d], at most 8.
+    pub clipping_planes: Vec<[f32; 4]>,
+    pub render_scene_color_map: u32,
+    pub render_scene_depth_map: u32,
+    pub scene_color_map_mipmaps: bool,
+    /// MIPMAPFILTER_BOX is "box" upstream; 0 = box here.
+    pub scene_color_map_mipmap_filter: u32,
+    pub cull_faces: bool,
+    pub far_clip: f32,
+    pub flip_faces: bool,
+    pub fog: Option<PcFogData>,
+    pub fov: f32,
+    pub frustum_culling: bool,
+    pub horizontal_fov: bool,
+    pub layers: Vec<u32>,
+    /// Opaque render-target id (renderer line owns it).
+    pub render_target: Option<u64>,
+    pub near_clip: f32,
+    pub ortho_height: f32,
+    pub projection: PcProjection,
+    pub projection_offset: [f32; 2],
+    /// Render order among active cameras, ascending
+    /// (sortPriority); lower renders first.
+    pub priority: i32,
+    pub rect: [f32; 4],
+    pub reverse_z: bool,
+    pub scissor_rect: [f32; 4],
+    pub aperture: f32,
+    pub shutter: f32,
+    pub sensitivity: f32,
+    /// GAMMA_SRGB 1 default, GAMMA_NONE 0.
+    pub gamma_correction: u32,
+    /// TONEMAP_LINEAR 0 default (scene/constants.js 0..8).
+    pub tone_mapping: u32,
+}
+
+impl PcCameraData {
+    /// scene/camera.js constructor defaults, verbatim.
+    pub fn new() -> PcCameraData {
+        PcCameraData {
+            aspect_ratio: 16.0 / 9.0,
+            aspect_ratio_mode: 0,
+            calculate_projection: None,
+            calculate_transform: None,
+            clear_color: [0.75, 0.75, 0.75, 1.0],
+            clear_color_buffer: true,
+            clear_depth: 1.0,
+            clear_depth_buffer: true,
+            clear_stencil_buffer: true,
+            clip_intersection: false,
+            clipping_planes: Vec::new(),
+            render_scene_color_map: 0,
+            render_scene_depth_map: 0,
+            scene_color_map_mipmaps: true,
+            scene_color_map_mipmap_filter: 0,
+            cull_faces: true,
+            far_clip: 1000.0,
+            flip_faces: false,
+            fog: None,
+            fov: 45.0,
+            frustum_culling: true,
+            horizontal_fov: false,
+            layers: vec![
+                PC_LAYER_WORLD,
+                PC_LAYER_DEPTH,
+                PC_LAYER_SKYBOX,
+                PC_LAYER_UI,
+                PC_LAYER_IMMEDIATE,
+            ],
+            render_target: None,
+            near_clip: 0.1,
+            ortho_height: 10.0,
+            projection: PcProjection::Perspective,
+            projection_offset: [0.0, 0.0],
+            priority: 0,
+            rect: [0.0, 0.0, 1.0, 1.0],
+            reverse_z: false,
+            scissor_rect: [0.0, 0.0, 1.0, 1.0],
+            aperture: 16.0,
+            shutter: 1.0 / 1000.0,
+            sensitivity: 1000.0,
+            gamma_correction: 1,
+            tone_mapping: 0,
+        }
+    }
+
+    pub fn validate(&self) -> PcResult<()> {
+        let k = "camera";
+        finite(k, "aspectRatio", self.aspect_ratio)?;
+        if self.aspect_ratio <= 0.0 {
+            return Err(PcError::invalid_data(k, "aspectRatio", "<= 0"));
+        }
+        if self.aspect_ratio_mode > 1 {
+            return Err(PcError::invalid_data(
+                k,
+                "aspectRatioMode",
+                "not ASPECT_AUTO/MANUAL",
+            ));
+        }
+        finite(k, "nearClip", self.near_clip)?;
+        finite(k, "farClip", self.far_clip)?;
+        if self.near_clip <= 0.0 {
+            return Err(PcError::invalid_data(k, "nearClip", "<= 0"));
+        }
+        if self.far_clip <= self.near_clip {
+            return Err(PcError::invalid_data(
+                k,
+                "farClip",
+                "<= nearClip",
+            ));
+        }
+        finite(k, "fov", self.fov)?;
+        if self.fov <= 0.0 || self.fov >= 180.0 {
+            return Err(PcError::invalid_data(k, "fov", "outside (0,180)"));
+        }
+        finite(k, "orthoHeight", self.ortho_height)?;
+        if self.ortho_height <= 0.0 {
+            return Err(PcError::invalid_data(k, "orthoHeight", "<= 0"));
+        }
+        finite(k, "clearDepth", self.clear_depth)?;
+        let mut i = 0usize;
+        while i < 4 {
+            finite(k, "clearColor", self.clear_color[i])?;
+            finite(k, "rect", self.rect[i])?;
+            finite(k, "scissorRect", self.scissor_rect[i])?;
+            i += 1;
+        }
+        if self.rect[2] < 0.0 || self.rect[3] < 0.0 {
+            return Err(PcError::invalid_data(k, "rect", "negative size"));
+        }
+        if self.scissor_rect[2] < 0.0 || self.scissor_rect[3] < 0.0 {
+            return Err(PcError::invalid_data(
+                k,
+                "scissorRect",
+                "negative size",
+            ));
+        }
+        finite(k, "projectionOffset", self.projection_offset[0])?;
+        finite(k, "projectionOffset", self.projection_offset[1])?;
+        finite(k, "aperture", self.aperture)?;
+        finite(k, "shutter", self.shutter)?;
+        finite(k, "sensitivity", self.sensitivity)?;
+        if self.gamma_correction > 1 {
+            return Err(PcError::invalid_data(
+                k,
+                "gammaCorrection",
+                "not GAMMA_NONE/SRGB",
+            ));
+        }
+        if self.tone_mapping > 8 {
+            return Err(PcError::invalid_data(
+                k,
+                "toneMapping",
+                "outside TONEMAP_* 0..8",
+            ));
+        }
+        if let Some(fog) = self.fog {
+            if fog.kind > 3 {
+                return Err(PcError::invalid_data(k, "fog", "bad kind"));
+            }
+            finite(k, "fog", fog.start)?;
+            finite(k, "fog", fog.end)?;
+            finite(k, "fog", fog.density)?;
+            if fog.kind == 1 && fog.end <= fog.start {
+                return Err(PcError::invalid_data(
+                    k,
+                    "fog",
+                    "linear end <= start",
+                ));
+            }
+        }
+        check_layers(k, &self.layers)?;
+        check_planes(k, &self.clipping_planes)
+    }
+}
+
+// ---- light --------------------------------------------------
+
+/// "directional" / "omni" / "spot" (LIGHTTYPE_* 0/1/2).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcLightType {
+    Directional,
+    Omni,
+    Spot,
+}
+
+impl PcLightType {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PcLightType::Directional => "directional",
+            PcLightType::Omni => "omni",
+            PcLightType::Spot => "spot",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<PcLightType> {
+        match name {
+            "directional" => Some(PcLightType::Directional),
+            "omni" => Some(PcLightType::Omni),
+            "spot" => Some(PcLightType::Spot),
+            _ => None,
+        }
+    }
+    pub fn value(&self) -> u32 {
+        match self {
+            PcLightType::Directional => 0,
+            PcLightType::Omni => 1,
+            PcLightType::Spot => 2,
+        }
+    }
+}
+
+/// MASK_AFFECT_DYNAMIC / _LIGHTMAPPED / MASK_BAKE bits.
+pub const PC_MASK_AFFECT_DYNAMIC: u32 = 1;
+pub const PC_MASK_AFFECT_LIGHTMAPPED: u32 = 2;
+pub const PC_MASK_BAKE: u32 = 4;
+
+#[derive(Drop, Clone)]
+pub struct PcLightData {
+    pub light_type: PcLightType,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub luminance: f32,
+    /// LIGHTSHAPE_* 0 punctual .. 3 sphere.
+    pub shape: u32,
+    pub affect_specularity: bool,
+    pub cast_shadows: bool,
+    pub shadow_distance: f32,
+    /// BoundingBox as (center, halfExtents); directional
+    /// shadow frustum override, None = cascades.
+    pub shadow_bounds: Option<([f32; 3], [f32; 3])>,
+    pub shadow_intensity: f32,
+    pub shadow_resolution: u32,
+    pub shadow_bias: f32,
+    pub num_cascades: u32,
+    pub cascade_blend: f32,
+    pub bake_num_samples: u32,
+    pub bake_area: f32,
+    pub cascade_distribution: f32,
+    pub normal_offset_bias: f32,
+    pub range: f32,
+    pub inner_cone_angle: f32,
+    pub outer_cone_angle: f32,
+    /// LIGHTFALLOFF_LINEAR 0 / INVERSESQUARED 1.
+    pub falloff_mode: u32,
+    /// SHADOW_PCF3_32F 0 default (scene/constants.js).
+    pub shadow_type: u32,
+    pub vsm_blur_size: u32,
+    /// BLUR_BOX 0 / BLUR_GAUSSIAN 1 default.
+    pub vsm_blur_mode: u32,
+    pub vsm_bias: f32,
+    /// Opaque asset / texture ids (asset line owns them).
+    pub cookie_asset: Option<u64>,
+    pub cookie: Option<u64>,
+    pub cookie_intensity: f32,
+    pub cookie_falloff: bool,
+    /// "rgb" default; stored verbatim, validated set.
+    pub cookie_channel: String,
+    pub cookie_angle: f32,
+    pub cookie_scale: Option<[f32; 2]>,
+    pub cookie_offset: Option<[f32; 2]>,
+    /// SHADOWUPDATE_REALTIME 2 default.
+    pub shadow_update_mode: u32,
+    pub mask: u32,
+    pub affect_dynamic: bool,
+    pub affect_lightmapped: bool,
+    pub bake: bool,
+    pub bake_dir: bool,
+    pub is_static: bool,
+    pub layers: Vec<u32>,
+    pub penumbra_size: f32,
+    pub penumbra_falloff: f32,
+    pub shadow_samples: u32,
+    pub shadow_blocker_samples: u32,
+    pub volumetric_scattering: f32,
+}
+
+impl PcLightData {
+    /// LightComponent + scene Light defaults, verbatim.
+    /// Color is (1,1,1): the component overrides the scene
+    /// light's 0.8 grey in its constructor.
+    pub fn new() -> PcLightData {
+        PcLightData {
+            light_type: PcLightType::Directional,
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            luminance: 0.0,
+            shape: 0,
+            affect_specularity: true,
+            cast_shadows: false,
+            shadow_distance: 40.0,
+            shadow_bounds: None,
+            shadow_intensity: 1.0,
+            shadow_resolution: 1024,
+            shadow_bias: 0.05,
+            num_cascades: 1,
+            cascade_blend: 0.0,
+            bake_num_samples: 1,
+            bake_area: 0.0,
+            cascade_distribution: 0.5,
+            normal_offset_bias: 0.0,
+            range: 10.0,
+            inner_cone_angle: 40.0,
+            outer_cone_angle: 45.0,
+            falloff_mode: 0,
+            shadow_type: 0,
+            vsm_blur_size: 11,
+            vsm_blur_mode: 1,
+            vsm_bias: 0.0025,
+            cookie_asset: None,
+            cookie: None,
+            cookie_intensity: 1.0,
+            cookie_falloff: true,
+            cookie_channel: String::from("rgb"),
+            cookie_angle: 0.0,
+            cookie_scale: None,
+            cookie_offset: None,
+            shadow_update_mode: 2,
+            mask: PC_MASK_AFFECT_DYNAMIC,
+            affect_dynamic: true,
+            affect_lightmapped: false,
+            bake: false,
+            bake_dir: true,
+            is_static: false,
+            layers: vec![PC_LAYER_WORLD],
+            penumbra_size: 1.0,
+            penumbra_falloff: 1.0,
+            shadow_samples: 16,
+            shadow_blocker_samples: 16,
+            volumetric_scattering: 1.0,
+        }
+    }
+
+    /// affectDynamic setter: toggles its mask bit only.
+    pub fn set_affect_dynamic(&mut self, value: bool) {
+        self.affect_dynamic = value;
+        if value {
+            self.mask |= PC_MASK_AFFECT_DYNAMIC;
+        } else {
+            self.mask &= !PC_MASK_AFFECT_DYNAMIC;
+        }
+    }
+
+    /// affectLightmapped setter: enabling clears the
+    /// dynamic bit upstream (mutually exclusive helpers).
+    pub fn set_affect_lightmapped(&mut self, value: bool) {
+        self.affect_lightmapped = value;
+        if value {
+            self.mask |= PC_MASK_AFFECT_LIGHTMAPPED;
+            self.affect_dynamic = false;
+            self.mask &= !PC_MASK_AFFECT_DYNAMIC;
+        } else {
+            self.mask &= !PC_MASK_AFFECT_LIGHTMAPPED;
+        }
+    }
+
+    /// bake setter: enabling sets MASK_BAKE and clears the
+    /// lightmapped bit; disabling restores it if the helper
+    /// flag is still set (light/component.js bake setter).
+    pub fn set_bake(&mut self, value: bool) {
+        self.bake = value;
+        if value {
+            self.mask |= PC_MASK_BAKE;
+            if self.affect_lightmapped {
+                self.mask &= !PC_MASK_AFFECT_LIGHTMAPPED;
+            }
+        } else {
+            self.mask &= !PC_MASK_BAKE;
+            if self.affect_lightmapped {
+                self.mask |= PC_MASK_AFFECT_LIGHTMAPPED;
+            }
+        }
+    }
+
+    /// Effective cascade count: shadowBounds forces 1
+    /// (scene Light numCascades getter).
+    pub fn effective_num_cascades(&self) -> u32 {
+        if self.shadow_bounds.is_some() {
+            1
+        } else {
+            self.num_cascades
+        }
+    }
+
+    pub fn validate(&self) -> PcResult<()> {
+        let k = "light";
+        let mut i = 0usize;
+        while i < 3 {
+            finite(k, "color", self.color[i])?;
+            i += 1;
+        }
+        finite(k, "intensity", self.intensity)?;
+        finite(k, "luminance", self.luminance)?;
+        if self.shape > 3 {
+            return Err(PcError::invalid_data(k, "shape", "not LIGHTSHAPE_*"));
+        }
+        finite(k, "shadowDistance", self.shadow_distance)?;
+        if self.shadow_distance < 0.0 {
+            return Err(PcError::invalid_data(k, "shadowDistance", "< 0"));
+        }
+        if let Some((center, half)) = self.shadow_bounds {
+            let mut a = 0usize;
+            while a < 3 {
+                finite(k, "shadowBounds", center[a])?;
+                finite(k, "shadowBounds", half[a])?;
+                if half[a] < 0.0 {
+                    return Err(PcError::invalid_data(
+                        k,
+                        "shadowBounds",
+                        "negative half extents",
+                    ));
+                }
+                a += 1;
+            }
+        }
+        finite(k, "shadowIntensity", self.shadow_intensity)?;
+        if self.shadow_resolution == 0 {
+            return Err(PcError::invalid_data(k, "shadowResolution", "0"));
+        }
+        finite(k, "shadowBias", self.shadow_bias)?;
+        if self.num_cascades == 0 || self.num_cascades > 4 {
+            return Err(PcError::invalid_data(
+                k,
+                "numCascades",
+                "outside 1..4",
+            ));
+        }
+        finite(k, "cascadeBlend", self.cascade_blend)?;
+        finite(k, "bakeArea", self.bake_area)?;
+        finite(k, "cascadeDistribution", self.cascade_distribution)?;
+        finite(k, "normalOffsetBias", self.normal_offset_bias)?;
+        finite(k, "range", self.range)?;
+        if self.range < 0.0 {
+            return Err(PcError::invalid_data(k, "range", "< 0"));
+        }
+        finite(k, "innerConeAngle", self.inner_cone_angle)?;
+        finite(k, "outerConeAngle", self.outer_cone_angle)?;
+        if self.inner_cone_angle < 0.0
+            || self.outer_cone_angle > 90.0
+            || self.inner_cone_angle > self.outer_cone_angle
+        {
+            return Err(PcError::invalid_data(
+                k,
+                "innerConeAngle",
+                "need 0 <= inner <= outer <= 90",
+            ));
+        }
+        if self.falloff_mode > 1 {
+            return Err(PcError::invalid_data(k, "falloffMode", "not LIGHTFALLOFF_*"));
+        }
+        if self.vsm_blur_mode > 1 {
+            return Err(PcError::invalid_data(k, "vsmBlurMode", "not BLUR_*"));
+        }
+        finite(k, "vsmBias", self.vsm_bias)?;
+        finite(k, "cookieIntensity", self.cookie_intensity)?;
+        finite(k, "cookieAngle", self.cookie_angle)?;
+        match self.cookie_channel.as_str() {
+            "r" | "g" | "b" | "a" | "rgb" => {}
+            _ => {
+                return Err(PcError::invalid_data(
+                    k,
+                    "cookieChannel",
+                    "not r/g/b/a/rgb",
+                ))
+            }
+        }
+        if self.shadow_update_mode > 2 {
+            return Err(PcError::invalid_data(
+                k,
+                "shadowUpdateMode",
+                "not SHADOWUPDATE_*",
+            ));
+        }
+        if self.mask
+            & !(PC_MASK_AFFECT_DYNAMIC
+                | PC_MASK_AFFECT_LIGHTMAPPED
+                | PC_MASK_BAKE)
+            != 0
+        {
+            return Err(PcError::invalid_data(k, "mask", "unknown bits"));
+        }
+        finite(k, "penumbraSize", self.penumbra_size)?;
+        finite(k, "penumbraFalloff", self.penumbra_falloff)?;
+        finite(k, "volumetricScattering", self.volumetric_scattering)?;
+        check_layers(k, &self.layers)
+    }
+}
+
+// ---- render -------------------------------------------------
+
+/// RenderComponent.type: 'asset' or a primitive name.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcRenderType {
+    Asset,
+    Box,
+    Capsule,
+    Cone,
+    Cylinder,
+    Plane,
+    Sphere,
+    Torus,
+}
+
+impl PcRenderType {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PcRenderType::Asset => "asset",
+            PcRenderType::Box => "box",
+            PcRenderType::Capsule => "capsule",
+            PcRenderType::Cone => "cone",
+            PcRenderType::Cylinder => "cylinder",
+            PcRenderType::Plane => "plane",
+            PcRenderType::Sphere => "sphere",
+            PcRenderType::Torus => "torus",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<PcRenderType> {
+        match name {
+            "asset" => Some(PcRenderType::Asset),
+            "box" => Some(PcRenderType::Box),
+            "capsule" => Some(PcRenderType::Capsule),
+            "cone" => Some(PcRenderType::Cone),
+            "cylinder" => Some(PcRenderType::Cylinder),
+            "plane" => Some(PcRenderType::Plane),
+            "sphere" => Some(PcRenderType::Sphere),
+            "torus" => Some(PcRenderType::Torus),
+            _ => None,
+        }
+    }
+    pub fn is_primitive(&self) -> bool {
+        *self != PcRenderType::Asset
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct PcRenderData {
+    /// Opaque material id; None = system default material.
+    pub material: Option<u64>,
+    /// Opaque mesh-instance ids (renderer line owns them);
+    /// clone copies the list, instances are not duplicated
+    /// here (upstream clone re-creates them from meshes).
+    pub mesh_instances: Vec<u64>,
+    pub asset: Option<u64>,
+    pub material_assets: Vec<Option<u64>>,
+    pub cast_shadows: bool,
+    /// SHADOW_CASCADE_ALL 255 default.
+    pub shadow_cascade_mask: u32,
+    pub receive_shadows: bool,
+    pub clipping_planes: Vec<[f32; 4]>,
+    pub clip_intersection: bool,
+    pub cast_shadows_lightmap: bool,
+    pub lightmapped: bool,
+    pub lightmap_size_multiplier: f32,
+    /// RENDERSTYLE_SOLID 0 / WIREFRAME 1 / POINTS 2.
+    pub render_style: u32,
+    pub render_type: PcRenderType,
+    pub layers: Vec<u32>,
+    pub is_static: bool,
+    /// -1 = no batch group (null/undefined upstream -> -1).
+    pub batch_group_id: i32,
+    pub root_bone: Option<Entity>,
+    /// customAabb from extraData aabbCenter/aabbHalfExtents.
+    pub custom_aabb: Option<([f32; 3], [f32; 3])>,
+}
+
+impl PcRenderData {
+    pub fn new() -> PcRenderData {
+        PcRenderData {
+            material: None,
+            mesh_instances: Vec::new(),
+            asset: None,
+            material_assets: Vec::new(),
+            cast_shadows: true,
+            shadow_cascade_mask: 255,
+            receive_shadows: true,
+            clipping_planes: Vec::new(),
+            clip_intersection: false,
+            cast_shadows_lightmap: true,
+            lightmapped: false,
+            lightmap_size_multiplier: 1.0,
+            render_style: 0,
+            render_type: PcRenderType::Asset,
+            layers: vec![PC_LAYER_WORLD],
+            is_static: false,
+            batch_group_id: -1,
+            root_bone: None,
+            custom_aabb: None,
+        }
+    }
+
+    /// type setter slice: a primitive type drops the asset
+    /// reference upstream (mesh rebuilt from primitive).
+    pub fn set_type(&mut self, render_type: PcRenderType) {
+        self.render_type = render_type;
+        if render_type.is_primitive() {
+            self.asset = None;
+        }
+    }
+
+    /// asset setter slice: assigning an asset makes the
+    /// type 'asset' upstream.
+    pub fn set_asset(&mut self, asset: Option<u64>) {
+        self.asset = asset;
+        if asset.is_some() {
+            self.render_type = PcRenderType::Asset;
+        }
+    }
+
+    pub fn validate(&self) -> PcResult<()> {
+        let k = "render";
+        finite(k, "lightmapSizeMultiplier", self.lightmap_size_multiplier)?;
+        if self.lightmap_size_multiplier <= 0.0 {
+            return Err(PcError::invalid_data(
+                k,
+                "lightmapSizeMultiplier",
+                "<= 0",
+            ));
+        }
+        if self.render_style > 2 {
+            return Err(PcError::invalid_data(
+                k,
+                "renderStyle",
+                "not RENDERSTYLE_*",
+            ));
+        }
+        if self.batch_group_id < -1 {
+            return Err(PcError::invalid_data(k, "batchGroupId", "< -1"));
+        }
+        if self.render_type.is_primitive() && self.asset.is_some() {
+            return Err(PcError::invalid_data(
+                k,
+                "asset",
+                "primitive type with asset set",
+            ));
+        }
+        if let Some((center, half)) = self.custom_aabb {
+            let mut a = 0usize;
+            while a < 3 {
+                finite(k, "aabbCenter", center[a])?;
+                finite(k, "aabbHalfExtents", half[a])?;
+                if half[a] < 0.0 {
+                    return Err(PcError::invalid_data(
+                        k,
+                        "aabbHalfExtents",
+                        "negative",
+                    ));
+                }
+                a += 1;
+            }
+        }
+        check_layers(k, &self.layers)?;
+        check_planes(k, &self.clipping_planes)
+    }
+}
+

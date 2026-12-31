@@ -1,0 +1,349 @@
+// Script component data: script types, instances and
+// attributes (playcanvas/engine MIT, src/framework/
+// components/script/{component,system}.js + src/framework/
+// script.js ScriptType surface, semantic reimplementation).
+//
+// Upstream model copied: a ScriptComponent holds ordered
+// script instances; the ScriptComponentSystem keeps every
+// component in an ever-increasing execution order and
+// dispatches initialize / postInitialize / update /
+// postUpdate to enabled components in that order. Instance
+// lifecycle: initialize once (when first enabled after
+// preloading ends), postInitialize once after initialize
+// (onPostStateChange), update/postUpdate per frame while
+// enabled. Attributes are schema-declared with defaults;
+// create() attributes override by name.
+//
+// Deviations, loud instead of silent/deferred: creating a
+// script whose type was never registered fails (upstream
+// awaits registration), duplicate instance on one entity
+// fails (upstream warns and returns the existing one),
+// unknown attribute / wrong attribute type fails
+// (upstream warns and drops). Script hooks are plain fn
+// pointers receiving &mut HumanApp, entity, script name
+// and dt — no closures, no reflection.
+
+use hb_app::HumanApp;
+use hb_ecs::Entity;
+
+use crate::error::{PcError, PcResult};
+
+/// One script lifecycle method (initialize / postInitialize
+/// / update / postUpdate / onEnable / onDisable / destroy).
+/// dt is 0 outside update/postUpdate.
+pub type PcScriptHook =
+    fn(&mut HumanApp, Entity, &str, f32) -> PcResult<()>;
+
+#[derive(Clone, Copy)]
+pub struct PcScriptHooks {
+    pub initialize: Option<PcScriptHook>,
+    pub post_initialize: Option<PcScriptHook>,
+    pub update: Option<PcScriptHook>,
+    pub post_update: Option<PcScriptHook>,
+    pub on_enable: Option<PcScriptHook>,
+    pub on_disable: Option<PcScriptHook>,
+    pub destroy: Option<PcScriptHook>,
+}
+
+impl PcScriptHooks {
+    pub fn none() -> PcScriptHooks {
+        PcScriptHooks {
+            initialize: None,
+            post_initialize: None,
+            update: None,
+            post_update: None,
+            on_enable: None,
+            on_disable: None,
+            destroy: None,
+        }
+    }
+}
+
+/// Attribute value kinds (script attribute schema types
+/// reduced to the value shapes this layer can carry;
+/// entity/asset references are opaque ids / Entity).
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum PcScriptAttributeValue {
+    Boolean(bool),
+    Number(f32),
+    String(String),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+    Color([f32; 4]),
+    Entity(Option<Entity>),
+    Asset(Option<u64>),
+}
+
+impl PcScriptAttributeValue {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            PcScriptAttributeValue::Boolean(_) => "boolean",
+            PcScriptAttributeValue::Number(_) => "number",
+            PcScriptAttributeValue::String(_) => "string",
+            PcScriptAttributeValue::Vec2(_) => "vec2",
+            PcScriptAttributeValue::Vec3(_) => "vec3",
+            PcScriptAttributeValue::Vec4(_) => "vec4",
+            PcScriptAttributeValue::Color(_) => "rgb",
+            PcScriptAttributeValue::Entity(_) => "entity",
+            PcScriptAttributeValue::Asset(_) => "asset",
+        }
+    }
+
+    pub fn validate(&self, script: &str, attr: &str) -> PcResult<()> {
+        let bad = |reason: &str| {
+            PcError::invalid_data(
+                "script",
+                attr,
+                format!("{}: {}", script, reason).as_str(),
+            )
+        };
+        match self {
+            PcScriptAttributeValue::Number(v) => {
+                if v.is_finite() {
+                    Ok(())
+                } else {
+                    Err(bad("number not finite"))
+                }
+            }
+            PcScriptAttributeValue::Vec2(v) => {
+                if v[0].is_finite() && v[1].is_finite() {
+                    Ok(())
+                } else {
+                    Err(bad("vec2 not finite"))
+                }
+            }
+            PcScriptAttributeValue::Vec3(v) => {
+                if v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+                {
+                    Ok(())
+                } else {
+                    Err(bad("vec3 not finite"))
+                }
+            }
+            PcScriptAttributeValue::Vec4(v)
+            | PcScriptAttributeValue::Color(v) => {
+                if v[0].is_finite()
+                    && v[1].is_finite()
+                    && v[2].is_finite()
+                    && v[3].is_finite()
+                {
+                    Ok(())
+                } else {
+                    Err(bad("vec4/color not finite"))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One schema attribute: name + default value. The default
+/// also fixes the accepted kind for create() overrides.
+#[derive(Drop, Clone)]
+pub struct PcScriptAttributeDef {
+    pub name: String,
+    pub default: PcScriptAttributeValue,
+}
+
+/// A registered script type (ScriptRegistry entry).
+#[derive(Drop, Clone)]
+pub struct PcScriptType {
+    pub name: String,
+    pub hooks: PcScriptHooks,
+    pub attributes: Vec<PcScriptAttributeDef>,
+}
+
+impl PcScriptType {
+    pub fn new(name: &str, hooks: PcScriptHooks) -> PcScriptType {
+        PcScriptType {
+            name: String::from(name),
+            hooks,
+            attributes: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> PcResult<()> {
+        if self.name.is_empty() {
+            return Err(PcError::InvalidName(String::new()));
+        }
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if self.attributes[i].name.is_empty() {
+                return Err(PcError::invalid_data(
+                    "script",
+                    "attributes",
+                    "empty attribute name",
+                ));
+            }
+            self.attributes[i]
+                .default
+                .validate(self.name.as_str(), self.attributes[i].name.as_str())?;
+            let mut j = i + 1;
+            while j < self.attributes.len() {
+                if self.attributes[i].name == self.attributes[j].name {
+                    return Err(PcError::invalid_data(
+                        "script",
+                        "attributes",
+                        "duplicate attribute name",
+                    ));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn attribute_def(&self, name: &str) -> Option<&PcScriptAttributeDef> {
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if self.attributes[i].name.as_str() == name {
+                return Some(&self.attributes[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// initializeAttributes: defaults filled, create()
+    /// overrides applied by name; unknown name or kind
+    /// mismatch is loud and nothing is half-applied
+    /// (validated before the instance is built).
+    pub fn build_attributes(
+        &self,
+        overrides: &Vec<(String, PcScriptAttributeValue)>,
+    ) -> PcResult<Vec<(String, PcScriptAttributeValue)>> {
+        let mut out: Vec<(String, PcScriptAttributeValue)> = Vec::new();
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            out.push((
+                self.attributes[i].name.clone(),
+                self.attributes[i].default.clone(),
+            ));
+            i += 1;
+        }
+        let mut o = 0usize;
+        while o < overrides.len() {
+            let (name, value) = &overrides[o];
+            match self.attribute_def(name.as_str()) {
+                None => {
+                    return Err(PcError::invalid_data(
+                        "script",
+                        name.as_str(),
+                        "unknown attribute",
+                    ))
+                }
+                Some(def) => {
+                    if def.default.kind_name() != value.kind_name() {
+                        return Err(PcError::invalid_data(
+                            "script",
+                            name.as_str(),
+                            "attribute kind mismatch",
+                        ));
+                    }
+                    value.validate(self.name.as_str(), name.as_str())?;
+                    let mut s = 0usize;
+                    while s < out.len() {
+                        if out[s].0.as_str() == name.as_str() {
+                            out[s].1 = value.clone();
+                            break;
+                        }
+                        s += 1;
+                    }
+                }
+            }
+            o += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// One live script instance on an entity.
+#[derive(Drop, Clone)]
+pub struct PcScriptInstance {
+    pub name: String,
+    pub enabled: bool,
+    pub attributes: Vec<(String, PcScriptAttributeValue)>,
+    pub initialized: bool,
+    pub post_initialized: bool,
+}
+
+impl PcScriptInstance {
+    pub fn attribute(
+        &self,
+        name: &str,
+    ) -> Option<&PcScriptAttributeValue> {
+        let mut i = 0usize;
+        while i < self.attributes.len() {
+            if self.attributes[i].0.as_str() == name {
+                return Some(&self.attributes[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// ScriptComponent data row: instances in creation order
+/// plus the system execution order assigned at
+/// addComponent (ever-increasing, never reused).
+#[derive(Drop, Clone)]
+pub struct PcScriptData {
+    pub execution_order: u64,
+    pub instances: Vec<PcScriptInstance>,
+}
+
+impl PcScriptData {
+    pub fn new(execution_order: u64) -> PcScriptData {
+        PcScriptData {
+            execution_order,
+            instances: Vec::new(),
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.instances.len() {
+            if self.instances[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// ScriptComponent.move(name, index): reorder instances
+    /// (execution order within the component). Out-of-range
+    /// index is loud (upstream clamps silently).
+    pub fn move_instance(
+        &mut self,
+        entity_bits: u64,
+        name: &str,
+        index: usize,
+    ) -> PcResult<()> {
+        let from = match self.find(name) {
+            Some(i) => i,
+            None => {
+                return Err(PcError::MissingScript {
+                    entity_bits,
+                    name: String::from(name),
+                })
+            }
+        };
+        if index >= self.instances.len() {
+            return Err(PcError::invalid_data(
+                "script",
+                "move",
+                "index out of range",
+            ));
+        }
+        let instance = self.instances.remove(from);
+        self.instances.insert(index, instance);
+        Ok(())
+    }
+}

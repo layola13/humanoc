@@ -1,0 +1,397 @@
+// PlayCanvas glTF primitive / vertex-buffer / morph decode
+// surface (framework/parsers/glb-parser.js createVertexBuffer
+// + createMesh, MIT; reference read-only).
+//
+// createVertexBuffer keeps only semantic-mapped attributes,
+// describes each as {size, offset, stride, count, components,
+// type, normalize} over the accessor's bufferView, and
+// generates normals when NORMAL is absent. createMesh adds
+// primitive mode/count/indexed, flat-shading for normal-less
+// triangle primitives, the POSITION bounding box and morph
+// targets (delta positions/normals via getDataFloat32,
+// targetNames/default weights from the mesh). This module
+// reproduces those decisions as data; the GPU vertex/index
+// buffers themselves belong to the graphics line / bob.
+//
+// Loud deviations: attribute counts must agree, POSITION is
+// required, per-semantic shapes follow the glTF spec table,
+// JOINTS_0/WEIGHTS_0 must pair up, and morph delta counts
+// must match the vertex count (upstream trusts all of it).
+
+use crate::accessor::{
+    semantic_for_attribute, AccessorDesc, AccessorType, BufferViewDesc,
+    ComponentType, PrimitiveMode,
+};
+use crate::error::{str_of, usize_text, PcAssetError, PcAssetResult};
+
+/// One sourceDesc entry of createVertexBuffer.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct VertexAttributeDesc {
+    pub attribute: String,
+    pub semantic: String,
+    pub accessor_index: usize,
+    /// Element size in bytes (components * component size).
+    pub size: usize,
+    /// Byte offset into the underlying buffer
+    /// (bufferView.byteOffset + accessor.byteOffset).
+    pub offset: usize,
+    /// bufferView byteStride, or tight element size.
+    pub stride: usize,
+    pub count: usize,
+    pub components: usize,
+    pub component_type: ComponentType,
+    pub normalize: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct VertexBufferPlan {
+    pub attributes: Vec<VertexAttributeDesc>,
+    /// Attribute names the semantic map dropped (JOINTS_1,
+    /// COLOR_1, custom _FOO): upstream drops silently,
+    /// here they are named for the caller/report.
+    pub dropped: Vec<String>,
+    pub vertex_count: usize,
+    /// No NORMAL attribute: upstream generateNormals runs.
+    pub needs_generated_normals: bool,
+}
+
+fn validate_attribute_shape(
+    attribute: &str,
+    accessor: &AccessorDesc,
+) -> PcAssetResult<()> {
+    let ty = accessor.ty;
+    let ct = accessor.component_type;
+    let ok = match attribute {
+        "POSITION" | "NORMAL" => {
+            ty == AccessorType::Vec3 && ct == ComponentType::Float32
+        }
+        "TANGENT" => {
+            ty == AccessorType::Vec4 && ct == ComponentType::Float32
+        }
+        "COLOR_0" => {
+            (ty == AccessorType::Vec3 || ty == AccessorType::Vec4)
+                && (ct == ComponentType::Float32 || accessor.normalized)
+        }
+        "JOINTS_0" => {
+            ty == AccessorType::Vec4
+                && (ct == ComponentType::UInt8
+                    || ct == ComponentType::UInt16)
+                && !accessor.normalized
+        }
+        "WEIGHTS_0" => {
+            ty == AccessorType::Vec4
+                && (ct == ComponentType::Float32 || accessor.normalized)
+        }
+        _ => {
+            // TEXCOORD_0..7
+            ty == AccessorType::Vec2
+                && (ct == ComponentType::Float32 || accessor.normalized)
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(PcAssetError::named(
+            "glTF vertex attribute shape does not fit its semantic",
+            attribute,
+        ))
+    }
+}
+
+/// createVertexBuffer's attribute selection + sourceDesc,
+/// without the device buffer. Accessor data itself is not
+/// decoded here (accessor.decode owns bytes); extents are
+/// validated against the views so a bad plan fails early.
+pub fn plan_vertex_buffer(
+    attributes: &Vec<(String, usize)>,
+    accessors: &Vec<AccessorDesc>,
+    views: &Vec<BufferViewDesc>,
+    buffers: &Vec<Vec<u8>>,
+) -> PcAssetResult<VertexBufferPlan> {
+    let mut descs: Vec<VertexAttributeDesc> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    let mut vertex_count: Option<usize> = None;
+    let mut has_position = false;
+    let mut has_normal = false;
+    let mut has_joints = false;
+    let mut has_weights = false;
+    let mut i = 0;
+    while i < attributes.len() {
+        let name = attributes[i].0.as_str();
+        let accessor_index = attributes[i].1;
+        // Duplicate attribute name in one primitive is a
+        // malformed JSON object upstream; loud here.
+        let mut d = 0;
+        while d < i {
+            if attributes[d].0 == attributes[i].0 {
+                return Err(PcAssetError::named(
+                    "duplicate glTF primitive attribute",
+                    name,
+                ));
+            }
+            d += 1;
+        }
+        match semantic_for_attribute(name) {
+            None => dropped.push(attributes[i].0.clone()),
+            Some(semantic) => {
+                if accessor_index >= accessors.len() {
+                    return Err(PcAssetError::named(
+                        "glTF attribute references a missing accessor",
+                        name,
+                    ));
+                }
+                let accessor = &accessors[accessor_index];
+                accessor.validate_shape()?;
+                validate_attribute_shape(name, accessor)?;
+                let view_index = match accessor.buffer_view {
+                    Some(v) => v,
+                    None => {
+                        return Err(PcAssetError::named(
+                            "glTF vertex attribute accessor has no bufferView",
+                            name,
+                        ));
+                    }
+                };
+                if view_index >= views.len() {
+                    return Err(PcAssetError::named(
+                        "glTF attribute references a missing bufferView",
+                        name,
+                    ));
+                }
+                let view = views[view_index];
+                view.validate(buffers)?;
+                match vertex_count {
+                    None => vertex_count = Some(accessor.count),
+                    Some(c) => {
+                        if c != accessor.count {
+                            return Err(PcAssetError::named(
+                                "glTF vertex attribute counts disagree",
+                                name,
+                            ));
+                        }
+                    }
+                }
+                if name == "POSITION" {
+                    has_position = true;
+                }
+                if name == "NORMAL" {
+                    has_normal = true;
+                }
+                if name == "JOINTS_0" {
+                    has_joints = true;
+                }
+                if name == "WEIGHTS_0" {
+                    has_weights = true;
+                }
+                let size = accessor.element_byte_size();
+                descs.push(VertexAttributeDesc {
+                    attribute: attributes[i].0.clone(),
+                    semantic: str_of(semantic),
+                    accessor_index,
+                    size,
+                    offset: view.byte_offset + accessor.byte_offset,
+                    stride: match view.byte_stride {
+                        Some(s) => s,
+                        None => size,
+                    },
+                    count: accessor.count,
+                    components: accessor.num_components(),
+                    component_type: accessor.component_type,
+                    normalize: accessor.normalized,
+                });
+            }
+        }
+        i += 1;
+    }
+    if !has_position {
+        return Err(PcAssetError::new(
+            "glTF primitive has no POSITION attribute",
+        ));
+    }
+    if has_joints != has_weights {
+        return Err(PcAssetError::new(
+            "glTF JOINTS_0 and WEIGHTS_0 must appear together",
+        ));
+    }
+    Ok(VertexBufferPlan {
+        attributes: descs,
+        dropped,
+        vertex_count: match vertex_count {
+            Some(c) => c,
+            None => 0,
+        },
+        needs_generated_normals: !has_normal,
+    })
+}
+
+/// One morph target of a primitive (createMesh targets):
+/// delta positions/normals decoded as float data
+/// (dequantized when normalized), name from mesh
+/// extras.targetNames or the index, default weight from
+/// mesh.weights.
+#[derive(Drop, Clone, Debug)]
+pub struct MorphTargetDesc {
+    pub name: String,
+    pub default_weight: Option<f64>,
+    pub delta_positions: Option<Vec<f64>>,
+    pub delta_normals: Option<Vec<f64>>,
+    pub aabb: Option<((f64, f64, f64), (f64, f64, f64))>,
+}
+
+/// Decode one primitive's morph targets. `targets` entries
+/// are (POSITION accessor, NORMAL accessor) index pairs;
+/// tangent deltas are ignored upstream and not taken here.
+pub fn decode_morph_targets(
+    targets: &Vec<(Option<usize>, Option<usize>)>,
+    target_names: &Vec<String>,
+    default_weights: &Vec<f64>,
+    vertex_count: usize,
+    accessors: &Vec<AccessorDesc>,
+    buffers: &Vec<Vec<u8>>,
+    views: &Vec<BufferViewDesc>,
+) -> PcAssetResult<Vec<MorphTargetDesc>> {
+    if !target_names.is_empty() && target_names.len() != targets.len() {
+        return Err(PcAssetError::new(
+            "glTF morph targetNames length does not match targets",
+        ));
+    }
+    if !default_weights.is_empty()
+        && default_weights.len() != targets.len()
+    {
+        return Err(PcAssetError::new(
+            "glTF mesh weights length does not match morph targets",
+        ));
+    }
+    let mut out: Vec<MorphTargetDesc> = Vec::new();
+    let mut i = 0;
+    while i < targets.len() {
+        let mut delta_positions: Option<Vec<f64>> = None;
+        let mut delta_normals: Option<Vec<f64>> = None;
+        let mut aabb = None;
+        if let Some(index) = targets[i].0 {
+            let accessor = morph_accessor(accessors, index, "POSITION")?;
+            if accessor.count != vertex_count {
+                return Err(PcAssetError::new(
+                    "glTF morph delta position count != vertex count",
+                ));
+            }
+            delta_positions =
+                Some(accessor.decode_float(buffers, views)?);
+            aabb = accessor.bounding_box()?;
+        }
+        if let Some(index) = targets[i].1 {
+            let accessor = morph_accessor(accessors, index, "NORMAL")?;
+            if accessor.count != vertex_count {
+                return Err(PcAssetError::new(
+                    "glTF morph delta normal count != vertex count",
+                ));
+            }
+            delta_normals = Some(accessor.decode_float(buffers, views)?);
+        }
+        if delta_positions.is_none() && delta_normals.is_none() {
+            return Err(PcAssetError::new(
+                "glTF morph target has neither POSITION nor NORMAL delta",
+            ));
+        }
+        let default_weight = if default_weights.is_empty() {
+            None
+        } else {
+            let w = default_weights[i];
+            if !w.is_finite() {
+                return Err(PcAssetError::new(
+                    "glTF morph default weight must be finite",
+                ));
+            }
+            Some(w)
+        };
+        out.push(MorphTargetDesc {
+            name: if target_names.is_empty() {
+                usize_text(i)
+            } else {
+                target_names[i].clone()
+            },
+            default_weight,
+            delta_positions,
+            delta_normals,
+            aabb,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn morph_accessor<'a>(
+    accessors: &'a Vec<AccessorDesc>,
+    index: usize,
+    what: &str,
+) -> PcAssetResult<&'a AccessorDesc> {
+    if index >= accessors.len() {
+        return Err(PcAssetError::named(
+            "glTF morph target references a missing accessor",
+            what,
+        ));
+    }
+    let accessor = &accessors[index];
+    if accessor.ty != AccessorType::Vec3 {
+        return Err(PcAssetError::named(
+            "glTF morph delta accessor must be VEC3",
+            what,
+        ));
+    }
+    Ok(accessor)
+}
+
+/// createMesh's per-primitive decisions as data.
+#[derive(Clone, Copy, Debug)]
+pub struct PrimitivePlan {
+    pub mode: PrimitiveMode,
+    pub indexed: bool,
+    /// Index count when indexed, else vertex count.
+    pub count: usize,
+    pub vertex_count: usize,
+    pub material: Option<usize>,
+    /// Triangle primitive without NORMAL: flat-shaded
+    /// material clone upstream (applyFlatShading).
+    pub flat_shaded: bool,
+    pub needs_generated_normals: bool,
+    pub aabb: Option<((f64, f64, f64), (f64, f64, f64))>,
+}
+
+pub fn plan_primitive(
+    mode: Option<u32>,
+    index_count: Option<usize>,
+    material: Option<usize>,
+    material_count: usize,
+    vertex_plan: &VertexBufferPlan,
+    position_accessor: &AccessorDesc,
+) -> PcAssetResult<PrimitivePlan> {
+    let mode = PrimitiveMode::parse(mode)?;
+    if let Some(m) = material {
+        if m >= material_count {
+            return Err(PcAssetError::new(
+                "glTF primitive material index out of range",
+            ));
+        }
+    }
+    if position_accessor.count != vertex_plan.vertex_count {
+        return Err(PcAssetError::new(
+            "glTF POSITION count does not match vertex plan",
+        ));
+    }
+    let (indexed, count) = match index_count {
+        Some(c) => (true, c),
+        None => (false, vertex_plan.vertex_count),
+    };
+    mode.validate_count(count)?;
+    Ok(PrimitivePlan {
+        mode,
+        indexed,
+        count,
+        vertex_count: vertex_plan.vertex_count,
+        material,
+        flat_shaded: vertex_plan.needs_generated_normals
+            && mode.is_triangle(),
+        needs_generated_normals: vertex_plan.needs_generated_normals,
+        aabb: position_accessor.bounding_box()?,
+    })
+}

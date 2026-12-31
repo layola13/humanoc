@@ -1,0 +1,961 @@
+// PlayCanvas glTF accessor decode (framework/parsers/glb/
+// gltf-accessor.js + glb-parser.js createVertexBuffer /
+// createMesh index handling, MIT; reference read-only).
+//
+// This is the decode surface the first asset section left
+// registered-only: component/accessor types, bufferView
+// stride flattening, sparse patching, normalized
+// dequantization (KHR_mesh_quantization), bounding boxes,
+// attribute semantics, primitive modes and index formats.
+// Values decode into Vec<f64> (every glTF component type is
+// exact in f64: i32/u32/f32 all fit), with decode_u32 for
+// index/joint data. Geometry still renders through bob;
+// this layer owns the byte-level truth the asset line can
+// verify without a GPU.
+//
+// Loud deviations from upstream (AGENTS.md honesty rules):
+// unknown component/accessor type or primitive mode fails
+// (upstream defaults to 0 / VEC3 / TRIANGLES), sparse
+// indices out of range or not strictly increasing fail
+// (upstream writes past the array / overwrites silently),
+// and every byte extent is bounds- and overflow-checked
+// (upstream typed-array views throw or read garbage).
+
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+
+fn add(a: usize, b: usize, what: &str) -> PcAssetResult<usize> {
+    match a.checked_add(b) {
+        Some(v) => Ok(v),
+        None => Err(PcAssetError::named("glTF byte extent overflow", what)),
+    }
+}
+
+fn mul(a: usize, b: usize, what: &str) -> PcAssetResult<usize> {
+    match a.checked_mul(b) {
+        Some(v) => Ok(v),
+        None => Err(PcAssetError::named("glTF byte extent overflow", what)),
+    }
+}
+
+/// glTF componentType codes 5120..5126 (GltfAccessor
+/// getComponentType / getComponentSizeInBytes /
+/// getComponentDataType). Engine TYPE_* codes are the
+/// platform/graphics constants the vertex format carries.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ComponentType {
+    Int8,
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    UInt32,
+    Float32,
+}
+
+impl ComponentType {
+    pub fn parse(code: u32) -> PcAssetResult<ComponentType> {
+        match code {
+            5120 => Ok(ComponentType::Int8),
+            5121 => Ok(ComponentType::UInt8),
+            5122 => Ok(ComponentType::Int16),
+            5123 => Ok(ComponentType::UInt16),
+            5124 => Ok(ComponentType::Int32),
+            5125 => Ok(ComponentType::UInt32),
+            5126 => Ok(ComponentType::Float32),
+            _ => Err(PcAssetError::new(
+                "unknown glTF accessor componentType (want 5120..5126)",
+            )),
+        }
+    }
+
+    pub fn code(&self) -> u32 {
+        match self {
+            ComponentType::Int8 => 5120,
+            ComponentType::UInt8 => 5121,
+            ComponentType::Int16 => 5122,
+            ComponentType::UInt16 => 5123,
+            ComponentType::Int32 => 5124,
+            ComponentType::UInt32 => 5125,
+            ComponentType::Float32 => 5126,
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            ComponentType::Int8 | ComponentType::UInt8 => 1,
+            ComponentType::Int16 | ComponentType::UInt16 => 2,
+            ComponentType::Int32
+            | ComponentType::UInt32
+            | ComponentType::Float32 => 4,
+        }
+    }
+
+    /// PlayCanvas TYPE_* vertex element code.
+    pub fn engine_type_code(&self) -> u32 {
+        match self {
+            ComponentType::Int8 => 0,
+            ComponentType::UInt8 => 1,
+            ComponentType::Int16 => 2,
+            ComponentType::UInt16 => 3,
+            ComponentType::Int32 => 4,
+            ComponentType::UInt32 => 5,
+            ComponentType::Float32 => 6,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            ComponentType::Int8 => "TYPE_INT8",
+            ComponentType::UInt8 => "TYPE_UINT8",
+            ComponentType::Int16 => "TYPE_INT16",
+            ComponentType::UInt16 => "TYPE_UINT16",
+            ComponentType::Int32 => "TYPE_INT32",
+            ComponentType::UInt32 => "TYPE_UINT32",
+            ComponentType::Float32 => "TYPE_FLOAT32",
+        }
+    }
+
+    pub fn is_float(&self) -> bool {
+        *self == ComponentType::Float32
+    }
+
+    pub fn is_signed(&self) -> bool {
+        match self {
+            ComponentType::Int8
+            | ComponentType::Int16
+            | ComponentType::Int32 => true,
+            _ => false,
+        }
+    }
+
+    /// Normalized accessors only exist for 8/16-bit integers
+    /// (glTF spec; upstream dequantize is identity for the
+    /// rest, which would silently misread the data).
+    pub fn supports_normalized(&self) -> bool {
+        match self {
+            ComponentType::Int8
+            | ComponentType::UInt8
+            | ComponentType::Int16
+            | ComponentType::UInt16 => true,
+            _ => false,
+        }
+    }
+
+    /// getDequantizeFunc: signed clamps at -1 (the -128 /
+    /// -32768 code point), unsigned scales to [0,1].
+    pub fn dequantize(&self, x: f64) -> f64 {
+        match self {
+            ComponentType::Int8 => {
+                let v = x / 127.0;
+                if v < -1.0 { -1.0 } else { v }
+            }
+            ComponentType::UInt8 => x / 255.0,
+            ComponentType::Int16 => {
+                let v = x / 32767.0;
+                if v < -1.0 { -1.0 } else { v }
+            }
+            ComponentType::UInt16 => x / 65535.0,
+            _ => x,
+        }
+    }
+}
+
+/// glTF accessor type (getNumComponents). MAT2 is 4
+/// components packed, not the padded 8 of the spec's
+/// in-memory layout note; upstream reads it packed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AccessorType {
+    Scalar,
+    Vec2,
+    Vec3,
+    Vec4,
+    Mat2,
+    Mat3,
+    Mat4,
+}
+
+impl AccessorType {
+    pub fn parse(name: &str) -> PcAssetResult<AccessorType> {
+        match name {
+            "SCALAR" => Ok(AccessorType::Scalar),
+            "VEC2" => Ok(AccessorType::Vec2),
+            "VEC3" => Ok(AccessorType::Vec3),
+            "VEC4" => Ok(AccessorType::Vec4),
+            "MAT2" => Ok(AccessorType::Mat2),
+            "MAT3" => Ok(AccessorType::Mat3),
+            "MAT4" => Ok(AccessorType::Mat4),
+            _ => Err(PcAssetError::named(
+                "unknown glTF accessor type",
+                name,
+            )),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            AccessorType::Scalar => "SCALAR",
+            AccessorType::Vec2 => "VEC2",
+            AccessorType::Vec3 => "VEC3",
+            AccessorType::Vec4 => "VEC4",
+            AccessorType::Mat2 => "MAT2",
+            AccessorType::Mat3 => "MAT3",
+            AccessorType::Mat4 => "MAT4",
+        }
+    }
+
+    pub fn num_components(&self) -> usize {
+        match self {
+            AccessorType::Scalar => 1,
+            AccessorType::Vec2 => 2,
+            AccessorType::Vec3 => 3,
+            AccessorType::Vec4 | AccessorType::Mat2 => 4,
+            AccessorType::Mat3 => 9,
+            AccessorType::Mat4 => 16,
+        }
+    }
+}
+
+/// glTF bufferView as createBufferViews resolves it: a
+/// byte window into a buffer, byteStride carried alongside
+/// (upstream staples it onto the typed array).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct BufferViewDesc {
+    pub buffer: usize,
+    pub byte_offset: usize,
+    pub byte_length: usize,
+    pub byte_stride: Option<usize>,
+}
+
+impl BufferViewDesc {
+    pub fn validate(&self, buffers: &Vec<Vec<u8>>) -> PcAssetResult<()> {
+        if self.buffer >= buffers.len() {
+            return Err(PcAssetError::new(
+                "glTF bufferView references a missing buffer",
+            ));
+        }
+        let end = add(self.byte_offset, self.byte_length, "bufferView")?;
+        if end > buffers[self.buffer].len() {
+            return Err(PcAssetError::new(
+                "glTF bufferView overruns its buffer",
+            ));
+        }
+        if let Some(stride) = self.byte_stride {
+            // glTF spec: byteStride is 4..252, multiple of 4.
+            if stride < 4 || stride > 252 || stride % 4 != 0 {
+                return Err(PcAssetError::new(
+                    "glTF bufferView byteStride must be a multiple of 4 in [4,252]",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sparse accessor patch (accessor.sparse): indices and
+/// values live in their own bufferViews, values share the
+/// accessor's type/componentType.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SparseDesc {
+    pub count: usize,
+    pub indices_view: usize,
+    pub indices_byte_offset: usize,
+    pub indices_type: ComponentType,
+    pub values_view: usize,
+    pub values_byte_offset: usize,
+}
+
+/// One glTF accessor. Empty min/max means absent (upstream
+/// getBoundingBox then returns null). No bufferView means
+/// zero-filled base data (sparse patches on top of zeros).
+#[derive(Drop, Clone, Debug)]
+pub struct AccessorDesc {
+    pub buffer_view: Option<usize>,
+    pub byte_offset: usize,
+    pub component_type: ComponentType,
+    pub count: usize,
+    pub ty: AccessorType,
+    pub normalized: bool,
+    pub min: Vec<f64>,
+    pub max: Vec<f64>,
+    pub sparse: Option<SparseDesc>,
+}
+
+impl AccessorDesc {
+    pub fn plain(
+        buffer_view: usize,
+        component_type: ComponentType,
+        count: usize,
+        ty: AccessorType,
+    ) -> AccessorDesc {
+        AccessorDesc {
+            buffer_view: Some(buffer_view),
+            byte_offset: 0,
+            component_type,
+            count,
+            ty,
+            normalized: false,
+            min: Vec::new(),
+            max: Vec::new(),
+            sparse: None,
+        }
+    }
+
+    pub fn num_components(&self) -> usize {
+        self.ty.num_components()
+    }
+
+    pub fn element_byte_size(&self) -> usize {
+        self.num_components() * self.component_type.byte_size()
+    }
+
+    pub fn value_count(&self) -> PcAssetResult<usize> {
+        mul(self.count, self.num_components(), "accessor values")
+    }
+
+    pub fn validate_shape(&self) -> PcAssetResult<()> {
+        if self.normalized && !self.component_type.supports_normalized() {
+            return Err(PcAssetError::named(
+                "normalized glTF accessor needs an 8/16-bit integer componentType",
+                self.component_type.name(),
+            ));
+        }
+        if self.min.len() != self.max.len() {
+            return Err(PcAssetError::new(
+                "glTF accessor min/max must be declared together",
+            ));
+        }
+        if !self.min.is_empty() {
+            if self.min.len() != self.num_components() {
+                return Err(PcAssetError::new(
+                    "glTF accessor min/max length must equal component count",
+                ));
+            }
+            let mut i = 0;
+            while i < self.min.len() {
+                if !self.min[i].is_finite() || !self.max[i].is_finite() {
+                    return Err(PcAssetError::new(
+                        "glTF accessor min/max must be finite",
+                    ));
+                }
+                if self.min[i] > self.max[i] {
+                    return Err(PcAssetError::new(
+                        "glTF accessor min exceeds max",
+                    ));
+                }
+                i += 1;
+            }
+        }
+        if let Some(sparse) = self.sparse {
+            if sparse.count > self.count {
+                return Err(PcAssetError::new(
+                    "glTF sparse count exceeds accessor count",
+                ));
+            }
+            match sparse.indices_type {
+                ComponentType::UInt8
+                | ComponentType::UInt16
+                | ComponentType::UInt32 => {}
+                _ => {
+                    return Err(PcAssetError::named(
+                        "glTF sparse indices must be unsigned 8/16/32-bit",
+                        sparse.indices_type.name(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// GltfAccessor.getData with flattening: strided views
+    /// are repacked tight, sparse values patch a copy of
+    /// the base (or zeros), missing bufferView is zeros.
+    /// Upstream's non-flatten path aliases the buffer; this
+    /// always copies, which no consumer can observe except
+    /// through mutation (none upstream mutates in place
+    /// except the sparse copy, already a copy there).
+    pub fn decode(
+        &self,
+        buffers: &Vec<Vec<u8>>,
+        views: &Vec<BufferViewDesc>,
+    ) -> PcAssetResult<Vec<f64>> {
+        self.validate_shape()?;
+        let mut result = match self.buffer_view {
+            Some(view) => self.decode_view(
+                buffers,
+                views,
+                view,
+                self.byte_offset,
+                self.component_type,
+                self.count,
+                self.num_components(),
+            )?,
+            None => {
+                let mut zeros = Vec::new();
+                let total = self.value_count()?;
+                let mut i = 0;
+                while i < total {
+                    zeros.push(0.0);
+                    i += 1;
+                }
+                zeros
+            }
+        };
+        if let Some(sparse) = self.sparse {
+            let indices = self.decode_view(
+                buffers,
+                views,
+                sparse.indices_view,
+                sparse.indices_byte_offset,
+                sparse.indices_type,
+                sparse.count,
+                1,
+            )?;
+            let values = self.decode_view(
+                buffers,
+                views,
+                sparse.values_view,
+                sparse.values_byte_offset,
+                self.component_type,
+                sparse.count,
+                self.num_components(),
+            )?;
+            let components = self.num_components();
+            let mut prev: Option<usize> = None;
+            let mut i = 0;
+            while i < sparse.count {
+                let target = indices[i] as usize;
+                if target >= self.count {
+                    return Err(PcAssetError::new(
+                        "glTF sparse index out of accessor range",
+                    ));
+                }
+                if let Some(p) = prev {
+                    if target <= p {
+                        return Err(PcAssetError::new(
+                            "glTF sparse indices must be strictly increasing",
+                        ));
+                    }
+                }
+                prev = Some(target);
+                let mut j = 0;
+                while j < components {
+                    result[target * components + j] =
+                        values[i * components + j];
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+        Ok(result)
+    }
+
+    /// getDataFloat32: normalized integer data dequantizes;
+    /// float and unnormalized data pass through by value
+    /// (upstream keeps the integer typed array then, the
+    /// numeric values are the same).
+    pub fn decode_float(
+        &self,
+        buffers: &Vec<Vec<u8>>,
+        views: &Vec<BufferViewDesc>,
+    ) -> PcAssetResult<Vec<f64>> {
+        let data = self.decode(buffers, views)?;
+        if self.component_type.is_float() || !self.normalized {
+            return Ok(data);
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            out.push(self.component_type.dequantize(data[i]));
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    /// Index/joint decode: integer components only, every
+    /// value must fit u32 (signed negatives fail loudly
+    /// instead of wrapping into a huge index).
+    pub fn decode_u32(
+        &self,
+        buffers: &Vec<Vec<u8>>,
+        views: &Vec<BufferViewDesc>,
+    ) -> PcAssetResult<Vec<u32>> {
+        if self.component_type.is_float() {
+            return Err(PcAssetError::new(
+                "glTF index/joint accessor must not be float",
+            ));
+        }
+        if self.normalized {
+            return Err(PcAssetError::new(
+                "glTF index/joint accessor must not be normalized",
+            ));
+        }
+        let data = self.decode(buffers, views)?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            let v = data[i];
+            if v < 0.0 || v > 4294967295.0 || v != v.floor() {
+                return Err(PcAssetError::new(
+                    "glTF index/joint value out of u32 range",
+                ));
+            }
+            out.push(v as u32);
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    /// getBoundingBox: center + half extents of min/max,
+    /// dequantized first when normalized. None when the
+    /// accessor declares no min/max (upstream null).
+    pub fn bounding_box(
+        &self,
+    ) -> PcAssetResult<Option<((f64, f64, f64), (f64, f64, f64))>> {
+        self.validate_shape()?;
+        if self.min.is_empty() {
+            return Ok(None);
+        }
+        if self.num_components() < 3 {
+            return Err(PcAssetError::new(
+                "glTF bounding box needs at least VEC3 min/max",
+            ));
+        }
+        let mut lo = [0.0, 0.0, 0.0];
+        let mut hi = [0.0, 0.0, 0.0];
+        let mut i = 0;
+        while i < 3 {
+            lo[i] = if self.normalized {
+                self.component_type.dequantize(self.min[i])
+            } else {
+                self.min[i]
+            };
+            hi[i] = if self.normalized {
+                self.component_type.dequantize(self.max[i])
+            } else {
+                self.max[i]
+            };
+            i += 1;
+        }
+        Ok(Some((
+            (
+                (hi[0] + lo[0]) * 0.5,
+                (hi[1] + lo[1]) * 0.5,
+                (hi[2] + lo[2]) * 0.5,
+            ),
+            (
+                (hi[0] - lo[0]) * 0.5,
+                (hi[1] - lo[1]) * 0.5,
+                (hi[2] - lo[2]) * 0.5,
+            ),
+        )))
+    }
+
+    fn decode_view(
+        &self,
+        buffers: &Vec<Vec<u8>>,
+        views: &Vec<BufferViewDesc>,
+        view_index: usize,
+        byte_offset: usize,
+        component_type: ComponentType,
+        count: usize,
+        components: usize,
+    ) -> PcAssetResult<Vec<f64>> {
+        if view_index >= views.len() {
+            return Err(PcAssetError::new(
+                "glTF accessor references a missing bufferView",
+            ));
+        }
+        let view = views[view_index];
+        view.validate(buffers)?;
+        let comp_size = component_type.byte_size();
+        // glTF spec: accessor byteOffset and the combined
+        // offset are aligned to the component size.
+        if byte_offset % comp_size != 0
+            || add(view.byte_offset, byte_offset, "accessor offset")?
+                % comp_size
+                != 0
+        {
+            return Err(PcAssetError::new(
+                "glTF accessor offset is not component-aligned",
+            ));
+        }
+        let element_size = mul(components, comp_size, "element size")?;
+        let stride = match view.byte_stride {
+            Some(s) => {
+                if s < element_size {
+                    return Err(PcAssetError::new(
+                        "glTF bufferView byteStride is smaller than the element",
+                    ));
+                }
+                s
+            }
+            None => element_size,
+        };
+        if count > 0 {
+            let last = mul(count - 1, stride, "accessor span")?;
+            let extent = add(
+                add(byte_offset, last, "accessor span")?,
+                element_size,
+                "accessor span",
+            )?;
+            if extent > view.byte_length {
+                return Err(PcAssetError::new(
+                    "glTF accessor overruns its bufferView",
+                ));
+            }
+        } else if byte_offset > view.byte_length {
+            return Err(PcAssetError::new(
+                "glTF accessor offset overruns its bufferView",
+            ));
+        }
+        let bytes = &buffers[view.buffer];
+        let base = add(view.byte_offset, byte_offset, "accessor base")?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < count {
+            let element = base + i * stride;
+            let mut j = 0;
+            while j < components {
+                out.push(read_component(
+                    bytes,
+                    element + j * comp_size,
+                    component_type,
+                ));
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// Little-endian component read (glTF is LE throughout),
+/// sign-extended; float32 widened exactly to f64.
+pub fn read_component(
+    bytes: &Vec<u8>,
+    offset: usize,
+    component_type: ComponentType,
+) -> f64 {
+    match component_type {
+        // Sign extension is manual: unsigned->signed casts
+        // do not sign-extend in Rattle.
+        ComponentType::Int8 => {
+            let v = bytes[offset] as f64;
+            if v >= 128.0 { v - 256.0 } else { v }
+        }
+        ComponentType::UInt8 => bytes[offset] as f64,
+        ComponentType::Int16 => {
+            let v = (bytes[offset] as u16
+                | ((bytes[offset + 1] as u16) << 8)) as f64;
+            if v >= 32768.0 { v - 65536.0 } else { v }
+        }
+        ComponentType::UInt16 => {
+            (bytes[offset] as u16 | ((bytes[offset + 1] as u16) << 8))
+                as f64
+        }
+        ComponentType::Int32 => {
+            let v = (bytes[offset] as u32
+                | ((bytes[offset + 1] as u32) << 8)
+                | ((bytes[offset + 2] as u32) << 16)
+                | ((bytes[offset + 3] as u32) << 24)) as f64;
+            if v >= 2147483648.0 { v - 4294967296.0 } else { v }
+        }
+        ComponentType::UInt32 => {
+            (bytes[offset] as u32
+                | ((bytes[offset + 1] as u32) << 8)
+                | ((bytes[offset + 2] as u32) << 16)
+                | ((bytes[offset + 3] as u32) << 24)) as f64
+        }
+        ComponentType::Float32 => {
+            let v = bytes[offset] as u32
+                | ((bytes[offset + 1] as u32) << 8)
+                | ((bytes[offset + 2] as u32) << 16)
+                | ((bytes[offset + 3] as u32) << 24);
+            f32::from_bits(v) as f64
+        }
+    }
+}
+
+/// extractComponent: one lane of interleaved data.
+pub fn extract_component(
+    source: &Vec<f64>,
+    num_components: usize,
+    component: usize,
+    count: usize,
+) -> PcAssetResult<Vec<f64>> {
+    if num_components == 0 || component >= num_components {
+        return Err(PcAssetError::new(
+            "glTF extractComponent lane out of range",
+        ));
+    }
+    if mul(count, num_components, "extractComponent")? > source.len() {
+        return Err(PcAssetError::new(
+            "glTF extractComponent overruns source data",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < count {
+        out.push(source[i * num_components + component]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// gltfToEngineSemanticMap (X-macro single data source):
+/// the 14 attribute names createVertexBuffer keeps; every
+/// other attribute (JOINTS_1, COLOR_1, custom _FOO, ...)
+/// is dropped upstream and reported as None here so the
+/// caller decides loudly instead of silently.
+macro_rules! pc_attribute_semantics {
+    ($($gltf:literal $engine:literal);* $(;)?) => {
+        pub const ATTRIBUTE_SEMANTICS: &[(&str, &str)] = &[
+            $(($gltf, $engine)),*
+        ];
+    };
+}
+
+pc_attribute_semantics! {
+    "POSITION" "POSITION";
+    "NORMAL" "NORMAL";
+    "TANGENT" "TANGENT";
+    "COLOR_0" "COLOR";
+    "JOINTS_0" "BLENDINDICES";
+    "WEIGHTS_0" "BLENDWEIGHT";
+    "TEXCOORD_0" "TEXCOORD0";
+    "TEXCOORD_1" "TEXCOORD1";
+    "TEXCOORD_2" "TEXCOORD2";
+    "TEXCOORD_3" "TEXCOORD3";
+    "TEXCOORD_4" "TEXCOORD4";
+    "TEXCOORD_5" "TEXCOORD5";
+    "TEXCOORD_6" "TEXCOORD6";
+    "TEXCOORD_7" "TEXCOORD7"
+}
+
+pub fn semantic_for_attribute(name: &str) -> Option<&'static str> {
+    let mut i = 0;
+    while i < ATTRIBUTE_SEMANTICS.len() {
+        if ATTRIBUTE_SEMANTICS[i].0 == name {
+            return Some(ATTRIBUTE_SEMANTICS[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Primitive mode (getPrimitiveType): absent mode is
+/// TRIANGLES, codes match glTF and PlayCanvas PRIMITIVE_*.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PrimitiveMode {
+    Points,
+    Lines,
+    LineLoop,
+    LineStrip,
+    Triangles,
+    TriangleStrip,
+    TriangleFan,
+}
+
+impl PrimitiveMode {
+    pub fn parse(mode: Option<u32>) -> PcAssetResult<PrimitiveMode> {
+        match mode {
+            None => Ok(PrimitiveMode::Triangles),
+            Some(0) => Ok(PrimitiveMode::Points),
+            Some(1) => Ok(PrimitiveMode::Lines),
+            Some(2) => Ok(PrimitiveMode::LineLoop),
+            Some(3) => Ok(PrimitiveMode::LineStrip),
+            Some(4) => Ok(PrimitiveMode::Triangles),
+            Some(5) => Ok(PrimitiveMode::TriangleStrip),
+            Some(6) => Ok(PrimitiveMode::TriangleFan),
+            Some(_) => Err(PcAssetError::new(
+                "unknown glTF primitive mode (want 0..6)",
+            )),
+        }
+    }
+
+    pub fn code(&self) -> u32 {
+        match self {
+            PrimitiveMode::Points => 0,
+            PrimitiveMode::Lines => 1,
+            PrimitiveMode::LineLoop => 2,
+            PrimitiveMode::LineStrip => 3,
+            PrimitiveMode::Triangles => 4,
+            PrimitiveMode::TriangleStrip => 5,
+            PrimitiveMode::TriangleFan => 6,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            PrimitiveMode::Points => "PRIMITIVE_POINTS",
+            PrimitiveMode::Lines => "PRIMITIVE_LINES",
+            PrimitiveMode::LineLoop => "PRIMITIVE_LINELOOP",
+            PrimitiveMode::LineStrip => "PRIMITIVE_LINESTRIP",
+            PrimitiveMode::Triangles => "PRIMITIVE_TRIANGLES",
+            PrimitiveMode::TriangleStrip => "PRIMITIVE_TRISTRIP",
+            PrimitiveMode::TriangleFan => "PRIMITIVE_TRIFAN",
+        }
+    }
+
+    /// isTriangleMode: only these can carry a face normal /
+    /// flat shading.
+    pub fn is_triangle(&self) -> bool {
+        match self {
+            PrimitiveMode::Triangles
+            | PrimitiveMode::TriangleStrip
+            | PrimitiveMode::TriangleFan => true,
+            _ => false,
+        }
+    }
+
+    /// Vertex/index count sanity per mode (upstream passes
+    /// the count through; a triangle list of 4 indices
+    /// would draw garbage, so it fails here).
+    pub fn validate_count(&self, count: usize) -> PcAssetResult<()> {
+        let ok = match self {
+            PrimitiveMode::Points => true,
+            PrimitiveMode::Lines => count % 2 == 0,
+            PrimitiveMode::LineLoop | PrimitiveMode::LineStrip => {
+                count == 0 || count >= 2
+            }
+            PrimitiveMode::Triangles => count % 3 == 0,
+            PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan => {
+                count == 0 || count >= 3
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(PcAssetError::named(
+                "glTF primitive count does not fit its mode",
+                self.name(),
+            ))
+        }
+    }
+}
+
+/// Index buffer format (createMesh): from the index
+/// accessor's typed array; WebGPU has no uint8 indices so
+/// upstream silently widens to uint16 there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IndexFormat {
+    UInt8,
+    UInt16,
+    UInt32,
+}
+
+impl IndexFormat {
+    pub fn from_component_type(
+        component_type: ComponentType,
+    ) -> PcAssetResult<IndexFormat> {
+        match component_type {
+            ComponentType::UInt8 => Ok(IndexFormat::UInt8),
+            ComponentType::UInt16 => Ok(IndexFormat::UInt16),
+            ComponentType::UInt32 => Ok(IndexFormat::UInt32),
+            _ => Err(PcAssetError::named(
+                "glTF indices must be unsigned 8/16/32-bit",
+                component_type.name(),
+            )),
+        }
+    }
+
+    pub fn code(&self) -> u32 {
+        match self {
+            IndexFormat::UInt8 => 0,
+            IndexFormat::UInt16 => 1,
+            IndexFormat::UInt32 => 2,
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            IndexFormat::UInt8 => 1,
+            IndexFormat::UInt16 => 2,
+            IndexFormat::UInt32 => 4,
+        }
+    }
+
+    pub fn for_device(&self, is_webgpu: bool) -> IndexFormat {
+        if is_webgpu && *self == IndexFormat::UInt8 {
+            IndexFormat::UInt16
+        } else {
+            *self
+        }
+    }
+}
+
+/// Decode a primitive's index accessor and validate every
+/// index against the vertex count (upstream trusts it; an
+/// out-of-range index is a GPU fault there, loud here).
+pub fn decode_indices(
+    accessor: &AccessorDesc,
+    buffers: &Vec<Vec<u8>>,
+    views: &Vec<BufferViewDesc>,
+    vertex_count: usize,
+    is_webgpu: bool,
+) -> PcAssetResult<(IndexFormat, Vec<u32>)> {
+    if accessor.ty != AccessorType::Scalar {
+        return Err(PcAssetError::new(
+            "glTF index accessor must be SCALAR",
+        ));
+    }
+    let format =
+        IndexFormat::from_component_type(accessor.component_type)?
+            .for_device(is_webgpu);
+    let indices = accessor.decode_u32(buffers, views)?;
+    let mut i = 0;
+    while i < indices.len() {
+        if indices[i] as usize >= vertex_count {
+            return Err(PcAssetError::new(
+                "glTF index out of vertex range",
+            ));
+        }
+        i += 1;
+    }
+    Ok((format, indices))
+}
+
+/// Vertex-buffer cache key (createVertexBuffer): sorted
+/// "ATTRIBUTE:accessorIndex" ids joined with commas, only
+/// over attributes the semantic map keeps.
+pub fn vertex_buffer_key(
+    attributes: &Vec<(String, usize)>,
+) -> PcAssetResult<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < attributes.len() {
+        if semantic_for_attribute(attributes[i].0.as_str()).is_some() {
+            let mut id = attributes[i].0.clone();
+            id.push(':');
+            id.push_str(crate::error::usize_text(attributes[i].1).as_str());
+            ids.push(id);
+        }
+        i += 1;
+    }
+    if ids.is_empty() {
+        return Err(PcAssetError::new(
+            "glTF primitive has no supported vertex attributes",
+        ));
+    }
+    // Insertion sort: attribute counts are tiny and the
+    // key must be deterministic (upstream Array.sort).
+    let mut a = 1;
+    while a < ids.len() {
+        let mut b = a;
+        while b > 0 && ids[b] < ids[b - 1] {
+            ids.swap(b, b - 1);
+            b -= 1;
+        }
+        a += 1;
+    }
+    let mut key = str_of("");
+    let mut k = 0;
+    while k < ids.len() {
+        if k > 0 {
+            key.push(',');
+        }
+        key.push_str(ids[k].as_str());
+        k += 1;
+    }
+    Ok(key)
+}

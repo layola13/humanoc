@@ -1,0 +1,634 @@
+// PlayCanvas glTF animation decode (framework/parsers/
+// glb-parser.js createAnimation + glb-animation.js, MIT;
+// reference read-only).
+//
+// createAnimation turns samplers/channels into an AnimTrack:
+// input/output AnimData deduped by accessor index, one curve
+// per sampler with a path per channel, morph-weight channels
+// split into one curve per target, quaternion keys flipped
+// into a consistent winding (non-cubic rotation only), and
+// duration from the last input time. This module reproduces
+// that as data; AnimTrack evaluation belongs to the anim
+// line, asset.data.events (glb-animation.js) ride along as
+// names for the caller to attach.
+//
+// Ordering fidelity: upstream input/output maps are JS
+// objects keyed by accessor index, so integer-like keys
+// iterate ascending, not sampler order; morph outputs use
+// negative keys and append in creation order. Both are
+// reproduced here.
+//
+// Loud deviations: unknown interpolation/path (upstream
+// defaults LINEAR / writes an undefined property), channel
+// without node, non-increasing or negative key times,
+// output component/count mismatch per path (cubic = 3x
+// keys), morph output not divisible into targets or
+// disagreeing with the mesh target count, cubic morph
+// weights (upstream split math silently mis-slices them),
+// and a sampler shared by weights + transform channels
+// (upstream drops the whole curve, transform included).
+
+use crate::accessor::{AccessorDesc, AccessorType, BufferViewDesc};
+use crate::error::{str_of, usize_text, PcAssetError, PcAssetResult};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Interpolation {
+    Step,
+    Linear,
+    CubicSpline,
+}
+
+impl Interpolation {
+    /// Absent interpolation is LINEAR (glTF default).
+    pub fn parse(name: Option<&str>) -> PcAssetResult<Interpolation> {
+        match name {
+            None => Ok(Interpolation::Linear),
+            Some("STEP") => Ok(Interpolation::Step),
+            Some("LINEAR") => Ok(Interpolation::Linear),
+            Some("CUBICSPLINE") => Ok(Interpolation::CubicSpline),
+            Some(other) => Err(PcAssetError::named(
+                "unknown glTF animation interpolation",
+                other,
+            )),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Interpolation::Step => "INTERPOLATION_STEP",
+            Interpolation::Linear => "INTERPOLATION_LINEAR",
+            Interpolation::CubicSpline => "INTERPOLATION_CUBIC",
+        }
+    }
+
+    /// Output elements per key: cubic stores in-tangent,
+    /// value, out-tangent triplets.
+    pub fn outputs_per_key(&self) -> usize {
+        match self {
+            Interpolation::CubicSpline => 3,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AnimPath {
+    Translation,
+    Rotation,
+    Scale,
+    Weights,
+}
+
+impl AnimPath {
+    pub fn parse(path: &str) -> PcAssetResult<AnimPath> {
+        match path {
+            "translation" => Ok(AnimPath::Translation),
+            "rotation" => Ok(AnimPath::Rotation),
+            "scale" => Ok(AnimPath::Scale),
+            "weights" => Ok(AnimPath::Weights),
+            _ => Err(PcAssetError::named(
+                "unknown glTF animation channel path",
+                path,
+            )),
+        }
+    }
+
+    /// transformSchema property names; weights expand to
+    /// weight.<target> per morph curve.
+    pub fn property_path(&self) -> &str {
+        match self {
+            AnimPath::Translation => "localPosition",
+            AnimPath::Rotation => "localRotation",
+            AnimPath::Scale => "localScale",
+            AnimPath::Weights => "weight",
+        }
+    }
+
+    pub fn components(&self) -> Option<usize> {
+        match self {
+            AnimPath::Translation | AnimPath::Scale => Some(3),
+            AnimPath::Rotation => Some(4),
+            AnimPath::Weights => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SamplerDesc {
+    pub input: usize,
+    pub output: usize,
+    pub interpolation: Interpolation,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ChannelDesc {
+    pub sampler: usize,
+    pub node: Option<usize>,
+    pub path: AnimPath,
+}
+
+/// Node facts createAnimation needs: name + parent for the
+/// entity path, mesh for morph target names/count.
+#[derive(Drop, Clone, Debug)]
+pub struct AnimNodeInfo {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub mesh: Option<usize>,
+}
+
+/// AnimData: component count + flat float data.
+#[derive(Drop, Clone, Debug)]
+pub struct AnimData {
+    pub components: usize,
+    pub data: Vec<f64>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AnimCurvePath {
+    pub entity_path: Vec<String>,
+    pub property_path: String,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AnimCurve {
+    pub paths: Vec<AnimCurvePath>,
+    pub input: usize,
+    pub output: usize,
+    pub interpolation: Interpolation,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct DecodedAnimation {
+    pub name: String,
+    pub duration: f64,
+    pub inputs: Vec<AnimData>,
+    pub outputs: Vec<AnimData>,
+    pub curves: Vec<AnimCurve>,
+    /// asset.data.events names (glb-animation.js attaches
+    /// them as AnimEvents); filled by the caller.
+    pub events: Vec<String>,
+}
+
+fn accessor_at<'a>(
+    accessors: &'a Vec<AccessorDesc>,
+    index: usize,
+    what: &str,
+) -> PcAssetResult<&'a AccessorDesc> {
+    if index >= accessors.len() {
+        return Err(PcAssetError::named(
+            "glTF animation references a missing accessor",
+            what,
+        ));
+    }
+    Ok(&accessors[index])
+}
+
+fn entity_path(
+    nodes: &Vec<AnimNodeInfo>,
+    node: usize,
+) -> PcAssetResult<Vec<String>> {
+    let mut reversed: Vec<String> = Vec::new();
+    let mut current = Some(node);
+    let mut guard = 0usize;
+    while let Some(index) = current {
+        if index >= nodes.len() {
+            return Err(PcAssetError::new(
+                "glTF animation node out of range",
+            ));
+        }
+        guard += 1;
+        if guard > nodes.len() {
+            return Err(PcAssetError::new(
+                "glTF node parent chain contains a cycle",
+            ));
+        }
+        reversed.push(nodes[index].name.clone());
+        current = nodes[index].parent;
+    }
+    let mut path: Vec<String> = Vec::new();
+    let mut i = reversed.len();
+    while i > 0 {
+        i -= 1;
+        path.push(reversed[i].clone());
+    }
+    Ok(path)
+}
+
+/// Sorted unique accessor indices (JS integer-key order).
+fn sorted_unique(values: &Vec<usize>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < values.len() {
+        let mut seen = false;
+        let mut j = 0;
+        while j < out.len() {
+            if out[j] == values[i] {
+                seen = true;
+            }
+            j += 1;
+        }
+        if !seen {
+            out.push(values[i]);
+        }
+        i += 1;
+    }
+    let mut a = 1;
+    while a < out.len() {
+        let mut b = a;
+        while b > 0 && out[b] < out[b - 1] {
+            out.swap(b, b - 1);
+            b -= 1;
+        }
+        a += 1;
+    }
+    out
+}
+
+fn position_of(values: &Vec<usize>, value: usize) -> usize {
+    let mut i = 0;
+    while i < values.len() {
+        if values[i] == value {
+            return i;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Decode one glTF animation. `mesh_target_names[m]` is the
+/// mesh's extras.targetNames (empty when absent) and
+/// `mesh_target_counts[m]` its morph target count; both are
+/// indexed by glTF mesh index and may be shorter than the
+/// mesh list only when no weights channel touches them.
+pub fn decode_animation(
+    name: Option<&str>,
+    animation_index: usize,
+    samplers: &Vec<SamplerDesc>,
+    channels: &Vec<ChannelDesc>,
+    accessors: &Vec<AccessorDesc>,
+    buffers: &Vec<Vec<u8>>,
+    views: &Vec<BufferViewDesc>,
+    nodes: &Vec<AnimNodeInfo>,
+    mesh_target_names: &Vec<Vec<String>>,
+    mesh_target_counts: &Vec<usize>,
+) -> PcAssetResult<DecodedAnimation> {
+    // Validate channels first so sampler roles are known:
+    // a sampler is morph-split, transform, or unused.
+    let mut sampler_is_weights: Vec<bool> = Vec::new();
+    let mut sampler_is_transform: Vec<bool> = Vec::new();
+    let mut s = 0;
+    while s < samplers.len() {
+        sampler_is_weights.push(false);
+        sampler_is_transform.push(false);
+        s += 1;
+    }
+    let mut c = 0;
+    while c < channels.len() {
+        let channel = channels[c];
+        if channel.sampler >= samplers.len() {
+            return Err(PcAssetError::new(
+                "glTF animation channel sampler out of range",
+            ));
+        }
+        match channel.node {
+            Some(node) => {
+                if node >= nodes.len() {
+                    return Err(PcAssetError::new(
+                        "glTF animation channel node out of range",
+                    ));
+                }
+            }
+            None => {
+                return Err(PcAssetError::new(
+                    "glTF animation channel has no target node",
+                ));
+            }
+        }
+        if channel.path == AnimPath::Weights {
+            sampler_is_weights[channel.sampler] = true;
+        } else {
+            sampler_is_transform[channel.sampler] = true;
+        }
+        c += 1;
+    }
+    let mut s2 = 0;
+    while s2 < samplers.len() {
+        if sampler_is_weights[s2] && sampler_is_transform[s2] {
+            return Err(PcAssetError::new(
+                "glTF sampler shared by weights and transform channels",
+            ));
+        }
+        s2 += 1;
+    }
+
+    // Inputs/outputs deduped by accessor, ascending index.
+    let mut input_ids: Vec<usize> = Vec::new();
+    let mut output_ids: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < samplers.len() {
+        input_ids.push(samplers[i].input);
+        output_ids.push(samplers[i].output);
+        i += 1;
+    }
+    let input_order = sorted_unique(&input_ids);
+    let output_order = sorted_unique(&output_ids);
+
+    let mut inputs: Vec<AnimData> = Vec::new();
+    let mut ii = 0;
+    while ii < input_order.len() {
+        let accessor = accessor_at(accessors, input_order[ii], "input")?;
+        if accessor.ty != AccessorType::Scalar
+            || !accessor.component_type.is_float()
+        {
+            return Err(PcAssetError::new(
+                "glTF animation input must be SCALAR float",
+            ));
+        }
+        let data = accessor.decode_float(buffers, views)?;
+        let mut k = 0;
+        while k < data.len() {
+            if !data[k].is_finite() || data[k] < 0.0 {
+                return Err(PcAssetError::new(
+                    "glTF animation key time must be finite and non-negative",
+                ));
+            }
+            if k > 0 && data[k] <= data[k - 1] {
+                return Err(PcAssetError::new(
+                    "glTF animation key times must strictly increase",
+                ));
+            }
+            k += 1;
+        }
+        inputs.push(AnimData {
+            components: 1,
+            data,
+        });
+        ii += 1;
+    }
+
+    let mut outputs: Vec<AnimData> = Vec::new();
+    let mut oi = 0;
+    while oi < output_order.len() {
+        let accessor =
+            accessor_at(accessors, output_order[oi], "output")?;
+        let data = accessor.decode_float(buffers, views)?;
+        let mut k = 0;
+        while k < data.len() {
+            if !data[k].is_finite() {
+                return Err(PcAssetError::new(
+                    "glTF animation output value is not finite",
+                ));
+            }
+            k += 1;
+        }
+        outputs.push(AnimData {
+            components: accessor.num_components(),
+            data,
+        });
+        oi += 1;
+    }
+
+    // Per-sampler shape validation against its channel role.
+    let mut v = 0;
+    while v < samplers.len() {
+        let sampler = samplers[v];
+        let keys = inputs[position_of(&input_order, sampler.input)]
+            .data
+            .len();
+        let output = &outputs[position_of(&output_order, sampler.output)];
+        let per_key = sampler.interpolation.outputs_per_key();
+        if sampler_is_weights[v] {
+            if sampler.interpolation == Interpolation::CubicSpline {
+                return Err(PcAssetError::new(
+                    "cubic glTF morph weight animation is not split upstream",
+                ));
+            }
+            if output.components != 1 {
+                return Err(PcAssetError::new(
+                    "glTF morph weight output must be SCALAR",
+                ));
+            }
+            if keys == 0 || output.data.len() % keys != 0 {
+                return Err(PcAssetError::new(
+                    "glTF morph weight output does not divide into targets",
+                ));
+            }
+        } else if sampler_is_transform[v] {
+            // Component count checked per channel below;
+            // element count must be keys * per_key here.
+            let elements = output.data.len() / output.components;
+            if elements != keys * per_key {
+                return Err(PcAssetError::new(
+                    "glTF animation output count does not match input keys",
+                ));
+            }
+        }
+        v += 1;
+    }
+
+    // Curves: one per sampler (paths appended per channel),
+    // morph samplers replaced by per-target curves.
+    let mut curves: Vec<AnimCurve> = Vec::new();
+    let mut curve_of_sampler: Vec<Option<usize>> = Vec::new();
+    let mut s3 = 0;
+    while s3 < samplers.len() {
+        if sampler_is_weights[s3] {
+            curve_of_sampler.push(None);
+        } else {
+            curve_of_sampler.push(Some(curves.len()));
+            curves.push(AnimCurve {
+                paths: Vec::new(),
+                input: position_of(&input_order, samplers[s3].input),
+                output: position_of(&output_order, samplers[s3].output),
+                interpolation: samplers[s3].interpolation,
+            });
+        }
+        s3 += 1;
+    }
+
+    let mut morph_outputs: Vec<AnimData> = Vec::new();
+    let mut c2 = 0;
+    while c2 < channels.len() {
+        let channel = channels[c2];
+        let node = match channel.node {
+            Some(n) => n,
+            None => 0,
+        };
+        let path = entity_path(nodes, node)?;
+        if channel.path == AnimPath::Weights {
+            let sampler = samplers[channel.sampler];
+            let keys =
+                inputs[position_of(&input_order, sampler.input)]
+                    .data
+                    .len();
+            let source =
+                &outputs[position_of(&output_order, sampler.output)];
+            let target_count = source.data.len() / keys;
+            let mesh = match nodes[node].mesh {
+                Some(m) => m,
+                None => {
+                    return Err(PcAssetError::new(
+                        "glTF weights channel node has no mesh",
+                    ));
+                }
+            };
+            if mesh < mesh_target_counts.len()
+                && mesh_target_counts[mesh] != target_count
+            {
+                return Err(PcAssetError::new(
+                    "glTF morph weight target count != mesh morph targets",
+                ));
+            }
+            let names: Vec<String> = if mesh < mesh_target_names.len() {
+                mesh_target_names[mesh].clone()
+            } else {
+                Vec::new()
+            };
+            if !names.is_empty() && names.len() != target_count {
+                return Err(PcAssetError::new(
+                    "glTF morph targetNames length != weight targets",
+                ));
+            }
+            let mut t = 0;
+            while t < target_count {
+                let mut data: Vec<f64> = Vec::new();
+                let mut k = 0;
+                while k < keys {
+                    data.push(source.data[k * target_count + t]);
+                    k += 1;
+                }
+                morph_outputs.push(AnimData {
+                    components: 1,
+                    data,
+                });
+                let mut property = str_of("weight.");
+                if names.is_empty() {
+                    property.push_str(usize_text(t).as_str());
+                } else {
+                    property.push_str("name.");
+                    property.push_str(names[t].as_str());
+                }
+                curves.push(AnimCurve {
+                    paths: vec![AnimCurvePath {
+                        entity_path: path.clone(),
+                        property_path: property,
+                    }],
+                    input: position_of(&input_order, sampler.input),
+                    // Resolved after morph outputs append.
+                    output: outputs.len() + morph_outputs.len() - 1,
+                    interpolation: sampler.interpolation,
+                });
+                t += 1;
+            }
+        } else {
+            let sampler = samplers[channel.sampler];
+            let output =
+                &outputs[position_of(&output_order, sampler.output)];
+            match channel.path.components() {
+                Some(want) => {
+                    if output.components != want {
+                        return Err(PcAssetError::named(
+                            "glTF animation output components do not fit path",
+                            channel.path.property_path(),
+                        ));
+                    }
+                }
+                None => {}
+            }
+            let curve_index = match curve_of_sampler[channel.sampler] {
+                Some(index) => index,
+                None => {
+                    return Err(PcAssetError::new(
+                        "glTF transform channel on a morph sampler",
+                    ));
+                }
+            };
+            curves[curve_index].paths.push(AnimCurvePath {
+                entity_path: path,
+                property_path: str_of(channel.path.property_path()),
+            });
+        }
+        c2 += 1;
+    }
+    let mut m = 0;
+    while m < morph_outputs.len() {
+        outputs.push(morph_outputs[m].clone());
+        m += 1;
+    }
+
+    // Quaternion winding flip: rotation curves, non-cubic,
+    // each output array once (upstream sorts + dedups).
+    let mut quat_outputs: Vec<usize> = Vec::new();
+    let mut q = 0;
+    while q < curves.len() {
+        let curve = &curves[q];
+        if !curve.paths.is_empty()
+            && curve.paths[0].property_path == "localRotation"
+            && curve.interpolation != Interpolation::CubicSpline
+        {
+            let mut seen = false;
+            let mut j = 0;
+            while j < quat_outputs.len() {
+                if quat_outputs[j] == curve.output {
+                    seen = true;
+                }
+                j += 1;
+            }
+            if !seen {
+                quat_outputs.push(curve.output);
+            }
+        }
+        q += 1;
+    }
+    let mut f = 0;
+    while f < quat_outputs.len() {
+        let index = quat_outputs[f];
+        if outputs[index].components == 4 {
+            let len = outputs[index].data.len();
+            let mut j = 0;
+            while j + 4 < len {
+                let d = &outputs[index].data;
+                let dot = d[j] * d[j + 4]
+                    + d[j + 1] * d[j + 5]
+                    + d[j + 2] * d[j + 6]
+                    + d[j + 3] * d[j + 7];
+                if dot < 0.0 {
+                    let mut k = 0;
+                    while k < 4 {
+                        outputs[index].data[j + 4 + k] =
+                            -outputs[index].data[j + 4 + k];
+                        k += 1;
+                    }
+                }
+                j += 4;
+            }
+        }
+        f += 1;
+    }
+
+    let mut duration = 0.0f64;
+    let mut d = 0;
+    while d < inputs.len() {
+        let data = &inputs[d].data;
+        if !data.is_empty() && data[data.len() - 1] > duration {
+            duration = data[data.len() - 1];
+        }
+        d += 1;
+    }
+
+    Ok(DecodedAnimation {
+        name: match name {
+            Some(n) => str_of(n),
+            None => {
+                let mut generated = str_of("animation_");
+                generated.push_str(usize_text(animation_index).as_str());
+                generated
+            }
+        },
+        duration,
+        inputs,
+        outputs,
+        curves,
+        events: Vec::new(),
+    })
+}

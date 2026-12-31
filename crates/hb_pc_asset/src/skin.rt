@@ -1,0 +1,307 @@
+// PlayCanvas glTF skin decode (framework/parsers/
+// glb-parser.js createSkin / createSkins / linkSkins, MIT;
+// reference read-only).
+//
+// createSkin decodes inverseBindMatrices (MAT4 accessor,
+// flattened) or substitutes identity matrices, collects
+// bone names from the joint nodes, and dedups skins in a
+// cache keyed by bone names joined with '#'. linkSkins
+// attaches a node's skin to every mesh of the node's mesh
+// group. The Skin GPU object (bone texture / palette)
+// belongs to the renderer line; this module owns the
+// decoded bind data and the dedup/link decisions.
+//
+// Loud deviations: IBM accessor must be MAT4 float with
+// exactly one matrix per joint (upstream reads past the
+// data into undefined), joints must be unique in-range
+// nodes, and a cache-key hit whose bind matrices differ
+// fails instead of silently reusing the first skin
+// (upstream keys on names only, '#' in a name collides).
+
+use crate::accessor::{
+    AccessorDesc, AccessorType, BufferViewDesc, ComponentType,
+};
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+
+/// glTF skin object as declared.
+#[derive(Drop, Clone, Debug)]
+pub struct SkinDesc {
+    pub name: Option<String>,
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Option<usize>,
+    pub skeleton: Option<usize>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct DecodedSkin {
+    pub name: Option<String>,
+    pub joints: Vec<usize>,
+    pub bone_names: Vec<String>,
+    /// Column-major 4x4 per joint, glTF order preserved
+    /// (Mat4.set upstream takes the same 16 values).
+    pub inverse_bind: Vec<[f64; 16]>,
+    /// Upstream dedup key: bone names joined with '#'.
+    pub cache_key: String,
+}
+
+pub fn identity_matrix() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0,
+    ]
+}
+
+pub fn decode_skin(
+    skin: &SkinDesc,
+    accessors: &Vec<AccessorDesc>,
+    buffers: &Vec<Vec<u8>>,
+    views: &Vec<BufferViewDesc>,
+    node_names: &Vec<String>,
+) -> PcAssetResult<DecodedSkin> {
+    if skin.joints.is_empty() {
+        return Err(PcAssetError::new("glTF skin has no joints"));
+    }
+    if let Some(skeleton) = skin.skeleton {
+        if skeleton >= node_names.len() {
+            return Err(PcAssetError::new(
+                "glTF skin skeleton node out of range",
+            ));
+        }
+    }
+    let mut bone_names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < skin.joints.len() {
+        let joint = skin.joints[i];
+        if joint >= node_names.len() {
+            return Err(PcAssetError::new(
+                "glTF skin joint node out of range",
+            ));
+        }
+        let mut d = 0;
+        while d < i {
+            if skin.joints[d] == joint {
+                return Err(PcAssetError::new(
+                    "glTF skin joint listed twice",
+                ));
+            }
+            d += 1;
+        }
+        bone_names.push(node_names[joint].clone());
+        i += 1;
+    }
+    let mut inverse_bind: Vec<[f64; 16]> = Vec::new();
+    match skin.inverse_bind_matrices {
+        Some(index) => {
+            if index >= accessors.len() {
+                return Err(PcAssetError::new(
+                    "glTF skin inverseBindMatrices accessor missing",
+                ));
+            }
+            let accessor = &accessors[index];
+            if accessor.ty != AccessorType::Mat4
+                || accessor.component_type != ComponentType::Float32
+            {
+                return Err(PcAssetError::new(
+                    "glTF inverseBindMatrices must be MAT4 float",
+                ));
+            }
+            if accessor.count != skin.joints.len() {
+                return Err(PcAssetError::new(
+                    "glTF inverseBindMatrices count != joint count",
+                ));
+            }
+            let data = accessor.decode(buffers, views)?;
+            let mut j = 0;
+            while j < skin.joints.len() {
+                let mut matrix = [0.0; 16];
+                let mut k = 0;
+                while k < 16 {
+                    let v = data[j * 16 + k];
+                    if !v.is_finite() {
+                        return Err(PcAssetError::new(
+                            "glTF inverse bind matrix is not finite",
+                        ));
+                    }
+                    matrix[k] = v;
+                    k += 1;
+                }
+                inverse_bind.push(matrix);
+                j += 1;
+            }
+        }
+        None => {
+            let mut j = 0;
+            while j < skin.joints.len() {
+                inverse_bind.push(identity_matrix());
+                j += 1;
+            }
+        }
+    }
+    let mut cache_key = str_of("");
+    let mut n = 0;
+    while n < bone_names.len() {
+        if n > 0 {
+            cache_key.push('#');
+        }
+        cache_key.push_str(bone_names[n].as_str());
+        n += 1;
+    }
+    Ok(DecodedSkin {
+        name: skin.name.clone(),
+        joints: skin.joints.clone(),
+        bone_names,
+        inverse_bind,
+        cache_key,
+    })
+}
+
+/// createSkins' dedup cache (glbSkins Map): identical bone
+/// name keys reuse the first skin. A key hit with different
+/// joints/bind data is a name collision and fails loudly.
+#[derive(Drop, Clone, Debug)]
+pub struct SkinCache {
+    pub skins: Vec<DecodedSkin>,
+}
+
+impl SkinCache {
+    pub fn new() -> SkinCache {
+        SkinCache { skins: Vec::new() }
+    }
+
+    /// Returns (skin index, reused an existing entry).
+    pub fn intern(
+        &mut self,
+        skin: DecodedSkin,
+    ) -> PcAssetResult<(usize, bool)> {
+        let mut i = 0;
+        while i < self.skins.len() {
+            if self.skins[i].cache_key == skin.cache_key {
+                if self.skins[i].joints != skin.joints
+                    || self.skins[i].inverse_bind != skin.inverse_bind
+                {
+                    return Err(PcAssetError::named(
+                        "glTF skin cache key collision with different bind data",
+                        skin.cache_key.as_str(),
+                    ));
+                }
+                return Ok((i, true));
+            }
+            i += 1;
+        }
+        self.skins.push(skin);
+        Ok((self.skins.len() - 1, false))
+    }
+}
+
+/// linkSkins: nodes carrying both mesh and skin link that
+/// skin to the mesh group. A skin on a mesh-less node is
+/// ignored upstream; counted here so it is not silent.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct SkinLinks {
+    /// (mesh index, skin index) per linking node, node order.
+    pub links: Vec<(usize, usize)>,
+    pub skins_without_mesh: usize,
+}
+
+pub fn link_skins(
+    node_mesh: &Vec<Option<usize>>,
+    node_skin: &Vec<Option<usize>>,
+    mesh_count: usize,
+    skin_count: usize,
+) -> PcAssetResult<SkinLinks> {
+    if node_mesh.len() != node_skin.len() {
+        return Err(PcAssetError::new(
+            "glTF node mesh/skin lists disagree in length",
+        ));
+    }
+    let mut links: Vec<(usize, usize)> = Vec::new();
+    let mut skins_without_mesh = 0usize;
+    let mut i = 0;
+    while i < node_mesh.len() {
+        if let Some(skin) = node_skin[i] {
+            if skin >= skin_count {
+                return Err(PcAssetError::new(
+                    "glTF node skin index out of range",
+                ));
+            }
+            match node_mesh[i] {
+                Some(mesh) => {
+                    if mesh >= mesh_count {
+                        return Err(PcAssetError::new(
+                            "glTF node mesh index out of range",
+                        ));
+                    }
+                    links.push((mesh, skin));
+                }
+                None => skins_without_mesh += 1,
+            }
+        } else if let Some(mesh) = node_mesh[i] {
+            if mesh >= mesh_count {
+                return Err(PcAssetError::new(
+                    "glTF node mesh index out of range",
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(SkinLinks {
+        links,
+        skins_without_mesh,
+    })
+}
+
+/// Validate decoded JOINTS_0 / WEIGHTS_0 against a skin:
+/// joint indices inside the skin, weights finite and
+/// non-negative, per-vertex weight sum within `tolerance`
+/// of 1 (returns the worst deviation seen). Upstream
+/// uploads both unchecked; a bad joint index reads a
+/// garbage bone matrix on GPU.
+pub fn validate_skin_weights(
+    joints: &Vec<u32>,
+    weights: &Vec<f64>,
+    joint_count: usize,
+    tolerance: f64,
+) -> PcAssetResult<f64> {
+    if joints.len() != weights.len() || joints.len() % 4 != 0 {
+        return Err(PcAssetError::new(
+            "glTF JOINTS_0/WEIGHTS_0 must be VEC4 pairs of equal length",
+        ));
+    }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(PcAssetError::new(
+            "skin weight tolerance must be finite and non-negative",
+        ));
+    }
+    let mut worst = 0.0f64;
+    let mut v = 0;
+    while v < joints.len() / 4 {
+        let mut sum = 0.0;
+        let mut k = 0;
+        while k < 4 {
+            if joints[v * 4 + k] as usize >= joint_count {
+                return Err(PcAssetError::new(
+                    "glTF joint index out of skin range",
+                ));
+            }
+            let w = weights[v * 4 + k];
+            if !w.is_finite() || w < 0.0 {
+                return Err(PcAssetError::new(
+                    "glTF skin weight must be finite and non-negative",
+                ));
+            }
+            sum += w;
+            k += 1;
+        }
+        let deviation = (sum - 1.0).abs();
+        if deviation > worst {
+            worst = deviation;
+        }
+        if deviation > tolerance {
+            return Err(PcAssetError::new(
+                "glTF skin weights do not sum to 1 within tolerance",
+            ));
+        }
+        v += 1;
+    }
+    Ok(worst)
+}

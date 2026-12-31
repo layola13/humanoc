@@ -1,0 +1,381 @@
+// Anim component typed data (playcanvas/engine MIT,
+// src/framework/components/anim/{component,system}.js +
+// src/framework/anim/controller/constants.js). Split from
+// component_data.rt for the 1000-line rule; same authority
+// split: presence/enabled in PcApp, this row beside it.
+// State graph / layer controllers / tracks belong to the
+// anim line; here are the component properties, layers,
+// parameters and the evaluation runtime state the
+// AnimComponentSystem update algorithm reads.
+
+use hb_ecs::Entity;
+
+use crate::component_data::finite;
+use crate::error::{PcError, PcResult};
+
+/// OFFSCREENUPDATE_FULL / _STATE / _NONE (string values
+/// upstream: "full" / "state" / "none").
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcOffscreenUpdate {
+    Full,
+    State,
+    None,
+}
+
+impl PcOffscreenUpdate {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PcOffscreenUpdate::Full => "full",
+            PcOffscreenUpdate::State => "state",
+            PcOffscreenUpdate::None => "none",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<PcOffscreenUpdate> {
+        match name {
+            "full" => Some(PcOffscreenUpdate::Full),
+            "state" => Some(PcOffscreenUpdate::State),
+            "none" => Some(PcOffscreenUpdate::None),
+            _ => None,
+        }
+    }
+}
+
+/// ANIM_LAYER_OVERWRITE / ANIM_LAYER_ADDITIVE.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcAnimBlendType {
+    Overwrite,
+    Additive,
+}
+
+#[derive(Drop, Clone)]
+pub struct PcAnimLayerData {
+    pub name: String,
+    pub weight: f32,
+    /// Bone mask: path -> weight (mask object upstream).
+    pub mask: Vec<(String, f32)>,
+    pub blend_type: PcAnimBlendType,
+}
+
+/// ANIM_PARAMETER_INTEGER/FLOAT/BOOLEAN/TRIGGER value.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcAnimParameterValue {
+    Integer(i64),
+    Float(f32),
+    Boolean(bool),
+    Trigger(bool),
+}
+
+impl PcAnimParameterValue {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            PcAnimParameterValue::Integer(_) => "INTEGER",
+            PcAnimParameterValue::Float(_) => "FLOAT",
+            PcAnimParameterValue::Boolean(_) => "BOOLEAN",
+            PcAnimParameterValue::Trigger(_) => "TRIGGER",
+        }
+    }
+}
+
+#[derive(Drop, Clone)]
+pub struct PcAnimParameter {
+    pub name: String,
+    pub value: PcAnimParameterValue,
+    /// setTrigger(name, singleFrame): reset after update.
+    pub consumed_trigger: bool,
+}
+
+#[derive(Drop, Clone)]
+pub struct PcAnimData {
+    pub state_graph_asset: Option<u64>,
+    /// "layer:state" -> animation asset id.
+    pub animation_assets: Vec<(String, u64)>,
+    pub speed: f32,
+    pub activate: bool,
+    pub playing: bool,
+    pub offscreen_update: PcOffscreenUpdate,
+    pub evaluation_interval: u32,
+    pub root_bone: Option<Entity>,
+    /// Opaque state-graph id (anim line owns the graph).
+    pub state_graph: Option<u64>,
+    pub layers: Vec<PcAnimLayerData>,
+    pub parameters: Vec<PcAnimParameter>,
+    pub normalize_weights: bool,
+    // Runtime state (not serialised upstream either):
+    /// Accumulated layer time, dt * |speed| per update
+    /// that is not OFFSCREENUPDATE_NONE-skipped.
+    pub time: f32,
+    /// Spread phase inside evaluation_interval, assigned
+    /// by PcApp when the interval is set (upstream global
+    /// per-interval counter).
+    pub evaluation_phase: u32,
+    pub evaluation_offscreen: bool,
+    /// Visibility input: a deformed mesh instance in the
+    /// hierarchy was rendered last frame. The renderer
+    /// line feeds this; default true so a headless app
+    /// still evaluates (registered in PC_FRAMEWORK.md).
+    pub rendered_last_frame: bool,
+}
+
+impl PcAnimData {
+    pub fn new() -> PcAnimData {
+        PcAnimData {
+            state_graph_asset: None,
+            animation_assets: Vec::new(),
+            speed: 1.0,
+            activate: true,
+            playing: false,
+            offscreen_update: PcOffscreenUpdate::Full,
+            evaluation_interval: 1,
+            root_bone: None,
+            state_graph: None,
+            layers: Vec::new(),
+            parameters: Vec::new(),
+            normalize_weights: false,
+            time: 0.0,
+            evaluation_phase: 0,
+            evaluation_offscreen: false,
+            rendered_last_frame: true,
+        }
+    }
+
+    pub fn find_layer(&self, name: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.layers.len() {
+            if self.layers[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// addLayer(name, weight=1, mask, blendType=OVERWRITE).
+    /// Duplicate layer name is loud (upstream layers are
+    /// keyed by name in layerIndices and would alias).
+    pub fn add_layer(&mut self, layer: PcAnimLayerData) -> PcResult<()> {
+        if layer.name.is_empty() {
+            return Err(PcError::invalid_data("anim", "layers", "empty name"));
+        }
+        finite("anim", "layers", layer.weight)?;
+        if self.find_layer(layer.name.as_str()).is_some() {
+            return Err(PcError::invalid_data(
+                "anim",
+                "layers",
+                "duplicate layer name",
+            ));
+        }
+        self.layers.push(layer);
+        Ok(())
+    }
+
+    fn parameter_index(&self, name: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.parameters.len() {
+            if self.parameters[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Define or replace a parameter. Type change of an
+    /// existing parameter is loud (state graph owns types).
+    pub fn set_parameter(
+        &mut self,
+        name: &str,
+        value: PcAnimParameterValue,
+    ) -> PcResult<()> {
+        if name.is_empty() {
+            return Err(PcError::invalid_data(
+                "anim",
+                "parameters",
+                "empty name",
+            ));
+        }
+        if let PcAnimParameterValue::Float(v) = value {
+            finite("anim", "parameters", v)?;
+        }
+        match self.parameter_index(name) {
+            Some(i) => {
+                if self.parameters[i].value.kind_name()
+                    != value.kind_name()
+                {
+                    return Err(PcError::invalid_data(
+                        "anim",
+                        "parameters",
+                        "parameter type change",
+                    ));
+                }
+                self.parameters[i].value = value;
+                Ok(())
+            }
+            None => {
+                self.parameters.push(PcAnimParameter {
+                    name: String::from(name),
+                    value,
+                    consumed_trigger: false,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub fn get_float(&self, name: &str) -> PcResult<f32> {
+        match self.parameter_index(name) {
+            Some(i) => match self.parameters[i].value {
+                PcAnimParameterValue::Float(v) => Ok(v),
+                _ => Err(PcError::invalid_data(
+                    "anim",
+                    "parameters",
+                    "not a FLOAT parameter",
+                )),
+            },
+            None => Err(PcError::invalid_data(
+                "anim",
+                "parameters",
+                "unknown parameter",
+            )),
+        }
+    }
+
+    pub fn get_boolean(&self, name: &str) -> PcResult<bool> {
+        match self.parameter_index(name) {
+            Some(i) => match self.parameters[i].value {
+                PcAnimParameterValue::Boolean(v) => Ok(v),
+                _ => Err(PcError::invalid_data(
+                    "anim",
+                    "parameters",
+                    "not a BOOLEAN parameter",
+                )),
+            },
+            None => Err(PcError::invalid_data(
+                "anim",
+                "parameters",
+                "unknown parameter",
+            )),
+        }
+    }
+
+    /// setTrigger(name, singleFrame).
+    pub fn set_trigger(
+        &mut self,
+        name: &str,
+        single_frame: bool,
+    ) -> PcResult<()> {
+        match self.parameter_index(name) {
+            Some(i) => match self.parameters[i].value {
+                PcAnimParameterValue::Trigger(_) => {
+                    self.parameters[i].value =
+                        PcAnimParameterValue::Trigger(true);
+                    if single_frame {
+                        self.parameters[i].consumed_trigger = true;
+                    }
+                    Ok(())
+                }
+                _ => Err(PcError::invalid_data(
+                    "anim",
+                    "parameters",
+                    "not a TRIGGER parameter",
+                )),
+            },
+            None => Err(PcError::invalid_data(
+                "anim",
+                "parameters",
+                "unknown parameter",
+            )),
+        }
+    }
+
+    pub fn reset_trigger(&mut self, name: &str) -> PcResult<()> {
+        match self.parameter_index(name) {
+            Some(i) => match self.parameters[i].value {
+                PcAnimParameterValue::Trigger(_) => {
+                    self.parameters[i].value =
+                        PcAnimParameterValue::Trigger(false);
+                    self.parameters[i].consumed_trigger = false;
+                    Ok(())
+                }
+                _ => Err(PcError::invalid_data(
+                    "anim",
+                    "parameters",
+                    "not a TRIGGER parameter",
+                )),
+            },
+            None => Err(PcError::invalid_data(
+                "anim",
+                "parameters",
+                "unknown parameter",
+            )),
+        }
+    }
+
+    pub fn validate(&self) -> PcResult<()> {
+        let k = "anim";
+        finite(k, "speed", self.speed)?;
+        if self.evaluation_interval == 0 {
+            return Err(PcError::invalid_data(
+                k,
+                "evaluationInterval",
+                "0 (upstream clamps to 1; loud here)",
+            ));
+        }
+        let mut i = 0usize;
+        while i < self.layers.len() {
+            if self.layers[i].name.is_empty() {
+                return Err(PcError::invalid_data(k, "layers", "empty name"));
+            }
+            finite(k, "layers", self.layers[i].weight)?;
+            let mut j = i + 1;
+            while j < self.layers.len() {
+                if self.layers[i].name == self.layers[j].name {
+                    return Err(PcError::invalid_data(
+                        k,
+                        "layers",
+                        "duplicate layer name",
+                    ));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut p = 0usize;
+        while p < self.parameters.len() {
+            if let PcAnimParameterValue::Float(v) =
+                self.parameters[p].value
+            {
+                finite(k, "parameters", v)?;
+            }
+            p += 1;
+        }
+        Ok(())
+    }
+}
+
+/// ANIMUPDATE_EVALUATED / _OFFSCREEN / _INTERVAL result of
+/// one anim component update (anim/component.js).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PcAnimUpdateResult {
+    Evaluated,
+    Offscreen,
+    Interval,
+}
+
+impl PcAnimUpdateResult {
+    pub fn value(&self) -> u32 {
+        match self {
+            PcAnimUpdateResult::Evaluated => 0,
+            PcAnimUpdateResult::Offscreen => 1,
+            PcAnimUpdateResult::Interval => 2,
+        }
+    }
+}
+
+/// Per-frame anim system stats (app.stats.frame
+/// animEvaluated / animOffscreen / animIntervalSkipped).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PcAnimStats {
+    pub evaluated: usize,
+    pub offscreen: usize,
+    pub interval_skipped: usize,
+}
