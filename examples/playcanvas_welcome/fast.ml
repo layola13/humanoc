@@ -61,12 +61,16 @@
      present trim 0.087 (-3.52 stops, calibrated on
      physical-unit volumetric_fog) attenuates again,
      and the emissive panels/logo have no package
-     face. light_gain 22 + exposure 1.0 stops split
-     that compensation, bg_color_gain 7.5/fog_gain 2.7
-     state the traced fog-glow wall brightness in the
-     analytic fog/clear colour, body/floor albedo
-     gains 0.8/0.05, teal fill sun 2 for the env-atlas
-     fill the traced scene gets from the left softbox.
+     face. Env studio v2 (line3) then lifted the same
+     pack to mean 92.11 vs traced 70.40 (env specular
+     on the gloss floor + brighter map; env0 control
+     mean 65.47, floor main luma 72.95 -> 24.98), so
+     line4 recalibrated: planar strength 2.0 -> 1.0
+     physical Fresnel (planar_floor.rt), compensation
+     retired: light_gain 16 / exposure 0.135 / fog 1.8 /
+     bg_color_gain 8.3 / body_gain 1.0, fill sun 0
+     (env v2 is the fill now). Mean 70.44 vs 70.40;
+     residuals in FAST.md.
      Sweeps and before/after numbers are in FAST.md.
    Knob defaults below are the calibrated values; override
    with --knob name=value for sweeps. Residuals and the
@@ -153,14 +157,14 @@ let knob name default =
   try Hashtbl.find knobs name with Not_found -> default
 let () =
   List.iter (fun (k, v) -> Hashtbl.replace knobs k v)
-    [ ("exposure", 1.0); ("bg_gain", 1.0); ("fog_gain", 2.7);
-      ("bg_color_gain", 7.5);
-      ("light_gain", 22.0); ("body_gain", 0.8);
+    [ ("exposure", 0.135); ("bg_gain", 1.0);
+      ("fog_gain", 1.8); ("bg_color_gain", 8.3);
+      ("light_gain", 16.0); ("body_gain", 1.0);
       ("panel_gain", 1.0); ("logo_gain", 1.0);
       ("floor_gain", 0.05); ("floor_metallic", 0.0);
       ("floor_roughness", 0.07); ("yaw", -18.0);
       ("env_intensity", -1.0);
-      ("fill_power", 2.0); ("logo_nudge", 0.004) ]
+      ("fill_power", 0.0); ("logo_nudge", 0.004) ]
 
 let fmt x =
   let s = Printf.sprintf "%.6f" x in

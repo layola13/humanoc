@@ -108,6 +108,52 @@ mirror err 0.002B bad 0、复跑逐字节一致。主帧
 雾色背景、Fresnel strength 2/cap 0.85 全地板
 掠射叠加；bob 反射只在软盒/cube 倒影处亮）。
 
+## env v2 重校（线4，2026-12-31）
+
+env studio v2（线3，car 校准分布）落地后同包
+mean 70.51 → **92.11**（traced 70.40，p50 84.1、
+floor 带 72.33、wallR 56.64、orange 126.6）。
+分解：env 关对照 mean 65.47、地板主帧 luma
+72.95 → 24.98——env v2 specular 打在 gloss 地板
+（rough 0.07 锐 lobe）+ 反射图变亮是主项，声明
+intensity 0.25 不动（不靠压声明值冒充）。重校：
+planar strength 2.0 → **1.0 物理 Fresnel**（2.0
+是暗图时代 boost，HDR 图+env specular 下双吃，
+composite 地板 add +19.9B → 约 +12B；mean
+92.11 → 87.35），补偿灯回收 light_gain 22 → 16、
+exposure 1.0 → 0.135、fog_gain 2.7 → 1.8、
+bg_color_gain 7.5 → 8.3、body_gain 0.8 → 1.0、
+fill sun 2 → 0（env v2 即填充；exposure 含线5
+env paint patch horizon pow4 落地后 mean 再抬
++6.2 的二次定点）。量化（SwiftShader 854×480，
+env 声明 0.25 无旗标，selftest 694）：
+
+| 指标 | bob traced | fast 重校后 | Δ |
+|---|---|---|---|
+| mean | 70.40 | **70.53** | +0.13 |
+| p50 | 52.8 | 59.1 | +6.3 |
+| p90 | 157.6 | 128.8 | −28.8 |
+| dark<16 | 0.088 | 0.025 | −0.063 |
+| bright>200 | 0.047 | 0.010 | −0.037 |
+| wallL | 131.89 | 68.67 | −63.22 |
+| wallR | 55.39 | 44.78 | −10.61 |
+| floor 带 | 34.71 | 47.06 | +12.35 |
+| orange 均值/rgb | 126.6/(183,117,52) | 108.3/(182,94,33) | −18.3 |
+| teal 均值/占比 | 144.6/0.137 | 154.9/0.058 | +10.3 |
+
+planar 读回：地板 264205/409920、mirror err
+**0.000B bad 0**（mirror 门修后，见
+FAST_PLANAR_MAIN；此前 bad 4092 贴门、亮档
+4728 exit 1）、非地板移动 0、复跑逐字节一致。
+前沿说明：floor 占 64% 像素且 env specular 独
+占其亮度，压 mean 必同步压 orange/wallL——
+wallL/p90 残余比线1 档（−47/−24）更差，根源
+是地板 env specular 与 planar 双吃（PlayCanvas
+地板 envMap 即 planar 图，不再叠 skybox
+specular）；per-material useSkybox=false 包面
+落地后地板关 env specular 才能解耦，登记残余
+不假修。
+
 ## 残余（如实登记）
 
 - wallL −47 / teal 占比 0.060 vs 0.137 / p90 −24：
@@ -124,15 +170,9 @@ mirror err 0.002B bad 0、复跑逐字节一致。主帧
   背景抬升洗掉暗部；shadow atlas 未接包面。
 - orange 占比 0.118 vs 0.033：mask 含地板橙色
   倒影 + body 无渐变整面同色；均值/rgb 已对齐。
-- planar mirror 门（他线，新 HDR RT 基线）：校准
-  亮场景下 probe 以 mirror bad 4728/409920
-  （门 ≤4099，mean err 0.118B 在门内）exit 1、
-  帧不落盘；旧增益档同挂（bad 4783），暗派生包
-  bad 319 过门，mean ≤~50 的暗档才过（bad 3884）。
-  CPU mirror 与 GPU HDR mip 三线性采样漂移随
-  亮度放大，归 planar 线修门/mirror；上表量化为
-  HDR RT 前基线实测，新基线地板 rgb
-  (49.7,63.9,71.3) 与表内 (48.4,63.2,70.8) 同量级。
+- ~~planar mirror 门~~ 已修（线4）：CPU mip 链
+  改 blit 等价采样+f16 存储，mirror err 0.000B
+  bad 0（上节/FAST_PLANAR_MAIN）。
 - env atlas 真采样未落：声明 studio 仍采程序化
   studio（他线残余），0.25 强度锚已进包。
 - 地平线硬边；body 无渐变、无 clearcoat 高光层；

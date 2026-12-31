@@ -45,7 +45,8 @@ preview/画廊/相似度台账/verify，帧文件标注 fast 非验收。
    （`planar_reflection_spirv.rt` 手 SPIR-V 1169w）地板
    像素射线-平面重建地板点、投影采样 map、Schlick
    Fresnel（F0 按材质：dielectric 0.04 / 金属染色，
-   strength 2.0、cap 0.85 沿线3 校准）以 **specular 项
+   strength 1.0 物理 Fresnel（线4 env v2 重校，
+   原 2.0 暗图 boost 已退）、cap 0.85）以 **specular 项
    叠加**进 linear HDR（out=main+F·refl，不是 mix 替换：
    mix 形实测地板 mean 31.8→17.9B，env 地板光泽被 map
    暗背景吃掉），present 只做一次（exposure+ACES+sRGB）；
