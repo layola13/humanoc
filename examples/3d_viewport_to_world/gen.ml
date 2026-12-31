@@ -5,10 +5,11 @@
    the ground at the Camera::viewport_to_world cursor ray's
    plane intersection. Bevy y-up -> bob z-up (x,y,z)->(x,-z,y):
    plane is a thin box centred (0,0,-0.01) size (20,20,0.02);
-   the circle is a flat torus (R=0.2, tube 0.015) at z=0.01.
-   The frozen cursor state is screen-centre: the centre ray of
-   the upstream camera (15,5,15)->origin passes through the
-   origin, so the ring sits at the origin. Live cursor input,
+   the circle is a flat torus (R=0.2 true upstream radius,
+   tube 0.02) at z=0.01. The frozen cursor state is a
+   foreground representative hit point (7,-9) (any cursor
+   position is a valid upstream state; foreground keeps the
+   r=0.2 ring legible as a ring, not a white dot). Live cursor input,
    viewport_to_world per-frame raycast and gizmo line width
    are blocked (registered in 3d_viewport_to_world.humanoc);
    the ring is neon = unlit white like the gizmo colour.
@@ -52,5 +53,5 @@ let write_ring path (cx, cy, cz) r tube segs sides =
 
 let () =
   Glb.write_box "plane.glb" (0., 0., -0.01) (20., 20., 0.02) 0.;
-  write_ring "cursor_ring.glb" (6., -8., 0.01) 0.2 0.04 64 12;
+  write_ring "cursor_ring.glb" (7., -9., 0.01) 0.2 0.02 64 12;
   print_endline "3d_viewport_to_world: 2 glb parts written"
