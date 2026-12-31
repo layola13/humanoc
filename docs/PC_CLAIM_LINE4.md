@@ -37,9 +37,9 @@ crates/hb_pc_extras/ + build/hb_cli 接线行）。
 `crates/hb_pc_extras/` 已落地并接线 tools/build.ml +
 hb_cli selftest；独立 probe
 `ocaml -I tools crates/hb_pc_extras/probe.ml` selftest
-132 绿（--unproved、std 预编译 .rti）。hb_cli 全量构建
-一度被他线 WIP 挡（hb_pc_graphics lib 引用缺失的
-selftest_preprocess.rt），非本线，待其落码后复跑。
+132 绿（--unproved、std 预编译 .rti）；hb_cli 全量
+构建复跑通，selftest 内 hb_pc_extras: 132（构建一度
+被他线 WIP 挡，已解）。
 11 模块均为语义抄入（子面），非整模块抄完；逐模块
 残余见各文件头，要点：
 
