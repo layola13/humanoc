@@ -31,3 +31,44 @@ blocked 登记，语义抄入不冒充已执行/已渲染，形态落地
 自己路径（本文件 + docs/PC_LEDGER.md 认领节 +
 crates/hb_pc_extras/ + build/hb_cli 接线行）。
 只有用户能叫停，禁止停止。
+
+## 落地登记（2026-12-31，线4）
+
+`crates/hb_pc_extras/` 已落地并接线 tools/build.ml +
+hb_cli selftest；独立 probe
+`ocaml -I tools crates/hb_pc_extras/probe.ml` selftest
+132 绿（--unproved、std 预编译 .rti）。hb_cli 全量构建
+一度被他线 WIP 挡（hb_pc_graphics lib 引用缺失的
+selftest_preprocess.rt），非本线，待其落码后复跑。
+11 模块均为语义抄入（子面），非整模块抄完；逐模块
+残余见各文件头，要点：
+
+- root/extras index：具名导出 330/102 + star 路径 24/2
+  登记表；star 展开名未展开，登记 ≠ 实现。
+- extras/debug：网格线/占用格立方体计划全 CPU；draw
+  BLOCKED。
+- extras/exporters：映射表/calcTextureSize/GLB 容器
+  字节/USDZ 文件 id 与材质表；场景遍历、canvas 纹理、
+  USD 模板、zip 未抄，build(实体) BLOCKED。
+- extras/grid：参数默认/钳制/uniform 与双实例计划；
+  shader body 未转写，draw BLOCKED。
+- extras/probe-volume：状态/探针位/serialize+deserialize
+  往返/half 转换；baker 捕获与 chunk body、GPU 上传
+  BLOCKED/未转写。
+- extras/renderers：WideLine 数据+校验、renderer 布局
+  计划、TextureRenderer 通道/资格、Outline 计划、Wire
+  角点/边/basis/circle；GPU 提交与 shader body BLOCKED。
+- extras/voxel：octree CPU 全面（findBlock/readBlock/
+  isSolid/raycast DDA/decodeBlocks）；体积纹理上传
+  BLOCKED。
+- framework/bundle：Bundle + Registry 索引/请求队列
+  逻辑；活 AssetRegistry 接线与 handler 抓取未抄。
+- framework/features：两 feature 名与 install 计划；
+  i18n install BLOCKED（台账 blocked 面）。
+- framework/graphics：Picker 矩形/解码/NDC/计划、
+  primitive-cache 面积表与缓存、depth 有效性；
+  RenderPassPicker/SceneDepthReader GPU 面 BLOCKED。
+
+形态落地不计已抄；执行 blocked 不因语义抄入出清；
+bob traced 唯一验收。台账状态升级待复算线按落点+
+自测统一入账，本登记不改台账计数。
