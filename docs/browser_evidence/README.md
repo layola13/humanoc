@@ -491,25 +491,28 @@ derivative-aware fbm (it drops octaves finer than the pixel footprint and
 carries a gradient), while the chunk uses a GLSL value noise without the
 footprint term. pattern_kinds_cpu.html (the exported chunk, unchanged,
 compiled in real WebGL 2 and compared sample by sample with a JS port of
-bob's pattern() over a 64x64 grid) gives:
+bob's pattern() over a 64x64 grid; one kind per page run, since the
+sandbox's WebGL drops a page that builds many programs) gives:
 
 ```
 kind 1 checker    mean|diff| 0.0000
-kind 2 noise                  0.0906
-kind 3 marble                 0.1287
-kind 4 wood                   0.1736
-kind 6 brick                  0.0185
-kind 7 voronoi                0.1570
-kind 8 wave                   0.0507
+kind 2 noise                  0.0154
+kind 3 marble                 0.0276
+kind 4 wood                   0.0618
+kind 6 brick                  0.0046
+kind 7 voronoi                0.1581
+kind 8 wave                   0.0085
 kind 9 stripes                0.0000
 ```
 
-Checker and stripes are exact (they are discrete); the rest differ by
-the remaining terms: the chunk's noise is now bob's 64-bit integer hash
-(uvec2 arithmetic in GLSL), which cut wave 0.0840 -> 0.0507, voronoi
-0.2167 -> 0.1570, noise 0.1215 -> 0.0906 and brick 0.0217 -> 0.0185
-against the previous float noise; the leftover is the derivative-aware
-fbm (footprint octave dropping and the gradient), which the chunk does
-not carry. An earlier version of the
+Checker and stripes are exact (they are discrete). The chunk's noise is
+now bob's 64-bit hash exactly -- uvec2 limbs, a carry-correct 64-bit
+multiply checked against 64-bit arithmetic on 20000 random pairs and
+read back from the GPU against an exact reference -- with bob's 2.03
+fbm advance and its footprint octave dropping. That brought noise to
+0.0154, brick 0.0046, wave 0.0085, marble 0.0276 and wood 0.0618.
+Voronoi is 0.1581: bob hashes permuted coordinates for its cell points,
+which the chunk approximates with one hash of offset coordinates.
+ An earlier version of the
 probe reported inverted values -- it read the albedo red channel and
 compared it as 1 - red -- which is fixed here.
