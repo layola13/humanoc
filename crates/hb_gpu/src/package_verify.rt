@@ -1,0 +1,442 @@
+// hb_gpu::package_verify — per-pixel readback criteria for
+// the scene-package draw (line2, 2026-12-31) plus the CPU
+// mirror of package_shader's fragment formula and the
+// uniform mutations package_frame uses as consumption
+// probes. Pure: no Vulkan call, selftest pins it on
+// synthetic frames / hand-computed shade values, the device
+// path runs the identical checks on real readback bytes.
+//
+// Criteria (generic package, no scene-specific sample):
+//   subject (non-clear) ratio in (0.005, 0.95) — the package
+//     really drew, neither empty nor a full-screen fill;
+//   every clear pixel is exactly the package clear colour
+//     with alpha 255 (format/clear agreement);
+//   subject mean is reported, not judged against bob (GPU
+//     frame is a preview probe, bob sole acceptance truth).
+// Consumption/depth proofs live in package_frame: reversed
+// draw order must be byte-identical (depth, not painter's
+// order), lights-off and environment-darkened uniform
+// mutations must move subject pixels in bulk while clear
+// pixels stay put (fragment really reads lights/material/
+// environment; material is additionally pinned by the CPU
+// shade mirror + per-draw push-constant index).
+
+use crate::package_shader::{AMBIENT_FLOOR, POINT_ATTEN, SUN_ATTEN};
+use crate::probe::clear_byte;
+use crate::scene_consume::{
+    read_f32, OFF_CLEAR, OFF_COUNTS, OFF_ENV, OFF_LIGHTS,
+    OFF_MATERIALS, SCENE_LIGHT_BYTES, SCENE_MATERIAL_BYTES,
+    SCENE_UNIFORM_BYTES,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageStats {
+    pub subject: usize,
+    pub total: usize,
+    pub mean_rgb: [u32; 3],
+}
+
+pub fn clear_bytes(clear: (f64, f64, f64)) -> [u8; 4] {
+    [
+        clear_byte(clear.0 as f32),
+        clear_byte(clear.1 as f32),
+        clear_byte(clear.2 as f32),
+        255,
+    ]
+}
+
+pub fn verify_package_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    clear: (f64, f64, f64),
+) -> Result<PackageStats, String> {
+    let total = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || pixels.len() != total * 4 {
+        return Err(format!(
+            "gpu package verify: {} bytes for {}x{} (want {})",
+            pixels.len(),
+            width,
+            height,
+            total * 4
+        ));
+    }
+    let clear = clear_bytes(clear);
+    let mut subject = 0usize;
+    let mut sum = [0u64; 3];
+    let mut bad_clear_alpha = 0usize;
+    let mut i = 0usize;
+    while i < total {
+        let px = [
+            pixels[i * 4],
+            pixels[i * 4 + 1],
+            pixels[i * 4 + 2],
+            pixels[i * 4 + 3],
+        ];
+        if px[0] == clear[0] && px[1] == clear[1] && px[2] == clear[2] {
+            if px[3] != 255 {
+                bad_clear_alpha += 1;
+            }
+        } else {
+            subject += 1;
+            sum[0] += px[0] as u64;
+            sum[1] += px[1] as u64;
+            sum[2] += px[2] as u64;
+        }
+        i += 1;
+    }
+    if bad_clear_alpha > 0 {
+        return Err(format!(
+            "gpu package verify: {} clear pixels with alpha != 255",
+            bad_clear_alpha
+        ));
+    }
+    let ratio = subject as f64 / total as f64;
+    if !(ratio > 0.005 && ratio < 0.95) {
+        return Err(format!(
+            "gpu package verify: subject {}/{} ratio {:.4} \
+             outside (0.005, 0.95)",
+            subject, total, ratio
+        ));
+    }
+    Ok(PackageStats {
+        subject,
+        total,
+        mean_rgb: [
+            (sum[0] / subject as u64) as u32,
+            (sum[1] / subject as u64) as u32,
+            (sum[2] / subject as u64) as u32,
+        ],
+    })
+}
+
+/// Subject-pixel change between two frames of the same scene:
+/// (changed subject pixels, subject pixels, mean abs channel
+/// delta over subject). Clear pixels must not move; a moved
+/// clear pixel is an error, not a statistic.
+pub fn subject_diff(
+    a: &[u8],
+    b: &[u8],
+    clear: (f64, f64, f64),
+) -> Result<(usize, usize, f64), String> {
+    if a.len() != b.len() || a.len() % 4 != 0 {
+        return Err(String::from(
+            "gpu package verify: frame size mismatch in diff",
+        ));
+    }
+    let clear = clear_bytes(clear);
+    let total = a.len() / 4;
+    let mut subject = 0usize;
+    let mut changed = 0usize;
+    let mut delta = 0u64;
+    let mut i = 0usize;
+    while i < total {
+        let is_clear = a[i * 4] == clear[0]
+            && a[i * 4 + 1] == clear[1]
+            && a[i * 4 + 2] == clear[2];
+        if is_clear {
+            if b[i * 4] != clear[0]
+                || b[i * 4 + 1] != clear[1]
+                || b[i * 4 + 2] != clear[2]
+            {
+                return Err(format!(
+                    "gpu package verify: clear pixel {} moved \
+                     under uniform mutation",
+                    i
+                ));
+            }
+        } else {
+            subject += 1;
+            let mut px_delta = 0u64;
+            let mut c = 0;
+            while c < 3 {
+                let d = a[i * 4 + c] as i32 - b[i * 4 + c] as i32;
+                px_delta += if d < 0 { (-d) as u64 } else { d as u64 };
+                c += 1;
+            }
+            if px_delta > 0 {
+                changed += 1;
+            }
+            delta += px_delta;
+        }
+        i += 1;
+    }
+    if subject == 0 {
+        return Err(String::from(
+            "gpu package verify: no subject pixels in diff",
+        ));
+    }
+    Ok((changed, subject, delta as f64 / (subject as f64 * 3.0)))
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+/// Mutation probe: every light's power zeroed in a copy of
+/// the scene uniform. If the fragment ignores lights, the
+/// mutated frame equals the normal frame and package_frame
+/// fails loudly.
+pub fn mutate_lights_off(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let lights = read_f32(uniform, OFF_COUNTS) as usize;
+    let mut i = 0;
+    while i < lights {
+        // color vec4 @+32, power is its w @+44.
+        put_f32(&mut out, OFF_LIGHTS + i * SCENE_LIGHT_BYTES + 44, 0.0);
+        i += 1;
+    }
+    out
+}
+
+/// Mutation probe: environment exposure forced 3 stops below
+/// the stated value (or -3 when unstated, stated flag set in
+/// the copy only). Proves environment consumption; fog sigma
+/// is left alone so the change is exposure-shaped.
+pub fn mutate_env_darken(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    // env2 @ OFF_ENV+32: strength, stated, exposure, stated.
+    let stated = read_f32(uniform, OFF_ENV + 32 + 12) > 0.0;
+    let exposure = if stated {
+        read_f32(uniform, OFF_ENV + 32 + 8)
+    } else {
+        0.0
+    };
+    put_f32(&mut out, OFF_ENV + 32 + 8, exposure - 3.0);
+    put_f32(&mut out, OFF_ENV + 32 + 12, 1.0);
+    out
+}
+
+/// Mutation probe: every material base colour inverted in a
+/// copy. Proves per-draw material consumption (push-constant
+/// index into materials[]) independent of lights/env.
+pub fn mutate_materials_invert(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let materials = read_f32(uniform, OFF_COUNTS + 4) as usize;
+    let mut i = 0;
+    while i < materials {
+        let base = OFF_MATERIALS + i * SCENE_MATERIAL_BYTES;
+        let mut c = 0;
+        while c < 3 {
+            let v = read_f32(uniform, base + c * 4);
+            put_f32(&mut out, base + c * 4, 1.0 - v);
+            c += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn vec3_at(buf: &[u8], offset: usize) -> [f32; 3] {
+    [
+        read_f32(buf, offset),
+        read_f32(buf, offset + 4),
+        read_f32(buf, offset + 8),
+    ]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = dot(v, v).sqrt();
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+/// CPU mirror of package_shader's fragment formula (header
+/// there is the contract; constants shared, selftest pins a
+/// hand-computed value). Front-facing assumed. Returns
+/// clamped rgba in [0,1]; mask discard returns None.
+pub fn shade_package_pixel(
+    uniform: &[u8],
+    material_index: usize,
+    world: [f32; 3],
+    normal: [f32; 3],
+    camera: [f32; 3],
+) -> Option<[f32; 4]> {
+    if uniform.len() != SCENE_UNIFORM_BYTES {
+        return None;
+    }
+    let mbase = OFF_MATERIALS + material_index * SCENE_MATERIAL_BYTES;
+    let base = vec3_at(uniform, mbase);
+    let base_a = read_f32(uniform, mbase + 12);
+    let mode = read_f32(uniform, mbase + 16);
+    let cutoff = read_f32(uniform, mbase + 20);
+    if mode == 1.0 && base_a < cutoff {
+        return None;
+    }
+    let metallic = read_f32(uniform, mbase + 32);
+    let metallic_stated = read_f32(uniform, mbase + 36) > 0.0;
+    let roughness = read_f32(uniform, mbase + 40);
+    let roughness_stated = read_f32(uniform, mbase + 44) > 0.0;
+    let spec_on = metallic_stated && roughness_stated;
+    let shininess = if spec_on {
+        ((1.0 - roughness) * 8.0).exp2()
+    } else {
+        1.0
+    };
+    let f0t = if spec_on { metallic } else { 0.0 };
+    let f0 = [
+        0.04 * (1.0 - f0t) + base[0] * f0t,
+        0.04 * (1.0 - f0t) + base[1] * f0t,
+        0.04 * (1.0 - f0t) + base[2] * f0t,
+    ];
+    let n = normalize(normal);
+    let to_cam = [
+        camera[0] - world[0],
+        camera[1] - world[1],
+        camera[2] - world[2],
+    ];
+    let dist = dot(to_cam, to_cam).sqrt();
+    let view = [
+        to_cam[0] / dist,
+        to_cam[1] / dist,
+        to_cam[2] / dist,
+    ];
+    let bg = vec3_at(uniform, OFF_ENV + 16);
+    let bg_stated = read_f32(uniform, OFF_ENV + 16 + 12) > 0.0;
+    let strength = if read_f32(uniform, OFF_ENV + 32 + 4) > 0.0 {
+        read_f32(uniform, OFF_ENV + 32)
+    } else {
+        0.0
+    };
+    let mut irr = [AMBIENT_FLOOR; 3];
+    if bg_stated {
+        let mut c = 0;
+        while c < 3 {
+            irr[c] += bg[c] * strength;
+            c += 1;
+        }
+    }
+    let mut spec = [0.0f32; 3];
+    let lights = read_f32(uniform, OFF_COUNTS) as usize;
+    let mut i = 0;
+    while i < lights {
+        let lbase = OFF_LIGHTS + i * SCENE_LIGHT_BYTES;
+        let at = vec3_at(uniform, lbase);
+        let kind = read_f32(uniform, lbase + 12);
+        let dir = vec3_at(uniform, lbase + 16);
+        let color = vec3_at(uniform, lbase + 32);
+        let power = read_f32(uniform, lbase + 44);
+        let size = read_f32(uniform, lbase + 48);
+        let dvec = [at[0] - world[0], at[1] - world[1], at[2] - world[2]];
+        let d2 = dot(dvec, dvec);
+        let inv = 1.0 / (d2 + 0.000001).sqrt();
+        let to_l_point = [dvec[0] * inv, dvec[1] * inv, dvec[2] * inv];
+        let (to_l, atten) = if kind == 3.0 {
+            ([-dir[0], -dir[1], -dir[2]], power * SUN_ATTEN)
+        } else {
+            let mut a = power * POINT_ATTEN / (d2 + size * size);
+            if kind == 0.0 {
+                let facing = dot(
+                    [-to_l_point[0], -to_l_point[1], -to_l_point[2]],
+                    dir,
+                );
+                a *= if facing > 0.0 { facing } else { 0.0 };
+            } else if kind == 2.0 {
+                // Real package v2 cone (package_shader header).
+                let cosang = dot(
+                    [-to_l_point[0], -to_l_point[1], -to_l_point[2]],
+                    dir,
+                );
+                let angle = read_f32(uniform, lbase + 52);
+                let blend = read_f32(uniform, lbase + 56);
+                let cone_stated = read_f32(uniform, lbase + 60) > 0.0;
+                if cone_stated {
+                    let deg = 0.017453292f32;
+                    let cos_outer = (angle * deg).cos();
+                    let cos_inner =
+                        (angle * (1.0 - blend) * deg).cos();
+                    let denom = cos_inner - cos_outer;
+                    let denom = if denom > 0.000001 {
+                        denom
+                    } else {
+                        0.000001
+                    };
+                    let t = (cosang - cos_outer) / denom;
+                    let t = if t > 1.0 {
+                        1.0
+                    } else if t < 0.0 {
+                        0.0
+                    } else {
+                        t
+                    };
+                    a *= t * t * (3.0 - 2.0 * t);
+                } else {
+                    a *= if cosang > 0.0 { cosang } else { 0.0 };
+                }
+            }
+            (to_l_point, a)
+        };
+        let ndl = dot(n, to_l);
+        let ndl = if ndl > 0.0 { ndl } else { 0.0 };
+        let hv = normalize([
+            to_l[0] + view[0],
+            to_l[1] + view[1],
+            to_l[2] + view[2],
+        ]);
+        let ndh = dot(n, hv);
+        let ndh = if ndh > 0.0 { ndh } else { 0.0 };
+        let spec_s = atten * ndh.powf(shininess)
+            * if spec_on { 1.0 } else { 0.0 };
+        let mut c = 0;
+        while c < 3 {
+            irr[c] += color[c] * atten * ndl;
+            spec[c] += color[c] * spec_s;
+            c += 1;
+        }
+        i += 1;
+    }
+    let mut col = [
+        base[0] * irr[0] + f0[0] * spec[0],
+        base[1] * irr[1] + f0[1] * spec[1],
+        base[2] * irr[2] + f0[2] * spec[2],
+    ];
+    let sigma = if read_f32(uniform, OFF_ENV + 4) > 0.0 {
+        read_f32(uniform, OFF_ENV)
+    } else {
+        0.0
+    };
+    let hfactor = if read_f32(uniform, OFF_ENV + 12) > 0.0 {
+        let h = read_f32(uniform, OFF_ENV + 8);
+        let h = if h > 0.001 { h } else { 0.001 };
+        let y = if world[1] > 0.0 { world[1] } else { 0.0 };
+        (-y / h).exp()
+    } else {
+        1.0
+    };
+    let trans = (-sigma * dist * hfactor).exp();
+    let fog_col = if bg_stated {
+        bg
+    } else {
+        vec3_at(uniform, OFF_CLEAR)
+    };
+    let exposure = if read_f32(uniform, OFF_ENV + 32 + 12) > 0.0 {
+        read_f32(uniform, OFF_ENV + 32 + 8).exp2()
+    } else {
+        1.0
+    };
+    let mut c = 0;
+    while c < 3 {
+        col[c] = (fog_col[c] * (1.0 - trans) + col[c] * trans)
+            * exposure;
+        col[c] = if col[c] > 1.0 {
+            1.0
+        } else if col[c] < 0.0 {
+            0.0
+        } else {
+            col[c]
+        };
+        c += 1;
+    }
+    Some([col[0], col[1], col[2], if mode == 2.0 { base_a } else { 1.0 }])
+}

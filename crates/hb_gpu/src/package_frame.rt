@@ -1,0 +1,497 @@
+// hb_gpu::package_frame — the GPU pipeline draws a real
+// scene package (line2, 2026-12-31): scene_consume's
+// lowering (mesh/draw ranges/MVP/scene uniform) through
+// scene_setup::setup_package (vertex input loc0/1, depth
+// attachment, descriptor set0 binding0 MVP + binding1 scene
+// uniform, push-constant material/camera) and
+// scene_frame::submit_frame (drawIndexed per part), fragment
+// consuming lights/material/environment (package_shader).
+//
+// Proof shape, all on 854x480-class readback bytes judged
+// per-pixel by package_verify:
+//   normal frame: subject ratio sane, clear exact;
+//   reversed draw order: byte-identical (depth LESS decides
+//     occlusion, not painter's order);
+//   lights-off uniform mutation: subject pixels move in
+//     bulk, clear pixels do not move;
+//   environment-darkened mutation (-3 exposure stops):
+//     same movement contract;
+//   materials-inverted mutation: same movement contract
+//     (per-draw push-constant material index really selects
+//     materials[] in the fragment).
+// A package with no lights cannot prove light consumption
+// and fails loudly here (registered, not silently passed).
+//
+// Same degradation contract as probe/pipeline/scene: no ICD
+// / no device / no graphics queue is Blocked (exit 3 in
+// probe_main), never a fake frame, never a bob fallback.
+// bob remains the sole acceptance truth; this frame enters
+// no preview/ledger/verify and the PPM is a spike artefact.
+//
+// Known duplication: instance/device bring-up repeats
+// scene_frame's shape; extracting a shared device context
+// stays registered residual, not hidden.
+
+use crate::package_shader::{PACKAGE_FRAGMENT_SPIRV, PACKAGE_VERTEX_SPIRV};
+use crate::package_verify::{
+    mutate_env_darken, mutate_lights_off, mutate_materials_invert,
+    subject_diff, verify_package_pixels,
+};
+use crate::pipeline::err_at;
+use crate::probe::{
+    device_type_name, version_parts, ClearFrame, ProbeOutcome,
+};
+use crate::scene_consume::{
+    read_f32, ConsumedScene, OFF_MATERIALS, SCENE_MATERIAL_BYTES,
+};
+use crate::scene_frame::{
+    blocked_at, device_name, read_u32, rewrite_buffer, submit_frame,
+};
+use crate::scene_setup::{setup_package, FrameDraw, SceneHandles, CULL_MODE_BACK};
+use crate::shader::validate_spirv;
+use crate::sys::*;
+
+/// Push block: uint material_index @0, vec4 camera_pos @16.
+fn push_bytes(material_index: usize, camera: (f64, f64, f64)) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let idx = (material_index as u32).to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        out[i] = idx[i];
+        i += 1;
+    }
+    let cam = [camera.0 as f32, camera.1 as f32, camera.2 as f32, 1.0];
+    i = 0;
+    while i < 4 {
+        let bytes = cam[i].to_le_bytes();
+        let mut j = 0;
+        while j < 4 {
+            out[16 + i * 4 + j] = bytes[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn frame_draws(consumed: &ConsumedScene, reversed: bool) -> Vec<FrameDraw> {
+    let mut draws: Vec<FrameDraw> = Vec::new();
+    let n = consumed.draws.len();
+    let mut k = 0;
+    while k < n {
+        let d = &consumed.draws[if reversed { n - 1 - k } else { k }];
+        draws.push(FrameDraw {
+            range: d.range,
+            push: Some(push_bytes(d.material_index, consumed.camera.eye)),
+        });
+        k += 1;
+    }
+    draws
+}
+
+fn any_double_sided(consumed: &ConsumedScene) -> bool {
+    let mut i = 0;
+    while i < consumed.draws.len() {
+        let base = OFF_MATERIALS
+            + consumed.draws[i].material_index * SCENE_MATERIAL_BYTES;
+        // mode vec4 @+16: alpha_mode, cutoff, double_sided, 0.
+        if read_f32(&consumed.scene_uniform, base + 16 + 8) > 0.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Draw a consumed scene package at width x height (the
+/// view's own size unless probe_main overrides with --size;
+/// MVP aspect is recomputed for the draw size in setup).
+pub fn run_package_frame(
+    consumed: &ConsumedScene,
+    width: u32,
+    height: u32,
+) -> ProbeOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return ProbeOutcome::Err(format!(
+            "size {}x{} out of spike bounds (1..=8192)",
+            width, height
+        ));
+    }
+    if consumed.light_count == 0 {
+        return ProbeOutcome::Err(String::from(
+            "gpu package frame: package has no lights; fragment \
+             light consumption cannot be proven, refusing to \
+             claim a scene draw",
+        ));
+    }
+    if let Err(e) = validate_spirv(PACKAGE_VERTEX_SPIRV, "package vertex") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) =
+        validate_spirv(PACKAGE_FRAGMENT_SPIRV, "package fragment")
+    {
+        return ProbeOutcome::Err(e);
+    }
+    unsafe { run_package_unsafe(consumed, width, height) }
+}
+
+unsafe fn run_package_unsafe(
+    consumed: &ConsumedScene,
+    width: u32,
+    height: u32,
+) -> ProbeOutcome {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+    let app_name = b"humanoc-gpu-scene-package\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER
+        || r == VK_ERROR_INITIALIZATION_FAILED
+    {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(instance, consumed, width, height);
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(
+    instance: VkHandle,
+    consumed: &ConsumedScene,
+    width: u32,
+    height: u32,
+) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r =
+        vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present \
+             but no ICD/device on this machine; registered \
+             degradation, no frame produced, bob remains the \
+             acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(
+        instance,
+        &mut count,
+        devices.as_mut_ptr(),
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical,
+            &mut family_count,
+            families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut fi = 0usize;
+    while fi < families.len() {
+        if families[fi].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(fi as u32);
+            break;
+        }
+        fi += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; a package \
+                 frame cannot run here, registered degradation",
+            ));
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut ti = 0usize;
+    while ti < type_count && ti < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + ti * 8));
+        ti += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+    let outcome = render_package(
+        device, queue, family, &type_flags, consumed, width, height,
+        name, device_type, api_version,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+unsafe fn render_package(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    consumed: &ConsumedScene,
+    width: u32,
+    height: u32,
+    name: String,
+    device_type: u32,
+    api_version: u32,
+) -> ProbeOutcome {
+    let cull_mode = if any_double_sided(consumed) {
+        VK_CULL_MODE_NONE
+    } else {
+        CULL_MODE_BACK
+    };
+    let mut h = SceneHandles::new();
+    if let Err(outcome) = setup_package(
+        device, family, type_flags, width, height, consumed, cull_mode,
+        &mut h,
+    ) {
+        h.destroy(device);
+        return outcome;
+    }
+    let clear_rgba = [
+        consumed.clear_color.0 as f32,
+        consumed.clear_color.1 as f32,
+        consumed.clear_color.2 as f32,
+        1.0,
+    ];
+    let draws = frame_draws(consumed, false);
+    let reversed = frame_draws(consumed, true);
+    let normal =
+        submit_frame(device, queue, &h, width, height, clear_rgba, &draws);
+    let normal = match normal {
+        Ok(p) => p,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    };
+    let rev = submit_frame(
+        device, queue, &h, width, height, clear_rgba, &reversed,
+    );
+    let rev = match rev {
+        Ok(p) => p,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    };
+    // Mutation frames: rewrite the scene uniform in place,
+    // submit, restore the original bytes before the next.
+    let mutations: [(Vec<u8>, &str); 3] = [
+        (mutate_lights_off(&consumed.scene_uniform), "lights-off"),
+        (mutate_env_darken(&consumed.scene_uniform), "env-darken"),
+        (
+            mutate_materials_invert(&consumed.scene_uniform),
+            "materials-invert",
+        ),
+    ];
+    let mut mutated: Vec<Vec<u8>> = Vec::new();
+    let mut mi = 0;
+    while mi < mutations.len() {
+        if let Err(outcome) = rewrite_buffer(
+            device,
+            h.scene_uniform_memory,
+            h.scene_uniform_flags,
+            &mutations[mi].0,
+        ) {
+            h.destroy(device);
+            return outcome;
+        }
+        let frame = submit_frame(
+            device, queue, &h, width, height, clear_rgba, &draws,
+        );
+        let frame = match frame {
+            Ok(p) => p,
+            Err(outcome) => {
+                h.destroy(device);
+                return outcome;
+            }
+        };
+        mutated.push(frame);
+        if let Err(outcome) = rewrite_buffer(
+            device,
+            h.scene_uniform_memory,
+            h.scene_uniform_flags,
+            &consumed.scene_uniform,
+        ) {
+            h.destroy(device);
+            return outcome;
+        }
+        mi += 1;
+    }
+    h.destroy(device);
+
+    let stats = match verify_package_pixels(
+        &normal,
+        width,
+        height,
+        consumed.clear_color,
+    ) {
+        Ok(s) => s,
+        Err(e) => return ProbeOutcome::Err(e),
+    };
+    if normal != rev {
+        let mut diff = 0usize;
+        let mut i = 0usize;
+        while i < normal.len() {
+            if normal[i] != rev[i] {
+                diff += 1;
+            }
+            i += 1;
+        }
+        return ProbeOutcome::Err(format!(
+            "gpu package frame: reversed draw order differs in \
+             {} of {} bytes (depth test/write not deciding \
+             occlusion)",
+            diff,
+            normal.len()
+        ));
+    }
+    println!(
+        "gpu: package frame {}x{} readback ok subject {}/{} \
+         mean rgb({},{},{}) draws {} lights {} materials {}; \
+         reversed order byte-identical (depth LESS proven)",
+        width,
+        height,
+        stats.subject,
+        stats.total,
+        stats.mean_rgb[0],
+        stats.mean_rgb[1],
+        stats.mean_rgb[2],
+        consumed.draws.len(),
+        consumed.light_count,
+        consumed.material_count
+    );
+    mi = 0;
+    while mi < mutations.len() {
+        let (changed, subject, mean_delta) = match subject_diff(
+            &normal,
+            &mutated[mi],
+            consumed.clear_color,
+        ) {
+            Ok(v) => v,
+            Err(e) => return ProbeOutcome::Err(e),
+        };
+        println!(
+            "gpu: package {} mutation changed {}/{} subject \
+             pixels, mean channel delta {:.2}, clear unmoved",
+            mutations[mi].1, changed, subject, mean_delta
+        );
+        if changed * 4 <= subject || !(mean_delta > 1.0) {
+            return ProbeOutcome::Err(format!(
+                "gpu package frame: {} mutation moved only \
+                 {}/{} subject pixels (mean delta {:.2}); \
+                 fragment consumption not proven",
+                mutations[mi].1, changed, subject, mean_delta
+            ));
+        }
+        mi += 1;
+    }
+    ProbeOutcome::Ok(ClearFrame {
+        width,
+        height,
+        device_name: name,
+        device_type,
+        api_version,
+        queue_family: family,
+        pixels: normal,
+    })
+}

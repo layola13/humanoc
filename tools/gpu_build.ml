@@ -108,7 +108,9 @@ let build_crate (name, root, deps, _) =
                "fog_pass.rt"; "fog_frame.rt"; "fog_pipeline.rt";
                "fog_scene.rt"; "fog_selftest.rt"; "fog_shaders.rt";
                "fog_spirv.rt"; "scene_package.rt"; "scene_glb.rt";
-               "scene_consume.rt"; "scene_selftest.rt" ])
+               "scene_consume.rt"; "scene_selftest.rt";
+               "package_shader.rt"; "package_verify.rt";
+               "package_frame.rt" ])
   in
   if not stale then
     Printf.printf "gpu_build: %s cached\n%!" name

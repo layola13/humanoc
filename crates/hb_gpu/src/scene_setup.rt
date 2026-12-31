@@ -27,13 +27,21 @@
 use crate::camera::Mat4;
 use crate::geometry::{
     create_uniform_descriptor, upload_host_buffer,
-    GeometryOutcome, OcclusionScene, DEPTH_COMPARE_OP, DEPTH_FORMAT,
-    VERTEX_BINDING, VERTEX_COLOR_OFFSET, VERTEX_NORMAL_OFFSET,
-    VERTEX_POS_OFFSET, VERTEX_STRIDE,
+    DescriptorBufferInfo, DescriptorPoolCreateInfo, DescriptorPoolSize,
+    DescriptorSetAllocateInfo, DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo, GeometryOutcome, HostBuffer, Mesh,
+    OcclusionScene, WriteDescriptorSet, DEPTH_COMPARE_OP, DEPTH_FORMAT,
+    UNIFORM_BINDING, VERTEX_BINDING, VERTEX_COLOR_OFFSET,
+    VERTEX_NORMAL_OFFSET, VERTEX_POS_OFFSET, VERTEX_STRIDE,
+};
+use crate::package_shader::{
+    PACKAGE_FRAGMENT_SPIRV, PACKAGE_PUSH_BYTES, PACKAGE_VERTEX_SPIRV,
+    SCENE_UNIFORM_BINDING,
 };
 use crate::pipeline::err_at;
 use crate::probe::ProbeOutcome;
 use crate::resources::{allocate, create_shader_module};
+use crate::scene_consume::ConsumedScene;
 use crate::scene_shader::{SCENE_FRAGMENT_SPIRV, SCENE_VERTEX_SPIRV};
 use crate::sys::*;
 
@@ -72,6 +80,26 @@ pub struct VertexInputAttributeDescription {
     pub binding: u32,
     pub format: u32,
     pub offset: u32,
+}
+
+/// VkPushConstantRange mirror (12B, selftest-pinned via the
+/// package pipeline layout): fragment stage, package push
+/// block (package_shader.rt).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PushConstantRange {
+    pub stage_flags: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// One indexed draw for scene_frame::submit_frame; push is
+/// the 32B package push block when the pipeline declares it
+/// (scene-package draws), None for the occlusion scene.
+#[derive(Clone, Copy)]
+pub struct FrameDraw {
+    pub range: crate::geometry::DrawRange,
+    pub push: Option<[u8; 32]>,
 }
 
 
@@ -116,6 +144,9 @@ pub struct SceneHandles {
     pub uniform_buffer: VkHandle,
     pub uniform_memory: VkHandle,
     pub uniform_flags: u32,
+    pub scene_uniform_buffer: VkHandle,
+    pub scene_uniform_memory: VkHandle,
+    pub scene_uniform_flags: u32,
     pub desc_layout: VkHandle,
     pub desc_pool: VkHandle,
     pub desc_set: VkHandle,
@@ -147,6 +178,9 @@ pub fn new() -> SceneHandles {
             uniform_buffer: 0,
             uniform_memory: 0,
             uniform_flags: 0,
+            scene_uniform_buffer: 0,
+            scene_uniform_memory: 0,
+            scene_uniform_flags: 0,
             desc_layout: 0,
             desc_pool: 0,
             desc_set: 0,
@@ -189,6 +223,7 @@ pub fn new() -> SceneHandles {
             vkDestroyDescriptorSetLayout(device, self.desc_layout, std::ptr::null());
         }
         let buffers = [
+            (self.scene_uniform_buffer, self.scene_uniform_memory),
             (self.uniform_buffer, self.uniform_memory),
             (self.index_buffer, self.index_memory),
             (self.vertex_buffer, self.vertex_memory),
@@ -233,6 +268,65 @@ pub unsafe fn setup_scene(
     width: u32,
     height: u32,
     scene: &OcclusionScene,
+    h: &mut SceneHandles,
+) -> Result<(), ProbeOutcome> {
+    let aspect = width as f64 / height as f64;
+    let uniform_bytes = match scene.camera.uniform_bytes(aspect, &Mat4::identity()) {
+        Ok(b) => b,
+        Err(e) => return Err(ProbeOutcome::Err(e)),
+    };
+    setup_common(
+        device, family, type_flags, width, height, &scene.mesh,
+        &uniform_bytes, None, SCENE_VERTEX_SPIRV, SCENE_FRAGMENT_SPIRV,
+        CULL_MODE_BACK, 3, h,
+    )
+}
+
+/// Scene-package setup: same colour/depth/render-pass/
+/// pipeline shape, package shaders, scene uniform at set0
+/// binding1 (fragment), push-constant range declared, vertex
+/// input loc0/1 only (material baseColor is the colour
+/// source). Cull is NONE when any drawn material is
+/// double-sided (single pipeline; per-draw pipeline switch
+/// registered residual), BACK otherwise.
+pub unsafe fn setup_package(
+    device: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    consumed: &ConsumedScene,
+    cull_mode: u32,
+    h: &mut SceneHandles,
+) -> Result<(), ProbeOutcome> {
+    let aspect = width as f64 / height as f64;
+    let uniform_bytes = match consumed
+        .camera
+        .uniform_bytes(aspect, &Mat4::identity())
+    {
+        Ok(b) => b,
+        Err(e) => return Err(ProbeOutcome::Err(e)),
+    };
+    setup_common(
+        device, family, type_flags, width, height, &consumed.mesh,
+        &uniform_bytes, Some(&consumed.scene_uniform),
+        PACKAGE_VERTEX_SPIRV, PACKAGE_FRAGMENT_SPIRV, cull_mode, 2, h,
+    )
+}
+
+unsafe fn setup_common(
+    device: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    mesh: &Mesh,
+    uniform_bytes: &[u8],
+    scene_uniform: Option<&[u8]>,
+    vertex_spirv: &[u32],
+    fragment_spirv: &[u32],
+    cull_mode: u32,
+    attribute_count: u32,
     h: &mut SceneHandles,
 ) -> Result<(), ProbeOutcome> {
     // Colour attachment image, also transfer source for readback.
@@ -321,7 +415,7 @@ pub unsafe fn setup_scene(
         device,
         type_flags,
         VK_BUFFER_USAGE_VERTEX_BUFFER,
-        &scene.mesh.vertex_bytes(),
+        &mesh.vertex_bytes(),
         "vertex buffer",
     ))?;
     h.vertex_buffer = vertex.buffer;
@@ -330,30 +424,43 @@ pub unsafe fn setup_scene(
         device,
         type_flags,
         VK_BUFFER_USAGE_INDEX_BUFFER,
-        &scene.mesh.index_bytes(),
+        &mesh.index_bytes(),
         "index buffer",
     ))?;
     h.index_buffer = index.buffer;
     h.index_memory = index.memory;
-    let aspect = width as f64 / height as f64;
-    let uniform_bytes = match scene.camera.uniform_bytes(aspect, &Mat4::identity()) {
-        Ok(b) => b,
-        Err(e) => return Err(ProbeOutcome::Err(e)),
-    };
     let uniform = map_geometry(upload_host_buffer(
         device,
         type_flags,
         VK_BUFFER_USAGE_UNIFORM_BUFFER,
-        &uniform_bytes,
+        uniform_bytes,
         "mvp uniform buffer",
     ))?;
     h.uniform_buffer = uniform.buffer;
     h.uniform_memory = uniform.memory;
     h.uniform_flags = uniform.memory_flags;
-    let descriptor = map_geometry(create_uniform_descriptor(device, &uniform))?;
-    h.desc_layout = descriptor.layout;
-    h.desc_pool = descriptor.pool;
-    h.desc_set = descriptor.set;
+    match scene_uniform {
+        None => {
+            let descriptor =
+                map_geometry(create_uniform_descriptor(device, &uniform))?;
+            h.desc_layout = descriptor.layout;
+            h.desc_pool = descriptor.pool;
+            h.desc_set = descriptor.set;
+        }
+        Some(bytes) => {
+            let scene_buf = map_geometry(upload_host_buffer(
+                device,
+                type_flags,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER,
+                bytes,
+                "scene uniform buffer",
+            ))?;
+            h.scene_uniform_buffer = scene_buf.buffer;
+            h.scene_uniform_memory = scene_buf.memory;
+            h.scene_uniform_flags = scene_buf.memory_flags;
+            create_package_descriptor(device, &uniform, &scene_buf, h)?;
+        }
+    }
 
     let readback_len = (width as usize) * (height as usize) * 4;
     let zeros: Vec<u8> = vec![0; readback_len];
@@ -465,22 +572,32 @@ pub unsafe fn setup_scene(
     )?;
 
     h.vertex_module =
-        create_shader_module(device, SCENE_VERTEX_SPIRV, "vkCreateShaderModule(scene vertex)")?;
+        create_shader_module(device, vertex_spirv, "vkCreateShaderModule(scene vertex)")?;
     h.fragment_module = create_shader_module(
         device,
-        SCENE_FRAGMENT_SPIRV,
+        fragment_spirv,
         "vkCreateShaderModule(scene fragment)",
     )?;
 
     let set_layouts = [h.desc_layout];
+    let push_range = PushConstantRange {
+        stage_flags: VK_SHADER_STAGE_FRAGMENT,
+        offset: 0,
+        size: PACKAGE_PUSH_BYTES,
+    };
+    let has_push = scene_uniform.is_some();
     let layout_info = PipelineLayoutCreateInfo {
         s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
         p_next: std::ptr::null(),
         flags: 0,
         set_layout_count: 1,
         p_set_layouts: set_layouts.as_ptr(),
-        push_constant_range_count: 0,
-        p_push_constant_ranges: std::ptr::null(),
+        push_constant_range_count: if has_push { 1 } else { 0 },
+        p_push_constant_ranges: if has_push {
+            &push_range as *const PushConstantRange as *const u8
+        } else {
+            std::ptr::null()
+        },
     };
     check(
         vkCreatePipelineLayout(device, &layout_info, std::ptr::null(), &mut h.layout),
@@ -539,7 +656,7 @@ pub unsafe fn setup_scene(
         flags: 0,
         vertex_binding_description_count: 1,
         p_vertex_binding_descriptions: &binding as *const VertexInputBindingDescription as *const u8,
-        vertex_attribute_description_count: 3,
+        vertex_attribute_description_count: attribute_count,
         p_vertex_attribute_descriptions: attributes.as_ptr() as *const u8,
     };
     let input_assembly = PipelineInputAssemblyStateCreateInfo {
@@ -587,7 +704,7 @@ pub unsafe fn setup_scene(
         depth_clamp_enable: 0,
         rasterizer_discard_enable: 0,
         polygon_mode: VK_POLYGON_MODE_FILL,
-        cull_mode: CULL_MODE_BACK,
+        cull_mode,
         front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
         depth_bias_enable: 0,
         depth_bias_constant_factor: 0.0,
@@ -694,12 +811,19 @@ pub unsafe fn setup_scene(
     )?;
     println!(
         "gpu: scene setup ok {} verts/{} idx, depth {}x{} D32, \
-         vertex input stride {} loc0/1/2, cull BACK frontFace COUNTER_CLOCKWISE",
-        scene.mesh.vertices.len(),
-        scene.mesh.indices.len(),
+         vertex input stride {} {} attrs, cull {} frontFace COUNTER_CLOCKWISE{}",
+        mesh.vertices.len(),
+        mesh.indices.len(),
         width,
         height,
-        VERTEX_STRIDE
+        VERTEX_STRIDE,
+        attribute_count,
+        cull_mode,
+        if scene_uniform.is_some() {
+            ", scene uniform binding1 + push constants"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
@@ -739,3 +863,129 @@ unsafe fn create_view(
     Ok(view)
 }
 
+
+/// Package descriptor set: set0 binding0 MVP uniform
+/// (vertex stage, geometry.rt pin) + binding1 scene uniform
+/// (fragment stage, package_shader.rt). One layout/pool/set
+/// in the shared handles; destroy order unchanged.
+unsafe fn create_package_descriptor(
+    device: VkHandle,
+    mvp: &HostBuffer,
+    scene_buf: &HostBuffer,
+    h: &mut SceneHandles,
+) -> Result<(), ProbeOutcome> {
+    let bindings = [
+        DescriptorSetLayoutBinding {
+            binding: UNIFORM_BINDING,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_VERTEX,
+            p_immutable_samplers: std::ptr::null(),
+        },
+        DescriptorSetLayoutBinding {
+            binding: SCENE_UNIFORM_BINDING,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        },
+    ];
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: 2,
+        p_bindings: bindings.as_ptr(),
+    };
+    check(
+        vkCreateDescriptorSetLayout(
+            device,
+            &layout_info as *const DescriptorSetLayoutCreateInfo as *const u8,
+            std::ptr::null(),
+            &mut h.desc_layout,
+        ),
+        "vkCreateDescriptorSetLayout(package)",
+    )?;
+    let pool_size = DescriptorPoolSize {
+        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptor_count: 2,
+    };
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: 1,
+        p_pool_sizes: &pool_size,
+    };
+    check(
+        vkCreateDescriptorPool(
+            device,
+            &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+            std::ptr::null(),
+            &mut h.desc_pool,
+        ),
+        "vkCreateDescriptorPool(package)",
+    )?;
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: h.desc_pool,
+        descriptor_set_count: 1,
+        p_set_layouts: &h.desc_layout,
+    };
+    check(
+        vkAllocateDescriptorSets(
+            device,
+            &alloc_info as *const DescriptorSetAllocateInfo as *const u8,
+            &mut h.desc_set,
+        ),
+        "vkAllocateDescriptorSets(package)",
+    )?;
+    let buffer_infos = [
+        DescriptorBufferInfo {
+            buffer: mvp.buffer,
+            offset: 0,
+            range: mvp.size,
+        },
+        DescriptorBufferInfo {
+            buffer: scene_buf.buffer,
+            offset: 0,
+            range: scene_buf.size,
+        },
+    ];
+    let writes = [
+        WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: h.desc_set,
+            dst_binding: UNIFORM_BINDING,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            p_image_info: std::ptr::null(),
+            p_buffer_info: &buffer_infos[0],
+            p_texel_buffer_view: std::ptr::null(),
+        },
+        WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: h.desc_set,
+            dst_binding: SCENE_UNIFORM_BINDING,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            p_image_info: std::ptr::null(),
+            p_buffer_info: &buffer_infos[1],
+            p_texel_buffer_view: std::ptr::null(),
+        },
+    ];
+    vkUpdateDescriptorSets(
+        device,
+        2,
+        writes.as_ptr() as *const WriteDescriptorSet as *const u8,
+        0,
+        std::ptr::null(),
+    );
+    Ok(())
+}

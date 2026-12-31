@@ -44,12 +44,13 @@ use crate::pipeline::err_at;
 use crate::probe::{
     device_type_name, version_parts, ClearFrame, ProbeOutcome, CLEAR_RGBA,
 };
-use crate::scene_setup::{check, setup_scene, SceneHandles};
+use crate::package_shader::PACKAGE_PUSH_BYTES;
+use crate::scene_setup::{check, setup_scene, FrameDraw, SceneHandles};
 use crate::scene_shader::{SCENE_FRAGMENT_SPIRV, SCENE_VERTEX_SPIRV};
 use crate::scene_verify::verify_scene_pixels;
 use crate::shader::validate_spirv;
 use crate::sys::*;
-fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+pub fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
     ProbeOutcome::Blocked(format!(
         "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
          registered degradation, no frame produced, bob remains the \
@@ -60,12 +61,12 @@ fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
     ))
 }
 
-unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+pub unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
     let p = buf.as_ptr().add(off) as *const u32;
     *p
 }
 
-fn device_name(buf: &[u8]) -> String {
+pub fn device_name(buf: &[u8]) -> String {
     let mut s = String::new();
     let mut i = 0;
     while i < PROP_DEVICE_NAME_LEN {
@@ -468,6 +469,34 @@ unsafe fn submit_scene(
     scene: &OcclusionScene,
     front_first: bool,
 ) -> Result<Vec<u8>, ProbeOutcome> {
+    let draws = if front_first {
+        [
+            FrameDraw { range: scene.front, push: None },
+            FrameDraw { range: scene.back, push: None },
+        ]
+    } else {
+        [
+            FrameDraw { range: scene.back, push: None },
+            FrameDraw { range: scene.front, push: None },
+        ]
+    };
+    submit_frame(device, queue, h, width, height, CLEAR_RGBA, &draws)
+}
+
+/// Shared submission: render pass (colour+depth clear),
+/// bind pipeline/vertex/index/descriptor, per-draw push
+/// constants when present + drawIndexed, barrier, copy to
+/// readback, fence, map + invalidate, pixels out. Used by
+/// the occlusion scene and the scene-package draw alike.
+pub unsafe fn submit_frame(
+    device: VkHandle,
+    queue: VkHandle,
+    h: &SceneHandles,
+    width: u32,
+    height: u32,
+    clear_rgba: [f32; 4],
+    draws: &[FrameDraw],
+) -> Result<Vec<u8>, ProbeOutcome> {
     let alloc_info = CommandBufferAllocateInfo {
         s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
         p_next: std::ptr::null(),
@@ -491,10 +520,10 @@ unsafe fn submit_scene(
     // Two clear values: colour RGBA, then depth (f32) + stencil
     // (u32 0) padded to the 16-byte VkClearValue union.
     let clear_values: [f32; 8] = [
-        CLEAR_RGBA[0],
-        CLEAR_RGBA[1],
-        CLEAR_RGBA[2],
-        CLEAR_RGBA[3],
+        clear_rgba[0],
+        clear_rgba[1],
+        clear_rgba[2],
+        clear_rgba[3],
         DEPTH_CLEAR,
         0.0,
         0.0,
@@ -535,12 +564,20 @@ unsafe fn submit_scene(
         0,
         std::ptr::null(),
     );
-    if front_first {
-        draw_range(cmd, scene.front);
-        draw_range(cmd, scene.back);
-    } else {
-        draw_range(cmd, scene.back);
-        draw_range(cmd, scene.front);
+    let mut di = 0;
+    while di < draws.len() {
+        if let Some(push) = &draws[di].push {
+            vkCmdPushConstants(
+                cmd,
+                h.layout,
+                VK_SHADER_STAGE_FRAGMENT,
+                0,
+                PACKAGE_PUSH_BYTES,
+                push.as_ptr(),
+            );
+        }
+        draw_range(cmd, draws[di].range);
+        di += 1;
     }
     vkCmdEndRenderPass(cmd);
 
@@ -669,21 +706,32 @@ unsafe fn rewrite_uniform(
     h: &SceneHandles,
     bytes: &[u8],
 ) -> Result<(), ProbeOutcome> {
+    rewrite_buffer(device, h.uniform_memory, h.uniform_flags, bytes)
+}
+
+/// Rewrite a host-visible buffer in place (package_frame's
+/// uniform mutation probes). Flushes when not host-coherent.
+pub unsafe fn rewrite_buffer(
+    device: VkHandle,
+    memory: VkHandle,
+    flags: u32,
+    bytes: &[u8],
+) -> Result<(), ProbeOutcome> {
     let mut mapped: *mut u8 = std::ptr::null_mut();
     check(
-        vkMapMemory(device, h.uniform_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped),
-        "vkMapMemory(scene uniform rewrite)",
+        vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mut mapped),
+        "vkMapMemory(uniform rewrite)",
     )?;
     let mut i = 0usize;
     while i < bytes.len() {
         *mapped.add(i) = bytes[i];
         i += 1;
     }
-    if h.uniform_flags & VK_MEMORY_PROPERTY_HOST_COHERENT == 0 {
+    if flags & VK_MEMORY_PROPERTY_HOST_COHERENT == 0 {
         let range = MappedMemoryRange {
             s_type: ST_MAPPED_MEMORY_RANGE,
             p_next: std::ptr::null(),
-            memory: h.uniform_memory,
+            memory,
             offset: 0,
             size: VK_WHOLE_SIZE,
         };
@@ -693,10 +741,10 @@ unsafe fn rewrite_uniform(
             &range as *const MappedMemoryRange as *const u8,
         );
         if r != VK_SUCCESS {
-            vkUnmapMemory(device, h.uniform_memory);
-            return Err(err_at("vkFlushMappedMemoryRanges(scene uniform)", r));
+            vkUnmapMemory(device, memory);
+            return Err(err_at("vkFlushMappedMemoryRanges(uniform)", r));
         }
     }
-    vkUnmapMemory(device, h.uniform_memory);
+    vkUnmapMemory(device, memory);
     Ok(())
 }

@@ -102,7 +102,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 |---|---|---|---|
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
-| 场景（Extract environment 面 D2 + GPU 消费） | scene.json 消费端实测通过，上传无帧（下条，线5） | --scene-package SwiftShader exit 0 / 无 ICD exit 3 / selftest 171 | 管线 draw + fragment light/material/env 消费、fog march 轴向/998 校准、producer CLI 入口未落 |
+| 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合、producer CLI 入口未落 |
 | fog（raymarch 体积，σ 原样映射，线3） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，32 步确定性步进，双 σ 闭式误差 ≤0.44 字节、光柱增益 +13.0/+23.8）/ 无 ICD exit 3 / fog 自测 68 | 解析深度代场景深度纹理、无 shadow atlas、composite 折叠、逐灯 quad 未拆、反射步进未落；呈现近似 g=0.5/albedo=0.5 登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，复跑实测通过（下条） | 真仓 violations=0 / 自测 4/4 / 入口负向 exit 2 | 见下条残余 |
@@ -261,6 +261,52 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   producer 侧 gpu-scene 包尚无 CLI 出口（hb_render writer
   库面已落，入口待线2/协调）；near/far/ortho 半高用
   camera.rt 登记默认（包内无此面）。
+
+### scene 包真 draw 实测（线2，2026-12-31）
+
+- 形态：`package_shader.rt` 手写 SPIR-V（vertex 214 words：
+  attribute loc0/1 + MVP uniform set0/binding0 → world
+  pos/normal varying；fragment 1600 words：scene uniform
+  set0/binding1 4192B + push constant {material_index,
+  camera_pos} 32B 逐 drawIndexed 写）。fragment 真消费：
+  lights[16] 四种（sun 998 校准因子 ~1/π、point/area/spot
+  /(4π) 逆平方、area facing、spot 真 cone——包 v2
+  angleDeg/blend smoothstep，unstated 回退 facing 不发明）、
+  materials[64]（baseColor/alpha、mask discard 真执行、
+  blend alpha 写出但混合关登记、metallic+roughness 双
+  stated 才开 specular、unstated 不发明默认）、environment
+  （background×strength ambient、σ 原样解析距离雾+高度
+  falloff、exposure stops；bloom 需 post pass 未消费登记）。
+  `scene_setup::setup_package` 与 occlusion 立方体共用
+  setup_common（colour+depth D32 附件、vertex input
+  stride36、depth LESS+write、cull BACK/double-sided 时
+  NONE 单管线登记），`scene_frame::submit_frame` 共用提交
+  （bind vertex/index/descriptor + push + drawIndexed +
+  barrier + copy readback）。`package_verify.rt` 纯判据 +
+  CPU shade mirror + 三 mutation（lights-off/env-darken
+  -3 stops/materials-invert）。
+- 实测（SwiftShader ICD 可逆指向）：fixture 包（frame42，
+  红前/绿后两真 GLB 立方体重叠、sun/area/point/spot 四灯、
+  双 stated PBR、fog env）`--scene-package --size 854x480`
+  exit 0：subject 47793/409920、mean rgb(99,143,43)、中心
+  rgb(213,33,23) 红占优（前立方体遮挡）、后独占
+  rgb(34,207,56)、角 clear (13,13,20) 精确、红/绿占优
+  17424/30369 px；逆序 draw 帧字节等同（depth 非画家序）；
+  三 mutation 各 47793/47793 subject 像素动、mean channel
+  delta 80.19/83.51/165.49、clear 不动（fragment 真读
+  灯/环境/材质）。无 ICD exit 3 BLOCKED 大声登记；
+  未知 view/缺文件 exit 1、模式互斥 exit 2；selftest
+  200 checks（本线 +12：spirv pin/shade mirror/mutation/
+  synthetic verify+diff/负向）；--scene/--triangle/clear/
+  --geometry 回归 exit 0。GPU 帧不进 preview/台账，bob
+  唯一验收真相。
+- 残余（如实登记）：bloom post pass 未落（env3 只入
+  uniform 不消费）；blend 材质 alpha 写出但管线混合关
+  （真混合+排序未落）；double-sided 全场景 cull NONE
+  单管线（逐 draw 管线切换未落）；shadow 只报告不采样
+  （无 shadow map）；fog 是解析距离雾，raymarch 体积是
+  fog 线帧不重复；producer CLI 出口仍未落（包靠 fixture/
+  writer 库面）；真 GPU/llvmpipe 帧率未验（D7）。
 
 ## 残余 / 下一节门槛
 
