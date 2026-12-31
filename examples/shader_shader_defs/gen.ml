@@ -350,11 +350,11 @@ let write_all label =
 let () =
   ex_name := "shader_shader_defs"; ex_id := 709;
   ex_camera := "-2,-5,2.5:0,0,0.25:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
+  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5"; "light=area:-4,-6,3:0,0,0.5:1,1,1:300:6,4" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
   ex_header := "# Bevy examples/shader/shader_defs.rs (MIT/Apache upstream):\n# blue cube (-1,0.5,0) is_red=false; green-uniform cube (1,0.5,0)\n# is_red=true -> specialize() adds IS_RED shader def, fragment returns\n# red. Baked: blue/red plastic cubes, green wire = overridden uniform.\n# Added sun lights plastic tiles approximating unlit shader output.\n# BLOCKED: bob has NO shader-def/pipeline-specialization/shader\n# surface; no permutation compiled, colours baked per part.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_defs/shader_shader_defs.humanoc \\\n#     --out build/examples/shader_shader_defs --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_defs.gif\n"
 
 let () =
-  boxc "plastic" (0.15,0.3,1.) (-1.,0.,0.5) (1.,1.,1.);
-  boxc "plastic" (1.,0.12,0.1) (1.,0.,0.5) (1.,1.,1.);
+  boxc "plastic" (0.1,0.2,1.) (-1.,0.,0.5) (1.,1.,1.);
+  boxc "plastic" (1.,0.08,0.05) (1.,0.,0.5) (1.,1.,1.);
   write_all "shader_shader_defs"
