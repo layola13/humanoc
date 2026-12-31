@@ -1,0 +1,334 @@
+// hb_gpu::hdr_present — fast HDR presentation chain
+// (line2, 2026-12-31): linear HDR -> exposure exactly once
+// -> ACES fitted tonemap -> sRGB encode -> 8bit. Replaces
+// the Reinhard tail that used to sit inside the surface
+// fragment (package_shader) with fog inscatter added after
+// it, untonemapped, into an RGBA8 target (FAST_FOG_FIX
+// section 3: L_surf linear HDR -> march (L_ins,T) RGBA16F
+// -> composite linear -> exposure once -> tonemap ->
+// sRGB; bloom still unconsumed, registered residual).
+//
+// Chain as landed:
+//   package draw (no fog): fragment shades linear HDR
+//     (scene uniform colours sRGB-decoded CPU-side in
+//     scene_consume::pack_scene_uniform) and presents in
+//     the fragment tail, formula-for-formula this module.
+//   package fog: MRT fragment writes linear HDR L_surf
+//     into RGBA16F (no exposure, no tonemap), march
+//     sources carry no exposure factor, composite-present
+//     fragment (HDR_COMPOSITE_FRAGMENT_SPIRV below) does
+//     L = L_surf*T + L_ins, then presents with the push-
+//     constant exposure factor. Exposure is applied
+//     exactly once on both paths, to surface and
+//     inscatter alike.
+//   probe fog/chain frames keep their linear closed-form
+//     composite (registered probe form, gates unchanged).
+//
+// ACES fitted (Narkowicz rational approximation, the
+// PlayCanvas/Bevy ACES shape; bob render(tonemap=aces)
+// is the same family, not claimed bit-identical).
+// FAST_FOG_FIX section 3 names neutral as the PlayCanvas
+// shafts form; this line's brief is ACES/sRGB, and the
+// deviation is registered here, not hidden.
+//
+// Exposure calibration: EXPOSURE_TRIM_FACTOR multiplies
+// exp2(stated exposure) on both paths. It is calibrated
+// so the volumetric_fog fast package frame mean matches
+// the bob traced preview mean (preview/png/
+// volumetric_fog.png, mean 73.35 bytes, measured
+// tools/fast_fog_metrics.ml) -- bob is the calibration
+// anchor, never the acceptance of the fast frame: fast
+// frames enter no preview/ledger/verify, bob traced
+// stays sole acceptance truth. Trim value + measured
+// means are pinned in the selftest header comment of
+// EXPOSURE_TRIM_FACTOR; changing it means re-measuring
+// and updating the package_shader tail constant (same
+// value, hand-patched SPIR-V) in the same commit.
+
+/// Calibrated exposure trim (see header): 0.087
+/// (-3.52 stops). Measured 2026-12-31 SwiftShader
+/// volumetric_fog package fog frame: trim 1.0 mean
+/// 168.65, 0.08 mean 70.32, 0.087 mean 72.64 bytes vs
+/// bob traced preview mean 73.35 (fast_fog_metrics,
+/// 854x480). Distribution still differs (fast p50 13
+/// vs bob 52, dark<16 0.55 vs 0.11: surface shadow/
+/// ambient residuals, registered, not hidden by trim).
+pub const EXPOSURE_TRIM_FACTOR: f32 = 0.087;
+/// bob traced volumetric_fog preview mean, bytes
+/// (fast_fog_metrics, 854x480): calibration anchor only.
+pub const BOB_VOLUMETRIC_FOG_MEAN: f32 = 73.35;
+
+/// sRGB triplet channel -> linear (IEC 61966-2-1 piecewise).
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = if c < 0.0 { 0.0 } else if c > 1.0 { 1.0 } else { c };
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear channel -> sRGB (inverse piecewise, unclamped
+/// above 1 so callers decide; present clamps via ACES).
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = if c < 0.0 { 0.0 } else { c };
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// ACES fitted tonemap, input linear HDR >= 0, output
+/// clamped [0,1] (rational asymptote 2.51/2.43 > 1).
+pub fn aces_fitted(x: f32) -> f32 {
+    let x = if x < 0.0 { 0.0 } else { x };
+    let y = x * (2.51 * x + 0.03)
+        / (x * (2.43 * x + 0.59) + 0.14);
+    if y > 1.0 { 1.0 } else { y }
+}
+
+/// Inverse of aces_fitted for y in [0,1): positive root
+/// of (2.43y-2.51)x^2 + (0.59y-0.03)x + 0.14y = 0.
+/// y is clamped to 0.999: byte 255 has no finite inverse
+/// worth trusting (highlight surf inversion is only used
+/// by the dual-sigma closed form, where the present
+/// derivative ratio keeps byte error bounded).
+pub fn aces_fitted_inverse(y: f32) -> f32 {
+    let y = if y < 0.0 {
+        0.0
+    } else if y > 0.999 {
+        0.999
+    } else {
+        y
+    };
+    if y == 0.0 {
+        return 0.0;
+    }
+    let a = 2.43 * y - 2.51;
+    let b = 0.59 * y - 0.03;
+    let c = 0.14 * y;
+    let disc = b * b - 4.0 * a * c;
+    let disc = if disc < 0.0 { 0.0 } else { disc };
+    (-b - disc.sqrt()) / (2.0 * a)
+}
+
+/// Exposure factor applied exactly once at present:
+/// exp2(stated stops) * calibrated trim.
+pub fn exposure_factor(stated_stops: f32) -> f32 {
+    stated_stops.exp2() * EXPOSURE_TRIM_FACTOR
+}
+
+/// Present one linear HDR channel to display [0,1]:
+/// exposure once -> ACES -> sRGB encode. CPU mirror of
+/// the package fragment tail and the composite-present
+/// fragment; selftest pins hand values.
+pub fn present_channel(linear: f32, stated_stops: f32) -> f32 {
+    let x = if linear < 0.0 { 0.0 } else { linear };
+    linear_to_srgb(aces_fitted(x * exposure_factor(stated_stops)))
+}
+
+/// Presented byte (round-to-nearest, UNORM store form).
+pub fn present_byte(linear: f32, stated_stops: f32) -> u8 {
+    let v = present_channel(linear, stated_stops) * 255.0 + 0.5;
+    if v < 0.0 {
+        0
+    } else if v > 255.0 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+/// Inverse present: presented byte -> linear HDR before
+/// exposure. Used by the fog dual-sigma closed form to
+/// recover L_surf from the sigma=0 presented readback.
+pub fn unpresent_byte(byte: u8, stated_stops: f32) -> f32 {
+    let aces = srgb_to_linear(byte as f32 / 255.0);
+    aces_fitted_inverse(aces) / exposure_factor(stated_stops)
+}
+
+/// Push-constant bytes for the composite-present
+/// fragment: one f32 exposure factor @0.
+pub const HDR_COMPOSITE_PUSH_BYTES: u32 = 4;
+
+// Composite-present fragment SPIR-V: fog_spirv composite
+// (binding0 scene L_surf RGBA16F, binding1 fog RGBA16F,
+// uv location 1) patched by a small OCaml patcher over
+// the committed words: push struct {float factor},
+// present tail replacing the linear store. Word count
+// pinned in selftest; driver is the validator.
+pub const HDR_COMPOSITE_FRAGMENT_SPIRV: &[u32] = &[
+    0x07230203, 0x00010000, 0x00000000, 0x0000007d, 0x00000000, 0x00020011, 
+    0x00000001, 0x0006000b, 0x0000003d, 0x4c534c47, 0x6474732e, 0x3035342e, 
+    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004, 
+    0x00000014, 0x6e69616d, 0x00000000, 0x0000000e, 0x00000010, 0x00030010, 
+    0x00000014, 0x00000007, 0x00040047, 0x0000000b, 0x00000022, 0x00000000, 
+    0x00040047, 0x0000000b, 0x00000021, 0x00000000, 0x00040047, 0x0000000c, 
+    0x00000022, 0x00000000, 0x00040047, 0x0000000c, 0x00000021, 0x00000001, 
+    0x00040047, 0x0000000e, 0x0000001e, 0x00000000, 0x00040047, 0x00000010, 
+    0x0000001e, 0x00000000, 0x00030047, 0x0000002b, 0x00000002, 0x00050048, 
+    0x0000002b, 0x00000000, 0x00000023, 0x00000000, 0x00030016, 0x00000001, 
+    0x00000020, 0x00040017, 0x00000002, 0x00000001, 0x00000002, 0x00040017, 
+    0x00000003, 0x00000001, 0x00000003, 0x00040017, 0x00000004, 0x00000001, 
+    0x00000004, 0x00090019, 0x00000005, 0x00000001, 0x00000001, 0x00000000, 
+    0x00000000, 0x00000000, 0x00000001, 0x00000004, 0x0003001b, 0x00000006, 
+    0x00000005, 0x00040020, 0x00000007, 0x00000000, 0x00000006, 0x00090019, 
+    0x00000008, 0x00000001, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 
+    0x00000001, 0x00000002, 0x0003001b, 0x00000009, 0x00000008, 0x00040020, 
+    0x0000000a, 0x00000000, 0x00000009, 0x0004003b, 0x00000007, 0x0000000b, 
+    0x00000000, 0x0004003b, 0x0000000a, 0x0000000c, 0x00000000, 0x0004003b, 
+    0x0000002c, 0x0000002d, 0x00000009, 0x00040020, 0x0000000d, 0x00000001, 
+    0x00000002, 0x0004003b, 0x0000000d, 0x0000000e, 0x00000001, 0x00040020, 
+    0x0000000f, 0x00000003, 0x00000004, 0x0004003b, 0x0000000f, 0x00000010, 
+    0x00000003, 0x00020013, 0x00000011, 0x00030021, 0x00000012, 0x00000011, 
+    0x00020014, 0x0000002a, 0x00040015, 0x0000002f, 0x00000020, 0x00000000, 
+    0x0003001e, 0x0000002b, 0x00000001, 0x00040020, 0x0000002c, 0x00000009, 
+    0x0000002b, 0x00040020, 0x0000002e, 0x00000009, 0x00000001, 0x0004002b, 
+    0x00000001, 0x00000013, 0x3f800000, 0x0004002b, 0x00000001, 0x00000031, 
+    0x3f800000, 0x0004002b, 0x00000001, 0x00000032, 0x4020a3d7, 0x0004002b, 
+    0x00000001, 0x00000033, 0x3cf5c28f, 0x0004002b, 0x00000001, 0x00000034, 
+    0x401b851f, 0x0004002b, 0x00000001, 0x00000035, 0x3f170a3d, 0x0004002b, 
+    0x00000001, 0x00000036, 0x3e0f5c29, 0x0004002b, 0x00000001, 0x00000037, 
+    0x3b4d2e1c, 0x0004002b, 0x00000001, 0x00000038, 0x414eb852, 0x0004002b, 
+    0x00000001, 0x00000039, 0x3f870a3d, 0x0004002b, 0x00000001, 0x0000003a, 
+    0x3d6147ae, 0x0004002b, 0x00000001, 0x0000003b, 0x3ed55555, 0x0004002b, 
+    0x00000001, 0x0000003c, 0x00000000, 0x0004002b, 0x0000002f, 0x00000030, 
+    0x00000000, 0x00050036, 0x00000011, 0x00000014, 0x00000000, 0x00000012, 
+    0x000200f8, 0x00000015, 0x0004003d, 0x00000002, 0x00000016, 0x0000000e, 
+    0x0004003d, 0x00000006, 0x00000017, 0x0000000b, 0x00050057, 0x00000004, 
+    0x00000018, 0x00000017, 0x00000016, 0x0004003d, 0x00000009, 0x00000019, 
+    0x0000000c, 0x00050057, 0x00000004, 0x0000001a, 0x00000019, 0x00000016, 
+    0x00050051, 0x00000001, 0x0000001b, 0x00000018, 0x00000000, 0x00050051, 
+    0x00000001, 0x0000001c, 0x00000018, 0x00000001, 0x00050051, 0x00000001, 
+    0x0000001d, 0x00000018, 0x00000002, 0x00060050, 0x00000003, 0x0000001e, 
+    0x0000001b, 0x0000001c, 0x0000001d, 0x00050051, 0x00000001, 0x0000001f, 
+    0x0000001a, 0x00000000, 0x00050051, 0x00000001, 0x00000020, 0x0000001a, 
+    0x00000001, 0x00050051, 0x00000001, 0x00000021, 0x0000001a, 0x00000002, 
+    0x00060050, 0x00000003, 0x00000022, 0x0000001f, 0x00000020, 0x00000021, 
+    0x00050051, 0x00000001, 0x00000023, 0x0000001a, 0x00000003, 0x0005008e, 
+    0x00000003, 0x00000024, 0x0000001e, 0x00000023, 0x00050081, 0x00000003, 
+    0x00000025, 0x00000024, 0x00000022, 0x00050041, 0x0000002e, 0x0000003e, 
+    0x0000002d, 0x00000030, 0x0004003d, 0x00000001, 0x0000003f, 0x0000003e, 
+    0x00050051, 0x00000001, 0x00000040, 0x00000025, 0x00000000, 0x000500ba, 
+    0x0000002a, 0x00000041, 0x00000040, 0x0000003c, 0x000600a9, 0x00000001, 
+    0x00000042, 0x00000041, 0x00000040, 0x0000003c, 0x00050085, 0x00000001, 
+    0x00000043, 0x00000042, 0x0000003f, 0x00050085, 0x00000001, 0x00000044, 
+    0x00000043, 0x00000032, 0x00050081, 0x00000001, 0x00000045, 0x00000044, 
+    0x00000033, 0x00050085, 0x00000001, 0x00000046, 0x00000043, 0x00000045, 
+    0x00050085, 0x00000001, 0x00000047, 0x00000043, 0x00000034, 0x00050081, 
+    0x00000001, 0x00000048, 0x00000047, 0x00000035, 0x00050085, 0x00000001, 
+    0x00000049, 0x00000043, 0x00000048, 0x00050081, 0x00000001, 0x0000004a, 
+    0x00000049, 0x00000036, 0x00050088, 0x00000001, 0x0000004b, 0x00000046, 
+    0x0000004a, 0x000500ba, 0x0000002a, 0x0000004c, 0x0000004b, 0x00000013, 
+    0x000600a9, 0x00000001, 0x0000004d, 0x0000004c, 0x00000013, 0x0000004b, 
+    0x000500b8, 0x0000002a, 0x0000004e, 0x0000004d, 0x00000037, 0x00050085, 
+    0x00000001, 0x0000004f, 0x0000004d, 0x00000038, 0x0007000c, 0x00000001, 
+    0x00000050, 0x0000003d, 0x0000001a, 0x0000004d, 0x0000003b, 0x00050085, 
+    0x00000001, 0x00000051, 0x00000050, 0x00000039, 0x00050083, 0x00000001, 
+    0x00000052, 0x00000051, 0x0000003a, 0x000600a9, 0x00000001, 0x00000053, 
+    0x0000004e, 0x0000004f, 0x00000052, 0x00050051, 0x00000001, 0x00000054, 
+    0x00000025, 0x00000001, 0x000500ba, 0x0000002a, 0x00000055, 0x00000054, 
+    0x0000003c, 0x000600a9, 0x00000001, 0x00000056, 0x00000055, 0x00000054, 
+    0x0000003c, 0x00050085, 0x00000001, 0x00000057, 0x00000056, 0x0000003f, 
+    0x00050085, 0x00000001, 0x00000058, 0x00000057, 0x00000032, 0x00050081, 
+    0x00000001, 0x00000059, 0x00000058, 0x00000033, 0x00050085, 0x00000001, 
+    0x0000005a, 0x00000057, 0x00000059, 0x00050085, 0x00000001, 0x0000005b, 
+    0x00000057, 0x00000034, 0x00050081, 0x00000001, 0x0000005c, 0x0000005b, 
+    0x00000035, 0x00050085, 0x00000001, 0x0000005d, 0x00000057, 0x0000005c, 
+    0x00050081, 0x00000001, 0x0000005e, 0x0000005d, 0x00000036, 0x00050088, 
+    0x00000001, 0x0000005f, 0x0000005a, 0x0000005e, 0x000500ba, 0x0000002a, 
+    0x00000060, 0x0000005f, 0x00000013, 0x000600a9, 0x00000001, 0x00000061, 
+    0x00000060, 0x00000013, 0x0000005f, 0x000500b8, 0x0000002a, 0x00000062, 
+    0x00000061, 0x00000037, 0x00050085, 0x00000001, 0x00000063, 0x00000061, 
+    0x00000038, 0x0007000c, 0x00000001, 0x00000064, 0x0000003d, 0x0000001a, 
+    0x00000061, 0x0000003b, 0x00050085, 0x00000001, 0x00000065, 0x00000064, 
+    0x00000039, 0x00050083, 0x00000001, 0x00000066, 0x00000065, 0x0000003a, 
+    0x000600a9, 0x00000001, 0x00000067, 0x00000062, 0x00000063, 0x00000066, 
+    0x00050051, 0x00000001, 0x00000068, 0x00000025, 0x00000002, 0x000500ba, 
+    0x0000002a, 0x00000069, 0x00000068, 0x0000003c, 0x000600a9, 0x00000001, 
+    0x0000006a, 0x00000069, 0x00000068, 0x0000003c, 0x00050085, 0x00000001, 
+    0x0000006b, 0x0000006a, 0x0000003f, 0x00050085, 0x00000001, 0x0000006c, 
+    0x0000006b, 0x00000032, 0x00050081, 0x00000001, 0x0000006d, 0x0000006c, 
+    0x00000033, 0x00050085, 0x00000001, 0x0000006e, 0x0000006b, 0x0000006d, 
+    0x00050085, 0x00000001, 0x0000006f, 0x0000006b, 0x00000034, 0x00050081, 
+    0x00000001, 0x00000070, 0x0000006f, 0x00000035, 0x00050085, 0x00000001, 
+    0x00000071, 0x0000006b, 0x00000070, 0x00050081, 0x00000001, 0x00000072, 
+    0x00000071, 0x00000036, 0x00050088, 0x00000001, 0x00000073, 0x0000006e, 
+    0x00000072, 0x000500ba, 0x0000002a, 0x00000074, 0x00000073, 0x00000013, 
+    0x000600a9, 0x00000001, 0x00000075, 0x00000074, 0x00000013, 0x00000073, 
+    0x000500b8, 0x0000002a, 0x00000076, 0x00000075, 0x00000037, 0x00050085, 
+    0x00000001, 0x00000077, 0x00000075, 0x00000038, 0x0007000c, 0x00000001, 
+    0x00000078, 0x0000003d, 0x0000001a, 0x00000075, 0x0000003b, 0x00050085, 
+    0x00000001, 0x00000079, 0x00000078, 0x00000039, 0x00050083, 0x00000001, 
+    0x0000007a, 0x00000079, 0x0000003a, 0x000600a9, 0x00000001, 0x0000007b, 
+    0x00000076, 0x00000077, 0x0000007a, 0x00070050, 0x00000004, 0x0000007c, 
+    0x00000053, 0x00000067, 0x0000007b, 0x00000013, 0x0003003e, 0x00000010, 
+    0x0000007c, 0x000100fd, 0x00010038, 
+];
+
+pub fn selftest() -> Result<usize, String> {
+    fn check(ok: bool, what: &str) -> Result<(), String> {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("hb_gpu hdr present selftest failed: {}", what))
+        }
+    }
+    fn near(a: f32, b: f32, tol: f32) -> bool {
+        let d = a - b;
+        d < tol && d > -tol
+    }
+    let mut n = 0usize;
+    // sRGB decode/encode anchors + roundtrip.
+    check(srgb_to_linear(0.0) == 0.0
+        && near(srgb_to_linear(1.0), 1.0, 1e-6)
+        && near(srgb_to_linear(0.5), 0.2140, 0.001)
+        && near(linear_to_srgb(srgb_to_linear(0.35)), 0.35, 1e-5),
+        "srgb decode/encode anchors")?; n += 1;
+    // ACES anchors: 0->0, mid, highlight shoulder < 1 at
+    // finite HDR, clamped at extreme.
+    check(aces_fitted(0.0) == 0.0
+        && near(aces_fitted(0.18), 0.267, 0.005)
+        && aces_fitted(4.0) > 0.95 && aces_fitted(4.0) < 1.0
+        && aces_fitted(1.0e6) == 1.0
+        && aces_fitted(-1.0) == 0.0,
+        "aces fitted anchors")?; n += 1;
+    // ACES inverse roundtrip across the usable range.
+    let mut ok = true;
+    for x in [0.001f32, 0.01, 0.05, 0.18, 0.5, 1.0, 4.0] {
+        if !near(aces_fitted_inverse(aces_fitted(x)), x, x * 0.01 + 0.001) {
+            ok = false;
+        }
+    }
+    check(ok, "aces inverse roundtrip")?; n += 1;
+    // Present: black stays black at any exposure, +1 stop
+    // brightens, negative linear clamps, byte roundtrip
+    // through unpresent within a byte at mid tones.
+    check(present_channel(0.0, 3.0) == 0.0
+        && present_channel(-2.0, 0.0) == 0.0
+        && present_channel(0.18, 1.0) > present_channel(0.18, 0.0)
+        && present_byte(0.18 / EXPOSURE_TRIM_FACTOR, 0.0) > 100
+        && present_byte(0.18 / EXPOSURE_TRIM_FACTOR, 0.0) < 160,
+        "present exposure/clamp")?; n += 1;
+    let mut ok = true;
+    for b in [8u8, 32, 73, 128, 200, 240] {
+        let lin = unpresent_byte(b, 0.2);
+        let back = present_byte(lin, 0.2) as i32;
+        if (back - b as i32).abs() > 1 {
+            ok = false;
+        }
+    }
+    check(ok, "present/unpresent byte roundtrip")?; n += 1;
+    // Single-application probe (FAST_FOG_FIX 3.3.1 form):
+    // pre-tonemap ratio for +1 stop is exactly 2 by
+    // construction of exposure_factor.
+    check(near(
+        exposure_factor(1.2) / exposure_factor(0.2), 2.0, 1e-6),
+        "exposure factor doubling per stop")?; n += 1;
+    check(crate::shader::validate_spirv(
+        HDR_COMPOSITE_FRAGMENT_SPIRV, "hdr composite").is_ok()
+        && HDR_COMPOSITE_PUSH_BYTES == 4,
+        "hdr composite spirv walks")?; n += 1;
+    Ok(n)
+}

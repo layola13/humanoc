@@ -899,7 +899,7 @@ bias 未落；GLSL/WGSL 源未编译（无工具链），真跑
 手写 SPIR-V；真 GPU 帧率未验。bob traced 仍唯一
 验收真相，GPU/fast 帧不进 preview/台账/verify。
 
-## 20. HDR ACES/sRGB present 链（2026-12-31 线2）
+## 21. HDR ACES/sRGB present 链（2026-12-31 线2）
 
 FAST_FOG_FIX §3 落地（tonemap 形态按本线 brief 用
 ACES fitted，非 neutral，偏离登记）：Reinhard 尾巴

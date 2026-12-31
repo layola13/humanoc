@@ -16,7 +16,10 @@ use crate::fog_package::{push_bytes, PackageFog};
 use crate::fog_pipeline::submit_image_barriers;
 use crate::fog_shadow::{ATLAS_HEIGHT, ATLAS_WIDTH};
 use crate::fog_shadow_producer::ShadowProducer;
-use crate::geometry::{HostBuffer, DEPTH_COMPARE_OP, INDEX_TYPE, VERTEX_STRIDE};
+use crate::geometry::{
+    HostBuffer, DEPTH_COMPARE_OP, DEPTH_FORMAT, INDEX_TYPE, VERTEX_STRIDE,
+};
+use crate::hdr_present::srgb_to_linear;
 use crate::package_fog_shader::PACKAGE_FOG_PUSH_BYTES;
 use crate::pipeline::err_at;
 use crate::probe::ProbeOutcome;
@@ -187,8 +190,9 @@ impl Chain {
 }
 
 /// March (depth-truncated, writes L_ins/T) then separate
-/// composite (L_surf * T + L_ins) with readback copy.
-/// Same shape as fog_frame's march_composite.
+/// composite-present (L = L_surf*T + L_ins linear HDR,
+/// exposure factor pushed exactly once, ACES + sRGB in
+/// hdr_present's fragment) with readback copy.
 pub unsafe fn march_composite(
     device: VkHandle,
     queue: VkHandle,
@@ -196,6 +200,7 @@ pub unsafe fn march_composite(
     chain: &Chain,
     width: u32,
     height: u32,
+    exposure_factor: f32,
 ) -> Result<Vec<u8>, ProbeOutcome> {
     let march_submit = PassSubmit {
         render_pass: chain.march_rp,
@@ -220,43 +225,81 @@ pub unsafe fn march_composite(
         chain.readback_memory,
     )?;
     submit_image_barriers(device, queue, family, &[chain.fog_buf.image])?;
-    let comp_submit = PassSubmit {
-        render_pass: chain.comp_rp,
-        framebuffer: chain.comp_fb,
-        pipeline: chain.comp_pipeline,
-        layout: chain.comp_layout,
-        set: chain.comp_desc.set,
-        vertex_buffer: 0,
-        vertex_count: 3,
-        clear: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        clear_count: 1,
-        copy_image: chain.out_img.image,
-    };
-    match submit_pass(
+    let (rp, fb, pipeline, layout, set) = (
+        chain.comp_rp,
+        chain.comp_fb,
+        chain.comp_pipeline,
+        chain.comp_layout,
+        chain.comp_desc.set,
+    );
+    let clear: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    submit_recorded(device, queue, family, "composite-present", move |cmd| {
+        let rp_begin = RenderPassBeginInfo {
+            s_type: ST_RENDER_PASS_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            render_pass: rp,
+            framebuffer: fb,
+            render_area: Rect2D {
+                offset: Offset2D { x: 0, y: 0 },
+                extent: Extent2D { width, height },
+            },
+            clear_value_count: 1,
+            p_clear_values: clear.as_ptr(),
+        };
+        vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(
+            cmd,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            layout,
+            0,
+            1,
+            &set,
+            0,
+            std::ptr::null(),
+        );
+        vkCmdPushConstants(
+            cmd,
+            layout,
+            VK_SHADER_STAGE_FRAGMENT,
+            0,
+            4,
+            &exposure_factor as *const f32 as *const u8,
+        );
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+    })?;
+    copy_image_readback(
         device,
         queue,
         family,
-        &comp_submit,
+        chain.out_img.image,
         width,
         height,
         chain.readback_buffer,
         chain.readback_memory,
-    )? {
-        Some(pixels) => Ok(pixels),
-        None => Err(ProbeOutcome::Err(String::from(
-            "package fog composite produced no readback pixels (bug)",
-        ))),
-    }
+    )
 }
 
 pub unsafe fn create_layout_with_push(
     device: VkHandle,
     desc_layout: VkHandle,
 ) -> Result<VkHandle, ProbeOutcome> {
+    create_layout_with_push_size(device, desc_layout, PACKAGE_FOG_PUSH_BYTES)
+}
+
+/// Pipeline layout with a fragment push block of `size`
+/// bytes (geometry 48B MRT block, composite-present 4B
+/// exposure factor).
+pub unsafe fn create_layout_with_push_size(
+    device: VkHandle,
+    desc_layout: VkHandle,
+    size: u32,
+) -> Result<VkHandle, ProbeOutcome> {
     let push_range = PushConstantRange {
         stage_flags: VK_SHADER_STAGE_FRAGMENT,
         offset: 0,
-        size: PACKAGE_FOG_PUSH_BYTES,
+        size,
     };
     let info = PipelineLayoutCreateInfo {
         s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
@@ -595,10 +638,11 @@ pub unsafe fn submit_geometry(
     height: u32,
 ) -> Result<(), ProbeOutcome> {
     let max_dist = fog.plan_low.presentation.max_distance;
+    // L_surf clear is linear HDR (clear triplet is sRGB).
     let clear: [f32; 12] = [
-        consumed.clear_color.0 as f32,
-        consumed.clear_color.1 as f32,
-        consumed.clear_color.2 as f32,
+        srgb_to_linear(consumed.clear_color.0 as f32),
+        srgb_to_linear(consumed.clear_color.1 as f32),
+        srgb_to_linear(consumed.clear_color.2 as f32),
         1.0,
         max_dist,
         0.0,
@@ -820,4 +864,114 @@ pub unsafe fn submit_barrier(
             &barrier,
         );
     })
+}
+
+/// Geometry pass, HDR form (line2): L_surf RGBA16F linear
+/// HDR + linear depth R32F + D32. Same shape/dependencies
+/// as fog_depth::create_geometry_render_pass (probe form,
+/// RGBA8); only attachment 0 format differs, so the
+/// package draw's HDR output is never clamped to 8bit
+/// before composite-present.
+pub unsafe fn create_geometry_render_pass_hdr(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    fn attachment(format: u32, final_layout: u32) -> AttachmentDescription {
+        AttachmentDescription {
+            flags: 0,
+            format,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout,
+        }
+    }
+    let attachments = [
+        attachment(
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ),
+        attachment(
+            VK_FORMAT_R32_SFLOAT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        ),
+        attachment(
+            DEPTH_FORMAT,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        ),
+    ];
+    let color_refs = [
+        AttachmentReference {
+            attachment: 0,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentReference {
+            attachment: 1,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+    ];
+    let depth_ref = AttachmentReference {
+        attachment: 2,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 2,
+        p_color_attachments: color_refs.as_ptr(),
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: &depth_ref,
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependencies = [
+        SubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+            src_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dependency_flags: 0,
+        },
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_TRANSFER,
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_SHADER_READ | VK_ACCESS_TRANSFER_READ,
+            dependency_flags: 0,
+        },
+    ];
+    let info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: dependencies.len() as u32,
+        p_dependencies: dependencies.as_ptr(),
+    };
+    let mut rp: VkHandle = 0;
+    let r = vkCreateRenderPass(device, &info, std::ptr::null(), &mut rp);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(package fog HDR geometry)", r));
+    }
+    Ok(rp)
 }

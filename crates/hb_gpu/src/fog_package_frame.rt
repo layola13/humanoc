@@ -40,15 +40,20 @@
 use crate::camera::Mat4;
 use crate::fog_depth::{
     buffer_write, create_color_render_pass, create_fog_image,
-    create_framebuffer, create_geometry_render_pass,
-    create_nearest_sampler, create_pass_descriptor,
     create_pass_pipeline, create_pipeline_layout, image_write,
     DescriptorImageInfo,
+    create_framebuffer, create_nearest_sampler,
+    create_pass_descriptor,
 };
 use crate::fog_package_chain::{
     copy_image_readback, create_geometry_pipeline,
-    create_layout_with_push, march_composite, submit_barrier,
-    submit_geometry, Chain,
+    create_geometry_render_pass_hdr, create_layout_with_push,
+    create_layout_with_push_size, march_composite,
+    submit_barrier, submit_geometry, Chain,
+};
+use crate::hdr_present::{
+    exposure_factor, HDR_COMPOSITE_FRAGMENT_SPIRV,
+    HDR_COMPOSITE_PUSH_BYTES,
 };
 use crate::fog_package::{
     march_uniform, resolve_package_fog,
@@ -149,7 +154,7 @@ pub fn run_package_fog_frame(
         (PACKAGE_FOG_FRAGMENT_SPIRV, "package fog fragment"),
         (FOG_VERTEX_SPIRV, "fog vertex"),
         (FOG_FRAGMENT_SPIRV, "fog march"),
-        (FOG_COMPOSITE_FRAGMENT_SPIRV, "fog composite"),
+        (HDR_COMPOSITE_FRAGMENT_SPIRV, "hdr composite-present"),
     ] {
         if let Err(e) = validate_spirv(words, what) {
             return ProbeOutcome::Err(e);
@@ -442,14 +447,15 @@ unsafe fn render(
         j += 1;
     }
     match outcome {
+        // full-res presented frame, not the fog buffer.
         Ok(pixels) => ProbeOutcome::Ok(ClearFrame {
-            width,
-            height,
             device_name: name,
             device_type,
             api_version,
             queue_family: family,
             pixels,
+            width,
+            height,
         }),
         Err(outcome) => outcome,
     }
@@ -536,12 +542,12 @@ unsafe fn render_inner(
     chain.scene = create_fog_image(
         device,
         type_flags,
-        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
         VK_IMAGE_ASPECT_COLOR,
         width,
         height,
-        "package fog L_surf",
+        "package fog L_surf linear HDR",
     )?;
     chain.linear_depth = create_fog_image(
         device,
@@ -670,8 +676,11 @@ unsafe fn render_inner(
         create_layout_with_push(device, chain.geo_desc.layout)?;
     chain.march_layout =
         create_pipeline_layout(device, chain.march_desc.layout)?;
-    chain.comp_layout =
-        create_pipeline_layout(device, chain.comp_desc.layout)?;
+    chain.comp_layout = create_layout_with_push_size(
+        device,
+        chain.comp_desc.layout,
+        HDR_COMPOSITE_PUSH_BYTES,
+    )?;
     chain.fullscreen_module = create_shader_module(
         device,
         FOG_VERTEX_SPIRV,
@@ -694,10 +703,10 @@ unsafe fn render_inner(
     )?;
     chain.composite_module = create_shader_module(
         device,
-        FOG_COMPOSITE_FRAGMENT_SPIRV,
-        "vkCreateShaderModule(package fog composite)",
+        HDR_COMPOSITE_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(package fog composite-present)",
     )?;
-    chain.geo_rp = create_geometry_render_pass(device)?;
+    chain.geo_rp = create_geometry_render_pass_hdr(device)?;
     chain.march_rp = create_color_render_pass(
         device,
         VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -805,17 +814,17 @@ unsafe fn render_inner(
         VK_PIPELINE_STAGE_TRANSFER,
     )?;
     // Four march+composite variants on the same geometry.
-    let surf = march_composite(device, queue, family, chain, width, height)?;
+    let surf = march_composite(device, queue, family, chain, width, height, exposure_factor(fog.exposure_stops))?;
     let low_bytes = march_uniform(fog, &fog.plan_low, false, false)
         .map_err(ProbeOutcome::Err)?;
     rewrite_uniform(device, uniform, &low_bytes)?;
     let low_off =
-        march_composite(device, queue, family, chain, width, height)?;
+        march_composite(device, queue, family, chain, width, height, exposure_factor(fog.exposure_stops))?;
     let high_bytes = march_uniform(fog, &fog.plan_high, false, false)
         .map_err(ProbeOutcome::Err)?;
     rewrite_uniform(device, uniform, &high_bytes)?;
     let high_off =
-        march_composite(device, queue, family, chain, width, height)?;
+        march_composite(device, queue, family, chain, width, height, exposure_factor(fog.exposure_stops))?;
     let scene_plan = if fog.scene_is_high {
         &fog.plan_high
     } else {
@@ -825,7 +834,7 @@ unsafe fn render_inner(
         .map_err(ProbeOutcome::Err)?;
     rewrite_uniform(device, uniform, &scene_bytes)?;
     let scene_on =
-        march_composite(device, queue, family, chain, width, height)?;
+        march_composite(device, queue, family, chain, width, height, exposure_factor(fog.exposure_stops))?;
     match verify_package_fog(
         fog,
         &surf,
@@ -837,15 +846,29 @@ unsafe fn render_inner(
         height,
     ) {
         Ok(rep) => {
+            // Presented frame mean (luminance bytes): the
+            // exposure-calibration readout vs bob mean.
+            let mut mean_sum = 0.0f64;
+            let mut mi = 0usize;
+            while mi < scene_on.len() {
+                mean_sum += 0.2126 * scene_on[mi] as f64
+                    + 0.7152 * scene_on[mi + 1] as f64
+                    + 0.0722 * scene_on[mi + 2] as f64;
+                mi += 4;
+            }
+            let frame_mean =
+                mean_sum / ((width as usize * height as usize) as f64);
             println!(
                 "gpu: package fog frame {}x{} (fog buffer, scale \
                  0.5) package draw MRT L_surf+linear-depth -> \
-                 march(binding1 depth+binding2 package-caster atlas, shadow lights {}/{} slots {}, surface PCF same atlas)->composite readback ok \
+                 march(binding1 depth+binding2 package-caster atlas, shadow lights {}/{} slots {})->composite readback ok \
                  sigma_scene {} sigma_low {:.4} err({:.2},{:.2},{:.2}) \
                  sigma_high {:.4} err({:.2},{:.2},{:.2}) bytes; \
                  foreground {} px depth_mean {:.2}m sky {} px; \
                  truncation {} px sep {:.1} predicted {:.1} bytes; \
-                 lights {} delta {:.2} bytes; draws {}",
+                 lights {} delta {:.2} bytes; draws {}; \
+                 presented mean {:.2} bytes (ACES/sRGB HDR chain); \
+                 march intensity {:.4} albedo {} g {}",
                 width,
                 height,
                 fog.shadow.enabled_count,
@@ -868,7 +891,11 @@ unsafe fn render_inner(
                 rep.truncation_predicted,
                 fog.lights.len(),
                 rep.lights_delta,
-                consumed.draws.len()
+                consumed.draws.len(),
+                frame_mean,
+                fog.plan_low.presentation.intensity,
+                fog.plan_low.presentation.albedo,
+                fog.plan_low.presentation.anisotropy_g
             );
             Ok(scene_on)
         }
