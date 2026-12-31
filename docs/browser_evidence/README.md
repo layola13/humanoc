@@ -477,3 +477,21 @@ So v * w / h is the right factor and the row orientation (bob's y counts
 from the top, GL's v from the bottom) is the better of the two. The
 remaining 18.49 is the sampler's half-texel/clamp detail, not a scale
 error. The exporter now emits boxAspect = width/height.
+
+## Preset patterns: what is mapped and what is not
+
+The exporter now emits bob's pattern formulas for every k* kind bob has
+(SH_ 1 checker, 2 noise, 3 marble, 4 wood, 6 brick, 7 voronoi, 8 wave,
+9 stripes) as a diffusePS chunk, switched on bob's own SH_ number, and
+passes the preset's z scale. Neighbouring preset words still match by
+substring as bob's do.
+
+Not exact: bob's noise is its own hash-based value noise with a
+derivative-aware fbm (it drops octaves finer than the pixel footprint and
+carries a gradient), while the chunk uses a GLSL value noise without the
+footprint term. Checker and stripes are discrete and match by
+construction; the noise-driven kinds (wood, marble, noise, brick, wave)
+differ in detail. A numeric A/B probe is in progress: it hit a probe-side
+inconsistency (the readback did not agree with the shader's own output)
+and is not evidence yet, so the README row now says what is true instead
+of claiming no pattern.
