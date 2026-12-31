@@ -12,17 +12,17 @@
    Bevy Y-up (x,y,z) -> humanoc Z-up (x,-z,y): grid in XZ plane
    at y=0, camera on -Y. Run:
      (cd examples/clearcoat && ocaml gen.ml)
-   Project form carries only material preset+colour, so the
-   clearcoat layer itself is expressed by glossy presets (chrome
-   tinted blue = metallic car paint under a glossy coat, glass =
-   coated bubble, ceramic = golf ball, gold = scratched gold);
-   golf dimples are baked into the geometry. Numeric clearcoat /
-   clearcoat_perceptual_roughness, normal textures, glTF asset,
-   skybox/env-map ktx2, HDR/ACES and the UI light toggle are
-   blocked / excluded, registered in clearcoat.humanoc. Parts
+   Asset audit B (2026-12-31): GolfBall.glb true glTF node
+   (preset=gltf) + BlueNoise/ScratchedGold true normal
+   textures, pinned fetch size+md5, never committed
+   (CREDITS.md no independent lines, bevy MIT/Apache).
+   Clearcoat layer itself has no project form: glossy
+   presets stand in for car paint/glass/gold; skybox/env
+   ktx2, HDR/ACES, UI toggle blocked/excluded (humanoc). Parts
    are GLB (AGENTS.md default), written via tools/glb.ml; run
    with cwd = this directory. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let path name = Filename.concat dir name
@@ -35,15 +35,17 @@ let () =
     0.9 48 32;
   Hb_geometry.sphere_scene (path "glass_bubble.glb") (-1., 0., -1.)
     0.9 48 32;
-  (* Golf dimples: ~140 fibonacci centres, radius pulled in
-     near each centre (hb_geometry dimpled-sphere). *)
-  Hb_geometry.geometry "dimpled-sphere" (path "golf_ball.glb")
-    (Some "radius=0.9,sectors=96,stacks=64,dimples=140,dimple_radius=0.16,depth=0.035")
-    (Hb_geometry.to_bevy (1., 0., 1.)) [];
+  Bevy_asset.fetch "assets/models/GolfBall"
+    [ ("GolfBall.glb", 961552, "88fd45e8f97bebf70e95ecfde4b723e2") ];
+  Bevy_asset.fetch "assets/textures"
+    [ ("BlueNoise-Normal.png", 563870,
+       "12f957c99753e220009b012f74e373cc");
+      ("ScratchedGold-Normal.png", 1076429,
+       "bd46802bf343d4da9b29b07128c190ed") ];
   Hb_geometry.sphere_scene (path "scratched_gold.glb") (1., 0., -1.)
     0.9 48 32;
   (* Backdrop panel behind the grid (pisa skybox stand-in):
      thin closed box at scene y=3..3.2 facing the camera. *)
   Hb_geometry.box_scene (path "backdrop.glb") (0., 3.1, 0.)
     (14., 0.2, 8.) 0.;
-  Printf.printf "clearcoat: 4 spheres + backdrop written\n"
+  Printf.printf "clearcoat: 3 spheres + backdrop + true GolfBall/normals\n"
