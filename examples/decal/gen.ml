@@ -12,20 +12,16 @@
      textures/uv_checker_bw.png, depth_fade_factor 1.0;
    - Camera3d (2,9.5,2.5)->origin, PointLight (4,8,4)
      shadows on (both live in decal.humanoc, written below).
-   BLOCKED / approximation (registered, not faked): bob and
-   the .humanoc project form have no forward-decal surface:
-   no DepthPrepass, no decal volume projection, no
-   base_color_texture/UV sampling, no AlphaMode Blend/Add
-   compositing, no depth_bias/depth_fade. Each decal is
-   baked as an 8x8 checker of thin floor tiles over its 4x4
-   footprint, tile colours pre-composited over a lit-white
-   floor base of 0.75 (blue opaque: tint or black texel;
-   green blend a=0.5; red add a=0.5 clamped), stacked in
-   depth_bias order (blue lowest, red highest). Overlap
-   regions show the top tile only, not a true composite,
-   and decal paint on the rotated cubes' faces is NOT
-   reproduced (floor only) -- upstream projects onto the
-   cubes too. Cube rotations: upstream ChaCha8Rng seed
+   Asset audit B (2026-12-31): uv_checker_bw.png is the
+   TRUE upstream texture (pinned fetch size+md5, never
+   committed; CREDITS.md no independent line, bevy
+   MIT/Apache) sampled uv=true on three 4x4 footprint
+   slabs tinted blue/green/red (green/red alpha 0.5),
+   stacked in depth_bias order. BLOCKED: forward-decal
+   volume projection (cube faces not painted), Depth-
+   Prepass, Blend/Add compositing (alpha slab approx;
+   red Add black texel darkens instead of adding 0),
+   depth_bias/depth_fade. Cube rotations: upstream ChaCha8Rng seed
    19878367467713; OCaml stdlib has no ChaCha, so a
    splitmix64 stream with the same ranges stands in --
    exact rotations differ. FreeCamera input: blocked.
@@ -35,6 +31,9 @@
    (tools/humanoc.ml does that on every build/render);
    generated .glb parts are gitignored, regenerated each run. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 type vec3 = float * float * float
 
@@ -83,24 +82,20 @@ let header = {|
 # PointLight (4,8,4) shadows. Bevy Y-up -> bob Z-up:
 # (x,y,z)->(x,-z,y); geometry baked into GLB parts by
 # gen.ml (which also writes this file).
-# BLOCKED / approximation (registered, not faked): no
-# forward-decal surface in bob/project form -- no
-# DepthPrepass, no volume projection, no texture/UV
-# sampling, no Blend/Add compositing, no depth_bias or
-# depth fade. Decals are baked as 8x8 checker floor tiles
-# over each 4x4 footprint, colours pre-composited over a
-# lit-white 0.75 floor base, stacked in depth_bias order;
-# overlaps show the top tile only and decal paint on cube
-# faces is not reproduced. Cube rotations use splitmix64
+# Asset audit B (2026-12-31): uv_checker_bw.png TRUE
+# texture (pinned fetch size+md5, never committed;
+# CREDITS.md no line, bevy MIT/Apache) uv=true on three
+# 4x4 tinted footprint slabs (green/red alpha 0.5),
+# stacked in depth_bias order. BLOCKED: volume
+# projection (cube faces unpainted), DepthPrepass,
+# Blend/Add compositing, depth_bias/fade. Cube
+# rotations use splitmix64
 # in upstream ranges (ChaCha8 seed 19878367467713 not in
 # OCaml stdlib), exact rotations differ. FreeCamera
 # input blocked; shadow map -> bob point-light shadows.
-# Redo 2026-12-30 line3B (87->): camera-side area ambient
+# Redo 2026-12-30 line3B: camera-side area ambient
 # stand-in (600W) + exposure 0.35 lifts white cubes/floor
-# out of grey; tile composites re-based on lit-white ~0.95
-# (red Add white texel pinker 1,0.7,0.7, black texel back
-# to near-white floor; green Blend lightened; blue tint
-# brightened) matching upstream checker read.
+# out of grey.
 # Regenerate: (cd examples/decal && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/decal/decal.humanoc \
@@ -121,6 +116,9 @@ part=floor:floor.glb:matte:1,1,1
 |}
 
 let () =
+  Bevy_asset.fetch "assets/textures"
+    [ ("uv_checker_bw.png", 84853,
+       "23d0adf5c3f9028e7869b9c61b03a68b") ];
   let oc = open_out "decal.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
   Hb_geometry.obox_bevy "floor.glb" (0., -0.01, 0.) identity (5., 0.01, 5.);
@@ -137,26 +135,24 @@ let () =
       Printf.fprintf oc "part=%s:%s.glb:matte:1,1,1\n" name name
     done
   done;
-  (* baked checker decals: (tag, centre xz, stack y,
-     white-texel colour, black-texel colour) *)
+  (* true-texture decal slabs: (tag, centre xz, stack y,
+     tint, alpha option) *)
   let decals =
-    [ ("blue", -1., -1., 0.008, "0.35,0.55,0.95", "0.02,0.02,0.05");
-      ("green", 1., -1., 0.016, "0.45,0.95,0.45",
-       "0.45,0.45,0.45");
-      ("red", 0., 1., 0.024, "1,0.7,0.7", "0.95,0.95,0.95") ] in
+    [ ("blue", -1., -1., 0.008, "0.3,0.5,0.8", None);
+      ("green", 1., -1., 0.016, "0,1,0", Some 0.5);
+      ("red", 0., 1., 0.024, "1,0,0", Some 0.5) ] in
   List.iter
-    (fun (tag, cx, cz, y, white_c, black_c) ->
-       for i = 0 to 7 do
-         for j = 0 to 7 do
-           let name = Printf.sprintf "decal_%s_%d_%d" tag i j in
-           Hb_geometry.obox_bevy (name ^ ".glb")
-             (cx -. 1.75 +. 0.5 *. float i, y,
-              cz -. 1.75 +. 0.5 *. float j)
-             identity (0.25, 0.006, 0.25);
-           Printf.fprintf oc "part=%s:%s.glb:matte:%s\n" name name
-             (if (i + j) mod 2 = 0 then white_c else black_c)
-         done
-       done)
+    (fun (tag, cx, cz, y, tint, alpha) ->
+       let name = "decal_" ^ tag in
+       Hb_geometry.obox_bevy (name ^ ".glb") (cx, y, cz)
+         identity (2., 0.006, 2.);
+       Printf.fprintf oc "part=%s:%s.glb:matte:%s\n" name name tint;
+       (match alpha with
+        | Some a ->
+            Printf.fprintf oc "mat=%s;alpha=%g\n" name a
+        | None -> ());
+       Printf.fprintf oc
+         "texture=%s;file=uv_checker_bw.png;tscale=1;uv=true\n" name)
     decals;
   close_out oc;
-  print_endline "decal: floor + 100 cubes + 192 checker tiles written"
+  print_endline "decal: floor + 100 cubes + 3 true-checker slabs written"
