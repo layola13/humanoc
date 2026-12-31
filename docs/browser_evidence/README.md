@@ -414,3 +414,27 @@ accessor while the vertices are a 2x0.5 plate at (-2.2,-1,0.5); a
 renderer bounds and culls by the declaration, so the plate covered the
 whole view. gen.ml now writes the real bounds (the same mistake is worth
 checking in other generated GLBs).
+
+## Boxed pictures: triplanar A/B on the same slab and camera
+
+One slab, the same camera (after the y-up mapping both renderers agree
+on the basis component by component), the uv_debug picture boxed in
+world space:
+
+```
+box_triplanar_pc.png vs box_triplanar_bob.png:
+512000 px, exact 0.0%, within 16 42.4%, colours 5 vs 2502
+```
+
+42.4% is the best agreement so far (3d_shapes 4.5%, lighting 0.5%).
+The export's colour is the flat lit material (191,191,191 dominates, the
+picture's shading only shows as 48/96/144 greys) while bob's is the
+texture with its own lighting (2502 colours). The projection itself
+is in place -- the exported chunk is the same n^4-blended triplanar
+lookup of the same picture at the same tscale -- but the picture is
+barely visible in the export's shading.
+
+bob's negative-tscale branch (a picture indexed by a triangle-edge UV
+set) is not reproduced: the project's `uv=false` clears the UVs, so bob
+boxes, and the export's triplanar is that boxed path. A project that
+gives a negative tscale would take bob's other branch.
