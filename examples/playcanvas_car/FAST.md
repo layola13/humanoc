@@ -18,6 +18,12 @@ VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json \
   --scene-package build/gpu-scene/playcanvas_car/scene.json \
   --planar-floor --size 854x480 \
   --out build/gpu-scene/playcanvas_car/fast_planar.ppm
+# planar reflection in the main frame (line5, below):
+VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json \
+  ./build/hb_gpu_probe \
+  --scene-package build/gpu-scene/playcanvas_car/scene.json \
+  --planar-main --size 854x480 \
+  --out build/gpu-scene/playcanvas_car/fast_planar_main.ppm
 ```
 
 Package: 159 entities, 118 draws, 164466 verts, 642591
@@ -53,6 +59,46 @@ frame (5.1,4.0,3.0), non-floor moved 0, CPU mirror err
 0.000B, composite rerun byte-identical. Panel
 reflections read in floor/platform; car reflection under
 the car stays faint (steep-angle Fresnel + dark base).
+
+### Planar in the main frame (line5, --planar-main)
+
+PlayCanvas form wired into the fast main frame itself
+(hb_gpu planar_main*): mirrored camera (eye/target/up
+reflected about y=0.12, oblique near plane at the
+reflection plane) renders the World (116 draws, both
+slabs dropped) into one shared RGBA16F linear-HDR planar
+map 427x240 with a 9-level mip chain (linear blits); the
+main package fragment (runtime SPIR-V patch of the live
+fragment words, anchor-checked) samples the map through
+one shared planar texture matrix (bias*P*V_mirrored) for
+both slab materials, gated by material index in the
+planar uniform, weighted per material by its own stated
+metalness/roughness (Floor 0.7/0.16, PlatformTop
+0.85/0.12; roughness selects mip lod), blended in linear
+HDR before analytic fog and the single ACES/sRGB
+present. No mask render, no gamma composite.
+
+SwiftShader 854x480, selftest 640, rerun byte-identical,
+strength-0 off frame through the same pipeline: changed
+151568/409920 (37.0%), delta>=2 136299, mean delta
+23.20B over changed, red-reflection pixels 45217 (red
+rise >=8B and red-dominant; strong-red px 14746 vs
+13365 plain), changed mean RGB (35.5,29.4,21.3) vs off
+(7.6,6.3,5.1), lower-half 141691/151568. Whole-frame
+mean luma 40.87 (composite form 41.12, plain fast
+31.21), lower-half luma 24.72 (composite 23.68, plain
+6.84). Panel reflections and the red car + wheels read
+in floor/platform. Frame for comparison grids:
+build/gpu-scene/playcanvas_car/fast_planar_main.ppm
+(+ .png beside it), build artefact only.
+Residuals: reflection pass shades via the fog-MRT
+fragment (analytic fog flag cleared in its uniform copy,
+fog applies once in main); no normal perturbation of
+planar uv (package fragment does not sample floor normal
+maps yet); mip lod roughness-linear, not a GGX
+prefilter; slab gate requires stated metallic >= 0.5
+(welcome's gloss floor metalness 0 is the welcome line's
+planar_reflection form, this path loud-fails there).
 
 ## Wall brightness calibration (user steer)
 

@@ -1,0 +1,601 @@
+// hb_gpu::planar_main — PlayCanvas-form planar reflection
+// wired into the fast main frame (line5, 2026-12-31):
+// a mirrored camera renders the World (every draw except
+// the reflective slab group) into one shared HDR planar
+// map with a full mip chain, and the main-frame package
+// fragment (planar_main_spirv patch) samples that map
+// through one shared planar texture matrix for both slab
+// materials, each weighted by its own stated metalness /
+// roughness (car: showroom Floor metalness 0.7,
+// PlatformTop 0.85, one reflection plane at the platform
+// top y=0.12, upstream PlayCanvas car-showcase form).
+// This replaces the composite form (planar_floor: mask
+// mutation render + fullscreen gamma blend of a presented
+// 8-bit reflection) on the --planar-main path: reflection
+// is linear HDR in the main shading, before analytic fog
+// and the single ACES/sRGB present, roughness selects the
+// mip lod, and no mask render exists — the fragment gates
+// on the slab material indices in the planar uniform.
+//
+// Mirrored camera (not mirrored geometry): eye and target
+// reflect across y=plane_y, the true camera up reflects
+// with them, so the reflection view is a proper rotation
+// and winding/culling keep the main frame's form. The
+// texture matrix is bias * P * V_mirrored; for a floor
+// point F the reflected ray's scene point P lies on the
+// mirrored-eye line E'-F-P, so uv(F) == uv(P) exactly
+// (selftest pins the identity to 1e-4 in f32). Geometry
+// below the plane (platform sides, floor slab itself is
+// dropped from the draw list) is cut by an oblique near
+// plane (Lengyel form adapted to Vulkan z in [0,w]:
+// projection row2 := k * plane_view with k chosen so the
+// far corner keeps z=w), never by a discard hack.
+//
+// Blend form (fragment patch + this contract, one source):
+//   gate   pc.material in {slab0, slab1} (uniform uvec4)
+//   puv    (tex_matrix * vec4(v_world,1)).xy/w (bias in matrix)
+//   refl   textureLod(planar_map, puv,
+//                     roughness * max_lod).rgb   (HDR)
+//   F      f0 + (1-f0) * (1-clamp(dot(n,view),0,1))^5,
+//          f0 = package fragment's own mix(0.04, base,
+//          metallic) — per material, so Floor 0.7 and
+//          PlatformTop 0.85 weigh differently off one map
+//   w      clamp(F * STRENGTH, 0, MAX_W) * gate * uv_in
+//   col    mix(col, refl, w)   (linear HDR, pre-fog)
+// STRENGTH/MAX_W are the planar_floor PlayCanvas
+// intensity calibration (2.0 / 0.85), shared constants,
+// presentation only. bob traced remains the sole
+// acceptance truth; the fast frame enters no
+// preview/ledger/verify. Registered residuals: reflection
+// pass shades with the fog-MRT fragment (linear L_surf,
+// analytic fog stated-flag cleared in its scene-uniform
+// copy so fog applies once, in the main frame); no
+// normal perturbation of the planar uv (floor normal maps
+// are not sampled by the package fragment yet — texture
+// line's channel); mip lod is roughness-linear, not a
+// GGX prefilter integral; reflection resolution is half
+// the main frame per axis (FAST_PIPELINE pass 3 budget).
+
+use crate::camera::{look_at, GpuCamera, Mat4};
+use crate::scene_consume::{
+    read_f32, ConsumedScene, OFF_MATERIALS,
+    SCENE_MATERIAL_BYTES,
+};
+
+/// Main-frame descriptor bindings added by the patch
+/// (set 0; 0 = MVP uniform, 1 = scene uniform, existing).
+pub const PLANAR_MAIN_BINDING_MAP: u32 = 2;
+pub const PLANAR_MAIN_BINDING_UNIFORM: u32 = 3;
+/// Planar uniform bytes: mat4 + vec4 params + uvec4 slabs.
+pub const PLANAR_MAIN_UNIFORM_BYTES: usize = 96;
+/// Reflection render scale: half resolution each axis.
+pub const PLANAR_MAIN_DIVISOR: u32 = 2;
+/// PlayCanvas planar-intensity calibration (header),
+/// shared with planar_floor's composite form.
+pub const PLANAR_MAIN_STRENGTH: f32 = 2.0;
+pub const PLANAR_MAIN_MAX_WEIGHT: f32 = 0.85;
+/// Slab gates: thin wide slab, stated glossy metal.
+pub const SLAB_MAX_THICKNESS: f64 = 0.1;
+pub const SLAB_MIN_EXTENT: f64 = 2.0;
+pub const SLAB_MIN_METALLIC: f32 = 0.5;
+pub const SLAB_MAX_ROUGHNESS: f32 = 0.35;
+/// One reflection plane serves slabs within this height
+/// spread (car platform top 0.12 over floor 0).
+pub const SLAB_MAX_PLANE_SPREAD: f64 = 0.25;
+
+#[derive(Drop, Clone, Debug)]
+pub struct PlanarSlab {
+    pub draw_index: usize,
+    pub material_index: usize,
+    pub part_name: String,
+    pub plane_y: f64,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub base_linear: [f32; 3],
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct PlanarMain {
+    /// Reflection plane height: highest slab top.
+    pub plane_y: f64,
+    pub slabs: Vec<PlanarSlab>,
+}
+
+impl PlanarMain {
+    pub fn is_slab_draw(&self, draw_index: usize) -> bool {
+        let mut i = 0usize;
+        while i < self.slabs.len() {
+            if self.slabs[i].draw_index == draw_index {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+fn err(msg: String) -> String {
+    format!("gpu planar main: {}", msg)
+}
+
+fn draw_bbox(
+    consumed: &ConsumedScene,
+    draw_index: usize,
+) -> ([f64; 3], [f64; 3]) {
+    let range = consumed.draws[draw_index].range;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut i = 0usize;
+    while i < range.index_count as usize {
+        let vi = consumed.mesh.indices
+            [range.first_index as usize + i] as usize;
+        let p = consumed.mesh.vertices[vi].position;
+        let mut a = 0usize;
+        while a < 3 {
+            let v = p[a] as f64;
+            if v < lo[a] {
+                lo[a] = v;
+            }
+            if v > hi[a] {
+                hi[a] = v;
+            }
+            a += 1;
+        }
+        i += 1;
+    }
+    (lo, hi)
+}
+
+/// Identify the reflective slab group geometrically +
+/// stated material (never a name match): thin wide slabs
+/// with stated metallic >= 0.5 and roughness <= 0.35,
+/// plane spread within one storey. Zero candidates, a
+/// wider spread, more than two distinct slab materials
+/// (the uniform gate carries two indices; a third would
+/// silently lose its reflection), or a slab material
+/// shared with a non-slab draw all fail loudly.
+pub fn detect_slabs(
+    consumed: &ConsumedScene,
+) -> Result<PlanarMain, String> {
+    if consumed.camera.ortho {
+        return Err(err(String::from(
+            "ortho camera has no mirrored-camera planar \
+             form; refusing instead of approximating",
+        )));
+    }
+    let mut slabs: Vec<PlanarSlab> = Vec::new();
+    let mut d = 0usize;
+    while d < consumed.draws.len() {
+        let draw = &consumed.draws[d];
+        let (lo, hi) = draw_bbox(consumed, d);
+        let mat_base = OFF_MATERIALS
+            + draw.material_index * SCENE_MATERIAL_BYTES;
+        let metallic =
+            read_f32(&consumed.scene_uniform, mat_base + 32);
+        let metallic_stated =
+            read_f32(&consumed.scene_uniform, mat_base + 36);
+        let roughness =
+            read_f32(&consumed.scene_uniform, mat_base + 40);
+        let roughness_stated =
+            read_f32(&consumed.scene_uniform, mat_base + 44);
+        let slab = hi[1] - lo[1] <= SLAB_MAX_THICKNESS
+            && hi[0] - lo[0] >= SLAB_MIN_EXTENT
+            && hi[2] - lo[2] >= SLAB_MIN_EXTENT;
+        let glossy = metallic_stated > 0.0
+            && roughness_stated > 0.0
+            && metallic >= SLAB_MIN_METALLIC
+            && roughness <= SLAB_MAX_ROUGHNESS;
+        if slab && glossy {
+            slabs.push(PlanarSlab {
+                draw_index: d,
+                material_index: draw.material_index,
+                part_name: draw.part_name.clone(),
+                plane_y: hi[1],
+                metallic,
+                roughness,
+                base_linear: [
+                    read_f32(&consumed.scene_uniform, mat_base),
+                    read_f32(
+                        &consumed.scene_uniform,
+                        mat_base + 4,
+                    ),
+                    read_f32(
+                        &consumed.scene_uniform,
+                        mat_base + 8,
+                    ),
+                ],
+            });
+        }
+        d += 1;
+    }
+    if slabs.is_empty() {
+        return Err(err(format!(
+            "no reflective slab draw (thin slab + stated \
+             metallic>={} + roughness<={}) among {} draws; \
+             refusing to paint a reflection on a guess",
+            SLAB_MIN_METALLIC,
+            SLAB_MAX_ROUGHNESS,
+            consumed.draws.len()
+        )));
+    }
+    let mut plane_y = slabs[0].plane_y;
+    let mut lowest = slabs[0].plane_y;
+    let mut materials: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < slabs.len() {
+        if slabs[i].plane_y > plane_y {
+            plane_y = slabs[i].plane_y;
+        }
+        if slabs[i].plane_y < lowest {
+            lowest = slabs[i].plane_y;
+        }
+        if !materials.contains(&slabs[i].material_index) {
+            materials.push(slabs[i].material_index);
+        }
+        i += 1;
+    }
+    if plane_y - lowest > SLAB_MAX_PLANE_SPREAD {
+        return Err(err(format!(
+            "reflective slabs span plane heights \
+             {:.3}..{:.3}; one planar map cannot state \
+             two storeys, refusing to pick",
+            lowest, plane_y
+        )));
+    }
+    if materials.len() > 2 {
+        return Err(err(format!(
+            "{} distinct slab materials; the planar \
+             uniform gate carries two indices, a third \
+             slab would silently lose its reflection",
+            materials.len()
+        )));
+    }
+    if !(consumed.camera.eye.1 > plane_y) {
+        return Err(err(format!(
+            "camera eye y {} not above reflection plane \
+             y {}",
+            consumed.camera.eye.1, plane_y
+        )));
+    }
+    let mut j = 0usize;
+    while j < consumed.draws.len() {
+        if materials
+            .contains(&consumed.draws[j].material_index)
+            && !slabs
+                .iter()
+                .any(|s| s.draw_index == j)
+        {
+            return Err(err(format!(
+                "slab material shared with non-slab draw \
+                 {}; the material gate would reflect on it",
+                consumed.draws[j].part_name
+            )));
+        }
+        j += 1;
+    }
+    Ok(PlanarMain { plane_y, slabs })
+}
+
+fn sub3(a: (f64, f64, f64), b: (f64, f64, f64)) -> [f64; 3] {
+    [a.0 - b.0, a.1 - b.1, a.2 - b.2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3(a: [f64; 3]) -> [f64; 3] {
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if len > 0.0 {
+        [a[0] / len, a[1] / len, a[2] / len]
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Mirrored camera view matrix: eye/target reflected
+/// across y=plane_y, true up reflected with them (proper
+/// rotation, header). Also returns the mirrored eye for
+/// the reflection pass push constants (fragment view
+/// vector must be the mirrored eye's, so specular in the
+/// reflection is the reflected view's own).
+pub fn mirrored_view(
+    camera: &GpuCamera,
+    plane_y: f64,
+) -> (Mat4, (f64, f64, f64)) {
+    let eye = camera.eye;
+    let target = camera.target;
+    let forward = norm3(sub3(target, eye));
+    let right = norm3(cross3(forward, [0.0, 1.0, 0.0]));
+    let up = cross3(right, forward);
+    let eye_m = (eye.0, 2.0 * plane_y - eye.1, eye.2);
+    let target_m =
+        (target.0, 2.0 * plane_y - target.1, target.2);
+    let up_m = (up[0], -up[1], up[2]);
+    (look_at(eye_m, target_m, up_m), eye_m)
+}
+
+/// Oblique projection: package perspective with row2
+/// replaced by k * plane_view (header), so the near
+/// plane is the reflection plane and below-plane geometry
+/// clips in hardware. plane_view for world plane
+/// y >= plane_y in mirrored view space: a = R * (0,1,0)
+/// (second column of the view rotation, column-major
+/// m[4..7]), w = -plane_y - a . t.
+pub fn oblique_projection(
+    camera: &GpuCamera,
+    aspect: f64,
+    view_m: &Mat4,
+    plane_y: f64,
+) -> Result<Mat4, String> {
+    let mut p = camera.projection(aspect)?;
+    let a = [
+        view_m.m[4] as f64,
+        view_m.m[5] as f64,
+        view_m.m[6] as f64,
+    ];
+    let t = [
+        view_m.m[12] as f64,
+        view_m.m[13] as f64,
+        view_m.m[14] as f64,
+    ];
+    let w = -plane_y - (a[0] * t[0] + a[1] * t[1] + a[2] * t[2]);
+    // Far corner q = P^-1 (sign(a.x), sign(a.y), 1, 1),
+    // analytic for the perspective form (camera.rt):
+    // qx = sx / P00, qy = sy / P11 (P11 negative, Y flip),
+    // qz solves P10*qz + P14 = -qz (z_ndc = 1, w = -qz).
+    let sx = if a[0] >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if a[1] >= 0.0 { 1.0 } else { -1.0 };
+    let q = [
+        sx / p.m[0] as f64,
+        sy / p.m[5] as f64,
+        -(p.m[14] as f64) / (p.m[10] as f64 + 1.0),
+    ];
+    let denom = a[0] * q[0] + a[1] * q[1] + a[2] * q[2] + w;
+    if !(denom > 0.0) {
+        return Err(err(format!(
+            "oblique plane denominator {} not positive; \
+             mirrored camera form does not apply",
+            denom
+        )));
+    }
+    let k = 1.0 / denom;
+    p.m[2] = (k * a[0]) as f32;
+    p.m[6] = (k * a[1]) as f32;
+    p.m[10] = (k * a[2]) as f32;
+    p.m[14] = (k * w) as f32;
+    Ok(p)
+}
+
+/// Shared planar texture matrix: bias * P * V_mirrored,
+/// bias maps clip xy/w from NDC to uv (the fragment
+/// divides by w). One matrix for both slab materials.
+pub fn texture_matrix(
+    camera: &GpuCamera,
+    aspect: f64,
+    plane_y: f64,
+) -> Result<Mat4, String> {
+    let (view_m, _eye_m) = mirrored_view(camera, plane_y);
+    let p = camera.projection(aspect)?;
+    let mut bias = Mat4::identity();
+    bias.m[0] = 0.5;
+    bias.m[5] = 0.5;
+    bias.m[12] = 0.5;
+    bias.m[13] = 0.5;
+    Ok(bias.mul(&p).mul(&view_m))
+}
+
+/// Mip levels for a reflection map of w x h (full chain
+/// to 1x1; roughness lod selects within it).
+pub fn mip_levels(width: u32, height: u32) -> u32 {
+    let mut levels = 1u32;
+    let mut w = width;
+    let mut h = height;
+    while w > 1 || h > 1 {
+        w = if w > 1 { w / 2 } else { 1 };
+        h = if h > 1 { h / 2 } else { 1 };
+        levels += 1;
+    }
+    levels
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_u32(buf: &mut [u8], offset: usize, v: u32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+/// Planar uniform lowering (std140): mat4 tex_matrix @0,
+/// vec4 params (strength, max_weight, max_lod, plane_y)
+/// @64, uvec4 slabs (mat0, mat1, 0, 0) @80. A single
+/// slab material repeats in both slots. strength 0 is
+/// the A/B off state (same pipeline, gate weight zero).
+pub fn pack_planar_main_uniform(
+    tex_matrix: &Mat4,
+    plane_y: f64,
+    max_lod: f32,
+    strength: f32,
+    slabs: &PlanarMain,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; PLANAR_MAIN_UNIFORM_BYTES];
+    let mut i = 0usize;
+    while i < 16 {
+        put_f32(&mut buf, i * 4, tex_matrix.m[i]);
+        i += 1;
+    }
+    put_f32(&mut buf, 64, strength);
+    put_f32(&mut buf, 68, PLANAR_MAIN_MAX_WEIGHT);
+    put_f32(&mut buf, 72, max_lod);
+    put_f32(&mut buf, 76, plane_y as f32);
+    let mat0 = slabs.slabs[0].material_index as u32;
+    let mut mat1 = mat0;
+    i = 0;
+    while i < slabs.slabs.len() {
+        if slabs.slabs[i].material_index as u32 != mat0 {
+            mat1 = slabs.slabs[i].material_index as u32;
+        }
+        i += 1;
+    }
+    put_u32(&mut buf, 80, mat0);
+    put_u32(&mut buf, 84, mat1);
+    buf
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarMainMetrics {
+    pub total_pixels: usize,
+    /// Pixels moved at all by planar on vs off.
+    pub changed: usize,
+    /// Pixels with any channel delta >= 2 bytes.
+    pub changed_ge2: usize,
+    /// Mean per-channel |on-off| over changed pixels.
+    pub mean_delta_changed: f64,
+    /// Red-reflection pixels: red channel rose >= 8
+    /// bytes and on-frame red dominates green by >= 8
+    /// (the red car in the floor, not panel glare).
+    pub red_reflection: usize,
+    /// Mean rgb of the on frame over changed pixels.
+    pub changed_mean_rgb: [f64; 3],
+    /// Mean rgb of the off frame over changed pixels.
+    pub off_mean_rgb: [f64; 3],
+    /// Changed pixels in the lower half (floor region
+    /// sanity: reflection must live there, not sky).
+    pub changed_lower_half: usize,
+}
+
+fn abs_i32(v: i32) -> i32 {
+    if v < 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Judge planar-on vs planar-off (strength 0, same
+/// pipeline): the reflection must move a bulk of pixels
+/// with visible structure, red-car reflection pixels must
+/// exist, and the change must concentrate in the lower
+/// half. Exactness (non-slab pixels untouched) is the
+/// fragment gate's; changed pixels outside the slab
+/// screen area would show as upper-half change.
+pub fn verify_planar_main(
+    on: &[u8],
+    off: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<PlanarMainMetrics, String> {
+    let total = (width * height) as usize;
+    if on.len() != total * 4 || off.len() != total * 4 {
+        return Err(err(format!(
+            "verify inputs {} {} vs {}x{}",
+            on.len(),
+            off.len(),
+            width,
+            height
+        )));
+    }
+    let mut m = PlanarMainMetrics {
+        total_pixels: total,
+        changed: 0,
+        changed_ge2: 0,
+        mean_delta_changed: 0.0,
+        red_reflection: 0,
+        changed_mean_rgb: [0.0; 3],
+        off_mean_rgb: [0.0; 3],
+        changed_lower_half: 0,
+    };
+    let mut delta_sum = 0.0f64;
+    let mut p = 0usize;
+    while p < total {
+        let base = p * 4;
+        let mut moved = false;
+        let mut moved_ge2 = false;
+        let mut a = 0usize;
+        while a < 3 {
+            let d =
+                abs_i32(on[base + a] as i32 - off[base + a] as i32);
+            if d > 0 {
+                moved = true;
+            }
+            if d >= 2 {
+                moved_ge2 = true;
+            }
+            a += 1;
+        }
+        if moved {
+            m.changed += 1;
+            if moved_ge2 {
+                m.changed_ge2 += 1;
+            }
+            a = 0;
+            while a < 3 {
+                delta_sum += abs_i32(
+                    on[base + a] as i32 - off[base + a] as i32,
+                ) as f64;
+                m.changed_mean_rgb[a] += on[base + a] as f64;
+                m.off_mean_rgb[a] += off[base + a] as f64;
+                a += 1;
+            }
+            let red_rise =
+                on[base] as i32 - off[base] as i32;
+            if red_rise >= 8
+                && on[base] as i32 - on[base + 1] as i32 >= 8
+            {
+                m.red_reflection += 1;
+            }
+            if (p as u32 / width) >= height / 2 {
+                m.changed_lower_half += 1;
+            }
+        }
+        p += 1;
+    }
+    if m.changed == 0 {
+        return Err(err(String::from(
+            "planar on/off frames identical; reflection \
+             not reaching the main frame",
+        )));
+    }
+    m.mean_delta_changed =
+        delta_sum / (m.changed * 3) as f64;
+    let mut a = 0usize;
+    while a < 3 {
+        m.changed_mean_rgb[a] /= m.changed as f64;
+        m.off_mean_rgb[a] /= m.changed as f64;
+        a += 1;
+    }
+    if m.changed * 50 <= total
+        || m.changed_ge2 * 2 <= m.changed
+        || !(m.mean_delta_changed > 1.0)
+    {
+        return Err(err(format!(
+            "reflection moved only {}/{} pixels (ge2 {}, \
+             mean delta {:.2}B); planar main not proven",
+            m.changed, total, m.changed_ge2,
+            m.mean_delta_changed
+        )));
+    }
+    if m.changed_lower_half * 2 <= m.changed {
+        return Err(err(format!(
+            "only {}/{} changed pixels in lower half; \
+             reflection is not on the floor",
+            m.changed_lower_half, m.changed
+        )));
+    }
+    Ok(m)
+}

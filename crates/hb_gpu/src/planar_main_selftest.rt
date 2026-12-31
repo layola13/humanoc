@@ -1,0 +1,298 @@
+// hb_gpu::planar_main_selftest — pure checks for the
+// planar main frame (line5): mirrored-camera texture
+// matrix identity uv(F) == uv(P) (the identity the whole
+// form rests on), oblique near-plane signs (above plane
+// kept, on plane z=0, below clipped), mip chain pins,
+// uniform layout pins, fragment patch anchors/bindings,
+// on/off verify gates with negative probes. No Vulkan
+// call; the device path is --scene-package --planar-main.
+
+use crate::camera::GpuCamera;
+use crate::fog_upsample::abs_f32;
+use crate::planar_main::*;
+use crate::planar_main_spirv::planar_main_fragment;
+use crate::shader::validate_spirv;
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "hb_gpu planar main selftest failed: {}",
+            what
+        ))
+    }
+}
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b;
+    (if d < 0.0 { -d } else { d }) < eps
+}
+
+fn car_camera() -> GpuCamera {
+    // Car shot shape (GPU Y-up): eye front-right above
+    // the platform, target near car centre.
+    GpuCamera {
+        eye: (4.55, 2.0, 4.45),
+        target: (0.0, 0.95, 0.05),
+        fov_deg: 39.0,
+        near: 0.1,
+        far: 1000.0,
+        ortho: false,
+        ortho_half_height: 1.0,
+    }
+}
+
+fn uv_of(
+    m: &crate::camera::Mat4,
+    p: (f64, f64, f64),
+) -> (f64, f64) {
+    let c = m.transform(p);
+    (c.0 / c.3, c.1 / c.3)
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+    let camera = car_camera();
+    let plane_y = 0.12f64;
+    let aspect = 854.0 / 480.0;
+
+    // Contract pins.
+    check(
+        PLANAR_MAIN_BINDING_MAP == 2
+            && PLANAR_MAIN_BINDING_UNIFORM == 3,
+        "bindings registered",
+    )?;
+    n += 1;
+    check(PLANAR_MAIN_UNIFORM_BYTES == 96, "uniform 96B")?;
+    n += 1;
+    check(
+        abs_f32(PLANAR_MAIN_STRENGTH - 2.0) < 1e-6
+            && abs_f32(PLANAR_MAIN_MAX_WEIGHT - 0.85) < 1e-6,
+        "strength/max-weight calibration pins",
+    )?;
+    n += 1;
+    check(
+        mip_levels(427, 240) == 9
+            && mip_levels(1, 1) == 1
+            && mip_levels(854, 480) == 10,
+        "mip chain lengths",
+    )?;
+    n += 1;
+
+    // Mirrored eye: y reflected about the plane, x/z kept.
+    let (view_m, eye_m) = mirrored_view(&camera, plane_y);
+    check(
+        near(eye_m.0, 4.55, 1e-9)
+            && near(eye_m.1, 2.0 * plane_y - 2.0, 1e-9)
+            && near(eye_m.2, 4.45, 1e-9),
+        "mirrored eye",
+    )?;
+    n += 1;
+
+    // Texture matrix identity: for scene points P above
+    // the plane, F = E'-P line ∩ plane, uv(F) == uv(P).
+    let tex = texture_matrix(&camera, aspect, plane_y)?;
+    let points = [
+        (0.0f64, 0.6, 0.0),
+        (1.5, 0.4, 0.5),
+        (-1.8, 0.9, -0.3),
+        (0.5, 1.2, 0.8),
+    ];
+    let mut i = 0usize;
+    while i < points.len() {
+        let p = points[i];
+        let t = (plane_y - eye_m.1) / (p.1 - eye_m.1);
+        let f = (
+            eye_m.0 + t * (p.0 - eye_m.0),
+            plane_y,
+            eye_m.2 + t * (p.2 - eye_m.2),
+        );
+        let uv_f = uv_of(&tex, f);
+        let uv_p = uv_of(&tex, p);
+        check(
+            near(uv_f.0, uv_p.0, 1e-4)
+                && near(uv_f.1, uv_p.1, 1e-4),
+            "texture matrix uv(F) == uv(P)",
+        )?;
+        n += 1;
+        i += 1;
+    }
+
+    // Oblique projection: on-plane z_ndc = 0, above
+    // plane in (0,1), below plane negative (clipped).
+    let proj = oblique_projection(&camera, aspect, &view_m, plane_y)?;
+    let mvp = proj.mul(&view_m);
+    let on = mvp.transform((0.925, plane_y, 0.905));
+    check(
+        near(on.2 / on.3, 0.0, 1e-4),
+        "oblique on-plane z=0",
+    )?;
+    n += 1;
+    let above = mvp.transform((0.0, 0.6, 0.0));
+    check(
+        above.2 / above.3 > 0.0 && above.2 / above.3 < 1.0,
+        "oblique above-plane kept",
+    )?;
+    n += 1;
+    let below = mvp.transform((0.0, -0.5, 0.0));
+    check(
+        below.2 / below.3 < 0.0,
+        "oblique below-plane clipped",
+    )?;
+    n += 1;
+    let side = mvp.transform((2.0, 0.05, 2.0));
+    check(
+        side.2 / side.3 < 0.0,
+        "oblique platform side below top clipped",
+    )?;
+    n += 1;
+
+    // Uniform layout: mat4 @0, params @64, slabs @80.
+    let slabs = PlanarMain {
+        plane_y,
+        slabs: vec![
+            PlanarSlab {
+                draw_index: 3,
+                material_index: 7,
+                part_name: String::from("room_platformtop"),
+                plane_y: 0.12,
+                metallic: 0.85,
+                roughness: 0.12,
+                base_linear: [0.01, 0.01, 0.01],
+            },
+            PlanarSlab {
+                draw_index: 5,
+                material_index: 9,
+                part_name: String::from("room_floor"),
+                plane_y: 0.0,
+                metallic: 0.7,
+                roughness: 0.2,
+                base_linear: [0.02, 0.02, 0.02],
+            },
+        ],
+    };
+    check(
+        slabs.is_slab_draw(3) && slabs.is_slab_draw(5)
+            && !slabs.is_slab_draw(4),
+        "slab draw gate",
+    )?;
+    n += 1;
+    let uniform = pack_planar_main_uniform(
+        &tex, plane_y, 8.0, PLANAR_MAIN_STRENGTH, &slabs,
+    );
+    check(uniform.len() == 96, "uniform pack length")?;
+    n += 1;
+    let f32_at = |off: usize| -> f32 {
+        let bits = (uniform[off] as u32)
+            | ((uniform[off + 1] as u32) << 8)
+            | ((uniform[off + 2] as u32) << 16)
+            | ((uniform[off + 3] as u32) << 24);
+        f32::from_bits(bits)
+    };
+    check(
+        abs_f32(f32_at(64) - 2.0) < 1e-6
+            && abs_f32(f32_at(68) - 0.85) < 1e-6
+            && abs_f32(f32_at(72) - 8.0) < 1e-6
+            && abs_f32(f32_at(76) - 0.12) < 1e-6,
+        "uniform params",
+    )?;
+    n += 1;
+    check(
+        uniform[80] == 7 && uniform[84] == 9,
+        "uniform slab material indices (platform 7, floor 9)",
+    )?;
+    n += 1;
+    let off = pack_planar_main_uniform(
+        &tex, plane_y, 8.0, 0.0, &slabs,
+    );
+    check(
+        off[64] == 0 && off[65] == 0 && off[66] == 0
+            && off[67] == 0,
+        "uniform off strength zero",
+    )?;
+    n += 1;
+
+    // Fragment patch: derives, validates, carries both
+    // binding decorations and the explicit-lod sample.
+    let words = planar_main_fragment()?;
+    validate_spirv(&words[..], "planar main fragment")?;
+    n += 1;
+    let mut has_binding2 = false;
+    let mut has_binding3 = false;
+    let mut has_sample = false;
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            return Err(String::from(
+                "hb_gpu planar main selftest failed: \
+                 patched words malformed",
+            ));
+        }
+        if op == 71 && wc == 4 && words[i + 2] == 33 {
+            if words[i + 3] == 2 {
+                has_binding2 = true;
+            }
+            if words[i + 3] == 3 {
+                has_binding3 = true;
+            }
+        }
+        if op == 88 {
+            has_sample = true;
+        }
+        i += wc;
+    }
+    check(
+        has_binding2 && has_binding3 && has_sample,
+        "patch bindings + explicit-lod sample present",
+    )?;
+    n += 1;
+
+    // On/off verify: painted case passes, identical and
+    // upper-half-only cases fail loudly.
+    let (w, h) = (64u32, 48u32);
+    let total = (w * h * 4) as usize;
+    let mut on = vec![10u8; total];
+    let off_frame = vec![10u8; total];
+    let mut p = 0usize;
+    while p < total {
+        let px = (p / 4) as u32;
+        if px / w >= h / 2 && px % w < w / 2 {
+            on[p] = 90;
+            on[p + 1] = 30;
+            on[p + 2] = 25;
+        }
+        p += 4;
+    }
+    let metrics = verify_planar_main(&on, &off_frame, w, h)?;
+    check(
+        metrics.changed == (w / 2 * h / 2) as usize
+            && metrics.red_reflection == metrics.changed
+            && metrics.changed_lower_half == metrics.changed,
+        "verify painted red reflection",
+    )?;
+    n += 1;
+    check(
+        verify_planar_main(&off_frame, &off_frame, w, h)
+            .is_err(),
+        "verify identical frames rejected",
+    )?;
+    n += 1;
+    let mut upper = vec![10u8; total];
+    p = 0;
+    while p < total {
+        let px = (p / 4) as u32;
+        if px / w < h / 2 {
+            upper[p] = 90;
+        }
+        p += 4;
+    }
+    check(
+        verify_planar_main(&upper, &off_frame, w, h).is_err(),
+        "verify upper-half change rejected",
+    )?;
+    n += 1;
+    Ok(n)
+}
