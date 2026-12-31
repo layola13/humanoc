@@ -265,3 +265,26 @@ RESULT maxDiff(x1000)=0 meanMine=250.00 meanBob=250.00
 The two agree to the readback's 8-bit precision (max difference 0), so
 height fog is mapped, not approximated. The fog height row is gone from
 the exported README's registered table.
+
+## 3d_shapes against bob's own render: not matched yet
+
+The first real attempt at a full-scene comparison (bob's camera, lights,
+640x800, exposure -0.45 from the project, bob's own script settings).
+bob's render is 3d_shapes_bob.png (2660 colours, the shapes filling the
+frame). The PlayCanvas capture is 3d_shapes_pc.png (7 colours):
+the CDP screenshot of the tab comes out vertically flipped (its bright
+ground is at the top), and flipped it agrees with bob on 36.1% of
+pixels within 16/255 (up from 4.5% unflipped), so the picture is the
+scene, just wrong way up and far flatter.
+
+Two capture problems are open: the tab screenshot is flipped, and
+reading the canvas from inside the page returns an empty buffer
+(preserveDrawingBuffer is false and the drawing buffer is cleared after
+the frame; toDataURL and a wrapped app.render both read back black), so
+a correctly oriented readback still needs a render target this page's
+device does not expose (no createRenderTarget on it).
+
+The picture is also far flatter than bob's: 7 colours against 2660,
+which is the lit-shader question from above (the sandbox renderer does
+not compile the full lit shader with its textures), not a camera
+mismatch. So no registered row is removed on this evidence.
