@@ -13,16 +13,16 @@
 #use "../../tools/stroke_scene.ml";;
 
 let () =
-  Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (8.4, 5., 0.02) 0.;
-  Hb_geometry.box_scene "window_500x300.glb" (0., 0.5, 2.) (5., 0.16, 3.) 0.;
-  Hb_geometry.box_scene "text_scale_1x.glb" (-1.6, 0., 1.6) (1.6, 0.22, 0.34) 0.;
-  Hb_geometry.box_scene "text_scale_2x.glb" (0., 0., 1.6) (1.6, 0.22, 0.68) 0.;
-  Hb_geometry.box_scene "text_scale_3x.glb" (1.6, 0., 1.6) (1.6, 0.22, 1.02) 0.;
-  Hb_geometry.box_scene "enter_toggle.glb" (-2.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
-  Hb_geometry.box_scene "arrow_up_down.glb" (2.6, 0., 0.755161852469) (0.85, 0.22, 0.85) 0.;
+  Hb_geometry.box_scene "floor.glb" (0., 0.6, 1.55) (10.8, 0.16, 6.0) 0.;
+  Hb_geometry.box_scene "window_500x300.glb" (-2.15, 0.35, 1.55) (6.5, 0.2, 6.0) 0.;
+  Hb_geometry.box_scene "text_scale_1x.glb" (-2.7, 0.05, 0.42) (2.6, 0.22, 0.3) 0.;
+  Hb_geometry.box_scene "text_scale_2x.glb" (-2.7, 0.05, 0.95) (2.6, 0.22, 0.44) 0.;
+  Hb_geometry.box_scene "text_scale_3x.glb" (-2.7, 0.05, 1.58) (2.6, 0.22, 0.58) 0.;
+  Hb_geometry.box_scene "enter_toggle.glb" (3.4, -0.4, 2.7) (0.85, 0.22, 0.85) 0.;
+  Hb_geometry.box_scene "arrow_up_down.glb" (3.4, -0.4, 1.45) (0.85, 0.22, 0.85) 0.;
   (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
      stroke label naming the mechanism (no-label cap), white neon
      on dark plate; each stroke segment is its own part. *)
-  Hb_geometry.box_scene "caption_plate.glb" (0.000, -1.900, 0.320) (7.900, 0.160, 0.560) 0.;
-  Stroke_scene.text "white" (-3.650, -2.020, 0.140) (0.4078, 0., 0.) (0., 0., 0.380) 0.035 "SCALE 1X 2X 3X";
+  Hb_geometry.box_scene "caption_plate.glb" (3.400, -0.050, 0.450) (3.600, 0.160, 0.500) 0.;
+  Stroke_scene.text "white" (1.690, -0.160, 0.320) (0.190, 0., 0.) (0., 0., 0.190) 0.028 "SCALE 1X 2X 3X";
   print_endline "window_scale_factor_override: 7 glb parts written"

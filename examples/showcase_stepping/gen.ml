@@ -191,9 +191,9 @@ let () =
   line "clipdecl=stepping:5";
   line "clippose=stepping:ball:0,-30,0:0,30,0";
   line "clippose=stepping:cursor:0,-3,0:0,3,0";
-  line "camera=0.4,-8.4,0.3:0.4,0,0:45";
-  line "light=area:0,-7,1.5:0,0,0:1,1,1:900:9,6";
-  line "light=point:-4,-5,4:1,1,1:120:0.1";
+  line "camera=0.4,-6.9,0.3:0.4,0,0:45";
+  line "light=area:0,-7,1.5:0,0,0:1,1,1:320:9,6";
+  line "light=point:-4,-5,4:1,1,1:35:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
     match bone with
     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b

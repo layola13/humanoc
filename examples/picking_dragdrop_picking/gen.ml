@@ -20,21 +20,25 @@
 
 let () =
   (* 2D ground plane -> 3D board. *)
-  Hb_geometry.box_scene "board.glb" (0., 0., -0.03) (9., 5.6, 0.06) 0.;
+  Hb_geometry.box_scene "board.glb" (0.3, 0.45, 1.55) (4.6, 0.18, 4.6) 0.;
   (* DraggableButton tile, raised at the left edge. *)
-  Hb_geometry.box_scene "button.glb" (-3.2, -1.5, 0.55)
-    (1.35, 0.2, 0.62) 0.;
-  Hb_geometry.box_scene "button_post.glb" (-3.4, -1.55, 0.2)
-    (0.18, 0.18, 0.4) 0.;
+  Hb_geometry.box_scene "button.glb" (-4.15, -0.1, 1.55)
+    (1.95, 0.26, 0.66) 0.;
+  Hb_geometry.box_scene "button_post.glb" (-4.15, 0.25, 1.55)
+    (0.18, 0.18, 0.5) 0.;
   (* GhostPreview disc (alpha 0.5 upstream -> pale matte). *)
-  Hb_geometry.disc_scene "ghost.glb" (0., 0.4, 0.335) 0.55 0.07 40;
+  Hb_geometry.ellipsoid_scene "ghost.glb" (0.3, 0.1, 1.55)
+    (0.42, 0.09, 0.42) 32 20;
   (* Pointer cone above the ghost, same sweep bone. *)
-  Hb_geometry.cone_scene "cursor.glb" (0., 0.4, 1.64) (0., 0.4, 1.09)
-    0.22 24;
+  Hb_geometry.cone_scene "cursor.glb" (0.3, 0.1, 2.4) (0.3, 0.1, 2.0)
+    0.2 24;
   (* DroppedElement discs from earlier drops. *)
-  Hb_geometry.disc_scene "dropped_0.glb" (-2.2, 1.5, 0.185) 0.55 0.09 40;
-  Hb_geometry.disc_scene "dropped_1.glb" (0.4, 1.7, 0.185) 0.55 0.09 40;
-  Hb_geometry.disc_scene "dropped_2.glb" (2.9, 1.3, 0.185) 0.55 0.09 40;
-  Stroke_scene.text "lbl" (-1.8, 2.4, 1.6) (0.35, 0., 0.)
-    (0., 0., 0.35) 0.056 "DRAG DROP";
+  Hb_geometry.ellipsoid_scene "dropped_0.glb" (1.55, 0.15, 2.75)
+    (0.42, 0.09, 0.42) 32 20;
+  Hb_geometry.ellipsoid_scene "dropped_1.glb" (2.05, 0.15, 1.35)
+    (0.42, 0.09, 0.42) 32 20;
+  Hb_geometry.ellipsoid_scene "dropped_2.glb" (1.0, 0.15, 0.5)
+    (0.42, 0.09, 0.42) 32 20;
+  Stroke_scene.text "lbl" (-1.55, 0.05, 1.42) (0.29, 0., 0.)
+    (0., 0., 0.29) 0.05 "DROP HERE";
   print_endline "picking_dragdrop_picking: 8 glb parts written"
