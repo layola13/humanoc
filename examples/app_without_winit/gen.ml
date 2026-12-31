@@ -38,8 +38,8 @@ let () =
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
-  Stroke_scene.text "white" (-3.104, -0.48, 3.080) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGINS";
+  Stroke_scene.text "white" (-3.104, -0.55, 3.260) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGINS";
   Stroke_scene.text "white" (0.467, -0.48, 3.180) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "NO WINIT";
-  Stroke_scene.text "dark" (-3.200, -0.40, 0.680) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUN ONCE";
+  Stroke_scene.text "dark" (-3.200, -0.55, 0.680) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUN ONCE";
   Stroke_scene.text "white" (2.058, -0.48, 0.680) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "CAMERA";
   Printf.printf "app_without_winit: %d glb parts written\n" (10 + Stroke_scene.count ())

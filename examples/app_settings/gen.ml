@@ -51,10 +51,10 @@ let () =
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
-  Stroke_scene.text "white" (-4.526, -0.48, 2.420) (0.165, 0., 0.) (0., 0., 0.280) 0.035 "COUNTER";
+  Stroke_scene.text "white" (-4.460, -0.55, 2.420) (0.150, 0., 0.) (0., 0., 0.280) 0.035 "COUNTER";
   Stroke_scene.text "white" (-4.455, -0.48, 0.920) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "OTHER";
   Stroke_scene.text "white" (-1.514, -0.48, 1.680) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "TOML";
-  Stroke_scene.text "white" (1.204, -0.48, 2.220) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "COUNT";
+  Stroke_scene.text "white" (1.204, -0.55, 1.780) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "COUNT";
   Stroke_scene.text "white" (0.927, -0.48, 0.580) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "+1";
   Stroke_scene.text "white" (2.427, -0.48, 0.580) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "-1";
   Stroke_scene.text "white" (3.550, -0.48, 2.020) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "SAVE";

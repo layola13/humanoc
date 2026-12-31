@@ -931,3 +931,56 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   shard 1 的 19 例补验与 673b7d2 超时治理
   确认以 run 310/317 中先跑完的完整 run
   注解为准。
+
+## run 319/322/337/343 台账（2026-12-31 线7，公开 API 核查）
+
+- 来源：GitHub 公开 API（2026-12-31 13:00 UTC
+  查，workflow runs 列表 + run 343/337/322 的
+  jobs/artifacts + run 343 逐片 check-run 注解；
+  未认证限额内，remaining 当时 48）。日志/
+  artifact 内容不可读（需授权），逐例 ok 数按
+  下口径推导，不编造日志。
+- 推导口径：workflow summary job 在
+  `FAILED_COUNT != 0` 或零例时 fail run
+  （`Fail run if any example failed or none
+  ran`）；每片固定 3 条 warning 注解，每例
+  fail 另加 1 条。run success + 16/16 分片
+  success + 逐片恰 3 注解 ⇒ fail=0；分母 =
+  该 head `examples/*/main.rt` 数。
+- **run 319（5a13504）success**，08:19–09:29
+  UTC（1h09m36s）：首个完整全绿，
+  **293 ok / 0 fail**（分母 293）。run 310
+  （47479af）failure、311–318 cancelled
+  （pending 被更新 push 替换，非渲染失败）。
+- **run 322（cfbd439）success**，09:27–10:42
+  UTC（1h14m17s）：16/16 分片 + verify
+  summary 全 success，**293 ok / 0 fail**
+  （分母 293，jobs API 核）。323–336
+  cancelled（同上替换口径）。
+- **run 337（f69ba59）failure**，10:35–11:28
+  UTC：15/16 分片 success，shard 7 failure
+  ——apt 装 OCaml 步 10 分钟超时（注解
+  `The action 'OCaml 4.14.1' has timed out
+  after 10 minutes` + `No files were found`
+  无 artifact），整片未跑、未验，不计 ok
+  也不计例 fail（infra 抖动，同 run 299
+  shard 1 型）；verify summary success 只
+  证明已跑片 fail=0，不冒充全量。338–342
+  cancelled。
+- **run 343（191e080）success——最新完整
+  run**，11:09–12:35 UTC（1h26m50s，含
+  排队至 11:28:49 开跑）：16/16 分片 +
+  verify summary 全 success，16 片 artifact
+  + summary artifact 齐，逐片注解恰 3 条
+  （16/16 核）⇒ **293 ok / 0 fail / 0 未跑**
+  （分母 293）。最慢 shard 10（66m43s），
+  其余约 14–37 分钟。run 337 shard 7 未验
+  例在本 run 全量补验通过。
+- 时点状态（13:00 UTC）：run 351（42561ec）
+  in_progress，352–368 cancelled（pending
+  替换），run 369（58fa8af，当前 head）
+  pending；in_progress/pending 不报完成、
+  不预先计数。150 帧 verify 以 run 343 为
+  最新完整证据，其后 push 的改动（含本节
+  恰90细节批）待 351/369 中先跑完的完整
+  run 确认。

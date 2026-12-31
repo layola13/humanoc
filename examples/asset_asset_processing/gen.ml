@@ -18,7 +18,7 @@ let () =
   Hb_geometry.box_scene (dir ^ "/link_ab.glb") (-2.7, 0., 0.15) (0.18, 0.3, 0.7) 0.;
   Hb_geometry.box_scene (dir ^ "/link_ae.glb") (-1.82, 0., 1.05) (0.65, 0.3, 0.18) 0.;
   Hb_geometry.box_scene (dir ^ "/link_bc.glb") (-1.82, 0., -0.75) (0.65, 0.3, 0.18) 0.;
-  Hb_geometry.box_scene (dir ^ "/link_out.glb") (0.35, 0., 0.15) (1.1, 0.3, 0.18) 0.;
+  Hb_geometry.box_scene (dir ^ "/link_out.glb") (0.35, 0., 0.15) (1.5, 0.3, 0.18) 0.;
   Hb_geometry.box_scene (dir ^ "/processed_panel.glb") (2.45, 0., 0.3) (2.7, 0.12, 2.6) 0.;
   Texture_png.write_texture dir "processed.png" "textlines" 320 300;
   (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +

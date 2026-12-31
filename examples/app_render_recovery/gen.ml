@@ -52,10 +52,10 @@ let () =
   Stroke_scene.text "white" (-0.141, -0.48, 2.720) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "VALID";
   Stroke_scene.text "white" (1.115, -0.48, 2.720) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "LOST";
   Stroke_scene.text "white" (2.365, -0.48, 2.720) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "LOOP";
-  Stroke_scene.text "white" (-1.712, -0.48, 1.260) (0.110, 0., 0.) (0., 0., 0.170) 0.035 "IGNORE";
+  Stroke_scene.text "white" (-1.660, -0.55, 1.260) (0.096, 0., 0.) (0., 0., 0.170) 0.035 "IGNORE";
   Stroke_scene.text "white" (-0.459, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "PANIC";
   Stroke_scene.text "white" (0.877, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "EXIT";
   Stroke_scene.text "white" (2.127, -0.48, 1.220) (0.132, 0., 0.) (0., 0., 0.200) 0.035 "STOP";
-  Stroke_scene.text "white" (3.263, -0.48, 1.260) (0.100, 0., 0.) (0., 0., 0.160) 0.035 "RECOVER";
+  Stroke_scene.text "white" (3.300, -0.55, 1.260) (0.088, 0., 0.) (0., 0., 0.160) 0.035 "RECOVER";
   Stroke_scene.text "white" (-0.057, -0.48, 0.020) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "POLICY 1-5";
   Printf.printf "app_render_recovery: %d glb parts written\n" (13 + Stroke_scene.count ())

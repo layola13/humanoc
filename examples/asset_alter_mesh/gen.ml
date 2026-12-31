@@ -52,7 +52,7 @@ let () =
   write_file "cube_shared.gltf"
     (replace_unique (read_file "cube.gltf") grey
        "\"baseColorFactor\" : [0.3185, 0.6038, 0.3185, 1.0]");
-  Hb_geometry.box_scene "scale_marker.glb" (-3., 0., 2.6)
-    (0.45, 0.45, 0.45) 0.;
+  Hb_geometry.box_scene "scale_marker.glb" (-3., 0., 2.75)
+    (0.6, 0.6, 0.6) 0.;
   print_endline
     "asset_alter_mesh: cube true glTF + shared variant + marker ready"
