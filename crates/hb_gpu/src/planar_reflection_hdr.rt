@@ -53,8 +53,8 @@ use crate::planar_main_setup::{
     submit_recorded,
 };
 use crate::planar_reflection::{
-    mip_levels, mirrored_camera, HdrMipChain,
-    ReflectiveFloor,
+    f32_to_f16_bits, mip_levels, mirrored_camera,
+    HdrMipChain, ReflectiveFloor,
 };
 use crate::probe::ProbeOutcome;
 use crate::resources::create_shader_module;
@@ -108,10 +108,103 @@ pub struct HdrMapStats {
     pub total_pixels: usize,
 }
 
+/// One mip level exactly as the GPU chain makes it:
+/// vkCmdBlitImage linear filter samples the source at
+/// each destination texel centre mapped over the whole
+/// source extent (bilinear, clamp-to-edge) and stores
+/// RGBA16F. The old CPU 2x2 box form dropped the last
+/// column/row at odd sizes (427x240 -> 213x120) and
+/// kept f32 precision the RT never had; at gloss lod
+/// 0.56 that drift put ~1% of floor pixels >3B from
+/// the GPU composite on bright scenes (mirror gate
+/// bad 4092-4783 vs limit 4099, welcome env v2), so
+/// the mirror now reproduces the blit + f16 store.
+pub fn blit_mip_level(
+    level: &(u32, u32, Vec<f32>),
+) -> (u32, u32, Vec<f32>) {
+    let (w, h, texels) = level;
+    let nw = if *w > 1 { *w / 2 } else { 1 };
+    let nh = if *h > 1 { *h / 2 } else { 1 };
+    let mut next: Vec<f32> = Vec::new();
+    let mut y = 0u32;
+    while y < nh {
+        let sy = (y as f32 + 0.5) / nh as f32 * *h as f32
+            - 0.5;
+        let y0 = sy.floor() as i32;
+        let fy = sy - y0 as f32;
+        let mut x = 0u32;
+        while x < nw {
+            let sx = (x as f32 + 0.5) / nw as f32
+                * *w as f32 - 0.5;
+            let x0 = sx.floor() as i32;
+            let fx = sx - x0 as f32;
+            let mut acc = [0.0f32; 4];
+            let mut dy = 0i32;
+            while dy < 2 {
+                let yy = if y0 + dy < 0 {
+                    0
+                } else if y0 + dy >= *h as i32 {
+                    (*h - 1) as usize
+                } else {
+                    (y0 + dy) as usize
+                };
+                let wy = if dy == 0 { 1.0 - fy } else { fy };
+                let mut dx = 0i32;
+                while dx < 2 {
+                    let xx = if x0 + dx < 0 {
+                        0
+                    } else if x0 + dx >= *w as i32 {
+                        (*w - 1) as usize
+                    } else {
+                        (x0 + dx) as usize
+                    };
+                    let wx =
+                        if dx == 0 { 1.0 - fx } else { fx };
+                    let base = (yy * *w as usize + xx) * 4;
+                    let mut a = 0usize;
+                    while a < 4 {
+                        acc[a] += texels[base + a] * wx * wy;
+                        a += 1;
+                    }
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            let mut a = 0usize;
+            while a < 4 {
+                // RGBA16F store of the blit result.
+                next.push(half_to_f32(f32_to_f16_bits(
+                    acc[a],
+                )));
+                a += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (nw, nh, next)
+}
+
+/// Full blit-form mip chain from a level-0 texel set.
+pub fn blit_mip_levels(
+    level0: (u32, u32, Vec<f32>),
+) -> Vec<(u32, u32, Vec<f32>)> {
+    let mut levels = vec![level0];
+    loop {
+        let last = &levels[levels.len() - 1];
+        if last.0 == 1 && last.1 == 1 {
+            break;
+        }
+        let next = blit_mip_level(last);
+        levels.push(next);
+    }
+    levels
+}
+
 /// CPU mirror chain from RGBA16F level-0 readback bytes:
 /// decode half floats (values > 1 preserved verbatim),
-/// then the same linear 2x2 box mip form the GPU blit
-/// chain approximates (exact at even sizes).
+/// then blit-form mips (blit_mip_level) matching the
+/// GPU chain texel for texel.
 pub fn hdr_chain_from_f16(
     bytes: &[u8],
     width: u32,
@@ -168,56 +261,8 @@ pub fn hdr_chain_from_f16(
             / total as f64;
         p += 1;
     }
-    let mut levels: Vec<(u32, u32, Vec<f32>)> =
-        vec![(width, height, level0)];
-    loop {
-        let (w, h, texels) = &levels[levels.len() - 1];
-        if *w == 1 && *h == 1 {
-            break;
-        }
-        let nw = if *w > 1 { *w / 2 } else { 1 };
-        let nh = if *h > 1 { *h / 2 } else { 1 };
-        let mut next: Vec<f32> = Vec::new();
-        let mut y = 0u32;
-        while y < nh {
-            let mut x = 0u32;
-            while x < nw {
-                let mut acc = [0.0f32; 4];
-                let mut count = 0.0f32;
-                let mut dy = 0u32;
-                while dy < 2 {
-                    let sy = y * 2 + dy;
-                    if sy < *h {
-                        let mut dx = 0u32;
-                        while dx < 2 {
-                            let sx = x * 2 + dx;
-                            if sx < *w {
-                                let base =
-                                    ((sy * *w + sx) * 4)
-                                        as usize;
-                                let mut a = 0usize;
-                                while a < 4 {
-                                    acc[a] += texels[base + a];
-                                    a += 1;
-                                }
-                                count += 1.0;
-                            }
-                            dx += 1;
-                        }
-                    }
-                    dy += 1;
-                }
-                let mut a = 0usize;
-                while a < 4 {
-                    next.push(acc[a] / count);
-                    a += 1;
-                }
-                x += 1;
-            }
-            y += 1;
-        }
-        levels.push((nw, nh, next));
-    }
+    let levels =
+        blit_mip_levels((width, height, level0));
     Ok((HdrMipChain { levels }, stats))
 }
 

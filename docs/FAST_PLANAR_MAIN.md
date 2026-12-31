@@ -108,6 +108,23 @@ CPU mirror mean err 0.001–0.002B / bad 0、composite
 checks ok（本轮 +2：welcome 镜像 view oblique
 上/面/下符号、RGBA16F HDR 链解码+统计+尺寸拒）。
 
+## mirror 门修（线4，env v2 后）
+
+亮场景下 CPU mirror 与 GPU composite 漂移曾把门
+（mean err ≤0.25B、bad>3B ≤1%）顶到边缘：welcome
+校准帧 bad 4728/409920 exit 1（线1 登记），env v2
+帧 bad 4092 贴门 4099，bg/env 降档反升 4278–4426。
+根因不是 shader 漂移，是 mirror 的 mip 链与 GPU
+不一致：GPU 是 vkCmdBlitImage linear（dst 中心映射
+全 extent 双线性采样 + RGBA16F 存储），CPU 是 2×2
+box（奇数尺寸 427→213 丢末列、f32 精度）；main
+base 亦未做 main_hdr binding 的 f16 量化。修：
+`blit_mip_level` 复刻 blit 采样+f16 存储、
+cpu_composite main_lin f16 roundtrip。实测 welcome
+env v2 帧 mirror err 0.105B/bad 4092 → **0.000B/
+bad 0**（逐字节级对齐），selftest 660（+1 奇数
+尺寸 blit 中心采样 pin）。门阈值未动。
+
 ## 残余（如实登记，不假修）
 
 - **cube 本体仍暗红非橙**：主帧 cube 正面远暗于 bob
