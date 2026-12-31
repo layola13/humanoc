@@ -528,3 +528,14 @@ That is a scale difference on every patterned part, recorded in the
 exported README's registered row; the hash, the fbm advance and the
 footprint are now bob's own (noise A/B 0.0154, brick 0.0046, wave 0.0085,
 marble 0.0276, voronoi 0.0545, wood 0.0618, checker/stripes 0.0000).
+
+## Pattern fit: implemented, and what the A/B grid can say about it
+
+The exporter now fits a preset's negative z to the part's size the way
+bob does (shader_scale = -z * max(0.6/s, 1) * (real kind ? 1 : min(4/s,
+1)), s the bounding diagonal of the part's own GLB, read from its
+POSITION accessors). On the fixed 64x64 grid over a 4 m square the slab's
+diagonal gives wood scale 6, where the A/B is 0.0849; the unscaled 1.0
+had 0.0618 there. The grid is not the part's real extent, so it neither
+confirms nor rejects the fit -- it only shows that the scale matters, and
+the implementation is bob's formula from render.rt/mesh.rt.
