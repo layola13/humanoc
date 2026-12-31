@@ -47,12 +47,12 @@ let dir = Filename.dirname Sys.argv.(0)
 
 let () =
   Hb_geometry.box_scene (Filename.concat dir "hello.glb")
-    (-0.85, 0., 0.1) (1.4, 0.08, 0.7) 0.;
+    (-0.25, 0., 0.28) (2.1, 0.08, 1.0) 0.;
   Hb_geometry.box_scene (Filename.concat dir "bye.glb")
-    (0.85, 0., 0.1) (1.4, 0.08, 0.7) 0.;
+    (1.05, 0.05, -0.62) (0.95, 0.08, 0.5) 0.;
   (* Similarity redo (line7): HELLO/BYE stroke letters on the
      panels (Text2d glyphs blocked; stroke bars stand in),
      bound to the same bones so they swing with the panels. *)
-  Stroke_scene.text "hellotxt" (-1.345, -0.07, -0.07) (0.16, 0., 0.) (0., 0., 0.34) 0.03 "HELLO";
-  Stroke_scene.text "byetxt" (0.562, -0.07, -0.07) (0.16, 0., 0.) (0., 0., 0.34) 0.03 "BYE";
+  Stroke_scene.text "hellotxt" (-1.02, -0.07, 0.08) (0.27, 0., 0.) (0., 0., 0.42) 0.028 "HELLO";
+  Stroke_scene.text "byetxt" (0.81, -0.02, -0.77) (0.13, 0., 0.) (0., 0., 0.3) 0.03 "BYE";
   print_endline "animation_events: 2 glb parts written"

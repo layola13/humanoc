@@ -15,7 +15,7 @@
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
-  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (6.200, 2.600, 0.320) 0.0;
   (* App::new().run() - empty application *)
   Hb_geometry.box_scene "app.glb" (0.000, 0.000, 1.000) (2.000, 0.700, 2.000) 0.0;
   print_endline "app_empty: 2 glb parts written"

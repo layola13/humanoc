@@ -15,7 +15,7 @@
 
 let () =
   (* ground slab (visualisation plinth, not upstream) *)
-  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (10.200, 3.600, 0.320) 0.0;
+  Hb_geometry.box_scene "base.glb" (0.000, 0.000, -0.160) (9.400, 3.000, 0.320) 0.0;
   (* empty window (DefaultPlugins) *)
   Hb_geometry.box_scene "window_top.glb" (-1.200, 0.000, 3.400) (5.600, 0.700, 0.140) 0.0;
   (* empty window (DefaultPlugins) *)
@@ -27,9 +27,9 @@ let () =
   (* RenderPlugin backends=None (no renderer) *)
   Hb_geometry.box_scene "renderer_none.glb" (3.400, 0.000, 1.800) (1.800, 0.700, 2.600) 0.0;
   (* renderer disabled *)
-  Hb_geometry.box_scene "renderer_cross_a.glb" (3.400, 0.000, 1.800) (2.200, 0.500, 0.160) 38.0;
+  Hb_geometry.bar_scene "renderer_cross_a.glb" (2.650, -0.420, 0.750) (4.150, -0.420, 2.850) 0.115;
   (* renderer disabled *)
-  Hb_geometry.box_scene "renderer_cross_b.glb" (3.400, 0.000, 1.800) (2.200, 0.500, 0.160) (-38.0);
+  Hb_geometry.bar_scene "renderer_cross_b.glb" (2.650, -0.420, 2.850) (4.150, -0.420, 0.750) 0.115;
   (* other DefaultPlugins still run [0] *)
   Hb_geometry.box_scene "default_plugin_0.glb" (-3.400, 0.000, 0.350) (0.800, 0.700, 0.500) 0.0;
   (* other DefaultPlugins still run [1] *)
