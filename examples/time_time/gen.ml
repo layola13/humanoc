@@ -38,12 +38,12 @@ let () =
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
-  Stroke_scene.text "dark" (-4.079, -0.48, 1.120) (0.277, 0., 0.) (0., 0., 0.420) 0.035 "REAL";
-  Stroke_scene.text "white" (-2.137, -0.48, 0.720) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "FIXED";
-  Stroke_scene.text "white" (-0.271, -0.48, 1.420) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "VIRTUAL";
-  Stroke_scene.text "white" (1.844, -0.48, 0.140) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "0.5";
-  Stroke_scene.text "white" (2.977, -0.48, 0.420) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "1X";
-  Stroke_scene.text "white" (3.996, -0.48, 0.920) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "2X";
-  Stroke_scene.text "white" (2.504, -0.48, 2.980) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PAUSE";
-  Stroke_scene.text "white" (-2.096, -0.48, 3.620) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "STDIN";
+  Stroke_scene.text "dark" (-3.939, -0.48, 1.150) (0.220, 0., 0.) (0., 0., 0.360) 0.035 "REAL";
+  Stroke_scene.text "white" (-1.970, -0.48, 0.750) (0.190, 0., 0.) (0., 0., 0.320) 0.035 "FIXED";
+  Stroke_scene.text "white" (-0.104, -0.48, 1.450) (0.160, 0., 0.) (0., 0., 0.280) 0.035 "VIRTUAL";
+  Stroke_scene.text "white" (1.894, -0.48, 0.180) (0.170, 0., 0.) (0., 0., 0.260) 0.035 "0.5";
+  Stroke_scene.text "white" (2.997, -0.48, 0.450) (0.220, 0., 0.) (0., 0., 0.320) 0.035 "1X";
+  Stroke_scene.text "white" (4.047, -0.48, 0.950) (0.220, 0., 0.) (0., 0., 0.340) 0.035 "2X";
+  Stroke_scene.text "white" (2.600, -0.48, 3.000) (0.200, 0., 0.) (0., 0., 0.320) 0.035 "PAUSE";
+  Stroke_scene.text "white" (-2.060, -0.48, 3.600) (0.220, 0., 0.) (0., 0., 0.340) 0.035 "STDIN";
   Printf.printf "time_time: %d glb parts written\n" (9 + Stroke_scene.count ())

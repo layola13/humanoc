@@ -46,10 +46,10 @@ let () =
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
-  Stroke_scene.text "white" (-4.579, -0.48, 1.320) (0.277, 0., 0.) (0., 0., 0.420) 0.035 "MENU";
+  Stroke_scene.text "white" (-4.488, -0.48, 1.320) (0.240, 0., 0.) (0., 0., 0.380) 0.035 "MENU";
   Stroke_scene.text "white" (-0.390, -0.48, 3.520) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "INGAME";
-  Stroke_scene.text "white" (-1.371, -0.48, 1.520) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "RUNNING";
-  Stroke_scene.text "white" (0.858, -0.48, 1.520) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "PAUSED";
-  Stroke_scene.text "white" (-0.014, -0.48, 2.480) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "SPACE";
-  Stroke_scene.text "white" (3.153, -0.48, 0.620) (0.158, 0., 0.) (0., 0., 0.240) 0.035 "DESPAWN";
+  Stroke_scene.text "white" (-1.204, -0.48, 1.540) (0.160, 0., 0.) (0., 0., 0.280) 0.035 "RUNNING";
+  Stroke_scene.text "white" (0.988, -0.48, 1.540) (0.190, 0., 0.) (0., 0., 0.300) 0.035 "PAUSED";
+  Stroke_scene.text "white" (0.090, -0.48, 2.380) (0.170, 0., 0.) (0., 0., 0.260) 0.035 "SPACE";
+  Stroke_scene.text "white" (3.300, -0.55, 0.640) (0.140, 0., 0.) (0., 0., 0.240) 0.035 "DESPAWN";
   Printf.printf "state_sub_states: %d glb parts written\n" (13 + Stroke_scene.count ())
