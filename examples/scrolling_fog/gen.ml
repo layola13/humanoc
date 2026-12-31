@@ -94,6 +94,7 @@ let fog_slice ktx zslice alpha_scale out =
     Int32.float_of_bits bits
   in
   let sample u v =
+    let u = max 0. (min 1. u) and v = max 0. (min 1. v) in
     let x = u *. 63. and y = v *. 63. in
     let x0 = int_of_float x and y0 = int_of_float y in
     let x1 = min 63 (x0 + 1) and y1 = min 63 (y0 + 1) in
@@ -106,13 +107,26 @@ let fog_slice ktx zslice alpha_scale out =
   let raw = Bytes.create (256 * 256 * 4) in
   for py = 0 to 255 do
     for px = 0 to 255 do
+      (* Line1 2026-12-31: 3x3 blur -- raw slices rendered
+         speckled/mottled vs the original soft raymarched
+         fog (TAA+jitter); density structure stays the true
+         noise, only softened. *)
+      let u = float px /. 255. and v = float py /. 255. in
       let d =
-        sample (float px /. 255.) (float py /. 255.)
+        (sample (u -. 0.02) (v -. 0.02)
+         +. sample u (v -. 0.02)
+         +. sample (u +. 0.02) (v -. 0.02)
+         +. sample (u -. 0.02) v +. sample u v
+         +. sample (u +. 0.02) v
+         +. sample (u -. 0.02) (v +. 0.02)
+         +. sample u (v +. 0.02)
+         +. sample (u +. 0.02) (v +. 0.02))
+        /. 9.
       in
       let i = ((py * 256) + px) * 4 in
-      Bytes.set raw i (Char.chr 150);
-      Bytes.set raw (i + 1) (Char.chr 168);
-      Bytes.set raw (i + 2) (Char.chr 192);
+      Bytes.set raw i (Char.chr 132);
+      Bytes.set raw (i + 1) (Char.chr 146);
+      Bytes.set raw (i + 2) (Char.chr 164);
       Bytes.set raw (i + 3)
         (Char.chr
            (int_of_float
@@ -137,13 +151,27 @@ let () =
   Bevy_asset.fetch "assets/volumes"
     [ ("fog_noise.ktx2", 1048776,
        "90f4cc47c6f3f9e70a0b1e5d1737e32c") ];
-  fog_slice "fog_noise.ktx2" 10 0.16 "fog_slice0.png";
-  fog_slice "fog_noise.ktx2" 26 0.2 "fog_slice1.png";
-  fog_slice "fog_noise.ktx2" 42 0.26 "fog_slice2.png";
+  fog_slice "fog_noise.ktx2" 10 0.06 "fog_slice0.png";
+  fog_slice "fog_noise.ktx2" 26 0.08 "fog_slice1.png";
+  fog_slice "fog_noise.ktx2" 42 0.10 "fog_slice2.png";
+  fog_slice "fog_noise.ktx2" 58 0.12 "fog_slice3.png";
+  fog_slice "fog_noise.ktx2" 18 0.07 "fog_slice_ground.png";
   Hb_geometry.box_scene "fog0.glb" (-3.5, 4.2, 2.8)
     (18., 0.1, 10.) 39.8;
   Hb_geometry.box_scene "fog1.glb" (-7., 8.4, 3.6)
     (26., 0.1, 14.) 39.8;
   Hb_geometry.box_scene "fog2.glb" (-13., 15.6, 5.)
     (40., 0.1, 22.) 39.8;
-  print_endline "scrolling_fog: 7 glb parts + 3 true density slices"
+  (* Detail (line1 2026-12-31): fourth far slice + a low
+     ground-fog layer (density pooling over the ground plane)
+     + two sun halo shells so the sun reads as fog glow, not
+     a hard disc. *)
+  Hb_geometry.box_scene "fog3.glb" (-19., 22.8, 6.5)
+    (56., 0.1, 30.) 39.8;
+  Hb_geometry.box_scene "fog_ground.glb" (-6., 7., 0.7)
+    (34., 34., 0.1) 0.;
+  Hb_geometry.sphere_scene "sun_halo.glb" (-20.9, 29., 17.4)
+    3.8 32 24;
+  Hb_geometry.sphere_scene "sun_halo2.glb" (-20.9, 29., 17.4)
+    6.5 32 24;
+  print_endline "scrolling_fog: 11 glb parts + 5 true density slices"
