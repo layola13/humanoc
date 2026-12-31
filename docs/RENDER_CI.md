@@ -558,3 +558,45 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   （shard 10 未完）。另 run 241 新增的
   scrolling_fog rc=124 因 shard 1 未跑仍
   未定。本地等价/单帧不冒充 Action verify。
+
+## run 256 定版台账（2026-12-31 线4，公开 API 注解核查）
+
+- 来源：未认证公开 API（actions runs/jobs +
+  check-runs annotations，2026-12-31 06:15 UTC
+  抓取）；gh 未登录、无凭证，日志/artifact 不可读，
+  逐例状态靠注解（shard done 计数 + example failed
+  尾行），不冒充日志定位。时点状态：run 274
+  （83250d7）in_progress、run 276（c9ad981）
+  pending，run 257–273、275 为 pending 被更新
+  push 替换取消（非渲染失败）；in_progress/
+  pending 不报完成、不预先计数。
+- run 256（747e056，05:18–06:08 UTC）completed/
+  failure，是最近完整跑完的全量 run：15/16 分片
+  success、shard 1 apt 步 10 分钟超时 failure、
+  summary 红，**268 ok / 5 fail / 19 未跑 /
+  292 例**（上节 14 片 250 ok / 5 fail + shard 10
+  注解 ok=18 fail=0 求和）。
+- **pan_orbit 四例全部转 ok**：shard 10
+  （05:18–06:08 UTC，全 run 最慢片）ok=18
+  fail=0，pan_orbit_camera_ortho 150 帧 verify
+  ok；cad / custom_input_plugin / minimal 上节
+  已确认。asset 子目录暂存修复 cf6212e 经
+  Action 全确认。
+- 仍 fail 5 例（同 run 241 同因）：texture
+  （quad_normal 开放 quad 非水密）、specular_tint
+  （backdrop 非水密）、split_screen（q0_plane
+  非水密）、occlusion_culling（small_cubes
+  pieces!=1）、meshlet（front0 非水密；水密修复
+  6be8a81 不在 747e056 内、含于在跑的 run 274，
+  转 ok 待 run 274 或其后完整 run 注解确认）。
+- scrolling_fog 仍未定：shard 1 整片未跑
+  （apt 超时 infra 抖动，19 例未跑），run 241
+  的 rc=124（traced `--spp 2` 150 帧撞单例
+  1800 秒超时）本 run 未验、不计转 ok，
+  超时治理待治（traced 注册口径，见下）。
+- run 222 的 11 fail 对账至 run 256：转 ok
+  6 例 = ssr / mesh_ray_cast（run 241 确认）+
+  pan_orbit 四例（run 256 确认）；仍 fail 5 例
+  同上；本地等价/单帧不冒充 Action verify，
+  meshlet/scrolling_fog 待含修复/治理的完整
+  run 确认。
