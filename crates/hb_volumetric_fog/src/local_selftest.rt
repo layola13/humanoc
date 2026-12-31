@@ -1,0 +1,584 @@
+// Selftests for the per-light bounding-quad march and the
+// shadow atlas single tap (line 5). Oracles are analytic:
+// sphere/cone interval endpoints, closed-form optical
+// depth vs fine numeric integration, spiral offsets on the
+// unit circle, atlas slot isolation, additive-only blend.
+
+use crate::local_light::*;
+use crate::params::{FogResult, VolumetricFogParams};
+use crate::raymarch::{march, Aabb, FogLight};
+use crate::shadow_atlas::*;
+use crate::upsample::FogTexel;
+
+fn check(ok: bool, what: &'static str) -> FogResult<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::params::fog_err(what))
+    }
+}
+
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+fn point_light() -> LocalLight {
+    LocalLight {
+        kind: LocalLightKind::Point,
+        position: [0.0, 10.0, 0.0],
+        color_times_intensity: [100.0, 100.0, 100.0],
+        range: 5.0,
+        volumetric_scattering: 1.0,
+        falloff: LocalFalloff::InverseSquare,
+        local_steps: 16,
+        volumetric: true,
+    }
+}
+
+fn spot_light() -> LocalLight {
+    // At y=10 shining back toward -y (toward a camera at
+    // origin looking +y): cone axis anti-parallel to view.
+    LocalLight {
+        kind: LocalLightKind::Spot {
+            direction: [0.0, -1.0, 0.0],
+            cos_inner: 0.98,
+            cos_outer: 0.94,
+        },
+        position: [0.0, 10.0, 0.0],
+        color_times_intensity: [100.0, 100.0, 100.0],
+        range: 20.0,
+        volumetric_scattering: 1.0,
+        falloff: LocalFalloff::InverseSquare,
+        local_steps: 32,
+        volumetric: true,
+    }
+}
+
+pub fn run_local() -> FogResult<usize> {
+    let mut n = 0usize;
+    let mut p = VolumetricFogParams::defaults();
+    p.sigma = 0.04;
+    p.max_distance = 100.0;
+
+    // Validation negative probes.
+    let mut bad = point_light();
+    bad.local_steps = 1;
+    check(bad.validate().is_err(), "local steps < 2 loud")?;
+    n += 1;
+    bad.local_steps = 65;
+    check(bad.validate().is_err(), "local steps > 64 loud")?;
+    n += 1;
+    bad = point_light();
+    bad.range = 0.0;
+    check(bad.validate().is_err(), "local range 0 loud")?;
+    n += 1;
+    let mut bad_spot = spot_light();
+    bad_spot.kind = LocalLightKind::Spot {
+        direction: [0.0, -1.0, 0.0],
+        cos_inner: 0.94,
+        cos_outer: 0.94,
+    };
+    check(bad_spot.validate().is_err(), "spot cos_inner == cos_outer loud")?;
+    n += 1;
+    check(LOCAL_STEPS_DEFAULT == 12, "local steps default 12 (PlayCanvas)")?;
+    n += 1;
+
+    // Sphere interval: ray +y through centre y=10, r=5.
+    let iv = ray_light_interval(&point_light(), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, 100.0);
+    check(
+        matches!(iv, Some((lo, hi)) if near(lo, 5.0, 1e-5) && near(hi, 15.0, 1e-5)),
+        "sphere interval [5,15]",
+    )?;
+    n += 1;
+    // Scene depth clips the interval (fog behind a wall
+    // does not march).
+    let iv = ray_light_interval(&point_light(), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 8.0, 100.0);
+    check(
+        matches!(iv, Some((lo, hi)) if near(lo, 5.0, 1e-5) && near(hi, 8.0, 1e-5)),
+        "scene depth clips local interval",
+    )?;
+    n += 1;
+    // Ray missing the sphere: no interval, zero inscatter.
+    let miss = march_local_light(
+        &p, &point_light(), 1.0, [10.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::None,
+    )?;
+    check(
+        miss.interval.is_none() && miss.inscatter[0] == 0.0 && miss.steps_taken == 0,
+        "ray missing bounding sphere marches nothing",
+    )?;
+    n += 1;
+
+    // Spot cone interval: axis ray enters at the light
+    // (axial 0) -- interval starts where the ray crosses
+    // the cone surface inside the sphere, ends at the
+    // light plane; a ray parallel but offset outside the
+    // cone gets no interval even inside the sphere.
+    let iv = ray_light_interval(&spot_light(), [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, 100.0);
+    check(
+        matches!(iv, Some((lo, hi)) if lo < 0.01 && near(hi, 10.0, 1e-4)),
+        "spot axis interval ends at light plane",
+    )?;
+    n += 1;
+    let iv = ray_light_interval(&spot_light(), [8.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, 100.0);
+    check(iv.is_none(), "ray outside spot cone: no interval")?;
+    n += 1;
+    // Cone endpoint sanity: interval end points of an
+    // off-axis ray lie inside the outer cone.
+    let dir = crate::raymarch::v_norm([0.05, 1.0, 0.0]);
+    if let Some((lo, hi)) =
+        ray_light_interval(&spot_light(), [0.0, 0.0, 0.0], dir, 100.0, 100.0)
+    {
+        let mut ok = true;
+        let mut s = lo;
+        while s <= hi {
+            let pt = crate::raymarch::v_scale(dir, s);
+            let v = [pt[0], pt[1] - 10.0, pt[2]];
+            let d = crate::raymarch::v_len(v);
+            if d > 0.0 {
+                // cos between -axis (+y) and light->point
+                // must be >= cos_outer inside the cone.
+                let cosang = -v[1] / d;
+                if cosang < 0.94 - 1e-4 {
+                    ok = false;
+                }
+            }
+            s += (hi - lo) / 16.0;
+        }
+        check(ok, "cone interval samples inside outer cone")?;
+        n += 1;
+    } else {
+        check(false, "off-axis spot ray must have an interval")?;
+    }
+
+    // Bounding quad: light ahead covers part of screen,
+    // light behind is invisible, camera inside sphere is
+    // full screen, area fraction is the cost driver.
+    let cam = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    let quad = bounding_quad(&point_light(), cam.0, cam.1, cam.2, cam.3, 0.5, 1.78)?;
+    check(
+        quad.visible && !quad.covers_screen
+            && quad.min_ndc[0] < 0.0 && quad.max_ndc[0] > 0.0
+            && quad.area_fraction() > 0.0 && quad.area_fraction() < 1.0,
+        "bounding quad partial screen",
+    )?;
+    n += 1;
+    let mut behind = point_light();
+    behind.position = [0.0, -10.0, 0.0];
+    let quad = bounding_quad(&behind, cam.0, cam.1, cam.2, cam.3, 0.5, 1.78)?;
+    check(!quad.visible && quad.area_fraction() == 0.0, "light behind: quad invisible")?;
+    n += 1;
+    let mut around = point_light();
+    around.position = [0.0, 1.0, 0.0];
+    let quad = bounding_quad(&around, cam.0, cam.1, cam.2, cam.3, 0.5, 1.78)?;
+    check(quad.covers_screen && near(quad.area_fraction(), 1.0, 1e-6),
+        "camera inside sphere: full-screen quad")?;
+    n += 1;
+    // Quad conservativeness: every sphere silhouette sample
+    // projects inside the quad (no clipped lit fog).
+    let light = point_light();
+    let quad = bounding_quad(&light, cam.0, cam.1, cam.2, cam.3, 0.5, 1.78)?;
+    let mut ok = true;
+    let mut i = 0u32;
+    while i < 64 {
+        let a = (i as f32) * 0.09817477;
+        // Ring of sphere points facing the camera plane.
+        let pt = [
+            light.position[0] + light.range * a.cos(),
+            light.position[1],
+            light.position[2] + light.range * a.sin(),
+        ];
+        let ndc_x = pt[0] / (pt[1] * 1.78 * 0.5);
+        let ndc_y = pt[2] / (pt[1] * 0.5);
+        if ndc_x < quad.min_ndc[0] - 1e-5 || ndc_x > quad.max_ndc[0] + 1e-5
+            || ndc_y < quad.min_ndc[1] - 1e-5 || ndc_y > quad.max_ndc[1] + 1e-5
+        {
+            ok = false;
+        }
+        i += 1;
+    }
+    check(ok, "bounding quad contains sphere silhouette")?;
+    n += 1;
+
+    // Analytic optical depth vs fine numeric integration,
+    // all three density forms (uniform / bob base 0 /
+    // PlayCanvas base > 0 crossing both ways).
+    let forms = [
+        (0.0f32, 0.0f32),
+        (0.0, 0.2),
+        (3.0, 0.2),
+    ];
+    let mut fi = 0usize;
+    while fi < forms.len() {
+        let mut hp = p;
+        hp.height_base = forms[fi].0;
+        hp.height_falloff = forms[fi].1;
+        let origin = [0.0, 0.0, 1.0];
+        let dir = crate::raymarch::v_norm([0.0, 1.0, 0.3]);
+        let dist = 20.0f32;
+        let analytic = analytic_optical_depth(&hp, origin, dir, dist);
+        let mut numeric = 0.0f32;
+        let steps = 20000u32;
+        let ds = dist / (steps as f32);
+        let mut i = 0u32;
+        while i < steps {
+            let s = ((i as f32) + 0.5) * ds;
+            numeric += hp.density_at(origin[2] + dir[2] * s) * ds;
+            i += 1;
+        }
+        check(
+            near(analytic, numeric, 1e-4),
+            "analytic optical depth = numeric integral",
+        )?;
+        n += 1;
+        // Descending ray through the base, same oracle.
+        let dir_down = crate::raymarch::v_norm([0.0, 1.0, -0.3]);
+        let origin_up = [0.0, 0.0, 8.0];
+        let analytic = analytic_optical_depth(&hp, origin_up, dir_down, dist);
+        let mut numeric = 0.0f32;
+        let mut i = 0u32;
+        while i < steps {
+            let s = ((i as f32) + 0.5) * ds;
+            numeric += hp.density_at(origin_up[2] + dir_down[2] * s) * ds;
+            i += 1;
+        }
+        check(
+            near(analytic, numeric, 1e-4),
+            "analytic optical depth descending = numeric",
+        )?;
+        n += 1;
+        fi += 1;
+    }
+    check(
+        near(analytic_transmittance(&p, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0),
+             (-0.4f32).exp(), 1e-6),
+        "analytic T uniform = exp(-sigma d)",
+    )?;
+    n += 1;
+
+    // Local march: positive inscatter, additive blend
+    // leaves transmittance/depth bit-identical, volumetric
+    // opt-out and zero scattering are exact zeros.
+    let local = march_local_light(
+        &p, &point_light(), 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::None,
+    )?;
+    check(local.inscatter[0] > 0.0 && local.steps_taken == 16,
+        "local march inscatter positive, all steps taken")?;
+    n += 1;
+    let mut texel = FogTexel {
+        inscatter: [0.1, 0.2, 0.3],
+        transmittance: 0.42,
+        depth: 9.0,
+    };
+    add_to_fog_texel(&mut texel, &local);
+    check(
+        texel.transmittance == 0.42 && texel.depth == 9.0
+            && texel.inscatter[0] > 0.1,
+        "additive blend: T and depth untouched",
+    )?;
+    n += 1;
+    let mut off = point_light();
+    off.volumetric = false;
+    let local_off = march_local_light(
+        &p, &off, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::None,
+    )?;
+    check(local_off.inscatter[0] == 0.0, "volumetric opt-out exact zero")?;
+    n += 1;
+    let mut dim = point_light();
+    dim.volumetric_scattering = 0.2;
+    let local_dim = march_local_light(
+        &p, &dim, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::None,
+    )?;
+    check(
+        near(local_dim.inscatter[0], local.inscatter[0] * 0.2, 1e-6),
+        "volumetric_scattering scales inscatter linearly",
+    )?;
+    n += 1;
+    // Linear falloff reaches exactly 0 at range; inverse
+    // square does not (shape difference is real).
+    let mut lin = point_light();
+    lin.falloff = LocalFalloff::Linear;
+    let local_lin = march_local_light(
+        &p, &lin, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::None,
+    )?;
+    check(local_lin.inscatter[0] > 0.0 && local_lin.inscatter[0] != local.inscatter[0],
+        "linear falloff differs from inverse-square")?;
+    n += 1;
+
+    // Local + main equivalence: main march with the point
+    // light vs main march without it plus the local pass
+    // (same total steps over the lit interval is not
+    // required; 64 local steps vs 128 main steps must agree
+    // to discretisation tolerance, proving the analytic-T
+    // weighting matches the recursive march).
+    let mut mp = p;
+    mp.steps = 128;
+    // Light offset from the ray so 1/d^2 is not singular
+    // on it (on-axis the two step grids discretise the
+    // singularity differently, which is a sampling
+    // difference, not a weighting difference).
+    let with = [FogLight::Point {
+        position: [4.0, 10.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 100.0,
+        volumetric: true,
+    }];
+    let main_with = march(&mp, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 30.0, &with, &[], 0.5);
+    let main_without = march(&mp, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 30.0, &[], &[], 0.5);
+    let mut dense = point_light();
+    dense.position = [4.0, 10.0, 0.0];
+    dense.local_steps = 64;
+    dense.range = 30.0;
+    let local_dense = march_local_light(
+        &mp, &dense, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        30.0, 0.5, &LocalShadow::None,
+    )?;
+    let split = main_without.inscatter[0] + local_dense.inscatter[0];
+    check(
+        near(split, main_with.inscatter[0], main_with.inscatter[0] * 0.02),
+        "main+local split = main all-lights within 2%",
+    )?;
+    n += 1;
+
+    // Analytic occluder shadow: a wall between sample and
+    // light kills the local inscatter.
+    let wall = [Aabb { min: [-5.0, 7.0, -5.0], max: [5.0, 8.0, 5.0] }];
+    let shadowed = march_local_light(
+        &p, &point_light(), 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::Analytic(&wall),
+    )?;
+    // Samples past the wall (near/past the light) stay
+    // lit and dominate 1/d^2, so the assertion is a strict
+    // reduction, not a halving.
+    check(
+        shadowed.inscatter[0] > 0.0
+            && shadowed.inscatter[0] < local.inscatter[0],
+        "analytic occluder shadows local march",
+    )?;
+    n += 1;
+
+    // --- Shadow atlas ---
+    // Spiral offsets: unit radius, distinct per step,
+    // golden-angle spacing.
+    let mut ok = true;
+    let mut i = 0u32;
+    while i < 32 {
+        let o = spiral_offset(i);
+        if !near((o[0] * o[0] + o[1] * o[1]).sqrt(), SPIRAL_RADIUS_TEXELS, 1e-5) {
+            ok = false;
+        }
+        if i > 0 {
+            let prev = spiral_offset(i - 1);
+            if o == prev {
+                ok = false;
+            }
+        }
+        i += 1;
+    }
+    check(ok, "spiral offsets unit radius, distinct per step")?;
+    n += 1;
+    check(GOLDEN_ANGLE == 2.39996, "golden angle constant pinned")?;
+    n += 1;
+
+    // Atlas tap: clear depth = lit, nearer stored depth =
+    // shadowed, intensity mixes, outside frustum = lit,
+    // size mismatch and bad slot are loud.
+    let atlas = ShadowAtlas { width: 8, height: 8, bias: 0.001, shadow_intensity: 1.0 };
+    let slot = AtlasSlot { x: 0, y: 0, width: 4, height: 4 };
+    let clear = vec![1.0f32; 64];
+    check(
+        atlas.sample_single_tap(&clear, &slot, [0.5, 0.5], 0.5, 0)? == 1.0,
+        "atlas clear depth lit",
+    )?;
+    n += 1;
+    let blocked = vec![0.25f32; 64];
+    check(
+        atlas.sample_single_tap(&blocked, &slot, [0.5, 0.5], 0.5, 0)? == 0.0,
+        "atlas nearer depth shadows",
+    )?;
+    n += 1;
+    let half = ShadowAtlas { shadow_intensity: 0.5, ..atlas };
+    check(
+        half.sample_single_tap(&blocked, &slot, [0.5, 0.5], 0.5, 0)? == 0.5,
+        "shadow intensity mixes visibility",
+    )?;
+    n += 1;
+    check(
+        atlas.sample_single_tap(&blocked, &slot, [1.5, 0.5], 0.5, 0)? == 1.0,
+        "outside slot frustum fully lit",
+    )?;
+    n += 1;
+    check(
+        atlas.sample_single_tap(&clear[..32], &slot, [0.5, 0.5], 0.5, 0).is_err(),
+        "atlas depth size mismatch loud",
+    )?;
+    n += 1;
+    let escape = AtlasSlot { x: 6, y: 0, width: 4, height: 4 };
+    check(
+        atlas.sample_single_tap(&clear, &escape, [0.5, 0.5], 0.5, 0).is_err(),
+        "slot escaping atlas loud",
+    )?;
+    n += 1;
+
+    // Slot isolation + spiral averaging: left slot fully
+    // shadowed, right slot clear; taps at the left slot's
+    // right edge never read the right slot at any step,
+    // and a half-texel checkerboard averages toward 0.5
+    // over 32 spiral steps instead of pinning one texel.
+    let mut depths = vec![1.0f32; 64];
+    let mut y = 0usize;
+    while y < 4 {
+        let mut x = 0usize;
+        while x < 4 {
+            depths[y * 8 + x] = 0.0;
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut ok = true;
+    let mut step = 0u32;
+    while step < 32 {
+        if atlas.sample_single_tap(&depths, &slot, [0.99, 0.5], 0.5, step)? != 0.0 {
+            ok = false;
+        }
+        step += 1;
+    }
+    check(ok, "spiral tap never bleeds into neighbouring slot")?;
+    n += 1;
+    let mut checker = vec![1.0f32; 64];
+    let mut y = 0usize;
+    while y < 8 {
+        let mut x = 0usize;
+        while x < 8 {
+            if (x + y) % 2 == 0 {
+                checker[y * 8 + x] = 0.0;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let big_slot = AtlasSlot { x: 0, y: 0, width: 8, height: 8 };
+    let mut sum = 0.0f32;
+    let mut step = 0u32;
+    while step < 32 {
+        sum += atlas.sample_single_tap(&checker, &big_slot, [0.5, 0.5], 0.5, step)?;
+        step += 1;
+    }
+    let mean = sum / 32.0;
+    check(mean > 0.25 && mean < 0.75,
+        "spiral steps average checkerboard texels")?;
+    n += 1;
+
+    // Projection: identity view-proj maps origin to slot
+    // centre depth 0; behind (w <= 0) is None.
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    check(
+        matches!(project_view_proj(&identity, [0.0, 0.0, 0.5]),
+                 Some((uv, d)) if near(uv[0], 0.5, 1e-6) && near(d, 0.5, 1e-6)),
+        "identity projection centre",
+    )?;
+    n += 1;
+    check(project_view_proj(&identity, [2.0, 0.0, 0.5]).is_none(),
+        "outside shadow frustum None")?;
+    n += 1;
+
+    // Cascades: selection, clamp, loud splits.
+    check(select_cascade(5.0, &[10.0, 30.0, 100.0])? == 0, "cascade near")?;
+    n += 1;
+    check(select_cascade(50.0, &[10.0, 30.0, 100.0])? == 2, "cascade far")?;
+    n += 1;
+    check(select_cascade(500.0, &[10.0, 30.0, 100.0])? == 2, "cascade clamps last")?;
+    n += 1;
+    check(select_cascade(5.0, &[]).is_err(), "empty cascade splits loud")?;
+    n += 1;
+    check(select_cascade(5.0, &[30.0, 10.0]).is_err(), "non-ascending splits loud")?;
+    n += 1;
+
+    // Omni faces: six axis directions land on six faces at
+    // slot centre; normalised depth clamps at range.
+    let axes = [
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+    ];
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < 6 {
+        let (face, uv) = omni_face_uv(axes[i])?;
+        if face != i as u32 || !near(uv[0], 0.5, 1e-6) || !near(uv[1], 0.5, 1e-6) {
+            ok = false;
+        }
+        i += 1;
+    }
+    check(ok, "omni axis directions -> six faces centre")?;
+    n += 1;
+    check(omni_face_uv([0.0, 0.0, 0.0]).is_err(), "omni zero direction loud")?;
+    n += 1;
+    check(near(omni_ref_depth(2.5, 5.0)?, 0.5, 1e-6)
+        && omni_ref_depth(9.0, 5.0)? == 1.0,
+        "omni normalised depth + clamp")?;
+    n += 1;
+
+    // Atlas-shadowed local march: spot through a fully
+    // blocked atlas slot contributes exactly 0; clear
+    // atlas matches the unshadowed march.
+    let spot = spot_light();
+    let atlas16 = ShadowAtlas { width: 16, height: 16, bias: 0.001, shadow_intensity: 1.0 };
+    let slot16 = AtlasSlot { x: 0, y: 0, width: 16, height: 16 };
+    // View-proj mapping world y in [0,10] to depth [0,1],
+    // x/z centred: depth = 1 - y/10 (nearer light = larger
+    // stored depth convention of this synthetic slot).
+    let vp: [f32; 16] = [
+        0.1, 0.0, 0.0, 0.0,
+        0.0, 0.0, -0.1, 0.0,
+        0.0, 0.1, 0.0, 0.0,
+        0.0, 0.0, 1.0, 1.0,
+    ];
+    let blocked16 = vec![0.0f32; 256];
+    let clear16 = vec![1.0f32; 256];
+    let unshadowed = march_local_light(
+        &p, &spot, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5, &LocalShadow::None,
+    )?;
+    let atlas_blocked = march_local_light(
+        &p, &spot, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5,
+        &LocalShadow::AtlasProjected {
+            atlas: &atlas16, depths: &blocked16, slot: slot16, view_proj: vp,
+        },
+    )?;
+    let atlas_clear = march_local_light(
+        &p, &spot, 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5,
+        &LocalShadow::AtlasProjected {
+            atlas: &atlas16, depths: &clear16, slot: slot16, view_proj: vp,
+        },
+    )?;
+    check(unshadowed.inscatter[0] > 0.0, "spot local march positive")?;
+    n += 1;
+    check(atlas_blocked.inscatter[0] == 0.0,
+        "blocked atlas slot kills spot inscatter exactly")?;
+    n += 1;
+    check(near(atlas_clear.inscatter[0], unshadowed.inscatter[0], 1e-6),
+        "clear atlas = unshadowed march")?;
+    n += 1;
+
+    // Omni atlas march: blocked faces kill, clear matches.
+    let slots = [AtlasSlot { x: 0, y: 0, width: 16, height: 16 }; 6];
+    let omni_blocked = march_local_light(
+        &p, &point_light(), 1.0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+        100.0, 0.5,
+        &LocalShadow::AtlasOmni { atlas: &atlas16, depths: &blocked16, slots },
+    )?;
+    check(omni_blocked.inscatter[0] == 0.0,
+        "blocked omni atlas kills point inscatter exactly")?;
+    n += 1;
+
+    Ok(n)
+}

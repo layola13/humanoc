@@ -253,17 +253,45 @@ let () =
      && contains glsl_r "Glossy is BLOCKED"
      && contains wgsl_r "Glossy is BLOCKED")
     "";
+  (* Local-light + shadow atlas shader pair parity with
+     local_light.rt/shadow_atlas.rt: golden angle, spiral
+     tap, analytic transmittance, additive alpha 0. *)
+  let glsl_l =
+    read_file (crate ^ "/shaders/volumetric_fog_local.frag.glsl")
+  in
+  let wgsl_l =
+    read_file (crate ^ "/shaders/volumetric_fog_local.wgsl")
+  in
+  let local_src =
+    read_file (crate ^ "/src/local_light.rt")
+    ^ read_file (crate ^ "/src/shadow_atlas.rt")
+  in
+  List.iter
+    (fun token ->
+      check ("local parity " ^ token)
+        (contains glsl_l token && contains wgsl_l token
+         && contains local_src token)
+        "")
+    [ "2.39996"; "spiral_offset"; "analytic_transmittance";
+      "ray_light_interval"; "volumetric_scattering" ];
+  check "local shaders additive alpha 0 (T untouched)"
+    (contains glsl_l "vec4(inscatter, 0.0)"
+     && contains wgsl_l "vec4<f32>(inscatter, 0.0)")
+    "";
   (* House rules inside the new crate *)
   let files =
     [ "src/params.rt"; "src/raymarch.rt"; "src/upsample.rt";
-      "src/reflection.rt";
+      "src/reflection.rt"; "src/local_light.rt";
+      "src/local_selftest.rt"; "src/shadow_atlas.rt";
       "src/probe.rt"; "src/selftest.rt"; "src/lib.rt"; "src/main.rt";
       "shaders/volumetric_fog_march.frag.glsl";
       "shaders/volumetric_fog_composite.frag.glsl";
       "shaders/volumetric_fog_reflection.frag.glsl";
+      "shaders/volumetric_fog_local.frag.glsl";
       "shaders/volumetric_fog_march.wgsl";
       "shaders/volumetric_fog_composite.wgsl";
-      "shaders/volumetric_fog_reflection.wgsl"; "probe.ml" ]
+      "shaders/volumetric_fog_reflection.wgsl";
+      "shaders/volumetric_fog_local.wgsl"; "probe.ml" ]
   in
   List.iter
     (fun f ->

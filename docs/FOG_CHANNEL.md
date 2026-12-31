@@ -377,3 +377,61 @@ effective=30、fogged 0.417351 = 解析式 over 30 且
 程长近似不实现成真步进，待 bob 路径长度/AOV 面。
 CPU/GPU 参考帧不进 preview/台账，bob 仍表面/反射
 唯一验收真相。
+
+## 12. per-light quad + shadow atlas 实现状态（2026-12-31 线5）
+
+§5 局部灯 pass 与 §3 遮挡契约落地为契约 + Rattle CPU
+参考 + GLSL/WGSL 双 shader 登记（只学 PlayCanvas 方法、
+不抄代码，PLAYCANVAS_FOG_ANALYSIS §3.4/3.5）：
+
+- `crates/hb_volumetric_fog/src/local_light.rt`：每盏
+  omni/spot 一个屏幕包围 quad（包围球投影、切线界、
+  成本随 quad 面积）、射线先与包围球求交再 spot 锥面
+  二次方程 + 轴向 slab 裁区间（每步落在被照体积内）、
+  单独 march **只加 inscatter 不动 T**（结果类型无
+  transmittance 字段、加色混合 alpha 不变自测钉死）、
+  相机→样本衰减用高度雾光学深度闭式积分的解析
+  transmittance（均匀/bob base=0/PlayCanvas base>0
+  三形对数值积分 1e-4 内）、localSteps 2..=64 默认 12
+  （shafts 形 32）、逐灯 volumetricScattering、linear/
+  inverse-square 两种 falloff。主+局部拆分与主 pass
+  全灯 march 对拍 2% 内（解析 T 加权与递推 march
+  同式证据）。
+- `crates/hb_volumetric_fog/src/shadow_atlas.rt`：
+  shadow atlas 单 tap 契约——每步恰一 tap、tap 位置按
+  步序在半径 1 texel 螺旋上偏移（黄金角 2.39996
+  rad/步，平均阴影 texel 沿光束挤压条纹）、偏移钳在
+  本灯 slot 内不串邻 slot、无 normal offset（雾无
+  法线）、bias + shadowIntensity 折叠；slot 三形：
+  方向光级联（view depth 选级联、splits 全表先校验）、
+  spot 透视投影、omni 立方体面（面序/uv 契约钉死）+
+  归一化距离深度。CPU 参考最近 texel 单 tap，shader
+  比较采样器同偏移/同钳制（硬件 PCF 软化差异登记）。
+- shader 登记：`shaders/volumetric_fog_local.{frag.glsl,
+  wgsl}`（bounding quad draw、additive ONE/ONE、alpha
+  写 0、atlas slot 变换 + 螺旋单 tap、解析 T、锥裁
+  区间），hb_gpu `fog_shaders.rt` registry 6→8 条、
+  `fog_selftest.rt` 黄金角/atlas slot 变异负向探针；
+  registry 独立根实跑 8/8（fog_main 全根编译被他线
+  fog_scene 在途脏改挡住，登记不冒充全绿）。
+
+探针：`ocaml crates/hb_volumetric_fog/probe.ml` 自测
+118 项全过（含本节 local/atlas 检查：球/锥区间端点、
+quad 保守包含球影、解析 τ 对数值积分、螺旋单位半径
+且逐 step 不同、checkerboard atlas 32 步螺旋平均、
+slot 隔离、blocked atlas 精确杀 inscatter、clear
+atlas = 无阴影 march、加色不动 T/depth、越界全 loud）。
+
+残余 blocked（如实登记）：**GPU 真跑未落**——本机无
+glslang/WGSL 编译器（实测无），local shader 未编译；
+手写 SPIR-V 形需 atlas 纹理 + 比较采样 descriptor +
+additive pipeline + bounding quad draw，且 hb_gpu 集成
+文件（lib/probe_main/fog_scene/fog_spirv）他线在途
+脏改、本线不碰。验收形定版：SwiftShader
+`hb_gpu_probe --fog-local` 合成场景（半 slot 遮挡的
+spot + 包围 quad），readback 断言 quad 内亮半 > 遮挡
+半、quad 外 = 主 pass 原值、alpha/T 通道不变、无 ICD
+loud BLOCKED exit 3；帧不进 preview/台账。omni cube
+atlas 的 shader 形与 atlas 生产者（阴影渲染 pass）
+同属此残余，CPU 契约已钉。bob 仍表面/反射唯一验收
+真相，GPU/CPU 雾帧不进相似度台账。

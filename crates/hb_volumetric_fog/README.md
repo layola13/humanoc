@@ -188,3 +188,24 @@ albedo·(1−exp(−σ·30)) 且 <0.49 未截断渐近（截断外
 不宣称）。另有 d2 单调/T 下降、HG 随反射方向
 （前向 inscatter > 背向 4×）、环境段、非单位方向/
 负 d2/负命中/weight>1/glossy 全部大声拒绝探针。
+
+## per-light quad + shadow atlas（线5，2026-12-31）
+
+FOG_CHANNEL §5 局部灯 pass + §3 遮挡契约落地（方法学
+PlayCanvas、不抄代码，分析见 PLAYCANVAS_FOG_ANALYSIS
+§3.4/3.5）：`src/local_light.rt` 每盏 omni/spot 包围
+quad 单独 march（球求交 + spot 锥二次方程/轴向 slab
+裁区间、只加 inscatter 不动 T、解析 transmittance
+加权、localSteps 2..=64 默认 12、逐灯
+volumetricScattering、linear/inverse-square falloff）；
+`src/shadow_atlas.rt` 单 tap 螺旋偏移（黄金角
+2.39996、半径 1 texel、slot 内钳制、无 normal
+offset、级联/spot 投影/omni 立方体面+归一化深度三
+形）；`shaders/volumetric_fog_local.*` 双 shader 登记
+（bounding quad draw、additive ONE/ONE、alpha 0），
+hb_gpu registry 6→8 + 变异负向探针。实测
+`ocaml crates/hb_volumetric_fog/probe.ml` 自测 118 项
+全过、local parity 全过、registry 独立根 8/8。
+GPU 真跑 blocked：无 shader 编译器、hb_gpu 集成文件
+他线在途；验收形与残余见 FOG_CHANNEL §12。bob 仍
+唯一验收真相，雾帧不进 preview/台账。

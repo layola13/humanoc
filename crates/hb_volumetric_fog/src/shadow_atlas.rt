@@ -1,0 +1,294 @@
+// Shadow atlas single-tap contract + CPU reference
+// (line 5, 2026-12-31; design docs/FOG_CHANNEL.md sections
+// 3/5, method after PlayCanvas volumetric fog as analysed
+// in docs/PLAYCANVAS_FOG_ANALYSIS.md section 3.5 -- method
+// learned, no upstream code copied).
+//
+// The fog march has no surface normal, so there is no
+// normal-offset bias: each march step takes exactly ONE
+// atlas tap. The tap position is offset per step on a
+// radius-1-texel spiral (golden angle 2.39996 rad/step):
+// marching along a light shaft, consecutive samples project
+// to nearly the same shadow texel, and without the offset
+// the texel grid is squeezed into hard banding stripes
+// along the beam; the spiral makes the steps average the
+// grid instead. This is the key shaft-cleanliness trick and
+// it is mandatory in the channel design, not an option.
+//
+// Slot forms (one atlas, three projections):
+// - DirectionalCascade: orthographic view-projection per
+//   cascade, cascade chosen by sample view depth.
+// - SpotPerspective: perspective view-projection into the
+//   spot's slot; reference depth is projected z in [0,1].
+// - OmniCubeFace: six slots, face + uv from the sample
+//   direction relative to the light, reference depth is
+//   normalised distance distance/range in [0,1].
+// A tap never bleeds into a neighbouring slot: the spiral
+// offset is clamped inside the slot's texel rect.
+//
+// CPU reference vs shader: this file samples a CPU depth
+// slice with nearest-texel single tap; the GLSL/WGSL local
+// shaders (../shaders/volumetric_fog_local.*) take the same
+// single tap through a comparison sampler with the same
+// spiral offset, slot clamp and bias/intensity folding.
+// Hardware linear PCF would soften the single tap further;
+// that difference is registered, the tap count is not.
+// bob stays the surface/reflection acceptance truth; atlas
+// visibility here only shapes preview fog inscatter.
+
+use crate::params::{fog_err, FogResult};
+
+/// Golden angle, radians per march step (channel design
+/// constant; identical literal in both local shaders,
+/// parity-checked by probe.ml and the hb_gpu registry).
+pub const GOLDEN_ANGLE: f32 = 2.39996;
+/// Spiral radius in shadow texels.
+pub const SPIRAL_RADIUS_TEXELS: f32 = 1.0;
+/// Atlas dimension cap: PlayCanvas shafts uses 4096; the
+/// contract refuses larger loudly instead of assuming a
+/// texture-size surface the GPU backend has not proven.
+pub const ATLAS_MAX_DIM: u32 = 8192;
+
+/// Spiral tap offset in texels for march step `step`:
+/// radius SPIRAL_RADIUS_TEXELS, angle step * GOLDEN_ANGLE.
+/// Step 0 is (+1, 0); consecutive steps are never the same
+/// offset, which is what averages the texel grid.
+pub fn spiral_offset(step: u32) -> [f32; 2] {
+    let a = (step as f32) * GOLDEN_ANGLE;
+    [
+        SPIRAL_RADIUS_TEXELS * a.cos(),
+        SPIRAL_RADIUS_TEXELS * a.sin(),
+    ]
+}
+
+/// One atlas slot: a texel rect inside the atlas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasSlot {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl AtlasSlot {
+    pub fn validate(&self, atlas_width: u32, atlas_height: u32) -> FogResult<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(fog_err("shadow atlas slot must be non-empty"));
+        }
+        if self.x + self.width > atlas_width
+            || self.y + self.height > atlas_height
+        {
+            return Err(fog_err("shadow atlas slot escapes the atlas"));
+        }
+        Ok(())
+    }
+}
+
+/// Which projection a slot holds. The march only ever sees
+/// (slot, uv01, reference depth); the kind records how the
+/// caller produced them so misuse is loud, not silent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AtlasKind {
+    DirectionalCascade { cascade: u32 },
+    SpotPerspective,
+    OmniCubeFace { face: u32 },
+}
+
+/// Atlas geometry + tap policy. Depth data is supplied per
+/// sample as a slice (row-major, atlas_width*atlas_height,
+/// values in [0,1], 1 = far/clear) so the CPU reference
+/// owns no texture lifetime; the GPU form binds the same
+/// layout as a depth texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowAtlas {
+    pub width: u32,
+    pub height: u32,
+    /// Reference-depth bias subtracted before comparison.
+    /// No normal offset exists on this path (fog samples
+    /// have no normal); bias is the only acne control.
+    pub bias: f32,
+    /// 0 = shadows ignored (fully lit), 1 = full shadow.
+    pub shadow_intensity: f32,
+}
+
+impl ShadowAtlas {
+    pub fn validate(&self) -> FogResult<()> {
+        if self.width == 0 || self.height == 0
+            || self.width > ATLAS_MAX_DIM || self.height > ATLAS_MAX_DIM
+        {
+            return Err(fog_err("shadow atlas dimensions out of range"));
+        }
+        if !self.bias.is_finite() || self.bias < 0.0 || self.bias > 0.1 {
+            return Err(fog_err("shadow atlas bias must be in [0, 0.1]"));
+        }
+        if !self.shadow_intensity.is_finite()
+            || self.shadow_intensity < 0.0 || self.shadow_intensity > 1.0
+        {
+            return Err(fog_err("shadow atlas intensity must be in [0, 1]"));
+        }
+        Ok(())
+    }
+
+    /// One tap. `uv` is slot-local [0,1]^2, `ref_depth` the
+    /// sample's projected/normalised depth in [0,1], `step`
+    /// the march step index driving the spiral offset.
+    /// Outside the slot frustum (uv or ref_depth outside
+    /// [0,1]) the sample is fully lit, matching the march
+    /// shader's outside-shadow-frustum rule. Returns
+    /// visibility in [1-intensity, 1].
+    pub fn sample_single_tap(
+        &self,
+        depths: &[f32],
+        slot: &AtlasSlot,
+        uv: [f32; 2],
+        ref_depth: f32,
+        step: u32,
+    ) -> FogResult<f32> {
+        self.validate()?;
+        slot.validate(self.width, self.height)?;
+        if depths.len() != (self.width as usize) * (self.height as usize) {
+            return Err(fog_err("shadow atlas depth slice size mismatch"));
+        }
+        if !uv[0].is_finite() || !uv[1].is_finite() || !ref_depth.is_finite() {
+            return Err(fog_err("shadow atlas tap coordinates must be finite"));
+        }
+        if uv[0] < 0.0 || uv[0] > 1.0 || uv[1] < 0.0 || uv[1] > 1.0
+            || ref_depth < 0.0 || ref_depth > 1.0
+        {
+            return Ok(1.0);
+        }
+        // Slot-local texel position plus spiral offset,
+        // clamped inside the slot so a tap at the slot edge
+        // can never read a neighbouring light's shadow.
+        let off = spiral_offset(step);
+        let tx = uv[0] * (slot.width as f32) + off[0];
+        let ty = uv[1] * (slot.height as f32) + off[1];
+        let ix = clamp_texel(tx, slot.width);
+        let iy = clamp_texel(ty, slot.height);
+        let stored = depths[((slot.y + iy) * self.width + slot.x + ix) as usize];
+        if !stored.is_finite() || stored < 0.0 || stored > 1.0 {
+            return Err(fog_err("shadow atlas stored depth out of [0, 1]"));
+        }
+        let lit = if ref_depth - self.bias <= stored { 1.0 } else { 0.0 };
+        Ok(1.0 - self.shadow_intensity + self.shadow_intensity * lit)
+    }
+}
+
+fn clamp_texel(t: f32, extent: u32) -> u32 {
+    if t <= 0.0 {
+        0
+    } else if t >= extent as f32 {
+        extent - 1
+    } else {
+        t as u32
+    }
+}
+
+/// Project a world point through a column-major view-proj
+/// (GLSL mat4 / WGSL mat4x4 memory order, same as the march
+/// uniform's shadow_view_proj). Returns slot-local
+/// (uv, depth01), or None behind the light / outside the
+/// frustum, which the caller treats as fully lit.
+pub fn project_view_proj(
+    view_proj: &[f32; 16],
+    point: [f32; 3],
+) -> Option<([f32; 2], f32)> {
+    let m = view_proj;
+    let cx = m[0] * point[0] + m[4] * point[1] + m[8] * point[2] + m[12];
+    let cy = m[1] * point[0] + m[5] * point[1] + m[9] * point[2] + m[13];
+    let cz = m[2] * point[0] + m[6] * point[1] + m[10] * point[2] + m[14];
+    let cw = m[3] * point[0] + m[7] * point[1] + m[11] * point[2] + m[15];
+    if !(cw > 0.0) || !cx.is_finite() || !cy.is_finite() || !cz.is_finite() {
+        return None;
+    }
+    let uv = [cx / cw * 0.5 + 0.5, cy / cw * 0.5 + 0.5];
+    let depth = cz / cw;
+    if uv[0] < 0.0 || uv[0] > 1.0 || uv[1] < 0.0 || uv[1] > 1.0
+        || depth < 0.0 || depth > 1.0
+    {
+        return None;
+    }
+    Some((uv, depth))
+}
+
+/// Cascade selection by view depth: `splits` are ascending
+/// far distances per cascade; returns the first cascade
+/// whose split covers `view_depth`, clamped to the last.
+/// Empty splits are loud (a directional light with cascades
+/// promised but none supplied must not silently unshadow).
+pub fn select_cascade(view_depth: f32, splits: &[f32]) -> FogResult<u32> {
+    if splits.is_empty() {
+        return Err(fog_err("shadow cascade splits must be non-empty"));
+    }
+    if !view_depth.is_finite() || view_depth < 0.0 {
+        return Err(fog_err("shadow cascade view depth must be >= 0"));
+    }
+    // Validate the whole table before selecting: a bad
+    // later split is loud even if an early cascade matches.
+    let mut i = 0usize;
+    while i < splits.len() {
+        if !splits[i].is_finite() || splits[i] <= 0.0
+            || (i > 0 && splits[i] <= splits[i - 1])
+        {
+            return Err(fog_err("shadow cascade splits must ascend from > 0"));
+        }
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < splits.len() {
+        if view_depth <= splits[i] {
+            return Ok(i as u32);
+        }
+        i += 1;
+    }
+    Ok((splits.len() - 1) as u32)
+}
+
+/// Omni cube face + slot-local uv for a direction from the
+/// light to the sample. Face order: 0 +x, 1 -x, 2 +y, 3 -y,
+/// 4 +z, 5 -z (z-up world; the atlas producer must render
+/// faces in this order with the same uv handedness -- the
+/// contract is pinned here, producer wiring is registered
+/// residual until a shadow-render pass exists).
+pub fn omni_face_uv(dir: [f32; 3]) -> FogResult<(u32, [f32; 2])> {
+    let ax = dir[0].abs();
+    let ay = dir[1].abs();
+    let az = dir[2].abs();
+    if !ax.is_finite() || !ay.is_finite() || !az.is_finite()
+        || (ax == 0.0 && ay == 0.0 && az == 0.0)
+    {
+        return Err(fog_err("omni shadow direction must be finite and non-zero"));
+    }
+    // (face, u numerator, v numerator, major axis magnitude)
+    let (face, u, v, ma) = if ax >= ay && ax >= az {
+        if dir[0] > 0.0 {
+            (0u32, -dir[1], dir[2], ax)
+        } else {
+            (1u32, dir[1], dir[2], ax)
+        }
+    } else if ay >= az {
+        if dir[1] > 0.0 {
+            (2u32, dir[0], dir[2], ay)
+        } else {
+            (3u32, -dir[0], dir[2], ay)
+        }
+    } else if dir[2] > 0.0 {
+        (4u32, dir[0], -dir[1], az)
+    } else {
+        (5u32, dir[0], dir[1], az)
+    };
+    Ok((face, [u / ma * 0.5 + 0.5, v / ma * 0.5 + 0.5]))
+}
+
+/// Omni reference depth: normalised distance, the depth
+/// the cube-face slots store. Beyond range clamps to 1
+/// (fully far); the march's range cutoff handles the rest.
+pub fn omni_ref_depth(distance: f32, range: f32) -> FogResult<f32> {
+    if !distance.is_finite() || distance < 0.0
+        || !range.is_finite() || range <= 0.0
+    {
+        return Err(fog_err("omni shadow distance/range out of range"));
+    }
+    let d = distance / range;
+    Ok(if d > 1.0 { 1.0 } else { d })
+}
