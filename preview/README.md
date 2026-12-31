@@ -6,10 +6,12 @@
 `png/<example>.png` 画廊图 290 张，有 `main.rt` 的例已全覆盖
 （`human_full` 以 `MPFB_DATA` 指向 mpfb2 CC0 数据跑 gen.ml +
 Extract 等价校验后本地 bob 1.4 真渲染单帧补齐，见下表）；
-平铺 `preview/<example>.png` 图 13 张
-（11 张为 png/ 已有例的重复，另 `human_full_a.png` /
-`human_full_b.png` 为线7 morph-fit 的 human_full A/B 对照图，
-非画廊例图、不计入 290）。预览图由 bob 真渲染生成，
+平铺 `preview/<example>.png` 图原 13 张，2026-12-31 线6
+清理后余 4 张（去留登记见下「画廊重建」段）：
+`human_full_a.png` / `human_full_b.png` 为线7 morph-fit 的
+human_full A/B 对照图，非画廊例图、不计入画廊计数；
+`human_expression.png` / `human_skin.png` 为 png/ 竖图
+重渲前的唯一 854×480 横图，暂留。预览图由 bob 真渲染生成，
 不是截图拼贴，也不是外部模型渲染。
 本轮补图来源：Action render-examples run 1–10 均被新 push
 取消、无 artifact 可下载回仓，故 67 张缺图为本地 bob 1.4
@@ -48,10 +50,22 @@ human_full/human_rig/human_skin/human_white）均已登记
 残余缺口登记：human 系 7 张 +
 clothing 共 8 张 png 为 640×800 竖图（余 284 张
 854×480），与横图口径不符、待重渲（本轮禁改 png）；
-平铺 preview/*.png 13 张中 11 张为 png/ 例图的过期
-重复（md5 全异）、human_full_a/b 为 A/B 对照非例图，
-本表 11 处旧平铺链接已改指 png/ 现行图，平铺旧图
-待清理线处置；gallery 模板两处失效链接待模板线修：
+平铺 preview/*.png 清理（2026-12-31 线6，逐张核
+md5/尺寸/提交日期/全仓引用）：删 9 张过期重复
+asset_web_asset、blend_graph、pan_camera_controller、
+pan_orbit_camera_cad、parenting、picking_simple_picking、
+reflection_probes、render_to_texture、
+rotate_environment_map——png/ 同名图均为更新的
+854×480 重渲（2026-12-30 午后至 12-31 相似度重做），
+本表与 gallery/index 引用早已指 png/、无平铺引用残留；
+保留 4 张：human_full_a/b 无 png/ 同名图、为线7
+morph-fit 唯一 A/B 对照（docs/tracks/line7-morph-fit.md
+引用，非画廊例图）；human_expression/human_skin 的
+png/ 同名图为 640×800 竖图且主体裁切（expression
+双头出画、skin 双臂出画），平铺图是唯一构图完整的
+854×480 横图（docs/tracks/line6-skin-morph.md 引用），
+待 png/ 横图重渲落地后再删平铺，不误删唯一横图。
+gallery 模板两处失效链接待模板线修：
 caption 的 `?model=<name>.glb`（preview/ 无 glb、
 gallery.html 不处理该参数）与 fail 例的
 `../examples_logs/<name>.export.log`（目录不存在），
