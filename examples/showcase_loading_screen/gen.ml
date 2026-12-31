@@ -56,6 +56,6 @@ let () =
   Hb_geometry.cylinder_scene "ground.glb" (-1.9, 0., -0.06) 1.7 0.12 24;
   Hb_geometry.box_scene "loading_track.glb" (0., -0.4, -0.75) (5.6, 0.18, 0.34) 0.;
   Hb_geometry.box_scene "loading_fill.glb" (-1.05, -0.52, -0.75) (3.5, 0.1, 0.22) 0.;
-  Stroke_scene.text "lbl" (-1.32, -0.7, -1.55) (0.3, 0., 0.) (0., 0., 0.3)
+  Stroke_scene.text "lbl" (-0.86, -0.7, -1.55) (0.19, 0., 0.) (0., 0., 0.3)
     (0.3 *. 0.16) "LOADING";
   print_endline "showcase_loading_screen: Fox+FlightHelmet true assets + diagram parts ready"
