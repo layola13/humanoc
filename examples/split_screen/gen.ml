@@ -1,292 +1,515 @@
 (* Bevy examples/3d/split_screen.rs -> GLB parts (MIT/Apache
-   upstream). Semantics copied: Plane3d 100x100 green
-   srgb(0.3,0.5,0.3) at origin; DirectionalLight
-   (euler ZYX 0,1,-PI/4, shadows, 2 cascades) and the
-   Player 1 Camera3d (0,200,-150)->origin live in
-   split_screen.humanoc.
-   BLOCKED / approximation (registered, not faked):
-   - SPLIT SCREEN ITSELF: four Camera3d (Player 1
-     (0,200,-150), Player 2 (150,150,50), Player 3
-     (100,150,-150), Player 4 (-100,80,150), all
-     ->origin, order 0..3) each with a half-window
-     Viewport quadrant, resized on WindowResized. The
-     .humanoc project form has exactly one camera= line
-     (a second is a loud duplicate-key error) and bob
-     eval is one camera / full frame per pipe: no
-     viewport surface. Only Player 1's view is rendered
-     full-frame; the other three cameras are registered
-     here, not composited or faked.
-   - Fox.glb (animated, CC-BY PixelMannen/Asobo):
-     2026-12-31 asset audit B rechecked -- true Fox load
-     exists (mirror preset=gltf) but per-quadrant true
-     fox needs viewport compositing (blocked above);
-     quadrant panels hold projected silhouettes (below).
-     Skeletal animation blocked. Procedural fox from
-     boxes (orange body/head/ears/tail, white snout and
-     tail tip, dark legs; ~80 long, ~41 tall on the
-     100x100 plane, matching the upstream model's huge
-     scale) holds the origin pose; it is NOT the asset.
-   - Feathers UI (Player N labels, </> rotate buttons,
-     UiTargetCamera, rotate_around +-0.1 rad): UI is
-     excluded per AGENTS.md; interaction blocked.
-   Bevy y-up -> bob z-up: (x,y,z) -> (x,-z,y); fox parts
-   below are scene coords directly, body along x with
-   head toward +x (the asset's spine runs along +x, so
-   Player 1 sees the side profile). Plane gets 0.5
-   thickness, top at z=0.
-   Parts are GLB (AGENTS.md default, not OBJ) via
-   tools/hb_geometry.ml (hb_geometry); run with cwd = this directory;
-   generated .glb parts are gitignored. *)
-#use "../../tools/hb_geometry.ml";;
+   upstream). Upstream: 100x100 green plane, true Fox.glb,
+   DirectionalLight euler ZYX(0,1,-PI/4), four Camera3d
+   Player1 (0,200,-150) Player2 (150,150,50) Player3
+   (100,150,-150) Player4 (-100,80,150), all ->origin
+   fov45, each half-window Viewport quadrant (P1 TL, P2 TR,
+   P3 BL, P4 BR), Feathers UI labels/buttons excluded.
+   Line7 residual redo 2026-12-31: TRUE Fox geometry
+   projection compensation. True viewport compositing is
+   BLOCKED (one camera= line, bob one camera/frame,
+   registered not faked), so gen.ml fetches the pinned
+   Fox.glb (size+md5, never committed), skins its 1728
+   vertices in OCaml (node TRS hierarchy + inverse bind
+   matrices + joints/weights, bind pose), samples the
+   embedded base-colour texture per triangle, projects
+   every triangle through each player camera exactly,
+   clips to the quadrant, and unprojects through the
+   main camera (Player1) onto depth-layered panels, so
+   each quadrant footprint is the true Fox silhouette/
+   colours from that player's viewpoint. Flat neon
+   colours = texture colour x directional shade,
+   quantised/grouped into parts. Skeletal animation
+   (run cycle) blocked: bind pose snapshot.
+   Bevy y-up -> bob z-up (x,y,z)->(x,-z,y); main camera
+   bob (0,150,200). Run cwd = this directory. *)
 #use "../../tools/glb.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 
-let box name centre size = Hb_geometry.box_scene (name ^ ".glb") centre size 0.
-
-(* Quadrant panels (2026-12-30 similarity redo): one camera
-   in the project form, so the four half-window viewports are
-   approximated as picture-in-picture panels facing the
-   Player 1 camera, each holding a miniature green-plane +
-   fox replica at that player's facing/scale (camera_sub_view
-   precedent). Registered approximation, not true viewport
-   compositing. Camera C=(0,150,200) looking at origin;
-   panel coords are at 160 units in front (half-height
-   66.3, half-width 117.9 at fov 45 / 854x480), placed
-   at half scale / 80 units by panel_point. *)
 type vec = float * float * float
-let add (a,b,c) (d,e,f) : vec = (a+.d, b+.e, c+.f)
-let scale s (a,b,c) : vec = (s*.a, s*.b, s*.c)
-let cross (a,b,c) (d,e,f) : vec =
-  ((b*.f)-.(c*.e), (c*.d)-.(a*.f), (a*.e)-.(b*.d))
+
+let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
+let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
+let scale s (a, b, c) : vec = (s *. a, s *. b, s *. c)
+let dot (a, b, c) (d, e, f) = (a *. d) +. (b *. e) +. (c *. f)
+let cross (a, b, c) (d, e, f) : vec =
+  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
 let norm v =
-  let (a,b,c) = v in
-  let l = sqrt ((a*.a)+.(b*.b)+.(c*.c)) in
-  scale (1. /. l) v
+  let l = sqrt (dot v v) in
+  if l = 0. then (0., 0., 0.) else scale (1. /. l) v
 
-let cam : vec = (0., 150., 200.)
-let fwd = norm (0., -150., -200.)
-let right = norm (cross fwd (0., 0., 1.))
-let up = cross right fwd
+(* --- minimal JSON parser (Fox.glb JSON chunk) --- *)
+type json =
+  | JNull | JBool of bool | JNum of float | JStr of string
+  | JArr of json list | JObj of (string * json) list
 
-let panel_point x y z =
-  add cam
-    (add (scale (80. +. (0.5 *. z)) fwd)
-       (add (scale (0.5 *. x) right) (scale (0.5 *. y) up)))
-
-let write_box_basis name centre (sx, sy, sz) =
-  let (cx, cy, cz) = centre in
-  let corner dx dy dz =
-    panel_point (cx +. dx) (cy +. dy) (cz +. dz) in
-  let hx = sx /. 2. and hy = sy /. 2. and hz = sz /. 2. in
-  let faces =
-    [ ((0.,0.,-1.), [(-.hx,-.hy,-.hz); (hx,-.hy,-.hz); (hx,hy,-.hz); (-.hx,hy,-.hz)]);
-      ((0.,0.,1.), [(hx,-.hy,hz); (-.hx,-.hy,hz); (-.hx,hy,hz); (hx,hy,hz)]);
-      ((-1.,0.,0.), [(-.hx,-.hy,hz); (-.hx,-.hy,-.hz); (-.hx,hy,-.hz); (-.hx,hy,hz)]);
-      ((1.,0.,0.), [(hx,-.hy,-.hz); (hx,-.hy,hz); (hx,hy,hz); (hx,hy,-.hz)]);
-      ((0.,-1.,0.), [(-.hx,-.hy,hz); (hx,-.hy,hz); (hx,-.hy,-.hz); (-.hx,-.hy,-.hz)]);
-      ((0.,1.,0.), [(-.hx,hy,-.hz); (hx,hy,-.hz); (hx,hy,hz); (-.hx,hy,hz)]) ]
+let parse_json s =
+  let i = ref 0 in
+  let n = String.length s in
+  let ws () =
+    while !i < n
+          && (s.[!i] = ' ' || s.[!i] = '\n' || s.[!i] = '\t'
+              || s.[!i] = '\r')
+    do incr i done
   in
-  let verts = ref [] and tris = ref [] and next = ref 0 in
-  List.iter
-    (fun ((nx, ny, nz), quad) ->
-      let n =
-        add (scale nx right) (add (scale ny up) (scale nz fwd)) in
-      verts :=
-        !verts
-        @ List.map (fun (dx, dy, dz) -> (corner dx dy dz, n)) quad;
-      tris :=
-        (!next, !next + 1, !next + 2)
-        :: (!next, !next + 2, !next + 3) :: !tris;
-      next := !next + 4)
-    faces;
-  Glb.write name !verts !tris
-
-
-(* Flat polygon prisms in panel coords, several disjoint
-   polygons per part (fox silhouette pieces), extruded 0.3
-   toward the scene. Winding normalised to CCW in panel
-   (right, up) coords so the camera-facing side is front
-   regardless of the projecting camera's handedness. *)
-let signed_area pts =
-  let rec go acc = function
-    | (x1, y1) :: ((x2, y2) :: _ as rest) ->
-        go (acc +. ((x2 -. x1) *. (y2 +. y1))) rest
-    | [ (x1, y1) ] ->
-        let (x0, y0) = List.hd pts in
-        acc +. ((x0 -. x1) *. (y0 +. y1))
-    | [] -> acc
+  let rec value () =
+    ws ();
+    match s.[!i] with
+    | '{' ->
+        incr i; ws ();
+        if s.[!i] = '}' then (incr i; JObj [])
+        else
+          let rec fields acc =
+            ws ();
+            let k = match value () with JStr k -> k | _ -> failwith "json key" in
+            ws (); if s.[!i] <> ':' then failwith "json :"; incr i;
+            let v = value () in
+            ws ();
+            match s.[!i] with
+            | ',' -> incr i; fields ((k, v) :: acc)
+            | '}' -> incr i; JObj (List.rev ((k, v) :: acc))
+            | _ -> failwith "json obj"
+          in
+          fields []
+    | '[' ->
+        incr i; ws ();
+        if s.[!i] = ']' then (incr i; JArr [])
+        else
+          let rec items acc =
+            let v = value () in
+            ws ();
+            match s.[!i] with
+            | ',' -> incr i; items (v :: acc)
+            | ']' -> incr i; JArr (List.rev (v :: acc))
+            | _ -> failwith "json arr"
+          in
+          items []
+    | '"' ->
+        incr i;
+        let b = Buffer.create 32 in
+        while s.[!i] <> '"' do
+          if s.[!i] = '\\' then begin
+            incr i;
+            Buffer.add_char b
+              (match s.[!i] with 'n' -> '\n' | 't' -> '\t' | c -> c)
+          end else Buffer.add_char b s.[!i];
+          incr i
+        done;
+        incr i; JStr (Buffer.contents b)
+    | 't' -> i := !i + 4; JBool true
+    | 'f' -> i := !i + 5; JBool false
+    | 'n' -> i := !i + 4; JNull
+    | _ ->
+        let start = !i in
+        while !i < n
+              && (let c = s.[!i] in
+                  (c >= '0' && c <= '9') || c = '-' || c = '+'
+                  || c = '.' || c = 'e' || c = 'E')
+        do incr i done;
+        JNum (float_of_string (String.sub s start (!i - start)))
   in
-  go 0. pts
+  value ()
 
-let write_polys_basis name polys z =
-  let verts = ref [] and tris = ref [] and next = ref 0 in
-  List.iter
-    (fun pts0 ->
-      let pts =
-        if signed_area pts0 < 0. then List.rev pts0 else pts0 in
-      let n = List.length pts in
-      let front = List.map (fun (x, y) -> panel_point x y z) pts in
-      let back =
-        List.map (fun (x, y) -> panel_point x y (z +. 0.3)) pts in
-      let fn = scale (-1.) fwd and bn = fwd in
-      verts :=
-        !verts
-        @ List.map (fun p -> (p, fn)) front
-        @ List.map (fun p -> (p, bn)) back;
-      let b = !next in
-      for i = 1 to n - 2 do
-        tris :=
-          (b, b + i + 1, b + i)
-          :: (b + n, b + n + i, b + n + i + 1) :: !tris
-      done;
-      for i = 0 to n - 1 do
-        let j = (i + 1) mod n in
-        tris :=
-          (b + i, b + j, b + n + j)
-          :: (b + i, b + n + j, b + n + i) :: !tris
-      done;
-      next := b + (2 * n))
-    polys;
-  Glb.write name !verts !tris
+let jget j k =
+  match j with
+  | JObj fs -> (try List.assoc k fs with Not_found -> JNull)
+  | _ -> JNull
+let jarr = function JArr l -> l | _ -> []
+let jnum = function JNum f -> f | _ -> 0.
+let jnums j = List.map jnum (jarr j)
 
-(* True per-player projection (2026-12-30 line2 redo,
-   87 -> >=90): each quadrant panel is the player's own
-   Camera3d view of the upstream scene, computed here --
-   eye positions from split_screen.rs, looking at origin,
-   fov pi/4, viewport aspect 854/480 (half-window
-   quadrant). The 100x100 plane corners and every fox
-   silhouette vertex (fox-local Bevy coords: u = +x head
-   direction, v = +y height, w = z lateral; fox ~100
-   long, ~50 to ear tip, matching the asset's scale on
-   the 100 plane) are projected through that camera into
-   panel coords, so plane-diamond shape, fox facing,
-   foreshortening and subject size per quadrant are the
-   upstream ones, not hand-tuned. Panels tile the frame
-   (half-extents 117.9 x 66.3 in panel coords, fov 45).
-   Still PiP panels, not true viewport
-   compositing (blocked, registered in main.rt). *)
+(* --- 4x4 matrices, column-major like glTF --- *)
+type mat = float array
+
+let mat_ident () =
+  [| 1.;0.;0.;0.; 0.;1.;0.;0.; 0.;0.;1.;0.; 0.;0.;0.;1. |]
+let mat_mul a b =
+  let r = Array.make 16 0. in
+  for c = 0 to 3 do
+    for row = 0 to 3 do
+      let s = ref 0. in
+      for k = 0 to 3 do
+        s := !s +. (a.((k * 4) + row) *. b.((c * 4) + k))
+      done;
+      r.((c * 4) + row) <- !s
+    done
+  done;
+  r
+let mat_point m (x, y, z) : vec =
+  ( (m.(0) *. x) +. (m.(4) *. y) +. (m.(8) *. z) +. m.(12),
+    (m.(1) *. x) +. (m.(5) *. y) +. (m.(9) *. z) +. m.(13),
+    (m.(2) *. x) +. (m.(6) *. y) +. (m.(10) *. z) +. m.(14) )
+let mat_trs t q s =
+  let (x, y, z, w) =
+    match q with [ x; y; z; w ] -> (x, y, z, w) | _ -> (0., 0., 0., 1.)
+  in
+  let (sx, sy, sz) =
+    match s with [ a; b; c ] -> (a, b, c) | _ -> (1., 1., 1.)
+  in
+  let (tx, ty, tz) =
+    match t with [ a; b; c ] -> (a, b, c) | _ -> (0., 0., 0.)
+  in
+  let r =
+    [| 1. -. (2. *. ((y *. y) +. (z *. z)));
+       2. *. ((x *. y) +. (z *. w));
+       2. *. ((x *. z) -. (y *. w)); 0.;
+       2. *. ((x *. y) -. (z *. w));
+       1. -. (2. *. ((x *. x) +. (z *. z)));
+       2. *. ((y *. z) +. (x *. w)); 0.;
+       2. *. ((x *. z) +. (y *. w));
+       2. *. ((y *. z) -. (x *. w));
+       1. -. (2. *. ((x *. x) +. (y *. y))); 0.;
+       0.; 0.; 0.; 1. |]
+  in
+  r.(0) <- r.(0) *. sx; r.(1) <- r.(1) *. sx; r.(2) <- r.(2) *. sx;
+  r.(4) <- r.(4) *. sy; r.(5) <- r.(5) *. sy; r.(6) <- r.(6) *. sy;
+  r.(8) <- r.(8) *. sz; r.(9) <- r.(9) *. sz; r.(10) <- r.(10) *. sz;
+  r.(12) <- tx; r.(13) <- ty; r.(14) <- tz;
+  r
+
+let read_all path =
+  let ic = open_in_bin path in
+  let n = in_channel_length ic in
+  let s = really_input_string ic n in
+  close_in ic; s
+let u32le s o =
+  Char.code s.[o] lor (Char.code s.[o + 1] lsl 8)
+  lor (Char.code s.[o + 2] lsl 16) lor (Char.code s.[o + 3] lsl 24)
+let f32le s o = Int32.float_of_bits (Int32.of_int (u32le s o))
+
+(* Embedded PNG decode (RGBA/RGB8) -> (w,h,bytes rgb) *)
+let decode_png s =
+  let w = ref 0 and h = ref 0 and ctype = ref 6 in
+  let idat = Buffer.create 16384 in
+  let pos = ref 8 in
+  while !pos + 8 <= String.length s do
+    let len = Png_palette.be32 s !pos in
+    let typ = String.sub s (!pos + 4) 4 in
+    if typ = "IHDR" then begin
+      w := Png_palette.be32 s (!pos + 8);
+      h := Png_palette.be32 s (!pos + 12);
+      ctype := Char.code s.[!pos + 17]
+    end else if typ = "IDAT" then
+      Buffer.add_substring idat s (!pos + 8) len;
+    pos := !pos + 12 + len
+  done;
+  let bpp = if !ctype = 6 then 4 else 3 in
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let stride = !w * bpp in
+  let px = Bytes.create (!h * stride) in
+  let paeth a b c =
+    let p = a + b - c in
+    let pa = abs (p - a) and pb = abs (p - b) and pc = abs (p - c) in
+    if pa <= pb && pa <= pc then a else if pb <= pc then b else c
+  in
+  for y = 0 to !h - 1 do
+    let f = Char.code raw.[y * (stride + 1)] in
+    for x = 0 to stride - 1 do
+      let cur = Char.code raw.[(y * (stride + 1)) + 1 + x] in
+      let left = if x >= bpp then Char.code (Bytes.get px ((y * stride) + x - bpp)) else 0 in
+      let up = if y > 0 then Char.code (Bytes.get px (((y - 1) * stride) + x)) else 0 in
+      let ul = if x >= bpp && y > 0 then Char.code (Bytes.get px (((y - 1) * stride) + x - bpp)) else 0 in
+      let pred = match f with
+        | 0 -> 0 | 1 -> left | 2 -> up
+        | 3 -> (left + up) / 2 | 4 -> paeth left up ul
+        | _ -> failwith "png filter" in
+      Bytes.set px ((y * stride) + x) (Char.chr ((cur + pred) land 0xFF))
+    done
+  done;
+  (!w, !h, bpp, px)
+
+(* --- load + skin Fox --- *)
+let fox_tris =
+  Bevy_asset.fetch "assets/models/animated"
+    [ ("Fox.glb", 162852, "bb9a8a062c578f4e7531a979ab7d922d") ];
+  let s = read_all "Fox.glb" in
+  let jl = u32le s 12 in
+  let root = parse_json (String.sub s 20 jl) in
+  let bin_off = 20 + jl + 8 in
+  let bvs = jarr (jget root "bufferViews") in
+  let bv_off i = int_of_float (jnum (jget (List.nth bvs i) "byteOffset")) in
+  let accs = jarr (jget root "accessors") in
+  let acc i = List.nth accs i in
+  let acc_off i =
+    bv_off (int_of_float (jnum (jget (acc i) "bufferView")))
+    + int_of_float (jnum (jget (acc i) "byteOffset"))
+  in
+  let nodes = Array.of_list (jarr (jget root "nodes")) in
+  let parent = Array.make (Array.length nodes) (-1) in
+  Array.iteri
+    (fun i nd ->
+       List.iter
+         (fun c -> parent.(int_of_float (jnum c)) <- i)
+         (jarr (jget nd "children")))
+    nodes;
+  let global = Array.make (Array.length nodes) (mat_ident ()) in
+  let rec compute i =
+    let nd = nodes.(i) in
+    let local =
+      mat_trs (jnums (jget nd "translation"))
+        (jnums (jget nd "rotation")) (jnums (jget nd "scale"))
+    in
+    global.(i) <-
+      if parent.(i) < 0 then local
+      else (compute parent.(i); mat_mul global.(parent.(i)) local)
+  in
+  Array.iteri (fun i _ -> compute i) nodes;
+  let skin = List.hd (jarr (jget root "skins")) in
+  let joints = List.map (fun j -> int_of_float (jnum j)) (jarr (jget skin "joints")) in
+  let ibm_off = bin_off + acc_off 4 in
+  let skin_mats =
+    Array.of_list
+      (List.mapi
+         (fun ji node ->
+            let ibm = Array.init 16 (fun k -> f32le s (ibm_off + (ji * 64) + (k * 4))) in
+            mat_mul global.(node) ibm)
+         joints)
+  in
+  let nv = int_of_float (jnum (jget (acc 0) "count")) in
+  let pos_off = bin_off + acc_off 0 in
+  let uv_off = bin_off + acc_off 1 in
+  let joint_off = bin_off + acc_off 2 in
+  let weight_off = bin_off + acc_off 3 in
+  let verts =
+    Array.init nv (fun i ->
+        let p =
+          (f32le s (pos_off + (i * 12)),
+           f32le s (pos_off + (i * 12) + 4),
+           f32le s (pos_off + (i * 12) + 8))
+        in
+        let acc_v = ref (0., 0., 0.) in
+        for k = 0 to 3 do
+          let j = Char.code s.[joint_off + (i * 8) + (k * 2)]
+                  lor (Char.code s.[joint_off + (i * 8) + (k * 2) + 1] lsl 8) in
+          let w = f32le s (weight_off + (i * 16) + (k * 4)) in
+          if w > 0. then
+            acc_v := add !acc_v (scale w (mat_point skin_mats.(j) p))
+        done;
+        let uv =
+          (f32le s (uv_off + (i * 8)), f32le s (uv_off + (i * 8) + 4))
+        in
+        (!acc_v, uv))
+  in
+  let img_bv = 7 in
+  let img_len =
+    int_of_float (jnum (jget (List.nth bvs img_bv) "byteLength"))
+  in
+  let (tw, th, bpp, tex) =
+    decode_png (String.sub s (bin_off + bv_off img_bv) img_len)
+  in
+  let sample (u, v) =
+    let x = max 0 (min (tw - 1) (int_of_float (u *. float_of_int tw))) in
+    let y = max 0 (min (th - 1) (int_of_float (v *. float_of_int th))) in
+    let o = ((y * tw) + x) * bpp in
+    (float_of_int (Char.code (Bytes.get tex o)) /. 255.,
+     float_of_int (Char.code (Bytes.get tex (o + 1))) /. 255.,
+     float_of_int (Char.code (Bytes.get tex (o + 2))) /. 255.)
+  in
+  let tris = ref [] in
+  for t = 0 to (nv / 3) - 1 do
+    let (a, ua) = verts.(t * 3) in
+    let (b, ub) = verts.((t * 3) + 1) in
+    let (c, uc) = verts.((t * 3) + 2) in
+    let cuv =
+      ((fst ua +. fst ub +. fst uc) /. 3.,
+       (snd ua +. snd ub +. snd uc) /. 3.)
+    in
+    tris := (a, b, c, sample cuv) :: !tris
+  done;
+  !tris
+
+(* --- projection --- *)
+let tan_half = tan (acos (-1.) /. 8.)
+let aspect = 854. /. 480.
+let basis cam =
+  let fwd = norm (sub (0., 0., 0.) cam) in
+  let right = norm (cross fwd (0., 1., 0.)) in
+  let up = cross right fwd in
+  (fwd, right, up)
+let project cam p =
+  let (fwd, right, up) = basis cam in
+  let d = sub p cam in
+  let z = dot d fwd in
+  ((dot d right /. (z *. tan_half *. aspect),
+    dot d up /. (z *. tan_half)), z)
+let main_cam = (0., 200., -150.)
+let unproject d (nx, ny) =
+  let (fwd, right, up) = basis main_cam in
+  let ray =
+    add fwd
+      (add (scale (nx *. tan_half *. aspect) right)
+         (scale (ny *. tan_half) up))
+  in
+  let t = d /. dot ray fwd in
+  let (x, y, z) = add main_cam (scale t ray) in
+  (x, -.z, y) (* bevy -> bob *)
+
+(* Sutherland-Hodgman clip polygon (ndc) to rect *)
+let clip_rect (x0, y0, x1, y1) poly =
+  let clip_edge inside intersect poly =
+    match poly with
+    | [] -> []
+    | first :: _ ->
+        let rec go acc prev = function
+          | [] -> List.rev acc
+          | cur :: rest ->
+              let acc =
+                if inside cur then
+                  if inside prev then cur :: acc
+                  else cur :: intersect prev cur :: acc
+                else if inside prev then intersect prev cur :: acc
+                else acc
+              in
+              go acc cur rest
+        in
+        go [] first (List.tl poly @ [ first ])
+  in
+  let lerp (ax, ay) (bx, by) t =
+    (ax +. ((bx -. ax) *. t), ay +. ((by -. ay) *. t))
+  in
+  poly
+  |> clip_edge (fun (x, _) -> x >= x0)
+       (fun a b -> lerp a b ((x0 -. fst a) /. (fst b -. fst a)))
+  |> clip_edge (fun (x, _) -> x <= x1)
+       (fun a b -> lerp a b ((x1 -. fst a) /. (fst b -. fst a)))
+  |> clip_edge (fun (_, y) -> y >= y0)
+       (fun a b -> lerp a b ((y0 -. snd a) /. (snd b -. snd a)))
+  |> clip_edge (fun (_, y) -> y <= y1)
+       (fun a b -> lerp a b ((y1 -. snd a) /. (snd b -. snd a)))
+
 let players =
-  [ (0., 200., -150.); (150., 150., 50.);
-    (100., 150., -150.); (-100., 80., 150.) ]
-
-let project eye (cx, cy) (px, py, pz) =
-  let (ex, ey, ez) = eye in
-  let zc = norm (ex, ey, ez) in
-  let xc = norm (cross (0., 1., 0.) zc) in
-  let yc = cross zc xc in
-  let d = (px -. ex, py -. ey, pz -. ez) in
-  let dot (a, b, c) (e, f, g) = (a *. e) +. (b *. f) +. (c *. g) in
-  let cz = -.dot d zc in
-  let tanf = 0.41421356 (* tan(pi/8), fov pi/4 *) in
-  let nx = dot d xc /. (cz *. tanf *. (854. /. 480.)) in
-  let ny = dot d yc /. (cz *. tanf) in
-  (cx +. (nx *. 70.74), cy +. (ny *. 39.77))
+  [ (0., 200., -150.); (150., 150., 50.); (100., 150., -150.);
+    (-100., 80., 150.) ]
+let sun_dir = norm (0.5, 0.75, 0.45)
 
 let () =
-  box "plane" (0., 0., -0.25) (100., 100., 0.5);
-  (* procedural fox stand-in, scene coords, head +x *)
-  box "fox_body" (0., 0., 15.) (36., 12., 14.);
-  box "fox_head" (25., 0., 25.) (14., 14., 14.);
-  box "fox_snout" (35., 0., 22.) (10., 7., 7.);
-  box "fox_ear_l" (23., -4.5, 36.) (4., 4., 10.);
-  box "fox_ear_r" (23., 4.5, 36.) (4., 4., 10.);
-  box "fox_leg_fl" (13., -4.5, 5.) (4.5, 4.5, 10.);
-  box "fox_leg_fr" (13., 4.5, 5.) (4.5, 4.5, 10.);
-  box "fox_leg_bl" (-13., -4.5, 5.) (4.5, 4.5, 10.);
-  box "fox_leg_br" (-13., 4.5, 5.) (4.5, 4.5, 10.);
-  box "fox_tail_a" (-23., 0., 19.) (15., 9., 9.);
-  box "fox_tail_b" (-33., 0., 26.) (13., 8., 8.);
-  box "fox_tail_tip" (-41., 0., 31.) (10., 7., 7.);
+  let part_lines = ref [] in
   List.iteri
-    (fun i eye ->
-      let cx = if i mod 2 = 0 then -58.95 else 58.95 in
-      let cy = if i < 2 then 33.14 else -33.14 in
-      let p suffix = Printf.sprintf "q%d_%s.glb" i suffix in
-      let pr pt = project eye (cx, cy) pt in
-      let poly w pts =
-        List.map (fun (u, v) -> pr (u, v, w)) pts in
-      let (_, _, ez) = eye in
-      let near = if ez >= 0. then 6. else -6. in
-      let far = -.near in
-      (* quadrant background in 4 cells, each kept just
-         inside the frame: a background triangle crossing
-         the frame edge is culled whole by bob (black
-         triangle, verified 2026-12-30), so cells are
-         0.15 short of their pitch, ~1px seams *)
-      List.iteri
-        (fun k (ox, oy) ->
-          write_polys_basis
-            (p (if k = 0 then "bg" else Printf.sprintf "bg%d" (k + 1)))
-            [ [ (cx +. ox +. 29.3, cy +. oy -. 16.4);
-                (cx +. ox +. 29.3, cy +. oy +. 16.4);
-                (cx +. ox -. 29.3, cy +. oy +. 16.4);
-                (cx +. ox -. 29.3, cy +. oy -. 16.4) ] ]
-            (0.4 +. (0.02 *. float_of_int i)))
-        [ (-29.45, -16.55); (29.45, -16.55);
-          (-29.45, 16.55); (29.45, 16.55) ];
-      (* green plane: projected 100x100 corners *)
-      write_polys_basis (p "plane")
-        [ List.map pr
-            [ (-50., 0., -50.); (50., 0., -50.);
-              (50., 0., 50.); (-50., 0., 50.) ] ]
-        0.;
-      (* contact shadow: flattened ellipse on the plane,
-         offset along the sun's ground direction *)
-      let shadow =
-        List.init 12 (fun k ->
-            let a = float_of_int k *. 3.14159265 /. 6. in
-            pr (6. +. (40. *. cos a), 0.3, 5. +. (13. *. sin a))) in
-      write_polys_basis (p "shadow") [ shadow ] (-0.2);
-      (* one polygon per part: verify rejects multi-piece
-         parts, so each silhouette piece is its own part *)
-      let one name w pts z =
-        write_polys_basis (p name) [ poly w pts ] z in
-      (* far legs (darker, running-pose offset) *)
-      one "leg_b" far
-        [ (24., 15.); (27., 15.); (26., 2.); (29., 0.5);
-          (23., 0.5); (23., 7.) ] (-0.55);
-      one "leg_b2" far
-        [ (-30., 17.); (-25., 15.); (-26., 2.); (-23., 0.5);
-          (-29., 0.5); (-31., 8.) ] (-0.55);
-      (* bushy tail, darker than body *)
-      one "tail" 0.
-        [ (-27., 31.); (-42., 35.); (-52., 27.); (-51., 15.);
-          (-40., 11.); (-29., 17.); (-26., 24.) ] (-0.65);
-      (* torso + neck, upper legs *)
-      one "body" 0.
-        [ (-31., 29.); (-14., 33.); (12., 33.); (23., 30.);
-          (27., 21.); (21., 15.); (-16., 14.); (-29., 17.);
-          (-32., 23.) ] (-0.8);
-      one "body_f" near
-        [ (15., 20.); (23., 19.); (22., 12.); (16., 12.) ] (-0.8);
-      one "body_b" near
-        [ (-27., 22.); (-16., 20.); (-17., 12.); (-26., 12.) ]
-        (-0.8);
-      (* near legs, dark stockings with paws *)
-      one "leg_f" near
-        [ (16., 14.); (21., 14.); (20., 2.); (24., 0.);
-          (16., 0.); (15., 7.) ] (-0.9);
-      one "leg_f2" near
-        [ (-26., 15.); (-19., 14.); (-20., 2.); (-16., 0.);
-          (-24., 0.); (-27., 7.) ] (-0.9);
-      (* head with cheek ruff *)
-      one "head" 0.
-        [ (21., 37.); (28., 42.); (35., 39.); (38., 31.);
-          (33., 24.); (25., 25.); (20., 30.) ] (-1.0);
-      (* pointed ears (near + far) + eye + nose, dark *)
-      one "ear" near [ (23., 40.); (26., 50.); (30., 41.) ] (-1.1);
-      one "ear2" far [ (19., 39.); (21., 47.); (25., 40.) ] (-1.05);
-      one "eye" near
-        [ (32., 35.); (34.5, 35.); (33.5, 33.); (32., 33.5) ]
-        (-1.15);
-      one "nose" 0. [ (46., 31.); (49., 28.5); (45., 27.) ] (-1.25);
-      (* cream muzzle, chest and tail tip *)
-      one "snout" 0.
-        [ (33., 33.); (46., 30.5); (47., 27.); (37., 23.5);
-          (32., 27.) ] (-1.2);
-      one "chest" near
-        [ (24., 24.); (28., 18.); (22., 12.); (17., 18.) ] (-1.2);
-      one "tail_tip" 0.
-        [ (-52., 27.); (-51., 15.); (-44., 13.); (-45., 29.) ]
-        (-1.2))
+    (fun qi cam ->
+       let (qx, qy) = (qi mod 2, qi / 2) in
+       let rect =
+         (if qx = 0 then (-1., 0., 0., 1.) else (0., 0., 1., 1.))
+       in
+       let rect =
+         let (a, b, c, d) = rect in
+         if qy = 0 then (a, b, c, d) else (a, -1., c, 0.)
+       in
+       let to_full (nx, ny) =
+         ((nx +. (if qx = 0 then -1. else 1.)) /. 2.,
+          (ny +. (if qy = 0 then 1. else -1.)) /. 2.)
+       in
+       let emit_p preset name color d polys =
+         let verts = ref [] and tris = ref [] in
+         List.iter
+           (fun poly ->
+              let base = List.length !verts in
+              List.iter
+                (fun p ->
+                   verts := (unproject d (to_full p), (0., 0.6, 0.8)) :: !verts)
+                poly;
+              for k = 1 to List.length poly - 2 do
+                tris := (base, base + k, base + k + 1) :: !tris
+              done)
+           polys;
+         if !tris <> [] then begin
+           Glb.write (name ^ ".glb") (List.rev !verts) !tris;
+           part_lines :=
+             (name, preset, color) :: !part_lines
+         end
+       in
+       (* background + plane *)
+       let plane_pts =
+         [ (-50., 0., -50.); (50., 0., -50.); (50., 0., 50.);
+           (-50., 0., 50.) ]
+       in
+       let plane_ndc =
+         List.map (fun p -> fst (project cam p)) plane_pts
+       in
+       emit_p "neon" (Printf.sprintf "q%d_plane" qi) (0.12, 0.28, 0.12) 140.
+         [ List.rev (clip_rect (-1., -1., 1., 1.) plane_ndc) ];
+       (* fox triangles grouped by quantised shaded colour *)
+       let groups = Hashtbl.create 64 in
+       List.iter
+         (fun (a, b, c, col) ->
+            let n = norm (cross (sub b a) (sub c a)) in
+            let centroid = scale (1. /. 3.) (add a (add b c)) in
+            if dot n (sub cam centroid) > 0. then begin
+              let shade = 0.45 +. (0.55 *. max 0. (dot n sun_dir)) in
+              let (r, g, bl) = col in
+              let q v =
+                int_of_float (Float.round (min 1. (v *. shade) *. 7.))
+              in
+              let key = (q r, q g, q bl) in
+              let poly =
+                clip_rect (-1., -1., 1., 1.)
+                  [ fst (project cam a); fst (project cam b);
+                    fst (project cam c) ]
+              in
+              if List.length poly >= 3 then begin
+                let depth = snd (project cam centroid) in
+                let lst =
+                  try Hashtbl.find groups key with Not_found -> []
+                in
+                Hashtbl.replace groups key ((depth, poly) :: lst)
+              end
+            end)
+         fox_tris;
+       let keys =
+         Hashtbl.fold (fun k _ acc -> k :: acc) groups []
+         |> List.sort compare
+       in
+       List.iteri
+         (fun gi (kr, kg, kb) ->
+            let polys = Hashtbl.find groups (kr, kg, kb) in
+            (* depth-layer per polygon via separate emits would
+               explode parts; use group mean depth *)
+            let mean_depth =
+              List.fold_left (fun s (d, _) -> s +. d) 0. polys
+              /. float_of_int (List.length polys)
+            in
+            let d = 105. +. ((mean_depth -. 200.) *. 0.08) in
+            emit_p "neon"
+              (Printf.sprintf "q%d_f%d" qi gi)
+              (float_of_int kr /. 7. *. 0.55, float_of_int kg /. 7. *. 0.55,
+               float_of_int kb /. 7. *. 0.55)
+              d (List.map snd polys))
+         keys)
     players;
-  print_endline "split_screen: 101 glb parts written"
+  let parts = List.rev !part_lines in
+  let oc = open_out "split_screen.humanoc" in
+  output_string oc
+    "# Bevy examples/3d/split_screen.rs semantic copy (MIT/Apache\n\
+     # bevy): 100x100 green plane, true Fox.glb, four player\n\
+     # cameras in half-window viewport quadrants. Line7 redo\n\
+     # 2026-12-31: true Fox skinned geometry projected per\n\
+     # player camera, clipped to quadrant, unprojected via\n\
+     # Player1 camera (viewport compositing BLOCKED, one\n\
+     # camera form; geometric compensation, not faked pass).\n\
+     # Feathers UI excluded; fox bind pose (anim blocked).\n\
+     # Regenerate: (cd examples/split_screen && ocaml gen.ml)\n\
+     # Run: ocaml tools/humanoc.ml render --project \\\n\
+     #   examples/split_screen/split_screen.humanoc --out \\\n\
+     #   build/examples/split_screen --fast --size 854x480 \\\n\
+     #   --frames 150 --fps 30 --render split_screen.gif\n\
+     schema=humanoc-project/1\n\
+     character_id=17\n\
+     topology=bevy-split-screen/1\n\
+     params_hash=split_screen\n\
+     rig=none\n\
+     ground=false\n\
+     camera=0,150,200:0,0,0:45\n\
+     light=sun:-0.595,0.382,-0.707:1,1,1:0.05\n\
+     background=0.169,0.173,0.184:2.5\n";
+  List.iter
+    (fun (name, preset, (r, g, b)) ->
+       Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
+         name name preset r g b)
+    parts;
+  close_out oc;
+  Printf.printf "split_screen: %d parts (true Fox projection)\n"
+    (List.length parts);
+  List.iter
+    (fun (name, _preset, (r, g, b)) ->
+       Printf.printf "PART %s %.4g %.4g %.4g\n" name r g b)
+    parts
