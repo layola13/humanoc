@@ -118,7 +118,9 @@ let header = {|# Bevy examples/movement/physics_in_fixed_timestep.rs
 # pulled back along the player view axis (upstream camera sits
 # at the player, no player mesh), looking down the sphere
 # field; trail/ghost/marker diagram removed, ClearColor bg,
-# sun 8 calibrated.
+# sun 8 calibrated. Line5 residual redo 2026-12-31: spheres
+# bound to root bone (unbound parts were skin-deformed by
+# bind(p) into ellipsoids; root pose identity, round again).
 # BLOCKED (registered, not faked):
 # - WASD/mouse input, camera rotate/follow: no surface.
 # - FixedUpdate/RunFixedMainLoop schedules, interpolation
@@ -158,7 +160,7 @@ let () =
         (* Bevy (x,y,z) -> bob (x,-z,y) *)
         mesh_part (Printf.sprintf "sphere_%d" !idx)
           (sphere (bx, -.bz, by) 0.3 10 14)
-          "plastic" "0.73,0.90,0.99" None;
+          "plastic" "0.73,0.90,0.99" (Some "root");
         incr idx
       done
     done
