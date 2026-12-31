@@ -17,6 +17,90 @@ HumanApp（Bevy 式 App/Plugin/ECS/System），生成 .pipe 并判定 bob
 Rattle 的 hb_cli 内部 stdin 协议里）。资产包外置下载，不进仓、
 不进 bob 二进制。架构见 PLAN.md，抄袭计划见 COPYPLAN.md。
 
+## Rattle 预编译编译器获取
+
+本仓不自带编译器、也不从源码构建 Rattle，固定使用预编译
+二进制（钉版，升级须与下节 std 同步，见 AGENTS.md 与
+docs/RENDER_CI.md）：
+
+- 来源：非官方预编译 `Abreto/rattle-prebuilt` 的 release
+  `build-3237c1496`
+  （https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496），
+  x86-64 Linux（AVX2）；对应上游官方
+  `anthropics/rattle` commit
+  `3237c1496bb7566637d2bacf51c67d8c984d4e56`。本机现装
+  `~/workspace/rattle/` 内 `BUILD-INFO.txt` 记录的即此
+  release / 上游 commit。
+- 下载：到上述 release 页下载 `.tar.gz` 资产（资产文件名
+  仓内未硬编码、以 release 页为准，待确认前不要写死；
+  CI 是经 GitHub API 按 tag 解析 `.tar.gz` 资产 URL，
+  见 `.github/workflows/render-examples.yml`）。解包后取
+  其中名为 `rattle` 的二进制，连同 `notices/` 一起放到
+  `~/workspace/rattle/`（BUILD-INFO 要求 notices 与
+  可执行文件同放），`chmod +x ~/workspace/rattle/rattle`。
+  放别处也可以，构建时用环境变量 `RATTLE=/path/to/rattle`
+  指过去（`tools/build.ml` 与
+  `examples_rattle/build_example.ml` 缺省均为
+  `~/workspace/rattle/rattle`）。
+- 校验（必做，不符不要用）：二进制 SHA-256 须为
+  `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`：
+  ```
+  sha256sum ~/workspace/rattle/rattle
+  ~/workspace/rattle/rattle --help   # 首行 usage: rattle STEP --crate-name NAME ...
+  ```
+  版本钉版靠 release tag + 上游 commit + 上述 SHA-256
+  三者锁定（CI 校验不符即 job 失败）；仓内未记录
+  `--version` 输出口径，不要拿它当版本判据。
+- 用法：编译一律 `--unproved`、禁止证明验证（铁律，
+  见 AGENTS.md）；`rattle --help` 亦明示 build / link
+  需要 `--unproved`。日常不要手拼 rattle 命令行，
+  `tools/build.ml` 已写死 `--unproved` 与
+  `--library-crates core,os,global,access,alloc,heap,std`
+  并组装 crate 图，直接 `ocaml tools/build.ml` 即可
+  （见下节「用法」）。脚本/胶水只用 OCaml 4.14.1，
+  本仓自有树无 Python。
+
+## 拉取官方 std（标准库源码）
+
+std 不随预编译包分发，取官方仓源码，且必须与编译器
+同 commit 钉版（编译器 `build-3237c1496` ↔ std
+`3237c1496bb7566637d2bacf51c67d8c984d4e56`；混版本
+不受支持，CI 校验 HEAD 不符即失败）：
+
+- 官方仓：https://github.com/anthropics/rattle
+  （本机 `~/workspace/rattle-src` 的 origin 即此，
+  HEAD 为 `3237c1496`）。
+- 拉取（与 CI 同法：sparse 只取 `rattle/library`，
+  这是构建实际引用的部分；放到缺省路径
+  `~/workspace/rattle-src`）：
+  ```
+  git clone --depth 1 --filter=blob:none --sparse --no-checkout \
+    https://github.com/anthropics/rattle.git ~/workspace/rattle-src
+  git -C ~/workspace/rattle-src sparse-checkout set rattle/library
+  git -C ~/workspace/rattle-src fetch --depth 1 origin \
+    3237c1496bb7566637d2bacf51c67d8c984d4e56
+  git -C ~/workspace/rattle-src checkout --detach \
+    3237c1496bb7566637d2bacf51c67d8c984d4e56
+  git -C ~/workspace/rattle-src rev-parse HEAD   # 须等于上行 commit
+  ls ~/workspace/rattle-src/rattle/library       # core/os/global/access/alloc/heap/std 等
+  ```
+  需要全仓源码时可去掉 sparse 参数整仓 clone，但
+  checkout 的 commit 仍须钉死上行值，不要跟随
+  移动的默认分支 HEAD。
+- 构建引用：`tools/build.ml`（及
+  `examples_rattle/build_example.ml`）缺省
+  `RATTLE_SRC=~/workspace/rattle-src/rattle`（注意带
+  `/rattle` 后缀，不是 clone 根），再以
+  `$RATTLE_SRC/library/<crate>/src/lib.rt` 组装
+  core/os/global/access/alloc/heap/std 七个 stdlib
+  crate 并传 `--library-crates`。std 放别处时设
+  `RATTLE_SRC=/path/to/rattle-src/rattle` 覆盖；
+  CI 则把两件套放在 `.ci/rattle/` 与
+  `.ci/rattle-src/` 并以同名环境变量指向。
+- 升级：编译器与 std 必须同 commit 一起升，并同步
+  更新 AGENTS.md、docs/RENDER_CI.md 与 workflow 内的
+  tag / commit / SHA-256 钉版，不单升一侧。
+
 ## 用法
 先编译 hb_cli（`--unproved`，见 AGENTS.md）：
 ```
