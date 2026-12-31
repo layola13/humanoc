@@ -346,25 +346,116 @@ module Flip_png = struct
     close_out oc
 end
 
+(* Single-sided UV quad GLB (line7 residual redo): the old
+   obox (thin cuboid) textured its back face too, showing a
+   mirrored ghost logo through the transparent regions;
+   upstream Rectangle is one plane. Scene Z-up -> glTF Y-up
+   (x,z,-y) as tools/glb.ml. *)
+let write_quad path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) =
+  let corner su sv =
+    (cx +. (su *. 4. *. ux) +. (sv *. 1. *. vx),
+     cy +. (su *. 4. *. uy) +. (sv *. 1. *. vy),
+     cz +. (su *. 4. *. uz) +. (sv *. 1. *. vz))
+  in
+  let verts =
+    [ (corner (-1.) (-1.), (0., 0.)); (corner 1. (-1.), (1., 0.));
+      (corner 1. 1., (1., 1.)); (corner (-1.) 1., (0., 1.)) ]
+  in
+  let n = (0., -.cos (pi /. 5.), sin (pi /. 5.)) in
+  let bin = Buffer.create 256 in
+  let f32 v =
+    let bits = Int32.bits_of_float v in
+    for i = 0 to 3 do
+      Buffer.add_char bin
+        (Char.chr
+           (Int32.to_int
+              (Int32.logand
+                 (Int32.shift_right_logical bits (8 * i)) 0xffl)))
+    done
+  in
+  let u32 v =
+    for i = 0 to 3 do
+      Buffer.add_char bin (Char.chr ((v lsr (8 * i)) land 0xff))
+    done
+  in
+  List.iter
+    (fun ((x, y, z), _) -> f32 x; f32 z; f32 (-.y))
+    verts;
+  List.iter
+    (fun _ -> let (x, y, z) = n in f32 x; f32 z; f32 (-.y))
+    verts;
+  List.iter (fun (_, (u, v)) -> f32 u; f32 v) verts;
+  List.iter u32 [ 0; 1; 2; 0; 2; 3 ];
+  let bin_s = Buffer.contents bin in
+  let name = Filename.chop_suffix path ".glb" in
+  let json =
+    Printf.sprintf
+      "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\
+       \"scenes\":[{\"nodes\":[0]}],\
+       \"nodes\":[{\"name\":\"%s\",\"mesh\":0}],\
+       \"meshes\":[{\"name\":\"%s\",\"primitives\":[{\"attributes\":\
+       {\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\
+       \"material\":0}]}],\
+       \"materials\":[{\"pbrMetallicRoughness\":\
+       {\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0,\
+       \"roughnessFactor\":0.5},\"doubleSided\":true}],\
+       \"accessors\":[\
+       {\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\
+       \"min\":[-4,-1,-2],\"max\":[4,1,2]},\
+       {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\
+       {\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},\
+       {\"bufferView\":3,\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"}],\
+       \"bufferViews\":[\
+       {\"buffer\":0,\"byteOffset\":0,\"byteLength\":48,\"target\":34962},\
+       {\"buffer\":0,\"byteOffset\":48,\"byteLength\":48,\"target\":34962},\
+       {\"buffer\":0,\"byteOffset\":96,\"byteLength\":32,\"target\":34962},\
+       {\"buffer\":0,\"byteOffset\":128,\"byteLength\":24,\"target\":34963}],\
+       \"buffers\":[{\"byteLength\":152}]}"
+      name name
+  in
+  let pad s c =
+    let r = String.length s mod 4 in
+    if r = 0 then s else s ^ String.make (4 - r) c
+  in
+  let json = pad json ' ' in
+  let oc = open_out_bin path in
+  let hdr = Buffer.create 64 in
+  let hu32 v =
+    for i = 0 to 3 do
+      Buffer.add_char hdr (Char.chr ((v lsr (8 * i)) land 0xff))
+    done
+  in
+  Buffer.add_string hdr "glTF"; hu32 2;
+  hu32 (12 + 8 + String.length json + 8 + String.length bin_s);
+  hu32 (String.length json); Buffer.add_string hdr "JSON";
+  output_string oc (Buffer.contents hdr);
+  output_string oc json;
+  let hdr2 = Buffer.create 8 in
+  let hu32' v =
+    for i = 0 to 3 do
+      Buffer.add_char hdr2 (Char.chr ((v lsr (8 * i)) land 0xff))
+    done
+  in
+  hu32' (String.length bin_s); Buffer.add_string hdr2 "BIN\000";
+  output_string oc (Buffer.contents hdr2);
+  output_string oc bin_s;
+  close_out oc
+
 let () =
   let u = (1., 0., 0.) in
   let v = (0., sin (pi /. 5.), cos (pi /. 5.)) in
-  let n = (0., -.cos (pi /. 5.), sin (pi /. 5.)) in
   let quads =
     [ ("quad_normal.glb", (0., -1.5, 0.));
       ("quad_red.glb", (0., 0., 0.));
       ("quad_blue.glb", (0., 1.5, 0.)) ]
   in
-  List.iter
-    (fun (name, centre) ->
-      Hb_geometry.obox_scene name centre (u, v, n) (4., 1., 0.03))
-    quads;
+  List.iter (fun (name, centre) -> write_quad name centre u v) quads;
   (* Real upstream logo (redo 2026-12-30 line3): pinned
-     branding/bevy_logo_dark.png, size+md5 verified, never
+     branding/bevy_logo_dark_big.png (true upstream asset), size+md5 verified, never
      committed; sampled by quad UV (texture uv=true). The
      checker wordmark generator above is retired. *)
   Bevy_asset.fetch "assets/branding"
-    [ ("bevy_logo_dark.png", 15161,
-       "349e63bd89af69ef8301f7a4f167a699") ];
-  Flip_png.flip "bevy_logo_dark.png" "bevy_logo_flip.png";
+    [ ("bevy_logo_dark_big.png", 30630,
+       "20420642f92b1b95cecd8c14b71a75d2") ];
+  Flip_png.flip "bevy_logo_dark_big.png" "bevy_logo_flip.png";
   print_endline "texture: 3 quads + bevy_logo_flip.png ready"
