@@ -1,0 +1,497 @@
+// Scene env IBL package gate (line 2, docs/ENV_IBL_GUARD.md
+// section 1A): the environment object of a humanoc-gpu-scene/2
+// package, split out of gpu_scene_check so neither file crosses
+// the 1000-line cap. Rules are the Extract rules verbatim
+// (ExtractedEnvironment::validate is the single source for the
+// env IBL face; this module parses the package spelling into
+// that struct and runs it), plus the pre-env package compat
+// rule: the six env keys (useEnv/envKind/envAtlas/
+// envIntensity/envBoxCenter/envBoxHalfExtents) are one additive
+// group -- a package written before the env data plane has
+// none of them and reads as defaults (gate on, kind/
+// intensity unstated), a package with some but not all is a partial
+// group and refuses loudly, unknown keys refuse as always.
+// hb_gpu scene_env ports the same rules (extern-isolated, no
+// hb_render link); docs/WEBGPU.md is the contract text both
+// follow. bob remains the sole acceptance truth.
+
+use hb_plugins_bob::snapshot::{
+    MAX_EXPOSURE, MAX_FOG_DENSITY, MAX_FOG_HEIGHT, MAX_WORLD_STRENGTH,
+};
+
+use crate::error::{
+    check_finite3, str_of, RenderError, RenderResult,
+};
+use crate::extract::{
+    EnvKind, ExtractedEnvironment, MAX_ENV_BOX_HALF,
+    MAX_ENV_INTENSITY,
+};
+use crate::gpu_scene_check::{
+    as_bool, as_opt_arr3, as_opt_num, check_color, check_unit, err,
+    exact_keys, field, Json,
+};
+
+/// Pre-env environment keys, in writer order.
+const ENV_BASE_KEYS: [&str; 6] = [
+    "fogSigma", "fogHeight", "background", "backgroundStrength",
+    "exposure", "bloom",
+];
+/// Additive env IBL group keys, in writer order.
+const ENV_IBL_KEYS: [&str; 6] = [
+    "useEnv", "envKind", "envAtlas", "envIntensity",
+    "envBoxCenter", "envBoxHalfExtents",
+];
+
+/// Env IBL face of ExtractedEnvironment::validate (split
+/// here for the 1000-line cap; Extract calls this, the
+/// package gate above parses into the same struct and runs
+/// the same validate, so author/package rules cannot drift).
+pub(crate) fn validate_env_ibl(env: &ExtractedEnvironment)
+    -> RenderResult<()>
+{
+    // Env IBL gate: a closed gate with any stated face is
+    // a contradiction (the stated values would be silently
+    // ignored by one backend and applied by another).
+    if !env.use_env && env.env_ibl_stated() {
+        return Err(RenderError::new(
+            "environment use_env=false with env kind/atlas/\
+             intensity/box stated"));
+    }
+    // Atlas file iff kind=Atlas, relative beside package.
+    match env.env_kind {
+        Some(EnvKind::Atlas) => {
+            match &env.env_atlas {
+                None => {
+                    return Err(RenderError::new(
+                        "environment env_kind=atlas without \
+                         env_atlas file"));
+                }
+                Some(f) => {
+                    if f.is_empty() || f.starts_with('/')
+                        || f.starts_with("../")
+                        || f.as_str() == ".."
+                    {
+                        return Err(RenderError::new(
+                            "environment env_atlas must be a \
+                             relative path"));
+                    }
+                }
+            }
+        }
+        _ => {
+            if env.env_atlas.is_some() {
+                return Err(RenderError::new(
+                    "environment env_atlas stated without \
+                     env_kind=atlas"));
+            }
+        }
+    }
+    if let Some(v) = env.env_intensity {
+        if !(v >= 0.0 && v <= MAX_ENV_INTENSITY) {
+            return Err(RenderError::new(
+                "environment env_intensity out of [0,100] \
+                 (skyboxIntensity multiplier)"));
+        }
+    }
+    // Box projection: both halves or neither, centre
+    // finite in the metre frame, half extents positive.
+    match (env.env_box_center, env.env_box_half_extents) {
+        (Some(center), Some(half)) => {
+            check_finite3("environment.env_box_center", center)?;
+            if center.0.abs() > MAX_ENV_BOX_HALF
+                || center.1.abs() > MAX_ENV_BOX_HALF
+                || center.2.abs() > MAX_ENV_BOX_HALF
+            {
+                return Err(RenderError::new(
+                    "environment env_box_center out of \
+                     [-1000,1000] metres"));
+            }
+            let hs = [half.0, half.1, half.2];
+            let mut k = 0;
+            while k < 3 {
+                if !(hs[k] > 0.0 && hs[k] <= MAX_ENV_BOX_HALF) {
+                    return Err(RenderError::new(
+                        "environment env_box_half_extents out \
+                         of (0,1000] metres"));
+                }
+                k += 1;
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(RenderError::new(
+                "environment env box center/half extents \
+                 stated one-sided"));
+        }
+    }
+    Ok(())
+}
+
+fn opt_str(v: &Json, what: &str) -> RenderResult<Option<String>> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Str(s) => Ok(Some(s.clone())),
+        _ => Err(RenderError::named(
+            "gpu scene package check: not a string or null", what)),
+    }
+}
+
+/// Validate one package environment object: base fog/background/
+/// exposure/bloom rules (orphan modifiers refused, ranges are
+/// the Extract constants) and the env IBL group above. Nothing
+/// is default-filled into a verdict: an unstated field stays
+/// null, a missing env group is the registered old-package
+/// form, and every stated env value must pass the same
+/// ExtractedEnvironment::validate a scene author faces.
+pub(crate) fn check_environment(env: &Json) -> RenderResult<()> {
+    // Env group presence: all six, none (old package), or loud.
+    let mut present = 0usize;
+    let mut i = 0;
+    while i < ENV_IBL_KEYS.len() {
+        if env.get(ENV_IBL_KEYS[i]).is_some() {
+            present += 1;
+        }
+        i += 1;
+    }
+    if present == 0 {
+        exact_keys(env, &ENV_BASE_KEYS, "environment")?;
+    } else if present == ENV_IBL_KEYS.len() {
+        let mut keys: Vec<&str> = Vec::new();
+        i = 0;
+        while i < ENV_BASE_KEYS.len() {
+            keys.push(ENV_BASE_KEYS[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < ENV_IBL_KEYS.len() {
+            keys.push(ENV_IBL_KEYS[i]);
+            i += 1;
+        }
+        exact_keys(env, keys.as_slice(), "environment")?;
+    } else {
+        return Err(err(
+            "environment env IBL keys partial (useEnv/envKind/\
+             envAtlas/envIntensity/envBoxCenter/\
+             envBoxHalfExtents are one group; a pre-env package \
+             omits all six)"));
+    }
+
+    let sigma = as_opt_num(field(env, "fogSigma")?,
+        "environment.fogSigma")?;
+    if let Some(s) = sigma {
+        if !(s >= 0.0 && s <= MAX_FOG_DENSITY) {
+            return Err(err("environment fogSigma out of [0,1]"));
+        }
+    }
+    if let Some(h) = as_opt_num(field(env, "fogHeight")?,
+        "environment.fogHeight")? {
+        if sigma.is_none() {
+            return Err(err(
+                "environment fogHeight stated without fogSigma"));
+        }
+        if !(h > 0.0 && h <= MAX_FOG_HEIGHT) {
+            return Err(err("environment fogHeight out of (0,1000]"));
+        }
+    }
+    let background = as_opt_arr3(field(env, "background")?,
+        "environment.background")?;
+    if let Some(c) = background {
+        check_color("environment.background", c)?;
+    }
+    if let Some(s) = as_opt_num(field(env, "backgroundStrength")?,
+        "environment.backgroundStrength")? {
+        if background.is_none() {
+            return Err(err(
+                "environment backgroundStrength stated without \
+                 background"));
+        }
+        if !(s >= 0.0 && s <= MAX_WORLD_STRENGTH) {
+            return Err(err(
+                "environment backgroundStrength out of [0,100]"));
+        }
+    }
+    if let Some(e) = as_opt_num(field(env, "exposure")?,
+        "environment.exposure")? {
+        if !(e >= -MAX_EXPOSURE && e <= MAX_EXPOSURE) {
+            return Err(err("environment exposure out of [-16,16]"));
+        }
+    }
+    if let Some(b) = as_opt_num(field(env, "bloom")?,
+        "environment.bloom")? {
+        check_unit("environment.bloom", b)?;
+    }
+
+    if present == 0 {
+        return Ok(());
+    }
+    // Env IBL group: parse the package spelling (Y-up box
+    // centre/half extents -- ranges are axis-symmetric, so the
+    // Extract validate verdict is frame-independent) and run
+    // the single-source Extract rules on it.
+    let mut stated = ExtractedEnvironment::defaults();
+    stated.use_env = as_bool(field(env, "useEnv")?,
+        "environment.useEnv")?;
+    stated.env_kind = match opt_str(field(env, "envKind")?,
+        "environment.envKind")? {
+        None => None,
+        Some(name) => {
+            if name.as_str() == EnvKind::ProceduralStudio.name() {
+                Some(EnvKind::ProceduralStudio)
+            } else if name.as_str() == EnvKind::Atlas.name() {
+                Some(EnvKind::Atlas)
+            } else {
+                return Err(RenderError::named(
+                    "gpu scene package check: unknown \
+                     environment.envKind",
+                    name.as_str()));
+            }
+        }
+    };
+    stated.env_atlas = opt_str(field(env, "envAtlas")?,
+        "environment.envAtlas")?;
+    stated.env_intensity = as_opt_num(field(env, "envIntensity")?,
+        "environment.envIntensity")?;
+    stated.env_box_center = as_opt_arr3(field(env, "envBoxCenter")?,
+        "environment.envBoxCenter")?;
+    stated.env_box_half_extents = as_opt_arr3(
+        field(env, "envBoxHalfExtents")?,
+        "environment.envBoxHalfExtents")?;
+    match stated.validate() {
+        Ok(()) => Ok(()),
+        Err(e) => Err(err(e.message.as_str())),
+    }
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    crate::build_snapshot::contains(haystack, needle)
+}
+
+fn replace_once(text: &str, from: &str, to: &str)
+    -> RenderResult<String>
+{
+    let b = text.as_bytes();
+    let f = from.as_bytes();
+    let mut i = 0;
+    while i + f.len() <= b.len() {
+        let mut same = true;
+        let mut j = 0;
+        while j < f.len() {
+            if b[i + j] != f[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            let mut out = String::new();
+            let mut k = 0;
+            while k < i {
+                out.push(b[k] as char);
+                k += 1;
+            }
+            out.push_str(to);
+            k = i + f.len();
+            while k < b.len() {
+                out.push(b[k] as char);
+                k += 1;
+            }
+            return Ok(out);
+        }
+        i += 1;
+    }
+    Err(err("selftest: replace target missing"))
+}
+
+pub fn selftest() -> RenderResult<usize> {
+    let mut passed = 0usize;
+    // Env IBL semantics (PlayCanvas useSkybox/
+    // skyboxIntensity): gate on by default, unstated kind/
+    // intensity resolve procedural-studio/1; welcome shape
+    // (atlas 0.25, no box) and car
+    // shape (atlas 2.6, room box Z-up) active verbatim;
+    // stated kind + unstated intensity resolves to 1.
+    let d = ExtractedEnvironment::defaults();
+    if !d.use_env || !d.env_ibl_active() || d.env_ibl_stated()
+        || d.env_kind_resolved() != EnvKind::ProceduralStudio
+        || d.env_intensity_resolved() != 1.0
+    {
+        return Err(RenderError::new("selftest: env defaults active"));
+    }
+    let mut welcome = crate::extract::sample_scene();
+    welcome.environment.env_kind = Some(EnvKind::Atlas);
+    welcome.environment.env_atlas =
+        Some(str_of("studio-env-atlas.png"));
+    welcome.environment.env_intensity = Some(0.25);
+    welcome.validate()?;
+    let mut car = crate::extract::sample_scene();
+    car.environment.env_kind = Some(EnvKind::Atlas);
+    car.environment.env_atlas =
+        Some(str_of("car-showroom-env-atlas.png"));
+    car.environment.env_intensity = Some(2.6);
+    car.environment.env_box_center = Some((0.0, 0.0, 2.5));
+    car.environment.env_box_half_extents = Some((9.0, 11.0, 2.5));
+    car.validate()?;
+    let mut studio = crate::extract::sample_scene();
+    studio.environment.env_kind = Some(EnvKind::ProceduralStudio);
+    studio.validate()?;
+    if !welcome.environment.env_ibl_active()
+        || welcome.environment.env_intensity_resolved() != 0.25
+        || car.environment.env_intensity_resolved() != 2.6
+        || studio.environment.env_intensity_resolved() != 1.0
+    {
+        return Err(RenderError::new("selftest: env resolved wrong"));
+    }
+    passed += 1;
+    // Env negative probes: closed gate with stated face,
+    // atlas file/kind mismatch, escaping atlas path, bad
+    // intensity, one-sided / non-positive box all refuse.
+    let mut bad = welcome.clone();
+    bad.environment.use_env = false;
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: use_env=false stated ok"));
+    }
+    let mut bad = crate::extract::sample_scene();
+    bad.environment.env_kind = Some(EnvKind::Atlas);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: atlas without file ok"));
+    }
+    bad.environment.env_kind = Some(EnvKind::ProceduralStudio);
+    bad.environment.env_atlas = Some(str_of("x.png"));
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: atlas file orphan ok"));
+    }
+    bad.environment.env_kind = Some(EnvKind::Atlas);
+    bad.environment.env_atlas = Some(str_of("../x.png"));
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: escaping atlas ok"));
+    }
+    bad.environment.env_atlas = Some(str_of("x.png"));
+    bad.environment.env_intensity = Some(-0.25);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: negative intensity ok"));
+    }
+    bad.environment.env_intensity = Some(f64::NAN);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: NaN intensity ok"));
+    }
+    bad.environment.env_intensity = Some(MAX_ENV_INTENSITY + 1.0);
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: intensity >100 ok"));
+    }
+    bad.environment.env_intensity = None;
+    bad.environment.env_box_center = Some((0.0, 0.0, 2.5));
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: one-sided box ok"));
+    }
+    bad.environment.env_box_half_extents = Some((9.0, 0.0, 2.5));
+    if bad.validate().is_ok() {
+        return Err(RenderError::new("selftest: zero half extent ok"));
+    }
+    passed += 1;
+
+    // Welcome shape through writer+checker: atlas 0.25, no
+    // box, gate open -- skyboxIntensity semantics verbatim,
+    // never folded into backgroundStrength/exposure.
+    let mut welcome = crate::extract::sample_scene();
+    welcome.environment.env_kind = Some(EnvKind::Atlas);
+    welcome.environment.env_atlas =
+        Some(str_of("studio-env-atlas.png"));
+    welcome.environment.env_intensity = Some(0.25);
+    let json = crate::gpu_scene::gpu_scene_json(&welcome)?;
+    let expected: [&str; 4] = [
+        "\"useEnv\": true",
+        "\"envKind\": \"atlas\"",
+        "\"envAtlas\": \"studio-env-atlas.png\"",
+        "\"envIntensity\": 0.25, \"envBoxCenter\": null, \
+         \"envBoxHalfExtents\": null",
+    ];
+    let mut i = 0;
+    while i < expected.len() {
+        if !contains(json.as_str(), expected[i]) {
+            return Err(RenderError::named(
+                "selftest: welcome env package missing",
+                expected[i]));
+        }
+        i += 1;
+    }
+    crate::gpu_scene_check::validate_gpu_scene_json(json.as_str())?;
+    passed += 1;
+
+    // Car shape: atlas 2.6 box-projected; the Z-up Extract box
+    // centre (0,0,2.5) / half (9,11,2.5) lands as the
+    // PlayCanvas Y-up roomBox centre [0, 2.5, 0] / half
+    // [9, 2.5, 11] verbatim in the package.
+    let mut car = crate::extract::sample_scene();
+    car.environment.env_kind = Some(EnvKind::Atlas);
+    car.environment.env_atlas =
+        Some(str_of("car-showroom-env-atlas.png"));
+    car.environment.env_intensity = Some(2.6);
+    car.environment.env_box_center = Some((0.0, 0.0, 2.5));
+    car.environment.env_box_half_extents = Some((9.0, 11.0, 2.5));
+    let car_json = crate::gpu_scene::gpu_scene_json(&car)?;
+    if !contains(car_json.as_str(), "\"envIntensity\": 2.6")
+        || !contains(car_json.as_str(),
+            "\"envBoxCenter\": [0, 2.5, 0]")
+        || !contains(car_json.as_str(),
+            "\"envBoxHalfExtents\": [9, 2.5, 11]")
+    {
+        return Err(err("selftest: car env package wrong"));
+    }
+    crate::gpu_scene_check::validate_gpu_scene_json(
+        car_json.as_str())?;
+    passed += 1;
+
+    // Old package compat: the whole env group stripped (the
+    // pre-env writer form) still passes the checker; the
+    // defaults it reads as are pinned in hb_gpu scene_env.
+    let old = replace_once(json.as_str(),
+        ", \"useEnv\": true, \"envKind\": \"atlas\", \
+         \"envAtlas\": \"studio-env-atlas.png\", \
+         \"envIntensity\": 0.25, \"envBoxCenter\": null, \
+         \"envBoxHalfExtents\": null",
+        "")?;
+    crate::gpu_scene_check::validate_gpu_scene_json(old.as_str())?;
+    passed += 1;
+
+    // Negative probes on the package spelling: partial group,
+    // unknown kind, closed gate with stated kind, atlas kind
+    // without file, negative intensity, one-sided box and an
+    // unknown env key all refuse at the checker.
+    let bads: [&str; 7] = [
+        // partial group (envIntensity dropped)
+        ", \"envIntensity\": 0.25",
+        // unknown kind
+        "\"envKind\": \"atlas\"",
+        // closed gate, kind still stated
+        "\"useEnv\": true",
+        // atlas kind without file
+        "\"envAtlas\": \"studio-env-atlas.png\"",
+        // negative intensity
+        "\"envIntensity\": 0.25",
+        // one-sided box
+        "\"envBoxCenter\": null",
+        // unknown key inside environment
+        "\"useEnv\": true",
+    ];
+    let tos: [&str; 7] = [
+        "",
+        "\"envKind\": \"cubemap\"",
+        "\"useEnv\": false",
+        "\"envAtlas\": null",
+        "\"envIntensity\": -0.25",
+        "\"envBoxCenter\": [0, 2.5, 0]",
+        "\"useEnv\": true, \"envGlow\": 1",
+    ];
+    i = 0;
+    while i < bads.len() {
+        let bad = replace_once(json.as_str(), bads[i], tos[i])?;
+        if crate::gpu_scene_check::validate_gpu_scene_json(
+            bad.as_str()).is_ok()
+        {
+            return Err(RenderError::named(
+                "selftest: bad env package accepted", tos[i]));
+        }
+        i += 1;
+    }
+    passed += 1;
+    Ok(passed)
+}
