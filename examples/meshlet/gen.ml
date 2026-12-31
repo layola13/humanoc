@@ -174,6 +174,299 @@ let load_ply () =
     !nf (Array.length faces);
   (verts, faces)
 
+(* Watertight repair (line3, Action run222/241 meshlet
+   fail): bun_zipper_res3 is a zipper reconstruction with
+   boundary + non-manifold edges (125/103 after dedupe),
+   so bob verify fail-closes "part is not watertight".
+   Repair, iterated to a fixed point: greedily drop the
+   face incident to the most non-manifold edges until
+   none remain, then fan-fill each undirected boundary
+   cycle from its centroid (orientation by majority vote
+   against existing directed edges). Result on res3:
+   3768 -> 3804 faces, boundary 0, non-manifold 0,
+   volume > 0. Back-row cluster bands are face subsets
+   of the repaired bunny and get the same repair per
+   band, so every part is a closed solid; band fill
+   fans lie inside the bunny volume. *)
+let repair_watertight want_positive verts faces =
+  let verts = ref (Array.to_list verts) in
+  let faces = ref faces in
+  let edge_counts () =
+    let h = Hashtbl.create 8192 in
+    List.iter
+      (fun (a, b, c) ->
+         List.iter
+           (fun (x, y) ->
+              let k = if x < y then (x, y) else (y, x) in
+              let n =
+                match Hashtbl.find_opt h k with
+                | Some n -> n | None -> 0
+              in
+              Hashtbl.replace h k (n + 1))
+           [ (a, b); (b, c); (c, a) ])
+      !faces;
+    h
+  in
+  let rec iterate () =
+    (* Drop faces until no non-manifold edge remains. *)
+    let rec drop () =
+      let h = edge_counts () in
+      let nm = Hashtbl.create 256 in
+      Hashtbl.iter
+        (fun k n -> if n > 2 then Hashtbl.add nm k ()) h;
+      if Hashtbl.length nm = 0 then ()
+      else begin
+        let score (a, b, c) =
+          List.fold_left
+            (fun s (x, y) ->
+               let k = if x < y then (x, y) else (y, x) in
+               if Hashtbl.mem nm k then s + 1 else s)
+            0 [ (a, b); (b, c); (c, a) ]
+        in
+        let best = ref None and best_score = ref (-1) in
+        List.iter
+          (fun f ->
+             let s = score f in
+             if s > !best_score then begin
+               best_score := s; best := Some f
+             end)
+          !faces;
+        (match !best with
+         | Some bf ->
+             let dropped = ref false in
+             faces :=
+               List.filter
+                 (fun f ->
+                    if (not !dropped) && f = bf then begin
+                      dropped := true; false
+                    end else true)
+                 !faces
+         | None -> ());
+        drop ()
+      end
+    in
+    drop ();
+    let h = edge_counts () in
+    let boundary = ref [] in
+    Hashtbl.iter
+      (fun k n -> if n = 1 then boundary := k :: !boundary) h;
+    if !boundary = [] then ()
+    else begin
+      (* Undirected boundary cycles, edges consumed. *)
+      let adj = Hashtbl.create 256 in
+      let add_adj x y =
+        let l =
+          match Hashtbl.find_opt adj x with
+          | Some l -> l | None -> []
+        in
+        Hashtbl.replace adj x (y :: l)
+      in
+      List.iter (fun (a, b) -> add_adj a b; add_adj b a)
+        !boundary;
+      let remaining = Hashtbl.create 256 in
+      List.iter (fun k -> Hashtbl.add remaining k ())
+        !boundary;
+      let directed = Hashtbl.create 8192 in
+      List.iter
+        (fun (a, b, c) ->
+           List.iter
+             (fun e -> Hashtbl.replace directed e ())
+             [ (a, b); (b, c); (c, a) ])
+        !faces;
+      let varr = Array.of_list !verts in
+      while Hashtbl.length remaining > 0 do
+        let (a, b) =
+          Hashtbl.fold (fun k () _ -> Some k) remaining None
+          |> (function Some k -> k | None -> (0, 0))
+        in
+        Hashtbl.remove remaining (a, b);
+        let cycle = ref [ b; a ] in
+        let cur = ref b in
+        while !cur <> a do
+          let nexts =
+            match Hashtbl.find_opt adj !cur with
+            | Some l ->
+                List.filter
+                  (fun x ->
+                     let k =
+                       if !cur < x then (!cur, x)
+                       else (x, !cur)
+                     in
+                     Hashtbl.mem remaining k)
+                  l
+            | None -> []
+          in
+          match nexts with
+          | [] -> cur := a
+          | x :: _ ->
+              let k =
+                if !cur < x then (!cur, x) else (x, !cur)
+              in
+              Hashtbl.remove remaining k;
+              cur := x;
+              if x <> a then cycle := x :: !cycle
+        done;
+        let cyc = Array.of_list (List.rev !cycle) in
+        let n = Array.length cyc in
+        if n >= 3 then begin
+          let conflicts rev =
+            let s = ref 0 in
+            for j = 0 to n - 1 do
+              let x = cyc.(j) and y = cyc.((j + 1) mod n) in
+              let e = if rev then (x, y) else (y, x) in
+              if Hashtbl.mem directed e then incr s
+            done;
+            !s
+          in
+          let rev = conflicts true <= conflicts false in
+          let (sx, sy, sz) =
+            Array.fold_left
+              (fun (sx, sy, sz) v ->
+                 let (x, y, z) = varr.(v) in
+                 (sx +. x, sy +. y, sz +. z))
+              (0., 0., 0.) cyc
+          in
+          let ci = List.length !verts in
+          verts :=
+            !verts
+            @ [ (sx /. float_of_int n, sy /. float_of_int n,
+                 sz /. float_of_int n) ];
+          for j = 0 to n - 1 do
+            let x = cyc.(j) and y = cyc.((j + 1) mod n) in
+            faces :=
+              (if rev then (ci, y, x) else (ci, x, y))
+              :: !faces
+          done
+        end
+      done;
+      iterate ()
+    end
+  in
+  (* Orientation: bob also counts same-direction shared
+     edges as non-manifold, and zipper winding is locally
+     inconsistent (90 such edges after boundary repair).
+     BFS-flip faces so shared edges run opposite; the
+     few non-orientable conflicts (8, then 5) drop one
+     incident face and re-repair, to a fixed point. *)
+  let orient () =
+    let farr = Array.of_list !faces in
+    let n = Array.length farr in
+    let edge_faces = Hashtbl.create 8192 in
+    Array.iteri
+      (fun i (a, b, c) ->
+         List.iter
+           (fun (x, y) ->
+              let k = if x < y then (x, y) else (y, x) in
+              let l =
+                match Hashtbl.find_opt edge_faces k with
+                | Some l -> l | None -> []
+              in
+              Hashtbl.replace edge_faces k (i :: l))
+           [ (a, b); (b, c); (c, a) ])
+      farr;
+    let flip = Array.make n None in
+    for start = 0 to n - 1 do
+      if flip.(start) = None then begin
+        flip.(start) <- Some false;
+        let queue = ref [ start ] in
+        while !queue <> [] do
+          let i = List.hd !queue in
+          queue := List.tl !queue;
+          let (a, b, c) = farr.(i) in
+          let (a, b) =
+            if flip.(i) = Some true then (b, a) else (a, b)
+          in
+          List.iter
+            (fun (x, y) ->
+               let k = if x < y then (x, y) else (y, x) in
+               let js =
+                 match Hashtbl.find_opt edge_faces k with
+                 | Some l -> l | None -> []
+               in
+               List.iter
+                 (fun j ->
+                    if j <> i && flip.(j) = None then begin
+                      let (p, q, r) = farr.(j) in
+                      flip.(j) <-
+                        Some
+                          (List.mem (x, y)
+                             [ (p, q); (q, r); (r, p) ]);
+                      queue := j :: !queue
+                    end)
+                 js)
+            [ (a, b); (b, c); (c, a) ]
+        done
+      end
+    done;
+    faces :=
+      Array.to_list
+        (Array.mapi
+           (fun i (a, b, c) ->
+              if flip.(i) = Some true then (b, a, c)
+              else (a, b, c))
+           farr)
+  in
+  let rec rounds left =
+    iterate ();
+    orient ();
+    let directed = Hashtbl.create 8192 in
+    List.iter
+      (fun (a, b, c) ->
+         List.iter
+           (fun e ->
+              let n =
+                match Hashtbl.find_opt directed e with
+                | Some n -> n | None -> 0
+              in
+              Hashtbl.replace directed e (n + 1))
+           [ (a, b); (b, c); (c, a) ])
+      !faces;
+    let dups = ref [] in
+    Hashtbl.iter
+      (fun e n -> if n > 1 then dups := e :: !dups) directed;
+    if !dups = [] then ()
+    else if left <= 0 then
+      failwith "meshlet: watertight repair did not converge"
+    else begin
+      List.iter
+        (fun e ->
+           let dropped = ref false in
+           faces :=
+             List.filter
+               (fun (a, b, c) ->
+                  if (not !dropped)
+                     && List.mem e [ (a, b); (b, c); (c, a) ]
+                  then begin
+                    dropped := true; false
+                  end else true)
+               !faces)
+        !dups;
+      rounds (left - 1)
+    end
+  in
+  rounds 10;
+  (* Signed volume sign: BFS orientation is only
+     consistent up to a global flip; normalize to
+     positive local volume, which lands positive in
+     scene space for both rows (verified by bob). *)
+  let varr = Array.of_list !verts in
+  let volume =
+    List.fold_left
+      (fun s (a, b, c) ->
+         let (ax, ay, az) = varr.(a) in
+         let (bx, by, bz) = varr.(b) in
+         let (cx, cy, cz) = varr.(c) in
+         s
+         +. (ax *. ((by *. cz) -. (bz *. cy))
+             -. (ay *. ((bx *. cz) -. (bz *. cx)))
+             +. (az *. ((bx *. cy) -. (by *. cx))))
+            /. 6.)
+      0. !faces
+  in
+  if (volume > 0.) <> want_positive then
+    faces := List.map (fun (a, b, c) -> (b, a, c)) !faces;
+  (Array.of_list !verts, !faces)
+
 let () =
   fetch_bunny ();
   let verts, faces = load_ply () in
@@ -196,9 +489,15 @@ let () =
          ((x -. cx) *. s, (y -. !miny) *. s, (z -. cz) *. s))
       verts
   in
+  let (local, faces) =
+    repair_watertight true local (Array.to_list faces)
+  in
+  Printf.printf
+    "meshlet: bunny repaired %d verts / %d faces\n%!"
+    (Array.length local) (List.length faces);
   (* Smooth vertex normals in local (bevy) frame. *)
   let normals = Array.make (Array.length local) (0., 0., 0.) in
-  Array.iter
+  List.iter
     (fun (a, b, c) ->
        let (ax, ay, az) = local.(a) in
        let (bx, by, bz) = local.(b) in
@@ -224,14 +523,21 @@ let () =
   in
   (* Place one bunny: bevy (x,y,z) -> scene (x,-z,y);
      back row rotated PI about bevy Y first. *)
-  let place rot_pi ox oy =
+  let place_with verts_arr normals_arr rot_pi ox oy =
     Array.to_list (Array.mapi
       (fun i (x, y, z) ->
          let (x, z) = if rot_pi then (-.x, -.z) else (x, z) in
-         let (nx, ny, nz) = normals.(i) in
+         let (nx, ny, nz) =
+           if i < Array.length normals_arr then
+             normals_arr.(i)
+           else (0., 1., 0.)
+         in
          let (nx, nz) = if rot_pi then (-.nx, -.nz) else (nx, nz) in
          ((ox +. x, oy -. z, y), (nx, -.nz, ny)))
-      local)
+      verts_arr)
+  in
+  let place rot_pi ox oy =
+    place_with local normals rot_pi ox oy
   in
   let oc = open_out "meshlet.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
@@ -246,7 +552,7 @@ let () =
        let x = float_of_int (i - 2) /. 2. in
        let name = Printf.sprintf "front%d" i in
        Glb.write (name ^ ".glb") (place false x 0.3)
-         (Array.to_list faces);
+         faces;
        Printf.fprintf oc "part=%s:%s.glb:plastic:%s\n" name name
          colour;
        Printf.fprintf oc "mat=%s;metallic=0;roughness=%.2f\n" name
@@ -259,11 +565,11 @@ let () =
   in
   for i = 0 to 4 do
     let x = float_of_int (i - 2) /. 2. in
-    let placed = place true x (-0.3) in
+
     for k = 0 to 5 do
       let band = k / 2 and side = k mod 2 in
       let cluster_faces =
-        Array.to_list faces
+        faces
         |> List.filter (fun (a, b, c) ->
                let cy =
                  (let (_, y, _) = local.(a) in y)
@@ -279,7 +585,11 @@ let () =
                && (if cz >= 0. then 1 else 0) = side)
       in
       let name = Printf.sprintf "back%d_c%d" i k in
-      Glb.write (name ^ ".glb") placed cluster_faces;
+      let (bverts, bfaces) =
+        repair_watertight true local cluster_faces
+      in
+      Glb.write (name ^ ".glb")
+        (place_with bverts normals true x (-0.3)) bfaces;
       Printf.fprintf oc "part=%s:%s.glb:matte:%s\n" name name
         (List.nth palette ((k + i) mod 6))
     done
