@@ -143,9 +143,10 @@ clip=physics
 clipdecl=physics:5
 clippose=physics:pivot:0,-11.537,0:0,11.537,0
 ground=false
-background=0.169,0.173,0.184:2.3
+background=0.169,0.173,0.184:1.8
 camera=0,-18,6:0,8,-0.5:32
 light=sun:-0.316,-0.158,-0.949:1,1,1:4.2
+light=area:0,-16,10:0,8,0:1,1,1:900:14,8
 |}
 
 let () =

@@ -255,17 +255,17 @@ let () =
   (* BoundingShape::BoundingSphere on Heart: WHITE ring *)
   let ring_pts = List.init 56 (fun i ->
     let a = 2. *. pi *. float i /. 56. in
-    (-4.05 +. bcx +. br *. cos a, -0.22, 0.85 +. bcy +. br *. sin a)) in
+    (-4.05 +. bcx +. br *. cos a, -0.08, 0.89 +. bcy +. br *. sin a)) in
   mesh_part "bounding_circle" (tube ring_pts 0.03 8 true)
     "neon" "1.0,1.0,1.0" None;
   (* BoundingShape::BoundingBox on Extrusion: WHITE AABB frame
      (aabb_3d of the extrusion, half depth 0.5) *)
-  let (hx, hy) = ((mxx -. mnx) /. 2., (mxy -. mny) /. 2.) in
+  let (hx, hy) = ((mxx -. mnx) /. 2. *. 1.12, (mxy -. mny) /. 2. *. 1.18) in
   let (acx, acy) = ((mxx +. mnx) /. 2., (mxy +. mny) /. 2.) in
-  let frame = [ (1.35 +. acx -. hx, -0.85, 0.85 +. acy -. hy);
-                (1.35 +. acx +. hx, -0.85, 0.85 +. acy -. hy);
-                (1.35 +. acx +. hx, -0.85, 0.85 +. acy +. hy);
-                (1.35 +. acx -. hx, -0.85, 0.85 +. acy +. hy) ] in
+  let frame = [ (1.35 +. acx -. hx, -0.72, 0.97 +. acy -. hy);
+                (1.35 +. acx +. hx, -0.72, 0.97 +. acy -. hy);
+                (1.35 +. acx +. hx, -0.72, 0.97 +. acy +. hy);
+                (1.35 +. acx -. hx, -0.72, 0.97 +. acy +. hy) ] in
   mesh_part "bounding_box" (tube frame 0.03 8 true)
     "neon" "1.0,1.0,1.0" None;
   let oc = open_out "math_custom_primitives.humanoc" in

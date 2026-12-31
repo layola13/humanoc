@@ -41,11 +41,11 @@ let () =
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-1.212, -0.48, 3.400) (0.240, 0., 0.) (0., 0., 0.380) 0.035 "MAIN 20S";
-  Stroke_scene.text "white" (-2.643, -0.72, 2.100) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "20";
-  Stroke_scene.text "white" (-1.043, -0.72, 2.100) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "40";
-  Stroke_scene.text "white" (0.557, -0.72, 2.100) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "60";
-  Stroke_scene.text "white" (2.157, -0.72, 2.100) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "80";
+  Stroke_scene.text "white" (-2.643, -0.72, 2.180) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "20";
+  Stroke_scene.text "white" (-1.043, -0.72, 2.180) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "40";
+  Stroke_scene.text "white" (0.557, -0.72, 2.180) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "60";
+  Stroke_scene.text "white" (2.157, -0.72, 2.180) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "80";
   Stroke_scene.text "dark" (-3.540, -0.48, 1.650) (0.200, 0., 0.) (0., 0., 0.320) 0.035 "4S REPEAT";
-  Stroke_scene.text "dark" (-3.884, -0.48, 0.660) (0.200, 0., 0.) (0., 0., 0.300) 0.035 "5S ONCE";
+  Stroke_scene.text "dark" (-3.800, -0.48, 0.660) (0.200, 0., 0.) (0., 0., 0.300) 0.035 "5S ONCE";
   Stroke_scene.text "white" (3.700, -0.55, 1.660) (0.150, 0., 0.) (0., 0., 0.260) 0.035 "PAUSE";
   Printf.printf "time_timers: %d glb parts written\n" (10 + Stroke_scene.count ())

@@ -102,7 +102,7 @@ let composite_over_clear src dst =
 let () =
   Hb_geometry.obox_scene "bird_card.glb" (0., 0., 2.)
     ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.))
-    (1.2, 1.2, 0.02);
+    (1.5, 1.5, 0.02);
   Bevy_asset.fetch "assets/branding"
     [ ("bevy_bird_dark.png", 10450,
        "7d5f57e1b8378d5be1da8368ffd74d65") ];

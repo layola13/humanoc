@@ -120,8 +120,8 @@ rig=none
 ground=false
 camera=-1.7,-4.3,2.6:0,0,0:45
 light=point:4,-4,8:1,1,1:15030:0
-light=area:0,-4,5:0,0,0:1,1,1:250:6,4
-background=0.169,0.173,0.184:1.35
+light=area:0,-4,5:0,0,0:1,1,1:800:6,4
+background=0.169,0.173,0.184:1.5
 |}
 
 (* deterministic LCG standing in for ChaCha8Rng (registered) *)

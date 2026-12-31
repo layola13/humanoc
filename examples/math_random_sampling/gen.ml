@@ -122,7 +122,7 @@ rig=none
 ground=false
 camera=-2,-5,3:0,0,0:45
 light=point:4,-4,8:1,1,1:2000:0
-light=area:-2,-5,4:0,0,0:1,1,1:300:6,4
+light=area:-2,-5,4:0,0,0:1,1,1:520:6,4
 background=0.169,0.173,0.184:1.7
 |}
 
@@ -162,7 +162,7 @@ let () =
     mesh_part (Printf.sprintf "cuboid_edge_%d" i)
       (tube (bob (List.nth corners a)) (bob (List.nth corners b))
          0.025 8)
-      "plastic" "0.45,0.30,0.90") edges;
+      "plastic" "0.32,0.20,0.78") edges;
   for i = 0 to 99 do
     mesh_part (Printf.sprintf "interior_%d" i)
       (sphere (bob (sample_interior ())) 0.03)
