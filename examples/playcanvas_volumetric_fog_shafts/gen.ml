@@ -149,7 +149,10 @@ let shell () =
         !faces
   done;
   let dirs = Array.init !dir_count (fun i -> Hashtbl.find dir_tbl i) in
-  let r_out = 0.90 and r_in = 0.855 in
+  (* thin shell (was 0.855): thick hole tunnels vignetted
+     the through-hole beams into blotches; 0.022 wall
+     keeps watertight rims and lets stripes separate *)
+  let r_out = 0.90 and r_in = 0.878 in
   let verts = ref [] and count = ref 0 in
   let push p n =
     verts := (p, n) :: !verts;

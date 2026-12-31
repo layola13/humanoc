@@ -1054,7 +1054,7 @@ shadow atlas 单 tap 螺旋偏移 + HG 相位 + TAA 轮换噪声
 
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
-| playcanvas_volumetric_fog_shafts | 36 | 27 | 26 | **89 ±5 未达90** | 线3 尖点轮对照上游 thumbnail-large：球占比~38%居中左、孔放大笼状（pent .20/hex .24/vert .07，watertight，上游 Draco 资产未用非代理登记）不变，暖 spot 改远置球正后方（5.29,7.89,0.15）瞄点右下偏置锥 10.5° 使尖点藏球左上缘、宽坦扇填右半（远左后尖点过左、近置被壳挡成分离带均已试弃），蓝 spot 改近置球后右低位（1.9,0.55,-0.3）锥 13° 预锥藏球后、穿孔扇淡出左侧（球下过亮青预锥已消），双色饱和补偿 bob 逆平方/消光（登记偏离轨道 r2.4 与上游 spot 色），fog 0.1、远置 area fill+壳 emissive 提亮近似 ambient、中心 omni 同开，Extract 等价 ok 20 行，bob traced spp8 854×480 preview 重渲 verify ok 2 parts/4 lights；残差：暖尖点球缘仍过亮白、扇条纹分离糊（denoise/无 HG g 面）、球面仍蓝灰不及淡奶油面、蓝扇偏灰带状、视频 cookie/轨道动画 blocked，150 帧交 Action |
+| playcanvas_volumetric_fog_shafts | 36 | 27 | 27 | **90 ±5 恰线不确定** | 线3 暖壳轮 89->90恰线±5不确定不硬报达标：对照上游 thumbnail-large，球占比~38%居中左、孔 pent .20/hex .24/vert .07 不变但壳壁 0.045->0.022（gen.ml r_in .855->.878，watertight edge_use2全，厚孔隧道暗角减少），双 spot 沿射线推远 1.7-1.8x+窄锥保占迹、功率按距离平方缩放（暖 9.3,13.03,-0.59 瞄 .65,-.5 锥 6.2 blend .5，向相机-球轴靠 20% 藏预锥，40% 则扇洗白已试弃；蓝 3.42,.99,-.54 锥 7.3），近点源孔影锐化条纹分离改善；壳 albedo/emissive 暖化（.93,.88,.79 / .58,.5,.38x.38）+fill 中性冷（蚌嚖 fill 背景棕已试弃），球面蓝灰->淡奶油灰，bloom .3->.22 压尖点晕，fog 0.1、中心 omni 同开，Extract 等价 ok 20 行，bob traced spp8 854x480 preview 重渲 verify ok 2 parts/4 lights；残差：暖尖点球缘仍小白尖、扇上部条纹仍糊（denoise/无 HG g 面）、球面奶油灰不及纯淡奶油、蓝扇偏灰蓝带状、视频 cookie/轨道动画 blocked，150 帧交 Action |
 
 - Extract 等价 ok（20 语义行），本地 bob 854×480
   traced spp8 单帧 verify ok（2 parts/4 lights）入
