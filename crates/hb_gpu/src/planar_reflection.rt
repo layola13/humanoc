@@ -1,0 +1,999 @@
+// hb_gpu::planar_reflection — PlayCanvas-form planar
+// reflection contract for the fast main frame (line4,
+// 2026-12-31; docs/FAST_PLANAR_MAIN.md).
+//
+// This replaces the line3 probe form (mirrored geometry +
+// screen-space composite behind --planar-floor) as the
+// welcome fast frame's floor reflection, in the shape
+// PlayCanvas itself uses for demos/welcome:
+//   1. a mirrored camera below the floor plane renders
+//      the World layer — every draw except the floor
+//      itself (planar_reflection_frame drops the floor
+//      draw, the layer exclusion) — at half resolution;
+//   2. that render is the floor material's
+//      planarReflectionMap: linear HDR (unpresented from
+//      the package draw's presented readback, see the
+//      residual note below) with a full mip chain, so
+//      gloss selects a mip level instead of a tap blur;
+//   3. every frame the floor material is assigned
+//      planarReflectionMap + planarReflectionMatrix
+//      (FloorPlanarMaterial below, packed into the
+//      composite uniform): matrix = bias * P_refl *
+//      V_refl, and a floor point P samples the map at
+//      (matrix * vec4(P,1)).xy / .w — projective texture
+//      mapping, not screen uv;
+//   4. gloss is the upstream stated 0.93 (welcome floor
+//      #263034 gloss 0.93, examples/playcanvas_welcome);
+//      the package roughness 0.06 is the bob-traced
+//      calibration of the same surface and is not
+//      overwritten. Gloss drives the mip lod
+//      ((1-gloss) * (levels-1)) and the Fresnel weight
+//      keeps the line3 PlayCanvas planar-intensity
+//      calibration (strength / cap in planar_floor.rt).
+//
+// The composite that evaluates the floor material term
+// is planar_reflection_frame's GPU pass (hand SPIR-V in
+// planar_reflection_spirv.rt); it runs inside the
+// default --scene-package fast frame whenever the
+// package has exactly one reflective floor
+// (probe_main routing), so the reflection is part of
+// the main frame, not a probe-only frame. The CPU
+// mirror below is formula-equal and judges the GPU
+// readback (non-floor pixels byte-identical, floor
+// movement + orange-reflection pixels quantified).
+//
+// Registered residuals, not hidden: the reflection map
+// source is the package draw's presented RGBA8 readback
+// unpresented to linear HDR (hdr_present inverse), so
+// its dynamic range is 8-bit-quantised — a true
+// RGBA16F render-target chain (package MRT linear
+// write bound directly as the map) is the upgrade when
+// render-target-as-texture chaining lands in this
+// crate; the map itself, its mip chain and the blend
+// are linear HDR and present happens exactly once in
+// the composite. No oblique clip plane yet: geometry
+// below the plane (none in welcome; the floor draw is
+// excluded) would leak into the map. Mask is still the
+// line3 mutation render, not an MRT material-id.
+// bob traced remains the sole acceptance truth; the
+// fast frame enters no preview/ledger/verify.
+
+use crate::camera::{GpuCamera, Mat4};
+use crate::hdr_present::{
+    exposure_factor, present_byte, unpresent_byte,
+};
+use crate::planar_floor::{
+    fresnel_weight, PlanarParams,
+    FLOOR_MAX_ROUGHNESS, FLOOR_MAX_THICKNESS,
+    FLOOR_MIN_EXTENT, FLOOR_MIN_METALLIC, PLANAR_MAX_WEIGHT,
+    PLANAR_STRENGTH,
+};
+use crate::scene_consume::{
+    read_f32, ConsumedScene, OFF_MATERIALS,
+    SCENE_MATERIAL_BYTES,
+};
+
+/// Upstream stated floor gloss (header). PlayCanvas
+/// welcome floor glossiness 0.93.
+pub const PLANAR_GLOSS: f32 = 0.93;
+/// Composite descriptor bindings (set 0).
+pub const REFL_BINDING_UNIFORM: u32 = 0;
+pub const REFL_BINDING_MAIN: u32 = 1;
+pub const REFL_BINDING_MAP: u32 = 2;
+pub const REFL_BINDING_MASK: u32 = 3;
+pub const REFL_BINDING_MAIN_HDR: u32 = 4;
+/// Composite uniform bytes: mat4 + 6 vec4 (pack below).
+pub const REFL_UNIFORM_BYTES: usize = 160;
+
+fn err(msg: String) -> String {
+    format!("gpu planar reflection: {}", msg)
+}
+
+/// The floor material assignment for one frame
+/// (PlayCanvas form): planarReflectionMap shape +
+/// planarReflectionMatrix + gloss, recomputed and
+/// re-assigned every frame from the live camera.
+#[derive(Clone, Copy, Debug)]
+pub struct FloorPlanarMaterial {
+    pub gloss: f32,
+    /// bias * P_refl * V_refl (column-major).
+    pub planar_reflection_matrix: Mat4,
+    pub map_width: u32,
+    pub map_height: u32,
+    pub map_mip_levels: u32,
+    /// Mip lod the gloss selects in the map.
+    pub lod: f32,
+}
+
+/// Mirror a point across the horizontal plane y=plane_y.
+pub fn mirror_point(
+    p: (f64, f64, f64),
+    plane_y: f64,
+) -> (f64, f64, f64) {
+    (p.0, 2.0 * plane_y - p.1, p.2)
+}
+
+/// The reflection camera: eye and target mirrored
+/// across the floor plane, same fov/near/far. This is a
+/// proper rotation camera (look_at with +Y up; the
+/// right vector is unchanged by the mirror, forward and
+/// up flip their y), so winding/culling match the main
+/// camera — unlike mirrored geometry, which flips
+/// winding. The planar matrix below is built from this
+/// same camera, so projective sampling is exact for
+/// floor points by construction.
+pub fn mirrored_camera(
+    camera: &GpuCamera,
+    plane_y: f64,
+) -> GpuCamera {
+    GpuCamera {
+        eye: mirror_point(camera.eye, plane_y),
+        target: mirror_point(camera.target, plane_y),
+        fov_deg: camera.fov_deg,
+        near: camera.near,
+        far: camera.far,
+        ortho: camera.ortho,
+        ortho_half_height: camera.ortho_half_height,
+    }
+}
+
+/// bias * P_refl * V_refl: world point -> (u*w, v*w, z,
+/// w) with uv in map space (v=0 top; Vulkan NDC y is
+/// down, so v = (ndc.y+1)/2, u = (ndc.x+1)/2).
+pub fn planar_reflection_matrix(
+    camera: &GpuCamera,
+    plane_y: f64,
+    aspect: f64,
+) -> Result<Mat4, String> {
+    let refl = mirrored_camera(camera, plane_y);
+    let proj = refl.projection(aspect)?;
+    let vp = proj.mul(&refl.view());
+    let mut bias = Mat4::identity();
+    bias.m[0] = 0.5;
+    bias.m[5] = 0.5;
+    bias.m[12] = 0.5;
+    bias.m[13] = 0.5;
+    Ok(bias.mul(&vp))
+}
+
+/// Projective map uv for a world point; None when the
+/// point is on/behind the reflection camera plane.
+pub fn project_uv(
+    matrix: &Mat4,
+    p: (f64, f64, f64),
+) -> Option<(f64, f64)> {
+    let (x, y, _z, w) = matrix.transform(p);
+    if !(w > 0.0) {
+        return None;
+    }
+    Some((x / w, y / w))
+}
+
+/// Full mip chain depth for a map of w x h.
+pub fn mip_levels(width: u32, height: u32) -> u32 {
+    let mut levels = 1u32;
+    let mut w = width;
+    let mut h = height;
+    while w > 1 || h > 1 {
+        w = if w > 1 { w / 2 } else { 1 };
+        h = if h > 1 { h / 2 } else { 1 };
+        levels += 1;
+    }
+    levels
+}
+
+/// Mip lod for a gloss value: gloss 1 samples the sharp
+/// level 0, gloss 0 the coarsest level.
+pub fn gloss_lod(gloss: f32, levels: u32) -> f32 {
+    let g = if gloss < 0.0 {
+        0.0
+    } else if gloss > 1.0 {
+        1.0
+    } else {
+        gloss
+    };
+    (1.0 - g) * (levels.saturating_sub(1)) as f32
+}
+
+/// Assign the floor material for this frame: map shape
+/// (half-resolution reflection render), matrix from the
+/// live camera, gloss 0.93.
+pub fn assign_floor_material(
+    consumed: &ConsumedScene,
+    floor: &ReflectiveFloor,
+    map_width: u32,
+    map_height: u32,
+) -> Result<FloorPlanarMaterial, String> {
+    if map_width == 0 || map_height == 0 {
+        return Err(err(format!(
+            "reflection map {}x{} is empty",
+            map_width, map_height
+        )));
+    }
+    let aspect = map_width as f64 / map_height as f64;
+    let matrix = planar_reflection_matrix(
+        &consumed.camera,
+        floor.plane_y,
+        aspect,
+    )?;
+    let levels = mip_levels(map_width, map_height);
+    Ok(FloorPlanarMaterial {
+        gloss: PLANAR_GLOSS,
+        planar_reflection_matrix: matrix,
+        map_width,
+        map_height,
+        map_mip_levels: levels,
+        lod: gloss_lod(PLANAR_GLOSS, levels),
+    })
+}
+
+/// Linear-HDR mip chain of the reflection map. Level 0
+/// is the mirrored-camera render unpresented to linear
+/// HDR; each coarser level is the 2x2 box filter of the
+/// finer one in linear space (the GPU sampler's linear
+/// mipmap mode interpolates between levels).
+#[derive(Drop, Clone, Debug)]
+pub struct HdrMipChain {
+    /// (width, height, rgba f32 texels) per level.
+    pub levels: Vec<(u32, u32, Vec<f32>)>,
+}
+
+pub fn build_hdr_mip_chain(
+    presented: &[u8],
+    width: u32,
+    height: u32,
+    exposure_stops: f32,
+) -> Result<HdrMipChain, String> {
+    let total = (width * height) as usize;
+    if presented.len() != total * 4 || width == 0 || height == 0 {
+        return Err(err(format!(
+            "reflection readback {} bytes vs {}x{}",
+            presented.len(),
+            width,
+            height
+        )));
+    }
+    let mut level0: Vec<f32> = Vec::new();
+    let mut p = 0usize;
+    while p < total {
+        let mut a = 0usize;
+        while a < 3 {
+            level0.push(unpresent_byte(
+                presented[p * 4 + a],
+                exposure_stops,
+            ));
+            a += 1;
+        }
+        level0.push(1.0);
+        p += 1;
+    }
+    let mut levels: Vec<(u32, u32, Vec<f32>)> =
+        vec![(width, height, level0)];
+    loop {
+        let (w, h, texels) = &levels[levels.len() - 1];
+        if *w == 1 && *h == 1 {
+            break;
+        }
+        let nw = if *w > 1 { *w / 2 } else { 1 };
+        let nh = if *h > 1 { *h / 2 } else { 1 };
+        let mut next: Vec<f32> = Vec::new();
+        let mut y = 0u32;
+        while y < nh {
+            let mut x = 0u32;
+            while x < nw {
+                let mut acc = [0.0f32; 4];
+                let mut count = 0.0f32;
+                let mut dy = 0u32;
+                while dy < 2 {
+                    let sy = y * 2 + dy;
+                    if sy < *h {
+                        let mut dx = 0u32;
+                        while dx < 2 {
+                            let sx = x * 2 + dx;
+                            if sx < *w {
+                                let base =
+                                    ((sy * *w + sx) * 4) as usize;
+                                let mut a = 0usize;
+                                while a < 4 {
+                                    acc[a] += texels[base + a];
+                                    a += 1;
+                                }
+                                count += 1.0;
+                            }
+                            dx += 1;
+                        }
+                    }
+                    dy += 1;
+                }
+                let mut a = 0usize;
+                while a < 4 {
+                    next.push(acc[a] / count);
+                    a += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        levels.push((nw, nh, next));
+    }
+    Ok(HdrMipChain { levels })
+}
+
+/// f32 -> IEEE half bits (round-to-nearest-even on the
+/// mantissa, subnormals flushed by the shift path;
+/// HDR texels here are small positive values).
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7fffff;
+    if exp == 0xff {
+        // Inf / NaN: keep a quiet NaN / inf shape.
+        return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        // Subnormal half: shift the implicit-1 mantissa.
+        let m = mant | 0x800000;
+        let shift = (14 - e) as u32;
+        let mut half_mant = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway
+            || (rem == halfway && half_mant & 1 == 1)
+        {
+            half_mant += 1;
+        }
+        return sign | half_mant as u16;
+    }
+    let mut half = sign | ((e as u16) << 10) | (mant >> 13) as u16;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) {
+        half += 1;
+    }
+    half
+}
+
+/// One mip level as RGBA16F bytes for upload.
+pub fn mip_level_f16_bytes(
+    chain: &HdrMipChain,
+    level: usize,
+) -> Vec<u8> {
+    let texels = &chain.levels[level].2;
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < texels.len() {
+        let bits = f32_to_f16_bits(texels[i]);
+        out.extend_from_slice(&bits.to_le_bytes());
+        i += 1;
+    }
+    out
+}
+
+/// Presented main frame as linear HDR RGBA16F bytes
+/// (the composite's main_hdr binding; floor pixels
+/// blend in linear HDR, non-floor pass the presented
+/// bytes verbatim so they stay byte-identical).
+pub fn main_hdr_f16_bytes(
+    presented: &[u8],
+    exposure_stops: f32,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut p = 0usize;
+    while p + 4 <= presented.len() {
+        let mut a = 0usize;
+        while a < 3 {
+            let lin =
+                unpresent_byte(presented[p + a], exposure_stops);
+            out.extend_from_slice(
+                &f32_to_f16_bits(lin).to_le_bytes(),
+            );
+            a += 1;
+        }
+        out.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+        p += 4;
+    }
+    out
+}
+
+fn clamp_index(i: i32, n: u32) -> usize {
+    if i < 0 {
+        0
+    } else if i >= n as i32 {
+        (n - 1) as usize
+    } else {
+        i as usize
+    }
+}
+
+fn sample_level_bilinear(
+    level: &(u32, u32, Vec<f32>),
+    u: f32,
+    v: f32,
+) -> [f32; 3] {
+    let (w, h, texels) = level;
+    let x = u * *w as f32 - 0.5;
+    let y = v * *h as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let mut out = [0.0f32; 3];
+    let mut dy = 0usize;
+    while dy < 2 {
+        let yy = clamp_index(y0 + dy as i32, *h);
+        let wy = if dy == 0 { 1.0 - fy } else { fy };
+        let mut dx = 0usize;
+        while dx < 2 {
+            let xx = clamp_index(x0 + dx as i32, *w);
+            let wx = if dx == 0 { 1.0 - fx } else { fx };
+            let base = (yy * *w as usize + xx) * 4;
+            let mut a = 0usize;
+            while a < 3 {
+                out[a] += texels[base + a] * wx * wy;
+                a += 1;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    out
+}
+
+/// Trilinear map sample (CPU mirror of the GPU linear
+/// sampler with linear mipmap mode at the gloss lod).
+pub fn sample_map(
+    chain: &HdrMipChain,
+    u: f32,
+    v: f32,
+    lod: f32,
+) -> [f32; 3] {
+    let max_lod = (chain.levels.len() - 1) as f32;
+    let l = if lod < 0.0 {
+        0.0
+    } else if lod > max_lod {
+        max_lod
+    } else {
+        lod
+    };
+    let l0 = l.floor() as usize;
+    let frac = l - l0 as f32;
+    let a = sample_level_bilinear(&chain.levels[l0], u, v);
+    if frac == 0.0 || l0 + 1 >= chain.levels.len() {
+        return a;
+    }
+    let b =
+        sample_level_bilinear(&chain.levels[l0 + 1], u, v);
+    [
+        a[0] * (1.0 - frac) + b[0] * frac,
+        a[1] * (1.0 - frac) + b[1] * frac,
+        a[2] * (1.0 - frac) + b[2] * frac,
+    ]
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f32; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+/// Composite uniform lowering, std140:
+///   0   mat4 planarReflectionMatrix (column-major)
+///   64  right.xyz, tan_half_fov
+///   80  up.xyz, aspect
+///   96  forward.xyz, strength
+///   112 f0.rgb, max_weight
+///   128 eye.xyz, plane_y
+///   144 lod, exposure_factor, gloss, 0
+/// (total 160 bytes; REFL_UNIFORM_BYTES covers it.)
+pub fn pack_reflection_uniform(
+    material: &FloorPlanarMaterial,
+    params: &PlanarParams,
+    eye: (f64, f64, f64),
+    plane_y: f64,
+    exposure_stops: f32,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; 160];
+    let mut i = 0usize;
+    while i < 16 {
+        put_f32(
+            &mut buf,
+            i * 4,
+            material.planar_reflection_matrix.m[i],
+        );
+        i += 1;
+    }
+    put_vec4(&mut buf, 64, [
+        params.right[0], params.right[1], params.right[2],
+        params.tan_half_fov,
+    ]);
+    put_vec4(&mut buf, 80, [
+        params.up[0], params.up[1], params.up[2],
+        params.aspect,
+    ]);
+    put_vec4(&mut buf, 96, [
+        params.forward[0], params.forward[1],
+        params.forward[2], PLANAR_STRENGTH,
+    ]);
+    put_vec4(&mut buf, 112, [
+        params.f0[0], params.f0[1], params.f0[2],
+        PLANAR_MAX_WEIGHT,
+    ]);
+    put_vec4(&mut buf, 128, [
+        eye.0 as f32, eye.1 as f32, eye.2 as f32,
+        plane_y as f32,
+    ]);
+    put_vec4(&mut buf, 144, [
+        material.lod,
+        exposure_factor(exposure_stops),
+        material.gloss,
+        0.0,
+    ]);
+    buf
+}
+
+/// CPU mirror of the composite fragment: floor pixels
+/// reconstruct their floor point from the view ray and
+/// the plane, sample the map projectively at the gloss
+/// lod, blend in linear HDR with the Fresnel weight and
+/// present once; every other pixel (and floor pixels
+/// whose projective uv falls outside the map) pass the
+/// presented main byte verbatim.
+pub fn cpu_composite_hdr(
+    main: &[u8],
+    mask: &[u8],
+    chain: &HdrMipChain,
+    material: &FloorPlanarMaterial,
+    params: &PlanarParams,
+    eye: (f64, f64, f64),
+    plane_y: f64,
+    exposure_stops: f32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut out = main.to_vec();
+    let mut y = 0u32;
+    while y < height {
+        let v = (y as f32 + 0.5) / height as f32;
+        let mut x = 0u32;
+        while x < width {
+            let p = ((y * width + x) * 4) as usize;
+            if mask[p] >= 128 {
+                let u = (x as f32 + 0.5) / width as f32;
+                // View ray (planar_floor fresnel form).
+                let ndc_x = u * 2.0 - 1.0;
+                let ndc_y = 1.0 - v * 2.0;
+                let sx =
+                    ndc_x * params.tan_half_fov * params.aspect;
+                let sy = ndc_y * params.tan_half_fov;
+                let mut dir = [0.0f64; 3];
+                let mut a = 0usize;
+                while a < 3 {
+                    dir[a] = params.forward[a] as f64
+                        + params.right[a] as f64 * sx as f64
+                        + params.up[a] as f64 * sy as f64;
+                    a += 1;
+                }
+                if dir[1] < -1.0e-9 {
+                    let t = (plane_y - eye.1) / dir[1];
+                    if t > 0.0 {
+                        let point = (
+                            eye.0 + dir[0] * t,
+                            plane_y,
+                            eye.2 + dir[2] * t,
+                        );
+                        if let Some((mu, mv)) = project_uv(
+                            &material
+                                .planar_reflection_matrix,
+                            point,
+                        ) {
+                            if mu >= 0.0 && mu <= 1.0
+                                && mv >= 0.0 && mv <= 1.0
+                            {
+                                let w =
+                                    fresnel_weight(params, u, v);
+                                let refl = sample_map(
+                                    chain,
+                                    mu as f32,
+                                    mv as f32,
+                                    material.lod,
+                                );
+                                a = 0;
+                                while a < 3 {
+                                    let main_lin =
+                                        unpresent_byte(
+                                            main[p + a],
+                                            exposure_stops,
+                                        );
+                                    // Specular-term form
+                                    // (PlayCanvas): planar
+                                    // reflection adds to the
+                                    // floor's diffuse/env
+                                    // shading, it does not
+                                    // replace it — a mix
+                                    // toward the map's dark
+                                    // background measured
+                                    // floor mean 31.8 -> 17.9B
+                                    // (welcome, env floor
+                                    // sheen killed).
+                                    let blended = main_lin
+                                        + refl[a] * w[a];
+                                    out[p + a] = present_byte(
+                                        blended,
+                                        exposure_stops,
+                                    );
+                                    a += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// Orange-reflection pixel test: warm hue with red
+/// clearly dominant (the welcome cube's gradient
+/// #ffab45 -> #f06530 family after present). Floor
+/// pixels passing this in the output but not the main
+/// frame are the cube reflection made countable.
+pub fn is_orange_pixel(r: u8, g: u8, b: u8) -> bool {
+    r >= 24 && (r as u32) * 2 >= (g as u32) * 3 && g >= b
+}
+
+/// (orange floor pixels in out, orange floor pixels in
+/// main) over the mask.
+pub fn orange_floor_pixels(
+    main: &[u8],
+    out: &[u8],
+    mask: &[u8],
+) -> (usize, usize) {
+    let mut out_count = 0usize;
+    let mut main_count = 0usize;
+    let mut p = 0usize;
+    while p + 4 <= mask.len() {
+        if mask[p] >= 128 {
+            if is_orange_pixel(out[p], out[p + 1], out[p + 2]) {
+                out_count += 1;
+            }
+            if is_orange_pixel(
+                main[p],
+                main[p + 1],
+                main[p + 2],
+            ) {
+                main_count += 1;
+            }
+        }
+        p += 4;
+    }
+    (out_count, main_count)
+}
+
+/// Quantified floor-reflection outcome (no gates here;
+/// planar_reflection_frame applies them with the
+/// measured welcome numbers registered in
+/// docs/FAST_PLANAR_MAIN.md).
+#[derive(Clone, Copy, Debug)]
+pub struct ReflectionMetrics {
+    pub floor_pixels: usize,
+    pub total_pixels: usize,
+    pub changed_floor: usize,
+    pub mean_delta_floor: f64,
+    pub delta_ge2_floor: usize,
+    pub nonfloor_changed: usize,
+    pub mirror_mean_err: f64,
+    pub mirror_bad_pixels: usize,
+    pub floor_mean_rgb: [f64; 3],
+    pub main_floor_mean_rgb: [f64; 3],
+    pub orange_floor_out: usize,
+    pub orange_floor_main: usize,
+}
+
+pub fn measure_reflection(
+    main: &[u8],
+    out: &[u8],
+    mask: &[u8],
+    mirror: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<ReflectionMetrics, String> {
+    let total = (width * height) as usize;
+    if main.len() != total * 4
+        || out.len() != total * 4
+        || mask.len() != total * 4
+        || mirror.len() != total * 4
+    {
+        return Err(err(format!(
+            "measure inputs {} {} {} {} vs {}x{}",
+            main.len(),
+            out.len(),
+            mask.len(),
+            mirror.len(),
+            width,
+            height
+        )));
+    }
+    let (orange_out, orange_main) =
+        orange_floor_pixels(main, out, mask);
+    let mut m = ReflectionMetrics {
+        floor_pixels: 0,
+        total_pixels: total,
+        changed_floor: 0,
+        mean_delta_floor: 0.0,
+        delta_ge2_floor: 0,
+        nonfloor_changed: 0,
+        mirror_mean_err: 0.0,
+        mirror_bad_pixels: 0,
+        floor_mean_rgb: [0.0; 3],
+        main_floor_mean_rgb: [0.0; 3],
+        orange_floor_out: orange_out,
+        orange_floor_main: orange_main,
+    };
+    let mut delta_sum = 0.0f64;
+    let mut err_sum = 0.0f64;
+    let mut p = 0usize;
+    while p < total {
+        let base = p * 4;
+        let is_floor = mask[base] >= 128;
+        let mut moved = false;
+        let mut moved_ge2 = false;
+        let mut bad = false;
+        let mut a = 0usize;
+        while a < 3 {
+            let d = out[base + a] as i32 - main[base + a] as i32;
+            let d = if d < 0 { -d } else { d };
+            if d > 0 {
+                moved = true;
+            }
+            if d >= 2 {
+                moved_ge2 = true;
+            }
+            if is_floor {
+                delta_sum += d as f64;
+                m.floor_mean_rgb[a] += out[base + a] as f64;
+                m.main_floor_mean_rgb[a] +=
+                    main[base + a] as f64;
+            }
+            let e = out[base + a] as i32 - mirror[base + a] as i32;
+            let e = if e < 0 { -e } else { e };
+            err_sum += e as f64;
+            if e > 3 {
+                bad = true;
+            }
+            a += 1;
+        }
+        if is_floor {
+            m.floor_pixels += 1;
+            if moved {
+                m.changed_floor += 1;
+            }
+            if moved_ge2 {
+                m.delta_ge2_floor += 1;
+            }
+        } else if moved {
+            m.nonfloor_changed += 1;
+        }
+        if bad {
+            m.mirror_bad_pixels += 1;
+        }
+        p += 1;
+    }
+    if m.floor_pixels == 0 {
+        return Err(err(String::from(
+            "mask has no floor pixels; reflection would \
+             paint nothing",
+        )));
+    }
+    m.mean_delta_floor =
+        delta_sum / (m.floor_pixels * 3) as f64;
+    m.mirror_mean_err = err_sum / (total * 3) as f64;
+    let mut a = 0usize;
+    while a < 3 {
+        m.floor_mean_rgb[a] /= m.floor_pixels as f64;
+        m.main_floor_mean_rgb[a] /= m.floor_pixels as f64;
+        a += 1;
+    }
+    Ok(m)
+}
+
+/// The one reflective floor draw on this route (own
+/// struct, decoupled from planar_floor::PlanarFloor's
+/// slab-group form so the welcome route does not depend
+/// on the car group landing).
+#[derive(Drop, Clone, Debug)]
+pub struct ReflectiveFloor {
+    pub draw_index: usize,
+    pub material_index: usize,
+    pub part_name: String,
+    pub plane_y: f64,
+    pub base_linear: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub f0: [f32; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+/// Reflective-floor detection for the main-frame route:
+/// planar_floor::detect_floor's geometric + material
+/// gates, widened for the dielectric gloss form — the
+/// PlayCanvas welcome floor is gloss 0.93 with
+/// metalness 0 (package roughness 0.07), not a metal
+/// mirror, so a thin slab qualifies when stated
+/// roughness <= FLOOR_MAX_ROUGHNESS and either stated
+/// metallic >= FLOOR_MIN_METALLIC (car/welcome traced
+/// calibration form) or stated roughness <= 0.10
+/// (gloss >= 0.90 dielectric form). Exactly one
+/// candidate, shared-material and camera gates as in
+/// detect_floor; zero/several fail loudly naming the
+/// draws. F0 follows the material: dielectric floors
+/// get the 0.04 base, metals the tinted mix.
+pub fn detect_reflective_floor(
+    consumed: &ConsumedScene,
+) -> Result<ReflectiveFloor, String> {
+    if consumed.camera.ortho {
+        return Err(err(String::from(
+            "ortho camera has no view-ray Fresnel form; \
+             planar reflection refuses instead of \
+             approximating",
+        )));
+    }
+    let mut found: Option<ReflectiveFloor> = None;
+    let mut candidates = String::new();
+    let mut candidate_count = 0usize;
+    let mut d = 0usize;
+    while d < consumed.draws.len() {
+        let draw = &consumed.draws[d];
+        let range = draw.range;
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut i = 0usize;
+        while i < range.index_count as usize {
+            let vi = consumed.mesh.indices
+                [range.first_index as usize + i] as usize;
+            let p = consumed.mesh.vertices[vi].position;
+            let mut a = 0usize;
+            while a < 3 {
+                let v = p[a] as f64;
+                if v < lo[a] {
+                    lo[a] = v;
+                }
+                if v > hi[a] {
+                    hi[a] = v;
+                }
+                a += 1;
+            }
+            i += 1;
+        }
+        let mat_base = OFF_MATERIALS
+            + draw.material_index * SCENE_MATERIAL_BYTES;
+        let metallic = read_f32(&consumed.scene_uniform, mat_base + 32);
+        let metallic_stated =
+            read_f32(&consumed.scene_uniform, mat_base + 36);
+        let roughness =
+            read_f32(&consumed.scene_uniform, mat_base + 40);
+        let roughness_stated =
+            read_f32(&consumed.scene_uniform, mat_base + 44);
+        let slab = hi[1] - lo[1] <= FLOOR_MAX_THICKNESS
+            && hi[0] - lo[0] >= FLOOR_MIN_EXTENT
+            && hi[2] - lo[2] >= FLOOR_MIN_EXTENT;
+        let glossy = roughness_stated > 0.0
+            && roughness <= FLOOR_MAX_ROUGHNESS
+            && ((metallic_stated > 0.0
+                && metallic >= FLOOR_MIN_METALLIC)
+                || roughness <= 0.10);
+        if slab && glossy {
+            candidate_count += 1;
+            if !candidates.is_empty() {
+                candidates.push_str(", ");
+            }
+            candidates.push_str(draw.part_name.as_str());
+            if found.is_none() {
+                let base_linear = [
+                    read_f32(&consumed.scene_uniform, mat_base),
+                    read_f32(
+                        &consumed.scene_uniform,
+                        mat_base + 4,
+                    ),
+                    read_f32(
+                        &consumed.scene_uniform,
+                        mat_base + 8,
+                    ),
+                ];
+                let metal = if metallic_stated > 0.0 {
+                    metallic
+                } else {
+                    0.0
+                };
+                let mut f0 = [0.0f32; 3];
+                let mut a = 0usize;
+                while a < 3 {
+                    f0[a] = 0.04 * (1.0 - metal)
+                        + base_linear[a] * metal;
+                    a += 1;
+                }
+                found = Some(ReflectiveFloor {
+                    draw_index: d,
+                    material_index: draw.material_index,
+                    part_name: draw.part_name.clone(),
+                    plane_y: hi[1],
+                    base_linear,
+                    metallic: metal,
+                    roughness,
+                    f0,
+                    bbox_min: lo,
+                    bbox_max: hi,
+                });
+            }
+        }
+        d += 1;
+    }
+    let floor = match found {
+        Some(f) => f,
+        None => {
+            return Err(err(format!(
+                "no reflective floor draw (thin slab + \
+                 stated roughness<={} + metallic>={} or \
+                 roughness<=0.10 gloss form) among {} \
+                 draws; refusing to paint a reflection \
+                 on a guess",
+                FLOOR_MAX_ROUGHNESS,
+                FLOOR_MIN_METALLIC,
+                consumed.draws.len()
+            )));
+        }
+    };
+    if candidate_count > 1 {
+        return Err(err(format!(
+            "several reflective floor candidates ({}); \
+             one planar reflector per frame on this \
+             route, refusing to pick",
+            candidates
+        )));
+    }
+    if !(consumed.camera.eye.1 > floor.plane_y) {
+        return Err(err(format!(
+            "camera eye y {} not above floor plane y {}",
+            consumed.camera.eye.1, floor.plane_y
+        )));
+    }
+    let mut shared = 0usize;
+    let mut i = 0usize;
+    while i < consumed.draws.len() {
+        if consumed.draws[i].material_index
+            == floor.material_index
+        {
+            shared += 1;
+        }
+        i += 1;
+    }
+    if shared != 1 {
+        return Err(err(format!(
+            "floor material shared by {} draws; mask \
+             producer cannot isolate the floor",
+            shared
+        )));
+    }
+    Ok(floor)
+}

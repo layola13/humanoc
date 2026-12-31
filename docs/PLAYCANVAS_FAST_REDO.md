@@ -64,7 +64,7 @@ env 图集/探针、屏幕空间步进、TAA/FXAA——速度与
 
 | pass | 状态 | 与两例关系 |
 |---|---|---|
-| planar 反射相机 | **未落**（核心残余） | 两例地面/展台反射全靠它；现只有 Extract environment 的 planar kind 登记面，无反射相机重渲 |
+| planar 反射相机 | **welcome 已落进 fast 主帧**（线4，[FAST_PLANAR_MAIN.md](FAST_PLANAR_MAIN.md)：镜像相机渲 World 层地板排除、HDR mip map + planarReflectionMatrix 每帧赋 floor 材质 gloss0.93、composite 并入默认主帧，橙色倒影像素 528 vs 主帧 0 @env0.25）；car 双 slab 组线5 planar_main 在途 | welcome 地面反射已真出现（cube 本体暗红残余归 env/area 校准）；car 展台/地面待线5 落定同口径量化 |
 | env 图集/探针 cubemap | **未落** | welcome env IBL 0.25、car env IBL 2.6 box-projected 现以 area 灯填充/条灯功率校准代偿 |
 | shadow atlas+PCF | 生产者/采样已真跑（f5f6545、ae4adac、6f1a486，fog/包面） | welcome 软盒 PCF5 阴影可接；car 上游无阴影（shadowsEnabled=false），**不许给 car 加阴影**冒充更真 |
 | SSR | GPU pass 已真跑（71b8394，探针 G-buffer） | 场景包 depth/normal 生产者链入、半分辨率/mask 调度未落；SSR 是 planar 的补充不是替代（地面镜面主反射认 planar） |
@@ -92,7 +92,7 @@ lightmap bob 丢弃，gen.ml 重写暖奶油面板渐变+
 
 | 面 | PlayCanvas 上游 | 现行 humanoc（traced 代偿） | fast 重做目标 | 残余差异登记 |
 |---|---|---|---|---|
-| 地面反射 | planar reflection 反射相机 | traced 金属地面/展台真反射（spp4） | planar 反射相机半分辨率 | 未落前 fast 无反射（探针实测）；落成后反射分辨率/粗糙模糊与上游差异逐项登记 |
+| 地面反射 | planar reflection 反射相机 | traced 金属地面/展台真反射（spp4） | planar 反射相机半分辨率 | welcome 已落（线4 FAST_PLANAR_MAIN：半分辨率 HDR mip、gloss0.93 lod0.560、specular 叠加；map 源 8-bit unpresent 量化、无 oblique clip 登记）；car 待线5 |
 | 环境照明 | studio-env-atlas IBL（welcome 0.25 / car 2.6 box-projected） | area 灯填充 / 条灯功率+exposure 校准 | env 图集/探针采样 | 图集资产无项目键；box-projected 校正未落 |
 | 阴影 | welcome 软盒 PCF5；car 无阴影 | bob 路径追踪真阴影 | shadow atlas+PCF（仅 welcome） | car 加阴影即违规登记 |
 | 灯光形状 | 矩形 spot 软盒 / 天花板矩形条灯 | area 灯同位姿 | area/rect 解析高光（LTC 近似） | 形状高光近似，非上游 rect 采样 |

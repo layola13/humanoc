@@ -8,10 +8,15 @@
 // drift), SPIR-V pin. No Vulkan call; the device path is
 // --scene-package --planar-floor.
 
+use crate::camera::GpuCamera;
 use crate::fog_upsample::abs_f32;
 use crate::planar_floor::*;
 use crate::planar_floor_spirv::{
     PLANAR_FRAGMENT_SPIRV, PLANAR_WORDS,
+};
+use crate::planar_reflection::*;
+use crate::planar_reflection_spirv::{
+    REFL_FRAGMENT_SPIRV, REFL_WORDS,
 };
 use crate::shader::validate_spirv;
 
@@ -331,6 +336,185 @@ pub fn run_all() -> Result<usize, String> {
     )?;
     n += 1;
     validate_spirv(PLANAR_FRAGMENT_SPIRV, "planar floor")?;
+    n += 1;
+
+    // PlayCanvas-form planar reflection (line4):
+    // mirrored camera, projective matrix identity, HDR
+    // mip chain, gloss lod, CPU composite orange case.
+    check(
+        near(PLANAR_GLOSS, 0.93, 1e-6)
+            && REFL_UNIFORM_BYTES == 160,
+        "gloss 0.93 + reflection uniform pins",
+    )?;
+    n += 1;
+    let cam = GpuCamera {
+        eye: (0.85, 1.25, 3.6),
+        target: (-0.12, 0.48, 0.0),
+        fov_deg: 34.0,
+        near: 0.1,
+        far: 1000.0,
+        ortho: false,
+        ortho_half_height: 1.0,
+    };
+    let refl_cam = mirrored_camera(&cam, 0.0);
+    check(
+        near(refl_cam.eye.1 as f32, -1.25, 1e-6)
+            && near(refl_cam.target.1 as f32, -0.48, 1e-6)
+            && near(refl_cam.eye.0 as f32, 0.85, 1e-6),
+        "mirrored camera eye/target across plane",
+    )?;
+    n += 1;
+    // Projective identity: a floor point P and the scene
+    // point Q on its reflected ray (Q = P + reflected
+    // view direction * d) project to the same map uv,
+    // because eye', P, Q are collinear.
+    let matrix =
+        planar_reflection_matrix(&cam, 0.0, 427.0 / 240.0)?;
+    let point = (0.2, 0.0, 0.9);
+    let view = (
+        point.0 - cam.eye.0,
+        point.1 - cam.eye.1,
+        point.2 - cam.eye.2,
+    );
+    let scene_point = (
+        point.0 + view.0 * 0.8,
+        point.1 - view.1 * 0.8,
+        point.2 + view.2 * 0.8,
+    );
+    let uv_floor = project_uv(&matrix, point);
+    let uv_scene = project_uv(&matrix, scene_point);
+    check(
+        match (uv_floor, uv_scene) {
+            (Some(a), Some(b)) => {
+                near(a.0 as f32, b.0 as f32, 1e-5)
+                    && near(a.1 as f32, b.1 as f32, 1e-5)
+                    && a.0 > 0.0 && a.0 < 1.0
+                    && a.1 > 0.0 && a.1 < 1.0
+            }
+            _ => false,
+        },
+        "planarReflectionMatrix floor/scene uv identity",
+    )?;
+    n += 1;
+    check(
+        mip_levels(427, 240) == 9
+            && mip_levels(1, 1) == 1
+            && near(gloss_lod(0.93, 9), 0.56, 1e-5)
+            && near(gloss_lod(1.0, 9), 0.0, 1e-6)
+            && near(gloss_lod(0.0, 9), 8.0, 1e-6),
+        "mip levels + gloss lod",
+    )?;
+    n += 1;
+    check(
+        f32_to_f16_bits(1.0) == 0x3c00
+            && f32_to_f16_bits(0.5) == 0x3800
+            && f32_to_f16_bits(0.0) == 0
+            && f32_to_f16_bits(-2.0) == 0xc000
+            && f32_to_f16_bits(65504.0) == 0x7bff,
+        "f32 to f16 pins",
+    )?;
+    n += 1;
+    // HDR mip chain: constant presented orange stays the
+    // same linear colour at every level.
+    let map_px: Vec<u8> = vec![200, 110, 40, 255]
+        .repeat(16 * 16);
+    let chain = build_hdr_mip_chain(&map_px, 16, 16, 0.25)?;
+    check(
+        chain.levels.len() == 5
+            && chain.levels[4].0 == 1
+            && near(
+                chain.levels[0].2[0],
+                chain.levels[4].2[0],
+                1e-6,
+            )
+            && chain.levels[0].2[0] > chain.levels[0].2[1]
+            && chain.levels[0].2[1] > chain.levels[0].2[2],
+        "HDR mip chain constant orange",
+    )?;
+    n += 1;
+    check(
+        mip_level_f16_bytes(&chain, 0).len() == 16 * 16 * 8,
+        "mip level RGBA16F bytes",
+    )?;
+    n += 1;
+    // CPU composite: dark main, floor mask on the lower
+    // half, constant orange map -> orange floor pixels
+    // appear, upper half byte-identical.
+    let (cw, ch) = (32u32, 32u32);
+    let mut main_px: Vec<u8> = Vec::new();
+    let mut mask_px: Vec<u8> = Vec::new();
+    let mut yy = 0u32;
+    while yy < ch {
+        let mut xx = 0u32;
+        while xx < cw {
+            main_px.extend_from_slice(&[4, 5, 6, 255]);
+            if yy >= ch / 2 {
+                mask_px.extend_from_slice(&[255, 255, 255, 255]);
+            } else {
+                mask_px.extend_from_slice(&[0, 0, 0, 255]);
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+    let material = FloorPlanarMaterial {
+        gloss: PLANAR_GLOSS,
+        planar_reflection_matrix: matrix,
+        map_width: 16,
+        map_height: 16,
+        map_mip_levels: 5,
+        lod: gloss_lod(PLANAR_GLOSS, 5),
+    };
+    let out_px = cpu_composite_hdr(
+        &main_px,
+        &mask_px,
+        &chain,
+        &material,
+        &test_params(),
+        cam.eye,
+        0.0,
+        0.25,
+        cw,
+        ch,
+    );
+    let (orange_out, orange_main) =
+        orange_floor_pixels(&main_px, &out_px, &mask_px);
+    check(
+        orange_main == 0 && orange_out > 100,
+        "CPU composite orange reflection appears",
+    )?;
+    n += 1;
+    let metrics = measure_reflection(
+        &main_px, &out_px, &mask_px, &out_px, cw, ch,
+    )?;
+    check(
+        metrics.nonfloor_changed == 0
+            && metrics.floor_pixels == 512
+            && metrics.mirror_mean_err == 0.0,
+        "reflection metrics nonfloor exact",
+    )?;
+    n += 1;
+    // Uniform layout: matrix at 0, lod at 144.
+    let uniform = pack_reflection_uniform(
+        &material,
+        &test_params(),
+        cam.eye,
+        0.0,
+        0.25,
+    );
+    check(
+        uniform.len() == REFL_UNIFORM_BYTES
+            && near(f32_at(&uniform, 144), material.lod, 1e-6)
+            && near(f32_at(&uniform, 152), PLANAR_GLOSS, 1e-6),
+        "reflection uniform layout",
+    )?;
+    n += 1;
+    check(
+        REFL_FRAGMENT_SPIRV.len() == REFL_WORDS,
+        "reflection spirv word pin",
+    )?;
+    n += 1;
+    validate_spirv(REFL_FRAGMENT_SPIRV, "planar reflection")?;
     n += 1;
 
     Ok(n)
