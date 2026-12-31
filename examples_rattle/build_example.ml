@@ -52,7 +52,11 @@
         --size/--frames/--fps video parameters to <name>.gif;
         the driver's verify ok line is the bob evidence.
         --selftest runs the host negative probes.
-   Env: RATTLE / RATTLE_SRC as in tools/build.ml. *)
+   Env: RATTLE / RATTLE_SRC as in tools/build.ml. The Rattle
+   std is the shared precompiled cache (tools/rattle_std.ml),
+   never recompiled per example. *)
+#directory "tools";;
+#use "rattle_std.ml";;
 
 let getenv_or k d = try Sys.getenv k with Not_found -> d
 let home = getenv_or "HOME" ""
@@ -368,14 +372,9 @@ let () =
   run
     ([ rattle; "build"; "--crate-name"; crate; "--output"; binary;
        "--unproved";
-       "--library-crates"; "core,os,global,access,alloc,heap,std";
-       "core=" ^ lib ^ "/core/src/lib.rt";
-       "os=" ^ lib ^ "/os/src/lib.rt,core";
-       "global=" ^ lib ^ "/global/src/lib.rt,core";
-       "access=" ^ lib ^ "/access/src/lib.rt,core,os";
-       "alloc=" ^ lib ^ "/alloc/src/lib.rt,core,global";
-       "heap=" ^ lib ^ "/heap/src/lib.rt,core,access,os";
-       "std=" ^ lib ^ "/std/src/lib.rt,core,access,alloc,global,heap,os";
+       "--library-crates"; Rattle_std.library_crates ]
+    @ Rattle_std.specs ~rattle ~lib
+    @ [
        "hb_ecs=crates/hb_ecs/src/lib.rt,core,std";
        "hb_app=crates/hb_app/src/lib.rt,core,std,hb_ecs";
        "hb_plugins_bob=crates/hb_plugins_bob/src/lib.rt,core,std";

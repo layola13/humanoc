@@ -12,7 +12,12 @@
      ocaml tools/build.ml all [hb_cli_output] [bob_output]
    Unknown modes / extra arguments fail loudly.
    Env: RATTLE (default ~/workspace/rattle/rattle),
-        RATTLE_SRC (default ~/workspace/rattle-src/rattle). *)
+        RATTLE_SRC (default ~/workspace/rattle-src/rattle).
+   The Rattle std is precompiled once into build/rattle-std/
+   and called as .rti roots (tools/rattle_std.ml, user rule
+   2026-12-31), never recompiled per build. Run from repo
+   root, like every other path here. *)
+#use "rattle_std.ml";;
 let getenv_or k d = try Sys.getenv k with Not_found -> d
 let home = getenv_or "HOME" ""
 let rattle = getenv_or "RATTLE" (home ^ "/workspace/rattle/rattle")
@@ -105,15 +110,8 @@ let bob_crates = [
   ("bob", "bob/src/main.rt", ["core"; "std"; "pool"; "kernel"]);
 ]
 
-let stdlib_specs = [
-  "core=" ^ lib ^ "/core/src/lib.rt";
-  "os=" ^ lib ^ "/os/src/lib.rt,core";
-  "global=" ^ lib ^ "/global/src/lib.rt,core";
-  "access=" ^ lib ^ "/access/src/lib.rt,core,os";
-  "alloc=" ^ lib ^ "/alloc/src/lib.rt,core,global";
-  "heap=" ^ lib ^ "/heap/src/lib.rt,core,access,os";
-  "std=" ^ lib ^ "/std/src/lib.rt,core,access,alloc,global,heap,os";
-]
+(* Precompiled std specs (.rti roots), ensured once. *)
+let stdlib_specs = Rattle_std.specs ~rattle ~lib
 
 let spec (name, path, deps) =
   name ^ "=" ^ path ^ (match deps with [] -> "" | _ -> "," ^ String.concat "," deps)
@@ -143,6 +141,11 @@ let build crate_name crates out =
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
   match args with
+  | [ "std" ] ->
+      (* Only ensure the precompiled std cache (CI warm step);
+         stdlib_specs above already ran ensure. *)
+      Printf.printf "build ok: precompiled std -> %s\n%!"
+        (Rattle_std.cache_dir ())
   | [] -> build "hb_cli" hb_crates "build/hb_cli"
   | [ "hb_cli" ] -> build "hb_cli" hb_crates "build/hb_cli"
   | [ "hb_cli"; out ] -> build "hb_cli" hb_crates out

@@ -24,8 +24,12 @@
    neither links, the cc step fails loudly with its own output.
    Per-crate intermediates cache in build/gpu-obj/ by mtime:
    a crate is rebuilt only when its root or a dependency's
-   interface is newer than its object. *)
+   interface is newer than its object. The seven library
+   crates are NOT rebuilt here at all: they come from the
+   shared precompiled std cache (tools/rattle_std.ml,
+   build/rattle-std/, content-fingerprinted), called as-is. *)
 #load "unix.cma";;
+#use "rattle_std.ml";;
 
 let getenv_or k d = try Sys.getenv k with Not_found -> d
 let home = getenv_or "HOME" ""
@@ -70,7 +74,15 @@ let library_crates =
        crates)
 
 let obj_dir = "build/gpu-obj"
-let artifact name ext = obj_dir ^ "/" ^ name ^ ext
+
+(* Library crates resolve into the shared precompiled std
+   cache; only hb_gpu/hb_gpu_probe intermediates live here. *)
+let is_library name =
+  List.exists (fun (n, _, _, is_lib) -> n = name && is_lib) crates
+
+let artifact name ext =
+  if is_library name then Rattle_std.artifact name ext
+  else obj_dir ^ "/" ^ name ^ ext
 
 (* Transitive deps, dependencies first, for export lists. *)
 let rec transitive name =
@@ -86,7 +98,10 @@ let rec transitive name =
     (fun acc d -> if List.mem d acc then acc else acc @ [d])
     [] below
 
-let build_crate (name, root, deps, _) =
+let build_crate (name, root, deps, is_lib) =
+  if is_lib then
+    Printf.printf "gpu_build: %s precompiled std (shared cache)\n%!" name
+  else
   let rti = artifact name ".rti" in
   let rtc = artifact name ".rtc" in
   let rtb = artifact name ".rtb" in
@@ -118,10 +133,10 @@ let build_crate (name, root, deps, _) =
                "fog_upsample.rt"; "fog_upsample_spirv.rt";
                "fog_upsample_pipeline.rt"; "fog_upsample_frame.rt";
                "fog_upsample_selftest.rt";
-               "ssao.rt"; "ssao_spirv.rt";
-               "ssao_frame.rt"; "ssao_selftest.rt";
                "fog_chain.rt"; "fog_chain_selftest.rt";
                "fog_chain_frame.rt"; "fog_device.rt";
+               "ssao.rt"; "ssao_spirv.rt";
+               "ssao_frame.rt"; "ssao_selftest.rt";
                "scene_package.rt"; "scene_glb.rt";
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";
@@ -178,6 +193,7 @@ let () =
   ignore (Sys.command ("mkdir -p " ^ Filename.quote obj_dir));
   ignore (Sys.command
             ("mkdir -p " ^ Filename.quote (Filename.dirname out)));
+  ignore (Rattle_std.ensure ~rattle ~lib);
   List.iter build_crate crates;
   let objects =
     List.map (fun (name, _, _, _) -> artifact name ".rts") crates

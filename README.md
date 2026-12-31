@@ -100,6 +100,15 @@ std 不随预编译包分发，取官方仓源码，且必须与编译器
 - 升级：编译器与 std 必须同 commit 一起升，并同步
   更新 AGENTS.md、docs/RENDER_CI.md 与 workflow 内的
   tag / commit / SHA-256 钉版，不单升一侧。
+- std 独立预编译、调用即可（用户 2026-12-31）：七个
+  stdlib crate 只预编译一次到 `build/rattle-std/`
+  （`.rti/.rtc/.rtb/.rtg/.rts`，`tools/rattle_std.ml`
+  以编译器二进制 + 全部 std `.rt` 源码内容指纹为
+  stamp），之后 `tools/build.ml`、`tools/gpu_build.ml`、
+  `examples_rattle/build_example.ml` 一律以 `.rti` 根
+  调用预编译 std，不再每次重编 std。指纹不符或产物
+  缺失自动重预编译；`RATTLE_STD_CACHE` 改缓存目录，
+  `RATTLE_STD_PRECOMPILE=0` 强制源码慢路（调试用）。
 
 ## 用法
 先编译 hb_cli（`--unproved`，见 AGENTS.md）：

@@ -129,6 +129,13 @@ artifact 是视频唯一交付面；预览 png 经 artifact 下载
 
 - Rattle 工具链（预编译二进制 + 标准库源码）：
   actions/cache，key 含版本与二进制 SHA-256。
+- 预编译 std（`build/rattle-std/`，每 crate
+  `.rti/.rtc/.rtg/.rts` 四件同目录，`tools/rattle_std.ml`
+  一次性预编译、build 传 `.rti` 复用，用户 2026-12-31）：
+  随工具链 cache 一并存取（key 升 v3，旧 v2 条目无
+  此目录且 cache 不更新已有 key）；每片先跑
+  `ocaml tools/build.ml std` 验内容指纹 stamp，不符
+  才重预编译，之后 hb_cli/bob/示例构建只调用 `.rti`。
 - hb_cli/bob 二进制：actions/cache，key 为
   `crates/**/*.rt` + `tools/build.ml` + bob 三棵源码树
   的 hashFiles 精确 key，**无 restore-keys 回退**——
