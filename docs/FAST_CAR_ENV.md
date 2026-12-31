@@ -121,8 +121,13 @@ env0 帧 R 升 ≥8 且 R>G+10 像素。
 - 程序化 studio 非上游 env atlas：atlas kind 包
   仍采 studio，atlas 纹理绑定未落；分布按
   car/welcome 两锚平衡，逐例强度必须走声明面。
+  （线6 已关闭采样面：真 atlas RGBP 采样落
+  binding4，studio 分布烘焙入 atlas 作源，
+  welcome 帧落锚见 ENV_IBL_GUARD §4；car 包与
+  解析器版本差，car 2.6+box atlas 真帧待包面
+  同步复跑，登记 blocked 不冒充。）
 - 车漆仍暗、墙面仍暗、地板带仍低（上表）：
-  真 atlas RGBP 采样、clearcoat 独立 lobe/通道、
+  clearcoat 独立 lobe/通道、
   env 遮蔽/AO、补偿灯回收、墙 emissive 校准
   均为后续节，不在本线冒充收敛。
 - exporter EnvDecl 接线已落（线2，rebase 后）：

@@ -227,8 +227,8 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   resolve（welcome 无旗标帧与 --env-intensity 0.25
   逐字节同；旗标只作 A/B override，日志 env_source
   标 package/flag-override/default）；atlas 真采样/RGBP
-  解码、代偿灯回收为登记残余（ENV_IBL_GUARD §1A），
-  不宣称 atlas 已渲染。
+  解码已落（线6，binding4 烘焙 atlas，
+  ENV_IBL_GUARD §1A/§4），代偿灯回收为登记残余。
 - **几何/材质**：mesh 几何 = part GLB 文件（`file`，相对
   路径）+ TRS/center/bounds（bounds 已换 Y-up 并重取
   min/max，scale 轴序置换 (sx,sz,sy)；/1 出口 scale 未置换

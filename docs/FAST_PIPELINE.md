@@ -51,7 +51,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | # | pass | 形态 | 分辨率 | 状态 |
 |---|---|---|---|---|
 | 1 | shadow atlas | 每灯 slot 渲染深度，PCF/螺旋单 tap 采样 | atlas | 采样契约落、生产者未落 |
-| 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑；全局 env IBL 已落（线3，§9：程序化 studio specular+diffuse、useSkybox 默认开、env_intensity/box projection，car/welcome 量化）；GGX 直射仍 Blinn 形、解析 area 高光半（rect/strip 近似） |
+| 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑；全局 env IBL 已落（线3 §9 + 线6 真 atlas RGBP 采样 binding4：烘焙 studio 分布入 PlayCanvas 布局 atlas、level mix、useSkybox 默认开、env_intensity/box projection，welcome 量化见 ENV_IBL_GUARD §4）；GGX 直射仍 Blinn 形、解析 area 高光半（rect/strip 近似） |
 | 3 | planar 反射 | 镜像相机渲 World 层（地板排除）+ HDR mip planarReflectionMap/Matrix 赋 floor 材质 gloss0.93 + Fresnel composite 并入 fast 主帧（welcome） | 半 | welcome 已真接默认主帧（线4，FAST_PLANAR_MAIN.md）：镜像相机半分辨率、真 RGBA16F RT 直绑+oblique clip、HDR 9 级 mip、投影采样、橙色倒影 269px@env0.25（env 落地后口径，presented 源基线 175）、非地板移动 0、复跑逐字节一致；car 双 slab 线5 planar_main 已落（--planar-main） |
 | 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | GPU pass 真跑（线3）：32 步+4 二分精修、thickness 拒穿、edge fade、Schlick Fresnel、5-tap roughness blur、env 回退，SwiftShader 854x480 三案例（wall-hit/sky-env/thin-reject）mirror mean err 0.000B、wall bad px 23、复跑逐字节一致；探针 G-buffer 为 CPU 上传，场景包 depth/normal 生产者链入未落，半分辨率/mask 调度未落 |
 | 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
@@ -377,7 +377,8 @@ roughness 展宽压峰/条灯/irradiance 上>前>下/Fresnel
 残余（登记不假修）：程序化 studio 非上游 env atlas
 （atlas kind 声明包仍采 studio，atlas 纹理绑定节未落；
 welcome 0.25/car 2.6 为 atlas 尺度锚，本 studio 按包
-灯光线性尺度校准 intensity 1）；env 项无遮蔽/AO
+灯光线性尺度校准 intensity 1）——此残余已被下方
+线6 修订关闭（真 atlas 采样）；env 项无遮蔽/AO
 （SSAO composite 未合链）；
 per-material useSkybox=false 无包面；area 补偿灯回收
 （env 落地后 welcome/car fill 灯）归校准线，未动。
@@ -409,6 +410,36 @@ horizon pow6→pow4，同包 A/B paintR 58.3→65.5、
 可消费包口径，与上富包绝对值不混算；详
 FAST_CAR_ENV.md 线5节），patcher
 tools/env_paint_patch.ml（4174/3907 words）。
+
+### §9 修订（线6 真 atlas RGBP 采样，2026-12-31）
+
+程序化 studio 采样退役：启动时把注册 studio v2
+分布烘进 PlayCanvas RGBP 布局 atlas（512²，shiny
+对角链 512×256→16×8、roughness 左列链
+256×128→8×4、ambient 64×32@(128,384)；
+env_atlas.rt 编解码/布局/烘焙/CPU 镜像采样，
+粗糙链球面均值能量归一化 + 登记校准因子 0.92；
+不抄上游 atlas 资产，studio 函数降为烘焙源），
+RGBA8 上传（env_atlas_gpu.rt，linear/clamp/无 mip，
+上游 envAtlas 采样参数）绑 set0 binding4 到全部
+package-fragment pass（package/fog 几何/planar
+main refl+main/planar HDR；2/3 仍 planar/shadow）。
+双 fragment 程序化 spec+irradiance 段由 committed
+patcher tools/env_atlas_patch.ml 删除、换真纹理
+采样（level=roughness×5 相邻级 mix、1px seam
+内缩、RGBP 解码 (rgb·(8−7a))²、ambient 沿法线），
+4043/3776 words；上游 bend/box 与下游 Karis
+Fresnel/clearcoat/diffuse/intensity 未动。注册名
+studio/showroom 暂共用同一烘焙 atlas（保
+0.25/2.6 锚点，showroom 独立分布登记残余）；
+文件形态 envAtlas 无解码器，消费面大声拒。
+welcome 校准包 SwiftShader A/B：floor luma
+93.42 vs 程序化 92.60、main 73.88 vs 72.95、
+orange 20065 vs 20516，frame ok（详
+ENV_IBL_GUARD §4 执行记录；car 包版本差真帧
+blocked 登记）。残余：shiny 导数 mip、文件
+解码、代偿灯回收、per-material useSkybox、
+env occlusion。bob traced 唯一验收真相不变。
 
 ## 10. car planar 反射质量（线5，2026-12-31）
 

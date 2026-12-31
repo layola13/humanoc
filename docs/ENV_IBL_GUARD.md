@@ -12,7 +12,7 @@ bob 帧（AGENTS.md GPU 节）。机械守卫+负向探针：
 
 | | PlayCanvas 上游 | humanoc 对应面 | 状态/残余 |
 |---|---|---|---|
-| **A. envAtlas 全局 IBL** | `studio-env-atlas`（RGBP 环境图集）做全局环境照明+镜面反射，roughness 选预过滤 mip；welcome intensity **0.25**、car **2.6 且 box-projected**（反射方向按探针盒 AABB 校正，PLAYCANVAS_FAST_REDO §3/§4） | **数据面已落（线2）、采样未落**：Extract scene 级 environment 扩 `use_env`（默认开可关）/`env_kind`（procedural-studio/atlas）/`env_atlas` 文件/`env_intensity`（skyboxIntensity 语义，welcome 0.25/car 2.6 钉版）/box center+half extents（可选成对，car 盒 Y-up [0,2.5,0]/[9,2.5,11] 逐值）；gpu-scene 包 writer/checker（hb_render env_ibl）/consumer（hb_gpu scene_env+uniform 尾槽）三门同步，旧包整组缺失兼容、半组/未知 kind/越界大声拒；默认开+未声明 resolved procedural-studio/1（线3 env_ibl 同源，env3.zw stated 面已接），bob 降低对声明 env 大声拒不静默丢。project/host environment= 声明（线6）经 EnvDecl 落 snapshot、exporter 逐值接进包 env 组（线2，welcome 无旗标自动 0.25 逐字节同旗标帧、car 2.6+box 包面钉版）、atlas 真采样未落；现仍以 area 灯填充/条灯功率+exposure 校准代偿（traced 面）。SSR pass 的 miss 回退是常数 env 色（FAST_PIPELINE §2 pass 4），不是 envAtlas 采样，不冒充 A | 残余：代偿灯回收防双计、RGBP 解码、预过滤 mip 链、GGX env 项、box projection 采样、与 planar/SSR 的合成序。采样落地时必须先过 §3 探针的 GPU 读回版（见 §4），数据面/CPU 契约探针不算渲染证据 |
+| **A. envAtlas 全局 IBL** | `studio-env-atlas`（RGBP 环境图集）做全局环境照明+镜面反射，roughness 选预过滤 mip；welcome intensity **0.25**、car **2.6 且 box-projected**（反射方向按探针盒 AABB 校正，PLAYCANVAS_FAST_REDO §3/§4） | **数据面已落（线2）、真 atlas 采样已落（线6）**：Extract scene 级 environment 扩 `use_env`（默认开可关）/`env_kind`（procedural-studio/atlas）/`env_atlas` 文件/`env_intensity`（skyboxIntensity 语义，welcome 0.25/car 2.6 钉版）/box center+half extents（可选成对，car 盒 Y-up [0,2.5,0]/[9,2.5,11] 逐值）；gpu-scene 包 writer/checker（hb_render env_ibl）/consumer（hb_gpu scene_env+uniform 尾槽）三门同步，旧包整组缺失兼容、半组/未知 kind/越界大声拒；默认开+未声明 resolved procedural-studio/1（线3 env_ibl 同源，env3.zw stated 面已接），bob 降低对声明 env 大声拒不静默丢。project/host environment= 声明（线6）经 EnvDecl 落 snapshot、exporter 逐值接进包 env 组（线2，welcome 无旗标自动 0.25 逐字节同旗标帧、car 2.6+box 包面钉版）、atlas 真采样已落（线6：启动时把注册 studio 分布烘进 PlayCanvas RGBP 布局 atlas——shiny 对角链+roughness 左列链+ambient 区，env_atlas.rt；RGBA8 上传 set0 binding4 全 package-fragment pass 绑，env_atlas_gpu.rt；双 fragment 程序化 studio 段删除换真纹理采样+RGBP 解码，tools/env_atlas_patch.ml，4174→4043 / 3907→3776 words；不抄上游 atlas 资产，studio 函数降为烘焙源；注册名 studio/showroom 暂共用同一烘焙 atlas 保 0.25/2.6 锚点；文件形态 envAtlas 无解码器，消费面大声拒不静默近似）；traced 面仍以 area 灯填充/条灯功率+exposure 校准代偿。SSR pass 的 miss 回退是常数 env 色（FAST_PIPELINE §2 pass 4），不是 envAtlas 采样，不冒充 A | 残余：代偿灯回收防双计（traced 面）、文件形态 atlas 解码（package_texture 线）、shiny 链导数 mip（近镜面 shiny0 与 rough1 按 level 小数 mix 代替）、注册名共用烘焙（showroom 独立分布未烘）、per-material useSkybox=false、env occlusion；box projection 采样已随真采样生效（上游 bend/box 段未动）；合成序：planar 替换地板镜面、env ambient 保留（既有口径），SSR miss 仍常数 env 色登记差异。§4 接入门执行记录见 §4 |
 | **B. planar 地板反射** | welcome/car 地面 planar reflection（反射相机重渲地面镜面） | **已真跑**：hb_gpu `planar_floor*.rt` 镜像几何半分辨率重渲 + Schlick Fresnel（strength **2.0** 校准、权重 cap **0.85**）+ 5-tap roughness blur（半径 roughness×8 半分辨率 texel）composite，welcome 场景包实测见 FAST_PIPELINE §7；car fast 场景包 planar 帧亦已真跑（线2）。PLAYCANVAS_FAST_REDO §3「planar 未落」为 §7 落地前登记，已被 §7 超越，待该文线更新 | 残余见 FAST_PIPELINE §7：mask 为 mutation 绘制非 MRT、回读+上传 composite、无 oblique clip、gamma 空间混合、--fog 未合链、主帧曝光校准归灯光线。planar 帧只作 fast 对照证据，不进验收面 |
 
 两套的合成口径（落地 env 时钉死，防双计）：planar 管
@@ -88,3 +88,60 @@ box 开关）并登记字节级数值，CPU 契约过不算数；
 产物名形态（如 env 帧 PPM 名）同节补标记+fixture。
 在此之前 env IBL 一律报「未落、area 代偿」，不因
 本探针存在而升级口径。
+
+### §4 执行记录（线6 真 atlas 采样，2026-12-31）
+
+SwiftShader（Chromium ICD 可逆指向）welcome 校准包
+（envAtlas studio、intensity 0.25 声明面）854×480
+planar-main 帧，atlas 采样 vs 程序化 studio 同包
+A/B（fast 帧只作对照证据，不进验收面）：
+
+- **帧等价量化**：floor luma 93.42（atlas）vs 92.60
+  （程序化）+0.9%，main floor luma 73.88 vs 72.95
+  +1.3%，orange floor 像素 20065 vs 20516，frame ok
+  两边。校准前 atlas 帧加权读亮约 8%（main 77.05），
+  烘焙加登记校准因子 0.92（env_atlas.rt
+  bake_env_atlas 注释；球面均值比 rough0.06 为
+  1.007，偏差源为 level-mix 离轴瓣宽化）后落锚。
+  粗糙链另按球面均值能量归一化（GGX 预过滤守恒，
+  解析 studio 瓣宽化不守恒）。
+- **关归零**：同包 --env-intensity 0 帧 ok，main
+  floor luma 24.98（env 0.25 时 73.88），env 项随
+  intensity 乘子归零（采样仍执行、乘子为零，
+  无 ambient 地板）；CPU 镜像 env_ibl_term
+  intensity=0 恰零自测钉版。
+- **intensity 线性**：旧 welcome 包 flag A/B main
+  floor luma env0=1.92 / 0.25=49.09 / 1=123.91
+  （呈现 ACES/sRGB 非线性，线性性在 HDR 项面由
+  CPU 镜像探针钉：refl(2I)=2·refl(I)）；字节面
+  单调且量级与程序化同档（0.25 时程序化 48.52）。
+- **roughness 单调**：CPU 镜像 atlas 峰值随
+  roughness 单调递减自测钉版（env_atlas
+  selftest）；球面均值 rough0.05 vs 0.9 能量守恒
+  自测钉版。GPU 帧面未单独扫 roughness（无探针
+  场景包），登记未验。
+- **box 开关**：box projection 段在采样上游未动
+  （反射方向先 bend/box 再采 atlas）；car 包与
+  本线解析器版本差（sizeY 未知键，他线包面先行），
+  car 2.6+box 真帧本节未跑，登记 blocked 待包面
+  同步后复跑，不冒充已验。
+- **fog fragment**：welcome 包 --fog env0.25 MRT
+  draw+march+composite 真跑（presented mean 40.35
+  vs env0 4.06），upsample lights-span 门失败与
+  env0 同（旧包 lights 面问题，非 atlas 回退）。
+- **旧包 orange 门**：未校准旧 welcome 包
+  （exposure 0.25、无 env 声明、flag 0.25）atlas
+  orange floor=0 vs 程序化 905，luma 已落锚
+  （50.74/49.09 vs 50.31/48.52）仍不过 r≥1.5g
+  比值门；校准包 orange 20065 过门。旧包登记
+  为过期包面，不为其调 atlas。
+- rebase 到线4/线5 校准后（planar strength 1.0、
+  horizon pow4、clearcoat 归一）同包复跑 frame ok：
+  floor luma 96.73、main 85.63、orange 8511，
+  selftest 701；上表 A/B 为 rebase 前同基对照，
+  校准因子 0.92 未随线4/5 重扫，登记待校准线。
+- ② §1 A 行已更新；FAST_PIPELINE env 节同节更新。
+  ③ 合成序：planar 替换地板镜面、env ambient
+  保留；SSR miss 常数 env 色登记差异未改指。
+  ④ 无新产物名形态（帧 PPM 名沿用 build/atlas/
+  本地对照，不入仓），守卫标记表不补。
