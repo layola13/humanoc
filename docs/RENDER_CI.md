@@ -459,3 +459,49 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   配额（asset fetch/staging 写满）未能验完，
   Extract 等价 ok，不计转 ok。待含本批修复的
   新 run 完成确认，不预先计数。
+
+## run 241 台账（2026-12-31 线7，公开 API 注解核查）
+
+- 来源：未认证公开 API（actions runs/jobs +
+  check-runs annotations，2026-12-31 05:47–05:48 UTC
+  抓取）；artifact 下载需凭证、不可达，逐例状态靠
+  注解通道（shard done 计数 + example failed 尾行），
+  不编造日志。时点状态：run 256（747e056）
+  in_progress（04:59 UTC 起）、run 264（be408dc）
+  pending，257–263 为 pending 被更新 push 替换
+  取消（非渲染失败）；in_progress/pending 不报完成。
+- run 241（9718fec，04:16 创建、04:24–05:18 UTC
+  执行）completed/failure，是 run 222 后最近完整
+  跑完的全量 run：16/16 分片 success、summary 红，
+  **282 ok / 10 fail / 0 未跑 / 292 例**（注解逐片
+  计数求和，分母与该 head 的 main.rt 数 292 一致）。
+- 与 run 222（281 ok / 11 fail / 292）对账：
+  ssr / mesh_ray_cast 两例已转 ok（修复 38c4a5b /
+  503ebb9 均在 9718fec 之前，Action 确认关闭）；
+  新增失败 scrolling_fog rc=124（traced `--spp 2`
+  注册口径下 150 帧视频撞单例 1800 秒超时，shard 1
+  全 run 最慢 04:24–05:17；其后 590dc54 只有
+  fog/bloom 参数微调、无超时修复，仍红待治，
+  不预先计数）。
+- run 241 其余 9 失败与 run 222 同例同因：
+  texture（quad_normal 非水密）、specular_tint
+  （backdrop 非水密）、split_screen（q0_plane
+  非水密）、occlusion_culling（small_cubes
+  pieces!=1）、meshlet（front0 partly doubled）、
+  pan_orbit 四例（cad / custom_input_plugin /
+  minimal / ortho，注解尾行只见 render 命令、
+  根因同前 asset 子目录暂存）。
+- 失败例后续修复状态（以 origin/main be408dc 为
+  时点）：pan_orbit 暂存修复 cf6212e 在 9718fec
+  之后、已含于在跑的 run 256（747e056），本地
+  cad/custom verify ok（线3 登记，minimal/ortho
+  本地未验完），Action 转 ok 待 run 256 完成；
+  meshlet 去重 576f654 同含于 run 256，但水密
+  修复 6be8a81 在 747e056 之后、只含于 pending
+  的 run 264，run 256 的 meshlet 预计仍红，
+  转 ok 待 run 264 或其后完整 run；texture /
+  split_screen / occlusion_culling 线3 本地复核
+  仍 fail、无修复提交，登记未假修；specular_tint
+  无修复提交（仅 review no-change），仍红。
+  本地等价/单帧不冒充 Action verify，上述转 ok
+  一律待含修复的完整 run 注解确认。
