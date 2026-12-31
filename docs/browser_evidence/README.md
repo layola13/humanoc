@@ -458,3 +458,22 @@ it, bob's world colour):
 That bounds what a pixel comparison can prove here: the picture geometry,
 placement, materials' base colours and clear colour can be checked, but
 not the lighting, so no registered row is removed on a picture.
+
+## Boxed pictures: the aspect factor, checked numerically
+
+bob's `texel()` scales v by width/height (`v * w / h`), so a boxed tile
+is tscale metres wide and as tall as the picture's aspect; the exported
+chunk used raw coordinates, which stretches a non-square picture.
+box_aspect_cpu.html evaluates bob's formula and a GL-sampler model of
+the chunk over a 64x64 grid of (u, v) on a 4x2 picture:
+
+```
+mean |diff| to bob:   old chunk (no aspect)  55.51
+                     v * w / h              18.49
+                     v * w / h, rows not flipped  75.34
+```
+
+So v * w / h is the right factor and the row orientation (bob's y counts
+from the top, GL's v from the bottom) is the better of the two. The
+remaining 18.49 is the sampler's half-texel/clamp detail, not a scale
+error. The exporter now emits boxAspect = width/height.
