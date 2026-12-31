@@ -1,0 +1,166 @@
+(* Compile hb_gpu_probe, the Vulkan spike binary (crates/hb_gpu).
+   Helper language: OCaml 4.14.1 (AGENTS.md). Rattle --unproved,
+   no proof verification, serial steps (low concurrency).
+
+   Why not tools/build.ml: a Rattle program that calls foreign
+   code (extern "C" in hb_gpu::sys) cannot use plain
+   `rattle build` — the compiler refuses with "the program calls
+   foreign code ..., so it needs an `--image`" (verified
+   2026-12-31, docs/GPU_SPIKE.md). The foreign chain is:
+     per crate:  rattle interface / bodies / object
+     rattle imports <all .rts>  -> ELF object naming the foreign
+                                   symbols (plus a main stub)
+     cc imports.o -lvulkan      -> the image (system linker)
+     rattle link --image image <all .rts> --unproved
+   hb_cli/bob never take this path and are untouched by it.
+
+   Usage:
+     ocaml tools/gpu_build.ml [output]   (default build/hb_gpu_probe)
+   Env: RATTLE, RATTLE_SRC (same defaults as tools/build.ml),
+        CC (default cc), VULKAN_LIB (explicit path/flag override).
+   libvulkan discovery: $VULKAN_LIB, else -lvulkan when a
+   libvulkan.so is on the linker path, else -l:libvulkan.so.1
+   (runtime-only install, no -dev package: this machine). If
+   neither links, the cc step fails loudly with its own output.
+   Per-crate intermediates cache in build/gpu-obj/ by mtime:
+   a crate is rebuilt only when its root or a dependency's
+   interface is newer than its object. *)
+#load "unix.cma";;
+
+let getenv_or k d = try Sys.getenv k with Not_found -> d
+let home = getenv_or "HOME" ""
+let rattle = getenv_or "RATTLE" (home ^ "/workspace/rattle/rattle")
+let src = getenv_or "RATTLE_SRC" (home ^ "/workspace/rattle-src/rattle")
+let lib = src ^ "/library"
+let cc = getenv_or "CC" "cc"
+
+let fail fmt =
+  Printf.ksprintf
+    (fun msg -> prerr_endline ("gpu_build: " ^ msg); exit 2)
+    fmt
+
+let run args =
+  Printf.printf "+ %s\n%!" (String.concat " " args);
+  let code = Sys.command (String.concat " " (List.map Filename.quote args)) in
+  if code <> 0 then fail "command failed (exit %d): %s" code
+      (String.concat " " args)
+
+let mtime p = try (Unix.stat p).Unix.st_mtime with _ -> 0.0
+let newer a b = mtime a > mtime b
+
+(* name, root, deps, is_library_crate *)
+let crates = [
+  ("core", lib ^ "/core/src/lib.rt", [], true);
+  ("os", lib ^ "/os/src/lib.rt", ["core"], true);
+  ("global", lib ^ "/global/src/lib.rt", ["core"], true);
+  ("access", lib ^ "/access/src/lib.rt", ["core"; "os"], true);
+  ("alloc", lib ^ "/alloc/src/lib.rt", ["core"; "global"], true);
+  ("heap", lib ^ "/heap/src/lib.rt", ["core"; "access"; "os"], true);
+  ("std", lib ^ "/std/src/lib.rt",
+   ["core"; "access"; "alloc"; "global"; "heap"; "os"], true);
+  ("hb_gpu", "crates/hb_gpu/src/lib.rt", ["core"; "std"], false);
+  ("hb_gpu_probe", "crates/hb_gpu/src/probe_main.rt",
+   ["core"; "std"; "hb_gpu"], false);
+]
+
+let library_crates =
+  String.concat ","
+    (List.filter_map
+       (fun (name, _, _, is_lib) -> if is_lib then Some name else None)
+       crates)
+
+let obj_dir = "build/gpu-obj"
+let artifact name ext = obj_dir ^ "/" ^ name ^ ext
+
+(* Transitive deps, dependencies first, for export lists. *)
+let rec transitive name =
+  let deps =
+    match List.find_opt (fun (n, _, _, _) -> n = name) crates with
+    | Some (_, _, deps, _) -> deps
+    | None -> fail "unknown crate %s" name
+  in
+  let below =
+    List.concat_map (fun d -> transitive d @ [d]) deps
+  in
+  List.fold_left
+    (fun acc d -> if List.mem d acc then acc else acc @ [d])
+    [] below
+
+let build_crate (name, root, deps, _) =
+  let rti = artifact name ".rti" in
+  let rtc = artifact name ".rtc" in
+  let rtb = artifact name ".rtb" in
+  let rtg = artifact name ".rtg" in
+  let rts = artifact name ".rts" in
+  let stale =
+    not (Sys.file_exists rts)
+    || newer root rts
+    || List.exists
+         (fun d -> newer (artifact d ".rti") rts)
+         (transitive name)
+    (* hb_gpu modules beside lib.rt: any .rt newer rebuilds it *)
+    || (name = "hb_gpu"
+        && List.exists
+             (fun f -> newer ("crates/hb_gpu/src/" ^ f) rts)
+             [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt" ])
+  in
+  if not stale then
+    Printf.printf "gpu_build: %s cached\n%!" name
+  else begin
+    let dep_args =
+      List.concat_map
+        (fun d -> [ "--interface"; artifact d ".rti";
+                    "--codegen-interface"; artifact d ".rtc" ])
+        deps
+    in
+    (* step word must come first: rattle STEP --crate-name ... *)
+    let step s extra =
+      run ([ rattle; s; "--crate-name"; name;
+             "--library-crates"; library_crates ] @ extra)
+    in
+    step "interface"
+      ([ "--output"; rti; "--codegen-output"; rtc ] @ dep_args @ [ root ]);
+    step "bodies"
+      ([ "--output"; rtb; "--export-output"; rtg ] @ dep_args @ [ root ]);
+    step "object"
+      ([ "--output"; rts; rtb ]
+       @ List.map (fun d -> artifact d ".rtg") (transitive name))
+  end
+
+let vulkan_flag () =
+  match Sys.getenv_opt "VULKAN_LIB" with
+  | Some v -> v
+  | None ->
+      let candidates =
+        [ "/usr/lib/x86_64-linux-gnu/libvulkan.so";
+          "/usr/lib/libvulkan.so"; "/usr/local/lib/libvulkan.so" ]
+      in
+      if List.exists Sys.file_exists candidates then "-lvulkan"
+      else "-l:libvulkan.so.1"
+
+let () =
+  let out =
+    match List.tl (Array.to_list Sys.argv) with
+    | [] -> "build/hb_gpu_probe"
+    | [ o ] when not (String.length o > 0 && o.[0] = '-') -> o
+    | _ -> fail "usage: ocaml tools/gpu_build.ml [output]"
+  in
+  if not (Sys.file_exists rattle) then
+    fail "rattle not found at %s (set $RATTLE)" rattle;
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote obj_dir));
+  ignore (Sys.command
+            ("mkdir -p " ^ Filename.quote (Filename.dirname out)));
+  List.iter build_crate crates;
+  let objects =
+    List.map (fun (name, _, _, _) -> artifact name ".rts") crates
+  in
+  let imports_o = obj_dir ^ "/hb_gpu_probe.imports.o" in
+  let image = obj_dir ^ "/hb_gpu_probe.image" in
+  run ([ rattle; "imports"; "--crate-name"; "hb_gpu_probe";
+         "--library-crates"; library_crates;
+         "--output"; imports_o ] @ objects);
+  run [ cc; imports_o; "-o"; image; vulkan_flag (); "-lpthread"; "-ldl"; "-lm" ];
+  run ([ rattle; "link"; "--crate-name"; "hb_gpu_probe";
+         "--library-crates"; library_crates;
+         "--output"; out; "--unproved"; "--image"; image ] @ objects);
+  Printf.printf "gpu_build ok: hb_gpu_probe -> %s\n%!" out

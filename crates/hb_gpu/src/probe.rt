@@ -1,0 +1,777 @@
+// hb_gpu::probe — capability probe + one offscreen clear frame.
+//
+// PlayCanvas-style (user direction 2026-12-31): detect what the
+// machine actually has, degrade loudly and registered, never
+// silently. Three outcomes, three exit codes in probe_main:
+//   Ok(report)        a device rendered the clear frame and the
+//                     readback pixels match the clear colour;
+//   Blocked(reason)   no ICD / no physical device / no usable
+//                     queue or memory type on this machine — a
+//                     registered degradation, not a fake frame;
+//   Err(reason)       a Vulkan call failed unexpectedly.
+// The frame is a PPM written only on Ok. It is a spike artefact,
+// never acceptance evidence: bob stays the sole acceptance truth
+// (docs/GPU_EVAL.md section 2, docs/GPU_SPIKE.md).
+
+use crate::sys::*;
+
+#[derive(Drop, Clone, Debug)]
+pub struct ClearFrame {
+    pub width: u32,
+    pub height: u32,
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub queue_family: u32,
+    /// RGBA8 readback, row-major, width*height*4 bytes.
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum ProbeOutcome {
+    Ok(ClearFrame),
+    Blocked(String),
+    Err(String),
+}
+
+/// Clear colour: a saturated teal no default background produces,
+/// so a readback match cannot be an untouched buffer.
+pub const CLEAR_RGBA: [f32; 4] = [0.05, 0.55, 0.75, 1.0];
+
+pub fn clear_byte(v: f32) -> u8 {
+    if v <= 0.0 {
+        0
+    } else if v >= 1.0 {
+        255
+    } else {
+        (v * 255.0 + 0.5) as u8
+    }
+}
+
+pub fn version_parts(v: u32) -> (u32, u32, u32) {
+    ((v >> 22) & 0x7f, (v >> 12) & 0x3ff, v & 0xfff)
+}
+
+pub fn device_type_name(t: u32) -> &'static str {
+    match t {
+        0 => "other",
+        1 => "integrated",
+        2 => "discrete",
+        3 => "virtual",
+        4 => "cpu",
+        _ => "unknown",
+    }
+}
+
+/// First queue family with graphics (preferred) else transfer.
+/// Pure over the flags list so selftest can pin the policy.
+pub fn pick_queue_family(flags: &[u32]) -> Option<u32> {
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] & VK_QUEUE_GRAPHICS != 0 {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] & VK_QUEUE_TRANSFER != 0 {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// First memory type allowed by `type_bits` carrying every flag in
+/// `want`; if none carries all, first allowed type carrying
+/// `must` (host-visible readback is a must, device-local is a
+/// preference). Pure; pinned in selftest.
+pub fn pick_memory_type(
+    type_flags: &[u32],
+    type_bits: u32,
+    want: u32,
+    must: u32,
+) -> Option<u32> {
+    let mut i = 0;
+    while i < type_flags.len() && i < 32 {
+        if type_bits & (1u32 << i) != 0 && type_flags[i] & want == want {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < type_flags.len() && i < 32 {
+        if type_bits & (1u32 << i) != 0 && type_flags[i] & must == must {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn err_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Err(format!(
+        "{} failed: {} ({})",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no frame produced, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+fn device_name(buf: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = buf[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("(unnamed device)");
+    }
+    s
+}
+
+/// Run the spike: instance -> first physical device -> logical
+/// device -> offscreen image cleared -> copy to host buffer ->
+/// readback verify. Every handle is destroyed on every path that
+/// created it; failures name the step and the VkResult.
+pub fn run_clear_frame(width: u32, height: u32) -> ProbeOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return ProbeOutcome::Err(format!(
+            "size {}x{} out of spike bounds (1..=8192)",
+            width, height
+        ));
+    }
+    unsafe { run_clear_frame_unsafe(width, height) }
+}
+
+unsafe fn run_clear_frame_unsafe(width: u32, height: u32) -> ProbeOutcome {
+    // Loader version first: this call needs no ICD and proves the
+    // libvulkan link itself works before any device claim.
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+
+    let mut ext_count: u32 = 0;
+    let r = vkEnumerateInstanceExtensionProperties(
+        std::ptr::null(),
+        &mut ext_count,
+        std::ptr::null_mut(),
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceExtensionProperties", r);
+    }
+    println!("gpu: instance extensions {}", ext_count);
+
+    let app_name = b"humanoc-gpu-spike\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(instance, width, height);
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(instance: VkHandle, width: u32, height: u32) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present but no \
+             ICD/device on this machine; registered degradation, no frame \
+             produced, bob remains the acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        std::ptr::null_mut(),
+    );
+    if family_count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "no queue families on device[0]; registered degradation",
+        ));
+    }
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        families.as_mut_ptr(),
+    );
+    let mut flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < families.len() {
+        flags.push(families[i].queue_flags);
+        i += 1;
+    }
+    let family = match pick_queue_family(&flags) {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics/transfer queue family on device[0]; \
+                 registered degradation",
+            ));
+        }
+    };
+    println!("gpu: queue family {} flags=0x{:x}", family, flags[family as usize]);
+
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+
+    let outcome = render_clear(
+        device,
+        queue,
+        &type_flags,
+        width,
+        height,
+        name,
+        device_type,
+        api_version,
+        family,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+unsafe fn allocate(
+    device: VkHandle,
+    type_flags: &[u32],
+    req: &MemoryRequirements,
+    want: u32,
+    must: u32,
+    what: &str,
+) -> Result<VkHandle, ProbeOutcome> {
+    let index = match pick_memory_type(type_flags, req.memory_type_bits, want, must) {
+        Some(i) => i,
+        None => {
+            return Err(ProbeOutcome::Blocked(format!(
+                "no memory type for {} (bits=0x{:x} want=0x{:x} must=0x{:x}); \
+                 registered degradation",
+                what, req.memory_type_bits, want, must
+            )));
+        }
+    };
+    let info = MemoryAllocateInfo {
+        s_type: ST_MEMORY_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        allocation_size: req.size,
+        memory_type_index: index,
+    };
+    let mut memory: VkHandle = 0;
+    let r = vkAllocateMemory(device, &info, std::ptr::null(), &mut memory);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkAllocateMemory", r));
+    }
+    Ok(memory)
+}
+
+unsafe fn render_clear(
+    device: VkHandle,
+    queue: VkHandle,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    name: String,
+    device_type: u32,
+    api_version: u32,
+    family: u32,
+) -> ProbeOutcome {
+    let image_info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: 1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_TRANSFER_SRC | VK_IMAGE_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &image_info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateImage", r);
+    }
+    let mut image_req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetImageMemoryRequirements(device, image, &mut image_req);
+    let image_memory = match allocate(
+        device,
+        type_flags,
+        &image_req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "image",
+    ) {
+        Ok(m) => m,
+        Err(outcome) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return outcome;
+        }
+    };
+    let r = vkBindImageMemory(device, image, image_memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, image_memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return err_at("vkBindImageMemory", r);
+    }
+
+    let byte_len = (width as u64) * (height as u64) * 4;
+    let buffer_info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: byte_len,
+        usage: VK_BUFFER_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let mut buffer: VkHandle = 0;
+    let r = vkCreateBuffer(device, &buffer_info, std::ptr::null(), &mut buffer);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, image_memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return err_at("vkCreateBuffer", r);
+    }
+    let mut buffer_req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetBufferMemoryRequirements(device, buffer, &mut buffer_req);
+    let buffer_memory = match allocate(
+        device,
+        type_flags,
+        &buffer_req,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        "readback buffer",
+    ) {
+        Ok(m) => m,
+        Err(outcome) => {
+            vkDestroyBuffer(device, buffer, std::ptr::null());
+            vkFreeMemory(device, image_memory, std::ptr::null());
+            vkDestroyImage(device, image, std::ptr::null());
+            return outcome;
+        }
+    };
+    let r = vkBindBufferMemory(device, buffer, buffer_memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, buffer_memory, std::ptr::null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        vkFreeMemory(device, image_memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return err_at("vkBindBufferMemory", r);
+    }
+
+    let outcome = submit_clear(device, queue, family, image, buffer, width, height);
+    let pixels = match outcome {
+        Ok(p) => p,
+        Err(outcome) => {
+            vkFreeMemory(device, buffer_memory, std::ptr::null());
+            vkDestroyBuffer(device, buffer, std::ptr::null());
+            vkFreeMemory(device, image_memory, std::ptr::null());
+            vkDestroyImage(device, image, std::ptr::null());
+            return outcome;
+        }
+    };
+    // Map after the fence: host-coherent preferred, and the fence
+    // wait makes the copy visible either way on this path.
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, buffer_memory, std::ptr::null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        vkFreeMemory(device, image_memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return err_at("vkMapMemory", r);
+    }
+    let mut pixels = pixels;
+    let mut i = 0usize;
+    while i < byte_len as usize {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, buffer_memory);
+    vkFreeMemory(device, buffer_memory, std::ptr::null());
+    vkDestroyBuffer(device, buffer, std::ptr::null());
+    vkFreeMemory(device, image_memory, std::ptr::null());
+    vkDestroyImage(device, image, std::ptr::null());
+
+    // Verify: every pixel equals the clear colour (UNORM rounding
+    // is exact for these values; allow +-1 for driver variance).
+    let want = [
+        clear_byte(CLEAR_RGBA[0]),
+        clear_byte(CLEAR_RGBA[1]),
+        clear_byte(CLEAR_RGBA[2]),
+        clear_byte(CLEAR_RGBA[3]),
+    ];
+    let mut bad = 0usize;
+    let mut i = 0usize;
+    while i < pixels.len() {
+        let mut c = 0;
+        while c < 4 {
+            let got = pixels[i + c] as i32;
+            let exp = want[c] as i32;
+            if got - exp > 1 || exp - got > 1 {
+                bad += 1;
+            }
+            c += 1;
+        }
+        i += 4;
+    }
+    if bad > 0 {
+        return ProbeOutcome::Err(format!(
+            "readback mismatch: {} channel values differ from clear \
+             rgba({},{},{},{}) by more than 1; first pixel rgba({},{},{},{})",
+            bad, want[0], want[1], want[2], want[3],
+            pixels[0], pixels[1], pixels[2], pixels[3]
+        ));
+    }
+    println!(
+        "gpu: clear frame {}x{} readback ok rgba({},{},{},{})",
+        width, height, want[0], want[1], want[2], want[3]
+    );
+    ProbeOutcome::Ok(ClearFrame {
+        width,
+        height,
+        device_name: name,
+        device_type,
+        api_version,
+        queue_family: family,
+        pixels,
+    })
+}
+
+unsafe fn barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    old_layout: u32,
+    new_layout: u32,
+    src_access: u32,
+    dst_access: u32,
+    src_stage: u32,
+    dst_stage: u32,
+) {
+    let range = ImageSubresourceRange {
+        aspect_mask: VK_IMAGE_ASPECT_COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let b = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: range,
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        src_stage,
+        dst_stage,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &b,
+    );
+}
+
+unsafe fn submit_clear(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    image: VkHandle,
+    buffer: VkHandle,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(device, &pool_info, std::ptr::null(), &mut pool);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkAllocateCommandBuffers", r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkBeginCommandBuffer", r));
+    }
+    barrier(
+        cmd,
+        image,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        0,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE,
+        VK_PIPELINE_STAGE_TRANSFER,
+    );
+    let range = ImageSubresourceRange {
+        aspect_mask: VK_IMAGE_ASPECT_COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    vkCmdClearColorImage(
+        cmd,
+        image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        CLEAR_RGBA.as_ptr(),
+        1,
+        &range,
+    );
+    barrier(
+        cmd,
+        image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_ACCESS_TRANSFER_READ,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_PIPELINE_STAGE_TRANSFER,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        buffer,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkEndCommandBuffer", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkCreateFence", r));
+    }
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        vkDestroyCommandPool(device, pool, std::ptr::null());
+        return Err(err_at("vkQueueSubmit", r));
+    }
+    // 10 s fence timeout: a software rasteriser clearing 854x480
+    // is far inside this; a hang must fail loudly, not block.
+    let r = vkWaitForFences(device, 1, &fence, 1, 10_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences", r));
+    }
+    Ok(Vec::new())
+}
+
+/// P6 PPM bytes for a verified clear frame (RGB, alpha dropped).
+pub fn ppm_bytes(frame: &ClearFrame) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", frame.width, frame.height);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(header.as_bytes());
+    let mut i = 0;
+    while i < frame.pixels.len() {
+        out.push(frame.pixels[i]);
+        out.push(frame.pixels[i + 1]);
+        out.push(frame.pixels[i + 2]);
+        i += 4;
+    }
+    out
+}

@@ -61,7 +61,8 @@ let usage =
    [--frames N] [--fps F] [--out DIR] [--bob PATH] [--hb-cli PATH] \
    [--skip-build]\n\
    \       ocaml tools/humanoc.ml playcanvas --project X.humanoc \
-   [--out DIR] [--hb-cli PATH]"
+   [--out DIR] [--hb-cli PATH]\n\
+   \       ocaml tools/humanoc.ml gpu [--size WxH] [--out FILE.ppm]"
 
 let fail code fmt =
   Printf.ksprintf
@@ -459,6 +460,30 @@ let cmd_webgpu hb_cli project out_dir =
      gap registry: docs/WEBGPU.md + README-WEBGPU.md in the export.";
   exit 3
 
+(* gpu: native Vulkan spike probe (crates/hb_gpu, docs/GPU_SPIKE.md).
+   Distinct from render --gpu above, which is the WebGPU export
+   surface: this builds hb_gpu_probe through the foreign link chain
+   (tools/gpu_build.ml) and runs its capability probe + offscreen
+   clear frame. Exit codes propagate: 0 frame verified, 3 blocked
+   (no ICD/device, registered loudly, no frame, no bob fallback),
+   1 error. The PPM is a spike artefact, never acceptance
+   evidence; bob remains the sole acceptance truth. *)
+let cmd_gpu size out_ppm =
+  let root = repo_root () in
+  let build_ml = Filename.concat root "tools/gpu_build.ml" in
+  let probe = Filename.concat root "build/hb_gpu_probe" in
+  let code = run_inherit [ "ocaml"; build_ml; probe ] in
+  if code <> 0 then fail code "gpu_build failed (exit %d)" code;
+  let (w, h) = match size with Some s -> s | None -> (854, 480) in
+  let ppm =
+    match out_ppm with
+    | Some p -> p
+    | None -> Filename.concat root "build/gpu-clear.ppm"
+  in
+  exit
+    (run_inherit
+       [ probe; "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ])
+
 (* Shared build/render pipeline: build-pipe -> staging -> real bob
    eval -> verify-check -> finals move out. [final_name] is the
    one file bob must write in staging (human.glb / render.png /
@@ -701,7 +726,7 @@ let () =
   in
   if not (List.mem command
             [ "doctor"; "spec"; "build"; "render"; "selftest"; "mcp";
-              "example"; "playcanvas" ])
+              "example"; "playcanvas"; "gpu" ])
   then fail 2 "unknown command: %s\n%s" command usage;
   let bob_flag = ref None in
   let hb_flag = ref None in
@@ -865,10 +890,12 @@ let () =
          fail 2 "example name must be a plain [a-z0-9_-] name: %s" name
    | _ -> ());
   (match command, !project, !out_dir with
-   | ("build" | "render" | "example" | "playcanvas"), _, _ -> ()
+   | ("build" | "render" | "example" | "playcanvas" | "gpu"), _, _ -> ()
    | _, Some _, _ -> fail 2 "--project only applies to build/render/playcanvas"
-   | _, _, Some _ -> fail 2 "--out only applies to build/render/example/playcanvas"
+   | _, _, Some _ -> fail 2 "--out only applies to build/render/example/playcanvas/gpu"
    | _ -> ());
+  if command = "gpu" && !project <> None then
+    fail 2 "--project does not apply to gpu (spike probe renders no scene yet)";
   if command = "example" && !project <> None then
     fail 2 "--project does not apply to example (name selects examples/<name>)";
   if command = "example"
@@ -882,12 +909,17 @@ let () =
     fail 2 "--no-fast only applies to example (render is non-fast by default)";
   if command <> "example" && !skip_build then
     fail 2 "--skip-build only applies to example";
-  if command <> "render" && command <> "example"
+  if command <> "render" && command <> "example" && command <> "gpu"
      && (!fast || !preview || !spp <> None || !size <> None
          || !frames <> None || !fps <> None || !render_name <> None)
   then
     fail 2
       "--fast/--preview/--spp/--size/--frames/--fps/--render only apply to render/example";
+  if command = "gpu"
+     && (!fast || !preview || !spp <> None || !frames <> None
+         || !fps <> None || !render_name <> None)
+  then
+    fail 2 "gpu takes only --size/--out (bob render flags do not apply)";
   let need_project () =
     match !project with
     | Some p -> p
@@ -899,6 +931,7 @@ let () =
   | "spec" -> cmd_spec bob hb_cli !topic
   | "build" -> cmd_build bob hb_cli (need_project ()) out
   | "playcanvas" -> cmd_playcanvas hb_cli (need_project ()) out
+  | "gpu" -> cmd_gpu !size !out_dir
   | "render" when !webgpu -> cmd_webgpu hb_cli (need_project ()) out
   | "render" ->
       cmd_render bob hb_cli (need_project ()) out !fast !preview !spp

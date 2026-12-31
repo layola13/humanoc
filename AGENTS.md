@@ -320,3 +320,22 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   「初评」，不得把估计分报成精确测量。UI / 2D 排除部
   分（如 showcase 的菜单 / 加载界面）按排除登记，
   其可视 3D 部仍打分，排除部不计入也不拉高分。
+
+## GPU 实时预览后端（用户 2026-12-31 批准）
+
+- **批准新增 GPU 实时预览执行面**（GPU_EVAL D1/D3：原生
+  Vulkan 路线 A，PlayCanvas 做法——能力探测、干净降级、
+  速度与画面干净优先）。许可红线节「wgpu/渲染后端/窗口面
+  不抄」口径不变：不抄 wgpu 后端，GPU 是自有薄绑定新增
+  执行面（`crates/hb_gpu/`），不是补完抄了一半的后端。
+- **bob 仍是唯一验收真相**：GPU 帧永不进 preview/画廊/
+  相似度台账/verify，永不冒充验收证据；调参终值只认 bob
+  帧。防双真相五机制（GPU_EVAL §2.3）缺一不接场景渲染，
+  Extract environment 面（D2）未落前 GPU 不消费场景。
+- **extern 隔离**：自有树内 foreign 声明只许在 hb_gpu
+  （sys.rt）；hb_gpu 不链入 hb_cli，独立二进制经
+  tools/gpu_build.ml 的 imports/image/link 链构建，
+  入口 `ocaml tools/humanoc.ml gpu`。无 ICD/无设备大声
+  BLOCKED 登记（exit 3），不静默降级、不回退 bob 冒充。
+- 实测登记 docs/GPU_SPIKE.md；路线/成本/决策点
+  docs/GPU_EVAL.md。
