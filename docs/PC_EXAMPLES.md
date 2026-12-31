@@ -26,7 +26,7 @@
 | camera-frame/ink-outline | 4 | 671 | — | 未映射 |
 | camera-frame/lens-flare | 4 | 553 | — | 未映射 |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
-| camera-frame/taa | 4 | 302 | — | 未映射（fog TAA upsample 形态有） |
+| camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 线7认领建第5例（2026-12-31，与线6第4例不同例；fog TAA upsample 形态有） |
 | camera-frame/volumetric-fog | 4 | 418 | hb_volumetric_fog（crate 面） | 形态落地，未建独立例 |
 | camera-frame/volumetric-fog-local-lights | 4 | 485 | hb_volumetric_fog local_light | 形态落地，未建独立例 |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表） |
