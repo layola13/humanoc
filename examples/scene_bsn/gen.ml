@@ -61,7 +61,8 @@ let box_part name centre size mat colour bone =
 let mesh_part name m mat colour bone =
   write_mesh name m; part name mat colour bone
 
-let header = {|# Bevy examples/scene/bsn.rs (MIT/Apache upstream), humanoc form:
+let header = {|# Line8 redo (<80): representative zoom camera -5.4 (audit 79 buttons tiny).
+# Bevy examples/scene/bsn.rs (MIT/Apache upstream), humanoc form:
 # Similarity redo line5: true upstream UI layout -- two 150x65
 # buttons centred in a row on the Bevy ClearColor frame (854x480:
 # buttons ~36% width, ~14% height), slab stand-ins (1 unit = 50px).
@@ -97,7 +98,7 @@ clippose=press:ok_btn:0,0,0:6,0,0
 clippose=press:cancel_btn:6,0,0:0,0,0
 ground=false
 background=0.169,0.173,0.184:1.7
-camera=0,-11.5,1.35:0,0,1.35:45
+camera=0,-5.4,1.35:0,0,1.35:45
 light=area:0,-7,6:0,0,0.8:1,1,1:900:12,7
 light=point:4,-4,7:1,1,1:500:0
 |}

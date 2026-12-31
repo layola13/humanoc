@@ -20,7 +20,8 @@
 
 let dir = Filename.dirname Sys.argv.(0)
 
-let humanoc = {|# Bevy examples/shader_advanced/fullscreen_material.rs
+let humanoc = {|# Line8 redo (<80): camera -2.3, lens 0.85 (audit 79 tiny square).
+# Bevy examples/shader_advanced/fullscreen_material.rs
 # semantic copy (MIT/Apache bevy): Cuboid(1)
 # srgb(0.8,0.7,0.6) at origin, DirectionalLight 1000,
 # Camera3d (0,0,5)->origin, FullscreenMaterial =
@@ -46,11 +47,11 @@ topology=bevy-shader-advanced-fullscreen-material/1
 params_hash=shader_advanced_fullscreen_material
 rig=none
 ground=false
-camera=0,-5,0:0,0,0:45
+camera=0,-2.3,0:0,0,0:45
 light=sun:-0.35,0.3,-0.89:1,1,1:1
 light=area:0,-6,3:0,0,0:1,1,1:260:7,5
 background=0.169,0.173,0.184:1.7
-lens=0.5
+lens=0.85
 part=cube:cube.glb:matte:0.8,0.7,0.6
 |}
 
