@@ -1,4 +1,4 @@
-# PC_MATERIAL — PlayCanvas scene/material + shader chunks（线3）
+# PC_MATERIAL — PlayCanvas scene/material + shader chunks（线3+线4）
 
 分支 `playcanvas`。参考 `~/workspace/refs/playcanvas`（MIT）：
 `src/scene/materials/`、`src/scene/shader-lib/`、`src/scene/scene.js`。
@@ -14,6 +14,8 @@ PlayCanvas 参数面/组织面登记，不驱动 bob、不冒充渲染完成。
 | `src/chunks.rt`（~870 行） | shader chunk 登记：X-macro 清单 `pc_chunks!`（name/stage/collection/lang）+ `ChunkMap`/`ShaderChunks` override 语义 |
 | `src/env.rt` | envAtlas / skyboxIntensity / useSkybox 解析（`resolve_env`） |
 | `src/options.rt`（~585 行） | 参数状态 → shader options 派生（`derive_options`）、clearcoat/planar 细节、dirty 规则、validator 枚举集 |
+| `src/values.rt`（990 行，线4） | `StandardMaterialValues` typed 值面（两例用面）+ setter 校验/dirty 语义 + 注册表校验的字符串键写（G2） |
+| `src/chunk_plan.rt`（425 行，线4） | options+env → 有序 chunk 名消费计划（`plan_chunks`，只计划不编译，`executed=false`） |
 | `src/error.rt` / `src/lib.rt` | loud error + `selftest()` 聚合 |
 
 ### 参数面（params.rt）
@@ -109,30 +111,98 @@ PlayCanvas 参数面/组织面登记，不驱动 bob、不冒充渲染完成。
   swizzleGGGR。clearcoat/planar chunk 名（`clearCoatPS` 等 4 +
   `reflectionPlanarPS`）与 chunks.rt 注册表互钉防漂移。
 
+### 值面（values.rt，线4 / PC_DEMOS G2）
+
+`StandardMaterialValues`：两例用面 typed 值（diffuse/ambient/specular/
+emissive+emissiveIntensity、gloss/glossInvert（`roughness()` 换算、
+shininess 别名）、useMetalness/metalness、clearCoat/clearCoatGloss/
+clearCoatGlossInvert、opacity/opacityFadesSpecular、alphaTest/A2C、
+blendType/cull/depthTest/depthWrite/depthFunc、useLighting/useSkybox/
+useFog/useTonemap、reflectivity（材质侧 env intensity，`env_intensity()`
+别名；scene `skyboxIntensity` 不是字段）、envAtlas/cubeMap/sphereMap/
+planar 存在性+encoding、cubeMapProjection+box（center/halfExtents）、
+相关 map 存在性、sheen/iridescence/refraction/transmission/dispersion/
+anisotropy 等 options 输入）。字段私有，setter 是唯一写路径。
+
+- **clamp 语义对齐上游：不 clamp**。gloss/metalness/clearCoat/opacity
+  文档 0..1、颜色文档 0..1、emissiveIntensity/reflectivity 无界，
+  上游 setter 一律原样存（clearCoat -0.5、emissiveIntensity 12 都是
+  两例真值）；本面只 loud 拒非有限数与枚举集外值，不静默 clamp。
+  唯一更严：box halfExtents < 0 拒绝（上游不查，登记为本面规则）。
+- **dirty 判定接 options.rt 既有推导**：setter 返回
+  `SetOutcome{changed, dirty_shader}` 并 OR 进材质 dirty 标志
+  （初值 true，`update()` 消费）。uniform-only（diffuse/gloss/
+  metalness/opacity/emissive/reflectivity/clearCoatGloss、blend/cull/
+  depth 状态、box 值）永不 dirty；`_defineFlag` bool 与 map 存在性
+  翻转 dirty；clearCoat/alphaTest/iridescence/diffuseTransmission/
+  anisotropy/specularityFactor/refraction/dispersion 走零性/正性
+  穿越规则；specular 黑/非黑翻转 dirty（上游在 `update()` 保守
+  检查）；env 贴图存在性/encoding 翻转 dirty、同 encoding 换绑不
+  dirty（env.rt）。同值 set 不 changed 不 dirty。
+- **字符串键写走注册表校验**（`set_number/bool/rgb/enum_by_name`）：
+  先 `param_by_name`（拼写错误/removed/scene 级 `skyboxIntensity`
+  loud 拒绝）+ kind 对账；已注册但尚无 typed 槽的参数（如
+  `aoIntensity`、`attenuation`）同样 loud 拒绝，不静默吞——两例
+  override 键可先经此面校验再落 host，防拼写漂移（G2 本面部分；
+  示例真接线仍属 G0/协调者）。
+- `to_material_state()` / `to_material_env()` 投影到 options/env
+  既有输入，值面与推导面不各存一份状态。
+
+### chunk 消费计划（chunk_plan.rt，线4）
+
+`plan_chunks(values, scene_env) -> ChunkPlan{options, env, chunks,
+executed}`：值 → `derive_options` + `resolve_env` → **有序 chunk 名
+清单**。序按上游 `standard.js createShaderDefinition` forward 前端
+序（std 声明 → opacity/alphaTest → diffuse → transmission →
+refraction → iridescence → sheen/metalness/specularity/specular/
+gloss → emissive → clearcoat → anisotropy）+ lit 后端（ambient →
+envAtlas/envProc → reflection 源 chunk → cubeMapProject/Rotate →
+fresnel/Blinn|GGX → combine/output）。只引用 chunks.rt 既有清单名，
+计划生成时逐名 `chunk_by_name` 校验，漂移 loud 失败；去重保序。
+
+- **只是生成计划，不冒充编译执行**：不读 chunk body、不组装、
+  不编译，`executed` 恒 false（自测钉死）；body/执行归 graphics/
+  fast 线，bob traced 唯一验收。
+- 与 options 一致性自测钉死：clearCoat chunk 在场 ⟺ `use_clear_coat`
+  （含负 clearCoat 开层但无 specular 块的不对称）、metalness/
+  iridescence/transmission/alphaTest 同理、planar 出
+  `reflectionPlanarPS` 且无 transmission（dynamic 才出）、box 投影
+  仅当有 env reflection 才出 `cubeMapProjectPS`、car glass
+  （BLEND_NORMAL+opacity0.35）出 `opacityPS` 而默认不透明不出
+  （early-out 一致）、welcome body（clearCoat0.6+场景 env）全链序。
+
 ## 自测
 
-已接进 `tools/build.ml` + `hb_cli` selftest 汇总（协调者接线）：
-`ocaml tools/build.ml hb_cli`（`--unproved`，预编译 std）后
-`hb_cli selftest`：
+已接进 `tools/build.ml` + `hb_cli` selftest 汇总（协调者接线）。
+线4 验证时 `hb_cli` 全编被 framework 线在途错误挡住（非本线文件，
+未碰），改以预编译 std `.rti` 单编本 crate + 临时 driver
+（`--unproved`）跑同一 `hb_pc_material::selftest()`：
 
 ```
-selftest hb_pc_material: 32
-selftest: ok
+selftest hb_pc_material: 46
 ```
 
-32 = error 1 + params 5 + chunks 7 + env 9 + options 10，含负探针
-（removed/未知参数、未知 chunk、useSkybox=false、材质 env 不吃
-skyboxIntensity、负 intensity、同值 set 不 dirty、delete 缺失不
-dirty、负 clearCoat 不对称、planar 堵 refraction、枚举/UV/channel
-越界拒绝）。
+46 = error 1 + params 5 + chunks 7 + env 9 + options 10 +
+values 7 + chunk_plan 7，含负探针（removed/未知参数、未知 chunk、
+useSkybox=false、材质 env 不吃 skyboxIntensity、负 intensity、
+同值 set 不 dirty、delete 缺失不 dirty、负 clearCoat 不对称、
+planar 堵 refraction、枚举/UV/channel 越界、非有限 setter、
+box 负半 extents、字符串键拼写/kind/无槽拒绝、计划
+`executed=false`）。hb_cli 全量 selftest 待 framework 线恢复后
+由协调者复跑，预期同为 46。
 
 ## 残余（登记，不假修）
 
-- 参数**值**存储/序列化（load/save、map transforms 合并、uniform
-  上传）未做：本 crate 有注册表/查找/options 派生，无值存储。
+- 值面只覆盖两例用面 + options 输入子集：279 参数中其余
+  （ao/light/normal/height/detail 等 map 槽与标量）无 typed 槽，
+  字符串键写 loud 拒绝；序列化（load/save、map transforms 合并、
+  uniform 上传）未做，贴图本体不存（只存存在性/encoding，
+  map type/format 变化 dirty 未建模）。
 - chunk **body** 与 lit shader 组装（`lit-shader.js` options→defines）
-  未抄；chunk validation（deprecation 回调）未登记。options 派生
-  只到 litOptions 决策面，未生成 defines/key 字符串。
+  未抄；chunk validation（deprecation 回调）未登记。计划只到
+  有序 chunk 名，未生成 defines/key 字符串，不编译不执行。
+- blend 双源混合 variant 清除（上游 `clearVariants`）未建模：
+  blendType 变更在本面不 dirty shader。
 - env 解析未带 encoding（只定 source 选择；encoding 选 decode chunk
   是组装层事）、skybox 旋转矩阵本体未做。planar 只登记 uniform
   面，镜像相机渲染（PlanarRenderer）不在本 crate。
