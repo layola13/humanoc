@@ -1038,3 +1038,22 @@ demos/welcome、demos/car-showcase），打分口径同上
 - car 原89分未达90登记为历史时点；攻坚后91
   （见上表行尾注），welcome 90恰线±5，两例
   另计不入bevy 275分母。
+
+### PlayCanvas volumetric-fog-shafts（2026-12-31 线8）
+
+对照基准：上游 thumbnail-large + 源码参数
+（camera-frame/volumetric-fog-shafts，用户截图同构：
+碳60 多孔球 + 双 spot 穿孔光柱 + 中心 omni，暖扇右、
+蓝雾左、近黑底）。分析见 docs/PLAYCANVAS_FOG_ANALYSIS.md
+（非 froxel：半分辨率 raymarch + 每灯包围 quad +
+shadow atlas 单 tap 螺旋偏移 + HG 相位 + TAA 轮换噪声
++ 深度感知上采样合成）。不入 bevy 275 分母。
+
+| 例 | 构 | 光 | 色 | 总 | 形态/残差 |
+|---|---|---|---|---|---|
+| playcanvas_volumetric_fog_shafts | 33 | 25 | 26 | **84 ±5 未达90** | 碳60 壳程序化真几何（12 五边+20 六边面孔+60 顶点孔切双层 icosphere 壳+孔沿，watertight；上游 Draco 资产未用、非代理登记），双 spot+中心 omni（上游默认 omni 关、本例同开）bob traced spp8 真穿孔成柱、画面干净；残差：光柱条纹分离弱于上游长扇（bob denoise/相位无 HG g 面）、孔内远壁亮斑、球面材质非原版、视频 cookie/轨道动画 blocked |
+
+- Extract 等价 ok（20 语义行），本地 bob 854×480
+  traced spp8 单帧 verify ok（2 parts/4 lights）入
+  preview/png/，traced 注册表登记 spp8；150 帧交
+  Action，不冒充。
