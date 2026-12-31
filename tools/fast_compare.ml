@@ -36,8 +36,16 @@
        --out playcanvas_env_compare.png
    --env-planar with no --triple auto-discovers welcome+car
    frames at the conventional build/fast/<ex>/,
-   build/gpu-scene/<ex>/ and preview/png/ paths and fails
-   loudly listing every path tried when a panel is missing.
+   build/gpu-scene/<ex>/ (fast_planar_main before the older
+   composite fast_planar), build/gpu-<short>-planar-fast and
+   preview/png/ paths and fails loudly listing every path
+   tried when a panel is missing. A fast panel whose mean
+   luma is <15% of traced is stamped 过黑 NEAR-BLACK on the
+   panel and footer (<35%: 偏暗 DARK): a near-black derived
+   frame must never pass as a calibrated no-reflection
+   counterpart. --note TEXT (repeatable) adds a provenance
+   caveat line to the footer (e.g. which pass a panel frame
+   does or does not yet include).
    --refl-band F sets the reflection band as the bottom F
    fraction of the frame (default 0.34). *)
 #load "unix.cma";;
@@ -48,7 +56,7 @@ let usage =
    \  same mount.pipe per example, 854x480 frame 0: bob traced \
    (--spp N) vs bob --fast, one row per example\n\
    \  or: --triple EXAMPLE TRACED FAST_NOREF FAST_ENV_PLANAR \
-   (repeatable) [--placeholder] [--refl-band F]\n\
+   (repeatable) [--placeholder] [--refl-band F] [--note TEXT]\n\
    \  or: --env-planar (auto-discover welcome+car triple frames)\n\
    \  FAST panels are diagnostic only, NOT acceptance truth"
 
@@ -291,22 +299,44 @@ let discover root example =
       [ root ^ "/preview/png/" ^ example ^ ".png" ] in
   let fast = pick "fast-no-reflection" (List.concat_map (fun base ->
       [ base ^ ".ppm"; base ^ ".png" ])
-      [ root ^ "/build/fast/" ^ example ^ "/fast_norefl";
-        root ^ "/build/fast/" ^ example ^ "/fast";
-        root ^ "/build/gpu-scene/" ^ example ^ "/fast";
-        root ^ "/build/" ^ example ^ "_fast_norefl";
-        root ^ "/build/" ^ example ^ "_fast" ]) in
+      ([ root ^ "/build/fast/" ^ example ^ "/fast_norefl";
+         root ^ "/build/fast/" ^ example ^ "/fast";
+         root ^ "/build/gpu-scene/" ^ example ^ "/fast";
+         root ^ "/build/" ^ example ^ "_fast_norefl";
+         root ^ "/build/" ^ example ^ "_fast";
+         root ^ "/build/gpu-" ^ s ^ "-fast-norefl" ]
+       (* welcome has no calibrated no-reflection frame yet;
+          the derived-package main debug frame is the only
+          counterpart on disk and the sheet stamps it 过黑.
+          Example-scoped so another example can never pick
+          up the welcome frame as its own panel. *)
+       @ (if example = "playcanvas_welcome"
+          then [ root ^ "/build/debug-main2" ] else []))) in
   let env = pick "fast-env+planar" (List.concat_map (fun base ->
       [ base ^ ".ppm"; base ^ ".png" ])
       [ root ^ "/build/fast/" ^ example ^ "/fast_env_planar";
         root ^ "/build/fast/" ^ example ^ "/env_planar";
         root ^ "/build/gpu-scene/" ^ example ^ "/fast_env_planar";
+        (* planar joined into the main frame (line4/line5)
+           supersedes the older readback-composite frames *)
+        root ^ "/build/gpu-scene/" ^ example ^ "/fast_planar_main";
+        root ^ "/build/gpu-" ^ s ^ "-planar-fast";
         root ^ "/build/gpu-scene/" ^ example ^ "/fast_planar";
         root ^ "/build/" ^ example ^ "_env_planar";
         root ^ "/build/gpu-" ^ s ^ "-planar" ]) in
   { t_example = example; t_traced = traced; t_fast = fast; t_env = env }
 
-let run_triples ~triples ~placeholder ~band ~out ~keep =
+(* Honesty stamp for a fast panel vs its traced panel:
+   mean luma ratio <0.15 near-black, <0.35 dark. *)
+let dark_stamp traced_mean fast_mean =
+  if traced_mean <= 0. then ""
+  else
+    let r = fast_mean /. traced_mean in
+    if r < 0.15 then " 过黑NEAR-BLACK非校准"
+    else if r < 0.35 then " 偏暗DARK"
+    else ""
+
+let run_triples ~triples ~placeholder ~band ~notes ~out ~keep =
   let font = find_font () in
   mkdir_p (Filename.dirname out);
   let base = try Sys.getenv "TMPDIR" with Not_found -> "/tmp" in
@@ -341,11 +371,12 @@ let run_triples ~triples ~placeholder ~band ~out ~keep =
     let psnr_f = psnr ~tmp traced fast in
     let psnr_e = psnr ~tmp traced env in
     Printf.printf
-      "fast_compare: %s %dx%d mean luma traced %.2f fast-norefl %.2f \
-       env+planar %.2f | band %.2f/%.2f/%.2f | refl zone %.2f%% \
+      "fast_compare: %s %dx%d mean luma traced %.2f fast-norefl %.2f%s \
+       env+planar %.2f%s | band %.2f/%.2f/%.2f | refl zone %.2f%% \
        luma %.2f->%.2f mean|d| %.2fB outside-band changed %.2f%% | \
        PSNR vs traced norefl %s dB env+planar %s dB%s\n%!"
-      t.t_example w h mt mf me bt bf be zone_pct zone_f zone_e zone_d
+      t.t_example w h mt mf (dark_stamp mt mf) me (dark_stamp mt me)
+      bt bf be zone_pct zone_f zone_e zone_d
       outside_pct psnr_f psnr_e
       (if placeholder then " [PLACEHOLDER]" else "");
     (t, traced, fast, env, mt, mf, me, bt, bf, be,
@@ -355,38 +386,46 @@ let run_triples ~triples ~placeholder ~band ~out ~keep =
     (Printf.sprintf "%s  env+planar 前后对比%s"
        (String.concat " + " (List.map (fun t -> t.t_example) triples))
        (if placeholder then "  占位帧 PLACEHOLDER 非最终" else ""));
-  List.iteri (fun i (t, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) ->
+  List.iteri (fun i (t, _, _, _, mt, mf, me, _, _, _, _, _, _, _, _,
+                     _, _) ->
+    (* short name: full example + dark stamp overflows the
+       560px panel and collides with the next label *)
     write_text (Printf.sprintf "%s/label_%d_0.txt" tmp i)
-      (Printf.sprintf "%s  BOB TRACED 验收真相" t.t_example);
+      (Printf.sprintf "%s  BOB TRACED 验收真相" (short_name t.t_example));
     write_text (Printf.sprintf "%s/label_%d_1.txt" tmp i)
-      (Printf.sprintf "%s  FAST 无反射 非验收" t.t_example);
+      (Printf.sprintf "%s  FAST 无反射 非验收%s" (short_name t.t_example)
+         (dark_stamp mt mf));
     write_text (Printf.sprintf "%s/label_%d_2.txt" tmp i)
-      (Printf.sprintf "%s  FAST env+planar 非验收%s" t.t_example
-         (if placeholder then " 占位" else ""))) rows;
+      (Printf.sprintf "%s  FAST env+planar 非验收%s%s"
+         (short_name t.t_example)
+         (if placeholder then " 占位" else "") (dark_stamp mt me))) rows;
   let psnr2 s = match float_of_string_opt s with
     | Some f -> Printf.sprintf "%.2f" f | None -> s in
   let footer_lines = List.concat_map (fun
       (t, traced, fast, env, mt, mf, me, bt, bf, be,
        zone_pct, zone_f, zone_e, zone_d, outside_pct, psnr_f, psnr_e) ->
     [ Printf.sprintf
-        "%s mean luma traced %.1f | fast-norefl %.1f | env+planar %.1f\
+        "%s mean luma traced %.1f | fast-norefl %.1f%s | env+planar %.1f%s\
          \  PSNR vs traced: norefl %s dB, env+planar %s dB"
-        (short_name t.t_example) mt mf me (psnr2 psnr_f) (psnr2 psnr_e);
+        (short_name t.t_example) mt mf (dark_stamp mt mf) me
+        (dark_stamp mt me) (psnr2 psnr_f) (psnr2 psnr_e);
       Printf.sprintf
         "%s band bottom%.0f%% luma %.1f/%.1f/%.1f | zone>=2B %.1f%% \
-         luma %.1f->%.1f |d| %.1fB outside %.1f%% | src %s|%s|%s"
+         luma %.1f->%.1f |d| %.1fB outside %.1f%%"
         (short_name t.t_example) (band *. 100.) bt bf be zone_pct
-        zone_f zone_e zone_d outside_pct (Filename.basename traced)
+        zone_f zone_e zone_d outside_pct;
+      Printf.sprintf "%s src %s | %s | %s"
+        (short_name t.t_example) (Filename.basename traced)
         (Filename.basename fast) (Filename.basename env) ]) rows in
   write_text (tmp ^ "/footer.txt")
-    (String.concat "\n" (footer_lines @
+    (String.concat "\n" (footer_lines @ notes @
        [ (if placeholder
           then "占位帧 PLACEHOLDER: env pass 未落/帧待更新, 重拼后才算最终; "
           else "")
          ^ "FAST 非验收 diagnostic only; bob traced 唯一验收真相" ]));
   (* 1680 wide: 48 header + n rows of three 560x315 panels. *)
   let n = List.length rows in
-  let footer_h = 26 * (2 * n + 1) + 16 in
+  let footer_h = 26 * (3 * n + List.length notes + 1) + 16 in
   let height = 48 + 315 * n + footer_h in
   let draw file size x y color box =
     Printf.sprintf
@@ -452,7 +491,8 @@ let () =
   let examples = ref [] and spp_override = ref None and out = ref ""
   and root = ref "." and keep = ref false
   and triples = ref [] and env_planar = ref false
-  and placeholder = ref false and band = ref 0.34 in
+  and placeholder = ref false and band = ref 0.34
+  and notes = ref [] in
   let rec parse = function
     | [] -> ()
     | "--spp" :: v :: rest ->
@@ -468,6 +508,7 @@ let () =
         [ { t_example = ex; t_traced = tr; t_fast = fa; t_env = en } ];
       parse rest
     | "--env-planar" :: rest -> env_planar := true; parse rest
+    | "--note" :: v :: rest -> notes := !notes @ [ v ]; parse rest
     | "--placeholder" :: rest -> placeholder := true; parse rest
     | "--refl-band" :: v :: rest ->
       (match float_of_string_opt v with
@@ -476,6 +517,7 @@ let () =
       parse rest
     | ("-h" | "--help") :: _ -> print_endline usage; exit 0
     | [ "--spp" ] | [ "--out" ] | [ "--root" ] | [ "--refl-band" ]
+    | [ "--note" ]
     | "--triple" :: _ ->
       fail 2 "flag needs a value\n%s" usage
     | arg :: rest ->
@@ -509,12 +551,12 @@ let () =
       if Filename.is_relative o
       then Filename.concat (Sys.getcwd ()) o else o in
     run_triples ~triples ~placeholder:!placeholder ~band:!band
-      ~out ~keep:!keep;
+      ~notes:!notes ~out ~keep:!keep;
     exit 0
   end;
-  if !placeholder then
-    fail 2 "--placeholder only stamps --triple/--env-planar sheets\n%s"
-      usage;
+  if !placeholder || !notes <> [] then
+    fail 2 "--placeholder/--note only stamp --triple/--env-planar \
+            sheets\n%s" usage;
   let examples = match !examples with [] -> [ "pbr" ] | xs -> xs in
   List.iter (fun example ->
     let valid_name =
