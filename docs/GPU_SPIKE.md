@@ -101,6 +101,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 线 | 状态（实测回填） | 证据（commit/命令/exit） | 残余 |
 |---|---|---|---|
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
+| 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
 | 场景（Extract environment 面 D2 + GPU 消费） | 未登记，待该线实测回填 | — | D2 未落前 GPU 不消费场景（AGENTS.md） |
 | fog（raymarch 体积，σ 原样映射） | 未登记，待该线实测回填 | — | 步数/相位 g 等呈现近似须逐项登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
@@ -137,6 +138,55 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   ——主防线是入口拒绝 + 来源纪律，守卫是第二道；台账以
   无标记措辞记 GPU 来源测不出。verify 面未加 GPU 检查
   （GPU 帧不进 verify 靠入口/守卫前置拦截）。
+
+### 几何/相机层实测（线4，2026-12-31）
+
+- `camera.rt`：Extract 相机口径单源——at/look 为 bob Z-up 米、
+  fov_deg 垂直度（hb_camera 实测口径），转 GPU Y-up 右手系
+  `(x,z,-y)`（旋转 det+1，位置与法线同映射）；Vulkan clip
+  Y 翻 + 深度 0..1（near=0/far=1），列主序 MVP uniform
+  std140 144B（mvp@0/model@64/camera_pos@128）。Y 翻使世界
+  CCW 三角在 framebuffer 变 CW：culling 管线 frontFace 须
+  CLOCKWISE（camera.rt 头注钉死）。near/far Extract 无此面，
+  用 hb_camera 默认 0.1/1000 登记，不逐调用点发明。
+- `geometry.rt`：顶点布局 stride36（pos@0/normal@12/color@24
+  vec3 f32，loc0/1/2）、index UINT32、面色+法线着色 CPU 参考
+  `shade_face`（ambient 0.25 + diffuse，shader 须同常量）；
+  立方体 24v/36i CCW 向外（selftest 逐面 cross·normal>0）；
+  遮挡探针场景红前/绿后两立方体合并一 mesh 两 draw range，
+  投影 bbox 重叠、中心深度前<后 selftest pin。上传
+  host-visible 先行登记：HOST_VISIBLE|HOST_COHERENT 优先
+  （must HOST_VISIBLE，非 coherent 显式 flush/invalidate），
+  映射写后逐字节 readback 比对；device-local+staging 是管线
+  真画场景后的实测升级项，未做不冒充。深度附件规格
+  D32_SFLOAT/DEPTH_STENCIL_ATTACHMENT/aspect DEPTH/clear 1.0/
+  compare LESS/write on；MVP descriptor set0 binding0
+  uniform buffer vertex stage，layout/pool/set 真创建+update。
+  descriptor repr(C) 结构体在 geometry.rt（sys.rt 与管线段
+  合计逼近 1000 行上限，extern 声明仍只在 sys.rt，指针
+  `*const u8` 调用点 cast，布局 selftest pin）。
+- 实测（SwiftShader ICD 可逆指向，同 spike 口径）：
+  `hb_gpu_probe --geometry --size 854x480` exit 0——48 verts/
+  72 idx（1728+288B）+ uniform 144B 上传逐字节验过，深度
+  854x480 D32 分配 1639680B，上传内存 flags=0xf；无 ICD
+  `--geometry` BLOCKED exit 3；`--geometry --triangle` 互斥
+  exit 2。selftest 本线新增 47 项（独立树 85 checks ok，与线3合并树 134；含 MVP 已知点/绕向/
+  遮挡深度/布局 pin；合并树顺手修线3 两处 stale pin：
+  fragment SPIR-V 80→76 words、截断点 100 恰在指令边界改
+  102）。clear 帧回归 exit 0。
+- 集成残余（如实登记，不冒充出帧）：管线线当前是
+  gl_VertexIndex 硬编码三角（pipeline.rt：vertex-input 空、
+  无 descriptor、depth attachment 空、depth test 关），
+  立方体真画还差：带 attribute+uniform 的 vertex/fragment
+  shader（手写 SPIR-V 或生成链）、vertex input descriptions、
+  render pass/framebuffer 加深度附件、bind vertex/index/
+  descriptor + drawIndexed 两 range。届时 readback 判据已
+  登记在 geometry.rt：主体非 clear 像素比 (0.03,0.60)、
+  重叠中心红占优（前后两种 draw 顺序都须成立，证深度非
+  画家序）、后方独占像素绿占优。本节无 GPU 帧产生。
+  另登记：`--triangle` 本机 SwiftShader 实跑 segfault
+  （SPIR-V OpName word count 报错，线3 shader 在修中），
+  非本线改动面，clear/geometry 两模式不受影响。
 
 ## 残余 / 下一节门槛
 

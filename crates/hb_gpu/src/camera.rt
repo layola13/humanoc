@@ -1,0 +1,375 @@
+// hb_gpu::camera — MVP uniform math for the GPU preview backend
+// (line4 geometry/camera, 2026-12-31). Pure math, no Vulkan call:
+// selftest pins known projected points, the pipeline line consumes
+// the uniform bytes this module packs.
+//
+// Coordinate contract (single source; pipeline/shader must match):
+//   Extract/bob world   metres, Z up, f64. ExtractedCamera is
+//                       at/look/fov_deg (hb_render extract.rt);
+//                       fov_deg is VERTICAL degrees (bob camera()
+//                       fov= probed vertical, hb_camera bob_pipe).
+//   GPU world           metres, Y up, right-handed (bevy shape):
+//                       gpu = (x, z, -y) of the Extract point, a
+//                       proper rotation (det +1) about X. A bob
+//                       camera at (0,-4,1.5) looking at the origin
+//                       becomes eye (0,1.5,4) looking down -Z.
+//                       Extract mesh positions AND normals must go
+//                       through extract_zup_to_gpu_yup; camera at
+//                       and look likewise. Never mix the two.
+//   View space          right-handed, camera looks down -Z,
+//                       +X right, +Y up (look_at below).
+//   Vulkan clip/NDC     x right, y DOWN in the framebuffer,
+//                       depth 0..1 (near=0, far=1). The projection
+//                       therefore flips Y (m[1][1] negative) and
+//                       remaps depth; it is NOT the OpenGL matrix.
+//   Winding consequence the Y flip reverses screen-space winding:
+//                       a triangle CCW in GPU world (geometry.rt
+//                       cube) is CW in framebuffer space, so a
+//                       culling pipeline using this MVP must set
+//                       frontFace = VK_FRONT_FACE_CLOCKWISE, or
+//                       cull nothing. (Negative-height viewport
+//                       would restore CCW but needs Vulkan 1.1 /
+//                       maintenance1; not assumed, API is 1.0.)
+//   Matrices            column-major [f32; 16] (GLSL mat4 layout),
+//                       clip = P * V * M * pos. Uniform block is
+//                       std140: mat4 mvp at 0, mat4 model at 64,
+//                       vec4 camera_pos (GPU world, w=1) at 128,
+//                       total 144 bytes. A shader that only needs
+//                       the MVP reads offset 0 and ignores the rest.
+//   near/far            Extract carries none (bob owns its clip
+//                       planes; hb_camera drops bevy near/far), so
+//                       the GPU defaults are hb_camera's
+//                       PerspectiveProjection defaults 0.1 / 1000,
+//                       registered here, never silently invented
+//                       per call site.
+//
+// bob remains the sole acceptance truth: nothing here renders
+// acceptance evidence (docs/GPU_EVAL.md section 2).
+
+pub const PI: f64 = 3.141592653589793;
+pub const DEFAULT_NEAR: f64 = 0.1;
+pub const DEFAULT_FAR: f64 = 1000.0;
+/// std140 uniform block size: mvp 64 + model 64 + camera_pos 16.
+pub const MVP_UNIFORM_BYTES: usize = 144;
+pub const MVP_UNIFORM_MVP_OFFSET: usize = 0;
+pub const MVP_UNIFORM_MODEL_OFFSET: usize = 64;
+pub const MVP_UNIFORM_CAMERA_POS_OFFSET: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mat4 {
+    /// Column-major: m[col * 4 + row].
+    pub m: [f32; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuCamera {
+    /// GPU world (Y up), metres. From Extract at via conversion.
+    pub eye: (f64, f64, f64),
+    /// GPU world aim point. From Extract look via conversion.
+    pub target: (f64, f64, f64),
+    /// Vertical field of view, degrees (Extract fov_deg verbatim).
+    pub fov_deg: f64,
+    pub near: f64,
+    pub far: f64,
+    pub ortho: bool,
+    /// Ortho half-height in metres (only when ortho; Extract has
+    /// no ortho extent, caller states it, default 1.0 registered).
+    pub ortho_half_height: f64,
+}
+
+fn finite3(p: (f64, f64, f64)) -> bool {
+    p.0 == p.0 && p.1 == p.1 && p.2 == p.2
+        && p.0 < 1.0e30 && p.0 > -1.0e30
+        && p.1 < 1.0e30 && p.1 > -1.0e30
+        && p.2 < 1.0e30 && p.2 > -1.0e30
+}
+
+/// Extract/bob Z-up point or direction -> GPU Y-up (x, z, -y).
+/// Same map for positions and normals (rotation, no scale).
+pub fn extract_zup_to_gpu_yup(p: (f64, f64, f64)) -> (f64, f64, f64) {
+    (p.0, p.2, -p.1)
+}
+
+/// Inverse map, for reporting GPU points back in Extract terms.
+pub fn gpu_yup_to_extract_zup(p: (f64, f64, f64)) -> (f64, f64, f64) {
+    (p.0, -p.2, p.1)
+}
+
+impl GpuCamera {
+    /// Build from ExtractedCamera fields verbatim (at/look Z-up
+    /// metres, fov_deg vertical degrees, ortho flag). Validation
+    /// mirrors hb_render extract validate(): at != look and
+    /// 0 < fov_deg < 180, failing loudly instead of approximating.
+    pub fn from_extract(
+        at: (f64, f64, f64),
+        look: (f64, f64, f64),
+        fov_deg: f64,
+        ortho: bool,
+    ) -> Result<GpuCamera, String> {
+        if !finite3(at) || !finite3(look) {
+            return Err(String::from("gpu camera: at/look not finite"));
+        }
+        if at == look {
+            return Err(String::from(
+                "gpu camera: at == look (no view direction)",
+            ));
+        }
+        if !(fov_deg > 0.0 && fov_deg < 180.0) {
+            return Err(String::from("gpu camera: fov_deg out of (0,180)"));
+        }
+        Ok(GpuCamera {
+            eye: extract_zup_to_gpu_yup(at),
+            target: extract_zup_to_gpu_yup(look),
+            fov_deg,
+            near: DEFAULT_NEAR,
+            far: DEFAULT_FAR,
+            ortho,
+            ortho_half_height: 1.0,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !finite3(self.eye) || !finite3(self.target) {
+            return Err(String::from("gpu camera: eye/target not finite"));
+        }
+        if self.eye == self.target {
+            return Err(String::from("gpu camera: eye == target"));
+        }
+        if !(self.fov_deg > 0.0 && self.fov_deg < 180.0) {
+            return Err(String::from("gpu camera: fov_deg out of (0,180)"));
+        }
+        if !(self.near > 0.0 && self.far > self.near) {
+            return Err(String::from("gpu camera: need 0 < near < far"));
+        }
+        if self.ortho && !(self.ortho_half_height > 0.0) {
+            return Err(String::from("gpu camera: ortho half height <= 0"));
+        }
+        Ok(())
+    }
+
+    /// View matrix; up is GPU world +Y unless the view direction
+    /// is (near-)parallel to it, where +Z is the registered
+    /// fallback up (top-down cameras) instead of a NaN basis.
+    pub fn view(&self) -> Mat4 {
+        look_at(self.eye, self.target, (0.0, 1.0, 0.0))
+    }
+
+    pub fn projection(&self, aspect: f64) -> Result<Mat4, String> {
+        self.validate()?;
+        if !(aspect > 0.0) {
+            return Err(String::from("gpu camera: aspect <= 0"));
+        }
+        if self.ortho {
+            Ok(ortho_vulkan(
+                self.ortho_half_height,
+                aspect,
+                self.near,
+                self.far,
+            ))
+        } else {
+            Ok(perspective_vulkan(
+                self.fov_deg,
+                aspect,
+                self.near,
+                self.far,
+            ))
+        }
+    }
+
+    /// P * V * model for one draw; model is GPU-world placement.
+    pub fn mvp(&self, aspect: f64, model: &Mat4) -> Result<Mat4, String> {
+        let p = self.projection(aspect)?;
+        Ok(p.mul(&self.view()).mul(model))
+    }
+
+    /// Pack the std140 uniform block (see header for offsets).
+    pub fn uniform_bytes(
+        &self,
+        aspect: f64,
+        model: &Mat4,
+    ) -> Result<Vec<u8>, String> {
+        let mvp = self.mvp(aspect, model)?;
+        let mut out: Vec<u8> = Vec::new();
+        push_mat4(&mut out, &mvp);
+        push_mat4(&mut out, model);
+        push_f32(&mut out, self.eye.0 as f32);
+        push_f32(&mut out, self.eye.1 as f32);
+        push_f32(&mut out, self.eye.2 as f32);
+        push_f32(&mut out, 1.0);
+        Ok(out)
+    }
+}
+
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_mat4(out: &mut Vec<u8>, mat: &Mat4) {
+    let mut i = 0;
+    while i < 16 {
+        push_f32(out, mat.m[i]);
+        i += 1;
+    }
+}
+
+fn sub(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+fn cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+fn dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+fn normalize(a: (f64, f64, f64)) -> (f64, f64, f64) {
+    let len = dot(a, a).sqrt();
+    if len > 0.0 {
+        (a.0 / len, a.1 / len, a.2 / len)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+impl Mat4 {
+    pub fn identity() -> Mat4 {
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0;
+        m[5] = 1.0;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        Mat4 { m }
+    }
+
+    pub fn translation(t: (f64, f64, f64)) -> Mat4 {
+        let mut mat = Mat4::identity();
+        mat.m[12] = t.0 as f32;
+        mat.m[13] = t.1 as f32;
+        mat.m[14] = t.2 as f32;
+        mat
+    }
+
+    /// self * rhs (rhs applied to the point first).
+    pub fn mul(&self, rhs: &Mat4) -> Mat4 {
+        let mut m = [0.0f32; 16];
+        let mut col = 0;
+        while col < 4 {
+            let mut row = 0;
+            while row < 4 {
+                let mut acc = 0.0f32;
+                let mut k = 0;
+                while k < 4 {
+                    acc += self.m[k * 4 + row] * rhs.m[col * 4 + k];
+                    k += 1;
+                }
+                m[col * 4 + row] = acc;
+                row += 1;
+            }
+            col += 1;
+        }
+        Mat4 { m }
+    }
+
+    /// Transform a point; returns clip-space (x, y, z, w).
+    pub fn transform(&self, p: (f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let x = p.0;
+        let y = p.1;
+        let z = p.2;
+        (
+            self.m[0] as f64 * x + self.m[4] as f64 * y
+                + self.m[8] as f64 * z + self.m[12] as f64,
+            self.m[1] as f64 * x + self.m[5] as f64 * y
+                + self.m[9] as f64 * z + self.m[13] as f64,
+            self.m[2] as f64 * x + self.m[6] as f64 * y
+                + self.m[10] as f64 * z + self.m[14] as f64,
+            self.m[3] as f64 * x + self.m[7] as f64 * y
+                + self.m[11] as f64 * z + self.m[15] as f64,
+        )
+    }
+
+    /// Project to Vulkan NDC (x right, y down, z 0..1). None when
+    /// the point is on/behind the camera plane (w <= 0).
+    pub fn project_ndc(&self, p: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+        let (x, y, z, w) = self.transform(p);
+        if !(w > 0.0) {
+            return None;
+        }
+        Some((x / w, y / w, z / w))
+    }
+}
+
+/// Right-handed look-at: forward = normalize(target - eye),
+/// right = normalize(cross(forward, up)), true_up =
+/// cross(right, forward); view rows are right / true_up / -forward.
+pub fn look_at(
+    eye: (f64, f64, f64),
+    target: (f64, f64, f64),
+    up: (f64, f64, f64),
+) -> Mat4 {
+    let forward = normalize(sub(target, eye));
+    let mut right = cross(forward, up);
+    if dot(right, right) < 1.0e-12 {
+        // View parallel to up: registered fallback up +Z.
+        right = cross(forward, (0.0, 0.0, 1.0));
+    }
+    let right = normalize(right);
+    let true_up = cross(right, forward);
+    let mut m = [0.0f32; 16];
+    m[0] = right.0 as f32;
+    m[4] = right.1 as f32;
+    m[8] = right.2 as f32;
+    m[12] = (-dot(right, eye)) as f32;
+    m[1] = true_up.0 as f32;
+    m[5] = true_up.1 as f32;
+    m[9] = true_up.2 as f32;
+    m[13] = (-dot(true_up, eye)) as f32;
+    m[2] = (-forward.0) as f32;
+    m[6] = (-forward.1) as f32;
+    m[10] = (-forward.2) as f32;
+    m[14] = dot(forward, eye) as f32;
+    m[15] = 1.0;
+    Mat4 { m }
+}
+
+/// Vulkan perspective: vertical fov degrees, Y flipped, depth
+/// 0..1. A point at view z=-near projects to NDC z=0, z=-far to 1;
+/// view +Y (up) projects to negative NDC y (framebuffer down).
+pub fn perspective_vulkan(
+    fov_deg: f64,
+    aspect: f64,
+    near: f64,
+    far: f64,
+) -> Mat4 {
+    let f = 1.0 / (fov_deg * PI / 360.0).tan();
+    let mut m = [0.0f32; 16];
+    m[0] = (f / aspect) as f32;
+    m[5] = (-f) as f32;
+    m[10] = (far / (near - far)) as f32;
+    m[11] = -1.0;
+    m[14] = (near * far / (near - far)) as f32;
+    Mat4 { m }
+}
+
+/// Vulkan ortho: half-height metres, Y flipped, depth 0..1
+/// (view z=-near -> 0, z=-far -> 1).
+pub fn ortho_vulkan(
+    half_height: f64,
+    aspect: f64,
+    near: f64,
+    far: f64,
+) -> Mat4 {
+    let half_width = half_height * aspect;
+    let mut m = [0.0f32; 16];
+    m[0] = (1.0 / half_width) as f32;
+    m[5] = (-1.0 / half_height) as f32;
+    m[10] = (1.0 / (near - far)) as f32;
+    m[14] = (near / (near - far)) as f32;
+    m[15] = 1.0;
+    Mat4 { m }
+}

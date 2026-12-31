@@ -1,0 +1,994 @@
+// hb_gpu::geometry — vertex/index/uniform buffers, depth spec,
+// occlusion probe scene (line4, 2026-12-31). Pipeline/render-pass/
+// shader/draw belong to the pipeline line; until it lands this
+// module claims NO GPU frame: run_upload_smoke proves upload +
+// descriptor + depth allocation on device, bytes readback-verified
+// through the mapping (residual in docs/GPU_SPIKE.md).
+//
+// Memory (host-visible first, registered): vertex/index/uniform
+// HOST_VISIBLE|HOST_COHERENT preferred (must HOST_VISIBLE,
+// non-coherent flushed explicitly), mapped/written/byte-verified;
+// no staging/device-local copy yet — that upgrade is measured
+// once the pipeline draws, not assumed. Depth image opposite:
+// DEVICE_LOCAL preferred, optimal tiling, never mapped.
+//
+// Vertex layout (pipeline vertex-input must match): binding 0,
+// stride 36, per-vertex; loc0 position vec3 @0, loc1 normal vec3
+// @12, loc2 color vec3 (linear face tint) @24, all
+// VK_FORMAT_R32G32B32_SFLOAT. Index UINT32. Winding CCW in GPU
+// Y-up world; camera Y-flip => pipeline frontFace CLOCKWISE when
+// culling. shade_face() is the CPU pin for fragment formula
+// color*(AMBIENT+(1-AMBIENT)*max(dot(n,normalize(LIGHT_DIR)),0)).
+// Depth: D32_SFLOAT, DEPTH_STENCIL_ATTACHMENT, aspect DEPTH,
+// samples 1, clear 1.0, compare LESS, write on (D24_S8 fallback
+// is a pipeline-line format-probe decision, not guessed here).
+// bob sole acceptance truth; scene is a probe, never evidence.
+use crate::camera::{GpuCamera, Mat4, MVP_UNIFORM_BYTES};
+use crate::probe::{pick_memory_type, pick_queue_family};
+use crate::sys::*;
+pub const VERTEX_STRIDE: u32 = 36;
+pub const VERTEX_POS_OFFSET: u32 = 0;
+pub const VERTEX_NORMAL_OFFSET: u32 = 12;
+pub const VERTEX_COLOR_OFFSET: u32 = 24;
+pub const VERTEX_BINDING: u32 = 0;
+pub const INDEX_TYPE: u32 = VK_INDEX_TYPE_UINT32;
+
+pub const AMBIENT: f32 = 0.25;
+/// Direction TO the light, GPU world, normalized in shade_face.
+pub const LIGHT_DIR: [f32; 3] = [0.5, 0.8, 0.6];
+
+pub const DEPTH_FORMAT: u32 = VK_FORMAT_D32_SFLOAT;
+pub const DEPTH_CLEAR: f32 = 1.0;
+/// VK_COMPARE_OP_LESS.
+pub const DEPTH_COMPARE_OP: u32 = 1;
+
+/// MVP uniform descriptor: set 0 binding 0, uniform buffer,
+/// vertex stage (fragment may add its own binding later; widening
+/// stage flags is a pipeline-line change registered there).
+pub const UNIFORM_SET: u32 = 0;
+pub const UNIFORM_BINDING: u32 = 0;
+pub const UNIFORM_STAGE_FLAGS: u32 = VK_SHADER_STAGE_VERTEX;
+// Descriptor/memory repr(C) mirrors (Vulkan 1.0, sizes pinned in
+// selftest). Here not sys.rt: sys is at the 1000-line cap with
+// the pipeline section; extern declarations remain sys-only and
+// take *const u8, cast at the call sites below.
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct MappedMemoryRange { pub s_type: u32, pub p_next: *const u8, pub memory: VkHandle, pub offset: u64, pub size: u64 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DescriptorSetLayoutBinding { pub binding: u32, pub descriptor_type: u32, pub descriptor_count: u32, pub stage_flags: u32, pub p_immutable_samplers: *const VkHandle }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DescriptorSetLayoutCreateInfo { pub s_type: u32, pub p_next: *const u8, pub flags: u32, pub binding_count: u32, pub p_bindings: *const DescriptorSetLayoutBinding }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DescriptorPoolSize { pub descriptor_type: u32, pub descriptor_count: u32 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DescriptorPoolCreateInfo { pub s_type: u32, pub p_next: *const u8, pub flags: u32, pub max_sets: u32, pub pool_size_count: u32, pub p_pool_sizes: *const DescriptorPoolSize }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DescriptorSetAllocateInfo { pub s_type: u32, pub p_next: *const u8, pub descriptor_pool: VkHandle, pub descriptor_set_count: u32, pub p_set_layouts: *const VkHandle }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DescriptorBufferInfo { pub buffer: VkHandle, pub offset: u64, pub range: u64 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct WriteDescriptorSet { pub s_type: u32, pub p_next: *const u8, pub dst_set: VkHandle, pub dst_binding: u32, pub dst_array_element: u32, pub descriptor_count: u32, pub descriptor_type: u32, pub p_image_info: *const u8, pub p_buffer_info: *const DescriptorBufferInfo, pub p_texel_buffer_view: *const VkHandle }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vertex { pub position: [f32; 3], pub normal: [f32; 3], pub color: [f32; 3] }
+
+#[derive(Drop, Clone, Debug)]
+pub struct Mesh { pub vertices: Vec<Vertex>, pub indices: Vec<u32> }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawRange { pub first_index: u32, pub index_count: u32, pub vertex_offset: i32 }
+
+impl Mesh {
+    pub fn vertex_bytes(&self) -> Vec<u8> {
+        pack_vertices(&self.vertices)
+    }
+    pub fn index_bytes(&self) -> Vec<u8> {
+        pack_indices(&self.indices)
+    }
+    /// Loud validation: empty, index out of range, non-finite or
+    /// non-unit normal, colour outside [0,1] all fail. Upload
+    /// refuses an invalid mesh instead of feeding the GPU garbage.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.vertices.is_empty() || self.indices.is_empty() {
+            return Err(String::from("gpu mesh: empty vertices/indices"));
+        }
+        if self.indices.len() % 3 != 0 {
+            return Err(String::from("gpu mesh: index count not multiple of 3"));
+        }
+        let mut i = 0;
+        while i < self.indices.len() {
+            if self.indices[i] as usize >= self.vertices.len() {
+                return Err(format!(
+                    "gpu mesh: index {} out of range ({} vertices)",
+                    self.indices[i],
+                    self.vertices.len()
+                ));
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < self.vertices.len() {
+            let v = &self.vertices[i];
+            let mut c = 0;
+            while c < 3 {
+                let p = v.position[c];
+                if !(p > -1.0e30 && p < 1.0e30) {
+                    return Err(String::from("gpu mesh: non-finite position"));
+                }
+                let col = v.color[c];
+                if !(col >= 0.0 && col <= 1.0) {
+                    return Err(String::from("gpu mesh: color outside [0,1]"));
+                }
+                c += 1;
+            }
+            let n2 = v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1]
+                + v.normal[2] * v.normal[2];
+            if !(n2 > 0.99 && n2 < 1.01) {
+                return Err(format!(
+                    "gpu mesh: normal not unit (len2={}) at vertex {}",
+                    n2, i
+                ));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub fn pack_vertices(vertices: &[Vertex]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < vertices.len() {
+        let v = &vertices[i];
+        let mut c = 0;
+        while c < 3 {
+            push_f32(&mut out, v.position[c]);
+            c += 1;
+        }
+        let mut c = 0;
+        while c < 3 {
+            push_f32(&mut out, v.normal[c]);
+            c += 1;
+        }
+        let mut c = 0;
+        while c < 3 {
+            push_f32(&mut out, v.color[c]);
+            c += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn pack_indices(indices: &[u32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < indices.len() {
+        out.extend_from_slice(&indices[i].to_le_bytes());
+        i += 1;
+    }
+    out
+}
+
+/// CPU reference for the fragment normal-shading formula (header).
+pub fn shade_face(color: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+    let llen = (LIGHT_DIR[0] * LIGHT_DIR[0] + LIGHT_DIR[1] * LIGHT_DIR[1]
+        + LIGHT_DIR[2] * LIGHT_DIR[2])
+        .sqrt();
+    let d = (normal[0] * LIGHT_DIR[0] + normal[1] * LIGHT_DIR[1]
+        + normal[2] * LIGHT_DIR[2])
+        / llen;
+    let diffuse = if d > 0.0 { d } else { 0.0 };
+    let scale = AMBIENT + (1.0 - AMBIENT) * diffuse;
+    [color[0] * scale, color[1] * scale, color[2] * scale]
+}
+
+/// Axis-aligned cube, 24 vertices / 36 indices, flat normals,
+/// CCW outward in GPU Y-up world. Face tint = base colour times a
+/// per-face factor so faces stay distinguishable before lighting:
+/// +Z 1.00, -Z 0.55, +X 0.80, -X 0.45, +Y 0.90, -Y 0.35.
+pub fn cube_mesh(center: [f32; 3], half: f32, base: [f32; 3]) -> Mesh {
+    // (normal, factor, four corners as signs, CCW from outside)
+    let faces: [([f32; 3], f32, [[f32; 3]; 4]); 6] = [
+        ([0.0, 0.0, 1.0], 1.00,
+         [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]]),
+        ([0.0, 0.0, -1.0], 0.55,
+         [[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]]),
+        ([1.0, 0.0, 0.0], 0.80,
+         [[1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0]]),
+        ([-1.0, 0.0, 0.0], 0.45,
+         [[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]]),
+        ([0.0, 1.0, 0.0], 0.90,
+         [[-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]]),
+        ([0.0, -1.0, 0.0], 0.35,
+         [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]]),
+    ];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut f = 0;
+    while f < 6 {
+        let (normal, factor, corners) = faces[f];
+        let color = [base[0] * factor, base[1] * factor, base[2] * factor];
+        let base_index = vertices.len() as u32;
+        let mut c = 0;
+        while c < 4 {
+            let s = corners[c];
+            vertices.push(Vertex {
+                position: [
+                    center[0] + s[0] * half,
+                    center[1] + s[1] * half,
+                    center[2] + s[2] * half,
+                ],
+                normal,
+                color,
+            });
+            c += 1;
+        }
+        indices.push(base_index);
+        indices.push(base_index + 1);
+        indices.push(base_index + 2);
+        indices.push(base_index);
+        indices.push(base_index + 2);
+        indices.push(base_index + 3);
+        f += 1;
+    }
+    Mesh { vertices, indices }
+}
+
+/// Append `mesh` into `into`, returning its draw range. Indices in
+/// the combined buffer are already offset (vertex_offset stays 0),
+/// so one vkCmdBindIndexBuffer + per-range vkCmdDrawIndexed works.
+pub fn append_mesh(into: &mut Mesh, mesh: &Mesh) -> DrawRange {
+    let range = DrawRange {
+        first_index: into.indices.len() as u32,
+        index_count: mesh.indices.len() as u32,
+        vertex_offset: 0,
+    };
+    let vertex_base = into.vertices.len() as u32;
+    let mut i = 0;
+    while i < mesh.vertices.len() {
+        into.vertices.push(mesh.vertices[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < mesh.indices.len() {
+        into.indices.push(mesh.indices[i] + vertex_base);
+        i += 1;
+    }
+    range
+}
+
+/// Depth-occlusion probe scene: a small red cube in front of a
+/// larger green cube, overlapping on screen from the default
+/// camera. When the pipeline draws it, readback criteria are:
+/// subject (non-clear) pixel ratio in (0.03, 0.60); the overlap
+/// centre pixel is front-cube red-dominant (depth LESS kept the
+/// nearer cube regardless of draw order — draw back first AND
+/// front first in the integration test to prove it is depth, not
+/// painter's order); a back-only pixel is green-dominant.
+#[derive(Drop)]
+pub struct OcclusionScene { pub mesh: Mesh, pub front: DrawRange, pub back: DrawRange, pub camera: GpuCamera }
+
+pub fn occlusion_scene() -> OcclusionScene {
+    let back_cube = cube_mesh([0.45, 0.15, -0.9], 0.8, [0.10, 0.90, 0.20]);
+    let front_cube = cube_mesh([-0.35, 0.0, 0.6], 0.45, [1.0, 0.15, 0.10]);
+    let mut mesh = Mesh { vertices: Vec::new(), indices: Vec::new() };
+    let back = append_mesh(&mut mesh, &back_cube);
+    let front = append_mesh(&mut mesh, &front_cube);
+    // GPU-world camera directly (eye +Z looking at origin); the
+    // Extract equivalent is at=(0,-4,0) look=(0,0,0) Z-up.
+    let camera = GpuCamera {
+        eye: (0.0, 0.0, 4.0),
+        target: (0.0, 0.0, 0.0),
+        fov_deg: 45.0,
+        near: crate::camera::DEFAULT_NEAR,
+        far: crate::camera::DEFAULT_FAR,
+        ortho: false,
+        ortho_half_height: 1.0,
+    };
+    OcclusionScene { mesh, front, back, camera }
+}
+
+// ---- device side: host-visible upload + depth image + descriptor ----
+
+#[derive(Drop, Clone, Debug)]
+pub struct UploadReport {
+    pub device_name: String,
+    pub vertex_count: usize,
+    pub index_count: usize,
+    pub vertex_bytes: usize,
+    pub index_bytes: usize,
+    pub uniform_bytes: usize,
+    pub depth_width: u32,
+    pub depth_height: u32,
+    pub depth_memory_bytes: u64,
+    /// Memory property flags of the picked upload memory type.
+    pub upload_memory_flags: u32,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum GeometryOutcome {
+    Ok(UploadReport),
+    Blocked(String),
+    Err(String),
+}
+
+fn err_at(step: &str, r: VkResult) -> GeometryOutcome {
+    GeometryOutcome::Err(format!("{} failed: {} ({})", step, result_name(r), r))
+}
+
+fn blocked_at(step: &str, r: VkResult) -> GeometryOutcome {
+    GeometryOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no upload, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+/// Created buffer + memory; raw handles for pipeline binding.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct HostBuffer { pub buffer: VkHandle, pub memory: VkHandle, pub size: u64, pub memory_flags: u32 }
+
+impl HostBuffer {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        vkDestroyBuffer(device, self.buffer, std::ptr::null());
+        vkFreeMemory(device, self.memory, std::ptr::null());
+    }
+}
+
+/// Create a host-visible buffer holding `bytes`, mapped, written,
+/// flushed when the picked type is not host-coherent, then
+/// readback-compared byte for byte through the mapping before
+/// unmap. Any mismatch is an error, never a silent upload.
+pub unsafe fn upload_host_buffer(
+    device: VkHandle,
+    type_flags: &[u32],
+    usage: u32,
+    bytes: &[u8],
+    what: &str,
+) -> Result<HostBuffer, GeometryOutcome> {
+    if bytes.is_empty() {
+        return Err(GeometryOutcome::Err(format!(
+            "gpu upload {}: empty byte slice refused",
+            what
+        )));
+    }
+    let info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: bytes.len() as u64,
+        usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let mut buffer: VkHandle = 0;
+    let r = vkCreateBuffer(device, &info, std::ptr::null(), &mut buffer);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateBuffer", r));
+    }
+    let mut req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetBufferMemoryRequirements(device, buffer, &mut req);
+    let index = match pick_memory_type(
+        type_flags,
+        req.memory_type_bits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+    ) {
+        Some(i) => i,
+        None => {
+            vkDestroyBuffer(device, buffer, std::ptr::null());
+            return Err(GeometryOutcome::Blocked(format!(
+                "no host-visible memory type for {} (bits=0x{:x}); \
+                 registered degradation",
+                what, req.memory_type_bits
+            )));
+        }
+    };
+    let alloc = MemoryAllocateInfo {
+        s_type: ST_MEMORY_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        allocation_size: req.size,
+        memory_type_index: index,
+    };
+    let mut memory: VkHandle = 0;
+    let r = vkAllocateMemory(device, &alloc, std::ptr::null(), &mut memory);
+    if r != VK_SUCCESS {
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        return Err(err_at("vkAllocateMemory", r));
+    }
+    let r = vkBindBufferMemory(device, buffer, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        return Err(err_at("vkBindBufferMemory", r));
+    }
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mut mapped);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        return Err(err_at("vkMapMemory", r));
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        *mapped.add(i) = bytes[i];
+        i += 1;
+    }
+    let flags = type_flags[index as usize];
+    if flags & VK_MEMORY_PROPERTY_HOST_COHERENT == 0 {
+        let range = MappedMemoryRange {
+            s_type: ST_MAPPED_MEMORY_RANGE,
+            p_next: std::ptr::null(),
+            memory,
+            offset: 0,
+            size: VK_WHOLE_SIZE,
+        };
+        let r = vkFlushMappedMemoryRanges(device, 1, &range as *const MappedMemoryRange as *const u8);
+        if r != VK_SUCCESS {
+            vkUnmapMemory(device, memory);
+            vkFreeMemory(device, memory, std::ptr::null());
+            vkDestroyBuffer(device, buffer, std::ptr::null());
+            return Err(err_at("vkFlushMappedMemoryRanges", r));
+        }
+    }
+    // Readback-verify through the mapping (invalidate first when
+    // non-coherent so the compare reads device-visible bytes).
+    if flags & VK_MEMORY_PROPERTY_HOST_COHERENT == 0 {
+        let range = MappedMemoryRange {
+            s_type: ST_MAPPED_MEMORY_RANGE,
+            p_next: std::ptr::null(),
+            memory,
+            offset: 0,
+            size: VK_WHOLE_SIZE,
+        };
+        let r = vkInvalidateMappedMemoryRanges(device, 1, &range as *const MappedMemoryRange as *const u8);
+        if r != VK_SUCCESS {
+            vkUnmapMemory(device, memory);
+            vkFreeMemory(device, memory, std::ptr::null());
+            vkDestroyBuffer(device, buffer, std::ptr::null());
+            return Err(err_at("vkInvalidateMappedMemoryRanges", r));
+        }
+    }
+    let mut bad = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if *mapped.add(i) != bytes[i] {
+            bad += 1;
+        }
+        i += 1;
+    }
+    vkUnmapMemory(device, memory);
+    if bad > 0 {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        return Err(GeometryOutcome::Err(format!(
+            "gpu upload {}: readback mismatch {} of {} bytes",
+            what,
+            bad,
+            bytes.len()
+        )));
+    }
+    Ok(HostBuffer {
+        buffer,
+        memory,
+        size: bytes.len() as u64,
+        memory_flags: flags,
+    })
+}
+
+/// Depth image + memory; view/framebuffer are render-pass line.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct DepthImage { pub image: VkHandle, pub memory: VkHandle, pub memory_bytes: u64 }
+
+impl DepthImage {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        vkDestroyImage(device, self.image, std::ptr::null());
+        vkFreeMemory(device, self.memory, std::ptr::null());
+    }
+}
+
+pub unsafe fn create_depth_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+) -> Result<DepthImage, GeometryOutcome> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: DEPTH_FORMAT,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: 1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(depth)", r));
+    }
+    let mut req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let index = match pick_memory_type(
+        type_flags,
+        req.memory_type_bits,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+    ) {
+        Some(i) => i,
+        None => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(GeometryOutcome::Blocked(String::from(
+                "no memory type for depth image; registered degradation",
+            )));
+        }
+    };
+    let alloc = MemoryAllocateInfo {
+        s_type: ST_MEMORY_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        allocation_size: req.size,
+        memory_type_index: index,
+    };
+    let mut memory: VkHandle = 0;
+    let r = vkAllocateMemory(device, &alloc, std::ptr::null(), &mut memory);
+    if r != VK_SUCCESS {
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkAllocateMemory(depth)", r));
+    }
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkBindImageMemory(depth)", r));
+    }
+    Ok(DepthImage { image, memory, memory_bytes: req.size })
+}
+
+/// MVP descriptor layout+pool+set; destroy pool then layout.
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct UniformDescriptor { pub layout: VkHandle, pub pool: VkHandle, pub set: VkHandle }
+
+impl UniformDescriptor {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        vkDestroyDescriptorPool(device, self.pool, std::ptr::null());
+        vkDestroyDescriptorSetLayout(device, self.layout, std::ptr::null());
+    }
+}
+
+pub unsafe fn create_uniform_descriptor(
+    device: VkHandle,
+    uniform: &HostBuffer,
+) -> Result<UniformDescriptor, GeometryOutcome> {
+    let binding = DescriptorSetLayoutBinding {
+        binding: UNIFORM_BINDING,
+        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptor_count: 1,
+        stage_flags: UNIFORM_STAGE_FLAGS,
+        p_immutable_samplers: std::ptr::null(),
+    };
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: 1,
+        p_bindings: &binding,
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorSetLayout", r));
+    }
+    let pool_size = DescriptorPoolSize {
+        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptor_count: 1,
+    };
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: 1,
+        p_pool_sizes: &pool_size,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(device, &pool_info as *const DescriptorPoolCreateInfo as *const u8, std::ptr::null(), &mut pool);
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkCreateDescriptorPool", r));
+    }
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: pool,
+        descriptor_set_count: 1,
+        p_set_layouts: &layout,
+    };
+    let mut set: VkHandle = 0;
+    let r = vkAllocateDescriptorSets(device, &alloc_info as *const DescriptorSetAllocateInfo as *const u8, &mut set);
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorPool(device, pool, std::ptr::null());
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkAllocateDescriptorSets", r));
+    }
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: MVP_UNIFORM_BYTES as u64,
+    };
+    let write = WriteDescriptorSet {
+        s_type: ST_WRITE_DESCRIPTOR_SET,
+        p_next: std::ptr::null(),
+        dst_set: set,
+        dst_binding: UNIFORM_BINDING,
+        dst_array_element: 0,
+        descriptor_count: 1,
+        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        p_image_info: std::ptr::null(),
+        p_buffer_info: &buffer_info,
+        p_texel_buffer_view: std::ptr::null(),
+    };
+    vkUpdateDescriptorSets(device, 1, &write as *const WriteDescriptorSet as *const u8, 0, std::ptr::null());
+    Ok(UniformDescriptor { layout, pool, set })
+}
+
+/// Device smoke: occlusion scene vertex/index buffers + MVP
+/// uniform uploaded host-visible and byte-verified, depth image
+/// allocated, uniform descriptor created/updated. No pipeline,
+/// no draw, no frame — that integration is the pipeline line's.
+pub fn run_upload_smoke(width: u32, height: u32) -> GeometryOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return GeometryOutcome::Err(format!(
+            "size {}x{} out of bounds (1..=8192)",
+            width, height
+        ));
+    }
+    let scene = occlusion_scene();
+    if let Err(e) = scene.mesh.validate() {
+        return GeometryOutcome::Err(e);
+    }
+    let aspect = width as f64 / height as f64;
+    let uniform = match scene.camera.uniform_bytes(aspect, &Mat4::identity()) {
+        Ok(b) => b,
+        Err(e) => return GeometryOutcome::Err(e),
+    };
+    if uniform.len() != MVP_UNIFORM_BYTES {
+        return GeometryOutcome::Err(format!(
+            "uniform block {} bytes, expected {}",
+            uniform.len(),
+            MVP_UNIFORM_BYTES
+        ));
+    }
+    unsafe {
+        smoke_unsafe(
+            width,
+            height,
+            &scene,
+            &scene.mesh.vertex_bytes(),
+            &scene.mesh.index_bytes(),
+            &uniform,
+        )
+    }
+}
+
+unsafe fn smoke_unsafe(
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+    vertex_bytes: &[u8],
+    index_bytes: &[u8],
+    uniform_bytes: &[u8],
+) -> GeometryOutcome {
+    let app_name = b"humanoc-gpu-geometry\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = smoke_with_instance(
+        instance,
+        width,
+        height,
+        scene,
+        vertex_bytes,
+        index_bytes,
+        uniform_bytes,
+    );
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn smoke_with_instance(
+    instance: VkHandle,
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+    vertex_bytes: &[u8],
+    index_bytes: &[u8],
+    uniform_bytes: &[u8],
+) -> GeometryOutcome {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return GeometryOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — no ICD/device; \
+             registered degradation, no upload, bob remains the \
+             acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    let physical = devices[0];
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let mut name = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = props[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            name.push(b as char);
+        } else {
+            name.push('?');
+        }
+        i += 1;
+    }
+    if name.is_empty() {
+        name.push_str("(unnamed device)");
+    }
+
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        std::ptr::null_mut(),
+    );
+    if family_count == 0 {
+        return GeometryOutcome::Blocked(String::from(
+            "no queue families on device[0]; registered degradation",
+        ));
+    }
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        families.as_mut_ptr(),
+    );
+    let mut flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < families.len() {
+        flags.push(families[i].queue_flags);
+        i += 1;
+    }
+    // Upload itself needs no queue, but the geometry layer exists
+    // to be drawn: a device with no graphics family is blocked
+    // here, loudly, not discovered later by the pipeline line.
+    let family = match pick_queue_family(&flags) {
+        Some(f) if flags[f as usize] & VK_QUEUE_GRAPHICS != 0 => f,
+        _ => {
+            return GeometryOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; registered \
+                 degradation",
+            ));
+        }
+    };
+
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+
+    let outcome = smoke_with_device(
+        device,
+        &type_flags,
+        width,
+        height,
+        scene,
+        vertex_bytes,
+        index_bytes,
+        uniform_bytes,
+        name,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+unsafe fn smoke_with_device(
+    device: VkHandle,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    scene: &OcclusionScene,
+    vertex_bytes: &[u8],
+    index_bytes: &[u8],
+    uniform_bytes: &[u8],
+    name: String,
+) -> GeometryOutcome {
+    let vertex = match upload_host_buffer(
+        device,
+        type_flags,
+        VK_BUFFER_USAGE_VERTEX_BUFFER,
+        vertex_bytes,
+        "vertex buffer",
+    ) {
+        Ok(b) => b,
+        Err(o) => return o,
+    };
+    let index = match upload_host_buffer(
+        device,
+        type_flags,
+        VK_BUFFER_USAGE_INDEX_BUFFER,
+        index_bytes,
+        "index buffer",
+    ) {
+        Ok(b) => b,
+        Err(o) => {
+            vertex.destroy(device);
+            return o;
+        }
+    };
+    let uniform = match upload_host_buffer(
+        device,
+        type_flags,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        uniform_bytes,
+        "mvp uniform buffer",
+    ) {
+        Ok(b) => b,
+        Err(o) => {
+            index.destroy(device);
+            vertex.destroy(device);
+            return o;
+        }
+    };
+    let depth = match create_depth_image(device, type_flags, width, height) {
+        Ok(d) => d,
+        Err(o) => {
+            uniform.destroy(device);
+            index.destroy(device);
+            vertex.destroy(device);
+            return o;
+        }
+    };
+    let descriptor = match create_uniform_descriptor(device, &uniform) {
+        Ok(d) => d,
+        Err(o) => {
+            depth.destroy(device);
+            uniform.destroy(device);
+            index.destroy(device);
+            vertex.destroy(device);
+            return o;
+        }
+    };
+    let report = UploadReport {
+        device_name: name,
+        vertex_count: scene.mesh.vertices.len(),
+        index_count: scene.mesh.indices.len(),
+        vertex_bytes: vertex_bytes.len(),
+        index_bytes: index_bytes.len(),
+        uniform_bytes: uniform_bytes.len(),
+        depth_width: width,
+        depth_height: height,
+        depth_memory_bytes: depth.memory_bytes,
+        upload_memory_flags: vertex.memory_flags,
+    };
+    println!(
+        "gpu: geometry upload ok {} verts/{} idx ({}+{} bytes), \
+         uniform {} bytes, depth {}x{} D32 {} bytes, \
+         upload memory flags=0x{:x}; no pipeline yet, no frame claimed",
+        report.vertex_count,
+        report.index_count,
+        report.vertex_bytes,
+        report.index_bytes,
+        report.uniform_bytes,
+        width,
+        height,
+        report.depth_memory_bytes,
+        report.upload_memory_flags
+    );
+    descriptor.destroy(device);
+    depth.destroy(device);
+    uniform.destroy(device);
+    index.destroy(device);
+    vertex.destroy(device);
+    GeometryOutcome::Ok(report)
+}

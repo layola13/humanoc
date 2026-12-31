@@ -102,7 +102,8 @@ let build_crate (name, root, deps, _) =
     || (name = "hb_gpu"
         && List.exists
              (fun f -> newer ("crates/hb_gpu/src/" ^ f) rts)
-             [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt" ])
+             [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt";
+               "camera.rt"; "geometry.rt" ])
   in
   if not stale then
     Printf.printf "gpu_build: %s cached\n%!" name

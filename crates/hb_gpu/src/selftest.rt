@@ -8,6 +8,51 @@ use crate::probe::{
 };
 use crate::sys::*;
 
+use crate::camera::{
+    extract_zup_to_gpu_yup, gpu_yup_to_extract_zup, look_at, ortho_vulkan,
+    GpuCamera, Mat4, MVP_UNIFORM_BYTES, MVP_UNIFORM_CAMERA_POS_OFFSET,
+};
+use crate::geometry::{
+    cube_mesh, occlusion_scene, shade_face, DescriptorBufferInfo,
+    DescriptorPoolCreateInfo, DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo, Mesh,
+    MappedMemoryRange, WriteDescriptorSet, DEPTH_CLEAR, DEPTH_COMPARE_OP,
+    DEPTH_FORMAT, UNIFORM_BINDING, UNIFORM_STAGE_FLAGS, VERTEX_COLOR_OFFSET,
+    VERTEX_STRIDE,
+};
+
+fn near(a: f64, b: f64) -> bool {
+    let d = a - b;
+    d < 1.0e-5 && d > -1.0e-5
+}
+
+fn f32_at(bytes: &[u8], off: usize) -> f32 {
+    let bits = (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+/// NDC bbox (min_x, min_y, max_x, max_y) of vertices [lo, hi).
+fn projected_bbox(mvp: &Mat4, mesh: &Mesh, lo: usize, hi: usize) -> (f64, f64, f64, f64) {
+    let mut min_x = 1.0e30;
+    let mut min_y = 1.0e30;
+    let mut max_x = -1.0e30;
+    let mut max_y = -1.0e30;
+    let mut i = lo;
+    while i < hi {
+        let p = mesh.vertices[i].position;
+        if let Some(ndc) = mvp.project_ndc((p[0] as f64, p[1] as f64, p[2] as f64)) {
+            if ndc.0 < min_x { min_x = ndc.0; }
+            if ndc.0 > max_x { max_x = ndc.0; }
+            if ndc.1 < min_y { min_y = ndc.1; }
+            if ndc.1 > max_y { max_y = ndc.1; }
+        }
+        i += 1;
+    }
+    (min_x, min_y, max_x, max_y)
+}
 fn check(ok: bool, what: &str) -> Result<(), String> {
     if ok {
         Ok(())
@@ -121,5 +166,167 @@ pub fn run_all() -> Result<usize, String> {
     check(device_type_name(4) == "cpu", "device_type cpu")?; n += 1;
     check(device_type_name(99) == "unknown", "device_type unknown")?; n += 1;
 
+
+    // ---- camera/geometry (line4): pure math + layout pins ----
+    // Extract Z-up -> GPU Y-up conversion and inverse.
+    check(
+        extract_zup_to_gpu_yup((0.0, -4.0, 1.5)) == (0.0, 1.5, 4.0),
+        "extract zup to gpu yup",
+    )?; n += 1;
+    check(
+        gpu_yup_to_extract_zup(extract_zup_to_gpu_yup((1.0, 2.0, 3.0)))
+            == (1.0, 2.0, 3.0),
+        "coordinate roundtrip",
+    )?; n += 1;
+    let mut cam = match GpuCamera::from_extract(
+        (0.0, -4.0, 0.0),
+        (0.0, 0.0, 0.0),
+        90.0,
+        false,
+    ) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    check(cam.eye == (0.0, 0.0, 4.0) && cam.target == (0.0, 0.0, 0.0), "from_extract eye/target")?; n += 1;
+    check(GpuCamera::from_extract((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 45.0, false).is_err(), "camera at==look rejected")?; n += 1;
+    check(GpuCamera::from_extract((0.0, -4.0, 0.0), (0.0, 0.0, 0.0), 0.0, false).is_err(), "camera fov 0 rejected")?; n += 1;
+    check(GpuCamera::from_extract((0.0, -4.0, 0.0), (0.0, 0.0, 0.0), 180.0, false).is_err(), "camera fov 180 rejected")?; n += 1;
+    // Known MVP points: eye (0,0,4), fov 90 (f=1), aspect 1,
+    // near 1 far 11. Origin -> (0,0,0.825); (1,1,0) -> x +0.25,
+    // y -0.25 (Vulkan Y flip: world up is framebuffer up = -y).
+    cam.near = 1.0;
+    cam.far = 11.0;
+    let mvp = match cam.mvp(1.0, &Mat4::identity()) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let p = mvp.project_ndc((0.0, 0.0, 0.0)).unwrap();
+    check(near(p.0, 0.0) && near(p.1, 0.0) && near(p.2, 0.825), "mvp origin ndc")?; n += 1;
+    let p = mvp.project_ndc((1.0, 1.0, 0.0)).unwrap();
+    check(near(p.0, 0.25) && near(p.1, -0.25), "mvp xy + y-flip")?; n += 1;
+    let p = mvp.project_ndc((0.0, 0.0, 3.0)).unwrap();
+    check(near(p.2, 0.0), "mvp near plane depth 0")?; n += 1;
+    let p = mvp.project_ndc((0.0, 0.0, -7.0)).unwrap();
+    check(near(p.2, 1.0), "mvp far plane depth 1")?; n += 1;
+    check(mvp.project_ndc((0.0, 0.0, 5.0)).is_none(), "mvp behind camera none")?; n += 1;
+    // Aspect widens x only: aspect 2 halves x_ndc.
+    let mvp2 = match cam.mvp(2.0, &Mat4::identity()) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let p = mvp2.project_ndc((1.0, 0.0, 0.0)).unwrap();
+    check(near(p.0, 0.125), "mvp aspect x")?; n += 1;
+    // Model translation applies before view/projection.
+    let moved = match cam.mvp(1.0, &Mat4::translation((1.0, 0.0, 0.0))) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let p = moved.project_ndc((0.0, 0.0, 0.0)).unwrap();
+    check(near(p.0, 0.25), "mvp model translation")?; n += 1;
+    // Ortho: half-height 2, view point (1,1,-near) -> (.5,-.5,0).
+    let ortho = ortho_vulkan(2.0, 1.0, 1.0, 11.0);
+    let p = ortho.project_ndc((1.0, 1.0, -1.0)).unwrap();
+    check(near(p.0, 0.5) && near(p.1, -0.5) && near(p.2, 0.0), "ortho ndc")?; n += 1;
+    let p = ortho.project_ndc((0.0, 0.0, -11.0)).unwrap();
+    check(near(p.2, 1.0), "ortho far depth 1")?; n += 1;
+    // Top-down look-at (view parallel to +Y up) uses fallback up,
+    // origin lands at view (0,0,-4), no NaN basis.
+    let top = look_at((0.0, 4.0, 0.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0));
+    let v = top.transform((0.0, 0.0, 0.0));
+    check(near(v.0, 0.0) && near(v.1, 0.0) && near(v.2, -4.0), "look_at top-down")?; n += 1;
+    // Uniform block: 144 bytes, camera_pos at offset 128 = eye.
+    let uniform = match cam.uniform_bytes(1.0, &Mat4::identity()) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    check(uniform.len() == MVP_UNIFORM_BYTES && MVP_UNIFORM_BYTES == 144, "uniform 144 bytes")?; n += 1;
+    check(
+        f32_at(&uniform, MVP_UNIFORM_CAMERA_POS_OFFSET) == 0.0
+            && f32_at(&uniform, MVP_UNIFORM_CAMERA_POS_OFFSET + 8) == 4.0
+            && f32_at(&uniform, MVP_UNIFORM_CAMERA_POS_OFFSET + 12) == 1.0,
+        "uniform camera_pos offset",
+    )?; n += 1;
+    // Descriptor/memory C layout pins (structs in geometry.rt).
+    check(std::mem::size_of::<MappedMemoryRange>() == 40, "MappedMemoryRange 40")?; n += 1;
+    check(std::mem::size_of::<DescriptorSetLayoutBinding>() == 24, "DescriptorSetLayoutBinding 24")?; n += 1;
+    check(std::mem::size_of::<DescriptorSetLayoutCreateInfo>() == 32, "DescriptorSetLayoutCreateInfo 32")?; n += 1;
+    check(std::mem::size_of::<DescriptorPoolSize>() == 8, "DescriptorPoolSize 8")?; n += 1;
+    check(std::mem::size_of::<DescriptorPoolCreateInfo>() == 40, "DescriptorPoolCreateInfo 40")?; n += 1;
+    check(std::mem::size_of::<DescriptorSetAllocateInfo>() == 40, "DescriptorSetAllocateInfo 40")?; n += 1;
+    check(std::mem::size_of::<DescriptorBufferInfo>() == 24, "DescriptorBufferInfo 24")?; n += 1;
+    check(std::mem::size_of::<WriteDescriptorSet>() == 64, "WriteDescriptorSet 64")?; n += 1;
+    check(VERTEX_STRIDE == 36 && VERTEX_COLOR_OFFSET == 24, "vertex layout stride/offsets")?; n += 1;
+    check(DEPTH_FORMAT == 126 && DEPTH_CLEAR == 1.0 && DEPTH_COMPARE_OP == 1, "depth spec D32/clear/LESS")?; n += 1;
+    check(UNIFORM_BINDING == 0 && UNIFORM_STAGE_FLAGS == VK_SHADER_STAGE_VERTEX, "uniform binding/stage")?; n += 1;
+    // Cube mesh: counts, validation, packing sizes, face tint.
+    let cube = cube_mesh([0.0, 0.0, 0.0], 0.5, [1.0, 0.0, 0.0]);
+    check(cube.vertices.len() == 24 && cube.indices.len() == 36, "cube 24v/36i")?; n += 1;
+    check(cube.validate().is_ok(), "cube validates")?; n += 1;
+    check(cube.vertex_bytes().len() == 864 && cube.index_bytes().len() == 144, "cube packed bytes")?; n += 1;
+    check(cube.vertices[0].normal == [0.0, 0.0, 1.0] && cube.vertices[0].color == [1.0, 0.0, 0.0], "cube +Z face tint")?; n += 1;
+    // Winding: every face triangle's geometric normal (cross of
+    // edges) agrees with the stored flat normal (CCW outward).
+    let mut winding_ok = true;
+    let mut t = 0;
+    while t < cube.indices.len() {
+        let a = cube.vertices[cube.indices[t] as usize];
+        let b = cube.vertices[cube.indices[t + 1] as usize];
+        let c = cube.vertices[cube.indices[t + 2] as usize];
+        let e1 = [b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]];
+        let e2 = [c.position[0] - a.position[0], c.position[1] - a.position[1], c.position[2] - a.position[2]];
+        let g = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let d = g[0] * a.normal[0] + g[1] * a.normal[1] + g[2] * a.normal[2];
+        if !(d > 0.0) {
+            winding_ok = false;
+        }
+        t += 3;
+    }
+    check(winding_ok, "cube winding CCW outward")?; n += 1;
+    // Invalid meshes fail loudly.
+    let mut bad = cube_mesh([0.0, 0.0, 0.0], 0.5, [1.0, 0.0, 0.0]);
+    bad.indices[0] = 999;
+    check(bad.validate().is_err(), "mesh index OOB rejected")?; n += 1;
+    let mut bad = cube_mesh([0.0, 0.0, 0.0], 0.5, [1.0, 0.0, 0.0]);
+    bad.vertices[0].normal = [2.0, 0.0, 0.0];
+    check(bad.validate().is_err(), "mesh non-unit normal rejected")?; n += 1;
+    // Normal shading reference values.
+    let lit = shade_face([1.0, 0.5, 0.0], [0.5, 0.8, 0.6]);
+    check(near(lit[0] as f64, 1.0) || lit[0] > 0.99, "shade facing light full")?; n += 1;
+    let dark = shade_face([1.0, 0.5, 0.0], [-0.5, -0.8, -0.6]);
+    check(near(dark[0] as f64, 0.25) && near(dark[1] as f64, 0.125), "shade away ambient only")?; n += 1;
+    let front = shade_face([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    check(front[0] > 0.64 && front[0] < 0.67, "shade +Z factor")?; n += 1;
+    // Occlusion scene: ranges, projected overlap, depth order.
+    let scene = occlusion_scene();
+    check(scene.mesh.vertices.len() == 48 && scene.mesh.indices.len() == 72, "occlusion 48v/72i")?; n += 1;
+    check(scene.back.first_index == 0 && scene.front.first_index == 36, "occlusion draw ranges")?; n += 1;
+    check(scene.mesh.validate().is_ok(), "occlusion validates")?; n += 1;
+    let aspect = 854.0 / 480.0;
+    let smvp = match scene.camera.mvp(aspect, &Mat4::identity()) {
+        Ok(m) => m,
+        Err(e) => return Err(e),
+    };
+    let fc = smvp.project_ndc((-0.35, 0.0, 0.6)).unwrap();
+    let bc = smvp.project_ndc((0.45, 0.15, -0.9)).unwrap();
+    check(fc.0 > -0.20 && fc.0 < -0.08 && near(fc.1, 0.0), "front centre projected")?; n += 1;
+    check(bc.0 > 0.06 && bc.0 < 0.19 && bc.1 < 0.0, "back centre projected")?; n += 1;
+    check(fc.2 < bc.2, "front depth nearer than back")?; n += 1;
+    // Projected bboxes overlap on screen (so depth, not placement,
+    // decides the overlap pixels when the pipeline draws it).
+    let fb = projected_bbox(&smvp, &scene.mesh, 24, 48);
+    let bb = projected_bbox(&smvp, &scene.mesh, 0, 24);
+    check(
+        fb.0 < bb.2 && bb.0 < fb.2 && fb.1 < bb.3 && bb.1 < fb.3,
+        "occlusion bboxes overlap",
+    )?; n += 1;
+    // Subject bbox area is a sane fraction of the screen (the
+    // pipeline readback criterion is non-clear ratio in .03-.60;
+    // bbox area overestimates, so pin the looser bound here).
+    let area = (fb.2 - fb.0) * (fb.3 - fb.1) + (bb.2 - bb.0) * (bb.3 - bb.1);
+    check(area / 4.0 > 0.03 && area / 4.0 < 0.60, "occlusion subject area sane")?; n += 1;
     Ok(n)
 }
