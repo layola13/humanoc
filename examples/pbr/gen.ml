@@ -10,7 +10,9 @@
    pbr.humanoc still expresses the axes by the older preset
    ladder (glossy dielectric ceramic/plastic -> rubber/clay;
    metal chrome/gold/brass/aluminum -> brushed_steel/steel)
-   plus colour grading; unlit -> neon preset. That ladder is
+   plus colour grading; unlit -> matte preset
+   (neon blew to white; matte keeps the #ffd891 read,
+   exact unlit semantics still blocked). That ladder is
    the [cells] table below, verbatim from the committed scene;
    this generator writes both the GLB parts and pbr.humanoc
    (animated_material precedent), with colour spelling
@@ -147,11 +149,16 @@ let header = {|
 #   background render measurably different (corner 182,189,201
 #   -> 1,0,0; mean vs background-only 149,135,106 ->
 #   153,141,113 at 427x240 spp8).
-# - unlit:true -> neon preset (emissive-ish), not exact unlit;
-#   mat= emissive/emission is wired but unlit semantics are not.
+# - unlit:true -> matte preset in base colour (neon blew
+#   to white); not exact unlit, semantics still blocked.
+# - ground=false + flat ClearColor background (0.169,0.173,
+#   0.184 @1.9) replaces the gradient world/ground shadow;
+#   exposure=0.9 registered compensation so the metallic
+#   rows read env-gold, not dark copper (2026-12-31 line3:
+#   interim 600/350 + exposure 0.35 + bg 2.5 was too dark).
 # - pisa EnvironmentMapLight (intensity 900) -> two large area
 #   panels front/top as environment approximation; ktx2 blocked.
-# - orthographic camera -> perspective fov 26 at distance 14
+# - orthographic camera -> perspective fov 26 at distance 15.5
 #   framing the same 11x~6 grid; axis labels (UI) excluded.
 # Parts are GLB from gen.ml; preset ladder + colour grading
 # below are written by gen.ml (fmt trims trailing zeros, the
@@ -167,10 +174,13 @@ character_id=5
 topology=bevy-pbr/1
 params_hash=pbr
 rig=none
-camera=0,-14,0:0,0,0:26
+ground=false
+camera=0,-15.5,-0.25:0,0,-0.25:26
 light=sun:-0.577,0.577,-0.577:1,1,1:1.503
 light=area:0,-9,3:0,0,0:1,0.97,0.92:900:12,7
 light=area:0,2,9:0,0,0:0.92,0.95,1:500:12,6
+background=0.169,0.173,0.184:1.9
+exposure=0.9
 |}
 
 let write_humanoc () =
@@ -183,7 +193,7 @@ let write_humanoc () =
         col row col row preset (fmt_num r) (fmt_num g) (fmt_num b)
     done
   done;
-  Printf.fprintf oc "part=s_unlit:sphere_unlit.glb:neon:%s,%s,%s\n"
+  Printf.fprintf oc "part=s_unlit:sphere_unlit.glb:matte:%s,%s,%s\n"
     (fmt_num 1.) (fmt_num 0.847) (fmt_num 0.569);
   close_out oc
 
