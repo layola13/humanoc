@@ -1,0 +1,251 @@
+// framework/gsplat (1 file / 501 lines upstream):
+// GSplatProcessor. Semantic reimplementation (MIT
+// reference): binding resolution, destination stream
+// validation, source stream selection (all vs named, same-
+// resource read/write exclusion), shader include/define/
+// unique-name derivation, parameter map and process uniform
+// plan are real logic. Residual: MRT render target, shader
+// compilation and quad execution are GPU (blocked).
+
+use crate::common::{pc_ext_err, PcExtResult};
+use crate::gsplat::{GsplatFormat, StreamDesc, GSPLAT_STREAM_INSTANCE};
+
+/// A source/destination binding: resource id (direct or via
+/// component), optional component id, requested stream names.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ProcessorBinding {
+    pub resource: Option<u64>,
+    pub component: Option<u64>,
+    pub component_resource: Option<u64>,
+    pub streams: Vec<&'static str>,
+}
+
+impl ProcessorBinding {
+    /// resource ?? component?.resource
+    pub fn resolved_resource(&self) -> Option<u64> {
+        self.resource.or(self.component_resource)
+    }
+}
+
+/// Validated processor plan.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ProcessorPlan {
+    pub src_resource: u64,
+    pub dst_resource: u64,
+    pub dst_streams: Vec<StreamDesc>,
+    pub use_all_input_streams: bool,
+    /// Source texture names to bind, in order.
+    pub src_texture_names: Vec<&'static str>,
+    /// Input declaration stream names (same-resource dst
+    /// streams excluded only in all-input mode).
+    pub input_stream_names: Vec<&'static str>,
+    pub same_resource: bool,
+}
+
+pub fn plan_processor(
+    source: &ProcessorBinding,
+    destination: &ProcessorBinding,
+    src_format: &GsplatFormat,
+    dst_format: &GsplatFormat,
+) -> PcExtResult<ProcessorPlan> {
+    let src_resource = match source.resolved_resource() {
+        Some(r) => r,
+        None => {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext gsplat-processor: source resource not found",
+            ))
+        }
+    };
+    let dst_resource = match destination.resolved_resource() {
+        Some(r) => r,
+        None => {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext gsplat-processor: destination resource not found",
+            ))
+        }
+    };
+    let mut dst_streams = Vec::new();
+    for name in &destination.streams {
+        match dst_format.get_stream(name) {
+            Some(s) => dst_streams.push(s),
+            None => {
+                return Err(pc_ext_err(
+                    "hb_pc_scene_ext gsplat-processor: destination stream not in format",
+                ))
+            }
+        }
+    }
+    if dst_streams.is_empty() {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext gsplat-processor: no destination streams",
+        ));
+    }
+    let use_all = source.streams.is_empty();
+    let same_resource = src_resource == dst_resource;
+    let all_src: Vec<StreamDesc> = src_format
+        .streams
+        .iter()
+        .chain(src_format.extra_streams.iter())
+        .copied()
+        .collect();
+    let src_texture_names: Vec<&'static str> = if use_all {
+        all_src.iter().map(|s| s.name).collect()
+    } else {
+        source.streams.clone()
+    };
+    let input_stream_names: Vec<&'static str> = if use_all {
+        all_src
+            .iter()
+            .filter(|s| {
+                !same_resource
+                    || !dst_streams.iter().any(|d| d.name == s.name)
+            })
+            .map(|s| s.name)
+            .collect()
+    } else {
+        source.streams.clone()
+    };
+    Ok(ProcessorPlan {
+        src_resource,
+        dst_resource,
+        dst_streams,
+        use_all_input_streams: use_all,
+        src_texture_names,
+        input_stream_names,
+        same_resource,
+    })
+}
+
+/// Texture resolution order: instance stream via component
+/// first, then resource texture. Returns which source wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureSource {
+    Instance,
+    Resource,
+    Missing,
+}
+
+pub fn resolve_texture_source(
+    has_component: bool,
+    stream_storage: Option<i64>,
+    has_instance_texture: bool,
+    has_resource_texture: bool,
+) -> TextureSource {
+    if has_component
+        && stream_storage == Some(GSPLAT_STREAM_INSTANCE)
+        && has_instance_texture
+    {
+        return TextureSource::Instance;
+    }
+    if has_resource_texture {
+        TextureSource::Resource
+    } else {
+        TextureSource::Missing
+    }
+}
+
+/// Shader defines: source format defines first, SH_BANDS
+/// forced to 0 (SH processing unsupported upstream).
+pub fn processor_defines(
+    src_defines: &[(&'static str, &'static str)],
+) -> Vec<(&'static str, &'static str)> {
+    let mut defines: Vec<(&'static str, &'static str)> = src_defines
+        .iter()
+        .filter(|(k, _)| *k != "SH_BANDS")
+        .copied()
+        .collect();
+    defines.push(("SH_BANDS", "0"));
+    defines
+}
+
+/// Include slots for the process shader.
+pub fn processor_includes(
+    wgsl: bool,
+) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("gsplatProcessInputVS", "inputDeclarations"),
+        ("gsplatProcessOutputVS", "outputDeclarations"),
+        ("gsplatProcessReadVS", "readCode"),
+        (
+            "gsplatProcessChunk",
+            if wgsl { "processWGSL" } else { "processGLSL" },
+        ),
+    ]
+}
+
+/// Unique shader name shape:
+/// GSplatProcessor:{formatHash};{hash};out={streams}
+pub fn processor_unique_name(
+    format_hash: i64,
+    code_hash: i64,
+    dst_streams: &[StreamDesc],
+) -> String {
+    let out = dst_streams
+        .iter()
+        .map(|s| s.name)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("GSplatProcessor:{};{};out={}", format_hash, code_hash, out)
+}
+
+/// hashCode input: process code + all-input flag joined by |.
+pub fn processor_hash_input(
+    process_code: &str,
+    use_all_input_streams: bool,
+) -> String {
+    format!(
+        "{}|{}",
+        process_code,
+        if use_all_input_streams { "1" } else { "0" }
+    )
+}
+
+/// process() uniform plan in bind order: source textures,
+/// sizes/counts, resource parameters, user parameters.
+pub fn process_uniform_plan(
+    src_texture_names: &[&'static str],
+    resource_param_names: &[&'static str],
+    user_param_names: &[&'static str],
+) -> Vec<String> {
+    let mut plan: Vec<String> =
+        src_texture_names.iter().map(|s| s.to_string()).collect();
+    for name in [
+        "splatTextureSize",
+        "dstTextureSize",
+        "srcNumSplats",
+        "dstNumSplats",
+    ] {
+        plan.push(name.to_string());
+    }
+    plan.extend(resource_param_names.iter().map(|s| s.to_string()));
+    plan.extend(user_param_names.iter().map(|s| s.to_string()));
+    plan
+}
+
+/// User parameter map (set/get/delete).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ProcessorParameters {
+    pub entries: Vec<(String, f64)>,
+}
+
+impl ProcessorParameters {
+    pub fn new() -> ProcessorParameters {
+        ProcessorParameters { entries: Vec::new() }
+    }
+    pub fn set(&mut self, name: &str, value: f64) {
+        if let Some(e) = self.entries.iter_mut().find(|(n, _)| n == name) {
+            e.1 = value;
+        } else {
+            self.entries.push((name.to_string(), value));
+        }
+    }
+    pub fn get(&self, name: &str) -> Option<f64> {
+        self.entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
+    pub fn delete(&mut self, name: &str) {
+        self.entries.retain(|(n, _)| n != name);
+    }
+}

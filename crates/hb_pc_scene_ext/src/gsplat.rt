@@ -1,0 +1,606 @@
+// scene/gsplat (15 files / 4742 lines upstream): GSplatData,
+// GSplatCompressedData, GSplatFormat, GSplatStreams, sorter +
+// sort worker, resources/container/instance, SOG data.
+// Semantic reimplementation (MIT reference): splat activation
+// (exp scale, SH DC color, sigmoid/linear alpha), AABB/focal
+// estimation, SH band detection, Morton order, compressed
+// unpack (11/10/11, 8/8/8/8, 2/10/10/10 quat, chunk lerp),
+// format stream registry, texture sizing and the CPU sort
+// worker algorithm are real logic. Residual: GPU textures /
+// rendering / Worker transport / SOG image decode are
+// execution (blocked); sort runs in-process deterministically.
+
+use crate::common::{pc_ext_err, PcExtResult};
+
+pub const SH_C0: f64 = 0.28209479177387814;
+pub const GSPLAT_FORWARD: i64 = 1;
+pub const GSPLAT_SHADOW: i64 = 2;
+pub const GSPLAT_STREAM_RESOURCE: i64 = 0;
+pub const GSPLAT_STREAM_INSTANCE: i64 = 1;
+pub const PIXELFORMAT_RGBA16F: i64 = 12;
+pub const PIXELFORMAT_RGBA32F: i64 = 14;
+pub const SORT_NUM_BINS: usize = 32;
+pub const SORT_EPSILON: f64 = 0.001;
+
+/// Numerically stable sigmoid (upstream branch form).
+pub fn sigmoid(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0 / (1.0 + (-v).exp())
+    } else {
+        let t = v.exp();
+        t / (1.0 + t)
+    }
+}
+
+/// One uncompressed splat's raw properties.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawSplat {
+    pub position: [f64; 3],
+    pub rotation: [f64; 4], // rot_1, rot_2, rot_3, rot_0
+    pub scale: [f64; 3],
+    pub dc: [f64; 3],
+    pub opacity: f64,
+    pub opacity_linear: Option<f64>,
+}
+
+/// SplatIterator.read activation: scale exp unless activated,
+/// color 0.5 + dc*SH_C0, alpha linear > activated > sigmoid.
+pub fn activate_splat(
+    raw: RawSplat,
+    activated: bool,
+) -> ([f64; 3], [f64; 4], [f64; 3], [f64; 4]) {
+    let scale = if activated {
+        raw.scale
+    } else {
+        [
+            raw.scale[0].exp(),
+            raw.scale[1].exp(),
+            raw.scale[2].exp(),
+        ]
+    };
+    let alpha = match raw.opacity_linear {
+        Some(v) => v,
+        None => {
+            if activated {
+                raw.opacity
+            } else {
+                sigmoid(raw.opacity)
+            }
+        }
+    };
+    (
+        raw.position,
+        raw.rotation,
+        scale,
+        [
+            0.5 + raw.dc[0] * SH_C0,
+            0.5 + raw.dc[1] * SH_C0,
+            0.5 + raw.dc[2] * SH_C0,
+            alpha,
+        ],
+    )
+}
+
+/// calcAabb: position +- 2*max scale (exp unless activated),
+/// non-finite splats skipped, predicate optional. Returns
+/// None when nothing qualifies (upstream leaves result).
+pub fn calc_aabb(
+    splats: &[RawSplat],
+    activated: bool,
+    pred: Option<&[bool]>,
+) -> Option<([f64; 3], [f64; 3])> {
+    let mut min = [0.0; 3];
+    let mut max = [0.0; 3];
+    let mut first = true;
+    for (i, s) in splats.iter().enumerate() {
+        if let Some(p) = pred {
+            if !p[i] {
+                continue;
+            }
+        }
+        let scale = s.scale[0].max(s.scale[1].max(s.scale[2]));
+        if !s.position.iter().all(|v| v.is_finite()) || !scale.is_finite()
+        {
+            continue;
+        }
+        let scale_val =
+            2.0 * if activated { scale } else { scale.exp() };
+        if first {
+            first = false;
+            for axis in 0..3 {
+                min[axis] = s.position[axis] - scale_val;
+                max[axis] = s.position[axis] + scale_val;
+            }
+        } else {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(s.position[axis] - scale_val);
+                max[axis] = max[axis].max(s.position[axis] + scale_val);
+            }
+        }
+    }
+    if first {
+        None
+    } else {
+        Some((min, max))
+    }
+}
+
+/// calcFocalPoint: scale-weighted centroid, weight
+/// 1/(1+maxScale). Empty/non-finite set fails loud instead of
+/// upstream divide-by-zero NaN.
+pub fn calc_focal_point(
+    splats: &[RawSplat],
+    activated: bool,
+) -> PcExtResult<[f64; 3]> {
+    let mut result = [0.0; 3];
+    let mut sum = 0.0;
+    for s in splats {
+        if !s.position.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let max_scale = s.scale[0].max(s.scale[1].max(s.scale[2]));
+        let weight = 1.0
+            / (1.0
+                + if activated {
+                    max_scale
+                } else {
+                    max_scale.exp()
+                });
+        for axis in 0..3 {
+            result[axis] += s.position[axis] * weight;
+        }
+        sum += weight;
+    }
+    if sum == 0.0 {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext gsplat: focal point of empty set",
+        ));
+    }
+    Ok([result[0] / sum, result[1] / sum, result[2] / sum])
+}
+
+/// shBands from consecutive f_rest_N count: 9/24/45/72 ->
+/// 1/2/3/4, anything else 0.
+pub fn sh_bands(num_rest_props: usize) -> usize {
+    match num_rest_props {
+        9 => 1,
+        24 => 2,
+        45 => 3,
+        72 => 4,
+        _ => 0,
+    }
+}
+
+fn part1_by2(mut x: u32) -> u32 {
+    x &= 0x0000_03ff;
+    x = (x ^ (x << 16)) & 0xff00_00ff;
+    x = (x ^ (x << 8)) & 0x0300_f00f;
+    x = (x ^ (x << 4)) & 0x030c_30c3;
+    x = (x ^ (x << 2)) & 0x0924_9249;
+    x
+}
+
+pub fn encode_morton3(x: u32, y: u32, z: u32) -> u32 {
+    (part1_by2(z) << 2) + (part1_by2(y) << 1) + part1_by2(x)
+}
+
+/// calcMortonOrder: 10-bit quantized positions, stable within
+/// equal codes (insertion order preserved).
+pub fn morton_order(centers: &[[f64; 3]]) -> Vec<usize> {
+    if centers.is_empty() {
+        return Vec::new();
+    }
+    let mut min = centers[0];
+    let mut max = centers[0];
+    for c in centers {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(c[axis]);
+            max[axis] = max[axis].max(c[axis]);
+        }
+    }
+    let mut size = [0.0; 3];
+    for axis in 0..3 {
+        size[axis] = if min[axis] == max[axis] {
+            0.0
+        } else {
+            1024.0 / (max[axis] - min[axis])
+        };
+    }
+    let mut coded: Vec<(u32, usize)> = centers
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let q = |axis: usize| {
+                (((c[axis] - min[axis]) * size[axis]).floor() as i64)
+                    .min(1023)
+                    .max(0) as u32
+            };
+            (encode_morton3(q(0), q(1), q(2)), i)
+        })
+        .collect();
+    coded.sort_by_key(|(code, _)| *code);
+    coded.iter().map(|(_, i)| *i).collect()
+}
+
+/// reorder: result[i] = data[order[i]].
+pub fn reorder<T: Copy>(data: &[T], order: &[usize]) -> Vec<T> {
+    order.iter().map(|i| data[*i]).collect()
+}
+
+fn unpack_unorm(value: u32, bits: u32) -> f64 {
+    let t = (1u32 << bits) - 1;
+    (value & t) as f64 / t as f64
+}
+
+pub fn unpack_111011(value: u32) -> [f64; 3] {
+    [
+        unpack_unorm(value >> 21, 11),
+        unpack_unorm(value >> 11, 10),
+        unpack_unorm(value, 11),
+    ]
+}
+
+pub fn unpack_8888(value: u32) -> [f64; 4] {
+    [
+        unpack_unorm(value >> 24, 8),
+        unpack_unorm(value >> 16, 8),
+        unpack_unorm(value >> 8, 8),
+        unpack_unorm(value, 8),
+    ]
+}
+
+/// 2/10/10/10 quaternion: largest component reconstructed.
+pub fn unpack_rotation(value: u32) -> [f64; 4] {
+    let norm = std::f64::consts::SQRT_2;
+    let a = (unpack_unorm(value >> 20, 10) - 0.5) * norm;
+    let b = (unpack_unorm(value >> 10, 10) - 0.5) * norm;
+    let c = (unpack_unorm(value, 10) - 0.5) * norm;
+    let m = (1.0 - (a * a + b * b + c * c)).max(0.0).sqrt();
+    match value >> 30 {
+        0 => [a, b, c, m],
+        1 => [m, b, c, a],
+        2 => [b, m, c, a],
+        _ => [b, c, m, a],
+    }
+}
+
+/// Compressed splat read: chunk of 256, chunkData layout
+/// posMin[3] posMax[3] scaleMin[3] scaleMax[3] then optional
+/// colorMin[3] colorMax[3] when chunkSize > 12.
+pub fn read_compressed_splat(
+    chunk_data: &[f64],
+    chunk_size: usize,
+    vertex_data: &[u32],
+    index: usize,
+) -> ([f64; 3], [f64; 4], [f64; 3], [f64; 4]) {
+    let ci = (index / 256) * chunk_size;
+    let lerp = |a: f64, b: f64, t: f64| a * (1.0 - t) + b * t;
+    let p = unpack_111011(vertex_data[index * 4]);
+    let position = [
+        lerp(chunk_data[ci], chunk_data[ci + 3], p[0]),
+        lerp(chunk_data[ci + 1], chunk_data[ci + 4], p[1]),
+        lerp(chunk_data[ci + 2], chunk_data[ci + 5], p[2]),
+    ];
+    let rotation = unpack_rotation(vertex_data[index * 4 + 1]);
+    let s = unpack_111011(vertex_data[index * 4 + 2]);
+    let scale = [
+        lerp(chunk_data[ci + 6], chunk_data[ci + 9], s[0]),
+        lerp(chunk_data[ci + 7], chunk_data[ci + 10], s[1]),
+        lerp(chunk_data[ci + 8], chunk_data[ci + 11], s[2]),
+    ];
+    let mut color = unpack_8888(vertex_data[index * 4 + 3]);
+    if chunk_size > 12 {
+        color[0] = lerp(chunk_data[ci + 12], chunk_data[ci + 15], color[0]);
+        color[1] = lerp(chunk_data[ci + 13], chunk_data[ci + 16], color[1]);
+        color[2] = lerp(chunk_data[ci + 14], chunk_data[ci + 17], color[2]);
+    }
+    (position, rotation, scale, color)
+}
+
+/// Compressed SH coefficient decode: byte * 8/255 - 4, zero
+/// beyond the band's coefficient count (3/8/15).
+pub fn sh_coefficient(byte: u8, k: usize, sh_bands: usize) -> f64 {
+    let coeffs = match sh_bands {
+        1 => 3,
+        2 => 8,
+        3 => 15,
+        _ => 0,
+    };
+    if k < coeffs {
+        byte as f64 * (8.0 / 255.0) - 4.0
+    } else {
+        0.0
+    }
+}
+
+/// Compressed calcAabb from chunk bounds + exp(max scale).
+pub fn compressed_aabb(
+    chunk_data: &[f64],
+    chunk_size: usize,
+    num_chunks: usize,
+) -> Option<([f64; 3], [f64; 3])> {
+    if num_chunks == 0 {
+        return None;
+    }
+    let mut min = [0.0; 3];
+    let mut max = [0.0; 3];
+    for i in 0..num_chunks {
+        let off = i * chunk_size;
+        let s = chunk_data[off + 9]
+            .max(chunk_data[off + 10].max(chunk_data[off + 11]))
+            .exp();
+        for axis in 0..3 {
+            let lo = chunk_data[off + axis] - s;
+            let hi = chunk_data[off + 3 + axis] + s;
+            if i == 0 {
+                min[axis] = lo;
+                max[axis] = hi;
+            } else {
+                min[axis] = min[axis].min(lo);
+                max[axis] = max[axis].max(hi);
+            }
+        }
+    }
+    Some((min, max))
+}
+
+/// Format stream descriptor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamDesc {
+    pub name: &'static str,
+    pub format: i64,
+    pub storage: i64,
+}
+
+pub fn default_format_streams() -> Vec<StreamDesc> {
+    vec![
+        StreamDesc { name: "dataColor", format: PIXELFORMAT_RGBA16F, storage: GSPLAT_STREAM_RESOURCE },
+        StreamDesc { name: "dataCenter", format: PIXELFORMAT_RGBA32F, storage: GSPLAT_STREAM_RESOURCE },
+        StreamDesc { name: "dataScale", format: PIXELFORMAT_RGBA16F, storage: GSPLAT_STREAM_RESOURCE },
+        StreamDesc { name: "dataRotation", format: PIXELFORMAT_RGBA16F, storage: GSPLAT_STREAM_RESOURCE },
+    ]
+}
+
+pub fn simple_format_streams() -> Vec<StreamDesc> {
+    vec![
+        StreamDesc { name: "dataCenter", format: PIXELFORMAT_RGBA32F, storage: GSPLAT_STREAM_RESOURCE },
+        StreamDesc { name: "dataColor", format: PIXELFORMAT_RGBA16F, storage: GSPLAT_STREAM_RESOURCE },
+    ]
+}
+
+/// serializeStreams: name:format:storage joined by commas.
+pub fn serialize_streams(streams: &[StreamDesc]) -> String {
+    streams
+        .iter()
+        .map(|s| format!("{}:{}:{}", s.name, s.format, s.storage))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// GSplatFormat stream registry: base + extra, duplicate extra
+/// names ignored (error upstream), removal only when allowed.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct GsplatFormat {
+    pub streams: Vec<StreamDesc>,
+    pub extra_streams: Vec<StreamDesc>,
+    pub extra_version: u64,
+    pub allow_stream_removal: bool,
+}
+
+impl GsplatFormat {
+    pub fn new(streams: Vec<StreamDesc>) -> GsplatFormat {
+        GsplatFormat {
+            streams,
+            extra_streams: Vec::new(),
+            extra_version: 0,
+            allow_stream_removal: false,
+        }
+    }
+
+    pub fn get_stream(&self, name: &str) -> Option<StreamDesc> {
+        self.streams
+            .iter()
+            .chain(self.extra_streams.iter())
+            .find(|s| s.name == name)
+            .copied()
+    }
+
+    pub fn add_extra_streams(&mut self, streams: &[StreamDesc]) -> usize {
+        let mut added = 0;
+        for s in streams {
+            if self.get_stream(s.name).is_some() {
+                continue;
+            }
+            self.extra_streams.push(*s);
+            added += 1;
+        }
+        if added > 0 {
+            self.extra_version += 1;
+        }
+        added
+    }
+
+    pub fn remove_extra_streams(
+        &mut self,
+        names: &[&str],
+    ) -> PcExtResult<usize> {
+        if !self.allow_stream_removal {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext gsplat: stream removal only on work buffer formats",
+            ));
+        }
+        let before = self.extra_streams.len();
+        self.extra_streams.retain(|s| !names.contains(&s.name));
+        let removed = before - self.extra_streams.len();
+        if removed > 0 {
+            self.extra_version += 1;
+        }
+        Ok(removed)
+    }
+
+    pub fn resource_streams(&self) -> Vec<StreamDesc> {
+        self.streams
+            .iter()
+            .chain(self.extra_streams.iter())
+            .filter(|s| s.storage != GSPLAT_STREAM_INSTANCE)
+            .copied()
+            .collect()
+    }
+
+    pub fn instance_streams(&self) -> Vec<StreamDesc> {
+        self.extra_streams
+            .iter()
+            .filter(|s| s.storage == GSPLAT_STREAM_INSTANCE)
+            .copied()
+            .collect()
+    }
+}
+
+/// TextureUtils.calcTextureSize: ceil sqrt width (rounded up
+/// to widthMultiple), ceil height.
+pub fn calc_texture_size(count: usize, width_multiple: usize) -> (usize, usize) {
+    let mut width = (count as f64).sqrt().ceil() as usize;
+    if width_multiple > 1 {
+        width = width.div_ceil(width_multiple) * width_multiple;
+    }
+    if width == 0 {
+        return (0, 0);
+    }
+    (width, count.div_ceil(width))
+}
+
+/// Sort worker camera-move gate: all components within
+/// epsilon and not forced -> skip.
+pub fn sort_should_skip(
+    force: bool,
+    pos: [f64; 3],
+    dir: [f64; 3],
+    last_pos: [f64; 3],
+    last_dir: [f64; 3],
+) -> bool {
+    !force
+        && (0..3).all(|i| (pos[i] - last_pos[i]).abs() < SORT_EPSILON)
+        && (0..3).all(|i| (dir[i] - last_dir[i]).abs() < SORT_EPSILON)
+}
+
+/// Sort worker core: histogram-distributed counting sort by
+/// projected distance (far first), returning (order, count of
+/// splats in front of camera). Chunks are center+radius for
+/// the histogram; bounds give the distance range.
+pub fn sort_splats(
+    centers: &[[f64; 3]],
+    chunks: &[([f64; 3], f64)],
+    bound_min: [f64; 3],
+    bound_max: [f64; 3],
+    camera_pos: [f64; 3],
+    camera_dir: [f64; 3],
+    mapping: Option<&[usize]>,
+) -> (Vec<usize>, usize) {
+    let n = centers.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let (dx, dy, dz) = (camera_dir[0], camera_dir[1], camera_dir[2]);
+    let mut min_dist = f64::INFINITY;
+    let mut max_dist = f64::NEG_INFINITY;
+    for i in 0..8 {
+        let x = if i & 1 != 0 { bound_min[0] } else { bound_max[0] };
+        let y = if i & 2 != 0 { bound_min[1] } else { bound_max[1] };
+        let z = if i & 4 != 0 { bound_min[2] } else { bound_max[2] };
+        let d = x * dx + y * dy + z * dz;
+        min_dist = min_dist.min(d);
+        max_dist = max_dist.max(d);
+    }
+    let compare_bits = ((n as f64 / 4.0).log2().round() as i64)
+        .max(10)
+        .min(20) as u32;
+    let bucket_count = (1usize << compare_bits) + 1;
+    let mut distances = vec![0usize; n];
+    let mut count_buffer = vec![0usize; bucket_count];
+    let range = max_dist - min_dist;
+    if range < 1e-6 {
+        count_buffer[0] = n;
+    } else {
+        let mut bin_count = [0usize; SORT_NUM_BINS];
+        for (center, r) in chunks {
+            let d = center[0] * dx + center[1] * dy + center[2] * dz
+                - min_dist;
+            let bin_min =
+                ((d - r) * SORT_NUM_BINS as f64 / range).floor() as i64;
+            let bin_max =
+                ((d + r) * SORT_NUM_BINS as f64 / range).ceil() as i64;
+            let lo = bin_min.max(0) as usize;
+            let hi = bin_max.min(SORT_NUM_BINS as i64) as usize;
+            for bin in bin_count.iter_mut().take(hi).skip(lo) {
+                *bin += 1;
+            }
+        }
+        let bin_total: usize = bin_count.iter().sum();
+        let mut bin_divider = [0usize; SORT_NUM_BINS];
+        let mut bin_base = [0usize; SORT_NUM_BINS];
+        for i in 0..SORT_NUM_BINS {
+            bin_divider[i] = if bin_total > 0 {
+                (bin_count[i] as f64 / bin_total as f64
+                    * bucket_count as f64) as usize
+            } else {
+                0
+            };
+        }
+        for i in 1..SORT_NUM_BINS {
+            bin_base[i] = bin_base[i - 1] + bin_divider[i - 1];
+        }
+        let bin_range = range / SORT_NUM_BINS as f64;
+        for (i, c) in centers.iter().enumerate() {
+            let d = (c[0] * dx + c[1] * dy + c[2] * dz - min_dist)
+                / bin_range;
+            let bin = (d as i64).max(0) as usize;
+            let bin = bin.min(SORT_NUM_BINS - 1);
+            let key = (bin_base[bin] as f64
+                + bin_divider[bin] as f64 * (d - bin as f64))
+                as usize;
+            let key = key.min(bucket_count - 1);
+            distances[i] = key;
+            count_buffer[key] += 1;
+        }
+    }
+    for i in 1..bucket_count {
+        count_buffer[i] += count_buffer[i - 1];
+    }
+    let mut order = vec![0usize; n];
+    for i in 0..n {
+        count_buffer[distances[i]] -= 1;
+        order[count_buffer[distances[i]]] = i;
+    }
+    // count in front of camera (dist >= 0 tail excluded)
+    let camera_dist =
+        camera_pos[0] * dx + camera_pos[1] * dy + camera_pos[2] * dz;
+    let dist_of = |idx: usize| {
+        let c = centers[order[idx]];
+        c[0] * dx + c[1] * dy + c[2] * dz - camera_dist
+    };
+    let count = if dist_of(n - 1) >= 0.0 {
+        // binary search first index with dist >= 0 in far-first
+        // order (distances descending-ish); upstream searches
+        // with compare -dist
+        let (mut lo, mut hi) = (0i64, n as i64 - 1);
+        let mut result = n as i64;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            if dist_of(mid as usize) >= 0.0 {
+                result = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        (result as usize).min(n)
+    } else {
+        n
+    };
+    if let Some(map) = mapping {
+        for o in order.iter_mut() {
+            *o = map[*o];
+        }
+    }
+    (order, count)
+}
