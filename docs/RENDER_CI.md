@@ -91,7 +91,7 @@
   | fog / fog_volumes | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无 fog inscatter/SSS（fog 类重做 2026-12-30，docs/FOG_CALIBRATION.md 重做节；preview traced 登记同表） |
   | spherical_area_lights | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 只有针尖高光、无镜面盘（半径递增看不见） |
   | scrolling_fog | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 只有雾消光、无 inscatter（近黑无雾霾）；2026-12-31 协调收尾补 workflow case（此前 tools 注册表有、workflow 缺，Action 会以 --fast 渲） |
-  | pan_orbit_camera_cad / pan_orbit_camera_custom_input_plugin | traced `--no-fast --spp 8` | traced `--spp 8` | `--fast` denoise 在 PlaneEngine 叶片留白方块（线7 批3 实测）；2026-12-31 协调收尾注册（.humanoc/main.rt 头注 + tools 注册表 + workflow + 本表四处同步） |
+  | pan_orbit_camera_cad / pan_orbit_camera_custom_input_plugin / pan_orbit_camera_minimal | traced `--no-fast --spp 8` | traced `--spp 8` | `--fast` denoise 在 PlaneEngine 叶片留白方块（线7 批3 实测）；minimal `--fast` 金属发动机近黑、env stand-in 需 traced 反弹（线3 2026-12-31 实测注册四处同步） |
   | 其余全部 | `--fast`（缺省） | `--fast` | 既有口径不变 |
 
   形态注：`build_example.ml` 的 `--spp` 本身即关 fast，

@@ -53,9 +53,9 @@ ground=false
 background=0,0,0
 camera=-2.5,-9,4.5:0,0,0:45
 light=point:4,-4,8:1,1,1:1002:0
-light=area:-2,-8,6:0,0,1:1,1,1:180:8,5
-part=cube_red:cube_red.glb:plastic:0.973,0.443,0.443
-part=cube_sky:cube_sky.glb:plastic:0.220,0.741,0.973
+light=area:-2,-8,6:0,0,1:1,1,1:380:8,5
+part=cube_red:cube_red.glb:matte:0.973,0.443,0.443
+part=cube_sky:cube_sky.glb:matte:0.220,0.741,0.973
 part=base:base.glb:matte:1,1,1
 |}
 

@@ -20,6 +20,7 @@
    Parts are GLB via tools/hb_geometry.ml (hb_geometry); cwd = this directory. *)
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -146,13 +147,113 @@ light=area:2,-5,4:0,0,0:1,1,1:550:7,5
 light=sun:-0.35,0.3,-0.89:1,1,1:1.2
 background=0.169,0.173,0.184:1.7
 part=cube:cube.glb:matte:1,1,1
-texture=cube;file=generic-rpg-tile19.png;tscale=1
+texture=cube;file=atlas.png;tscale=1;uv=true
 |}
+
+(* Decode one 16x16 RGBA8 tile PNG to RGB bytes (alpha
+   dropped: upstream tiles are opaque). Chunk walk +
+   Png_palette.inflate_zlib + PNG unfilter (bpp=4). *)
+let decode_tile path =
+  let s = Png_palette.read_file path in
+  let idat = Buffer.create 512 in
+  let pos = ref 8 in
+  while !pos + 8 <= String.length s do
+    let len = Png_palette.be32 s !pos in
+    let typ = String.sub s (!pos + 4) 4 in
+    if typ = "IDAT" then
+      Buffer.add_substring idat s (!pos + 8) len;
+    pos := !pos + 12 + len
+  done;
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let stride = 16 * 4 in
+  if String.length raw <> 16 * (stride + 1) then
+    failwith ("tile decode size: " ^ path);
+  let px = Bytes.make (16 * stride) '\000' in
+  for y = 0 to 15 do
+    let f = Char.code raw.[y * (stride + 1)] in
+    for i = 0 to stride - 1 do
+      let a = if i >= 4 then Char.code (Bytes.get px (y * stride + i - 4)) else 0 in
+      let b = if y > 0 then Char.code (Bytes.get px ((y - 1) * stride + i)) else 0 in
+      let c =
+        if y > 0 && i >= 4 then
+          Char.code (Bytes.get px ((y - 1) * stride + i - 4))
+        else 0 in
+      let v = Char.code raw.[y * (stride + 1) + 1 + i] in
+      let r =
+        match f with
+        | 0 -> v
+        | 1 -> v + a
+        | 2 -> v + b
+        | 3 -> v + (a + b) / 2
+        | 4 ->
+            let p = a + b - c in
+            let pa = abs (p - a) and pb = abs (p - b)
+            and pc = abs (p - c) in
+            v + (if pa <= pb && pa <= pc then a
+                 else if pb <= pc then b else c)
+        | _ -> failwith "tile decode filter" in
+      Bytes.set px (y * stride + i) (Char.chr (r land 0xFF))
+    done
+  done;
+  px
+
+(* line3 redo 2026-12-31: all 16 TRUE tiles (pinned fetch
+   size+md5) composed into atlas.png in TILE_ID order,
+   cell (x,y) = tile_ids.(y*4+x) as the wesl fragment
+   picks index=coords.y*4+coords.x; 4x nearest upscale
+   keeps the pixel-art look under bob filtering. Atlas
+   rows are written bottom-row-first in image space so
+   bob's uv=true vertical flip lands TILE_ID row 0 at
+   uv y in [0,0.25) like upstream. *)
+let tiles =
+  [ ("generic-rpg-tile19.png", 283, "d2c66af2fdeb7a139a0c351dd5fa28ad");
+    ("generic-rpg-tile23.png", 232, "0640f9daa20a9f7bcc2e5d9d8bfd15e9");
+    ("generic-rpg-tile04.png", 242, "67b19087f7e748ece8616e213f2f8120");
+    ("generic-rpg-tile33.png", 290, "5d6e9f6809b4fe626179c78f2a6841c5");
+    ("generic-rpg-tile12.png", 227, "98c675d5d73f8bb9fba801a7e197a81c");
+    ("generic-rpg-tile69.png", 214, "6fccfd41682d3978e9206f0495d42002");
+    ("generic-rpg-tile30.png", 114, "a7558d7c5074c4bae71d2244e587098a");
+    ("generic-rpg-tile48.png", 230, "4601831a6a26c8ea7fc0c941ce3bc2cc");
+    ("generic-rpg-tile10.png", 264, "231090b8649a08d268cb5bccf0f30734");
+    ("generic-rpg-tile65.png", 183, "35da4c2d1e866b45448acd784b4996c9");
+    ("generic-rpg-tile40.png", 142, "ecd2ab26e1aca24a55219cf2e6de1225");
+    ("generic-rpg-tile47.png", 237, "74b652938354c7e9e1c7777a6fd25f30");
+    ("generic-rpg-tile57.png", 316, "d134c6ff2a8edad01ea97fa29e25909d");
+    ("generic-rpg-tile41.png", 264, "c56712635382fae3c0f405fe74308066");
+    ("generic-rpg-tile44.png", 260, "dbc2e213c6d5b43d46d3a50ecbd3bb2d");
+    ("generic-rpg-tile46.png", 241, "416d629e41e74e0a914014b701b5da36") ]
+
+let write_atlas () =
+  Bevy_asset.fetch "assets/textures/rpg/tiles" tiles;
+  let decoded =
+    Array.of_list
+      (List.map (fun (n, _, _) -> decode_tile (Filename.concat dir n))
+         tiles) in
+  let raw = Bytes.make (256 * 256 * 3) '\000' in
+  for cell = 0 to 15 do
+    let cx = cell mod 4 and cy = cell / 4 in
+    let px = decoded.(cell) in
+    for y = 0 to 63 do
+      for x = 0 to 63 do
+        let sx = x / 4 and sy = y / 4 in
+        (* image row: cell row cy flipped (see above), tile
+           rows kept top-down inside the cell *)
+        let iy = (3 - cy) * 64 + y in
+        let dst = (iy * 256 + cx * 64 + x) * 3 in
+        let src = (sy * 16 + sx) * 4 in
+        Bytes.set raw dst (Bytes.get px src);
+        Bytes.set raw (dst + 1) (Bytes.get px (src + 1));
+        Bytes.set raw (dst + 2) (Bytes.get px (src + 2))
+      done
+    done
+  done;
+  Png_palette.write_png_rgb8 (Filename.concat dir "atlas.png")
+    256 256 (Bytes.to_string raw)
 
 let () =
   Hb_geometry.box_scene (Filename.concat dir "cube.glb") (0., 0., 0.)
     (1., 1., 1.) 0.;
-  Bevy_asset.fetch "assets/textures/rpg/tiles" [ ("generic-rpg-tile19.png", 283, "d2c66af2fdeb7a139a0c351dd5fa28ad") ];
+  write_atlas ();
   let oc =
     open_out
       (Filename.concat dir

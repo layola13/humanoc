@@ -286,6 +286,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [scrolling_fog](../examples/scrolling_fog/) | 只有雾消光、无 inscatter（近黑无雾霾） | `--spp 2` | traced 854×480 spp2 图已本地重渲（2026-12-31 线8 重做后协调收尾补图）；150 帧视频 verify 交 Action，workflow case 同轮补齐 |
 | [pan_orbit_camera_cad](../examples/pan_orbit_camera_cad/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
 | [pan_orbit_camera_custom_input_plugin](../examples/pan_orbit_camera_custom_input_plugin/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
+| [pan_orbit_camera_minimal](../examples/pan_orbit_camera_minimal/) | `--fast` 金属发动机近黑（env stand-in 需 traced 反弹） | `--spp 8` | traced spp8 预览（线3 2026-12-31）；150 帧视频 verify 交 Action |
 
 重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
 不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：
