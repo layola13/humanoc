@@ -16,11 +16,24 @@ preview/画廊/相似度台账/verify，帧文件标注 fast 非验收。
    y=plane_y 镜像（proper rotation，winding/culling 与
    主相机同形，不用镜像几何），半分辨率渲全部 draw
    **除地板自身**（layer 排除），push-constant 相机位 =
-   镜像 eye，view 相关着色是反射相机自己的。
-2. **HDR + mip**：镜像渲染 unpresent 成 linear HDR，
-   CPU 建全 mip 链（427×240 → 9 级，linear 空间 2×2
-   box），RGBA16F 逐级上传，linear+mipmap-linear
-   sampler 三线性采样。
+   镜像 eye，view 相关着色是反射相机自己的。投影带
+   **oblique 近平面**（Lengyel 形，近平面=地板平面），
+   平面下几何硬件裁剪、不漏入 map；纹理矩阵仍 plain
+   bias·P·V 投影形。
+2. **真 RGBA16F RT + mip**（2026-12-31 本线优化）：
+   镜像渲染经 fog-MRT package fragment 直写 linear
+   HDR L_surf（无 exposure/tonemap、无 presented
+   RGBA8 量化）进 mip 链 RGBA16F render target
+   （427×240 → 9 级，linear blit 生成），该 RT 的
+   view **直绑** composite 的 planarReflectionMap
+   （render-target-as-texture，map 不经 CPU 上传）；
+   level0 回读仅供 CPU mirror 判读与 HDR 统计
+   （max/>1 像素数，presented 源陈述不了的范围）。
+   analytic fog stated 旗在反射 uniform 副本清除
+   （fog 只在主帧一次；保留 stated 实测更暗：
+   env0.25 map mean luma 0.0275 vs 0.0303、橙色
+   173 vs 269px，welcome fog 把 cube 倒影衰减向
+   暗 fog 色）。
 3. **每帧赋 floor 材质**：`FloorPlanarMaterial`
    （`crates/hb_gpu/src/planar_reflection.rt`）
    planarReflectionMap（上条 HDR mip 图）+
@@ -64,6 +77,23 @@ build/ 内派生工程导出：几何/相机/灯位/地板材质
 | 默认（env 1） | 267401/409920（65.23%） | 202232/267401 | 4.25B | 50869 | (36.1,39.5,43.1) vs (31.8,35.5,38.6) | 23 vs 0 |
 | env 0.25（welcome 声明值） | 267401/409920 | 212761/267401 | 4.26B | 69691 | (12.9,14.9,16.4) vs (8.9,10.8,11.7) | **528 vs 0** |
 
+上表为 env IBL 落地前口径。HDR RT 优化同包同机
+before/after（env IBL 落地后基线，2026-12-31）：
+
+| 口径 | map HDR 统计 | changed | mean delta | delta≥2 | 地板 luma vs 主帧 | 橙色地板像素 vs 主帧 |
+|---|---|---|---|---|---|---|
+| env 0.25 before（presented RGBA8 unpresent） | —（8-bit 量化） | 206353 | 1.11B | 66744 | 10.43 vs 9.51 | 175 vs 0 |
+| env 0.25 after（真 RGBA16F RT+oblique） | max 53.844、mean luma 0.03033、>1 共 449/102480px | 162424 | **1.27B** | 37171 | **10.84** vs 9.51 | **269 vs 0（+54%）** |
+| env 1 before | — | 197904 | 1.48B | 59493 | 32.37 vs 31.50 | 0 vs 0 |
+| env 1 after | max 54.000、mean luma 0.04077、>1 共 861px | 136859 | **1.64B** | 40801 | **33.17** vs 31.50 | **5 vs 0** |
+
+changed/delta≥2 下降是真 HDR 背景不再被 presented
+fog/量化抬亮（全地板微动减少），结构像素（橙色、
+mean delta、地板 luma）上升；非地板移动 0、CPU
+mirror err 0.017B/bad 319（env0.25，blit mip vs CPU
+box 形差）、composite 复跑逐字节一致、--planar-floor
+别名逐字节同帧。
+
 橙色像素口径：R≥24 且 2R≥3G 且 G≥B（cube 渐变
 #ffab45→#f06530 色系 present 后形）。非地板移动 0、
 CPU mirror mean err 0.001–0.002B / bad 0、composite
@@ -72,12 +102,11 @@ CPU mirror mean err 0.001–0.002B / bad 0、composite
 `build/gpu-welcome-planar-fast.ppm` +
 同名 `.png` 带 FAST 非验收标注，供拼图；生成物不进仓）。
 
-负向：无 ICD BLOCKED exit 3；无反射地板包
-`--planar-floor` 大声失败 exit 1、默认帧正常出帧
-（package frame）；`--fog --planar-floor` 互斥 exit 2；
-selftest 640 checks ok（本线 +13：镜像相机、投影
-恒等式、mip/gloss lod、f16、HDR 链、CPU composite
-橙色、uniform 布局、SPIR-V pin）。
+负向：无 ICD BLOCKED exit 3；`--fog --planar-floor`
+互斥 exit 2；HDR 门（map >1 像素 <10 或 max≤1 大声
+失败，防静默回退 presented 量化）；selftest 643
+checks ok（本轮 +2：welcome 镜像 view oblique
+上/面/下符号、RGBA16F HDR 链解码+统计+尺寸拒）。
 
 ## 残余（如实登记，不假修）
 
@@ -85,16 +114,15 @@ selftest 640 checks ok（本线 +13：镜像相机、投影
   traced（env/area/exposure 校准归他线）；倒影随之偏暗，
   env 1 口径橙色像素仅 23。cube 亮度修好后倒影自动跟上，
   本线不偷改曝光/灯光校准。
-- reflection map 源是包 draw 的 presented RGBA8 回读
-  unpresent 成 HDR，动态范围 8-bit 量化；真 RGBA16F
-  render-target 直绑（package MRT linear 写）待
-  render-target-as-texture 链接入本 crate。map 本体、
-  mip 链、混合均为 linear HDR，present 只一次。
-- 无 oblique clip 平面：平面下几何（welcome 无；地板
-  draw 已排除）会漏入 map。car 双 slab 组归线5
-  planar_main（fragment 形），本线路由只认恰一个候选，
-  多候选包走普通 package frame 不冒充。
+- ~~reflection map 源 presented RGBA8 量化~~ 已修：
+  真 RGBA16F RT 直绑 + oblique clip（上）。仍
+  presented 量化的是 composite 的 main-HDR 地板
+  diffuse 基底（主帧回读 unpresent），specular 项
+  已真 HDR；主帧 MRT HDR 直绑待后续。
+- car 双 slab 组归线5 planar_main（fragment 形），
+  本线路由只认恰一个候选，多候选包走普通 package
+  frame 不冒充。
 - mask 仍是 mutation 渲染非 MRT material-id；
-  主/mask/map 经回读+上传进 composite，非 render
-  target 直绑；`--fog` 与 planar 未合链（互斥大声失败）。
+  主/mask 经回读+上传进 composite（map 已 RT 直绑）；
+  `--fog` 与 planar 未合链（互斥大声失败）。
 - 真 GPU 帧时未验（SwiftShader CPU 证据不报 fps）。

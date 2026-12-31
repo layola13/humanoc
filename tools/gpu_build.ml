@@ -149,6 +149,11 @@ let build_crate (name, root, deps, is_lib) =
                "planar_main_setup.rt";
                "planar_main_frame.rt";
                "planar_main_selftest.rt";
+               "planar_reflection.rt";
+               "planar_reflection_spirv.rt";
+               "planar_reflection_composite.rt";
+               "planar_reflection_frame.rt";
+               "planar_reflection_hdr.rt";
                "scene_package.rt"; "scene_env.rt"; "scene_glb.rt";
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";

@@ -9,18 +9,19 @@
 //   2. mask draw: floor material mutated to magenta
 //      (planar_floor::mask_uniform, probe-form producer,
 //      registered residual);
-//   3. mirrored-camera draw at half size: camera eye /
-//      target mirrored across the floor plane, every
-//      draw except the floor itself (World layer, floor
-//      excluded), normal culling (proper rotation
-//      camera), push-constant camera = mirrored eye so
-//      view-dependent shading is the reflection
-//      camera's own;
+//   3. mirrored-camera draw at half size into a true
+//      RGBA16F render target (planar_reflection_hdr):
+//      camera eye / target mirrored across the floor
+//      plane, every draw except the floor itself (World
+//      layer, floor excluded), fog-MRT fragment writes
+//      linear HDR L_surf (no present, no 8-bit
+//      quantization), oblique near plane at the floor
+//      plane clips below-plane geometry, mip chain by
+//      linear blits;
 //   4. floor material assignment for this frame:
-//      planarReflectionMap = the mirrored render as
-//      linear HDR with a full mip chain (RGBA16F,
-//      per-level upload), planarReflectionMatrix =
-//      bias * P_refl * V_refl, gloss 0.93 -> mip lod;
+//      planarReflectionMap = that render target bound
+//      direct into the composite, planarReflectionMatrix
+//      = bias * P_refl * V_refl, gloss 0.93 -> mip lod;
 //   5. composite fullscreen pass
 //      (planar_reflection_spirv): floor pixels sample
 //      the map projectively at the gloss lod, blend in
@@ -47,9 +48,7 @@ use crate::camera::Mat4;
 use crate::fog_spirv::FOG_VERTEX_SPIRV;
 use crate::geometry::{upload_host_buffer, GeometryOutcome};
 use crate::hdr_present::{present_channel, srgb_to_linear};
-use crate::package_frame::{
-    any_double_sided, frame_draws, push_bytes,
-};
+use crate::package_frame::{any_double_sided, frame_draws};
 use crate::pipeline::err_at;
 use crate::planar_floor::{
     mask_bytes, PlanarParams, PLANAR_BLUR_TEXELS,
@@ -57,11 +56,11 @@ use crate::planar_floor::{
     PLANAR_STRENGTH,
 };
 use crate::planar_reflection::{
-    assign_floor_material, build_hdr_mip_chain,
-    cpu_composite_hdr, detect_reflective_floor,
-    measure_reflection, mirrored_camera,
+    assign_floor_material, cpu_composite_hdr,
+    detect_reflective_floor, measure_reflection,
     pack_reflection_uniform, ReflectiveFloor,
 };
+use crate::planar_reflection_hdr::render_hdr_reflection_map;
 use crate::planar_reflection_composite::{
     composite_inner, ReflectionComposite,
 };
@@ -78,7 +77,7 @@ use crate::scene_frame::{
     submit_frame,
 };
 use crate::scene_setup::{
-    setup_package, FrameDraw, SceneHandles, CULL_MODE_BACK,
+    setup_package, SceneHandles, CULL_MODE_BACK,
 };
 use crate::shader::validate_spirv;
 use crate::sys::*;
@@ -523,95 +522,26 @@ unsafe fn render_reflection(
         width * height,
         mask_count as f64 / (width * height) as f64
     );
-    // 3. Mirrored-camera draw: World layer, floor
-    // excluded, half resolution.
-    let refl_camera =
-        mirrored_camera(&consumed.camera, floor.plane_y);
-    println!(
-        "gpu: planar reflection camera eye ({:.3},{:.3},\
-         {:.3}) -> target ({:.3},{:.3},{:.3}) (main eye \
-         ({:.3},{:.3},{:.3}), plane_y {:.4})",
-        refl_camera.eye.0,
-        refl_camera.eye.1,
-        refl_camera.eye.2,
-        refl_camera.target.0,
-        refl_camera.target.1,
-        refl_camera.target.2,
-        consumed.camera.eye.0,
-        consumed.camera.eye.1,
-        consumed.camera.eye.2,
-        floor.plane_y
-    );
-    let mut refl_handles = SceneHandles::new();
-    if let Err(outcome) = setup_package(
-        device,
-        family,
-        type_flags,
-        map_width,
-        map_height,
-        consumed,
-        cull_mode,
-        &mut refl_handles,
-    ) {
-        refl_handles.destroy(device);
-        return outcome;
-    }
-    let aspect = map_width as f64 / map_height as f64;
-    let mvp_bytes = match refl_camera
-        .uniform_bytes(aspect, &Mat4::identity())
-    {
-        Ok(b) => b,
-        Err(e) => {
-            refl_handles.destroy(device);
-            return ProbeOutcome::Err(e);
-        }
-    };
-    if let Err(outcome) = rewrite_buffer(
-        device,
-        refl_handles.uniform_memory,
-        refl_handles.uniform_flags,
-        &mvp_bytes,
-    ) {
-        refl_handles.destroy(device);
-        return outcome;
-    }
-    let mut refl_draws: Vec<FrameDraw> = Vec::new();
-    let mut d = 0usize;
-    while d < consumed.draws.len() {
-        if d != floor.draw_index {
-            refl_draws.push(FrameDraw {
-                range: consumed.draws[d].range,
-                push: Some(push_bytes(
-                    consumed.draws[d].material_index,
-                    refl_camera.eye,
-                )),
-            });
-        }
-        d += 1;
-    }
-    let refl_pixels = match submit_frame(
-        device,
-        queue,
-        &refl_handles,
-        map_width,
-        map_height,
-        clear_rgba,
-        &refl_draws,
-    ) {
-        Ok(p) => p,
-        Err(outcome) => {
-            refl_handles.destroy(device);
-            return outcome;
-        }
-    };
-    refl_handles.destroy(device);
-    println!(
-        "gpu: planar reflection map render {}x{} draws {} \
-         (World layer, floor excluded, mirrored camera)",
-        map_width,
-        map_height,
-        refl_draws.len()
-    );
+    // 3. Mirrored-camera draw into the true RGBA16F
+    // render target: World layer, floor excluded, half
+    // resolution, oblique clip (planar_reflection_hdr).
+    // The CPU chain is the level-0 readback decode,
+    // judging only; the composite binds the RT direct.
+    let (hdr_map, chain, hdr_stats) =
+        match render_hdr_reflection_map(
+            device,
+            queue,
+            family,
+            type_flags,
+            consumed,
+            floor,
+            map_width,
+            map_height,
+            cull_mode,
+        ) {
+            Ok(v) => v,
+            Err(outcome) => return outcome,
+        };
     // 4. Floor material assignment for this frame.
     let material = match assign_floor_material(
         consumed, floor, map_width, map_height,
@@ -629,15 +559,6 @@ unsafe fn render_reflection(
         material.gloss,
         material.lod
     );
-    let chain = match build_hdr_mip_chain(
-        &refl_pixels,
-        map_width,
-        map_height,
-        exposure_stops,
-    ) {
-        Ok(c) => c,
-        Err(e) => return ProbeOutcome::Err(e),
-    };
     let params = params_for(
         consumed, floor, width, height, map_width, map_height,
     );
@@ -684,13 +605,14 @@ unsafe fn render_reflection(
         &staging,
         &main_pixels,
         &mask,
-        &chain,
+        hdr_map.map.view,
         &material,
         exposure_stops,
         width,
         height,
     );
     comp.destroy(device);
+    hdr_map.destroy(device);
     staging.destroy(device);
     uniform.destroy(device);
     let out_pixels = match outcome {
@@ -726,7 +648,7 @@ unsafe fn render_reflection(
          floor {}/{} ({:.4}) changed {}/{} mean delta \
          {:.2}B delta>=2 {} floor mean rgb \
          ({:.1},{:.1},{:.1}) vs main ({:.1},{:.1},{:.1}) \
-         orange floor pixels {} vs main {} nonfloor \
+         floor luma {:.2} vs main {:.2} orange floor pixels {} vs main {} nonfloor \
          moved {} mirror err mean {:.3}B bad {}; bob \
          remains acceptance truth, fast frame is not \
          acceptance",
@@ -745,6 +667,12 @@ unsafe fn render_reflection(
         m.main_floor_mean_rgb[0],
         m.main_floor_mean_rgb[1],
         m.main_floor_mean_rgb[2],
+        0.2126 * m.floor_mean_rgb[0]
+            + 0.7152 * m.floor_mean_rgb[1]
+            + 0.0722 * m.floor_mean_rgb[2],
+        0.2126 * m.main_floor_mean_rgb[0]
+            + 0.7152 * m.main_floor_mean_rgb[1]
+            + 0.0722 * m.main_floor_mean_rgb[2],
         m.orange_floor_out,
         m.orange_floor_main,
         m.nonfloor_changed,
@@ -768,6 +696,21 @@ unsafe fn render_reflection(
              shader/mirror drift",
             m.mirror_mean_err, m.mirror_bad_pixels,
             m.total_pixels
+        ));
+    }
+    // HDR-chain gate: the map must carry linear values
+    // a presented RGBA8 source cannot state (softbox /
+    // emissive range > 1 over a real pixel population);
+    // a silent fall back to presented quantization fails
+    // here even if the floor still moves.
+    if hdr_stats.over1_pixels < 10
+        || !(hdr_stats.max_channel > 1.0)
+    {
+        return ProbeOutcome::Err(format!(
+            "gpu planar reflection: HDR map not proven              (max {:.3}, over1 {}/{} px); true RGBA16F RT              chain broken",
+            hdr_stats.max_channel,
+            hdr_stats.over1_pixels,
+            hdr_stats.total_pixels
         ));
     }
     // Reflection-presence gates: bulk floor movement

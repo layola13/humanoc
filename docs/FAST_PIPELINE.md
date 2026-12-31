@@ -52,7 +52,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 |---|---|---|---|---|
 | 1 | shadow atlas | 每灯 slot 渲染深度，PCF/螺旋单 tap 采样 | atlas | 采样契约落、生产者未落 |
 | 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑；全局 env IBL 已落（线3，§9：程序化 studio specular+diffuse、useSkybox 默认开、env_intensity/box projection，car/welcome 量化）；GGX 直射仍 Blinn 形、解析 area 高光半（rect/strip 近似） |
-| 3 | planar 反射 | 镜像相机渲 World 层（地板排除）+ HDR mip planarReflectionMap/Matrix 赋 floor 材质 gloss0.93 + Fresnel composite 并入 fast 主帧（welcome） | 半 | welcome 已真接默认主帧（线4，FAST_PLANAR_MAIN.md）：镜像相机半分辨率、HDR 9 级 mip、投影采样、橙色倒影 528px@env0.25、复跑逐字节一致；car 双 slab 线5 planar_main 已落（--planar-main） |
+| 3 | planar 反射 | 镜像相机渲 World 层（地板排除）+ HDR mip planarReflectionMap/Matrix 赋 floor 材质 gloss0.93 + Fresnel composite 并入 fast 主帧（welcome） | 半 | welcome 已真接默认主帧（线4，FAST_PLANAR_MAIN.md）：镜像相机半分辨率、真 RGBA16F RT 直绑+oblique clip、HDR 9 级 mip、投影采样、橙色倒影 269px@env0.25（env 落地后口径，presented 源基线 175）、非地板移动 0、复跑逐字节一致；car 双 slab 线5 planar_main 已落（--planar-main） |
 | 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | GPU pass 真跑（线3）：32 步+4 二分精修、thickness 拒穿、edge fade、Schlick Fresnel、5-tap roughness blur、env 回退，SwiftShader 854x480 三案例（wall-hit/sky-env/thin-reject）mirror mean err 0.000B、wall bad px 23、复跑逐字节一致；探针 G-buffer 为 CPU 上传，场景包 depth/normal 生产者链入未落，半分辨率/mask 调度未落 |
 | 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
 | 6 | 雾 raymarch | 主 pass + per-light quad + 独立 composite（FOG_CHANNEL §5） | 半 | GPU 探针链落，场景合成残余见 FOG_CHANNEL §13 |
