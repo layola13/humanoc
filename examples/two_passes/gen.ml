@@ -51,7 +51,7 @@ let project cam p =
   (dot d right /. (z *. tan_half *. aspect),
    dot d up /. (z *. tan_half))
 
-let cam1 = (-2., 2.5, 5.)
+let cam1 = (-2.3, 2.9, 5.6)
 let cam2 = (10., 10., -5.)
 
 (* Unproject NDC through cam1 onto plane 3 units ahead. *)
@@ -67,20 +67,27 @@ let unproject_d d (nx, ny) =
 
 let to_bob (x, y, z) : vec = (x, -.z, y)
 
-(* One overlay face: bevy-space polygon -> projected GLB. *)
+(* One overlay face: bevy-space polygon -> projected GLB.
+   Detail line C: thin watertight slab (front quad at d,
+   back quad at d+0.03, side walls) instead of a single
+   open quad, so verify watertight passes; screen
+   footprint unchanged. *)
 let overlay_face_d d name pts =
-  let verts =
+  let layer dd =
     List.map
       (fun p ->
-         let q = to_bob (unproject_d d (project cam2 p)) in
+         let q = to_bob (unproject_d dd (project cam2 p)) in
          (q, (0., -1., 0.)))
       pts
   in
+  let verts = layer d @ layer (d +. 0.03) in
   let tris =
-    match verts with
-    | [ _; _; _ ] -> [ (0, 1, 2) ]
-    | [ _; _; _; _ ] -> [ (0, 1, 2); (0, 2, 3) ]
-    | _ -> failwith "overlay_face: quad/tri only"
+    match pts with
+    | [ _; _; _; _ ] ->
+        [ (0, 2, 1); (0, 3, 2); (4, 5, 6); (4, 6, 7);
+          (0, 5, 4); (0, 1, 5); (1, 6, 5); (1, 2, 6);
+          (2, 7, 6); (2, 3, 7); (3, 4, 7); (3, 0, 4) ]
+    | _ -> failwith "overlay_face: quad only"
   in
   Glb.write name verts tris
 

@@ -17,7 +17,7 @@
    mask spheres (1,1.5,0.5) / (-1,1.5,0.5), blend cube
    (0,0,0.5), coverage cube (-1.5,0,0.5), opaque sphere
    (0,1.5,0.5), light (4,-4,8), camera (-2,-5,3).
-   Static frame baked at alpha = 0.65 (mid-fade): both Mask
+   Static frame baked at alpha = 0.55 (mid-fade): both Mask
    spheres are above threshold, hence fully opaque upstream.
    Blocked / approximated (static rig=none project):
    - ALPHA BLOCKED: bob project form is preset+colour only,
