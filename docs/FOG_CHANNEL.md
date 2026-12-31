@@ -1,0 +1,306 @@
+# 雾通道设计定版：确定性步进 + 屏幕空间 raymarch 混合管线
+
+2026-12-31 用户定版。本文是雾通道的**设计真相**；参数校准
+实测仍在 `docs/FOG_CALIBRATION.md`（σ 恒等、height 标高、
+background 补偿），PlayCanvas 上游实读在
+`docs/PLAYCANVAS_FOG_ANALYSIS.md`，GPU 方案对比在
+`docs/GPU_EVAL.md` §3。本文不重复三者，只定通道形态、
+数据流、接口、合成公式、性能预算与验收探针。
+
+一句话：**雾退出蒙特卡洛估计器**。表面与反射仍由 bob
+路径追踪（雾关），雾由确定性光线步进（symplect3d 形
++HG 相位）单独算 inscatter 与透射率，再按深度合成；
+实时形态是同一套步进数学的 PlayCanvas 式屏幕空间
+raymarch（半分辨率 + 每灯包围 quad + shadow atlas 单
+tap + TAA 噪声轮换 + 深度感知上采样，**非 froxel**）。
+不做真实光线追踪式体积采样：无随机散射事件、无逐样本
+阴影射线树，遮挡只查 shadow atlas / 解析遮挡。
+
+## 1. 糊的根源：蒙特卡洛方差 + 降噪
+
+bob 现行雾是路径追踪体积散射：每条相机射线以随机自由程
+采样散射事件，估计量方差 ∝ 1/spp。注册口径 spp2、预览
+spp16 下雾区（光柱、halo）信噪比最低，bob denoise 只能
+空间低通换干净，结果是**糊**而非噪：
+
+- volumetric_fog 四缝光柱投影重叠后被 denoise 再合并，
+  逐缝不分离，最后靠横肋几何偏离才分出 5 柱
+  （FOG_CALIBRATION 多光柱分离节）；denoise=false spp8
+  是纯噪点，峰形不靠它、也救不回。
+- 互反射（bounces）把暗厅洗亮、柱间谷底抬高，与方差
+  糊叠加成「雾灯不是体积」（shaft/off 1.23 → bounces=1
+  后 3.58）。
+- PlayCanvas shafts 例同理登记：bob denoise + 相位差使
+  光柱条纹分离度弱于上游 raymarch（相似度 84±5）。
+
+结论：加 spp 是线性买方差、denoise 是拿分辨率换方差，
+两者都不治本。雾的单次散射积分本身是光滑的确定性
+积分——沿射线定步长求积即可**无噪声**（误差只剩步长
+离散化，可探针定量），这正是 Bevy / PlayCanvas 实时雾
+画面干净的原因。表面 BRDF、反射、GI 的方差由 bob
+继续承担，那部分 denoise 的代价可接受且已有校准。
+
+## 2. 通道划分（定版）
+
+| 通道 | 执行者 | 算什么 | 不算什么 |
+|---|---|---|---|
+| 表面/反射 | bob 路径追踪（`fog` 不发、amount=0） | 表面辐亮度 `L_surf`、反射/折射命中辐亮度、阴影、GI（bounces 按例登记） | 任何体积散射、雾消光 |
+| 雾（离线/验收形） | symplect3d 确定性步进 | 沿主射线与反射射线的单次散射 inscatter `L_ins` + 透射率 `T`，HG 相位 | 表面着色、多重散射（ambient 项近似，见 §7） |
+| 雾（实时/预览形） | GPU 屏幕空间 raymarch（PlayCanvas 形） | 同上数学，半分辨率雾缓冲 + 上采样合成 | 同上；且不进相似度台账（GPU_EVAL §2.1 不变） |
+
+两形共用同一参数面与同一求积公式（§4），仓内算术参考
+是 `crates/hb_volumetric_fog/src/raymarch.rt`（CPU 参考，
+与 GLSL/WGSL shader 逐行同式）。离线形与实时形是
+**执行形态**之别，不是两套雾：参数、σ、g、步数口径
+单源，探针对拍（§8）。
+
+与旧口径的关系（明说，不悄悄改）：FOG_CALIBRATION /
+GPU_EVAL 旧文「bob traced 是雾形态与光度唯一验收真相」
+自本文起**只对表面通道成立**；雾通道验收真相改为
+确定性步进 + §8 探针（解析解、σ 恒等表、HG 比值、
+分柱谷深）。旧文档回填登记为待办（§9），在回填前冲突
+以本文为准。bob 仍是表面/反射唯一验收真相，GPU 帧
+仍不进台账。
+
+## 3. 数据流与接口
+
+```
+Extract environment（单源）
+  sigma, height, tint/ambient(=background 补偿色), g, albedo
+        │
+场景几何/灯 ──► bob（fog 关）──► L_surf（线性 HDR，未雾化）
+        │                              │
+        └──► 深度 d_surf（每像素场景距离，天空 = max_distance）
+        │                              │
+灯表 + shadow atlas ──► 确定性步进 ──► 雾缓冲 (L_ins, T, d)
+                                       │
+合成：L = L_surf · T + L_ins ──► tonemap/bloom（雾在 bloom 前）
+```
+
+接口契约（实现方照此接，不许各自发明）：
+
+- **参数单源**：σ = bob `fog(amount=)` 原样（消光系数
+  /m，T=exp(-σ·d) 实测 ±2%，FOG_CALIBRATION）；height
+  为标高 h，ρ(z)=σ·exp(-z/h)，无 height = 均匀；
+  ambient/tint 取 background 补偿色同一数据源；
+  albedo=σ_scat/σ_ext 默认 0.5（Bevy 0.03/0.06，bob
+  无此面，登记近似）；g 默认 0.5（Bevy 默认，PlayCanvas
+  shafts 0.6，逐例登记）。呈现参数（步数、分辨率
+  scale、jitter）不写回场景。
+- **深度**：步进终点 = 每像素场景距离 `d_surf`，钳到
+  `max_distance`；天空像素 d=max_distance，T 在该处
+  截断（成本界，不是雾墙）。深度来源见 §9 blocked：
+  bob 深度 AOV 面未验，候选为 symplect3d 自有几何
+  求交 / hb_gpu 深度缓冲，二选一须探针定版，不许用
+  颜色反推深度冒充。
+- **灯表**：方向/点/spot 全光散射为默认（对齐 bob
+  语义，GPU_EVAL §3.2）；逐光 `volumetric` 开关只作
+  调试/语义对齐 Bevy opt-in，默认开。灯功率用既有
+  998 校准值，不在雾通道另设系数。
+- **遮挡**：每步每灯只查一次 shadow atlas 单 tap
+  （方向光级联、spot 透视槽位、omni 立方体面+归一化
+  距离），无 normal offset（雾无表面法线）；tap 位置
+  按步序在半径 1 texel 螺旋上偏移（黄金角
+  2.39996 rad/步），平均阴影 texel 沿光束的挤压
+  条纹——这是 PlayCanvas 分柱干净的关键技巧，定版
+  必带。离线形可用解析遮挡（AABB/几何求交，精确
+  0/1）替代 atlas，公式其余部分逐字相同，差异登记。
+- **输出**：雾缓冲 RGBA16F，rgb=预乘 inscatter、
+  a=transmittance，附每 texel 步进深度供上采样；
+  合成在线性 HDR、tonemap/bloom 之前（光柱进 bloom，
+  对齐 PlayCanvas effect 序）。
+
+## 4. 步进与合成公式
+
+沿射线 `o + s·ω`，s∈[0, d]，定步长 Δs=d/N（或按
+光学深度自适应，§6），样本在段内固定偏移
+`jitter·Δs`（IGN 逐像素确定性偏移，§5）。每段：
+
+```
+σ_i   = ρ(z_i)                          // 标高密度
+dT    = exp(-σ_i · Δs)
+S_i   = ambient + Σ_lights  C_l · I_l · att_l(x_i)
+              · shadow_l(x_i) · p_HG(cosθ_l)
+L_ins += T · albedo · tint · S_i · (1 - dT)
+T     *= dT
+```
+
+`S_i` 段内取常数时均匀密度+常 S 精确望远镜化为解析
+解、与步数无关（raymarch.rt 已探针验）；步数只为
+shadow/height 沿射线的变化付费。T<0.005 早退。
+
+HG 相位（归一化，g 钳 [0, 0.95]）：
+
+```
+p_HG(cosθ) = (1 - g²) / (4π (1 + g² - 2g·cosθ)^(3/2))
+```
+
+cosθ = ω 与「样本→灯」方向夹角余弦。g=0.5 时
+side/back 相位比约 2.4（Bevy 语义）；bob 实测相位
+side≈back、强前向瓣——新通道按 HG 走是**有意偏离
+bob 相位、向 Bevy/PlayCanvas 对齐**，登记在案，
+不冒充 bob 等价。
+
+主射线合成（深度/透射率合成定版式）：
+
+```
+L_pixel = L_surf · T(d_surf) + L_ins(d_surf)
+```
+
+即表面辐亮度只被全程透射率衰减，inscatter 沿途累积；
+不许用 `mix(L_surf, fog_color, 1-T)` 的距离雾近似
+替代（那是 --fast 的消光-only 形态，无光柱）。
+
+### 反射光线也步进
+
+反射命中辐亮度同样穿雾。反射段起点为反射点、方向
+为反射方向、长度 d₂（到反射命中面），其雾化为：
+
+```
+L_refl_fogged = L_ins_refl(d₂) + T(d₂) · L_hit
+L_pixel = L_ins(d₁) + T(d₁) · [ 表面项 + 权重 · L_refl_fogged ]
+```
+
+即两段各自步进、透射率连乘、inscatter 按段顺序
+衰减后相加——与主射线同一求积器，只是射线不同。
+适用范围与 blocked 分开登记：
+
+- 平面镜/解析反射、环境反射（d₂=max_distance）：
+  反射射线与命中距离可知，全式成立，定版必做。
+- bob 内部 glossy/多弹反射：bob 不暴露逐弹射线与
+  路径长度，无法逐段步进；近似 = 对反射贡献按
+  有效程长（d₁ + 登记的 d₂ 估计）做单段
+  `T` 衰减 + inscatter，逐例登记，不冒充逐段真步进。
+  bob 若日后出路径长度/AOV 面，再升级全式。
+
+## 5. 实时形：PlayCanvas 屏幕空间 raymarch（非 froxel）
+
+无 3D 体素网格、无 froxel 注入/积分 pass。三 pass：
+
+| pass | 形态 | 分辨率 |
+|---|---|---|
+| 主 raymarch | 全屏 quad 沿视线步进方向光+ambient，输出 (L_ins, T) | scale×场景，默认 0.5，钳 [0.25, 1] |
+| 局部灯 raymarch | 每盏 omni/spot 一个屏幕包围 quad，只在其体积内步进，**只加 inscatter、不动 T**（加色混合） | 同雾缓冲 |
+| combine | 深度感知上采样 + `scene·T + L_ins` 写回场景 RT | 全分辨率 |
+
+要点（PlayCanvas 实读，PLAYCANVAS_FOG_ANALYSIS §3）：
+
+- 局部灯单独 march 的原因：辐亮度沿射线变化快
+  （1/d²、锥衰减），共享步进需极多步；射线先与灯
+  包围球/锥求交裁区间，每步都落在被照体积内；其
+  inscatter 乘相机→样本的**解析透射率**（高度雾
+  光学深度闭式积分），因局部样本不连续、不能递推。
+- 步进抖动：IGN 逐像素偏移隐藏 banding；TAA 开时
+  偏移每帧按黄金比轮换（frameIndex mod 16 ×
+  0.618034），时域累积成平滑解——低步数换质量。
+  离线形关时域、固定种子：同输入逐像素可复现
+  （确定性探针 §8），抖动只是段内样本位置、不是
+  随机估计。
+- 上采样：最近 4 texel，权重 = 双线性 /
+  (1 + 16·|深度差|/像素深度)（仓内 CPU 参考用
+  exp(-|Δdepth|/σ_d) 形，probe 量 RMSE；二形择一
+  以探针对拍定版，登记）。防雾跨几何边缘泄漏
+  （近物光晕/背景串雾）。
+- 顺序：雾在 TAA 与 bloom 之前；无方向光且无局部
+  灯、或非透视相机时 effect 自动禁用（fail-close，
+  不许静默出无雾帧冒充）。
+
+## 6. 性能预算（步数 / 分辨率 / 采样数）
+
+预算以**每帧步进样本数**计（可探针数、可跨实现
+对拍），毫秒数须实测回填、不预估冒充。
+
+| 档 | 分辨率 | 主步数 | 局部步数 | 样本/帧（854×480 基准） |
+|---|---|---|---|---|
+| 实时默认 | scale 0.5（427×240≈102k px） | 24 | 16/灯（包围 quad 内） | 主 ≈2.46M + 局部按 quad 面积占比 |
+| 实时光柱例 | scale 0.5 | 10（无方向光时主 pass 只累 ambient+消光） | 32（平均 shadow texel 挤压，shafts 例） | 主 ≈1.02M + 局部 |
+| 离线验收 | scale 1.0（410k px） | 64 | 32/灯 | 主 ≈26M + 局部 |
+| 薄均匀雾 | scale 0.5 | 12 | 12 | 主 ≈1.23M |
+
+锚点来源：PlayCanvas 主 steps 默认 24（钳 4–128）、
+localSteps 默认 12（钳 2–64），catapult scale 0.5、
+薄雾 12 步，shafts 主 10 / local 32。离线 64 步为
+本设计定版值（探针验步数收敛后可调，调须改本文）。
+
+省成本三件套（定版必带）：半分辨率（样本 ÷4）、
+T<0.005 早退、max_distance 钳制。局部灯成本随
+包围 quad 屏幕面积缩放，不随全屏。真 GPU 上
+2.46M 步/帧量级 trivial、llvmpipe 软件光栅个位数
+fps（GPU_EVAL 估，未验）——实时形帧率探针实测前
+不许报 fps 数。
+
+## 7. 已知近似（登记，不冒充）
+
+- **单次散射**：多重散射缺失，暗部雾偏黑，ambient
+  项补偿（对齐一个点）；bob 旧雾含多重散射+bounces
+  洗白，新通道画面更「干净」部分来自于此，逐例
+  相似度复评时登记，不拿旧分直接沿用。
+- albedo 分离、g、tint 均为 bob 无面参数，按
+  Bevy/PlayCanvas 语义取值登记（§3）；σ 与 height
+  是唯一与 bob 校准恒等的量。
+- FogVolume 盒形/密度纹理：步进器可加体积区间裁剪
+  与密度纹理采样（接口预留：ρ(x) 逐点求值），
+  未实现前 fog_volumes/scrolling_fog 仍是全场雾
+  近似，blocked 登记不变。
+- 高度雾 base>0 的 PlayCanvas 形（base 以下密度
+  钳 σ）偏离 bob ρ(z) 公式，只在显式设置时可达，
+  登记（params.rt 已注）。
+
+## 8. 验收探针
+
+实现落地时逐项出数，缺一不算通道接通：
+
+1. **解析望远镜**：均匀密度+常 S，任意步数
+   L_ins = albedo·tint·S·(1-exp(-σd)) 误差 <1e-4
+   相对（raymarch.rt 已有此探针形态）。
+2. **σ 恒等对拍**：黑/白墙对 T=(W-B)/(W0-B0) 复跑
+   FOG_CALIBRATION 网格（amount 0.01–0.20 × d
+   5–40），T 与 exp(-σd) 偏差 ≤2%；height 梯度
+   复跑同表。
+3. **确定性**：同输入连跑两次逐像素全等（离线形）；
+   spp 变化不改变雾缓冲（雾与 bob spp 解耦的
+   负向探针：bob 侧仍发 fog 关键字即 fail，双雾
+   检测）。
+4. **HG 比值**：forward/side/back 三向中心亮度比
+   与 p_HG(g) 解析比偏差 ≤5%（对照 bob 实测
+   218/62/59 的 side≈back，确认新相位真生效）。
+5. **分柱**：volumetric_fog 原版几何（**无横肋**）
+   扫描线峰数与谷深比（口径同 FOG_CALIBRATION
+   columns 探针：峰间距 ≥20px、谷深比 =
+   峰间最小/较低峰），目标 4 缝分柱、谷深比
+   ≤0.7；横肋偏离在新通道下应可撤，撤后相似度
+   复评登记。
+6. **深度边缘**：合成深度阶跃场景，上采样开/关
+   RMSE 对比（upsample.rt 探针形），边缘光晕
+   量化登记。
+7. **反射步进**：镜面走廊/铬球雾中场景，反射段
+   inscatter 随 d₂ 单调、T 连乘与解析式对拍；
+   关反射步进的差分图登记（证明反射雾真在算）。
+8. **性能**：每档样本计数与 §6 预算对拍 + 实测
+   ms/帧（离线形 CPU、实时形真 GPU 分开报；
+   SwiftShader/llvmpipe 数不冒充真 GPU）。
+9. **负向**：无灯/非透视相机 effect 禁用且 loud；
+   σ<0、g 越界、scale 越界、深度缺失全部报错，
+   不许静默默认出图。
+
+## 9. Blocked / 待办（不假修）
+
+- **symplect3d 本体未入仓**：仓内无源码/资产/接口
+  记录，本文只定它须满足的契约（确定性定步长求积、
+  HG、解析或 atlas 遮挡、(L_ins,T,d) 输出、反射
+  射线同求积器）。本体来源/版本/接入形态待用户
+  或协调线确认；确认前离线形以 hb_volumetric_fog
+  CPU 参考为算术真相，不冒充 symplect3d 已接通。
+- **深度来源未定版**：bob 深度 AOV 面未验（--strict
+  探针待做）；symplect3d 自有求交与 hb_gpu 深度
+  缓冲二选一，探针后回填本文。
+- **真 GPU fog 帧**：SPIR-V 生成链缺失（glslang
+  未装）、管线深度/uniform 集成未落（GPU_EVAL
+  §3.4），实时形 shader 已进仓但未在 Vulkan 运行。
+- **bob glossy 反射逐段步进**：路径长度面缺失，
+  §4 近似登记，待 bob 面或 AOV。
+- **旧文档回填**：FOG_CALIBRATION / GPU_EVAL /
+  AGENTS GPU 节「bob traced 雾验收真相」表述按
+  §2 修订；fog 类 5 例 + shafts 例在新通道下
+  相似度复评（旧分不沿用），150 帧口径随通道
+  切换重新注册。
