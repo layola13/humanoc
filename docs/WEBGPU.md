@@ -19,12 +19,18 @@ ocaml tools/humanoc.ml render --project X.humanoc --gpu    # 同义别名
 ```
 
 - 与 bob 旗标互斥且大声拒绝：`--fast/--preview/--spp/--size/
-  --frames/--fps/--render` 与 `--webgpu` 同给即 exit 2；
-  `--webgpu` 只属于 `render`，其他命令给即 exit 2；重复给
-  （含 `--webgpu --gpu`）exit 2。hb_cli 侧同规矩
-  （`crates/hb_cli/src/args.rt` render_webgpu，内部命令
-  `webgpu-export` 由驱动以 stdin 项目文本调用，同
-  playcanvas-project 形态）。
+  --frames/--fps/--render` 与 `--webgpu` 同给即拒绝；
+  `--webgpu` 只属于 `render`，其他命令给即拒绝；重复给
+  （含 `--webgpu --gpu`、`--gpu --gpu`）拒绝；`--webgpu=1`、
+  `--GPU` 等变体是未知旗标拒绝；`--selftest` 不得与
+  `--webgpu/--gpu` 或 `webgpu-export` 同给（selftest 短路
+  派发，同给会绿退出却什么都没导出/渲染）。驱动侧拒绝
+  exit 2，hb_cli 直跑拒绝/派发 exit 1，规矩同一份
+  （`crates/hb_cli/src/args.rt` render_webgpu 负向探针表
+  钉住，内部命令 `webgpu-export` 由驱动以 stdin 项目文本
+  调用，同 playcanvas-project 形态；其自身 exit 0 只表示
+  导出写完并打印 BLOCKED 登记，驱动随即 exit 3——该绿
+  退出不是 GPU 出过帧）。
 - 导出成功后驱动打印 BLOCKED 登记并 **exit 3**：导出物在
   `--out`（默认 `build/human`），但没有渲染任何一帧、没有
   回落 bob。绿退出会冒充 GPU 出过帧，故故意非零。
@@ -224,6 +230,7 @@ fog_raymarch composite 到 canvas（sRGB 画布格式负责编码）；
 | 项 | 状态 |
 |---|---|
 | JS/浏览器宿主 | **缺失**（仓禁 JS）；入口 exit 3 大声登记 |
+| `--bob PATH` 与 `render --webgpu` 同给 | 驱动接受但不使用（bob 不启动、路径不核）；登记残余，未改驱动 |
 | 真机帧率/画面 | 未测，无宿主不宣称 |
 | area 灯形状 | shader 内 omni 近似，size 已导出（同 playcanvas 登记） |
 | preset 名 | 导出；宿主 hint，bob preset 是权重混合表 |
