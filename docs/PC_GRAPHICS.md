@@ -53,8 +53,12 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `chunk_bodies_standard.rt` | 同上 standard/frag + common/frag + lit/frag（debug/iridescenceDiffraction）+ internal（immediateLine） | 残余 76 前半：standard 前端真 body 23 个（alphaTest/anisotropy/ao/clearCoat×3/clipPlanes/debug×2/detailModes/diffuse/diffuseTransmission×2/emissive/flatNormal/gloss/immediateLine×2/iridescence×3/ior/lightmap） |
 | `chunk_bodies_clustered.rt` | 同上 lit/frag + lightmapper/frag + internal（cookie-blit） | 残余 76 前半：clustered/cookie/bake/nine-sliced 真 body 11 个（bake×2/baseNineSliced×2/clustered×3/cookieBlit×3/cookie） |
 | `chunk_bodies_light_function.rt` | 同上 lit/frag/lighting + lit/frag/pass-forward | 残余 76 前半：lightFunctionLight/Shadow（{i} 模板体）+ lightmapAdd + litForwardBackend 真 body 4 个 |
+| `chunk_bodies_lit_main.rt` | 同上 lit/frag + lit/vert + standard/frag（litShader） | 残余 76 后半：litForwardDeclaration/Main/PostCode/PreCode、litMainPS/VS、litOtherMain、litShaderArgs/Core、outline×2、output、reflectionSheen、refractionCube/Dynamic、startNineSliced×2 真 body 17 个 |
+| `chunk_bodies_standard_surface.rt` | 同上 standard/frag | 残余 76 后半：metalness/normalMap/opacity/opacityDither/sheen/sheenGloss/parallax/specular/specularityFactor/thickness/transmission 真 body 11 个 |
+| `chunk_bodies_std_frontend.rt` | 同上 standard/frag | 残余 76 后半：stdDeclaration/stdFrontEnd 真 body 2 个 |
+| `chunk_bodies_internal.rt` | 同上 internal + common | 残余 76 后半：morphPS/VS、msdfPS/VS、pick、reprojectPS/VS、reversibleTonemap 真 body 8 个 |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `selftest_deep.rt` / `main.rt` | — | 210 项自测（含负向探针，深化段拆 selftest_deep 守 1000 行）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `main.rt` | — | 214 项自测（含负向探针，深化段拆 selftest_deep 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -90,11 +94,10 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 11. **shader chunk body**：device header GLSL/WGSL body
     仍未转写，get/include 到其名 loud blocked。scene GLSL
     两 collection（shaderChunksGLSL 159 名 +
-    composeChunksGLSL 10 上游名）已登记全清单，本轮转写
-    真 body 132 条（120 非空 + 12 上游空钩子 `''`，空钩子
-    返回空串是上游原值、不是未转写冒充；含残余 76 前半
-    38 条 standard/clustered/light-function），未转写 38 名
-    get/include loud blocked，不返回空串。清单见下
+    composeChunksGLSL 10 上游名）已登记全清单，已转写
+    真 body 170 条（158 非空 + 12 上游空钩子 `''`，空钩子
+    返回空串是上游原值、不是未转写冒充；残余 76 前后两半
+    各 38 条均已落地），scene GLSL 未转写 0 名。清单见下
     「chunk body 台账」。`composeBloomPS` 是本地键：上游
     bloom compose body（extras/effects/bloom/glsl/
     compose-ps.js 的 glslComposeBloomPS）无 chunk 键、运行时
@@ -113,12 +116,13 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 ## chunk body 台账（scene GLSL，`chunk_body_ledger()` 扫描计数）
 
 manifest 170 条目（159 + 10 上游名 + 1 本地 bloom 键）=
-已转写 132（120 非空真 body + 12 上游空钩子）+ 未转写 38
-（残余 76 后半，manifest 序 litForwardDeclarationPS 起）。
+已转写 170（158 非空真 body + 12 上游空钩子）+ 未转写 0
+（残余 76 前半 manifest 序 1–38、后半 39–76 均已落地）。
 body 逐字转写自 `~/workspace/refs/playcanvas`（MIT，
 Copyright (c) 2011-2026 PlayCanvas Ltd.，只读参考），
 每条在 `chunk_bodies_*.rt` 注上游源文件；独立校验
-115 条文件 body 与上游模板字面量逐字相等、17 条字面量
+153 条文件 body 与上游模板字面量逐字相等（后半 38 条
+本轮 OCaml 校验器逐字节比对）、17 条字面量
 （空钩子/slot 模板/debug 模板）与 collection 源一致、
 manifest 名序与上游 object 序一致（+ 本地 bloom 键）。
 
@@ -170,18 +174,30 @@ manifest 名序与上游 object 序一致（+ 本地 bloom 键）。
   cookieBlitVS、cookiePS
 - light_function（4，残余 76 前半）：lightFunctionLightPS、
   lightFunctionShadowPS、lightmapAddPS、litForwardBackendPS
+- lit_main（17，残余 76 后半）：litForwardDeclarationPS、
+  litForwardMainPS、litForwardPostCodePS、
+  litForwardPreCodePS、litMainPS、litMainVS、litOtherMainPS、
+  litShaderArgsPS、litShaderCorePS、outlineDeclarationPS、
+  outlineOutputPS、outputPS（上游 body 为单个换行，非空钩子）、
+  reflectionSheenPS、refractionCubePS、refractionDynamicPS、
+  startNineSlicedPS、startNineSlicedTiledPS
+- standard_surface（11，残余 76 后半）：metalnessPS、
+  normalMapPS、opacityPS、opacityDitherPS、sheenPS、
+  sheenGlossPS、parallaxPS、specularPS、specularityFactorPS、
+  thicknessPS、transmissionPS
+- std_frontend（2，残余 76 后半）：stdDeclarationPS、
+  stdFrontEndPS
+- internal（8，残余 76 后半）：morphPS、morphVS、msdfPS、
+  msdfVS、pickPS、reprojectPS、reprojectVS、
+  reversibleTonemapPS
 
-未转写 38 名（残余 76 后半，manifest 序
-litForwardDeclarationPS 起，get/include loud blocked）：
-litForwardDeclaration/Main/PostCode/PreCode、litMainPS/VS、
-litOtherMainPS、litShaderArgs/Core、metalnessPS、morphPS/VS、
-msdfPS/VS、normalMapPS、opacityPS、opacityDitherPS、
-outlineDeclaration/Output、outputPS、sheenPS、sheenGlossPS、
-parallaxPS、pickPS、reflectionSheenPS、refractionCube/
-Dynamic、reprojectPS/VS、reversibleTonemapPS、specularPS、
-specularityFactorPS、startNineSliced/Tiled、stdDeclaration/
-FrontEnd、thicknessPS、transmissionPS。particle/gsplat
-不在本 collection 内亦未转。WGSL body 全未转写。
+未转写 0 名（scene GLSL 两 collection 全转写）。
+particle/gsplat 不在本 collection 内亦未转。WGSL body
+全未转写。真 body 内仍有运行时生成 chunk 的 #include
+（如 litMainPS 的 varyingsPS/frontendDeclPS/
+frontendCodePS/litShadowMainPS、litMainVS 的 varyingsVS），
+不在 manifest 内，展开到其名 loud unknown，不冒充已备齐
+完整 shader 装配。
 
 ## 残余 / blocked（与 BLOCKED_ITEMS 同步）
 
@@ -198,8 +214,9 @@ FrontEnd、thicknessPS、transmissionPS。particle/gsplat
   executed=false）；non-persistent dynamic allocation
   （dynamic-buffer(s)）未落地 loud blocked；device.scope
   接线未做（device 仍命名 uniform 值存储）。
-- shader chunk body 残余：scene GLSL 未转写 38 名（见
+- shader chunk body 残余：scene GLSL 未转写 0 名（见
   台账）、WGSL body 与 device header body 全未转写、
+  运行时生成 chunk（varyings/frontendDecl 等）未落地、
   #if/#define 条件求值与 count-define 展开未落地
   （loud blocked）；真 body 的唯一消费方 shader 编译
   仍 blocked。
@@ -226,7 +243,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 210
+# => selftest hb_pc_graphics: 214
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
@@ -241,10 +258,13 @@ submit/mipmap blocked、context lost/restore、destroy 后 loud；
 mat padding/scope revision/upload blocked、bind slot/key/
 multisampled coercion/substitute/dirty 三条件/view 缓存、
 chunk 清单/device body blocked/include 递归与 cycle、
-chunk body 台账 170/132/12/38、真 body 关键符号
+chunk body 台账 170/170/12/0、真 body 关键符号
 （fog/planar/env/transform/normal/lighting/bloom/compose/
-standard/clustered/light-function/backend）、
-未转写 get/include loud blocked、空钩子原值、
+standard/clustered/light-function/backend/lit-main/
+standard-surface/std-frontend/internal）、
+device header get loud blocked、空钩子原值、outputPS
+单换行原值、stdFrontEnd 嵌套 include 展开、
+litMain 运行时生成 chunk include loud unknown、
 skybox 嵌套 include 展开含真 body、count-define loud
 blocked、转写名唯一且皆在 manifest、blend
 packed/override/掩码/dual-source、stencil key 排除 ref。
