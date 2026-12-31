@@ -246,3 +246,22 @@ What is still not proven: a match against bob's render. bob's
 patclose_bob.png is a 500x213 full-scene render with 352 colours, while
 this probe is a 64x64 quad with its own camera and light, so the two
 pictures are not comparable pixel by pixel yet.
+
+## Height fog: the exported chunk is bob's own integral
+
+bob's height fog is rho(z) = amount * exp(-z / height) (render.rt murk:
+optical depth amount * t * exp(-o.z/h) * (1 - exp(-a)) / a with
+a = d.z * t / h). PlayCanvas has no height fog, so the exporter now
+overrides the fog shader chunk with exactly that integral instead of a
+linear window. height_fog_ab.html compiles the exported `getFogFactor`
+(the chunk text taken from the generated main.js, unchanged) next to a
+direct transcription of bob's murk for the same camera ray, and reads
+both back for every pixel of a 32x32 viewport:
+
+```
+RESULT maxDiff(x1000)=0 meanMine=250.00 meanBob=250.00
+```
+
+The two agree to the readback's 8-bit precision (max difference 0), so
+height fog is mapped, not approximated. The fog height row is gone from
+the exported README's registered table.
