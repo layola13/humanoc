@@ -18,7 +18,7 @@
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |
-| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone/sound/particlesystem typed 行在 `PcComponentDataStore`（entity 键）；其余 9 kind 待各线 | 本 crate（十四 kind）/ 各组件线 |
+| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone/sound/particlesystem/screen/element typed 行在 `PcComponentDataStore`（entity 键）；其余 7 kind 待各线 | 本 crate（十六 kind）/ 各组件线 |
 | `ComponentSystemRegistry`（`app.systems`） | `PcSystemRegistry`，注册序 = dispatch 序 | 本 crate |
 | 系统订阅 app 事件（构造器 `app.on`） | `PcSystem` 钩子 fn 指针（无捕获、无 trait object） | 本 crate；钩子收 `&mut HumanApp` |
 | `app._entityIndex` guid 索引 | records 扫描 + `get_entity_from_index` | 本 crate |
@@ -281,6 +281,47 @@ constants、scene constants）。新增 `sound_data.rt` /
   `active_sounds/active_particle_systems` 只是
   enabled 集。
 
+## 深化第五轮（2026-12-31 线3）：screen/element
+
+对象：`src/framework/components/{screen,element}/
+{component,system}.js`（+ 两 constants、element
+image/text 子对象）。新增 `screen_data.rt` /
+`element_data.rt` / `screen_element_store.rt` /
+`selftest_screen_element.rt`。typed 残余 9→7。
+
+- **typed 数据行**：两 kind 与 presence 同生共死，
+  `counts()` 扩为 16 元组（前十四位不变）。上游两
+  system 均无 `_properties`：清单为 cloneComponent
+  键集逐字序——screen 6、element 45+text/key（上游
+  clone 只抄其一）。默认值逐字抄构造器（screen
+  resolution/referenceResolution 640×320、scaleMode
+  none、scaleBlend 0.5、priority 0、screenSpace/cull
+  false；element 32×32、anchor/pivot 0、margin
+  [0,0,-32,-32]、type group、fitMode stretch、layers
+  [ui]、batchGroupId -1，image rect [0,0,1,1]/color
+  白/opacity 1，text alignment 中心、fontSize/
+  lineHeight 32、min/maxFontSize 8/32、maxLines -1）。
+  上游 image/text 字段只在对应 type 子对象上，行内
+  两组并存使 type 切换/clone 不丢（登记偏差形态，
+  同 model material 双字段）。资产/材质/纹理/sprite/
+  font 引用是不透明 u64 id。
+- **screen scale**：`calc_scale()` 抄 `_calcScale`
+  log 空间混合（x 比 2、y 比 0.5、blend 0.5 → 1，
+  自测 pin）；`active_screens` priority 升序
+  （上游渲染序），`active_elements` 插入序。
+- **校验大声化**：screen priority>127、blend 无
+  screenSpace、scaleBlend 出 0..1、resolution 非正；
+  element 负宽高/rect 尺寸、opacity 出 0..1、
+  pixelsPerUnit≤0、fontSize/lineHeight≤0、
+  minFontSize>maxFontSize、maxLines<-1、
+  batchGroupId<-1、text 与 key 并存、重复 layer、NaN
+  ——一律 `InvalidComponentData`，原行不变（上游
+  priority/scaleMode 是 clamp/强制回落，这里大声）。
+- **执行 blocked（登记，不冒充）**：draw-order 同步、
+  element-screen 绑定、anchor/margin 布局解析、mesh
+  生成、文本 shaping、masking、输入命中均未做，归
+  UI 线；active_* 只是 enabled 集。
+
 ## 注册偏差（与上游不同，均为大声化或去陈旧化）
 
 1. 上游 `Debug.error/warn + return null/no-op`（release 构建
@@ -334,11 +375,12 @@ constants、scene constants）。新增 `sound_data.rt` /
 
 ## 未抄 / 残余（登记，不冒充）
 
-- **其余 9 kind 的 typed 数据**：camera/light/render/anim/
+- **其余 7 kind 的 typed 数据**：camera/light/render/anim/
   script/model/collision/rigidbody/joint/animation/
-  audiolistener/zone/sound/particlesystem 已落（见深化节）；
-  screen/element/button/scrollview/scrollbar/sprite/
-  layoutgroup/layoutchild/gsplat 仍只有 presence +
+  audiolistener/zone/sound/particlesystem/screen/element
+  已落（见深化节）；
+  button/scrollview/scrollbar/sprite/layoutgroup/
+  layoutchild/gsplat 仍只有 presence +
   enabled + 钩子面，typed 行归各线按同形态补。物理执行
   （shape/body/步进/接触/trigger/compound 同步）blocked
   登记见深化第二轮，不冒充。`ComponentSystem.schema / DataType /
