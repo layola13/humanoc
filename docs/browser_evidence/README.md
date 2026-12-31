@@ -387,3 +387,30 @@ per-pixel error stays high: the picture detail, the shading and the
 floor's brightness at the bottom differ. 0.5% of pixels are within
 16/255. So the lights are now mapped in the right range, and the
 remaining gap is shading rather than scale.
+
+## Per-part colours after the light scale
+
+Same points in the exported picture (lighting_pc9.png) and bob's
+(lighting_bob.png), 13x13 averages:
+
+```
+part          playcanvas        bob
+ground        (194,180,201)     (182,186,170)
+logo_plate    (208,250,225)     (186,214,173)
+cube          (24,0,10)         (165,5,77)
+marker_red    (255,0,0)         (255,7,10)
+marker_green  (0,255,0)         (6,159,5)
+```
+
+The ground and the plate are now close; the cube is almost black in the
+export while bob has it lit (emissive white on it turns the pixel white,
+so it is the right mesh in the right place -- the lighting on it is
+what differs). The markers saturate in the export (pure red/green) where
+bob's are dimmer.
+
+A real export bug was fixed on the way: the lighting example's
+logo_plate.glb declared `min`/`max` [-4,-1,-2]..[4,1,2] in its position
+accessor while the vertices are a 2x0.5 plate at (-2.2,-1,0.5); a
+renderer bounds and culls by the declaration, so the plate covered the
+whole view. gen.ml now writes the real bounds (the same mistake is worth
+checking in other generated GLBs).

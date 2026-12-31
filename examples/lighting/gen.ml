@@ -113,11 +113,15 @@ let write_plate path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv thick =
     done
   in
   List.iter (fun ((x, y, z), _) -> f32 x; f32 z; f32 (-.y)) verts;
-  List.iter
-    (fun _ -> f32 nx; f32 nz; f32 (-.ny))
-    verts;
-  List.iter (fun (_, (u, v)) -> f32 u; f32 v) verts;
-  List.iter (u32 bin) tris;
+  (* the position accessor's min/max must be the vertices actually
+     written (a renderer culls and bounds by them, not by the data) *)
+  let xs = List.map (fun ((x, _, _), _) -> x) verts in
+  let ys = List.map (fun ((_, y, _), _) -> -.y) verts in
+  let zs = List.map (fun ((_, _, z), _) -> z) verts in
+  let pmin = Printf.sprintf "%.9g,%.9g,%.9g"
+      (List.fold_left min infinity xs) (List.fold_left min infinity ys) (List.fold_left min infinity zs) in
+  let pmax = Printf.sprintf "%.9g,%.9g,%.9g"
+      (List.fold_left max neg_infinity xs) (List.fold_left max neg_infinity ys) (List.fold_left max neg_infinity zs) in
   let bin_s = Buffer.contents bin in
   let name = Filename.chop_suffix path ".glb" in
   let json =
@@ -133,7 +137,7 @@ let write_plate path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv thick =
        \"roughnessFactor\":1},\"doubleSided\":true}],\
        \"accessors\":[\
        {\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\",\
-       \"min\":[-4,-1,-2],\"max\":[4,1,2]},\
+       \"min\":[%s],\"max\":[%s]},\
        {\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},\
        {\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},\
        {\"bufferView\":3,\"componentType\":5125,\"count\":36,\"type\":\"SCALAR\"}],\
@@ -143,7 +147,7 @@ let write_plate path (cx, cy, cz) (ux, uy, uz) (vx, vy, vz) hu hv thick =
        {\"buffer\":0,\"byteOffset\":192,\"byteLength\":64,\"target\":34962},\
        {\"buffer\":0,\"byteOffset\":256,\"byteLength\":144,\"target\":34963}],\
        \"buffers\":[{\"byteLength\":400}]}"
-      name name
+      name name pmin pmax
   in
   let pad s c =
     let r = String.length s mod 4 in
