@@ -108,17 +108,17 @@ let write_mesh file m =
 
 (* ---- project assembly ---- *)
 let parts = ref []
-let part ?emission name mat (r, g, b) bone =
+let part ?emission ?transform name mat (r, g, b) bone =
   let count =
     try List.assoc name !split_registry with Not_found -> 1 in
   if count = 0 then
     failwith ("part " ^ name ^ ": zero pieces, no GLB generated");
   if count = 1 then
-    parts := (name, mat, r, g, b, bone, emission) :: !parts
+    parts := (name, mat, r, g, b, bone, emission, transform) :: !parts
   else
     for i = count - 1 downto 0 do
       parts := (Printf.sprintf "%s_%03d" name i, mat, r, g, b, bone,
-                emission) :: !parts
+                emission, transform) :: !parts
     done
 
 let hsl h s l =
@@ -152,7 +152,7 @@ let rand_int bound = int_of_float (float bound *. rand01 ())
 
 let project_header = {|
 # Bevy examples/showcase/contributors.rs (MIT/Apache
-# upstream), humanoc form: 24 bouncy bevy-balls in a
+# upstream), humanoc form: 48 bouncy bevy-balls in a
 # 12.8x7.2 arena, seeded positions, per-ball hue,
 # deselected hsl(h,0.3,0.2), one selected hsl(h,0.9,0.7)
 # ball in front (z-offset 100 upstream). Long-arm bone
@@ -161,6 +161,9 @@ let project_header = {|
 # line8): true branding/icon.png alpha cards (pinned
 # fetch, never committed) tinted by the hsl colour +
 # emissive lift replace sphere proxies; label top-left.
+# Line6 residual redo (2026-12-31): 24 -> 48 balls,
+# square alpha cards -> circular icon discs (black
+# corners gone, bird unmirrored), label condensed.
 # gen.ml writes this file; GLB parts generated, gitignored.
 # EXCLUDED: "Contributor showcase" Text UI chrome;
 # bob uv=true mirrors the bird (billboard residual).
@@ -174,7 +177,7 @@ let project_header = {|
 |}
 
 let () =
-  let nballs = 24 in
+  let nballs = 48 in
   let bones = ref [] in
   for k = 0 to nballs - 1 do
     let x = -5.6 +. rand_float 11.2 in
@@ -183,15 +186,19 @@ let () =
     let selected = k = 0 in
     let y = if selected then -0.7 else rand_float 0.8 -. 0.4 in
     let name = Printf.sprintf "ball_%02d" k in
-    (* true icon.png alpha card; 180 deg about depth axis
-       cancels bob uv=true vertical flip (mirror residual) *)
-    Hb_geometry.obox_scene (name ^ ".glb") (x, y, z)
-      ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.))
-      (0.475, 0.475, 0.02);
+    (* line6: true icon.png on a circular disc -- the
+       square alpha card showed black corners (bob does
+       not cut out texture alpha; traced spp2 probed,
+       worse). Cylinder cap UV maps the icon upright
+       and unmirrored (probe-verified); disc at origin,
+       placed by transform pos + rot x 90. *)
+    Hb_geometry.cylinder_scene (name ^ ".glb") (0., 0., 0.)
+      0.34 0.04 28;
     remove_stale_split name 0;
     let color =
       if selected then hsl hue 0.9 0.7 else hsl hue 0.3 0.2 in
     part ~emission:(if selected then 0.4 else 0.25)
+      ~transform:(x, y, z, if selected then 1.35 else 1.)
       name "matte" color (Some name);
     let amp = 4. +. rand_float 5. in
     let amp = if k mod 2 = 0 then amp else -.amp in
@@ -199,7 +206,7 @@ let () =
   done;
   let label name mat (r, g, b) bone (x, y, z) s str =
     let before = Stroke_scene.count () in
-    Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
+    Stroke_scene.text name (x, y, z) (s *. 0.8, 0., 0.) (0., 0., s)
       (s *. 0.16) str;
     for i = before + 1 to Stroke_scene.count () do
       part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
@@ -231,11 +238,16 @@ let () =
   line "camera=0,-7.6,0.4:0,0,0.2:45";
   line "light=area:0,-7,1.5:0,0,0:1,1,1:1200:10,6";
   line "light=point:-4,-5,4:1,1,1:200:0.1";
-  List.iter (fun (name, mat, r, g, b, bone, emission) ->
+  List.iter (fun (name, mat, r, g, b, bone, emission, transform) ->
     (match bone with
      | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b
      | Some bn ->
          line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g:%s" name name mat r g b bn);
+    (match transform with
+     | None -> ()
+     | Some (tx, ty, tz, ts) ->
+         line "transform=%s;pos=%.4g,%.4g,%.4g;rot=90,0,0;scale=%.4g,%.4g,%.4g"
+           name tx ty tz ts ts ts);
     match emission with
     | None -> ()
     | Some e ->
