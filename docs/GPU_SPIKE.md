@@ -102,7 +102,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 |---|---|---|---|
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
-| 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合、producer CLI 入口未落 |
+| 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合 |
 | fog（raymarch 体积，σ 原样映射，线3） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，32 步确定性步进，双 σ 闭式误差 ≤0.44 字节、光柱增益 +13.0/+23.8）/ 无 ICD exit 3 / fog 自测 68 | 解析深度代场景深度纹理、无 shadow atlas、composite 折叠、逐灯 quad 未拆、反射步进未落；呈现近似 g=0.5/albedo=0.5 登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，复跑实测通过（下条） | 真仓 violations=0 / 自测 4/4 / 入口负向 exit 2 | 见下条残余 |
@@ -224,7 +224,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 
 ### scene.json 消费端实测（线5，2026-12-31）
 
-- 形态：`scene_package.rt` 严格解析 humanoc-gpu-scene/1
+- 形态：`scene_package.rt` 严格解析 humanoc-gpu-scene/2
   （规则逐条镜像 hb_render gpu_scene_check：缺/未知/重复键、
   悬空引用、孤儿 env 修饰、越界、尾随垃圾全大声失败；
   null 保持 None、stated 0 与 null 区分、坐标已 Y-up 不再
@@ -258,8 +258,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   lights 需 998 校准单源 + volumetric 子集规则，>8 不截断）；
   material preset 字符串无 shader 面、只入 draw 报告；
   bounds_delta 只报告（Extract bounds 非保证 GLB 派生）；
-  producer 侧 gpu-scene 包尚无 CLI 出口（hb_render writer
-  库面已落，入口待线2/协调）；near/far/ortho 半高用
+  producer CLI 出口后由线7 落（下条）；near/far/ortho 半高用
   camera.rt 登记默认（包内无此面）。
 
 ### scene 包真 draw 实测（线2，2026-12-31）
@@ -305,8 +304,32 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   （真混合+排序未落）；double-sided 全场景 cull NONE
   单管线（逐 draw 管线切换未落）；shadow 只报告不采样
   （无 shadow map）；fog 是解析距离雾，raymarch 体积是
-  fog 线帧不重复；producer CLI 出口仍未落（包靠 fixture/
-  writer 库面）；真 GPU/llvmpipe 帧率未验（D7）。
+  fog 线帧不重复；producer CLI 出口后由线7 落（下条）；真 GPU/llvmpipe 帧率未验（D7）。
+
+### producer CLI 出口实测（线7，2026-12-31）
+
+- 形态：包升 `humanoc-gpu-scene/2`（spot angleDeg/blend +
+  part node 进包，旧 /1 大声拒）；`ocaml tools/humanoc.ml
+  example <name> --gpu-scene-out FILE.json [--size WxH]`：
+  main.rt ECS+Extract→等价校验→hb_cli `gpu-scene-export`
+  （BuildSnapshot→ExtractedScene→hb_render 写出器→消费门
+  写前+回读双过）→scene.json+GLB 并排；`render --project`
+  同形。bounds 真 GLB POSITION min/max 派生（@node 含 node
+  TRS），无 Extract 面通道/fur/rig/clips 大声拒，bob-only
+  knobs 与 clearColor 缺省 note 明示。preview/ 路径、坏
+  路径、未知/冲突 flag exit 2，不回落 bob。
+- 实测：cornell 真链 exit 0（18 entities，env 全 null，
+  camera/area/颜色逐字段核对），hb_gpu --scene-package
+  SwiftShader exit 0（draws 7、bounds_delta 全 0.0000、
+  subject 129431/409920、逆序字节等同），无 ICD exit 3；
+  volumetric_fog 真链 exit 0（8 entities，σ0.08、spot
+  angleDeg95/blend0.19、sun at Y-up [0.544,0.838,-0.044]、
+  hall node Cube bounds x±3.16/y0.016..6.32 逐字段核对），
+  hb_gpu 消费大声拒 node TRS exit 1（消费残余，包真值）；
+  hb_cli selftest ok、hb_gpu selftest 200。GPU 帧不进
+  preview/台账，bob 唯一验收真相。
+- 残余：消费端 node TRS 应用未落；材质 clearcoat/sheen/
+  贴图等无 Extract 面（producer 拒）；frameId 静态 0。
 
 ## 残余 / 下一节门槛
 

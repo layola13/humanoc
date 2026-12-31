@@ -1,55 +1,21 @@
-(* humanoc driver: OCaml 4.14.1 process/file glue (AGENTS.md helper
-   language). Rattle std has no subprocess API, so this script spawns
-   bob and hb_cli; every semantic decision (spec topics, project
-   parsing, .pipe generation, Verify) stays in Rattle behind hb_cli's
-   internal stdin protocol:
-
-     doctor-check  stdin: bob version + "#hb-spec-all" + bob spec all
-     spec-argv     stdout: bob argv, one element per line
-     build-pipe    stdin: .humanoc project; stdout: manifest + .pipe
-     verify-check  stdin: manifest + "#hb-bob-json" + bob eval --json
-
-   No shell anywhere: children are fork+exec with an argv array.
-   Unknown commands/flags, missing files and non-zero children fail
-   loudly and propagate the exit code; nothing is faked.
-
-   Usage:
-     ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp>
-       [--bob PATH] [--hb-cli PATH] [--project X.humanoc]
-       [--out DIR] [--fast|--preview] [--spp N] [--size WxH]
-       [--frames N] [--fps F] [--render NAME.png|.gif|.y4m]
-       [--webgpu|--gpu] [spec-topic]
-   render --webgpu/--gpu exports the WebGPU scene + registered
-   WGSL (docs/WEBGPU.md) and then fails loudly: the browser JS
-   host does not exist in this repo (no JS in the own tree), so
-   nothing is rendered and there is no silent bob fallback.
-     ocaml tools/humanoc.ml example <name>
-       [--size WxH] [--frames N] [--fps F] [--out DIR]
-       [--bob PATH] [--hb-cli PATH] [--skip-build]
-       [--no-fast] [--spp N]
-   example renders --fast by default; --no-fast/--spp select
-   the full path tracer for examples whose registered render
-   needs it (depth_of_field lens blur, verify fail-closes
-   under --fast).
-   example is the one-chain entry: OCaml compiles the Rattle
-   Bevy framework (tools/build.ml hb_cli) and bob itself
-   (tools/build.ml bob, from the bob/ submodule), then
-   examples_rattle/build_example.ml compiles examples/<name>/
-   main.rt, runs its Extract system, and this driver spawns
-   bob eval with the video parameters (default 854x480,
-   150 frames, 30 fps = 480p 5 s) and verify-checks the gif.
-   An explicit --bob/--hb-cli is an override: that component
-   is not compiled, and the skip is printed, never silent.
-   --skip-build skips both compiles (prebuilt binaries).
-   Defaults: bob = $BOB, else ~/workspace/slabob/build-daxiong/bob if
-   it exists, else "bob" on PATH. hb_cli = $HB_CLI, else
-   <repo>/build/hb_cli (repo from this script's path, then cwd).
-   build/render --out defaults to build/human. render defaults to
-   one frame -> render.png; --frames > 1 is video -> render.gif
-   (or --render NAME.y4m), --fps defaults to 30 there. --frames is
-   always passed to bob: without it a clip project renders the
-   whole cycle as a numbered png sequence (verified bob 1.3.3),
-   never the single file this command promises. *)
+(* humanoc driver: OCaml 4.14.1 process/file glue (AGENTS.md).
+   Rattle std has no subprocess API, so this script spawns bob and
+   hb_cli; semantics stay in Rattle behind hb_cli's stdin protocol
+   (doctor-check/spec-argv/build-pipe/verify-check/playcanvas-
+   project/webgpu-export/gpu-scene-export). No shell: fork+exec
+   argv arrays. Unknown commands/flags, missing files and
+   non-zero children fail loudly; nothing is faked.
+   render --webgpu/--gpu exports scene+WGSL then fails loudly
+   (JS host missing, docs/WEBGPU.md), no silent bob fallback.
+   example <name> is the one chain: compile framework (hb_cli)
+   and bob, build_example.ml compiles main.rt + Extract, bob
+   eval with video params (default 854x480/150f/30fps), verify.
+   --no-fast/--spp select the path tracer where registered.
+   example/render --gpu-scene-out FILE.json writes the gpu-scene/2
+   package (gate-validated, GLBs beside it); nothing rendered.
+   Explicit --bob/--hb-cli/--skip-build skips compiles (printed).
+   Defaults bob=$BOB/build/bob/slabob/PATH, hb_cli=$HB_CLI/build.
+   --out defaults build/human; --frames always passed to bob. *)
 #load "unix.cma";;
 
 let usage =
@@ -62,14 +28,15 @@ let usage =
    [--skip-build]\n\
    \       ocaml tools/humanoc.ml playcanvas --project X.humanoc \
    [--out DIR] [--hb-cli PATH]\n\
-   \       ocaml tools/humanoc.ml gpu [--size WxH] [--out FILE.ppm]"
+   \       ocaml tools/humanoc.ml gpu [--size WxH] [--out FILE.ppm]\n\
+   \       ocaml tools/humanoc.ml example <name> --gpu-scene-out FILE.json [--size WxH]\n\
+   \       ocaml tools/humanoc.ml render --project X.humanoc --gpu-scene-out FILE.json [--size WxH]"
 
 let fail code fmt =
   Printf.ksprintf
     (fun msg -> prerr_endline ("humanoc: " ^ msg); exit code)
     fmt
 
-(* ---------- small file helpers ---------- *)
 
 let file_exists p = try Sys.file_exists p with _ -> false
 let is_dir p = try Sys.is_directory p with _ -> false
@@ -107,7 +74,7 @@ let rec mkdir_p p =
     with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
   end
 
-(* Only ever called on <out>/.staging, which this driver owns. *)
+(* Only on driver-owned <out>/.staging. *)
 let rec rm_rf p =
   if is_dir p then begin
     Array.iter (fun name -> rm_rf (Filename.concat p name)) (Sys.readdir p);
@@ -134,12 +101,9 @@ let starts_with s prefix =
 let ensure_newline s =
   if s = "" || s.[String.length s - 1] = '\n' then s else s ^ "\n"
 
-(* ---------- process spawning (fork + exec, argv array) ---------- *)
 
-(* Run argv, optionally in [cwd], feeding [stdin_text] (None = inherit
-   stdin) and capturing stdout/stderr to temp files (no pipe deadlock
-   on large spec output). Returns (exit_code, stdout, stderr);
-   captured text is "" when inheriting. *)
+(* Run argv in [cwd], feeding [stdin_text]; capture via temp files
+   (no pipe deadlock). Returns (exit_code, stdout, stderr). *)
 let run ?cwd ?stdin_text ~capture argv =
   let prog = List.hd argv in
   let tmp_in = Filename.temp_file "humanoc" ".in" in
@@ -202,20 +166,18 @@ let run_inherit argv = let code, _, _ = run ~capture:false argv in code
 let run_inherit_cwd cwd argv =
   let code, _, _ = run ~cwd ~capture:false argv in code
 
-(* Captured child failed: show everything it said, propagate code. *)
+(* Captured child failed: show output, propagate code. *)
 let die_child what code out err =
   if out <> "" then prerr_string (ensure_newline out);
   if err <> "" then prerr_string (ensure_newline err);
   fail (if code = 0 then 1 else code) "%s failed (exit %d)" what code
 
-(* ---------- locating bob and hb_cli ---------- *)
 
 let getenv_nonempty k =
   try let v = Sys.getenv k in if v = "" then None else Some v
   with Not_found -> None
 
-(* Repo root from this script's path (tools/humanoc.ml), so the
-   example chain works from any cwd. *)
+(* Repo root from script path: chain works from any cwd. *)
 let repo_root () =
   let a0 = Sys.argv.(0) in
   let dir = Filename.dirname a0 in
@@ -265,7 +227,6 @@ let require_program what path hint =
   if String.contains path '/' && not (file_exists path) then
     fail 1 "%s not found: %s (%s)" what path hint
 
-(* ---------- commands ---------- *)
 
 let cmd_doctor bob hb_cli =
   require_program "bob" bob "pass --bob PATH or set $BOB";
@@ -300,10 +261,8 @@ let cmd_spec bob hb_cli topic =
          fail 1 "hb_cli spec-argv argv[0]=%s, expected bob=%s" first bob);
   exit (run_inherit argv)
 
-(* Manifest lines from build-pipe output: "#hb-part <name> <file>"
-   plus exactly one "#hb-lights <n>". The project parser already
-   rejected spaces in names/files. The light count goes back to
-   verify-check, which compares it with bob's own "lights" field. *)
+(* Manifest: "#hb-part <name> <file>" lines + one "#hb-lights <n>"
+   (light count returns to verify-check vs bob's "lights"). *)
 let parse_manifest pipe_text =
   let lights = ref None in
   let assets = ref [] in
@@ -316,9 +275,7 @@ let parse_manifest pipe_text =
            | [ name; file ] when name <> "" && file <> "" ->
                (name, file, false) :: acc
            | [ name; file; "gltf" ] when name <> "" && file <> "" ->
-               (* Declared glTF-node part: verify-check relaxes
-                  watertight/pieces for it (real upstream nodes
-                  are multi-piece); token passes through below. *)
+               (* glTF-node part: verify relaxes watertight/pieces. *)
                (name, file, true) :: acc
            | _ -> fail 1 "bad manifest line from hb_cli build-pipe: %s" line
          end else if starts_with line "#hb-asset " then begin
@@ -360,12 +317,8 @@ let parse_manifest pipe_text =
   dup parts;
   (parts, lights, List.rev !assets)
 
-(* playcanvas-project: export a runnable PlayCanvas web project
-   (index.html + main.js + README.md + one GLB per part) for one
-   .humanoc project. Same project text the bob pipe is built from;
-   gen.ml runs first exactly like cmd_mount so generated parts and
-   the project text are fresh. No bob needed: nothing is rendered,
-   the project runs in a browser. *)
+(* playcanvas-project: runnable PlayCanvas web project export;
+   gen.ml first like cmd_mount; no bob, nothing rendered here. *)
 let cmd_playcanvas hb_cli project out_dir =
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
   if not (Filename.check_suffix project ".humanoc") then
@@ -382,8 +335,7 @@ let cmd_playcanvas hb_cli project out_dir =
     fail 1 "project file not found: %s" project;
   let project_text = read_file project in
   mkdir_p out_dir;
-  (* hb_cli runs with cwd=project_dir (parts load beside the project
-     text), so a relative --out must be absolutised against ours. *)
+  (* hb_cli cwd=project_dir: absolutise relative --out. *)
   let abs_out =
     if Filename.is_relative out_dir then Filename.concat (Sys.getcwd ()) out_dir
     else out_dir
@@ -396,14 +348,8 @@ let cmd_playcanvas hb_cli project out_dir =
   print_string (ensure_newline out);
   flush stdout
 
-(* render --webgpu/--gpu: export the WebGPU option surface
-   (scene.json + shaders.json + README-WEBGPU.md + part GLBs via
-   hb_cli webgpu-export, same snapshot as the bob pipe), copy the
-   registered WGSL assets from webgpu/shaders/ beside them, then
-   register the JS host gap LOUDLY and exit 3. No JS is written
-   (AGENTS.md bans JS in the own tree), nothing is rendered, and
-   there is no silent fallback to bob: a green exit here would
-   claim a GPU frame that never happened (docs/WEBGPU.md). *)
+(* render --webgpu/--gpu: export scene+WGSL, then JS-host gap
+   loudly exit 3; nothing rendered, no bob fallback (WEBGPU.md). *)
 let cmd_webgpu hb_cli project out_dir =
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
   if not (Filename.check_suffix project ".humanoc") then
@@ -430,9 +376,7 @@ let cmd_webgpu hb_cli project out_dir =
   in
   if code <> 0 then die_child "hb_cli webgpu-export" code out err;
   print_string (ensure_newline out);
-  (* Registered WGSL assets: single source in webgpu/shaders/,
-     copied verbatim; a missing file or entry point is a loud
-     registry break, not a shrug. *)
+  (* Registered WGSL: single source, copied verbatim, loud if gone. *)
   let shader_dir = Filename.concat (repo_root ()) "webgpu/shaders" in
   List.iter
     (fun name ->
@@ -460,20 +404,51 @@ let cmd_webgpu hb_cli project out_dir =
      gap registry: docs/WEBGPU.md + README-WEBGPU.md in the export.";
   exit 3
 
-(* gpu: native Vulkan spike probe (crates/hb_gpu, docs/GPU_SPIKE.md).
-   Distinct from render --gpu above, which is the WebGPU export
-   surface: this builds hb_gpu_probe through the foreign link chain
-   (tools/gpu_build.ml) and runs its capability probe + offscreen
-   clear frame. Exit codes propagate: 0 frame verified, 3 blocked
-   (no ICD/device, registered loudly, no frame, no bob fallback),
-   1 error. The PPM is a spike artefact, never acceptance
-   evidence; bob remains the sole acceptance truth. *)
-(* Anti-dual-truth (AGENTS.md GPU, GPU_EVAL 2.3): reject, before
-   building, any gpu --out whose normalised path has a preview
-   component (relative/./../absolute) or whose parent resolves
-   (symlinks included) under <repo>/preview; preview/ is read as
-   bob evidence by gallery/ledger/verify. Guard half:
-   tools/gpu_truth_guard.ml. *)
+(* --gpu-scene-out path gate, pre-compile: .json, never preview/
+   (bob evidence); bad path fails loudly, no bob fallback. *)
+let check_gpu_scene_out path =
+  if not (Filename.check_suffix path ".json") then
+    fail 2 "--gpu-scene-out must name a .json file: %s" path;
+  let comps = String.split_on_char '/' path in
+  let parent_real =
+    try Some (Unix.realpath (Filename.dirname path)) with _ -> None in
+  let preview_real =
+    try Some (Unix.realpath (Filename.concat (repo_root ()) "preview"))
+    with _ -> None in
+  let under_preview =
+    match parent_real, preview_real with
+    | Some p, Some prev ->
+        p = prev
+        || (String.length p > String.length prev
+            && String.sub p 0 (String.length prev + 1) = prev ^ "/")
+    | _ -> false in
+  if List.mem "preview" comps || under_preview then
+    fail 2
+      "--gpu-scene-out must not land in preview/: %s (GPU package \
+       is preview input, bob is the sole acceptance truth; use build/)"
+      path;
+  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
+  else path
+
+(* Spawn tools/gpu_scene_driver.ml (gen.ml + hb_cli gpu-scene-
+   export + read-back); exit code propagates, no bob fallback. *)
+let cmd_gpu_scene hb_cli project out_path size gen =
+  require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
+  ignore (check_gpu_scene_out out_path);
+  let driver = Filename.concat (repo_root ()) "tools/gpu_scene_driver.ml" in
+  let (w, h) = size in
+  let argv =
+    [ "ocaml"; driver; "--hb-cli"; hb_cli; "--project"; project;
+      "--out"; out_path; "--size"; Printf.sprintf "%dx%d" w h ]
+    @ (if gen then [ "--gen" ] else []) in
+  let code = run_inherit argv in
+  if code <> 0 then fail code "gpu_scene_driver failed (exit %d)" code
+
+(* gpu: native Vulkan probe (hb_gpu, GPU_SPIKE.md), distinct from
+   render --gpu WebGPU export. Exit 0 frame / 3 blocked no ICD /
+   1 error; PPM never acceptance evidence. Anti-dual-truth:
+   reject gpu --out landing in preview/ (normalised + symlink
+   parent), guard half tools/gpu_truth_guard.ml. *)
 let reject_gpu_preview_out root ppm =
   let normalize p =
     let abs =
@@ -529,11 +504,8 @@ let cmd_gpu size out_ppm =
     (run_inherit
        [ probe; "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ])
 
-(* Shared build/render pipeline: build-pipe -> staging -> real bob
-   eval -> verify-check -> finals move out. [final_name] is the
-   one file bob must write in staging (human.glb / render.png /
-   NAME.gif / NAME.y4m); [bob_tail] is the eval argv after
-   --json --strict --scene. Any failure leaves no finals. *)
+(* Shared build/render: build-pipe -> staging -> bob eval ->
+   verify-check -> finals. Any failure leaves no finals. *)
 let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   require_program "bob" bob "pass --bob PATH or set $BOB";
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
@@ -545,15 +517,8 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   remove_if_exists (Filename.concat out_dir final_name);
   remove_if_exists (Filename.concat out_dir "mount.pipe");
   let project_dir = Filename.dirname project in
-  (* Generated part meshes are not committed: a project dir with
-     gen.ml regenerates its parts here, every run. Default part
-     format is GLB (tools/glb.ml), not OBJ (AGENTS.md). Run gen.ml
-     BEFORE reading the project: most examples' gen.ml also
-     rewrites the .humanoc itself (and may create it for the first
-     time), so reading first would build from last run's stale
-     project text -- gen parameter changes would not take effect
-     until the next run and the parts manifest could disagree
-     with the files gen just wrote. *)
+  (* gen.ml regenerates GLB parts every run, BEFORE reading the
+     project (gen.ml may rewrite/create the .humanoc itself). *)
   let gen = Filename.concat project_dir "gen.ml" in
   if file_exists gen then begin
     let code, out, err =
@@ -578,9 +543,7 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
        let src = Filename.concat project_dir file in
        if not (file_exists src) then
          fail 1 "part %s: source file not found: %s" name src;
-       (* Default GLB, not OBJ: legacy .obj parts still load (other
-          examples not yet migrated) but never silently. A .glb
-          part must really be binary glTF before bob sees it. *)
+       (* Legacy .obj loads loudly; .glb must be binary glTF. *)
        if Filename.check_suffix file ".obj" then
          prerr_endline
            ("humanoc: warning: part " ^ name ^ " uses legacy OBJ ("
@@ -670,20 +633,12 @@ let cmd_render bob hb_cli project out_dir fast preview spp size
   in
   cmd_mount bob hb_cli project out_dir final_name tail "render"
 
-(* ---------- example: the one OCaml chain ---------- *)
 
-(* OCaml compiles Bevy framework + bob, compiles the example's
-   main.rt, runs Extract, spawns bob with the video parameters,
-   verify-checks. Compilation is delegated to tools/build.ml
-   (hb_cli / bob modes) and examples_rattle/build_example.ml
-   (main.rt compile + Extract + equivalence + render call);
-   the bob eval spawn and verify stay in cmd_mount above via
-   the render command build_example invokes. Every stage is
-   printed and fail-loud; a red framework compile (concurrent
-   crates lines) stops the chain before any stale binary or
-   stale gif can pose as fresh evidence. *)
+(* One chain: compile framework+bob, build_example main.rt +
+   Extract (+ equivalence), bob eval video params, verify. Every
+   stage printed/fail-loud; red compile stops before stale gif. *)
 let cmd_example bob hb_cli name out_dir size frames fps
-    skip_build bob_explicit hb_explicit no_fast spp =
+    skip_build bob_explicit hb_explicit no_fast spp gpu_scene_out =
   let root = repo_root () in
   let main_rt =
     Filename.concat root ("examples/" ^ name ^ "/main.rt") in
@@ -693,9 +648,15 @@ let cmd_example bob hb_cli name out_dir size frames fps
   if not (file_exists (Filename.concat root "tools/build.ml")) then
     fail 1 "tools/build.ml not found under repo root %s" root;
   let w, h = size in
-  Printf.printf
-    "example chain: %s --size %dx%d --frames %d --fps %d (%.2fs)\n%!"
-    name w h frames fps (float_of_int frames /. float_of_int fps);
+  (match gpu_scene_out with
+   | Some path ->
+       ignore (check_gpu_scene_out path);
+       Printf.printf "example gpu-scene chain: %s --size %dx%d -> %s\n%!"
+         name w h path
+   | None ->
+       Printf.printf
+         "example chain: %s --size %dx%d --frames %d --fps %d (%.2fs)\n%!"
+         name w h frames fps (float_of_int frames /. float_of_int fps));
   let stage n what = Printf.printf "[%d/3] %s\n%!" n what in
   let run_stage what argv =
     Printf.printf "+ %s\n%!" (String.concat " " argv);
@@ -715,7 +676,10 @@ let cmd_example bob hb_cli name out_dir size frames fps
   end;
   (* 2. Compile bob itself from the bob/ submodule. *)
   let bob =
-    if skip_build then begin
+    if gpu_scene_out <> None then begin
+      stage 2 "compile bob: SKIPPED (--gpu-scene-out renders nothing)";
+      bob
+    end else if skip_build then begin
       stage 2 ("compile bob: SKIPPED (--skip-build), bob=" ^ bob); bob
     end else if bob_explicit then begin
       stage 2 ("compile bob: SKIPPED (explicit --bob), bob=" ^ bob); bob
@@ -727,10 +691,26 @@ let cmd_example bob hb_cli name out_dir size frames fps
       compiled
     end
   in
-  require_program "bob" bob "pass --bob PATH or set $BOB";
+  if gpu_scene_out = None then
+    require_program "bob" bob "pass --bob PATH or set $BOB";
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
-  (* 3. Compile main.rt -> Extract -> spawn bob with the video
-        parameters -> verify (build_example + render above). *)
+  (* 3. Compile main.rt -> Extract -> bob eval + verify, or with
+        --gpu-scene-out: Extract -> gpu-scene package, no render. *)
+  (match gpu_scene_out with
+   | Some path ->
+       stage 3 "compile main.rt -> Extract -> gpu-scene package";
+       run_stage "ocaml examples_rattle/build_example.ml"
+         [ "ocaml"; "examples_rattle/build_example.ml"; name;
+           "--hb-cli"; hb_cli ];
+       let extract_dir =
+         Filename.concat root ("build/examples_rattle/" ^ name) in
+       let extracted =
+         Filename.concat extract_dir (name ^ ".humanoc") in
+       if not (file_exists extracted) then
+         fail 1 "example chain wrote no extracted project %s" extracted;
+       cmd_gpu_scene hb_cli extracted path size false;
+       exit 0
+   | None -> ());
   stage 3
     "compile example main.rt -> Extract -> bob eval (video params) -> verify";
   let render_dir =
@@ -760,7 +740,6 @@ let cmd_example bob hb_cli name out_dir size frames fps
     "example ok: %s (%dx%d, %d frames, %d fps, %d bytes, bob verify above)\n%!"
     gif w h frames fps bytes
 
-(* ---------- argument parsing ---------- *)
 
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
@@ -788,6 +767,7 @@ let () =
   let skip_build = ref false in
   let no_fast = ref false in
   let webgpu = ref false in
+  let gpu_scene_out = ref None in
   let set_once what slot value =
     match !slot with
     | Some _ -> fail 2 "duplicate flag: %s" what
@@ -860,12 +840,14 @@ let () =
         set_once "--fps" fps (parse_bounded "--fps" 1 1000 v); parse rest
     | "--render" :: v :: rest ->
         set_once "--render" render_name v; parse rest
+    | "--gpu-scene-out" :: v :: rest ->
+        set_once "--gpu-scene-out" gpu_scene_out v; parse rest
     | "--webgpu" :: rest -> set_bool "--webgpu/--gpu" webgpu; parse rest
     | "--gpu" :: rest -> set_bool "--webgpu/--gpu" webgpu; parse rest
     | "--skip-build" :: rest -> set_bool "--skip-build" skip_build; parse rest
     | "--no-fast" :: rest -> set_bool "--no-fast" no_fast; parse rest
     | [ ("--bob" | "--hb-cli" | "--project" | "--out" | "--spp" | "--size"
-         | "--frames" | "--fps" | "--render") as f ] ->
+         | "--frames" | "--fps" | "--render" | "--gpu-scene-out") as f ] ->
         fail 2 "flag needs a value: %s" f
     | arg :: rest ->
         if starts_with arg "-" then fail 2 "unknown flag: %s" arg;
@@ -875,6 +857,21 @@ let () =
         parse rest
   in
   parse rest;
+  (* --gpu-scene-out: example/render only, package not a render:
+     bob/video flags conflict loudly, path checked pre-compile. *)
+  (match !gpu_scene_out with
+   | None -> ()
+   | Some path ->
+       if command <> "example" && command <> "render" then
+         fail 2 "--gpu-scene-out only applies to example/render";
+       if !webgpu || !fast || !preview || !spp <> None || !no_fast
+          || !frames <> None || !fps <> None || !render_name <> None
+          || !out_dir <> None || !bob_flag <> None then
+         fail 2
+           "--gpu-scene-out conflicts with --webgpu/--fast/--preview/\
+            --spp/--no-fast/--frames/--fps/--render/--out/--bob \
+            (nothing is rendered; drop them)";
+       ignore (check_gpu_scene_out path));
   (* example defaults: 480p 5 s video, validated like render. *)
   if command = "example" then begin
     if !size = None then size := Some (854, 480);
@@ -978,6 +975,11 @@ let () =
   | "playcanvas" -> cmd_playcanvas hb_cli (need_project ()) out
   | "gpu" -> cmd_gpu !size !out_dir
   | "render" when !webgpu -> cmd_webgpu hb_cli (need_project ()) out
+  | "render" when !gpu_scene_out <> None ->
+      let path = match !gpu_scene_out with
+        | Some p -> p | None -> fail 2 "%s" usage in
+      let size = match !size with Some s -> s | None -> (854, 480) in
+      cmd_gpu_scene hb_cli (need_project ()) path size true
   | "render" ->
       cmd_render bob hb_cli (need_project ()) out !fast !preview !spp
         !size !frames !fps !render_name
@@ -994,5 +996,5 @@ let () =
         (match !fps with Some f -> f | None -> 30)
         !skip_build (!bob_flag <> None || getenv_nonempty "BOB" <> None)
         (!hb_flag <> None || getenv_nonempty "HB_CLI" <> None)
-        (!no_fast || !spp <> None) !spp
+        (!no_fast || !spp <> None) !spp !gpu_scene_out
   | _ -> fail 2 "%s" usage

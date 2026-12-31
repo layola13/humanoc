@@ -130,10 +130,10 @@ background/backgroundStrength=bob world()、exposure/bloom=
 bob render()；project 未声明的字段为 null（后端缺省成立，
 不发明 0），与 world/fog/render 旧块同源同值、同一函数写出。
 
-## GPU 场景包契约（Extract 出口，humanoc-gpu-scene/1）
+## GPU 场景包契约（Extract 出口，humanoc-gpu-scene/2）
 
 原生 Vulkan 后端（hb_gpu）与未来 WebGPU 宿主消费同一场景包
-契约。包 = `scene.json` 文本（format `humanoc-gpu-scene/1`）
+契约。包 = `scene.json` 文本（format `humanoc-gpu-scene/2`）
 + 每 part 一个 GLB 并排放置，与上节出口同文件角色、同
 glTF Y-up 帧、同 (x,z,-y) 换算（单一数据源
 `hb_render::gpu_scene::to_y_up/euler_to_y_up`，hb_cli webgpu
@@ -150,7 +150,7 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
 
 ```json
 {
-  "format": "humanoc-gpu-scene/1", "frame": "gltf-y-up",
+  "format": "humanoc-gpu-scene/2", "frame": "gltf-y-up",
   "source": "extract", "frameId": 7,
   "views":     [{"name": "main", "camera": "hero", "width": 854,
                  "height": 480, "clearColor": [r,g,b]}],
@@ -158,14 +158,15 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
                  "fovDeg": 35, "ortho": false, "active": true}],
   "lights":    [{"name": "key", "kind": "area|point|spot|sun",
                  "at": [x,y,z], "look": [x,y,z]|null,
-                 "color": [r,g,b], "power": 600, "size": 1}],
+                 "color": [r,g,b], "power": 600, "size": 1,
+                 "angleDeg": null, "blend": null}],
   "materials": [{"name": "skin", "preset": "skin",
                  "baseColor": [r,g,b], "alpha": 1,
                  "alphaMode": "opaque|mask|blend",
                  "alphaCutoff": 0, "metallic": null,
                  "roughness": 0.6, "doubleSided": false}],
   "parts":     [{"name": "body", "file": "body.glb",
-                 "material": "skin", "translation": [x,y,z],
+                 "node": null, "material": "skin", "translation": [x,y,z],
                  "rotationDeg": [x,y,z], "scale": [x,y,z],
                  "center": [x,y,z], "boundsMin": [x,y,z],
                  "boundsMax": [x,y,z], "visible": true,
@@ -193,10 +194,10 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   alphaMode/alphaCutoff/doubleSided（bob mount 拒绝的
   mask/double-sided 在 GPU 包里如实携带，不丢弃）。
 - **灯**：at/look 保持 Extract 语义（sun 亦然：at=位置、
-  look=瞄点），与 /1 的 sun vector=指向太阳方向不同拼写，
-  以 format 标签区分、禁止混读。ExtractedLight 无 spot
-  锥角/blend，包里也不发明；后端消费 spot 须大声拒绝或
-  登记降级（同 build_snapshot 对 spot 的拒绝纪律）。
+  look=瞄点），与 webgpu /1 的 sun vector=指向太阳方向不同
+  拼写，以 format 标签区分、禁止混读。v2 起 spot 锥角
+  angleDeg（全锥角，bob angle=）/blend 进包：spot 必须声明
+  angleDeg∈(0,180)，非 spot 两字段必须 null（孤儿大声拒）。
   灯 >16 写出器大声失败（shader 数组上限，单一数据源
   `hb_render::MAX_GPU_LIGHTS`）。
 - **消费门**：`hb_render::gpu_scene_check::
@@ -206,11 +207,23 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   backgroundStrength 无 background）/尾随垃圾一律大声失败
   并指名；范围与 ExtractedScene::validate 同常量。hb_gpu
   开始消费包时按此契约移植或调用，不另写一份漂移规则。
-- **残余登记**：示例宿主（examples_rattle）尚未把 Extract
-  写成包文件、hb_gpu 尚未消费包（清屏探针形态不变）；
-  Extract 侧缺的材质通道（clearcoat/sheen/贴图等）与
-  spot 锥角不在包内，补齐须先扩 Extract、再扩包版本，
-  不许后端猜。
+- **producer CLI 出口（线7 已落）**：`ocaml tools/humanoc.ml
+  example <name> --gpu-scene-out FILE.json [--size WxH]`（main.rt
+  ECS+Extract→等价校验→hb_cli gpu-scene-export）与 `render
+  --project X.humanoc --gpu-scene-out FILE.json`。bounds 由真
+  GLB POSITION min/max（@node 含 node TRS）派生不猜；无 Extract
+  面的材质通道/fur/rig/clips/aperture 大声拒并指名；bob-only
+  render knobs（bounces/ground 等）与 clearColor 缺省在报告
+  note 明示不静默丢。写出前过消费门、写后回读再过门，GLB
+  并排拷贝；preview/ 路径、坏路径、未知/冲突 flag 大声失败
+  exit 2，不回落 bob 冒充。真例 cornell（18 entities，hb_gpu
+  --scene-package SwiftShader exit 0、bounds_delta 全 0）与
+  volumetric_fog（8 entities，σ0.08/spot 95°/blend0.19/sun
+  逐字段核对）已验。
+- **残余登记**：Extract 侧缺的材质通道（clearcoat/sheen/贴图
+  等）不在包内（producer 大声拒）；hb_gpu 消费端拒 GLB node
+  TRS（volumetric_fog Cube node scale/translation 大声拒，
+  包本身真值），补齐须消费端应用 node TRS 且不与包 TRS 双叠。
 
 ## 宿主契约（缺口本体，仓内不写 JS）
 
@@ -240,4 +253,4 @@ fog_raymarch composite 到 canvas（sRGB 画布格式负责编码）；
 | bloom | 强度导出进 uniform；无 blur pass，不假发光 |
 | shadow map | fog pass 已采样；生成 pass 待宿主 |
 | 光度校准（998 等） | 未做；power 原值导出，宿主对 bob 帧登记 |
-| Extract environment 面 | D2 已落（d8bec13）；project 出口带 environment 块、Extract 出口为 gpu-scene 包（上节契约），示例宿主写包/hb_gpu 消费包未接，登记 |
+| Extract environment 面 | D2 已落；gpu-scene/2 包 + producer CLI 出口已落（线7），hb_gpu 消费 cornell 真包 exit 0，volumetric node TRS 消费残余登记 |
