@@ -143,7 +143,7 @@ extras 214/47156、framework 275/84756、platform
 | scene/materials | 16 | 6718 | 16 | 15 | 语义抄入（子面） | hb_pc_material：279 参数注册表（removed 23 loud 拒）/typed 值面（两例用面子集）/options 派生/env 解析/chunk 名计划（executed=false）；其余参数无 typed 槽、序列化/uniform 上传/lit-shader 组装未做，iridescence 无 bob 轴 blocked |
 | scene/particle-system | 4 | 1822 | 4 | 4 | 未抄 | — |
 | scene/renderer | 21 | 6778 | 21 | 25 | 语义抄入（子面） | hb_pc_renderer frame pass 序/layer composition/mesh-instance sort/shadow 组织/env-planar 选择；forward 执行归 bob，shadow/envAtlas 烘焙/planar RT/culler/picker blocked，fast 帧非验收 |
-| scene/shader-lib | 558 | 29948 | 572 | 16 | 语义抄入（子面） | chunk 名登记 237（双语 230/GLSL-only 2/WGSL-only 5，hb_pc_material）；GLSL body 转写 94/170 manifest（82 非空+12 上游空钩子，hb_pc_graphics），未转写 76 名 loud blocked；WGSL/device header body 全未转写，条件预处理未落地，shader 编译 blocked |
+| scene/shader-lib | 558 | 29948 | 572 | 16 | 语义抄入（子面） | chunk 名登记 237（双语 230/GLSL-only 2/WGSL-only 5，hb_pc_material）；GLSL body 转写 132/170 manifest（120 非空+12 上游空钩子，hb_pc_graphics，含残余 76 前半 38 条），未转写 38 名 loud blocked；WGSL/device header body 全未转写，条件预处理未落地，shader 编译 blocked |
 | scene/skybox | 3 | 536 | 3 | 3 | 语义抄入（子面） | envAtlas/skyboxIntensity/box 投影解析与源选择已落（welcome 0.25/car 2.6 两例接声明）；atlas 真采样残差（ENV_IBL_GUARD），skybox 旋转矩阵本体未做 |
 
 ## 残余与下一步口径
@@ -156,7 +156,7 @@ extras 214/47156、framework 275/84756、platform
 - 大残余面（按模块行数序，仅排优先级不算完成率）：
   framework/components 残余 15 kind typed 行、
   platform/graphics GPU 执行接 hb_gpu、scene/shader-lib
-  未转写 76 名 + WGSL body、extras/effects 其余 effect
+  未转写 38 名（残余 76 后半）+ WGSL body、extras/effects 其余 effect
   参数面、framework/parsers 抓取与 GPU 资源面、
   scene/gsplat+gsplat-unified、extras/gizmo 对齐。
   platform/input、xr、physics、sound、font/i18n  维持 blocked，除非用户改口径。

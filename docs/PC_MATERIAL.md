@@ -1,10 +1,11 @@
-# PC_MATERIAL — PlayCanvas scene/material + shader chunks（线3+线4）
+# PC_MATERIAL — PlayCanvas scene/material + shader chunks（线3+线4+线5落bob）
 
 分支 `playcanvas`。参考 `~/workspace/refs/playcanvas`（MIT）：
 `src/scene/materials/`、`src/scene/shader-lib/`、`src/scene/scene.js`。
 新 crate `crates/hb_pc_material/`（Rattle，`--unproved`，无 Python、
 无反射、单文件 ≤1000 行）。**bob traced 是唯一验收**；本 crate 是
-PlayCanvas 参数面/组织面登记，不驱动 bob、不冒充渲染完成。
+PlayCanvas 参数面/组织面登记 + 线5 的 bob 落地降级（`bob_lower.rt`
+产 `mat()` 片段，pipe_writer 仍是唯一 .pipe 写者），不冒充渲染完成。
 
 ## 落了什么
 
@@ -16,6 +17,7 @@ PlayCanvas 参数面/组织面登记，不驱动 bob、不冒充渲染完成。
 | `src/options.rt`（~585 行） | 参数状态 → shader options 派生（`derive_options`）、clearcoat/planar 细节、dirty 规则、validator 枚举集 |
 | `src/values.rt`（990 行，线4） | `StandardMaterialValues` typed 值面（两例用面）+ setter 校验/dirty 语义 + 注册表校验的字符串键写（G2） |
 | `src/chunk_plan.rt`（425 行，线4） | options+env → 有序 chunk 名消费计划（`plan_chunks`，只计划不编译，`executed=false`） |
+| `src/bob_lower.rt`（643 行，线5） | 值面 → bob `mat()` 链片段（`bob_material_fragment`，精确或大声拒绝 + dropped/notes 登记） |
 | `src/error.rt` / `src/lib.rt` | loud error + `selftest()` 聚合 |
 
 ### 参数面（params.rt）
@@ -171,6 +173,44 @@ fresnel/Blinn|GGX → combine/output）。只引用 chunks.rt 既有清单名，
   （BLEND_NORMAL+opacity0.35）出 `opacityPS` 而默认不透明不出
   （early-out 一致）、welcome body（clearCoat0.6+场景 env）全链序。
 
+### 落 bob（bob_lower.rt，线5）
+
+`bob_material_fragment(values) -> {text, dropped, notes}`：值面降级为
+bob `mat()` 链片段（`| mat(color=…, metallic=…, roughness=…)\n`），
+host 拼在 part 后，pipe_writer 仍是唯一整脚本写者。与 `hb_pbr::bob_mat`
+同一契约：**精确或大声拒绝**，每字段要么进片段、要么证明惰性/默认、
+要么具名进 `dropped`（bob 无对应旋钮的标量细化）、要么具名拒绝；
+两处声明式近似进 `notes`。
+
+- 进片段：diffuse→`color=`（调用方声明已是 bob sRGB 口径，不静默
+  gamma 转换，同 hb_pbr）；useMetalness?metalness:0→`metallic=`；
+  `roughness()`（1-gloss / glossInvert 时 gloss 本身）→`roughness=`；
+  clearCoat>0→`clearcoat=`；emissive×emissiveIntensity 分解为
+  `emissive=` 单位色 + `emission=` 峰值；BLEND_NORMAL 的
+  opacity→`alpha=`；cull NONE→`double_sided=true`（bob 接受并忽略，
+  notes 登记）；anisotropyIntensity→`aniso=`（bob brush 帧声明式
+  近似，notes 登记，同 hb_pbr 先例）。
+- 声明式近似：useLighting=false（welcome backdrop/sparkle/glow）bob
+  无 unlit 旋钮，diffuse 以 emission 承载于黑底色，notes 登记。
+- dropped 具名（不静默丢）：ambient≠白、clearCoatGloss（welcome body
+  0.9）、reflectivity≠1、enableGGXSpecular=false（bob 高光模型固定，
+  默认材质即此项）、occludeSpecular、diffuseVertexColor、
+  alphaToCoverage、depthWrite=false + opacityFadesSpecular=false
+  （car glass 两项）、depthFunc、useFog/useTonemap=false、惰性
+  metalness/specular/alphaTest<0/box、opacity 无 blend、blend NORMAL
+  但 opacity=1。
+- 具名拒绝：任一 map 存在（值面只存存在性、无资产名，资产面供名后
+  才能落；为此 values.rt 补齐 useFog/useTonemap/occludeSpecular/
+  metalnessMap/glossMap/clearCoatMap/clearCoatGlossMap getter，
+  防已设字段静默丢）、材质 env 贴图/planar/cubeMapProjection
+  （bob 环境是 scene 级，归 env 线）、useSkybox=false、specular
+  工作流 F0 色、specularityFactor≠1、sheen/iridescence/
+  diffuseTransmission/dispersion/refraction/shadowCatcher、
+  alphaTest>0（bob 无 cutout）、NONE/NORMAL 外 blend、depthTest=false、
+  cull FRONT/FRONTANDBACK、clearCoat<0、unlit+clearCoat、负 emissive、
+  以及任一承载标量出 bob [0,1]（PC setter 不 clamp，如 gloss 1.5
+  → roughness -0.5 拒绝，不静默 clamp）。
+
 ## 自测
 
 已接进 `tools/build.ml` + `hb_cli` selftest 汇总（协调者接线）。
@@ -191,6 +231,16 @@ box 负半 extents、字符串键拼写/kind/无槽拒绝、计划
 `executed=false`）。hb_cli 全量 selftest 已接线
 （cff89fa），线7台账复算实跑同为 46。
 
+线5（bob_lower）后：`ocaml tools/build.ml hb_cli` 全编
+`--unproved` 绿，`hb_cli selftest` 全量 exit 0，
+`selftest hb_pc_material: 65`（46 + bob_lower 19：
+默认片段逐字钉、welcome body clearcoat/clearCoatGloss
+dropped、car glass alpha + 两项 dropped、logo emissive
+分解、unlit emission 承载、glossInvert roughness，
+及 13 负探针：diffuseMap/glossMap/envAtlas/useSkybox/
+specular/specularityFactor/sheen/alphaTest/additive
+blend/cull front/clearCoat<0/gloss 1.5/diffuse>1 全拒绝）。
+
 ## 残余（登记，不假修）
 
 - 值面只覆盖两例用面 + options 输入子集：279 参数中其余
@@ -208,3 +258,10 @@ box 负半 extents、字符串键拼写/kind/无槽拒绝、计划
   面，镜像相机渲染（PlanarRenderer）不在本 crate。
 - 与 fast 路径现有 env IBL（`docs/ENV_IBL_GUARD.md` 等）的对接未做；
   本登记供其对齐 `useSkybox` 默认开、scene intensity 语义。
+- bob 落地残余（线5）：map 资产名未供（存在即拒绝，待资产面供名 +
+  texture=/rough_tex=/normal_tex= 映射与 channel 审计）；材质 env/
+  planar/useSkybox=false 待 env 线 scene 级对接；sheen 强度/色不在
+  值面（useSheen 拒绝，bob sheen= 待值面扩槽）；示例 host 尚未消费
+  `bob_material_fragment`（welcome/car 材质仍走 glTF/声明面，
+  真接线归示例线/协调者）；片段未经 bob traced 真渲染验证，
+  不冒充验收。
