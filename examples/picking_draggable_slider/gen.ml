@@ -37,16 +37,19 @@ let () =
   Hb_geometry.cone_scene "cursor.glb" (0., -0.55, 3.35) (0., -0.55, 2.95)
     0.2 24;
   (* Capture lamp + CaptureEnabled toggle tile. *)
-  Hb_geometry.box_scene "capture_lamp.glb" (-1.55, -0.1, 1.15)
-    (2.6, 0.24, 0.62) 0.;
-  Hb_geometry.box_scene "capture_toggle.glb" (1.55, -0.1, 1.15)
-    (1.7, 0.24, 0.62) 0.;
-  (* Value readout bars behind the track. *)
+  (* Line4 residual: upstream column order -- decoy button
+     row under the slider, toggle+reset row below it; the
+     green/purple tiles no longer overlap the blue row. *)
+  Hb_geometry.box_scene "capture_lamp.glb" (-1.35, -0.1, 0.3)
+    (2.3, 0.24, 0.5) 0.;
+  Hb_geometry.box_scene "capture_toggle.glb" (1.35, -0.1, 0.3)
+    (1.5, 0.24, 0.5) 0.;
+  (* Decoy buttons A-E (value bars) under the track. *)
   for i = 0 to 4 do
     Hb_geometry.box_scene
       (Printf.sprintf "value_bar_%d.glb" i)
-      (-2.4 +. 1.2 *. float_of_int i, 0.05, 0.45)
-      (1.0, 0.22, 0.55) 0.
+      (-2.4 +. 1.2 *. float_of_int i, 0.05, 1.05)
+      (1.0, 0.22, 0.5) 0.
   done;
   Stroke_scene.text "lbl" (-1.93, 0.0, 3.35) (0.3, 0., 0.)
     (0., 0., 0.3) 0.05 "CAPTURE ON";
