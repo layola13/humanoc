@@ -151,6 +151,27 @@ let load_ply () =
         | _ -> failwith "meshlet: bad PLY face")
   in
   close_in ic;
+  (* bun_zipper_res3 carries duplicate faces (same vertex
+     triple, either winding): bob verify fail-closes
+     "partly doubled" (Action run 222 meshlet fail,
+     line8 batch6). Dedupe by sorted triple, keep first
+     winding. *)
+  let seen = Hashtbl.create 8192 in
+  let faces =
+    Array.of_list
+      (List.filter
+         (fun (a, b, c) ->
+            let key =
+              match List.sort compare [ a; b; c ] with
+              | [ x; y; z ] -> (x, y, z)
+              | _ -> (a, b, c)
+            in
+            if Hashtbl.mem seen key then false
+            else begin Hashtbl.add seen key (); true end)
+         (Array.to_list faces))
+  in
+  Printf.printf "meshlet: bunny faces %d -> %d deduped\n%!"
+    !nf (Array.length faces);
   (verts, faces)
 
 let () =

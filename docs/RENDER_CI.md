@@ -420,3 +420,21 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
 - 04:16 UTC 时 run 222（d4f9235）in_progress、
   run 240（503ebb9）pending；两者结果待验，
   不预先计数。本地单帧不冒充 Action verify。
+- run 222（d4f9235，03:47–04:24 UTC）completed/
+  failure：**281 ok / 11 fail / 292 例**，16/16
+  分片 success、summary 红（04:16 台账时
+  in_progress，04:24 完成，线8 补登）。11 失败：
+  texture / specular_tint / ssr（watertight
+  backdrop/quad）、mesh_ray_cast（gseg_59）、
+  split_screen（q0_plane watertight）、
+  occlusion_culling（pieces!=1）、meshlet
+  （front0 partly doubled）、pan_orbit 四例
+  （asset 子目录暂存，同 run 213 根因）。
+  two_passes 已转 ok。上述多例在 d4f9235 后已
+  被各细节批修复（含线8 第6批 pan_orbit 暂存
+  修复、meshlet 重复面去重 3851→3768；meshlet
+  去重后 front0 仍非水密 boundary125/
+  non-manifold113，zipper 源固有，登记未假修），
+  待含修复新 run 确认，不预先计数。04:31 UTC
+  时 run 247 queued、246 pending、243–245
+  pending 替换取消。
