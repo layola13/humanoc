@@ -1,0 +1,827 @@
+// Shader chunk bodies: gsplat feature collection, vertex (GLSL).
+//
+// gsplatChunksGLSL non-format vertex chunks (collection order).
+//
+// Bodies transcribed verbatim from the PlayCanvas reference
+// (refs/playcanvas, MIT, Copyright (c) 2011-2026 PlayCanvas
+// Ltd.; reference read-only). Each entry names its upstream
+// source file. shader_chunks.rt seeds the feature
+// collections from these tables: a name present here
+// returns its real body from get/#include, a manifest name
+// absent here is a loud blocked error, never an empty
+// string. Byte-identical to the upstream template
+// literals (OCaml verifier, bad=0).
+
+pub const GSPLAT_GLSL_VERT_BODIES: &[(&str, &str)] = &[
+    // gsplatCenterVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatCenter.js
+    ("gsplatCenterVS", r##"
+
+uniform mat4 matrix_model;
+uniform mat4 matrix_view;
+#ifndef GSPLAT_CENTER_NOPROJ
+    uniform vec4 camera_params;             // 1 / far, far, near, isOrtho
+    uniform mat4 matrix_projection;
+    #ifdef GSPLAT_FISHEYE
+        uniform float fisheye_k;
+        uniform float fisheye_inv_k;        // 1.0 / fisheye_k (precomputed on CPU)
+        uniform float fisheye_projMat00;    // projection scale X (precomputed on CPU)
+        uniform float fisheye_projMat11;    // projection scale Y (precomputed on CPU)
+        uniform float projectionFlipY;      // -1 when the render target flips Y, 1 otherwise
+    #endif
+#endif
+
+// project the model space gaussian center to view and clip space
+bool initCenter(vec3 modelCenter, inout SplatCenter center) {
+    mat4 modelView = matrix_view * matrix_model;
+    vec4 centerView = modelView * vec4(modelCenter, 1.0);
+
+    #ifndef GSPLAT_CENTER_NOPROJ
+
+        #ifdef GSPLAT_FISHEYE
+
+            // Generalized fisheye: g(θ) = k·tan(θ/k)
+            // k=2: stereographic, k→∞: equidistant
+            vec3 v = centerView.xyz;
+            float r_xy = length(v.xy);
+            float neg_z = -v.z;
+            float theta = atan(r_xy, neg_z);
+
+            // Cull near the singularity at θ = k·π/2, and at camera origin
+            float maxTheta = min(fisheye_k * 1.5707963, 3.13);
+            if (theta > maxTheta - 0.01 || dot(v, v) < 0.0001) {
+                return false;
+            }
+
+            float tk = theta * fisheye_inv_k;
+            float sin_tk = sin(tk);
+            float cos_tk = cos(tk);
+            float g_theta = fisheye_k * sin_tk / cos_tk;
+            float fisheye_s = (r_xy > 1e-4) ? g_theta / r_xy : (neg_z > 0.0 ? 1.0 / neg_z : 0.0);
+
+            // the fisheye mapping bypasses matrix_projection, which carries the per-pass target
+            // flip, so apply the flip explicitly
+            float fisheyeProjMat11 = fisheye_projMat11 * projectionFlipY;
+            vec2 ndc = vec2(fisheye_projMat00 * fisheye_s * v.x, fisheyeProjMat11 * fisheye_s * v.y);
+
+            float near = camera_params.z;
+            float far = camera_params.y;
+            float linearDepth = neg_z;
+            #if WEBGPU
+                float depthNdc = clamp((linearDepth - near) / (far - near), 0.0, 1.0);
+                #ifdef REVERSE_Z
+                    // reverse-z: 1 at the near clip and 0 at the far clip
+                    depthNdc = 1.0 - depthNdc;
+                #endif
+            #else
+                float depthNdc = clamp(2.0 * (linearDepth - near) / (far - near) - 1.0, -1.0, 1.0);
+            #endif
+
+            center.proj = vec4(ndc, depthNdc, 1.0);
+            center.projMat00 = fisheye_projMat00;
+            center.projMat11 = fisheyeProjMat11;
+            center.fisheyeSinTK = sin_tk;
+            center.fisheyeCosTK = cos_tk;
+            center.fisheyeRxy = r_xy;
+
+        #else
+
+            // early out if splat is behind the camera (perspective only)
+            // orthographic projections don't need this check as frustum culling handles it
+            if (camera_params.w != 1.0 && centerView.z > 0.0) {
+                return false;
+            }
+
+            vec4 centerProj = matrix_projection * centerView;
+
+            // ensure gaussians are not clipped by camera near and far
+            #if WEBGPU
+                centerProj.z = clamp(centerProj.z, 0, abs(centerProj.w));
+            #else
+                centerProj.z = clamp(centerProj.z, -abs(centerProj.w), abs(centerProj.w));
+            #endif
+
+            center.proj = centerProj;
+            center.projMat00 = matrix_projection[0][0];
+            center.projMat11 = matrix_projection[1][1];
+
+        #endif
+
+    #endif
+
+    center.view = centerView.xyz / centerView.w;
+    center.modelView = modelView;
+    return true;
+}
+"##),
+    // gsplatCornerVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatCorner.js
+    ("gsplatCornerVS", r##"
+uniform vec4 viewport_size;             // viewport width, height, 1/width, 1/height
+uniform float minPixelSize;
+#if GSPLAT_AA
+    uniform float antiAliasFilterSize;    // GSplatParams#antiAliasFilterSize, in pixels squared
+#endif
+
+// compute 3d covariance from rotation (w,x,y,z format) and scale
+void computeCovariance(vec4 rotation, vec3 scale, out vec3 covA, out vec3 covB) {
+    mat3 rot = quatToMat3(rotation);
+
+    // M = S * R
+    mat3 M = transpose(mat3(
+        scale.x * rot[0],
+        scale.y * rot[1],
+        scale.z * rot[2]
+    ));
+
+    covA = vec3(dot(M[0], M[0]), dot(M[0], M[1]), dot(M[0], M[2]));
+    covB = vec3(dot(M[1], M[1]), dot(M[1], M[2]), dot(M[2], M[2]));
+}
+
+// calculate the clip-space offset from the center for this gaussian
+bool initCornerCov(SplatSource source, SplatCenter center, out SplatCorner corner, vec3 covA, vec3 covB) {
+
+    mat3 Vrk = mat3(
+        covA.x, covA.y, covA.z, 
+        covA.y, covB.x, covB.y,
+        covA.z, covB.y, covB.z
+    );
+
+    vec3 v = center.view.xyz;
+
+    #ifdef GSPLAT_FISHEYE
+
+        float focal = viewport_size.x * center.projMat00;
+
+        // Generalized fisheye Jacobian for g(θ) = k·tan(θ/k)
+        // fisheyeSinTK, fisheyeCosTK, fisheyeRxy are shared from center shader
+        float r_sq = max(center.fisheyeRxy * center.fisheyeRxy, 1e-8);
+        float d2 = dot(v, v);
+        float neg_z = -v.z;
+        float g_prime = 1.0 / (center.fisheyeCosTK * center.fisheyeCosTK);
+        float g_theta = fisheye_k * center.fisheyeSinTK / center.fisheyeCosTK;
+        float sv = (center.fisheyeRxy > 1e-4) ? g_theta / center.fisheyeRxy : (neg_z > 0.0 ? 1.0 / neg_z : 0.0);
+        float K = (center.fisheyeRxy > 1e-4) ? (g_prime * neg_z / d2 - sv) / r_sq : 0.0;
+
+        mat3 J = mat3(
+            focal * (sv + K * v.x * v.x),  focal * K * v.x * v.y,         focal * g_prime * v.x / d2,
+            focal * K * v.x * v.y,        focal * (sv + K * v.y * v.y),    focal * g_prime * v.y / d2,
+            0.0,                           0.0,                            0.0
+        );
+
+        // mirror the footprint along with the center when the target flips Y
+        J[1] *= sign(center.projMat11);
+
+    #else
+
+        // Standard perspective Jacobian. The focal length in pixels is taken per axis: the two
+        // differ when the viewport's pixel aspect doesn't match the projection's (e.g. a
+        // full-frame projection drawn into half the width of a side-by-side stereo target). The
+        // signs are kept: the footprint is added to the center in clip space, so it must be
+        // mirrored along with it when the projection flips an axis (e.g. a flipY render target).
+        vec2 focal = viewport_size.xy * vec2(center.projMat00, center.projMat11);
+        vec3 vp = camera_params.w == 1.0 ? vec3(0.0, 0.0, 1.0) : v;
+        vec2 J1 = focal / vp.z;
+        vec2 J2 = -J1 / vp.z * vp.xy;
+        mat3 J = mat3(
+            J1.x, 0.0, J2.x,
+            0.0, J1.y, J2.y,
+            0.0, 0.0, 0.0
+        );
+
+    #endif
+
+    mat3 W = transpose(mat3(center.modelView));
+    mat3 T = W * J;
+    mat3 cov = transpose(T) * Vrk * T;
+
+    // early-out gaussians smaller than minPixelSize, before paying for the eigen-decomposition (the vmin
+    // cap below is left out: it only matters on a viewport under minPixelSize / 2 pixels)
+    if (gsplatFootprintSmallerThan(cov[0][0] + GSPLAT_CULL_LOWPASS, cov[0][1], cov[1][1] + GSPLAT_CULL_LOWPASS, minPixelSize)) {
+        return false;
+    }
+
+    // screen-space filter: the classic dilation, or for compensated splats the filter they were
+    // trained with (antiAliasFilterSize is in pixels squared, cov in half pixel units)
+    float lowpass = GSPLAT_LOWPASS;
+    #if GSPLAT_AA
+        bool compensated = true;
+        #ifdef GSPLAT_AA_MIXED
+            // the scene mixes splats trained with and without anti-aliasing; only the ones flagged
+            // in the work buffer are compensated
+            compensated = getAntiAlias();
+        #endif
+        if (compensated) {
+            lowpass = 4.0 * antiAliasFilterSize;
+        }
+
+        // calculate AA factor
+        float detOrig = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
+        float detBlur = (cov[0][0] + lowpass) * (cov[1][1] + lowpass) - cov[0][1] * cov[0][1];
+        corner.aaFactor = compensated ? sqrt(max(detOrig / detBlur, 0.0)) : 1.0;
+    #endif
+
+    float diagonal1 = cov[0][0] + lowpass;
+    float offDiagonal = cov[0][1];
+    float diagonal2 = cov[1][1] + lowpass;
+
+    float mid = 0.5 * (diagonal1 + diagonal2);
+    float radius = length(vec2((diagonal1 - diagonal2) / 2.0, offDiagonal));
+    float lambda1 = mid + radius;
+    float lambda2 = max(mid - radius, 0.1);
+
+    // Use the smaller viewport dimension to limit the kernel size relative to the screen resolution.
+    float vmin = min(1024.0, min(viewport_size.x, viewport_size.y));
+
+    float l1 = 2.0 * min(sqrt(2.0 * lambda1), vmin);
+    float l2 = 2.0 * min(sqrt(2.0 * lambda2), vmin);
+
+    vec2 c = center.proj.ww * viewport_size.zw;
+
+    // cull against frustum x/y axes
+    if (any(greaterThan(abs(center.proj.xy) - vec2(max(l1, l2)) * c, center.proj.ww))) {
+        return false;
+    }
+
+    vec2 diagonalVector = normalize(vec2(offDiagonal, lambda1 - diagonal1));
+    vec2 v1 = l1 * diagonalVector;
+    vec2 v2 = l2 * vec2(diagonalVector.y, -diagonalVector.x);
+
+    corner.offset = vec3((source.cornerUV.x * v1 + source.cornerUV.y * v2) * c, 0.0);
+    corner.uv = source.cornerUV;
+
+    return true;
+}
+
+#if GSPLAT_2DGS
+// 2DGS: Compute oriented quad corner in model space
+void initCorner2DGS(SplatSource source, vec4 rotation, vec3 scale, out SplatCorner corner) {
+    // Scale by 3.0 for 3-sigma coverage
+    vec2 localPos = source.cornerUV * vec2(scale.x, scale.y) * 3.0;
+
+    // Rotate the local position using the quaternion
+    vec3 v = vec3(localPos, 0.0);
+    vec3 t = 2.0 * cross(rotation.xyz, v);
+    corner.offset = v + rotation.w * t + cross(rotation.xyz, t);
+    corner.uv = source.cornerUV;
+}
+#endif
+
+// calculate the clip-space offset from the center for this gaussian
+bool initCorner(SplatSource source, SplatCenter center, out SplatCorner corner) {
+    // Get rotation and scale
+    vec4 rotation = getRotation().yzwx;  // Convert (w,x,y,z) to (x,y,z,w)
+    vec3 scale = getScale();
+
+    // Hook: modify rotation and scale
+    modifySplatRotationScale(center.modelCenterOriginal, center.modelCenterModified, rotation, scale);
+
+    #if GSPLAT_2DGS
+        initCorner2DGS(source, rotation, scale, corner);
+        return true;
+    #else
+        // 3DGS: Use covariance-based screen-space projection
+        // Compute covariance from (possibly modified) rotation and scale
+        vec3 covA, covB;
+        computeCovariance(rotation.wxyz, scale, covA, covB);  // Convert back to (w,x,y,z)
+
+        return initCornerCov(source, center, corner, covA, covB);
+    #endif
+}
+"##),
+    // gsplatCommonVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatCommon.js
+    ("gsplatCommonVS", r##"
+#include "gsplatHelpersVS"
+#include "gsplatFormatVS"
+#include "gsplatStructsVS"
+#include "gsplatDeclarationsVS"
+#include "gsplatModifyVS"
+#include "gsplatEvalSHVS"
+#include "gsplatQuatToMat3VS"
+#include "gsplatReadVS"
+#include "gsplatSourceVS"
+#include "gsplatCenterVS"
+#include "gsplatCornerVS"
+#include "gsplatOutputVS"
+
+#if defined(SHADOW_PASS) || defined(PICK_PASS) || defined(PREPASS_PASS)
+uniform float alphaClip;
+#else
+uniform float alphaClipForward;
+#endif
+
+// modify the gaussian corner; uses alphaClip (non-forward) or alphaClipForward (forward) to match frag
+void clipCorner(inout SplatCorner corner, float alpha) {
+    #if defined(SHADOW_PASS) || defined(PICK_PASS) || defined(PREPASS_PASS)
+        float alphaClipValue = alphaClip;
+    #else
+        float alphaClipValue = alphaClipForward;
+    #endif
+    float clip = min(1.0, sqrt(max(0.0, log(min(alpha, 1.0) / alphaClipValue))) * 0.5);
+    if (alpha > 1.0) {
+        // over-unity opacity: the plain trim at peak 1, stretched past the opaque core (see gsplatHelpersVS)
+        float core = gsplatPlateauCore(alpha);
+        clip = core + (1.0 - core) * clip;
+    }
+    corner.offset *= clip;
+    corner.uv *= clip;
+}
+"##),
+    // gsplatSplatVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatSplat.js
+    ("gsplatSplatVS", r##"
+
+// Splat identification for texture sampling
+struct Splat {
+    uint index;     // linear index into splat data
+    ivec2 uv;       // texture coordinate for sampling
+};
+
+// Global splat instance used by format read functions and load functions
+Splat splat;
+
+// Initialize splat from linear index
+void setSplat(uint idx) {
+    splat.index = idx;
+    splat.uv = ivec2(idx % splatTextureSize, idx / splatTextureSize);
+}
+
+"##),
+    // gsplatEvalSHVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatEvalSH.js
+    ("gsplatEvalSHVS", r##"
+    #if SH_BANDS == 1
+        #define SH_COEFFS 3
+    #elif SH_BANDS == 2
+        #define SH_COEFFS 8
+    #elif SH_BANDS == 3
+        #define SH_COEFFS 15
+    #elif SH_BANDS == 4
+        #define SH_COEFFS 24
+    #else
+        #define SH_COEFFS 0
+    #endif
+
+    #if SH_BANDS > 0
+
+    const float SH_C1 = 0.4886025119029199f;
+
+    #if SH_BANDS > 1
+        const float SH_C2_0 = 1.0925484305920792f;
+        const float SH_C2_1 = -1.0925484305920792f;
+        const float SH_C2_2 = 0.31539156525252005f;
+        const float SH_C2_3 = -1.0925484305920792f;
+        const float SH_C2_4 = 0.5462742152960396f;
+    #endif
+
+    #if SH_BANDS > 2
+        const float SH_C3_0 = -0.5900435899266435f;
+        const float SH_C3_1 = 2.890611442640554f;
+        const float SH_C3_2 = -0.4570457994644658f;
+        const float SH_C3_3 = 0.3731763325901154f;
+        const float SH_C3_4 = -0.4570457994644658f;
+        const float SH_C3_5 = 1.445305721320277f;
+        const float SH_C3_6 = -0.5900435899266435f;
+    #endif
+
+    #if SH_BANDS > 3
+        const float SH_C4_0 = 2.5033429417967046f;
+        const float SH_C4_1 = -1.7701307697799304f;
+        const float SH_C4_2 = 0.9461746957575601f;
+        const float SH_C4_3 = -0.6690465435572892f;
+        const float SH_C4_4 = 0.10578554691520431f;
+        const float SH_C4_5 = -0.6690465435572892f;
+        const float SH_C4_6 = 0.47308734787878004f;
+        const float SH_C4_7 = -1.7701307697799304f;
+        const float SH_C4_8 = 0.6258357354491761f;
+    #endif
+
+    // see https://github.com/graphdeco-inria/gaussian-splatting/blob/main/utils/sh_utils.py
+    vec3 evalSH(in vec3 sh[SH_COEFFS], in vec3 dir) {
+        float x = dir.x;
+        float y = dir.y;
+        float z = dir.z;
+
+        // 1st degree
+        vec3 result = SH_C1 * (-sh[0] * y + sh[1] * z - sh[2] * x);
+
+        #if SH_BANDS > 1
+            // 2nd degree
+            float xx = x * x;
+            float yy = y * y;
+            float zz = z * z;
+            float xy = x * y;
+            float yz = y * z;
+            float xz = x * z;
+
+            result +=
+                sh[3] * (SH_C2_0 * xy) +
+                sh[4] * (SH_C2_1 * yz) +
+                sh[5] * (SH_C2_2 * (2.0 * zz - xx - yy)) +
+                sh[6] * (SH_C2_3 * xz) +
+                sh[7] * (SH_C2_4 * (xx - yy));
+        #endif
+
+        #if SH_BANDS > 2
+            // 3rd degree
+            result +=
+                sh[8]  * (SH_C3_0 * y * (3.0 * xx - yy)) +
+                sh[9]  * (SH_C3_1 * xy * z) +
+                sh[10] * (SH_C3_2 * y * (4.0 * zz - xx - yy)) +
+                sh[11] * (SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) +
+                sh[12] * (SH_C3_4 * x * (4.0 * zz - xx - yy)) +
+                sh[13] * (SH_C3_5 * z * (xx - yy)) +
+                sh[14] * (SH_C3_6 * x * (xx - 3.0 * yy));
+        #endif
+
+        #if SH_BANDS > 3
+            // 4th degree (dir is unit length, so the r^2 factors of the basis are dropped)
+            result +=
+                sh[15] * (SH_C4_0 * xy * (xx - yy)) +
+                sh[16] * (SH_C4_1 * yz * (3.0 * xx - yy)) +
+                sh[17] * (SH_C4_2 * xy * (7.0 * zz - 1.0)) +
+                sh[18] * (SH_C4_3 * yz * (7.0 * zz - 3.0)) +
+                sh[19] * (SH_C4_4 * (zz * (35.0 * zz - 30.0) + 3.0)) +
+                sh[20] * (SH_C4_5 * xz * (7.0 * zz - 3.0)) +
+                sh[21] * (SH_C4_6 * (xx - yy) * (7.0 * zz - 1.0)) +
+                sh[22] * (SH_C4_7 * xz * (xx - 3.0 * yy)) +
+                sh[23] * (SH_C4_8 * (xx * (xx - 3.0 * yy) - yy * (3.0 * xx - yy)));
+        #endif
+
+        return result;
+    }
+    #endif
+"##),
+    // gsplatHelpersVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatHelpers.js
+    ("gsplatHelpersVS", r##"
+// Make splat spherical by setting uniform scale
+// Use size = 0.0 to hide the splat
+void gsplatMakeSpherical(inout vec3 scale, float size) {
+    scale = vec3(size);
+}
+
+// Get RMS size from scale vector
+float gsplatGetSizeFromScale(vec3 scale) {
+    return sqrt((scale.x * scale.x + scale.y * scale.y + scale.z * scale.z) / 3.0);
+}
+
+// Screen-space low-pass filter added to the projected 2D covariance. The covariance is built with
+// focal = viewport size * projection scale, which is twice the focal length in pixels, so it is in
+// (half pixel)^2 units and the 0.3 px^2 filter of 3DGS is 1.2 here.
+const float GSPLAT_LOWPASS = 1.2;
+
+// Filter the size and contribution culls measure the footprint with: 0.075 px^2 (0.3 here). With the
+// full filter every splat is at least 3.1 px wide, so the default culls would stop firing on distant
+// content and multiply its fill cost. This keeps culling the splats it did before the filter was
+// corrected to 0.3 px^2.
+const float GSPLAT_CULL_LOWPASS = 0.3;
+
+// Returns true when a splat with the screen covariance [a b; b c] (in the units above) is drawn
+// smaller than size pixels. The drawn ellipse reaches 2 * sqrt(2) standard deviations, a major-axis
+// diameter of 2 * sqrt(2 * lambda1) pixels, so the test is lambda1 < size^2 / 8, done without square
+// roots: t exceeds lambda1 exactly when it lies above the mean of the eigenvalues and the
+// characteristic polynomial (t - a)(t - c) - b^2 is positive there.
+bool gsplatFootprintSmallerThan(float a, float b, float c, float size) {
+    float t = size * size * 0.125;
+    return t > 0.5 * (a + c) && (t - a) * (t - c) > b * b;
+}
+
+// Over-unity opacity: a gaussian whose opacity A exceeds 1 - the mass of several gaussians merged by
+// decimation, stored by SOG v3 and the PLY opacity_linear column up to 1.5625, the top of the SOG v3
+// opacity byte - is drawn with peak alpha 1 as an opaque core of radius u0, a fraction of the quad, with the
+// plain gaussian's falloff stretched over the rest of the quad: normExp(((r - u0) / (1 - u0))^2), r = |uv|.
+// The quad, culls and extent are therefore the plain gaussian's, and u0 = 0 is the plain gaussian.
+
+// The core radius u0 for opacity A: 0 up to A = 1. The drawn mass relative to a plain gaussian of opacity 1
+// is 1 + (a u0^2 + b u0) / G1, where G0 and G1 integrate normExp(c^2) and c normExp(c^2) over c in [0, 1],
+// a = 1/2 - G0 + G1 and b = G0 - 2 G1, so the u0 drawing exactly A times that mass is this root
+// (u0 <= 0.2625).
+float gsplatPlateauCore(float A) {
+    float t = clamp(A - 1.0, 0.0, 0.5625);
+    return sqrt(0.28986718 + 0.62504992 * t) - 0.53839315;
+}
+"##),
+    // gsplatModifyVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatModify.js
+    ("gsplatModifyVS", r##"
+// Modify splat center position
+void modifySplatCenter(inout vec3 center) {
+    // Example: center.y += 1.0; // offset all splats up by 1 unit
+}
+
+// Modify splat rotation and scale (more efficient than modifyCovariance)
+// Parameters:
+//   originalCenter - center before any modification
+//   modifiedCenter - center after modifyCenter/modifySplatCenter
+//   rotation       - quaternion (x,y,z,w) format
+//   scale          - scale vector
+void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter, inout vec4 rotation, inout vec3 scale) {
+    // Example to scale all splats by 2x:
+    // scale *= 2.0;
+    //
+    // Example to clamp size to a range:
+    // float size = gsplatGetSizeFromScale(scale);
+    // float newSize = clamp(size, 0.01, 0.5);
+    // scale *= newSize / size;
+    //
+    // Example to make splats spherical:
+    // float size = gsplatGetSizeFromScale(scale);
+    // gsplatMakeSpherical(scale, size * 0.5);
+    //
+    // To hide a splat:
+    // scale = vec3(0.0);
+}
+
+// Modify splat color
+void modifySplatColor(vec3 center, inout vec4 color) {
+    // Example: color.rgb *= 0.5; // darken all splats
+}
+"##),
+    // gsplatQuatToMat3VS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatQuatToMat3.js
+    ("gsplatQuatToMat3VS", r##"
+mat3 quatToMat3(vec4 R) {
+    vec4 R2 = R + R;
+    float X = R2.x * R.w;
+    vec4 Y  = R2.y * R;
+    vec4 Z  = R2.z * R;
+    float W = R2.w * R.w;
+
+    return mat3(
+        1.0 - Z.z - W,
+              Y.z + X,
+              Y.w - Z.x,
+              Y.z - X,
+        1.0 - Y.y - W,
+              Z.w + Y.x,
+              Y.w + Z.x,
+              Z.w - Y.x,
+        1.0 - Y.y - Z.z
+    );
+}
+
+// Quaternion multiplication: result = a * b
+vec4 quatMul(vec4 a, vec4 b) {
+    return vec4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+"##),
+    // gsplatStructsVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatStructs.js
+    ("gsplatStructsVS", r##"
+
+// Shared splat identification (index, uv) and setSplat() helper
+#include "gsplatSplatVS"
+
+// stores the render order and corner for this vertex
+struct SplatSource {
+    uint order;         // render order
+    vec2 cornerUV;      // corner coordinates for this vertex of the gaussian (-1, -1)..(1, 1)
+};
+
+// stores the camera and clip space position of the gaussian center
+struct SplatCenter {
+    vec3 view;          // center in view space
+    vec4 proj;          // center in clip space
+    mat4 modelView;     // model-view matrix
+    float projMat00;    // element [0][0] of the projection matrix
+    float projMat11;    // element [1][1] of the projection matrix
+    vec3 modelCenterOriginal;   // original model center before modification
+    vec3 modelCenterModified;   // model center after modification
+    #ifdef GSPLAT_FISHEYE
+        float fisheyeSinTK;     // sin(theta / k), shared with corner shader
+        float fisheyeCosTK;     // cos(theta / k), shared with corner shader
+        float fisheyeRxy;       // length(v.xy), shared with corner shader
+    #endif
+};
+
+// stores the offset from center for the current gaussian
+struct SplatCorner {
+    vec3 offset;        // corner offset (clip XY for 3DGS, model XYZ for 2DGS)
+    vec2 uv;            // corner uv
+    #if GSPLAT_AA
+        float aaFactor; // for scenes generated with antialiasing
+    #endif
+
+    vec2 v;
+    float dlen;
+};
+
+"##),
+    // gsplatOutputVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatOutput.js
+    ("gsplatOutputVS", r##"
+
+#include "tonemappingPS"
+#include "decodePS"
+#include "gammaPS"
+#include "fogPS"
+
+#if FOG != NONE && !defined(GSPLAT_NO_FOG)
+    #define GSPLAT_FOG
+#endif
+
+#if TONEMAP != NONE && !defined(GSPLAT_NO_TONEMAP)
+    #define GSPLAT_TONEMAP
+#endif
+
+// prepare the output color for the given gamma-space color
+vec3 prepareOutputFromGamma(vec3 gammaColor, float depth) {
+    vec3 color = gammaColor;
+
+    // decode to linear when we need linear-space processing
+    #if defined(GSPLAT_TONEMAP) || GAMMA == NONE || defined(GSPLAT_FOG)
+        color = decodeGamma(color);
+    #endif
+
+    // apply fog in linear space
+    #ifdef GSPLAT_FOG
+        color = addFog(color, depth);
+    #endif
+
+    // apply tonemapping
+    #ifdef GSPLAT_TONEMAP
+        color = toneMap(color);
+    #endif
+
+    // encode to gamma when needed
+    #if defined(GSPLAT_TONEMAP) || (GAMMA != NONE && defined(GSPLAT_FOG))
+        color = gammaCorrectOutput(color);
+    #endif
+
+    return color;
+}
+"##),
+    // gsplatSourceVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatSource.js
+    ("gsplatSourceVS", r##"
+attribute vec3 vertex_position;         // xy: cornerUV, z: render order offset within instance
+
+uniform uint numSplats;                 // total number of splats
+uniform highp usampler2D splatOrder;    // per-splat index to source gaussian
+
+// initialize the splat source structure and global splat
+bool initSource(out SplatSource source) {
+    // calculate splat order from instance index and vertex position offset
+    source.order = uint(gl_InstanceID) * {GSPLAT_INSTANCE_SIZE}u + uint(vertex_position.z);
+
+    // return if out of range (since the last block of splats may be partially full)
+    if (source.order >= numSplats) {
+        return false;
+    }
+
+    ivec2 orderUV = ivec2(source.order % splatTextureSize, source.order / splatTextureSize);
+
+    // read splat id and initialize global splat for format read functions
+    uint splatId = texelFetch(splatOrder, orderUV, 0).r;
+    setSplat(splatId);
+
+    // get the corner
+    source.cornerUV = vertex_position.xy;
+
+    return true;
+}
+"##),
+    // gsplatVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplat.js
+    ("gsplatVS", r##"
+#ifdef GSPLAT_USER_VARYINGS
+    #include "gsplatUserVaryingsVS"
+#endif
+#include "gsplatCommonVS"
+
+varying mediump vec2 gaussianUV;
+// gaussianColor, id and vLinearDepth are constant across each splat, but deliberately not flat:
+// flat varyings cost 20-60% GPU time on Apple GPUs before Apple9 (M1, M2, A14-A16), and gain at
+// most a few percent elsewhere. See https://github.com/playcanvas/engine/issues/10085
+varying mediump vec4 gaussianColor;
+
+#ifndef DITHER_NONE
+    varying float id;
+#endif
+
+mediump vec4 discardVec = vec4(0.0, 0.0, 2.0, 1.0);
+
+#if defined(PREPASS_PASS) || defined(SCENE_TEXTURE_DEPTH)
+    varying float vLinearDepth;
+#endif
+
+#if defined(GSPLAT_UNIFIED_ID) && defined(PICK_PASS)
+    flat varying uint vPickId;
+#endif
+
+#ifdef GSPLAT_OVERDRAW
+    uniform sampler2D colorRamp;
+    uniform float colorRampIntensity;
+#endif
+
+void main(void) {
+    // read gaussian details
+    SplatSource source;
+    if (!initSource(source)) {
+        gl_Position = discardVec;
+        return;
+    }
+
+    vec3 modelCenter = getCenter();
+
+    SplatCenter center;
+    center.modelCenterOriginal = modelCenter;
+    
+    modifySplatCenter(modelCenter);
+    center.modelCenterModified = modelCenter;
+
+    if (!initCenter(modelCenter, center)) {
+        gl_Position = discardVec;
+        return;
+    }
+
+    // project center to screen space
+    SplatCorner corner;
+    if (!initCorner(source, center, corner)) {
+        gl_Position = discardVec;
+        return;
+    }
+
+    // read color
+    #ifdef GSPLAT_SEPARATE_OPACITY
+        float opacity = getOpacity(); // must run before getColor() to cache color data
+        vec4 clr = vec4(getColor(), opacity);
+    #else
+        vec4 clr = getColor();
+    #endif
+
+    #if GSPLAT_AA
+        // apply AA compensation
+        clr.a *= corner.aaFactor;
+    #endif
+
+    // evaluate spherical harmonics
+    #if SH_BANDS > 0
+        // calculate the model-space view direction. Orthographic view rays are all parallel to the
+        // camera forward, rather than running from the camera position to the splat.
+        vec3 viewDir = camera_params.w == 1.0 ? vec3(0.0, 0.0, -1.0) : center.view;
+        vec3 dir = normalize(viewDir * mat3(center.modelView));
+
+        // read sh coefficients
+        vec3 sh[SH_COEFFS];
+        float scale;
+        readSHData(sh, scale);
+
+        // evaluate
+        clr.xyz += evalSH(sh, dir) * scale;
+    #endif
+
+    modifySplatColor(modelCenter, clr);
+
+    // discard splats with alpha too low to contribute any visible pixel (threshold matches frag pass)
+    #if defined(SHADOW_PASS) || defined(PICK_PASS) || defined(PREPASS_PASS)
+        float alphaClipValue = alphaClip;
+    #else
+        float alphaClipValue = alphaClipForward;
+    #endif
+    if (clr.w <= alphaClipValue) {
+        gl_Position = discardVec;
+        return;
+    }
+
+    clipCorner(corner, clr.w);
+
+    // over-unity opacity (see gsplatHelpersVS): above 1, the alpha passed to the fragment shader is
+    // 1 + the core radius instead, drawn with peak alpha 1
+    if (clr.w > 1.0) {
+        clr.w = 1.0 + gsplatPlateauCore(clr.w);
+    }
+
+    // write output
+    #if GSPLAT_2DGS
+        // 2DGS: Project world corner directly
+        vec3 modelCorner = center.modelCenterModified + corner.offset;
+        gl_Position = matrix_projection * center.modelView * vec4(modelCorner, 1.0);
+    #else
+        gl_Position = center.proj + vec4(corner.offset.xyz, 0);
+    #endif
+    gaussianUV = corner.uv;
+
+    #ifdef GSPLAT_OVERDRAW
+        // Overdraw visualization mode: color by elevation
+        float t = clamp(modelCenter.y / 20.0, 0.0, 1.0);
+        vec3 rampColor = textureLod(colorRamp, vec2(t, 0.5), 0.0).rgb;
+        clr.a = min(clr.a, 1.0) * (1.0 / 32.0) * colorRampIntensity;
+        gaussianColor = vec4(rampColor, clr.a);
+    #else
+        gaussianColor = vec4(prepareOutputFromGamma(max(clr.xyz, 0.0), -center.view.z), clr.w);
+    #endif
+
+    #ifndef DITHER_NONE
+        id = float(splat.index);
+    #endif
+
+    #if defined(PREPASS_PASS) || defined(SCENE_TEXTURE_DEPTH)
+        vLinearDepth = -center.view.z;
+    #endif
+
+    #if defined(GSPLAT_UNIFIED_ID) && defined(PICK_PASS)
+        vPickId = loadPcId().r;
+    #endif
+}
+"##),
+    // gsplatFormatVS <- src/scene/shader-lib/glsl/chunks/gsplat/vert/gsplatFormat.js
+    ("gsplatFormatVS", r##"
+uniform uint splatTextureSize;
+"##),
+];

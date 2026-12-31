@@ -74,7 +74,7 @@ stage 未探。故 `Shader.ready` 仍恒 false、
 | `device.rt` | graphics-device.js | initOptions 默认值、保守 caps、render-state cache（initializeRenderState 默认 CULLFACE_BACK/DepthState() 与 setDrawStates 默认 NOBLEND/NODEPTH/CULLFACE_NONE 两套都转写）、资源注册表 + VRAM 记账、绑定状态、frame 计数、draw 校验+记录、uniform 命名值存储、context lost/restore 全资源传播、destroy |
 | `uniform.rt` | uniform-buffer-format.js / uniform-buffer.js / scope-id.js / scope-space.js / versioned-object.js | UNIFORMTYPE 清单 50 码（GLSL 名/分量数/storage 家族）、UniformFormat（array update type、mat2/mat3 数组 loud）、std140 布局（vec3 按 vec4 对齐、数组 vec4 stride、byteSize 16 对齐）+ packUniforms 排序、UniformBuffer CPU storage typed 写（mat2/mat3 列 padding、bool 存 int32、家族/长度 loud）、ScopeSpace resolve/revision/removeValue、update_from_scope 写 CPU 后 upload loud blocked 计数 |
 | `bind_group.rt` | bind-group-format.js / bind-group.js / view-bind-group-format.js | BindFormat 四类（uniform/storage buffer、texture、storage texture）、visibility 校验、vertex storage 只读规则、multisampled 强制无 sampler + float→unfilterable、substitute white（uSceneDepthMap）/pink、slot 顺序分配（texture+sampler 占 2）、上游 key 形态、BindGroup 赋值/dirty（同值不脏、generation 变化脏、container 变化脏）、scope update 缺纹理 substitute 记录/缺 storage loud、commit 记录 executed=false、view format 排序 + key 缓存 |
-| `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js / scene/shader-lib/glsl/collections/ | 12 个 built-in collection 清单（4 个 device header + shaderChunksGLSL 159 名 + composeChunksGLSL 10 上游名与本地 composeBloomPS 键 + shadowChunksGLSL 8 名 + areaLightChunksGLSL 2 名 + shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名与本地 composeBloomPS 键 + shadowChunksWGSL 8 名 + areaLightChunksWGSL 2 名）、已转写名 get/include 返回真 body、未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填未转写 seeded 名允许）、merge_under 优先级（own include 胜）、#include 递归展开吃真 body（cycle/unknown loud；count 形 `"name, COUNT_DEFINE"` 在 expand_includes 入口 loud 指 preprocess）、set_chunk 覆盖安装（上游 Map.set）、preprocess 装配入口（defines code 前置 + 条件求值，seeded 未转写名 loud blocked、缺名 loud unknown）、conditional directive 检测、`transcribed_body`（scene GLSL 名作用域）/ `transcribed_body_in`（collection 作用域）/ `chunk_body_ledger` / `wgsl_chunk_body_ledger` / `device_header_ledger` / `feature_chunk_body_ledger` 台账 |
+| `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js / scene/shader-lib/glsl/collections/ | 16 个 built-in collection 清单（4 个 device header + shaderChunksGLSL 159 名 + composeChunksGLSL 10 上游名与本地 composeBloomPS 键 + shadowChunksGLSL 8 名 + areaLightChunksGLSL 2 名 + particleChunksGLSL 41 名 + gsplatChunksGLSL 25 名 + shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名与本地 composeBloomPS 键 + shadowChunksWGSL 8 名 + areaLightChunksWGSL 2 名 + particleChunksWGSL 41 名 + gsplatChunksWGSL 26 名）、已转写名 get/include 返回真 body、未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填未转写 seeded 名允许）、merge_under 优先级（own include 胜）、#include 递归展开吃真 body（cycle/unknown loud；count 形 `"name, COUNT_DEFINE"` 在 expand_includes 入口 loud 指 preprocess）、set_chunk 覆盖安装（上游 Map.set）、preprocess 装配入口（defines code 前置 + 条件求值，seeded 未转写名 loud blocked、缺名 loud unknown）、conditional directive 检测、`transcribed_body`（scene GLSL 名作用域）/ `transcribed_body_in`（collection 作用域）/ `chunk_body_ledger` / `wgsl_chunk_body_ledger` / `device_header_ledger` / `feature_chunk_body_ledger` / `particle_chunk_body_ledger` / `gsplat_chunk_body_ledger` 台账；feature body 只在自身 collection 作用域解析，跨作用域 None loud |
 | `preprocessor.rt` / `preprocessor_eval.rt` | core/preprocessor.js + shader-definition-utils.js getDefinesCode | Preprocessor.run 语义转写：#define/#undef/#ifdef/#ifndef/#if/#elif/#else/#endif/#extension 条件求值、count include（`{i}` 索引替换）、{NAME} 注入 define、整数 define 数组尺寸替换、注释剥离（`://` 保留）、空行折叠、stripDefines/stripUnusedColorAttachments；表达式求值含上游怪癖（define 值字符串比较 `"10" < "2"`、defined()/!defined()、&&/||/括号、数值/布尔字面量、+/- loud）；defines_code（caps + defines 两段） |
 | `runtime_chunks.rt` | scene/shader-lib/programs/lit-shader.js + constants.js primitiveGlslToWgslTypeMap | 运行时生成 chunk：varyings_code（GLSL `varying type name;` / WGSL `varying name: type;` + VARYING_ define，重复/非法名/WGSL 无映射类型 loud）、install_lit_runtime_chunks 把 varyingsVS/varyingsPS/frontendDeclPS/frontendCodePS 以覆盖语义装入 collection（frontend 缺省空串是真 chunk）；litShadowMainPS 非运行时 chunk（shadow feature collection 静态 body，已转写，merge 该 collection 后 shadow pass 可装配、未 merge 时 loud 点名） |
 | `lit_options.rt` / `lit_assembly.rt` | scene/shader-lib/programs/lit-shader.js + scene/constants.js 名表 | lit 程序组装计划面：LitAssemblyOptions（pass/灯/clustered/env/specular/refraction/clearcoat/uv/skin/morph/frontend/用户 chunk override，枚举名 X-macro 表校验 loud）→ plan_lit_program（lighting/reflections/needsNormal 推导、v/f defines、varyings、attributes、litMainVS/PS 静态 #include 闭包有序 chunk 清单 + missing_chunks 点名）→ assemble_lit_program（scene collection + runtime chunk + preprocessor 真装配完整 VS/PS 文本，executed=false/validated=false/compile_blocked=true）；validate_shader_text/compile_lit_program loud blocked（naga/tint/wgpu/glslangValidator/spirv-val/cargo/rustc 2026-12-31 `command -v` 实测全缺失，VALIDATOR_CANDIDATES 登记）；shadow pass 与定向阴影（shadowCascadesPS）因 feature collection body 不在 scene collection 内 loud 点名 |
@@ -94,8 +94,10 @@ stage 未探。故 `Shader.ready` 仍恒 false、
 | `chunk_bodies_std_frontend.rt` | 同上 standard/frag | 残余 76 后半：stdDeclaration/stdFrontEnd 真 body 2 个 |
 | `chunk_bodies_internal.rt` | 同上 internal + common | 残余 76 后半：morphPS/VS、msdfPS/VS、pick、reprojectPS/VS、reversibleTonemap 真 body 8 个 |
 | `chunk_bodies_feature_shadow.rt` / `chunk_bodies_feature_area.rt` / `chunk_bodies_wgsl_feature_shadow.rt` / `chunk_bodies_wgsl_feature_area.rt` | scene/shader-lib/{glsl,wgsl}/collections/{shadow,area-light}-chunks-*.js + chunks（MIT） | feature collection shadow+area 真 body 20 条（GLSL shadow 8 + area 2、WGSL shadow 8 + area 2，含 litShadowMainPS/ltcPS，逐字转写、每条注上游源文件），`feature_chunk_body_ledger()` = 20/20/0/0，collection 作用域解析、跨 scope 不泄漏 |
+| `chunk_bodies_particle_{glsl,wgsl}_{frag,vert}.rt` | scene/shader-lib/{glsl,wgsl}/chunks/particle/{frag,vert} | particle feature 真 body 82 条（GLSL 41 + WGSL 41，frag 22 + vert 19 每语），逐字转写、每条注上游源文件，OCaml 校验器逐字节 bad=0 |
+| `chunk_bodies_gsplat_{glsl,wgsl}_{frag,vert,formats}.rt` / `chunk_bodies_gsplat_wgsl_hybrid.rt` | scene/shader-lib/{glsl,wgsl}/chunks/gsplat/{frag,vert,vert/formats} | gsplat feature 真 body 51 条（GLSL 25 + WGSL 26，WGSL 独有 gsplatHybridVS 独立成表守 1000 行），逐字转写、OCaml 校验器逐字节 bad=0；上游 gsplat compute 源与 gsplatUser* hook 非 collection 成员、未转写 loud |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `selftest_lit_assembly.rt` / `main.rt` | — | 311 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess、lit 组装段拆 selftest_lit_assembly 守 1000 行）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `selftest_lit_assembly.rt` / `selftest_feature_chunks.rt` / `main.rt` | — | 325 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess、lit 组装段拆 selftest_lit_assembly、particle/gsplat feature 段拆 selftest_feature_chunks 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -243,7 +245,18 @@ manifest 名序与上游 object 序一致（+ 本地 bloom 键）。
   reversibleTonemapPS
 
 未转写 0 名（scene GLSL 两 collection 全转写）。
-particle/gsplat 不在本 collection 内亦未转。device header
+feature particle/gsplat 四 collection 已全转写：
+`particle_chunk_body_ledger()` = 82/82/0/0（GLSL 41 +
+WGSL 41）、`gsplat_chunk_body_ledger()` = 51/51/0/0
+（GLSL 25 + WGSL 26，gsplatHybridVS 为 WGSL 独有、
+GLSL collection 问它 loud unknown），body 逐字转写、
+OCaml 校验器逐字节比对 133 条 bad=0、无空钩子。
+feature 全名单（glsl/wgsl collections/ 各 7 个）：
+shadow 8/8、areaLight 2/2、localShadow 2/1、
+directionalShadow 1/1、directionalPcss 1/1、
+particle 41/41、gsplat 25/26；shadow/area 已转写
+（见下），local/directional/pcss 由他线认领、本线未动。
+device header
 14/14 已转写（见上条 11）。scene WGSL 两 collection
 （shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名 +
 本地 composeBloomPS 键 = 173）已全转写：
@@ -269,8 +282,9 @@ shadowPCSSPS 不在清单）+ areaLightChunksGLSL/WGSL 各
 collection 序一致。litShadowMainPS 是 shadow feature
 collection 静态 body、非运行时生成；scene collection
 单独装配 shadow pass 仍 loud 点名该 chunk，merge
-shadowChunksGLSL 后真装配（自测覆盖）。其余 feature
-collection（local/directional/pcss/particle/gsplat）
+shadowChunksGLSL 后真装配（自测覆盖）。feature
+particle/gsplat 已全转写（见上）；其余 feature
+collection（local/directional/pcss）由他线认领、
 不在本台账口径内，见残余。
 
 ## 残余 / blocked（与 BLOCKED_ITEMS 同步）
@@ -294,11 +308,15 @@ collection（local/directional/pcss/particle/gsplat）
   接线未做（device 仍命名 uniform 值存储）。
 - shader chunk 残余：scene GLSL 未转写 0 名、scene WGSL
   未转写 0 名、device header 未转写 0 条、feature
-  shadow+area 未转写 0 条（20/20，见台账）；
-  其余 feature collection（local/directional/pcss/
-  particle/gsplat）body 未在本节转写、不在上述台账
-  口径内、不冒充清零，未登记 collection 的 builtin
-  loud unknown、跨 scope 查名 None，不返回空串；
+  shadow+area 未转写 0 条（20/20，见台账）、feature
+  particle 82/82 与 gsplat 51/51 已全转写（独立台账，
+  不并入 scene 台账口径）；
+  其余 feature collection（local/directional/pcss）
+  由他线认领、本线未动、不冒充清零，未登记
+  collection 的 builtin loud unknown、跨 scope 查名
+  None，不返回空串；上游 gsplat compute 源
+  （compute-gsplat-*.js）与 gsplatUser* hook chunk
+  非 collection 成员，未转写、问到 loud unknown；
   运行时生成 chunk 与 #if/#define/count 条件求值已落地
   为文本装配面，真 body 的唯一消费方 shader 编译
   仍 blocked，装配不冒充编译。lit 程序组装计划面已落地
@@ -335,7 +353,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 311
+# => selftest hb_pc_graphics: 325
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
