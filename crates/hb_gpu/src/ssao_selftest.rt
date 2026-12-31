@@ -1,0 +1,212 @@
+// hb_gpu::ssao_selftest — pure checks for the SSAO pass
+// (line8): kernel shape invariants, IGN range/determinism,
+// uniform layout + negative probes, CPU-mirror case gates
+// at small size (flat identity, occluder dip, off
+// identity, repeat determinism hold without a device),
+// SPIR-V pin. No Vulkan call; the device path is --ssao.
+
+use crate::shader::validate_spirv;
+use crate::ssao::*;
+use crate::ssao_spirv::{SSAO_FRAGMENT_SPIRV, SSAO_WORDS};
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu ssao selftest failed: {}", what))
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    abs_f32(a - b) < eps
+}
+
+fn f32_at(bytes: &[u8], off: usize) -> f32 {
+    let bits = (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+    f32::from_bits(bits)
+}
+
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+
+    // Kernel: hemisphere (z >= 0), accelerating scale
+    // (length grows with i), golden-spiral z ladder.
+    check(SSAO_TAPS == 16 && SSAO_KERNEL.len() == 16, "16 taps")?;
+    n += 1;
+    let mut prev_len = 0.0f32;
+    let mut i = 0usize;
+    while i < 16 {
+        let k = SSAO_KERNEL[i];
+        check(k[2] >= 0.0, "kernel hemisphere z>=0")?;
+        let len = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
+        check(len > prev_len && len <= 1.0, "kernel accelerating scale")?;
+        prev_len = len;
+        i += 1;
+    }
+    n += 2;
+    check(
+        near(SSAO_KERNEL[15][2], 0.96875, 1e-6),
+        "kernel z ladder top",
+    )?;
+    n += 1;
+
+    // IGN: range + determinism + spatial variation.
+    let mut distinct = 0usize;
+    let mut y = 0u32;
+    while y < 16 {
+        let mut x = 0u32;
+        while x < 16 {
+            let g = ign_hash(x, y);
+            check(g >= 0.0 && g < 1.0, "ign in [0,1)")?;
+            check(g == ign_hash(x, y), "ign deterministic")?;
+            if abs_f32(g - ign_hash(x + 1, y)) > 0.01 {
+                distinct += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    n += 2;
+    check(distinct * 2 > 256, "ign varies per pixel")?;
+    n += 1;
+
+    // Scene + uniform layout pins.
+    let scene = ssao_scene(854, 480)?;
+    check(
+        scene.half_width == 427 && scene.half_height == 240,
+        "half res 427x240",
+    )?;
+    n += 1;
+    check(ssao_scene(32, 480).is_err(), "too small rejected")?;
+    n += 1;
+    let uniform = pack_ssao_uniform(
+        &scene, SSAO_RADIUS, SSAO_BIAS, SSAO_INTENSITY, SSAO_POWER,
+    )?;
+    check(uniform.len() == SSAO_UNIFORM_BYTES, "uniform 48 bytes")?;
+    n += 1;
+    check(
+        near(f32_at(&uniform, 0), SSAO_RADIUS, 1e-7)
+            && near(f32_at(&uniform, 4), SSAO_BIAS, 1e-7)
+            && near(f32_at(&uniform, 8), SSAO_INTENSITY, 1e-7)
+            && near(f32_at(&uniform, 12), SSAO_POWER, 1e-7)
+            && near(f32_at(&uniform, 20), SSAO_TAN_V, 1e-7)
+            && near(f32_at(&uniform, 32), 427.0, 1e-4)
+            && near(f32_at(&uniform, 36), 240.0, 1e-4)
+            && near(f32_at(&uniform, 40), 16.0, 1e-7),
+        "uniform field offsets",
+    )?;
+    n += 1;
+    check(
+        pack_ssao_uniform(&scene, -1.0, SSAO_BIAS, 1.0, 1.0).is_err()
+            && pack_ssao_uniform(&scene, SSAO_RADIUS, -0.1, 1.0, 1.0).is_err()
+            && pack_ssao_uniform(&scene, SSAO_RADIUS, SSAO_BIAS, 99.0, 1.0)
+                .is_err()
+            && pack_ssao_uniform(&scene, SSAO_RADIUS, SSAO_BIAS, 1.0, 0.0)
+                .is_err(),
+        "bad params rejected loudly",
+    )?;
+    n += 1;
+    check(
+        SSAO_BINDING_UNIFORM == 0 && SSAO_BINDING_DEPTH == 1
+            && SSAO_BINDING_NORMAL == 2,
+        "bindings registered",
+    )?;
+    n += 1;
+
+    // Probe surfaces: box / wall / floor classification.
+    let (box_z, _bn) = surface_at(&scene, 213, 120, true);
+    let (wall_z, _wn) = surface_at(&scene, 10, 10, true);
+    let (flat_z, _fn) = surface_at(&scene, 213, 120, false);
+    check(
+        near(box_z, SSAO_BOX_DEPTH, 1e-6)
+            && near(wall_z, SSAO_WALL_DEPTH, 1e-6)
+            && near(flat_z, SSAO_WALL_DEPTH, 1e-6),
+        "surface depths",
+    )?;
+    n += 1;
+    check(
+        depth_bytes(&scene, true).len()
+            == (scene.half_width * scene.half_height * 4) as usize
+            && normal_bytes(&scene, true).len()
+                == (scene.half_width * scene.half_height * 4) as usize,
+        "input byte sizes",
+    )?;
+    n += 1;
+
+    // CPU mirror gates at small size: the same verify the
+    // GPU readback must pass, fed with mirror bytes.
+    let small = ssao_scene(256, 144)?;
+    let mut metrics: [SsaoMetrics; 4] = [SsaoMetrics {
+        mean_err_bytes: 0.0,
+        max_err_bytes: 0.0,
+        over2_texels: 0,
+        worst_x: 0,
+        worst_y: 0,
+        min_ao: 0.0,
+        mean_ao: 0.0,
+        band_min_ao: 0.0,
+        corner_min_ao: 0.0,
+    }; 4];
+    let mut first_occluder: Vec<u8> = Vec::new();
+    let mut repeat_identical = false;
+    let mut ci = 0usize;
+    while ci < 4 {
+        let case = &SSAO_CASES[ci];
+        let bytes = cpu_ao_bytes(
+            &small, case.occluder, SSAO_RADIUS, SSAO_BIAS,
+            case.intensity, SSAO_POWER,
+        );
+        metrics[ci] = metrics_of(&small, &bytes, &bytes)?;
+        if ci == 1 {
+            first_occluder = bytes;
+        } else if ci == 3 {
+            repeat_identical = bytes == first_occluder;
+        }
+        ci += 1;
+    }
+    match verify_ssao_cases(&metrics, repeat_identical) {
+        Ok(_report) => {}
+        Err(e) => {
+            return Err(format!(
+                "hb_gpu ssao selftest failed: cpu mirror case gates: {} \
+                 (flat min {:.4}, occ band {:.4} corner {:.4} min {:.4} \
+                 mean {:.4}, off min {:.4})",
+                e, metrics[0].min_ao, metrics[1].band_min_ao,
+                metrics[1].corner_min_ao, metrics[1].min_ao,
+                metrics[1].mean_ao, metrics[2].min_ao
+            ));
+        }
+    }
+    n += 1;
+    check(metrics[0].min_ao >= 0.99, "flat AO identity")?;
+    n += 1;
+    check(metrics[1].band_min_ao <= 0.92, "occluder dip present")?;
+    n += 1;
+    check(metrics[2].min_ao >= 0.99, "off AO identity")?;
+    n += 1;
+    check(repeat_identical, "cpu repeat deterministic")?;
+    n += 1;
+    // Negative gate probe: a flat frame passed off as the
+    // occluder case must fail verification (no dip).
+    let mut fake = metrics;
+    fake[1] = metrics[0];
+    check(
+        verify_ssao_cases(&fake, true).is_err(),
+        "flat-as-occluder rejected",
+    )?;
+    n += 1;
+
+    // SPIR-V pin.
+    check(
+        SSAO_FRAGMENT_SPIRV.len() == SSAO_WORDS,
+        "ssao spirv word count pin",
+    )?;
+    n += 1;
+    validate_spirv(SSAO_FRAGMENT_SPIRV, "ssao")?;
+    n += 1;
+
+    Ok(n)
+}

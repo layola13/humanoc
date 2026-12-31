@@ -37,7 +37,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | reflection | 7 | ssr, reflection_probes, pccm, rotate_environment_map, playcanvas_welcome, playcanvas_car, solari_reflections | SSR 屏幕空间 raymarch + planar 反射相机 + probe cubemap | 本节首切片：SSR CPU 参考+探针（tools/fast_probe.ml）；GPU pass/planar/probe 未落 |
 | fast-denoise-artifact | 3 | pan_orbit_camera_cad, pan_orbit_camera_custom_input_plugin, skybox | fast 绘制内 denoise 伪影（白方块/暗三角），非缺效果 | blocked：bob fast 内部，无仓内开关；GPU fast 路径自有 AA（TAA/FXAA）绕开 |
 | shadow | 2 | shadow_caster_receiver, light_textures | shadow atlas + PCF（PlayCanvas 软盒 PCF5 形） | atlas 采样契约已落（fog 线）；atlas 生产者（阴影渲染 pass）未落；gobo alpha 贴图进 atlas 未落 |
-| ao | 1 | ssao | 屏幕空间 AO（半分辨率+双边上采样） | 未落 |
+| ao | 1 | ssao | 屏幕空间 AO（半分辨率+双边上采样） | 半分辨率 AO GPU 真跑（线8，§6）；双边上采样/场景 G-buffer 生产者未落 |
 | sss | 1 | sheen_subsurface | wrap lighting + 厚度近似 | 未落 |
 | lens | 2 | depth_of_field, motion_blur | CoC gather / velocity gather | 未落（config 已抄 hb_post_process，执行 blocked 登记不变） |
 | specular-disc | 1 | spherical_area_lights | 解析 area 高光（LTC/球面近似） | 未落 |
@@ -54,7 +54,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑（解析雾标志清零形） |
 | 3 | planar 反射 | 反射相机重渲镜面面（welcome/car 地面） | 半 | 未落 |
 | 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | CPU 参考+探针落（本节），GPU 未落 |
-| 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | 未落 |
+| 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
 | 6 | 雾 raymarch | 主 pass + per-light quad + 独立 composite（FOG_CHANNEL §5） | 半 | GPU 探针链落，场景合成残余见 FOG_CHANNEL §13 |
 | 7 | 透明/玻璃 | 前向 alpha，折射用屏幕空间偏移近似 | 全 | 包 draw blend 残余登记 |
 | 8 | TAA | 历史累积 + jitter 轮换（雾/SSR 低步数换质量） | 全 | 未落（config 抄、执行 blocked） |
@@ -109,10 +109,43 @@ jitter（IGN/黄金比轮换），同输入同输出可探针。
 - GPU SSR pass 未落：需 depth+normal G-buffer 喂
   origin/dir、roughness blur mip 链、与 env 回退合成；
   CPU 参考是算术真相，不冒充 GPU 已接通。
-- planar 反射相机、probe cubemap、SSAO、SSS wrap、
+- planar 反射相机、probe cubemap、SSAO 上采样与场景
+  G-buffer 生产者（§6）、SSS wrap、
   LTC area 高光、TAA/FXAA 执行、shadow atlas 生产者
   均未落（清单 §2 逐项状态）。
 - bob fast 内 denoise 伪影 3 例无仓内开关，靠 GPU
   fast 自有 AA 绕开前仍注册 traced，不假修。
 - 真 GPU 帧时/画质并排对 PlayCanvas 未验；fast 帧
   永不进验收面，bob traced 唯一真相不变。
+
+## 6. SSAO 切片（线8，2026-12-31）
+
+选型：SSAO 收益面大于 planar（全场景接地感 + ssao 例
+去光追面；planar 只 welcome/car 地面且需反射相机
+重渲）。PlayCanvas built-in ssao 形：半分辨率
+depth+normal、16 tap 确定性半球核（黄金角螺旋、
+加速半径缩放）+ IGN hash 逐像素旋转（fog ign 常量，
+无 RNG）、tangent frame、bias + range check
+smoothstep、pow 强度曲线。`hb_gpu_probe --ssao`
+（crates/hb_gpu/src/ssao*.rt，手 SPIR-V 5461w，
+binding0 uniform / 1 depth R32F / 2 normal RGBA8）。
+
+SwiftShader 854×480 真跑（427×240 半分辨率，
+102,480 texel × 16 tap =
+1,639,680 tap/帧）：flat 墙区 min AO 1.0000、
+occluder 盒旁 band min 0.7373 / 远角 min 1.0000 /
+mean 0.9859、off（intensity 0）min 1.0000、
+repeat 逐字节全等；CPU 镜像 mean err 0.000B，
+102,480 texel 中 2–3 个边缘 texel 6–10B（tap 落
+深度边缘 texel 边界、GLSL/CPU sin/cos 翻转最近
+texel，门 mean≤0.05B + over2≤16 + max≤16B 登记）。
+墙/地凹角真遮蔽 flat 全图 min 0.68，min 门只 gate
+墙区 v≤0.60。无 ICD BLOCKED exit 3；fog/fog-upsample
+回归 ok；selftest 含 ssao +21。
+
+残余：depth/normal 生产者是 CPU 上传探针场景，
+场景包 G-buffer（package MRT 写 normal）未接；
+半→全双边上采样未落（fog_upsample composite 形
+可复用）；AO 合成进 fast 帧（乘 ambient）未落；
+真 GPU 帧时未验。bob traced 唯一验收真相不变，
+GPU/fast 帧永不进 preview/台账。

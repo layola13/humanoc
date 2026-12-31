@@ -1,0 +1,568 @@
+// hb_gpu::ssao — screen-space ambient occlusion contract,
+// CPU reference and probe criteria (line8, 2026-12-31;
+// docs/FAST_PIPELINE.md pass 5). Pure: no Vulkan, no
+// extern. The GPU form is ssao_spirv.rt (hand SPIR-V,
+// bindings 0 uniform, 1 linear depth R32F, 2 view normal
+// RGBA8) driven by ssao_frame.rt at half resolution —
+// the PlayCanvas built-in ssao shape (half-res AO, no
+// ray tracing, no Monte Carlo): a fixed 16-tap hemisphere
+// kernel (golden-angle spiral, accelerating radius
+// scale) rotated per pixel by the deterministic IGN hash
+// (same constants as the fog march ign_jitter, frame 0),
+// tangent frame from the view normal, each tap projected
+// back to screen space and depth-compared with bias +
+// range check. Same input, same output, byte for byte;
+// the repeat case in the probe pins that.
+//
+// View space: camera at origin looking down +Z, +X right,
+// +Y up, linear depth = view Z in metres. v_uv is
+// top-left origin (fog vertex), so reconstruction is
+//   pos = ((2u-1)*tan_h*z, -(2v-1)*tan_v*z, z)
+// and projection is its inverse. Normals are view-space,
+// stored RGBA8 as n*0.5+0.5; the CPU mirror decodes the
+// quantized bytes exactly as the GPU samples them, then
+// normalizes (shader does the same), so quantization is
+// modelled, not ignored. Depth is R32F exact.
+//
+// Probe scene (synthetic, registered): back wall z=10
+// (normal facing camera), floor plane y=-1.2 for
+// v>0.72 (normal up), occluder box z=6 over
+// u in [0.38,0.62], v in [0.30,0.70]. Analytic truth:
+// flat wall AO away from the floor junction is exactly
+// 1 (hemisphere taps sit in front of the surface, never
+// behind it); the wall/floor concave junction genuinely
+// occludes (flat min 0.68 measured there), so min_ao is
+// gated on the wall zone v<=0.60 only; wall texels
+// beside the box lose the taps that land on the box —
+// that dip is the effect, gated below. Cases: flat /
+// occluder / off (intensity 0) / occluder repeat
+// (determinism). Producer of depth/normal here is the
+// CPU-uploaded probe scene; the scene-package G-buffer
+// producer and the bilateral upsample to full res
+// (fog_upsample composite form) are registered residual
+// in docs/FAST_PIPELINE.md. bob remains the sole
+// acceptance truth; GPU frames enter no
+// preview/ledger/verify.
+
+pub const SSAO_TAPS: usize = 16;
+pub const SSAO_RADIUS: f32 = 1.4;
+pub const SSAO_BIAS: f32 = 0.025;
+pub const SSAO_INTENSITY: f32 = 1.5;
+pub const SSAO_POWER: f32 = 1.5;
+pub const SSAO_TAN_V: f32 = 0.57735027;
+pub const SSAO_WALL_DEPTH: f32 = 10.0;
+pub const SSAO_BOX_DEPTH: f32 = 6.0;
+pub const SSAO_FLOOR_Y: f32 = -1.2;
+pub const SSAO_UNIFORM_BYTES: usize = 48;
+/// Descriptor bindings, registered pass contract.
+pub const SSAO_BINDING_UNIFORM: u32 = 0;
+pub const SSAO_BINDING_DEPTH: u32 = 1;
+pub const SSAO_BINDING_NORMAL: u32 = 2;
+
+/// 16-tap hemisphere kernel, tangent space (+Z = normal):
+/// golden-angle spiral a = i*2.39996323, z = (i+0.5)/16,
+/// xy radius sqrt(1-z^2), accelerating scale
+/// lerp(0.1, 1, (i/15)^2). Generated once (OCaml) and
+/// pinned here and as SPIR-V constants in ssao_spirv.rt;
+/// the selftest re-derives the shape invariants.
+pub const SSAO_KERNEL: [[f32; 3]; 16] = [
+    [0.09995116f32, 0.00000000f32, 0.00312500f32],
+    [-0.07634862f32, 0.06994159f32, 0.00975000f32],
+    [0.01001682f32, -0.11413653f32, 0.01812500f32],
+    [0.08074361f32, 0.10531575f32, 0.02975000f32],
+    [-0.15497427f32, -0.02741277f32, 0.04612500f32],
+    [0.15846757f32, -0.10080410f32, 0.06875000f32],
+    [-0.05788084f32, 0.21531382f32, 0.09912500f32],
+    [-0.12051149f32, -0.23203754f32, 0.13875000f32],
+    [0.28330736f32, 0.10346339f32, 0.18912500f32],
+    [-0.31536029f32, 0.13017614f32, 0.25175000f32],
+    [0.15990513f32, -0.34170797f32, 0.32812500f32],
+    [0.12152028f32, 0.38742581f32, 0.41975000f32],
+    [-0.36509451f32, -0.21157973f32, 0.52812500f32],
+    [0.40679271f32, -0.08943224f32, 0.65475000f32],
+    [-0.21492821f32, 0.30571326f32, 0.80112500f32],
+    [-0.03187569f32, -0.24598248f32, 0.96875000f32],
+];
+
+pub fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+fn fract(v: f32) -> f32 {
+    v - v.floor()
+}
+
+/// IGN hash, identical constants/form to fog_upsample
+/// ign_jitter frame 0: fract(52.9829189 *
+/// fract(0.06711056*x + 0.00583715*y)), in [0,1).
+pub fn ign_hash(pixel_x: u32, pixel_y: u32) -> f32 {
+    let inner = 0.06711056 * (pixel_x as f32)
+        + 0.00583715 * (pixel_y as f32);
+    fract(52.9829189 * fract(inner))
+}
+
+pub fn quantize_byte(v: f32) -> u8 {
+    let c = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    };
+    (c * 255.0 + 0.5) as u8
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SsaoScene {
+    pub width: u32,
+    pub height: u32,
+    pub half_width: u32,
+    pub half_height: u32,
+    pub tan_h: f32,
+}
+
+pub fn ssao_scene(width: u32, height: u32) -> Result<SsaoScene, String> {
+    if width < 64 || height < 16 || width > 8192 || height > 8192 {
+        return Err(format!(
+            "ssao size {}x{} out of probe bounds (64..=8192 x 16..=8192)",
+            width, height
+        ));
+    }
+    Ok(SsaoScene {
+        width,
+        height,
+        half_width: width / 2,
+        half_height: height / 2,
+        tan_h: SSAO_TAN_V * (width as f32) / (height as f32),
+    })
+}
+
+/// Analytic probe surface at half-res texel (x, y):
+/// (linear depth, view normal). occluder=false is the
+/// flat control (wall + floor only).
+pub fn surface_at(
+    scene: &SsaoScene,
+    x: u32,
+    y: u32,
+    occluder: bool,
+) -> (f32, [f32; 3]) {
+    let u = ((x as f32) + 0.5) / (scene.half_width as f32);
+    let v = ((y as f32) + 0.5) / (scene.half_height as f32);
+    if occluder && u >= 0.38 && u <= 0.62 && v >= 0.30 && v <= 0.70 {
+        return (SSAO_BOX_DEPTH, [0.0, 0.0, -1.0]);
+    }
+    if v > 0.72 {
+        // Floor plane y = SSAO_FLOOR_Y: z from the ray.
+        let z = -SSAO_FLOOR_Y / ((2.0 * v - 1.0) * SSAO_TAN_V);
+        return (z, [0.0, 1.0, 0.0]);
+    }
+    (SSAO_WALL_DEPTH, [0.0, 0.0, -1.0])
+}
+
+pub fn depth_bytes(scene: &SsaoScene, occluder: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0u32;
+    while y < scene.half_height {
+        let mut x = 0u32;
+        while x < scene.half_width {
+            let (z, _n) = surface_at(scene, x, y, occluder);
+            let bits = z.to_bits();
+            out.push((bits & 0xff) as u8);
+            out.push(((bits >> 8) & 0xff) as u8);
+            out.push(((bits >> 16) & 0xff) as u8);
+            out.push(((bits >> 24) & 0xff) as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+pub fn normal_bytes(scene: &SsaoScene, occluder: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0u32;
+    while y < scene.half_height {
+        let mut x = 0u32;
+        while x < scene.half_width {
+            let (_z, n) = surface_at(scene, x, y, occluder);
+            out.push(quantize_byte(n[0] * 0.5 + 0.5));
+            out.push(quantize_byte(n[1] * 0.5 + 0.5));
+            out.push(quantize_byte(n[2] * 0.5 + 0.5));
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// Uniform block, 48 bytes: params (radius, bias,
+/// intensity, power), proj (tan_h, tan_v, 1/half_w,
+/// 1/half_h), size (half_w, half_h, taps, 0). Offsets
+/// pinned by the selftest and ssao_spirv MemberDecorate.
+pub fn pack_ssao_uniform(
+    scene: &SsaoScene,
+    radius: f32,
+    bias: f32,
+    intensity: f32,
+    power: f32,
+) -> Result<Vec<u8>, String> {
+    if radius < 0.0 || radius > 16.0 || bias < 0.0 || bias > 1.0
+        || intensity < 0.0 || intensity > 8.0
+        || power <= 0.0 || power > 8.0
+    {
+        return Err(format!(
+            "ssao params out of range: radius {} bias {} intensity {} power {}",
+            radius, bias, intensity, power
+        ));
+    }
+    let vals: [f32; 12] = [
+        radius,
+        bias,
+        intensity,
+        power,
+        scene.tan_h,
+        SSAO_TAN_V,
+        1.0 / (scene.half_width as f32),
+        1.0 / (scene.half_height as f32),
+        scene.half_width as f32,
+        scene.half_height as f32,
+        SSAO_TAPS as f32,
+        0.0,
+    ];
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < 12 {
+        let bits = vals[i].to_bits();
+        out.push((bits & 0xff) as u8);
+        out.push(((bits >> 8) & 0xff) as u8);
+        out.push(((bits >> 16) & 0xff) as u8);
+        out.push(((bits >> 24) & 0xff) as u8);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len <= 0.0 {
+        return [0.0, 0.0, -1.0];
+    }
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Decoded (quantized) normal at a texel, normalized —
+/// exactly what the shader sees after RGBA8 sampling.
+fn decoded_normal(scene: &SsaoScene, x: u32, y: u32, occluder: bool) -> [f32; 3] {
+    let (_z, n) = surface_at(scene, x, y, occluder);
+    let d = [
+        (quantize_byte(n[0] * 0.5 + 0.5) as f32) / 255.0 * 2.0 - 1.0,
+        (quantize_byte(n[1] * 0.5 + 0.5) as f32) / 255.0 * 2.0 - 1.0,
+        (quantize_byte(n[2] * 0.5 + 0.5) as f32) / 255.0 * 2.0 - 1.0,
+    ];
+    normalize(d)
+}
+
+/// CPU mirror of the shader, one half-res texel.
+/// Tap depth is the nearest texel at the projected uv
+/// (clamp-to-edge), matching the nearest/clamp sampler.
+pub fn cpu_ao_at(
+    scene: &SsaoScene,
+    x: u32,
+    y: u32,
+    occluder: bool,
+    radius: f32,
+    bias: f32,
+    intensity: f32,
+    power: f32,
+) -> f32 {
+    let (z, _n) = surface_at(scene, x, y, occluder);
+    let u = ((x as f32) + 0.5) / (scene.half_width as f32);
+    let v = ((y as f32) + 0.5) / (scene.half_height as f32);
+    let pos = [
+        (2.0 * u - 1.0) * scene.tan_h * z,
+        -(2.0 * v - 1.0) * SSAO_TAN_V * z,
+        z,
+    ];
+    let n = decoded_normal(scene, x, y, occluder);
+    let helper = if abs_f32(n[1]) < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t = normalize(cross(helper, n));
+    let b = cross(n, t);
+    let angle = ign_hash(x, y) * 6.2831855;
+    let ca = angle.cos();
+    let sa = angle.sin();
+    let mut occ = 0.0f32;
+    let mut i = 0usize;
+    while i < SSAO_TAPS {
+        let k = SSAO_KERNEL[i];
+        let kx = k[0] * ca - k[1] * sa;
+        let ky = k[0] * sa + k[1] * ca;
+        let sample = [
+            pos[0] + (t[0] * kx + b[0] * ky + n[0] * k[2]) * radius,
+            pos[1] + (t[1] * kx + b[1] * ky + n[1] * k[2]) * radius,
+            pos[2] + (t[2] * kx + b[2] * ky + n[2] * k[2]) * radius,
+        ];
+        if sample[2] > 0.05 {
+            let su = 0.5 + 0.5 * sample[0] / (sample[2] * scene.tan_h);
+            let sv = 0.5 - 0.5 * sample[1] / (sample[2] * SSAO_TAN_V);
+            let cu = if su < 0.0 {
+                0.0
+            } else if su > 1.0 {
+                1.0
+            } else {
+                su
+            };
+            let cv = if sv < 0.0 {
+                0.0
+            } else if sv > 1.0 {
+                1.0
+            } else {
+                sv
+            };
+            let tx = ((cu * (scene.half_width as f32)) as u32)
+                .min(scene.half_width - 1);
+            let ty = ((cv * (scene.half_height as f32)) as u32)
+                .min(scene.half_height - 1);
+            let (tap_z, _tn) = surface_at(scene, tx, ty, occluder);
+            if tap_z < sample[2] - bias {
+                // Range check: far occluders fade out.
+                let d = abs_f32(z - tap_z);
+                let w = if d <= 0.0 {
+                    1.0
+                } else {
+                    let r = radius / d;
+                    if r > 1.0 { 1.0 } else { r }
+                };
+                // smoothstep(0,1,w)
+                occ += w * w * (3.0 - 2.0 * w);
+            }
+        }
+        i += 1;
+    }
+    let ao = 1.0 - intensity * occ / (SSAO_TAPS as f32);
+    let clamped = if ao < 0.0 {
+        0.0
+    } else if ao > 1.0 {
+        1.0
+    } else {
+        ao
+    };
+    clamped.powf(power)
+}
+
+/// Full half-res CPU AO frame as RGBA8 bytes (AO in RGB,
+/// alpha 255), the readback mirror.
+pub fn cpu_ao_bytes(
+    scene: &SsaoScene,
+    occluder: bool,
+    radius: f32,
+    bias: f32,
+    intensity: f32,
+    power: f32,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0u32;
+    while y < scene.half_height {
+        let mut x = 0u32;
+        while x < scene.half_width {
+            let ao = cpu_ao_at(
+                scene, x, y, occluder, radius, bias, intensity, power,
+            );
+            let byte = quantize_byte(ao);
+            out.push(byte);
+            out.push(byte);
+            out.push(byte);
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SsaoCase {
+    pub name: &'static str,
+    pub occluder: bool,
+    pub intensity: f32,
+}
+
+pub const SSAO_CASES: [SsaoCase; 4] = [
+    SsaoCase { name: "flat", occluder: false, intensity: SSAO_INTENSITY },
+    SsaoCase { name: "occluder", occluder: true, intensity: SSAO_INTENSITY },
+    SsaoCase { name: "off", occluder: true, intensity: 0.0 },
+    SsaoCase { name: "occluder-repeat", occluder: true, intensity: SSAO_INTENSITY },
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct SsaoMetrics {
+    pub mean_err_bytes: f64,
+    pub max_err_bytes: f64,
+    /// Texels with |err| > 2B (edge tap-flips) and the
+    /// worst texel position, for gate diagnosis.
+    pub over2_texels: u32,
+    pub worst_x: u32,
+    pub worst_y: u32,
+    /// Min AO in the wall zone (v<=0.60); the floor
+    /// junction below genuinely occludes, see header.
+    pub min_ao: f32,
+    pub mean_ao: f32,
+    /// Min AO in the wall band just left of the box
+    /// (u in [0.30,0.38], v in [0.40,0.60]): the dip.
+    pub band_min_ao: f32,
+    /// Min AO in the far top-left corner: must stay ~1.
+    pub corner_min_ao: f32,
+}
+
+pub fn metrics_of(
+    scene: &SsaoScene,
+    pixels: &[u8],
+    mirror: &[u8],
+) -> Result<SsaoMetrics, String> {
+    let texels = (scene.half_width * scene.half_height) as usize;
+    if pixels.len() != texels * 4 || mirror.len() != texels * 4 {
+        return Err(format!(
+            "ssao metrics: {} / {} bytes, want {}",
+            pixels.len(),
+            mirror.len(),
+            texels * 4
+        ));
+    }
+    let mut err_sum = 0.0f64;
+    let mut err_max = 0.0f64;
+    let mut over2 = 0u32;
+    let mut worst_x = 0u32;
+    let mut worst_y = 0u32;
+    let mut min_ao = 1.0f32;
+    let mut sum_ao = 0.0f64;
+    let mut band_min = 1.0f32;
+    let mut corner_min = 1.0f32;
+    let mut y = 0u32;
+    while y < scene.half_height {
+        let mut x = 0u32;
+        while x < scene.half_width {
+            let idx = ((y * scene.half_width + x) * 4) as usize;
+            let got = pixels[idx] as f64;
+            let want = mirror[idx] as f64;
+            let err = if got > want { got - want } else { want - got };
+            err_sum += err;
+            if err > 2.0 {
+                over2 += 1;
+            }
+            if err > err_max {
+                err_max = err;
+                worst_x = x;
+                worst_y = y;
+            }
+            let ao = (pixels[idx] as f32) / 255.0;
+            let v_zone = ((y as f32) + 0.5) / (scene.half_height as f32);
+            if v_zone <= 0.60 && ao < min_ao {
+                min_ao = ao;
+            }
+            sum_ao += ao as f64;
+            let u = ((x as f32) + 0.5) / (scene.half_width as f32);
+            let v = ((y as f32) + 0.5) / (scene.half_height as f32);
+            if u >= 0.30 && u < 0.38 && v >= 0.40 && v <= 0.60
+                && ao < band_min
+            {
+                band_min = ao;
+            }
+            if u < 0.10 && v < 0.15 && ao < corner_min {
+                corner_min = ao;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(SsaoMetrics {
+        mean_err_bytes: err_sum / (texels as f64),
+        max_err_bytes: err_max,
+        over2_texels: over2,
+        worst_x,
+        worst_y,
+        min_ao,
+        mean_ao: (sum_ao / (texels as f64)) as f32,
+        band_min_ao: band_min,
+        corner_min_ao: corner_min,
+    })
+}
+
+/// Gates: mirror byte error mean <= 0.05B with at most
+/// 16 texels over 2B and max <= 16B (measured SwiftShader
+/// 854x480: mean 0.000B, 2-3 edge texels of 102480 at
+/// 6-10B — kernel taps landing exactly on a depth-edge
+/// texel boundary flip nearest texel between GLSL and
+/// CPU sin/cos; a systematic error would move the mean,
+/// not 3 texels), flat/off AO ~1, occluder dip in the
+/// wall band with the far corner untouched, repeat
+/// byte-identical to the first occluder run.
+pub fn verify_ssao_cases(
+    metrics: &[SsaoMetrics; 4],
+    repeat_identical: bool,
+) -> Result<String, String> {
+    let mut i = 0usize;
+    while i < 4 {
+        let m = &metrics[i];
+        if m.mean_err_bytes > 0.05 || m.max_err_bytes > 16.0
+            || m.over2_texels > 16
+        {
+            return Err(format!(
+                "ssao case {} mirror err mean {:.3}B max {:.0}B over2 {} \
+                 over gate 0.05B/16B/16texels",
+                SSAO_CASES[i].name, m.mean_err_bytes, m.max_err_bytes,
+                m.over2_texels
+            ));
+        }
+        i += 1;
+    }
+    if metrics[0].min_ao < 0.99 {
+        return Err(format!(
+            "ssao flat min AO {:.4} < 0.99 (self-occlusion leak)",
+            metrics[0].min_ao
+        ));
+    }
+    if metrics[2].min_ao < 0.99 {
+        return Err(format!(
+            "ssao off min AO {:.4} < 0.99 (intensity 0 must be identity)",
+            metrics[2].min_ao
+        ));
+    }
+    if metrics[1].band_min_ao > 0.92 {
+        return Err(format!(
+            "ssao occluder band min AO {:.4} > 0.92 (no dip beside box)",
+            metrics[1].band_min_ao
+        ));
+    }
+    if metrics[1].corner_min_ao < 0.98 {
+        return Err(format!(
+            "ssao occluder corner min AO {:.4} < 0.98 (dip leaks to far field)",
+            metrics[1].corner_min_ao
+        ));
+    }
+    if !repeat_identical {
+        return Err(String::from(
+            "ssao occluder-repeat bytes differ from occluder (nondeterministic)",
+        ));
+    }
+    Ok(format!(
+        "flat min {:.4}, occluder band min {:.4} corner min {:.4} \
+         mean {:.4}, off min {:.4}, repeat byte-identical",
+        metrics[0].min_ao,
+        metrics[1].band_min_ao,
+        metrics[1].corner_min_ao,
+        metrics[1].mean_ao,
+        metrics[2].min_ao
+    ))
+}
