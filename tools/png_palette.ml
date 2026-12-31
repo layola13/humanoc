@@ -12,7 +12,12 @@
    Usage:
      #use "../../tools/png_palette.ml";;
      Png_palette.recode_rgb8 "panel-border-010.png"
-       "panel-border-010-rgb.png" *)
+       "panel-border-010-rgb.png"
+   Also recode_rgba_rgb8: colour type 6 (RGBA8) -> RGB8,
+   alpha dropped, RGB kept byte-identical. For upstream
+   AlphaMode::Opaque materials (ssr icon.png) that is
+   exactly what the upstream renderer samples; bob
+   texture= would otherwise alpha-mask the picture. *)
 
 module Png_palette = struct
   let fail fmt =
@@ -355,4 +360,77 @@ module Png_palette = struct
     write_png_rgb8 dst !w !h (Bytes.to_string out);
     Printf.printf "png_palette: %s -> %s (%dx%d palette depth %d)\n%!"
       src dst !w !h !depth
+
+  (* RGBA8 (colour type 6) -> RGB8, alpha dropped. *)
+  let recode_rgba_rgb8 src dst =
+    let s = read_file src in
+    if String.length s < 8 || String.sub s 0 8 <> "\137PNG\r\n\026\n"
+    then fail "%s: not a PNG" src;
+    let w = ref 0 and h = ref 0 in
+    let idat = Buffer.create 1024 in
+    let pos = ref 8 in
+    while !pos + 8 <= String.length s do
+      let len = be32 s !pos in
+      let typ = String.sub s (!pos + 4) 4 in
+      let data = String.sub s (!pos + 8) len in
+      (match typ with
+       | "IHDR" ->
+           w := be32 data 0;
+           h := be32 data 4;
+           if Char.code data.[8] <> 8 || Char.code data.[9] <> 6 then
+             fail "%s: depth %d colour %d, want RGBA8 (8/6)" src
+               (Char.code data.[8]) (Char.code data.[9]);
+           if Char.code data.[12] <> 0 then
+             fail "%s: interlaced PNG unsupported" src
+       | "IDAT" -> Buffer.add_string idat data
+       | _ -> ());
+      pos := !pos + 12 + len
+    done;
+    if !w = 0 then fail "%s: missing IHDR" src;
+    let raw = inflate_zlib (Buffer.contents idat) in
+    let row_bytes = !w * 4 in
+    if String.length raw < !h * (1 + row_bytes) then
+      fail "%s: inflated data short (%d bytes)" src (String.length raw);
+    let rows = Array.make !h "" in
+    for y = 0 to !h - 1 do
+      let off = y * (1 + row_bytes) in
+      let filter = Char.code raw.[off] in
+      let row = Bytes.of_string (String.sub raw (off + 1) row_bytes) in
+      let prev = if y = 0 then Bytes.make row_bytes '\000'
+        else Bytes.of_string rows.(y - 1) in
+      for x = 0 to row_bytes - 1 do
+        let a = if x < 4 then 0 else Char.code (Bytes.get row (x - 4)) in
+        let bb = Char.code (Bytes.get prev x) in
+        let c = if x < 4 then 0 else Char.code (Bytes.get prev (x - 4)) in
+        let v = Char.code (Bytes.get row x) in
+        let r = match filter with
+          | 0 -> v
+          | 1 -> v + a
+          | 2 -> v + bb
+          | 3 -> v + (a + bb) / 2
+          | 4 ->
+              let p = a + bb - c in
+              let pa = abs (p - a) and pb = abs (p - bb)
+              and pc = abs (p - c) in
+              let pr = if pa <= pb && pa <= pc then a
+                else if pb <= pc then bb else c in
+              v + pr
+          | _ -> fail "%s: bad filter %d" src filter
+        in
+        Bytes.set row x (Char.chr (r land 0xFF))
+      done;
+      rows.(y) <- Bytes.to_string row
+    done;
+    let out = Bytes.make (!w * !h * 3) '\000' in
+    for y = 0 to !h - 1 do
+      for x = 0 to !w - 1 do
+        let i = x * 4 and o = (y * !w + x) * 3 in
+        Bytes.set out o rows.(y).[i];
+        Bytes.set out (o + 1) rows.(y).[i + 1];
+        Bytes.set out (o + 2) rows.(y).[i + 2]
+      done
+    done;
+    write_png_rgb8 dst !w !h (Bytes.to_string out);
+    Printf.printf "png_palette: %s -> %s (%dx%d RGBA8, alpha dropped)\n%!"
+      src dst !w !h
 end

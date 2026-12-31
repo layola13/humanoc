@@ -1,4 +1,6 @@
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -55,7 +57,12 @@ let header = {|# Bevy examples/3d/ssr.rs semantic copy (MIT/Apache-2.0
 #   fadeout. --fast would show no reflection; unused.
 # - water ripple shader (octave normal map animation):
 #   bob water preset stands in, ripples/anim blocked.
-#   icon.png texture: plain white cube, texture blocked.
+#   2026-12-31 asset audit B: TRUE branding/icon.png
+#   (pinned+md5 fetch, never committed) texture= on cube;
+#   upstream AlphaMode::Opaque, so alpha dropped in
+#   derived icon_rgb.png (RGB byte-identical,
+#   tools/png_palette.ml recode_rgba_rgb8) -- bob
+#   texture= alpha-mask would cut faces to circles.
 #   pisa env/skybox: bob world sky + area fill approx.
 # - hidden model/base alternatives (helmet, capsules,
 #   metallic, red plane), Feathers UI, orbit/zoom keys,
@@ -64,8 +71,8 @@ let header = {|# Bevy examples/3d/ssr.rs semantic copy (MIT/Apache-2.0
 # sky-blue background (0.45,0.55,0.65:1.1), camera lower
 # closer (-1,-3.4,1.3), sun 3, water darkened
 # (0.02,0.05,0.08) so traced reflection reads. Icon
-# texture probed and reverted: bob alpha-mask cuts cube
-# faces to circles, worse than plain white cube.
+# texture probed and reverted then (alpha-mask);
+# audit B recodes alpha away, upstream-opaque exact.
 # Regenerate: (cd examples/ssr && ocaml gen.ml)
 # Run (480p, 5 s video, path-traced for real reflection):
 #   ocaml tools/humanoc.ml render --project examples/ssr/ssr.humanoc \
@@ -85,6 +92,11 @@ ground=false
 |}
 
 let () =
+  Bevy_asset.fetch "assets/branding"
+    [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
+  Png_palette.recode_rgba_rgb8
+    (Filename.concat dir "icon.png")
+    (Filename.concat dir "icon_rgb.png");
   Hb_geometry.box_bevy (Filename.concat dir "cube.glb")
     (0., 0.5, 0.) (1., 1., 1.) (0., 0., 0.);
   Hb_geometry.box_bevy (Filename.concat dir "water.glb")
@@ -92,7 +104,8 @@ let () =
   let oc = open_out (Filename.concat dir "ssr.humanoc") in
   output_string oc header;
   output_string oc
-    "part=cube:cube.glb:plastic:0.92,0.92,0.92\n\
+    "part=cube:cube.glb:plastic:1,1,1\n\
+     texture=cube;file=icon_rgb.png;tscale=1;uv=true\n\
      part=water:water.glb:water:0.02,0.05,0.08\n";
   close_out oc;
   print_endline "ssr.humanoc: 2 parts"
