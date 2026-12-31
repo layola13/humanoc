@@ -18,7 +18,7 @@
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |
-| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody typed 行在 `PcComponentDataStore`（entity 键）；其余 15 kind 待各线 | 本 crate（八 kind）/ 各组件线 |
+| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone typed 行在 `PcComponentDataStore`（entity 键）；其余 11 kind 待各线 | 本 crate（十二 kind）/ 各组件线 |
 | `ComponentSystemRegistry`（`app.systems`） | `PcSystemRegistry`，注册序 = dispatch 序 | 本 crate |
 | 系统订阅 app 事件（构造器 `app.on`） | `PcSystem` 钩子 fn 指针（无捕获、无 trait object） | 本 crate；钩子收 `&mut HumanApp` |
 | `app._entityIndex` guid 索引 | records 扫描 + `get_entity_from_index` | 本 crate |
@@ -203,6 +203,45 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
   不是「在模拟」。compound 子形状同步、mesh shape 构建、
   trigger 体同属此 blocked 面，归物理线。
 
+## 深化第三轮（2026-12-31 线3）：joint/animation/audiolistener/zone
+
+对象：`src/framework/components/{joint,animation,
+audio-listener,zone}/{component,system}.js`（+ joint
+constants）。新增 `typed_properties.rt`（后续组清单同
+文件追加）/ `joint_data.rt` / `animation_data.rt` /
+`audio_zone_data.rt` / `joint_animation_store.rt` /
+`selftest_joint_animation.rt`。typed 残余 15→11。
+
+- **typed 数据行**：四 kind 与 presence 同生共死，
+  `counts()` 扩为 12 元组（前八位不变，序 …rigidbody/
+  joint/animation/audiolistener/zone）。属性清单序逐字
+  抄 `_properties`：joint 30（entityA/B 最后）、
+  animation 5（assets 最后，enabled 是组件标志不入行）；
+  audiolistener/zone 上游无 `_properties`——前者无数据
+  字段（空行，清单空 pin）、后者只有 size（clone/
+  initialize 面）。默认值逐字抄字段初值（joint fixed/
+  breakImpulse Infinity=None/limits ±45/swing45/twist20/
+  6dof 全 locked/damping 1；animation activate+loop/
+  speed1；zone size 0）。joint entityA/B 是 Entity，
+  clone 子树内重映射（第二遍 resolve 已补）、子树外
+  保持（偏差同 render）；broken 与 animation curr/blend
+  是运行时状态，clone 重置。
+- **校验大声化**：同前形态——倒置 limits 对、负
+  breakImpulse/maxMotorForce/swing/twist、entityA==entityB、
+  entityA/B 死引用、animation 重复 asset id、zone 负
+  size、NaN 一律 `InvalidComponentData`，原行不变。
+  animation 负 speed 上游允许（倒放）照抄。
+- **enabled/active**：`active_joints/animations/
+  audio_listeners/zones` 计算式同前；
+  `current_audio_listener()` = 最后一个 enabled
+  audiolistener（计算式，偏差 15）。
+- **执行 blocked（登记，不冒充）**：joint 约束创建/
+  破坏检测、animation 骨骼/evaluator 播放、audio
+  listener 位置/朝向喂 sound manager、zone 消费者
+  （reverb/portal）均未做，归物理/anim/音频线；
+  active_* 只是 enabled 集。zone `contains_local`
+  是 size 盒的局部几何读法，世界变换归 transform 线。
+
 ## 注册偏差（与上游不同，均为大声化或去陈旧化）
 
 1. 上游 `Debug.error/warn + return null/no-op`（release 构建
@@ -249,14 +288,19 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
 14. collision/rigidbody 物理执行 blocked（见深化第二轮）：
     数据行与 enabled 面已落，shape/body/步进/接触事件
     一律未做，不以 active_* 冒充模拟。
+15. audiolistener current：上游记最后 onEnable 者、其
+    disable 时清 null（即使还有别的 enabled）→ 这里
+    计算式取最后 enabled 者，disable 后回落到前一个，
+    不陈旧（同 camera active 表形态）。
 
 ## 未抄 / 残余（登记，不冒充）
 
-- **其余 15 kind 的 typed 数据**：camera/light/render/anim/
-  script/model/collision/rigidbody 已落（见深化节）；
-  joint/animation/sound/audiolistener/particlesystem/
-  screen/element/button/scrollview/scrollbar/sprite/
-  layoutgroup/layoutchild/zone/gsplat 仍只有 presence +
+- **其余 11 kind 的 typed 数据**：camera/light/render/anim/
+  script/model/collision/rigidbody/joint/animation/
+  audiolistener/zone 已落（见深化节）；
+  sound/particlesystem/screen/element/button/scrollview/
+  scrollbar/sprite/layoutgroup/layoutchild/gsplat
+  仍只有 presence +
   enabled + 钩子面，typed 行归各线按同形态补。物理执行
   （shape/body/步进/接触/trigger/compound 同步）blocked
   登记见深化第二轮，不冒充。`ComponentSystem.schema / DataType /
@@ -301,7 +345,7 @@ scene/constants.js 常量、anim/controller/constants.js）。新增
   兄弟）与 script entity 属性重映射到克隆体；子树外、null、
   死引用保持原值（render/button/scrollview/scrollbar 上游
   会把子树外引用清成 undefined，登记偏差：保持）。残余：
-  button imageEntity、joint entityA/B、scrollview/scrollbar
+  button imageEntity、scrollview/scrollbar
   entity 字段随其 typed 行落地时补、anim mask 路径基名
   重映射未做。
 - **帧序合并**：PcApp.update 直驱 PC 阶段，不连带 hb_app

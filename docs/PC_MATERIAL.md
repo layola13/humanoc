@@ -17,7 +17,7 @@ PlayCanvas 参数面/组织面登记 + 线5 的 bob 落地降级（`bob_lower.rt
 | `src/options.rt`（~585 行） | 参数状态 → shader options 派生（`derive_options`）、clearcoat/planar 细节、dirty 规则、validator 枚举集 |
 | `src/values.rt`（990 行，线4） | `StandardMaterialValues` typed 值面（两例用面）+ setter 校验/dirty 语义 + 注册表校验的字符串键写（G2） |
 | `src/chunk_plan.rt`（425 行，线4） | options+env → 有序 chunk 名消费计划（`plan_chunks`，只计划不编译，`executed=false`） |
-| `src/bob_lower.rt`（643 行，线5） | 值面 → bob `mat()` 链片段（`bob_material_fragment`，精确或大声拒绝 + dropped/notes 登记） |
+| `src/bob_lower.rt`（845 行，线5） | 值面 → bob `mat()` 链片段（`bob_material_fragment`/`_with_maps`，精确或大声拒绝 + dropped/notes 登记） |
 | `src/error.rt` / `src/lib.rt` | loud error + `selftest()` 聚合 |
 
 ### 参数面（params.rt）
@@ -199,8 +199,18 @@ host 拼在 part 后，pipe_writer 仍是唯一整脚本写者。与 `hb_pbr::bo
   （car glass 两项）、depthFunc、useFog/useTonemap=false、惰性
   metalness/specular/alphaTest<0/box、opacity 无 blend、blend NORMAL
   但 opacity=1。
-- 具名拒绝：任一 map 存在（值面只存存在性、无资产名，资产面供名后
-  才能落；为此 values.rt 补齐 useFog/useTonemap/occludeSpecular/
+- map 资产名（`bob_material_fragment_with_maps` + `BobMapNames`，
+  资产面供名、标识符校验、文件 `<asset>.png` 旁 .pipe 并 notes
+  登记）：diffuseMap→`texture=`、glossMap→`rough_tex=`（仅
+  glossInvert 下 map 存 roughness 时；存 gloss 时拒绝、须 invert
+  bake，notes 登记 bob 只读 roughness）、clearCoatMap→
+  `clearcoat_tex=`（须 clearCoat>0，无 coat 时拒绝防 bob 凭空造层；
+  bob 替换 vs PC 相乘 notes 登记）。名无存在性（孤儿名）拒绝；
+  无名入口遇 map 存在仍拒绝。其余 map 槽（specular/metalness/
+  emissive/opacity/clearCoatGloss/clearCoatNormal/
+  specularityFactor/anisotropy/refraction）bob 无对应旋钮，
+  具名拒绝不因供名放行。
+- 具名拒绝：无名 map 存在（为此 values.rt 补齐 useFog/useTonemap/occludeSpecular/
   metalnessMap/glossMap/clearCoatMap/clearCoatGlossMap getter，
   防已设字段静默丢）、材质 env 贴图/planar/cubeMapProjection
   （bob 环境是 scene 级，归 env 线）、useSkybox=false、specular
@@ -240,6 +250,12 @@ dropped、car glass alpha + 两项 dropped、logo emissive
 及 13 负探针：diffuseMap/glossMap/envAtlas/useSkybox/
 specular/specularityFactor/sheen/alphaTest/additive
 blend/cull front/clearCoat<0/gloss 1.5/diffuse>1 全拒绝）。
+map 供名节后 65→70（+5：三 map 落地+notes、无名仍拒绝、
+孤儿名拒绝、存 gloss 的 glossMap 拒绝、无 coat 的
+clearCoatMap 拒绝）；该节 hb_cli 全量自测被 graphics 线
+在途失败（chunk body ledger）挡在 material 之前未碰其文件，
+改以预编译 std 单编本 crate + 临时 driver 跑同一
+selftest：70 ok。
 
 ## 残余（登记，不假修）
 
@@ -258,8 +274,9 @@ blend/cull front/clearCoat<0/gloss 1.5/diffuse>1 全拒绝）。
   面，镜像相机渲染（PlanarRenderer）不在本 crate。
 - 与 fast 路径现有 env IBL（`docs/ENV_IBL_GUARD.md` 等）的对接未做；
   本登记供其对齐 `useSkybox` 默认开、scene intensity 语义。
-- bob 落地残余（线5）：map 资产名未供（存在即拒绝，待资产面供名 +
-  texture=/rough_tex=/normal_tex= 映射与 channel 审计）；材质 env/
+- bob 落地残余（线5）：normalMap 值面无存在槽（bob normal_tex=
+  待值面扩槽 + channel/bump 审计）；map tiling/offset/rotation/UV
+  集未建模（bob tscale/uv 未接）；材质 env/
   planar/useSkybox=false 待 env 线 scene 级对接；sheen 强度/色不在
   值面（useSheen 拒绝，bob sheen= 待值面扩槽）；示例 host 尚未消费
   `bob_material_fragment`（welcome/car 材质仍走 glTF/声明面，
