@@ -438,3 +438,24 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   待含修复新 run 确认，不预先计数。04:31 UTC
   时 run 247 queued、246 pending、243–245
   pending 替换取消。
+- run 222 的 11 fail 后续核查（线3，2026-12-31
+  05:45 UTC，公开 API 无凭证）：最新完成 run 仍为
+  run 241（9718fec，completed/failure，16 分片
+  success、summary 红）；run 256（747e056）
+  in_progress，run 257–262 被新 push 取消，run 263
+  （51025be）pending。公开 API 只能见 run/job
+  状态，logs 403、artifact 下载需凭证，逐例名单
+  不冒充已查。本地同口径（example 2 帧 Extract
+  等价 + bob verify，150 帧仍交 Action）复核 11
+  例：ssr / mesh_ray_cast / pan_orbit_camera_cad /
+  pan_orbit_camera_custom_input_plugin 已转 ok；
+  meshlet 本批水密修复后 verify ok（36 parts，
+  见 SIMILARITY meshlet 行）；texture
+  （quad_normal 开放 quad 非水密）/ split_screen
+  （q0_plane 非水密）/ occlusion_culling
+  （small_cubes pieces!=1）本地仍 fail，登记未
+  假修；specular_tint / pan_orbit_camera_minimal /
+  pan_orbit_camera_ortho 本地因 workspace 磁盘
+  配额（asset fetch/staging 写满）未能验完，
+  Extract 等价 ok，不计转 ok。待含本批修复的
+  新 run 完成确认，不预先计数。
