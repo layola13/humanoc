@@ -13,9 +13,9 @@
    (pisa diffuse/specular, intensity 5000) and pisa Skybox
    brightness 5000. Space cycles probe / generated / env-map
    modes, Enter toggles rotation, Up/Down change roughness.
-   Cube transforms/colours and the point light read from the
-   upstream Cubes.glb nodes/materials/extensions and rebuilt
-   parametrically:
+   2026-12-31 asset audit B: real Cubes.glb fetched pinned
+   + size/MD5 verified, nodes Cube.001/002/003 spawned
+   preset=gltf (own transforms/materials); node data:
      Cube.001 red   (0.800,0.057,0.107) scale 1.1495
        at bevy (-0.772,2.442,2.490), no rotation
      Cube.002 blue  (0.044,0.081,0.800) scale 1.1163
@@ -40,6 +40,7 @@
      (cd examples/reflection_probes && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 type vec = float * float * float
 
@@ -73,9 +74,11 @@ let header = {|
 # 79.58) reflected via EnvironmentMapLight probe (pisa
 # diffuse + cubes specular cubemaps, intensity 5000,
 # ParallaxCorrection::None) + camera env map + pisa skybox
-# brightness 5000. Cube transforms/colours from the asset
-# nodes, rebuilt parametrically by gen.ml (which also writes
-# this file). Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y).
+# brightness 5000. 2026-12-31 asset audit B: real
+# Cubes.glb (pinned+md5 fetch, never committed; bevy
+# MIT/Apache, no separate CREDITS line) nodes Cube.001/
+# 002/003 preset=gltf, replacing parametric rebuilds.
+# gen.ml also writes this file. Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y).
 # Equivalence / blocked, not faked:
 # - Reflection probe / env-map cubemaps (ktx2, intensity
 #   5000, generated-env-map mode): no cubemap/light-probe
@@ -109,12 +112,9 @@ light=area:4,4,6:0,0,0:1,0.95,0.85:350:6,4
 background=0.55,0.65,0.78:1.8
 exposure=0
 part=probe_sphere:probe_sphere.glb:chrome:1,1,1
-part=cube_red:cube_red.glb:matte:0.8,0.057,0.107
-mat=cube_red;emissive=0.8,0.057,0.107;emission=0.15
-part=cube_blue:cube_blue.glb:matte:0.044,0.081,0.8
-mat=cube_blue;emissive=0.044,0.081,0.8;emission=0.15
-part=cube_green:cube_green.glb:matte:0.131,0.8,0.155
-mat=cube_green;emissive=0.131,0.8,0.155;emission=0.15
+part=cube_red:Cubes.glb@Cube.001:gltf:1,1,1
+part=cube_blue:Cubes.glb@Cube.002:gltf:1,1,1
+part=cube_green:Cubes.glb@Cube.003:gltf:1,1,1
 part=refl_red:refl_red.glb:neon:0.8,0.057,0.107
 mat=refl_red;emissive=0.8,0.057,0.107;emission=2
 part=refl_blue:refl_blue.glb:neon:0.044,0.081,0.8
@@ -132,12 +132,9 @@ let () =
   (* probe sphere: hb_geometry sphere-ico subdiv 3 (upstream
      ico(7) approximated, as before) *)
   Hb_geometry.sphere_ico_scene "probe_sphere.glb" (0., 0., 0.) 1. 3;
-  cube "cube_red.glb" (-0.7718, 2.4419, 2.4895) 1.1495
-    (0., 0., 0., 1.);
-  cube "cube_blue.glb" (-2.5436, 1.0536, -1.5017) 1.1163
-    (0.0310, -0.2223, 0.1346, 0.9651);
-  cube "cube_green.glb" (2.7713, -0.4082, 0.9074) 1.0955
-    (-0.0421, -0.3712, 0.2087, 0.9038);
+  (* Real Cubes.glb, pinned + verified, never committed. *)
+  Bevy_asset.fetch "assets/models/cubes"
+    [ ("Cubes.glb", 6104, "a00674fb9db561f48cb1a27b6722f860") ];
   (* pisa courtyard stand-in: coloured reflector panels behind camera so the
      chrome sphere reflects red/blue/green like the probe. *)
   Hb_geometry.box_scene "refl_red.glb" (-4., -9., 2.) (3., 0.5, 3.) 0.;
@@ -145,4 +142,4 @@ let () =
   Hb_geometry.box_scene "refl_green.glb" (4., -9., 1.) (3., 0.5, 3.) 0.;
   (* backdrop sphere r=30 *)
   Hb_geometry.sphere_ico_scene "backdrop.glb" (0., 0., 0.) 30. 3;
-  print_endline "reflection_probes: 8 parts"
+  print_endline "reflection_probes: 5 glb parts + Cubes.glb asset ready"
