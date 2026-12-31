@@ -26,7 +26,7 @@
 | camera-frame/ink-outline | 4 | 671 | — | 未映射 |
 | camera-frame/lens-flare | 4 | 553 | — | 未映射 |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
-| camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 线7认领建第5例（2026-12-31，与线6第4例不同例；fog TAA upsample 形态有） |
+| camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例） |
 | camera-frame/volumetric-fog | 4 | 418 | hb_volumetric_fog（crate 面） | 形态落地，未建独立例 |
 | camera-frame/volumetric-fog-local-lights | 4 | 485 | hb_volumetric_fog local_light | 形态落地，未建独立例 |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表） |
@@ -37,11 +37,12 @@
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表） |
 
-已建例 3/20，未映射 17/20（另 volumetric-fog 两例仅
-crate 形态面，不算建例）。已建例是形态重建（main.rt +
+已建例 4/20，未映射 16/20（另 volumetric-fog 两例仅
+crate 形态面，不算建例；线6第4例 anti-aliasing 已认领
+在建）。已建例是形态重建（main.rt +
 gen.ml + .humanoc），不是上游 example.mjs 抄码；其中
-三例均已真接 hb_pc_* 校验/声明面（Extract 等价
-56/246/20 语义行）；相似度/
+四例均已真接 hb_pc_* 校验/声明面（Extract 等价
+56/246/20/20 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -126,10 +127,49 @@ orbit+tumble/CameraControls 输入 blocked、controls UI
 排除、真资产 carbon-sphere 未本地核验（程序几何/代偿
 以 gen.ml 登记为准，不冒充真载）。
 
+## taa（camera-frame/taa → examples/playcanvas_taa）
+
+上游：example.mjs+controls.jsx 302 行。humanoc：main.rt
+516（线7 真接 hb_pc_*）+ gen.ml 624 + .humanoc 69 行。
+
+依赖面：AppBase/AppOptions/Asset/AssetListLoader/
+CameraFrame/Entity/Color/Vec2/Vec3、Camera/Light/
+Render/ScriptComponentSystem、Container/Texture/Script
+handler、TEXTURETYPE_RGBP/TONEMAP_ACES/
+FILLMODE_FILL_WINDOW/RESOLUTION_AUTO、
+createGraphicsDevice、Mouse/TouchDevice（blocked）；
+controls.jsx UI 面排除。scripts/esm：CameraControls
+（本地无源）。资产：pbr-house.glb（House 03 PBR，
+Sketchfab CC BY 4.0，716 primitive/2 材质/6 纹理，
+无 Draco/WebP）、playcanvas-cube.glb、
+table-mountain-env-atlas.png。组件用面：
+render/light/camera/script。
+
+映射/残余：house/cube 真资产 pinned fetch（size+md5，
+不进仓）；house 按材质合并为 house_mat0/1（顶点/纹理
+字节原样、根矩阵净恒等校验、10 个精确重复面去重使
+bob verify 过；716 个 part=@node 会重解析 70MB GLB
+716 次，实测 >4 分钟杀掉）；cube canvas/play 节点
+patch scale 0.003+t=0 轨道位（屋后，同 thumbnail）。
+线7 真接 hb_pc_*：PcApp 四系统 + typed
+camera/light/render/script 行、三资产登记+ListLoader
+停 Loading、env atlas 解析探针、LightingParams
+atlas 4096、CameraFrame ACES/bloom0.02/TAA
+jitter1/sharpness1/scale1 声明+链序探针，共享 World
+matched=8/foreign=1，probes=16、Extract 等价 20 行，
+bob traced spp8 preview 入 preview/png/，相似度
+89±5 估（36/27/26，不硬报）。backdrop 程序天空/
+山景/日晕代偿 env-atlas skybox（bob 无 env 天空采样）。
+残余：TAA jitter/history/upscale 执行、cube 轨道/
+旋转动画、CameraControls 输入、env IBL 真采样
+blocked；待协调者整合：build_example.ml pc_example
+名单加 playcanvas_taa（线7 未碰共享文件，本地按同
+规格手动编译验证）+ preview 画廊行。
+
 ## 残余
 
-- 17/20 未映射；camera-frame 其余 11 例多有形态子面
-  （SSAO/TAA/HDR/bloom）但无独立例与对照帧，不计完成。
+- 16/20 未映射；camera-frame 其余 10 例多有形态子面
+  （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
 - scripts/esm 与 examples/assets 补检出后，须复跑
   pc_ledger 并更新依赖面；CameraControls/PlanarRenderer
   至今只有用面登记、无源码清点。
