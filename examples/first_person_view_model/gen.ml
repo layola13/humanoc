@@ -22,5 +22,5 @@ let () =
   Hb_geometry.box_scene "floor.glb" (0., 0., -0.01) (10., 10., 0.02) 0.;
   Hb_geometry.box_scene "cube_front.glb" (0., 3., 0.25) (2., 1., 0.5) 0.;
   Hb_geometry.box_scene "cube_side.glb" (0.75, 0., 1.75) (2., 1., 0.5) 0.;
-  Hb_geometry.box_scene "arm.glb" (0.3, 0.55, 0.8) (0.07, 0.4, 0.07) 0.;
+  Hb_geometry.box_scene "arm.glb" (0.35, 0.5, 0.75) (0.12, 0.55, 0.12) 0.;
   print_endline "first_person_view_model: 4 glb parts written"
