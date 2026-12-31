@@ -1,11 +1,19 @@
-// Draw states: BlendState (blend-state.js), DepthState
-// (depth-state.js), StencilParameters (stencil-parameters.js).
-// Defaults and presets transcribed; per-attachment blend overrides
-// (MRT) are registered residual, not silently dropped: setting one
-// is a loud blocked error until the MRT face lands.
+// Draw states: BlendState (blend-state.js + blend-state-utils.js),
+// DepthState (depth-state.js), StencilParameters
+// (stencil-parameters.js). Defaults, presets, packed bit layout
+// and per-attachment blend overrides transcribed. Execution of
+// independent blending needs device caps + MRT pipeline face
+// (blocked registry); the state face itself is complete.
+// Registered deviations: invalid attachment index / all-zero
+// override source are loud (upstream debug-asserts), and the
+// override key is an own hash (upstream interns a string id;
+// equality semantics match, key values do not).
 
 use crate::constants::{BlendEquation, BlendMode, CompareFunc, StencilOp};
 use crate::error::{GraphicsError, GraphicsResult};
+
+// Maximum color attachments a blend state can describe.
+pub const MAX_BLEND_ATTACHMENTS: usize = 8;
 
 #[derive(Drop, Clone, Copy, Debug, PartialEq)]
 pub struct BlendState {
@@ -20,6 +28,9 @@ pub struct BlendState {
     pub green_write: bool,
     pub blue_write: bool,
     pub alpha_write: bool,
+    // Per-attachment overrides, packed upstream layout, indexed
+    // by attachment; slot 0 unused, 0 = follows attachment 0.
+    pub attachments: [u32; MAX_BLEND_ATTACHMENTS],
 }
 
 impl BlendState {
@@ -38,6 +49,7 @@ impl BlendState {
             green_write: true,
             blue_write: true,
             alpha_write: true,
+            attachments: [0; MAX_BLEND_ATTACHMENTS],
         }
     }
 
@@ -88,53 +100,191 @@ impl BlendState {
             && self.alpha_write
     }
 
-    // Packed identity key (own packing; upstream packs into
-    // attachment0 bits, the equality semantics are what matter).
-    pub fn key(&self) -> u64 {
-        let mut k: u64 = 0;
-        if self.blend {
-            k |= 1;
-        }
-        k |= (self.color_op.code() as u64) << 1;
-        k |= (self.color_src.code() as u64) << 4;
-        k |= (self.color_dst.code() as u64) << 9;
-        k |= (self.alpha_op.code() as u64) << 14;
-        k |= (self.alpha_src.code() as u64) << 17;
-        k |= (self.alpha_dst.code() as u64) << 22;
+    // Packed attachment-0 state, upstream bit layout:
+    // colorOp 0..2, colorSrc 3..7, colorDst 8..12, alphaOp
+    // 13..15, alphaSrc 16..20, alphaDst 21..25, writes 26..29,
+    // blend 30. Bit 31 (overrides flag) is not included here.
+    pub fn attachment0(&self) -> u32 {
+        let mut k: u32 = 0;
+        k |= self.color_op.code();
+        k |= self.color_src.code() << 3;
+        k |= self.color_dst.code() << 8;
+        k |= self.alpha_op.code() << 13;
+        k |= self.alpha_src.code() << 16;
+        k |= self.alpha_dst.code() << 21;
         if self.red_write {
-            k |= 1 << 27;
+            k |= 1 << 26;
         }
         if self.green_write {
-            k |= 1 << 28;
+            k |= 1 << 27;
         }
         if self.blue_write {
-            k |= 1 << 29;
+            k |= 1 << 28;
         }
         if self.alpha_write {
+            k |= 1 << 29;
+        }
+        if self.blend {
             k |= 1 << 30;
         }
         k
     }
 
-    pub fn equals(&self, rhs: &BlendState) -> bool {
-        self.key() == rhs.key()
+    fn from_attachment0(packed: u32) -> GraphicsResult<BlendState> {
+        Ok(BlendState {
+            blend: packed & (1 << 30) != 0,
+            color_op: BlendEquation::from_code(packed & 0b111)?,
+            color_src: BlendMode::from_code((packed >> 3) & 0b11111)?,
+            color_dst: BlendMode::from_code((packed >> 8) & 0b11111)?,
+            alpha_op: BlendEquation::from_code((packed >> 13) & 0b111)?,
+            alpha_src: BlendMode::from_code((packed >> 16) & 0b11111)?,
+            alpha_dst: BlendMode::from_code((packed >> 21) & 0b11111)?,
+            red_write: packed & (1 << 26) != 0,
+            green_write: packed & (1 << 27) != 0,
+            blue_write: packed & (1 << 28) != 0,
+            alpha_write: packed & (1 << 29) != 0,
+            attachments: [0; MAX_BLEND_ATTACHMENTS],
+        })
     }
 
-    // Dual-source blending factors (SRC1_*) need device support;
-    // upstream checks caps when building pipelines.
-    pub fn uses_secondary_source(&self) -> bool {
-        self.color_src.code() >= 13 || self.color_dst.code() >= 13
-            || self.alpha_src.code() >= 13 || self.alpha_dst.code() >= 13
+    pub fn has_attachment_overrides(&self) -> bool {
+        let mut i = 1;
+        while i < MAX_BLEND_ATTACHMENTS {
+            if self.attachments[i] != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
+    // setAttachment: index 1..7, source copied (its own
+    // overrides are not carried), None follows attachment 0.
     pub fn set_attachment_override(
         &mut self,
-        _index: usize,
-        _state: Option<BlendState>,
+        index: usize,
+        state: Option<BlendState>,
     ) -> GraphicsResult<()> {
-        Err(GraphicsError::blocked(
-            "per-attachment BlendState overrides (MRT face not landed)",
-        ))
+        if index == 0 || index >= MAX_BLEND_ATTACHMENTS {
+            return Err(GraphicsError::named(
+                "blend attachment index out of range 1..7",
+                format!("{}", index).as_str(),
+            ));
+        }
+        match state {
+            Some(src) => {
+                if src.has_attachment_overrides() {
+                    return Err(GraphicsError::new(
+                        "blend attachment source must not have \
+                         per-attachment overrides of its own",
+                    ));
+                }
+                let packed = src.attachment0();
+                if packed == 0 {
+                    return Err(GraphicsError::new(
+                        "blend attachment source is all-zero, \
+                         reserved to mean follows attachment 0",
+                    ));
+                }
+                self.attachments[index] = packed;
+            }
+            None => {
+                self.attachments[index] = 0;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clear_attachment_override(
+        &mut self,
+        index: usize,
+    ) -> GraphicsResult<()> {
+        self.set_attachment_override(index, None)
+    }
+
+    // getAttachment: override state, or attachment 0 when the
+    // attachment follows it. Index 0..7.
+    pub fn get_attachment(
+        &self,
+        index: usize,
+    ) -> GraphicsResult<BlendState> {
+        if index >= MAX_BLEND_ATTACHMENTS {
+            return Err(GraphicsError::named(
+                "blend attachment index out of range 0..7",
+                format!("{}", index).as_str(),
+            ));
+        }
+        if index > 0 && self.attachments[index] != 0 {
+            BlendState::from_attachment0(self.attachments[index])
+        } else {
+            let mut base = *self;
+            base.attachments = [0; MAX_BLEND_ATTACHMENTS];
+            Ok(base)
+        }
+    }
+
+    // Identity key: without overrides the packed attachment 0
+    // (upstream key); with overrides an own FNV-1a hash over
+    // attachment 0 + override slots, top bit set so the two
+    // key spaces cannot collide (upstream partitions likewise).
+    pub fn key(&self) -> u64 {
+        if !self.has_attachment_overrides() {
+            return self.attachment0() as u64;
+        }
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let mut mix = |value: u32| {
+            let mut shift = 0;
+            while shift < 32 {
+                hash ^= ((value >> shift) & 0xff) as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+                shift += 8;
+            }
+        };
+        mix(self.attachment0());
+        let mut i = 1;
+        while i < MAX_BLEND_ATTACHMENTS {
+            mix(self.attachments[i]);
+            i += 1;
+        }
+        hash | (1u64 << 63)
+    }
+
+    pub fn equals(&self, rhs: &BlendState) -> bool {
+        self.attachment0() == rhs.attachment0()
+            && self.attachments == rhs.attachments
+    }
+
+    // Dual-source blending factors (SRC1_*) need device support
+    // and exactly one attachment; checked across overrides too.
+    pub fn uses_secondary_source(&self) -> bool {
+        fn secondary(state: &BlendState) -> bool {
+            let lo = BlendMode::Src1Color.code();
+            let hi = BlendMode::OneMinusSrc1Alpha.code();
+            let in_range = |code: u32| code >= lo && code <= hi;
+            in_range(state.color_src.code())
+                || in_range(state.color_dst.code())
+                || in_range(state.alpha_src.code())
+                || in_range(state.alpha_dst.code())
+        }
+        if secondary(self) {
+            return true;
+        }
+        let mut i = 1;
+        while i < MAX_BLEND_ATTACHMENTS {
+            if self.attachments[i] != 0 {
+                match BlendState::from_attachment0(self.attachments[i])
+                {
+                    Ok(state) => {
+                        if secondary(&state) {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                }
+            }
+            i += 1;
+        }
+        false
     }
 
     pub fn noblend() -> BlendState {
@@ -164,6 +314,44 @@ impl BlendState {
             BlendMode::One,
         )
     }
+}
+
+// getSingleAttachmentBlendState (blend-state-utils.js): same
+// state with writes to attachments 1..count masked off, for
+// render targets with more attachments than the shader writes.
+// Requires independent blending on the device (caller checks
+// caps); a state with its own overrides is returned unchanged;
+// dual-source with multiple attachments is invalid upstream.
+pub fn single_attachment_blend_state(
+    state: &BlendState,
+    attachment_count: usize,
+) -> GraphicsResult<BlendState> {
+    if attachment_count == 0
+        || attachment_count > MAX_BLEND_ATTACHMENTS
+    {
+        return Err(GraphicsError::named(
+            "attachment count out of range 1..8",
+            format!("{}", attachment_count).as_str(),
+        ));
+    }
+    if state.has_attachment_overrides() || attachment_count == 1 {
+        return Ok(*state);
+    }
+    if state.uses_secondary_source() {
+        return Err(GraphicsError::new(
+            "dual-source blending requires exactly one \
+             color attachment",
+        ));
+    }
+    let mut masked = *state;
+    let mut no_write = *state;
+    no_write.set_color_write(false, false, false, false);
+    let mut i = 1;
+    while i < attachment_count {
+        masked.set_attachment_override(i, Some(no_write))?;
+        i += 1;
+    }
+    Ok(masked)
 }
 
 #[derive(Drop, Clone, Copy, Debug, PartialEq)]
@@ -208,20 +396,41 @@ impl DepthState {
         self.func != CompareFunc::Always
     }
 
+    // Identity hash over all fields (upstream interns
+    // "data-bias-slope" as a string id). Equality is fieldwise
+    // below; the hash alone never decides equality.
     pub fn key(&self) -> u64 {
-        let mut k = self.func.code() as u64;
-        if self.write {
-            k |= 1 << 3;
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let values = [
+            self.func.code() | if self.write { 1 << 3 } else { 0 },
+            self.depth_bias.to_bits(),
+            self.depth_bias_slope.to_bits(),
+        ];
+        let mut i = 0;
+        while i < values.len() {
+            let mut shift = 0;
+            while shift < 32 {
+                hash ^= ((values[i] >> shift) & 0xff) as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+                shift += 8;
+            }
+            i += 1;
         }
-        k |= (self.depth_bias.to_bits() as u64) << 4;
-        k ^ ((self.depth_bias_slope.to_bits() as u64) << 36)
+        hash
     }
 
     pub fn equals(&self, rhs: &DepthState) -> bool {
-        self.key() == rhs.key()
+        self.func == rhs.func
+            && self.write == rhs.write
+            && self.depth_bias.to_bits() == rhs.depth_bias.to_bits()
+            && self.depth_bias_slope.to_bits()
+                == rhs.depth_bias_slope.to_bits()
     }
 
-    // Reverse-Z copy: func mirrored, biases negated.
+    // Reverse-Z copy: func mirrored, biases negated. Upstream
+    // copyReversed keeps the source key (device compares source
+    // keys); here key() is derived, so the reversed state has
+    // its own key - registered deviation, equals() is exact.
     pub fn reversed_z(&self) -> DepthState {
         DepthState {
             func: self.func.reversed_z(),
@@ -270,19 +479,28 @@ impl StencilParameters {
         }
     }
 
+    // Pipeline key: upstream excludes the reference value (set
+    // on the render pass encoder, not baked into the pipeline),
+    // so states differing only in ref share a key.
     pub fn key(&self) -> u64 {
         let mut k = self.func.code() as u64;
-        k |= (self.ref_value as u64 & 0xFF) << 3;
-        k |= (self.read_mask as u64 & 0xFF) << 11;
-        k |= (self.write_mask as u64 & 0xFF) << 19;
-        k |= (self.fail.code() as u64) << 27;
-        k |= (self.zfail.code() as u64) << 30;
-        k |= (self.zpass.code() as u64) << 33;
+        k |= (self.read_mask as u64 & 0xFF) << 3;
+        k |= (self.write_mask as u64 & 0xFF) << 11;
+        k |= (self.fail.code() as u64) << 19;
+        k |= (self.zfail.code() as u64) << 22;
+        k |= (self.zpass.code() as u64) << 25;
         k
     }
 
+    // Full equality, reference value included.
     pub fn equals(&self, rhs: &StencilParameters) -> bool {
-        self.key() == rhs.key()
+        self.func == rhs.func
+            && self.ref_value == rhs.ref_value
+            && self.read_mask == rhs.read_mask
+            && self.write_mask == rhs.write_mask
+            && self.fail == rhs.fail
+            && self.zfail == rhs.zfail
+            && self.zpass == rhs.zpass
     }
 
     pub fn default_state() -> StencilParameters {

@@ -31,17 +31,20 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 
 | 模块 | PlayCanvas 源 | 落地内容 |
 |---|---|---|
-| `constants.rt` | constants.js | ADDRESS/BLENDMODE/BLENDEQUATION/BUFFER/CULLFACE/FRONTFACE/FILTER/FUNC/INDEXFORMAT/PRIMITIVE/STENCILOP/TYPE 枚举（数值码 1:1）、CLEARFLAG/BUFFERUSAGE/CUBEFACE/TEXTURELOCK/TEXHINT 位标志、TEXTURETYPE/DIMENSION/PROJECTION、SHADERLANGUAGE、MIPMAPFILTER、RENDERTARGET_ORIGIN、DEPTHRESOLVE 字符串词汇、SEMANTIC 清单 |
+| `constants.rt` | constants.js | ADDRESS/BLENDMODE/BLENDEQUATION/BUFFER/CULLFACE/FRONTFACE/FILTER/FUNC/INDEXFORMAT/PRIMITIVE/STENCILOP/TYPE 枚举（数值码 1:1）、CLEARFLAG/BUFFERUSAGE/CUBEFACE/TEXTURELOCK/TEXHINT 位标志、TEXTURETYPE/DIMENSION/PROJECTION、SHADERLANGUAGE、MIPMAPFILTER、RENDERTARGET_ORIGIN、DEPTHRESOLVE 字符串词汇、SEMANTIC 清单、SHADERSTAGE 位标志、SAMPLETYPE、BINDGROUP 0..3 + 名、default slot/unused uniform/scene map uniform 名 |
 | `pixel_format.rt` | constants.js + texture-utils.js | PIXELFORMAT 清单 72 格式（码 57–60 上游不存在，loud）、size/blockSize/sRGB/整数/深度/MSAA 标志、linear↔gamma 配对、calcLevelDimension/calcMipLevelsCount/calcLevelGpuSize/calcGpuSize（含 PVRTC 2bpp 半宽） |
-| `state.rt` | blend-state.js / depth-state.js / stencil-parameters.js | BlendState/DepthState/StencilParameters 默认值与预设（NOBLEND/NOWRITE/ALPHABLEND/ADDBLEND、DEFAULT/NODEPTH/WRITEDEPTH）、packed key/equals、DepthState test 开关语义、reverse-Z 镜像 |
+| `state.rt` | blend-state.js / blend-state-utils.js / depth-state.js / stencil-parameters.js | BlendState/DepthState/StencilParameters 默认值与预设、上游 attachment0 packed 位布局（op/factor/write/blend shift 1:1）、per-attachment overrides（1..7、all-zero 源 loud、override-of-override loud、get/clear）、single-attachment 写掩码（dual-source 多附件 loud）、DepthState test 开关与 reverse-Z、stencil pipeline key 排除 ref（equals 含 ref）、字段级 equals |
 | `vertex_format.rt` | vertex-format.js | interleaved（元素 4 字节向上取整 stride/offset）与 non-interleaved（vertexCount 平面布局）两种布局、uv_mask、has_color/has_tangents、batching/rendering hash 字符串、默认 instancing 格式（ATTR11/12/14/15） |
 | `buffer.rt` | vertex-buffer.js / index-buffer.js | CPU storage、lock/unlock range 校验（4 字节对齐、partial 规则、零长 no-op、首传全量标记）、setData 定长、IndexBuffer writeData/readData 小端编解码、lose/restore context、destroy 后 loud |
 | `texture.rt` | texture.js | 构造默认值（4×4 RGBA8、mipmaps 开、min LINEAR_MIPMAP_LINEAR、mag LINEAR、address REPEAT×3、anisotropy 1、compareFunc LESS）、srgb 格式转换、整数格式强制 NEAREST、MSAA 纹理规则（1-or-max samples、单 mip、格式能力）、numLevels 计算、gpu_size 记账、resize、sampler setter dirty 标记 |
 | `render_target.rt` | render-target.js | 附件尺寸一致性、depth/stencil 由 depth buffer 格式推导、samples clamp（1-or-max）、autoResolve/depthResolveMode=MIN、origin/flipY 默认（WebGL top / WebGPU bottom）、mipLevel 尺寸、init 只一次 |
 | `shader.rt` | shader.js / shader-definition-utils.js | 定义校验（compute 与 graphics 互斥、空源码 loud）、GLSL attribute 提取（已知名字→semantic、未知→ATTR0..15、跳过 `#` 行）、label、ready/failed/compile_blocked 生命周期 |
 | `device.rt` | graphics-device.js | initOptions 默认值、保守 caps、render-state cache（initializeRenderState 默认 CULLFACE_BACK/DepthState() 与 setDrawStates 默认 NOBLEND/NODEPTH/CULLFACE_NONE 两套都转写）、资源注册表 + VRAM 记账、绑定状态、frame 计数、draw 校验+记录、uniform 命名值存储、context lost/restore 全资源传播、destroy |
+| `uniform.rt` | uniform-buffer-format.js / uniform-buffer.js / scope-id.js / scope-space.js / versioned-object.js | UNIFORMTYPE 清单 50 码（GLSL 名/分量数/storage 家族）、UniformFormat（array update type、mat2/mat3 数组 loud）、std140 布局（vec3 按 vec4 对齐、数组 vec4 stride、byteSize 16 对齐）+ packUniforms 排序、UniformBuffer CPU storage typed 写（mat2/mat3 列 padding、bool 存 int32、家族/长度 loud）、ScopeSpace resolve/revision/removeValue、update_from_scope 写 CPU 后 upload loud blocked 计数 |
+| `bind_group.rt` | bind-group-format.js / bind-group.js / view-bind-group-format.js | BindFormat 四类（uniform/storage buffer、texture、storage texture）、visibility 校验、vertex storage 只读规则、multisampled 强制无 sampler + float→unfilterable、substitute white（uSceneDepthMap）/pink、slot 顺序分配（texture+sampler 占 2）、上游 key 形态、BindGroup 赋值/dirty（同值不脏、generation 变化脏、container 变化脏）、scope update 缺纹理 substitute 记录/缺 storage loud、commit 记录 executed=false、view format 排序 + key 缓存 |
+| `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js | 4 个 built-in collection 清单（webgl/webgpu GLSL、webgpu WGSL、webgpu compute WGSL；语言 + chunk 名）、chunk body 未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填 built-in 名允许）、merge_under 优先级（own include 胜）、#include 单/多名递归展开（cycle/unknown loud）、conditional directive 检测 |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `main.rt` | — | 112 项自测（含负向探针）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `main.rt` | — | 187 项自测（含负向探针，深化段拆 selftest_deep 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -59,8 +62,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 4. **零尺寸纹理/mip**：上游走 NaN/负数地带，本 crate loud。
 5. **hash 数值**：batching/rendering hash 保留上游字符串
    形态，不复刻 JS StringIds 数值表。
-6. **BlendState key 打包位**：自有打包，相等语义与上游一致，
-   位布局不承诺与 attachment0 相同。
+6. **BlendState key**：attachment0 位布局与上游 1:1，无 override 时 key = attachment0（同上游）；有 override 时上游 intern 字符串 id，本 crate 用 FNV hash（最高位分区），相等语义一致、key 数值不承诺。DepthState key 同理 hash（上游 string id），且 reverse-Z 副本 key 不沿用源 key（上游 copyReversed 保留源 key 供 device 比较）。
 7. **caps 保守值**：Null 后端不声称任何执行能力
    （compute/instancing/MRT/float 能力全 false）；
    max_samples=4 只用于 MSAA 校验规则（WebGPU 1-or-4）。
@@ -68,6 +70,19 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
    WGSL 走 bind-group 面，未落地（见残余）。
 9. **deprecated 面**：boneLimit/webgl2 等 deprecated getter
    未转写；individual state setter（setBlending 等）保留。
+10. **uniform/bind-group loud 面**：重复 uniform/bind 名、
+    缺 scope 值（上游 warnOnce 跳过）、值家族/长度不符、
+    非法 visibility、all-zero override 源一律 loud。
+    MAT2 按 4 float 两列 padding 写（上游 update 函数写
+    第三列对、超出自身 32B byteSize，疑上游 bug，不复刻
+    越界写）。ScopeId global_id 为 per-space 计数（上游
+    进程全局），保确定性。
+11. **shader chunk body**：built-in collection 只登记清单
+    （名/语言），device header GLSL/WGSL body 未转写，
+    get/include 到 built-in 名 loud blocked，不返回空串
+    冒充。#include 展开落地；#if/#define 条件求值
+    （core/preprocessor.js）未落地，has_conditional_
+    directives 可检测，展开结果不冒充完整预处理。
 
 ## 残余 / blocked（与 BLOCKED_ITEMS 同步）
 
@@ -76,17 +91,22 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
   等 hb_gpu Vulkan 面接线（geometry_upload/pipeline/render
   pass 面已在 hb_gpu 存在，但跨 crate 链接需协调者定
   extern 隔离方案，本线不擅自改构建图）。
-- per-attachment blend overrides（MRT）：`set_attachment_override`
-  loud blocked。
-- uniform/bind-group 上传（ScopeSpace、uniform-buffer-format、
-  bind-group-format）：device 只存命名 uniform 值。
-- 未转写文件面：bind-group(-format)、uniform-buffer(-format)、
-  storage-buffer、dynamic-buffer(s)、draw-commands、
-  frame-pass/render-pass、compute(-pass)、transform-feedback、
-  shader-chunk(s)/shader-processor、built-in-textures、
-  texture-view、scope-id/scope-space（值存储已最小落地）、
-  gpu-profiler、debug-graphics、device-cache、versioned-object、
-  xr-bridge、webgl/、webgpu/、null/ impl 文件夹。
+- MRT/independent blending 执行：per-attachment overrides 与
+  single-attachment 掩码已落地为 state 面，无 pipeline/RT
+  执行消费，caps 仍保守 false。
+- uniform/bind-group GPU 上传：对象/CPU storage/scope 已落地，
+  upload 与 GPU bind group 创建不执行（blocked 计数/记录
+  executed=false）；non-persistent dynamic allocation
+  （dynamic-buffer(s)）未落地 loud blocked；device.scope
+  接线未做（device 仍命名 uniform 值存储）。
+- 未转写文件面：storage-buffer（对象本体）、dynamic-
+  buffer(s)、draw-commands、frame-pass/render-pass、
+  compute(-pass)、transform-feedback、shader-processor
+  （GLSL/WGSL 处理与 chunk body）、built-in-textures
+  （substitute 只登记名、无真纹理）、texture-view、
+  gpu-profiler、debug-graphics、device-cache（view format
+  缓存已最小落地）、xr-bridge、webgl/、webgpu/、null/
+  impl 文件夹。
   上层线（scene/renderer/material）需要哪块再按需开小节，
   不预先空壳。
 - `tools/build.ml` 未碰（只 add 本线路径）：协调者登记
@@ -102,7 +122,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 112
+# => selftest hb_pc_graphics: 187
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接。
@@ -111,4 +131,9 @@ lib 根另以外部 probe crate 引用验证公开面可链接。
 padding、buffer range 规则与 typed index 编解码、纹理默认/
 整数/MSAA 规则、RT 推导与尺寸校验、shader attribute 提取、
 device 状态默认两套、draw 记录 executed=false、instancing/
-submit/mipmap blocked、context lost/restore、destroy 后 loud。
+submit/mipmap blocked、context lost/restore、destroy 后 loud；
+深化段：UNIFORMTYPE 码/std140 offset/pack 排序/array stride/
+mat padding/scope revision/upload blocked、bind slot/key/
+multisampled coercion/substitute/dirty 三条件/view 缓存、
+chunk 清单/body blocked/include 递归与 cycle、blend
+packed/override/掩码/dual-source、stencil key 排除 ref。

@@ -1,0 +1,944 @@
+// Bind group formats and bind groups (bind-group-format.js,
+// bind-group.js, view-bind-group-format.js). Slot allocation,
+// cache keys, sampler coercion, substitute textures and dirty
+// tracking are transcribed; the GPU bind group object itself is
+// blocked (backend.rt): finalize() records executed=false.
+// Resource values are registry ids (u64), as in device.rt.
+
+use crate::constants::{
+    SampleType, TextureDimension, SCENE_DEPTH_MAP_UNIFORM,
+    SHADERSTAGE_ALL, SHADERSTAGE_COMPUTE, SHADERSTAGE_FRAGMENT,
+    SHADERSTAGE_VERTEX, UNIFORM_BUFFER_DEFAULT_SLOT_NAME,
+};
+use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::pixel_format::PixelFormat;
+use crate::uniform::{ScopeSpace, ScopeValue};
+
+fn check_visibility(
+    name: &str,
+    visibility: u32,
+) -> GraphicsResult<()> {
+    if visibility == 0 || visibility & !SHADERSTAGE_ALL != 0 {
+        Err(GraphicsError::named(
+            "invalid shader stage visibility for bind format",
+            name,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_name(name: &str) -> GraphicsResult<()> {
+    if name == "" {
+        Err(GraphicsError::new("bind format name is empty"))
+    } else {
+        Ok(())
+    }
+}
+
+// One resource slot description. `slot` is assigned by
+// BindGroupFormat (-1 until then, upstream slot = -1).
+#[derive(Drop, Clone, Debug)]
+pub enum BindFormat {
+    UniformBuffer {
+        name: String,
+        visibility: u32,
+        slot: i32,
+    },
+    StorageBuffer {
+        name: String,
+        visibility: u32,
+        slot: i32,
+        read_only: bool,
+        // Format extracted from shader source upstream; empty
+        // until a shader processor fills it.
+        format: String,
+    },
+    Texture {
+        name: String,
+        visibility: u32,
+        slot: i32,
+        dimension: TextureDimension,
+        sample_type: SampleType,
+        has_sampler: bool,
+        sampler_name: Option<String>,
+        multisampled: bool,
+        // Built-in texture substituted for a missing value:
+        // "white" for the scene depth map, "pink" otherwise.
+        substitute_texture: String,
+    },
+    StorageTexture {
+        name: String,
+        visibility: u32,
+        slot: i32,
+        format: PixelFormat,
+        dimension: TextureDimension,
+        write: bool,
+        read: bool,
+    },
+}
+
+impl BindFormat {
+    pub fn uniform_buffer(
+        name: &str,
+        visibility: u32,
+    ) -> GraphicsResult<BindFormat> {
+        check_name(name)?;
+        check_visibility(name, visibility)?;
+        Ok(BindFormat::UniformBuffer {
+            name: str_of(name),
+            visibility,
+            slot: -1,
+        })
+    }
+
+    pub fn storage_buffer(
+        name: &str,
+        visibility: u32,
+        read_only: bool,
+    ) -> GraphicsResult<BindFormat> {
+        check_name(name)?;
+        check_visibility(name, visibility)?;
+        // Storage buffers are read-only in the vertex stage.
+        if !read_only && visibility & SHADERSTAGE_VERTEX != 0 {
+            return Err(GraphicsError::named(
+                "storage buffer can only be read-only in \
+                 SHADERSTAGE_VERTEX",
+                name,
+            ));
+        }
+        Ok(BindFormat::StorageBuffer {
+            name: str_of(name),
+            visibility,
+            slot: -1,
+            read_only,
+            format: String::new(),
+        })
+    }
+
+    pub fn texture(
+        name: &str,
+        visibility: u32,
+        dimension: TextureDimension,
+        sample_type: SampleType,
+        has_sampler: bool,
+        sampler_name: Option<&str>,
+        multisampled: bool,
+    ) -> GraphicsResult<BindFormat> {
+        check_name(name)?;
+        check_visibility(name, visibility)?;
+        if multisampled && dimension != TextureDimension::Dim2d {
+            return Err(GraphicsError::named(
+                "multisampled texture binding requires \
+                 TEXTUREDIMENSION_2D",
+                name,
+            ));
+        }
+        // Multisampled coercion: no sampler, and float sample
+        // type becomes unfilterable-float (WebGPU rule).
+        let effective_sampler = if multisampled {
+            false
+        } else {
+            has_sampler
+        };
+        let effective_name = if multisampled {
+            None
+        } else {
+            match sampler_name {
+                Some(s) => Some(str_of(s)),
+                None => {
+                    let mut s = str_of(name);
+                    s.push_str("_sampler");
+                    Some(s)
+                }
+            }
+        };
+        let effective_sample = if multisampled
+            && sample_type == SampleType::Float
+        {
+            SampleType::UnfilterableFloat
+        } else {
+            sample_type
+        };
+        Ok(BindFormat::Texture {
+            name: str_of(name),
+            visibility,
+            slot: -1,
+            dimension,
+            sample_type: effective_sample,
+            has_sampler: effective_sampler,
+            sampler_name: effective_name,
+            multisampled,
+            substitute_texture: str_of(
+                if name == SCENE_DEPTH_MAP_UNIFORM {
+                    "white"
+                } else {
+                    "pink"
+                },
+            ),
+        })
+    }
+
+    // Defaults: 2d, float, sampler "<name>_sampler".
+    pub fn texture_default(
+        name: &str,
+        visibility: u32,
+    ) -> GraphicsResult<BindFormat> {
+        BindFormat::texture(
+            name,
+            visibility,
+            TextureDimension::Dim2d,
+            SampleType::Float,
+            true,
+            None,
+            false,
+        )
+    }
+
+    pub fn storage_texture(
+        name: &str,
+        format: PixelFormat,
+        dimension: TextureDimension,
+        write: bool,
+        read: bool,
+    ) -> GraphicsResult<BindFormat> {
+        check_name(name)?;
+        match dimension {
+            TextureDimension::Cube
+            | TextureDimension::CubeArray => {
+                return Err(GraphicsError::named(
+                    "storage texture dimension not supported",
+                    name,
+                ));
+            }
+            _ => {}
+        }
+        Ok(BindFormat::StorageTexture {
+            name: str_of(name),
+            visibility: SHADERSTAGE_COMPUTE,
+            slot: -1,
+            format,
+            dimension,
+            write,
+            read,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            BindFormat::UniformBuffer { name, .. } => name.as_str(),
+            BindFormat::StorageBuffer { name, .. } => name.as_str(),
+            BindFormat::Texture { name, .. } => name.as_str(),
+            BindFormat::StorageTexture { name, .. } => name.as_str(),
+        }
+    }
+
+    pub fn slot(&self) -> i32 {
+        match self {
+            BindFormat::UniformBuffer { slot, .. } => *slot,
+            BindFormat::StorageBuffer { slot, .. } => *slot,
+            BindFormat::Texture { slot, .. } => *slot,
+            BindFormat::StorageTexture { slot, .. } => *slot,
+        }
+    }
+
+    fn set_slot(&mut self, value: i32) {
+        match self {
+            BindFormat::UniformBuffer { slot, .. } => *slot = value,
+            BindFormat::StorageBuffer { slot, .. } => *slot = value,
+            BindFormat::Texture { slot, .. } => *slot = value,
+            BindFormat::StorageTexture { slot, .. } => *slot = value,
+        }
+    }
+
+    // Slots consumed: a texture with sampler takes two.
+    pub fn slot_count(&self) -> usize {
+        match self {
+            BindFormat::Texture { has_sampler, .. } => {
+                if *has_sampler {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    // Cache key, upstream shape: kind prefix + slot:name:vis +
+    // kind-specific declaration selectors.
+    pub fn key(&self) -> String {
+        match self {
+            BindFormat::UniformBuffer {
+                name,
+                visibility,
+                slot,
+            } => format!("U{}:{}:{}", slot, name, visibility),
+            BindFormat::StorageBuffer {
+                name,
+                visibility,
+                slot,
+                read_only,
+                format,
+            } => format!(
+                "SB{}:{}:{}:{}:{}",
+                slot,
+                name,
+                visibility,
+                if *read_only { 1 } else { 0 },
+                format
+            ),
+            BindFormat::Texture {
+                name,
+                visibility,
+                slot,
+                dimension,
+                sample_type,
+                has_sampler,
+                sampler_name,
+                multisampled,
+                ..
+            } => {
+                let sampler = if *has_sampler {
+                    match sampler_name {
+                        Some(s) => s.as_str(),
+                        None => "",
+                    }
+                } else {
+                    ""
+                };
+                format!(
+                    "T{}:{}:{}:{}:{}:{}:{}",
+                    slot,
+                    name,
+                    visibility,
+                    dimension.value(),
+                    sample_type.code(),
+                    sampler,
+                    if *multisampled { 1 } else { 0 }
+                )
+            }
+            BindFormat::StorageTexture {
+                name,
+                visibility,
+                slot,
+                format,
+                dimension,
+                write,
+                read,
+            } => format!(
+                "ST{}:{}:{}:{}:{}:{}:{}",
+                slot,
+                name,
+                visibility,
+                format.code(),
+                dimension.value(),
+                if *write { 1 } else { 0 },
+                if *read { 1 } else { 0 }
+            ),
+        }
+    }
+}
+
+// BindGroupFormat: ordered formats with sequential slots,
+// split by kind, name -> per-kind index lookup.
+#[derive(Drop, Clone, Debug)]
+pub struct BindGroupFormat {
+    pub formats: Vec<BindFormat>,
+    pub key: String,
+    pub empty: bool,
+    pub slot_count: usize,
+    pub destroyed: bool,
+}
+
+impl BindGroupFormat {
+    pub fn new(
+        mut formats: Vec<BindFormat>,
+    ) -> GraphicsResult<BindGroupFormat> {
+        let mut i = 0;
+        while i < formats.len() {
+            let mut j = i + 1;
+            while j < formats.len() {
+                if formats[i].name() == formats[j].name() {
+                    return Err(GraphicsError::named(
+                        "duplicate bind format name",
+                        formats[i].name(),
+                    ));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut slot = 0usize;
+        let mut key = String::new();
+        let mut k = 0;
+        while k < formats.len() {
+            formats[k].set_slot(slot as i32);
+            slot += formats[k].slot_count();
+            if k > 0 {
+                key.push_str(",");
+            }
+            key.push_str(formats[k].key().as_str());
+            k += 1;
+        }
+        Ok(BindGroupFormat {
+            empty: formats.len() == 0,
+            formats,
+            key,
+            slot_count: slot,
+            destroyed: false,
+        })
+    }
+
+    fn count_kind(&self, kind: u32) -> usize {
+        let mut n = 0usize;
+        let mut i = 0;
+        while i < self.formats.len() {
+            let matches = match (&self.formats[i], kind) {
+                (BindFormat::UniformBuffer { .. }, 0) => true,
+                (BindFormat::Texture { .. }, 1) => true,
+                (BindFormat::StorageTexture { .. }, 2) => true,
+                (BindFormat::StorageBuffer { .. }, 3) => true,
+                _ => false,
+            };
+            if matches {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    pub fn uniform_buffer_count(&self) -> usize {
+        self.count_kind(0)
+    }
+
+    pub fn texture_count(&self) -> usize {
+        self.count_kind(1)
+    }
+
+    pub fn storage_texture_count(&self) -> usize {
+        self.count_kind(2)
+    }
+
+    pub fn storage_buffer_count(&self) -> usize {
+        self.count_kind(3)
+    }
+
+    // Per-kind index of a named slot (bufferFormatsMap etc.).
+    fn index_of(&self, kind: u32, name: &str) -> Option<usize> {
+        let mut index = 0usize;
+        let mut i = 0;
+        while i < self.formats.len() {
+            let matches = match (&self.formats[i], kind) {
+                (BindFormat::UniformBuffer { .. }, 0) => true,
+                (BindFormat::Texture { .. }, 1) => true,
+                (BindFormat::StorageTexture { .. }, 2) => true,
+                (BindFormat::StorageBuffer { .. }, 3) => true,
+                _ => false,
+            };
+            if matches {
+                if self.formats[i].name() == name {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn uniform_buffer_index(&self, name: &str) -> Option<usize> {
+        self.index_of(0, name)
+    }
+
+    pub fn texture_index(&self, name: &str) -> Option<usize> {
+        self.index_of(1, name)
+    }
+
+    pub fn storage_texture_index(&self, name: &str) -> Option<usize> {
+        self.index_of(2, name)
+    }
+
+    pub fn storage_buffer_index(&self, name: &str) -> Option<usize> {
+        self.index_of(3, name)
+    }
+
+    pub fn get_texture(&self, name: &str) -> Option<&BindFormat> {
+        let mut i = 0;
+        while i < self.formats.len() {
+            match &self.formats[i] {
+                BindFormat::Texture { .. } => {
+                    if self.formats[i].name() == name {
+                        return Some(&self.formats[i]);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+    }
+}
+
+// One assigned slot value. `generation` mirrors the upstream
+// texture impl identity: a recreated GPU resource (resize)
+// bumps it and forces a rebuild even at the same render version.
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct BindSlotValue {
+    pub resource_id: u64,
+    pub generation: u64,
+    pub render_version_dirty: u64,
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct UniformBufferSlot {
+    pub resource_id: u64,
+    pub offset: usize,
+    pub persistent: bool,
+    // Dynamic buffer container id for non-persistent buffers;
+    // a change forces rebuild (upstream _uniformBufferContainers).
+    pub container_id: u64,
+}
+
+// Result of update()/commit(): what would have been built.
+#[derive(Drop, Clone, Debug)]
+pub struct BindGroupRecord {
+    pub executed: bool,
+    pub rebuilt: bool,
+    pub uniform_buffer_offsets: Vec<usize>,
+    // Texture slots that fell back to a substitute built-in,
+    // as "name:substitute"; upstream errorOnce + pink/white.
+    pub substitutes: Vec<String>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct BindGroup {
+    pub format: BindGroupFormat,
+    pub dirty: bool,
+    pub render_version_updated: i64,
+    pub uniform_buffers: Vec<Option<UniformBufferSlot>>,
+    pub textures: Vec<Option<BindSlotValue>>,
+    pub storage_textures: Vec<Option<BindSlotValue>>,
+    pub storage_buffers: Vec<Option<BindSlotValue>>,
+    pub destroyed: bool,
+}
+
+fn empty_slots<T: Drop + Clone>(count: usize) -> Vec<Option<T>> {
+    let mut out: Vec<Option<T>> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        out.push(None);
+        i += 1;
+    }
+    out
+}
+
+impl BindGroup {
+    pub fn new(format: BindGroupFormat) -> BindGroup {
+        let ub = format.uniform_buffer_count();
+        let tex = format.texture_count();
+        let stex = format.storage_texture_count();
+        let sbuf = format.storage_buffer_count();
+        BindGroup {
+            format,
+            dirty: true,
+            render_version_updated: -1,
+            uniform_buffers: empty_slots(ub),
+            textures: empty_slots(tex),
+            storage_textures: empty_slots(stex),
+            storage_buffers: empty_slots(sbuf),
+            destroyed: false,
+        }
+    }
+
+    fn check_live(&self) -> GraphicsResult<()> {
+        if self.destroyed || self.format.destroyed {
+            Err(GraphicsError::new("bind group destroyed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set_uniform_buffer(
+        &mut self,
+        name: &str,
+        slot: UniformBufferSlot,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        match self.format.uniform_buffer_index(name) {
+            Some(index) => {
+                if self.uniform_buffers[index] != Some(slot) {
+                    self.uniform_buffers[index] = Some(slot);
+                    self.dirty = true;
+                }
+                Ok(())
+            }
+            None => Err(GraphicsError::named(
+                "bind group does not contain uniform buffer slot",
+                name,
+            )),
+        }
+    }
+
+    fn set_resource_at(
+        slots: &mut Vec<Option<BindSlotValue>>,
+        dirty: &mut bool,
+        render_version_updated: i64,
+        index: usize,
+        value: BindSlotValue,
+        what: &str,
+    ) -> GraphicsResult<()> {
+        if index >= slots.len() {
+            return Err(GraphicsError::named(
+                "bind group slot index out of range",
+                what,
+            ));
+        }
+        let changed = match slots[index] {
+            None => true,
+            Some(old) => {
+                old.resource_id != value.resource_id
+                    || render_version_updated
+                        < value.render_version_dirty as i64
+                    || old.generation != value.generation
+            }
+        };
+        slots[index] = Some(value);
+        if changed {
+            *dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn set_texture_at(
+        &mut self,
+        index: usize,
+        value: BindSlotValue,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        BindGroup::set_resource_at(
+            &mut self.textures,
+            &mut self.dirty,
+            self.render_version_updated,
+            index,
+            value,
+            "texture",
+        )
+    }
+
+    pub fn set_texture(
+        &mut self,
+        name: &str,
+        value: BindSlotValue,
+    ) -> GraphicsResult<()> {
+        match self.format.texture_index(name) {
+            Some(index) => self.set_texture_at(index, value),
+            None => Err(GraphicsError::named(
+                "bind group does not contain texture slot",
+                name,
+            )),
+        }
+    }
+
+    pub fn set_storage_texture_at(
+        &mut self,
+        index: usize,
+        value: BindSlotValue,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        BindGroup::set_resource_at(
+            &mut self.storage_textures,
+            &mut self.dirty,
+            self.render_version_updated,
+            index,
+            value,
+            "storage texture",
+        )
+    }
+
+    pub fn set_storage_texture(
+        &mut self,
+        name: &str,
+        value: BindSlotValue,
+    ) -> GraphicsResult<()> {
+        match self.format.storage_texture_index(name) {
+            Some(index) => self.set_storage_texture_at(index, value),
+            None => Err(GraphicsError::named(
+                "bind group does not contain storage texture slot",
+                name,
+            )),
+        }
+    }
+
+    pub fn set_storage_buffer_at(
+        &mut self,
+        index: usize,
+        value: BindSlotValue,
+    ) -> GraphicsResult<()> {
+        self.check_live()?;
+        if index >= self.storage_buffers.len() {
+            return Err(GraphicsError::new(
+                "bind group storage buffer index out of range",
+            ));
+        }
+        let changed = match self.storage_buffers[index] {
+            None => true,
+            Some(old) => old.resource_id != value.resource_id,
+        };
+        self.storage_buffers[index] = Some(value);
+        if changed {
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn set_storage_buffer(
+        &mut self,
+        name: &str,
+        value: BindSlotValue,
+    ) -> GraphicsResult<()> {
+        match self.format.storage_buffer_index(name) {
+            Some(index) => self.set_storage_buffer_at(index, value),
+            None => Err(GraphicsError::named(
+                "bind group does not contain storage buffer slot",
+                name,
+            )),
+        }
+    }
+
+    // update(): take texture/storage values from the scope.
+    // Missing texture -> substitute record (not a fake texture);
+    // missing storage resource -> loud (upstream asserts).
+    pub fn update_from_scope(
+        &mut self,
+        scope: &ScopeSpace,
+        render_version: u64,
+    ) -> GraphicsResult<BindGroupRecord> {
+        self.check_live()?;
+        let mut substitutes: Vec<String> = Vec::new();
+        let mut tex_index = 0usize;
+        let mut stex_index = 0usize;
+        let mut sbuf_index = 0usize;
+        let formats = self.format.formats.clone();
+        let mut i = 0;
+        while i < formats.len() {
+            match &formats[i] {
+                BindFormat::Texture {
+                    name,
+                    substitute_texture,
+                    ..
+                } => {
+                    match scope.get_value(name.as_str()) {
+                        Some(ScopeValue::TextureId(id)) => {
+                            self.set_texture_at(
+                                tex_index,
+                                BindSlotValue {
+                                    resource_id: *id,
+                                    generation: 0,
+                                    render_version_dirty: 0,
+                                },
+                            )?;
+                        }
+                        _ => {
+                            substitutes.push(format!(
+                                "{}:{}",
+                                name, substitute_texture
+                            ));
+                            self.dirty = true;
+                        }
+                    }
+                    tex_index += 1;
+                }
+                BindFormat::StorageTexture { name, .. } => {
+                    match scope.get_value(name.as_str()) {
+                        Some(ScopeValue::TextureId(id)) => {
+                            self.set_storage_texture_at(
+                                stex_index,
+                                BindSlotValue {
+                                    resource_id: *id,
+                                    generation: 0,
+                                    render_version_dirty: 0,
+                                },
+                            )?;
+                        }
+                        _ => {
+                            return Err(GraphicsError::named(
+                                "storage texture slot value not set",
+                                name.as_str(),
+                            ));
+                        }
+                    }
+                    stex_index += 1;
+                }
+                BindFormat::StorageBuffer { name, .. } => {
+                    match scope.get_value(name.as_str()) {
+                        Some(ScopeValue::StorageBufferId(id)) => {
+                            self.set_storage_buffer_at(
+                                sbuf_index,
+                                BindSlotValue {
+                                    resource_id: *id,
+                                    generation: 0,
+                                    render_version_dirty: 0,
+                                },
+                            )?;
+                        }
+                        _ => {
+                            return Err(GraphicsError::named(
+                                "storage buffer slot value not set",
+                                name.as_str(),
+                            ));
+                        }
+                    }
+                    sbuf_index += 1;
+                }
+                BindFormat::UniformBuffer { .. } => {}
+            }
+            i += 1;
+        }
+        let mut record = self.finalize(render_version)?;
+        record.substitutes = substitutes;
+        Ok(record)
+    }
+
+    // commit(): owner assigned slots; revalidate is folded into
+    // set_* dirty checks, finalize refreshes offsets/rebuild.
+    pub fn commit(
+        &mut self,
+        render_version: u64,
+    ) -> GraphicsResult<BindGroupRecord> {
+        self.check_live()?;
+        self.finalize(render_version)
+    }
+
+    fn finalize(
+        &mut self,
+        render_version: u64,
+    ) -> GraphicsResult<BindGroupRecord> {
+        let mut offsets: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < self.uniform_buffers.len() {
+            match self.uniform_buffers[i] {
+                Some(slot) => offsets.push(slot.offset),
+                None => {
+                    return Err(GraphicsError::new(
+                        "uniform buffer slot not assigned in \
+                         bind group",
+                    ));
+                }
+            }
+            i += 1;
+        }
+        let rebuilt = self.dirty;
+        if self.dirty {
+            self.dirty = false;
+            self.render_version_updated = render_version as i64;
+        }
+        Ok(BindGroupRecord {
+            executed: false,
+            rebuilt,
+            uniform_buffer_offsets: offsets,
+            substitutes: Vec::new(),
+        })
+    }
+
+    pub fn destroy(&mut self) {
+        self.destroyed = true;
+    }
+}
+
+// DynamicBindGroup: bind group + dynamic offset for a
+// non-persistent uniform buffer (record only).
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct DynamicBindGroup {
+    pub bind_group_id: u64,
+    pub offset: usize,
+    pub executed: bool,
+}
+
+// View bind group format: default uniform buffer at binding 0,
+// then textures sorted by name so declaration order does not
+// fragment the cache (view-bind-group-format.js).
+pub fn view_bind_group_format(
+    mut texture_formats: Vec<BindFormat>,
+) -> GraphicsResult<BindGroupFormat> {
+    // Insertion sort by name (small counts).
+    let mut i = 1;
+    while i < texture_formats.len() {
+        let mut j = i;
+        while j > 0
+            && texture_formats[j - 1].name()
+                > texture_formats[j].name()
+        {
+            let tmp = texture_formats[j - 1].clone();
+            texture_formats[j - 1] = texture_formats[j].clone();
+            texture_formats[j] = tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut formats: Vec<BindFormat> = Vec::new();
+    formats.push(BindFormat::uniform_buffer(
+        UNIFORM_BUFFER_DEFAULT_SLOT_NAME,
+        SHADERSTAGE_VERTEX | SHADERSTAGE_FRAGMENT,
+    )?);
+    let mut k = 0;
+    while k < texture_formats.len() {
+        match &texture_formats[k] {
+            BindFormat::Texture { .. } => {
+                formats.push(texture_formats[k].clone());
+            }
+            other => {
+                return Err(GraphicsError::named(
+                    "view bind group holds textures only",
+                    other.name(),
+                ));
+            }
+        }
+        k += 1;
+    }
+    BindGroupFormat::new(formats)
+}
+
+// Cache of view formats by key (DeviceCache face, per-owner).
+#[derive(Drop, Clone, Debug)]
+pub struct ViewBindGroupFormatCache {
+    pub formats: Vec<BindGroupFormat>,
+}
+
+impl ViewBindGroupFormatCache {
+    pub fn new() -> ViewBindGroupFormatCache {
+        ViewBindGroupFormatCache { formats: Vec::new() }
+    }
+
+    // Returns (index, cache_hit). The key is computed from the
+    // would-be format, matching upstream key-before-create.
+    pub fn get_or_create(
+        &mut self,
+        texture_formats: Vec<BindFormat>,
+    ) -> GraphicsResult<(usize, bool)> {
+        let format = view_bind_group_format(texture_formats)?;
+        let mut i = 0;
+        while i < self.formats.len() {
+            if self.formats[i].key == format.key {
+                return Ok((i, true));
+            }
+            i += 1;
+        }
+        self.formats.push(format);
+        Ok((self.formats.len() - 1, false))
+    }
+
+    pub fn destroy(&mut self) {
+        let mut i = 0;
+        while i < self.formats.len() {
+            self.formats[i].destroy();
+            i += 1;
+        }
+        self.formats = Vec::new();
+    }
+}
