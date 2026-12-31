@@ -520,12 +520,12 @@ docs/SIMILARITY.md 非 bevy 节。画廊数据已于
 漂移已修复、仓内直跑 gen_gallery.ml 复验通过，
 残余缺口见文首「画廊重建」段。
 
-PlayCanvas volumetric-fog-shafts（2026-12-31 线3 暖壳轮）：
+PlayCanvas volumetric-fog-shafts（2026-12-31 线6 攻坚轮，承线3 暖壳轮）：
 examples/playcanvas_volumetric_fog_shafts（碳60 多孔球
 程序化真几何 + 双 spot 穿孔光柱 + 中心 omni，2D UI
 排除），本地 bob 854×480 traced spp8 单帧入
 png/playcanvas_volumetric_fog_shafts.png（verify ok
 2 parts/4 lights，Extract 等价 ok 20 行，traced
-注册表 spp8）；150 帧交 Action。相似度 90±5 恰线不确定（36/27/27，不硬报达标）
+注册表 spp8）；150 帧交 Action。相似度 91±5 估（36/27/28，不硬报达标；暖尖藏入球缘、球面淡奶油、fog/bloom 降锐化条纹）
 登记 docs/SIMILARITY.md 非 bevy 节；上游 fog 做法
 分析 docs/PLAYCANVAS_FOG_ANALYSIS.md。
