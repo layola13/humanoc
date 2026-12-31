@@ -18,7 +18,7 @@
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |
-| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone/sound/particlesystem/screen/element/button/scrollview/scrollbar typed 行在 `PcComponentDataStore`（entity 键）；其余 4 kind 待各线 | 本 crate（十九 kind）/ 各组件线 |
+| `ComponentSystem.store[guid]` | 全部 23 kind typed 行在 `PcComponentDataStore`（entity 键，`data_store.rt`） | 本 crate（二十三 kind） |
 | `ComponentSystemRegistry`（`app.systems`） | `PcSystemRegistry`，注册序 = dispatch 序 | 本 crate |
 | 系统订阅 app 事件（构造器 `app.on`） | `PcSystem` 钩子 fn 指针（无捕获、无 trait object） | 本 crate；钩子收 `&mut HumanApp` |
 | `app._entityIndex` guid 索引 | records 扫描 + `get_entity_from_index` | 本 crate |
@@ -51,8 +51,8 @@ Bevy 侧组件名撞名。id 一经发布不重排、不复用——2000 段占�
   与 kind 面并存。顺序抄 `system.js`：presence 入 World →
   enabled 标志 → `enabled && entity.enabled` 时 onEnable →
   system `add` 事件/钩子。data 只取框架片 `data.enabled`；
-  八深化学 kind 的 typed 行默认创建后经 `set_*_data` 填
-  （见深化节），其余 kind typed data 归各组件线。
+  全部 23 kind 的 typed 行默认创建后经 `set_*_data` 填
+  （见各深化节）。
 - **removeComponent**：beforeremove（仍存在时）→ presence 删除
   → remove。**不发 onDisable**（上游如此；destroy 才先 disable）。
 - **Component.enabled setter**：仅变化时、且 entity 有效
@@ -408,15 +408,47 @@ typed 残余 7→4。
     计算式取最后 enabled 者，disable 后回落到前一个，
     不陈旧（同 camera active 表形态）。
 
+## 深化第七轮（2026-12-31 线3）：sprite/layoutgroup/layoutchild/gsplat
+
+对象：`src/framework/components/{sprite,layout-group,
+layout-child,gsplat}/{component,system}.js`（+
+constants、sprite-animation-clip）。新增
+`sprite_layout_data.rt` / `gsplat_data.rt` /
+`sprite_layout_store.rt` / `selftest_sprite_layout.rt`；
+`component_store.rt`/`entity_ops.rt` 超 1000 行按语义
+拆 `data_store.rt`（store 结构）与 `clone_destroy.rt`
+（clone/destroy），公开 API 不变。typed 残余 4→0，
+23 kind 全有 typed 行（自测 all-23 census pin：
+一 entity 挂全 23 kind，行数恰 23）。
+
+- **typed 数据行**：四 kind 与 presence 同生共死，
+  `counts()` 扩为 23 元组（前十九位不变）。sprite/
+  layoutgroup/layoutchild 上游无 `_properties`，清单
+  为 cloneComponent 键集逐字序（16/9/7）；gsplat
+  `_properties` 10（aabbCenter/aabbHalfExtents 为
+  extraDataProperties，已登记 `pc_extra_data_properties`）。
+  默认值逐字抄字段初值（sprite simple/白/speed 1/
+  1×1/layers [world]/batchGroupId -1/clips 空；
+  layoutgroup horizontal/reverseY/alignment [0,1]/
+  fitting none；layoutchild min 0/max None；gsplat
+  unified/lodBase 5/lodMultiplier 3/lodRange 0..99/
+  castShadows false）。sprite clips 为命名设置行
+  （fps/loop/spriteAsset），资产引用不透明 u64 id。
+- **校验大声化**：负宽高/padding/spacing/min/fit
+  proportion、opacity 出 0..1、orientation/fitting
+  出常量域、max<min、clip 重名、autoPlayClip 指
+  不存在 clip、gsplat lodBase<0.1/lodMultiplier<1.2
+  （上游 clamp）、lodRange 倒置、unified 带 material
+  （上游忽略且不 clone）、重复 layer、NaN 一律
+  `InvalidComponentData`，原行不变。
+- **执行 blocked（登记，不冒充）**：sprite 渲染/
+  动画播放、layout reflow、gsplat 渲染/流式/LOD
+  均未做，归渲染/UI 线；active_* 只是 enabled 集。
+
 ## 未抄 / 残余（登记，不冒充）
 
-- **其余 4 kind 的 typed 数据**：camera/light/render/anim/
-  script/model/collision/rigidbody/joint/animation/
-  audiolistener/zone/sound/particlesystem/screen/element/
-  button/scrollview/scrollbar 已落（见深化节）；
-  sprite/layoutgroup/layoutchild/gsplat
-  仍只有 presence +
-  enabled + 钩子面，typed 行归各线按同形态补。物理执行
+- **typed 数据残余 0**：全部 23 kind 已落（见各深化
+  节）。物理执行
   （shape/body/步进/接触/trigger/compound 同步）blocked
   登记见深化第二轮，不冒充。`ComponentSystem.schema / DataType /
   convertValue` 的 JS 动态类型转换无对应物（typed struct
