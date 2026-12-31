@@ -281,8 +281,9 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   --scene-package SwiftShader exit 0、bounds_delta 全 0）与
   volumetric_fog（8 entities，σ0.08/spot 95°/blend0.19/sun
   逐字段核对）已验。
-- **残余登记**：Extract 侧缺的材质通道（clearcoat/sheen/贴图
-  等）不在包内（producer 大声拒）；hb_gpu 消费端拒 GLB node
+- **残余登记**：Extract 侧缺的材质通道（sheen/贴图
+  等）不在包内（producer 大声拒；clearcoat 已接包
+  additive 组，docs/FAST_CLEARCOAT.md）；hb_gpu 消费端拒 GLB node
   TRS（volumetric_fog Cube node scale/translation 大声拒，
   包本身真值），补齐须消费端应用 node TRS 且不与包 TRS 双叠。
 

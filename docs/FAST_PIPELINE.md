@@ -275,11 +275,12 @@ roughness 0.06、F0 (0.007,0.008,0.008)（floor albedo
 exit 1。SSR 回归 ok；selftest 585（planar +26）。
 
 welcome 包口径（如实登记）：全量工程 gpu-scene-export
-仍大声拒绝 rig/clip、clearcoat、texture、
-area 非方形（无包面，他线在途；emissive 面已落，
-见 §11）；量化用线1 fast 包
-（clip 烘焙 frame0、gradient→均值 albedo、emissive→
-albedo、area 方形化、亮度校准旋钮），不进仓。
+仍大声拒绝 rig/clip、area 非方形（无包面，他线
+在途；emissive 面已落 §11、texture 已落线2、
+clearcoat 已接包 docs/FAST_CLEARCOAT.md）；量化用
+线1 fast 包（clip 烘焙 frame0、gradient→均值
+albedo、emissive→albedo、area 方形化、亮度校准
+旋钮），不进仓。
 scene_consume 材质步长 48B 与 package fragment 材质
 结构 64B（含 emissive 槽）错位真 bug 已由线1同节
 修复（本线独立定位同根因，rebase 后只剩 planar 本体）。
@@ -552,9 +553,10 @@ emission 未声明 resolved=1 登记，未声明 emissive
 携带（pipe mat(emission=, emissive=) 真出），防双真相。
 exporter 不再拒 emissive/emission（texture 面线2
 已落 exporter，hb_gpu texture consumer 已落线2，stated texture 与 emissive 组共存自测过，fragment 采样待
-consumer 节）；仍拒 clearcoat/
-sheen/sub-surface/aniso/transmission/ior/
-rig/clip（welcome 全量导出首拒 rig/clip 实测）。
+consumer 节）；clearcoat 已接包（线3，
+docs/FAST_CLEARCOAT.md）；仍拒 sheen/sub-surface/
+aniso/transmission/ior/rig/clip（welcome 全量
+导出首拒 rig/clip 实测）。
 
 自测：hb_cli selftest ok（hb_render 132，含 Extract/
 writer/checker/exporter emissive 正负例）；hb_gpu
@@ -571,8 +573,9 @@ max 168B、mean channel 18.90 vs 1.03，复跑逐字节
 残余（登记不假修）：GLB 内材质 emissiveFactor/
 emissiveTexture（preset=gltf car 展厅 Panel/Wall）
 仍不读，归 texture/GLB 材质面，car 包该面未通；
-clearcoat 通道未落；welcome fast.ml 派生包仍
-emissive→albedo 校准形（panel/logo gain），切真
+clearcoat 通道已落（线3 FAST_CLEARCOAT）；welcome
+fast.ml 派生包仍 emissive→albedo 校准形（panel/
+logo gain），切真
 emissive 通道须 welcome 重校准一节（软盒暗椭圆
 残余同节消）；emission 未声明的 bob 默认强度
 未实测，resolved=1 为 glTF/PlayCanvas 缺省登记。
