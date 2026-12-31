@@ -53,7 +53,7 @@ let () =
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-3.977, -0.62, 1.350) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "SCENE";
   Stroke_scene.text "white" (-1.175, -0.48, 1.850) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "GPU";
-  Stroke_scene.text "white" (1.131, -0.48, 1.880) (0.165, 0., 0.) (0., 0., 0.250) 0.035 "BUFFER";
+  Stroke_scene.text "white" (1.150, -0.95, 2.780) (0.200, 0., 0.) (0., 0., 0.300) 0.035 "BUFFER";
   Stroke_scene.text "white" (3.168, -0.48, 1.850) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "SAVE";
   Stroke_scene.text "white" (3.265, -0.48, 0.520) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "EXIT";
   Printf.printf "app_headless_renderer: %d glb parts written\n" (15 + Stroke_scene.count ())

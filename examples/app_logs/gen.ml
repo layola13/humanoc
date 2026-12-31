@@ -66,12 +66,12 @@ let () =
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
-  Stroke_scene.text "white" (-4.532, -0.48, 0.780) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "TRACE";
-  Stroke_scene.text "white" (-3.582, -0.48, 1.180) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "DEBUG";
-  Stroke_scene.text "white" (-2.520, -0.48, 1.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "INFO";
-  Stroke_scene.text "white" (-1.570, -0.48, 2.380) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "WARN";
-  Stroke_scene.text "white" (-0.732, -0.48, 2.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ERROR";
+  Stroke_scene.text "white" (-4.532, -1.25, 0.780) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "TRACE";
+  Stroke_scene.text "white" (-3.582, -1.25, 1.180) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "DEBUG";
+  Stroke_scene.text "white" (-2.520, -0.95, 1.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "INFO";
+  Stroke_scene.text "white" (-1.570, -0.95, 2.380) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "WARN";
+  Stroke_scene.text "white" (-0.732, -0.95, 2.880) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "ERROR";
   Stroke_scene.text "white" (-2.650, -0.48, 3.620) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "ONCE";
   Stroke_scene.text "white" (1.620, -0.48, 1.780) (0.145, 0., 0.) (0., 0., 0.220) 0.035 "ONCE X10";
-  Stroke_scene.text "white" (3.484, -0.48, 1.250) (0.165, 0., 0.) (0., 0., 0.260) 0.035 "PANIC";
+  Stroke_scene.text "white" (3.450, -0.95, 1.250) (0.190, 0., 0.) (0., 0., 0.300) 0.035 "PANIC";
   Printf.printf "app_logs: %d glb parts written\n" (23 + Stroke_scene.count ())

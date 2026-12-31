@@ -55,8 +55,8 @@ let () =
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-4.671, -0.48, 2.950) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "CAPTURE";
-  Stroke_scene.text "white" (-2.767, -0.48, 1.850) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "MPSC";
-  Stroke_scene.text "white" (-2.167, -0.48, 0.780) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "RESOURCE";
+  Stroke_scene.text "white" (-2.850, -1.10, 2.200) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "MPSC";
+  Stroke_scene.text "white" (-2.167, -0.95, 0.780) (0.172, 0., 0.) (0., 0., 0.260) 0.035 "RESOURCE";
   Stroke_scene.text "white" (0.525, -0.48, 1.380) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "ECS";
   Stroke_scene.text "white" (2.409, -0.48, 3.420) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "VIEWER";
   Printf.printf "app_log_layers_ecs: %d glb parts written\n" (17 + Stroke_scene.count ())

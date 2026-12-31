@@ -59,6 +59,6 @@ let () =
   Stroke_scene.text "white" (-3.851, -0.48, 1.520) (0.210, 0., 0.) (0., 0., 0.360) 0.035 "STATE";
   Stroke_scene.text "white" (-1.751, -0.48, 1.520) (0.210, 0., 0.) (0., 0., 0.360) 0.035 "PRINT";
   Stroke_scene.text "white" (1.963, -0.48, 2.980) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "TIMER";
-  Stroke_scene.text "white" (2.150, -0.48, 0.920) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "INFO";
-  Stroke_scene.text "white" (2.844, -0.48, 0.380) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "APP";
+  Stroke_scene.text "white" (2.100, -0.95, 0.920) (0.250, 0., 0.) (0., 0., 0.380) 0.035 "INFO";
+  Stroke_scene.text "white" (2.800, -0.95, 0.380) (0.230, 0., 0.) (0., 0., 0.340) 0.035 "APP";
   Printf.printf "app_plugin: %d glb parts written\n" (18 + Stroke_scene.count ())

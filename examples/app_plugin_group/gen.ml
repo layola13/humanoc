@@ -41,9 +41,9 @@ let () =
   Hb_geometry.box_scene "disabled_ghost.glb" (4.100, 0.000, 0.700) (1.200, 0.700, 1.000) 0.0;
   (* detail batch1: labels (ledger claimed them, preview had
      none), white neon front plane *)
-  Stroke_scene.text "white" (-4.283, -0.48, 1.320) (0.179, 0., 0.) (0., 0., 0.270) 0.035 "DEFAULT";
+  Stroke_scene.text "white" (-4.340, -0.95, 1.320) (0.240, 0., 0.) (0., 0., 0.360) 0.035 "DEFAULT";
   Stroke_scene.text "white" (0.415, -0.48, 3.620) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "GROUP";
   Stroke_scene.text "white" (-0.785, -0.48, 1.620) (0.234, 0., 0.) (0., 0., 0.350) 0.035 "HELLO";
   Stroke_scene.text "white" (1.415, -0.48, 1.620) (0.234, 0., 0.) (0., 0., 0.350) 0.035 "WORLD";
-  Stroke_scene.text "white" (3.776, -0.48, 0.580) (0.173, 0., 0.) (0., 0., 0.260) 0.035 "OFF";
+  Stroke_scene.text "white" (3.770, -0.95, 0.550) (0.220, 0., 0.) (0., 0., 0.330) 0.035 "OFF";
   Printf.printf "app_plugin_group: %d glb parts written\n" (11 + Stroke_scene.count ())
