@@ -83,6 +83,19 @@ let write_obox path centre (u, v, w) (ha, hb, hc) =
     centre (Hb_geometry.basis_arg (u, v, w))
 (* Square-section bar a->b in Bevy coords: hb_geometry tube. *)
 let write_bar path a b h =
+  (* Corner bounces can land pos~=hit (gseg_59): extend a
+     near-zero segment to 0.01 so the tube has volume and
+     hb_cli verify does not fail on a degenerate part. *)
+  let d = sub b a in
+  let len = sqrt (dot d d) in
+  let b =
+    if len < 0.01 then
+      let dir =
+        if len < 1e-9 then (1., 0., 0.) else scale (1. /. len) d
+      in
+      add a (scale 0.01 dir)
+    else b
+  in
   let pt (x, y, z) = fmt x ^ ":" ^ fmt y ^ ":" ^ fmt z in
   Hb_geometry.geometry "tube" path
     (Some
@@ -187,7 +200,7 @@ rig=none
 ground=false
 camera=1.5,-1.5,1.5:0,0,0:45
 light=sun:0.199,0.975,-0.099:1,1,1:1
-bloom=0.3
+bloom=0.22
 background=0,0,0
 exposure=2
 |}
@@ -292,8 +305,8 @@ let () =
       Printf.fprintf oc
         "part=%s:%s.glb:neon:0.02,%s,0.02\n\
          mat=%s;emissive=0.12,1,0.12;emission=%s\n"
-        seg seg (fmt_milli (milli (0.25 +. 0.75 *. f)))
-        seg (fmt_milli (milli (0.15 +. 4.85 *. f *. f)));
+        seg seg (fmt_milli (milli ((0.25 +. 0.75 *. f) *. 0.5)))
+        seg (fmt_milli (milli (0.06 +. 1.94 *. f *. f)));
       let marker = Printf.sprintf "ghit_%d" i in
       write_sphere (marker ^ ".glb") hit 0.0055;
       Printf.fprintf oc
@@ -301,7 +314,7 @@ let () =
          mat=%s;emissive=0.2,1,0.2;emission=%s\n"
         marker marker
         (fmt_milli (milli (min 1. (0.42 +. 0.78 *. f))))
-        marker (fmt_milli (milli (0.3 +. 6.7 *. f *. f)));
+        marker (fmt_milli (milli (0.12 +. 2.68 *. f *. f)));
       let dir' = normalize (reflect dir normal) in
       let (hx, hy, hz) = add hit (scale 1e-6 dir') in
       let clamp v = max (-0.499999) (min 0.499999 v) in

@@ -112,9 +112,9 @@ rig=none
 ground=false
 camera=1.8,-1.8,1.8:0,0,0:45
 light=point:1.8,-1.8,1.8:1,1,1:250:0
-light=area:0,-5,5:0,0,0:1,0.98,0.94:150:8,5
+light=area:0,-5,5:0,0,0:1,0.98,0.94:80:8,5
 background=0.169,0.173,0.184:2.5
-exposure=0.3
+exposure=0.15
 part=cube:cube.glb:matte:1,1,1
 texture=cube;file=array_texture.png;tscale=1;uv=true
 |}

@@ -46,7 +46,7 @@ let header = {|
 # and tilt at extremes); child spin bone rz 0..90 deg.
 # BLOCKED: CubicInOut/ElasticInOut eases and the separate
 # 3 s/4 s leg durations (one cosine ease, one duration);
-# true translation surface; point 10020 W = 1e7 lm/998, background ClearColor strength 1.35.
+# true translation surface; point 10020 W = 1e7 lm/998, background ClearColor strength 2.2.
 # Regenerate: (cd examples/eased_motion && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/eased_motion/eased_motion.humanoc \
@@ -76,8 +76,8 @@ let () =
   Printf.fprintf oc "clippose=eased:spin:0,0,0:0,0,90\n";
   Printf.fprintf oc "ground=false\n";
   Printf.fprintf oc "camera=-3,-8.5,4.2:-3,0,1.2:45\n";
-  Printf.fprintf oc "light=point:8,-8,16:1,1,1:6500:0\n";
-  Printf.fprintf oc "background=0.169,0.173,0.184:1.35\n";
+  Printf.fprintf oc "light=point:8,-8,16:1,1,1:10020:0\n";
+  Printf.fprintf oc "background=0.169,0.173,0.184:2.2\nexposure=0\n";
   Printf.fprintf oc "part=plane:plane.glb:matte:0.753,0.753,0.753:root\n";
   Printf.fprintf oc "part=cube:cube.glb:matte:1,0.647,0:spin\n";
   close_out oc;

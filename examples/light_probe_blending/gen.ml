@@ -25,8 +25,8 @@
    interior 10-cubes x[-5,5], z[-5,5]. Gizmo frames:
    falloff cube side 15*(1-0.5)=7.5 and parallax cube
    side 15*2*(10/15*0.5+0.01)=10.3 as thin matte edge
-   bars; the 15-side probe-bounds frame would pierce both
-   rooms and is registered, not drawn.
+   bars; the 15-side tan probe-bounds frame is also
+   drawn as matte bars (mostly out of frame).
    Default part format is GLB, not OBJ (AGENTS.md), via
    hb_geometry (hb_cli geometry); run with cwd = this directory
    (tools/humanoc.ml does that on every build/render);
@@ -86,4 +86,6 @@ let () =
   write_frame "gizmo_falloff_r2" (0., 11., 0.) 7.5 0.03;
   write_frame "gizmo_parallax_r1" (0., 0., 0.) 10.3 0.03;
   write_frame "gizmo_parallax_r2" (0., 11., 0.) 10.3 0.03;
-  print_endline "light_probe_blending: 63 glb parts written"
+  write_frame "gizmo_probe_r1" (0., 0., 0.) 15. 0.03;
+  write_frame "gizmo_probe_r2" (0., 11., 0.) 15. 0.03;
+  print_endline "light_probe_blending: 87 glb parts written"
