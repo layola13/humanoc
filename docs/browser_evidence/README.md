@@ -277,12 +277,15 @@ ground is at the top), and flipped it agrees with bob on 36.1% of
 pixels within 16/255 (up from 4.5% unflipped), so the picture is the
 scene, just wrong way up and far flatter.
 
-Two capture problems are open: the tab screenshot is flipped, and
-reading the canvas from inside the page returns an empty buffer
-(preserveDrawingBuffer is false and the drawing buffer is cleared after
-the frame; toDataURL and a wrapped app.render both read back black), so
-a correctly oriented readback still needs a render target this page's
-device does not expose (no createRenderTarget on it).
+The capture is now upright and repeatable: shot_tab_flip.mjs sets the
+viewport to 640x800 and reverses the rows the CDP tab capture returns
+(the same 36.1% result, 3d_shapes_pc.png). Reading the canvas inside the
+page is still not possible: with preserveDrawingBuffer passed through
+createGraphicsDevice (it reaches getContext, and the context reports
+preserve=true) a readPixels on the default framebuffer is
+INVALID_VALUE (the presented back buffer is not readable), toDataURL and
+a wrapped app.render read back black, and this page's device exposes no
+createRenderTarget to render into instead.
 
 The picture is also far flatter than bob's: 7 colours against 2660,
 which is the lit-shader question from above (the sandbox renderer does
