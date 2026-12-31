@@ -49,13 +49,15 @@
 #load "unix.cma";;
 
 let usage =
-  "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp> \
+  "usage: ocaml tools/humanoc.ml <doctor|spec|build|render|selftest|mcp|playcanvas> \
    [--bob PATH] [--hb-cli PATH] [--project X.humanoc] [--out DIR] \
    [--fast|--preview] [--spp N] [--size WxH] [--frames N] [--fps F] \
    [--render NAME.png|.gif|.y4m] [spec-topic]\n\
    \       ocaml tools/humanoc.ml example <name> [--size WxH] \
    [--frames N] [--fps F] [--out DIR] [--bob PATH] [--hb-cli PATH] \
-   [--skip-build]"
+   [--skip-build]\n\
+   \       ocaml tools/humanoc.ml playcanvas --project X.humanoc \
+   [--out DIR] [--hb-cli PATH]"
 
 let fail code fmt =
   Printf.ksprintf
@@ -353,6 +355,42 @@ let parse_manifest pipe_text =
   dup parts;
   (parts, lights, List.rev !assets)
 
+(* playcanvas-project: export a runnable PlayCanvas web project
+   (index.html + main.js + README.md + one GLB per part) for one
+   .humanoc project. Same project text the bob pipe is built from;
+   gen.ml runs first exactly like cmd_mount so generated parts and
+   the project text are fresh. No bob needed: nothing is rendered,
+   the project runs in a browser. *)
+let cmd_playcanvas hb_cli project out_dir =
+  require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
+  if not (Filename.check_suffix project ".humanoc") then
+    fail 1 "--project must name a .humanoc file: %s" project;
+  let project_dir = Filename.dirname project in
+  let gen = Filename.concat project_dir "gen.ml" in
+  if file_exists gen then begin
+    let code, out, err =
+      run_capture ~cwd:project_dir [ "ocaml"; "gen.ml" ]
+    in
+    if code <> 0 then die_child "ocaml gen.ml" code out err
+  end;
+  if not (file_exists project) then
+    fail 1 "project file not found: %s" project;
+  let project_text = read_file project in
+  mkdir_p out_dir;
+  (* hb_cli runs with cwd=project_dir (parts load beside the project
+     text), so a relative --out must be absolutised against ours. *)
+  let abs_out =
+    if Filename.is_relative out_dir then Filename.concat (Sys.getcwd ()) out_dir
+    else out_dir
+  in
+  let code, out, err =
+    run_capture ~stdin_text:project_text
+      ~cwd:project_dir [ hb_cli; "playcanvas-project"; "--out"; abs_out ]
+  in
+  if code <> 0 then die_child "hb_cli playcanvas-project" code out err;
+  print_string (ensure_newline out);
+  flush stdout
+
 (* Shared build/render pipeline: build-pipe -> staging -> real bob
    eval -> verify-check -> finals move out. [final_name] is the
    one file bob must write in staging (human.glb / render.png /
@@ -595,7 +633,7 @@ let () =
   in
   if not (List.mem command
             [ "doctor"; "spec"; "build"; "render"; "selftest"; "mcp";
-              "example" ])
+              "example"; "playcanvas" ])
   then fail 2 "unknown command: %s\n%s" command usage;
   let bob_flag = ref None in
   let hb_flag = ref None in
@@ -747,9 +785,9 @@ let () =
          fail 2 "example name must be a plain [a-z0-9_-] name: %s" name
    | _ -> ());
   (match command, !project, !out_dir with
-   | ("build" | "render" | "example"), _, _ -> ()
-   | _, Some _, _ -> fail 2 "--project only applies to build/render"
-   | _, _, Some _ -> fail 2 "--out only applies to build/render/example"
+   | ("build" | "render" | "example" | "playcanvas"), _, _ -> ()
+   | _, Some _, _ -> fail 2 "--project only applies to build/render/playcanvas"
+   | _, _, Some _ -> fail 2 "--out only applies to build/render/example/playcanvas"
    | _ -> ());
   if command = "example" && !project <> None then
     fail 2 "--project does not apply to example (name selects examples/<name>)";
@@ -780,6 +818,7 @@ let () =
   | "doctor" -> cmd_doctor bob hb_cli
   | "spec" -> cmd_spec bob hb_cli !topic
   | "build" -> cmd_build bob hb_cli (need_project ()) out
+  | "playcanvas" -> cmd_playcanvas hb_cli (need_project ()) out
   | "render" ->
       cmd_render bob hb_cli (need_project ()) out !fast !preview !spp
         !size !frames !fps !render_name
