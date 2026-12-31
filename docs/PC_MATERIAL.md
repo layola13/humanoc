@@ -18,6 +18,7 @@ PlayCanvas 参数面/组织面登记 + 线5 的 bob 落地降级（`bob_lower.rt
 | `src/values.rt`（990 行，线4） | `StandardMaterialValues` typed 值面（两例用面）+ setter 校验/dirty 语义 + 注册表校验的字符串键写（G2） |
 | `src/chunk_plan.rt`（425 行，线4） | options+env → 有序 chunk 名消费计划（`plan_chunks`，只计划不编译，`executed=false`） |
 | `src/bob_lower.rt`（845 行，线5） | 值面 → bob `mat()` 链片段（`bob_material_fragment`/`_with_maps`，精确或大声拒绝 + dropped/notes 登记） |
+| `src/bob_fragment.rt`（线3） | 片段文本 → host 结构化值（`parse_bob_material_fragment`，未知/重复键、畸形数、越界 loud 拒绝；welcome/car host 真消费面） |
 | `src/error.rt` / `src/lib.rt` | loud error + `selftest()` 聚合 |
 
 ### 参数面（params.rt）
@@ -257,6 +258,30 @@ clearCoatMap 拒绝）；该节 hb_cli 全量自测被 graphics 线
 改以预编译 std 单编本 crate + 临时 driver 跑同一
 selftest：70 ok。
 
+线3（bob_fragment + host 真消费）后：70→83
+（+13：默认/全键/供名 map 三往返 + 10 畸形负探针；
+小数整数缩放解析，0.6/0.85 精确往返）。welcome host
+材质值全部改由片段解析派生（颜色按 Extract 拼写取整、
+metallic/roughness/clearcoat/emissive 片段 verbatim、
+unlit sparkle/glow part 色 = 片段 emissive、logo
+emission = 片段 8 × 命名标定 0.3125；backdrop cull
+FRONT 拒绝降级），probes 75→87、Extract 等价 56 不变。
+car host 片段值与 gen.ml 改写声明对账（platform
+metallic 0.85 须先剥 cubeMapProjection、floor 0.7、
+glass alpha 0.35 + 两项 dropped、interior 色、
+headlight roughness 0.85；room emissiveMap 拒绝、
+paint clearCoat 1e-9 落片段 clearcoat=0、boost 单独
+无 emission），probes 196→207、等价 246 不变；car 不
+spawn mat override，glTF/gen.ml 仍 traced 真相。
+bob traced 真渲染验证（本地冒烟，非 preview/验收帧）：
+9 片段原文（welcome body/logo/sparkle/glow/floor +
+car platform/glass/interior/headlight）拼球场景
+854x480 spp4 traced 渲染 ok（9 part WT ok，画面九球
+材质可辨）；两例 Extract 同口径 2 帧 traced 渲染
+verify ok（welcome 18 part/3 light、car 118/7）。
+该节 car 编译被 graphics 线在途错误挡住，改隔离
+worktree（HEAD + 本线文件）跑同命令绿，未碰其文件。
+
 ## 残余（登记，不假修）
 
 - 值面只覆盖两例用面 + options 输入子集：279 参数中其余
@@ -278,7 +303,10 @@ selftest：70 ok。
   待值面扩槽 + channel/bump 审计）；map tiling/offset/rotation/UV
   集未建模（bob tscale/uv 未接）；材质 env/
   planar/useSkybox=false 待 env 线 scene 级对接；sheen 强度/色不在
-  值面（useSheen 拒绝，bob sheen= 待值面扩槽）；示例 host 尚未消费
-  `bob_material_fragment`（welcome/car 材质仍走 glTF/声明面，
-  真接线归示例线/协调者）；片段未经 bob traced 真渲染验证，
-  不冒充验收。
+  值面（useSheen 拒绝，bob sheen= 待值面扩槽）。示例 host
+  已真消费片段（线3，见上）；残余：car 片段只到声明对账层
+  （boost/recolour/room emissive 落 bob 仍 glTF/gen.ml 代偿，
+  不 spawn override 保等价），welcome backdrop cull FRONT
+  无 bob 对应（background+fog 代偿），body 顶点渐变仍
+  gradient.png 纹理代偿（片段 dropped diffuseVertexColor
+  具名），logo emission 标定非 1:1。

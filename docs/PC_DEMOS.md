@@ -40,7 +40,7 @@ bob traced 仍是唯一验收，下表逐行登记。
 | hb_pc_core | core/math（Vec2/3/4、Quat、Mat4、Color、math、Curve、Rng） | 坐标/颜色/lerpAngle/随机 hop 间隔 | welcome 已接 Color hex 解析；坐标仍字面量 |
 | hb_pc_framework | AppBase/AppOptions/Entity/ComponentSystemRegistry（23 kind，ecs id 2000 段） | 仅 render/camera/light/script 四系统；root/层级/enabled | 两例已接 presence+typed 行；host Extract 并行 |
 | hb_pc_graphics | platform/graphics（device/buffer/texture/shader/state，Null 后端 executed=false） | createGraphicsDevice、Mesh.fromGeometry、TEXTURETYPE_RGBP | blocked 执行（真 GPU 在 hb_gpu，未接此面） |
-| hb_pc_material | StandardMaterial 279 参数注册表 + chunk 登记 + env 解析 + typed 值存储 | diffuse/gloss→roughness/metalness/clearCoat/emissive/opacity/blend/cull、envAtlas+skyboxIntensity+box 投影 | 两例已接 typed 值物化（by-name setter 存储+读回+dirty/update）+env 解析；落 bob 未做，vertexColorGamma/bumpiness 无 typed 槽 loud 残余 |
+| hb_pc_material | StandardMaterial 279 参数注册表 + chunk 登记 + env 解析 + typed 值存储 | diffuse/gloss→roughness/metalness/clearCoat/emissive/opacity/blend/cull、envAtlas+skyboxIntensity+box 投影 | 两例已接 typed 值物化 + env 解析 + bob_lower 片段 host 真消费（线3：welcome 派生值全由片段解析，car 片段与 gen.ml 声明对账）；vertexColorGamma/bumpiness 无 typed 槽 loud 残余 |
 | hb_pc_renderer | forward frame pass 序、LightingParams、shadow/cookie atlas、world clusters | areaLightsEnabled、shadowType/atlas、shadowsEnabled=false、layers/floorLayer、light mask | welcome 已接 LightingParams/layer composition 声明；无 atlas/cluster pass |
 | hb_pc_asset | Asset/AssetListLoader/AssetRegistry、handler 清单、glTF 扩展注册表（23）+加载计划 | envAtlas/luts/car/room 四资产、container 实例化、Draco/WebP | 两例已接登记+ListLoader；fetch/真解析 blocked |
 | hb_pc_post | CameraFrame pass 链（阶段序+compose 槽+内置注册序） | TONEMAP_NEUTRAL、bloom、vignette、TAA、volumetricFog（car） | 两例已接 CameraFrame 声明+链序探针；无 GPU 执行 |
@@ -132,13 +132,16 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
   两例真用；残余为 render meshInstances/mask 真值、script
   生命周期执行（welcome 未 start/update）、transform 通道。
 - **G2 材质值面**：两例材质/override 已物化进
-  StandardMaterialValues（线6：registry-checked by-name
-  setter 存储+读回+dirty/update，同值重设不 dirty、
-  clearCoat 跨零 dirty、未知/场景级/enum 越界负探针），
-  welcome host 材质值改读存储值；car 平台/glass/room/
-  paint/内饰改色/boost 字面量已存储（落 bob 仍未做，
-  glTF/gen.ml 仍是 traced 真相）；vertexColorGamma、
-  bumpiness 注册存在但无 typed 槽，setter loud 拒绝登记。
+  StandardMaterialValues（线6），bob_lower 片段已被
+  两例 host 真消费（线3）：welcome 颜色/metallic/
+  roughness/clearcoat/emissive 全由片段解析派生
+  （logo emission 标定缩放、backdrop 拒绝降级）；
+  car 片段值与 gen.ml 改写声明对账（platform/floor
+  metallic、glass alpha、interior 色、headlight
+  roughness；room 拒绝、paint 1e-9 落 0、boost 无
+  emission），不 spawn override，glTF/gen.ml 仍 traced
+  真相，boost/recolour 落 bob 仍登记缺口；
+  vertexColorGamma、bumpiness 无 typed 槽 loud 残余。
 - **G3 资产面**：两例资产已登记 + ListLoader 状态机真跑
   （car container 展开清单对账；welcome env/luts 停 Loading
   探针钉死）；fetch/真解析/Draco/WebP 解码仍 blocked 代偿。
@@ -190,6 +193,14 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
   调度壳）仍与共享 World 分开（host G2 shim 残余的
   示例形态），pc typed 行仍在 framework 侧表非 World
   列；帧序合并仍待协调者裁定（PC_FRAMEWORK 登记）。
+- 线3 bob_lower 片段 host 真消费后复跑两例同命令：
+  hb_pc_material selftest 70→83（bob_fragment 解析面），
+  welcome probes 75→87、等价 56 不变，car probes
+  196→207、等价 246 不变（car 隔离 worktree 跑，
+  主工作区 graphics 线在途错误非本线）。bob traced
+  真渲染验证：9 片段原文球场景 854x480 spp4 traced
+  ok + 两例 Extract 2 帧 traced verify ok（本地冒烟，
+  不进 preview，Extract 语义未变无需重渲画廊）。
 
 ## shafts（camera-frame/volumetric-fog-shafts → examples/playcanvas_volumetric_fog_shafts）
 
