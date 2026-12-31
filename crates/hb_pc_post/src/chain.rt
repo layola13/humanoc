@@ -1,0 +1,294 @@
+// Pass-chain builder: PlayCanvas CameraFrame frame stages and
+// compose slots, deterministic order.
+//
+// Frame stages (camera-frame-effect.js CameraFrameEffectPasses):
+//   preScene -> scene -> postOpaque -> postScene -> resolve
+//   -> postResolve -> compose -> after
+// Compose slots (render-passes/constants.js composeSlots):
+//   scene -> hdr -> [tonemap] -> ldr -> output
+// Built-in registration order (camera-frame.js constructor):
+//   taa, fringing, cas, dof, ssao, volumetricFog, bloom,
+//   colorEnhance, grading, colorLUT, vignette
+// Within a stage/slot, effects run in registration order.
+// Fringing precedes CAS: fringing resamples R/B channels and
+// would discard CAS sharpening of those channels (upstream
+// constructor comment).
+
+use crate::params::{
+    CameraFrameConfig, HdrFormat, PostResult, SsaoType,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    PreScene,
+    Scene,
+    PostOpaque,
+    PostScene,
+    Resolve,
+    PostResolve,
+    Compose,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposeSlot {
+    Scene,
+    Hdr,
+    ToneMap,
+    Ldr,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassKind {
+    DepthPrepass,
+    SceneRender,
+    SceneColorGrab,
+    SsaoLighting,
+    SsaoCombineBuffer,
+    VolFogMainMarch,
+    VolFogLocalMarch,
+    VolFogCombine,
+    TaaResolve,
+    BloomBlur,
+    ComposeScene,
+    ComposeHdr,
+    ComposeToneMap,
+    ComposeLdr,
+    ComposeOutput,
+    AfterLayers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassDesc {
+    pub kind: PassKind,
+    pub stage: Stage,
+    pub slot: Option<ComposeSlot>,
+    pub name: &'static str,
+    /// Resolution scale vs scene RT (1 = full).
+    pub scale: f64,
+    pub needs_depth: bool,
+    pub needs_prepass_depth: bool,
+}
+
+/// Built-in effects in registration order (name, compose slot).
+/// TAA / volumetricFog own passes and have no compose slot;
+/// ssao combine applies at HDR, lighting mode has no compose.
+pub const BUILTIN_ORDER: &[(&str, Option<ComposeSlot>)] = &[
+    ("taa", None),
+    ("fringing", Some(ComposeSlot::Scene)),
+    ("cas", Some(ComposeSlot::Scene)),
+    ("dof", Some(ComposeSlot::Hdr)),
+    ("ssao", Some(ComposeSlot::Hdr)),
+    ("volumetricFog", None),
+    ("bloom", Some(ComposeSlot::Hdr)),
+    ("colorEnhance", Some(ComposeSlot::Hdr)),
+    ("grading", Some(ComposeSlot::Hdr)),
+    ("colorLUT", Some(ComposeSlot::Ldr)),
+    ("vignette", Some(ComposeSlot::Ldr)),
+];
+
+pub const BUILTIN_COUNT: usize = 11;
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ChainReport {
+    pub passes: Vec<PassDesc>,
+    /// Loud notes: requested-but-inactive effects and why.
+    /// Never silent drops.
+    pub notes: Vec<&'static str>,
+}
+
+fn push(
+    v: &mut Vec<PassDesc>,
+    kind: PassKind,
+    stage: Stage,
+    slot: Option<ComposeSlot>,
+    name: &'static str,
+    scale: f64,
+    needs_depth: bool,
+    needs_prepass_depth: bool,
+) {
+    v.push(PassDesc {
+        kind,
+        stage,
+        slot,
+        name,
+        scale,
+        needs_depth,
+        needs_prepass_depth,
+    });
+}
+
+/// Build the ordered pass list for one camera frame.
+/// Disabled CameraFrame = plain scene render + after layers
+/// (upstream disable() removes its render passes).
+pub fn build_chain(cfg: &CameraFrameConfig) -> PostResult<ChainReport> {
+    cfg.validate()?;
+    let mut passes: Vec<PassDesc> = Vec::new();
+    let mut notes: Vec<&'static str> = Vec::new();
+    let rt_scale = cfg.rendering.render_target_scale;
+
+    if !cfg.enabled {
+        push(&mut passes, PassKind::SceneRender, Stage::Scene, None,
+             "scene", 1.0, false, false);
+        push(&mut passes, PassKind::AfterLayers, Stage::After, None,
+             "after", 1.0, false, false);
+        notes.push("cameraFrame disabled: no post chain");
+        return Ok(ChainReport { passes, notes });
+    }
+
+    let ssao_active = cfg.ssao.active();
+    let ssao_lighting = ssao_active && cfg.ssao.kind == SsaoType::Lighting;
+    let fog_active = cfg.vol_fog.active(cfg.perspective);
+    let bloom_active = cfg.bloom.active(cfg.rendering.hdr_format);
+    let taa_active = cfg.taa.active();
+
+    if cfg.bloom.enabled && cfg.bloom.intensity > 0.0
+        && cfg.rendering.hdr_format == HdrFormat::Rgba8
+    {
+        notes.push("bloom inactive: RGBA8 fallback has no HDR");
+    }
+    if cfg.vol_fog.enabled && !cfg.perspective {
+        notes.push("volumetricFog inactive: non-perspective camera");
+    }
+    if cfg.vol_fog.enabled && cfg.perspective
+        && !cfg.vol_fog.has_directional_light
+        && !cfg.vol_fog.local_pass_active()
+    {
+        notes.push("volumetricFog inactive: no usable light");
+    }
+    if cfg.vol_fog.local_lights_requested()
+        && !cfg.vol_fog.clustered_lighting
+    {
+        notes.push(
+            "volumetricFog local lights ignored: clustered lighting off");
+    }
+    if taa_active && cfg.rendering.samples > 1 {
+        notes.push("taa with MSAA samples>1: allowed, higher cost");
+    }
+
+    // preScene: depth prepass when lighting-SSAO (or scene depth
+    // map) needs depth before shading; then lighting SSAO.
+    if ssao_lighting || cfg.rendering.scene_depth_map {
+        push(&mut passes, PassKind::DepthPrepass, Stage::PreScene,
+             None, "depthPrepass", rt_scale, false, false);
+    }
+    if ssao_lighting {
+        push(&mut passes, PassKind::SsaoLighting, Stage::PreScene,
+             None, "ssaoLighting", cfg.ssao.scale * rt_scale,
+             false, true);
+    }
+
+    // scene (+ optional opaque color grab for postOpaque users)
+    push(&mut passes, PassKind::SceneRender, Stage::Scene, None,
+         "scene", rt_scale, false, false);
+    if cfg.rendering.scene_color_map {
+        push(&mut passes, PassKind::SceneColorGrab, Stage::PostOpaque,
+             None, "sceneColorGrab", rt_scale, false, false);
+    }
+
+    // postScene in registration order: ssao (combine buffer)
+    // before volumetricFog (three passes). Fog blends into the
+    // scene here, so TAA resolve below temporally accumulates
+    // fog noise and bloom later sees bright shafts.
+    if ssao_active && !ssao_lighting {
+        push(&mut passes, PassKind::SsaoCombineBuffer, Stage::PostScene,
+             None, "ssaoBuffer", cfg.ssao.scale * rt_scale, true, false);
+    }
+    if fog_active {
+        let fs = cfg.vol_fog.scale * rt_scale;
+        if cfg.vol_fog.has_directional_light {
+            push(&mut passes, PassKind::VolFogMainMarch, Stage::PostScene,
+                 None, "volFogMain", fs, true, false);
+        }
+        if cfg.vol_fog.local_pass_active() {
+            push(&mut passes, PassKind::VolFogLocalMarch,
+                 Stage::PostScene, None, "volFogLocal", fs, true, false);
+        }
+        push(&mut passes, PassKind::VolFogCombine, Stage::PostScene,
+             None, "volFogCombine", rt_scale, true, false);
+    }
+
+    // resolve: TAA replaces scene color for everything after.
+    if taa_active {
+        push(&mut passes, PassKind::TaaResolve, Stage::Resolve, None,
+             "taaResolve", rt_scale, true, false);
+    }
+
+    // postResolve: bloom blur reads resolved (half-res) color.
+    if bloom_active {
+        push(&mut passes, PassKind::BloomBlur, Stage::PostResolve,
+             None, "bloomBlur", 0.5 * rt_scale, false, false);
+    }
+
+    // compose: one fullscreen pass, slots in order. Scene slot:
+    // fringing then cas. HDR slot registration order: dof,
+    // ssao(combine), bloom, colorEnhance, grading. Then
+    // tonemap, LDR slot: colorLUT, vignette, then output.
+    push(&mut passes, PassKind::ComposeScene, Stage::Compose,
+         Some(ComposeSlot::Scene), "composeScene", rt_scale,
+         false, false);
+    push(&mut passes, PassKind::ComposeHdr, Stage::Compose,
+         Some(ComposeSlot::Hdr), "composeHdr", rt_scale,
+         cfg.aux.dof || (ssao_active && !ssao_lighting), false);
+    push(&mut passes, PassKind::ComposeToneMap, Stage::Compose,
+         Some(ComposeSlot::ToneMap), "composeToneMap", rt_scale,
+         false, false);
+    push(&mut passes, PassKind::ComposeLdr, Stage::Compose,
+         Some(ComposeSlot::Ldr), "composeLdr", rt_scale,
+         false, false);
+    push(&mut passes, PassKind::ComposeOutput, Stage::Compose,
+         Some(ComposeSlot::Output), "composeOutput", 1.0,
+         false, false);
+    push(&mut passes, PassKind::AfterLayers, Stage::After, None,
+         "after", 1.0, false, false);
+
+    Ok(ChainReport { passes, notes })
+}
+
+/// Index of a pass kind in the chain, if present.
+pub fn index_of(passes: &[PassDesc], kind: PassKind) -> Option<usize> {
+    let mut i = 0usize;
+    while i < passes.len() {
+        if passes[i].kind == kind {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Stage rank for order verification (compose slots sub-ranked
+/// by slot order inside Compose).
+pub fn stage_rank(p: &PassDesc) -> u32 {
+    let base = match p.stage {
+        Stage::PreScene => 0,
+        Stage::Scene => 10,
+        Stage::PostOpaque => 20,
+        Stage::PostScene => 30,
+        Stage::Resolve => 40,
+        Stage::PostResolve => 50,
+        Stage::Compose => 60,
+        Stage::After => 70,
+    };
+    let sub = match p.slot {
+        Some(ComposeSlot::Scene) => 0,
+        Some(ComposeSlot::Hdr) => 1,
+        Some(ComposeSlot::ToneMap) => 2,
+        Some(ComposeSlot::Ldr) => 3,
+        Some(ComposeSlot::Output) => 4,
+        None => 0,
+    };
+    base + sub
+}
+
+pub fn chain_is_ordered(passes: &[PassDesc]) -> bool {
+    let mut i = 1usize;
+    while i < passes.len() {
+        if stage_rank(&passes[i]) < stage_rank(&passes[i - 1]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
