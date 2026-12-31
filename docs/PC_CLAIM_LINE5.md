@@ -55,6 +55,7 @@ crates/hb_pc_scene_ext/probe.ml`，--unproved + 预编译 std）：
 | scene/gsplat-unified | gsplat_unified.rt | 本提交 |
 
 残余（不注水）：各模块 GPU/DOM/Worker/wasm 执行面 loud
-blocked 登记在文件头；hb_cli/tools/build.ml 接线未做
-（避并发冲突，待协调者合并）；语义子面 ≠ 整模块抄完，
+blocked 登记在文件头；hb_cli/tools/build.ml 接线已做
+（线4合并：build 注册 + hb_cli deps + selftest 一行，
+hb_cli selftest 面实跑绿）；语义子面 ≠ 整模块抄完，
 台账状态升级待线7复算。bob traced 唯一验收。
