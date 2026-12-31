@@ -1,0 +1,714 @@
+// PlayCanvas ForwardRenderer frame organisation, copied from
+// playcanvas/engine (MIT) at c76b6ff:
+//   src/scene/renderer/forward-renderer.js  buildFrameGraph(),
+//     update() phase order, addMainRenderPass()
+//   src/scene/renderer/render-pass-forward.js  directional
+//     shadow + camera before-passes as internal before-passes,
+//     first/last camera use
+//   src/scene/renderer/frame-pass-update-clustered.js  cookie
+//     and local-shadow before-passes, cluster upload in execute
+//   src/scene/renderer/layer-render-step.js  clear-flag rule
+//   src/scene/camera.js  clear defaults, default layers,
+//     framePasses / beforePasses / afterPasses
+//
+// This module plans the pass sequence; it does not execute GPU
+// work. Every planned pass carries its bob status: bob evaluates
+// the whole scene in one traced process, so only the forward
+// main pass is bob-backed (and only as the traced acceptance
+// render -- fast frames never enter preview). Shadow/cookie/
+// cluster/grab/post passes have no bob counterpart and are
+// registered blocked/config-only, never reported as running.
+//
+// Copied order (buildFrameGraph):
+//   1. clustered: FramePassUpdateClustered first (its before-
+//      passes: cookie atlas, then local shadow atlas; execute
+//      uploads world clusters). Non-clustered: local shadow
+//      passes first, shared by all cameras.
+//   2. Render actions grouped into blocks of same camera + same
+//      render target; a block also ends before a grab (depth
+//      layer with scene color/depth map) and before an action
+//      whose camera first needs directional shadows.
+//   3. Per block: directional shadow passes and camera
+//      before-passes (first forward pass of the camera only) run
+//      before the forward pass; a depth-only block emits no
+//      forward pass, only the grab passes it triggers.
+//   4. Color grab then depth grab after the block's forward
+//      pass; postprocessing after grabs when the action triggers
+//      it and the camera has onPostprocessing.
+//   5. Camera after-passes after the camera's last block.
+//   useCameraPasses actions replace all of 2-4 for that camera:
+//   its framePasses run verbatim, then after-passes; attached
+//   post-effects are ignored upstream with a warning, surfaced
+//   here in `warnings`.
+
+use crate::error::{check_identifier, str_of, PcError, PcResult};
+
+/// constants.js LAYERID_*.
+pub const LAYERID_WORLD: i64 = 0;
+pub const LAYERID_DEPTH: i64 = 1;
+pub const LAYERID_SKYBOX: i64 = 2;
+pub const LAYERID_IMMEDIATE: i64 = 3;
+pub const LAYERID_UI: i64 = 4;
+
+/// Camera constructor defaults (camera.js): clear colour
+/// (0.75,0.75,0.75,1), clear depth 1, clear stencil 0, all three
+/// clear buffers on, frustum culling on, layers
+/// [WORLD, DEPTH, SKYBOX, UI, IMMEDIATE] in that order.
+pub const CAMERA_CLEAR_COLOR: (f64, f64, f64, f64) = (0.75, 0.75, 0.75, 1.0);
+pub const CAMERA_CLEAR_DEPTH: f64 = 1.0;
+pub const CAMERA_CLEAR_STENCIL: i64 = 0;
+
+pub fn camera_default_layers() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(LAYERID_WORLD);
+    v.push(LAYERID_DEPTH);
+    v.push(LAYERID_SKYBOX);
+    v.push(LAYERID_UI);
+    v.push(LAYERID_IMMEDIATE);
+    v
+}
+
+/// ForwardRenderer.update() CPU phase order, before the frame
+/// graph is built and culled: frameUpdate, shadow frameUpdate,
+/// sky mesh update, layer composition update, collectLights,
+/// beginFrame, scene constants, gsplat director, light
+/// visibility culling (atlas allocation + directional shadow
+/// collection). cull() then runs mesh/shadow-caster culling and
+/// consumes one-shot shadow updates.
+pub const UPDATE_PHASES: &[&str] = &[
+    "frame_update",
+    "shadow_frame_update",
+    "update_sky_mesh",
+    "update_layer_composition",
+    "collect_lights",
+    "begin_frame",
+    "set_scene_constants",
+    "gsplat_director_update",
+    "update_light_visibility",
+    "build_frame_graph",
+    "cull_composition",
+    "gpu_update_visible",
+    "consume_one_shot_shadows",
+];
+
+/// What a planned pass amounts to on the bob backend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PassStatus {
+    /// Really executed by bob: the traced main scene evaluation.
+    BobBacked,
+    /// Configuration copied and mapped to a bob knob; no
+    /// separate pass runs.
+    ConfigOnly,
+    /// No bob counterpart; registered, never faked.
+    Blocked,
+}
+
+impl PassStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PassStatus::BobBacked => "bob-backed",
+            PassStatus::ConfigOnly => "config-only",
+            PassStatus::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PassKind {
+    CookieAtlas,
+    LocalShadowClustered,
+    UpdateClustered,
+    LocalShadowNonClustered,
+    DirectionalShadow,
+    CameraBefore,
+    Forward,
+    ColorGrab,
+    DepthGrab,
+    Postprocessing,
+    CameraFramePass,
+    CameraAfter,
+}
+
+impl PassKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PassKind::CookieAtlas => "cookie_atlas",
+            PassKind::LocalShadowClustered => "local_shadow_clustered",
+            PassKind::UpdateClustered => "update_clustered",
+            PassKind::LocalShadowNonClustered => "local_shadow_non_clustered",
+            PassKind::DirectionalShadow => "directional_shadow",
+            PassKind::CameraBefore => "camera_before",
+            PassKind::Forward => "forward",
+            PassKind::ColorGrab => "color_grab",
+            PassKind::DepthGrab => "depth_grab",
+            PassKind::Postprocessing => "postprocessing",
+            PassKind::CameraFramePass => "camera_frame_pass",
+            PassKind::CameraAfter => "camera_after",
+        }
+    }
+
+    pub fn status(&self) -> PassStatus {
+        match self {
+            // The one pass bob really executes (traced).
+            PassKind::Forward => PassStatus::BobBacked,
+            // Lighting configuration surface; bob shades lights
+            // inside the traced evaluation, no atlas/cluster pass.
+            PassKind::UpdateClustered => PassStatus::ConfigOnly,
+            _ => PassStatus::Blocked,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct PlannedPass {
+    pub kind: PassKind,
+    /// Pass name: kind name, or the user pass name for
+    /// camera before/after/frame passes, or light name for
+    /// directional shadows.
+    pub name: String,
+    pub camera: Option<String>,
+    /// Forward passes: number of layer render steps in the block.
+    pub step_count: usize,
+    pub status: PassStatus,
+}
+
+fn planned(kind: PassKind, name: &str, camera: Option<&str>, steps: usize) -> PlannedPass {
+    PlannedPass {
+        kind,
+        name: str_of(name),
+        camera: match camera {
+            Some(c) => Some(str_of(c)),
+            None => None,
+        },
+        step_count: steps,
+        status: kind.status(),
+    }
+}
+
+/// Per-camera frame inputs (scene Camera + component flags).
+#[derive(Drop, Clone, Debug)]
+pub struct CameraFrame {
+    pub name: String,
+    pub frame_passes: Vec<String>,
+    pub before_passes: Vec<String>,
+    pub after_passes: Vec<String>,
+    pub render_scene_color_map: bool,
+    pub render_scene_depth_map: bool,
+    pub on_postprocessing: bool,
+    pub has_post_effects: bool,
+    /// Directional shadow lights this camera uses (culler
+    /// cameraDirShadowLights), in collection order.
+    pub dir_shadow_lights: Vec<String>,
+}
+
+impl CameraFrame {
+    pub fn new(name: &str) -> CameraFrame {
+        CameraFrame {
+            name: str_of(name),
+            frame_passes: Vec::new(),
+            before_passes: Vec::new(),
+            after_passes: Vec::new(),
+            render_scene_color_map: false,
+            render_scene_depth_map: false,
+            on_postprocessing: false,
+            has_post_effects: false,
+            dir_shadow_lights: Vec::new(),
+        }
+    }
+}
+
+/// One layer-composition render action, in composition order.
+#[derive(Drop, Clone, Debug)]
+pub struct RenderAction {
+    pub camera: String,
+    pub layer_id: i64,
+    pub transparent: bool,
+    pub render_target: String,
+    pub use_camera_passes: bool,
+    pub trigger_postprocess: bool,
+    pub first_camera_use: bool,
+    pub last_camera_use: bool,
+}
+
+impl RenderAction {
+    pub fn new(camera: &str, layer_id: i64, transparent: bool, render_target: &str) -> RenderAction {
+        RenderAction {
+            camera: str_of(camera),
+            layer_id,
+            transparent,
+            render_target: str_of(render_target),
+            use_camera_passes: false,
+            trigger_postprocess: false,
+            first_camera_use: false,
+            last_camera_use: false,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct FramePlanInput {
+    pub clustered: bool,
+    pub shadows_enabled: bool,
+    pub cookies_enabled: bool,
+    pub cameras: Vec<CameraFrame>,
+    pub actions: Vec<RenderAction>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct FramePlan {
+    pub passes: Vec<PlannedPass>,
+    pub warnings: Vec<String>,
+}
+
+fn find_camera<'a>(cameras: &'a Vec<CameraFrame>, name: &str) -> PcResult<&'a CameraFrame> {
+    let mut i = 0;
+    while i < cameras.len() {
+        if cameras[i].name == name {
+            return Ok(&cameras[i]);
+        }
+        i += 1;
+    }
+    Err(PcError::named("render action for unknown camera", name))
+}
+
+/// LayerRenderStep.setupClears: the first step of a forward pass
+/// clears where camera OR layer asks; later steps only where the
+/// layer asks. Returns (clear_color, clear_depth, clear_stencil).
+pub fn step_clears(
+    first_step: bool,
+    camera: (bool, bool, bool),
+    layer: (bool, bool, bool),
+) -> (bool, bool, bool) {
+    if first_step {
+        (camera.0 || layer.0, camera.1 || layer.1, camera.2 || layer.2)
+    } else {
+        layer
+    }
+}
+
+pub fn build_frame_plan(input: &FramePlanInput) -> PcResult<FramePlan> {
+    // Validate cameras up front: unique snake_case names.
+    let mut ci = 0;
+    while ci < input.cameras.len() {
+        check_identifier("camera name", input.cameras[ci].name.as_str())?;
+        let mut cj = ci + 1;
+        while cj < input.cameras.len() {
+            if input.cameras[cj].name == input.cameras[ci].name {
+                return Err(PcError::named("duplicate camera", input.cameras[ci].name.as_str()));
+            }
+            cj += 1;
+        }
+        ci += 1;
+    }
+    let mut passes: Vec<PlannedPass> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Clustered update / non-clustered local shadows first.
+    if input.clustered {
+        if input.cookies_enabled {
+            passes.push(planned(PassKind::CookieAtlas, "cookie_atlas", None, 0));
+        }
+        if input.shadows_enabled {
+            passes.push(planned(
+                PassKind::LocalShadowClustered,
+                "local_shadow_clustered",
+                None,
+                0,
+            ));
+        }
+        passes.push(planned(PassKind::UpdateClustered, "update_clustered", None, 0));
+    } else if input.shadows_enabled {
+        passes.push(planned(
+            PassKind::LocalShadowNonClustered,
+            "local_shadow_non_clustered",
+            None,
+            0,
+        ));
+    }
+
+    // Directional shadows already emitted (light name); upstream
+    // renders each light once per frame for the first camera (or
+    // once total with shadow bounds) -- dedup by light here.
+    let mut dir_done: Vec<String> = Vec::new();
+    // Cameras whose before-passes already ran.
+    let mut before_done: Vec<String> = Vec::new();
+
+    let actions = &input.actions;
+    let mut start = 0usize;
+    let mut new_start = true;
+    let mut block_target = String::new();
+    let mut i = 0usize;
+    while i < actions.len() {
+        let action = &actions[i];
+        let camera = find_camera(&input.cameras, action.camera.as_str())?;
+        if action.use_camera_passes {
+            if camera.has_post_effects {
+                let mut w = str_of("camera uses frame passes; post-effects ignored: ");
+                w.push_str(camera.name.as_str());
+                warnings.push(w);
+            }
+            let mut f = 0;
+            while f < camera.frame_passes.len() {
+                passes.push(planned(
+                    PassKind::CameraFramePass,
+                    camera.frame_passes[f].as_str(),
+                    Some(camera.name.as_str()),
+                    0,
+                ));
+                f += 1;
+            }
+            let mut a = 0;
+            while a < camera.after_passes.len() {
+                passes.push(planned(
+                    PassKind::CameraAfter,
+                    camera.after_passes[a].as_str(),
+                    Some(camera.name.as_str()),
+                    0,
+                ));
+                a += 1;
+            }
+            new_start = true;
+            i += 1;
+            continue;
+        }
+        let is_depth_layer = action.layer_id == LAYERID_DEPTH;
+        let is_grab = is_depth_layer
+            && (camera.render_scene_color_map || camera.render_scene_depth_map);
+        if new_start {
+            new_start = false;
+            start = i;
+            block_target = str_of(action.render_target.as_str());
+        }
+        let has_next = i + 1 < actions.len();
+        let (next_diff_target, next_diff_camera, next_need_dir, next_is_grab) = if has_next {
+            let next = &actions[i + 1];
+            let next_cam = find_camera(&input.cameras, next.camera.as_str())?;
+            let next_depth = !next.use_camera_passes && next.layer_id == LAYERID_DEPTH;
+            (
+                next.render_target != block_target,
+                next.camera != action.camera,
+                next.first_camera_use && !next_cam.dir_shadow_lights.is_empty(),
+                next_depth
+                    && (camera.render_scene_color_map || camera.render_scene_depth_map),
+            )
+        } else {
+            (false, false, false, false)
+        };
+        let block_ends = !has_next || next_diff_target || next_diff_camera
+            || next_need_dir || next_is_grab || is_grab;
+        if block_ends {
+            let depth_only = is_depth_layer && start == i;
+            if !depth_only {
+                // Directional shadows, then camera before-passes,
+                // as internal before-passes of the forward pass.
+                let mut l = 0;
+                while l < camera.dir_shadow_lights.len() {
+                    let light = &camera.dir_shadow_lights[l];
+                    let mut done = false;
+                    let mut d = 0;
+                    while d < dir_done.len() {
+                        if dir_done[d] == *light {
+                            done = true;
+                        }
+                        d += 1;
+                    }
+                    if !done {
+                        dir_done.push(str_of(light.as_str()));
+                        passes.push(planned(
+                            PassKind::DirectionalShadow,
+                            light.as_str(),
+                            Some(camera.name.as_str()),
+                            0,
+                        ));
+                    }
+                    l += 1;
+                }
+                let mut before_ran = false;
+                let mut b = 0;
+                while b < before_done.len() {
+                    if before_done[b] == camera.name {
+                        before_ran = true;
+                    }
+                    b += 1;
+                }
+                if !before_ran {
+                    before_done.push(str_of(camera.name.as_str()));
+                    let mut bp = 0;
+                    while bp < camera.before_passes.len() {
+                        passes.push(planned(
+                            PassKind::CameraBefore,
+                            camera.before_passes[bp].as_str(),
+                            Some(camera.name.as_str()),
+                            0,
+                        ));
+                        bp += 1;
+                    }
+                }
+                passes.push(planned(
+                    PassKind::Forward,
+                    "forward",
+                    Some(camera.name.as_str()),
+                    i - start + 1,
+                ));
+            }
+            if is_depth_layer {
+                if camera.render_scene_color_map {
+                    passes.push(planned(
+                        PassKind::ColorGrab,
+                        "color_grab",
+                        Some(camera.name.as_str()),
+                        0,
+                    ));
+                }
+                if camera.render_scene_depth_map {
+                    passes.push(planned(
+                        PassKind::DepthGrab,
+                        "depth_grab",
+                        Some(camera.name.as_str()),
+                        0,
+                    ));
+                }
+            }
+            if action.trigger_postprocess && camera.on_postprocessing {
+                passes.push(planned(
+                    PassKind::Postprocessing,
+                    "postprocessing",
+                    Some(camera.name.as_str()),
+                    0,
+                ));
+            }
+            if action.last_camera_use {
+                let mut a = 0;
+                while a < camera.after_passes.len() {
+                    passes.push(planned(
+                        PassKind::CameraAfter,
+                        camera.after_passes[a].as_str(),
+                        Some(camera.name.as_str()),
+                        0,
+                    ));
+                    a += 1;
+                }
+            }
+            new_start = true;
+        }
+        i += 1;
+    }
+    Ok(FramePlan { passes, warnings })
+}
+
+fn kind_names(plan: &FramePlan) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut i = 0;
+    while i < plan.passes.len() {
+        out.push(plan.passes[i].kind.name());
+        i += 1;
+    }
+    out
+}
+
+fn names_eq(a: &Vec<&str>, b: &[&str]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // Camera defaults.
+    let layers = camera_default_layers();
+    if layers.len() != 5 || layers[0] != 0 || layers[1] != 1 || layers[2] != 2
+        || layers[3] != 4 || layers[4] != 3 || CAMERA_CLEAR_COLOR.0 != 0.75
+        || CAMERA_CLEAR_DEPTH != 1.0 || UPDATE_PHASES.len() != 13
+    {
+        return Err(PcError::new("selftest: camera defaults wrong"));
+    }
+    passed += 1;
+    // Clear rule: first step camera||layer, later layer only.
+    if step_clears(true, (true, false, false), (false, true, false)) != (true, true, false)
+        || step_clears(false, (true, true, true), (false, true, false)) != (false, true, false)
+    {
+        return Err(PcError::new("selftest: step clears wrong"));
+    }
+    passed += 1;
+    // Clustered welcome/car-shaped frame: cookies+shadows on,
+    // one camera, world opaque+transparent in one block, then
+    // depth grab block, post, after-pass. Directional shadow and
+    // camera before-pass precede the first forward pass.
+    let mut cam = CameraFrame::new("main_cam");
+    cam.before_passes.push(str_of("planar_reflection"));
+    cam.after_passes.push(str_of("present"));
+    cam.render_scene_depth_map = true;
+    cam.on_postprocessing = true;
+    cam.dir_shadow_lights.push(str_of("sun"));
+    let mut actions: Vec<RenderAction> = Vec::new();
+    let mut a0 = RenderAction::new("main_cam", LAYERID_WORLD, false, "backbuffer");
+    a0.first_camera_use = true;
+    actions.push(a0);
+    actions.push(RenderAction::new("main_cam", LAYERID_WORLD, true, "backbuffer"));
+    let mut a2 = RenderAction::new("main_cam", LAYERID_DEPTH, false, "backbuffer");
+    a2.trigger_postprocess = true;
+    a2.last_camera_use = true;
+    actions.push(a2);
+    let mut cameras: Vec<CameraFrame> = Vec::new();
+    cameras.push(cam);
+    let input = FramePlanInput {
+        clustered: true,
+        shadows_enabled: true,
+        cookies_enabled: true,
+        cameras,
+        actions,
+    };
+    let plan = build_frame_plan(&input)?;
+    let expected: &[&str] = &[
+        "cookie_atlas",
+        "local_shadow_clustered",
+        "update_clustered",
+        "directional_shadow",
+        "camera_before",
+        "forward",
+        "depth_grab",
+        "postprocessing",
+        "camera_after",
+    ];
+    if !names_eq(&kind_names(&plan), expected) {
+        return Err(PcError::new("selftest: clustered frame order wrong"));
+    }
+    // Forward block merged opaque+transparent (2 steps); only
+    // forward is bob-backed.
+    let mut bob_backed = 0;
+    let mut i = 0;
+    while i < plan.passes.len() {
+        if plan.passes[i].status == PassStatus::BobBacked {
+            bob_backed += 1;
+            if plan.passes[i].step_count != 2 {
+                return Err(PcError::new("selftest: forward step count wrong"));
+            }
+        }
+        i += 1;
+    }
+    if bob_backed != 1 {
+        return Err(PcError::new("selftest: bob-backed count wrong"));
+    }
+    passed += 1;
+    // Non-clustered, shadows off: no head passes at all.
+    let mut cam2 = CameraFrame::new("cam_b");
+    cam2.after_passes.push(str_of("tail"));
+    let mut actions2: Vec<RenderAction> = Vec::new();
+    let mut b0 = RenderAction::new("cam_b", LAYERID_WORLD, false, "backbuffer");
+    b0.first_camera_use = true;
+    b0.last_camera_use = true;
+    actions2.push(b0);
+    let mut cameras2: Vec<CameraFrame> = Vec::new();
+    cameras2.push(cam2);
+    let plan2 = build_frame_plan(&FramePlanInput {
+        clustered: false,
+        shadows_enabled: false,
+        cookies_enabled: false,
+        cameras: cameras2,
+        actions: actions2,
+    })?;
+    if !names_eq(&kind_names(&plan2), &["forward", "camera_after"]) {
+        return Err(PcError::new("selftest: non-clustered order wrong"));
+    }
+    passed += 1;
+    // useCameraPasses replaces the block; post-effects warn.
+    let mut cam3 = CameraFrame::new("cam_c");
+    cam3.frame_passes.push(str_of("scene_pass"));
+    cam3.frame_passes.push(str_of("fx_pass"));
+    cam3.after_passes.push(str_of("tail"));
+    cam3.has_post_effects = true;
+    let mut actions3: Vec<RenderAction> = Vec::new();
+    let mut c0 = RenderAction::new("cam_c", LAYERID_WORLD, false, "backbuffer");
+    c0.use_camera_passes = true;
+    actions3.push(c0);
+    let mut cameras3: Vec<CameraFrame> = Vec::new();
+    cameras3.push(cam3);
+    let plan3 = build_frame_plan(&FramePlanInput {
+        clustered: false,
+        shadows_enabled: true,
+        cookies_enabled: false,
+        cameras: cameras3,
+        actions: actions3,
+    })?;
+    if !names_eq(
+        &kind_names(&plan3),
+        &["local_shadow_non_clustered", "camera_frame_pass", "camera_frame_pass", "camera_after"],
+    ) || plan3.warnings.len() != 1
+    {
+        return Err(PcError::new("selftest: camera passes order/warning wrong"));
+    }
+    passed += 1;
+    // Two cameras sharing one directional light: shadow emitted
+    // once, before the first camera that needs it; camera change
+    // splits forward blocks.
+    let mut cam_a = CameraFrame::new("cam_a");
+    cam_a.dir_shadow_lights.push(str_of("sun"));
+    let mut cam_b = CameraFrame::new("cam_b");
+    cam_b.dir_shadow_lights.push(str_of("sun"));
+    let mut actions4: Vec<RenderAction> = Vec::new();
+    let mut d0 = RenderAction::new("cam_a", LAYERID_WORLD, false, "rt_a");
+    d0.first_camera_use = true;
+    d0.last_camera_use = true;
+    actions4.push(d0);
+    let mut d1 = RenderAction::new("cam_b", LAYERID_WORLD, false, "rt_b");
+    d1.first_camera_use = true;
+    d1.last_camera_use = true;
+    actions4.push(d1);
+    let mut cameras4: Vec<CameraFrame> = Vec::new();
+    cameras4.push(cam_a);
+    cameras4.push(cam_b);
+    let plan4 = build_frame_plan(&FramePlanInput {
+        clustered: true,
+        shadows_enabled: false,
+        cookies_enabled: false,
+        cameras: cameras4,
+        actions: actions4,
+    })?;
+    if !names_eq(
+        &kind_names(&plan4),
+        &["update_clustered", "directional_shadow", "forward", "forward"],
+    ) {
+        return Err(PcError::new("selftest: shared dir shadow wrong"));
+    }
+    passed += 1;
+    // Negative: unknown camera, duplicate camera, bad name.
+    let mut actions5: Vec<RenderAction> = Vec::new();
+    actions5.push(RenderAction::new("ghost", LAYERID_WORLD, false, "backbuffer"));
+    let empty_cams: Vec<CameraFrame> = Vec::new();
+    if build_frame_plan(&FramePlanInput {
+        clustered: true,
+        shadows_enabled: true,
+        cookies_enabled: false,
+        cameras: empty_cams,
+        actions: actions5,
+    })
+    .is_ok()
+    {
+        return Err(PcError::new("selftest: unknown camera accepted"));
+    }
+    let mut dup_cams: Vec<CameraFrame> = Vec::new();
+    dup_cams.push(CameraFrame::new("cam_a"));
+    dup_cams.push(CameraFrame::new("cam_a"));
+    let no_actions: Vec<RenderAction> = Vec::new();
+    if build_frame_plan(&FramePlanInput {
+        clustered: true,
+        shadows_enabled: true,
+        cookies_enabled: false,
+        cameras: dup_cams,
+        actions: no_actions,
+    })
+    .is_ok()
+    {
+        return Err(PcError::new("selftest: duplicate camera accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

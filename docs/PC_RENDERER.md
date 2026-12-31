@@ -1,0 +1,114 @@
+# PlayCanvas scene/renderer + lighting 组织（hb_pc_renderer）
+
+2026-12-31，playcanvas 分支线 4。参考 playcanvas/engine（MIT）
+c76b6ff（2.26.0-beta.5）只读克隆 `~/workspace/refs/playcanvas`：
+`src/scene/renderer/`、`src/scene/lighting/`、`src/scene/camera.js`、
+`src/scene/constants.js`。新 crate `crates/hb_pc_renderer/` 为
+Rattle 重实现组织语义，不抄 JS、不执行 GPU、不含 shader。
+bob traced 为唯一验收渲染；fast 帧不进 preview/台账。本节只新增
+该 crate 与本文，未接 `tools/build.ml` / `hb_cli`（接线待协调者，
+避免与他线同改构建驱动）。
+
+## 模块映射
+
+| hb_pc_renderer | 上游 | 内容 |
+|---|---|---|
+| `frame.rt` | `renderer/forward-renderer.js` `buildFrameGraph/update`、`render-pass-forward.js`、`frame-pass-update-clustered.js`、`layer-render-step.js`、`camera.js` | frame pass 顺序规划、camera 清除默认值/默认 layers、step clear 规则、update CPU 阶段序 |
+| `lighting.rt` | `lighting/lighting-params.js`、`constants.js` | LightingParams 默认值/clamp/dirty 规则、SHADOW_* 码表与 shadowTypeInfo、LIGHTSHAPE_* |
+| `atlas.rt` | `lighting/light-texture-atlas.js` | shadow/cookie atlas 分槽（自动/显式 split、二级细分）、两遍 slot 分配与同尺寸保留、omni cube 面 rect、spot scissor 内缩 |
+| `clusters.rt` | `lighting/world-clusters.js` | clustered 灯光过滤、bounds 并集、cell 分配（floor/ceil、clamp 到 cells-1）、per-cell 上限 |
+| `error.rt` | — | 大声失败错误型（同 hb_light 形态） |
+
+## Frame pass 顺序（buildFrameGraph 抄录）
+
+1. clustered 开：`FramePassUpdateClustered` 最先，其 before-passes
+   依次 cookie atlas（cookiesEnabled 时）、local shadow atlas
+   （shadowsEnabled 时），execute 上传 world clusters。
+   clustered 关：non-clustered local shadow passes 最先、全 camera
+   共享（上游注「not entirely correctly」，照录）。
+2. render actions 按「同 camera + 同 render target」分 block；
+   下一 action 换 target/camera、其 camera 首次需要方向阴影、或
+   涉及 depth-layer grab 时 block 提前结束。
+3. 每 block：方向阴影 passes + camera before-passes（仅该 camera
+   第一个 forward pass）作为 forward pass 的 internal
+   before-passes 先行；depth-only block 不发 forward pass，只触发
+   grab。方向阴影每灯每帧只发一次（首个需要的 camera）。
+4. block 后：color grab → depth grab（depth layer 且 camera 开
+   scene color/depth map）→ postprocessing（action trigger 且
+   camera 有 onPostprocessing）→ camera after-passes（last use）。
+5. `useCameraPasses` 的 camera：framePasses 原样执行 + after-passes，
+   替代 2–4；挂了 post-effects 时上游忽略并警告，本 crate 记入
+   `warnings`。
+6. clear 规则（LayerRenderStep.setupClears）：forward pass 首个
+   step 为 camera||layer，其后仅 layer。Camera 默认 clear
+   (0.75,0.75,0.75,1)/depth 1/stencil 0、三 buffer 全清、layers
+   [WORLD, DEPTH, SKYBOX, UI, IMMEDIATE]（id 0,1,2,4,3）。
+
+`ForwardRenderer.update()` CPU 阶段序（frameUpdate → shadow
+frameUpdate → sky mesh → layer composition → collectLights →
+beginFrame → scene constants → gsplat → light visibility/atlas
+分配 → buildFrameGraph → cull → gpuUpdate → consume one-shot
+shadows）记为 `UPDATE_PHASES` 常量。
+
+## Lighting / atlas / clustered 语义要点
+
+- LightingParams 默认：cells 10×3×10、maxLightsPerCell 255、
+  maxLights 255、shadows 开、shadowType PCF3_32F、shadow/cookie
+  atlas 2048、cookies 关、area lights 关（rect/disk/sphere 形状
+  预开，`areaLightShapes` mask 在 area 关时为 0）。
+- setter clamp 照抄上游：maxLightsPerCell [1,255]、maxLights
+  [1, min(65535, maxTextureSize-1)]（index 0 为 unused 槽）、atlas
+  分辨率 [32, maxTextureSize]。maxLights>255 时 cluster grid 切
+  16-bit index。dirty lit shaders 仅 shadowType/cookies/area
+  及形状/shadows 且真变化时。
+- `Scene.clusteredLightingEnabled` 字段默认 true，但
+  `applySettings` 取 `render.clusteredLightingEnabled ?? false`；
+  两口径以命名常量分开，调用方须声明用哪个。
+- Atlas：自动 split = ceil(sqrt(n)) 等分网格；显式 atlasSplit
+  可二级细分；slots 按 size=floor(w*1024) 降序。灯按
+  maxScreenSize 降序取槽；第一遍保留同版本同尺寸旧槽（仅
+  castShadows 灯，上游如此），第二遍顺序填充。omni 六面在槽内
+  3×3 子格 offsets [(0,0),(0,1),(1,0),(1,1),(2,0),(2,1)]；spot
+  viewport 每边内缩 4/resolution；shadowEdgePixels=3。
+- Clusters：过滤 enabled/非 directional/visible/intensity>0/
+  runtime mask/非零角 spot；bounds 为灯 AABB 并集（空场景单位
+  立方）；cell 范围 min floor、max ceil、双双 clamp [0, cells-1]
+  （上游 max clamp 到 cellsLimit 而非 cells，照录）；cell index
+  `x + divX*(z + y*divZ)`；index 0 unused。
+
+## bob 状态（不冒充）
+
+| pass | bob 状态 |
+|---|---|
+| forward（主 pass） | **bob-backed**：bob traced 整场景求值，唯一验收 |
+| update_clustered | config-only：灯光配置面，bob 在 traced 求值内算光，无 atlas/cluster pass |
+| cookie/local/directional shadow、camera before/after/frame、color/depth grab、postprocessing | blocked：bob 无对应面，登记不假装运行 |
+
+welcome/car 的 planar reflection、bloom、fog 等效果面不在本
+crate（他线 fast/traced 代偿口径见 PLAYCANVAS_EVAL.md 与各
+FAST_* 文档）；本 crate 只给组织顺序与参数语义，供后续把
+PlayCanvas 形态场景映射到 bob/pipe 时对齐 pass 次序与灯光上限。
+
+## 与上游的偏差（登记）
+
+- cells <1、atlasSplit 非法、重复 camera/light id、反转 AABB、
+  NaN：大声失败（上游多为静默或下游崩）。
+- area lights 在不支持设备上开启：大声失败（上游静默忽略）。
+- atlas 槽不够、cluster maxLights/per-cell 超限：结果中报告
+  `dropped`/`overflow_insertions`（上游静默/warnOnce）。
+- cluster 某轴 bounds delta=0：该轴收至 cell 0（上游 NaN）。
+- 未抄：lights-buffer/light-slot-uniforms 的 GPU 纹理布局、
+  shadow-renderer 的 cascade 拟合与 VSM blur、culler 的视锥
+  裁剪、mesh-instance-sorter、picker、XR multiview 复制
+  （`_isMultiview` 仅 WebGPU stereo）、gsplat director 执行。
+  均为 GPU 执行面，bob 无对应，blocked 登记。
+
+## 自测
+
+独立 harness（/tmp，预编译 std `.rti` 根，`rattle build
+--unproved`）调用 `hb_pc_renderer::selftest()`：27 项全过，
+含负向探针（未知/重复 camera、重复灯 id、反转 AABB、NaN、
+非法 shadow 码、area 不支持开启、atlas/cluster 超限报告）。
+文件行数均 ≤1000。接线残余：`tools/build.ml` crate 表与
+`hb_cli selftest` 未加本 crate（本节只许新增 crate+文档），
+协调者接线后自测数并入 hb_cli 口径。
