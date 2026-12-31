@@ -1,0 +1,723 @@
+// framework/input (1 file / 1245 lines upstream):
+// element-input.js ElementInput + event classes. Semantic
+// reimplementation (MIT reference): line-quad intersection,
+// mouse/touch dispatch state machines (hover/pressed/click
+// brake/touchleave-once), element sorting, target selection
+// precedence, camera-rect ray math, hit-corner padding and
+// scale accumulation are real logic. Residual: DOM listener
+// attach, XR select events and camera screenToWorld are
+// host/execution (blocked); attach returns the listener plan.
+
+
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn scalar_triple(p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> f64 {
+    dot(cross(p1, p2), p3)
+}
+
+/// intersectLineQuad (RTCD): squared distance from p to the
+/// quad intersection, -1 on miss. Corners CCW [bl, br, tr, tl].
+pub fn intersect_line_quad(
+    p: [f64; 3],
+    q: [f64; 3],
+    corners: [[f64; 3]; 4],
+) -> f64 {
+    let pq = sub(q, p);
+    let pa = sub(corners[0], p);
+    let pb = sub(corners[1], p);
+    let pc = sub(corners[2], p);
+    let m = cross(pc, pq);
+    let mut v = dot(pa, m);
+    let ir;
+    if v >= 0.0 {
+        let u = -dot(pb, m);
+        if u < 0.0 {
+            return -1.0;
+        }
+        let w = scalar_triple(pq, pb, pa);
+        if w < 0.0 {
+            return -1.0;
+        }
+        let denom = 1.0 / (u + v + w);
+        ir = [
+            corners[0][0] * u * denom
+                + corners[1][0] * v * denom
+                + corners[2][0] * w * denom,
+            corners[0][1] * u * denom
+                + corners[1][1] * v * denom
+                + corners[2][1] * w * denom,
+            corners[0][2] * u * denom
+                + corners[1][2] * v * denom
+                + corners[2][2] * w * denom,
+        ];
+    } else {
+        let pd = sub(corners[3], p);
+        let u = dot(pd, m);
+        if u < 0.0 {
+            return -1.0;
+        }
+        let w = scalar_triple(pq, pa, pd);
+        if w < 0.0 {
+            return -1.0;
+        }
+        v = -v;
+        let denom = 1.0 / (u + v + w);
+        ir = [
+            corners[0][0] * u * denom
+                + corners[3][0] * v * denom
+                + corners[2][0] * w * denom,
+            corners[0][1] * u * denom
+                + corners[3][1] * v * denom
+                + corners[2][1] * w * denom,
+            corners[0][2] * u * denom
+                + corners[3][2] * v * denom
+                + corners[2][2] * w * denom,
+        ];
+    }
+    let d1 = sub(corners[0], corners[2]);
+    if dot(d1, d1) < 0.0001 * 0.0001 {
+        return -1.0;
+    }
+    let d2 = sub(corners[1], corners[3]);
+    if dot(d2, d2) < 0.0001 * 0.0001 {
+        return -1.0;
+    }
+    let d = sub(ir, p);
+    dot(d, d)
+}
+
+/// Raw DOM mouse event fields the constructor reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawMouseEvent {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+    pub button: i64,
+    pub is_wheel: bool,
+    pub delta_y: f64,
+    pub pointer_locked: bool,
+    pub movement: Option<(f64, f64)>,
+}
+
+/// ElementMouseEvent derived fields: dx/dy from movement when
+/// pointer-locked else position delta; wheelDelta snapped to
+/// -1/0/+1 by deltaY sign on wheel events only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseEventData {
+    pub x: f64,
+    pub y: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub button: i64,
+    pub wheel_delta: i64,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+pub fn mouse_event_data(
+    raw: RawMouseEvent,
+    x: f64,
+    y: f64,
+    last_x: f64,
+    last_y: f64,
+) -> MouseEventData {
+    let (dx, dy) = if raw.pointer_locked {
+        raw.movement.unwrap_or((0.0, 0.0))
+    } else {
+        (x - last_x, y - last_y)
+    };
+    let wheel_delta = if raw.is_wheel {
+        if raw.delta_y > 0.0 {
+            1
+        } else if raw.delta_y < 0.0 {
+            -1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    MouseEventData {
+        x,
+        y,
+        dx,
+        dy,
+        button: raw.button,
+        wheel_delta,
+        ctrl: raw.ctrl,
+        alt: raw.alt,
+        shift: raw.shift,
+        meta: raw.meta,
+    }
+}
+
+/// _calcMouseCoords: client coords minus floored rect origin.
+pub fn calc_mouse_coords(
+    client_x: f64,
+    client_y: f64,
+    rect_left: f64,
+    rect_top: f64,
+) -> (f64, f64) {
+    (client_x - rect_left.floor(), client_y - rect_top.floor())
+}
+
+/// One fired element event (name, element id).
+pub type FiredEvent = (&'static str, u64);
+
+/// ElementInput state (ids stand in for element objects).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ElementInput {
+    pub enabled: bool,
+    pub use_mouse: bool,
+    pub use_touch: bool,
+    pub use_xr: bool,
+    pub attached: bool,
+    pub elements: Vec<u64>,
+    pub hovered: Option<u64>,
+    pub pressed: Option<u64>,
+    pub last_x: f64,
+    pub last_y: f64,
+    /// touch id -> (element, x, y)
+    pub touched: Vec<(i64, u64, f64, f64)>,
+    pub touch_leave_fired: Vec<i64>,
+    /// element guid -> touchend timestamp ms (click brake);
+    /// None mirrors non-touch platform (no brake map).
+    pub clicked: Option<Vec<(u64, f64)>>,
+}
+
+impl ElementInput {
+    /// Options default true unless explicitly false.
+    pub fn new(
+        use_mouse: Option<bool>,
+        use_touch: Option<bool>,
+        use_xr: Option<bool>,
+        platform_touch: bool,
+    ) -> ElementInput {
+        ElementInput {
+            enabled: true,
+            use_mouse: use_mouse != Some(false),
+            use_touch: use_touch != Some(false),
+            use_xr: use_xr != Some(false),
+            attached: false,
+            elements: Vec::new(),
+            hovered: None,
+            pressed: None,
+            last_x: 0.0,
+            last_y: 0.0,
+            touched: Vec::new(),
+            touch_leave_fired: Vec::new(),
+            clicked: if platform_touch {
+                Some(Vec::new())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// attach listener plan: (target, event, passive). Mouse on
+    /// window passive; touch on target, touchend/move/cancel
+    /// non-passive. Re-attach detaches DOM first upstream.
+    pub fn attach_plan(
+        &mut self,
+        platform_touch: bool,
+    ) -> Vec<(&'static str, &'static str, bool)> {
+        self.attached = true;
+        let mut plan = Vec::new();
+        if self.use_mouse {
+            for ev in ["mouseup", "mousedown", "mousemove", "wheel"] {
+                plan.push(("window", ev, true));
+            }
+        }
+        if self.use_touch && platform_touch {
+            plan.push(("target", "touchstart", true));
+            plan.push(("target", "touchend", false));
+            plan.push(("target", "touchmove", false));
+            plan.push(("target", "touchcancel", false));
+        }
+        plan
+    }
+
+    pub fn detach(&mut self) {
+        self.attached = false;
+    }
+
+    pub fn add_element(&mut self, element: u64) {
+        if !self.elements.contains(&element) {
+            self.elements.push(element);
+        }
+    }
+
+    pub fn remove_element(&mut self, element: u64) {
+        if let Some(i) = self.elements.iter().position(|e| *e == element)
+        {
+            self.elements.remove(i);
+        }
+    }
+
+    /// Mouse dispatch (_handleUp/Down/Move/Wheel +
+    /// _onElementMouseEvent). `hit` is the topmost element at
+    /// the coords across cameras (last camera first, caller
+    /// resolves). Pointer-locked up/down are ignored; move is
+    /// not (upstream quirk). Returns fired events in order.
+    pub fn handle_mouse(
+        &mut self,
+        event_type: &'static str,
+        hit: Option<u64>,
+        x: f64,
+        y: f64,
+        pointer_locked: bool,
+        now_ms: f64,
+    ) -> Vec<FiredEvent> {
+        let mut fired = Vec::new();
+        if !self.enabled {
+            return fired;
+        }
+        if pointer_locked
+            && (event_type == "mouseup" || event_type == "mousedown")
+        {
+            return fired;
+        }
+        let last_hovered = self.hovered;
+        self.hovered = hit;
+        if (event_type == "mousemove" || event_type == "mouseup")
+            && self.pressed.is_some()
+        {
+            fired.push((event_type, self.pressed.unwrap()));
+        } else if let Some(element) = hit {
+            fired.push((event_type, element));
+            if event_type == "mousedown" {
+                self.pressed = Some(element);
+            }
+        }
+        if last_hovered != self.hovered {
+            if let Some(prev) = last_hovered {
+                fired.push(("mouseleave", prev));
+            }
+            if let Some(cur) = self.hovered {
+                fired.push(("mouseenter", cur));
+            }
+        }
+        if event_type == "mouseup" && self.pressed.is_some() {
+            if self.pressed == self.hovered {
+                if let Some(element) = self.hovered {
+                    let fire_click = match &mut self.clicked {
+                        None => true,
+                        Some(map) => {
+                            let last = map
+                                .iter()
+                                .find(|(g, _)| *g == element)
+                                .map(|(_, t)| *t)
+                                .unwrap_or(0.0);
+                            let dt = now_ms - last;
+                            map.retain(|(g, _)| *g != element);
+                            dt > 300.0
+                        }
+                    };
+                    if fire_click {
+                        fired.push(("click", element));
+                    }
+                }
+            }
+            self.pressed = None;
+        }
+        if event_type == "mousemove" {
+            self.last_x = x;
+            self.last_y = y;
+        }
+        fired
+    }
+
+    /// _handleTouchStart: fire when the touched element is new
+    /// or changed; record all new touches.
+    pub fn handle_touch_start(
+        &mut self,
+        event_type: &'static str,
+        touches: &[(i64, Option<(u64, f64, f64)>)],
+    ) -> Vec<FiredEvent> {
+        let mut fired = Vec::new();
+        if !self.enabled {
+            return fired;
+        }
+        for (touch_id, new_info) in touches {
+            if let Some((element, _, _)) = new_info {
+                let old = self
+                    .touched
+                    .iter()
+                    .find(|(id, _, _, _)| id == touch_id)
+                    .map(|(_, e, _, _)| *e);
+                if old != Some(*element) {
+                    fired.push((event_type, *element));
+                    self.touch_leave_fired.retain(|id| id != touch_id);
+                }
+            }
+        }
+        for (touch_id, new_info) in touches {
+            if let Some((element, x, y)) = new_info {
+                self.touched.retain(|(id, _, _, _)| id != touch_id);
+                self.touched.push((*touch_id, *element, *x, *y));
+            }
+        }
+        fired
+    }
+
+    /// _handleTouchMove: touchleave once when leaving the old
+    /// element, touchmove always to the old element.
+    pub fn handle_touch_move(
+        &mut self,
+        touches: &[(i64, Option<u64>)],
+    ) -> Vec<FiredEvent> {
+        let mut fired = Vec::new();
+        if !self.enabled {
+            return fired;
+        }
+        for (touch_id, new_element) in touches {
+            let old = self
+                .touched
+                .iter()
+                .find(|(id, _, _, _)| id == touch_id)
+                .map(|(_, e, _, _)| *e);
+            if let Some(old_element) = old {
+                if *new_element != Some(old_element)
+                    && !self.touch_leave_fired.contains(touch_id)
+                {
+                    fired.push(("touchleave", old_element));
+                    self.touch_leave_fired.push(*touch_id);
+                }
+                fired.push(("touchmove", old_element));
+            }
+        }
+        fired
+    }
+
+    /// _handleTouchEnd: click when released over the touched
+    /// element (brake map cleared first, then stamped), then
+    /// the end event; touch records removed.
+    pub fn handle_touch_end(
+        &mut self,
+        event_type: &'static str,
+        touches: &[(i64, Option<u64>)],
+        now_ms: f64,
+    ) -> Vec<FiredEvent> {
+        let mut fired = Vec::new();
+        if !self.enabled {
+            return fired;
+        }
+        if let Some(map) = &mut self.clicked {
+            map.clear();
+        }
+        for (touch_id, hovered) in touches {
+            let info = self
+                .touched
+                .iter()
+                .find(|(id, _, _, _)| id == touch_id)
+                .map(|(_, e, _, _)| *e);
+            let element = match info {
+                Some(e) => e,
+                None => continue,
+            };
+            self.touched.retain(|(id, _, _, _)| id != touch_id);
+            self.touch_leave_fired.retain(|id| id != touch_id);
+            if *hovered == Some(element) {
+                let already = self
+                    .clicked
+                    .as_ref()
+                    .map(|m| m.iter().any(|(g, _)| *g == element))
+                    .unwrap_or(false);
+                if !already {
+                    fired.push(("click", element));
+                    if let Some(map) = &mut self.clicked {
+                        map.push((element, now_ms));
+                    }
+                }
+            }
+            fired.push((event_type, element));
+        }
+        fired
+    }
+}
+
+/// _fireEvent propagation: element, then parent elements until
+/// stopPropagation / no parent / parent has no element.
+/// `chain` is [element, parent, grandparent...] with None for
+/// a parent without an element component.
+pub fn fire_chain(
+    chain: &[Option<u64>],
+    stop_at: Option<usize>,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (i, item) in chain.iter().enumerate() {
+        match item {
+            Some(element) => out.push(*element),
+            None => break,
+        }
+        if stop_at == Some(i) {
+            break;
+        }
+    }
+    out
+}
+
+/// Element descriptor for sorting/target selection.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ElementDesc {
+    pub id: u64,
+    pub layers: Vec<i64>,
+    pub has_screen: bool,
+    pub screen_space: bool,
+    pub draw_order: i64,
+}
+
+/// _sortElements comparator (negative = a first): transparent
+/// layer order first (caller-supplied), screen before
+/// non-screen, screen-space before world screen, then
+/// drawOrder descending. Both non-screen: equal (0).
+pub fn sort_elements_cmp(
+    a: &ElementDesc,
+    b: &ElementDesc,
+    layer_order: i64,
+) -> i64 {
+    if layer_order != 0 {
+        return layer_order;
+    }
+    if a.has_screen && !b.has_screen {
+        return -1;
+    }
+    if !a.has_screen && b.has_screen {
+        return 1;
+    }
+    if !a.has_screen && !b.has_screen {
+        return 0;
+    }
+    if a.screen_space && !b.screen_space {
+        return -1;
+    }
+    if b.screen_space && !a.screen_space {
+        return 1;
+    }
+    b.draw_order - a.draw_order
+}
+
+/// _getTargetElement selection over pre-sorted elements with
+/// caller hit distances (None/<0 = miss): layer filter,
+/// screen-space hit returns immediately, world hit keeps the
+/// closest, world-screen hit breaks with precedence.
+pub fn get_target_element(
+    sorted: &[ElementDesc],
+    camera_layers: &[i64],
+    hit_distances: &[Option<f64>],
+    has_ray_screen: bool,
+    has_ray_3d: bool,
+) -> Option<u64> {
+    let mut result = None;
+    let mut closest = f64::INFINITY;
+    for (i, element) in sorted.iter().enumerate() {
+        if !element.layers.iter().any(|l| camera_layers.contains(l)) {
+            continue;
+        }
+        let dist = hit_distances.get(i).copied().flatten();
+        if element.has_screen && element.screen_space {
+            if !has_ray_screen {
+                continue;
+            }
+            if let Some(d) = dist {
+                if d >= 0.0 {
+                    return Some(element.id);
+                }
+            }
+        } else {
+            if !has_ray_3d {
+                continue;
+            }
+            if let Some(d) = dist {
+                if d >= 0.0 {
+                    if d < closest {
+                        result = Some(element.id);
+                        closest = d;
+                    }
+                    if element.has_screen {
+                        return Some(element.id);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Camera rect in normalized [x, y, w, h] form.
+pub type CameraRect = [f64; 4];
+
+fn rect_bounds(
+    rect: CameraRect,
+    sw: f64,
+    sh: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let camera_width = rect[2] * sw;
+    let camera_height = rect[3] * sh;
+    let camera_left = rect[0] * sw;
+    let camera_right = camera_left + camera_width;
+    let camera_bottom = (1.0 - rect[1]) * sh;
+    let camera_top = camera_bottom - camera_height;
+    (
+        camera_width,
+        camera_height,
+        camera_left,
+        camera_right,
+        camera_bottom,
+        camera_top,
+    )
+}
+
+/// _calculateRayScreen: returns ray origin (x, y, 1) with
+/// direction (0,0,-1), None outside the camera rect. Device
+/// size (sw, sh) vs target client size scaling included.
+pub fn calculate_ray_screen(
+    x: f64,
+    y: f64,
+    rect: CameraRect,
+    device_w: f64,
+    device_h: f64,
+    client_w: f64,
+    client_h: f64,
+) -> Option<[f64; 3]> {
+    let (cw, ch, left, right, bottom, top) =
+        rect_bounds(rect, device_w, device_h);
+    let mut px = x * device_w / client_w;
+    let mut py = y * device_h / client_h;
+    if px >= left && px <= right && py <= bottom && py >= top {
+        px = device_w * (px - left) / cw;
+        py = device_h * (py - top) / ch;
+        py = device_h - py;
+        Some([px, py, 1.0])
+    } else {
+        None
+    }
+}
+
+/// _calculateRay3d coordinate stage: normalized screen coords
+/// for camera.screenToWorld (host), None outside rect. Note
+/// upstream uses client size here, device size for screen ray.
+pub fn calculate_ray_3d_coords(
+    x: f64,
+    y: f64,
+    rect: CameraRect,
+    client_w: f64,
+    client_h: f64,
+) -> Option<(f64, f64)> {
+    let (cw, ch, left, right, bottom, top) =
+        rect_bounds(rect, client_w, client_h);
+    if x >= left && x <= right && y <= bottom && y >= top {
+        Some((
+            client_w * (x - left) / cw,
+            client_h * (y - top) / ch,
+        ))
+    } else {
+        None
+    }
+}
+
+/// buildHitCorners: button hit padding expansion (padding
+/// [left, bottom, right, top] scaled by accumulated scale,
+/// along entity up/right axes) then negative-scale corner
+/// reordering. Without a button, corners pass through apart
+/// from the scale flips (which mutate upstream, pinned).
+pub fn build_hit_corners(
+    corners: [[f64; 3]; 4],
+    scale: [f64; 3],
+    button_padding: Option<[f64; 4]>,
+    entity_up: [f64; 3],
+    entity_right: [f64; 3],
+) -> [[f64; 3]; 4] {
+    let mut hit = corners;
+    if let Some(padding) = button_padding {
+        let mul = |v: [f64; 3], s: f64| [v[0] * s, v[1] * s, v[2] * s];
+        let add = |a: [f64; 3], b: [f64; 3]| {
+            [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+        };
+        let pad_top = mul(entity_up, padding[3] * scale[1]);
+        let pad_bottom = mul(entity_up, -padding[1] * scale[1]);
+        let pad_right = mul(entity_right, padding[2] * scale[0]);
+        let pad_left = mul(entity_right, -padding[0] * scale[0]);
+        hit = [
+            add(add(corners[0], pad_bottom), pad_left),
+            add(add(corners[1], pad_bottom), pad_right),
+            add(add(corners[2], pad_top), pad_right),
+            add(add(corners[3], pad_top), pad_left),
+        ];
+    }
+    if scale[0] < 0.0 {
+        let left = hit[2][0];
+        let right = hit[0][0];
+        hit[0][0] = left;
+        hit[1][0] = right;
+        hit[2][0] = right;
+        hit[3][0] = left;
+    }
+    if scale[1] < 0.0 {
+        let bottom = hit[2][1];
+        let top = hit[0][1];
+        hit[0][1] = bottom;
+        hit[1][1] = bottom;
+        hit[2][1] = top;
+        hit[3][1] = top;
+    }
+    if scale[2] < 0.0 {
+        hit.swap(0, 2);
+    }
+    hit
+}
+
+/// calculateScaleToScreen: screen scale times local scales up
+/// to (not including) the screen entity. `chain` is local
+/// scales from element entity upward, with the index of the
+/// screen entity if present.
+pub fn scale_to_screen(
+    screen_scale: f64,
+    chain: &[[f64; 3]],
+    screen_index: Option<usize>,
+) -> [f64; 3] {
+    let mut acc = [screen_scale; 3];
+    let limit = screen_index.unwrap_or(chain.len());
+    for s in &chain[..limit.min(chain.len())] {
+        acc = [acc[0] * s[0], acc[1] * s[1], acc[2] * s[2]];
+    }
+    acc
+}
+
+/// calculateScaleToWorld: product of all local scales upward.
+pub fn scale_to_world(chain: &[[f64; 3]]) -> [f64; 3] {
+    let mut acc = [1.0; 3];
+    for s in chain {
+        acc = [acc[0] * s[0], acc[1] * s[1], acc[2] * s[2]];
+    }
+    acc
+}
+
+/// _checkElement mask gate: masked element must also hit.
+pub fn check_element_masked(
+    mask_distance: Option<f64>,
+    element_distance: f64,
+) -> f64 {
+    if let Some(d) = mask_distance {
+        if d < 0.0 {
+            return -1.0;
+        }
+    }
+    element_distance
+}
+
