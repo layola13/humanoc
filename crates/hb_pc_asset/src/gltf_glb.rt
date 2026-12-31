@@ -1,0 +1,456 @@
+// GLB container chunk split + document/decode wiring
+// (line 7). Chunk rules follow PlayCanvas parseGlb /
+// parseChunk (framework/parsers/glb-parser.js, MIT;
+// reference read-only): 'glTF' magic 0x46546C67, version
+// 2, header length bounds the chunks, first chunk JSON
+// 0x4E4F534A, optional second chunk BIN 0x004E4942, one
+// or two chunks total. Loud deviations: header length
+// must equal the byte length exactly (upstream accepts a
+// shorter length and ignores the tail), chunk lengths
+// must be 4-aligned and tile the container exactly
+// (upstream reports a bad chunk length through the
+// callback but keeps parsing), and a BIN chunk without a
+// buffer 0 declaring it (or a uri-less buffer 0 without
+// a BIN chunk) fails instead of yielding null buffers
+// downstream (loadBuffers returns binaryChunk for any
+// uri-less buffer; only buffer 0 may be the BIN chunk).
+//
+// External buffer/image uris are registered on the
+// document, never fetched here; materialize_buffers
+// refuses a document whose buffers are not all present
+// as bytes (BIN chunk or caller-supplied), naming the
+// missing uri instead of decoding against empty data.
+
+use crate::accessor::decode_indices;
+use crate::animation::{decode_animation, DecodedAnimation};
+use crate::error::{str_of, PcAssetError, PcAssetResult};
+use crate::gltf_doc::{parse_gltf_document, GltfDocument};
+use crate::primitive::{
+    decode_morph_targets, plan_primitive, plan_vertex_buffer, MorphTargetDesc,
+    PrimitivePlan, VertexBufferPlan,
+};
+use crate::skin::{decode_skin, DecodedSkin};
+
+pub const GLB_MAGIC: u32 = 0x46546c67;
+pub const GLB_CHUNK_JSON: u32 = 0x4e4f534a;
+pub const GLB_CHUNK_BIN: u32 = 0x004e4942;
+
+#[derive(Drop, Clone, Debug)]
+pub struct GlbChunks {
+    pub version: u32,
+    /// JSON chunk text, space padding stripped.
+    pub json: String,
+    /// BIN chunk bytes; empty when has_bin is false.
+    pub bin: Vec<u8>,
+    pub has_bin: bool,
+}
+
+fn read_u32_le(bytes: &[u8], at: usize) -> PcAssetResult<u32> {
+    if at + 4 > bytes.len() {
+        return Err(PcAssetError::new("glb container is truncated"));
+    }
+    Ok(bytes[at] as u32
+        | ((bytes[at + 1] as u32) << 8)
+        | ((bytes[at + 2] as u32) << 16)
+        | ((bytes[at + 3] as u32) << 24))
+}
+
+pub fn has_glb_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == b'g'
+        && bytes[1] == b'l'
+        && bytes[2] == b'T'
+        && bytes[3] == b'F'
+}
+
+/// Split a GLB container into JSON text + BIN bytes with
+/// full header/chunk validation (see module header).
+pub fn split_glb(bytes: &[u8]) -> PcAssetResult<GlbChunks> {
+    if bytes.len() < 12 {
+        return Err(PcAssetError::new(
+            "glb container shorter than its 12-byte header",
+        ));
+    }
+    let magic = read_u32_le(bytes, 0)?;
+    if magic != GLB_MAGIC {
+        return Err(PcAssetError::new(
+            "glb header magic is not 'glTF' (0x46546c67)",
+        ));
+    }
+    let version = read_u32_le(bytes, 4)?;
+    if version != 2 {
+        return Err(PcAssetError::new("glb header version must be 2"));
+    }
+    let total = read_u32_le(bytes, 8)? as usize;
+    if total != bytes.len() {
+        return Err(PcAssetError::new(
+            "glb header length does not equal the byte length",
+        ));
+    }
+    // First chunk: JSON, mandatory.
+    let (json_len, json_type) = chunk_header(bytes, 12)?;
+    if json_type != GLB_CHUNK_JSON {
+        return Err(PcAssetError::new("glb first chunk must be JSON"));
+    }
+    let json_start = 20usize;
+    let json_end = checked_end(json_start, json_len, bytes.len())?;
+    let mut json_bytes: Vec<u8> = Vec::new();
+    let mut i = json_start;
+    while i < json_end {
+        json_bytes.push(bytes[i]);
+        i += 1;
+    }
+    // JSON chunk padding is spaces; strip before parsing.
+    while let Some(last) = json_bytes.last().copied() {
+        if last == b' ' {
+            json_bytes.pop();
+        } else {
+            break;
+        }
+    }
+    let json = match String::from_utf8(json_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err(PcAssetError::new("glb json chunk is not utf-8"))
+        }
+    };
+    // Optional second chunk: BIN, and nothing after it.
+    let mut bin: Vec<u8> = Vec::new();
+    let mut has_bin = false;
+    if json_end < bytes.len() {
+        let (bin_len, bin_type) = chunk_header(bytes, json_end)?;
+        if bin_type != GLB_CHUNK_BIN {
+            return Err(PcAssetError::new("glb second chunk must be BIN"));
+        }
+        let bin_start = json_end + 8;
+        let bin_end = checked_end(bin_start, bin_len, bytes.len())?;
+        if bin_end != bytes.len() {
+            return Err(PcAssetError::new(
+                "glb has trailing bytes after the BIN chunk",
+            ));
+        }
+        let mut j = bin_start;
+        while j < bin_end {
+            bin.push(bytes[j]);
+            j += 1;
+        }
+        has_bin = true;
+    }
+    Ok(GlbChunks { version, json, bin, has_bin })
+}
+
+fn chunk_header(bytes: &[u8], at: usize) -> PcAssetResult<(usize, u32)> {
+    if at + 8 > bytes.len() {
+        return Err(PcAssetError::new("glb chunk header is truncated"));
+    }
+    let len = read_u32_le(bytes, at)? as usize;
+    let ty = read_u32_le(bytes, at + 4)?;
+    if len % 4 != 0 {
+        return Err(PcAssetError::new(
+            "glb chunk length is not 4-aligned",
+        ));
+    }
+    Ok((len, ty))
+}
+
+fn checked_end(
+    start: usize,
+    len: usize,
+    total: usize,
+) -> PcAssetResult<usize> {
+    match start.checked_add(len) {
+        Some(end) => {
+            if end > total {
+                Err(PcAssetError::new("glb chunk overruns the container"))
+            } else {
+                Ok(end)
+            }
+        }
+        None => Err(PcAssetError::new("glb chunk length overflows")),
+    }
+}
+
+/// Parse a GLB container into a document plus its BIN
+/// bytes, checking the BIN/buffer-0 agreement both ways.
+pub fn parse_glb(bytes: &[u8]) -> PcAssetResult<(GltfDocument, Vec<u8>)> {
+    let chunks = split_glb(bytes)?;
+    let document = parse_gltf_document(chunks.json.as_str())?;
+    check_bin_agreement(&document, chunks.has_bin, chunks.bin.len())?;
+    Ok((document, chunks.bin))
+}
+
+/// parseChunk entry: GLB magic means binary container,
+/// anything else is .gltf JSON text (no BIN chunk).
+pub fn parse_gltf_bytes(
+    bytes: &[u8],
+) -> PcAssetResult<(GltfDocument, Vec<u8>)> {
+    if has_glb_magic(bytes) {
+        parse_glb(bytes)
+    } else {
+        let mut owned: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            owned.push(bytes[i]);
+            i += 1;
+        }
+        let text = match String::from_utf8(owned) {
+            Ok(s) => s,
+            Err(_) => {
+                return Err(PcAssetError::new("gltf text is not utf-8"))
+            }
+        };
+        let document = parse_gltf_document(text.as_str())?;
+        Ok((document, Vec::new()))
+    }
+}
+
+fn check_bin_agreement(
+    document: &GltfDocument,
+    has_bin: bool,
+    bin_len: usize,
+) -> PcAssetResult<()> {
+    if has_bin {
+        if document.buffers.is_empty() {
+            return Err(PcAssetError::new(
+                "glb BIN chunk present but the document declares no buffers",
+            ));
+        }
+        if document.buffers[0].uri.is_some() {
+            return Err(PcAssetError::new(
+                "glb buffer 0 must not declare a uri when a BIN chunk is present",
+            ));
+        }
+        if document.buffers[0].byte_length > bin_len {
+            return Err(PcAssetError::new(
+                "glb buffer 0 byteLength exceeds the BIN chunk",
+            ));
+        }
+    } else if !document.buffers.is_empty()
+        && document.buffers[0].uri.is_none()
+    {
+        return Err(PcAssetError::new(
+            "glb buffer 0 has no uri but the container has no BIN chunk",
+        ));
+    }
+    Ok(())
+}
+
+/// Assemble the byte buffers the decode surface eats.
+/// Buffer 0 without a uri takes the BIN chunk (truncated
+/// to its declared byteLength, padding dropped); every
+/// other buffer must be supplied by the caller in
+/// `external` as (buffer index, bytes) — external uris
+/// are registered on the document, never fetched here,
+/// and a missing one fails naming the uri.
+pub fn materialize_buffers(
+    document: &GltfDocument,
+    bin: &[u8],
+    external: &Vec<(usize, Vec<u8>)>,
+) -> PcAssetResult<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < document.buffers.len() {
+        let buffer = &document.buffers[i];
+        let mut supplied: Option<&Vec<u8>> = None;
+        let mut e = 0;
+        while e < external.len() {
+            if external[e].0 == i {
+                if supplied.is_some() {
+                    return Err(PcAssetError::new(
+                        "external buffer supplied twice",
+                    ));
+                }
+                supplied = Some(&external[e].1);
+            }
+            e += 1;
+        }
+        let bytes: Vec<u8> = match supplied {
+            Some(data) => {
+                if data.len() < buffer.byte_length {
+                    return Err(PcAssetError::new(
+                        "supplied buffer bytes shorter than declared byteLength",
+                    ));
+                }
+                truncate(data, buffer.byte_length)
+            }
+            None => {
+                if i == 0 && buffer.uri.is_none() {
+                    if bin.len() < buffer.byte_length {
+                        return Err(PcAssetError::new(
+                            "BIN chunk shorter than buffer 0 byteLength",
+                        ));
+                    }
+                    truncate(bin, buffer.byte_length)
+                } else {
+                    let mut message =
+                        str_of("glTF buffer bytes not supplied; uri registered, not fetched: ");
+                    match &buffer.uri {
+                        Some(uri) => message.push_str(uri.as_str()),
+                        None => message.push_str("(no uri, not buffer 0)"),
+                    }
+                    return Err(PcAssetError { message });
+                }
+            }
+        };
+        out.push(bytes);
+        i += 1;
+    }
+    // Every bufferView must fit its materialized buffer.
+    let mut v = 0;
+    while v < document.buffer_views.len() {
+        document.buffer_views[v].validate(&out)?;
+        v += 1;
+    }
+    Ok(out)
+}
+
+fn truncate(data: &[u8], len: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+// ---- wiring into the existing decode surface ----
+
+/// plan_vertex_buffer + plan_primitive + index decode for
+/// one document primitive, against materialized buffers.
+pub fn plan_document_primitive(
+    document: &GltfDocument,
+    buffers: &Vec<Vec<u8>>,
+    mesh_index: usize,
+    primitive_index: usize,
+) -> PcAssetResult<(VertexBufferPlan, PrimitivePlan, Vec<u32>)> {
+    let mesh = match document.meshes.get(mesh_index) {
+        Some(m) => m,
+        None => return Err(PcAssetError::new("glTF mesh index out of range")),
+    };
+    let primitive = match mesh.primitives.get(primitive_index) {
+        Some(p) => p,
+        None => {
+            return Err(PcAssetError::new(
+                "glTF primitive index out of range",
+            ))
+        }
+    };
+    let vertex_plan = plan_vertex_buffer(
+        &primitive.attributes,
+        &document.accessors,
+        &document.buffer_views,
+        buffers,
+    )?;
+    let position_index = match primitive.attribute("POSITION") {
+        Some(index) => index,
+        None => {
+            return Err(PcAssetError::new(
+                "glTF primitive has no POSITION attribute",
+            ))
+        }
+    };
+    let (index_count, indices) = match primitive.indices {
+        Some(index) => {
+            let accessor = &document.accessors[index];
+            let (_, decoded) = decode_indices(
+                accessor,
+                buffers,
+                &document.buffer_views,
+                vertex_plan.vertex_count,
+                false,
+            )?;
+            (Some(accessor.count), decoded)
+        }
+        None => (None, Vec::new()),
+    };
+    let plan = plan_primitive(
+        primitive.mode,
+        index_count,
+        primitive.material,
+        document.materials.len(),
+        &vertex_plan,
+        &document.accessors[position_index],
+    )?;
+    Ok((vertex_plan, plan, indices))
+}
+
+/// decode_morph_targets for one document primitive, with
+/// the mesh's targetNames/weights.
+pub fn decode_document_morph_targets(
+    document: &GltfDocument,
+    buffers: &Vec<Vec<u8>>,
+    mesh_index: usize,
+    primitive_index: usize,
+    vertex_count: usize,
+) -> PcAssetResult<Vec<MorphTargetDesc>> {
+    let mesh = match document.meshes.get(mesh_index) {
+        Some(m) => m,
+        None => return Err(PcAssetError::new("glTF mesh index out of range")),
+    };
+    let primitive = match mesh.primitives.get(primitive_index) {
+        Some(p) => p,
+        None => {
+            return Err(PcAssetError::new(
+                "glTF primitive index out of range",
+            ))
+        }
+    };
+    decode_morph_targets(
+        &primitive.morph_pairs(),
+        &mesh.target_names,
+        &mesh.weights,
+        vertex_count,
+        &document.accessors,
+        buffers,
+        &document.buffer_views,
+    )
+}
+
+pub fn decode_document_skin(
+    document: &GltfDocument,
+    buffers: &Vec<Vec<u8>>,
+    skin_index: usize,
+) -> PcAssetResult<DecodedSkin> {
+    let skin = match document.skins.get(skin_index) {
+        Some(s) => s,
+        None => return Err(PcAssetError::new("glTF skin index out of range")),
+    };
+    decode_skin(
+        skin,
+        &document.accessors,
+        buffers,
+        &document.buffer_views,
+        &document.node_names(),
+    )
+}
+
+pub fn decode_document_animation(
+    document: &GltfDocument,
+    buffers: &Vec<Vec<u8>>,
+    animation_index: usize,
+) -> PcAssetResult<DecodedAnimation> {
+    let animation = match document.animations.get(animation_index) {
+        Some(a) => a,
+        None => {
+            return Err(PcAssetError::new(
+                "glTF animation index out of range",
+            ))
+        }
+    };
+    decode_animation(
+        match &animation.name {
+            Some(name) => Some(name.as_str()),
+            None => None,
+        },
+        animation_index,
+        &animation.samplers,
+        &animation.channels,
+        &document.accessors,
+        buffers,
+        &document.buffer_views,
+        &document.anim_node_infos(),
+        &document.mesh_target_names(),
+        &document.mesh_target_counts(),
+    )
+}

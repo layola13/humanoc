@@ -8,9 +8,12 @@
 // split into one curve per target, quaternion keys flipped
 // into a consistent winding (non-cubic rotation only), and
 // duration from the last input time. This module reproduces
-// that as data; AnimTrack evaluation belongs to the anim
-// line, asset.data.events (glb-animation.js) ride along as
-// names for the caller to attach.
+// that as data and evaluates it (framework/anim/evaluator/
+// anim-track.js eval + anim-cache.js AnimCache.update/eval,
+// anim-clip.js loop/clamp cursor, core/math/quat.js slerp,
+// MIT); asset.data.events (glb-animation.js) ride along as
+// names for the caller to attach (AnimEvents mount stays
+// with the caller, registered in docs/PC_ASSET.md).
 //
 // Ordering fidelity: upstream input/output maps are JS
 // objects keyed by accessor index, so integer-like keys
@@ -631,4 +634,356 @@ pub fn decode_animation(
         curves,
         events: Vec::new(),
     })
+}
+
+// ---- AnimTrack evaluation (anim-cache / anim-clip) ----
+//
+// eval_curve is AnimCache-faithful: before first / at-or-after
+// last key clamps to that key, STEP holds left key, LINEAR
+// lerps every component (quaternions included upstream, on
+// the decode winding flip), CUBIC is Hermite over in/value/
+// out triplets, tangents scaled by segment length.
+// eval_curve_quat / eval_track rotation curves slerp LINEAR
+// instead (glTF rotation semantics; upstream slerps only in
+// blending) and normalize CUBIC results (glTF); deliberate,
+// pinned. wrap_time / advance_clip_time reproduce
+// AnimClip._update: past duration wraps time % duration or
+// clamps + pauses, below 0 wraps duration + (time % duration)
+// or clamps to 0 + pauses; exactly duration does not wrap
+// (upstream tests >), duration 0 wraps to 0 (NaN || 0).
+// Loud: non-finite/negative duration, empty/non-increasing
+// keys, shape mismatch, zero quat, slerp alpha outside
+// [0, 1]; near-180 slerp lerps by alpha + normalizes
+// (upstream blends a fixed 0.5 regardless of alpha).
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AnimLoopMode {
+    Clamp,
+    Loop,
+}
+
+fn check_finite(value: f64, what: &str) -> PcAssetResult<()> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(PcAssetError::named("anim value is not finite", what))
+    }
+}
+
+/// AnimClip cursor wrap for an absolute time. See header.
+pub fn wrap_time(time: f64, duration: f64, mode: AnimLoopMode) -> PcAssetResult<f64> {
+    check_finite(time, "time")?;
+    check_finite(duration, "duration")?;
+    if duration < 0.0 {
+        return Err(PcAssetError::new("anim duration is negative"));
+    }
+    if duration == 0.0 {
+        return Ok(0.0);
+    }
+    if time > duration {
+        match mode {
+            AnimLoopMode::Loop => Ok(time % duration),
+            AnimLoopMode::Clamp => Ok(duration),
+        }
+    } else if time < 0.0 {
+        match mode {
+            AnimLoopMode::Loop => Ok(duration + (time % duration)),
+            AnimLoopMode::Clamp => Ok(0.0),
+        }
+    } else {
+        Ok(time)
+    }
+}
+
+/// One AnimClip._update step: advance by signed `delta`
+/// (speed * dt folded in), wrap/clamp per mode. Returns
+/// (new time, still playing); clamping onto an end pauses
+/// (upstream pause()), looping keeps playing.
+pub fn advance_clip_time(
+    time: f64, delta: f64, duration: f64, mode: AnimLoopMode,
+) -> PcAssetResult<(f64, bool)> {
+    check_finite(time, "time")?;
+    check_finite(delta, "delta")?;
+    check_finite(duration, "duration")?;
+    if duration < 0.0 {
+        return Err(PcAssetError::new("anim duration is negative"));
+    }
+    let next = time + delta;
+    if delta >= 0.0 {
+        if next > duration {
+            match mode {
+                AnimLoopMode::Loop => Ok((wrap_time(next, duration, mode)?, true)),
+                AnimLoopMode::Clamp => Ok((duration, false)),
+            }
+        } else {
+            Ok((next, true))
+        }
+    } else if next < 0.0 {
+        match mode {
+            AnimLoopMode::Loop => Ok((wrap_time(next, duration, mode)?, true)),
+            AnimLoopMode::Clamp => Ok((0.0, false)),
+        }
+    } else {
+        Ok((next, true))
+    }
+}
+
+/// Segment lookup shared by curve eval: (left key, right
+/// key, normalized t, segment length), AnimCache.update
+/// semantics including end clamping.
+fn curve_segment(
+    input: &AnimData, output: &AnimData,
+    interpolation: Interpolation, time: f64,
+) -> PcAssetResult<(usize, usize, f64, f64)> {
+    check_finite(time, "time")?;
+    if input.components != 1 {
+        return Err(PcAssetError::new("anim input must be SCALAR"));
+    }
+    if output.components == 0 {
+        return Err(PcAssetError::new("anim output has no components"));
+    }
+    let keys = input.data.len();
+    if keys == 0 {
+        return Err(PcAssetError::new("anim curve has no keys"));
+    }
+    let mut k = 0;
+    while k < keys {
+        check_finite(input.data[k], "key time")?;
+        if k > 0 && input.data[k] <= input.data[k - 1] {
+            return Err(PcAssetError::new("anim keys must increase"));
+        }
+        k += 1;
+    }
+    let want = keys * interpolation.outputs_per_key()
+        * output.components;
+    if output.data.len() != want {
+        return Err(PcAssetError::new("anim output count != keys"));
+    }
+    let mut v = 0;
+    while v < output.data.len() {
+        check_finite(output.data[v], "key value")?;
+        v += 1;
+    }
+    if time < input.data[0] {
+        return Ok((0, 0, 0.0, 0.0));
+    }
+    if time >= input.data[keys - 1] {
+        return Ok((keys - 1, keys - 1, 0.0, 0.0));
+    }
+    let mut index = 0;
+    while time >= input.data[index + 1] {
+        index += 1;
+    }
+    let len = input.data[index + 1] - input.data[index];
+    Ok((index, index + 1, (time - input.data[index]) / len, len))
+}
+
+fn hermite_weights(t: f64) -> (f64, f64, f64, f64) {
+    let t2 = t * t;
+    let twot = t + t;
+    let omt = 1.0 - t;
+    let omt2 = omt * omt;
+    ((1.0 + twot) * omt2, t * omt2, t2 * (3.0 - twot), t2 * (t - 1.0))
+}
+
+/// AnimCache.eval: STEP holds left key, LINEAR lerps,
+/// CUBIC Hermite. Morph weight curves are scalar curves
+/// through this same path.
+pub fn eval_curve(
+    input: &AnimData, output: &AnimData,
+    interpolation: Interpolation, time: f64,
+) -> PcAssetResult<Vec<f64>> {
+    let (p0, p1, t, len) =
+        curve_segment(input, output, interpolation, time)?;
+    let comp = output.components;
+    let data = &output.data;
+    let mut result: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < comp {
+        let value = match interpolation {
+            Interpolation::Step => data[p0 * comp + i],
+            Interpolation::Linear => {
+                let a = data[p0 * comp + i];
+                a + (data[p1 * comp + i] - a) * t
+            }
+            Interpolation::CubicSpline => {
+                let (hp0, hm0, hp1, hm1) = hermite_weights(t);
+                hp0 * data[(p0 * 3 + 1) * comp + i]
+                    + hm0 * data[(p0 * 3 + 2) * comp + i] * len
+                    + hp1 * data[(p1 * 3 + 1) * comp + i]
+                    + hm1 * data[(p1 * 3) * comp + i] * len
+            }
+        };
+        result.push(value);
+        i += 1;
+    }
+    Ok(result)
+}
+
+/// Quat.slerp (core/math/quat.js): shortest arc (negates
+/// rhs on negative dot), constant angular speed. Inputs
+/// need not be unit but must be non-zero; they are
+/// normalized first (upstream assumes unit).
+pub fn slerp_quat(lhs: [f64; 4], rhs: [f64; 4], alpha: f64) -> PcAssetResult<[f64; 4]> {
+    check_finite(alpha, "slerp alpha")?;
+    if alpha < 0.0 || alpha > 1.0 {
+        return Err(PcAssetError::new("slerp alpha outside [0, 1]"));
+    }
+    let mut a = lhs;
+    let mut b = rhs;
+    let mut side = 0;
+    while side < 2 {
+        let q = if side == 0 { &mut a } else { &mut b };
+        let mut norm2 = 0.0;
+        let mut i = 0;
+        while i < 4 {
+            check_finite(q[i], "quaternion")?;
+            norm2 += q[i] * q[i];
+            i += 1;
+        }
+        if norm2 == 0.0 {
+            return Err(PcAssetError::new("slerp of zero quaternion"));
+        }
+        let inv = 1.0 / norm2.sqrt();
+        let mut j = 0;
+        while j < 4 {
+            q[j] *= inv;
+            j += 1;
+        }
+        side += 1;
+    }
+    let mut cos_half =
+        a[3] * b[3] + a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if cos_half < 0.0 {
+        let mut i = 0;
+        while i < 4 {
+            b[i] = -b[i];
+            i += 1;
+        }
+        cos_half = -cos_half;
+    }
+    if cos_half >= 1.0 {
+        return Ok(a);
+    }
+    let half_theta = cos_half.acos();
+    let sin_half = (1.0 - cos_half * cos_half).sqrt();
+    let mut out = [0.0; 4];
+    if sin_half.abs() < 0.001 {
+        // Near 180 degrees: alpha lerp + normalize (see
+        // header; upstream blends a fixed 0.5).
+        let mut norm2 = 0.0;
+        let mut i = 0;
+        while i < 4 {
+            out[i] = a[i] * (1.0 - alpha) + b[i] * alpha;
+            norm2 += out[i] * out[i];
+            i += 1;
+        }
+        if norm2 == 0.0 {
+            return Err(PcAssetError::new("slerp opposite undefined"));
+        }
+        let inv = 1.0 / norm2.sqrt();
+        let mut j = 0;
+        while j < 4 {
+            out[j] *= inv;
+            j += 1;
+        }
+        return Ok(out);
+    }
+    let ratio_a = ((1.0 - alpha) * half_theta).sin() / sin_half;
+    let ratio_b = (alpha * half_theta).sin() / sin_half;
+    let mut i = 0;
+    while i < 4 {
+        out[i] = a[i] * ratio_a + b[i] * ratio_b;
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Rotation curve eval: STEP holds, LINEAR slerps, CUBIC
+/// Hermite then normalize. Output must be VEC4.
+pub fn eval_curve_quat(
+    input: &AnimData, output: &AnimData,
+    interpolation: Interpolation, time: f64,
+) -> PcAssetResult<[f64; 4]> {
+    if output.components != 4 {
+        return Err(PcAssetError::new("rotation output must be VEC4"));
+    }
+    if interpolation == Interpolation::Linear {
+        let (p0, p1, t, _) =
+            curve_segment(input, output, interpolation, time)?;
+        let key = |p: usize| -> [f64; 4] {
+            [
+                output.data[p * 4],
+                output.data[p * 4 + 1],
+                output.data[p * 4 + 2],
+                output.data[p * 4 + 3],
+            ]
+        };
+        return slerp_quat(key(p0), key(p1), t);
+    }
+    let value = eval_curve(input, output, interpolation, time)?;
+    let mut quat = [value[0], value[1], value[2], value[3]];
+    if interpolation == Interpolation::CubicSpline {
+        let norm2 = quat[0] * quat[0] + quat[1] * quat[1]
+            + quat[2] * quat[2] + quat[3] * quat[3];
+        if norm2 == 0.0 {
+            return Err(PcAssetError::new("cubic rotation is zero quat"));
+        }
+        let inv = 1.0 / norm2.sqrt();
+        let mut i = 0;
+        while i < 4 {
+            quat[i] *= inv;
+            i += 1;
+        }
+    }
+    Ok(quat)
+}
+
+/// One evaluated curve path (AnimSnapshot result + target).
+#[derive(Drop, Clone, Debug)]
+pub struct CurveValue {
+    pub entity_path: Vec<String>,
+    pub property_path: String,
+    pub value: Vec<f64>,
+}
+
+/// AnimTrack.eval at a wrapped time: every curve evaluated
+/// (rotation curves via slerp, morph weights scalar), one
+/// CurveValue per curve path. Path-less curves (unreferenced
+/// samplers) are validated but emit nothing.
+pub fn eval_track(
+    track: &DecodedAnimation, time: f64, mode: AnimLoopMode,
+) -> PcAssetResult<Vec<CurveValue>> {
+    let wrapped = wrap_time(time, track.duration, mode)?;
+    let mut out: Vec<CurveValue> = Vec::new();
+    let mut c = 0;
+    while c < track.curves.len() {
+        let curve = &track.curves[c];
+        if curve.input >= track.inputs.len()
+            || curve.output >= track.outputs.len()
+        {
+            return Err(PcAssetError::new("anim curve index oob"));
+        }
+        let input = &track.inputs[curve.input];
+        let output = &track.outputs[curve.output];
+        let is_rotation = !curve.paths.is_empty()
+            && curve.paths[0].property_path == "localRotation";
+        let value = if is_rotation {
+            let q = eval_curve_quat(input, output, curve.interpolation, wrapped)?;
+            vec![q[0], q[1], q[2], q[3]]
+        } else {
+            eval_curve(input, output, curve.interpolation, wrapped)?
+        };
+        let mut p = 0;
+        while p < curve.paths.len() {
+            out.push(CurveValue {
+                entity_path: curve.paths[p].entity_path.clone(),
+                property_path: curve.paths[p].property_path.clone(),
+                value: value.clone(),
+            });
+            p += 1;
+        }
+        c += 1;
+    }
+    Ok(out)
 }

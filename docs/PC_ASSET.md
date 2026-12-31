@@ -27,11 +27,14 @@ createAnimation + `glb-animation.js`），不冒充 GPU 渲染。
 | `src/registry.rt` | AssetRegistry：id/url/name/tag 索引、add/remove/destroy、load 状态机、loadFromUrl、preload、unload/reload、set_file/set_data/set_preload、事件队列 |
 | `src/list_loader.rt` | AssetListLoader 跟踪状态（waiting/loading/failed/done） |
 | `src/gltf.rt` | GLB 默认形态分类、扩展注册表（23 项）、材质/灯光/相机参数面、container 子资产清单、确定性加载计划 |
+| `src/gltf_json.rt` | 最小严格 JSON 解析（线7）：保序 object、重复键/尾随内容/非有限数/孤代理/超深嵌套大声失败 |
+| `src/gltf_doc.rt` + `src/gltf_doc_parts.rt` | glTF JSON → 描述符（线7）：buffer/bufferView/accessor（含 sparse）/image/sampler/texture/material/mesh primitive/morph/node/scene/camera/KHR_lights_punctual/skin/animation，跨引用全校验，外部 uri 只登记 |
+| `src/gltf_glb.rt` | GLB chunk 切分（header/JSON/BIN 校验）+ `parse_glb`/`parse_gltf_bytes` + buffer 物化 + 接既有 decode 面（primitive plan/morph/skin/animation） |
 | `src/accessor.rt` | accessor/bufferView 真解码：componentType 5120..5126、SCALAR..MAT4、stride 展平、sparse 打补丁、normalized 去量化、bbox、14 属性语义表、primitive mode、index format、vertex-buffer 缓存键 |
 | `src/primitive.rt` | createVertexBuffer 属性选择/sourceDesc、morph target delta 解码（targetNames/默认权重）、createMesh primitive 计划（indexed/count/flat-shaded/aabb） |
-| `src/skin.rt` | createSkin：inverseBindMatrices 解码/单位阵回退、骨名 + `#` 缓存键去重、linkSkins、JOINTS/WEIGHTS 校验 |
-| `src/animation.rt` | createAnimation：sampler/channel → AnimTrack 数据（input/output 按 accessor 去重、morph weights 拆曲线、四元数绕向翻转、duration） |
-| `src/selftest.rt` + `src/selftest_decode.rt` | 正向 + 负向探针，`run_all()` 返回检查数 |
+| `src/skin.rt` | createSkin：inverseBindMatrices 解码/单位阵回退、骨名 + `#` 缓存键去重、linkSkins、JOINTS/WEIGHTS 校验、骨骼调色板 CPU 数据（inverse(root)·boneWorld·IBM + 4x3 palette 布局 + CPU skinning 探针） |
+| `src/animation.rt` | createAnimation：sampler/channel → AnimTrack 数据（input/output 按 accessor 去重、morph weights 拆曲线、四元数绕向翻转、duration）+ AnimTrack 求值（AnimCache step/linear/cubic Hermite、rotation slerp、morph weights、AnimClip loop/clamp） |
+| `src/selftest.rt` + `src/selftest_decode.rt` + `src/selftest_gltf_json.rt` | 正向 + 负向探针，`run_all()` 返回检查数 |
 | `src/main.rt` + `probe.ml` | 独立自测入口（OCaml 驱动，预编译 std） |
 
 ## 语义口径（照上游）
@@ -95,6 +98,15 @@ createAnimation + `glb-animation.js`），不冒充 GPU 渲染。
   缺省单位阵；骨名取 joint 节点名，缓存键为骨名 `#`
   连接去重（createSkins）；linkSkins 只连同时带
   mesh+skin 的节点，mesh-less skin 计数不静默。
+  调色板（skin-instance `_updateMatrices`）：
+  palette = inverse(rootWorld)·boneWorld·inverseBind，
+  root 缺省单位阵；`palette_texture_data` 照
+  `updateMatrixPalette` 转置成每骨 12 float 的 4x3
+  布局；`skin_point` 是 CPU 蒙皮探针。骨纹理上传是
+  GPU 活，blocked 登记在残余。上游 mulAffine2 假设
+  affine 并强制底行 (0,0,0,1)，这里全 4x4 乘，affine
+  输入结果一致、不静默丢投影底行；奇异 root 上游
+  invert 静默换单位阵，这里大声失败。
 - animation：input/output 按 accessor index 去重，顺序
   照上游 JS 对象整数键升序（非 sampler 序），morph
   拆出的 output 按创建序追加；一 sampler 一 curve、
@@ -107,6 +119,56 @@ createAnimation + `glb-animation.js`），不冒充 GPU 渲染。
   未被 channel 引用的 sampler 仍产出空 path curve
   （照上游）。`asset.data.events` 只登记名字段
   （`DecodedAnimation.events`），AnimEvents 挂载归调用方。
+- AnimTrack 求值（anim-cache `AnimCache.update/eval` +
+  anim-track `eval`）：首 key 前/末 key 起 clamp 到端
+  key；STEP 持左 key；LINEAR 逐分量 lerp（`eval_curve`
+  照上游，四元数也 lerp、靠解码绕向翻转）；CUBIC 为
+  Hermite，in/value/out 三元组、切线乘段长。rotation
+  曲线（`eval_curve_quat`/`eval_track`）LINEAR 改真
+  slerp（glTF 旋转语义，上游曲线求值 lerp、slerp 只在
+  blending）、CUBIC 结果归一化（glTF），两处故意偏离
+  已 pin 对照；morph weights 是标量曲线同路求值。
+  loop/clamp 照 anim-clip `_update`：越 duration 时
+  loop 取 `time % duration`、clamp 停 duration 并
+  pause；负向 loop 取 `duration + (time % duration)`、
+  clamp 停 0 并 pause；恰等于 duration 不 wrap
+  （上游判 `>`），duration 0 wrap 到 0。slerp 照
+  `Quat.slerp` 最短弧；近 180° 上游固定 0.5 blend
+  不看 alpha，这里按 alpha lerp+归一化；alpha 越
+  [0,1]、零四元数、非有限时间/负 duration、空或
+  非严格递增 key、output 形状不合一律大声失败。
+
+- glTF JSON → 描述符（线7，`parse_gltf_document` /
+  `parse_glb` / `parse_gltf_bytes`）：仓内既有 JSON 面
+  不可复用（hb_asset `glb_json` 是 pub(crate)，且本
+  crate 在 tools/build.ml 只链 core+std），故自写最小
+  严格解析。字段缺省照上游 createMaterial/createNode/
+  getSamplerState：材质缺省名 defaultGlbMaterial、
+  metalness/roughness 1、alphaMode 缺省 OPAQUE（MASK
+  cutoff 缺省 0.5）、节点缺名 `node_<序号>`、sampler
+  缺省 minFilter 9987/magFilter 9729/wrap REPEAT；
+  灯光/相机走既有 `PcGltfLight::from_gltf` /
+  `PcGltfCamera` 校验。primitive 属性与材质扩展保
+  源序；morph targetNames/weights 与 target 数对账；
+  节点父表由 children 推导（`node_parents` /
+  `anim_node_infos` 供 animation 解码）。外部
+  buffer/image uri 只登记（`external_uris()`），
+  `materialize_buffers` 吃 BIN chunk + 调用方供的
+  外部字节，缺失时大声报 uri，不抓取、不空数据解码。
+- GLB chunk 切分（线7，`split_glb`）：magic
+  0x46546C67、version 2、首 chunk JSON、次 chunk
+  BIN、至多两 chunk，照 parseGlb；`parse_gltf_bytes`
+  照 parseChunk 以 magic 嗅探分流 .glb/.gltf 文本。
+  BIN 与 buffer0 互证：有 BIN 则 buffer0 必须无 uri
+  且 byteLength 不超 BIN；无 BIN 则 buffer0 不得无
+  uri。真 GLB 对账：examples/playcanvas_car/
+  CarConcept.glb（只读，11,784,232 字节）解析出
+  buffers 1 / bufferViews 532 / accessors 586 /
+  images 14 / samplers 2 / textures 15 / materials
+  29 / meshes 109 / nodes 113 / scenes 1，与独立
+  OCaml 深度扫描计数一致；109 个 primitive 全部经
+  `plan_document_primitive` 真 plan + index 解码
+  （顶点合计 162,766、索引合计 640,041）。
 
 ## GLB 默认与扩展处置
 
@@ -159,23 +221,49 @@ createAnimation + `glb-animation.js`），不冒充 GPU 渲染。
   数不合报错；cubic morph weights 上游拆分数学会错切，
   这里大声拒绝；sampler 被 weights+transform 共用时
   上游整 curve 丢弃（含 transform），这里报错。
+- JSON/文档/GLB 大声偏离（线7）：JSON 重复键（上游
+  JSON.parse 留末值）、尾随内容、前导零、非有限数、
+  孤代理、原始控制字节、嵌套超 128 层报错；文档
+  asset/version 缺失或 version <2.0、字段类型错、
+  必填缺失、索引/计数非整数或负数、跨引用越界、
+  节点多父/自环/成环、scene 根已有父、matrix 与
+  TRS 同现、mesh 各 primitive morph target 数不合、
+  未知 alphaMode/灯型/相机型/filter/wrap 码报错
+  （上游多为默认或信任）；Draco primitive 与 meshopt
+  buffer/bufferView 即使只是 used 也大声 blocked
+  （字节不可解，冒充普通数据会坏几何），required
+  的 Draco/meshopt/未知扩展经 classify_extensions
+  在建描述符前失败；GLB header length 必须与字节
+  长相等、chunk 长须 4 对齐且严密铺满容器（上游
+  容忍短 length 忽略尾部、坏 chunk 长只回调仍继续
+  解析）。
 
 ## 自测
 
 ```sh
 ocaml crates/hb_pc_asset/probe.ml
-# selftest hb_pc_asset: 340
-# probe ok: hb_pc_asset selftest 340 checks
+# selftest hb_pc_asset: 507
+# probe ok: hb_pc_asset selftest 507 checks
 ```
 
 probe.ml 先 `ocaml tools/build.ml std` 确保预编译 std，
 再 `rattle build --unproved` 编 `src/main.rt` 并断言
-检查数 ≥100。340 = 原 177 + 解码面 163
-（`selftest_decode.rt`：accessor/primitive/skin/
+检查数 ≥100。507 = 原 340 + 求值/调色板 54（线8）
++ glTF JSON 接线 113（线7，`selftest_gltf_json.rt`：
+构造全文档 + 276 字节 BIN 的 GLB 夹具端到端进
+primitive plan/morph/skin/animation 解码，JSON/
+文档/GLB 畸形负向探针；真 CarConcept.glb 对账见
+语义口径条，临时探针已删、不进仓）。求值/调色板
+54 在 `selftest_decode.rt`（accessor/primitive/skin/
 animation 正向 + 负向探针，含 strided/sparse/
-normalized、四元数翻转、morph 拆曲线实字节用例）。
+normalized、四元数翻转、morph 拆曲线实字节用例，
+及 linear/step/cubic 中点 pin、slerp 45° pin、
+loop/clamp 边界、palette 单位骨骼恒等/平移抵消/
+root 相对/4x3 布局、负例 loud）。
 lib 根 pub 面另以独立 bin 链 `hb_pc_asset` lib 验过
-（`lib selftest: 340`）；hb_cli 已接本 crate selftest
+（`lib selftest: 507`，线7 新符号已进 lib 根
+re-export；求值面新符号已由协调者节补进）；
+hb_cli 已接本 crate selftest
 （协调者节），全量 hb_cli 构建不在本线验证范围。
 
 ## 残余（登记，不冒充）
@@ -189,19 +277,29 @@ lib 根 pub 面另以独立 bin 链 `hb_pc_asset` lib 验过
 - container 子资产真生成（render/material/texture/
   animation 资产 spawn、instantiateModel/RenderEntity、
   material variants 应用）未做，只登记 inventory 计数面。
-- glTF JSON → 描述符未做：accessor/skin/animation 解码
-  吃调用方给的 `AccessorDesc`/`SkinDesc`/`SamplerDesc`
-  等结构，glTF JSON 文本解析成这些描述符（及 buffer
-  外部 uri 抓取、GLB chunk 切分接线）未接；Draco/
-  meshopt 解码仍 BobBlocked，texture transform 数值、
-  材质扩展逐项参数（clearcoat/specular/transmission 等
-  只登记扩展名与顺序，数值面在 hb_gltf 既有登记）。
+- glTF JSON → 描述符已接（线7，见语义口径条）；
+  仍未做：buffer/image 外部 uri 真抓取（只登记，
+  物化吃调用方供的字节）、data: uri 解码、Draco/
+  meshopt 解码（仍 BobBlocked，required 与
+  primitive/bufferView 级 used 均大声失败）、
+  texture transform 数值、材质扩展逐项参数
+  （clearcoat/specular/transmission 等只登记扩展名
+  与顺序，数值面在 hb_gltf 既有登记）、
+  KHR_materials_variants mappings 与
+  EXT_mesh_gpu_instancing 属性数据（只登记扩展名）、
+  image 真解码与 texture/sampler GPU 对象、
+  node matrix 分解为 TRS（原样登记 16 数）。
 - 解码后真资源未做：GPU vertex/index buffer 上传、
   generateNormals 算法本体（只登记
-  `needs_generated_normals`）、Skin 骨骼调色板/骨纹理、
-  AnimTrack 求值与 AnimEvents 挂载、morph 的
-  Morph/MorphTarget GPU 对象，归 graphics/anim 线或
-  bob 路径；本 crate 只出数据与计划。
+  `needs_generated_normals`）、Skin 骨纹理 GPU 上传
+  （blocked：调色板 CPU 数据已出，见 skin 语义条，
+  上传归 graphics/renderer 线）、AnimEvents 挂载与
+  事件触发、AnimEvaluator/Blend/StateGraph 层、
+  骨骼层级世界矩阵求值（palette 吃调用方给的
+  bone world）、morph 的 Morph/MorphTarget GPU 对象，
+  归 graphics/anim 线或 bob 路径；本 crate 只出数据
+  与计划。AnimTrack 求值与 Skin 调色板 CPU 面已落
+  （线8），不在此残余内。
 - model `.json` 的 mapping 依赖加载（先抓 mapping 再
   载材质/贴图）只登记计划步骤，未接状态机依赖边。
 - 与 hb_asset（Bevy 形 AssetServer）/ hb_gltf 的接线
