@@ -1,0 +1,919 @@
+// hb_gpu::planar_floor — fast planar reflection floor
+// contract (line3, 2026-12-31; docs/FAST_PIPELINE.md pass
+// 3): the PlayCanvas welcome/car form — the scene is
+// re-rendered once with geometry mirrored across the floor
+// plane (half resolution), and a fullscreen composite
+// blends that reflection into floor pixels only, weighted
+// by Schlick Fresnel from the true view ray and the floor
+// material's F0, with a 5-tap roughness blur. Deterministic
+// stepping-free form: no Monte Carlo, no RNG, no temporal
+// state — the same package produces byte-identical frames
+// (rerun gate in planar_floor_frame), which is the clean /
+// no-noise contract. SSR (ssr_pass) stays the form for
+// non-planar reflectors; a flat floor is planar's case
+// (PlayCanvas welcome itself uses planar reflection).
+//
+// Why mirrored geometry with the normal camera equals the
+// reflected view: for eye E, floor point F and scene point
+// P on the reflected ray, the mirrored point P' lies on
+// the straight line E-F-P' (2D check in selftest), so P'
+// projects to F's screen position. The reflection render
+// therefore reuses the package pipeline verbatim with
+// MVP = P*V*M (M = plane reflection) while the model slot
+// stays identity, so world position / normal / lighting in
+// the fragment are P's own shading, not a mirrored fake.
+// Winding flips under M, so that pass culls NONE and drops
+// the floor draw itself. No oblique clip plane yet:
+// geometry below the plane (none in welcome; the floor
+// slab is the dropped draw) would leak into the reflection
+// texture — registered residual, composite only samples
+// the texture at floor pixels, so above-horizon leakage
+// never reaches the frame.
+//
+// Floor identification is geometric + material, never a
+// name match: exactly one draw whose bbox is a thin slab
+// (y extent <= 0.1 m, x/z extent >= 2 m) with stated
+// metallic >= 0.5 and stated roughness <= 0.35. Zero or
+// several candidates fail loudly naming the draws — a
+// package without a reflective floor must not silently
+// get a reflection painted on something else. Welcome:
+// floor slab 80x80x0.05 top at y=0, metallic 0.9,
+// roughness 0.06 (examples/playcanvas_welcome).
+//
+// Mask producer: a second package render with the floor
+// material mutated to saturated magenta base, exposure
+// raised, and fog
+// sigma zeroed (mask_uniform below); floor pixels are the
+// magenta-dominant ones that moved from the main frame.
+// That is a probe-form producer — an MRT material-id /
+// normal G-buffer is the registered replacement, same
+// residual class as the SSR CPU G-buffer. The composite
+// itself is a real GPU pass (planar_floor_spirv) over
+// main + reflection + mask textures; the readback ->
+// upload roundtrip between package draws and composite
+// is the registered chaining residual (render targets are
+// not yet bound directly as sampled images in this crate).
+//
+// Blend form (shader + CPU mirror below, formula-equal):
+//   mask < 0.5        -> main verbatim (non-floor pixels
+//                        are byte-identical, gated)
+//   dir               -> view ray from camera basis + uv
+//   cos_t             -> clamp(-dir.y) (floor normal +Y)
+//   F                 -> F0 + (1-F0)*(1-cos_t)^5,
+//                        F0 = mix(0.04, base_linear,
+//                                 metallic)
+//   w                 -> clamp(F * STRENGTH, 0, MAX_W)
+//   refl              -> 5-tap blur, radius
+//                        roughness * BLUR_TEXELS half-res
+//                        texels, weights 0.4 / 0.15 x4
+//   out               -> gamma-2.2 linear blend of the
+//                        presented main/reflection bytes
+//                        (both already ACES/sRGB presented
+//                        by the package fragment; blending
+//                        in presented space without the
+//                        gamma decode would double-darken
+//                        the reflection — the HDR-linear
+//                        composite is the registered
+//                        upgrade when the package draw
+//                        writes linear MRT on this path)
+// STRENGTH 2.0 is the PlayCanvas planar-intensity
+// calibration: physical F0 of welcome's dark teal metal
+// (base linear ~0.02-0.035) at the cube-base view angle
+// (cos ~0.37) gives F ~0.12, a barely-there reflection;
+// PlayCanvas's planar floor and the bob traced welcome
+// frame both show the cube reflection clearly at ~1/4
+// weight there, rising to the softbox streak at grazing
+// angles. MAX_W 0.85 keeps the floor tint present at
+// grazing instead of a perfect mirror. Both constants
+// are presentation calibration, registered here, never
+// acceptance: bob traced remains the sole truth and the
+// fast frame enters no preview/ledger/verify.
+
+use crate::camera::Mat4;
+use crate::scene_consume::{
+    read_f32, ConsumedScene, OFF_ENV, OFF_MATERIALS,
+    SCENE_MATERIAL_BYTES,
+};
+
+/// Composite descriptor bindings (set 0).
+pub const PLANAR_BINDING_UNIFORM: u32 = 0;
+pub const PLANAR_BINDING_MAIN: u32 = 1;
+pub const PLANAR_BINDING_REFLECTION: u32 = 2;
+pub const PLANAR_BINDING_MASK: u32 = 3;
+/// Composite uniform bytes: 5 vec4 (see pack below).
+pub const PLANAR_UNIFORM_BYTES: usize = 80;
+/// Reflection render scale: half resolution each axis
+/// (FAST_PIPELINE pass 3 budget).
+pub const PLANAR_REFLECTION_DIVISOR: u32 = 2;
+/// PlayCanvas planar-intensity calibration (header).
+pub const PLANAR_STRENGTH: f32 = 2.0;
+/// Grazing weight cap: floor tint never fully replaced.
+pub const PLANAR_MAX_WEIGHT: f32 = 0.85;
+/// 5-tap blur radius at roughness 1, half-res texels.
+pub const PLANAR_BLUR_TEXELS: f32 = 8.0;
+/// Presented-space blend gamma (header).
+pub const PLANAR_GAMMA: f32 = 2.2;
+/// Floor slab gates (header).
+pub const FLOOR_MAX_THICKNESS: f64 = 0.1;
+pub const FLOOR_MIN_EXTENT: f64 = 2.0;
+pub const FLOOR_MIN_METALLIC: f32 = 0.5;
+pub const FLOOR_MAX_ROUGHNESS: f32 = 0.35;
+
+#[derive(Drop, Clone, Debug)]
+pub struct PlanarFloor {
+    pub draw_index: usize,
+    pub material_index: usize,
+    pub part_name: String,
+    /// Floor plane height (bbox top), GPU Y-up metres.
+    pub plane_y: f64,
+    /// Material base colour, linear (scene uniform form).
+    pub base_linear: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub f0: [f32; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+/// Composite parameters shared by the GPU uniform and the
+/// CPU mirror (single source; pack_planar_uniform is the
+/// only lowering).
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarParams {
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub tan_half_fov: f32,
+    pub aspect: f32,
+    pub strength: f32,
+    pub f0: [f32; 3],
+    pub max_weight: f32,
+    pub blur_uv: [f32; 2],
+}
+
+fn err(msg: String) -> String {
+    format!("gpu planar floor: {}", msg)
+}
+
+fn abs_i32(v: i32) -> i32 {
+    if v < 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+fn draw_bbox(
+    consumed: &ConsumedScene,
+    draw_index: usize,
+) -> ([f64; 3], [f64; 3]) {
+    let range = consumed.draws[draw_index].range;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut i = 0usize;
+    while i < range.index_count as usize {
+        let vi = consumed.mesh.indices
+            [range.first_index as usize + i] as usize;
+        let p = consumed.mesh.vertices[vi].position;
+        let mut a = 0usize;
+        while a < 3 {
+            let v = p[a] as f64;
+            if v < lo[a] {
+                lo[a] = v;
+            }
+            if v > hi[a] {
+                hi[a] = v;
+            }
+            a += 1;
+        }
+        i += 1;
+    }
+    (lo, hi)
+}
+
+/// Identify the one reflective floor draw (header gates).
+/// Loud on zero/several candidates and on a shared floor
+/// material (the mask mutation would paint other draws).
+pub fn detect_floor(
+    consumed: &ConsumedScene,
+) -> Result<PlanarFloor, String> {
+    if consumed.camera.ortho {
+        return Err(err(String::from(
+            "ortho camera has no view-ray Fresnel form; \
+             planar floor refuses instead of approximating",
+        )));
+    }
+    if !(consumed.camera.eye.1 > 0.0) {
+        return Err(err(format!(
+            "camera eye y {} is not above the floor plane \
+             region; reflection form does not apply",
+            consumed.camera.eye.1
+        )));
+    }
+    let mut found: Option<PlanarFloor> = None;
+    let mut candidates = String::new();
+    let mut candidate_count = 0usize;
+    let mut d = 0usize;
+    while d < consumed.draws.len() {
+        let draw = &consumed.draws[d];
+        let (lo, hi) = draw_bbox(consumed, d);
+        let mat_base = OFF_MATERIALS
+            + draw.material_index * SCENE_MATERIAL_BYTES;
+        let metallic = read_f32(&consumed.scene_uniform, mat_base + 32);
+        let metallic_stated =
+            read_f32(&consumed.scene_uniform, mat_base + 36);
+        let roughness =
+            read_f32(&consumed.scene_uniform, mat_base + 40);
+        let roughness_stated =
+            read_f32(&consumed.scene_uniform, mat_base + 44);
+        let slab = hi[1] - lo[1] <= FLOOR_MAX_THICKNESS
+            && hi[0] - lo[0] >= FLOOR_MIN_EXTENT
+            && hi[2] - lo[2] >= FLOOR_MIN_EXTENT;
+        let glossy = metallic_stated > 0.0
+            && roughness_stated > 0.0
+            && metallic >= FLOOR_MIN_METALLIC
+            && roughness <= FLOOR_MAX_ROUGHNESS;
+        if slab && glossy {
+            candidate_count += 1;
+            if !candidates.is_empty() {
+                candidates.push_str(", ");
+            }
+            candidates.push_str(draw.part_name.as_str());
+            if found.is_none() {
+                let base_linear = [
+                    read_f32(&consumed.scene_uniform, mat_base),
+                    read_f32(&consumed.scene_uniform, mat_base + 4),
+                    read_f32(&consumed.scene_uniform, mat_base + 8),
+                ];
+                let mut f0 = [0.0f32; 3];
+                let mut a = 0usize;
+                while a < 3 {
+                    f0[a] = 0.04 * (1.0 - metallic)
+                        + base_linear[a] * metallic;
+                    a += 1;
+                }
+                found = Some(PlanarFloor {
+                    draw_index: d,
+                    material_index: draw.material_index,
+                    part_name: draw.part_name.clone(),
+                    plane_y: hi[1],
+                    base_linear,
+                    metallic,
+                    roughness,
+                    f0,
+                    bbox_min: lo,
+                    bbox_max: hi,
+                });
+            }
+        }
+        d += 1;
+    }
+    let floor = match found {
+        Some(f) => f,
+        None => {
+            return Err(err(format!(
+                "no reflective floor draw (thin slab + stated \
+                 metallic>={} + roughness<={}) among {} draws; \
+                 refusing to paint a reflection on a guess",
+                FLOOR_MIN_METALLIC,
+                FLOOR_MAX_ROUGHNESS,
+                consumed.draws.len()
+            )));
+        }
+    };
+    if candidate_count > 1 {
+        return Err(err(format!(
+            "several reflective floor candidates ({}); \
+             one planar reflector per frame, refusing to pick",
+            candidates
+        )));
+    }
+    if !(consumed.camera.eye.1 > floor.plane_y) {
+        return Err(err(format!(
+            "camera eye y {} not above floor plane y {}",
+            consumed.camera.eye.1, floor.plane_y
+        )));
+    }
+    // The mask mutation rewrites the floor material; a
+    // second draw sharing it would be masked as floor.
+    let mut shared = 0usize;
+    let mut i = 0usize;
+    while i < consumed.draws.len() {
+        if consumed.draws[i].material_index == floor.material_index {
+            shared += 1;
+        }
+        i += 1;
+    }
+    if shared != 1 {
+        return Err(err(format!(
+            "floor material shared by {} draws; mask \
+             producer cannot isolate the floor",
+            shared
+        )));
+    }
+    Ok(floor)
+}
+
+/// Reflection across y = plane_y as a model matrix:
+/// (x, 2*plane_y - y, z). Column-major Mat4 form.
+pub fn reflection_model(plane_y: f64) -> Mat4 {
+    let mut m = Mat4::identity();
+    m.m[5] = -1.0;
+    m.m[13] = (2.0 * plane_y) as f32;
+    m
+}
+
+fn sub3(a: (f64, f64, f64), b: (f64, f64, f64)) -> [f64; 3] {
+    [a.0 - b.0, a.1 - b.1, a.2 - b.2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3(a: [f64; 3]) -> [f64; 3] {
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if len > 0.0 {
+        [a[0] / len, a[1] / len, a[2] / len]
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn f32_3(a: [f64; 3]) -> [f32; 3] {
+    [a[0] as f32, a[1] as f32, a[2] as f32]
+}
+
+/// Camera basis in look_at convention (camera.rt):
+/// forward = normalize(target-eye), right =
+/// normalize(cross(forward, +Y)), up = cross(right,
+/// forward). Blur radius scales with roughness.
+pub fn planar_params(
+    consumed: &ConsumedScene,
+    floor: &PlanarFloor,
+    width: u32,
+    height: u32,
+    reflection_width: u32,
+    reflection_height: u32,
+) -> PlanarParams {
+    let forward = norm3(sub3(
+        consumed.camera.target,
+        consumed.camera.eye,
+    ));
+    let right = norm3(cross3(forward, [0.0, 1.0, 0.0]));
+    let up = cross3(right, forward);
+    let blur_texels = floor.roughness * PLANAR_BLUR_TEXELS;
+    PlanarParams {
+        right: f32_3(right),
+        up: f32_3(up),
+        forward: f32_3(forward),
+        tan_half_fov: ((consumed.camera.fov_deg * 0.5)
+            * crate::camera::PI
+            / 180.0)
+            .tan() as f32,
+        aspect: width as f32 / height as f32,
+        strength: PLANAR_STRENGTH,
+        f0: floor.f0,
+        max_weight: PLANAR_MAX_WEIGHT,
+        blur_uv: [
+            blur_texels / reflection_width as f32,
+            blur_texels / reflection_height as f32,
+        ],
+    }
+}
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f32) {
+    let bytes = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f32; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+/// Uniform lowering, std140 vec4s:
+///   0  right.xyz, tan_half_fov
+///   16 up.xyz, aspect
+///   32 forward.xyz, strength
+///   48 f0.rgb, max_weight
+///   64 blur_uv.xy, 0, 0
+pub fn pack_planar_uniform(params: &PlanarParams) -> Vec<u8> {
+    let mut buf = vec![0u8; PLANAR_UNIFORM_BYTES];
+    put_vec4(&mut buf, 0, [
+        params.right[0], params.right[1], params.right[2],
+        params.tan_half_fov,
+    ]);
+    put_vec4(&mut buf, 16, [
+        params.up[0], params.up[1], params.up[2], params.aspect,
+    ]);
+    put_vec4(&mut buf, 32, [
+        params.forward[0], params.forward[1], params.forward[2],
+        params.strength,
+    ]);
+    put_vec4(&mut buf, 48, [
+        params.f0[0], params.f0[1], params.f0[2],
+        params.max_weight,
+    ]);
+    put_vec4(&mut buf, 64, [
+        params.blur_uv[0], params.blur_uv[1], 0.0, 0.0,
+    ]);
+    buf
+}
+
+/// Scene uniform mutated for the mask render: floor
+/// material saturated magenta base (metallic 0 /
+/// roughness 1 stated), fog sigma zeroed so distance fog
+/// cannot wash the mask colour out, and exposure raised
+/// 6 stops so the magenta diffuse saturates (the HEAD
+/// 48B material layout has no emissive channel to paint
+/// with; other surfaces brighten but none becomes
+/// magenta-dominant unless it already was — mask_bytes
+/// also requires movement from the main frame).
+pub fn mask_uniform(
+    consumed: &ConsumedScene,
+    floor: &PlanarFloor,
+) -> Vec<u8> {
+    let mut buf = consumed.scene_uniform.clone();
+    let base = OFF_MATERIALS
+        + floor.material_index * SCENE_MATERIAL_BYTES;
+    put_vec4(&mut buf, base, [1.0, 0.0, 1.0, 1.0]);
+    put_vec4(&mut buf, base + 32, [0.0, 1.0, 1.0, 1.0]);
+    // env0: fog_sigma, sigma_stated, fog_height, stated.
+    put_f32(&mut buf, OFF_ENV, 0.0);
+    // env2 @ OFF_ENV+32: strength, stated, exposure,
+    // stated. Raise exposure 6 stops over the stated
+    // value (0 when unstated), stated flag set in the
+    // copy only (package_verify mutation form).
+    let exposure_stated =
+        read_f32(&consumed.scene_uniform, OFF_ENV + 44) > 0.0;
+    let exposure = if exposure_stated {
+        read_f32(&consumed.scene_uniform, OFF_ENV + 40)
+    } else {
+        0.0
+    };
+    put_f32(&mut buf, OFF_ENV + 40, exposure + 6.0);
+    put_f32(&mut buf, OFF_ENV + 44, 1.0);
+    buf
+}
+
+/// Floor mask RGBA bytes from main vs mask-render pixels:
+/// magenta-dominant and moved from main (header). Returns
+/// (mask bytes, floor pixel count).
+pub fn mask_bytes(
+    main: &[u8],
+    mask_render: &[u8],
+) -> Result<(Vec<u8>, usize), String> {
+    if main.len() != mask_render.len() || main.len() % 4 != 0 {
+        return Err(err(format!(
+            "mask inputs {} vs {} bytes",
+            main.len(),
+            mask_render.len()
+        )));
+    }
+    let mut out = vec![0u8; main.len()];
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < main.len() {
+        let (r, g, b) = (
+            mask_render[p] as i32,
+            mask_render[p + 1] as i32,
+            mask_render[p + 2] as i32,
+        );
+        let moved = abs_i32(r - main[p] as i32)
+            + abs_i32(g - main[p + 1] as i32)
+            + abs_i32(b - main[p + 2] as i32);
+        if r > 80 && b > 80 && r > g + 40 && b > g + 40
+            && moved > 60
+        {
+            out[p] = 255;
+            out[p + 1] = 255;
+            out[p + 2] = 255;
+            count += 1;
+        }
+        out[p + 3] = 255;
+        p += 4;
+    }
+    Ok((out, count))
+}
+
+/// Schlick weight at one uv (shader form, header).
+pub fn fresnel_weight(
+    params: &PlanarParams,
+    u: f32,
+    v: f32,
+) -> [f32; 3] {
+    let ndc_x = u * 2.0 - 1.0;
+    let ndc_y = 1.0 - v * 2.0;
+    let sx = ndc_x * params.tan_half_fov * params.aspect;
+    let sy = ndc_y * params.tan_half_fov;
+    let mut dir = [0.0f32; 3];
+    let mut a = 0usize;
+    while a < 3 {
+        dir[a] = params.forward[a]
+            + params.right[a] * sx
+            + params.up[a] * sy;
+        a += 1;
+    }
+    let len = (dir[0] * dir[0] + dir[1] * dir[1]
+        + dir[2] * dir[2])
+        .sqrt();
+    let cos_t = if len > 0.0 {
+        let c = -dir[1] / len;
+        if c < 0.0 {
+            0.0
+        } else if c > 1.0 {
+            1.0
+        } else {
+            c
+        }
+    } else {
+        0.0
+    };
+    let t = 1.0 - cos_t;
+    let fres = t * t * t * t * t;
+    let mut w = [0.0f32; 3];
+    a = 0;
+    while a < 3 {
+        let f = params.f0[a] + (1.0 - params.f0[a]) * fres;
+        let v = f * params.strength;
+        w[a] = if v < 0.0 {
+            0.0
+        } else if v > params.max_weight {
+            params.max_weight
+        } else {
+            v
+        };
+        a += 1;
+    }
+    w
+}
+
+fn clamp_index(i: i32, n: u32) -> usize {
+    if i < 0 {
+        0
+    } else if i >= n as i32 {
+        (n - 1) as usize
+    } else {
+        i as usize
+    }
+}
+
+/// Bilinear sample, clamp-to-edge (the GPU linear
+/// sampler on the reflection texture).
+fn sample_bilinear(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    u: f32,
+    v: f32,
+) -> [f32; 3] {
+    let x = u * width as f32 - 0.5;
+    let y = v * height as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let mut out = [0.0f32; 3];
+    let mut dy = 0usize;
+    while dy < 2 {
+        let yy = clamp_index(y0 + dy as i32, height);
+        let wy = if dy == 0 { 1.0 - fy } else { fy };
+        let mut dx = 0usize;
+        while dx < 2 {
+            let xx = clamp_index(x0 + dx as i32, width);
+            let wx = if dx == 0 { 1.0 - fx } else { fx };
+            let base = (yy * width as usize + xx) * 4;
+            let mut a = 0usize;
+            while a < 3 {
+                out[a] += pixels[base + a] as f32 / 255.0
+                    * wx
+                    * wy;
+                a += 1;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    out
+}
+
+fn quantize(v: f32) -> u8 {
+    let scaled = v * 255.0 + 0.5;
+    if scaled <= 0.0 {
+        0
+    } else if scaled >= 255.0 {
+        255
+    } else {
+        scaled.floor() as u8
+    }
+}
+
+/// CPU mirror of the composite fragment (formula-equal;
+/// the GPU readback is judged against this, ssr_pass
+/// form). Non-floor pixels pass through verbatim.
+pub fn cpu_composite(
+    main: &[u8],
+    reflection: &[u8],
+    reflection_width: u32,
+    reflection_height: u32,
+    mask: &[u8],
+    params: &PlanarParams,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut out = main.to_vec();
+    let mut y = 0u32;
+    while y < height {
+        let v = (y as f32 + 0.5) / height as f32;
+        let mut x = 0u32;
+        while x < width {
+            let p = ((y * width + x) * 4) as usize;
+            if mask[p] >= 128 {
+                let u = (x as f32 + 0.5) / width as f32;
+                let w = fresnel_weight(params, u, v);
+                let center = sample_bilinear(
+                    reflection,
+                    reflection_width,
+                    reflection_height,
+                    u,
+                    v,
+                );
+                let taps = [
+                    sample_bilinear(
+                        reflection,
+                        reflection_width,
+                        reflection_height,
+                        u + params.blur_uv[0],
+                        v,
+                    ),
+                    sample_bilinear(
+                        reflection,
+                        reflection_width,
+                        reflection_height,
+                        u - params.blur_uv[0],
+                        v,
+                    ),
+                    sample_bilinear(
+                        reflection,
+                        reflection_width,
+                        reflection_height,
+                        u,
+                        v + params.blur_uv[1],
+                    ),
+                    sample_bilinear(
+                        reflection,
+                        reflection_width,
+                        reflection_height,
+                        u,
+                        v - params.blur_uv[1],
+                    ),
+                ];
+                let mut a = 0usize;
+                while a < 3 {
+                    let refl = center[a] * 0.4
+                        + (taps[0][a] + taps[1][a]
+                            + taps[2][a] + taps[3][a])
+                            * 0.15;
+                    let lin_main = (main[p + a] as f32 / 255.0)
+                        .powf(PLANAR_GAMMA);
+                    let lin_refl = refl.powf(PLANAR_GAMMA);
+                    let blended = lin_main * (1.0 - w[a])
+                        + lin_refl * w[a];
+                    out[p + a] =
+                        quantize(blended.powf(1.0 / PLANAR_GAMMA));
+                    a += 1;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarMetrics {
+    pub floor_pixels: usize,
+    pub total_pixels: usize,
+    pub floor_fraction: f64,
+    /// Floor pixels whose colour moved at all.
+    pub changed_floor: usize,
+    /// Mean per-channel |out-main| over floor pixels, bytes.
+    pub mean_delta_floor: f64,
+    /// Floor pixels with any channel delta >= 2 bytes
+    /// (visible reflection structure, not 1-byte dither).
+    pub delta_ge2_floor: usize,
+    /// Non-floor pixels that moved (gate: exactly 0).
+    pub nonfloor_changed: usize,
+    /// GPU vs CPU mirror mean per-channel error, bytes.
+    pub mirror_mean_err: f64,
+    /// Pixels with any channel error > 3 bytes vs mirror.
+    pub mirror_bad_pixels: usize,
+    /// Mean rgb of the output over floor pixels, bytes.
+    pub floor_mean_rgb: [f64; 3],
+    /// Mean rgb of main over floor pixels, bytes.
+    pub main_floor_mean_rgb: [f64; 3],
+    /// Horizontal neighbour mean |diff| over floor rows,
+    /// output vs main: structure the reflection adds,
+    /// reported (noise itself is gated by byte-identical
+    /// rerun + mirror error, not by smoothness).
+    pub neighbour_diff_out: f64,
+    pub neighbour_diff_main: f64,
+}
+
+/// Judge a composite readback against main + mask + CPU
+/// mirror. Gates are separation/exactness, not taste:
+/// floor present but not the whole frame, reflection
+/// really moved floor pixels in bulk, non-floor pixels
+/// untouched, GPU matches the mirror formula.
+pub fn verify_planar(
+    main: &[u8],
+    out: &[u8],
+    mask: &[u8],
+    mirror: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<PlanarMetrics, String> {
+    let total = (width * height) as usize;
+    if main.len() != total * 4
+        || out.len() != total * 4
+        || mask.len() != total * 4
+        || mirror.len() != total * 4
+    {
+        return Err(err(format!(
+            "verify inputs {} {} {} {} vs {}x{}",
+            main.len(),
+            out.len(),
+            mask.len(),
+            mirror.len(),
+            width,
+            height
+        )));
+    }
+    let mut m = PlanarMetrics {
+        floor_pixels: 0,
+        total_pixels: total,
+        floor_fraction: 0.0,
+        changed_floor: 0,
+        mean_delta_floor: 0.0,
+        delta_ge2_floor: 0,
+        nonfloor_changed: 0,
+        mirror_mean_err: 0.0,
+        mirror_bad_pixels: 0,
+        floor_mean_rgb: [0.0; 3],
+        main_floor_mean_rgb: [0.0; 3],
+        neighbour_diff_out: 0.0,
+        neighbour_diff_main: 0.0,
+    };
+    let mut delta_sum = 0.0f64;
+    let mut err_sum = 0.0f64;
+    let mut p = 0usize;
+    while p < total {
+        let base = p * 4;
+        let is_floor = mask[base] >= 128;
+        let mut moved = false;
+        let mut moved_ge2 = false;
+        let mut bad = false;
+        let mut a = 0usize;
+        while a < 3 {
+            let d = abs_i32(out[base + a] as i32 - main[base + a] as i32);
+            if d > 0 {
+                moved = true;
+            }
+            if d >= 2 {
+                moved_ge2 = true;
+            }
+            if is_floor {
+                delta_sum += d as f64;
+                m.floor_mean_rgb[a] += out[base + a] as f64;
+                m.main_floor_mean_rgb[a] +=
+                    main[base + a] as f64;
+            }
+            let e = abs_i32(out[base + a] as i32 - mirror[base + a] as i32);
+            err_sum += e as f64;
+            if e > 3 {
+                bad = true;
+            }
+            a += 1;
+        }
+        if is_floor {
+            m.floor_pixels += 1;
+            if moved {
+                m.changed_floor += 1;
+            }
+            if moved_ge2 {
+                m.delta_ge2_floor += 1;
+            }
+        } else if moved {
+            m.nonfloor_changed += 1;
+        }
+        if bad {
+            m.mirror_bad_pixels += 1;
+        }
+        p += 1;
+    }
+    if m.floor_pixels == 0 {
+        return Err(err(String::from(
+            "mask has no floor pixels; reflection would \
+             paint nothing",
+        )));
+    }
+    m.floor_fraction =
+        m.floor_pixels as f64 / total as f64;
+    m.mean_delta_floor =
+        delta_sum / (m.floor_pixels * 3) as f64;
+    m.mirror_mean_err = err_sum / (total * 3) as f64;
+    let mut a = 0usize;
+    while a < 3 {
+        m.floor_mean_rgb[a] /= m.floor_pixels as f64;
+        m.main_floor_mean_rgb[a] /= m.floor_pixels as f64;
+        a += 1;
+    }
+    // Neighbour structure over floor pixel pairs.
+    let mut nd_out = 0.0f64;
+    let mut nd_main = 0.0f64;
+    let mut nd_count = 0usize;
+    let mut y = 0u32;
+    while y < height {
+        let mut x = 0u32;
+        while x + 1 < width {
+            let base = ((y * width + x) * 4) as usize;
+            if mask[base] >= 128 && mask[base + 4] >= 128 {
+                let mut c = 0usize;
+                while c < 3 {
+                    nd_out += abs_i32(out[base + 4 + c] as i32 - out[base + c] as i32) as f64;
+                    nd_main += abs_i32(main[base + 4 + c] as i32 - main[base + c] as i32) as f64;
+                    c += 1;
+                }
+                nd_count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if nd_count > 0 {
+        m.neighbour_diff_out =
+            nd_out / (nd_count * 3) as f64;
+        m.neighbour_diff_main =
+            nd_main / (nd_count * 3) as f64;
+    }
+    if !(m.floor_fraction > 0.02 && m.floor_fraction < 0.9) {
+        return Err(err(format!(
+            "floor fraction {:.4} outside (0.02, 0.9); \
+             mask or camera form is wrong",
+            m.floor_fraction
+        )));
+    }
+    if m.nonfloor_changed != 0 {
+        return Err(err(format!(
+            "{} non-floor pixels moved; composite must \
+             pass main verbatim outside the mask",
+            m.nonfloor_changed
+        )));
+    }
+    // Mean-delta floor is 0.25B, not 1B: welcome's fast
+    // main frame is near-black under the current package
+    // exposure calibration (area-light point-form atten +
+    // fog-calibrated trim; cube front byte ~4 vs bob
+    // traced ~135, registered residual in
+    // docs/FAST_PIPELINE.md), so a correct reflection of
+    // that frame moves floor pixels by ~0.5B mean. The
+    // bulk gates are changed fraction + delta>=2 structure
+    // pixels; a missing reflection still fails all three.
+    if m.changed_floor * 2 <= m.floor_pixels
+        || !(m.mean_delta_floor > 0.25)
+        || m.delta_ge2_floor * 20 <= m.floor_pixels
+    {
+        return Err(err(format!(
+            "reflection moved only {}/{} floor pixels \
+             (mean delta {:.3}B, delta>=2 {}); floor \
+             reflection not proven",
+            m.changed_floor,
+            m.floor_pixels,
+            m.mean_delta_floor,
+            m.delta_ge2_floor
+        )));
+    }
+    if !(m.mirror_mean_err <= 0.25)
+        || m.mirror_bad_pixels * 100 > total
+    {
+        return Err(err(format!(
+            "GPU composite vs CPU mirror mean err {:.3}B, \
+             bad pixels {}/{}; shader/mirror drift",
+            m.mirror_mean_err, m.mirror_bad_pixels, total
+        )));
+    }
+    Ok(m)
+}

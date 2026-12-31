@@ -34,7 +34,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | 桶 | 例数 | 例 | 去光追形态 | 状态 |
 |---|---|---|---|---|
 | fog-inscatter | 5 | volumetric_fog, fog, fog_volumes, scrolling_fog, playcanvas_volumetric_fog_shafts | 确定性步进+屏幕空间 raymarch（FOG_CHANNEL 定版） | GPU 探针/场景包深度/per-light quad/反射段已真跑（线1/2/7）；shadow atlas 生产者、双边上采样、场景合成进 fast 帧未落 |
-| reflection | 7 | ssr, reflection_probes, pccm, rotate_environment_map, playcanvas_welcome, playcanvas_car, solari_reflections | SSR 屏幕空间 raymarch + planar 反射相机 + probe cubemap | SSR GPU pass 已真跑（线3，hb_gpu ssr_*，--ssr 探针）；planar/probe 未落 |
+| reflection | 7 | ssr, reflection_probes, pccm, rotate_environment_map, playcanvas_welcome, playcanvas_car, solari_reflections | SSR 屏幕空间 raymarch + planar 反射相机 + probe cubemap | SSR GPU pass 已真跑（线3，hb_gpu ssr_*，--ssr 探针）；planar 地板已真跑接 welcome 场景包（线3，§7）；probe 未落 |
 | fast-denoise-artifact | 3 | pan_orbit_camera_cad, pan_orbit_camera_custom_input_plugin, skybox | fast 绘制内 denoise 伪影（白方块/暗三角），非缺效果 | blocked：bob fast 内部，无仓内开关；GPU fast 路径自有 AA（TAA/FXAA）绕开 |
 | shadow | 2 | shadow_caster_receiver, light_textures | shadow atlas + PCF（PlayCanvas 软盒 PCF5 形） | atlas 采样契约已落（fog 线）；atlas 生产者（阴影渲染 pass）未落；gobo alpha 贴图进 atlas 未落 |
 | ao | 1 | ssao | 屏幕空间 AO（半分辨率+双边上采样） | 半分辨率 AO GPU 真跑（线8，§6）；双边上采样/场景 G-buffer 生产者未落 |
@@ -52,7 +52,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 |---|---|---|---|---|
 | 1 | shadow atlas | 每灯 slot 渲染深度，PCF/螺旋单 tap 采样 | atlas | 采样契约落、生产者未落 |
 | 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑（解析雾标志清零形） |
-| 3 | planar 反射 | 反射相机重渲镜面面（welcome/car 地面） | 半 | 未落（两例 fast 重做口径/残余/PlayCanvas 差异台账见 PLAYCANVAS_FAST_REDO.md） |
+| 3 | planar 反射 | 镜像几何重渲 + Fresnel composite（welcome/car 地面） | 半 | GPU 真跑接 welcome 场景包（线3，§7）：镜像 MVP 半分辨率重渲、mask、5-tap roughness blur、复跑逐字节一致；car 未接（两例台账见 PLAYCANVAS_FAST_REDO.md） |
 | 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | GPU pass 真跑（线3）：32 步+4 二分精修、thickness 拒穿、edge fade、Schlick Fresnel、5-tap roughness blur、env 回退，SwiftShader 854x480 三案例（wall-hit/sky-env/thin-reject）mirror mean err 0.000B、wall bad px 23、复跑逐字节一致；探针 G-buffer 为 CPU 上传，场景包 depth/normal 生产者链入未落，半分辨率/mask 调度未落 |
 | 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
 | 6 | 雾 raymarch | 主 pass + per-light quad + 独立 composite（FOG_CHANNEL §5） | 半 | GPU 探针链落，场景合成残余见 FOG_CHANNEL §13 |
@@ -114,8 +114,8 @@ jitter（IGN/黄金比轮换），同输入同输出可探针。
   十字近似非 mip 链、半分辨率/mask 调度未落、
   refine 在 loop 后一次（CPU loop 内精修失败续 march，
   GPU 回退 env，登记偏差，mirror 门钉净效应）。
-- planar 反射相机、probe cubemap、SSAO 上采样与场景
-  G-buffer 生产者（§6）、SSS wrap、
+- planar 反射地板已落（§7）；probe cubemap、SSAO
+  上采样与场景 G-buffer 生产者（§6）、SSS wrap、
   LTC area 高光、TAA/FXAA 执行、shadow atlas 生产者
   均未落（清单 §2 逐项状态）。
 - bob fast 内 denoise 伪影 3 例无仓内开关，靠 GPU
@@ -154,3 +154,74 @@ texel，门 mean≤0.05B + over2≤16 + max≤16B 登记）。
 可复用）；AO 合成进 fast 帧（乘 ambient）未落；
 真 GPU 帧时未验。bob traced 唯一验收真相不变，
 GPU/fast 帧永不进 preview/台账。
+
+## 7. Planar 反射地板切片（线3，2026-12-31）
+
+形态（PlayCanvas welcome 原版即 planar，SSR 留非平面
+反射面）：场景包主绘制全分辨率 → 地板 mask 绘制
+（地板材质 magenta base + 曝光 +6 档 mutation，探针形
+生产者）→ 镜像几何半分辨率重渲（MVP=P·V·M，M 为地板
+平面反射，model 槽保持 identity 使 fragment 着色是
+未镜像点的自身着色，cull NONE、地板 draw 剔除）→
+GPU composite（`hb_gpu_probe --scene-package X.json
+--planar-floor`，crates/hb_gpu/src/planar_floor*.rt，
+手 SPIR-V 759w）：mask 内 Schlick Fresnel（真视线
+cos、F0=mix(0.04, base_linear, metallic)、strength
+2.0 PlayCanvas planar 强度校准、权重 cap 0.85）+
+5-tap roughness blur（半径 roughness×8 半分辨率
+texel）+ gamma-2.2 线性混合；mask 外逐字节直通。
+地板识别几何+材质双门（薄板 + stated metallic≥0.5
++ roughness≤0.35，恰一个候选），零/多候选大声失败，
+不按名字猜。无 Monte Carlo、无 RNG、无时序状态：
+干净/无噪口径 = composite 复跑逐字节一致 + CPU
+mirror 误差门。
+
+SwiftShader 854×480 真跑（welcome 场景包，口径见下）：
+地板 part floor plane_y 0、metallic 0.9、roughness
+0.06、F0 (0.021,0.031,0.035)；mask 地板像素
+201,782/409,920（49.22%）；反射 427×240、17 draws；
+composite 后地板 changed 160,893/201,782（79.7%）、
+mean delta 0.55B、delta≥2B 结构像素 29,338
+（14.5%）、地板 mean rgb (0.7,0.3,0.8) vs 主帧
+(0.0,0.1,0.0)、非地板移动 0、CPU mirror mean err
+0.000B / bad 0、复跑逐字节一致、邻域差 out 0.02B
+vs main 0.00B。提亮目检反射结构正确（镜像立方 +
+logo chevron + 软盒倒影）。负向：无 ICD BLOCKED
+exit 3；--planar-floor 无场景包 / 与 --fog 同用
+exit 2；无反射地板包（floor metallic 改 0）大声
+失败 exit 1。SSR 回归 ok；selftest 584（planar +26）。
+
+welcome 包口径（如实登记，不冒充全量包）：HEAD 的
+gpu-scene-export 对 welcome 全量工程大声拒绝——
+rig/clip（yaw turn 无包面）、clearcoat、emissive/
+emission、texture、area 灯非方形（size 一维）均无
+包面（emissive/texture/sizeY 他线在途）。量化包为
+build/ 内派生工程导出：几何/相机/灯位/地板材质
+metallic-roughness 原样，剥 rig/clip（静态 bind
+pose）、clearcoat、emissive（logo/软盒只剩 base
+色）、gradient texture（body base 取渐变中调
+0.96,0.48,0.24）、area 尺寸等面积方形化。派生包
+不进仓；全量 welcome 包待导出面补齐后同命令复跑。
+
+同节修复真 bug：scene_consume 材质步长 48B 与
+package fragment 材质结构 64B（含 emissive 槽）
+不一致，material≥1 在 shader 里读错位（welcome
+地板读到零区、body emissive 槽读到 logo base 变
+灰白）。步长改 64B、uniform 5216B（与他线在途
+emissive 通道改动同值）。
+
+残余：主帧近黑是既有包着色校准问题非反射问题——
+area 灯 point 形衰减（rect 应约 4×）+ fog 校准
+exposure trim 0.087，welcome 立方正面字节约 4 vs
+bob traced 约 135，反射因此数值真但视觉弱；重校准
+归 HDR/灯光线，不在本节偷改。mask 是 mutation
+绘制非 MRT material-id；主/mask/反射经回读+上传进
+composite，非 render-target 直绑；无 oblique clip
+平面（平面下几何会漏入反射纹理，welcome 无此
+几何）；混合在 gamma-2.2 呈现空间非 HDR 线性；
+--fog 与 --planar-floor 未合链（互斥大声失败）；
+car 地板未接（同命令待 car 包验证）；普通
+--scene-package welcome 帧 verify 门仍失败（暗场景
+clear/mutation 判据，planar 路径自有 verify）。
+bob traced 唯一验收真相不变，fast 帧永不进
+preview/台账/verify。
