@@ -381,6 +381,25 @@ per-material useSkybox=false 无包面；area 补偿灯回收
 bob traced 唯一验收真相不变，fast 帧永不进
 preview/台账/verify。
 
+### §9 修订（线3 car env pass，2026-12-31）
+
+上文 v1 studio 校准结论已被 car 量化推翻：stated
+2.6+roomBox 只抬红漆 +4B（mean 41.69 vs traced
+52.75），studio 辐射低约 4×。修订（详
+[FAST_CAR_ENV.md](FAST_CAR_ENV.md)）：studio 分布
+v2 atlas 形展厅（暖 horizon 带/双 panel/条灯，
+lobe 展宽）+ clearcoat env 瓣（cc_w 派生权重
+spec_on 门控）+ **未声明 env 改关**（mode 0
+intensity 0；v2 辐射默认开会灌爆未声明室内场景，
+fog hall 120.78 vs traced 73.35）。car stated
+2.6+box planar-main：mean 41.69→49.05、地板带
+18.60→29.80、paintR 49.7→61.4、PSNR
+14.48→14.63（traced 52.75/38.87/90.9，未达标
+登记）；env0 与改前逐字节一致；welcome env0.25
+橙倒影 562px gate 过；fog 未声明默认 = env0。
+SPIR-V 由 committed patcher tools/env_studio_patch.ml
+双 fragment 同 patch（4165/3898 words）。
+
 ## 10. car planar 反射质量（线5，2026-12-31）
 
 对象：car 双 slab planar_main（§3 pass 3）的三项质量
