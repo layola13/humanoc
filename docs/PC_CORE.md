@@ -1,11 +1,14 @@
 # PC_CORE — PlayCanvas core 底层台账（线1）
 
 2026-12-31，playcanvas 分支。对象：playcanvas/engine
-`src/core/math/*` + `src/core/{hash,guid}.js`（本地只读参考
-`~/workspace/refs/playcanvas`，MIT，PlayCanvas contributors；
-只学算法/接口组织，Rattle 重实现，不抄资产）。
-落地：`crates/hb_pc_core/src/{lib,scalar,vec,quat,mat4,color,
-curve,random,types,selftest}.rt`（2557 行，单文件 ≤446 行）。
+`src/core/math/*` + `src/core/shape/*` + `src/core/*.js`
+纯逻辑面（本地只读参考 `~/workspace/refs/playcanvas`，
+MIT，PlayCanvas contributors；只学算法/接口组织，
+Rattle 重实现，不抄资产）。深化轮（线1）逐模块补齐
+mat3/packing/kernel/event/tags/collections/path/uri/
+string/constants/shape。
+落地：`crates/hb_pc_core/src/*.rt`（6874 行，单文件
+≤753 行，selftest 按域拆三文件）。
 bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 不产帧，fast 帧不进 preview/台账的规矩不受影响。
 
@@ -60,6 +63,7 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 | path.js/uri.js | path_uri.rt | path_join（'/' 开头节丢弃前文怪癖）/normalize（'..' token 算法含 "/a/.."→""、多余 '..' 保留）/split/basename/directory/extension（剥 '?' 不剥 '#'）/is_relative/extract；Uri parse（RFC2396 切分）/to_string/get_query（整串先解码、'=' 截断、畸形 % loud None）/set_query（encodeURIComponent）/create_uri（冲突 loud None）+ percent_encode/decode |
 | string.js | text.rt | string_format（{i} 仅首替换）、get_code_point（UTF-16 索引语义，代理对内索引返低代理）/get_code_points/get_symbols（旗帜对/肤色/变体/变音/ZWJ 不拆）、from_code_points（非法标量 loud None）、ASCII 常量 |
 | constants.js/math/constants.js | constants.rt | TRACEID_* 26 个字符串逐字 + ALL_TRACE_IDS 枚举、CURVE_* 码 0/1/4/5 |
+| shape/{ray,plane,bounding-sphere,bounding-box,oriented-box,frustum,tri}.js | shape.rt | Ray/Plane（线段/射线求交、平行不交）/BoundingSphere（严格 contains、内含出射点、非单位方向 overshoot 怪癖保留）/BoundingBox（union、inclusive contains、closest、slab 求交+fast SAT、transformed Aabb、compute 顶点、expand、sphere 距离）/OrientedBox（try_new 奇异 loud）/Frustum（Gribb-Hartmann、平面序 R L B T F N、contains_point 严格/contains_sphere 0-1-2/contains_aabb、add 角点外推）/Tri（Möller–Trumbore 双面）；求交点 Option<Vec3> |
 | tags.js/tags-cache.js | tags.rt | Tags 有序去重集 add/remove/clear（返 changed，add/remove 逐 tag 事件+change，空 clear 静默）、has_query（OR 组/AND 组）/has_any/has_all、list/size、事件订阅委托内嵌 EventHandler、drain_events 队列（顺序/payload 同上游同步 fire，派发推迟到 drain 点，登记）；TagsCache u64 item 索引 add/remove/add_item/remove_item/find（AND 组最小表优先、去重、缺 tag 组跳过；item tags 为快照，登记） |
 
 ## 未抄（登记，不冒充）
@@ -88,9 +92,10 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 
 独立探针（/tmp，不进仓）：rattle `--unproved` + 预编译
 std（build/rattle-std .rti 根）编译 hb_pc_core + 探针
-main 调用 `selftest::run_all()`，**89 项检查全过**
-（exit 89 = 检查数；深化前基线 42；selftest 按 1000 行
-规则拆 selftest.rt + selftest_systems.rt）。探针含负向项：奇异/零缩放矩阵
+main 调用 `selftest::run_all()`，**108 项检查全过**
+（exit 108 = 检查数；深化前基线 42；selftest 按 1000 行
+规则拆 selftest/selftest_systems/selftest_shape）。
+探针含负向项：奇异/零缩放矩阵
 invert 为 None、非法 hex 四形拒绝、未知 curve code、
 零向量 try_normalize/try_invert 拒绝、NaN clamp 不掩盖、
 guid 非法形拒绝。已知点锚：yaw90 FORWARD→LEFT、
