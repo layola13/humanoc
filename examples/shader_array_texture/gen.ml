@@ -342,45 +342,99 @@ let write_all label =
     !ex_id !ex_name !ex_name !ex_camera;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_lights;
   List.iter (fun l -> Printf.fprintf oc "%s\n" l) !ex_extra;
-  List.iter (fun (name, preset, (r,g,b), _p) ->
+  List.iteri (fun i (name, preset, (r,g,b), _p) ->
     Printf.fprintf oc "part=%s:%s.glb:%s:%.4g,%.4g,%.4g\n"
-      name name preset r g b) ps;
-  Printf.fprintf oc "texture=cube_1;file=array_texture.png;tscale=1;uv=true\n";
+      name name preset r g b;
+    let x = i - 5 in
+    let tag = ((x mod 4) + 4) mod 4 in
+    Printf.fprintf oc "texture=%s;file=array_layer%d.png;tscale=1;uv=true\n"
+      name tag) ps;
   close_out oc;
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 
 let () =
   ex_name := "shader_array_texture"; ex_id := 702;
-  ex_camera := "2.6,-7.8,4.2:0.5,0,0:45";
-  ex_lights := [ "light=sun:-0.55,0.18,-0.37:1,1,1:3.5" ];
+  ex_camera := "5,-5,5:1.5,0,0:45";
+  ex_lights := [ "light=sun:-0.8,0.27,-0.53:1,1,1:3.5" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.35" ];
-  ex_header := "# Bevy examples/shader/array_texture.rs (MIT/Apache upstream), humanoc form:\n# 11 cubes x=-4.5..5.5, directional light, camera (5,5,5)->(1.5,0,0);\n# texture_2d_array of 4 layers selected per cube by MeshTag (x mod 4),\n# tags cycling every 1.5 s. Layers baked as 4 face-tile patterns\n# (red checker / green stripes / blue diagonal / yellow cross) at t=0.\n# BLOCKED: bob has NO texture_2d_array/MeshTag/sampler/shader surface;\n# array_texture.png not copied, pattern texels are equivalent\n# visualisation only, tag cycling is a static snapshot.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_array_texture/shader_array_texture.humanoc \\\n#     --out build/examples/shader_array_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_array_texture.gif\n"
+  ex_header := "# Bevy examples/shader/array_texture.rs (MIT/Apache upstream), humanoc form:\n# 11 cubes x=-4.5..5.5, directional light, camera (5,5,5)->(1.5,0,0);\n# texture_2d_array of 4 layers selected per cube by MeshTag (x mod 4),\n# tags cycling every 1.5 s. Line5 residual redo 2026-12-31:\n# true array_texture.png (pinned fetch size+md5, never\n# committed) split by gen.ml into its 4 true layers\n# (grass/earth/snow/sand) and bound per cube by tag at t=0;\n# camera/sun back to upstream (5,5,5)->(1.5,0,0), light\n# from (3,2,1). BLOCKED: bob has NO texture_2d_array/\n# MeshTag/sampler/shader surface; layer selection is baked\n# per cube, tag cycling is a static snapshot.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_array_texture/shader_array_texture.humanoc \\\n#     --out build/examples/shader_array_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_array_texture.gif\n";;
 
-let layer_pattern layer u v =
-  let i = int_of_float (u *. 6.) and j = int_of_float (v *. 6.) in
-  let (base, alt) = match layer with
-    | 0 -> ((0.85,0.15,0.15), (0.95,0.9,0.85))
-    | 1 -> ((0.15,0.75,0.25), (0.05,0.25,0.1))
-    | 2 -> ((0.2,0.4,0.95), (0.85,0.9,1.))
-    | _ -> ((0.95,0.8,0.15), (0.25,0.2,0.05)) in
-  let on = match layer with
-    | 0 -> (i + j) mod 2 = 0
-    | 1 -> j mod 2 = 0
-    | 2 -> (i - j) mod 3 = 0
-    | _ -> i = 2 || i = 3 || j = 2 || j = 3 in
-  Some ("plastic", if on then base else alt)
+(* Line5 residual redo 2026-12-31: true upstream
+   array_texture.png (250x1000 RGB, pinned fetch size+md5,
+   never committed) split into its 4 true 250x250 layers
+   (grass/earth/snow/sand, ImageArrayLayout RowCount 4);
+   derived layer PNGs are gitignored, regenerated here.
+   .wesl shader / texture_2d_array / MeshTag still blocked:
+   layer selection is baked per cube at t=0. *)
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
+let split_layers () =
+  Bevy_asset.fetch "assets/textures"
+    [("array_texture.png", 470956,
+      "b7174c1b3782c0a780916e10dabde490")];
+  let s = Png_palette.read_file "array_texture.png" in
+  let w = ref 0 and h = ref 0 in
+  let idat = Buffer.create 65536 in
+  let pos = ref 8 in
+  while !pos + 8 <= String.length s do
+    let len = Png_palette.be32 s !pos in
+    let typ = String.sub s (!pos + 4) 4 in
+    let data = String.sub s (!pos + 8) len in
+    (match typ with
+     | "IHDR" ->
+         w := Png_palette.be32 data 0;
+         h := Png_palette.be32 data 4;
+         if Char.code data.[8] <> 8 || Char.code data.[9] <> 2
+            || Char.code data.[12] <> 0 then
+           failwith "array_texture.png: want RGB8 non-interlaced"
+     | "IDAT" -> Buffer.add_string idat data
+     | _ -> ());
+    pos := !pos + 12 + len
+  done;
+  if !w <> 250 || !h <> 1000 then
+    failwith "array_texture.png: want 250x1000 (4 layers)";
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let stride = !w * 3 in
+  let img = Bytes.make (!h * stride) '\000' in
+  let prev = ref (Bytes.make stride '\000') in
+  for y = 0 to !h - 1 do
+    let off = y * (stride + 1) in
+    let filter = Char.code raw.[off] in
+    let row = Bytes.of_string (String.sub raw (off + 1) stride) in
+    for x = 0 to stride - 1 do
+      let a = if x < 3 then 0 else Char.code (Bytes.get row (x - 3)) in
+      let b = Char.code (Bytes.get !prev x) in
+      let c = if x < 3 then 0
+        else Char.code (Bytes.get !prev (x - 3)) in
+      let v = Char.code (Bytes.get row x) in
+      let r = match filter with
+        | 0 -> v | 1 -> v + a | 2 -> v + b
+        | 3 -> v + (a + b) / 2
+        | 4 ->
+            let p = a + b - c in
+            let pa = abs (p - a) and pb = abs (p - b)
+            and pc = abs (p - c) in
+            v + (if pa <= pb && pa <= pc then a
+                 else if pb <= pc then b else c)
+        | _ -> failwith "array_texture.png: bad filter" in
+      Bytes.set row x (Char.chr (r land 0xFF))
+    done;
+    prev := row;
+    Bytes.blit row 0 img (y * stride) stride
+  done;
+  for layer = 0 to 3 do
+    let out = Bytes.sub img (layer * 250 * stride) (250 * stride) in
+    Png_palette.write_png_rgb8
+      (Printf.sprintf "array_layer%d.png" layer) 250 250
+      (Bytes.to_string out)
+  done;
+  print_endline "shader_array_texture: 4 true layers split"
 
 let () =
+  split_layers ();
   for x = -5 to 5 do
     let cx = float x +. 0.5 in
-    let tag = ((x mod 4) + 4) mod 4 in
-    col "matte" 0.25 0.25 0.28; box "cube" (cx,0.,0.) (1.,1.,1.);
-    face_tiles (cx,0.,0.) 1. 4 `Front (layer_pattern tag);
-    face_tiles (cx,0.,0.) 1. 4 `Top (layer_pattern tag)
+    col "matte" 1. 1. 1.; box "cube" (cx,0.,0.) (1.,1.,1.)
   done;
   write_all "shader_array_texture"
-;;
-(* 2026-12-30 asset audit C: true upstream texture(s), pinned fetch, never committed; .wesl shader still blocked. *)
-#use "../../tools/bevy_asset.ml";;
-let () = Bevy_asset.fetch "assets/textures" [("array_texture.png", 470956, "b7174c1b3782c0a780916e10dabde490")]
