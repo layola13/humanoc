@@ -775,34 +775,48 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   rm_rf staging;
   mkdir_p staging;
   write_file (Filename.concat staging "mount.pipe") pipe_text;
+  (* Stage each distinct source file once: container parts
+     share one GLB (playcanvas_anti_aliasing house = 716
+     parts over one 70MB file; per-part read+copy was
+     ~100GB of IO). Existence still checks per part. *)
+  let staged_files = Hashtbl.create 64 in
+  let stage_once file =
+    if not (Hashtbl.mem staged_files file) then begin
+      Hashtbl.add staged_files file ();
+      let src = Filename.concat project_dir file in
+      let dst = Filename.concat staging file in
+      mkdir_p (Filename.dirname dst);
+      copy_file src dst
+    end
+  in
   List.iter
     (fun (name, file, _gltf, _comp) ->
        let src = Filename.concat project_dir file in
        if not (file_exists src) then
          fail 1 "part %s: source file not found: %s" name src;
-       (* Legacy .obj loads loudly; .glb must be binary glTF. *)
-       if Filename.check_suffix file ".obj" then
-         prerr_endline
-           ("humanoc: warning: part " ^ name ^ " uses legacy OBJ ("
-            ^ file ^ "); default is GLB, migrate gen.ml to \
-               tools/glb.ml")
-       else if Filename.check_suffix file ".glb" then begin
-         let head = read_file src in
-         if String.length head < 12 || String.sub head 0 4 <> "glTF" then
-           fail 1 "part %s: not a binary glTF (GLB) file: %s" name src
+       if not (Hashtbl.mem staged_files file) then begin
+         (* Legacy .obj loads loudly; .glb must be binary glTF. *)
+         if Filename.check_suffix file ".obj" then
+           prerr_endline
+             ("humanoc: warning: part " ^ name ^ " uses legacy OBJ ("
+              ^ file ^ "); default is GLB, migrate gen.ml to \
+                 tools/glb.ml")
+         else if Filename.check_suffix file ".glb" then begin
+           let ic = open_in_bin src in
+           let head = really_input_string ic (min 12 (in_channel_length ic)) in
+           close_in ic;
+           if String.length head < 12 || String.sub head 0 4 <> "glTF" then
+             fail 1 "part %s: not a binary glTF (GLB) file: %s" name src
+         end
        end;
-       let dst = Filename.concat staging file in
-       mkdir_p (Filename.dirname dst);
-       copy_file src dst)
+       stage_once file)
     parts;
   List.iter
     (fun file ->
        let src = Filename.concat project_dir file in
        if not (file_exists src) then
          fail 1 "asset source file not found: %s" src;
-       let dst = Filename.concat staging file in
-       mkdir_p (Filename.dirname dst);
-       copy_file src dst)
+       stage_once file)
     assets;
   let code, bob_json, err =
     run_capture ~cwd:staging

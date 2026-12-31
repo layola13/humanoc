@@ -17,7 +17,7 @@
 | 上游例 | 文件 | 行 | humanoc 落点 | 状态 |
 |---|---:|---:|---|---|
 | camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
-| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 线6认领建第4例（2026-12-31，与线7第5例 taa 不同例；pbr-house/playcanvas-cube 真 GLB pinned fetch 校验不进仓，TAA/SMAA 形态有） |
+| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6 第4例 2026-12-31） |
 | camera-frame/auto-exposure | 4 | 464 | — | 未映射 |
 | camera-frame/custom-compose-shader | 4 | 341 | — | 未映射 |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
@@ -37,12 +37,11 @@
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表） |
 
-已建例 4/20，未映射 16/20（另 volumetric-fog 两例仅
-crate 形态面，不算建例；线6第4例 anti-aliasing 已认领
-在建）。已建例是形态重建（main.rt +
+已建例 5/20，未映射 15/20（另 volumetric-fog 两例仅
+crate 形态面，不算建例）。已建例是形态重建（main.rt +
 gen.ml + .humanoc），不是上游 example.mjs 抄码；其中
-四例均已真接 hb_pc_* 校验/声明面（Extract 等价
-56/246/20/20 语义行）；相似度/
+五例均已真接 hb_pc_* 校验/声明面（Extract 等价
+56/246/20/20/831 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -166,12 +165,48 @@ blocked；待协调者整合：build_example.ml pc_example
 名单加 playcanvas_taa（线7 未碰共享文件，本地按同
 规格手动编译验证）+ preview 画廊行。
 
+## anti-aliasing（camera-frame/anti-aliasing → examples/playcanvas_anti_aliasing）
+
+上游：example.mjs 365 行。humanoc：main.rt 677 +
+gen.ml 677 + .humanoc 886 行（线6 第4例，2026-12-31；
+靠前例 ambient-occlusion 因 laboratory.glb Draco loud
+blocked 换例，见总表）。依赖面：AppBase/AppOptions/
+Asset/AssetListLoader/CameraFrame/Entity/
+StandardMaterial/Color/Vec3、Render/Camera/Light/Script
+四系统、Texture/Container/Script handler、CameraControls
+script（存在性+属性逐字，输入 blocked）。资产真载：
+pbr-house.glb（House 03 PBR，Sketchfab CC BY 4.0）+
+playcanvas-cube.glb + table-mountain-env-atlas.png，
+pinned size+md5 fetch 不进仓。
+
+映射/残余：PcApp 四系统 + house 716 render 实体
+（defaultMaterial[_N]）+ cube canvas/play + pattern
+标牌真程序几何（panel+13 bars，bar 宽 x2 登记）+
+directional light/camera typed 行逐字上游（fov80
+ACES）+ CameraFrame 声明（bloom 0.02、9 AA methods
+表作数据探针）+ LightingParams shadow atlas 4096，
+共享 World matched=723、probes=16、Extract 等价
+831 语义行，bob traced spp4 854x480 verify ok
+766 parts/3 lights，相似度 86±5（构37/光24/色25，
+未达 90 如实报）。bob 不应用 house baseColorTexture
+（多变体探针全灰），gen.ml 以 OCaml baseline JPEG
+DC 解码采样真贴图逐 part UV 均色派生
+house_colored.glb（几何段逐字节同、逐 part 平色
+登记偏差，非程序化代理）。env-atlas IBL 无 bob 面：
+32 sky bands+双层山影+area fills 代偿。残余 blocked：
+SMAA 执行（hb_pc_post 无 slot）/AA 方法切换/debug
+views、CameraControls 输入、cube orbit/rotate 动画
+（静态 t=2.37s 缩略图姿态，标牌/cube 缩略图构图
+移位登记）、env-atlas 真采样、house 逐纹素贴图；
+150 帧 verify 交 GitHub Action 不冒充。
+
 ## 残余
 
-- 16/20 未映射；camera-frame 其余 10 例多有形态子面
+- 15/20 未映射；camera-frame 其余 9 例多有形态子面
   （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
+>>>>>>> 29f0d1b (line6 pc examples #4 camera-frame/anti-aliasing built: true pbr-house 716 parts + playcanvas-cube + pattern sign, pinned fetch size+md5 never committed, hb_pc_* PcApp 4 systems typed rows + 3 assets ListLoader Loading + LightingParams4096 + CameraFrame ACES/bloom0.02/9 AA methods declared, shared World matched=723 probes=16 Extract equiv 831 lines, bob traced spp4 854x480 preview verify ok 766 parts/3 lights, similarity 86+-5 (37/24/25) below 90 honest; bob ignores house baseColorTexture (probed grey) so gen.ml OCaml JPEG DC decode samples true texture per-part UV mean colour into derived house_colored.glb (geometry byte-identical, flat-colour deviation registered); env-atlas compensated sky bands/mountains/fills, SMAA exec/AA switching/CameraControls input/cube animation blocked, ambient-occlusion Draco loud blocked swapped; tools/humanoc.ml staging dedup per distinct file (716 parts one GLB), traced registry +pan_orbit_camera_ortho drift line; 150f verify to Action, bob traced sole acceptance)
 - scripts/esm 与 examples/assets 补检出后，须复跑
   pc_ledger 并更新依赖面；CameraControls/PlanarRenderer
   至今只有用面登记、无源码清点。
-- 三例均非 bevy 自有节，不入 bevy 275 分母；bob traced
+- 五例均非 bevy 自有节，不入 bevy 275 分母；bob traced
   唯一验收，fast/GPU 帧不进 preview/相似度/verify。

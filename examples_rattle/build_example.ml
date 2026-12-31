@@ -31,7 +31,8 @@
      1. rattle build --unproved the example crate (deps hb_ecs,
         hb_app, hb_plugins_bob, hb_example_host; the two
         PlayCanvas demos playcanvas_welcome / playcanvas_car /
-        playcanvas_volumetric_fog_shafts additionally link the
+        playcanvas_volumetric_fog_shafts /
+        playcanvas_anti_aliasing additionally link the
         seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
         PlayCanvas framework/material/asset/post/renderer
@@ -383,6 +384,8 @@ let () =
   let pc_example =
     name = "playcanvas_welcome" || name = "playcanvas_car"
     || name = "playcanvas_volumetric_fog_shafts"
+    || name = "playcanvas_anti_aliasing"
+    || name = "playcanvas_taa"
   in
   let pc_specs =
     if pc_example then
