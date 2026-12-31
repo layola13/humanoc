@@ -398,7 +398,14 @@ fog hall 120.78 vs traced 73.35）。car stated
 登记）；env0 与改前逐字节一致；welcome env0.25
 橙倒影 562px gate 过；fog 未声明默认 = env0。
 SPIR-V 由 committed patcher tools/env_studio_patch.ml
-双 fragment 同 patch（4165/3898 words）。
+双 fragment 同 patch（4165/3898 words）。线5续：
+planar blend mix→additive（mix 使地板带 on 18.57
+低于 off 19.74）+ clearcoat env 权重归一 /0.6 +
+horizon pow6→pow4，同包 A/B paintR 58.3→65.5、
+地板带 18.57→29.47、PSNR 12.16→12.50（origin
+可消费包口径，与上富包绝对值不混算；详
+FAST_CAR_ENV.md 线5节），patcher
+tools/env_paint_patch.ml（4174/3907 words）。
 
 ## 10. car planar 反射质量（线5，2026-12-31）
 

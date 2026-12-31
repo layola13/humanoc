@@ -131,3 +131,85 @@ env0 帧 R 升 ≥8 且 R>G+10 像素。
   面，scene_consume 注释「mode 0 default studio
   at 1」随数据面线更新）。
 - 真 GPU 帧时未验（SwiftShader 证据不报 fps）。
+
+## 线5 paintR / 地板带继续优化（2026-12-31）
+
+对象同上（car planar-main + env IBL），三处形态修正，
+不是全局增益（全局 horizon×2 / panel×1.5 扫参实测
+paint 增益被 mean/band 过曝吃掉，登记在下表注）：
+
+1. **planar blend mix → additive**（planar_main 契约）：
+   `col += refl * w`。mix 形把 env 照亮的地板拉向更暗
+   的倒影 map——实测地板带 planar on 18.57 低于
+   planar off 19.74，开反射比不开还暗，与 traced 亮
+   反射地板相反。planar 是 specular 相加项（PlayCanvas
+   形），不替换 slab 的 diffuse/direct/env 色。登记
+   重叠：slab 的 env specular 仍在 col 内，env+planar
+   双计靠 strength 2 / cap 0.85 校准压住；把 env
+   specular 从 col 拆出做真替换是残余。
+2. **clearcoat env 权重归一**：cc_w = max(0.6-rough,0)
+   /0.6。直射瓣有峰值归一 24 吸收 0.6 上限，env 瓣
+   没有，未归一权重把 clearcoatFactor=1 涂层低读
+   1.67×。
+3. **horizon 带 pow6 → pow4**：漆面亮部已接近 traced
+   （p75 96 vs 96、p90 116 vs 146），暗部塌陷
+   （p25 9 vs 65）——pow6 窄墙带给暗漆面零填充。
+   pow4 展宽墙带、峰值辐射不变。
+
+SPIR-V：committed patcher tools/env_paint_patch.ml
+双 fragment 同 patch（horizon 指数常量 6→4、cc scale
+×1/0.6），4165→4174 / 3898→3907 words，patcher 复现
+words 已验（1 ulp 常量以 patcher 输出为准）、重跑
+断言 exit 1。env_ibl.rt 契约 + CPU 镜像同步，自测
++1（cc 归一量级 / horizon 宽度 pin）。
+
+### SwiftShader 量化（854×480，car planar-main）
+
+包口径与线3节不同，须分开读：本节用 origin 树可消费
+的 car 包（真 CarConcept+showroom GLB，包内注入 stated
+env 组 atlas/2.6/roomBox）——emissive/texture/sizeY
+consumer 面未落 origin，共享树富包在本树被
+`unknown key: sizeY` 大声拒绝，故绝对值低于线3富包
+口径（mean 49.05/band 29.80/paintR 61.4），本节只报
+同包相对 A/B，不与线3绝对值混算。paint mask / band34
+定义同线3节。
+
+| 帧 | mean | band34 | PSNR | paintR | paintRGB | dark<32 |
+|---|---|---|---|---|---|---|
+| bob traced | 52.75 | 38.87 | — | 90.9 | (90.9,14.3,11.1) | 0.622 |
+| 改前 stated 2.6+box | 20.34 | 18.57 | 12.16 | 58.3 | (58.3,7.7,6.6) | 0.683 |
+| +planar additive | 24.66 | 23.40 | 12.40 | 60.6 | (60.6,9.9,8.4) | 0.604 |
+| +cc 归一 | 26.91 | 27.19 | 12.44 | 62.3 | (62.3,11.8,10.2) | 0.576 |
+| **+horizon pow4（终）** | **28.76** | **29.47** | **12.50** | **65.5** | **(65.5,13.7,11.7)** | **0.564** |
+
+- paintR +7.2、地板带 +10.9、PSNR +0.34；paint G/B
+  已贴 traced（13.7/11.7 vs 14.3/11.1），红通道仍差
+  25.4——红金属瓣/暗部 GI 填充是下一节，不是再抬
+  白色 coat（p25 20 vs traced 65，p75 100 vs 96）。
+- 扫参登记（同包，终形之上）：horizon 辐射×2
+  paint +5.1/band +6.0/mean +4.9，panel/strip×1.5
+  paint +2.1/band +2.9，horizon pow3+辐射×1.4
+  paint 72.3 但 G/B 过 traced（17.7/15.1）且 mean
+  +4.2——三者都是全局增益，富包口径下 mean/band
+  先过曝，故不取。
+- env0 帧 mean 5.21/band 3.36/paintR 41.7，与改前
+  env 关口径（5.16/3.27/41.8）基本一致（差为 planar
+  additive 在 env 关时的小量倒影相加）：cc/horizon
+  均乘 intensity，env 关不漏光。终帧复跑逐字节一致。
+- welcome 派生包 env0.25 planar 主帧：橙倒影 676px
+  vs main 0，floor luma 62.62，非地板移动 0，mirror
+  err 0.034B——gate 过（welcome 整体校准仍待线1，
+  见上节登记，本节不跨线改旋钮）。
+- fog 包在本树被 sizeY 面拒绝（同上），fog 帧未量；
+  未声明 env 关的逻辑未动（mode 0 intensity 0），
+  自测覆盖。
+- selftest 669 checks ok (rebase 后)；负向：无 ICD BLOCKED
+  exit 3、--planar-full 无 --planar-main exit 2、
+  --env-intensity 101 exit 2、patcher 重跑 exit 1。
+- 残余：paint 红通道与暗部（真 atlas 采样、GI
+  bounce、clearcoat 独立 lobe/通道）、env+planar
+  specular 双计拆分、emissive/texture/sizeY consumer
+  面落地后须以富包口径复量本节增量（相对增量在
+  ACES 压缩下会缩小，不得把本节绝对值当富包预测）。
+  bob traced 仍是唯一验收真相，fast 帧不进
+  preview/画廊/台账/verify。
