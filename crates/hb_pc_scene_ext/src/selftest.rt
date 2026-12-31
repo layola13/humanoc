@@ -50,6 +50,21 @@ use crate::particle_system::{
     PARTICLEORIENTATION_WORLD, PARTICLESORT_DISTANCE,
     PARTICLESORT_NEWER_FIRST, PARTICLESORT_OLDER_FIRST,
 };
+use crate::gsplat::{
+    activate_splat, calc_aabb, calc_focal_point, calc_texture_size,
+    compressed_aabb, default_format_streams, morton_order,
+    read_compressed_splat, serialize_streams, sh_bands,
+    sh_coefficient, sigmoid, simple_format_streams, sort_should_skip,
+    sort_splats, unpack_111011, unpack_rotation, GsplatFormat,
+    RawSplat, StreamDesc, GSPLAT_STREAM_INSTANCE,
+    GSPLAT_STREAM_RESOURCE, PIXELFORMAT_RGBA16F,
+};
+use crate::gsplat_processor::{
+    plan_processor, process_uniform_plan, processor_defines,
+    processor_hash_input, processor_unique_name,
+    resolve_texture_source, ProcessorBinding, ProcessorParameters,
+    TextureSource,
+};
 use crate::immediate::{
     Immediate, ImmediateBatch, LineColor, LineWriter,
     MIN_VERTEX_CAPACITY, SHRINK_FRAME_DELAY,
@@ -1071,6 +1086,196 @@ pub fn run_all() -> PcExtResult<usize> {
             && denoise_kernel(0.0, 1.0).is_err(),
         "lightmapper postprocess + denoise kernel",
     )?;
+
+    // ---- scene/gsplat + framework/gsplat ----
+    n += check(
+        approx(sigmoid(0.0), 0.5) && sigmoid(100.0) > 0.999
+            && sigmoid(-100.0) < 0.001,
+        "gsplat sigmoid stable",
+    )?;
+    let raw = RawSplat {
+        position: [1.0, 2.0, 3.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [0.0, 0.0, 0.0],
+        dc: [0.0, 0.0, 0.0],
+        opacity: 0.0,
+        opacity_linear: None,
+    };
+    let (_, _, act_scale, act_color) = activate_splat(raw, false);
+    n += check(
+        act_scale == [1.0, 1.0, 1.0]
+            && act_color == [0.5, 0.5, 0.5, 0.5],
+        "gsplat activation exp/dc/sigmoid",
+    )?;
+    let mut raw_lin = raw;
+    raw_lin.opacity_linear = Some(0.25);
+    n += check(
+        activate_splat(raw_lin, false).3[3] == 0.25
+            && sh_bands(9) == 1 && sh_bands(24) == 2
+            && sh_bands(45) == 3 && sh_bands(72) == 4
+            && sh_bands(10) == 0,
+        "gsplat linear opacity wins + sh bands",
+    )?;
+    let (amin, amax) = calc_aabb(&[raw], false, None).unwrap();
+    n += check(
+        amin == [-1.0, 0.0, 1.0] && amax == [3.0, 4.0, 5.0]
+            && calc_aabb(&[], false, None).is_none()
+            && calc_focal_point(&[raw], false)? == [1.0, 2.0, 3.0]
+            && calc_focal_point(&[], false).is_err(),
+        "gsplat aabb + focal point",
+    )?;
+    n += check(
+        morton_order(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+            .len()
+            == 3
+            && unpack_111011(0) == [0.0, 0.0, 0.0]
+            && approx(unpack_111011(u32::MAX)[0], 1.0),
+        "gsplat morton + unpack111011",
+    )?;
+    // rotation: largest=w (case0), a=b=c=0 -> w=1
+    let rot_word = (512u32 << 20) | (512 << 10) | 512;
+    let rot = unpack_rotation(rot_word);
+    n += check(
+        rot[3] > 0.99 && rot[0].abs() < 0.01,
+        "gsplat unpack rotation identity-ish",
+    )?;
+    // compressed: chunk pos 0..2, scale log 0..0, vertex 0
+    let chunk = vec![
+        0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let vdata = vec![0u32, rot_word, 0, 0xff000000];
+    let (cpos, _, cscale, ccolor) =
+        read_compressed_splat(&chunk, 12, &vdata, 0);
+    n += check(
+        cpos == [0.0, 0.0, 0.0] && cscale == [0.0, 0.0, 0.0]
+            && approx(ccolor[0], 1.0)
+            && compressed_aabb(&chunk, 12, 1).unwrap().0
+                == [-1.0, -1.0, -1.0]
+            && approx(sh_coefficient(255, 0, 1), 4.0)
+            && sh_coefficient(255, 3, 1) == 0.0,
+        "gsplat compressed read/aabb/sh",
+    )?;
+    let mut format = GsplatFormat::new(default_format_streams());
+    n += check(
+        format.streams.len() == 4
+            && simple_format_streams().len() == 2
+            && serialize_streams(&simple_format_streams())
+                == "dataCenter:14:0,dataColor:12:0"
+            && calc_texture_size(100, 1) == (10, 10)
+            && calc_texture_size(101, 1) == (11, 10),
+        "gsplat format streams + texture size",
+    )?;
+    let extra = StreamDesc {
+        name: "dataCustom",
+        format: PIXELFORMAT_RGBA16F,
+        storage: GSPLAT_STREAM_INSTANCE,
+    };
+    n += check(
+        format.add_extra_streams(&[extra, extra]) == 1
+            && format.instance_streams().len() == 1
+            && format.resource_streams().len() == 4
+            && format.remove_extra_streams(&["dataCustom"]).is_err(),
+        "gsplat extra streams dedupe/removal gate",
+    )?;
+    // sort: centers along +z, camera at origin looking +z:
+    // far-first order is ascending projection (behind first)
+    let centers = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 3.0], [0.0, 0.0, -1.0]];
+    let (order, count) = sort_splats(
+        &centers,
+        &[([0.0, 0.0, 1.0], 2.0)],
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 3.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        None,
+    );
+    n += check(
+        order == vec![2, 0, 1] && count == 1
+            && sort_should_skip(
+                false,
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+            )
+            && !sort_should_skip(
+                true,
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+            ),
+        "gsplat sort order/count/skip gate",
+    )?;
+    // processor plan: same resource excludes dst from inputs
+    let src_binding = ProcessorBinding {
+        resource: Some(1),
+        component: None,
+        component_resource: None,
+        streams: Vec::new(),
+    };
+    let dst_binding = ProcessorBinding {
+        resource: Some(1),
+        component: None,
+        component_resource: None,
+        streams: vec!["dataColor"],
+    };
+    let plan = plan_processor(
+        &src_binding,
+        &dst_binding,
+        &format,
+        &format,
+    )?;
+    n += check(
+        plan.use_all_input_streams && plan.same_resource
+            && !plan.input_stream_names.contains(&"dataColor")
+            && plan.src_texture_names.contains(&"dataColor")
+            && plan_processor(
+                &ProcessorBinding {
+                    resource: None,
+                    component: None,
+                    component_resource: None,
+                    streams: Vec::new(),
+                },
+                &dst_binding,
+                &format,
+                &format,
+            )
+            .is_err(),
+        "gsplat processor same-resource exclusion",
+    )?;
+    n += check(
+        resolve_texture_source(true, Some(GSPLAT_STREAM_INSTANCE), true, true)
+            == TextureSource::Instance
+            && resolve_texture_source(
+                true,
+                Some(GSPLAT_STREAM_RESOURCE),
+                true,
+                true,
+            ) == TextureSource::Resource
+            && resolve_texture_source(false, None, false, false)
+                == TextureSource::Missing
+            && processor_defines(&[("SH_BANDS", "3"), ("SOG_VERSION", "2")])
+                == vec![("SOG_VERSION", "2"), ("SH_BANDS", "0")]
+            && processor_hash_input("code", true) == "code|1"
+            && processor_unique_name(7, 9, &plan.dst_streams)
+                == "GSplatProcessor:7;9;out=dataColor"
+            && process_uniform_plan(&["dataCenter"], &["dequant"], &["user"])
+                .len()
+                == 7
+            && process_uniform_plan(&["dataCenter"], &["dequant"], &["user"])[1]
+                == "splatTextureSize",
+        "gsplat processor defines/name/uniform plan",
+    )?;
+    let mut params = ProcessorParameters::new();
+    params.set("a", 1.0);
+    params.set("a", 2.0);
+    n += check(
+        params.get("a") == Some(2.0) && params.entries.len() == 1,
+        "gsplat processor parameters",
+    )?;
+    params.delete("a");
+    n += check(params.get("a").is_none(), "gsplat processor param delete")?;
 
     Ok(n)
 }
