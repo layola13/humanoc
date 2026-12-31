@@ -77,6 +77,7 @@ let () =
   Printf.fprintf oc "ground=false\n";
   Printf.fprintf oc "camera=-3,-8.5,4.2:-3,0,1.2:45\n";
   Printf.fprintf oc "light=point:8,-8,16:1,1,1:10020:0\n";
+  Printf.fprintf oc "light=area:-3,-8,6:-3,0,1:1,0.98,0.94:250:6,4\n";
   Printf.fprintf oc "background=0.169,0.173,0.184:2.2\nexposure=0\n";
   Printf.fprintf oc "part=plane:plane.glb:matte:0.753,0.753,0.753:root\n";
   Printf.fprintf oc "part=cube:cube.glb:matte:1,0.647,0:spin\n";

@@ -105,8 +105,9 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合 |
 | fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑） | 真雾帧实测通过（探针场景，docs/FOG_CHANNEL.md §10） | --fog SwiftShader exit 0（427×240 半分辨率，几何深度 pass→march binding1 深度截断→独立 composite L_surf·T+L_ins，32 步确定性步进，双 σ 闭式误差 ≤0.46 字节、光柱增益 +13.1/+23.8、遮挡截断 err ≤0.27 分离 B +9.9）/ 无 ICD exit 3 / fog 自测 79 / hb_gpu 自测 200 | 探针几何代场景包几何、无 shadow atlas、同分辨率 composite 无双边上采样、逐灯 quad 未拆（GPU 真跑）、反射步进未落（GPU）；呈现近似 g=0.5/albedo=0.5 登记 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
-| 防双真相守卫（线8） | 已落可执行守卫，复跑实测通过（下条） | 真仓 violations=0 / 自测 4/4 / 入口负向 exit 2 | 见下条残余 |
-| sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出（下条） | selftest 188 / SwiftShader 五模式 exit 0 / 无 ICD exit 3 | gpu_build stale 清单待加新文件（下条） |
+| 防双真相守卫（线8） | 已落可执行守卫，收尾复跑实测通过（下条） | 真仓 violations=0（preview_png=297、ledger_lines=2334）/ 自测负向 4/4 / 入口负向 exit 2 | 见下条残余（zTXt 不解码、无标记冒充测不出） |
+| sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出；gpu_build stale 清单已补 sys/pipeline_types.rt 并实证触发重编（下条） | selftest 200 / touch pipeline_types 后 hb_gpu 非 cached 重编 exit 0 | 无（本项残余关闭） |
+| fast 画质目标（用户 2026-12-31） | 目标登记，未验数字不预填（下条框架） | —（待各线实测回填：帧时/分辨率/步数/与 bob traced 差异登记） | 确定性步进/屏幕空间 raymarch 近似优先、不用真光追换画质；bob traced 仍验收真相 |
 | 真 GPU / llvmpipe 帧率 | 未验 | — | D7：形态预检与帧率宣称分开 |
 
 ### 防双真相守卫实测（线8）
@@ -375,6 +376,42 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   具名登记不变。GPU 帧不进 preview/台账，bob 唯一
   验收真相。
 
+### 收尾守卫 + fast 目标框架（线8，2026-12-31）
+
+- stale 清单补齐：`tools/gpu_build.ml` hb_gpu stale 清单
+  补 `sys/pipeline_types.rt`（上轮线8残余关闭）。实证：
+  touch 该文件后 `ocaml tools/gpu_build.ml`（--unproved）
+  hb_gpu 非 cached 真重编、exit 0，`hb_gpu_probe
+  --selftest` 200 checks ok。清单其余新模块由各 owner
+  线同步登记，本线不代填。
+- truth_guard 复跑：`ocaml tools/gpu_truth_guard.ml`
+  真仓 ok，preview_png=297、preview_files=755（本地
+  清理生成物 staging 后）、ledger_lines=2334、
+  violations=0，exit 0；`--selftest` 负向 4/4（PPM 入
+  preview、PNG hb_gpu 文本标记、台账 swiftshader 来源
+  行各恰 1 条）；入口负向 `gpu --out preview/x.ppm`
+  构建前 exit 2、preview/ 无文件落入。守卫残余不变：
+  zTXt 压缩载荷不解码、无来源标记的 GPU 帧改名冒充
+  PNG 机械上测不出，主防线是入口拒绝 + 来源纪律。
+- **fast 目标（用户 2026-12-31）**：fast 尽量不要光追，
+  画质接近 PlayCanvas。GPU/fast 路径确定性步进 /
+  屏幕空间 raymarch 近似优先（半分辨率 march、几何
+  深度截断、独立 composite、逐灯 bounding quad、
+  shadow atlas 螺旋采样、时域/双边上采样等 PlayCanvas
+  形态），速度与画面干净优先，不用真实光线追踪
+  （Monte Carlo 路径追踪）换画质；近似参数（步数、
+  分辨率、相位函数、albedo 等呈现近似）逐项登记，
+  与 bob 的差异不冒充等价。**bob traced 仍是唯一
+  验收真相**：preview/画廊/相似度台账/verify 只认
+  bob traced（或注册口径）帧，fast/GPU 帧永不进
+  验收面，调参终值只认 bob 帧。
+- 本轮前进展回填框架（不预填未验数字）：各线回填时
+  按上表格式登记——状态（实测/未验分开）、证据
+  （commit + 命令 + exit/帧证据）、残余（未做/未验
+  项）；fast 画质回填须含帧时口径（设备/分辨率/
+  步数，SwiftShader CPU 证据不宣称真 GPU 帧率）、
+  近似清单与 bob traced 差异登记。未实测项写
+  「未登记，待该线实测回填」，不写推算数字。
 
 ## 残余 / 下一节门槛
 

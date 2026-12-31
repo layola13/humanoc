@@ -102,13 +102,13 @@ let build_crate (name, root, deps, _) =
     || (name = "hb_gpu"
         && List.exists
              (fun f -> newer ("crates/hb_gpu/src/" ^ f) rts)
-             [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt";
+             [ "lib.rt"; "sys.rt"; "sys/pipeline_types.rt";
+               "probe.rt"; "selftest.rt";
                "shader.rt"; "coverage.rt"; "resources.rt"; "pipeline.rt";
                "camera.rt"; "geometry.rt"; "geometry_upload.rt";
                "fog_pass.rt"; "fog_depth.rt"; "fog_frame.rt"; "fog_pipeline.rt";
                "fog_scene.rt"; "fog_selftest.rt"; "fog_shaders.rt";
                "fog_spirv.rt"; "scene_package.rt"; "scene_glb.rt";
-               "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";
                "scene_shader.rt"; "scene_setup.rt"; "scene_frame.rt";
                "scene_verify.rt"; "package_shader.rt";

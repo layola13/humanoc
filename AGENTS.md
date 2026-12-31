@@ -337,5 +337,16 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   tools/gpu_build.ml 的 imports/image/link 链构建，
   入口 `ocaml tools/humanoc.ml gpu`。无 ICD/无设备大声
   BLOCKED 登记（exit 3），不静默降级、不回退 bob 冒充。
+- **fast 尽量不要光追，画质接近 PlayCanvas（用户
+  2026-12-31 新目标）**：GPU/fast 路径以确定性步进 /
+  屏幕空间 raymarch 近似优先（半分辨率 march、深度截断、
+  独立 composite、逐灯 quad、shadow atlas 螺旋采样等
+  PlayCanvas 形态），速度与画面干净优先，不用真实光线
+  追踪（Monte Carlo 路径追踪）换画质；近似与 bob 的
+  差异如实登记、不冒充等价。**bob traced 仍是唯一
+  验收真相**：preview/画廊/相似度/verify 只认 bob
+  traced（或注册口径）帧，fast/GPU 帧永不进验收面；
+  fast 画质目标是接近 PlayCanvas 的干净实时画面，
+  不是逼近 bob traced 的物理真值。
 - 实测登记 docs/GPU_SPIKE.md；路线/成本/决策点
   docs/GPU_EVAL.md。
