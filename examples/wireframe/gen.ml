@@ -99,8 +99,8 @@ let () =
   box "cube_purple.glb" 1. 0.5 1. 1. 1. 1.;
   (* wireframe bars: orange=white global, lime, purple=yellow
      thick Quads (no diagonals), aqua cage with no fill *)
-  wireframe_cube "orange" (-1.) (-1.) 0.035 true;
-  wireframe_cube "lime" 0. 0. 0.035 true;
-  wireframe_cube "purple" 1. 1. 0.07 false;
-  wireframe_cube "aqua" 2. 2. 0.035 true;
+  wireframe_cube "orange" (-1.) (-1.) 0.02 true;
+  wireframe_cube "lime" 0. 0. 0.02 true;
+  wireframe_cube "purple" 1. 1. 0.045 false;
+  wireframe_cube "aqua" 2. 2. 0.02 true;
   print_endline "wireframe: 73 glb parts written"

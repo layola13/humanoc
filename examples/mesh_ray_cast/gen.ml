@@ -30,7 +30,7 @@
    BLOCKED / approximation (registered, not faked): bob /
    project form has no MeshRayCast/gizmo/cursor surface
    (green cursor ray absent). Alpha-0.01 walls are thin
-   matte slabs with mat alpha=0.05 (faint box outline, no
+   matte slabs with mat alpha=0.1 (faint box outline, no
    glass refraction streak). HDR gradient brightness
    11->1.16 is baked as neon red fade 1.0->0.25 plus
    emissive emission 5.0->0.15 along the bounce index
@@ -139,7 +139,10 @@ let cast_ray origin dir =
   if not (on_face px || on_face py || on_face pz)
      || abs_float px > 0.500001 || abs_float py > 0.500001
      || abs_float pz > 0.500001 then
-    failwith "mesh_ray_cast gen: hit off the box faces";
+    failwith
+      (Printf.sprintf
+         "mesh_ray_cast gen: hit off the box faces (%.6f,%.6f,%.6f)"
+         px py pz);
   (point, normal)
 
 let reflect dir normal = sub dir (scale (2. *. dot dir normal) normal)
@@ -163,7 +166,7 @@ let header = {|
 # BLOCKED / approximation (registered, not faked): no
 # MeshRayCast/gizmo/cursor surface in bob/project form
 # -- green cursor ray absent; alpha-0.01 walls are thin
-# matte slabs with alpha=0.05 (faint box outline); HDR
+# matte slabs with alpha=0.1 (faint box outline); HDR
 # gradient brightness 11->1.16 baked as red fade
 # 1.0->0.25 + emissive emission 5.0->0.15, bloom=0.3 for
 # Bloom::default; TonyMcMapface blocked (exposure=2
@@ -205,7 +208,7 @@ let () =
        write_obox (name ^ ".glb") centre
          ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)) half;
        Printf.fprintf oc
-         "part=%s:%s.glb:matte:0.5,0.5,0.5\nmat=%s;alpha=0.05\n"
+         "part=%s:%s.glb:matte:0.5,0.5,0.5\nmat=%s;alpha=0.1\n"
          name name name)
     walls;
   write_sphere "backdrop.glb" (0., 0., 0.) 8.;
@@ -242,7 +245,7 @@ let () =
       let hit, normal = cast_ray pos dir in
       let f = 1. -. float i /. float max_bounces in
       let seg = Printf.sprintf "seg_%d" i in
-      write_bar (seg ^ ".glb") pos hit 0.0022;
+      write_bar (seg ^ ".glb") pos hit 0.003;
       Printf.fprintf oc
         "part=%s:%s.glb:neon:%s,0.02,0.02\n\
          mat=%s;emissive=1,0.12,0.08;emission=%s\n"
@@ -260,6 +263,56 @@ let () =
       bounce (i + 1) (add hit (scale 1e-6 dir')) dir'
     end in
   bounce 0 origin dir;
+  (* line3 redo 2026-12-31: green cursor ray (RayMap),
+     representative cursor aimed at (0.15,0.1,-0.2) from
+     the camera (1.5,1.5,1.5): segment from camera to the
+     box entry face, then the same 64-bounce cast inside,
+     green gradient like upstream css::GREEN. *)
+  let cam = (1.5, 1.5, 1.5) in
+  let gdir = normalize (sub (0.17, 0.08, -0.18) cam) in
+  let (gx, gy, gz) = gdir and (cx, cy, cz) = cam in
+  let near a c =
+    if a > 0. then (-0.5 -. c) /. a else (0.5 -. c) /. a in
+  let t_enter =
+    max (near gx cx) (max (near gy cy) (near gz cz)) in
+  let entry = add cam (scale t_enter gdir) in
+  let (ex, ey, ez) = entry in
+  let entry_normal =
+    if abs_float (abs_float ex -. 0.5) < 1e-6 then
+      (if ex > 0. then (1., 0., 0.) else (-1., 0., 0.))
+    else if abs_float (abs_float ey -. 0.5) < 1e-6 then
+      (if ey > 0. then (0., 1., 0.) else (0., -1., 0.))
+    else if ez > 0. then (0., 0., 1.) else (0., 0., -1.) in
+  let rec gbounce i pos dir =
+    if i < max_bounces then begin
+      let hit, normal = cast_ray pos dir in
+      let f = 1. -. float i /. float max_bounces in
+      let seg = Printf.sprintf "gseg_%d" i in
+      write_bar (seg ^ ".glb") pos hit 0.003;
+      Printf.fprintf oc
+        "part=%s:%s.glb:neon:0.02,%s,0.02\n\
+         mat=%s;emissive=0.12,1,0.12;emission=%s\n"
+        seg seg (fmt_milli (milli (0.25 +. 0.75 *. f)))
+        seg (fmt_milli (milli (0.15 +. 4.85 *. f *. f)));
+      let marker = Printf.sprintf "ghit_%d" i in
+      write_sphere (marker ^ ".glb") hit 0.0055;
+      Printf.fprintf oc
+        "part=%s:%s.glb:neon:0.05,%s,0.05\n\
+         mat=%s;emissive=0.2,1,0.2;emission=%s\n"
+        marker marker
+        (fmt_milli (milli (min 1. (0.42 +. 0.78 *. f))))
+        marker (fmt_milli (milli (0.3 +. 6.7 *. f *. f)));
+      let dir' = normalize (reflect dir normal) in
+      let (hx, hy, hz) = add hit (scale 1e-6 dir') in
+      let clamp v = max (-0.499999) (min 0.499999 v) in
+      gbounce (i + 1) (clamp hx, clamp hy, clamp hz) dir'
+    end in
+  (* inward-facing planes: the cursor ray passes the entry
+     face (backface) and first hits a far inner wall, so
+     the bounce cast starts at entry with the original
+     direction. *)
+  ignore entry_normal;
+  gbounce 0 (add entry (scale 1e-6 gdir)) gdir;
   close_out oc;
   Printf.printf
     "mesh_ray_cast: 6 walls + backdrop + 3 origin rings + %d segments/hits\n"

@@ -179,7 +179,7 @@ let project eye (cx, cy) (px, py, pz) =
   let tanf = 0.41421356 (* tan(pi/8), fov pi/4 *) in
   let nx = dot d xc /. (cz *. tanf *. (854. /. 480.)) in
   let ny = dot d yc /. (cz *. tanf) in
-  (cx +. (nx *. 58.95), cy +. (ny *. 33.14))
+  (cx +. (nx *. 70.74), cy +. (ny *. 39.77))
 
 let () =
   box "plane" (0., 0., -0.25) (100., 100., 0.5);

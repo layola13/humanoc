@@ -351,8 +351,8 @@ let write_all label =
 
 let () =
   ex_name := "shader_storage_buffer"; ex_id := 714;
-  ex_camera := "0,-11,0.6:0,0,0.3:45";
-  ex_lights := [ "light=sun:-0.35,0.55,-0.75:1,1,1:5" ];
+  ex_camera := "0,-8.6,0.3:0,0,0.3:45";
+  ex_lights := [ "light=sun:-0.2,0.3,-0.93:1,1,1:14" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
   ex_header := "# Bevy examples/shader/storage_buffer.rs (MIT/Apache upstream):\n# 13x7 cubes size 0.3, storage buffer of 5 colours selected by\n# MeshTag=index mod 5 in vertex shader, buffer rewritten each frame\n# with sin colours. Baked grid with formula evaluated at t=1.0.\n# Added sun lights plastic tiles approximating unlit shader output.\n# BLOCKED: bob has NO storage-buffer/MeshTag/custom-shader surface;\n# per-frame rewrite is a static snapshot, colours baked per part.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_storage_buffer/shader_storage_buffer.humanoc \\\n#     --out build/examples/shader_storage_buffer --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_storage_buffer.gif\n"
 
@@ -365,7 +365,7 @@ let () =
   let id = ref 0 in
   for i = -6 to 6 do
     for j = -3 to 3 do
-      boxc "plastic" colours.(!id mod 5)
+      boxc "matte" colours.(!id mod 5)
         (float i, 0., float j +. 0.3) (0.3,0.3,0.3);
       incr id
     done

@@ -28,6 +28,6 @@ let () =
      the first pass at the overlay scale (pass-2 camera
      is ~2.5x farther). Registered approximation, not a
      true second render pass. *)
-  Hb_geometry.box_scene "overlay_plane.glb" (0.3, 0.3, 1.4) (2.25, 2.25, 0.02) 30.;
-  Hb_geometry.box_scene "overlay_cube.glb" (0.3, 0.3, 1.63) (0.45, 0.45, 0.45) 30.;
+  Hb_geometry.box_scene "overlay_plane.glb" (0.7, 1.3, 1.55) (2.2, 2.2, 0.02) 35.;
+  Hb_geometry.box_scene "overlay_cube.glb" (0.7, 1.3, 1.78) (0.44, 0.44, 0.44) 35.;
   print_endline "two_passes: 4 glb parts written"

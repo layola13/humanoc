@@ -104,7 +104,7 @@ let project_header = {|
 |}
 
 let () =
-  let depth = 0.3 in
+  let depth = 0.06 in
   let walls = new_mesh () in
   add_box walls (-4.5, 0., 0.) (0.1, depth, 6.1);
   add_box walls (4.5, 0., 0.) (0.1, depth, 6.1);
@@ -138,7 +138,7 @@ let () =
       part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
     done in
   label "lbl" "matte" (0.5, 0.5, 1.0) (Some "scene")
-    (-4.2, -0.3, 2.68) 0.22 "SCORE 0";
+    (-4.1, -0.3, 2.62) 0.14 "SCORE 0";
   let oc = open_out (Filename.concat dir "showcase_breakout.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
   output_string oc
@@ -160,7 +160,7 @@ let () =
   line "clipdecl=play:5";
   line "clippose=play:ball:0,-38,0:0,38,0";
   line "clippose=play:paddle:0,-5,0:0,5,0";
-  line "camera=0,-7.4,0.15:0,0,0:45";
+  line "camera=0,-8.4,0.15:0,0,0:45";
   line "light=area:0,-9,2:0,0,0:1,1,1:700:10,7";
   line "light=point:3,-4,4:1,1,1:120:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->
