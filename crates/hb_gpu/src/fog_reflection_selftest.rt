@@ -1,0 +1,206 @@
+// hb_gpu::fog_reflection_selftest — pure checks for the
+// reflection-segment fog GPU landing (fog_reflection.rt
+// contract/packing/analytic/CPU mirror/probe cases/verify,
+// fog_reflection_spirv.rt word pin). No Vulkan call; the
+// device path is hb_gpu_probe --fog-reflection
+// (fog_reflection_frame.rt, SwiftShader readback). Glossy
+// path length stays blocked: the pack/CPU gates refuse it
+// loud here, the shader sentinel is probed on GPU.
+// bob remains the sole acceptance truth.
+
+use crate::fog_pass::{MARCH_UNIFORM_BYTES, OFF_HEIGHT, OFF_LIGHTS,
+    OFF_LIGHT_COUNT, OFF_SIGMA_ALBEDO_G_INTENSITY};
+use crate::fog_reflection::*;
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("hb_gpu fog reflection selftest failed: {}", what))
+    }
+}
+
+fn near4(a: [f32; 4], b: [f32; 4], tol: f32) -> bool {
+    let mut i = 0usize;
+    while i < 4 {
+        let d = a[i] - b[i];
+        if (if d < 0.0 { -d } else { d }) > tol {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_f32(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([
+        buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3],
+    ])
+}
+
+/// Pure checks: packing offsets, loud contract gates
+/// (glossy blocked first), CPU mirror vs analytic
+/// telescoping, truncation separation, probe-case ranges,
+/// verify negative probes, SPIR-V structure + word pin.
+/// No Vulkan call; the device path is
+/// hb_gpu_probe --fog-reflection.
+pub fn run_all() -> Result<usize, String> {
+    let mut n = 0usize;
+    let p = probe_params(0.06);
+    let seg = mirror_segment(ReflectionKind::Planar, 15.0, [0.1, 0.08, 0.06]);
+    // Packing: sizes + offset readback.
+    let fog = pack_reflection_fog_uniform(&p, &[dir_light_ahead()], 0)
+        .map_err(|e| String::from(e.msg))?;
+    check(fog.len() == MARCH_UNIFORM_BYTES, "fog uniform 720B")?; n += 1;
+    check(read_f32(&fog, OFF_SIGMA_ALBEDO_G_INTENSITY) == 0.06
+        && read_f32(&fog, OFF_HEIGHT + 8) == 30.0
+        && read_f32(&fog, OFF_HEIGHT + 12) == 32.0,
+        "sigma/max_distance/steps at registered offsets")?; n += 1;
+    check(read_f32(&fog, OFF_LIGHT_COUNT) == 1.0
+        && read_f32(&fog, OFF_LIGHTS + 12) == 0.0,
+        "light_count + dir kind packed")?; n += 1;
+    let seg_bytes = pack_reflection_segment_uniform(&seg, p.max_distance)
+        .map_err(|e| String::from(e.msg))?;
+    check(seg_bytes.len() == REFLECTION_SEGMENT_UNIFORM_BYTES,
+        "segment uniform 48B")?; n += 1;
+    check(read_f32(&seg_bytes, OFF_REFL_DIR_LENGTH + 12) == 15.0
+        && read_f32(&seg_bytes, OFF_REFL_HIT_KIND + 12) == 0.0,
+        "d2 + planar kind at registered offsets")?; n += 1;
+    check(REFLECTION_FOG_PARAMS_BINDING == 0
+        && REFLECTION_SHADOW_BINDING == 1
+        && REFLECTION_SEGMENT_BINDING == 2,
+        "bindings 0/1/2 registered, shadow unbound residual")?; n += 1;
+    // Sigma 0 packs (no-fog identity must run on GPU).
+    check(pack_reflection_fog_uniform(
+        &probe_params(0.0), &[], 0).is_ok(),
+        "sigma 0 reflection uniform packs")?; n += 1;
+    // Loud gates, glossy first: blocked, never faked.
+    let mut glossy = seg;
+    glossy.kind = ReflectionKind::Glossy;
+    check(pack_reflection_segment_uniform(&glossy, 30.0).is_err(),
+        "glossy segment refused loud at pack (blocked)")?; n += 1;
+    check(march_reflection_cpu(&p, &glossy, &[], 0.5).is_err(),
+        "glossy CPU march refused loud (blocked)")?; n += 1;
+    let mut bad = seg;
+    bad.direction = [0.0, 2.0, 0.0];
+    check(pack_reflection_segment_uniform(&bad, 30.0).is_err(),
+        "non-unit direction refused, not normalised")?; n += 1;
+    bad = seg;
+    bad.segment_length = -1.0;
+    check(pack_reflection_segment_uniform(&bad, 30.0).is_err(),
+        "negative d2 refused")?; n += 1;
+    bad = seg;
+    bad.hit_radiance = [0.1, -0.1, 0.1];
+    check(pack_reflection_segment_uniform(&bad, 30.0).is_err(),
+        "negative hit radiance refused")?; n += 1;
+    bad = mirror_segment(ReflectionKind::Environment, 15.0, [0.3, 0.4, 0.6]);
+    check(pack_reflection_segment_uniform(&bad, 30.0).is_err(),
+        "environment d2 != max_distance refused")?; n += 1;
+    let mut badp = p;
+    badp.sigma = -0.01;
+    check(pack_reflection_fog_uniform(&badp, &[], 0).is_err(),
+        "negative sigma refused")?; n += 1;
+    badp = p;
+    badp.steps = 3;
+    check(pack_reflection_fog_uniform(&badp, &[], 0).is_err(),
+        "steps below 4 refused")?; n += 1;
+    // CPU mirror telescopes to the analytic closed form for
+    // uniform density + constant (ambient+dir) source.
+    let analytic = analytic_uniform_fogged(&p, &seg, analytic_source(&p));
+    let cpu = march_reflection_cpu(&p, &seg, &[dir_light_ahead()], 0.5)
+        .map_err(|e| String::from(e.msg))?;
+    check(near4(cpu, analytic, 1e-5),
+        "CPU mirror = analytic mirror-fog closed form")?; n += 1;
+    // Mirror fog is really there: far from the no-fog hit.
+    check((analytic[2] - seg.hit_radiance[2]) * 255.0 > 20.0
+        && analytic[3] < 0.5,
+        "mirror inscatter separation > 20 B bytes, T < 0.5")?; n += 1;
+    // No-fog and d2=0 identities, exact.
+    let p0 = probe_params(0.0);
+    let id0 = march_reflection_cpu(&p0, &seg, &[dir_light_ahead()], 0.5)
+        .map_err(|e| String::from(e.msg))?;
+    check(id0 == [0.1, 0.08, 0.06, 1.0],
+        "sigma 0 identity exact, inscatter zero")?; n += 1;
+    let seg0 = mirror_segment(ReflectionKind::Planar, 0.0, [0.1, 0.08, 0.06]);
+    let id1 = march_reflection_cpu(&p, &seg0, &[dir_light_ahead()], 0.5)
+        .map_err(|e| String::from(e.msg))?;
+    check(id1 == [0.1, 0.08, 0.06, 1.0], "d2=0 identity exact")?; n += 1;
+    // Truncation: d2=1000 marches 30 exactly, separated from
+    // the untruncated asymptote in B and alpha.
+    let seg_far = mirror_segment(ReflectionKind::Planar, 1000.0, [0.1, 0.08, 0.06]);
+    let trunc = march_reflection_cpu(&p, &seg_far, &[dir_light_ahead()], 0.5)
+        .map_err(|e| String::from(e.msg))?;
+    let trunc_analytic =
+        analytic_uniform_fogged(&p, &seg_far, analytic_source(&p));
+    check(near4(trunc, trunc_analytic, 1e-5),
+        "truncated CPU = analytic over max_distance")?; n += 1;
+    let mut p_unbounded = p;
+    p_unbounded.max_distance = 100000.0;
+    let untrunc = analytic_uniform_fogged(
+        &p_unbounded, &seg_far, analytic_source(&p));
+    check((untrunc[2] - trunc[2]) * 255.0 > 6.0
+        && (trunc[3] - untrunc[3]) * 255.0 > 20.0,
+        "truncation separation B > 6, alpha > 20 bytes")?; n += 1;
+    // Probe suite shape + expected ranges (no clamp masking,
+    // valid alpha far from sentinel 0).
+    let cases = reflection_probe_cases()
+        .map_err(|e| String::from(e.msg))?;
+    check(cases.len() == 9, "9 reflection probe cases")?; n += 1;
+    let mut i = 0usize;
+    let mut ranges_ok = true;
+    while i < cases.len() {
+        if !cases[i].sentinel {
+            let mut c = 0usize;
+            while c < 4 {
+                if !(cases[i].expected[c] > 0.02
+                    && cases[i].expected[c] < 0.95)
+                {
+                    // Alpha T = 1 identity cases sit at 1.0 by
+                    // design; RGB must stay unclamped.
+                    if !(c == 3 && cases[i].expected[c] == 1.0) {
+                        ranges_ok = false;
+                    }
+                }
+                c += 1;
+            }
+        }
+        i += 1;
+    }
+    check(ranges_ok, "probe expected channels unclamped, T off sentinel")?;
+    n += 1;
+    check(cases[7].sentinel && cases[8].sentinel
+        && read_f32(&cases[7].segment_uniform, OFF_REFL_HIT_KIND + 12) == 2.0,
+        "glossy/nonunit sentinel cases mutated past CPU gate")?; n += 1;
+    // Verify gates: exact synthetic frame passes, flat zero
+    // fails the mirror case, mirror bytes fail the sentinel.
+    let (w, h) = (64u32, 64u32);
+    let mut synth: Vec<u8> = Vec::new();
+    let mut px = 0usize;
+    while px < (w * h) as usize {
+        let mut c = 0usize;
+        while c < 4 {
+            synth.push((cases[0].expected[c] * 255.0 + 0.5) as u8);
+            c += 1;
+        }
+        px += 1;
+    }
+    check(verify_reflection_pixels(&cases[0], &synth, w, h).is_ok(),
+        "synthetic mirror frame verifies")?; n += 1;
+    let zeros: Vec<u8> = vec![0; synth.len()];
+    check(verify_reflection_pixels(&cases[0], &zeros, w, h).is_err(),
+        "flat zero frame fails mirror case (negative probe)")?; n += 1;
+    check(verify_reflection_pixels(&cases[7], &zeros, w, h).is_ok(),
+        "all-zero frame is the glossy sentinel")?; n += 1;
+    check(verify_reflection_pixels(&cases[7], &synth, w, h).is_err(),
+        "marched bytes fail glossy sentinel (negative probe)")?; n += 1;
+    check(verify_reflection_pixels(&cases[1], &synth, w, h).is_err(),
+        "mirror bytes fail no-fog case (swapped negative probe)")?; n += 1;
+    // SPIR-V structure + exact word pin (driver is the real
+    // validator; this catches accidental word drift).
+    let words = crate::fog_reflection_spirv::FOG_REFLECTION_FRAGMENT_SPIRV;
+    crate::shader::validate_spirv(words, "fog reflection")?;
+    n += 1;
+    check(words.len() == crate::fog_reflection_spirv::FOG_REFLECTION_WORDS,
+        "reflection SPIR-V word count pinned")?; n += 1;
+    Ok(n)
+}

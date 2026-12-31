@@ -111,7 +111,10 @@ let build_crate (name, root, deps, _) =
                "fog_local_scene.rt"; "fog_local_spirv.rt";
                "fog_local_pipeline.rt"; "fog_local_frame.rt";
                "fog_local_selftest.rt";
-               "fog_spirv.rt"; "scene_package.rt"; "scene_glb.rt";
+               "fog_spirv.rt"; "fog_reflection.rt";
+               "fog_reflection_spirv.rt"; "fog_reflection_frame.rt";
+               "fog_reflection_selftest.rt";
+               "scene_package.rt"; "scene_glb.rt";
                "scene_consume.rt"; "scene_selftest.rt";
                "scene_shader.rt"; "scene_setup.rt"; "scene_frame.rt";
                "scene_verify.rt"; "package_shader.rt";

@@ -5,11 +5,16 @@
 // mirror of crates/hb_volumetric_fog src/reflection.rt
 // (docs/FOG_CHANNEL.md section 4): the reflected ray is
 // marched with the same segment integrator as the primary
-// ray, so fog shows in mirrors. Registered source only:
-// not compiled or run on this machine (no
-// glslangValidator), no pipeline consumes it yet; the
-// Rattle CPU reference is the arithmetic truth and probe
-// evidence. GPU/CPU reference frames never enter preview/
+// ray, so fog shows in mirrors. GPU landing
+// (docs/FOG_CHANNEL.md section 14): the hand SPIR-V
+// equivalent (crates/hb_gpu/src/fog_reflection_spirv.rt,
+// binding1 shadow unbound residual) is pipeline-consumed
+// by hb_gpu_probe --fog-reflection and readback-verified
+// on SwiftShader against analytic/CPU-mirror probes.
+// This GLSL source itself is still not compiled (no
+// glslangValidator). Deterministic stepping only, no real
+// ray tracing (fast path: PlayCanvas-form quality without
+// path tracing). GPU/CPU reference frames never enter preview/
 // or the similarity ledger.
 //
 // Contract (identical to reflection.rt): refl_origin is

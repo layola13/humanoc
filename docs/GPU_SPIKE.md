@@ -413,6 +413,33 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   近似清单与 bob traced 差异登记。未实测项写
   「未登记，待该线实测回填」，不写推算数字。
 
+### 反射段雾步进 GPU 实测（线7，2026-12-31）
+
+- 形态：`--fog-reflection` 全屏 pass（雾分辨率
+  scale 0.5），手写 SPIR-V 1675 词确定性步进反射段
+  （同主 march 积分器、HG 以反射方向为视线方向、
+  高度密度、dir/point/spot、IGN jitter、early exit、
+  截断 max_distance），不用真实光线追踪（fast 目标
+  口径）；descriptor binding0 FogParams 720B +
+  binding2 segment 48B（binding1 阴影未绑残余），
+  输出 vec4(L_refl_fogged, T) 回读。细节
+  docs/FOG_CHANNEL.md §14。
+- 证据：SwiftShader 427×240 exit 0，9 案例回读
+  误差 ≤0.50 字节（门 2.5）：镜面映雾解析式
+  mean (43,43,48,104)、无雾 σ=0/d2=0 恒等
+  (26,20,15,255)、截断 d2=1000→30
+  (51,52,62,42)、环境、point/spot+高度 CPU 镜像、
+  glossy/非单位哨兵全零。无 ICD BLOCKED exit 3；
+  --fog 回归 exit 0；fog 自测 82（registry 10 条）、
+  reflection 自测 31（hb_gpu 总数含他线在途，不单报）。
+- 残余：glossy 路径长 blocked（bob 无 per-bounce
+  路径长度，CPU loud 拒绝 + shader 哨兵，不假修）；
+  逐像素反射段 G-buffer 与双段合成未落；binding1
+  阴影未绑；RGBA8 回读（RGBA16F 生产缓冲未落）；
+  GLSL/WGSL 源未编译、真跑手写 SPIR-V 等价形。
+  bob traced 唯一验收真相，GPU 帧不进
+  preview/台账/verify。
+
 ## 残余 / 下一节门槛
 
 1. Extract environment 面（GPU_EVAL D2）未扩：GPU 场景

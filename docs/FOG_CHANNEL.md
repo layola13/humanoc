@@ -479,3 +479,62 @@ nearest 比较采样（硬件 PCF 线性形未跑）。确定性步进/
 屏幕空间 raymarch 近似、不用真实光线追踪换画质
 （用户 2026-12-31 fast 口径）；bob 仍表面/反射唯一
 验收真相，GPU 帧不进 preview/台账。
+
+## 14. 反射段步进 GPU 落地（2026-12-31 线7）
+
+§11 契约的 GPU 小节落地：反射段与主射线同一确定性
+步进积分器沿反射射线再跑一段，**不用真实光线追踪**
+（用户 2026-12-31 fast 口径：尽量不要光追、画质接近
+PlayCanvas、确定性步进/屏幕空间 raymarch 近似优先、
+速度与画面干净）。手写 SPIR-V
+`crates/hb_gpu/src/fog_reflection_spirv.rt`（1675 词，
+OCaml 汇编器生成、词表进仓，公式逐式对登记 GLSL
+`volumetric_fog_reflection.frag.glsl`：HG 相位以反射
+方向为视线方向、高度密度、dir/point/spot 锥+平方反
+比、IGN jitter 标志、early exit T<0.01、截断
+max_distance、d2=0/σ=0 恒等、glossy/契约违规
+fail-close 哨兵 vec4(0,0,0,−1)）。pipeline 消费：
+`hb_gpu_probe --fog-reflection` 全屏 pass（雾分辨率
+scale 0.5），descriptor set0/binding0=720B FogParams、
+binding2=48B ReflectionSegment（binding1 方向阴影未
+绑、shadow 因子 1，与主 march 同残余；编号保持登记
+契约），输出 vec4(L_refl_fogged, T) RGBA8 回读。
+契约/pack/解析式/CPU 镜像/探针案例在
+`fog_reflection.rt`，自测 `fog_reflection_selftest.rt`
+31 项（pack 偏移、glossy/非单位/负 d2/环境 d2 不符
+loud 拒绝、CPU 镜像对解析式 telescoping、截断分离、
+verify 负向探针、SPIR-V 词数钉）；registry 补
+reflection 双 shader 8→10 条（fog 自测 82）。
+
+探针证据（SwiftShader CPU ICD 可逆指向，非真 GPU、
+不报帧率；无 ICD loud BLOCKED exit 3）：427×240
+9 案例逐案例回读对解析式/CPU 镜像，平均误差
+≤0.50 字节（门 2.5）——镜面映雾 σ0.06/d2=15
+ambient+方向光 HG 闭式 mean (43,43,48,104)
+err ≤0.49；无雾 σ=0 与 d2=0 恒等 mean
+(26,20,15,255)=hit 原样、inscatter 零；截断
+d2=1000 只 march max_distance=30，mean
+(51,52,62,42) 对截断闭式 err ≤0.25（未截断渐近
+分离 B 约 9 字节、alpha 约 42 字节，步过上限即
+失败）；环境反射 d2=max_distance err ≤0.40；
+point/spot+高度衰减对 CPU 镜像 err ≤0.45；glossy
+与非单位方向哨兵回读全零（RGBA8 下 alpha −1 钳
+0，全零形为门；有效案例 T 远离 0 不别名）。
+结构化 CFG 教训登记：OpLoopMerge 必须紧邻其
+branch，条件计算放其后使 SwiftShader 静默跳过
+march loop（输出恒等形，被镜面探针抓出）。
+
+残余 blocked（如实登记）：**glossy 路径长仍
+blocked**——bob 无 per-bounce 路径长度/AOV 面，
+CPU pack 大声拒绝为主门、shader 哨兵为纵深防御，
+有效程长近似不实现成真步进；逐像素反射段
+（反射面 depth/normal G-buffer 喂
+origin/direction/d2）与双段合成
+L_pixel=L_ins(d1)+T(d1)·[surface+weight·
+L_refl_fogged] 未落（本节段均匀全屏探针，证积分器
+在 GPU 成立）；binding1 阴影/atlas 未绑；回读
+RGBA8，生产 RGBA16F 反射缓冲（哨兵 −1 原样保留）
+未落；GLSL/WGSL 源本身仍未编译（无
+glslang/WGSL 工具链），真跑的是手写 SPIR-V 等价
+形。bob traced 仍表面/反射唯一验收真相，
+GPU/fast 帧不进 preview/台账/verify。
