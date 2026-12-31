@@ -222,7 +222,7 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_anchored_text_gizmos"; ex_id := 410; ex_camera := "0,-4.9,0:0,0,0:45";
+  ex_name := "gizmos_anchored_text_gizmos"; ex_id := 410; ex_camera := "0,-5.7,0:0,0,0:45";
   ex_lights := [];
   ex_background := "0.169,0.173,0.184:1.4";
   ex_header := "# Bevy examples/gizmos/anchored_text_gizmos.rs (MIT/Apache upstream), humanoc form:\n# gizmos_anchored_text_gizmos\n# Semantics: Camera2d upstream: five anchored labels left(red)/right(orange)/center(yellow)/top(green)/bottom(blue) at anchor*350px with white + markers on dark clear colour; 100px = 1 scene unit, label height 0.25\n# BLOCKED/approx: no font/text-gizmo surface; stroke-font bar geometry, upstream label rotation over time frozen horizontal, no real glyphs claimed\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_anchored_text_gizmos/gizmos_anchored_text_gizmos.humanoc \\\n#     --out build/examples/gizmos_anchored_text_gizmos --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_anchored_text_gizmos.gif\n"

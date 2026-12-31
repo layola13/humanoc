@@ -222,7 +222,7 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_transform_gizmo"; ex_id := 415; ex_camera := "0,-8,4:0,0,0.5:45";
+  ex_name := "gizmos_transform_gizmo"; ex_id := 415; ex_camera := "0,-6.8,3.4:0,0,0.5:45";
   ex_lights := ["light=sun:0.35,0.65,-1:1,1,1:5"];
   ex_background := "0.169,0.173,0.184:1.4";
   ex_header := "# Bevy examples/gizmos/transform_gizmo.rs (MIT/Apache upstream), humanoc form:\n# gizmos_transform_gizmo\n# Semantics: upstream scene: gray 10x10 plane, red table (top 1.5x0.15x1 at (-2,1,0) bevy + 4 legs, selected by default) with transform gizmo rings/arrows around it, green cube at (2,0.5,0), directional light default 10000 lux -> sun 5 with tonemap compensation, camera (0,4,8) bevy\n# BLOCKED/approx: no picking/drag interaction; static neon gizmo geometry, mode keys/UI panel excluded, 1px lines approximated by bars\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_transform_gizmo/gizmos_transform_gizmo.humanoc \\\n#     --out build/examples/gizmos_transform_gizmo --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_transform_gizmo.gif\n"

@@ -222,7 +222,7 @@ let write_all label =
   Printf.printf "%s: %d glb parts written\n" label (List.length ps)
 
 let () =
-  ex_name := "gizmos_text_gizmos_font"; ex_id := 414; ex_camera := "0,-7.8,-0.35:0,0,-0.35:45";
+  ex_name := "gizmos_text_gizmos_font"; ex_id := 414; ex_camera := "0,-8.7,-0.35:0,0,-0.35:45";
   ex_lights := [];
   ex_background := "0.169,0.173,0.184:1.35";
   ex_header := "# Bevy examples/gizmos/text_gizmos_font.rs (MIT/Apache upstream), humanoc form:\n# gizmos_text_gizmos_font\n# Semantics: Camera2d upstream: white glyph specimen block centred on dark clear colour (ALL_GLYPHS rows); local stroke glyph set covers A-Z/0-9 rows centred the same way\n# BLOCKED/approx: no font surface; upstream Hershey glyph shapes and symbol rows not reproduced, stroke-font bar geometry only\n# Similarity redo 2026-12-30 line4: upstream camera/scene composition, ClearColor background=0.169,0.173,0.184:1.4, 998-calibrated lights where upstream has them; 854x480 landscape preview.\n# GLB parts from gen.ml (bob Z-up scene coords); part list\n# below is written by gen.ml (one part per primitive).\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/gizmos_text_gizmos_font/gizmos_text_gizmos_font.humanoc \\\n#     --out build/examples/gizmos_text_gizmos_font --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render gizmos_text_gizmos_font.gif\n"
