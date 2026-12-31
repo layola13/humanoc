@@ -86,8 +86,10 @@ let header = {|
 # texture (pinned fetch size+md5, never committed;
 # CREDITS.md no line, bevy MIT/Apache) uv=true on three
 # 4x4 tinted footprint slabs (green/red alpha 0.5),
-# stacked in depth_bias order. BLOCKED: volume
-# projection (cube faces unpainted), DepthPrepass,
+# stacked in depth_bias order. Line4 residual
+# 2026-12-31: volume projection equivalent via inflated
+# same-rotation checker shells on in-volume cubes.
+# BLOCKED: true forward-decal pass, DepthPrepass,
 # Blend/Add compositing, depth_bias/fade. Cube
 # rotations use splitmix64
 # in upstream ranges (ChaCha8 seed 19878367467713 not in
@@ -123,18 +125,22 @@ let () =
   output_string oc (String.sub header 1 (String.length header - 1));
   Hb_geometry.obox_bevy "floor.glb" (0., -0.01, 0.) identity (5., 0.01, 5.);
   (* 10x10 randomly rotated white cubes *)
+  let cubes = ref [] in
   for i = 0 to 9 do
     for j = 0 to 9 do
       let axis = (rand01 (), rand01 (), rand01 ()) in
       let angle = float_of_int (int_of_float (rand01 () *. 360.))
                   *. Float.pi /. 180. in
       let name = Printf.sprintf "cube_%d_%d" i j in
+      let axes = rotated_axes axis angle in
+      cubes := (i, j, axes) :: !cubes;
       Hb_geometry.obox_bevy (name ^ ".glb")
         (-4.5 +. float i, -0.2, -4.5 +. float j)
-        (rotated_axes axis angle) (0.3, 0.3, 0.3);
+        axes (0.3, 0.3, 0.3);
       Printf.fprintf oc "part=%s:%s.glb:matte:1,1,1\n" name name
     done
   done;
+  let cubes = List.rev !cubes in
   (* true-texture decal slabs: (tag, centre xz, stack y,
      tint, alpha option) *)
   let decals =
@@ -154,5 +160,39 @@ let () =
        Printf.fprintf oc
          "texture=%s;file=uv_checker_bw.png;tscale=1;uv=true\n" name)
     decals;
+  (* Line4 residual: forward-decal volume projection
+     equivalent -- cubes whose centre lies in a decal
+     volume (4x4 footprint, full height) get a slightly
+     inflated same-rotation shell with the true checker
+     texture + tint/alpha, stacked in depth_bias order
+     (blue 0.312 < green 0.324 < red 0.336). Edge cubes
+     are centre-tested (partial projection registered). *)
+  let shells =
+    [ ("blue", -1., -1., "0.3,0.5,0.8", 0.92, 0.312);
+      ("green", 1., -1., "0,1,0", 0.5, 0.324);
+      ("red", 0., 1., "1,0,0", 0.5, 0.336) ]
+  in
+  List.iter
+    (fun (tag, cx, cz, tint, alpha, half) ->
+       List.iter
+         (fun (i, j, axes) ->
+            let x = -4.5 +. float i and z = -4.5 +. float j in
+            if abs_float (x -. cx) <= 2.
+               && abs_float (z -. cz) <= 2. then begin
+              let name =
+                Printf.sprintf "shell_%s_%d_%d" tag i j
+              in
+              Hb_geometry.obox_bevy (name ^ ".glb")
+                (x, -0.2, z) axes (half, half, half);
+              Printf.fprintf oc "part=%s:%s.glb:matte:%s\n"
+                name name tint;
+              Printf.fprintf oc "mat=%s;alpha=%g\n" name alpha;
+              Printf.fprintf oc
+                "texture=%s;file=uv_checker_bw.png;tscale=1;uv=true\n"
+                name
+            end)
+         cubes)
+    shells;
   close_out oc;
-  print_endline "decal: floor + 100 cubes + 3 true-checker slabs written"
+  print_endline
+    "decal: floor + 100 cubes + 3 slabs + decal shells written"
