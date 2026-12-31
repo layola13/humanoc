@@ -489,9 +489,22 @@ substring as bob's do.
 Not exact: bob's noise is its own hash-based value noise with a
 derivative-aware fbm (it drops octaves finer than the pixel footprint and
 carries a gradient), while the chunk uses a GLSL value noise without the
-footprint term. Checker and stripes are discrete and match by
-construction; the noise-driven kinds (wood, marble, noise, brick, wave)
-differ in detail. A numeric A/B probe is in progress: it hit a probe-side
-inconsistency (the readback did not agree with the shader's own output)
-and is not evidence yet, so the README row now says what is true instead
-of claiming no pattern.
+footprint term. pattern_kinds_cpu.html (the exported chunk, unchanged,
+compiled in real WebGL 2 and compared sample by sample with a JS port of
+bob's pattern() over a 64x64 grid) gives:
+
+```
+kind 1 checker    mean|diff| 0.0000
+kind 2 noise                  0.1215
+kind 3 marble                 0.1123
+kind 4 wood                   0.1839
+kind 6 brick                  0.0217
+kind 7 voronoi                0.2167
+kind 8 wave                   0.0840
+kind 9 stripes                0.0000
+```
+
+Checker and stripes are exact (they are discrete); the rest differ by
+the noise and derivative terms, as expected. An earlier version of the
+probe reported inverted values -- it read the albedo red channel and
+compared it as 1 - red -- which is fixed here.
