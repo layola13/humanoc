@@ -153,6 +153,6 @@ let () =
   line "texture=pisa_front;file=pisa_face4.png;tscale=1;uv=true";
   line "mat=pisa_front;roughness=1;emissive=1,1,1;emission=0.62";
   line "part=gold_sphere:gold_sphere.glb:gold:1,0.8,0.35";
-  line "mat=gold_sphere;clearcoat=1;metallic=0.9;roughness=0.18";
+  line "mat=gold_sphere;clearcoat=1;metallic=0.9;roughness=0.14";
   close_out oc;
   print_endline "rotate_environment_map: pisa faces + 3 glb parts + humanoc written"

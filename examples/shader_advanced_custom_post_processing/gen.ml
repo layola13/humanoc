@@ -55,8 +55,8 @@ rig=none
 ground=false
 background=1,1,1:4
 camera=0,-3.8,0.5:0,0,0.5:45
-light=sun:0.3,0.85,-0.45:1,1,1:0.8
-light=area:0,-6,3:0,0,0.5:1,1,1:12:7,5
+light=sun:0.3,0.85,-0.45:1,1,1:1
+light=area:0,-6,3:0,0,0.5:1,1,1:6:7,5
 lens=0.4
 part=cube:cube.glb:matte:0.8,0.7,0.6
 |}
