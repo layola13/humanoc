@@ -1,0 +1,291 @@
+// Volumetric fog parameters: one parameter surface shared by
+// the GLSL shader, the WGSL shader and the Rattle CPU
+// reference in raymarch.rt (docs/GPU_EVAL.md section 3,
+// scheme (i) screen-space raymarch; bob stays the sole
+// acceptance truth, this is a realtime-preview approximation
+// only and never produces acceptance evidence).
+//
+// Parameter anchors, all registered, none re-measured here:
+// - sigma is bob fog(amount=) verbatim: the extinction
+//   coefficient in 1/m, T = exp(-sigma*d) (FOG_CALIBRATION).
+//   No rescaling in this layer, ever (GPU_EVAL 2.3 rule 2).
+// - height: rho(z) = sigma*exp(-falloff*(z-base)) with
+//   falloff = 1/scale_height. base = 0 reproduces bob
+//   fog(height=h) letter for letter, including z < 0 giving
+//   rho > sigma. base > 0 is the PlayCanvas heightBase form:
+//   below base the density clamps to sigma (registered
+//   deviation from the bob formula, only reachable when a
+//   caller sets base > 0). falloff = 0 is uniform fog
+//   (PlayCanvas car-showcase heightFalloff = 0).
+// - albedo = sigma_scat/sigma_ext. bob has no such surface;
+//   0.5 is Bevy volumetric_fog's 0.03/0.06. Presentation
+//   approximation, registered, never written back to scene.
+// - anisotropy g: Henyey-Greenstein. Default 0.5 (Bevy
+//   default; PlayCanvas car-showcase also sets 0.5, noting
+//   it is less forward than their engine default;
+//   catapult sets 0.6). bob's measured phase is side~=back,
+//   not HG 0.5: preview side brightness will differ from
+//   bob, registered in GPU_EVAL 3.3, not scored.
+// - steps: PlayCanvas engine default 24, accepted range
+//   4..=128 (catapult control-panel comment); thin even fog
+//   12 (catapult), local spot beams 16 (car localSteps).
+//   Every step is one shadow-map tap per fog-buffer pixel,
+//   so steps is the cost dial.
+// - scale: fog buffer resolution scale, 0.5 half resolution
+//   (PlayCanvas catapult scale = 0.5, march at half res on
+//   top of the step count). Composite upsamples bilaterally
+//   against full-res depth (upsample.rt).
+// - max_distance: march clamp (PlayCanvas car 30, catapult
+//   340). Beyond it transmittance is whatever the march
+//   reached; the clamp is a cost bound, not a fog wall.
+// - intensity / tint / ambient: inscatter presentation
+//   multipliers (PlayCanvas intensity, tint, ambientColor x
+//   ambientIntensity). The ambient term is also where the
+//   bob background= compensation colour enters: same data
+//   source, no second coefficient set.
+// - jitter: interleaved-gradient-noise offset of the first
+//   sample inside its segment, rotated per frame; with
+//   temporal_alpha < 1 the composite accumulates history.
+//   This is the anti-banding pair that keeps a 12-24 step
+//   march clean; without jitter the shadow edge quantises
+//   to the step grid (probe numbers in README.md).
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogError {
+    pub msg: &'static str,
+}
+
+pub type FogResult<T> = Result<T, FogError>;
+
+pub fn fog_err(msg: &'static str) -> FogError {
+    FogError { msg }
+}
+
+/// PlayCanvas accepted step range (catapult example comment:
+/// "the whole 4 to 128 range the engine accepts").
+pub const STEPS_MIN: u32 = 4;
+pub const STEPS_MAX: u32 = 128;
+/// PlayCanvas engine default step count (catapult comment:
+/// FOG_STEPS_DEFAULT 12 is "half of the engine's own
+/// default of 24").
+pub const STEPS_DEFAULT: u32 = 24;
+/// March early-exit transmittance: below this the remaining
+/// inscatter is under 1% of source and steps are skipped.
+/// Own presentation constant, identical in both shaders and
+/// the CPU reference (probe-checked parity).
+pub const EARLY_EXIT_T: f32 = 0.01;
+/// 1/(4*pi), HG phase normalisation.
+pub const INV_4PI: f32 = 0.07957747;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumetricFogParams {
+    /// Extinction coefficient sigma (1/m), bob amount verbatim.
+    pub sigma: f32,
+    /// sigma_scat / sigma_ext, Bevy anchor 0.5.
+    pub albedo: f32,
+    /// Henyey-Greenstein asymmetry g in (-1, 1).
+    pub anisotropy_g: f32,
+    /// Height base (m, z-up). 0 = bob formula verbatim.
+    pub height_base: f32,
+    /// Height falloff rate 1/h (1/m). 0 = uniform.
+    pub height_falloff: f32,
+    /// Ambient inscatter colour (linear RGB), bob background
+    /// compensation colour enters here.
+    pub ambient_color: [f32; 3],
+    pub ambient_intensity: f32,
+    /// Inscatter tint (linear RGB), PlayCanvas tint.
+    pub tint: [f32; 3],
+    /// Inscatter intensity multiplier, PlayCanvas intensity /
+    /// localIntensity.
+    pub intensity: f32,
+    pub steps: u32,
+    /// Fog buffer resolution scale (0.5 = half resolution).
+    pub scale: f32,
+    pub max_distance: f32,
+    pub jitter: bool,
+    /// Weight of the current frame in temporal accumulation;
+    /// 1.0 = no history.
+    pub temporal_alpha: f32,
+}
+
+impl VolumetricFogParams {
+    pub fn defaults() -> VolumetricFogParams {
+        VolumetricFogParams {
+            sigma: 0.04,
+            albedo: 0.5,
+            anisotropy_g: 0.5,
+            height_base: 0.0,
+            height_falloff: 0.0,
+            ambient_color: [0.0, 0.0, 0.0],
+            ambient_intensity: 0.0,
+            tint: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            steps: STEPS_DEFAULT,
+            scale: 0.5,
+            max_distance: 100.0,
+            jitter: true,
+            temporal_alpha: 1.0,
+        }
+    }
+
+    /// Bevy volumetric_fog anchor (GPU_EVAL 3.1): FogVolume
+    /// density_factor 0.1, absorption/scattering 0.3/0.3 ->
+    /// sigma_ext 0.06, sigma_scat 0.03, asymmetry 0.5,
+    /// ambient 0.
+    pub fn bevy_volumetric() -> VolumetricFogParams {
+        let mut p = VolumetricFogParams::defaults();
+        p.sigma = 0.06;
+        p.albedo = 0.5;
+        p.anisotropy_g = 0.5;
+        p
+    }
+
+    /// PlayCanvas car-showcase headlight beams (example.mjs):
+    /// density 0.04, heightFalloff 0, ambientIntensity 0,
+    /// maxDistance 30, localSpotLights, localSteps 16,
+    /// anisotropy 0.5, localIntensity 0.24 lit / 2 dark.
+    /// density is taken as sigma verbatim (registered
+    /// assumption: PlayCanvas exposes no separate extinction
+    /// surface in the example; intensity carries the rest).
+    pub fn playcanvas_car() -> VolumetricFogParams {
+        let mut p = VolumetricFogParams::defaults();
+        p.sigma = 0.04;
+        p.height_falloff = 0.0;
+        p.ambient_intensity = 0.0;
+        p.max_distance = 30.0;
+        p.steps = 16;
+        p.anisotropy_g = 0.5;
+        p.intensity = 0.24;
+        p
+    }
+
+    /// PlayCanvas catapult sun shafts (example.mjs): density
+    /// 0.0017, heightBase 26, heightFalloff 0.014 (scale
+    /// height ~71.4 m), anisotropy 0.6, intensity 1.25,
+    /// ambient (0.9,0.42,0.2) x 0.04, tint (1,0.72,0.42),
+    /// maxDistance 340, steps 12, scale 0.5.
+    pub fn playcanvas_catapult() -> VolumetricFogParams {
+        let mut p = VolumetricFogParams::defaults();
+        p.sigma = 0.0017;
+        p.height_base = 26.0;
+        p.height_falloff = 0.014;
+        p.anisotropy_g = 0.6;
+        p.intensity = 1.25;
+        p.ambient_color = [0.9, 0.42, 0.2];
+        p.ambient_intensity = 0.04;
+        p.tint = [1.0, 0.72, 0.42];
+        p.max_distance = 340.0;
+        p.steps = 12;
+        p.scale = 0.5;
+        p
+    }
+
+    /// Loud validation, no silent clamping (house rule).
+    pub fn validate(&self) -> FogResult<()> {
+        if !self.sigma.is_finite() || self.sigma < 0.0 {
+            return Err(fog_err("volumetric fog sigma must be finite and >= 0"));
+        }
+        if !self.albedo.is_finite() || self.albedo < 0.0 || self.albedo > 1.0 {
+            return Err(fog_err("volumetric fog albedo must be in [0, 1]"));
+        }
+        if !self.anisotropy_g.is_finite()
+            || self.anisotropy_g <= -1.0
+            || self.anisotropy_g >= 1.0
+        {
+            return Err(fog_err("volumetric fog anisotropy g must be in (-1, 1)"));
+        }
+        if !self.height_base.is_finite() || !self.height_falloff.is_finite()
+            || self.height_falloff < 0.0
+        {
+            return Err(fog_err("volumetric fog height falloff must be finite and >= 0"));
+        }
+        if self.steps < STEPS_MIN || self.steps > STEPS_MAX {
+            return Err(fog_err("volumetric fog steps must be in 4..=128"));
+        }
+        if !self.scale.is_finite() || self.scale <= 0.0 || self.scale > 1.0 {
+            return Err(fog_err("volumetric fog scale must be in (0, 1]"));
+        }
+        if !self.max_distance.is_finite() || self.max_distance <= 0.0 {
+            return Err(fog_err("volumetric fog max_distance must be finite and > 0"));
+        }
+        if !self.intensity.is_finite() || self.intensity < 0.0
+            || !self.ambient_intensity.is_finite() || self.ambient_intensity < 0.0
+        {
+            return Err(fog_err("volumetric fog intensities must be finite and >= 0"));
+        }
+        if !self.temporal_alpha.is_finite()
+            || self.temporal_alpha <= 0.0
+            || self.temporal_alpha > 1.0
+        {
+            return Err(fog_err("volumetric fog temporal_alpha must be in (0, 1]"));
+        }
+        Ok(())
+    }
+
+    /// Extinction density at height z (z-up, metres).
+    /// base == 0: bob rho(z) = sigma*exp(-z/h) verbatim.
+    /// base > 0: PlayCanvas form, clamped to sigma below base.
+    pub fn density_at(&self, z: f32) -> f32 {
+        if self.height_falloff == 0.0 {
+            return self.sigma;
+        }
+        let above = if self.height_base > 0.0 {
+            let d = z - self.height_base;
+            if d > 0.0 { d } else { 0.0 }
+        } else {
+            z
+        };
+        self.sigma * (-(self.height_falloff * above)).exp()
+    }
+
+    pub fn sigma_scat(&self) -> f32 {
+        self.sigma * self.albedo
+    }
+
+    /// Fog-buffer pixel count and shadow taps per frame at a
+    /// full-res size: the speed budget in one number.
+    /// taps = ceil(w*scale) * ceil(h*scale) * steps.
+    pub fn shadow_taps(&self, width: u32, height: u32) -> u64 {
+        let fw = ((width as f32) * self.scale).ceil() as u64;
+        let fh = ((height as f32) * self.scale).ceil() as u64;
+        fw * fh * (self.steps as u64)
+    }
+}
+
+/// Henyey-Greenstein phase p(cos_theta), normalised so its
+/// integral over the sphere is 1. cos_theta = dot(view_dir,
+/// dir_to_light): 1 looking into the light (forward lobe).
+pub fn hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let c = if cos_theta > 1.0 {
+        1.0
+    } else if cos_theta < -1.0 {
+        -1.0
+    } else {
+        cos_theta
+    };
+    let denom = 1.0 + g * g - 2.0 * g * c;
+    INV_4PI * (1.0 - g * g) / (denom * denom.sqrt())
+}
+
+/// Beer-Lambert transmittance, sigma verbatim.
+pub fn transmittance(sigma: f32, distance: f32) -> f32 {
+    (-(sigma * distance)).exp()
+}
+
+/// Closed-form inscatter for uniform density and a constant
+/// source radiance S (already phase/shadow/attenuation
+/// folded): L = albedo * intensity * tint * S * (1 - T).
+/// The march must converge to this as steps grow; it is the
+/// probe's analytic oracle.
+pub fn analytic_uniform_inscatter(
+    p: &VolumetricFogParams,
+    source: [f32; 3],
+    distance: f32,
+) -> [f32; 3] {
+    let k = p.albedo * p.intensity * (1.0 - transmittance(p.sigma, distance));
+    [
+        k * p.tint[0] * source[0],
+        k * p.tint[1] * source[1],
+        k * p.tint[2] * source[2],
+    ]
+}

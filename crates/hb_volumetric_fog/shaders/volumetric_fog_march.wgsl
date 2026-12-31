@@ -1,0 +1,160 @@
+// Volumetric fog raymarch, WGSL half of the registered
+// dual-source pair (GLSL twin: volumetric_fog_march.frag.glsl).
+// Formula-for-formula mirror of crates/hb_volumetric_fog
+// src/raymarch.rt; shared constants are probe-checked for
+// parity by ../probe.ml. Not compiled on this machine (no
+// WGSL toolchain / GPU, docs/GPU_EVAL.md 1.2): compile
+// verification waits for the GPU spike.
+//
+// Runs at fog-buffer resolution (params.scale, 0.5 = half).
+// Output: vec4(premultiplied inscatter, transmittance).
+// Depth texture convention: R32F linear forward distance
+// (dot(surface - camera, forward)), not NDC depth.
+// Directional light shadow: one comparison tap per step.
+// Point/spot lights are unshadowed in this version
+// (registered; CPU reference shadows all kinds
+// analytically). Default: every light scatters (bob
+// alignment), per-light volumetric flag is the opt-out.
+
+const MAX_LIGHTS: u32 = 8u;
+const EARLY_EXIT_T: f32 = 0.01;
+const INV_4PI: f32 = 0.07957747;
+
+struct FogLight {
+    // xyz: position (point/spot) or dir_to_light
+    // (directional); w: kind 0=dir 1=point 2=spot
+    pos_kind: vec4<f32>,
+    // xyz: direction spot shines; w: volumetric flag
+    dir_volumetric: vec4<f32>,
+    // rgb: colour * intensity; a: cos_outer (spot)
+    color_cos_outer: vec4<f32>,
+    // x: cos_inner (spot)
+    misc: vec4<f32>,
+}
+
+struct FogParams {
+    sigma_albedo_g_intensity: vec4<f32>,
+    height: vec4<f32>,
+    ambient: vec4<f32>,
+    tint_frame: vec4<f32>,
+    camera_pos: vec4<f32>,
+    camera_right: vec4<f32>,
+    camera_up: vec4<f32>,
+    camera_forward: vec4<f32>,
+    shadow_view_proj: mat4x4<f32>,
+    light_count: vec4<f32>,
+    lights: array<FogLight, 8>,
+}
+
+@group(0) @binding(0) var<uniform> u: FogParams;
+@group(0) @binding(1) var u_depth: texture_2d<f32>;
+@group(0) @binding(2) var u_shadow: texture_depth_2d;
+@group(0) @binding(3) var u_shadow_sampler: sampler_comparison;
+@group(0) @binding(4) var u_linear_sampler: sampler;
+
+fn hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let c = clamp(cos_theta, -1.0, 1.0);
+    let denom = 1.0 + g * g - 2.0 * g * c;
+    return INV_4PI * (1.0 - g * g) / (denom * sqrt(denom));
+}
+
+fn density_at(z: f32) -> f32 {
+    let sigma = u.sigma_albedo_g_intensity.x;
+    let base = u.height.x;
+    let falloff = u.height.y;
+    if (falloff == 0.0) {
+        return sigma;
+    }
+    var above = z;
+    if (base > 0.0) {
+        above = max(z - base, 0.0);
+    }
+    return sigma * exp(-falloff * above);
+}
+
+// Interleaved gradient noise, identical to raymarch.rt.
+fn ign_jitter(pixel: vec2<f32>, frame: f32) -> f32 {
+    let n = 52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y);
+    return fract(fract(n) + frame * 0.61803399);
+}
+
+fn shadow_factor(point: vec3<f32>) -> f32 {
+    let clip = u.shadow_view_proj * vec4<f32>(point, 1.0);
+    let proj = clip.xyz / clip.w;
+    let uv = proj.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0
+        || proj.z < 0.0 || proj.z > 1.0) {
+        return 1.0;
+    }
+    return textureSampleCompare(u_shadow, u_shadow_sampler, uv, proj.z - 0.0005);
+}
+
+fn light_source(light: FogLight, point: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+    if (light.dir_volumetric.w == 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let g = u.sigma_albedo_g_intensity.z;
+    let kind = u32(light.pos_kind.w);
+    if (kind == 0u) {
+        let l = normalize(light.pos_kind.xyz);
+        let phase = hg_phase(dot(view_dir, l), g);
+        return light.color_cos_outer.rgb * phase * shadow_factor(point);
+    }
+    let to_light = light.pos_kind.xyz - point;
+    let d = length(to_light);
+    if (d <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let l = to_light / d;
+    var cone = 1.0;
+    if (kind == 2u) {
+        let cos_cone = dot(normalize(light.dir_volumetric.xyz), -l);
+        if (cos_cone <= light.color_cos_outer.a) {
+            return vec3<f32>(0.0);
+        }
+        cone = smoothstep(light.color_cos_outer.a, light.misc.x, cos_cone);
+    }
+    let phase = hg_phase(dot(view_dir, l), g);
+    return light.color_cos_outer.rgb * phase * cone / (d * d);
+}
+
+@fragment
+fn fs_main(@location(0) v_uv: vec2<f32>,
+           @builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
+    let ndc = v_uv * 2.0 - 1.0;
+    let dir = normalize(
+        u.camera_forward.xyz
+        + u.camera_right.xyz * ndc.x * u.camera_right.w * u.camera_pos.w
+        + u.camera_up.xyz * ndc.y * u.camera_pos.w);
+    let forward_depth = textureSample(u_depth, u_linear_sampler, v_uv).r;
+    let scene_dist = forward_depth / max(dot(dir, u.camera_forward.xyz), 1e-4);
+    let dist = min(scene_dist, u.height.z);
+    let sigma = u.sigma_albedo_g_intensity.x;
+    if (dist <= 0.0 || sigma == 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let steps = u32(u.height.w);
+    let ds = dist / f32(steps);
+    let jitter = ign_jitter(frag_coord.xy, u.tint_frame.a);
+    var inscatter = vec3<f32>(0.0);
+    var t_acc = 1.0;
+    let light_count = u32(u.light_count.x);
+    for (var i = 0u; i < steps; i++) {
+        let s = (f32(i) + jitter) * ds;
+        let point = u.camera_pos.xyz + dir * s;
+        let sigma_i = density_at(point.z);
+        var source = u.ambient.rgb * u.ambient.a;
+        for (var li = 0u; li < light_count; li++) {
+            source += light_source(u.lights[li], point, dir);
+        }
+        let d_t = exp(-sigma_i * ds);
+        let k = t_acc * u.sigma_albedo_g_intensity.y
+            * u.sigma_albedo_g_intensity.w * (1.0 - d_t);
+        inscatter += k * u.tint_frame.rgb * source;
+        t_acc *= d_t;
+        if (t_acc < EARLY_EXIT_T) {
+            break;
+        }
+    }
+    return vec4<f32>(inscatter, t_acc);
+}
