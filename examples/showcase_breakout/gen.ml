@@ -165,7 +165,7 @@ let () =
   line "clipdecl=play:5";
   line "clippose=play:ball:0,0,0:0,38,0";
   line "clippose=play:paddle:0,0,0:0,10,0";
-  line "camera=0,-8.4,0.15:0,0,0:45";
+  line "camera=0,-7.6,0.15:0,0,0:45";
   line "light=area:0,-9,2:0,0,0:1,1,1:340:10,7";
   List.iter (fun (name, mat, r, g, b, bone) ->
     (match bone with

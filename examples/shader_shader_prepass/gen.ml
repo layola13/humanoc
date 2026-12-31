@@ -364,7 +364,7 @@ let () =
   ex_name := "shader_shader_prepass"; ex_id := 713;
   ex_camera := "-2,-5,3:0,0,0:45";
   ex_lights := [ "light=point:4,-4,8:1,1,1:2004:0" ];
-  ex_extra := [ "background=0.169,0.173,0.184:1.35" ];
+  ex_extra := [ "background=0.169,0.173,0.184:1.7" ];
   ex_header := "# Bevy examples/shader/shader_prepass.rs (MIT/Apache upstream):\n# Depth+Normal+MotionVector prepass, Msaa::Off, green plane, cubes\n# x=-1 opaque(rotating)/0 alpha-mask/1 alpha-blend with icon.png,\n# shadow point light, fullscreen quad shows prepass output cycled by\n# Space. Line5 residual redo 2026-12-31: true icon.png (pinned\n# fetch size+md5, never committed) on 3 solid cubes: opaque\n# cube icon_rgb (alpha dropped = Opaque sample), mask/blend\n# cubes icon alpha; camera back to upstream (-2,3,5)->origin.\n# BLOCKED: bob has NO prepass textures/MSAA/shader surface;\n# mask-vs-blend distinction + Space/UI excluded, rotation frozen.\n# Similarity redo line5 (2026-12-30): 854x480 landscape, Bevy\n# ClearColor bg, calibrated light, invented title/ground/diagram\n# removed; GPU shader still blocked, baked snapshot only.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_prepass/shader_shader_prepass.humanoc \\\n#     --out build/examples/shader_shader_prepass --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_prepass.gif\n"
 
 ;;

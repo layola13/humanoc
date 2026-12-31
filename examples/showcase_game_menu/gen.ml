@@ -120,7 +120,6 @@ let () =
   let logo = new_mesh () in
   add_ellipsoid logo (0., -0.1, 3.15) (0.62, 0.16, 0.62);
   write_mesh "splash_logo.glb" logo;
-  part "splash_logo" "matte" (0.07, 0.08, 0.13) (Some "menu");
   let label name mat (r, g, b) bone (x, y, z) s str =
     let before = Stroke_scene.count () in
     Stroke_scene.text name (x, y, z) (s, 0., 0.) (0., 0., s)
@@ -152,7 +151,7 @@ let () =
   line "clip=menu";
   line "clipdecl=menu:5";
   line "clippose=menu:menu:0,0,-8:0,0,8";
-  line "camera=0,-7.6,0.5:0,0,0.3:45";
+  line "camera=0,-7.2,0.45:0,0,0.25:45";
   line "light=area:0,-7,5:0,0,0:1,1,1:650:7,5";
   line "light=point:-4,-5,4:1,1,1:300:0.1";
   List.iter (fun (name, mat, r, g, b, bone) ->

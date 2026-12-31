@@ -65,9 +65,9 @@ let () =
   line "params_hash=shader_shader_material_bindless";
   line "rig=none";
   line "ground=false";
-  line "camera=-1.8,-4.6,2.2:0,0,0.3:45";
+  line "camera=-1.5,-3.9,1.95:0,0,0.35:45";
   line "light=area:0,-6,2:0,0,0.5:1,1,1:900:8,5";
-  line "background=0.169,0.173,0.184:1.3";
+  line "background=0.169,0.173,0.184:1.7";
   line "part=cube:cube.glb:plastic:0,0,1";
   line "texture=cube;file=bevy_logo_dark_rgb.png;tscale=1;uv=true";
   line "mat=cube;roughness=0.5;emissive=0,0,1;emission=0.7";

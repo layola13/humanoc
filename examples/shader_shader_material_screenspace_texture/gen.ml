@@ -359,9 +359,9 @@ let () =
   ex_id := 712;
   ex_camera := "4,-4,2.5:0,0,0.25:45";
   ex_lights := [ "light=point:4,-4,8:1,1,1:1002:0";
-                 "light=area:4,-6,5:0,0,0:1,1,1:220:7,5" ];
+                 "light=area:4,-6,5:0,0,0:1,1,1:140:7,5" ];
   ex_extra := [ "background=0.169,0.173,0.184:1.7";
-                "exposure=0.3" ];
+                "exposure=0.15" ];
   ex_header := "# Bevy examples/shader/shader_material_screenspace_texture.rs:\n# green plane 5x5 srgb(0.3,0.5,0.3), point light (4,8,4), cube\n# (0,0.5,0) sampling FlightHelmet ORM texture by viewport UV (pattern\n# screen-fixed), camera orbiting 45deg/s from (4,2.5,4). Baked:\n# fragment formula at snapshot viewport UVs = ORM centre crop\n# (dark-red/green-rim upper lens, orange rays, bright lower\n# lens), neon unlit tiles 12x12 per visible face.\n# BLOCKED: bob has NO viewport-UV/screenspace sampling/shader surface;\n# ORM map not sampled (formula crop approx), orbit static\n# snapshot, screen-fixity not shown in motion.\n# Similarity redo line7 (2026-12-30): invented rainbow gradient\n# retired for the ORM centre-crop formula, area fill +\n# exposure 0.3 lift the green plane, point 1002W (/998),\n# flat ClearColor bg; GPU shader still blocked.\n# GLB parts from gen.ml (bob Z-up); part list written by gen.ml.\n# Run (480p, 5 s video):\n#   ocaml tools/humanoc.ml render --project examples/shader_shader_material_screenspace_texture/shader_shader_material_screenspace_texture.humanoc \\\n#     --out build/examples/shader_shader_material_screenspace_texture --fast --size 854x480 \\\n#     --frames 150 --fps 30 --render shader_shader_material_screenspace_texture.gif\n"
 
 (* Baked fragment output: the upstream shader returns

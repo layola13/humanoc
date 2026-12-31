@@ -235,7 +235,7 @@ let () =
   List.iter (fun (name, _, _, amp) ->
     line "clippose=bounce:%s:0,%.4g,0:0,%.4g,0" name (-.amp) amp)
     (List.rev !bones);
-  line "camera=0,-7.6,0.4:0,0,0.2:45";
+  line "camera=0,-8.1,0.4:0,0,0.2:45";
   line "light=area:0,-7,1.5:0,0,0:1,1,1:1200:10,6";
   line "light=point:-4,-5,4:1,1,1:200:0.1";
   List.iter (fun (name, mat, r, g, b, bone, emission, transform) ->
