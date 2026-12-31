@@ -8,15 +8,19 @@
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/stroke_scene.ml";;
 #use "../../tools/texture_png.ml";;
+#use "../../tools/bevy_asset.ml";;
+#use "../../tools/png_palette.ml";;
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
   Hb_geometry.sphere_scene (dir ^ "/globe.glb") (-2.6, 0., 0.45) 1.15 28 18;
   Hb_geometry.sphere_scene (dir ^ "/hop_1.glb") (-0.95, 0., 1.25) 0.16 28 18;
   Hb_geometry.sphere_scene (dir ^ "/hop_2.glb") (-0.25, 0., 1.5) 0.16 28 18;
-  Hb_geometry.box_scene (dir ^ "/picture.glb") (1.75, 0., 0.45) (3., 0.12, 2.3) 0.;
+  Hb_geometry.box_scene (dir ^ "/picture_back.glb") (1.75, 0.14, 0.45) (2.5, 0.08, 2.5) 0.;
+  Hb_geometry.obox_scene (dir ^ "/picture.glb") (1.75, 0., 0.45) ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.)) (1.15, 1.15, 0.06);
   Texture_png.write_texture dir "globe.png" "globe" 384 192;
-  Texture_png.write_texture dir "bird.png" "pixel_dark" 300 230;
+  Bevy_asset.fetch "assets/branding" [ ("bevy_bird_dark.png", 10450, "7d5f57e1b8378d5be1da8368ffd74d65") ];
+  Png_palette.recode_rgba_rgb8 (Filename.concat dir "bevy_bird_dark.png") (Filename.concat dir "bevy_bird_dark_rgb.png");
   (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
      stroke label naming the mechanism (no-label cap), white neon
      on dark plate; each stroke segment is its own part. *)

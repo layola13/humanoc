@@ -8,17 +8,18 @@
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/stroke_scene.ml";;
 #use "../../tools/texture_png.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let () =
   let dir = Filename.dirname Sys.argv.(0) in
-  Hb_geometry.box_scene (dir ^ "/panel_default.glb") (-2.35, 0., -0.35) (2.1, 0.12, 1.55) 0.;
-  Hb_geometry.box_scene (dir ^ "/panel_meta.glb") (2.35, 0., -0.35) (2.1, 0.12, 1.55) 0.;
-  Hb_geometry.box_scene (dir ^ "/panel_settings.glb") (0., 0., 1.85) (2.1, 0.12, 1.55) 0.;
+  Hb_geometry.obox_scene (dir ^ "/panel_default.glb") (-2.35, 0., -0.35) ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.)) (0.775, 0.775, 0.06);
+  Hb_geometry.obox_scene (dir ^ "/panel_meta.glb") (2.35, 0., -0.35) ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.)) (0.775, 0.775, 0.06);
+  Hb_geometry.obox_scene (dir ^ "/panel_settings.glb") (0., 0., 1.85) ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.)) (0.775, 0.775, 0.06);
   Hb_geometry.box_scene (dir ^ "/tag_default.glb") (-2.35, 0., -1.35) (1.2, 0.18, 0.22) 0.;
   Hb_geometry.box_scene (dir ^ "/tag_meta.glb") (2.35, 0., -1.35) (1.2, 0.18, 0.22) 0.;
   Hb_geometry.box_scene (dir ^ "/tag_settings.glb") (0., 0., 0.85) (1.2, 0.18, 0.22) 0.;
-  Texture_png.write_texture dir "pixel_default.png" "pixel_dark" 256 192;
-  Texture_png.write_texture dir "pixel_nearest.png" "pixel_big" 256 192;
+  Bevy_asset.fetch "assets/branding" [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
+  
   (* Similarity redo line6 (docs/SIMILARITY.md): caption plate +
      stroke label naming the mechanism (no-label cap), white neon
      on dark plate; each stroke segment is its own part. *)
