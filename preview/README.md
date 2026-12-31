@@ -264,7 +264,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 
 ## traced 例登记（须 `--no-fast` / `--spp`，非 `--fast`）
 
-下列 6 例的注册渲染是 bob 路径追踪：`--fast`（drawn）画不出其
+下列 11 例的注册渲染是 bob 路径追踪：`--fast`（drawn）画不出其
 主体，drawn 预览图等于没图。注册口径的源头是各例
 `examples/<example>/<example>.humanoc` 头注（与 `main.rt` 同步）；
 `tools/preview/traced_examples.txt` 是其镜像注册表，
@@ -283,6 +283,9 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [spherical_area_lights](../examples/spherical_area_lights/) | 只有针尖高光，无镜面盘（半径递增看不见） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30，镜面盘递增+长春花蓝球）；150 帧视频 verify 交 Action |
 | [fog](../examples/fog/) | 只有雾消光、无 inscatter（台阶近黑、无雾霾） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，角机位+glass orb）；150 帧视频 verify 交 Action |
 | [fog_volumes](../examples/fog_volumes/) | 黑色轮廓光实心兔（无 SSS、无雾 inscatter） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，SSS 雾兔+黑背景）；150 帧视频 verify 交 Action |
+| [scrolling_fog](../examples/scrolling_fog/) | 只有雾消光、无 inscatter（近黑无雾霾） | `--spp 2` | traced 854×480 spp2 图已本地重渲（2026-12-31 线8 重做后协调收尾补图）；150 帧视频 verify 交 Action，workflow case 同轮补齐 |
+| [pan_orbit_camera_cad](../examples/pan_orbit_camera_cad/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
+| [pan_orbit_camera_custom_input_plugin](../examples/pan_orbit_camera_custom_input_plugin/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
 
 重渲命令（预览静帧，画廊同款相机/分辨率/第 0 帧；`--force`
 不可省，否则已有 png 会被 skip，drawn 旧帧换不掉）：

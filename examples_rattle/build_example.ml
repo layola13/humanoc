@@ -439,10 +439,16 @@ let () =
       end
       else if
         Filename.check_suffix f ".png" || Filename.check_suffix f ".hdr"
+        || Filename.check_suffix f ".jpeg"
+        || Filename.check_suffix f ".jpg"
       then begin
-        (* texture= picture assets (gen.ml-generated, never
-           committed) stage beside the extract like GLB parts,
-           or the render's #hb-asset manifest cannot find them. *)
+        (* texture= picture assets (gen.ml-generated or pinned-
+           fetched, never committed) stage beside the extract
+           like GLB parts, or the render's #hb-asset manifest
+           cannot find them. bob reads JPEG pictures (CMYK
+           excepted, bob/docs/FAQ.md); .ktx2 has no bob surface
+           and is deliberately not staged (blocked, registered
+           in docs/ASSET_AUDIT.md). *)
         copy_file (Filename.concat example_dir f) (Filename.concat out_dir f);
         incr staged_assets
       end)
