@@ -108,6 +108,9 @@ let build_crate (name, root, deps, _) =
                "camera.rt"; "geometry.rt"; "geometry_upload.rt";
                "fog_pass.rt"; "fog_depth.rt"; "fog_frame.rt"; "fog_pipeline.rt";
                "fog_scene.rt"; "fog_selftest.rt"; "fog_shaders.rt";
+               "fog_local_scene.rt"; "fog_local_spirv.rt";
+               "fog_local_pipeline.rt"; "fog_local_frame.rt";
+               "fog_local_selftest.rt";
                "fog_spirv.rt"; "scene_package.rt"; "scene_glb.rt";
                "scene_consume.rt"; "scene_selftest.rt";
                "scene_shader.rt"; "scene_setup.rt"; "scene_frame.rt";

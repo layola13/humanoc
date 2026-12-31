@@ -1,0 +1,585 @@
+// hb_gpu::fog_local_frame — real GPU run of the per-light
+// bounding-quad fog pass + shadow atlas (line2,
+// 2026-12-31; docs/FOG_CHANNEL.md section 12). Chain:
+// CPU D32 atlas upload (clear + occluded forms) -> fog
+// buffer RGBA16F cleared to the main-march stand-in
+// (base inscatter, T0) -> one additive bounding-quad
+// draw per light (inscatter only, RGB write mask, alpha
+// untouched) -> RGBA16F readback judged by
+// fog_local_scene::verify_local_pixels over four
+// scenarios (off / single / dual / atlas-occluded).
+// Half resolution (854x480 -> 427x240 fog buffer).
+//
+// Same degradation contract as fog_frame: no ICD / no
+// device / no graphics queue is Blocked (exit 3 in
+// probe_main), never a fake frame, never a bob fallback.
+// bob remains the sole acceptance truth; this frame
+// enters no preview/ledger/verify and the PPM is a spike
+// artefact only. Registered residuals: fog_local_scene
+// header (probe-form simplifications, atlas producer,
+// omni slots, depth binding, variable localSteps).
+
+use crate::fog_depth::{
+    create_color_render_pass, create_fog_image, create_framebuffer,
+    create_pipeline_layout, FogImage, PassDescriptor,
+};
+use crate::fog_local_pipeline::{
+    create_additive_quad_pipeline, create_compare_sampler,
+    create_local_descriptor, submit_scenario, upload_atlas,
+};
+use crate::fog_local_scene::{
+    atlas_texels, dual_rgba8, pack_local_uniform, probe_lights,
+    quad_vertices, verify_local_pixels, ATLAS_HEIGHT, ATLAS_WIDTH,
+    LOCAL_BASE_RGB, LOCAL_BASE_T, LOCAL_UNIFORM_BYTES,
+};
+use crate::fog_local_spirv::{
+    FOG_LOCAL_FRAGMENT_SPIRV, FOG_LOCAL_VERTEX_SPIRV,
+};
+use crate::geometry::{
+    upload_host_buffer, GeometryOutcome, HostBuffer, DEPTH_FORMAT,
+};
+use crate::pipeline::err_at;
+use crate::probe::{
+    device_type_name, version_parts, ClearFrame, ProbeOutcome,
+};
+use crate::resources::create_shader_module;
+use crate::shader::validate_spirv;
+use crate::sys::*;
+
+fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no frame produced, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+fn map_geometry<T>(r: Result<T, GeometryOutcome>) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => Err(ProbeOutcome::Blocked(reason)),
+        Err(GeometryOutcome::Err(reason)) => Err(ProbeOutcome::Err(reason)),
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(String::from(
+            "fog local: geometry outcome misuse",
+        ))),
+    }
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+fn device_name(buf: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = buf[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("(unnamed device)");
+    }
+    s
+}
+
+/// Run the per-light quad + shadow atlas probe at half
+/// the view size. SPIR-V structure and uniform size are
+/// checked before any Vulkan call, so a malformed module
+/// fails even with no ICD.
+pub fn run_fog_local_frame(width: u32, height: u32) -> ProbeOutcome {
+    if width < 2 || height < 2 || width > 8192 || height > 8192 {
+        return ProbeOutcome::Err(format!(
+            "size {}x{} out of spike bounds (2..=8192)",
+            width, height
+        ));
+    }
+    if let Err(e) = validate_spirv(FOG_LOCAL_VERTEX_SPIRV, "fog local vertex") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(FOG_LOCAL_FRAGMENT_SPIRV, "fog local march") {
+        return ProbeOutcome::Err(e);
+    }
+    let aspect = width as f32 / height as f32;
+    let lights = probe_lights();
+    let uniform_l1 = pack_local_uniform(&lights[0], aspect, 1.0);
+    let uniform_l1_off = pack_local_uniform(&lights[0], aspect, 0.0);
+    let uniform_l2 = pack_local_uniform(&lights[1], aspect, 1.0);
+    if uniform_l1.len() != LOCAL_UNIFORM_BYTES {
+        return ProbeOutcome::Err(format!(
+            "fog local uniform {} bytes, expected {}",
+            uniform_l1.len(), LOCAL_UNIFORM_BYTES
+        ));
+    }
+    unsafe {
+        run_local_unsafe(
+            width / 2, height / 2, aspect,
+            &uniform_l1, &uniform_l1_off, &uniform_l2,
+        )
+    }
+}
+
+unsafe fn run_local_unsafe(
+    fog_width: u32,
+    fog_height: u32,
+    aspect: f32,
+    uniform_l1: &[u8],
+    uniform_l1_off: &[u8],
+    uniform_l2: &[u8],
+) -> ProbeOutcome {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+    let app_name = b"humanoc-gpu-fog-local\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(
+        instance, fog_width, fog_height, aspect,
+        uniform_l1, uniform_l1_off, uniform_l2,
+    );
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(
+    instance: VkHandle,
+    fog_width: u32,
+    fog_height: u32,
+    aspect: f32,
+    uniform_l1: &[u8],
+    uniform_l1_off: &[u8],
+    uniform_l2: &[u8],
+) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present but no \
+             ICD/device on this machine; registered degradation, no frame \
+             produced, bob remains the acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical, &mut family_count, std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical, &mut family_count, families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut i = 0;
+    while i < families.len() {
+        if families[i].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(i as u32);
+            break;
+        }
+        i += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; a fog local \
+                 frame cannot run here, registered degradation",
+            ));
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+    let outcome = render_local(
+        device, queue, family, &type_flags, fog_width, fog_height,
+        aspect, uniform_l1, uniform_l1_off, uniform_l2,
+        name, device_type, api_version,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+/// Every handle the local chain creates; zero = not
+/// created yet, destroy() runs on every path.
+#[derive(Drop)]
+struct LocalChain {
+    sampler: VkHandle,
+    atlas_clear: FogImage,
+    atlas_occ: FogImage,
+    fog_buf: FogImage,
+    desc_l1: PassDescriptor,
+    desc_l1_off: PassDescriptor,
+    desc_l2: PassDescriptor,
+    desc_l1_occ: PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+}
+
+fn zero_image() -> FogImage {
+    FogImage { image: 0, memory: 0, view: 0 }
+}
+
+fn zero_descriptor() -> PassDescriptor {
+    PassDescriptor { layout: 0, pool: 0, set: 0 }
+}
+
+impl LocalChain {
+    fn new() -> LocalChain {
+        LocalChain {
+            sampler: 0,
+            atlas_clear: zero_image(),
+            atlas_occ: zero_image(),
+            fog_buf: zero_image(),
+            desc_l1: zero_descriptor(),
+            desc_l1_off: zero_descriptor(),
+            desc_l2: zero_descriptor(),
+            desc_l1_occ: zero_descriptor(),
+            layout: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            pipeline: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(device, self.pipeline, std::ptr::null());
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(device, self.framebuffer, std::ptr::null());
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(device, self.render_pass, std::ptr::null());
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(device, self.vertex_module, std::ptr::null());
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(device, self.fragment_module, std::ptr::null());
+        }
+        if self.layout != 0 {
+            vkDestroyPipelineLayout(device, self.layout, std::ptr::null());
+        }
+        self.desc_l1.destroy(device);
+        self.desc_l1_off.destroy(device);
+        self.desc_l2.destroy(device);
+        self.desc_l1_occ.destroy(device);
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        self.fog_buf.destroy(device);
+        self.atlas_occ.destroy(device);
+        self.atlas_clear.destroy(device);
+    }
+}
+
+unsafe fn render_local(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    aspect: f32,
+    uniform_l1: &[u8],
+    uniform_l1_off: &[u8],
+    uniform_l2: &[u8],
+    name: String,
+    device_type: u32,
+    api_version: u32,
+) -> ProbeOutcome {
+    // Uploads first (byte-verified by geometry.rt).
+    let uploads: [(&[u8], u32, &str); 6] = [
+        (uniform_l1, VK_BUFFER_USAGE_UNIFORM_BUFFER, "fog local uniform l1"),
+        (uniform_l1_off, VK_BUFFER_USAGE_UNIFORM_BUFFER, "fog local uniform l1 off"),
+        (uniform_l2, VK_BUFFER_USAGE_UNIFORM_BUFFER, "fog local uniform l2"),
+        (&quad_vertices(aspect), VK_BUFFER_USAGE_VERTEX_BUFFER,
+         "fog local quad vertices"),
+        (&atlas_texels(false), VK_BUFFER_USAGE_TRANSFER_SRC,
+         "fog local atlas clear staging"),
+        (&atlas_texels(true), VK_BUFFER_USAGE_TRANSFER_SRC,
+         "fog local atlas occluded staging"),
+    ];
+    let mut buffers: Vec<HostBuffer> = Vec::new();
+    let mut i = 0;
+    while i < uploads.len() {
+        match map_geometry(upload_host_buffer(
+            device, type_flags, uploads[i].1, uploads[i].0, uploads[i].2,
+        )) {
+            Ok(b) => buffers.push(b),
+            Err(outcome) => {
+                let mut j = 0;
+                while j < buffers.len() {
+                    buffers[j].destroy(device);
+                    j += 1;
+                }
+                return outcome;
+            }
+        }
+        i += 1;
+    }
+    let readback_len = (width as usize) * (height as usize) * 8;
+    let zeros: Vec<u8> = vec![0; readback_len];
+    let readback = match map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
+        &zeros, "fog local readback buffer",
+    )) {
+        Ok(b) => b,
+        Err(outcome) => {
+            let mut j = 0;
+            while j < buffers.len() {
+                buffers[j].destroy(device);
+                j += 1;
+            }
+            return outcome;
+        }
+    };
+    let mut chain = LocalChain::new();
+    let outcome = render_local_inner(
+        device, queue, family, type_flags, &mut chain, &buffers,
+        &readback, width, height,
+    );
+    chain.destroy(device);
+    readback.destroy(device);
+    let mut j = 0;
+    while j < buffers.len() {
+        buffers[j].destroy(device);
+        j += 1;
+    }
+    match outcome {
+        Ok(pixels) => ProbeOutcome::Ok(ClearFrame {
+            width,
+            height,
+            device_name: name,
+            device_type,
+            api_version,
+            queue_family: family,
+            pixels,
+        }),
+        Err(outcome) => outcome,
+    }
+}
+
+unsafe fn render_local_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    chain: &mut LocalChain,
+    buffers: &[HostBuffer],
+    readback: &HostBuffer,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    // buffers: 0 uniform l1, 1 uniform l1 off, 2 uniform l2,
+    // 3 quad vertices, 4 atlas clear staging, 5 atlas occ staging.
+    chain.sampler = create_compare_sampler(device)?;
+    chain.atlas_clear = create_fog_image(
+        device, type_flags, DEPTH_FORMAT,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_DEPTH, ATLAS_WIDTH, ATLAS_HEIGHT,
+        "fog local shadow atlas clear",
+    )?;
+    chain.atlas_occ = create_fog_image(
+        device, type_flags, DEPTH_FORMAT,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_DEPTH, ATLAS_WIDTH, ATLAS_HEIGHT,
+        "fog local shadow atlas occluded",
+    )?;
+    chain.fog_buf = create_fog_image(
+        device, type_flags, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR, width, height, "fog local buffer L_ins/T",
+    )?;
+    upload_atlas(
+        device, queue, family, &buffers[4], &chain.atlas_clear,
+        ATLAS_WIDTH, ATLAS_HEIGHT,
+    )?;
+    upload_atlas(
+        device, queue, family, &buffers[5], &chain.atlas_occ,
+        ATLAS_WIDTH, ATLAS_HEIGHT,
+    )?;
+    chain.desc_l1 = create_local_descriptor(
+        device, &buffers[0], chain.sampler, chain.atlas_clear.view)?;
+    chain.desc_l1_off = create_local_descriptor(
+        device, &buffers[1], chain.sampler, chain.atlas_clear.view)?;
+    chain.desc_l2 = create_local_descriptor(
+        device, &buffers[2], chain.sampler, chain.atlas_clear.view)?;
+    chain.desc_l1_occ = create_local_descriptor(
+        device, &buffers[0], chain.sampler, chain.atlas_occ.view)?;
+    chain.layout = create_pipeline_layout(device, chain.desc_l1.layout)?;
+    chain.vertex_module = create_shader_module(
+        device, FOG_LOCAL_VERTEX_SPIRV,
+        "vkCreateShaderModule(fog local vertex)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        device, FOG_LOCAL_FRAGMENT_SPIRV,
+        "vkCreateShaderModule(fog local march)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        device, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        device, chain.render_pass, &[chain.fog_buf.view], width, height,
+    )?;
+    chain.pipeline = create_additive_quad_pipeline(
+        device, chain.vertex_module, chain.fragment_module,
+        chain.layout, chain.render_pass, width, height,
+    )?;
+    let clear = [
+        LOCAL_BASE_RGB[0], LOCAL_BASE_RGB[1], LOCAL_BASE_RGB[2],
+        LOCAL_BASE_T,
+    ];
+    let scenario = |draws: &[(VkHandle, u32)]| -> Result<Vec<u8>, ProbeOutcome> {
+        submit_scenario(
+            device, queue, family, chain.render_pass, chain.framebuffer,
+            chain.pipeline, chain.layout, buffers[3].buffer,
+            chain.fog_buf.image, draws, clear, width, height,
+            readback.buffer, readback.memory,
+        )
+    };
+    let off = scenario(&[(chain.desc_l1_off.set, 0)])?;
+    let single = scenario(&[(chain.desc_l1.set, 0)])?;
+    let dual = scenario(&[(chain.desc_l1.set, 0), (chain.desc_l2.set, 6)])?;
+    let occ = scenario(&[(chain.desc_l1_occ.set, 0)])?;
+    match verify_local_pixels(&off, &single, &dual, &occ, width, height) {
+        Ok(rep) => {
+            println!(
+                "gpu: fog local {}x{} (fog buffer, half res) per-light \
+                 quad + shadow atlas readback ok off gain {:.4} single \
+                 L1 R +{:.4} L2 B +{:.4} dual L1 R +{:.4} L2 B +{:.4} \
+                 occ L1 R +{:.4} lit R +{:.4}/{:.4} max|T-T0| {:.4} \
+                 outside dev {:.4}",
+                width, height, rep.off_max_gain, rep.single_l1_gain_r,
+                rep.single_l2_gain_b, rep.dual_l1_gain_r,
+                rep.dual_l2_gain_b, rep.occ_l1_gain_r,
+                rep.occ_lit_gain_r, rep.clear_lit_gain_r,
+                rep.max_t_dev, rep.outside_max_dev
+            );
+            Ok(dual_rgba8(&dual, width, height))
+        }
+        Err(e) => Err(ProbeOutcome::Err(e)),
+    }
+}

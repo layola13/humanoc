@@ -451,3 +451,31 @@ loud BLOCKED exit 3；帧不进 preview/台账。omni cube
 atlas 的 shader 形与 atlas 生产者（阴影渲染 pass）
 同属此残余，CPU 契约已钉。bob 仍表面/反射唯一验收
 真相，GPU/CPU 雾帧不进相似度台账。
+
+**GPU 真跑已落（2026-12-31 线2，fast 不光追口径）**：
+上段「GPU 真跑未落」残余由本段 supersede。手写 SPIR-V
+（`fog_local_spirv.rt`，vertex 143 词 + fragment 12132
+词，24 步展开）+ `fog_local_scene/pipeline/frame.rt`：
+每灯一个包围 quad draw（切线射线精确界、非全屏）单独
+march，只加 inscatter（ONE/ONE additive + RGB 写掩码，
+alpha/T 物理不可写），shadow atlas D32 比较采样每步
+恰一 tap（OpImageSampleDrefImplicitLod ×24 自测钉死）、
+黄金角 2.39996 螺旋半径 1 texel、钳 slot 内、无 normal
+offset。SwiftShader `hb_gpu_probe --fog-local` 854×480
+→427×240 半分辨率 readback exit 0：关灯增益 0.0000、
+单灯 L1 R +0.0886（L2 区 B +0.0000）、双灯 L2 B
++0.1164 且 L1 区不变 +0.0886、atlas 半 slot 遮挡后
+L1 区增益 0.0000 而亮半区 +0.0624/0.0635、max|T−T0|
+0.0001、quad 外偏差 0.0000；无 ICD loud BLOCKED
+exit 3。hb_gpu 自测 240（本线 +40，含 quad 保守包含、
+uniform/atlas 布局、螺旋钳 slot、合成四场景正负探针）。
+探针形简化如实登记（不冒充全契约）：均匀密度（高度
+衰减 0、解析 T=exp(−σs)）、球区间裁剪+逐样本锥（无锥
+二次区间裁剪）、固定 24 步展开（localSteps 可变仍 CPU
+参考形）、无深度纹理（主 march 已深度真绑、此处远端
+max_distance）、atlas 生产者为 CPU 上传 D32（阴影渲染
+pass 未落）、仅 spot slot（omni cube 仍 CPU 契约）、
+nearest 比较采样（硬件 PCF 线性形未跑）。确定性步进/
+屏幕空间 raymarch 近似、不用真实光线追踪换画质
+（用户 2026-12-31 fast 口径）；bob 仍表面/反射唯一
+验收真相，GPU 帧不进 preview/台账。
