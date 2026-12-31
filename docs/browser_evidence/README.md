@@ -500,7 +500,7 @@ kind 2 noise                  0.0154
 kind 3 marble                 0.0276
 kind 4 wood                   0.0618
 kind 6 brick                  0.0046
-kind 7 voronoi                0.1581
+kind 7 voronoi                0.0545
 kind 8 wave                   0.0085
 kind 9 stripes                0.0000
 ```
@@ -511,8 +511,9 @@ multiply checked against 64-bit arithmetic on 20000 random pairs and
 read back from the GPU against an exact reference -- with bob's 2.03
 fbm advance and its footprint octave dropping. That brought noise to
 0.0154, brick 0.0046, wave 0.0085, marble 0.0276 and wood 0.0618.
-Voronoi is 0.1581: bob hashes permuted coordinates for its cell points,
-which the chunk approximates with one hash of offset coordinates.
+Voronoi is 0.0545: its cell points hash permuted coordinates with an
+offset on the permuted set (the chunk first added the offsets to the
+wrong axis, 0.1581, now fixed).
  An earlier version of the
 probe reported inverted values -- it read the albedo red channel and
 compared it as 1 - red -- which is fixed here.
