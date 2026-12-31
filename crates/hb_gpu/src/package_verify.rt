@@ -29,10 +29,20 @@
 // environment; material is additionally pinned by the CPU
 // shade mirror + per-draw push-constant index).
 
+use crate::env_ibl::{
+    env_box_of, env_ibl_term, env_intensity_of,
+    set_env_in_uniform, ENV_BOX_CENTER, ENV_BOX_HALF,
+    ENV_ROUGH_UNSTATED,
+};
 use crate::hdr_present::{present_byte, present_channel, srgb_to_linear};
-use crate::package_shader::{AMBIENT_FLOOR, POINT_ATTEN, SUN_ATTEN};
+use crate::package_shader::{
+    AMBIENT_FLOOR, AREA_RECT_FALLOFF, AREA_RECT_GAIN,
+    CLEARCOAT_PEAK_NORM, CLEARCOAT_ROUGH_GATE, POINT_ATTEN,
+    STRIP_BROADEN, SUN_ATTEN,
+};
 use crate::scene_consume::{
-    read_f32, OFF_CLEAR, OFF_COUNTS, OFF_ENV, OFF_LIGHTS,
+    read_f32, OFF_CLEAR, OFF_COUNTS, OFF_ENV, OFF_ENV_IBL,
+    OFF_LIGHTS,
     OFF_MATERIALS, SCENE_LIGHT_BYTES, SCENE_MATERIAL_BYTES,
     SCENE_UNIFORM_BYTES,
 };
@@ -126,7 +136,13 @@ pub fn verify_package_pixels(
 /// Subject-pixel change between two frames of the same scene:
 /// (changed subject pixels, subject pixels, mean abs channel
 /// delta over subject). Clear pixels must not move; a moved
-/// clear pixel is an error, not a statistic.
+/// clear pixel is an error, not a statistic -- unless the
+/// clear colour presents near-black (all bytes < 16): then
+/// dark subject pixels collide with the clear bytes by
+/// colour alone (playcanvas_car showroom: background 0.02,
+/// walls/ceiling present at the same bytes), the colour mask
+/// is invalid, and every pixel counts as subject instead.
+/// A bright clear that moves still errors.
 pub fn subject_diff(
     a: &[u8],
     b: &[u8],
@@ -139,27 +155,29 @@ pub fn subject_diff(
         ));
     }
     let clear = clear_bytes(clear, exposure_stops);
+    let dark_clear = clear[0] < 16 && clear[1] < 16 && clear[2] < 16;
     let total = a.len() / 4;
     let mut subject = 0usize;
     let mut changed = 0usize;
     let mut delta = 0u64;
+    let mut moved_clear = 0usize;
+    let mut first_moved_clear = 0usize;
     let mut i = 0usize;
     while i < total {
         let is_clear = a[i * 4] == clear[0]
             && a[i * 4 + 1] == clear[1]
             && a[i * 4 + 2] == clear[2];
-        if is_clear {
-            if b[i * 4] != clear[0]
+        if is_clear
+            && (b[i * 4] != clear[0]
                 || b[i * 4 + 1] != clear[1]
-                || b[i * 4 + 2] != clear[2]
-            {
-                return Err(format!(
-                    "gpu package verify: clear pixel {} moved \
-                     under uniform mutation",
-                    i
-                ));
+                || b[i * 4 + 2] != clear[2])
+        {
+            if moved_clear == 0 {
+                first_moved_clear = i;
             }
-        } else {
+            moved_clear += 1;
+        }
+        if !is_clear {
             subject += 1;
             let mut px_delta = 0u64;
             let mut c = 0;
@@ -174,6 +192,35 @@ pub fn subject_diff(
             delta += px_delta;
         }
         i += 1;
+    }
+    if moved_clear > 0 && !dark_clear {
+        return Err(format!(
+            "gpu package verify: clear pixel {} moved \
+             under uniform mutation",
+            first_moved_clear
+        ));
+    }
+    if moved_clear > 0 && dark_clear {
+        // Colour mask invalid (see header): recount over
+        // every pixel as subject.
+        subject = total;
+        changed = 0;
+        delta = 0;
+        i = 0;
+        while i < total {
+            let mut px_delta = 0u64;
+            let mut c = 0;
+            while c < 3 {
+                let d = a[i * 4 + c] as i32 - b[i * 4 + c] as i32;
+                px_delta += if d < 0 { (-d) as u64 } else { d as u64 };
+                c += 1;
+            }
+            if px_delta > 0 {
+                changed += 1;
+            }
+            delta += px_delta;
+            i += 1;
+        }
     }
     if subject == 0 {
         return Err(String::from(
@@ -225,6 +272,29 @@ pub fn mutate_env_darken(uniform: &[u8]) -> Vec<u8> {
     };
     put_f32(&mut out, OFF_ENV + 32 + 8, exposure - 3.0);
     put_f32(&mut out, OFF_ENV + 32 + 12, 1.0);
+    out
+}
+
+/// Mutation probe: env IBL boosted (stated intensity =
+/// effective + 8, box mode kept), the env analogue of
+/// env-darken's -3 stops: at car exposure (-3.3 stops)
+/// the honest on/off delta is sub-byte on most subject
+/// pixels, so the consumption proof exaggerates. Proves
+/// the fragment really consumes env3.zw in both the
+/// default-on frame and an --env-intensity 0 frame; the
+/// honest A/B is the probe flag, quantified in
+/// docs/FAST_PIPELINE.md section 8.
+pub fn mutate_env_boost(uniform: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(uniform);
+    let mode = read_f32(uniform, OFF_ENV + 60);
+    let effective =
+        env_intensity_of(read_f32(uniform, OFF_ENV + 56), mode);
+    set_env_in_uniform(
+        &mut out,
+        effective + 8.0,
+        env_box_of(mode),
+    );
     out
 }
 
@@ -334,6 +404,7 @@ pub fn shade_package_pixel(
         }
     }
     let mut spec = [0.0f32; 3];
+    let mut clearcoat = [0.0f32; 3];
     let lights = read_f32(uniform, OFF_COUNTS) as usize;
     let mut i = 0;
     while i < lights {
@@ -393,6 +464,16 @@ pub fn shade_package_pixel(
             }
             (to_l_point, a)
         };
+        // Line4 rect/strip + clearcoat (package_shader
+        // header formula, mirrored exactly).
+        let d2m = if d2 > 0.000001 { d2 } else { 0.000001 };
+        let r2 = size * size / d2m;
+        let atten = if kind == 0.0 {
+            atten * AREA_RECT_GAIN * (1.0 + r2)
+                / (1.0 + AREA_RECT_FALLOFF * r2)
+        } else {
+            atten
+        };
         let ndl = dot(n, to_l);
         let ndl = if ndl > 0.0 { ndl } else { 0.0 };
         let hv = normalize([
@@ -402,21 +483,90 @@ pub fn shade_package_pixel(
         ]);
         let ndh = dot(n, hv);
         let ndh = if ndh > 0.0 { ndh } else { 0.0 };
-        let spec_s = atten * ndh.powf(shininess)
+        let broad = 1.0 + STRIP_BROADEN * r2;
+        let spec_exp = if kind == 0.0 {
+            shininess / broad
+        } else {
+            shininess
+        };
+        let spec_s = atten * ndh.powf(spec_exp)
+            * if spec_on { 1.0 } else { 0.0 };
+        let cc_w0 = CLEARCOAT_ROUGH_GATE - roughness;
+        let cc_w = if cc_w0 > 0.0 { cc_w0 } else { 0.0 };
+        let vdh0 = dot(view, hv);
+        let vdh = if vdh0 > 0.0 { vdh0 } else { 0.0 };
+        let ft = 1.0 - vdh;
+        let fres = 0.04 + 0.96 * ft * ft * ft * ft * ft;
+        let cc_s = atten
+            * ndh.powf((shininess * 4.0 + CLEARCOAT_PEAK_NORM)
+                / broad)
+            * fres * cc_w * CLEARCOAT_PEAK_NORM
             * if spec_on { 1.0 } else { 0.0 };
         let mut c = 0;
         while c < 3 {
             irr[c] += color[c] * atten * ndl;
             spec[c] += color[c] * spec_s;
+            clearcoat[c] += color[c] * cc_s;
             c += 1;
         }
         i += 1;
     }
+    // Emissive vec4 at +48: rgb * resolved strength (0 when
+    // unstated), added pre-fog like the fragment shader.
+    let emissive = vec3_at(uniform, mbase + 48);
+    let emission = read_f32(uniform, mbase + 60);
     let mut col = [
-        base[0] * irr[0] + f0[0] * spec[0],
-        base[1] * irr[1] + f0[1] * spec[1],
-        base[2] * irr[2] + f0[2] * spec[2],
+        base[0] * irr[0] + f0[0] * spec[0] + clearcoat[0]
+            + emissive[0] * emission,
+        base[1] * irr[1] + f0[1] * spec[1] + clearcoat[1]
+            + emissive[1] * emission,
+        base[2] * irr[2] + f0[2] * spec[2] + clearcoat[2]
+            + emissive[2] * emission,
     ];
+    // Global env IBL (line3, env_ibl header): all
+    // materials eat the studio env by default
+    // (useSkybox), env3.zw intensity/mode; effective
+    // metal only when the PBR pair is stated, roughness
+    // unstated takes the registered default. Box centre/
+    // half from the uniform tail (OFF_ENV_IBL+16/+32,
+    // scene_consume layout) when box_stated, else the
+    // registered studio box -- same select as the SPIR-V.
+    let box_stated =
+        read_f32(uniform, OFF_ENV_IBL + 16 + 12) > 0.0;
+    let box_center = if box_stated {
+        vec3_at(uniform, OFF_ENV_IBL + 16)
+    } else {
+        ENV_BOX_CENTER
+    };
+    let box_half = if box_stated {
+        vec3_at(uniform, OFF_ENV_IBL + 32)
+    } else {
+        ENV_BOX_HALF
+    };
+    let env_term = env_ibl_term(
+        n,
+        view,
+        world,
+        base,
+        if spec_on { metallic } else { 0.0 },
+        if roughness_stated {
+            roughness
+        } else {
+            ENV_ROUGH_UNSTATED
+        },
+        env_intensity_of(
+            read_f32(uniform, OFF_ENV + 56),
+            read_f32(uniform, OFF_ENV + 60),
+        ),
+        env_box_of(read_f32(uniform, OFF_ENV + 60)),
+        box_center,
+        box_half,
+    );
+    let mut c = 0;
+    while c < 3 {
+        col[c] += env_term[c];
+        c += 1;
+    }
     let sigma = if read_f32(uniform, OFF_ENV + 4) > 0.0 {
         read_f32(uniform, OFF_ENV)
     } else {
