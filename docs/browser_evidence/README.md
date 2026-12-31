@@ -495,16 +495,21 @@ bob's pattern() over a 64x64 grid) gives:
 
 ```
 kind 1 checker    mean|diff| 0.0000
-kind 2 noise                  0.1215
-kind 3 marble                 0.1123
-kind 4 wood                   0.1839
-kind 6 brick                  0.0217
-kind 7 voronoi                0.2167
-kind 8 wave                   0.0840
+kind 2 noise                  0.0906
+kind 3 marble                 0.1287
+kind 4 wood                   0.1736
+kind 6 brick                  0.0185
+kind 7 voronoi                0.1570
+kind 8 wave                   0.0507
 kind 9 stripes                0.0000
 ```
 
 Checker and stripes are exact (they are discrete); the rest differ by
-the noise and derivative terms, as expected. An earlier version of the
+the remaining terms: the chunk's noise is now bob's 64-bit integer hash
+(uvec2 arithmetic in GLSL), which cut wave 0.0840 -> 0.0507, voronoi
+0.2167 -> 0.1570, noise 0.1215 -> 0.0906 and brick 0.0217 -> 0.0185
+against the previous float noise; the leftover is the derivative-aware
+fbm (footprint octave dropping and the gradient), which the chunk does
+not carry. An earlier version of the
 probe reported inverted values -- it read the albedo red channel and
 compared it as 1 - red -- which is fixed here.
