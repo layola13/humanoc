@@ -5,94 +5,89 @@
    PNG/ASTC4x4/BC7/ETC2 variants every 3 s; DirectionalLight
    illuminance 32000 rot_x(-pi/4) rotate_y 0.5 rad/s;
    GlobalAmbientLight srgb(210,220,240) brightness 1;
-   FreeCamera Bevy (0,0,8)->origin fov 45.
-   2026-12-31 line6 redo: the TRUE Ryfjallet_cubemap.png is
-   fetched pinned+verified (tools/bevy_asset.ml, never
-   committed); the camera looks along Bevy -z, so the negz
-   face (last of posx/negx/posy/negy/posz/negz stacked
-   256x256 faces) is cropped losslessly in OCaml (inflate +
-   unfilter via tools/png_palette.ml, derived png never
-   committed) and textured on a 32x32 backdrop panel at
-   bob y=16: panel subtends the cubemap face's 90 degrees
-   from the camera at (0,-8,0), so the fov-45 frame crops
-   the face centre exactly as the upstream skybox does.
-   BLOCKED: true cubemap sampling / compressed-format
-   cycling / stacked-2d reinterpretation (single negz face
-   panel stands in, registered), light rotation, TAA/SSAO/
-   Msaa::Off, FreeCamera input. Skybox brightness 1000 +
-   ambient -> frontal area fill; sun power calibrated.
+   Msaa::Off + TAA + SSAO; FreeCamera Bevy (0,0,8)->origin
+   fov 45.
+   Detail pass (2026-12-31 line3, upstream source
+   item-by-item):
+   - TRUE FACE AT FULL RESOLUTION: Bevy's asset is Humus's
+     2048x2048 negz.jpg resized to a 256x256 stacked PNG
+     (assets/textures/Ryfjallet_cubemap_readme.txt:
+     mogrify -resize 256x256). The 256 face centre crop
+     upscaled 8x was the blur/wash the audit flagged. Here
+     the original 2048 negz face is fetched pinned
+     (commit+size+md5 verified, never committed) from a
+     GitHub mirror of the Humus cubemap set and textured
+     on the backdrop panel (half 24 at bob y=16, camera
+     (0,-8,0): subtends the face's 90 degrees, fov 45
+     crops the face centre exactly as upstream).
+   - Orientation: lake-left / peak-bottom is cubemap
+     inside-view truth (negz face u runs toward -x seen
+     from inside), NOT a mirror defect; kept as upstream.
+   - Wash fix: neon emission 0.55 + exposure -0.4
+     (Skybox brightness 1000 + TonyMcMapface approximated;
+     full neon washed the upper 60% white, probed).
+   - Sun: illuminance 32000 rot_x(-pi/4) -> bob sun
+     (0,0.2,-1) power 0.5 calibrated, fixed initial dir;
+     ambient srgb(210,220,240) b=1 has no geometry to
+     light upstream either (no scene meshes), omitted.
+   - Missing/blocked: true cubemap sampling (single negz
+     panel), ASTC/BC7/ETC2 cycling + stacked-2d cube
+     reinterpretation, light rotation 0.5 rad/s, TAA/SSAO/
+     Msaa::Off, FreeCamera input.
+   The fetched JPEG is written as ryfjallet_negz.png:
+   bob's picture loader sniffs content (anisotropy
+   precedent: basecolor jpeg under .png name); hb_cli
+   gates texture files to .png/.hdr by extension.
    Parts are GLB (AGENTS.md default) via hb_geometry;
    run with cwd = this directory:
    (cd examples/skybox && ocaml gen.ml) *)
 #use "../../tools/hb_geometry.ml";;
-#use "../../tools/bevy_asset.ml";;
-#use "../../tools/png_palette.ml";;
+#load "unix.cma";;
 
 let dir = Filename.dirname Sys.argv.(0)
 let path name = Filename.concat dir name
 
-(* Lossless crop of one 256x256 face from the stacked
-   256x1536 RGB8 non-interlaced cubemap PNG. *)
-let crop_face src dst face =
-  let s = Png_palette.read_file src in
-  let w = ref 0 and h = ref 0 in
-  let idat = Buffer.create 65536 in
-  let pos = ref 8 in
-  while !pos + 8 <= String.length s do
-    let len = Png_palette.be32 s !pos in
-    let typ = String.sub s (!pos + 4) 4 in
-    let data = String.sub s (!pos + 8) len in
-    (match typ with
-     | "IHDR" ->
-         w := Png_palette.be32 data 0;
-         h := Png_palette.be32 data 4;
-         if Char.code data.[8] <> 8 || Char.code data.[9] <> 2
-            || Char.code data.[12] <> 0 then
-           failwith (src ^ ": want non-interlaced RGB8 PNG")
-     | "IDAT" -> Buffer.add_string idat data
-     | _ -> ());
-    pos := !pos + 12 + len
-  done;
-  if !w <> 256 || !h <> 1536 then
-    failwith (src ^ ": want 256x1536 stacked cubemap");
-  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
-  let stride = !w * 3 in
-  let out = Bytes.make (256 * stride) '\000' in
-  let prev = ref (Bytes.make stride '\000') in
-  for y = 0 to !h - 1 do
-    let off = y * (1 + stride) in
-    let filter = Char.code raw.[off] in
-    let row = Bytes.of_string (String.sub raw (off + 1) stride) in
-    for x = 0 to stride - 1 do
-      let a = if x < 3 then 0 else Char.code (Bytes.get row (x - 3)) in
-      let b = Char.code (Bytes.get !prev x) in
-      let c = if x < 3 then 0 else Char.code (Bytes.get !prev (x - 3)) in
-      let v = Char.code (Bytes.get row x) in
-      let r = match filter with
-        | 0 -> v | 1 -> v + a | 2 -> v + b
-        | 3 -> v + (a + b) / 2
-        | 4 ->
-            let p = a + b - c in
-            let pa = abs (p - a) and pb = abs (p - b)
-            and pc = abs (p - c) in
-            v + (if pa <= pb && pa <= pc then a
-                 else if pb <= pc then b else c)
-        | _ -> failwith (src ^ ": bad filter") in
-      Bytes.set row x (Char.chr (r land 0xFF))
-    done;
-    prev := row;
-    if y >= face * 256 && y < (face + 1) * 256 then
-      Bytes.blit row 0 out ((y - face * 256) * stride) stride
-  done;
-  Png_palette.write_png_rgb8 dst 256 256 (Bytes.to_string out)
+(* Pinned fetch of the true 2048x2048 Ryfjallet negz face
+   (Humus CC-BY 3.0; mirror gam0022/hanamaru-renderer
+   textures/cube/Ryfjallet/negz.jpg). Size+md5 verified
+   before bob sees it; cached match stays offline. *)
+let fetch_negz dst =
+  let size = 1004938 in
+  let md5 = "bfb0e5f384e1155eb0e17c0134a3c2ef" in
+  let url =
+    "https://raw.githubusercontent.com/gam0022/hanamaru-renderer/"
+    ^ "f292ed3646e67b69ca96360fac71cd55d96f39a1/"
+    ^ "textures/cube/Ryfjallet/negz.jpg" in
+  let md5_hex file =
+    let digest = Digest.file file in
+    let buf = Buffer.create 32 in
+    String.iter
+      (fun c -> Printf.bprintf buf "%02x" (Char.code c))
+      digest;
+    Buffer.contents buf in
+  let matches file =
+    Sys.file_exists file
+    && (Unix.stat file).Unix.st_size = size
+    && md5_hex file = md5 in
+  if matches dst then
+    Printf.printf "skybox: %s cached (size+md5 ok)\n%!" dst
+  else begin
+    let tmp = dst ^ ".tmp" in
+    let code =
+      Sys.command
+        (Printf.sprintf "curl -fsSL -o %s %s"
+           (Filename.quote tmp) (Filename.quote url)) in
+    if code <> 0 then
+      failwith (Printf.sprintf "skybox: curl failed (%d) %s" code url);
+    if not (matches tmp) then begin
+      (try Sys.remove tmp with _ -> ());
+      failwith "skybox: negz.jpg size/md5 mismatch (pinned fetch)"
+    end;
+    Sys.rename tmp dst
+  end
 
 let () =
-  Bevy_asset.fetch "assets/textures"
-    [ ("Ryfjallet_cubemap.png", 669336,
-       "ab8a15159d405e89085e7603324ede51") ];
-  (* negz = face 5, the face the upstream camera sees *)
-  crop_face (path "Ryfjallet_cubemap.png")
-    (path "ryfjallet_negz.png") 5;
+  fetch_negz (path "ryfjallet_negz.png");
   Hb_geometry.obox_scene (path "backdrop.glb") (0., 16., 0.)
     ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.)) (24., 24., 0.2);
   let oc = open_out (path "skybox.humanoc") in
@@ -106,14 +101,19 @@ let () =
      # brightness 1; Msaa::Off + TAA + SSAO; FreeCamera bevy\n\
      # (0,0,8)->origin fov 45. Bevy Y-up -> bob Z-up\n\
      # (x,y,z)->(x,-z,y): camera (0,-8,0)->origin kept exact.\n\
-     # 2026-12-31 line6 redo: TRUE Ryfjallet_cubemap.png fetched\n\
-     # pinned+verified by gen.ml (never committed), negz face\n\
-     # cropped losslessly and textured on a 32x32 backdrop at\n\
-     # y=16 subtending the face's 90 degrees, so fov 45 crops\n\
-     # the face centre as upstream. BLOCKED: true cubemap\n\
-     # sampling, compressed-format cycling, light rotation,\n\
-     # TAA/SSAO/FreeCamera (registered, not faked). Skybox\n\
-     # brightness + ambient -> frontal area fill; sun calibrated.\n\
+     # Detail pass (2026-12-31 line3): TRUE 2048x2048 negz\n\
+     # face (Humus original; Bevy asset is it resized to\n\
+     # 256) fetched pinned commit+size+md5 by gen.ml, never\n\
+     # committed, textured on backdrop half-24 at y=16\n\
+     # subtending the face's 90 degrees so fov 45 crops the\n\
+     # centre as upstream; lake-left is cubemap inside-view\n\
+     # truth, not a mirror defect. Neon emission 0.55 +\n\
+     # exposure -0.4 approximate Skybox brightness 1000 +\n\
+     # TonyMcMapface (full neon washed upper frame white).\n\
+     # Ambient has no upstream geometry to light, omitted;\n\
+     # sun 32000 calibrated to bob 0.5, rotation blocked.\n\
+     # BLOCKED: true cubemap sampling, ASTC/BC7/ETC2 cycling,\n\
+     # stacked-2d reinterpretation, TAA/SSAO/Msaa/FreeCamera.\n\
      # Regenerate: (cd examples/skybox && ocaml gen.ml)\n\
      # Run (480p, 5 s video):\n\
      #   ocaml tools/humanoc.ml render --project examples/skybox/skybox.humanoc \\\n\
@@ -127,7 +127,9 @@ let () =
      ground=false\n\
      camera=0,-8,0:0,0,0:45\n\
      light=sun:0,0.2,-1:1,1,1:0.5\n\
+     exposure=-0.4\n\
      part=backdrop:backdrop.glb:neon:1,1,1\n\
-     texture=backdrop;file=ryfjallet_negz.png;tscale=1;uv=true\n";
+     texture=backdrop;file=ryfjallet_negz.png;tscale=1;uv=true\n\
+     mat=backdrop;roughness=1;emissive=1,1,1;emission=0.55\n";
   close_out oc;
-  print_endline "skybox: true Ryfjallet negz backdrop written"
+  print_endline "skybox: true 2048 Ryfjallet negz backdrop written"
