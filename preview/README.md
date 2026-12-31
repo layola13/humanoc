@@ -402,11 +402,12 @@ workflow `case`（+ `docs/RENDER_CI.md` 表），缺一即漂移。
 | [blend_graph](../examples/blend_graph/) | ![blend_graph](png/blend_graph.png) | verify ok (18 parts, 2 lights) |
 | [3d_viewport_to_world](../examples/3d_viewport_to_world/) | ![3d_viewport_to_world](png/3d_viewport_to_world.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
 | [part_transforms](../examples/part_transforms/) | ![part_transforms](png/part_transforms.png) | 本地 bob 单帧真渲染 verify ok；150 帧视频 verify 交 Action |
-| [human_white](../examples/human_white/) | ![human_white](png/human_white.png) | 整身白模单皮，本地 bob 单帧真渲染 verify ok；Action 无 MPFB 数据 |
+| [human_white](../examples/human_white/) | ![human_white](png/human_white.png) | 整身白模单皮，854x480 横图（640x800 竖图已消除）本地 bob 1.4 单帧真渲染 verify ok（7 parts, 3 lights）；补细节：冷色轮廓光、地面/台座圆盘/身高标尺（0.5/1.0/1.5m 刻度）、白模 clearcoat 0.25/roughness 0.45；缺：眼球/牙/发三槽位与皮肤纹理（白模本义不装）；Extract 等价 19 语义行；Action 无 MPFB 数据，150 帧交 Action |
 | [human_anim](../examples/human_anim/) | ![human_anim](png/human_anim.png) | 单皮 morph+骨骼 wave/walk 双 clip，本地 bob 真渲染 854x480 verify ok（2 parts, 2 lights, body watertight；Extract 等价 48 语义行，150 帧本地冒烟 verify ok）；显式权重 sidecar 导出、bob 导入 blocked（docs/tracks/line7-human-anim.md）；150 帧 Action verify 待 run |
-| [human_skin](../examples/human_skin/) | ![human_skin](png/human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，本地 bob 真渲染 854x480 verify ok（3 parts, 2 lights, 双体 watertight）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
+| [human_skin](../examples/human_skin/) | ![human_skin](png/human_skin.png) | A/B 单皮+面部 morph+皮肤纹理，854x480 横图（640x800 竖图已消除，双体整身入画）本地 bob 1.4 真渲染 verify ok（9 parts, 3 lights, 双体 watertight）；补细节：冷色轮廓光、双台座圆盘、共享身高标尺、皮肤 clearcoat 0.3/roughness 0.5；缺：眼球/牙/发三槽位（本例口径外）、服装；Extract 等价 25 语义行；Action 无 MPFB 数据，150 帧交 Action |
 | [human_expression](../examples/human_expression/) | ![human_expression](png/human_expression.png) | A smile / B anger 表情预设（眉/眼睑/唇联动 morph 在皮上）+眼球/牙/发三槽位地标贴合，本地 bob 真渲染 854x480 verify ok（27 parts, 2 lights, 全 watertight）；Action 150 帧 verify 待 run |
-| [human_full](../examples/human_full/) | ![human_full](png/human_full.png) | 单皮+眼球/牙/头发槽位，`MPFB_DATA` 供给后 gen.ml + Extract 等价 ok（89 语义行），本地 bob 1.4 单帧真渲染 854x480 verify ok（26 parts, 2 lights）；Action 无 MPFB 数据，150 帧 verify 待数据供给 |
+| [human_full](../examples/human_full/) | ![human_full](png/human_full.png) | 单皮+眼球/牙/头发槽位，854x480 横图（640x800 竖图已消除）本地 bob 1.4 单帧真渲染 verify ok（27 parts, 3 lights）；补细节：冷色轮廓光、台座圆盘、皮肤/服装/头发 clearcoat+roughness 材质；缺：鞋（赤脚）、布料模拟、strand roots 重解、眼动/眨眼、显式权重（头注 BLOCKED）；Extract 等价 94 语义行；Action 无 MPFB 数据，150 帧交 Action |
+| [human_rig](../examples/human_rig/) | ![human_rig](png/human_rig.png) | 骨骼椭球段+wave clip，854x480 横图（640x800 竖图已消除）本地 bob 1.4 单帧真渲染 verify ok（28 parts, 3 lights）；补细节：冷色轮廓光、台座圆盘、12 白色关节球（肩/肘/腕/髋/膝/踝绑骨）、段 clearcoat 0.45/roughness 0.35；缺：手指/脚趾/面骨、显式权重、真皮网格（椭球段本义）；Extract 等价 80 语义行；150 帧交 Action |
 
 shader_advanced 13 + math 4（扩评 75 例之二类）2026-12-30
 线6 横图重渲复评：17 例本地 bob --fast 单帧 854×480

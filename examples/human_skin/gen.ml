@@ -8,6 +8,8 @@
    merged over presets; out-of-range fails loudly in hb_cli.
    CC0 data read-only: $MPFB_DATA or ~/workspace/refs/mpfb2/
    src/mpfb/data. Generated .glb/.png gitignored. *)
+#use "../../tools/hb_geometry.ml";;
+
 let fail fmt =
   Printf.ksprintf (fun msg -> prerr_endline ("human_skin gen: " ^ msg); exit 1) fmt
 
@@ -77,4 +79,16 @@ let () =
     "HUMANOC_SKIN_MORPH_B" "0.65" "human_b.glb" None;
   run
     [ hb_cli; "geometry"; "cuboid"; "--out"; "ground.glb";
-      "--params"; "size=6:0.02:6"; "--center"; "0,-0.01,0" ]
+      "--params"; "size=6:0.02:6"; "--center"; "0,-0.01,0" ];
+  (* Studio detail: plinth disc under each body + shared
+     height ruler (post + 0.5/1.0/1.5 m ticks) between them. *)
+  Hb_geometry.disc_scene "plinth_a.glb" (-0.65, 0., 0.0015) 0.52 0.003 48;
+  Hb_geometry.disc_scene "plinth_b.glb" (0.65, 0., 0.0015) 0.52 0.003 48;
+  Hb_geometry.box_scene "ruler_post.glb" (0., 0.4, 0.95)
+    (0.025, 0.025, 1.9) 0.;
+  List.iter
+    (fun (name, z) ->
+       Hb_geometry.box_scene (name ^ ".glb") (0.06, 0.4, z)
+         (0.14, 0.02, 0.015) 0.)
+    [ ("ruler_tick_050", 0.5); ("ruler_tick_100", 1.0);
+      ("ruler_tick_150", 1.5) ]

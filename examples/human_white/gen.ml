@@ -52,6 +52,8 @@
    every build/render):  ocaml gen.ml
    Generated .glb parts are gitignored (examples/*/*.glb). *)
 
+#use "../../tools/hb_geometry.ml";;
+
 let fail fmt =
   Printf.ksprintf (fun msg -> prerr_endline ("human_white gen: " ^ msg); exit 1) fmt
 
@@ -107,4 +109,15 @@ let () =
     "HUMANOC_HUMAN_WHITE" "0" "body.glb";
   run
     [ hb_cli; "geometry"; "cuboid"; "--out"; "ground.glb";
-      "--params"; "size=6:0.02:6"; "--center"; "0,-0.01,0" ]
+      "--params"; "size=6:0.02:6"; "--center"; "0,-0.01,0" ];
+  (* Studio detail: plinth disc inlay + height ruler
+     (post + 0.5/1.0/1.5 m ticks) beside the white model. *)
+  Hb_geometry.disc_scene "plinth.glb" (0., 0., 0.0015) 0.62 0.003 48;
+  Hb_geometry.box_scene "ruler_post.glb" (-0.88, 0.25, 0.9)
+    (0.025, 0.025, 1.8) 0.;
+  List.iter
+    (fun (name, z) ->
+       Hb_geometry.box_scene (name ^ ".glb") (-0.82, 0.25, z)
+         (0.14, 0.02, 0.015) 0.)
+    [ ("ruler_tick_050", 0.5); ("ruler_tick_100", 1.0);
+      ("ruler_tick_150", 1.5) ]

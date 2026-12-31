@@ -258,6 +258,30 @@ let () =
   leg "l"; leg "r";
   Hb_geometry.box_scene (Filename.concat dir "ground.glb")
     (0., 0., -0.01) (2.4, 2.4, 0.02) 0.;
+  (* Studio detail: plinth disc + white joint spheres at
+     shoulder/elbow/wrist/hip/knee/ankle, bound per bone so
+     the wave clip carries them. *)
+  Hb_geometry.disc_scene (Filename.concat dir "plinth.glb")
+    (0., 0., 0.0015) 0.55 0.003 48;
+  let joint name bone r =
+    let m = if String.ends_with ~suffix:"_r" name then mirror else fun p -> p in
+    Hb_geometry.sphere_scene (Filename.concat dir (name ^ ".glb"))
+      (m (head_of bone)) r 20 14
+  in
+  List.iter
+    (fun (name, bone, r) -> joint name bone r)
+    [ ("joint_shoulder_l", "upperarm01_l", 0.06);
+      ("joint_elbow_l", "lowerarm01_l", 0.052);
+      ("joint_wrist_l", "wrist_l", 0.035);
+      ("joint_hip_l", "upperleg01_l", 0.075);
+      ("joint_knee_l", "lowerleg01_l", 0.068);
+      ("joint_ankle_l", "foot_l", 0.045);
+      ("joint_shoulder_r", "upperarm01_l", 0.06);
+      ("joint_elbow_r", "lowerarm01_l", 0.052);
+      ("joint_wrist_r", "wrist_l", 0.035);
+      ("joint_hip_r", "upperleg01_l", 0.075);
+      ("joint_knee_r", "lowerleg01_l", 0.068);
+      ("joint_ankle_r", "foot_l", 0.045) ];
   (* the project: declared skeleton + own clip + bound parts *)
   let oc = open_out (Filename.concat dir "human_rig.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
@@ -291,12 +315,18 @@ let () =
   line "clippose=wave:spine01:0,0,2:0,0,-2";
   line "clippose=wave:head:0,0,-6:0,0,6";
   line "pose=upperarm01_r:0,-10,0";
-  line "camera=0.7,-3.4,1.35:0,0,0.85:40";
+  line "camera=0.6,-2.9,1.25:0,0,0.82:40";
   line "light=sun:0.4,-0.6,-1:1,0.95,0.9:3";
   line "light=point:1.5,-2.5,2.2:1,0.9,0.8:60:0.05";
+  line "light=point:-1.8,1.6,2.1:0.65,0.78,1:45:0.05";
   line "part=ground:ground.glb:matte:0.55,0.57,0.6:root";
+  line "mat=ground;roughness=0.9";
+  line "part=plinth:plinth.glb:matte:0.32,0.36,0.42:root";
+  line "mat=plinth;clearcoat=0.2;roughness=0.6";
   line "part=torso:torso.glb::0.1,0.55,0.6";
+  line "mat=torso;clearcoat=0.45;roughness=0.35";
   line "part=head:head.glb:skin:0.79,0.56,0.42:head";
+  line "mat=head;clearcoat=0.25;roughness=0.5";
   line "part=eye_l:eye_l.glb:eye:0.07,0.07,0.07:head:eye";
   line "part=eye_r:eye_r.glb:eye:0.07,0.07,0.07:head:eye";
   line "part=upperarm_l:upperarm_l.glb::0.9,0.45,0.15:upperarm01_l";
@@ -309,6 +339,25 @@ let () =
   line "part=thigh_r:thigh_r.glb::0.2,0.3,0.8:upperleg01_r";
   line "part=shin_r:shin_r.glb::0.45,0.25,0.75:lowerleg01_r";
   line "part=foot_r:foot_r.glb::0.25,0.2,0.2:foot_r";
+  List.iter
+    (fun n -> line "mat=%s;clearcoat=0.45;roughness=0.35" n)
+    [ "upperarm_l"; "forearm_l"; "upperarm_r"; "forearm_r";
+      "thigh_l"; "shin_l"; "thigh_r"; "shin_r" ];
+  List.iter
+    (fun (n, b) ->
+       line "part=%s:%s.glb:ceramic:0.92,0.92,0.92:%s" n n b)
+    [ ("joint_shoulder_l", "upperarm01_l");
+      ("joint_elbow_l", "lowerarm01_l");
+      ("joint_wrist_l", "wrist_l");
+      ("joint_hip_l", "upperleg01_l");
+      ("joint_knee_l", "lowerleg01_l");
+      ("joint_ankle_l", "foot_l");
+      ("joint_shoulder_r", "upperarm01_r");
+      ("joint_elbow_r", "lowerarm01_r");
+      ("joint_wrist_r", "wrist_r");
+      ("joint_hip_r", "upperleg01_r");
+      ("joint_knee_r", "lowerleg01_r");
+      ("joint_ankle_r", "foot_r") ];
   close_out oc;
   Printf.printf
     "human_rig.humanoc: %d declared bones (+%d mirrored), height %.3f\n"

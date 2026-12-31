@@ -546,15 +546,20 @@ let write_project bones body_top =
   line "clippose=wave:spine01:0,0,2:0,0,-2";
   line "clippose=wave:head:0,0,-6:0,0,6";
   line "pose=upperarm01_r:0,-10,0";
-  line "camera=0.55,-3.1,1.15:0,0,0.85:40";
+  line "camera=0.5,-2.7,1.1:0,0,0.82:40";
   line "light=sun:0.4,-0.6,-1:1,0.95,0.9:3";
   line "light=point:1.5,-2.5,2.2:1,0.9,0.8:60:0.05";
+  line "light=point:-1.8,1.6,2.1:0.65,0.78,1:45:0.05";
   line "part=ground:ground.glb:matte:0.55,0.57,0.6:root";
+  line "mat=ground;roughness=0.9";
+  line "part=plinth:plinth.glb:matte:0.32,0.36,0.42:root";
+  line "mat=plinth;clearcoat=0.2;roughness=0.6";
   line "part=body:body.glb:skin:0.79,0.56,0.42:-:body";
+  line "mat=body;clearcoat=0.25;roughness=0.5";
   line "part=garment:garment.glb:matte:0.62,0.12,0.2:-:wear";
-  line "mat=garment;roughness=0.7";
+  line "mat=garment;clearcoat=0.15;roughness=0.55";
   line "part=hair:hair.glb:matte:0.16,0.09,0.05:head:hair";
-  line "mat=hair;roughness=0.55";
+  line "mat=hair;clearcoat=0.4;roughness=0.45";
   let eye_part side layer preset colour mat =
     line "part=%s_%s:%s_%s.glb:%s:%s:head:eye"
       layer side layer side preset colour;
@@ -965,6 +970,8 @@ let () =
     ((lower_front_y -. mouth_front) *. 1000.0) jaw_open
     (jaw_open *. 28.0) (-. incisor_drop *. 1000.0);
   Hb_geometry.box_scene "ground.glb" (0.0, 0.0, -0.01) (6.0, 6.0, 0.02) 0.0;
+  (* Studio detail: plinth disc inlay under the character. *)
+  Hb_geometry.disc_scene "plinth.glb" (0.0, 0.0, 0.0015) 0.58 0.003 48;
   (* Contrast variants and bust/backdrop parts the siblings
      also baked into this directory are not part of the one
      character; remove exactly those generated names. *)
