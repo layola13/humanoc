@@ -50,6 +50,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `runtime_chunks.rt` | scene/shader-lib/programs/lit-shader.js + constants.js primitiveGlslToWgslTypeMap | 运行时生成 chunk：varyings_code（GLSL `varying type name;` / WGSL `varying name: type;` + VARYING_ define，重复/非法名/WGSL 无映射类型 loud）、install_lit_runtime_chunks 把 varyingsVS/varyingsPS/frontendDeclPS/frontendCodePS 以覆盖语义装入 collection（frontend 缺省空串是真 chunk）；litShadowMainPS 非运行时 chunk（shadow feature collection 静态 body，未转写 loud） |
 | `chunk_bodies_wgsl_common_frag.rt` / `chunk_bodies_wgsl_common_vert.rt` / `chunk_bodies_wgsl_post.rt` | scene/shader-lib/wgsl/chunks/{common,skybox} + render-pass compose + extras bloom wgsl | WGSL 真 body 53 条（common frag 18 + common vert/compute/skybox 15 + tonemapping/compose/bloom 20，含 compose 空钩子 4） |
 | `chunk_bodies_wgsl_lit_*.rt`（lighting_terms/reflection/clustered/lighting/pass） | scene/shader-lib/wgsl/chunks/lit | WGSL lit 真 body 78 条（lighting terms 27 + reflection 20 + clustered 3 与 litUser 空钩子 8 + lighting 5 + pass/vert/uv 15） |
+| `chunk_bodies_wgsl_standard_surface.rt` / `chunk_bodies_wgsl_standard_frontend.rt` / `chunk_bodies_wgsl_internal.rt` | scene/shader-lib/wgsl/chunks/{standard,internal,lightmapper} | WGSL 真 body 42 条（standard surface 26 + standard frontend 5 + internal/lightmapper 11），scene WGSL 台账清零 |
 | `chunk_bodies_device.rt` | platform/graphics/shader-chunks/{vert,frag,compute} | device header 真 body 14 条（webgl/webgpu GLSL + webgpu WGSL + compute WGSL，(collection,name,body) 三元组防同名串扰） |
 | `chunk_bodies_fog_env.rt` | scene/shader-lib/glsl/chunks/{common,lit,skybox}（MIT） | fog/env/planar 等反射/skybox 真 GLSL body 16 个，逐字转写、每条注上游源文件 |
 | `chunk_bodies_post.rt` | 同上 common/tonemapping + render-pass/compose + extras/effects/bloom/glsl | gamma/encode/decode/tonemapping×9/screenDepth/compose/bloom 真 body 23 个 + compose 空钩子 4 个 |
@@ -63,7 +64,7 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
 | `chunk_bodies_std_frontend.rt` | 同上 standard/frag | 残余 76 后半：stdDeclaration/stdFrontEnd 真 body 2 个 |
 | `chunk_bodies_internal.rt` | 同上 internal + common | 残余 76 后半：morphPS/VS、msdfPS/VS、pick、reprojectPS/VS、reversibleTonemap 真 body 8 个 |
 | `backend.rt` | —（本仓诚实面） | BackendKind + BLOCKED_ITEMS 注册表 |
-| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `main.rt` | — | 273 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess 守 1000 行）；main.rt 独立自测二进制根 |
+| `selftest.rt` / `selftest_deep.rt` / `selftest_preprocess.rt` / `main.rt` | — | 274 项自测（含负向探针，深化段拆 selftest_deep、预处理段拆 selftest_preprocess 守 1000 行）；main.rt 独立自测二进制根 |
 
 词汇表全部 X-macro 清单宏单一数据源展开，禁反射（AGENTS.md）。
 未知 code/name/semantic/format 一律 loud error。
@@ -108,7 +109,11 @@ blocked 清单单一数据源：`backend.rt` 的 `BLOCKED_ITEMS`（10 项），
     composeChunksGLSL 10 上游名）已登记全清单，已转写
     真 body 170 条（158 非空 + 12 上游空钩子 `''`，空钩子
     返回空串是上游原值、不是未转写冒充；残余 76 前后两半
-    各 38 条均已落地），scene GLSL 未转写 0 名。清单见下
+    各 38 条均已落地），scene GLSL 未转写 0 名。scene WGSL
+    两 collection（shaderChunksWGSL 162 名 +
+    composeChunksWGSL 10 上游名 + 本地 composeBloomPS 键）
+    真 body 173 条（161 非空 + 12 空钩子）已全转写，
+    `wgsl_chunk_body_ledger()` = 173/173/12/0。清单见下
     「chunk body 台账」。`composeBloomPS` 是本地键：上游
     bloom compose body（extras/effects/bloom/glsl/
     compose-ps.js 的 glslComposeBloomPS）无 chunk 键、运行时
@@ -210,10 +215,14 @@ manifest 名序与上游 object 序一致（+ 本地 bloom 键）。
 particle/gsplat 不在本 collection 内亦未转。device header
 14/14 已转写（见上条 11）。scene WGSL 两 collection
 （shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名 +
-本地 composeBloomPS 键 = 173）转写进行中：
-`wgsl_chunk_body_ledger()` = 173/131/12/42（common/post
-+ lit 批已落地，残余 42 名 standard/internal/lightmapper
-get/include loud blocked）。真 body 内的运行时生成 chunk #include
+本地 composeBloomPS 键 = 173）已全转写：
+`wgsl_chunk_body_ledger()` = 173/173/12/0（161 非空 +
+12 上游空钩子；common/post 53 + lit 78 + standard/
+internal/lightmapper 42；cookiePS 上游注释掉不在清单，
+fogMathPS/indirectCoreCS/meshInstanceStorageVS/
+sortIndirectArgsCS 为 WGSL 独有，outputPS 上游 body 为
+单个换行）。body 逐字转写、每条注上游源文件，独立
+OCaml 校验器逐字节比对 device 14 + WGSL 173 全相等。真 body 内的运行时生成 chunk #include
 （litMainPS 的 varyingsPS/frontendDeclPS/frontendCodePS、
 litMainVS 的 varyingsVS）已由 runtime_chunks.rt 生成安装，
 litMainVS/litMainPS forward 与 composePS 可经 preprocess
@@ -238,11 +247,12 @@ particle/gsplat）body 整体未转写，见残余。
   executed=false）；non-persistent dynamic allocation
   （dynamic-buffer(s)）未落地 loud blocked；device.scope
   接线未做（device 仍命名 uniform 值存储）。
-- shader chunk 残余：scene GLSL 未转写 0 名、device
-  header 未转写 0 条（见台账）、scene WGSL 转写进行中、
+- shader chunk 残余：scene GLSL 未转写 0 名、scene WGSL
+  未转写 0 名、device header 未转写 0 条（见台账）；
   feature collection（shadow/area/local/directional/
-  particle/gsplat，glsl/collections/ 下 7 个）body 未转写
-  （含 litShadowMainPS，shadow pass 装配 loud 点名）；
+  particle/gsplat，glsl 与 wgsl collections/ 下各 7 个）
+  body 未转写（含 litShadowMainPS，shadow pass 装配 loud
+  点名），不在上述台账口径内、不冒充清零；
   运行时生成 chunk 与 #if/#define/count 条件求值已落地
   为文本装配面，真 body 的唯一消费方 shader 编译
   仍 blocked，装配不冒充编译。
@@ -269,7 +279,7 @@ rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
   hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 273
+# => selftest hb_pc_graphics: 274
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
