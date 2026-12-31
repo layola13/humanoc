@@ -1,0 +1,978 @@
+// PlayCanvas AssetRegistry + AssetListLoader
+// (framework/asset/asset-registry.js + asset-list-loader.js,
+// MIT; reference read-only, reimplemented in Rattle).
+//
+// Carried semantics:
+//   - indexes by id, by file url, by name, by tags;
+//     find(name, type) first match, findAll every match,
+//     findByTag OR-of-AND tag groups, list(preload filter);
+//   - add() loads preload assets; remove() does not unload;
+//     destroy() releases the registry without destroying
+//     resources (unload each asset first upstream);
+//   - load() is a no-op while loading/loaded unless forced;
+//     file-less assets open directly through the handler
+//     (cubemaps and container-backed renders go through the
+//     loader path instead); load:start / load / error events
+//     fire in generic, per-id and per-url forms;
+//   - a failed load still sets loaded=true (see asset.rt);
+//   - loadFromUrl reuses the asset registered for the URL,
+//     names it by basename, and replays a stored failure;
+//   - AssetListLoader waits for unregistered ids, reports
+//     progress per asset and completes once with the failed
+//     list.
+//
+// Divergences (loud / anti-hang, AGENTS.md):
+//   - duplicate id or duplicate file url on add() is an
+//     error (upstream silently overwrites its indexes);
+//   - loadFromUrl with a different type than the registered
+//     asset is an error (upstream reuses it regardless,
+//     tracked upstream as issue #8489);
+//   - completions carry a generation token; stale ones
+//     after unload/reload/file-change are refused;
+//   - a container-backed render whose container fails, and
+//     a list asset removed while loading, fail instead of
+//     hanging forever upstream;
+//   - events are a deterministic queue drained by the
+//     caller instead of callbacks (no reflection, no
+//     hidden control flow); keys mirror upstream names.
+
+use crate::asset::{url_basename, Asset, AssetFile, AssetState, AssetType};
+use crate::error::{i64_text, str_of, PcAssetError, PcAssetResult};
+use crate::list_loader::{contains_id, remove_id, ListLoader};
+use crate::loader::{RequestOutcome, ResourceLoader};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EventKind {
+    Add,
+    Remove,
+    LoadStart,
+    Load,
+    Error,
+    Unload,
+    Change,
+    Progress,
+    Patch,
+}
+
+impl EventKind {
+    pub fn name(&self) -> &str {
+        match self {
+            EventKind::Add => "add",
+            EventKind::Remove => "remove",
+            EventKind::LoadStart => "load:start",
+            EventKind::Load => "load",
+            EventKind::Error => "error",
+            EventKind::Unload => "unload",
+            EventKind::Change => "change",
+            EventKind::Progress => "progress",
+            EventKind::Patch => "patch",
+        }
+    }
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct AssetEvent {
+    pub kind: EventKind,
+    pub asset_id: i64,
+    pub url: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl AssetEvent {
+    /// Upstream event key forms: generic, `kind:id` and,
+    /// when a file url exists, `kind:url:<url>` (load:start
+    /// uses `load:<id>:start` upstream; kept faithful).
+    pub fn keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        out.push(str_of(self.kind.name()));
+        let mut by_id = str_of(match self.kind {
+            EventKind::LoadStart => "load:",
+            _ => self.kind.name(),
+        });
+        if self.kind != EventKind::LoadStart {
+            by_id.push_str(":");
+        }
+        by_id.push_str(i64_text(self.asset_id).as_str());
+        if self.kind == EventKind::LoadStart {
+            by_id.push_str(":start");
+        }
+        out.push(by_id);
+        if let Some(url) = &self.url {
+            let mut by_url = str_of(self.kind.name());
+            by_url.push_str(":url:");
+            by_url.push_str(url.as_str());
+            out.push(by_url);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LoadOutcome {
+    /// Fetch started (or joined); complete/fail with token.
+    Started { token: u64 },
+    AlreadyLoading,
+    AlreadyLoaded,
+    /// File-less asset opened directly via the handler.
+    OpenedDirectly { resource_id: u64 },
+    /// Loader cache hit: already complete.
+    Cached { resource_id: u64 },
+    /// Render asset waiting for its container to load.
+    WaitingContainer { container_id: i64 },
+    /// No handler for the type: asset is now Failed.
+    FailedNoHandler,
+    /// reload() on an asset that is not loaded: no-op.
+    NotLoaded,
+}
+
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum LoadFromUrlOutcome {
+    Started { id: i64, token: u64 },
+    AlreadyLoading { id: i64 },
+    Loaded { id: i64, resource_id: u64 },
+    Failed { id: i64, error: String },
+    WaitingContainer { id: i64, container_id: i64 },
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AssetRegistry {
+    pub assets: Vec<Asset>,
+    pub prefix: Option<String>,
+    pub loader: ResourceLoader,
+    pub events: Vec<AssetEvent>,
+    pub list_loaders: Vec<ListLoader>,
+    next_auto_id: i64,
+    next_resource_id: u64,
+}
+
+impl AssetRegistry {
+    pub fn new() -> AssetRegistry {
+        AssetRegistry {
+            assets: Vec::new(),
+            prefix: None,
+            loader: ResourceLoader::with_builtin_handlers(),
+            events: Vec::new(),
+            list_loaders: Vec::new(),
+            next_auto_id: -1,
+            next_resource_id: 1,
+        }
+    }
+
+    /// Runtime-created asset with the next auto id
+    /// (-1, -2, ... upstream assetIdCounter--).
+    pub fn create(&mut self, name: &str, kind: AssetType) -> Asset {
+        let id = self.next_auto_id;
+        self.next_auto_id -= 1;
+        Asset::new(id, name, kind)
+    }
+
+    fn index_of(&self, id: i64) -> PcAssetResult<usize> {
+        let mut i = 0;
+        while i < self.assets.len() {
+            if self.assets[i].id == id {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(PcAssetError::named(
+            "asset id not in registry",
+            i64_text(id).as_str(),
+        ))
+    }
+
+    pub fn get(&self, id: i64) -> Option<&Asset> {
+        let mut i = 0;
+        while i < self.assets.len() {
+            if self.assets[i].id == id {
+                return Some(&self.assets[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn get_by_url(&self, url: &str) -> Option<&Asset> {
+        let mut i = 0;
+        while i < self.assets.len() {
+            if let Some(file) = &self.assets[i].file {
+                if file.url == url {
+                    return Some(&self.assets[i]);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find(&self, name: &str, type_name: Option<&str>) -> Option<&Asset> {
+        let mut i = 0;
+        while i < self.assets.len() {
+            if self.assets[i].name == name {
+                match type_name {
+                    Some(t) => {
+                        if self.assets[i].kind.name() == t {
+                            return Some(&self.assets[i]);
+                        }
+                    }
+                    None => return Some(&self.assets[i]),
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find_all(&self, name: &str, type_name: Option<&str>) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.assets.len() {
+            if self.assets[i].name == name {
+                let keep = match type_name {
+                    Some(t) => self.assets[i].kind.name() == t,
+                    None => true,
+                };
+                if keep {
+                    out.push(self.assets[i].id);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// findByTag: OR of AND groups. An empty query or an
+    /// empty group is loud here (upstream tag cache would
+    /// quietly match nothing/everything depending on shape).
+    pub fn find_by_tag(
+        &self,
+        groups: &Vec<Vec<String>>,
+    ) -> PcAssetResult<Vec<i64>> {
+        if groups.is_empty() {
+            return Err(PcAssetError::new("find_by_tag query is empty"));
+        }
+        let mut g = 0;
+        while g < groups.len() {
+            if groups[g].is_empty() {
+                return Err(PcAssetError::new("find_by_tag group is empty"));
+            }
+            g += 1;
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.assets.len() {
+            let mut matched = false;
+            let mut gi = 0;
+            while gi < groups.len() && !matched {
+                let mut all = true;
+                let mut ti = 0;
+                while ti < groups[gi].len() {
+                    if !self.assets[i].has_tag(groups[gi][ti].as_str()) {
+                        all = false;
+                        break;
+                    }
+                    ti += 1;
+                }
+                if all {
+                    matched = true;
+                }
+                gi += 1;
+            }
+            if matched {
+                out.push(self.assets[i].id);
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn list(&self, preload: Option<bool>) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.assets.len() {
+            let keep = match preload {
+                Some(p) => self.assets[i].preload == p,
+                None => true,
+            };
+            if keep {
+                out.push(self.assets[i].id);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn fire(&mut self, kind: EventKind, id: i64, detail: Option<String>) {
+        let url = match self.get(id) {
+            Some(asset) => match &asset.file {
+                Some(file) => {
+                    if file.url.is_empty() {
+                        None
+                    } else {
+                        Some(file.url.clone())
+                    }
+                }
+                None => None,
+            },
+            None => None,
+        };
+        self.events.push(AssetEvent {
+            kind,
+            asset_id: id,
+            url,
+            detail,
+        });
+    }
+
+    pub fn take_events(&mut self) -> Vec<AssetEvent> {
+        let out = self.events.clone();
+        self.events = Vec::new();
+        out
+    }
+
+    /// Add an asset. Preload assets start loading; list
+    /// loaders waiting for this id start it too.
+    pub fn add(&mut self, asset: Asset) -> PcAssetResult<i64> {
+        if self.get(asset.id).is_some() {
+            return Err(PcAssetError::named(
+                "duplicate asset id in registry",
+                i64_text(asset.id).as_str(),
+            ));
+        }
+        if let Some(file) = &asset.file {
+            file.validate()?;
+            if !file.url.is_empty() && self.get_by_url(file.url.as_str()).is_some() {
+                return Err(PcAssetError::named(
+                    "duplicate asset file url in registry",
+                    file.url.as_str(),
+                ));
+            }
+        }
+        let id = asset.id;
+        let preload = asset.preload;
+        self.assets.push(asset);
+        self.fire(EventKind::Add, id, None);
+        let mut wanted = preload;
+        let mut t = 0;
+        while t < self.list_loaders.len() {
+            if contains_id(&self.list_loaders[t].waiting, id) {
+                wanted = true;
+            }
+            t += 1;
+        }
+        if wanted {
+            let _ = self.load(id, false)?;
+        }
+        self.pump_list_loaders();
+        Ok(id)
+    }
+
+    /// Remove without unloading (upstream). False when the
+    /// id is unknown. A list loader tracking it as loading
+    /// records a failure instead of hanging.
+    pub fn remove(&mut self, id: i64) -> bool {
+        let idx = match self.index_of(id) {
+            Ok(i) => i,
+            Err(_) => return false,
+        };
+        self.fire(EventKind::Remove, id, None);
+        self.assets.remove(idx);
+        let mut t = 0;
+        while t < self.list_loaders.len() {
+            if remove_id(&mut self.list_loaders[t].loading, id) {
+                if !contains_id(&self.list_loaders[t].failed, id) {
+                    self.list_loaders[t].failed.push(id);
+                }
+            }
+            t += 1;
+        }
+        self.pump_list_loaders();
+        true
+    }
+
+    /// Release the registry; resources are NOT destroyed
+    /// (unload first). Returns assets released.
+    pub fn destroy(&mut self) -> usize {
+        let n = self.assets.len();
+        self.assets = Vec::new();
+        self.list_loaders = Vec::new();
+        self.events = Vec::new();
+        self.prefix = None;
+        n
+    }
+
+    pub fn rename(&mut self, id: i64, name: &str) -> PcAssetResult<bool> {
+        let idx = self.index_of(id)?;
+        if self.assets[idx].name == name {
+            return Ok(false);
+        }
+        self.assets[idx].name = str_of(name);
+        self.fire(EventKind::Change, id, Some(str_of("name")));
+        Ok(true)
+    }
+
+    pub fn load(&mut self, id: i64, force: bool) -> PcAssetResult<LoadOutcome> {
+        let idx = self.index_of(id)?;
+        if (self.assets[idx].loading || self.assets[idx].loaded) && !force {
+            if self.assets[idx].loading {
+                return Ok(LoadOutcome::AlreadyLoading);
+            }
+            return Ok(LoadOutcome::AlreadyLoaded);
+        }
+        let type_name = str_of(self.assets[idx].kind.name());
+        if !self.loader.has_handler(type_name.as_str()) {
+            let mut msg = str_of("no resource handler for asset type: ");
+            msg.push_str(type_name.as_str());
+            self.assets[idx].loading = false;
+            self.assets[idx].loaded = true;
+            self.assets[idx].last_error = Some(msg.clone());
+            self.fire(EventKind::Error, id, Some(msg));
+            self.pump_list_loaders();
+            return Ok(LoadOutcome::FailedNoHandler);
+        }
+        // Container-backed render: wait for the container.
+        if self.assets[idx].kind == AssetType::Render {
+            if let Some(container_id) = self.assets[idx].container_asset {
+                let container_usable = match self.get(container_id) {
+                    Some(c) => c.is_usable(),
+                    None => false,
+                };
+                if !container_usable {
+                    self.assets[idx].generation += 1;
+                    self.assets[idx].loading = true;
+                    self.assets[idx].loaded = false;
+                    self.fire(EventKind::LoadStart, id, None);
+                    return Ok(LoadOutcome::WaitingContainer { container_id });
+                }
+            }
+        }
+        let has_file = self.assets[idx].file.is_some();
+        let is_cubemap = self.assets[idx].kind == AssetType::Cubemap;
+        if !has_file && !is_cubemap {
+            // Open directly through the handler (data asset).
+            let resource_id = self.next_resource_id;
+            self.next_resource_id += 1;
+            self.assets[idx].generation += 1;
+            self.assets[idx].loading = false;
+            self.assets[idx].loaded = true;
+            self.assets[idx].last_error = None;
+            self.assets[idx].resource_id = Some(resource_id);
+            self.assets[idx].resource_count = 1;
+            self.fire(EventKind::Load, id, None);
+            self.pump_after_load(id);
+            return Ok(LoadOutcome::OpenedDirectly { resource_id });
+        }
+        let prefix = self.prefix.clone();
+        let url = match self.assets[idx].file_url(prefix.as_deref()) {
+            Some(u) => u,
+            None => String::new(),
+        };
+        self.assets[idx].generation += 1;
+        let token = self.assets[idx].generation;
+        self.assets[idx].loading = true;
+        self.assets[idx].loaded = false;
+        self.assets[idx].progress_received = 0;
+        self.assets[idx].progress_total = None;
+        self.fire(EventKind::LoadStart, id, None);
+        match self.loader.request(url.as_str(), type_name.as_str())? {
+            RequestOutcome::Cached(resource_id) => {
+                let idx = self.index_of(id)?;
+                self.assets[idx].loading = false;
+                self.assets[idx].loaded = true;
+                self.assets[idx].last_error = None;
+                self.assets[idx].resource_id = Some(resource_id);
+                self.assets[idx].resource_count = 1;
+                self.fire(EventKind::Load, id, None);
+                self.pump_after_load(id);
+                Ok(LoadOutcome::Cached { resource_id })
+            }
+            RequestOutcome::Joined(_) | RequestOutcome::Started => {
+                Ok(LoadOutcome::Started { token })
+            }
+        }
+    }
+
+    fn check_token(&self, idx: usize, token: u64) -> PcAssetResult<()> {
+        if !self.assets[idx].loading {
+            return Err(PcAssetError::named(
+                "load completion for asset that is not loading",
+                i64_text(self.assets[idx].id).as_str(),
+            ));
+        }
+        if token != self.assets[idx].generation {
+            return Err(PcAssetError::named(
+                "stale load completion token for asset",
+                i64_text(self.assets[idx].id).as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn loader_url_type(&self, idx: usize) -> (String, String) {
+        let prefix = self.prefix.clone();
+        let url = match self.assets[idx].file_url(prefix.as_deref()) {
+            Some(u) => u,
+            None => String::new(),
+        };
+        (url, str_of(self.assets[idx].kind.name()))
+    }
+
+    pub fn complete_load(
+        &mut self,
+        id: i64,
+        token: u64,
+        resource_id: u64,
+        resource_count: usize,
+    ) -> PcAssetResult<()> {
+        let idx = self.index_of(id)?;
+        self.check_token(idx, token)?;
+        if resource_count == 0 {
+            return Err(PcAssetError::new(
+                "completed load must carry at least one resource",
+            ));
+        }
+        let (url, type_name) = self.loader_url_type(idx);
+        // Shared loader request may already be taken by a
+        // joined asset; that is not an error here.
+        let _ = self
+            .loader
+            .complete_request(url.as_str(), type_name.as_str(), Some(resource_id));
+        let idx = self.index_of(id)?;
+        self.assets[idx].loading = false;
+        self.assets[idx].loaded = true;
+        self.assets[idx].last_error = None;
+        self.assets[idx].resource_id = Some(resource_id);
+        self.assets[idx].resource_count = resource_count;
+        if let Some(total) = self.assets[idx].progress_total {
+            self.assets[idx].progress_received = total;
+        }
+        self.fire(EventKind::Load, id, None);
+        self.pump_after_load(id);
+        Ok(())
+    }
+
+    pub fn fail_load(
+        &mut self,
+        id: i64,
+        token: u64,
+        error: &str,
+    ) -> PcAssetResult<()> {
+        let idx = self.index_of(id)?;
+        self.check_token(idx, token)?;
+        if error.is_empty() {
+            return Err(PcAssetError::new("load failure error is empty"));
+        }
+        let (url, type_name) = self.loader_url_type(idx);
+        let _ = self
+            .loader
+            .fail_request(url.as_str(), type_name.as_str());
+        let idx = self.index_of(id)?;
+        self.assets[idx].loading = false;
+        self.assets[idx].loaded = true;
+        self.assets[idx].last_error = Some(str_of(error));
+        self.fire(EventKind::Error, id, Some(str_of(error)));
+        // Container waiters fail instead of hanging.
+        let mut waiters = Vec::new();
+        let mut i = 0;
+        while i < self.assets.len() {
+            if self.assets[i].loading
+                && self.assets[i].container_asset == Some(id)
+            {
+                waiters.push(self.assets[i].id);
+            }
+            i += 1;
+        }
+        let mut w = 0;
+        while w < waiters.len() {
+            let wid = waiters[w];
+            if let Ok(widx) = self.index_of(wid) {
+                let mut msg = str_of("container asset failed to load: ");
+                msg.push_str(i64_text(id).as_str());
+                self.assets[widx].loading = false;
+                self.assets[widx].loaded = true;
+                self.assets[widx].last_error = Some(msg.clone());
+                self.fire(EventKind::Error, wid, Some(msg));
+            }
+            w += 1;
+        }
+        self.pump_list_loaders();
+        Ok(())
+    }
+
+    pub fn progress(
+        &mut self,
+        id: i64,
+        token: u64,
+        received: u64,
+        total: Option<u64>,
+    ) -> PcAssetResult<()> {
+        let idx = self.index_of(id)?;
+        self.check_token(idx, token)?;
+        if !self.assets[idx].kind.reports_progress() {
+            return Err(PcAssetError::named(
+                "asset type does not report download progress",
+                self.assets[idx].kind.name(),
+            ));
+        }
+        if received < self.assets[idx].progress_received {
+            return Err(PcAssetError::new("progress received went backwards"));
+        }
+        if let Some(t) = total {
+            if received > t {
+                return Err(PcAssetError::new(
+                    "progress received exceeds total",
+                ));
+            }
+        }
+        self.assets[idx].progress_received = received;
+        self.assets[idx].progress_total = total;
+        self.fire(EventKind::Progress, id, None);
+        Ok(())
+    }
+
+    /// Asset#unload: fire, clear resources, drop loader
+    /// cache, invalidate the in-flight token. False when
+    /// there was nothing to unload (upstream no-op).
+    pub fn unload(&mut self, id: i64) -> PcAssetResult<bool> {
+        let idx = self.index_of(id)?;
+        if !self.assets[idx].loaded
+            && !self.assets[idx].loading
+            && self.assets[idx].resource_count == 0
+        {
+            return Ok(false);
+        }
+        let (url, type_name) = self.loader_url_type(idx);
+        self.fire(EventKind::Unload, id, None);
+        let idx = self.index_of(id)?;
+        self.assets[idx].loaded = false;
+        self.assets[idx].loading = false;
+        self.assets[idx].last_error = None;
+        self.assets[idx].resource_id = None;
+        self.assets[idx].resource_count = 0;
+        self.assets[idx].progress_received = 0;
+        self.assets[idx].progress_total = None;
+        self.assets[idx].generation += 1;
+        if !url.is_empty() {
+            self.loader.clear_cache(url.as_str(), type_name.as_str());
+            // Release a sole-waiter pending request; joined
+            // requests keep serving the other waiters.
+            let key = crate::loader::request_key(url.as_str(), type_name.as_str());
+            let mut i = 0;
+            while i < self.loader.requests.len() {
+                if self.loader.requests[i].key == key {
+                    if self.loader.requests[i].waiters <= 1 {
+                        self.loader.requests.remove(i);
+                    } else {
+                        self.loader.requests[i].waiters -= 1;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Asset#reload: only a loaded asset reloads.
+    pub fn reload(&mut self, id: i64) -> PcAssetResult<LoadOutcome> {
+        let idx = self.index_of(id)?;
+        if !self.assets[idx].loaded {
+            return Ok(LoadOutcome::NotLoaded);
+        }
+        self.assets[idx].loaded = false;
+        self.load(id, true)
+    }
+
+    /// Asset file setter: a changed file drops the old
+    /// loader cache entry, fires change, and reloads when
+    /// the asset was loaded (or restarts an in-flight load
+    /// under a fresh token). Returns whether it changed.
+    pub fn set_file(
+        &mut self,
+        id: i64,
+        file: Option<AssetFile>,
+    ) -> PcAssetResult<bool> {
+        let idx = self.index_of(id)?;
+        if let Some(f) = &file {
+            f.validate()?;
+            if !f.url.is_empty() {
+                if let Some(other) = self.get_by_url(f.url.as_str()) {
+                    if other.id != id {
+                        return Err(PcAssetError::named(
+                            "duplicate asset file url in registry",
+                            f.url.as_str(),
+                        ));
+                    }
+                }
+            }
+        }
+        if self.assets[idx].file == file {
+            return Ok(false);
+        }
+        let (old_url, type_name) = self.loader_url_type(idx);
+        if !old_url.is_empty() {
+            self.loader.clear_cache(old_url.as_str(), type_name.as_str());
+        }
+        let was_loaded = self.assets[idx].loaded;
+        let was_loading = self.assets[idx].loading;
+        self.assets[idx].file = file;
+        self.assets[idx].generation += 1;
+        self.fire(EventKind::Change, id, Some(str_of("file")));
+        if was_loaded || was_loading {
+            let idx = self.index_of(id)?;
+            self.assets[idx].loaded = false;
+            self.assets[idx].loading = false;
+            let _ = self.load(id, true)?;
+        }
+        Ok(true)
+    }
+
+    /// Asset data setter: change event; when loaded, the
+    /// handler patch is due (loader.patch upstream).
+    pub fn set_data(
+        &mut self,
+        id: i64,
+        data: Option<String>,
+    ) -> PcAssetResult<bool> {
+        let idx = self.index_of(id)?;
+        if self.assets[idx].data == data {
+            return Ok(false);
+        }
+        self.assets[idx].data = data;
+        self.fire(EventKind::Change, id, Some(str_of("data")));
+        let idx = self.index_of(id)?;
+        if self.assets[idx].loaded
+            && self.loader.can_patch(self.assets[idx].kind.name())
+        {
+            self.assets[idx].patch_due = true;
+            self.fire(EventKind::Patch, id, None);
+        }
+        Ok(true)
+    }
+
+    /// Preload setter: turning it on loads an idle
+    /// registered asset (upstream).
+    pub fn set_preload(
+        &mut self,
+        id: i64,
+        preload: bool,
+    ) -> PcAssetResult<Option<LoadOutcome>> {
+        let idx = self.index_of(id)?;
+        if self.assets[idx].preload == preload {
+            return Ok(None);
+        }
+        self.assets[idx].preload = preload;
+        if preload
+            && !self.assets[idx].loaded
+            && !self.assets[idx].loading
+        {
+            return Ok(Some(self.load(id, false)?));
+        }
+        Ok(None)
+    }
+
+    /// loadFromUrl / loadFromUrlAndFilename.
+    pub fn load_from_url(
+        &mut self,
+        url: &str,
+        filename: Option<&str>,
+        kind: AssetType,
+    ) -> PcAssetResult<LoadFromUrlOutcome> {
+        if url.is_empty() {
+            return Err(PcAssetError::new("load_from_url url is empty"));
+        }
+        if let Some(existing) = self.get_by_url(url) {
+            let id = existing.id;
+            if existing.kind != kind {
+                return Err(PcAssetError::named(
+                    "url already registered with a different asset type",
+                    url,
+                ));
+            }
+            if existing.loaded {
+                if let Some(error) = &existing.last_error {
+                    return Ok(LoadFromUrlOutcome::Failed {
+                        id,
+                        error: error.clone(),
+                    });
+                }
+                let resource_id = existing.resource_id.unwrap_or(0);
+                return Ok(LoadFromUrlOutcome::Loaded { id, resource_id });
+            }
+            let outcome = self.load(id, false)?;
+            return self.map_load_outcome(id, outcome);
+        }
+        let name = url_basename(match filename {
+            Some(f) => f,
+            None => url,
+        });
+        let mut asset = self.create(name.as_str(), kind);
+        let mut file = AssetFile::new(url)?;
+        file.filename = Some(match filename {
+            Some(f) => str_of(f),
+            None => name.clone(),
+        });
+        asset.file = Some(file);
+        let id = self.add(asset)?;
+        let outcome = self.load(id, false)?;
+        self.map_load_outcome(id, outcome)
+    }
+
+    fn map_load_outcome(
+        &self,
+        id: i64,
+        outcome: LoadOutcome,
+    ) -> PcAssetResult<LoadFromUrlOutcome> {
+        match outcome {
+            LoadOutcome::Started { token } => {
+                Ok(LoadFromUrlOutcome::Started { id, token })
+            }
+            LoadOutcome::AlreadyLoading => {
+                Ok(LoadFromUrlOutcome::AlreadyLoading { id })
+            }
+            LoadOutcome::AlreadyLoaded | LoadOutcome::Cached { .. }
+            | LoadOutcome::OpenedDirectly { .. } => {
+                let resource_id = match self.get(id) {
+                    Some(a) => a.resource_id.unwrap_or(0),
+                    None => 0,
+                };
+                Ok(LoadFromUrlOutcome::Loaded { id, resource_id })
+            }
+            LoadOutcome::WaitingContainer { container_id } => {
+                Ok(LoadFromUrlOutcome::WaitingContainer { id, container_id })
+            }
+            LoadOutcome::FailedNoHandler | LoadOutcome::NotLoaded => {
+                let error = match self.get(id) {
+                    Some(a) => match &a.last_error {
+                        Some(e) => e.clone(),
+                        None => str_of("load failed"),
+                    },
+                    None => str_of("load failed"),
+                };
+                Ok(LoadFromUrlOutcome::Failed { id, error })
+            }
+        }
+    }
+
+    /// AssetListLoader: register a tracker and start every
+    /// known, not-yet-loaded asset; unknown ids wait for
+    /// add(). Returns the tracker index.
+    pub fn start_list_load(
+        &mut self,
+        ids: Vec<i64>,
+    ) -> PcAssetResult<usize> {
+        let mut unique = Vec::new();
+        let mut i = 0;
+        while i < ids.len() {
+            if !contains_id(&unique, ids[i]) {
+                unique.push(ids[i]);
+            }
+            i += 1;
+        }
+        let mut tracker = ListLoader {
+            ids: unique.clone(),
+            waiting: Vec::new(),
+            loading: Vec::new(),
+            failed: Vec::new(),
+            done: false,
+        };
+        let mut to_load = Vec::new();
+        let mut j = 0;
+        while j < unique.len() {
+            match self.get(unique[j]) {
+                None => tracker.waiting.push(unique[j]),
+                Some(asset) => match asset.state() {
+                    AssetState::Loaded => {}
+                    AssetState::Failed => tracker.failed.push(unique[j]),
+                    AssetState::Loading | AssetState::Idle => {
+                        tracker.loading.push(unique[j]);
+                        to_load.push(unique[j]);
+                    }
+                },
+            }
+            j += 1;
+        }
+        tracker.done = tracker.waiting.is_empty() && tracker.loading.is_empty();
+        self.list_loaders.push(tracker);
+        let index = self.list_loaders.len() - 1;
+        let mut k = 0;
+        while k < to_load.len() {
+            let _ = self.load(to_load[k], false)?;
+            k += 1;
+        }
+        self.pump_list_loaders();
+        Ok(index)
+    }
+
+    fn pump_after_load(&mut self, loaded_id: i64) {
+        // Container-backed renders waiting on this asset
+        // complete with a derived resource.
+        let mut waiters = Vec::new();
+        let mut i = 0;
+        while i < self.assets.len() {
+            if self.assets[i].loading
+                && self.assets[i].container_asset == Some(loaded_id)
+            {
+                waiters.push(self.assets[i].id);
+            }
+            i += 1;
+        }
+        let mut w = 0;
+        while w < waiters.len() {
+            let wid = waiters[w];
+            if let Ok(widx) = self.index_of(wid) {
+                let resource_id = self.next_resource_id;
+                self.next_resource_id += 1;
+                self.assets[widx].loading = false;
+                self.assets[widx].loaded = true;
+                self.assets[widx].last_error = None;
+                self.assets[widx].resource_id = Some(resource_id);
+                self.assets[widx].resource_count = 1;
+                self.fire(EventKind::Load, wid, None);
+            }
+            w += 1;
+        }
+        self.pump_list_loaders();
+    }
+
+    fn pump_list_loaders(&mut self) {
+        let mut t = 0;
+        while t < self.list_loaders.len() {
+            if !self.list_loaders[t].done {
+                let mut i = 0;
+                while i < self.list_loaders[t].ids.len() {
+                    let id = self.list_loaders[t].ids[i];
+                    let state = match self.get(id) {
+                        Some(a) => Some(a.state()),
+                        None => None,
+                    };
+                    match state {
+                        Some(AssetState::Loaded) => {
+                            remove_id(&mut self.list_loaders[t].waiting, id);
+                            remove_id(&mut self.list_loaders[t].loading, id);
+                        }
+                        Some(AssetState::Failed) => {
+                            remove_id(&mut self.list_loaders[t].waiting, id);
+                            if remove_id(&mut self.list_loaders[t].loading, id)
+                                || !contains_id(&self.list_loaders[t].failed, id)
+                            {
+                                if !contains_id(&self.list_loaders[t].failed, id) {
+                                    self.list_loaders[t].failed.push(id);
+                                }
+                            }
+                        }
+                        Some(AssetState::Loading) => {
+                            if remove_id(&mut self.list_loaders[t].waiting, id) {
+                                self.list_loaders[t].loading.push(id);
+                            }
+                        }
+                        Some(AssetState::Idle) | None => {}
+                    }
+                    i += 1;
+                }
+                self.list_loaders[t].done = self.list_loaders[t].waiting.is_empty()
+                    && self.list_loaders[t].loading.is_empty();
+            }
+            t += 1;
+        }
+    }
+}

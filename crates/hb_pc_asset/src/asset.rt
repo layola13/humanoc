@@ -1,0 +1,484 @@
+// PlayCanvas Asset record (framework/asset/asset.js +
+// asset-file.js + constants.js, MIT, PlayCanvas contributors;
+// reference read-only, reimplemented in Rattle).
+//
+// Semantics carried over:
+//   - id auto-assigned from a counter starting at -1 and
+//     decreasing (assetIdCounter--), so editor-assigned
+//     positive ids never collide with runtime-created assets;
+//   - `loaded` means "finished attempting to load", NOT
+//     "resource available": after a load error loaded=true,
+//     loading=false and the error is kept (loadFromUrlError).
+//     `ready()` therefore fires immediately even after a
+//     failure upstream; is_usable() is the honest check here.
+//   - getFileUrl(): registry prefix prepended unless the URL
+//     is absolute (scheme://, //, data:, blob:), file hash
+//     appended as ?t=<hash> (or &t=) except for scripts;
+//   - progress events only for binary-fetched types
+//     (animation GLB, audio, binary, container, gsplat,
+//     model, texture).
+//
+// Deliberate divergences (AGENTS.md: loud, never silent):
+//   - unknown type strings are Custom only via parse_custom;
+//     parse_builtin refuses them instead of accepting any
+//     string and failing later inside the loader;
+//   - a generation counter invalidates stale load
+//     completions after unload/reload (upstream has no such
+//     guard and a late callback can resurrect an asset).
+
+use crate::error::{is_type_name, str_of, PcAssetError, PcAssetResult};
+
+/// The asset-type list macro (X-macro single data source,
+/// AGENTS.md no-reflection rule): one row per built-in type
+/// from AssetMap (asset.js) plus the deprecated `image`
+/// constant (constants.js, no handler registered upstream).
+/// Columns: variant, type name, reports download progress,
+/// has a built-in resource handler.
+macro_rules! pc_asset_types {
+    ($($Variant:ident $name:literal $progress:literal $handler:literal);* $(;)?) => {
+        #[derive(Drop, Clone, PartialEq, Debug)]
+        pub enum AssetType {
+            $($Variant,)*
+            /// Application-defined handler type (upstream:
+            /// any string passed to ResourceLoader#addHandler).
+            Custom(String),
+        }
+
+        pub const ASSET_TYPE_NAMES: &[&str] = &[$($name),*];
+        pub const ASSET_TYPE_COUNT: usize = ASSET_TYPE_NAMES.len();
+
+        impl AssetType {
+            pub fn name(&self) -> &str {
+                match self {
+                    $(AssetType::$Variant => $name,)*
+                    AssetType::Custom(s) => s.as_str(),
+                }
+            }
+
+            /// Built-in types only; unknown names fail loudly.
+            pub fn parse_builtin(name: &str) -> PcAssetResult<AssetType> {
+                $(if name == $name {
+                    return Ok(AssetType::$Variant);
+                })*
+                Err(PcAssetError::named("unknown built-in asset type", name))
+            }
+
+            pub fn reports_progress(&self) -> bool {
+                match self {
+                    $(AssetType::$Variant => $progress,)*
+                    AssetType::Custom(_) => false,
+                }
+            }
+
+            pub fn has_builtin_handler(&self) -> bool {
+                match self {
+                    $(AssetType::$Variant => $handler,)*
+                    AssetType::Custom(_) => false,
+                }
+            }
+        }
+    };
+}
+
+pc_asset_types! {
+    Animation "animation" true true;
+    AnimClip "animclip" false true;
+    AnimStateGraph "animstategraph" false true;
+    Audio "audio" true true;
+    Binary "binary" true true;
+    Bundle "bundle" false true;
+    Container "container" true true;
+    Css "css" false true;
+    Cubemap "cubemap" false true;
+    Folder "folder" false true;
+    Font "font" false true;
+    Gsplat "gsplat" true true;
+    Hierarchy "hierarchy" false true;
+    Html "html" false true;
+    Image "image" false false;
+    Json "json" false true;
+    Material "material" false true;
+    Model "model" true true;
+    Render "render" false true;
+    Scene "scene" false true;
+    SceneSettings "scenesettings" false true;
+    Script "script" false true;
+    Shader "shader" false true;
+    Sprite "sprite" false true;
+    Template "template" false true;
+    Text "text" false true;
+    Texture "texture" true true;
+    TextureAtlas "textureatlas" false true
+}
+
+impl AssetType {
+    /// Application-defined handler type. A built-in name is
+    /// refused here so the two namespaces cannot shadow.
+    pub fn parse_custom(name: &str) -> PcAssetResult<AssetType> {
+        if !is_type_name(name) {
+            return Err(PcAssetError::named(
+                "custom asset type must be lowercase letters",
+                name,
+            ));
+        }
+        if AssetType::parse_builtin(name).is_ok() {
+            return Err(PcAssetError::named(
+                "custom asset type shadows built-in type",
+                name,
+            ));
+        }
+        Ok(AssetType::Custom(str_of(name)))
+    }
+
+    pub fn is_custom(&self) -> bool {
+        match self {
+            AssetType::Custom(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// AssetFile (asset-file.js): url/filename/hash/size/opt/
+/// contents. `contents` (inline ArrayBuffer, container
+/// assets) is a presence flag here; the bytes live with the
+/// caller's fetch layer, not in the registry record.
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub struct AssetFile {
+    pub url: String,
+    pub filename: Option<String>,
+    pub hash: Option<String>,
+    pub size: Option<u64>,
+    pub has_contents: bool,
+}
+
+impl AssetFile {
+    pub fn new(url: &str) -> PcAssetResult<AssetFile> {
+        let file = AssetFile {
+            url: str_of(url),
+            filename: None,
+            hash: None,
+            size: None,
+            has_contents: false,
+        };
+        file.validate()?;
+        Ok(file)
+    }
+
+    pub fn validate(&self) -> PcAssetResult<()> {
+        if self.url.is_empty() && !self.has_contents {
+            return Err(PcAssetError::new(
+                "asset file needs a url or inline contents",
+            ));
+        }
+        if let Some(size) = self.size {
+            if size == 0 && !self.has_contents {
+                return Err(PcAssetError::named(
+                    "asset file size is zero",
+                    self.url.as_str(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Derived lifecycle state. Upstream stores the two booleans
+/// `loaded`/`loading` plus loadFromUrlError; the state is
+/// derived here so the record stays faithful.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AssetState {
+    /// Registered, never loaded (or unloaded).
+    Idle,
+    Loading,
+    /// Loaded with a resource.
+    Loaded,
+    /// Finished attempting, failed: loaded=true upstream.
+    Failed,
+}
+
+/// One Asset record. The loaded resource itself is an opaque
+/// handle id (`resource_id`, plus `resource_count` for
+/// multi-resource assets such as cubemaps); real resources
+/// belong to the handler/render lines, not the registry.
+#[derive(Drop, Clone, Debug)]
+pub struct Asset {
+    pub id: i64,
+    pub name: String,
+    pub kind: AssetType,
+    pub file: Option<AssetFile>,
+    /// JSON data text: the resource itself for materials,
+    /// processing/mapping data for models and textures.
+    pub data: Option<String>,
+    /// data.containerAsset for render assets backed by a
+    /// container (registry load waits for it upstream).
+    pub container_asset: Option<i64>,
+    pub preload: bool,
+    pub load_faces: bool,
+    pub tags: Vec<String>,
+    /// locale -> asset id (asset-localized.js surface).
+    pub localized: Vec<(String, i64)>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub last_error: Option<String>,
+    pub resource_id: Option<u64>,
+    pub resource_count: usize,
+    pub progress_received: u64,
+    pub progress_total: Option<u64>,
+    /// Bumped on unload/reload/file change; a completion
+    /// carrying an older token is stale and refused.
+    pub generation: u64,
+    /// Set when data changed after load: handler patch due.
+    pub patch_due: bool,
+}
+
+impl Asset {
+    pub fn new(id: i64, name: &str, kind: AssetType) -> Asset {
+        Asset {
+            id,
+            name: str_of(name),
+            kind,
+            file: None,
+            data: None,
+            container_asset: None,
+            preload: false,
+            load_faces: false,
+            tags: Vec::new(),
+            localized: Vec::new(),
+            loaded: false,
+            loading: false,
+            last_error: None,
+            resource_id: None,
+            resource_count: 0,
+            progress_received: 0,
+            progress_total: None,
+            generation: 0,
+            patch_due: false,
+        }
+    }
+
+    pub fn state(&self) -> AssetState {
+        if self.loading {
+            AssetState::Loading
+        } else if self.loaded && self.last_error.is_some() {
+            AssetState::Failed
+        } else if self.loaded {
+            AssetState::Loaded
+        } else {
+            AssetState::Idle
+        }
+    }
+
+    /// Upstream ready(): immediate callback iff loaded,
+    /// including after a failure. Kept faithful, named so
+    /// callers do not mistake it for usability.
+    pub fn ready_immediate(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn is_usable(&self) -> bool {
+        self.loaded && self.last_error.is_none() && self.resource_id.is_some()
+    }
+
+    /// Asset#getFileUrl with the registry prefix.
+    pub fn file_url(&self, prefix: Option<&str>) -> Option<String> {
+        let file = match &self.file {
+            Some(f) => f,
+            None => return None,
+        };
+        if file.url.is_empty() {
+            return None;
+        }
+        let mut url = String::new();
+        if let Some(p) = prefix {
+            if !is_absolute_url(file.url.as_str()) {
+                url.push_str(p);
+            }
+        }
+        url.push_str(file.url.as_str());
+        if self.kind != AssetType::Script {
+            if let Some(hash) = &file.hash {
+                if url_contains(url.as_str(), "?") {
+                    url.push_str("&t=");
+                } else {
+                    url.push_str("?t=");
+                }
+                url.push_str(hash.as_str());
+            }
+        }
+        Some(url)
+    }
+
+    pub fn add_tag(&mut self, tag: &str) -> PcAssetResult<bool> {
+        if tag.is_empty() {
+            return Err(PcAssetError::new("asset tag is empty"));
+        }
+        if self.has_tag(tag) {
+            return Ok(false);
+        }
+        self.tags.push(str_of(tag));
+        Ok(true)
+    }
+
+    pub fn remove_tag(&mut self, tag: &str) -> bool {
+        let mut i = 0;
+        while i < self.tags.len() {
+            if self.tags[i] == tag {
+                self.tags.remove(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn has_tag(&self, tag: &str) -> bool {
+        let mut i = 0;
+        while i < self.tags.len() {
+            if self.tags[i] == tag {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn add_localized(&mut self, locale: &str, asset_id: i64) -> PcAssetResult<()> {
+        if locale.is_empty() {
+            return Err(PcAssetError::new("localized locale is empty"));
+        }
+        if asset_id == self.id {
+            return Err(PcAssetError::new(
+                "localized asset id is the asset itself",
+            ));
+        }
+        let mut i = 0;
+        while i < self.localized.len() {
+            if self.localized[i].0 == locale {
+                return Err(PcAssetError::named(
+                    "localized locale already registered",
+                    locale,
+                ));
+            }
+            i += 1;
+        }
+        self.localized.push((str_of(locale), asset_id));
+        Ok(())
+    }
+
+    pub fn localized_id(&self, locale: &str) -> Option<i64> {
+        let mut i = 0;
+        while i < self.localized.len() {
+            if self.localized[i].0 == locale {
+                return Some(self.localized[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn remove_localized(&mut self, locale: &str) -> bool {
+        let mut i = 0;
+        while i < self.localized.len() {
+            if self.localized[i].0 == locale {
+                self.localized.remove(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// ABSOLUTE_URL (constants.js): scheme://, protocol-relative
+/// //, data: or blob:. Leading spaces are trimmed upstream.
+pub fn is_absolute_url(url: &str) -> bool {
+    let b = url.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    let rest = &url[i..];
+    if rest.starts_with("data:") || rest.starts_with("blob:") {
+        return true;
+    }
+    if rest.starts_with("//") {
+        return true;
+    }
+    // scheme: [a-z][a-z0-9+.-]* followed by ://
+    let rb = rest.as_bytes();
+    if rb.is_empty() || !(rb[0] >= b'a' && rb[0] <= b'z')
+        && !(rb[0] >= b'A' && rb[0] <= b'Z')
+    {
+        return false;
+    }
+    let mut j = 1;
+    while j < rb.len() {
+        let c = rb[j];
+        if c == b':' {
+            return rest[j..].starts_with("://");
+        }
+        if !((c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'-'
+            || c == b'+'
+            || c == b'.')
+        {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
+pub fn url_contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        let mut j = 0;
+        let mut same = true;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+                break;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// path.getBasename equivalent for loadFromUrl naming:
+/// last path segment, query/fragment stripped.
+pub fn url_basename(url: &str) -> String {
+    let b = url.as_bytes();
+    let mut end = b.len();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'?' || b[i] == b'#' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let mut start = 0;
+    let mut j = 0;
+    while j < end {
+        if b[j] == b'/' {
+            start = j + 1;
+        }
+        j += 1;
+    }
+    str_of(&url[start..end])
+}
