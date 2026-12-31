@@ -28,3 +28,11 @@ blocked 登记，语义抄入不冒充已执行/已渲染；bob traced
 铁律：无 Python/JS、Rattle `--unproved`、std 预编译
 `.rti`（tools/rattle_std.ml）、单文件 ≤1000 行、只提交
 自己路径（本文件 + crates/hb_pc_scene_ext/）。
+
+## 提交事故登记
+
+2026-12-31 `5f2f5f9`（lightmapper 小节）：共享 index 中他线
+（hb_pc_graphics preprocessor/runtime_chunks + PC_GRAPHICS.md）
+已暂存文件被一并提交推送。内容完整保留、未改写已推送历史
+（避免 force-push 扰动他线）；此后线5提交一律用 pathspec
+限定自己路径。归属以文件路径为准，不以该提交信息为准。
