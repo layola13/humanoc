@@ -18,7 +18,7 @@
 | `app.root` Entity | `PcApp::root()`，名 `Untitled`，建时 enabled-in-hierarchy | hb_ecs World spawn |
 | `Entity`（GraphNode 子类，带数据） | hb_ecs `Entity` 纯 ID + `PcEntityRecord` 元数据侧表 | ID 在 ECS；name/guid/tags/自 enabled/组件 enabled 在侧表 |
 | `entity.c[type]` 组件存在性 | hb_ecs World presence（kind 的 ecs id） | **World 是唯一真相**，侧表只存 enabled 标志 + 插入序 |
-| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone/sound/particlesystem/screen/element typed 行在 `PcComponentDataStore`（entity 键）；其余 7 kind 待各线 | 本 crate（十六 kind）/ 各组件线 |
+| `ComponentSystem.store[guid]` | camera/light/render/anim/script/model/collision/rigidbody/joint/animation/audiolistener/zone/sound/particlesystem/screen/element/button/scrollview/scrollbar typed 行在 `PcComponentDataStore`（entity 键）；其余 4 kind 待各线 | 本 crate（十九 kind）/ 各组件线 |
 | `ComponentSystemRegistry`（`app.systems`） | `PcSystemRegistry`，注册序 = dispatch 序 | 本 crate |
 | 系统订阅 app 事件（构造器 `app.on`） | `PcSystem` 钩子 fn 指针（无捕获、无 trait object） | 本 crate；钩子收 `&mut HumanApp` |
 | `app._entityIndex` guid 索引 | records 扫描 + `get_entity_from_index` | 本 crate |
@@ -322,6 +322,41 @@ image/text 子对象）。新增 `screen_data.rt` /
   生成、文本 shaping、masking、输入命中均未做，归
   UI 线；active_* 只是 enabled 集。
 
+## 深化第六轮（2026-12-31 线3）：button/scrollview/scrollbar
+
+对象：`src/framework/components/{button,scroll-view,
+scrollbar}/{component,system}.js`（+ constants、
+ORIENTATION_*）。新增 `button_scroll_data.rt` /
+`button_scroll_store.rt` / `selftest_button_scroll.rt`。
+typed 残余 7→4。
+
+- **typed 数据行**：三 kind 与 presence 同生共死，
+  `counts()` 扩为 19 元组（前十六位不变）。清单序
+  逐字抄 `_properties`：button 14、scrollview 14
+  （标量在四 entity 引用前）、scrollbar 4。默认值
+  逐字抄字段初值（button active/tint 模式、hover/
+  pressed/inactive tint 0.75/0.5/0.25、fadeDuration 0；
+  scrollview dragThreshold 10、useMouseWheel、
+  sensitivity [1,1]、visibility show-always；
+  scrollbar horizontal、value/handleSize 0）。
+  scrollview horizontal/vertical/scrollMode/
+  bounceAmount/friction 上游未设 data 前是 undefined，
+  行内 Option=None 忠实表示，不发明默认。entity
+  引用（imageEntity、viewport/content/两 scrollbar
+  entity、handleEntity）clone 子树内重映射（第二遍
+  resolve 已补，自测含子/根引用），scroll 运行时
+  状态 clone 重置。
+- **校验大声化**：transitionMode/scrollMode/
+  visibility/orientation 出常量域、负 fadeDuration/
+  bounceAmount/dragThreshold、friction/value/
+  handleSize 出 0..1、entity 死引用、NaN 一律
+  `InvalidComponentData`，原行不变（上游 scrollbar
+  value/handleSize 是 clamp，这里大声）。
+- **执行 blocked（登记，不冒充）**：hover/press 状态
+  机、tint/sprite 过渡、拖拽/滚轮滚动、scrollbar
+  handle 布局均未做，归 UI 线；active_* 只是
+  enabled 集。
+
 ## 注册偏差（与上游不同，均为大声化或去陈旧化）
 
 1. 上游 `Debug.error/warn + return null/no-op`（release 构建
@@ -375,12 +410,12 @@ image/text 子对象）。新增 `screen_data.rt` /
 
 ## 未抄 / 残余（登记，不冒充）
 
-- **其余 7 kind 的 typed 数据**：camera/light/render/anim/
+- **其余 4 kind 的 typed 数据**：camera/light/render/anim/
   script/model/collision/rigidbody/joint/animation/
-  audiolistener/zone/sound/particlesystem/screen/element
-  已落（见深化节）；
-  button/scrollview/scrollbar/sprite/layoutgroup/
-  layoutchild/gsplat 仍只有 presence +
+  audiolistener/zone/sound/particlesystem/screen/element/
+  button/scrollview/scrollbar 已落（见深化节）；
+  sprite/layoutgroup/layoutchild/gsplat
+  仍只有 presence +
   enabled + 钩子面，typed 行归各线按同形态补。物理执行
   （shape/body/步进/接触/trigger/compound 同步）blocked
   登记见深化第二轮，不冒充。`ComponentSystem.schema / DataType /
@@ -421,13 +456,13 @@ image/text 子对象）。新增 `screen_data.rt` /
 - **clone 的 entity-reference 属性重映射**
   （`resolveDuplicatedEntityReferenceProperties`）：已落两遍
   形态——递归克隆建 original→clone map 后 resolve 全子树：
-  render/anim rootBone 指向子树内任意成员（自/祖先/后代/
-  兄弟）与 script entity 属性重映射到克隆体；子树外、null、
+  render/anim rootBone、joint entityA/B、button
+  imageEntity、scrollview 四 entity、scrollbar
+  handleEntity 指向子树内任意成员（自/祖先/后代/兄弟）
+  与 script entity 属性重映射到克隆体；子树外、null、
   死引用保持原值（render/button/scrollview/scrollbar 上游
   会把子树外引用清成 undefined，登记偏差：保持）。残余：
-  button imageEntity、scrollview/scrollbar
-  entity 字段随其 typed 行落地时补、anim mask 路径基名
-  重映射未做。
+  anim mask 路径基名重映射未做。
 - **帧序合并**：PcApp.update 直驱 PC 阶段，不连带 hb_app
   schedule（防双跑）；PC `animationUpdate` 在 hb_app
   ScheduleLabel 中无对应层（Update 与 PostUpdate 之间是
