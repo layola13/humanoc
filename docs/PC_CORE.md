@@ -56,15 +56,15 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 | random.js | random.rt | Rng（种子、next_f64 [0,1)、range、circle_point、sphere_point）、radical_inverse、circle/sphere_point_deterministic、hammersley_point（额外） |
 | hash.js/guid.js | types.rt | hash_code、hash32_fnv1a、guid_create（种子、v4 形）、guid_is_valid |
 | event-handler.js/event-handle.js | event.rt | EventHandler on/once（scoped 形）、off_all/off_name/off_callback(name,cb,Option scope)/off_by_handle、fire 返回派发表（注册序快照：派发中新增不进本表、移除仍在本表、once 先消费防嵌套重入）、has_event/listener_count；闭包不存，callback/scope 为调用方 u64 id（0=无效/自身），空名或 cb=0 loud 拒绝（上游仅 debug 警告） |
+| indexed-list/object-pool/sorted-loop-array/numeric-ids/string-ids/array-utils/set-utils/map-utils/sort/ref-counted-*.js | collections.rt | IndexedList<T>（重复 key loud false，上游 throw；remove 移位）、ObjectPool 槽位分配（倍增、free_all 复用、0 尺寸长到 1 修正上游 0*2 不长）、SortedLoopArray (key,item)（等键后插、loop_index 随 insert/remove/sort 跟随）、NumericIds/StringIds、array_equals/set_equals/map_merge（后覆前、首见序）/sort_priority（稳定）、RefCount（负数保留上游）、RefCountedCache（dec 到 0 返 destroy 信号）、RefCountedKeyCache（set 起始 1、get 自增、release 三态、重复 set loud false 不覆盖） |
 | tags.js/tags-cache.js | tags.rt | Tags 有序去重集 add/remove/clear（返 changed，add/remove 逐 tag 事件+change，空 clear 静默）、has_query（OR 组/AND 组）/has_any/has_all、list/size、事件订阅委托内嵌 EventHandler、drain_events 队列（顺序/payload 同上游同步 fire，派发推迟到 drain 点，登记）；TagsCache u64 item 索引 add/remove/add_item/remove_item/find（AND 组最小表优先、去重、缺 tag 组跳过；item tags 为快照，登记） |
 
 ## 未抄（登记，不冒充）
 
 - `math/blue-noise.js`：内嵌 32x32 纹理资产 base64，
   资产不抄，blocked 于资产口径决定；不以种子伪造替代。
-- `core/indexed-list.js`、`object-pool.js`、`path.js`、
-  `uri.js`、`string.js`、`constants.js`、`platform.js`
-  等：本轮深化逐模块补（见下节进度），
+- `core/path.js`、`uri.js`、`string.js`、`constants.js`、
+  `platform.js` 等：本轮深化逐模块补（见下节进度），
   platform/debug/tracing/wasm/zip 等平台面登记不抄或后补。
 - CurveEvaluator 段缓存：不抄状态缓存，value() 纯函数
   同结果（改键无失效问题），登记为简化非缺口。
@@ -81,8 +81,8 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 
 独立探针（/tmp，不进仓）：rattle `--unproved` + 预编译
 std（build/rattle-std .rti 根）编译 hb_pc_core + 探针
-main 调用 `selftest::run_all()`，**64 项检查全过**
-（exit 64 = 检查数；深化前基线 42）。探针含负向项：奇异/零缩放矩阵
+main 调用 `selftest::run_all()`，**76 项检查全过**
+（exit 76 = 检查数；深化前基线 42）。探针含负向项：奇异/零缩放矩阵
 invert 为 None、非法 hex 四形拒绝、未知 curve code、
 零向量 try_normalize/try_invert 拒绝、NaN clamp 不掩盖、
 guid 非法形拒绝。已知点锚：yaw90 FORWARD→LEFT、
