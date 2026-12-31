@@ -643,3 +643,41 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   （project 声明 + verify pieces==声明数、水密
   仍 fail-close）需跨 crate 改 verify 语义，
   登记待协调者定。run 256 后此例预计仍红。
+
+## occlusion_culling declared-components 治理（2026-12-31 线6）
+
+- 定版：declared-components 精确计数通道，不分片、不降
+  密度、不开 blanket multi-piece 后门。project 新键
+  `components=<part>:<n>`（n>=2，一 part 一行，未知/
+  重复/preset=gltf 冲突大声失败，形状与应用在
+  hb_plugins_bob declared_components.rt）；MountPart
+  `allow_multi_piece` bool 删除、改
+  `declared_components: Option<u64>`，snapshot validate
+  同规则（>=2、非 gltf）；pipeline Verify 与 bob_json
+  `verify_report_declared` 均要求 bob pieces == n
+  精确相等，未声明 part 仍 pieces==1，水密/volume/
+  faces/bbox/warnings/部件记账全部照旧 fail-close。
+- 通道全程接线：Extract 宿主 MeshPart.declared_components
+  + `spawn_declared_components`（未知/重复/n<2 大声
+  失败）→ Extract 在 part= 行后发 components= 行 →
+  build-pipe manifest `#hb-part <name> <file>
+  components=<n>` → OCaml 驱动 parse_manifest 校验
+  n>=2 并回传 → verify-check 解析（gltf+components
+  同现/坏数/n<2 拒）→ verify_report_declared 判定。
+- occlusion_culling：small_cubes 单合并 GLB 声明
+  components=small_cubes:10242（真 ico(5)，不再
+  10242 个一立方 part 文件撞磁盘配额）。本地实测：
+  Extract 等价 ok（16 语义行）、bob 854x480 2 帧
+  verify ok（2 parts/2 lights；small_cubes faces
+  122904、watertight、components=10242、volume
+  10.24）、preview 单帧重渲 verify ok 且与仓内图
+  字节一致（几何未变，相似度维持 90 恰线±5）。
+  负向探针：声明 10241/1/abc、gltf+components、
+  无声明 pieces=10242 均 verify 拒；hb_cli selftest
+  ok、宿主 selftest 37 probes ok；回归 cornell
+  （无声明）与 anisotropy（preset=gltf）2 帧
+  equivalence+verify ok。
+- 残余：GPU occlusion culling/depth prepass/readback/
+  旋转/开关 UI 仍 blocked（bob 无此面，未冒充）；
+  150 帧 Action 转 ok 待含本治理的完整 run 注解
+  确认，不预先计数。

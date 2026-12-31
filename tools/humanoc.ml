@@ -261,8 +261,8 @@ let cmd_spec bob hb_cli topic =
          fail 1 "hb_cli spec-argv argv[0]=%s, expected bob=%s" first bob);
   exit (run_inherit argv)
 
-(* Manifest: "#hb-part <name> <file>" lines + one "#hb-lights <n>"
-   (light count returns to verify-check vs bob's "lights"). *)
+(* Manifest: "#hb-part <name> <file>[ gltf| components=<n>]" +
+   "#hb-lights <n>" (counts return to verify-check vs bob). *)
 let parse_manifest pipe_text =
   let lights = ref None in
   let assets = ref [] in
@@ -273,10 +273,14 @@ let parse_manifest pipe_text =
            let rest = String.sub line 9 (String.length line - 9) in
            match String.split_on_char ' ' rest with
            | [ name; file ] when name <> "" && file <> "" ->
-               (name, file, false) :: acc
+               (name, file, false, "") :: acc
            | [ name; file; "gltf" ] when name <> "" && file <> "" ->
-               (* glTF-node part: verify relaxes watertight/pieces. *)
-               (name, file, true) :: acc
+               (name, file, true, "") :: acc
+           | [ name; file; tok ] when name <> "" && file <> ""
+               && starts_with tok "components=" ->
+               let n = try int_of_string (String.sub tok 11 (String.length tok - 11)) with _ -> 0 in
+               if n < 2 then fail 1 "bad manifest line from hb_cli build-pipe: %s" line;
+               (name, file, false, " " ^ tok) :: acc
            | _ -> fail 1 "bad manifest line from hb_cli build-pipe: %s" line
          end else if starts_with line "#hb-asset " then begin
            let file = String.sub line 10 (String.length line - 10) in
@@ -302,23 +306,19 @@ let parse_manifest pipe_text =
   in
   let parts = List.rev parts in
   if parts = [] then fail 1 "hb_cli build-pipe printed no #hb-part manifest";
-  let lights =
-    match !lights with
+  let lights = match !lights with
     | Some n -> n
-    | None -> fail 1 "hb_cli build-pipe printed no #hb-lights manifest"
-  in
+    | None -> fail 1 "hb_cli build-pipe printed no #hb-lights manifest" in
   let rec dup = function
     | [] -> ()
-    | (name, _, _) :: rest ->
-        if List.exists (fun (n, _, _) -> n = name) rest then
+    | (name, _, _, _) :: rest ->
+        if List.exists (fun (n, _, _, _) -> n = name) rest then
           fail 1 "duplicate part in manifest: %s" name;
-        dup rest
-  in
+        dup rest in
   dup parts;
   (parts, lights, List.rev !assets)
 
-(* playcanvas-project: runnable PlayCanvas web project export;
-   gen.ml first like cmd_mount; no bob, nothing rendered here. *)
+(* playcanvas-project: gen.ml first like cmd_mount; no bob here. *)
 let cmd_playcanvas hb_cli project out_dir =
   require_program "hb_cli" hb_cli "build it: ocaml tools/build.ml";
   if not (Filename.check_suffix project ".humanoc") then
@@ -539,7 +539,7 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   mkdir_p staging;
   write_file (Filename.concat staging "mount.pipe") pipe_text;
   List.iter
-    (fun (name, file, _gltf) ->
+    (fun (name, file, _gltf, _comp) ->
        let src = Filename.concat project_dir file in
        if not (file_exists src) then
          fail 1 "part %s: source file not found: %s" name src;
@@ -575,9 +575,9 @@ let cmd_mount bob hb_cli project out_dir final_name bob_tail label =
   let manifest =
     String.concat ""
       (List.map
-         (fun (name, file, gltf) ->
+         (fun (name, file, gltf, comp) ->
             "#hb-part " ^ name ^ " " ^ file
-            ^ (if gltf then " gltf" else "") ^ "\n")
+            ^ (if gltf then " gltf" else comp) ^ "\n")
          parts)
     ^ Printf.sprintf "#hb-lights %d\n#hb-written %s\n" lights final_name
   in

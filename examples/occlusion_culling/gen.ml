@@ -15,10 +15,11 @@
    is submitted and rear cubes are hidden only by
    ordinary depth/visibility in the path tracer, which
    is the same final image culling is meant to preserve.
-   Approximations: ico(5) 10242 one-part-per-cube parts
-   is impractical in project form (verify rejects
-   multi-component parts), so ico(2) = 162 cubes at the
-   same radius/size/colour -- density reduced, declared;
+   The ico(5) 10242 cubes are one merged GLB part
+   declaring components=small_cubes:10242 (line6
+   declared-components channel: Verify pieces == 10242
+   exactly, watertight still fail-close; one part per
+   cube hit the local disk quota at 4729 GLB files);
    icon.png TRUE texture (pinned fetch size+md5
    via tools/bevy_asset.ml, never committed, MIT/Apache
    bevy branding; audit B i-p flip); spin
@@ -95,9 +96,7 @@ let header = {|
 # count, no toggle; all parts submitted, rear cubes
 # hidden by ordinary visibility, the same final image
 # culling preserves. Not a claim of culling execution.
-# Approximations: ico(2)=162 cubes instead of ico(5)
-# 10242 (one part per cube; density reduced, same
-# radius/size/colour); icon.png TRUE texture
+# Approximations: icon.png TRUE texture
 # (pinned fetch size+md5, never committed); spin + status text + UI blocked/excluded,
 # t=0 snapshot; backdrop sphere ~ default clear colour.
 # - Detail pass line4 2026-12-31 (batch D): small cubes
@@ -108,6 +107,12 @@ let header = {|
 #   the dense shell as upstream), camera/sun upstream.
 #   Missing/blocked: GPU occlusion culling/readback,
 #   spin, toggle UI.
+# - Line6 2026-12-31 declared-components governance: the
+#   10242 cubes are ONE merged GLB part declaring
+#   components=small_cubes:10242; Verify requires bob
+#   pieces == 10242 exactly (watertight/volume still
+#   fail-close), instead of pieces!=1 fail or 10242
+#   one-cube part files (local disk quota at 4729 GLBs).
 # Regenerate: (cd examples/occlusion_culling && ocaml gen.ml)
 # Run (480p, 5 s video):
 #   ocaml tools/humanoc.ml render --project examples/occlusion_culling/occlusion_culling.humanoc \
@@ -261,6 +266,7 @@ let () =
     Buffer.add_buffer out bin;
     output_string oc (Buffer.contents out);
     close_out oc);
+  parts := "components=small_cubes:10242\n" :: !parts;
   parts := "transform=large_cube;rot=18,24,12\n" :: !parts;
   parts := "texture=large_cube;file=icon.png;tscale=1;uv=true\n" :: !parts;
   (* backdrop sphere, matte dark (see header) *)
@@ -268,5 +274,5 @@ let () =
   output_string oc (String.sub header 1 (String.length header - 1));
   List.iter (output_string oc) (List.rev !parts);
   close_out oc;
-  Printf.printf "occlusion_culling: %d parts (%d small cubes) + .humanoc written\n"
-    (List.length !parts) (Array.length vs)
+  Printf.printf "occlusion_culling: 2 parts (%d small cubes, declared components) + .humanoc written\n"
+    (Array.length vs)
