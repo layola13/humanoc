@@ -10,21 +10,37 @@ rendering the projects `hb_cli playcanvas-project` writes.
 | `uv_default.png` | checker slab, `uv=true` | Picture sampled on the part's UVs (no triplanar override). |
 | `box_default.png` | the same slab, `uv=false`, boxScale 2 | Picture through the triplanar `diffusePS` override on `vPositionW`. |
 | `box_scaled.png` | same page, boxScale changed to 8 | Same tab, same scene: the picture changes with the projection scale. |
+| `sss_on.png` | `examples/sheen_subsurface` | Wax material with `diffuseTransmission` 0.95 and thickness 0.36. |
+| `sss_off.png` | same page, transmission and thickness set to 0 | The picture changes: the subsurface channel is live. |
+| `fog_height_window.png` | a minimal project with `fog=0.12:2.5` | Linear fog window 6.41..8.33 as exported. |
+| `fog_height_widened.png` | same page, window 0..1000 | The picture changes: the fog window is live. |
 
-md5 of the slab captures (one tab each, read before the shot):
+md5 of the captures (one tab each, read before the shot):
 
 ```
-uv_default.png   85800ebf74db59872018455a92e04c29
-box_default.png  e2abcc2ffc8b3a90747d2a2f1af05ca8
-box_scaled.png   b2dd6cef828bc652db66a466bbefcaef
+uv_default.png          85800ebf74db59872018455a92e04c29
+box_default.png         e2abcc2ffc8b3a90747d2a2f1af05ca8
+box_scaled.png          b2dd6cef828bc652db66a466bbefcaef
+sss_on.png              e90380240bf303622057f70b1320d440
+sss_off.png             79b0b661899d8c2f478afbbc4b162adc
+fog_height_window.png   63df0a5819e54c948cf79a351097347a
+fog_height_widened.png  ec1430e0c6e3fa255434189a357b3e8a
 ```
 
 Reading: the boxed and UV projects render differently, and changing only
 the `boxScale` uniform of the triplanar material changes the boxed picture
 (`box_default` -> `box_scaled`), while the UV project has no `boxScale`
 parameter at all and re-captures identically (`uv_default` = a later
-re-capture, 85800ebf...). So the triplanar output does reach the
-framebuffer and is driven by the projection scale.
+re-capture, 85800ebf...). The subsurface channel changes the picture when
+switched off (`sss_on` -> `sss_off`), and the exported height-fog window
+changes it when widened (`fog_height_window` -> `fog_height_widened`). So
+the triplanar, subsurface and fog-height outputs all reach the framebuffer
+and are driven by their parameters.
+
+The fog-height check also found a real export bug, fixed in the same
+round: `app.scene.fog` is a `FogParams` object with a getter only, so
+assigning it threw and the app died; the export writes its fields
+(`fog.type`, `fog.density`, `fog.color`, `fog.start`, `fog.end`).
 
 Earlier captures of the same pair had equal md5 because the shot script
 picked the first tab matching the URL from a list of stale tabs, so it
