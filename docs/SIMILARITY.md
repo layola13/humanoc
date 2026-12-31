@@ -20,6 +20,23 @@
   ecs_custom_query_param、ecs_custom_schedule。
   （字母序按认领时台账恰90池257例排序；他线勿重复
   改此区间，复核结论逐例记入各行。）
+- **第6批（线8，2026-12-31 认领）**：恰90例字母序
+  第141–169例，共29例：input_touch_input_events、
+  irradiance_volumes、light_probe_blending、
+  light_textures、lighting、lightmaps、lines、
+  math_cubic_splines、math_custom_primitives、
+  math_random_sampling、math_render_primitives、
+  mesh_ray_cast、meshlet、mixed_lighting、
+  morph_targets、motion_blur、
+  movement_physics_in_fixed_timestep、
+  movement_smooth_follow、occlusion_culling、
+  order_independent_transparency、orthographic、
+  pan_camera_controller、pan_orbit_camera_cad、
+  pan_orbit_camera_custom_input_plugin、
+  pan_orbit_camera_minimal、pan_orbit_camera_ortho、
+  parallax_mapping、parenting、pbr。
+  （同上口径；他线勿重复改此区间。Action run213
+  失败的 pan_orbit 四例 asset 子目录暂存根因归本批修。）
 
 ## 线1批C入账与逐行复算（2026-12-31，现行口径）
 

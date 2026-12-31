@@ -381,3 +381,42 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
 - workflow 可诊断性：example failed 注解加日志尾
   3 行（注解公开 API 可读、日志/artifact 不可读，
   rc 单独无法定根因，runs 87/88 实证）。
+
+## run 213/222/240 台账（2026-12-31 线8，公开 API 核查）
+
+- 来源：未认证公开 API（actions runs/jobs +
+  check-runs annotations，2026-12-31 04:16 UTC
+  抓取）；gh 未登录。run 88 之后最近完整跑完的
+  全量 run 为 run 213，其后多为 pending 被更新
+  push 替换取消（214–221、223–239 抽查口径同
+  前，非渲染失败）。
+- run 213（d75c1e3，02:47–03:47 UTC）
+  completed/failure：**262 ok / 10 fail /
+  18 未跑 / 290 例**。shard 12 整片未跑：apt
+  装 OCaml 步撞 10 分钟步超时（infra 抖动，
+  同 run 87 shard 1 型）；其余 15 片 success、
+  summary 红。10 失败例：two_passes /
+  specular_tint / ssr / texture（part not
+  watertight）、occlusion_culling（part pieces
+  != 1）、mesh_ray_cast（gseg_59 volume<=0）、
+  pan_orbit_camera_cad /
+  pan_orbit_camera_custom_input_plugin /
+  pan_orbit_camera_minimal /
+  pan_orbit_camera_ortho（asset source file
+  not found，注解尾截断；线8 本地同口径复现
+  ortho 定根因：build_example 只暂存 example
+  顶层文件，asset=textures/AppC7_baseColor.jpeg
+  子目录资产漏暂存，四例同病，归恰90第6批修）。
+  多数 watertight/pieces/volume 失败例在
+  run 213 后已被各细节批修复，待新 run 确认，
+  不预先计数。
+- **shader_advanced_mesh_shader_intro 转 ok
+  确认**：run 213 分片表（d75c1e3 的 290 例
+  main.rt 字母序取模 16）该例在 shard 9，
+  shard 9 注解 ok=16 fail=2（失败仅
+  specular_tint / pan_orbit_camera_minimal），
+  故其 150 帧 verify 在 run 213 已 ok，run 88
+  的唯一失败已由含修复 run 确认关闭。
+- 04:16 UTC 时 run 222（d4f9235）in_progress、
+  run 240（503ebb9）pending；两者结果待验，
+  不预先计数。本地单帧不冒充 Action verify。
