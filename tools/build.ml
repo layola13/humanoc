@@ -58,6 +58,13 @@ let hb_crates = [
   ("hb_core_pipeline", "crates/hb_core_pipeline/src/lib.rt", ["core"; "std"]);
   ("hb_post_process", "crates/hb_post_process/src/lib.rt",
    ["core"; "std"; "hb_core_pipeline"]);
+  (* screen-space raymarched volumetric fog for the GPU
+     realtime preview backend (GPU_EVAL scheme i); CPU
+     reference + params only, no hb deps, no extern (hb_gpu
+     extern isolation untouched); bob traced fog stays the
+     sole acceptance truth, GPU frames never enter preview *)
+  ("hb_volumetric_fog", "crates/hb_volumetric_fog/src/lib.rt",
+   ["core"; "std"]);
   ("hb_gltf", "crates/hb_gltf/src/lib.rt", ["core"; "std"]);
   ("hb_image", "crates/hb_image/src/lib.rt", ["core"; "std"]);
   ("hb_color", "crates/hb_color/src/lib.rt", ["core"; "std"]);
@@ -80,7 +87,8 @@ let hb_crates = [
     "hb_plugins_clothing";
     "hb_plugins_material"; "hb_plugins_bob"; "hb_tools"; "hb_render";
     "hb_camera"; "hb_light"; "hb_mesh"; "hb_material"; "hb_pbr";
-    "hb_core_pipeline"; "hb_post_process"; "hb_scene"; "hb_gltf";
+    "hb_core_pipeline"; "hb_post_process"; "hb_volumetric_fog";
+    "hb_scene"; "hb_gltf";
     "hb_image"; "hb_color"; "hb_shader"; "hb_shape"; "hb_gizmos";
     "hb_picking"; "hb_audio"; "hb_input"; "hb_geometry";
     "hb_diagnostic"; "hb_log"; "hb_tasks"]);

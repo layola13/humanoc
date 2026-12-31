@@ -37,8 +37,8 @@ T=exp(-σd)、height=标高（FOG_CALIBRATION），本层零缩放。
   CPU 参考 march（方向/点/spot 三灯、HG、标高、IGN jitter、
   早退）；`src/upsample.rt` 半分辨率双边上采样+时域累积；
   `src/probe.rt` 数值场景；`src/selftest.rt` 自测+负向探针；
-  `src/lib.rt` / `src/main.rt` 双根（lib 待协调者接
-  build.ml，main 现可独立编）。
+  `src/lib.rt` / `src/main.rt` 双根（lib 已接 build.ml
+  + hb_cli selftest，main 仍可独立编跑探针）。
 - `shaders/` **GLSL+WGSL 双份手写登记**（march+composite
   各一对）：非单一源生成，靠 `probe.ml` 常量 parity 探针
   锁共享常量（EARLY_EXIT_T、1/4π、IGN 四常量、双边权重式）
@@ -70,10 +70,15 @@ T=exp(-σd)、height=标高（FOG_CALIBRATION），本层零缩放。
 | 成本（854×480） | 半分辨率 24 步 = 2,459,520 shadow tap/帧；半分辨率 12 步 = 1,229,760；全分辨率 64 步 = 26,234,880。默认形态比全分辨率 64 步便宜 10.67×（估算口径为 tap 数，非帧率宣称；真 GPU/llvmpipe 帧率未验） |
 | IGN jitter 分布 | 64×64 均值 0.500311，值域 [0,1) 自测全过 |
 
-## 接线口径（本线不改共享路径）
+## 接线口径
 
-协调者接：`tools/build.ml` hb_crates 加
-`hb_volumetric_fog`（deps core/std）+ hb_cli deps 与
-selftest 行。GPU 后端消费等 GPU_EVAL D1（新增执行面）/
-D2（Extract environment 单一数据源）/D6（raymarch 方案）
-拍板与 spike；在此之前本 crate 不进任何验收链。
+已接（线1，2026-12-31）：`tools/build.ml` hb_crates 加
+`hb_volumetric_fog`（deps core/std，无 hb 依赖、无 extern，
+hb_gpu extern 隔离不受影响）+ hb_cli deps，hb_cli
+selftest 面加 `run_dbg!("hb_volumetric_fog", ...)` 一行，
+`hb_cli selftest` 真跑本 crate 自测（含越界参数负向探针）。
+残余 blocked（如实登记，不冒充）：GPU 后端消费等
+GPU_EVAL D2（Extract environment 单一数据源）/D6
+（raymarch 方案）拍板与 spike；GLSL/WGSL shader 未编译
+未运行（仅 probe.ml 常量 parity）；在此之前本 crate
+不进任何验收链，bob 仍是唯一验收真相。
