@@ -144,7 +144,7 @@ let build_crate (name, root, deps, is_lib) =
                "planar_floor_composite.rt";
                "planar_floor_frame.rt";
                "planar_floor_selftest.rt";
-               "scene_package.rt"; "scene_glb.rt";
+               "scene_package.rt"; "scene_env.rt"; "scene_glb.rt";
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";
                "scene_shader.rt"; "scene_setup.rt"; "scene_frame.rt";

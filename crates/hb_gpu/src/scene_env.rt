@@ -1,0 +1,345 @@
+// hb_gpu scene environment (line 2 env IBL data plane):
+// the environment object of a humanoc-gpu-scene/2 package as
+// this backend consumes it, split out of scene_package so
+// neither file crosses the 1000-line cap. hb_gpu is extern-
+// isolated and does not link hb_render, so the gate rules are
+// ported field for field from hb_render env_ibl (the
+// reference gate; docs/WEBGPU.md is the contract): base
+// fog/background/exposure/bloom null = unstated and stays
+// None, orphan modifiers refuse, and the env IBL group
+// (useEnv/envKind/envAtlas/envIntensity/envBoxCenter/
+// envBoxHalfExtents) is additive -- a pre-env package omits
+// all six and reads as defaults (gate on, kind/intensity
+// unstated resolving procedural-studio/1 downstream), a
+// partial group refuses loudly.
+//
+// Env semantics align with PlayCanvas scene.envAtlas +
+// scene.skyboxIntensity (welcome atlas 0.25 no box; car atlas
+// 2.6 box-projected onto the room box, package Y-up centre
+// [0, 2.5, 0] / half [9, 2.5, 11]): intensity multiplies env
+// lighting/reflections only, never background strength or
+// exposure. Defaults follow PlayCanvas useSkybox/
+// skyboxIntensity with the procedural studio (hb_gpu
+// env_ibl) as always-available source: use_env defaults
+// on, unstated kind resolves procedural-studio, unstated
+// intensity resolves 1, use_env=false resolves exactly 0.
+// Sampling the atlas /
+// procedural studio in the fragment is the next section;
+// this module is the data plane + gate + resolved values the
+// uniform pack carries. bob remains sole acceptance truth.
+
+use crate::scene_package::{
+    as_bool, as_opt_arr3, as_opt_num, check_color, check_unit, err,
+    exact_keys, field, Json, MAX_BACKGROUND_STRENGTH, MAX_EXPOSURE,
+    MAX_FOG_HEIGHT, MAX_FOG_SIGMA,
+};
+
+/// Mirrors hb_render MAX_ENV_INTENSITY / MAX_ENV_BOX_HALF.
+pub const MAX_ENV_INTENSITY: f64 = 100.0;
+pub const MAX_ENV_BOX_HALF: f64 = 1000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SceneEnvKind {
+    ProceduralStudio,
+    Atlas,
+}
+
+impl SceneEnvKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SceneEnvKind::ProceduralStudio => "procedural-studio",
+            SceneEnvKind::Atlas => "atlas",
+        }
+    }
+    /// Uniform encoding (scene_consume env-IBL layout;
+    /// 0 = no kind stated, never returned here).
+    pub fn code(&self) -> u32 {
+        match self {
+            SceneEnvKind::ProceduralStudio => 1,
+            SceneEnvKind::Atlas => 2,
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct SceneEnvironment {
+    pub fog_sigma: Option<f64>,
+    pub fog_height: Option<f64>,
+    pub background: Option<(f64, f64, f64)>,
+    pub background_strength: Option<f64>,
+    pub exposure: Option<f64>,
+    pub bloom: Option<f64>,
+    /// Env IBL gate, default true; false = explicitly off.
+    pub use_env: bool,
+    /// Env source; None = unstated (resolves procedural-
+    /// studio when use_env).
+    pub env_kind: Option<SceneEnvKind>,
+    /// Atlas file beside the package; Some iff kind=Atlas.
+    pub env_atlas: Option<String>,
+    /// skyboxIntensity multiplier; None = unstated
+    /// (resolves to 1 when use_env, else 0).
+    pub env_intensity: Option<f64>,
+    /// Box projection centre, package Y-up metres.
+    pub env_box_center: Option<(f64, f64, f64)>,
+    /// Box projection half extents, package Y-up metres.
+    pub env_box_half_extents: Option<(f64, f64, f64)>,
+}
+
+impl SceneEnvironment {
+    /// Pre-env package / nothing stated: gate on, unstated
+    /// kind/intensity (resolved procedural-studio/1).
+    pub fn defaults() -> SceneEnvironment {
+        SceneEnvironment {
+            fog_sigma: None,
+            fog_height: None,
+            background: None,
+            background_strength: None,
+            exposure: None,
+            bloom: None,
+            use_env: true,
+            env_kind: None,
+            env_atlas: None,
+            env_intensity: None,
+            env_box_center: None,
+            env_box_half_extents: None,
+        }
+    }
+
+    pub fn env_ibl_stated(&self) -> bool {
+        self.env_kind.is_some() || self.env_atlas.is_some()
+            || self.env_intensity.is_some()
+            || self.env_box_center.is_some()
+            || self.env_box_half_extents.is_some()
+    }
+
+    /// The gate is the switch (default on, see header).
+    pub fn env_ibl_active(&self) -> bool {
+        self.use_env
+    }
+
+    /// Stated kind, else procedural-studio default.
+    pub fn env_kind_resolved(&self) -> SceneEnvKind {
+        match self.env_kind {
+            Some(kind) => kind,
+            None => SceneEnvKind::ProceduralStudio,
+        }
+    }
+
+    /// Stated intensity, else PlayCanvas default 1 when
+    /// active, else exactly 0 (off = zero env
+    /// light, docs/ENV_IBL_GUARD.md probe 1).
+    pub fn env_intensity_resolved(&self) -> f64 {
+        if !self.env_ibl_active() {
+            0.0
+        } else {
+            match self.env_intensity {
+                Some(v) => v,
+                None => 1.0,
+            }
+        }
+    }
+}
+
+const ENV_BASE_KEYS: [&str; 6] = [
+    "fogSigma", "fogHeight", "background", "backgroundStrength",
+    "exposure", "bloom",
+];
+const ENV_IBL_KEYS: [&str; 6] = [
+    "useEnv", "envKind", "envAtlas", "envIntensity",
+    "envBoxCenter", "envBoxHalfExtents",
+];
+
+fn opt_str(v: &Json, what: &str) -> Result<Option<String>, String> {
+    match v {
+        Json::Null => Ok(None),
+        Json::Str(s) => Ok(Some(s.clone())),
+        _ => Err(err(&format!("{}: not a string or null", what))),
+    }
+}
+
+/// Parse + gate one package environment object. Every refusal
+/// mirrors hb_render env_ibl::check_environment /
+/// ExtractedEnvironment::validate with the same ranges.
+pub fn parse_environment(env: &Json)
+    -> Result<SceneEnvironment, String>
+{
+    let mut present = 0usize;
+    let mut i = 0;
+    while i < ENV_IBL_KEYS.len() {
+        if env.get(ENV_IBL_KEYS[i]).is_some() {
+            present += 1;
+        }
+        i += 1;
+    }
+    if present == 0 {
+        exact_keys(env, &ENV_BASE_KEYS, "environment")?;
+    } else if present == ENV_IBL_KEYS.len() {
+        let mut keys: Vec<&str> = Vec::new();
+        i = 0;
+        while i < ENV_BASE_KEYS.len() {
+            keys.push(ENV_BASE_KEYS[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < ENV_IBL_KEYS.len() {
+            keys.push(ENV_IBL_KEYS[i]);
+            i += 1;
+        }
+        exact_keys(env, keys.as_slice(), "environment")?;
+    } else {
+        return Err(err(
+            "environment env IBL keys partial (useEnv/envKind/\
+             envAtlas/envIntensity/envBoxCenter/\
+             envBoxHalfExtents are one group; a pre-env package \
+             omits all six)"));
+    }
+
+    let mut out = SceneEnvironment::defaults();
+    out.fog_sigma = as_opt_num(field(env, "fogSigma")?,
+        "environment.fogSigma")?;
+    if let Some(s) = out.fog_sigma {
+        if !(s >= 0.0 && s <= MAX_FOG_SIGMA) {
+            return Err(err("environment fogSigma out of [0,1]"));
+        }
+    }
+    out.fog_height = as_opt_num(field(env, "fogHeight")?,
+        "environment.fogHeight")?;
+    if let Some(h) = out.fog_height {
+        if out.fog_sigma.is_none() {
+            return Err(err(
+                "environment fogHeight stated without fogSigma"));
+        }
+        if !(h > 0.0 && h <= MAX_FOG_HEIGHT) {
+            return Err(err("environment fogHeight out of (0,1000]"));
+        }
+    }
+    out.background = as_opt_arr3(field(env, "background")?,
+        "environment.background")?;
+    if let Some(c) = out.background {
+        check_color("environment.background", c)?;
+    }
+    out.background_strength = as_opt_num(
+        field(env, "backgroundStrength")?,
+        "environment.backgroundStrength")?;
+    if let Some(s) = out.background_strength {
+        if out.background.is_none() {
+            return Err(err(
+                "environment backgroundStrength stated without \
+                 background"));
+        }
+        if !(s >= 0.0 && s <= MAX_BACKGROUND_STRENGTH) {
+            return Err(err(
+                "environment backgroundStrength out of [0,100]"));
+        }
+    }
+    out.exposure = as_opt_num(field(env, "exposure")?,
+        "environment.exposure")?;
+    if let Some(e) = out.exposure {
+        if !(e >= -MAX_EXPOSURE && e <= MAX_EXPOSURE) {
+            return Err(err("environment exposure out of [-16,16]"));
+        }
+    }
+    out.bloom = as_opt_num(field(env, "bloom")?,
+        "environment.bloom")?;
+    if let Some(b) = out.bloom {
+        check_unit("environment.bloom", b)?;
+    }
+    if present == 0 {
+        return Ok(out);
+    }
+
+    out.use_env = as_bool(field(env, "useEnv")?,
+        "environment.useEnv")?;
+    out.env_kind = match opt_str(field(env, "envKind")?,
+        "environment.envKind")? {
+        None => None,
+        Some(name) => {
+            if name.as_str() == SceneEnvKind::ProceduralStudio.name() {
+                Some(SceneEnvKind::ProceduralStudio)
+            } else if name.as_str() == SceneEnvKind::Atlas.name() {
+                Some(SceneEnvKind::Atlas)
+            } else {
+                return Err(err(&format!(
+                    "unknown environment.envKind: {}", name)));
+            }
+        }
+    };
+    out.env_atlas = opt_str(field(env, "envAtlas")?,
+        "environment.envAtlas")?;
+    out.env_intensity = as_opt_num(field(env, "envIntensity")?,
+        "environment.envIntensity")?;
+    out.env_box_center = as_opt_arr3(field(env, "envBoxCenter")?,
+        "environment.envBoxCenter")?;
+    out.env_box_half_extents = as_opt_arr3(
+        field(env, "envBoxHalfExtents")?,
+        "environment.envBoxHalfExtents")?;
+
+    if !out.use_env && out.env_ibl_stated() {
+        return Err(err(
+            "environment use_env=false with env kind/atlas/\
+             intensity/box stated"));
+    }
+    match out.env_kind {
+        Some(SceneEnvKind::Atlas) => {
+            match &out.env_atlas {
+                None => {
+                    return Err(err(
+                        "environment env_kind=atlas without \
+                         env_atlas file"));
+                }
+                Some(f) => {
+                    if f.is_empty() || f.starts_with('/')
+                        || f.starts_with("../") || f.as_str() == ".."
+                    {
+                        return Err(err(
+                            "environment env_atlas must be a \
+                             relative path"));
+                    }
+                }
+            }
+        }
+        _ => {
+            if out.env_atlas.is_some() {
+                return Err(err(
+                    "environment env_atlas stated without \
+                     env_kind=atlas"));
+            }
+        }
+    }
+    if let Some(v) = out.env_intensity {
+        if !(v >= 0.0 && v <= MAX_ENV_INTENSITY) {
+            return Err(err(
+                "environment env_intensity out of [0,100] \
+                 (skyboxIntensity multiplier)"));
+        }
+    }
+    match (out.env_box_center, out.env_box_half_extents) {
+        (Some(center), Some(half)) => {
+            let cs = [center.0, center.1, center.2];
+            let hs = [half.0, half.1, half.2];
+            let mut k = 0;
+            while k < 3 {
+                if !cs[k].is_finite()
+                    || cs[k].abs() > MAX_ENV_BOX_HALF
+                {
+                    return Err(err(
+                        "environment env_box_center out of \
+                         [-1000,1000] metres"));
+                }
+                if !(hs[k] > 0.0 && hs[k] <= MAX_ENV_BOX_HALF) {
+                    return Err(err(
+                        "environment env_box_half_extents out \
+                         of (0,1000] metres"));
+                }
+                k += 1;
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(err(
+                "environment env box center/half extents \
+                 stated one-sided"));
+        }
+    }
+    Ok(out)
+}

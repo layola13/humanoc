@@ -173,7 +173,13 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
                  "castShadow": true, "lod": 0}],
   "environment": {"fogSigma": 0.08, "fogHeight": 3,
                  "background": [r,g,b], "backgroundStrength": 0.5,
-                 "exposure": -0.3, "bloom": 0.15}
+                 "exposure": -0.3, "bloom": 0.15,
+                 "useEnv": true,
+                 "envKind": "procedural-studio|atlas"|null,
+                 "envAtlas": "studio-env-atlas.png"|null,
+                 "envIntensity": 0.25|null,
+                 "envBoxCenter": [x,y,z]|null,
+                 "envBoxHalfExtents": [x,y,z]|null}
 }
 ```
 
@@ -187,6 +193,35 @@ Extract 包写出器 `hb_render::gpu_scene::gpu_scene_json`
   exposure、bloom 全抄；未声明=null（后端缺省成立），
   声明 0 与 null 严格区分。呈现近似（scattering albedo、
   HG g、raymarch 步数）不进包，归后端登记、不回写场景源。
+- **env IBL 数据面（线2，scene 级非逐例）**：`useEnv`
+  默认 true 可关；`envKind`=`procedural-studio`（后端程序
+  化 studio，无资产）/`atlas`（`envAtlas` 为包旁相对路径
+  图集文件，两者 iff 绑定）/null（未声明 resolved=
+  procedural-studio，PlayCanvas useSkybox 默认开形，
+  与 hb_gpu env_ibl 程序化 studio 同源）；`envIntensity`
+  对齐 PlayCanvas `scene.skyboxIntensity` 语义（env 照明/
+  反射倍率，非 backgroundStrength、非 exposure、非可见
+  skybox；welcome atlas 0.25 无 box，car atlas 2.6
+  box-projected），未声明 resolved=1（PlayCanvas
+  skyboxIntensity 缺省），声明 0/useEnv=false=恰零；`envBoxCenter`/
+  `envBoxHalfExtents` 可选成对（单边拒，half∈(0,1000]），
+  Extract Z-up→包 Y-up 换算（car 盒中心 [0,2.5,0]/half
+  [9,2.5,11] 与上游 roomBox 逐值同）。`useEnv=false` 且
+  kind/atlas/intensity/box 任一声明=矛盾大声拒。六键为
+  /2 内加法组：旧包整组缺失读作缺省（useEnv=true、
+  kind/intensity 未声明），半组/未知 kind/越界大声拒（writer 恒写
+  全组；checker `hb_render::env_ibl` 与 consumer
+  `hb_gpu::scene_env` 同规则，uniform 尾部 envIbl 槽
+  resolved intensity/kind/box/active，env3.zw 同步
+  stated intensity/mode 供线3 env_ibl fragment 消费，
+  全未声明保持 0/0 mode0 默认 studio）。bob 无 env 面
+  （world(hdri=) 项目键够不着）：声明 env IBL 的场景
+  build_snapshot 大声拒、不静默丢；project/host
+  environment= 声明已由线6 落地（welcome studio:0.25、
+  car showroom:2.6+box），但 exporter 尚未把 EnvDecl
+  （atlas 标识符形）接进 Extract envAtlas 文件形、
+  atlas 真采样/RGBP 解码、代偿灯回收为登记残余
+  （ENV_IBL_GUARD §1A），不宣称 atlas 已渲染。
 - **几何/材质**：mesh 几何 = part GLB 文件（`file`，相对
   路径）+ TRS/center/bounds（bounds 已换 Y-up 并重取
   min/max，scale 轴序置换 (sx,sz,sy)；/1 出口 scale 未置换
