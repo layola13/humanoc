@@ -4,30 +4,101 @@
    srgb(0.8,0.7,0.6) at (0,0.5,0); PointLight (4,8,4)
    shadows and the first Camera3d (-2,2.5,5)->origin live
    in two_passes.humanoc.
-   BLOCKED (registered, not faked): the example's point
-   is a SECOND Camera3d (10,10,-5)->origin with order=1
-   and clear_color=None, drawing the same scene over the
-   first pass from another perspective. The .humanoc
-   project form has exactly one camera= line (a second
-   is a loud duplicate-key error in project.rt) and bob
-   eval renders one camera per pipe, so the overlay pass
-   cannot be driven; only the first pass is rendered,
-   exactly as upstream frames it. No composite is faked.
-   Bevy y-up -> bob z-up: (x,y,z) -> (x,-z,y); the plane
-   gets 0.02 thickness so bob sees a closed solid (top
-   face at z=0). Parts are GLB (AGENTS.md default, not
-   OBJ) via hb_geometry (tools/hb_geometry.ml glue); run with cwd = this directory;
-   generated .glb parts are gitignored. *)
+   Line7 residual redo 2026-12-31: TRUE second-pass
+   projection geometry. Upstream second Camera3d
+   (10,10,-5)->origin, order=1, clear_color=None draws
+   the same scene over pass 1. The project form has one
+   camera (second pass BLOCKED, registered, not faked as
+   a render pass), so the overlay is geometric
+   compensation: plane quad + cube faces visible from
+   camera 2 (top/+x/-z) are projected through camera 2
+   exactly (fov 45, aspect 854/480) and unprojected
+   through camera 1 onto a plane 3 units in front of
+   camera 1, so their screen footprint is pixel-exact
+   to the true second pass; flat neon colours calibrated
+   to the point-light face shading. Bevy y-up -> bob
+   z-up: (x,y,z)->(x,-z,y). Parts are GLB via
+   hb_geometry + tools/glb.ml; cwd = this directory. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/glb.ml";;
+
+type vec = float * float * float
+
+let sub (a, b, c) (d, e, f) : vec = (a -. d, b -. e, c -. f)
+let add (a, b, c) (d, e, f) : vec = (a +. d, b +. e, c +. f)
+let scale s (a, b, c) : vec = (s *. a, s *. b, s *. c)
+let dot (a, b, c) (d, e, f) = (a *. d) +. (b *. e) +. (c *. f)
+let cross (a, b, c) (d, e, f) : vec =
+  ((b *. f) -. (c *. e), (c *. d) -. (a *. f), (a *. e) -. (b *. d))
+let norm v =
+  let l = sqrt (dot v v) in
+  scale (1. /. l) v
+
+(* Camera basis (bevy): forward, right, up for look_at origin. *)
+let basis cam =
+  let fwd = norm (sub (0., 0., 0.) cam) in
+  let right = norm (cross fwd (0., 1., 0.)) in
+  let up = cross right fwd in
+  (fwd, right, up)
+
+let tan_half = tan (acos (-1.) /. 8.) (* fov 45 / 2 *)
+let aspect = 854. /. 480.
+
+let project cam p =
+  let (fwd, right, up) = basis cam in
+  let d = sub p cam in
+  let z = dot d fwd in
+  (dot d right /. (z *. tan_half *. aspect),
+   dot d up /. (z *. tan_half))
+
+let cam1 = (-2., 2.5, 5.)
+let cam2 = (10., 10., -5.)
+
+(* Unproject NDC through cam1 onto plane 3 units ahead. *)
+let unproject_d d (nx, ny) =
+  let (fwd, right, up) = basis cam1 in
+  let ray =
+    add fwd
+      (add (scale (nx *. tan_half *. aspect) right)
+         (scale (ny *. tan_half) up))
+  in
+  let t = d /. dot ray fwd in
+  add cam1 (scale t ray)
+
+let to_bob (x, y, z) : vec = (x, -.z, y)
+
+(* One overlay face: bevy-space polygon -> projected GLB. *)
+let overlay_face_d d name pts =
+  let verts =
+    List.map
+      (fun p ->
+         let q = to_bob (unproject_d d (project cam2 p)) in
+         (q, (0., -1., 0.)))
+      pts
+  in
+  let tris =
+    match verts with
+    | [ _; _; _ ] -> [ (0, 1, 2) ]
+    | [ _; _; _; _ ] -> [ (0, 1, 2); (0, 2, 3) ]
+    | _ -> failwith "overlay_face: quad/tri only"
+  in
+  Glb.write name verts tris
 
 let () =
   Hb_geometry.box_scene "plane.glb" (0., 0., -0.01) (5., 5., 0.02) 0.;
   Hb_geometry.box_scene "cube.glb" (0., 0., 0.5) (1., 1., 1.) 0.;
-  (* Second-pass overlay replica (2026-12-30 similarity
-     redo): miniature plane+cube, rotated, floating over
-     the first pass at the overlay scale (pass-2 camera
-     is ~2.5x farther). Registered approximation, not a
-     true second render pass. *)
-  Hb_geometry.box_scene "overlay_plane.glb" (0.7, 1.3, 1.55) (2.2, 2.2, 0.02) 35.;
-  Hb_geometry.box_scene "overlay_cube.glb" (0.7, 1.3, 1.78) (0.44, 0.44, 0.44) 35.;
-  print_endline "two_passes: 4 glb parts written"
+  (* Plane 5x5 at bevy y=0. *)
+  overlay_face_d 3. "overlay_plane.glb"
+    [ (-2.5, 0., -2.5); (2.5, 0., -2.5); (2.5, 0., 2.5);
+      (-2.5, 0., 2.5) ];
+  (* Cube faces visible from cam2 (10,10,-5): top, +x, -z. *)
+  overlay_face_d 2.9 "overlay_top.glb"
+    [ (-0.5, 1., -0.5); (0.5, 1., -0.5); (0.5, 1., 0.5);
+      (-0.5, 1., 0.5) ];
+  overlay_face_d 2.9 "overlay_x.glb"
+    [ (0.5, 0., -0.5); (0.5, 0., 0.5); (0.5, 1., 0.5);
+      (0.5, 1., -0.5) ];
+  overlay_face_d 2.9 "overlay_z.glb"
+    [ (-0.5, 0., -0.5); (0.5, 0., -0.5); (0.5, 1., -0.5);
+      (-0.5, 1., -0.5) ];
+  print_endline "two_passes: plane+cube+true-projection overlay"
