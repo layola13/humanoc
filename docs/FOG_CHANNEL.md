@@ -591,3 +591,69 @@ RGBA8，生产 RGBA16F 反射缓冲（哨兵 −1 原样保留）
 glslang/WGSL 工具链），真跑的是手写 SPIR-V 等价
 形。bob traced 仍表面/反射唯一验收真相，
 GPU/fast 帧不进 preview/台账/verify。
+
+## 15. shadow atlas 喂主 march（2026-12-31 线1）
+
+§12 per-light quad 的 atlas 契约接进主 march 真跑：
+march uniform 保持 720B 前缀字节兼容（reflection
+pack 不变），尾部追加 shadow appendix 至 1376B——
+atlas_params（宽/高/bias）+ 8 灯 ×{view_proj mat4,
+slot vec4}（stride 80B），每灯 misc 改
+[cos_inner, shadow_enable, shadow_intensity, 0]。
+descriptor set0/binding2 真绑 D32 atlas + 比较
+sampler（nearest、LESS_OR_EQUAL、clamp-to-edge，
+layout depth-stencil-read-only）；手写 SPIR-V 主
+march 2208 词，每灯每步恰一
+OpImageSampleDrefImplicitLod tap：per-light
+view-proj 投影、golden-angle 2.39996 rad/step
+半径 1 texel 螺旋偏移、slot 变换后 clamp 内缩
+半 texel（tap texel 不落邻 slot）、frustum 外
+（uv/proj.z 出 [0,1] 或 clip.w≤0）与 disabled
+精确 lit 1.0、intensity 折叠
+1−i+i·lit；dir/point/spot 全可 shadow，ambient
+不 shadow。契约/pack 校验（slot 逃逸、enabled
+指向不存在灯、bias/intensity 越界 loud 拒绝）在
+fog_pass.rt，探针 atlas/VP/texels + CPU 单 tap
+mirror 在 fog_shadow.rt（纯探针 21）。descriptor
+helper 扩 3 binding，immutable sampler 只套
+binding≤1（binding2 比较 sampler 走 write，
+不被深度 nearest 覆盖）。GLSL/WGSL march 源同步
+同契约（shadow_atlas_tap），registry token 钉
+GOLDEN_ANGLE/2.39996/atlas_params/shadow_lights；
+源未编译（无 glslang/WGSL 工具链），真跑手写
+SPIR-V。
+
+探针证据（SwiftShader CPU ICD 可逆指向，非真
+GPU、不报帧率）：--fog 三帧——σ0.025/0.075
+clear atlas 沿用双 σ 闭式/shaft/截断判据（误差
+≤0.46、shaft gain +13.1/+23.8、截断分离
+B +9.9，与接 atlas 前逐字不变），第三帧同
+uniform 只换 occluded atlas descriptor（256×128
+D32，左半 slot0 前 11 列 depth 0.2、余 clear
+1.0，正交 probe VP 切 world x<−4.97）：shaft
+gain +3.2 vs clear +23.8（门 ≤35%），左子区
++0.0 vs +34.2（遮断），右子区 lit +8.7 vs
++12.9（slot clamp 无 bleed），wall/control
+delta 0.00（ambient 不动）；CPU mirror 预估
+gain 3.0、左 66→32、右 45→40 吻合。包帧
+--scene-package volumetric_fog --fog 回归 exit 0
+数字不变（绑 clear atlas、包灯全 disabled）；
+--fog-local/--fog-reflection 回归 exit 0；
+无 ICD BLOCKED exit 3。hb_gpu selftest 353
+（本节 +21）、fog 自测 95（appendix pack 钉、
+Dref/golden/binding2 词钉、painted 遮断负向
+探针）。
+
+残余 blocked（如实登记）：atlas producer 仍
+CPU 上传 texels，无 shadow render pass——包
+occluder 不 shadow 包雾，包 inscatter 仍
+unoccluded 洗白（§13 残余不变）；omni
+cube-face slot 与 cascade 选择仍 §12 CPU 契约，
+未在 GPU 主 march 真跑（真跑形为 spot/正交
+slot 投影）；nearest 比较单 tap 无硬件 PCF；
+前缀 shadow_view_proj 保留字节兼容、shader
+不再用（legacy）；同分辨率 composite 无双边
+上采样/history、area→point、bloom 未消费等
+旧残余不变；真 GPU 帧率未验。bob traced 仍
+唯一验收真相，GPU/fast 帧不进
+preview/台账/verify。

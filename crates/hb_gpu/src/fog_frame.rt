@@ -3,20 +3,26 @@
 // style), on the fog_pass contract + fog_spirv shaders.
 //
 // Chain: fog_pass plan (sigma verbatim, falloff = 1/height)
-// -> 720B march uniform upload byte-verified -> geometry
-// depth pass (probe wall + occluder box triangles, D32
-// occlusion, MRT L_surf + R32F linear forward depth) ->
-// march sampling depth at set0/binding1, truncating at the
-// true surface, writing (L_ins, T) to RGBA16F fog buffer ->
-// separate composite pass L = L_surf * T + L_ins -> readback
-// judged by fog_scene (sigma closed form + shaft + depth-
-// truncation separation). March+composite run twice, sigma
-// 0.025 then 0.075, uniform rewritten between; geometry runs
-// once. No analytic depth, no folded composite.
+// -> march uniform (720B prefix + shadow appendix) upload
+// byte-verified -> geometry depth pass (probe wall +
+// occluder box triangles, D32 occlusion, MRT L_surf + R32F
+// linear forward depth) -> march sampling depth at
+// set0/binding1, truncating at the true surface, and the
+// per-light shadow atlas at binding2 (one golden-angle
+// spiral tap per light per step, fog_shadow.rt), writing
+// (L_ins, T) to RGBA16F fog buffer -> separate composite
+// pass L = L_surf * T + L_ins -> readback judged by
+// fog_scene (sigma closed form + shaft + depth-truncation
+// separation + atlas occlusion). March+composite run
+// three times: sigma 0.025 clear atlas, 0.075 clear atlas,
+// 0.075 occluded atlas (descriptor swap only); geometry
+// and atlas uploads run once. No analytic depth, no
+// folded composite.
 //
-// Registered residuals (fog_spirv.rt header): no shadow map
-// (shafts cone-only), same-resolution composite (no
-// bilateral upsample/history yet); this frame's depth is
+// Registered residuals (fog_spirv.rt header): atlas
+// producer CPU-uploaded (no shadow render pass yet),
+// same-resolution composite (no bilateral
+// upsample/history yet); this frame's depth is
 // probe geometry, scene-package geometry feeds the same
 // chain in fog_package_frame.rt. bob remains the sole acceptance
 // truth; this
@@ -30,7 +36,11 @@
 // pipeline.rt's shape (helpers private); shared device context
 // stays registered residual.
 
-use crate::fog_pass::{pack_march_uniform, resolve_fog_pass};
+use crate::fog_local_pipeline::{create_compare_sampler, upload_atlas};
+use crate::fog_pass::{pack_march_uniform_atlas, resolve_fog_pass};
+use crate::fog_shadow::{
+    atlas_texels, probe_shadow_atlas, ATLAS_HEIGHT, ATLAS_WIDTH,
+};
 use crate::fog_depth::{
     create_color_render_pass, create_fog_image, create_framebuffer,
     create_geometry_render_pass, create_nearest_sampler,
@@ -44,6 +54,7 @@ use crate::fog_pipeline::{
 use crate::fog_scene::{
     probe_camera, probe_environment, probe_lights, probe_mvp_uniform,
     probe_presentation, probe_vertices, verify_fog_pixels,
+    verify_fog_shadow_pixels,
     FOG_SIGMA_HIGH, FOG_SIGMA_LOW, PROBE_VERTEX_COUNT,
 };
 use crate::fog_spirv::{
@@ -164,15 +175,19 @@ pub fn run_fog_frame(width: u32, height: u32) -> ProbeOutcome {
     }
     let cam = probe_camera(width as f32 / height as f32);
     let lights = probe_lights();
-    let uniform_low = match pack_march_uniform(&plan_low, &cam, &lights, 0, &IDENTITY) {
+    let shadow = probe_shadow_atlas();
+    let uniform_low = match pack_march_uniform_atlas(
+        &plan_low, &cam, &lights, 0, &IDENTITY, &shadow,
+    ) {
         Ok(b) => b,
         Err(e) => return ProbeOutcome::Err(String::from(e.msg)),
     };
-    let uniform_high =
-        match pack_march_uniform(&plan_high, &cam, &lights, 0, &IDENTITY) {
-            Ok(b) => b,
-            Err(e) => return ProbeOutcome::Err(String::from(e.msg)),
-        };
+    let uniform_high = match pack_march_uniform_atlas(
+        &plan_high, &cam, &lights, 0, &IDENTITY, &shadow,
+    ) {
+        Ok(b) => b,
+        Err(e) => return ProbeOutcome::Err(String::from(e.msg)),
+    };
     unsafe {
         run_fog_unsafe(&plan_low, &plan_high, &cam, &uniform_low, &uniform_high)
     }
@@ -433,6 +448,9 @@ unsafe fn render_fog(
 #[derive(Drop)]
 struct FogChain {
     sampler: VkHandle,
+    shadow_sampler: VkHandle,
+    atlas_clear: FogImage,
+    atlas_occ: FogImage,
     scene: FogImage,
     linear_depth: FogImage,
     d32: FogImage,
@@ -442,6 +460,7 @@ struct FogChain {
     readback_memory: VkHandle,
     geo_desc: PassDescriptor,
     march_desc: PassDescriptor,
+    march_desc_occ: PassDescriptor,
     comp_desc: PassDescriptor,
     geo_layout: VkHandle,
     march_layout: VkHandle,
@@ -474,6 +493,9 @@ impl FogChain {
     fn new() -> FogChain {
         FogChain {
             sampler: 0,
+            shadow_sampler: 0,
+            atlas_clear: zero_image(),
+            atlas_occ: zero_image(),
             scene: zero_image(),
             linear_depth: zero_image(),
             d32: zero_image(),
@@ -483,6 +505,7 @@ impl FogChain {
             readback_memory: 0,
             geo_desc: zero_descriptor(),
             march_desc: zero_descriptor(),
+            march_desc_occ: zero_descriptor(),
             comp_desc: zero_descriptor(),
             geo_layout: 0,
             march_layout: 0,
@@ -539,10 +562,16 @@ impl FogChain {
         }
         self.geo_desc.destroy(device);
         self.march_desc.destroy(device);
+        self.march_desc_occ.destroy(device);
         self.comp_desc.destroy(device);
         if self.sampler != 0 {
             vkDestroySampler(device, self.sampler, std::ptr::null());
         }
+        if self.shadow_sampler != 0 {
+            vkDestroySampler(device, self.shadow_sampler, std::ptr::null());
+        }
+        self.atlas_occ.destroy(device);
+        self.atlas_clear.destroy(device);
         if self.readback_buffer != 0 {
             vkDestroyBuffer(device, self.readback_buffer, std::ptr::null());
         }
@@ -577,6 +606,42 @@ unsafe fn render_fog_inner(
     // (sampled by march/composite), D32 occlusion, RGBA16F
     // fog buffer (L_ins, T), composite output for readback.
     chain.sampler = create_nearest_sampler(device)?;
+    chain.shadow_sampler = create_compare_sampler(device)?;
+    chain.atlas_clear = create_fog_image(
+        device, type_flags, DEPTH_FORMAT,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_DEPTH, ATLAS_WIDTH, ATLAS_HEIGHT,
+        "fog march shadow atlas clear",
+    )?;
+    chain.atlas_occ = create_fog_image(
+        device, type_flags, DEPTH_FORMAT,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_DEPTH, ATLAS_WIDTH, ATLAS_HEIGHT,
+        "fog march shadow atlas occluded",
+    )?;
+    // CPU-uploaded atlas texels (producer residual,
+    // fog_shadow.rt); staging destroyed after the
+    // fence-waited upload.
+    let staging_clear = map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_SRC,
+        &atlas_texels(false), "fog march atlas clear staging",
+    ))?;
+    let up = upload_atlas(
+        device, queue, family, &staging_clear, &chain.atlas_clear,
+        ATLAS_WIDTH, ATLAS_HEIGHT,
+    );
+    staging_clear.destroy(device);
+    up?;
+    let staging_occ = map_geometry(upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_SRC,
+        &atlas_texels(true), "fog march atlas occluded staging",
+    ))?;
+    let up = upload_atlas(
+        device, queue, family, &staging_occ, &chain.atlas_occ,
+        ATLAS_WIDTH, ATLAS_HEIGHT,
+    );
+    staging_occ.destroy(device);
+    up?;
     chain.scene = create_fog_image(
         device, type_flags, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
@@ -612,11 +677,17 @@ unsafe fn render_fog_inner(
     ))?;
     chain.readback_buffer = readback.buffer;
     chain.readback_memory = readback.memory;
-    // Descriptors: geometry MVP / march uniform+depth /
-    // composite scene+fog, all truly bound.
+    // Descriptors: geometry MVP / march uniform+depth+
+    // atlas (clear + occluded forms) / composite
+    // scene+fog, all truly bound.
     chain.geo_desc = create_geometry_descriptor(device, mvp)?;
     chain.march_desc = create_march_descriptor(
         device, uniform, chain.sampler, chain.linear_depth.view,
+        chain.shadow_sampler, chain.atlas_clear.view,
+    )?;
+    chain.march_desc_occ = create_march_descriptor(
+        device, uniform, chain.sampler, chain.linear_depth.view,
+        chain.shadow_sampler, chain.atlas_occ.view,
     )?;
     chain.comp_desc = create_composite_descriptor(
         device, chain.sampler, chain.scene.view, chain.fog_buf.view,
@@ -701,26 +772,44 @@ unsafe fn render_fog_inner(
         device, queue, family,
         &[chain.scene.image, chain.linear_depth.image],
     )?;
-    // March + composite per sigma; uniform rewritten between.
+    // March + composite: sigma low/high on the clear
+    // atlas (uniform rewritten between), then sigma high
+    // on the occluded atlas (descriptor swap only, same
+    // uniform bytes — the atlas tap alone must kill the
+    // shaft left subregion).
     let pixels_low = march_composite(
-        device, queue, family, chain, width, height,
+        device, queue, family, chain, chain.march_desc.set,
+        width, height,
     )?;
     rewrite_uniform(device, uniform, uniform_high)?;
     let pixels_high = march_composite(
-        device, queue, family, chain, width, height,
+        device, queue, family, chain, chain.march_desc.set,
+        width, height,
     )?;
-    match verify_fog_pixels(
+    let pixels_occ = march_composite(
+        device, queue, family, chain, chain.march_desc_occ.set,
+        width, height,
+    )?;
+    let rep = match verify_fog_pixels(
         &pixels_low, &pixels_high, plan_low, plan_high, cam, width, height,
     ) {
-        Ok(rep) => {
+        Ok(rep) => rep,
+        Err(e) => return Err(ProbeOutcome::Err(e)),
+    };
+    match verify_fog_shadow_pixels(&pixels_high, &pixels_occ, width, height) {
+        Ok(sh) => {
             println!(
                 "gpu: fog frame {}x{} (fog buffer, scale 0.5) depth-bound \
-                 geometry->march(binding1 depth)->composite readback ok \
+                 geometry->march(binding1 depth+binding2 shadow atlas \
+                 single-tap spiral)->composite readback ok \
                  sigma {}->{:.0},{:.0},{:.0} err({:.2},{:.2},{:.2}) \
                  sigma {}->{:.0},{:.0},{:.0} err({:.2},{:.2},{:.2}) bytes; \
                  shaft R {:.0}/{:.0} gain +{:.1}/+{:.1} bytes; \
                  occluder contrast +{:.1} bytes, truncated err \
-                 ({:.2},{:.2},{:.2}), truncation sep B +{:.1} bytes",
+                 ({:.2},{:.2},{:.2}), truncation sep B +{:.1} bytes; \
+                 shadow atlas occ gain +{:.1} vs clear +{:.1} bytes, \
+                 left +{:.1} vs +{:.1}, right lit +{:.1} vs +{:.1}, \
+                 wall delta {:.2} control delta {:.2} bytes",
                 width, height,
                 FOG_SIGMA_LOW,
                 rep.wall_low[0], rep.wall_low[1], rep.wall_low[2],
@@ -733,7 +822,11 @@ unsafe fn render_fog_inner(
                 rep.occluder_contrast_low,
                 rep.occluder_err_high[0], rep.occluder_err_high[1],
                 rep.occluder_err_high[2],
-                rep.truncation_sep_b_high
+                rep.truncation_sep_b_high,
+                sh.occ_gain, sh.clear_gain,
+                sh.occ_left_gain, sh.clear_left_gain,
+                sh.occ_right_gain, sh.clear_right_gain,
+                sh.wall_delta, sh.control_delta
             );
             Ok(pixels_high)
         }
@@ -748,6 +841,7 @@ unsafe fn march_composite(
     queue: VkHandle,
     family: u32,
     chain: &FogChain,
+    march_set: VkHandle,
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, ProbeOutcome> {
@@ -756,7 +850,7 @@ unsafe fn march_composite(
         framebuffer: chain.march_fb,
         pipeline: chain.march_pipeline,
         layout: chain.march_layout,
-        set: chain.march_desc.set,
+        set: march_set,
         vertex_buffer: 0,
         vertex_count: 3,
         clear: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],

@@ -18,15 +18,19 @@
 // Output: vec4(premultiplied inscatter, transmittance).
 // Depth texture convention: R32F linear forward distance
 // (dot(surface - camera, forward)), not NDC depth.
-// Directional light shadow: one comparison tap per step.
-// Point/spot lights are unshadowed in this version
-// (registered; CPU reference shadows all kinds
-// analytically). Default: every light scatters (bob
-// alignment), per-light volumetric flag is the opt-out.
+// Per-light shadow atlas: exactly one comparison tap per
+// light per step, offset on the radius-1-texel golden-angle
+// spiral and clamped inside the light's atlas slot (the
+// shadow_atlas contract; CPU reference shadows all kinds).
+// Uniform is the 720B prefix plus the shadow appendix
+// (atlas_params + shadow_lights). Default: every light
+// scatters (bob alignment), per-light volumetric flag is
+// the opt-out, misc.y/z shadow enable/intensity.
 
 const MAX_LIGHTS: u32 = 8u;
 const EARLY_EXIT_T: f32 = 0.01;
 const INV_4PI: f32 = 0.07957747;
+const GOLDEN_ANGLE: f32 = 2.39996;
 
 struct FogLight {
     // xyz: position (point/spot) or dir_to_light
@@ -36,8 +40,14 @@ struct FogLight {
     dir_volumetric: vec4<f32>,
     // rgb: colour * intensity; a: cos_outer (spot)
     color_cos_outer: vec4<f32>,
-    // x: cos_inner (spot)
+    // x: cos_inner (spot), y: shadow enable, z: intensity
     misc: vec4<f32>,
+}
+
+struct FogShadowLight {
+    shadow_view_proj: mat4x4<f32>,
+    // xy uv offset, zw uv scale
+    atlas_slot: vec4<f32>,
 }
 
 struct FogParams {
@@ -52,6 +62,9 @@ struct FogParams {
     shadow_view_proj: mat4x4<f32>,
     light_count: vec4<f32>,
     lights: array<FogLight, 8>,
+    // width, height, bias, 0
+    atlas_params: vec4<f32>,
+    shadow_lights: array<FogShadowLight, 8>,
 }
 
 @group(0) @binding(0) var<uniform> u: FogParams;
@@ -86,18 +99,43 @@ fn ign_jitter(pixel: vec2<f32>, frame: f32) -> f32 {
     return fract(fract(n) + frame * 0.61803399);
 }
 
-fn shadow_factor(point: vec3<f32>) -> f32 {
-    let clip = u.shadow_view_proj * vec4<f32>(point, 1.0);
+fn spiral_offset(step: u32) -> vec2<f32> {
+    let a = f32(step) * GOLDEN_ANGLE;
+    return vec2<f32>(cos(a), sin(a));
+}
+
+// One shadow atlas tap for light li at this march step:
+// slot transform, spiral offset in texels, clamped inside
+// the slot inset half a texel, bias + intensity folding.
+// Disabled light / outside frustum = exactly lit.
+fn shadow_atlas_tap(li: u32, point: vec3<f32>, step: u32) -> f32 {
+    let light = u.lights[li];
+    if (light.misc.y <= 0.5) {
+        return 1.0;
+    }
+    let sl = u.shadow_lights[li];
+    let clip = sl.shadow_view_proj * vec4<f32>(point, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
     let proj = clip.xyz / clip.w;
     let uv = proj.xy * 0.5 + 0.5;
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0
         || proj.z < 0.0 || proj.z > 1.0) {
         return 1.0;
     }
-    return textureSampleCompare(u_shadow, u_shadow_sampler, uv, proj.z - 0.0005);
+    let half_texel = vec2<f32>(0.5) / u.atlas_params.xy;
+    var tap = sl.atlas_slot.xy + uv * sl.atlas_slot.zw
+        + spiral_offset(step) / u.atlas_params.xy;
+    tap = clamp(tap, sl.atlas_slot.xy + half_texel,
+                sl.atlas_slot.xy + sl.atlas_slot.zw - half_texel);
+    let lit = textureSampleCompare(
+        u_shadow, u_shadow_sampler, tap, proj.z - u.atlas_params.z);
+    return 1.0 - light.misc.z + light.misc.z * lit;
 }
 
-fn light_source(light: FogLight, point: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+fn light_source(li: u32, point: vec3<f32>, view_dir: vec3<f32>, step: u32) -> vec3<f32> {
+    let light = u.lights[li];
     if (light.dir_volumetric.w == 0.0) {
         return vec3<f32>(0.0);
     }
@@ -106,7 +144,8 @@ fn light_source(light: FogLight, point: vec3<f32>, view_dir: vec3<f32>) -> vec3<
     if (kind == 0u) {
         let l = normalize(light.pos_kind.xyz);
         let phase = hg_phase(dot(view_dir, l), g);
-        return light.color_cos_outer.rgb * phase * shadow_factor(point);
+        return light.color_cos_outer.rgb * phase
+            * shadow_atlas_tap(li, point, step);
     }
     let to_light = light.pos_kind.xyz - point;
     let d = length(to_light);
@@ -123,7 +162,8 @@ fn light_source(light: FogLight, point: vec3<f32>, view_dir: vec3<f32>) -> vec3<
         cone = smoothstep(light.color_cos_outer.a, light.misc.x, cos_cone);
     }
     let phase = hg_phase(dot(view_dir, l), g);
-    return light.color_cos_outer.rgb * phase * cone / (d * d);
+    return light.color_cos_outer.rgb * phase * cone / (d * d)
+        * shadow_atlas_tap(li, point, step);
 }
 
 @fragment
@@ -156,7 +196,7 @@ fn fs_main(@location(0) v_uv: vec2<f32>,
         let sigma_i = density_at(point.z);
         var source = u.ambient.rgb * u.ambient.a;
         for (var li = 0u; li < light_count; li++) {
-            source += light_source(u.lights[li], point, dir);
+            source += light_source(li, point, dir, i);
         }
         let d_t = exp(-sigma_i * ds);
         let k = t_acc * u.sigma_albedo_g_intensity.y

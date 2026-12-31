@@ -103,7 +103,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
 | 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合 |
-| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑+包几何） | 真雾帧实测通过（探针场景 §10 + scene 包真几何 §13，docs/FOG_CHANNEL.md） | --fog SwiftShader exit 0（双 σ 误差 ≤0.46、截断分离 B +9.9）；--scene-package volumetric_fog 包 --fog SwiftShader exit 0（427×240，包 draw MRT 线性深度→march binding1 截断→composite，σ0.08/0.24 误差 0.25 字节、截断分离 46.2 vs 预测 46.4、前景 102227px 深度均值 7.12m）/ 无 ICD exit 3 / 无 σ 包 exit 1 | 无 shadow atlas（inscatter 无遮挡洗白登记）、同分辨率 composite 无双边上采样、area→point 近似、bloom 未消费；呈现近似 g=0.5/albedo=0.5 登记，bob 唯一验收真相 |
+| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑+包几何+shadow atlas 喂主 march） | 真雾帧实测通过（探针场景 §10 + scene 包真几何 §13，docs/FOG_CHANNEL.md） | --fog SwiftShader exit 0（双 σ 误差 ≤0.46、截断分离 B +9.9）；--scene-package volumetric_fog 包 --fog SwiftShader exit 0（427×240，包 draw MRT 线性深度→march binding1 截断→composite，σ0.08/0.24 误差 0.25 字节、截断分离 46.2 vs 预测 46.4、前景 102227px 深度均值 7.12m）/ 无 ICD exit 3 / 无 σ 包 exit 1 | shadow atlas 已喂主 march（binding2 单 tap 螺旋，探针遮断实测 §15；producer 仍 CPU 上传、包帧 clear atlas+灯禁用故包 inscatter 仍无遮挡洗白登记）、同分辨率 composite 无双边上采样、area→point 近似、bloom 未消费；呈现近似 g=0.5/albedo=0.5 登记，bob 唯一验收真相 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，收尾复跑实测通过（下条） | 真仓 violations=0（preview_png=297、ledger_lines=2334）/ 自测负向 4/4 / 入口负向 exit 2 | 见下条残余（zTXt 不解码、无标记冒充测不出） |
 | sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出；gpu_build stale 清单已补 sys/pipeline_types.rt 并实证触发重编（下条） | selftest 200 / touch pipeline_types 后 hb_gpu 非 cached 重编 exit 0 | 无（本项残余关闭） |
@@ -506,6 +506,35 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   口径差、GLB material 不读（线5 残余不变）；TEXCOORD
   等未消费属性具名登记不变。GPU 帧不进 preview/台账，
   bob 唯一验收真相。
+
+## shadow atlas 喂主 march（2026-12-31 线1）
+
+- 形态：主 march uniform 720B 前缀字节兼容 + shadow
+  appendix 至 1376B（atlas_params + 8×{view_proj,
+  slot}，每灯 misc.y/z enable/intensity）；march
+  set0/binding2 真绑 D32 atlas 比较采样（nearest
+  LESS_OR_EQUAL），每灯每步恰一 tap、golden-angle
+  2.39996 半径 1 texel 螺旋、slot 内缩半 texel clamp、
+  frustum 外/disabled 精确 lit、intensity 折叠；
+  dir/point/spot 全可 shadow（ambient 除外）。手写
+  SPIR-V 2208 词（Dref tap 入主 march）。细节
+  docs/FOG_CHANNEL.md §15。
+- 实测（SwiftShader CPU ICD 可逆指向，非真 GPU、
+  不报帧率）：--fog 三帧 exit 0，双 σ 误差 ≤0.46、
+  shaft gain +13.1/+23.8、截断分离 B +9.9 不变；
+  遮断帧 gain +3.2 vs clear +23.8、左 +0.0 vs +34.2、
+  右 lit +8.7 vs +12.9、wall/control delta 0.00
+  （CPU mirror 预估 3.0/左杀/右亮吻合）。包帧回归
+  exit 0 数字不变（clear atlas+灯禁用）。无 ICD
+  BLOCKED exit 3。hb_gpu selftest 353（本节
+  fog_shadow 纯探针 +21）、fog 自测 95。
+- 残余（如实登记）：atlas producer 仍 CPU 上传
+  texels、无 shadow render pass，包 occluder 不
+  shadow 包雾；omni cube-face/cascade 仍 CPU 契约
+  未 GPU 真跑；nearest 单 tap 无硬件 PCF；前缀
+  shadow_view_proj legacy 未用；GLSL/WGSL 源同步
+  未编译（无工具链）。bob 唯一验收真相，GPU 帧
+  不进 preview/台账/verify。
 
 ## 残余 / 下一节门槛
 

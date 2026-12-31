@@ -56,10 +56,15 @@
 // composites by depth/transmittance, reflection rays step
 // too). Depth is truly bound (geometry depth pass ->
 // binding1 depth texture -> march truncation -> separate
-// composite L_surf*T+L_ins, fog_depth.rt). Probe-frame
-// residuals registered in fog_spirv.rt: no shadow atlas
-// yet, same-resolution composite (no bilateral upsample),
-// probe geometry instead of scene-package geometry.
+// composite L_surf*T+L_ins, fog_depth.rt). Per-light
+// shadow atlas is fed into the main march (line1,
+// 2026-12-31): binding2 D32 atlas + appendix uniform
+// (atlas_params + per-light view-proj/slot, below), one
+// golden-angle spiral tap per light per step, slot-clamped.
+// Probe-frame residuals registered in fog_spirv.rt:
+// atlas producer is CPU-uploaded (no shadow render pass
+// yet, package occluders do not shadow fog), same-
+// resolution composite (no bilateral upsample).
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FogPassError {
@@ -432,10 +437,126 @@ pub fn validate_fog_camera(cam: &FogCameraInput) -> FogPassResult<()> {
     Ok(())
 }
 
+/// Per-light shadow-atlas slot for the main march: the
+/// contract the per-light quad pass proved (fog_local_*,
+/// docs/FOG_CHANNEL.md section 5/12) fed into the main
+/// march, where all lights march in one draw so the slot
+/// data rides the uniform appendix. view_proj is
+/// column-major; slot = (uv offset xy, uv scale zw) of
+/// this light's rect inside the atlas; the single tap per
+/// step is offset on the radius-1-texel golden-angle
+/// (2.39996 rad/step) spiral and clamped inside the slot,
+/// no normal offset. enabled=false = this light is
+/// unshadowed (visibility exactly 1, tap result discarded
+/// by select in the shader); intensity mixes visibility
+/// as 1-intensity+intensity*lit (shadow_atlas.rt CPU
+/// contract). Applies to every light kind (dir/point/
+/// spot): the CPU reference shadows all kinds, the old
+/// GLSL directional-only form is superseded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogLightShadow {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub view_proj: [f32; 16],
+    pub slot: [f32; 4],
+}
+
+impl FogLightShadow {
+    pub fn disabled() -> FogLightShadow {
+        FogLightShadow {
+            enabled: false,
+            intensity: 1.0,
+            view_proj: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            slot: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// The atlas bound at march set0/binding2 (D32 comparison
+/// sampler) plus its per-light slots. Dimensions/bias
+/// ranges mirror hb_volumetric_fog shadow_atlas::validate
+/// (bias [0,0.1], intensity [0,1], dim cap 8192).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogShadowAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub bias: f32,
+    pub lights: [FogLightShadow; FOG_MAX_LIGHTS],
+}
+
+impl FogShadowAtlas {
+    /// No light shadowed; caller still binds a clear atlas
+    /// at binding2 (the march always samples it).
+    pub fn disabled() -> FogShadowAtlas {
+        FogShadowAtlas {
+            width: 256,
+            height: 128,
+            bias: 0.001,
+            lights: [FogLightShadow::disabled(); FOG_MAX_LIGHTS],
+        }
+    }
+
+    pub fn validate(&self, light_count: usize) -> FogPassResult<()> {
+        if self.width == 0 || self.height == 0
+            || self.width > 8192 || self.height > 8192
+        {
+            return Err(fog_pass_err("fog shadow atlas dimensions out of range"));
+        }
+        if !(self.bias >= 0.0 && self.bias <= 0.1) {
+            return Err(fog_pass_err("fog shadow atlas bias out of [0,0.1]"));
+        }
+        let mut i = 0usize;
+        while i < FOG_MAX_LIGHTS {
+            let s = self.lights[i];
+            if s.enabled && i >= light_count {
+                return Err(fog_pass_err(
+                    "fog shadow slot enabled for absent light"));
+            }
+            if !(s.intensity >= 0.0 && s.intensity <= 1.0) {
+                return Err(fog_pass_err(
+                    "fog shadow intensity out of [0,1]"));
+            }
+            let mut c = 0usize;
+            while c < 16 {
+                if !s.view_proj[c].is_finite() {
+                    return Err(fog_pass_err(
+                        "fog shadow view_proj must be finite"));
+                }
+                c += 1;
+            }
+            let slot = s.slot;
+            if !finite3([slot[0], slot[1], slot[2]])
+                || !slot[3].is_finite()
+                || !(slot[0] >= 0.0 && slot[1] >= 0.0
+                    && slot[2] > 0.0 && slot[3] > 0.0
+                    && slot[0] + slot[2] <= 1.0001
+                    && slot[1] + slot[3] <= 1.0001)
+            {
+                return Err(fog_pass_err(
+                    "fog shadow slot escapes the atlas"));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
 // Uniform block layout, std140 (GLSL) = WGSL uniform layout
 // for these all-vec4 blocks. Offsets are pinned by the
 // selftest readback probes and the shader registry tokens.
+// The 720B prefix is byte-identical to the pre-atlas block
+// (reflection pack keeps it); the shadow appendix follows:
+// atlas_params vec4 (width, height, bias, 0) then 8
+// per-light { mat4 view_proj; vec4 slot } at stride 80.
 pub const MARCH_UNIFORM_BYTES: usize = 720;
+pub const OFF_ATLAS_PARAMS: usize = 720;
+pub const OFF_SHADOW_LIGHTS: usize = 736;
+pub const FOG_SHADOW_LIGHT_BYTES: usize = 80;
+pub const MARCH_SHADOW_UNIFORM_BYTES: usize =
+    OFF_SHADOW_LIGHTS + FOG_MAX_LIGHTS * FOG_SHADOW_LIGHT_BYTES;
 pub const OFF_SIGMA_ALBEDO_G_INTENSITY: usize = 0;
 pub const OFF_HEIGHT: usize = 16;
 pub const OFF_AMBIENT: usize = 32;
@@ -472,12 +593,14 @@ pub fn read_f32(buf: &[u8], offset: usize) -> f32 {
 }
 
 /// Pack the march uniform block exactly as
-/// volumetric_fog_march.{frag.glsl,wgsl} declare it.
-/// shadow_view_proj is column-major (GLSL mat4 / WGSL
-/// mat4x4 memory order); identity = no shadow map bound,
-/// which the shader treats as fully lit outside the frustum
-/// only if the caller also binds a clear depth texture --
-/// the pipeline section owns that pairing, registered.
+/// volumetric_fog_march.{frag.glsl,wgsl} declare it:
+/// 720B prefix + shadow-atlas appendix (1376B total).
+/// shadow_view_proj is the legacy single directional
+/// matrix in the prefix, kept byte-compatible and now
+/// unused by the shader (per-light appendix supersedes
+/// it); identity is the registered value. The caller
+/// must bind the atlas texture at set0/binding2 whose
+/// dimensions match `shadow` (clear atlas when disabled).
 pub fn pack_march_uniform(
     plan: &FogPassPlan,
     cam: &FogCameraInput,
@@ -485,12 +608,27 @@ pub fn pack_march_uniform(
     frame_index: u32,
     shadow_view_proj: &[f32; 16],
 ) -> FogPassResult<Vec<u8>> {
+    pack_march_uniform_atlas(
+        plan, cam, lights, frame_index, shadow_view_proj,
+        &FogShadowAtlas::disabled(),
+    )
+}
+
+pub fn pack_march_uniform_atlas(
+    plan: &FogPassPlan,
+    cam: &FogCameraInput,
+    lights: &[FogLightInput],
+    frame_index: u32,
+    shadow_view_proj: &[f32; 16],
+    shadow: &FogShadowAtlas,
+) -> FogPassResult<Vec<u8>> {
     if !plan.enabled {
         return Err(fog_pass_err(
             "fog pass disabled (no sigma stated); caller must skip the pass"));
     }
     validate_fog_camera(cam)?;
     validate_fog_lights(lights)?;
+    shadow.validate(lights.len())?;
     let mut i = 0usize;
     while i < 16 {
         if !shadow_view_proj[i].is_finite() {
@@ -499,7 +637,7 @@ pub fn pack_march_uniform(
         i += 1;
     }
     let p = plan.presentation;
-    let mut buf = vec![0u8; MARCH_UNIFORM_BYTES];
+    let mut buf = vec![0u8; MARCH_SHADOW_UNIFORM_BYTES];
     put_vec4(&mut buf, OFF_SIGMA_ALBEDO_G_INTENSITY,
         [plan.sigma, p.albedo, p.anisotropy_g, p.intensity]);
     put_vec4(&mut buf, OFF_HEIGHT,
@@ -535,8 +673,27 @@ pub fn pack_march_uniform(
         put_vec4(&mut buf, base + 32,
             [l.color_times_intensity[0], l.color_times_intensity[1],
              l.color_times_intensity[2], l.cos_outer]);
-        put_vec4(&mut buf, base + 48, [l.cos_inner, 0.0, 0.0, 0.0]);
+        // misc.y/z: shadow enable / intensity for this
+        // light (appendix slot below carries VP + rect).
+        let s = shadow.lights[li];
+        put_vec4(&mut buf, base + 48,
+            [l.cos_inner, if s.enabled { 1.0 } else { 0.0 },
+             s.intensity, 0.0]);
         li += 1;
+    }
+    put_vec4(&mut buf, OFF_ATLAS_PARAMS,
+        [shadow.width as f32, shadow.height as f32, shadow.bias, 0.0]);
+    let mut si = 0usize;
+    while si < FOG_MAX_LIGHTS {
+        let s = shadow.lights[si];
+        let base = OFF_SHADOW_LIGHTS + si * FOG_SHADOW_LIGHT_BYTES;
+        let mut c = 0usize;
+        while c < 16 {
+            put_f32(&mut buf, base + c * 4, s.view_proj[c]);
+            c += 1;
+        }
+        put_vec4(&mut buf, base + 64, s.slot);
+        si += 1;
     }
     Ok(buf)
 }
