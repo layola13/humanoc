@@ -5,6 +5,29 @@
 // geometry is read from the real asset, never proxied from
 // bounds (bounds stay culling/report data in scene_consume).
 //
+// Node transforms are consumed, not refused (line 5,
+// 2026-12-31): each mesh instance's world transform is the
+// ancestor chain composed root->leaf, each node either a
+// column-major matrix or T*R*S (translation, unit-quaternion
+// rotation, scale; glTF order), baked into positions here
+// and into normals via the inverse-transpose. The package
+// TRS is a separate placement applied afterwards by
+// scene_consume (world = package ∘ node, the same order the
+// producer's bounds use: node TRS inside, part TRS outside),
+// so nothing double-applies. A mirrored node (negative
+// determinant) flips triangle winding so front faces stay
+// front under backface culling. Node selection (part.node)
+// reads only that node's mesh with its ancestor chain --
+// children/sibling geometry is not pulled in, matching the
+// producer's @node bounds; unrelated nodes (lights etc.)
+// are not geometry and their transforms do not refuse.
+// Without a node name the default scene is traversed and
+// every mesh node instanced (a mesh under two nodes is two
+// instances); nodes outside the default scene are not
+// consumed. No nodes at all = every mesh at identity
+// (tools/glb.ml shape always carries a node, this is the
+// hand-made fallback).
+//
 // Supported, loudly bounded: GLB 2.0 container, JSON chunk
 // first, one BIN chunk, buffers[0] without uri (external
 // buffers refuse), every mesh primitive with POSITION
@@ -13,10 +36,13 @@
 // byteStride honoured, accessor byteOffset honoured,
 // primitive mode absent or 4 (TRIANGLES). Anything else --
 // sparse accessors, normalized/integer positions, other
-// modes, node matrix/TRS (package TRS is the placement;
-// a second transform in the GLB would double-apply),
-// skins/animations present -- refuses loudly instead of
-// silently rendering a different mesh. Attributes beyond
+// modes, malformed node transforms (wrong array lengths,
+// non-finite values, non-unit quaternion, zero scale,
+// matrix+TRS together, projective or singular matrix,
+// child cycles / shared children / out-of-range children),
+// skins/animations/morph targets present -- refuses loudly
+// instead of silently rendering a different mesh.
+// Attributes beyond
 // POSITION/NORMAL (TEXCOORD_0, COLOR_0, JOINTS_0, ...) are
 // NOT consumed (no texture/skin pipeline yet): they are
 // counted and named in GlbMesh::unconsumed_attributes so
@@ -27,14 +53,27 @@
 // as bob's mat() chain overrides it.
 // bob remains the sole acceptance truth.
 
+use crate::scene_node::{node_graph, scene_instances, selected_instance};
 use crate::scene_package::{parse_json, Json};
 
 #[derive(Drop, Clone, Debug)]
 pub struct GlbMesh {
+    /// Positions with the node world transform baked in
+    /// (package TRS still to apply in scene_consume).
     pub positions: Vec<[f32; 3]>,
+    /// Normals inverse-transpose corrected for the node
+    /// world transform, renormalised (zero stays zero so
+    /// mesh validation downstream fails loudly).
     pub normals: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     pub primitive_count: usize,
+    /// Mesh instances read (selected node = 1; whole-scene
+    /// traversal = one per mesh node in the default scene).
+    pub node_instances: usize,
+    /// True when any instance's node world transform is not
+    /// identity (report data: proves TRS was applied, and
+    /// distinguishes it from a silently dropped transform).
+    pub node_transform_applied: bool,
     /// Attribute names present but not consumed, deduplicated,
     /// in first-seen order (registered residual, see header).
     pub unconsumed_attributes: Vec<String>,
@@ -260,10 +299,12 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbMesh, String> {
 }
 
 /// Node-selected form (package part.node): only the named
-/// node's mesh is read; other nodes (lights etc.) are not
-/// geometry and their transforms do not refuse. The selected
-/// node's own TRS still refuses (package TRS is placement).
-/// Unknown node / node without mesh refuses loudly.
+/// node's mesh is read, with its ancestor chain's world
+/// transform baked in; other nodes (lights etc.) are not
+/// geometry and their transforms do not refuse. Unknown
+/// node / node without mesh / malformed chain transform
+/// refuses loudly. Without a name, the default scene is
+/// traversed and every mesh node instanced (scene_node).
 pub fn parse_glb_node(
     bytes: &[u8],
     node_name: Option<&str>,
@@ -338,69 +379,46 @@ pub fn parse_glb_node(
             "skins/animations present: not consumed, refusing \
              to render the bind pose as if it were the asset"));
     }
-    // Node selection + transforms would double-apply with
-    // package TRS. Selected: only that node is checked/read.
-    let mut selected_mesh: Option<usize> = None;
-    if let Some(Json::Arr(nodes)) = root.get("nodes") {
-        let mut n = 0;
-        while n < nodes.len() {
-            let node = &nodes[n];
-            let is_selected = match node_name {
-                None => true,
-                Some(want) => match node.get("name") {
-                    Some(Json::Str(got)) => got.as_str() == want,
-                    _ => false,
-                },
-            };
-            if is_selected {
-                if node.get("matrix").is_some()
-                    || node.get("translation").is_some()
-                    || node.get("rotation").is_some()
-                    || node.get("scale").is_some()
-                {
-                    return Err(err(
-                        "node transform present: package TRS is the \
-                         placement, refusing to double-apply"));
-                }
-                if node_name.is_some() {
-                    if selected_mesh.is_some() {
-                        return Err(err("duplicate GLB node name"));
-                    }
-                    selected_mesh = Some(as_count(node.get("mesh"),
-                        "node.mesh")?);
-                }
-            }
-            n += 1;
-        }
-    }
-    if node_name.is_some() && selected_mesh.is_none() {
-        return Err(err_at("GLB node not found",
-            match node_name { Some(n) => n, None => "" }));
-    }
-
     let meshes = as_arr(root.get("meshes"), "meshes")?;
     if meshes.is_empty() {
         return Err(err("GLB has no meshes"));
     }
-    if let Some(m) = selected_mesh {
-        if m >= meshes.len() {
-            return Err(err("node.mesh out of range"));
-        }
+    // Mesh instances with node world transforms (scene_node):
+    // selected node + ancestor chain, or default-scene
+    // traversal. Package TRS applies later in scene_consume
+    // (world = package ∘ node), so no double-apply.
+    let empty_nodes: Vec<Json> = Vec::new();
+    let nodes: &Vec<Json> = match root.get("nodes") {
+        Some(Json::Arr(items)) => items,
+        Some(_) => return Err(err("nodes is not an array")),
+        None => &empty_nodes,
+    };
+    let graph = node_graph(nodes)?;
+    let instances = match node_name {
+        Some(want) => vec![selected_instance(
+            nodes, &graph, meshes.len(), want)?],
+        None => scene_instances(&root, nodes, &graph, meshes.len())?,
+    };
+    if instances.is_empty() {
+        return Err(err("GLB scene has no mesh instances"));
     }
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut primitive_count = 0usize;
+    let mut node_transform_applied = false;
     let mut unconsumed: Vec<String> = Vec::new();
-    let mut m = 0;
-    while m < meshes.len() {
-        if let Some(sel) = selected_mesh {
-            if m != sel {
-                m += 1;
-                continue;
-            }
+    let mut inst_i = 0;
+    while inst_i < instances.len() {
+        let inst = &instances[inst_i];
+        if !inst.world.is_identity() {
+            node_transform_applied = true;
         }
-        let prims = as_arr(meshes[m].get("primitives"),
+        // Singular world transform refuses here even before
+        // any vertex: no honest normal exists for it.
+        let normal_m = inst.world.normal_matrix()?;
+        let mirrored = inst.world.det() < 0.0;
+        let prims = as_arr(meshes[inst.mesh].get("primitives"),
             "mesh.primitives")?;
         if prims.is_empty() {
             return Err(err("mesh has no primitives"));
@@ -408,6 +426,10 @@ pub fn parse_glb_node(
         let mut p = 0;
         while p < prims.len() {
             let prim = &prims[p];
+            if prim.get("targets").is_some() {
+                return Err(err(
+                    "primitive morph targets present: not consumed"));
+            }
             if let Some(mode) = prim.get("mode") {
                 if as_count(Some(mode), "primitive.mode")? != 4 {
                     return Err(err(
@@ -469,25 +491,75 @@ pub fn parse_glb_node(
             };
             let mut v = 0;
             while v < pos.len() {
-                positions.push(pos[v]);
-                normals.push(norm[v]);
+                let wp = inst.world.apply(pos[v]);
+                let mut out_p = [0.0f32; 3];
+                let mut c = 0;
+                while c < 3 {
+                    out_p[c] = wp[c] as f32;
+                    if !out_p[c].is_finite() {
+                        return Err(err(
+                            "node-transformed position non-finite"));
+                    }
+                    c += 1;
+                }
+                positions.push(out_p);
+                // Inverse-transpose normal, renormalised; a
+                // zero GLB normal stays zero (validation
+                // downstream refuses it loudly).
+                let n = norm[v];
+                let tn = [
+                    normal_m[0][0] * n[0] as f64
+                        + normal_m[0][1] * n[1] as f64
+                        + normal_m[0][2] * n[2] as f64,
+                    normal_m[1][0] * n[0] as f64
+                        + normal_m[1][1] * n[1] as f64
+                        + normal_m[1][2] * n[2] as f64,
+                    normal_m[2][0] * n[0] as f64
+                        + normal_m[2][1] * n[1] as f64
+                        + normal_m[2][2] * n[2] as f64,
+                ];
+                let len = (tn[0] * tn[0] + tn[1] * tn[1]
+                    + tn[2] * tn[2]).sqrt();
+                if !len.is_finite() {
+                    return Err(err(
+                        "node-transformed normal non-finite"));
+                }
+                if len > 0.0 {
+                    normals.push([(tn[0] / len) as f32,
+                        (tn[1] / len) as f32,
+                        (tn[2] / len) as f32]);
+                } else {
+                    normals.push([0.0, 0.0, 0.0]);
+                }
                 v += 1;
             }
+            // Mirrored node: swap winding so front faces
+            // stay front under backface culling.
             let mut t = 0;
             while t < prim_indices.len() {
-                indices.push(prim_indices[t] + base);
-                t += 1;
+                if mirrored {
+                    indices.push(prim_indices[t] + base);
+                    indices.push(prim_indices[t + 2] + base);
+                    indices.push(prim_indices[t + 1] + base);
+                } else {
+                    indices.push(prim_indices[t] + base);
+                    indices.push(prim_indices[t + 1] + base);
+                    indices.push(prim_indices[t + 2] + base);
+                }
+                t += 3;
             }
             primitive_count += 1;
             p += 1;
         }
-        m += 1;
+        inst_i += 1;
     }
     if positions.is_empty() || indices.is_empty() {
         return Err(err("GLB geometry is empty"));
     }
     Ok(GlbMesh {
         positions, normals, indices, primitive_count,
+        node_instances: instances.len(),
+        node_transform_applied,
         unconsumed_attributes: unconsumed,
     })
 }

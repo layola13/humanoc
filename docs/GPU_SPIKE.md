@@ -328,8 +328,53 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   hb_gpu 消费大声拒 node TRS exit 1（消费残余，包真值）；
   hb_cli selftest ok、hb_gpu selftest 200。GPU 帧不进
   preview/台账，bob 唯一验收真相。
-- 残余：消费端 node TRS 应用未落；材质 clearcoat/sheen/
-  贴图等无 Extract 面（producer 拒）；frameId 静态 0。
+- 残余：消费端 node TRS 应用未落（下条已落）；材质
+  clearcoat/sheen/贴图等无 Extract 面（producer 拒）；
+  frameId 静态 0。
+
+### 消费端 GLB node TRS 实测（线5，2026-12-31）
+
+- 形态：新增 `scene_node.rt`（scene_glb 拆分守 1000 行）：
+  node 世界变换 = 祖先链 root->leaf 合成，每 node 或
+  column-major matrix 或 T*R*S（translation、单位四元数
+  rotation、scale，glTF 序、互斥）；烘焙进 position、
+  法线逆转置、镜像（负行列式）翻绕向保 front face。
+  消费端世界变换 = 包 TRS ∘ node TRS（与 producer
+  bounds 同序：node 在内、part 在外，不双套）。@node
+  只读该 node mesh+祖先链（子/兄弟几何不拉入，同
+  producer @node bounds；无关 node 如灯的变换不解析）；
+  无 node 名遍历默认 scene、每 mesh node 一实例（同
+  mesh 两 node = 两实例），scene 外 node 不消费；无
+  nodes 时全 mesh identity。畸形大声拒：数组长度错/
+  非有限/四元数非单位/scale 零分量/matrix+TRS 并存/
+  matrix 投影或奇异/children 越界·共享·环/skin·morph
+  面。draw 报告加 node_instances/node_trs。
+  package_verify subject 上限 0.95 取消（只留 >0.005）：
+  构图是场景真相非正确性，室内场景合法填满画面；
+  证明力在三 mutation+逆序字节等同+clear 不动，不变。
+- 实测：volumetric_fog 包真链重生成（8 entities）后
+  hb_gpu `--scene-package` SwiftShader 854x480 exit 0
+  （此前拒 node TRS exit 1）：hall 456 verts/1080 idx、
+  node_instances 1、node_trs true、bounds_delta 0.000000
+  （包 bounds 含 Cube scale [3.16,2.37,6.74]+translation
+  y2.38，消费烘焙后逐分量吻合）；subject 408923/409920
+  （0.9976，相机在 hall 内、clear 仅 997px）、mean
+  rgb(107,107,107)、三 mutation 分别动 350326/396004/
+  408923 subject 像素且 clear 不动、逆序字节等同。
+  selftest 227（本线 +27：祖先链合成/遍历等同/双实例/
+  scene 外不消费/matrix/镜像翻绕向/无关畸形 node 选中
+  放行而遍历拒/13 畸形 TRS 负向/环·共享·未知·无 mesh/
+  包∘node 顺序/全 subject 室内帧接受）。
+- 残余（如实登记）：producer bounds 无 @node 时仍是全
+  mesh 原始并集（不含 node TRS），与消费端默认 scene
+  遍历口径不同，差只进 bounds_delta 报告；GLB material
+  （doubleSided/baseColorFactor/法线贴图）仍不读，
+  scene.json 为单源（preset=gltf 的 hall 包内
+  doubleSided=false、baseColor 白，与 GLB 0.8 灰不一致，
+  属 producer/Extract 面残余）；TEXCOORD 等未消费属性
+  具名登记不变。GPU 帧不进 preview/台账，bob 唯一
+  验收真相。
+
 
 ## 残余 / 下一节门槛
 
