@@ -65,3 +65,23 @@ matches bob's rendering pixel for pixel -- the register of
 approximations (preset mixes as hints, subsurface as diffuse
 transmission, fog height as a linear window) stays in each project's
 README.
+
+## Preset pattern shader
+
+The `diffusePS` override that draws a preset's k* pattern (wood rings,
+marble veins, fbm noise) was compiled on its own in a real WebGL 2
+context (headless Chromium, SwiftShader):
+
+```
+RESULT frag_ok=true frag_log=""
+```
+
+Method: the chunk text is lifted from the exported `main.js`, prefixed
+with the declarations the engine frontend provides (`in vec3 vPositionW`,
+`in vec3 vNormalW`, `vec3 dAlbedo;`) and compiled as a fragment shader
+with `gl.getShaderParameter(shader, gl.COMPILE_STATUS)`; the result is
+written into the DOM and read with `chromium --dump-dom`. So the pattern
+shader is valid GLSL and the material carries it; what is still missing
+is a pixel capture of the lit scene with patternScale 1 vs 8, which the
+software renderer on this sandbox does not give back reliably
+(readPixels returns the clear colour, tab captures are stale).
