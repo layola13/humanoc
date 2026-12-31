@@ -51,7 +51,7 @@ preview/画廊/相似度台账/verify，近似差异如实登记。
 | # | pass | 形态 | 分辨率 | 状态 |
 |---|---|---|---|---|
 | 1 | shadow atlas | 每灯 slot 渲染深度，PCF/螺旋单 tap 采样 | atlas | 采样契约落、生产者未落 |
-| 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑（解析雾标志清零形） |
+| 2 | 几何/不透明 | 前向 PBR（GGX、env IBL、解析 area 高光） | 全 | hb_gpu scene 包 draw 已真跑；全局 env IBL 已落（线3，§9：程序化 studio specular+diffuse、useSkybox 默认开、env_intensity/box projection，car/welcome 量化）；GGX 直射仍 Blinn 形、解析 area 高光半（rect/strip 近似） |
 | 3 | planar 反射 | 镜像相机渲 World 层（地板排除）+ HDR mip planarReflectionMap/Matrix 赋 floor 材质 gloss0.93 + Fresnel composite 并入 fast 主帧（welcome） | 半 | welcome 已真接默认主帧（线4，FAST_PLANAR_MAIN.md）：镜像相机半分辨率、HDR 9 级 mip、投影采样、橙色倒影 528px@env0.25、复跑逐字节一致；car 双 slab 线5 planar_main 已落（--planar-main） |
 | 4 | SSR | 屏幕空间确定性 raymarch，edge fade、Fresnel、roughness blur | 半（反射 mask 内） | GPU pass 真跑（线3）：32 步+4 二分精修、thickness 拒穿、edge fade、Schlick Fresnel、5-tap roughness blur、env 回退，SwiftShader 854x480 三案例（wall-hit/sky-env/thin-reject）mirror mean err 0.000B、wall bad px 23、复跑逐字节一致；探针 G-buffer 为 CPU 上传，场景包 depth/normal 生产者链入未落，半分辨率/mask 调度未落 |
 | 5 | SSAO | 半分辨率深度/法线 AO + 双边上采样 | 半 | AO pass GPU 真跑（线8，§6）；上采样未落 |
@@ -295,3 +295,86 @@ oblique clip 平面（平面下几何会漏入反射纹理）；
 无 planar 时的 sheen 校准，接 planar 后地板带均值
 须与线1联合重校准（本节未动其旋钮）。bob traced
 唯一验收真相不变，fast 帧永不进 preview/台账/verify。
+
+## 9. 全局 env IBL 切片（线3，2026-12-31）
+
+形态（PlayCanvas useSkybox/skyboxIntensity 语义）：包
+fragment 全局 env specular+diffuse irradiance，所有材质
+默认吃 env（useSkybox 默认开），env_intensity 缩放
+（env3.zw intensity+mode：0 未声明=默认 1、1 声明、
+2 声明+box projection；intensity 0 为 env 关对照）。
+env 源为程序化 studio（`crates/hb_gpu/src/env_ibl.rt`
+契约 + CPU mirror，手 SPIR-V patch 两 fragment 同步：
+package 2184→4089w、fog MRT 1913→3822w，uniform struct
+加 envIbl0/1/2 尾成员）：反射向量按 roughness 弯向
+法线（dominant-direction 预过滤近似），采样两块 overhead
+软光箱面板（暖 key/冷 fill）+ 背 rim 面板 + 两条 Z 向
+条灯 + horizon 带 + 暗地板/天花渐变背景；roughness
+展宽 lobe（sharpness 1/(0.015+0.55r²)）并压峰
+（1/(1+2.4r)，预过滤 mip 近似）；Karis Fmax Schlick
+Fresnel over F0=mix(0.04, base, metallic)；diffuse =
+base·(1−metallic)·studio irradiance(n)（同 studio
+硬模糊形）。metallic 仅 PBR 对声明时生效（未声明
+dielectric 0），roughness 未声明取注册默认 0.85，
+clamp [0.03,1]。box projection：包声明 box
+（uniform 尾 envIbl1/2，car roomBox centre [0,2.5,0]
+half [9,2.5,11]）优先，未声明回退注册 studio box
+（centre [0,1.2,0] half [7,3.2,7]，probe `--env-box`）。
+数据面（useEnv/envKind/envAtlas/envIntensity/envBox
+包组、gate 规则）归线2 scene_env；本节是着色面。
+probe：`--env-intensity X`（0 关）/`--env-box`，仅
+--scene-package，越界 exit 2。package_frame 加
+env-boost mutation（intensity+8）作消费证明（car
+曝光 −3.3 下诚实 on/off 差多为亚字节，证明形夸张，
+与 env-darken −3 stops 同例）。
+
+SwiftShader 854×480 真跑量化（env 关对照同包同帧）：
+
+- car（默认 intensity 1）：mean luma 31.21→32.13
+  （+0.92B），mean rgb (38.9,29.8,22.3)→(40.0,30.7,
+  23.2)，p50 11→13；changed 280,943/409,920
+  （68.5%），delta≥8B 反射区 8,331（2.03%），
+  top-decile mean delta 6.09B，地板区 luma
+  5.56→6.70，红车漆 mask luma 16.74→17.66。
+  env 关帧与 env 落地前基线逐字节一致（关=精确零）。
+- car 声明面端到端（包 JSON 写 env 组 intensity
+  2.6+roomBox，无 probe 旗标）：mean luma
+  31.21→32.87（+1.66B），changed 87.1%，delta≥8B
+  3.77%，地板区 5.56→7.90，红 mask 16.67→18.54；
+  数据面→uniform→fragment 真消费。
+- car box（studio box，intensity 1）：与无 box 比
+  changed 41.8%、delta≥8B 1.05%、mean luma −0.22B
+  （视差移面板，非整体提亮，形正确）。
+- fog 包回归（volumetric_fog --fog，env 进 L_surf
+  pre-march）：双帧 verify ok，presented mean
+  env 关 81.13→env 开 88.56B（半分辨率口径）；
+  室内 hall 无声明 env 也吃默认 studio，mean 抬升
+  登记（use_env=false 包面可关，数据面 gate）。
+- welcome（派生包，planar 主帧同管线三档 env，
+  floor 主帧 mean rgb）：env 关 (1.2,2.1,2.0) →
+  env 0.25 (8.0,9.8,10.8) → env 1 (28.5,32.0,35.1)；
+  composite 后 floor mean (1.9,2.9,3.1)/(8.9,10.7,
+  12.3)/(30.0,33.3,36.8)，橙色倒影像素 0/175/0
+  （planar 门仅 0.25 过）。即默认 intensity 1 对
+  welcome 过亮约 4×，上游声明 0.25 正是校准锚——
+  exporter EnvDecl 接线后 welcome 包自带 0.25 落地，
+  在此之前 welcome fast 帧须 `--env-intensity 0.25`
+  才对锚；car 反之声明 2.6（上条）。env 校准结论：
+  studio 辐射尺度与 atlas intensity 锚同量级可用，
+  逐例 intensity 必须走声明面、不能全局一值。
+
+selftest 含 env_ibl +10（mode 解码/面板 vs 暗背景/
+roughness 展宽压峰/条灯/irradiance 上>前>下/Fresnel
+掠射>正对/metal 染色/intensity 关零与线性/box 弯曲
+与 roomBox 差异/uniform 写位）。
+
+残余（登记不假修）：程序化 studio 非上游 env atlas
+（atlas kind 声明包仍采 studio，atlas 纹理绑定节未落；
+welcome 0.25/car 2.6 为 atlas 尺度锚，本 studio 按包
+灯光线性尺度校准 intensity 1）；exporter EnvDecl
+接线未落（在途包仍 mode 0 默认 1，声明面靠包 JSON
+直写验证）；env 项无遮蔽/AO（SSAO composite 未合链）；
+per-material useSkybox=false 无包面；area 补偿灯回收
+（env 落地后 welcome/car fill 灯）归校准线，未动。
+bob traced 唯一验收真相不变，fast 帧永不进
+preview/台账/verify。

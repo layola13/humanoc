@@ -153,7 +153,8 @@ let build_crate (name, root, deps, is_lib) =
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";
                "scene_shader.rt"; "scene_setup.rt"; "scene_frame.rt";
-               "scene_verify.rt"; "package_shader.rt";
+               "scene_verify.rt"; "env_ibl.rt";
+               "package_shader.rt";
                "package_verify.rt"; "package_frame.rt";
                "package_fog_shader.rt"; "fog_package.rt";
                "hdr_present.rt";
