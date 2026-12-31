@@ -221,3 +221,28 @@ So `material.shader == null` in the sandbox is the Null device's lazy
 state, not a shader error: the lit shader, with the pattern, is valid
 GLSL for a real driver. What is still missing is a GPU that executes it
 and lets the lit picture be read back and compared with bob's render.
+
+## The pattern inside the lit shader, executed (A/B)
+
+The lit frontend compiles, and it can also be linked and run by hand in a
+real WebGL 2 context: the engine's own vertex and fragment sources, one
+`ClusterLightData` injected where the cluster loop evaluates a light, and
+the exported pattern spliced over `getAlbedo` (lit_pattern_ab.html; the
+query string picks `scale` and `kind`).
+
+```
+scale=1: colours=575 top=[["51,102,153",3072],["200,149,103",12],["178,127,84",11],["149,99,59",8]]
+scale=8: colours=637 top=[["51,102,153",3072],["181,134,92",7],["177,129,87",7],["143,93,54",6]]
+```
+
+The pattern runs inside the lit shader and the two scales give different
+histograms (575 vs 637 colours; the dominant lit colour covers 12 vs 7
+pixels). Along the way three probe bugs had to be fixed, all in the probe
+and none in the exporter: the GLB's vertex data is nested (flatten it),
+its indices are 32-bit (`UNSIGNED_INT`, not `UNSIGNED_SHORT`), and the
+element array buffer must be bound at draw time.
+
+What is still not proven: a match against bob's render. bob's
+patclose_bob.png is a 500x213 full-scene render with 352 colours, while
+this probe is a 64x64 quad with its own camera and light, so the two
+pictures are not comparable pixel by pixel yet.
