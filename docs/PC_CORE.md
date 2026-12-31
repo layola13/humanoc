@@ -7,7 +7,7 @@ MIT，PlayCanvas contributors；只学算法/接口组织，
 Rattle 重实现，不抄资产）。深化轮（线1）逐模块补齐
 mat3/packing/kernel/event/tags/collections/path/uri/
 string/constants/shape。
-落地：`crates/hb_pc_core/src/*.rt`（6874 行，单文件
+落地：`crates/hb_pc_core/src/*.rt`（7330 行，单文件
 ≤753 行，selftest 按域拆三文件）。
 bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 不产帧，fast 帧不进 preview/台账的规矩不受影响。
@@ -64,18 +64,20 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 | string.js | text.rt | string_format（{i} 仅首替换）、get_code_point（UTF-16 索引语义，代理对内索引返低代理）/get_code_points/get_symbols（旗帜对/肤色/变体/变音/ZWJ 不拆）、from_code_points（非法标量 loud None）、ASCII 常量 |
 | constants.js/math/constants.js | constants.rt | TRACEID_* 26 个字符串逐字 + ALL_TRACE_IDS 枚举、CURVE_* 码 0/1/4/5 |
 | shape/{ray,plane,bounding-sphere,bounding-box,oriented-box,frustum,tri}.js | shape.rt | Ray/Plane（线段/射线求交、平行不交）/BoundingSphere（严格 contains、内含出射点、非单位方向 overshoot 怪癖保留）/BoundingBox（union、inclusive contains、closest、slab 求交+fast SAT、transformed Aabb、compute 顶点、expand、sphere 距离）/OrientedBox（try_new 奇异 loud）/Frustum（Gribb-Hartmann、平面序 R L B T F N、contains_point 严格/contains_sphere 0-1-2/contains_aabb、add 角点外推）/Tri（Möller–Trumbore 双面）；求交点 Option<Vec3> |
+| read-stream.js | stream.rt | ReadStream LE 游标 read_u8/char/chars/u16/u32/u64（精确 u64，上游 JS number 丢精度）/u32be/array/line（'\r' 保留）/align（非 2 幂 loud）/skip/reset/remaining；越界 None 且 offset 不变（上游 throw）；i8/i16/i32/f32/f64 为额外同约定 |
+| tracing.js/debug.js | diagnostics.rt | Tracing 通道集（实例态非全局 static）set/get/trace_header（20 宽填充）；DebugLog once 注册表跨 deprecated/removed/log/warn/error 共享（上游单 _loggedMessages），返 Some(格式化) 决策不做 console IO，assert/assert_destroyed 形态 |
 | tags.js/tags-cache.js | tags.rt | Tags 有序去重集 add/remove/clear（返 changed，add/remove 逐 tag 事件+change，空 clear 静默）、has_query（OR 组/AND 组）/has_any/has_all、list/size、事件订阅委托内嵌 EventHandler、drain_events 队列（顺序/payload 同上游同步 fire，派发推迟到 drain 点，登记）；TagsCache u64 item 索引 add/remove/add_item/remove_item/find（AND 组最小表优先、去重、缺 tag 组跳过；item tags 为快照，登记） |
 
 ## 未抄（登记，不冒充）
 
 - `math/blue-noise.js`：内嵌 32x32 纹理资产 base64，
   资产不抄，blocked 于资产口径决定；不以种子伪造替代。
-- `core/platform.js`、`debug.js`、`tracing.js`、
-  `wasm-module.js`、`zip-archive.js`、`read-stream.js`、
-  `block-allocator.js`、`preprocessor.js`、`core.js`
-  （version/revision 构建注入、extend 深拷贝 JS 对象）、
-  `time.js`（performance.now/Date.now 平台时钟）、
-  `secure-context-warning.js`：平台/构建/IO 面，
+- `core/platform.js`、`wasm-module.js`、`zip-archive.js`、
+  `block-allocator.js`（GPU 缓冲块分配+defrag，
+  graphics 面）、`preprocessor.js`（shader 预处理）、
+  `core.js`（version/revision 构建注入、extend 深拷贝
+  JS 对象）、`time.js`（performance.now/Date.now 平台
+  时钟）、`secure-context-warning.js`：平台/构建/IO 面，
   本 crate 纯逻辑不抄，登记残余（需要时归 platform 线）。
 - CurveEvaluator 段缓存：不抄状态缓存，value() 纯函数
   同结果（改键无失效问题），登记为简化非缺口。
@@ -92,8 +94,8 @@ bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 
 独立探针（/tmp，不进仓）：rattle `--unproved` + 预编译
 std（build/rattle-std .rti 根）编译 hb_pc_core + 探针
-main 调用 `selftest::run_all()`，**108 项检查全过**
-（exit 108 = 检查数；深化前基线 42；selftest 按 1000 行
+main 调用 `selftest::run_all()`，**115 项检查全过**
+（exit 115 = 检查数；深化前基线 42；selftest 按 1000 行
 规则拆 selftest/selftest_systems/selftest_shape）。
 探针含负向项：奇异/零缩放矩阵
 invert 为 None、非法 hex 四形拒绝、未知 curve code、
