@@ -32,7 +32,7 @@ let () =
     let z = if k mod 2 = 0 then 2. else 0.25 in
     Hb_geometry.sphere_scene
       (Printf.sprintf "sphere_y%03d.glb" y)
-      (0., float_of_int y, z) 0.25 16 12
+      (0., float_of_int y, z) 0.25 40 28
   done;
   (* white ground plane, bevy size 600x600 at origin *)
   Hb_geometry.box_scene "ground.glb" (0., 0., -0.05) (600., 600., 0.1) 0.;
