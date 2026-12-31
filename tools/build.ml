@@ -99,6 +99,7 @@ let hb_crates = [
    ["core"; "std"; "hb_ecs"; "hb_app"]);
   ("hb_pc_asset", "crates/hb_pc_asset/src/lib.rt", ["core"; "std"]);
   ("hb_pc_post", "crates/hb_pc_post/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_extras", "crates/hb_pc_extras/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_face";
@@ -112,7 +113,7 @@ let hb_crates = [
     "hb_diagnostic"; "hb_log"; "hb_tasks";
     "hb_pc_core"; "hb_pc_graphics"; "hb_pc_material";
     "hb_pc_renderer"; "hb_pc_framework"; "hb_pc_asset";
-    "hb_pc_post"]);
+    "hb_pc_post"; "hb_pc_extras"]);
 ]
 
 (* bob is Rattle too (bob/ submodule, read-only): its BUILD.bazel
