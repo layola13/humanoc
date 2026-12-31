@@ -107,6 +107,11 @@ let hb_crates = [
      faces loud blocked, bob traced sole acceptance *)
   ("hb_pc_scene_ext", "crates/hb_pc_scene_ext/src/lib.rt",
    ["core"; "std"]);
+  (* SPIR-V emitter core (playcanvas SPIR-V round line 1,
+     docs/PC_SPIRV.md): module builder/validator/disasm +
+     proof modules loadable by SwiftShader; GLSL/WGSL
+     lowering stays loud blocked, bob traced sole acceptance *)
+  ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_face";
@@ -120,7 +125,7 @@ let hb_crates = [
     "hb_diagnostic"; "hb_log"; "hb_tasks";
     "hb_pc_core"; "hb_pc_graphics"; "hb_pc_material";
     "hb_pc_renderer"; "hb_pc_framework"; "hb_pc_asset";
-    "hb_pc_post"; "hb_pc_extras"; "hb_pc_scene_ext"]);
+    "hb_pc_post"; "hb_pc_extras"; "hb_pc_scene_ext"; "hb_pc_spirv"]);
 ]
 
 (* bob is Rattle too (bob/ submodule, read-only): its BUILD.bazel

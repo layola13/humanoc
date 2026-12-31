@@ -1,0 +1,438 @@
+// ModuleBuilder functions/instructions (split from
+// builder.rt for the 1000-line rule; same impl). Generic
+// emit() takes its result shape from the opcode manifest;
+// typed helpers check operand ids before emitting.
+
+use crate::builder::{push_inst, Id, ModuleBuilder};
+use crate::error::{check, SpirvError, SpirvResult};
+use crate::opcodes::{opcode_info, Opcode, StorageClass};
+
+impl ModuleBuilder {
+    // ---- functions and instructions ----
+
+    pub fn begin_function(
+        &mut self,
+        function: Id,
+        return_type: Id,
+        control: u32,
+        function_type: Id,
+    ) -> SpirvResult<()> {
+        self.ensure_open()?;
+        if self.in_function {
+            return Err(SpirvError::new(
+                "SPIR-V nested function (previous function not ended)",
+            ));
+        }
+        if control & !0xfu32 != 0 {
+            return Err(SpirvError::named(
+                "SPIR-V function control mask has unknown bits",
+                format!("0x{:x}", control).as_str(),
+            ));
+        }
+        self.check_defined(return_type, "SPIR-V function return type")?;
+        self.check_defined(function_type, "SPIR-V function type")?;
+        self.define_reserved(function)?;
+        push_inst(
+            &mut self.func_words,
+            Opcode::Function,
+            &[return_type, function, control, function_type],
+        );
+        self.functions.push(function);
+        self.in_function = true;
+        self.function_labels = 0;
+        Ok(())
+    }
+
+    pub fn function_parameter(&mut self, param_type: Id) -> SpirvResult<Id> {
+        self.ensure_open()?;
+        if !self.in_function || self.function_labels != 0 {
+            return Err(SpirvError::new(
+                "SPIR-V function parameter must precede the first label",
+            ));
+        }
+        self.check_defined(param_type, "SPIR-V parameter type")?;
+        let id = self.fresh_id();
+        push_inst(
+            &mut self.func_words,
+            Opcode::FunctionParameter,
+            &[param_type, id],
+        );
+        Ok(id)
+    }
+
+    pub fn label(&mut self) -> SpirvResult<Id> {
+        self.ensure_open()?;
+        if !self.in_function {
+            return Err(SpirvError::new("SPIR-V label outside a function"));
+        }
+        let id = self.fresh_id();
+        push_inst(&mut self.func_words, Opcode::Label, &[id]);
+        self.function_labels += 1;
+        Ok(id)
+    }
+
+    // Reserve a label id for a forward branch, define it with
+    // label_at when the block is reached.
+    pub fn reserve_label(&mut self) -> SpirvResult<Id> {
+        if !self.in_function {
+            return Err(SpirvError::new(
+                "SPIR-V reserved label outside a function",
+            ));
+        }
+        self.alloc_id()
+    }
+
+    pub fn label_at(&mut self, label: Id) -> SpirvResult<()> {
+        self.ensure_open()?;
+        if !self.in_function {
+            return Err(SpirvError::new("SPIR-V label outside a function"));
+        }
+        self.define_reserved(label)?;
+        push_inst(&mut self.func_words, Opcode::Label, &[label]);
+        self.function_labels += 1;
+        Ok(())
+    }
+
+    pub fn end_function(&mut self) -> SpirvResult<()> {
+        self.ensure_open()?;
+        if !self.in_function {
+            return Err(SpirvError::new(
+                "SPIR-V OpFunctionEnd without OpFunction",
+            ));
+        }
+        if self.function_labels == 0 {
+            return Err(SpirvError::new(
+                "SPIR-V function has no label (empty body)",
+            ));
+        }
+        push_inst(&mut self.func_words, Opcode::FunctionEnd, &[]);
+        self.in_function = false;
+        Ok(())
+    }
+
+    // Generic in-function instruction. Result shape comes from
+    // the opcode manifest: result=2 needs result_type and
+    // allocates the result id; result=1 allocates an id only
+    // (labels go through label()/label_at() instead);
+    // result=0 returns 0. Operands are raw words (ids and
+    // literals); typed helpers below check ids, this escape
+    // hatch is for the long tail (image ops, ext inst, phi).
+    pub fn emit(
+        &mut self,
+        op: Opcode,
+        result_type: Option<Id>,
+        operands: &[u32],
+    ) -> SpirvResult<Id> {
+        self.ensure_open()?;
+        if !self.in_function {
+            return Err(SpirvError::named(
+                "SPIR-V instruction outside a function",
+                op.name(),
+            ));
+        }
+        let info = opcode_info(op);
+        if info.rank != 10 {
+            return Err(SpirvError::named(
+                "SPIR-V instruction is not a function-body instruction",
+                op.name(),
+            ));
+        }
+        if op == Opcode::Function
+            || op == Opcode::FunctionEnd
+            || op == Opcode::Label
+            || op == Opcode::Variable
+        {
+            return Err(SpirvError::named(
+                "SPIR-V instruction has a dedicated builder method",
+                op.name(),
+            ));
+        }
+        let mut ops: Vec<u32> = Vec::new();
+        let mut result = 0u32;
+        if info.result == 2 {
+            match result_type {
+                Some(ty) => {
+                    self.check_defined(ty, "SPIR-V instruction result type")?;
+                    ops.push(ty);
+                }
+                None => {
+                    return Err(SpirvError::named(
+                        "SPIR-V instruction needs a result type",
+                        op.name(),
+                    ));
+                }
+            }
+            result = self.fresh_id();
+            ops.push(result);
+        } else if info.result == 1 {
+            if result_type.is_some() {
+                return Err(SpirvError::named(
+                    "SPIR-V instruction takes no result type",
+                    op.name(),
+                ));
+            }
+            result = self.fresh_id();
+            ops.push(result);
+        } else if result_type.is_some() {
+            return Err(SpirvError::named(
+                "SPIR-V instruction has no result",
+                op.name(),
+            ));
+        }
+        let mut i = 0usize;
+        while i < operands.len() {
+            ops.push(operands[i]);
+            i += 1;
+        }
+        if ops.len() + 1 < info.min_words {
+            return Err(SpirvError::named(
+                "SPIR-V instruction below minimum word count",
+                op.name(),
+            ));
+        }
+        push_inst(&mut self.func_words, op, &ops[..]);
+        Ok(result)
+    }
+
+    fn emit_checked(
+        &mut self,
+        op: Opcode,
+        result_type: Option<Id>,
+        id_operands: &[Id],
+    ) -> SpirvResult<Id> {
+        let mut i = 0usize;
+        while i < id_operands.len() {
+            self.check_defined(id_operands[i], op.name())?;
+            i += 1;
+        }
+        self.emit(op, result_type, id_operands)
+    }
+
+    pub fn load(&mut self, result_type: Id, pointer: Id) -> SpirvResult<Id> {
+        self.emit_checked(Opcode::Load, Some(result_type), &[pointer])
+    }
+
+    pub fn store(&mut self, pointer: Id, value: Id) -> SpirvResult<()> {
+        self.emit_checked(Opcode::Store, None, &[pointer, value])?;
+        Ok(())
+    }
+
+    pub fn access_chain(
+        &mut self,
+        result_type: Id,
+        base: Id,
+        indices: &[Id],
+    ) -> SpirvResult<Id> {
+        check(!indices.is_empty(), "SPIR-V access chain needs an index")?;
+        let mut ops: Vec<Id> = Vec::new();
+        ops.push(base);
+        let mut i = 0usize;
+        while i < indices.len() {
+            ops.push(indices[i]);
+            i += 1;
+        }
+        self.emit_checked(Opcode::AccessChain, Some(result_type), &ops[..])
+    }
+
+    pub fn composite_construct(
+        &mut self,
+        result_type: Id,
+        constituents: &[Id],
+    ) -> SpirvResult<Id> {
+        if let Some(n) = self.composite_arity(result_type) {
+            // A vector may also be built from splats/splices
+            // whose count differs from the component count;
+            // only the empty construct is unambiguously wrong
+            // without operand types. Constant composites (no
+            // splicing) are arity-checked strictly above.
+            let _ = n;
+        }
+        check(
+            !constituents.is_empty(),
+            "SPIR-V composite construct needs a constituent",
+        )?;
+        self.emit_checked(
+            Opcode::CompositeConstruct,
+            Some(result_type),
+            constituents,
+        )
+    }
+
+    pub fn composite_extract(
+        &mut self,
+        result_type: Id,
+        composite: Id,
+        indices: &[u32],
+    ) -> SpirvResult<Id> {
+        check(
+            !indices.is_empty(),
+            "SPIR-V composite extract needs an index",
+        )?;
+        self.check_defined(composite, "OpCompositeExtract")?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(composite);
+        let mut i = 0usize;
+        while i < indices.len() {
+            ops.push(indices[i]);
+            i += 1;
+        }
+        self.emit(Opcode::CompositeExtract, Some(result_type), &ops[..])
+    }
+
+    pub fn vector_shuffle(
+        &mut self,
+        result_type: Id,
+        v1: Id,
+        v2: Id,
+        components: &[u32],
+    ) -> SpirvResult<Id> {
+        check(
+            !components.is_empty(),
+            "SPIR-V vector shuffle needs a component",
+        )?;
+        self.check_defined(v1, "OpVectorShuffle")?;
+        self.check_defined(v2, "OpVectorShuffle")?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(v1);
+        ops.push(v2);
+        let mut i = 0usize;
+        while i < components.len() {
+            ops.push(components[i]);
+            i += 1;
+        }
+        self.emit(Opcode::VectorShuffle, Some(result_type), &ops[..])
+    }
+
+    pub fn binop(
+        &mut self,
+        op: Opcode,
+        result_type: Id,
+        a: Id,
+        b: Id,
+    ) -> SpirvResult<Id> {
+        self.emit_checked(op, Some(result_type), &[a, b])
+    }
+
+    pub fn unop(
+        &mut self,
+        op: Opcode,
+        result_type: Id,
+        a: Id,
+    ) -> SpirvResult<Id> {
+        self.emit_checked(op, Some(result_type), &[a])
+    }
+
+    pub fn select(
+        &mut self,
+        result_type: Id,
+        condition: Id,
+        if_true: Id,
+        if_false: Id,
+    ) -> SpirvResult<Id> {
+        self.emit_checked(
+            Opcode::Select,
+            Some(result_type),
+            &[condition, if_true, if_false],
+        )
+    }
+
+    pub fn function_call(
+        &mut self,
+        result_type: Id,
+        function: Id,
+        args: &[Id],
+    ) -> SpirvResult<Id> {
+        let mut ops: Vec<Id> = Vec::new();
+        ops.push(function);
+        let mut i = 0usize;
+        while i < args.len() {
+            ops.push(args[i]);
+            i += 1;
+        }
+        self.emit_checked(Opcode::FunctionCall, Some(result_type), &ops[..])
+    }
+
+    pub fn ext_inst(
+        &mut self,
+        result_type: Id,
+        set: Id,
+        instruction: u32,
+        operands: &[Id],
+    ) -> SpirvResult<Id> {
+        self.check_defined(set, "OpExtInst set")?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(set);
+        ops.push(instruction);
+        let mut i = 0usize;
+        while i < operands.len() {
+            self.check_defined(operands[i], "OpExtInst operand")?;
+            ops.push(operands[i]);
+            i += 1;
+        }
+        self.emit(Opcode::ExtInst, Some(result_type), &ops[..])
+    }
+
+    pub fn branch(&mut self, target: Id) -> SpirvResult<()> {
+        self.check_known(target, "SPIR-V branch target")?;
+        self.emit(Opcode::Branch, None, &[target])?;
+        Ok(())
+    }
+
+    pub fn branch_conditional(
+        &mut self,
+        condition: Id,
+        if_true: Id,
+        if_false: Id,
+    ) -> SpirvResult<()> {
+        self.check_defined(condition, "OpBranchConditional condition")?;
+        self.check_known(if_true, "SPIR-V branch target")?;
+        self.check_known(if_false, "SPIR-V branch target")?;
+        self.emit(
+            Opcode::BranchConditional,
+            None,
+            &[condition, if_true, if_false],
+        )?;
+        Ok(())
+    }
+
+    pub fn selection_merge(
+        &mut self,
+        merge_block: Id,
+        control: u32,
+    ) -> SpirvResult<()> {
+        self.check_known(merge_block, "SPIR-V selection merge block")?;
+        self.emit(Opcode::SelectionMerge, None, &[merge_block, control])?;
+        Ok(())
+    }
+
+    pub fn loop_merge(
+        &mut self,
+        merge_block: Id,
+        continue_target: Id,
+        control: u32,
+    ) -> SpirvResult<()> {
+        self.check_known(merge_block, "SPIR-V loop merge block")?;
+        self.check_known(continue_target, "SPIR-V loop continue target")?;
+        self.emit(
+            Opcode::LoopMerge,
+            None,
+            &[merge_block, continue_target, control],
+        )?;
+        Ok(())
+    }
+
+    pub fn return_void(&mut self) -> SpirvResult<()> {
+        self.emit(Opcode::Return, None, &[])?;
+        Ok(())
+    }
+
+    pub fn return_value(&mut self, value: Id) -> SpirvResult<()> {
+        self.emit_checked(Opcode::ReturnValue, None, &[value])?;
+        Ok(())
+    }
+
+    pub fn kill(&mut self) -> SpirvResult<()> {
+        self.emit(Opcode::Kill, None, &[])?;
+        Ok(())
+    }
+}
