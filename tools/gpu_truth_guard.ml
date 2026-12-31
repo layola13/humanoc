@@ -55,6 +55,7 @@ let contains_ci hay needle = contains (lower hay) (lower needle)
    blocked" ledger notes are legitimate bob-side records. *)
 let image_markers =
   [ "hb_gpu"; "swiftshader"; "vulkan"; "gpu-clear"; "gpu frame";
+    "fastpl";
     "gpu\xe5\xb8\xa7"; "gpu \xe5\xb8\xa7" ]
 
 let ledger_markers =
@@ -203,10 +204,15 @@ let check_entry root =
     violate "%s: driver missing, gpu entry guard unverifiable" p
   else begin
     let text = read_file p in
-    if not (contains text "gpu --out must not land in preview/") then
+    if not (contains text "--out must not land in preview/") then
       violate
         "%s: gpu --out preview/ rejection missing (negative probe \
          `gpu --out preview/x.ppm` must fail loudly)"
+        p;
+    if not (contains text "reject_gpu_preview_out ~what:\"FASTPL\"") then
+      violate
+        "%s: --fastpl preview/ rejection missing (fastpl frames \
+         are not acceptance evidence)"
         p;
     if not (contains text "build/gpu-clear.ppm") then
       violate "%s: gpu default PPM no longer under build/" p

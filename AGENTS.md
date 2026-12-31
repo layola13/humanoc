@@ -355,3 +355,12 @@ COPYPLAN.md 中的旧表述；冲突时以本文件为准，并顺手修正旧�
   不是逼近 bob traced 的物理真值。
 - 实测登记 docs/GPU_SPIKE.md；路线/成本/决策点
   docs/GPU_EVAL.md。
+- **`--fastpl` 是我们额外的 fast 入口，`--fast` 保持
+  bob 原生**：`--fastpl` 为 humanoc 自有 fast 路径的
+  入口名（PlayCanvas 式实时近似，见上条），不是 bob
+  原生开关；`--fast` 的语义、默认值与行为一律保持
+  bob 原生，不得改名、劫持或以 `--fastpl` 逻辑替换。
+  **`--fastpl` 帧非验收**：禁止进入 `preview/`、画廊、
+  相似度台账与 verify，不得冒充验收证据或调参终值；
+  **bob traced 仍是唯一验收真相**（或注册口径），
+  preview / 画廊 / 相似度 / verify 只认 bob traced 帧。
