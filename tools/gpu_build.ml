@@ -103,6 +103,7 @@ let build_crate (name, root, deps, _) =
         && List.exists
              (fun f -> newer ("crates/hb_gpu/src/" ^ f) rts)
              [ "lib.rt"; "sys.rt"; "probe.rt"; "selftest.rt";
+               "shader.rt"; "coverage.rt"; "resources.rt"; "pipeline.rt";
                "camera.rt"; "geometry.rt" ])
   in
   if not stale then

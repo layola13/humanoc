@@ -1,0 +1,889 @@
+// hb_gpu::pipeline — one real graphics-pipeline frame: render
+// pass + framebuffer + graphics pipeline + draw(3) + readback,
+// on top of the clear-frame spike (probe.rt, docs/GPU_SPIKE.md).
+//
+// Vulkan 1.0 shape on purpose: the instance pins apiVersion 1.0,
+// so this is the classic render pass / framebuffer path, not
+// dynamic rendering (1.3 / VK_KHR_dynamic_rendering). Shaders
+// are the hand-written SPIR-V in shader.rt (no glslangValidator
+// on this machine); positions come from gl_VertexIndex, so
+// there is no vertex buffer and the vertex-input state is empty.
+//
+// Verification is per pixel, not "a frame came out": every
+// readback pixel is classified by barycentric coordinates
+// against the same NDC triangle the shader emits
+// (shader::TRIANGLE_NDC). Pixels clearly inside must equal the
+// fragment colour, pixels clearly outside must equal the clear
+// colour, and only a thin edge band (rasterisation rule
+// territory) is skipped — counted and reported, never silently
+// dropped. A swapped format, a dead pipeline, or an untouched
+// buffer all fail this check loudly.
+//
+// Same degradation contract as probe.rt: no ICD / no device /
+// no graphics queue is Blocked (exit 3 in probe_main), never a
+// fake frame and never a bob fallback. bob remains the sole
+// acceptance truth; this frame enters no preview/ledger/verify.
+//
+// Known duplication: instance/device bring-up repeats probe.rt's
+// shape because probe's helpers are private and this section
+// must not churn the verified clear path. Extracting a shared
+// device context is the next section's job, registered here
+// rather than hidden.
+
+use crate::coverage::verify_triangle_pixels;
+use crate::probe::{
+    clear_byte, device_type_name, version_parts, ClearFrame, ProbeOutcome, CLEAR_RGBA,
+};
+use crate::resources::{allocate, create_shader_module, Handles};
+use crate::shader::{validate_spirv, FRAGMENT_SPIRV, TRIANGLE_RGBA, VERTEX_SPIRV};
+use crate::sys::*;
+
+pub fn err_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Err(format!("{} failed: {} ({})", step, result_name(r), r))
+}
+
+fn blocked_at(step: &str, r: VkResult) -> ProbeOutcome {
+    ProbeOutcome::Blocked(format!(
+        "{}: {} ({}) — no usable Vulkan ICD/device on this machine; \
+         registered degradation, no frame produced, bob remains the \
+         acceptance path",
+        step,
+        result_name(r),
+        r
+    ))
+}
+
+unsafe fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let p = buf.as_ptr().add(off) as *const u32;
+    *p
+}
+
+fn device_name(buf: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < PROP_DEVICE_NAME_LEN {
+        let b = buf[PROP_DEVICE_NAME_OFF + i];
+        if b == 0 {
+            break;
+        }
+        if b >= 0x20 && b < 0x7f {
+            s.push(b as char);
+        } else {
+            s.push('?');
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("(unnamed device)");
+    }
+    s
+}
+
+/// Run the triangle frame. SPIR-V structure is checked before
+/// any Vulkan call, so a malformed module fails even on a
+/// machine with no ICD (selftest pins the same check).
+pub fn run_triangle_frame(width: u32, height: u32) -> ProbeOutcome {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return ProbeOutcome::Err(format!(
+            "size {}x{} out of spike bounds (1..=8192)",
+            width, height
+        ));
+    }
+    if let Err(e) = validate_spirv(VERTEX_SPIRV, "vertex") {
+        return ProbeOutcome::Err(e);
+    }
+    if let Err(e) = validate_spirv(FRAGMENT_SPIRV, "fragment") {
+        return ProbeOutcome::Err(e);
+    }
+    unsafe { run_triangle_unsafe(width, height) }
+}
+
+unsafe fn run_triangle_unsafe(width: u32, height: u32) -> ProbeOutcome {
+    let mut loader_version: u32 = 0;
+    let r = vkEnumerateInstanceVersion(&mut loader_version);
+    if r != VK_SUCCESS {
+        return err_at("vkEnumerateInstanceVersion", r);
+    }
+    let (maj, min, pat) = version_parts(loader_version);
+    println!("gpu: loader libvulkan {}.{}.{}", maj, min, pat);
+
+    let app_name = b"humanoc-gpu-triangle\0";
+    let engine_name = b"humanoc\0";
+    let app = ApplicationInfo {
+        s_type: ST_APPLICATION_INFO,
+        p_next: std::ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: engine_name.as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let instance_info = InstanceCreateInfo {
+        s_type: ST_INSTANCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+    };
+    let mut instance: VkHandle = 0;
+    let r = vkCreateInstance(&instance_info, std::ptr::null(), &mut instance);
+    if r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_INITIALIZATION_FAILED {
+        return blocked_at("vkCreateInstance", r);
+    }
+    if r != VK_SUCCESS {
+        return err_at("vkCreateInstance", r);
+    }
+    let outcome = with_instance(instance, width, height);
+    vkDestroyInstance(instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn with_instance(instance: VkHandle, width: u32, height: u32) -> ProbeOutcome {
+    let mut count: u32 = 0;
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, std::ptr::null_mut());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(count)", r);
+    }
+    if count == 0 {
+        return ProbeOutcome::Blocked(String::from(
+            "vkEnumeratePhysicalDevices: 0 devices — loader present but no \
+             ICD/device on this machine; registered degradation, no frame \
+             produced, bob remains the acceptance path",
+        ));
+    }
+    let mut devices: Vec<VkHandle> = vec![0; count as usize];
+    let r = vkEnumeratePhysicalDevices(instance, &mut count, devices.as_mut_ptr());
+    if r != VK_SUCCESS {
+        return err_at("vkEnumeratePhysicalDevices(list)", r);
+    }
+    println!("gpu: physical devices {}", count);
+    let physical = devices[0];
+
+    let mut props: Vec<u8> = vec![0; PROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceProperties(physical, props.as_mut_ptr());
+    let api_version = read_u32(&props, PROP_API_VERSION_OFF);
+    let device_type = read_u32(&props, PROP_DEVICE_TYPE_OFF);
+    let name = device_name(&props);
+    let (maj, min, pat) = version_parts(api_version);
+    println!(
+        "gpu: device[0] {} type={} api={}.{}.{}",
+        name,
+        device_type_name(device_type),
+        maj,
+        min,
+        pat
+    );
+
+    // A pipeline needs a graphics queue; transfer-only (enough
+    // for the clear spike) is Blocked here, never faked.
+    let mut family_count: u32 = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        physical,
+        &mut family_count,
+        std::ptr::null_mut(),
+    );
+    let mut families: Vec<QueueFamilyProperties> = Vec::new();
+    let mut i = 0;
+    while i < family_count {
+        families.push(QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: [0; 3],
+        });
+        i += 1;
+    }
+    if family_count > 0 {
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            physical,
+            &mut family_count,
+            families.as_mut_ptr(),
+        );
+    }
+    let mut family: Option<u32> = None;
+    let mut i = 0;
+    while i < families.len() {
+        if families[i].queue_flags & VK_QUEUE_GRAPHICS != 0 {
+            family = Some(i as u32);
+            break;
+        }
+        i += 1;
+    }
+    let family = match family {
+        Some(f) => f,
+        None => {
+            return ProbeOutcome::Blocked(String::from(
+                "no graphics queue family on device[0]; a pipeline frame \
+                 cannot run here, registered degradation",
+            ));
+        }
+    };
+    println!(
+        "gpu: queue family {} flags=0x{:x}",
+        family, families[family as usize].queue_flags
+    );
+
+    let priority: f32 = 1.0;
+    let queue_info = DeviceQueueCreateInfo {
+        s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+        queue_count: 1,
+        p_queue_priorities: &priority,
+    };
+    let device_info = DeviceCreateInfo {
+        s_type: ST_DEVICE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_create_info_count: 1,
+        p_queue_create_infos: &queue_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: std::ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: std::ptr::null(),
+        p_enabled_features: std::ptr::null(),
+    };
+    let mut device: VkHandle = 0;
+    let r = vkCreateDevice(physical, &device_info, std::ptr::null(), &mut device);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDevice", r);
+    }
+    let mut queue: VkHandle = 0;
+    vkGetDeviceQueue(device, family, 0, &mut queue);
+
+    let mut memprops: Vec<u8> = vec![0; MEMPROP_BUFFER_BYTES];
+    vkGetPhysicalDeviceMemoryProperties(physical, memprops.as_mut_ptr());
+    let type_count = read_u32(&memprops, MEMPROP_TYPE_COUNT_OFF) as usize;
+    let mut type_flags: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < type_count && i < VK_MAX_MEMORY_TYPES {
+        type_flags.push(read_u32(&memprops, MEMPROP_TYPES_OFF + i * 8));
+        i += 1;
+    }
+    println!("gpu: memory types {}", type_count);
+
+    let outcome = render_triangle(
+        device,
+        queue,
+        family,
+        &type_flags,
+        width,
+        height,
+        name,
+        device_type,
+        api_version,
+    );
+    let _ = vkDeviceWaitIdle(device);
+    vkDestroyDevice(device, std::ptr::null());
+    outcome
+}
+
+unsafe fn render_triangle(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    name: String,
+    device_type: u32,
+    api_version: u32,
+) -> ProbeOutcome {
+    let mut h = Handles::new();
+
+    // Colour attachment image, also transfer source for readback.
+    let image_info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let r = vkCreateImage(device, &image_info, std::ptr::null(), &mut h.image);
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreateImage", r);
+    }
+    let mut image_req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetImageMemoryRequirements(device, h.image, &mut image_req);
+    match allocate(
+        device,
+        type_flags,
+        &image_req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        "image",
+    ) {
+        Ok(m) => h.image_memory = m,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    }
+    let r = vkBindImageMemory(device, h.image, h.image_memory, 0);
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkBindImageMemory", r);
+    }
+
+    let view_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image: h.image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let r = vkCreateImageView(device, &view_info, std::ptr::null(), &mut h.view);
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreateImageView", r);
+    }
+
+    // Readback buffer, host-visible.
+    let byte_len = (width as u64) * (height as u64) * 4;
+    let buffer_info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size: byte_len,
+        usage: VK_BUFFER_USAGE_TRANSFER_DST,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let r = vkCreateBuffer(device, &buffer_info, std::ptr::null(), &mut h.buffer);
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreateBuffer", r);
+    }
+    let mut buffer_req = MemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0 };
+    vkGetBufferMemoryRequirements(device, h.buffer, &mut buffer_req);
+    match allocate(
+        device,
+        type_flags,
+        &buffer_req,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE | VK_MEMORY_PROPERTY_HOST_COHERENT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE,
+        "readback buffer",
+    ) {
+        Ok(m) => h.buffer_memory = m,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    }
+    let r = vkBindBufferMemory(device, h.buffer, h.buffer_memory, 0);
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkBindBufferMemory", r);
+    }
+
+    // Render pass: one colour attachment, cleared on load,
+    // stored, UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL. The copy
+    // out goes through an explicit barrier afterwards.
+    let attachment = AttachmentDescription {
+        flags: 0,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: std::ptr::null(),
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependency = SubpassDependency {
+        src_subpass: VK_SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        src_access_mask: 0,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dependency_flags: 0,
+    };
+    let render_pass_info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 1,
+        p_attachments: &attachment,
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 1,
+        p_dependencies: &dependency,
+    };
+    let r = vkCreateRenderPass(
+        device,
+        &render_pass_info,
+        std::ptr::null(),
+        &mut h.render_pass,
+    );
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreateRenderPass", r);
+    }
+
+    let framebuffer_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass: h.render_pass,
+        attachment_count: 1,
+        p_attachments: &h.view,
+        width,
+        height,
+        layers: 1,
+    };
+    let r = vkCreateFramebuffer(
+        device,
+        &framebuffer_info,
+        std::ptr::null(),
+        &mut h.framebuffer,
+    );
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreateFramebuffer", r);
+    }
+
+    match create_shader_module(device, VERTEX_SPIRV, "vkCreateShaderModule(vertex)") {
+        Ok(m) => h.vertex_module = m,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    }
+    match create_shader_module(device, FRAGMENT_SPIRV, "vkCreateShaderModule(fragment)") {
+        Ok(m) => h.fragment_module = m,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    }
+
+    let layout_info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 0,
+        p_set_layouts: std::ptr::null(),
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let r = vkCreatePipelineLayout(device, &layout_info, std::ptr::null(), &mut h.layout);
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreatePipelineLayout", r);
+    }
+
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: h.vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: h.fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let vertex_input = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 0,
+        p_vertex_binding_descriptions: std::ptr::null(),
+        vertex_attribute_description_count: 0,
+        p_vertex_attribute_descriptions: std::ptr::null(),
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 0,
+        depth_write_enable: 0,
+        depth_compare_op: 0,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend_attachment = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: 1,
+        p_attachments: &blend_attachment,
+        blend_constants: [0.0; 4],
+    };
+    let pipeline_info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout: h.layout,
+        render_pass: h.render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let r = vkCreateGraphicsPipelines(
+        device,
+        0,
+        1,
+        &pipeline_info,
+        std::ptr::null(),
+        &mut h.pipeline,
+    );
+    if r != VK_SUCCESS {
+        h.destroy(device);
+        return err_at("vkCreateGraphicsPipelines", r);
+    }
+
+    let pixels = match submit_triangle(device, queue, family, &mut h, width, height) {
+        Ok(p) => p,
+        Err(outcome) => {
+            h.destroy(device);
+            return outcome;
+        }
+    };
+    h.destroy(device);
+
+    match verify_triangle_pixels(&pixels, width, height) {
+        Ok((inside, outside, edge)) => {
+            println!(
+                "gpu: triangle frame {}x{} readback ok inside {} outside {} edge {} \
+                 (tri rgba({},{},{},{}) bg rgba({},{},{},{}))",
+                width,
+                height,
+                inside,
+                outside,
+                edge,
+                clear_byte(TRIANGLE_RGBA[0]),
+                clear_byte(TRIANGLE_RGBA[1]),
+                clear_byte(TRIANGLE_RGBA[2]),
+                clear_byte(TRIANGLE_RGBA[3]),
+                clear_byte(CLEAR_RGBA[0]),
+                clear_byte(CLEAR_RGBA[1]),
+                clear_byte(CLEAR_RGBA[2]),
+                clear_byte(CLEAR_RGBA[3])
+            );
+            ProbeOutcome::Ok(ClearFrame {
+                width,
+                height,
+                device_name: name,
+                device_type,
+                api_version,
+                queue_family: family,
+                pixels,
+            })
+        }
+        Err(e) => ProbeOutcome::Err(e),
+    }
+}
+
+unsafe fn submit_triangle(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    h: &mut Handles,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let r = vkCreateCommandPool(device, &pool_info, std::ptr::null(), &mut h.pool);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: h.pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkAllocateCommandBuffers", r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer", r));
+    }
+
+    let render_pass_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: h.render_pass,
+        framebuffer: h.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 1,
+        p_clear_values: CLEAR_RGBA.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &render_pass_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, h.pipeline);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+
+    // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL for copy.
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dst_access_mask: VK_ACCESS_TRANSFER_READ,
+        old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image: h.image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        h.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        h.buffer,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer", r));
+    }
+
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence", r));
+    }
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit", r));
+    }
+    // 10 s fence timeout, same contract as probe.rt: a software
+    // rasteriser drawing one triangle is far inside this; a
+    // hang must fail loudly, not block.
+    let r = vkWaitForFences(device, 1, &fence, 1, 10_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences", r));
+    }
+
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(device, h.buffer_memory, 0, VK_WHOLE_SIZE, 0, &mut mapped);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, h.buffer_memory);
+    Ok(pixels)
+}
