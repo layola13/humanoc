@@ -1,0 +1,736 @@
+// PlayCanvas layer composition organisation, copied from
+// playcanvas/engine (MIT) at c76b6ff:
+//   src/scene/composition/layer-composition.js  _update(),
+//     addRenderAction(), addDummyRenderAction(),
+//     propagateRenderTarget(), push/insert/remove sublayers
+//   src/scene/composition/render-action.js      RenderAction
+//     fields + setupClears()
+//   src/scene/layer.js                          Layer defaults,
+//     sortVisible() modes, _calculateSortDistances()
+//   src/scene/renderer/mesh-instance-sorter.js  MATERIALMESH
+//     key order (material key desc, then mesh id desc; the
+//     radix sort itself is an implementation detail, stability
+//     and final order are the semantics copied here)
+//   src/scene/constants.js                      SORTMODE_*
+//   src/core/sort.js                            camera priority
+//
+// Organisation only: no culling, no GPU work. Render actions
+// produced here feed frame.rt's pass planner. bob status is
+// unchanged: the forward main pass is the only bob-backed pass.
+//
+// Deviations, registered: duplicate sublayer / unknown layer id
+// / duplicate camera id are loud errors (upstream Debug.error /
+// silent); SORTMODE_CUSTOM needs a caller callback and is a loud
+// error here instead of silently doing nothing.
+
+use crate::error::{check_finite, check_finite3, PcError, PcResult};
+use crate::frame::LAYERID_DEPTH;
+
+/// constants.js SORTMODE_*.
+pub const SORTMODE_NONE: i64 = 0;
+pub const SORTMODE_MANUAL: i64 = 1;
+pub const SORTMODE_MATERIALMESH: i64 = 2;
+pub const SORTMODE_BACK2FRONT: i64 = 3;
+pub const SORTMODE_FRONT2BACK: i64 = 4;
+pub const SORTMODE_CUSTOM: i64 = 5;
+
+/// MeshInstance._drawBucket default (mesh-instance.js).
+pub const DRAW_BUCKET_DEFAULT: i64 = 127;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LayerDef {
+    pub id: i64,
+    pub enabled: bool,
+    /// layer.cameras.length > 0: a layer no camera was added to
+    /// never produces render actions upstream.
+    pub has_cameras: bool,
+    pub opaque_sort_mode: i64,
+    pub transparent_sort_mode: i64,
+    pub clear_color_buffer: bool,
+    pub clear_depth_buffer: bool,
+    pub clear_stencil_buffer: bool,
+}
+
+/// Layer constructor defaults: enabled, opaque MATERIALMESH,
+/// transparent BACK2FRONT, no layer clears.
+pub fn default_layer(id: i64) -> LayerDef {
+    LayerDef {
+        id,
+        enabled: true,
+        has_cameras: true,
+        opaque_sort_mode: SORTMODE_MATERIALMESH,
+        transparent_sort_mode: SORTMODE_BACK2FRONT,
+        clear_color_buffer: false,
+        clear_depth_buffer: false,
+        clear_stencil_buffer: false,
+    }
+}
+
+fn check_sort_mode(mode: i64) -> PcResult<()> {
+    if mode >= SORTMODE_NONE && mode <= SORTMODE_CUSTOM {
+        Ok(())
+    } else {
+        Err(PcError::new("unknown sort mode"))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SubLayer {
+    pub layer_id: i64,
+    pub transparent: bool,
+    /// subLayerEnabled[j], ANDed with layer.enabled.
+    pub enabled: bool,
+}
+
+/// LayerComposition sublayer list: each entry is one part
+/// (opaque or transparent) of one layer, in draw order.
+#[derive(Drop, Clone, Debug)]
+pub struct Composition {
+    pub sub_layers: Vec<SubLayer>,
+}
+
+impl Composition {
+    pub fn new() -> Composition {
+        Composition { sub_layers: Vec::new() }
+    }
+
+    fn check_absent(&self, layer_id: i64, transparent: bool) -> PcResult<()> {
+        let mut i = 0;
+        while i < self.sub_layers.len() {
+            let s = self.sub_layers[i];
+            if s.layer_id == layer_id && s.transparent == transparent {
+                return Err(PcError::new("sublayer already added to composition"));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// push(layer): opaque part then transparent part, at end.
+    pub fn push(&mut self, layer_id: i64) -> PcResult<()> {
+        self.check_absent(layer_id, false)?;
+        self.check_absent(layer_id, true)?;
+        self.sub_layers.push(SubLayer { layer_id, transparent: false, enabled: true });
+        self.sub_layers.push(SubLayer { layer_id, transparent: true, enabled: true });
+        Ok(())
+    }
+
+    pub fn push_opaque(&mut self, layer_id: i64) -> PcResult<()> {
+        self.check_absent(layer_id, false)?;
+        self.sub_layers.push(SubLayer { layer_id, transparent: false, enabled: true });
+        Ok(())
+    }
+
+    pub fn push_transparent(&mut self, layer_id: i64) -> PcResult<()> {
+        self.check_absent(layer_id, true)?;
+        self.sub_layers.push(SubLayer { layer_id, transparent: true, enabled: true });
+        Ok(())
+    }
+
+    /// insert(layer, index): both parts at index (opaque first).
+    pub fn insert(&mut self, layer_id: i64, index: usize) -> PcResult<()> {
+        self.check_absent(layer_id, false)?;
+        self.check_absent(layer_id, true)?;
+        if index > self.sub_layers.len() {
+            return Err(PcError::new("composition insert index out of range"));
+        }
+        let mut out: Vec<SubLayer> = Vec::new();
+        let mut i = 0;
+        while i < self.sub_layers.len() {
+            if i == index {
+                out.push(SubLayer { layer_id, transparent: false, enabled: true });
+                out.push(SubLayer { layer_id, transparent: true, enabled: true });
+            }
+            out.push(self.sub_layers[i]);
+            i += 1;
+        }
+        if index == self.sub_layers.len() {
+            out.push(SubLayer { layer_id, transparent: false, enabled: true });
+            out.push(SubLayer { layer_id, transparent: true, enabled: true });
+        }
+        self.sub_layers = out;
+        Ok(())
+    }
+
+    /// remove(layer): both parts; absent layer is a loud error.
+    pub fn remove(&mut self, layer_id: i64) -> PcResult<()> {
+        let mut out: Vec<SubLayer> = Vec::new();
+        let mut found = false;
+        let mut i = 0;
+        while i < self.sub_layers.len() {
+            if self.sub_layers[i].layer_id == layer_id {
+                found = true;
+            } else {
+                out.push(self.sub_layers[i]);
+            }
+            i += 1;
+        }
+        if !found {
+            return Err(PcError::new("composition remove of absent layer"));
+        }
+        self.sub_layers = out;
+        Ok(())
+    }
+
+    /// _opaqueOrder / _transparentOrder lookup; -1 when absent.
+    pub fn order_of(&self, layer_id: i64, transparent: bool) -> i64 {
+        let mut i = 0;
+        while i < self.sub_layers.len() {
+            let s = self.sub_layers[i];
+            if s.layer_id == layer_id && s.transparent == transparent {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct CompCamera {
+    pub id: i64,
+    /// sortPriority: ascending; equal priorities keep input order
+    /// (JS Array.sort is stable).
+    pub priority: f64,
+    pub layers: Vec<i64>,
+    pub clear_color_buffer: bool,
+    pub clear_depth_buffer: bool,
+    pub clear_stencil_buffer: bool,
+    /// Render target id, -1 = none (renders to screen).
+    pub render_target: i64,
+    pub post_effects_enabled: bool,
+    /// disablePostEffectsLayer, default LAYERID_UI upstream;
+    /// -1 = no stop layer.
+    pub disable_post_effects_layer: i64,
+    /// camera.framePasses.length; >0 => dummy action only.
+    pub frame_passes: usize,
+    /// rect / scissorRect, compared for camera stacking.
+    pub rect: (f64, f64, f64, f64),
+    pub scissor_rect: (f64, f64, f64, f64),
+}
+
+/// One RenderAction from composition _update().
+#[derive(Clone, Copy, Debug)]
+pub struct CompAction {
+    pub camera_id: i64,
+    /// -1 for the useCameraPasses dummy action.
+    pub layer_id: i64,
+    pub transparent: bool,
+    pub render_target: i64,
+    pub clear_color: bool,
+    pub clear_depth: bool,
+    pub clear_stencil: bool,
+    pub trigger_postprocess: bool,
+    pub first_camera_use: bool,
+    pub last_camera_use: bool,
+    pub use_camera_passes: bool,
+}
+
+fn find_layer(layers: &Vec<LayerDef>, id: i64) -> PcResult<LayerDef> {
+    let mut i = 0;
+    while i < layers.len() {
+        if layers[i].id == id {
+            return Ok(layers[i]);
+        }
+        i += 1;
+    }
+    Err(PcError::new("composition references unknown layer id"))
+}
+
+fn camera_renders(cam: &CompCamera, layer_id: i64) -> bool {
+    let mut i = 0;
+    while i < cam.layers.len() {
+        if cam.layers[i] == layer_id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// LayerComposition._update(): cameras sorted by priority; per
+/// camera, walk sublayers in composition order and emit an
+/// action for each enabled sublayer the camera renders.
+/// Faithful details: depth layer never takes the camera render
+/// target; after the disablePostEffectsLayer sublayer is seen,
+/// the previous action triggers postprocessing and (when post
+/// effects are on) later actions drop the render target; with
+/// no stop layer the camera's last action triggers it; clears
+/// use camera||layer on the camera's first action or first use
+/// of a (camera, target) pair, layer-only otherwise, and only
+/// when a clear is needed at all; camera stacking propagates a
+/// post-processing camera's target backwards over previous
+/// actions until a target/depth/custom-pass/rect change stops it.
+pub fn build_render_actions(
+    layers: &Vec<LayerDef>,
+    comp: &Composition,
+    cameras: &Vec<CompCamera>,
+) -> PcResult<Vec<CompAction>> {
+    let mut li = 0;
+    while li < layers.len() {
+        check_sort_mode(layers[li].opaque_sort_mode)?;
+        check_sort_mode(layers[li].transparent_sort_mode)?;
+        let mut lj = li + 1;
+        while lj < layers.len() {
+            if layers[lj].id == layers[li].id {
+                return Err(PcError::new("duplicate layer id"));
+            }
+            lj += 1;
+        }
+        li += 1;
+    }
+    // camera order: stable insertion sort by priority ascending
+    let mut order: Vec<usize> = Vec::new();
+    let mut ci = 0;
+    while ci < cameras.len() {
+        check_finite("camera priority", cameras[ci].priority)?;
+        let mut cj = ci + 1;
+        while cj < cameras.len() {
+            if cameras[cj].id == cameras[ci].id {
+                return Err(PcError::new("duplicate camera id"));
+            }
+            cj += 1;
+        }
+        let mut pos = order.len();
+        let mut k = 0;
+        while k < order.len() {
+            if cameras[order[k]].priority > cameras[ci].priority {
+                pos = k;
+                break;
+            }
+            k += 1;
+        }
+        let mut next: Vec<usize> = Vec::new();
+        let mut m = 0;
+        while m < order.len() {
+            if m == pos {
+                next.push(ci);
+            }
+            next.push(order[m]);
+            m += 1;
+        }
+        if pos == order.len() {
+            next.push(ci);
+        }
+        order = next;
+        ci += 1;
+    }
+
+    let mut actions: Vec<CompAction> = Vec::new();
+    let mut oi = 0;
+    while oi < order.len() {
+        let cam = &cameras[order[oi]];
+        if cam.frame_passes > 0 {
+            actions.push(CompAction {
+                camera_id: cam.id,
+                layer_id: -1,
+                transparent: false,
+                render_target: -1,
+                clear_color: false,
+                clear_depth: false,
+                clear_stencil: false,
+                trigger_postprocess: false,
+                first_camera_use: false,
+                last_camera_use: false,
+                use_camera_passes: true,
+            });
+            oi += 1;
+            continue;
+        }
+        let first_index = actions.len();
+        let mut first = true;
+        let mut post_marked = false;
+        let mut si = 0;
+        while si < comp.sub_layers.len() {
+            let sub = comp.sub_layers[si];
+            let layer = find_layer(layers, sub.layer_id)?;
+            if layer.enabled && sub.enabled && layer.has_cameras
+                && camera_renders(cam, layer.id)
+            {
+                if !post_marked && layer.id == cam.disable_post_effects_layer {
+                    post_marked = true;
+                    if actions.len() > first_index {
+                        let last = actions.len() - 1;
+                        actions[last].trigger_postprocess = true;
+                    }
+                }
+                let mut rt = if layer.id != LAYERID_DEPTH {
+                    cam.render_target
+                } else {
+                    -1
+                };
+                // was (camera, rt) used by an earlier action?
+                let mut used = false;
+                let mut ai = actions.len();
+                while ai > 0 {
+                    ai -= 1;
+                    if actions[ai].camera_id == cam.id
+                        && actions[ai].render_target == rt
+                    {
+                        used = true;
+                        break;
+                    }
+                }
+                if post_marked && cam.post_effects_enabled {
+                    rt = -1;
+                }
+                let needs_camera_clear = first || !used;
+                let needs_layer_clear = layer.clear_color_buffer
+                    || layer.clear_depth_buffer
+                    || layer.clear_stencil_buffer;
+                let mut clear_color = false;
+                let mut clear_depth = false;
+                let mut clear_stencil = false;
+                if needs_camera_clear || needs_layer_clear {
+                    // setupClears(cameraOrUndefined, layer)
+                    clear_color = (needs_camera_clear && cam.clear_color_buffer)
+                        || layer.clear_color_buffer;
+                    clear_depth = (needs_camera_clear && cam.clear_depth_buffer)
+                        || layer.clear_depth_buffer;
+                    clear_stencil = (needs_camera_clear && cam.clear_stencil_buffer)
+                        || layer.clear_stencil_buffer;
+                }
+                actions.push(CompAction {
+                    camera_id: cam.id,
+                    layer_id: layer.id,
+                    transparent: sub.transparent,
+                    render_target: rt,
+                    clear_color,
+                    clear_depth,
+                    clear_stencil,
+                    trigger_postprocess: false,
+                    first_camera_use: first,
+                    last_camera_use: false,
+                    use_camera_passes: false,
+                });
+                first = false;
+            }
+            si += 1;
+        }
+        if actions.len() > first_index {
+            let last = actions.len() - 1;
+            actions[last].last_camera_use = true;
+            if !post_marked {
+                actions[last].trigger_postprocess = true;
+            }
+        }
+        // camera stacking: propagateRenderTarget(first_index - 1)
+        if cam.render_target >= 0 && cam.post_effects_enabled && first_index > 0 {
+            let mut a = first_index;
+            while a > 0 {
+                a -= 1;
+                let ra = actions[a];
+                if ra.render_target >= 0 && ra.layer_id != LAYERID_DEPTH {
+                    break;
+                }
+                if ra.layer_id == LAYERID_DEPTH {
+                    continue;
+                }
+                if ra.use_camera_passes {
+                    break;
+                }
+                // rect/scissor of the action's camera must match
+                let mut other: Option<&CompCamera> = None;
+                let mut k = 0;
+                while k < cameras.len() {
+                    if cameras[k].id == ra.camera_id {
+                        other = Some(&cameras[k]);
+                    }
+                    k += 1;
+                }
+                match other {
+                    Some(o) => {
+                        if o.rect != cam.rect || o.scissor_rect != cam.scissor_rect {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                actions[a].render_target = cam.render_target;
+            }
+        }
+        oi += 1;
+    }
+    Ok(actions)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SortItem {
+    pub id: i64,
+    pub draw_order: i64,
+    /// _drawBucket, 0..=255 (floor & 0xff upstream setter).
+    pub draw_bucket: i64,
+    /// aabb.center, for _calculateSortDistances.
+    pub center: (f64, f64, f64),
+    /// _sortKeyForward (material sort key).
+    pub material_key: i64,
+    pub mesh_id: i64,
+}
+
+/// _calculateSortDistances: key = bucket * 1e9 + dot(center -
+/// camPos, camFwd). Bucket dominates distance by design.
+pub fn sort_key_dynamic(
+    item: &SortItem,
+    cam_pos: (f64, f64, f64),
+    cam_fwd: (f64, f64, f64),
+) -> PcResult<f64> {
+    check_finite3("sort item center", item.center)?;
+    check_finite3("camera position", cam_pos)?;
+    check_finite3("camera forward", cam_fwd)?;
+    let bucket = (item.draw_bucket & 0xff) as f64 * 1e9;
+    let z = (item.center.0 - cam_pos.0) * cam_fwd.0
+        + (item.center.1 - cam_pos.1) * cam_fwd.1
+        + (item.center.2 - cam_pos.2) * cam_fwd.2;
+    Ok(bucket + z)
+}
+
+/// Layer.sortVisible ordering for one sublayer list. Stable:
+/// equal keys keep input order (radix sorter and JS sort are
+/// both stable). Returns item ids in draw order.
+pub fn sort_items(
+    mode: i64,
+    items: &Vec<SortItem>,
+    cam_pos: (f64, f64, f64),
+    cam_fwd: (f64, f64, f64),
+) -> PcResult<Vec<i64>> {
+    check_sort_mode(mode)?;
+    if mode == SORTMODE_CUSTOM {
+        return Err(PcError::new(
+            "SORTMODE_CUSTOM needs a caller callback, not copied",
+        ));
+    }
+    // keys per mode, compared ascending; desc modes negate
+    let mut keys: Vec<(f64, f64)> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let it = items[i];
+        let key = if mode == SORTMODE_MANUAL {
+            (it.draw_order as f64, 0.0)
+        } else if mode == SORTMODE_BACK2FRONT {
+            (-sort_key_dynamic(&it, cam_pos, cam_fwd)?, 0.0)
+        } else if mode == SORTMODE_FRONT2BACK {
+            (sort_key_dynamic(&it, cam_pos, cam_fwd)?, 0.0)
+        } else if mode == SORTMODE_MATERIALMESH {
+            // inverted keys upstream: material desc, mesh desc
+            (-(it.material_key as f64), -(it.mesh_id as f64))
+        } else {
+            (0.0, 0.0)
+        };
+        keys.push(key);
+        i += 1;
+    }
+    // stable insertion sort of indices by (key0, key1)
+    let mut idx: Vec<usize> = Vec::new();
+    let mut n = 0;
+    while n < items.len() {
+        let mut pos = idx.len();
+        let mut k = 0;
+        while k < idx.len() {
+            let a = keys[idx[k]];
+            let b = keys[n];
+            if a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) {
+                pos = k;
+                break;
+            }
+            k += 1;
+        }
+        let mut next: Vec<usize> = Vec::new();
+        let mut m = 0;
+        while m < idx.len() {
+            if m == pos {
+                next.push(n);
+            }
+            next.push(idx[m]);
+            m += 1;
+        }
+        if pos == idx.len() {
+            next.push(n);
+        }
+        idx = next;
+        n += 1;
+    }
+    let mut out: Vec<i64> = Vec::new();
+    let mut j = 0;
+    while j < idx.len() {
+        out.push(items[idx[j]].id);
+        j += 1;
+    }
+    Ok(out)
+}
+
+fn cam(id: i64, priority: f64, layers: Vec<i64>) -> CompCamera {
+    CompCamera {
+        id,
+        priority,
+        layers,
+        clear_color_buffer: true,
+        clear_depth_buffer: true,
+        clear_stencil_buffer: true,
+        render_target: -1,
+        post_effects_enabled: false,
+        disable_post_effects_layer: crate::frame::LAYERID_UI,
+        frame_passes: 0,
+        rect: (0.0, 0.0, 1.0, 1.0),
+        scissor_rect: (0.0, 0.0, 1.0, 1.0),
+    }
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    // default composition WORLD,DEPTH,SKYBOX,UI,IMMEDIATE parts
+    let mut layers: Vec<LayerDef> = Vec::new();
+    let mut comp = Composition::new();
+    let ids = [0i64, 1, 2, 4, 3];
+    let mut i = 0;
+    while i < 5 {
+        layers.push(default_layer(ids[i]));
+        comp.push(ids[i])?;
+        i += 1;
+    }
+    if comp.sub_layers.len() != 10 || comp.order_of(4, false) != 6
+        || comp.order_of(3, true) != 9 || comp.order_of(99, false) != -1
+    {
+        return Err(PcError::new("selftest: composition order wrong"));
+    }
+    passed += 1;
+    // duplicate sublayer / absent remove are loud
+    if comp.push(0).is_ok() || comp.push_opaque(1).is_ok() || comp.remove(99).is_ok() {
+        return Err(PcError::new("selftest: composition accepted duplicate/absent"));
+    }
+    passed += 1;
+    // insert + remove roundtrip
+    let mut c2 = Composition::new();
+    c2.push(0)?;
+    c2.push(4)?;
+    c2.insert(2, 2)?;
+    if c2.order_of(2, false) != 2 || c2.order_of(4, true) != 5 {
+        return Err(PcError::new("selftest: composition insert wrong"));
+    }
+    c2.remove(2)?;
+    if c2.sub_layers.len() != 4 || c2.insert(9, 99).is_ok() {
+        return Err(PcError::new("selftest: composition remove/insert-range wrong"));
+    }
+    passed += 1;
+
+    // one camera, default layers: 10 actions, UI stop layer
+    // triggers postprocess on SKYBOX transparent (action 5),
+    // clears only on first action (camera clears, layer none)
+    let mut cams: Vec<CompCamera> = Vec::new();
+    cams.push(cam(1, 0.0, crate::frame::camera_default_layers()));
+    let acts = build_render_actions(&layers, &comp, &cams)?;
+    if acts.len() != 10 || !acts[0].first_camera_use || !acts[9].last_camera_use
+        || !acts[0].clear_color || acts[1].clear_color
+        || !acts[5].trigger_postprocess || acts[9].trigger_postprocess
+        || acts[6].layer_id != 4 || !acts[7].transparent
+    {
+        return Err(PcError::new("selftest: default render actions wrong"));
+    }
+    passed += 1;
+
+    // disabled layer + disabled sublayer + has_cameras=false skip
+    layers[2].enabled = false; // SKYBOX off
+    comp.sub_layers[1].enabled = false; // WORLD transparent off
+    layers[4].has_cameras = false; // IMMEDIATE no cameras
+    let acts2 = build_render_actions(&layers, &comp, &cams)?;
+    // WORLD opaque, DEPTH x2, UI x2 = 5
+    if acts2.len() != 5 || acts2[1].layer_id != 1 || acts2[4].layer_id != 4 {
+        return Err(PcError::new("selftest: disabled sublayer filtering wrong"));
+    }
+    passed += 1;
+    layers[2].enabled = true;
+    comp.sub_layers[1].enabled = true;
+    layers[4].has_cameras = true;
+
+    // priority order + framePasses dummy + depth RT null +
+    // post-marked RT drop
+    let mut post_cam = cam(2, 1.0, crate::frame::camera_default_layers());
+    post_cam.render_target = 7;
+    post_cam.post_effects_enabled = true;
+    let mut dummy_cam = cam(3, -1.0, crate::frame::camera_default_layers());
+    dummy_cam.frame_passes = 2;
+    let mut cams2: Vec<CompCamera> = Vec::new();
+    cams2.push(post_cam);
+    cams2.push(dummy_cam);
+    let acts3 = build_render_actions(&layers, &comp, &cams2)?;
+    // dummy first (priority -1), then 10 actions for cam 2
+    if acts3.len() != 11 || !acts3[0].use_camera_passes || acts3[0].camera_id != 3 {
+        return Err(PcError::new("selftest: priority/dummy action wrong"));
+    }
+    // WORLD opaque RT 7, DEPTH parts RT -1, UI onward RT -1
+    if acts3[1].render_target != 7 || acts3[3].render_target != -1
+        || acts3[4].render_target != -1 || acts3[7].render_target != -1
+        || acts3[9].render_target != -1
+    {
+        return Err(PcError::new("selftest: depth/post RT rules wrong"));
+    }
+    passed += 1;
+
+    // camera stacking: earlier screen camera actions inherit
+    // the post camera's target (same rect), depth skipped
+    let mut base_cam = cam(4, 0.0, crate::frame::camera_default_layers());
+    base_cam.disable_post_effects_layer = -1;
+    let mut stack_cam = cam(5, 1.0, crate::frame::camera_default_layers());
+    stack_cam.render_target = 9;
+    stack_cam.post_effects_enabled = true;
+    let mut cams3: Vec<CompCamera> = Vec::new();
+    cams3.push(base_cam);
+    cams3.push(stack_cam);
+    let acts4 = build_render_actions(&layers, &comp, &cams3)?;
+    if acts4.len() != 20 || acts4[0].render_target != 9
+        || acts4[2].render_target != -1 || acts4[9].render_target != 9
+    {
+        return Err(PcError::new("selftest: camera stacking propagation wrong"));
+    }
+    passed += 1;
+    // rect mismatch stops stacking
+    cams3[1].rect = (0.0, 0.0, 0.5, 1.0);
+    let acts5 = build_render_actions(&layers, &comp, &cams3)?;
+    if acts5[0].render_target != -1 {
+        return Err(PcError::new("selftest: stacking ignored rect mismatch"));
+    }
+    passed += 1;
+
+    // sort modes
+    let mut items: Vec<SortItem> = Vec::new();
+    items.push(SortItem { id: 1, draw_order: 2, draw_bucket: 127,
+        center: (0.0, 0.0, -5.0), material_key: 10, mesh_id: 1 });
+    items.push(SortItem { id: 2, draw_order: 1, draw_bucket: 127,
+        center: (0.0, 0.0, -20.0), material_key: 10, mesh_id: 3 });
+    items.push(SortItem { id: 3, draw_order: 3, draw_bucket: 128,
+        center: (0.0, 0.0, -1.0), material_key: 20, mesh_id: 2 });
+    let pos = (0.0, 0.0, 0.0);
+    let fwd = (0.0, 0.0, -1.0);
+    let manual = sort_items(SORTMODE_MANUAL, &items, pos, fwd)?;
+    let b2f = sort_items(SORTMODE_BACK2FRONT, &items, pos, fwd)?;
+    let f2b = sort_items(SORTMODE_FRONT2BACK, &items, pos, fwd)?;
+    let mm = sort_items(SORTMODE_MATERIALMESH, &items, pos, fwd)?;
+    let none = sort_items(SORTMODE_NONE, &items, pos, fwd)?;
+    // bucket 128 dominates: item3 key largest despite nearest
+    if manual != vec![2, 1, 3] || b2f != vec![3, 2, 1] || f2b != vec![1, 2, 3]
+        || mm != vec![3, 2, 1] || none != vec![1, 2, 3]
+    {
+        return Err(PcError::new("selftest: sort mode order wrong"));
+    }
+    passed += 1;
+    // negative probes: custom, bad mode, NaN center, dup ids
+    items[0].center = (f64::NAN, 0.0, 0.0);
+    if sort_items(SORTMODE_CUSTOM, &items, pos, fwd).is_ok()
+        || sort_items(99, &items, pos, fwd).is_ok()
+        || sort_items(SORTMODE_BACK2FRONT, &items, pos, fwd).is_ok()
+    {
+        return Err(PcError::new("selftest: sort accepted bad input"));
+    }
+    let mut dup_cams: Vec<CompCamera> = Vec::new();
+    dup_cams.push(cam(1, 0.0, crate::frame::camera_default_layers()));
+    dup_cams.push(cam(1, 1.0, crate::frame::camera_default_layers()));
+    let mut bad_layers: Vec<LayerDef> = Vec::new();
+    bad_layers.push(default_layer(0));
+    bad_layers.push(default_layer(0));
+    if build_render_actions(&layers, &comp, &dup_cams).is_ok()
+        || build_render_actions(&bad_layers, &comp, &cams).is_ok()
+    {
+        return Err(PcError::new("selftest: duplicate ids accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}

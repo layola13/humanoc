@@ -112,3 +112,36 @@ PlayCanvas 形态场景映射到 bob/pipe 时对齐 pass 次序与灯光上限�
 文件行数均 ≤1000。接线残余：`tools/build.ml` crate 表与
 `hb_cli selftest` 未加本 crate（本节只许新增 crate+文档），
 协调者接线后自测数并入 hb_cli 口径。
+
+## 深化轮（2026-12-31 线 4 第二节）
+
+对照 `src/scene/composition/`、`src/scene/layer.js`、
+`renderer/{mesh-instance-sorter,shadow-renderer-directional,
+shadow-map-cache}.js`、`src/scene/light.js`、
+`src/scene/graphics/env-lighting.js` 与
+`materials/standard-material{,-options-builder}.js` 新增三模块
+（只改本 crate + 本文；hb_cli 接线已由协调者 cff89fa 落地，
+selftest 数自动并入）：
+
+| hb_pc_renderer | 上游 | 内容 |
+|---|---|---|
+| `layer.rt` | `composition/layer-composition.js` `_update/addRenderAction/propagateRenderTarget`、`render-action.js`、`layer.js`、`mesh-instance-sorter.js`、`core/sort.js` | sublayer 组合（push/insert/remove、重复大声失败）、camera priority 排序、render action 生成（depth 层不吃 RT、disablePostEffectsLayer 触发点与 RT 掉落、camera/layer clear 规则、first/last use、framePasses dummy、camera stacking RT 回溯传播）、五种 sort mode（MANUAL drawOrder、BACK/FRONT2BACK 的 bucket*1e9+zDist、MATERIALMESH material→mesh 双降序、NONE；CUSTOM 需回调大声失败），稳定序 |
+| `shadow.rt` | `shadow-renderer-directional.js`、`shadow-map-cache.js`、`light.js`、`constants.js` SHADOWUPDATE_* | 灯 shadow 默认值（distance 40、resolution 1024、bias -0.0005、cascadeDistribution 0.5）、needsShadowRendering 门控、cascade viewport 表（1 全幅/2 左列/3 加右上/4 象限）、practical split 距离（linear/log 按 distribution 插值，n=3 牛顿立方根）、getCascadeMask（invalidated 全开、null overrides 全开）、directional pass 门控、THISFRAME 一次性消费/脏翻转、ShadowMapCache key（cube-type-resolution）与池复用记账 |
+| `env_planar.rt` | `graphics/env-lighting.js`、`standard-material-options-builder.js`、`standard-material.js`、`constants.js` REFLECTIONSRC_*/CUBEPROJ_* | envAtlas 布局（6 级 mip 链 + 6 级 GGX reflection specularPower 512→1 + lambert ambient rect，尺寸缩放与采样默认 1024/2048）、skybox cubemap/lighting source 尺寸规则、reflection/ambient source 选择优先级（planar > envAtlas+cubeMap HQ > envAtlas > cubeMap > sphereMap > scene HQ/atlas/skybox > none；planar 只替 reflection、ambient 仍走环境、cube refraction 对 planar/none 关闭）、planar map+matrix 配对校验与 mipmaps uniform、cubeMapProjection box 校验 |
+
+bob 状态不变：forward 主 pass 仍是唯一 bob-backed；shadow
+pass、envAtlas 烘焙、planar 镜像 RT 均为 blocked/config-only，
+只给组织/布局/选择语义，不冒充运行。偏差登记：重复 sublayer、
+未知 layer、重复 camera、numCascades∉1..4、split near/far
+非法、distribution∉[0,1]、atlas 非 2 幂、planar 有 map 无
+matrix、投影 box 反转——大声失败（上游多静默/NaN/identity）。
+仍未抄（blocked）：cascade 相机拟合与 caster 裁剪、VSM blur、
+PCSS、culler 视锥裁剪、picker、envAtlas/planar 的 GPU 生成与
+镜像渲染、lights-buffer GPU 布局。
+
+自测：独立 harness（预编译 std `.rti` 根，`rattle build
+--unproved`）`hb_pc_renderer::selftest()` 27→**51 项全过**
+（新增 layer/shadow/env_planar 24 项，含负向探针）。本轮
+hb_cli 全量构建被他线未提交的 `hb_pc_post`（passes.rt 重复
+声明）挡住，非本 crate 问题；本 crate 独立 harness 绿。
+文件行数：layer 736 / shadow 515 / env_planar 450，均 ≤1000。

@@ -1,0 +1,515 @@
+// PlayCanvas shadow organisation, copied from playcanvas/engine
+// (MIT) at c76b6ff:
+//   src/scene/renderer/shadow-renderer-directional.js
+//     generateSplitDistances() (practical split scheme),
+//     getCascadeMask(), getLightRenderPass() gating
+//   src/scene/renderer/shadow-map-cache.js  cache key + pool
+//   src/scene/light.js   directionalCascades viewports, light
+//     shadow defaults, needsShadowRendering(), shadowCascadeCount
+//   src/scene/constants.js  SHADOWUPDATE_*
+//   src/scene/renderer/shadow-renderer-local.js /
+//     render-pass-shadow-*.js: local lights render into the
+//     clustered atlas (atlas.rt) or per-light maps (non-clustered);
+//     only the gating/count semantics are copied here.
+//
+// Organisation only: no shadow-map rendering, no cascade camera
+// fitting, no VSM blur, no PCSS. bob traced evaluates shadows in
+// the whole-scene pass; every shadow pass here stays blocked /
+// config-only, never reported as running (docs/PC_RENDERER.md).
+//
+// Deviations, registered: numCascades outside 1..=4, non-positive
+// or inverted near/far, cascadeDistribution outside [0,1] and
+// unknown update modes are loud errors (upstream clamps/NaNs).
+
+use crate::error::{check_finite, PcError, PcResult};
+use crate::lighting::ShadowType;
+
+/// constants.js SHADOWUPDATE_*.
+pub const SHADOWUPDATE_NONE: i64 = 0;
+pub const SHADOWUPDATE_THISFRAME: i64 = 1;
+pub const SHADOWUPDATE_REALTIME: i64 = 2;
+
+/// Light shadow defaults (light.js constructor).
+pub const SHADOW_DISTANCE_DEFAULT: f64 = 40.0;
+pub const SHADOW_RESOLUTION_DEFAULT: i64 = 1024;
+pub const SHADOW_BIAS_DEFAULT: f64 = -0.0005;
+pub const SHADOW_INTENSITY_DEFAULT: f64 = 1.0;
+pub const NORMAL_OFFSET_BIAS_DEFAULT: f64 = 0.0;
+pub const CASCADE_DISTRIBUTION_DEFAULT: f64 = 0.5;
+pub const SHADOW_SAMPLES_DEFAULT: i64 = 16;
+pub const MAX_CASCADES: i64 = 4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowLight {
+    pub enabled: bool,
+    pub cast_shadows: bool,
+    pub visible_this_frame: bool,
+    pub shadow_update_mode: i64,
+    pub num_cascades: i64,
+    /// _shadowBounds set: single shadow for all cameras,
+    /// shadowCascadeCount collapses to 1.
+    pub has_shadow_bounds: bool,
+    pub cascade_distribution: f64,
+    pub shadow_distance: f64,
+    pub shadow_resolution: i64,
+    pub shadow_bias: f64,
+    pub normal_offset_bias: f64,
+    pub shadow_intensity: f64,
+    pub shadow_type: ShadowType,
+    /// _shadowCascadesInvalidated: recreated map refresh pending.
+    pub cascades_invalidated: bool,
+}
+
+pub fn default_shadow_light() -> ShadowLight {
+    ShadowLight {
+        enabled: true,
+        cast_shadows: false,
+        visible_this_frame: true,
+        shadow_update_mode: SHADOWUPDATE_REALTIME,
+        num_cascades: 1,
+        has_shadow_bounds: false,
+        cascade_distribution: CASCADE_DISTRIBUTION_DEFAULT,
+        shadow_distance: SHADOW_DISTANCE_DEFAULT,
+        shadow_resolution: SHADOW_RESOLUTION_DEFAULT,
+        shadow_bias: SHADOW_BIAS_DEFAULT,
+        normal_offset_bias: NORMAL_OFFSET_BIAS_DEFAULT,
+        shadow_intensity: SHADOW_INTENSITY_DEFAULT,
+        shadow_type: ShadowType::Pcf3_32f,
+        cascades_invalidated: false,
+    }
+}
+
+fn check_light(light: &ShadowLight) -> PcResult<()> {
+    if light.shadow_update_mode < SHADOWUPDATE_NONE
+        || light.shadow_update_mode > SHADOWUPDATE_REALTIME
+    {
+        return Err(PcError::new("unknown shadow update mode"));
+    }
+    if light.num_cascades < 1 || light.num_cascades > MAX_CASCADES {
+        return Err(PcError::new("numCascades outside 1..=4"));
+    }
+    check_finite("cascadeDistribution", light.cascade_distribution)?;
+    if light.cascade_distribution < 0.0 || light.cascade_distribution > 1.0 {
+        return Err(PcError::new("cascadeDistribution outside [0,1]"));
+    }
+    check_finite("shadowDistance", light.shadow_distance)?;
+    check_finite("shadowBias", light.shadow_bias)?;
+    check_finite("normalOffsetBias", light.normal_offset_bias)?;
+    check_finite("shadowIntensity", light.shadow_intensity)?;
+    if light.shadow_resolution <= 0 {
+        return Err(PcError::new("shadowResolution must be positive"));
+    }
+    Ok(())
+}
+
+/// needsShadowRendering(light): enabled && castShadows &&
+/// updateMode != NONE && visibleThisFrame.
+pub fn needs_shadow_rendering(light: &ShadowLight) -> PcResult<bool> {
+    check_light(light)?;
+    Ok(light.enabled && light.cast_shadows
+        && light.shadow_update_mode != SHADOWUPDATE_NONE
+        && light.visible_this_frame)
+}
+
+/// shadowCascadeCount: 1 with shadow bounds, else numCascades.
+pub fn shadow_cascade_count(light: &ShadowLight) -> PcResult<i64> {
+    check_light(light)?;
+    Ok(if light.has_shadow_bounds { 1 } else { light.num_cascades })
+}
+
+/// directionalCascades viewports (x, y, w, h) per cascade count:
+/// 1 = full map; 2 = left column halves; 3 adds top-right;
+/// 4 = quadrants. Order copied exactly (cascade 0 first).
+pub fn cascade_viewports(num_cascades: i64) -> PcResult<Vec<(f64, f64, f64, f64)>> {
+    if num_cascades < 1 || num_cascades > MAX_CASCADES {
+        return Err(PcError::new("numCascades outside 1..=4"));
+    }
+    let mut out: Vec<(f64, f64, f64, f64)> = Vec::new();
+    if num_cascades == 1 {
+        out.push((0.0, 0.0, 1.0, 1.0));
+        return Ok(out);
+    }
+    out.push((0.0, 0.0, 0.5, 0.5));
+    out.push((0.0, 0.5, 0.5, 0.5));
+    if num_cascades >= 3 {
+        out.push((0.5, 0.0, 0.5, 0.5));
+    }
+    if num_cascades >= 4 {
+        out.push((0.5, 0.5, 0.5, 0.5));
+    }
+    Ok(out)
+}
+
+/// (far/near)^(i/n) for i<n<=4 without powf: exact roots via
+/// sqrt (n=2,4) and Newton cube root (n=3).
+fn ratio_pow(ratio: f64, i: i64, n: i64) -> f64 {
+    if i == 0 {
+        return 1.0;
+    }
+    let root = if n == 2 {
+        ratio.sqrt()
+    } else if n == 4 {
+        ratio.sqrt().sqrt()
+    } else if n == 3 {
+        let mut x = ratio.sqrt();
+        if x <= 0.0 {
+            x = 1.0;
+        }
+        let mut k = 0;
+        while k < 40 {
+            x = (2.0 * x + ratio / (x * x)) / 3.0;
+            k += 1;
+        }
+        x
+    } else {
+        ratio
+    };
+    let mut acc = 1.0;
+    let mut k = 0;
+    while k < i {
+        acc *= root;
+        k += 1;
+    }
+    acc
+}
+
+/// generateSplitDistances: array of 4, filled with farDist;
+/// split i (1<=i<numCascades) = lerp(linear, log,
+/// cascadeDistribution) at fraction i/numCascades, where
+/// linear = near + (far-near)*fraction and
+/// log = near * (far/near)^fraction. Caller passes
+/// far = min(camera farClip, shadowDistance) upstream.
+pub fn split_distances(
+    light: &ShadowLight,
+    near_dist: f64,
+    far_dist: f64,
+) -> PcResult<Vec<f64>> {
+    check_light(light)?;
+    check_finite("nearDist", near_dist)?;
+    check_finite("farDist", far_dist)?;
+    if near_dist <= 0.0 || far_dist <= near_dist {
+        return Err(PcError::new("shadow split needs 0 < near < far"));
+    }
+    let n = shadow_cascade_count(light)?;
+    let mut out: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < 4 {
+        out.push(far_dist);
+        i += 1;
+    }
+    let mut c = 1;
+    while c < n {
+        let fraction = c as f64 / n as f64;
+        let linear = near_dist + (far_dist - near_dist) * fraction;
+        let log = near_dist * ratio_pow(far_dist / near_dist, c, n);
+        out[(c - 1) as usize] =
+            linear + (log - linear) * light.cascade_distribution;
+        c += 1;
+    }
+    Ok(out)
+}
+
+/// getCascadeMask: invalidated => all cascades; otherwise bit i
+/// set when shadowUpdateOverrides[i] != NONE. Missing overrides
+/// (None) count as != NONE upstream (undefined !== 0), so every
+/// cascade renders -- copied: pass an empty vec for null.
+pub fn cascade_mask(light: &ShadowLight, overrides: &Vec<i64>) -> PcResult<i64> {
+    check_light(light)?;
+    let n = shadow_cascade_count(light)?;
+    if light.cascades_invalidated {
+        return Ok((1i64 << n) - 1);
+    }
+    let mut mask = 0i64;
+    let mut i = 0;
+    while i < n {
+        let mode = if (i as usize) < overrides.len() {
+            overrides[i as usize]
+        } else {
+            SHADOWUPDATE_REALTIME
+        };
+        if mode < SHADOWUPDATE_NONE || mode > SHADOWUPDATE_REALTIME {
+            return Err(PcError::new("unknown shadow update override"));
+        }
+        if mode != SHADOWUPDATE_NONE {
+            mask |= 1i64 << i;
+        }
+        i += 1;
+    }
+    Ok(mask)
+}
+
+/// Directional pass gating (getLightRenderPass): a pass exists
+/// only when needsShadowRendering and cascadeMask != 0.
+pub fn directional_pass_planned(
+    light: &ShadowLight,
+    overrides: &Vec<i64>,
+) -> PcResult<bool> {
+    if !needs_shadow_rendering(light)? {
+        return Ok(false);
+    }
+    Ok(cascade_mask(light, overrides)? != 0)
+}
+
+/// One-shot consumption (ForwardRenderer cull tail): THISFRAME
+/// drops to NONE after the frame; REALTIME/NONE unchanged.
+/// Several light setters flip NONE back to THISFRAME when a
+/// shadow property changes -- see mark_shadow_dirty.
+pub fn consume_one_shot(mode: i64) -> PcResult<i64> {
+    if mode == SHADOWUPDATE_THISFRAME {
+        Ok(SHADOWUPDATE_NONE)
+    } else if mode == SHADOWUPDATE_NONE || mode == SHADOWUPDATE_REALTIME {
+        Ok(mode)
+    } else {
+        Err(PcError::new("unknown shadow update mode"))
+    }
+}
+
+pub fn mark_shadow_dirty(mode: i64) -> PcResult<i64> {
+    if mode == SHADOWUPDATE_NONE {
+        Ok(SHADOWUPDATE_THISFRAME)
+    } else if mode == SHADOWUPDATE_THISFRAME || mode == SHADOWUPDATE_REALTIME {
+        Ok(mode)
+    } else {
+        Err(PcError::new("unknown shadow update mode"))
+    }
+}
+
+/// ShadowMapCache.getKey: "<isCube>-<shadowType>-<resolution>".
+/// Cube only for omni lights. ShadowType code from lighting.rt.
+pub fn shadow_map_cache_key(
+    is_omni: bool,
+    shadow_type: ShadowType,
+    resolution: i64,
+) -> PcResult<String> {
+    if resolution <= 0 {
+        return Err(PcError::new("shadowResolution must be positive"));
+    }
+    let mut s = crate::error::str_of(if is_omni { "true-" } else { "false-" });
+    s.push_str(&shadow_type.code().to_string());
+    s.push_str("-");
+    s.push_str(&resolution.to_string());
+    Ok(s)
+}
+
+/// ShadowMapCache pool semantics without GPU maps: get pops a
+/// pooled map id for the key or allocates a fresh id (counted);
+/// add returns it. Used upstream for VSM blur scratch and
+/// lightmapper reuse; here it only proves key/pool accounting.
+#[derive(Drop, Clone, Debug)]
+pub struct ShadowMapCache {
+    pub keys: Vec<String>,
+    pub pooled: Vec<Vec<i64>>,
+    pub allocated: i64,
+    pub next_id: i64,
+}
+
+impl ShadowMapCache {
+    pub fn new() -> ShadowMapCache {
+        ShadowMapCache {
+            keys: Vec::new(),
+            pooled: Vec::new(),
+            allocated: 0,
+            next_id: 1,
+        }
+    }
+
+    fn slot(&mut self, key: &str) -> usize {
+        let mut i = 0;
+        while i < self.keys.len() {
+            if self.keys[i].as_str() == key {
+                return i;
+            }
+            i += 1;
+        }
+        self.keys.push(crate::error::str_of(key));
+        self.pooled.push(Vec::new());
+        self.keys.len() - 1
+    }
+
+    pub fn get(&mut self, key: &str) -> i64 {
+        let s = self.slot(key);
+        if self.pooled[s].is_empty() {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.allocated += 1;
+            id
+        } else {
+            let last = self.pooled[s].len() - 1;
+            let id = self.pooled[s][last];
+            let mut kept: Vec<i64> = Vec::new();
+            let mut i = 0;
+            while i < last {
+                kept.push(self.pooled[s][i]);
+                i += 1;
+            }
+            self.pooled[s] = kept;
+            id
+        }
+    }
+
+    pub fn add(&mut self, key: &str, id: i64) {
+        let s = self.slot(key);
+        self.pooled[s].push(id);
+    }
+
+    pub fn clear(&mut self) {
+        self.keys = Vec::new();
+        self.pooled = Vec::new();
+    }
+}
+
+pub fn selftest() -> PcResult<usize> {
+    let mut passed = 0usize;
+    let mut light = default_shadow_light();
+    if light.shadow_distance != 40.0 || light.shadow_resolution != 1024
+        || light.shadow_bias != -0.0005 || light.cascade_distribution != 0.5
+        || light.shadow_update_mode != SHADOWUPDATE_REALTIME
+    {
+        return Err(PcError::new("selftest: shadow defaults wrong"));
+    }
+    passed += 1;
+    // gating truth table
+    if needs_shadow_rendering(&light)? {
+        return Err(PcError::new("selftest: castShadows off still renders"));
+    }
+    light.cast_shadows = true;
+    if !needs_shadow_rendering(&light)? {
+        return Err(PcError::new("selftest: realtime shadow gated off"));
+    }
+    light.shadow_update_mode = SHADOWUPDATE_NONE;
+    if needs_shadow_rendering(&light)? {
+        return Err(PcError::new("selftest: NONE update still renders"));
+    }
+    light.shadow_update_mode = SHADOWUPDATE_THISFRAME;
+    light.visible_this_frame = false;
+    if needs_shadow_rendering(&light)? {
+        return Err(PcError::new("selftest: invisible light renders shadow"));
+    }
+    light.visible_this_frame = true;
+    passed += 1;
+    // viewports
+    let v1 = cascade_viewports(1)?;
+    let v4 = cascade_viewports(4)?;
+    let v2 = cascade_viewports(2)?;
+    if v1.len() != 1 || v1[0] != (0.0, 0.0, 1.0, 1.0)
+        || v2[1] != (0.0, 0.5, 0.5, 0.5)
+        || v4[2] != (0.5, 0.0, 0.5, 0.5) || v4[3] != (0.5, 0.5, 0.5, 0.5)
+        || cascade_viewports(0).is_ok() || cascade_viewports(5).is_ok()
+    {
+        return Err(PcError::new("selftest: cascade viewports wrong"));
+    }
+    passed += 1;
+    // splits: n=1 all far; n=4 dist 0 = linear, dist 1 = log
+    light.num_cascades = 1;
+    let s1 = split_distances(&light, 1.0, 41.0)?;
+    if s1 != vec![41.0, 41.0, 41.0, 41.0] {
+        return Err(PcError::new("selftest: single cascade splits wrong"));
+    }
+    light.num_cascades = 4;
+    light.cascade_distribution = 0.0;
+    let sl = split_distances(&light, 1.0, 41.0)?;
+    if sl[0] != 11.0 || sl[1] != 21.0 || sl[2] != 31.0 || sl[3] != 41.0 {
+        return Err(PcError::new("selftest: linear splits wrong"));
+    }
+    light.cascade_distribution = 1.0;
+    let sg = split_distances(&light, 1.0, 16.0)?;
+    // log splits: 16^.25=2, 16^.5=4, 16^.75=8
+    if (sg[0] - 2.0).abs() > 1e-9 || (sg[1] - 4.0).abs() > 1e-9
+        || (sg[2] - 8.0).abs() > 1e-9 || sg[3] != 16.0
+    {
+        return Err(PcError::new("selftest: log splits wrong"));
+    }
+    light.num_cascades = 3;
+    let s3 = split_distances(&light, 1.0, 27.0)?;
+    if (s3[0] - 3.0).abs() > 1e-6 || (s3[1] - 9.0).abs() > 1e-6 {
+        return Err(PcError::new("selftest: cube-root splits wrong"));
+    }
+    // practical midpoint between linear and log
+    light.num_cascades = 2;
+    light.cascade_distribution = 0.5;
+    let sm = split_distances(&light, 1.0, 100.0)?;
+    if (sm[0] - 30.25).abs() > 1e-9 {
+        return Err(PcError::new("selftest: practical split wrong"));
+    }
+    passed += 1;
+    // cascade count / mask / pass gating
+    light.has_shadow_bounds = true;
+    light.num_cascades = 4;
+    if shadow_cascade_count(&light)? != 1 {
+        return Err(PcError::new("selftest: shadow bounds cascade count wrong"));
+    }
+    light.has_shadow_bounds = false;
+    let none_over: Vec<i64> = Vec::new();
+    if cascade_mask(&light, &none_over)? != 15 {
+        return Err(PcError::new("selftest: null overrides mask wrong"));
+    }
+    let over = vec![SHADOWUPDATE_NONE, SHADOWUPDATE_THISFRAME,
+        SHADOWUPDATE_NONE, SHADOWUPDATE_REALTIME];
+    if cascade_mask(&light, &over)? != 0b1010 {
+        return Err(PcError::new("selftest: override mask wrong"));
+    }
+    light.cascades_invalidated = true;
+    let all_none = vec![0i64, 0, 0, 0];
+    if cascade_mask(&light, &all_none)? != 15
+        || !directional_pass_planned(&light, &all_none)?
+    {
+        return Err(PcError::new("selftest: invalidated mask wrong"));
+    }
+    light.cascades_invalidated = false;
+    if directional_pass_planned(&light, &all_none)? {
+        return Err(PcError::new("selftest: empty mask still plans pass"));
+    }
+    passed += 1;
+    // one-shot consume / dirty flip
+    if consume_one_shot(SHADOWUPDATE_THISFRAME)? != SHADOWUPDATE_NONE
+        || consume_one_shot(SHADOWUPDATE_REALTIME)? != SHADOWUPDATE_REALTIME
+        || mark_shadow_dirty(SHADOWUPDATE_NONE)? != SHADOWUPDATE_THISFRAME
+        || mark_shadow_dirty(SHADOWUPDATE_REALTIME)? != SHADOWUPDATE_REALTIME
+        || consume_one_shot(9).is_ok() || mark_shadow_dirty(-1).is_ok()
+    {
+        return Err(PcError::new("selftest: one-shot transitions wrong"));
+    }
+    passed += 1;
+    // cache key + pool accounting
+    let k1 = shadow_map_cache_key(false, ShadowType::Pcf3_32f, 1024)?;
+    let k2 = shadow_map_cache_key(true, ShadowType::Pcf3_32f, 1024)?;
+    if k1.as_str() == k2.as_str()
+        || shadow_map_cache_key(false, ShadowType::Pcf3_32f, 0).is_ok()
+    {
+        return Err(PcError::new("selftest: cache key wrong"));
+    }
+    let mut cache = ShadowMapCache::new();
+    let a = cache.get(k1.as_str());
+    let b = cache.get(k1.as_str());
+    cache.add(k1.as_str(), a);
+    let c = cache.get(k1.as_str());
+    if a == b || c != a || cache.allocated != 2 {
+        return Err(PcError::new("selftest: cache pool reuse wrong"));
+    }
+    cache.clear();
+    let d = cache.get(k1.as_str());
+    if d == a || cache.allocated != 3 {
+        return Err(PcError::new("selftest: cache clear wrong"));
+    }
+    passed += 1;
+    // negative probes
+    light.num_cascades = 5;
+    if needs_shadow_rendering(&light).is_ok() {
+        return Err(PcError::new("selftest: numCascades 5 accepted"));
+    }
+    light.num_cascades = 2;
+    light.cascade_distribution = 1.5;
+    if split_distances(&light, 1.0, 10.0).is_ok() {
+        return Err(PcError::new("selftest: distribution >1 accepted"));
+    }
+    light.cascade_distribution = 0.5;
+    if split_distances(&light, 10.0, 10.0).is_ok()
+        || split_distances(&light, 0.0, 10.0).is_ok()
+        || split_distances(&light, f64::NAN, 10.0).is_ok()
+        || cascade_mask(&light, &vec![9i64]).is_ok()
+    {
+        return Err(PcError::new("selftest: bad split/mask input accepted"));
+    }
+    passed += 1;
+    Ok(passed)
+}
