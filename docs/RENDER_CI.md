@@ -32,7 +32,9 @@
   不再误报红（报告注明 superseded）。
 - 矩阵：16 分片并行，例名排序后按下标取模分片，
   `fail-fast: false`；单 job 超时 330 分钟，单例视频
-  渲染超时 1800 秒、预览静帧 600 秒，超时按失败登记。
+  渲染超时缺省 1800 秒（注册表例外：scrolling_fog
+  2700 秒、pan_orbit_camera_ortho 3600 秒，见下表与
+  文末线6节）、预览静帧 600 秒，超时按失败登记。
 - 环境：ubuntu-24.04，OCaml 4.14.1（apt ocaml-nox，
   noble 包版本正是 4.14.1-1ubuntu1，装后断言版本；
   ocaml/setup-ocaml@v3 在本仓未把 ocaml 放上 PATH，
@@ -90,7 +92,8 @@
   | ssao / ssr | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无遮蔽/反射面（不 fail-close 但图无主体，preview traced 登记同表） |
   | fog / fog_volumes | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 无 fog inscatter/SSS（fog 类重做 2026-12-30，docs/FOG_CALIBRATION.md 重做节；preview traced 登记同表） |
   | spherical_area_lights | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` 只有针尖高光、无镜面盘（半径递增看不见） |
-  | scrolling_fog | `--fast`（超时治理，见下） | traced `--spp 2` | `--fast` 只有雾消光、无 inscatter；traced spp2 本地实测约 72 秒/帧（spp1 36 秒/帧），150 帧远超单例 1800 秒超时（run 241 rc=124），视频改 `--fast`（本地约 5.4 秒/帧，画质残余登记：柱体过曝、halo 盘可见），预览静帧保持 traced spp2（相似度帧，600 秒超时内） |
+  | scrolling_fog | `--fast` + 视频超时 2700 秒（超时治理，见文末线6节） | traced `--spp 2` | `--fast` 只有雾消光、无 inscatter；traced spp2 本地实测约 72–104 秒/帧（spp1 36 秒/帧），150 帧远超单例超时（run 241/274 rc=124），视频改 `--fast`（治理时本地约 5.4 秒/帧、5 张 alpha 密度切片落地后线6复测 trace 6–11 秒/帧，切片为主成本；画质残余登记：柱体过曝、halo 盘可见），预览静帧保持 traced spp2（相似度帧，600 秒超时内） |
+  | pan_orbit_camera_ortho | `--fast` + 视频超时 3600 秒（超时治理，见文末线6节） | `--fast` | 27 台真 PlaneEngine × 46 图元 = 1243 parts / 7,491,918 tris；本地 2 帧 `--fast` trace 43.3 秒（21.6 秒/帧，共享 CPU）、bvh 17.1 秒、load/verify 约 94 秒/次；run 256 同口径 ok、run 274 rc=124 属临界超时；`--spp 4` 与减至 1 盏 area 灯实测无 trace 收益（drawn 模式），traced 只会更慢；场景与 `--fast` 预览不变，不切真资产阵列，part 合并/抽稀登记残余 |
 | skybox | traced `--no-fast --spp 2` | traced `--spp 2` | `--fast` denoise 在真 Ryfjallet 纹理背景板留暗对角三角（线6 2026-12-31 实测，traced 干净） |
   | pan_orbit_camera_cad / pan_orbit_camera_custom_input_plugin / pan_orbit_camera_minimal | traced `--no-fast --spp 8` | traced `--spp 8` | `--fast` denoise 在 PlaneEngine 叶片留白方块（线7 批3 实测）；minimal `--fast` 金属发动机近黑、env stand-in 需 traced 反弹（线3 2026-12-31 实测注册四处同步） |
   | reflection_probes | traced `--no-fast --spp 4` | traced `--spp 4` | `--fast` 铬球 pale、无真立方反射（线3 2026-12-31 实测注册） |
@@ -799,3 +802,60 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   occlusion_culling declared-components，五例
   转 ok 与 pan_orbit_camera_ortho 超时复核一律
   以其注解为准，未跑完不预先计数。
+
+## 线6 超时治理定版（2026-12-31，pan_orbit_camera_ortho + scrolling_fog）
+
+- 本地复现计时（854×480、Action 同口径
+  `build_example.ml --render --frames 2`，本地共享
+  CPU 约 1.5 核、bob threads=4，绝对值比 Action
+  runner 慢且波动约 2 倍，只作量级与相对对照，
+  150 帧结论仍交 Action、不冒充 verify）：
+  - pan_orbit_camera_ortho `--fast` 2 帧 verify ok
+    （1243 parts / 3 lights，Extract 等价 2505 行）：
+    bob elapsed 160.1 秒，render 行 tris=7,491,918、
+    bvh=17.1 秒、trace=43.3 秒（21.6 秒/帧）、
+    denoise 15ms；elapsed 余量约 94 秒为 1243 个
+    glTF part 的 load/verify 固定成本。根因不是
+    spp/灯光：`--fast --spp 4` trace 42.1 秒、减至
+    1 盏 area 灯 trace 57.2 秒，均无收益（drawn
+    模式 spp 不采样）；成本 = 27 台真 PlaneEngine
+    的三角量 + part 数。run 256 同口径 ok、run 274
+    rc=124 为临界超时（两 run 间该例场景未改），
+    不是新回退、也不是纯抖动可忽略。
+  - scrolling_fog 视频 `--fast` 2 帧 verify ok
+    （11 parts，Extract 等价 31 行）：bob elapsed
+    42.1 秒、trace 20.5 秒（10.3 秒/帧），多次复测
+    trace 6–11 秒/帧；预览 traced `--spp 2` 单帧
+    trace 103.5 秒（preview/logs 实测，600 秒预览
+    超时内），traced 150 帧必然超限、视频 `--fast`
+    治理方向不变。`--fast` 成本主项是 5 张 alpha
+    密度切片：去切片 2 帧 wall 约 28 秒→6 秒，
+    3 切片 trace 10.1 秒、1 切片 7.6 秒（同批对照）；
+    `--spp 1/4/16` 与 bounces=1 实测无收益。
+    切片是相似度帧（traced 预览 90 恰90±5）的
+    构成，不为视频超时删减。
+- 治理（注册表参数，不动场景）：workflow 逐例
+  注册表新增 `video_timeout`（缺省 1800 秒不变，
+  日志首行记录实际值）：pan_orbit_camera_ortho
+  3600 秒、scrolling_fog 2700 秒；其余例超时口径
+  不变，单 job 330 分钟上限不变（两例分属不同
+  分片，增量远小于 job 预算）。同步四处：
+  workflow case、上表、两例 `.humanoc`/`main.rt`
+  头注（scrolling_fog 头注陈旧的「150-frame video
+  spp2」一并改正为 `--fast` 治理口径）；
+  `tools/preview/traced_examples.txt` 不变
+  （scrolling_fog 预览 traced spp2 已登记、
+  ortho 预览 `--fast` 本就不在 traced 注册表）。
+- preview 保质：两例场景参数、预览注册口径
+  （ortho `--fast`、scrolling_fog traced `--spp 2`）
+  与 `preview/png/` 现图均未改，相似度分不变，
+  不重渲、不拿旧图冒充新画面（画面本就未变）。
+- 残余登记（未假修）：ortho 的 part 合并
+  （46 图元跨 27 阵列烘焙）/几何抽稀可降
+  load/verify 与 trace，但涉及真资产材质/纹理
+  复刻与相似度重验，本节未做；scrolling_fog
+  视频 `--fast` 仍只有雾消光、无 inscatter
+  （柱体过曝、halo 盘可见），滚动 offset/
+  raymarch/TAA 仍 blocked。两例 150 帧转 ok
+  待含本治理的完整 Action run 注解确认，
+  不预先计数。

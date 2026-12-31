@@ -331,7 +331,7 @@ ocaml tools/preview/gen_gallery.ml      # 从 examples/ + preview/png 重建画�
 | [spherical_area_lights](../examples/spherical_area_lights/) | 只有针尖高光，无镜面盘（半径递增看不见） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30，镜面盘递增+长春花蓝球）；150 帧视频 verify 交 Action |
 | [fog](../examples/fog/) | 只有雾消光、无 inscatter（台阶近黑、无雾霾） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，角机位+glass orb）；150 帧视频 verify 交 Action |
 | [fog_volumes](../examples/fog_volumes/) | 黑色轮廓光实心兔（无 SSS、无雾 inscatter） | `--spp 2` | traced 854×480 spp16 图已本地重渲（2026-12-30 fog 类重做，SSS 雾兔+黑背景）；150 帧视频 verify 交 Action |
-| [scrolling_fog](../examples/scrolling_fog/) | 只有雾消光、无 inscatter（近黑无雾霾） | `--spp 2` | traced 854×480 spp2 图已本地重渲（2026-12-31 线8 重做后协调收尾补图）；150 帧视频 verify 交 Action，workflow case 同轮补齐 |
+| [scrolling_fog](../examples/scrolling_fog/) | 只有雾消光、无 inscatter（近黑无雾霾） | 预览 `--spp 2`；视频 `--fast` + 超时 2700 秒（线6治理，docs/RENDER_CI.md） | traced 854×480 spp2 图已本地重渲（2026-12-31 线8 重做后协调收尾补图），场景/预览口径未改不重渲；150 帧视频 verify 交 Action |
 | [pan_orbit_camera_cad](../examples/pan_orbit_camera_cad/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
 | [pan_orbit_camera_custom_input_plugin](../examples/pan_orbit_camera_custom_input_plugin/) | `--fast` denoise 叶片白方块 | `--spp 8` | traced spp8 预览（线7 批3）；2026-12-31 协调收尾正式注册四处同步，150 帧视频 verify 交 Action |
 | [pan_orbit_camera_minimal](../examples/pan_orbit_camera_minimal/) | `--fast` 金属发动机近黑（env stand-in 需 traced 反弹） | `--spp 8` | traced spp8 预览（线3 2026-12-31）；150 帧视频 verify 交 Action |
