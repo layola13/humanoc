@@ -1,0 +1,474 @@
+// Pass-level plans for the three focus effects (TAA / bloom /
+// volumetric fog) plus the CameraFrame frame-resource demand,
+// semantic reimplementation from playcanvas/engine (MIT) local
+// ref ~/workspace/refs/playcanvas:
+//   extras/effects/taa/{taa-effect,passes/render-pass-taa}.js
+//   extras/effects/bloom/{bloom-effect,passes/frame-pass-bloom}.js
+//   extras/effects/volumetric-fog/{volumetric-fog-effect,
+//     passes/frame-pass-volumetric-fog}.js
+//   extras/render-passes/{constants,camera-frame}.js
+//   scene/renderer/renderer.js (Halton jitter),
+//   platform/graphics/render-pass.js (floor resize),
+//   extras/render-passes/glsl/downsample-ps.js (soft knee).
+// No upstream code copied; formulas restated as CPU reference
+// math so the GPU/fastpl executor has exact sizes, counts and
+// blend factors to match. fastpl approximation surface only;
+// bob traced remains the sole acceptance truth.
+
+use crate::params::{
+    post_err, CameraFrameConfig, HdrFormat, PostResult, SsaoType,
+};
+
+/// Render-target size in texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Size {
+    pub fn new(width: u32, height: u32) -> PostResult<Size> {
+        if width == 0 || height == 0 {
+            Err(post_err("hb_pc_post: size must be non-zero"))
+        } else {
+            Ok(Size { width, height })
+        }
+    }
+}
+
+/// Upstream RenderPass resize: floor(source * scale) per axis.
+/// A zero result is a loud error here (upstream would hand a
+/// 0-size target to the device; we refuse instead of faking 1).
+pub fn scaled_size(src: Size, scale: f64) -> PostResult<Size> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(post_err("hb_pc_post: scale must be positive"));
+    }
+    let w = (src.width as f64 * scale).floor();
+    let h = (src.height as f64 * scale).floor();
+    if w < 1.0 || h < 1.0 {
+        return Err(post_err("hb_pc_post: scaled size underflows"));
+    }
+    Ok(Size { width: w as u32, height: h as u32 })
+}
+
+/// Scene RT size: output size scaled by renderTargetScale.
+pub fn scene_size(cfg: &CameraFrameConfig, output: Size)
+    -> PostResult<Size>
+{
+    scaled_size(output, cfg.rendering.render_target_scale)
+}
+
+// ------------------------------------------------------------
+// Frame resources (extras/render-passes/constants.js): what the
+// active effects demand from the frame, derived not stored.
+//   depth          taa / dof / ssao-combine / volumetricFog
+//   prepassDepth   ssao-lighting (depth before scene shading)
+//   sceneColorHalf bloom (unless highQuality) / dof
+//   sceneColorGrab rendering.sceneColorMap
+//   sceneTarget    volumetricFog (combine blends into it)
+// ------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameResources {
+    pub depth: bool,
+    pub prepass_depth: bool,
+    pub scene_color_half: bool,
+    pub scene_color_grab: bool,
+    pub scene_target: bool,
+}
+
+pub fn frame_resources(cfg: &CameraFrameConfig) -> FrameResources {
+    if !cfg.enabled {
+        return FrameResources {
+            depth: false,
+            prepass_depth: false,
+            scene_color_half: false,
+            scene_color_grab: false,
+            scene_target: false,
+        };
+    }
+    let ssao = cfg.ssao.active();
+    let ssao_lighting = ssao && cfg.ssao.kind == SsaoType::Lighting;
+    let bloom = cfg.bloom.active(cfg.rendering.hdr_format);
+    let fog = cfg.vol_fog.active(cfg.perspective);
+    FrameResources {
+        depth: cfg.taa.active() || cfg.aux.dof
+            || (ssao && !ssao_lighting) || fog,
+        prepass_depth: ssao_lighting,
+        scene_color_half: (bloom && !cfg.bloom.high_quality)
+            || cfg.aux.dof,
+        scene_color_grab: cfg.rendering.scene_color_map,
+        scene_target: fog,
+    }
+}
+
+/// Camera jitter actually applied: max cameraJitter over the
+/// active effects (camera-frame _applyEffects). Of the modeled
+/// effects only TAA jitters; disabled frame resets it to 0.
+pub fn effective_camera_jitter(cfg: &CameraFrameConfig) -> f64 {
+    if cfg.enabled && cfg.taa.active() {
+        cfg.taa.jitter
+    } else {
+        0.0
+    }
+}
+
+// ------------------------------------------------------------
+// TAA: Halton(2,3) jitter, double-buffered history, resolve
+// blend. Sequence length 128 (long enough for temporal
+// upscaling sample placement), index = renderVersion % 128,
+// entry i is halton(i+1, base).
+// ------------------------------------------------------------
+pub const HALTON_LENGTH: u64 = 128;
+
+pub fn halton(mut index: u64, base: u64) -> f64 {
+    let mut result = 0.0f64;
+    let mut fraction = 1.0f64 / base as f64;
+    while index > 0 {
+        result += (index % base) as f64 * fraction;
+        index /= base;
+        fraction /= base as f64;
+    }
+    result
+}
+
+/// Projection-matrix jitter offset for one frame:
+/// jitter * (offset*2 - 1) / targetSize per axis, added to
+/// projMat[8]/[9] (and the skybox projection) upstream.
+pub fn jitter_offset(
+    render_version: u64,
+    jitter: f64,
+    target: Size,
+) -> (f64, f64) {
+    if jitter <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let i = render_version % HALTON_LENGTH;
+    let ox = halton(i + 1, 2);
+    let oy = halton(i + 1, 3);
+    (
+        jitter * (ox * 2.0 - 1.0) / target.width as f64,
+        jitter * (oy * 2.0 - 1.0) / target.height as f64,
+    )
+}
+
+/// History format: at least half float (small accumulation
+/// steps round away in RG11B10 and history stops converging),
+/// preference [RGBA16F, RGBA32F], else the scene HDR format
+/// as fallback. `renderable` = (rgba16f, rgba32f) device caps.
+pub fn taa_history_format(
+    renderable: (bool, bool),
+    scene_hdr: HdrFormat,
+) -> HdrFormat {
+    if renderable.0 {
+        HdrFormat::Rgba16f
+    } else if renderable.1 {
+        HdrFormat::Rgba32f
+    } else {
+        scene_hdr
+    }
+}
+
+/// Double-buffered history state. Each frame renders into the
+/// other texture than it reads (ping-pong). History size is
+/// the source (scene) size, or the camera target size when
+/// upscaling (samples land inside full-res pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaaHistory {
+    pub write_index: usize,
+    pub size: Size,
+    pub format: HdrFormat,
+    pub frames: u64,
+}
+
+impl TaaHistory {
+    pub fn new(
+        cfg: &CameraFrameConfig,
+        scene: Size,
+        target: Size,
+        renderable: (bool, bool),
+    ) -> TaaHistory {
+        TaaHistory {
+            write_index: 0,
+            size: if cfg.taa.upscale { target } else { scene },
+            format: taa_history_format(
+                renderable, cfg.rendering.hdr_format),
+            frames: 0,
+        }
+    }
+
+    pub fn read_index(&self) -> usize {
+        1 - self.write_index
+    }
+
+    /// Advance one frame: swap write/read, return
+    /// (write_index, read_index) for this frame's resolve.
+    pub fn advance(&mut self) -> (usize, usize) {
+        self.write_index = 1 - self.write_index;
+        self.frames += 1;
+        (self.write_index, self.read_index())
+    }
+}
+
+/// Resolve blend factor (weight of the current frame):
+/// base 0.05, or 0.1 * currentWeight when upscaling (weight
+/// of the nearest current texel); ramps toward 0.5 as the
+/// reprojected history motion reaches 32 history pixels;
+/// history UV outside [0,1] takes the current frame fully.
+/// History is neighborhood-clamped (3x3, premultiplied) and
+/// mixed in reversible-tonemap space at display exposure —
+/// the clamp/mix math is the executor's, the factor is here.
+pub fn taa_blend_factor(
+    upscale: bool,
+    current_weight: f64,
+    motion_history_px: f64,
+    history_uv_inside: bool,
+) -> f64 {
+    if !history_uv_inside {
+        return 1.0;
+    }
+    let base = if upscale {
+        0.1 * current_weight.clamp(0.0, 1.0)
+    } else {
+        0.05
+    };
+    let t = (motion_history_px / 32.0).clamp(0.0, 1.0);
+    base + (base.max(0.5) - base) * t
+}
+
+/// 3x3 neighborhood clamp of premultiplied history color.
+pub fn clamp_history(
+    history_premul: (f64, f64, f64),
+    lo: (f64, f64, f64),
+    hi: (f64, f64, f64),
+) -> (f64, f64, f64) {
+    (
+        history_premul.0.clamp(lo.0, hi.0),
+        history_premul.1.clamp(lo.1, hi.1),
+        history_premul.2.clamp(lo.2, hi.2),
+    )
+}
+
+// ------------------------------------------------------------
+// Bloom: progressive downsample chain + additive upsample.
+// Source is sceneColorHalf, or the full scene with
+// highQuality (then blurLevel+1 keeps the on-screen blur
+// size, first downsample removes invalid/negative pixels,
+// and no half resource is required). Levels =
+// clamp(floor(log2(min(srcW,srcH))), 1, blurLevel): once the
+// blur matches the target size further passes are skipped.
+// Down passes = levels (each half the previous, floor),
+// up passes = levels-1 additive into the next-larger level.
+// Soft-knee prefilter (threshold>0) is a variant of the
+// FIRST downsample only — the earliest bloom-only pass; the
+// shared half scene must stay clean for DoF. Switching the
+// prefilter on/off or changing the level count rebuilds.
+// ------------------------------------------------------------
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct BloomPlan {
+    pub source: Size,
+    pub high_quality: bool,
+    pub effective_blur_level: u32,
+    pub levels: u32,
+    /// Size of each downsample level, largest first.
+    pub level_sizes: Vec<Size>,
+    pub down_passes: u32,
+    pub up_passes: u32,
+    pub prefilter: bool,
+    pub knee: f64,
+    pub remove_invalid: bool,
+}
+
+fn floor_log2(mut v: u32) -> u32 {
+    let mut n = 0u32;
+    while v > 1 {
+        v /= 2;
+        n += 1;
+    }
+    n
+}
+
+pub fn bloom_plan(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+) -> PostResult<Option<BloomPlan>> {
+    cfg.validate()?;
+    if !cfg.enabled || !cfg.bloom.active(cfg.rendering.hdr_format) {
+        return Ok(None);
+    }
+    let hq = cfg.bloom.high_quality;
+    let source = if hq { scene } else { scaled_size(scene, 0.5)? };
+    let effective = if hq {
+        cfg.bloom.blur_level + 1
+    } else {
+        cfg.bloom.blur_level
+    };
+    let max_levels = floor_log2(source.width.min(source.height));
+    let levels = max_levels.clamp(1, effective);
+    let mut level_sizes: Vec<Size> = Vec::new();
+    let mut cur = source;
+    let mut i = 0u32;
+    while i < levels {
+        cur = scaled_size(cur, 0.5)?;
+        level_sizes.push(cur);
+        i += 1;
+    }
+    Ok(Some(BloomPlan {
+        source,
+        high_quality: hq,
+        effective_blur_level: effective,
+        levels,
+        level_sizes,
+        down_passes: levels,
+        up_passes: levels - 1,
+        prefilter: cfg.bloom.threshold > 0.0,
+        knee: cfg.bloom.threshold * 0.5,
+        remove_invalid: hq,
+    }))
+}
+
+/// Rebuild trigger: level count or prefilter on/off changed
+/// (threshold value alone only updates uniforms upstream).
+pub fn bloom_needs_rebuild(old: &BloomPlan, new: &BloomPlan) -> bool {
+    old.levels != new.levels || old.prefilter != new.prefilter
+        || old.high_quality != new.high_quality
+}
+
+/// Soft-knee high-pass scale for one filtered texel:
+/// luminance = max channel; quadratic knee of threshold/2
+/// below the threshold. threshold 0 = whole scene blooms
+/// (physical default), scale 1.
+pub fn bloom_prefilter_scale(
+    rgb: (f64, f64, f64),
+    threshold: f64,
+) -> f64 {
+    if threshold <= 0.0 {
+        return 1.0;
+    }
+    let knee = threshold * 0.5;
+    let lum = rgb.0.max(rgb.1).max(rgb.2);
+    let soft = (lum - threshold + knee).clamp(0.0, 2.0 * knee);
+    let soft = soft * soft / (4.0 * knee + 1e-4);
+    ((soft.max(lum - threshold)) / lum.max(1e-4)).clamp(0.0, 1.0)
+}
+
+// ------------------------------------------------------------
+// Volumetric fog three passes (postScene, one frame pass):
+//   1. main raymarch — ALWAYS runs when the effect is active
+//      (ambient-only when no directional light), fullscreen
+//      quad into the scale-size fog texture, cleared to
+//      (0,0,0,1): rgb = inscatter, a = transmittance.
+//      Format preference [RGBA16F, RGBA32F], RGBA8 fallback.
+//   2. local raymarch — one screen-bounds quad per clustered
+//      omni/spot light into the SAME texture, additive
+//      ONE/ONE for rgb, alpha blend ZERO/ONE so the main
+//      pass transmittance is preserved untouched.
+//   3. combine — full scene res, depth-aware upsample,
+//      blend ONE/SRC_ALPHA rgb + ZERO/ONE alpha:
+//      scene.rgb * fog.a + fog.rgb, scene alpha preserved.
+// Noise offset cycles frameIndex(16) * 0.618034 only when
+// TAA is enabled (temporal dither resolved by TAA), else 0;
+// the local pass shares the main pass offset.
+// ------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendMode {
+    /// Main march writes/clears the fog texture.
+    ReplaceClearAlphaOne,
+    /// Local: rgb += inscatter, alpha preserved.
+    AdditiveRgbPreserveAlpha,
+    /// Combine: scene = fog.rgb + scene * fog.a.
+    SceneTimesTransmittancePlusInscatter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogPassPlan {
+    pub name: &'static str,
+    pub size: Size,
+    pub blend: BlendMode,
+    pub steps: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct FogPlan {
+    pub fog_size: Size,
+    pub format: HdrFormat,
+    pub passes: Vec<FogPassPlan>,
+    pub noise_offset: f64,
+    pub temporal_dither: bool,
+}
+
+pub fn fog_format(renderable: (bool, bool)) -> HdrFormat {
+    if renderable.0 {
+        HdrFormat::Rgba16f
+    } else if renderable.1 {
+        HdrFormat::Rgba32f
+    } else {
+        HdrFormat::Rgba8
+    }
+}
+
+/// Noise offset for a frame: (frame % 16) * 0.618034 when
+/// TAA temporally resolves the fog, else 0.
+pub fn fog_noise_offset(frame_index: u64, taa_enabled: bool) -> f64 {
+    if taa_enabled {
+        (frame_index % 16) as f64 * 0.618034
+    } else {
+        0.0
+    }
+}
+
+pub fn fog_plan(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+    renderable: (bool, bool),
+    frame_index: u64,
+) -> PostResult<Option<FogPlan>> {
+    cfg.validate()?;
+    if !cfg.enabled || !cfg.vol_fog.active(cfg.perspective) {
+        return Ok(None);
+    }
+    let fog_size = scaled_size(scene, cfg.vol_fog.scale)?;
+    let mut passes: Vec<FogPassPlan> = Vec::new();
+    // main always: ambient + transmittance even with no
+    // directional light (local-only fog still needs alpha).
+    passes.push(FogPassPlan {
+        name: "volFogMain",
+        size: fog_size,
+        blend: BlendMode::ReplaceClearAlphaOne,
+        steps: cfg.vol_fog.steps,
+    });
+    if cfg.vol_fog.local_pass_active() {
+        passes.push(FogPassPlan {
+            name: "volFogLocal",
+            size: fog_size,
+            blend: BlendMode::AdditiveRgbPreserveAlpha,
+            steps: cfg.vol_fog.local_steps,
+        });
+    }
+    passes.push(FogPassPlan {
+        name: "volFogCombine",
+        size: scene,
+        blend: BlendMode::SceneTimesTransmittancePlusInscatter,
+        steps: 0,
+    });
+    let dither = cfg.taa.enabled;
+    Ok(Some(FogPlan {
+        fog_size,
+        format: fog_format(renderable),
+        passes,
+        noise_offset: fog_noise_offset(frame_index, dither),
+        temporal_dither: dither,
+    }))
+}
+
+/// Combine reference math for one pixel.
+pub fn fog_combine(
+    scene_rgb: (f64, f64, f64),
+    fog_rgb: (f64, f64, f64),
+    transmittance: f64,
+) -> (f64, f64, f64) {
+    (
+        fog_rgb.0 + scene_rgb.0 * transmittance,
+        fog_rgb.1 + scene_rgb.1 * transmittance,
+        fog_rgb.2 + scene_rgb.2 * transmittance,
+    )
+}
