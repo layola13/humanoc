@@ -10,17 +10,13 @@
    (x,y,z)->(x,-z,y), camera/light scene (1.8,-1.8,1.8).
    This script also writes generate_custom_mesh.humanoc
    (bloom_3d precedent).
-   Approximations / blocked (also in the .humanoc header):
-   - UV ATTRIBUTE + TEXTURE: tools/glb.ml writes position/
-     normal only and bob project form has no base_color_
-     texture/sampler surface, so ATTRIBUTE_UV_0 and the
-     array_texture.png sampling are BLOCKED, not faked. The
-     initial UV state is baked into geometry instead: each
-     face carries a 4x4 tile grid coloured by bilinearly
-     sampling the upstream UVs (v<0.2 grass, v 0.2..0.25
-     grass/dirt edge, v>0.25 dirt), tiles slightly proud of
-     the exact custom-mesh cube beneath. Exact texture
-     artwork is approximated by shaded grass/dirt tiles.
+   Asset audit B (2026-12-31): array_texture.png is the
+   TRUE upstream texture (pinned fetch size+md5, never
+   committed; CREDITS.md no independent line, bevy
+   MIT/Apache) sampled uv=true on the exact custom mesh
+   with verbatim ATTRIBUTE_UV_0 (local UV GLB writer
+   below; tools/glb.ml has no TEXCOORD_0). The 4x4
+   grass/dirt tile bake is retired.
    - Space UV toggle (v += 0.5 sand+water half), X/Y/Z rotate
      keys, R reset, controls text: static initial state;
      UI excluded per AGENTS.md.
@@ -31,8 +27,8 @@
    run with cwd = this directory:
      (cd examples/generate_custom_mesh && ocaml gen.ml)
    Generated .glb parts are gitignored, regenerated every render. *)
-#use "../../tools/glb.ml";;
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 type v3 = float * float * float
 
@@ -84,30 +80,6 @@ let indices =
     (8, 11, 9); (9, 11, 10); (12, 13, 15); (13, 14, 15);
     (16, 19, 17); (17, 19, 18); (20, 21, 23); (21, 22, 23) ]
 
-let face_tags = [| "top"; "bottom"; "right"; "left"; "back"; "forward" |]
-
-let pi = acos (-1.)
-
-(* Deterministic shade hash (splitmix64, bloom precedent). *)
-let shade_hash face i j =
-  let open Int64 in
-  let seed = (face * 16) + (i * 4) + j in
-  let h = ref (add (mul (of_int seed) 0x9E3779B97F4A7C15L) 777001L) in
-  h := mul (logxor !h (shift_right_logical !h 30)) 0xBF58476D1CE4E5B9L;
-  h := mul (logxor !h (shift_right_logical !h 27)) 0x94D049BB133111EBL;
-  h := logxor !h (shift_right_logical !h 31);
-  float_of_int (to_int (logand !h 0xffL)) /. 255.
-
-(* Tile colour from sampled upstream v coordinate: the upper
-   texture half is dirt+grass (grass band at small v). *)
-let tile_colour v shade =
-  if v < 0.2 then
-    (0.16 +. (0.12 *. shade), 0.48 +. (0.22 *. shade), 0.14 +. (0.08 *. shade))
-  else if v < 0.25 then
-    (0.35 +. (0.15 *. shade), 0.42 +. (0.12 *. shade), 0.16)
-  else
-    (0.42 +. (0.2 *. shade), 0.28 +. (0.13 *. shade), 0.16 +. (0.07 *. shade))
-
 let header = {|
 # Bevy examples/3d/generate_custom_mesh.rs semantic copy
 # (MIT/Apache bevy): hand-built cube, 24 verts/4 per face,
@@ -118,12 +90,11 @@ let header = {|
 # Bevy Y-up -> bob Z-up: (x,y,z)->(x,-z,y); camera/light
 # (1.8,-1.8,1.8). Position/normal/index arrays copied
 # verbatim in gen.ml; cube.glb is that exact mesh.
-# Approximations / blocked (preset+colour project form):
-# - ATTRIBUTE_UV_0 + array_texture sampling: BLOCKED (glb
-#   writer has no UVs, project form no texture surface).
-#   Initial UV state baked as geometry: 4x4 tiles/face
-#   coloured by bilinear upstream-UV sampling (grass v<0.2,
-#   edge 0.2..0.25, dirt v>0.25), slightly proud of cube.
+# Asset audit B (2026-12-31): array_texture.png TRUE
+# texture (pinned fetch size+md5, never committed;
+# CREDITS.md no line, bevy MIT/Apache) uv=true on the
+# exact mesh with verbatim ATTRIBUTE_UV_0; tile bake
+# retired.
 # - Space UV toggle to sand+water half, X/Y/Z rotate, R
 #   reset, controls text: static initial state, UI excluded.
 # - clear colour -> dark backdrop sphere; weak area fill =
@@ -144,53 +115,98 @@ light=point:1.8,-1.8,1.8:1,1,1:250:0
 light=area:0,-5,5:0,0,0:1,0.98,0.94:150:8,5
 background=0.169,0.173,0.184:2.5
 exposure=0.3
-part=cube:cube.glb:matte:0.4,0.27,0.16
+part=cube:cube.glb:matte:1,1,1
+texture=cube;file=array_texture.png;tscale=1;uv=true
 |}
 
+
+(* Local UV GLB writer (tools/glb.ml has no TEXCOORD_0):
+   same layout as Glb.write plus a VEC2 uv accessor; scene
+   Z-up -> glTF Y-up (x,z,-y), uv verbatim upstream. *)
+let write_uv_glb path =
+  let add_f32 buf v =
+    let bits = Int32.bits_of_float v in
+    for i = 0 to 3 do
+      Buffer.add_char buf
+        (Char.chr
+           (Int32.to_int
+              (Int32.logand (Int32.shift_right_logical bits (8 * i))
+                 0xffl)))
+    done in
+  let add_u32 buf v =
+    for i = 0 to 3 do
+      Buffer.add_char buf (Char.chr ((v lsr (8 * i)) land 0xff))
+    done in
+  let pad4 buf byte =
+    while Buffer.length buf mod 4 <> 0 do Buffer.add_char buf byte done in
+  let to_gltf (x, y, z) = (x, z, -.y) in
+  let bin = Buffer.create 1024 in
+  Array.iter
+    (fun p ->
+       let (x, y, z) = to_gltf (to_scene p) in
+       add_f32 bin x; add_f32 bin y; add_f32 bin z)
+    positions;
+  let pos_len = Buffer.length bin in
+  Array.iter
+    (fun p ->
+       let (x, y, z) = to_gltf (to_scene p) in
+       add_f32 bin x; add_f32 bin y; add_f32 bin z)
+    normals;
+  let norm_len = Buffer.length bin - pos_len in
+  Array.iter (fun (u, v) -> add_f32 bin u; add_f32 bin v) uvs;
+  let uv_len = Buffer.length bin - pos_len - norm_len in
+  List.iter
+    (fun (a, b, c) -> add_u32 bin a; add_u32 bin b; add_u32 bin c)
+    indices;
+  let idx_len = Buffer.length bin - pos_len - norm_len - uv_len in
+  pad4 bin '\000';
+  let bin_len = Buffer.length bin in
+  let json =
+    Printf.sprintf
+      "{\"asset\":{\"version\":\"2.0\",\"generator\":\"humanoc \
+       generate_custom_mesh gen\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\
+       \"nodes\":[{\"name\":\"cube\",\"mesh\":0}],\"meshes\":[{\"name\":\"cube\",\
+       \"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\
+       \"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"materials\":\
+       [{\"name\":\"default\",\"pbrMetallicRoughness\":{\"baseColorFactor\":\
+       [1,1,1,1],\"metallicFactor\":0,\"roughnessFactor\":0.5}}],\
+       \"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":24,\
+       \"type\":\"VEC3\",\"min\":[-0.5,-0.5,-0.5],\"max\":[0.5,0.5,0.5]},\
+       {\"bufferView\":1,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},\
+       {\"bufferView\":2,\"componentType\":5126,\"count\":24,\"type\":\"VEC2\"},\
+       {\"bufferView\":3,\"componentType\":5125,\"count\":36,\"type\":\"SCALAR\"}],\
+       \"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":%d,\
+       \"target\":34962},{\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d,\
+       \"target\":34962},{\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d,\
+       \"target\":34962},{\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d,\
+       \"target\":34963}],\"buffers\":[{\"byteLength\":%d}]}"
+      pos_len pos_len norm_len (pos_len + norm_len) uv_len
+      (pos_len + norm_len + uv_len) idx_len bin_len in
+  let json_buf = Buffer.create (String.length json + 4) in
+  Buffer.add_string json_buf json;
+  pad4 json_buf ' ';
+  let total = 12 + 8 + Buffer.length json_buf + 8 + bin_len in
+  let out = Buffer.create total in
+  Buffer.add_string out "glTF";
+  add_u32 out 2;
+  add_u32 out total;
+  add_u32 out (Buffer.length json_buf);
+  Buffer.add_string out "JSON";
+  Buffer.add_buffer out json_buf;
+  add_u32 out bin_len;
+  Buffer.add_string out "BIN\000";
+  Buffer.add_buffer out bin;
+  let oc = open_out_bin path in
+  output_string oc (Buffer.contents out);
+  close_out oc
+
 let () =
-  (* The exact upstream custom mesh. *)
-  let verts =
-    Array.to_list
-      (Array.mapi
-         (fun i p -> (to_scene p, to_scene normals.(i)))
-         positions) in
-  Glb.write "cube.glb" verts indices;
+  Bevy_asset.fetch "assets/textures"
+    [ ("array_texture.png", 470956,
+       "b7174c1b3782c0a780916e10dabde490") ];
+  write_uv_glb "cube.glb";
   Hb_geometry.sphere_scene "backdrop.glb" (0., 0., 0.) 12. 24 16;
   let oc = open_out "generate_custom_mesh.humanoc" in
   output_string oc (String.sub header 1 (String.length header - 1));
-  let count = ref 0 in
-  for face = 0 to 5 do
-    let b = 4 * face in
-    (* Face corners in upstream vertex order; bilinear patch
-       over (s,t) in [0,1]^2 through corners 0,1,3,2. *)
-    let corner k = to_scene positions.(b + k) in
-    let w = to_scene normals.(b) in
-    let u = norm (sub (corner 1) (corner 0)) in
-    let v = cross w u in
-    for i = 0 to 3 do
-      for j = 0 to 3 do
-        let s = (float_of_int i +. 0.5) /. 4. in
-        let t = (float_of_int j +. 0.5) /. 4. in
-        let lerp a b f = add a (scale f (sub b a)) in
-        let centre =
-          lerp (lerp (corner 0) (corner 1) s)
-            (lerp (corner 3) (corner 2) s) t in
-        let centre = add centre (scale 0.012 w) in
-        let uv_lerp (u0, v0) (u1, v1) f =
-          (u0 +. (f *. (u1 -. u0)), v0 +. (f *. (v1 -. v0))) in
-        let (_, vv) =
-          uv_lerp (uv_lerp uvs.(b) uvs.(b + 1) s)
-            (uv_lerp uvs.(b + 3) uvs.(b + 2) s) t in
-        let name =
-          Printf.sprintf "tile_%s_%d_%d" face_tags.(face) i j in
-        Hb_geometry.obox_scene (name ^ ".glb") centre (u, v, w)
-          (0.118, 0.118, 0.012);
-        let (r, g, bl) = tile_colour vv (shade_hash face i j) in
-        Printf.fprintf oc "part=%s:%s.glb:matte:%.3f,%.3f,%.3f\n"
-          name name r g bl;
-        incr count
-      done
-    done
-  done;
   close_out oc;
-  Printf.printf "generate_custom_mesh: cube + backdrop + %d tiles\n" !count
+  print_endline "generate_custom_mesh: exact UV cube + backdrop written"
