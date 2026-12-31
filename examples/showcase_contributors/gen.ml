@@ -7,17 +7,26 @@
    rotation -dir*5, bounce height 0.4..1.0 of (window_h-150),
    sprite branding/icon.png, fallback list ["Carter Anderson",
    "And Many More"] cycled to 1000. humanoc form: 24 bevy-balls
-   (spheres d=0.75, /100 scale, arena 12.8x7.2) with seeded
-   positions/hues, one selected bright ball in front, each ball
-   on a long-arm bone swinging (bounce approximation; no
-   translation/gravity surface, all swings share clip phase).
+   (arena 12.8x7.2) with seeded positions/hues, one
+   selected bright ball in front, each on a long-arm bone
+   swinging (bounce approximation; no translation/gravity
+   surface, all swings share clip phase). Similarity redo
+   (2026-12-31 line8): sphere+beak proxies replaced by the
+   TRUE branding/icon.png (pinned fetch, never committed;
+   billboard precedent) alpha cards tinted by the upstream
+   SELECTED/DESELECTED hsl colour (part colour multiplies
+   texture, probe-verified) + emissive lift (sprite is
+   unlit upstream); card 0.95 (sprite 75px/720 at the
+   closer camera), label moved top-left as upstream UI.
    Parts are GLB via tools/hb_geometry.ml (hb_geometry), gitignored.
-   EXCLUDED (registered): "Contributor showcase" Text UI with
-   name/commit count, icon.png sprite texture (2D).
+   EXCLUDED (registered): "Contributor showcase" Text UI
+   chrome (name shown as stroke label); bob uv=true
+   mirrors the bird horizontally (billboard residual).
    BLOCKED: git-log contributor list, gravity/collision/selection
    runtime, sprite flip/rotation -- frozen seeded frame. *)
 #use "../../tools/hb_geometry.ml";;
 #use "../../tools/stroke_scene.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -99,17 +108,17 @@ let write_mesh file m =
 
 (* ---- project assembly ---- *)
 let parts = ref []
-let part name mat (r, g, b) bone =
+let part ?emission name mat (r, g, b) bone =
   let count =
     try List.assoc name !split_registry with Not_found -> 1 in
   if count = 0 then
     failwith ("part " ^ name ^ ": zero pieces, no GLB generated");
   if count = 1 then
-    parts := (name, mat, r, g, b, bone) :: !parts
+    parts := (name, mat, r, g, b, bone, emission) :: !parts
   else
     for i = count - 1 downto 0 do
-      parts := (Printf.sprintf "%s_%03d" name i, mat, r, g, b, bone)
-        :: !parts
+      parts := (Printf.sprintf "%s_%03d" name i, mat, r, g, b, bone,
+                emission) :: !parts
     done
 
 let hsl h s l =
@@ -143,14 +152,18 @@ let rand_int bound = int_of_float (float bound *. rand01 ())
 
 let project_header = {|
 # Bevy examples/showcase/contributors.rs (MIT/Apache
-# upstream), humanoc form: 24 bouncy bevy-balls d=0.75
-# (SPRITE_SIZE 75, /100) in a 12.8x7.2 arena, seeded
-# positions, per-ball hue, deselected hsl(h,0.3,0.2), one
-# selected hsl(h,0.9,0.7) ball in front (z-offset 100
-# upstream). Long-arm bone swings approximate the bounce
-# (GRAVITY 982.1 upstream; no translation surface).
+# upstream), humanoc form: 24 bouncy bevy-balls in a
+# 12.8x7.2 arena, seeded positions, per-ball hue,
+# deselected hsl(h,0.3,0.2), one selected hsl(h,0.9,0.7)
+# ball in front (z-offset 100 upstream). Long-arm bone
+# swings approximate the bounce (GRAVITY 982.1 upstream;
+# no translation surface). Similarity redo (2026-12-31
+# line8): true branding/icon.png alpha cards (pinned
+# fetch, never committed) tinted by the hsl colour +
+# emissive lift replace sphere proxies; label top-left.
 # gen.ml writes this file; GLB parts generated, gitignored.
-# EXCLUDED: contributor name/commit Text UI, icon sprite.
+# EXCLUDED: "Contributor showcase" Text UI chrome;
+# bob uv=true mirrors the bird (billboard residual).
 # BLOCKED: git-log list, gravity/collision/selection
 # runtime (3 s showcase timer), sprite flip/rotation.
 # Regenerate: (cd examples/showcase_contributors && ocaml gen.ml)
@@ -170,14 +183,16 @@ let () =
     let selected = k = 0 in
     let y = if selected then -0.7 else rand_float 0.8 -. 0.4 in
     let name = Printf.sprintf "ball_%02d" k in
-    let m = new_mesh () in
-    add_ellipsoid m (x, y, z) (0.375, 0.375, 0.375);
-    (* bevy-ball beak nub so the sphere reads as the logo bird *)
-    add_ellipsoid m (x +. 0.34, y -. 0.1, z +. 0.08) (0.16, 0.12, 0.1);
-    write_mesh (name ^ ".glb") m;
+    (* true icon.png alpha card; 180 deg about depth axis
+       cancels bob uv=true vertical flip (mirror residual) *)
+    Hb_geometry.obox_scene (name ^ ".glb") (x, y, z)
+      ((-1., 0., 0.), (0., 0., -1.), (0., -1., 0.))
+      (0.475, 0.475, 0.02);
+    remove_stale_split name 0;
     let color =
       if selected then hsl hue 0.9 0.7 else hsl hue 0.3 0.2 in
-    part name "matte" color (Some name);
+    part ~emission:(if selected then 0.4 else 0.25)
+      name "matte" color (Some name);
     let amp = 4. +. rand_float 5. in
     let amp = if k mod 2 = 0 then amp else -.amp in
     bones := (name, x, z, amp) :: !bones
@@ -190,7 +205,7 @@ let () =
       part (Printf.sprintf "%s_%d" name i) mat (r, g, b) bone
     done in
   label "lbl" "matte" (0.9, 0.9, 0.9) (Some "scene")
-    (-2.1, -0.5, -2.95) 0.22 "CARTER ANDERSON";
+    (-4.6, -0.5, 2.55) 0.2 "CARTER ANDERSON";
   let oc = open_out (Filename.concat dir
     "showcase_contributors.humanoc") in
   let line fmt = Printf.fprintf oc (fmt ^^ "\n") in
@@ -203,7 +218,7 @@ let () =
   line "height=1";
   line "rig=custom";
   line "ground=false";
-  line "background=0.169,0.173,0.184:1.4";
+  line "background=0.169,0.173,0.184:1.35";
   line "bone=scene:-:0,0,-1:0,0,0";
   List.iter (fun (name, x, z, _) ->
     line "bone=%s:scene:%.4g,0,%.4g:%.4g,1,%.4g"
@@ -213,15 +228,23 @@ let () =
   List.iter (fun (name, _, _, amp) ->
     line "clippose=bounce:%s:0,%.4g,0:0,%.4g,0" name (-.amp) amp)
     (List.rev !bones);
-  line "camera=0,-8.6,0.4:0,0,0.2:45";
-  line "light=area:0,-7,1.5:0,0,0:1,1,1:1400:10,6";
+  line "camera=0,-7.6,0.4:0,0,0.2:45";
+  line "light=area:0,-7,1.5:0,0,0:1,1,1:1200:10,6";
   line "light=point:-4,-5,4:1,1,1:200:0.1";
-  List.iter (fun (name, mat, r, g, b, bone) ->
-    match bone with
-    | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b
-    | Some bn ->
-        line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g:%s" name name mat r g b bn)
+  List.iter (fun (name, mat, r, g, b, bone, emission) ->
+    (match bone with
+     | None -> line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g" name name mat r g b
+     | Some bn ->
+         line "part=%s:%s.glb:%s:%.4g,%.4g,%.4g:%s" name name mat r g b bn);
+    match emission with
+    | None -> ()
+    | Some e ->
+        line "texture=%s;file=icon.png;tscale=1;uv=true" name;
+        line "mat=%s;roughness=1;emissive=%.4g,%.4g,%.4g;emission=%.4g"
+          name r g b e)
     (List.rev !parts);
+  Bevy_asset.fetch "assets/branding"
+    [ ("icon.png", 15860, "45810e521ac1eee4c0c09b1d40cb7ecd") ];
   close_out oc;
   Printf.printf "showcase_contributors: %d parts + humanoc written\n"
     (List.length !parts)
