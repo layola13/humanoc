@@ -23,6 +23,7 @@
    - instead of continuous per-frame updates. Text/console output
    - of the upstream example has no bob surface (no UI/text). *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/stroke_scene.ml";;
 
 let dir = Filename.dirname Sys.argv.(0)
 
@@ -30,7 +31,7 @@ let dir = Filename.dirname Sys.argv.(0)
    motion 's' static on root, 'z' spin in place, 'x' nod,
    'o' orbit about the scene centre (carrier bone). *)
 let entities =
-  [ ("floor", "box", 0.000, -0.700, -0.060, 8.600, 5.400, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
+  [ ("floor", "box", 0.000, -1.100, -0.060, 8.600, 6.200, 0.120, 0.300, 0.420, 0.340, 's', 0.0);
     ("named_0", "box", -3.375, 0.400, 0.750, 1.000, 1.000, 1.000, 0.200, 0.750, 0.300, 'z', 45.0);
     ("named_1", "box", -2.025, 0.400, 0.300, 0.600, 0.600, 0.600, 0.450, 0.450, 0.480, 's', 45.0);
     ("named_2", "box", -0.675, 0.400, 0.750, 1.000, 1.000, 1.000, 0.200, 0.750, 0.300, 'z', 45.0);
@@ -74,7 +75,7 @@ let () =
     | 'x' ->
         p "clippose=ecs:b_%s:%s,0,0:%s,0,0\n" label (f (-.ang)) (f ang)
     | _ -> ()) entities;
-  p "camera=0,-9,6:0,-0.3,0.6:45\n";
+  p "camera=0,-8.6,5.6:0,-1,0.5:45\n";
   p "light=point:4,-4,8:1,1,1:2600:0\n";
   p "light=area:-3,-6,5:0,0,0:1,1,1:150:5,3\n";
   List.iter (fun (label, shape, x, y, z, sx, sy, sz, r, g, b, motion, _) ->
@@ -88,5 +89,14 @@ let () =
     let bone = if motion = 's' then "root" else "b_" ^ label in
     p "part=%s:%s:matte:%s,%s,%s:%s\n" label file (f r) (f g) (f b) bone)
     entities;
+  (* Detail review batch G (line7): stroke caption naming the
+     enabled/disabled split (this example predated the caption
+     standard and had no semantic label at all); floor extended
+     front for the caption strip, camera pulled in. *)
+  Stroke_scene.text "label" (-2.880, -3.750, 0.140) (0.300, 0., 0.)
+    (0., 0., 0.480) 0.032 "ENABLED 3 OFF 3";
+  for i = 1 to Stroke_scene.count () do
+    p "part=label_%d:label_%d.glb:matte:0.95,0.95,0.95:root\n" i i
+  done;
   close_out oc;
   Printf.printf "ecs_entity_disabling: %d parts\n" (List.length entities)

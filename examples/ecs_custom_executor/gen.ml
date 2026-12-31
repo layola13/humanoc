@@ -37,7 +37,10 @@ let entities =
     ("counter_0", "box", -1.690, -2.000, 0.300, 0.800, 0.800, 0.600, 0.950, 0.550, 0.150, 's', 0.0);
     ("counter_1", "box", 0.000, -2.000, 0.550, 0.800, 0.800, 1.100, 0.950, 0.550, 0.150, 's', 0.0);
     ("counter_2", "box", 1.690, -2.000, 0.800, 0.800, 0.800, 1.600, 0.950, 0.550, 0.150, 's', 0.0);
-    ("executor", "sphere", 0.000, 2.400, 1.600, 1.000, 1.000, 1.000, 0.600, 0.300, 0.900, 'x', 25.0) ]
+    (* Detail review batch G (line7): executor sphere lowered
+       z 1.6 -> 1.15 so it hovers over the system row instead
+       of floating disconnected above the floor's back edge. *)
+    ("executor", "sphere", 0.000, 2.400, 1.150, 1.000, 1.000, 1.000, 0.600, 0.300, 0.900, 'x', 25.0) ]
 
 let f = Printf.sprintf "%.4g"
 
