@@ -1,0 +1,510 @@
+// framework/lightmapper (7 files / 1581 lines upstream):
+// Lightmapper, BakeLight(+Ambient/Simple), BakeMeshNode,
+// LightmapFilters, RenderPassLightmapper. Semantic
+// reimplementation (MIT reference): lightmap size formula,
+// model collection/uv1 gate/shared-mesh splitting, shadow
+// caster preparation, bake-light store/restore + virtual
+// light intensity, light preparation masks, pass material
+// defines, texture/camera plans, culling decisions,
+// postprocess order and denoise kernel are real logic.
+// Residual: shadow/forward GPU rendering into lightmaps is
+// execution (blocked, bob traced sole acceptance).
+
+use crate::common::{pc_ext_err, PcExtResult};
+
+/// math.nextPowerOfTwo with JS int32 bitwise truncation:
+/// val--, bit-spread, val++. Fractional inputs truncate
+/// toward zero in the shifts (16.2 -> 16, pinned).
+pub fn next_power_of_two_js(val: f64) -> i64 {
+    let mut v = (val - 1.0) as i32;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    (v + 1) as i64
+}
+
+pub const MAX_LIGHTMAP_SIZE: usize = 2048;
+pub const PASS_COLOR: i64 = 0;
+pub const PASS_DIR: i64 = 1;
+pub const BAKE_COLOR: i64 = 0;
+pub const BAKE_COLORDIR: i64 = 1;
+pub const SHADERDEF_LM: u32 = 64;
+pub const SHADERDEF_DIRLM: u32 = 128;
+pub const SHADERDEF_LMAMBIENT: u32 = 4096;
+pub const SHADOWUPDATE_NONE: i64 = 0;
+pub const SHADOWUPDATE_THISFRAME: i64 = 1;
+pub const SHADOWUPDATE_REALTIME: i64 = 2;
+pub const MASK_AFFECT_DYNAMIC: i64 = 1;
+pub const MASK_AFFECT_LIGHTMAPPED: i64 = 2;
+pub const MASK_BAKE: i64 = 4;
+pub const LIGHTTYPE_DIRECTIONAL: i64 = 0;
+pub const LIGHTTYPE_OMNI: i64 = 1;
+pub const LIGHTTYPE_SPOT: i64 = 2;
+pub const DENOISE_FILTER_SIZE: usize = 15;
+
+/// bake() pass count: COLORDIR 2, COLOR (and anything else) 1.
+pub fn pass_count(mode: i64) -> usize {
+    if mode == BAKE_COLORDIR {
+        2
+    } else {
+        1
+    }
+}
+
+/// Shader defs enabled after bake: LM always, DIRLM for
+/// COLORDIR, LMAMBIENT when ambient baking is on.
+pub fn baked_shader_defs(mode: i64, ambient_bake: bool) -> u32 {
+    let mut defs = SHADERDEF_LM;
+    if mode == BAKE_COLORDIR {
+        defs |= SHADERDEF_DIRLM;
+    }
+    if ambient_bake {
+        defs |= SHADERDEF_LMAMBIENT;
+    }
+    defs
+}
+
+/// calculateLightmapSize: area-weighted bounds surface,
+/// sqrt, next power of two, clamped to max resolution.
+/// Defaults: scene multiplier 16, component multiplier 1,
+/// area (1,1,1,uv 1), max MAX_LIGHTMAP_SIZE. Zero-valued
+/// multipliers fall back upstream (||), pinned.
+pub fn calculate_lightmap_size(
+    scene_size_multiplier: f64,
+    component_size_multiplier: f64,
+    src_area: Option<[f64; 4]>, // x, y, z, uv
+    bounds_half_extents: [f64; 3],
+    max_resolution: usize,
+) -> usize {
+    let size_mult = if scene_size_multiplier != 0.0 {
+        scene_size_multiplier
+    } else {
+        16.0
+    };
+    let area_mult = if component_size_multiplier != 0.0 {
+        component_size_multiplier
+    } else {
+        1.0
+    };
+    let mut area = src_area.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    area[0] *= area_mult;
+    area[1] *= area_mult;
+    area[2] *= area_mult;
+    let s = bounds_half_extents;
+    let mut total = area[0] * s[1] * s[2]
+        + area[1] * s[0] * s[2]
+        + area[2] * s[0] * s[1];
+    total /= area[3];
+    total = total.sqrt();
+    let max_res = if max_resolution != 0 {
+        max_resolution
+    } else {
+        MAX_LIGHTMAP_SIZE
+    };
+    let size = next_power_of_two_js(total * size_mult);
+    if size < 0 {
+        0
+    } else {
+        (size as usize).min(max_res)
+    }
+}
+
+/// Node descriptor for collectModels.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct CollectNode {
+    pub id: u64,
+    pub enabled: bool,
+    pub has_model: bool,
+    pub model_enabled: bool,
+    pub model_lightmapped: bool,
+    pub has_render: bool,
+    pub render_enabled: bool,
+    pub render_lightmapped: bool,
+    /// (mesh id, has uv1) per mesh instance of the lightmapped
+    /// component (render wins over model upstream assignment).
+    pub instances: Vec<(u64, bool)>,
+}
+
+/// collectModels per-node decision (children recursion is
+/// host-side; disabled node prunes the subtree): returns
+/// (in_all_nodes, bake groups of instance indices). Missing
+/// uv1 on any instance excludes the node from baking; shared
+/// meshes split into separate bake nodes, the rest group.
+pub fn collect_node(node: &CollectNode) -> (bool, Vec<Vec<usize>>) {
+    if !node.enabled {
+        return (false, Vec::new());
+    }
+    let mut in_all = false;
+    let mut lightmapped = false;
+    if node.has_model && node.model_enabled {
+        in_all = true;
+        if node.model_lightmapped {
+            lightmapped = true;
+        }
+    }
+    if node.has_render && node.render_enabled {
+        in_all = true;
+        if node.render_lightmapped {
+            lightmapped = true;
+        }
+    }
+    if !lightmapped || node.instances.is_empty() {
+        return (in_all, Vec::new());
+    }
+    if node.instances.iter().any(|(_, uv1)| !uv1) {
+        return (in_all, Vec::new());
+    }
+    let mut seen: Vec<u64> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut not_instanced: Vec<usize> = Vec::new();
+    for (i, (mesh, _)) in node.instances.iter().enumerate() {
+        if seen.contains(mesh) {
+            groups.push(vec![i]);
+        } else {
+            not_instanced.push(i);
+        }
+        seen.push(*mesh);
+    }
+    if !not_instanced.is_empty() {
+        groups.push(not_instanced);
+    }
+    (in_all, groups)
+}
+
+/// prepareShadowCasters per component: castShadows is forced
+/// to castShadowsLightmap; casters collected only when true.
+pub fn prepare_shadow_casters(
+    components: &[(bool, usize)], // (castShadowsLightmap, instance count)
+) -> (Vec<bool>, usize) {
+    let mut forced = Vec::new();
+    let mut casters = 0usize;
+    for (lightmap_cast, count) in components {
+        forced.push(*lightmap_cast);
+        if *lightmap_cast {
+            casters += count;
+        }
+    }
+    (forced, casters)
+}
+
+/// BakeLight stored light state + constructor mutations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakeLightState {
+    pub mask: i64,
+    pub shadow_update_mode: i64,
+    pub enabled: bool,
+    pub intensity: f64,
+    pub num_cascades: i64,
+    pub has_shadow_bounds: bool,
+    pub cast_shadows: bool,
+    pub light_type: i64,
+}
+
+impl BakeLightState {
+    /// Constructor: store originals, then numCascades=1,
+    /// shadowBounds=null, clustered-without-shadows disables
+    /// castShadows. Returns (stored, mutated).
+    pub fn prepare(
+        original: BakeLightState,
+        clustered_enabled: bool,
+        clustered_shadows_enabled: bool,
+    ) -> (BakeLightState, BakeLightState) {
+        let mut mutated = original;
+        mutated.num_cascades = 1;
+        mutated.has_shadow_bounds = false;
+        if clustered_enabled && !clustered_shadows_enabled {
+            mutated.cast_shadows = false;
+        }
+        (original, mutated)
+    }
+
+    /// startBake / endBake enabled flips.
+    pub fn start_bake(&mut self) {
+        self.enabled = true;
+    }
+    pub fn end_bake(&mut self) {
+        self.enabled = false;
+    }
+}
+
+/// Non-directional light bounds: sphere center/radius to AABB.
+pub fn light_bounds_from_sphere(
+    center: [f64; 3],
+    radius: f64,
+) -> ([f64; 3], [f64; 3]) {
+    (
+        [center[0] - radius, center[1] - radius, center[2] - radius],
+        [center[0] + radius, center[1] + radius, center[2] + radius],
+    )
+}
+
+/// Virtual light count: directional uses bakeNumSamples,
+/// others 1; ambient always bakeNumSamples. COLORDIR with
+/// bakeDir forces 1 (direction penumbra incompatibility).
+pub fn num_virtual_lights(
+    light_type: i64,
+    bake_num_samples: usize,
+    is_ambient: bool,
+    pass_count: usize,
+    bake_dir: bool,
+) -> usize {
+    let mut n = if is_ambient || light_type == LIGHTTYPE_DIRECTIONAL {
+        bake_num_samples
+    } else {
+        1
+    };
+    if pass_count > 1 && n > 1 && bake_dir {
+        n = 1;
+    }
+    n
+}
+
+/// BakeLightSimple virtual intensity: linear-space split.
+pub fn simple_virtual_intensity(intensity: f64, num_virtual: usize) -> f64 {
+    let gamma = 2.2;
+    (intensity.powf(gamma) / num_virtual as f64).powf(1.0 / gamma)
+}
+
+/// BakeLightAmbient virtual intensity from sphere part.
+pub fn ambient_virtual_intensity(
+    ambient_bake_sphere_part: f64,
+    num_virtual: usize,
+) -> f64 {
+    let gamma = 2.2;
+    let full = 2.0 * std::f64::consts::PI * ambient_bake_sphere_part;
+    let linear = full.powf(gamma);
+    (linear / num_virtual as f64).powf(1.0 / gamma)
+}
+
+/// Ambient bake light component defaults (shadowBias 0.2,
+/// normalOffsetBias 0.05, shadowResolution 2048, intensity 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientBakeLightDefaults {
+    pub shadow_bias: f64,
+    pub normal_offset_bias: f64,
+    pub shadow_resolution: usize,
+    pub shadow_distance: f64,
+    pub intensity: f64,
+    pub cast_shadows: bool,
+    pub bake_dir: bool,
+}
+
+pub fn ambient_bake_light_defaults() -> AmbientBakeLightDefaults {
+    AmbientBakeLightDefaults {
+        shadow_bias: 0.2,
+        normal_offset_bias: 0.05,
+        shadow_resolution: 2048,
+        shadow_distance: 1.0,
+        intensity: 1.0,
+        cast_shadows: true,
+        bake_dir: false,
+    }
+}
+
+/// prepareLightsToBake per scene light: bake only when enabled
+/// and MASK_BAKE set; then mask becomes all three and shadow
+/// update mode realtime (directional) / this-frame (others).
+pub fn prepare_light_to_bake(
+    enabled: bool,
+    mask: i64,
+    light_type: i64,
+) -> Option<(i64, i64)> {
+    if enabled && mask & MASK_BAKE != 0 {
+        Some((
+            MASK_BAKE | MASK_AFFECT_LIGHTMAPPED | MASK_AFFECT_DYNAMIC,
+            if light_type == LIGHTTYPE_DIRECTIONAL {
+                SHADOWUPDATE_REALTIME
+            } else {
+                SHADOWUPDATE_THISFRAME
+            },
+        ))
+    } else {
+        None
+    }
+}
+
+/// createMaterialForPass defines in order.
+pub fn pass_material_defines(
+    pass: i64,
+    add_ambient: bool,
+    bake_hdr: bool,
+) -> Vec<&'static str> {
+    let mut defines = vec!["UV1LAYOUT", "LIT_LIGHTMAP_BAKING"];
+    if pass == PASS_COLOR {
+        defines.push("LIT_LIGHTMAP_BAKING_COLOR");
+        if add_ambient {
+            defines.push("LIT_LIGHTMAP_BAKING_ADD_AMBIENT");
+        }
+        if !bake_hdr {
+            defines.push("LIGHTMAP_RGBM");
+        }
+    } else {
+        defines.push("LIT_LIGHTMAP_BAKING_DIR");
+        defines.push("STD_LIGHTMAP_DIR");
+    }
+    defines
+}
+
+/// createTexture plan: square, no mipmaps, nearest, clamp;
+/// RGBM type when not HDR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightmapTexturePlan {
+    pub size: usize,
+    pub mipmaps: bool,
+    pub rgbm: bool,
+    pub nearest_filter: bool,
+    pub clamp: bool,
+}
+
+pub fn texture_plan(size: usize, bake_hdr: bool) -> LightmapTexturePlan {
+    LightmapTexturePlan {
+        size,
+        mipmaps: false,
+        rgbm: !bake_hdr,
+        nearest_filter: true,
+        clamp: true,
+    }
+}
+
+/// initBake camera plan: ortho, aspect 1, clear color only,
+/// no frustum culling, gamma none / tonemap linear (HDR bake).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakeCameraPlan {
+    pub orthographic: bool,
+    pub aspect_ratio: f64,
+    pub clear_color: [f64; 4],
+    pub clear_depth: bool,
+    pub clear_stencil: bool,
+    pub frustum_culling: bool,
+}
+
+pub fn bake_camera_plan() -> BakeCameraPlan {
+    BakeCameraPlan {
+        orthographic: true,
+        aspect_ratio: 1.0,
+        clear_color: [0.0; 4],
+        clear_depth: false,
+        clear_stencil: false,
+        frustum_culling: false,
+    }
+}
+
+/// Directional shadow camera fit to caster bounds: positioned
+/// above center, looking down, orthoHeight = max(x, z) half.
+pub fn directional_shadow_camera(
+    caster_center: [f64; 3],
+    caster_half_extents: [f64; 3],
+) -> ([f64; 3], f64, f64, f64) {
+    (
+        [
+            caster_center[0],
+            caster_center[1] + caster_half_extents[1],
+            caster_center[2],
+        ],
+        0.0, // nearClip
+        caster_half_extents[1] * 2.0, // farClip
+        caster_half_extents[0].max(caster_half_extents[2]), // orthoHeight
+    )
+}
+
+/// Spot shadow camera: near = attenuationEnd/1000, far =
+/// attenuationEnd, fov = outerConeAngle * 2, aspect 1.
+pub fn spot_shadow_camera(
+    attenuation_end: f64,
+    outer_cone_angle: f64,
+) -> (f64, f64, f64, f64) {
+    (
+        attenuation_end / 1000.0,
+        attenuation_end,
+        outer_cone_angle * 2.0,
+        1.0,
+    )
+}
+
+/// lightCameraPrepareAndCull decision: directional always
+/// affects; others need bounds overlap; spot additionally
+/// needs a visible instance.
+pub fn light_affects_node(
+    light_type: i64,
+    bounds_overlap: bool,
+    any_instance_visible: bool,
+) -> bool {
+    let mut affects = true;
+    if light_type != LIGHTTYPE_DIRECTIONAL && !bounds_overlap {
+        affects = false;
+    }
+    if light_type == LIGHTTYPE_SPOT && !any_instance_visible {
+        affects = false;
+    }
+    affects
+}
+
+/// renderShadowMap gate: not yet rendered and castShadow
+/// (clustered requires scene shadows enabled).
+pub fn should_render_shadow_map(
+    already_rendered: bool,
+    cast_shadows: bool,
+    clustered: bool,
+    scene_shadows_enabled: bool,
+) -> bool {
+    !already_rendered
+        && cast_shadows
+        && (!clustered || scene_shadows_enabled)
+}
+
+/// Postprocess step order per pass: denoise (only filter on,
+/// pass 0, first bounce) into temp, then dilate back; other
+/// passes dilate both ways. Returns shader names in order.
+pub fn postprocess_steps(
+    filter_enabled: bool,
+    pass: usize,
+) -> Vec<&'static str> {
+    let first = if filter_enabled && pass == 0 {
+        "LightmapDenoise"
+    } else {
+        "LightmapDilate"
+    };
+    vec![first, "LightmapDilate"]
+}
+
+/// LightmapFilters.prepare pixel offset (inverse size).
+pub fn filter_pixel_offset(width: usize, height: usize) -> [f64; 2] {
+    [1.0 / width as f64, 1.0 / height as f64]
+}
+
+fn normpdf(x: f64, sigma: f64) -> f64 {
+    0.39894 * (-0.5 * x * x / (sigma * sigma)).exp() / sigma
+}
+
+/// evaluateDenoiseUniforms: symmetric 15-tap kernel from
+/// filterRange, bZnorm from filterSmoothness.
+pub fn denoise_kernel(
+    filter_range: f64,
+    filter_smoothness: f64,
+) -> PcExtResult<([f64; DENOISE_FILTER_SIZE], f64)> {
+    if filter_range == 0.0 || filter_smoothness == 0.0 {
+        return Err(pc_ext_err(
+            "hb_pc_scene_ext lightmapper: zero denoise sigma",
+        ));
+    }
+    let mut kernel = [0.0; DENOISE_FILTER_SIZE];
+    let k_size = (DENOISE_FILTER_SIZE - 1) / 2;
+    for j in 0..=k_size {
+        let value = normpdf(j as f64, filter_range);
+        kernel[k_size + j] = value;
+        kernel[k_size - j] = value;
+    }
+    Ok((kernel, 1.0 / normpdf(0.0, filter_smoothness)))
+}
+
+/// Receiver patch during bakeInternal: mask MASK_BAKE only,
+/// shaderDefs gain SHADERDEF_LM; after bake setLightmapping
+/// mask is MASK_AFFECT_LIGHTMAPPED.
+pub fn receiver_mask_during_bake() -> i64 {
+    MASK_BAKE
+}
+pub fn receiver_mask_after_bake() -> i64 {
+    MASK_AFFECT_LIGHTMAPPED
+}
