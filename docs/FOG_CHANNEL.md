@@ -725,3 +725,58 @@ reprojection/历史失效（cut/disocclusion）未做，
 glslang/WGSL 工具链），真跑手写 SPIR-V；真
 GPU 帧率未验。bob traced 仍唯一验收真相，
 GPU/fast 帧不进 preview/台账/verify。
+
+## 17. shadow atlas producer render pass（2026-12-31 线2）
+
+§15 登记的「atlas producer 仍 CPU 上传 texels」残余
+本节落地：GPU depth render pass
+（`crates/hb_gpu/src/fog_shadow_producer.rt`）把场景
+几何从灯 view-proj 渲染进 per-light atlas slot，
+喂主 march binding2，替代主 march 路径的 CPU texel
+上传。PlayCanvas 形：depth-only pass（无 colour
+附件、空 fragment 手写 SPIR-V 32 词、vertex 复用
+geometry depth vertex shader + 96B 灯 VP uniform）、
+viewport+scissor=slot 矩形、D32 LESS test+write、
+clear 1.0、final layout depth-stencil-read-only
+（march 比较 sampler 布局）；draw list 为非索引
+vertex range（pos+colour，stride 调用方定）。无
+光线追踪、单 nearest tap 契约不变（fast 口径）。
+GLSL/WGSL twin `volumetric_fog_shadow_depth.*`
+登记 registry（12 条），源未编译、真跑 SPIR-V。
+
+探针帧（--fog）：clear atlas=producer clear-only；
+occluded atlas=producer 渲染场景几何进 slot0——
+probe vertices 的 occluder box range（wall quad
+cast=false 排除）+ cast-only caster quad
+（y=8、proj.z=0.46、x[-6,-4.96875] 恰前 11 列、
+z 全高，fog_shadow.rt；不进相机几何 pass，
+castShadow 无可见面形）。包帧
+（--scene-package --fog）：producer-clear atlas
+替代 CPU clear 上传，包灯仍 shadow-disabled。
+
+探针证据（SwiftShader CPU ICD 可逆指向，非真
+GPU、不报帧率）：--fog 427×240 exit 0，数字与
+CPU 上传基线逐项相同——双 σ 误差 ≤0.46、shaft
+gain +13.1/+23.8、截断分离 B +9.9；producer
+occluded gain +3.2 vs clear +23.8、左 +0.0 vs
++34.2、右 lit +8.7 vs +12.9、wall/control delta
+0.00（光栅化 atlas 与 CPU texel 形 visibility
+等价）。包帧 exit 0 数字不变（σ 误差 0.25、
+截断分离 46.2、lights delta 108.74）；
+--fog-local 回归 exit 0；无 ICD BLOCKED exit 3。
+hb_gpu selftest 本节 fog_shadow +8（caster 列
+边界/深度、producer 深度 visibility、uniform
+pack 钉）；全量 selftest 当时被他线 SSR 自测红
+挡（非本线），临时 skip 后 407 ok、已精确还原。
+
+残余 blocked（如实登记）：包灯 per-light VP 未
+从包灯派生——包 occluder 仍不 shadow 包雾、
+包 inscatter unoccluded（§13 洗白残余不变）；
+多灯 atlas 需逐灯 producer render 编排未落
+（探针单灯、包帧 clear-only）；indexed 包几何
+caster draw 未接（draw list 非索引 range）；
+omni cube-face/cascade 仍 CPU 契约；nearest
+单 tap 无硬件 PCF、raster slope bias 未做
+（march tap 常量 bias）；真 GPU 帧率未验。
+bob traced 仍唯一验收真相，GPU/fast 帧不进
+preview/台账/verify。

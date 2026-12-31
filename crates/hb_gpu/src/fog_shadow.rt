@@ -14,11 +14,16 @@
 // insets the clamp half a texel so the tap texel can
 // never be a neighbouring slot's), no normal offset,
 // outside-frustum = lit, intensity mixes visibility.
-// Atlas producer is CPU-uploaded texels (no shadow
-// render pass yet — registered residual; package
-// occluders therefore do not shadow package fog, the
-// package frame binds a clear atlas with every light
-// disabled, byte-identical inscatter).
+// Atlas producer is the GPU depth render pass in
+// fog_shadow_producer.rt (line2): scene geometry drawn
+// from the light view-proj into the slot viewport,
+// replacing the CPU texel upload in the main march
+// path (probe clear/occluded + package clear). The
+// texel forms below stay as the CPU mirror reference
+// the producer's rasterisation must match. Package
+// lights stay shadow-disabled (no per-light VP derived
+// from package lights yet — registered residual), so
+// package inscatter is still unoccluded.
 //
 // Probe form: one spot (fog_scene probe light) enabled
 // in slot0 (left half of a 256x128 atlas, slot1 clear
@@ -44,6 +49,21 @@ pub const ATLAS_OCCLUDER_DEPTH: f32 = 0.2;
 pub const ATLAS_CLEAR_DEPTH: f32 = 1.0;
 /// Occluded texel columns in slot0 (see header split).
 pub const ATLAS_OCCLUDED_COLUMNS: u32 = 11;
+/// Producer caster plane (line2): a cast-only quad at
+/// y = 8 (proj.z = 0.3 + 0.02*8 = 0.46, in front of the
+/// shaft samples at proj.z ~0.5-0.62) spanning exactly
+/// the occluded columns x [-6, -4.96875] (uv.x
+/// [0, 11/128]) and the full slot height z [-1, 7]
+/// (uv.y [0, 1]). GPU-rasterised, it must reproduce
+/// the CPU occluded form's visibility (binary tap:
+/// stored 0.46 vs mirror 0.2 both shadow the shaft).
+pub const CASTER_Y: f32 = 8.0;
+pub const CASTER_DEPTH: f32 = 0.46;
+pub const CASTER_X0: f32 = -6.0;
+pub const CASTER_X1: f32 = -4.96875;
+pub const CASTER_Z0: f32 = -1.0;
+pub const CASTER_Z1: f32 = 7.0;
+pub const CASTER_VERTEX_COUNT: usize = 6;
 
 fn probe_view_proj() -> [f32; 16] {
     // Column-major; clip = (x/6, (z-3)/4, 0.3+0.02y, 1).
@@ -97,6 +117,82 @@ pub fn atlas_texels(occluded: bool) -> Vec<u8> {
         y += 1;
     }
     buf
+}
+
+fn push_f32(buf: &mut Vec<u8>, v: f32) {
+    let b = v.to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        buf.push(b[i]);
+        i += 1;
+    }
+}
+
+/// Cast-only caster quad vertices, interleaved
+/// pos+colour at the probe stride (24B, fog_scene
+/// PROBE_VERTEX_STRIDE) so the producer pipeline's
+/// vertex input matches the scene geometry buffer.
+/// Drawn only into the shadow atlas, never in the
+/// camera geometry pass (castShadow without a visible
+/// surface, PlayCanvas form); colour is unused by the
+/// depth-only producer fragment.
+pub fn probe_caster_vertices() -> Vec<u8> {
+    let corners = [
+        [CASTER_X0, CASTER_Y, CASTER_Z0],
+        [CASTER_X1, CASTER_Y, CASTER_Z0],
+        [CASTER_X1, CASTER_Y, CASTER_Z1],
+        [CASTER_X0, CASTER_Y, CASTER_Z1],
+    ];
+    let order = [0usize, 1, 2, 0, 2, 3];
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let p = corners[order[i]];
+        push_f32(&mut buf, p[0]);
+        push_f32(&mut buf, p[1]);
+        push_f32(&mut buf, p[2]);
+        push_f32(&mut buf, 0.0);
+        push_f32(&mut buf, 0.0);
+        push_f32(&mut buf, 0.0);
+        i += 1;
+    }
+    buf
+}
+
+/// Producer vertex uniform (96B, same layout as the
+/// geometry depth pass: column-major mat4 + cam_pos
+/// vec4 + cam_forward vec4). The producer reuses the
+/// depth vertex shader with the light view-proj as the
+/// mat4; cam tail is zero (its linear-depth varying is
+/// unconsumed by the depth-only fragment).
+pub fn pack_shadow_uniform(view_proj: &[f32; 16]) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        push_f32(&mut buf, view_proj[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 8 {
+        push_f32(&mut buf, 0.0);
+        i += 1;
+    }
+    buf
+}
+
+/// Producer uniform for the probe spot's slot0.
+pub fn probe_shadow_uniform() -> Vec<u8> {
+    pack_shadow_uniform(&probe_shadow_atlas().lights[0].view_proj)
+}
+
+/// Producer uniform for a clear-only atlas (package
+/// frame: identity VP, no draws, clear depth 1.0).
+pub fn clear_shadow_uniform() -> Vec<u8> {
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    pack_shadow_uniform(&identity)
 }
 
 /// Spiral tap offset in texels for march step `step`
@@ -323,5 +419,65 @@ pub fn run_selftest() -> Result<usize, String> {
     // x=5.9 -> uv.x=0.9917, slot tap near atlas x=127.
     check(sample_visibility(&atlas, 0, &bleed, [5.9, 13.0, 4.0], 0)
         == 1.0, "tap clamped inside slot, no slot1 bleed")?; n += 1;
+
+    // Producer caster form (line2): the GPU-rasterised
+    // caster quad must land on exactly the CPU occluded
+    // columns at CASTER_DEPTH, and visibility against
+    // that rasterised depth must match the CPU form.
+    let caster = probe_caster_vertices();
+    check(caster.len() == CASTER_VERTEX_COUNT * 24,
+        "caster vertices at probe stride")?; n += 1;
+    let (cuv, cdepth) = project(
+        &atlas.lights[0].view_proj, [CASTER_X1, CASTER_Y, 3.0])
+        .ok_or_else(|| String::from("caster edge projection None"))?;
+    check(near(cuv[0] * (ATLAS_WIDTH / 2) as f32,
+            ATLAS_OCCLUDED_COLUMNS as f32, 1e-4)
+        && near(cdepth, CASTER_DEPTH, 1e-6),
+        "caster right edge at occluded column boundary")?; n += 1;
+    let (cuv0, _) = project(
+        &atlas.lights[0].view_proj, [CASTER_X0, CASTER_Y, CASTER_Z0])
+        .ok_or_else(|| String::from("caster corner projection None"))?;
+    check(near(cuv0[0], 0.0, 1e-6) && near(cuv0[1], 0.0, 1e-6),
+        "caster corner at slot origin")?; n += 1;
+    // Rasterised-depth mirror: occluded columns stored
+    // at CASTER_DEPTH instead of the CPU 0.2.
+    let mut gpu_occ = clear.clone();
+    let mut y = 0u32;
+    while y < ATLAS_HEIGHT {
+        let mut x = 0u32;
+        while x < ATLAS_OCCLUDED_COLUMNS {
+            gpu_occ[(y * ATLAS_WIDTH + x) as usize] = CASTER_DEPTH;
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut step = 0u32;
+    while step < 32 {
+        check(sample_visibility(&atlas, 0, &gpu_occ, left, step) == 0.0,
+            "producer-depth left shaft sample shadowed")?;
+        check(sample_visibility(&atlas, 0, &gpu_occ, right, step) == 1.0,
+            "producer-depth right shaft sample lit")?;
+        step += 1;
+    }
+    n += 2;
+    // Producer uniform: 96B, VP verbatim, zero cam tail.
+    let uni = probe_shadow_uniform();
+    check(uni.len() == 96, "producer uniform 96B")?; n += 1;
+    let vp = atlas.lights[0].view_proj;
+    let mut vp_ok = true;
+    let mut i = 0usize;
+    while i < 16 {
+        let got = f32::from_le_bytes([
+            uni[i * 4], uni[i * 4 + 1], uni[i * 4 + 2], uni[i * 4 + 3],
+        ]);
+        if got != vp[i] {
+            vp_ok = false;
+        }
+        i += 1;
+    }
+    check(vp_ok && uni[64..].iter().all(|b| *b == 0),
+        "producer uniform VP verbatim, cam tail zero")?; n += 1;
+    check(clear_shadow_uniform().len() == 96,
+        "clear producer uniform 96B")?; n += 1;
     Ok(n)
 }
