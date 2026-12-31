@@ -517,3 +517,14 @@ wrong axis, 0.1581, now fixed).
  An earlier version of the
 probe reported inverted values -- it read the albedo red channel and
 compared it as 1 - red -- which is fixed here.
+
+## Why wood still differs: bob rescales the pattern to the part
+
+bob's Material::fit(mesh size, unit) rescales a preset's negative z (wood
+z-6) to the part: shader_scale = -z * unit * max(0.6/s, 1) * (real kind ?
+1 : min(4/s, 1)) with s the part's bounding diagonal. The chunk uses the
+table's z as it stands, because the snapshot has no part size to fit to.
+That is a scale difference on every patterned part, recorded in the
+exported README's registered row; the hash, the fbm advance and the
+footprint are now bob's own (noise A/B 0.0154, brick 0.0046, wave 0.0085,
+marble 0.0276, voronoi 0.0545, wood 0.0618, checker/stripes 0.0000).
