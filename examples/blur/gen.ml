@@ -17,6 +17,11 @@
    humanoc Z-up (x,-z,y); shapes/lights at t=0 (orbit phase
    kept, spin identity).
    Blocked / approximated (static rig=none project):
+   - Line3 2026-12-31: sun/point 998-calibrated, shapes
+     roughness 0.5, ground emissive ambient compensation,
+     border alpha 0.45 exact, four translucent offset
+     ghost copies per shape soften silhouettes (geometric
+     compensation in main.rt/.humanoc, same GLB parts).
    - The blur itself: bob/project form has no UI layer, no
      BlurRegion/BlurRegionCamera and no Gaussian/box/Kawase/
      bokeh post pass -- all four algorithms blocked, not

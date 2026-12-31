@@ -65,8 +65,10 @@ let header = {|
 # Redo 2026-12-30 line3B (87->): real FlightHelmet x2
 # (pinned fetch size+md5, CC0, never committed; near
 # rot_z180, far pos=-4,3,0+rot_z180) replaces white-egg
-# proxy helmets; sun calibrated 15000/998=15.03, point
-# 800/998=0.8, area env fill 60, exposure 0.15, plane darkened vs fog.
+# proxy helmets; point 800/998=0.8. Line3 2026-12-31:
+# sun 15.03->8 + area 60->35 + exposure 0.15->0 tonemap
+# compensation (plane was saturated bright green, spheres
+# neon); spheres true metallic=0/roughness=0.089 mat axes.
 # Approximations: pisa env map -> area fill;
 # parallax cube: TRUE cube_color/normal/depth textures
 # (audit B pinned fetch, Adam7 lossless RGB8 recode,
@@ -87,11 +89,11 @@ params_hash=deferred_rendering
 rig=none
 ground=false
 camera=0.7,-1,0.7:0,0,0.3:45
-light=sun:-0.7,0.3,-0.65:1,1,1:15.03
+light=sun:-0.7,0.3,-0.65:1,1,1:8
 light=point:0.4,0.8,0.5:1,0.4,0.1:0.8:0.125
-light=area:0.7,-2.2,1.6:0,0,0.3:0.9,0.95,1:60:3,2
+light=area:0.7,-2.2,1.6:0,0,0.3:0.9,0.95,1:35:3,2
 background=0.169,0.173,0.184:2.5
-exposure=0.15
+exposure=0
 asset=FlightHelmet.bin
 asset=FlightHelmet_Materials_GlassPlasticMat_BaseColor.png
 asset=FlightHelmet_Materials_GlassPlasticMat_Normal.png
@@ -211,7 +213,9 @@ let () =
     let bx = (j *. 0.25) +. off -. 0.4 in
     let bz = (-.j *. 0.25) +. off +. 0.4 in
     emit (Printf.sprintf "sphere_%d" i) "plastic" cols.(i)
-      (fun out -> Hb_geometry.sphere_scene out (bx, -.bz, 0.125) 0.125 40 28)
+      (fun out -> Hb_geometry.sphere_scene out (bx, -.bz, 0.125) 0.125 40 28);
+    parts := Printf.sprintf "mat=sphere_%d;metallic=0;roughness=0.089\n" i
+             :: !parts
   done;
   emit "parallax_cube" "ceramic" "1,1,1"
     (fun out -> Hb_geometry.box_scene out (0.4, 0.8, 0.2) (0.15, 0.15, 0.15) 0.);

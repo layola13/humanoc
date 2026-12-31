@@ -16,8 +16,9 @@
    (preset=gltf) + BlueNoise/ScratchedGold true normal
    textures, pinned fetch size+md5, never committed
    (CREDITS.md no independent lines, bevy MIT/Apache).
-   Clearcoat layer itself has no project form: glossy
-   presets stand in for car paint/glass/gold; skybox/env
+   Line3 2026-12-31: numeric clearcoat=1/metallic/
+   roughness mat axes wired (upstream values), presets
+   retired; skybox/env
    ktx2, HDR/ACES, UI toggle blocked/excluded (humanoc). Parts
    are GLB (AGENTS.md default), written via tools/glb.ml; run
    with cwd = this directory. *)

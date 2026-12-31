@@ -13,7 +13,11 @@
    black backdrop plane behind it capping the global fog
    path so the background stays black (the old r=14 backdrop
    sphere shadowed the sun out and read as a lit gradient).
-   Voxel density texture / raymarch stay blocked, registered
+   Line3 2026-12-31: area 65->82 + exposure 0.35->0.45
+   (bunny was grey-solid; density shells/point cloud
+   probed and rejected -- darker/mottled at spp2, not
+   shipped). Voxel density texture / raymarch stay
+   blocked, registered
    in fog_volumes.humanoc, not faked.
    Run: (cd examples/fog_volumes && ocaml gen.ml)
    Parts are GLB (AGENTS.md default) via hb_geometry; each
