@@ -1,0 +1,678 @@
+// hb_pc_post uniforms — std140 uniform packing + CPU
+// reference evaluation for fog / bloom / TAA / SSAO, and the
+// contract registry onto the existing hb_gpu /
+// hb_post_process executors (line3, playcanvas branch).
+//
+// Field names and derived-value formulas follow the upstream
+// passes (playcanvas/engine MIT local ref, extras/effects/*,
+// read 2026-12-31): uFogParams/uFogScatterParams/uFogTint/
+// uFogAmbient/uFogLightColor/uFogLightDir/uFogProjScale/
+// uFogExtinction, uVolFogParams/uVolMarchParams,
+// uFogTextureSize, bloomIntensity + downsample threshold/knee,
+// TAA jitters/taaExposure, SSAO uPositionParams & friends.
+// The std140 block layout itself is OUR executor contract
+// (upstream sets loose uniforms): all-vec4 blocks, offsets
+// pinned below and by selftest_exec.rt readback probes.
+// Packing is not execution: GPU execution stays BLOCKED in
+// hb_pc_post (see CONTRACT_REGISTRY), bob traced is the sole
+// acceptance truth, fastpl frames enter no preview/ledger.
+
+use crate::params::{
+    post_err, CameraFrameConfig, PostResult, ToneMap, VolFogParams,
+};
+use crate::passes::{
+    bloom_plan, clamp_history, fog_noise_offset, jitter_offset,
+    scaled_size, taa_blend_factor, Size,
+};
+
+// ------------------------------------------------------------
+// std140 packing helpers (little-endian f32, vec4 slots)
+// ------------------------------------------------------------
+
+fn put_f32(buf: &mut [u8], offset: usize, v: f64) {
+    let bytes = (v as f32).to_le_bytes();
+    let mut i = 0usize;
+    while i < 4 {
+        buf[offset + i] = bytes[i];
+        i += 1;
+    }
+}
+
+fn put_vec4(buf: &mut [u8], offset: usize, v: [f64; 4]) {
+    let mut i = 0usize;
+    while i < 4 {
+        put_f32(buf, offset + i * 4, v[i]);
+        i += 1;
+    }
+}
+
+/// Read back one packed f32 (executor/selftest probe).
+pub fn read_uniform_f32(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
+}
+
+fn finite(v: f64, msg: &'static str) -> PostResult<f64> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+// ------------------------------------------------------------
+// Volumetric fog main march uniform (112B, 7 vec4)
+//   0  fogParams     density, heightBase, heightFalloff,
+//                    maxDistance            (uFogParams)
+//   16 scatterParams anisotropy, steps, noiseOffset,
+//                    shadowIntensity        (uFogScatterParams)
+//   32 tintExtinction tint.rgb, extinction  (uFogTint+scalar)
+//   48 ambient       ambientColor*ambientIntensity*exposure, 0
+//   64 lightColor    lightColor*intensity*exposure, 0
+//   80 lightDir      dirTowardsLight, hasLight (0/1)
+//   96 projScale     1/proj[0], 1/proj[5], fogW, fogH
+// No directional light: upstream packs lightColor=0,
+// lightDir=(0,1,0), shadowIntensity=1 (ambient-only march
+// still writes transmittance). Camera pos/fwd/invView and
+// the shadow palette are executor scene state, not params,
+// and stay out of this block (registered residual).
+// ------------------------------------------------------------
+pub const FOG_MAIN_UNIFORM_BYTES: usize = 112;
+pub const OFF_FOG_PARAMS: usize = 0;
+pub const OFF_FOG_SCATTER: usize = 16;
+pub const OFF_FOG_TINT_EXTINCTION: usize = 32;
+pub const OFF_FOG_AMBIENT: usize = 48;
+pub const OFF_FOG_LIGHT_COLOR: usize = 64;
+pub const OFF_FOG_LIGHT_DIR: usize = 80;
+pub const OFF_FOG_PROJ_SCALE: usize = 96;
+
+pub fn pack_fog_main_uniform(
+    cfg: &CameraFrameConfig,
+    fog_size: Size,
+    frame_index: u64,
+    exposure: f64,
+    light_color: (f64, f64, f64),
+    light_dir: (f64, f64, f64),
+    shadow_intensity: f64,
+    proj_diag: (f64, f64),
+) -> PostResult<Vec<u8>> {
+    cfg.validate()?;
+    let f = &cfg.vol_fog;
+    if !f.active(cfg.perspective) {
+        return Err(post_err(
+            "hb_pc_post: fog uniform for inactive fog"));
+    }
+    finite(exposure, "hb_pc_post: fog exposure non-finite")?;
+    if exposure < 0.0 || proj_diag.0 == 0.0 || proj_diag.1 == 0.0
+        || !proj_diag.0.is_finite() || !proj_diag.1.is_finite()
+    {
+        return Err(post_err(
+            "hb_pc_post: fog exposure/projDiag out of range"));
+    }
+    let has_light = f.has_directional_light;
+    let light_scale = f.intensity * exposure;
+    let ambient_scale = f.ambient_intensity * exposure;
+    let noise = fog_noise_offset(frame_index, cfg.taa.enabled);
+    let mut buf = vec![0u8; FOG_MAIN_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_FOG_PARAMS, [
+        f.density, f.height_base, f.height_falloff, f.max_distance,
+    ]);
+    put_vec4(&mut buf, OFF_FOG_SCATTER, [
+        f.anisotropy,
+        f.steps as f64,
+        noise,
+        if has_light { shadow_intensity } else { 1.0 },
+    ]);
+    put_vec4(&mut buf, OFF_FOG_TINT_EXTINCTION, [
+        f.tint.0, f.tint.1, f.tint.2, f.extinction,
+    ]);
+    put_vec4(&mut buf, OFF_FOG_AMBIENT, [
+        f.ambient_color.0 * ambient_scale,
+        f.ambient_color.1 * ambient_scale,
+        f.ambient_color.2 * ambient_scale,
+        0.0,
+    ]);
+    if has_light {
+        put_vec4(&mut buf, OFF_FOG_LIGHT_COLOR, [
+            light_color.0 * light_scale,
+            light_color.1 * light_scale,
+            light_color.2 * light_scale,
+            0.0,
+        ]);
+        put_vec4(&mut buf, OFF_FOG_LIGHT_DIR, [
+            light_dir.0, light_dir.1, light_dir.2, 1.0,
+        ]);
+    } else {
+        put_vec4(&mut buf, OFF_FOG_LIGHT_DIR, [0.0, 1.0, 0.0, 0.0]);
+    }
+    put_vec4(&mut buf, OFF_FOG_PROJ_SCALE, [
+        1.0 / proj_diag.0,
+        1.0 / proj_diag.1,
+        fog_size.width as f64,
+        fog_size.height as f64,
+    ]);
+    Ok(buf)
+}
+
+/// Local-light march uniform (48B): fogParams as main,
+/// marchParams (anisotropy, localSteps, noiseOffset,
+/// extinction — note upstream local packs extinction here,
+/// not shadowIntensity), tint + localIntensity. Per-light
+/// rect/sphere/spot/atten/atlas uniforms are executor scene
+/// state (registered residual, not parameter surface).
+pub const FOG_LOCAL_UNIFORM_BYTES: usize = 48;
+pub const OFF_FOG_LOCAL_PARAMS: usize = 0;
+pub const OFF_FOG_LOCAL_MARCH: usize = 16;
+pub const OFF_FOG_LOCAL_TINT: usize = 32;
+
+pub fn pack_fog_local_uniform(
+    cfg: &CameraFrameConfig,
+    frame_index: u64,
+) -> PostResult<Vec<u8>> {
+    cfg.validate()?;
+    let f = &cfg.vol_fog;
+    if !f.active(cfg.perspective) || !f.local_pass_active() {
+        return Err(post_err(
+            "hb_pc_post: local fog uniform without local pass"));
+    }
+    let noise = fog_noise_offset(frame_index, cfg.taa.enabled);
+    let mut buf = vec![0u8; FOG_LOCAL_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_FOG_LOCAL_PARAMS, [
+        f.density, f.height_base, f.height_falloff, f.max_distance,
+    ]);
+    put_vec4(&mut buf, OFF_FOG_LOCAL_MARCH, [
+        f.anisotropy, f.local_steps as f64, noise, f.extinction,
+    ]);
+    put_vec4(&mut buf, OFF_FOG_LOCAL_TINT, [
+        f.tint.0, f.tint.1, f.tint.2, f.local_intensity,
+    ]);
+    Ok(buf)
+}
+
+/// Combine uniform (16B): uFogTextureSize verbatim shape
+/// (fogW, fogH, 1/fogW, 1/fogH) for depth-aware upsample.
+pub const FOG_COMBINE_UNIFORM_BYTES: usize = 16;
+
+pub fn pack_fog_combine_uniform(fog_size: Size) -> Vec<u8> {
+    let mut buf = vec![0u8; FOG_COMBINE_UNIFORM_BYTES];
+    put_vec4(&mut buf, 0, [
+        fog_size.width as f64,
+        fog_size.height as f64,
+        1.0 / fog_size.width as f64,
+        1.0 / fog_size.height as f64,
+    ]);
+    buf
+}
+
+// ------------------------------------------------------------
+// Bloom uniform (32B)
+//   0  compose    intensity (bloomIntensity), threshold,
+//                 knee=threshold/2, prefilter on/off
+//   16 sourceSize srcW, srcH, 1/srcW, 1/srcH
+// Per-level texel sizes derive from passes.rt BloomPlan
+// level_sizes; the 13-tap kernel itself is executor shader.
+// ------------------------------------------------------------
+pub const BLOOM_UNIFORM_BYTES: usize = 32;
+pub const OFF_BLOOM_COMPOSE: usize = 0;
+pub const OFF_BLOOM_SOURCE_SIZE: usize = 16;
+
+pub fn pack_bloom_uniform(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+) -> PostResult<Vec<u8>> {
+    let plan = bloom_plan(cfg, scene)?.ok_or_else(|| {
+        post_err("hb_pc_post: bloom uniform for inactive bloom")
+    })?;
+    let mut buf = vec![0u8; BLOOM_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_BLOOM_COMPOSE, [
+        cfg.bloom.intensity,
+        cfg.bloom.threshold,
+        plan.knee,
+        if plan.prefilter { 1.0 } else { 0.0 },
+    ]);
+    put_vec4(&mut buf, OFF_BLOOM_SOURCE_SIZE, [
+        plan.source.width as f64,
+        plan.source.height as f64,
+        1.0 / plan.source.width as f64,
+        1.0 / plan.source.height as f64,
+    ]);
+    Ok(buf)
+}
+
+// ------------------------------------------------------------
+// TAA uniform (48B)
+//   0  jitters    cur proj offset xy, prev proj offset xy
+//                 (upstream camera jitters vec4; frame 0 has
+//                 no previous, prev = cur, registered)
+//   16 params     jitter, upscale 0/1, taaExposure (1 when
+//                 toneMapping None, else scene exposure),
+//                 base blend factor (motion ramp is per-pixel
+//                 in the executor, passes.rt taa_blend_factor)
+//   32 historySize histW, histH, 1/histW, 1/histH
+// viewProjPrev/Inv matrices are executor scene state.
+// ------------------------------------------------------------
+pub const TAA_UNIFORM_BYTES: usize = 48;
+pub const OFF_TAA_JITTERS: usize = 0;
+pub const OFF_TAA_PARAMS: usize = 16;
+pub const OFF_TAA_HISTORY_SIZE: usize = 32;
+
+pub fn pack_taa_uniform(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+    target: Size,
+    render_version: u64,
+    exposure: f64,
+) -> PostResult<Vec<u8>> {
+    cfg.validate()?;
+    if !cfg.enabled || !cfg.taa.active() {
+        return Err(post_err(
+            "hb_pc_post: taa uniform for inactive taa"));
+    }
+    finite(exposure, "hb_pc_post: taa exposure non-finite")?;
+    let hist_size = if cfg.taa.upscale { target } else { scene };
+    let cur = jitter_offset(render_version, cfg.taa.jitter, target);
+    let prev = if render_version == 0 {
+        cur
+    } else {
+        jitter_offset(render_version - 1, cfg.taa.jitter, target)
+    };
+    let taa_exposure =
+        if cfg.rendering.tone_mapping == ToneMap::None {
+            1.0
+        } else {
+            exposure
+        };
+    let mut buf = vec![0u8; TAA_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_TAA_JITTERS, [cur.0, cur.1, prev.0, prev.1]);
+    put_vec4(&mut buf, OFF_TAA_PARAMS, [
+        cfg.taa.jitter,
+        if cfg.taa.upscale { 1.0 } else { 0.0 },
+        taa_exposure,
+        taa_blend_factor(cfg.taa.upscale, 1.0, 0.0, true),
+    ]);
+    put_vec4(&mut buf, OFF_TAA_HISTORY_SIZE, [
+        hist_size.width as f64,
+        hist_size.height as f64,
+        1.0 / hist_size.width as f64,
+        1.0 / hist_size.height as f64,
+    ]);
+    Ok(buf)
+}
+
+// ------------------------------------------------------------
+// SSAO derived values + uniform (80B). Upstream execute()
+// derives every shader scalar from the params; the CPU
+// reference pins those derivations exactly:
+//   positionParams = (2/proj[0], 2/proj[5])
+//   sampleCount    = (samples, 1/samples)
+//   minHorizonAngleSineSquared = sin(minAngle deg)^2
+//   spiralTurns = 10, step = spiralTurns*2pi/(samples-0.5)
+//   angleIncCosSin = (cos step, sin step)
+//   bias = 0.001, peak = 0.1*radius
+//   intensity' = 2*(peak*2pi)*intensity/samples
+//   invRadiusSquared = 1/radius^2, peak2 = peak^2
+//   projectionScaleRadius = 0.5*height*proj[5]*radius
+//   randomize' = randomize ? blueNoiseValue : 0, maxLevel 0
+// radius=0 divides by zero upstream; here it fails loud.
+// ------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SsaoDerived {
+    pub position_params: (f64, f64),
+    pub inv_resolution: (f64, f64),
+    pub sample_count: (f64, f64),
+    pub min_horizon_sine_squared: f64,
+    pub spiral_turns: f64,
+    pub angle_inc_cos_sin: (f64, f64),
+    pub inv_radius_squared: f64,
+    pub bias: f64,
+    pub peak2: f64,
+    pub intensity: f64,
+    pub power: f64,
+    pub projection_scale_radius: f64,
+}
+
+pub fn ssao_derived(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+    proj_diag: (f64, f64),
+) -> PostResult<SsaoDerived> {
+    cfg.validate()?;
+    if !cfg.enabled || !cfg.ssao.active() {
+        return Err(post_err(
+            "hb_pc_post: ssao derived for inactive ssao"));
+    }
+    let s = &cfg.ssao;
+    if s.radius <= 0.0 {
+        return Err(post_err(
+            "hb_pc_post: ssao radius 0 (upstream 1/r^2 div0)"));
+    }
+    if proj_diag.0 == 0.0 || proj_diag.1 == 0.0
+        || !proj_diag.0.is_finite() || !proj_diag.1.is_finite()
+    {
+        return Err(post_err("hb_pc_post: ssao projDiag invalid"));
+    }
+    let size = scaled_size(scene, s.scale)?;
+    let samples = s.samples as f64;
+    let min_angle_sin =
+        (s.min_angle_deg * std::f64::consts::PI / 180.0).sin();
+    let spiral_turns = 10.0;
+    let step = spiral_turns * 2.0 * std::f64::consts::PI
+        / (samples - 0.5);
+    let peak = 0.1 * s.radius;
+    Ok(SsaoDerived {
+        position_params: (2.0 / proj_diag.0, 2.0 / proj_diag.1),
+        inv_resolution: (
+            1.0 / size.width as f64,
+            1.0 / size.height as f64,
+        ),
+        sample_count: (samples, 1.0 / samples),
+        min_horizon_sine_squared: min_angle_sin * min_angle_sin,
+        spiral_turns,
+        angle_inc_cos_sin: (step.cos(), step.sin()),
+        inv_radius_squared: 1.0 / (s.radius * s.radius),
+        bias: 0.001,
+        peak2: peak * peak,
+        intensity: 2.0 * (peak * 2.0 * std::f64::consts::PI)
+            * s.intensity / samples,
+        power: s.power,
+        projection_scale_radius:
+            0.5 * size.height as f64 * proj_diag.1 * s.radius,
+    })
+}
+
+pub const SSAO_UNIFORM_BYTES: usize = 80;
+pub const OFF_SSAO_POSITION: usize = 0;
+pub const OFF_SSAO_RESOLUTION: usize = 16;
+pub const OFF_SSAO_ANGLE: usize = 32;
+pub const OFF_SSAO_RADIUS: usize = 48;
+pub const OFF_SSAO_MISC: usize = 64;
+
+pub fn pack_ssao_uniform(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+    proj_diag: (f64, f64),
+    orthographic: bool,
+    blue_noise_value: f64,
+) -> PostResult<Vec<u8>> {
+    let d = ssao_derived(cfg, scene, proj_diag)?;
+    finite(blue_noise_value, "hb_pc_post: ssao blueNoise non-finite")?;
+    let randomize = if cfg.ssao.randomize {
+        blue_noise_value
+    } else {
+        0.0
+    };
+    let mut buf = vec![0u8; SSAO_UNIFORM_BYTES];
+    put_vec4(&mut buf, OFF_SSAO_POSITION, [
+        d.position_params.0,
+        d.position_params.1,
+        if orthographic { 1.0 } else { 0.0 },
+        0.0,
+    ]);
+    put_vec4(&mut buf, OFF_SSAO_RESOLUTION, [
+        d.inv_resolution.0,
+        d.inv_resolution.1,
+        d.sample_count.0,
+        d.sample_count.1,
+    ]);
+    put_vec4(&mut buf, OFF_SSAO_ANGLE, [
+        d.min_horizon_sine_squared,
+        d.spiral_turns,
+        d.angle_inc_cos_sin.0,
+        d.angle_inc_cos_sin.1,
+    ]);
+    put_vec4(&mut buf, OFF_SSAO_RADIUS, [
+        d.inv_radius_squared, d.bias, d.peak2, d.intensity,
+    ]);
+    put_vec4(&mut buf, OFF_SSAO_MISC, [
+        d.power, d.projection_scale_radius, randomize, 0.0,
+    ]);
+    Ok(buf)
+}
+
+// ------------------------------------------------------------
+// CPU reference evaluation (executor diff target, not a
+// renderer): fog phase/density/march, bloom compose, SSAO
+// combine apply, TAA clamp+mix.
+// ------------------------------------------------------------
+
+/// Normalized Henyey-Greenstein phase, upstream fogPhase:
+/// (1-g^2) / (4pi * (1+g^2-2g cos)^1.5), 4pi = 12.56637.
+pub fn fog_phase(cos_theta: f64, g: f64) -> f64 {
+    let g2 = g * g;
+    let denom = 1.0 + g2 - 2.0 * g * cos_theta;
+    (1.0 - g2) / (12.56637 * denom * denom.sqrt())
+}
+
+/// Exponential height density, constant below base height.
+pub fn fog_density_at(f: &VolFogParams, y: f64) -> f64 {
+    f.density * (-f.height_falloff * (y - f.height_base).max(0.0)).exp()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogMarchResult {
+    pub inscatter: (f64, f64, f64),
+    pub transmittance: f64,
+    pub steps_taken: u32,
+}
+
+/// CPU mirror of the upstream main march for one ray
+/// (no shadow sampling: shadow factor 1). ray_length is
+/// already depth-truncated by the caller the upstream way:
+/// min(linearDepth / max(dot(rayDir, camFwd), 0.001),
+/// maxDistance) — see fog_ray_length. noise01 is the
+/// per-pixel fract(ign + noiseOffset) sample offset.
+/// Early exit when transmittance < 0.005 (upstream).
+pub fn fog_ray_length(
+    f: &VolFogParams,
+    linear_depth: f64,
+    ray_dot_fwd: f64,
+) -> f64 {
+    (linear_depth / ray_dot_fwd.max(0.001)).min(f.max_distance)
+}
+
+pub fn fog_march_cpu(
+    f: &VolFogParams,
+    cam_pos: (f64, f64, f64),
+    ray_dir: (f64, f64, f64),
+    ray_length: f64,
+    noise01: f64,
+    sun_light: (f64, f64, f64),
+    ambient: (f64, f64, f64),
+) -> PostResult<FogMarchResult> {
+    let len = (ray_dir.0 * ray_dir.0 + ray_dir.1 * ray_dir.1
+        + ray_dir.2 * ray_dir.2)
+        .sqrt();
+    if len <= 0.0 || !len.is_finite() || ray_length < 0.0
+        || !ray_length.is_finite() || !(0.0..1.0).contains(&noise01)
+    {
+        return Err(post_err(
+            "hb_pc_post: fog march cpu inputs out of range"));
+    }
+    let dir = (ray_dir.0 / len, ray_dir.1 / len, ray_dir.2 / len);
+    let dt = ray_length / f.steps as f64;
+    let mut inscatter = (0.0f64, 0.0f64, 0.0f64);
+    let mut transmittance = 1.0f64;
+    let mut taken = 0u32;
+    let mut i = 0u32;
+    while i < f.steps {
+        let t = (i as f64 + noise01) * dt;
+        let y = cam_pos.1 + dir.1 * t;
+        let density = fog_density_at(f, y);
+        let radiance = (
+            sun_light.0 + ambient.0,
+            sun_light.1 + ambient.1,
+            sun_light.2 + ambient.2,
+        );
+        let w = transmittance * density * dt;
+        inscatter.0 += w * f.tint.0 * radiance.0;
+        inscatter.1 += w * f.tint.1 * radiance.1;
+        inscatter.2 += w * f.tint.2 * radiance.2;
+        transmittance *= (-f.extinction * density * dt).exp();
+        taken += 1;
+        if transmittance < 0.005 {
+            break;
+        }
+        i += 1;
+    }
+    Ok(FogMarchResult {
+        inscatter,
+        transmittance,
+        steps_taken: taken,
+    })
+}
+
+/// Bloom HDR compose slot: color + bloom * intensity
+/// (upstream compose-ps). Lighting-mode SSAO does not apply
+/// here; combine-mode SSAO multiplies color by the AO texel.
+pub fn bloom_compose_cpu(
+    color: (f64, f64, f64),
+    bloom_texel: (f64, f64, f64),
+    intensity: f64,
+) -> (f64, f64, f64) {
+    (
+        color.0 + bloom_texel.0 * intensity,
+        color.1 + bloom_texel.1 * intensity,
+        color.2 + bloom_texel.2 * intensity,
+    )
+}
+
+pub fn ssao_combine_cpu(
+    color: (f64, f64, f64),
+    ao: f64,
+) -> (f64, f64, f64) {
+    (color.0 * ao, color.1 * ao, color.2 * ao)
+}
+
+/// TAA resolve texel: neighborhood-clamped premultiplied
+/// history mixed toward current by the blend factor.
+/// (Reversible-tonemap-space mixing at display exposure is
+/// executor shader math; this pins clamp+mix order.)
+pub fn taa_resolve_cpu(
+    current: (f64, f64, f64),
+    history_premul: (f64, f64, f64),
+    neighborhood_lo: (f64, f64, f64),
+    neighborhood_hi: (f64, f64, f64),
+    blend: f64,
+) -> (f64, f64, f64) {
+    let h = clamp_history(history_premul, neighborhood_lo,
+                          neighborhood_hi);
+    let b = blend.clamp(0.0, 1.0);
+    (
+        h.0 + (current.0 - h.0) * b,
+        h.1 + (current.1 - h.1) * b,
+        h.2 + (current.2 - h.2) * b,
+    )
+}
+
+// ------------------------------------------------------------
+// Contract registry: PC pass -> existing executor, with
+// divergences. Read from the tree 2026-12-31 (hb_gpu
+// fog_pass/ssao/fog_chain/fog_upsample, hb_post_process
+// bloom/taa, hb_volumetric_fog params). Nothing here is
+// executed by hb_pc_post; statuses never claim otherwise.
+// ------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContractStatus {
+    /// Executor exists but semantics diverge as registered;
+    /// feeding PC params verbatim would change the image.
+    ExecutorDivergent,
+    /// No executor for this pass; GPU execution blocked.
+    NoExecutorBlocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContractEntry {
+    pub effect: &'static str,
+    pub pc_pass: &'static str,
+    pub executor: &'static str,
+    pub status: ContractStatus,
+    pub divergence: &'static str,
+    pub executed_here: bool,
+}
+
+pub const CONTRACT_REGISTRY: &[ContractEntry] = &[
+    ContractEntry {
+        effect: "volumetricFog",
+        pc_pass: "volFogMain",
+        executor: "hb_gpu fog_pass pack_march_uniform (720B+atlas)",
+        status: ContractStatus::ExecutorDivergent,
+        divergence: "sigma/albedo/intensity fields vs PC density/\
+                     extinction; fog size ceil vs PC floor; lights \
+                     array in one march vs PC dir main + local quads; \
+                     early-exit T hb_volumetric_fog 0.01 vs PC 0.005",
+        executed_here: false,
+    },
+    ContractEntry {
+        effect: "volumetricFog",
+        pc_pass: "volFogLocal",
+        executor: "hb_gpu fog_local_* (lights in march uniform)",
+        status: ContractStatus::ExecutorDivergent,
+        divergence: "PC additive per-light quads preserve main-pass \
+                     transmittance alpha; hb_gpu folds local lights \
+                     into the march, no separate additive pass",
+        executed_here: false,
+    },
+    ContractEntry {
+        effect: "volumetricFog",
+        pc_pass: "volFogCombine",
+        executor: "hb_gpu fog_upsample/fog_chain composite (16B)",
+        status: ContractStatus::ExecutorDivergent,
+        divergence: "hb_gpu bilateral upsample + TAA EMA history \
+                     (alpha 0.2) inside composite; PC combine is \
+                     depth-aware upsample only, temporal resolve \
+                     is the separate TAA pass",
+        executed_here: false,
+    },
+    ContractEntry {
+        effect: "ssao",
+        pc_pass: "ssaoBuffer/ssaoLighting",
+        executor: "hb_gpu ssao pack_ssao_uniform (48B, 16 taps)",
+        status: ContractStatus::ExecutorDivergent,
+        divergence: "fixed 16-tap hemisphere kernel, radius metres, \
+                     half-res, depth+normal inputs vs PC spiral \
+                     horizon samples param, R8 buffer at ssao.scale, \
+                     depth-only; PC depth-aware blur pair and \
+                     lighting-mode shading consumption not in \
+                     hb_gpu ssao contract",
+        executed_here: false,
+    },
+    ContractEntry {
+        effect: "bloom",
+        pc_pass: "bloomBlur",
+        executor: "none (hb_post_process bloom = Bevy config + \
+                   bob scalar mapping, mip chain not copied)",
+        status: ContractStatus::NoExecutorBlocked,
+        divergence: "no hb_gpu bloom mip executor exists; PC plan \
+                     (levels/prefilter/compose) has no GPU home yet",
+        executed_here: false,
+    },
+    ContractEntry {
+        effect: "taa",
+        pc_pass: "taaResolve",
+        executor: "none (hb_gpu fog_chain EMA is fog-composite \
+                   history only; hb_post_process TAA blocked on bob)",
+        status: ContractStatus::NoExecutorBlocked,
+        divergence: "no general history resolve executor: no \
+                     reprojection, neighborhood clamp or jitter \
+                     accumulation outside the fog composite EMA",
+        executed_here: false,
+    },
+];
+
+pub fn contract_counts() -> (usize, usize) {
+    let mut divergent = 0usize;
+    let mut blocked = 0usize;
+    let mut i = 0usize;
+    while i < CONTRACT_REGISTRY.len() {
+        match CONTRACT_REGISTRY[i].status {
+            ContractStatus::ExecutorDivergent => divergent += 1,
+            ContractStatus::NoExecutorBlocked => blocked += 1,
+        }
+        i += 1;
+    }
+    (divergent, blocked)
+}

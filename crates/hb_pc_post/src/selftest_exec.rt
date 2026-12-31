@@ -1,0 +1,550 @@
+// Selftest for exec.rt + uniforms.rt: RT allocation /
+// lifetimes / dependency edges, std140 offset readbacks,
+// CPU reference values, contract registry, negative probes
+// (tampered plans and out-of-range pack inputs fail loud).
+
+use crate::chain::PassKind;
+use crate::exec::{
+    alias_candidates, build_exec_plan, validate_exec_plan,
+    ResourceId, RtFormat,
+};
+use crate::params::{
+    post_err, CameraFrameConfig, HdrFormat, PostResult, SsaoType,
+    ToneMap,
+};
+use crate::passes::Size;
+use crate::uniforms::{
+    bloom_compose_cpu, contract_counts, fog_density_at,
+    fog_march_cpu, fog_phase, fog_ray_length,
+    pack_bloom_uniform, pack_fog_combine_uniform,
+    pack_fog_local_uniform, pack_fog_main_uniform,
+    pack_ssao_uniform, pack_taa_uniform, read_uniform_f32,
+    ssao_combine_cpu, ssao_derived, taa_resolve_cpu,
+    ContractStatus, BLOOM_UNIFORM_BYTES, CONTRACT_REGISTRY,
+    FOG_COMBINE_UNIFORM_BYTES, FOG_LOCAL_UNIFORM_BYTES,
+    FOG_MAIN_UNIFORM_BYTES, OFF_BLOOM_COMPOSE,
+    OFF_BLOOM_SOURCE_SIZE, OFF_FOG_AMBIENT, OFF_FOG_LIGHT_COLOR,
+    OFF_FOG_LIGHT_DIR, OFF_FOG_LOCAL_MARCH, OFF_FOG_LOCAL_TINT,
+    OFF_FOG_PARAMS, OFF_FOG_PROJ_SCALE, OFF_FOG_SCATTER,
+    OFF_FOG_TINT_EXTINCTION, OFF_SSAO_ANGLE, OFF_SSAO_MISC,
+    OFF_SSAO_POSITION, OFF_SSAO_RADIUS, OFF_SSAO_RESOLUTION,
+    OFF_TAA_HISTORY_SIZE, OFF_TAA_JITTERS, OFF_TAA_PARAMS,
+    SSAO_UNIFORM_BYTES, TAA_UNIFORM_BYTES,
+};
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn approx32(a: f32, b: f64) -> bool {
+    (a as f64 - b).abs() < 1e-6
+}
+
+fn check(cond: bool, msg: &'static str) -> PostResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+fn full_cfg() -> CameraFrameConfig {
+    let mut cfg = CameraFrameConfig::defaults();
+    cfg.ssao.kind = SsaoType::Combine;
+    cfg.vol_fog.enabled = true;
+    cfg.vol_fog.has_directional_light = true;
+    cfg.vol_fog.local_omni_lights = true;
+    cfg.vol_fog.clustered_lighting = true;
+    cfg.taa.enabled = true;
+    cfg.bloom.intensity = 0.05;
+    cfg
+}
+
+fn alloc_of(
+    plan: &crate::exec::ExecPlan,
+    r: ResourceId,
+) -> Option<crate::exec::RtAlloc> {
+    let mut i = 0usize;
+    while i < plan.allocs.len() {
+        if plan.allocs[i].resource == r {
+            return Some(plan.allocs[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn pass_index(
+    plan: &crate::exec::ExecPlan,
+    name: &'static str,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < plan.passes.len() {
+        if plan.passes[i].name == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn run_exec() -> PostResult<usize> {
+    let mut n = 0usize;
+    let out = Size::new(1920, 1080).unwrap();
+    let full = full_cfg();
+    let plan = build_exec_plan(&full, out, (true, false))?;
+
+    // plan is a plan: never executed, validates clean
+    n += check(!plan.executed && validate_exec_plan(&plan).is_ok(),
+               "exec plan executed=false and valid")?;
+    // expansion: chain 13 -> +ssao blur pair +half downsample
+    // +bloom down9/up8 replacing 1 bloomBlur = 13+2+1+16
+    n += check(plan.passes.len() == 32,
+               "exec expansion pass count 32")?;
+    n += check(pass_index(&plan, "ssaoBlurH").is_some()
+                   && pass_index(&plan, "sceneColorHalfDownsample")
+                       .is_some()
+                   && pass_index(&plan, "bloomDown").is_some()
+                   && pass_index(&plan, "bloomUp").is_some(),
+               "exec expansion names present")?;
+
+    // allocations: fog half-res RGBA16F, ssao R8 full-res,
+    // history RGBA16F persistent, bloom mip0 quarter scene
+    let fog = alloc_of(&plan, ResourceId::FogBuffer).unwrap();
+    n += check(fog.size == Size { width: 960, height: 540 }
+                   && fog.format == RtFormat::Rgba16f
+                   && fog.bytes == 960 * 540 * 8,
+               "fog RT half-res rgba16f bytes")?;
+    let ssao = alloc_of(&plan, ResourceId::SsaoBuffer).unwrap();
+    n += check(ssao.format == RtFormat::R8
+                   && ssao.bytes == 1920 * 1080,
+               "ssao RT R8 upstream format")?;
+    let hist = alloc_of(&plan, ResourceId::TaaHistoryWrite).unwrap();
+    n += check(hist.format == RtFormat::Rgba16f
+                   && hist.size == out,
+               "history RT at-least-half-float scene size")?;
+    let mip0 = alloc_of(&plan, ResourceId::BloomMip(0)).unwrap();
+    n += check(mip0.size == Size { width: 480, height: 270 },
+               "bloom mip0 quarter scene (half source halved)")?;
+    n += check(alloc_of(&plan, ResourceId::BloomMip(8)).is_some()
+                   && alloc_of(&plan, ResourceId::BloomMip(9))
+                       .is_none(),
+               "bloom mips exactly levels=9")?;
+
+    // lifetimes: fog written by main, last read by combine;
+    // ssao buffer lives until HDR compose; scene depth from
+    // scene render to TAA resolve
+    let fog_main = pass_index(&plan, "volFogMain").unwrap();
+    let fog_combine = pass_index(&plan, "volFogCombine").unwrap();
+    n += check(fog.first_pass == fog_main
+                   && fog.last_pass == fog_combine,
+               "fog RT lifetime main..combine")?;
+    let compose_hdr = pass_index(&plan, "composeHdr").unwrap();
+    n += check(ssao.last_pass == compose_hdr,
+               "ssao buffer live until HDR compose")?;
+    let depth = alloc_of(&plan, ResourceId::SceneDepth).unwrap();
+    let scene_i = pass_index(&plan, "scene").unwrap();
+    let taa_i = pass_index(&plan, "taaResolve").unwrap();
+    n += check(depth.first_pass == scene_i
+                   && depth.last_pass == taa_i
+                   && depth.format == RtFormat::Depth32f,
+               "scene depth lifetime scene..taa")?;
+
+    // dependency edges: combine reads fog from local march
+    // (nearest writer), bloomDown0 reads half downsample,
+    // composeScene reads TAA write history
+    let mut edge_ok = 0usize;
+    let mut e = 0usize;
+    while e < plan.edges.len() {
+        let ed = plan.edges[e];
+        if ed.resource == ResourceId::FogBuffer
+            && ed.reader == fog_combine
+            && plan.passes[ed.writer].name == "volFogLocal"
+        {
+            edge_ok += 1;
+        }
+        if ed.resource == ResourceId::SceneColorHalf
+            && plan.passes[ed.reader].name == "bloomDown"
+            && plan.passes[ed.writer].name
+                == "sceneColorHalfDownsample"
+        {
+            edge_ok += 1;
+        }
+        if ed.resource == ResourceId::TaaHistoryWrite
+            && plan.passes[ed.reader].name == "composeScene"
+            && ed.writer == taa_i
+        {
+            edge_ok += 1;
+        }
+        e += 1;
+    }
+    n += check(edge_ok == 3, "dep edges nearest-writer x3")?;
+    n += check(plan.peak_live_bytes > 0
+                   && plan.peak_live_bytes <= plan.transient_bytes,
+               "peak live within transient total")?;
+
+    // disabled frame: scene+after into Output only
+    let mut off = full;
+    off.enabled = false;
+    let off_plan = build_exec_plan(&off, out, (true, false))?;
+    n += check(off_plan.passes.len() == 2
+                   && off_plan.allocs.len() == 1
+                   && off_plan.transient_bytes == 0,
+               "disabled exec plan output only")?;
+    // lighting SSAO: prepass depth + ssao before scene, scene
+    // reads ssao buffer, no ssao read at compose
+    let mut lit = CameraFrameConfig::defaults();
+    lit.ssao.kind = SsaoType::Lighting;
+    let lit_plan = build_exec_plan(&lit, out, (true, false))?;
+    n += check(alloc_of(&lit_plan, ResourceId::PrepassDepth)
+                   .is_some()
+                   && pass_index(&lit_plan, "ssaoLighting").unwrap()
+                       < pass_index(&lit_plan, "scene").unwrap(),
+               "lighting ssao prepass before scene")?;
+    // blur off: no SsaoTemp allocation
+    let mut noblur = full;
+    noblur.ssao.blur_enabled = false;
+    let nb_plan = build_exec_plan(&noblur, out, (true, false))?;
+    n += check(alloc_of(&nb_plan, ResourceId::SsaoTemp).is_none()
+                   && nb_plan.passes.len() == plan.passes.len() - 2,
+               "ssao blur off drops temp RT + pair")?;
+    // alias candidates: disjoint same-shape transient pair
+    // exists in full plan or is honestly empty; function is
+    // pure over allocs (synthetic disjoint pair pinned)
+    let synth = vec![
+        crate::exec::RtAlloc {
+            resource: ResourceId::SsaoTemp,
+            size: Size { width: 64, height: 64 },
+            format: RtFormat::R8,
+            bytes: 4096,
+            first_pass: 0,
+            last_pass: 1,
+        },
+        crate::exec::RtAlloc {
+            resource: ResourceId::SsaoBuffer,
+            size: Size { width: 64, height: 64 },
+            format: RtFormat::R8,
+            bytes: 4096,
+            first_pass: 2,
+            last_pass: 3,
+        },
+        crate::exec::RtAlloc {
+            resource: ResourceId::FogBuffer,
+            size: Size { width: 64, height: 64 },
+            format: RtFormat::R8,
+            bytes: 4096,
+            first_pass: 1,
+            last_pass: 2,
+        },
+    ];
+    n += check(alias_candidates(&synth).len() == 1,
+               "alias candidate disjoint same-shape only")?;
+
+    // ---- negative probes: tampered plans fail loud ----
+    let mut bad = build_exec_plan(&full, out, (true, false))?;
+    bad.executed = true;
+    n += check(validate_exec_plan(&bad).is_err(),
+               "plan claiming execution rejected")?;
+    let mut bad = build_exec_plan(&full, out, (true, false))?;
+    bad.allocs[0].bytes += 4;
+    n += check(validate_exec_plan(&bad).is_err(),
+               "tampered alloc bytes rejected")?;
+    let mut bad = build_exec_plan(&full, out, (true, false))?;
+    bad.allocs[0].last_pass += 1;
+    n += check(validate_exec_plan(&bad).is_err(),
+               "tampered lifetime rejected")?;
+    let mut bad = build_exec_plan(&full, out, (true, false))?;
+    bad.edges.pop();
+    n += check(validate_exec_plan(&bad).is_err(),
+               "dropped dep edge rejected")?;
+    let mut bad = build_exec_plan(&full, out, (true, false))?;
+    // undeclared feedback: fog main also reads its own target
+    let fm = pass_index(&bad, "volFogMain").unwrap();
+    bad.passes[fm].reads.push(ResourceId::FogBuffer);
+    n += check(validate_exec_plan(&bad).is_err(),
+               "undeclared feedback loop rejected")?;
+    let mut bad = build_exec_plan(&full, out, (true, false))?;
+    // read-before-write: move fog combine to the front
+    let fc = pass_index(&bad, "volFogCombine").unwrap();
+    let combine_pass = bad.passes.remove(fc);
+    bad.passes.insert(0, combine_pass);
+    n += check(validate_exec_plan(&bad).is_err(),
+               "read before write rejected")?;
+
+    // ---- fog uniform packing (std140 offsets pinned) ----
+    let fog_size = Size { width: 960, height: 540 };
+    let fu = pack_fog_main_uniform(
+        &full, fog_size, 3, 2.0, (1.0, 0.5, 0.25),
+        (0.0, 1.0, 0.0), 0.75, (1.0, 2.0),
+    )?;
+    n += check(fu.len() == FOG_MAIN_UNIFORM_BYTES
+                   && approx32(read_uniform_f32(&fu, OFF_FOG_PARAMS),
+                               0.01)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_PARAMS + 12),
+                       300.0),
+               "fogParams density/maxDistance at 0")?;
+    n += check(approx32(read_uniform_f32(&fu, OFF_FOG_SCATTER), 0.6)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_SCATTER + 4), 24.0)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_SCATTER + 8),
+                       3.0 * 0.618034)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_SCATTER + 12),
+                       0.75),
+               "scatterParams aniso/steps/noise/shadow")?;
+    n += check(approx32(
+                       read_uniform_f32(&fu, OFF_FOG_TINT_EXTINCTION + 12),
+                       1.0)
+                   && approx32(read_uniform_f32(&fu, OFF_FOG_AMBIENT),
+                               0.02 * 2.0)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_LIGHT_COLOR), 2.0)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_LIGHT_COLOR + 4),
+                       1.0)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_LIGHT_DIR + 12),
+                       1.0)
+                   && approx32(read_uniform_f32(&fu, OFF_FOG_PROJ_SCALE),
+                               1.0)
+                   && approx32(
+                       read_uniform_f32(&fu, OFF_FOG_PROJ_SCALE + 4),
+                       0.5),
+               "tint/ambient/light/projScale exposure scaling")?;
+    // local-only fog: ambient-only main pack (light zeroed,
+    // dir up, shadowIntensity 1 upstream)
+    let mut local_only = full;
+    local_only.vol_fog.has_directional_light = false;
+    let lu = pack_fog_main_uniform(
+        &local_only, fog_size, 0, 1.0, (9.0, 9.0, 9.0),
+        (1.0, 0.0, 0.0), 0.25, (1.0, 1.0),
+    )?;
+    n += check(approx32(read_uniform_f32(&lu, OFF_FOG_LIGHT_COLOR), 0.0)
+                   && approx32(
+                       read_uniform_f32(&lu, OFF_FOG_LIGHT_DIR + 4), 1.0)
+                   && approx32(
+                       read_uniform_f32(&lu, OFF_FOG_LIGHT_DIR + 12), 0.0)
+                   && approx32(
+                       read_uniform_f32(&lu, OFF_FOG_SCATTER + 12), 1.0),
+               "no dir light: lightColor 0 dir up shadow 1")?;
+    let lpu = pack_fog_local_uniform(&full, 3)?;
+    n += check(lpu.len() == FOG_LOCAL_UNIFORM_BYTES
+                   && approx32(
+                       read_uniform_f32(&lpu, OFF_FOG_LOCAL_MARCH + 4),
+                       12.0)
+                   && approx32(
+                       read_uniform_f32(&lpu, OFF_FOG_LOCAL_MARCH + 12),
+                       1.0)
+                   && approx32(
+                       read_uniform_f32(&lpu, OFF_FOG_LOCAL_TINT + 12),
+                       1.0),
+               "local marchParams steps/extinction/tint")?;
+    let cu = pack_fog_combine_uniform(fog_size);
+    n += check(cu.len() == FOG_COMBINE_UNIFORM_BYTES
+                   && approx32(read_uniform_f32(&cu, 0), 960.0)
+                   && approx32(read_uniform_f32(&cu, 8), 1.0 / 960.0),
+               "combine uFogTextureSize shape")?;
+    n += check(pack_fog_main_uniform(
+                   &CameraFrameConfig::defaults(), fog_size, 0, 1.0,
+                   (1.0, 1.0, 1.0), (0.0, 1.0, 0.0), 1.0, (1.0, 1.0),
+               )
+               .is_err()
+                   && pack_fog_local_uniform(&local_only, 0).is_ok()
+                   && pack_fog_main_uniform(
+                       &full, fog_size, 0, -1.0, (1.0, 1.0, 1.0),
+                       (0.0, 1.0, 0.0), 1.0, (0.0, 1.0),
+                   )
+                   .is_err(),
+               "fog pack inactive/negative exposure loud")?;
+
+    // ---- bloom / taa / ssao packing ----
+    let mut thr = full;
+    thr.bloom.threshold = 2.0;
+    let bu = pack_bloom_uniform(&thr, out)?;
+    n += check(bu.len() == BLOOM_UNIFORM_BYTES
+                   && approx32(read_uniform_f32(&bu, OFF_BLOOM_COMPOSE),
+                               0.05)
+                   && approx32(
+                       read_uniform_f32(&bu, OFF_BLOOM_COMPOSE + 8), 1.0)
+                   && approx32(
+                       read_uniform_f32(&bu, OFF_BLOOM_COMPOSE + 12), 1.0)
+                   && approx32(
+                       read_uniform_f32(&bu, OFF_BLOOM_SOURCE_SIZE), 960.0),
+               "bloom compose intensity/knee/prefilter/source")?;
+    n += check(pack_bloom_uniform(
+                   &CameraFrameConfig::defaults(), out)
+               .is_err(),
+               "bloom pack inactive loud")?;
+    let tu = pack_taa_uniform(&full, out, out, 1, 1.5)?;
+    n += check(tu.len() == TAA_UNIFORM_BYTES
+                   && approx32(read_uniform_f32(&tu, OFF_TAA_PARAMS + 8),
+                               1.5)
+                   && approx32(
+                       read_uniform_f32(&tu, OFF_TAA_PARAMS + 12), 0.05)
+                   && approx32(
+                       read_uniform_f32(&tu, OFF_TAA_HISTORY_SIZE), 1920.0)
+                   && read_uniform_f32(&tu, OFF_TAA_JITTERS)
+                       != read_uniform_f32(&tu, OFF_TAA_JITTERS + 8),
+               "taa exposure/blend/history/jitter cur!=prev")?;
+    let mut no_tonemap = full;
+    no_tonemap.rendering.tone_mapping = ToneMap::None;
+    let tu2 = pack_taa_uniform(&no_tonemap, out, out, 0, 1.5)?;
+    n += check(approx32(read_uniform_f32(&tu2, OFF_TAA_PARAMS + 8), 1.0)
+                   && read_uniform_f32(&tu2, OFF_TAA_JITTERS)
+                       == read_uniform_f32(&tu2, OFF_TAA_JITTERS + 8),
+               "taaExposure 1 without tonemap, frame0 prev=cur")?;
+
+    let d = ssao_derived(&full, out, (1.0, 2.0))?;
+    n += check(approx(d.position_params.0, 2.0)
+                   && approx(d.position_params.1, 1.0)
+                   && approx(d.sample_count.0, 12.0)
+                   && approx(d.sample_count.1, 1.0 / 12.0)
+                   && approx(d.spiral_turns, 10.0)
+                   && approx(d.bias, 0.001)
+                   && approx(d.peak2, 9.0)
+                   && approx(d.inv_radius_squared, 1.0 / 900.0),
+               "ssao derived position/samples/peak/bias")?;
+    n += check(approx(
+                   d.intensity,
+                   2.0 * (3.0 * 2.0 * std::f64::consts::PI) * 0.5
+                       / 12.0)
+                   && approx(d.projection_scale_radius,
+                             0.5 * 1080.0 * 2.0 * 30.0)
+                   && approx(d.min_horizon_sine_squared,
+                             (10.0f64 * std::f64::consts::PI / 180.0)
+                                 .sin()
+                                 .powi(2)),
+               "ssao derived intensity/projScale/minAngle")?;
+    let su = pack_ssao_uniform(&full, out, (1.0, 2.0), false, 0.7)?;
+    n += check(su.len() == SSAO_UNIFORM_BYTES
+                   && approx32(read_uniform_f32(&su, OFF_SSAO_POSITION),
+                               2.0)
+                   && approx32(
+                       read_uniform_f32(&su, OFF_SSAO_RESOLUTION + 8),
+                       12.0)
+                   && approx32(
+                       read_uniform_f32(&su, OFF_SSAO_ANGLE + 4), 10.0)
+                   && approx32(
+                       read_uniform_f32(&su, OFF_SSAO_RADIUS + 4), 0.001)
+                   && approx32(read_uniform_f32(&su, OFF_SSAO_MISC), 6.0)
+                   && approx32(
+                       read_uniform_f32(&su, OFF_SSAO_MISC + 8), 0.0),
+               "ssao uniform offsets, randomize off packs 0")?;
+    let mut rnd = full;
+    rnd.ssao.randomize = true;
+    let su2 = pack_ssao_uniform(&rnd, out, (1.0, 2.0), true, 0.7)?;
+    n += check(approx32(read_uniform_f32(&su2, OFF_SSAO_MISC + 8), 0.7)
+                   && approx32(
+                       read_uniform_f32(&su2, OFF_SSAO_POSITION + 8), 1.0),
+               "ssao randomize blueNoise + orthographic flag")?;
+    let mut zero_radius = full;
+    zero_radius.ssao.radius = 0.0;
+    n += check(ssao_derived(&zero_radius, out, (1.0, 2.0)).is_err()
+                   && pack_ssao_uniform(&full, out, (0.0, 2.0),
+                                        false, 0.0)
+                       .is_err(),
+               "ssao radius 0 / projDiag 0 loud (no div0)")?;
+
+    // ---- CPU reference evaluation ----
+    n += check(approx(fog_phase(0.0, 0.0), 1.0 / 12.56637)
+                   && fog_phase(1.0, 0.6) > fog_phase(-1.0, 0.6),
+               "HG phase isotropic + forward peak")?;
+    let f = &full.vol_fog;
+    n += check(approx(fog_density_at(f, -10.0), 0.01)
+                   && approx(fog_density_at(f, 20.0),
+                             0.01 * (-0.05f64 * 20.0).exp()),
+               "height density constant below base, exp above")?;
+    n += check(approx(fog_ray_length(f, 100.0, 0.5), 200.0)
+                   && approx(fog_ray_length(f, 1000.0, 1.0), 300.0)
+                   && approx(fog_ray_length(f, 0.0005, 0.0), 0.5),
+               "fog ray length depth/dot clamped maxDistance")?;
+    // uniform density below base, no sun: analytic check
+    // T = exp(-extinction*density*L), inscatter =
+    // ambient * (1-T)/extinction (tint white, Riemann sum
+    // close at 24 steps)
+    let march = fog_march_cpu(
+        f, (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), 100.0, 0.5,
+        (0.0, 0.0, 0.0), (0.02, 0.02, 0.02),
+    )?;
+    let expect_t = (-0.01f64 * 100.0).exp();
+    n += check((march.transmittance - expect_t).abs() < 1e-9
+                   && (march.inscatter.0
+                       - 0.02 * (1.0 - expect_t))
+                       .abs()
+                       < 0.002
+                   && march.steps_taken == 24,
+               "fog march cpu analytic T + inscatter")?;
+    // dense fog early-exits before all steps
+    let mut dense = full;
+    dense.vol_fog.density = 1.0;
+    let dm = fog_march_cpu(
+        &dense.vol_fog, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 300.0,
+        0.0, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0),
+    )?;
+    n += check(dm.transmittance < 0.005 && dm.steps_taken < 24,
+               "fog march cpu early exit T<0.005")?;
+    n += check(fog_march_cpu(
+                   f, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 10.0, 0.5,
+                   (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+               .is_err()
+                   && fog_march_cpu(
+                       f, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 10.0, 1.0,
+                       (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+                       .is_err(),
+               "fog march cpu zero dir / noise=1 loud")?;
+    n += check(bloom_compose_cpu((1.0, 2.0, 3.0), (0.5, 0.5, 0.5),
+                                 0.05)
+                   == (1.025, 2.025, 3.025)
+                   && ssao_combine_cpu((1.0, 2.0, 3.0), 0.5)
+                       == (0.5, 1.0, 1.5),
+               "bloom compose + ssao combine cpu")?;
+    let resolved = taa_resolve_cpu(
+        (1.0, 1.0, 1.0), (2.0, -1.0, 0.5),
+        (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), 0.05,
+    );
+    n += check(approx(resolved.0, 1.0)
+                   && approx(resolved.1, 0.05)
+                   && approx(resolved.2, 0.525),
+               "taa resolve clamp then mix")?;
+
+    // ---- contract registry ----
+    let (divergent, blocked) = contract_counts();
+    n += check(CONTRACT_REGISTRY.len() == 6
+                   && divergent == 4 && blocked == 2,
+               "contract registry 4 divergent + 2 blocked")?;
+    let mut none_executed = true;
+    let mut bloom_blocked = false;
+    let mut taa_blocked = false;
+    let mut i = 0usize;
+    while i < CONTRACT_REGISTRY.len() {
+        let e = CONTRACT_REGISTRY[i];
+        if e.executed_here {
+            none_executed = false;
+        }
+        if e.effect == "bloom"
+            && e.status == ContractStatus::NoExecutorBlocked
+        {
+            bloom_blocked = true;
+        }
+        if e.effect == "taa"
+            && e.status == ContractStatus::NoExecutorBlocked
+        {
+            taa_blocked = true;
+        }
+        i += 1;
+    }
+    n += check(none_executed && bloom_blocked && taa_blocked,
+               "contract: nothing executed here, bloom/taa blocked")?;
+    // RGBA8 scene: bloom plan absent from exec expansion
+    let mut ldr = full;
+    ldr.rendering.hdr_format = HdrFormat::Rgba8;
+    let ldr_plan = build_exec_plan(&ldr, out, (true, false))?;
+    n += check(alloc_of(&ldr_plan, ResourceId::BloomMip(0)).is_none()
+                   && pass_index(&ldr_plan, "bloomDown").is_none(),
+               "RGBA8 exec plan has no bloom RTs")?;
+    let _ = PassKind::BloomBlur;
+
+    Ok(n)
+}

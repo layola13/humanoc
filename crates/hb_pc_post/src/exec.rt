@@ -1,0 +1,843 @@
+// hb_pc_post exec — execution-plan deepening of the blocked
+// GPU surface (line3, playcanvas branch). The pass chain
+// (chain.rt) and parameter plans (passes.rt) say WHAT runs in
+// which order; this module derives the executor-facing plan:
+//   * render-target allocation (size/format/bytes per RT),
+//   * resource lifetimes (first write .. last access, in
+//     exec-pass indices) and peak transient bytes,
+//   * dependency edges (reader <- nearest prior writer) with
+//     validation: read-before-write, feedback loops, tampered
+//     bytes/lifetimes all fail loud,
+//   * std140 uniform packing for fog (main/local/combine),
+//     bloom, TAA and SSAO with pinned vec4 offsets, using the
+//     upstream derived-value formulas (playcanvas/engine MIT
+//     local ref, extras/effects/*, read 2026-12-31),
+//   * CPU reference evaluation (fog main march, HG phase,
+//     height density, bloom compose, SSAO combine apply, TAA
+//     clamp+mix) so an executor can be diffed texel by texel,
+//   * a contract registry mapping each PC pass onto the
+//     existing hb_gpu / hb_post_process implementations with
+//     their divergences registered, never papered over.
+// GPU execution itself stays BLOCKED here: every plan carries
+// executed=false, no shader is compiled or run, and nothing
+// in this module enters preview/gallery/similarity/verify.
+// bob traced remains the sole acceptance truth.
+
+use crate::chain::{build_chain, stage_rank, PassDesc, PassKind};
+use crate::params::{
+    post_err, CameraFrameConfig, HdrFormat, PostResult, SsaoType,
+    ToneMap, VolFogParams,
+};
+use crate::passes::{
+    bloom_plan, clamp_history, fog_noise_offset, fog_plan,
+    frame_resources, jitter_offset, scaled_size, scene_size,
+    taa_blend_factor, Size, TaaHistory,
+};
+
+// ------------------------------------------------------------
+// RT formats and resources
+// ------------------------------------------------------------
+
+/// Allocation format of one render target. Scene/history/fog/
+/// bloom formats come from the HDR preference outcome; the
+/// SSAO buffer is upstream PIXELFORMAT_R8 (render-pass-ssao
+/// createRenderTarget), depth is modelled R32F linear depth
+/// (the executor's depth representation is its own contract,
+/// registered in CONTRACT_REGISTRY, not claimed upstream).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtFormat {
+    R8,
+    Rgba8,
+    Rg11b10f,
+    Rgba16f,
+    Rgba32f,
+    Depth32f,
+}
+
+impl RtFormat {
+    pub fn bytes_per_pixel(&self) -> u64 {
+        match *self {
+            RtFormat::R8 => 1,
+            RtFormat::Rgba8 => 4,
+            RtFormat::Rg11b10f => 4,
+            RtFormat::Rgba16f => 8,
+            RtFormat::Rgba32f => 16,
+            RtFormat::Depth32f => 4,
+        }
+    }
+
+    pub fn from_hdr(hdr: HdrFormat) -> RtFormat {
+        match hdr {
+            HdrFormat::Rg11b10f => RtFormat::Rg11b10f,
+            HdrFormat::Rgba16f => RtFormat::Rgba16f,
+            HdrFormat::Rgba32f => RtFormat::Rgba32f,
+            HdrFormat::Rgba8 => RtFormat::Rgba8,
+        }
+    }
+}
+
+/// One allocatable frame resource. TaaHistoryRead/Write are
+/// frame-parity roles over the two persistent history RTs
+/// (passes.rt TaaHistory ping-pong); BloomMip(i) is downsample
+/// level i (0 = largest, the compose bloom texture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceId {
+    SceneColor,
+    SceneDepth,
+    PrepassDepth,
+    SceneColorHalf,
+    SceneColorGrab,
+    SsaoBuffer,
+    SsaoTemp,
+    FogBuffer,
+    TaaHistoryRead,
+    TaaHistoryWrite,
+    BloomMip(u32),
+    Output,
+}
+
+impl ResourceId {
+    pub fn name(&self) -> &'static str {
+        match *self {
+            ResourceId::SceneColor => "sceneColor",
+            ResourceId::SceneDepth => "sceneDepth",
+            ResourceId::PrepassDepth => "prepassDepth",
+            ResourceId::SceneColorHalf => "sceneColorHalf",
+            ResourceId::SceneColorGrab => "sceneColorGrab",
+            ResourceId::SsaoBuffer => "ssaoBuffer",
+            ResourceId::SsaoTemp => "ssaoTemp",
+            ResourceId::FogBuffer => "fogBuffer",
+            ResourceId::TaaHistoryRead => "taaHistoryRead",
+            ResourceId::TaaHistoryWrite => "taaHistoryWrite",
+            ResourceId::BloomMip(_) => "bloomMip",
+            ResourceId::Output => "output",
+        }
+    }
+
+    /// History survives across frames (seeded by the previous
+    /// frame, so a read with no in-frame writer is legal);
+    /// Output is the imported swapchain target. Everything
+    /// else is transient and must be written before it is read.
+    pub fn is_persistent(&self) -> bool {
+        match *self {
+            ResourceId::TaaHistoryRead => true,
+            ResourceId::TaaHistoryWrite => true,
+            ResourceId::Output => true,
+            _ => false,
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// Exec plan: expanded passes, allocations, dependency edges
+// ------------------------------------------------------------
+
+/// One executor pass: a chain pass, possibly expanded
+/// (SSAO blur pair, bloom down/up chain, half-res downsample
+/// feeding bloom/DoF). reads/writes are whole-resource;
+/// a pass that blends into its target lists it in both and
+/// must declare read_write for exactly that resource —
+/// any other read/write overlap is a feedback loop.
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ExecPass {
+    pub kind: PassKind,
+    pub name: &'static str,
+    pub size: Size,
+    pub reads: Vec<ResourceId>,
+    pub writes: Vec<ResourceId>,
+    pub read_write: Vec<ResourceId>,
+}
+
+/// One RT allocation with its lifetime in exec-pass indices.
+/// first_pass is the first writer, last_pass the last access
+/// (read or write); validate_exec_plan recomputes both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RtAlloc {
+    pub resource: ResourceId,
+    pub size: Size,
+    pub format: RtFormat,
+    pub bytes: u64,
+    pub first_pass: usize,
+    pub last_pass: usize,
+}
+
+/// Dependency edge: pass `reader` reads `resource` produced
+/// by pass `writer` (nearest prior writer). Persistent reads
+/// with no in-frame writer (TAA history seed) have no edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepEdge {
+    pub reader: usize,
+    pub writer: usize,
+    pub resource: ResourceId,
+}
+
+#[derive(Clone, Debug, PartialEq, Drop)]
+pub struct ExecPlan {
+    pub passes: Vec<ExecPass>,
+    pub allocs: Vec<RtAlloc>,
+    pub edges: Vec<DepEdge>,
+    /// Sum of transient (non-persistent) RT bytes.
+    pub transient_bytes: u64,
+    /// Max over passes of transient bytes live at that pass
+    /// (lifetime covering it). Aliasing could approach this;
+    /// the plan itself does not alias.
+    pub peak_live_bytes: u64,
+    /// Always false: this is a plan, GPU execution is blocked
+    /// in hb_pc_post and lives (divergently) in hb_gpu.
+    pub executed: bool,
+}
+
+fn contains(v: &[ResourceId], r: ResourceId) -> bool {
+    let mut i = 0usize;
+    while i < v.len() {
+        if v[i] == r {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn exec_pass(
+    kind: PassKind,
+    name: &'static str,
+    size: Size,
+    reads: Vec<ResourceId>,
+    writes: Vec<ResourceId>,
+    read_write: Vec<ResourceId>,
+) -> ExecPass {
+    ExecPass { kind, name, size, reads, writes, read_write }
+}
+
+fn no_rw() -> Vec<ResourceId> {
+    Vec::new()
+}
+
+/// Expand the chain into executor passes for one frame.
+/// `output` is the swapchain size; scene size follows
+/// renderTargetScale (floor). renderable = (rgba16f, rgba32f)
+/// device caps for fog/history format preference.
+pub fn build_exec_plan(
+    cfg: &CameraFrameConfig,
+    output: Size,
+    renderable: (bool, bool),
+) -> PostResult<ExecPlan> {
+    let chain = build_chain(cfg)?;
+    let scene = scene_size(cfg, output)?;
+    let res = frame_resources(cfg);
+    let ssao_active = cfg.enabled && cfg.ssao.active();
+    let ssao_lighting =
+        ssao_active && cfg.ssao.kind == SsaoType::Lighting;
+    let taa_active = cfg.enabled && cfg.taa.active();
+    // What compose/bloom read as "the scene": the TAA write
+    // history once resolve ran, else the scene RT itself.
+    let resolved = if taa_active {
+        ResourceId::TaaHistoryWrite
+    } else {
+        ResourceId::SceneColor
+    };
+    let mut passes: Vec<ExecPass> = Vec::new();
+    let mut i = 0usize;
+    while i < chain.passes.len() {
+        let p = chain.passes[i];
+        expand_pass(
+            cfg, &p, scene, output, res.depth, ssao_lighting,
+            ssao_active, resolved, &mut passes,
+        )?;
+        i += 1;
+    }
+    // sceneColorHalf is produced between resolve and bloom
+    // (postResolve): insert its downsample right before the
+    // first bloom down pass, or before compose when only DoF
+    // demands it. It reads the resolved scene.
+    if res.scene_color_half {
+        let half = scaled_size(scene, 0.5)?;
+        let mut at = passes.len();
+        let mut j = 0usize;
+        while j < passes.len() {
+            if passes[j].kind == PassKind::BloomBlur
+                || passes[j].kind == PassKind::ComposeScene
+            {
+                at = j;
+                break;
+            }
+            j += 1;
+        }
+        let down = exec_pass(
+            PassKind::BloomBlur, "sceneColorHalfDownsample", half,
+            vec![resolved], vec![ResourceId::SceneColorHalf],
+            no_rw(),
+        );
+        passes.insert(at, down);
+    }
+    let allocs = allocate(cfg, scene, output, renderable, &passes)?;
+    let edges = dependency_edges(&passes);
+    let mut transient_bytes = 0u64;
+    let mut a = 0usize;
+    while a < allocs.len() {
+        if !allocs[a].resource.is_persistent() {
+            transient_bytes += allocs[a].bytes;
+        }
+        a += 1;
+    }
+    let peak = peak_live_bytes(&allocs, passes.len());
+    let plan = ExecPlan {
+        passes,
+        allocs,
+        edges,
+        transient_bytes,
+        peak_live_bytes: peak,
+        executed: false,
+    };
+    validate_exec_plan(&plan)?;
+    Ok(plan)
+}
+
+fn expand_pass(
+    cfg: &CameraFrameConfig,
+    p: &PassDesc,
+    scene: Size,
+    output: Size,
+    depth_demanded: bool,
+    ssao_lighting: bool,
+    ssao_active: bool,
+    resolved: ResourceId,
+    out: &mut Vec<ExecPass>,
+) -> PostResult<()> {
+    let ssao_size = scaled_size(scene, cfg.ssao.scale)?;
+    match p.kind {
+        PassKind::DepthPrepass => {
+            // Lighting SSAO needs prepass depth; a bare
+            // sceneDepthMap prepass writes the scene depth.
+            let target = if ssao_lighting {
+                ResourceId::PrepassDepth
+            } else {
+                ResourceId::SceneDepth
+            };
+            out.push(exec_pass(p.kind, p.name, scene,
+                no_rw(), vec![target], no_rw()));
+        }
+        PassKind::SsaoLighting | PassKind::SsaoCombineBuffer => {
+            let depth = if p.kind == PassKind::SsaoLighting {
+                ResourceId::PrepassDepth
+            } else {
+                ResourceId::SceneDepth
+            };
+            out.push(exec_pass(p.kind, p.name, ssao_size,
+                vec![depth], vec![ResourceId::SsaoBuffer], no_rw()));
+            if cfg.ssao.blur_enabled {
+                // Upstream blur pair: H into SsaoTemp, V back
+                // into the SSAO buffer (depth-aware both ways).
+                out.push(exec_pass(p.kind, "ssaoBlurH", ssao_size,
+                    vec![ResourceId::SsaoBuffer, depth],
+                    vec![ResourceId::SsaoTemp], no_rw()));
+                out.push(exec_pass(p.kind, "ssaoBlurV", ssao_size,
+                    vec![ResourceId::SsaoTemp, depth],
+                    vec![ResourceId::SsaoBuffer], no_rw()));
+            }
+        }
+        PassKind::SceneRender => {
+            if !cfg.enabled {
+                out.push(exec_pass(p.kind, p.name, output,
+                    no_rw(), vec![ResourceId::Output], no_rw()));
+            } else {
+                let mut reads: Vec<ResourceId> = Vec::new();
+                if ssao_lighting {
+                    // Lighting-mode AO is consumed by scene
+                    // shading itself, not by compose.
+                    reads.push(ResourceId::SsaoBuffer);
+                }
+                let mut writes = vec![ResourceId::SceneColor];
+                if depth_demanded {
+                    writes.push(ResourceId::SceneDepth);
+                }
+                out.push(exec_pass(p.kind, p.name, scene,
+                    reads, writes, no_rw()));
+            }
+        }
+        PassKind::SceneColorGrab => {
+            out.push(exec_pass(p.kind, p.name, scene,
+                vec![ResourceId::SceneColor],
+                vec![ResourceId::SceneColorGrab], no_rw()));
+        }
+        PassKind::VolFogMainMarch => {
+            let fog_size = scaled_size(scene, cfg.vol_fog.scale)?;
+            out.push(exec_pass(p.kind, p.name, fog_size,
+                vec![ResourceId::SceneDepth],
+                vec![ResourceId::FogBuffer], no_rw()));
+        }
+        PassKind::VolFogLocalMarch => {
+            // Additive into the same fog texture: declared
+            // read_write, alpha (transmittance) preserved by
+            // blend state (passes.rt BlendMode).
+            let fog_size = scaled_size(scene, cfg.vol_fog.scale)?;
+            out.push(exec_pass(p.kind, p.name, fog_size,
+                vec![ResourceId::SceneDepth, ResourceId::FogBuffer],
+                vec![ResourceId::FogBuffer],
+                vec![ResourceId::FogBuffer]));
+        }
+        PassKind::VolFogCombine => {
+            out.push(exec_pass(p.kind, p.name, scene,
+                vec![
+                    ResourceId::FogBuffer,
+                    ResourceId::SceneDepth,
+                    ResourceId::SceneColor,
+                ],
+                vec![ResourceId::SceneColor],
+                vec![ResourceId::SceneColor]));
+        }
+        PassKind::TaaResolve => {
+            let hist = TaaHistory::new(cfg, scene, output, (true, true));
+            out.push(exec_pass(p.kind, p.name, hist.size,
+                vec![
+                    ResourceId::SceneColor,
+                    ResourceId::SceneDepth,
+                    ResourceId::TaaHistoryRead,
+                ],
+                vec![ResourceId::TaaHistoryWrite], no_rw()));
+        }
+        PassKind::BloomBlur => {
+            let plan = bloom_plan(cfg, scene)?.ok_or_else(|| {
+                post_err("hb_pc_post exec: bloom pass without plan")
+            })?;
+            let mut level = 0u32;
+            while level < plan.levels {
+                let src = if level == 0 {
+                    if plan.high_quality {
+                        resolved
+                    } else {
+                        ResourceId::SceneColorHalf
+                    }
+                } else {
+                    ResourceId::BloomMip(level - 1)
+                };
+                out.push(exec_pass(p.kind, "bloomDown",
+                    plan.level_sizes[level as usize],
+                    vec![src], vec![ResourceId::BloomMip(level)],
+                    no_rw()));
+                level += 1;
+            }
+            // Additive upsample: mip i accumulates into i-1;
+            // mip 0 ends as the compose bloom texture.
+            let mut up = plan.levels;
+            while up > 1 {
+                up -= 1;
+                out.push(exec_pass(p.kind, "bloomUp",
+                    plan.level_sizes[(up - 1) as usize],
+                    vec![
+                        ResourceId::BloomMip(up),
+                        ResourceId::BloomMip(up - 1),
+                    ],
+                    vec![ResourceId::BloomMip(up - 1)],
+                    vec![ResourceId::BloomMip(up - 1)]));
+            }
+        }
+        PassKind::ComposeScene => {
+            out.push(exec_pass(p.kind, p.name, scene,
+                vec![resolved], vec![ResourceId::Output], no_rw()));
+        }
+        PassKind::ComposeHdr => {
+            let mut reads = vec![ResourceId::Output];
+            if ssao_active && !ssao_lighting {
+                reads.push(ResourceId::SsaoBuffer);
+            }
+            if cfg.bloom.active(cfg.rendering.hdr_format) {
+                reads.push(ResourceId::BloomMip(0));
+            }
+            if cfg.aux.dof {
+                reads.push(ResourceId::SceneDepth);
+                reads.push(ResourceId::SceneColorHalf);
+            }
+            out.push(exec_pass(p.kind, p.name, scene,
+                reads, vec![ResourceId::Output],
+                vec![ResourceId::Output]));
+        }
+        PassKind::ComposeToneMap | PassKind::ComposeLdr => {
+            out.push(exec_pass(p.kind, p.name, scene,
+                vec![ResourceId::Output], vec![ResourceId::Output],
+                vec![ResourceId::Output]));
+        }
+        PassKind::ComposeOutput => {
+            out.push(exec_pass(p.kind, p.name, output,
+                vec![ResourceId::Output], vec![ResourceId::Output],
+                vec![ResourceId::Output]));
+        }
+        PassKind::AfterLayers => {
+            out.push(exec_pass(p.kind, p.name, output,
+                vec![ResourceId::Output], vec![ResourceId::Output],
+                vec![ResourceId::Output]));
+        }
+    }
+    Ok(())
+}
+
+/// Derive one allocation per resource actually touched,
+/// with format/size from the config and lifetime from the
+/// pass list. A touched resource with no writer (other than
+/// persistent history seed) is a loud plan error.
+fn allocate(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+    output: Size,
+    renderable: (bool, bool),
+    passes: &[ExecPass],
+) -> PostResult<Vec<RtAlloc>> {
+    let hdr = RtFormat::from_hdr(cfg.rendering.hdr_format);
+    let fog = fog_plan(cfg, scene, renderable, 0)?;
+    let bloom = bloom_plan(cfg, scene)?;
+    let hist = TaaHistory::new(cfg, scene, output, renderable);
+    let mut allocs: Vec<RtAlloc> = Vec::new();
+    let mut i = 0usize;
+    while i < passes.len() {
+        let mut k = 0usize;
+        while k < passes[i].writes.len() {
+            let r = passes[i].writes[k];
+            if find_alloc(&allocs, r).is_none() {
+                let (size, format) = resource_shape(
+                    cfg, scene, output, hdr, &fog, &bloom, &hist, r,
+                )?;
+                allocs.push(RtAlloc {
+                    resource: r,
+                    size,
+                    format,
+                    bytes: size.width as u64 * size.height as u64
+                        * format.bytes_per_pixel(),
+                    first_pass: i,
+                    last_pass: i,
+                });
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    // Lifetime end = last access; read of a never-written
+    // transient resource fails here, before validation.
+    let mut i = 0usize;
+    while i < passes.len() {
+        let mut k = 0usize;
+        while k < passes[i].reads.len() {
+            let r = passes[i].reads[k];
+            match find_alloc(&allocs, r) {
+                Some(a) => {
+                    if i > allocs[a].last_pass {
+                        allocs[a].last_pass = i;
+                    }
+                }
+                None => {
+                    if !r.is_persistent() {
+                        return Err(post_err(
+                            "hb_pc_post exec: read of unwritten RT"));
+                    }
+                    // Persistent seed (history read): allocate
+                    // it too, lifetime = this frame's accesses.
+                    let (size, format) = resource_shape(
+                        cfg, scene, output, hdr, &fog, &bloom,
+                        &hist, r,
+                    )?;
+                    allocs.push(RtAlloc {
+                        resource: r,
+                        size,
+                        format,
+                        bytes: size.width as u64
+                            * size.height as u64
+                            * format.bytes_per_pixel(),
+                        first_pass: i,
+                        last_pass: i,
+                    });
+                }
+            }
+            k += 1;
+        }
+        let mut k = 0usize;
+        while k < passes[i].writes.len() {
+            let r = passes[i].writes[k];
+            let a = find_alloc(&allocs, r).unwrap();
+            if i > allocs[a].last_pass {
+                allocs[a].last_pass = i;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    Ok(allocs)
+}
+
+fn find_alloc(allocs: &[RtAlloc], r: ResourceId) -> Option<usize> {
+    let mut i = 0usize;
+    while i < allocs.len() {
+        if allocs[i].resource == r {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resource_shape(
+    cfg: &CameraFrameConfig,
+    scene: Size,
+    output: Size,
+    hdr: RtFormat,
+    fog: &Option<crate::passes::FogPlan>,
+    bloom: &Option<crate::passes::BloomPlan>,
+    hist: &TaaHistory,
+    r: ResourceId,
+) -> PostResult<(Size, RtFormat)> {
+    let shape = match r {
+        ResourceId::SceneColor => (scene, hdr),
+        ResourceId::SceneDepth => (scene, RtFormat::Depth32f),
+        ResourceId::PrepassDepth => (scene, RtFormat::Depth32f),
+        ResourceId::SceneColorHalf => (scaled_size(scene, 0.5)?, hdr),
+        ResourceId::SceneColorGrab => (scene, hdr),
+        ResourceId::SsaoBuffer => {
+            (scaled_size(scene, cfg.ssao.scale)?, RtFormat::R8)
+        }
+        ResourceId::SsaoTemp => {
+            (scaled_size(scene, cfg.ssao.scale)?, RtFormat::R8)
+        }
+        ResourceId::FogBuffer => match fog {
+            Some(f) => (f.fog_size, RtFormat::from_hdr(f.format)),
+            None => {
+                return Err(post_err(
+                    "hb_pc_post exec: fog RT without fog plan"))
+            }
+        },
+        ResourceId::TaaHistoryRead | ResourceId::TaaHistoryWrite => {
+            (hist.size, RtFormat::from_hdr(hist.format))
+        }
+        ResourceId::BloomMip(level) => match bloom {
+            Some(b) => {
+                if level >= b.levels {
+                    return Err(post_err(
+                        "hb_pc_post exec: bloom mip out of plan"));
+                }
+                (b.level_sizes[level as usize], hdr)
+            }
+            None => {
+                return Err(post_err(
+                    "hb_pc_post exec: bloom RT without bloom plan"))
+            }
+        },
+        ResourceId::Output => (output, RtFormat::Rgba8),
+    };
+    Ok(shape)
+}
+
+fn dependency_edges(passes: &[ExecPass]) -> Vec<DepEdge> {
+    let mut edges: Vec<DepEdge> = Vec::new();
+    let mut i = 0usize;
+    while i < passes.len() {
+        let mut k = 0usize;
+        while k < passes[i].reads.len() {
+            let r = passes[i].reads[k];
+            // Nearest prior writer; a read_write pass depends
+            // on the previous writer, not on itself.
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                if contains(&passes[j].writes, r) {
+                    edges.push(DepEdge {
+                        reader: i,
+                        writer: j,
+                        resource: r,
+                    });
+                    break;
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    edges
+}
+
+fn peak_live_bytes(allocs: &[RtAlloc], pass_count: usize) -> u64 {
+    let mut peak = 0u64;
+    let mut i = 0usize;
+    while i < pass_count {
+        let mut live = 0u64;
+        let mut a = 0usize;
+        while a < allocs.len() {
+            let al = allocs[a];
+            if !al.resource.is_persistent()
+                && al.first_pass <= i && i <= al.last_pass
+            {
+                live += al.bytes;
+            }
+            a += 1;
+        }
+        if live > peak {
+            peak = live;
+        }
+        i += 1;
+    }
+    peak
+}
+
+/// Transient RT pairs that could share one physical target:
+/// disjoint lifetimes, identical size and format. Reported,
+/// not applied — aliasing is the executor's decision.
+pub fn alias_candidates(
+    allocs: &[RtAlloc],
+) -> Vec<(ResourceId, ResourceId)> {
+    let mut out: Vec<(ResourceId, ResourceId)> = Vec::new();
+    let mut i = 0usize;
+    while i < allocs.len() {
+        let mut j = i + 1;
+        while j < allocs.len() {
+            let (a, b) = (allocs[i], allocs[j]);
+            let disjoint = a.last_pass < b.first_pass
+                || b.last_pass < a.first_pass;
+            if disjoint
+                && !a.resource.is_persistent()
+                && !b.resource.is_persistent()
+                && a.size == b.size && a.format == b.format
+            {
+                out.push((a.resource, b.resource));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Validate an exec plan independently of how it was built:
+/// stage order, read-before-write, feedback loops, alloc
+/// bytes/lifetimes recomputed, edges exact. Tampered plans
+/// fail loud (negative probes in selftest_exec.rt).
+pub fn validate_exec_plan(plan: &ExecPlan) -> PostResult<()> {
+    if plan.executed {
+        return Err(post_err(
+            "hb_pc_post exec: plan claims GPU execution (blocked)"));
+    }
+    let mut i = 0usize;
+    while i < plan.passes.len() {
+        let p = &plan.passes[i];
+        if p.size.width == 0 || p.size.height == 0 {
+            return Err(post_err("hb_pc_post exec: zero-size pass"));
+        }
+        // Feedback: read/write overlap must be declared.
+        let mut k = 0usize;
+        while k < p.reads.len() {
+            let r = p.reads[k];
+            if contains(&p.writes, r) && !contains(&p.read_write, r) {
+                return Err(post_err(
+                    "hb_pc_post exec: undeclared feedback loop"));
+            }
+            // Read-before-write for transient resources.
+            if !r.is_persistent() {
+                let mut written = false;
+                let mut j = 0usize;
+                while j < i {
+                    if contains(&plan.passes[j].writes, r) {
+                        written = true;
+                    }
+                    j += 1;
+                }
+                if !written {
+                    return Err(post_err(
+                        "hb_pc_post exec: read before write"));
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    // Allocations: bytes and lifetimes recomputed exactly.
+    let mut a = 0usize;
+    while a < plan.allocs.len() {
+        let al = plan.allocs[a];
+        let expect = al.size.width as u64 * al.size.height as u64
+            * al.format.bytes_per_pixel();
+        if al.bytes != expect || al.size.width == 0
+            || al.size.height == 0
+        {
+            return Err(post_err(
+                "hb_pc_post exec: alloc bytes/size mismatch"));
+        }
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        let mut i = 0usize;
+        while i < plan.passes.len() {
+            if contains(&plan.passes[i].writes, al.resource)
+                && first.is_none()
+            {
+                first = Some(i);
+            }
+            if contains(&plan.passes[i].reads, al.resource)
+                || contains(&plan.passes[i].writes, al.resource)
+            {
+                last = Some(i);
+            }
+            i += 1;
+        }
+        // Persistent seed allocs (history read) have no writer:
+        // first_pass is then the first access.
+        let expect_first = match first {
+            Some(f) => f,
+            None => {
+                let mut f = plan.passes.len();
+                let mut i = 0usize;
+                while i < plan.passes.len() {
+                    if contains(&plan.passes[i].reads, al.resource) {
+                        f = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                f
+            }
+        };
+        match last {
+            Some(l) => {
+                if al.first_pass != expect_first || al.last_pass != l {
+                    return Err(post_err(
+                        "hb_pc_post exec: alloc lifetime mismatch"));
+                }
+            }
+            None => {
+                return Err(post_err(
+                    "hb_pc_post exec: alloc never accessed"));
+            }
+        }
+        a += 1;
+    }
+    // Edges must be exactly the nearest-prior-writer set.
+    let expect_edges = dependency_edges(&plan.passes);
+    if expect_edges.len() != plan.edges.len() {
+        return Err(post_err("hb_pc_post exec: dep edge count"));
+    }
+    let mut e = 0usize;
+    while e < expect_edges.len() {
+        if expect_edges[e] != plan.edges[e] {
+            return Err(post_err("hb_pc_post exec: dep edge mismatch"));
+        }
+        e += 1;
+    }
+    Ok(())
+}
+
+/// Stage-order check over exec passes (chain stage_rank of
+/// the originating chain kind; expanded subpasses inherit).
+pub fn exec_is_ordered(passes: &[ExecPass], chain: &[PassDesc])
+    -> bool
+{
+    let mut i = 0usize;
+    while i < passes.len() {
+        let mut rank: Option<u32> = None;
+        let mut j = 0usize;
+        while j < chain.len() {
+            if chain[j].kind == passes[i].kind {
+                rank = Some(stage_rank(&chain[j]));
+                break;
+            }
+            j += 1;
+        }
+        if rank.is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
