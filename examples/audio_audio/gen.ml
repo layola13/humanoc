@@ -21,10 +21,10 @@
 open Stroke_scene
 
 let () =
-  ground_plate ();
+  box "ground" (0., 0.8, -0.06) (11., 5., 0.12);
   box "dark" (-2.6,0.,1.5) (1.6,1.2,3.0);
   cone "cyan" (-1.7,0.,1.5) (-0.6,0.,1.5) 0.85;
-  sphere "yellow" (-1.75,0.,1.5) 0.32;
+  sphere "yellow" (-1.55,0.,1.5) 0.26;
   List.iteri (fun i r ->
     arc "cyan" (-0.5,0.,1.5) r (1.,0.,0.) (0.,0.,1.)
       (-.pi/.3.) (pi/.3.) 0.045) [0.7;1.15;1.6];
@@ -36,4 +36,5 @@ let () =
   circle "yellow" (3.4,0.,3.1) 0.55 (1.,0.,0.) (0.,0.,1.) 0.04;
   arrow "yellow" (3.95,0.,3.1) (3.95,0.,3.75) 0.04 0.14;
   text "white" (-1.5,0.,4.0) (0.42,0.,0.) (0.,0.,0.6) 0.035 "AUDIO";
+  text "white" (2.80,0.,2.14) (0.22,0.,0.) (0.,0.,0.32) 0.03 "LOOP";
   Printf.printf "audio_audio: %d glb parts written\n" (count ())

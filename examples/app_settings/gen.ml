@@ -25,9 +25,9 @@ let () =
   (* OtherSettings{enabled} group=counter *)
   Hb_geometry.box_scene "other_group.glb" (-3.800, 0.000, 1.100) (1.700, 0.700, 1.100) 0.0;
   (* same group name merges *)
-  Hb_geometry.box_scene "merge_shaft.glb" (-2.400, 0.000, 1.850) (1.000, 0.700, 0.120) 0.0;
+  Hb_geometry.box_scene "merge_shaft.glb" (-2.400, 0.000, 1.850) (1.000, 0.700, 0.200) 0.0;
   (* same group name merges *)
-  Hb_geometry.box_scene "merge_head.glb" (-1.900, 0.000, 1.850) (0.340, 0.500, 0.340) 45.0;
+  Hb_geometry.box_scene "merge_head.glb" (-1.900, 0.000, 1.850) (0.440, 0.500, 0.440) 45.0;
   (* settings.toml [counter] section *)
   Hb_geometry.box_scene "toml_section.glb" (-0.900, 0.000, 1.850) (1.700, 0.700, 2.200) 0.0;
   (* CounterDisplay text (UI excluded) *)
@@ -51,10 +51,10 @@ let () =
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
-  Stroke_scene.text "white" (-4.613, -0.48, 2.420) (0.185, 0., 0.) (0., 0., 0.280) 0.035 "COUNTER";
+  Stroke_scene.text "white" (-4.526, -0.48, 2.420) (0.165, 0., 0.) (0., 0., 0.280) 0.035 "COUNTER";
   Stroke_scene.text "white" (-4.455, -0.48, 0.920) (0.211, 0., 0.) (0., 0., 0.320) 0.035 "OTHER";
   Stroke_scene.text "white" (-1.514, -0.48, 1.680) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "TOML";
-  Stroke_scene.text "dark" (1.204, -0.48, 2.220) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "COUNT";
+  Stroke_scene.text "white" (1.204, -0.48, 2.220) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "COUNT";
   Stroke_scene.text "white" (0.927, -0.48, 0.580) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "+1";
   Stroke_scene.text "white" (2.427, -0.48, 0.580) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "-1";
   Stroke_scene.text "white" (3.550, -0.48, 2.020) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "SAVE";

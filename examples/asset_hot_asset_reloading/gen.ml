@@ -48,6 +48,6 @@ let () =
   variant "torus_ghost.gltf" "[0.107, 0.122, 0.158, 0.35]"
     ",\"alphaMode\":\"BLEND\"";
   Hb_geometry.box_scene "source_file.glb" (-0.25, 0., -1.55) (2.6, 0.9, 0.18) 0.;
-  Hb_geometry.box_scene "caption_plate.glb" (0.000, -1.000, -1.500) (7.000, 0.160, 0.600) 0.;
-  Stroke_scene.text "white" (-3.200, -1.120, -1.690) (0.3122, 0., 0.) (0., 0., 0.380) 0.035 "HOT RELOAD TORUS";
+  Hb_geometry.box_scene "caption_plate.glb" (0.000, -1.000, -1.320) (6.600, 0.160, 0.600) 0.;
+  Stroke_scene.text "white" (-2.970, -1.120, -1.510) (0.2900, 0., 0.) (0., 0., 0.380) 0.035 "HOT RELOAD TORUS";
   print_endline "asset_hot_asset_reloading: true torus x2 + diagram parts ready"

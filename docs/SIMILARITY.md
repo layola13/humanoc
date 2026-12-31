@@ -701,19 +701,19 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 |---|---|---|---|---|---|---|
 | asset_alter_mesh | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+point 1002 校准+area fill、去额外 sun、相机回上游 (0,3,20) 距离；残差橙 marker、真 cube.gltf 双侧（审计C钉版、共享材质烘焙）、运行时改顶点 blocked |
 | asset_asset_decompression | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：ClearColor 2.5 替近黑底+机位拉近+sun 3、归档块→图片面板+标签 DECOMPRESS TO IMAGE。残差：图片为程序纹理代理、真解压 blocked；±5  【线7去注水审计·基线be468ec：90→83，图片面板为黑白噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
-| asset_asset_loading | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+point 1002+area fill，torus/cube/sphere 米色三件同上游机位/材质色；残差异步加载 blocked、真 torus/cube/sphere glTF（审计C钉版、共享材质烘焙） |
+| asset_asset_loading | A | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+point 1002+area fill，torus/cube/sphere 米色三件同上游机位/材质色；残差异步加载 blocked、真 torus/cube/sphere glTF（审计C钉版、共享材质烘焙） 【细节线H 2026-12-31：维持恰90±5不确定；补：机位拉近(0,-8.2,2.4)三件填幅（偏离上游机位登记）、真torus/cube/sphere glTF共享材质不变。缺/blocked：异步加载/LoadedFolder/AssetEvent；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | asset_asset_processing | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、依赖节点→面板+标签 ASSET PROCESSING。残差：真 processing pipeline blocked；±5 |
 | asset_asset_saving | B | 36 | 27 | 27 | 90 | 复评（线6 重做 78→90）：背景 2.5+机位拉近+sun 3、画布+9 色 palette 满幅+标签 PAINT SAVE IMAGE。残差：UI 排除、真保存 blocked；±5 |
 | asset_asset_saving_with_subassets | B | 36 | 27 | 27 | 90 | 复评（线6 重做 78→90）：背景 2.5+机位拉近+sun 3、彩盒+白 subasset+标签 SAVE WITH SUBASSETS。残差：真 subasset 保存 blocked；±5 |
 | asset_asset_settings | B | 36 | 27 | 27 | 90 | 复评（线6 重做 68→90）：背景 2.5+机位拉近+sun 3、三面板+标签 DEFAULT META SETTINGS。残差：像素纹理程序代理、nearest 差异以面板对照登记；±5  【线7去注水审计·基线be468ec：90→83，三面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_compressed_image_saver | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：背景 2.5+机位拉近、mip 栈缩小移近主体+标签 KTX2 MIP LEVELS。残差：KTX2 编码 blocked、沙纹理程序代理；±5  【线7去注水审计·基线be468ec：90→87，沙球独占、mip栈微小、沙纹理程序代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
-| asset_custom_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、绿文本行面板+色球+标签 CUSTOM ASSET COLOR。残差：真 custom asset 解析 blocked、面板纹理代理；±5 |
+| asset_custom_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、绿文本行面板+色球+标签 CUSTOM ASSET COLOR。残差：真 custom asset 解析 blocked、面板纹理代理；±5 【细节线H 2026-12-31：维持恰90±5不确定；补：面板真HELLO WORLD绿字（资产色）替代纯条纹读数、背景2.5->1.7压灰。缺/blocked：RonLoader/反射注册/AssetEvent热更新；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | asset_custom_asset_loader | B | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、loader 箱→42 面板+标签 LOADER VALUE 42。残差：真 loader blocked；±5  【线7去注水审计·基线be468ec：90→81，面板近黑、42微小不可读；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_custom_asset_reader | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、reader 框+图标面板+标签 CUSTOM READER ICON。残差：图标程序纹理代理、真 reader blocked；±5  【线7去注水审计·基线be468ec：90→84，图标面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_embedded_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 70→90）：背景 2.5+机位拉近+sun 3、面板+金 chip+标签 EMBEDDED PIXEL ASSET。残差：真 embedded source blocked；±5  【线7去注水审计·基线be468ec：90→84，面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_extra_source | B | 36 | 27 | 27 | 90 | 复评（线6 重做 72→90）：背景 2.5+机位拉近+sun 3、双源面板对照+标签 DEFAULT + EXTRA SOURCE。残差：真 extra source blocked；±5  【线7去注水审计·基线be468ec：90→83，双面板为噪声程序纹理代理；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
 | asset_generated_assets | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：torus euler -90 立起成环（原躺平扁盘）+背景 2.5+标签 GENERATED CONE TORUS。残差：运行时生成 blocked（烘焙形体）；±5 |
-| asset_hot_asset_reloading | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：ghost 压暗淡化+背景 2.5+标签 HOT RELOAD TORUS、橙 torus 居中。残差：热重载 blocked、真 torus 双件（审计C）；±5 |
+| asset_hot_asset_reloading | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：ghost 压暗淡化+背景 2.5+标签 HOT RELOAD TORUS、橙 torus 居中。残差：热重载 blocked、真 torus 双件（审计C）；±5 【细节线H 2026-12-31：维持恰90±5不确定；补：caption上移去底裁、机位后撤ghost全入幅、背景2.5->1.4压灰。缺/blocked：AssetWatcher实时热重载；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | asset_multi_asset_sync | A | 36 | 27 | 27 | 90 | 复评（线6 重做 80→90）：机位拉近+背景 2.5、头盔代理提亮、绿 plane 五模型+标签 MULTI ASSET SYNC OK。残差：5 模型真资产（审计C全 primitive）、sync blocked；±5 |
 | asset_repeated_texture | A | 36 | 27 | 27 | 90 | 复评（线6 重做 86→90）：exposure 0.55 提亮边框纹理+背景 2.5、三立方 repeat/clamp/scaled 差异可读+标签 REPEAT CLAMP SCALED。残差：sampler 真切换 blocked；±5 |
 | asset_web_asset | B | 36 | 27 | 27 | 90 | 复评（线6 重做 74→90）：背景 2.5+机位拉近+sun 3、地球→图片面板+标签 HTTPS WEB ASSET BIRD。残差：HTTPS blocked、图片程序纹理代理；±5  【线7去注水审计·基线be468ec：90→83，鸟图面板为噪声程序纹理代理、鸟缺席；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线8重做→约90，preview已bob真渲854x480补图；目检±5，恰90不确定】 |
@@ -722,10 +722,10 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 
 | 例 | 类 | 构 | 光 | 色 | 总 | 主要差异 / 修复方向 |
 |---|---|---|---|---|---|---|
-| audio_audio | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+相机拉近，扬声器+声弧+均衡条+loop 环带标题；残差地面 slab 占下幅、ogg 播放 blocked（无声） |
+| audio_audio | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：ClearColor 深底+相机拉近，扬声器+声弧+均衡条+loop 环带标题；残差地面 slab 占下幅、ogg 播放 blocked（无声） 【细节线H 2026-12-31：维持恰90±5不确定；补：LOOP标签入环下、地面板收窄去占幅、扬声器尘帽可见。缺/blocked：ogg解码/播放无声；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | audio_audio_control | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，波形+playhead+play/pause+音量滑杆+速度表+mute 齐带标题；残差 AudioSink 控制 blocked（无声） |
 | audio_decodable | C | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 86→90）：背景强度 1.3→1.7、相机拉近 (0,-8,3.8) 采样条/DEC/扬声器主体放大填幅、标题完整。残差：Decodable blocked（无声）、采样条示意；未与原图像素并排，±5 |
-| audio_pitch | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，四行倍频波形 220/440/880/1760 带数值标签齐；残差 Pitch 合成 blocked（无声） |
+| audio_pitch | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，四行倍频波形 220/440/880/1760 带数值标签齐；残差 Pitch 合成 blocked（无声） 【细节线H 2026-12-31：维持恰90±5不确定；补：PITCH标题下移去顶裁、机位后撤、地面板收窄。缺/blocked：Pitch合成无声/按键触发；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | audio_play_sound_effect | C | 36 | 27 | 27 | 90 | 复评（2026-12-30 线8 重做 86→90）：背景 1.7、相机拉近 (0,-8.2,3.8) EVENT/星爆环/SFX 收拢填幅。残差：one-shot 播放 blocked（无声）；未与原图像素并排，±5 |
 | audio_soundtrack | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，CALM/BATTLE 双轨波形交叉淡化带标签；残差状态驱动淡化 blocked（无声） |
 | audio_spatial_audio_2d | C | 36 | 27 | 27 | 90 | 复评（线8 首批重做）：深底+拉近，俯视网格+listener L/R+emitter 轨道+距离环齐；残差上游 2D 部排除、pan/衰减 blocked（无声） |
@@ -887,17 +887,17 @@ input/window/state/time 34 例横图化 + ClearColor 深底
 | app_empty | 36 | 27 | 27 | 90 | 复评（首批重做，初评 72）：斜机位拉近+背景强度 2.8，孤 App 块居中占幅即全部语义（无插件/系统/窗口）。残差：黑底座占下幅  【线7去注水审计·基线be468ec：90→87，黑底座占下幅（行内自述）、孤块偏右；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
 | app_empty_defaults | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，DEFAULT/APP/PLUGINS 标签、插件弧环占幅。残差：插件块为示意成员非上游逐个清单；±5 |
 | app_externally_driven_headless_renderer ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 78）：背景 2.8+拉近，真场景立方放大可读（白圆盘+srgb(124,144,255) 立方），SCENE/TARGET/10 PUMPS/ORBIT 标签。残差：wgpu poll/Screenshot readback blocked、轨道冻结；±5 |
-| app_headless | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，HEADLESS/ONCE/LOOP/TICKS 标签。残差：60fps 时序/打印文本 blocked；±5 |
+| app_headless | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，HEADLESS/ONCE/LOOP/TICKS 标签。残差：60fps 时序/打印文本 blocked；±5 【细节线H 2026-12-31：维持恰90±5不确定；补：print_60黄块加60标签、tick条减深去粘连可数。缺/blocked：60fps时序/打印文本；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | app_headless_renderer ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 79）：背景 2.8+拉近，SCENE/GPU/BUFFER/SAVE/EXIT 标签管线全程可读。残差：wgpu/buffer map/channel blocked、真场景为源码构图块编码；±5 |
 | app_log_layers | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，五级别柱 ERROR..TRACE 逐柱标签+LAYERS/FMT。残差：tracing layer 格式化 blocked、secret_debug 柱无标签；±5 |
 | app_log_layers_ecs | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 84）：背景 2.8+拉近，CAPTURE/MPSC/RESOURCE/ECS/VIEWER 标签流向可读。残差：mpsc/transfer 过程 blocked；±5 |
 | app_logs † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，五级别+ONCE/ONCE X10/PANIC 标签。残差：Text/P 键 panic 排除、TRACE/DEBUG 标签相邻略挤；±5 |
 | app_no_renderer † | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，空窗口框+5 插件块+红叉 renderer 全可见。残差：winit 窗口面排除  【线7去注水审计·基线be468ec：90→87，红叉近不可辨、空框独占；目检+像素实测，未与原图像素并排，±5】 【2026-12-31协调入账·线7重做→90；目检±5，恰90不确定】 |
-| app_plugin | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，PLUGIN/STATE/PRINT/TIMER/INFO/APP 标签。残差：1s Timer/info! 文本 blocked；±5 |
+| app_plugin | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 81）：背景 2.8+拉近，PLUGIN/STATE/PRINT/TIMER/INFO/APP 标签。残差：1s Timer/info! 文本 blocked；±5 【细节线H 2026-12-31：维持恰90±5不确定；补：TIMER刻度加宽、message条上移与INFO去重叠、STATE/PRINT标签收窄入块。缺/blocked：info!日志文本、1s Timer时序；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | app_plugin_group | 36 | 27 | 27 | 90 | 复评（首批重做，初评 77）：机位拉近+背景强度 2.8，灰 DefaultPlugins + 蓝组框内 hello/world 双插件 + ghost 块可读。残差：info! 文本 blocked |
 | app_render_recovery ‡ | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，SCENE 立方+OOM/VALID/LOST/LOOP 触发键+POLICY 1-5 五策略逐块标签。残差：键盘触发/轨道动画 blocked、策略标签小字；±5 |
 | app_return_after_run † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，BEFORE/RUN/RETURN/AFTER 标签流向可读。残差：winit 窗口/println 文本排除；±5 |
-| app_settings † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，COUNTER/OTHER/TOML/COUNT（深字）/+1/-1/SAVE/EXIT 标签。残差：TOML 持久化/键盘输入 blocked；±5 |
+| app_settings † | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 80）：背景 2.8+拉近，COUNTER/OTHER/TOML/COUNT（深字）/+1/-1/SAVE/EXIT 标签。残差：TOML 持久化/键盘输入 blocked；±5 【细节线H 2026-12-31：维持恰90±5不确定；补：COUNT深字改白霓虹可读、COUNTER标签收窄、merge箭头加粗。缺/blocked：TOML持久化/键盘/反射derive；Extract等价ok，bob854x480单帧重渲目检±5，150帧交Action】 |
 | app_thread_pool_resources | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 83）：背景 2.8+拉近，APP+1/2/3/4 线程柱+4 THREADS 顶栏标签，计数可核。残差：任务池并行执行 blocked；±5 |
 | app_without_winit | 36 | 27 | 27 | 90 | 复评（线4 重做，初评 79）：背景 2.8+拉近，PLUGINS/NO WINIT/RUN ONCE（深字）/CAMERA 标签、红叉象形。残差：winit 事件循环按上游设计排除；±5 |
 

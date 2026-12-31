@@ -19,4 +19,7 @@ let () =
      on dark plate; each stroke segment is its own part. *)
   Hb_geometry.box_scene "caption_plate.glb" (0.000, -0.550, -1.950) (7.600, 0.160, 0.600) 0.;
   Stroke_scene.text "white" (-3.500, -0.670, -2.140) (0.3030, 0., 0.) (0., 0., 0.380) 0.035 "CUSTOM ASSET COLOR";
+  (* Detail pass H: upstream text itself, in the asset colour,
+     on the panel front (bars texture alone read as noise). *)
+  Stroke_scene.text "green" (-1.960, -0.160, 0.640) (0.280, 0., 0.) (0., 0., 0.420) 0.035 "HELLO WORLD";
   Printf.printf "asset_custom_asset: 2 parts + 1 textures written\n"

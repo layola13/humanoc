@@ -31,34 +31,34 @@ let () =
   (* print_message_system (Update) *)
   Hb_geometry.box_scene "print_system.glb" (-1.100, 0.000, 1.700) (1.500, 0.700, 2.000) 0.0;
   (* Timer 1s Repeating finished -> info!(message) [0] *)
-  Hb_geometry.box_scene "timer_tick_0.glb" (1.200, 0.000, 2.600) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "timer_tick_0.glb" (1.200, 0.000, 2.600) (0.160, 0.700, 0.500) 0.0;
   (* Timer 1s Repeating finished -> info!(message) [1] *)
-  Hb_geometry.box_scene "timer_tick_1.glb" (1.950, 0.000, 2.600) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "timer_tick_1.glb" (1.950, 0.000, 2.600) (0.160, 0.700, 0.500) 0.0;
   (* Timer 1s Repeating finished -> info!(message) [2] *)
-  Hb_geometry.box_scene "timer_tick_2.glb" (2.700, 0.000, 2.600) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "timer_tick_2.glb" (2.700, 0.000, 2.600) (0.160, 0.700, 0.500) 0.0;
   (* Timer 1s Repeating finished -> info!(message) [3] *)
-  Hb_geometry.box_scene "timer_tick_3.glb" (3.450, 0.000, 2.600) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "timer_tick_3.glb" (3.450, 0.000, 2.600) (0.160, 0.700, 0.500) 0.0;
   (* Timer 1s Repeating finished -> info!(message) [4] *)
-  Hb_geometry.box_scene "timer_tick_4.glb" (4.200, 0.000, 2.600) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "timer_tick_4.glb" (4.200, 0.000, 2.600) (0.160, 0.700, 0.500) 0.0;
   (* "This is an example plugin" printed *)
-  Hb_geometry.box_scene "message_0.glb" (1.200, 0.000, 1.500) (0.550, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "message_0.glb" (1.200, 0.000, 1.620) (0.500, 0.700, 0.350) 0.0;
   (* "This is an example plugin" printed *)
-  Hb_geometry.box_scene "message_1.glb" (1.950, 0.000, 1.500) (0.550, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "message_1.glb" (1.950, 0.000, 1.620) (0.500, 0.700, 0.350) 0.0;
   (* "This is an example plugin" printed *)
-  Hb_geometry.box_scene "message_2.glb" (2.700, 0.000, 1.500) (0.550, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "message_2.glb" (2.700, 0.000, 1.620) (0.500, 0.700, 0.350) 0.0;
   (* "This is an example plugin" printed *)
-  Hb_geometry.box_scene "message_3.glb" (3.450, 0.000, 1.500) (0.550, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "message_3.glb" (3.450, 0.000, 1.620) (0.500, 0.700, 0.350) 0.0;
   (* "This is an example plugin" printed *)
-  Hb_geometry.box_scene "message_4.glb" (4.200, 0.000, 1.500) (0.550, 0.700, 0.350) 0.0;
+  Hb_geometry.box_scene "message_4.glb" (4.200, 0.000, 1.620) (0.500, 0.700, 0.350) 0.0;
   (* App + DefaultPlugins + PrintMessagePlugin *)
   Hb_geometry.box_scene "app_block.glb" (3.200, 0.000, 0.550) (2.600, 0.700, 0.700) 0.0;
   (* Similarity redo (docs/SIMILARITY.md): stroke labels so the
      encoding reads from the frame (no-label cap), white neon
      on the front plane; each stroke segment is its own part. *)
   Stroke_scene.text "white" (-3.141, -0.48, 3.520) (0.251, 0., 0.) (0., 0., 0.380) 0.035 "PLUGIN";
-  Stroke_scene.text "white" (-3.937, -0.48, 1.520) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "STATE";
-  Stroke_scene.text "white" (-1.837, -0.48, 1.520) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "PRINT";
+  Stroke_scene.text "white" (-3.851, -0.48, 1.520) (0.210, 0., 0.) (0., 0., 0.360) 0.035 "STATE";
+  Stroke_scene.text "white" (-1.751, -0.48, 1.520) (0.210, 0., 0.) (0., 0., 0.360) 0.035 "PRINT";
   Stroke_scene.text "white" (1.963, -0.48, 2.980) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "TIMER";
-  Stroke_scene.text "white" (2.150, -0.48, 0.980) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "INFO";
+  Stroke_scene.text "white" (2.150, -0.48, 0.920) (0.224, 0., 0.) (0., 0., 0.340) 0.035 "INFO";
   Stroke_scene.text "white" (2.844, -0.48, 0.380) (0.198, 0., 0.) (0., 0., 0.300) 0.035 "APP";
   Printf.printf "app_plugin: %d glb parts written\n" (18 + Stroke_scene.count ())

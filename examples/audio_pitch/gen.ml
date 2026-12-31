@@ -21,7 +21,7 @@
 open Stroke_scene
 
 let () =
-  ground_plate ();
+  box "ground" (0., 0.8, -0.06) (11., 5., 0.12);
   let rows = [("cyan",3.,"220"); ("green",6.,"440");
               ("yellow",12.,"880"); ("magenta",24.,"1760")] in
   List.iteri (fun i (name,cycles,label) ->
@@ -29,5 +29,5 @@ let () =
     wave name (-3.6) 2.6 0. z 0.34 cycles 0.035;
     text "white" (3.0,0.,z -. 0.22) (0.26,0.,0.) (0.,0.,0.4) 0.03 label;
     box name (-4.3,0.,z) (0.35,0.35,0.35)) rows;
-  text "white" (-1.4,0.,5.0) (0.42,0.,0.) (0.,0.,0.6) 0.035 "PITCH";
+  text "white" (-1.4,0.,4.72) (0.42,0.,0.) (0.,0.,0.6) 0.035 "PITCH";
   Printf.printf "audio_pitch: %d glb parts written\n" (count ())

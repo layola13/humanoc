@@ -25,29 +25,29 @@ let () =
   (* App 2: run_loop(1/60s), LogPlugin disabled *)
   Hb_geometry.box_scene "run_loop_app.glb" (0.200, 0.000, 1.300) (1.700, 0.700, 2.200) 0.0;
   (* counter tick at 60 fps [0] *)
-  Hb_geometry.box_scene "loop_tick_0.glb" (1.700, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_0.glb" (1.700, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [1] *)
-  Hb_geometry.box_scene "loop_tick_1.glb" (1.940, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_1.glb" (1.940, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [2] *)
-  Hb_geometry.box_scene "loop_tick_2.glb" (2.180, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_2.glb" (2.180, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [3] *)
-  Hb_geometry.box_scene "loop_tick_3.glb" (2.420, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_3.glb" (2.420, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [4] *)
-  Hb_geometry.box_scene "loop_tick_4.glb" (2.660, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_4.glb" (2.660, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [5] *)
-  Hb_geometry.box_scene "loop_tick_5.glb" (2.900, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_5.glb" (2.900, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [6] *)
-  Hb_geometry.box_scene "loop_tick_6.glb" (3.140, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_6.glb" (3.140, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [7] *)
-  Hb_geometry.box_scene "loop_tick_7.glb" (3.380, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_7.glb" (3.380, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [8] *)
-  Hb_geometry.box_scene "loop_tick_8.glb" (3.620, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_8.glb" (3.620, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [9] *)
-  Hb_geometry.box_scene "loop_tick_9.glb" (3.860, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_9.glb" (3.860, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [10] *)
-  Hb_geometry.box_scene "loop_tick_10.glb" (4.100, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_10.glb" (4.100, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* counter tick at 60 fps [11] *)
-  Hb_geometry.box_scene "loop_tick_11.glb" (4.340, 0.000, 1.900) (0.090, 0.700, 0.420) 0.0;
+  Hb_geometry.box_scene "loop_tick_11.glb" (4.340, 0.000, 1.900) (0.120, 0.350, 0.420) 0.0;
   (* prints count when count % 60 == 0 *)
   Hb_geometry.box_scene "print_60.glb" (1.700, 0.000, 2.750) (0.500, 0.700, 0.500) 0.0;
   (* no windowing / no renderer plugins *)
@@ -59,4 +59,5 @@ let () =
   Stroke_scene.text "white" (-4.047, -0.48, 1.120) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "ONCE";
   Stroke_scene.text "white" (-0.447, -0.48, 1.120) (0.264, 0., 0.) (0., 0., 0.400) 0.035 "LOOP";
   Stroke_scene.text "white" (2.263, -0.48, 1.280) (0.238, 0., 0.) (0., 0., 0.360) 0.035 "TICKS";
+  Stroke_scene.text "white" (2.100, -0.48, 2.580) (0.200, 0., 0.) (0., 0., 0.300) 0.035 "60";
   Printf.printf "app_headless: %d glb parts written\n" (18 + Stroke_scene.count ())
