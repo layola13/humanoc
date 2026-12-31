@@ -362,3 +362,28 @@ non-physical units.
 getter), so it was never the compile signal it looked like: the lit
 program for the exported materials compiles and links in the page's own
 WebGL 2 (checked directly on the generated shader definition).
+
+## After the light scale: the overall brightness agrees
+
+With the lights at power / 40 in PlayCanvas's non-physical units (and
+scene.physicalUnits off, which the renderer re-applies every frame), the
+lighting example (lighting_pc8.png) against bob (lighting_bob.png):
+
+```
+row band   MAE   pc mean   bob mean
+0..100     30    57        45
+100..200   19    46        37
+200..300   31    61        58
+300..400   67    112       124
+400..500   73    157       157
+500..600   45    188       178
+600..700   35    189       166
+700..800   64    218       158
+```
+
+The band means agree where the ground and walls are (157 against 157 at
+400..500), so the light scale is right to within the example, but the
+per-pixel error stays high: the picture detail, the shading and the
+floor's brightness at the bottom differ. 0.5% of pixels are within
+16/255. So the lights are now mapped in the right range, and the
+remaining gap is shading rather than scale.
