@@ -715,9 +715,9 @@ uniform 布局、CPU 四案例同门、α=1 history
 恒等、负向门、SPIR-V 词数钉）。
 
 残余 blocked（如实登记）：半分辨率雾生产者
-仍 CPU 上传探针 texel，未与 fog_frame march
-输出真接（march→bilateral composite 一条链
-待接，语义/绑定已是注册形）；history RGBA8
+CPU 上传探针 texel 一项已由 §18 真接链
+supersede（本节探针保留为 composite 数学单元
+探针）；history RGBA8
 探针形，生产 RGBA16F 未落；相机运动
 reprojection/历史失效（cut/disocclusion）未做，
 α 固定 EMA；depth_sigma 固定 1m，未按深度
@@ -780,3 +780,71 @@ omni cube-face/cascade 仍 CPU 契约；nearest
 （march tap 常量 bias）；真 GPU 帧率未验。
 bob traced 仍唯一验收真相，GPU/fast 帧不进
 preview/台账/verify。
+
+## 18. march → 双边上采样 + TAA 真接链（2026-12-31 线1）
+
+§16 残余「半分辨率雾生产者仍 CPU 上传探针 texel，
+未与 fog_frame march 输出真接」本节 supersede：
+`hb_gpu_probe --fog-chain` 一条链真跑——几何
+full-res（scene L_surf + depth_full）+ 几何
+half-res（depth_half）→ march half-res（427×240，
+depth_half 截断、shadow atlas binding2 单 tap 螺旋、
+IGN jitter 黄金比逐帧轮换、32 步确定性步进，无真
+光追）输出 RGBA16F (L_ins, T) **直绑**双边
+composite 的 fog_half（binding2，scene/depth_full/
+depth_half/history 六 binding 注册形）→ 双边 2×2
+深度感知 tap + EMA history 双图 ping-pong MRT →
+full-res（854×480）colour。链内**零 CPU 上传
+fog/scene/depth/history texel**（history 由 GPU
+clear 初始化，clear_upsample_history）；CPU 上传只剩
+uniform、探针顶点与 shadow atlas texel（producer
+残余 §17 独立登记）。契约/判据 fog_chain.rt，编排
+fog_chain_frame.rt，device bring-up 抽共享
+fog_device.rt（旧探针帧保留私有副本，迁移残余）。
+`--fog-upsample` 保留为 composite 数学单元探针
+（合成 dither 输入量渗漏/RMSE），不再是生产者形；
+`--fog` 保留为 march 单元探针（同分辨率 composite）。
+
+判据（full-res 回读，fog_chain::verify_chain_pixels）：
+双 σ 闭式、shaft、遮挡截断、shadow atlas 沿用
+fog_scene 门；新增剪影边缘带（occluder 左缘内
+1–3px 带对截断闭式， plain bilinear 会把远雾渗进
+该带）与 TAA transition 门（occluded seed α=1 →
+clear 帧 α=0.2 lag 须近 occluded gain、15 帧后
+recovered 须近 clear gain；history 被忽略/stuck
+双负向自测钉死）。三案例各 16 帧（seed α=1 +
+15×EMA α=0.2），jitter 真开、EMA 平均真 march
+dither。
+
+探针证据（SwiftShader CPU ICD 可逆指向，非真
+GPU、不报帧率；无 ICD loud BLOCKED exit 3）：
+--fog-chain 854×480 exit 0——σ0.025 误差
+(0.30,0.49,0.40)、σ0.075 (0.32,0.47,0.26) 字节
+（门 2.5）；shaft gain +11.6/+21.1；遮挡截断误差
+≤0.40、分离 B +10.0；边缘带误差 (0.26,0.37,0.25)、
+分离 B +9.8（双边 tap 不串边）；shadow occ gain
++4.2 vs clear +21.1、左 +0.0 vs +22.1、右 lit
++11.6 vs +18.3、wall delta 0.34；TAA lag gain
++7.7（EMA 预测 occ+0.2·span=7.6）、recovered
++20.5（预测 20.5），history 真消费且真收敛。
+RGBA16F march 缓冲直绑声明 Rgba8 的 composite
+采样形在 SwiftShader 解码正确（闭式误差为证）；
+真 GPU 上 SPIR-V image format 与 view format
+一致性未验，登记。--fog/--fog-upsample 回归
+exit 0 数字不变；小尺寸 loud 拒绝、模式互斥
+exit 2。hb_gpu selftest 399（chain 纯探针 +12，
+隔离 HEAD 构建验；共享树他线在途自测红非本线）。
+
+残余 blocked（如实登记）：scene 包帧
+（fog_package_frame）仍同分辨率 composite，未接
+本链（包几何 full/half 双深度 + 包灯 march 喂
+bilateral+TAA 是下一节）；history RGBA8（生产
+RGBA16F 未落，§16 残余不变）；相机运动
+reprojection/历史失效未做，α 固定 EMA、seed
+α=1 即 cut 形；depth_sigma 固定 1m；局部灯
+per-light quad（§12）未并入本链 march（主 march
+全灯步进）；GLSL/WGSL 源未编译，真跑手写
+SPIR-V；真 GPU 帧率未验（SwiftShader 48 帧
+march+composite 约 58s 墙钟，CPU ICD 数不冒充
+帧率）。bob traced 仍唯一验收真相，GPU/fast
+帧不进 preview/台账/verify。

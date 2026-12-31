@@ -103,7 +103,7 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
 | 管线（SPIR-V 生成链 + pipeline/descriptor） | 未登记，待该线实测回填 | — | glslangValidator 未装（上节 (d)），生成物进仓口径未定 |
 | 几何/相机（线4 buffer/camera/depth/descriptor） | 上传层实测通过，无帧（下条） | --geometry SwiftShader exit 0 / 无 ICD exit 3 / selftest +47 | 管线 vertex-input+uniform shader+深度附件集成未落，立方体未真画 |
 | 场景（Extract environment 面 D2 + GPU 消费） | scene 包真 draw 实测通过（下条，线2；消费端线5） | --scene-package SwiftShader 854x480 exit 0（subject 47793/409920、逆序字节等同、三 mutation 全 subject 像素动）/ 无 ICD exit 3 / selftest 200 | fog march 轴向/998 校准、bloom post、blend 真混合 |
-| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑+包几何+shadow atlas 喂主 march） | 真雾帧实测通过（探针场景 §10 + scene 包真几何 §13，docs/FOG_CHANNEL.md） | --fog SwiftShader exit 0（双 σ 误差 ≤0.46、截断分离 B +9.9）；--scene-package volumetric_fog 包 --fog SwiftShader exit 0（427×240，包 draw MRT 线性深度→march binding1 截断→composite，σ0.08/0.24 误差 0.25 字节、截断分离 46.2 vs 预测 46.4、前景 102227px 深度均值 7.12m）/ 无 ICD exit 3 / 无 σ 包 exit 1 | shadow atlas 已喂主 march（binding2 单 tap 螺旋，探针遮断实测 §15；producer GPU depth render pass 已落地 §17 替代 CPU 上传、包帧 producer-clear atlas+灯禁用故包 inscatter 仍无遮挡洗白登记）、双边上采样+TAA history 已真跑（§16，march 输出未真接、探针 texel 上传）、area→point 近似、bloom 未消费；呈现近似 g=0.5/albedo=0.5 登记，bob 唯一验收真相 |
+| fog（raymarch 体积，σ 原样映射，线3+线1 深度真绑+包几何+shadow atlas 喂主 march） | 真雾帧实测通过（探针场景 §10 + scene 包真几何 §13，docs/FOG_CHANNEL.md） | --fog SwiftShader exit 0（双 σ 误差 ≤0.46、截断分离 B +9.9）；--scene-package volumetric_fog 包 --fog SwiftShader exit 0（427×240，包 draw MRT 线性深度→march binding1 截断→composite，σ0.08/0.24 误差 0.25 字节、截断分离 46.2 vs 预测 46.4、前景 102227px 深度均值 7.12m）/ 无 ICD exit 3 / 无 σ 包 exit 1 | shadow atlas 已喂主 march（binding2 单 tap 螺旋，探针遮断实测 §15；producer GPU depth render pass 已落地 §17 替代 CPU 上传、包帧 producer-clear atlas+灯禁用故包 inscatter 仍无遮挡洗白登记）、双边上采样+TAA history 已真跑（§16 单元探针）且 march 输出已真接链（§18 --fog-chain，零 CPU fog/scene/depth 上传）、area→point 近似、bloom 未消费；呈现近似 g=0.5/albedo=0.5 登记，bob 唯一验收真相 |
 | shafts（多光柱/spot 锥形态） | 未登记，待该线实测回填 | — | 预览分柱≠验收分柱，须明示（GPU_EVAL §3.2） |
 | 防双真相守卫（线8） | 已落可执行守卫，收尾复跑实测通过（下条） | 真仓 violations=0（preview_png=297、ledger_lines=2334）/ 自测负向 4/4 / 入口负向 exit 2 | 见下条残余（zTXt 不解码、无标记冒充测不出） |
 | sys 拆分（线8） | sys.rt 998→643 行，管线类型拆出；gpu_build stale 清单已补 sys/pipeline_types.rt 并实证触发重编（下条） | selftest 200 / touch pipeline_types 后 hb_gpu 非 cached 重编 exit 0 | 无（本项残余关闭） |
@@ -578,12 +578,32 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   mirror mean err ≤0.231B、max ≤2B。无 ICD
   BLOCKED exit 3；--fog/--fog-local 回归
   exit 0。fog_upsample 自测 +34。
-- 残余（如实登记）：半分辨率雾生产者仍 CPU
-  上传探针 texel，未与 march 输出真接；
-  history RGBA8 探针形（生产 RGBA16F 未落）；
-  相机运动 reprojection/历史失效未做；
-  GLSL/WGSL composite 源未编译。bob 唯一
-  验收真相，GPU 帧不进 preview/台账/verify。
+- 残余（如实登记）：半分辨率雾生产者 CPU 上传
+  探针 texel 已由 §18 真接链 supersede（本探针
+  保留为 composite 数学单元探针）；history
+  RGBA8 探针形（生产 RGBA16F 未落）；相机运动
+  reprojection/历史失效未做；GLSL/WGSL
+  composite 源未编译。bob 唯一验收真相，GPU
+  帧不进 preview/台账/verify。
+
+### 雾 march→双边+TAA 真接链（线1）
+
+- 形态：`--fog-chain` 几何 full+half 双深度 →
+  march half-res RGBA16F 直绑 composite fog_half
+  → 双边+TAA full-res，零 CPU fog/scene/depth/
+  history 上传（history GPU clear）；三案例各
+  16 帧（双 σ + occluded→clear TAA transition）。
+  细节 docs/FOG_CHANNEL.md §18。
+- 实测（SwiftShader）：854×480 exit 0，双 σ
+  误差 ≤0.49B、边缘带分离 B +9.8、shadow occ
+  gain +4.2 vs clear +21.1、TAA lag +7.7 /
+  recovered +20.5 与 EMA 预测吻合；无 ICD
+  BLOCKED exit 3；--fog/--fog-upsample 回归
+  exit 0。selftest 399（chain +12）。
+- 残余：包帧未接本链、history RGBA8、无
+  reprojection、局部灯 quad 未并入、真 GPU
+  帧率未验。bob 唯一验收真相，GPU/fast 帧
+  不进 preview/台账/verify。
 
 ## 残余 / 下一节门槛
 

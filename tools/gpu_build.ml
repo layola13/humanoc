@@ -119,6 +119,7 @@ let build_crate (name, root, deps, _) =
                "fog_upsample_pipeline.rt"; "fog_upsample_frame.rt";
                "fog_upsample_selftest.rt";
                "fog_chain.rt"; "fog_chain_selftest.rt";
+               "fog_chain_frame.rt"; "fog_device.rt";
                "scene_package.rt"; "scene_glb.rt";
                "scene_node.rt";
                "scene_consume.rt"; "scene_selftest.rt";
