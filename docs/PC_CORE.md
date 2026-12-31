@@ -7,7 +7,7 @@ MIT，PlayCanvas contributors；只学算法/接口组织，
 Rattle 重实现，不抄资产）。深化轮（线1）逐模块补齐
 mat3/packing/kernel/event/tags/collections/path/uri/
 string/constants/shape。
-落地：`crates/hb_pc_core/src/*.rt`（7330 行，单文件
+落地：`crates/hb_pc_core/src/*.rt`（7329 行，单文件
 ≤753 行，selftest 按域拆三文件）。
 bob traced 仍是唯一验收真相；本 crate 是纯数学/类型层，
 不产帧，fast 帧不进 preview/台账的规矩不受影响。

@@ -5,9 +5,9 @@ c76b6ff（2.26.0-beta.5）只读克隆 `~/workspace/refs/playcanvas`：
 `src/scene/renderer/`、`src/scene/lighting/`、`src/scene/camera.js`、
 `src/scene/constants.js`。新 crate `crates/hb_pc_renderer/` 为
 Rattle 重实现组织语义，不抄 JS、不执行 GPU、不含 shader。
-bob traced 为唯一验收渲染；fast 帧不进 preview/台账。本节只新增
-该 crate 与本文，未接 `tools/build.ml` / `hb_cli`（接线待协调者，
-避免与他线同改构建驱动）。
+bob traced 为唯一验收渲染；fast 帧不进 preview/台账。首节只新增
+该 crate 与本文；`tools/build.ml` / `hb_cli` 接线已由协调者
+cff89fa 落地，selftest 51 已并入 hb_cli 口径（线7复算实跑）。
 
 ## 模块映射
 

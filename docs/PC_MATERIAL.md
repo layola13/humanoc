@@ -188,8 +188,8 @@ useSkybox=false、材质 env 不吃 skyboxIntensity、负 intensity、
 同值 set 不 dirty、delete 缺失不 dirty、负 clearCoat 不对称、
 planar 堵 refraction、枚举/UV/channel 越界、非有限 setter、
 box 负半 extents、字符串键拼写/kind/无槽拒绝、计划
-`executed=false`）。hb_cli 全量 selftest 待 framework 线恢复后
-由协调者复跑，预期同为 46。
+`executed=false`）。hb_cli 全量 selftest 已接线
+（cff89fa），线7台账复算实跑同为 46。
 
 ## 残余（登记，不假修）
 

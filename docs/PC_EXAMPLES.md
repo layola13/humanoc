@@ -42,7 +42,8 @@ fast 帧永不进验收。
 ## welcome（demos/welcome → examples/playcanvas_welcome）
 
 上游：example.mjs 540 行（含 thumbnail 2 文件共 3 文件）。
-humanoc：main.rt 260 + gen.ml 163 + .humanoc 92 行。
+humanoc：main.rt 776（真接 hb_pc_* 后，PC_DEMOS.md）+
+gen.ml 163 + .humanoc 92 行。
 
 依赖面（pc_ledger 清点 import 标识 36 个）：
 AppBase/AppOptions/Asset/AssetListLoader/CameraFrame/Entity/
