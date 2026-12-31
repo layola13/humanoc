@@ -1,6 +1,6 @@
 # PlayCanvas examples 映射台账（线8，线7复算，playcanvas 分支）
 
-2026-12-31，线7台账复算（基线 65a46f2）：examples 清点
+2026-12-31，线7台账复算（基线 5a28ee7，线7/8 复算）：examples 清点
 复跑与首版逐数一致；welcome/car 已真接 hb_pc_* 框架面
 （4d26b2d，详 PC_DEMOS.md，接线≠执行），shafts 线6
 已真接（见下 shafts 节）。清点工具 `tools/pc_ledger.ml examples
@@ -48,7 +48,7 @@ fast 帧永不进验收。
 ## welcome（demos/welcome → examples/playcanvas_welcome）
 
 上游：example.mjs 540 行（含 thumbnail 2 文件共 3 文件）。
-humanoc：main.rt 776（真接 hb_pc_* 后，PC_DEMOS.md）+
+humanoc：main.rt 1000（真接 hb_pc_* + bob_fragment host 消费后，PC_DEMOS.md）+
 gen.ml 163 + .humanoc 92 行。
 
 依赖面（pc_ledger 清点 import 标识 36 个）：
@@ -74,7 +74,7 @@ TONEMAP_NEUTRAL/vignette/TAA 无项目键。详 PLAYCANVAS_EVAL。
 ## car（demos/car-showcase → examples/playcanvas_car）
 
 上游：example.mjs+camera-path+configurator-ui+material-sweep
-1985 行。humanoc：main.rt 841（真接 hb_pc_* 后，
+1985 行。humanoc：main.rt 1000（真接 hb_pc_* + bob_fragment host 消费后，
 PC_DEMOS.md）+ gen.ml 841 + .humanoc 319 + FAST.md 171 行。
 
 依赖面（import 标识 36 个 + material-sweep 的 MeshInstance/
