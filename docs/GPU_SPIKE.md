@@ -466,6 +466,47 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   bob traced 唯一验收真相，GPU 帧不进
   preview/台账/verify。
 
+### 消费端 TRS 合成硬化（线8，2026-12-31）
+
+- 背景：node TRS 本体已由线5 落地（上「消费端 GLB node
+  TRS 实测」，volumetric_fog 包 exit 1→0）；本节复核真链
+  并补合成层两处真缺口，不重复造轮子。
+- 修复一（包级镜像绕向）：scene_consume 此前只在 node 层
+  翻绕向，package scale 奇数负分量（det<0，包门放行）
+  的镜像 part 绕向不翻、会被 backface culling 误杀。
+  现按 scale 符号奇偶（不用乘积，防极小分量下溢丢号）
+  翻绕向；node∘package 双镜像翻两次回原序。
+- 修复二（断开环静默）：node_graph 此前不查全图环，
+  与 scene roots / selected 链断开的 children 环（及
+  self-child 孤儿）被静默忽略。现全图 parent 链戳记
+  查环，与 shared child 同口径大声拒；无关 node 的 TRS
+  值仍不解析（线5 口径不变）。
+- 探针 +21（hb_gpu selftest 311→332）：同 node T*R*S 序
+  （scale 先于 rotation，S*R 假序可区分）、剪切 matrix
+  法线逆转置（naive m*n 可区分）、selected 子几何不
+  拉入 vs 全场景双实例、断开环双形态拒 + self-child
+  拒、祖先 skin/weights 拒、node scale/translation
+  溢出拒、无 nodes identity、无 scenes 无父根、多
+  scene 默认索引、重复 root/root 兼 child/scene 索引
+  越界/空 roots 拒、包镜像绕向、双镜像回原序、包
+  scale 溢出拒。
+- 实测：producer 真链重生成两包（volumetric_fog 8
+  entities、cornell 18 entities，消费门写前+回读过）
+  后 SwiftShader 真跑——volumetric_fog 854×480 exit 0
+  （hall node_trs true、bounds_delta 0.000000、subject
+  408923/409920、mean 107、三 mutation 动
+  350326/396004/408923 且 clear 不动）；cornell exit 0
+  （7 draws、bounds_delta 全 0、subject 129431）；
+  volumetric_fog --fog 427×240 exit 0（双 σ 误差 0.25
+  字节、截断分离 46.2 vs 预测 46.4）；镜像探针包
+  （hall package scale [-1,1,1]）exit 0、subject
+  409920/409920、mean 107——绕向翻转后室内面不被
+  cull 塌成 clear；无 ICD BLOCKED exit 3。
+- 残余（如实登记）：producer bounds 无 @node 原始并集
+  口径差、GLB material 不读（线5 残余不变）；TEXCOORD
+  等未消费属性具名登记不变。GPU 帧不进 preview/台账，
+  bob 唯一验收真相。
+
 ## 残余 / 下一节门槛
 
 1. Extract environment 面（GPU_EVAL D2）未扩：GPU 场景
