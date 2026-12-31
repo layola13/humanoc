@@ -13,8 +13,13 @@
    bevy (3.5,1.5,3.1); yellow cube 0.36 at bevy
    (-3.5,2,-4); FlightHelmet at bevy (4.8,0,-1.6) scale 4.
    uv_checker_bw floor texture -> 3x3 checker tiles (one
-   part per tile); FlightHelmet asset NOT copied, rebuilt
-   as shell + visor ellipsoids. Panels are thin boxes
+   part per tile). 2026-12-31 asset audit B (3d q-z): the
+   real FlightHelmet glTF (CC0, Microsoft via Khronos;
+   bevy assets/models/FlightHelmet) is fetched pinned +
+   size/MD5 verified (tools/bevy_asset.ml), never
+   committed, and spawned per node preset=gltf in
+   main.rt at scene (4.8,1.6,0) scale 4 rot_z 180,
+   replacing the shell+visor ellipsoid proxy. Panels are thin boxes
    (bob verify needs watertight pieces); panel pitch is
    dropped, yaw kept as scene-Z rotation (sign flips under
    the frame change). Bevy y-up -> bob z-up: (x,y,z)->
@@ -22,6 +27,7 @@
    (AGENTS.md), via tools/hb_geometry.ml (hb_geometry); run with cwd = this
    directory; generated .glb parts are gitignored. *)
 #use "../../tools/hb_geometry.ml";;
+#use "../../tools/bevy_asset.ml";;
 
 let pi = acos (-1.)
 let box name centre size = Hb_geometry.box_scene name centre size 0.
@@ -54,10 +60,38 @@ let () =
     (0.8, 0.8, 0.8) 48 32;
   box "cube_red.glb" (3.5, -3.1, 1.5) (0.6, 0.6, 0.6);
   box "cube_yellow.glb" (-3.5, 4., 2.) (0.36, 0.36, 0.36);
-  (* FlightHelmet stand-in at scene (4.8,1.6,0). *)
-  Hb_geometry.ellipsoid_scene "helmet_shell.glb" (4.8, 1.6, 1.05)
-    (0.95, 1.05, 1.05) 40 28;
-  Hb_geometry.ellipsoid_scene "helmet_visor.glb" (4.8, 0.72, 1.15)
-    (0.72, 0.42, 0.62) 36 24;
-  box "helmet_base.glb" (4.8, 1.6, 0.12) (1.5, 1.7, 0.24);
-  print_endline "solari_reflections: 57 glb parts written"
+  (* Real FlightHelmet asset (CC0), pinned + verified. *)
+  Bevy_asset.fetch "assets/models/FlightHelmet"
+    [ ("FlightHelmet.gltf", 18511, "4c28b942352dcfcf6c73fdd3d7023f7e");
+      ("FlightHelmet.bin", 3227148, "df18920bf2ceeb0ebe12418cee17f805");
+      ("FlightHelmet_Materials_GlassPlasticMat_BaseColor.png", 217227,
+       "151577847c706bdc6013e2e2ef57ae80");
+      ("FlightHelmet_Materials_GlassPlasticMat_Normal.png", 248241,
+       "11ab59d7e0498410a5c7f2ca4ffcae05");
+      ("FlightHelmet_Materials_GlassPlasticMat_OcclusionRoughMetal.png",
+       289819, "ba8e0e0bc13c68fc7ae046b609d31278");
+      ("FlightHelmet_Materials_LeatherPartsMat_BaseColor.png", 313659,
+       "57608f440f2348720a058d9b0bfbb994");
+      ("FlightHelmet_Materials_LeatherPartsMat_Normal.png", 365647,
+       "7c8d21a0e4f7fbdd8a60fd0d2564a53d");
+      ("FlightHelmet_Materials_LeatherPartsMat_OcclusionRoughMetal.png",
+       335246, "9aba89fa197fbc49d0dc4f8eef6dbdf8");
+      ("FlightHelmet_Materials_LensesMat_BaseColor.png", 244032,
+       "1ecb9b0f5ffd8f622d2232663f082228");
+      ("FlightHelmet_Materials_LensesMat_Normal.png", 1322,
+       "4a3df689dfbc3581bce07631ac441e67");
+      ("FlightHelmet_Materials_LensesMat_OcclusionRoughMetal.png",
+       183549, "93c3f9c72b405c7cec78644757d55450");
+      ("FlightHelmet_Materials_MetalPartsMat_BaseColor.png", 294185,
+       "3f64bc62c864924468853a9171c8a219");
+      ("FlightHelmet_Materials_MetalPartsMat_Normal.png", 297070,
+       "67cfe304a454c44fcbbbecb859c1241c");
+      ("FlightHelmet_Materials_MetalPartsMat_OcclusionRoughMetal.png",
+       317273, "81d356505ce1cfb21c842f19fbabf965");
+      ("FlightHelmet_Materials_RubberWoodMat_BaseColor.png", 255194,
+       "194943aa67d8ebd204fcd9da78fbffe9");
+      ("FlightHelmet_Materials_RubberWoodMat_Normal.png", 259025,
+       "b4d62794316e542fecad706dbafed690");
+      ("FlightHelmet_Materials_RubberWoodMat_OcclusionRoughMetal.png",
+       301613, "fede4016ca9a2693d2c9aa7e357070b5") ];
+  print_endline "solari_reflections: 54 glb parts + FlightHelmet asset ready"
