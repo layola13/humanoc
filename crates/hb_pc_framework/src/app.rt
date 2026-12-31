@@ -1,0 +1,402 @@
+// PcApp: the AppBase/Application organisation surface.
+//
+// Source semantics: playcanvas/engine (MIT) src/framework/
+// app-base.js + application.js — root entity, component system
+// registry, start() sequence, update(dt) phase order
+// (systems update -> animationUpdate -> postUpdate -> app
+// 'update' event -> input update), frame counter, entity index
+// by guid, destroy().
+//
+// Alignment, not duplication: PcApp owns one hb_app::HumanApp,
+// which owns the one hb_ecs::World. Component presence and
+// hierarchy live in that World; component kinds are registered
+// into its registry as "pc.<name>" rows; hooks receive
+// &mut HumanApp. PcApp adds only what PlayCanvas has and the
+// Bevy-side stack does not: the system registry, entity
+// metadata records, enabled-in-hierarchy semantics, guid index,
+// and the PlayCanvas frame phase order.
+//
+// Frame driving: update(dt_seconds) runs the PlayCanvas phases
+// directly, in registry order, deterministically serial. It
+// does NOT also run hb_app schedules: a caller who registered
+// hb_app systems drives them through human_app_mut() runners
+// explicitly, so nothing ever runs twice. Merging the two
+// phase orders into one frame is a coordinator decision,
+// registered in docs/PC_FRAMEWORK.md, not faked here.
+//
+// Not copied: canvas/graphics device, asset registry and
+// resource handlers, scene/layers/renderer, input devices,
+// scripts loading, XR, lightmapper/batcher. Those belong to
+// their own lines; this crate is framework organisation only.
+
+use hb_app::HumanApp;
+use hb_ecs::{ComponentInfo, Entity, StorageType};
+
+use crate::component_kind::PcComponentKind;
+use crate::entity_record::PcEntityRecord;
+use crate::error::{PcError, PcResult};
+use crate::system::{PcPhase, PcSystem, PcSystemRegistry};
+
+/// One entry in the app event log: the PlayCanvas events this
+/// layer fires, recorded in fire order so tests and Doctor
+/// output can assert sequences without closures. Upstream
+/// these are EventHandler fires; here hooks are the delivery
+/// mechanism and this log is the visible record (nothing is
+/// silently dropped).
+#[derive(Drop, Clone, PartialEq, Debug)]
+pub enum PcEvent {
+    /// AppBase 'start'.
+    Start,
+    /// Systems 'initialize' dispatched.
+    SystemsInitialize,
+    /// AppBase 'initialize'.
+    Initialize,
+    SystemsPostInitialize,
+    SystemsPostPostInitialize,
+    /// AppBase 'postinitialize'.
+    PostInitialize,
+    /// One update phase dispatched to systems.
+    Phase(PcPhase),
+    /// AppBase 'update' event, after postUpdate.
+    AppUpdate,
+    /// inputUpdate slot: no devices in this layer, recorded so
+    /// the phase order stays auditable end to end.
+    InputUpdate,
+    /// System 'add' for one component instance.
+    ComponentAdd { entity_bits: u64, kind: PcComponentKind },
+    ComponentBeforeRemove { entity_bits: u64, kind: PcComponentKind },
+    ComponentRemove { entity_bits: u64, kind: PcComponentKind },
+    ComponentEnable { entity_bits: u64, kind: PcComponentKind },
+    ComponentDisable { entity_bits: u64, kind: PcComponentKind },
+    ComponentPostStateChange { entity_bits: u64, kind: PcComponentKind },
+    /// GraphNode 'insert' / parent 'childinsert', unified.
+    ChildInsert { parent_bits: u64, child_bits: u64 },
+    ChildRemove { parent_bits: u64, child_bits: u64 },
+    /// Entity 'destroy', after components and children.
+    EntityDestroy { entity_bits: u64 },
+    /// AppBase destroy completed.
+    AppDestroy,
+}
+
+impl PcEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            PcEvent::Start => "start",
+            PcEvent::SystemsInitialize => "systems-initialize",
+            PcEvent::Initialize => "initialize",
+            PcEvent::SystemsPostInitialize => "systems-post-initialize",
+            PcEvent::SystemsPostPostInitialize => {
+                "systems-post-post-initialize"
+            }
+            PcEvent::PostInitialize => "postinitialize",
+            PcEvent::Phase(_) => "phase",
+            PcEvent::AppUpdate => "update",
+            PcEvent::InputUpdate => "input-update",
+            PcEvent::ComponentAdd { .. } => "component-add",
+            PcEvent::ComponentBeforeRemove { .. } => {
+                "component-before-remove"
+            }
+            PcEvent::ComponentRemove { .. } => "component-remove",
+            PcEvent::ComponentEnable { .. } => "component-enable",
+            PcEvent::ComponentDisable { .. } => "component-disable",
+            PcEvent::ComponentPostStateChange { .. } => {
+                "component-post-state-change"
+            }
+            PcEvent::ChildInsert { .. } => "child-insert",
+            PcEvent::ChildRemove { .. } => "child-remove",
+            PcEvent::EntityDestroy { .. } => "entity-destroy",
+            PcEvent::AppDestroy => "app-destroy",
+        }
+    }
+}
+
+/// The PlayCanvas application object, framework layer only.
+#[derive(Drop)]
+pub struct PcApp {
+    pub(crate) app: HumanApp,
+    pub(crate) systems: PcSystemRegistry,
+    pub(crate) records: Vec<PcEntityRecord>,
+    pub(crate) root: Entity,
+    pub(crate) frame: u64,
+    pub(crate) started: bool,
+    pub(crate) destroyed: bool,
+    pub(crate) next_guid: u64,
+    pub(crate) events: Vec<PcEvent>,
+}
+
+impl PcApp {
+    /// Application default: all 23 component systems registered
+    /// bare, in addComponentSystems order, root entity created
+    /// enabled-in-hierarchy (AppBase constructor).
+    pub fn new() -> PcResult<PcApp> {
+        let all = PcComponentKind::all();
+        PcApp::with_systems(&all)
+    }
+
+    /// AppBase.init with an explicit componentSystems list:
+    /// only these kinds exist; addComponent of any other kind
+    /// is the unknown-system loud error. Duplicate kinds in
+    /// the list fail at registry add, as upstream throws.
+    pub fn with_systems(kinds: &[PcComponentKind]) -> PcResult<PcApp> {
+        let mut app = HumanApp::new();
+        let mut systems = PcSystemRegistry::new();
+        let mut i = 0usize;
+        while i < kinds.len() {
+            let kind = kinds[i];
+            systems.add(PcSystem::bare(kind))?;
+            app.register_component_info(
+                ComponentInfo {
+                    id: kind.ecs_component_id(),
+                    name: kind.registry_name(),
+                    storage: StorageType::SparseSet,
+                    fields: &[],
+                },
+                "hb_pc_framework",
+            )
+            .map_err(|e| {
+                PcError::Host(format!(
+                    "register {}: {:?}",
+                    kind.registry_name(),
+                    e.describe()
+                ))
+            })?;
+            i += 1;
+        }
+        let root = app.world_mut().spawn_empty();
+        let mut pc = PcApp {
+            app,
+            systems,
+            records: Vec::new(),
+            root,
+            frame: 0,
+            started: false,
+            destroyed: false,
+            next_guid: 1,
+            events: Vec::new(),
+        };
+        let guid = pc.fresh_guid();
+        pc.records
+            .push(PcEntityRecord::new(root, String::from("Untitled"), guid));
+        Ok(pc)
+    }
+
+    pub(crate) fn fresh_guid(&mut self) -> String {
+        let n = self.next_guid;
+        self.next_guid += 1;
+        format!("pc-{:08}", n)
+    }
+
+    pub fn root(&self) -> Entity {
+        self.root
+    }
+
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    pub fn events(&self) -> &Vec<PcEvent> {
+        &self.events
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
+    pub fn systems(&self) -> &PcSystemRegistry {
+        &self.systems
+    }
+
+    /// The hb_app host: World access, hb_app system/schedule
+    /// registration, runners. Escape hatch by design — the
+    /// PlayCanvas surface above it stays the semantic layer.
+    pub fn human_app(&self) -> &HumanApp {
+        &self.app
+    }
+
+    pub fn human_app_mut(&mut self) -> &mut HumanApp {
+        &mut self.app
+    }
+
+    pub(crate) fn require_live(&self, action: &str) -> PcResult<()> {
+        if self.destroyed {
+            return Err(PcError::lifecycle(action, "destroyed"));
+        }
+        Ok(())
+    }
+
+    /// Attach behaviour hooks to a registered kind, keeping
+    /// dispatch position (see PcSystemRegistry::set_hooks).
+    /// Registration-phase only: after start() the system set
+    /// is frozen, as upstream systems subscribe in their
+    /// constructors before start.
+    pub fn set_system_hooks(&mut self, system: PcSystem) -> PcResult<()> {
+        self.require_live("set system hooks")?;
+        if self.started {
+            return Err(PcError::lifecycle("set system hooks", "started"));
+        }
+        self.systems.set_hooks(system)
+    }
+
+    /// Register one more system after construction (AppBase
+    /// allows systems.add before start; the ECS registry row
+    /// is created alongside so presence works immediately).
+    pub fn add_system(&mut self, system: PcSystem) -> PcResult<()> {
+        self.require_live("add system")?;
+        if self.started {
+            return Err(PcError::lifecycle("add system", "started"));
+        }
+        self.systems.add(system)?;
+        self.app
+            .register_component_info(
+                ComponentInfo {
+                    id: system.kind.ecs_component_id(),
+                    name: system.kind.registry_name(),
+                    storage: StorageType::SparseSet,
+                    fields: &[],
+                },
+                "hb_pc_framework",
+            )
+            .map_err(|e| {
+                PcError::Host(format!(
+                    "register {}: {:?}",
+                    system.kind.registry_name(),
+                    e.describe()
+                ))
+            })
+    }
+
+    /// Registry.remove with the instance guard: refuses while
+    /// any live entity carries the component.
+    pub fn remove_system(&mut self, kind: PcComponentKind) -> PcResult<()> {
+        self.require_live("remove system")?;
+        if self.started {
+            return Err(PcError::lifecycle("remove system", "started"));
+        }
+        let mut instances = 0usize;
+        let mut i = 0usize;
+        while i < self.records.len() {
+            if self.records[i].component_state(kind).is_some() {
+                instances += 1;
+            }
+            i += 1;
+        }
+        if instances > 0 {
+            return Err(PcError::ComponentSystemInUse {
+                kind: String::from(kind.name()),
+                instances,
+            });
+        }
+        self.systems.remove(kind)?;
+        Ok(())
+    }
+
+    fn dispatch_phase(&mut self, phase: PcPhase, dt: f32) -> PcResult<()> {
+        let kinds = self.systems.kinds();
+        let mut i = 0usize;
+        while i < kinds.len() {
+            if let Some(system) = self.systems.get(kinds[i]) {
+                if let Some(hook) = system.frame_hook(phase) {
+                    hook(&mut self.app, dt)?;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// AppBase.start: once only. Sequence copied: frame = 0,
+    /// 'start', systems initialize(root), 'initialize', systems
+    /// postInitialize, postPostInitialize, 'postinitialize'.
+    /// requestAnimationFrame has no counterpart here: the
+    /// caller drives update(dt) explicitly (headless-first,
+    /// like upstream Node usage).
+    pub fn start(&mut self) -> PcResult<()> {
+        self.require_live("start")?;
+        if self.started {
+            return Err(PcError::lifecycle("start", "already-started"));
+        }
+        self.started = true;
+        self.frame = 0;
+        self.events.push(PcEvent::Start);
+        self.dispatch_phase(PcPhase::Initialize, 0.0)?;
+        self.events.push(PcEvent::SystemsInitialize);
+        self.events.push(PcEvent::Initialize);
+        self.dispatch_phase(PcPhase::PostInitialize, 0.0)?;
+        self.events.push(PcEvent::SystemsPostInitialize);
+        self.dispatch_phase(PcPhase::PostPostInitialize, 0.0)?;
+        self.events.push(PcEvent::SystemsPostPostInitialize);
+        self.events.push(PcEvent::PostInitialize);
+        Ok(())
+    }
+
+    /// AppBase.update(dt): frame increments first, then
+    /// systems update, animationUpdate, postUpdate, app
+    /// 'update' event, input update — verbatim order. dt is
+    /// seconds; negative or non-finite is loud, never clamped.
+    pub fn update(&mut self, dt_seconds: f32) -> PcResult<()> {
+        self.require_live("update")?;
+        if !self.started {
+            return Err(PcError::lifecycle("update", "not-started"));
+        }
+        if !dt_seconds.is_finite() || dt_seconds < 0.0 {
+            return Err(PcError::InvalidDelta);
+        }
+        self.frame += 1;
+        let phases = [
+            PcPhase::Update,
+            PcPhase::AnimationUpdate,
+            PcPhase::PostUpdate,
+        ];
+        let mut i = 0usize;
+        while i < phases.len() {
+            self.dispatch_phase(phases[i], dt_seconds)?;
+            self.events.push(PcEvent::Phase(phases[i]));
+            i += 1;
+        }
+        self.events.push(PcEvent::AppUpdate);
+        self.events.push(PcEvent::InputUpdate);
+        Ok(())
+    }
+
+    /// AppBase.destroy, framework slice: every entity under
+    /// root is destroyed (components disabled/removed, destroy
+    /// events), then the app is sealed. Graphics/asset/input
+    /// teardown belongs to those lines and is not faked here.
+    pub fn destroy(&mut self) -> PcResult<()> {
+        self.require_live("destroy")?;
+        let children = self.app.world().children(self.root);
+        let mut i = 0usize;
+        while i < children.len() {
+            self.destroy_entity(children[i])?;
+            i += 1;
+        }
+        // Detached entities are still app-owned records;
+        // destroy them too so no record outlives the app.
+        loop {
+            let mut target: Option<Entity> = None;
+            let mut j = 0usize;
+            while j < self.records.len() {
+                if self.records[j].entity != self.root {
+                    target = Some(self.records[j].entity);
+                    break;
+                }
+                j += 1;
+            }
+            match target {
+                Some(entity) => self.destroy_entity(entity)?,
+                None => break,
+            }
+        }
+        self.destroyed = true;
+        self.events.push(PcEvent::AppDestroy);
+        Ok(())
+    }
+}
