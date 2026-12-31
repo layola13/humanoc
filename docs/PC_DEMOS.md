@@ -39,7 +39,7 @@ bob traced 仍是唯一验收，下表逐行登记。
 | hb_pc_core | core/math（Vec2/3/4、Quat、Mat4、Color、math、Curve、Rng） | 坐标/颜色/lerpAngle/随机 hop 间隔 | welcome 已接 Color hex 解析；坐标仍字面量 |
 | hb_pc_framework | AppBase/AppOptions/Entity/ComponentSystemRegistry（23 kind，ecs id 2000 段） | 仅 render/camera/light/script 四系统；root/层级/enabled | 两例已接 presence+typed 行；host Extract 并行 |
 | hb_pc_graphics | platform/graphics（device/buffer/texture/shader/state，Null 后端 executed=false） | createGraphicsDevice、Mesh.fromGeometry、TEXTURETYPE_RGBP | blocked 执行（真 GPU 在 hb_gpu，未接此面） |
-| hb_pc_material | StandardMaterial 279 参数注册表 + chunk 登记 + env 解析 | diffuse/gloss→roughness/metalness/clearCoat/emissive/opacity/blend/cull、envAtlas+skyboxIntensity+box 投影 | 两例已接参数校验+env 解析；值存储/落 bob 未做 |
+| hb_pc_material | StandardMaterial 279 参数注册表 + chunk 登记 + env 解析 + typed 值存储 | diffuse/gloss→roughness/metalness/clearCoat/emissive/opacity/blend/cull、envAtlas+skyboxIntensity+box 投影 | 两例已接 typed 值物化（by-name setter 存储+读回+dirty/update）+env 解析；落 bob 未做，vertexColorGamma/bumpiness 无 typed 槽 loud 残余 |
 | hb_pc_renderer | forward frame pass 序、LightingParams、shadow/cookie atlas、world clusters | areaLightsEnabled、shadowType/atlas、shadowsEnabled=false、layers/floorLayer、light mask | welcome 已接 LightingParams/layer composition 声明；无 atlas/cluster pass |
 | hb_pc_asset | Asset/AssetListLoader/AssetRegistry、handler 清单、glTF 扩展注册表（23）+加载计划 | envAtlas/luts/car/room 四资产、container 实例化、Draco/WebP | 两例已接登记+ListLoader；fetch/真解析 blocked |
 | hb_pc_post | CameraFrame pass 链（阶段序+compose 槽+内置注册序） | TONEMAP_NEUTRAL、bloom、vignette、TAA、volumetricFog（car） | 两例已接 CameraFrame 声明+链序探针；无 GPU 执行 |
@@ -51,8 +51,10 @@ bob traced 仍是唯一验收，下表逐行登记。
 （root + 上游结构；host 18 part + camera + 3 light 共 22 guid
 一一对应，PcApp-only 8 个为 root/cube/backdrop/eye 与 softbox
 父级/reflection camera）、presence + typed camera/light/render/
-script 行、9 材质声明注册表校验、env/luts 登记 + ListLoader、
-renderer lighting/layer 与 post CameraFrame 声明，60 探针
+script 行、9 材质 typed 值物化（线6：StandardMaterialValues
+by-name setter 存储+读回，host 派生值改读存储值）、env/luts
+登记 + ListLoader、renderer lighting/layer 与 post
+CameraFrame 声明，75 探针（线6 前 60）
 （含未知 kind/未注册系统/重复组件/未知与已移除材质参数/
 未知资产类型/重复资产/post 越界等负探针）Extract 前真跑。
 host 派生值：camera fov、light/glow 色、roughness=1-gloss、
@@ -70,7 +72,7 @@ approx 对账。Extract 语义行不变（56 行等价绿）。
 | scene.envAtlas + skyboxIntensity 0.25 | hb_pc_material env 面（resolve_env/process_environment） | env 解析探针（reflection/ambient=EnvAtlas、intensity 适用）后派生 host `set_environment("studio",0.25,None)`；environment=studio:0.25 + area fill 代偿 | 已接校验+派生；bob 无 env 真采样 |
 | scene.fog FOG_EXP2 density 0.035 color #263034 | framework PcFogData typed 行（camera fog） | exp2/色/密度真落 typed 行并读回探针；host `set_fog(0.02)` 标量代偿 | typed 已接；bob 无 exp2 型/色键 |
 | Layer Floor（insert 1）+ render.layers / camera.layers（含 LAYERID_UI） | framework typed layers + hb_pc_renderer Composition/LayerDef/render actions | Floor layer（例内 id1000，上游自动分配只位置语义）composition insert 探针；floor render layers=[Floor]、主相机 [World,Floor,UI]、反射相机 [World]、light [World,Floor] 真落行；render actions 反射相机先行探针 | 已接 typed+声明；UI layer 排除，bob 无 layer 执行 |
-| StandardMaterial createMaterial（diffuse/useMetalness/metalness0/gloss） | hb_pc_material 参数注册表+kind+validate_number | 9 材质声明逐字段注册表校验（G2）；host roughness/metallic 由 gloss/metalness 派生 | 已接校验+派生；参数值存储未做 |
+| StandardMaterial createMaterial（diffuse/useMetalness/metalness0/gloss） | hb_pc_material StandardMaterialValues by-name setter | 9 材质逐字段物化存储+读回+dirty/update 探针（G2，线6）；host roughness/metallic/clearcoat/glow 改读存储值（round6 保 Extract 拼写） | 已接存储+派生；落 bob 未做，vertexColorGamma 无槽 loud 残余 |
 | body：RoundedBoxGeometry+顶点色渐变 #ffab45→#f06530、diffuseVertexColor、clearCoat0.6/clearCoatGloss0.9、gloss0.75 | material clearCoat/clearCoatGloss/diffuseVertexColor/vertexColorGamma 参数校验；render typed 行 | gen.ml 真几何 GLB + gradient.png 代偿顶点色；override clearcoat/roughness 由声明派生 | 已校验代偿；顶点色通道无 host 键 |
 | logo chevron Mesh.fromGeometry ×4、emissive #fff2e6 intensity8 | material emissive/emissiveIntensity 校验；render typed 行 ×8 | 上游 4 logo 实体 host 拆 8 part，PcApp 8 实体 guid 对应；emissive 色 approx 对账、强度 host 2.5 标定（非上游 8） | 已校验；强度标定非 1:1 |
 | eyes/sparkle/cheeks（sphere 缩放、useLighting=false、emissive WHITE） | material useLighting/emissive 校验；render typed 行（sphere，sparkle cast=false） | boned part + override（sparkle emission2.0 标定）；pupil/cheek 色 approx 对账、roughness 派生 | 已校验代偿 |
@@ -102,10 +104,10 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
 | prepareRoomMaterial：emissiveMap→ambient BLACK、emissiveIntensity×boost（Panel1.5、其余1.3、LightStrip1.3²） | material emissive/ambient 参数面 | ambient/emissiveMap/emissiveIntensity 参数校验、boost 乘数（1.3/1.95/1.69）校验；gen.ml 改写材质（WebP 烘焙图 bob 丢弃→渐变 PNG/平均色代偿） | 已校验声明；WebP 解码 blocked，boost 未落 bob |
 | room render mask MASK_AFFECT_LIGHTMAPPED；car Brake/Disc mask；aoMap→occludeDirect | renderer lighting/mask 面；material RUNTIME_ONLY occludeDirect 登记 | headlight typed light mask=dynamic\|lightmapped 真落行；render meshInstance mask 无 typed 行 | 部分已接；render mask/occludeDirect 残余 |
 | strip area lights ×4（omni+RECT、intensity30、range12、INVERSESQUARED、scale 0.07×strip 深度）+ shadowsEnabled=false | framework typed light 行 | PcLightData omni/shape=RECT/intensity30/range12/falloff=1/castShadows=false ×4 真落行；host 4 盏 area 灯 power3000/1400 代偿 | 已接 typed 行；功率标定非 1:1，scale/位置在 host |
-| glass：BLEND_NORMAL、opacity0.35、depthWrite false、refraction0、opacityFadesSpecular false | material blend/opacity/depth 参数面 | 五参数 + useDynamicRefraction 逐项注册表/kind/值校验（blendType enum 校验 + 越界负探针）；gen.ml glass normalization 代偿 | 已校验对账；blend/depthWrite 无 bob 键，代偿登记 |
-| interior diffuse 改色 ×5（#2a2a2a/#222222/#1c1c1c） | material diffuse 参数 | diffuse 参数面校验（色值在注释/本文登记，host 未改色） | 参数已校验；改色未落 bob（残余） |
+| glass：BLEND_NORMAL、opacity0.35、depthWrite false、refraction0、opacityFadesSpecular false | material StandardMaterialValues | 五字面量 by-name setter 存储+读回（线6）+ useDynamicRefraction 注册表校验；gen.ml glass normalization 代偿 | 已存储对账；blend/depthWrite 无 bob 键，代偿登记 |
+| interior diffuse 改色 ×5（#2a2a2a/#222222/#1c1c1c） | material diffuse typed 值 | 三色字面量存储+读回（线6，host 未改色） | 值层已真；改色未落 bob（残余） |
 | hinged doors/clamshells（angles、HINGE_TIME1.3、smoothstep swing） | framework entity 层级面；core Vec3 | 默认关闭静止（part transform 仅平台高 0.12） | blocked（铰链动画通道；同 welcome 平移/旋转 clip 外通道） |
-| car lights emissive boost（Headlight5/Brakelight12/Dashboard1/Signallight12）+ hazard blink | material emissiveIntensity 参数 | boost 乘数逐项 validate_number + diffuse/metalness/gloss 参数校验；bob 仍 glTF 原 emissive | 已校验声明；boost/blink 未落 bob（残余） |
+| car lights emissive boost（Headlight5/Brakelight12/Dashboard1/Signallight12）+ hazard blink | material emissiveIntensity typed 值 | boost 逐项存储+读回（线6）+ gloss0.15 存储；bob 仍 glTF 原 emissive | 值层已真；boost/blink 未落 bob（残余） |
 | headlight spot ×2（intensity10 range16 cone12/28 volumetricScattering1、mask 双开） | framework typed light 行；post volumetricFog localSpotLights | PcLightData spot/color/intensity10/range16/cone12/28/volumetricScattering1/mask 双开/layers[world,5] ×2 真落行；host spot power250 代偿 | 已接 typed 行；beam 效果靠 traced/fast 分别登记 |
 | paints/flakes/film（iridescence、thickness）+ MaterialSweep（GLSL/WGSL shader）+ applyPaint/Wheels/Calipers/Trim | material 参数面；graphics Shader 面（compile blocked） | clearCoat=1e-9/clearCoatGloss(Invert)/iridescence=1e-9/bumpiness0.08 参数校验；默认红漆静态，配置器排除 | 参数已校验；sweep 执行/iridescence bob 轴 blocked/排除 |
 | camera hFOV60→80 cabin blend、SHOTS/CameraPath flight、seat/door views、idle orbit、CameraControls ranges | framework typed camera 行 + script presence | PcCameraData hFOV60/near0.1/far50/neutral + script presence 真落行；host 静态标定机位 fov39 为场景真相 | typed 行已接；路径/交互/blend blocked |
@@ -126,9 +128,14 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
 - **G1 typed 组件数据**：五 kind typed 行已落 framework 并被
   两例真用；残余为 render meshInstances/mask 真值、script
   生命周期执行（welcome 未 start/update）、transform 通道。
-- **G2 材质值面**：两例材质/override 已走 PcParam 注册表/
-  kind/值校验（含未知与已移除参数、enum 越界负探针），
-  welcome host 材质值由声明派生；参数值存储/落 bob 仍未做。
+- **G2 材质值面**：两例材质/override 已物化进
+  StandardMaterialValues（线6：registry-checked by-name
+  setter 存储+读回+dirty/update，同值重设不 dirty、
+  clearCoat 跨零 dirty、未知/场景级/enum 越界负探针），
+  welcome host 材质值改读存储值；car 平台/glass/room/
+  paint/内饰改色/boost 字面量已存储（落 bob 仍未做，
+  glTF/gen.ml 仍是 traced 真相）；vertexColorGamma、
+  bumpiness 注册存在但无 typed 槽，setter loud 拒绝登记。
 - **G3 资产面**：两例资产已登记 + ListLoader 状态机真跑
   （car container 展开清单对账；welcome env/luts 停 Loading
   探针钉死）；fetch/真解析/Draco/WebP 解码仍 blocked 代偿。
@@ -160,6 +167,10 @@ hb_pc_post CameraFrame 参数声明 + 链序探针。host spawn/Extract/bob trac
   不渲染、不动 preview（Extract 语义未变，无需重渲）。
 - 线2 car 真接后复跑同命令（rattle `--unproved` + Extract 等价）：
   setup 日志 hb_pc probes=176，Extract 语义行不变（246），
-  不渲染、不动 preview。
   不渲染、不动 preview（traced 验收帧未变，无需重渲；
   fast 帧不进 preview 规矩不变）。
+- 线6 材质 typed 值物化后复跑两例同命令（隔离 worktree
+  于已提交 HEAD + 本节三文件，因主工作区 host 线在途
+  selftest 挂住、非本节文件）：welcome probes 60→75、
+  等价 56 不变；car probes 176→196、等价 246 不变。
+  不渲染、不动 preview（Extract 语义未变）。
