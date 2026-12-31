@@ -106,3 +106,21 @@ picture did not change with the pattern scale in this readback -- with
 the slabs small in a 500x73 software-rendered frame the histogram is
 dominated by background and few pixels differ. A larger on-screen slab
 is needed before the pattern can be called pixel-proven.
+
+## Larger slab, and bob's render of the same project
+
+With the slab filling more of the frame (camera 1.6 m away, 400x300
+window) the in-page readback is:
+
+```
+patternScale 1: REPORT scale=1 frames=2 size=500x213 opaque=106500 top=[["191,191,191",59387],["0,0,0",46563],["48,48,48",348],["144,144,144",104],["96,96,96",98]]
+patternScale 8: REPORT scale=8 frames=2 size=500x213 opaque=106500 top=[["191,191,191",59387],["0,0,0",46563],["48,48,48",348],["144,144,144",104],["96,96,96",98]]
+```
+
+Still identical. The same slab project through bob
+(`bob eval --fast --frames 1 --size 500x213`) is a shaded picture with
+352 colours (`patclose_bob.png`, most common rgb around 220-230) while
+the PlayCanvas readback is flat 191/0. So the PlayCanvas side draws the
+slab but its picture does not carry the pattern's shading, and the
+pattern A/B remains unproven; the bob render is the reference that the
+PlayCanvas picture does not yet match.
