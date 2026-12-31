@@ -10,6 +10,14 @@ use crate::compress::{
     decompress_key, mult_char_to_key, one_char_to_key, prs_from_single,
     prs_from_triple, CompressionMeta,
 };
+use crate::features::{
+    feature_by_name, has_feature, install_features, FeatureDef,
+    InstallKind, InstallStep, FEATURES, FEATURE_SHADOWS,
+};
+use crate::immediate::{
+    Immediate, ImmediateBatch, LineColor, LineWriter,
+    MIN_VERTEX_CAPACITY, SHRINK_FRAME_DELAY,
+};
 
 fn check(cond: bool, msg: &'static str) -> PcExtResult<usize> {
     if cond {
@@ -196,6 +204,189 @@ pub fn run_all() -> PcExtResult<usize> {
     n += check(
         blend_skeletons(&mut dst, &a, &bad, 0.5).is_err(),
         "blend slot mismatch loud",
+    )?;
+
+    // ---- scene/features ----
+    n += check(
+        FEATURES.len() == 20
+            && feature_by_name(FEATURE_SHADOWS)
+                .map(|f| f.install)
+                == Some(InstallKind::ShadowsCore)
+            && feature_by_name("nope").is_none(),
+        "features registry census",
+    )?;
+    let mut installed: Vec<&'static str> = Vec::new();
+    let steps = install_features(
+        FEATURES,
+        &mut installed,
+        &["shadows-webgl", "directionalPcss-webgl"],
+    )?;
+    // post-order: shadows core install before directional chunk,
+    // shared code installed once across both wants
+    let pos = |pred: &dyn Fn(&InstallStep) -> bool| {
+        steps.iter().position(|s| pred(s))
+    };
+    let core_install = pos(&|s| {
+        *s == InstallStep::Install {
+            feature: FEATURE_SHADOWS,
+            kind: InstallKind::ShadowsCore,
+        }
+    });
+    let dir_chunks = pos(&|s| match s {
+        InstallStep::AddChunks { feature, .. } => {
+            *feature == "directionalShadows-webgl"
+        }
+        _ => false,
+    });
+    n += check(
+        core_install.is_some()
+            && dir_chunks.is_some()
+            && core_install.unwrap() < dir_chunks.unwrap()
+            && has_feature(&installed, FEATURE_SHADOWS)
+            && has_feature(&installed, "directionalPcss")
+            && !has_feature(&installed, "particles"),
+        "features install post-order + hasFeature",
+    )?;
+    let again = install_features(
+        FEATURES,
+        &mut installed,
+        &["shadows-webgl"],
+    )?;
+    n += check(again.is_empty(), "features reinstall dedupe")?;
+    // cycle cannot recurse forever (mark-before-requires)
+    let cyclic: &[FeatureDef] = &[
+        FeatureDef {
+            name: "a",
+            chunks: None,
+            install: InstallKind::None,
+            required: &["b"],
+        },
+        FeatureDef {
+            name: "b",
+            chunks: None,
+            install: InstallKind::None,
+            required: &["a"],
+        },
+    ];
+    let mut inst2: Vec<&'static str> = Vec::new();
+    install_features(cyclic, &mut inst2, &["a"])?;
+    n += check(inst2.len() == 2, "features cycle guard")?;
+    let mut inst3: Vec<&'static str> = Vec::new();
+    n += check(
+        install_features(FEATURES, &mut inst3, &["nope"]).is_err(),
+        "features unknown loud",
+    )?;
+
+    // ---- scene/immediate ----
+    let mut batch = ImmediateBatch::new();
+    let first = batch.allocate(2);
+    n += check(
+        first == 0 && batch.vertex_count == 2
+            && batch.capacity == MIN_VERTEX_CAPACITY,
+        "immediate allocate grows to min capacity",
+    )?;
+    batch.add_lines_arrays(
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        LineColor::Uniform([1.0, 0.0, 0.0, 1.0]),
+    )?;
+    n += check(
+        batch.vertex_count == 4
+            && batch.positions[6..9] == [0.0, 0.0, 0.0]
+            && batch.colors[8..12] == [1.0, 0.0, 0.0, 1.0]
+            && batch.on_pre_render_plan(false, false)
+            && !batch.on_pre_render_plan(true, false),
+        "immediate addLinesArrays + preRender decision",
+    )?;
+    n += check(
+        batch
+            .add_lines_arrays(
+                &[0.0, 0.0, 0.0],
+                LineColor::PerVertex(&[1.0, 0.0]),
+            )
+            .is_err()
+            && batch
+                .add_lines_arrays(
+                    &[0.0, 0.0],
+                    LineColor::Uniform([0.0; 4]),
+                )
+                .is_err(),
+        "immediate mismatch loud",
+    )?;
+    // shrink: big alloc, then SHRINK_FRAME_DELAY low frames
+    let mut big = ImmediateBatch::new();
+    big.allocate(600);
+    n += check(big.capacity == 1024, "immediate doubling growth")?;
+    big.clear(); // 600*2 > 1024: high use, wait restarts
+    for _ in 0..SHRINK_FRAME_DELAY {
+        big.allocate(10);
+        big.clear();
+    }
+    n += check(
+        big.capacity == MIN_VERTEX_CAPACITY && big.vertex_count == 0,
+        "immediate shrink after delay to peak fit",
+    )?;
+    // LineWriter cursor
+    let mut wbatch = ImmediateBatch::new();
+    let f = wbatch.allocate(2);
+    let mut writer = LineWriter::new();
+    n += check(writer.filled(), "line writer filled at birth")?;
+    writer.reset(f, 2, [0.0, 1.0, 0.0, 1.0]);
+    writer.segment(&mut wbatch, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?;
+    n += check(
+        writer.filled()
+            && wbatch.positions[3..6] == [1.0, 1.0, 1.0]
+            && wbatch.colors[4..8] == [0.0, 1.0, 0.0, 1.0]
+            && writer
+                .segment(&mut wbatch, [0.0; 3], [0.0; 3])
+                .is_err(),
+        "line writer segment + overflow loud",
+    )?;
+    // Immediate routing + allocate guard + wire shapes
+    let mut imm = Immediate::new();
+    imm.allocate_lines(2, [1.0, 1.0, 1.0, 1.0], true, 7)?;
+    n += check(
+        imm.allocate_lines(2, [1.0; 4], true, 7).is_err(),
+        "immediate allocate unfilled guard",
+    )?;
+    imm.writer_segment([0.0, 0.0, 0.0], [2.0, 0.0, 0.0])?;
+    imm.draw_wire_aligned_box(
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 3.0],
+        [1.0, 0.0, 0.0, 1.0],
+        true,
+        7,
+        None,
+    )?;
+    imm.draw_wire_sphere(
+        [0.0, 0.0, 0.0],
+        1.0,
+        [0.0, 0.0, 1.0, 1.0],
+        4,
+        false,
+        7,
+    )?;
+    let depth_batch = imm.batch(7, true).unwrap();
+    let nodepth_batch = imm.batch(7, false).unwrap();
+    n += check(
+        depth_batch.vertex_count == 2 + 24
+            && nodepth_batch.vertex_count == 24
+            && depth_batch.positions[6..9] == [0.0, 0.0, 0.0]
+            && imm
+                .draw_wire_sphere(
+                    [0.0; 3],
+                    1.0,
+                    [0.0; 4],
+                    0,
+                    true,
+                    7,
+                )
+                .is_err(),
+        "immediate routing + wire box/sphere counts",
+    )?;
+    imm.on_post_render();
+    n += check(
+        imm.batch(7, true).unwrap().vertex_count == 0,
+        "immediate postRender clears",
     )?;
 
     Ok(n)

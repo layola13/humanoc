@@ -1,0 +1,413 @@
+// scene/immediate (4 files / 757 lines upstream): Immediate,
+// ImmediateBatches, ImmediateBatch, LineWriter. Semantic
+// reimplementation (MIT reference): CPU line storage with
+// upstream growth/shrink policy, allocate/LineWriter cursor,
+// addLines/addLinesArrays, wire box/sphere point generation
+// and per-layer/depth batch routing are real logic. Residual:
+// Mesh/MeshInstance creation and visible-list injection are
+// GPU execution (blocked); on_pre_render_plan only decides
+// injection. Overflow/mismatch asserts upstream are loud
+// errors here.
+
+use crate::common::{pc_ext_err, PcExtResult};
+
+pub const MIN_VERTEX_CAPACITY: usize = 256;
+pub const SHRINK_FRAME_DELAY: usize = 100;
+/// Immediate.createMaterial identity.
+pub const LINE_MATERIAL_NAME: &'static str = "ImmediateLine";
+pub const LINE_VERTEX_CHUNK: &'static str = "immediateLineVS";
+pub const LINE_FRAGMENT_CHUNK: &'static str = "immediateLinePS";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineColor<'a> {
+    Uniform([f64; 4]),
+    /// Flat rgba per vertex, length must be count * 4.
+    PerVertex(&'a [f64]),
+}
+
+/// ImmediateBatch CPU storage (positions xyz, colors rgba).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ImmediateBatch {
+    pub positions: Vec<f64>,
+    pub colors: Vec<f64>,
+    pub vertex_count: usize,
+    pub capacity: usize,
+    pub peak_vertex_count: usize,
+    pub frames_since_high_use: usize,
+}
+
+impl ImmediateBatch {
+    pub fn new() -> ImmediateBatch {
+        ImmediateBatch {
+            positions: Vec::new(),
+            colors: Vec::new(),
+            vertex_count: 0,
+            capacity: 0,
+            peak_vertex_count: 0,
+            frames_since_high_use: 0,
+        }
+    }
+
+    fn set_capacity(&mut self, capacity: usize) {
+        let mut positions = vec![0.0; capacity * 3];
+        let mut colors = vec![0.0; capacity * 4];
+        let retained = self.vertex_count.min(capacity);
+        if retained > 0 {
+            positions[..retained * 3]
+                .copy_from_slice(&self.positions[..retained * 3]);
+            colors[..retained * 4]
+                .copy_from_slice(&self.colors[..retained * 4]);
+        }
+        self.positions = positions;
+        self.colors = colors;
+        self.capacity = capacity;
+    }
+
+    /// _reserve: grow by doubling from max(capacity, 256).
+    fn reserve(&mut self, count: usize) {
+        let required = self.vertex_count + count;
+        if required <= self.capacity {
+            return;
+        }
+        let mut capacity = self.capacity.max(MIN_VERTEX_CAPACITY);
+        while capacity < required {
+            capacity *= 2;
+        }
+        self.set_capacity(capacity);
+    }
+
+    /// allocate: reserve and hand out the first vertex index.
+    pub fn allocate(&mut self, count: usize) -> usize {
+        self.reserve(count);
+        let first = self.vertex_count;
+        self.vertex_count += count;
+        first
+    }
+
+    fn write_uniform(&mut self, color: [f64; 4], first: usize, count: usize) {
+        for i in 0..count {
+            let c = (first + i) * 4;
+            self.colors[c] = color[0];
+            self.colors[c + 1] = color[1];
+            self.colors[c + 2] = color[2];
+            self.colors[c + 3] = color[3];
+        }
+    }
+
+    /// addLinesArrays: flat xyz positions; per-vertex colors
+    /// must be exactly count*4 (loud), else uniform color.
+    pub fn add_lines_arrays(
+        &mut self,
+        positions: &[f64],
+        color: LineColor,
+    ) -> PcExtResult<()> {
+        if positions.len() % 3 != 0 {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext immediate: positions not xyz triples",
+            ));
+        }
+        let count = positions.len() / 3;
+        if let LineColor::PerVertex(cols) = color {
+            if cols.len() != count * 4 {
+                return Err(pc_ext_err(
+                    "hb_pc_scene_ext immediate: color count mismatch",
+                ));
+            }
+        }
+        let first = self.vertex_count;
+        self.reserve(count);
+        self.positions[first * 3..first * 3 + positions.len()]
+            .copy_from_slice(positions);
+        match color {
+            LineColor::PerVertex(cols) => {
+                self.colors[first * 4..first * 4 + cols.len()]
+                    .copy_from_slice(cols);
+            }
+            LineColor::Uniform(c) => self.write_uniform(c, first, count),
+        }
+        self.vertex_count += count;
+        Ok(())
+    }
+
+    /// addLines: Vec3 positions + uniform or per-vertex colors.
+    pub fn add_lines(
+        &mut self,
+        positions: &[[f64; 3]],
+        color: LineColor,
+    ) -> PcExtResult<()> {
+        let mut flat = Vec::with_capacity(positions.len() * 3);
+        for p in positions {
+            flat.extend_from_slice(p);
+        }
+        self.add_lines_arrays(&flat, color)
+    }
+
+    /// onPreRender decision: inject only when vertices exist
+    /// and material transparency matches the pass; the injected
+    /// mesh instance has cull=false upstream. Execution blocked.
+    pub fn on_pre_render_plan(&self, transparent_pass: bool, material_transparent: bool) -> bool {
+        self.vertex_count > 0 && material_transparent == transparent_pass
+    }
+
+    /// clear: one-frame lines, storage retained; shrink after
+    /// SHRINK_FRAME_DELAY low-use frames to fit the peak.
+    pub fn clear(&mut self) {
+        if self.vertex_count * 2 > self.capacity {
+            self.frames_since_high_use = 0;
+            self.peak_vertex_count = 0;
+        } else {
+            self.frames_since_high_use += 1;
+            self.peak_vertex_count =
+                self.peak_vertex_count.max(self.vertex_count);
+        }
+        self.vertex_count = 0;
+        if self.frames_since_high_use >= SHRINK_FRAME_DELAY
+            && self.capacity > MIN_VERTEX_CAPACITY
+        {
+            let mut capacity = MIN_VERTEX_CAPACITY;
+            while capacity < self.peak_vertex_count {
+                capacity *= 2;
+            }
+            if capacity < self.capacity {
+                self.set_capacity(capacity);
+            }
+            self.peak_vertex_count = 0;
+            self.frames_since_high_use = 0;
+        }
+    }
+}
+
+/// LineWriter cursor over an allocated range of a batch.
+/// Defaults: cursor/end 0, color white (filled at birth).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineWriter {
+    pub cursor: usize,
+    pub end: usize,
+    pub color: [f64; 4],
+}
+
+impl LineWriter {
+    pub fn new() -> LineWriter {
+        LineWriter {
+            cursor: 0,
+            end: 0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    pub fn reset(&mut self, first: usize, count: usize, color: [f64; 4]) {
+        self.cursor = first;
+        self.end = first + count;
+        self.color = color;
+    }
+
+    pub fn filled(&self) -> bool {
+        self.cursor == self.end
+    }
+
+    pub fn segment(
+        &mut self,
+        batch: &mut ImmediateBatch,
+        a: [f64; 3],
+        b: [f64; 3],
+    ) -> PcExtResult<()> {
+        if self.cursor + 2 > self.end {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext immediate: LineWriter.segment past allocation",
+            ));
+        }
+        let p = self.cursor * 3;
+        batch.positions[p..p + 3].copy_from_slice(&a);
+        batch.positions[p + 3..p + 6].copy_from_slice(&b);
+        let c = self.cursor * 4;
+        batch.colors[c..c + 4].copy_from_slice(&self.color);
+        batch.colors[c + 4..c + 8].copy_from_slice(&self.color);
+        self.cursor += 2;
+        Ok(())
+    }
+
+    pub fn vertex(
+        &mut self,
+        batch: &mut ImmediateBatch,
+        pos: [f64; 3],
+        color: [f64; 4],
+    ) -> PcExtResult<()> {
+        if self.cursor >= self.end {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext immediate: LineWriter.vertex past allocation",
+            ));
+        }
+        let p = self.cursor * 3;
+        batch.positions[p..p + 3].copy_from_slice(&pos);
+        let c = self.cursor * 4;
+        batch.colors[c..c + 4].copy_from_slice(&color);
+        self.cursor += 1;
+        Ok(())
+    }
+}
+
+/// Immediate routing: batches keyed by (layer, depth_test) —
+/// upstream layer -> material(depth/no-depth) -> batch. Layer
+/// identity is a caller id. One shared LineWriter; allocating
+/// while the previous cursor is unfilled fails loud.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Immediate {
+    pub batches: Vec<(u64, bool, ImmediateBatch)>,
+    pub writer: LineWriter,
+    writer_batch: Option<(u64, bool)>,
+}
+
+impl Immediate {
+    pub fn new() -> Immediate {
+        Immediate {
+            batches: Vec::new(),
+            writer: LineWriter::new(),
+            writer_batch: None,
+        }
+    }
+
+    fn batch_mut(&mut self, layer: u64, depth_test: bool) -> &mut ImmediateBatch {
+        if let Some(i) = self
+            .batches
+            .iter()
+            .position(|(l, d, _)| *l == layer && *d == depth_test)
+        {
+            return &mut self.batches[i].2;
+        }
+        self.batches.push((layer, depth_test, ImmediateBatch::new()));
+        let last = self.batches.len() - 1;
+        &mut self.batches[last].2
+    }
+
+    pub fn batch(&self, layer: u64, depth_test: bool) -> Option<&ImmediateBatch> {
+        self.batches
+            .iter()
+            .find(|(l, d, _)| *l == layer && *d == depth_test)
+            .map(|(_, _, b)| b)
+    }
+
+    /// allocateLines: guard filled, allocate in the routed
+    /// batch, reset the shared writer onto that range.
+    pub fn allocate_lines(
+        &mut self,
+        vertex_count: usize,
+        color: [f64; 4],
+        depth_test: bool,
+        layer: u64,
+    ) -> PcExtResult<()> {
+        if !self.writer.filled() {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext immediate: allocateLines while previous allocation unfilled",
+            ));
+        }
+        let first = self.batch_mut(layer, depth_test).allocate(vertex_count);
+        self.writer.reset(first, vertex_count, color);
+        self.writer_batch = Some((layer, depth_test));
+        Ok(())
+    }
+
+    /// Write through the shared writer into its batch.
+    pub fn writer_segment(
+        &mut self,
+        a: [f64; 3],
+        b: [f64; 3],
+    ) -> PcExtResult<()> {
+        let (layer, depth) = match self.writer_batch {
+            Some(v) => v,
+            None => {
+                return Err(pc_ext_err(
+                    "hb_pc_scene_ext immediate: no active allocation",
+                ))
+            }
+        };
+        // split borrow: take writer out, write, put back
+        let mut writer = self.writer;
+        let batch = self.batch_mut(layer, depth);
+        let r = writer.segment(batch, a, b);
+        self.writer = writer;
+        r
+    }
+
+    /// drawWireAlignedBox: 12 edges / 24 vertices, upstream
+    /// corner order; optional column-major Mat4 transform.
+    pub fn draw_wire_aligned_box(
+        &mut self,
+        min: [f64; 3],
+        max: [f64; 3],
+        color: [f64; 4],
+        depth_test: bool,
+        layer: u64,
+        mat: Option<[f64; 16]>,
+    ) -> PcExtResult<()> {
+        let (x0, y0, z0) = (min[0], min[1], min[2]);
+        let (x1, y1, z1) = (max[0], max[1], max[2]);
+        let corners: [[f64; 3]; 24] = [
+            [x0, y0, z0], [x0, y1, z0], [x0, y1, z0], [x1, y1, z0],
+            [x1, y1, z0], [x1, y0, z0], [x1, y0, z0], [x0, y0, z0],
+            [x0, y0, z1], [x0, y1, z1], [x0, y1, z1], [x1, y1, z1],
+            [x1, y1, z1], [x1, y0, z1], [x1, y0, z1], [x0, y0, z1],
+            [x0, y0, z0], [x0, y0, z1], [x0, y1, z0], [x0, y1, z1],
+            [x1, y1, z0], [x1, y1, z1], [x1, y0, z0], [x1, y0, z1],
+        ];
+        let mut flat = Vec::with_capacity(72);
+        for c in corners {
+            let p = match mat {
+                None => c,
+                Some(m) => [
+                    m[0] * c[0] + m[4] * c[1] + m[8] * c[2] + m[12],
+                    m[1] * c[0] + m[5] * c[1] + m[9] * c[2] + m[13],
+                    m[2] * c[0] + m[6] * c[1] + m[10] * c[2] + m[14],
+                ],
+            };
+            flat.extend_from_slice(&p);
+        }
+        self.batch_mut(layer, depth_test)
+            .add_lines_arrays(&flat, LineColor::Uniform(color))
+    }
+
+    /// drawWireSphere: 3 great circles, num_segments each,
+    /// upstream sin/cos parametrization and angle accumulation.
+    pub fn draw_wire_sphere(
+        &mut self,
+        center: [f64; 3],
+        radius: f64,
+        color: [f64; 4],
+        num_segments: usize,
+        depth_test: bool,
+        layer: u64,
+    ) -> PcExtResult<()> {
+        if num_segments == 0 {
+            return Err(pc_ext_err(
+                "hb_pc_scene_ext immediate: sphere numSegments 0",
+            ));
+        }
+        let step = 2.0 * std::f64::consts::PI / num_segments as f64;
+        let mut angle = 0.0f64;
+        let mut flat = Vec::with_capacity(num_segments * 18);
+        for _ in 0..num_segments {
+            let (sin0, cos0) = (angle.sin(), angle.cos());
+            angle += step;
+            let (sin1, cos1) = (angle.sin(), angle.cos());
+            let pts: [[f64; 3]; 6] = [
+                [center[0] + radius * sin0, center[1], center[2] + radius * cos0],
+                [center[0] + radius * sin1, center[1], center[2] + radius * cos1],
+                [center[0] + radius * sin0, center[1] + radius * cos0, center[2]],
+                [center[0] + radius * sin1, center[1] + radius * cos1, center[2]],
+                [center[0], center[1] + radius * sin0, center[2] + radius * cos0],
+                [center[0], center[1] + radius * sin1, center[2] + radius * cos1],
+            ];
+            for p in pts {
+                flat.extend_from_slice(&p);
+            }
+        }
+        self.batch_mut(layer, depth_test)
+            .add_lines_arrays(&flat, LineColor::Uniform(color))
+    }
+
+    /// onPostRender: clear every batch (storage retained).
+    pub fn on_post_render(&mut self) {
+        for (_, _, b) in self.batches.iter_mut() {
+            b.clear();
+        }
+    }
+}
