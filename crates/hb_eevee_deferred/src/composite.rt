@@ -623,8 +623,14 @@ pub fn planar_layer_pixel(
     cos_theta: f32,
     mask: f32,
     coat_weight: f32,
+    roughness: f32,
+    coat_roughness: f32,
 ) -> [f32; 3] {
-    let f = crate::clearcoat::fresnel_total(f0, coat_weight, cos_theta);
+    // Reflected share is the split-sum DFG total
+    // (fresnel_split::dfg_total), not Schlick F.
+    let f = crate::fresnel_split::dfg_total(
+        f0, coat_weight, cos_theta, roughness, coat_roughness,
+    );
     let k = mask.clamp(0.0, 1.0);
     [
         (mirrored[0] - combined[0]) * f[0] * k,
@@ -666,8 +672,8 @@ pub fn hemi_indirect_pixel(
 
 /// Env IBL NET-DELTA layer pixel: gross IBL
 /// (diffuse irradiance through albedo plus specular
-/// environment radiance through Schlick Fresnel,
-/// roughness-attenuated; irradiance/radiance sampled
+/// environment radiance through split-sum DFG,
+/// irradiance/radiance sampled
 /// from the envAtlas texture along the GBuffer
 /// normal / reflection direction in the layer
 /// shader) minus ENV_HEMI_REPLACE *
@@ -696,10 +702,12 @@ pub fn env_layer_pixel(
     coat_roughness: f32,
     coat_radiance: [f32; 3],
 ) -> [f32; 3] {
-    let f = fresnel_schlick(f0, cos_theta);
+    // Specular share is split-sum DFG (was Schlick
+    // F times a (1 - 0.5*rough) fudge); kd stays
+    // the view-side diffuse split.
+    let f = crate::fresnel_split::dfg_factor(f0, cos_theta, roughness);
     let ft = crate::clearcoat::fresnel_total(f0, coat_weight, cos_theta);
     let kd = [1.0 - ft[0], 1.0 - ft[1], 1.0 - ft[2]];
-    let spec_k = 1.0 - 0.5 * roughness.clamp(0.0, 1.0);
     let coat = crate::clearcoat::env_coat_gross(
         coat_radiance, coat_weight, coat_roughness, cos_theta,
     );
@@ -711,13 +719,13 @@ pub fn env_layer_pixel(
     let ki = crate::fresnel_split::hemi_incident_factor(f0, coat_weight);
     [
         albedo[0] * irradiance[0] * kd[0] * ki[0]
-            + env_radiance[0] * f[0] * spec_k + coat[0]
+            + env_radiance[0] * f[0] + coat[0]
             - ENV_HEMI_REPLACE * hemi[0] / ENV_WEIGHT,
         albedo[1] * irradiance[1] * kd[1] * ki[1]
-            + env_radiance[1] * f[1] * spec_k + coat[1]
+            + env_radiance[1] * f[1] + coat[1]
             - ENV_HEMI_REPLACE * hemi[1] / ENV_WEIGHT,
         albedo[2] * irradiance[2] * kd[2] * ki[2]
-            + env_radiance[2] * f[2] * spec_k + coat[2]
+            + env_radiance[2] * f[2] + coat[2]
             - ENV_HEMI_REPLACE * hemi[2] / ENV_WEIGHT,
     ]
 }
@@ -824,8 +832,12 @@ pub fn reflection_resolve_pixel(
     cos_theta: f32,
     confidence: f32,
     coat_weight: f32,
+    roughness: f32,
+    coat_roughness: f32,
 ) -> [f32; 3] {
-    let f = crate::clearcoat::fresnel_total(f0, coat_weight, cos_theta);
+    let f = crate::fresnel_split::dfg_total(
+        f0, coat_weight, cos_theta, roughness, coat_roughness,
+    );
     let k = confidence.clamp(0.0, 1.0);
     [
         planar_delta[0] * (1.0 - k)
@@ -866,43 +878,26 @@ pub fn area_light_attenuation(
         / (dist2.max(0.30) + area.max(0.0) * AREA_LIGHT_SATURATION)
 }
 
-/// Fog in-scatter glow (this round): combine fog
-/// was extinction-only -- covered pixels blended
-/// toward the flat Extract background and miss
-/// pixels were exactly that flat colour, so the
-/// teal-left / warm-right softbox halo bob traced
-/// shows through the exp2 fog was absent (top
-/// background bob [64.8,92.3,86.2] left /
-/// [74.2,65.1,53.2] right vs flat [55,64,68]
-/// deferred, nonbg12 0.561 vs bob 0.912).
-/// Single-scatter march along the view ray:
-/// FOG_GLOW_STEPS midpoint samples over
-/// [0, depth_z / dir.z] (miss rays run to
-/// FOG_GLOW_MISS_DEPTH, past the softboxes),
-/// each sample gathers the same area lights with
-/// the same area_light_attenuation as combine
-/// diffuse, Henyey-Greenstein phase
-/// (g = FOG_GLOW_PHASE_G, forward lobe toward
-/// the softboxes; the 4pi phase normalisation is
-/// absorbed in FOG_GLOW_STRENGTH, the measured
-/// calibration), weight sigma * exp(-sigma t) dt
-/// at the Extract fog sigma. sigma <= 0 or
-/// depth <= 0 is exactly 0 (no fog, no glow);
-/// behind-rect lights contribute exactly 0 via
-/// the emission cosine. Foreground floor rays
-/// (short segment, fill light behind the camera,
-/// back-scatter phase) gather ~nothing, so the
-/// glow lands top/background, not on the already
-/// overbright bottom bands. CPU reference, GLSL
+/// Fog in-scatter glow: single-scatter march
+/// along the view ray, FOG_GLOW_STEPS midpoint
+/// samples over [0, depth_z / dir.z] (miss rays
+/// run to FOG_GLOW_MISS_DEPTH, past the
+/// softboxes), each sample gathering the area
+/// lights with area_light_attenuation and a
+/// Henyey-Greenstein phase (g = FOG_GLOW_PHASE_G;
+/// 4pi normalisation absorbed in the measured
+/// FOG_GLOW_STRENGTH), weight sigma*exp(-sigma t)
+/// dt at the Extract fog sigma. sigma <= 0 or
+/// depth <= 0 is exactly 0; behind-rect lights
+/// contribute exactly 0 via the emission cosine;
+/// foreground floor rays gather ~nothing, so the
+/// glow lands top/background. CPU reference, GLSL
 /// single-sourced from these constants. Own form,
 /// no upstream text; volumetric shadow / multiple
-/// scattering remain residual. Strength 0.006 at
-/// introduction, 0.015 in the GGX round, 0.025 in
-/// the Fresnel-split round (incident split +
-/// light-colour linearisation cut floor/B first,
-/// all 69.62 B +6.0 at 0.020, funding the halo;
-/// factorial rejected 0.030: all +3.1% out of
-/// band, B back up).
+/// scattering / finite-rect glow strata remain
+/// residual. Strength history 0.006 -> 0.015 ->
+/// 0.025 (Fresnel-split round; 0.030 rejected,
+/// all +3.1% out of band).
 pub const FOG_GLOW_STRENGTH: f32 = 0.025;
 pub const FOG_GLOW_PHASE_G: f32 = 0.8;
 pub const FOG_GLOW_STEPS: usize = 8;
@@ -973,9 +968,9 @@ pub fn fog_glow_pixel(
 /// One-line slot status for frame reports.
 pub fn slot_status() -> &'static str {
     "composite slots reflection(binding1, planar mirrored-GLB \
-     net-delta mask*F*(roughness-blurred mirrored-combined) \
+     net-delta mask*DFG*(roughness-blurred mirrored-combined) \
      resolved with denoised HiZ-mip1 raymarch SSR net-delta \
-     F*(cone-sampled ssr-combined) mixed by hit confidence, \
+     DFG*(cone-sampled ssr-combined) mixed by hit confidence, \
      w=1.0*planar_gain0.45) + \
      env(binding2, envAtlas octahedral texture IBL net-delta layer \
      gross-0.80*hemi/0.25, w=0.25) + \
@@ -984,7 +979,7 @@ pub fn slot_status() -> &'static str {
      composite_gain0.82 + vignette0.25 normalization, \
      finite-rect diffuse quadrature (stratified, per-sample \
      emit/ndl/incident-Fresnel + body slab-prism shadow, \
-     spec/coat by visible share; fog point saturation) + \
+     spec/coat strata integral; fog point saturation) + \
      fog in-scatter glow march (8-step single-scatter, \
      HG g0.8) + GGX spec (area-widened lobe) + clearcoat \
      lobe separated (own roughness/Fresnel/env LOD, \
