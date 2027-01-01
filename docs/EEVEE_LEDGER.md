@@ -103,6 +103,20 @@
   selftest 98、shadow/all words 2988/5473→
   4652/7141、五带逐数不变（半影带窄、量级小
   如实），见 EEVEE_SHADER_EXEC 末节）。
+  本轮：BRDF LUT sqrt 节点轴真接线（线性轴
+  centre-clamp→mu/roughness=(i/63)² 节点、
+  端点精确、GLSL sqrt uv、Eavg u³ 梯形权重；
+  离线 8192 样本 oracle 插值 mae/max
+  0.00227/0.02472→0.00137/0.00839，仓内审计
+  0.00024/0.00229，selftest 99、env/all words
+  3998/7141→4037/7180、五带逐数不变如实，
+  见 EEVEE_SHADER_EXEC 末节）。台账快照刷新：
+  eevee HEAD `e810abc`（线1 fog-glow 水平
+  segment），各线最新轮 线1 `e810abc`、线2
+  `18f5b15`、线3 `92e36a2`、线4 `6fb17f6`、
+  线5 `a29e943`、线6 `27fe7fc`、线7
+  `4a6da95`、线8 本轮（此前 `05d3b0c`）；
+  他线数字以各自 commit 自报为准不代报。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
@@ -332,7 +346,12 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     （Ω=4(Σ|dᵢ|)³/size² 替均值等面积近似，
     源金字塔立体角加权，rough1 lod spread
     1.181，中心求值约 2% 极点残余登记，
-    见 EEVEE_SHADER_EXEC 末节）。
+    见 EEVEE_SHADER_EXEC 末节）；再出清一项：
+    BRDF LUT sqrt 节点轴采样（线性轴插值
+    max 误差 0.02472→0.00839、端点精确节点、
+    Eavg 非均匀节点权重，1024 样本/texel
+    估计量噪声残余登记，见
+    EEVEE_SHADER_EXEC 末节）。
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、

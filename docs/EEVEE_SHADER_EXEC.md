@@ -629,3 +629,60 @@ V=N、Extract 几何 probe 烘焙、planar pass、
 bloom RGBA8/no-HDR、直接光 sheen/transmission
 项；bob traced 唯一验收。pc 青光缺失待 eevee
 正确后回修，保留登记。
+
+## BRDF LUT sqrt 节点轴真接线（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：split-sum BRDF LUT 此前线性轴
+（u=NdotV、v=roughness、texel 中心
+(i+0.5)/64），掠射/低粗糙角 B 陡峭区插值
+欠分辨，且端点 mu=1/r=0 只能 clamp 到
+(0.992, 0.008) texel。离线 oracle（同估计量
+8192 样本直接积分对拍 12×9 掠射加权探针
+网格）：线性轴插值 mae 0.00227/max 0.02472。
+本轮换 sqrt 节点轴（同 lobelut 口径）：
+mu=(i/63)²、roughness=(j/63)² 节点落 texel
+中心、双端点精确节点，GLSL uv=
+(sqrt(vec2(NdotV,roughness))*63+0.5)/64，
+CPU `sample_cpu`/`sample_eavg_cpu` 节点空间
+双线性镜像；Eavg 改 u=sqrt(mu) 代换
+4∫E(u²)u³du 节点梯形（非均匀 mu 节点权重
+真改，非只贴标签）。oracle 同网格 sqrt 节点
+mae 0.00137/max 0.00839（max 约 1/3）；
+仓内 `interp_error_audit`（共享 1024 样本
+估计量、只隔离插值误差）mae 0.00024/max
+0.00229，main.rt 打印、selftest 门
+mae<0.003/max<0.015 + GLSL sqrt pin/旧线性
+uv 负向断言。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先复现
+selftest 98/五带 17.5/26.2/26.7/16.2/28.5）：
+selftest 98→99；锚点 head_ab 1.0000/0.0000
+（端点精确节点）、floor 0.9686/0.0314、
+graze 0.1089/0.8546（旧 0.1105/0.8446）、
+rough1 0.3073/0.0000（旧 centre-clamp
+0.3164，真值 H 求积 0.3068）、eavg_r0
+1.0003/eavg_r1 0.3768（旧 1.0000/0.3843，
+r=1 行真节点 + u³ 权重）、furnace_rough1
+1.0000、max_a_plus_b 1.0001。strict gate
+sampler 不变（env 3/all 5 全 used），env/all
+words 3998/7141→4037/7180（sqrt lowering
++39）。probe+bloom_probe 双 exit 0（bloom
+halo_gain 0.0199、core_px 10776 不变），五带
+逐数不变 17.5/26.2/26.7/16.2/28.5（floor
+ndv/roughness 落点插值变化在 0.1 lum 舍入
+内，如实登记非画面收益；收益为 LUT 采样
+精度与端点真值）。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5
+证伪臂复现；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无
+假帧。残余 blocked #12：1024 样本/texel
+估计量噪声（掠射 texel 与 524288 样本差
+约 0.008）、split-sum V=N 无视角依赖 lobe、
+sheen 法线向 lod 辐照度近似、transmission
+eta²/厚度/多散射、Extract 几何 probe 烘焙、
+planar pass、shadow atlas/tilemap/VSM、
+bloom RGBA8/no-HDR、直接光 sheen/
+transmission 项；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记。

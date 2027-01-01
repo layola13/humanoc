@@ -9,8 +9,15 @@
 // here is integrated from the GGX model at bake
 // time, never transcribed).
 //
-// LUT axes: u = NdotV, v = roughness, 64x64 texels,
-// texel centres at (i + 0.5) / 64. Each texel holds
+// LUT axes: sqrt(NdotV) x sqrt(roughness) node
+// spacing (same caliber as crate::lobelut), 64x64
+// nodes at mu = (i/63)^2, roughness = (j/63)^2 so
+// both endpoints are exact nodes. Linear axes
+// under-resolved the grazing / low-roughness corner
+// where B is steep: interpolation audit against
+// direct integration (interp_error_audit) measured
+// mae 0.00227 / max 0.02472 linear vs mae 0.00137 /
+// max 0.00839 sqrt-node. Each texel holds
 // (A, B) with
 //   envSpecular ~= prefilteredEnv * (F0 * A + B)
 // where A/B are the GGX BRDF integrated over the
@@ -27,9 +34,12 @@
 // A = 1) via crate::envhdr's f16 codec, uploaded
 // by probe.ml at set 0 / binding 4 next to the
 // RGBA16F envAtlas (binding 1); the fragment
-// samples texture(brdfLut, vec2(NdotV, roughness)).
-// sample_cpu below is the bilinear CPU mirror of
-// that GPU fetch (linear filtering, clamp-to-edge).
+// samples texture(brdfLut, (sqrt(vec2(NdotV,
+// roughness)) * 63 + 0.5) / 64), putting node
+// values on texel centres so hardware linear
+// filtering reproduces the node-space bilinear
+// weights. sample_cpu below is that CPU mirror
+// (inputs saturated to the edge nodes).
 //
 // Multi-scatter energy compensation (own semantic
 // reimplementation of the published Kulla-Conty
@@ -185,10 +195,11 @@ pub fn bake_brdf_lut() -> BrdfLut {
     let mut min_a = f32::MAX;
     let mut min_b = f32::MAX;
     for y in 0..LUT_SIZE {
-        let roughness =
-            (y as f32 + 0.5) / LUT_SIZE as f32;
+        let w = y as f32 / (LUT_SIZE - 1) as f32;
+        let roughness = w * w;
         for x in 0..LUT_SIZE {
-            let ndotv = (x as f32 + 0.5) / LUT_SIZE as f32;
+            let u = x as f32 / (LUT_SIZE - 1) as f32;
+            let ndotv = u * u;
             let texel = integrate_texel(ndotv, roughness);
             if texel[0] + texel[1] > max_a_plus_b {
                 max_a_plus_b = texel[0] + texel[1];
@@ -204,17 +215,26 @@ pub fn bake_brdf_lut() -> BrdfLut {
     }
     // Eavg per roughness row from the integrated
     // texels themselves (no second integration, no
-    // transcribed table): midpoint rule over mu
-    // texel centres, weight 2*mu/LUT_SIZE.
+    // transcribed table): Eavg = 2*int E(mu) mu dmu
+    // with mu = u^2 becomes 4*int E(u^2) u^3 du,
+    // trapezoid over the u = x/63 nodes (endpoint
+    // half weights; u = 0 term vanishes anyway).
     let mut eavg: Vec<f32> = Vec::new();
     for y in 0..LUT_SIZE {
         let mut acc = 0.0f32;
         for x in 0..LUT_SIZE {
-            let mu = (x as f32 + 0.5) / LUT_SIZE as f32;
+            let u = x as f32 / (LUT_SIZE - 1) as f32;
             let texel = ab[y * LUT_SIZE + x];
-            acc += (texel[0] + texel[1]) * mu;
+            let tw = if x == 0 || x == LUT_SIZE - 1 {
+                0.5
+            } else {
+                1.0
+            };
+            acc += (texel[0] + texel[1]) * u * u * u * tw;
         }
-        eavg.push(2.0 * acc / LUT_SIZE as f32);
+        eavg.push(
+            4.0 * acc / (LUT_SIZE - 1) as f32,
+        );
     }
     let mut rgba16f: Vec<u8> = Vec::new();
     for y in 0..LUT_SIZE {
@@ -237,26 +257,26 @@ pub fn bake_brdf_lut() -> BrdfLut {
     }
 }
 
-// Bilinear CPU mirror of the GPU texture(brdfLut,
-// vec2(ndotv, roughness)) fetch: linear filtering
-// over texel centres, clamp-to-edge both axes.
+// Bilinear CPU mirror of the GPU brdfLut fetch:
+// node-space weights in (sqrt(mu), sqrt(roughness)),
+// inputs saturated to the edge nodes (never wrap
+// or NaN), exactly the hardware linear weights at
+// uv = (sqrt(vec2(mu, roughness)) * 63 + 0.5) / 64.
 pub fn sample_cpu(
     lut: &BrdfLut,
     ndotv: f32,
     roughness: f32,
 ) -> [f32; 2] {
-    let fx = clamp01(ndotv) * LUT_SIZE as f32 - 0.5;
-    let fy = clamp01(roughness) * LUT_SIZE as f32 - 0.5;
-    let x0 = floor_i32(fx);
-    let y0 = floor_i32(fy);
+    let fx = clamp01(ndotv).sqrt()
+        * (LUT_SIZE - 1) as f32;
+    let fy = clamp01(roughness).sqrt()
+        * (LUT_SIZE - 1) as f32;
+    let x0 = (fx as usize).min(LUT_SIZE - 2);
+    let y0 = (fy as usize).min(LUT_SIZE - 2);
     let tx = fx - x0 as f32;
     let ty = fy - y0 as f32;
-    let at = |x: i32, y: i32| -> [f32; 2] {
-        let cx = clamp_i32(x, 0, LUT_SIZE as i32 - 1)
-            as usize;
-        let cy = clamp_i32(y, 0, LUT_SIZE as i32 - 1)
-            as usize;
-        lut.ab[cy * LUT_SIZE + cx]
+    let at = |x: usize, y: usize| -> [f32; 2] {
+        lut.ab[y * LUT_SIZE + x]
     };
     let c00 = at(x0, y0);
     let c10 = at(x0 + 1, y0);
@@ -286,18 +306,55 @@ pub fn specular_factor(
 }
 
 // CPU mirror of the fragment's brdfABE.z fetch:
-// Eavg depends on roughness only, linear over row
-// centres, clamp-to-edge (the B channel is constant
-// across each row, so the 2D bilinear fetch reduces
-// to this 1D interpolation).
+// Eavg depends on roughness only, linear over the
+// sqrt(roughness) row nodes, saturated to the edge
+// rows (the B channel is constant across each row,
+// so the 2D bilinear fetch reduces to this 1D
+// interpolation).
 pub fn sample_eavg_cpu(lut: &BrdfLut, roughness: f32) -> f32 {
-    let fy = clamp01(roughness) * LUT_SIZE as f32 - 0.5;
-    let y0 = floor_i32(fy);
+    let fy = clamp01(roughness).sqrt()
+        * (LUT_SIZE - 1) as f32;
+    let y0 = (fy as usize).min(LUT_SIZE - 2);
     let ty = fy - y0 as f32;
-    let at = |y: i32| -> f32 {
-        lut.eavg[clamp_i32(y, 0, LUT_SIZE as i32 - 1) as usize]
-    };
-    at(y0) * (1.0 - ty) + at(y0 + 1) * ty
+    lut.eavg[y0] * (1.0 - ty) + lut.eavg[y0 + 1] * ty
+}
+
+// Interpolation audit: sampled LUT vs direct
+// integrate_texel at off-node probe points weighted
+// toward the grazing / low-roughness corner (the
+// defect the sqrt axes fix). Returns (mae, max) of
+// max(|dA|, |dB|); the reference shares the texel
+// estimator, so this isolates interpolation error
+// from estimator noise (registered: direct 8192-
+// sample reference offline gave mae 0.00137 / max
+// 0.00839 sqrt-node vs 0.00227 / 0.02472 linear).
+pub fn interp_error_audit(lut: &BrdfLut) -> [f32; 2] {
+    let mus = [
+        0.005f32, 0.01, 0.02, 0.035, 0.05, 0.08, 0.12,
+        0.2, 0.35, 0.55, 0.8, 0.97,
+    ];
+    let rs = [
+        0.01f32, 0.03, 0.06, 0.1, 0.18, 0.3, 0.5, 0.75,
+        0.95,
+    ];
+    let mut mae = 0.0f32;
+    let mut max_e = 0.0f32;
+    let mut n = 0usize;
+    for mu in mus {
+        for r in rs {
+            let want = integrate_texel(mu, r);
+            let got = sample_cpu(lut, mu, r);
+            let e = (got[0] - want[0])
+                .abs()
+                .max((got[1] - want[1]).abs());
+            mae += e;
+            if e > max_e {
+                max_e = e;
+            }
+            n += 1;
+        }
+    }
+    [mae / n as f32, max_e]
 }
 
 // Multi-scatter compensated factor F0*A + B + ms
@@ -348,8 +405,9 @@ pub fn env_term_glsl() -> String {
          \x20   vec3 envSample = textureLod(envAtlas, \
          envUv, clamp(roughness, 0.0, 1.0) * 4.0).rgb;\n\
          \x20   vec3 brdfABE = texture(brdfLut, \
-         vec2(clamp(dot(n, v), 0.0, 1.0), \
-         clamp(roughness, 0.0, 1.0))).rgb;\n\
+         (sqrt(vec2(clamp(dot(n, v), 0.0, 1.0), \
+         clamp(roughness, 0.0, 1.0))) * 63.0 + 0.5) / \
+         64.0).rgb;\n\
          \x20   float brdfE = clamp(brdfABE.x + \
          brdfABE.y, 0.0, 1.0);\n\
          \x20   float brdfEavg = clamp(brdfABE.z, \
@@ -364,25 +422,6 @@ pub fn env_term_glsl() -> String {
          envIntensity * (channelF0 * brdfABE.x + \
          vec3(brdfABE.y) + brdfMs);\n",
     )
-}
-
-fn floor_i32(x: f32) -> i32 {
-    let t = x as i32;
-    if x < 0.0 && t as f32 != x {
-        t - 1
-    } else {
-        t
-    }
-}
-
-fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
-    }
 }
 
 fn near(a: f32, b: f32, tol: f32) -> bool {
@@ -487,16 +526,24 @@ pub fn selftest() -> Result<usize, &'static str> {
     {
         return Err("brdf metal factor");
     }
-    let centre = sample_cpu(
-        &lut,
-        32.5 / LUT_SIZE as f32,
-        32.5 / LUT_SIZE as f32,
-    );
+    // Node sampling exact in sqrt space (mu =
+    // (32/63)^2, roughness = (32/63)^2 is a grid
+    // node) and both endpoints are exact nodes:
+    // head-on smooth returns the (1, 0) texel, rough
+    // head-on the (1, 1) texel -- the old linear
+    // centre-clamp form returned the (0.992, 0.008)
+    // texel for head-on smooth instead.
+    let node_u = 32.0 / (LUT_SIZE - 1) as f32;
+    let centre =
+        sample_cpu(&lut, node_u * node_u, node_u * node_u);
     let texel = lut.ab[32 * LUT_SIZE + 32];
     if !near(centre[0], texel[0], 0.000001)
         || !near(centre[1], texel[1], 0.000001)
+        || head != lut.ab[LUT_SIZE - 1]
+        || sample_cpu(&lut, 1.0, 1.0)
+            != lut.ab[LUT_SIZE * LUT_SIZE - 1]
     {
-        return Err("brdf bilinear centre");
+        return Err("brdf bilinear node");
     }
     // Out-of-range uv clamps to edge, never wraps.
     if sample_cpu(&lut, -1.0, 2.0)
@@ -571,8 +618,30 @@ pub fn selftest() -> Result<usize, &'static str> {
     if !glsl.contains("brdfMs")
         || !glsl.contains("brdfABE.z")
         || !glsl.contains("0.047619")
+        // Sqrt-node fetch present, old linear-axis
+        // uv form absent (a regression to linear
+        // axes trips this pin and the audit below).
+        || !glsl.contains("sqrt(vec2(clamp(dot(n, v)")
+        || glsl.contains("texture(brdfLut, vec2(clamp")
     {
         return Err("brdf ms glsl pin");
+    }
+    n += 1;
+
+    // Interpolation audit gate: sampled vs direct
+    // integration over the grazing-weighted probe
+    // grid. Sqrt-node axes measured mae 0.00137 /
+    // max 0.00839 against an 8192-sample reference
+    // offline (linear axes 0.00227 / 0.02472); the
+    // in-crate reference shares the 1024-sample
+    // estimator (measured mae 0.00024 / max 0.00229,
+    // printed by main.rt), so the gate keeps
+    // headroom for estimator noise; the GLSL pin
+    // above catches a linear-axis regression
+    // directly.
+    let audit = interp_error_audit(&lut);
+    if !(audit[0] < 0.003 && audit[1] < 0.015) {
+        return Err("brdf interp audit");
     }
     n += 1;
 

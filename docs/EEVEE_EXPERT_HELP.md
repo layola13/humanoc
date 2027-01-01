@@ -6,15 +6,17 @@
 > `docs/EEVEE_LEDGER.md`、`docs/PC_LEDGER.md` 与 git log 实测，
 > 不编数；不同线的数字口径（HDR/LDR、场景、阈值标度）互不相同，
 > 不跨线求和、不互比冒充同一进度。快照基线：eevee 分支
-> HEAD `c5fee0a`（线1 rect strata per-pixel jitter +
-> rect scale 0.22）及同日各线最新轮（线2 transmission
-> R/T 方向反照率 LUT `9b43f67`、线3 dual-lobe LTC
-> `9bf0daa`、线4 prefiltered skybox halo kernel
-> `c57c3c8`、线5 diffuse/SSS 真分离 `76a4f54`、线6
-> vertical anamorphic streak `b489d84`、线7 Fresnel
-> incident split `d7217dc`、线8 本轮 per-lobe 方向
-> envAtlas 真采样，见 §2.4；此前线8 sheen/clearcoat
-> sampling `11d021e`、transmission LUT `71287f7`）；
+> HEAD `e810abc`（线1 fog-glow 有限面板水平
+> segment）及同日各线最新轮（线2 clearcoat 直接
+> 衰减 E_coat 形 `18f5b15`、线3 LTC shape
+> extension `92e36a2`、线4 reflected-skybox
+> split `6fb17f6`、线5 PCSS 11-tap 双线性
+> visibility PCF `a29e943`、线6 temporal bloom
+> Catmull-Rom history `27fe7fc`、线7 analytic
+> body-AABB shadow occlusion `4a6da95`、线8 本轮
+> BRDF LUT sqrt 节点轴采样，见 §2.4；此前线8
+> shadow PCF 圆盘边缘权重 `05d3b0c`、per-lobe
+> 方向 envAtlas 真采样）；
 > §2.1 另列调度快照数（与仓内轮次口径不同处已标注，
 > 不混算）。日期 2027-01-01。
 
@@ -318,22 +320,46 @@ sheen 1.0000/coat 0.2000/trans 0.0000 vs 旧共享
 积分）、transmission eta²/厚度/多散射、split-sum
 V=N、Extract 几何 probe 烘焙。
 
-### 2.5 各线 selftest（HEAD `c5fee0a` 各线最新轮自报，线8 本轮更新）
+后续轮（线8）：shadow PCF 圆盘边缘权重
+（`05d3b0c`，5×5 disc-marginal、半平面 oracle
+mae 0.0627→0.0308、selftest 98）；本轮补
+**BRDF LUT sqrt 节点轴采样**：线性轴
+centre-clamp 掠射/低粗糙插值欠分辨（离线
+8192 样本 oracle mae/max 0.00227/0.02472），
+换 mu/roughness=(i/63)² 节点轴（端点精确、
+GLSL sqrt uv、Eavg 改 4∫E(u²)u³du 梯形）后
+mae/max 0.00137/0.00839，rough1 head
+0.3164→0.3073（H 求积真值 0.3068）、
+eavg_r1 0.3843→0.3768、furnace 1.0000；
+env/all words 3998/7141→4037/7180，五带
+逐数不变（如实登记非画面收益），selftest
+98→99，probe+bloom_probe 双 exit 0，
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5
+证伪臂、坏 ICD exit 3 BLOCKED 无假帧。
+残余：1024 样本/texel 估计量噪声、split-sum
+V=N、sheen SH/Charlie 加权积分、transmission
+eta²/厚度/多散射、Extract 几何 probe 烘焙；
+pc 青光缺失保留登记待 eevee 正确后回修。
 
-core 221 / light 53 / deferred 64 / material
-lib 130+main 118 / probe 122 / volume 215 /
-post 237 / shader 97（本轮），各线自报全绿，
-GPU/CPU exact 100%、max_byte_diff 1（线1轮）。
-各线独立计数，不求和。已真执行清单（各线最新
-轮）：rect strata jitter（线1）、transmission R/T
-LUT（线2）、dual-lobe LTC（线3）、prefiltered
-skybox halo kernel（线4）、diffuse/SSS 真分离
-（线5）、vertical anamorphic streak（线6）、
-Fresnel incident split（线7）、envAtlas 烘焙/GGX
-convolve/RGBA16F/BRDF LUT/multi-scatter/双线性
-源采样/pdf source-mip/逐级预算/精确 texel
-立体角/sheen-coat-transmission LUT 采样/
-per-lobe 方向 envAtlas 采样（线8）。
+### 2.5 各线 selftest（HEAD `e810abc` 各线最新轮自报，线8 本轮更新）
+
+core 224 / light 53 / deferred 66 / material
+main 125 / probe 124 / volume 223 /
+post 243 / shader 99（本轮），各线 commit
+自报全绿，GPU/CPU exact 100%、
+max_byte_diff 1（线1轮）。各线独立计数，
+不求和。已真执行清单（各线最新轮）：
+fog-glow 有限面板 segment（线1）、clearcoat
+E_coat 直接衰减（线2）、LTC shape extension
+（线3）、reflected-skybox split（线4）、PCSS
+11-tap 双线性 PCF（线5）、temporal bloom
+Catmull-Rom（线6）、body-AABB shadow
+occlusion（线7）、envAtlas 烘焙/GGX
+convolve/RGBA16F/BRDF LUT（含 sqrt 节点轴）/
+multi-scatter/双线性源采样/pdf source-mip/
+逐级预算/精确 texel 立体角/sheen-coat-
+transmission LUT 采样/per-lobe 方向 envAtlas
+采样/shadow PCF 圆盘边缘权重（线8）。
 
 ---
 
