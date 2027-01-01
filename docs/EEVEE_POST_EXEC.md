@@ -397,7 +397,8 @@ eevee-post-gpu-motion-{input,output,cpu}，只进
 build/。残余 BLOCKED：renderer velocity prepass
 （moving camera/object 真速度场）、上游 compute
 flatten/dilate 形态、shutter-step 场景重渲染、
-prev/next 双向量与 panoramic wrap 执行面。
+prev/next 双向量（panoramic wrap 执行面后节
+已做）。
 
 ## film ratio double-count 真修 + AgX 真执行（2027-01-01）
 
@@ -933,6 +934,58 @@ bokeh LUT 预计算未做，blades 未接 welcome/chain
 profile（无声明 aperture，不擅自改 film ratio），
 生产方 HDR/float dump、OCIO LUT、真 GPU 帧率
 仍 blocked。帧只进 build/，bob traced 唯一验收。
+
+## Motion panoramic wrap 真执行（线6）
+
+诊断：equirect 速度面已有周期 wrap 语义
+（`velocity::equirect_motion_wrap`），但 motion
+gather 执行面 seam 处三处断裂——tile dilate 不跨
+tile x 边界、gather tap 出帧即弃、velocity.x 不
+按帧周期归一——贴右缘的 mover 条纹在 seam 被
+裁、左缘静止像素永远收不到。基线复现：
+selftest 243、GPU 188/188 draws 342、welcome
+bloom glow 0.015476、film mae 0.007501
+ratio 1.0180、motion 合成 gpu-vs-cpu mae
+0.000021。
+
+落地 `MotionExecParams.panoramic_wrap`（默认关
+= 旧裁剪形精确，welcome chain 显式传 false、
+数字不变）：velocity.x 按周期 w 归一到
+[-w/2,w/2]（flatten/上传/统计同源，vx 与 vx-w
+同运动）、tile dilate wrap tile x、gather tap
+wrap sample x；y 永不 wrap（极点非周期）。
+CPU `exec_motion` + GLSL MOTION uniform u.b.w
+（0=旧形）+ `gpu_motion` stage 同式；统计新增
+`seam_wrapped_taps`（跨 seam 且有贡献的 tap
+数）。loud 门：wrap 下 max_offset > w/2 拒绝
+（tap 侧与 wrap 侧不可分辨），CPU 与 GPU stage
+双处。Eevee GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU；
+128×64 mover 只贴右缘 x120..128、+24px/快门，
+selftest 243->248，GPU checks 188->192/192
+draws 342->344，motion SPIR-V 2034->2404w）：
+
+```
+motion-pano seam gpu-vs-cpu mae=0.000015 max=0.000146 seam_streak_x4=0.3499 legacy_clip_x4=0.0500 far=0.0500 cpu_seam_wrapped_taps=1536
+motion 128x64 gpu-vs-cpu mae=0.000021 (unchanged) welcome bloom glow=0.015476 film mae=0.007501 ratio=1.0180 (unchanged)
+```
+
+判读：seam 左侧 x=4 条纹 0.3499（与非 seam
+条纹同量级）vs legacy 对照精确背景 0.0500，
+远场 0.0500 不变、跨 seam tap 1536 非零；
+bloom 非零门保留（glow 0.015476、intensity0
+精确 0 既有 checks 不变）。负向探针：legacy
+clip 对照（上）、vx 周期等价 bit-exact、常量/
+零速 wrap 下恒等、half-frame 门 loud（CPU
+checks）、坏 ICD exit3 BLOCKED 报告 mtime
+不变。证据 PPM eevee-post-gpu-motion-pano-
+{output,cpu} 只进 build/。残余：prev/next 双
+向量、shutter-step 重渲染、compute flatten/
+dilate 形态、velocity prepass 仍 blocked；
+panoramic 未接 welcome/chain profile（welcome
+非 panoramic，不擅自启用）；真 GPU 帧率未验。
+帧只进 build/，bob traced 唯一验收。
 
 ## Blocked（未假装完成）
 

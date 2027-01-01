@@ -11,12 +11,15 @@
 // build/ only via caller evidence; bob traced sole
 // acceptance.
 
-use crate::exec_motion::tile_flatten;
+use crate::exec_motion::{
+    execute_motion_cpu, tile_flatten, wrap_velocity_x,
+    MotionExecParams,
+};
 use crate::gpu_pass::{
     rgba16f_bytes, GpuImage, GpuOutcome, PostGpu,
     FORMAT_RGBA16F,
 };
-use crate::gpu_scene::{image_of_gpu, Checks};
+use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
 use crate::image::{luminance, mean_abs_error, Image};
 use crate::params::PostResult;
 
@@ -61,6 +64,7 @@ pub fn run_motion_stage(
     samples: u32,
     max_offset_px: f64,
     depth_scale: f64,
+    panoramic_wrap: bool,
     checks: &mut Checks,
 ) -> Result<MotionStageOutput, GpuOutcome> {
     let (w, h) = (base.width, base.height);
@@ -70,6 +74,20 @@ pub fn run_motion_stage(
             "hb_eevee_post motion stage: depth/velocity \
              size mismatch")));
     }
+    if panoramic_wrap && max_offset_px * 2.0 > w as f64 {
+        return Err(GpuOutcome::Err(String::from(
+            "hb_eevee_post motion stage: panoramic \
+             max_offset exceeds half frame width")));
+    }
+    // Panoramic velocity.x period wrap before flatten
+    // and upload, mirroring execute_motion_cpu exactly.
+    let wrapped;
+    let velocity: &[[f64; 2]] = if panoramic_wrap {
+        wrapped = wrap_velocity_x(velocity, w);
+        &wrapped[..]
+    } else {
+        velocity
+    };
     let (tiles_w, tiles_h, tiles) =
         post(tile_flatten(w, h, velocity))?;
     let mut moving = 0u64;
@@ -113,7 +131,8 @@ pub fn run_motion_stage(
     let uniform: [f32; 12] = [
         w as f32, h as f32, samples as f32,
         max_offset_px as f32, depth_scale as f32,
-        tiles_w as f32, tiles_h as f32, 0.0,
+        tiles_w as f32, tiles_h as f32,
+        if panoramic_wrap { 1.0 } else { 0.0 },
         0.0, 0.0, 0.0, 0.0,
     ];
     let pixels = gpu.run_pass(
@@ -166,4 +185,99 @@ pub fn run_motion_stage(
             max_delta_lum: max_delta,
         },
     })
+}
+
+/// Panoramic seam synthetic check (gpu_run motion arm):
+/// mover only at right edge x 120..128 of 128x64; wrap
+/// streaks across the equirect seam onto x~4, legacy
+/// control clips there (exact background). GPU vs CPU
+/// on identical buffers, evidence PPMs to out_dir
+/// (build/ only). Same scene as exec_motion CPU checks.
+pub fn run_pano_seam_check(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 64u32);
+    let npix = (w * h) as usize;
+    let params = MotionExecParams::defaults();
+    let mut simg = post(Image::filled(
+        w, h, [0.05, 0.05, 0.05]))?;
+    let mut sdepth = vec![10.0f64; npix];
+    let mut svel = vec![[0.0f64, 0.0]; npix];
+    let mut sy = 24u32;
+    while sy < 40 {
+        let mut sx = 120u32;
+        while sx < 128 {
+            let i = (sy * w + sx) as usize;
+            simg.pixels[i] = [0.9, 0.9, 0.9];
+            sdepth[i] = 3.0;
+            svel[i] = [24.0, 0.0];
+            sx += 1;
+        }
+        sy += 1;
+    }
+    let mut pano = params;
+    pano.panoramic_wrap = true;
+    let (cpu, cpu_stats) = post(execute_motion_cpu(
+        &simg, &sdepth[..], &svel[..], pano))?;
+    let base = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&simg, 1.0))[..],
+        "motion pano seam base")?;
+    let seam = run_motion_stage(
+        gpu, words, &base, &simg, &sdepth[..],
+        &svel[..], pano.samples, pano.max_offset_px,
+        pano.depth_scale, true, checks)?;
+    gpu.destroy_image(&seam.gpu_image);
+    let clip = run_motion_stage(
+        gpu, words, &base, &simg, &sdepth[..],
+        &svel[..], params.samples,
+        params.max_offset_px, params.depth_scale,
+        false, checks)?;
+    gpu.destroy_image(&clip.gpu_image);
+    gpu.destroy_image(&base);
+    let mae = post(mean_abs_error(&seam.image, &cpu))?;
+    let mut max_err = 0.0f64;
+    let mut j = 0usize;
+    while j < npix {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (seam.image.pixels[j][k]
+                - cpu.pixels[j][k]).abs();
+            if d > max_err {
+                max_err = d;
+            }
+            k += 1;
+        }
+        j += 1;
+    }
+    let streak = luminance(seam.image.get(4, 32));
+    let clipped = luminance(clip.image.get(4, 32));
+    let far = luminance(seam.image.get(64, 32));
+    report.push_str(&format!(
+        "motion-pano seam gpu-vs-cpu mae={:.6} \
+         max={:.6} seam_streak_x4={:.4} \
+         legacy_clip_x4={:.4} far={:.4} \
+         cpu_seam_wrapped_taps={}\n",
+        mae, max_err, streak, clipped, far,
+        cpu_stats.seam_wrapped_taps));
+    checks.check(
+        mae < 0.005 && max_err < 0.03,
+        "motion pano gpu-vs-cpu MAE/max");
+    checks.check(
+        streak > 0.25
+            && (clipped - 0.05).abs() < 0.01
+            && (far - 0.05).abs() < 0.01
+            && cpu_stats.seam_wrapped_taps > 0,
+        "motion pano seam streak vs legacy clip");
+    post(seam.image.write_ppm(format!(
+        "{}/eevee-post-gpu-motion-pano-output.ppm",
+        out_dir).as_str()))?;
+    post(cpu.write_ppm(format!(
+        "{}/eevee-post-gpu-motion-pano-cpu.ppm",
+        out_dir).as_str()))?;
+    Ok(())
 }

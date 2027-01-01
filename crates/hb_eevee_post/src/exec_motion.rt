@@ -52,6 +52,17 @@
 //   motion_blur::sample_weights returns pre-combined
 //   by same-side products; the components here are
 //   the same depth/spread factors, recombined.
+// - panoramic_wrap (equirect U periodic, default off =
+//   exact legacy form): velocity.x is wrapped to
+//   [-w/2, w/2] by period w (px form of
+//   velocity::equirect_motion_wrap), tile dilate wraps
+//   tile x, gather taps wrap sample x across the seam;
+//   y never wraps (poles are not periodic). A mover
+//   touching the right edge thus streaks onto the left
+//   edge instead of being clipped at the seam, and a
+//   static pixel across the seam gathers it. Loud gate:
+//   max_offset_px > w/2 is ambiguous on a period-w
+//   frame (tap side vs wrapped side undecidable).
 //   Normalization: taps are shutter time slices, so
 //   the residual weight max(1, taps - sum(w)) stays
 //   on the center color (the background's time share
@@ -79,6 +90,10 @@ pub struct MotionExecParams {
     pub max_offset_px: f64,
     /// Depth-compare scale, per meter of view distance.
     pub depth_scale: f64,
+    /// Equirect panoramic U wrap (seam-crossing tile
+    /// dilate + gather + velocity.x period wrap).
+    /// Default false = exact legacy clipped form.
+    pub panoramic_wrap: bool,
 }
 
 impl MotionExecParams {
@@ -87,6 +102,7 @@ impl MotionExecParams {
             samples: 17,
             max_offset_px: 32.0,
             depth_scale: 2.0,
+            panoramic_wrap: false,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -123,6 +139,30 @@ pub struct MotionExecStats {
     /// Mean |delta luminance| vs the input frame.
     pub mae_vs_input: f64,
     pub max_delta_lum: f64,
+    /// Contributing gather taps whose sample x crossed
+    /// the panoramic seam (0 unless panoramic_wrap).
+    pub seam_wrapped_taps: u64,
+}
+
+/// Wrap velocity.x to [-w/2, w/2] by period w (px form
+/// of velocity::equirect_motion_wrap). y untouched.
+/// Caller gates finiteness via tile_flatten/execute.
+pub fn wrap_velocity_x(
+    velocity: &[[f64; 2]],
+    width: u32,
+) -> Vec<[f64; 2]> {
+    let period = width as f64;
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut i = 0usize;
+    while i < velocity.len() {
+        let v = velocity[i];
+        out.push([
+            v[0] - period * (v[0] / period).round(),
+            v[1],
+        ]);
+        i += 1;
+    }
+    out
 }
 
 fn vec_len(v: [f64; 2]) -> f64 {
@@ -174,8 +214,9 @@ pub fn tile_flatten(
 
 /// Dilated search motion for one pixel: maximum-length
 /// tile vector over the 3x3 tile neighborhood, clamped
-/// to max_offset_px. The GLSL mirror loops the same
-/// 3x3 over the tile texture.
+/// to max_offset_px. panoramic_wrap wraps tile x
+/// (equirect seam), never tile y. The GLSL mirror loops
+/// the same 3x3 over the tile texture.
 pub fn search_motion(
     x: u32,
     y: u32,
@@ -183,6 +224,7 @@ pub fn search_motion(
     tiles_h: u32,
     tiles: &[[f64; 2]],
     max_offset_px: f64,
+    panoramic_wrap: bool,
 ) -> [f64; 2] {
     let ts = MOTION_BLUR_TILE_SIZE as i32;
     let tx = (x as i32) / ts;
@@ -193,8 +235,16 @@ pub fn search_motion(
     while dy <= 1 {
         let mut dx = -1i32;
         while dx <= 1 {
-            let nx = tx + dx;
+            let mut nx = tx + dx;
             let ny = ty + dy;
+            if panoramic_wrap && tiles_w > 0 {
+                // dx in [-1,1]: one correction wraps.
+                if nx < 0 {
+                    nx += tiles_w as i32;
+                } else if nx >= tiles_w as i32 {
+                    nx -= tiles_w as i32;
+                }
+            }
             if nx >= 0 && ny >= 0
                 && nx < tiles_w as i32
                 && ny < tiles_h as i32
@@ -231,6 +281,24 @@ pub fn execute_motion_cpu(
             "hb_eevee_post: motion depth/velocity size \
              mismatch"));
     }
+    if params.panoramic_wrap
+        && params.max_offset_px * 2.0 > w as f64
+    {
+        return Err(post_err(
+            "hb_eevee_post: motion panoramic max_offset \
+             exceeds half frame width (seam ambiguous)"));
+    }
+    // Effective velocity: panoramic form wraps x by the
+    // frame period everywhere (flatten, sample length,
+    // direction gate, stats), so vx and vx-w are the
+    // same motion. Legacy form borrows the input as-is.
+    let wrapped;
+    let velocity: &[[f64; 2]] = if params.panoramic_wrap {
+        wrapped = wrap_velocity_x(velocity, w);
+        &wrapped[..]
+    } else {
+        velocity
+    };
     let (tiles_w, tiles_h, tiles) =
         tile_flatten(w, h, velocity)?;
     let mut out = Image::new(w, h)?;
@@ -258,6 +326,7 @@ pub fn execute_motion_cpu(
         t += 1;
     }
     let taps = params.samples;
+    let mut seam_taps = 0u64;
     let mut y = 0u32;
     while y < h {
         let mut x = 0u32;
@@ -266,7 +335,8 @@ pub fn execute_motion_cpu(
             let center = color.pixels[ci];
             let m = search_motion(
                 x, y, tiles_w, tiles_h, &tiles[..],
-                params.max_offset_px);
+                params.max_offset_px,
+                params.panoramic_wrap);
             if vec_len(m) < 0.5 {
                 out.pixels[ci] = center;
                 x += 1;
@@ -282,7 +352,7 @@ pub fn execute_motion_cpu(
             while k < taps {
                 let s = k as f64 / (taps - 1) as f64 - 0.5;
                 let off = [m[0] * s, m[1] * s];
-                let sx = x as i32
+                let mut sx = x as i32
                     + (off[0].signum()
                         * (off[0].abs() + 0.5).floor())
                         as i32;
@@ -290,6 +360,18 @@ pub fn execute_motion_cpu(
                     + (off[1].signum()
                         * (off[1].abs() + 0.5).floor())
                         as i32;
+                // Panoramic seam: |off.x| <= max_offset/2
+                // <= w/4 by the gate, one correction wraps.
+                let mut crossed = false;
+                if params.panoramic_wrap {
+                    if sx < 0 {
+                        sx += w as i32;
+                        crossed = true;
+                    } else if sx >= w as i32 {
+                        sx -= w as i32;
+                        crossed = true;
+                    }
+                }
                 if sx >= 0 && sy >= 0
                     && sx < w as i32 && sy < h as i32
                 {
@@ -325,6 +407,9 @@ pub fn execute_motion_cpu(
                             off, signed_v, sample_len)
                     };
                     if weight > 0.0 {
+                        if crossed {
+                            seam_taps += 1;
+                        }
                         let c = color.pixels[si];
                         acc[0] += weight * c[0];
                         acc[1] += weight * c[1];
@@ -366,6 +451,7 @@ pub fn execute_motion_cpu(
         mean_velocity_px: sum_vel / n as f64,
         mae_vs_input: mae,
         max_delta_lum: max_delta,
+        seam_wrapped_taps: seam_taps,
     }))
 }
 
@@ -504,5 +590,90 @@ pub fn run_motion_checks() -> PostResult<usize> {
             &img, &depth[..], &nan_vel[..], params)
             .is_err(),
         "motion non-finite velocity loud")?;
+    // ---- panoramic wrap (equirect seam) ----
+    // Mover only at the right edge x 120..128: legacy
+    // form clips its streak at the seam (left edge exact
+    // background), wrap form streaks across onto x~4.
+    let mut simg =
+        Image::filled(w, h, [0.05, 0.05, 0.05])?;
+    let mut sdepth = vec![10.0f64; npix];
+    let mut svel = vec![[0.0f64, 0.0]; npix];
+    let mut sy2 = 24u32;
+    while sy2 < 40 {
+        let mut sx2 = 120u32;
+        while sx2 < 128 {
+            let i = (sy2 * w + sx2) as usize;
+            simg.pixels[i] = [0.9, 0.9, 0.9];
+            sdepth[i] = 3.0;
+            svel[i] = [24.0, 0.0];
+            sx2 += 1;
+        }
+        sy2 += 1;
+    }
+    let (seam_off, off_stats) = execute_motion_cpu(
+        &simg, &sdepth[..], &svel[..], params)?;
+    let mut pano = params;
+    pano.panoramic_wrap = true;
+    let (seam_on, on_stats) = execute_motion_cpu(
+        &simg, &sdepth[..], &svel[..], pano)?;
+    n += check(
+        (lum(&seam_off, 4, 32) - 0.05).abs() < 1e-12
+            && off_stats.seam_wrapped_taps == 0
+            && lum(&seam_on, 4, 32) > 0.25
+            && lum(&seam_on, 116, 32) > 0.25
+            && on_stats.seam_wrapped_taps > 0,
+        "motion pano seam streak crosses, legacy clips")?;
+    // Interior/far field undisturbed by wrap: mover
+    // interior stays well above background (8px mover
+    // over a 24px shutter is mostly time-share diluted,
+    // ~0.15 not 0.9), mid-frame exact background.
+    n += check(
+        lum(&seam_on, 124, 32) > 0.12
+            && (lum(&seam_on, 64, 32) - 0.05).abs()
+                < 1e-12
+            && (lum(&seam_on, 4, 8) - 0.05).abs()
+                < 1e-12,
+        "motion pano interior/far identity")?;
+    // Velocity period equivalence: vx=24-128=-104 is
+    // the same panoramic motion as +24, bit-exact.
+    let mut svel_period = svel.clone();
+    let mut i2 = 0usize;
+    while i2 < npix {
+        if svel_period[i2][0] != 0.0 {
+            svel_period[i2][0] -= w as f64;
+        }
+        i2 += 1;
+    }
+    let (seam_period, period_stats) = execute_motion_cpu(
+        &simg, &sdepth[..], &svel_period[..], pano)?;
+    n += check(
+        mean_abs_error(&seam_period, &seam_on)? == 0.0
+            && period_stats.max_velocity_px == 24.0,
+        "motion pano velocity period equivalence")?;
+    // Constant image + zero velocity stay exact under
+    // wrap (no seam energy invented).
+    let (pano_flat, _) = execute_motion_cpu(
+        &flat, &sdepth[..], &svel[..], pano)?;
+    let (pano_zero, _) = execute_motion_cpu(
+        &simg, &sdepth[..], &zero[..], pano)?;
+    n += check(
+        mean_abs_error(&pano_flat, &flat)? < 1e-12
+            && mean_abs_error(&pano_zero, &simg)? == 0.0,
+        "motion pano constant/zero identity")?;
+    // Gate: max_offset > w/2 loud under wrap, legal
+    // without it (legacy search may exceed half frame).
+    let mut wide = pano;
+    wide.max_offset_px = 65.0;
+    let mut wide_legacy = params;
+    wide_legacy.max_offset_px = 65.0;
+    n += check(
+        execute_motion_cpu(
+            &simg, &sdepth[..], &svel[..], wide)
+            .is_err()
+            && execute_motion_cpu(
+                &simg, &sdepth[..], &svel[..],
+                wide_legacy)
+                .is_ok(),
+        "motion pano half-frame gate loud")?;
     Ok(n)
 }
