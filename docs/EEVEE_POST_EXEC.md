@@ -987,6 +987,66 @@ panoramic 未接 welcome/chain profile（welcome
 非 panoramic，不擅自启用）；真 GPU 帧率未验。
 帧只进 build/，bob traced 唯一验收。
 
+## Temporal bloom depth disocclusion reset（线6）
+
+诊断：rectification 分不清 disoccluded 背景与
+同表面 flicker——展开盒允许 history 停在
+(1+expand_rel)*hi+expand_abs，亮 occluder 刚
+离开、当前 glow 仍是中等 halo（hi=0.1）时
+history 0.8 整流到 0.201、EMA 留 0.176 vs
+当前 0.1，即从未亮过的表面上 +76% ghost halo。
+基线复现：selftest 248、GPU 192/192 draws 344、
+temporal_bloom SPIR-V 2931w、welcome chain glow
+temporal mean 0.015940（final 0.016483）、
+mae_vs_final_glow true 0.000876、screen
+mean_delta 0.002920 halo 23198、final
+mae_vs_traced 0.003831、welcome bloom glow
+0.015476、film mae 0.007501 ratio 1.0180。
+
+落地 `accumulate_depth`（旧 `accumulate` 精确
+legacy 且使存 depth 失效、下一 depth 帧重种
+不比 stale）：history 存 depth，重投影位置
+nearest-texel history depth（depth 是表面
+身份，bilinear 跨 silhouette 造假表面）与
+当前 depth 差 > `depth_tolerance`（默认 0.05，
+depth01 单位同 deep TAA）即精确 reset 到当前，
+统计 `depth_reset_pixels`。GLSL 同式：motion
+texel z=当前 depth、history texel a=存 depth、
+u.c=(tol, enable)、输出 a 带当前 depth 供
+ping-pong；enable 0 精确旧形。welcome chain
+glow 接线（prev_depth01、tol 0.05；glow-only
+臂与 plain/zero 对照留 legacy 基线）。Eevee
+GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+合成 oracle 右半 disoccluded 精确当前
+0.099976（half 量化）、左半同表面 0.175659
+与 legacy 对照右半 ghost 0.175659 回归、
+gpu-vs-cpu mae 0.000058、cpu depth_reset
+4608=半帧；welcome chain depth_reset_last
+2070，glow temporal mean 0.015940->0.016151
+（final 0.016483）、mae_vs_final_glow true
+0.000876->0.000645、screen mean_delta
+0.002920->0.002940 halo 23198->23739 strong
+4995->5002、gpu-vs-cpu mae 0.000004 max
+0.000492 不变；final mae_vs_traced
+0.003831->0.003849 小幅变差如实登记（traced
+已含辉光，reset 回当前 glow 不奖励该指标，
+同 float-velocity 臂口径）。bloom 非零门保留：
+glow 0.015476、intensity0 精确 0、film mae
+0.007501 不变。selftest 248->251（ghost 杀除+
+同表面 bit-exact、tol 内/stale 重种不 reset、
+负 tol/短 depth/NaN loud），GPU checks
+192->194/194 draws 344->346、temporal_bloom
+SPIR-V 2931->3181w，坏 ICD exit3 BLOCKED
+帧 mtime 不变。残余：depth 为 prev_depth01
+静态场（velocity-warped feed 非渲染器重渲，
+真多帧 depth 未有）、生产方 float
+velocity/depth dump、OCIO LUT、真 GPU 帧率
+仍 blocked；glow 跨 silhouette 合法溢光被
+reset 的 flicker 代价未在真多帧上量。帧只进
+build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -1034,6 +1094,8 @@ panoramic 未接 welcome/chain profile（welcome
   temporal bloom 已真执行且 welcome 已接真
   velocity + velocity-warped 多帧 feed（上节），
   float velocity/depth 通道已真执行（上节，
-  饱和尾巴解析重建 + RGBA16F feed），残余
-  渲染器重渲染多帧 color + 生产方 float
-  velocity/depth dump（他线）。
+  饱和尾巴解析重建 + RGBA16F feed），depth
+  disocclusion reset 已真执行并接 welcome
+  chain glow（上节），残余渲染器重渲染多帧
+  color + 生产方 float velocity/depth dump
+  （他线）+ 真多帧 depth。

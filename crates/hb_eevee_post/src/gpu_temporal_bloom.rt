@@ -290,6 +290,106 @@ pub fn run_temporal_bloom_synth(
             && cut_mean < gpu_mean * 0.1
             && cut_cpu.glow_mean_out < 0.01,
         "temporal bloom scene cut rectified");
+    // Depth disocclusion arm: settled bright glow
+    // 0.8 at depth 0.2, current halo 0.1, left
+    // half same depth, right half disoccluded
+    // background depth 0.9 (CPU oracle in
+    // exec_temporal_bloom checks). Depth form:
+    // right half exact current, left ghost-form
+    // 0.17575; legacy control (enable 0, same
+    // uploads) ghost returns on the right.
+    let halo = post(Image::filled(w, h, [0.1, 0.1, 0.1]))?;
+    let bright = post(Image::filled(w, h, [0.8, 0.8, 0.8]))?;
+    let depth_near: Vec<f64> = vec![0.2; (w * h) as usize];
+    let mut depth_split = depth_near.clone();
+    let mut yy = 0u32;
+    while yy < h {
+        let mut xx = w / 2;
+        while xx < w {
+            depth_split[(yy * w + xx) as usize] = 0.9;
+            xx += 1;
+        }
+        yy += 1;
+    }
+    let mut hist_d = post(TemporalBloomHistory::new(w, h))?;
+    post(hist_d.accumulate_depth(
+        &bright, &motion0, &depth_near, p))?;
+    let st_d = post(hist_d.accumulate_depth(
+        &halo, &motion0, &depth_split, p))?;
+    gpu.rewrite_image(
+        &glow_img,
+        &rgba16f_bytes(&rgba_of(&halo, 1.0))[..],
+        "temporal bloom disocclusion glow")?;
+    let hist_seed: Vec<[f64; 4]> =
+        vec![[0.8, 0.8, 0.8, 0.2]; (w * h) as usize];
+    gpu.rewrite_image(
+        &history_img,
+        &rgba16f_bytes(&hist_seed[..])[..],
+        "temporal bloom disocclusion history")?;
+    let md_depth: Vec<[f64; 4]> = depth_split.iter()
+        .map(|d| [0.0, 0.0, *d, 0.0]).collect();
+    gpu.rewrite_image(
+        &motion_img,
+        &rgba16f_bytes(&md_depth[..])[..],
+        "temporal bloom disocclusion motion depth")?;
+    let mut uniform_depth = uniform;
+    uniform_depth[8] = p.depth_tolerance as f32;
+    uniform_depth[9] = 1.0;
+    let dis_got = gpu.run_pass(
+        words, uniform_depth,
+        &[&glow_img, &history_img, &motion_img],
+        &mut out_a, true,
+        "temporal bloom depth disocclusion")?;
+    let leg_got = gpu.run_pass(
+        words, uniform,
+        &[&glow_img, &history_img, &motion_img],
+        &mut out_b, true,
+        "temporal bloom disocclusion legacy control")?;
+    let (dis_px, leg_px) = match (dis_got, leg_got) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            return Err(GpuOutcome::Err(String::from(
+                "temporal bloom disocclusion readback \
+                 missing")))
+        }
+    };
+    let (mae_dis, _max_dis) = mae_max_rgb(&dis_px, &hist_d.glow);
+    let half_mean = |px: &Vec<[f32; 4]>, right: bool| -> f64 {
+        let mut s = 0.0f64;
+        let mut cnt = 0u64;
+        let mut i = 0usize;
+        while i < px.len() {
+            let x = (i as u32) % w;
+            if (x >= w / 2) == right {
+                s += px[i][0] as f64;
+                cnt += 1;
+            }
+            i += 1;
+        }
+        s / cnt as f64
+    };
+    let dis_right = half_mean(&dis_px, true);
+    let dis_left = half_mean(&dis_px, false);
+    let leg_right = half_mean(&leg_px, true);
+    report.push_str(&format!(
+        "temporal-bloom-disocclusion gpu-vs-cpu \
+         mae={:.6} right={:.6} left={:.6} \
+         legacy_right={:.6} cpu_depth_reset={}\n",
+        mae_dis, dis_right, dis_left, leg_right,
+        st_d.depth_reset_pixels));
+    checks.check(
+        mae_dis < 0.001
+            && (dis_right - 0.1).abs() < 0.001
+            && (dis_left - 0.17575).abs() < 0.001
+            && st_d.depth_reset_pixels
+                == (w * h / 2) as u64,
+        "temporal bloom depth disocclusion gpu \
+         resets right, same-surface left kept");
+    checks.check(
+        (leg_right - 0.17575).abs() < 0.001
+            && leg_right > dis_right + 0.05,
+        "temporal bloom disocclusion legacy \
+         control ghost returns");
     post(last_glow.write_ppm(
         format!(
             "{}/eevee-post-gpu-temporal-bloom-glow.ppm",

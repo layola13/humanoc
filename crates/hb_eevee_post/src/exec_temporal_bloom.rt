@@ -60,6 +60,28 @@
 // bounds the negative-lobe undershoot (measured
 // min >= -0.001 in checks). Bilinear stays
 // selectable as the control/negative arm.
+//
+// Depth disocclusion reset (accumulate_depth):
+// rectification alone cannot tell a disoccluded
+// background pixel from same-surface flicker --
+// the expanded box lets history sit at up to
+// (1+expand_rel)*hi+expand_abs, so where a bright
+// occluder just left and current glow is still a
+// moderate halo (hi=0.1), history 0.8 rectifies
+// to 0.201 and EMA leaves 0.176 vs current 0.1:
+// a +76% ghost halo on a surface that was never
+// bright. With per-pixel depth supplied, history
+// whose nearest-texel depth at the reprojected
+// position differs from current depth by more
+// than depth_tolerance (caller units; welcome
+// depth01 tol 0.05, same as deep TAA) resets to
+// current exactly. Nearest, not bilinear: depth
+// is surface identity, interpolating across a
+// silhouette invents a surface that matches
+// neither side. Same-depth pixels are bit-exact
+// legacy; accumulate() without depth is exact
+// legacy and invalidates stored depth (a later
+// depth frame re-seeds, never compares stale).
 // Own code from the public temporal-accumulation
 // algorithm family; upstream GPL not copied.
 // Frames build/ only; bob traced sole acceptance.
@@ -91,6 +113,10 @@ pub struct TemporalBloomParams {
     /// (see header oracle); Bilinear is the
     /// control arm, exact at integer motion.
     pub history_filter: HistoryFilter,
+    /// Depth disocclusion tolerance in caller
+    /// depth units, used only by accumulate_depth.
+    /// Default 0.05 (depth01 units, deep-TAA tol).
+    pub depth_tolerance: f64,
 }
 
 impl TemporalBloomParams {
@@ -102,6 +128,7 @@ impl TemporalBloomParams {
             clamp_expand_abs: 0.001,
             karis_weight: false,
             history_filter: HistoryFilter::CatmullRom,
+            depth_tolerance: 0.05,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -119,6 +146,13 @@ impl TemporalBloomParams {
                 "hb_eevee_post: temporal bloom clamp \
                  expand invalid"));
         }
+        if !(self.depth_tolerance >= 0.0)
+            || !self.depth_tolerance.is_finite()
+        {
+            return Err(post_err(
+                "hb_eevee_post: temporal bloom depth \
+                 tolerance invalid"));
+        }
         Ok(())
     }
 }
@@ -128,6 +162,9 @@ pub struct TemporalBloomStats {
     pub frames_accumulated: u64,
     pub clamped_pixels: u64,
     pub reset_pixels: u64,
+    /// Subset of reset_pixels reset by depth
+    /// disocclusion (0 on the no-depth form).
+    pub depth_reset_pixels: u64,
     pub alpha: f64,
     /// Mean glow luminance in / out this frame:
     /// the energy-preservation witness.
@@ -144,6 +181,10 @@ pub struct TemporalBloomStats {
 #[derive(Drop, Clone, Debug, PartialEq)]
 pub struct TemporalBloomHistory {
     pub glow: Image,
+    /// Depth of the stored glow frame (caller
+    /// units), meaningful only when depth_valid.
+    pub depth: Vec<f64>,
+    pub depth_valid: bool,
     pub frames: u64,
     pub valid: bool,
 }
@@ -163,8 +204,11 @@ impl TemporalBloomHistory {
         width: u32,
         height: u32,
     ) -> PostResult<TemporalBloomHistory> {
+        let glow = Image::new(width, height)?;
         Ok(TemporalBloomHistory {
-            glow: Image::new(width, height)?,
+            depth: vec![0.0; glow.pixels.len()],
+            depth_valid: false,
+            glow,
             frames: 0,
             valid: false,
         })
@@ -173,6 +217,7 @@ impl TemporalBloomHistory {
     pub fn reset(&mut self) {
         self.frames = 0;
         self.valid = false;
+        self.depth_valid = false;
     }
 
     /// One temporal-bloom frame. `glow` is the
@@ -185,11 +230,40 @@ impl TemporalBloomHistory {
         motion: &Vec<[f64; 2]>,
         p: TemporalBloomParams,
     ) -> PostResult<TemporalBloomStats> {
+        let no_depth: Vec<f64> = Vec::new();
+        self.accumulate_inner(glow, motion, &no_depth, false, p)
+    }
+
+    /// accumulate() plus depth disocclusion reset:
+    /// `depth` is current per-pixel depth (caller
+    /// units, tolerance p.depth_tolerance). First
+    /// depth frame re-seeds stored depth without
+    /// resetting (nothing valid to compare).
+    pub fn accumulate_depth(
+        &mut self,
+        glow: &Image,
+        motion: &Vec<[f64; 2]>,
+        depth: &Vec<f64>,
+        p: TemporalBloomParams,
+    ) -> PostResult<TemporalBloomStats> {
+        self.accumulate_inner(glow, motion, depth, true, p)
+    }
+
+    fn accumulate_inner(
+        &mut self,
+        glow: &Image,
+        motion: &Vec<[f64; 2]>,
+        depth: &Vec<f64>,
+        use_depth: bool,
+        p: TemporalBloomParams,
+    ) -> PostResult<TemporalBloomStats> {
         p.validate()?;
         glow.validate_finite()?;
         if glow.width != self.glow.width
             || glow.height != self.glow.height
             || motion.len() != glow.pixels.len()
+            || (use_depth
+                && depth.len() != glow.pixels.len())
         {
             return Err(post_err(
                 "hb_eevee_post: temporal bloom extent \
@@ -199,22 +273,30 @@ impl TemporalBloomHistory {
         while i < motion.len() {
             if !motion[i][0].is_finite()
                 || !motion[i][1].is_finite()
+                || (use_depth && !depth[i].is_finite())
             {
                 return Err(post_err(
                     "hb_eevee_post: temporal bloom \
-                     motion non-finite"));
+                     motion/depth non-finite"));
             }
             i += 1;
         }
         let mean_in = mean_lum(glow);
         if !self.valid {
             self.glow = glow.clone();
+            if use_depth {
+                self.depth = depth.clone();
+                self.depth_valid = true;
+            } else {
+                self.depth_valid = false;
+            }
             self.frames = 1;
             self.valid = true;
             return Ok(TemporalBloomStats {
                 frames_accumulated: 1,
                 clamped_pixels: 0,
                 reset_pixels: glow.pixels.len() as u64,
+                depth_reset_pixels: 0,
                 alpha: 1.0,
                 glow_mean_in: mean_in,
                 glow_mean_out: mean_in,
@@ -225,6 +307,8 @@ impl TemporalBloomHistory {
             Image::new(glow.width, glow.height)?;
         let mut clamped = 0u64;
         let mut reset = 0u64;
+        let mut depth_reset = 0u64;
+        let compare_depth = use_depth && self.depth_valid;
         let mut alpha_eff_sum = 0.0f64;
         let mut alpha_eff_n = 0u64;
         let mut y = 0u32;
@@ -240,8 +324,24 @@ impl TemporalBloomHistory {
                     && py >= 0.0
                     && px <= (glow.width - 1) as f64
                     && py <= (glow.height - 1) as f64;
-                if !in_frame {
+                // Depth disocclusion: nearest-texel
+                // history depth at the reprojected
+                // position vs current depth.
+                let mut disoccluded = false;
+                if in_frame && compare_depth {
+                    let nx = (px + 0.5).floor() as usize;
+                    let ny = (py + 0.5).floor() as usize;
+                    let prev_depth = self.depth
+                        [ny * glow.width as usize + nx];
+                    disoccluded = (depth[idx] - prev_depth)
+                        .abs()
+                        > p.depth_tolerance;
+                }
+                if !in_frame || disoccluded {
                     reset += 1;
+                    if disoccluded {
+                        depth_reset += 1;
+                    }
                     out.pixels[idx] = cur;
                 } else {
                     let mut hist = sample_history(
@@ -310,11 +410,18 @@ impl TemporalBloomHistory {
         }
         let mean_out = mean_lum(&out);
         self.glow = out;
+        if use_depth {
+            self.depth = depth.clone();
+            self.depth_valid = true;
+        } else {
+            self.depth_valid = false;
+        }
         self.frames += 1;
         Ok(TemporalBloomStats {
             frames_accumulated: self.frames,
             clamped_pixels: clamped,
             reset_pixels: reset,
+            depth_reset_pixels: depth_reset,
             alpha: p.alpha,
             glow_mean_in: mean_in,
             glow_mean_out: mean_out,
@@ -769,6 +876,104 @@ pub fn run_temporal_bloom_checks() -> PostResult<usize> {
         n += check(
             monotone && prev > 4.0,
             "temporal bloom karis sustained converges")?;
+    }
+
+    // Depth disocclusion oracle: settled bright
+    // glow 0.8 on a near surface (depth 0.2), then
+    // current glow drops to a moderate halo 0.1;
+    // left half stays depth 0.2 (same-surface
+    // flicker), right half is disoccluded
+    // background (depth 0.9). Rectification alone
+    // leaves 0.75*0.201+0.25*0.1 = 0.17575 ghost
+    // everywhere (legacy arm must show it); depth
+    // reset makes the right half exact current
+    // while the left half stays bit-exact legacy.
+    {
+        let halo = Image::filled(w, h, [0.1, 0.1, 0.1])?;
+        let depth_near: Vec<f64> =
+            vec![0.2; (w * h) as usize];
+        let mut depth_split = depth_near.clone();
+        let mut y = 0u32;
+        while y < h {
+            let mut x = w / 2;
+            while x < w {
+                depth_split[(y * w + x) as usize] = 0.9;
+                x += 1;
+            }
+            y += 1;
+        }
+        let mut hist_d =
+            TemporalBloomHistory::new(w, h)?;
+        let mut hist_l =
+            TemporalBloomHistory::new(w, h)?;
+        let mut t = 0u32;
+        while t < 4 {
+            hist_d.accumulate_depth(
+                &bright, &motion0, &depth_near, p)?;
+            hist_l.accumulate(&bright, &motion0, p)?;
+            t += 1;
+        }
+        let st_d = hist_d.accumulate_depth(
+            &halo, &motion0, &depth_split, p)?;
+        hist_l.accumulate(&halo, &motion0, p)?;
+        n += check(
+            (hist_l.glow.get(w - 1, 0)[0] - 0.17575)
+                    .abs()
+                < 1e-9
+                && hist_d.glow.get(w - 1, 0)[0] == 0.1
+                && hist_d.glow.get(0, 0)[0]
+                    == hist_l.glow.get(0, 0)[0]
+                && st_d.depth_reset_pixels
+                    == (w * h / 2) as u64
+                && st_d.reset_pixels
+                    == st_d.depth_reset_pixels,
+            "temporal bloom depth reset kills \
+             disoccluded ghost, same surface exact")?;
+        // Within tolerance (0.24 vs 0.2, tol 0.05)
+        // no reset and bit-exact legacy; a no-depth
+        // frame invalidates stored depth so the
+        // next depth frame re-seeds instead of
+        // comparing stale (split depth, no reset).
+        let depth_within: Vec<f64> =
+            vec![0.24; (w * h) as usize];
+        let mut hist_w =
+            TemporalBloomHistory::new(w, h)?;
+        hist_w.accumulate_depth(
+            &bright, &motion0, &depth_near, p)?;
+        let st_w = hist_w.accumulate_depth(
+            &halo, &motion0, &depth_within, p)?;
+        hist_w.accumulate(&halo, &motion0, p)?;
+        let st_re = hist_w.accumulate_depth(
+            &halo, &motion0, &depth_split, p)?;
+        n += check(
+            st_w.depth_reset_pixels == 0
+                && (hist_w.glow.get(0, 0)[0] - 0.1).abs()
+                    < 0.08
+                && st_re.depth_reset_pixels == 0,
+            "temporal bloom depth within tol / \
+             stale depth re-seed, no reset")?;
+        // Loud: negative tolerance, short depth,
+        // NaN depth.
+        let mut p_bad_tol = p;
+        p_bad_tol.depth_tolerance = -0.01;
+        let short_depth: Vec<f64> = vec![0.2; 3];
+        let mut nan_depth = depth_near.clone();
+        nan_depth[0] = f64::NAN;
+        n += check(
+            hist_d
+                .accumulate_depth(
+                    &halo, &motion0, &depth_near,
+                    p_bad_tol)
+                .is_err()
+                && hist_d
+                    .accumulate_depth(
+                        &halo, &motion0, &short_depth, p)
+                    .is_err()
+                && hist_d
+                    .accumulate_depth(
+                        &halo, &motion0, &nan_depth, p)
+                    .is_err(),
+            "temporal bloom depth params loud")?;
     }
     Ok(n)
 }
