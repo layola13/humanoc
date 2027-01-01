@@ -760,6 +760,66 @@ composite 未在本面执行（additive scene-linear
 形态，screen 仍在 welcome/gbuffer 链）；真 GPU
 帧率未验（SwiftShader 软件 Vulkan）。
 
+## Temporal/Karis 全链入 welcome（2027-01-01）
+
+此前 welcome temporal 只有 glow-only 平 EMA
+（真 velocity + velocity-warped feed），deep TAA
+（variance clipping + Karis 时域权重 +
+Catmull-Rom fetch）只在解析小场景。本节把全链
+接进 welcome 854×480：同一 8 帧 warped feed →
+deep TAA 逐帧累积（depth = motion 产物 B 通道
+prev_depth01，容差 0.05 depth01 单位，8bit 步长
+0.0039、轮廓跳变 ≫ 容差触发 reset）→ 每帧 TAA
+输出提 Karis 金字塔 glow（welcome profile）→
+glow 历史 Karis 时域累积（`exec_temporal_bloom`
+新增 `karis_weight`，默认关 = 旧平 EMA 精确，
+GLSL uniform u.b.z，0 = 旧形）→ ScreenDisplay
+合成到末帧 TAA 色。CPU+GPU 双跑，zero-motion /
+wrong-sign / Karis-off 三对照臂，bloom 非零门
+保留（glow 均值、合成 delta/halo 对单帧、
+intensity0 glow 精确 0）。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU；CPU
+selftest 224→227，GPU checks 171→178/178、
+draws 318→332）：
+
+```
+welcome-chain: 8f deep-taa(variance+karis+catmull-rom, depth01 tol=0.05) mae_vs_traced true=0.001153 zero-motion=0.002264 wrong-sign=0.002075 karis-off-arm-delta=0.000026 alpha_last=0.1250 alpha_eff_mean=0.125024 (karis-off 0.125000) clamped_last=216632 reset_last=4996 gpu-vs-cpu mae=0.000035 max=0.075446 px_over_0.03=6
+welcome-chain: karis temporal glow glow_mean final=0.016483 temporal=0.015936 alpha_eff_mean=0.2499 mae_vs_final_glow true=0.000882 zero-motion=0.002743 karis-off-arm-delta=0.000039 gpu-vs-cpu mae=0.000004 max=0.000492 screen composite on taa mean_delta=0.002929 halo=23280 strong=5031 vs single-frame mean_delta=0.002986 halo=24769 strong=4993 final mae_vs_traced=0.003757 intensity0_glow_mae=0.000000
+welcome-temporal: 8f ... glow_mean final=0.016495 temporal=0.015975 mae_vs_final_glow true-velocity=0.000858 zero-motion=0.002687 wrong-sign=0.003251 (unchanged)
+welcome-post: film-final mae=0.007501 ratio=1.0180, bloom glow_mean=0.015476, HDR glow=0.006747 (unchanged)
+```
+
+判读如实：真 velocity deep TAA MAE 0.001153 =
+zero-motion 的 51%、wrong-sign 的 56%——速度场
+在全链里真对齐 history；clamped_last 216632
+（53% 像素，variance 紧 AABB 在边缘处处咬合，
+与 taa-deep 解析场景同形）、reset 4996（出帧边
++ depth01 轮廓）。Karis 在收敛 LDR welcome 上
+a_eff≈alpha（0.125024 vs 0.125，cur/hist lum
+相近权重相消，构造使然），抑制证据在 firefly
+臂：CPU checks lum-8 glow 帧平 EMA 峰 ~2.04 →
+Karis ~0.35（a_eff<alpha/4）、常量 glow 恒等、
+持续变亮单调收敛；welcome 内 Karis-off 臂
+delta 0.000026/0.000039 非零证权重在链内活着，
+不宣称 LDR 收敛帧优越性。GPU-vs-CPU TAA MAE
+0.000035，max 0.075 为轮廓单像素（CR 过冲 /
+half depth01 reset 翻转，px_over_0.03=6/409920
+有门 <0.1%）。bloom 非零：temporal glow 0.015936
+（末帧 0.016483 的 97%）、合成 delta 0.002929 /
+halo 23280 对单帧 0.002986/24769（94%），
+intensity0 精确 0 证门不空转；全链 final 对
+bob traced MAE 0.003757。证据 PPM 新增
+welcome-post-temporal-chain{,-taa,-glow} 只进
+build/。负向探针：zero/wrong-sign/Karis-off
+对照（上）、坏 ICD exit3 BLOCKED 无帧、motion
+产物缺失 loud（既有）。残余：feed 仍是
+velocity-warped（渲染器重渲染多帧 color +
+jittered color BLOCKED）、float velocity/depth
+dump 未有（8bit 饱和尾巴 16.79%）、scene-linear
+HDR 输入仍 analytic 重建标注（renderer HDR
+dump BLOCKED，他线生产方）、真 GPU 帧率未验。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -781,6 +841,7 @@ composite 未在本面执行（additive scene-linear
   sample table GPU 权重（本面权重 CPU 表 + uniform）未接；
   TAA 本面为邻域盒/variance clamp + Karis 权重 +
   Catmull-Rom fetch + EMA 的执行参考（上节），
+  temporal/Karis 全链已入 welcome（上节），
   film+TAA 串联双累积非上游单 film 双模式；
   renderer jittered color/velocity prepass 未有；
   anamorphic bloom 已真执行（上节），残余未接

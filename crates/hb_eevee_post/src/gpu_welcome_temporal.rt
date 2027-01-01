@@ -29,12 +29,30 @@
 // halo are gated against the single-frame screen
 // composite on the same traced base, so temporal
 // smoothing can neither修没 bloom nor re-add the
-// core excess. Renderer re-rendered multi-frame
+// core excess. Second phase (full temporal/Karis
+// chain into welcome): the same warped feed runs
+// deep TAA (variance clipping + Karis temporal
+// weighting + Catmull-Rom history fetch, depth01
+// from the motion artifact B channel, tolerance
+// in depth01 units) per frame CPU + GPU, bloom
+// glow is extracted from each TAA output (Karis
+// mip pyramid, welcome profile), the glow history
+// accumulates with Karis temporal weighting, and
+// ScreenDisplay composites on the final TAA color.
+// Zero-motion / wrong-sign / Karis-off arms are
+// the negative controls; bloom non-zero gates
+// (glow mean, composite delta/halo vs single
+// frame, intensity-0 exact-zero) are retained.
+// Renderer re-rendered multi-frame
 // color stays BLOCKED (deferred binary renders
 // one pose; no frame-sequence export).
 // SwiftShader software Vulkan, not real GPU.
 // Frames build/ only; bob traced sole acceptance.
 
+use crate::exec_taa::{
+    HistoryFilter, RectifyMode, TaaExecParams,
+    TaaHistory,
+};
 use crate::exec_temporal_bloom::{
     TemporalBloomHistory, TemporalBloomParams,
 };
@@ -158,9 +176,82 @@ fn mean_lum(img: &Image) -> f64 {
     s / img.pixels.len() as f64
 }
 
+/// CPU deep-TAA arm over the warped feed: returns
+/// every frame's accumulated output (the full
+/// chain extracts glow per TAA output) plus the
+/// last frame's (clamped, reset, alpha_eff_mean).
+fn cpu_taa_arm(
+    color_frames: &Vec<Image>,
+    mv: &Vec<[f64; 2]>,
+    depth01: &Vec<f64>,
+    p: TaaExecParams,
+) -> Result<(Vec<Image>, u64, u64, f64), GpuOutcome> {
+    let (w, h) = (
+        color_frames[0].width,
+        color_frames[0].height,
+    );
+    let mut hist = post(TaaHistory::new(w, h))?;
+    let mut outs: Vec<Image> = Vec::new();
+    let mut clamped = 0u64;
+    let mut reset = 0u64;
+    let mut aeff = 1.0f64;
+    let mut t = 0usize;
+    while t < color_frames.len() {
+        let st = post(hist.accumulate(
+            &color_frames[t], mv, depth01, p))?;
+        clamped = st.clamped_pixels;
+        reset = st.reset_pixels;
+        aeff = st.alpha_eff_mean;
+        outs.push(hist.image.clone());
+        t += 1;
+    }
+    Ok((outs, clamped, reset, aeff))
+}
+
+/// TAA shader uniform mirror (gpu_shaders layout):
+/// a=(w,h,alpha,clamp) b=(depth_tol,rectify,gamma,
+/// karis) c=(filter,0,0,0). Alpha mirrors exec_taa:
+/// max(1/(t+1), min_alpha) at frame t.
+fn taa_uniform(
+    w: u32,
+    h: u32,
+    t: u32,
+    p: TaaExecParams,
+) -> [f32; 12] {
+    let running = 1.0 / (t as f64 + 1.0);
+    let alpha = if running > p.min_alpha {
+        running
+    } else {
+        p.min_alpha
+    };
+    [
+        w as f32,
+        h as f32,
+        alpha as f32,
+        if p.clamp_history { 1.0 } else { 0.0 },
+        p.depth_tolerance as f32,
+        if p.rectify == RectifyMode::Variance {
+            1.0
+        } else {
+            0.0
+        },
+        p.variance_gamma as f32,
+        if p.karis_weight { 1.0 } else { 0.0 },
+        if p.history_filter == HistoryFilter::CatmullRom {
+            1.0
+        } else {
+            0.0
+        },
+        0.0,
+        0.0,
+        0.0,
+    ]
+}
+
 pub fn run_welcome_temporal(
     gpu: &mut PostGpu,
     temporal_words: &[u32],
+    taa_words: &[u32],
     traced: &Image,
     gbuffer_dir: &str,
     out_dir: &str,
@@ -266,12 +357,14 @@ pub fn run_welcome_temporal(
     let frames = 8u32;
     let p = TemporalBloomParams::defaults();
     let mut glows: Vec<Image> = Vec::new();
+    let mut color_frames: Vec<Image> = Vec::new();
     let mut t = 0u32;
     while t < frames {
         let k = frames - 1 - t;
         let frame = post(warped_frame(
             traced, &vb.velocity[..], k))?;
         glows.push(post(glow_of(&frame))?);
+        color_frames.push(frame);
         t += 1;
     }
     let final_glow = glows[(frames - 1) as usize].clone();
@@ -447,5 +540,357 @@ pub fn run_welcome_temporal(
     gpu.destroy_image(&motion_img);
     gpu.destroy_image(&out_a);
     gpu.destroy_image(&out_b);
+
+    // ---- Full temporal/Karis chain into welcome:
+    // deep TAA (variance + Karis + Catmull-Rom) on
+    // the warped feed -> Karis-pyramid glow per TAA
+    // output -> Karis temporal glow accumulation ->
+    // ScreenDisplay on the final TAA color. Depth
+    // is the motion artifact prev_depth01 (B byte);
+    // tolerance 0.05 in depth01 units (8-bit step
+    // 0.0039, silhouette jumps >> tolerance reset).
+    let mut p_taa = TaaExecParams::deep();
+    p_taa.depth_tolerance = 0.05;
+    let (taa_outs, taa_clamped, taa_reset, taa_aeff) =
+        cpu_taa_arm(
+            &color_frames, &mv_true,
+            &vb.prev_depth01, p_taa)?;
+    let (taa_zero, _, _, _) = cpu_taa_arm(
+        &color_frames, &mv_zero, &vb.prev_depth01,
+        p_taa)?;
+    let (taa_wrong, _, _, _) = cpu_taa_arm(
+        &color_frames, &mv_wrong, &vb.prev_depth01,
+        p_taa)?;
+    let mut p_nokaris = p_taa;
+    p_nokaris.karis_weight = false;
+    let (taa_nokaris, _, _, nokaris_aeff) =
+        cpu_taa_arm(
+            &color_frames, &mv_true,
+            &vb.prev_depth01, p_nokaris)?;
+    let taa_final =
+        taa_outs[(frames - 1) as usize].clone();
+    let mae_taa = post(mean_abs_error(&taa_final, traced))?;
+    let mae_taa_zero = post(mean_abs_error(
+        &taa_zero[(frames - 1) as usize], traced))?;
+    let mae_taa_wrong = post(mean_abs_error(
+        &taa_wrong[(frames - 1) as usize], traced))?;
+    let mae_karis_arm = post(mean_abs_error(
+        &taa_final,
+        &taa_nokaris[(frames - 1) as usize]))?;
+    let alpha_last = 1.0 / frames as f64;
+
+    // GPU deep TAA, history ping-pong resident,
+    // true velocity + depth01 uploaded once.
+    let current_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&color_frames[0], 1.0))[..],
+        "welcome chain taa current")?;
+    let seed: Vec<[f64; 4]> = color_frames[0].pixels
+        .iter().enumerate()
+        .map(|(i, c)| {
+            [c[0], c[1], c[2], vb.prev_depth01[i]]
+        }).collect();
+    let taa_hist_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&seed[..])[..],
+        "welcome chain taa history seed")?;
+    let md_taa: Vec<[f64; 4]> = mv_true.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            [m[0], m[1], vb.prev_depth01[i], 0.0]
+        }).collect();
+    let taa_motion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&md_taa[..])[..],
+        "welcome chain taa velocity depth")?;
+    let mut taa_a =
+        gpu.create_output(w, h, "welcome chain taa a")?;
+    let mut taa_b =
+        gpu.create_output(w, h, "welcome chain taa b")?;
+    let mut taa_pixels: Vec<[f32; 4]> = Vec::new();
+    let mut f = 1u32;
+    while f < frames {
+        gpu.rewrite_image(
+            &current_img,
+            &rgba16f_bytes(&rgba_of(
+                &color_frames[f as usize], 1.0))[..],
+            "welcome chain taa current rewrite")?;
+        let last = f + 1 == frames;
+        let uniform = taa_uniform(w, h, f, p_taa);
+        let got = if f == 1 {
+            gpu.run_pass(
+                taa_words, uniform,
+                &[&current_img, &taa_hist_img,
+                  &taa_motion_img],
+                &mut taa_a, last,
+                "welcome chain taa accumulate")?
+        } else if f % 2 == 0 {
+            gpu.run_pass(
+                taa_words, uniform,
+                &[&current_img, &taa_a,
+                  &taa_motion_img],
+                &mut taa_b, last,
+                "welcome chain taa accumulate")?
+        } else {
+            gpu.run_pass(
+                taa_words, uniform,
+                &[&current_img, &taa_b,
+                  &taa_motion_img],
+                &mut taa_a, last,
+                "welcome chain taa accumulate")?
+        };
+        if let Some(px) = got {
+            taa_pixels = px;
+        }
+        f += 1;
+    }
+    if taa_pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "welcome chain taa readback missing")));
+    }
+    let (mae_taa_gpu, max_taa_gpu) =
+        mae_max_rgb(&taa_pixels, &taa_final);
+    // Pixels where GPU/CPU disagree by >0.03 in a
+    // channel: depth01 half-quantization flipping a
+    // disocclusion reset at a silhouette, or CR
+    // overshoot, are single-pixel effects; count
+    // them so the max gate cannot hide a field-wide
+    // divergence behind a small MAE.
+    let mut taa_px_over = 0u64;
+    let mut i = 0usize;
+    while i < taa_pixels.len() {
+        let c = taa_final.pixels[i];
+        if (taa_pixels[i][0] as f64 - c[0]).abs() > 0.03
+            || (taa_pixels[i][1] as f64 - c[1]).abs()
+                > 0.03
+            || (taa_pixels[i][2] as f64 - c[2]).abs()
+                > 0.03
+        {
+            taa_px_over += 1;
+        }
+        i += 1;
+    }
+    let taa_gpu_img =
+        post(image_of_gpu(&taa_pixels, w, h))?;
+    gpu.destroy_image(&current_img);
+    gpu.destroy_image(&taa_hist_img);
+    gpu.destroy_image(&taa_motion_img);
+    gpu.destroy_image(&taa_a);
+    gpu.destroy_image(&taa_b);
+
+    // Glow per TAA output -> Karis temporal glow
+    // accumulation (CPU + GPU), Karis-off and
+    // zero-motion controls.
+    let mut chain_glows: Vec<Image> = Vec::new();
+    let mut t = 0usize;
+    while t < taa_outs.len() {
+        chain_glows.push(post(glow_of(&taa_outs[t]))?);
+        t += 1;
+    }
+    let chain_final_glow =
+        chain_glows[(frames - 1) as usize].clone();
+    let mut p_glow = p;
+    p_glow.karis_weight = true;
+    let mut glow_hist =
+        post(TemporalBloomHistory::new(w, h))?;
+    let mut glow_hist_plain =
+        post(TemporalBloomHistory::new(w, h))?;
+    let mut glow_hist_zero =
+        post(TemporalBloomHistory::new(w, h))?;
+    let mut glow_aeff = 1.0f64;
+    let mut t = 0usize;
+    while t < chain_glows.len() {
+        let st = post(glow_hist.accumulate(
+            &chain_glows[t], &mv_true, p_glow))?;
+        glow_aeff = st.alpha_eff_mean;
+        post(glow_hist_plain.accumulate(
+            &chain_glows[t], &mv_true, p))?;
+        post(glow_hist_zero.accumulate(
+            &chain_glows[t], &mv_zero, p_glow))?;
+        t += 1;
+    }
+    let chain_glow_mean = mean_lum(&glow_hist.glow);
+    let chain_final_glow_mean =
+        mean_lum(&chain_final_glow);
+    let mae_glow_true = post(mean_abs_error(
+        &glow_hist.glow, &chain_final_glow))?;
+    let mae_glow_zero = post(mean_abs_error(
+        &glow_hist_zero.glow, &chain_final_glow))?;
+    let mae_glow_karis_arm = post(mean_abs_error(
+        &glow_hist.glow, &glow_hist_plain.glow))?;
+
+    // GPU Karis temporal glow, same ping-pong form.
+    let cglow_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&chain_glows[0], 1.0))[..],
+        "welcome chain glow")?;
+    let chist_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&chain_glows[0], 1.0))[..],
+        "welcome chain glow history seed")?;
+    let cmotion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&md[..])[..],
+        "welcome chain glow velocity")?;
+    let mut cout_a =
+        gpu.create_output(w, h, "welcome chain glow a")?;
+    let mut cout_b =
+        gpu.create_output(w, h, "welcome chain glow b")?;
+    let cuniform: [f32; 12] = [
+        w as f32, h as f32, p_glow.alpha as f32, 1.0,
+        p_glow.clamp_expand_rel as f32,
+        p_glow.clamp_expand_abs as f32, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let mut cglow_pixels: Vec<[f32; 4]> = Vec::new();
+    let mut f = 1u32;
+    while f < frames {
+        gpu.rewrite_image(
+            &cglow_img,
+            &rgba16f_bytes(&rgba_of(
+                &chain_glows[f as usize], 1.0))[..],
+            "welcome chain glow rewrite")?;
+        let last = f + 1 == frames;
+        let got = if f == 1 {
+            gpu.run_pass(
+                temporal_words, cuniform,
+                &[&cglow_img, &chist_img, &cmotion_img],
+                &mut cout_a, last,
+                "welcome chain glow accumulate")?
+        } else if f % 2 == 0 {
+            gpu.run_pass(
+                temporal_words, cuniform,
+                &[&cglow_img, &cout_a, &cmotion_img],
+                &mut cout_b, last,
+                "welcome chain glow accumulate")?
+        } else {
+            gpu.run_pass(
+                temporal_words, cuniform,
+                &[&cglow_img, &cout_b, &cmotion_img],
+                &mut cout_a, last,
+                "welcome chain glow accumulate")?
+        };
+        if let Some(px) = got {
+            cglow_pixels = px;
+        }
+        f += 1;
+    }
+    if cglow_pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "welcome chain glow readback missing")));
+    }
+    let (mae_cglow_gpu, max_cglow_gpu) =
+        mae_max_rgb(&cglow_pixels, &glow_hist.glow);
+    gpu.destroy_image(&cglow_img);
+    gpu.destroy_image(&chist_img);
+    gpu.destroy_image(&cmotion_img);
+    gpu.destroy_image(&cout_a);
+    gpu.destroy_image(&cout_b);
+
+    // ScreenDisplay composite on final TAA color,
+    // temporal-Karis glow vs single-frame glow.
+    let (chain_comp, cdelta, chalo, cstrong) =
+        post(screen_composite(&taa_final, &glow_hist.glow))?;
+    let (_csingle, csdelta, cshalo, csstrong) =
+        post(screen_composite(
+            &taa_final, &chain_final_glow))?;
+    let mae_chain = post(mean_abs_error(&chain_comp, traced))?;
+    // Bloom non-zero gate is not vacuous: intensity
+    // 0 glow is exact zero on the same TAA final.
+    let zero_comp = post(bloom_cpu(
+        &taa_final, 0.62, 0.08, 0.0, 0.55, 6,
+        BloomComposite::Additive))?;
+    let mae_zero_intensity =
+        post(mean_abs_error(&zero_comp, &taa_final))?;
+    report.push_str(&format!(
+        "welcome-chain: {}f deep-taa(variance+karis+\\
+         catmull-rom, depth01 tol=0.05) mae_vs_traced \\
+         true={:.6} zero-motion={:.6} wrong-sign={:.6} \\
+         karis-off-arm-delta={:.6} alpha_last={:.4} \\
+         alpha_eff_mean={:.6} (karis-off {:.6}) \\
+         clamped_last={} reset_last={} gpu-vs-cpu \\
+         mae={:.6} max={:.6} px_over_0.03={}\\n",
+        frames, mae_taa, mae_taa_zero, mae_taa_wrong,
+        mae_karis_arm, alpha_last, taa_aeff,
+        nokaris_aeff, taa_clamped, taa_reset,
+        mae_taa_gpu, max_taa_gpu, taa_px_over));
+    report.push_str(&format!(
+        "welcome-chain: karis temporal glow \\
+         glow_mean final={:.6} temporal={:.6} \\
+         alpha_eff_mean={:.4} mae_vs_final_glow \\
+         true={:.6} zero-motion={:.6} \\
+         karis-off-arm-delta={:.6} gpu-vs-cpu \\
+         mae={:.6} max={:.6} screen composite on taa \\
+         mean_delta={:.6} halo={} strong={} vs \\
+         single-frame mean_delta={:.6} halo={} \\
+         strong={} final mae_vs_traced={:.6} \\
+         intensity0_glow_mae={:.6}\\n",
+        chain_final_glow_mean, chain_glow_mean,
+        glow_aeff, mae_glow_true, mae_glow_zero,
+        mae_glow_karis_arm, mae_cglow_gpu,
+        max_cglow_gpu, cdelta, chalo, cstrong,
+        csdelta, cshalo, csstrong, mae_chain,
+        mae_zero_intensity));
+    // Max is a silhouette single-pixel bound (CR
+    // overshoot / half-depth01 reset flip, measured
+    // max 0.075 at mae 0.000035); px_over_0.03
+    // fraction is the field-wide divergence gate.
+    checks.check(
+        mae_taa_gpu < 0.005 && max_taa_gpu < 0.1
+            && (taa_px_over as f64)
+                < taa_pixels.len() as f64 * 0.001,
+        "welcome chain deep-taa gpu-vs-cpu MAE/max");
+    checks.check(
+        mae_taa < mae_taa_zero && mae_taa < mae_taa_wrong
+            && mae_taa_zero > 0.0001,
+        "welcome chain taa true velocity beats zero \
+         and wrong-sign controls");
+    // Converged LDR welcome: cur lum ~= hist lum, so
+    // Karis a_eff ~= alpha by construction (weights
+    // cancel); suppression is proven on firefly
+    // arms (exec_taa/exec_temporal_bloom checks).
+    // Here the gate is arm delta non-zero (weighting
+    // live in the chain) + a_eff bounded near alpha.
+    checks.check(
+        (taa_aeff - alpha_last).abs() < 0.01
+            && taa_aeff > 0.0
+            && (nokaris_aeff - alpha_last).abs() < 1e-9
+            && mae_karis_arm > 0.000001,
+        "welcome chain karis weighting live \
+         (arm delta non-zero, a_eff near alpha)");
+    checks.check(
+        mae_cglow_gpu < 0.005 && max_cglow_gpu < 0.03,
+        "welcome chain karis glow gpu-vs-cpu MAE/max");
+    checks.check(
+        chain_glow_mean > 0.005
+            && chain_glow_mean
+                > chain_final_glow_mean * 0.7
+            && chain_glow_mean
+                < chain_final_glow_mean * 1.3
+            && glow_aeff < p_glow.alpha
+            && mae_glow_karis_arm > 0.0000001,
+        "welcome chain bloom non-zero preserved \
+         under karis temporal glow");
+    checks.check(
+        mae_glow_true < mae_glow_zero,
+        "welcome chain glow true velocity beats \
+         zero-motion trailing");
+    checks.check(
+        cdelta > csdelta * 0.7 && cdelta < csdelta * 1.3
+            && chalo as f64 > cshalo as f64 * 0.7
+            && csdelta > 0.001
+            && mae_zero_intensity == 0.0
+            && mae_chain < 0.05,
+        "welcome chain screen composite keeps halo, \
+         bloom non-zero gate not vacuous");
+    post(chain_comp.write_ppm(format!(
+        "{}/welcome-post-temporal-chain.ppm",
+        out_dir).as_str()))?;
+    post(taa_gpu_img.write_ppm(format!(
+        "{}/welcome-post-temporal-chain-taa.ppm",
+        out_dir).as_str()))?;
+    post(glow_hist.glow.write_ppm(format!(
+        "{}/welcome-post-temporal-chain-glow.ppm",
+        out_dir).as_str()))?;
     Ok(())
 }

@@ -29,6 +29,16 @@
 // expand_abs stays tiny so a scene cut to black
 // still rectifies history to ~0 in one frame.
 // Out-of-frame reprojection resets (alpha=1).
+// Optional Karis temporal weighting (karis_weight,
+// default off = plain EMA legacy exact): current /
+// history blend weights carry 1/(1+lum) like
+// exec_taa, so a one-frame bright glow firefly
+// enters history at a fraction of alpha instead of
+// alpha; constant glow is exact identity either
+// way (weights cancel), sustained glow converges
+// monotonically. The welcome full chain runs it
+// on; the synthetic/welcome glow-only arms keep
+// the legacy form so their numbers do not move.
 // Own code from the public temporal-accumulation
 // algorithm family; upstream GPL not copied.
 // Frames build/ only; bob traced sole acceptance.
@@ -49,6 +59,10 @@ pub struct TemporalBloomParams {
     /// Box expansion absolute floor (scene-cut
     /// ghost bound per frame).
     pub clamp_expand_abs: f64,
+    /// Karis 1/(1+lum) temporal blend weighting
+    /// (bright-glow firefly entry suppression).
+    /// Default off: plain EMA, legacy exact.
+    pub karis_weight: bool,
 }
 
 impl TemporalBloomParams {
@@ -58,6 +72,7 @@ impl TemporalBloomParams {
             clamp_history: true,
             clamp_expand_rel: 1.0,
             clamp_expand_abs: 0.001,
+            karis_weight: false,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -89,6 +104,9 @@ pub struct TemporalBloomStats {
     /// the energy-preservation witness.
     pub glow_mean_in: f64,
     pub glow_mean_out: f64,
+    /// Mean effective current weight after Karis
+    /// weighting (== alpha when karis off).
+    pub alpha_eff_mean: f64,
 }
 
 /// Glow history state. Feed per-frame glow fields
@@ -171,12 +189,15 @@ impl TemporalBloomHistory {
                 alpha: 1.0,
                 glow_mean_in: mean_in,
                 glow_mean_out: mean_in,
+                alpha_eff_mean: 1.0,
             });
         }
         let mut out =
             Image::new(glow.width, glow.height)?;
         let mut clamped = 0u64;
         let mut reset = 0u64;
+        let mut alpha_eff_sum = 0.0f64;
+        let mut alpha_eff_n = 0u64;
         let mut y = 0u32;
         while y < glow.height {
             let mut x = 0u32;
@@ -222,13 +243,35 @@ impl TemporalBloomHistory {
                             clamped += 1;
                         }
                     }
+                    // Karis temporal weighting: bright
+                    // current glow enters at 1/(1+lum)
+                    // weight. Off = plain EMA exact.
+                    let mut a_eff = p.alpha;
+                    if p.karis_weight {
+                        let wc = 1.0
+                            / (1.0
+                                + luminance(cur).max(0.0));
+                        let wh = 1.0
+                            / (1.0
+                                + luminance(hist).max(0.0));
+                        let num = p.alpha * wc;
+                        let den = num
+                            + (1.0 - p.alpha) * wh;
+                        a_eff = if den > 0.0 {
+                            num / den
+                        } else {
+                            p.alpha
+                        };
+                    }
+                    alpha_eff_sum += a_eff;
+                    alpha_eff_n += 1;
                     out.pixels[idx] = [
-                        hist[0] * (1.0 - p.alpha)
-                            + cur[0] * p.alpha,
-                        hist[1] * (1.0 - p.alpha)
-                            + cur[1] * p.alpha,
-                        hist[2] * (1.0 - p.alpha)
-                            + cur[2] * p.alpha,
+                        hist[0] * (1.0 - a_eff)
+                            + cur[0] * a_eff,
+                        hist[1] * (1.0 - a_eff)
+                            + cur[1] * a_eff,
+                        hist[2] * (1.0 - a_eff)
+                            + cur[2] * a_eff,
                     ];
                 }
                 x += 1;
@@ -245,6 +288,11 @@ impl TemporalBloomHistory {
             alpha: p.alpha,
             glow_mean_in: mean_in,
             glow_mean_out: mean_out,
+            alpha_eff_mean: if alpha_eff_n > 0 {
+                alpha_eff_sum / alpha_eff_n as f64
+            } else {
+                p.alpha
+            },
         })
     }
 }
@@ -529,6 +577,77 @@ pub fn run_temporal_bloom_checks() -> PostResult<usize> {
                 && (out_mean - 0.03).abs() < 0.008
                 && out_mean > 0.02,
             "temporal firefly swing cut, glow kept")?;
+    }
+
+    // Karis temporal weighting: settled dim glow
+    // 0.05, one lum-8 glow frame (clamp off so the
+    // weighting alone is measured, rectification
+    // would mask it). Plain EMA peak =
+    // 0.75*0.05+0.25*8 = 2.04; Karis a_eff ~
+    // 0.25/9/(0.25/9+0.75/1.05) ~ 0.037, peak
+    // ~0.35. Constant glow stays exact identity
+    // with Karis on (weights cancel), sustained
+    // bright glow still converges (slow, named).
+    {
+        let dim = Image::filled(w, h, [0.05, 0.05, 0.05])?;
+        let fire = Image::filled(w, h, [8.0, 8.0, 8.0])?;
+        let mut p_plain = p;
+        p_plain.clamp_history = false;
+        let mut p_karis = p_plain;
+        p_karis.karis_weight = true;
+        let peak = |pp: TemporalBloomParams|
+            -> PostResult<(f64, f64)> {
+            let mut hist =
+                TemporalBloomHistory::new(w, h)?;
+            let mut t = 0u32;
+            while t < 8 {
+                hist.accumulate(&dim, &motion0, pp)?;
+                t += 1;
+            }
+            let st =
+                hist.accumulate(&fire, &motion0, pp)?;
+            Ok((hist.glow.get(0, 0)[0],
+                st.alpha_eff_mean))
+        };
+        let (peak_plain, aeff_plain) = peak(p_plain)?;
+        let (peak_karis, aeff_karis) = peak(p_karis)?;
+        n += check(
+            peak_plain > 1.9
+                && peak_karis < 0.6
+                && peak_karis < peak_plain * 0.3
+                && (aeff_plain - p.alpha).abs() < 1e-12
+                && aeff_karis < p.alpha * 0.25,
+            "temporal bloom karis firefly suppressed")?;
+        let mut hist = TemporalBloomHistory::new(w, h)?;
+        let mut t = 0u32;
+        while t < 8 {
+            hist.accumulate(&const_glow, &motion0, p_karis)?;
+            t += 1;
+        }
+        n += check(
+            mean_abs_error(&hist.glow, &const_glow)?
+                < 1e-12,
+            "temporal bloom karis constant invariant")?;
+        // Sustained bright: monotone approach, no
+        // stall at the dim level (Karis slows entry,
+        // never blocks it).
+        let mut hist = TemporalBloomHistory::new(w, h)?;
+        hist.accumulate(&dim, &motion0, p_karis)?;
+        let mut prev = 0.05f64;
+        let mut monotone = true;
+        let mut t = 0u32;
+        while t < 60 {
+            hist.accumulate(&fire, &motion0, p_karis)?;
+            let v = hist.glow.get(0, 0)[0];
+            if v < prev {
+                monotone = false;
+            }
+            prev = v;
+            t += 1;
+        }
+        n += check(
+            monotone && prev > 4.0,
+            "temporal bloom karis sustained converges")?;
     }
     Ok(n)
 }
