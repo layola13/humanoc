@@ -981,3 +981,69 @@ clipping）、捕获几何非 Extract 几何（body
 多散射、直接光 sheen/transmission 项；
 bob traced 唯一验收。pc 青光缺失待 eevee
 正确后回修，保留登记。
+
+## shadow PCSS 半影截断修复：blocker 搜索窗 + scale clamp（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现 selftest 107、
+五带 17.5/26.2/31.5/16.2/33.2（delta env
++8.7/planar +14.0/shadow -1.3/all +15.7）、
+envmip peak 2.961/2.497/0.920/0.465/0.383、
+lobelut max_sheen_e 17.5082/max_trans_e
+0.9600、shadow/all words 8412/10944。机制
+缺陷在 shadow atlas 执行残余：PCSS blocker
+搜索 5×5、3-texel 间距，支撑 7.5 texel 小于
+光源半径 0.05uv=12.8 texel，能遮挡部分光源
+的 blocker 落在窗外时搜索报无 blocker、scale
+回落最小 0.5 漏光；且 scale clamp 4 把核支撑
+封顶 10 texel，真半影在接收深度 0.70 为
+17.0 texel、0.90 为 25.5 texel。精确圆盘
+可见度 oracle（光盘半径=半影宽、半平面边、
+x 0.62..0.82 步 0.001）基线 MAE 深度
+0.45/0.70/0.90 = 0.0130/0.0651/0.1348。
+拒绝登记：scale 除数 2.5（核支撑）改 2.0
+（tap 到达）oracle MAE 0.0130→0.0198 变差；
+5×5 间距翻倍扩窗在二值深度盘 oracle 上与
+9×9 不可区分（平均深度同为 0.30），但真实
+深度变化下稀疏搜索平均有偏/漏薄 blocker，
+取 9×9 同间距。本轮 `shadowpcf` 搜索
+5×5→9×9（81 taps、支撑 12.5 texel≈光半径）、
+clamp 4→8（支撑 20 texel），CPU/GLSL 单源
+镜像，Eevee GPL/BSL body 一行不抄。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 107→108
+（中心 81 taps 全 blocker、scale 深度
+0.32/0.45/0.70 = 0.5/2.526/6.793、partial
+步数 8/39/61（旧 8/39/43）、窗外漏光回归
+uv(0.755,0.5) 深度 0.70 旧 factor 1 漏光→
+partial、深度 0.32 半影约 0.003uv 诚实保持
+全亮、GLSL 81 blocker taps + clamp 8.0 钉）；
+oracle MAE 深度 0.45 逐数不变 0.0130、0.70
+0.0651→0.0286、0.90 0.1348→0.0609，远深度
+最大阶跃 0.248→0.174。probe+bloom_probe 双
+exit 0（bloom halo 5.11/255、core_px 10952、
+mae 0.001B 不变）；五带逐数不变
+17.5/26.2/31.5/16.2/33.2、shadow 中心/边缘
+4.3/18.5 不变——welcome 接收深度 0.45 本就
+不截断，如实登记非画面收益，收益为远接收
+半影真值。成本如实：shadow words
+8412→15856、all 10944→18380（81 taps 全
+展开），SwiftShader module/pipeline 全 0。
+负向探针：HB_ENV_MAX_LOD=0 env 26.2→26.0/
+delta +8.5、shadow 16.2 真隔离不变；坏 ICD
+harness exit 3 BLOCKED vkCreateInstance、
+channel 帧 mtime 不变无假帧；搜索窗/clamp
+回退由 selftest 81 taps/scale 6.793/漏光钉
+当场抓。
+残余 blocked #12：生成圆盘深度非 shadow
+atlas/tilemap/VSM 或 Extract 几何 shadow
+pass、clamp 8 仍截断接收深度约 0.78 以远
+半影、搜索支撑 12.5 texel 仍差光半径
+0.3 texel、大 scale tap 稀疏、光半径为绑定
+常数非场景光源尺寸、正交 planar pass 非
+projective、捕获几何非 Extract、split-sum
+V=N、sheen 法线向 lod 近似、transmission
+eta²/厚度/多散射、直接光 sheen/
+transmission 项；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记。

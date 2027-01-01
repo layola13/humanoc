@@ -165,13 +165,24 @@
   +15.7 不变、bloom halo 5.11 不变，mip
   maxima 近平（glow 宽平台）如实登记，
   planar/env 估计量分歧待 bob compose 重标，
-  见 EEVEE_SHADER_EXEC 末节）。台账快照刷新：
-  eevee HEAD `36b0eb1`（线3 LTC shear-floor），
-  各线最新轮 线1 `88cf3b4`、线2 `ea96ab7`、
-  线3 `36b0eb1`、线4 `3467aa7`、
-  线5 `7d2f491`、线6 `7d6c7c3`、线7
-  `d2dcd50`、线8 本轮（此前 `c1bcd9d`）；
-  他线数字以各自 commit 自报为准不代报。
+  见 EEVEE_SHADER_EXEC 末节）。后续轮：
+  shadow PCSS 半影截断修复（blocker 搜索
+  5×5/支撑 7.5 texel 小于光半径 12.8 texel
+  窗外漏光 + scale clamp 4 封顶核支撑
+  10 texel；搜索 9×9/81 taps 支撑 12.5
+  texel、clamp 8 支撑 20 texel，CPU/GLSL
+  单源；精确圆盘可见度 oracle MAE 深度
+  0.45 逐数不变 0.0130、0.70
+  0.0651→0.0286、0.90 0.1348→0.0609，
+  partial 步数 8/39/43→8/39/61，selftest
+  107→108、shadow/all words
+  8412/10944→15856/18380 成本如实，五带
+  逐数不变 welcome 深度本不截断，见
+  EEVEE_SHADER_EXEC 末节）。台账快照刷新：
+  诊断时点 eevee HEAD `741d9bd9`（线3 LTC
+  cone subdivision，2027-01-02 深夜），线8
+  本轮在此之上本地提交；他线数字以各自
+  commit 自报为准不代报、本轮未复测他线。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
