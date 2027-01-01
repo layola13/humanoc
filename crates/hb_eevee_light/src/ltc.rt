@@ -1,0 +1,518 @@
+// Rect area light LTC (linearly transformed cosines)
+// analytic approximation (eevee line 3, LTC round).
+//
+// Replaces the widened-lobe GGX point approximation and
+// the point diffuse term in the deferred lighting
+// buffer: both welcome softboxes (rect-spot) and the
+// env fill rect now integrate over their true rect
+// emitter through LTC, on CPU (lighting_buffer.rt
+// reference) and GPU (gpu_welcome_shaders.rt mirror,
+// same formulas) into the same diffuse/specular
+// RGBA16F lighting buffer. Planar reflection,
+// env-atlas IBL and bloom stay loud blocked in their
+// owning lines; nothing here fakes them. bob traced
+// welcome stays sole acceptance: frames live in
+// build/ only, never preview/ or the similarity
+// ledger.
+//
+// Method (semantic reimplementation, no GPL code and
+// no LTC table copied -- parameters are refit here):
+//   diffuse: Minv = I, the edge integral over the
+//     horizon-clipped rect polygon is the exact form
+//     factor FF = (1/pi) * integral cos(theta_r) dw,
+//     validated against rect-area quadrature to
+//     float precision (run_ltc_validation).
+//   specular: Minv = [[a,0,b],[0,c,0],[d,0,1]] in
+//     the tangent frame (x toward view azimuth),
+//     b = a*tan(theta_v) (lobe peak on the reflection
+//     direction), a/c/d/amplitude/Fresnel-moment as
+//     closed-form functions of roughness and ndv.
+//     The closed forms were refit by us: GGX
+//     g(w) = D*G/(4*ndv) (F = 1, Smith-Schlick G as
+//     before) was sampled on a roughness x ndv grid
+//     (0.05..0.65 x 0.05..1.0, GGX half-vector +
+//     uniform strata), (a,b,c,d,amp) fitted per cell
+//     by Nelder-Mead against the LTC distribution
+//     amp/pi * cos(theta') * |det Minv| / |Minv w|^3,
+//     then the fitted surface was reduced to the
+//     analytic forms below (a0 scale + ndv falloff,
+//     c widening, d shear shape, albedo polynomial
+//     least-squares over the same grid, Fresnel
+//     moment ratio form). Fit residuals and the
+//     end-to-end rect-quadrature errors are reported
+//     in docs/EEVEE_LIGHT_EXEC.md section 7; the
+//     quadrature validation below re-runs in
+//     selftest so the numbers cannot silently drift.
+//   energy: radiance Le = power/(pi*area) so the
+//     far-field limit matches the previous point
+//     term power*cos_r*cos_e/(pi*d^2); diffuse =
+//     (power/area)*FF, specular = (power/area)*S
+//     with S = amp*(F0 + (1-F0)*fres_r)*edge(Minv).
+//     The PC spot cone (40/60 deg, no EEVEE rect arm)
+//     and the centre shadow factor still multiply
+//     outside, registered as before; per-corner cone
+//     / shadow variation across the rect is not
+//     executed (residual, docs section 7).
+
+use crate::welcome::{
+    cross, dot, light_basis, normalize, sub,
+    welcome_lights, welcome_panels, CAM_POS,
+};
+
+/// Dielectric F0 (metalness 0 in the welcome scene).
+pub const LTC_F0: f64 = 0.04;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectLight {
+    pub center: [f64; 3],
+    /// Emitter axes; cross(axis_u, axis_v) is the
+    /// emission normal (single-sided emitter).
+    pub axis_u: [f64; 3],
+    pub axis_v: [f64; 3],
+    pub half: [f64; 2],
+    pub power: f64,
+}
+
+impl RectLight {
+    pub fn area(&self) -> f64 {
+        4.0 * self.half[0] * self.half[1]
+    }
+    pub fn normal(&self) -> [f64; 3] {
+        normalize(cross(self.axis_u, self.axis_v))
+    }
+    pub fn corners(&self) -> [[f64; 3]; 4] {
+        let signs: [[f64; 2]; 4] = [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+        ];
+        let mut out = [[0.0; 3]; 4];
+        let mut i = 0usize;
+        while i < 4 {
+            let su = signs[i][0] * self.half[0];
+            let sv = signs[i][1] * self.half[1];
+            let mut a = 0usize;
+            while a < 3 {
+                out[i][a] = self.center[a]
+                    + su * self.axis_u[a]
+                    + sv * self.axis_v[a];
+                a += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Welcome rect emitters: softboxes use the glow
+/// panel axes (gen.ml obox, half 0.25x1 = size/2),
+/// env fill uses the light basis (-right, up) so
+/// cross(axis_u, axis_v) points along the aim.
+pub fn welcome_rect(index: usize) -> RectLight {
+    let light = welcome_lights()[index];
+    let (axis_u, axis_v) = if index < 2 {
+        let panel = welcome_panels()[index];
+        (panel.u, panel.v)
+    } else {
+        let (right, up, _) = light_basis(&light);
+        ([-right[0], -right[1], -right[2]], up)
+    };
+    RectLight {
+        center: light.pos,
+        axis_u,
+        axis_v,
+        half: [light.size[0] * 0.5, light.size[1] * 0.5],
+        power: light.host_power,
+    }
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    x.max(lo).min(hi)
+}
+
+/// GGX directional albedo (F = 1) polynomial refit
+/// over our sampled grid (roughness 0.05..0.65,
+/// ndv >= 0.12; ndv clamped below that, result
+/// clamped to [0.05, 1]). Grid max error 0.047,
+/// rms 0.0095 (docs section 7).
+pub fn ggx_albedo(roughness: f64, ndv: f64) -> f64 {
+    let x = clamp(roughness, 0.05, 0.65);
+    let v = clamp(1.0 - ndv, 0.0, 0.88);
+    let coef: [f64; 17] = [
+        0.969728, 0.573103, -2.623021, 4.020552,
+        -3.354787, 0.031748, -0.214381, -1.613616,
+        1.886316, -0.100368, 0.168426, 1.083297,
+        0.363008, -2.641808, -0.082395, 3.495088,
+        -0.144098,
+    ];
+    let x2 = x * x;
+    let v2 = v * v;
+    let basis: [f64; 17] = [
+        1.0, x, x2, x2 * x, x2 * x2,
+        v, x * v, x2 * v, x2 * x * v,
+        v2, x * v2, x2 * v2,
+        v2 * v, x * v2 * v, v2 * v2, x2 * v2 * v2,
+        v2 * v2 * v2,
+    ];
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < 17 {
+        sum += coef[i] * basis[i];
+        i += 1;
+    }
+    clamp(sum, 0.05, 1.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LtcParams {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub amp: f64,
+    pub fres_ratio: f64,
+}
+
+/// Closed-form LTC parameters refit from our GGX
+/// grid (header). alpha = roughness^2 clamped to
+/// the fitted domain; ndv clamped to [0.03, 1].
+pub fn ltc_params(roughness: f64, ndv_in: f64) -> LtcParams {
+    let alpha = clamp(roughness * roughness, 0.0025, 0.49);
+    let ndv = clamp(ndv_in, 0.03, 1.0);
+    let v = 1.0 - ndv;
+    // Head-on scale: fitted a(ndv=1) = a0 with
+    // a0 ~ 1/(2*alpha) at low roughness.
+    let a0 = (1.0 + 0.35 * alpha)
+        / (2.0 * alpha + 0.2 * alpha * alpha);
+    // Fitted a/a0 ndv falloff (near-universal in
+    // roughness on the grid).
+    let a = a0 * (-3.2 * v * v - 1.5 * v.powi(4)).exp();
+    // Fitted c/a0 widening toward grazing.
+    let c = a0
+        * (1.0
+            + 0.9 * (1.0 - 1.2 * alpha) * v / (v + 0.18));
+    let theta_v = ndv.acos();
+    let b = a * theta_v.tan();
+    // Fitted shear d: negative, peak near ndv 0.7,
+    // magnitude shrinking with alpha.
+    let shape = 4.0 * ndv * ndv * (1.0 - ndv * ndv);
+    let d = -0.68 * shape * ndv.sqrt() * (-1.6 * alpha).exp();
+    let amp = ggx_albedo(roughness, ndv);
+    // Fresnel moment ratio integral g*(1-vdh)^5 /
+    // integral g, refit form (grid max error 0.08).
+    let fres_ratio = (v * (1.0 - 0.55 * alpha)).powi(5)
+        * (-(0.95 * alpha / (alpha + 0.07)) * v.powi(6)).exp();
+    LtcParams { a, b, c, d, amp, fres_ratio }
+}
+
+/// Edge integral |sum|/(2*pi) of the rect polygon
+/// (tangent-space points relative to the receiver)
+/// transformed by Minv = [[a,0,b],[0,c,0],[d,0,1]]
+/// and clipped to the transformed horizon z' >= 0.
+/// For Minv = I this is the exact diffuse form
+/// factor; for the specular Minv it is the LTC
+/// clamped-cosine integral of the transformed rect.
+pub fn ltc_edge_integral(
+    points: &[[f64; 3]; 4],
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+) -> f64 {
+    // Transform corners.
+    let mut poly = [[0.0f64; 3]; 8];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < 4 {
+        let p = points[i];
+        poly[count] = [
+            a * p[0] + b * p[2],
+            c * p[1],
+            d * p[0] + p[2],
+        ];
+        count += 1;
+        i += 1;
+    }
+    // Sutherland-Hodgman clip against z >= 0.
+    let mut clipped = [[0.0f64; 3]; 8];
+    let mut clipped_count = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let p = poly[i];
+        let q = poly[(i + 1) % count];
+        if p[2] >= 0.0 {
+            clipped[clipped_count] = p;
+            clipped_count += 1;
+        }
+        if (p[2] >= 0.0) != (q[2] >= 0.0) {
+            let t = p[2] / (p[2] - q[2]);
+            clipped[clipped_count] = [
+                p[0] + t * (q[0] - p[0]),
+                p[1] + t * (q[1] - p[1]),
+                0.0,
+            ];
+            clipped_count += 1;
+        }
+        i += 1;
+    }
+    if clipped_count < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < clipped_count {
+        let v1 = normalize(clipped[i]);
+        let v2 = normalize(clipped[(i + 1) % clipped_count]);
+        let cr = cross(v1, v2);
+        let sin_theta = dot(cr, cr).sqrt();
+        let cos_theta = clamp(dot(v1, v2), -1.0, 1.0);
+        let theta = sin_theta.atan2(cos_theta);
+        let ratio = if sin_theta < 1.0e-6 {
+            1.0
+        } else {
+            theta / sin_theta
+        };
+        sum += cr[2] * ratio;
+        i += 1;
+    }
+    sum.abs() / (2.0 * std::f64::consts::PI)
+}
+
+/// LTC diffuse + specular scalars for one rect
+/// (before light colour, PC cone and shadow):
+/// diffuse = (power/area)*FF,
+/// specular = (power/area)*amp*F_eff*edge(Minv).
+/// Back-facing emitter (receiver behind the rect
+/// plane) gives exactly zero, single-sided.
+pub fn ltc_terms(
+    point: [f64; 3],
+    normal: [f64; 3],
+    view: [f64; 3],
+    roughness: f64,
+    rect: &RectLight,
+) -> (f64, f64) {
+    if dot(rect.normal(), sub(point, rect.center)) <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let ndv = clamp(dot(normal, view), -1.0, 1.0);
+    let t1 = if ndv > 0.999 {
+        let hint = if normal[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        normalize(cross(normal, hint))
+    } else {
+        normalize(sub(view, [
+            normal[0] * ndv,
+            normal[1] * ndv,
+            normal[2] * ndv,
+        ]))
+    };
+    let t2 = cross(normal, t1);
+    let corners = rect.corners();
+    let mut points = [[0.0f64; 3]; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let rel = sub(corners[i], point);
+        points[i] = [dot(rel, t1), dot(rel, t2), dot(rel, normal)];
+        i += 1;
+    }
+    let scale = rect.power / rect.area();
+    let diffuse = scale * ltc_edge_integral(&points, 1.0, 0.0, 1.0, 0.0);
+    let params = ltc_params(roughness, ndv);
+    let edge = ltc_edge_integral(
+        &points, params.a, params.b, params.c, params.d);
+    let f_eff = LTC_F0 + (1.0 - LTC_F0) * params.fres_ratio;
+    let specular = scale * params.amp * f_eff * edge;
+    (diffuse, specular)
+}
+
+/// Rect-area quadrature truth for the same scalars:
+/// midpoint grid over the emitter, integrand
+/// cos_r*cos_e/r^2 (diffuse /pi) and GGX
+/// f*cos_r*cos_e/r^2 (specular). Validation only;
+/// the frame path never quadratures.
+pub fn rect_quadrature(
+    point: [f64; 3],
+    normal: [f64; 3],
+    view: [f64; 3],
+    roughness: f64,
+    rect: &RectLight,
+    grid: usize,
+) -> (f64, f64) {
+    let ne = rect.normal();
+    let alpha = (roughness * roughness).max(1.0e-4);
+    let alpha2 = alpha * alpha;
+    let ndv = dot(normal, view).max(0.02);
+    let cell = rect.area() / (grid * grid) as f64;
+    let mut diffuse = 0.0f64;
+    let mut specular = 0.0f64;
+    let mut i = 0usize;
+    while i < grid {
+        let su = -rect.half[0]
+            + (i as f64 + 0.5) / grid as f64 * 2.0 * rect.half[0];
+        let mut j = 0usize;
+        while j < grid {
+            let sv = -rect.half[1]
+                + (j as f64 + 0.5) / grid as f64
+                    * 2.0
+                    * rect.half[1];
+            let mut q = rect.center;
+            let mut a = 0usize;
+            while a < 3 {
+                q[a] += su * rect.axis_u[a] + sv * rect.axis_v[a];
+                a += 1;
+            }
+            let rel = sub(q, point);
+            let dist = dot(rel, rel).sqrt().max(1.0e-9);
+            let w = [rel[0] / dist, rel[1] / dist, rel[2] / dist];
+            let ndl = dot(normal, w);
+            let cos_e = -dot(ne, w);
+            if ndl > 0.0 && cos_e > 0.0 {
+                let dw = cos_e * cell / (dist * dist);
+                diffuse += ndl * dw / std::f64::consts::PI;
+                let half = normalize([
+                    w[0] + view[0],
+                    w[1] + view[1],
+                    w[2] + view[2],
+                ]);
+                let ndh = dot(normal, half).max(0.0);
+                let vdh = dot(view, half).max(0.0);
+                let denom = ndh * ndh * (alpha2 - 1.0) + 1.0;
+                let d_term = alpha2
+                    / (std::f64::consts::PI * denom * denom);
+                let k = alpha * 0.5;
+                let g_l = ndl / (ndl * (1.0 - k) + k);
+                let g_v = ndv / (ndv * (1.0 - k) + k);
+                let fres =
+                    LTC_F0 + (1.0 - LTC_F0) * (1.0 - vdh).powi(5);
+                let f = d_term * g_l * g_v * fres
+                    / (4.0 * ndv * ndl);
+                specular += f * ndl * dw;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let scale = rect.power / rect.area();
+    (scale * diffuse, scale * specular)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LtcValidation {
+    pub cases: usize,
+    /// Max relative diffuse error vs quadrature
+    /// (edge integral is exact: float-level).
+    pub diffuse_max_rel_err: f64,
+    /// Max relative specular error over cases with
+    /// quadrature specular > 0.01 (meaningful lobe).
+    pub specular_max_rel_err: f64,
+    /// Max absolute specular error over tail cases
+    /// (quadrature specular <= 0.01: relative-large,
+    /// absolute-tiny; the streak peak's absolute
+    /// error is covered by its relative check).
+    pub specular_max_abs_err: f64,
+    /// Floor panel-streak specular at (-1,-0.5,0)
+    /// from softbox L: LTC vs quadrature.
+    pub streak_ltc: f64,
+    pub streak_quadrature: f64,
+}
+
+/// End-to-end validation on welcome geometry:
+/// floor points x 3 rects, body faces, roughness
+/// sweep on an overhead rect. Camera view from the
+/// welcome camera (overhead case too).
+pub fn run_ltc_validation() -> LtcValidation {
+    let rects = [welcome_rect(0), welcome_rect(1), welcome_rect(2)];
+    let overhead = RectLight {
+        center: [0.0, 0.0, 3.0],
+        axis_u: [1.0, 0.0, 0.0],
+        axis_v: [0.0, -1.0, 0.0],
+        half: [0.5, 0.5],
+        power: 10.0,
+    };
+    // (point, normal, roughness, rect index 0..2,
+    // 3 = overhead)
+    let floor_points: [[f64; 2]; 7] = [
+        [0.0, 0.0],
+        [0.0, -1.0],
+        [-1.0, -0.5],
+        [1.0, 0.5],
+        [0.0, 1.5],
+        [-2.0, -2.0],
+        [2.0, -2.0],
+    ];
+    let mut cases = 0usize;
+    let mut diffuse_max_rel = 0.0f64;
+    let mut specular_max_rel = 0.0f64;
+    let mut specular_max_abs = 0.0f64;
+    let mut streak_ltc = 0.0f64;
+    let mut streak_quad = 0.0f64;
+    let mut check = |point: [f64; 3],
+                     normal: [f64; 3],
+                     roughness: f64,
+                     rect: &RectLight,
+                     is_streak: bool| {
+        let view = normalize(sub(CAM_POS, point));
+        let (ld, ls) = ltc_terms(point, normal, view, roughness, rect);
+        let (qd, qs) =
+            rect_quadrature(point, normal, view, roughness, rect, 128);
+        cases += 1;
+        if qd > 1.0e-9 {
+            let rel = (ld - qd).abs() / qd;
+            if rel > diffuse_max_rel {
+                diffuse_max_rel = rel;
+            }
+        }
+        if qs > 0.01 {
+            let rel = (ls - qs).abs() / qs;
+            if rel > specular_max_rel {
+                specular_max_rel = rel;
+            }
+        }
+        if qs <= 0.01 {
+            let abs_err = (ls - qs).abs();
+            if abs_err > specular_max_abs {
+                specular_max_abs = abs_err;
+            }
+        }
+        if is_streak {
+            streak_ltc = ls;
+            streak_quad = qs;
+        }
+    };
+    let mut f = 0usize;
+    while f < floor_points.len() {
+        let point = [floor_points[f][0], floor_points[f][1], 0.0];
+        let mut r = 0usize;
+        while r < 3 {
+            check(point, [0.0, 0.0, 1.0], 0.07, &rects[r],
+                  f == 2 && r == 0);
+            r += 1;
+        }
+        f += 1;
+    }
+    check([0.0, -0.5, 0.48], [0.0, -1.0, 0.0], 0.25, &rects[2], false);
+    check([0.0, 0.0, 0.98], [0.0, 0.0, 1.0], 0.25, &rects[0], false);
+    check([0.0, 0.0, 0.98], [0.0, 0.0, 1.0], 0.1, &rects[0], false);
+    check([0.5, 0.0, 0.48], [1.0, 0.0, 0.0], 0.25, &rects[1], false);
+    check([0.3, -0.5, 0.4], [0.0, -1.0, 0.0], 0.6, &rects[2], false);
+    check([0.17, -0.5, 0.58], [0.0, -1.0, 0.0], 0.5, &rects[2], false);
+    let roughs: [f64; 5] = [0.07, 0.1, 0.25, 0.5, 0.65];
+    let mut r = 0usize;
+    while r < roughs.len() {
+        check([0.3, 0.2, 0.0], [0.0, 0.0, 1.0], roughs[r],
+              &overhead, false);
+        r += 1;
+    }
+    LtcValidation {
+        cases,
+        diffuse_max_rel_err: diffuse_max_rel,
+        specular_max_rel_err: specular_max_rel,
+        specular_max_abs_err: specular_max_abs,
+        streak_ltc,
+        streak_quadrature: streak_quad,
+    }
+}

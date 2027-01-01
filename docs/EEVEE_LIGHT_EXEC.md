@@ -6,7 +6,11 @@ tiled+Z-bin culling 接真 GPU（§4，SwiftShader readback 与 CPU
 reference 对拍），场景轮把 welcome 真灯光接同一链出光影帧
 并与 bob traced welcome 量化对照（§5），合成轮把同一链
 输出为 deferred 可消费的光照缓冲并查因校准亮度（§6，
-§5 亮度表已被 §6 取代）。GPL 参考只读（`~/workspace/refs/blender`），
+§5 亮度表已被 §6 取代），LTC 轮把双 softbox rect-spot
+与 env fill 的点/展宽-lobe 近似换成 rect LTC 解析积分
+进同一 deferred 光照缓冲（§7，§6 亮度表已被 §7 取代）。
+GPL 参考只读（`~/workspace/refs/blender`），
+LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
 仍是唯一验收真相：本轮产物不进 `preview/`、不进相似度台账。
 
@@ -17,7 +21,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（39 项，语义 31 + 执行 8）、
+独立编译 `src/main.rt`，跑 selftest（40 项，语义 31 + 执行 9）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -26,7 +30,7 @@ OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
 上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
 `build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular}.ppm` 逐字节复核，并以 ffmpeg 解码
-bob traced welcome preview 做亮/暗区量化对照（§5–6）。
+bob traced welcome preview 做亮/暗区量化对照（§5–7）。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
 
@@ -261,7 +265,7 @@ vs bob 0.363/0.369/0.405，底部带 eevee 0.169 vs bob
    （F0=0.04 介质）+ rect 展宽 lobe + body clearcoat。
    球光能量归一化实测把 streak 峰压 ~300 倍
    （specular mean 0.0003），弃用并登记：rect 反射量是
-   辐射亮度（power/area），真 LTC 未执行（Blocked）。
+   辐射亮度（power/area），真 LTC 当时未执行（§7 已执行）。
    等效半径用等面积圆盘 sqrt(area/π)，半对角过展宽
    抬底部（mean 0.2715 但底部 0.259 更偏），弃用。
 4. env ambient 未加倍：envAtlas 0.25 在 bob 侧由 env
@@ -284,6 +288,93 @@ bloom 未接，probe/core/post 线面）、底部仍亮（tonemap
 不以曝光/曲线拟合凑均值，差距如实登记。probe 亮度断言
 带由 30% 收紧到 15%。
 
+
+## 7. LTC rect 解析积分（`src/ltc.rt` + GLSL 镜像）
+
+双 softbox rect-spot + env fill 不再用点 diffuse /
+展宽-lobe GGX：三盏灯按真 rect emitter（softbox 用
+glow panel 轴 half 0.25×1、fill 用 light basis
+(-right, up) half 1.5×1，单面发射、背面恰为 0）经
+LTC 积分进 §6 同一 deferred diffuse/specular
+RGBA16F 光照缓冲，tiled/Z-bin 门控、双透视 shadow
+atlas、PC cone（40°/60°，EEVEE rect 无锥形臂，仍
+着色侧执行）、中心 shadow factor 不变。CPU 参考
+`lighting_buffer.rt` 与 GPU 帧 fragment
+（`gpu_welcome_shaders.rt` 的 `ltcRect/ltcEdge/
+ltcMinv/ltcAmpFres/ggxAlbedo`，uniform 新增 rect
+轴 6×vec4、size 入 `uL*Misc.zw`）同一公式。
+planar 反射 / env-atlas IBL / bloom 保持 loud
+blocked（probe/core/post 线面），本轮不假接。
+
+**方法（GPL 一行不抄、LTC 表不搬）**：diffuse
+Minv=I，horizon 裁剪后 rect 多边形边积分即精确
+form factor FF=(1/π)∫cosθr dω；specular
+Minv=[[a,0,b],[0,c,0],[d,0,1]]（切线框 x 朝 view
+方位，b=a·tanθv 使 lobe 峰落在反射方向），
+S=amp·(F0+(1-F0)·fres_r)·edge(Minv)。能量
+Le=power/(π·area)，diffuse=(power/area)·FF、
+specular=(power/area)·S，远场与旧点式
+power·cosr·cose/(πd²) 一致（旧式缺 cose）。
+a/c/d/amp/fres_r 为自有重拟合的解析式：GGX
+g(w)=D·G/(4·ndv)（F=1，Smith-Schlick G 同旧）在
+roughness 0.05–0.65 × ndv 0.05–1.0 网格采样
+（GGX half-vector + 均匀两层），逐格 Nelder-Mead
+拟合 (a,b,c,d,amp) 对 LTC 分布
+amp/π·cosθ'·|det Minv|/|Minv w|³，再把拟合面约化
+为闭式（a0 尺度 + ndv 衰减、c 掠射展宽、d 剪切
+形、albedo 多项式最小二乘、Fresnel 矩比闭式）。
+拟合域外钳制：alpha∈[0.0025,0.49]、ndv∈[0.03,1]、
+albedo 多项式 ndv≥0.12（网格 max 误差 0.047、
+rms 0.0095），fres_r 网格 max 误差 0.08；高
+roughness 掠射格拟合退化（d 撞界）不进解析式
+依据，如实登记。
+
+**CPU 解析对拍**（`run_ltc_validation`，selftest +
+probe 真跑，32 例：地板 7 点×3 rect、body 面、
+overhead roughness 扫掠，128×128 rect 面积求积
+真值）：
+
+| 量 | 值 |
+|---|---|
+| diffuse max 相对误差 | 0.000046（边积分精确，余为求积网格误差） |
+| specular max 相对误差（求积 spec>0.01 例） | 0.1721 |
+| specular 尾部 max 绝对误差（求积 spec≤0.01 例） | 0.0038 |
+| 地板 streak 峰 (-1,-0.5,0)←softbox L | LTC 11.7334 / 求积 11.8200（−0.7%） |
+
+specular viz 编码 scale 4→16（streak 峰 ~11.7，
+scale 4 时 RGBA8 viz 饱和、低估缓冲均值）。
+
+**全帧（SwiftShader 854×480 deferred 真帧）**：
+
+| 量 | §6 旧（点/展宽） | §7 LTC | bob traced |
+|---|---|---|---|
+| diffuse buffer mean lum GPU/CPU | 0.8229/0.8596 | **0.6420/0.6509**（−1.4%） | — |
+| specular buffer mean lum GPU/CPU | 0.0466/0.0577 | **0.3088/0.3168**（−2.5%） | — |
+| deferred = direct mean lum | 0.2505 | **0.2436 = 0.2436**（CPU 0.2452） | — |
+| mean Y | 0.2505（−9.3%） | **0.2436（−11.8%）** | 0.2761 |
+| bright Y>0.5 | 6.3% | **7.3%** | 15.1% |
+| dark Y<0.08 | 14.7% | **15.8%** | 17.0% |
+| 象限 TL/TR/BL/BR | .292/.192/.290/.228 | .289/.190/.296/.200 | .476/.258/.202/.169 |
+| 底部 1/4 mean / dark | .211 / 0% | .209 / 0% | .127 / 60.6% |
+
+读数如实：diffuse 均值大降是 emitter cosine 进
+form factor 的真值修正（旧点式系统性偏亮），
+specular 均值大升是真 rect streak（左地板锐利
+rect 反射，目检与 panel 形一致）；bright/dark
+分布向 bob 靠近，但 mean 差 −9.3%→−11.8% 略扩
+——TL/bright 仍缺 planar 地板反射 + env-atlas
+IBL + bloom（loud blocked），不以曝光/曲线凑
+均值（曝光 0.85 未动）。selftest 39→40（LTC
+求积验证 + 已知点，GGX 点测退役）。证据
+`build/eevee-light-gpu-welcome{,-diffuse,-specular}.ppm`
+（build/ only，不进 preview/台账）。
+
+残余：cone/shadow 仍中心值乘在 LTC 外（rect 内
+逐角 cone/shadow 变化未执行）；解析参数域外
+（roughness>0.65、ndv<0.03）钳制非拟合；specular
+尾部相对误差大但绝对 ≤0.0038（上表）；clearcoat
+为第二 LTC lobe（roughness 0.1）同式。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
@@ -301,11 +392,11 @@ bloom 未接，probe/core/post 线面）、底部仍亮（tonemap
 - welcome 几何为解析代理（body 盒非圆角超椭球、eye/cheek/
   logo 为面贴花、casters 仅 body 盒）；真 GLB 网格光栅、
   planar 反射、env-atlas IBL、bloom 未接本线
-  （probe/core/post 面），bright/TL/底部差距见 §6 量化表，
-  不冒充等价。rect 高光为展宽-lobe GGX 近似，非真 LTC；
-  diffuse 为点近似（无 emitter cosine/LTC form factor，
-  PC cone 代偿）；tonemap 曲线为命名校准，非 PC neutral
-  / EEVEE filmic。
+  （probe/core/post 面，loud），bright/TL/底部差距见
+  §7 量化表，不冒充等价。rect 已 LTC 解析积分（§7）；
+  残余为 cone/shadow 中心值、解析参数域外钳制、
+  specular 尾部相对误差（绝对小）；tonemap 曲线为
+  命名校准，非 PC neutral / EEVEE filmic。
 - DNA/BKE 输入（功率/颜色/可见性）仍为普通参数；welcome
   场景已接（§5），Blender DNA 场景同步仍未接。
 - 真 GPU（非 SwiftShader 软件 Vulkan）帧率/驱动差异未验。

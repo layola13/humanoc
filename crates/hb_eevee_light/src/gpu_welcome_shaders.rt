@@ -17,7 +17,7 @@
 // see docs/EEVEE_LIGHT_EXEC.md), lights gated by the
 // GPU-built tile bitmap + Z-bin range (the iterator
 // intersection, per fragment), PC cone falloff +
-// inverse-square host-power attenuation, 3x3 PCF
+// LTC rect integration (ltc.rt analytic mirror), 3x3 PCF
 // shadow-atlas sampling with PC normal offset.
 // Deferred lighting buffer modes (uOrder.w; contract
 // in lighting_buffer.rt, CPU analytic mirror there):
@@ -106,6 +106,12 @@ uniform vec4 uPanel1U;\n\
 uniform vec4 uPanel1V;\n\
 uniform vec4 uPanel1W;\n\
 uniform vec4 uPanel1Half;\n\
+uniform vec4 uRect0U;\n\
+uniform vec4 uRect0V;\n\
+uniform vec4 uRect1U;\n\
+uniform vec4 uRect1V;\n\
+uniform vec4 uRect2U;\n\
+uniform vec4 uRect2V;\n\
 float smooth01(float t) {\n\
     float c = clamp(t, 0.0, 1.0);\n\
     return c * c * (3.0 - 2.0 * c);\n\
@@ -181,29 +187,140 @@ float shadowFactor(int src, vec3 point, vec3 normal) {\n\
     }\n\
     return lit / 9.0;\n\
 }\n\
-float ggxSpecular(vec3 normal, vec3 view, vec3 ldir,\n\
-                  float roughness, float lightRadius,\n\
-                  float dist) {\n\
-    float ndl = max(dot(normal, ldir), 0.0);\n\
-    float ndv = max(dot(normal, view), 0.02);\n\
-    if (ndl <= 0.0) {\n\
+float ggxAlbedo(float roughness, float ndv) {\n\
+    float x = clamp(roughness, 0.05, 0.65);\n\
+    float v = clamp(1.0 - ndv, 0.0, 0.88);\n\
+    float x2 = x * x;\n\
+    float v2 = v * v;\n\
+    float s = 0.969728 + 0.573103 * x - 2.623021 * x2\n\
+        + 4.020552 * x2 * x - 3.354787 * x2 * x2\n\
+        + 0.031748 * v - 0.214381 * x * v\n\
+        - 1.613616 * x2 * v + 1.886316 * x2 * x * v\n\
+        - 0.100368 * v2 + 0.168426 * x * v2\n\
+        + 1.083297 * x2 * v2 + 0.363008 * v2 * v\n\
+        - 2.641808 * x * v2 * v - 0.082395 * v2 * v2\n\
+        + 3.495088 * x2 * v2 * v2 - 0.144098 * v2 * v2 * v2;\n\
+    return clamp(s, 0.05, 1.0);\n\
+}\n\
+vec4 ltcMinv(float roughness, float ndvIn) {\n\
+    float alpha = clamp(roughness * roughness, 0.0025, 0.49);\n\
+    float ndv = clamp(ndvIn, 0.03, 1.0);\n\
+    float v = 1.0 - ndv;\n\
+    float a0 = (1.0 + 0.35 * alpha)\n\
+        / (2.0 * alpha + 0.2 * alpha * alpha);\n\
+    float a = a0 * exp(-3.2 * v * v - 1.5 * pow(v, 4.0));\n\
+    float c = a0 * (1.0 + 0.9 * (1.0 - 1.2 * alpha)\n\
+        * v / (v + 0.18));\n\
+    float b = a * tan(acos(ndv));\n\
+    float shape = 4.0 * ndv * ndv * (1.0 - ndv * ndv);\n\
+    float d = -0.68 * shape * sqrt(ndv) * exp(-1.6 * alpha);\n\
+    return vec4(a, b, c, d);\n\
+}\n\
+vec2 ltcAmpFres(float roughness, float ndvIn) {\n\
+    float alpha = clamp(roughness * roughness, 0.0025, 0.49);\n\
+    float ndv = clamp(ndvIn, 0.03, 1.0);\n\
+    float v = 1.0 - ndv;\n\
+    float amp = ggxAlbedo(roughness, ndv);\n\
+    float fres = pow(v * (1.0 - 0.55 * alpha), 5.0)\n\
+        * exp(-(0.95 * alpha / (alpha + 0.07)) * pow(v, 6.0));\n\
+    return vec2(amp, fres);\n\
+}\n\
+float ltcEdge(vec3 p0, vec3 p1, vec3 p2, vec3 p3,\n\
+              vec4 minv) {\n\
+    vec3 poly[8];\n\
+    poly[0] = vec3(minv.x * p0.x + minv.y * p0.z,\n\
+                   minv.z * p0.y, minv.w * p0.x + p0.z);\n\
+    poly[1] = vec3(minv.x * p1.x + minv.y * p1.z,\n\
+                   minv.z * p1.y, minv.w * p1.x + p1.z);\n\
+    poly[2] = vec3(minv.x * p2.x + minv.y * p2.z,\n\
+                   minv.z * p2.y, minv.w * p2.x + p2.z);\n\
+    poly[3] = vec3(minv.x * p3.x + minv.y * p3.z,\n\
+                   minv.z * p3.y, minv.w * p3.x + p3.z);\n\
+    vec3 clipped[8];\n\
+    int clippedCount = 0;\n\
+    for (int i = 0; i < 4; i++) {\n\
+        vec3 p = poly[i];\n\
+        vec3 q = poly[i == 3 ? 0 : i + 1];\n\
+        if (p.z >= 0.0) {\n\
+            clipped[clippedCount] = p;\n\
+            clippedCount += 1;\n\
+        }\n\
+        if ((p.z >= 0.0) != (q.z >= 0.0)) {\n\
+            float t = p.z / (p.z - q.z);\n\
+            clipped[clippedCount] = vec3(\n\
+                p.x + t * (q.x - p.x),\n\
+                p.y + t * (q.y - p.y), 0.0);\n\
+            clippedCount += 1;\n\
+        }\n\
+    }\n\
+    if (clippedCount < 3) {\n\
         return 0.0;\n\
     }\n\
-    vec3 halfVec = normalize(ldir + view);\n\
-    float ndh = max(dot(normal, halfVec), 0.0);\n\
-    float vdh = max(dot(view, halfVec), 0.0);\n\
-    float alpha = max(roughness * roughness, 0.001);\n\
-    float widen = lightRadius / max(dist, 0.05);\n\
-    float alphaEff = min(alpha + widen * widen, 1.0);\n\
-    float denom = ndh * ndh\n\
-        * (alphaEff * alphaEff - 1.0) + 1.0;\n\
-    float dTerm = alphaEff * alphaEff\n\
-        / (3.14159 * denom * denom);\n\
-    float k = alphaEff * 0.5;\n\
-    float gL = ndl / (ndl * (1.0 - k) + k);\n\
-    float gV = ndv / (ndv * (1.0 - k) + k);\n\
-    float fres = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);\n\
-    return min(dTerm * gL * gV * fres / (4.0 * ndv), 4.0);\n\
+    float sum = 0.0;\n\
+    for (int i = 0; i < clippedCount; i++) {\n\
+        vec3 v1 = normalize(clipped[i]);\n\
+        vec3 v2 = normalize(\n\
+            clipped[i + 1 == clippedCount ? 0 : i + 1]);\n\
+        vec3 cr = cross(v1, v2);\n\
+        float sinTheta = length(cr);\n\
+        float cosTheta = clamp(dot(v1, v2), -1.0, 1.0);\n\
+        float theta = atan(sinTheta, cosTheta);\n\
+        float ratio = sinTheta < 0.000001\n\
+            ? 1.0 : theta / sinTheta;\n\
+        sum += cr.z * ratio;\n\
+    }\n\
+    return abs(sum) / 6.2831853;\n\
+}\n\
+vec2 ltcRect(int src, vec3 point, vec3 normal,\n\
+             vec3 view, float roughness) {\n\
+    vec3 center = src == 0 ? uL0Pos.xyz\n\
+        : (src == 1 ? uL1Pos.xyz : uL2Pos.xyz);\n\
+    float power = src == 0 ? uL0Pos.w\n\
+        : (src == 1 ? uL1Pos.w : uL2Pos.w);\n\
+    vec3 axisU = src == 0 ? uRect0U.xyz\n\
+        : (src == 1 ? uRect1U.xyz : uRect2U.xyz);\n\
+    vec3 axisV = src == 0 ? uRect0V.xyz\n\
+        : (src == 1 ? uRect1V.xyz : uRect2V.xyz);\n\
+    vec2 size = src == 0 ? uL0Misc.zw\n\
+        : (src == 1 ? uL1Misc.zw : uL2Misc.zw);\n\
+    vec3 emitterNormal = normalize(cross(axisU, axisV));\n\
+    if (dot(emitterNormal, point - center) <= 0.0) {\n\
+        return vec2(0.0);\n\
+    }\n\
+    float ndv = clamp(dot(normal, view), -1.0, 1.0);\n\
+    vec3 t1;\n\
+    if (ndv > 0.999) {\n\
+        vec3 hint = abs(normal.z) < 0.9\n\
+            ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);\n\
+        t1 = normalize(cross(normal, hint));\n    } else {\n\
+        t1 = normalize(view - normal * ndv);\n    }\n\
+    vec3 t2 = cross(normal, t1);\n\
+    vec2 halfExt = size * 0.5;\n\
+    vec3 rel0 = center - axisU * halfExt.x\n\
+        - axisV * halfExt.y - point;\n\
+    vec3 rel1 = center + axisU * halfExt.x\n\
+        - axisV * halfExt.y - point;\n\
+    vec3 rel2 = center + axisU * halfExt.x\n\
+        + axisV * halfExt.y - point;\n\
+    vec3 rel3 = center - axisU * halfExt.x\n\
+        + axisV * halfExt.y - point;\n\
+    vec3 p0 = vec3(dot(rel0, t1), dot(rel0, t2),\n\
+                   dot(rel0, normal));\n\
+    vec3 p1 = vec3(dot(rel1, t1), dot(rel1, t2),\n\
+                   dot(rel1, normal));\n\
+    vec3 p2 = vec3(dot(rel2, t1), dot(rel2, t2),\n\
+                   dot(rel2, normal));\n\
+    vec3 p3 = vec3(dot(rel3, t1), dot(rel3, t2),\n\
+                   dot(rel3, normal));\n\
+    float scale = power / (size.x * size.y);\n\
+    float diffuse = scale\n\
+        * ltcEdge(p0, p1, p2, p3, vec4(1.0, 0.0, 1.0, 0.0));\n\
+    vec4 minv = ltcMinv(roughness, ndv);\n\
+    vec2 ampFres = ltcAmpFres(roughness, ndv);\n\
+    float fEff = 0.04 + 0.96 * ampFres.y;\n\
+    float specular = scale * ampFres.x * fEff\n\
+        * ltcEdge(p0, p1, p2, p3, minv);\n\
+    return vec2(diffuse, specular);\n\
 }\n\
 vec3 lightTerms(int src, vec3 point, vec3 normal,\n\
                 float roughness, float clearcoat,\n\
@@ -211,8 +328,6 @@ vec3 lightTerms(int src, vec3 point, vec3 normal,\n\
                 float shadowL, float shadowR) {\n\
     vec3 pos = src == 0 ? uL0Pos.xyz\n\
         : (src == 1 ? uL1Pos.xyz : uL2Pos.xyz);\n\
-    float power = src == 0 ? uL0Pos.w\n\
-        : (src == 1 ? uL1Pos.w : uL2Pos.w);\n\
     vec3 dir = src == 0 ? uL0Dir.xyz\n\
         : (src == 1 ? uL1Dir.xyz : uL2Dir.xyz);\n\
     float cosInner = src == 0 ? uL0Dir.w\n\
@@ -221,8 +336,6 @@ vec3 lightTerms(int src, vec3 point, vec3 normal,\n\
         : (src == 1 ? uL1Misc.x : uL2Misc.x);\n\
     float cast = src == 0 ? uL0Misc.y\n\
         : (src == 1 ? uL1Misc.y : uL2Misc.y);\n\
-    float radius = src == 0 ? uL0Misc.w\n\
-        : (src == 1 ? uL1Misc.w : uL2Misc.w);\n\
     vec3 toLight = pos - point;\n\
     float dist = max(length(toLight), 0.05);\n\
     vec3 ldir = toLight / dist;\n\
@@ -234,17 +347,15 @@ vec3 lightTerms(int src, vec3 point, vec3 normal,\n\
     }\n\
     float shadow = cast < 0.5 ? 1.0\n\
         : (src == 0 ? shadowL : shadowR);\n\
-    float atten = power / (3.14159 * dist * dist);\n\
-    float ndl = max(dot(normal, ldir), 0.0);\n\
     vec3 view = normalize(uCamPos.xyz - point);\n\
-    float spec = ggxSpecular(normal, view, ldir,\n\
-                             roughness, radius, dist);\n\
+    vec2 ltc = ltcRect(src, point, normal, view, roughness);\n\
+    float spec = ltc.y;\n\
     if (clearcoat > 0.0) {\n\
-        spec += clearcoat * ggxSpecular(\n\
-            normal, view, ldir, 0.1, radius, dist);\n\
+        vec2 cc = ltcRect(src, point, normal, view, 0.1);\n\
+        spec += clearcoat * cc.y;\n\
     }\n\
-    float gate = atten * cone * shadow;\n\
-    return vec3(ndl * gate, spec * specScale * gate, 0.0);\n\
+    float gate = cone * shadow;\n\
+    return vec3(ltc.x * gate, spec * specScale * gate, 0.0);\n\
 }\n\
 void main() {\n\
     vec2 px = gl_FragCoord.xy;\n\
@@ -418,7 +529,7 @@ void main() {\n\
         return;\n\
     }\n\
     if (mode > 5.5) {\n\
-        oColor = vec4(clamp(specular / 4.0, 0.0, 1.0), 1.0);\n\
+        oColor = vec4(clamp(specular / 16.0, 0.0, 1.0), 1.0);\n\
         return;\n\
     }\n\
     vec3 col = albedo * (diffuse + emissiveScale) + specular;\n\

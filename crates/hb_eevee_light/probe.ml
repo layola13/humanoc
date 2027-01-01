@@ -523,6 +523,21 @@ let () =
          (gv "cpu_lightbuf_leaks") (gv "cpu_lightbuf_bytes")
          (gv "cpu_lightbuf_gbuffer_bytes")
          (gv "cpu_lightbuf_avg_candidates"));
+    check "ltc cpu quadrature validation (diffuse exact, spec band)"
+      (gv "cpu_ltc_cases" >= 30.
+       && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
+       && gv "cpu_ltc_specular_max_rel_err" <= 0.25
+       && gv "cpu_ltc_specular_max_abs_err" <= 0.05
+       && gv "cpu_ltc_streak" > 5.
+       && abs_float (gv "cpu_ltc_streak"
+                     -. gv "cpu_ltc_streak_quadrature")
+          <= 0.05 *. gv "cpu_ltc_streak_quadrature")
+      (Printf.sprintf
+         "cases %.0f diff_rel %.6f spec_rel %.4f spec_abs %.4f streak %.4f/%.4f"
+         (gv "cpu_ltc_cases") (gv "cpu_ltc_diffuse_max_rel_err")
+         (gv "cpu_ltc_specular_max_rel_err")
+         (gv "cpu_ltc_specular_max_abs_err")
+         (gv "cpu_ltc_streak") (gv "cpu_ltc_streak_quadrature"));
     check "lightbuf gpu diffuse/specular ~ cpu analytic"
       (abs_float (gv "gpu_lightbuf_diffuse_mean_lum"
                   -. gv "cpu_lightbuf_diffuse_mean_lum")
@@ -664,7 +679,7 @@ let () =
       "src/exec_atlas.rt"; "src/exec_shadowmap.rt"; "src/selftest.rt";
       "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt";
       "src/gpu_culling.rt"; "src/gpu_main.rt";
-      "src/welcome.rt"; "src/lighting_buffer.rt";
+      "src/welcome.rt"; "src/lighting_buffer.rt"; "src/ltc.rt";
       "src/gpu_welcome.rt";
       "src/gpu_welcome_shaders.rt";
       "src/gpu_welcome_atlas.rt";
