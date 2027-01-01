@@ -25,9 +25,55 @@
 // reprojected position leaves the frame or the depth
 // test |depth_cur - depth_prev_reprojected| exceeds the
 // tolerance (depths are positive view distances).
+//
+// Deepening (2027-01-01, line6): variance clipping +
+// Karis temporal weighting + Halton camera jitter.
+// Variance clipping (Salvi-style, public technique, own
+// code): the 3x3 neighborhood mean/variance define an
+// AABB mu +/- gamma*sigma intersected with the min/max
+// box (never wider than box clamp); history outside is
+// clipped along the segment toward mu, not per channel,
+// so hue direction is preserved and a lone bright
+// neighbor cannot widen the box enough to admit stale
+// bright history (the box-clamp failure mode).
+// Karis temporal weighting: current/history blend
+// weights carry 1/(1+lum) (Karis average), so a
+// one-frame firefly (lum 64) enters history at ~1/65
+// weight instead of alpha; constant colors are exact
+// identity, legitimate sustained brightening still
+// converges monotonically, just slower (registered).
+// Defaults stay Box + karis off: every pre-existing
+// chain number is byte-unchanged; deep mode is opt-in
+// per call site and exercised by gpu_taa_deep.
 
-use crate::image::Image;
+use crate::image::{luminance, Image};
 use crate::params::{clamp_f, post_err, PostResult};
+
+/// History fetch filter. Bilinear reprojection
+/// resamples history every frame; iterated over a
+/// jitter sequence it diffuses thin features to
+/// gray (measured: 3px stripes washed out, MAE
+/// 0.043 vs zero-motion 0.0025 in gpu_taa_deep).
+/// Catmull-Rom bicubic fetch (separable 4x4, B=0
+/// C=0.5 public kernel) has a much flatter
+/// passband and negative lobes that counteract
+/// the diffusion; overshoot is bounded by the
+/// rectification clamp that follows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HistoryFilter {
+    Bilinear,
+    CatmullRom,
+}
+
+/// History rectification shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RectifyMode {
+    /// 3x3 per-channel min/max box (legacy default).
+    Box,
+    /// Variance AABB (mu +/- gamma*sigma, intersected
+    /// with the box) + segment clip toward mu.
+    Variance,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaaExecParams {
@@ -38,6 +84,16 @@ pub struct TaaExecParams {
     /// Neighborhood clamp on/off (off = negative-probe
     /// surface: ghosting must measurably return).
     pub clamp_history: bool,
+    /// Rectification shape when clamp_history is on.
+    pub rectify: RectifyMode,
+    /// Variance AABB half-width in sigmas, in (0, 8].
+    /// 1.0 is the usual Salvi operating point.
+    pub variance_gamma: f64,
+    /// Karis 1/(1+lum) temporal blend weighting
+    /// (firefly entry suppression; see header).
+    pub karis_weight: bool,
+    /// History fetch filter (see HistoryFilter).
+    pub history_filter: HistoryFilter,
 }
 
 impl TaaExecParams {
@@ -46,7 +102,20 @@ impl TaaExecParams {
             min_alpha: 0.1,
             depth_tolerance: 0.5,
             clamp_history: true,
+            rectify: RectifyMode::Box,
+            variance_gamma: 1.0,
+            karis_weight: false,
+            history_filter: HistoryFilter::Bilinear,
         }
+    }
+    /// Deep mode: variance clipping + Karis weighting
+    /// + Catmull-Rom history fetch.
+    pub fn deep() -> TaaExecParams {
+        let mut p = TaaExecParams::defaults();
+        p.rectify = RectifyMode::Variance;
+        p.karis_weight = true;
+        p.history_filter = HistoryFilter::CatmullRom;
+        p
     }
     pub fn validate(self) -> PostResult<()> {
         if !(self.min_alpha > 0.0) || self.min_alpha > 1.0 {
@@ -58,6 +127,13 @@ impl TaaExecParams {
         {
             return Err(post_err(
                 "hb_eevee_post: taa exec depth_tolerance invalid"));
+        }
+        if !(self.variance_gamma > 0.0)
+            || self.variance_gamma > 8.0
+            || !self.variance_gamma.is_finite()
+        {
+            return Err(post_err(
+                "hb_eevee_post: taa exec variance_gamma out of (0,8]"));
         }
         Ok(())
     }
@@ -72,6 +148,10 @@ pub struct TaaExecStats {
     pub reset_pixels: u64,
     /// Alpha actually used this frame.
     pub alpha: f64,
+    /// Mean effective current-frame weight after Karis
+    /// weighting (== alpha when karis off / no history
+    /// pixels; firefly frames read far below alpha).
+    pub alpha_eff_mean: f64,
 }
 
 /// History state. Owns the accumulated image + its depth;
@@ -148,6 +228,7 @@ impl TaaHistory {
                 clamped_pixels: 0,
                 reset_pixels: current.pixels.len() as u64,
                 alpha: 1.0,
+                alpha_eff_mean: 1.0,
             });
         }
         let running = 1.0 / (self.frames as f64 + 1.0);
@@ -159,6 +240,8 @@ impl TaaHistory {
         let mut out = Image::new(current.width, current.height)?;
         let mut clamped = 0u64;
         let mut reset = 0u64;
+        let mut alpha_eff_sum = 0.0f64;
+        let mut alpha_eff_n = 0u64;
         let mut y = 0u32;
         while y < current.height {
             let mut x = 0u32;
@@ -186,30 +269,44 @@ impl TaaHistory {
                     reset += 1;
                     out.pixels[idx] = cur;
                 } else {
-                    let mut hist =
-                        self.image.sample_bilinear(px, py);
+                    let mut hist = sample_history(
+                        &self.image, px, py,
+                        p.history_filter);
                     if p.clamp_history {
-                        let (lo, hi) =
-                            neighborhood_box(current, x, y);
-                        let mut was_clamped = false;
-                        let mut k = 0usize;
-                        while k < 3 {
-                            let c =
-                                clamp_f(hist[k], lo[k], hi[k]);
-                            if c != hist[k] {
-                                was_clamped = true;
-                            }
-                            hist[k] = c;
-                            k += 1;
-                        }
-                        if was_clamped {
+                        let before = hist;
+                        hist = rectify_history(
+                            current, x, y, hist, p);
+                        if hist != before {
                             clamped += 1;
                         }
                     }
+                    // Karis temporal weighting: bright
+                    // current samples (fireflies) enter
+                    // history at 1/(1+lum) weight. Off =
+                    // plain EMA, byte-identical legacy.
+                    let mut a_eff = alpha;
+                    if p.karis_weight {
+                        let wc = 1.0
+                            / (1.0 + luminance(cur).max(0.0));
+                        let wh = 1.0
+                            / (1.0 + luminance(hist).max(0.0));
+                        let num = alpha * wc;
+                        let den = num + (1.0 - alpha) * wh;
+                        a_eff = if den > 0.0 {
+                            num / den
+                        } else {
+                            alpha
+                        };
+                    }
+                    alpha_eff_sum += a_eff;
+                    alpha_eff_n += 1;
                     out.pixels[idx] = [
-                        hist[0] * (1.0 - alpha) + cur[0] * alpha,
-                        hist[1] * (1.0 - alpha) + cur[1] * alpha,
-                        hist[2] * (1.0 - alpha) + cur[2] * alpha,
+                        hist[0] * (1.0 - a_eff)
+                            + cur[0] * a_eff,
+                        hist[1] * (1.0 - a_eff)
+                            + cur[1] * a_eff,
+                        hist[2] * (1.0 - a_eff)
+                            + cur[2] * a_eff,
                     ];
                 }
                 x += 1;
@@ -224,6 +321,11 @@ impl TaaHistory {
             clamped_pixels: clamped,
             reset_pixels: reset,
             alpha,
+            alpha_eff_mean: if alpha_eff_n > 0 {
+                alpha_eff_sum / alpha_eff_n as f64
+            } else {
+                alpha
+            },
         })
     }
 }
@@ -277,4 +379,354 @@ fn sample_scalar(
     let top = g(x0, y0) * (1.0 - tx) + g(x0 + 1, y0) * tx;
     let bot = g(x0, y0 + 1) * (1.0 - tx) + g(x0 + 1, y0 + 1) * tx;
     top * (1.0 - ty) + bot * ty
+}
+
+/// Catmull-Rom cubic weights for fractional offset
+/// t in [0,1): taps at -1,0,1,2. Sum is exactly 1;
+/// outer taps are negative (sharpening lobes).
+pub fn catmull_rom_weights(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+/// Fetch history at fractional pixel coords with
+/// the selected filter (edge-clamped taps).
+pub fn sample_history(
+    img: &Image,
+    fx: f64,
+    fy: f64,
+    filter: HistoryFilter,
+) -> [f64; 3] {
+    if filter == HistoryFilter::Bilinear {
+        return img.sample_bilinear(fx, fy);
+    }
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let wx = catmull_rom_weights(fx - x0 as f64);
+    let wy = catmull_rom_weights(fy - y0 as f64);
+    let mut out = [0.0f64; 3];
+    let mut j = 0usize;
+    while j < 4 {
+        let mut i = 0usize;
+        while i < 4 {
+            let c = img.get_clamped(
+                x0 + i as i32 - 1, y0 + j as i32 - 1);
+            let wgt = wx[i] * wy[j];
+            out[0] += wgt * c[0];
+            out[1] += wgt * c[1];
+            out[2] += wgt * c[2];
+            i += 1;
+        }
+        j += 1;
+    }
+    out
+}
+
+/// Rectify reprojected history against the current
+/// 3x3 neighborhood. Box: per-channel min/max clamp
+/// (legacy). Variance: AABB mu +/- gamma*sigma
+/// intersected with the box, history clipped along
+/// the segment toward mu (hue-preserving). The
+/// intersection guarantees variance mode is never
+/// looser than box mode on any channel.
+pub fn rectify_history(
+    current: &Image,
+    x: u32,
+    y: u32,
+    hist: [f64; 3],
+    p: TaaExecParams,
+) -> [f64; 3] {
+    let (lo, hi) = neighborhood_box(current, x, y);
+    if p.rectify == RectifyMode::Box {
+        return [
+            clamp_f(hist[0], lo[0], hi[0]),
+            clamp_f(hist[1], lo[1], hi[1]),
+            clamp_f(hist[2], lo[2], hi[2]),
+        ];
+    }
+    // Neighborhood mean / population variance.
+    let mut mu = [0.0f64; 3];
+    let mut m2 = [0.0f64; 3];
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let c = current
+                .get_clamped(x as i32 + dx, y as i32 + dy);
+            let mut k = 0usize;
+            while k < 3 {
+                mu[k] += c[k];
+                m2[k] += c[k] * c[k];
+                k += 1;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let mut vlo = [0.0f64; 3];
+    let mut vhi = [0.0f64; 3];
+    let mut k = 0usize;
+    while k < 3 {
+        mu[k] /= 9.0;
+        let var = (m2[k] / 9.0 - mu[k] * mu[k]).max(0.0);
+        let half = p.variance_gamma * var.sqrt();
+        vlo[k] = (mu[k] - half).max(lo[k]);
+        vhi[k] = (mu[k] + half).min(hi[k]);
+        k += 1;
+    }
+    // Segment clip toward mu: largest t in [0,1] with
+    // mu + t*(hist-mu) inside the AABB on all channels.
+    let mut t = 1.0f64;
+    let mut k = 0usize;
+    while k < 3 {
+        let d = hist[k] - mu[k];
+        if d > 0.0 && hist[k] > vhi[k] {
+            let tk = (vhi[k] - mu[k]) / d;
+            if tk < t {
+                t = tk;
+            }
+        } else if d < 0.0 && hist[k] < vlo[k] {
+            let tk = (vlo[k] - mu[k]) / d;
+            if tk < t {
+                t = tk;
+            }
+        }
+        k += 1;
+    }
+    if t < 0.0 {
+        t = 0.0;
+    }
+    [
+        mu[0] + t * (hist[0] - mu[0]),
+        mu[1] + t * (hist[1] - mu[1]),
+        mu[2] + t * (hist[2] - mu[2]),
+    ]
+}
+
+fn radical_inverse(mut index: u64, base: u64) -> f64 {
+    let mut f = 1.0f64;
+    let mut r = 0.0f64;
+    while index > 0 {
+        f /= base as f64;
+        r += f * (index % base) as f64;
+        index /= base;
+    }
+    r
+}
+
+/// Halton(2,3) camera jitter for frame `frame`
+/// (0-based; index frame+1, index 0 is the centre),
+/// each component in [-0.5, 0.5) pixels. Same
+/// sequence family as the film sample table
+/// (gbuffer_artifact::film_jitter_offsets routes it
+/// through film::pixel_jitter; here the raw offset
+/// for TAA: jitter moves only the current sample
+/// point, history reprojection follows unjittered
+/// velocity (zero for a static scene). Adding the
+/// jitter delta (either sign) to the history fetch
+/// resamples history on a random walk and diffuses
+/// thin features: measured MAE 0.026-0.043 vs
+/// unjittered 0.0023 in gpu_taa_deep, gated there
+/// as a negative control).
+pub fn halton_jitter(frame: u64) -> [f64; 2] {
+    let idx = frame + 1;
+    [
+        radical_inverse(idx, 2) - 0.5,
+        radical_inverse(idx, 3) - 0.5,
+    ]
+}
+
+fn check(cond: bool, msg: &'static str) -> PostResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+/// Deep-TAA analytic checks (variance clipping,
+/// Karis weighting, Halton jitter). GPU mirror is
+/// gpu_taa_deep; these pin the CPU semantics.
+pub fn run_taa_deep_checks() -> PostResult<usize> {
+    let mut n = 0usize;
+    // Halton: exact first values, range, mean ~0 over
+    // 64 frames, all distinct in x for first 16.
+    let j0 = halton_jitter(0);
+    let j1 = halton_jitter(1);
+    let mut mean = [0.0f64; 2];
+    let mut in_range = true;
+    let mut t = 0u64;
+    while t < 64 {
+        let j = halton_jitter(t);
+        mean[0] += j[0];
+        mean[1] += j[1];
+        in_range = in_range
+            && j[0] >= -0.5 && j[0] < 0.5
+            && j[1] >= -0.5 && j[1] < 0.5;
+        t += 1;
+    }
+    mean[0] /= 64.0;
+    mean[1] /= 64.0;
+    n += check(
+        j0[0] == 0.0
+            && (j0[1] + 1.0 / 6.0).abs() < 1.0e-12
+            && j1[0] == -0.25
+            && (j1[1] - 1.0 / 6.0).abs() < 1.0e-12
+            && in_range
+            && mean[0].abs() < 0.02
+            && mean[1].abs() < 0.02,
+        "taa halton jitter exact/range/mean")?;
+    // Variance vs box, lone bright neighbor: 3x3 of
+    // 0.2 with one 4.0 texel. Box admits stale history
+    // 2.0 verbatim; variance AABB (mu=0.622, sigma=
+    // 1.20, gamma=1 -> hi=1.82 intersect box) clips
+    // it below box, and gamma=0.5 far below.
+    let mut img = Image::filled(5, 5, [0.2, 0.2, 0.2])?;
+    img.set(3, 3, [4.0, 4.0, 4.0]);
+    let hist = [2.0, 2.0, 2.0];
+    let mut p = TaaExecParams::deep();
+    p.karis_weight = false;
+    let var1 = rectify_history(&img, 2, 2, hist, p);
+    p.variance_gamma = 0.5;
+    let var05 = rectify_history(&img, 2, 2, hist, p);
+    let mut pbox = TaaExecParams::defaults();
+    let boxed = rectify_history(&img, 2, 2, hist, pbox);
+    n += check(
+        boxed == hist
+            && var1[0] < 1.9 && var1[0] > 1.7
+            && var05[0] < var1[0] - 0.4
+            && var05[0] > 0.2,
+        "taa variance clip beats lone-bright box")?;
+    // Variance never looser than box + hue segment:
+    // saturated stale history against a gray
+    // neighborhood clips toward mu keeping channel
+    // order (r > g > b) and inside the box.
+    let gray = Image::filled(5, 5, [0.3, 0.3, 0.3])?;
+    let sat = rectify_history(
+        &gray, 2, 2, [3.0, 1.0, 0.0],
+        TaaExecParams::deep());
+    pbox.rectify = RectifyMode::Variance;
+    pbox.variance_gamma = 8.0;
+    let wide = rectify_history(&img, 2, 2, hist, pbox);
+    n += check(
+        sat[0] >= sat[1] && sat[1] >= sat[2]
+            && sat[0] <= 0.3 + 1.0e-9
+            && wide[0] <= 2.0 && wide[0] > 1.9,
+        "taa variance segment hue + gamma8~box")?;
+    // Karis firefly entry: settled history 0.2, one
+    // frame with a lum-64 pixel at centre. Plain EMA
+    // (alpha 0.1) pollutes centre to ~6.6; Karis
+    // keeps it near 0.2; next clean frame decays.
+    let (w, h) = (16u32, 16u32);
+    let clean = Image::filled(w, h, [0.2, 0.2, 0.2])?;
+    let mut fire = clean.clone();
+    fire.set(8, 8, [64.0, 64.0, 64.0]);
+    let motion0: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; (w * h) as usize];
+    let depth: Vec<f64> = vec![5.0; (w * h) as usize];
+    let run_fire = |p: TaaExecParams|
+        -> PostResult<(f64, f64, f64)> {
+        let mut hist = TaaHistory::new(w, h)?;
+        let mut t = 0u32;
+        while t < 12 {
+            hist.accumulate(&clean, &motion0, &depth, p)?;
+            t += 1;
+        }
+        let st = hist.accumulate(&fire, &motion0, &depth, p)?;
+        let peak = hist.image.get(8, 8)[0];
+        hist.accumulate(&clean, &motion0, &depth, p)?;
+        let after = hist.image.get(8, 8)[0];
+        Ok((peak, after, st.alpha_eff_mean))
+    };
+    let (peak_plain, _, _) =
+        run_fire(TaaExecParams::defaults())?;
+    let (peak_karis, after_karis, aeff) =
+        run_fire(TaaExecParams::deep())?;
+    n += check(
+        peak_plain > 4.0
+            && peak_karis < 0.6
+            && peak_karis < peak_plain * 0.1
+            && after_karis < peak_karis
+            && aeff < 0.1,
+        "taa karis firefly entry suppressed")?;
+    // Karis constant identity + sustained brightening
+    // still converges (monotone, reaches >90% of a
+    // 0.2 -> 1.0 step within 40 frames at alpha .1).
+    let mut hist = TaaHistory::new(w, h)?;
+    let p = TaaExecParams::deep();
+    let mut t = 0u32;
+    while t < 8 {
+        hist.accumulate(&clean, &motion0, &depth, p)?;
+        t += 1;
+    }
+    let ident = (hist.image.get(8, 8)[0] - 0.2).abs();
+    let bright = Image::filled(w, h, [1.0, 1.0, 1.0])?;
+    let mut prev = hist.image.get(8, 8)[0];
+    let mut monotone = true;
+    let mut t = 0u32;
+    while t < 40 {
+        hist.accumulate(&bright, &motion0, &depth, p)?;
+        let v = hist.image.get(8, 8)[0];
+        monotone = monotone && v >= prev - 1.0e-12;
+        prev = v;
+        t += 1;
+    }
+    n += check(
+        ident < 1.0e-12 && monotone && prev > 0.92,
+        "taa karis identity + sustained converge")?;
+    // Scene cut under variance: bright history, dark
+    // current rectifies in one frame like box; clamp
+    // off ghosts (negative probe, deep params).
+    let dark = Image::filled(w, h, [0.1, 0.1, 0.1])?;
+    let cut_run = |p: TaaExecParams| -> PostResult<f64> {
+        let mut hist = TaaHistory::new(w, h)?;
+        hist.image = Image::filled(w, h, [2.5, 2.5, 2.5])?;
+        hist.depth = depth.clone();
+        hist.frames = 9;
+        hist.valid = true;
+        hist.accumulate(&dark, &motion0, &depth, p)?;
+        Ok(hist.image.get(8, 8)[0])
+    };
+    let mut p_off = TaaExecParams::deep();
+    p_off.clamp_history = false;
+    n += check(
+        cut_run(TaaExecParams::deep())? < 0.11
+            // clamp-off ghost ~1.87 (Karis weighting
+            // alone dampens it from 2.26, clamp is
+            // what actually rectifies the cut)
+            && cut_run(p_off)? > 1.8,
+        "taa variance cut rectify / clamp-off ghost")?;
+    // Catmull-Rom: weights sum 1, exact at t=0
+    // (identity fetch), constant image invariant at
+    // any offset, negative outer lobes present.
+    let w05 = catmull_rom_weights(0.5);
+    let const_img = Image::filled(8, 8, [0.4, 0.3, 0.2])?;
+    let fetched = sample_history(
+        &const_img, 3.37, 4.73, HistoryFilter::CatmullRom);
+    let ident_fetch = sample_history(
+        &img, 2.0, 2.0, HistoryFilter::CatmullRom);
+    n += check(
+        (w05[0] + w05[1] + w05[2] + w05[3] - 1.0).abs()
+            < 1.0e-12
+            && w05[0] < 0.0 && w05[3] < 0.0
+            && (fetched[0] - 0.4).abs() < 1.0e-12
+            && ident_fetch == img.get(2, 2),
+        "taa catmull-rom weights/identity/constant")?;
+    // Invalid gamma loud.
+    let mut bad = TaaExecParams::deep();
+    bad.variance_gamma = 0.0;
+    let mut bad2 = TaaExecParams::deep();
+    bad2.variance_gamma = f64::NAN;
+    n += check(
+        bad.validate().is_err()
+            && bad2.validate().is_err()
+            && TaaExecParams::deep().validate().is_ok(),
+        "taa variance gamma invalid loud")?;
+    Ok(n)
 }

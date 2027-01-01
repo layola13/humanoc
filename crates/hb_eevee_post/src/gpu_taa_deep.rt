@@ -1,0 +1,628 @@
+// Deep TAA GPU probe (line6): Halton camera jitter
+// + true multi-frame history execution. Unlike the
+// welcome chain (bilinear-resampled jitter over a
+// traced frame, renderer jittered color BLOCKED),
+// frames here are analytic point samples: frame t
+// samples the continuous scene at pixel+0.5+jitter_t
+// (Halton(2,3), exec_taa::halton_jitter), exactly
+// what a jittered renderer prepass would produce
+// for this scene; history reprojection follows
+// unjittered velocity (jitter moves only the
+// current sample point; adding jitter phase to
+// the fetch diffuses thin features, negative
+// control arm). Reference is an
+// 8x8 supersample of the same scene (the converged
+// answer TAA approximates). Arms: box clamp (legacy
+// default), variance clipping, variance+Karis with
+// bilinear fetch, deep (+Catmull-Rom fetch for
+// fractional-velocity reprojection), jitter-phase
+// negative control (fetch offset by jitter delta:
+// random-walk resampling diffuses thin features,
+// measured 11x MAE), and a moving arm (true
+// unjittered-velocity reprojection vs zero-motion
+// ghosting control). CPU vs GPU fragment pass
+// (TAA_FRAGMENT_GLSL deep uniforms, history
+// ping-pong resident on SwiftShader) on the deep
+// arm; firefly arm: settled history + one lum-64
+// pixel frame, plain EMA vs deep peak pollution.
+// Renderer jittered color / velocity prepass for
+// real scenes stay BLOCKED (docs/EEVEE_POST_EXEC.md);
+// this probe proves the history mechanism, not a
+// renderer wiring. Frames build/ only; bob traced
+// sole acceptance.
+
+use crate::exec_taa::{
+    halton_jitter, HistoryFilter, RectifyMode,
+    TaaExecParams, TaaHistory,
+};
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu, FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{
+    image_of_gpu, mae_max_rgb, rgba_of, Checks,
+};
+use crate::image::{mean_abs_error, Image};
+use crate::params::PostResult;
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+/// Continuous analytic scene at pixel-space point
+/// (x, y) of a w x h frame: gradient ground,
+/// diagonal hard edge, teal disc, thin-stripe
+/// aliasing band, HDR bright disc (lum ~3).
+fn scene_at(x: f64, y: f64, w: f64, h: f64) -> [f64; 3] {
+    let u = x / w;
+    let v = y / h;
+    let mut col = [0.08 + 0.10 * u, 0.10 + 0.08 * v, 0.16];
+    // Diagonal edge.
+    let d = (x - 0.55 * w) + 0.8 * (y - 0.5 * h);
+    if d > 0.0 {
+        col = [0.85, 0.42, 0.16];
+    }
+    // Teal disc.
+    let dx = x - 0.32 * w;
+    let dy = y - 0.45 * h;
+    let r = 0.20 * h;
+    if dx * dx + dy * dy < r * r {
+        col = [0.12, 0.72, 0.62];
+    }
+    // Thin stripes (10px period) lower band.
+    // (6px period measured pathological: every 3x3
+    // neighborhood straddles both colors, rectifi-
+    // cation box is full-range and iterated
+    // reprojection diffusion washes stripes to gray
+    // regardless of filter; 10px lets interior
+    // neighborhoods clamp-restore contrast.)
+    if y > 0.72 * h {
+        let phase = (x / 10.0).fract();
+        col = if phase < 0.5 {
+            [0.90, 0.88, 0.80]
+        } else {
+            [0.10, 0.10, 0.12]
+        };
+    }
+    // HDR bright disc.
+    let bx = x - 0.78 * w;
+    let by = y - 0.25 * h;
+    if bx * bx + by * by < 49.0 {
+        col = [3.0, 2.9, 2.7];
+    }
+    col
+}
+
+/// Point-sampled jittered frame t.
+fn jittered_frame(
+    w: u32,
+    h: u32,
+    t: u64,
+    shift_x: f64,
+) -> PostResult<Image> {
+    let j = halton_jitter(t);
+    let mut img = Image::new(w, h)?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            img.set(
+                x,
+                y,
+                scene_at(
+                    x as f64 + 0.5 + j[0] - shift_x,
+                    y as f64 + 0.5 + j[1],
+                    w as f64,
+                    h as f64,
+                ),
+            );
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+/// 8x8 supersampled reference (converged truth).
+fn reference_frame(
+    w: u32,
+    h: u32,
+    shift_x: f64,
+) -> PostResult<Image> {
+    let mut img = Image::new(w, h)?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let mut acc = [0.0f64; 3];
+            let mut sy = 0u32;
+            while sy < 8 {
+                let mut sx = 0u32;
+                while sx < 8 {
+                    let c = scene_at(
+                        x as f64
+                            + (sx as f64 + 0.5) / 8.0
+                            - shift_x,
+                        y as f64
+                            + (sy as f64 + 0.5) / 8.0,
+                        w as f64,
+                        h as f64,
+                    );
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            img.set(
+                x,
+                y,
+                [acc[0] / 64.0, acc[1] / 64.0, acc[2] / 64.0],
+            );
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+fn taa_deep_uniform(
+    w: u32,
+    h: u32,
+    alpha: f64,
+    p: TaaExecParams,
+) -> [f32; 12] {
+    [
+        w as f32,
+        h as f32,
+        alpha as f32,
+        if p.clamp_history { 1.0 } else { 0.0 },
+        p.depth_tolerance as f32,
+        if p.rectify == RectifyMode::Variance {
+            1.0
+        } else {
+            0.0
+        },
+        p.variance_gamma as f32,
+        if p.karis_weight { 1.0 } else { 0.0 },
+        if p.history_filter == HistoryFilter::CatmullRom {
+            1.0
+        } else {
+            0.0
+        },
+        0.0,
+        0.0,
+        0.0,
+    ]
+}
+
+/// CPU arm: accumulate `frames` jittered frames
+/// translating at vx px/frame; motion is unjittered
+/// velocity (-vx) unless jitter_phase (negative
+/// control) or use_motion=false (ghosting control).
+/// Returns (final image, clamped last frame).
+fn cpu_arm(
+    w: u32,
+    h: u32,
+    frames: u64,
+    p: TaaExecParams,
+    use_motion: bool,
+    vx: f64,
+    jitter_phase: bool,
+) -> Result<(Image, u64), GpuOutcome> {
+    let depth: Vec<f64> = vec![5.0; (w * h) as usize];
+    let mut hist = post(TaaHistory::new(w, h))?;
+    let mut clamped_last = 0u64;
+    let mut t = 0u64;
+    while t < frames {
+        let frame = post(jittered_frame(
+            w, h, t, vx * t as f64))?;
+        let mv = if use_motion && t > 0 {
+            let jc = halton_jitter(t);
+            let jp = halton_jitter(t - 1);
+            if jitter_phase {
+                [-vx + jp[0] - jc[0], jp[1] - jc[1]]
+            } else {
+                // Unjittered velocity: jitter moves
+                // only the current sample point;
+                // history fetch follows true motion.
+                // Adding jitter phase resamples
+                // history on a random walk and
+                // diffuses thin features (negative
+                // control arm, measured >10x MAE).
+                [-vx, 0.0]
+            }
+        } else {
+            [0.0, 0.0]
+        };
+        let motion: Vec<[f64; 2]> =
+            vec![mv; (w * h) as usize];
+        let st = post(hist.accumulate(
+            &frame, &motion, &depth, p))?;
+        clamped_last = st.clamped_pixels;
+        t += 1;
+    }
+    Ok((hist.image.clone(), clamped_last))
+}
+
+/// GPU arm mirroring cpu_arm (history ping-pong
+/// resident; current + motion/depth re-uploaded).
+fn gpu_arm(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    w: u32,
+    h: u32,
+    frames: u64,
+    p: TaaExecParams,
+) -> Result<Image, GpuOutcome> {
+    let frame0 = post(jittered_frame(w, h, 0, 0.0))?;
+    let current_img = gpu.upload_image(
+        FORMAT_RGBA16F,
+        w,
+        h,
+        &rgba16f_bytes(&rgba_of(&frame0, 1.0))[..],
+        "taa-deep current",
+    )?;
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F,
+        w,
+        h,
+        &rgba16f_bytes(&rgba_of(&frame0, 5.0))[..],
+        "taa-deep history seed",
+    )?;
+    let mut md: Vec<[f64; 4]> =
+        vec![[0.0, 0.0, 5.0, 0.0]; (w * h) as usize];
+    let motion_img = gpu.upload_image(
+        FORMAT_RGBA16F,
+        w,
+        h,
+        &rgba16f_bytes(&md[..])[..],
+        "taa-deep motion/depth",
+    )?;
+    let mut out_a = gpu.create_output(w, h, "taa-deep a")?;
+    let mut out_b = gpu.create_output(w, h, "taa-deep b")?;
+    let mut pixels: Vec<[f32; 4]> = Vec::new();
+    let mut t = 1u64;
+    while t < frames {
+        let frame = post(jittered_frame(w, h, t, 0.0))?;
+        gpu.rewrite_image(
+            &current_img,
+            &rgba16f_bytes(&rgba_of(&frame, 1.0))[..],
+            "taa-deep current rewrite",
+        )?;
+        let mut i = 0usize;
+        while i < md.len() {
+            // Unjittered velocity (static scene).
+            md[i] = [0.0, 0.0, 5.0, 0.0];
+            i += 1;
+        }
+        gpu.rewrite_image(
+            &motion_img,
+            &rgba16f_bytes(&md[..])[..],
+            "taa-deep motion rewrite",
+        )?;
+        let running = 1.0 / (t as f64 + 1.0);
+        let alpha = if running > p.min_alpha {
+            running
+        } else {
+            p.min_alpha
+        };
+        let uniform = taa_deep_uniform(w, h, alpha, p);
+        let last = t + 1 == frames;
+        let got = if t == 1 {
+            gpu.run_pass(
+                words,
+                uniform,
+                &[&current_img, &history_img, &motion_img],
+                &mut out_a,
+                last,
+                "taa-deep accumulate",
+            )?
+        } else if t % 2 == 0 {
+            gpu.run_pass(
+                words,
+                uniform,
+                &[&current_img, &out_a, &motion_img],
+                &mut out_b,
+                last,
+                "taa-deep accumulate",
+            )?
+        } else {
+            gpu.run_pass(
+                words,
+                uniform,
+                &[&current_img, &out_b, &motion_img],
+                &mut out_a,
+                last,
+                "taa-deep accumulate",
+            )?
+        };
+        if let Some(px) = got {
+            pixels = px;
+        }
+        t += 1;
+    }
+    gpu.destroy_image(&current_img);
+    gpu.destroy_image(&history_img);
+    gpu.destroy_image(&motion_img);
+    gpu.destroy_image(&out_a);
+    gpu.destroy_image(&out_b);
+    if pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "taa-deep readback missing",
+        )));
+    }
+    post(image_of_gpu(&pixels, w, h))
+}
+
+pub fn run_taa_deep(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (160u32, 90u32);
+    let frames = 16u64;
+    let reference = post(reference_frame(w, h, 0.0))?;
+    // Input quality: mean single jittered frame MAE
+    // vs reference + frame-to-frame shimmer.
+    let mut single_sum = 0.0f64;
+    let mut shimmer_sum = 0.0f64;
+    let mut prev: Option<Image> = None;
+    let mut t = 0u64;
+    while t < frames {
+        let f = post(jittered_frame(w, h, t, 0.0))?;
+        single_sum += post(mean_abs_error(&f, &reference))?;
+        if let Some(pf) = &prev {
+            shimmer_sum += post(mean_abs_error(&f, pf))?;
+        }
+        prev = Some(f);
+        t += 1;
+    }
+    let single_mae = single_sum / frames as f64;
+    let shimmer = shimmer_sum / (frames - 1) as f64;
+    // CPU arms.
+    let p_box = TaaExecParams::defaults();
+    let mut p_var = TaaExecParams::deep();
+    p_var.karis_weight = false;
+    let p_deep = TaaExecParams::deep();
+    let mut p_deep_bi = TaaExecParams::deep();
+    p_deep_bi.history_filter = HistoryFilter::Bilinear;
+    let (box_img, box_clamped) =
+        cpu_arm(w, h, frames, p_box, true, 0.0, false)?;
+    let (var_img, var_clamped) =
+        cpu_arm(w, h, frames, p_var, true, 0.0, false)?;
+    let (deep_img, deep_clamped) =
+        cpu_arm(w, h, frames, p_deep, true, 0.0, false)?;
+    let (phase_img, _) =
+        cpu_arm(w, h, frames, p_deep, true, 0.0, true)?;
+    let (deep_bi_img, _) =
+        cpu_arm(w, h, frames, p_deep_bi, true, 0.0, false)?;
+    // Moving scene: +1.25px/frame translation,
+    // 12 frames; reprojection vs zero-motion.
+    let vx = 1.25f64;
+    let mframes = 12u64;
+    let mref = post(reference_frame(
+        w, h, vx * (mframes - 1) as f64))?;
+    let (move_reproj, _) =
+        cpu_arm(w, h, mframes, p_deep, true, vx, false)?;
+    let (move_zero, _) =
+        cpu_arm(w, h, mframes, p_deep, false, vx, false)?;
+    let move_single = post(mean_abs_error(
+        &post(jittered_frame(
+            w, h, mframes - 1,
+            vx * (mframes - 1) as f64))?,
+        &mref))?;
+    let move_reproj_mae =
+        post(mean_abs_error(&move_reproj, &mref))?;
+    let move_zero_mae =
+        post(mean_abs_error(&move_zero, &mref))?;
+    let box_mae = post(mean_abs_error(&box_img, &reference))?;
+    let var_mae = post(mean_abs_error(&var_img, &reference))?;
+    let deep_mae =
+        post(mean_abs_error(&deep_img, &reference))?;
+    let phase_mae =
+        post(mean_abs_error(&phase_img, &reference))?;
+    let deep_bi_mae =
+        post(mean_abs_error(&deep_bi_img, &reference))?;
+    // GPU deep arm vs CPU deep.
+    let gpu_img = gpu_arm(gpu, words, w, h, frames, p_deep)?;
+    let gpu_mae = post(mean_abs_error(&gpu_img, &reference))?;
+    let mut gpu_px: Vec<[f32; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < gpu_img.pixels.len() {
+        let c = gpu_img.pixels[i];
+        gpu_px.push([c[0] as f32, c[1] as f32, c[2] as f32, 0.0]);
+        i += 1;
+    }
+    let (gpu_cpu_mae, gpu_cpu_max) =
+        mae_max_rgb(&gpu_px, &deep_img);
+    report.push_str(&format!(
+        "taa-deep {}f halton point-sampled {}x{} \
+         single_mae={:.6} shimmer={:.6} box={:.6} \
+         variance={:.6} deep_bilinear={:.6} \
+         deep_catmull={:.6} jitter-phase-ctl={:.6} \
+         gpu_deep={:.6} gpu-vs-cpu mae={:.6} \
+         max={:.6} clamped_last box={} var={} \
+         deep={} (ref=8x8 supersample; renderer \
+         jittered color BLOCKED)\n",
+        frames,
+        w,
+        h,
+        single_mae,
+        shimmer,
+        box_mae,
+        var_mae,
+        deep_bi_mae,
+        deep_mae,
+        phase_mae,
+        gpu_mae,
+        gpu_cpu_mae,
+        gpu_cpu_max,
+        box_clamped,
+        var_clamped,
+        deep_clamped
+    ));
+    report.push_str(&format!(
+        "taa-deep moving vx={:.2} {}f single={:.6} \
+         reproj={:.6} zero-motion={:.6} (true \
+         unjittered velocity; ghosting \
+         control)\n",
+        vx, mframes, move_single, move_reproj_mae,
+        move_zero_mae
+    ));
+    checks.check(
+        gpu_cpu_mae < 0.002 && gpu_cpu_max < 0.35,
+        "taa-deep gpu-vs-cpu MAE (max=HDR edge half/CR)",
+    );
+    checks.check(
+        deep_mae < single_mae * 0.6,
+        "taa-deep static converges vs single frame",
+    );
+    checks.check(
+        phase_mae > deep_mae * 4.0,
+        "taa jitter-phase reproj diffusion (neg ctl)",
+    );
+    checks.check(
+        deep_bi_mae < single_mae,
+        "taa deep-bilinear static arm converges",
+    );
+    checks.check(
+        move_reproj_mae < move_zero_mae * 0.6,
+        "taa moving reprojection beats zero-motion",
+    );
+    checks.check(
+        move_reproj_mae < move_single,
+        "taa moving reproj beats single frame",
+    );
+    // Variance tradeoff, registered: tighter AABB
+    // rejects some legitimate edge history on a
+    // static jitter sequence (var 0.0019 vs box
+    // 0.0012 measured), its win is stale-history
+    // rejection (CPU lone-bright/cut checks). Gate
+    // is bounded regression, not superiority here.
+    checks.check(
+        var_mae <= box_mae * 2.0
+            && var_mae < single_mae * 0.6,
+        "taa variance bounded tradeoff vs box",
+    );
+    checks.check(
+        gpu_mae < single_mae * 0.6,
+        "taa-deep gpu static converges vs reference",
+    );
+    // Firefly arm: settled reference history, one
+    // lum-64 pixel, then clean. Plain vs deep CPU;
+    // deep GPU mirror (seeded history upload).
+    let depth: Vec<f64> = vec![5.0; (w * h) as usize];
+    let motion0: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; (w * h) as usize];
+    let mut fire = reference.clone();
+    fire.set(40, 30, [64.0, 64.0, 64.0]);
+    let fire_cpu = |p: TaaExecParams|
+        -> Result<(f64, f64), GpuOutcome> {
+        let mut hist = post(TaaHistory::new(w, h))?;
+        let mut t = 0u32;
+        while t < 12 {
+            hist.accumulate(
+                &reference, &motion0, &depth, p)
+                .map_err(|e| {
+                    GpuOutcome::Err(String::from(e.msg))
+                })?;
+            t += 1;
+        }
+        hist.accumulate(&fire, &motion0, &depth, p)
+            .map_err(|e| GpuOutcome::Err(String::from(e.msg)))?;
+        let peak = hist.image.get(40, 30)[0];
+        hist.accumulate(&reference, &motion0, &depth, p)
+            .map_err(|e| GpuOutcome::Err(String::from(e.msg)))?;
+        Ok((peak, hist.image.get(40, 30)[0]))
+    };
+    let (peak_plain, _) = fire_cpu(p_box)?;
+    let (peak_deep, after_deep) = fire_cpu(p_deep)?;
+    // GPU: seed history = reference (depth in alpha),
+    // alpha 0.1 (settled EMA floor), firefly frame.
+    let current_img = gpu.upload_image(
+        FORMAT_RGBA16F,
+        w,
+        h,
+        &rgba16f_bytes(&rgba_of(&fire, 1.0))[..],
+        "taa-deep firefly current",
+    )?;
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F,
+        w,
+        h,
+        &rgba16f_bytes(&rgba_of(&reference, 5.0))[..],
+        "taa-deep firefly history",
+    )?;
+    let md: Vec<[f64; 4]> =
+        vec![[0.0, 0.0, 5.0, 0.0]; (w * h) as usize];
+    let motion_img = gpu.upload_image(
+        FORMAT_RGBA16F,
+        w,
+        h,
+        &rgba16f_bytes(&md[..])[..],
+        "taa-deep firefly motion",
+    )?;
+    let mut out = gpu.create_output(w, h, "taa-deep firefly")?;
+    let pixels = gpu
+        .run_pass(
+            words,
+            taa_deep_uniform(w, h, 0.1, p_deep),
+            &[&current_img, &history_img, &motion_img],
+            &mut out,
+            true,
+            "taa-deep firefly accumulate",
+        )?
+        .ok_or_else(|| {
+            GpuOutcome::Err(String::from(
+                "taa-deep firefly readback missing",
+            ))
+        })?;
+    let gpu_fire_img = post(image_of_gpu(&pixels, w, h))?;
+    let peak_gpu = gpu_fire_img.get(40, 30)[0];
+    gpu.destroy_image(&current_img);
+    gpu.destroy_image(&history_img);
+    gpu.destroy_image(&motion_img);
+    gpu.destroy_image(&out);
+    report.push_str(&format!(
+        "taa-deep firefly lum64 peak plain={:.4} \
+         deep={:.4} gpu_deep={:.4} after_clean={:.4} \
+         ref_px={:.4} suppression={:.3}\n",
+        peak_plain,
+        peak_deep,
+        peak_gpu,
+        after_deep,
+        reference.get(40, 30)[0],
+        peak_deep / peak_plain
+    ));
+    checks.check(
+        peak_plain > 4.0 && peak_deep < 0.6,
+        "taa-deep firefly peak suppressed (cpu)",
+    );
+    checks.check(
+        peak_gpu < 0.6
+            && (peak_gpu - peak_deep).abs() < 0.05,
+        "taa-deep firefly peak suppressed (gpu=cpu)",
+    );
+    checks.check(
+        after_deep < peak_deep,
+        "taa-deep firefly decays next clean frame",
+    );
+    // Evidence PPMs (build/ only).
+    let write = |img: &Image, name: &str|
+        -> Result<(), GpuOutcome> {
+        post(img.write_ppm(
+            format!("{}/{}", out_dir, name).as_str(),
+        ))
+    };
+    write(&reference, "eevee-post-gpu-taa-deep-ref.ppm")?;
+    write(&gpu_img, "eevee-post-gpu-taa-deep-output.ppm")?;
+    write(&deep_img, "eevee-post-gpu-taa-deep-cpu.ppm")?;
+    write(&box_img, "eevee-post-gpu-taa-deep-box.ppm")?;
+    Ok(())
+}

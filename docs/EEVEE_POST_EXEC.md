@@ -631,6 +631,77 @@ stats 不可解析 loud（进 checks）、错号
 PPM 不携带；AgX/Filmic scene-linear HDR
 链仍等 HDR 输入源。
 
+## Camera jitter + TAA history 真多帧深执行（2027-01-01）
+
+选 TAA 做深（anamorphic bloom 未做，登记残余）。
+三件机制入 `exec_taa`（默认全关：box clamp +
+bilinear fetch + plain EMA，既有链数字逐位不变，
+welcome film mae0.007501/ratio1.0180、HDR AgX
+0.029894/Filmic0.024409、bloom 非零门 glow0.006747
+与 bloom=0 对照 glow0 全不变）：
+
+- **Variance clipping**（Salvi 式公开技术、自有
+  代码）：3×3 邻域 μ±γσ（γ=1）AABB 与 min/max 盒
+  求交（永不宽于 box），历史沿朝向 μ 的线段裁剪
+  （保色相方向）。孤亮邻居场景 box 放行陈旧亮
+  历史 2.0 原样，variance 裁到 ~1.82（γ=0.5 更低，
+  CPU checks）。
+- **Karis 时域权重**：blend 权重带 1/(1+lum)，
+  单帧 firefly 以 ~1/65 权重进历史而非 alpha；
+  常数色精确恒等、持续变亮单调收敛（慢，登记）。
+- **Catmull-Rom history fetch**（可分离 4×4，
+  B=0 C=0.5 公开核）：分数速度重投影的平坦通带；
+  过冲由随后的 rectification 钳制。GPU shader
+  uniform u.b=(tol,rectify,gamma,karis)、u.c.x=
+  filter，零值 = legacy 旧形（SPIR-V taa
+  1600→3889w）。
+- **Halton(2,3) camera jitter**（`halton_jitter`）+
+  解析场景真点采样多帧（`gpu_taa_deep`：帧 t 在
+  pixel+0.5+jitter_t 点采样连续场景，非双线性
+  重采样；参考 = 8×8 超采样）。关键机理实测：
+  **velocity 必须 unjittered**——jitter 只移当前
+  采样点，历史按真速度重投影；把 jitter delta
+  （任一符号）加进 history fetch 会逐帧随机游走
+  重采样、细特征扩散洗灰（负对照臂 MAE 0.026428
+  vs unjittered deep 0.002305，11×，进 checks 门
+  >4×）。welcome 链重采样移位图模型下 curr−prev
+  自洽（内容对齐），与真点采样模型不同，两模型
+  分开登记、welcome 基线不动。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU；160×90，
+CPU selftest 200→208，GPU checks 150→161、draws
+260→276）：
+
+```
+taa-deep 16f halton point-sampled single_mae=0.005706 shimmer=0.006835 box=0.001180 variance=0.001925 deep_bilinear=0.002305 deep_catmull=0.002305 jitter-phase-ctl=0.026428 gpu_deep=0.002107 gpu-vs-cpu mae=0.000486 max=0.201871 clamped_last box=9832 var=9899 deep=4285
+taa-deep moving vx=1.25 12f single=0.015902 reproj=0.015027 zero-motion=0.026802
+taa-deep firefly lum64 peak plain=6.5080 deep=0.2926 gpu_deep=0.2927 after_clean=0.1200 suppression=0.045
+```
+
+判读如实：静态 jitter 序列 box 最优（0.001180，
+−79% vs 单帧），variance 略逊（0.001925，紧 AABB
+拒部分合法边缘历史——取舍登记，其收益在陈旧
+历史拒绝：孤亮邻居/cut 一帧 rectify，CPU checks；
+门为有界回归 ≤2×box 非优越性宣称）；deep
+（variance+Karis+CR）0.002305 仍 −60% vs 单帧，
+静态 CR 与 bilinear 同值（fetch 在整 texel，
+CR 只在分数速度时起作用，移动臂即此形）；
+移动场景真重投影 0.015027 < 单帧 0.015902 ≪
+零运动 ghost 0.026802（门 <60%）；firefly 峰
+6.508→0.293（抑制 0.045，GPU=CPU），次帧回
+参考值；gpu-vs-cpu MAE 0.000486（max 0.202 为
+HDR 盘边 half 量化+CR 过冲单像素，sanity 门
+0.35、MAE 为主判据）。clamped_last 高（box
+9832/14400）属实：jitter 帧邻域盒对累积均值
+在边缘处处咬合。证据 PPM taa-deep-{ref,output,
+cpu,box} 只进 build/。负向探针：jitter-phase
+扩散对照、clamp-off ghost、gamma 非法 loud、
+坏 ICD exit3、LDR 冒充 HDR 拒绝（既有 checks
+不变）。残余 BLOCKED：renderer jittered color
++ velocity prepass（真场景多帧仍无，welcome
+链仍重采样模拟、明说）、renderer HDR dump、
+anamorphic bloom 未做、OCIO LUT 不抄。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -650,8 +721,11 @@ PPM 不携带；AgX/Filmic scene-linear HDR
 - TAA/film：film 像素滤波权重已接（gpu_chain 累积段），
   但上游 overscan/scaling/panoramic 历史、cryptomatte、
   sample table GPU 权重（本面权重 CPU 表 + uniform）未接；
-  TAA 本面为邻域盒 clamp + EMA 的执行参考，film+TAA
-  串联双累积非上游单 film 双模式（见上节明说）。
+  TAA 本面为邻域盒/variance clamp + Karis 权重 +
+  Catmull-Rom fetch + EMA 的执行参考（上节），
+  film+TAA 串联双累积非上游单 film 双模式；
+  renderer jittered color/velocity prepass 未有，
+  anamorphic bloom 未做。
 - AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
   thickness 启发式未做；本面 cos 可见度近似。
 - GBuffer 已接真 deferred raster（上节），残余：
