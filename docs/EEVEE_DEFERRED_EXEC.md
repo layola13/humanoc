@@ -1320,3 +1320,74 @@ envAtlas 资产/firefly-Karis/anamorphic loud
 blocked、真 GPU 未验（SwiftShader 软件
 Vulkan），帧只进 build/ 不进 preview/台账，
 bob traced 唯一验收。
+
+## reflector env-spec 抑制轮（线 7，B excess 根因）
+
+诊断先行（同树 SwiftShader 软件 Vulkan 非真 GPU
+854×480，基线复现 all 70.08 vs bob traced 70.41
+（-0.5%），mean_rgb [68.5,71.2,63.8] B +3.7，MAE
+[26.67,27.75,27.59] 均值 27.34，三槽 byte
+reflection +5.84/env +2.71/bloom +1.38、线性
++0.0067/+0.0010/+0.0167 双口径全 >0）：B 过量是
+全图色相偏移（bg delta [-13.7,-6.5,+3.6]、covered
+[+0.9,+1.3,+3.8]、地板 y>360 [-1.8,+5.0,+8.5]），
+槽空间分解 env 槽在侧地板/远地板 B 重
+（r1c3 env-none [+6,+9,+10]、r3c0 [+4,+5,+5]）。
+机制缺陷：planar reflector 像素的 specular 反射
+已有 planar/SSR resolve 生产，env gross specular
+（sky/softbox lobe 经 DFG）仍全量叠加——同一
+反射能量双计，且 env sky/lobe 青色偏重，是侧
+地板 B 过量项。拒绝臂登记：SSR cone 改 GGX
+偏差形（r=focal*3.266*rough²*dist/z，地板
+27.5->6.3px）MAE 27.34->27.51、B +3.9，选中峰
+偏差真实存在，拒；fog glow 有限矩形 strata
+（sat 保留 s0.028 MAE 27.66 / s0.032 MAE 27.47；
+去 sat MAE 27.46、B +4.0）均不胜基线，拒；
+env spec 全抑制 env 槽 +2.71->-1.35 byte、all
+-5.8%，拒（env spec 承载 地板亮度）。
+
+本轮落地：`composite::env_layer_pixel` 新增
+reflector_mask，gross specular/coat 按
+PLANAR_GAIN 份额抑制（spec_keep =
+1-mask*PLANAR_GAIN，mask 与 planar layer 同式：
+worldZ smoothstep 0.01/0.06 × normal smoothstep
+0.85/0.98，env GLSL 同步；diffuse irradiance
+保留，planar 不带 diffuse IBL）。供资两项同轮
+factorial 定标：FOG_GLOW_STRENGTH 0.028->0.032
+（glow 落顶带不足区，单变量 MAE 27.33->27.11；
+planar gain 0.60 供资 MAE 27.71 拒、hemi
+replace 0.60 单供资 MAE 27.54 拒），
+ENV_HEMI_REPLACE 0.80->0.65（抑制后 env net
+linear -0.0005，0.65 恢复 +0.0002）。GPL/BSL
+一行不抄。
+
+ship 实测：all **69.85 vs bob traced 70.41
+（-0.8%）**，mean_rgb [68.4,70.9,63.3]（R
+-2.0/G -0.5/B +3.2，B +3.7->+3.2），MAE
+[26.81,27.76,27.27] 均值 27.34->27.28（B MAE
+27.59->27.27），none 61.85（glow 供资），三槽
+byte reflection **+5.63** / env **+1.27** /
+bloom **+1.34**、线性 +0.0065/+0.0002/+0.0167
+双口径全 >0 未修没，nonbg12 0.8281->0.8470 /
+nonbg24 0.6718->0.7071 向 bob（0.912/0.707），
+corner [51,70,74] vs bob [46,65,60]。不拿均值
+冒充空间收敛：bg B delta +3.6->+5.4（glow
+供资抬 bg，登记）、顶右 B +18.7、左地板
+planar 叠加与面板位置差跨线仍在。
+
+selftest 69（env reflector 断言：mask1 net =
+mask0 net - PLANAR_GAIN*DFG spec 精确差；
+env 期望值随 hemi replace 0.65 更新），320×180
+CPU exec 同轮绿（coverage 0.897、combine mean
+0.1524 不变）。负向探针：未知槽 ssao exit 1、
+坏 ICD exit 3 BLOCKED 且 welcome 帧 mtime 不变
+无假帧。
+
+残余（loud/简化登记）：bg/顶右 B（glow 供资
+副作用 + 面板位置差跨线）、侧地板 planar 叠加、
+SSR cone 选中峰偏差（GGX 偏差形已拒登记）、
+hemi spec 在 reflector 未抑制、coat 粗糙度
+0.1 命名默认、TAA/jitter/envAtlas 资产/
+firefly-Karis/anamorphic loud blocked、真 GPU
+未验（SwiftShader 软件 Vulkan），帧只进 build/
+不进 preview/台账，bob traced 唯一验收。
