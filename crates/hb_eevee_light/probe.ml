@@ -620,7 +620,7 @@ let () =
        && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
        && gv "cpu_ltc_specular_max_rel_err" <= 0.10
        && gv "cpu_ltc_specular_max_abs_err" <= 0.05
-       && gv "cpu_ltc_shape_rms1" <= 0.35 && gv "cpu_ltc_shape_max1" <= 3.0 && gv "cpu_ltc_shape_max0" >= 10.0 && gv "cpu_ltc_shape_rms2" <= 0.22 && gv "cpu_ltc_shape_max2" <= 2.05 && gv "cpu_ltc_shape_rms3" <= 0.16 && gv "cpu_ltc_shape_rms3" < gv "cpu_ltc_shape_rms2" && gv "cpu_ltc_shape_max3" <= 1.95 && gv "cpu_ltc_shape_min3" >= 0.5 && gv "cpu_ltc_shape_min2" >= 0.5 && gv "cpu_ltc_shape_rms4" <= 0.145 && gv "cpu_ltc_shape_rms4" < gv "cpu_ltc_shape_rms3" && gv "cpu_ltc_shape_max4" <= 1.6 && gv "cpu_ltc_shape_min4" >= 0.55
+       && gv "cpu_ltc_shape_rms1" <= 0.35 && gv "cpu_ltc_shape_max1" <= 3.0 && gv "cpu_ltc_shape_max0" >= 10.0 && gv "cpu_ltc_shape_rms2" <= 0.22 && gv "cpu_ltc_shape_max2" <= 2.05 && gv "cpu_ltc_shape_rms3" <= 0.16 && gv "cpu_ltc_shape_rms3" < gv "cpu_ltc_shape_rms2" && gv "cpu_ltc_shape_max3" <= 1.95 && gv "cpu_ltc_shape_min3" >= 0.5 && gv "cpu_ltc_shape_min2" >= 0.5 && gv "cpu_ltc_shape_rms4" <= 0.145 && gv "cpu_ltc_shape_rms4" < gv "cpu_ltc_shape_rms3" && gv "cpu_ltc_shape_max4" <= 1.6 && gv "cpu_ltc_shape_min4" >= 0.55 && gv "cpu_ltc_shape_rms5" <= 0.14 && gv "cpu_ltc_shape_rms5" < gv "cpu_ltc_shape_rms4" && gv "cpu_ltc_shape_max5" <= 1.56 && gv "cpu_ltc_shape_min5" >= 0.54
        && gv "cpu_ltc_streak" > 5.
        && abs_float (gv "cpu_ltc_streak" -. gv "cpu_ltc_streak_quadrature")
           <= 0.05 *. gv "cpu_ltc_streak_quadrature")
