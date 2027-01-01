@@ -635,3 +635,14 @@ examples/playcanvas_post_processing（room+statue
 相似度 88±5（36/26/26，低于 90 如实；门色偏
 饱和、窗偏亮蓝、两侧偏暗）登记
 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas catapult（2027-01-01 线5 第15例）：
+examples/playcanvas_catapult（catapult 真 GLB
+Shot t=0 skin 烘焙 + lumberjack VAT crowd 解码 +
+地形/树石/reticle 公式重建，2D HUD 排除），本地
+bob 854×480 traced spp8 单帧入
+png/playcanvas_catapult.png（verify ok 33 parts/
+2 lights，Extract 等价 ok 48 行）；150 帧交
+Action。相似度 82±5（34/24/24，低于 90 如实；
+树锥均匀、远山平棕、无光束）登记
+docs/SIMILARITY.md 非 bevy 节。

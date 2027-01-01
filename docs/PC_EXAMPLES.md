@@ -2,10 +2,10 @@
 
 ## 2027-01-01 复算（线8，tip `ed9e80a`，本节取代下文旧基线计数）
 
-当前树逐目录实点 `examples/playcanvas_*` 共 14 例，
-与下表已建行逐行对齐：**已建 14/20、未建 6/20**
+当前树逐目录实点 `examples/playcanvas_*` 共 15 例，
+与下表已建行逐行对齐：**已建 15/20、未建 5/20**
 （ambient-occlusion/dynamic-sky/
-catapult/ocean-assault/splash-one/villa-sales）。
+ocean-assault/splash-one/villa-sales）。
 分数逐例（bob traced 对照上游 thumbnail，±5 目检
 估计不硬报；与 SIMILARITY.md 对应行逐行对齐）：
 
@@ -25,9 +25,10 @@ catapult/ocean-assault/splash-one/villa-sales）。
 | hdr | 90 恰线±5（36/28/26） | 恰线不硬报达标 |
 | depth-of-field | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | post-processing | 88±5（36/26/26） | 未达 90 如实（线4第14例） |
+| catapult | 82±5（34/24/24） | 未达 90 如实（线5第15例） |
 
 恰 90 共 11 例 ±5 不硬报达标/不硬报 >90；
-depth-of-field 线3攻90 88→90 恰线±5。14 例
+depth-of-field 线3攻90 88→90 恰线±5。15 例
 preview/png/ 图均在仓（逐文件实点）；
 local-lights 图在仓但 preview/README.md 画廊行
 仍缺失（grep 0 行），登记残余待协调者/画廊线补，
@@ -86,22 +87,22 @@ preview/台账/相似度。
 | camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，线5 攻90轮2 90 恰线±5） |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表，91±5） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
-| demos/catapult | 4 | 2539 | — | 未映射（物理/VAT 面 blocked） |
+| demos/catapult | 4 | 2539 | examples/playcanvas_catapult | 已建例（下表，线5第15例，82±5 未达90） |
 | demos/ocean-assault | 6 | 1905 | — | 未映射（音频/游戏逻辑面） |
 | demos/splash-one | 9 | 13258 | — | 未映射（地形/音频/HUD 面） |
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 14/20（welcome/car/shafts/anti-aliasing/taa/
+已建例 15/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights/ink-outline/
 auto-exposure/lens-flare/custom-compose-shader/hdr/
-depth-of-field/post-processing），未建 6/20。
+depth-of-field/post-processing/catapult），未建 5/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
 109/ink-outline 23/auto-exposure 25/lens-flare 61/
-custom-compose-shader 64/hdr 64/depth-of-field 67/post-processing 39
+custom-compose-shader 64/hdr 64/depth-of-field 67/post-processing 39/catapult 48
 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
@@ -568,14 +569,58 @@ traced spp8 preview 入 preview/png/ verify ok
 输入、orb 轨道动画、2D 文字 blocked。150 帧
 交 Action。
 
+## catapult（demos/catapult → examples/playcanvas_catapult）
+
+上游：example.mjs+controls.jsx 2539 行。humanoc：
+main.rt 547 + gen.ml 832 + bake_catapult.ml 477 +
+.humanoc 99 行（线5 第15例，2027-01-01；选例理由：
+优先 demos 未建，villa-sales 为 GSplat .sog bob
+拒载，故选 catapult 真 GLB+VAT）。资产真载：
+catapult.glb（4233364B md5 2cac2308…，40 节点/
+3 skinned 网格/3 材质/7 webp，EXT_texture_webp
+required）+ lumberjack.vat（2202456B md5
+ea3330f8…，PVAT 3068 顶点/77 帧 Walk），pinned
+fetch 不进仓。
+
+映射/残余：catapult Shot clip t=0 离线 skin
+（JOINTS/WEIGHTS+IBM）+ 实体变换（pos (0,14,2)/
+scale 0.026/yaw166 aimYaw14）烘焙、webp→PNG 真
+像素；crowd VAT quant16 vertex-major 解码
+（pos+oct normal）5 阵型×30 静态 Walk 帧；地形
+terrainHeight 公式原样（232×170）+ 520 树/石
+（seeded LCG 替 Math.random 登记）+ 预测弧/
+blast 环 r18/impact 环 r2.2 emissive 管；
+bob part 路径忽略 baseColorTexture（隔离探针证：
+纹理地形/backdrop 渲白），地形 palette 量化 12
+factor 色桶、backdrop 12 emissive 色带+sunglow、
+crowd/catapult factor 色（纹理保留）。线5 真接
+hb_pc_*：PcApp 七系统（Render/Camera/Light/
+Script/Anim/Screen/Element 上游原样）+ typed
+camera/light/render/script 行 + Anim/Screen/
+Element presence（HUD 2D 不渲染）+ 两资产登记/
+ListLoader 停 Loading + webp required BobBlocked
+loud 探针/specular Supported + LightingParams
+PCF3 atlas 2048 + CameraFrame Neutral/sharpness
+0.4/bloom0.07 blur4/volumetric fog 全参声明+链序
+探针，共享 World matched=36/foreign=3、probes=15、
+Extract 等价 48 行，bob traced spp8 preview 入
+preview/png/ verify ok 33 parts/2 lights，相似度
+82±5 估（34/24/24，低于 90 如实；树锥均匀密、
+远山平棕、无光束/长影、palette 斑块）。残余：
+游戏循环/输入/瞄准/发射/爆炸、crowd 行军动画、
+火球飞行+omni、DynamicSky IBL、fog raymarch
+执行 blocked；build_example/gallery/traced 注册
+待协调者整合（本线只改新例+preview+台账行）。
+150 帧交 Action。
+
 ## 残余
 
-- 6/20 未建（ambient-occlusion Draco 拒载、
-  dynamic-sky/catapult/
+- 5/20 未建（ambient-occlusion Draco 拒载、
+  dynamic-sky/
   ocean-assault/splash-one/villa-sales）；
   其余例多有形态子面但无独立例与对照帧，
   不计完成。
-- 已建未达 90：post-processing 88±5（线4第14例）；
+- 已建未达 90：post-processing 88±5（线4第14例）、catapult 82±5（线5第15例）；
   恰 90 十一例 ±5 不硬报达标/不硬报
   >90。local-lights
   的 preview/README.md 画廊行仍缺失，登记
