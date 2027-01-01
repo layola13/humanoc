@@ -26,22 +26,26 @@
 //     transparent do not add terms yet; emission and
 //     transparent really change the emitted interface.
 //
-// Lowering through hb_pc_spirv is NOT wired in-crate:
-// tools/build.ml registers this crate core/std only,
-// and adding the hb_pc_spirv dependency is a
-// coordinator/build change outside this line's paths.
-// The emitted text is gate-checked out-of-crate
-// against hb_pc_spirv::lower_glsl_subset +
-// validate_module (ledger execution face); until the
-// dependency lands, lower_lit_fragment() below is the
-// loud blocked door, never a silent Ok.
+// Lowering is wired in-crate: tools/build.ml gives
+// this crate the hb_pc_spirv dependency, and
+// lower_lit_fragment() below really runs
+// hb_pc_spirv::lower_glsl_subset(Fragment) +
+// validate_module on the emitted text, cross-checking
+// the lowered interface against the emission shape
+// (mismatch is loud, never silently accepted).
+// SwiftShader vkCreateShaderModule loadability of the
+// resulting words is verified by probe.ml (generated
+// harness under build/, production Vulkan externs stay
+// in hb_gpu). Gate/module-load passing is NOT an
+// Eevee pass running: no frame, no preview, bob
+// traced remains the sole acceptance truth.
 
 use crate::variant::{
     select_variant, ShaderOptions, VariantError,
     CLOSURE_EMISSION, CLOSURE_TRANSPARENT, PASS_FORWARD,
 };
 
-#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+#[derive(Drop, Clone, Debug, PartialEq)]
 pub enum EmitError {
     // Options failed variant selection (invalid/missing/
     // drift); emission never bypasses selection.
@@ -49,10 +53,11 @@ pub enum EmitError {
     // Selected fine, but this pass has no lit-fragment
     // emission in the current subset. Carries the pass.
     UnsupportedPass(u8),
-    // In-crate SPIR-V lowering door: hb_pc_spirv is not
-    // a dependency of this crate yet (build.ml change
-    // owned by the coordinator). Loud, never faked.
-    LoweringNotWired,
+    // hb_pc_spirv lowering / structural validation /
+    // interface cross-check failed on the emitted text.
+    // Carries the lowering error message verbatim; loud,
+    // never a silent fallback module.
+    LoweringFailed(String),
 }
 
 impl EmitError {
@@ -63,10 +68,16 @@ impl EmitError {
                 "lit fragment emission is forward-pass \
                  only in this subset"
             }
-            EmitError::LoweringNotWired => {
-                "hb_pc_spirv lowering not wired in-crate \
-                 (build.ml dependency pending)"
+            EmitError::LoweringFailed(_) => {
+                "hb_pc_spirv lowering/validation failed \
+                 on emitted lit fragment"
             }
+        }
+    }
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            EmitError::LoweringFailed(m) => Some(m.as_str()),
+            _ => None,
         }
     }
 }
@@ -177,16 +188,78 @@ pub fn emit_lit_fragment(
     })
 }
 
-// The lowering door. Until tools/build.ml gives this
-// crate the hb_pc_spirv dependency, this stays loud
-// blocked; the gate evidence for the emitted text is
-// recorded in docs/EEVEE_LEDGER.md from an out-of-crate
-// harness, and is not claimed as in-crate execution.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct LoweredFragment {
+    pub key: u64,
+    pub words: Vec<u32>,
+    // Structural validator instruction count over words.
+    pub instructions: usize,
+    // Interface shape from the lowering itself (not
+    // echoed from the emission; cross-checked below).
+    pub inputs: usize,
+    pub outputs: usize,
+    pub auto_locations: usize,
+    pub uniform_blocks: usize,
+    pub samplers: usize,
+    // Loose uniforms declared by the emission; they land
+    // in the one synthesized std140 uniform block.
+    pub uniforms: usize,
+}
+
+// The lowering door, wired in-crate through the
+// hb_pc_spirv dependency in tools/build.ml: emit ->
+// lower_glsl_subset(Fragment) -> validate_module ->
+// interface cross-check. Any stage failing is loud
+// LoweringFailed carrying the lowering message; there
+// is no fallback module and no silent acceptance of an
+// interface that drifted from the emission.
 pub fn lower_lit_fragment(
     options: ShaderOptions,
-) -> Result<Vec<u32>, EmitError> {
-    let _emitted = emit_lit_fragment(options)?;
-    Err(EmitError::LoweringNotWired)
+) -> Result<LoweredFragment, EmitError> {
+    let emitted = emit_lit_fragment(options)?;
+    let lowered = hb_pc_spirv::lower_glsl_subset(
+        emitted.source.as_str(),
+        hb_pc_spirv::ShaderStage::Fragment,
+    )
+    .map_err(|e| EmitError::LoweringFailed(e.message))?;
+    let info = hb_pc_spirv::validate_module(&lowered.words[..])
+        .map_err(|e| EmitError::LoweringFailed(e.message))?;
+    if info.word_count != lowered.words.len()
+        || lowered.inputs != emitted.inputs
+        || lowered.outputs != emitted.outputs
+        || lowered.auto_locations != 0
+        || lowered.uniform_blocks.len() != 1
+        || !lowered.samplers.is_empty()
+        || info.entry_points.len() != 1
+        || info.entry_points[0].1 != "main"
+    {
+        return Err(EmitError::LoweringFailed(format!(
+            "interface drift: words {} vs {}, in {}/{}, \
+             out {}/{}, auto {}, uniform_blocks {}, \
+             samplers {}, entry_points {}",
+            info.word_count,
+            lowered.words.len(),
+            lowered.inputs,
+            emitted.inputs,
+            lowered.outputs,
+            emitted.outputs,
+            lowered.auto_locations,
+            lowered.uniform_blocks.len(),
+            lowered.samplers.len(),
+            info.entry_points.len(),
+        )));
+    }
+    Ok(LoweredFragment {
+        key: emitted.key,
+        words: lowered.words,
+        instructions: info.instruction_count,
+        inputs: lowered.inputs,
+        outputs: lowered.outputs,
+        auto_locations: lowered.auto_locations,
+        uniform_blocks: lowered.uniform_blocks.len(),
+        samplers: lowered.samplers.len(),
+        uniforms: emitted.uniforms,
+    })
 }
 
 // ---- selftest ----
@@ -288,7 +361,7 @@ pub fn selftest() -> Result<usize, &'static str> {
 
     // Negative probes: non-forward passes are loud
     // UnsupportedPass, missing/invalid options surface
-    // as Variant errors, lowering door is loud blocked.
+    // as Variant errors (also through the lowering door).
     for pass in [PASS_DEFERRED, PASS_SHADOW] {
         let mut o = forward(CLOSURE_DIFFUSE);
         o.pass = pass;
@@ -324,10 +397,81 @@ pub fn selftest() -> Result<usize, &'static str> {
         _ => return Err("invalid options surface"),
     }
     n += 1;
-    if lower_lit_fragment(forward(CLOSURE_DIFFUSE))
-        != Err(EmitError::LoweringNotWired)
+
+    // In-crate lowering really executes: base variant
+    // through hb_pc_spirv strict gate (lower + validate
+    // + interface cross-check). Word/instruction counts
+    // pinned from the 2027-01-01 out-of-crate gate; if
+    // the lowering moves, this fails loud until the
+    // ledger is recounted. Deterministic: same options,
+    // same words.
+    let lowered = lower_lit_fragment(forward(
+        CLOSURE_DIFFUSE | CLOSURE_GLOSSY,
+    ))
+    .map_err(|_| "base lower")?;
+    if lowered.key != base.key
+        || lowered.words.len() != 706
+        || lowered.instructions != 157
+        || lowered.words[0] != 0x0723_0203
+        || lowered.inputs != 2
+        || lowered.outputs != 1
+        || lowered.auto_locations != 0
+        || lowered.uniform_blocks != 1
+        || lowered.samplers != 0
+        || lowered.uniforms != 7
     {
-        return Err("lowering door loud blocked");
+        return Err("base lower shape");
+    }
+    let lowered_again = lower_lit_fragment(forward(
+        CLOSURE_DIFFUSE | CLOSURE_GLOSSY,
+    ))
+    .map_err(|_| "base lower again")?;
+    if lowered_again != lowered {
+        return Err("lower deterministic");
+    }
+    n += 1;
+
+    // Rich (emission+transparent) and world variants
+    // lower too; the widened interface moves the module.
+    let rich_lowered = lower_lit_fragment(forward(
+        CLOSURE_DIFFUSE
+            | CLOSURE_GLOSSY
+            | CLOSURE_EMISSION
+            | CLOSURE_TRANSPARENT,
+    ))
+    .map_err(|_| "rich lower")?;
+    let mut world_opts = forward(CLOSURE_DIFFUSE);
+    world_opts.geometry = GEOM_WORLD;
+    let world_lowered =
+        lower_lit_fragment(world_opts).map_err(|_| "world lower")?;
+    if rich_lowered.words.len() != 769
+        || rich_lowered.instructions != 169
+        || rich_lowered.uniforms != 9
+        || rich_lowered.key != rich.key
+        || world_lowered.words.len() != 706
+        || world_lowered.instructions != 157
+        || world_lowered.key == lowered.key
+    {
+        return Err("rich/world lower shape");
+    }
+    n += 1;
+
+    // Negative probes through the lowering door: it
+    // never bypasses selection or the forward-only scope.
+    let mut o = forward(CLOSURE_DIFFUSE);
+    o.pass = PASS_DEFERRED;
+    if lower_lit_fragment(o)
+        != Err(EmitError::UnsupportedPass(PASS_DEFERRED))
+    {
+        return Err("lower non-forward loud");
+    }
+    let mut o = forward(CLOSURE_DIFFUSE);
+    o.pass = PASS_PREPASS_OVERLAP;
+    match lower_lit_fragment(o) {
+        Err(EmitError::Variant(VariantError::Missing {
+            ..
+        })) => {}
+        _ => return Err("lower missing surfaces"),
     }
     n += 1;
 

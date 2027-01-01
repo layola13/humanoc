@@ -14,7 +14,8 @@
 - 语义抄入：**0**（本线口径；他线 crate 进度各自台账，不在此代报）。
   登记 ≠ 抄入，抄入 ≠ 执行完成。未抄 0 ≠ 抄完。
 - 执行面（单独计数，不与抄入混算）：本线 variant 选择真执行 +
-  自有 GLSL lit fragment 发射 + 仓外 hb_pc_spirv 严格门 3/3
+  自有 GLSL lit fragment 发射 + 仓内 hb_pc_spirv 严格门 3/3 +
+  SwiftShader vkCreateShaderModule 3/3 与 pipeline link 3/3
   （见「执行面」节）。Eevee pass 真跑仍为 **0**：无帧、无预览、
   不进相似度/verify 台账；bob traced 仍是唯一验收真相。
 - 不给完成率百分比；各线独立计数，不跨线求和冒充进度。
@@ -159,7 +160,7 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
 
 1. **BSL body 未转写 134/134**：hb_eevee_shader 只登记名字/域/stage/行数/线；body() 一律 loud blocked（NotTranscribed/Unknown 区分），不返回空串、不程序化冒充。各线转写后逐个出清。
 2. **BSL 前端/编译面缺失**：BSL 是类 C++ shader 语言，靠 Blender gpu/draw 的 BSL 基础设施（create-info、转译）编译；该面在 eevee/ 之外未清点。BSL 外部 include gpu_* 196 + draw_* 70 条。无前端则任何 BSL 都不能真编译/真执行，chunk 转写完也不等于抄完。
-3. **GPU 执行未接**：无 Eevee pass 接 hb_gpu/bob 真跑；本机 SwiftShader 是软件 Vulkan（非真显卡），真 GPU 帧率/行为未验。执行帧不进 preview/相似度/verify。
+3. **GPU pass 执行未接**：无 Eevee pass 接 hb_gpu/bob 真跑、无帧产出；本线仅自有 lit fragment 的 SPIR-V 在 SwiftShader（软件 Vulkan，非真显卡）上 module 创建 + pipeline link 通过（见执行面节），真 GPU 帧率/行为未验。执行帧不进 preview/相似度/verify。
 4. **材质节点树编译依赖**：nodetree_* BSL 由 Blender 节点系统生成/驱动，节点图、closure 展开在 eevee/ 之外；只抄 eevee/ 内文件接不通材质。
 5. **LUT 数据表 55554 行**：eevee_lut.cc 是 LTC/sheen 等拟合数据表。GPL 数据整表搬入与许可红线冲突；重生成（bxdf_lut_gen/ltc 路径）或语义重拟合待决策，未决策前不搬、不计工作量。
 6. **GPL-2.0-or-later 许可**：上游全 GPL。逐字转写 body 会污染本仓许可；路线定为语义重实现（同 mpfb2 GPL 代码一行不抄先例）。若要改路线须用户决策。
@@ -167,12 +168,14 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
 8. **烘焙/缓存持久化**：lightcache、lightprobe sphere/volume bake 的落盘与资产 IO 未接；lookdev HDRI 等资产未克隆/未登记。
 9. **上游 test shader 无 harness**：eevee_test_* 5 文件 1061 行，上游 GPU test harness 不在本仓，登记不等于验过。
 10. **验收口径未定**：Eevee 例/预览/相似度标准未定（Bevy 90% 口径不自动套用）；定版前不报任何达标数。
-11. **in-crate SPIR-V lowering 未接线**：hb_eevee_shader 在
-    tools/build.ml 只登记 core/std 依赖，crate 内调用
-    hb_pc_spirv::lower_glsl_subset 需协调者改 build.ml 加依赖
-    （本线路径外）。在此之前 emit::lower_lit_fragment 一律
-    loud blocked（LoweringNotWired），不冒充已接；发射文本的
-    严格门证据是仓外 harness 实测（见执行面节），不是仓内执行。
+11. ~~**in-crate SPIR-V lowering 未接线**~~ **已出清
+    （2027-01-01 本轮）**：tools/build.ml 已给 hb_eevee_shader
+    加 hb_pc_spirv 依赖，emit::lower_lit_fragment 仓内真跑
+    lower_glsl_subset(Fragment) + validate_module + 接口交叉
+    核对（漂移 loud LoweringFailed），SwiftShader
+    vkCreateShaderModule/pipeline link 实测见执行面节。
+    出清的只是自有 lit fragment 的 lowering 接线；BSL body
+    （#1）、BSL 前端（#2）、GPU pass 执行（#3）仍 blocked。
     （原 #11「未接 hb_cli/build.ml」已由 f3788a5 接线出清：
     8 个 hb_eevee_* crate 注册 + hb_cli selftest 表。）
 
@@ -206,29 +209,57 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
   UnsupportedPass。emission/transparent closure 位真改变
   发射接口（uniform 7→9）与 body，key 随之移动；同 options
   同字节（确定性自测）。
-- **hb_pc_spirv 严格门（仓外 harness 实测）**：发射文本经
-  `lower_glsl_subset(Fragment)` + `validate_module`，
-  3/3 通过——forward-mesh-base 706 words/157 instr、
-  forward-mesh-emission+transparent 769 words/169 instr、
-  forward-world 706 words/157 instr；inputs=2/outputs=1/
-  auto_locations=0/uniform_blocks=1（loose uniforms 合成
-  std140 块）/samplers=0。门过 ≠ Eevee shader 已编译：
-  过的是自有最小 lit 文本，BSL 前端仍缺失（blocked #2），
-  in-crate lowering 未接线（blocked #11），GPU 执行未接
-  （blocked #3），body 仍 134/134 loud blocked（blocked #1）。
-- selftest 29 checks（registry 11 + variant 11 + emit 7），
-  `--unproved` + 预编译 std `.rti` 实跑通过；hb_cli 全量
-  构建复测待协调者（本线不改他线路径）。
+- **hb_pc_spirv 严格门（仓内真接线，2027-01-01 本轮）**：
+  tools/build.ml 给 hb_eevee_shader 加 hb_pc_spirv 依赖，
+  `emit::lower_lit_fragment` 仓内真跑
+  `lower_glsl_subset(Fragment)` + `validate_module` + 接口
+  交叉核对（inputs/outputs/auto_locations/uniform_blocks/
+  samplers/entry point 与发射形状对不上 loud
+  LoweringFailed），3/3 通过——forward-mesh-base
+  706 words/157 instr、forward-mesh-emission+transparent
+  769 words/169 instr、forward-world 706 words/157 instr；
+  inputs=2/outputs=1/auto_locations=0/uniform_blocks=1
+  （loose uniforms 合成 std140 块）/samplers=0，与此前
+  仓外 harness 数一致。word/instr 数 pin 在 emit selftest，
+  lowering 漂移即 loud 失败待台账重数。
+- **SwiftShader GPU 加载（probe.ml 实测）**：
+  `ocaml -I tools crates/hb_eevee_shader/probe.ml` 编译
+  standalone probe（`--unproved` + 预编译 std `.rti`，
+  hb_pc_spirv 真依赖 spec）→ selftest → 三 variant +
+  自有 vertex companion（173 words/43 instr，喂
+  vNormal/vWorldPos）lower 写 `build/eevee-shader-gpu/*.spv`
+  → 生成 C harness（build/ 内，生产 Vulkan extern 仍只在
+  hb_gpu）cc 链 libvulkan、VK_ICD_FILENAMES 钉
+  `/opt/meta-chromium/vk_swiftshader_icd.json` 实跑：
+  vkCreateShaderModule vertex + 3 fragment 全 -> 0，
+  vkCreateGraphicsPipelines（descriptor set 0 binding 0
+  uniform buffer/fragment stage + vertex 输入 vec3×2）
+  3/3 -> 0。负向探针：损坏 fragment（未知 opcode）在
+  module 创建阶段被驱动懒接受（-> 0，如实登记），
+  pipeline 创建阶段被拒（子进程信号 11，驱动对非法
+  SPIR-V 崩溃计拒绝，同 hb_pc_spirv probe 先例）。
+  SwiftShader 是软件 Vulkan、非真显卡；module/link 过
+  ≠ Eevee shader/pass 已跑：过的是自有最小 lit 文本，
+  BSL 前端仍缺失（blocked #2），GPU pass 执行未接
+  （blocked #3），body 仍 134/134 loud blocked
+  （blocked #1），无帧、无预览，bob traced 唯一验收。
+- selftest 31 checks（registry 11 + variant 11 + emit 9，
+  emit 新增真 lowering/确定性/负向探针），`--unproved` +
+  预编译 std `.rti` 实跑通过；hb_cli 全量构建
+  （`ocaml tools/build.ml hb_cli build/eevee-shader-gpu-hb_cli`）
+  + `selftest` 全绿实测（hb_eevee_shader: 31；该次构建含
+  他线未提交工作树文件，他线计数不代报）。
 
 ## 本线落地（线8）
 
 - `crates/hb_eevee_shader/`：Rattle 登记 crate（lib +
   registry_surface 59 / registry_light 46 / registry_effects 29
-  + variant + emit + selftest）。每行：name/domain/stage/lines/line。
-- selftest 29 checks（census 总数/stage 拆/线拆/唯一性/
+  + variant + emit + selftest + main/probe.ml GPU 加载探针）。
+  每行：name/domain/stage/lines/line。
+- selftest 31 checks（census 总数/stage 拆/线拆/唯一性/
   lookup 精确匹配/body 全量 loud blocked 负向探针 +
-  variant 全枚举/emit 负向探针），`--unproved` + 预编译
-  std `.rti` 实跑通过。
+  variant 全枚举/emit 真 lowering 与负向探针），
+  `--unproved` + 预编译 std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 
 ## 全量文件表（219，逐文件）
