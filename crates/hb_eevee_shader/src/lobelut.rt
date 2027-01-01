@@ -67,9 +67,27 @@
 // from the row (welcome rows carry coat
 // weight/roughness and no sheen or transmission
 // closure, so those weights bind 0 there --
-// registered, not invented). The lobe env term is
-// envSample * envIntensity * (sheenColor *
-// sheenWeight * sheenEnvE + coatWeight * coatE +
+// registered, not invented). Each lobe samples
+// envAtlas in its own direction at its own lod
+// (lobe_env_dirs_cpu / lobe_env_lods_cpu, GLSL
+// mirror): sheen is a broad retroreflective lobe,
+// so it reads the prefiltered env around the
+// normal (irradiance caliber, lod 2 + 2*roughness
+// -- even smooth sheen integrates a wide
+// hemisphere, never the mirror direction, which
+// at grazing view skims the horizon / dark ground
+// exactly where sheen E peaks); clearcoat reads
+// the reflection direction at coat roughness lod
+// (was the base roughness lod: a 0.1 coat over a
+// 0.25 base read an over-blurred env); transmission
+// reads the refracted direction refract(-v, n,
+// 1/1.5) at transmission roughness lod (light
+// arrives through the surface from the opposite
+// hemisphere; the old shared reflection sample
+// read the wrong side of the env entirely). The
+// lobe env term is envIntensity * (sheenSample *
+// sheenColor * sheenWeight * sheenEnvE +
+// coatSample * coatWeight * coatE + transSample *
 // albedo * transmissionWeight * transmissionE),
 // and the base env term is attenuated by
 // (1 - sheenWeight * sheenEnvE) *
@@ -86,8 +104,11 @@
 //
 // Residuals stay loud (blocked #12): eta^2
 // radiance factor + thickness/attenuation +
-// multi-scatter transmission, split-sum V = N
-// (no view-dependent lobe), planar pass, shadow
+// multi-scatter transmission, sheen normal-dir
+// lod mapping is an irradiance approximation (no
+// SH / Charlie-weighted env integral), split-sum
+// V = N (no view-dependent lobe), planar pass,
+// shadow
 // atlas/tilemap/VSM, direct-light sheen/coat/
 // transmission terms in this crate's frame (coat
 // direct is the frame's Blinn coatSpec; sheen /
@@ -393,19 +414,85 @@ pub fn sample_cpu(
     out
 }
 
+fn normalize3(d: [f32; 3]) -> [f32; 3] {
+    let len =
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len <= 0.0 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [d[0] / len, d[1] / len, d[2] / len]
+    }
+}
+
+// Per-lobe envAtlas sample directions [sheen,
+// coat, transmission] for unit n / v (module
+// header): sheen around the normal (broad
+// retroreflective lobe, irradiance caliber), coat
+// along the reflection direction, transmission
+// along the refracted direction at eta = 1/1.5
+// (entering the denser medium, so the GLSL
+// refract() k = 1 - eta^2 (1 - NoV^2) stays
+// positive and never returns the zero vector).
+// Head-on all three collapse to n / n / -n.
+pub fn lobe_env_dirs_cpu(
+    n: [f32; 3],
+    v: [f32; 3],
+) -> [[f32; 3]; 3] {
+    let n = normalize3(n);
+    let v = normalize3(v);
+    let ndv = n[0] * v[0] + n[1] * v[1] + n[2] * v[2];
+    let coat = [
+        2.0 * ndv * n[0] - v[0],
+        2.0 * ndv * n[1] - v[1],
+        2.0 * ndv * n[2] - v[2],
+    ];
+    let eta = 1.0 / 1.5;
+    let k = (1.0 - eta * eta * (1.0 - ndv * ndv)).max(0.0);
+    let c = eta * ndv - k.sqrt();
+    let trans = [
+        c * n[0] - eta * v[0],
+        c * n[1] - eta * v[1],
+        c * n[2] - eta * v[2],
+    ];
+    [n, normalize3(coat), normalize3(trans)]
+}
+
+// Per-lobe envAtlas lods [sheen, coat,
+// transmission] on the 5-level GGX-prefiltered
+// atlas (lod = roughness * 4, level roughness
+// lod/4): coat / transmission read their own
+// roughness; sheen reads 2 + 2*roughness (lod 2
+// even at roughness 0 -- the Charlie lobe
+// integrates a wide hemisphere, registered
+// irradiance approximation, no SH integral).
+pub fn lobe_env_lods_cpu(
+    params: [f32; 4],
+    trans_params: [f32; 4],
+) -> [f32; 3] {
+    [
+        2.0 + 2.0 * clamp01(params[1]),
+        4.0 * clamp01(params[3]),
+        4.0 * clamp01(trans_params[1]),
+    ]
+}
+
 // CPU mirror of the fragment lobe term: base env
 // term attenuated by layer nesting plus the lobe
-// env response. params = (sheenWeight,
-// sheenRoughness, coatWeight, coatRoughness),
-// trans_params = (transmissionWeight,
-// transmissionRoughness, 0, 0), albedo tints the
-// transmission term; sheen_env_e / coat_e /
-// trans_e are the sampled albedos at the three
-// roughnesses. Zero weights return the base term
-// exactly.
+// env response. env_samples are the per-lobe
+// envAtlas samples [sheen, coat, transmission]
+// (lobe_env_dirs_cpu / lobe_env_lods_cpu); under a
+// constant environment all three are equal and the
+// term is exactly the old shared-sample form.
+// params = (sheenWeight, sheenRoughness,
+// coatWeight, coatRoughness), trans_params =
+// (transmissionWeight, transmissionRoughness, 0,
+// 0), albedo tints the transmission term;
+// sheen_env_e / coat_e / trans_e are the sampled
+// albedos at the three roughnesses. Zero weights
+// return the base term exactly.
 pub fn lobe_env_term_cpu(
     base_env_term: [f32; 3],
-    env_sample: [f32; 3],
+    env_samples: [[f32; 3]; 3],
     env_intensity: f32,
     params: [f32; 4],
     sheen_color: [f32; 3],
@@ -424,25 +511,56 @@ pub fn lobe_env_term_cpu(
     let mut out = [0.0f32; 3];
     for k in 0..3 {
         out[k] = base_env_term[k] * nest
-            + env_sample[k]
-                * env_intensity
-                * (sheen_color[k] * sheen_w * sheen_env_e
-                    + coat_w * coat_e
-                    + albedo[k] * trans_w * trans_e);
+            + env_intensity
+                * (env_samples[0][k]
+                    * sheen_color[k]
+                    * sheen_w
+                    * sheen_env_e
+                    + env_samples[1][k] * coat_w * coat_e
+                    + env_samples[2][k]
+                        * albedo[k]
+                        * trans_w
+                        * trans_e);
     }
     out
 }
 
+// Octahedral encode lines for one direction
+// variable, same form as crate::brdflut's env
+// encode (folded lower hemisphere, epsilon sign
+// at the pole), emitted under a lobe prefix.
+fn octa_encode_glsl(dir: &str, prefix: &str) -> String {
+    format!(
+        "    float {p}Denom = abs({d}.x) + \
+         abs({d}.y) + abs({d}.z);\n\
+         \x20   vec2 {p}P = {d}.xy / \
+         max({p}Denom, 0.001);\n\
+         \x20   vec2 {p}Fold = (vec2(1.0) - \
+         abs({p}P.yx)) * sign({p}P + vec2(0.0001));\n\
+         \x20   float {p}FoldF = 1.0 - \
+         step(0.0, {d}.z);\n\
+         \x20   {p}P = mix({p}P, {p}Fold, {p}FoldF);\n\
+         \x20   vec2 {p}Uv = {p}P * 0.5 + 0.5;\n",
+        d = dir,
+        p = prefix
+    )
+}
+
 // GLSL lobe term for crate::channels' prelude:
-// requires n, v, envSample, envIntensity, envTerm
-// and the lobeLut sampler + lobeParams/sheenColor/
+// requires n, v, envUv (reflection-direction
+// octahedral uv from crate::brdflut's env term),
+// envIntensity, envTerm and the envAtlas/lobeLut
+// samplers + lobeParams/sheenColor/
 // transmissionParams uniforms in scope; albedo is
 // the caller's albedo expression (transmission
-// tint). Rewrites envTerm in place (nesting
-// attenuation + lobe response), same formula as
-// lobe_env_term_cpu.
+// tint). Each lobe samples envAtlas in its own
+// direction at its own lod (lobe_env_dirs_cpu /
+// lobe_env_lods_cpu mirror). Rewrites envTerm in
+// place (nesting attenuation + lobe response),
+// same formula as lobe_env_term_cpu.
 pub fn lobe_term_glsl(albedo: &str) -> String {
-    format!(
+    let mut s = String::new();
+    s.push_str(
         "    float lobeNdv = clamp(dot(n, v), 0.0, 1.0);\n\
          \x20   vec2 lobeUvS = vec2((sqrt(lobeNdv) * 16.0 \
          + 0.5) / 17.0, (sqrt(clamp(lobeParams.y, 0.0, \
@@ -458,21 +576,49 @@ pub fn lobe_term_glsl(albedo: &str) -> String {
          \x20   float lobeCoatE = texture(lobeLut, \
          lobeUvC).g;\n\
          \x20   float lobeTransE = texture(lobeLut, \
-         lobeUvT).a;\n\
-         \x20   float lobeNest = (1.0 - clamp(lobeParams.x, \
-         0.0, 1.0) * clamp(lobeSheenE, 0.0, 1.0)) * \
-         (1.0 - clamp(lobeParams.z, 0.0, 1.0) * \
-         clamp(lobeCoatE, 0.0, 1.0)) * (1.0 - \
-         clamp(transmissionParams.x, 0.0, 1.0) * \
-         clamp(lobeTransE, 0.0, 1.0));\n\
-         \x20   envTerm = envTerm * lobeNest + envSample * \
-         envIntensity * (sheenColor * clamp(lobeParams.x, \
-         0.0, 1.0) * lobeSheenE + vec3(clamp(lobeParams.z, \
-         0.0, 1.0) * lobeCoatE) + {} * \
-         clamp(transmissionParams.x, 0.0, 1.0) * \
-         lobeTransE);\n",
-        albedo
-    )
+         lobeUvT).a;\n",
+    );
+    // Sheen: normal direction, lod 2 + 2*roughness.
+    s.push_str("    vec3 lobeSheenDir = n;\n");
+    s.push_str(octa_encode_glsl("lobeSheenDir", "lobeSheen").as_str());
+    s.push_str(
+        "    vec3 lobeSheenSample = textureLod(envAtlas, \
+         lobeSheenUv, 2.0 + 2.0 * clamp(lobeParams.y, \
+         0.0, 1.0)).rgb;\n",
+    );
+    // Coat: reflection direction (envUv), coat lod.
+    s.push_str(
+        "    vec3 lobeCoatSample = textureLod(envAtlas, \
+         envUv, clamp(lobeParams.w, 0.0, 1.0) * 4.0).rgb;\n",
+    );
+    // Transmission: refracted direction, trans lod.
+    s.push_str(
+        "    vec3 lobeTransDir = refract(-v, n, 0.666667);\n",
+    );
+    s.push_str(octa_encode_glsl("lobeTransDir", "lobeTrans").as_str());
+    s.push_str(
+        format!(
+            "    vec3 lobeTransSample = textureLod(envAtlas, \
+             lobeTransUv, clamp(transmissionParams.y, 0.0, \
+             1.0) * 4.0).rgb;\n\
+             \x20   float lobeNest = (1.0 - clamp(lobeParams.x, \
+             0.0, 1.0) * clamp(lobeSheenE, 0.0, 1.0)) * \
+             (1.0 - clamp(lobeParams.z, 0.0, 1.0) * \
+             clamp(lobeCoatE, 0.0, 1.0)) * (1.0 - \
+             clamp(transmissionParams.x, 0.0, 1.0) * \
+             clamp(lobeTransE, 0.0, 1.0));\n\
+             \x20   envTerm = envTerm * lobeNest + envIntensity * \
+             (lobeSheenSample * sheenColor * clamp(lobeParams.x, \
+             0.0, 1.0) * lobeSheenE + lobeCoatSample * \
+             vec3(clamp(lobeParams.z, 0.0, 1.0) * lobeCoatE) + \
+             lobeTransSample * {} * \
+             clamp(transmissionParams.x, 0.0, 1.0) * \
+             lobeTransE);\n",
+            albedo
+        )
+        .as_str(),
+    );
+    s
 }
 
 fn near(a: f32, b: f32, tol: f32) -> bool {
@@ -582,7 +728,7 @@ pub fn selftest() -> Result<usize, &'static str> {
     let env = [0.4, 0.5, 0.6];
     if lobe_env_term_cpu(
         base,
-        env,
+        [env, env, env],
         0.25,
         [0.0, 0.5, 0.0, 0.0],
         [1.0, 1.0, 1.0],
@@ -598,7 +744,7 @@ pub fn selftest() -> Result<usize, &'static str> {
     let coat_e = sample_cpu(&lut, 0.5, 0.1)[1];
     let coated = lobe_env_term_cpu(
         base,
-        env,
+        [env, env, env],
         0.25,
         [0.0, 0.5, 0.6, 0.1],
         [1.0, 1.0, 1.0],
@@ -618,7 +764,7 @@ pub fn selftest() -> Result<usize, &'static str> {
     let graze = sample_cpu(&lut, 0.02, 0.1);
     let sheened = lobe_env_term_cpu(
         [0.0, 0.0, 0.0],
-        [1.0, 1.0, 1.0],
+        [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
         1.0,
         [1.0, 0.1, 0.0, 0.0],
         [1.0, 1.0, 1.0],
@@ -637,7 +783,7 @@ pub fn selftest() -> Result<usize, &'static str> {
     let trans_e = sample_cpu(&lut, 0.5, 0.25)[3];
     let transmitted = lobe_env_term_cpu(
         base,
-        env,
+        [env, env, env],
         0.25,
         [0.0, 0.5, 0.0, 0.0],
         [1.0, 1.0, 1.0],
@@ -666,6 +812,18 @@ pub fn selftest() -> Result<usize, &'static str> {
         || !glsl.contains("lobeParams")
         || !glsl.contains("transmissionParams")
         || !glsl.contains("baseColor *")
+        // Per-lobe directional envAtlas sampling:
+        // sheen normal dir, coat reflection uv at
+        // coat lod, transmission refracted dir; the
+        // old shared envSample form must be gone.
+        || !glsl.contains("vec3 lobeSheenDir = n;")
+        || !glsl.contains("textureLod(envAtlas, lobeSheenUv")
+        || !glsl.contains(
+            "textureLod(envAtlas, envUv, clamp(lobeParams.w",
+        )
+        || !glsl.contains("refract(-v, n, 0.666667)")
+        || !glsl.contains("textureLod(envAtlas, lobeTransUv")
+        || glsl.contains("envSample * envIntensity")
     {
         return Err("lobe glsl pin");
     }
@@ -692,6 +850,61 @@ pub fn selftest() -> Result<usize, &'static str> {
         && sample_cpu(&lut, 0.5, 1.0)[3] > 0.6)
     {
         return Err("lobe transmission anchors");
+    }
+    n += 1;
+
+    // Per-lobe directional env sampling anchors:
+    // head-on dirs collapse to n / n / -n; grazing
+    // transmission dir leaves below the surface
+    // (dot with n < 0) while coat reflects above;
+    // lods sheen 2..4 / coat+trans roughness*4.
+    let head_dirs =
+        lobe_env_dirs_cpu([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+    let graze_v = normalize3([0.98, 0.0, 0.2]);
+    let graze_dirs =
+        lobe_env_dirs_cpu([0.0, 0.0, 1.0], graze_v);
+    let lods = lobe_env_lods_cpu(
+        [1.0, 0.0, 0.6, 0.1],
+        [0.8, 0.25, 0.0, 0.0],
+    );
+    if !(near(head_dirs[0][2], 1.0, 0.000001)
+        && near(head_dirs[1][2], 1.0, 0.000001)
+        && near(head_dirs[2][2], -1.0, 0.000001)
+        && graze_dirs[2][2] < -0.5
+        && graze_dirs[1][2] > 0.0
+        && near(graze_dirs[0][2], 1.0, 0.000001)
+        && near(lods[0], 2.0, 0.000001)
+        && near(lods[1], 0.4, 0.000001)
+        && near(lods[2], 1.0, 0.000001)
+        && near(
+            lobe_env_lods_cpu(
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0],
+            )[0],
+            4.0,
+            0.000001,
+        ))
+    {
+        return Err("lobe env dirs/lods");
+    }
+    // Directional-env falsification arm: synthetic
+    // env bright above / dark below (value =
+    // clamp(dir.z, 0, 1)). At grazing view the old
+    // shared reflection sample reads ~0.2 for every
+    // lobe; per-lobe dirs read sheen 1.0 (normal),
+    // transmission 0.0 (below horizon). Constant-env
+    // equivalence is pinned by the exact coat /
+    // transmission terms above (all samples equal).
+    let env_of = |d: [f32; 3]| -> [f32; 3] {
+        let t = clamp01(d[2]);
+        [t, t, t]
+    };
+    let refl = graze_dirs[1];
+    if !(env_of(graze_dirs[0])[0] > 4.0 * env_of(refl)[0]
+        && env_of(graze_dirs[2])[0] == 0.0
+        && env_of(refl)[0] > 0.1)
+    {
+        return Err("lobe directional env arm");
     }
     n += 1;
 

@@ -526,3 +526,56 @@ atlas/tilemap/VSM、bloom RGBA8/no-HDR、本线
 sheen/transmission 直接光项（welcome 无对应
 closure）；bob traced 唯一验收。pc 青光缺失
 待 eevee 正确后回修，保留登记。
+
+## per-lobe 方向 envAtlas 真采样（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：此前 sheen/clearcoat/transmission 三 lobe
+共用基 env 的 `envSample`（反射向、基粗糙度 lod）
+乘各自方向反照率 E——方向与 lod 双错：sheen 是宽
+逆反射 lobe，掠射时反射向贴地平线/暗地面，恰在
+sheen E 峰值处系统性低估（专家文档 Q23）；coat
+粗糙度 0.1 却读基粗糙度 0.25 的 lod，env 过模糊；
+transmission 光自表面后方透入，反射向采样读的是
+env 的错误半球。本轮三 lobe 各自方向/lod 真采样
+envAtlas（`lobelut::lobe_env_dirs_cpu` /
+`lobe_env_lods_cpu`，GLSL 镜像）：sheen 法线向、
+lod 2+2·roughness（辐照度口径近似，宽半球积分，
+无 SH/Charlie 加权 env 积分，登记残余）；coat
+反射向（复用 `envUv`）、lod coatRoughness·4；
+transmission 折射向 `refract(-v, n, 1/1.5)`、lod
+transmissionRoughness·4（eta<1 入射密介质，k 恒
+正不返零向量）。嵌套衰减与 E 表不变；常数环境下
+三采样相等、项与旧共享式逐数等价（能量不变，
+selftest 精确式钉住）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先复现五带
+17.5/26.2/26.7/16.2/28.5、selftest 96）：selftest
+96→97（头向 dirs 塌缩 n/n/−n、掠射 transmission
+dir z −0.7572 低于表面/coat z +0.2000/sheen z
+1.0000、lods sheen 3.00/coat 0.40/trans 1.00 于
+roughness 0.5/0.1/0.25、合成亮上暗下环境对拍
+sheen 1.0000/coat 0.2000/trans 0.0000 vs 旧共享
+0.2000、GLSL 三方向采样 pin + 旧
+`envSample * envIntensity` 形负向断言不存在）。
+strict gate sampler 不变（env 3/all 5 全 used），
+env words 3274→3998、all 4753→5473（两处八面体
+编码 + 三次 textureLod 真 lowering）。probe+
+bloom_probe 双 exit 0（bloom halo_gain 0.0199、
+core_px 10776、mae 0.002B 不变），五带逐数不变
+17.5/26.2/26.7/16.2/28.5（floor 三 lobe 权重 0、
+body 带无 env 通道，fetch 真执行但项为零，如实
+登记非画面收益；非零证据为 CPU 方向对拍 +
+GLSL pin + gate words）。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5 证伪臂
+复现；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无假帧。
+残余 blocked #12：sheen 法线向 lod 映射为辐照度
+近似（无 SH 积分）、transmission eta² 辐射因子/
+厚度衰减/多散射回收、split-sum V=N 无视角依赖
+lobe、Extract 几何 probe 烘焙、planar pass、
+shadow atlas/tilemap/VSM、bloom RGBA8/no-HDR、
+本线 sheen/transmission 直接光项（welcome 无
+对应 closure）；bob traced 唯一验收。pc 青光
+缺失待 eevee 正确后回修，保留登记。

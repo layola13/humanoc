@@ -85,7 +85,16 @@
   env prelude 第三 fetch + albedo 染色项 +
   嵌套衰减、行绑定 transmissionParams 权重 0、
   selftest 96、五带逐数不变，见
-  EEVEE_SHADER_EXEC 末节）。语义抄入
+  EEVEE_SHADER_EXEC 末节）。后续轮：per-lobe
+  方向 envAtlas 真采样（三 lobe 不再共用基 env
+  反射向采样：sheen 法线向 lod 2+2r 辐照度口径、
+  coat 反射向 coat 粗糙度 lod、transmission
+  折射向 refract(-v,n,1/1.5) 自身 lod；常数环境
+  与旧式逐数等价、合成方向环境对拍 sheen
+  1.0/trans 0.0 vs 旧共享 0.2、selftest 97、
+  env/all words 3274/4753→3998/5473、五带逐数
+  不变权重 0，见 EEVEE_SHADER_EXEC 末节）。
+  语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
@@ -319,10 +328,13 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
     transmission eta² 辐射因子/厚度衰减/多散射
-    回收（sheen/clearcoat/transmission 本线采样
-    接线已真执行：自有求积表 binding 5 +
-    env lobe 项，transmission 能量分配口径，
-    见 EEVEE_SHADER_EXEC 末节；线2 表
+    回收、sheen 法线向 lod 辐照度近似（无 SH/
+    Charlie 加权 env 积分；sheen/clearcoat/
+    transmission 本线采样接线已真执行：自有求积
+    表 binding 5 + per-lobe 方向 envAtlas 采样
+    （sheen 法线向/coat 反射向自身 lod/
+    transmission 折射向），transmission 能量
+    分配口径，见 EEVEE_SHADER_EXEC 末节；线2 表
     `d003226`/`41dd607` 语义消费、表值不抄；
     multi-scatter 补偿已真执行，常数环境积分
     极限、split-sum V=N 登记）、

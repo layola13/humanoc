@@ -1,20 +1,20 @@
 # Eevee 语义重实现：专家求助需求说明（线8 shader/台账）
 
 > 用途：把当前真实状态、实测数字、已试方法与负结果、具体卡点
-> 一次说清，请渲染专家逐条回答第 5 节的问题清单（Q1–Q22）。
+> 一次说清，请渲染专家逐条回答第 5 节的问题清单（Q1–Q25）。
 > 数据口径：全部取自本仓 `docs/EEVEE_*_EXEC.md`、
 > `docs/EEVEE_LEDGER.md`、`docs/PC_LEDGER.md` 与 git log 实测，
 > 不编数；不同线的数字口径（HDR/LDR、场景、阈值标度）互不相同，
 > 不跨线求和、不互比冒充同一进度。快照基线：eevee 分支
-> HEAD `487732f`（线1 各向异性 fog-glow 足迹 + 方向性
-> env 背景轮）及同日各线最新轮（线2 sheen/clearcoat
-> LUT 重生成 + sheen 能量归一 `d003226`、线3 SH env
-> diffuse mean-gap 收敛 `8f3f504`、线4 线性 floor
-> albedo + bloom 能量分区 `4469363`、线5 SSS RGB
-> convolve 表面耦合 `d5f42c9`、线6 anamorphic bloom
-> `bd905b3`、线7 fog in-scatter glow march + vignette
-> `22b6273`、线8 本轮 envAtlas convolve 精确八面体
-> texel 立体角，见 §2.4）；
+> HEAD `c5fee0a`（线1 rect strata per-pixel jitter +
+> rect scale 0.22）及同日各线最新轮（线2 transmission
+> R/T 方向反照率 LUT `9b43f67`、线3 dual-lobe LTC
+> `9bf0daa`、线4 prefiltered skybox halo kernel
+> `c57c3c8`、线5 diffuse/SSS 真分离 `76a4f54`、线6
+> vertical anamorphic streak `b489d84`、线7 Fresnel
+> incident split `d7217dc`、线8 本轮 per-lobe 方向
+> envAtlas 真采样，见 §2.4；此前线8 sheen/clearcoat
+> sampling `11d021e`、transmission LUT `71287f7`）；
 > §2.1 另列调度快照数（与仓内轮次口径不同处已标注，
 > 不混算）。日期 2027-01-01。
 
@@ -296,22 +296,44 @@ texel 立体角中心求值（极点约 2%）、split-sum
 V=N 无视角 lobe、Extract 几何 probe 烘焙、
 sheen/clearcoat 采样接线/transmission LUT。
 
-### 2.5 各线 selftest（HEAD `487732f` 各线最新轮自报，线8 本轮更新）
+后续轮（线8）：sheen/clearcoat shader sampling
+真接线（`11d021e`，自有求积 lobelut RGBA16F
+binding 5、selftest 95）、transmission LUT 真
+接线（`71287f7`，A 通道单界面 IOR1.5 方向透射
+率、selftest 96）；本轮补 **per-lobe 方向
+envAtlas 真采样**：三 lobe 不再共用基 env 反射向
+采样——sheen 法线向 lod 2+2r（辐照度口径）、
+coat 反射向 coat 粗糙度 lod、transmission 折射
+向 refract(-v,n,1/1.5) 自身 lod。实测（SwiftShader
+软件 Vulkan 854×480，同树基线逐数复现后）：
+掠射 dirs sheen_z 1.0000/coat_z 0.2000/trans_z
+−0.7572、lods 3.00/0.40/1.00、合成亮上暗下环境
+sheen 1.0000/coat 0.2000/trans 0.0000 vs 旧共享
+0.2000；常数环境与旧式逐数等价；env/all words
+3274/4753→3998/5473；五带逐数不变（floor 权重
+0，如实登记）；selftest 96→97，probe+bloom_probe
+双 exit 0，`HB_ENV_MAX_LOD=0` env 26.0/delta
++8.5 证伪臂、坏 ICD exit 3 BLOCKED 无假帧。
+残余：sheen 法线向 lod 为辐照度近似（无 SH
+积分）、transmission eta²/厚度/多散射、split-sum
+V=N、Extract 几何 probe 烘焙。
 
-core 213 / light 52 / deferred 61 / material 117 /
-probe 116 / volume 208 / post 224 / shader 90（本轮），
-各线自报全绿，GPU/CPU exact 100%、max_byte_diff 1
-（线1轮）。各线独立计数，不求和。已真执行清单
-（各线最新轮）：各向异性 fog-glow 足迹 + 方向性
-env 背景（线1）、sheen/clearcoat LUT 重生成 +
-sheen 能量归一（线2）、SH env diffuse 收敛
-（线3）、线性 floor albedo + bloom 能量分区
-（线4）、SSS RGB convolve 表面耦合（线5）、
-anamorphic bloom（线6）、fog in-scatter glow
-march + vignette（线7）、envAtlas 烘焙/GGX
+### 2.5 各线 selftest（HEAD `c5fee0a` 各线最新轮自报，线8 本轮更新）
+
+core 221 / light 53 / deferred 64 / material
+lib 130+main 118 / probe 122 / volume 215 /
+post 237 / shader 97（本轮），各线自报全绿，
+GPU/CPU exact 100%、max_byte_diff 1（线1轮）。
+各线独立计数，不求和。已真执行清单（各线最新
+轮）：rect strata jitter（线1）、transmission R/T
+LUT（线2）、dual-lobe LTC（线3）、prefiltered
+skybox halo kernel（线4）、diffuse/SSS 真分离
+（线5）、vertical anamorphic streak（线6）、
+Fresnel incident split（线7）、envAtlas 烘焙/GGX
 convolve/RGBA16F/BRDF LUT/multi-scatter/双线性
 源采样/pdf source-mip/逐级预算/精确 texel
-立体角（线8）。
+立体角/sheen-coat-transmission LUT 采样/
+per-lobe 方向 envAtlas 采样（线8）。
 
 ---
 
@@ -660,6 +682,19 @@ env transmission 项用能量分配 E 还是折入
 eta² 辐射因子？薄面 albedo 染色 + uniform-env
 对背光/env 透射的系统误差量级？厚度/衰减/
 多散射回收的最小真执行形态与可测探针？
+split-sum V=N 仍 blocked；pc 青光缺失保留
+登记待 eevee 正确后回修。
+
+**Q25（per-lobe 方向 env 采样）**：线8 本轮
+三 lobe 各自方向/lod 采样 envAtlas（sheen 法线
+向 lod 2+2r、coat 反射向 coat lod、transmission
+折射向自身 lod；合成方向环境 sheen 1.0/trans
+0.0 vs 旧共享 0.2、常数环境逐数等价、selftest
+97、五带不变权重 0）。sheen 法线向 + lod 2+2r
+对 Charlie 宽 lobe 的系统误差量级？改走 SH
+辐照度或 Charlie 加权 env 积分的最小真执行
+形态与可测探针？transmission 折射向单采样对
+粗糙透射（宽 BTDF lobe）的误差与 lod 映射？
 split-sum V=N 仍 blocked；pc 青光缺失保留
 登记待 eevee 正确后回修。
 
