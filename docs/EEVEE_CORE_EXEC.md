@@ -1252,6 +1252,68 @@ core +0.70、halo +0.68、G 缺口 -2.0，右部
 env/地板缺光靠 glow clamp 补偿；eevee 帧只落
 build/，不进 preview/台账，bob traced 唯一验收。
 
+## fog glow 有限面板水平 segment（线1，2027-01-01）
+
+诊断先行（基线 06182b1 统计复现，4-sample 筛选格：
+welcome mean (72.6,69.4,63.2) vs bob traced
+(70.4,71.4,60.1)、bright 12.29/core 5.38/halo
+6.87/dark 28.44 vs 14.95/4.69/6.19/28.29，G 缺口
+-2.0）：上一节 segment 只积分了垂直长轴，水平仍是
+中心点高斯——面板是有限 rect 不是竖线段，投影半宽
+（aspect 单位约 0.15，与 radius_x 0.147 同量级）
+的云能量堆在面板中心列（帧边 halo/core 带），
+向帧中心的围边（bright 带）与底行尾部（dark 带）
+同缺。分布缺陷不是增益缺陷，勿全局曝光凑数。
+
+机制（真分布、Eevee GPL 一行不抄）：
+`GlowSource.segment_half_x`（aspect-corrected 单位，
+0 = 点高斯精确旧形，负/非有限 loud），水平 falloff
+换成同一 `glow_segment_falloff` 可分离积分（每轴
+能量守恒，峰降、端外尾升）；caller
+（compose_volume_post）投影 rect 右轴两端
+（pos+-right*half[0]）取 u 中点/半长接线，u clamp
+保留为右部 env/地板缺光已登记补偿（半长是 extent
+不 clamp），近场分量同缩放。右轴在 v 方向的倾斜
+交叉项未建模，可分离近似登记。strength
+0.088->0.089 回补：水平 segment 尾越过面板侧边后
+被帧边裁掉，投递 mean_added G 0.01291->0.01283，
+0.089 恢复投递量而峰仍低于点形。
+
+factorial（welcome 854x480，筛选格 4 samples，
+定版 8 samples 复核，勿重试）：segment_x 单独
+（strength 0.088）bright 12.28/core 5.38/halo
+6.88/dark 28.36、G 缺口 -2.0、MAE 三通道全降
+(28.93,28.28,29.16)->(28.87,28.21,29.09) 但
+bright/G 投递被帧边裁；segment_x+0.089 bright
+12.29/core 5.38/halo 6.89/dark 28.34、mean
+(72.7,69.5,63.3)、G 缺口 -1.9、MAE
+(28.87,28.22,29.10)；再加 strength 只会抬 halo
+（已 +0.70 过冲）并把 dark 压到 bob 以下，否决。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，selftest core 223->224：segment_x 过 pass
+侧尾升/中心降、负 segment_half_x loud；compose
+八线 selftest 全绿，GPU/CPU exact 100%
+max_byte_diff 1，bloom/reflect 双 present 未削）：
+welcome 8 samples mean (72.6,69.4,63.2)->
+(72.7,69.5,63.3) vs bob (70.4,71.4,60.1)，bright
+12.29% 平（14.95）、core 5.39%->5.38%（4.69）、
+dark 28.47%->28.37%（28.29）、G 缺口 -2.0->-1.9
+向 bob，halo 6.87%->6.89%（6.19）与 zone lum
+41.6->41.6（bob 40.0）小回退登记，MAE
+(28.93,28.29,29.16)->(28.88,28.23,29.11) 三通道
+全降。car 4-sample 筛选 mean (62.0,46.7,37.9)
+bright 12.90/core 2.04/halo 4.84/dark 60.35
+（bob 15.81/2.63/7.91/62.21），glow mean_added
+精确 0（miss 0，segment_x 不落帧）；坏 ICD exit3
+loud BLOCKED 帧 mtime 不变。残余：welcome
+bright 仍 -2.66（面板位置
+偏移+围边辉光面积，LTC/真 GGX/envAtlas
+blocked）、core +0.69、halo +0.70、centre
+body-mirror -17.6、右部 env/
+地板缺光靠 glow clamp 补偿；eevee 帧只落 build/，
+不进 preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
