@@ -29,6 +29,55 @@ pub const SHADOW_FLOOR: f64 = 0.15;
 /// instead of pretending directional-albedo accuracy.
 pub const ENV_SPEC_SCALE: f64 = 0.30;
 
+/// Per-scene composition calibrations + stage faces.
+/// Welcome values reproduce the welcome composition
+/// bit-identically; car values are named calibrations
+/// in compose_car.rt (bob area-power/env units are not
+/// physical irradiance in either scene).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ComposeConfig {
+    pub light_scale: f64,
+    pub env_scale: f64,
+    /// Per-light spot cone [angle_deg, blend]; empty =
+    /// welcome rect-spot cone face. Angle 0 = no cone.
+    pub spot_cones: Vec<[f64; 2]>,
+    /// Analytic occluder box (min, max) for shadow;
+    /// None = hb_eevee_light welcome body-box face.
+    pub shadow_box: Option<([f64; 3], [f64; 3])>,
+    /// Some(n) = car sync: n GLB material surfaces,
+    /// shader variant demand blocked (registry).
+    pub car_material_surfaces: Option<usize>,
+    pub volume_sigma: f32,
+    pub volume_range: [f32; 2],
+    pub volume_anisotropy: f32,
+    pub volume_sss: f32,
+    /// Bloom stage: Extract bloom x this named scale
+    /// is the additive glare strength; threshold is
+    /// linear luminance soft-knee (compose::bloom).
+    pub bloom_scale: f64,
+    pub bloom_threshold: f64,
+    /// Planar reflection layer gain at apply.
+    pub reflection_gain: f64,
+}
+
+pub fn welcome_config() -> ComposeConfig {
+    let desc = hb_eevee_volume::scene::welcome_scene();
+    ComposeConfig {
+        light_scale: WELCOME_LIGHT_SCALE,
+        env_scale: WELCOME_ENV_SCALE,
+        spot_cones: Vec::new(),
+        shadow_box: None,
+        car_material_surfaces: None,
+        volume_sigma: hb_eevee_volume::scene::WELCOME_FOG_SIGMA,
+        volume_range: [desc.range_start, desc.range_end],
+        volume_anisotropy: desc.anisotropy,
+        volume_sss: hb_eevee_volume::scene::WELCOME_SSS_CHANNEL,
+        bloom_scale: 1.0,
+        bloom_threshold: 0.6,
+        reflection_gain: 0.75,
+    }
+}
+
 pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -127,6 +176,116 @@ pub fn shadow_factor(
     }
 }
 
+/// Cone factor under a scene config: welcome config
+/// delegates to the rect-spot face above; car config
+/// applies each spot light's declared angle/blend
+/// (inner = angle*(1-blend), smoothstep between).
+pub fn cone_factor_cfg(
+    cfg: &ComposeConfig,
+    scene: &WelcomeScene,
+    light_index: usize,
+    world: [f64; 3],
+) -> f64 {
+    if cfg.spot_cones.is_empty() {
+        return cone_factor(light_index, world);
+    }
+    if light_index >= cfg.spot_cones.len()
+        || light_index >= scene.lights.len()
+    {
+        return 1.0;
+    }
+    let angle = cfg.spot_cones[light_index][0];
+    if angle <= 0.0 {
+        return 1.0;
+    }
+    let blend = cfg.spot_cones[light_index][1].clamp(0.0, 1.0);
+    let inner = angle * (1.0 - blend);
+    let light = &scene.lights[light_index];
+    let axis = normalize(sub(light.target, light.pos));
+    let to_point = normalize(sub(world, light.pos));
+    let cosang = dot(axis, to_point);
+    smoothstep(
+        angle.to_radians().cos(),
+        inner.to_radians().cos(),
+        cosang,
+    )
+}
+
+/// Shadow factor under a scene config: welcome config
+/// delegates to the body-box face above; car config
+/// ray-tests the analytic car occluder box (slab test
+/// toward the light, receivers inside the box exempt).
+pub fn shadow_factor_cfg(
+    cfg: &ComposeConfig,
+    scene: &WelcomeScene,
+    light_index: usize,
+    world: [f64; 3],
+    normal: [f64; 3],
+) -> f64 {
+    let (bmin, bmax) = match cfg.shadow_box {
+        Some(b) => b,
+        None => return shadow_factor(light_index, world, normal),
+    };
+    if light_index >= scene.lights.len() {
+        return 1.0;
+    }
+    let lifted = [
+        world[0] + normal[0] * 0.05,
+        world[1] + normal[1] * 0.05,
+        world[2] + normal[2] * 0.05,
+    ];
+    let mut inside = true;
+    let mut c = 0usize;
+    while c < 3 {
+        if lifted[c] < bmin[c] || lifted[c] > bmax[c] {
+            inside = false;
+        }
+        c += 1;
+    }
+    if inside {
+        return 1.0;
+    }
+    let to_light = sub(scene.lights[light_index].pos, lifted);
+    let dist = dot(to_light, to_light).sqrt();
+    if dist <= 0.0 {
+        return 1.0;
+    }
+    let dir = [
+        to_light[0] / dist,
+        to_light[1] / dist,
+        to_light[2] / dist,
+    ];
+    let mut t_min = 0.02f64;
+    let mut t_max = dist;
+    let mut c = 0usize;
+    while c < 3 {
+        if dir[c].abs() < 1e-12 {
+            if lifted[c] < bmin[c] || lifted[c] > bmax[c] {
+                return 1.0;
+            }
+        } else {
+            let mut t0 = (bmin[c] - lifted[c]) / dir[c];
+            let mut t1 = (bmax[c] - lifted[c]) / dir[c];
+            if t0 > t1 {
+                let tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+            if t0 > t_min {
+                t_min = t0;
+            }
+            if t1 < t_max {
+                t_max = t1;
+            }
+            if t_min > t_max {
+                return 1.0;
+            }
+        }
+        c += 1;
+    }
+    SHADOW_FLOOR
+}
+
 // ---- sync / shadow plan (once) ----
 
 #[derive(Drop, Clone, Copy, Debug, PartialEq)]
@@ -141,7 +300,10 @@ pub struct SyncReport {
     pub post_blocked: usize,
 }
 
-pub fn sync_once(scene: &WelcomeScene) -> Result<SyncReport, String> {
+pub fn sync_once(
+    scene: &WelcomeScene,
+    compose_cfg: &ComposeConfig,
+) -> Result<SyncReport, String> {
     use hb_eevee_core::passes::{
         build_frame_plan, validate_frame_plan, FrameConfig,
     };
@@ -154,6 +316,33 @@ pub fn sync_once(scene: &WelcomeScene) -> Result<SyncReport, String> {
     let anchors_checked =
         hb_eevee_core::compose::validate_stage_anchors()
             .map_err(|e| String::from(e.msg))?;
+    // Post chain plan (AO + film accumulate present).
+    let post_cfg = hb_eevee_post::params::PostConfig::defaults(
+        hb_eevee_post::params::Size {
+            width: W as u32,
+            height: H as u32,
+        },
+    );
+    let post_plan = hb_eevee_post::chain::build_plan(post_cfg, 0.0, false)
+        .map_err(|e| String::from(e.msg))?;
+    let post_stages = hb_eevee_post::chain::stages(post_plan).len();
+    if let Some(surfaces) = compose_cfg.car_material_surfaces {
+        // Car sync: plan/anchors/post validate and the
+        // GLB material census is reported; shader/
+        // material variant demand is blocked loud
+        // (COMPOSE_CAR_BLOCKED), never welcome variants
+        // dressed as car demand.
+        return Ok(SyncReport {
+            plan_steps,
+            anchors_checked,
+            shader_rows: 0,
+            shader_variants: 0,
+            lowered_words: 0,
+            material_surfaces: surfaces,
+            post_stages,
+            post_blocked: hb_eevee_post::chain::blocked_count(),
+        });
+    }
     // Shader variant demand: every distinct welcome
     // variant selects, emits and lowers (own GLSL).
     let variants = hb_eevee_shader::welcome::distinct_variants();
@@ -202,16 +391,6 @@ pub fn sync_once(scene: &WelcomeScene) -> Result<SyncReport, String> {
         }
         s += 1;
     }
-    // Post chain plan (AO + film accumulate present).
-    let post_cfg = hb_eevee_post::params::PostConfig::defaults(
-        hb_eevee_post::params::Size {
-            width: W as u32,
-            height: H as u32,
-        },
-    );
-    let post_plan = hb_eevee_post::chain::build_plan(post_cfg, 0.0, false)
-        .map_err(|e| String::from(e.msg))?;
-    let post_stages = hb_eevee_post::chain::stages(post_plan).len();
     Ok(SyncReport {
         plan_steps,
         anchors_checked,
@@ -233,14 +412,69 @@ pub struct ShadowReport {
     pub floor_px_ref: usize,
 }
 
-pub fn shadow_plan() -> ShadowReport {
-    let stats = hb_eevee_light::welcome::run_welcome_cpu();
+pub fn shadow_plan(
+    scene: &WelcomeScene,
+    cfg: &ComposeConfig,
+) -> ShadowReport {
+    if cfg.shadow_box.is_none() {
+        let stats = hb_eevee_light::welcome::run_welcome_cpu();
+        return ShadowReport {
+            visible: stats.visible,
+            tiles: stats.tiles,
+            leaks: stats.leaks,
+            floor_shadow_any_ref: stats.floor_shadow_any_px,
+            floor_px_ref: stats.floor_px,
+        };
+    }
+    // Car shadow plan: hb_eevee_light culling faces
+    // over the Extract lights (tile plan + select +
+    // sort); the analytic car-box factor is sampled in
+    // lighting. floor_*_ref stay 0: no welcome CPU
+    // reference exists for car, registered not faked.
+    use hb_eevee_light::culling::{
+        plan_tiles, select_visible, sort_visible, CullItem,
+    };
+    use hb_eevee_light::light::LightType;
+    let (_tile_size, tiles_x, tiles_y, _words, _total) =
+        plan_tiles(scene.lights.len(), [W, H]);
+    let cam = cam_basis(scene);
+    let mut items: Vec<CullItem> = Vec::new();
+    let mut li = 0usize;
+    while li < scene.lights.len() {
+        let rel = sub(scene.lights[li].pos, scene.camera_pos);
+        let z_dist = -dot(rel, cam.fwd);
+        let is_spot = li < cfg.spot_cones.len()
+            && cfg.spot_cones[li][0] > 0.0;
+        items.push(CullItem {
+            source_index: li as u32,
+            light_type: if is_spot {
+                LightType::SpotDisk
+            } else {
+                LightType::Rect
+            },
+            z_dist,
+            influence_radius: 30.0,
+            screen_center: [W as f64 / 2.0, H as f64 / 2.0],
+            screen_radius: W as f64,
+            pyramid_visible: true,
+        });
+        li += 1;
+    }
+    let mut visible_items: Vec<CullItem> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if select_visible(&items[i], -0.1, -100.1) {
+            visible_items.push(items[i]);
+        }
+        i += 1;
+    }
+    let sorted = sort_visible(&visible_items);
     ShadowReport {
-        visible: stats.visible,
-        tiles: stats.tiles,
-        leaks: stats.leaks,
-        floor_shadow_any_ref: stats.floor_shadow_any_px,
-        floor_px_ref: stats.floor_px,
+        visible: sorted.len(),
+        tiles: tiles_x * tiles_y,
+        leaks: scene.lights.len() - sorted.len(),
+        floor_shadow_any_ref: 0,
+        floor_px_ref: 0,
     }
 }
 
@@ -326,15 +560,18 @@ pub fn gbuffer_pack(
 /// combine (diffuse bin radiance x albedo, reflection
 /// bin pre-multiplied GGX/clearcoat radiance x white,
 /// emissive seed). Irradiance calibration: Extract
-/// area power x WELCOME_LIGHT_SCALE x pi / d^2, so the
+/// area power x cfg.light_scale x pi / d^2, so the
 /// Lambert 1/pi term lands at the core raster scale
 /// (bob area-power units are not physical irradiance;
-/// named calibration, registered).
+/// named calibration, registered). Metallic surfaces
+/// tint F0 by albedo and suppress diffuse (welcome
+/// metallic is 0 throughout, bit-identical).
 pub fn lighting(
     scene: &WelcomeScene,
     gbuffer: &[GBufferPixel],
     use_shadow: bool,
     combined: &mut [[f64; 4]],
+    cfg: &ComposeConfig,
 ) {
     use hb_eevee_deferred::combine::{
         combine_pixel, CombineClosure, CombineParams,
@@ -356,9 +593,10 @@ pub fn lighting(
         // Glossy diffuse suppression (core shade_pixel
         // calibration: glossy dielectric reflects rather
         // than diffuse-scatters).
-        let diffuse_factor = 1.0
+        let diffuse_factor = (1.0
             - 0.8
-                * ((0.3 - g.roughness) / 0.3).clamp(0.0, 1.0);
+                * ((0.3 - g.roughness) / 0.3).clamp(0.0, 1.0))
+            * (1.0 - g.metallic.clamp(0.0, 1.0));
         let mut li = 0usize;
         while li < scene.lights.len() {
             let light = &scene.lights[li];
@@ -372,15 +610,20 @@ pub fn lighting(
             let ndl = dot(n, l).max(0.0);
             if ndl > 0.0 {
                 let shadow = if use_shadow {
-                    shadow_factor(li, g.world, n)
+                    shadow_factor_cfg(cfg, scene, li, g.world, n)
                 } else {
                     1.0
                 };
-                let att = light.power * WELCOME_LIGHT_SCALE * pi
+                let att = light.power * cfg.light_scale * pi
                     / (dist * dist)
-                    * cone_factor(li, g.world)
+                    * cone_factor_cfg(cfg, scene, li, g.world)
                     * shadow;
-                let f0 = [0.04f32; 3];
+                let metallic = g.metallic.clamp(0.0, 1.0);
+                let f0 = [
+                    (0.04 + (g.albedo[0] - 0.04) * metallic) as f32,
+                    (0.04 + (g.albedo[1] - 0.04) * metallic) as f32,
+                    (0.04 + (g.albedo[2] - 0.04) * metallic) as f32,
+                ];
                 let spec = hb_eevee_material::bxdf::ggx_brdf(
                     f0,
                     g.roughness.max(0.05) as f32,
@@ -506,16 +749,17 @@ fn sh_of(
 }
 
 /// Constant-env sphere-probe capture: Extract declares
-/// environment studio:0.25 but no envAtlas asset is
+/// an environment intensity but no envAtlas asset is
 /// composable (blocked registry), so the captured
 /// environment is the constant radiance
-/// env_intensity x WELCOME_ENV_SCALE through the real
+/// env_intensity x cfg.env_scale through the real
 /// octahedral atlas + SH projection faces.
 pub fn probe_capture(
     scene: &WelcomeScene,
+    cfg: &ComposeConfig,
 ) -> Result<ProbeCapture, String> {
     use hb_eevee_probe::types::{vec3, Mat4};
-    let env = scene.env_intensity * WELCOME_ENV_SCALE;
+    let env = scene.env_intensity * cfg.env_scale;
     let constant = vec3(env, env, env);
     let atlas = hb_eevee_probe::exec::capture_atlas(1, constant);
     let sh = hb_eevee_probe::exec::project_sh(
@@ -597,6 +841,7 @@ pub fn probe_capture(
 /// texels (core mirrored raster, unblurred).
 pub fn probe_planar_apply(
     scene: &WelcomeScene,
+    cfg: &ComposeConfig,
     gbuffer: &[GBufferPixel],
     reflection: &[[f64; 4]],
     reflection_weight: &[f64],
@@ -631,9 +876,14 @@ pub fn probe_planar_apply(
                 g.roughness,
             )
             .ok_or_else(|| String::from("probe env spec"))?;
+            let metallic = g.metallic.clamp(0.0, 1.0);
             let fresnel = hb_eevee_material::bxdf::fresnel_schlick(
                 ndv as f32,
-                [0.04f32; 3],
+                [
+                    (0.04 + (g.albedo[0] - 0.04) * metallic) as f32,
+                    (0.04 + (g.albedo[1] - 0.04) * metallic) as f32,
+                    (0.04 + (g.albedo[2] - 0.04) * metallic) as f32,
+                ],
             );
             let spec_weight =
                 ENV_SPEC_SCALE * (1.0 - 0.5 * g.roughness);
@@ -642,6 +892,7 @@ pub fn probe_planar_apply(
             let mut c = 0usize;
             while c < 3 {
                 combined[i][c] += g.albedo[c] * amb[c]
+                    * (1.0 - metallic)
                     + fresnel[c] as f64 * env[c] * spec_weight;
                 c += 1;
             }
@@ -653,7 +904,7 @@ pub fn probe_planar_apply(
                 let mut c = 0usize;
                 while c < 3 {
                     combined[i][c] = combined[i][c] * (1.0 - w)
-                        + reflection[i][c] * 0.75 * w;
+                        + reflection[i][c] * cfg.reflection_gain * w;
                     c += 1;
                 }
                 reflected_px += 1;
@@ -664,328 +915,3 @@ pub fn probe_planar_apply(
     Ok(reflected_px)
 }
 
-// ---- volume (froxel grid once, resolve per sample) ----
-
-#[derive(Drop)]
-pub struct VolumeGrid {
-    pub tex: [u32; 3],
-    /// DepthMapping fields as plain values (no Drop
-    /// derive upstream; reconstructed at resolve).
-    pub mapping_params: [f32; 5],
-    pub mapping_perspective: bool,
-    /// Integrated columns concatenated, column index
-    /// cy*tex[0]+cx, tex[2] slices each.
-    pub integrated: Vec<hb_eevee_volume::integration::IntegratedSlice>,
-    pub mean_transmittance: f64,
-    pub sigma: f32,
-    pub sss_channel: f32,
-}
-
-pub fn volume_build(
-    scene: &WelcomeScene,
-) -> Result<VolumeGrid, String> {
-    use hb_eevee_volume::depth::{
-        resolve_range, DepthMapping, RangeInputs,
-    };
-    use hb_eevee_volume::grid::{FroxelGrid, VolumeSettings};
-    use hb_eevee_volume::integration::{integrate_column, SliceInput};
-    use hb_eevee_volume::properties::{
-        scattering_source_multi, VolumeProperties,
-    };
-    let desc = hb_eevee_volume::scene::welcome_scene();
-    let sigma = hb_eevee_volume::scene::WELCOME_FOG_SIGMA;
-    let mut settings = VolumeSettings::defaults();
-    settings.tile_size = 4;
-    settings.samples = 64;
-    settings.custom_range = true;
-    settings.start = desc.range_start;
-    settings.end = desc.range_end;
-    settings.shadows_enabled = true;
-    let grid = FroxelGrid::resolve([W as i32, H as i32], settings, 2048)
-        .map_err(|e| String::from(e))?;
-    let range = resolve_range(RangeInputs::from_settings(
-        settings, 0.1, 100.0,
-    ))
-    .map_err(|e| String::from(e))?;
-    let mapping =
-        DepthMapping::new(range, true, settings.sample_distribution);
-    let tex = grid.tex_size;
-    let cam = cam_basis(scene);
-    let aspect = W as f64 / H as f64;
-    let props = VolumeProperties::from_density(
-        sigma,
-        [1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0],
-        desc.anisotropy,
-    );
-    props.validate().map_err(|e| String::from(e))?;
-    let mut integrated: Vec<
-        hb_eevee_volume::integration::IntegratedSlice,
-    > = Vec::new();
-    let mut t_sum = 0.0f64;
-    let mut cy = 0u32;
-    while cy < tex[1] {
-        let ndc_y = 1.0
-            - ((cy as f64 + 0.5) / tex[1] as f64) * 2.0;
-        let mut cx = 0u32;
-        while cx < tex[0] {
-            let ndc_x =
-                ((cx as f64 + 0.5) / tex[0] as f64) * 2.0 - 1.0;
-            let dir = normalize([
-                cam.fwd[0]
-                    + cam.right[0] * ndc_x * cam.tan_half * aspect
-                    + cam.up[0] * ndc_y * cam.tan_half,
-                cam.fwd[1]
-                    + cam.right[1] * ndc_x * cam.tan_half * aspect
-                    + cam.up[1] * ndc_y * cam.tan_half,
-                cam.fwd[2]
-                    + cam.right[2] * ndc_x * cam.tan_half * aspect
-                    + cam.up[2] * ndc_y * cam.tan_half,
-            ]);
-            let cos_fwd = dot(dir, cam.fwd).max(0.05);
-            let ray_scale = (1.0 / cos_fwd) as f32;
-            let mut slices: Vec<SliceInput> = Vec::new();
-            let mut z = 0u32;
-            while z < tex[2] {
-                let depth =
-                    -mapping.slice_center_view_z(z, tex[2]) as f64;
-                let dist = depth / cos_fwd;
-                let world = [
-                    scene.camera_pos[0] + dir[0] * dist,
-                    scene.camera_pos[1] + dir[1] * dist,
-                    scene.camera_pos[2] + dir[2] * dist,
-                ];
-                let mut lights: Vec<([f32; 3], f32, f32)> =
-                    Vec::new();
-                let mut li = 0usize;
-                while li < scene.lights.len() {
-                    let light = &scene.lights[li];
-                    let to_light = sub(light.pos, world);
-                    let ldist =
-                        dot(to_light, to_light).sqrt().max(0.05);
-                    let att = light.power * WELCOME_LIGHT_SCALE
-                        / (ldist * ldist)
-                        * cone_factor(li, world);
-                    let travel = normalize(sub(world, light.pos));
-                    let cos_theta = dot(
-                        travel,
-                        [-dir[0], -dir[1], -dir[2]],
-                    );
-                    let shadow = shadow_factor(
-                        li,
-                        world,
-                        [0.0, 0.0, 1.0],
-                    );
-                    lights.push((
-                        [
-                            (light.color[0] * att) as f32,
-                            (light.color[1] * att) as f32,
-                            (light.color[2] * att) as f32,
-                        ],
-                        cos_theta as f32,
-                        shadow as f32,
-                    ));
-                    li += 1;
-                }
-                let mut source = scattering_source_multi(
-                    props,
-                    &lights,
-                    settings.resolved_light_clamp(),
-                );
-                // Fog-colour ambient in-scatter (exp2
-                // blend toward background, volume line
-                // calibration): source += sigma * bg.
-                let mut c = 0usize;
-                while c < 3 {
-                    source[c] += sigma * scene.background[c] as f32;
-                    c += 1;
-                }
-                slices.push(SliceInput {
-                    source,
-                    extinction: props.extinction,
-                    thickness: mapping.slice_thickness(z, tex[2])
-                        * ray_scale,
-                });
-                z += 1;
-            }
-            let column = integrate_column(&slices)
-                .map_err(|e| String::from(e))?;
-            let last = column[column.len() - 1];
-            t_sum += (last.transmittance[0] as f64
-                + last.transmittance[1] as f64
-                + last.transmittance[2] as f64)
-                / 3.0;
-            let mut i = 0usize;
-            while i < column.len() {
-                integrated.push(column[i]);
-                i += 1;
-            }
-            cx += 1;
-        }
-        cy += 1;
-    }
-    let columns = (tex[0] * tex[1]) as f64;
-    Ok(VolumeGrid {
-        tex,
-        mapping_params: [
-            mapping.depth_near,
-            mapping.depth_far,
-            mapping.depth_distribution,
-            mapping.near,
-            mapping.far,
-        ],
-        mapping_perspective: mapping.perspective,
-        integrated,
-        mean_transmittance: t_sum / columns,
-        sigma,
-        sss_channel: hb_eevee_volume::scene::WELCOME_SSS_CHANNEL,
-    })
-}
-
-pub fn volume_resolve(
-    grid: &VolumeGrid,
-    gbuffer: &[GBufferPixel],
-    combined: &mut [[f64; 4]],
-) {
-    use hb_eevee_volume::integration::{
-        resolve_pixel, sample_integrated, IntegratedSlice,
-    };
-    let tex_z = grid.tex[2] as usize;
-    let mut y = 0usize;
-    while y < H {
-        let cy = (y / 4).min(grid.tex[1] as usize - 1);
-        let mut x = 0usize;
-        while x < W {
-            let cx = (x / 4).min(grid.tex[0] as usize - 1);
-            let i = y * W + x;
-            if i < gbuffer.len() && i < combined.len() {
-                let depth = if gbuffer[i].hit {
-                    gbuffer[i].depth
-                } else {
-                    11.0
-                };
-                let t = match (hb_eevee_volume::depth::DepthMapping {
-                    depth_near: grid.mapping_params[0],
-                    depth_far: grid.mapping_params[1],
-                    depth_distribution: grid.mapping_params[2],
-                    perspective: grid.mapping_perspective,
-                    near: grid.mapping_params[3],
-                    far: grid.mapping_params[4],
-                })
-                .t_at_view_z(-(depth as f32))
-                {
-                    Some(v) => v.clamp(0.0, 1.0),
-                    None => 1.0,
-                };
-                let base = (cy * grid.tex[0] as usize + cx) * tex_z;
-                let mut column: Vec<IntegratedSlice> = Vec::new();
-                let mut z = 0usize;
-                while z < tex_z {
-                    column.push(grid.integrated[base + z]);
-                    z += 1;
-                }
-                let out = resolve_pixel(
-                    [
-                        combined[i][0] as f32,
-                        combined[i][1] as f32,
-                        combined[i][2] as f32,
-                    ],
-                    sample_integrated(&column, t),
-                );
-                combined[i][0] = out[0] as f64;
-                combined[i][1] = out[1] as f64;
-                combined[i][2] = out[2] as f64;
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-}
-
-// ---- post AO (per sample) ----
-
-#[derive(Drop, Clone, Copy, Debug, PartialEq)]
-pub struct PostReport {
-    pub mean_ao: f64,
-    pub min_ao: f64,
-    pub occluded_px: u64,
-}
-
-pub fn post_ao(
-    scene: &WelcomeScene,
-    gbuffer: &[GBufferPixel],
-    combined: &mut [[f64; 4]],
-) -> Result<PostReport, String> {
-    let cam = cam_basis(scene);
-    let aspect = W as f64 / H as f64;
-    let mut positions: Vec<[f64; 3]> = Vec::new();
-    let mut normals: Vec<[f64; 3]> = Vec::new();
-    let mut y = 0usize;
-    while y < H {
-        let mut x = 0usize;
-        while x < W {
-            let i = y * W + x;
-            let g = gbuffer[i];
-            if g.hit {
-                let rel = sub(g.world, scene.camera_pos);
-                positions.push([
-                    dot(rel, cam.right),
-                    dot(rel, cam.up),
-                    -dot(rel, cam.fwd),
-                ]);
-                let n = normalize(g.normal);
-                normals.push([
-                    dot(n, cam.right),
-                    dot(n, cam.up),
-                    -dot(n, cam.fwd),
-                ]);
-            } else {
-                let ndc_x =
-                    ((x as f64 + 0.5) / W as f64) * 2.0 - 1.0;
-                let ndc_y =
-                    1.0 - ((y as f64 + 0.5) / H as f64) * 2.0;
-                positions.push([
-                    ndc_x * cam.tan_half * aspect * 30.0,
-                    ndc_y * cam.tan_half * 30.0,
-                    -30.0,
-                ]);
-                normals.push([0.0, 0.0, 1.0]);
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-    let params = hb_eevee_post::exec_ao::AoExecParams {
-        slice_count: 2,
-        step_count: 8,
-        radius_px: 20.0,
-        distance: 1.5,
-        angle_bias: 1.0,
-        strength: 0.9,
-    };
-    let (ao, stats) = hb_eevee_post::exec_ao::execute_ao_cpu(
-        &positions,
-        &normals,
-        W as u32,
-        H as u32,
-        params,
-    )
-    .map_err(|e| String::from(e.msg))?;
-    let mut i = 0usize;
-    while i < gbuffer.len() && i < combined.len() {
-        if gbuffer[i].hit {
-            let mut c = 0usize;
-            while c < 3 {
-                combined[i][c] *= ao[i];
-                c += 1;
-            }
-        }
-        i += 1;
-    }
-    Ok(PostReport {
-        mean_ao: stats.mean_ao,
-        min_ao: stats.min_ao,
-        occluded_px: stats.occluded_pixels,
-    })
-}

@@ -1,17 +1,23 @@
 // hb_eevee_core compose_main: full-frame composition
 // root (eevee branch, line 1/8, composition round).
 //
-// Strings the real welcome scene (Extract + 18 GLB
-// parts) through the Eevee stage order sync -> shadow
-// -> GBuffer/deferred -> lighting -> probe/planar ->
-// volume -> post -> film at 854x480, reusing every
+// Strings a real scene (welcome Extract + 18 GLB
+// parts, or car Extract + 118 true GLB parts over
+// CarConcept/showroom) through the Eevee stage order
+// sync -> shadow -> GBuffer/deferred -> lighting ->
+// probe/planar (reflect) -> volume -> post (GTAO +
+// bloom glare) -> film at 854x480, reusing every
 // sibling hb_eevee_* crate's public face read-only
-// (compose_stages.rt) and finishing with the core GPU
+// (compose_stages.rt / compose_volume_post.rt /
+// compose_car.rt) and finishing with the core GPU
 // film accumulate/resolve/display on Vulkan
 // (SwiftShader here) compared against the CPU film
 // oracle. This root is the only place the sibling
 // crates link together; hb_eevee_core lib stays
 // core/std-only and no sibling crate is modified.
+// Bloom/reflect are true stages with printed stats
+// (user priority); gaps print verbatim from
+// COMPOSE_BLOCKED (+ COMPOSE_CAR_BLOCKED for car).
 //
 //   eevee-compose [example_dir] [out_prefix] [samples] [ev]
 //     writes <prefix>.ppm (GPU film), <prefix>-cpu.ppm,
@@ -28,7 +34,10 @@
 // traced remains the sole acceptance truth; the
 // composed frame enters no preview/gallery/ledger.
 
+mod compose_car;
+mod compose_car_raster;
 mod compose_stages;
+mod compose_volume_post;
 mod gpu_device;
 mod gpu_device_pipeline;
 mod gpu_device_resources;
@@ -38,7 +47,7 @@ use compose_stages::{H, W};
 use gpu_device::{run_gpu_film, GpuFilmOutcome};
 use hb_eevee_core::compose::{
     frame_delta, ComposeStage, ComposeTrace, StageDelta,
-    COMPOSE_BLOCKED, COMPOSE_STAGES,
+    COMPOSE_BLOCKED, COMPOSE_CAR_BLOCKED, COMPOSE_STAGES,
 };
 use hb_eevee_core::executor::FrameReport;
 use hb_eevee_core::film_accum::{
@@ -190,11 +199,65 @@ fn main() {
         post_n, shader_n
     ));
 
-    let mut scene = load_scene(dir.as_str());
+    // Scene select by Extract present in the dir:
+    // car (playcanvas_car.humanoc) or welcome.
+    let car_extract =
+        format!("{}/playcanvas_car.humanoc", dir);
+    let mut car: Option<compose_car::CarCompose> = None;
+    let (mut scene, cfg) =
+        if std::path::Path::new(car_extract.as_str()).exists() {
+            match compose_car::load_car(dir.as_str()) {
+                Ok((scene, loaded)) => {
+                    let cfg = loaded.cfg.clone();
+                    print_line(format!(
+                        "eevee-compose car census: parts {} \
+                         area {} spot {} materials {} \
+                         base_textured {} emissive_textured {} \
+                         emissive_tex_undecodable {} \
+                         transmission {} alpha_blend {} \
+                         unconsumed {:?} shadow_box \
+                         [{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] \
+                         env {}:{:.2} tonemap {} bloom {:.2}\n",
+                        loaded.extract.parts.len(),
+                        loaded.extract.area_lights(),
+                        loaded.extract.spot_lights(),
+                        loaded.material_surfaces,
+                        loaded.base_textured_parts,
+                        loaded.emissive_textured_parts,
+                        loaded.emissive_tex_undecodable,
+                        loaded.transmission_parts,
+                        loaded.alpha_blend_parts,
+                        loaded.unconsumed_channels,
+                        loaded.shadow_box.0[0],
+                        loaded.shadow_box.0[1],
+                        loaded.shadow_box.0[2],
+                        loaded.shadow_box.1[0],
+                        loaded.shadow_box.1[1],
+                        loaded.shadow_box.1[2],
+                        loaded.extract.env_name,
+                        loaded.extract.env_intensity,
+                        loaded.extract.tonemap,
+                        loaded.extract.bloom
+                    ));
+                    car = Some(loaded);
+                    (scene, cfg)
+                }
+                Err(e) => {
+                    if e.starts_with("BLOCKED:") {
+                        blocked_exit(e)
+                    } else {
+                        fail(e)
+                    }
+                }
+            }
+        } else {
+            (load_scene(dir.as_str()), compose_stages::welcome_config())
+        };
     print_line(format!(
-        "eevee-compose scene: parts {} lights {} triangles {} \
+        "eevee-compose scene: {} parts {} lights {} triangles {} \
          vertices {} camera [{:.2}, {:.2}, {:.2}] fov {:.1} \
-         fog {:.3} env {:.2} {}x{} samples {}\n",
+         fog {:.3} env {:.2} bloom {:.2} {}x{} samples {}\n",
+        if car.is_some() { "car" } else { "welcome" },
         scene.parts.len(),
         scene.lights.len(),
         scene.total_triangles(),
@@ -205,6 +268,7 @@ fn main() {
         scene.fov_deg,
         scene.fog_density,
         scene.env_intensity,
+        scene.bloom,
         W,
         H,
         samples
@@ -220,7 +284,7 @@ fn main() {
     };
 
     // ---- sync (once) ----
-    let sync = match compose_stages::sync_once(&scene) {
+    let sync = match compose_stages::sync_once(&scene, &cfg) {
         Ok(r) => r,
         Err(e) => fail(e),
     };
@@ -240,7 +304,7 @@ fn main() {
     dispatch(&mut trace, ComposeStage::Sync, zero_delta());
 
     // ---- shadow plan (once; factor sampled in lighting) ----
-    let shadow = compose_stages::shadow_plan();
+    let shadow = compose_stages::shadow_plan(&scene, &cfg);
     if shadow.leaks != 0 {
         fail(format!("shadow culling leaks {}", shadow.leaks));
     }
@@ -257,11 +321,11 @@ fn main() {
     ));
 
     // ---- probe capture + froxel grid (once) ----
-    let capture = match compose_stages::probe_capture(&scene) {
+    let capture = match compose_stages::probe_capture(&scene, &cfg) {
         Ok(c) => c,
         Err(e) => fail(e),
     };
-    let volume = match compose_stages::volume_build(&scene) {
+    let volume = match compose_volume_post::volume_build(&scene, &cfg) {
         Ok(v) => v,
         Err(e) => fail(e),
     };
@@ -322,18 +386,32 @@ fn main() {
             Vec::new();
         let mut reflection: Vec<[f64; 4]> = Vec::new();
         let mut reflection_weight: Vec<f64> = Vec::new();
-        let stats = match rasterize_welcome_layers(
-            &mut scene,
-            W,
-            H,
-            jitter,
-            &mut combined,
-            &mut gbuffer,
-            &mut reflection,
-            &mut reflection_weight,
-        ) {
-            Ok(v) => v,
-            Err(e) => fail(String::from(e.msg)),
+        let stats = match &car {
+            Some(loaded) => match compose_car_raster::rasterize_car_layers(
+                &scene,
+                loaded,
+                jitter,
+                &mut combined,
+                &mut gbuffer,
+                &mut reflection,
+                &mut reflection_weight,
+            ) {
+                Ok(v) => v,
+                Err(e) => fail(e),
+            },
+            None => match rasterize_welcome_layers(
+                &mut scene,
+                W,
+                H,
+                jitter,
+                &mut combined,
+                &mut gbuffer,
+                &mut reflection,
+                &mut reflection_weight,
+            ) {
+                Ok(v) => v,
+                Err(e) => fail(String::from(e.msg)),
+            },
         };
         last_stats = Some(stats);
         // Deferred: core fused shading in `combined` is
@@ -378,7 +456,7 @@ fn main() {
         // Lighting (shadow factor sampled here; sample 0
         // also lights without shadow for the delta).
         let mut lit = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
-        compose_stages::lighting(&scene, &gbuffer, true, &mut lit);
+        compose_stages::lighting(&scene, &gbuffer, true, &mut lit, &cfg);
         if s == 0 {
             let mut lit_no_shadow =
                 vec![[0.0, 0.0, 0.0, 1.0]; W * H];
@@ -387,6 +465,7 @@ fn main() {
                 &gbuffer,
                 false,
                 &mut lit_no_shadow,
+                &cfg,
             );
             d_shadow = delta_of(&lit_no_shadow, &lit);
             let cleared = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
@@ -397,6 +476,7 @@ fn main() {
         let before = combined.clone();
         let reflected_px = match compose_stages::probe_planar_apply(
             &scene,
+            &cfg,
             &gbuffer,
             &reflection,
             &reflection_weight,
@@ -409,21 +489,33 @@ fn main() {
         if s == 0 {
             d_probe = delta_of(&before, &combined);
             print_line(format!(
-                "stage probe_planar: reflected_px {}\n",
-                reflected_px
+                "stage probe_planar reflect: reflected_px {} \
+                 reflection_gain {:.2} (planar layer present: {})\n",
+                reflected_px,
+                cfg.reflection_gain,
+                reflected_px > 0
             ));
         }
         // Volume resolve.
         let before = combined.clone();
-        compose_stages::volume_resolve(&volume, &gbuffer, &mut combined);
+        compose_volume_post::volume_resolve(&volume, &gbuffer, &mut combined);
         if s == 0 {
             d_volume = delta_of(&before, &combined);
         }
-        // Post AO.
+        // Post: GTAO then bloom glare (true stage,
+        // Extract strength; stats printed sample 0).
         let before = combined.clone();
-        let post = match compose_stages::post_ao(
+        let post = match compose_volume_post::post_ao(
             &scene,
             &gbuffer,
+            &mut combined,
+        ) {
+            Ok(r) => r,
+            Err(e) => fail(e),
+        };
+        let bloom = match compose_volume_post::post_bloom(
+            &scene,
+            &cfg,
             &mut combined,
         ) {
             Ok(r) => r,
@@ -433,8 +525,21 @@ fn main() {
             d_post = delta_of(&before, &combined);
             print_line(format!(
                 "stage post: ao mean {:.4} min {:.4} \
-                 occluded_px {}\n",
-                post.mean_ao, post.min_ao, post.occluded_px
+                 occluded_px {} bloom strength {:.3} \
+                 threshold {:.2} bright_px {} \
+                 mean_added ({:.5},{:.5},{:.5}) \
+                 max_added {:.4} (bloom present: {})\n",
+                post.mean_ao,
+                post.min_ao,
+                post.occluded_px,
+                scene.bloom * cfg.bloom_scale,
+                cfg.bloom_threshold,
+                bloom.bright_px,
+                bloom.mean_added_rgb[0],
+                bloom.mean_added_rgb[1],
+                bloom.mean_added_rgb[2],
+                bloom.max_added,
+                bloom.bright_px > 0 && bloom.max_added > 0.0
             ));
         }
         // Film accumulate (CPU oracle + GPU capture).
@@ -567,6 +672,17 @@ fn main() {
             stage, face, why
         ));
         b += 1;
+    }
+    if car.is_some() {
+        let mut b = 0usize;
+        while b < COMPOSE_CAR_BLOCKED.len() {
+            let (stage, face, why) = COMPOSE_CAR_BLOCKED[b];
+            print_line(format!(
+                "BLOCKED car {:?}: {} -- {}\n",
+                stage, face, why
+            ));
+            b += 1;
+        }
     }
     let stats = last_stats.unwrap();
     print_line(format!(

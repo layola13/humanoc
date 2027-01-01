@@ -1,0 +1,428 @@
+// compose_car_raster: car CPU raster split from
+// compose_car.rt for the 1000-line cap (eevee
+// branch, line 1/8). UV texture sampling,
+// two-sided normals, metallic reflector blend;
+// same GBuffer + reflection-layer contract as
+// welcome. bob traced sole acceptance.
+
+use crate::compose_car::{
+    cross, dot, normalize, sample_tex, sub, CarCompose,
+    CAR_ENV_SCALE, CAR_LIGHT_SCALE,
+};
+use crate::compose_stages::{H, W};
+use hb_eevee_core::cpu_scene::{GBufferPixel, SCENE_FAR};
+use hb_eevee_core::welcome_scene::{
+    shade_pixel_full, WelcomeScene, WelcomeStats,
+};
+
+// ---- raster (UV + reflector extension) ----
+
+#[derive(Drop)]
+struct PixBuf {
+    depth: Vec<f64>,
+    world: Vec<[f64; 3]>,
+    normal: Vec<[f64; 3]>,
+    uv: Vec<[f64; 2]>,
+    part: Vec<i64>,
+}
+
+impl PixBuf {
+    fn new(n: usize) -> PixBuf {
+        PixBuf {
+            depth: vec![SCENE_FAR; n],
+            world: vec![[0.0; 3]; n],
+            normal: vec![[0.0, 0.0, 1.0]; n],
+            uv: vec![[0.0; 2]; n],
+            part: vec![-1; n],
+        }
+    }
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+struct ClipVert {
+    cam: [f64; 3],
+    world: [f64; 3],
+    normal: [f64; 3],
+    uv: [f64; 2],
+}
+
+fn lerp_vert(a: ClipVert, b: ClipVert, t: f64) -> ClipVert {
+    let mut out = a;
+    let mut c = 0usize;
+    while c < 3 {
+        out.cam[c] = a.cam[c] + (b.cam[c] - a.cam[c]) * t;
+        out.world[c] =
+            a.world[c] + (b.world[c] - a.world[c]) * t;
+        out.normal[c] =
+            a.normal[c] + (b.normal[c] - a.normal[c]) * t;
+        c += 1;
+    }
+    out.uv[0] = a.uv[0] + (b.uv[0] - a.uv[0]) * t;
+    out.uv[1] = a.uv[1] + (b.uv[1] - a.uv[1]) * t;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_tri(
+    part_index: usize,
+    sx: [f64; 3],
+    sy: [f64; 3],
+    sz: [f64; 3],
+    wp: [[f64; 3]; 3],
+    wn: [[f64; 3]; 3],
+    wuv: [[f64; 2]; 3],
+    buf: &mut PixBuf,
+) {
+    let area = (sx[1] - sx[0]) * (sy[2] - sy[0])
+        - (sy[1] - sy[0]) * (sx[2] - sx[0]);
+    if area.abs() <= 1e-12 {
+        return;
+    }
+    let x0 = (sx[0].min(sx[1]).min(sx[2]).floor() as i64).max(0);
+    let x1 = (sx[0].max(sx[1]).max(sx[2]).ceil() as i64)
+        .min(W as i64 - 1);
+    let y0 = (sy[0].min(sy[1]).min(sy[2]).floor() as i64).max(0);
+    let y1 = (sy[0].max(sy[1]).max(sy[2]).ceil() as i64)
+        .min(H as i64 - 1);
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let w0 = ((sx[1] - px) * (sy[2] - py)
+                - (sy[1] - py) * (sx[2] - px))
+                / area;
+            let w1 = ((sx[2] - px) * (sy[0] - py)
+                - (sy[2] - py) * (sx[0] - px))
+                / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let iw = w0 / sz[0] + w1 / sz[1] + w2 / sz[2];
+                let depth = 1.0 / iw;
+                let idx = y as usize * W + x as usize;
+                if depth < buf.depth[idx] {
+                    let b = [
+                        w0 / sz[0] / iw,
+                        w1 / sz[1] / iw,
+                        w2 / sz[2] / iw,
+                    ];
+                    buf.depth[idx] = depth;
+                    buf.part[idx] = part_index as i64;
+                    let mut a = 0usize;
+                    while a < 3 {
+                        buf.world[idx][a] = b[0] * wp[0][a]
+                            + b[1] * wp[1][a]
+                            + b[2] * wp[2][a];
+                        buf.normal[idx][a] = b[0] * wn[0][a]
+                            + b[1] * wn[1][a]
+                            + b[2] * wn[2][a];
+                        a += 1;
+                    }
+                    buf.uv[idx] = [
+                        b[0] * wuv[0][0]
+                            + b[1] * wuv[1][0]
+                            + b[2] * wuv[2][0],
+                        b[0] * wuv[0][1]
+                            + b[1] * wuv[1][1]
+                            + b[2] * wuv[2][1],
+                    ];
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn rasterize_into(
+    scene: &WelcomeScene,
+    car: &CarCompose,
+    jitter: [f64; 2],
+    mirror: bool,
+    buf: &mut PixBuf,
+) {
+    let fwd = normalize(sub(scene.camera_target, scene.camera_pos));
+    let right = normalize(cross(fwd, [0.0, 0.0, 1.0]));
+    let up = cross(right, fwd);
+    let tan_half = (scene.fov_deg * 0.5).to_radians().tan();
+    let aspect = W as f64 / H as f64;
+    let near = 0.08f64;
+    let mut pi = 0usize;
+    while pi < scene.parts.len() {
+        if mirror && car.faces[pi].reflector {
+            pi += 1;
+            continue;
+        }
+        let part = &scene.parts[pi];
+        let face = &car.faces[pi];
+        let mut t = 0usize;
+        while t + 2 < part.indices.len() {
+            let mut poly: Vec<ClipVert> = Vec::new();
+            let mut c = 0usize;
+            while c < 3 {
+                let vi = part.indices[t + c] as usize;
+                let mut p = part.positions[vi];
+                let mut n = part.normals[vi];
+                if mirror {
+                    p[2] = -p[2];
+                    n[2] = -n[2];
+                }
+                let rel = sub(p, scene.camera_pos);
+                poly.push(ClipVert {
+                    cam: [
+                        dot(rel, right),
+                        dot(rel, up),
+                        dot(rel, fwd),
+                    ],
+                    world: p,
+                    normal: n,
+                    uv: face.uvs[vi],
+                });
+                c += 1;
+            }
+            let mut clipped: Vec<ClipVert> = Vec::new();
+            let mut i = 0usize;
+            while i < poly.len() {
+                let cur = poly[i];
+                let prev = poly[(i + poly.len() - 1) % poly.len()];
+                let cur_in = cur.cam[2] >= near;
+                let prev_in = prev.cam[2] >= near;
+                if cur_in != prev_in {
+                    let f = (near - prev.cam[2])
+                        / (cur.cam[2] - prev.cam[2]);
+                    clipped.push(lerp_vert(prev, cur, f));
+                }
+                if cur_in {
+                    clipped.push(cur);
+                }
+                i += 1;
+            }
+            let mut k = 1usize;
+            while k + 1 < clipped.len() {
+                let tri = [clipped[0], clipped[k], clipped[k + 1]];
+                let mut sx = [0.0f64; 3];
+                let mut sy = [0.0f64; 3];
+                let mut sz = [0.0f64; 3];
+                let mut wp = [[0.0f64; 3]; 3];
+                let mut wn = [[0.0f64; 3]; 3];
+                let mut wuv = [[0.0f64; 2]; 3];
+                let mut c = 0usize;
+                while c < 3 {
+                    let v = tri[c];
+                    sz[c] = v.cam[2];
+                    sx[c] = (v.cam[0]
+                        / (v.cam[2] * tan_half * aspect)
+                        * 0.5
+                        + 0.5)
+                        * W as f64
+                        - jitter[0];
+                    sy[c] = (0.5
+                        - v.cam[1] / (v.cam[2] * tan_half)
+                            * 0.5)
+                        * H as f64
+                        - jitter[1];
+                    wp[c] = v.world;
+                    wn[c] = v.normal;
+                    wuv[c] = v.uv;
+                    c += 1;
+                }
+                rasterize_tri(pi, sx, sy, sz, wp, wn, wuv, buf);
+                k += 1;
+            }
+            t += 3;
+        }
+        pi += 1;
+    }
+}
+
+/// Texture-sampled albedo (linear) for one texel.
+fn albedo_at(
+    scene: &WelcomeScene,
+    car: &CarCompose,
+    part_index: usize,
+    uv: [f64; 2],
+) -> [f64; 3] {
+    let mat = &scene.parts[part_index].material;
+    let base = [
+        mat.color[0].clamp(0.0, 1.0),
+        mat.color[1].clamp(0.0, 1.0),
+        mat.color[2].clamp(0.0, 1.0),
+    ];
+    match &car.faces[part_index].base_tex {
+        Some(tex) => {
+            let t = sample_tex(tex, uv);
+            [base[0] * t[0], base[1] * t[1], base[2] * t[2]]
+        }
+        None => base,
+    }
+}
+
+/// Texture-sampled emissive radiance for one texel.
+fn emissive_at(
+    car: &CarCompose,
+    part_index: usize,
+    uv: [f64; 2],
+) -> [f64; 3] {
+    let rad = car.faces[part_index].emissive_rad;
+    match &car.faces[part_index].emissive_tex {
+        Some(tex) => {
+            let t = sample_tex(tex, uv);
+            [rad[0] * t[0], rad[1] * t[1], rad[2] * t[2]]
+        }
+        None => rad,
+    }
+}
+
+/// Car DeferredRender raster: same output contract as
+/// welcome rasterize_welcome_layers (combined +
+/// GBuffer + reflection layer/weight), with texture
+/// channels and metallic reflector blend. Combined
+/// shading is superseded by compose lighting except
+/// the reflection layer, exactly as welcome.
+pub fn rasterize_car_layers(
+    scene: &WelcomeScene,
+    car: &CarCompose,
+    jitter: [f64; 2],
+    combined: &mut [[f64; 4]],
+    gbuffer: &mut Vec<GBufferPixel>,
+    reflection: &mut Vec<[f64; 4]>,
+    reflection_weight: &mut Vec<f64>,
+) -> Result<WelcomeStats, String> {
+    let n = W * H;
+    if combined.len() != n {
+        return Err(String::from("car combined size"));
+    }
+    let mut main_buf = PixBuf::new(n);
+    rasterize_into(scene, car, jitter, false, &mut main_buf);
+    let mut refl_buf = PixBuf::new(n);
+    rasterize_into(scene, car, jitter, true, &mut refl_buf);
+    let mut stats = WelcomeStats {
+        covered: 0,
+        floor_px: 0,
+        reflection_px: 0,
+        emissive_px: 0,
+        triangles: scene.total_triangles(),
+        vertices: scene.total_vertices(),
+    };
+    gbuffer.clear();
+    reflection.clear();
+    reflection_weight.clear();
+    let mut i = 0usize;
+    while i < n {
+        let pi = main_buf.part[i];
+        if pi < 0 {
+            gbuffer.push(GBufferPixel {
+                albedo: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+                depth: SCENE_FAR,
+                hit: false,
+                is_ground: false,
+                world: [0.0; 3],
+                roughness: 1.0,
+                metallic: 0.0,
+                clearcoat: 0.0,
+                emissive: [0.0; 3],
+                part_index: -1,
+            });
+            reflection.push([0.0, 0.0, 0.0, 0.0]);
+            reflection_weight.push(0.0);
+            i += 1;
+            continue;
+        }
+        let pi = pi as usize;
+        let part = &scene.parts[pi];
+        let world = main_buf.world[i];
+        let mut normal = normalize(main_buf.normal[i]);
+        let view = normalize(sub(scene.camera_pos, world));
+        // Two-sided lighting: showroom interior faces
+        // and doubleSided car parts shade toward camera.
+        if dot(normal, view) < 0.0 {
+            normal = [-normal[0], -normal[1], -normal[2]];
+        }
+        let albedo = albedo_at(scene, car, pi, main_buf.uv[i]);
+        let emissive = emissive_at(car, pi, main_buf.uv[i]);
+        let mut rgb = shade_pixel_full(
+            scene,
+            world,
+            normal,
+            &part.material,
+            albedo,
+            emissive,
+            CAR_LIGHT_SCALE,
+            CAR_ENV_SCALE,
+        );
+        let is_reflector = car.faces[pi].reflector;
+        let mut refl_layer = [0.0, 0.0, 0.0, 0.0];
+        let mut refl_weight = 0.0f64;
+        if is_reflector && refl_buf.part[i] >= 0 {
+            let rp = refl_buf.part[i] as usize;
+            let rpart = &scene.parts[rp];
+            let mut rnormal = normalize(refl_buf.normal[i]);
+            let rview = normalize(sub(
+                scene.camera_pos,
+                refl_buf.world[i],
+            ));
+            if dot(rnormal, rview) < 0.0 {
+                rnormal = [-rnormal[0], -rnormal[1], -rnormal[2]];
+            }
+            let refl = shade_pixel_full(
+                scene,
+                refl_buf.world[i],
+                rnormal,
+                &rpart.material,
+                albedo_at(scene, car, rp, refl_buf.uv[i]),
+                emissive_at(car, rp, refl_buf.uv[i]),
+                CAR_LIGHT_SCALE,
+                CAR_ENV_SCALE,
+            );
+            let ndv = dot(normal, view).max(0.0);
+            let fresnel = 0.04 + 0.96 * (1.0 - ndv).powi(5);
+            // Metallic floor/platform (0.7/0.85,
+            // roughness 0.16/0.12): strong planar
+            // reflection, unblurred (registered).
+            let w = (part.material.metallic
+                * (1.0 - part.material.roughness)
+                * 0.55
+                + fresnel * 0.30)
+                .clamp(0.0, 0.90);
+            let mut c = 0usize;
+            while c < 3 {
+                rgb[c] =
+                    rgb[c] * (1.0 - w) + refl[c] * 0.35 * w;
+                c += 1;
+            }
+            refl_layer = [refl[0], refl[1], refl[2], 1.0];
+            refl_weight = w;
+            stats.reflection_px += 1;
+        }
+        reflection.push(refl_layer);
+        reflection_weight.push(refl_weight);
+        combined[i] = [rgb[0], rgb[1], rgb[2], 1.0];
+        stats.covered += 1;
+        if is_reflector {
+            stats.floor_px += 1;
+        }
+        if emissive[0] > 0.0
+            || emissive[1] > 0.0
+            || emissive[2] > 0.0
+        {
+            stats.emissive_px += 1;
+        }
+        gbuffer.push(GBufferPixel {
+            albedo,
+            normal,
+            depth: main_buf.depth[i],
+            hit: true,
+            is_ground: is_reflector,
+            world,
+            roughness: part.material.roughness,
+            metallic: part.material.metallic,
+            clearcoat: part.material.clearcoat,
+            emissive,
+            part_index: pi as i64,
+        });
+        i += 1;
+    }
+    Ok(stats)
+}

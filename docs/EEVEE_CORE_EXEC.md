@@ -20,7 +20,7 @@ GPU shading 仍大声 BLOCKED（`GpuStrict` 在第一个 backend 步失败，
 |---|---|---|
 | `src/executor.rt` | 859 | frame executor 状态机（含 welcome 场景接线分支） |
 | `src/executor_spec.rt` | 248 | per-step 资源契约表（自 executor 拆出保 1000 行上限，API re-export 不变） |
-| `src/welcome_scene.rt` | 948 | welcome Extract 解析 + CPU 光栅/着色（平面反射） |
+| `src/welcome_scene.rt` | 998 | welcome Extract 解析 + CPU 光栅/着色（平面反射） |
 | `src/welcome_glb.rt` | 265 | 真 GLB 部件 attach/encode（glb.ml/hb_geometry 布局） |
 | `src/film_accum.rt` | 420 | film 累积 + 显示变换 CPU 参考 |
 | `src/cpu_scene.rt` | 458 | 解析式 CPU 参考场景（非 Eevee 着色） |
@@ -31,10 +31,15 @@ GPU shading 仍大声 BLOCKED（`GpuStrict` 在第一个 backend 步失败，
 | `src/gpu_device_resources.rt` | 299 | Vulkan handle 所有权 + image/buffer 创建 |
 | `src/gpu_device_pipeline.rt` | 177 | graphics pipeline 创建 |
 | `src/gpu_device_submit.rt` | 282 | 上传 barrier/copy + draw + readback 提交 |
-| `probe.ml` | 698 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose 对照（OCaml） |
-| `src/compose.rt` | 595 | 合成编排契约：阶段表/blocked 登记/trace 状态机/delta 与帧量化（lib 内纯面） |
-| `src/compose_stages.rt` | 991 | 各阶段 apply 面（只读复用 sibling hb_eevee_* 公开面；不进 lib） |
-| `src/compose_main.rt` | 602 | 合成独立 root：八 crate 链接 + GPU film + trace/blocked 打印 |
+| `probe.ml` | 812 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose/car 对照（OCaml） |
+| `src/compose.rt` | 870 | 合成编排契约：阶段表/blocked 登记（含 car 表）/trace 状态机/delta 与帧量化/bloom glare 纯面（lib 内） |
+| `src/compose_stages.rt` | 917 | 各阶段 apply 面 + ComposeConfig 场景标定（只读复用 sibling 公开面；不进 lib） |
+| `src/compose_volume_post.rt` | 362 | volume froxel + post GTAO/bloom 阶段（自 compose_stages 拆出） |
+| `src/car_scene.rt` | 444 | car Extract 解析（118 part @node/area+spot/env box，lib 内纯面） |
+| `src/compose_car.rt` | 619 | car 真 GLB attach（hb_gpu scene_glb 公共面）+ 材质扩展/纹理（不进 lib） |
+| `src/compose_car_raster.rt` | 428 | car UV 光栅 + metallic reflector 反射层（不进 lib） |
+| `src/welcome_post.rt` | 82 | welcome background/AO/fog 步（自 welcome_scene 拆出） |
+| `src/compose_main.rt` | 718 | 合成独立 root：八 crate 链接 + 双场景 + GPU film + trace/blocked 打印 |
 
 `gpu_device*.rt`/`gpu_main.rt` 不进 `lib.rt`：`hb_eevee_core` 库保持
 core/std only（hb_cli 依赖不变），extern 声明仍只在 `hb_gpu::sys`
@@ -276,8 +281,130 @@ MRT/tile classify、area LTC、diffuse Fresnel 与
 clearcoat 层衰减、envAtlas 资产 capture、planar
 GPU capture/模糊、froxel GPU compute、welcome SSS
 （无声明，零通道）、motion blur/DOF（静态帧无
-velocity/focus 输入）、bloom/vignette、AgX/Filmic、
+velocity/focus 输入）、vignette（bloom 已真执行，见下节）、AgX/Filmic、
 >64 samples。缺口大声登记，不假装执行。
+
+## bloom + reflect 真阶段（用户优先，2027-01-01）
+
+他线无 bloom producer（hb_eevee_deferred composite
+binding 3 大声 BLOCKED、hb_eevee_post chain 无 bloom
+阶段），故 bloom 在 core composition 内真执行，不
+假冒他线面：`compose::bloom_glare`（lib 纯面）=
+soft-knee bright-pass（线性 luminance，阈值+
+0.5 膝）+ 三级 box 金字塔 + bilinear 上采样求和 +
+additive strength（Extract bloom × 场景标定），
+post 阶段 GTAO 后、film 前逐 sample 执行，root
+打印 bright_px/mean_added/max_added 与
+`bloom present: true/false`。reflect = probe/planar
+阶段镜像层真混合，root 打印 reflected_px/
+reflection_gain 与 `planar layer present`。GPU
+compositor glare pass 与 planar GPU capture/模糊
+仍登记 blocked（下表），CPU 面不冒名。
+
+welcome 实测（bloom 后）：strength 0.350、阈值
+0.60、bright_px 24964、mean_added
+(0.0358,0.0469,0.0439)、max_added 4.2391；
+reflect reflected_px 39379、gain 0.75。welcome
+compose 帧随之更新：mean_rgb (74.1,71.1,66.5) vs
+bob (70.4,71.4,60.1)，MAE (32.1,34.6,36.1)，
+RMSE 51.4，coverage_proxy 0.1743 vs 0.3580，
+linear mean (0.2267,0.2467,0.2268)，cpu checksum
+b32e517636d492c6，post delta (0.0351,0.0462,
+0.0431)/0.2424（上节 bloom 前数字为历史口径）。
+selftest core 151→155（car Extract 2 + car
+blocked 注册 1 + bloom 解析 1）。
+
+## car 第二场景全帧 composition（854×480）
+
+同一 compose root 按目录内 Extract 选择场景：
+`examples/playcanvas_car`（118 part
+file.glb@Node:gltf、5 area + 2 spot、showroom env
+2.6 box 声明、bloom 0.3、ACES/exposure -3.3 声明、
+无 fog）经 sync→shadow→GBuffer/deferred→lighting→
+probe/planar reflect→volume→post GTAO+bloom→film。
+真 GLB attach 复用 hb_gpu 公共面
+`scene_glb::parse_glb_node`（node 选择、祖先变换
+烘焙、PBR factor + baseColorTexture 解码、
+unconsumed 通道命名）只读；emissiveStrength/
+clearcoat/transmission/emissiveTexture 经 hb_gpu
+`scene_package::parse_json` + `scene_image::
+decode_image` 公共面读同一 GLB。光栅为 welcome
+形状扩展：UV base/emissive 纹理采样、双面法线、
+metallic F0/漫反射抑制、room_floor/
+room_platformtop metallic reflector 镜像层。
+场景标定为命名常数（非物理换算）：
+CAR_LIGHT_SCALE 0.0036、CAR_ENV_SCALE 0.10、
+CAR_EMISSIVE_SCALE 0.075、bloom scale 1.2/阈值
+0.35、reflection_gain 0.35；shadow 为 car 几何
+包围盒解析遮挡（hb_eevee_light culling
+plan_tiles/select/sort 真跑），volume froxel
+σ=0 真跑（car 无 fog，headlight 体积光束登记
+blocked），sync 为 plan/anchors/post 校验 + GLB
+材质 census（shader/material variant 需求登记
+blocked，不拿 welcome variant 冒充）。
+
+```text
+ocaml -I tools crates/hb_eevee_core/probe.ml   # 含 car 阶段
+build/eevee-compose examples/playcanvas_car \
+  build/eevee-compose-car 8 0.0   # VK_ICD 钉 SwiftShader
+```
+
+产物只在 `build/`：`eevee-compose-car.ppm`（GPU
+film）、`-cpu.ppm`、`-diff.ppm`、
+`eevee-compose-car-side-by-side.png`（左 bob
+traced / 右 eevee）、`eevee-compose-car-stats.txt`。
+不进 preview/画廊/相似度台账，bob traced 仍唯一
+验收。负例已验：缺 GLB exit 3、无 ICD exit 3，
+均无帧产出。
+
+实测（2027-01-01，SwiftShader 软件 Vulkan，8
+samples，selftests core 155 light 39 deferred 47
+material 58 probe 67 volume 130 post 155 shader
+50，他线计数随其未提交面浮动）：118 parts / 7
+lights / 214197 triangles / 164466 vertices，32
+materials，base_textured 10、emissive_textured
+27、emissive_tex_undecodable 0、transmission 5、
+alpha_blend 0，shadow_box
+[-1.27,-2.42,0.12]..[1.27,1.94,1.27]；coverage
+1.0000（展厅全覆盖），floor/reflector_px
+153958，reflection_px 154394，emissive_px
+341631；reflect reflected_px 153958、gain 0.35
+（present: true）；bloom strength 0.360、阈值
+0.35、bright_px 6918、mean_added
+(0.0042,0.0008,0.0007)、max_added 5.0781
+（present: true）；volume σ=0、mean
+transmittance 1.0000；GPU/CPU film exact
+100.00%、max_byte_diff 1，linear mean
+(0.0922,0.0580,0.0434)，cpu checksum
+af29db1ddbf4bc22。阶段 delta（sample0）：
+shadow (0.0008,0.0008,0.0007)/0.2388、gbuffer
+albedo (0.0903,0.0337,0.0358)/0.8194、lighting
+(0.0719,0.0460,0.0322)/0.9999、probe/planar
+(0.0176,0.0125,0.0115)/1.0、volume ~0/0.3944
+（σ=0，f32 舍入）、post (0.0054,0.0018,
+0.0015)/0.3957。
+与 bob traced car 量化对照（byte 单位，差异报告
+不是相似度分）：mean_rgb bob (63.6,50.8,40.3)
+vs eevee (62.0,52.3,47.5)，delta
+(-1.6,+1.5,+7.2)；MAE (38.9,33.9,31.1)，RMSE
+47.9；coverage_proxy bob 0.4552 vs 0.1618（角落
+像素口径：eevee 角落墙面更亮，proxy 被压低，
+如实登记不换口径）；反射区 mean_lum bob 39.3
+vs 36.6（-2.7），bright_frac 0.1770 vs 0.0590。
+目检：构图/车身/展厅面板/天花灯带/地板反射
+对位，bloom 在灯带/车灯处可见；差异为车漆更
+饱和、面板渐变更平、墙面偏灰、反射未模糊且
+镜像车底成片、地板砖纹可见、无体积光束、
+玻璃为不透明深色调。
+
+car blocked（8 条全表在 compose.rt
+COMPOSE_CAR_BLOCKED，root 与 COMPOSE_BLOCKED
+一并逐字打印）：car shader/material variant
+需求、car-box 外 caster、transmission 玻璃/
+alpha 排序、MR/normal/AO 纹理通道、box 投影
+envAtlas、platform 平面偏移/反射模糊、体积
+车灯光束、vignette/TAA/neutral tonemap（ACES
+声明以 Reinhard 参考站位，不冒名）。
 
 ## blocked 残余（不注水）
 

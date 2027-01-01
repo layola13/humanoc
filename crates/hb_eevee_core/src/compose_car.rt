@@ -1,0 +1,619 @@
+// compose_car: car second-scene load + raster for
+// the full-frame composition root (compose_main.rt,
+// eevee branch line 1/8, car composition round).
+//
+// Extract parse is hb_eevee_core::car_scene (lib);
+// geometry/material attach reuses hb_gpu's public
+// scene_glb::parse_glb_node face read-only (node
+// selection, ancestor transforms baked, PBR factors +
+// decoded baseColorTexture, unconsumed channels
+// named). Material extensions hb_gpu does not carry
+// (KHR_materials_emissive_strength / clearcoat /
+// transmission, emissiveTexture image) are read here
+// from the same GLB JSON via hb_gpu's public
+// scene_package::parse_json + scene_image::
+// decode_image faces. Positions convert glTF y-up to
+// bob z-up (x,y,z)->(x,-z,y) plus the Extract
+// transform offset; the raster below is the welcome
+// CPU raster shape extended with UV texture sampling
+// (base + emissive), two-sided normals and metallic
+// reflector parts (room_floor / room_platformtop)
+// feeding the same GBuffer + reflection-layer
+// contract the compose stages consume.
+//
+// Calibrations are named constants, not physical
+// conversions (bob area-power/env/emissive units):
+// CAR_LIGHT_SCALE / CAR_ENV_SCALE /
+// CAR_EMISSIVE_SCALE land the frame mean near the
+// bob traced preview; the quantified comparison is
+// a difference report, not a similarity score.
+// Blocked faces: COMPOSE_CAR_BLOCKED in compose.rt,
+// printed verbatim by the root. bob traced remains
+// the sole acceptance truth; the car eevee frame
+// enters no preview/gallery/ledger.
+
+use crate::compose_stages::{ComposeConfig, H, W};
+use hb_eevee_core::car_scene::{
+    parse_car_humanoc, CarExtract, CarLightKind,
+};
+use hb_eevee_core::cpu_scene::{GBufferPixel, SCENE_FAR};
+use hb_eevee_core::welcome_scene::{
+    shade_pixel_full, srgb_to_linear, WelcomeLight,
+    WelcomeMaterial, WelcomePart, WelcomeScene,
+    WelcomeStats,
+};
+
+/// Extract area/spot power -> point radiance scale.
+pub const CAR_LIGHT_SCALE: f64 = 0.0036;
+/// Env intensity 2.6 -> constant-env radiance scale.
+pub const CAR_ENV_SCALE: f64 = 0.10;
+/// Emissive factor x strength -> radiance scale
+/// (showroom strips strength 30, panels 22).
+pub const CAR_EMISSIVE_SCALE: f64 = 0.075;
+
+#[derive(Drop, Clone, Debug)]
+pub struct CarTexture {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+}
+
+#[derive(Drop)]
+pub struct CarPartFace {
+    pub uvs: Vec<[f64; 2]>,
+    pub base_tex: Option<CarTexture>,
+    pub emissive_tex: Option<CarTexture>,
+    /// Premultiplied emissive radiance factor
+    /// (factor x strength x CAR_EMISSIVE_SCALE),
+    /// texture sampled per texel when present.
+    pub emissive_rad: [f64; 3],
+    pub reflector: bool,
+}
+
+#[derive(Drop)]
+pub struct CarCompose {
+    pub cfg: ComposeConfig,
+    pub extract: CarExtract,
+    pub faces: Vec<CarPartFace>,
+    pub material_surfaces: usize,
+    pub base_textured_parts: usize,
+    pub emissive_textured_parts: usize,
+    pub emissive_tex_undecodable: usize,
+    pub transmission_parts: usize,
+    pub alpha_blend_parts: usize,
+    pub unconsumed_channels: Vec<String>,
+    pub shadow_box: ([f64; 3], [f64; 3]),
+}
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+pub fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = dot(v, v).sqrt();
+    if len <= 0.0 || !len.is_finite() {
+        [0.0, 0.0, 1.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+// ---- GLB JSON extension face (per file) ----
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+struct MatExt {
+    name: String,
+    emissive_strength: f64,
+    clearcoat: f64,
+    transmission: f64,
+    emissive_tex: Option<usize>,
+}
+
+fn json_num(v: Option<&hb_gpu::scene_package::Json>) -> Option<f64> {
+    match v {
+        Some(hb_gpu::scene_package::Json::Num(x)) => Some(*x),
+        _ => None,
+    }
+}
+
+fn json_arr<'a>(
+    v: Option<&'a hb_gpu::scene_package::Json>,
+) -> Option<&'a Vec<hb_gpu::scene_package::Json>> {
+    match v {
+        Some(hb_gpu::scene_package::Json::Arr(items)) => Some(items),
+        _ => None,
+    }
+}
+
+#[derive(Drop)]
+struct GlbJson {
+    root: hb_gpu::scene_package::Json,
+    bin_at: usize,
+    mats: Vec<MatExt>,
+}
+
+fn parse_glb_json(bytes: &[u8]) -> Result<GlbJson, String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err(String::from("car GLB bad magic"));
+    }
+    let json_len = u32::from_le_bytes([
+        bytes[12], bytes[13], bytes[14], bytes[15],
+    ]) as usize;
+    if 20 + json_len + 8 > bytes.len() {
+        return Err(String::from("car GLB truncated JSON"));
+    }
+    let text =
+        String::from_utf8_lossy(&bytes[20..20 + json_len])
+            .into_owned();
+    let root = hb_gpu::scene_package::parse_json(text.as_str())?;
+    let mut mats: Vec<MatExt> = Vec::new();
+    if let Some(items) = json_arr(root.get("materials")) {
+        let mut i = 0usize;
+        while i < items.len() {
+            let m = &items[i];
+            let name = match m.get("name") {
+                Some(hb_gpu::scene_package::Json::Str(s)) => {
+                    s.clone()
+                }
+                _ => String::new(),
+            };
+            let ext = m.get("extensions");
+            let strength = ext
+                .and_then(|e| {
+                    e.get("KHR_materials_emissive_strength")
+                })
+                .and_then(|e| json_num(e.get("emissiveStrength")))
+                .unwrap_or(1.0);
+            let clearcoat = ext
+                .and_then(|e| e.get("KHR_materials_clearcoat"))
+                .and_then(|e| json_num(e.get("clearcoatFactor")))
+                .unwrap_or(0.0);
+            let transmission = ext
+                .and_then(|e| {
+                    e.get("KHR_materials_transmission")
+                })
+                .and_then(|e| {
+                    json_num(e.get("transmissionFactor"))
+                })
+                .unwrap_or(0.0);
+            let emissive_tex = m
+                .get("emissiveTexture")
+                .and_then(|t| json_num(t.get("index")))
+                .map(|x| x as usize);
+            mats.push(MatExt {
+                name,
+                emissive_strength: strength,
+                clearcoat,
+                transmission,
+                emissive_tex,
+            });
+            i += 1;
+        }
+    }
+    Ok(GlbJson {
+        root,
+        bin_at: 20 + json_len + 8,
+        mats,
+    })
+}
+
+/// Decode a texture-index image from the GLB BIN via
+/// hb_gpu scene_image (PNG; WebP/JPEG refuse there
+/// and are counted by the caller, never faked).
+fn decode_texture(
+    glb: &GlbJson,
+    bytes: &[u8],
+    tex_index: usize,
+    mat_name: &str,
+) -> Result<CarTexture, String> {
+    let textures = json_arr(glb.root.get("textures"))
+        .ok_or_else(|| String::from("car GLB no textures"))?;
+    if tex_index >= textures.len() {
+        return Err(String::from("car GLB texture index range"));
+    }
+    let tex = &textures[tex_index];
+    let source = json_num(tex.get("source"))
+        .ok_or_else(|| String::from("car GLB texture no source"))?
+        as usize;
+    let images = json_arr(glb.root.get("images"))
+        .ok_or_else(|| String::from("car GLB no images"))?;
+    if source >= images.len() {
+        return Err(String::from("car GLB image index range"));
+    }
+    let img = &images[source];
+    let mime = match img.get("mimeType") {
+        Some(hb_gpu::scene_package::Json::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let bv = json_num(img.get("bufferView"))
+        .ok_or_else(|| String::from("car GLB image no bufferView"))?
+        as usize;
+    let views = json_arr(glb.root.get("bufferViews"))
+        .ok_or_else(|| String::from("car GLB no bufferViews"))?;
+    if bv >= views.len() {
+        return Err(String::from("car GLB bufferView range"));
+    }
+    let view = &views[bv];
+    let offset = json_num(view.get("byteOffset")).unwrap_or(0.0)
+        as usize;
+    let length = json_num(view.get("byteLength"))
+        .ok_or_else(|| String::from("car GLB bufferView length"))?
+        as usize;
+    let start = glb.bin_at + offset;
+    if start + length > bytes.len() {
+        return Err(String::from("car GLB image overruns BIN"));
+    }
+    let decoded = hb_gpu::scene_image::decode_image(
+        &bytes[start..start + length],
+        mime.as_str(),
+        mat_name,
+    )?;
+    let (mut wrap_s, mut wrap_t) = (10497u32, 10497u32);
+    if let Some(si) = json_num(tex.get("sampler")) {
+        if let Some(samplers) = json_arr(glb.root.get("samplers")) {
+            let si = si as usize;
+            if si < samplers.len() {
+                if let Some(w) =
+                    json_num(samplers[si].get("wrapS"))
+                {
+                    wrap_s = w as u32;
+                }
+                if let Some(w) =
+                    json_num(samplers[si].get("wrapT"))
+                {
+                    wrap_t = w as u32;
+                }
+            }
+        }
+    }
+    Ok(CarTexture {
+        width: decoded.width as usize,
+        height: decoded.height as usize,
+        rgba: decoded.rgba,
+        wrap_s,
+        wrap_t,
+    })
+}
+
+fn wrap_coord(u: f64, wrap: u32) -> f64 {
+    match wrap {
+        33071 => u.clamp(0.0, 1.0),
+        33648 => {
+            let m = u.rem_euclid(2.0);
+            if m > 1.0 {
+                2.0 - m
+            } else {
+                m
+            }
+        }
+        _ => u.rem_euclid(1.0),
+    }
+}
+
+/// Nearest texel, sRGB-decoded to linear.
+pub fn sample_tex(tex: &CarTexture, uv: [f64; 2]) -> [f64; 3] {
+    let u = wrap_coord(uv[0], tex.wrap_s);
+    let v = wrap_coord(uv[1], tex.wrap_t);
+    let x = ((u * tex.width as f64) as usize).min(tex.width - 1);
+    let y = ((v * tex.height as f64) as usize).min(tex.height - 1);
+    let at = (y * tex.width + x) * 4;
+    [
+        srgb_to_linear(tex.rgba[at] as f64 / 255.0),
+        srgb_to_linear(tex.rgba[at + 1] as f64 / 255.0),
+        srgb_to_linear(tex.rgba[at + 2] as f64 / 255.0),
+    ]
+}
+
+// ---- load ----
+
+pub fn load_car(
+    dir: &str,
+) -> Result<(WelcomeScene, CarCompose), String> {
+    let extract_path =
+        format!("{}/playcanvas_car.humanoc", dir);
+    let text = std::fs::read_to_string(extract_path.as_str())
+        .map_err(|e| format!("read {}: {}", extract_path, e))?;
+    let extract = parse_car_humanoc(text.as_str())
+        .map_err(|e| String::from(e.msg))?;
+    // Read each GLB once; missing asset is loud
+    // BLOCKED (root exit 3), never a proxy scene.
+    let mut file_bytes: Vec<(String, Vec<u8>, GlbJson)> = Vec::new();
+    let files = extract.files();
+    let mut fi = 0usize;
+    while fi < files.len() {
+        let path = format!("{}/{}", dir, files[fi]);
+        let bytes = std::fs::read(path.as_str()).map_err(|e| {
+            format!(
+                "BLOCKED: car part GLB {} unreadable ({}); \
+                 regenerate via examples/playcanvas_car/gen.ml, \
+                 no proxy scene",
+                path, e
+            )
+        })?;
+        let glb = parse_glb_json(&bytes[..])?;
+        file_bytes.push((files[fi].clone(), bytes, glb));
+        fi += 1;
+    }
+    let mut parts: Vec<WelcomePart> = Vec::new();
+    let mut faces: Vec<CarPartFace> = Vec::new();
+    let mut material_names: Vec<String> = Vec::new();
+    let mut base_textured = 0usize;
+    let mut emissive_textured = 0usize;
+    let mut emissive_undecodable = 0usize;
+    let mut transmission_parts = 0usize;
+    let mut alpha_blend_parts = 0usize;
+    let mut unconsumed: Vec<String> = Vec::new();
+    let mut box_min = [f64::MAX; 3];
+    let mut box_max = [f64::MIN; 3];
+    let mut pi = 0usize;
+    while pi < extract.parts.len() {
+        let decl = &extract.parts[pi];
+        let mut found: Option<usize> = None;
+        let mut fi = 0usize;
+        while fi < file_bytes.len() {
+            if file_bytes[fi].0 == decl.file {
+                found = Some(fi);
+            }
+            fi += 1;
+        }
+        let fi = found
+            .ok_or_else(|| String::from("car part file missing"))?;
+        let bytes = &file_bytes[fi].1;
+        let mesh = hb_gpu::scene_glb::parse_glb_node(
+            &bytes[..],
+            Some(decl.node.as_str()),
+        )
+        .map_err(|e| {
+            format!(
+                "car part {} ({}@{}) GLB attach: {}",
+                decl.name, decl.file, decl.node, e
+            )
+        })?;
+        if mesh.primitives.len() != 1 {
+            return Err(format!(
+                "BLOCKED: car part {} has {} primitives; \
+                 gen.ml split contract is one",
+                decl.name,
+                mesh.primitives.len()
+            ));
+        }
+        let prim = &mesh.primitives[0];
+        let mat = prim.material.clone().ok_or_else(|| {
+            format!("car part {} has no GLB material", decl.name)
+        })?;
+        if !material_names.contains(&mat.name) {
+            material_names.push(mat.name.clone());
+        }
+        let mut ui = 0usize;
+        while ui < mat.unconsumed.len() {
+            if !unconsumed.contains(&mat.unconsumed[ui]) {
+                unconsumed.push(mat.unconsumed[ui].clone());
+            }
+            ui += 1;
+        }
+        // Material extensions by name from the same file.
+        let glb = &file_bytes[fi].2;
+        let mut ext = MatExt {
+            name: mat.name.clone(),
+            emissive_strength: 1.0,
+            clearcoat: 0.0,
+            transmission: 0.0,
+            emissive_tex: None,
+        };
+        let mut mi = 0usize;
+        while mi < glb.mats.len() {
+            if glb.mats[mi].name == mat.name {
+                ext = glb.mats[mi].clone();
+            }
+            mi += 1;
+        }
+        if ext.transmission > 0.0 {
+            transmission_parts += 1;
+        }
+        if mat.alpha_mode
+            == hb_gpu::scene_glb::GlbAlphaMode::Blend
+            || mat.base_color[3] < 0.999
+        {
+            alpha_blend_parts += 1;
+        }
+        let base_tex = match &mat.base_color_image {
+            Some(img) => {
+                base_textured += 1;
+                Some(CarTexture {
+                    width: img.width as usize,
+                    height: img.height as usize,
+                    rgba: img.rgba.clone(),
+                    wrap_s: mat.wrap_s,
+                    wrap_t: mat.wrap_t,
+                })
+            }
+            None => None,
+        };
+        let emissive_tex = match ext.emissive_tex {
+            Some(ti) => {
+                match decode_texture(
+                    glb,
+                    &bytes[..],
+                    ti,
+                    mat.name.as_str(),
+                ) {
+                    Ok(t) => {
+                        emissive_textured += 1;
+                        Some(t)
+                    }
+                    Err(_) => {
+                        // WebP/JPEG emissive map: counted
+                        // loud in the report, factor-only
+                        // emissive stands, never faked.
+                        emissive_undecodable += 1;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let emissive_rad = [
+            mat.emissive[0] as f64
+                * ext.emissive_strength
+                * CAR_EMISSIVE_SCALE,
+            mat.emissive[1] as f64
+                * ext.emissive_strength
+                * CAR_EMISSIVE_SCALE,
+            mat.emissive[2] as f64
+                * ext.emissive_strength
+                * CAR_EMISSIVE_SCALE,
+        ];
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut normals: Vec<[f64; 3]> = Vec::new();
+        let mut uvs: Vec<[f64; 2]> = Vec::new();
+        let mut vi = 0usize;
+        while vi < mesh.positions.len() {
+            let p = mesh.positions[vi];
+            let n = mesh.normals[vi];
+            // glTF y-up -> bob z-up, Extract scale in
+            // bob frame, then transform offset.
+            let pos = [
+                p[0] as f64 * decl.scale[0] + decl.offset[0],
+                -(p[2] as f64) * decl.scale[1] + decl.offset[1],
+                p[1] as f64 * decl.scale[2] + decl.offset[2],
+            ];
+            if !decl.name.starts_with("room_") {
+                let mut c = 0usize;
+                while c < 3 {
+                    if pos[c] < box_min[c] {
+                        box_min[c] = pos[c];
+                    }
+                    if pos[c] > box_max[c] {
+                        box_max[c] = pos[c];
+                    }
+                    c += 1;
+                }
+            }
+            positions.push(pos);
+            normals.push([
+                n[0] as f64,
+                -(n[2] as f64),
+                n[1] as f64,
+            ]);
+            uvs.push([
+                mesh.uvs[vi][0] as f64,
+                mesh.uvs[vi][1] as f64,
+            ]);
+            vi += 1;
+        }
+        let material = WelcomeMaterial {
+            color: [
+                mat.base_color[0] as f64,
+                mat.base_color[1] as f64,
+                mat.base_color[2] as f64,
+            ],
+            metallic: mat.metallic as f64,
+            roughness: mat.roughness as f64,
+            clearcoat: ext.clearcoat,
+            emissive: [
+                mat.emissive[0] as f64,
+                mat.emissive[1] as f64,
+                mat.emissive[2] as f64,
+            ],
+            emission: ext.emissive_strength
+                * CAR_EMISSIVE_SCALE,
+            gradient: false,
+            color_linear: true,
+        };
+        parts.push(WelcomePart {
+            name: decl.name.clone(),
+            file: decl.file.clone(),
+            material,
+            positions,
+            normals,
+            indices: mesh.indices.clone(),
+        });
+        faces.push(CarPartFace {
+            uvs,
+            base_tex,
+            emissive_tex,
+            emissive_rad,
+            reflector: decl.name == "room_floor"
+                || decl.name == "room_platformtop",
+        });
+        pi += 1;
+    }
+    let mut lights: Vec<WelcomeLight> = Vec::new();
+    let mut spot_cones: Vec<[f64; 2]> = Vec::new();
+    let mut li = 0usize;
+    while li < extract.lights.len() {
+        let l = extract.lights[li];
+        lights.push(WelcomeLight {
+            pos: l.pos,
+            target: l.target,
+            color: l.color,
+            power: l.power,
+            size: l.size,
+        });
+        spot_cones.push(if l.kind == CarLightKind::Spot {
+            [l.angle_deg, l.blend]
+        } else {
+            [0.0, 0.0]
+        });
+        li += 1;
+    }
+    let scene = WelcomeScene::new(
+        extract.camera_pos,
+        extract.camera_target,
+        extract.fov_deg,
+        lights,
+        extract.background,
+        0.0,
+        extract.bloom,
+        extract.exposure,
+        extract.env_intensity,
+        parts,
+    );
+    if scene.missing_geometry() > 0 {
+        return Err(String::from(
+            "BLOCKED: car part GLB geometry not attached",
+        ));
+    }
+    let cfg = ComposeConfig {
+        light_scale: CAR_LIGHT_SCALE,
+        env_scale: CAR_ENV_SCALE,
+        spot_cones,
+        shadow_box: Some((box_min, box_max)),
+        car_material_surfaces: Some(material_names.len()),
+        volume_sigma: 0.0,
+        volume_range: [0.4, 16.0],
+        volume_anisotropy: 0.5,
+        volume_sss: 0.0,
+        bloom_scale: 1.2,
+        bloom_threshold: 0.35,
+        reflection_gain: 0.35,
+    };
+    Ok((
+        scene,
+        CarCompose {
+        cfg,
+        extract,
+        faces,
+        material_surfaces: material_names.len(),
+        base_textured_parts: base_textured,
+        emissive_textured_parts: emissive_textured,
+        emissive_tex_undecodable: emissive_undecodable,
+        transmission_parts,
+        alpha_blend_parts,
+        unconsumed_channels: unconsumed,
+        shadow_box: (box_min, box_max),
+        },
+    ))
+}
+

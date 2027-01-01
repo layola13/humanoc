@@ -696,3 +696,117 @@ let () =
      hb_eevee_* crates, GPU film SwiftShader) and compared \
      against bob traced preview under build/; bob traced \
      sole acceptance, eevee frame in no preview/ledger"
+
+(* ---- Car second-scene composition stage ----
+   Same compose root, car Extract + 118 true GLB parts
+   (gen.ml pinned fetch when missing) through sync ->
+   shadow -> gbuffer/deferred -> lighting ->
+   probe/planar reflect -> volume -> post GTAO+bloom
+   -> film (GPU film SwiftShader) at 854x480,
+   quantified against the bob traced car preview
+   under build/ only. Bloom/reflect are true stages
+   (binary prints bright_px/reflected_px); difference
+   report, not a similarity score; bob traced sole
+   acceptance, frame in no preview/gallery/ledger. *)
+let () =
+  let car_dir = "examples/playcanvas_car" in
+  if not (Sys.file_exists (car_dir ^ "/CarConcept.glb"))
+     || not (Sys.file_exists (car_dir ^ "/car-showroom.glb"))
+  then
+    run
+      [ "sh"; "-c";
+        "cd " ^ Filename.quote car_dir ^ " && ocaml gen.ml" ];
+  let icd =
+    getenv_or "EEVEE_GPU_ICD"
+      "/opt/meta-chromium/vk_swiftshader_icd.json"
+  in
+  let samples = getenv_or "EEVEE_COMPOSE_SAMPLES" "8" in
+  let ev = getenv_or "EEVEE_CAR_EV" "0.0" in
+  let cmd =
+    "VK_ICD_FILENAMES=" ^ Filename.quote icd ^ " "
+    ^ String.concat " "
+        (List.map Filename.quote
+           [ compose_bin; car_dir; "build/eevee-compose-car";
+             samples; ev ])
+  in
+  Printf.printf "+ %s\n%!" cmd;
+  let code = Sys.command cmd in
+  if code <> 0 then begin
+    Printf.eprintf
+      "eevee-compose-car probe FAILED: binary exit %d \
+       (3 = no Vulkan ICD/device or missing GLB part, \
+       loud BLOCKED)\n%!"
+      code;
+    exit code
+  end;
+  verify_ppm "build/eevee-compose-car.ppm" 854 480;
+  verify_ppm "build/eevee-compose-car-cpu.ppm" 854 480;
+  let eevee = read_ppm "build/eevee-compose-car.ppm" in
+  let (bw, bh, bob) = decode_png "preview/png/playcanvas_car.png" in
+  if bw <> 854 || bh <> 480 then
+    failwith
+      (Printf.sprintf "bob car preview %dx%d, want 854x480" bw bh);
+  let n = 854 * 480 in
+  let mae = Array.make 3 0.0 in
+  let mse = ref 0.0 in
+  for i = 0 to n - 1 do
+    for ch = 0 to 2 do
+      let d =
+        float_of_int (Char.code eevee.[i * 3 + ch])
+        -. float_of_int (Char.code bob.[i * 3 + ch])
+      in
+      mae.(ch) <- mae.(ch) +. abs_float d;
+      mse := !mse +. (d *. d)
+    done
+  done;
+  let mae = Array.map (fun s -> s /. float_of_int n) mae in
+  let rmse = sqrt (!mse /. float_of_int (n * 3)) in
+  let (bmean, bcov, bzone, bbright) = frame_stats 854 480 bob in
+  let (emean, ecov, ezone, ebright) = frame_stats 854 480 eevee in
+  let side = Bytes.create (854 * 2 * 480 * 3) in
+  for y = 0 to 479 do
+    Bytes.blit_string bob (y * 854 * 3) side (y * 854 * 2 * 3)
+      (854 * 3);
+    Bytes.blit_string eevee (y * 854 * 3) side
+      ((y * 854 * 2 * 3) + (854 * 3)) (854 * 3)
+  done;
+  Png_palette.write_png_rgb8
+    "build/eevee-compose-car-side-by-side.png" (854 * 2) 480
+    (Bytes.to_string side);
+  let lines =
+    [ "eevee compose car vs bob traced (854x480, build/ only)";
+      "left=bob traced preview/png/playcanvas_car.png \
+       right=eevee compose car (sync->shadow->gbuffer->lighting\
+       ->probe/planar reflect->volume->post GTAO+bloom->film, \
+       SwiftShader; bloom+reflect stages present, see binary \
+       bright_px/reflected_px)";
+      Printf.sprintf
+        "bob   mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
+         reflection_zone_mean_lum=%.1f bright_frac=%.4f"
+        bmean.(0) bmean.(1) bmean.(2) bcov bzone bbright;
+      Printf.sprintf
+        "eevee mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
+         reflection_zone_mean_lum=%.1f bright_frac=%.4f"
+        emean.(0) emean.(1) emean.(2) ecov ezone ebright;
+      Printf.sprintf
+        "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f \
+         mean_delta=(%.1f,%.1f,%.1f) coverage_delta=%.4f \
+         zone_lum_delta=%.1f zone_bright_delta=%.4f (byte \
+         units; different renderer/lighting, not a \
+         similarity score, no ledger)"
+        mae.(0) mae.(1) mae.(2) rmse
+        (emean.(0) -. bmean.(0))
+        (emean.(1) -. bmean.(1))
+        (emean.(2) -. bmean.(2))
+        (ecov -. bcov) (ezone -. bzone) (ebright -. bbright) ]
+  in
+  List.iter print_endline lines;
+  let oc = open_out "build/eevee-compose-car-stats.txt" in
+  List.iter (fun l -> output_string oc (l ^ "\n")) lines;
+  close_out oc;
+  print_endline
+    "probe ok: eevee compose car frame executed (Extract+true \
+     GLB parts, reflect+bloom stages, GPU film SwiftShader) \
+     and compared against bob traced car preview under \
+     build/; bob traced sole acceptance, eevee frame in no \
+     preview/ledger"

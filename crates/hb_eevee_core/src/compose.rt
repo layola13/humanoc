@@ -221,8 +221,10 @@ pub const COMPOSE_BLOCKED: &[(ComposeStage, &'static str, &'static str)] = &[
     ),
     (
         ComposeStage::Post,
-        "bloom/vignette",
-        "Extract declares bloom; no eevee post face executes it in composition",
+        "vignette",
+        "Extract declares vignette upstream; bloom executes in core \
+         composition (bright-pass pyramid, compose::bloom_glare) since \
+         hb_eevee_post/hb_eevee_deferred have no bloom producer",
     ),
     (
         ComposeStage::Film,
@@ -235,6 +237,74 @@ pub const COMPOSE_BLOCKED: &[(ComposeStage, &'static str, &'static str)] = &[
         "fused GPU accumulate bound, loud in gpu_film",
     ),
 ];
+
+/// Car-scene blocked registry (second composition
+/// scene): faces the car frame does NOT execute, on
+/// top of COMPOSE_BLOCKED. The root prints both tables
+/// verbatim for a car frame.
+pub const COMPOSE_CAR_BLOCKED: &[(ComposeStage, &'static str, &'static str)] = &[
+    (
+        ComposeStage::Sync,
+        "car shader/material variant demand",
+        "hb_eevee_shader/hb_eevee_material carry welcome variants only; \
+         car sync validates plan/anchors/post + GLB material census",
+    ),
+    (
+        ComposeStage::Shadow,
+        "car shadow casters beyond analytic car-box",
+        "body-box proxy scaled to car bounds; wheels/mirrors/showroom \
+         casters and VSM GPU render not executed",
+    ),
+    (
+        ComposeStage::GBufferDeferred,
+        "transmission glass + alpha blend sorting",
+        "glass renders as opaque dark tint (gen.ml normalised factor); \
+         KHR_materials_transmission not executed",
+    ),
+    (
+        ComposeStage::Lighting,
+        "metallicRoughness/normal/occlusion texture channels",
+        "factors + baseColor/emissive textures sampled; MR/normal/AO \
+         maps named unconsumed by hb_gpu material face",
+    ),
+    (
+        ComposeStage::ProbePlanar,
+        "box-projected showroom envAtlas IBL",
+        "constant-env capture at declared intensity; roomBox \
+         projection + envAtlas asset not executed",
+    ),
+    (
+        ComposeStage::ProbePlanar,
+        "platform planar plane offset + roughness blur",
+        "mirrored raster across z=0 for floor and platform top, \
+         unblurred; platform 0.12 plane offset registered",
+    ),
+    (
+        ComposeStage::Volume,
+        "volumetric headlight beams",
+        "car declares no fog; froxel channel runs at zero density \
+         with headlight scatter registered, not faked",
+    ),
+    (
+        ComposeStage::Post,
+        "vignette/TAA + neutral tonemap",
+        "Extract declares bloom 0.3/ACES; bloom executes in core \
+         composition, GTAO + Reinhard display reference stands, \
+         not ACES/neutral",
+    ),
+];
+
+pub fn car_blocked_for(stage: ComposeStage) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < COMPOSE_CAR_BLOCKED.len() {
+        if COMPOSE_CAR_BLOCKED[i].0 == stage {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
 
 pub fn stage_spec(stage: ComposeStage) -> &'static StageSpec {
     let mut i = 0usize;
@@ -381,6 +451,174 @@ pub fn compare_rgb8(
         coverage_a: cov_a as f64 * inv,
         coverage_b: cov_b as f64 * inv,
     })
+}
+
+/// Bloom/glare stage face (user priority 2027-01-01:
+/// bloom+reflect must be true composition stages).
+/// No sibling crate has a bloom producer
+/// (hb_eevee_deferred composite binding 3 is loud
+/// BLOCKED, hb_eevee_post chain has no bloom stage),
+/// so the composition executes it here: soft-knee
+/// bright-pass over linear luminance, three-level
+/// box-downsample pyramid, bilinear upsample sum,
+/// additive strength. Deterministic CPU face; the
+/// GPU compositor glare pass remains registered
+/// blocked in docs, this is not claimed as it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomStats {
+    pub bright_px: usize,
+    pub mean_added_rgb: [f64; 3],
+    pub max_added: f64,
+}
+
+fn bloom_downsample(
+    src: &[[f64; 3]],
+    w: usize,
+    h: usize,
+) -> (Vec<[f64; 3]>, usize, usize) {
+    let dw = (w / 2).max(1);
+    let dh = (h / 2).max(1);
+    let mut out = vec![[0.0f64; 3]; dw * dh];
+    let mut y = 0usize;
+    while y < dh {
+        let mut x = 0usize;
+        while x < dw {
+            let mut sum = [0.0f64; 3];
+            let mut count = 0.0f64;
+            let mut dy = 0usize;
+            while dy < 2 {
+                let sy = (y * 2 + dy).min(h - 1);
+                let mut dx = 0usize;
+                while dx < 2 {
+                    let sx = (x * 2 + dx).min(w - 1);
+                    let p = src[sy * w + sx];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    count += 1.0;
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            out[y * dw + x] = [
+                sum[0] / count,
+                sum[1] / count,
+                sum[2] / count,
+            ];
+            x += 1;
+        }
+        y += 1;
+    }
+    (out, dw, dh)
+}
+
+fn bloom_sample(
+    img: &[[f64; 3]],
+    w: usize,
+    h: usize,
+    u: f64,
+    v: f64,
+) -> [f64; 3] {
+    let x = (u * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+    let y = (v * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let top = img[y0 * w + x0][c] * (1.0 - fx)
+            + img[y0 * w + x1][c] * fx;
+        let bot = img[y1 * w + x0][c] * (1.0 - fx)
+            + img[y1 * w + x1][c] * fx;
+        out[c] = top * (1.0 - fy) + bot * fy;
+        c += 1;
+    }
+    out
+}
+
+/// Add bloom glare into `combined` in place. Strength
+/// 0 is an exact no-op (stats zero); non-finite input
+/// or extent mismatch fails loud.
+pub fn bloom_glare(
+    combined: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    strength: f64,
+    threshold: f64,
+) -> EeveeResult<BloomStats> {
+    let n = width * height;
+    if n == 0 || combined.len() != n || !strength.is_finite()
+        || !threshold.is_finite() || strength < 0.0
+    {
+        return Err(eevee_err(
+            "hb_eevee_core: compose bloom extent/params",
+        ));
+    }
+    let mut stats = BloomStats {
+        bright_px: 0,
+        mean_added_rgb: [0.0; 3],
+        max_added: 0.0,
+    };
+    if strength == 0.0 {
+        return Ok(stats);
+    }
+    // Bright-pass with soft knee: weight ramps
+    // 0->1 over [threshold, threshold+0.5].
+    let mut bright: Vec<[f64; 3]> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let p = combined[i];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite()
+        {
+            return Err(eevee_err(
+                "hb_eevee_core: compose bloom non-finite",
+            ));
+        }
+        let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        let w = ((lum - threshold) / 0.5).clamp(0.0, 1.0);
+        if w > 0.0 {
+            stats.bright_px += 1;
+        }
+        bright.push([p[0] * w, p[1] * w, p[2] * w]);
+        i += 1;
+    }
+    let (l1, w1, h1) = bloom_downsample(&bright, width, height);
+    let (l2, w2, h2) = bloom_downsample(&l1, w1, h1);
+    let (l3, w3, h3) = bloom_downsample(&l2, w2, h2);
+    let mut y = 0usize;
+    while y < height {
+        let v = (y as f64 + 0.5) / height as f64;
+        let mut x = 0usize;
+        while x < width {
+            let u = (x as f64 + 0.5) / width as f64;
+            let a = bloom_sample(&l1, w1, h1, u, v);
+            let b = bloom_sample(&l2, w2, h2, u, v);
+            let c3 = bloom_sample(&l3, w3, h3, u, v);
+            let idx = y * width + x;
+            let mut ch = 0usize;
+            while ch < 3 {
+                let added = strength
+                    * (0.5 * a[ch] + 0.3 * b[ch] + 0.2 * c3[ch]);
+                combined[idx][ch] += added;
+                stats.mean_added_rgb[ch] += added;
+                if added > stats.max_added {
+                    stats.max_added = added;
+                }
+                ch += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let inv = 1.0 / n as f64;
+    stats.mean_added_rgb[0] *= inv;
+    stats.mean_added_rgb[1] *= inv;
+    stats.mean_added_rgb[2] *= inv;
+    Ok(stats)
 }
 
 /// Trace state machine: stages must be dispatched in
@@ -531,6 +769,20 @@ pub fn selftest() -> EeveeResult<usize> {
         validate_stage_anchors()? >= 20,
         "compose anchors exist in frame plan",
     )?;
+    // Car blocked registry: every stage except film
+    // carries a car-specific gap, film inherits the
+    // shared AgX/sample entries.
+    let mut car_ok = COMPOSE_CAR_BLOCKED.len() == 8;
+    let mut i = 0usize;
+    while i < order.len() {
+        if order[i] != ComposeStage::Film
+            && car_blocked_for(order[i]) == 0
+        {
+            car_ok = false;
+        }
+        i += 1;
+    }
+    n += check(car_ok, "compose car blocked registry per stage")?;
     // Trace: in-order completes, out-of-order and
     // missing-stage finish fail loud, failed latches.
     let zero = StageDelta {
@@ -590,6 +842,29 @@ pub fn selftest() -> EeveeResult<usize> {
             && (cmp2.mean_rgb_a[0] - 57.5).abs() < 1e-12
             && compare_rgb8(&a, &b, 3, 2).is_err(),
         "compose frame compare exact + loud mismatch",
+    )?;
+    // Bloom glare: black field adds exactly zero,
+    // constant bright field adds strength*value
+    // (pyramid of a constant is the constant, weights
+    // sum to 1), zero strength is a no-op, bad extent
+    // loud.
+    let mut black = vec![[0.0, 0.0, 0.0, 1.0]; 64];
+    let bs = bloom_glare(&mut black, 8, 8, 0.35, 0.6)?;
+    let mut bright = vec![[2.0, 1.0, 0.5, 1.0]; 64];
+    let bs2 = bloom_glare(&mut bright, 8, 8, 0.35, 0.6)?;
+    let mut noop = vec![[2.0, 1.0, 0.5, 1.0]; 64];
+    let bs3 = bloom_glare(&mut noop, 8, 8, 0.0, 0.6)?;
+    n += check(
+        bs.bright_px == 0
+            && bs.max_added == 0.0
+            && black[0] == [0.0, 0.0, 0.0, 1.0]
+            && bs2.bright_px == 64
+            && (bright[0][0] - 2.7).abs() < 1e-9
+            && (bs2.mean_added_rgb[0] - 0.7).abs() < 1e-9
+            && bs3.max_added == 0.0
+            && noop[0] == [2.0, 1.0, 0.5, 1.0]
+            && bloom_glare(&mut noop, 4, 8, 0.35, 0.6).is_err(),
+        "compose bloom glare exact + loud mismatch",
     )?;
     Ok(n)
 }
