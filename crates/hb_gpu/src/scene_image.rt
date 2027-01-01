@@ -1,0 +1,577 @@
+// hb_gpu::scene_image — texture picture decoding for
+// the gpu-scene package consumer (texture line,
+// 2027-01-01): PNG bytes (external texture= picture or
+// GLB/gltf embedded baseColorTexture image) -> RGBA8
+// pixels for sampler upload. PNG is the picture format
+// the project surface states (texture= file=*.png in
+// every example; GLB images may also be JPEG, which
+// refuses loudly by mime here -- no JPEG decoder in
+// tree yet, registered residual, never a grey proxy).
+//
+// Supported PNG, loudly bounded: colour types 0 (grey),
+// 2 (RGB), 3 (palette + PLTE, tRNS alpha), 4
+// (grey+alpha), 6 (RGBA); bit depths 1/2/4/8/16 per
+// type legality; interlace 0 and Adam7; filters
+// 0..4; tRNS for grey/RGB/palette; chunk CRCs
+// verified; IDAT zlib via scene_inflate (Adler
+// verified). Gamma/colour-profile chunks are not
+// applied: pixels stay sRGB-encoded exactly as stored
+// and the lit shader's decodeGamma converts, matching
+// PlayCanvas diffuseMap with sRGB encoding. 16-bit
+// samples keep the high byte (named reduction).
+// Dimensions cap 8192 per axis / 64M pixels so a
+// corrupt header cannot allocate unbounded.
+
+use crate::scene_inflate::unzlib;
+
+#[derive(Drop, Clone, Debug)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major RGBA8, top row first (PNG order; the
+    /// sampler upload keeps it, glTF UV origin is
+    /// top-left so no flip anywhere in the chain).
+    pub rgba: Vec<u8>,
+    /// True when any alpha byte < 255 (report data:
+    /// distinguishes a cutout picture from an opaque
+    /// one without re-scanning downstream).
+    pub has_alpha: bool,
+}
+
+fn err(msg: &str) -> String {
+    format!("scene image: {}", msg)
+}
+
+fn err_at(what: &str, name: &str) -> String {
+    format!("scene image: {}: {}", what, name)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < data.len() {
+        crc ^= data[i] as u32;
+        let mut k = 0;
+        while k < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn u32_be(bytes: &[u8], off: usize) -> u32 {
+    ((bytes[off] as u32) << 24)
+        | ((bytes[off + 1] as u32) << 16)
+        | ((bytes[off + 2] as u32) << 8)
+        | (bytes[off + 3] as u32)
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+struct PngHead {
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    color_type: u32,
+    interlace: u32,
+}
+
+fn channels(color_type: u32) -> Result<u32, String> {
+    match color_type {
+        0 | 3 => Ok(1),
+        2 => Ok(3),
+        4 => Ok(2),
+        6 => Ok(4),
+        _ => Err(err("png colour type unsupported")),
+    }
+}
+
+fn depth_legal(color_type: u32, depth: u32) -> bool {
+    match color_type {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        _ => false,
+    }
+}
+
+/// Decode one PNG picture. `name` labels errors with
+/// the asset the caller was reading.
+pub fn decode_png(
+    bytes: &[u8],
+    name: &str,
+) -> Result<RgbaImage, String> {
+    let magic: [u8; 8] =
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 8 || &bytes[0..8] != &magic[..] {
+        return Err(err_at("not a PNG picture", name));
+    }
+    let mut head: Option<PngHead> = None;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    let mut seen_iend = false;
+    let mut at = 8usize;
+    while at < bytes.len() {
+        if at + 12 > bytes.len() {
+            return Err(err_at("png truncated chunk", name));
+        }
+        let len = u32_be(bytes, at) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        if at + 12 + len > bytes.len() {
+            return Err(err_at("png chunk overruns file", name));
+        }
+        let data = &bytes[at + 8..at + 8 + len];
+        let want_crc = u32_be(bytes, at + 8 + len);
+        let mut crc_data: Vec<u8> = Vec::new();
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        if crc32(&crc_data) != want_crc {
+            return Err(err_at("png chunk CRC mismatch", name));
+        }
+        match kind {
+            b"IHDR" => {
+                if head.is_some() || len != 13 {
+                    return Err(err_at("png bad IHDR", name));
+                }
+                let h = PngHead {
+                    width: u32_be(data, 0),
+                    height: u32_be(data, 4),
+                    bit_depth: data[8] as u32,
+                    color_type: data[9] as u32,
+                    interlace: data[12] as u32,
+                };
+                if data[10] != 0 || data[11] != 0 {
+                    return Err(err_at(
+                        "png compression/filter method", name));
+                }
+                if h.width == 0 || h.height == 0
+                    || h.width > 8192 || h.height > 8192
+                    || (h.width as u64) * (h.height as u64)
+                        > 64 * 1024 * 1024
+                {
+                    return Err(err_at(
+                        "png dimensions out of range", name));
+                }
+                if !depth_legal(h.color_type, h.bit_depth) {
+                    return Err(err_at(
+                        "png bit depth illegal for type",
+                        name));
+                }
+                if h.interlace > 1 {
+                    return Err(err_at(
+                        "png interlace method unknown", name));
+                }
+                head = Some(h);
+            }
+            b"PLTE" => {
+                if len % 3 != 0 || len == 0 || len > 768 {
+                    return Err(err_at("png bad PLTE", name));
+                }
+                let mut i = 0;
+                while i < len {
+                    palette.push([data[i], data[i + 1],
+                                  data[i + 2]]);
+                    i += 3;
+                }
+            }
+            b"tRNS" => {
+                trns = data.to_vec();
+            }
+            b"IDAT" => {
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => {
+                seen_iend = true;
+                at += 12 + len;
+                break;
+            }
+            _ => {
+                // Ancillary chunks (gAMA/cHRM/iCCP/text)
+                // are not applied, see header; a critical
+                // unknown chunk (uppercase first letter)
+                // refuses instead of guessing.
+                if kind[0] >= b'A' && kind[0] <= b'Z' {
+                    return Err(err_at(
+                        "png unknown critical chunk", name));
+                }
+            }
+        }
+        at += 12 + len;
+    }
+    if !seen_iend {
+        return Err(err_at("png has no IEND", name));
+    }
+    if at != bytes.len() {
+        return Err(err_at("png trailing bytes after IEND",
+                          name));
+    }
+    let head = match head {
+        Some(h) => h,
+        None => return Err(err_at("png has no IHDR", name)),
+    };
+    if head.color_type == 3 && palette.is_empty() {
+        return Err(err_at("png palette type without PLTE",
+                          name));
+    }
+    if idat.is_empty() {
+        return Err(err_at("png has no IDAT", name));
+    }
+    let raw = unzlib(&idat)
+        .map_err(|e| err_at(e.as_str(), name))?;
+    unfilter(&head, &palette, &trns, &raw, name)
+}
+
+/// One Adam7 pass (or the single non-interlaced pass):
+/// (x_start, y_start, x_step, y_step).
+const PASSES: [(u32, u32, u32, u32); 7] = [
+    (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+    (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+fn pass_extent(
+    full: u32,
+    start: u32,
+    step: u32,
+) -> u32 {
+    if full <= start {
+        0
+    } else {
+        (full - start + step - 1) / step
+    }
+}
+
+fn unfilter(
+    head: &PngHead,
+    palette: &[[u8; 3]],
+    trns: &[u8],
+    raw: &[u8],
+    name: &str,
+) -> Result<RgbaImage, String> {
+    let ch = channels(head.color_type)?;
+    let bits_per_pixel = ch * head.bit_depth;
+    let mut rgba =
+        vec![0u8; (head.width * head.height * 4) as usize];
+    let passes: &[(u32, u32, u32, u32)] =
+        if head.interlace == 1 {
+            &PASSES[..]
+        } else {
+            &[(0, 0, 1, 1)][..]
+        };
+    let mut at = 0usize;
+    let mut pi = 0;
+    while pi < passes.len() {
+        let (xs, ys, xstep, ystep) = passes[pi];
+        pi += 1;
+        let pw = pass_extent(head.width, xs, xstep);
+        let ph = pass_extent(head.height, ys, ystep);
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let row_bytes =
+            ((pw * bits_per_pixel + 7) / 8) as usize;
+        // Filter bpp: whole bytes per pixel, min 1.
+        let bpp = ((bits_per_pixel + 7) / 8) as usize;
+        let mut prev = vec![0u8; row_bytes];
+        let mut row = 0u32;
+        while row < ph {
+            if at + 1 + row_bytes > raw.len() {
+                return Err(err_at(
+                    "png pixel data truncated", name));
+            }
+            let filter = raw[at];
+            let mut line =
+                raw[at + 1..at + 1 + row_bytes].to_vec();
+            at += 1 + row_bytes;
+            unfilter_row(filter, &mut line, &prev, bpp)
+                .map_err(|e| err_at(e.as_str(), name))?;
+            let y = ys + row * ystep;
+            let mut col = 0u32;
+            while col < pw {
+                let x = xs + col * xstep;
+                let px = sample_pixel(
+                    head, palette, trns, &line, col, name)?;
+                let off =
+                    ((y * head.width + x) * 4) as usize;
+                rgba[off..off + 4].copy_from_slice(&px);
+                col += 1;
+            }
+            prev = line;
+            row += 1;
+        }
+    }
+    if at != raw.len() {
+        return Err(err_at(
+            "png pixel data has trailing bytes", name));
+    }
+    let mut has_alpha = false;
+    let mut i = 3;
+    while i < rgba.len() {
+        if rgba[i] < 255 {
+            has_alpha = true;
+            break;
+        }
+        i += 4;
+    }
+    Ok(RgbaImage {
+        width: head.width,
+        height: head.height,
+        rgba,
+        has_alpha,
+    })
+}
+
+fn unfilter_row(
+    filter: u8,
+    line: &mut [u8],
+    prev: &[u8],
+    bpp: usize,
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < line.len() {
+        let left = if i >= bpp { line[i - bpp] } else { 0 };
+        let up = prev[i];
+        let up_left =
+            if i >= bpp { prev[i - bpp] } else { 0 };
+        let pred: u8 = match filter {
+            0 => 0,
+            1 => left,
+            2 => up,
+            3 => (((left as u32) + (up as u32)) / 2) as u8,
+            4 => paeth(left, up, up_left),
+            _ => return Err(err("png filter type unknown")),
+        };
+        line[i] = line[i].wrapping_add(pred);
+        i += 1;
+    }
+    Ok(())
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// One sample (channel value) at pixel `col`, channel
+/// `chan`, scaled to 8 bits (sub-byte depths scale by
+/// bit replication, 16-bit keeps the high byte).
+fn sample(
+    head: &PngHead,
+    line: &[u8],
+    col: u32,
+    chan: u32,
+) -> u32 {
+    let ch = channels(head.color_type).unwrap_or(1);
+    let bit = (col * ch + chan) * head.bit_depth;
+    match head.bit_depth {
+        16 => {
+            let byte = (bit / 8) as usize;
+            ((line[byte] as u32) << 8)
+                | (line[byte + 1] as u32)
+        }
+        8 => line[(bit / 8) as usize] as u32,
+        depth => {
+            let byte = line[(bit / 8) as usize] as u32;
+            let shift = 8 - depth - (bit % 8);
+            (byte >> shift) & ((1u32 << depth) - 1)
+        }
+    }
+}
+
+fn to8(head: &PngHead, v: u32) -> u8 {
+    match head.bit_depth {
+        16 => (v >> 8) as u8,
+        8 => v as u8,
+        4 => (v * 17) as u8,
+        2 => (v * 85) as u8,
+        _ => (v * 255) as u8,
+    }
+}
+
+fn sample_pixel(
+    head: &PngHead,
+    palette: &[[u8; 3]],
+    trns: &[u8],
+    line: &[u8],
+    col: u32,
+    name: &str,
+) -> Result<[u8; 4], String> {
+    match head.color_type {
+        0 => {
+            let v = sample(head, line, col, 0);
+            let g = to8(head, v);
+            let mut a = 255u8;
+            if trns.len() >= 2 {
+                let t = ((trns[0] as u32) << 8)
+                    | (trns[1] as u32);
+                if v == t {
+                    a = 0;
+                }
+            }
+            Ok([g, g, g, a])
+        }
+        2 => {
+            let r = sample(head, line, col, 0);
+            let g = sample(head, line, col, 1);
+            let b = sample(head, line, col, 2);
+            let mut a = 255u8;
+            if trns.len() >= 6 {
+                let tr = ((trns[0] as u32) << 8)
+                    | (trns[1] as u32);
+                let tg = ((trns[2] as u32) << 8)
+                    | (trns[3] as u32);
+                let tb = ((trns[4] as u32) << 8)
+                    | (trns[5] as u32);
+                if r == tr && g == tg && b == tb {
+                    a = 0;
+                }
+            }
+            Ok([to8(head, r), to8(head, g), to8(head, b), a])
+        }
+        3 => {
+            let idx = sample(head, line, col, 0) as usize;
+            if idx >= palette.len() {
+                return Err(err_at(
+                    "png palette index out of range", name));
+            }
+            let p = palette[idx];
+            let a = if idx < trns.len() {
+                trns[idx]
+            } else {
+                255
+            };
+            Ok([p[0], p[1], p[2], a])
+        }
+        4 => {
+            let g = to8(head, sample(head, line, col, 0));
+            let a = to8(head, sample(head, line, col, 1));
+            Ok([g, g, g, a])
+        }
+        6 => Ok([
+            to8(head, sample(head, line, col, 0)),
+            to8(head, sample(head, line, col, 1)),
+            to8(head, sample(head, line, col, 2)),
+            to8(head, sample(head, line, col, 3)),
+        ]),
+        _ => Err(err("png colour type unsupported")),
+    }
+}
+
+/// Decode by stated mime (GLB image mimeType) or, when
+/// `mime` is empty, by magic bytes (external picture).
+/// JPEG refuses by name: no decoder in tree yet.
+pub fn decode_image(
+    bytes: &[u8],
+    mime: &str,
+    name: &str,
+) -> Result<RgbaImage, String> {
+    match mime {
+        "image/png" | "" => {
+            if bytes.len() >= 3
+                && bytes[0] == 0xFF
+                && bytes[1] == 0xD8
+                && bytes[2] == 0xFF
+            {
+                return Err(err_at(
+                    "JPEG picture: no decoder in tree \
+                     yet (registered residual)",
+                    name));
+            }
+            decode_png(bytes, name)
+        }
+        "image/jpeg" => Err(err_at(
+            "JPEG picture: no decoder in tree yet \
+             (registered residual)",
+            name)),
+        other => Err(err_at(
+            "picture mime unsupported", other)),
+    }
+}
+
+pub fn selftest() -> Result<usize, String> {
+    // 2x1 RGBA PNG built by hand: filter 0 row
+    // (255,0,0,255) (0,255,0,128), stored zlib.
+    let png = sample_png();
+    let img = decode_png(&png, "selftest")?;
+    if img.width != 2 || img.height != 1
+        || img.rgba != vec![255, 0, 0, 255, 0, 255, 0, 128]
+        || !img.has_alpha
+    {
+        return Err(err("selftest: rgba decode"));
+    }
+    let mut bad = png.clone();
+    let n = bad.len();
+    bad[n - 1] ^= 0xFF;
+    if decode_png(&bad, "selftest").is_ok() {
+        return Err(err("selftest: bad CRC accepted"));
+    }
+    if decode_image(&[0xFF, 0xD8, 0xFF, 0xE0],
+                    "image/jpeg", "x.jpg").is_ok()
+    {
+        return Err(err("selftest: jpeg not refused"));
+    }
+    Ok(3)
+}
+
+fn sample_png() -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4],
+             data: &[u8]) {
+        out.extend_from_slice(
+            &(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data: Vec<u8> = Vec::new();
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(
+            &crc32(&crc_data).to_be_bytes());
+    }
+    let mut out: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+    ];
+    let mut ihdr: Vec<u8> = Vec::new();
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    // Raw scanline: filter 0 + two RGBA pixels.
+    let raw: [u8; 9] =
+        [0, 255, 0, 0, 255, 0, 255, 0, 128];
+    // zlib stored block + Adler-32 of raw.
+    let mut idat: Vec<u8> = vec![0x78, 0x01, 0x01];
+    idat.extend_from_slice(
+        &(raw.len() as u16).to_le_bytes());
+    idat.extend_from_slice(
+        &(!(raw.len() as u16)).to_le_bytes());
+    idat.extend_from_slice(&raw);
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    let mut i = 0;
+    while i < raw.len() {
+        a = (a + raw[i] as u32) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
