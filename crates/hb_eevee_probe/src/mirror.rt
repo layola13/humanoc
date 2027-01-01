@@ -1,0 +1,423 @@
+// Planar mirror CPU reference render (eevee line 4 exec).
+// Scene objects above a z=0 glossy checker floor; the
+// floor is the synced planar probe plane and reflected
+// rays go through reflect_direction, tracing the mirrored
+// scene for real so spheres/box appear in the floor.
+// Object shading samples the sphere-probe atlas for env
+// reflection (exec.rt). PPM framing lives here too.
+// CPU reference only: GPU planar capture stays loud
+// blocked; bob traced remains the acceptance truth.
+
+use crate::exec::{
+    sample_probe, OctahedralAtlas, ATLAS_EXTENT, RENDER_H, RENDER_W,
+};
+use crate::planar::{reflect_direction, sync_planar, PlanarProbe};
+use crate::sphere::SphereProbeHarmonic;
+use crate::types::{
+    clamp01, vec3, Mat4, Vec3, SPHERE_PROBE_MIPMAP_LEVELS,
+};
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn mix3(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    a.mul_scalar(1.0 - t).add(b.mul_scalar(t))
+}
+
+fn powi(mut base: f64, mut e: u32) -> f64 {
+    let mut out = 1.0;
+    while e > 0 {
+        if e & 1 == 1 {
+            out *= base;
+        }
+        base *= base;
+        e >>= 1;
+    }
+    out
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hit {
+    t: f64,
+    normal: Vec3,
+    albedo: Vec3,
+    emissive: Vec3,
+    roughness: f64,
+    kind: u32, // 0 sphere, 1 box, 2 floor
+}
+
+fn hit_sphere(
+    origin: Vec3,
+    dir: Vec3,
+    center: Vec3,
+    radius: f64,
+    albedo: Vec3,
+) -> Option<Hit> {
+    let oc = origin.sub(center);
+    let b = oc.dot(dir);
+    let c = oc.dot(oc) - radius * radius;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = -b - disc.sqrt();
+    if t <= 1e-4 {
+        return None;
+    }
+    let p = origin.add_scaled(dir, t);
+    Some(Hit {
+        t,
+        normal: p.sub(center).mul_scalar(1.0 / radius),
+        albedo,
+        emissive: Vec3::ZERO,
+        roughness: 0.22,
+        kind: 0,
+    })
+}
+
+fn hit_box(
+    origin: Vec3,
+    dir: Vec3,
+    center: Vec3,
+    half: Vec3,
+    albedo: Vec3,
+    emissive: Vec3,
+) -> Option<Hit> {
+    let lo = center.sub(half);
+    let hi = center.add(half);
+    let o = [origin.x, origin.y, origin.z];
+    let d = [dir.x, dir.y, dir.z];
+    let los = [lo.x, lo.y, lo.z];
+    let his = [hi.x, hi.y, hi.z];
+    let mut tmin = 0.0f64;
+    let mut tmax = 1e30f64;
+    let mut axis = 0usize;
+    let mut sign = 1.0f64;
+    let mut a = 0usize;
+    while a < 3 {
+        if d[a].abs() < 1e-12 {
+            if o[a] < los[a] || o[a] > his[a] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[a];
+            let mut t0 = (los[a] - o[a]) * inv;
+            let mut t1 = (his[a] - o[a]) * inv;
+            let mut s = -1.0f64;
+            if inv < 0.0 {
+                let tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+                s = 1.0;
+            }
+            if t0 > tmin {
+                tmin = t0;
+                axis = a;
+                sign = s;
+            }
+            if t1 < tmax {
+                tmax = t1;
+            }
+            if tmin > tmax {
+                return None;
+            }
+        }
+        a += 1;
+    }
+    if tmin <= 1e-4 {
+        return None;
+    }
+    let normal = match axis {
+        0 => vec3(sign, 0.0, 0.0),
+        1 => vec3(0.0, sign, 0.0),
+        _ => vec3(0.0, 0.0, sign),
+    };
+    Some(Hit {
+        t: tmin,
+        normal,
+        albedo,
+        emissive,
+        roughness: 0.35,
+        kind: 1,
+    })
+}
+
+/// Scene objects above the z=0 floor: red + blue spheres,
+/// green box, emissive yellow pillar. Recognisable
+/// colours are the point: the floor reflection must show
+/// them mirrored, per-channel pixel counts prove it.
+fn trace_objects(origin: Vec3, dir: Vec3) -> Option<Hit> {
+    let mut best: Option<Hit> = None;
+    let mut consider = |h: Option<Hit>, best: &mut Option<Hit>| {
+        if let Some(hit) = h {
+            let better = match best {
+                None => true,
+                Some(b) => hit.t < b.t,
+            };
+            if better {
+                *best = Some(hit);
+            }
+        }
+    };
+    consider(
+        hit_sphere(origin, dir, vec3(-1.6, 0.8, 1.05), 1.05, vec3(0.85, 0.10, 0.08)),
+        &mut best,
+    );
+    consider(
+        hit_sphere(origin, dir, vec3(1.75, 1.15, 0.78), 0.78, vec3(0.08, 0.22, 0.90)),
+        &mut best,
+    );
+    consider(
+        hit_box(
+            origin,
+            dir,
+            vec3(0.15, 2.35, 0.85),
+            vec3(0.72, 0.72, 0.85),
+            vec3(0.10, 0.75, 0.22),
+            Vec3::ZERO,
+        ),
+        &mut best,
+    );
+    consider(
+        hit_box(
+            origin,
+            dir,
+            vec3(-3.0, 2.7, 1.45),
+            vec3(0.34, 0.34, 1.45),
+            vec3(0.90, 0.72, 0.10),
+            vec3(0.55, 0.40, 0.05),
+        ),
+        &mut best,
+    );
+    best
+}
+
+fn shade_object(
+    atlas: &OctahedralAtlas,
+    sh: SphereProbeHarmonic,
+    origin: Vec3,
+    dir: Vec3,
+    hit: &Hit,
+) -> (Vec3, f64) {
+    let sun_dir = vec3(0.45, 0.35, 0.82).normalize();
+    let diffuse = 0.30 + 0.85 * hit.normal.dot(sun_dir).max(0.0);
+    // Env reflection off the sphere probe: the welcome
+    // pain point, computed from the captured atlas.
+    let refl_dir = dir.sub(hit.normal.mul_scalar(2.0 * dir.dot(hit.normal)));
+    let env = sample_probe(atlas, sh, refl_dir, hit.roughness)
+        .unwrap_or(Vec3::ZERO);
+    let _ = origin;
+    let color = hit
+        .albedo
+        .mul_scalar(diffuse)
+        .add(env.mul_scalar(0.38))
+        .add(hit.emissive);
+    (color, lum(env))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub floor_px: usize,
+    pub floor_reflect_object_px: usize,
+    pub floor_reflect_red_px: usize,
+    pub floor_reflect_blue_px: usize,
+    pub floor_reflect_green_px: usize,
+    pub object_px: usize,
+    pub background_px: usize,
+    pub floor_mean_lum: f64,
+    pub floor_reflect_contrib_mean: f64,
+    pub object_env_refl_mean: f64,
+    pub image_mean_lum: f64,
+}
+
+/// Render the planar-probe scene. The floor is the planar
+/// probe plane (z=0, probe synced from identity axes);
+/// reflected rays go through reflect_direction, exactly
+/// the mirror the GPU capture view would render.
+pub fn render_planar(
+    atlas: &OctahedralAtlas,
+    sh: SphereProbeHarmonic,
+) -> (Vec<Vec3>, RenderStats) {
+    let probe: PlanarProbe =
+        sync_planar(Mat4::identity(), 12.0, 0.01, 0.0, false)
+            .expect("identity planar probe");
+    let cam = vec3(0.0, -7.2, 3.1);
+    let target = vec3(0.0, 0.9, 0.55);
+    let forward = target.sub(cam).normalize();
+    let right = forward.cross(vec3(0.0, 0.0, 1.0)).normalize();
+    let up = right.cross(forward).normalize();
+    let tan_half = 0.36f64;
+    let aspect = RENDER_W as f64 / RENDER_H as f64;
+    let mut pixels: Vec<Vec3> = Vec::new();
+    let mut stats = RenderStats::default();
+    let mut floor_lum_sum = 0.0;
+    let mut contrib_sum = 0.0;
+    let mut env_sum = 0.0;
+    let mut image_sum = 0.0;
+    let mut py = 0usize;
+    while py < RENDER_H {
+        let mut px = 0usize;
+        while px < RENDER_W {
+            let ndc_x = (2.0 * (px as f64 + 0.5) / RENDER_W as f64 - 1.0)
+                * aspect
+                * tan_half;
+            let ndc_y =
+                (1.0 - 2.0 * (py as f64 + 0.5) / RENDER_H as f64) * tan_half;
+            let dir = forward
+                .add_scaled(right, ndc_x)
+                .add_scaled(up, ndc_y)
+                .normalize();
+            let color = match trace_objects(cam, dir) {
+                Some(hit) => {
+                    stats.object_px += 1;
+                    let (c, env_lum) = shade_object(atlas, sh, cam, dir, &hit);
+                    env_sum += env_lum;
+                    c
+                }
+                None => {
+                    if dir.z < -1e-9 {
+                        let t = -cam.z / dir.z;
+                        let p = cam.add_scaled(dir, t);
+                        if p.x.abs() < 9.0 && p.y > -4.0 && p.y < 9.0 {
+                            stats.floor_px += 1;
+                            let checker =
+                                ((p.x.floor() as i64 + p.y.floor() as i64)
+                                    .rem_euclid(2))
+                                    as f64;
+                            let floor_albedo = mix3(
+                                vec3(0.16, 0.17, 0.19),
+                                vec3(0.34, 0.35, 0.38),
+                                checker,
+                            );
+                            let diffuse = floor_albedo.mul_scalar(0.85);
+                            // Planar mirror: reflect the view
+                            // ray in the probe plane and trace
+                            // the mirrored scene for real.
+                            let rdir = reflect_direction(&probe, dir)
+                                .unwrap_or(vec3(dir.x, dir.y, -dir.z));
+                            let rorigin = p.add(vec3(0.0, 0.0, 1e-3));
+                            let reflected =
+                                match trace_objects(rorigin, rdir) {
+                                    Some(rhit) => {
+                                        stats.floor_reflect_object_px += 1;
+                                        if rhit.albedo.x > 0.6
+                                            && rhit.albedo.y < 0.3
+                                        {
+                                            stats.floor_reflect_red_px += 1;
+                                        } else if rhit.albedo.z > 0.6 {
+                                            stats.floor_reflect_blue_px += 1;
+                                        } else if rhit.albedo.y > 0.6
+                                            && rhit.albedo.x < 0.3
+                                        {
+                                            stats.floor_reflect_green_px += 1;
+                                        }
+                                        shade_object(
+                                            atlas, sh, rorigin, rdir, &rhit,
+                                        )
+                                        .0
+                                    }
+                                    None => sample_probe(
+                                        atlas,
+                                        sh,
+                                        rdir,
+                                        0.06,
+                                    )
+                                    .unwrap_or(Vec3::ZERO),
+                                };
+                            let cos_view = (-dir.z).clamp(0.0, 1.0);
+                            let fresnel = 0.55
+                                + 0.45 * powi(1.0 - cos_view, 5);
+                            let c = mix3(diffuse, reflected, fresnel);
+                            floor_lum_sum += lum(c);
+                            contrib_sum += lum(c) - lum(diffuse);
+                            c
+                        } else {
+                            stats.background_px += 1;
+                            sample_probe(atlas, sh, dir, 0.0)
+                                .unwrap_or(Vec3::ZERO)
+                        }
+                    } else {
+                        stats.background_px += 1;
+                        sample_probe(atlas, sh, dir, 0.0)
+                            .unwrap_or(Vec3::ZERO)
+                    }
+                }
+            };
+            image_sum += lum(color);
+            pixels.push(color);
+            px += 1;
+        }
+        py += 1;
+    }
+    let total = (RENDER_W * RENDER_H) as f64;
+    if stats.floor_px > 0 {
+        stats.floor_mean_lum = floor_lum_sum / stats.floor_px as f64;
+        stats.floor_reflect_contrib_mean =
+            contrib_sum / stats.floor_px as f64;
+    }
+    if stats.object_px > 0 {
+        stats.object_env_refl_mean = env_sum / stats.object_px as f64;
+    }
+    stats.image_mean_lum = image_sum / total;
+    (pixels, stats)
+}
+
+fn tonemap_byte(v: f64) -> u8 {
+    let c = clamp01(v / (1.0 + v.max(0.0)));
+    (c.sqrt() * 255.0 + 0.5) as u8
+}
+
+pub fn ppm_bytes(width: usize, height: usize, pixels: &Vec<Vec3>) -> Vec<u8> {
+    let header = format!("P6
+{} {}
+255
+", width, height);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(header.as_bytes());
+    let mut i = 0usize;
+    while i < pixels.len() {
+        out.push(tonemap_byte(pixels[i].x));
+        out.push(tonemap_byte(pixels[i].y));
+        out.push(tonemap_byte(pixels[i].z));
+        i += 1;
+    }
+    out
+}
+
+/// Atlas mip strip image: all 5 levels side by side, so
+/// the convolve blur is visible in one PPM.
+pub fn atlas_ppm(atlas: &OctahedralAtlas) -> (usize, usize, Vec<Vec3>) {
+    let mut width = 0usize;
+    let mut mip = 0usize;
+    while mip < SPHERE_PROBE_MIPMAP_LEVELS as usize {
+        width += atlas.extent(mip) + 2;
+        mip += 1;
+    }
+    let height = ATLAS_EXTENT;
+    let mut pixels: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < width * height {
+        pixels.push(vec3(0.02, 0.02, 0.02));
+        i += 1;
+    }
+    let mut x_off = 0usize;
+    mip = 0;
+    while mip < SPHERE_PROBE_MIPMAP_LEVELS as usize {
+        let extent = atlas.extent(mip);
+        let mut y = 0usize;
+        while y < extent {
+            let mut x = 0usize;
+            while x < extent {
+                pixels[y * width + x_off + x] = atlas.texel(mip, x, y);
+                x += 1;
+            }
+            y += 1;
+        }
+        x_off += extent + 2;
+        mip += 1;
+    }
+    (width, height, pixels)
+}
+

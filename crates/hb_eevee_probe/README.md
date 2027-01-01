@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 45 checks.
+`tools/rattle_std.ml`). Selftest: 62 checks (45 semantic + 17 exec).
 
 ## Landed
 
@@ -70,6 +70,23 @@ Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
   sphere/world atlas reallocation decisions, rerender
   tagging, auto-bake gating, resolution init.
 
+## Exec face (line 4 exec round)
+
+- `src/exec.rt` — octahedral atlas capture (128 tile,
+  analytic HDR env), 5-level box mip chain, fold-aware
+  bilinear + roughness trilinear sampling, roughness mix
+  to SH diffuse; SH L0+L1 projection by Fibonacci
+  quadrature vs closed-form coefficients/irradiance.
+- `src/mirror.rt` — planar mirror CPU render 320x180:
+  glossy checker floor = synced planar probe plane,
+  reflected rays via `reflect_direction` trace the
+  mirrored scene (red/blue spheres, green box, yellow
+  pillar recognisable in the floor: 6321 reflect-object
+  px of 32102 floor px); objects sample the sphere
+  atlas for env reflection. PPMs to `build/`
+  (eevee-probe-planar.ppm, eevee-probe-atlas.ppm),
+  not committed. Detail: docs/EEVEE_PROBE_EXEC.md.
+
 ## Loud blocked / residuals
 
 - GPU execution, all of it: cubemap capture, octahedral
@@ -80,7 +97,8 @@ Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
   bake passes (LightEval/RayBuild/LightPropagate/
   IrradianceCapture/IrradianceOffset/Bounds), viewport
   display passes. `*_gpu_blocked()` returns a loud error;
-  nothing here renders. Bob traced remains the acceptance
+  the exec face above is CPU reference only. Bob traced
+  remains the acceptance
   truth; no probe frame enters preview/similarity/verify.
 - Shader-side formulas not in the assigned upstream files
   are CPU reference forms from the shared constants/layout,
@@ -96,9 +114,9 @@ Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 - `sphere_layer_count` on an empty scene returns 0,
   verbatim upstream; atlas allocation with 0 layers is
   part of the blocked GPU face.
-- Not wired into `tools/build.ml` / `hb_cli` selftest
-  (outside this line's path); coordinator to register
-  `hb_eevee_probe` (deps core/std) when merging lines.
+- Registered in `tools/build.ml` (deps core/std) and
+  linked into hb_cli; exec PPMs are build/ artifacts,
+  never committed, never preview/ledger.
 - Depsgraph/DNA object access, depsgraph recalc flags and
   evaluated-object lookup are host execution; inputs are
   plain structs keyed by caller-supplied u64.

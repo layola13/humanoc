@@ -1,0 +1,698 @@
+// Probe/GI CPU execution face (eevee line 4, exec round).
+//
+// The semantic surface (sphere.rt / planar.rt) only planned
+// captures; this module actually executes the CPU reference
+// of the three probe mechanisms, so reflection pixels are
+// really computed, not registered:
+//   1. sphere probe: analytic environment captured into an
+//      octahedral atlas tile, box-downsampled mip chain
+//      (SPHERE_PROBE_MIPMAP_LEVELS), fold-aware bilinear +
+//      roughness trilinear sampling, roughness mix toward
+//      SH irradiance (roughness_mix_factor).
+//   2. planar probe: mirror reflection rendered for real —
+//      primary rays hit a glossy checker floor, the
+//      reflected ray (reflect_direction of the synced
+//      planar probe) traces the scene again, so the red /
+//      blue spheres and green box appear mirrored in the
+//      floor. Sphere shading also samples the sphere-probe
+//      atlas for env reflection. Output is a PPM frame.
+//   3. SH L0+L1: projection of analytic environments by
+//      Fibonacci-sphere quadrature through sh_accumulate,
+//      checked against closed-form coefficients and
+//      irradiance; orthonormality checked numerically.
+//
+// Semantics reimplemented from the EEVEE probe design
+// (GPL reference read-only, no code copied). This is a CPU
+// reference, not the GPU capture/convolve/select shaders:
+// those stay loud blocked (types.rt). Bob traced remains
+// the sole acceptance truth; no frame here enters
+// preview/similarity/ledger. Deterministic, no IO here
+// (main.rt writes the PPM bytes this module returns).
+
+use crate::mirror::{atlas_ppm, ppm_bytes, render_planar, RenderStats};
+use crate::planar::{reflect_direction, reflect_point, sync_planar};
+use crate::sphere::{
+    low_freq_light, octahedral_decode, octahedral_encode, roughness_mix_factor,
+    roughness_to_lod, sh_accumulate, sh_basis, sh_irradiance, SphereProbeHarmonic,
+    SH_L0, SH_L1,
+};
+use crate::types::{
+    clamp01, vec2, vec3, Mat4, Vec3, SPHERE_PROBE_MIPMAP_LEVELS,
+};
+
+pub const ATLAS_EXTENT: usize = 128;
+pub const RENDER_W: usize = 320;
+pub const RENDER_H: usize = 180;
+const PI: f64 = 3.141592653589793;
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn mix3(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    a.mul_scalar(1.0 - t).add(b.mul_scalar(t))
+}
+
+fn powi(mut base: f64, mut e: u32) -> f64 {
+    let mut out = 1.0;
+    while e > 0 {
+        if e & 1 == 1 {
+            out *= base;
+        }
+        base *= base;
+        e >>= 1;
+    }
+    out
+}
+
+/// Analytic environment the sphere probe captures: sky
+/// gradient (zenith blue -> horizon pale -> dark ground),
+/// a sun disc, and three coloured directional lobes so
+/// atlas orientation and env reflection are recognisable
+/// per direction. Radiance, HDR (sun >> 1).
+pub fn analytic_env(dir: Vec3) -> Vec3 {
+    let d = dir.normalize();
+    let horizon = vec3(0.62, 0.68, 0.74);
+    let zenith = vec3(0.10, 0.28, 0.72);
+    let ground = vec3(0.10, 0.09, 0.08);
+    let mut c = if d.z >= 0.0 {
+        mix3(horizon, zenith, powi(d.z, 1).sqrt())
+    } else {
+        mix3(horizon, ground, clamp01(-d.z * 2.5))
+    };
+    let sun_dir = vec3(0.45, 0.35, 0.82).normalize();
+    let sd = d.dot(sun_dir).max(0.0);
+    c = c.add(vec3(1.0, 0.92, 0.78).mul_scalar(powi(sd, 350) * 24.0));
+    c = c.add(vec3(1.0, 0.85, 0.60).mul_scalar(powi(sd, 8) * 0.35));
+    let lobes = [
+        (vec3(-0.75, 0.45, 0.35).normalize(), vec3(0.85, 0.16, 0.10), 0.55),
+        (vec3(0.80, -0.30, 0.30).normalize(), vec3(0.10, 0.30, 0.95), 0.50),
+        (vec3(0.05, 0.90, 0.25).normalize(), vec3(0.12, 0.80, 0.25), 0.45),
+    ];
+    let mut i = 0usize;
+    while i < lobes.len() {
+        let (ld, lc, amp) = lobes[i];
+        let t = d.dot(ld).max(0.0);
+        c = c.add(lc.mul_scalar(powi(t, 6) * amp));
+        i += 1;
+    }
+    c
+}
+
+/// Smooth gradient environment with closed-form SH:
+/// L(d) = base + slope * d.z per channel (kept positive).
+fn gradient_env(dir: Vec3) -> Vec3 {
+    let d = dir.normalize();
+    vec3(
+        0.45 + 0.35 * d.z,
+        0.55 + 0.30 * d.z,
+        0.70 + 0.25 * d.z,
+    )
+}
+
+/// One captured sphere-probe atlas tile: octahedral mip
+/// chain, mip 0 = ATLAS_EXTENT, each next level half.
+#[derive(Drop, Clone, Debug)]
+pub struct OctahedralAtlas {
+    pub mips: Vec<Vec<Vec3>>,
+}
+
+impl OctahedralAtlas {
+    pub fn extent(&self, mip: usize) -> usize {
+        ATLAS_EXTENT >> mip
+    }
+    pub fn texel(&self, mip: usize, x: usize, y: usize) -> Vec3 {
+        self.mips[mip][y * self.extent(mip) + x]
+    }
+}
+
+/// Capture: every mip-0 texel centre decodes through the
+/// octahedral mapping and evaluates the environment —
+/// the CPU form of cubemap capture + octahedral remap.
+/// `kind`: 0 = analytic_env, 1 = constant, 2 = gradient.
+pub fn capture_atlas(kind: u32, constant: Vec3) -> OctahedralAtlas {
+    let mut level: Vec<Vec3> = Vec::new();
+    let mut y = 0usize;
+    while y < ATLAS_EXTENT {
+        let mut x = 0usize;
+        while x < ATLAS_EXTENT {
+            let uv = vec2(
+                (x as f64 + 0.5) / ATLAS_EXTENT as f64,
+                (y as f64 + 0.5) / ATLAS_EXTENT as f64,
+            );
+            let dir = octahedral_decode(uv).unwrap_or(vec3(0.0, 0.0, 1.0));
+            level.push(match kind {
+                1 => constant,
+                2 => gradient_env(dir),
+                _ => analytic_env(dir),
+            });
+            x += 1;
+        }
+        y += 1;
+    }
+    // Convolve chain: 2x2 box downsample per level (the
+    // CPU form of the convolve dispatch plan; box mean is
+    // preserved exactly, checked in run_exec).
+    let mut mips: Vec<Vec<Vec3>> = Vec::new();
+    mips.push(level);
+    let mut mip = 1usize;
+    while mip < SPHERE_PROBE_MIPMAP_LEVELS as usize {
+        let src_extent = ATLAS_EXTENT >> (mip - 1);
+        let dst_extent = ATLAS_EXTENT >> mip;
+        let mut dst: Vec<Vec3> = Vec::new();
+        let mut dy = 0usize;
+        while dy < dst_extent {
+            let mut dx = 0usize;
+            while dx < dst_extent {
+                let sx = dx * 2;
+                let sy = dy * 2;
+                let s = &mips[mip - 1];
+                let sum = s[sy * src_extent + sx]
+                    .add(s[sy * src_extent + sx + 1])
+                    .add(s[(sy + 1) * src_extent + sx])
+                    .add(s[(sy + 1) * src_extent + sx + 1]);
+                dst.push(sum.mul_scalar(0.25));
+                dx += 1;
+            }
+            dy += 1;
+        }
+        mips.push(dst);
+        mip += 1;
+    }
+    OctahedralAtlas { mips }
+}
+
+/// Fold-aware texel fetch: indices outside the tile wrap
+/// through the octahedral fold (decode the out-of-range
+/// uv to a direction, re-encode, take that texel), which
+/// is the topology the GPU sampler gets from the remap
+/// border. Without this the -z pole and equator seams
+/// sample mirrored garbage.
+fn fetch_fold(atlas: &OctahedralAtlas, mip: usize, ix: i64, iy: i64) -> Vec3 {
+    let extent = atlas.extent(mip) as i64;
+    if ix >= 0 && iy >= 0 && ix < extent && iy < extent {
+        return atlas.texel(mip, ix as usize, iy as usize);
+    }
+    let uv = vec2(
+        (ix as f64 + 0.5) / extent as f64,
+        (iy as f64 + 0.5) / extent as f64,
+    );
+    match octahedral_decode(uv) {
+        Some(dir) => match octahedral_encode(dir) {
+            Some(w) => {
+                let e = extent as f64;
+                let x = ((w.x * e) as i64).min(extent - 1).max(0);
+                let y = ((w.y * e) as i64).min(extent - 1).max(0);
+                atlas.texel(mip, x as usize, y as usize)
+            }
+            None => Vec3::ZERO,
+        },
+        None => Vec3::ZERO,
+    }
+}
+
+/// Bilinear sample of one mip level in a direction.
+pub fn sample_mip(atlas: &OctahedralAtlas, mip: usize, dir: Vec3) -> Option<Vec3> {
+    let uv = octahedral_encode(dir)?;
+    let extent = atlas.extent(mip) as f64;
+    let fx = uv.x * extent - 0.5;
+    let fy = uv.y * extent - 0.5;
+    let ix = fx.floor() as i64;
+    let iy = fy.floor() as i64;
+    let tx = fx - ix as f64;
+    let ty = fy - iy as f64;
+    let c00 = fetch_fold(atlas, mip, ix, iy);
+    let c10 = fetch_fold(atlas, mip, ix + 1, iy);
+    let c01 = fetch_fold(atlas, mip, ix, iy + 1);
+    let c11 = fetch_fold(atlas, mip, ix + 1, iy + 1);
+    Some(mix3(mix3(c00, c10, tx), mix3(c01, c11, tx), ty))
+}
+
+/// Roughness sampling: roughness -> lod (sphere.rt), then
+/// trilinear between the two neighbouring mip levels.
+/// Loud None on zero direction / non-finite roughness.
+pub fn sample_roughness(
+    atlas: &OctahedralAtlas,
+    dir: Vec3,
+    roughness: f64,
+) -> Option<Vec3> {
+    if !roughness.is_finite() {
+        return None;
+    }
+    let lod = roughness_to_lod(roughness);
+    let lo = lod.floor() as usize;
+    let hi = (lo + 1).min(SPHERE_PROBE_MIPMAP_LEVELS as usize - 1);
+    let a = sample_mip(atlas, lo, dir)?;
+    if hi == lo {
+        return Some(a);
+    }
+    let b = sample_mip(atlas, hi, dir)?;
+    Some(mix3(a, b, lod - lo as f64))
+}
+
+/// Full probe sample: convolved atlas blended toward SH
+/// diffuse radiance (irradiance / pi) by the roughness
+/// mix factor, the forward-evaluation form of the sphere
+/// probe. At roughness >= 0.9 this is pure SH diffuse.
+pub fn sample_probe(
+    atlas: &OctahedralAtlas,
+    sh: SphereProbeHarmonic,
+    dir: Vec3,
+    roughness: f64,
+) -> Option<Vec3> {
+    let spec = sample_roughness(atlas, dir, roughness)?;
+    let mix = roughness_mix_factor(roughness);
+    if mix <= 0.0 {
+        return Some(spec);
+    }
+    let diffuse = sh_irradiance(sh, dir)?.mul_scalar(1.0 / PI);
+    Some(mix3(spec, diffuse, mix))
+}
+
+/// Fibonacci-sphere direction i of n (deterministic
+/// quadrature nodes, equal solid angle 4*pi/n).
+fn fibonacci_dir(i: usize, n: usize) -> Vec3 {
+    let golden = PI * (3.0 - 5.0f64.sqrt());
+    let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let theta = golden * i as f64;
+    vec3(r * theta.cos(), r * theta.sin(), z)
+}
+
+/// Project an environment into SH L0+L1 by quadrature
+/// through sh_accumulate. `kind` as in capture_atlas;
+/// kind 3 projects the captured atlas itself (sampled at
+/// roughness 0), closing capture -> SH -> irradiance.
+pub fn project_sh(
+    kind: u32,
+    constant: Vec3,
+    atlas: Option<&OctahedralAtlas>,
+    samples: usize,
+) -> SphereProbeHarmonic {
+    let mut acc = SphereProbeHarmonic::zero();
+    let weight = 4.0 * PI / samples as f64;
+    let mut i = 0usize;
+    while i < samples {
+        let dir = fibonacci_dir(i, samples);
+        let radiance = match kind {
+            1 => constant,
+            2 => gradient_env(dir),
+            3 => match atlas {
+                Some(a) => sample_roughness(a, dir, 0.0).unwrap_or(Vec3::ZERO),
+                None => Vec3::ZERO,
+            },
+            _ => analytic_env(dir),
+        };
+        if let Some(next) = sh_accumulate(acc, radiance, dir, weight) {
+            acc = next;
+        }
+        i += 1;
+    }
+    acc
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExecStats {
+    pub checks: usize,
+    pub octa_roundtrip_max_err: f64,
+    pub sun_lum_rough0: f64,
+    pub sun_lum_rough035: f64,
+    pub sun_lum_rough07: f64,
+    pub sh_const_irr_err: f64,
+    pub sh_grad_irr_err: f64,
+    pub render: RenderStats,
+}
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+/// Execute everything and assert against analytic values.
+/// Returns stats + planar PPM + atlas PPM bytes.
+pub fn run_exec() -> Result<(ExecStats, Vec<u8>, Vec<u8>), &'static str> {
+    let mut stats = ExecStats::default();
+    let mut n = 0usize;
+
+    // 1. Octahedral encode/decode roundtrip over the
+    // sphere (Fibonacci + poles/axes): direction error.
+    let mut max_err = 0.0f64;
+    let mut i = 0usize;
+    while i < 4096 {
+        let dir = fibonacci_dir(i, 4096);
+        let uv = octahedral_encode(dir).ok_or("octa encode")?;
+        if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+            return Err("octa uv range");
+        }
+        let back = octahedral_decode(uv).ok_or("octa decode")?;
+        let err = 1.0 - dir.dot(back);
+        if err > max_err {
+            max_err = err;
+        }
+        i += 1;
+    }
+    let axes = [
+        vec3(1.0, 0.0, 0.0),
+        vec3(-1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, -1.0, 0.0),
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, -1.0),
+    ];
+    i = 0;
+    while i < axes.len() {
+        let uv = octahedral_encode(axes[i]).ok_or("octa axis encode")?;
+        let back = octahedral_decode(uv).ok_or("octa axis decode")?;
+        if 1.0 - axes[i].dot(back) > 1e-12 {
+            return Err("octa axis roundtrip");
+        }
+        i += 1;
+    }
+    if max_err > 1e-12 {
+        return Err("octa roundtrip err");
+    }
+    stats.octa_roundtrip_max_err = max_err;
+    n += 1;
+
+    // Capture the analytic env + its SH.
+    let atlas = capture_atlas(0, Vec3::ZERO);
+    let sh = project_sh(0, Vec3::ZERO, None, 16384);
+
+    // 2. Captured texels equal the analytic env at the
+    // decoded texel-centre directions (capture is real).
+    let mut checked = 0usize;
+    let mut y = 0usize;
+    while y < ATLAS_EXTENT {
+        let mut x = 0usize;
+        while x < ATLAS_EXTENT {
+            if (x * 7 + y * 13) % 29 == 0 {
+                let uv = vec2(
+                    (x as f64 + 0.5) / ATLAS_EXTENT as f64,
+                    (y as f64 + 0.5) / ATLAS_EXTENT as f64,
+                );
+                let dir = octahedral_decode(uv).ok_or("capture decode")?;
+                let expect = analytic_env(dir);
+                let got = atlas.texel(0, x, y);
+                if !got.equals_approx(expect, 1e-12) {
+                    return Err("atlas capture texel");
+                }
+                checked += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if checked < 100 {
+        return Err("atlas capture coverage");
+    }
+    n += 1;
+
+    // 3. Mip chain shape + box mean preservation.
+    if atlas.mips.len() != SPHERE_PROBE_MIPMAP_LEVELS as usize
+        || atlas.extent(0) != 128
+        || atlas.extent(4) != 8
+    {
+        return Err("mip chain shape");
+    }
+    let mean_of = |mip: usize| {
+        let mut sum = Vec3::ZERO;
+        let mut k = 0usize;
+        while k < atlas.mips[mip].len() {
+            sum = sum.add(atlas.mips[mip][k]);
+            k += 1;
+        }
+        sum.mul_scalar(1.0 / atlas.mips[mip].len() as f64)
+    };
+    if !mean_of(4).equals_approx(mean_of(0), 1e-9) {
+        return Err("mip mean preservation");
+    }
+    n += 1;
+
+    // 4. Constant env: every mip and every roughness
+    // sample returns the constant exactly.
+    let const_c = vec3(0.30, 0.55, 0.80);
+    let const_atlas = capture_atlas(1, const_c);
+    let const_sh = project_sh(1, const_c, None, 32768);
+    let probe_dirs = [
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.6, -0.5, 0.62).normalize(),
+        vec3(-0.3, 0.8, -0.52).normalize(),
+        vec3(0.0, 0.0, -1.0),
+    ];
+    i = 0;
+    while i < probe_dirs.len() {
+        let mut r = 0usize;
+        while r <= 10 {
+            let rough = r as f64 / 10.0;
+            let got = sample_probe(&const_atlas, const_sh, probe_dirs[i], rough)
+                .ok_or("const sample")?;
+            if !got.equals_approx(const_c, 2e-4) {
+                return Err("const env sample");
+            }
+            r += 1;
+        }
+        i += 1;
+    }
+    n += 1;
+
+    // 5. Roughness blur: sun peak luminance strictly
+    // decreases as roughness (lod) grows.
+    let sun_dir = vec3(0.45, 0.35, 0.82).normalize();
+    let s0 = lum(sample_roughness(&atlas, sun_dir, 0.0).ok_or("sun r0")?);
+    let s1 = lum(sample_roughness(&atlas, sun_dir, 0.35).ok_or("sun r35")?);
+    let s2 = lum(sample_roughness(&atlas, sun_dir, 0.7).ok_or("sun r70")?);
+    if !(s0 > s1 && s1 > s2 && s0 > 2.0) {
+        return Err("roughness blur monotonic");
+    }
+    stats.sun_lum_rough0 = s0;
+    stats.sun_lum_rough035 = s1;
+    stats.sun_lum_rough07 = s2;
+    n += 1;
+
+    // 6. Roughness mix: at 0.9 the sample is pure SH
+    // diffuse; at 0.0 pure atlas; lod endpoints exact.
+    if roughness_to_lod(0.0) != 0.0
+        || !near(roughness_to_lod(0.7), 4.0, 1e-12)
+        || roughness_mix_factor(0.7) != 0.0
+        || roughness_mix_factor(0.9) != 1.0
+    {
+        return Err("roughness lod/mix endpoints");
+    }
+    let mixed = sample_probe(&atlas, sh, sun_dir, 0.95).ok_or("mix sample")?;
+    let diffuse = sh_irradiance(sh, sun_dir)
+        .ok_or("mix irradiance")?
+        .mul_scalar(1.0 / PI);
+    if !mixed.equals_approx(diffuse, 1e-12) {
+        return Err("roughness mix to SH");
+    }
+    n += 1;
+
+    // 7. Fold continuity at the -z pole (uv corners):
+    // directions near -z from different azimuths sample
+    // nearly the same colour; a naive clamp sampler
+    // breaks here.
+    let pole_dirs = [
+        vec3(0.03, 0.0, -1.0).normalize(),
+        vec3(0.0, 0.03, -1.0).normalize(),
+        vec3(-0.03, 0.0, -1.0).normalize(),
+        vec3(0.0, -0.03, -1.0).normalize(),
+    ];
+    let p0 = sample_mip(&atlas, 0, pole_dirs[0]).ok_or("pole sample")?;
+    i = 1;
+    while i < pole_dirs.len() {
+        let p = sample_mip(&atlas, 0, pole_dirs[i]).ok_or("pole sample")?;
+        if !p.equals_approx(p0, 0.05) {
+            return Err("octa fold continuity");
+        }
+        i += 1;
+    }
+    n += 1;
+
+    // 8. SH of constant env, closed form: c0 = L*2*sqrt(pi)
+    // per channel, L1 = 0, irradiance = pi*L everywhere.
+    let expect_c0 = const_c.mul_scalar(2.0 * PI.sqrt());
+    if !const_sh.l0_m0.xyz().equals_approx(expect_c0, 1e-6)
+        || const_sh.l1_mn1.xyz().length() > 1e-6
+        || const_sh.l1_m0.xyz().length() > 1e-6
+        || const_sh.l1_mp1.xyz().length() > 1e-6
+    {
+        return Err("sh constant coefficients");
+    }
+    let irr = sh_irradiance(const_sh, vec3(0.4, -0.3, 0.86).normalize())
+        .ok_or("sh const irradiance")?;
+    let irr_expect = const_c.mul_scalar(PI);
+    let irr_err = (irr.x - irr_expect.x).abs()
+        .max((irr.y - irr_expect.y).abs())
+        .max((irr.z - irr_expect.z).abs());
+    if irr_err > 1e-6 {
+        return Err("sh constant irradiance");
+    }
+    stats.sh_const_irr_err = irr_err;
+    n += 1;
+
+    // 9. SH of gradient env L = base + slope*z, closed
+    // form: c0 = base*2*sqrt(pi); c_z (l1_m0) =
+    // slope*SH_L1*4*pi/3; other L1 = 0. Irradiance at +z:
+    // pi*base + (2*pi/3)*slope; at -z: pi*base -
+    // (2*pi/3)*slope (cosine-lobe convolution).
+    let grad_sh = project_sh(2, Vec3::ZERO, None, 32768);
+    let base = vec3(0.45, 0.55, 0.70);
+    let slope = vec3(0.35, 0.30, 0.25);
+    if !grad_sh
+        .l0_m0
+        .xyz()
+        .equals_approx(base.mul_scalar(2.0 * PI.sqrt()), 1e-5)
+        || !grad_sh
+            .l1_m0
+            .xyz()
+            .equals_approx(slope.mul_scalar(SH_L1 * 4.0 * PI / 3.0), 1e-5)
+        || grad_sh.l1_mn1.xyz().length() > 1e-5
+        || grad_sh.l1_mp1.xyz().length() > 1e-5
+    {
+        return Err("sh gradient coefficients");
+    }
+    let irr_up = sh_irradiance(grad_sh, vec3(0.0, 0.0, 1.0))
+        .ok_or("sh grad irr up")?;
+    let irr_down = sh_irradiance(grad_sh, vec3(0.0, 0.0, -1.0))
+        .ok_or("sh grad irr down")?;
+    let expect_up = base
+        .mul_scalar(PI)
+        .add(slope.mul_scalar(2.0 * PI / 3.0));
+    let expect_down = base
+        .mul_scalar(PI)
+        .sub(slope.mul_scalar(2.0 * PI / 3.0));
+    let grad_err = (irr_up.x - expect_up.x).abs()
+        .max((irr_up.y - expect_up.y).abs())
+        .max((irr_up.z - expect_up.z).abs())
+        .max((irr_down.x - expect_down.x).abs())
+        .max((irr_down.y - expect_down.y).abs())
+        .max((irr_down.z - expect_down.z).abs());
+    if grad_err > 1e-5 {
+        return Err("sh gradient irradiance");
+    }
+    // SH_L0 anchor used by the closed forms above.
+    if !near(SH_L0, 1.0 / (2.0 * PI.sqrt()), 1e-15) {
+        return Err("sh basis constant");
+    }
+    stats.sh_grad_irr_err = grad_err;
+    n += 1;
+
+    // 10. SH basis orthonormality by quadrature:
+    // integral Yi*Yj = delta_ij.
+    let samples = 32768usize;
+    let weight = 4.0 * PI / samples as f64;
+    let mut gram = [0.0f64; 16];
+    i = 0;
+    while i < samples {
+        let b = sh_basis(fibonacci_dir(i, samples)).ok_or("sh basis")?;
+        let mut a = 0usize;
+        while a < 4 {
+            let mut cidx = 0usize;
+            while cidx < 4 {
+                gram[a * 4 + cidx] += b[a] * b[cidx] * weight;
+                cidx += 1;
+            }
+            a += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        let expect = if i % 5 == 0 { 1.0 } else { 0.0 };
+        if !near(gram[i], expect, 2e-4) {
+            return Err("sh orthonormality");
+        }
+        i += 1;
+    }
+    n += 1;
+
+    // 11. Capture -> SH -> irradiance closes the loop:
+    // projecting the captured gradient atlas reproduces
+    // the analytic gradient irradiance (atlas texel
+    // quadrature error only).
+    let grad_atlas = capture_atlas(2, Vec3::ZERO);
+    let atlas_sh = project_sh(3, Vec3::ZERO, Some(&grad_atlas), 16384);
+    let irr_atlas = sh_irradiance(atlas_sh, vec3(0.0, 0.0, 1.0))
+        .ok_or("atlas sh irradiance")?;
+    if !irr_atlas.equals_approx(expect_up, 0.01) {
+        return Err("capture-sh-irradiance loop");
+    }
+    n += 1;
+
+    // 12. Low-freq light of the gradient env points +z
+    // with positive ambient (dominant direction sanity).
+    let low = low_freq_light(grad_sh);
+    if low.direction.z < 0.99 || low.ambient <= 0.0 {
+        return Err("low freq light direction");
+    }
+    n += 1;
+
+    // 13. Planar mirror geometry executed: point above
+    // the floor mirrors below it, involution holds, a
+    // downward ray reflects upward with xy preserved.
+    let probe = sync_planar(Mat4::identity(), 12.0, 0.01, 0.0, false)
+        .ok_or("planar sync")?;
+    let p = vec3(1.5, 2.0, 0.9);
+    let mirrored = reflect_point(&probe, p);
+    if !mirrored.equals_approx(vec3(1.5, 2.0, -0.9), 1e-12)
+        || !reflect_point(&probe, mirrored).equals_approx(p, 1e-12)
+    {
+        return Err("planar reflect point");
+    }
+    let rdir = reflect_direction(&probe, vec3(0.2, 0.3, -0.9327379053088174))
+        .ok_or("planar reflect dir")?;
+    if rdir.z <= 0.0 || !near(rdir.x, 0.2, 1e-9) || !near(rdir.y, 0.3, 1e-9) {
+        return Err("planar reflect direction");
+    }
+    n += 1;
+
+    // 14. Planar render: floor really reflects the
+    // objects — per-colour mirrored pixel counts and the
+    // reflection luminance contribution over diffuse.
+    let (pixels, render) = render_planar(&atlas, sh);
+    stats.render = render;
+    if render.floor_px < 5000
+        || render.floor_reflect_object_px < 800
+        || render.floor_reflect_red_px < 150
+        || render.floor_reflect_blue_px < 80
+        || render.floor_reflect_green_px < 40
+        || render.floor_reflect_contrib_mean < 0.03
+        || render.object_px < 2000
+        || render.background_px < 2000
+    {
+        return Err("planar render reflection stats");
+    }
+    n += 1;
+
+    // 15. Env reflection on objects is really sampled
+    // from the atlas (mean env luminance over object px).
+    if render.object_env_refl_mean < 0.05 {
+        return Err("object env reflection");
+    }
+    n += 1;
+
+    // 16. PPM framing exact; image is not black/flat.
+    let planar_ppm = ppm_bytes(RENDER_W, RENDER_H, &pixels);
+    let header_len = format!("P6\n{} {}\n255\n", RENDER_W, RENDER_H).len();
+    if planar_ppm.len() != header_len + RENDER_W * RENDER_H * 3
+        || render.image_mean_lum < 0.05
+        || render.image_mean_lum > 3.0
+    {
+        return Err("planar ppm framing");
+    }
+    n += 1;
+
+    // 17. Negative probes: zero direction and NaN
+    // roughness are loud None, never a silent colour.
+    if sample_roughness(&atlas, Vec3::ZERO, 0.5).is_some()
+        || sample_roughness(&atlas, sun_dir, f64::NAN).is_some()
+        || octahedral_encode(Vec3::ZERO).is_some()
+    {
+        return Err("negative probes");
+    }
+    n += 1;
+
+    let (aw, ah, atlas_pixels) = atlas_ppm(&atlas);
+    let atlas_bytes = ppm_bytes(aw, ah, &atlas_pixels);
+    stats.checks = n;
+    Ok((stats, planar_ppm, atlas_bytes))
+}
