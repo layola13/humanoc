@@ -224,6 +224,19 @@ let () =
        (value "btdf_ms_lobe_rough")
        (value "btdf_ms_lobe_smooth")
        (value "eta2_exit_scale"));
+  (* Absorbing recovery series: tau 0.5 recovers
+     a positive share well below the tau-1 share
+     and the total stays passive (absorbed > 0) *)
+  check "absorbing ms recovery tau0.5 passive"
+    (value "trans_ms_abs_rec" > 0.
+     && value "trans_ms_abs_rec"
+        < 0.6 *. value "trans_ms_rec_rough"
+     && value "trans_ms_abs_sum" < 1.
+     && value "trans_ms_abs_sum" > 0.6)
+    (Printf.sprintf "rec %.4f of %.4f sum %.4f"
+       (value "trans_ms_abs_rec")
+       (value "trans_ms_rec_rough")
+       (value "trans_ms_abs_sum"));
   (* Clearcoat E attenuation (lut.rt): rough coat
      over white rim albedo above uncoated base and
      passive, E << point Fresnel at rim *)

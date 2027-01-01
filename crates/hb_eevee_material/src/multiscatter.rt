@@ -75,10 +75,22 @@
 // internal-side masking deficit with the
 // external LUT deficit (internal TIR truth not
 // claimed); thin-slab / stack direct lobes keep
-// their exact forms; volume absorption applies
-// once to the recovered share, not per bounce;
-// ior still clamps to [1, 2]. bob traced
-// remains sole acceptance; frames build/ only.
+// their exact forms; ior still clamps to
+// [1, 2]. Absorbing medium: the recovered
+// share now pays Beer-Lambert survival tau per
+// recovery attempt (geometric series in
+// transmission_rt_ms_split_absorbing, wired
+// into the glass env weights CPU + GLSL; tau
+// is the slab volume transmittance, i.e. the
+// mean masked traversal is stated as one slab
+// traversal). Before this, absorption applied
+// once to the transmitted total and the
+// recovered reflected share escaped it
+// entirely. The direct BTDF lobe still takes
+// absorption once in the shade (closure
+// params carry no volume), registered. bob
+// traced remains sole acceptance; frames
+// build/ only.
 
 use crate::bxdf::{dot, ggx_btdf, saturate, PI, Rgb, Vec3};
 use crate::error::{expect, EeveeMaterialResult};
@@ -106,6 +118,42 @@ pub fn transmission_rt_ms_split(
     let sr = avg[0] / denom;
     let d = (1.0 - ss[0] - ss[1]).max(0.0);
     [ss[0], ss[1], d * sr, d * (1.0 - sr)]
+}
+
+/// Absorbing-medium split: masked share D(mu)
+/// re-enters the layer; each recovery attempt
+/// exits R_avg / T_avg / masked D_avg, and
+/// surviving one masked traversal multiplies
+/// by tau (Beer-Lambert transmittance of the
+/// mean masked path, per channel at the call
+/// site). Geometric series over attempts:
+///   rec_R = D * tau * R_avg / (1 - tau*D_avg)
+///   rec_T = D * tau * T_avg / (1 - tau*D_avg)
+/// Absorbed share is D - rec_R - rec_T >= 0, so
+/// R_ss + T_ss + rec_R + rec_T <= 1 always.
+/// tau = 1 is exactly transmission_rt_ms_split
+/// (car absent-volume frame bit-unchanged);
+/// tau = 0 recovers nothing (masked energy all
+/// absorbed); smooth / ior 1 recover nothing at
+/// any tau. tau clamps to [0, 1].
+pub fn transmission_rt_ms_split_absorbing(
+    mu: f32,
+    roughness: f32,
+    ior: f32,
+    tau: f32,
+) -> [f32; 4] {
+    let t = saturate(tau);
+    if t >= 1.0 {
+        return transmission_rt_ms_split(
+            mu, roughness, ior,
+        );
+    }
+    let ss = transmission_rt_albedo(mu, roughness, ior);
+    let avg = transmission_rt_average(roughness, ior);
+    let d = (1.0 - ss[0] - ss[1]).max(0.0);
+    let d_avg = (1.0 - avg[0] - avg[1]).max(0.0);
+    let series = d * t / (1.0 - t * d_avg).max(1e-6);
+    [ss[0], ss[1], series * avg[0], series * avg[1]]
 }
 
 /// Total [R, T] with multiscatter recovery.
@@ -319,6 +367,25 @@ pub fn transmission_ms_glsl() -> String {
          \x20    float d = max(1.0 - ss.x - ss.y, 0.0);\n\
          \x20    return vec4(ss.x, ss.y, d * sr,\n\
          \x20        d * (1.0 - sr));\n\
+         }\n\
+         vec4 transmission_rt_ms_split_absorbing(\n\
+         \x20    float mu, float roughness, float ior,\n\
+         \x20    float tau) {\n\
+         \x20    float t = clamp(tau, 0.0, 1.0);\n\
+         \x20    if (t >= 1.0) {\n\
+         \x20        return transmission_rt_ms_split(mu,\n\
+         \x20            roughness, ior);\n\
+         \x20    }\n\
+         \x20    vec2 ss = transmission_rt_albedo(mu,\n\
+         \x20        roughness, ior);\n\
+         \x20    vec2 avg = trans_avg(roughness, ior);\n\
+         \x20    float d = max(1.0 - ss.x - ss.y, 0.0);\n\
+         \x20    float d_avg = max(1.0 - avg.x - avg.y,\n\
+         \x20        0.0);\n\
+         \x20    float series = d * t\n\
+         \x20        / max(1.0 - t * d_avg, 0.000001);\n\
+         \x20    return vec4(ss.x, ss.y, series * avg.x,\n\
+         \x20        series * avg.y);\n\
          }\n\
          float btdf_ms_lobe(float mu_l, float mu_v,\n\
          \x20    float roughness, float ior) {\n\
@@ -658,6 +725,71 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             && ggx_btdf_ms([1.0, 1.0, 1.0], 1.0, 1.5, n, n, n)
                 == [0.0, 0.0, 0.0],
         "eta2 exit scale + btdf_ms wrapper gates",
+    )?;
+    passed += 1;
+    // Absorbing recovery series: tau 1 exact old
+    // split, tau 0 recovers exactly nothing,
+    // closed form matches 200-attempt iteration,
+    // energy passive with absorbed >= 0 and
+    // monotone in tau, smooth recovers nothing,
+    // tau clamps. Rough 1 mu 0.25 tau 0.5:
+    // recovered share well below the tau-1
+    // 0.313 (per-bounce absorption, reflected
+    // share no longer escapes it).
+    let plain =
+        transmission_rt_ms_split(0.25, 1.0, 1.5);
+    let tau1 = transmission_rt_ms_split_absorbing(
+        0.25, 1.0, 1.5, 1.0,
+    );
+    let tau0 = transmission_rt_ms_split_absorbing(
+        0.25, 1.0, 1.5, 0.0,
+    );
+    let tauh = transmission_rt_ms_split_absorbing(
+        0.25, 1.0, 1.5, 0.5,
+    );
+    let avg = transmission_rt_average(1.0, 1.5);
+    let d_avg = (1.0 - avg[0] - avg[1]).max(0.0);
+    let d_share = plain[2] + plain[3];
+    let mut iter_rec = [0.0f32; 2];
+    let mut weight = d_share;
+    let mut step = 0usize;
+    while step < 200 {
+        weight *= 0.5;
+        iter_rec[0] += weight * avg[0];
+        iter_rec[1] += weight * avg[1];
+        weight *= d_avg;
+        step += 1;
+    }
+    let sum_h = tauh[0] + tauh[1] + tauh[2] + tauh[3];
+    expect(
+        tau1 == plain
+            && tau0[2] == 0.0
+            && tau0[3] == 0.0
+            && tau0[0] == plain[0]
+            && tau0[1] == plain[1]
+            && close(tauh[2], iter_rec[0], 1e-6)
+            && close(tauh[3], iter_rec[1], 1e-6)
+            && sum_h <= 1.0
+            && sum_h > tau0[0] + tau0[1]
+            && tauh[2] + tauh[3] < 0.6 * d_share
+            && tauh[2] > 0.0
+            && transmission_rt_ms_split_absorbing(
+                1.0, 0.0, 1.5, 0.5,
+            )[2] == 0.0
+            && transmission_rt_ms_split_absorbing(
+                1.0, 0.0, 1.5, 0.5,
+            )[3] == 0.0
+            && transmission_rt_ms_split_absorbing(
+                0.25, 1.0, 1.5, -1.0,
+            ) == tau0
+            && transmission_rt_ms_split_absorbing(
+                0.25, 1.0, 1.5, 2.0,
+            ) == plain
+            && contains(
+                &transmission_ms_glsl(),
+                "transmission_rt_ms_split_absorbing",
+            ),
+        "absorbing ms series tau limits/energy/iter",
     )?;
     passed += 1;
     Ok(passed)

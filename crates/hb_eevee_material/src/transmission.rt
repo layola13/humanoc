@@ -104,6 +104,7 @@ use crate::thin_sss::{
 use crate::error::{expect, EeveeMaterialResult};
 use crate::multiscatter::{
     ggx_btdf_ms, transmission_rt_ms_split,
+    transmission_rt_ms_split_absorbing,
 };
 
 pub use crate::backdrop::{
@@ -386,59 +387,56 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
     // arithmetic unchanged so the car frame stays
     // bit-identical with the stack off.
     let stack_ray = stack_trace_for(params, u, v, n);
-    let (tuv, sigma_t, sigma_r, w_body, w_refl, rec) =
+    // rec_t / rec_r: recovered shares per channel;
+    // w_body_att: transmitted weight after volume
+    // absorption (single-scatter pays att once,
+    // recovered pays per recovery attempt).
+    let (tuv, sigma_t, sigma_r, w_body, w_refl, rec_t, rec_r, w_body_att) =
         match stack_ray {
             Some(ray) => (
                 [u + ray.offset[0], v + ray.offset[1]],
-                ray.sigma_transmitted,
-                ray.sigma_reflected,
-                ray.transmittance,
-                ray.reflectance,
-                [0.0, 0.0],
+                ray.sigma_transmitted, ray.sigma_reflected,
+                ray.transmittance, ray.reflectance,
+                [0.0; 3], [0.0; 3], ray.transmittance,
             ),
             None => {
-                let (wb, wr, rec) = if params.thin {
-                    (
-                        thin_slab_transmittance(
-                            cos_v, params.ior,
-                        ),
-                        thin_slab_reflectance(cos_v, params.ior),
-                        [0.0, 0.0],
-                    )
+                let (wb, wr, rec_t, rec_r, wb_att) = if params.thin {
+                    let wb = thin_slab_transmittance(cos_v, params.ior);
+                    let wr = thin_slab_reflectance(cos_v, params.ior);
+                    ([wb; 3], [wr; 3], [0.0; 3], [0.0; 3], [wb; 3])
                 } else {
-                    // Directional-albedo R/T shares
-                    // from the regenerated LUT
-                    // (transmission_lut.rt) plus
-                    // multiscatter recovery of the
-                    // masking deficit
-                    // (multiscatter.rt): totals sum
-                    // to 1, recovered shares rec =
-                    // [T_rec, R_rec] sampled at the
-                    // wide roughness-1 sigma below.
-                    let s = transmission_rt_ms_split(
-                        cos_v,
-                        params.roughness,
-                        params.ior,
-                    );
-                    (s[1] + s[3], s[0] + s[2], [s[3], s[2]])
+                    // LUT R/T shares + multiscatter recovery
+                    // (multiscatter.rt); absorbing volume pays
+                    // Beer-Lambert att per recovery attempt
+                    // (geometric series, reflected share
+                    // included); att = 1 (car) is old split.
+                    let plain = transmission_rt_ms_split(
+                        cos_v, params.roughness, params.ior);
+                    let att = volume_transmittance(params, n);
+                    let mut wb = [0.0f32; 3];
+                    let mut wr = [0.0f32; 3];
+                    let mut rt = [0.0f32; 3];
+                    let mut rr = [0.0f32; 3];
+                    let mut wa = [0.0f32; 3];
+                    let mut c = 0usize;
+                    while c < 3 {
+                        let s = transmission_rt_ms_split_absorbing(
+                            cos_v, params.roughness, params.ior, att[c]);
+                        wb[c] = plain[1] + plain[3];
+                        wr[c] = s[0] + s[2];
+                        rt[c] = s[3];
+                        rr[c] = s[2];
+                        wa[c] = s[1] * att[c] + s[3];
+                        c += 1;
+                    }
+                    (wb, wr, rt, rr, wa)
                 };
                 (
                     refracted_uv(params, u, v, n),
-                    env_blur_sigma(
-                        params.roughness,
-                        if params.thin {
-                            0.0
-                        } else {
-                            params.thickness
-                        },
-                    ),
-                    env_blur_sigma(
-                        params.roughness,
-                        REFLECT_SCALE,
-                    ),
-                    [wb, wb, wb],
-                    [wr, wr, wr],
-                    rec,
+                    env_blur_sigma(params.roughness,
+                        if params.thin { 0.0 } else { params.thickness }),
+                    env_blur_sigma(params.roughness, REFLECT_SCALE),
+                    wb, wr, rec_t, rec_r, wb_att,
                 )
             }
         };
@@ -448,21 +446,27 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
     // a broad lobe: mix the wide-blur sample in
     // proportion rec / total (rec = 0 for thin /
     // stack keeps those frames bit-identical).
-    let transmitted = if rec[0] > 0.0 {
+    let transmitted = if rec_t[0] > 0.0
+        || rec_t[1] > 0.0
+        || rec_t[2] > 0.0
+    {
         let wide = sample_backdrop_rough(
             tuv[0],
             tuv[1],
             env_blur_sigma(1.0, params.thickness),
         );
-        let ss_w = w_body[0] - rec[0];
-        [
-            (ss_w * transmitted0[0] + rec[0] * wide[0])
-                / w_body[0],
-            (ss_w * transmitted0[1] + rec[0] * wide[1])
-                / w_body[0],
-            (ss_w * transmitted0[2] + rec[0] * wide[2])
-                / w_body[0],
-        ]
+        let mut mixed = transmitted0;
+        let mut c = 0usize;
+        while c < 3 {
+            if w_body_att[c] > 0.000001 {
+                mixed[c] = ((w_body_att[c] - rec_t[c])
+                    * transmitted0[c]
+                    + rec_t[c] * wide[c])
+                    / w_body_att[c];
+            }
+            c += 1;
+        }
+        mixed
     } else {
         transmitted0
     };
@@ -480,21 +484,27 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
         v + r[1] * REFLECT_SCALE,
         sigma_r,
     );
-    let reflected = if rec[1] > 0.0 {
+    let reflected = if rec_r[0] > 0.0
+        || rec_r[1] > 0.0
+        || rec_r[2] > 0.0
+    {
         let wide = sample_backdrop_rough(
             u + r[0] * REFLECT_SCALE,
             v + r[1] * REFLECT_SCALE,
             env_blur_sigma(1.0, REFLECT_SCALE),
         );
-        let ss_w = w_refl[0] - rec[1];
-        [
-            (ss_w * reflected0[0] + rec[1] * wide[0])
-                / w_refl[0],
-            (ss_w * reflected0[1] + rec[1] * wide[1])
-                / w_refl[0],
-            (ss_w * reflected0[2] + rec[1] * wide[2])
-                / w_refl[0],
-        ]
+        let mut mixed = reflected0;
+        let mut c = 0usize;
+        while c < 3 {
+            if w_refl[c] > 0.000001 {
+                mixed[c] = ((w_refl[c] - rec_r[c])
+                    * reflected0[c]
+                    + rec_r[c] * wide[c])
+                    / w_refl[c];
+            }
+            c += 1;
+        }
+        mixed
     } else {
         reflected0
     };
@@ -506,16 +516,21 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
     // the backdrop sample above is the environment
     // behind the glass, a separate source).
     let back = btdf_back_term_at(params, u, v, n);
-    // Beer-Lambert volume absorption on what
-    // traverses the glass (identity for car glass:
-    // no volume extension stated; stack absorption
-    // is inside the stack transmittance).
-    let att = volume_transmittance(params, n);
+    // Volume absorption already folded into
+    // w_body_att (per-attempt series for the
+    // recovered share); att_scale is the
+    // transmitted weight ratio, exactly 1 for
+    // car / thin / stack.
     let mut glass = [0.0f32; 3];
     let mut c = 0usize;
     while c < 3 {
+        let att_scale = if w_body[c] > 0.000001 {
+            w_body_att[c] / w_body[c]
+        } else {
+            1.0
+        };
         let through =
-            transmitted[c] * params.tint[c] * att[c];
+            transmitted[c] * params.tint[c] * att_scale;
         let opaque = params.tint[c] * (0.35 + 0.65 * no_l);
         let body = opaque * (1.0 - params.transmission)
             + through * params.transmission;
@@ -795,6 +810,10 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             && contains(&frag, "region_att")
             && contains(&frag, "stack_t")
             && contains(&frag, "btdf_ms_lobe")
+            && contains(
+                &frag,
+                "transmission_rt_ms_split_absorbing",
+            )
             && contains(&frag, "transmission_rt_albedo")
             && contains(&frag, "layout(binding = 2)")
             && contains(&frag, "texture(backdrop_tex"),
