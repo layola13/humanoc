@@ -1096,3 +1096,74 @@ LTC 面积 spec、corner/nonbg、coat 粗糙度 0.1
 同前。SwiftShader 是 CPU Vulkan，真 GPU 帧率
 未验；帧只进 build/，不进 preview/台账，bob
 traced 唯一验收。
+
+## 有限矩形 spec/coat 分层积分（线 7，2027-01-02 实测）
+
+基线复现（同树 SwiftShader 软件 Vulkan 非真 GPU，
+854×480，bob traced `build/bob-welcome.ppm`）：all
+70.19 vs bob traced 70.41（-0.3%），mean_rgb
+[69.6,70.7,66.4] vs [70.4,71.4,60.1]（B +6.3），
+三槽 byte reflection +5.23 / env +2.12 / bloom
++0.98，MAE [26.18,30.59,32.39]。factorial 单槽
+空间分解：none 底带两侧已过亮（r5c0
+[+14.6,+13.8,+17.1]、r5c3 [+18.1,+23.0,+25.7]），
+planar 再叠左地板（r4c0 +17.0/+20.4/+18.8），
+主体 r2c2 反而不足 [-14.4,-20.9,-3.9]。
+
+诊断先行：spec/coat 仍是代表点形态（面板中心
+方向 + 整面积展宽 + alpha2/alpha2_eff 能量缩放
++ 饱和衰减 + 可见份额缩放），是漫反射分层后
+登记的残余。离线求积（Extract 三灯，逐样本
+intensity·emit/r²、cell 面积展宽）对代表点：
+地板粗糙度 0.07 时远侧地板 1.21×、右地板
+1.85×、前景中心 3.92×；主体粗糙度 0.25 时
+1.21/1.78/3.08×——条纹被池化在面板中心反射
+处、面板边缘反射处挨饿，与漫反射代表点同一
+分布缺陷。粗 strata（softbox 2×8）对 4× 细
+strata 在前景中心差 ~12%（求积残余登记）。
+
+本轮落地 `rect_light::rect_spec_factors`：与
+漫反射同一批 strata 样本，逐样本
+intensity·emit_i/r_i²/(nu·nv)（无饱和项）×
+cell 面积展宽 GGX × 逐样本 Schlick F(ndh_i)，
+coat 同式独立瓣；被棱柱遮挡样本精确 0（替代
+可见份额缩放），接收点在棱柱内豁免。combine
+GLSL（主+镜像）同式，CPU 参考单源。GPL 一行
+不抄。fog glow 仍点衰减、LTC 面积 spec 仍
+登记残余。
+
+实测：combine 线性 0.1862→0.1895，all
+70.19→**70.69 vs bob traced 70.41（-0.3%→
++0.4%）**，none 62.38→63.16，三槽 byte
+reflection **+4.96** / env **+2.11** / bloom
+**+0.97**、线性 +0.0088/+0.0013/+0.0166 双口径
+全 >0 未修没，interaction +0.000078，重构
+max_diff ≤0.006962；mean_rgb [69.9,71.2,67.0]
+（R -0.5/G -0.2/B +6.9，B 微升登记），corner
+[56,67,69] 不变，nonbg12 0.656→0.656 /
+nonbg24 0.332→0.335。空间：主体 r2c2
+[-14.4,-20.9,-3.9]→[-11.9,-14.4,+4.5]（R/G 向
+bob、B 过冲登记），r2 带 MAE 22.83→21.58；
+底带左地板 r5c0 [+27.2,+30.1,+31.7]→
+[+28.5,+31.7,+33.3] 回退登记（spec 条纹与
+planar 反射同源叠加、面板位置差跨线），全帧
+MAE [26.22,30.50,32.32] 均值 29.72→29.68。
+不拿均值冒充空间收敛。
+
+selftest 67→68（右地板几何 strata >1.3× 代表
+点、粗/细 strata 25% 内、coat 权重 0 精确 0、
+背面精确 0、遮挡样本砍半以上）；320×180 CPU
+exec 同轮绿（coverage 0.897、combine mean
+0.1524 不变，mini 点光面未动）。负向探针：未知
+槽 ssao exit 1、坏 ICD exit 3 BLOCKED 且
+welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：strata 求积 ~12% 残余
+（LTC 面积 spec 未做）、底带两侧地板过亮
+（planar 同源叠加 + 面板位置跨线 + hemi/env
+间接遮挡未做）、B +6.9、corner/nonbg、coat
+粗糙度 0.1 命名默认、prepass+GBuffer 两遍
+几何、TAA/jitter、外部 envAtlas 资产、
+firefly-Karis/anamorphic 同前。SwiftShader 是
+CPU Vulkan，真 GPU 帧率未验；帧只进 build/，
+不进 preview/台账，bob traced 唯一验收。

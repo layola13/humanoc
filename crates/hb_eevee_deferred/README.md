@@ -36,7 +36,7 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
   是 CPU Vulkan，真 GPU 帧率未验。
 - 执行面简化：单层 opaque（refraction/SSS/raytrace/
   tile classify 未执行，shadow 为解析 AABB 近似）、
-  GGX 代表点 area 展宽非 LTC 面积
+  GGX 分层 cell 展宽非 LTC 面积
   积分、clearcoat 已独立瓣（`clearcoat.rt`，coat 粗糙度
   默认 0.1、Extract 未声明 gloss 落点登记）、indirect 常数
   半球 ambient、无裁剪/MSAA、线性 depth。详见
@@ -53,7 +53,7 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
 ## 验证
 
 standalone probe（std 预编译 .rti 复用，`--unproved`）：
-`src/main.rt` selftest 67 项全过（composite 检查拆
+`src/main.rt` selftest 68 项全过（composite 检查拆
 `src/selftest_composite.rt`，1000 行上限）；
 `src/lib.rt` interface 步通过。执行面：
 `ocaml -I tools crates/hb_eevee_deferred/build_exec.ml build`
