@@ -9,6 +9,17 @@
 // fragment clips each page to its tile. Split from
 // gpu_welcome.rt for the 1000-line rule; semantics
 // and residuals in docs/EEVEE_LIGHT_EXEC.md §8.
+//
+// Incremental round (docs §11): AtlasDraw.load runs
+// the same draw through a load-op render pass built
+// here from hb_gpu::sys types (hb_gpu's geometry
+// pass only clears; no hb_gpu change): depth-value
+// attachment LOADs (untouched pages keep their
+// raster), depth attachment CLEARs (scratch only,
+// never sampled), page-clear quads reset changed
+// pages to far where the caster moved away
+// (gpu_vsm_shaders mode 3). caster_offset moves the
+// body-box caster for the moved-caster arm.
 
 use hb_gpu::fog_depth::{
     buffer_write, create_fog_image, create_framebuffer,
@@ -27,26 +38,44 @@ use crate::gpu_pass::{
 };
 use crate::gpu_welcome::shadow_uniform_values;
 use crate::vsm::{
-    VsmAllocation, VSM_ATLAS_H, VSM_ATLAS_W, VSM_TABLE_ENTRY_W,
+    VSM_ATLAS_H, VSM_ATLAS_W, VSM_PAGE_RES, VSM_TABLE_ENTRY_W,
     VSM_TABLE_H, VSM_TILES_PER_LIGHT, VSM_TILE_COUNT,
 };
 use crate::welcome::{BODY_CENTER, BODY_HALF};
+
+/// One atlas raster draw: dirty pages to (re)render,
+/// the full page table to publish in the strip,
+/// caster offset (moved-caster arm; zero normally),
+/// and load-op incremental mode (preserve untouched
+/// pages) vs the clearing full raster.
+#[derive(Drop)]
+pub struct AtlasDraw {
+    pub dirty: Vec<(u32, usize)>,
+    pub page_table: [i64; VSM_TILE_COUNT],
+    pub caster_offset: [f64; 3],
+    pub load: bool,
+}
 
 /// Vertex stream for one atlas draw: body-box
 /// casters (12 tris) duplicated per dirty page
 /// (aCol = light, physical page, tile in light),
 /// then one quad per page-table entry (aCol.x = 2,
-/// entry, page+1 or 0; aPos = strip corner offset).
-fn caster_vertex_bytes(alloc: &VsmAllocation) -> (Vec<u8>, u32) {
+/// entry, page+1 or 0; aPos = strip corner offset),
+/// then in load mode one page-clear quad per dirty
+/// page (aCol.x = 3, page; aPos = page corner px),
+/// after the casters so its near-far fragment depth
+/// only resets texels no caster wrote this pass.
+fn caster_vertex_bytes(draw: &AtlasDraw) -> (Vec<u8>, u32) {
+    let off = draw.caster_offset;
     let lo = [
-        BODY_CENTER[0] - BODY_HALF[0],
-        BODY_CENTER[1] - BODY_HALF[1],
-        BODY_CENTER[2] - BODY_HALF[2],
+        BODY_CENTER[0] + off[0] - BODY_HALF[0],
+        BODY_CENTER[1] + off[1] - BODY_HALF[1],
+        BODY_CENTER[2] + off[2] - BODY_HALF[2],
     ];
     let hi = [
-        BODY_CENTER[0] + BODY_HALF[0],
-        BODY_CENTER[1] + BODY_HALF[1],
-        BODY_CENTER[2] + BODY_HALF[2],
+        BODY_CENTER[0] + off[0] + BODY_HALF[0],
+        BODY_CENTER[1] + off[1] + BODY_HALF[1],
+        BODY_CENTER[2] + off[2] + BODY_HALF[2],
     ];
     // 8 corners, index bits = (x hi, y hi, z hi).
     let mut corner = [[0.0f64; 3]; 8];
@@ -69,8 +98,8 @@ fn caster_vertex_bytes(alloc: &VsmAllocation) -> (Vec<u8>, u32) {
     ];
     let mut values: Vec<f32> = Vec::new();
     let mut d = 0usize;
-    while d < alloc.dirty.len() {
-        let (key, page) = alloc.dirty[d];
+    while d < draw.dirty.len() {
+        let (key, page) = draw.dirty[d];
         let light = key as usize / VSM_TILES_PER_LIGHT;
         let tile = key as usize % VSM_TILES_PER_LIGHT;
         let mut f = 0usize;
@@ -109,7 +138,7 @@ fn caster_vertex_bytes(alloc: &VsmAllocation) -> (Vec<u8>, u32) {
     ];
     let mut entry = 0usize;
     while entry < VSM_TILE_COUNT {
-        let page = alloc.page_table[entry];
+        let page = draw.page_table[entry];
         let value = if page >= 0 { page as f32 + 1.0 } else { 0.0 };
         let mut k = 0usize;
         while k < 6 {
@@ -122,6 +151,32 @@ fn caster_vertex_bytes(alloc: &VsmAllocation) -> (Vec<u8>, u32) {
             k += 1;
         }
         entry += 1;
+    }
+    // Load mode only: page-clear quads after casters
+    // (mode 3 in gpu_vsm_shaders): reset changed-page
+    // texels no caster wrote to far, so a moved caster
+    // leaves no stale shadow in its old texels.
+    if draw.load {
+        let pr = VSM_PAGE_RES as f32;
+        let corners: [[f32; 2]; 6] = [
+            [0.0, 0.0], [pr, 0.0], [pr, pr],
+            [0.0, 0.0], [pr, pr], [0.0, pr],
+        ];
+        let mut d = 0usize;
+        while d < draw.dirty.len() {
+            let page = draw.dirty[d].1;
+            let mut k = 0usize;
+            while k < 6 {
+                values.push(corners[k][0]);
+                values.push(corners[k][1]);
+                values.push(0.0);
+                values.push(3.0);
+                values.push(page as f32);
+                values.push(0.0);
+                k += 1;
+            }
+            d += 1;
+        }
     }
     let count = (values.len() / 6) as u32;
     (f32_bytes(&values), count)
@@ -181,20 +236,152 @@ pub unsafe fn create_atlas_images(
     Ok(AtlasImages { dummy, depth_value, depth_test })
 }
 
-/// Rasterize the allocation's dirty pages + page
-/// table into the atlas in one draw (geometry render
-/// pass, MRT depth value).
+// Vulkan attachment load ops hb_gpu::sys does not
+// name (it only names CLEAR = 1): LOAD preserves the
+// attachment, DONT_CARE leaves it undefined.
+const LOAD_OP_LOAD: u32 = 0;
+const LOAD_OP_DONT_CARE: u32 = 2;
+
+/// Load-op variant of hb_gpu's geometry render pass
+/// (same attachment shapes/order, built here because
+/// the geometry pass only clears): dummy DONT_CARE,
+/// depth-value LOAD from shader-read-only (untouched
+/// pages preserved), depth CLEAR from depth-read-only
+/// (scratch, never sampled), both colour attachments
+/// left colour-attachment-optimal for the existing
+/// barrier_to_sampled transition.
+unsafe fn create_atlas_load_render_pass(
+    device: VkHandle,
+) -> Result<VkHandle, GpuError> {
+    let attachments = [
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: LOAD_OP_DONT_CARE,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: LOAD_OP_DONT_CARE,
+            stencil_store_op: LOAD_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_R32_SFLOAT,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: LOAD_OP_LOAD,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: LOAD_OP_DONT_CARE,
+            stencil_store_op: LOAD_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_D32_SFLOAT,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: LOAD_OP_DONT_CARE,
+            stencil_store_op: LOAD_OP_DONT_CARE,
+            initial_layout:
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            final_layout:
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        },
+    ];
+    let color_refs = [
+        AttachmentReference {
+            attachment: 0,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentReference {
+            attachment: 1,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+    ];
+    let depth_ref = AttachmentReference {
+        attachment: 2,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 2,
+        p_color_attachments: color_refs.as_ptr(),
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: &depth_ref,
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependencies = [
+        SubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+            src_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dependency_flags: 0,
+        },
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_TRANSFER,
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_TRANSFER_READ,
+            dependency_flags: 0,
+        },
+    ];
+    let info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 3,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 2,
+        p_dependencies: dependencies.as_ptr(),
+    };
+    let mut rp: VkHandle = 0;
+    let r = vkCreateRenderPass(
+        device, &info, std::ptr::null(), &mut rp);
+    if r != VK_SUCCESS {
+        return Err(GpuError::Err(format!(
+            "vkCreateRenderPass(atlas load) -> {}", r
+        )));
+    }
+    Ok(rp)
+}
+
+/// Rasterize the draw's dirty pages + page table into
+/// the atlas in one draw (clearing geometry render
+/// pass, or load-op pass when draw.load).
 pub unsafe fn rasterize_atlas(
     dev: &FogDevice,
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
 ) -> Result<(), GpuError> {
     let uniform = uniform_buffer(
         dev, &shadow_uniform_values(), "welcome shadow uniform",
     )?;
-    let outcome = rasterize_atlas_inner(dev, images, vertex_words, fragment_words, alloc, &uniform);
+    let outcome = rasterize_atlas_inner(dev, images, vertex_words, fragment_words, draw, &uniform);
     uniform.destroy(dev.device);
     outcome
 }
@@ -204,7 +391,7 @@ unsafe fn rasterize_atlas_inner(
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
     uniform: &HostBuffer,
 ) -> Result<(), GpuError> {
     let info = buffer_info(uniform);
@@ -217,7 +404,7 @@ unsafe fn rasterize_atlas_inner(
         Ok(d) => d,
         Err(e) => return Err(from_probe(e)),
     };
-    let outcome = rasterize_with_desc(dev, images, vertex_words, fragment_words, alloc, &desc);
+    let outcome = rasterize_with_desc(dev, images, vertex_words, fragment_words, draw, &desc);
     desc.destroy(dev.device);
     outcome
 }
@@ -227,7 +414,7 @@ unsafe fn rasterize_with_desc(
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
     desc: &hb_gpu::fog_depth::PassDescriptor,
 ) -> Result<(), GpuError> {
     let layout = match create_pipeline_layout(dev.device, desc.layout) {
@@ -235,7 +422,7 @@ unsafe fn rasterize_with_desc(
         Err(e) => return Err(from_probe(e)),
     };
     let outcome = rasterize_with_layout(
-        dev, images, vertex_words, fragment_words, alloc, desc, layout,
+        dev, images, vertex_words, fragment_words, draw, desc, layout,
     );
     vkDestroyPipelineLayout(dev.device, layout, std::ptr::null());
     outcome
@@ -246,7 +433,7 @@ unsafe fn rasterize_with_layout(
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
     desc: &hb_gpu::fog_depth::PassDescriptor,
     layout: VkHandle,
 ) -> Result<(), GpuError> {
@@ -269,7 +456,7 @@ unsafe fn rasterize_with_layout(
         }
     };
     let outcome = rasterize_with_modules(
-        dev, images, desc, layout, vertex_module, fragment_module, alloc,
+        dev, images, desc, layout, vertex_module, fragment_module, draw,
     );
     vkDestroyShaderModule(dev.device, fragment_module, std::ptr::null());
     vkDestroyShaderModule(dev.device, vertex_module, std::ptr::null());
@@ -283,15 +470,19 @@ unsafe fn rasterize_with_modules(
     layout: VkHandle,
     vertex_module: VkHandle,
     fragment_module: VkHandle,
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
 ) -> Result<(), GpuError> {
-    let render_pass = match create_geometry_render_pass(dev.device) {
-        Ok(r) => r,
-        Err(e) => return Err(from_probe(e)),
+    let render_pass = if draw.load {
+        create_atlas_load_render_pass(dev.device)?
+    } else {
+        match create_geometry_render_pass(dev.device) {
+            Ok(r) => r,
+            Err(e) => return Err(from_probe(e)),
+        }
     };
     let outcome = rasterize_with_pass(
         dev, images, desc, layout, vertex_module,
-        fragment_module, render_pass, alloc,
+        fragment_module, render_pass, draw,
     );
     vkDestroyRenderPass(dev.device, render_pass, std::ptr::null());
     outcome
@@ -305,7 +496,7 @@ unsafe fn rasterize_with_pass(
     vertex_module: VkHandle,
     fragment_module: VkHandle,
     render_pass: VkHandle,
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
 ) -> Result<(), GpuError> {
     let w = VSM_ATLAS_W as u32;
     let h = VSM_ATLAS_H as u32;
@@ -322,7 +513,7 @@ unsafe fn rasterize_with_pass(
     };
     let outcome = rasterize_with_fb(
         dev, desc, layout, vertex_module, fragment_module,
-        render_pass, framebuffer, w, h, alloc,
+        render_pass, framebuffer, w, h, draw,
     );
     vkDestroyFramebuffer(dev.device, framebuffer, std::ptr::null());
     outcome
@@ -338,7 +529,7 @@ unsafe fn rasterize_with_fb(
     framebuffer: VkHandle,
     w: u32,
     h: u32,
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
 ) -> Result<(), GpuError> {
     let pipeline = match create_pass_pipeline(
         dev.device, vertex_module, fragment_module, layout,
@@ -348,7 +539,7 @@ unsafe fn rasterize_with_fb(
         Err(e) => return Err(from_probe(e)),
     };
     let outcome = submit_casters(
-        dev, desc, layout, render_pass, framebuffer, pipeline, w, h, alloc,
+        dev, desc, layout, render_pass, framebuffer, pipeline, w, h, draw,
     );
     vkDestroyPipeline(dev.device, pipeline, std::ptr::null());
     outcome
@@ -363,9 +554,9 @@ unsafe fn submit_casters(
     pipeline: VkHandle,
     w: u32,
     h: u32,
-    alloc: &VsmAllocation,
+    draw: &AtlasDraw,
 ) -> Result<(), GpuError> {
-    let (bytes, vertex_count) = caster_vertex_bytes(alloc);
+    let (bytes, vertex_count) = caster_vertex_bytes(draw);
     let vertices = match upload_host_buffer(
         dev.device, &dev.type_flags, VK_BUFFER_USAGE_VERTEX_BUFFER,
         &bytes, "welcome shadow casters",

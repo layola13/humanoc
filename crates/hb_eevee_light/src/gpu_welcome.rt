@@ -35,8 +35,12 @@ use crate::gpu_pass::{
     run_fullscreen_pass, uniform_buffer,
     upload_data_texture, GpuError,
 };
+use crate::gpu_vsm_incremental::{
+    run_atlas_viz, run_vsm_incremental,
+    run_vsm_incremental_moved,
+};
 use crate::gpu_welcome_atlas::{
-    create_atlas_images, rasterize_atlas, AtlasImages,
+    create_atlas_images, rasterize_atlas, AtlasDraw, AtlasImages,
 };
 use crate::gpu_shaders::{
     lower_fragment, lower_vertex, FULLSCREEN_VERTEX_GLSL,
@@ -52,10 +56,7 @@ use crate::gpu_vsm_shaders::{
 use crate::gpu_welcome_shaders::{
     WELCOME_COMPOSITE_FRAGMENT_GLSL, WELCOME_FRAME_FRAGMENT_GLSL,
 };
-use crate::vsm::{
-    tag_receivers_cpu, tap_coverage, VSM_ATLAS_H, VSM_ATLAS_W,
-    VSM_TILE_COUNT,
-};
+use crate::vsm::{tag_receivers_cpu, tap_coverage, VSM_TILE_COUNT};
 use crate::gpu_welcome_stats::summarize;
 use crate::lighting_buffer::{
     WELCOME_AMBIENT, WELCOME_EXPOSURE,
@@ -104,6 +105,21 @@ pub struct GpuWelcomeResult {
     pub vsm_frame2_tag_diff: usize,
     pub vsm_frame2_direct_byte_diff: usize,
     pub vsm_frame2_class_byte_diff: usize,
+    /// Incremental dirty re-render (docs §11):
+    /// frame-3 load-op subset, diffs vs frame 1 = 0;
+    /// frame-4 moved inside > 0 / outside 0; frame-5
+    /// clearing negative large.
+    pub vsm_incr_changed: usize,
+    pub vsm_incr_hits: usize,
+    pub vsm_incr_dirty: usize,
+    pub vsm_incr_failed: usize,
+    pub vsm_incr_rendered_texels: usize,
+    pub vsm_incr_viz_byte_diff: usize,
+    pub vsm_incr_direct_byte_diff: usize,
+    pub vsm_incr_class_byte_diff: usize,
+    pub vsm_incr_moved_inside_byte_diff: usize,
+    pub vsm_incr_moved_outside_byte_diff: usize,
+    pub vsm_incr_clear_viz_byte_diff: usize,
     pub vsm_taps_checked: usize,
     pub vsm_taps_missing: usize,
     pub frame_mean_lum: f64,
@@ -666,23 +682,23 @@ unsafe fn run_with_atlas(
 ) -> Result<GpuWelcomeResult, GpuError> {
     // VSM: GPU receiver tagging -> page allocation ->
     // dirty-page raster + page table (vsm.rt).
-    let tag = run_vsm_tagging(
+    let mut tag = run_vsm_tagging(
         dev, sampler, &words.fullscreen, &words.vsm_tag)?;
+    let first_draw = AtlasDraw {
+        dirty: tag.alloc.dirty.clone(),
+        page_table: tag.alloc.page_table,
+        caster_offset: [0.0, 0.0, 0.0],
+        load: false,
+    };
     rasterize_atlas(
         dev, atlas, &words.vsm_caster_vertex,
-        &words.vsm_caster_fragment, &tag.alloc)?;
+        &words.vsm_caster_fragment, &first_draw)?;
     barrier_to_sampled(dev, &[atlas.depth_value.image])?;
     // Atlas viz readback (filled texels per light,
     // summed over allocated pages).
-    let viz_uniform = uniform_buffer(
-        dev, &[0.0f32, 0.0, 0.0, 0.0], "welcome viz uniform",
-    )?;
-    // Viz shader declares sampler at binding 0; the
-    // common pass shape puts uniform at 0 + sampler
-    // at 1, so run it through a dedicated binding set.
-    let viz_outcome = run_viz(dev, sampler, words, atlas);
-    viz_uniform.destroy(dev.device);
-    let viz_rgba = viz_outcome?;
+    let viz_rgba = run_atlas_viz(
+        dev, sampler, &words.fullscreen,
+        &words.shadow_viz, atlas)?;
     let (filled_l, filled_r) = filled_per_light(&viz_rgba, &tag.alloc);
     // CPU tagging mirror + PCF tap coverage audit
     // against the GPU-tagged allocation.
@@ -771,6 +787,27 @@ unsafe fn run_with_atlas(
     base_diffuse_buf.destroy(dev.device);
     let (base_frame_rgba, _, _, _, _, _, _,
          base_bloom_added_mean_lum) = base_outcome?;
+    // Incremental dirty re-render after both arms
+    // consumed the frame-1 atlas (moved/clear arms
+    // destroy it): frame 3 changed subset load-op,
+    // direct/class re-sample, then moved + clear
+    // negative arms (gpu_vsm_incremental, docs §11).
+    let mut incr = run_vsm_incremental(
+        dev, sampler, &words.fullscreen, &words.shadow_viz,
+        &words.vsm_caster_vertex, &words.vsm_caster_fragment,
+        atlas, &mut tag, &viz_rgba)?;
+    let incr_direct = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        0.0, &calibrated)?;
+    let incr_class = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        1.0, &calibrated)?;
+    incr.direct_byte_diff = byte_diff(&incr_direct, &direct_rgba);
+    incr.class_byte_diff = byte_diff(&incr_class, &class_rgba);
+    run_vsm_incremental_moved(
+        dev, sampler, &words.fullscreen, &words.shadow_viz,
+        &words.vsm_caster_vertex, &words.vsm_caster_fragment,
+        atlas, &mut tag, &viz_rgba, &mut incr)?;
     Ok(summarize(
         plan, tiles, tile_total, tile_max, tile_nonzero,
         width_sum, width_max, zbin_nonempty,
@@ -784,31 +821,8 @@ unsafe fn run_with_atlas(
         frame2_tag_diff,
         frame2_direct_byte_diff,
         frame2_class_byte_diff,
+        &incr,
     ))
-}
-
-unsafe fn run_viz(
-    dev: &FogDevice,
-    sampler: VkHandle,
-    words: &Words,
-    atlas: &AtlasImages,
-) -> Result<Vec<u8>, GpuError> {
-    let info = DescriptorImageInfo {
-        sampler,
-        image_view: atlas.depth_value.view,
-        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    let bindings = [(0u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                     VK_SHADER_STAGE_FRAGMENT)];
-    let writes = [image_write(0, &info)];
-    let (image, bytes) = run_fullscreen_pass(
-        dev, sampler, &words.fullscreen, &words.shadow_viz,
-        &bindings, &writes, VSM_ATLAS_W as u32,
-        VSM_ATLAS_H as u32, VK_FORMAT_R8G8B8A8_UNORM,
-        [0.0, 0.0, 0.0, 1.0], true, "welcome shadow viz",
-    )?;
-    image.destroy(dev.device);
-    expect_bytes(bytes, "welcome shadow viz")
 }
 
 /// Specular + gbuffer buffers, deferred composite,

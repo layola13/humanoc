@@ -1,0 +1,251 @@
+// VSM incremental dirty-page re-render execution
+// (eevee line 3, incremental round; docs
+// EEVEE_LIGHT_EXEC.md §11): the persistent session
+// (vsm::VsmSession) runs frame 3 with a
+// content-changed tile subset, only those pages
+// re-rasterize through the load-op atlas pass
+// (gpu_welcome_atlas), untouched pages keep their
+// frame-1 raster. Arms, all SwiftShader readback:
+//   frame 3 same caster: atlas viz must stay
+//     byte-identical to frame 1 (re-rendered pages
+//     reproduce, preserved pages untouched); the
+//     caller also re-samples direct/class.
+//   frame 4 caster shifted +0.2 x in the changed
+//     pages only: viz diff inside changed pages
+//     > 0 (content really updated, page-clear quads
+//     reset vacated texels), outside exactly 0
+//     (preservation is real, not a full re-render).
+//   frame 5 negative: same subset through the
+//     clearing pass destroys untouched pages, viz
+//     diff large -- proves the load-op pass is what
+//     preserves them, the gate can catch its loss.
+// bob traced stays sole acceptance; frames build/.
+
+use hb_gpu::fog_depth::{image_write, DescriptorImageInfo};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::sys::*;
+
+use crate::gpu_pass::{
+    barrier_to_sampled, run_fullscreen_pass, GpuError,
+};
+use crate::gpu_vsm::VsmTagResult;
+use crate::gpu_welcome_atlas::{
+    rasterize_atlas, AtlasDraw, AtlasImages,
+};
+use crate::vsm::{
+    incremental_changed_keys, VSM_ATLAS_H, VSM_ATLAS_W,
+    VSM_PAGE_COLS, VSM_PAGE_RES, VSM_TABLE_Y,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VsmIncrementalStats {
+    pub changed: usize,
+    pub hits: usize,
+    pub dirty: usize,
+    pub failed: usize,
+    pub rendered_texels: usize,
+    pub viz_byte_diff: usize,
+    /// Filled by the caller (frame passes live in
+    /// gpu_welcome): direct/class re-sample after
+    /// frame 3 vs frame 1 readbacks.
+    pub direct_byte_diff: usize,
+    pub class_byte_diff: usize,
+    pub moved_inside_byte_diff: usize,
+    pub moved_outside_byte_diff: usize,
+    pub clear_viz_byte_diff: usize,
+}
+
+/// Atlas viz readback (shadow viz fragment over the
+/// depth-value image; moved from gpu_welcome for the
+/// 1000-line rule, shared by frame 1 + incremental).
+pub unsafe fn run_atlas_viz(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    fullscreen_words: &[u32],
+    viz_words: &[u32],
+    atlas: &AtlasImages,
+) -> Result<Vec<u8>, GpuError> {
+    let info = DescriptorImageInfo {
+        sampler,
+        image_view: atlas.depth_value.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let bindings = [(0u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                     VK_SHADER_STAGE_FRAGMENT)];
+    let writes = [image_write(0, &info)];
+    let (image, bytes) = run_fullscreen_pass(
+        dev, sampler, fullscreen_words, viz_words,
+        &bindings, &writes, VSM_ATLAS_W as u32,
+        VSM_ATLAS_H as u32, VK_FORMAT_R8G8B8A8_UNORM,
+        [0.0, 0.0, 0.0, 1.0], true, "welcome shadow viz",
+    )?;
+    image.destroy(dev.device);
+    match bytes {
+        Some(b) => Ok(b),
+        None => Err(GpuError::Err(String::from(
+            "welcome shadow viz readback missing",
+        ))),
+    }
+}
+
+fn byte_diff(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            n += 1;
+        }
+        i += 1;
+    }
+    n + a.len().abs_diff(b.len())
+}
+
+/// Viz byte diff split by whether the texel lies in
+/// one of `pages` (table strip counts as outside).
+fn viz_diff_split(
+    a: &[u8],
+    b: &[u8],
+    pages: &[usize],
+) -> (usize, usize) {
+    let mut inside = 0usize;
+    let mut outside = 0usize;
+    let mut y = 0usize;
+    while y < VSM_ATLAS_H {
+        let mut x = 0usize;
+        while x < VSM_ATLAS_W {
+            let base = (y * VSM_ATLAS_W + x) * 4;
+            let mut diff = 0usize;
+            let mut c = 0usize;
+            while c < 4 {
+                if a[base + c] != b[base + c] {
+                    diff += 1;
+                }
+                c += 1;
+            }
+            if diff > 0 {
+                let mut is_inside = false;
+                if y < VSM_TABLE_Y {
+                    let page = (y / VSM_PAGE_RES) * VSM_PAGE_COLS
+                        + x / VSM_PAGE_RES;
+                    let mut p = 0usize;
+                    while p < pages.len() {
+                        if pages[p] == page {
+                            is_inside = true;
+                        }
+                        p += 1;
+                    }
+                }
+                if is_inside {
+                    inside += diff;
+                } else {
+                    outside += diff;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (inside, outside)
+}
+
+/// Frame 3: changed subset, same caster, load-op
+/// re-render of exactly the dirty pages.
+pub unsafe fn run_vsm_incremental(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    fullscreen_words: &[u32],
+    viz_words: &[u32],
+    caster_vertex_words: &[u32],
+    caster_fragment_words: &[u32],
+    atlas: &AtlasImages,
+    tag: &mut VsmTagResult,
+    viz_before: &[u8],
+) -> Result<VsmIncrementalStats, GpuError> {
+    let changed = incremental_changed_keys(&tag.mask);
+    let frame = tag.session.frame(&tag.mask, &changed);
+    let dirty_pages = frame.dirty.len();
+    let draw = AtlasDraw {
+        dirty: frame.dirty,
+        page_table: frame.page_table,
+        caster_offset: [0.0, 0.0, 0.0],
+        load: true,
+    };
+    rasterize_atlas(
+        dev, atlas, caster_vertex_words,
+        caster_fragment_words, &draw)?;
+    barrier_to_sampled(dev, &[atlas.depth_value.image])?;
+    let viz = run_atlas_viz(
+        dev, sampler, fullscreen_words, viz_words, atlas)?;
+    Ok(VsmIncrementalStats {
+        changed: changed.len(),
+        hits: frame.hits,
+        dirty: dirty_pages,
+        failed: frame.failed,
+        rendered_texels: dirty_pages * VSM_PAGE_RES * VSM_PAGE_RES,
+        viz_byte_diff: byte_diff(&viz, viz_before),
+        direct_byte_diff: 0,
+        class_byte_diff: 0,
+        moved_inside_byte_diff: 0,
+        moved_outside_byte_diff: 0,
+        clear_viz_byte_diff: 0,
+    })
+}
+
+/// Frame 4 (caster shifted in changed pages only,
+/// load-op) + frame 5 negative (same subset through
+/// the clearing pass). Fills the moved/clear fields.
+pub unsafe fn run_vsm_incremental_moved(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    fullscreen_words: &[u32],
+    viz_words: &[u32],
+    caster_vertex_words: &[u32],
+    caster_fragment_words: &[u32],
+    atlas: &AtlasImages,
+    tag: &mut VsmTagResult,
+    viz_before: &[u8],
+    stats: &mut VsmIncrementalStats,
+) -> Result<(), GpuError> {
+    let changed = incremental_changed_keys(&tag.mask);
+    let frame = tag.session.frame(&tag.mask, &changed);
+    let mut pages: Vec<usize> = Vec::new();
+    let mut d = 0usize;
+    while d < frame.dirty.len() {
+        pages.push(frame.dirty[d].1);
+        d += 1;
+    }
+    let draw = AtlasDraw {
+        dirty: frame.dirty,
+        page_table: frame.page_table,
+        caster_offset: [0.2, 0.0, 0.0],
+        load: true,
+    };
+    rasterize_atlas(
+        dev, atlas, caster_vertex_words,
+        caster_fragment_words, &draw)?;
+    barrier_to_sampled(dev, &[atlas.depth_value.image])?;
+    let viz = run_atlas_viz(
+        dev, sampler, fullscreen_words, viz_words, atlas)?;
+    let (inside, outside) = viz_diff_split(&viz, viz_before, &pages);
+    stats.moved_inside_byte_diff = inside;
+    stats.moved_outside_byte_diff = outside;
+    // Negative arm: identical subset, clearing pass.
+    // Untouched pages are wiped to far; if the load-op
+    // pass silently degraded to this, frame 3's zero
+    // diff gate would trip the same way.
+    let frame5 = tag.session.frame(&tag.mask, &changed);
+    let draw5 = AtlasDraw {
+        dirty: frame5.dirty,
+        page_table: frame5.page_table,
+        caster_offset: [0.0, 0.0, 0.0],
+        load: false,
+    };
+    rasterize_atlas(
+        dev, atlas, caster_vertex_words,
+        caster_fragment_words, &draw5)?;
+    barrier_to_sampled(dev, &[atlas.depth_value.image])?;
+    let viz5 = run_atlas_viz(
+        dev, sampler, fullscreen_words, viz_words, atlas)?;
+    stats.clear_viz_byte_diff = byte_diff(&viz5, viz_before);
+    Ok(())
+}

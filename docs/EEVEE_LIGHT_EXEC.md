@@ -11,7 +11,8 @@ reference 对拍），场景轮把 welcome 真灯光接同一链出光影帧
 进同一 deferred 光照缓冲（§7，§6 亮度表已被 §7 取代），
 VSM 轮把双 softbox 的固定双页 shadow atlas 换成虚拟阴影
 atlas tagging + 页分配 + dirty 页渲染 + 页表间接 PCF
-真执行（§8，§5–7 的固定 atlas 影区/亮度数已被 §8 取代）。
+真执行（§8，§5–7 的固定 atlas 影区/亮度数已被 §8 取代），
+增量轮把 changed 子集页 load-op 重渲真执行（§11）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -562,8 +563,55 @@ tagging pass 第二帧重跑，mask 与第一帧 diff 0；
 页表，readback 与第一帧逐字节 diff 0/0（空 dirty
 重渲会清 atlas 翻影区类，门限可抓）。probe 新增
 三项零差断言。残余：增量 dirty 页重渲需 load-op
-pass（hb_gpu 几何 pass 只 clear，范围外）、LOD 粗
+pass（hb_gpu 几何 pass 只 clear，范围外；§11 已
+在本线内自建 load-op pass 执行）、LOD 粗
 回退、缩放 tilemap 不变。
+
+## 11. VSM 增量 dirty 页重渲真执行（load-op pass）
+
+§10 残余「增量 dirty 页重渲需 load-op pass」真执行，
+不改 hb_gpu：load-op render pass 在本线
+`gpu_welcome_atlas.rt` 内用 `hb_gpu::sys` 类型自建
+（附件形状/序与 hb_gpu 几何 pass 相同）：depth-value
+附件 LOAD（initial shader-read-only，未触页保留帧1
+光栅）、depth 附件 CLEAR（纯 scratch、从不采样）、
+dummy DONT_CARE，colour 附件 final 仍
+colour-attachment-optimal，既有 barrier_to_sampled
+不变。持久会话 `vsm::VsmSession`（frame(mask,
+changed)；`allocate`/`run_vsm_cpu`/GPU tagging 共用，
+帧1 全 dirty、帧2 全 hit 零 dirty 语义不变）；
+changed 子集为确定性探针子集（tagged 每 4 取 1，
+CPU/GPU 同源 `incremental_changed_keys`，真帧应由
+caster 运动导出、如实登记）。changed 页重置靠
+page-clear quad（caster shader mode 3，casters 之后
+追加）：写 far 值 + gl_FragDepth=0.9999999，只在
+本 pass 无 caster 写入处（depth 已清 1.0）通过 LESS，
+fresh caster texel（zLin≈0.3–0.4，far=range 10）
+处被拒——caster 移走不留残影，未触页不被清。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，854×480，
+probe 全绿 81 项 + selftest 47→48，旧 key=value 与
+基线逐项一致零回归）**：
+
+| 臂 | 量 | 值 |
+|---|---|---|
+| 帧3 changed/hits/dirty/failed | 子集/缓存/重渲/失败 | 23 / 92 / 23 / 0（CPU=GPU） |
+| 帧3 重渲 texel | 23 页 vs 帧1 92 页 | 94208 vs 376832（25%） |
+| 帧3 同 caster load-op | viz/direct/class byte diff vs 帧1 | **0 / 0 / 0** |
+| 帧4 caster +0.2x（仅 changed 页） | viz diff 页内 / 页外 | **116263 / 0** |
+| 帧5 负向：同子集 clearing pass | viz byte diff vs 帧1 | 413352（未触页被清，门限可抓） |
+
+帧4 页外恰 0 证明保留是真保留（非全量重渲冒充），
+页内 >0 证明内容真更新且 vacated texel 已重置；
+帧5 证明 load-op 退化为 clear 时帧3 零差门限必翻。
+坏 ICD 负向探针 BLOCKED exit 3。帧只落 `build/`，
+bob traced 唯一验收，bloom/reflect 未削（帧数字
+mean 0.2541 等与 §10 逐项一致）。
+
+残余：changed 子集为探针确定性子集、非 caster
+运动导出；caster 仍仅 body 盒代理（offset 为探针
+平移）；LOD 粗回退、缩放 tilemap（8×8/64px）、
+jitter/ray 采样不变（见 Blocked）。
 
 ## Blocked（如实登记，不假修）
 

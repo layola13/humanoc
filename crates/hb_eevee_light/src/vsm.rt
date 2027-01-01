@@ -314,46 +314,123 @@ pub struct VsmAllocation {
     pub valid: bool,
 }
 
+/// One frame of a persistent VSM session: page table,
+/// dirty pages to rasterize this frame (tile key,
+/// page), and heap/cache statistics. Pages not dirty
+/// keep their previous raster (load-op pass on GPU,
+/// gpu_welcome_atlas load-op draw).
+#[derive(Drop)]
+pub struct VsmFrameAlloc {
+    pub page_table: [i64; VSM_TILE_COUNT],
+    pub dirty: Vec<(u32, usize)>,
+    pub tagged: usize,
+    pub allocated_new: usize,
+    /// Requested tiles served from an existing page
+    /// (allocated or cache hit) with no re-render
+    /// unless also content-changed.
+    pub hits: usize,
+    pub failed: usize,
+    pub valid: bool,
+}
+
+/// Persistent page atlas across frames: frame 1
+/// allocates + dirties every tagged tile, an identical
+/// frame 2 is all hits / zero dirty, a frame whose
+/// caster content moved in a subset of tiles dirties
+/// exactly that subset (incremental re-render).
+#[derive(Drop)]
+pub struct VsmSession {
+    atlas: PageAtlas,
+}
+
+impl VsmSession {
+    pub fn new() -> VsmSession {
+        VsmSession { atlas: PageAtlas::new(VSM_CAPACITY) }
+    }
+
+    /// Run one frame: `changed` = tagged tiles whose
+    /// caster content moved since their page rendered.
+    /// Captures the dirty set, then marks it rendered
+    /// (the caller's raster pass consumes it).
+    pub fn frame(
+        &mut self,
+        mask: &[bool; VSM_TILE_COUNT],
+        changed: &[u32],
+    ) -> VsmFrameAlloc {
+        let mut want: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < VSM_TILE_COUNT {
+            if mask[i] {
+                want.push(i as u32);
+            }
+            i += 1;
+        }
+        let stats = self.atlas.run_frame(&want, changed);
+        let mut page_table = [-1i64; VSM_TILE_COUNT];
+        let mut dirty: Vec<(u32, usize)> = Vec::new();
+        let mut w = 0usize;
+        while w < want.len() {
+            if let Some(page) = self.atlas.page_of(want[w]) {
+                page_table[want[w] as usize] = page as i64;
+                if self.atlas.dirty[page] {
+                    dirty.push((want[w], page));
+                }
+            }
+            w += 1;
+        }
+        self.atlas.mark_rendered();
+        VsmFrameAlloc {
+            page_table,
+            dirty,
+            tagged: want.len(),
+            allocated_new: stats.allocated_new,
+            hits: want.len() - stats.allocated_new - stats.failed,
+            failed: stats.failed,
+            valid: self.atlas.validate().is_ok(),
+        }
+    }
+}
+
+/// Deterministic content-changed subset for the
+/// incremental re-render execution: every 4th tagged
+/// tile in key order (both lights represented). A
+/// real frame derives this from caster motion; here
+/// it is the named probe subset, CPU and GPU share it.
+pub fn incremental_changed_keys(
+    mask: &[bool; VSM_TILE_COUNT],
+) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut seen = 0usize;
+    let mut i = 0usize;
+    while i < VSM_TILE_COUNT {
+        if mask[i] {
+            if seen % 4 == 0 {
+                out.push(i as u32);
+            }
+            seen += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Allocate physical pages for a tagged mask through
 /// PageAtlas heap/cache semantics, mark rendered, then
 /// re-run the identical tag set as frame 2 to prove
 /// the cache path (all hits, zero dirty re-render).
 pub fn allocate(mask: &[bool; VSM_TILE_COUNT]) -> VsmAllocation {
-    let mut want: Vec<u32> = Vec::new();
-    let mut i = 0usize;
-    while i < VSM_TILE_COUNT {
-        if mask[i] {
-            want.push(i as u32);
-        }
-        i += 1;
-    }
-    let mut atlas = PageAtlas::new(VSM_CAPACITY);
-    let frame1 = atlas.run_frame(&want, &[]);
-    let mut page_table = [-1i64; VSM_TILE_COUNT];
-    let mut dirty: Vec<(u32, usize)> = Vec::new();
-    let mut w = 0usize;
-    while w < want.len() {
-        if let Some(page) = atlas.page_of(want[w]) {
-            page_table[want[w] as usize] = page as i64;
-            if atlas.dirty[page] {
-                dirty.push((want[w], page));
-            }
-        }
-        w += 1;
-    }
-    atlas.mark_rendered();
-    let frame2 = atlas.run_frame(&want, &[]);
+    let mut session = VsmSession::new();
+    let frame1 = session.frame(mask, &[]);
+    let frame2 = session.frame(mask, &[]);
     VsmAllocation {
-        page_table,
-        dirty,
-        tagged: want.len(),
+        page_table: frame1.page_table,
+        dirty: frame1.dirty,
+        tagged: frame1.tagged,
         allocated_new: frame1.allocated_new,
         failed: frame1.failed,
-        // Served from existing pages (allocated or
-        // cache-hit) with no re-render: all of them.
-        frame2_hits: want.len() - frame2.allocated_new - frame2.failed,
-        frame2_dirty: frame2.dirty,
-        valid: atlas.validate().is_ok(),
+        frame2_hits: frame2.hits,
+        frame2_dirty: frame2.dirty.len(),
+        valid: frame1.valid && frame2.valid,
     }
 }
 
@@ -436,6 +513,13 @@ pub struct VsmCpuStats {
     pub failed: usize,
     pub frame2_hits: usize,
     pub frame2_dirty: usize,
+    /// Incremental frame 3: content-changed subset
+    /// size, cache-served hits, dirty pages actually
+    /// re-rendered (must equal the changed subset).
+    pub incr_changed: usize,
+    pub incr_hits: usize,
+    pub incr_dirty: usize,
+    pub incr_failed: usize,
     pub taps_checked: usize,
     pub taps_missing: usize,
     pub physical_texels: usize,
@@ -444,26 +528,36 @@ pub struct VsmCpuStats {
     pub valid: bool,
 }
 
-/// CPU VSM execution: tag, allocate, audit coverage.
+/// CPU VSM execution: tag, allocate, audit coverage,
+/// then frame 3 with a content-changed subset through
+/// the same persistent session (incremental dirty).
 pub fn run_vsm_cpu() -> VsmCpuStats {
     let mask = tag_receivers_cpu();
-    let alloc = allocate(&mask);
-    let (checked, missing) = tap_coverage(&alloc.page_table);
+    let mut session = VsmSession::new();
+    let frame1 = session.frame(&mask, &[]);
+    let frame2 = session.frame(&mask, &[]);
+    let changed = incremental_changed_keys(&mask);
+    let frame3 = session.frame(&mask, &changed);
+    let (checked, missing) = tap_coverage(&frame1.page_table);
     VsmCpuStats {
         tagged_l: mask_count(&mask, 0),
         tagged_r: mask_count(&mask, 1),
-        tagged: alloc.tagged,
+        tagged: frame1.tagged,
         capacity: VSM_CAPACITY,
-        allocated_new: alloc.allocated_new,
-        dirty_pages: alloc.dirty.len(),
-        failed: alloc.failed,
-        frame2_hits: alloc.frame2_hits,
-        frame2_dirty: alloc.frame2_dirty,
+        allocated_new: frame1.allocated_new,
+        dirty_pages: frame1.dirty.len(),
+        failed: frame1.failed,
+        frame2_hits: frame2.hits,
+        frame2_dirty: frame2.dirty.len(),
+        incr_changed: changed.len(),
+        incr_hits: frame3.hits,
+        incr_dirty: frame3.dirty.len(),
+        incr_failed: frame3.failed,
         taps_checked: checked,
         taps_missing: missing,
         physical_texels: VSM_CAPACITY * VSM_PAGE_RES * VSM_PAGE_RES,
-        rendered_texels: alloc.dirty.len() * VSM_PAGE_RES * VSM_PAGE_RES,
+        rendered_texels: frame1.dirty.len() * VSM_PAGE_RES * VSM_PAGE_RES,
         fixed_texels: 2 * VSM_VIRTUAL_RES * VSM_VIRTUAL_RES,
-        valid: alloc.valid,
+        valid: frame1.valid && frame2.valid && frame3.valid,
     }
 }

@@ -291,6 +291,11 @@ let () =
      && value "vsm_failed" = 0.
      && value "vsm_frame2_hits" = value "vsm_tagged"
      && value "vsm_frame2_dirty" = 0.
+     && value "vsm_incr_changed" > 0.
+     && value "vsm_incr_changed" < value "vsm_tagged"
+     && value "vsm_incr_dirty" = value "vsm_incr_changed"
+     && value "vsm_incr_hits" = value "vsm_tagged"
+     && value "vsm_incr_failed" = 0.
      && value "vsm_taps_checked" > 0.
      && value "vsm_taps_missing" = 0.
      && value "vsm_physical_texels" < value "vsm_fixed_texels"
@@ -507,7 +512,25 @@ let () =
        && gv "gpu_vsm_frame2_class_byte_diff" = 0.
        && gv "gpu_vsm_taps_checked" > 0.
        && gv "gpu_vsm_taps_missing" = 0.
-       && gv "cpu_vsm_taps_missing" = 0.)
+       && gv "cpu_vsm_taps_missing" = 0.
+       (* Incremental dirty re-render (docs s11):
+          frame3 subset = CPU subset, load-op diffs
+          exactly 0, moved inside > 0 / outside 0,
+          clearing negative large. *)
+       && gv "gpu_vsm_incr_changed" = gv "cpu_vsm_incr_changed"
+       && gv "gpu_vsm_incr_dirty" = gv "gpu_vsm_incr_changed"
+       && gv "gpu_vsm_incr_hits" = gv "gpu_vsm_tagged"
+       && gv "gpu_vsm_incr_failed" = 0.
+       && gv "gpu_vsm_incr_rendered_texels"
+          = gv "gpu_vsm_incr_dirty" *. 4096.
+       && gv "gpu_vsm_incr_rendered_texels"
+          < gv "cpu_vsm_rendered_texels"
+       && gv "gpu_vsm_incr_viz_byte_diff" = 0.
+       && gv "gpu_vsm_incr_direct_byte_diff" = 0.
+       && gv "gpu_vsm_incr_class_byte_diff" = 0.
+       && gv "gpu_vsm_incr_moved_inside_byte_diff" > 0.
+       && gv "gpu_vsm_incr_moved_outside_byte_diff" = 0.
+       && gv "gpu_vsm_incr_clear_viz_byte_diff" > 10000.)
       (Printf.sprintf
          "tagged L %.0f R %.0f diff %.0f failed %.0f taps %.0f missing %.0f"
          (gv "gpu_vsm_tagged_l") (gv "gpu_vsm_tagged_r")
@@ -895,6 +918,7 @@ ebottom bbottom ebdark bbdark)
       "src/gpu_bloom.rt";
       "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
+      "src/gpu_vsm_incremental.rt";
       "probe.ml" ]
   in
   List.iter
