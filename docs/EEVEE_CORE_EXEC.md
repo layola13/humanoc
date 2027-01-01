@@ -34,12 +34,13 @@ GPU shading 仍大声 BLOCKED（`GpuStrict` 在第一个 backend 步失败，
 | `probe.ml` | 812 | CPU probe + GPU 构建链/运行/PPM 校验 + welcome/compose/car 对照（OCaml） |
 | `src/compose.rt` | 870 | 合成编排契约：阶段表/blocked 登记（含 car 表）/trace 状态机/delta 与帧量化/bloom glare 纯面（lib 内） |
 | `src/compose_stages.rt` | 917 | 各阶段 apply 面 + ComposeConfig 场景标定（只读复用 sibling 公开面；不进 lib） |
-| `src/compose_volume_post.rt` | 362 | volume froxel + post GTAO/bloom 阶段（自 compose_stages 拆出） |
+| `src/compose_volume_post.rt` | 486 | volume froxel + post GTAO/背景辉光/bloom/vignette 阶段（自 compose_stages 拆出） |
+| `src/compose_background.rt` | 368 | 背景辉光梯度（miss 像素）+ 全帧 vignette 纯面（lib 内） |
 | `src/car_scene.rt` | 444 | car Extract 解析（118 part @node/area+spot/env box，lib 内纯面） |
 | `src/compose_car.rt` | 619 | car 真 GLB attach（hb_gpu scene_glb 公共面）+ 材质扩展/纹理（不进 lib） |
 | `src/compose_car_raster.rt` | 428 | car UV 光栅 + metallic reflector 反射层（不进 lib） |
 | `src/welcome_post.rt` | 82 | welcome background/AO/fog 步（自 welcome_scene 拆出） |
-| `src/compose_main.rt` | 718 | 合成独立 root：八 crate 链接 + 双场景 + GPU film + trace/blocked 打印 |
+| `src/compose_main.rt` | 759 | 合成独立 root：八 crate 链接 + 双场景 + GPU film + trace/blocked 打印 |
 
 `gpu_device*.rt`/`gpu_main.rt` 不进 `lib.rt`：`hb_eevee_core` 库保持
 core/std only（hb_cli 依赖不变），extern 声明仍只在 `hb_gpu::sys`
@@ -281,7 +282,8 @@ MRT/tile classify、area LTC、diffuse Fresnel 与
 clearcoat 层衰减、envAtlas 资产 capture、planar
 GPU capture/模糊、froxel GPU compute、welcome SSS
 （无声明，零通道）、motion blur/DOF（静态帧无
-velocity/focus 输入）、vignette（bloom 已真执行，见下节）、AgX/Filmic、
+velocity/focus 输入）、GPU compositor 背景辉光/vignette
+（CPU 面已真执行，见下节）、AgX/Filmic、
 >64 samples。缺口大声登记，不假装执行。
 
 ## bloom + reflect 真阶段（用户优先，2027-01-01）
@@ -313,6 +315,52 @@ b32e517636d492c6，post delta (0.0351,0.0462,
 0.0431)/0.2424（上节 bloom 前数字为历史口径）。
 selftest core 151→155（car Extract 2 + car
 blocked 注册 1 + bloom 解析 1）。
+
+## 背景辉光梯度 + vignette 真 pass（2027-01-01）
+
+平坦背景是 coverage_proxy 0.1679 vs bob 0.3580 的已知差
+（bloom 前口径），vignette 原在 blocked 表。本节真执行：
+`compose_background` 纯面（语义重实现，GPL 代码/shader/LUT
+一行不抄）= miss 像素加性辉光（场景灯投影到帧 UV 作
+Gaussian 源、声明颜色、sqrt(power/max) 权重、中心钳制到
+帧内 inset 防角落峰值 + Extract 背景垂直梯度，hit 像素
+永不触碰）+ 全帧 vignette（smoothstep 径向、声明强度
+welcome 0.25 / car 0.3、inner 0.35/outer 1.0 命名标定）。
+post 链序 GTAO→背景辉光→bloom→vignette→film，root 打印
+sources/miss_px/glow_px/mean_added/max_added 与
+mean_factor/min_factor/darkened_px 及 present 布尔。
+GPU compositor 节点执行仍登记 blocked（CPU 面不冒名）；
+blocked 表 vignette 条目改为该 GPU 面，car 表改为
+TAA+neutral。
+
+welcome 实测（SwiftShader 软件 Vulkan，854×480，8
+samples，selftest core 155→158）：bg_glow sources 2
+（teal/warm softbox，前 fill 在相机后排除）、miss_px
+79541、glow_px 63983、mean_added
+(0.00611,0.00664,0.00614)、max_added 0.0727
+（present: true）；vignette mean_factor 0.9221、
+min_factor 0.7500、darkened_px 291848（present:
+true）。帧更新：mean_rgb (74.3,71.0,66.1) vs bob
+(70.4,71.4,60.1)，MAE (31.49,33.89,35.06)（bloom 后
+(32.1,34.6,36.1)），RMSE 50.53（51.4），
+coverage_proxy 0.2654（bloom 后 0.1743，bob 0.3580，
+差 -0.1837→-0.0926），linear mean
+(0.2179,0.2339,0.2144)，GPU/CPU film exact 100%、
+max_byte_diff 1。标定 strength 0.07/radius
+0.22/gradient 0.15 为命名常数（初版 0.16/0.42 使角落
+峰值、coverage 反降 0.1199，已如实迭代修正）。
+car 同链：sources 5、miss_px 0（展厅全覆盖）、glow
+mean_added 0（present: false，如实不假装）、vignette
+0.3 mean_factor 0.9065/min 0.7000/darkened_px
+295704；帧 mean_rgb (59.2,49.7,45.1) vs bob
+(63.6,50.8,40.3)，MAE (38.88,33.60,30.21)，RMSE
+47.90，coverage_proxy 0.1840（0.1618，bob 0.4552；
+角落墙面压暗使 proxy 回升，口径不变）。
+产物只在 `build/`（eevee-compose{,-car}.ppm +
+side-by-side + stats），不进 preview/台账，bob traced
+唯一验收。残余：辉光是屏幕空间 Gaussian 近似、非
+froxel 散射真值（地板反射区辉光仍缺，zone_lum 差
++16.1 主因未模糊反射）；GPU compositor 面 blocked。
 
 ## car 第二场景全帧 composition（854×480）
 
@@ -403,8 +451,9 @@ COMPOSE_CAR_BLOCKED，root 与 COMPOSE_BLOCKED
 需求、car-box 外 caster、transmission 玻璃/
 alpha 排序、MR/normal/AO 纹理通道、box 投影
 envAtlas、platform 平面偏移/反射模糊、体积
-车灯光束、vignette/TAA/neutral tonemap（ACES
-声明以 Reinhard 参考站位，不冒名）。
+车灯光束、TAA/neutral tonemap（ACES
+声明以 Reinhard 参考站位，不冒名；vignette/背景辉光
+CPU 面已真执行，见上节）。
 
 ## blocked 残余（不注水）
 
@@ -424,7 +473,8 @@ envAtlas、platform 平面偏移/反射模糊、体积
   灯光/阴影着色；与 bob traced 无可比性，不进任何验收台账。
 - welcome 着色是 CPU 光栅近似，不是 Eevee GPU 着色也不是
   bob 光追：无阴影、无 envAtlas IBL 采样（仅 ambient 项）、
-  area 灯为点光源近似、平面反射未模糊、无 bloom/vignette、
-  背景无 softbox 辉光梯度、raycast/postfx 面未接 welcome
-  输入。量化对照是差异报告，不进相似度台账。
+  area 灯为点光源近似、平面反射未模糊、bloom/背景辉光/
+  vignette 为 CPU 近似面（GPU compositor 节点 blocked）、
+  raycast 面未接 welcome 输入。量化对照是差异报告，
+  不进相似度台账。
 - 真 GPU（非 SwiftShader）帧率/驱动差异未验。

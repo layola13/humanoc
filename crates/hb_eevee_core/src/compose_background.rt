@@ -1,0 +1,368 @@
+// hb_eevee_core compose_background: full-frame
+// background glow gradient + vignette pass faces
+// (eevee branch, line 1/8). Semantic reimplementation
+// from first principles (radial Gaussian falloff,
+// vertical gradient, smoothstep vignette); no GPL
+// code/shader/LUT copied. The composition root
+// (compose_main.rt) runs these in the post stage:
+// GTAO -> background glow (miss texels only, additive
+// over the volume-resolved background) -> bloom ->
+// vignette (every texel, multiplicative) -> film.
+// Glow sources are projected scene lights supplied by
+// the caller; this module is pure and deterministic.
+// bob traced remains the sole acceptance truth;
+// eevee frames stay in build/, never preview/ledger.
+
+use crate::defines::{eevee_err, EeveeResult};
+
+/// One projected glow source in frame UV space
+/// (u right, v down, both nominally 0..1; sources
+/// just outside the frame are legal and still glow
+/// into it). `radius` is the Gaussian sigma in
+/// aspect-corrected UV units; `strength` scales the
+/// linear radiance added at the source centre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlowSource {
+    pub uv: [f64; 2],
+    pub color: [f64; 3],
+    pub radius: f64,
+    pub strength: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackgroundGlowStats {
+    pub miss_px: usize,
+    /// Miss texels whose added luminance exceeds
+    /// 0.01 linear (visible glow, not rounding).
+    pub glow_px: usize,
+    /// Mean added linear RGB over the whole frame.
+    pub mean_added_rgb: [f64; 3],
+    pub max_added: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VignetteStats {
+    pub mean_factor: f64,
+    pub min_factor: f64,
+    /// Texels darkened by more than 1% (factor<0.99).
+    pub darkened_px: usize,
+}
+
+fn finite3(p: [f64; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+/// Additive background glow gradient over miss texels
+/// only (`hit[i]` texels are never touched, so the
+/// subject cannot wash out). Each miss texel gains
+///   background * gradient * (0.5 - v)
+///     (vertical gradient: brighter toward the top
+///     for positive `gradient`, darker below centre)
+///   + sum over sources of
+///     strength * color * exp(-d^2 / (2 radius^2))
+///     with d aspect-corrected (dx scaled by w/h) so
+///     the falloff is circular on screen.
+/// Zero strength sources + zero gradient is an exact
+/// no-op. Extent/parameter/non-finite input fails
+/// loud; nothing is silently clamped into range.
+pub fn apply_background_glow(
+    combined: &mut [[f64; 4]],
+    hit: &[bool],
+    width: usize,
+    height: usize,
+    background: [f64; 3],
+    gradient: f64,
+    sources: &[GlowSource],
+) -> EeveeResult<BackgroundGlowStats> {
+    let n = width * height;
+    if n == 0
+        || combined.len() != n
+        || hit.len() != n
+        || !finite3(background)
+        || !gradient.is_finite()
+    {
+        return Err(eevee_err(
+            "hb_eevee_core: compose background glow extent/params",
+        ));
+    }
+    let mut si = 0usize;
+    while si < sources.len() {
+        let s = sources[si];
+        if !s.uv[0].is_finite()
+            || !s.uv[1].is_finite()
+            || !finite3(s.color)
+            || !s.radius.is_finite()
+            || s.radius <= 0.0
+            || !s.strength.is_finite()
+            || s.strength < 0.0
+        {
+            return Err(eevee_err(
+                "hb_eevee_core: compose background glow source",
+            ));
+        }
+        si += 1;
+    }
+    let aspect = width as f64 / height as f64;
+    let mut stats = BackgroundGlowStats {
+        miss_px: 0,
+        glow_px: 0,
+        mean_added_rgb: [0.0; 3],
+        max_added: 0.0,
+    };
+    let mut y = 0usize;
+    while y < height {
+        let v = (y as f64 + 0.5) / height as f64;
+        let mut x = 0usize;
+        while x < width {
+            let i = y * width + x;
+            if !hit[i] {
+                if !finite3([
+                    combined[i][0],
+                    combined[i][1],
+                    combined[i][2],
+                ]) {
+                    return Err(eevee_err(
+                        "hb_eevee_core: compose background glow \
+                         non-finite",
+                    ));
+                }
+                stats.miss_px += 1;
+                let u = (x as f64 + 0.5) / width as f64;
+                let mut added = [
+                    background[0] * gradient * (0.5 - v),
+                    background[1] * gradient * (0.5 - v),
+                    background[2] * gradient * (0.5 - v),
+                ];
+                let mut s = 0usize;
+                while s < sources.len() {
+                    let src = sources[s];
+                    let dx = (u - src.uv[0]) * aspect;
+                    let dy = v - src.uv[1];
+                    let d2 = dx * dx + dy * dy;
+                    let fall = (-d2
+                        / (2.0 * src.radius * src.radius))
+                        .exp();
+                    let mut c = 0usize;
+                    while c < 3 {
+                        added[c] +=
+                            src.strength * src.color[c] * fall;
+                        c += 1;
+                    }
+                    s += 1;
+                }
+                let lum = 0.2126 * added[0]
+                    + 0.7152 * added[1]
+                    + 0.0722 * added[2];
+                if lum > 0.01 {
+                    stats.glow_px += 1;
+                }
+                let mut c = 0usize;
+                while c < 3 {
+                    combined[i][c] += added[c];
+                    stats.mean_added_rgb[c] += added[c];
+                    if added[c] > stats.max_added {
+                        stats.max_added = added[c];
+                    }
+                    c += 1;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let inv = 1.0 / n as f64;
+    stats.mean_added_rgb[0] *= inv;
+    stats.mean_added_rgb[1] *= inv;
+    stats.mean_added_rgb[2] *= inv;
+    Ok(stats)
+}
+
+/// Full-frame vignette: every texel is multiplied by
+///   1 - strength * smoothstep(inner, outer, r)
+/// with r the normalised radial distance from frame
+/// centre (0 at centre, 1 at corners). Strength 0 is
+/// an exact no-op; strength must lie in [0, 1] and
+/// 0 <= inner < outer, else loud failure.
+pub fn apply_vignette(
+    combined: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    strength: f64,
+    inner: f64,
+    outer: f64,
+) -> EeveeResult<VignetteStats> {
+    let n = width * height;
+    if n == 0
+        || combined.len() != n
+        || !strength.is_finite()
+        || !(0.0..=1.0).contains(&strength)
+        || !inner.is_finite()
+        || !outer.is_finite()
+        || inner < 0.0
+        || outer <= inner
+    {
+        return Err(eevee_err(
+            "hb_eevee_core: compose vignette extent/params",
+        ));
+    }
+    let mut stats = VignetteStats {
+        mean_factor: 0.0,
+        min_factor: 1.0,
+        darkened_px: 0,
+    };
+    let mut y = 0usize;
+    while y < height {
+        let ny = ((y as f64 + 0.5) / height as f64) * 2.0 - 1.0;
+        let mut x = 0usize;
+        while x < width {
+            let nx =
+                ((x as f64 + 0.5) / width as f64) * 2.0 - 1.0;
+            let r = ((nx * nx + ny * ny) * 0.5).sqrt();
+            let t = ((r - inner) / (outer - inner))
+                .clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let factor = 1.0 - strength * smooth;
+            let i = y * width + x;
+            if !finite3([
+                combined[i][0],
+                combined[i][1],
+                combined[i][2],
+            ]) {
+                return Err(eevee_err(
+                    "hb_eevee_core: compose vignette non-finite",
+                ));
+            }
+            let mut c = 0usize;
+            while c < 3 {
+                combined[i][c] *= factor;
+                c += 1;
+            }
+            stats.mean_factor += factor;
+            if factor < stats.min_factor {
+                stats.min_factor = factor;
+            }
+            if factor < 0.99 {
+                stats.darkened_px += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    stats.mean_factor /= n as f64;
+    Ok(stats)
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Glow: hit texels untouched exactly, miss texel
+    // at the source centre gains strength*color plus
+    // the vertical-gradient term, falloff decays with
+    // distance, zero sources+gradient is a no-op,
+    // bad extent/source loud.
+    let mut img = vec![[0.1, 0.1, 0.1, 1.0]; 64];
+    let mut hit = vec![false; 64];
+    hit[0] = true;
+    let src = [GlowSource {
+        uv: [0.5, 0.5],
+        color: [1.0, 0.5, 0.0],
+        radius: 0.25,
+        strength: 0.2,
+    }];
+    let st = apply_background_glow(
+        &mut img,
+        &hit,
+        8,
+        8,
+        [0.05, 0.07, 0.08],
+        0.4,
+        &src,
+    )?;
+    // Centre-ish texel (3,3): u=v=0.4375.
+    let centre = img[3 * 8 + 3];
+    let corner = img[7 * 8 + 7];
+    n += check(
+        st.miss_px == 63
+            && st.glow_px > 0
+            && img[0] == [0.1, 0.1, 0.1, 1.0]
+            && centre[0] > 0.25
+            && centre[0] > corner[0]
+            && st.max_added > 0.15
+            && st.mean_added_rgb[0] > 0.0,
+        "compose background glow centre/falloff/hit-mask",
+    )?;
+    let mut flat = vec![[0.1, 0.2, 0.3, 1.0]; 16];
+    let no_hit = vec![false; 16];
+    let st2 = apply_background_glow(
+        &mut flat,
+        &no_hit,
+        4,
+        4,
+        [0.05, 0.07, 0.08],
+        0.0,
+        &[],
+    )?;
+    let bad_src = [GlowSource {
+        uv: [0.5, 0.5],
+        color: [1.0, 1.0, 1.0],
+        radius: 0.0,
+        strength: 0.2,
+    }];
+    n += check(
+        st2.glow_px == 0
+            && st2.max_added == 0.0
+            && flat[0] == [0.1, 0.2, 0.3, 1.0]
+            && apply_background_glow(
+                &mut flat,
+                &no_hit,
+                8,
+                4,
+                [0.0; 3],
+                0.0,
+                &[],
+            )
+            .is_err()
+            && apply_background_glow(
+                &mut flat,
+                &no_hit,
+                4,
+                4,
+                [0.0; 3],
+                0.0,
+                &bad_src,
+            )
+            .is_err(),
+        "compose background glow no-op + loud mismatch",
+    )?;
+    // Vignette: centre factor ~1, corners reach
+    // 1-strength, mean between, strength 0 exact
+    // no-op, out-of-range strength loud.
+    let mut img2 = vec![[1.0, 1.0, 1.0, 1.0]; 64];
+    let vs = apply_vignette(&mut img2, 8, 8, 0.25, 0.35, 1.0)?;
+    let mut noop = vec![[0.5, 0.5, 0.5, 1.0]; 16];
+    let vs2 = apply_vignette(&mut noop, 4, 4, 0.0, 0.35, 1.0)?;
+    n += check(
+        img2[3 * 8 + 3][0] > 0.99
+            && img2[0][0] < 0.80
+            && img2[0][0] > 0.70
+            && (vs.min_factor - img2[0][0]).abs() < 1e-12
+            && vs.mean_factor > vs.min_factor
+            && vs.mean_factor < 1.0
+            && vs.darkened_px > 0
+            && vs2.mean_factor == 1.0
+            && noop[0] == [0.5, 0.5, 0.5, 1.0]
+            && apply_vignette(&mut noop, 4, 4, 1.5, 0.35, 1.0)
+                .is_err()
+            && apply_vignette(&mut noop, 4, 4, 0.25, 1.0, 0.35)
+                .is_err(),
+        "compose vignette centre/corner/no-op + loud params",
+    )?;
+    Ok(n)
+}
