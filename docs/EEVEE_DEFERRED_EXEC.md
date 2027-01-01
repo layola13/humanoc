@@ -965,3 +965,71 @@ TAA/jitter、外部 envAtlas 资产、
 firefly-Karis/anamorphic 同前。SwiftShader 是
 CPU Vulkan，真 GPU 帧率未验；帧只进 build/，
 不进 preview/台账，bob traced 唯一验收。
+
+## 有限矩形漫反射求积（线 7，2027-01-01 实测）
+
+基线复现（同树 SwiftShader 软件 Vulkan 非真 GPU，
+854×480）：all 70.52 vs bob traced 70.41（+0.2%），
+mean_rgb [69.7,71.1,66.9] vs [70.4,71.4,60.1]
+（B +6.8），分带 delta y80-160 [-16.0,-18.2,-9.5]、
+y160-240 [-11.0,-16.9,-5.5] 不足，底 y400-480
+[+13.2,+17.7,+21.7] 过亮，corner [56,67,69]、
+nonbg12 0.636 vs 0.912。none 帧 B 58.5 不超 bob
+60.1，B 过量为三槽叠加引入；顶中列 gx2 bob 亮
+191/185 对 deferred 83/76 为面板位置差（跨线
+几何口径，非本线着色可修，登记）。
+
+诊断：combine 此前每盏 Extract 矩形灯只在中心点
+求值 + 饱和衰减 intensity*emit/(dist2+area*0.5)。
+对 Extract 三灯做 16×16 直接求积比对代表点：
+主体顶 1.65×（高软盒上半部以陡得多的角度打顶面）、
+主体前 1.05×、地板中心 0.99×、前景中心 1.05×、
+前景角 1.11×（fill 近边）。代表点系统性低估
+主体/顶、高估地板中心，与空间残余签名一致；
+上一轮「矩形求积拒」只诊断未实帧，本轮真执行
+实帧裁决。
+
+本轮落地 `rect_light.rt`：有限矩形漫反射分层
+cell-centre 求积（strata 按宽高比 ~16 样本，
+softbox 0.5×2→2×8、fill 3×2→5×3），逐样本
+Lambert 发射 emit_i、接收 ndl_i、1/r_i² 与入射
+Fresnel 透射 (1-F_total(ndl_i))，归一 L·A=
+intensity 与点形同口径（饱和项由积分本身解析，
+远小矩形趋点形）。rect 轴向 rect_axes（right 水平、
+up 补平面）场景加载器烘焙 view 空间、镜像灯重算，
+combine GLSL（主+镜像）真循环求积；spec/coat 仍
+代表点 area 展宽 GGX（分层点 spec 窄瓣格点尖峰，
+LTC spec 登记残余）、fog glow 仍点衰减登记。
+GPL 一行不抄。
+
+实测：all 70.52→**70.75 vs bob traced 70.41
+（+0.5%）**，none 62.88→63.09，三槽 byte
+reflection **+5.10** / env **+2.10** / bloom
+**+0.98**、线性 +0.0087/+0.0013/+0.0166 双口径
+全 >0 未修没，interaction +0.000096；mean_rgb
+[70.0,71.3,67.0]（R -0.4/G -0.1/B +6.9，R/G 向
+bob、B 微升 +0.1 如实登记）；y80-160 带
+[-15.6,-18.1,-9.4]、y160-240 [-10.2,-16.1,-4.9]
+向 bob，底带 [+13.4,+17.9,+21.9] 微升（前景角
+fill 近边求积项，地板 diffuse 小份额）；主体
+橙 class delta R -13.7→-11.6、G -22.0→-20.5；
+nonbg12 0.636→0.649（bob 0.912），corner 不变，
+distinct 507。mini 场景点光不变 combine mean
+0.1524 不变。
+
+selftest 64→65（strata 宽高比、rect 轴向
+right 水平/up 近竖直、远小矩形趋点形 1% 内、
+背面精确零、主体顶 wrap >1.3× 代表点、fill 角
+粗/细求积收敛 3% 内）；320×180 CPU exec 同轮绿。
+负向探针：未知槽 ssao exit 1、坏 ICD exit 3
+BLOCKED 且 welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：spec/coat/fog 仍代表点
+（LTC 面积 spec 未做）、shadow occlusion 未实现、
+B +6.9 与底带地板过亮（planar/env 反射份额 +
+背景蓝调）、顶中面板位置差跨线、corner/nonbg、
+coat 粗糙度 0.1 命名默认、prepass+GBuffer 两遍
+几何、TAA/jitter、外部 envAtlas 资产、
+firefly-Karis/anamorphic 同前。SwiftShader 是
+CPU Vulkan，真 GPU 帧率未验；帧只进 build/，
+不进 preview/台账，bob traced 唯一验收。

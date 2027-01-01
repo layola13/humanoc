@@ -1,0 +1,174 @@
+// Finite rect area-light diffuse integral (eevee
+// branch line 7): combine previously evaluated each
+// Extract rect light at its centre point with a
+// saturation fudge (composite::
+// area_light_attenuation, intensity*emit/(dist2 +
+// area*0.5)). The representative point misprices
+// exactly the welcome spatial residual: measured by
+// direct quadrature against the Extract lights, the
+// point form under-reads the body top by ~40%
+// (tall softboxes wrap over the top face; their
+// upper halves strike it far more steeply than the
+// centre direction does) and the body front by ~5%,
+// while the floor centre is ~1% over and the
+// foreground corners ~11% under (fill rect near
+// edge) -- top/body under, bottom over is the
+// frame signature (bands y80-240 delta
+// [-16,-18,-10]/[-11,-17,-6] byte vs bob traced,
+// bottom [+13,+18,+22], B worst through the floor
+// albedo). This module is the true finite-rect
+// diffuse integral: stratified cell-centre samples
+// over the rect, each sample a Lambertian emitter
+// point with its own emission cosine, receiver
+// cosine and 1/r^2, plus the per-sample incident
+// Fresnel transmission (fresnel_split) at that
+// sample's ndl. Radiance normalisation matches the
+// point form it replaces: L*A = intensity, so a
+// small/far rect tends to intensity*emit*ndl/dist2
+// (the saturation term drops out; it was pricing
+// the finite size the integral now resolves).
+// Specular/coat stay representative-point with the
+// area-widened GGX lobe (registered: stratified
+// point-spec samples of a roughness-0.07 lobe
+// lattice-spike; LTC specular remains residual),
+// and the fog glow keeps the point attenuation
+// (registered). Own form, no upstream (GPL) text;
+// bob traced sole acceptance, frames build/ only.
+
+use crate::fresnel_split;
+
+/// Strata counts [nu, nv] for a rect of size
+/// [w, h]: ~16 samples, split by aspect so cells
+/// stay near-square (welcome softbox 0.5x2 ->
+/// [2, 8], fill 3x2 -> [5, 3]). Deterministic.
+pub fn strata_for_size(size: [f32; 2]) -> [usize; 2] {
+    let w = size[0].max(1e-6);
+    let h = size[1].max(1e-6);
+    let nu = (4.0 * (w / h).sqrt()).round().clamp(1.0, 8.0);
+    let nv = (16.0 / nu).round().clamp(1.0, 8.0);
+    [nu as usize, nv as usize]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt();
+    if l <= 1e-12 {
+        return [0.0, 0.0, 0.0];
+    }
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+/// Rect frame [right, up] for a facing direction
+/// (pos -> target) against a world up hint: right
+/// is horizontal (perpendicular to facing and up),
+/// up completes the rect plane. Facing parallel to
+/// the hint falls back to the x axis as right.
+/// Welcome softboxes (tall, size 0.5x2) get a
+/// near-vertical up; the fill (3x2) a horizontal
+/// right. CPU reference; the scene loader bakes
+/// these axes into the combine GLSL constants.
+pub fn rect_axes(
+    facing: [f32; 3],
+    up_hint: [f32; 3],
+) -> [[f32; 3]; 2] {
+    let f = norm(facing);
+    let r0 = cross(f, up_hint);
+    let right = if dot(r0, r0) < 1e-8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        norm(r0)
+    };
+    let up = cross(right, f);
+    [right, up]
+}
+
+/// Rect diffuse radiance factor per channel
+/// (before light colour, albedo and the view-side
+/// kd): intensity/pi * mean over strata of
+/// emit_i * ndl_i / r_i^2 * (1 - F_total(ndl_i)).
+/// Samples behind the rect (emit_i <= 0) or below
+/// the receiver horizon (ndl_i <= 0) contribute
+/// exactly 0; a receiver seeing only the rect back
+/// gets exactly [0; 3]. Cell-centre strata, count
+/// from strata_for_size unless overridden by the
+/// explicit-strata form below (convergence checks).
+pub fn rect_diffuse_factor(
+    light_pos: [f32; 3],
+    facing: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    size: [f32; 2],
+    pos: [f32; 3],
+    normal: [f32; 3],
+    f0: [f32; 3],
+    coat_weight: f32,
+    intensity: f32,
+) -> [f32; 3] {
+    let strata = strata_for_size(size);
+    rect_diffuse_factor_strata(
+        light_pos, facing, right, up, size, pos, normal,
+        f0, coat_weight, intensity, strata,
+    )
+}
+
+pub fn rect_diffuse_factor_strata(
+    light_pos: [f32; 3],
+    facing: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    size: [f32; 2],
+    pos: [f32; 3],
+    normal: [f32; 3],
+    f0: [f32; 3],
+    coat_weight: f32,
+    intensity: f32,
+    strata: [usize; 2],
+) -> [f32; 3] {
+    let nu = strata[0].max(1);
+    let nv = strata[1].max(1);
+    let mut acc = [0.0f32; 3];
+    let mut j = 0usize;
+    while j < nv {
+        let b = ((j as f32 + 0.5) / nv as f32 - 0.5) * size[1];
+        let mut i = 0usize;
+        while i < nu {
+            let a = ((i as f32 + 0.5) / nu as f32 - 0.5) * size[0];
+            let q = [
+                light_pos[0] + right[0] * a + up[0] * b,
+                light_pos[1] + right[1] * a + up[1] * b,
+                light_pos[2] + right[2] * a + up[2] * b,
+            ];
+            let to_l = sub(q, pos);
+            let dist2 = dot(to_l, to_l).max(1e-8);
+            let inv = 1.0 / dist2.sqrt();
+            let ldir = [to_l[0] * inv, to_l[1] * inv, to_l[2] * inv];
+            let ndl = dot(normal, ldir);
+            let emit = -dot(facing, ldir);
+            if ndl > 0.0 && emit > 0.0 {
+                let ki = fresnel_split::diffuse_incident_factor(
+                    f0, coat_weight, ndl,
+                );
+                let k = emit * ndl / dist2;
+                acc[0] += k * ki[0];
+                acc[1] += k * ki[1];
+                acc[2] += k * ki[2];
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    let s = intensity / (3.14159265 * (nu * nv) as f32);
+    [acc[0] * s, acc[1] * s, acc[2] * s]
+}
