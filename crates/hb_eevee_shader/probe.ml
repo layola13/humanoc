@@ -192,7 +192,8 @@ static void make_texture(const char* path, uint32_t w, uint32_t h,
         struct BufferImageCopy copy = {off, 0, 0, aspect,
             (uint32_t)lv, 0, 1, 0, 0, 0, lw, lh, 1};
         vkCmdCopyBufferToImage(cmd, sbuf, image, 7, 1, &copy);
-        off += (uint64_t)lw * lh * 4; /* RGBA8/D32: 4B */
+        /* RGBA16F(97) 8B/texel else 4B; byte check loud. */
+        off += (uint64_t)lw * lh * (format == 97 ? 8 : 4);
     }
     if ((long)off != n) { printf("FAIL tex bytes %s\n", path); exit(1); }
     bar.srcAccess = 0x1000; bar.dstAccess = 0x20;
@@ -651,11 +652,12 @@ int main(int argc, char** argv) {
         printf("frame ppm -> %s (build/ only, not preview/ledger)\n",
                argv[20]);
         /* Channel frame: floor 5 bands none/env/planar/
-           shadow/all; GGX-mip envAtlas + generated planar/
-           shadow at bindings 1..3. */
+           shadow/all; GGX-mip RGBA16F HDR envAtlas
+           (fmt 97 = R16G16B16A16_SFLOAT) + generated
+           planar/shadow at bindings 1..3. */
         queue_g = queue; cpool_g = cpool;
         Handle tex_view[3], tex_sampler[3];
-        make_texture(argv[31], 128, 128, 37, 1, 0, 5,
+        make_texture(argv[31], 128, 128, 97, 1, 0, 5,
                      &tex_view[0], &tex_sampler[0]);
         make_texture(argv[32], 256, 256, 37, 1, 0, 1,
                      &tex_view[1], &tex_sampler[1]);
@@ -791,6 +793,10 @@ int main(int argc, char** argv) {
               && clum[4] > clum[2] + 0.5)) {
             printf("FAIL channel overshoot convergence\n");
             return 1; }
+        /* HDR gate: env delta > RGBA8 era +7.7 (skip maxlod probe). */
+        if (!getenv("HB_ENV_MAX_LOD") && !(d_env > 8.0)) {
+            printf("FAIL env HDR delta (RGBA8 clamp?)\n");
+            return 1; }
         FILE* cout = fopen(argv[34], "wb");
         if (!cout) { printf("FAIL open %s\n", argv[34]); return 1; }
         fprintf(cout, "P6\n%u %u\n255\n", W, H);
@@ -924,7 +930,7 @@ let variants = [
   "eevee-shader-gpu-channel-planar.uniform.bin";
   "eevee-shader-gpu-channel-shadow.uniform.bin";
   "eevee-shader-gpu-channel-all.uniform.bin";
-  "eevee-shader-gpu-env-atlas.rgba.bin";
+  "eevee-shader-gpu-env-atlas.rgba16f.bin";
   "eevee-shader-gpu-planar.rgba.bin";
   "eevee-shader-gpu-shadow-depth.f32.bin";
   "eevee-shader-gpu-channel.ppm";

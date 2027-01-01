@@ -34,6 +34,13 @@
   SwiftShader 五带真采样，env lum 24.7→25.2、all
   27.9→28.1，maxLod=0 负向探针逐数回到 24.7/27.9
   证 mip>0 真被采样；见「envAtlas GGX 预滤波」节）。
+  本轮再出清 #12 一项：envAtlas 改 RGBA16F HDR 存储/
+  上传/采样（自有 f16 编解码，fmt 97，174592B，
+  stored peak 2.961/2.490/0.923/0.470/0.389 与线性
+  峰逐级对齐，RGBA8 would-clamp 483/145/0/0/0 只作
+  计数参考；五带 env 25.2→26.5、all 28.1→28.6，
+  env delta +7.7→+9.0，HDR 门钉 >8.0；见
+  「envAtlas RGBA16F」节）。语义抄入仍 0。
   语义抄入仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
@@ -246,12 +253,14 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     采样，见「envAtlas 场景烘焙」节）；再出清一项：
     roughness 预滤波 mip 链（GGX convolve 5 级，
     lod 不再 clamp 单层，见「envAtlas GGX 预滤波」
-    节）。仍 blocked：
+    节）；再出清一项：RGBA16F HDR atlas（自有 f16
+    编解码、fmt 97 真上传采样，stored peak 与线性
+    峰逐级对齐，见「envAtlas RGBA16F」节；RGBA8
+    would-clamp 483/145/0/0/0 降为计数参考）。
+    仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
-    不在烘焙场景、无 Eevee probe pass）、HDR atlas
-    （RGBA16F 未接：各 mip 级仍 RGBA8 存储，level0
-    clamp 483 texel、level1 145、level2+ 0，计数
-    不静默）、split-sum BRDF LUT/多重散射项、
+    不在烘焙场景、无 Eevee probe pass）、
+    split-sum BRDF LUT/多重散射项、
     planar pass 真渲染反射图、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
@@ -575,9 +584,48 @@ selftest envbake 8→14、总数 69→75；probe.ml +
 bloom_probe.ml 双 exit 0，bloom 数字不变
 （halo 5.08/255、core_px 10774）。残余 #12：
 RGBA16F atlas（各级仍 RGBA8，level0/1 clamp
-如上）、split-sum BRDF LUT/多重散射、Extract
-几何 probe 烘焙仍 blocked；语义抄入仍 0，
-未抄 0 ≠ 抄完，bob traced 唯一验收。
+如上，后已出清见下节）、split-sum BRDF
+LUT/多重散射、Extract 几何 probe 烘焙仍
+blocked；语义抄入仍 0，未抄 0 ≠ 抄完，
+bob traced 唯一验收。
+
+### envAtlas RGBA16F HDR atlas（本轮，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：`envhdr.rt` 自有 f32↔f16 编解码
+（round-to-nearest-even、双向 subnormal、
+inf/nan 保留；envbake 拆分守 1000 行上限），
+`prefilter_ggx` 每级同时产 RGBA16F HDR level
+（8B/texel、alpha=1.0）与 RGBA8 clamped 参考
+level；`sample_mip_hdr` 为 GPU textureLod 的
+HDR CPU 镜像。无上游 body。
+
+执行面（单独计数，SwiftShader 软件 Vulkan 非
+真显卡，854×480，帧只落 build/）：174592B
+拼接真上传绑定 1（fmt 97 =
+R16G16B16A16_SFLOAT、mips 5、sampler mip
+LINEAR/maxLod 4），stored peak
+2.961/2.490/0.923/0.470/0.389 与线性峰逐级
+对齐（f16 量化内），RGBA8 would-clamp
+483/145/0/0/0 只计数不再丢 HDR。五带 lum
+17.5/26.5/26.7/16.2/28.6（RGBA8 时代
+17.5/25.2/26.7/16.2/28.1），env delta
++7.7→+9.0、all +10.6→+11.0，planar/shadow/
+none 逐数不变，过冲门仍过。负向探针：
+probe HDR 门钉 env delta>8.0（回退 clamped
+存储即挂，maxlod 探针时跳过）；
+`HB_ENV_MAX_LOD=0` env 26.3/all 28.5（level0
+HDR 单独 delta +8.7 仍超 RGBA8 时代 +7.7，
+且与 mip 26.5 分开证 mip>0 真采样）；坏 ICD
+harness exit 3 loud BLOCKED；f16 codec 已知值/
+tie/subnormal/inf/nan、stored 峰、HDR 采样
+色相三钉入 selftest 75→78，probe+bloom_probe
+双 exit 0（bloom halo 5.08/255、core_px
+10774 不变）。残余 #12：Extract 几何 probe
+烘焙、BRDF LUT/多重散射、planar pass、
+shadow atlas/tilemap/VSM、bloom 金字塔
+RGBA8/no-HDR（与 atlas HDR 分开记）仍
+blocked；bob traced 唯一验收。
 
 ### bloom 金字塔 + bright core + 过冲收敛（`3ddace3`/`92b347f` + 本轮）
 
@@ -661,10 +709,11 @@ bob traced 唯一验收，帧不进 preview/相似度。
   channels（envAtlas/planar/shadow/bloom 发射+CPU 解析+
   过冲收敛分配/PCF 半影）+
   envbake（envAtlas 场景烘焙 + GGX 预滤波 mip 链）+
+  envhdr（f16 编解码，RGBA16F HDR atlas）+
   bloom（金字塔 + bright core + 过冲收敛 factorial）+
   selftest + main/probe.ml/bloom_probe.ml GPU 探针）。
   每行：name/domain/stage/lines/line。
-- selftest 75 checks（census/stage/线拆/唯一性/body
+- selftest 78 checks（census/stage/线拆/唯一性/body
   全量 loud + variant 全枚举/emit 通道 lowering 与
   负向探针/welcome 10 行→5 key/frame 绑定打包与
   通道五带形状/channels CPU 解析与过冲收敛钉/

@@ -34,8 +34,12 @@
 // deterministic Hammersley GGX importance sampling
 // (split-sum first term, V = N), so roughness lod
 // now truly selects blurred radiance instead of
-// clamping to a single level. Each level is still
-// stored RGBA8 (clamp counted per level).
+// clamping to a single level. Levels upload as
+// RGBA16F (own f32<->f16 codec below, round-to-
+// nearest-even): the x3 glow HDR peak survives
+// storage and sampling; RGBA8 levels stay as the
+// clamped CPU reference (would-clamp texels still
+// counted per level, never silent).
 //
 // Honest residuals (ledger blocked #12): capture
 // geometry placement (disc radius, floor/backdrop
@@ -43,14 +47,13 @@
 // setup composed from frame values, NOT welcome
 // Extract geometry -- body/logo meshes are not in
 // the bake scene and no Eevee sphere-probe pass
-// runs; RGBA8 still clamps the x3 glow HDR at
-// upload (RGBA16F atlas not yet), so convolved
-// peak hue is preserved only in the linear stats;
-// no split-sum BRDF LUT / multi-scatter term.
+// runs; no split-sum BRDF LUT / multi-scatter
+// term; bloom pyramid RGBA8/no-HDR is separate.
 // bob traced remains sole acceptance; baked
 // texture and frames land in build/ only.
 
 use crate::channels::{env_atlas_rgba, octa_decode, ENV_SIZE};
+use crate::envhdr::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::frame::{
     ambient_color, light_dir, lower_frame_fragment,
     FrameFeatures, BACKGROUND, FOG_DENSITY, FRAME_ROWS,
@@ -329,7 +332,13 @@ pub const PREFILTER_SAMPLES: usize = 256;
 
 #[derive(Drop, Clone, Debug, PartialEq)]
 pub struct EnvMipChain {
+    // RGBA8 clamped reference levels.
     pub levels: Vec<Vec<u8>>,
+    // RGBA16F HDR levels (little-endian half bits,
+    // 8B/texel): what probe.ml uploads at binding 1.
+    pub levels_f16: Vec<Vec<u8>>,
+    // Decoded f16 max per level (stored HDR peak).
+    pub max_stored: Vec<f32>,
     pub sizes: Vec<usize>,
     // Per-level linear (pre-clamp) stats: convolve
     // peak must fall as roughness spreads the glow.
@@ -447,6 +456,8 @@ fn prefilter_texel(
 pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
     let mut chain = EnvMipChain {
         levels: Vec::new(),
+        levels_f16: Vec::new(),
+        max_stored: Vec::new(),
         sizes: Vec::new(),
         max_linear: Vec::new(),
         mean_linear: Vec::new(),
@@ -456,6 +467,8 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
         let size = ENV_SIZE >> level;
         let roughness = level as f32 / 4.0;
         let mut rgba: Vec<u8> = Vec::new();
+        let mut rgba16f: Vec<u8> = Vec::new();
+        let mut max_stored = 0.0f32;
         let mut sum = [0.0f32; 3];
         let mut max_linear = 0.0f32;
         let mut clamped = 0usize;
@@ -491,15 +504,26 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
                     rgba.push(
                         (clamp01(c[k]) * 255.0 + 0.5) as u8,
                     );
+                    let half = f32_to_f16_bits(c[k]);
+                    let stored = f16_bits_to_f32(half);
+                    if stored > max_stored {
+                        max_stored = stored;
+                    }
+                    rgba16f.push((half & 0xff) as u8);
+                    rgba16f.push((half >> 8) as u8);
                 }
                 if texel_clamped {
                     clamped += 1;
                 }
                 rgba.push(255);
+                rgba16f.push(0x00);
+                rgba16f.push(0x3c);
             }
         }
         let texels = (size * size) as f32;
         chain.levels.push(rgba);
+        chain.levels_f16.push(rgba16f);
+        chain.max_stored.push(max_stored);
         chain.sizes.push(size);
         chain.max_linear.push(max_linear);
         chain.mean_linear.push([
@@ -546,6 +570,49 @@ pub fn sample_mip(
         for k in 0..3 {
             out[k] +=
                 chain.levels[level][at + k] as f32 / 255.0 * w;
+        }
+    }
+    out
+}
+
+// Concatenated RGBA16F levels for the binding-1
+// mipmapped upload (8B/texel, level 0 first).
+pub fn mip_chain_bytes_f16(chain: &EnvMipChain) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for level in &chain.levels_f16 {
+        out.extend_from_slice(&level[..]);
+    }
+    out
+}
+
+// CPU mirror of GPU textureLod on the RGBA16F
+// atlas: same lod blend as sample_mip, HDR values
+// unclamped (glow peak > 1 survives).
+pub fn sample_mip_hdr(
+    chain: &EnvMipChain,
+    dir: [f32; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    let lod = clamp01(roughness) * 4.0;
+    let lo = (lod as usize).min(MIP_LEVELS - 1);
+    let hi = (lo + 1).min(MIP_LEVELS - 1);
+    let frac = lod - lo as f32;
+    let uv = crate::channels::octa_encode(dir);
+    let mut out = [0.0f32; 3];
+    for (level, w) in [(lo, 1.0 - frac), (hi, frac)] {
+        let size = chain.sizes[level];
+        let x = ((clamp01(uv[0]) * size as f32) as usize)
+            .min(size - 1);
+        let y = ((clamp01(uv[1]) * size as f32) as usize)
+            .min(size - 1);
+        let at = (y * size + x) * 8;
+        for k in 0..3 {
+            let half = chain.levels_f16[level][at + k * 2]
+                as u16
+                | ((chain.levels_f16[level][at + k * 2 + 1]
+                    as u16)
+                    << 8);
+            out[k] += f16_bits_to_f32(half) * w;
         }
     }
     out
@@ -842,6 +909,62 @@ pub fn selftest() -> Result<usize, &'static str> {
         || !(floor_rough[1] > floor_sharp[1] + 0.01)
     {
         return Err("envbake ggx lod mapping");
+    }
+    n += 1;
+
+    // f16 codec known values + round-to-nearest-even
+    // tie + subnormal + inf/nan (negative probe:
+    // truncation or flush-to-zero breaks these).
+    if f32_to_f16_bits(0.0) != 0x0000
+        || f32_to_f16_bits(1.0) != 0x3c00
+        || f32_to_f16_bits(-2.0) != 0xc000
+        || f32_to_f16_bits(65504.0) != 0x7bff
+        || f32_to_f16_bits(1.00048828125) != 0x3c00
+        || f32_to_f16_bits(5.9604645e-8) != 0x0001
+        || f32_to_f16_bits(f32::INFINITY) != 0x7c00
+        || !f16_bits_to_f32(0x7e00).is_nan()
+        || !near(f16_bits_to_f32(0x0001), 5.9604645e-8, 1e-12)
+        || !near(
+            f16_bits_to_f32(f32_to_f16_bits(2.961)),
+            2.961,
+            0.002,
+        )
+    {
+        return Err("envbake f16 codec");
+    }
+    n += 1;
+
+    // RGBA16F storage keeps the HDR peak the RGBA8
+    // reference clamps: stored max tracks linear max
+    // per level (level 0/1 > 2), upload is exactly
+    // 8B/texel, deterministic.
+    let mut hdr_ok = mip_chain_bytes_f16(&chain).len()
+        == (16384 + 4096 + 1024 + 256 + 64) * 8
+        && prefilter_ggx(&bake).levels_f16 == chain.levels_f16;
+    for level in 0..MIP_LEVELS {
+        hdr_ok = hdr_ok
+            && near(
+                chain.max_stored[level],
+                chain.max_linear[level],
+                chain.max_linear[level] * 0.001 + 0.001,
+            );
+    }
+    if !hdr_ok || !(chain.max_stored[0] > 2.0) {
+        return Err("envbake rgba16f hdr storage");
+    }
+    n += 1;
+
+    // HDR sample mirror: glow direction exceeds 1
+    // (RGBA8 mirror saturates at 1), hue preserved
+    // (right warm r>g), roughness spreads peak down
+    // but level-1 lod still HDR.
+    let hdr_sharp = sample_mip_hdr(&chain, glow_dir, 0.0);
+    let hdr_mid = sample_mip_hdr(&chain, glow_dir, 0.25);
+    if !(hdr_sharp[0] > 1.5 && hdr_sharp[0] > hdr_sharp[1])
+        || !(sharp[0] <= 1.0)
+        || !(hdr_mid[0] < hdr_sharp[0] && hdr_mid[0] > 1.0)
+    {
+        return Err("envbake rgba16f hdr sample");
     }
     n += 1;
 
