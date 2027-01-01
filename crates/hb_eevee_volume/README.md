@@ -98,7 +98,8 @@ diffusion kernel + disk gather + formula-generated
 channel consumed in composite resolve, surface-coupled:
 entry irradiance at the hit point/face normal
 (colour*intensity/dist^2 * max(ndl,0) * shadow
-visibility, back face exactly 0) + grazing slab
+visibility * volumetric T_light exp(-sigma_t*dist),
+back face exactly 0) + grazing slab
 thickness/cos_view capped 3x, replacing the flat
 body-centre incident; shadow coupling executed --
 per-light visibility from the same dispatch scatter
@@ -161,6 +162,20 @@ exact, glow/beam ratio, mean/min transmittance, SSS
 gather, SSS twin delta, LUT error bound); evidence
 `build/eevee-volume-*-gpu.ppm` + `.txt`, build/ only.
 Detail: `docs/EEVEE_VOLUME_EXEC.md`.
+
+Volumetric light transmittance T_light =
+exp(-avg_density * (albedo+absorption) * dist) now
+extinguishes the direct beam
+in froxel scatter (exec/scene CPU + GLSL + SPIR-V,
+avg_density = 4-point midpoint quadrature of the
+density field on the light->froxel segment, zero
+outside volume support) and
+at the SSS entry (descriptor homogeneous sigma_t):
+exact for the homogeneous welcome/car media,
+quadrature approximation for the varying-density
+synthetic field; vacuum is
+exactly the previous form, ambient/probe indirect
+carries no T_light (already travelled).
 
 Residuals (loud, not faked): bloom halo is a direct
 multi-radius ring gather, not a mip-pyramid

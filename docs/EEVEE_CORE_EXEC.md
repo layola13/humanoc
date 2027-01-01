@@ -1525,6 +1525,70 @@ glare loud blocked、真 GPU 未验；eevee 帧只
 落 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## display 色度保持门控混合（线1，2027-01-02）
+
+诊断先行（同树基线 2-sample 复现 bright
+12.53/core 4.98/halo 7.13/dark 28.24、mean
+(72.5,69.6,63.4)、MAE (28.26,27.49,28.61) vs
+bob traced 14.95/4.69/6.19/28.29、(70.4,71.4,
+60.1)）：饱和度系统性缺（bob lum 128-200 带
+eevee 0.173 vs bob 0.299，96-128 带 0.373 vs
+0.495），该带通道差 R +10.9/G -12.6——teal
+面板被逐通道 ACES 肩部去饱和成暖灰（主导
+通道压缩最重、弱通道追上），不是曝光问题，
+全局曝光/洗白追数被禁且方向相反。
+
+机制（真分布、Eevee GPL 一行不抄）：
+`DisplayTransform.chroma_preserve`（[0,1]，
+越界 loud）把逐通道肩部向亮度比形式混合
+（ratio = x*f(lum)/lum，通道比保持、映射
+亮度 f(lum) 精确），CPU film_accum 与 GPU
+film GLSL（uChroma）同式；灰像素两式恒等、
+k=0 逐位旧式、门控下暗 teal 逐位旧式，
+入 selftest core 227->228。逐场景配置
+`display_chroma_preserve`：welcome 0.5，
+car 0（未做 car factorial 不外推）；compose
+CLI factorial arg16。
+
+factorial（welcome 854x480，同二进制 A/B
+筛选 2 samples，勿重试）：无门控 k=0.25
+halo 7.13->7.80、k=0.5 halo 8.48 否决（中调
+teal 展宽把 80-96 推进已过剩的 96-128 带，
+bright 仅 +0.06/+0.12）；故加高光门控
+（post-gain lum knee 0.30/width 0.70
+smoothstep，肩部斜率塌陷区才混合，中调
+逐位不动）。门控 k=0.5：bright/core/halo/
+dark 全不变（12.53/4.98/7.13/28.24），mean
+(72.5,69.6,63.4)->(72.2,69.7,63.4) R/G 双向
+bob，MAE R 28.26->27.97、B 不变、G
+27.49->27.57 小回退登记；亮带饱和度
+0.173->0.189（bob 0.299），该带 dR
++10.9->+8.2、dG -12.6->-11.8。门控 k=1.0
+MAE R 27.66 更低但 G 27.66 回退更大，定版
+k=0.5。k=0 与基线 PPM 逐位相同（负向探针）。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真
+GPU，854x480，8 samples，八线自测全绿
+core228 light53 deferred68 material144
+probe135 volume230 post257 shader101，
+GPU/CPU exact 100% max_byte_diff 1，
+bloom mean_added G 0.03654、reflect
+39379px 未削，坏 ICD exit3 loud BLOCKED
+帧 mtime 不变）：welcome mean (72.6,69.6,
+63.5)->(72.3,69.7,63.4) vs bob (70.4,71.4,
+60.1)，G 缺口 -1.8->-1.7，bright/core/
+halo/dark 全不变 12.60/4.86/7.11/28.21
+（bob 14.95/4.69/6.19/28.29），MAE
+(28.27,27.51,28.64)->(27.98,27.60,28.64)
+R 降、G 小回退登记、B 不变。car k=0
+与上一轮帧逐位相同。残余：bright -2.35（面板
+偶极）、halo +0.92、core +0.17、G 缺口
+约 -1.7、亮带饱和度仍缺 0.11、centre
+body-mirror 缺光、LTC/真 GGX/envAtlas/GPU
+glare loud blocked、真 GPU 未验；eevee 帧
+只落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/

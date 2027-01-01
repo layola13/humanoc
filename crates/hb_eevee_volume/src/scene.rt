@@ -18,7 +18,10 @@ use crate::exec::{ExecFrame, ExecStats};
 use crate::grid::{FroxelGrid, VolumeSettings};
 use crate::integration::{integrate_column, resolve_pixel, sample_integrated_trilinear, IntegratedSlice, SliceInput};
 use crate::occupancy::{Hit, HitList, OccupancyMap};
-use crate::properties::{scattering_source, VolumeProperties, INV_4PI};
+use crate::properties::{
+    scattering_source, transmittance, VolumeProperties,
+    INV_4PI, T_LIGHT_PATH_SAMPLES,
+};
 use crate::shadow_map::{bake_atlas, sample_atlas, validate_mode, ShadowAtlas, ShadowOccluders, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF};
 use crate::light_probe::{bake_probes, sample_probes, sample_probes_sh, sample_probes_sh2, validate_probe_mode, ProbeBake, ProbeGrid, PROBE_MODE_GRID, PROBE_MODE_SH, PROBE_MODE_SH_L2};
 use crate::sss_kernel;
@@ -179,6 +182,34 @@ pub fn bake_scene_probe(s: &SceneDesc) -> Result<ProbeGrid, &'static str> {
     bake_probes(&ProbeBake { box_min: s.box_min, box_max: s.box_max, floor_y: s.floor_y, floor_dim: s.floor_dim, ambient: s.ambient, scene_base: s.scene_base, scene_slope: s.scene_slope, cube_center: s.cube_center, cube_half: s.cube_half, cube_color: s.cube_color })
 }
 
+/// Path-average density on the light->p segment
+/// (exec mirror; midpoint quadrature, field zero
+/// outside box/blob support).
+fn path_average_density(
+    s: &SceneDesc,
+    light_pos: [f32; 3],
+    p: [f32; 3],
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut i = 0usize;
+    while i < T_LIGHT_PATH_SAMPLES {
+        let t = (i as f32 + 0.5) / T_LIGHT_PATH_SAMPLES as f32;
+        let q = [
+            light_pos[0] + (p[0] - light_pos[0]) * t,
+            light_pos[1] + (p[1] - light_pos[1]) * t,
+            light_pos[2] + (p[2] - light_pos[2]) * t,
+        ];
+        let in_box = q[0] >= s.box_min[0] && q[0] <= s.box_max[0]
+            && q[1] >= s.box_min[1] && q[1] <= s.box_max[1]
+            && q[2] >= s.box_min[2] && q[2] <= s.box_max[2];
+        let in_blob = s.blob_radius > 0.0
+            && length(sub(q, s.blob_center)) <= s.blob_radius;
+        sum += density_at(s, q, in_box, in_blob);
+        i += 1;
+    }
+    sum / T_LIGHT_PATH_SAMPLES as f32
+}
+
 fn source_at(
     s: &SceneDesc,
     atlas: &ShadowAtlas,
@@ -186,6 +217,7 @@ fn source_at(
     props: VolumeProperties,
     p: [f32; 3],
     view_dir: [f32; 3],
+    density_scale: f32,
     light_scale: f32,
 ) -> Result<[f32; 3], &'static str> {
     let mut src = [0.0f32; 3];
@@ -204,10 +236,21 @@ fn source_at(
             );
             let falloff =
                 light.intensity * cone / (dist * dist) * light_scale;
+            // Volumetric T_light: path-density quadrature
+            // extinguishes the direct beam (exec header;
+            // exact homogeneous welcome/car, vacuum exact).
+            let avg_d = path_average_density(s, light.pos, p)
+                * density_scale;
+            let sigma_path = [
+                avg_d * (s.albedo[0] + s.absorption[0]),
+                avg_d * (s.albedo[1] + s.absorption[1]),
+                avg_d * (s.albedo[2] + s.absorption[2]),
+            ];
+            let t_light = transmittance(sigma_path, dist);
             let incident = [
-                light.color[0] * falloff,
-                light.color[1] * falloff,
-                light.color[2] * falloff,
+                light.color[0] * falloff * t_light[0],
+                light.color[1] * falloff * t_light[1],
+                light.color[2] * falloff * t_light[2],
             ];
             let cos_theta = dot(dir_l, view_dir);
             let shadow = if s.shadow_mode == SHADOW_MODE_OFF {
@@ -289,19 +332,31 @@ pub fn sss_visibility_at(
 }
 
 /// SSS surface entry irradiance at a hit point,
-/// shadow-coupled (sss_kernel doc; GPU resolve
-/// mirrors the sum incl. visibility dispatch).
+/// shadow- + volume-coupled (sss_kernel doc; GPU
+/// resolve mirrors the sum incl. visibility dispatch
+/// and T_light). Entry extinction is the descriptor
+/// homogeneous sigma_t = density_base*(albedo +
+/// absorption): exact for car (homogeneous, the SSS
+/// channel scene), welcome channel is 0; the frame
+/// density_scale probe knob does not rescale entry
+/// extinction (registered).
 pub fn sss_incident_at(
     s: &SceneDesc,
     atlas: &ShadowAtlas,
     point: [f32; 3],
     normal: [f32; 3],
 ) -> Result<[f32; 3], &'static str> {
-    sss_kernel::sss_surface_incident_shadowed(
+    let extinction = [
+        s.density_base * (s.albedo[0] + s.absorption[0]),
+        s.density_base * (s.albedo[1] + s.absorption[1]),
+        s.density_base * (s.albedo[2] + s.absorption[2]),
+    ];
+    sss_kernel::sss_surface_incident_volumetric(
         [s.lights[0].pos, s.lights[1].pos],
         [s.lights[0].color, s.lights[1].color],
         [s.lights[0].intensity, s.lights[1].intensity],
         sss_visibility_at(s, atlas, point, normal),
+        extinction,
         point,
         normal,
     )
@@ -589,7 +644,7 @@ pub fn render_scene_frame_delta(
                     );
                     props.validate()?;
                     slices.push(SliceInput {
-                        source: source_at(s, &atlas, &probes, props, p, view_dir, light_scale)?,
+                        source: source_at(s, &atlas, &probes, props, p, view_dir, density_scale, light_scale)?,
                         extinction: props.extinction,
                         thickness,
                     });

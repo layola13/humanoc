@@ -333,6 +333,141 @@ pub fn shadow_atlas_sample_binding(
     m.select_f(inside, shadow, one)
 }
 
+/// Volumetric light transmittance exp(-sigma_t*dist)
+/// per channel (CPU properties::transmittance /
+/// sss_kernel volumetric entry mirror): the medium on
+/// the light->receiver segment extinguishes the direct
+/// beam for froxel scatter and SSS entry alike.
+/// Vacuum sigma_t = 0 gives exactly 1 per channel.
+pub fn volumetric_transmittance(
+    m: &mut ComputeModule,
+    sigma_t: [Id; 3],
+    dist: Id,
+) -> [Id; 3] {
+    let mut out = [0 as Id; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let tau = m.fmul(sigma_t[i], dist);
+        let neg = m.fneg(tau);
+        out[i] = m.fexp(neg);
+        i += 1;
+    }
+    out
+}
+
+/// Scatter T_light with path-density quadrature:
+/// avg density at T_LIGHT_PATH_SAMPLES segment
+/// midpoints a->b (density field from params box
+/// p8/p11, blob p14/p17, density p18, falloff p19,
+/// wisp p20, blob density p21; zero outside support),
+/// T = exp(-avg*(albedo p22 + absorption p25)*dist).
+/// CPU scene/exec path_average_density mirror;
+/// homogeneous media average exactly to the constant.
+pub fn path_transmittance(
+    m: &mut ComputeModule,
+    a: [Id; 3],
+    b: [Id; 3],
+    dist: Id,
+) -> [Id; 3] {
+    let lo = p3(m, 8);
+    let hi = p3(m, 11);
+    let blob_c = p3(m, 14);
+    let blob_r = m.param(17);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let mut sum = zero;
+    let mut si = 0usize;
+    while si < crate::properties::T_LIGHT_PATH_SAMPLES {
+        let t = m.fconst(
+            (si as f32 + 0.5)
+                / crate::properties::T_LIGHT_PATH_SAMPLES as f32,
+        );
+        let mut q = [0 as Id; 3];
+        let mut in_box_w = one;
+        let mut i = 0usize;
+        while i < 3 {
+            let seg = m.fsub(b[i], a[i]);
+            let step = m.fmul(seg, t);
+            q[i] = m.fadd(a[i], step);
+            let ge_lo = m.fge(q[i], lo[i]);
+            let le_hi = m.fge(hi[i], q[i]);
+            let w_lo = m.select_f(ge_lo, one, zero);
+            let w_hi = m.select_f(le_hi, one, zero);
+            let w = m.fmul(w_lo, w_hi);
+            in_box_w = m.fmul(in_box_w, w);
+            i += 1;
+        }
+        let h_raw = m.fsub(q[1], lo[1]);
+        let h = m.fmax(h_raw, zero);
+        let w1 = m.fconst(1.7);
+        let w2 = m.fconst(0.9);
+        let arg_a = m.fmul(q[0], w1);
+        let arg_b = m.fmul(q[2], w2);
+        let arg = m.fadd(arg_a, arg_b);
+        let sin_arg = m.fsin(arg);
+        let wisp_amp = m.param(20);
+        let wisp_base = m.fsub(one, wisp_amp);
+        let wisp_s = m.fmul(wisp_amp, sin_arg);
+        let wisp = m.fadd(wisp_base, wisp_s);
+        let falloff_k = m.param(19);
+        let fall_arg_raw = m.fmul(h, falloff_k);
+        let fall_neg = m.fneg(fall_arg_raw);
+        let fall = m.fexp(fall_neg);
+        let density_base = m.param(18);
+        let box_d0 = m.fmul(density_base, fall);
+        let box_d1 = m.fmul(box_d0, wisp);
+        let box_density = m.fmul(box_d1, in_box_w);
+        let rel = v3_sub(m, q, blob_c);
+        let rel_len = v3_dot(m, rel, rel);
+        let rel_len = m.fsqrt(rel_len);
+        let blob_eps = m.fconst(1.0e-9);
+        let blob_r_safe = m.fmax(blob_r, blob_eps);
+        let qq = m.fdiv(rel_len, blob_r_safe);
+        let qq2 = m.fmul(qq, qq);
+        let shape_raw = m.fsub(one, qq2);
+        let shape = m.fmax(shape_raw, zero);
+        let blob_d = m.param(21);
+        let blob_density = m.fmul(blob_d, shape);
+        let density = m.fadd(box_density, blob_density);
+        sum = m.fadd(sum, density);
+        si += 1;
+    }
+    let inv_n = m.fconst(
+        1.0 / crate::properties::T_LIGHT_PATH_SAMPLES as f32,
+    );
+    let avg_d = m.fmul(sum, inv_n);
+    let albedo = p3(m, 22);
+    let absorb = p3(m, 25);
+    let mut sigma_t = [0 as Id; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let coeff = m.fadd(albedo[i], absorb[i]);
+        sigma_t[i] = m.fmul(avg_d, coeff);
+        i += 1;
+    }
+    volumetric_transmittance(m, sigma_t, dist)
+}
+
+/// SSS-entry T_light: descriptor homogeneous
+/// sigma_t = density_base (p18) * (albedo p22 +
+/// absorption p25), scene::sss_incident_at mirror.
+pub fn entry_transmittance(
+    m: &mut ComputeModule,
+    dist: Id,
+) -> [Id; 3] {
+    let density = m.param(18);
+    let albedo = p3(m, 22);
+    let absorb = p3(m, 25);
+    let mut sigma_t = [0 as Id; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let coeff = m.fadd(albedo[i], absorb[i]);
+        sigma_t[i] = m.fmul(density, coeff);
+        i += 1;
+    }
+    volumetric_transmittance(m, sigma_t, dist)
+}
+
 /// Scatter-stage form: atlas at binding 3 (pinned).
 pub fn shadow_atlas_sample(
     m: &mut ComputeModule,

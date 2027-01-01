@@ -307,6 +307,16 @@ pub const BRIGHT_CORE_WIDTH: f64 = 0.75;
 /// literal, knee rides uShoulder.w. highlight_knee
 /// 0 = off (factorial / car / legacy baseline).
 pub const HIGHLIGHT_SOFTCAP_EXPO: f64 = 0.25;
+/// Chroma-preserve highlight gate in post-gain
+/// luminance: blend weight ramps smoothstep from
+/// 0 at the knee to chroma_preserve at knee+width.
+/// Below the knee the shoulder is near-linear and
+/// per-channel mapping barely desaturates, so the
+/// midtone/halo bands stay bit-untouched (ungated
+/// factorial registered in apply_pixel). GPU film
+/// GLSL mirrors both literals.
+pub const CHROMA_GATE_KNEE: f64 = 0.30;
+pub const CHROMA_GATE_WIDTH: f64 = 0.70;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayTransform {
@@ -320,6 +330,21 @@ pub struct DisplayTransform {
     /// Highlight softcap knee in post-gain luminance
     /// (0.0 = off, negative probe).
     pub highlight_knee: f64,
+    /// Chromaticity preservation blend in [0, 1]:
+    /// 0 = per-channel shoulder (legacy exact),
+    /// 1 = luminance-ratio shoulder (channel ratios
+    /// preserved, mapped luminance = f(lum) exact
+    /// pre-clamp). Per-channel ACES desaturates
+    /// saturated highlights toward white and shifts
+    /// hue (the dominant channel is compressed most,
+    /// the weak channels catch up); the ratio form
+    /// is the standard hue-preserving alternative.
+    /// Diagnosis (2027-01-02, welcome vs bob traced):
+    /// saturation in the 96-200 lum band 0.17-0.37
+    /// vs bob 0.30-0.50, bright-band channel deltas
+    /// R +10.9 / G -12.6 -- the teal panels render
+    /// warm-grey. Set via with_chroma_preserve.
+    pub chroma_preserve: f64,
 }
 
 impl DisplayTransform {
@@ -382,7 +407,26 @@ impl DisplayTransform {
             shoulder_exposure,
             core_gain,
             highlight_knee,
+            chroma_preserve: 0.0,
         })
+    }
+
+    /// Set the chromaticity-preservation blend
+    /// (see the field doc); out of [0, 1] loud.
+    /// 0 restores the per-channel form bit-exact.
+    pub fn with_chroma_preserve(
+        mut self,
+        chroma_preserve: f64,
+    ) -> EeveeResult<DisplayTransform> {
+        if !chroma_preserve.is_finite()
+            || !(0.0..=1.0).contains(&chroma_preserve)
+        {
+            return Err(eevee_err(
+                "hb_eevee_core: chroma preserve out of [0,1]",
+            ));
+        }
+        self.chroma_preserve = chroma_preserve;
+        Ok(self)
     }
 
     pub fn exposure_scale(&self) -> f64 {
@@ -427,13 +471,57 @@ impl DisplayTransform {
             1.0
         };
         let gain = self.shoulder_exposure * core * softcap;
+        // Chromaticity preservation: ratio form maps
+        // luminance through the shoulder and scales
+        // every channel by f(lum_x)/lum_x, so channel
+        // ratios (hue/saturation) survive the shoulder
+        // and mapped luminance is f(lum_x) exact
+        // pre-clamp; grey pixels are identical under
+        // both forms. Blend k mixes per-channel (k=0,
+        // legacy bit-exact) toward ratio (k=1); a
+        // saturated channel may exceed 1 pre-encode
+        // and clips in srgb_encode (gamut clip, the
+        // honest cost of preserving chroma at the
+        // white point). GPU film GLSL mirrors this.
+        let lum_gain = lum * gain;
+        // Highlight gate: ungated blend measured
+        // (2027-01-02 factorial) halo band 7.13 ->
+        // 7.80 at k=0.25 -- midtone teal spread
+        // pushes 80-96 texels into the already-
+        // excess 96-128 band while bright barely
+        // moves. The desaturation defect is a
+        // shoulder phenomenon (slope collapse), so
+        // the blend ramps in only above the gate
+        // knee; below it per-channel exact.
+        let gate_t = ((lum_gain - CHROMA_GATE_KNEE)
+            / CHROMA_GATE_WIDTH)
+            .clamp(0.0, 1.0);
+        let chroma_w = self.chroma_preserve
+            * gate_t * gate_t * (3.0 - 2.0 * gate_t);
+        let ratio_scale = if chroma_w > 0.0 && lum_gain > 0.0
+        {
+            let mapped_lum = match self.shoulder {
+                Shoulder::Aces => aces_fitted(lum_gain),
+                Shoulder::Reinhard => lum_gain / (1.0 + lum_gain),
+            };
+            mapped_lum / lum_gain
+        } else {
+            0.0
+        };
         let mut out = [0.0f64; 4];
         let mut c = 0usize;
         while c < 3 {
             let x = exposed[c] * gain;
-            let mapped = match self.shoulder {
+            let per_channel = match self.shoulder {
                 Shoulder::Aces => aces_fitted(x),
                 Shoulder::Reinhard => x / (1.0 + x),
+            };
+            let mapped = if chroma_w > 0.0 {
+                let ratio = x * ratio_scale;
+                per_channel * (1.0 - chroma_w)
+                    + ratio * chroma_w
+            } else {
+                per_channel
             };
             out[c] = srgb_encode(mapped);
             c += 1;
