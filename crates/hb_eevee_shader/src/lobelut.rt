@@ -1,5 +1,6 @@
-// Sheen / clearcoat directional-albedo LUT shader
-// sampling (eevee branch, line 8/8; blocked #12).
+// Sheen / clearcoat / transmission directional-
+// albedo LUT shader sampling (eevee branch,
+// line 8/8; blocked #12).
 //
 // Semantics consumed from line 2's material LUT
 // (hb_eevee_material::lut, regenerated there at
@@ -28,44 +29,72 @@
 // set 0 / binding 5 next to envAtlas (1) and
 // brdfLut (4): R = raw sheen E, G = clearcoat E,
 // B = normalized sheen env albedo
-// E / max(1.02 E, 1) (<= 0.99), A = 1. The
-// fragment fetches it twice (sheen roughness,
-// coat roughness) with hardware linear filtering;
+// E / max(1.02 E, 1) (<= 0.99), A = transmission
+// E (below). The fragment fetches it three times
+// (sheen / coat / transmission roughness) with
+// hardware linear filtering;
 // the uv mapping (sqrt(mu)*16 + 0.5)/17,
 // (sqrt(roughness)*8 + 0.5)/9 puts node values on
 // texel centres so linear filtering reproduces
 // the CPU node-space bilinear weights exactly
 // (sample_cpu is that mirror, clamp-to-edge).
 //
+// Transmission E is this crate's own single-
+// interface directional transmittance at IOR 1.5
+// (energy-partition caliber: fraction of incident
+// flux transmitted, so smooth E = 1 - F_exact(mu)
+// and E + exact-F reflection E = white single-
+// scatter albedo <= 1; the eta^2 radiance /
+// solid-angle-compression factor of the BTDF
+// radiance integral is NOT folded in -- registered
+// residual, cross-checked offline against a
+// brute L-space Walter BTDF integral which equals
+// E / eta^2 within ~2% at roughness >= 0.25).
+// Estimator: same stratified GGX half vectors as
+// coat, weight (1 - F_exact(V.H)) * G * (V.H) /
+// (NoV * NoH) with G at the refracted direction's
+// |NoL| and facets whose refracted ray does not
+// leave below the surface contributing zero;
+// multi-scatter transmission recovery is not
+// included (rough head-on E < 0.96 by masking).
+//
 // Wiring: crate::channels' env prelude splices
 // lobe_term_glsl after the split-sum env term.
 // lobeParams = (sheenWeight, sheenRoughness,
 // coatWeight, coatRoughness), sheenColor the sheen
-// tint; both are loose uniforms packed by
-// crate::frame from the row (welcome rows carry
-// coat weight/roughness and no sheen closure, so
-// sheenWeight binds 0 there -- registered, not
-// invented). The lobe env term is
+// tint, transmissionParams = (weight, roughness,
+// 0, 0); loose uniforms packed by crate::frame
+// from the row (welcome rows carry coat
+// weight/roughness and no sheen or transmission
+// closure, so those weights bind 0 there --
+// registered, not invented). The lobe env term is
 // envSample * envIntensity * (sheenColor *
-// sheenWeight * sheenEnvE + coatWeight * coatE),
+// sheenWeight * sheenEnvE + coatWeight * coatE +
+// albedo * transmissionWeight * transmissionE),
 // and the base env term is attenuated by
 // (1 - sheenWeight * sheenEnvE) *
-// (1 - coatWeight * coatE) (layer nesting: the
-// lobes sit over the base, uniform-env caliber).
-// Zero weights are an exact no-op, so the floor
-// channel bands are unchanged; the fetch still
-// executes (runtime uniforms, sampler used in the
-// strict gate, texture bound in probe.ml).
+// (1 - coatWeight * coatE) *
+// (1 - transmissionWeight * transmissionE)
+// (layer nesting: the lobes sit over the base,
+// uniform-env caliber; transmission tinted by
+// albedo, thin-surface caliber -- no thickness /
+// attenuation / refraction offset). Zero weights
+// are an exact no-op, so the floor channel bands
+// are unchanged; the fetches still execute
+// (runtime uniforms, sampler used in the strict
+// gate, texture bound in probe.ml).
 //
-// Residuals stay loud (blocked #12): transmission
-// LUT, split-sum V = N (no view-dependent lobe),
-// planar pass, shadow atlas/tilemap/VSM, direct-
-// light sheen/coat terms in this crate's frame
-// (coat direct is the frame's Blinn coatSpec;
-// sheen direct has no welcome closure), Eevee
-// pass wiring. bob traced sole acceptance; frames
-// build/ only; SwiftShader is software Vulkan,
-// not a real GPU.
+// Residuals stay loud (blocked #12): eta^2
+// radiance factor + thickness/attenuation +
+// multi-scatter transmission, split-sum V = N
+// (no view-dependent lobe), planar pass, shadow
+// atlas/tilemap/VSM, direct-light sheen/coat/
+// transmission terms in this crate's frame (coat
+// direct is the frame's Blinn coatSpec; sheen /
+// transmission direct have no welcome closure),
+// Eevee pass wiring. bob traced sole acceptance;
+// frames build/ only; SwiftShader is software
+// Vulkan, not a real GPU.
 
 use crate::envhdr::{f16_bits_to_f32, f32_to_f16_bits};
 
@@ -76,15 +105,16 @@ pub const STRATA_PHI: usize = 64;
 
 #[derive(Drop, Clone, Debug, PartialEq)]
 pub struct LobeLut {
-    // Row-major (raw sheen E, coat E) per node,
-    // row = roughness node.
-    pub eg: Vec<[f32; 2]>,
+    // Row-major (raw sheen E, coat E, transmission
+    // E) per node, row = roughness node.
+    pub eg: Vec<[f32; 3]>,
     // RGBA16F little-endian half bits, 8B/texel:
     // what probe.ml uploads at binding 5.
     pub rgba16f: Vec<u8>,
     pub max_sheen_e: f32,
     pub max_coat_e: f32,
     pub max_sheen_env_e: f32,
+    pub max_trans_e: f32,
 }
 
 fn clamp01(x: f32) -> f32 {
@@ -196,6 +226,76 @@ pub fn coat_e_quadrature(mu: f32, roughness: f32) -> f32 {
     acc / (STRATA_U * STRATA_PHI) as f32
 }
 
+// Exact dielectric Fresnel, air (eta 1) into
+// IOR 1.5: F(1) = 0.04, F(0) = 1, no TIR from
+// the air side.
+fn fresnel_exact(cos_i: f32) -> f32 {
+    let c = clamp01(cos_i);
+    let sin2_t = (1.0 - c * c) / 2.25;
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (c - 1.5 * cos_t) / (c + 1.5 * cos_t);
+    let rp = (1.5 * c - cos_t) / (1.5 * c + cos_t);
+    0.5 * (rs * rs + rp * rp)
+}
+
+// Stratified half-vector quadrature of the
+// transmission E (energy-partition caliber, see
+// header). Half vectors follow the GGX projected-
+// area distribution as in coat_e_quadrature; the
+// view ray refracts through the facet (eta 1/1.5)
+// and only facets sending it below the surface
+// contribute, with Smith G evaluated at the
+// refracted direction's |NoL|. Estimator weight
+// (1 - F_exact(V.H)) * G * (V.H) / (NoV * NoH):
+// smooth limit 1 - F_exact(mu) exactly.
+pub fn transmission_e_quadrature(
+    mu: f32,
+    roughness: f32,
+) -> f32 {
+    let nov = mu.max(0.001);
+    let a = alpha(roughness);
+    let a2 = a * a;
+    let vx = (1.0 - nov * nov).max(0.0).sqrt();
+    let eta = 1.0 / 1.5;
+    let mut acc = 0.0f32;
+    for i in 0..STRATA_U {
+        let u = (i as f32 + 0.5) / STRATA_U as f32;
+        let muh = ((1.0 - u) / (1.0 + (a2 - 1.0) * u))
+            .max(0.0)
+            .sqrt();
+        let sth = (1.0 - muh * muh).max(0.0).sqrt();
+        for j in 0..STRATA_PHI {
+            let phi = 6.2831855 * (j as f32 + 0.5)
+                / STRATA_PHI as f32;
+            let voh = vx * sth * phi.cos() + nov * muh;
+            if voh > 0.0 && muh > 1e-6 {
+                let k = 1.0 - eta * eta * (1.0 - voh * voh);
+                if k >= 0.0 {
+                    // Refracted ray z (incident -V):
+                    // eta*(-NoV) + (eta*V.H - sqrt(k))
+                    // * NoH; must leave below (z < 0).
+                    let refr_z = eta * (-nov)
+                        + (eta * voh - k.sqrt()) * muh;
+                    if refr_z < 0.0 {
+                        acc += (1.0 - fresnel_exact(voh))
+                            * smith_g(
+                                -refr_z,
+                                nov,
+                                roughness,
+                            )
+                            * voh
+                            / (nov * muh);
+                    }
+                }
+            }
+        }
+    }
+    acc / (STRATA_U * STRATA_PHI) as f32
+}
+
 // Normalized sheen env albedo (line-2 reciprocal
 // normalization applied to the directional
 // albedo itself): <= 1/1.02 everywhere.
@@ -204,10 +304,11 @@ pub fn sheen_env_e(raw_e: f32) -> f32 {
 }
 
 pub fn bake_lobe_lut() -> LobeLut {
-    let mut eg: Vec<[f32; 2]> = Vec::new();
+    let mut eg: Vec<[f32; 3]> = Vec::new();
     let mut max_sheen_e = 0.0f32;
     let mut max_coat_e = 0.0f32;
     let mut max_sheen_env_e = 0.0f32;
+    let mut max_trans_e = 0.0f32;
     for j in 0..ROUGH_NODES {
         let w = j as f32 / (ROUGH_NODES - 1) as f32;
         let rough = w * w;
@@ -217,12 +318,16 @@ pub fn bake_lobe_lut() -> LobeLut {
             let texel = [
                 sheen_e_quadrature(mu, rough),
                 coat_e_quadrature(mu, rough),
+                transmission_e_quadrature(mu, rough),
             ];
             if texel[0] > max_sheen_e {
                 max_sheen_e = texel[0];
             }
             if texel[1] > max_coat_e {
                 max_coat_e = texel[1];
+            }
+            if texel[2] > max_trans_e {
+                max_trans_e = texel[2];
             }
             let env_e = sheen_env_e(texel[0]);
             if env_e > max_sheen_env_e {
@@ -234,7 +339,7 @@ pub fn bake_lobe_lut() -> LobeLut {
     let mut rgba16f: Vec<u8> = Vec::new();
     for texel in &eg {
         for value in
-            [texel[0], texel[1], sheen_env_e(texel[0]), 1.0]
+            [texel[0], texel[1], sheen_env_e(texel[0]), texel[2]]
         {
             let half = f32_to_f16_bits(value);
             rgba16f.push((half & 0xff) as u8);
@@ -247,6 +352,7 @@ pub fn bake_lobe_lut() -> LobeLut {
         max_sheen_e,
         max_coat_e,
         max_sheen_env_e,
+        max_trans_e,
     }
 }
 
@@ -254,14 +360,15 @@ pub fn bake_lobe_lut() -> LobeLut {
 // node-space weights in (sqrt(mu),
 // sqrt(roughness)), inputs saturated to the edge
 // (negative mu / roughness > 1 clamp, never NaN).
-// Returns [raw sheen E, coat E, sheen env E]; the
-// env E interpolates the stored B channel nodes,
-// exactly as hardware filtering does.
+// Returns [raw sheen E, coat E, sheen env E,
+// transmission E]; the env E interpolates the
+// stored B channel nodes, exactly as hardware
+// filtering does.
 pub fn sample_cpu(
     lut: &LobeLut,
     mu: f32,
     roughness: f32,
-) -> [f32; 3] {
+) -> [f32; 4] {
     let u = clamp01(mu).sqrt() * (MU_NODES - 1) as f32;
     let w =
         clamp01(roughness).sqrt() * (ROUGH_NODES - 1) as f32;
@@ -269,16 +376,16 @@ pub fn sample_cpu(
     let j0 = (w as usize).min(ROUGH_NODES - 2);
     let fu = u - i0 as f32;
     let fw = w - j0 as f32;
-    let at = |j: usize, i: usize| -> [f32; 3] {
+    let at = |j: usize, i: usize| -> [f32; 4] {
         let t = lut.eg[j * MU_NODES + i];
-        [t[0], t[1], sheen_env_e(t[0])]
+        [t[0], t[1], sheen_env_e(t[0]), t[2]]
     };
     let a = at(j0, i0);
     let b = at(j0, i0 + 1);
     let c = at(j0 + 1, i0);
     let d = at(j0 + 1, i0 + 1);
-    let mut out = [0.0f32; 3];
-    for k in 0..3 {
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
         out[k] = (a[k] * (1.0 - fu) + b[k] * fu)
             * (1.0 - fw)
             + (c[k] * (1.0 - fu) + d[k] * fu) * fw;
@@ -289,10 +396,13 @@ pub fn sample_cpu(
 // CPU mirror of the fragment lobe term: base env
 // term attenuated by layer nesting plus the lobe
 // env response. params = (sheenWeight,
-// sheenRoughness, coatWeight, coatRoughness);
-// sheen_env_e / coat_e are the sampled albedos at
-// the two roughnesses. Zero weights return the
-// base term exactly.
+// sheenRoughness, coatWeight, coatRoughness),
+// trans_params = (transmissionWeight,
+// transmissionRoughness, 0, 0), albedo tints the
+// transmission term; sheen_env_e / coat_e /
+// trans_e are the sampled albedos at the three
+// roughnesses. Zero weights return the base term
+// exactly.
 pub fn lobe_env_term_cpu(
     base_env_term: [f32; 3],
     env_sample: [f32; 3],
@@ -301,30 +411,38 @@ pub fn lobe_env_term_cpu(
     sheen_color: [f32; 3],
     sheen_env_e: f32,
     coat_e: f32,
+    trans_params: [f32; 4],
+    albedo: [f32; 3],
+    trans_e: f32,
 ) -> [f32; 3] {
     let sheen_w = clamp01(params[0]);
     let coat_w = clamp01(params[2]);
+    let trans_w = clamp01(trans_params[0]);
     let nest = (1.0 - sheen_w * clamp01(sheen_env_e))
-        * (1.0 - coat_w * clamp01(coat_e));
+        * (1.0 - coat_w * clamp01(coat_e))
+        * (1.0 - trans_w * clamp01(trans_e));
     let mut out = [0.0f32; 3];
     for k in 0..3 {
         out[k] = base_env_term[k] * nest
             + env_sample[k]
                 * env_intensity
                 * (sheen_color[k] * sheen_w * sheen_env_e
-                    + coat_w * coat_e);
+                    + coat_w * coat_e
+                    + albedo[k] * trans_w * trans_e);
     }
     out
 }
 
 // GLSL lobe term for crate::channels' prelude:
 // requires n, v, envSample, envIntensity, envTerm
-// and the lobeLut sampler + lobeParams/sheenColor
-// uniforms in scope; rewrites envTerm in place
-// (nesting attenuation + lobe response), same
-// formula as lobe_env_term_cpu.
-pub fn lobe_term_glsl() -> String {
-    String::from(
+// and the lobeLut sampler + lobeParams/sheenColor/
+// transmissionParams uniforms in scope; albedo is
+// the caller's albedo expression (transmission
+// tint). Rewrites envTerm in place (nesting
+// attenuation + lobe response), same formula as
+// lobe_env_term_cpu.
+pub fn lobe_term_glsl(albedo: &str) -> String {
+    format!(
         "    float lobeNdv = clamp(dot(n, v), 0.0, 1.0);\n\
          \x20   vec2 lobeUvS = vec2((sqrt(lobeNdv) * 16.0 \
          + 0.5) / 17.0, (sqrt(clamp(lobeParams.y, 0.0, \
@@ -332,18 +450,28 @@ pub fn lobe_term_glsl() -> String {
          \x20   vec2 lobeUvC = vec2(lobeUvS.x, \
          (sqrt(clamp(lobeParams.w, 0.0, 1.0)) * 8.0 + \
          0.5) / 9.0);\n\
+         \x20   vec2 lobeUvT = vec2(lobeUvS.x, \
+         (sqrt(clamp(transmissionParams.y, 0.0, 1.0)) * \
+         8.0 + 0.5) / 9.0);\n\
          \x20   float lobeSheenE = texture(lobeLut, \
          lobeUvS).b;\n\
          \x20   float lobeCoatE = texture(lobeLut, \
          lobeUvC).g;\n\
+         \x20   float lobeTransE = texture(lobeLut, \
+         lobeUvT).a;\n\
          \x20   float lobeNest = (1.0 - clamp(lobeParams.x, \
          0.0, 1.0) * clamp(lobeSheenE, 0.0, 1.0)) * \
          (1.0 - clamp(lobeParams.z, 0.0, 1.0) * \
-         clamp(lobeCoatE, 0.0, 1.0));\n\
+         clamp(lobeCoatE, 0.0, 1.0)) * (1.0 - \
+         clamp(transmissionParams.x, 0.0, 1.0) * \
+         clamp(lobeTransE, 0.0, 1.0));\n\
          \x20   envTerm = envTerm * lobeNest + envSample * \
          envIntensity * (sheenColor * clamp(lobeParams.x, \
          0.0, 1.0) * lobeSheenE + vec3(clamp(lobeParams.z, \
-         0.0, 1.0) * lobeCoatE));\n",
+         0.0, 1.0) * lobeCoatE) + {} * \
+         clamp(transmissionParams.x, 0.0, 1.0) * \
+         lobeTransE);\n",
+        albedo
     )
 }
 
@@ -419,7 +547,7 @@ pub fn selftest() -> Result<usize, &'static str> {
     // Stored RGBA16F decodes back to the integrated
     // nodes (f16 quantisation only; raw sheen E up
     // to ~17.5 keeps ~0.01 abs step there), B the
-    // normalized env E, A = 1.
+    // normalized env E, A the transmission E.
     for (i, j) in
         [(0usize, 0usize), (16, 0), (8, 4), (0, 8), (16, 8)]
     {
@@ -436,7 +564,7 @@ pub fn selftest() -> Result<usize, &'static str> {
                 sheen_env_e(want[0]),
                 0.001,
             )
-            || f16_bits_to_f32(half(3)) != 1.0
+            || !near(f16_bits_to_f32(half(3)), want[2], 0.001)
         {
             return Err("lobe lut f16 stored");
         }
@@ -460,6 +588,9 @@ pub fn selftest() -> Result<usize, &'static str> {
         [1.0, 1.0, 1.0],
         0.9,
         0.9,
+        [0.0, 0.5, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        0.9,
     ) != base
     {
         return Err("lobe zero-weight no-op");
@@ -473,6 +604,9 @@ pub fn selftest() -> Result<usize, &'static str> {
         [1.0, 1.0, 1.0],
         0.0,
         coat_e,
+        [0.0, 0.5, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        0.0,
     );
     let want0 = base[0] * (1.0 - 0.6 * coat_e)
         + env[0] * 0.25 * 0.6 * coat_e;
@@ -490,22 +624,74 @@ pub fn selftest() -> Result<usize, &'static str> {
         [1.0, 1.0, 1.0],
         graze[2],
         0.0,
+        [0.0, 0.5, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        0.0,
     );
     if !(sheened[0] <= 0.99 && sheened[0] > 0.5)
     {
         return Err("lobe sheen normalized term");
     }
-    // GLSL mirror carries both fetches + nesting
-    // (strict gate + SwiftShader draw in probe.ml
-    // prove it lowers, binds and samples; a dropped
-    // fetch trips this pin first).
-    let glsl = lobe_term_glsl();
+    // Transmission-only CPU term: albedo-tinted env
+    // response + nesting attenuation, exact form.
+    let trans_e = sample_cpu(&lut, 0.5, 0.25)[3];
+    let transmitted = lobe_env_term_cpu(
+        base,
+        env,
+        0.25,
+        [0.0, 0.5, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        0.0,
+        0.0,
+        [0.8, 0.25, 0.0, 0.0],
+        [0.5, 0.25, 1.0],
+        trans_e,
+    );
+    let want_t = base[0] * (1.0 - 0.8 * trans_e)
+        + env[0] * 0.25 * 0.5 * 0.8 * trans_e;
+    if !near(transmitted[0], want_t, 0.000001)
+        || !(trans_e > 0.8 && trans_e < 0.95)
+    {
+        return Err("lobe transmission term");
+    }
+    // GLSL mirror carries all three fetches +
+    // nesting (strict gate + SwiftShader draw in
+    // probe.ml prove it lowers, binds and samples;
+    // a dropped fetch trips this pin first).
+    let glsl = lobe_term_glsl("baseColor");
     if !glsl.contains("texture(lobeLut, lobeUvS).b")
         || !glsl.contains("texture(lobeLut, lobeUvC).g")
+        || !glsl.contains("texture(lobeLut, lobeUvT).a")
         || !glsl.contains("lobeNest")
         || !glsl.contains("lobeParams")
+        || !glsl.contains("transmissionParams")
+        || !glsl.contains("baseColor *")
     {
         return Err("lobe glsl pin");
+    }
+    n += 1;
+
+    // Transmission anchors (energy-partition
+    // caliber): smooth limit 1 - F_exact(mu)
+    // (head 0.96, mu 0.5 ~0.9108, graze ~0.109),
+    // passive everywhere (max <= 1), rough head-on
+    // masking loss (r1 head < 0.92, no multi-scatter
+    // recovery), rough grazing facet-facing rise
+    // (r1 graze > r1 mid -- facets tilted toward
+    // the viewer transmit, unlike the smooth arm).
+    // A constant-1 A channel or a 1-coatE shortcut
+    // fails the smooth graze / rough head pins.
+    if !(near(sample_cpu(&lut, 1.0, 0.0)[3], 0.96, 0.002)
+        && near(sample_cpu(&lut, 0.5, 0.0)[3], 0.9108, 0.005)
+        && near(sample_cpu(&lut, 0.02, 0.0)[3], 0.109, 0.01)
+        && lut.max_trans_e <= 1.0
+        && sample_cpu(&lut, 1.0, 1.0)[3] < 0.92
+        && sample_cpu(&lut, 1.0, 1.0)[3] > 0.8
+        && sample_cpu(&lut, 0.02, 1.0)[3]
+            > sample_cpu(&lut, 0.5, 1.0)[3]
+        && sample_cpu(&lut, 0.5, 1.0)[3] > 0.6)
+    {
+        return Err("lobe transmission anchors");
     }
     n += 1;
 

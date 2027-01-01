@@ -469,3 +469,60 @@ pass、shadow atlas/tilemap/VSM、bloom
 RGBA8/no-HDR、本线 sheen 直接光项（welcome
 无 sheen closure）；bob traced 唯一验收。
 pc 青光缺失待 eevee 正确后回修，保留登记。
+
+## transmission LUT 真接线（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：`lobelut` A 通道（原常数 1）改为自有
+求积 transmission E——单界面 IOR 1.5 方向透射
+率，能量分配口径（入射通量透射份额，光滑极限
+1−F_exact(mu)、与 exact-F 反射 E 之和为白单散射
+反照率 ≤1；eta² 辐射/立体角压缩因子未折入，
+登记残余——离线 brute L 空间 Walter BTDF 积分
+= E/eta²，roughness≥0.25 差 ≤2.4% 对拍）。
+估计量同 coat 分层 GGX 半向量（128×64
+strata/texel）：权重 (1−F_exact(V·H))·G·(V·H)/
+(NoV·NoH)，G 在折射方向 |NoL| 处求值、折射线
+不从表面下方离开的面元贡献 0；多散射透射回收
+未含（粗糙头向掩蔽损失如实）。表值不抄上游
+GPL。接线进 channels env prelude 第三 fetch
+（`.a`）：transmission 项 =
+envSample·envIntensity·albedo·transW·transE
+（albedo 染色、薄面口径，无厚度/衰减/折射
+偏移），基 env 项嵌套衰减再乘
+(1−transW·transE)。transmissionParams
+(weight, roughness, 0, 0) 新 loose uniform 由
+frame 按行绑定（welcome 无 transmission
+closure 故 weight 0 登记不发明、roughness 取
+行值）；零权重精确 no-op。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，基线上一节五带
+17.5/26.2/26.7/16.2/28.5）：selftest 95→96
+（transmission 锚点：光滑 head 0.9600/mid
+0.9096/graze 0.1117 对 1−F_exact
+0.96/0.9108/0.1089、max_trans_e 0.9600≤1
+被动、rough1 head 0.8808 掩蔽损失、rough1
+graze 0.7790>mid 0.7081 面元朝向升、f16 A
+通道回读、transmission CPU 项精确式、GLSL
+三 fetch pin；frame body transmissionParams
+打包 0/0.25/0/0 探针）。strict gate sampler
+不变（env 3/all 5 全 used），env words
+3068→3274、all 4547→4753，uniforms env
+17→18/all 21→22、block 256B/416B。probe+
+bloom_probe 双 exit 0（bloom halo_gain
+0.0199、core_px 10776、mae 0.002B 不变），
+五带逐数不变（floor transmission 权重 0，
+fetch 真执行但项为零，如实登记非画面收益；
+非零证据为 CPU 镜像 + 打包探针 + gate
+used）。负向探针：`HB_ENV_MAX_LOD=0` env
+26.0/delta +8.5 证伪臂复现；坏 ICD harness
+exit 3 BLOCKED vkCreateInstance、channel 帧
+mtime 不变无假帧。残余 blocked #12：
+transmission eta² 辐射因子/厚度衰减/多散射
+回收、split-sum V=N 无视角依赖 lobe、Extract
+几何 probe 烘焙、planar pass、shadow
+atlas/tilemap/VSM、bloom RGBA8/no-HDR、本线
+sheen/transmission 直接光项（welcome 无对应
+closure）；bob traced 唯一验收。pc 青光缺失
+待 eevee 正确后回修，保留登记。

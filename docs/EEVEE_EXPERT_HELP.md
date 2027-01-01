@@ -651,6 +651,18 @@ sheen 应否改走 diffuse SH/irradiance 而非
 split-sum V=N 仍 blocked；pc 青光缺失保留
 登记待 eevee 正确后回修。
 
+**Q24（transmission 口径）**：线8 本轮
+transmission LUT 真接线（lobelut A 通道自有
+求积、能量分配口径光滑 head 0.9600/mid
+0.9096/graze 0.1117、rough1 head 0.8808/
+graze 0.7790、selftest 96、五带不变权重 0）。
+env transmission 项用能量分配 E 还是折入
+eta² 辐射因子？薄面 albedo 染色 + uniform-env
+对背光/env 透射的系统误差量级？厚度/衰减/
+多散射回收的最小真执行形态与可测探针？
+split-sum V=N 仍 blocked；pc 青光缺失保留
+登记待 eevee 正确后回修。
+
 ---
 
 ## 6. 约束（专家方案必须满足，否则无法落地）

@@ -78,7 +78,14 @@
   重积分 17×9 RGBA16F binding 5、env prelude
   lobe 项 + 嵌套衰减、行绑定 lobeParams、
   selftest 95、五带逐数不变 floor 权重 0，
-  见 EEVEE_SHADER_EXEC 末节）。语义抄入
+  见 EEVEE_SHADER_EXEC 末节）。后续轮：
+  transmission LUT 真接线（`lobelut` A 通道自有
+  求积单界面 IOR1.5 方向透射率、能量分配口径
+  光滑 1−F_exact、eta²/厚度/多散射登记残余、
+  env prelude 第三 fetch + albedo 染色项 +
+  嵌套衰减、行绑定 transmissionParams 权重 0、
+  selftest 96、五带逐数不变，见
+  EEVEE_SHADER_EXEC 末节）。语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
@@ -311,12 +318,14 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
-    transmission LUT（sheen/clearcoat 本线采样
+    transmission eta² 辐射因子/厚度衰减/多散射
+    回收（sheen/clearcoat/transmission 本线采样
     接线已真执行：自有求积表 binding 5 +
-    env lobe 项，见 EEVEE_SHADER_EXEC 末节；
-    线2 表 `d003226`/`41dd607` 语义消费、
-    表值不抄；multi-scatter 补偿已真执行，
-    常数环境积分极限、split-sum V=N 登记）、
+    env lobe 项，transmission 能量分配口径，
+    见 EEVEE_SHADER_EXEC 末节；线2 表
+    `d003226`/`41dd607` 语义消费、表值不抄；
+    multi-scatter 补偿已真执行，常数环境积分
+    极限、split-sum V=N 登记）、
     planar pass 真渲染反射图、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
