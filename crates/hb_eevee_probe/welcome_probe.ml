@@ -151,6 +151,184 @@ let vulkan_flag () =
       if List.exists Sys.file_exists candidates then "-lvulkan"
       else "-l:libvulkan.so.1"
 
+(* Byte floor-zone stats (compose retest round): the
+   linear HDR factorial gates cannot see a downstream
+   compose/tonemap change killing the reflection in
+   the displayed byte frame, and the floor-vs-bob
+   byte numbers previously existed only as a one-off
+   commit-message measurement. Recompute them here
+   from the evidence PPMs every run: zone y>=300 of
+   854x480 (floor + reflection streak; same zone as
+   the convergence-round numbers), lum =
+   0.2126R+0.7152G+0.0722B, mean/p999/max via a
+   0.1-byte histogram. Visibility floors below are
+   set well under the measured contributions so a
+   real kill trips them and calibration drift does
+   not. Bob traced is the acceptance reference, not
+   a gate target: the eevee floor mean staying above
+   bob is a registered residual (diffuse/body +
+   tonemap term, planar-off alone already exceeds
+   bob), reported, never hidden. *)
+type zone = { zmean : float; zp999 : float; zmax : float }
+
+let ppm_zone path =
+  let ic = open_in_bin path in
+  let n = in_channel_length ic in
+  let b = Bytes.create n in
+  really_input ic b 0 n;
+  close_in ic;
+  let i = ref 0 in
+  let tok () =
+    while !i < n
+          && (let c = Bytes.get b !i in
+              c = ' ' || c = '\n' || c = '\t' || c = '\r')
+    do incr i done;
+    let s = !i in
+    while !i < n
+          && (let c = Bytes.get b !i in
+              c <> ' ' && c <> '\n' && c <> '\t' && c <> '\r')
+    do incr i done;
+    Bytes.sub_string b s (!i - s)
+  in
+  let magic = tok () in
+  let w = int_of_string (tok ()) in
+  let h = int_of_string (tok ()) in
+  let _maxv = int_of_string (tok ()) in
+  incr i;
+  if magic <> "P6" || w <> 854 || h <> 480 then
+    fail "floor-zone: %s not 854x480 P6 (%s %dx%d)"
+      path magic w h;
+  let hist = Array.make 2561 0 in
+  let sum = ref 0.0 and mx = ref 0.0 and cnt = ref 0 in
+  for y = 300 to h - 1 do
+    let row = !i + y * w * 3 in
+    for x = 0 to w - 1 do
+      let j = row + x * 3 in
+      let lum =
+        0.2126 *. float_of_int (Char.code (Bytes.get b j))
+        +. 0.7152
+           *. float_of_int (Char.code (Bytes.get b (j + 1)))
+        +. 0.0722
+           *. float_of_int (Char.code (Bytes.get b (j + 2)))
+      in
+      sum := !sum +. lum;
+      if lum > !mx then mx := lum;
+      incr cnt;
+      let bin = min 2560 (int_of_float (lum *. 10.0)) in
+      hist.(bin) <- hist.(bin) + 1
+    done
+  done;
+  let need = int_of_float (0.999 *. float_of_int !cnt) in
+  let acc = ref 0 and p999 = ref 0.0 in
+  for bin = 0 to 2560 do
+    acc := !acc + hist.(bin);
+    if !acc >= need && !p999 = 0.0 then
+      p999 := float_of_int bin /. 10.0
+  done;
+  { zmean = !sum /. float_of_int !cnt; zp999 = !p999;
+    zmax = !mx }
+
+let floor_zone_report bob =
+  let cell name path = (name, ppm_zone path) in
+  let on = cell "on" "build/eevee-probe-welcome-composite.ppm" in
+  let planar_off =
+    cell "planar-off" "build/eevee-probe-welcome-off.ppm" in
+  let env_off =
+    cell "env-off" "build/eevee-probe-welcome-env-off.ppm" in
+  let both_off =
+    cell "both-off" "build/eevee-probe-welcome-both-off.ppm" in
+  let bloom =
+    cell "reflect+bloom" "build/eevee-probe-welcome-bloom.ppm" in
+  let bloom_planar_off =
+    cell "bloom-planar-off"
+      "build/eevee-probe-welcome-bloom-planar-off.ppm" in
+  (* Bob traced cell: decode the acceptance PNG to a
+     build/ PPM via ffmpeg; missing bob/ffmpeg is a
+     loud note and the eevee cells still gate. *)
+  let bob_cell =
+    if not (Sys.file_exists bob) then begin
+      Printf.printf
+        "eevee_probe_welcome: NOTE bob traced %s missing, \
+         floor-zone bob cell skipped (loud, not faked)\n%!"
+        bob;
+      None
+    end else begin
+      let ppm = "build/eevee-probe-bob-welcome-854.ppm" in
+      let args =
+        [ "ffmpeg"; "-y"; "-loglevel"; "error"; "-i"; bob;
+          "-vf"; "scale=854:480"; ppm ]
+      in
+      if Sys.command
+           (String.concat " " (List.map Filename.quote args))
+         <> 0
+      then begin
+        Printf.printf
+          "eevee_probe_welcome: NOTE ffmpeg bob decode \
+           failed, floor-zone bob cell skipped\n%!";
+        None
+      end else Some (cell "bob-traced" ppm)
+    end
+  in
+  let cells =
+    [ on; planar_off; env_off; both_off; bloom;
+      bloom_planar_off ]
+    @ (match bob_cell with Some c -> [ c ] | None -> [])
+  in
+  let lines =
+    List.map
+      (fun (name, z) ->
+         Printf.sprintf
+           "floor_zone_byte %s mean=%.2f p999=%.1f max=%.1f"
+           name z.zmean z.zp999 z.zmax)
+      cells
+  in
+  let planar = (snd on).zmean -. (snd planar_off).zmean in
+  let env = (snd on).zmean -. (snd env_off).zmean in
+  let interaction =
+    (snd on).zmean -. (snd planar_off).zmean
+    -. (snd env_off).zmean +. (snd both_off).zmean
+  in
+  let bloom_floor = (snd bloom).zmean -. (snd on).zmean in
+  let bloom_planar =
+    (snd bloom).zmean -. (snd bloom_planar_off).zmean
+  in
+  let contrib =
+    Printf.sprintf
+      "floor_zone_byte contrib planar=%+.2f env=%+.2f \
+       interaction=%+.2f bloom_floor=%+.2f \
+       bloom_planar=%+.2f p999_on_minus_planar_off=%+.1f \
+       (zone y>=300, SwiftShader byte frame; bob traced \
+       sole acceptance, eevee mean above bob is the \
+       registered diffuse/tonemap residual)"
+      planar env interaction bloom_floor bloom_planar
+      ((snd on).zp999 -. (snd planar_off).zp999)
+  in
+  List.iter
+    (fun l -> Printf.printf "eevee_probe_welcome: %s\n%!" l)
+    (lines @ [ contrib ]);
+  let oc =
+    open_out_gen [ Open_append; Open_creat ] 0o644
+      "build/eevee-probe-welcome.txt"
+  in
+  List.iter
+    (fun l -> output_string oc (l ^ "\n"))
+    (lines @ [ contrib ]);
+  close_out oc;
+  (* Visibility floors (measured compose-retest:
+     planar +22.41, env +13.19, interaction -0.49,
+     bloom_floor +2.02, bloom_planar +24.41, p999
+     gap +88.2; floors sit far below all of them). *)
+  if planar < 5.0 || env < 1.0 || bloom_floor < 0.5
+     || bloom_planar < 5.0
+     || (snd on).zp999 -. (snd planar_off).zp999 < 20.0
+  then
+    fail
+      "floor-zone reflection not visible in byte frame: \
+       planar %+.2f env %+.2f bloom_floor %+.2f \
+       bloom_planar %+.2f p999 gap %+.1f"
+      planar env bloom_floor bloom_planar
+      ((snd on).zp999 -. (snd planar_off).zp999)
+
 let () =
   if not (Sys.file_exists rattle) then
     fail "rattle not found at %s (set $RATTLE)" rattle;
@@ -239,5 +417,6 @@ let () =
           bloom planar-off | bob traced)\n%!"
         side
   end;
+  floor_zone_report bob;
   print_endline
     "welcome probe ok: hb_eevee_probe welcome scene wiring verified"

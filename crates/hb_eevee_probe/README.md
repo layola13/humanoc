@@ -174,6 +174,33 @@ visibility floors).
   bob 39.3 in the y>=300 zone: diffuse/body +
   tonemap term, registered residual outside this
   line).
+  Compose retest round: after the core/light/
+  material/deferred/post/shader compose changes
+  landed around it, the probe surface re-ran
+  unchanged (selftest 86, welcome 11, gpu_probe 6,
+  welcome sidecar byte-identical, floor linear
+  mean 0.1239 / peak 2.305, bloom composite floor
+  mean 0.1644 / p999 3.540, refl glow floor
+  +0.03872 -- no reflection regression). Two
+  evidence gaps fixed so the next compose change
+  cannot kill the reflection unseen: the env-off
+  factorial frame now lands as
+  `build/eevee-probe-welcome-env-off.ppm` (before,
+  only its mean lum was recorded), and
+  `welcome_probe.ml` recomputes the byte
+  floor-zone (y>=300) 2x2 planar/env factorial +
+  bloom cells + bob traced cell every run,
+  appends them to the sidecar, and gates byte
+  visibility floors. Measured (SwiftShader
+  854x480): on 71.00 / planar-off 48.59 /
+  env-off 57.81 / both-off 34.92, planar +22.41,
+  env +13.19, interaction -0.49, reflect+bloom
+  73.01 (p999 221.1, max 221.4) vs bob traced
+  39.59 (p999 207.1, max 228.3), bloom floor
+  +2.02, bloom planar +24.41; negative probe
+  (both-off substituted for on) trips the gate,
+  exit 2. Eevee floor mean above bob remains the
+  registered diffuse/tonemap residual.
 
 ## Loud blocked / residuals
 
