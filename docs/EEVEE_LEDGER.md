@@ -17,10 +17,13 @@
   自有 GLSL lit fragment 发射 + 仓内 hb_pc_spirv 严格门 7/7 +
   SwiftShader vkCreateShaderModule 7/7 与 pipeline link 7/7
   （3 回归 + 4 welcome 新增，welcome lit 复用 base），
-  本轮新增 welcome 全帧 shader 段：5 variant uniform 真绑定
-  （光/材质/world 参数进发射、std140 按 lowering offset
-  打包）+ 严格门 5/5 + SwiftShader pipeline 真 draw 一帧
-  854×480 五带（见「场景接线」节）。Eevee pass 真跑仍为
+  welcome 全帧 shader 段 5 variant uniform 真绑定 + 真 draw
+  854×480 五带；本轮攻 reflect/shadow/bloom 发射：envAtlas
+  八面体真采样 + planar 反射真采样 + shadow map PCF 三通道
+  进自有 lit 发射（feature 位真改变接口、严格门核 sampler
+  binding/used）+ SwiftShader 通道五带真 draw（生成纹理绑定
+  1..3）+ bloom extract 发射真 draw（见「通道」节）。
+  Eevee pass 真跑仍为
   **0**：该帧是自有 shader 段的带状合成、非场景几何/pass
   执行，只落 build/，无预览、不进相似度/verify 台账；
   bob traced 仍是唯一验收真相。
@@ -31,7 +34,8 @@
   本轮 10 行材质值 + 双 spot 光 + world 参数真绑定进
   发射并真 draw 一帧五带（执行面）。这**不等于** welcome
   已接通 Eevee：无场景几何/相机/Extract 进 Eevee pass、
-  shadow/envAtlas/planar 为 loud 宏缺口（未进发射）、
+  三通道纹理为生成数据（非场景 envAtlas 烘焙/planar pass
+  渲染/shadow atlas，blocked #12）、
   backdrop cull FRONT 与 vertexColorGamma 未表示、五带
   帧不是 welcome 场景帧。未接通不报完成，welcome 验收
   仍只认 bob traced。
@@ -177,7 +181,7 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
 
 1. **BSL body 未转写 134/134**：hb_eevee_shader 只登记名字/域/stage/行数/线；body() 一律 loud blocked（NotTranscribed/Unknown 区分），不返回空串、不程序化冒充。各线转写后逐个出清。
 2. **BSL 前端/编译面缺失**：BSL 是类 C++ shader 语言，靠 Blender gpu/draw 的 BSL 基础设施（create-info、转译）编译；该面在 eevee/ 之外未清点。BSL 外部 include gpu_* 196 + draw_* 70 条。无前端则任何 BSL 都不能真编译/真执行，chunk 转写完也不等于抄完。
-3. **GPU pass 执行未接**：无 Eevee pass 接 hb_gpu/bob 真跑；本线自有 lit fragment 的 SPIR-V 在 SwiftShader（软件 Vulkan，非真显卡）上 module 创建 + pipeline link 通过，本轮 welcome 全帧 shader 段真 draw 一帧 854×480 五带（uniform 真绑定，见场景接线节）——仍非 Eevee pass/场景帧，真 GPU 帧率/行为未验。执行帧只落 build/，不进 preview/相似度/verify。
+3. **GPU pass 执行未接**：无 Eevee pass 接 hb_gpu/bob 真跑；本线自有 lit fragment 的 SPIR-V 在 SwiftShader（软件 Vulkan，非真显卡）上 module/link + welcome 五带 + 通道五带（reflect/shadow 真采样）+ bloom extract 真 draw 854×480——仍非 Eevee pass/场景帧，真 GPU 帧率/行为未验。执行帧只落 build/，不进 preview/相似度/verify。
 4. **材质节点树编译依赖**：nodetree_* BSL 由 Blender 节点系统生成/驱动，节点图、closure 展开在 eevee/ 之外；只抄 eevee/ 内文件接不通材质。
 5. **LUT 数据表 55554 行**：eevee_lut.cc 是 LTC/sheen 等拟合数据表。GPL 数据整表搬入与许可红线冲突；重生成（bxdf_lut_gen/ltc 路径）或语义重拟合待决策，未决策前不搬、不计工作量。
 6. **GPL-2.0-or-later 许可**：上游全 GPL。逐字转写 body 会污染本仓许可；路线定为语义重实现（同 mpfb2 GPL 代码一行不抄先例）。若要改路线须用户决策。
@@ -195,6 +199,15 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     （#1）、BSL 前端（#2）、GPU pass 执行（#3）仍 blocked。
     （原 #11「未接 hb_cli/build.ml」已由 f3788a5 接线出清：
     8 个 hb_eevee_* crate 注册 + hb_cli selftest 表。）
+12. **通道场景纹理/pass 未接（本轮新增登记）**：
+    envAtlas 八面体采样、planar 反射采样、shadow
+    PCF、bloom extract 的发射项已进自有 lit/extract
+    fragment 并真 draw（生成纹理），但场景侧仍
+    blocked：envAtlas 烘焙（sphere probe bake）、
+    planar pass 真渲染反射图、shadow atlas/tilemap/
+    VSM 生成与更新、bloom blur/composite（线6）、
+    welcome 行请求通道位与场景纹理绑定。采样项
+    落地 ≠ reflect/bloom 场景完成。
 
 ## 执行面（单独计数，2027-01-01 实测）
 
@@ -249,7 +262,8 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
   world-background 164/40（in 0/uniform 1，key 与 unlit
   不同、body 形状同）。outputs=1/auto_locations=0/
   uniform_blocks=1（loose uniforms 合成 std140 块）/
-  samplers=0 全量成立。word/instr 数 pin 在 emit +
+  samplers=0（无通道位时）全量成立，通道位时
+  sampler 1..3 严格核对（通道节）。word/instr pin 在 emit +
   welcome selftest，lowering 漂移即 loud 失败待台账重数。
 - **SwiftShader GPU 加载（probe.ml 实测）**：
   `ocaml -I tools crates/hb_eevee_shader/probe.ml` 编译
@@ -274,8 +288,8 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
   （blocked #3），body 仍 134/134 loud blocked
   （blocked #1），无预览，bob traced 唯一验收。
   （本轮全帧 draw 见场景接线节，帧只落 build/。）
-- selftest 41 checks（registry 11 + variant 11 + emit 9 +
-  welcome 4 + frame 6），`--unproved` + 预编译 std `.rti`
+- selftest 50 checks（registry 11 + variant 11 + emit 11 +
+  welcome 4 + frame 7 + channels 6），`--unproved` + 预编译 std `.rti`
   实跑通过（probe.ml 本轮实测）。hb_cli 全量 selftest
   本轮未复测（协调者复测口径不变）。
 
@@ -291,12 +305,12 @@ pipeline link（welcome lit = base，新增 4 见执行面节）。
 
 | welcome 行 | 形状 | variant slug | 未表示/残余 |
 |---|---|---|---|
-| floor/pupil/cheek | diffuse+gloss, metalness 0 | lit | planar 反射（floor）/envAtlas IBL 未进发射 |
+| floor/pupil/cheek | diffuse+gloss, metalness 0 | lit | planar/envAtlas/shadow 已进 lit 发射（通道节）；welcome 行本身未请求通道位、场景纹理未接（#12） |
 | body | diffuse+gloss+clearCoat 0.6/gloss 0.9+顶点色 | body-coat-vcolor | vertexColorGamma 无槽位 loud（hb_pc_material 同口径），vColor gamma 未处理 |
 | logo | diffuse+gloss+emissive×8 | logo-emission | intensity 值侧预乘进 emissionColor，非 variant |
 | sparkle/glow_l/glow_r | useLighting=false+emissive（glow×3） | unlit | 同上预乘 |
 | backdrop | useLighting=false, cull FRONT, 无 emissive | unlit（形状） | 值来源不同（上游扁平 diffuse vs emissionColor uniform）；cull FRONT 是 pipeline state 未表示；host 以背景+fog 补偿，无 Eevee backdrop pass |
-| world | 背景色+skyboxIntensity 0.25+envAtlas+exp2 fog 0.035 | world-background | envAtlas IBL 采样未进发射（loud 宏缺口）；exp2 fog 本轮进 lit/unlit 发射，world 带为扁平背景色 |
+| world | 背景色+skyboxIntensity 0.25+envAtlas+exp2 fog 0.035 | world-background | envAtlas 采样在 lit 行（通道节），world 行请求通道仍 loud；world 带为扁平背景色 |
 
 ### 全帧 shader 段：uniform 真绑定 + 真 draw（本轮）
 
@@ -312,12 +326,10 @@ exp2 fog 0.035、相机 (0.85,-3.6,1.25)），均读自
 welcome main.rt 物化行。发射项：双 spot Blinn-Phong
 （距离平方衰减+range falloff+cone 因子）+ world
 ambient + exp2 fog mix；unlit 为 emission+fog；
-world 为扁平背景。**宏缺口 loud**：shadow（PCF 阴影
-采样）/envAtlas（IBL 采样，ambient 是扁平 world 项、
-非 envAtlas）/planar（floor 平面反射）请求即
-MacroGap 错误（validate/emit/lower 三门负向探针），
-不静默丢项；vertexColorGamma、backdrop cull FRONT
-仍未表示。
+world 为扁平背景。shadow/envAtlas/planar 三通道
+本轮进 lit 发射（下「通道」节）；unlit/world 行请求
+通道仍 MacroGap loud，不静默丢项；
+vertexColorGamma、backdrop cull FRONT 仍未表示。
 
 执行面（单独计数）：10/10 行 emit+hb_pc_spirv 严格门
 lowering+std140 打包（offset 取 lowering 布局，未知
@@ -341,23 +353,71 @@ submit+fence wait -> 0，读回 PPM 只落
 
 场景级未接通（不报完成）：几何/相机/Extract 未接
 Eevee pass，五带帧是 shader 段合成、非 welcome 场景
-帧，与 bob traced 的对照图不存在，shadow/envAtlas/
-planar 宏缺口未补。welcome 验收仍只认 bob traced
-（preview/相似度口径不变），本节计数只是 variant
-形状 + uniform 绑定 + 一帧 draw 的执行面。
+帧，与 bob traced 的对照图不存在。welcome 验收仍
+只认 bob traced（preview/相似度口径不变）。
+
+### 通道：reflect/shadow/bloom 发射（本轮，用户优先 reflect）
+
+语义面（`crates/hb_eevee_shader/src/channels.rt`，
+自有重实现、无上游 body）：feature 位
+FEATURE_ENV_ATLAS/PLANAR/SHADOW_PCF（variant key
+真移动）进 emit 与 frame 两条 lit 发射——
+envAtlas 八面体编码反射方向采样（sampler2D
+binding 1、roughness lod、Schlick fresnel、
+envIntensity=skyboxIntensity 0.25）；planar
+planarMatrix 投影 uv 采样（binding 2、fresnel、
+strength 0.5）；shadow shadowMatrix 投影坐标 +
+3×3 PCF compare 采样（sampler2DShadow binding 3、
+bias 0.002、只缩放直射光/frame spot0）。每通道
+sampler+uniform 真改变接口（env +1 uniform、
+planar/shadow 各 +2，含 mat4 std140 打包）；
+无通道位发射字节不变（既有 word pin 全过）。
+unlit/world 请求通道 loud。bloom：shader 侧
+extract 发射（软阈值 0.6/knee 0.2、sceneColor
+binding 1、613 words/136 instr/16B block）；bloom
+blur/composite/pass 归线6，本线未做（#12）。
+
+CPU 解析对照（channels selftest 真跑）：八面体
+encode/decode 往返（含折叠半球/极点）、env atlas
+CPU 采样对解析 env_color、planar uv/双 softbox
+blob 采样、PCF 中心全影/角全亮/边缘部分/前方
+接收面全亮、bloom 暗部零/亮部通过/单调。
+
+执行面（单独计数）：floor 行五带 none/env/
+planar/shadow/all 严格门 lowering（sampler
+name/type/set/binding/used 全核）words/instr/
+uniform/block：1663/357/14/192B、2259/483/15/
+208B、2069/443/16/272B、2939/621/16/272B、
+3645/770/19/368B。SwiftShader 真 draw 854×480
+五带，生成纹理真上传绑定（env 128² RGBA、planar
+256² RGBA、shadow 256² D32 compare nearest）：
+带 lum none 17.5、env 30.7（+13.2）、planar
+36.6（+19.0）、shadow 16.2（-1.3，中心 lum 4.3
+vs 边缘 18.5）、all 48.4（+30.9）；reflect 两
+通道真采样出图（均值 rgb env 24.8/34.6/32.7、
+planar 30.7/39.2/39.8）。bloom extract 全帧
+854×480 真 draw（生成亮 blob 纹理作 sceneColor，
+合成输入非场景 bloom）：mean lum 5.3、max 85、
+暗部 86.3%。图只落 build/eevee-shader-gpu/
+eevee-shader-gpu-{channel,bloom}.ppm，不进
+preview/台账相似度；SwiftShader 软件 Vulkan；
+bob traced 唯一验收。纹理是生成数据：场景
+envAtlas 烘焙、planar pass 渲染、shadow atlas/
+tilemap/VSM、bloom blur/composite 仍 blocked
+（#12），不报 reflect/bloom 场景完成。
 
 ## 本线落地（线8）
 
 - `crates/hb_eevee_shader/`：Rattle 登记 crate（lib +
   registry_surface 59 / registry_light 46 / registry_effects 29
-  + variant + emit + welcome + frame（全帧 shader 段：
-  uniform 真绑定/宏缺口 loud）+ selftest + main/probe.ml
-  GPU 加载+draw 探针）。每行：name/domain/stage/lines/line。
-- selftest 41 checks（census 总数/stage 拆/线拆/唯一性/
-  lookup 精确匹配/body 全量 loud blocked 负向探针 +
-  variant 全枚举/emit 真 lowering 与负向探针/welcome
-  需求表 10 行→5 key 全行 lowering + frame 10 行绑定
-  打包/宏缺口三门 loud/代表行 word pin），
+  + variant + emit + welcome + frame（全帧 shader 段）+
+  channels（envAtlas/planar/shadow/bloom 发射+CPU 解析）+
+  selftest + main/probe.ml GPU 加载+draw 探针）。
+  每行：name/domain/stage/lines/line。
+- selftest 50 checks（census/stage/线拆/唯一性/body
+  全量 loud + variant 全枚举/emit 通道 lowering 与
+  负向探针/welcome 10 行→5 key/frame 绑定打包与
+  通道五带形状/channels CPU 解析），
   `--unproved` + 预编译 std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 

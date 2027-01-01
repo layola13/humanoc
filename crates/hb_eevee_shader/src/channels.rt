@@ -1,0 +1,800 @@
+// Shadow / envAtlas / planar sampling channels for the
+// own lit emission (eevee branch, line 8/8).
+//
+// These three were loud macro gaps in crate::frame.
+// This module implements them as own semantic terms
+// (no upstream BSL body, GPL route in the ledger):
+//   envAtlas  octahedral-encoded environment texture
+//             (sampler2D, binding 1), sampled along the
+//             reflection direction with a roughness
+//             lod, Schlick-fresnel weighted;
+//   planar    planar reflection texture (sampler2D,
+//             binding 2), projective uv from a
+//             planarMatrix uniform, fresnel weighted;
+//   shadow    shadow map (sampler2DShadow, binding 3),
+//             projective coord from a shadowMatrix
+//             uniform, 3x3 PCF taps around it with a
+//             depth bias; the factor scales direct
+//             light only, never ambient/emission/env.
+// Feature bits (crate::variant FEATURE_ENV_ATLAS /
+// FEATURE_PLANAR / FEATURE_SHADOW_PCF) really widen
+// the emitted interface: sampler + uniform per
+// channel, variant key moves. Channels are lit-only;
+// unlit/world rows requesting one stay loud in the
+// callers (crate::emit / crate::frame).
+//
+// CPU analytic mirrors live here too, so the GPU
+// terms have an exact reference: octa_encode/decode,
+// the synthetic texture generators the probe uploads
+// (env atlas / planar image / shadow depth, generated
+// data -- NOT a welcome scene bake, NOT a shadow
+// atlas rendered from scene geometry), CPU sampling
+// of those textures, and pcf_cpu mirroring the GLSL
+// tap pattern. Residuals stay loud in the ledger:
+// real scene envAtlas bake, planar pass render,
+// shadow atlas/tilemap/VSM, and Eevee pass wiring
+// are still blocked; this is the sampling term in
+// the own lit fragment, drawn on SwiftShader
+// (software Vulkan) into build/ only. bob traced
+// remains the sole acceptance truth.
+
+use crate::variant::{
+    FEATURE_ENV_ATLAS, FEATURE_PLANAR, FEATURE_SHADOW_PCF,
+};
+
+pub const CHANNEL_BITS: u32 = FEATURE_ENV_ATLAS
+    | FEATURE_PLANAR
+    | FEATURE_SHADOW_PCF;
+
+pub fn channel_count(features: u32) -> usize {
+    let mut n = 0usize;
+    if features & FEATURE_ENV_ATLAS != 0 {
+        n += 1;
+    }
+    if features & FEATURE_PLANAR != 0 {
+        n += 1;
+    }
+    if features & FEATURE_SHADOW_PCF != 0 {
+        n += 1;
+    }
+    n
+}
+
+// Sampler declarations, explicit set 0 bindings 1..3
+// (binding 0 is the synthesized uniform block). The
+// strict gate cross-checks name/type/set/binding/used.
+pub fn sampler_decls(features: u32) -> String {
+    let mut s = String::new();
+    if features & FEATURE_ENV_ATLAS != 0 {
+        s.push_str(
+            "layout(set = 0, binding = 1) uniform \
+             sampler2D envAtlas;\n",
+        );
+    }
+    if features & FEATURE_PLANAR != 0 {
+        s.push_str(
+            "layout(set = 0, binding = 2) uniform \
+             sampler2D planarReflection;\n",
+        );
+    }
+    if features & FEATURE_SHADOW_PCF != 0 {
+        s.push_str(
+            "layout(set = 0, binding = 3) uniform \
+             sampler2DShadow shadowMap;\n",
+        );
+    }
+    s
+}
+
+// Loose uniforms per channel (land in the std140
+// block): env 1, planar 2, shadow 2.
+pub fn uniform_decls(features: u32) -> String {
+    let mut s = String::new();
+    if features & FEATURE_ENV_ATLAS != 0 {
+        s.push_str("uniform float envIntensity;\n");
+    }
+    if features & FEATURE_PLANAR != 0 {
+        s.push_str("uniform mat4 planarMatrix;\n");
+        s.push_str("uniform float planarStrength;\n");
+    }
+    if features & FEATURE_SHADOW_PCF != 0 {
+        s.push_str("uniform mat4 shadowMatrix;\n");
+        // x texel size, y depth bias, z strength.
+        s.push_str("uniform vec4 shadowParams;\n");
+    }
+    s
+}
+
+pub fn uniform_count(features: u32) -> usize {
+    let mut n = 0usize;
+    if features & FEATURE_ENV_ATLAS != 0 {
+        n += 1;
+    }
+    if features & FEATURE_PLANAR != 0 {
+        n += 2;
+    }
+    if features & FEATURE_SHADOW_PCF != 0 {
+        n += 2;
+    }
+    n
+}
+
+// GLSL prelude computing envTerm / planarTerm (vec3,
+// added after direct light) and shadowFactor (float,
+// scales direct light). Requires n, v, vWorldPos,
+// roughness, metallic and the albedo expression in
+// scope. Empty string when no channel is requested,
+// so no-channel emission bytes are unchanged.
+pub fn prelude_glsl(features: u32, albedo: &str) -> String {
+    if features & CHANNEL_BITS == 0 {
+        return String::new();
+    }
+    let mut s = String::new();
+    s.push_str(
+        "    float channelFres = pow(1.0 - \
+         max(dot(n, v), 0.0), 5.0);\n",
+    );
+    s.push_str(
+        format!(
+            "    vec3 channelF0 = mix(vec3(0.04), {}, \
+             metallic);\n",
+            albedo
+        )
+        .as_str(),
+    );
+    s.push_str(
+        "    vec3 channelF = channelF0 + \
+         (vec3(1.0) - channelF0) * channelFres;\n",
+    );
+    if features & FEATURE_ENV_ATLAS != 0 {
+        // Octahedral encode of the reflection dir
+        // (mirror of octa_encode below), roughness lod.
+        s.push_str(
+            "    vec3 envDir = reflect(-v, n);\n\
+             \x20   float envDenom = abs(envDir.x) + \
+             abs(envDir.y) + abs(envDir.z);\n\
+             \x20   vec2 envP = envDir.xy / \
+             max(envDenom, 0.001);\n\
+             \x20   vec2 envFold = (vec2(1.0) - \
+             abs(envP.yx)) * sign(envP + vec2(0.0001));\n\
+             \x20   float envFoldF = 1.0 - \
+             step(0.0, envDir.z);\n\
+             \x20   envP = mix(envP, envFold, envFoldF);\n\
+             \x20   vec2 envUv = envP * 0.5 + 0.5;\n\
+             \x20   vec3 envSample = textureLod(envAtlas, \
+             envUv, clamp(roughness, 0.0, 1.0) * 4.0).rgb;\n\
+             \x20   vec3 envTerm = envSample * \
+             envIntensity * channelF * \
+             (1.0 - clamp(roughness, 0.0, 1.0) * 0.5);\n",
+        );
+    }
+    if features & FEATURE_PLANAR != 0 {
+        s.push_str(
+            "    vec4 planarProj = planarMatrix * \
+             vec4(vWorldPos, 1.0);\n\
+             \x20   vec2 planarUv = planarProj.xy / \
+             planarProj.w;\n\
+             \x20   vec3 planarSample = \
+             texture(planarReflection, clamp(planarUv, \
+             vec2(0.0), vec2(1.0))).rgb;\n\
+             \x20   vec3 planarTerm = planarSample * \
+             planarStrength * channelF;\n",
+        );
+    }
+    if features & FEATURE_SHADOW_PCF != 0 {
+        // 3x3 PCF: nine compare taps, texel offsets
+        // from shadowParams.x, bias shadowParams.y.
+        s.push_str(
+            "    vec4 shadowProj = shadowMatrix * \
+             vec4(vWorldPos, 1.0);\n\
+             \x20   vec3 shadowCoord = shadowProj.xyz / \
+             shadowProj.w;\n\
+             \x20   float shadowDepth = shadowCoord.z - \
+             shadowParams.y;\n\
+             \x20   float shadowSum = 0.0;\n",
+        );
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                s.push_str(
+                    format!(
+                        "    shadowSum += texture(shadowMap, \
+                         vec3(shadowCoord.xy + vec2({}.0, \
+                         {}.0) * shadowParams.x, \
+                         shadowDepth));\n",
+                        dx, dy
+                    )
+                    .as_str(),
+                );
+            }
+        }
+        s.push_str(
+            "    float shadowFactor = shadowSum / 9.0;\n",
+        );
+    }
+    s
+}
+
+// ---- bound values (welcome frame + probe) ----
+
+// skyboxIntensity of the welcome world row: the env
+// term is scaled by it, as the flat ambient was.
+pub const ENV_INTENSITY: f32 = 0.25;
+pub const PLANAR_STRENGTH: f32 = 0.5;
+// texel (1/256), bias, strength, unused.
+pub const SHADOW_PARAMS: [f32; 4] =
+    [0.00390625, 0.002, 1.0, 0.0];
+
+// Matrices as GLSL columns (std140 column-major):
+// uv.x = 0.25*x + 0.5, uv.y = 0.3333*y + 0.5, w = 1
+// over the welcome stage plane (x in [-2,2],
+// y in [-1.5,1.5], z 0.5).
+pub const PLANAR_MATRIX: [[f32; 4]; 4] = [
+    [0.25, 0.0, 0.0, 0.0],
+    [0.0, 0.3333333, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [0.5, 0.5, 0.0, 1.0],
+];
+// uv.x = 0.2*x + 0.5, uv.y = 0.25*y + 0.5,
+// depth = 0.55 - 0.2*z (receiver z 0.5 -> 0.45;
+// occluder disc depth 0.30 shadows it, clear
+// depth 1.0 does not).
+pub const SHADOW_MATRIX: [[f32; 4]; 4] = [
+    [0.2, 0.0, 0.0, 0.0],
+    [0.0, 0.25, 0.0, 0.0],
+    [0.0, 0.0, -0.2, 0.0],
+    [0.5, 0.5, 0.55, 1.0],
+];
+
+fn apply_matrix(m: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for r in 0..4 {
+        out[r] = m[0][r] * p[0]
+            + m[1][r] * p[1]
+            + m[2][r] * p[2]
+            + m[3][r];
+    }
+    out
+}
+
+pub fn planar_uv(world: [f32; 3]) -> [f32; 2] {
+    let p = apply_matrix(PLANAR_MATRIX, world);
+    [p[0] / p[3], p[1] / p[3]]
+}
+
+pub fn shadow_coord(world: [f32; 3]) -> [f32; 3] {
+    let p = apply_matrix(SHADOW_MATRIX, world);
+    [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+}
+
+// ---- octahedral CPU mirror ----
+
+pub fn octa_encode(dir: [f32; 3]) -> [f32; 2] {
+    let denom =
+        dir[0].abs() + dir[1].abs() + dir[2].abs();
+    let mut p = [dir[0] / denom, dir[1] / denom];
+    if dir[2] < 0.0 {
+        let fx = (1.0 - p[1].abs()) * sign(p[0]);
+        let fy = (1.0 - p[0].abs()) * sign(p[1]);
+        p = [fx, fy];
+    }
+    [p[0] * 0.5 + 0.5, p[1] * 0.5 + 0.5]
+}
+
+pub fn octa_decode(uv: [f32; 2]) -> [f32; 3] {
+    let p = [uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0];
+    let z = 1.0 - p[0].abs() - p[1].abs();
+    let (x, y) = if z < 0.0 {
+        (
+            (1.0 - p[1].abs()) * sign(p[0]),
+            (1.0 - p[0].abs()) * sign(p[1]),
+        )
+    } else {
+        (p[0], p[1])
+    };
+    normalize([x, y, z])
+}
+
+// Non-zero sign: the folded pole (0,0,-1) must map
+// to a corner, not the centre. GLSL mirror adds a
+// small epsilon before sign() for the same reason.
+fn sign(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+fn normalize(d: [f32; 3]) -> [f32; 3] {
+    let len =
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    [d[0] / len, d[1] / len, d[2] / len]
+}
+
+// ---- synthetic textures (probe uploads) ----
+// Generated data with known analytic content, so CPU
+// and GPU sampling can be compared. Not a scene bake.
+
+pub const ENV_SIZE: usize = 128;
+pub const PLANAR_SIZE: usize = 256;
+pub const SHADOW_SIZE: usize = 256;
+pub const SHADOW_OCCLUDER_DEPTH: f32 = 0.30;
+
+// Environment colour by direction: bright sky above,
+// dark ground below, warm/cool azimuth split (the
+// welcome softbox colours), so octa sampling errors
+// show as wrong hue, not just wrong brightness.
+pub fn env_color(dir: [f32; 3]) -> [f32; 3] {
+    let sky = clamp01(dir[2] * 0.5 + 0.5);
+    let warm = clamp01(dir[0] * 0.5 + 0.5);
+    [
+        0.10 + 0.75 * sky * (0.4 + 0.6 * warm),
+        0.12 + 0.70 * sky,
+        0.14 + 0.65 * sky * (1.0 - 0.5 * warm),
+    ]
+}
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+fn to_byte(x: f32) -> u8 {
+    (clamp01(x) * 255.0 + 0.5) as u8
+}
+
+pub fn env_atlas_rgba() -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in 0..ENV_SIZE {
+        for x in 0..ENV_SIZE {
+            let uv = [
+                (x as f32 + 0.5) / ENV_SIZE as f32,
+                (y as f32 + 0.5) / ENV_SIZE as f32,
+            ];
+            let c = env_color(octa_decode(uv));
+            out.push(to_byte(c[0]));
+            out.push(to_byte(c[1]));
+            out.push(to_byte(c[2]));
+            out.push(255);
+        }
+    }
+    out
+}
+
+// Planar reflection image: dark backdrop with two
+// bright softbox blobs (left cool, right warm, the
+// welcome glow colours) over a floor gradient.
+pub fn planar_color(uv: [f32; 2]) -> [f32; 3] {
+    let blob = |cx: f32, cy: f32| {
+        let dx = uv[0] - cx;
+        let dy = uv[1] - cy;
+        let d2 = dx * dx + dy * dy;
+        clamp01(1.0 - d2 / 0.04)
+    };
+    let l = blob(0.30, 0.62);
+    let r = blob(0.72, 0.58);
+    [
+        0.08 + 0.10 * uv[1] + 0.55 * l + 0.85 * r,
+        0.10 + 0.12 * uv[1] + 0.80 * l + 0.62 * r,
+        0.12 + 0.12 * uv[1] + 0.75 * l + 0.45 * r,
+    ]
+}
+
+pub fn planar_rgba() -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in 0..PLANAR_SIZE {
+        for x in 0..PLANAR_SIZE {
+            let uv = [
+                (x as f32 + 0.5) / PLANAR_SIZE as f32,
+                (y as f32 + 0.5) / PLANAR_SIZE as f32,
+            ];
+            let c = planar_color(uv);
+            out.push(to_byte(c[0]));
+            out.push(to_byte(c[1]));
+            out.push(to_byte(c[2]));
+            out.push(255);
+        }
+    }
+    out
+}
+
+// Shadow depth: occluder disc (centre uv 0.5,0.5,
+// radius 0.22) at SHADOW_OCCLUDER_DEPTH, clear 1.0
+// elsewhere. Row-major f32, v = row / size.
+pub fn shadow_depth_at(uv: [f32; 2]) -> f32 {
+    let dx = uv[0] - 0.5;
+    let dy = uv[1] - 0.5;
+    if dx * dx + dy * dy < 0.22 * 0.22 {
+        SHADOW_OCCLUDER_DEPTH
+    } else {
+        1.0
+    }
+}
+
+pub fn shadow_depth_bytes() -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in 0..SHADOW_SIZE {
+        for x in 0..SHADOW_SIZE {
+            let uv = [
+                (x as f32 + 0.5) / SHADOW_SIZE as f32,
+                (y as f32 + 0.5) / SHADOW_SIZE as f32,
+            ];
+            let bits = shadow_depth_at(uv).to_bits();
+            out.push((bits & 0xff) as u8);
+            out.push(((bits >> 8) & 0xff) as u8);
+            out.push(((bits >> 16) & 0xff) as u8);
+            out.push(((bits >> 24) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+// CPU PCF mirror of the GLSL taps: nearest texel per
+// tap (the probe binds a nearest comparison sampler),
+// compare receiver depth-bias <= stored depth.
+pub fn pcf_cpu(uv: [f32; 2], depth: f32) -> f32 {
+    let texel = SHADOW_PARAMS[0];
+    let biased = depth - SHADOW_PARAMS[1];
+    let mut sum = 0.0f32;
+    for dy in -1..=1i32 {
+        for dx in -1..=1i32 {
+            let tap = [
+                uv[0] + dx as f32 * texel,
+                uv[1] + dy as f32 * texel,
+            ];
+            // Nearest texel centre, clamp to edge.
+            let tx = clamp01(tap[0]);
+            let ty = clamp01(tap[1]);
+            let centre = [
+                ((tx * SHADOW_SIZE as f32) as usize)
+                    .min(SHADOW_SIZE - 1) as f32
+                    / SHADOW_SIZE as f32
+                    + 0.5 / SHADOW_SIZE as f32,
+                ((ty * SHADOW_SIZE as f32) as usize)
+                    .min(SHADOW_SIZE - 1) as f32
+                    / SHADOW_SIZE as f32
+                    + 0.5 / SHADOW_SIZE as f32,
+            ];
+            if biased <= shadow_depth_at(centre) {
+                sum += 1.0;
+            }
+        }
+    }
+    sum / 9.0
+}
+
+// CPU nearest sample of a generated RGBA texture.
+fn sample_rgba(
+    tex: &[u8],
+    size: usize,
+    uv: [f32; 2],
+) -> [f32; 3] {
+    let x = ((clamp01(uv[0]) * size as f32) as usize)
+        .min(size - 1);
+    let y = ((clamp01(uv[1]) * size as f32) as usize)
+        .min(size - 1);
+    let at = (y * size + x) * 4;
+    [
+        tex[at] as f32 / 255.0,
+        tex[at + 1] as f32 / 255.0,
+        tex[at + 2] as f32 / 255.0,
+    ]
+}
+
+// ---- bloom extract emission (shader side) ----
+// Bloom was reported missing alongside reflect. The
+// bloom pass/blur/composite belongs to line 6
+// (hb_eevee_post); this crate owns the shader-side
+// extract term: soft-knee threshold of a scene colour
+// texture, emitted + lowered here and drawn by the
+// probe on a generated bright-blob texture (synthetic
+// input, NOT a scene bloom pass; ledger residual).
+
+pub const BLOOM_THRESHOLD: f32 = 0.6;
+pub const BLOOM_KNEE: f32 = 0.2;
+pub const BLOOM_INTENSITY: f32 = 1.0;
+
+pub fn emit_bloom_extract_fragment() -> String {
+    String::from(
+        "// hb_eevee_shader bloom extract fragment\n\
+         #version 450\n\
+         layout(location = 1) in vec3 vWorldPos;\n\
+         layout(location = 0) out vec4 fragColor;\n\
+         layout(set = 0, binding = 1) uniform \
+         sampler2D sceneColor;\n\
+         uniform float bloomThreshold;\n\
+         uniform float bloomKnee;\n\
+         uniform float bloomIntensity;\n\
+         void main() {\n\
+         \x20   vec2 uv = vec2(vWorldPos.x * 0.25 + 0.5, \
+         vWorldPos.y * 0.3333333 + 0.5);\n\
+         \x20   vec3 c = texture(sceneColor, \
+         clamp(uv, vec2(0.0), vec2(1.0))).rgb;\n\
+         \x20   float lum = max(max(c.r, c.g), c.b);\n\
+         \x20   float soft = clamp(lum - bloomThreshold + \
+         bloomKnee, 0.0, 2.0 * bloomKnee);\n\
+         \x20   soft = soft * soft / \
+         (4.0 * bloomKnee + 0.001);\n\
+         \x20   float contrib = max(soft, \
+         lum - bloomThreshold) / max(lum, 0.001);\n\
+         \x20   fragColor = vec4(c * contrib * \
+         bloomIntensity, 1.0);\n\
+         }\n",
+    )
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BloomLowered {
+    pub words: Vec<u32>,
+    pub instructions: usize,
+    pub uniform_block_size: u32,
+    pub uniform_bytes: Vec<u8>,
+}
+
+pub fn lower_bloom_extract() -> Result<BloomLowered, String> {
+    let source = emit_bloom_extract_fragment();
+    let lowered = hb_pc_spirv::lower_glsl_subset(
+        source.as_str(),
+        hb_pc_spirv::ShaderStage::Fragment,
+    )
+    .map_err(|e| e.message)?;
+    let info = hb_pc_spirv::validate_module(&lowered.words[..])
+        .map_err(|e| e.message)?;
+    if lowered.inputs != 1
+        || lowered.outputs != 1
+        || lowered.uniform_blocks.len() != 1
+        || lowered.samplers.len() != 1
+        || lowered.samplers[0].name != "sceneColor"
+        || lowered.samplers[0].binding != 1
+        || !lowered.samplers[0].used
+    {
+        return Err(String::from("bloom interface drift"));
+    }
+    let block = &lowered.uniform_blocks[0];
+    let mut bytes = vec![0u8; block.size as usize];
+    for m in &block.members {
+        let value = match m.name.as_str() {
+            "bloomThreshold" => BLOOM_THRESHOLD,
+            "bloomKnee" => BLOOM_KNEE,
+            "bloomIntensity" => BLOOM_INTENSITY,
+            _ => {
+                return Err(format!(
+                    "bloom unknown uniform {}",
+                    m.name
+                ))
+            }
+        };
+        let bits = value.to_bits();
+        let at = m.offset as usize;
+        bytes[at] = (bits & 0xff) as u8;
+        bytes[at + 1] = ((bits >> 8) & 0xff) as u8;
+        bytes[at + 2] = ((bits >> 16) & 0xff) as u8;
+        bytes[at + 3] = ((bits >> 24) & 0xff) as u8;
+    }
+    Ok(BloomLowered {
+        words: lowered.words,
+        instructions: info.instruction_count,
+        uniform_block_size: block.size,
+        uniform_bytes: bytes,
+    })
+}
+
+// CPU mirror of the extract term.
+pub fn bloom_extract_cpu(c: [f32; 3]) -> [f32; 3] {
+    let lum = c[0].max(c[1]).max(c[2]);
+    let soft = (lum - BLOOM_THRESHOLD + BLOOM_KNEE)
+        .clamp(0.0, 2.0 * BLOOM_KNEE);
+    let soft = soft * soft / (4.0 * BLOOM_KNEE + 0.001);
+    let contrib =
+        soft.max(lum - BLOOM_THRESHOLD) / lum.max(0.001);
+    [
+        c[0] * contrib * BLOOM_INTENSITY,
+        c[1] * contrib * BLOOM_INTENSITY,
+        c[2] * contrib * BLOOM_INTENSITY,
+    ]
+}
+
+// ---- selftest: CPU analytic reference ----
+
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+
+    // Octa encode/decode round-trip incl. the folded
+    // hemisphere (z < 0) and axis directions.
+    for dir in [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        normalize([0.4, -0.3, 0.85]),
+        normalize([-0.6, 0.2, -0.75]),
+        normalize([0.1, 0.9, -0.2]),
+    ] {
+        let back = octa_decode(octa_encode(dir));
+        for i in 0..3 {
+            if !near(back[i], dir[i], 0.001) {
+                return Err("octa round-trip");
+            }
+        }
+    }
+    n += 1;
+
+    // Env atlas CPU sample at a direction matches the
+    // analytic env_color (quantisation + texel size).
+    let env = env_atlas_rgba();
+    if env.len() != ENV_SIZE * ENV_SIZE * 4 {
+        return Err("env atlas size");
+    }
+    for dir in [
+        normalize([0.2, 0.1, 0.97]),
+        normalize([-0.8, 0.3, 0.2]),
+        normalize([0.5, -0.5, -0.7]),
+    ] {
+        let got = sample_rgba(&env, ENV_SIZE, octa_encode(dir));
+        let want = env_color(dir);
+        for i in 0..3 {
+            if !near(got[i], want[i], 0.03) {
+                return Err("env atlas cpu sample");
+            }
+        }
+    }
+    n += 1;
+
+    // Planar uv of stage corners/centre + CPU sample
+    // of the softbox blobs (left cool: g > r; right
+    // warm: r > g; centre dark between blobs).
+    if planar_uv([0.0, 0.0, 0.5]) != [0.5, 0.5]
+        || !near(planar_uv([-2.0, -1.5, 0.5])[0], 0.0, 0.001)
+        || !near(planar_uv([2.0, 1.5, 0.5])[1], 1.0, 0.001)
+    {
+        return Err("planar uv");
+    }
+    let planar = planar_rgba();
+    let left = sample_rgba(&planar, PLANAR_SIZE, [0.30, 0.62]);
+    let right =
+        sample_rgba(&planar, PLANAR_SIZE, [0.72, 0.58]);
+    let centre =
+        sample_rgba(&planar, PLANAR_SIZE, [0.5, 0.2]);
+    if !(left[1] > left[0] && right[0] > right[1]
+        && centre[0] < 0.25)
+    {
+        return Err("planar cpu sample");
+    }
+    n += 1;
+
+    // Shadow coord + PCF: stage centre receiver is
+    // fully shadowed, stage corner fully lit, disc
+    // edge partially (PCF gradient, strictly between),
+    // and a receiver in front of the occluder is lit
+    // even at centre (depth compare, not a mask).
+    let c = shadow_coord([0.0, 0.0, 0.5]);
+    if c[0] != 0.5 || c[1] != 0.5 || !near(c[2], 0.45, 0.001) {
+        return Err("shadow coord centre");
+    }
+    if pcf_cpu([c[0], c[1]], c[2]) != 0.0 {
+        return Err("pcf centre shadowed");
+    }
+    let corner = shadow_coord([-2.0, -1.5, 0.5]);
+    if pcf_cpu([corner[0], corner[1]], corner[2]) != 1.0 {
+        return Err("pcf corner lit");
+    }
+    let edge = pcf_cpu([0.5 + 0.22, 0.5], 0.45);
+    if !(edge > 0.0 && edge < 1.0) {
+        return Err("pcf edge partial");
+    }
+    if pcf_cpu([0.5, 0.5], 0.20) != 1.0 {
+        return Err("pcf front receiver lit");
+    }
+    if shadow_depth_bytes().len()
+        != SHADOW_SIZE * SHADOW_SIZE * 4
+    {
+        return Err("shadow depth size");
+    }
+    n += 1;
+
+    // Interface accounting: counts + decl names move
+    // with the bits; no bits = empty prelude/decls.
+    if channel_count(CHANNEL_BITS) != 3
+        || uniform_count(CHANNEL_BITS) != 5
+        || !sampler_decls(0).is_empty()
+        || !uniform_decls(0).is_empty()
+        || !prelude_glsl(0, "baseColor").is_empty()
+    {
+        return Err("channel accounting empty");
+    }
+    let all = sampler_decls(CHANNEL_BITS);
+    for name in
+        ["envAtlas", "planarReflection", "shadowMap"]
+    {
+        if !contains(all.as_str(), name) {
+            return Err("channel sampler decls");
+        }
+    }
+    let pre = prelude_glsl(CHANNEL_BITS, "baseColor");
+    for needle in [
+        "textureLod(envAtlas",
+        "texture(planarReflection",
+        "texture(shadowMap",
+        "shadowSum / 9.0",
+    ] {
+        if !contains(pre.as_str(), needle) {
+            return Err("channel prelude terms");
+        }
+    }
+    // Nine PCF taps exactly.
+    if count_occurrences(pre.as_str(), "texture(shadowMap")
+        != 9
+    {
+        return Err("pcf nine taps");
+    }
+    n += 1;
+
+    // Bloom extract: CPU mirror (below knee = black,
+    // bright passes most of its colour, monotonic in
+    // luminance) + emission lowers through the gate.
+    if bloom_extract_cpu([0.2, 0.25, 0.3]) != [0.0, 0.0, 0.0]
+    {
+        return Err("bloom dark extracted");
+    }
+    let bright = bloom_extract_cpu([1.0, 0.9, 0.8]);
+    if !(bright[0] > 0.35 && bright[0] < 0.45
+        && bright[0] > bright[1] && bright[1] > bright[2])
+    {
+        return Err("bloom bright extract");
+    }
+    let mid = bloom_extract_cpu([0.65, 0.65, 0.65])[0];
+    if !(mid > 0.0 && mid < bright[0]) {
+        return Err("bloom monotonic");
+    }
+    let bloom = lower_bloom_extract()
+        .map_err(|_| "bloom lower")?;
+    if bloom.words.is_empty()
+        || bloom.uniform_bytes.len()
+            != bloom.uniform_block_size as usize
+    {
+        return Err("bloom lowered shape");
+    }
+    n += 1;
+
+    Ok(n)
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    count_occurrences(haystack, needle) > 0
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    let h = haystack.as_bytes();
+    let nd = needle.as_bytes();
+    if nd.is_empty() || nd.len() > h.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + nd.len() <= h.len() {
+        let mut j = 0usize;
+        let mut same = true;
+        while j < nd.len() {
+            if h[i + j] != nd[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            count += 1;
+            i += nd.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}

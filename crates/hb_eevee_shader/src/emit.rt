@@ -21,17 +21,20 @@
 //     emitting a lit fragment for them would be a
 //     stand-in, so they fail by name.
 //   - one directional light, Blinn-Phong specular,
-//     no shadows/probes/textures/closure evaluation.
-//     Implemented closure bits: diffuse/glossy lit,
-//     emission, transparent, coat (second specular
-//     lobe), and emission-only unlit (no diffuse/
-//     glossy: flat emissionColor, the welcome
-//     sparkle/glow/backdrop/world-background shape).
+//     no closure evaluation. Implemented closure
+//     bits: diffuse/glossy lit, emission, transparent,
+//     coat (second specular lobe), and emission-only
+//     unlit (no diffuse/glossy: flat emissionColor,
+//     the welcome sparkle/glow/backdrop/world shape).
 //     FEATURE_VERTEX_COLOR widens the interface with
 //     a vColor input modulating diffuse (welcome
-//     body). Every other closure/feature bit is loud
-//     UnsupportedClosure/UnsupportedFeature, never
-//     silently dropped from the emitted terms.
+//     body). FEATURE_ENV_ATLAS / FEATURE_PLANAR /
+//     FEATURE_SHADOW_PCF add the crate::channels
+//     sampling terms (octahedral envAtlas, planar
+//     reflection, shadow-map PCF; sampler + uniforms
+//     per channel, lit only). Every other closure/
+//     feature bit is loud UnsupportedClosure/
+//     UnsupportedFeature, never silently dropped.
 //
 // Lowering is wired in-crate: tools/build.ml gives
 // this crate the hb_pc_spirv dependency, and
@@ -47,11 +50,14 @@
 // Eevee pass running: no frame, no preview, bob
 // traced remains the sole acceptance truth.
 
+use crate::channels;
 use crate::variant::{
     select_variant, ShaderOptions, VariantError,
     CLOSURE_COAT, CLOSURE_DIFFUSE, CLOSURE_EMISSION,
     CLOSURE_GLOSSY, CLOSURE_TRANSPARENT,
-    FEATURE_VERTEX_COLOR, PASS_FORWARD,
+    FEATURE_ENV_ATLAS, FEATURE_PLANAR,
+    FEATURE_SHADOW_PCF, FEATURE_VERTEX_COLOR,
+    PASS_FORWARD,
 };
 
 // Closure bits this emission really implements.
@@ -125,6 +131,9 @@ pub struct EmittedFragment {
     pub uniforms: usize,
     pub inputs: usize,
     pub outputs: usize,
+    // Channel samplers declared (envAtlas/planar/
+    // shadow, bindings 1..3); 0 without channel bits.
+    pub samplers: usize,
 }
 
 // Deterministic emission: same options, same bytes.
@@ -143,7 +152,10 @@ pub fn emit_lit_fragment(
             options.closure_mask,
         ));
     }
-    if options.features & !FEATURE_VERTEX_COLOR != 0 {
+    if options.features
+        & !(FEATURE_VERTEX_COLOR | channels::CHANNEL_BITS)
+        != 0
+    {
         return Err(EmitError::UnsupportedFeature(
             options.features,
         ));
@@ -166,6 +178,15 @@ pub fn emit_lit_fragment(
         ));
     }
     if !lit && vertex_color {
+        return Err(EmitError::UnsupportedFeature(
+            options.features,
+        ));
+    }
+    // Channels sample against a lit surface (normal/
+    // view/albedo); on the unlit shape they are loud,
+    // never silently dropped.
+    if !lit && options.features & channels::CHANNEL_BITS != 0
+    {
         return Err(EmitError::UnsupportedFeature(
             options.features,
         ));
@@ -201,6 +222,7 @@ pub fn emit_lit_fragment(
             uniforms: 1,
             inputs: 0,
             outputs: 1,
+            samplers: 0,
         });
     }
     s.push_str("layout(location = 0) in vec3 vNormal;\n");
@@ -234,6 +256,11 @@ pub fn emit_lit_fragment(
         s.push_str("uniform float coatRoughness;\n");
         uniforms += 2;
     }
+    // Channel samplers + uniforms (empty without the
+    // bits, so base emission bytes are unchanged).
+    s.push_str(channels::sampler_decls(options.features).as_str());
+    s.push_str(channels::uniform_decls(options.features).as_str());
+    uniforms += channels::uniform_count(options.features);
     s.push_str("void main() {\n");
     // albedo line only when vertex colour widens the
     // shape, so the pre-welcome variants keep their
@@ -280,22 +307,54 @@ pub fn emit_lit_fragment(
              1.0);\n",
         );
     }
+    // Channel prelude (envTerm/planarTerm/shadowFactor;
+    // empty without channel bits).
+    s.push_str(
+        channels::prelude_glsl(options.features, albedo)
+            .as_str(),
+    );
+    let shadow = options.features & FEATURE_SHADOW_PCF != 0;
+    let direct = if shadow {
+        " * mix(1.0, shadowFactor, shadowParams.z)"
+    } else {
+        ""
+    };
     s.push_str(
         format!("    vec3 color = ambientColor * {}\n", albedo).as_str(),
     );
-    s.push_str("        + diffuse * lightColor * ndl\n");
     s.push_str(
-        "        + specColor * lightColor * spec * ndl",
+        format!(
+            "        + diffuse * lightColor * ndl{}\n",
+            direct
+        )
+        .as_str(),
+    );
+    s.push_str(
+        format!(
+            "        + specColor * lightColor * spec * ndl{}",
+            direct
+        )
+        .as_str(),
     );
     if coat {
         s.push_str(
-            "\n        + lightColor * coatSpec * ndl",
+            format!(
+                "\n        + lightColor * coatSpec * ndl{}",
+                direct
+            )
+            .as_str(),
         );
     }
     if emission {
         s.push_str("\n        + emissionColor");
     }
     s.push_str(";\n");
+    if options.features & FEATURE_ENV_ATLAS != 0 {
+        s.push_str("    color += envTerm;\n");
+    }
+    if options.features & FEATURE_PLANAR != 0 {
+        s.push_str("    color += planarTerm;\n");
+    }
     if transparent {
         s.push_str(
             "    fragColor = vec4(color, \
@@ -312,6 +371,7 @@ pub fn emit_lit_fragment(
         uniforms,
         inputs,
         outputs: 1,
+        samplers: channels::channel_count(options.features),
     })
 }
 
@@ -322,6 +382,79 @@ pub struct UniformMember {
     pub name: String,
     pub offset: u32,
     pub size: u32,
+}
+
+// One lowered channel sampler's descriptor placement
+// (from hb_pc_spirv, cross-checked against emission).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct SamplerInfo {
+    pub name: String,
+    pub type_name: String,
+    pub set: u32,
+    pub binding: u32,
+    pub used: bool,
+}
+
+// Expected (name, type, binding) per channel bit, in
+// declaration order; the strict gate holds lowering
+// to exactly this interface.
+pub fn expected_samplers(
+    features: u32,
+) -> Vec<(&'static str, &'static str, u32)> {
+    let mut out = Vec::new();
+    if features & FEATURE_ENV_ATLAS != 0 {
+        out.push(("envAtlas", "sampler2D", 1));
+    }
+    if features & FEATURE_PLANAR != 0 {
+        out.push(("planarReflection", "sampler2D", 2));
+    }
+    if features & FEATURE_SHADOW_PCF != 0 {
+        out.push(("shadowMap", "sampler2DShadow", 3));
+    }
+    out
+}
+
+pub fn check_samplers(
+    features: u32,
+    lowered: &[hb_pc_spirv::glsl_sampler::SamplerBinding],
+) -> Result<Vec<SamplerInfo>, String> {
+    let expected = expected_samplers(features);
+    if lowered.len() != expected.len() {
+        return Err(format!(
+            "sampler count drift: lowered {} vs emitted {}",
+            lowered.len(),
+            expected.len()
+        ));
+    }
+    let mut out = Vec::new();
+    for (got, want) in lowered.iter().zip(expected.iter()) {
+        if got.name != want.0
+            || got.type_name != want.1
+            || got.set != 0
+            || got.binding != want.2
+            || !got.used
+            || got.auto_binding
+        {
+            return Err(format!(
+                "sampler drift: {} {} set {} binding {} \
+                 used {} auto {}",
+                got.name,
+                got.type_name,
+                got.set,
+                got.binding,
+                got.used,
+                got.auto_binding
+            ));
+        }
+        out.push(SamplerInfo {
+            name: got.name.clone(),
+            type_name: got.type_name.clone(),
+            set: got.set,
+            binding: got.binding,
+            used: got.used,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Drop, Clone, Debug, PartialEq)]
@@ -346,6 +479,9 @@ pub struct LoweredFragment {
     pub uniform_binding: u32,
     pub uniform_block_size: u32,
     pub uniform_members: Vec<UniformMember>,
+    // Channel samplers from the lowering (bindings
+    // 1..3, all used); empty without channel bits.
+    pub sampler_infos: Vec<SamplerInfo>,
 }
 
 // The lowering door, wired in-crate through the
@@ -366,12 +502,15 @@ pub fn lower_lit_fragment(
     .map_err(|e| EmitError::LoweringFailed(e.message))?;
     let info = hb_pc_spirv::validate_module(&lowered.words[..])
         .map_err(|e| EmitError::LoweringFailed(e.message))?;
+    let sampler_infos =
+        check_samplers(options.features, &lowered.samplers[..])
+            .map_err(EmitError::LoweringFailed)?;
     if info.word_count != lowered.words.len()
         || lowered.inputs != emitted.inputs
         || lowered.outputs != emitted.outputs
         || lowered.auto_locations != 0
         || lowered.uniform_blocks.len() != 1
-        || !lowered.samplers.is_empty()
+        || lowered.samplers.len() != emitted.samplers
         || info.entry_points.len() != 1
         || info.entry_points[0].1 != "main"
     {
@@ -414,6 +553,7 @@ pub fn lower_lit_fragment(
                 size: m.size,
             })
             .collect(),
+        sampler_infos,
     })
 }
 
@@ -627,6 +767,88 @@ pub fn selftest() -> Result<usize, &'static str> {
             ..
         })) => {}
         _ => return Err("lower missing surfaces"),
+    }
+    n += 1;
+
+    // Channels: each bit singly and all three widen
+    // the interface (samplers 1/1/1/3, uniforms
+    // +1/+2/+2/+5), move the key, really sample in
+    // the emitted text, and lower through the strict
+    // gate with sampler bindings 1..3 used.
+    for (bit, samplers, uniforms, needle) in [
+        (
+            FEATURE_ENV_ATLAS,
+            1usize,
+            8usize,
+            "textureLod(envAtlas",
+        ),
+        (
+            FEATURE_PLANAR,
+            1,
+            9,
+            "texture(planarReflection",
+        ),
+        (
+            FEATURE_SHADOW_PCF,
+            1,
+            9,
+            "texture(shadowMap",
+        ),
+        (
+            channels::CHANNEL_BITS,
+            3,
+            12,
+            "shadowSum / 9.0",
+        ),
+    ] {
+        let mut o = forward(CLOSURE_DIFFUSE | CLOSURE_GLOSSY);
+        o.features = bit;
+        let emitted =
+            emit_lit_fragment(o).map_err(|_| "channel emit")?;
+        if emitted.samplers != samplers
+            || emitted.uniforms != uniforms
+            || emitted.key == base.key
+            || !contains(emitted.source.as_str(), needle)
+        {
+            return Err("channel emit shape");
+        }
+        let lowered =
+            lower_lit_fragment(o).map_err(|_| "channel lower")?;
+        if lowered.samplers != samplers
+            || lowered.sampler_infos.len() != samplers
+            || lowered.uniforms != uniforms
+            || lowered.words == lower_lit_fragment(forward(
+                CLOSURE_DIFFUSE | CLOSURE_GLOSSY,
+            ))
+            .map_err(|_| "base relower")?
+            .words
+        {
+            return Err("channel lower shape");
+        }
+        for info in &lowered.sampler_infos {
+            if !info.used || info.set != 0 {
+                return Err("channel sampler used");
+            }
+        }
+    }
+    n += 1;
+
+    // Channel negative probes: unlit + channel and
+    // displacement stay loud UnsupportedFeature.
+    let mut o = forward(CLOSURE_EMISSION);
+    o.features = FEATURE_ENV_ATLAS;
+    if emit_lit_fragment(o)
+        != Err(EmitError::UnsupportedFeature(
+            FEATURE_ENV_ATLAS,
+        ))
+    {
+        return Err("unlit channel loud");
+    }
+    let mut o = forward(CLOSURE_DIFFUSE);
+    o.features = crate::variant::FEATURE_DISPLACEMENT;
+    match emit_lit_fragment(o) {
+        Err(EmitError::UnsupportedFeature(_)) => {}
+        _ => return Err("displacement still loud"),
     }
     n += 1;
 
