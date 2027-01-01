@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 128 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 134 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -650,6 +650,50 @@ streak +12.9, mid halo -15.0/-19.6, SH spatial
 variation (volume probe), mix-to-SH specular,
 sunlight extraction, volume bake blocked;
 frames build/ only, bob traced sole acceptance.
+
+## Env-spec fresnel round (line 4)
+
+Diagnosis: baseline exact (selftest 133, welcome
+21, reflect+bloom zone 40.76 vs bob traced 39.59,
+planar +17.36, env +5.00); centre x300-450 floor
+band -16.4 byte lum, body-top -28.1, body env
+contribution only +3.1 there. The body env-spec
+weight was a constant (F0 0.04 + clearcoat x 0.10,
+x ENV_I = 0.025) head-on and at the silhouette
+alike -- no grazing reflection on the body rim/top
+edge or their planar-capture mirror. Landed
+src/env_spec.rt: roughness-aware Schlick
+F = F0 + (max(1 - rough, F0) - F0) (1 - ndv)^5
+(prefiltered atlas already spreads the lobe, so
+the grazing cap is 1 - rough, not 1), head-on
+identical to the old constant, roughness 1 never
+above F0, body grazing 0.75 x ENV_I = 0.1875
+(7.5x head-on); CPU + GLSL single source, main /
+planar capture / cubemap captures share the raster
+shader, emitter gate unchanged, Eevee GPL nothing
+copied. Measured (SwiftShader software Vulkan, not
+real GPU, 854x480): reflect+bloom zone 40.76 ->
+40.80 vs bob 39.59 (small zone regression
+registered; the term lands on body/centre, not the
+already-over left streak, which is unchanged
++12.9), on 40.16 -> 40.20, planar +17.36 ->
++17.38, env +5.00 -> +5.04, interaction +3.98,
+p999 gap +37.9, reflection plainly visible,
+planar-off none (side-by-side visual check);
+env-off 35.16 / both-off 21.76 byte-identical to
+baseline (isolation), composite max byte delta
++24 at the rim; centre -16.4 -> -16.3, x450-600
+-4.9 -> -4.7, body-top -28.1 -> -27.7, full
+57.69 -> 57.72 vs bob 70.40. Selftest 133 -> 134,
+welcome 21, gpu_probe 6 green. Negative probes:
+constant-cap regression trips selftest (env spec
+fresnel), bad ICD BLOCKED exit 3, frame mtime
+unchanged. Residual: centre -16.3 (body direct/
+gradient calibration), body-top -27.7, left streak
++12.9, right-mid halo -15.8, SH spatial variation /
+mix-to-SH specular / volume bake blocked, real GPU
+unverified; frames build/ only, bob traced sole
+acceptance.
 
 ## Loud blocked / residuals
 
