@@ -1,12 +1,15 @@
 // Anamorphic bloom execution (line6): anisotropic
-// mip pyramid producing a horizontal streak, own
-// form from the public mip-bloom algorithm family
-// (upstream GPL not copied, one line or otherwise).
+// mip pyramid producing a horizontal streak (or a
+// vertical streak with vertical=true, the exact
+// transpose), own form from the public mip-bloom
+// algorithm family (upstream GPL not copied, one
+// line or otherwise).
 //
-// Mechanism: the pyramid halves width every level
-// but halves height only every `stretch`-th level
-// (level l is isotropic iff l % stretch == 0, else
-// horizontal-only Karis downsample). Progressive
+// Mechanism: the pyramid halves the streak axis
+// every level but halves the cross axis only every
+// `stretch`-th level (level l is isotropic iff
+// l % stretch == 0, else single-axis Karis
+// downsample along the streak). Progressive
 // tent accumulation mirrors gpu_bloom, except the
 // tent radius per axis follows the upsample ratio
 // of that axis (r = clamp(2*(dst/src - 1), 0, 1)): a
@@ -45,9 +48,15 @@ pub struct AnamorphicParams {
     pub intensity: f64,
     pub scatter: f64,
     pub levels: u32,
-    /// Height halves every stretch-th level;
+    /// Cross axis halves every stretch-th level;
     /// 1 = isotropic bloom, 4 = strong streak.
     pub stretch: u32,
+    /// Streak axis: false = horizontal streak
+    /// (width halves every level), true = vertical
+    /// streak (height halves every level, width is
+    /// the cross axis). Exact transpose, same DC
+    /// gain; previously loud-rejected as unimplemented.
+    pub vertical: bool,
 }
 
 impl AnamorphicParams {
@@ -72,21 +81,21 @@ impl AnamorphicParams {
         if self.stretch == 0 || self.stretch > 8 {
             return Err(post_err(
                 "hb_eevee_post: anamorphic stretch \
-                 must be 1..=8 (0/vertical streak \
-                 loud, not silently flipped)"));
+                 must be 1..=8 (vertical streak is \
+                 the vertical flag, not stretch 0)"));
         }
         Ok(())
     }
 }
 
 /// One pyramid level: dims after downsampling into
-/// it, and whether that step was horizontal-only
-/// (height preserved) vs isotropic.
+/// it, and whether that step was single-axis along
+/// the streak (cross axis preserved) vs isotropic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnamorphicLevel {
     pub width: u32,
     pub height: u32,
-    pub horizontal: bool,
+    pub aniso: bool,
 }
 
 /// Level plan, same stopping rule as
@@ -108,31 +117,45 @@ pub fn anamorphic_level_plan(
     let (mut w, mut h) = (width, height);
     let mut lvl = 1u32;
     while lvl <= params.levels {
-        let horizontal = lvl % params.stretch != 0;
-        let nw = (w + 1) / 2;
-        let nh = if horizontal { h } else { (h + 1) / 2 };
+        let aniso = lvl % params.stretch != 0;
+        // Streak axis halves every level; cross axis
+        // halves only on isotropic steps.
+        let nw = if params.vertical && aniso {
+            w
+        } else {
+            (w + 1) / 2
+        };
+        let nh = if !params.vertical && aniso {
+            h
+        } else {
+            (h + 1) / 2
+        };
         if nw < 4 || nh < 4 {
             break;
         }
         plan.push(AnamorphicLevel {
             width: nw,
             height: nh,
-            horizontal,
+            aniso,
         });
         w = nw;
         h = nh;
         lvl += 1;
     }
     if plan.is_empty() {
-        let horizontal = 1 % params.stretch != 0;
+        let aniso = 1 % params.stretch != 0;
         plan.push(AnamorphicLevel {
-            width: (width + 1) / 2,
-            height: if horizontal {
+            width: if params.vertical && aniso {
+                width
+            } else {
+                (width + 1) / 2
+            },
+            height: if !params.vertical && aniso {
                 height
             } else {
                 (height + 1) / 2
             },
-            horizontal,
+            aniso,
         });
     }
     Ok(plan)
@@ -308,6 +331,52 @@ fn downsample_h_cpu(
     Ok(out)
 }
 
+/// Vertical-only Karis downsample (CPU mirror of
+/// bloom GLSL mode 4): exact transpose of
+/// downsample_h_cpu -- height halves, width and
+/// the horizontal profile pass through untouched.
+/// Two overlapping vertical pairs over the 4-texel
+/// footprint, Karis-weighted like the horizontal
+/// step, so a lone HDR texel is still firefly-
+/// suppressed along the streak.
+fn downsample_v_cpu(
+    src: &Image,
+    params: AnamorphicParams,
+    prefilter: bool,
+) -> PostResult<Image> {
+    let lh = (src.height + 1) / 2;
+    let mut out = Image::new(src.width, lh)?;
+    let mut y = 0u32;
+    while y < lh {
+        let mut x = 0u32;
+        while x < src.width {
+            let sy = (y * 2) as i32;
+            let mut groups = [[0.0; 3]; 2];
+            let origins = [sy - 1, sy + 1];
+            let mut gi = 0usize;
+            while gi < 2 {
+                let oy = origins[gi];
+                let a = admitted(
+                    fetch(src, x as i32, oy),
+                    params, prefilter);
+                let b = admitted(
+                    fetch(src, x as i32, oy + 1),
+                    params, prefilter);
+                groups[gi] = [
+                    (a[0] + b[0]) * 0.5,
+                    (a[1] + b[1]) * 0.5,
+                    (a[2] + b[2]) * 0.5,
+                ];
+                gi += 1;
+            }
+            out.set(x, y, karis_mix(&groups));
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(out)
+}
+
 /// Anisotropic tent upsample-add (CPU mirror of
 /// bloom GLSL mode 2 with per-axis radius): glow =
 /// weight * tent(src; rx, ry), composited per
@@ -411,7 +480,9 @@ pub fn execute_anamorphic_cpu(
         } else {
             &mips[lvl - 1]
         };
-        let mip = if plan[lvl].horizontal {
+        let mip = if plan[lvl].aniso && params.vertical {
+            downsample_v_cpu(src, params, lvl == 0)?
+        } else if plan[lvl].aniso {
             downsample_h_cpu(src, params, lvl == 0)?
         } else {
             downsample_iso_cpu(src, params, lvl == 0)?
@@ -565,7 +636,14 @@ fn probe_params(stretch: u32) -> AnamorphicParams {
         scatter: 0.7,
         levels: 6,
         stretch,
+        vertical: false,
     }
+}
+
+fn probe_params_v(stretch: u32) -> AnamorphicParams {
+    let mut p = probe_params(stretch);
+    p.vertical = true;
+    p
 }
 
 /// Disc source scene shared by CPU checks and the
@@ -622,25 +700,25 @@ pub fn run_anamorphic_checks() -> PostResult<usize> {
     n += check(
         p1.len() == 4
             && p1[0].width == 80 && p1[0].height == 45
-            && !p1[0].horizontal
+            && !p1[0].aniso
             && p1[3].width == 10 && p1[3].height == 6,
         "anamorphic stretch1 plan = isotropic")?;
     let p2 = anamorphic_level_plan(
         160, 90, probe_params(2))?;
     n += check(
         p2.len() == 5
-            && p2[0].horizontal && p2[0].height == 90
-            && !p2[1].horizontal && p2[1].height == 45
+            && p2[0].aniso && p2[0].height == 90
+            && !p2[1].aniso && p2[1].height == 45
             && p2[4].width == 5 && p2[4].height == 23,
         "anamorphic stretch2 plan alternates")?;
     let p4 = anamorphic_level_plan(
         160, 90, probe_params(4))?;
     n += check(
         p4.len() == 5
-            && p4[0].horizontal && p4[1].horizontal
-            && p4[2].horizontal && !p4[3].horizontal
+            && p4[0].aniso && p4[1].aniso
+            && p4[2].aniso && !p4[3].aniso
             && p4[3].width == 10 && p4[3].height == 45
-            && p4[4].horizontal && p4[4].height == 45,
+            && p4[4].aniso && p4[4].height == 45,
         "anamorphic stretch4 plan streaks")?;
     n += check(
         anamorphic_tent_radius(160, 80) == 1.0
@@ -766,5 +844,120 @@ pub fn run_anamorphic_checks() -> PostResult<usize> {
             && tail_asym < 0.02
             && asym < stats[2].glow_max * 0.15,
         "anamorphic streak centred, tail symmetric")?;
+    // ---- Vertical streak (formerly loud-rejected) ----
+    // Plan transposes: width preserved on aniso
+    // steps, height halves every level; stopping
+    // rule ends the 160x90 s4 pyramid at 80x6
+    // (next height 3 < 4).
+    let pv4 = anamorphic_level_plan(
+        160, 90, probe_params_v(4))?;
+    n += check(
+        pv4.len() == 4
+            && pv4[0].aniso && pv4[0].width == 160
+            && pv4[0].height == 45
+            && pv4[1].aniso && pv4[1].width == 160
+            && pv4[1].height == 23
+            && pv4[2].aniso && pv4[2].height == 12
+            && !pv4[3].aniso && pv4[3].width == 80
+            && pv4[3].height == 6,
+        "anamorphic vertical s4 plan transposes")?;
+    // Constant field: identical DC gain vertical
+    // (energy redistributed along y, not trimmed).
+    let mut vdc_ok = true;
+    let vstretches = [2u32, 4];
+    let mut vi = 0usize;
+    while vi < 2 {
+        let out = execute_anamorphic_cpu(
+            &flat, probe_params_v(vstretches[vi]),
+            BloomComposite::Additive)?;
+        let expect = crate::params::bloom_dc_gain(
+            0.45, 0.7, out.levels_used) * 2.0;
+        let st = anamorphic_stats(&out.glow);
+        if (st.glow_mean - expect).abs() > 1.0e-9
+            || (st.glow_max - expect).abs() > 1.0e-9
+        {
+            vdc_ok = false;
+        }
+        vi += 1;
+    }
+    n += check(
+        vdc_ok,
+        "anamorphic vertical DC gain exact s2/s4")?;
+    // Disc vertical streak: aspect inverts, extent
+    // tall and horizontally thin, glow non-zero,
+    // peak concentrates vs isotropic.
+    let vout2 = execute_anamorphic_cpu(
+        &scene, probe_params_v(2),
+        BloomComposite::Additive)?;
+    let vout4 = execute_anamorphic_cpu(
+        &scene, probe_params_v(4),
+        BloomComposite::Additive)?;
+    let vst2 = anamorphic_stats(&vout2.glow);
+    let vst4 = anamorphic_stats(&vout4.glow);
+    n += check(
+        vst4.glow_mean > 0.0 && vst4.glow_max > 1.0
+            && vst2.aspect < 0.45
+            && vst4.aspect < vst2.aspect
+            && vst4.aspect < 0.35
+            && vst4.extent_y > stats[0].extent_y
+            && vst4.extent_x < stats[0].extent_x
+            && vst4.glow_max > stats[0].glow_max,
+        "anamorphic vertical streak tall, thin, \
+         non-zero")?;
+    // Transpose metamorphic gate: vertical pyramid
+    // on the scene equals horizontal pyramid on the
+    // transposed scene, transposed back (plans,
+    // Karis groups and tent radii all transpose;
+    // only fp summation order may differ).
+    let mut tscene = Image::new(90, 160)?;
+    let mut ty = 0u32;
+    while ty < 90 {
+        let mut tx = 0u32;
+        while tx < 160 {
+            tscene.set(ty, tx, scene.get(tx, ty));
+            tx += 1;
+        }
+        ty += 1;
+    }
+    let th = execute_anamorphic_cpu(
+        &tscene, probe_params(4),
+        BloomComposite::Additive)?;
+    let mut tmae = 0.0;
+    let mut tmax = 0.0f64;
+    let mut yy = 0u32;
+    while yy < 90 {
+        let mut xx = 0u32;
+        while xx < 160 {
+            let a = vout4.glow.get(xx, yy);
+            let b = th.glow.get(yy, xx);
+            let mut ch = 0usize;
+            while ch < 3 {
+                let dd = (a[ch] - b[ch]).abs();
+                tmae += dd;
+                if dd > tmax {
+                    tmax = dd;
+                }
+                ch += 1;
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+    tmae /= (160.0 * 90.0 * 3.0);
+    n += check(
+        tmae < 1.0e-9 && tmax < 1.0e-9,
+        "anamorphic vertical = transposed \
+         horizontal exact")?;
+    // Negative probe: vertical intensity 0 exact.
+    let mut vzero_p = probe_params_v(4);
+    vzero_p.intensity = 0.0;
+    let vzero = execute_anamorphic_cpu(
+        &scene, vzero_p, BloomComposite::Additive)?;
+    let vzst = anamorphic_stats(&vzero.glow);
+    let vident = crate::image::mean_abs_error(
+        &vzero.image, &scene)?;
+    n += check(
+        vzst.glow_max == 0.0 && vident == 0.0,
+        "anamorphic vertical intensity 0 exact")?;
     Ok(n)
 }
