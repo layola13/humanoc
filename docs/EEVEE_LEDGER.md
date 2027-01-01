@@ -72,7 +72,13 @@
   全图积分 4π、源金字塔立体角加权、rough1
   lod spread 0→1.181、五带逐数不变、selftest
   90，见 EEVEE_SHADER_EXEC 末节），专家文档
-  快照刷新至 HEAD `487732f`。语义抄入
+  快照刷新至 HEAD `487732f`。后续轮：
+  sheen/clearcoat shader sampling 真接线
+  （消费线2 LUT 语义、本线 `lobelut` 自有求积
+  重积分 17×9 RGBA16F binding 5、env prelude
+  lobe 项 + 嵌套衰减、行绑定 lobeParams、
+  selftest 95、五带逐数不变 floor 权重 0，
+  见 EEVEE_SHADER_EXEC 末节）。语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
@@ -305,12 +311,12 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
-    sheen/clearcoat 本线 shader 采样接线 +
-    transmission LUT（线2 已在 material crate
-    重生成 sheen/clearcoat 方向反照率 LUT
-    `d003226` 并做 sheen 能量归一，本线未接
-    采样不代报；multi-scatter 补偿已真执行，
-    常数环境积分极限登记）、
+    transmission LUT（sheen/clearcoat 本线采样
+    接线已真执行：自有求积表 binding 5 +
+    env lobe 项，见 EEVEE_SHADER_EXEC 末节；
+    线2 表 `d003226`/`41dd607` 语义消费、
+    表值不抄；multi-scatter 补偿已真执行，
+    常数环境积分极限、split-sum V=N 登记）、
     planar pass 真渲染反射图、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有

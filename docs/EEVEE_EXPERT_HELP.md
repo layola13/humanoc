@@ -638,6 +638,19 @@ split-sum V=N 无视角 lobe 三者哪个是 envAtlas 精度
 瓶颈？给可测的误差探针设计（与 4096 样本参考
 convolve 对拍的预期量级）。
 
+**Q23（sheen/clearcoat env lobe）**：线8 本轮
+sheen/clearcoat sampling 真接线（自有求积
+17×9 RGBA16F binding 5、归一 sheen env E
+≤0.9804、coat E body 0.0719、嵌套衰减、
+selftest 95、五带不变 floor 权重 0）。
+uniform-env E 乘 envSample（反射向预滤波）
+对 sheen 这种宽 lobe 是否系统性错估？
+sheen 应否改走 diffuse SH/irradiance 而非
+反射向 envAtlas？给可测探针（常数环境 vs
+方向环境对拍量级）。transmission LUT、
+split-sum V=N 仍 blocked；pc 青光缺失保留
+登记待 eevee 正确后回修。
+
 ---
 
 ## 6. 约束（专家方案必须满足，否则无法落地）

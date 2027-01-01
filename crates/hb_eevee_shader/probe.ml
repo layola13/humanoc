@@ -1,8 +1,8 @@
-(* hb_eevee_shader probe (OCaml glue): rattle --unproved
-   + std .rti + selftest; SwiftShader (software Vulkan)
-   harness: module/link 7/7, corrupted rejection,
-   welcome/channel 5 bands, bloom. build/ only.
-   Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml *)
+(* hb_eevee_shader probe: rattle --unproved + std .rti
+   + selftest; SwiftShader (software Vulkan) harness:
+   module/link 7/7, corrupted rejection, welcome/
+   channel 5 bands, bloom. build/ only. Usage:
+   ocaml -I tools crates/hb_eevee_shader/probe.ml *)
 #load "unix.cma";;
 #use "rattle_std.ml";;
 let getenv_or k d = try Sys.getenv k with Not_found -> d
@@ -351,12 +351,10 @@ static Handle make_module(Handle dev, const uint32_t* words, size_t nwords,
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    /* argv: vert, 7 frag, frame vert, 5 frame frag,
-       5 uniform bin, frame ppm, 5 channel frag,
-       5 channel bin, env/planar/shadow/brdf-lut tex,
-       channel ppm, bloom frag, bloom bin, bloom ppm
-       (39). */
-    if (argc != 39) { fprintf(stderr, "usage: harness ... 39 args\n"); return 2; }
+    /* argv: vert, 7 frag, frame vert/frag/bin, ppm,
+       channel frag/bin, env/planar/shadow/brdf tex,
+       ppm, bloom frag/bin/ppm, lobe-lut tex (40). */
+    if (argc != 40) { fprintf(stderr, "usage: harness ... 40 args\n"); return 2; }
     struct AppInfo app = {0, NULL, "eevee-shader-gpu", 1,
                           "hb_eevee_shader", 1, (1u << 22)};
     struct InstanceCI ici = {1, NULL, 0, &app, 0, NULL, 0, NULL};
@@ -655,7 +653,7 @@ int main(int argc, char** argv) {
            planar/shadow at bindings 1..3, split-sum
            BRDF LUT RGBA16F 64x64 at binding 4. */
         queue_g = queue; cpool_g = cpool;
-        Handle tex_view[4], tex_sampler[4];
+        Handle tex_view[5], tex_sampler[5];
         make_texture(argv[31], 128, 128, 97, 1, 0, 5,
                      &tex_view[0], &tex_sampler[0]);
         make_texture(argv[32], 256, 256, 37, 1, 0, 1,
@@ -664,11 +662,13 @@ int main(int argc, char** argv) {
                      &tex_view[2], &tex_sampler[2]);
         make_texture(argv[34], 64, 64, 97, 1, 0, 1,
                      &tex_view[3], &tex_sampler[3]);
-        struct DescBinding cbind[5] = {
+        make_texture(argv[39], 17, 9, 97, 1, 0, 1,
+                     &tex_view[4], &tex_sampler[4]); /* lobe b5 */
+        struct DescBinding cbind[6] = {
             {0, 6, 1, 16, NULL}, {1, 1, 1, 16, NULL},
             {2, 1, 1, 16, NULL}, {3, 1, 1, 16, NULL},
-            {4, 1, 1, 16, NULL}};
-        struct DescLayoutCI cdslci = {32, NULL, 0, 5, cbind};
+            {4, 1, 1, 16, NULL}, {5, 1, 1, 16, NULL}};
+        struct DescLayoutCI cdslci = {32, NULL, 0, 6, cbind};
         Handle cdsl = NULL;
         r = vkCreateDescriptorSetLayout(dev, &cdslci, NULL, &cdsl);
         if (r != 0) { printf("FAIL channel dsl -> %d\n", r); return 1; }
@@ -676,7 +676,7 @@ int main(int argc, char** argv) {
         Handle clayout = NULL;
         r = vkCreatePipelineLayout(dev, &clci, NULL, &clayout);
         if (r != 0) { printf("FAIL channel layout -> %d\n", r); return 1; }
-        struct DescPoolSize cpsizes[2] = {{6, 6}, {1, 24}};
+        struct DescPoolSize cpsizes[2] = {{6, 6}, {1, 30}};
         struct DescPoolCI cdpci = {33, NULL, 0, 6, 2, cpsizes};
         Handle cpool2 = NULL;
         r = vkCreateDescriptorPool(dev, &cdpci, NULL, &cpool2);
@@ -695,7 +695,7 @@ int main(int argc, char** argv) {
             struct WriteDesc wd = {35, NULL, csets[i], 0, 0, 1, 6,
                 NULL, &dbi, NULL};
             vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
-            for (int t = 0; t < 4; t++) {
+            for (int t = 0; t < 5; t++) {
                 struct DescImageInfo dii = {tex_sampler[t],
                     tex_view[t], 5};
                 struct WriteDesc tw = {35, NULL, csets[i],
@@ -940,7 +940,7 @@ let variants = [
   "eevee-shader-gpu-bloom-extract.frag.spv";
   "eevee-shader-gpu-bloom-extract.uniform.bin";
   "eevee-shader-gpu-bloom.ppm";
-]
+  "eevee-shader-gpu-lobe-lut.rgba16f.bin" ]
 
 let () =
   ignore (Sys.command ("mkdir -p " ^ Filename.quote work_dir));

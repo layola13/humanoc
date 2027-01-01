@@ -414,3 +414,58 @@ LUT、planar pass、shadow atlas/tilemap/VSM、
 bloom RGBA8/no-HDR；bob traced 唯一验收。
 pc 青光缺失待 eevee 正确后回修，保留登记
 （见 EEVEE_EXPERT_HELP §6.8）。
+
+## sheen/clearcoat shader sampling 真接线（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：消费线2 LUT 语义（`d003226` 重生成、
+`41dd607` 纹理绑定）——E(mu, roughness) 方向
+反照率、17×9 网格 mu=(i/16)²/rough=(j/8)²、
+sqrt 坐标双线性、Charlie sheen 原始 lobe 掠射
+E>1 故执行层带 1/max(1.02E,1) 归一、clearcoat
+GGX F0=0.04 高度相关 Smith。表值不抄线2 更不抄
+上游 GPL `eevee_lut.cc`：本线新模块 `lobelut`
+以确定性分层半向量求积（逆 CDF、128×64
+strata/texel）自有重积分两 lobe。存储一张
+RGBA16F 17×9（1224B）binding 5：R=原始 sheen
+E、G=coat E、B=归一 sheen env E（≤0.99）、A=1；
+fragment 按 sheen/coat 两 roughness 各 fetch
+一次，uv=(sqrt(mu)·16+0.5)/17、
+(sqrt(rough)·8+0.5)/9 使节点落 texel 中心，
+硬件 linear 与 CPU 节点双线性权重逐数一致。
+接线进 channels env prelude（split-sum env 项
+之后）：lobe 项 = envSample·envIntensity·
+(sheenColor·sheenW·sheenEnvE + coatW·coatE)，
+基 env 项乘嵌套衰减 (1−sheenW·sheenEnvE)·
+(1−coatW·coatE)。lobeParams/sheenColor 由
+frame 按行绑定（welcome 行有 coat 0.6/0.1、
+无 sheen closure 故 sheenW=0 登记不发明）；
+零权重精确 no-op。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先复现五带
+17.5/26.2/26.7/16.2/28.5）：selftest 90→95
+（形状/确定性重烘 byte 一致、原始 sheen
+max E 17.5082 掠射 mu0.02/r0.1 E 2.8098>2
+归一后 0.9804、coat max 0.9727≤1 头向光滑
+0.04、body coat E(mu0.5,r0.1) 0.0719、节点
+精确/单调、越界饱和负向、f16 存储回读、
+零权重 no-op/coat 项/归一 sheen 项 CPU 镜像、
+GLSL 双 fetch pin；frame body 行 lobeParams
+打包 0/0.5/0.6/0.1 探针）。strict gate：
+env sampler 2→3（envAtlas1/brdfLut4/lobeLut5
+全 used）、all 4→5，env words 2551→3068、
+all 4034→4547。probe+bloom_probe 双 exit 0，
+五带逐数不变（floor coat/sheen 权重 0，
+fetch 真执行但项为零，如实登记非画面收益；
+非零路径证据为 body 打包探针 + CPU 镜像 +
+gate used）。负向探针：`HB_ENV_MAX_LOD=0`
+env 26.0/delta +8.5 证伪臂复现；坏 ICD
+harness exit 3 BLOCKED vkCreateInstance、
+channel 帧 mtime 不变无假帧。残余 blocked
+#12：transmission LUT、split-sum V=N 无视角
+依赖 lobe、Extract 几何 probe 烘焙、planar
+pass、shadow atlas/tilemap/VSM、bloom
+RGBA8/no-HDR、本线 sheen 直接光项（welcome
+无 sheen closure）；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记。
