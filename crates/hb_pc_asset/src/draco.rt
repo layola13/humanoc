@@ -1,0 +1,722 @@
+// Draco mesh decoding for glTF KHR_draco_mesh_compression
+// (bitstream 2.2, triangular mesh, Edgebreaker standard
+// traversal) — the subset the PlayCanvas asset set
+// actually uses, verified asset by asset in
+// docs/PC_DRACO.md:
+//
+//   prediction   difference (normals), parallelogram
+//   transforms   wrap, canonicalized octahedron
+//   symbols      tagged, raw (rANS/rABS entropy)
+//   attributes   quantized float32, octahedral normals
+//   decoders     vertex + corner attribute decoders,
+//                depth-first traversal
+//
+// Everything else (valence/predictive traversal,
+// geometric-normal / portable-texcoord / constrained
+// multi-parallelogram prediction, prediction-degree
+// traversal, metadata, sequential/point-cloud streams,
+// other bitstream versions) fails loudly with a
+// "draco blocked" error naming the feature. No proxy
+// geometry, no silent downgrade.
+//
+// Output is point-major: one value tuple per point,
+// indices over points, attributes keyed by the glTF
+// Draco unique id so callers bind POSITION/NORMAL/etc
+// by the extension's attribute map, never by order.
+
+use crate::draco_bits::{
+    blocked, blocked_value, corrupt, decode_corrections, signed_of_symbol,
+    Reader,
+};
+use crate::draco_connectivity::{
+    attribute_table, decode_connectivity, dfs_order, nxt, prv,
+};
+use crate::error::PcAssetResult;
+
+/// Draco attribute types (descriptor byte).
+pub const DRACO_ATTR_POSITION: u8 = 0;
+pub const DRACO_ATTR_NORMAL: u8 = 1;
+pub const DRACO_ATTR_COLOR: u8 = 2;
+pub const DRACO_ATTR_TEX_COORD: u8 = 3;
+pub const DRACO_ATTR_GENERIC: u8 = 4;
+
+#[derive(Drop, Clone, Debug)]
+pub struct DracoAttribute {
+    /// glTF KHR_draco_mesh_compression unique id.
+    pub unique_id: u32,
+    /// DRACO_ATTR_* descriptor type. TANGENT arrives as
+    /// GENERIC in the PlayCanvas assets.
+    pub attribute_type: u8,
+    pub num_components: usize,
+    /// num_points * num_components floats, point-major.
+    pub values: Vec<f32>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct DracoMesh {
+    pub num_faces: usize,
+    pub num_points: usize,
+    /// Connectivity (position) vertex count before seam
+    /// splitting; num_points >= this.
+    pub num_encoded_vertices: usize,
+    /// 3 * num_faces point indices.
+    pub indices: Vec<u32>,
+    pub attributes: Vec<DracoAttribute>,
+}
+
+impl DracoMesh {
+    pub fn attribute_by_unique_id(
+        &self,
+        unique_id: u32,
+    ) -> Option<&DracoAttribute> {
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].unique_id == unique_id {
+                return Some(&self.attributes[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn position_attribute(&self) -> Option<&DracoAttribute> {
+        let mut i = 0;
+        while i < self.attributes.len() {
+            if self.attributes[i].attribute_type == DRACO_ATTR_POSITION {
+                return Some(&self.attributes[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+struct DecoderHead {
+    data_id: i64,
+    decoder_type: u8,
+    traversal_method: u8,
+}
+
+#[derive(Drop, Clone, Debug)]
+struct AttrHead {
+    attribute_type: u8,
+    data_type: u8,
+    num_components: usize,
+    normalized: u8,
+    unique_id: u32,
+    seq_type: u8,
+}
+
+/// One decoded attribute before point expansion.
+#[derive(Drop, Clone, Debug)]
+struct DecodedAttr {
+    head: AttrHead,
+    corner_vertex: Vec<i64>,
+    /// entry-major floats (num_entries * num_components)
+    entry_values: Vec<f32>,
+    vertex_to_entry: Vec<i64>,
+}
+
+pub fn decode_draco_mesh(data: &[u8]) -> PcAssetResult<DracoMesh> {
+    let mut r = Reader::new(data);
+    if data.len() < 11
+        || data[0] != b'D'
+        || data[1] != b'R'
+        || data[2] != b'A'
+        || data[3] != b'C'
+        || data[4] != b'O'
+    {
+        return Err(corrupt("missing DRACO magic"));
+    }
+    r.pos = 5;
+    let major = r.u8()?;
+    let minor = r.u8()?;
+    if major != 2 || minor != 2 {
+        return Err(blocked_value(
+            "bitstream version (only 2.2 in subset), major",
+            major as i64,
+        ));
+    }
+    let encoder_type = r.u8()?;
+    if encoder_type != 1 {
+        return Err(blocked_value(
+            "encoder_type (only 1 triangular mesh)",
+            encoder_type as i64,
+        ));
+    }
+    let encoder_method = r.u8()?;
+    if encoder_method != 1 {
+        return Err(blocked_value(
+            "encoder_method (only 1 edgebreaker)",
+            encoder_method as i64,
+        ));
+    }
+    let flags = r.u8()? as u64 | ((r.u8()? as u64) << 8);
+    if flags != 0 {
+        return Err(blocked_value("header flags/metadata", flags as i64));
+    }
+    let traversal = r.u8()?;
+    if traversal != 0 {
+        // 1 predictive, 2 valence (concrete-pavilion)
+        return Err(blocked_value(
+            "edgebreaker traversal_type (only 0 standard)",
+            traversal as i64,
+        ));
+    }
+    let num_encoded_vertices = r.usize()?;
+    let num_faces = r.usize()?;
+    let num_attribute_data = r.u8()? as usize;
+    let num_symbols = r.usize()?;
+    let num_split_symbols = r.usize()?;
+
+    let conn = decode_connectivity(
+        &mut r,
+        num_encoded_vertices,
+        num_faces,
+        num_attribute_data,
+        num_symbols,
+        num_split_symbols,
+    )?;
+
+    // attribute decoder headers, then descriptors
+    let num_decoders = r.u8()? as usize;
+    if num_decoders == 0 || num_decoders > 64 {
+        return Err(corrupt("attribute decoder count out of range"));
+    }
+    let mut heads: Vec<DecoderHead> = Vec::new();
+    let mut i = 0;
+    while i < num_decoders {
+        let raw_id = r.u8()?;
+        let data_id = if raw_id == 255 {
+            -1
+        } else {
+            raw_id as i64
+        };
+        let decoder_type = r.u8()?;
+        let traversal_method = r.u8()?;
+        if traversal_method != 0 {
+            return Err(blocked_value(
+                "attribute traversal method (only 0 depth-first)",
+                traversal_method as i64,
+            ));
+        }
+        if data_id >= num_attribute_data as i64 {
+            return Err(corrupt("attribute data id out of range"));
+        }
+        heads.push(DecoderHead {
+            data_id: data_id,
+            decoder_type: decoder_type,
+            traversal_method: traversal_method,
+        });
+        i += 1;
+    }
+    let mut attr_heads: Vec<AttrHead> = Vec::new();
+    i = 0;
+    while i < num_decoders {
+        let num_attrs = r.usize()?;
+        if num_attrs != 1 {
+            return Err(blocked_value(
+                "attributes per decoder (only 1 in subset)",
+                num_attrs as i64,
+            ));
+        }
+        let attribute_type = r.u8()?;
+        let data_type = r.u8()?;
+        let num_components = r.u8()? as usize;
+        let normalized = r.u8()?;
+        let unique_id = r.varint()? as u32;
+        let seq_type = r.u8()?;
+        if attribute_type > DRACO_ATTR_GENERIC {
+            return Err(blocked_value(
+                "attribute type",
+                attribute_type as i64,
+            ));
+        }
+        if data_type != 9 {
+            return Err(blocked_value(
+                "attribute data type (only 9 float32)",
+                data_type as i64,
+            ));
+        }
+        if num_components == 0 || num_components > 4 {
+            return Err(corrupt("attribute component count out of range"));
+        }
+        if normalized != 0 {
+            return Err(blocked("normalized attribute descriptor"));
+        }
+        attr_heads.push(AttrHead {
+            attribute_type: attribute_type,
+            data_type: data_type,
+            num_components: num_components,
+            normalized: normalized,
+            unique_id: unique_id,
+            seq_type: seq_type,
+        });
+        i += 1;
+    }
+
+    // decode each attribute's values in stream order
+    let mut decoded: Vec<DecodedAttr> = Vec::new();
+    i = 0;
+    while i < num_decoders {
+        let head = &heads[i];
+        let attr = decode_attribute(
+            &mut r,
+            &conn,
+            head.data_id,
+            head.decoder_type,
+            &attr_heads[i],
+        )?;
+        decoded.push(attr);
+        i += 1;
+    }
+    if r.pos != data.len() {
+        return Err(corrupt("trailing bytes after draco stream"));
+    }
+
+    // point mapping: unique tuple of attribute vertices
+    let ncorners = 3 * num_faces;
+    let mut indices: Vec<u32> = Vec::new();
+    indices.resize(ncorners, 0);
+    let mut point_corner: Vec<i64> = Vec::new();
+    // open-addressing table: slot -> point id + 1
+    let mut table_size = 1024usize;
+    while table_size < ncorners * 2 {
+        table_size *= 2;
+    }
+    let mut table: Vec<i64> = Vec::new();
+    table.resize(table_size, 0);
+    let mut c = 0;
+    while c < ncorners {
+        let mut hash: u64 = 1469598103934665603;
+        let mut a = 0;
+        while a < decoded.len() {
+            let v = decoded[a].corner_vertex[c] as u64;
+            hash ^= v + 0x9e3779b97f4a7c15;
+            hash *= 1099511628211;
+            a += 1;
+        }
+        let mut slot = (hash as usize) & (table_size - 1);
+        loop {
+            let occupant = table[slot];
+            if occupant == 0 {
+                let point_id = point_corner.len();
+                table[slot] = point_id as i64 + 1;
+                point_corner.push(c as i64);
+                indices[c] = point_id as u32;
+                break;
+            }
+            let other = point_corner[(occupant - 1) as usize] as usize;
+            let mut same = true;
+            let mut a2 = 0;
+            while a2 < decoded.len() {
+                if decoded[a2].corner_vertex[c]
+                    != decoded[a2].corner_vertex[other]
+                {
+                    same = false;
+                    break;
+                }
+                a2 += 1;
+            }
+            if same {
+                indices[c] = (occupant - 1) as u32;
+                break;
+            }
+            slot = (slot + 1) & (table_size - 1);
+        }
+        c += 1;
+    }
+    let num_points = point_corner.len();
+
+    let mut attributes: Vec<DracoAttribute> = Vec::new();
+    let mut a = 0;
+    while a < decoded.len() {
+        let d = &decoded[a];
+        let ncomp = d.head.num_components;
+        let mut values: Vec<f32> = Vec::new();
+        values.resize(num_points * ncomp, 0.0);
+        let mut p = 0;
+        while p < num_points {
+            let corner = point_corner[p] as usize;
+            let entry =
+                d.vertex_to_entry[d.corner_vertex[corner] as usize] as usize;
+            let mut k = 0;
+            while k < ncomp {
+                values[p * ncomp + k] = d.entry_values[entry * ncomp + k];
+                k += 1;
+            }
+            p += 1;
+        }
+        attributes.push(DracoAttribute {
+            unique_id: d.head.unique_id,
+            attribute_type: d.head.attribute_type,
+            num_components: ncomp,
+            values: values,
+        });
+        a += 1;
+    }
+
+    Ok(DracoMesh {
+        num_faces: num_faces,
+        num_points: num_points,
+        num_encoded_vertices: num_encoded_vertices,
+        indices: indices,
+        attributes: attributes,
+    })
+}
+
+fn decode_attribute(
+    r: &mut Reader,
+    conn: &crate::draco_connectivity::Connectivity,
+    data_id: i64,
+    decoder_type: u8,
+    head: &AttrHead,
+) -> PcAssetResult<DecodedAttr> {
+    let (corner_vertex, table_opp, num_verts) =
+        attribute_table(conn, data_id, decoder_type)?;
+    let (entry_corner, vertex_to_entry) =
+        dfs_order(&corner_vertex, &table_opp, num_verts, conn.num_faces)?;
+
+    let pred_scheme = r.i8()?;
+    if pred_scheme != 0 && pred_scheme != 1 {
+        // -2 none, 2 multi-parallelogram, 3 tex-coords
+        // deprecated, 4 constrained multi-parallelogram,
+        // 5 tex-coords portable, 6 geometric normal
+        return Err(blocked_value("prediction scheme", pred_scheme));
+    }
+    let pred_transform = r.i8()?;
+    if pred_transform != 1 && pred_transform != 3 {
+        // 0 delta, 2 uncanonized octahedron
+        return Err(blocked_value(
+            "prediction transform",
+            pred_transform,
+        ));
+    }
+    let compressed = r.u8()?;
+    if compressed != 1 {
+        return Err(blocked_value(
+            "uncompressed corrections flag",
+            compressed as i64,
+        ));
+    }
+    // normals under difference prediction carry two
+    // octahedral components, not three
+    let comp_eff = if head.seq_type == 3 && pred_scheme == 0 {
+        2
+    } else {
+        head.num_components
+    };
+    let (_sym_scheme, symbols) = decode_corrections(r, num_verts, comp_eff)?;
+    let mut corrections: Vec<i64> = Vec::new();
+    corrections.resize(symbols.len(), 0);
+    let mut i = 0;
+    while i < symbols.len() {
+        corrections[i] = if pred_transform == 3 {
+            symbols[i] as i64
+        } else {
+            signed_of_symbol(symbols[i])
+        };
+        i += 1;
+    }
+    // prediction/transform data follows corrections
+    let mut wrap_min: i64 = 0;
+    let mut wrap_max: i64 = 0;
+    let mut max_q: i64 = 0;
+    if pred_transform == 1 {
+        wrap_min = r.i32_le()?;
+        wrap_max = r.i32_le()?;
+        if wrap_max < wrap_min {
+            return Err(corrupt("wrap transform bounds inverted"));
+        }
+    } else {
+        max_q = r.i32_le()?;
+        let _center = r.i32_le()?;
+        if max_q < 3 {
+            return Err(corrupt("octahedron max quantized value too small"));
+        }
+    }
+
+    // apply prediction in traversal entry order
+    let mut vals: Vec<i64> = Vec::new();
+    vals.resize(num_verts * comp_eff, 0);
+    let mut e = 0;
+    while e < num_verts {
+        let corner = entry_corner[e];
+        let mut prediction: Vec<i64> = Vec::new();
+        prediction.resize(comp_eff, 0);
+        if pred_scheme == 0 {
+            if e > 0 {
+                let mut k = 0;
+                while k < comp_eff {
+                    prediction[k] = vals[(e - 1) * comp_eff + k];
+                    k += 1;
+                }
+            }
+        } else {
+            // parallelogram: next + prev - opposite of the
+            // face across the corner's opposite edge, when
+            // all three entries are already decoded;
+            // otherwise fall back to the previous entry
+            let oci = table_opp[corner as usize];
+            let mut usable = false;
+            let mut eo: i64 = 0;
+            let mut en: i64 = 0;
+            let mut ep: i64 = 0;
+            if oci >= 0 {
+                eo = vertex_to_entry[corner_vertex[oci as usize] as usize];
+                en = vertex_to_entry
+                    [corner_vertex[nxt(oci) as usize] as usize];
+                ep = vertex_to_entry
+                    [corner_vertex[prv(oci) as usize] as usize];
+                usable = eo < e as i64 && en < e as i64 && ep < e as i64;
+            }
+            if usable {
+                let mut k = 0;
+                while k < comp_eff {
+                    prediction[k] = vals[en as usize * comp_eff + k]
+                        + vals[ep as usize * comp_eff + k]
+                        - vals[eo as usize * comp_eff + k];
+                    k += 1;
+                }
+            } else if e > 0 {
+                let mut k = 0;
+                while k < comp_eff {
+                    prediction[k] = vals[(e - 1) * comp_eff + k];
+                    k += 1;
+                }
+            }
+        }
+        if pred_transform == 3 {
+            if comp_eff != 2 {
+                return Err(corrupt(
+                    "canonicalized octahedron needs 2 components",
+                ));
+            }
+            let (ox, oy) = canonicalized_original(
+                prediction[0],
+                prediction[1],
+                corrections[e * 2],
+                corrections[e * 2 + 1],
+                max_q,
+            );
+            vals[e * 2] = ox;
+            vals[e * 2 + 1] = oy;
+        } else {
+            let range = wrap_max - wrap_min + 1;
+            let mut k = 0;
+            while k < comp_eff {
+                let mut p = prediction[k];
+                if p < wrap_min {
+                    p = wrap_min;
+                }
+                if p > wrap_max {
+                    p = wrap_max;
+                }
+                let x = p + corrections[e * comp_eff + k];
+                let mut m = (x - wrap_min) % range;
+                if m < 0 {
+                    m += range;
+                }
+                vals[e * comp_eff + k] = wrap_min + m;
+                k += 1;
+            }
+        }
+        e += 1;
+    }
+
+    // sequential decoder transform data + dequantize
+    let ncomp = head.num_components;
+    let mut entry_values: Vec<f32> = Vec::new();
+    if head.seq_type == 2 {
+        // quantization: per-component min, shared range,
+        // quantization bits
+        let mut mins: Vec<f32> = Vec::new();
+        let mut k = 0;
+        while k < ncomp {
+            mins.push(r.f32_le()?);
+            k += 1;
+        }
+        let range = r.f32_le()?;
+        let bits = r.u8()?;
+        if bits == 0 || bits > 24 {
+            return Err(corrupt("quantization bits out of range"));
+        }
+        let denom = ((1u64 << bits) - 1) as f32;
+        entry_values.resize(num_verts * ncomp, 0.0);
+        let mut idx = 0;
+        while idx < num_verts * ncomp {
+            let comp = idx % ncomp;
+            entry_values[idx] =
+                mins[comp] + vals[idx] as f32 * range / denom;
+            idx += 1;
+        }
+    } else if head.seq_type == 3 {
+        // octahedral normals: quantization bits only
+        let bits = r.u8()?;
+        if bits < 2 || bits > 24 {
+            return Err(corrupt("normal quantization bits out of range"));
+        }
+        if ncomp != 3 || comp_eff != 2 {
+            return Err(corrupt("normal attribute shape out of subset"));
+        }
+        let max_value = ((1u64 << bits) - 2) as f32;
+        let scale = 2.0f32 / max_value;
+        entry_values.resize(num_verts * 3, 0.0);
+        let mut e2 = 0;
+        while e2 < num_verts {
+            let mut y = vals[e2 * 2] as f32 * scale - 1.0;
+            let mut z = vals[e2 * 2 + 1] as f32 * scale - 1.0;
+            let x = 1.0 - y.abs() - z.abs();
+            let mut x_offset = -x;
+            if x_offset < 0.0 {
+                x_offset = 0.0;
+            }
+            y += if y < 0.0 { x_offset } else { -x_offset };
+            z += if z < 0.0 { x_offset } else { -x_offset };
+            let norm2 = x * x + y * y + z * z;
+            if norm2 < 1e-6 {
+                entry_values[e2 * 3] = 0.0;
+                entry_values[e2 * 3 + 1] = 0.0;
+                entry_values[e2 * 3 + 2] = 0.0;
+            } else {
+                let d = 1.0f32 / norm2.sqrt();
+                entry_values[e2 * 3] = x * d;
+                entry_values[e2 * 3 + 1] = y * d;
+                entry_values[e2 * 3 + 2] = z * d;
+            }
+            e2 += 1;
+        }
+    } else {
+        return Err(blocked_value(
+            "sequential attribute decoder type",
+            head.seq_type as i64,
+        ));
+    }
+
+    Ok(DecodedAttr {
+        head: AttrHead {
+            attribute_type: head.attribute_type,
+            data_type: head.data_type,
+            num_components: head.num_components,
+            normalized: head.normalized,
+            unique_id: head.unique_id,
+            seq_type: head.seq_type,
+        },
+        corner_vertex: corner_vertex,
+        entry_values: entry_values,
+        vertex_to_entry: vertex_to_entry,
+    })
+}
+
+/// Canonicalized octahedron prediction transform:
+/// rotate the prediction into the bottom-left quarter
+/// (inverting the diamond first when outside it), add
+/// the unsigned correction modulo the quantized range,
+/// then rotate/invert back.
+fn canonicalized_original(
+    pred_x: i64,
+    pred_y: i64,
+    corr_x: i64,
+    corr_y: i64,
+    max_q: i64,
+) -> (i64, i64) {
+    let center = (max_q - 1) / 2;
+    let mut px = pred_x - center;
+    let mut py = pred_y - center;
+    let in_diamond = px.abs() + py.abs() <= center;
+    if !in_diamond {
+        let (ix, iy) = invert_diamond(px, py, center);
+        px = ix;
+        py = iy;
+    }
+    let in_bottom_left = (px == 0 && py == 0) || (px < 0 && py <= 0);
+    let rc = rotation_count(px, py);
+    if !in_bottom_left {
+        let (rx, ry) = rotate_point(px, py, rc);
+        px = rx;
+        py = ry;
+    }
+    let mut ox = mod_max(px + corr_x, center, max_q);
+    let mut oy = mod_max(py + corr_y, center, max_q);
+    if !in_bottom_left {
+        let (rx, ry) = rotate_point(ox, oy, (4 - rc) % 4);
+        ox = rx;
+        oy = ry;
+    }
+    if !in_diamond {
+        let (ix, iy) = invert_diamond(ox, oy, center);
+        ox = ix;
+        oy = iy;
+    }
+    (ox + center, oy + center)
+}
+
+fn invert_diamond(s: i64, t: i64, center: i64) -> (i64, i64) {
+    let (sign_s, sign_t) = if s >= 0 && t >= 0 {
+        (1i64, 1i64)
+    } else if s <= 0 && t <= 0 {
+        (-1i64, -1i64)
+    } else {
+        (
+            if s > 0 { 1 } else { -1 },
+            if t > 0 { 1 } else { -1 },
+        )
+    };
+    let mut us = 2 * s - sign_s * center;
+    let mut ut = 2 * t - sign_t * center;
+    if sign_s * sign_t >= 0 {
+        let tmp = us;
+        us = -ut;
+        ut = -tmp;
+    } else {
+        let tmp = us;
+        us = ut;
+        ut = tmp;
+    }
+    (
+        (us + sign_s * center) / 2,
+        (ut + sign_t * center) / 2,
+    )
+}
+
+fn rotation_count(x: i64, y: i64) -> i64 {
+    if x == 0 {
+        if y == 0 {
+            0
+        } else if y > 0 {
+            3
+        } else {
+            1
+        }
+    } else if x > 0 {
+        if y >= 0 {
+            2
+        } else {
+            1
+        }
+    } else if y <= 0 {
+        0
+    } else {
+        3
+    }
+}
+
+fn rotate_point(x: i64, y: i64, count: i64) -> (i64, i64) {
+    match count {
+        1 => (y, -x),
+        2 => (-x, -y),
+        3 => (-y, x),
+        _ => (x, y),
+    }
+}
+
+fn mod_max(x: i64, center: i64, max_q: i64) -> i64 {
+    if x > center {
+        x - max_q
+    } else if x < -center {
+        x + max_q
+    } else {
+        x
+    }
+}
