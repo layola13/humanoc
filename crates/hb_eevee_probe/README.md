@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 123 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 124 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -511,6 +511,62 @@ unchanged. Residual: right-mid floor halo
 -25.9 (reflected skybox at ENV_I fraction
 in capture, not background), left-mid
 -24.9, centre body-mirror -17.9, TL -6.8,
+top-mid +3.3, SH extraction/volume bake
+blocked; frames build/ only, bob traced
+sole acceptance.
+
+Reflected-skybox split round (line 4): the
+planar capture read the WHOLE skybox at the
+ENV_I fraction (env_intensity^2), starving
+the far-floor mirror (left-mid background
+-30.1 byte lum vs bob traced, right-mid
+-25.2, centre -17.9) while the near left
+streak already sat +8.4 over. The two
+skybox components differ in kind: base +
+broad lobe + front fill are a directional
+radiance field and reflect at the same
+skyboxIntensity they are seen at; the
+narrow glare is fitted primary-ray fog
+in-scatter and only re-scatters weakly.
+Capture background/fog now read env_on 1/0
+with glare_scale = env_intensity
+(welcomeEnvSky(dir, obs, glareScale), CPU
+skybox_reflect_radiance mirror, single
+source; glare effective capture gain
+unchanged 0.15*0.25*0.25). Factorial arms
+rejected: whole-skybox full zone 43.03 /
+left floor +17.9 (glare double-count),
+whole-skybox 0.5 zone 39.84 / left +12.0 /
+mid -24.9,-22.5 (cancellation), split
+glare 0 zone 38.80 / left +10.7 / mid
+-25.3,-23.3 (zero reflected in-scatter
+under-reads halo). Measured shipped
+(SwiftShader software Vulkan, not real
+GPU, 854x480): reflect+bloom zone 37.96 ->
+39.98 vs bob traced 39.59, on 39.38,
+planar +17.10 / env +4.78 / interaction
++4.19 / bloom_planar +17.68 / p999 gap
++39.8, reflection plainly visible,
+planar-off 22.28 none; env-off 34.60 /
+both-off 21.69 bit-unchanged; left-mid
+-30.1 -> -22.9, right-mid -25.2 -> -21.8,
+right -18.6 -> -16.0, centre -17.9 ->
+-17.2; regressions registered: left floor
+x0-150 +8.4 -> +12.7, x600-854 +1.3 ->
++3.4 (broad reflection full-strength in
+near floor too). Selftest 123 -> 124
+(reflected split: capture below primary
+toward glare, above old fraction x1.25,
+env-off exact flat, glare 1 exact primary /
+0 broad-only), welcome checks 19,
+gpu_probe 6. Negative probes: glare_scale
+1 in the capture form trips selftest
+(reflected split), bad ICD BLOCKED exit 3,
+frame mtime unchanged. Residual: left/right mid
+halo still -22.9/-21.8 (volumetric
+in-scatter / envAtlas asset), centre
+body-mirror -17.2 (body-top itself -25.6
+vs bob, direct/env calibration), TL -6.8,
 top-mid +3.3, SH extraction/volume bake
 blocked; frames build/ only, bob traced
 sole acceptance.
