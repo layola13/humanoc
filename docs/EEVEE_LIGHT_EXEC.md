@@ -12,7 +12,10 @@ reference 对拍），场景轮把 welcome 真灯光接同一链出光影帧
 VSM 轮把双 softbox 的固定双页 shadow atlas 换成虚拟阴影
 atlas tagging + 页分配 + dirty 页渲染 + 页表间接 PCF
 真执行（§8，§5–7 的固定 atlas 影区/亮度数已被 §8 取代），
-增量轮把 changed 子集页 load-op 重渲真执行（§11）。
+增量轮把 changed 子集页 load-op 重渲真执行（§11），
+soft-shadow 轮把双 softbox 的中心 shadow factor 换成
+rect emitter 逐样本可见性真执行（§12，帧消费仍中心
+PCF、登记残余）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -25,7 +28,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（46 项）、
+独立编译 `src/main.rt`，跑 selftest（49 项）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -33,7 +36,7 @@ OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 （依赖 hb_gpu/hb_pc_spirv/hb_pc_graphics，不链 hb_cli），在
 SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
 上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
-`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular}.ppm` 逐字节复核，并以 ffmpeg 解码
+`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular,soft-shadow}.ppm` 逐字节复核，并以 ffmpeg 解码
 bob traced welcome preview 做亮/暗区量化对照（§5–8）。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
@@ -613,14 +616,75 @@ mean 0.2541 等与 §10 逐项一致）。
 平移）；LOD 粗回退、缩放 tilemap（8×8/64px）、
 jitter/ray 采样不变（见 Blocked）。
 
+## 12. Per-sample soft shadow 真执行（rect emitter 逐样本可见性）
+
+此前 shadow factor 是中心值：LTC 对 rect emitter 做
+diffuse/specular 解析积分（§7），遮挡却只在灯中心
+采样一次（VSM atlas 3×3 PCF 围中心，§8），影边宽度
+来自 PCF 核而非 emitter 尺寸——§7 登记的
+「cone/shadow 中心值」与 Blocked 的「jitter/ray 采样」
+即此。本轮真执行逐样本形态（`src/soft_shadow.rt`
+CPU 参考 + `src/gpu_soft_shadow.rt` GPU 镜像，自有
+GLSL、GPL 一行未抄）：每个接收点对真 rect emitter
+（`welcome_rect` 轴/半 extents，与 LTC 同一 emitter）
+做 4×4=16 个确定性分层样本（cell 中心、无 RNG，
+CPU/GPU 逐样本同源），每样本一条
+segment-vs-body-box 可见性测试（normal offset 0.05、
+epsilon 与 `point_shadowed` 同约定），visibility =
+未遮挡样本比例。半影宽度由此随 emitter 尺寸与
+blocker/receiver 几何缩放；grid=1 或 emitter
+scale=0 精确退回中心硬影。caster 仍 body 盒代理
+（与解析真值/VSM caster 同口径）。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，854×480
+全帧 floor 接收面，probe 全绿 87 项 + selftest
+48→49，旧 key=value 与基线逐项一致零回归，
+mean 0.2541/bloom/reflect 未动）**：
+
+| 量 | L | R |
+|---|---|---|
+| floor px | 283056（双灯同面） | — |
+| 中心硬影 px | 58600 | 58063 |
+| soft umbra px（vis=0） | 56271 | 53578 |
+| soft penumbra px（0<vis<1） | **4422** | **8227** |
+| mean visibility | 0.7933 | 0.7956 |
+
+GPU readback 与 CPU **逐计数精确一致**（floor/
+umbra/penumbra/mean vis 全等，fragment 1941 words）；
+grid=1 负向臂 penumbra **恰 0**、硬影计数
+58600/58063 与解析真值全等——证明半影来自逐样本
+emitter 展开而非模糊核。收敛（每 4px 子采样
+17634 floor px）：16 vs 64 样本 mean |Δvis|
+**0.001928**、max 0.125（2/16 量子，影边单像素）；
+emitter scale 0.5/1/2 子采样 penumbra
+391 < 782 < 2401，半影随尺寸单调变宽；
+mean |soft−hard| = 0.0074（中心因子误差量级）。
+已知点：相机侧点双灯 vis=1、影芯点 vis=0、
+grid=0/65、负/NaN scale 大声 Err（selftest）。
+证据 `build/eevee-light-gpu-soft-shadow.ppm`
+（R/G=vis L/R、B=floor mask，probe 逐字节复核
+floor 283056/penumbra_l 4422）。坏 ICD 负向探针
+BLOCKED exit 3。帧只落 `build/`，bob traced 唯一
+验收，bloom/reflect 未削。
+
+残余：soft visibility 尚未被 deferred 光照缓冲/
+welcome 帧消费（帧仍中心 VSM PCF）——接入需 VSM
+tagging margin 扩到 jitter tap 覆盖范围（或逐样本
+atlas 重渲），登记 loud 不假接；cone 仍中心值；
+caster 仍 body 盒代理；样本为分层确定性网格，
+非上游 jitter 序列/时域累积。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
   两处范围外缺口）；fragment work-item 形态已真跑。
-- jitter/ray 采样、VSM LOD mip 粗 tile 回退：无执行器
-  （tagging + dirty 页渲染 + 页表 PCF 已真执行 §8，
-  缩放 8×8 tilemap/64px 页，非上游 32×32/256px/8192；
-  超订只大声计数 + lit 回退，粗 LOD 回退未执行）。
+- soft visibility 帧消费、VSM LOD mip 粗 tile 回退：
+  逐样本可见性已真执行（§12），但 deferred 缓冲/
+  welcome 帧仍中心 VSM PCF，接入需 tagging margin
+  扩 jitter tap 覆盖（未执行）；tagging + dirty 页
+  渲染 + 页表 PCF 已真执行 §8，缩放 8×8 tilemap/
+  64px 页，非上游 32×32/256px/8192；超订只大声
+  计数 + lit 回退，粗 LOD 回退未执行。
 - tile 测试为保守屏幕圆盘，非上游逐 tile frustum/cone 精确
   测试（候选余量 2.39× 已登记）；GPU 版同公式同余量。
 - atlas 淘汰为 FIFO 最旧优先，非 GPU heap/cache ring 精确
@@ -633,8 +697,9 @@ jitter/ray 采样不变（见 Blocked）。
   logo 为面贴花、casters 仅 body 盒）；真 GLB 网格光栅、
   planar 反射、env-atlas IBL 未接本线（所属线 loud
   blocked；亮源 bloom feed 已接 §9），TL/底部/dark
-  差距见 §9 量化表，不冒充等价。rect 已 LTC 解析积分（§7）；
-  残余为 cone/shadow 中心值、解析参数域外钳制、
+  差距见 §9 量化表，不冒充等价。rect 已 LTC 解析积分（§7）、
+  shadow 已逐样本可见性（§12，帧消费残余见上）；
+  残余为 cone 中心值、解析参数域外钳制、
   specular 尾部相对误差（绝对小）；tonemap 曲线为
   命名校准，非 PC neutral / EEVEE filmic。
 - DNA/BKE 输入（功率/颜色/可见性）仍为普通参数；welcome

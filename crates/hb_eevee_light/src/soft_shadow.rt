@@ -1,0 +1,369 @@
+// Per-sample soft shadow for the welcome rect
+// softboxes (eevee line 3, soft-shadow round).
+//
+// Until now the shadow factor was a centre value:
+// LTC integrated the rect emitter for diffuse/specular
+// (ltc.rt) but occlusion was sampled once at the light
+// centre (3x3 PCF around it in the VSM atlas, vsm.rt),
+// so the shadow edge width came from the PCF kernel,
+// not from the emitter size -- the registered
+// "cone/shadow centre value" residual (docs section 7)
+// and the "jitter/ray sampling" blocked item.
+//
+// This module executes the per-sample form: each
+// receiver point is tested against a stratified grid
+// of emitter sample points spread over the true rect
+// (welcome_rect axes/half extents, the same emitter
+// LTC integrates), one segment-vs-caster visibility
+// test per sample, visibility = unblocked fraction.
+// Penumbra width therefore scales with emitter size
+// and blocker/receiver geometry, umbra is where every
+// sample is blocked, and the centre hard shadow is
+// recovered exactly at grid 1 or emitter scale 0.
+// Deterministic strata (cell centres, no RNG) so CPU
+// and GPU mirrors agree sample for sample; the GPU
+// face is gpu_soft_shadow.rt (same formulas in own
+// GLSL, SwiftShader readback vs this reference).
+//
+// Caster is the welcome body-box proxy, same as the
+// analytic shadow truth (welcome::point_shadowed) and
+// the VSM caster raster; normal offset 0.05 as there.
+// Not yet wired into the deferred lighting buffer /
+// welcome frame shadow factor: that needs the VSM
+// tagging margin expanded to cover jittered taps (or
+// per-sample atlas re-render), registered loud in
+// docs/EEVEE_LIGHT_EXEC.md section 12. The welcome
+// frame, bloom and reflect numbers are untouched by
+// this round. bob traced stays sole acceptance;
+// frames live in build/ only.
+
+use crate::ltc::{welcome_rect, RectLight};
+use crate::welcome::{
+    camera_ray, dot, point_shadowed, ray_body, sub,
+    welcome_lights, CAM_POS, SHADOW_NORMAL_OFFSET,
+    WELCOME_H, WELCOME_W,
+};
+
+/// Shipped stratification: 4x4 = 16 samples per light.
+pub const SOFT_GRID: usize = 4;
+/// Convergence reference stratification: 8x8 = 64.
+pub const SOFT_REF_GRID: usize = 8;
+
+/// One stratified emitter sample point. Cell centres:
+/// u in {-1+1/grid, ..., 1-1/grid} scaled by the rect
+/// half extent and the emitter scale (1 = true size,
+/// 0 = centre point light).
+pub fn emitter_sample(
+    rect: &RectLight,
+    grid: usize,
+    i: usize,
+    j: usize,
+    scale: f64,
+) -> [f64; 3] {
+    let fu = (2.0 * i as f64 + 1.0) / grid as f64 - 1.0;
+    let fv = (2.0 * j as f64 + 1.0) / grid as f64 - 1.0;
+    let su = fu * rect.half[0] * scale;
+    let sv = fv * rect.half[1] * scale;
+    [
+        rect.center[0] + su * rect.axis_u[0] + sv * rect.axis_v[0],
+        rect.center[1] + su * rect.axis_u[1] + sv * rect.axis_v[1],
+        rect.center[2] + su * rect.axis_u[2] + sv * rect.axis_v[2],
+    ]
+}
+
+/// Segment receiver->target blocked by the body box.
+/// Same epsilon convention as welcome::point_shadowed
+/// so grid-1 / scale-0 visibility is its exact twin.
+pub fn segment_blocked(point: [f64; 3], target: [f64; 3]) -> bool {
+    let to_target = sub(target, point);
+    let dist = dot(to_target, to_target).sqrt();
+    if dist <= 0.0 {
+        return false;
+    }
+    let dir = [
+        to_target[0] / dist,
+        to_target[1] / dist,
+        to_target[2] / dist,
+    ];
+    match ray_body(point, dir) {
+        Some((t_enter, _)) => {
+            t_enter > 1.0e-4 && t_enter < dist - 1.0e-4
+        }
+        None => false,
+    }
+}
+
+/// Per-sample visibility of one rect emitter from a
+/// receiver point: unblocked fraction of the
+/// grid x grid stratified emitter samples. Loud Err
+/// on a degenerate grid or negative/non-finite scale,
+/// never a silent centre fallback.
+pub fn soft_visibility(
+    point: [f64; 3],
+    rect: &RectLight,
+    grid: usize,
+    scale: f64,
+) -> Result<f64, &'static str> {
+    if grid == 0 || grid > 64 {
+        return Err("soft shadow grid out of range");
+    }
+    if !scale.is_finite() || scale < 0.0 {
+        return Err("soft shadow scale invalid");
+    }
+    let mut lit = 0usize;
+    let mut j = 0usize;
+    while j < grid {
+        let mut i = 0usize;
+        while i < grid {
+            let sample = emitter_sample(rect, grid, i, j, scale);
+            if !segment_blocked(point, sample) {
+                lit += 1;
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    Ok(lit as f64 / (grid * grid) as f64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftShadowStats {
+    pub samples_per_light: usize,
+    pub floor_px: usize,
+    /// Centre hard-shadow floor px per light (the
+    /// previous shadow factor, analytic truth).
+    pub hard_shadow_l_px: usize,
+    pub hard_shadow_r_px: usize,
+    /// Soft umbra px (visibility exactly 0).
+    pub umbra_l_px: usize,
+    pub umbra_r_px: usize,
+    /// Penumbra px (0 < visibility < 1): the band the
+    /// centre factor could not express.
+    pub penumbra_l_px: usize,
+    pub penumbra_r_px: usize,
+    pub mean_vis_l: f64,
+    pub mean_vis_r: f64,
+    /// Mean |soft16 - hard centre| over floor px.
+    pub mean_abs_soft_hard: f64,
+    /// Subsample (every 4th px both axes, floor only):
+    /// convergence and emitter-scale behaviour.
+    pub sub_floor_px: usize,
+    pub sub_mean_abs_16_64: f64,
+    pub sub_max_abs_16_64: f64,
+    pub sub_penumbra_half_px: usize,
+    pub sub_penumbra_true_px: usize,
+    pub sub_penumbra_double_px: usize,
+}
+
+/// Full-frame CPU execution over the welcome floor
+/// receivers (854x480 camera rays, body-occluded px
+/// excluded, normal offset as the analytic truth).
+pub fn run_soft_shadow_cpu() -> SoftShadowStats {
+    let lights = welcome_lights();
+    let rects = [welcome_rect(0), welcome_rect(1)];
+    let mut floor_px = 0usize;
+    let mut hard = [0usize; 2];
+    let mut umbra = [0usize; 2];
+    let mut penumbra = [0usize; 2];
+    let mut vis_sum = [0.0f64; 2];
+    let mut soft_hard_sum = 0.0f64;
+    let mut sub_floor = 0usize;
+    let mut sub_conv_sum = 0.0f64;
+    let mut sub_conv_max = 0.0f64;
+    let mut sub_pen = [0usize; 3];
+    let mut py = 0usize;
+    while py < WELCOME_H {
+        let mut px = 0usize;
+        while px < WELCOME_W {
+            let dir = camera_ray(px, py);
+            let body_t = match ray_body(CAM_POS, dir) {
+                Some((t_enter, _)) if t_enter > 0.0 => Some(t_enter),
+                _ => None,
+            };
+            let floor_t = if dir[2] < -1.0e-9 {
+                let t = -CAM_POS[2] / dir[2];
+                if t > 0.0 { Some(t) } else { None }
+            } else {
+                None
+            };
+            let hit_body = match (body_t, floor_t) {
+                (Some(bt), Some(ft)) => bt < ft,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !hit_body && floor_t.is_some() {
+                let t = floor_t.unwrap();
+                let point = [
+                    CAM_POS[0] + dir[0] * t,
+                    CAM_POS[1] + dir[1] * t,
+                    SHADOW_NORMAL_OFFSET,
+                ];
+                floor_px += 1;
+                let sub_sample = px % 4 == 0 && py % 4 == 0;
+                if sub_sample {
+                    sub_floor += 1;
+                }
+                let mut l = 0usize;
+                while l < 2 {
+                    let hard_shadowed =
+                        point_shadowed(point, &lights[l]);
+                    if hard_shadowed {
+                        hard[l] += 1;
+                    }
+                    let vis = soft_visibility(
+                        point, &rects[l], SOFT_GRID, 1.0,
+                    )
+                    .unwrap();
+                    vis_sum[l] += vis;
+                    if vis == 0.0 {
+                        umbra[l] += 1;
+                    } else if vis < 1.0 {
+                        penumbra[l] += 1;
+                    }
+                    let hard_vis =
+                        if hard_shadowed { 0.0 } else { 1.0 };
+                    soft_hard_sum += (vis - hard_vis).abs();
+                    if sub_sample {
+                        let vis64 = soft_visibility(
+                            point, &rects[l], SOFT_REF_GRID, 1.0,
+                        )
+                        .unwrap();
+                        let diff = (vis - vis64).abs();
+                        sub_conv_sum += diff;
+                        if diff > sub_conv_max {
+                            sub_conv_max = diff;
+                        }
+                        if vis > 0.0 && vis < 1.0 {
+                            sub_pen[1] += 1;
+                        }
+                        let vis_half = soft_visibility(
+                            point, &rects[l], SOFT_GRID, 0.5,
+                        )
+                        .unwrap();
+                        if vis_half > 0.0 && vis_half < 1.0 {
+                            sub_pen[0] += 1;
+                        }
+                        let vis_double = soft_visibility(
+                            point, &rects[l], SOFT_GRID, 2.0,
+                        )
+                        .unwrap();
+                        if vis_double > 0.0 && vis_double < 1.0 {
+                            sub_pen[2] += 1;
+                        }
+                    }
+                    l += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    let floor = floor_px as f64;
+    SoftShadowStats {
+        samples_per_light: SOFT_GRID * SOFT_GRID,
+        floor_px,
+        hard_shadow_l_px: hard[0],
+        hard_shadow_r_px: hard[1],
+        umbra_l_px: umbra[0],
+        umbra_r_px: umbra[1],
+        penumbra_l_px: penumbra[0],
+        penumbra_r_px: penumbra[1],
+        mean_vis_l: vis_sum[0] / floor,
+        mean_vis_r: vis_sum[1] / floor,
+        mean_abs_soft_hard: soft_hard_sum / (2.0 * floor),
+        sub_floor_px: sub_floor,
+        sub_mean_abs_16_64: sub_conv_sum / (2.0 * sub_floor as f64),
+        sub_max_abs_16_64: sub_conv_max,
+        sub_penumbra_half_px: sub_pen[0],
+        sub_penumbra_true_px: sub_pen[1],
+        sub_penumbra_double_px: sub_pen[2],
+    }
+}
+
+/// Known points + negative probes. Returns checks run.
+pub fn soft_shadow_selftest() -> Result<usize, &'static str> {
+    let lights = welcome_lights();
+    let rect_l = welcome_rect(0);
+    let rect_r = welcome_rect(1);
+    let mut n = 0usize;
+    // Grid 1 and scale 0 are the centre hard shadow,
+    // exactly, on lit / shadowed / edge receivers.
+    let probes = [
+        [0.0, -4.0, SHADOW_NORMAL_OFFSET],
+        [1.2, -0.9, SHADOW_NORMAL_OFFSET],
+        [-1.2, -0.9, SHADOW_NORMAL_OFFSET],
+        [0.8, 1.5, SHADOW_NORMAL_OFFSET],
+        [-3.0, -1.0, SHADOW_NORMAL_OFFSET],
+    ];
+    let mut p = 0usize;
+    while p < probes.len() {
+        let mut l = 0usize;
+        while l < 2 {
+            let rect = if l == 0 { &rect_l } else { &rect_r };
+            let hard_vis =
+                if point_shadowed(probes[p], &lights[l]) {
+                    0.0
+                } else {
+                    1.0
+                };
+            if soft_visibility(probes[p], rect, 1, 1.0)? != hard_vis
+                || soft_visibility(probes[p], rect, SOFT_GRID, 0.0)?
+                    != hard_vis
+            {
+                return Err("soft shadow centre twin");
+            }
+            l += 1;
+        }
+        p += 1;
+    }
+    n += 1;
+    // Far receiver fully lit from both rects; the
+    // umbra core behind the body is fully blocked
+    // from the opposite softbox at true emitter size.
+    if soft_visibility(probes[0], &rect_l, SOFT_GRID, 1.0)? != 1.0
+        || soft_visibility(probes[0], &rect_r, SOFT_GRID, 1.0)? != 1.0
+        || soft_visibility(probes[1], &rect_l, SOFT_GRID, 1.0)? != 0.0
+        || soft_visibility(probes[2], &rect_r, SOFT_GRID, 1.0)? != 0.0
+    {
+        return Err("soft shadow lit/umbra points");
+    }
+    n += 1;
+    // Degenerate inputs are loud, never centre fallback.
+    if soft_visibility(probes[0], &rect_l, 0, 1.0).is_ok()
+        || soft_visibility(probes[0], &rect_l, 65, 1.0).is_ok()
+        || soft_visibility(probes[0], &rect_l, SOFT_GRID, -1.0)
+            .is_ok()
+        || soft_visibility(
+            probes[0], &rect_l, SOFT_GRID, f64::NAN,
+        )
+        .is_ok()
+    {
+        return Err("soft shadow invalid loud");
+    }
+    n += 1;
+    // Full frame: penumbra band present both lights,
+    // umbra strictly inside the hard shadow, soft
+    // visibility a real fraction, 16-vs-64 converged,
+    // penumbra widens with emitter size.
+    let stats = run_soft_shadow_cpu();
+    if stats.floor_px == 0
+        || stats.penumbra_l_px == 0
+        || stats.penumbra_r_px == 0
+        || stats.umbra_l_px == 0
+        || stats.umbra_r_px == 0
+        || stats.umbra_l_px >= stats.hard_shadow_l_px
+        || stats.umbra_r_px >= stats.hard_shadow_r_px
+        || stats.mean_vis_l <= 0.0
+        || stats.mean_vis_l >= 1.0
+        || stats.mean_vis_r <= 0.0
+        || stats.mean_vis_r >= 1.0
+        || stats.mean_abs_soft_hard <= 0.0
+        || stats.sub_mean_abs_16_64 > 0.01
+        || stats.sub_penumbra_half_px >= stats.sub_penumbra_true_px
+        || stats.sub_penumbra_true_px >= stats.sub_penumbra_double_px
+    {
+        return Err("soft shadow frame stats");
+    }
+    n += 1;
+    Ok(n)
+}

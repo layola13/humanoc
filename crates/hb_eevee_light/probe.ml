@@ -307,6 +307,26 @@ let () =
        (value "vsm_tagged") (value "vsm_capacity")
        (value "vsm_taps_checked") (value "vsm_taps_missing")
        (value "vsm_rendered_texels") (value "vsm_fixed_texels"));
+  (* Per-sample soft shadow CPU: 16 stratified emitter samples/light, penumbra present, umbra inside
+     hard shadow, hard twin = analytic welcome count, 16-vs-64 converged, penumbra widens with size. *)
+  check "soft shadow cpu penumbra/umbra/convergence"
+    (value "soft_samples_per_light" = 16.
+     && value "soft_hard_shadow_l_px" = value "welcome_floor_shadow_l_px"
+     && value "soft_hard_shadow_r_px" = value "welcome_floor_shadow_r_px"
+     && value "soft_penumbra_l_px" > 1000. && value "soft_penumbra_r_px" > 1000.
+     && value "soft_umbra_l_px" > 0. && value "soft_umbra_l_px" < value "soft_hard_shadow_l_px"
+     && value "soft_umbra_r_px" > 0. && value "soft_umbra_r_px" < value "soft_hard_shadow_r_px"
+     && value "soft_mean_vis_l" > 0.7 && value "soft_mean_vis_l" < 0.9
+     && value "soft_mean_vis_r" > 0.7 && value "soft_mean_vis_r" < 0.9
+     && value "soft_mean_abs_soft_hard" > 0. && value "soft_sub_mean_abs_16_64" <= 0.01
+     && value "soft_sub_penumbra_half_px" < value "soft_sub_penumbra_true_px"
+     && value "soft_sub_penumbra_true_px" < value "soft_sub_penumbra_double_px")
+    (Printf.sprintf "penumbra %.0f/%.0f umbra %.0f/%.0f hard %.0f/%.0f vis %.4f/%.4f conv %.6f scale %.0f<%.0f<%.0f"
+       (value "soft_penumbra_l_px") (value "soft_penumbra_r_px") (value "soft_umbra_l_px")
+       (value "soft_umbra_r_px") (value "soft_hard_shadow_l_px") (value "soft_hard_shadow_r_px")
+       (value "soft_mean_vis_l") (value "soft_mean_vis_r") (value "soft_sub_mean_abs_16_64")
+       (value "soft_sub_penumbra_half_px") (value "soft_sub_penumbra_true_px")
+       (value "soft_sub_penumbra_double_px"));
   (* Shadow PPM: independent byte-level verification. *)
   let ppm = read_file ppm_path in
   let header = "P6\n320 240\n255\n" in
@@ -617,6 +637,27 @@ let () =
          (gv "cpu_ltc_specular_max_rel_err")
          (gv "cpu_ltc_specular_max_abs_err")
          (gv "cpu_ltc_streak") (gv "cpu_ltc_streak_quadrature"));
+    (* Per-sample soft shadow GPU vs CPU (SwiftShader): counts/mean vis match; grid-1 negative arm
+       exactly zero penumbra + hard counts. Bands: floor/umbra/hard 1%, penumbra 3%, vis 0.002. *)
+    check "soft shadow gpu ~ cpu, grid1 hard twin"
+      (abs_float (gv "gpu_soft_floor_px" -. gv "cpu_soft_floor_px") <= 0.01 *. gv "cpu_soft_floor_px"
+       && abs_float (gv "gpu_soft_umbra_l_px" -. gv "cpu_soft_umbra_l_px") <= 0.01 *. gv "cpu_soft_umbra_l_px"
+       && abs_float (gv "gpu_soft_umbra_r_px" -. gv "cpu_soft_umbra_r_px") <= 0.01 *. gv "cpu_soft_umbra_r_px"
+       && abs_float (gv "gpu_soft_penumbra_l_px" -. gv "cpu_soft_penumbra_l_px") <= 0.03 *. gv "cpu_soft_penumbra_l_px"
+       && abs_float (gv "gpu_soft_penumbra_r_px" -. gv "cpu_soft_penumbra_r_px") <= 0.03 *. gv "cpu_soft_penumbra_r_px"
+       && abs_float (gv "gpu_soft_mean_vis_l" -. gv "cpu_soft_mean_vis_l") <= 0.002
+       && abs_float (gv "gpu_soft_mean_vis_r" -. gv "cpu_soft_mean_vis_r") <= 0.002
+       && gv "gpu_soft_hard_penumbra_px" = 0.
+       && abs_float (gv "gpu_soft_hard_shadow_l_px" -. gv "cpu_soft_hard_shadow_l_px") <= 0.01 *. gv "cpu_soft_hard_shadow_l_px"
+       && abs_float (gv "gpu_soft_hard_shadow_r_px" -. gv "cpu_soft_hard_shadow_r_px") <= 0.01 *. gv "cpu_soft_hard_shadow_r_px")
+      (Printf.sprintf "floor %.0f/%.0f penumbra %.0f/%.0f %.0f/%.0f umbra %.0f/%.0f %.0f/%.0f vis %.4f/%.4f %.4f/%.4f hardpen %.0f hard %.0f/%.0f %.0f/%.0f"
+         (gv "gpu_soft_floor_px") (gv "cpu_soft_floor_px") (gv "gpu_soft_penumbra_l_px")
+         (gv "cpu_soft_penumbra_l_px") (gv "gpu_soft_penumbra_r_px") (gv "cpu_soft_penumbra_r_px")
+         (gv "gpu_soft_umbra_l_px") (gv "cpu_soft_umbra_l_px") (gv "gpu_soft_umbra_r_px")
+         (gv "cpu_soft_umbra_r_px") (gv "gpu_soft_mean_vis_l") (gv "cpu_soft_mean_vis_l")
+         (gv "gpu_soft_mean_vis_r") (gv "cpu_soft_mean_vis_r") (gv "gpu_soft_hard_penumbra_px")
+         (gv "gpu_soft_hard_shadow_l_px") (gv "cpu_soft_hard_shadow_l_px")
+         (gv "gpu_soft_hard_shadow_r_px") (gv "cpu_soft_hard_shadow_r_px"));
     (* Compose retest: measured diffuse GPU/CPU
        0.6040/0.6034 (0.1%), specular 0.0415/0.0418
        (0.7%); bands tightened from 15%/35%.
@@ -766,6 +807,21 @@ check "dark zone gpu before/after"
       check_ppm (gpu_prefix ^ "-welcome-class.ppm") 854 480 in
     ignore (check_ppm (gpu_prefix ^ "-welcome-shadow.ppm")
               768 520);
+    (* Soft-shadow viz PPM recount: B=floor mask, R/G=vis. *)
+    let (soft_ppm, soft_hlen) =
+      check_ppm (gpu_prefix ^ "-soft-shadow.ppm") 854 480 in
+    let sfloor = ref 0 and spen = ref 0 in
+    for i = 0 to 854 * 480 - 1 do
+      if Char.code soft_ppm.[soft_hlen + i * 3 + 2] > 127 then begin
+        incr sfloor;
+        let r = Char.code soft_ppm.[soft_hlen + i * 3] in
+        if r > 0 && r < 255 then incr spen
+      end
+    done;
+    check "soft shadow ppm matches gpu stats"
+      (float_of_int !sfloor = gv "gpu_soft_floor_px"
+       && float_of_int !spen = gv "gpu_soft_penumbra_l_px")
+      (Printf.sprintf "floor %d penumbra_l %d" !sfloor !spen);
     (* Class PPM recount vs reported GPU stats. *)
     let cfloor = ref 0 and cshadow = ref 0 in
     for i = 0 to 854 * 480 - 1 do
@@ -918,8 +974,8 @@ ebottom bbottom ebdark bbdark)
       "src/gpu_bloom.rt";
       "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
-      "src/gpu_vsm_incremental.rt";
-      "probe.ml" ]
+      "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt";
+      "src/gpu_soft_shadow.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->
