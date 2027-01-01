@@ -352,3 +352,50 @@ bloom 单级 blur（无 mip 金字塔多级辉光）、阈值
 shadow/area 面积积分/gradient 纹理/动画/vignette/
 exposure 同前登记。SwiftShader 是 CPU Vulkan，
 真 GPU 帧率未验。
+
+## Env 槽升 envAtlas 真纹理采样（线 7，2027-01-01 实测）
+
+上节 env 槽 analytic 逐像素求值已被本节取代：新增
+`envatlas.rt`（lib 面）把 Extract `environment=studio:0.25`
+半球梯度 + 两 softbox lobe 烘焙为八面体 atlas 纹理
+128×128 RGBA16F、8 级 mip（21845 texel），mip0 为锐
+radiance（0.90·pow96 lobe），高 mip 为真 2×2 box 能量
+守恒下采样链（generateMips 形态）；staging buffer 上传
+（UNDEFINED→TRANSFER_DST→SHADER_READ_ONLY，fence），
+env pass binding4 绑 atlas + linear trilinear sampler，
+shader `textureLod` 八面体采样：漫反射 irradiance 取
+LOD6（2×2 模糊级、保粗方向）沿世界法线，镜面 radiance
+取 roughness×7 沿反射方向，Fresnel/albedo/spec 闭包
+不变。**是真纹理采样，但不是外部 envAtlas 资产**——
+烘焙源仍是 Extract studio 声明，如实标注；PlayCanvas
+env 资产加载仍 blocked。GPL 一行不抄。env GLSL lowering
+1912→1759 words。
+
+factorial 复测（SwiftShader 软件 Vulkan，854×480，
+coverage/combine/planar/bloom 与上节逐项一致）：env
+layer mean 线性 0.030153→**0.028066（-6.9%）**、max
+0.2013→0.1371；env Δbyte +3.96→+3.75、both +12.41→
++12.27、all 92.46→**92.33**。对 bob traced（76.58）
+过冲 +15.88（+20.7%）→**+15.75（+20.6%）**：微收敛、
+未消除——env 槽本就只占过冲小头，主因仍是 planar
+远地板掠射锐利镜像（无 roughness blur）、bloom 与
+平色背景（corner [64,74,78] vs bob [46,65,60]），
+不调权重凑 bob。中间试过「解析预滤公式烘焙 + max
+mip 单 texel irradiance」一版，过冲反升至 +15.97
+（单 texel 丢方向性 + 旧 analytic 0.30·pow4 lobe
+漫反射高估约一个数量级：pow96 lobe 积分 ≈ 峰值/97），
+已弃用并换 box 链，如实登记。interaction +0.000030，
+composite 重构 max_diff env/all 0.007660/0.007446
+（f16 量级）。selftest 47→50（八面体往返网格、烘焙
+mip0 texel 对拍 + max mip 全局均值能量守恒、CPU
+textureLod 参考峰值随粗糙度单调衰减）。负向探针：坏
+ICD exit 3 BLOCKED 无假帧、未知槽 ssao exit 1。
+帧只进 build/（welcome/env/factorial/vs-bob PPM +
+stats），不进 preview/台账，bob traced 唯一验收。
+
+残余（loud/简化登记）：外部 envAtlas 资产未加载
+（烘焙源为 Extract studio 声明）；八面体折叠缝 texel
+box 平均跨缝（近似登记）；irradiance LOD6 为模糊
+平均近似、非真余弦卷积积分；planar roughness blur、
+bloom mip 金字塔、vignette/exposure 同前登记。
+SwiftShader 是 CPU Vulkan，真 GPU 帧率未验。

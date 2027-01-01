@@ -16,6 +16,7 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
 | `subsurface` | `eevee_subsurface.hh/.cc`、`eevee_subsurface_shared.hh` | Burley setup/eval/pdf/sample、16 样本黄金角预计算、min_radius、split radiance 决策、setup→convolve、SSS 门控 |
 | `combine` | `shaders/eevee_deferred_combine.bsl.hh`、colorspace/sampling clamp | per-pixel CPU 参考：bin 索引取 radiance、exit color 平方、diffuse/specular/transmission 桶、feedback 先于 clamp、clamp 后 scale、NaN 品红/feedback 黑、平均法线/粗糙度 |
 | `exec` | deferred 管线形态（线 7 执行面，`docs/EEVEE_DEFERRED_EXEC.md`） | mini deferred 真执行：CPU 光栅 336 三角形场景 → 打包 GBuffer（header/albedo/spec/八面体法线/10bit roughness/depth，逐像素解包断言）→ HiZ 7 mip 真算+逐 texel 独立重算+遮挡查询 → 3 点光源 bin radiance → `combine_pixel` 合成 → PPM（+albedo/normal/depth 调试图） |
+| `envatlas` | envAtlas 八面体纹理形态（线 7） | Extract studio 环境烘焙 128×128 RGBA16F 八面体 atlas + 8 级 box 预滤 mip 链，GPU staging 上传、env pass binding4 linear sampler `textureLod` 真采样（irr LOD6 / spec roughness×7）；外部 envAtlas 资产未加载、折叠缝跨缝平均登记 blocked/近似 |
 | `gpu_*` + `build_gpu.ml` | deferred 管线形态（线 7 GPU 面） | 自有 GLSL（GPL 一行不抄）经 hb_pc_spirv lowering → SwiftShader Vulkan 真 draw：GBuffer MRT（RGBA16F×4 + D32，packed header/albedo/spec/八面体法线/roughness/depth01）→ HiZ R32F 7 mip fragment downsample → lighting+combine 全屏采样合成（+contrib MRT）→ readback 与 CPU 对拍断言（coverage/mean lum/dominance 等）。独立二进制根 `gpu_main.rt`，lib 面不链 GPU |
 
 ## 残余 / loud blocked
@@ -46,7 +47,7 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
 ## 验证
 
 standalone probe（std 预编译 .rti 复用，`--unproved`）：
-`src/main.rt` selftest 42 项全过（语义 36 + exec 6）；
+`src/main.rt` selftest 50 项全过；
 `src/lib.rt` interface 步通过。执行面：
 `ocaml -I tools crates/hb_eevee_deferred/build_exec.ml build`
 出 `build/eevee_deferred.ppm`（320×180，覆盖 89.7%，

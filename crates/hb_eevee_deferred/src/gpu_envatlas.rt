@@ -1,0 +1,120 @@
+// EnvAtlas GPU upload (eevee branch line 7): bake
+// the octahedral studio atlas on CPU
+// (hb_eevee_deferred::envatlas, RGBA16F, roughness
+// prefilter mip chain), stage it through a
+// host-visible buffer and copy every mip into a
+// sampled Vulkan image (UNDEFINED -> TRANSFER_DST
+// -> SHADER_READ_ONLY, fenced). The env layer pass
+// binds it at descriptor binding 4 with a linear
+// trilinear sampler and samples textureLod by
+// roughness (diffuse irradiance at max LOD). Any
+// failure is a loud error, never an analytic
+// fallback. SwiftShader software Vulkan; bob
+// traced remains sole acceptance, frames build/.
+
+use hb_gpu::sys::*;
+
+use hb_eevee_deferred::envatlas;
+
+use crate::gpu_device::{
+    buffer_write_f32, create_host_buffer, create_image,
+    create_linear_sampler, GpuBuffer, GpuImage, GResult,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_shaders::WelcomeParams;
+use crate::gpu_submit::submit_upload_mips;
+
+#[derive(Drop)]
+pub struct EnvAtlasTexture {
+    pub image: GpuImage,
+    pub sampler: VkHandle,
+    pub staging: GpuBuffer,
+}
+
+impl EnvAtlasTexture {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        self.image.destroy(device);
+        self.staging.destroy(device);
+    }
+}
+
+/// Bake + upload the atlas for one welcome scene.
+/// Texels come from envatlas regeneration over the
+/// Extract studio declaration, never a file/asset.
+pub unsafe fn upload_env_atlas(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    type_flags: &[u32],
+    params: &WelcomeParams,
+) -> GResult<EnvAtlasTexture> {
+    let texels = envatlas::bake_atlas_rgba16f(
+        params.background,
+        params.env_lobe_dir,
+        params.env_lobe_color,
+    );
+    // Pack u16 pairs into f32 bit patterns for the
+    // existing host-buffer write path (byte-exact).
+    let mut packed: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < texels.len() {
+        let word = (texels[i] as u32) | ((texels[i + 1] as u32) << 16);
+        packed.push(f32::from_bits(word));
+        i += 2;
+    }
+    let staging = create_host_buffer(
+        device,
+        type_flags,
+        (texels.len() * 2) as u64,
+        VK_BUFFER_USAGE_TRANSFER_SRC,
+        "welcome envAtlas staging",
+    )?;
+    if let Err(e) = buffer_write_f32(device, &staging, &packed[..]) {
+        staging.destroy(device);
+        return Err(e);
+    }
+    let image = match create_image(
+        device,
+        type_flags,
+        FORMAT_RGBA16F,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_COLOR,
+        envatlas::ATLAS_SIZE,
+        envatlas::ATLAS_SIZE,
+        envatlas::ATLAS_MIPS,
+        "welcome envAtlas",
+    ) {
+        Ok(img) => img,
+        Err(e) => {
+            staging.destroy(device);
+            return Err(e);
+        }
+    };
+    let sampler = match create_linear_sampler(device, envatlas::ATLAS_MAX_LOD) {
+        Ok(s) => s,
+        Err(e) => {
+            image.destroy(device);
+            staging.destroy(device);
+            return Err(e);
+        }
+    };
+    let texture = EnvAtlasTexture { image, sampler, staging };
+    match submit_upload_mips(
+        device,
+        queue,
+        family,
+        texture.image.image,
+        texture.staging.buffer,
+        envatlas::ATLAS_SIZE,
+        envatlas::ATLAS_MIPS,
+    ) {
+        Ok(()) => Ok(texture),
+        Err(e) => {
+            texture.destroy(device);
+            Err(e)
+        }
+    }
+}

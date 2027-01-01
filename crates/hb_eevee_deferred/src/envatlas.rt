@@ -1,0 +1,323 @@
+// Octahedral envAtlas for the composite env slot
+// (eevee branch line 7): the analytic studio
+// environment (Extract background hemisphere gradient
+// + two softbox lobes) is BAKED once on CPU into an
+// octahedral atlas texture with a roughness-prefilter
+// mip chain, uploaded to a sampled Vulkan image, and
+// the env layer shader samples it with textureLod
+// (binding 4 of the env pass) instead of evaluating
+// the analytic formula per pixel. This is true
+// texture sampling of a real bound atlas; what it is
+// NOT is an external envAtlas asset (no PlayCanvas
+// env asset is loaded -- the bake source is the same
+// Extract studio declaration, labelled as such).
+//
+// Prefilter semantics (own, no upstream text): mip 0
+// is the sharp studio radiance (gradient + 0.90*
+// pow96 softbox lobes, the old analytic specular
+// lobe); higher mips are a true energy-conserving
+// 2x2 box downsample chain (generateMips shape), so
+// roughness LOD gets real prefilter peak falloff and
+// the diffuse irradiance level (LOD 6) is the
+// cosine-blurred environment average instead of the
+// old analytic gradient + 0.30*pow4 lobe term, which
+// overestimated softbox diffuse by an order of
+// magnitude (a pow96 lobe integrates to ~1/97 of
+// its peak). Octahedral seam texels box-average
+// across the fold: registered approximation. bob
+// traced remains sole acceptance; frames build/.
+
+/// Atlas edge length (square octahedral map).
+pub const ATLAS_SIZE: u32 = 128;
+/// Prefilter mip count: 128,64,32,16,8,4,2,1.
+pub const ATLAS_MIPS: u32 = 8;
+/// Max LOD (1x1 global average).
+pub const ATLAS_MAX_LOD: f32 = 7.0;
+/// Diffuse irradiance LOD: 2x2 blurred level, keeps
+/// coarse directionality (zenith vs ground).
+pub const ATLAS_IRR_LOD: f32 = 6.0;
+
+pub fn mip_size(mip: u32) -> u32 {
+    let s = ATLAS_SIZE >> mip;
+    if s == 0 { 1 } else { s }
+}
+
+/// Texel offset (in RGBA texels) of one mip inside
+/// the concatenated bake.
+pub fn mip_texel_offset(mip: u32) -> usize {
+    let mut off = 0usize;
+    let mut m = 0u32;
+    while m < mip {
+        let s = mip_size(m) as usize;
+        off += s * s;
+        m += 1;
+    }
+    off
+}
+
+pub fn atlas_texel_count() -> usize {
+    mip_texel_offset(ATLAS_MIPS)
+}
+
+fn normalize3(d: [f32; 3]) -> [f32; 3] {
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if l <= 0.0 {
+        return [0.0, 0.0, 1.0];
+    }
+    [d[0] / l, d[1] / l, d[2] / l]
+}
+
+/// Octahedral encode: unit direction -> uv in [0,1]^2
+/// (z is the up axis, matching the studio gradient).
+/// GLSL mirror lives in gpu_shaders env layer.
+pub fn oct_encode(dir: [f32; 3]) -> [f32; 2] {
+    let d = normalize3(dir);
+    let manhattan = d[0].abs() + d[1].abs() + d[2].abs();
+    let mut x = d[0] / manhattan;
+    let mut y = d[1] / manhattan;
+    if d[2] < 0.0 {
+        let fx = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let fy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = fx;
+        y = fy;
+    }
+    [x * 0.5 + 0.5, y * 0.5 + 0.5]
+}
+
+/// Octahedral decode: uv -> unit direction.
+pub fn oct_decode(uv: [f32; 2]) -> [f32; 3] {
+    let x = uv[0] * 2.0 - 1.0;
+    let y = uv[1] * 2.0 - 1.0;
+    let z = 1.0 - x.abs() - y.abs();
+    let (mut px, mut py) = (x, y);
+    if z < 0.0 {
+        px = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        py = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+    }
+    normalize3([px, py, z])
+}
+
+/// Hemisphere gradient of the studio environment.
+pub fn env_gradient(dir: [f32; 3], background: [f32; 3]) -> [f32; 3] {
+    let t = dir[2] * 0.5 + 0.5;
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let ground = background[c] * 0.55;
+        let sky = background[c] * 1.6 + [0.010, 0.022, 0.026][c];
+        out[c] = ground + (sky - ground) * t;
+        c += 1;
+    }
+    out
+}
+
+/// Sharp env radiance along dir (mip 0 bake
+/// integrand; roughness blur comes from the mip
+/// box-downsample chain, not this formula). The
+/// roughness argument is retained for the CPU
+/// reference shape: sharp(r)/coeff(r) interpolate
+/// toward the broad lobe, bake uses r=0 only.
+pub fn env_radiance(
+    dir: [f32; 3],
+    roughness: f32,
+    background: [f32; 3],
+    lobe_dir: [[f32; 3]; 2],
+    lobe_color: [[f32; 3]; 2],
+) -> [f32; 3] {
+    let r = roughness.clamp(0.0, 1.0);
+    let sharp = 4.0 + 92.0 * (1.0 - r) * (1.0 - r);
+    let coeff = 0.90 - 0.60 * r;
+    let d = normalize3(dir);
+    let mut out = env_gradient(d, background);
+    let mut i = 0usize;
+    while i < 2 {
+        let cos = (d[0] * lobe_dir[i][0]
+            + d[1] * lobe_dir[i][1]
+            + d[2] * lobe_dir[i][2])
+            .max(0.0);
+        let k = coeff * cos.powf(sharp);
+        let mut c = 0usize;
+        while c < 3 {
+            out[c] += lobe_color[i][c] * k;
+            c += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// f32 -> IEEE half bits (round-to-nearest-even on
+/// the mantissa, flush subnormal inputs to zero;
+/// atlas values are small positive radiance).
+pub fn f32_to_f16(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7e00;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7fffff;
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp <= 0 {
+        return sign;
+    }
+    let mut half = sign | ((exp as u16) << 10) | ((mant >> 13) as u16);
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && half & 1 == 1) {
+        half += 1;
+    }
+    half
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x3ff) as f32;
+    if exp == 0 {
+        return sign * (mant / 1024.0) * (1.0 / 16384.0);
+    }
+    if exp == 31 {
+        return if mant == 0.0 { sign * f32::INFINITY } else { f32::NAN };
+    }
+    sign * (1.0 + mant / 1024.0) * (2.0f32).powf((exp - 15) as f32)
+}
+
+/// Bake the full mip chain as RGBA16F texels,
+/// concatenated mip 0..MIPS (upload layout). Mip 0
+/// texel direction = oct_decode of the texel centre
+/// through the sharp radiance; mip m>0 is the 2x2
+/// box average of mip m-1 (energy-conserving
+/// prefilter, generateMips shape).
+pub fn bake_atlas_rgba16f(
+    background: [f32; 3],
+    lobe_dir: [[f32; 3]; 2],
+    lobe_color: [[f32; 3]; 2],
+) -> Vec<u16> {
+    // f32 mip chain first, quantise at the end.
+    let mut chain: Vec<Vec<f32>> = Vec::new();
+    let size0 = ATLAS_SIZE as usize;
+    let mut mip0: Vec<f32> = Vec::new();
+    let mut y = 0usize;
+    while y < size0 {
+        let mut x = 0usize;
+        while x < size0 {
+            let uv = [
+                (x as f32 + 0.5) / size0 as f32,
+                (y as f32 + 0.5) / size0 as f32,
+            ];
+            let rgb = env_radiance(
+                oct_decode(uv), 0.0, background, lobe_dir, lobe_color,
+            );
+            mip0.push(rgb[0].max(0.0));
+            mip0.push(rgb[1].max(0.0));
+            mip0.push(rgb[2].max(0.0));
+            mip0.push(1.0);
+            x += 1;
+        }
+        y += 1;
+    }
+    chain.push(mip0);
+    let mut mip = 1u32;
+    while mip < ATLAS_MIPS {
+        let prev_size = mip_size(mip - 1) as usize;
+        let size = mip_size(mip) as usize;
+        let mut level: Vec<f32> = Vec::new();
+        let mut y = 0usize;
+        while y < size {
+            let mut x = 0usize;
+            while x < size {
+                let mut acc = [0.0f32; 4];
+                let mut dy = 0usize;
+                while dy < 2 {
+                    let mut dx = 0usize;
+                    while dx < 2 {
+                        let px = (x * 2 + dx).min(prev_size - 1);
+                        let py = (y * 2 + dy).min(prev_size - 1);
+                        let base = (py * prev_size + px) * 4;
+                        let mut c = 0usize;
+                        while c < 4 {
+                            acc[c] += chain[(mip - 1) as usize][base + c];
+                            c += 1;
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                let mut c = 0usize;
+                while c < 4 {
+                    level.push(acc[c] * 0.25);
+                    c += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        chain.push(level);
+        mip += 1;
+    }
+    let mut out: Vec<u16> = Vec::new();
+    let mut mip = 0usize;
+    while mip < chain.len() {
+        let mut i = 0usize;
+        while i < chain[mip].len() {
+            out.push(f32_to_f16(chain[mip][i]));
+            i += 1;
+        }
+        mip += 1;
+    }
+    out
+}
+
+fn texel_rgb(atlas: &[u16], mip: u32, x: u32, y: u32) -> [f32; 3] {
+    let size = mip_size(mip);
+    let cx = x.min(size - 1) as usize;
+    let cy = y.min(size - 1) as usize;
+    let base = (mip_texel_offset(mip) + cy * size as usize + cx) * 4;
+    [
+        f16_to_f32(atlas[base]),
+        f16_to_f32(atlas[base + 1]),
+        f16_to_f32(atlas[base + 2]),
+    ]
+}
+
+fn sample_mip(atlas: &[u16], mip: u32, uv: [f32; 2]) -> [f32; 3] {
+    let size = mip_size(mip) as f32;
+    let fx = (uv[0].clamp(0.0, 1.0) * size - 0.5).max(0.0);
+    let fy = (uv[1].clamp(0.0, 1.0) * size - 0.5).max(0.0);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let c00 = texel_rgb(atlas, mip, x0, y0);
+    let c10 = texel_rgb(atlas, mip, x0 + 1, y0);
+    let c01 = texel_rgb(atlas, mip, x0, y0 + 1);
+    let c11 = texel_rgb(atlas, mip, x0 + 1, y0 + 1);
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let top = c00[c] + (c10[c] - c00[c]) * tx;
+        let bot = c01[c] + (c11[c] - c01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+        c += 1;
+    }
+    out
+}
+
+/// CPU reference for the shader's textureLod(atlas,
+/// octUv(dir), lod): bilinear + mip lerp, clamp edge.
+pub fn sample_cpu(atlas: &[u16], dir: [f32; 3], lod: f32) -> [f32; 3] {
+    let uv = oct_encode(dir);
+    let l = lod.clamp(0.0, ATLAS_MAX_LOD);
+    let m0 = l.floor() as u32;
+    let m1 = (m0 + 1).min(ATLAS_MIPS - 1);
+    let t = l - m0 as f32;
+    let a = sample_mip(atlas, m0, uv);
+    let b = sample_mip(atlas, m1, uv);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}

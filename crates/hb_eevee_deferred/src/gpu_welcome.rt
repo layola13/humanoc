@@ -2,17 +2,13 @@
 // true welcome geometry (Extract + GLB) into packed
 // GBuffer MRT at 854x480 on SwiftShader Vulkan, HiZ
 // 7-mip pyramid, lighting+combine, then producers:
-// planar mirrored-GLB reflection layer (GBuffer
-// mask/Fresnel), analytic studio env IBL layer
-// (GBuffer), bloom layer (threshold bright-pass over
-// combined HDR + separable Gaussian blur H/V).
-// Composite samples combined/planar/env/bloom at
-// bindings 0/1/2/3, nonzero weights, 8 factorial
-// variants (2^3) off one GBuffer; readback stats +
-// bob traced side-by-side when supplied. Evidence in
-// build/eevee-deferred-welcome* only; bob traced sole
-// acceptance, no preview/ledger. No device = Blocked
-// exit 3, never a fake frame.
+// planar mirrored-GLB reflection, envAtlas octahedral
+// texture IBL (baked atlas, textureLod), bloom
+// (threshold bright-pass + separable blur H/V).
+// Composite bindings 0/1/2/3 nonzero weights, 8
+// factorial variants off one GBuffer; evidence in
+// build/eevee-deferred-welcome* only, bob traced sole
+// acceptance. No device = Blocked exit 3.
 use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device, FogDevice};
 use hb_gpu::probe::ProbeOutcome;
 use hb_gpu::resources::create_shader_module;
@@ -22,6 +18,7 @@ use hb_eevee_deferred::exec;
 use hb_eevee_deferred::{composite, gbuffer, hiz};
 
 use crate::gpu_device::*;
+use crate::gpu_envatlas::upload_env_atlas;
 use crate::gpu_frame::GpuOutcome;
 use crate::gpu_shaders::{lower_welcome, WelcomeWords, WELCOME_H, WELCOME_W};
 use crate::gpu_submit::{submit_copy_to_buffer, submit_draw, DrawPass};
@@ -39,6 +36,7 @@ struct Res {
     framebuffers: Vec<VkHandle>,
     pipelines: Vec<VkHandle>,
     sampler: VkHandle,
+    atlas: Option<crate::gpu_envatlas::EnvAtlasTexture>,
     sets: Vec<SamplerSets>,
 }
 
@@ -62,6 +60,9 @@ impl Res {
         }
         if self.sampler != 0 {
             vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if let Some(atlas) = &self.atlas {
+            atlas.destroy(device);
         }
         for h in &self.modules {
             vkDestroyShaderModule(device, *h, std::ptr::null());
@@ -105,9 +106,8 @@ pub fn run_welcome(
     bob_ppm: Option<&str>,
     plan: composite::CompositePlan,
 ) -> GpuOutcome {
-    // All three producers run below; `plan` selects
-    // the primary factorial frame, all eight are
-    // always rendered/measured.
+    // All producers run; `plan` selects the primary
+    // factorial frame, all eight always measured.
     if let Err(e) = composite::validate(plan) {
         return GpuOutcome::Blocked(String::from(e));
     }
@@ -188,13 +188,10 @@ unsafe fn run_inner(
         | VK_IMAGE_USAGE_COLOR_ATTACHMENT
         | VK_IMAGE_USAGE_TRANSFER_SRC;
 
-    // Images: 0..4 GBuffer (header/albedo/spec/normal/
-    // emissive), 5 depth, 6 HiZ, 7..8 combine (sampled
-    // by composite), 9..16 factorial main colors (2^3
-    // planar/env/bloom), 17..21 mirrored-scene GBuffer,
-    // 22 mirror depth, 23..24 mirror combine, 25 planar
-    // layer, 26 env layer, 27 bloom bright, 28 bloom
-    // blur-H, 29 bloom layer (blur-V output).
+    // Images: 0..4 GBuffer, 5 depth, 6 HiZ, 7..8
+    // combine, 9..16 factorial mains, 17..21 mirror
+    // GBuffer, 22 mirror depth, 23..24 mirror combine,
+    // 25 planar, 26 env, 27..29 bloom bright/H/V.
     let mut i = 0;
     while i < 5 {
         let img = create_image(
@@ -307,11 +304,9 @@ unsafe fn run_inner(
     .map_err(outcome_string)?;
     res.buffers.push(readback);
 
-    // Modules: 0 gbuffer vs, 1 gbuffer fs, 2 fullscreen
-    // vs, 3 hiz seed, 4 hiz down, 5 combine, 6 combine
-    // mirror, 7 planar, 8 env, 9 bloom bright, 10 bloom
-    // blur H, 11 bloom blur V, 12..19 composite
-    // factorial variants.
+    // Modules: 0/1 gbuffer, 2 fullscreen, 3/4 hiz,
+    // 5/6 combine(+mirror), 7 planar, 8 env, 9..11
+    // bloom, 12..19 composite factorial variants.
     let module_words: [&[u32]; 20] = [
         &words.gbuffer_vs[..],
         &words.gbuffer_fs[..],
@@ -398,21 +393,29 @@ unsafe fn run_inner(
         ]],
     )
     .map_err(outcome_string)?;
-    // Env layer set: main GBuffer header/normal/albedo/
-    // spec.
+    // EnvAtlas bake+upload (RGBA16F prefilter mips),
+    // env-pass binding 4, linear trilinear sampler.
+    let atlas = upload_env_atlas(device, queue, family, type_flags, &scene.params)
+        .map_err(outcome_string)?;
+    println!("eevee-deferred-welcome: envAtlas uploaded {}x{} mips={} texels={}",
+        hb_eevee_deferred::envatlas::ATLAS_SIZE,
+        hb_eevee_deferred::envatlas::ATLAS_SIZE,
+        hb_eevee_deferred::envatlas::ATLAS_MIPS,
+        hb_eevee_deferred::envatlas::atlas_texel_count());
     let env_sets = create_sampler_sets(
         device,
-        res.sampler,
+        atlas.sampler,
         &[vec![
             res.images[0].view,
             res.images[3].view,
             res.images[1].view,
             res.images[2].view,
+            atlas.image.view,
         ]],
     )
     .map_err(outcome_string)?;
-    // Bloom sets: bright-pass reads combined HDR,
-    // blur-H reads bright, blur-V reads blur-H.
+    res.atlas = Some(atlas);
+    // Bloom sets: bright<-combined, H<-bright, V<-H.
     let bloom_bright_sets = create_sampler_sets(
         device, res.sampler, &[vec![res.images[7].view]],
     )
@@ -425,10 +428,8 @@ unsafe fn run_inner(
         device, res.sampler, &[vec![res.images[28].view]],
     )
     .map_err(outcome_string)?;
-    // Composite set: binding 0 = combined HDR, 1 =
-    // planar reflection layer, 2 = env IBL layer, 3 =
-    // bloom layer (all real producer textures, sampled
-    // at nonzero weights 1.0 / 0.25 / 0.35).
+    // Composite set: 0 combined, 1 planar, 2 env,
+    // 3 bloom (weights 1.0 / 0.25 / 0.35).
     let composite_sets = create_sampler_sets(
         device,
         res.sampler,
@@ -449,9 +450,8 @@ unsafe fn run_inner(
     let bloom_blur_h_layout_handle = bloom_blur_h_sets.layout;
     let bloom_blur_v_layout_handle = bloom_blur_v_sets.layout;
     let composite_layout_handle = composite_sets.layout;
-    // Sets order: 0 hiz, 1 combine, 2 mirror combine,
-    // 3 planar, 4 env, 5 composite, 6 bloom bright,
-    // 7 bloom blur-H, 8 bloom blur-V.
+    // Sets: 0 hiz, 1 combine, 2 mirror, 3 planar,
+    // 4 env, 5 composite, 6..8 bloom bright/H/V.
     res.sets.push(hiz_sets);
     res.sets.push(combine_sets);
     res.sets.push(mirror_combine_sets);
@@ -514,8 +514,7 @@ unsafe fn run_inner(
         false,
     )
     .map_err(outcome_string)?;
-    // Combine leaves its attachments shader-readable:
-    // composite samples combined HDR as binding 0.
+    // Combine attachments stay shader-readable.
     let combine_rp = create_render_pass(
         device,
         &[FORMAT_RGBA16F, FORMAT_RGBA16F],
@@ -530,8 +529,7 @@ unsafe fn run_inner(
         false,
     )
     .map_err(outcome_string)?;
-    // Reflection layer passes leave their attachment
-    // shader-readable for the composite bindings 1/2.
+    // Layer attachments stay shader-readable.
     let layer_rp = create_render_pass(
         device,
         &[FORMAT_RGBA16F],
@@ -874,7 +872,7 @@ unsafe fn run_inner(
 
     // Draws 12..16: producer layers, in dependency
     // order: planar (GBuffer mask/Fresnel x mirrored
-    // combined), env (analytic studio IBL over
+    // combined), env (envAtlas texture IBL over
     // GBuffer), bloom bright (threshold over combined
     // HDR), bloom blur H, bloom blur V (= bloom layer).
     let layer_draws: [(VkHandle, VkHandle, VkHandle, usize, &str); 5] = [
