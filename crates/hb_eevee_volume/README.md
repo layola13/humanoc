@@ -20,14 +20,23 @@ headlight beams with analytic SSS test channel), `composite`
 SSS channel weight registered), `shadow_map`
 (per-light 128x128 depth shadow atlas, true outer-cone
 frustum, cube/body box + floor occluders, PCSS sampled
-in froxel scatter for welcome/car: 3x3 blocker search
+in froxel scatter for welcome/car: 9x9 blocker search
+over the capped penumbra footprint (search radius =
+penumbra radius by similar triangles; the old 3x3
+window returned exactly lit inside the true penumbra)
 -> average blocker depth -> similar-triangles penumbra
 radius for the descriptor emitter/panel radius
 (welcome 0.38, car 0.07; representative 2.50/2.81
-texels, cap 4) -> 5x5 PCF at step radius/2, contact
-hardening + distance softening; emitter <= 0 is exactly
-the old 3x3 PCF point-light twin, no-blocker exactly
-lit; synthetic keeps analytic sphere),
+texels, cap 4) -> disc-marginal weighted PCF taps
+i*radius/4 (i=-3..3, w=sqrt(1-(i/4)^2), continuous
+receiver texel position; continuous limit is the exact
+circular-segment disc visibility -- half-plane oracle
+audit welcome mae/max/jump 0.0047/0.022/0.167 vs old
+0.0246/0.236/0.40, car 0.0117/0.067/0.306 vs
+0.0134/0.177/0.40), contact hardening + distance
+softening; emitter <= 0 is exactly the old 3x3 PCF
+point-light twin (inner search subset), no-blocker
+exactly lit; synthetic keeps analytic sphere),
 `light_probe` (5x3x5 baked SH L2 irradiance grid
 sampled trilinearly in froxel scatter, welcome mode 3,
 mode 2 = L1 twin; DC replaces the constant ambient
@@ -148,8 +157,9 @@ executed in scatter (welcome; L2 only, no L3+; baked
 from analytic proxies, not a captured cubemap/true
 GI bake; shadow
 atlas likewise analytic occluder proxies, not true
-GLB depth; PCSS blocker search window 3x3 + penumbra
-cap 4 texels truncate wider penumbrae), SSS cone-
+GLB depth; PCSS penumbra cap 4 texels still truncates
+wider true penumbrae -- cap-geometry oracle audit
+mae/max/jump 0.070/0.196/0.167, registered), SSS cone-
 coupled entry (shadow-coupled entry executed, see
 above; rejection executes over the
 materialised analytic-geometry G-buffer; cross-line

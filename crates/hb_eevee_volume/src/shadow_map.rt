@@ -25,23 +25,26 @@
 // real cone, wide for welcome and tight for car.
 // Scatter sampling projects the froxel centre into the
 // light frame and PCSS-compares stored depth + bias
-// against the froxel distance: a 3x3 blocker search
-// averages the occluding tap depths, the penumbra
-// radius follows similar triangles for the descriptor
-// emitter (panel) radius --
+// against the froxel distance: a blocker search over
+// the capped penumbra footprint (+-4 texels, 9x9;
+// search radius = penumbra radius by similar
+// triangles) averages the occluding tap depths, the
+// penumbra radius follows similar triangles for the
+// descriptor emitter (panel) radius --
 //   r_world = emitter * (dist - blocker) / blocker
 // at the receiver, converted to atlas texels through
 // the cone footprint 2*dist*tan_outer/RES and capped
-// at SHADOW_PENUMBRA_MAX_TEXELS -- then a 5x5 PCF at
-// step r/2 texels gives contact hardening (blocker at
-// the receiver -> r -> 0 -> hard) and distance
-// softening from one formula, instead of the old fixed
-// 3x3 texel blur at every depth. Emitter radius <= 0
-// is the point-light twin: exactly the old 3x3 PCF.
-// No occluding tap in the search window is exactly lit
-// (the old all-lit case); an occluder farther than the
-// search window whose penumbra would reach the froxel
-// is the registered tap-cap residual. The lit fraction
+// at SHADOW_PENUMBRA_MAX_TEXELS -- then a disc-
+// marginal weighted PCF (taps i*r/4, i=-3..3) gives
+// contact hardening (blocker at the receiver -> r ->
+// 0 -> hard) and distance softening from one formula,
+// instead of the old fixed 3x3 texel blur at every
+// depth. Emitter radius <= 0 is the point-light twin:
+// exactly the old 3x3 PCF (inner subset of the search
+// window). No occluding tap in the search window is
+// exactly lit; a true penumbra wider than the cap
+// still truncates (registered tap-cap residual,
+// half-plane oracle audit below). The lit fraction
 // maps through the same 0.08 floor the analytic shadow
 // used (ambient leak floor, kept for continuity).
 // Modes (SceneDesc::shadow_mode): 0 = off (shadow 1,
@@ -55,10 +58,33 @@
 pub const SHADOW_RES: u32 = 128;
 pub const SHADOW_BIAS: f32 = 0.03;
 pub const SHADOW_FLOOR: f32 = 0.08;
-/// PCSS penumbra cap in atlas texels (5x5 taps at step
-/// r/2 span at most +-4 texels; wider true penumbrae
-/// truncate, registered tap-cap residual).
+/// PCSS penumbra cap in atlas texels (PCF taps span at
+/// most +-4 texels; wider true penumbrae truncate,
+/// registered tap-cap residual).
 pub const SHADOW_PENUMBRA_MAX_TEXELS: f32 = 4.0;
+/// Blocker-search half-width in texels. Similar
+/// triangles: an occluder that can block any part of
+/// the emitter disc from the receiver lies within the
+/// penumbra radius of the receiver's shadow-map
+/// position (search radius = penumbra radius exactly),
+/// so the search window must cover the capped
+/// penumbra footprint. The old 3x3 window returned
+/// exactly lit for receivers 1-2 texels inside the
+/// true penumbra (half-plane oracle audit: max lit
+/// error 0.236 welcome-like, adjacent jump 0.40).
+pub const SHADOW_BLOCKER_SEARCH_TEXELS: i32 = 4;
+/// Disc-marginal PCF weights for tap offsets
+/// i*radius/4, i = -3..3: w_i = sqrt(1-(i/4)^2), the
+/// emitter disc's lateral marginal profile (taps at
+/// +-radius have weight exactly 0, so -3..3 is the
+/// full kernel). Continuous limit is the exact
+/// circular-segment visibility; the old 5x5 box PCF
+/// overestimated penumbra tails. GPU mirrors these
+/// constants (gpu_shadow + gpu_plan GLSL).
+pub const SHADOW_PCF_DISC_WEIGHTS: [f32; 7] = [
+    0.66143783, 0.86602540, 0.96824584, 1.0, 0.96824584,
+    0.86602540, 0.66143783,
+];
 
 /// PCSS penumbra radius in atlas texels (header
 /// derivation). Pure: emitter <= 0 (point light),
@@ -407,18 +433,25 @@ pub fn sample_atlas(
         return 1.0;
     }
     let res = SHADOW_RES as f32;
-    let cx = ((u * 0.5 + 0.5) * res).floor();
-    let cy = ((v * 0.5 + 0.5) * res).floor();
-    // Blocker search + point-light PCF share the 3x3
-    // window: lit count for the twin, occluding-depth
-    // sum/count for the PCSS average blocker.
+    // Continuous receiver texel position: PCF taps
+    // offset from here (integer cx + floor biased taps
+    // -0.5 texel, lit systematically low on the shadow
+    // side of an edge -- oracle audit).
+    let cx_f = (u * 0.5 + 0.5) * res;
+    let cy_f = (v * 0.5 + 0.5) * res;
+    let cx = cx_f.floor();
+    let cy = cy_f.floor();
+    // Blocker search covers the capped penumbra
+    // footprint (+-SHADOW_BLOCKER_SEARCH_TEXELS); the
+    // point-light twin's lit count is the inner 3x3
+    // subset, exactly the old PCF.
     let mut lit3 = 0.0f32;
     let mut blocker_sum = 0.0f32;
     let mut blocker_n = 0.0f32;
-    let mut dy = -1i32;
-    while dy <= 1 {
-        let mut dx = -1i32;
-        while dx <= 1 {
+    let mut dy = -SHADOW_BLOCKER_SEARCH_TEXELS;
+    while dy <= SHADOW_BLOCKER_SEARCH_TEXELS {
+        let mut dx = -SHADOW_BLOCKER_SEARCH_TEXELS;
+        while dx <= SHADOW_BLOCKER_SEARCH_TEXELS {
             let stored = atlas_texel(
                 atlas,
                 li,
@@ -426,7 +459,9 @@ pub fn sample_atlas(
                 cy + dy as f32,
             );
             if stored + SHADOW_BIAS >= dist {
-                lit3 += 1.0;
+                if dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 {
+                    lit3 += 1.0;
+                }
             } else {
                 blocker_sum += stored;
                 blocker_n += 1.0;
@@ -448,24 +483,124 @@ pub fn sample_atlas(
         blocker,
         frame.tan_outer,
     );
-    let step = radius * 0.5;
-    let mut lit = 0.0f32;
-    let mut ky = -2i32;
-    while ky <= 2 {
-        let mut kx = -2i32;
-        while kx <= 2 {
+    // Disc-marginal weighted PCF, taps at i*radius/4
+    // (weights SHADOW_PCF_DISC_WEIGHTS, separable).
+    let step = radius * 0.25;
+    let mut lit_w = 0.0f32;
+    let mut w_sum = 0.0f32;
+    let mut ky = -3i32;
+    while ky <= 3 {
+        let wy = SHADOW_PCF_DISC_WEIGHTS[(ky + 3) as usize];
+        w_sum += wy;
+        let mut kx = -3i32;
+        while kx <= 3 {
             let stored = atlas_texel(
                 atlas,
                 li,
-                (cx + kx as f32 * step).floor(),
-                (cy + ky as f32 * step).floor(),
+                (cx_f + kx as f32 * step).floor(),
+                (cy_f + ky as f32 * step).floor(),
             );
             if stored + SHADOW_BIAS >= dist {
-                lit += 1.0;
+                lit_w += SHADOW_PCF_DISC_WEIGHTS[(kx + 3) as usize]
+                    * wy;
             }
             kx += 1;
         }
         ky += 1;
     }
-    SHADOW_FLOOR + (1.0 - SHADOW_FLOOR) * (lit / 25.0)
+    SHADOW_FLOOR
+        + (1.0 - SHADOW_FLOOR) * (lit_w / (w_sum * w_sum))
+}
+
+/// Analytic disc-emitter visibility oracle audit: a
+/// half-plane occluder (x < 0) at depth `blocker`
+/// between a disc emitter of radius `emitter` in the
+/// light plane and receivers at depth `dist` scanned
+/// across the edge in texel steps. The exact visible
+/// fraction of the disc is the circular-segment form
+/// V = (acos(t/e) - (t/e)*sqrt(1-(t/e)^2)) / pi with
+/// t = -x*blocker/(dist-blocker) (similar triangles:
+/// the ray receiver->emitter point ex crosses the
+/// occluder plane at x*blocker/dist +
+/// ex*(dist-blocker)/dist). The fabricated atlas tile
+/// stores the half-plane's true Euclidean texel depth
+/// blocker*sqrt(1+(u tan)^2+(v tan)^2) for tx < RES/2
+/// and far elsewhere, so sample_atlas runs its real
+/// projection/search/PCF path against the oracle.
+/// Returns [mae, max_err, max_adjacent_jump] of the
+/// lit fraction (floor mapped out) over the scan
+/// x = (k+0.5)*texel_world, k = -10..9. Diagnosis
+/// surface for the blocker-search footprint: a search
+/// window narrower than the penumbra radius returns
+/// exactly lit inside the true penumbra (cliff).
+pub fn pcss_half_plane_audit(
+    emitter: f32,
+    dist: f32,
+    blocker: f32,
+    tan_outer: f32,
+) -> [f32; 3] {
+    let res = SHADOW_RES as usize;
+    let far = 40.0f32;
+    let mut depth = vec![far; SHADOW_ATLAS_FLOATS];
+    let mut ty = 0usize;
+    while ty < res {
+        let v = ((ty as f32 + 0.5) / res as f32) * 2.0 - 1.0;
+        let mut tx = 0usize;
+        while tx < res / 2 {
+            let u = ((tx as f32 + 0.5) / res as f32) * 2.0 - 1.0;
+            let su = u * tan_outer;
+            let sv = v * tan_outer;
+            depth[ty * res + tx] =
+                blocker * (1.0 + su * su + sv * sv).sqrt();
+            tx += 1;
+        }
+        ty += 1;
+    }
+    // Forward +z, right +x, up +y (light_frame form).
+    let frame = ShadowLight {
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        forward: [0.0, 0.0, 1.0],
+        tan_outer,
+        far,
+        occupied: 0,
+        min_depth: blocker,
+    };
+    let atlas = ShadowAtlas {
+        depth,
+        lights: [frame, frame],
+    };
+    let texel_world = 2.0 * dist * tan_outer / res as f32;
+    let mut mae = 0.0f32;
+    let mut max_err = 0.0f32;
+    let mut max_jump = 0.0f32;
+    let mut prev = -1.0f32;
+    let mut k = -10i32;
+    while k <= 9 {
+        let x = (k as f32 + 0.5) * texel_world;
+        let s = sample_atlas(
+            &atlas,
+            0,
+            [0.0, 0.0, 0.0],
+            [x, 0.0, dist],
+            emitter,
+        );
+        let lit = (s - SHADOW_FLOOR) / (1.0 - SHADOW_FLOOR);
+        let t = (-x * blocker / (dist - blocker) / emitter)
+            .max(-1.0)
+            .min(1.0);
+        let want = (t.acos() - t * (1.0 - t * t).sqrt())
+            / std::f32::consts::PI;
+        let err = (lit - want).abs();
+        mae += err;
+        if err > max_err {
+            max_err = err;
+        }
+        if prev >= 0.0 && (lit - prev).abs() > max_jump {
+            max_jump = (lit - prev).abs();
+        }
+        prev = lit;
+        k += 1;
+    }
+    [mae / 20.0, max_err, max_jump]
 }

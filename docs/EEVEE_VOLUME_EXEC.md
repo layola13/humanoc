@@ -1102,3 +1102,85 @@ cone/shadow 未耦合；SH 只到 L2、探针烘焙自解析
 GPU_BLOCKED、temporal reprojection、froxel 3D
 纹理形态、真 GPU 帧率未验）。diffuse/SSS 分离
 一项残余本轮解除。
+
+## PCSS blocker 搜索足迹 + 圆盘加权 PCF（线5，本轮）
+
+攻登记残余「occluder 在 blocker 搜索窗外、penumbra
+却够得着 froxel」：旧 3x3 blocker 搜索在真 penumbra
+内 1-2 texel 处 blocker_n=0 直接返回恰 lit，5x5 box
+PCF 又高估 penumbra 尾部。基线先复现（同树）：
+welcome occupied GPU=CPU=1,240,344、meanT
+0.924560/0.924561、glow 32.7559/32.7560、bloom
+bright 45694；car occupied 975,346、beam 6.9338、
+bloom 1232；selftest 221、probe 87 ok、gpu_probe
+72 ok。
+
+**诊断 oracle**：新 `shadow_map::pcss_half_plane_audit`
+——半平面 occluder + 圆盘 emitter，解析可见分数为
+圆弓形公式 V=(acos(t)-t*sqrt(1-t^2))/pi，
+t=-x*blocker/((dist-blocker)*emitter)，物化 atlas
+tile 存半平面真欧氏 texel 深度，sample_atlas 走真
+投影/搜索/PCF 路径，20 点 texel 步进扫描 lit 分数
+mae/max/相邻跳变。旧形态实测：welcome-like
+(e0.38/D4/b2/tan60) mae 0.0246/max **0.236**/跳变
+**0.40**（0.6→1.0 悬崖），car-like (e0.07/D3/b1.5/
+tan28) 0.0134/0.177/0.40，cap 几何（真半径 7
+texel > cap 4）0.0725/0.365/0.40。
+
+**形态**：(1) blocker 搜索扩到 cap penumbra 足迹
+±4 texel 9x9（相似三角形：能挡住 emitter 圆盘任一
+部分的 occluder 恰在 penumbra 半径内，搜索半径 =
+penumbra 半径），点光孪生 lit 计数取内层 3x3 子集
+逐位不变；(2) PCF 改圆盘边缘加权：tap i*radius/4
+(i=-3..3，w_i=sqrt(1-(i/4)^2) 可分离，±radius tap
+权重恰 0 故 -3..3 即全核），连续极限与圆弓形解析
+可见分数恒等；(3) PCF tap 从连续接收点 texel 坐标
+cx_f/cy_f 偏移（旧整数 cx+floor 有 -0.5 texel 系统
+偏差，阴影侧 lit 系统性偏低，oracle 扫描定位：
+中间形态 welcome max 0.155/跳变 0.329，改连续坐标
+后 0.022/0.167）。CPU + GLSL（scatter 与 resolve
+sss_shadow 两处）+ 手发 SPIR-V（gpu_shadow）三面
+同步，权重常量单源 shadow_map。Eevee GPL 一行不抄。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧 welcome/car，gpu_probe 3m08s）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 221→**223**（+2：oracle 审计门 welcome
+  mae<0.02/max<0.05/跳变<0.25、car mae<0.035/
+  max<0.10/跳变<0.35、cap max<0.365、搜索半宽=cap
+  恒等；disc 权重 sqrt 边缘形式负向探针，box 核/
+  权重错位即 trip；旧 25ths 检查改加权值域）；
+  probe 88 ok、gpu_probe 72 ok。
+- oracle 实测：welcome mae 0.0246→**0.0047**、max
+  0.236→**0.022**、跳变 0.40→**0.167**；car mae
+  0.0134→0.0117、max 0.177→**0.067**、跳变
+  0.40→0.306（r=2.81 texel tap 量化残余，如实）；
+  cap mae 0.0725→0.0705、max 0.365→**0.196**、跳变
+  0.40→0.167（cap 截断仍在，登记）。
+- 帧（GPU=CPU）：welcome glow 32.7559→**32.6717**
+  双侧一致（penumbra 内 froxel 不再恰 lit，阴影真
+  移除更多散射 -0.26%），occupied/meanT 逐位不变，
+  bloom bright 45694→45807/cover 40290→40339/halo
+  mean_g 0.002298→0.002301（scatter 喂入重分布，
+  如实登记）；car beam 6.9338→6.9336 双侧一致、
+  SSS delta R 0.004080→0.004079（SSS 入射阴影同
+  PCSS 路径）、occupied/meanT/bloom 1232 不变、
+  mean RGB (0.043250,0.018023,0.020880) 双侧一致。
+  SPIR-V scatter 35937w、resolve 29673w。
+- 负向探针：bad ICD → BLOCKED exit 3、帧 mtime
+  不变、无假帧不回退 CPU；点光孪生 ninths 精确性
+  edge scan 保持；no-blocker 恰 lit、contact
+  hardening 既有门保持。
+
+残余（大声登记，不假修）：penumbra cap 4 texel 仍
+截断更宽真 penumbra（cap 几何 oracle max 0.196）；
+car 几何 tap 量化跳变 0.306；atlas 仍 analytic
+occluder 代理非真 GLB 深度；SSS cone 入射未耦合
+（car 头灯 cone 背向车身、耦合按构造清零测试通道，
+既有登记）；SH 只到 L2、探针烘焙自解析代理非
+cubemap GI；其余同上（module execute GPU_BLOCKED、
+temporal reprojection、froxel 3D 纹理形态、真 GPU
+帧率未验）。PCSS blocker 搜索足迹一项残余本轮解除。

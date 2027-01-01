@@ -5,12 +5,14 @@
 // rides the params shadow chain and the emitter
 // radius is the descriptor panel_radius slot of the
 // light params block (welcome softbox 0.38, car
-// headlight 0.07). Blocker search 3x3 -> average
-// occluder depth -> similar-triangles penumbra radius
-// in texels (cap SHADOW_PENUMBRA_MAX_TEXELS) -> 5x5
-// PCF at step radius/2: contact hardening plus
-// distance softening. Emitter <= 0 selects exactly
-// the old 3x3 PCF (point-light twin); no occluding
+// headlight 0.07). Blocker search 9x9 over the capped
+// penumbra footprint -> average occluder depth ->
+// similar-triangles penumbra radius in texels (cap
+// SHADOW_PENUMBRA_MAX_TEXELS) -> disc-marginal
+// weighted PCF taps i*radius/4 (i=-3..3): contact
+// hardening plus distance softening. Emitter <= 0
+// selects exactly the old 3x3 PCF (inner subset of
+// the search window, point-light twin); no occluding
 // tap selects exactly lit. Unselected arms stay
 // finite (floored denominators), as elsewhere.
 
@@ -20,7 +22,10 @@ use crate::gpu_plan::{
     PARAM_SHADOW_RES,
 };
 use crate::gpu_spirv::{ComputeModule, Id};
-use crate::shadow_map::SHADOW_PENUMBRA_MAX_TEXELS;
+use crate::shadow_map::{
+    SHADOW_BLOCKER_SEARCH_TEXELS, SHADOW_PCF_DISC_WEIGHTS,
+    SHADOW_PENUMBRA_MAX_TEXELS,
+};
 
 type V3 = [Id; 3];
 
@@ -110,24 +115,27 @@ pub fn shadow_atlas_sample_binding(
     let tile = m.imul(res_u, res_u);
     let li_u = m.uconst(li);
     let tile_base = m.imul(tile, li_u);
-    // Blocker search + point-light PCF share the 3x3.
+    // Blocker search 9x9 (capped penumbra footprint);
+    // point-light lit count is the inner 3x3 subset.
     let mut lit3 = zero;
     let mut blocker_sum = zero;
     let mut blocker_n = zero;
-    let mut dy = -1i32;
-    while dy <= 1 {
+    let mut dy = -SHADOW_BLOCKER_SEARCH_TEXELS;
+    while dy <= SHADOW_BLOCKER_SEARCH_TEXELS {
         let dy_f = m.fconst(dy as f32);
         let ty = m.fadd(cy, dy_f);
-        let mut dx = -1i32;
-        while dx <= 1 {
+        let mut dx = -SHADOW_BLOCKER_SEARCH_TEXELS;
+        while dx <= SHADOW_BLOCKER_SEARCH_TEXELS {
             let dx_f = m.fconst(dx as f32);
             let tx = m.fadd(cx, dx_f);
             let stored =
                 texel(m, binding, tile_base, res_u, res_m1, tx, ty);
             let stored_bias = m.fadd(stored, bias);
             let is_lit = m.fge(stored_bias, dist);
-            let lit_tap = m.select_f(is_lit, one, zero);
-            lit3 = m.fadd(lit3, lit_tap);
+            if dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 {
+                let lit_tap = m.select_f(is_lit, one, zero);
+                lit3 = m.fadd(lit3, lit_tap);
+            }
             let blk_tap = m.select_f(is_lit, zero, stored);
             blocker_sum = m.fadd(blocker_sum, blk_tap);
             let blk_n = m.select_f(is_lit, zero, one);
@@ -159,32 +167,41 @@ pub fn shadow_atlas_sample_binding(
     let cap = m.fconst(SHADOW_PENUMBRA_MAX_TEXELS);
     let radius_capped = m.fmin(radius_raw, cap);
     let radius = m.fmax(radius_capped, zero);
-    let step = m.fmul(radius, half);
-    let mut lit = zero;
-    let mut ky = -2i32;
-    while ky <= 2 {
+    // Disc-marginal weighted PCF (CPU mirror): taps
+    // i*radius/4, separable weights, normalised.
+    let quarter = m.fconst(0.25);
+    let step = m.fmul(radius, quarter);
+    let mut lit_w = zero;
+    let mut w_sum = zero;
+    let mut ky = -3i32;
+    while ky <= 3 {
+        let wy = m.fconst(SHADOW_PCF_DISC_WEIGHTS[(ky + 3) as usize]);
+        w_sum = m.fadd(w_sum, wy);
         let ky_f = m.fconst(ky as f32);
         let oy = m.fmul(ky_f, step);
-        let ty_raw = m.fadd(cy, oy);
+        let ty_raw = m.fadd(cy_raw, oy);
         let ty = m.ffloor(ty_raw);
-        let mut kx = -2i32;
-        while kx <= 2 {
+        let mut kx = -3i32;
+        while kx <= 3 {
             let kx_f = m.fconst(kx as f32);
             let ox = m.fmul(kx_f, step);
-            let tx_raw = m.fadd(cx, ox);
+            let tx_raw = m.fadd(cx_raw, ox);
             let tx = m.ffloor(tx_raw);
             let stored =
                 texel(m, binding, tile_base, res_u, res_m1, tx, ty);
             let stored_bias = m.fadd(stored, bias);
             let tap_lit = m.fge(stored_bias, dist);
-            let tap = m.select_f(tap_lit, one, zero);
-            lit = m.fadd(lit, tap);
+            let wx =
+                m.fconst(SHADOW_PCF_DISC_WEIGHTS[(kx + 3) as usize]);
+            let w = m.fmul(wx, wy);
+            let tap = m.select_f(tap_lit, w, zero);
+            lit_w = m.fadd(lit_w, tap);
             kx += 1;
         }
         ky += 1;
     }
-    let twenty_five = m.fconst(25.0);
-    let frac = m.fdiv(lit, twenty_five);
+    let w_norm = m.fmul(w_sum, w_sum);
+    let frac = m.fdiv(lit_w, w_norm);
     let scaled = m.fmul(span, frac);
     let pcss = m.fadd(floor_v, scaled);
     let has_blocker = m.flt(zero, blocker_n);
