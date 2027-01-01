@@ -40,8 +40,15 @@
   峰逐级对齐，RGBA8 would-clamp 483/145/0/0/0 只作
   计数参考；五带 env 25.2→26.5、all 28.1→28.6，
   env delta +7.7→+9.0，HDR 门钉 >8.0；见
-  「envAtlas RGBA16F」节）。语义抄入仍 0。
-  语义抄入仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
+  「envAtlas RGBA16F」节）。本轮再出清 #12 一项：
+  split-sum BRDF LUT 真执行（brdflut 自有 GGX
+  积分 64²×1024 样本、RGBA16F 绑定 4 真采样，
+  env 项由 ad-hoc Schlick×(1-0.5r) 改
+  F0*A+B，env delta +9.0→+8.7、all
+  +11.0→+10.9，清零 LUT 负向探针 delta 0.0
+  被门抓住；多重散射补偿仍 blocked；见
+  「BRDF LUT」节）。语义抄入仍 0，未抄 0 ≠
+  抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
   10 draw，合成 welcome 向量场景、非场景 pass
@@ -256,11 +263,15 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     节）；再出清一项：RGBA16F HDR atlas（自有 f16
     编解码、fmt 97 真上传采样，stored peak 与线性
     峰逐级对齐，见「envAtlas RGBA16F」节；RGBA8
-    would-clamp 483/145/0/0/0 降为计数参考）。
+    would-clamp 483/145/0/0/0 降为计数参考）；
+    再出清一项：split-sum BRDF LUT（自有 GGX
+    积分表、RGBA16F 绑定 4、env 项 F0*A+B，
+    见「BRDF LUT」节）。
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
-    split-sum BRDF LUT/多重散射项、
+    多重散射能量补偿（LUT 单散射 A+B<1 缺额
+    不回补）、sheen/clearcoat/transmission LUT、
     planar pass 真渲染反射图、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
@@ -622,10 +633,51 @@ tie/subnormal/inf/nan、stored 峰、HDR 采样
 色相三钉入 selftest 75→78，probe+bloom_probe
 双 exit 0（bloom halo 5.08/255、core_px
 10774 不变）。残余 #12：Extract 几何 probe
-烘焙、BRDF LUT/多重散射、planar pass、
-shadow atlas/tilemap/VSM、bloom 金字塔
-RGBA8/no-HDR（与 atlas HDR 分开记）仍
+烘焙、BRDF LUT（后已出清见下节）/多重散射、
+planar pass、shadow atlas/tilemap/VSM、bloom
+金字塔 RGBA8/no-HDR（与 atlas HDR 分开记）仍
 blocked；bob traced 唯一验收。
+
+### split-sum BRDF LUT（本轮，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：`brdflut.rt` 自有重实现 split-sum 第二
+因子——64² texel（u=NdotV、v=roughness），每
+texel GGX 重要性采样 Hammersley 1024 样本积分
+A=∫(1-Fc)Gvis、B=∫Fc·Gvis（Smith GGX G、
+Fc=(1-VdotH)^5），表由模型积分生成、非上游
+LUT 数据搬运（GPL/BSL body 一行不抄）；env 项
+由 ad-hoc Schlick-at-NdotV×(1-0.5r) 改
+prefiltered×(F0*A+B)，planar 保持 Schlick
+（锐镜面非预滤波），双反射分配不变。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：RGBA16F 32768B 真
+上传绑定 4（fmt 97、64×64、linear），严格门
+env 通道 samplers 1→2（envAtlas binding1 +
+brdfLut binding4 used）、all 3→4，env fragment
+words 2259→2343、all 3742→3826。LUT 实测
+max A+B=1.0000（能量界内、未 clamp）、
+head(NdotV1,r0) A/B=1.0000/0.0000、
+floor(0.5,0.07)=0.9687/0.0314、
+graze(0.02,0.07)=0.1105/0.8446、
+rough1 head=0.3164/0.0000（单散射缺额如实）。
+五带 lum 17.5/26.2/26.7/16.2/28.5（LUT 前
+26.5/28.6），env delta +9.0→+8.7、all
++11.0→+10.9，none/planar/shadow 逐数不变，
+过冲/HDR 门仍过。负向探针：清零 LUT 文件重跑
+harness env delta 恰 0.0、exit 1 被
+env-brighter 门抓住（证 binding4 真采样）；
+HB_ENV_MAX_LOD=0 env delta +8.5 exit 0；
+坏 ICD exit 3。selftest 78→84（brdflut 6：
+形状/确定性、能量界、head/graze 锚、粗糙度
+能量损失、f16 stored、因子/双线性/clamp），
+probe+bloom_probe 双 exit 0、bloom 数字不变。
+残余 #12：多重散射能量补偿、sheen/clearcoat/
+transmission LUT、Extract 几何 probe 烘焙、
+planar pass、shadow atlas/tilemap/VSM、bloom
+金字塔 RGBA8/no-HDR 仍 blocked；bob traced
+唯一验收。
 
 ### bloom 金字塔 + bright core + 过冲收敛（`3ddace3`/`92b347f` + 本轮）
 
@@ -710,14 +762,16 @@ bob traced 唯一验收，帧不进 preview/相似度。
   过冲收敛分配/PCF 半影）+
   envbake（envAtlas 场景烘焙 + GGX 预滤波 mip 链）+
   envhdr（f16 编解码，RGBA16F HDR atlas）+
+  brdflut（split-sum BRDF LUT GGX 积分，绑定 4）+
   bloom（金字塔 + bright core + 过冲收敛 factorial）+
   selftest + main/probe.ml/bloom_probe.ml GPU 探针）。
   每行：name/domain/stage/lines/line。
-- selftest 78 checks（census/stage/线拆/唯一性/body
+- selftest 84 checks（census/stage/线拆/唯一性/body
   全量 loud + variant 全枚举/emit 通道 lowering 与
   负向探针/welcome 10 行→5 key/frame 绑定打包与
   通道五带形状/channels CPU 解析与过冲收敛钉/
-  envbake 烘焙+GGX 卷积记账/bloom 双边带与 factorial），
+  envbake 烘焙+GGX 卷积记账/brdflut 能量与锚点/
+  bloom 双边带与 factorial），
   `--unproved` + 预编译 std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 

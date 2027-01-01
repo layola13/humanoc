@@ -7,7 +7,10 @@
 //   envAtlas  octahedral-encoded environment texture
 //             (sampler2D, binding 1), sampled along the
 //             reflection direction with a roughness
-//             lod, Schlick-fresnel weighted;
+//             lod (split-sum first factor), weighted
+//             by the BRDF LUT (sampler2D, binding 4,
+//             crate::brdflut: F0*A + B, split-sum
+//             second factor);
 //   planar    planar reflection texture (sampler2D,
 //             binding 2), projective uv from a
 //             planarMatrix uniform, fresnel weighted;
@@ -23,41 +26,20 @@
 // unlit/world rows requesting one stay loud in the
 // callers (crate::emit / crate::frame).
 //
-// Overshoot-convergence calibration (this round,
-// five-band lum none/env/planar/shadow/all measured
-// 17.5/24.7/36.6/16.2/42.5 before): planar delta
-// +19.0 was 2.6x env +7.2 because its effective
-// scale 0.5 was ~2.07x envIntensity 0.25*(1-0.5r)
-// for the same reflected radiance, and env+planar
-// added both estimators at full strength (all
-// +25.0 = 2.43x none, reflection double-counted).
-// Planar strength now aligns to the env scale
-// (0.25, same roughness attenuation), and when both
-// channels are present planar (sharper, local)
-// takes PLANAR_ENV_SHARE of the reflection while
-// env keeps the residual -- a partition, not a sum.
-// PCF tap radius widens 1 -> 2 texels so the
-// penumbra converges over a gradient instead of a
-// 1-texel step (centre/corner factors unchanged).
-//
-// CPU analytic mirrors live here too, so the GPU
-// terms have an exact reference: octa_encode/decode,
-// the synthetic texture generators (planar image /
-// shadow depth still generated data uploaded by the
-// probe -- NOT a planar pass, NOT a shadow atlas
-// rendered from scene geometry; the env atlas
-// gradient is now only a CPU comparison reference,
-// the uploaded binding-1 texture is the scene bake
-// in crate::envbake), CPU sampling of those
-// textures, and pcf_cpu mirroring the GLSL tap
-// pattern. Residuals stay loud in the ledger:
-// Extract-geometry env bake / HDR atlas / roughness
-// prefilter, planar pass render, shadow
-// atlas/tilemap/VSM, and Eevee pass wiring are
-// still blocked; this is the sampling term in
-// the own lit fragment, drawn on SwiftShader
-// (software Vulkan) into build/ only. bob traced
-// remains the sole acceptance truth.
+// Overshoot calibration: planar strength aligns to
+// the env scale (0.25); env+planar partition the
+// reflection (planar PLANAR_ENV_SHARE, env residual)
+// instead of summing both estimators; PCF radius 2
+// texels. CPU mirrors live here too (octa encode/
+// decode, generated planar/shadow textures -- NOT a
+// planar pass / shadow atlas; binding-1 upload is
+// crate::envbake's scene bake), pcf_cpu mirroring
+// the GLSL taps. Residuals loud in the ledger:
+// Extract-geometry env bake, multi-scatter energy
+// compensation (BRDF LUT single-scatter), planar
+// pass, shadow atlas/tilemap/VSM, Eevee pass wiring
+// blocked; SwiftShader (software Vulkan), build/
+// only, bob traced sole acceptance truth.
 
 use crate::variant::{
     FEATURE_ENV_ATLAS, FEATURE_PLANAR, FEATURE_SHADOW_PCF,
@@ -67,10 +49,12 @@ pub const CHANNEL_BITS: u32 = FEATURE_ENV_ATLAS
     | FEATURE_PLANAR
     | FEATURE_SHADOW_PCF;
 
+// Sampler count (not channel count): the env
+// channel binds two samplers, envAtlas + brdfLut.
 pub fn channel_count(features: u32) -> usize {
     let mut n = 0usize;
     if features & FEATURE_ENV_ATLAS != 0 {
-        n += 1;
+        n += 2;
     }
     if features & FEATURE_PLANAR != 0 {
         n += 1;
@@ -81,7 +65,7 @@ pub fn channel_count(features: u32) -> usize {
     n
 }
 
-// Sampler declarations, explicit set 0 bindings 1..3
+// Sampler declarations, explicit set 0 bindings 1..4
 // (binding 0 is the synthesized uniform block). The
 // strict gate cross-checks name/type/set/binding/used.
 pub fn sampler_decls(features: u32) -> String {
@@ -90,6 +74,10 @@ pub fn sampler_decls(features: u32) -> String {
         s.push_str(
             "layout(set = 0, binding = 1) uniform \
              sampler2D envAtlas;\n",
+        );
+        s.push_str(
+            "layout(set = 0, binding = 4) uniform \
+             sampler2D brdfLut;\n",
         );
     }
     if features & FEATURE_PLANAR != 0 {
@@ -184,9 +172,12 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
              \x20   vec2 envUv = envP * 0.5 + 0.5;\n\
              \x20   vec3 envSample = textureLod(envAtlas, \
              envUv, clamp(roughness, 0.0, 1.0) * 4.0).rgb;\n\
+             \x20   vec2 brdfAB = texture(brdfLut, \
+             vec2(clamp(dot(n, v), 0.0, 1.0), \
+             clamp(roughness, 0.0, 1.0))).rg;\n\
              \x20   vec3 envTerm = envSample * \
-             envIntensity * channelF * \
-             (1.0 - clamp(roughness, 0.0, 1.0) * 0.5);\n",
+             envIntensity * (channelF0 * brdfAB.x + \
+             vec3(brdfAB.y));\n",
         );
     }
     if features & FEATURE_PLANAR != 0 {
@@ -537,19 +528,22 @@ fn sample_rgba(
 }
 
 // CPU mirrors of the reflection terms (prelude_glsl
-// arithmetic at bound values): env and planar share
-// one scale and one roughness attenuation; together
-// they partition, never sum at full strength.
+// arithmetic at bound values): env is split-sum
+// (prefiltered sample x (F0*A + B) from the BRDF
+// LUT), planar keeps Schlick fresnel x roughness
+// attenuation (sharp mirror image, not prefiltered);
+// together they partition, never sum full strength.
 pub fn env_term_cpu(
     sample: [f32; 3],
-    fresnel: [f32; 3],
-    roughness: f32,
+    f0: [f32; 3],
+    brdf_ab: [f32; 2],
 ) -> [f32; 3] {
-    let att = 1.0 - clamp01(roughness) * 0.5;
+    let factor =
+        crate::brdflut::specular_factor(f0, brdf_ab);
     [
-        sample[0] * ENV_INTENSITY * fresnel[0] * att,
-        sample[1] * ENV_INTENSITY * fresnel[1] * att,
-        sample[2] * ENV_INTENSITY * fresnel[2] * att,
+        sample[0] * ENV_INTENSITY * factor[0],
+        sample[1] * ENV_INTENSITY * factor[1],
+        sample[2] * ENV_INTENSITY * factor[2],
     ]
 }
 
@@ -570,10 +564,12 @@ pub fn planar_term_cpu(
 pub fn reflect_both_cpu(
     env_sample: [f32; 3],
     planar_sample: [f32; 3],
+    f0: [f32; 3],
+    brdf_ab: [f32; 2],
     fresnel: [f32; 3],
     roughness: f32,
 ) -> [f32; 3] {
-    let env = env_term_cpu(env_sample, fresnel, roughness);
+    let env = env_term_cpu(env_sample, f0, brdf_ab);
     let planar =
         planar_term_cpu(planar_sample, fresnel, roughness);
     let keep = 1.0 - PLANAR_ENV_SHARE;
@@ -816,7 +812,7 @@ pub fn selftest() -> Result<usize, &'static str> {
 
     // Interface accounting: counts + decl names move
     // with the bits; no bits = empty prelude/decls.
-    if channel_count(CHANNEL_BITS) != 3
+    if channel_count(CHANNEL_BITS) != 4
         || uniform_count(CHANNEL_BITS) != 5
         || !sampler_decls(0).is_empty()
         || !uniform_decls(0).is_empty()
@@ -825,9 +821,12 @@ pub fn selftest() -> Result<usize, &'static str> {
         return Err("channel accounting empty");
     }
     let all = sampler_decls(CHANNEL_BITS);
-    for name in
-        ["envAtlas", "planarReflection", "shadowMap"]
-    {
+    for name in [
+        "envAtlas",
+        "brdfLut",
+        "planarReflection",
+        "shadowMap",
+    ] {
         if !contains(all.as_str(), name) {
             return Err("channel sampler decls");
         }
@@ -835,6 +834,8 @@ pub fn selftest() -> Result<usize, &'static str> {
     let pre = prelude_glsl(CHANNEL_BITS, "baseColor");
     for needle in [
         "textureLod(envAtlas",
+        "texture(brdfLut",
+        "channelF0 * brdfAB.x",
         "texture(planarReflection",
         "texture(shadowMap",
         "shadowSum / 9.0",
@@ -852,22 +853,35 @@ pub fn selftest() -> Result<usize, &'static str> {
     n += 1;
 
     // Overshoot convergence: planar/env share one
-    // scale (equal samples + fresnel -> equal terms,
-    // the pre-calibration 0.5 strength gave 2x), the
-    // combined term partitions (strictly below the
-    // full sum, above either alone), and the GLSL
-    // prelude carries the partition + roughness
-    // attenuation only when both channels present.
+    // intensity scale, env weighted by the split-sum
+    // BRDF factor F0*A + B (not the old ad-hoc
+    // Schlick x (1 - 0.5r): at F0 = 0.04, A = 0.9,
+    // B = 0.01 the factor is 0.046, far below a
+    // fresnel 0.2 term), the combined term
+    // partitions (strictly below the full sum, above
+    // either alone), and the GLSL prelude carries
+    // the partition only when both channels present.
     let fres = [0.2, 0.2, 0.2];
-    let env_t = env_term_cpu([0.4, 0.5, 0.6], fres, 0.07);
+    let f0 = [0.04, 0.04, 0.04];
+    let ab = [0.9, 0.01];
+    let env_t = env_term_cpu([0.4, 0.5, 0.6], f0, ab);
     let pla_t =
         planar_term_cpu([0.4, 0.5, 0.6], fres, 0.07);
-    if env_t != pla_t || PLANAR_STRENGTH != ENV_INTENSITY {
+    if PLANAR_STRENGTH != ENV_INTENSITY
+        || !near(
+            env_t[0],
+            0.4 * ENV_INTENSITY * (0.04 * 0.9 + 0.01),
+            0.000001,
+        )
+        || !(env_t[0] < pla_t[0])
+    {
         return Err("reflect scale alignment");
     }
     let both = reflect_both_cpu(
         [0.4, 0.5, 0.6],
         [0.4, 0.5, 0.6],
+        f0,
+        ab,
         fres,
         0.07,
     );

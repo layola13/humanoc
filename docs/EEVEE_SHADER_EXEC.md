@@ -136,6 +136,35 @@ delta +8.7，mip>0 另证）；坏 ICD exit 3；
 selftest 75→78（codec/stored 峰/HDR 采样），
 probe+bloom_probe 双 exit 0、bloom 数字不变。
 残余 blocked #12：Extract 几何 probe 烘焙、
-BRDF LUT/多重散射、planar pass、shadow
-atlas/tilemap/VSM、bloom 金字塔 RGBA8/no-HDR
-仍 blocked；bob traced 唯一验收。
+BRDF LUT（后已出清见下节）/多重散射、planar
+pass、shadow atlas/tilemap/VSM、bloom 金字塔
+RGBA8/no-HDR 仍 blocked；bob traced 唯一验收。
+
+## split-sum BRDF LUT（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：`brdflut.rt` 自有 GGX 积分 split-sum
+第二因子，64²（NdotV×roughness）× Hammersley
+1024 样本/texel，A=∫(1-Fc)Gvis、B=∫Fc·Gvis
+（Smith GGX G），表积分生成非上游数据搬运；
+env 项 ad-hoc Schlick×(1-0.5r) → prefiltered×
+(F0*A+B)，planar 保持 Schlick，双反射分配不变。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`）：RGBA16F 32768B
+绑定 4（fmt 97）真上传采样，env samplers
+1→2、all 3→4 严格门核 binding/used，env
+words 2259→2343、all 3742→3826。max A+B
+1.0000、head 1.0000/0.0000、floor(0.5,0.07)
+0.9687/0.0314、graze 0.1105/0.8446、rough1
+head 0.3164/0.0000。五带 lum
+17.5/26.2/26.7/16.2/28.5，env delta
++9.0→+8.7、all +11.0→+10.9，余带不变。
+负向探针：清零 LUT env delta 0.0 exit 1 被门
+抓住；`HB_ENV_MAX_LOD=0` delta +8.5；坏 ICD
+exit 3。selftest 78→84，probe+bloom_probe 双
+exit 0。残余 blocked #12：多重散射能量补偿、
+sheen/clearcoat/transmission LUT、Extract
+几何 probe 烘焙、planar pass、shadow
+atlas/tilemap/VSM、bloom RGBA8/no-HDR；
+bob traced 唯一验收。

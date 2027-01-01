@@ -1,0 +1,375 @@
+// Split-sum BRDF LUT (eevee branch, line 8/8):
+// the second split-sum factor for the envAtlas
+// channel, replacing the ad-hoc Schlick-at-NdotV x
+// (1 - 0.5*roughness) attenuation the env term used
+// before. Own semantic reimplementation of the
+// published split-sum approximation (Karis 2013):
+// no upstream BSL body, no upstream LUT data table
+// (GPL route in docs/EEVEE_LEDGER.md -- the table
+// here is integrated from the GGX model at bake
+// time, never transcribed).
+//
+// LUT axes: u = NdotV, v = roughness, 64x64 texels,
+// texel centres at (i + 0.5) / 64. Each texel holds
+// (A, B) with
+//   envSpecular ~= prefilteredEnv * (F0 * A + B)
+// where A/B are the GGX BRDF integrated over the
+// hemisphere with the Schlick fresnel factored as
+// F = F0 + (1 - F0) * Fc, Fc = (1 - VdotH)^5:
+//   A = int (1 - Fc) * Gvis,  B = int Fc * Gvis,
+//   Gvis = G * VdotH / (NdotH * NdotV),
+// G the Smith GGX masking-shadowing term. The
+// integral is evaluated by GGX importance sampling
+// (Hammersley, 1024 samples/texel, deterministic:
+// same input, same bytes).
+//
+// Storage is RGBA16F (R = A, G = B, B = 0, A = 1)
+// via crate::envhdr's f16 codec, uploaded by
+// probe.ml at set 0 / binding 4 next to the
+// RGBA16F envAtlas (binding 1); the fragment
+// samples texture(brdfLut, vec2(NdotV, roughness)).
+// sample_cpu below is the bilinear CPU mirror of
+// that GPU fetch (linear filtering, clamp-to-edge).
+//
+// Residuals stay loud in the ledger (blocked #12):
+// single-scattering only -- multi-scatter energy
+// compensation (the A+B < 1 deficit at high
+// roughness is lost, not re-added), no sheen /
+// clearcoat / transmission LUTs, no Eevee pass
+// wiring. bob traced remains the sole acceptance
+// truth; frames land in build/ only.
+
+use crate::envhdr::{f16_bits_to_f32, f32_to_f16_bits};
+
+pub const LUT_SIZE: usize = 64;
+pub const LUT_SAMPLES: usize = 1024;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BrdfLut {
+    // Row-major (A, B) per texel, v = roughness row.
+    pub ab: Vec<[f32; 2]>,
+    // RGBA16F little-endian half bits, 8B/texel:
+    // what probe.ml uploads at binding 4.
+    pub rgba16f: Vec<u8>,
+    // Energy audit over all texels: A + B is the
+    // directional albedo at F0 = 1 and must stay
+    // <= 1 (single-scatter GGX); recorded, not
+    // clamped away.
+    pub max_a_plus_b: f32,
+    pub min_a: f32,
+    pub min_b: f32,
+}
+
+// Hammersley point i/n with radical-inverse base 2
+// (same deterministic sequence as envbake).
+fn hammersley(i: usize, n: usize) -> [f32; 2] {
+    let mut bits = i as u32;
+    bits = (bits << 16) | (bits >> 16);
+    bits = ((bits & 0x55555555) << 1)
+        | ((bits & 0xAAAAAAAA) >> 1);
+    bits = ((bits & 0x33333333) << 2)
+        | ((bits & 0xCCCCCCCC) >> 2);
+    bits = ((bits & 0x0F0F0F0F) << 4)
+        | ((bits & 0xF0F0F0F0) >> 4);
+    bits = ((bits & 0x00FF00FF) << 8)
+        | ((bits & 0xFF00FF00) >> 8);
+    [i as f32 / n as f32, bits as f32 * 2.3283064e-10]
+}
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// Smith GGX G1 for one direction cosine.
+fn smith_g1(ndx: f32, a2: f32) -> f32 {
+    let denom =
+        ndx + (a2 + (1.0 - a2) * ndx * ndx).sqrt();
+    if denom <= 0.0 {
+        0.0
+    } else {
+        2.0 * ndx / denom
+    }
+}
+
+// One LUT texel: integrate the GGX BRDF at
+// (ndotv, roughness) by importance sampling the
+// half-vector distribution. N = +z, V in the xz
+// plane. Samples whose reflected L leaves the
+// hemisphere contribute zero (registered in the
+// A+B energy deficit, not resampled away).
+pub fn integrate_texel(
+    ndotv: f32,
+    roughness: f32,
+) -> [f32; 2] {
+    let ndv = clamp01(ndotv).max(0.001);
+    let r = clamp01(roughness);
+    let alpha = (r * r).max(0.0001);
+    let a2 = alpha * alpha;
+    let v = [(1.0 - ndv * ndv).max(0.0).sqrt(), 0.0, ndv];
+    let mut acc = [0.0f32; 2];
+    for i in 0..LUT_SAMPLES {
+        let xi = hammersley(i, LUT_SAMPLES);
+        let phi = 6.2831855 * xi[0];
+        let cos_t = ((1.0 - xi[1])
+            / (1.0 + (a2 - 1.0) * xi[1]))
+            .sqrt();
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let h = [
+            sin_t * phi.cos(),
+            sin_t * phi.sin(),
+            cos_t,
+        ];
+        let vdh = v[0] * h[0] + v[1] * h[1] + v[2] * h[2];
+        if vdh <= 0.0 {
+            continue;
+        }
+        // L = reflect(-V, H); NdotL = L.z.
+        let ndl = 2.0 * vdh * h[2] - v[2];
+        if ndl <= 0.0 {
+            continue;
+        }
+        let ndh = h[2].max(0.001);
+        let g = smith_g1(ndv, a2) * smith_g1(ndl, a2);
+        let gvis = g * vdh / (ndh * ndv);
+        let om = 1.0 - vdh;
+        let fc = om * om * om * om * om;
+        acc[0] += (1.0 - fc) * gvis;
+        acc[1] += fc * gvis;
+    }
+    [
+        acc[0] / LUT_SAMPLES as f32,
+        acc[1] / LUT_SAMPLES as f32,
+    ]
+}
+
+pub fn bake_brdf_lut() -> BrdfLut {
+    let mut ab: Vec<[f32; 2]> = Vec::new();
+    let mut rgba16f: Vec<u8> = Vec::new();
+    let mut max_a_plus_b = 0.0f32;
+    let mut min_a = f32::MAX;
+    let mut min_b = f32::MAX;
+    for y in 0..LUT_SIZE {
+        let roughness =
+            (y as f32 + 0.5) / LUT_SIZE as f32;
+        for x in 0..LUT_SIZE {
+            let ndotv = (x as f32 + 0.5) / LUT_SIZE as f32;
+            let texel = integrate_texel(ndotv, roughness);
+            if texel[0] + texel[1] > max_a_plus_b {
+                max_a_plus_b = texel[0] + texel[1];
+            }
+            if texel[0] < min_a {
+                min_a = texel[0];
+            }
+            if texel[1] < min_b {
+                min_b = texel[1];
+            }
+            ab.push(texel);
+            for value in [texel[0], texel[1], 0.0, 1.0] {
+                let half = f32_to_f16_bits(value);
+                rgba16f.push((half & 0xff) as u8);
+                rgba16f.push((half >> 8) as u8);
+            }
+        }
+    }
+    BrdfLut {
+        ab,
+        rgba16f,
+        max_a_plus_b,
+        min_a,
+        min_b,
+    }
+}
+
+// Bilinear CPU mirror of the GPU texture(brdfLut,
+// vec2(ndotv, roughness)) fetch: linear filtering
+// over texel centres, clamp-to-edge both axes.
+pub fn sample_cpu(
+    lut: &BrdfLut,
+    ndotv: f32,
+    roughness: f32,
+) -> [f32; 2] {
+    let fx = clamp01(ndotv) * LUT_SIZE as f32 - 0.5;
+    let fy = clamp01(roughness) * LUT_SIZE as f32 - 0.5;
+    let x0 = floor_i32(fx);
+    let y0 = floor_i32(fy);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let at = |x: i32, y: i32| -> [f32; 2] {
+        let cx = clamp_i32(x, 0, LUT_SIZE as i32 - 1)
+            as usize;
+        let cy = clamp_i32(y, 0, LUT_SIZE as i32 - 1)
+            as usize;
+        lut.ab[cy * LUT_SIZE + cx]
+    };
+    let c00 = at(x0, y0);
+    let c10 = at(x0 + 1, y0);
+    let c01 = at(x0, y0 + 1);
+    let c11 = at(x0 + 1, y0 + 1);
+    let mut out = [0.0f32; 2];
+    for k in 0..2 {
+        out[k] = c00[k] * (1.0 - tx) * (1.0 - ty)
+            + c10[k] * tx * (1.0 - ty)
+            + c01[k] * (1.0 - tx) * ty
+            + c11[k] * tx * ty;
+    }
+    out
+}
+
+// Split-sum specular factor F0 * A + B per channel:
+// what multiplies the prefiltered env sample.
+pub fn specular_factor(
+    f0: [f32; 3],
+    ab: [f32; 2],
+) -> [f32; 3] {
+    [
+        f0[0] * ab[0] + ab[1],
+        f0[1] * ab[0] + ab[1],
+        f0[2] * ab[0] + ab[1],
+    ]
+}
+
+fn floor_i32(x: f32) -> i32 {
+    let t = x as i32;
+    if x < 0.0 && t as f32 != x {
+        t - 1
+    } else {
+        t
+    }
+}
+
+fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let lut = bake_brdf_lut();
+
+    // Shape + determinism: 64x64 texels, RGBA16F
+    // bytes, rebake byte-identical.
+    if lut.ab.len() != LUT_SIZE * LUT_SIZE
+        || lut.rgba16f.len() != LUT_SIZE * LUT_SIZE * 8
+    {
+        return Err("brdf lut shape");
+    }
+    let again = bake_brdf_lut();
+    if again.rgba16f != lut.rgba16f || again.ab != lut.ab {
+        return Err("brdf lut determinism");
+    }
+    n += 1;
+
+    // Energy: A, B non-negative everywhere and the
+    // F0 = 1 directional albedo A + B never exceeds
+    // 1 beyond importance-sampling noise (the max
+    // is printed by main.rt, not clamped here).
+    if lut.min_a < 0.0 || lut.min_b < 0.0 {
+        return Err("brdf lut negative");
+    }
+    if lut.max_a_plus_b > 1.02 {
+        return Err("brdf lut energy bound");
+    }
+    n += 1;
+
+    // Anchors: head-on smooth dielectric geometry
+    // keeps A near 1 / B near 0 (factor ~= F0);
+    // grazing lifts B (fresnel) far above head-on.
+    let head = sample_cpu(&lut, 1.0, 0.0);
+    if !(head[0] > 0.9 && head[1] < 0.02) {
+        return Err("brdf lut head-on anchor");
+    }
+    let graze = sample_cpu(&lut, 0.02, 0.07);
+    if !(graze[1] > 0.4 && graze[1] > head[1] + 0.4) {
+        return Err("brdf lut grazing fresnel");
+    }
+    n += 1;
+
+    // Roughness energy loss (single scatter, no
+    // multi-scatter compensation): head-on A + B
+    // falls with roughness, well below the old
+    // ad-hoc (1 - 0.5 * roughness) attenuation at
+    // roughness 1 (0.5) -- the deficit is the
+    // registered blocked multi-scatter term.
+    let total = |r: f32| {
+        let ab = sample_cpu(&lut, 1.0, r);
+        ab[0] + ab[1]
+    };
+    if !(total(0.0) > total(0.5) + 0.05
+        && total(0.5) > total(1.0) + 0.05
+        && total(1.0) < 0.45)
+    {
+        return Err("brdf lut roughness loss");
+    }
+    n += 1;
+
+    // Stored RGBA16F decodes back to the integrated
+    // texels (f16 quantisation only), B channel 0,
+    // A channel 1.
+    for (x, y) in [(0usize, 0usize), (63, 0), (32, 32), (63, 63)]
+    {
+        let at = (y * LUT_SIZE + x) * 8;
+        let half = |k: usize| -> u16 {
+            (lut.rgba16f[at + 2 * k] as u16)
+                | ((lut.rgba16f[at + 2 * k + 1] as u16) << 8)
+        };
+        let want = lut.ab[y * LUT_SIZE + x];
+        if !near(f16_bits_to_f32(half(0)), want[0], 0.001)
+            || !near(f16_bits_to_f32(half(1)), want[1], 0.001)
+            || f16_bits_to_f32(half(2)) != 0.0
+            || f16_bits_to_f32(half(3)) != 1.0
+        {
+            return Err("brdf lut f16 stored");
+        }
+    }
+    n += 1;
+
+    // Specular factor: dielectric F0 = 0.04 head-on
+    // smooth ~= 0.04; metal F0 = 1 equals A + B and
+    // stays within the energy bound; bilinear
+    // sample at a texel centre returns that texel.
+    let diel = specular_factor([0.04, 0.04, 0.04], head);
+    if !near(diel[0], 0.04, 0.01) {
+        return Err("brdf dielectric factor");
+    }
+    let metal = specular_factor([1.0, 1.0, 1.0], head);
+    if !near(metal[0], head[0] + head[1], 0.000001)
+        || metal[0] > 1.02
+    {
+        return Err("brdf metal factor");
+    }
+    let centre = sample_cpu(
+        &lut,
+        32.5 / LUT_SIZE as f32,
+        32.5 / LUT_SIZE as f32,
+    );
+    let texel = lut.ab[32 * LUT_SIZE + 32];
+    if !near(centre[0], texel[0], 0.000001)
+        || !near(centre[1], texel[1], 0.000001)
+    {
+        return Err("brdf bilinear centre");
+    }
+    // Out-of-range uv clamps to edge, never wraps.
+    if sample_cpu(&lut, -1.0, 2.0)
+        != sample_cpu(&lut, 0.0, 1.0)
+    {
+        return Err("brdf sample clamp");
+    }
+    n += 1;
+
+    Ok(n)
+}

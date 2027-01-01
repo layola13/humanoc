@@ -1,9 +1,8 @@
-(* hb_eevee_shader probe (OCaml glue): rattle
-   --unproved + std .rti + selftest; SwiftShader
-   (software Vulkan) harness: module/link 7/7,
-   corrupted rejection, welcome/channel 5 bands,
-   bloom frame. build/ only; bob traced sole truth.
-   Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml (0 ok/3 BLOCKED/1 mismatch) *)
+(* hb_eevee_shader probe (OCaml glue): rattle --unproved
+   + std .rti + selftest; SwiftShader (software Vulkan)
+   harness: module/link 7/7, corrupted rejection,
+   welcome/channel 5 bands, bloom. build/ only.
+   Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml *)
 #load "unix.cma";;
 #use "rattle_std.ml";;
 let getenv_or k d = try Sys.getenv k with Not_found -> d
@@ -354,9 +353,10 @@ int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     /* argv: vert, 7 frag, frame vert, 5 frame frag,
        5 uniform bin, frame ppm, 5 channel frag,
-       5 channel bin, env/planar/shadow tex, channel
-       ppm, bloom frag, bloom bin, bloom ppm (38). */
-    if (argc != 38) { fprintf(stderr, "usage: harness ... 38 args\n"); return 2; }
+       5 channel bin, env/planar/shadow/brdf-lut tex,
+       channel ppm, bloom frag, bloom bin, bloom ppm
+       (39). */
+    if (argc != 39) { fprintf(stderr, "usage: harness ... 39 args\n"); return 2; }
     struct AppInfo app = {0, NULL, "eevee-shader-gpu", 1,
                           "hb_eevee_shader", 1, (1u << 22)};
     struct InstanceCI ici = {1, NULL, 0, &app, 0, NULL, 0, NULL};
@@ -485,9 +485,8 @@ int main(int argc, char** argv) {
     if (!rejected) { printf("FAIL corrupted module accepted\n"); return 1; }
     printf("corrupted module rejected\n");
 
-    /* Welcome frame: 854x480 5 variant bands, packed
-       uniforms set0/binding0, PPM build/ only; shader
-       segment, not Eevee pass/acceptance (bob traced). */
+    /* Welcome frame: 854x480 5 bands, PPM build/ only;
+       not Eevee pass/acceptance (bob traced). */
     {
         const uint32_t W = 854, H = 480, BAND = 96;
         Handle queue = NULL;
@@ -524,8 +523,7 @@ int main(int argc, char** argv) {
         Handle vmem = NULL;
         Handle vbuf = make_buffer(sizeof(verts), 128, &vmem);
         fill_buffer(vmem, verts, sizeof(verts));
-        /* Descriptor pool/sets + uniform buffers from the
-           packed .uniform.bin payloads (argv 15..19). */
+        /* Descriptor pool/sets + uniform buffers. */
         struct DescPoolSize psize = {6, 5};
         struct DescPoolCI dpci = {33, NULL, 0, 5, 1, &psize};
         Handle pool = NULL;
@@ -654,19 +652,23 @@ int main(int argc, char** argv) {
         /* Channel frame: floor 5 bands none/env/planar/
            shadow/all; GGX-mip RGBA16F HDR envAtlas
            (fmt 97 = R16G16B16A16_SFLOAT) + generated
-           planar/shadow at bindings 1..3. */
+           planar/shadow at bindings 1..3, split-sum
+           BRDF LUT RGBA16F 64x64 at binding 4. */
         queue_g = queue; cpool_g = cpool;
-        Handle tex_view[3], tex_sampler[3];
+        Handle tex_view[4], tex_sampler[4];
         make_texture(argv[31], 128, 128, 97, 1, 0, 5,
                      &tex_view[0], &tex_sampler[0]);
         make_texture(argv[32], 256, 256, 37, 1, 0, 1,
                      &tex_view[1], &tex_sampler[1]);
         make_texture(argv[33], 256, 256, 126, 2, 1, 1,
                      &tex_view[2], &tex_sampler[2]);
-        struct DescBinding cbind[4] = {
+        make_texture(argv[34], 64, 64, 97, 1, 0, 1,
+                     &tex_view[3], &tex_sampler[3]);
+        struct DescBinding cbind[5] = {
             {0, 6, 1, 16, NULL}, {1, 1, 1, 16, NULL},
-            {2, 1, 1, 16, NULL}, {3, 1, 1, 16, NULL}};
-        struct DescLayoutCI cdslci = {32, NULL, 0, 4, cbind};
+            {2, 1, 1, 16, NULL}, {3, 1, 1, 16, NULL},
+            {4, 1, 1, 16, NULL}};
+        struct DescLayoutCI cdslci = {32, NULL, 0, 5, cbind};
         Handle cdsl = NULL;
         r = vkCreateDescriptorSetLayout(dev, &cdslci, NULL, &cdsl);
         if (r != 0) { printf("FAIL channel dsl -> %d\n", r); return 1; }
@@ -674,7 +676,7 @@ int main(int argc, char** argv) {
         Handle clayout = NULL;
         r = vkCreatePipelineLayout(dev, &clci, NULL, &clayout);
         if (r != 0) { printf("FAIL channel layout -> %d\n", r); return 1; }
-        struct DescPoolSize cpsizes[2] = {{6, 6}, {1, 18}};
+        struct DescPoolSize cpsizes[2] = {{6, 6}, {1, 24}};
         struct DescPoolCI cdpci = {33, NULL, 0, 6, 2, cpsizes};
         Handle cpool2 = NULL;
         r = vkCreateDescriptorPool(dev, &cdpci, NULL, &cpool2);
@@ -693,7 +695,7 @@ int main(int argc, char** argv) {
             struct WriteDesc wd = {35, NULL, csets[i], 0, 0, 1, 6,
                 NULL, &dbi, NULL};
             vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
-            for (int t = 0; t < 3; t++) {
+            for (int t = 0; t < 4; t++) {
                 struct DescImageInfo dii = {tex_sampler[t],
                     tex_view[t], 5};
                 struct WriteDesc tw = {35, NULL, csets[i],
@@ -793,24 +795,24 @@ int main(int argc, char** argv) {
               && clum[4] > clum[2] + 0.5)) {
             printf("FAIL channel overshoot convergence\n");
             return 1; }
-        /* HDR gate: env delta > RGBA8 era +7.7 (skip maxlod probe). */
+        /* HDR+BRDF-LUT gate: env delta > RGBA8-era +7.7
+           with split-sum LUT factor (zeroed LUT gives
+           delta 0.0 and trips env-brighter above). */
         if (!getenv("HB_ENV_MAX_LOD") && !(d_env > 8.0)) {
             printf("FAIL env HDR delta (RGBA8 clamp?)\n");
             return 1; }
-        FILE* cout = fopen(argv[34], "wb");
-        if (!cout) { printf("FAIL open %s\n", argv[34]); return 1; }
+        FILE* cout = fopen(argv[35], "wb");
+        if (!cout) { printf("FAIL open %s\n", argv[35]); return 1; }
         fprintf(cout, "P6\n%u %u\n255\n", W, H);
         for (uint32_t i = 0; i < W * H; i++)
             fwrite(px + (size_t)i * 4, 1, 3, cout);
         fclose(cout);
         vkUnmapMemory(dev, rmem);
-        printf("channel ppm -> %s (build/ only)\n", argv[34]);
-        /* ---- Bloom extract frame: soft-knee threshold
-           over the generated bright-blob texture bound
-           as sceneColor (synthetic input, not a scene
-           bloom pass; line 6 owns blur/composite). ---- */
+        printf("channel ppm -> %s (build/ only)\n", argv[35]);
+        /* Bloom extract over generated bright-blob
+           texture (synthetic, not a scene bloom pass). */
         {
-            long n; unsigned char* data = read_file(argv[36], &n);
+            long n; unsigned char* data = read_file(argv[37], &n);
             Handle umem = NULL;
             Handle ubuf = make_buffer((uint64_t)n, 16, &umem);
             fill_buffer(umem, data, (size_t)n);
@@ -822,17 +824,17 @@ int main(int argc, char** argv) {
             struct WriteDesc tw = {35, NULL, csets[5], 1, 0, 1, 1,
                 &dii, NULL, NULL};
             vkUpdateDescriptorSets(dev, 1, &tw, 0, NULL);
-            for (int t = 1; t < 3; t++) {
+            for (int t = 1; t < 4; t++) {
                 struct DescImageInfo di2 = {tex_sampler[t],
                     tex_view[t], 5};
                 struct WriteDesc tw2 = {35, NULL, csets[5],
                     (uint32_t)(t + 1), 0, 1, 1, &di2, NULL, NULL};
                 vkUpdateDescriptorSets(dev, 1, &tw2, 0, NULL);
             }
-            size_t nw; uint32_t* words = read_spv(argv[35], &nw);
+            size_t nw; uint32_t* words = read_spv(argv[36], &nw);
             VkResult mr; Handle bmod = make_module(dev, words, nw, &mr);
             printf("vkCreateShaderModule %s (%zu words) -> %d\n",
-                   argv[35], nw, mr);
+                   argv[36], nw, mr);
             if (mr != 0) { printf("FAIL bloom module\n"); return 1; }
             vp.x = 0; vp.y = 0; vp.w = W; vp.h = H;
             sc.x = 0; sc.y = 0; sc.w = W; sc.h = H;
@@ -870,14 +872,14 @@ int main(int argc, char** argv) {
             if (!(hi > 60 && bmean > 1.0 && bmean < 80.0
                   && dark > (int)(W * H / 4))) {
                 printf("FAIL bloom extract shape\n"); return 1; }
-            FILE* bout = fopen(argv[37], "wb");
-            if (!bout) { printf("FAIL open %s\n", argv[37]); return 1; }
+            FILE* bout = fopen(argv[38], "wb");
+            if (!bout) { printf("FAIL open %s\n", argv[38]); return 1; }
             fprintf(bout, "P6\n%u %u\n255\n", W, H);
             for (uint32_t i = 0; i < W * H; i++)
                 fwrite(px + (size_t)i * 4, 1, 3, bout);
             fclose(bout);
             vkUnmapMemory(dev, rmem);
-            printf("bloom ppm -> %s (build/ only)\n", argv[37]);
+            printf("bloom ppm -> %s (build/ only)\n", argv[38]);
         }
     }
 
@@ -933,6 +935,7 @@ let variants = [
   "eevee-shader-gpu-env-atlas.rgba16f.bin";
   "eevee-shader-gpu-planar.rgba.bin";
   "eevee-shader-gpu-shadow-depth.f32.bin";
+  "eevee-shader-gpu-brdf-lut.rgba16f.bin";
   "eevee-shader-gpu-channel.ppm";
   "eevee-shader-gpu-bloom-extract.frag.spv";
   "eevee-shader-gpu-bloom-extract.uniform.bin";
@@ -973,8 +976,7 @@ let () =
        module loadability NOT verified";
     exit 3
   end;
-  (* cc scratch under build/: /tmp is a small tmpfs other
-     lines fill; the probe must not depend on it. *)
+  (* cc scratch under build/, not /tmp. *)
   Unix.putenv "TMPDIR" (Filename.concat (Sys.getcwd ()) work_dir);
   let c_path = work_dir ^ "/eevee-shader-gpu-harness.c" in
   let harness = work_dir ^ "/eevee-shader-gpu-harness" in
