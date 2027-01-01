@@ -1,0 +1,925 @@
+// hb_eevee_core camera: Eevee Camera/CameraData semantics
+// (eevee_camera.hh/.cc, eevee_camera_shared.hh upstream,
+// GPL-2.0-or-later; semantic reimplementation, no code copied).
+//
+// Pure host-side math only: type mapping, overscan, UV
+// scale/bias, equirect/fisheye parameter packing, panoramic
+// cubemap face masks, projection crop/overscan matrices,
+// frustum bound sphere + screen diagonal. Matrices are
+// column-major [f64; 16] (Blender float4x4 layout: m[col*4+row],
+// translation in column 3), f64 where upstream is f32 -- values
+// agree to f32 precision. Reading the evaluated camera object,
+// depsgraph and GPU upload are other lines / loud BLOCKED.
+
+use crate::defines::{eevee_err, EeveeResult, EEVEE_PI};
+
+pub type Vec2 = [f64; 2];
+pub type Vec3 = [f64; 3];
+pub type Vec4 = [f64; 4];
+pub type Mat4 = [f64; 16];
+
+pub const MAT4_IDENTITY: Mat4 = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0,
+];
+
+/// a * b (apply b first), column-major.
+pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut r = [0.0f64; 16];
+    let mut col = 0usize;
+    while col < 4 {
+        let mut row = 0usize;
+        while row < 4 {
+            let mut s = 0.0f64;
+            let mut k = 0usize;
+            while k < 4 {
+                s += a[k * 4 + row] * b[col * 4 + k];
+                k += 1;
+            }
+            r[col * 4 + row] = s;
+            row += 1;
+        }
+        col += 1;
+    }
+    r
+}
+
+pub fn mat4_transpose(m: &Mat4) -> Mat4 {
+    let mut r = [0.0f64; 16];
+    let mut col = 0usize;
+    while col < 4 {
+        let mut row = 0usize;
+        while row < 4 {
+            r[row * 4 + col] = m[col * 4 + row];
+            row += 1;
+        }
+        col += 1;
+    }
+    r
+}
+
+/// Transform a point (w=1, no perspective divide; upstream
+/// math::transform_point on affine view matrices).
+pub fn mat4_transform_point(m: &Mat4, p: Vec3) -> Vec3 {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+pub fn mat4_location(m: &Mat4) -> Vec3 {
+    [m[12], m[13], m[14]]
+}
+
+/// Z axis column (camera backward; forward() upstream returns
+/// viewinv z_axis verbatim).
+pub fn mat4_z_axis(m: &Mat4) -> Vec3 {
+    [m[8], m[9], m[10]]
+}
+
+fn finite(v: f64) -> bool {
+    v.is_finite()
+}
+
+/// OpenGL-style perspective window matrix (Blender
+/// perspective_m4): frustum [left,right]x[bottom,top] at near.
+pub fn perspective_m4(
+    left: f64,
+    right: f64,
+    bottom: f64,
+    top: f64,
+    near: f64,
+    far: f64,
+) -> EeveeResult<Mat4> {
+    if !finite(left + right + bottom + top + near + far)
+        || right == left
+        || top == bottom
+        || near == far
+        || near == 0.0
+    {
+        return Err(eevee_err("hb_eevee_core: degenerate perspective"));
+    }
+    let mut m = [0.0f64; 16];
+    m[0] = 2.0 * near / (right - left);
+    m[5] = 2.0 * near / (top - bottom);
+    m[8] = (right + left) / (right - left);
+    m[9] = (top + bottom) / (top - bottom);
+    m[10] = -(far + near) / (far - near);
+    m[11] = -1.0;
+    m[14] = -2.0 * far * near / (far - near);
+    Ok(m)
+}
+
+/// Orthographic window matrix (Blender orthographic_m4).
+pub fn orthographic_m4(
+    left: f64,
+    right: f64,
+    bottom: f64,
+    top: f64,
+    near: f64,
+    far: f64,
+) -> EeveeResult<Mat4> {
+    if !finite(left + right + bottom + top + near + far)
+        || right == left
+        || top == bottom
+        || near == far
+    {
+        return Err(eevee_err("hb_eevee_core: degenerate orthographic"));
+    }
+    let mut m = MAT4_IDENTITY;
+    m[0] = 2.0 / (right - left);
+    m[5] = 2.0 / (top - bottom);
+    m[10] = -2.0 / (far - near);
+    m[12] = -(right + left) / (right - left);
+    m[13] = -(top + bottom) / (top - bottom);
+    m[14] = -(far + near) / (far - near);
+    Ok(m)
+}
+
+// ---- Camera type (eCameraType values are the wire values) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraType {
+    Persp = 0,
+    Ortho = 1,
+    PanoEquirect = 2,
+    PanoEquisolid = 3,
+    PanoEquidistant = 4,
+    PanoMirror = 5,
+    PanoEquiangularCubemapFace = 6,
+    PanoFisheyeLensPolynomial = 7,
+    PanoCentralCylindrical = 8,
+}
+
+impl CameraType {
+    pub fn is_panoramic(self) -> bool {
+        (self as u32) > (CameraType::Ortho as u32)
+    }
+    pub fn is_orthographic(self) -> bool {
+        self == CameraType::Ortho
+    }
+    pub fn is_perspective(self) -> bool {
+        self == CameraType::Persp
+    }
+}
+
+/// DNA camera kinds Camera::init maps from. Unknown DNA values
+/// fall back upstream (default: persp / equirect); here the
+/// caller passes the already-classified kind, and Pano carries
+/// the panorama subtype.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnaCameraKind {
+    Persp,
+    Ortho,
+    PanoEquirectangular,
+    PanoEquiangularCubemapFace,
+    PanoFisheyeEquidistant,
+    PanoFisheyeEquisolid,
+    PanoFisheyeLensPolynomial,
+    PanoCentralCylindrical,
+    PanoMirrorball,
+}
+
+pub fn camera_type_from_dna(kind: DnaCameraKind) -> CameraType {
+    match kind {
+        DnaCameraKind::Persp => CameraType::Persp,
+        DnaCameraKind::Ortho => CameraType::Ortho,
+        DnaCameraKind::PanoEquirectangular => CameraType::PanoEquirect,
+        DnaCameraKind::PanoEquiangularCubemapFace => {
+            CameraType::PanoEquiangularCubemapFace
+        }
+        DnaCameraKind::PanoFisheyeEquidistant => {
+            CameraType::PanoEquidistant
+        }
+        DnaCameraKind::PanoFisheyeEquisolid => CameraType::PanoEquisolid,
+        DnaCameraKind::PanoFisheyeLensPolynomial => {
+            CameraType::PanoFisheyeLensPolynomial
+        }
+        DnaCameraKind::PanoCentralCylindrical => {
+            CameraType::PanoCentralCylindrical
+        }
+        DnaCameraKind::PanoMirrorball => CameraType::PanoMirror,
+    }
+}
+
+/// Camera::init type resolution: camera object wins, else the
+/// draw view's persp/ortho, else persp (light-probe baking).
+pub fn resolve_camera_type(
+    dna: Option<DnaCameraKind>,
+    view_is_persp: Option<bool>,
+) -> CameraType {
+    match dna {
+        Some(kind) => camera_type_from_dna(kind),
+        None => match view_is_persp {
+            Some(true) => CameraType::Persp,
+            Some(false) => CameraType::Ortho,
+            None => CameraType::Persp,
+        },
+    }
+}
+
+/// Overscan fraction: scene percent / 100, only when the
+/// overscan flag is set and there is a view or a render.
+pub fn overscan_fraction(
+    flag_enabled: bool,
+    has_view_or_render: bool,
+    overscan_percent: f64,
+) -> EeveeResult<f64> {
+    if !finite(overscan_percent) {
+        return Err(eevee_err("hb_eevee_core: non-finite overscan"));
+    }
+    if flag_enabled && has_view_or_render {
+        Ok(overscan_percent / 100.0)
+    } else {
+        Ok(0.0)
+    }
+}
+
+// ---- Panoramic faces ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanoramicFace {
+    PosX = 0,
+    NegX = 1,
+    PosY = 2,
+    NegY = 3,
+    PosZ = 4,
+    NegZ = 5,
+}
+
+pub const PANORAMIC_FACE_NAMES: [&'static str; 6] = [
+    "posX_view", "negX_view", "posY_view", "negY_view", "posZ_view",
+    "negZ_view",
+];
+
+/// View-mask bits in cubeface order; FRONT aliases NegZ (the
+/// primary view direction), BACK aliases PosZ.
+pub const PANO_BIT_POS_X: u32 = 1 << 0;
+pub const PANO_BIT_NEG_X: u32 = 1 << 1;
+pub const PANO_BIT_POS_Y: u32 = 1 << 2;
+pub const PANO_BIT_NEG_Y: u32 = 1 << 3;
+pub const PANO_BIT_BACK: u32 = 1 << 4; // PosZ
+pub const PANO_BIT_FRONT: u32 = 1 << 5; // NegZ
+pub const PANO_VIEW_ALL: u32 = (1 << 6) - 1;
+pub const PANO_VIEW_SIDES: u32 =
+    PANO_BIT_POS_X | PANO_BIT_NEG_X | PANO_BIT_POS_Y | PANO_BIT_NEG_Y;
+
+pub fn panoramic_face_bit(face: PanoramicFace) -> u32 {
+    1u32 << (face as u32)
+}
+
+/// Cubeface view matrices, columns exactly as upstream lists
+/// them. Face index outside 0..6 is loud here (upstream
+/// defaults to PosX; hiding a bad index would misrender).
+pub fn cubeface_mat(face: PanoramicFace) -> Mat4 {
+    // Each entry: 4 columns of 4, column-major flattening.
+    match face {
+        PanoramicFace::PosX => [
+            0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        PanoramicFace::NegX => [
+            0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        PanoramicFace::PosY => [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        PanoramicFace::NegY => [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        PanoramicFace::PosZ => [
+            1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        PanoramicFace::NegZ => [
+            -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// 90-degree FOV cubeface window matrix.
+pub fn cubeface_winmat(near: f64, far: f64) -> EeveeResult<Mat4> {
+    perspective_m4(-near, near, -near, near, near, far)
+}
+
+const ANGLE_EPSILON: f64 = 1.0e-4;
+/// atan(sqrt(2)), the back-face corner angle term.
+const ATAN_SQRT2: f64 = 0.9553166181245093;
+
+fn fisheye_view_mask(fisheye_fov: f64) -> u32 {
+    let half_fov = fisheye_fov * 0.5;
+    let mut mask = PANO_BIT_FRONT;
+    if half_fov >= EEVEE_PI / 4.0 - ANGLE_EPSILON {
+        mask |= PANO_VIEW_SIDES;
+    }
+    if half_fov >= EEVEE_PI - ATAN_SQRT2 - ANGLE_EPSILON {
+        mask |= PANO_BIT_BACK;
+    }
+    mask
+}
+
+/// True if tan(theta) >= 1 somewhere in [lo, hi] (lo <= hi).
+fn tan_range_reaches_one(lo: f64, hi: f64) -> bool {
+    let inv_period = 1.0 / (2.0 * (EEVEE_PI / 2.0));
+    let min_k = ((lo - EEVEE_PI / 2.0) * inv_period).ceil();
+    let max_k = ((hi - EEVEE_PI / 4.0) * inv_period).floor();
+    min_k <= max_k
+}
+
+fn tan_range_reaches_minus_one(lo: f64, hi: f64) -> bool {
+    tan_range_reaches_one(-hi, -lo)
+}
+
+fn equiangular_cubemap_face_view_mask(
+    uv_scale: Vec2,
+    uv_bias: Vec2,
+) -> u32 {
+    let lo = [
+        uv_bias[0].min(uv_bias[0] + uv_scale[0]),
+        uv_bias[1].min(uv_bias[1] + uv_scale[1]),
+    ];
+    let hi = [
+        uv_bias[0].max(uv_bias[0] + uv_scale[0]),
+        uv_bias[1].max(uv_bias[1] + uv_scale[1]),
+    ];
+    let half_pi = EEVEE_PI / 2.0;
+    let alpha_lo = (0.5 - hi[0]) * half_pi;
+    let alpha_hi = (0.5 - lo[0]) * half_pi;
+    let beta_lo = (lo[1] - 0.5) * half_pi;
+    let beta_hi = (hi[1] - 0.5) * half_pi;
+    let mut mask = PANO_BIT_FRONT;
+    // direction.x = -tan(alpha), direction.y = tan(beta).
+    if tan_range_reaches_one(alpha_lo, alpha_hi) {
+        mask |= PANO_BIT_NEG_X;
+    }
+    if tan_range_reaches_minus_one(alpha_lo, alpha_hi) {
+        mask |= PANO_BIT_POS_X;
+    }
+    if tan_range_reaches_one(beta_lo, beta_hi) {
+        mask |= PANO_BIT_POS_Y;
+    }
+    if tan_range_reaches_minus_one(beta_lo, beta_hi) {
+        mask |= PANO_BIT_NEG_Y;
+    }
+    mask
+}
+
+/// Which cubemap faces a panoramic projection needs.
+/// Non-panoramic types render through FRONT only.
+pub fn panoramic_view_mask(
+    kind: CameraType,
+    fisheye_fov: f64,
+    uv_scale: Vec2,
+    uv_bias: Vec2,
+) -> u32 {
+    match kind {
+        CameraType::PanoEquiangularCubemapFace => {
+            equiangular_cubemap_face_view_mask(uv_scale, uv_bias)
+        }
+        CameraType::PanoEquidistant
+        | CameraType::PanoEquisolid
+        | CameraType::PanoFisheyeLensPolynomial => {
+            fisheye_view_mask(fisheye_fov)
+        }
+        CameraType::PanoEquirect
+        | CameraType::PanoCentralCylindrical
+        | CameraType::PanoMirror => PANO_VIEW_ALL,
+        CameraType::Persp | CameraType::Ortho => PANO_BIT_FRONT,
+    }
+}
+
+/// Cycles panoramic camera space, as a view-space change of
+/// basis. Mirror: X right, Y backward, Z up. Others: X
+/// forward, Y left, Z up. Non-panoramic: identity.
+pub fn panoramic_camera_from_view(kind: CameraType) -> Mat4 {
+    if !kind.is_panoramic() {
+        return MAT4_IDENTITY;
+    }
+    if kind == CameraType::PanoMirror {
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ]
+    } else {
+        [
+            0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+/// Front-face extent for fisheye types: tan(half_fov) clipped
+/// to the full face; 1 for everything else.
+pub fn panoramic_front_face_extent(
+    kind: CameraType,
+    fisheye_fov: f64,
+) -> f64 {
+    match kind {
+        CameraType::PanoEquidistant
+        | CameraType::PanoEquisolid
+        | CameraType::PanoFisheyeLensPolynomial => {
+            let half_fov = fisheye_fov * 0.5;
+            if half_fov < EEVEE_PI / 4.0 {
+                half_fov.sin() / half_fov.cos()
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0,
+    }
+}
+
+/// 5% DoF overscan plus user overscan for panoramic; 1 else.
+pub fn panoramic_view_overscan(kind: CameraType, overscan: f64) -> f64 {
+    if kind.is_panoramic() {
+        1.05 + overscan
+    } else {
+        1.0
+    }
+}
+
+// ---- CameraData ----
+
+/// Host mirror of the shared CameraData uniform block.
+/// `initialized` starts false so a fresh buffer is detectable;
+/// data_get upstream asserts it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraData {
+    pub persmat: Mat4,
+    pub persinv: Mat4,
+    pub viewmat: Mat4,
+    pub viewinv: Mat4,
+    pub winmat: Mat4,
+    pub wininv: Mat4,
+    pub shading_viewmat: Mat4,
+    pub shading_viewinv: Mat4,
+    pub uv_scale: Vec2,
+    pub uv_bias: Vec2,
+    pub equirect_scale: Vec2,
+    pub equirect_scale_inv: Vec2,
+    pub equirect_bias: Vec2,
+    pub fisheye_fov: f64,
+    pub fisheye_lens: f64,
+    pub fisheye_polynomial_coefficients: Vec4,
+    pub central_cylindrical_range: Vec4,
+    pub fisheye_sensor: Vec2,
+    pub fisheye_polynomial_bias: f64,
+    pub panoramic_view_overscan: f64,
+    pub panoramic_front_face_extent: f64,
+    pub panoramic_view_mask: u32,
+    pub clip_near: f64,
+    pub clip_far: f64,
+    pub kind: CameraType,
+    pub screen_diagonal_length: f64,
+    pub initialized: bool,
+}
+
+impl CameraData {
+    pub fn new() -> CameraData {
+        CameraData {
+            persmat: MAT4_IDENTITY,
+            persinv: MAT4_IDENTITY,
+            viewmat: MAT4_IDENTITY,
+            viewinv: MAT4_IDENTITY,
+            winmat: MAT4_IDENTITY,
+            wininv: MAT4_IDENTITY,
+            shading_viewmat: MAT4_IDENTITY,
+            shading_viewinv: MAT4_IDENTITY,
+            uv_scale: [1.0, 1.0],
+            uv_bias: [0.0, 0.0],
+            equirect_scale: [0.0, 0.0],
+            equirect_scale_inv: [0.0, 0.0],
+            equirect_bias: [0.0, 0.0],
+            fisheye_fov: -1.0,
+            fisheye_lens: -1.0,
+            fisheye_polynomial_coefficients: [0.0; 4],
+            central_cylindrical_range: [0.0; 4],
+            fisheye_sensor: [1.0, 1.0],
+            fisheye_polynomial_bias: 0.0,
+            panoramic_view_overscan: 1.0,
+            panoramic_front_face_extent: 1.0,
+            panoramic_view_mask: PANO_BIT_FRONT,
+            clip_near: 0.1,
+            clip_far: 100.0,
+            kind: CameraType::Persp,
+            screen_diagonal_length: 0.0,
+            initialized: false,
+        }
+    }
+
+    pub fn data_get(&self) -> EeveeResult<&CameraData> {
+        if self.initialized {
+            Ok(self)
+        } else {
+            Err(eevee_err(
+                "hb_eevee_core: CameraData read before sync",
+            ))
+        }
+    }
+
+    pub fn position(&self) -> Vec3 {
+        mat4_location(&self.viewinv)
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        mat4_z_axis(&self.viewinv)
+    }
+}
+
+/// Change detection upstream operator==: persmat within
+/// FLT_MIN per element plus the panoramic/uv scalars. Note it
+/// deliberately ignores viewmat/winmat/clip.
+pub fn camera_data_equal(a: &CameraData, b: &CameraData) -> bool {
+    let mut i = 0usize;
+    while i < 16 {
+        if (a.persmat[i] - b.persmat[i]).abs() > 1.17549435e-38 {
+            return false;
+        }
+        i += 1;
+    }
+    a.uv_scale == b.uv_scale
+        && a.uv_bias == b.uv_bias
+        && a.equirect_scale == b.equirect_scale
+        && a.equirect_bias == b.equirect_bias
+        && a.fisheye_fov == b.fisheye_fov
+        && a.fisheye_lens == b.fisheye_lens
+        && a.fisheye_sensor == b.fisheye_sensor
+        && a.fisheye_polynomial_bias == b.fisheye_polynomial_bias
+        && a.fisheye_polynomial_coefficients
+            == b.fisheye_polynomial_coefficients
+        && a.central_cylindrical_range == b.central_cylindrical_range
+        && a.panoramic_view_mask == b.panoramic_view_mask
+        && a.kind == b.kind
+}
+
+// ---- Sync pieces (pure) ----
+
+/// UV scale/bias mapping film pixels into the display UV
+/// region. `uv_region_min/size` is the display extent rect, or
+/// the viewcamtexcofac-derived region in a camera view.
+pub fn uv_scale_bias(
+    film_extent: [i32; 2],
+    film_offset: [i32; 2],
+    film_overscan: i32,
+    uv_region_min: Vec2,
+    uv_region_size: Vec2,
+) -> EeveeResult<(Vec2, Vec2)> {
+    if uv_region_size[0] == 0.0 || uv_region_size[1] == 0.0 {
+        return Err(eevee_err("hb_eevee_core: empty uv region"));
+    }
+    let scale = [
+        (film_extent[0] + film_overscan * 2) as f64 / uv_region_size[0],
+        (film_extent[1] + film_overscan * 2) as f64 / uv_region_size[1],
+    ];
+    let bias = [
+        ((film_offset[0] - film_overscan) as f64 - uv_region_min[0])
+            / uv_region_size[0],
+        ((film_offset[1] - film_overscan) as f64 - uv_region_min[1])
+            / uv_region_size[1],
+    ];
+    Ok((scale, bias))
+}
+
+/// Viewcamtexcofac (scale.xy, bias.zw) to UV region in display
+/// pixels: min = -bias*display/scale, size = display/scale.
+pub fn uv_region_from_viewcam(
+    viewcam_scale: Vec2,
+    viewcam_bias: Vec2,
+    display_extent: [i32; 2],
+) -> EeveeResult<(Vec2, Vec2)> {
+    if viewcam_scale[0] == 0.0 || viewcam_scale[1] == 0.0 {
+        return Err(eevee_err("hb_eevee_core: zero viewcam scale"));
+    }
+    let d = [display_extent[0] as f64, display_extent[1] as f64];
+    let min = [
+        -viewcam_bias[0] * d[0] / viewcam_scale[0],
+        -viewcam_bias[1] * d[1] / viewcam_scale[1],
+    ];
+    let size = [d[0] / viewcam_scale[0], d[1] / viewcam_scale[1]];
+    Ok((min, size))
+}
+
+/// Crop matrix mapping the film sub-rect of the display to
+/// full NDC (premultiplied onto winmat in a camera view).
+pub fn projection_crop_matrix(
+    film_offset: [i32; 2],
+    film_extent: [i32; 2],
+    display_extent: [i32; 2],
+) -> EeveeResult<Mat4> {
+    if display_extent[0] == 0 || display_extent[1] == 0 {
+        return Err(eevee_err("hb_eevee_core: empty display extent"));
+    }
+    let uv_min = [
+        film_offset[0] as f64 / display_extent[0] as f64,
+        film_offset[1] as f64 / display_extent[1] as f64,
+    ];
+    let uv_max = [
+        (film_offset[0] + film_extent[0]) as f64
+            / display_extent[0] as f64,
+        (film_offset[1] + film_extent[1]) as f64
+            / display_extent[1] as f64,
+    ];
+    let ndc_min = [uv_min[0] * 2.0 - 1.0, uv_min[1] * 2.0 - 1.0];
+    let ndc_max = [uv_max[0] * 2.0 - 1.0, uv_max[1] * 2.0 - 1.0];
+    let ndc_size = [ndc_max[0] - ndc_min[0], ndc_max[1] - ndc_min[1]];
+    if ndc_size[0] == 0.0 || ndc_size[1] == 0.0 {
+        return Err(eevee_err("hb_eevee_core: empty film extent"));
+    }
+    let ndc_center = [
+        (ndc_min[0] + ndc_max[0]) * 0.5,
+        (ndc_min[1] + ndc_max[1]) * 0.5,
+    ];
+    let scale = [2.0 / ndc_size[0], 2.0 / ndc_size[1]];
+    let offset = [-ndc_center[0] * scale[0], -ndc_center[1] * scale[1]];
+    let mut m = MAT4_IDENTITY;
+    m[0] = scale[0];
+    m[5] = scale[1];
+    m[12] = offset[0];
+    m[13] = offset[1];
+    Ok(m)
+}
+
+/// Overscan matrix: shrink NDC by film/(film+2*overscan).
+pub fn projection_overscan_matrix(
+    film_extent: [i32; 2],
+    film_overscan: [i32; 2],
+) -> EeveeResult<Mat4> {
+    let denom = [
+        film_extent[0] + film_overscan[0] * 2,
+        film_extent[1] + film_overscan[1] * 2,
+    ];
+    if denom[0] == 0 || denom[1] == 0 {
+        return Err(eevee_err("hb_eevee_core: empty overscan extent"));
+    }
+    let mut m = MAT4_IDENTITY;
+    m[0] = film_extent[0] as f64 / denom[0] as f64;
+    m[5] = film_extent[1] as f64 / denom[1] as f64;
+    Ok(m)
+}
+
+/// Equirect packing combined with uv scale/bias so the shader
+/// does one remap. Returns (scale, scale_inv, bias).
+pub fn equirect_pack(
+    longitude_min: f64,
+    longitude_max: f64,
+    latitude_min: f64,
+    latitude_max: f64,
+    uv_scale: Vec2,
+    uv_bias: Vec2,
+) -> EeveeResult<(Vec2, Vec2, Vec2)> {
+    let mut bias = [
+        -longitude_min + EEVEE_PI / 2.0,
+        -latitude_min + EEVEE_PI / 2.0,
+    ];
+    let mut scale = [
+        longitude_min - longitude_max,
+        latitude_min - latitude_max,
+    ];
+    bias[0] += uv_bias[0] * scale[0];
+    bias[1] += uv_bias[1] * scale[1];
+    scale[0] *= uv_scale[0];
+    scale[1] *= uv_scale[1];
+    if scale[0] == 0.0 || scale[1] == 0.0 {
+        return Err(eevee_err("hb_eevee_core: zero equirect range"));
+    }
+    Ok((scale, [1.0 / scale[0], 1.0 / scale[1]], bias))
+}
+
+/// Central cylindrical range packing (u negated, v / radius).
+pub fn central_cylindrical_pack(
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    radius: f64,
+) -> EeveeResult<Vec4> {
+    if radius == 0.0 || !finite(radius) {
+        return Err(eevee_err(
+            "hb_eevee_core: zero central cylindrical radius",
+        ));
+    }
+    Ok([-u_min, -u_max, v_min / radius, v_max / radius])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorFit {
+    Horizontal,
+    Vertical,
+}
+
+/// Fisheye sensor size from fit + render aspect (xasp/yasp
+/// already folded into fit ratios by the caller).
+pub fn fisheye_sensor(
+    fit: SensorFit,
+    sensor_size: f64,
+    fit_xratio: f64,
+    fit_yratio: f64,
+) -> EeveeResult<Vec2> {
+    if fit_xratio == 0.0 || fit_yratio == 0.0 {
+        return Err(eevee_err("hb_eevee_core: zero sensor fit ratio"));
+    }
+    match fit {
+        SensorFit::Horizontal => Ok([
+            sensor_size,
+            sensor_size * fit_yratio / fit_xratio,
+        ]),
+        SensorFit::Vertical => Ok([
+            sensor_size * fit_xratio / fit_yratio,
+            sensor_size,
+        ]),
+    }
+}
+
+/// Clip distances for non-camera-object paths: view clip
+/// values are negative in front, camera params are positive.
+/// Baking swaps near/far (ortho bake view) -- that swap is
+/// upstream behavior, preserved and named here.
+pub fn clip_from_view(near_clip: f64, far_clip: f64) -> (f64, f64) {
+    (-near_clip, -far_clip)
+}
+pub fn clip_from_bake_view(far_clip: f64, near_clip: f64) -> (f64, f64) {
+    (-far_clip, -near_clip)
+}
+
+/// Fallback sync when neither view, render nor bake: identity
+/// view, 0.1..1.0 perspective with +-0.1 frustum.
+pub fn fallback_winmat() -> Mat4 {
+    // perspective_m4(-0.1, 0.1, -0.1, 0.1, 0.1, 1.0), exact:
+    let mut m = [0.0f64; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = -(1.1) / 0.9;
+    m[11] = -1.0;
+    m[14] = -0.2 / 0.9;
+    m
+}
+
+// ---- Bounds ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundSphere {
+    pub center: Vec3,
+    pub radius: f64,
+}
+
+/// Frustum bound sphere + screen diagonal (Camera::update_bounds
+/// pure part). `frustum` is (left,right,bottom,top,near,far) at
+/// the near plane; far corners scale by far/near unless ortho.
+/// Center is transformed by viewinv into world space.
+pub fn frustum_bounds(
+    kind: CameraType,
+    frustum: [f64; 6],
+    viewinv: &Mat4,
+    clip_far: f64,
+) -> EeveeResult<(BoundSphere, f64)> {
+    if kind.is_panoramic() {
+        // Each face is 90 degrees; corners (+-1,+-1) at unit
+        // distance, diagonal of the 2x2 square.
+        return Ok((
+            BoundSphere {
+                center: mat4_location(viewinv),
+                radius: clip_far,
+            },
+            2.0 * 2.0f64.sqrt(),
+        ));
+    }
+    let (mut left, mut right, mut bottom, mut top, near, far) = (
+        frustum[0], frustum[1], frustum[2], frustum[3], frustum[4],
+        frustum[5],
+    );
+    if near == 0.0 || !finite(near + far) {
+        return Err(eevee_err("hb_eevee_core: degenerate frustum"));
+    }
+    // Near corners first (indices 0,3,7,4 upstream), then far.
+    let near_corners: [Vec3; 4] = [
+        [left, bottom, -near],
+        [left, top, -near],
+        [right, top, -near],
+        [right, bottom, -near],
+    ];
+    if !kind.is_orthographic() {
+        let sca = far / near;
+        left *= sca;
+        right *= sca;
+        bottom *= sca;
+        top *= sca;
+    }
+    let far_corners: [Vec3; 4] = [
+        [left, bottom, -far],
+        [left, top, -far],
+        [right, top, -far],
+        [right, bottom, -far],
+    ];
+    let mut center = [0.0f64; 3];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut a = 0usize;
+        while a < 3 {
+            center[a] += near_corners[i][a] + far_corners[i][a];
+            a += 1;
+        }
+        i += 1;
+    }
+    center = [center[0] / 8.0, center[1] / 8.0, center[2] / 8.0];
+    let mut radius_sqr = 0.0f64;
+    i = 0;
+    while i < 4 {
+        let mut a = 0usize;
+        let mut d_near = 0.0f64;
+        let mut d_far = 0.0f64;
+        while a < 3 {
+            let dn = center[a] - near_corners[i][a];
+            let df = center[a] - far_corners[i][a];
+            d_near += dn * dn;
+            d_far += df * df;
+            a += 1;
+        }
+        if d_near > radius_sqr {
+            radius_sqr = d_near;
+        }
+        if d_far > radius_sqr {
+            radius_sqr = d_far;
+        }
+        i += 1;
+    }
+    // Screen diagonal at unit distance: near corner pair
+    // (bottom-left, top-right) divided by -z for perspective.
+    let p0 = near_corners[0];
+    let p1 = near_corners[2];
+    let div0 = if kind.is_perspective() { p0[2] } else { 1.0 };
+    let div1 = if kind.is_perspective() { p1[2] } else { 1.0 };
+    let dx = p0[0] / div0 - p1[0] / div1;
+    let dy = p0[1] / div0 - p1[1] / div1;
+    let diagonal = (dx * dx + dy * dy).sqrt();
+    Ok((
+        BoundSphere {
+            center: mat4_transform_point(viewinv, center),
+            radius: radius_sqr.sqrt(),
+        },
+        diagonal,
+    ))
+}
+
+/// Assemble the derived CameraData fields after view/win are
+/// known: persmat = winmat*viewmat, shading basis, panoramic
+/// mask/overscan/extent, initialized. Inverses are supplied by
+/// the caller (matrix inversion lives with the math line);
+/// passing a wrong inverse is detectable via
+/// check_camera_inverses.
+pub fn finish_sync(
+    data: &mut CameraData,
+    overscan: f64,
+) -> EeveeResult<()> {
+    data.persmat = mat4_mul(&data.winmat, &data.viewmat);
+    let basis = panoramic_camera_from_view(data.kind);
+    data.shading_viewmat = mat4_mul(&basis, &data.viewmat);
+    data.shading_viewinv =
+        mat4_mul(&data.viewinv, &mat4_transpose(&basis));
+    data.panoramic_view_overscan =
+        panoramic_view_overscan(data.kind, overscan);
+    data.panoramic_view_mask = panoramic_view_mask(
+        data.kind,
+        data.fisheye_fov,
+        data.uv_scale,
+        data.uv_bias,
+    );
+    data.panoramic_front_face_extent =
+        panoramic_front_face_extent(data.kind, data.fisheye_fov);
+    data.initialized = true;
+    Ok(())
+}
+
+fn mat4_approx_identity(m: &Mat4, tol: f64) -> bool {
+    let mut i = 0usize;
+    while i < 16 {
+        let want = if i % 5 == 0 { 1.0 } else { 0.0 };
+        if (m[i] - want).abs() > tol {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Negative probe for caller-supplied inverses.
+pub fn check_camera_inverses(data: &CameraData) -> EeveeResult<usize> {
+    let tol = 1e-9;
+    if !mat4_approx_identity(&mat4_mul(&data.winmat, &data.wininv), tol)
+        || !mat4_approx_identity(
+            &mat4_mul(&data.persmat, &data.persinv),
+            tol,
+        )
+    {
+        return Err(eevee_err(
+            "hb_eevee_core: camera inverse mismatch",
+        ));
+    }
+    Ok(2)
+}

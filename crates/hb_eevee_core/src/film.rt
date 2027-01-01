@@ -1,0 +1,866 @@
+// hb_eevee_core film: Eevee Film/FilmData semantics
+// (eevee_film.hh/.cc, eevee_film_shared.hh upstream,
+// GPL-2.0-or-later; semantic reimplementation, no code copied).
+//
+// Pure host-side layout logic: render-pass bits/categories/
+// storage, enabled-pass resolution, pass-id assignment order,
+// extent/overscan/scaling/filter rules, accumulation texture
+// plan, mist packing, pixel jitter and the precomputed sample
+// table. Accumulation/display/readback on GPU are loud
+// BLOCKED (lib.rt BLOCKED_FACES); this module only decides
+// shapes, ids and weights other lines execute against.
+//
+// Spaces (upstream terms): Display = full output extent;
+// Film = display or render-region subset; Render = internal
+// extent, film + overscan, possibly scaled down.
+
+use crate::defines::{eevee_err, EeveeResult, FILM_GROUP_SIZE};
+
+pub const FILM_PRECOMP_SAMPLE_MAX: usize = 16;
+pub const FILM_PANORAMIC_SAMPLE_LEN: usize = 4;
+/// Film::use_box_filter upstream constant.
+pub const USE_BOX_FILTER: bool = false;
+
+// ---- Render pass bits (DNA eViewLayerEEVEEPassType) ----
+
+pub const PASS_COMBINED: u32 = 1 << 0;
+pub const PASS_DEPTH: u32 = 1 << 1;
+pub const PASS_MIST: u32 = 1 << 2;
+pub const PASS_NORMAL: u32 = 1 << 3;
+pub const PASS_DIFFUSE_LIGHT: u32 = 1 << 4;
+pub const PASS_DIFFUSE_COLOR: u32 = 1 << 5;
+pub const PASS_SPECULAR_LIGHT: u32 = 1 << 6;
+pub const PASS_SPECULAR_COLOR: u32 = 1 << 7;
+pub const PASS_UNUSED_8: u32 = 1 << 8;
+pub const PASS_VOLUME_LIGHT: u32 = 1 << 9;
+pub const PASS_EMIT: u32 = 1 << 10;
+pub const PASS_ENVIRONMENT: u32 = 1 << 11;
+pub const PASS_SHADOW: u32 = 1 << 12;
+pub const PASS_AO: u32 = 1 << 13;
+pub const PASS_UNUSED_14: u32 = 1 << 14; // legacy bloom
+pub const PASS_AOV: u32 = 1 << 15;
+pub const PASS_CRYPTOMATTE_OBJECT: u32 = 1 << 16;
+pub const PASS_CRYPTOMATTE_ASSET: u32 = 1 << 17;
+pub const PASS_CRYPTOMATTE_MATERIAL: u32 = 1 << 18;
+pub const PASS_VECTOR: u32 = 1 << 19;
+pub const PASS_TRANSPARENT: u32 = 1 << 20;
+pub const PASS_POSITION: u32 = 1 << 21;
+pub const PASS_DENOISING_DEPTH: u32 = 1 << 22;
+pub const PASS_DENOISING_NORMAL: u32 = 1 << 23;
+pub const PASS_DENOISING_ROUGHNESS: u32 = 1 << 24;
+pub const PASS_DENOISING_DIFFUSE_ALBEDO: u32 = 1 << 25;
+pub const PASS_DENOISING_SPECULAR_ALBEDO: u32 = 1 << 26;
+pub const PASS_TRANSMISSION_LIGHT: u32 = 1 << 27;
+pub const PASS_TRANSMISSION_COLOR: u32 = 1 << 28;
+pub const PASS_MAX_BIT: u32 = 28;
+
+pub const PASS_DENOISING_ALL: u32 = PASS_DENOISING_DEPTH
+    | PASS_DENOISING_NORMAL
+    | PASS_DENOISING_ROUGHNESS
+    | PASS_DENOISING_DIFFUSE_ALBEDO
+    | PASS_DENOISING_SPECULAR_ALBEDO;
+
+// ---- Pass categories (shader specialization bits) ----
+
+pub const CATEGORY_DATA: u32 = 1 << 0;
+pub const CATEGORY_COLOR_1: u32 = 1 << 1;
+pub const CATEGORY_COLOR_2: u32 = 1 << 2;
+pub const CATEGORY_COLOR_3: u32 = 1 << 3;
+pub const CATEGORY_AOV: u32 = 1 << 4;
+pub const CATEGORY_CRYPTOMATTE: u32 = 1 << 5;
+pub const CATEGORY_DENOISE: u32 = 1 << 6;
+
+// ---- Storage ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassStorage {
+    Color = 0,
+    Value = 1,
+    Cryptomatte = 2,
+    DenoisingDepth = 3,
+}
+
+/// Film::pass_storage_type. AO/Shadow are Color here even
+/// though RenderBuffers stores them differently (upstream
+/// warning preserved).
+pub fn pass_storage_type(pass_bit: u32) -> PassStorage {
+    match pass_bit {
+        PASS_DEPTH | PASS_MIST | PASS_DENOISING_ROUGHNESS => {
+            PassStorage::Value
+        }
+        PASS_CRYPTOMATTE_OBJECT
+        | PASS_CRYPTOMATTE_ASSET
+        | PASS_CRYPTOMATTE_MATERIAL => PassStorage::Cryptomatte,
+        PASS_DENOISING_DEPTH => PassStorage::DenoisingDepth,
+        _ => PassStorage::Color,
+    }
+}
+
+/// Color-storage passes that are really float3 (not float4).
+pub fn pass_is_float3(pass_bit: u32) -> bool {
+    pass_storage_type(pass_bit) == PassStorage::Color
+        && pass_bit != PASS_COMBINED
+        && pass_bit != PASS_VECTOR
+        && pass_bit != PASS_TRANSPARENT
+}
+
+// ---- Pass table ----
+//
+// One row per named pass: bit, render-pass name (RE_PASSNAME_*
+// values), registered channels/channel-ids (update_passes),
+// category membership, and the pass-id assignment order index
+// (-1 = separate buffer: combined/depth; -2 = not assigned in
+// Film::init, e.g. AOV handled by aovs_info).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassDesc {
+    pub bit: u32,
+    pub name: &'static str,
+    pub channels: u32,
+    pub chan_id: &'static str,
+    pub category: u32,
+    pub id_order: i32,
+}
+
+const fn desc(
+    bit: u32,
+    name: &'static str,
+    channels: u32,
+    chan_id: &'static str,
+    category: u32,
+    id_order: i32,
+) -> PassDesc {
+    PassDesc {
+        bit,
+        name,
+        channels,
+        chan_id,
+        category,
+        id_order,
+    }
+}
+
+pub const PASS_TABLE: &[PassDesc] = &[
+    desc(PASS_COMBINED, "Combined", 4, "RGBA", 0, -1),
+    desc(PASS_DEPTH, "Depth", 1, "Z", CATEGORY_DATA, -1),
+    desc(PASS_MIST, "Mist", 1, "Z", CATEGORY_COLOR_2, 0),
+    desc(PASS_NORMAL, "Normal", 3, "XYZ", CATEGORY_DATA, 1),
+    desc(PASS_POSITION, "Position", 3, "XYZ", CATEGORY_DATA, 2),
+    desc(PASS_VECTOR, "Vector", 4, "XYZW", CATEGORY_DATA, 3),
+    desc(
+        PASS_DIFFUSE_LIGHT,
+        "Diffuse Direct",
+        3,
+        "RGB",
+        CATEGORY_COLOR_1,
+        4,
+    ),
+    desc(
+        PASS_DIFFUSE_COLOR,
+        "Diffuse Color",
+        3,
+        "RGB",
+        CATEGORY_COLOR_1,
+        5,
+    ),
+    desc(
+        PASS_SPECULAR_LIGHT,
+        "Glossy Direct",
+        3,
+        "RGB",
+        CATEGORY_COLOR_1,
+        6,
+    ),
+    desc(
+        PASS_SPECULAR_COLOR,
+        "Glossy Color",
+        3,
+        "RGB",
+        CATEGORY_COLOR_1,
+        7,
+    ),
+    desc(
+        PASS_TRANSMISSION_LIGHT,
+        "Transmission Direct",
+        3,
+        "RGB",
+        CATEGORY_COLOR_1,
+        8,
+    ),
+    desc(
+        PASS_TRANSMISSION_COLOR,
+        "Transmission Color",
+        3,
+        "RGB",
+        CATEGORY_COLOR_1,
+        9,
+    ),
+    desc(
+        PASS_VOLUME_LIGHT,
+        "Volume Direct",
+        3,
+        "RGB",
+        CATEGORY_COLOR_2,
+        10,
+    ),
+    desc(PASS_EMIT, "Emission", 3, "RGB", CATEGORY_COLOR_2, 11),
+    desc(
+        PASS_ENVIRONMENT,
+        "Environment",
+        3,
+        "RGB",
+        CATEGORY_COLOR_2,
+        12,
+    ),
+    desc(PASS_SHADOW, "Shadow", 3, "RGB", CATEGORY_COLOR_2, 13),
+    desc(PASS_AO, "Ambient Occlusion", 3, "RGB", CATEGORY_COLOR_2, 14),
+    desc(
+        PASS_TRANSPARENT,
+        "Transparent",
+        4,
+        "RGBA",
+        CATEGORY_COLOR_3,
+        15,
+    ),
+    desc(
+        PASS_DENOISING_DEPTH,
+        "Denoising Depth",
+        1,
+        "X",
+        CATEGORY_DENOISE,
+        16,
+    ),
+    desc(
+        PASS_DENOISING_NORMAL,
+        "Denoising Normal",
+        3,
+        "XYZ",
+        CATEGORY_DENOISE,
+        17,
+    ),
+    desc(
+        PASS_DENOISING_ROUGHNESS,
+        "Denoising Roughness",
+        1,
+        "X",
+        CATEGORY_DENOISE,
+        18,
+    ),
+    desc(
+        PASS_DENOISING_DIFFUSE_ALBEDO,
+        "Denoising Diffuse Albedo",
+        3,
+        "RGB",
+        CATEGORY_DENOISE,
+        19,
+    ),
+    desc(
+        PASS_DENOISING_SPECULAR_ALBEDO,
+        "Denoising Specular Albedo",
+        3,
+        "RGB",
+        CATEGORY_DENOISE,
+        20,
+    ),
+    // Cryptomatte names get a two-digit suffix per layer pair
+    // (CryptoObject00, ...); channels lowercase rgba for
+    // lossless OpenEXR compression upstream.
+    desc(
+        PASS_CRYPTOMATTE_OBJECT,
+        "CryptoObject",
+        4,
+        "rgba",
+        CATEGORY_CRYPTOMATTE,
+        21,
+    ),
+    desc(
+        PASS_CRYPTOMATTE_ASSET,
+        "CryptoAsset",
+        4,
+        "rgba",
+        CATEGORY_CRYPTOMATTE,
+        22,
+    ),
+    desc(
+        PASS_CRYPTOMATTE_MATERIAL,
+        "CryptoMaterial",
+        4,
+        "rgba",
+        CATEGORY_CRYPTOMATTE,
+        23,
+    ),
+];
+
+pub fn pass_desc(bit: u32) -> Option<&'static PassDesc> {
+    let mut i = 0usize;
+    while i < PASS_TABLE.len() {
+        if PASS_TABLE[i].bit == bit {
+            return Some(&PASS_TABLE[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Categories enabled by a pass mask. AOV category is set by
+/// init_aovs upstream, not from pass bits; caller ORs it.
+pub fn enabled_categories(enabled_passes: u32) -> u32 {
+    let mut cats = 0u32;
+    let mut i = 0usize;
+    while i < PASS_TABLE.len() {
+        if enabled_passes & PASS_TABLE[i].bit != 0 {
+            cats |= PASS_TABLE[i].category;
+        }
+        i += 1;
+    }
+    cats
+}
+
+/// Cryptomatte render-pass names for one layer kind:
+/// ceil((levels+1)/2) passes, two-digit suffix. Levels are
+/// the view-layer cryptomatte_levels (samples per layer).
+pub fn cryptomatte_pass_count(levels: u32) -> u32 {
+    (levels + 1) / 2
+}
+
+pub fn cryptomatte_pass_name(
+    base: &str,
+    index: u32,
+) -> EeveeResult<String> {
+    if index > 99 {
+        return Err(eevee_err(
+            "hb_eevee_core: cryptomatte pass index overflow",
+        ));
+    }
+    let mut s = String::new();
+    s.push_str(base);
+    if index < 10 {
+        s.push_str("0");
+    }
+    s.push_str(format!("{}", index).as_str());
+    Ok(s)
+}
+
+// ---- Enabled-pass resolution ----
+
+/// Legacy view-layer passflag inputs (SCE_PASS_*) by meaning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LegacyPassFlags {
+    pub depth: bool,
+    pub mist: bool,
+    pub normal: bool,
+    pub position: bool,
+    pub shadow: bool,
+    pub ao: bool,
+    pub emit: bool,
+    pub environment: bool,
+    pub diffuse_color: bool,
+    pub glossy_color: bool,
+    pub diffuse_direct: bool,
+    pub glossy_direct: bool,
+    pub transm_direct: bool,
+    pub transm_color: bool,
+    pub vector: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CryptomatteFlags {
+    pub object: bool,
+    pub asset: bool,
+    pub material: bool,
+}
+
+/// Render-case enabled passes: eevee.render_passes with
+/// combined forced, legacy flags mapped, cryptomatte and
+/// denoising-store expanded.
+pub fn enabled_passes_render(
+    eevee_render_passes: u32,
+    legacy: LegacyPassFlags,
+    crypto: CryptomatteFlags,
+    denoising_store: bool,
+) -> u32 {
+    let mut r = eevee_render_passes | PASS_COMBINED;
+    if legacy.depth {
+        r |= PASS_DEPTH;
+    }
+    if legacy.mist {
+        r |= PASS_MIST;
+    }
+    if legacy.normal {
+        r |= PASS_NORMAL;
+    }
+    if legacy.position {
+        r |= PASS_POSITION;
+    }
+    if legacy.shadow {
+        r |= PASS_SHADOW;
+    }
+    if legacy.ao {
+        r |= PASS_AO;
+    }
+    if legacy.emit {
+        r |= PASS_EMIT;
+    }
+    if legacy.environment {
+        r |= PASS_ENVIRONMENT;
+    }
+    if legacy.diffuse_color {
+        r |= PASS_DIFFUSE_COLOR;
+    }
+    if legacy.glossy_color {
+        r |= PASS_SPECULAR_COLOR;
+    }
+    if legacy.diffuse_direct {
+        r |= PASS_DIFFUSE_LIGHT;
+    }
+    if legacy.glossy_direct {
+        r |= PASS_SPECULAR_LIGHT;
+    }
+    if legacy.transm_direct {
+        r |= PASS_TRANSMISSION_LIGHT;
+    }
+    if legacy.transm_color {
+        r |= PASS_TRANSMISSION_COLOR;
+    }
+    if legacy.vector {
+        r |= PASS_VECTOR;
+    }
+    if crypto.object {
+        r |= PASS_CRYPTOMATTE_OBJECT;
+    }
+    if crypto.asset {
+        r |= PASS_CRYPTOMATTE_ASSET;
+    }
+    if crypto.material {
+        r |= PASS_CRYPTOMATTE_MATERIAL;
+    }
+    if denoising_store {
+        r |= PASS_DENOISING_ALL;
+    }
+    r
+}
+
+/// Light passes are stored pre-divided by their color pass,
+/// so color must accompany light.
+pub fn with_light_pass_color_dependencies(passes: u32) -> u32 {
+    let mut r = passes;
+    if r & PASS_DIFFUSE_LIGHT != 0 {
+        r |= PASS_DIFFUSE_COLOR;
+    }
+    if r & PASS_SPECULAR_LIGHT != 0 {
+        r |= PASS_SPECULAR_COLOR;
+    }
+    if r & PASS_TRANSMISSION_LIGHT != 0 {
+        r |= PASS_TRANSMISSION_COLOR;
+    }
+    r
+}
+
+/// Final Film::init filtering, both cases: light/color deps,
+/// obsolete bits dropped, motion-blur scene kills vector.
+pub fn finalize_enabled_passes(passes: u32, motion_blur_scene: bool) -> u32 {
+    let mut r = with_light_pass_color_dependencies(passes);
+    r &= !(PASS_UNUSED_8 | PASS_UNUSED_14);
+    if motion_blur_scene {
+        r &= !PASS_VECTOR;
+    }
+    r
+}
+
+/// Viewport-case enabled passes before finalize: shading
+/// render pass + viewport-compositor passes; overlays or
+/// grease pencil force depth for compositing.
+pub fn enabled_passes_viewport(
+    shading_render_pass: u32,
+    compositor_passes: u32,
+    overlays_or_gpencil: bool,
+) -> u32 {
+    let mut r = shading_render_pass | compositor_passes;
+    if overlays_or_gpencil {
+        r |= PASS_DEPTH;
+    }
+    r
+}
+
+/// enabled_passes_get: reprojection renders vector without
+/// accumulating it.
+pub fn enabled_passes_get(enabled: u32, use_reprojection: bool) -> u32 {
+    if use_reprojection {
+        enabled | PASS_VECTOR
+    } else {
+        enabled
+    }
+}
+
+// ---- Extent layout ----
+
+pub fn overscan_pixels(overscan: f64, extent: [i32; 2]) -> i32 {
+    let m = extent[0].max(extent[1]) as f64;
+    (overscan.max(0.0) * m).ceil() as i32
+}
+
+pub fn divide_ceil(v: i32, d: i32) -> i32 {
+    (v + d - 1) / d
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmLayout {
+    pub display_extent: [i32; 2],
+    pub extent: [i32; 2],
+    pub offset: [i32; 2],
+    pub extent_inv: [f64; 2],
+    pub render_extent: [i32; 2],
+    /// One shading view's extent: square face for panoramic.
+    pub shading_view_extent: [i32; 2],
+    pub overscan: i32,
+    pub scaling_factor: i32,
+    pub texture_lod_bias: f64,
+    pub filter_radius: f64,
+    pub background_opacity: f64,
+    pub exposure_scale: f64,
+    pub valid_render_extent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmLayoutInput {
+    pub display_extent: [i32; 2],
+    /// Output rect (xmin, ymin, xmax, ymax); empty = full.
+    pub output_rect: [i32; 4],
+    pub panoramic: bool,
+    pub camera_overscan: f64,
+    /// 1 for final render; preview pixel size in viewport.
+    pub scaling_factor: i32,
+    /// scene.r.gauss before clamping.
+    pub gauss: f64,
+    pub sample_count: u32,
+    /// R_ALPHAPREMUL gives background opacity 0, else 1.
+    pub alpha_premul: bool,
+    pub exposure: f64,
+    pub max_texture_size: i32,
+}
+
+/// Film::init extent/filter arithmetic. Oversize render
+/// extent falls back to 4x4 and flags invalid (upstream also
+/// posts an info message; the flag is the loud signal here).
+pub fn film_layout(input: &FilmLayoutInput) -> EeveeResult<FilmLayout> {
+    if input.scaling_factor < 1 {
+        return Err(eevee_err("hb_eevee_core: scaling factor < 1"));
+    }
+    if input.display_extent[0] <= 0 || input.display_extent[1] <= 0 {
+        return Err(eevee_err("hb_eevee_core: empty display extent"));
+    }
+    if !input.gauss.is_finite() || !input.exposure.is_finite() {
+        return Err(eevee_err("hb_eevee_core: non-finite film input"));
+    }
+    let rect = if input.output_rect[2] <= input.output_rect[0]
+        || input.output_rect[3] <= input.output_rect[1]
+    {
+        [0, 0, input.display_extent[0], input.display_extent[1]]
+    } else {
+        input.output_rect
+    };
+    let extent = [rect[2] - rect[0], rect[3] - rect[1]];
+    let offset = [rect[0], rect[1]];
+    let mut render_extent = [
+        divide_ceil(extent[0], input.scaling_factor),
+        divide_ceil(extent[1], input.scaling_factor),
+    ];
+    let overscan = if input.panoramic {
+        0
+    } else {
+        overscan_pixels(input.camera_overscan, render_extent)
+    };
+    render_extent = [
+        render_extent[0] + overscan * 2,
+        render_extent[1] + overscan * 2,
+    ];
+    let shading_view_extent = if input.panoramic {
+        let pixels = render_extent[0] as i64 * render_extent[1] as i64;
+        let scale = (1.05 + input.camera_overscan) / 1.05;
+        let side = ((pixels as f64).sqrt() * scale).ceil() as i32;
+        [side, side]
+    } else {
+        render_extent
+    };
+    let max_extent = render_extent[0]
+        .max(render_extent[1])
+        .max(shading_view_extent[0])
+        .max(shading_view_extent[1]);
+    let valid = max_extent <= input.max_texture_size;
+
+    let mut filter_radius = input.gauss.clamp(0.0, 100.0);
+    if input.sample_count == 1 {
+        filter_radius = 0.0;
+    }
+    if input.scaling_factor > 1 {
+        filter_radius = filter_radius.max(0.0001);
+    }
+    if input.panoramic {
+        filter_radius = filter_radius.max(0.0001);
+    }
+
+    let mut layout = FilmLayout {
+        display_extent: input.display_extent,
+        extent,
+        offset,
+        extent_inv: [1.0 / extent[0] as f64, 1.0 / extent[1] as f64],
+        render_extent,
+        shading_view_extent,
+        overscan,
+        scaling_factor: input.scaling_factor,
+        // Sharpen LODs 1.5x against TAA over-blur.
+        texture_lod_bias: 1.0 / (input.scaling_factor as f64 * 1.5),
+        filter_radius,
+        background_opacity: if input.alpha_premul { 0.0 } else { 1.0 },
+        exposure_scale: 2.0f64.powf(input.exposure),
+        valid_render_extent: valid,
+    };
+    if !valid {
+        layout.extent = [4, 4];
+        layout.render_extent = [4, 4];
+        layout.shading_view_extent = [4, 4];
+        layout.extent_inv = [0.25, 0.25];
+        layout.offset = [0, 0];
+        layout.overscan = 0;
+    }
+    Ok(layout)
+}
+
+// ---- Pass-id assignment ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassIds {
+    pub combined_id: i32,
+    pub depth_id: i32,
+    pub mist_id: i32,
+    pub normal_id: i32,
+    pub position_id: i32,
+    pub vector_id: i32,
+    pub diffuse_light_id: i32,
+    pub diffuse_color_id: i32,
+    pub specular_light_id: i32,
+    pub specular_color_id: i32,
+    pub transmission_light_id: i32,
+    pub transmission_color_id: i32,
+    pub volume_light_id: i32,
+    pub emission_id: i32,
+    pub environment_id: i32,
+    pub shadow_id: i32,
+    pub ambient_occlusion_id: i32,
+    pub transparent_id: i32,
+    pub denoising_depth_id: i32,
+    pub denoising_normal_id: i32,
+    pub denoising_roughness_id: i32,
+    pub denoising_diffuse_albedo_id: i32,
+    pub denoising_specular_albedo_id: i32,
+    pub cryptomatte_object_id: i32,
+    pub cryptomatte_asset_id: i32,
+    pub cryptomatte_material_id: i32,
+    pub color_len: i32,
+    pub value_len: i32,
+    pub aov_color_id: i32,
+    pub aov_value_id: i32,
+    pub aov_color_len: i32,
+    pub aov_value_len: i32,
+    pub display_id: i32,
+    pub display_storage: PassStorage,
+}
+
+impl PassIds {
+    pub fn id_of(&self, bit: u32) -> i32 {
+        match bit {
+            PASS_COMBINED => self.combined_id,
+            PASS_DEPTH => self.depth_id,
+            PASS_MIST => self.mist_id,
+            PASS_NORMAL => self.normal_id,
+            PASS_POSITION => self.position_id,
+            PASS_VECTOR => self.vector_id,
+            PASS_DIFFUSE_LIGHT => self.diffuse_light_id,
+            PASS_DIFFUSE_COLOR => self.diffuse_color_id,
+            PASS_SPECULAR_LIGHT => self.specular_light_id,
+            PASS_SPECULAR_COLOR => self.specular_color_id,
+            PASS_TRANSMISSION_LIGHT => self.transmission_light_id,
+            PASS_TRANSMISSION_COLOR => self.transmission_color_id,
+            PASS_VOLUME_LIGHT => self.volume_light_id,
+            PASS_EMIT => self.emission_id,
+            PASS_ENVIRONMENT => self.environment_id,
+            PASS_SHADOW => self.shadow_id,
+            PASS_AO => self.ambient_occlusion_id,
+            PASS_TRANSPARENT => self.transparent_id,
+            PASS_CRYPTOMATTE_OBJECT => self.cryptomatte_object_id,
+            PASS_CRYPTOMATTE_ASSET => self.cryptomatte_asset_id,
+            PASS_CRYPTOMATTE_MATERIAL => self.cryptomatte_material_id,
+            PASS_DENOISING_DEPTH => self.denoising_depth_id,
+            PASS_DENOISING_NORMAL => self.denoising_normal_id,
+            PASS_DENOISING_ROUGHNESS => self.denoising_roughness_id,
+            PASS_DENOISING_DIFFUSE_ALBEDO => {
+                self.denoising_diffuse_albedo_id
+            }
+            PASS_DENOISING_SPECULAR_ALBEDO => {
+                self.denoising_specular_albedo_id
+            }
+            _ => -1,
+        }
+    }
+
+    pub fn cryptomatte_layer_len(&self) -> i32 {
+        let mut n = 0;
+        if self.cryptomatte_object_id != -1 {
+            n += 1;
+        }
+        if self.cryptomatte_asset_id != -1 {
+            n += 1;
+        }
+        if self.cryptomatte_material_id != -1 {
+            n += 1;
+        }
+        n
+    }
+}
+
+/// Assign accumulation layer ids in Film::init order.
+/// `display_pass` is the viewport shading render pass (0 =
+/// none/combined); AOV display id comes from aovs_info and is
+/// passed in as the initial display_id/storage.
+pub fn assign_pass_ids(
+    enabled_passes: u32,
+    cryptomatte_samples_len: i32,
+    aov_color_len: i32,
+    aov_value_len: i32,
+    display_pass: u32,
+    aov_display_id: i32,
+    aov_display_is_value: bool,
+) -> PassIds {
+    let mut ids = PassIds {
+        combined_id: if enabled_passes & PASS_COMBINED != 0 {
+            0
+        } else {
+            -1
+        },
+        depth_id: if enabled_passes & PASS_DEPTH != 0 {
+            0
+        } else {
+            -1
+        },
+        mist_id: -1,
+        normal_id: -1,
+        position_id: -1,
+        vector_id: -1,
+        diffuse_light_id: -1,
+        diffuse_color_id: -1,
+        specular_light_id: -1,
+        specular_color_id: -1,
+        transmission_light_id: -1,
+        transmission_color_id: -1,
+        volume_light_id: -1,
+        emission_id: -1,
+        environment_id: -1,
+        shadow_id: -1,
+        ambient_occlusion_id: -1,
+        transparent_id: -1,
+        denoising_depth_id: -1,
+        denoising_normal_id: -1,
+        denoising_roughness_id: -1,
+        denoising_diffuse_albedo_id: -1,
+        denoising_specular_albedo_id: -1,
+        cryptomatte_object_id: -1,
+        cryptomatte_asset_id: -1,
+        cryptomatte_material_id: -1,
+        color_len: 0,
+        value_len: 0,
+        aov_color_id: 0,
+        aov_value_id: 0,
+        aov_color_len,
+        aov_value_len,
+        display_id: aov_display_id,
+        display_storage: if aov_display_is_value {
+            PassStorage::Value
+        } else {
+            PassStorage::Color
+        },
+    };
+    let mut cryptomatte_id = 0i32;
+    // id_order walk over the table gives upstream order.
+    let mut order = 0i32;
+    while order <= 23 {
+        let mut i = 0usize;
+        while i < PASS_TABLE.len() {
+            let d = &PASS_TABLE[i];
+            if d.id_order == order && enabled_passes & d.bit != 0 {
+                let storage = pass_storage_type(d.bit);
+                let index = match storage {
+                    PassStorage::Color => {
+                        let v = ids.color_len;
+                        ids.color_len += 1;
+                        v
+                    }
+                    PassStorage::Value => {
+                        let v = ids.value_len;
+                        ids.value_len += 1;
+                        v
+                    }
+                    PassStorage::Cryptomatte => {
+                        let v = cryptomatte_id;
+                        cryptomatte_id +=
+                            divide_ceil(cryptomatte_samples_len, 2);
+                        v
+                    }
+                    PassStorage::DenoisingDepth => 0,
+                };
+                set_id(&mut ids, d.bit, index);
+                if display_pass == d.bit {
+                    ids.display_id = index;
+                    ids.display_storage = storage;
+                }
+            }
+            i += 1;
+        }
+        order += 1;
+    }
+    // AOV base: color/value length after regular+denoising
+    // assignments (denoising normal/albedo are Color storage
+    // and consume slots), before AOV lengths are added.
+    // Cryptomatte ids above do not consume color/value slots.
+    ids.aov_color_id = ids.color_len;
+    ids.aov_value_id = ids.value_len;
+    ids.color_len += aov_color_len;
+    ids.value_len += aov_value_len;
+    ids
+}
+
+fn set_id(ids: &mut PassIds, bit: u32, index: i32) {
+    match bit {
+        PASS_MIST => ids.mist_id = index,
+        PASS_NORMAL => ids.normal_id = index,
+        PASS_POSITION => ids.position_id = index,
+        PASS_VECTOR => ids.vector_id = index,
+        PASS_DIFFUSE_LIGHT => ids.diffuse_light_id = index,
+        PASS_DIFFUSE_COLOR => ids.diffuse_color_id = index,
+        PASS_SPECULAR_LIGHT => ids.specular_light_id = index,
+        PASS_SPECULAR_COLOR => ids.specular_color_id = index,
+        PASS_TRANSMISSION_LIGHT => ids.transmission_light_id = index,
+        PASS_TRANSMISSION_COLOR => ids.transmission_color_id = index,
+        PASS_VOLUME_LIGHT => ids.volume_light_id = index,
+        PASS_EMIT => ids.emission_id = index,
+        PASS_ENVIRONMENT => ids.environment_id = index,
+        PASS_SHADOW => ids.shadow_id = index,
+        PASS_AO => ids.ambient_occlusion_id = index,
+        PASS_TRANSPARENT => ids.transparent_id = index,
+        PASS_DENOISING_DEPTH => ids.denoising_depth_id = index,
+        PASS_DENOISING_NORMAL => ids.denoising_normal_id = index,
+        PASS_DENOISING_ROUGHNESS => ids.denoising_roughness_id = index,
+        PASS_DENOISING_DIFFUSE_ALBEDO => {
+            ids.denoising_diffuse_albedo_id = index
+        }
+        PASS_DENOISING_SPECULAR_ALBEDO => {
+            ids.denoising_specular_albedo_id = index
+        }
+        PASS_CRYPTOMATTE_OBJECT => ids.cryptomatte_object_id = index,
+        PASS_CRYPTOMATTE_ASSET => ids.cryptomatte_asset_id = index,
+        PASS_CRYPTOMATTE_MATERIAL => {
+            ids.cryptomatte_material_id = index
+        }
+        _ => {}
+    }
+}
+

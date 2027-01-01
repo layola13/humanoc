@@ -1,0 +1,461 @@
+// hb_eevee_core film_sample: accumulation texture plan, mist
+// packing, pixel jitter, precomputed sample table and
+// accumulate-pass shape (eevee_film.cc upstream;
+// semantic reimplementation, GPU execution BLOCKED).
+
+use crate::defines::{eevee_err, EeveeResult, EEVEE_PI, FILM_GROUP_SIZE};
+use crate::film::{
+    divide_ceil, FilmLayout, PassIds, FILM_PANORAMIC_SAMPLE_LEN,
+    FILM_PRECOMP_SAMPLE_MAX, USE_BOX_FILTER,
+};
+
+// ---- Accumulation texture plan ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmTextureFormat {
+    Sfloat16x4,
+    Sfloat16,
+    Sfloat32,
+    Sfloat32x4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilmTexturePlan {
+    pub name: &'static str,
+    pub format: FilmTextureFormat,
+    pub extent: [i32; 2],
+    pub layers: i32,
+    pub double_buffered: bool,
+}
+
+/// The seven accumulation textures Film::init ensures, with
+/// 1x1/layer-1 fallbacks when a class is empty. Weight has 2
+/// layers (nearest-sample weight + accumulation) and is 1x1
+/// unless panoramic or scaled.
+pub fn film_texture_plan(
+    layout: &FilmLayout,
+    ids: &PassIds,
+    cryptomatte_samples_len: i32,
+    denoising_depth_enabled: bool,
+    panoramic: bool,
+) -> [FilmTexturePlan; 7] {
+    let extent = layout.extent;
+    let weight_extent =
+        if panoramic || layout.scaling_factor > 1 {
+            extent
+        } else {
+            [1, 1]
+        };
+    let crypto_layers = ids.cryptomatte_layer_len()
+        * divide_ceil(cryptomatte_samples_len, 2);
+    let plan = |name: &'static str,
+                format: FilmTextureFormat,
+                ext: [i32; 2],
+                layers: i32,
+                dbl: bool| FilmTexturePlan {
+        name,
+        format,
+        extent: ext,
+        layers,
+        double_buffered: dbl,
+    };
+    [
+        plan(
+            "depth_tx",
+            FilmTextureFormat::Sfloat32,
+            extent,
+            1,
+            false,
+        ),
+        plan(
+            "combined_tx",
+            FilmTextureFormat::Sfloat16x4,
+            extent,
+            1,
+            true,
+        ),
+        plan(
+            "weight_tx",
+            FilmTextureFormat::Sfloat32,
+            weight_extent,
+            2,
+            true,
+        ),
+        plan(
+            "color_accum_tx",
+            FilmTextureFormat::Sfloat16x4,
+            if ids.color_len > 0 { extent } else { [1, 1] },
+            if ids.color_len > 0 { ids.color_len } else { 1 },
+            false,
+        ),
+        plan(
+            "value_accum_tx",
+            FilmTextureFormat::Sfloat16,
+            if ids.value_len > 0 { extent } else { [1, 1] },
+            if ids.value_len > 0 { ids.value_len } else { 1 },
+            false,
+        ),
+        plan(
+            "cryptomatte_tx",
+            FilmTextureFormat::Sfloat32x4,
+            if crypto_layers > 0 { extent } else { [1, 1] },
+            if crypto_layers > 0 { crypto_layers } else { 1 },
+            false,
+        ),
+        plan(
+            "denoising_depth_tx",
+            FilmTextureFormat::Sfloat32,
+            if denoising_depth_enabled {
+                extent
+            } else {
+                [1, 1]
+            },
+            1,
+            false,
+        ),
+    ]
+}
+
+/// Depth state: reverse-Z is always selected in current
+/// upstream Film::init (clear 0, greater-equal test).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthState {
+    pub clear_value: f64,
+    pub greater_equal: bool,
+}
+
+pub fn film_depth_state() -> DepthState {
+    DepthState {
+        clear_value: 0.0,
+        greater_equal: true,
+    }
+}
+
+// ---- Mist ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MistType {
+    Quadratic,
+    Linear,
+    InverseQuadratic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MistPack {
+    pub scale: f64,
+    pub bias: f64,
+    pub exponent: f64,
+}
+
+/// sync_mist: world mist settings, else camera clip range
+/// with linear falloff. Unknown mist type keeps the previous
+/// exponent upstream; here it is an explicit input default.
+pub fn mist_pack(
+    world: Option<(f64, f64, MistType)>,
+    clip_near: f64,
+    clip_far: f64,
+) -> EeveeResult<MistPack> {
+    let (start, distance, kind) = match world {
+        Some((s, d, k)) => (s, d, k),
+        None => (clip_near, (clip_far - clip_near).abs(), MistType::Linear),
+    };
+    if distance == 0.0 || !distance.is_finite() {
+        return Err(eevee_err("hb_eevee_core: zero mist distance"));
+    }
+    let exponent = match kind {
+        MistType::Quadratic => 2.0,
+        MistType::Linear => 1.0,
+        MistType::InverseQuadratic => 0.5,
+    };
+    Ok(MistPack {
+        scale: 1.0 / distance,
+        bias: -start / distance,
+        exponent,
+    })
+}
+
+// ---- Filter / jitter / sample table ----
+
+/// Gaussian fitted to Blackman-Harris (film_filter_weight).
+pub fn film_filter_weight(
+    filter_radius: f64,
+    sample_distance_sqr: f64,
+) -> EeveeResult<f64> {
+    if filter_radius == 0.0 {
+        return Err(eevee_err("hb_eevee_core: zero filter radius"));
+    }
+    let r = sample_distance_sqr / (filter_radius * filter_radius);
+    let sigma = 0.284f64;
+    let fac = -0.5 / (sigma * sigma);
+    Ok(2.718281828459045f64.powf(fac * r))
+}
+
+/// Uniform disk sample (Sampling::sample_disk shape: sqrt
+/// radius, angle from y). Kept local so film jitter is pure.
+pub fn sample_disk(u: [f64; 2]) -> [f64; 2] {
+    let r = u[0].sqrt();
+    let theta = 2.0 * crate::defines::EEVEE_PI * u[1];
+    [r * theta.cos(), r * theta.sin()]
+}
+
+/// pixel_jitter_get pure part. `rng` is the SAMPLING_FILTER_U
+/// pair; scaled rendering offsets by a prime scanline walk.
+pub fn pixel_jitter(
+    rng: [f64; 2],
+    filter_radius: f64,
+    panoramic: bool,
+    custom_jitter: bool,
+    scaling_factor: i32,
+    sample_index: u64,
+) -> [f64; 2] {
+    let mut jitter = rng;
+    if !USE_BOX_FILTER
+        && filter_radius < 0.7071067811865476
+        && !panoramic
+        && !custom_jitter
+    {
+        // Disk distribution biased to cover filter energy.
+        let d = sample_disk(jitter);
+        jitter = [d[0] * 0.5 * filter_radius, d[1] * 0.5 * filter_radius];
+    } else {
+        jitter = [jitter[0] - 0.5, jitter[1] - 0.5];
+    }
+    if scaling_factor > 1 {
+        let scale = scaling_factor as u64;
+        let per = scale * scale;
+        let prime = per / 2 - 1;
+        let index = (sample_index * prime) % per;
+        let pixel = [(index % scale) as f64, (index / scale) as f64];
+        let s = scaling_factor as f64;
+        jitter = [
+            jitter[0] / s + (pixel[0] + 0.5) / s - 0.5,
+            jitter[1] / s + (pixel[1] + 0.5) / s - 0.5,
+        ];
+    }
+    jitter
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilmSample {
+    pub texel: [i32; 2],
+    pub weight: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleTable {
+    pub samples: [FilmSample; FILM_PRECOMP_SAMPLE_MAX],
+    pub samples_len: usize,
+    pub weight_total: f64,
+    pub subpixel_offset: [f64; 2],
+}
+
+/// Round sample count to 1/4/9/16 specialization buckets.
+pub fn round_samples_len(len: usize) -> EeveeResult<usize> {
+    if len == 1 {
+        Ok(1)
+    } else if len <= 4 {
+        Ok(4)
+    } else if len <= 9 {
+        Ok(9)
+    } else if len <= 16 {
+        Ok(16)
+    } else {
+        Err(eevee_err("hb_eevee_core: sample table overflow"))
+    }
+}
+
+/// update_sample_table deterministic branches. The large
+/// filter branch consumes 16 RNG pairs (SAMPLING_SSS_U) and
+/// spiral samples supplied by the caller (`spiral` points in
+/// unit disk, already sample_spiral-mapped); insufficient
+/// input is loud, never fabricated.
+pub fn update_sample_table(
+    subpixel_offset: [f64; 2],
+    filter_radius: f64,
+    panoramic: bool,
+    scaling_factor: i32,
+    large_filter_rng: &[[f64; 2]],
+    large_filter_spiral: &[[f64; 2]],
+) -> EeveeResult<SampleTable> {
+    let mut table = SampleTable {
+        samples: [FilmSample {
+            texel: [0, 0],
+            weight: 0.0,
+        }; FILM_PRECOMP_SAMPLE_MAX],
+        samples_len: 0,
+        weight_total: 0.0,
+        subpixel_offset,
+    };
+    if panoramic {
+        // Jittered and weighted on GPU.
+        table.samples_len = FILM_PANORAMIC_SAMPLE_LEN;
+        return Ok(table);
+    }
+    if scaling_factor > 1 {
+        // Four neighbors, weight computed on GPU (-1 marker).
+        let mut len = 0usize;
+        let mut y = 0i32;
+        while y <= 1 {
+            let mut x = 0i32;
+            while x <= 1 {
+                table.samples[len] = FilmSample {
+                    texel: [x, y],
+                    weight: -1.0,
+                };
+                len += 1;
+                x += 1;
+            }
+            y += 1;
+        }
+        table.samples_len = round_samples_len(len)?;
+        table.weight_total = -1.0;
+        return Ok(table);
+    }
+    if USE_BOX_FILTER || filter_radius < 0.01 {
+        table.samples[0] = FilmSample {
+            texel: [0, 0],
+            weight: 1.0,
+        };
+        table.weight_total = 1.0;
+        table.samples_len = 1;
+        return Ok(table);
+    }
+    if filter_radius < 2.20 {
+        let ceil = filter_radius.ceil() as i32;
+        let radius_sqr = filter_radius * filter_radius;
+        let mut len = 0usize;
+        let mut closest_index = 0usize;
+        let mut closest_distance = f64::MAX;
+        let mut total = 0.0f64;
+        let mut y = -ceil;
+        while y <= ceil {
+            let mut x = -ceil;
+            while x <= ceil {
+                let dx = x as f64 - subpixel_offset[0];
+                let dy = y as f64 - subpixel_offset[1];
+                let dist_sqr = dx * dx + dy * dy;
+                if dist_sqr < radius_sqr {
+                    if len >= FILM_PRECOMP_SAMPLE_MAX {
+                        return Err(eevee_err(
+                            "hb_eevee_core: precomputed sample \
+                             table too small",
+                        ));
+                    }
+                    let w = film_filter_weight(filter_radius, dist_sqr)?;
+                    table.samples[len] = FilmSample {
+                        texel: [x, y],
+                        weight: w,
+                    };
+                    total += w;
+                    if dist_sqr < closest_distance {
+                        closest_distance = dist_sqr;
+                        closest_index = len;
+                    }
+                    len += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        if len == 0 {
+            return Err(eevee_err(
+                "hb_eevee_core: empty film sample table",
+            ));
+        }
+        // Closest sample first.
+        if closest_index != 0 {
+            let tmp = table.samples[0];
+            table.samples[0] = table.samples[closest_index];
+            table.samples[closest_index] = tmp;
+        }
+        table.weight_total = total;
+        table.samples_len = round_samples_len(len)?;
+        return Ok(table);
+    }
+    // Large filter: random sampling over the disk.
+    if large_filter_rng.len() < FILM_PRECOMP_SAMPLE_MAX
+        || large_filter_spiral.len() < FILM_PRECOMP_SAMPLE_MAX
+    {
+        return Err(eevee_err(
+            "hb_eevee_core: large-filter sample table needs \
+             16 rng/spiral inputs",
+        ));
+    }
+    let mut total = 0.0f64;
+    let mut i = 0usize;
+    while i < FILM_PRECOMP_SAMPLE_MAX {
+        let mut random = large_filter_rng[i];
+        random[0] = (random[0] + i as f64)
+            / FILM_PRECOMP_SAMPLE_MAX as f64;
+        let _ = random;
+        let spiral = large_filter_spiral[i];
+        let offset = [
+            (spiral[0] * filter_radius).floor(),
+            (spiral[1] * filter_radius).floor(),
+        ];
+        let dx = offset[0] - subpixel_offset[0];
+        let dy = offset[1] - subpixel_offset[1];
+        let dist_sqr = dx * dx + dy * dy;
+        let w = film_filter_weight(filter_radius, dist_sqr)?;
+        table.samples[i] = FilmSample {
+            texel: [offset[0] as i32, offset[1] as i32],
+            weight: w,
+        };
+        total += w;
+        i += 1;
+    }
+    table.weight_total = total;
+    table.samples_len = FILM_PRECOMP_SAMPLE_MAX;
+    Ok(table)
+}
+
+// ---- Accumulate pass shape ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmShaderKind {
+    Frag,
+    Comp,
+    CompPanoramic,
+    Copy,
+    CryptomattePost,
+}
+
+/// use_compute decision: final render, panoramic, Intel/mac
+/// and Qualcomm/Windows/Vulkan workarounds force compute.
+pub fn film_use_compute(
+    is_viewport: bool,
+    panoramic: bool,
+    intel_mac: bool,
+    qualcomm_win_vulkan: bool,
+) -> bool {
+    !is_viewport || panoramic || intel_mac || qualcomm_win_vulkan
+}
+
+pub fn film_accumulate_shader(
+    panoramic: bool,
+    use_compute: bool,
+) -> FilmShaderKind {
+    if panoramic {
+        FilmShaderKind::CompPanoramic
+    } else if use_compute {
+        FilmShaderKind::Comp
+    } else {
+        FilmShaderKind::Frag
+    }
+}
+
+/// Compute dispatch over the film extent, FILM_GROUP_SIZE
+/// tiles; fragment path draws one fullscreen triangle instead.
+pub fn film_dispatch_size(extent: [i32; 2]) -> [i32; 3] {
+    let g = FILM_GROUP_SIZE as i32;
+    [divide_ceil(extent[0], g), divide_ceil(extent[1], g), 1]
+}
+
+/// Reprojection (TAA history) only in interactive viewport,
+/// never panoramic; reset bypasses history.
+pub fn film_use_reprojection(
+    interactive_mode: bool,
+    panoramic: bool,
+) -> bool {
+    interactive_mode && !panoramic
+}

@@ -1,0 +1,744 @@
+// hb_eevee_core passes: Eevee pass-order total table
+// (eevee_instance.cc render_sample/render_frame/draw,
+// eevee_view.cc ShadingView::render/render_postfx,
+// CaptureView, LookdevView upstream, GPL-2.0-or-later;
+// semantic reimplementation, no code copied).
+//
+// This is the ordering contract other eevee lines execute
+// against: build_frame_plan() emits the exact step sequence
+// for a configuration, validate_frame_plan() checks the
+// invariants upstream comments state (planar before all,
+// deferred before background/volume/AO/forward, postfx
+// motion-blur before depth-of-field, film accumulate last
+// per view, capture before main before lookdev). Executing
+// any step on GPU is loud BLOCKED in this crate.
+
+use crate::defines::{blocked, eevee_err, EeveeResult};
+use crate::film::{
+    PassDesc, PASS_AO, PASS_COMBINED, PASS_DENOISING_DEPTH,
+    PASS_DENOISING_DIFFUSE_ALBEDO, PASS_DENOISING_NORMAL,
+    PASS_DENOISING_ROUGHNESS, PASS_DENOISING_SPECULAR_ALBEDO,
+    PASS_DEPTH, PASS_DIFFUSE_COLOR, PASS_DIFFUSE_LIGHT,
+    PASS_EMIT, PASS_ENVIRONMENT, PASS_MIST, PASS_NORMAL,
+    PASS_POSITION, PASS_SHADOW, PASS_SPECULAR_COLOR,
+    PASS_SPECULAR_LIGHT, PASS_TRANSMISSION_COLOR,
+    PASS_TRANSMISSION_LIGHT, PASS_TRANSPARENT, PASS_VECTOR,
+    PASS_VOLUME_LIGHT, pass_desc,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameStage {
+    Init,
+    BeginSync,
+    ObjectSync,
+    EndSync,
+    SampleSetup,
+    Capture,
+    MainView,
+    Lookdev,
+    SampleFinish,
+    FrameFinish,
+    ViewportFinish,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassStep {
+    // Init / sync stages are module orders (instance.rt);
+    // these markers anchor them in the total table.
+    InitModules,
+    RequestStaticShaders,
+    BeginSyncModules,
+    ObjectSyncWalk,
+    VelocityGeometrySteps,
+    EndSyncModules,
+    // render_sample setup
+    SamplingStep,
+    FilmUpdateSampleTable,
+    UniformPushUpdate,
+    // CaptureView
+    CaptureWorld,
+    LookdevRotateWorld,
+    CaptureProbes,
+    // ShadingView::render, per enabled face view
+    ViewUpdate,
+    ShadowsSetView,
+    VolumeSetView,
+    RaytraceThicknessSetup,
+    PlanarProbesSetView,
+    GsplatEnsureRadiance,
+    RenderBuffersAcquire,
+    GBufferAcquire,
+    ClearVelocity,
+    ClearRaycastBuffers,
+    ClearCombined,
+    BackgroundClear,
+    LightsSetView,
+    HizSetSource,
+    VolumePrepass,
+    DeferredRender,
+    BackgroundRender,
+    GBufferRelease,
+    VolumeCompute,
+    VolumeResolve,
+    AmbientOcclusionPass,
+    ForwardRender,
+    LightShapeDisplay,
+    DebugDraws,
+    PostFxMotionBlur,
+    PostFxDepthOfField,
+    FilmAccumulate,
+    RenderBuffersRelease,
+    // after main views
+    LookdevRender,
+    MotionBlurStep,
+    // render_frame finish
+    CryptomatteSort,
+    RenderReadResult,
+    // viewport finish
+    VelocityStepSwap,
+    ViewportCompositorPasses,
+    FilmDisplay,
+    LookdevDisplay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanStep {
+    pub stage: FrameStage,
+    pub step: PassStep,
+    pub name: &'static str,
+}
+
+const fn ps(
+    stage: FrameStage,
+    step: PassStep,
+    name: &'static str,
+) -> PlanStep {
+    PlanStep { stage, step, name }
+}
+
+/// ShadingView internal order, unconditional skeleton.
+/// Conditional steps are filtered by build_frame_plan.
+pub const SHADING_VIEW_ORDER: &[PlanStep] = &[
+    ps(FrameStage::MainView, PassStep::ViewUpdate, "update_view"),
+    ps(
+        FrameStage::MainView,
+        PassStep::ShadowsSetView,
+        "shadows.set_view",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::VolumeSetView,
+        "volume.set_view",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::UniformPushUpdate,
+        "uniform_data.push_update",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::RaytraceThicknessSetup,
+        "raytracing.thickness_parameters_setup",
+    ),
+    // Planar probes query their own gbuffer: before all else.
+    ps(
+        FrameStage::MainView,
+        PassStep::PlanarProbesSetView,
+        "planar_probes.set_view",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::GsplatEnsureRadiance,
+        "gsplat_ensure_radiance",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::RenderBuffersAcquire,
+        "render_buffers.acquire",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::GBufferAcquire,
+        "gbuffer.acquire",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::ClearVelocity,
+        "clear vector_tx",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::ClearRaycastBuffers,
+        "clear object_id/prepass_normal (raycast)",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::ClearCombined,
+        "clear combined (0,0,0,1) + depth",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::BackgroundClear,
+        "background.clear",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::LightsSetView,
+        "lights.set_view",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::HizSetSource,
+        "hiz_buffer.set_source(depth)",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::VolumePrepass,
+        "volume.draw_prepass",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::DeferredRender,
+        "pipelines.deferred.render",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::BackgroundRender,
+        "pipelines.background.render",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::GBufferRelease,
+        "gbuffer.release",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::VolumeCompute,
+        "volume.draw_compute",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::VolumeResolve,
+        "volume.draw_resolve",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::AmbientOcclusionPass,
+        "ambient_occlusion.render_pass",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::ForwardRender,
+        "pipelines.forward.render",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::LightShapeDisplay,
+        "lights.shape_display_draw",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::DebugDraws,
+        "debug draws (lights/hiz/shadows/probes)",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::PostFxMotionBlur,
+        "motion_blur.render (postfx)",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::PostFxDepthOfField,
+        "depth_of_field.render (postfx)",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::FilmAccumulate,
+        "film.accumulate",
+    ),
+    ps(
+        FrameStage::MainView,
+        PassStep::RenderBuffersRelease,
+        "render_buffers.release",
+    ),
+];
+
+/// render_sample order around the main views.
+pub const SAMPLE_ORDER: &[PlanStep] = &[
+    ps(
+        FrameStage::SampleSetup,
+        PassStep::SamplingStep,
+        "sampling.step",
+    ),
+    ps(
+        FrameStage::SampleSetup,
+        PassStep::FilmUpdateSampleTable,
+        "film.update_sample_table",
+    ),
+    ps(
+        FrameStage::SampleSetup,
+        PassStep::UniformPushUpdate,
+        "uniform_data.push_update",
+    ),
+    ps(
+        FrameStage::Capture,
+        PassStep::CaptureWorld,
+        "capture_view.render_world",
+    ),
+    ps(
+        FrameStage::Capture,
+        PassStep::LookdevRotateWorld,
+        "lookdev.rotate_world",
+    ),
+    ps(
+        FrameStage::Capture,
+        PassStep::CaptureProbes,
+        "capture_view.render_probes",
+    ),
+    // MainView: 1 shading view, or up to 6 panoramic faces
+    // in cubeface order, disabled faces skipped.
+    ps(
+        FrameStage::Lookdev,
+        PassStep::LookdevRender,
+        "lookdev_view.render",
+    ),
+    ps(
+        FrameStage::SampleFinish,
+        PassStep::MotionBlurStep,
+        "motion_blur.step",
+    ),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameConfig {
+    pub is_viewport: bool,
+    pub finished_viewport: bool,
+    /// Panoramic face mask (camera.rt); FRONT bit = one view.
+    pub panoramic_view_mask: u32,
+    pub has_raycast: bool,
+    pub volume_enabled: bool,
+    pub motion_blur_postfx: bool,
+    pub depth_of_field_postfx: bool,
+    pub viewport_compositor: bool,
+    pub debug_draws: bool,
+}
+
+impl FrameConfig {
+    pub fn defaults() -> FrameConfig {
+        FrameConfig {
+            is_viewport: false,
+            finished_viewport: false,
+            panoramic_view_mask: crate::camera::PANO_BIT_FRONT,
+            has_raycast: false,
+            volume_enabled: false,
+            motion_blur_postfx: false,
+            depth_of_field_postfx: false,
+            viewport_compositor: false,
+            debug_draws: false,
+        }
+    }
+}
+
+fn push_step(plan: &mut Vec<PlanStep>, step: PlanStep) {
+    plan.push(step);
+}
+
+fn shading_view_steps(
+    cfg: &FrameConfig,
+    plan: &mut Vec<PlanStep>,
+) {
+    let mut i = 0usize;
+    while i < SHADING_VIEW_ORDER.len() {
+        let step = SHADING_VIEW_ORDER[i];
+        let include = match step.step {
+            PassStep::ClearRaycastBuffers => cfg.has_raycast,
+            PassStep::VolumePrepass
+            | PassStep::VolumeCompute
+            | PassStep::VolumeResolve => cfg.volume_enabled,
+            PassStep::PostFxMotionBlur => cfg.motion_blur_postfx,
+            PassStep::PostFxDepthOfField => {
+                cfg.depth_of_field_postfx
+            }
+            PassStep::DebugDraws => cfg.debug_draws,
+            _ => true,
+        };
+        // Postfx texture is only acquired when either effect
+        // is on; with neither, combined feeds film directly.
+        if include {
+            push_step(plan, step);
+        }
+        i += 1;
+    }
+}
+
+/// Enabled panoramic faces in cubeface order (bit i = face i).
+pub fn enabled_faces(mask: u32) -> Vec<u32> {
+    let mut faces: Vec<u32> = Vec::new();
+    let mut i = 0u32;
+    while i < 6 {
+        if mask & (1u32 << i) != 0 {
+            faces.push(i);
+        }
+        i += 1;
+    }
+    faces
+}
+
+/// Full per-sample plan. Finished viewport short-circuits to
+/// redisplay (film.display + lookdev.display) upstream.
+pub fn build_sample_plan(
+    cfg: &FrameConfig,
+) -> EeveeResult<Vec<PlanStep>> {
+    let mut plan: Vec<PlanStep> = Vec::new();
+    if cfg.is_viewport && cfg.finished_viewport {
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::ViewportFinish,
+                PassStep::UniformPushUpdate,
+                "uniform_data.push_update",
+            ),
+        );
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::ViewportFinish,
+                PassStep::FilmDisplay,
+                "film.display",
+            ),
+        );
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::ViewportFinish,
+                PassStep::LookdevDisplay,
+                "lookdev.display",
+            ),
+        );
+        return Ok(plan);
+    }
+    let faces = enabled_faces(cfg.panoramic_view_mask);
+    if faces.is_empty() {
+        return Err(eevee_err(
+            "hb_eevee_core: no enabled shading view face",
+        ));
+    }
+    let mut i = 0usize;
+    while i < SAMPLE_ORDER.len() {
+        let step = SAMPLE_ORDER[i];
+        if step.step == PassStep::LookdevRender {
+            // Insert main views before lookdev.
+            let mut f = 0usize;
+            while f < faces.len() {
+                shading_view_steps(cfg, &mut plan);
+                f += 1;
+            }
+        }
+        push_step(&mut plan, step);
+        i += 1;
+    }
+    Ok(plan)
+}
+
+/// Whole-frame plan: init/sync anchors + one sample +
+/// finish steps for the mode. Final render repeats the
+/// sample until sampling.finished (count is the sampling
+/// line's); viewport adds velocity swap + compositor write.
+pub fn build_frame_plan(
+    cfg: &FrameConfig,
+) -> EeveeResult<Vec<PlanStep>> {
+    let mut plan: Vec<PlanStep> = Vec::new();
+    push_step(
+        &mut plan,
+        ps(FrameStage::Init, PassStep::InitModules, "init modules"),
+    );
+    push_step(
+        &mut plan,
+        ps(
+            FrameStage::Init,
+            PassStep::RequestStaticShaders,
+            "request static shaders",
+        ),
+    );
+    push_step(
+        &mut plan,
+        ps(
+            FrameStage::BeginSync,
+            PassStep::BeginSyncModules,
+            "begin_sync modules",
+        ),
+    );
+    push_step(
+        &mut plan,
+        ps(
+            FrameStage::ObjectSync,
+            PassStep::ObjectSyncWalk,
+            "object_sync walk",
+        ),
+    );
+    if !cfg.is_viewport {
+        // render_sync fills velocity geometry steps between
+        // object walk and end_sync.
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::ObjectSync,
+                PassStep::VelocityGeometrySteps,
+                "velocity.geometry_steps_fill",
+            ),
+        );
+    }
+    push_step(
+        &mut plan,
+        ps(
+            FrameStage::EndSync,
+            PassStep::EndSyncModules,
+            "end_sync modules",
+        ),
+    );
+    let sample = build_sample_plan(cfg)?;
+    let mut i = 0usize;
+    while i < sample.len() {
+        plan.push(sample[i]);
+        i += 1;
+    }
+    if cfg.is_viewport {
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::ViewportFinish,
+                PassStep::VelocityStepSwap,
+                "velocity.step_swap",
+            ),
+        );
+        if cfg.viewport_compositor {
+            push_step(
+                &mut plan,
+                ps(
+                    FrameStage::ViewportFinish,
+                    PassStep::ViewportCompositorPasses,
+                    "film.write_viewport_compositor_passes",
+                ),
+            );
+        }
+    } else {
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::FrameFinish,
+                PassStep::CryptomatteSort,
+                "film.cryptomatte_sort",
+            ),
+        );
+        push_step(
+            &mut plan,
+            ps(
+                FrameStage::FrameFinish,
+                PassStep::RenderReadResult,
+                "render_read_result",
+            ),
+        );
+    }
+    Ok(plan)
+}
+
+pub fn plan_index(plan: &[PlanStep], step: PassStep) -> Option<usize> {
+    let mut i = 0usize;
+    while i < plan.len() {
+        if plan[i].step == step {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn plan_count(plan: &[PlanStep], step: PassStep) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < plan.len() {
+        if plan[i].step == step {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn before(
+    plan: &[PlanStep],
+    a: PassStep,
+    b: PassStep,
+) -> EeveeResult<bool> {
+    match (plan_index(plan, a), plan_index(plan, b)) {
+        (Some(x), Some(y)) => Ok(x < y),
+        _ => Err(eevee_err("hb_eevee_core: plan step missing")),
+    }
+}
+
+/// Ordering invariants from upstream comments/structure.
+/// Returns the number of checks performed.
+pub fn validate_frame_plan(plan: &[PlanStep]) -> EeveeResult<usize> {
+    let mut n = 0usize;
+    let mut pairs: Vec<(PassStep, PassStep)> = Vec::new();
+    // Capture before main before lookdev.
+    pairs.push((PassStep::CaptureWorld, PassStep::CaptureProbes));
+    pairs.push((PassStep::CaptureProbes, PassStep::DeferredRender));
+    pairs.push((PassStep::FilmAccumulate, PassStep::LookdevRender));
+    // Planar set_view before deferred (own gbuffer query).
+    pairs.push((
+        PassStep::PlanarProbesSetView,
+        PassStep::DeferredRender,
+    ));
+    // Volume prepass, deferred, background, volume compute/
+    // resolve, AO, forward: the shading core sequence.
+    pairs.push((PassStep::VolumePrepass, PassStep::DeferredRender));
+    pairs.push((PassStep::DeferredRender, PassStep::BackgroundRender));
+    pairs.push((PassStep::BackgroundRender, PassStep::VolumeCompute));
+    pairs.push((PassStep::VolumeCompute, PassStep::VolumeResolve));
+    pairs.push((
+        PassStep::VolumeResolve,
+        PassStep::AmbientOcclusionPass,
+    ));
+    pairs.push((
+        PassStep::AmbientOcclusionPass,
+        PassStep::ForwardRender,
+    ));
+    pairs.push((
+        PassStep::BackgroundRender,
+        PassStep::AmbientOcclusionPass,
+    ));
+    pairs.push((PassStep::ForwardRender, PassStep::FilmAccumulate));
+    // Postfx: motion blur before depth of field, both before
+    // film accumulate (checked when present).
+    if plan_index(plan, PassStep::PostFxMotionBlur).is_some()
+        && plan_index(plan, PassStep::PostFxDepthOfField).is_some()
+    {
+        pairs.push((
+            PassStep::PostFxMotionBlur,
+            PassStep::PostFxDepthOfField,
+        ));
+    }
+    if plan_index(plan, PassStep::PostFxDepthOfField).is_some() {
+        pairs.push((
+            PassStep::PostFxDepthOfField,
+            PassStep::FilmAccumulate,
+        ));
+    }
+    // Sample setup before capture; motion blur step last in
+    // the sample (outside the submission critical section).
+    pairs.push((PassStep::SamplingStep, PassStep::CaptureWorld));
+    pairs.push((PassStep::LookdevRender, PassStep::MotionBlurStep));
+    let mut i = 0usize;
+    while i < pairs.len() {
+        // Optional steps (volume) may be filtered out; order
+        // is only judged when both sides are present.
+        if plan_index(plan, pairs[i].0).is_none()
+            || plan_index(plan, pairs[i].1).is_none()
+        {
+            i += 1;
+            continue;
+        }
+        if !before(plan, pairs[i].0, pairs[i].1)? {
+            return Err(eevee_err(
+                "hb_eevee_core: frame plan order violated",
+            ));
+        }
+        n += 1;
+        i += 1;
+    }
+    Ok(n)
+}
+
+// ---- Render-pass registration order (update_passes) ----
+//
+// Combined always first; then legacy/eevee/denoising checks
+// in this exact order; AOVs next; cryptomatte last.
+
+pub const REGISTRATION_ORDER: &[u32] = &[
+    PASS_COMBINED,
+    PASS_DEPTH,
+    PASS_MIST,
+    PASS_NORMAL,
+    PASS_POSITION,
+    PASS_VECTOR,
+    PASS_DIFFUSE_LIGHT,
+    PASS_DIFFUSE_COLOR,
+    PASS_SPECULAR_LIGHT,
+    PASS_SPECULAR_COLOR,
+    PASS_TRANSMISSION_LIGHT,
+    PASS_TRANSMISSION_COLOR,
+    PASS_VOLUME_LIGHT,
+    PASS_EMIT,
+    PASS_ENVIRONMENT,
+    PASS_SHADOW,
+    PASS_AO,
+    PASS_TRANSPARENT,
+    PASS_DENOISING_DEPTH,
+    PASS_DENOISING_NORMAL,
+    PASS_DENOISING_ROUGHNESS,
+    PASS_DENOISING_DIFFUSE_ALBEDO,
+    PASS_DENOISING_SPECULAR_ALBEDO,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AovKind {
+    Color,
+    Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredPass {
+    pub name: &'static str,
+    pub channels: u32,
+    pub chan_id: &'static str,
+}
+
+/// Passes update_passes registers for an enabled mask, in
+/// order. AOV names are caller-owned, so AOV registration is
+/// returned as (kind, channels, chan_id) shapes separately;
+/// cryptomatte expands to per-layer-pair names via film.rt.
+pub fn registration_plan(enabled_mask: u32) -> Vec<&'static PassDesc> {
+    let mut out: Vec<&'static PassDesc> = Vec::new();
+    let mut i = 0usize;
+    while i < REGISTRATION_ORDER.len() {
+        let bit = REGISTRATION_ORDER[i];
+        // Combined registers unconditionally.
+        if bit == PASS_COMBINED || enabled_mask & bit != 0 {
+            if let Some(d) = pass_desc(bit) {
+                out.push(d);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn aov_registration(kind: AovKind) -> (u32, &'static str) {
+    match kind {
+        AovKind::Color => (4, "RGBA"),
+        AovKind::Value => (1, "X"),
+    }
+}
+
+/// Readback order in render_read_result: pass bits ascending
+/// (0..=PASS_MAX_BIT), then AOVs; vector pass zero-filled
+/// when not rendered.
+pub fn readback_order(enabled_mask: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut bit = 0u32;
+    while bit <= crate::film::PASS_MAX_BIT {
+        let pass = 1u32 << bit;
+        if enabled_mask & pass != 0 && pass_desc(pass).is_some() {
+            out.push(pass);
+        }
+        bit += 1;
+    }
+    out
+}
+
+pub fn execute_plan(_plan: &[PlanStep]) -> EeveeResult<()> {
+    Err(blocked(
+        "BLOCKED: hb_eevee_core frame plan GPU execution",
+    ))
+}

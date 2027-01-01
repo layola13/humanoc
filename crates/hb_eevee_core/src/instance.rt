@@ -1,0 +1,817 @@
+// hb_eevee_core instance: Eevee Engine/Instance lifecycle
+// (eevee_engine.h/.cc, eevee_instance.hh/.cc upstream,
+// GPL-2.0-or-later; semantic reimplementation, no code copied).
+//
+// What lives here: engine registration descriptor, module
+// roster in construction order, init/begin-sync/end-sync
+// module order, object-sync dispatch, shader-group request
+// arithmetic, skip-render and sampling-reset decisions,
+// info-string dedup, and a loud lifecycle state machine.
+// Actual sync/render execution (depsgraph walk, GPU submit)
+// belongs to other lines and is BLOCKED here: plan functions
+// return ordered step lists, execute_* fails loud.
+
+use crate::defines::{blocked, eevee_err, EeveeResult};
+
+// ---- Engine registration (DRW_engine_viewport_eevee_type) ----
+
+pub const ENGINE_IDNAME: &'static str = "BLENDER_EEVEE";
+pub const ENGINE_NAME: &'static str = "EEVEE";
+pub const INSTANCE_NAME: &'static str = "EEVEE";
+
+/// RenderEngineType flags: RE_INTERNAL | RE_USE_PREVIEW |
+/// RE_USE_STEREO_VIEWPORT | RE_USE_GPU_CONTEXT. Bit values are
+/// DNA/RE constants; the semantic set is what other lines need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineFlags {
+    pub internal: bool,
+    pub use_preview: bool,
+    pub use_stereo_viewport: bool,
+    pub use_gpu_context: bool,
+}
+
+pub const ENGINE_FLAGS: EngineFlags = EngineFlags {
+    internal: true,
+    use_preview: true,
+    use_stereo_viewport: true,
+    use_gpu_context: true,
+};
+
+/// Callbacks the engine type registers; everything else
+/// (bake, view_*, update_custom_camera, rna) is null upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineCallbacks {
+    pub render: bool,
+    pub update_render_passes: bool,
+    pub create_instance: bool,
+    pub free_static: bool,
+}
+
+pub const ENGINE_CALLBACKS: EngineCallbacks = EngineCallbacks {
+    render: true,
+    update_render_passes: true,
+    create_instance: true,
+    free_static: true,
+};
+
+/// Instance::uses_render_border.
+pub const USES_RENDER_BORDER: bool = true;
+/// Samples allowed in flight on the GPU.
+pub const SAMPLES_IN_FLIGHT: u32 = 3;
+
+// ---- Module roster ----
+//
+// Construction order in Instance's member list / initializer
+// list. shaders is the shared ShaderModule singleton, not
+// owned; uniform_data is the combined UBO module (uniform /
+// pipeline / raytrace buffers, slots 1/2/3 in defines.rt).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleId {
+    Shaders,
+    Sync,
+    UniformData,
+    Materials,
+    Subsurface,
+    Pipelines,
+    Shadows,
+    Lights,
+    AmbientOcclusion,
+    Raytracing,
+    Velocity,
+    MotionBlur,
+    DepthOfField,
+    Cryptomatte,
+    GBuffer,
+    HizBuffer,
+    Sampling,
+    Camera,
+    Film,
+    RenderBuffers,
+    MainView,
+    CaptureView,
+    World,
+    LookdevView,
+    Lookdev,
+    SphereProbes,
+    PlanarProbes,
+    VolumeProbes,
+    LightProbes,
+    Volume,
+}
+
+pub const MODULE_ROSTER: &[(&'static str, ModuleId)] = &[
+    ("shaders", ModuleId::Shaders),
+    ("sync", ModuleId::Sync),
+    ("uniform_data", ModuleId::UniformData),
+    ("materials", ModuleId::Materials),
+    ("subsurface", ModuleId::Subsurface),
+    ("pipelines", ModuleId::Pipelines),
+    ("shadows", ModuleId::Shadows),
+    ("lights", ModuleId::Lights),
+    ("ambient_occlusion", ModuleId::AmbientOcclusion),
+    ("raytracing", ModuleId::Raytracing),
+    ("velocity", ModuleId::Velocity),
+    ("motion_blur", ModuleId::MotionBlur),
+    ("depth_of_field", ModuleId::DepthOfField),
+    ("cryptomatte", ModuleId::Cryptomatte),
+    ("gbuffer", ModuleId::GBuffer),
+    ("hiz_buffer", ModuleId::HizBuffer),
+    ("sampling", ModuleId::Sampling),
+    ("camera", ModuleId::Camera),
+    ("film", ModuleId::Film),
+    ("render_buffers", ModuleId::RenderBuffers),
+    ("main_view", ModuleId::MainView),
+    ("capture_view", ModuleId::CaptureView),
+    ("world", ModuleId::World),
+    ("lookdev_view", ModuleId::LookdevView),
+    ("lookdev", ModuleId::Lookdev),
+    ("sphere_probes", ModuleId::SphereProbes),
+    ("planar_probes", ModuleId::PlanarProbes),
+    ("volume_probes", ModuleId::VolumeProbes),
+    ("light_probes", ModuleId::LightProbes),
+    ("volume", ModuleId::Volume),
+];
+
+/// UniformDataModule buffer slots (defines.rt UBO namespace).
+pub const UNIFORM_DATA_SLOTS: [(&'static str, u32); 3] = [
+    ("uniform_buf", 1),
+    ("pipeline_buf", 2),
+    ("raytrace_buf", 3),
+];
+
+// ---- Lifecycle state machine ----
+//
+// Viewport: Created -> Initialized (init) -> Syncing
+// (begin_sync/object_sync/end_sync) -> Synced -> Drawing
+// (draw -> render_sample) -> back to Initialized next frame.
+// Final render: Created -> Initialized -> Rendering
+// (render_frame loop, render_sync inside) -> Done.
+// Light bake: Created -> BakeInitialized -> Baking -> Done.
+// Illegal transitions fail loud instead of upstream's
+// implicit ordering assumptions.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceState {
+    Created,
+    Initialized,
+    Syncing,
+    Synced,
+    Drawing,
+    Rendering,
+    BakeInitialized,
+    Baking,
+    Done,
+    Freed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceMode {
+    Viewport,
+    FinalRender,
+    LightBake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lifecycle {
+    pub mode: InstanceMode,
+    pub state: InstanceState,
+    pub skip_render: bool,
+    pub frames: u64,
+}
+
+impl Lifecycle {
+    pub fn new(mode: InstanceMode) -> Lifecycle {
+        Lifecycle {
+            mode,
+            state: InstanceState::Created,
+            skip_render: false,
+            frames: 0,
+        }
+    }
+
+    fn go(
+        &mut self,
+        from: &[InstanceState],
+        to: InstanceState,
+    ) -> EeveeResult<()> {
+        let mut i = 0usize;
+        while i < from.len() {
+            if self.state == from[i] {
+                self.state = to;
+                return Ok(());
+            }
+            i += 1;
+        }
+        Err(eevee_err("hb_eevee_core: illegal instance transition"))
+    }
+
+    /// init() / init(...) / init_light_bake(). Re-init from
+    /// Synced/Drawing is the viewport per-frame path.
+    pub fn init(&mut self, skip_render: bool) -> EeveeResult<()> {
+        match self.mode {
+            InstanceMode::LightBake => self.go(
+                &[InstanceState::Created],
+                InstanceState::BakeInitialized,
+            )?,
+            _ => self.go(
+                &[
+                    InstanceState::Created,
+                    InstanceState::Initialized,
+                    InstanceState::Synced,
+                    InstanceState::Drawing,
+                ],
+                InstanceState::Initialized,
+            )?,
+        }
+        self.skip_render = skip_render;
+        Ok(())
+    }
+
+    pub fn begin_sync(&mut self) -> EeveeResult<()> {
+        self.go(
+            &[InstanceState::Initialized, InstanceState::Rendering],
+            InstanceState::Syncing,
+        )
+    }
+
+    pub fn end_sync(&mut self) -> EeveeResult<()> {
+        // render_sync inside render_frame returns to Rendering.
+        if self.mode == InstanceMode::FinalRender {
+            self.go(&[InstanceState::Syncing], InstanceState::Rendering)
+        } else {
+            self.go(&[InstanceState::Syncing], InstanceState::Synced)
+        }
+    }
+
+    pub fn draw(&mut self) -> EeveeResult<()> {
+        if self.mode != InstanceMode::Viewport {
+            return Err(eevee_err(
+                "hb_eevee_core: draw outside viewport mode",
+            ));
+        }
+        self.go(&[InstanceState::Synced], InstanceState::Drawing)?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    pub fn render_frame(&mut self) -> EeveeResult<()> {
+        if self.mode != InstanceMode::FinalRender {
+            return Err(eevee_err(
+                "hb_eevee_core: render_frame outside final render",
+            ));
+        }
+        self.go(
+            &[InstanceState::Initialized],
+            InstanceState::Rendering,
+        )?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    pub fn finish_render(&mut self) -> EeveeResult<()> {
+        self.go(&[InstanceState::Rendering], InstanceState::Done)
+    }
+
+    pub fn bake(&mut self) -> EeveeResult<()> {
+        self.go(
+            &[InstanceState::BakeInitialized],
+            InstanceState::Baking,
+        )
+    }
+
+    pub fn finish_bake(&mut self) -> EeveeResult<()> {
+        self.go(&[InstanceState::Baking], InstanceState::Done)
+    }
+
+    /// delete instance; multiview final render deletes and
+    /// recreates per view (upstream leak workaround).
+    pub fn free(&mut self) -> EeveeResult<()> {
+        if self.state == InstanceState::Freed {
+            return Err(eevee_err("hb_eevee_core: double free"));
+        }
+        self.state = InstanceState::Freed;
+        Ok(())
+    }
+}
+
+/// Engine::free_static frees the shared shader module; only
+/// legal when no instance is alive. Counted here, executed
+/// by the shader line (BLOCKED in this crate).
+pub fn free_static(live_instances: u32) -> EeveeResult<()> {
+    if live_instances != 0 {
+        return Err(eevee_err(
+            "hb_eevee_core: free_static with live instances",
+        ));
+    }
+    Err(blocked(
+        "BLOCKED: hb_eevee_core shader module free (GPU)",
+    ))
+}
+
+// ---- Instance flags / predicates ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstanceFlags {
+    pub is_light_bake: bool,
+    pub is_image_render: bool,
+    pub is_viewport_image_render: bool,
+    pub is_playback: bool,
+    pub is_navigating: bool,
+    pub is_painting: bool,
+    pub is_transforming: bool,
+    pub is_viewport_compositor_used: bool,
+    pub draw_overlays: bool,
+    pub has_render: bool,
+    pub use_surfaces: bool,
+    pub use_curves: bool,
+    pub use_volumes: bool,
+}
+
+impl InstanceFlags {
+    pub fn defaults() -> InstanceFlags {
+        InstanceFlags {
+            use_surfaces: true,
+            use_curves: true,
+            use_volumes: true,
+            ..InstanceFlags::default()
+        }
+    }
+    pub fn is_baking(&self) -> bool {
+        self.is_light_bake
+    }
+    pub fn is_viewport(&self) -> bool {
+        !self.has_render && !self.is_baking()
+    }
+}
+
+/// View-layer visibility -> use_*; bake ignores the layer.
+pub fn use_flags_from_layer(
+    lay_solid: bool,
+    lay_strand: bool,
+    lay_volumes: bool,
+    is_light_bake: bool,
+) -> (bool, bool, bool) {
+    if is_light_bake {
+        (true, true, true)
+    } else {
+        (lay_solid, lay_strand, lay_volumes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadingType {
+    Material,
+    Rendered,
+    Other,
+}
+
+/// use_scene_lights / use_studio_light / use_lookdev_overlay
+/// viewport shading predicates.
+pub fn use_scene_lights(
+    has_v3d: bool,
+    shading: ShadingType,
+    scene_lights: bool,
+    scene_lights_render: bool,
+) -> bool {
+    !has_v3d
+        || (shading == ShadingType::Material && scene_lights)
+        || (shading == ShadingType::Rendered && scene_lights_render)
+}
+
+pub fn use_studio_light(
+    has_v3d: bool,
+    shading: ShadingType,
+    scene_world: bool,
+    scene_world_render: bool,
+) -> bool {
+    has_v3d
+        && ((shading == ShadingType::Material && !scene_world)
+            || (shading == ShadingType::Rendered
+                && !scene_world_render))
+}
+
+pub fn use_lookdev_overlay(
+    has_v3d: bool,
+    shading: ShadingType,
+    overlay_look_dev: bool,
+) -> bool {
+    has_v3d && shading == ShadingType::Material && overlay_look_dev
+}
+
+// ---- Shader groups ----
+
+pub const SHADER_NONE: u32 = 0;
+pub const SHADER_DEFERRED_LIGHTING: u32 = 1 << 0;
+pub const SHADER_DEFERRED_CAPTURE: u32 = 1 << 1;
+pub const SHADER_DEFERRED_PLANAR: u32 = 1 << 2;
+pub const SHADER_DEPTH_OF_FIELD: u32 = 1 << 3;
+pub const SHADER_HIZ: u32 = 1 << 4;
+pub const SHADER_FAST_GI: u32 = 1 << 5;
+pub const SHADER_LIGHT_CULLING: u32 = 1 << 6;
+pub const SHADER_IRRADIANCE_BAKE: u32 = 1 << 7;
+pub const SHADER_SPHERE_PROBE: u32 = 1 << 8;
+pub const SHADER_SHADOW: u32 = 1 << 9;
+pub const SHADER_AMBIENT_OCCLUSION: u32 = 1 << 10;
+pub const SHADER_MOTION_BLUR: u32 = 1 << 11;
+pub const SHADER_RAYTRACING: u32 = 1 << 12;
+pub const SHADER_FILM: u32 = 1 << 13;
+pub const SHADER_SUBSURFACE: u32 = 1 << 14;
+pub const SHADER_SURFEL: u32 = 1 << 15;
+pub const SHADER_VERTEX_COPY: u32 = 1 << 16;
+pub const SHADER_VOLUME_EVAL: u32 = 1 << 17;
+pub const SHADER_DEFAULT_MATERIALS: u32 = 1 << 18;
+pub const SHADER_WORLD: u32 = 1 << 19;
+pub const SHADER_MATERIAL: u32 = 1 << 20;
+pub const SHADER_VOLUME_PROBE: u32 = 1 << 21;
+
+pub fn is_loaded(loaded: u32, groups: u32) -> bool {
+    loaded & groups == groups
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderRequestFeatures {
+    pub depth_of_field_enabled: bool,
+    pub needs_planar_probe_passes: bool,
+    pub needs_sphere_probe_passes: bool,
+    pub motion_blur_postfx: bool,
+    pub fast_gi: bool,
+    pub raytracing: bool,
+}
+
+/// Static shader request at init: always-on groups plus
+/// feature-gated ones.
+pub fn init_shader_request(f: &ShaderRequestFeatures) -> u32 {
+    let mut r = SHADER_DEFERRED_LIGHTING
+        | SHADER_SHADOW
+        | SHADER_FILM
+        | SHADER_HIZ
+        | SHADER_SPHERE_PROBE
+        | SHADER_VOLUME_PROBE
+        | SHADER_LIGHT_CULLING;
+    if f.depth_of_field_enabled {
+        r |= SHADER_DEPTH_OF_FIELD;
+    }
+    if f.needs_planar_probe_passes {
+        r |= SHADER_DEFERRED_PLANAR;
+    }
+    if f.needs_sphere_probe_passes {
+        r |= SHADER_DEFERRED_CAPTURE;
+    }
+    if f.motion_blur_postfx {
+        r |= SHADER_MOTION_BLUR;
+    }
+    if f.fast_gi {
+        r |= SHADER_FAST_GI;
+    }
+    if f.raytracing {
+        r |= SHADER_RAYTRACING;
+    }
+    r
+}
+
+/// Needed to display anything: request + default materials.
+pub fn needed_shaders(request: u32) -> u32 {
+    request | SHADER_DEFAULT_MATERIALS
+}
+
+/// Light-bake needed set (loaded synchronously upstream).
+pub fn bake_needed_shaders() -> u32 {
+    SHADER_IRRADIANCE_BAKE | SHADER_SHADOW | SHADER_SURFEL
+}
+
+/// end_sync additions once closure/volume use is known.
+pub fn end_sync_shader_request(use_sss: bool, use_volume: bool) -> u32 {
+    let mut r = SHADER_NONE;
+    if use_sss {
+        r |= SHADER_SUBSURFACE;
+    }
+    if use_volume {
+        r |= SHADER_VOLUME_EVAL;
+    }
+    r
+}
+
+/// skip_render at end of init, and its render_frame latch:
+/// once skipped, a frame stays skipped.
+pub fn skip_render_init(
+    loaded: u32,
+    needed: u32,
+    valid_render_extent: bool,
+) -> bool {
+    !is_loaded(loaded, needed) || !valid_render_extent
+}
+
+pub fn skip_render_frame(previous: bool, loaded: u32, needed: u32) -> bool {
+    previous || !is_loaded(loaded, needed)
+}
+
+/// Probe sync gates: queued material work blocks probe sync
+/// even when probe passes are needed for shader loading.
+pub fn do_probe_sync(
+    queued_shaders: u32,
+    queued_textures: u32,
+    needs_passes: bool,
+) -> bool {
+    queued_shaders == 0 && queued_textures == 0 && needs_passes
+}
+
+// ---- Sampling reset decisions (viewport init) ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResetInputs {
+    pub depsgraph_changed: bool,
+    pub compositor_used_changed: bool,
+    pub debug_mode_changed: bool,
+    pub output_res_changed: bool,
+    pub output_rect_changed: bool,
+    pub overlays_changed: bool,
+    pub is_painting: bool,
+    pub navigating_jittered_shadows: bool,
+    pub is_playback: bool,
+    pub camera_has_motion: bool,
+    pub deferred_textures: bool,
+    pub ui_pass_changed: bool,
+    pub enabled_passes_changed: bool,
+}
+
+/// Any trigger resets temporal accumulation. camera motion is
+/// evaluated in begin_sync, deferred textures in end_sync,
+/// the rest in init/film-init; the decision is one OR.
+pub fn sampling_reset_needed(r: &ResetInputs) -> bool {
+    r.depsgraph_changed
+        || r.compositor_used_changed
+        || r.debug_mode_changed
+        || r.output_res_changed
+        || r.output_rect_changed
+        || r.overlays_changed
+        || r.is_painting
+        || r.navigating_jittered_shadows
+        || r.is_playback
+        || r.camera_has_motion
+        || r.deferred_textures
+        || r.ui_pass_changed
+        || r.enabled_passes_changed
+}
+
+// ---- Module order tables ----
+//
+// Exact call order from Instance::init / init_light_bake /
+// begin_sync / end_sync. passes.rt builds the frame plan on
+// top of these; other lines must not reorder silently.
+
+pub const INIT_ORDER: &[ModuleId] = &[
+    ModuleId::Sampling,
+    ModuleId::Camera,
+    ModuleId::Film,
+    ModuleId::RenderBuffers,
+    ModuleId::AmbientOcclusion,
+    ModuleId::Velocity,
+    ModuleId::Raytracing,
+    ModuleId::DepthOfField,
+    ModuleId::Shadows,
+    ModuleId::MotionBlur,
+    ModuleId::MainView,
+    ModuleId::LightProbes,
+    ModuleId::PlanarProbes,
+    // Irradiance cache needs reflection probes initialized.
+    ModuleId::SphereProbes,
+    ModuleId::VolumeProbes,
+    ModuleId::Volume,
+    ModuleId::Lookdev,
+];
+
+/// begin_sync: world first (sun parameters + world shader
+/// request), even when skip_render then returns early.
+pub const BEGIN_SYNC_ORDER: &[ModuleId] = &[
+    ModuleId::World,
+    ModuleId::Materials,
+    ModuleId::Velocity, // also syncs camera
+    ModuleId::Lights,
+    ModuleId::Shadows,
+    ModuleId::Volume,
+    ModuleId::Pipelines,
+    ModuleId::Cryptomatte,
+    ModuleId::SphereProbes,
+    ModuleId::LightProbes,
+    ModuleId::DepthOfField,
+    ModuleId::Raytracing,
+    ModuleId::MotionBlur,
+    ModuleId::HizBuffer,
+    ModuleId::MainView,
+    ModuleId::Film,
+    ModuleId::AmbientOcclusion,
+    ModuleId::VolumeProbes,
+    ModuleId::Lookdev,
+];
+
+/// end_sync: volume before shadows before lights.
+pub const END_SYNC_ORDER: &[ModuleId] = &[
+    ModuleId::Velocity,
+    ModuleId::Volume,
+    ModuleId::Shadows,
+    ModuleId::Lights,
+    ModuleId::Sampling,
+    ModuleId::Subsurface,
+    ModuleId::Film,
+    ModuleId::Cryptomatte,
+    ModuleId::Pipelines,
+    ModuleId::LightProbes,
+    ModuleId::SphereProbes,
+    ModuleId::PlanarProbes,
+];
+
+pub fn order_index(order: &[ModuleId], module: ModuleId) -> Option<usize> {
+    let mut i = 0usize;
+    while i < order.len() {
+        if order[i] == module {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn order_before(
+    order: &[ModuleId],
+    a: ModuleId,
+    b: ModuleId,
+) -> EeveeResult<bool> {
+    match (order_index(order, a), order_index(order, b)) {
+        (Some(x), Some(y)) => Ok(x < y),
+        _ => Err(eevee_err("hb_eevee_core: module not in order")),
+    }
+}
+
+// ---- Object sync dispatch ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Curves,
+    GreasePencil,
+    Mesh,
+    PointCloud,
+    Volume,
+    Lamp,
+    LightProbe,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectSyncAction {
+    Skip,
+    HairParticles,
+    Light,
+    SculptOrMesh,
+    PointCloud,
+    Volume,
+    Curves,
+    Probe,
+}
+
+/// object_sync routing. Renderable types only; hair particle
+/// sync runs in addition to (before) the object itself when
+/// particles are visible on a mesh not in edit mode.
+pub fn object_sync_plan(
+    kind: ObjectKind,
+    visible_self: bool,
+    visible_particles: bool,
+    renderable: bool,
+    is_edit_object: bool,
+) -> (bool, ObjectSyncAction) {
+    let renderable_type = kind != ObjectKind::Other;
+    let partsys_visible =
+        visible_particles && kind == ObjectKind::Mesh;
+    let object_visible = renderable && visible_self;
+    if !renderable_type || (!partsys_visible && !object_visible) {
+        return (false, ObjectSyncAction::Skip);
+    }
+    let hair = partsys_visible && !is_edit_object;
+    if !object_visible {
+        return (hair, ObjectSyncAction::Skip);
+    }
+    let action = match kind {
+        ObjectKind::Lamp => ObjectSyncAction::Light,
+        ObjectKind::Mesh => ObjectSyncAction::SculptOrMesh,
+        ObjectKind::PointCloud => ObjectSyncAction::PointCloud,
+        ObjectKind::Volume => ObjectSyncAction::Volume,
+        ObjectKind::Curves => ObjectSyncAction::Curves,
+        ObjectKind::LightProbe => ObjectSyncAction::Probe,
+        // Grease pencil is renderable but has no eevee sync
+        // case (drawn by its own engine).
+        ObjectKind::GreasePencil | ObjectKind::Other => {
+            ObjectSyncAction::Skip
+        }
+    };
+    (hair, action)
+}
+
+// ---- Info string ----
+
+/// info_append dedup: never print the same line twice in a
+/// row (whole-string or suffix match), newline terminated.
+pub fn info_append(info: &mut String, msg: &str) {
+    let mut line = String::new();
+    line.push_str(msg);
+    line.push_str("\n");
+    if info.as_str() == line.as_str()
+        || info.as_str().ends_with(line.as_str())
+    {
+        return;
+    }
+    info.push_str(line.as_str());
+}
+
+// ---- Render loop decisions ----
+
+/// render_frame stats update cadence: sample 1, every 25,
+/// and on finish.
+pub fn stats_update_due(sample_index: u64, finished: bool) -> bool {
+    sample_index == 1 || sample_index % 25 == 0 || finished
+}
+
+/// render_sample early-out: viewport accumulation finished
+/// only redisplays film + lookdev.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleAction {
+    RedisplayOnly,
+    RenderSample,
+}
+
+pub fn sample_action(finished_viewport: bool) -> SampleAction {
+    if finished_viewport {
+        SampleAction::RedisplayOnly
+    } else {
+        SampleAction::RenderSample
+    }
+}
+
+/// Motion-blur re-sync in final render: while material
+/// shaders/textures are queued, wait and re-sync.
+pub fn render_resync_needed(
+    is_viewport: bool,
+    do_render_sync: bool,
+    queued_shaders: u32,
+    queued_textures: u32,
+) -> bool {
+    !is_viewport
+        && do_render_sync
+        && (queued_shaders > 0 || queued_textures > 0)
+}
+
+/// draw_viewport when shaders are not ready: clear, report
+/// compiling (unless only world shaders are missing), swap
+/// velocity steps if needed shaders are incomplete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportSkipPlan {
+    pub clear_framebuffer: bool,
+    pub report_compiling: bool,
+    pub request_redraw: bool,
+    pub velocity_step_swap: bool,
+}
+
+pub fn viewport_skip_plan(loaded: u32, needed: u32) -> ViewportSkipPlan {
+    let ready = is_loaded(loaded, needed);
+    ViewportSkipPlan {
+        clear_framebuffer: !ready,
+        report_compiling: !is_loaded(loaded, needed & !SHADER_WORLD),
+        request_redraw: !is_loaded(loaded, needed & !SHADER_WORLD),
+        velocity_step_swap: !ready,
+    }
+}
+
+/// Redraw request after a viewport sample: not during
+/// playback (frame-rate lock / TAA reset avoidance).
+pub fn viewport_redraw_due(
+    finished_viewport: bool,
+    is_playback: bool,
+) -> bool {
+    !finished_viewport && !is_playback
+}
+
+// ---- Execution faces: loud BLOCKED ----
+
+pub fn execute_render_sample() -> EeveeResult<()> {
+    Err(blocked(
+        "BLOCKED: hb_eevee_core render_sample GPU execution",
+    ))
+}
+
+pub fn execute_sync() -> EeveeResult<()> {
+    Err(blocked(
+        "BLOCKED: hb_eevee_core depsgraph sync execution",
+    ))
+}
+
+/// Registration descriptor sanity (all four flags/callbacks
+/// upstream sets, render border on).
+pub fn engine_flags_check() -> bool {
+    ENGINE_FLAGS.internal
+        && ENGINE_FLAGS.use_preview
+        && ENGINE_FLAGS.use_stereo_viewport
+        && ENGINE_FLAGS.use_gpu_context
+        && ENGINE_CALLBACKS.render
+        && ENGINE_CALLBACKS.update_render_passes
+        && USES_RENDER_BORDER
+        && SAMPLES_IN_FLIGHT == 3
+}

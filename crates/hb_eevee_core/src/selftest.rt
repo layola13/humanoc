@@ -1,0 +1,878 @@
+// Selftest: defines invariants, camera math, film layout/id
+// order, instance lifecycle/decisions, pass-order plan, and
+// negative probes (illegal transitions, degenerate inputs,
+// blocked execution faces must fail loud).
+
+use crate::camera::{
+    camera_data_equal, camera_type_from_dna, central_cylindrical_pack,
+    check_camera_inverses, clip_from_bake_view, clip_from_view,
+    cubeface_mat, cubeface_winmat, equirect_pack, fallback_winmat,
+    finish_sync, fisheye_sensor, frustum_bounds, mat4_mul,
+    orthographic_m4, overscan_fraction, panoramic_camera_from_view,
+    panoramic_front_face_extent, panoramic_view_mask,
+    panoramic_view_overscan, perspective_m4, projection_crop_matrix,
+    projection_overscan_matrix, resolve_camera_type, uv_region_from_viewcam,
+    uv_scale_bias, CameraData, CameraType, DnaCameraKind,
+    PanoramicFace, SensorFit, MAT4_IDENTITY, PANO_BIT_BACK,
+    PANO_BIT_FRONT, PANO_VIEW_ALL, PANO_VIEW_SIDES,
+};
+use crate::defines::{
+    slot_of, validate_defines, validate_slots, EeveeResult,
+    SlotBinding, SlotNamespace, SlotPhase, IMAGE_SLOTS,
+    SHADOW_TILEDATA_PER_TILEMAP, SPHERE_PROBE_ATLAS_RES,
+    TEXTURE_SLOTS, UTIL_TEX_UV_BIAS, UTIL_TEX_UV_SCALE,
+};
+use crate::film::{
+    assign_pass_ids, cryptomatte_pass_count, cryptomatte_pass_name,
+    enabled_categories, enabled_passes_get, enabled_passes_render,
+    enabled_passes_viewport, film_layout, finalize_enabled_passes,
+    overscan_pixels, pass_is_float3, pass_storage_type, pass_desc,
+    CryptomatteFlags, FilmLayoutInput, LegacyPassFlags, PassStorage,
+    CATEGORY_COLOR_1, CATEGORY_DATA, PASS_AO, PASS_COMBINED,
+    PASS_CRYPTOMATTE_OBJECT, PASS_DENOISING_NORMAL, PASS_DEPTH,
+    PASS_DIFFUSE_COLOR, PASS_DIFFUSE_LIGHT, PASS_MIST, PASS_NORMAL,
+    PASS_TABLE, PASS_TRANSPARENT, PASS_UNUSED_8, PASS_VECTOR,
+};
+use crate::film_sample::{
+    film_accumulate_shader, film_depth_state, film_dispatch_size,
+    film_filter_weight, film_texture_plan, film_use_compute,
+    film_use_reprojection, mist_pack, pixel_jitter,
+    round_samples_len, update_sample_table, FilmShaderKind,
+    MistType,
+};
+use crate::instance::{
+    bake_needed_shaders, do_probe_sync, end_sync_shader_request,
+    engine_flags_check, execute_render_sample, free_static,
+    info_append, init_shader_request, is_loaded, needed_shaders,
+    object_sync_plan, order_before, sampling_reset_needed,
+    skip_render_frame, skip_render_init, stats_update_due,
+    use_flags_from_layer, use_lookdev_overlay, use_scene_lights,
+    use_studio_light, viewport_redraw_due, viewport_skip_plan,
+    InstanceFlags, InstanceMode, InstanceState, Lifecycle,
+    ModuleId, ObjectKind, ObjectSyncAction, ResetInputs,
+    ShaderRequestFeatures, ShadingType, BEGIN_SYNC_ORDER,
+    END_SYNC_ORDER, INIT_ORDER, MODULE_ROSTER, SHADER_DEFAULT_MATERIALS,
+    SHADER_DEFERRED_LIGHTING, SHADER_FILM, SHADER_HIZ,
+    SHADER_LIGHT_CULLING, SHADER_RAYTRACING, SHADER_SHADOW,
+    SHADER_SPHERE_PROBE, SHADER_SUBSURFACE, SHADER_VOLUME_EVAL,
+    SHADER_VOLUME_PROBE, SHADER_WORLD,
+};
+use crate::passes::{
+    aov_registration, build_frame_plan, build_sample_plan,
+    enabled_faces, execute_plan, plan_count, plan_index,
+    readback_order, registration_plan, validate_frame_plan,
+    AovKind, FrameConfig, PassStep, REGISTRATION_ORDER,
+    SAMPLE_ORDER, SHADING_VIEW_ORDER,
+};
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(crate::defines::eevee_err(msg))
+    }
+}
+
+fn layout_input() -> FilmLayoutInput {
+    FilmLayoutInput {
+        display_extent: [1920, 1080],
+        output_rect: [0, 0, 0, 0],
+        panoramic: false,
+        camera_overscan: 0.0,
+        scaling_factor: 1,
+        gauss: 1.5,
+        sample_count: 64,
+        alpha_premul: false,
+        exposure: 0.0,
+        max_texture_size: 16384,
+    }
+}
+
+pub fn run_all() -> EeveeResult<usize> {
+    let mut n = 0usize;
+
+    // ---- defines ----
+    n += check(validate_defines()? > 50, "defines invariants")?;
+    n += check(
+        SPHERE_PROBE_ATLAS_RES == 4096
+            && SHADOW_TILEDATA_PER_TILEMAP == 1365,
+        "derived defines",
+    )?;
+    n += check(
+        approx(UTIL_TEX_UV_SCALE, 63.0 / 64.0)
+            && approx(UTIL_TEX_UV_BIAS, 0.5 / 64.0),
+        "util tex uv remap",
+    )?;
+    n += check(
+        slot_of(TEXTURE_SLOTS, "gbuf_header_tex")? == 19
+            && slot_of(IMAGE_SLOTS, "rbufs_color")? == 0,
+        "slot lookup",
+    )?;
+    n += check(
+        slot_of(TEXTURE_SLOTS, "nope").is_err(),
+        "unknown slot loud",
+    )?;
+    let colliding = [
+        SlotBinding {
+            name: "a",
+            namespace: SlotNamespace::Texture,
+            slot: 2,
+            phase: SlotPhase::Always,
+        },
+        SlotBinding {
+            name: "b",
+            namespace: SlotNamespace::Texture,
+            slot: 2,
+            phase: SlotPhase::SurfaceShading,
+        },
+    ];
+    n += check(
+        validate_slots(&colliding).is_err(),
+        "slot collision loud",
+    )?;
+
+    // ---- camera types / overscan ----
+    n += check(
+        CameraType::Persp as u32 == 0
+            && CameraType::PanoCentralCylindrical as u32 == 8
+            && CameraType::PanoEquirect.is_panoramic()
+            && !CameraType::Ortho.is_panoramic(),
+        "camera type wire values",
+    )?;
+    n += check(
+        camera_type_from_dna(DnaCameraKind::PanoMirrorball)
+            == CameraType::PanoMirror
+            && resolve_camera_type(None, Some(false))
+                == CameraType::Ortho
+            && resolve_camera_type(None, None) == CameraType::Persp,
+        "camera type resolution",
+    )?;
+    n += check(
+        approx(overscan_fraction(true, true, 5.0)?, 0.05)
+            && approx(overscan_fraction(false, true, 5.0)?, 0.0)
+            && approx(overscan_fraction(true, false, 5.0)?, 0.0),
+        "overscan fraction gates",
+    )?;
+
+    // ---- camera matrices ----
+    let posx = cubeface_mat(PanoramicFace::PosX);
+    n += check(
+        posx[2] == -1.0 && posx[5] == -1.0 && posx[8] == -1.0
+            && posx[15] == 1.0,
+        "cubeface posX columns",
+    )?;
+    let win = cubeface_winmat(0.1, 10.0)?;
+    n += check(
+        approx(win[0], 1.0) && approx(win[5], 1.0)
+            && approx(win[11], -1.0),
+        "cubeface 90deg winmat",
+    )?;
+    n += check(
+        perspective_m4(0.0, 0.0, -1.0, 1.0, 0.1, 10.0).is_err()
+            && orthographic_m4(-1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
+                .is_err(),
+        "degenerate projection loud",
+    )?;
+    let crop_full =
+        projection_crop_matrix([0, 0], [100, 100], [100, 100])?;
+    n += check(crop_full == MAT4_IDENTITY, "full crop identity")?;
+    let crop_half =
+        projection_crop_matrix([0, 0], [50, 100], [100, 100])?;
+    n += check(
+        approx(crop_half[0], 2.0) && approx(crop_half[12], 1.0),
+        "half crop scale/offset",
+    )?;
+    let over = projection_overscan_matrix([100, 100], [5, 5])?;
+    n += check(approx(over[0], 100.0 / 110.0), "overscan matrix")?;
+    let ident = mat4_mul(&MAT4_IDENTITY, &posx);
+    n += check(ident == posx, "mat4 mul identity")?;
+    let fb = fallback_winmat();
+    n += check(
+        approx(fb[0], 1.0) && approx(fb[10], -1.1 / 0.9),
+        "fallback winmat",
+    )?;
+
+    // ---- panoramic masks / extents ----
+    let pi = crate::defines::EEVEE_PI;
+    n += check(
+        panoramic_view_mask(
+            CameraType::PanoEquidistant,
+            pi / 2.0,
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ) == PANO_BIT_FRONT | PANO_VIEW_SIDES,
+        "fisheye 90deg mask front+sides",
+    )?;
+    n += check(
+        panoramic_view_mask(
+            CameraType::PanoEquisolid,
+            pi / 3.0,
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ) == PANO_BIT_FRONT,
+        "fisheye narrow mask front only",
+    )?;
+    n += check(
+        panoramic_view_mask(
+            CameraType::PanoEquidistant,
+            2.0 * pi,
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ) == PANO_VIEW_ALL,
+        "fisheye full mask all faces",
+    )?;
+    n += check(
+        panoramic_view_mask(
+            CameraType::PanoEquiangularCubemapFace,
+            0.0,
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ) == PANO_BIT_FRONT | PANO_VIEW_SIDES,
+        "equiangular full-face mask",
+    )?;
+    n += check(
+        panoramic_view_mask(
+            CameraType::PanoEquirect,
+            0.0,
+            [1.0, 1.0],
+            [0.0, 0.0],
+        ) == PANO_VIEW_ALL
+            && panoramic_view_mask(
+                CameraType::Persp,
+                0.0,
+                [1.0, 1.0],
+                [0.0, 0.0],
+            ) == PANO_BIT_FRONT,
+        "equirect all, persp front",
+    )?;
+    n += check(
+        approx(
+            panoramic_front_face_extent(
+                CameraType::PanoEquidistant,
+                pi / 3.0,
+            ),
+            0.5773502691896258,
+        ) && approx(
+            panoramic_front_face_extent(CameraType::PanoEquirect, 9.0),
+            1.0,
+        ),
+        "front face extent tan clip",
+    )?;
+    n += check(
+        approx(panoramic_view_overscan(CameraType::PanoMirror, 0.1), 1.15)
+            && approx(panoramic_view_overscan(CameraType::Persp, 0.1), 1.0),
+        "panoramic overscan 1.05+user",
+    )?;
+    let mirror_basis = panoramic_camera_from_view(CameraType::PanoMirror);
+    n += check(
+        mirror_basis[0] == 1.0 && mirror_basis[6] == -1.0
+            && mirror_basis[9] == 1.0,
+        "mirror camera basis",
+    )?;
+
+    // ---- camera packing ----
+    let (uv_scale, uv_bias) =
+        uv_scale_bias([100, 50], [10, 5], 2, [0.0, 0.0], [200.0, 100.0])?;
+    n += check(
+        approx(uv_scale[0], 104.0 / 200.0)
+            && approx(uv_bias[0], 8.0 / 200.0),
+        "uv scale/bias",
+    )?;
+    let (region_min, region_size) =
+        uv_region_from_viewcam([0.5, 0.5], [0.25, 0.0], [200, 100])?;
+    n += check(
+        approx(region_min[0], -100.0) && approx(region_size[0], 400.0),
+        "viewcam uv region",
+    )?;
+    let (eq_scale, eq_inv, eq_bias) = equirect_pack(
+        -pi,
+        pi,
+        -pi / 2.0,
+        pi / 2.0,
+        [1.0, 1.0],
+        [0.0, 0.0],
+    )?;
+    n += check(
+        approx(eq_scale[0], -2.0 * pi)
+            && approx(eq_bias[0], 1.5 * pi)
+            && approx(eq_inv[0], -1.0 / (2.0 * pi)),
+        "equirect pack",
+    )?;
+    n += check(
+        central_cylindrical_pack(1.0, 2.0, 3.0, 4.0, 2.0)?
+            == [-1.0, -2.0, 1.5, 2.0]
+            && central_cylindrical_pack(0.0, 0.0, 0.0, 0.0, 0.0)
+                .is_err(),
+        "central cylindrical pack",
+    )?;
+    n += check(
+        fisheye_sensor(SensorFit::Horizontal, 36.0, 16.0, 9.0)?
+            == [36.0, 20.25],
+        "fisheye sensor horizontal",
+    )?;
+    n += check(
+        clip_from_view(-0.1, -100.0) == (0.1, 100.0)
+            && clip_from_bake_view(-100.0, -0.1) == (100.0, 0.1),
+        "clip sign conventions",
+    )?;
+
+    // ---- camera bounds / data ----
+    let (sphere, diagonal) = frustum_bounds(
+        CameraType::Persp,
+        [-1.0, 1.0, -1.0, 1.0, 1.0, 11.0],
+        &MAT4_IDENTITY,
+        11.0,
+    )?;
+    n += check(
+        approx(sphere.center[2], -6.0)
+            && approx(sphere.radius, 267.0f64.sqrt())
+            && approx(diagonal, 8.0f64.sqrt()),
+        "frustum bound sphere",
+    )?;
+    let (pano_sphere, pano_diag) = frustum_bounds(
+        CameraType::PanoEquirect,
+        [0.0; 6],
+        &MAT4_IDENTITY,
+        50.0,
+    )?;
+    n += check(
+        approx(pano_sphere.radius, 50.0)
+            && approx(pano_diag, 2.0 * 2.0f64.sqrt()),
+        "panoramic bounds",
+    )?;
+    let mut data = CameraData::new();
+    n += check(
+        !data.initialized && data.data_get().is_err(),
+        "camera data uninitialized loud",
+    )?;
+    finish_sync(&mut data, 0.0)?;
+    n += check(
+        data.initialized
+            && data.panoramic_view_mask == PANO_BIT_FRONT
+            && check_camera_inverses(&data)? == 2,
+        "finish sync identity camera",
+    )?;
+    let mut other = data;
+    other.clip_far = 999.0;
+    n += check(
+        camera_data_equal(&data, &other),
+        "camera equality ignores clip",
+    )?;
+    other.uv_bias = [0.5, 0.0];
+    n += check(
+        !camera_data_equal(&data, &other),
+        "camera equality sees uv bias",
+    )?;
+
+    // ---- film pass table ----
+    n += check(PASS_TABLE.len() == 26, "pass table 26 rows")?;
+    n += check(
+        pass_storage_type(PASS_MIST) == PassStorage::Value
+            && pass_storage_type(PASS_CRYPTOMATTE_OBJECT)
+                == PassStorage::Cryptomatte
+            && pass_is_float3(PASS_NORMAL)
+            && !pass_is_float3(PASS_VECTOR),
+        "pass storage/float3",
+    )?;
+    n += check(
+        enabled_categories(PASS_COMBINED | PASS_DEPTH | PASS_DIFFUSE_LIGHT)
+            == CATEGORY_DATA | CATEGORY_COLOR_1,
+        "pass categories",
+    )?;
+    n += check(
+        pass_desc(PASS_COMBINED).unwrap().name == "Combined"
+            && pass_desc(PASS_UNUSED_8).is_none(),
+        "pass desc lookup",
+    )?;
+    n += check(
+        cryptomatte_pass_count(6) == 3
+            && cryptomatte_pass_name("CryptoObject", 2)?
+                == "CryptoObject02",
+        "cryptomatte pass names",
+    )?;
+
+    // ---- enabled passes ----
+    let mut legacy = LegacyPassFlags::default();
+    legacy.diffuse_direct = true;
+    legacy.vector = true;
+    let enabled = finalize_enabled_passes(
+        enabled_passes_render(
+            PASS_UNUSED_8,
+            legacy,
+            CryptomatteFlags::default(),
+            false,
+        ),
+        false,
+    );
+    n += check(
+        enabled & PASS_COMBINED != 0
+            && enabled & PASS_DIFFUSE_LIGHT != 0
+            && enabled & PASS_DIFFUSE_COLOR != 0
+            && enabled & PASS_UNUSED_8 == 0,
+        "render enabled: combined+light color deps",
+    )?;
+    let mblur = finalize_enabled_passes(enabled, true);
+    n += check(mblur & PASS_VECTOR == 0, "motion blur kills vector")?;
+    n += check(
+        enabled_passes_viewport(PASS_COMBINED, PASS_AO, true)
+            == PASS_COMBINED | PASS_AO | PASS_DEPTH
+            && enabled_passes_get(PASS_COMBINED, true)
+                == PASS_COMBINED | PASS_VECTOR,
+        "viewport enabled + reprojection vector",
+    )?;
+
+    // ---- film layout ----
+    n += check(overscan_pixels(0.05, [1920, 1080]) == 96, "overscan px")?;
+    let mut input = layout_input();
+    input.camera_overscan = 0.05;
+    let layout = film_layout(&input)?;
+    n += check(
+        layout.render_extent == [2112, 1272]
+            && layout.overscan == 96
+            && approx(layout.filter_radius, 1.5)
+            && approx(layout.texture_lod_bias, 1.0 / 1.5),
+        "film layout overscan",
+    )?;
+    input = layout_input();
+    input.sample_count = 1;
+    n += check(
+        approx(film_layout(&input)?.filter_radius, 0.0),
+        "single sample disables filter",
+    )?;
+    input.scaling_factor = 2;
+    let scaled = film_layout(&input)?;
+    n += check(
+        approx(scaled.filter_radius, 0.0001)
+            && scaled.render_extent == [960, 540],
+        "scaled layout filter floor",
+    )?;
+    input = layout_input();
+    input.display_extent = [1000, 500];
+    input.panoramic = true;
+    let pano_layout = film_layout(&input)?;
+    n += check(
+        pano_layout.shading_view_extent == [708, 708]
+            && pano_layout.overscan == 0,
+        "panoramic square face extent",
+    )?;
+    input = layout_input();
+    input.display_extent = [2000, 100];
+    input.max_texture_size = 1024;
+    let invalid = film_layout(&input)?;
+    n += check(
+        !invalid.valid_render_extent && invalid.extent == [4, 4],
+        "oversize film fallback 4x4",
+    )?;
+    input = layout_input();
+    input.output_rect = [100, 50, 900, 650];
+    let region = film_layout(&input)?;
+    n += check(
+        region.extent == [800, 600] && region.offset == [100, 50],
+        "render region layout",
+    )?;
+
+    // ---- pass ids ----
+    let mask = PASS_COMBINED
+        | PASS_MIST
+        | PASS_NORMAL
+        | PASS_DIFFUSE_LIGHT
+        | PASS_DIFFUSE_COLOR
+        | PASS_TRANSPARENT
+        | PASS_CRYPTOMATTE_OBJECT;
+    let ids = assign_pass_ids(mask, 6, 2, 1, PASS_NORMAL, -1, false);
+    n += check(
+        ids.combined_id == 0
+            && ids.mist_id == 0
+            && ids.normal_id == 0
+            && ids.diffuse_light_id == 1
+            && ids.diffuse_color_id == 2
+            && ids.transparent_id == 3
+            && ids.aov_color_id == 4
+            && ids.aov_value_id == 1
+            && ids.color_len == 6
+            && ids.value_len == 2
+            && ids.cryptomatte_object_id == 0
+            && ids.cryptomatte_layer_len() == 1
+            && ids.display_id == 0,
+        "pass id assignment order",
+    )?;
+    let den_ids = assign_pass_ids(
+        PASS_COMBINED | PASS_DENOISING_NORMAL,
+        0,
+        1,
+        0,
+        0,
+        -1,
+        false,
+    );
+    n += check(
+        den_ids.denoising_normal_id == 0
+            && den_ids.aov_color_id == 1,
+        "denoising color consumes slot before AOV",
+    )?;
+
+    // ---- texture plan / mist / filter ----
+    let plan = film_texture_plan(&layout, &ids, 6, false, false);
+    n += check(
+        plan.len() == 7
+            && plan[2].extent == [1, 1]
+            && plan[2].layers == 2
+            && plan[3].layers == 6
+            && plan[5].layers == 3
+            && plan[6].extent == [1, 1],
+        "film texture plan",
+    )?;
+    n += check(
+        film_depth_state().clear_value == 0.0
+            && film_depth_state().greater_equal,
+        "reverse-Z depth state",
+    )?;
+    let mist = mist_pack(Some((10.0, 100.0, MistType::Quadratic)), 0.1, 100.0)?;
+    n += check(
+        approx(mist.scale, 0.01) && approx(mist.bias, -0.1)
+            && approx(mist.exponent, 2.0),
+        "mist pack world",
+    )?;
+    let mist_cam = mist_pack(None, 0.1, 100.1)?;
+    n += check(
+        approx(mist_cam.scale, 0.01) && approx(mist_cam.exponent, 1.0),
+        "mist pack camera fallback",
+    )?;
+    n += check(
+        approx(film_filter_weight(1.5, 0.0)?, 1.0)
+            && film_filter_weight(0.0, 0.0).is_err(),
+        "filter weight center",
+    )?;
+
+    // ---- jitter / sample table ----
+    n += check(
+        pixel_jitter([0.5, 0.5], 1.5, false, false, 1, 0) == [0.0, 0.0],
+        "jitter centered",
+    )?;
+    let disk = pixel_jitter([0.5, 0.5], 0.5, false, false, 1, 0);
+    n += check(
+        approx(disk[0], -0.17677669529663687) && disk[1].abs() < 1e-12,
+        "jitter disk distribution",
+    )?;
+    n += check(
+        round_samples_len(1)? == 1
+            && round_samples_len(3)? == 4
+            && round_samples_len(9)? == 9
+            && round_samples_len(17).is_err(),
+        "sample len buckets",
+    )?;
+    let box_table =
+        update_sample_table([0.0, 0.0], 0.0, false, 1, &[], &[])?;
+    n += check(
+        box_table.samples_len == 1 && approx(box_table.weight_total, 1.0),
+        "box filter table",
+    )?;
+    let small =
+        update_sample_table([0.0, 0.0], 1.5, false, 1, &[], &[])?;
+    n += check(
+        small.samples_len == 9
+            && small.samples[0].texel == [0, 0]
+            && approx(small.weight_total, 1.270567380587187),
+        "small filter table 9 samples",
+    )?;
+    let scaled_table =
+        update_sample_table([0.0, 0.0], 1.5, false, 2, &[], &[])?;
+    n += check(
+        scaled_table.samples_len == 4
+            && approx(scaled_table.weight_total, -1.0),
+        "scaled table GPU weights",
+    )?;
+    let pano_table =
+        update_sample_table([0.0, 0.0], 1.5, true, 1, &[], &[])?;
+    n += check(pano_table.samples_len == 4, "panoramic table len")?;
+    n += check(
+        update_sample_table([0.0, 0.0], 3.0, false, 1, &[], &[])
+            .is_err(),
+        "large filter needs rng inputs",
+    )?;
+    let zeros = [[0.0f64; 2]; 16];
+    let large =
+        update_sample_table([0.0, 0.0], 3.0, false, 1, &zeros, &zeros)?;
+    n += check(
+        large.samples_len == 16 && approx(large.weight_total, 16.0),
+        "large filter table",
+    )?;
+    n += check(
+        film_use_compute(false, false, false, false)
+            && !film_use_compute(true, false, false, false)
+            && film_use_compute(true, true, false, false)
+            && film_accumulate_shader(true, true)
+                == FilmShaderKind::CompPanoramic
+            && film_dispatch_size([1920, 1080]) == [120, 68, 1]
+            && film_use_reprojection(true, false)
+            && !film_use_reprojection(true, true),
+        "film compute/dispatch decisions",
+    )?;
+
+    // ---- instance ----
+    n += check(
+        MODULE_ROSTER.len() == 30
+            && MODULE_ROSTER[0].0 == "shaders"
+            && MODULE_ROSTER[29].0 == "volume",
+        "module roster",
+    )?;
+    n += check(engine_flags_check(), "engine flags")?;
+    let mut life = Lifecycle::new(InstanceMode::Viewport);
+    life.init(false)?;
+    life.begin_sync()?;
+    life.end_sync()?;
+    life.draw()?;
+    n += check(
+        life.state == InstanceState::Drawing && life.frames == 1,
+        "viewport lifecycle",
+    )?;
+    life.init(true)?;
+    n += check(life.skip_render, "re-init skip latch input")?;
+    let mut bad = Lifecycle::new(InstanceMode::FinalRender);
+    n += check(
+        bad.draw().is_err() && bad.begin_sync().is_err(),
+        "illegal transitions loud",
+    )?;
+    bad.init(false)?;
+    bad.render_frame()?;
+    bad.begin_sync()?;
+    bad.end_sync()?;
+    n += check(
+        bad.state == InstanceState::Rendering,
+        "render_sync returns to rendering",
+    )?;
+    bad.finish_render()?;
+    bad.free()?;
+    n += check(bad.free().is_err(), "double free loud")?;
+    n += check(
+        free_static(1).is_err() && free_static(0).is_err(),
+        "free_static blocked/gated",
+    )?;
+
+    let flags = InstanceFlags::defaults();
+    n += check(
+        flags.use_surfaces && flags.is_viewport(),
+        "instance flag defaults",
+    )?;
+    n += check(
+        use_flags_from_layer(false, false, false, true)
+            == (true, true, true)
+            && use_flags_from_layer(true, false, true, false)
+                == (true, false, true),
+        "use flags from layer/bake",
+    )?;
+    n += check(
+        use_scene_lights(false, ShadingType::Other, false, false)
+            && use_scene_lights(true, ShadingType::Material, true, false)
+            && !use_scene_lights(true, ShadingType::Material, false, true)
+            && use_studio_light(true, ShadingType::Rendered, true, false)
+            && use_lookdev_overlay(true, ShadingType::Material, true),
+        "shading predicates",
+    )?;
+
+    let req = init_shader_request(&ShaderRequestFeatures::default());
+    n += check(
+        req == SHADER_DEFERRED_LIGHTING
+            | SHADER_SHADOW
+            | SHADER_FILM
+            | SHADER_HIZ
+            | SHADER_SPHERE_PROBE
+            | SHADER_VOLUME_PROBE
+            | SHADER_LIGHT_CULLING
+            && needed_shaders(req) == req | SHADER_DEFAULT_MATERIALS
+            && is_loaded(req, SHADER_FILM)
+            && !is_loaded(req, SHADER_RAYTRACING),
+        "shader request arithmetic",
+    )?;
+    n += check(
+        bake_needed_shaders() != 0
+            && end_sync_shader_request(true, true)
+                == SHADER_SUBSURFACE | SHADER_VOLUME_EVAL
+            && end_sync_shader_request(false, false) == 0,
+        "bake/end-sync shader sets",
+    )?;
+    n += check(
+        skip_render_init(req, needed_shaders(req), true)
+            && !skip_render_init(needed_shaders(req), needed_shaders(req), true)
+            && skip_render_frame(true, needed_shaders(req), needed_shaders(req)),
+        "skip render decisions",
+    )?;
+    n += check(
+        do_probe_sync(0, 0, true) && !do_probe_sync(1, 0, true),
+        "probe sync gate",
+    )?;
+    let mut reset = ResetInputs::default();
+    n += check(!sampling_reset_needed(&reset), "no reset by default")?;
+    reset.camera_has_motion = true;
+    n += check(sampling_reset_needed(&reset), "camera motion resets")?;
+
+    n += check(
+        order_before(INIT_ORDER, ModuleId::Camera, ModuleId::Film)?
+            && order_before(
+                INIT_ORDER,
+                ModuleId::SphereProbes,
+                ModuleId::VolumeProbes,
+            )?
+            && order_before(
+                BEGIN_SYNC_ORDER,
+                ModuleId::World,
+                ModuleId::Materials,
+            )?
+            && order_before(
+                END_SYNC_ORDER,
+                ModuleId::Volume,
+                ModuleId::Shadows,
+            )?
+            && order_before(
+                END_SYNC_ORDER,
+                ModuleId::Shadows,
+                ModuleId::Lights,
+            )?,
+        "module order invariants",
+    )?;
+    n += check(
+        object_sync_plan(ObjectKind::Mesh, true, true, true, false)
+            == (true, ObjectSyncAction::SculptOrMesh)
+            && object_sync_plan(ObjectKind::Lamp, true, false, true, false)
+                == (false, ObjectSyncAction::Light)
+            && object_sync_plan(
+                ObjectKind::GreasePencil,
+                true,
+                false,
+                true,
+                false,
+            ) == (false, ObjectSyncAction::Skip)
+            && object_sync_plan(ObjectKind::Other, true, false, true, false)
+                == (false, ObjectSyncAction::Skip)
+            && object_sync_plan(ObjectKind::Mesh, false, false, true, false)
+                == (false, ObjectSyncAction::Skip),
+        "object sync dispatch",
+    )?;
+    let mut info = String::new();
+    info_append(&mut info, "compiling");
+    info_append(&mut info, "compiling");
+    info_append(&mut info, "loading");
+    n += check(info == "compiling\nloading\n", "info dedup")?;
+    n += check(
+        stats_update_due(1, false)
+            && stats_update_due(25, false)
+            && !stats_update_due(24, false)
+            && stats_update_due(24, true)
+            && viewport_redraw_due(false, false)
+            && !viewport_redraw_due(false, true),
+        "stats/redraw cadence",
+    )?;
+    let skip = viewport_skip_plan(0, needed_shaders(req) | SHADER_WORLD);
+    n += check(
+        skip.clear_framebuffer && skip.report_compiling
+            && skip.velocity_step_swap,
+        "viewport skip plan",
+    )?;
+    let world_only = viewport_skip_plan(
+        needed_shaders(req),
+        needed_shaders(req) | SHADER_WORLD,
+    );
+    n += check(
+        !world_only.report_compiling && world_only.velocity_step_swap,
+        "world-only missing: no compiling report",
+    )?;
+
+    // ---- passes total table ----
+    n += check(
+        SHADING_VIEW_ORDER.len() == 29 && SAMPLE_ORDER.len() == 8,
+        "order table lengths",
+    )?;
+    let cfg = FrameConfig::defaults();
+    let sample = build_sample_plan(&cfg)?;
+    n += check(sample.len() == 30, "default sample plan 30 steps")?;
+    n += check(validate_frame_plan(&sample)? >= 10, "plan validates")?;
+    let frame = build_frame_plan(&cfg)?;
+    n += check(frame.len() == 38, "default frame plan 38 steps")?;
+    n += check(
+        plan_index(&frame, PassStep::CaptureProbes).unwrap()
+            < plan_index(&frame, PassStep::DeferredRender).unwrap()
+            && plan_index(&frame, PassStep::DeferredRender).unwrap()
+                < plan_index(&frame, PassStep::ForwardRender).unwrap()
+            && plan_index(&frame, PassStep::ForwardRender).unwrap()
+                < plan_index(&frame, PassStep::FilmAccumulate).unwrap()
+            && plan_index(&frame, PassStep::FilmAccumulate).unwrap()
+                < plan_index(&frame, PassStep::CryptomatteSort).unwrap(),
+        "frame order capture<deferred<forward<film<sort",
+    )?;
+    let mut full = FrameConfig::defaults();
+    full.has_raycast = true;
+    full.volume_enabled = true;
+    full.motion_blur_postfx = true;
+    full.depth_of_field_postfx = true;
+    full.debug_draws = true;
+    let full_sample = build_sample_plan(&full)?;
+    n += check(
+        full_sample.len() == 37
+            && plan_count(&full_sample, PassStep::FilmAccumulate) == 1,
+        "full sample plan 37 steps",
+    )?;
+    n += check(
+        validate_frame_plan(&full_sample)? >= 14,
+        "full plan validates incl postfx",
+    )?;
+    let mut pano_cfg = FrameConfig::defaults();
+    pano_cfg.panoramic_view_mask = PANO_VIEW_ALL;
+    let pano_sample = build_sample_plan(&pano_cfg)?;
+    n += check(
+        enabled_faces(PANO_VIEW_ALL).len() == 6
+            && plan_count(&pano_sample, PassStep::DeferredRender) == 6
+            && plan_count(&pano_sample, PassStep::FilmAccumulate) == 6,
+        "panoramic six shading views",
+    )?;
+    let mut vp = FrameConfig::defaults();
+    vp.is_viewport = true;
+    vp.finished_viewport = true;
+    let redisplay = build_sample_plan(&vp)?;
+    n += check(
+        redisplay.len() == 3
+            && plan_index(&redisplay, PassStep::FilmDisplay).is_some(),
+        "finished viewport redisplays only",
+    )?;
+    let mut empty_mask = FrameConfig::defaults();
+    empty_mask.panoramic_view_mask = 0;
+    n += check(
+        build_sample_plan(&empty_mask).is_err(),
+        "no face loud",
+    )?;
+    let _ = PANO_BIT_BACK;
+
+    // ---- registration / readback ----
+    n += check(REGISTRATION_ORDER.len() == 23, "registration order len")?;
+    let reg = registration_plan(PASS_DEPTH | PASS_AO);
+    n += check(
+        reg.len() == 3
+            && reg[0].name == "Combined"
+            && reg[1].name == "Depth"
+            && reg[2].name == "Ambient Occlusion",
+        "registration plan order",
+    )?;
+    n += check(
+        aov_registration(AovKind::Color) == (4, "RGBA")
+            && aov_registration(AovKind::Value) == (1, "X"),
+        "aov registration shapes",
+    )?;
+    let readback = readback_order(PASS_AO | PASS_DEPTH | PASS_COMBINED);
+    n += check(
+        readback == [PASS_COMBINED, PASS_DEPTH, PASS_AO],
+        "readback ascending bits",
+    )?;
+
+    // ---- blocked faces fail loud ----
+    n += check(
+        execute_render_sample().is_err()
+            && execute_plan(&frame).is_err()
+            && crate::instance::execute_sync().is_err(),
+        "GPU execution BLOCKED loud",
+    )?;
+
+    Ok(n)
+}
