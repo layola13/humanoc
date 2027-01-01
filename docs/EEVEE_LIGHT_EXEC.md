@@ -24,7 +24,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（42 项，语义 31 + 执行 11）、
+独立编译 `src/main.rt`，跑 selftest（46 项）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -453,6 +453,57 @@ cube 六面、jitter/ray 采样未执行；第二帧 cache 命中
 tagging 为 fragment work-item 非 compute dispatch
 （§4 同因）；casters 仍仅 body 盒代理。
 
+## 9. Bloom feed + bright-core + core-overshoot + compose 复测
+
+§8 后三轮（提交 0a12690 / 8227645 / deab8c2，细节见
+`src/{bloom_feed,bright_core}.rt` 头注与提交信息）：
+亮源 bloom feed（软膝阈值 1.0/knee 0.5、五级金字塔、
+host 声明强度 0.35）；bright-core 源校准（左 backdrop
+glow 分布买 shoulder、softbox 0.7 + bloom 0.75 付账）；
+core-overshoot 压制（逐灯 specular 软膝 spec_knee 0.8
+把地板 streak 饱和核转 mid 带，glow 7.5/pow5.5 +
+diffuse-only 1.06 买回 shoulder/mean，曝光未动）。
+
+**Compose 复测**（线1 core 72dcda9 后，SwiftShader
+软件 Vulkan 非真 GPU，854×480，probe 全绿 80 项 +
+selftest 46，数字与 deab8c2 逐项一致、无回归）：
+
+| 量 | eevee GPU | CPU mirror | bob traced |
+|---|---|---|---|
+| mean lum | 0.2755 | 0.2756 | 0.2761 |
+| bright >0.5 | 15.13% | 15.10% | 15.05% |
+| dark <0.08 | 13.42% | 13.44% | 16.98%（残余） |
+| shoulder 0.5..0.7 | 8.72% | 8.68% | 8.42% |
+| mid 0.7..0.9 | 3.16% | 3.16% | 3.08% |
+| core >0.9 | 3.26% | 3.26% | 3.54% |
+| max lum | 0.9958 | 0.9958 | 1.000 |
+| diffuse/specular buffer | 0.6040/0.0415 | 0.6034/0.0418 | — |
+| bloom added mean | 0.0295 | 0.0299 | — |
+
+Culling leaks 全 0（合成场景 38160 样本、welcome
+5350 样本、lightbuf 全帧；GPU=CPU exact：visible
+456/3、avg candidates 12.4233/2.4807、zbin 3919/
+224543 与 660/1744）。Shadow：floor any GPU 110702
+vs CPU 解析 110724（−0.02%，L 58563/58600、
+R 58059/58063、both 5920/5939），VSM tagging
+L43+R49=92 diff 0、failed 0、taps 2719719 missing 0；
+单页 shadow receiver lit 66029/shadow 4371 vs CPU
+66076/4324。象限 TL/TR/BL/BR 0.382/0.254/0.271/
+0.195 vs bob 0.476/0.258/0.202/0.169，底部 1/4
+mean/dark 0.192/0% vs bob 0.127/60.6%（残余：
+TL 偏暗、底部偏亮、dark 差 3.56pp，planar/
+env-atlas 在所属线 loud blocked，不以曝光凑数）。
+
+复测发现的不是数值回归而是门限过松（mean ±15%、
+分布 ±2pp、dark 只查 >5%、CPU/GPU mirror 15–35%），
+小回归会静默通过：probe.ml 门限按实测收紧（mean
+±3%、bright/shoulder/mid/core ±1pp、dark 差双边
+2..5pp、diffuse mirror 2%、specular 5%、bloom
+added 5%、composite/mirror 分数带 0.002、shadow
+any/L/R 1% both 5%；floor px 定义差 275548 vs
+283056 保留 5% 并登记），收紧后复跑全绿。帧只落
+`build/`，不进 preview/台账，bob traced 唯一验收。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
@@ -471,9 +522,9 @@ tagging 为 fragment work-item 非 compute dispatch
   （语义面已落）。
 - welcome 几何为解析代理（body 盒非圆角超椭球、eye/cheek/
   logo 为面贴花、casters 仅 body 盒）；真 GLB 网格光栅、
-  planar 反射、env-atlas IBL、bloom 未接本线
-  （probe/core/post 面，loud），bright/TL/底部差距见
-  §8 量化表，不冒充等价。rect 已 LTC 解析积分（§7）；
+  planar 反射、env-atlas IBL 未接本线（所属线 loud
+  blocked；亮源 bloom feed 已接 §9），TL/底部/dark
+  差距见 §9 量化表，不冒充等价。rect 已 LTC 解析积分（§7）；
   残余为 cone/shadow 中心值、解析参数域外钳制、
   specular 尾部相对误差（绝对小）；tonemap 曲线为
   命名校准，非 PC neutral / EEVEE filmic。

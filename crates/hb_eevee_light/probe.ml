@@ -527,16 +527,21 @@ let () =
     let within key cpu frac =
       abs_float (gv key -. gv cpu) <= frac *. gv cpu
     in
+    (* Compose-retest tightening: measured shadow
+       any/L/R within 0.07% of CPU analytic, both
+       within 0.32%; floor px keeps 5% (GPU floor
+       275548 vs analytic 283056, definition gap
+       registered, not shadow error). *)
     check "welcome floor shadow gpu ~ cpu analytic"
       (within "gpu_welcome_floor_px" "cpu_welcome_floor_px" 0.05
        && within "gpu_welcome_floor_shadow_l_px"
-            "cpu_welcome_floor_shadow_l_px" 0.05
+            "cpu_welcome_floor_shadow_l_px" 0.01
        && within "gpu_welcome_floor_shadow_r_px"
-            "cpu_welcome_floor_shadow_r_px" 0.05
+            "cpu_welcome_floor_shadow_r_px" 0.01
        && within "gpu_welcome_floor_shadow_any_px"
-            "cpu_welcome_floor_shadow_any_px" 0.05
+            "cpu_welcome_floor_shadow_any_px" 0.01
        && within "gpu_welcome_floor_shadow_both_px"
-            "cpu_welcome_floor_shadow_both_px" 0.30)
+            "cpu_welcome_floor_shadow_both_px" 0.05)
       (Printf.sprintf
          "floor %.0f/%.0f shadow_any %.0f/%.0f L %.0f/%.0f R %.0f/%.0f both %.0f/%.0f"
          (gv "gpu_welcome_floor_px") (gv "cpu_welcome_floor_px")
@@ -586,13 +591,16 @@ let () =
          (gv "cpu_ltc_specular_max_rel_err")
          (gv "cpu_ltc_specular_max_abs_err")
          (gv "cpu_ltc_streak") (gv "cpu_ltc_streak_quadrature"));
+    (* Compose retest: measured diffuse GPU/CPU
+       0.6040/0.6034 (0.1%), specular 0.0415/0.0418
+       (0.7%); bands tightened from 15%/35%. *)
     check "lightbuf gpu diffuse/specular ~ cpu analytic"
       (abs_float (gv "gpu_lightbuf_diffuse_mean_lum"
                   -. gv "cpu_lightbuf_diffuse_mean_lum")
-       <= 0.15 *. gv "cpu_lightbuf_diffuse_mean_lum"
+       <= 0.02 *. gv "cpu_lightbuf_diffuse_mean_lum"
        && abs_float (gv "gpu_lightbuf_specular_mean_lum"
                      -. gv "cpu_lightbuf_specular_mean_lum")
-          <= 0.35 *. gv "cpu_lightbuf_specular_mean_lum"
+          <= 0.05 *. gv "cpu_lightbuf_specular_mean_lum"
        && gv "gpu_lightbuf_specular_mean_lum" > 0.01)
       (Printf.sprintf "diffuse %.4f/%.4f specular %.4f/%.4f"
          (gv "gpu_lightbuf_diffuse_mean_lum")
@@ -608,13 +616,13 @@ let () =
                   -. gv "gpu_lightbuf_direct_mean_lum") <= 0.002
        && abs_float (gv "gpu_welcome_pre_bloom_mean_lum"
                      -. gv "cpu_lightbuf_pre_bloom_mean_lum")
-          <= 0.01
+          <= 0.002
        && abs_float (gv "gpu_welcome_frame_mean_lum"
                      -. gv "cpu_lightbuf_composite_mean_lum")
-          <= 0.01
+          <= 0.002
        && abs_float (gv "gpu_welcome_frame_bright_frac"
                      -. gv "cpu_lightbuf_composite_bright_frac")
-          <= 0.01)
+          <= 0.002)
       (Printf.sprintf
          "pre %.4f direct %.4f post %.4f cpu %.4f bright %.4f/%.4f"
          (gv "gpu_welcome_pre_bloom_mean_lum")
@@ -633,7 +641,7 @@ let () =
        && gv "cpu_bloom_source_max_lum" > 1.
        && abs_float (gv "gpu_bloom_added_mean_lum"
                      -. gv "cpu_bloom_added_mean_lum")
-          <= 0.15 *. gv "cpu_bloom_added_mean_lum"
+          <= 0.05 *. gv "cpu_bloom_added_mean_lum"
        && gv "gpu_welcome_frame_mean_lum"
           > gv "gpu_welcome_pre_bloom_mean_lum"
        && gv "gpu_welcome_frame_bright_frac"
@@ -681,18 +689,21 @@ let () =
        && gv "gpu_base_frame_max_lum" > 0.99
        && gv "gpu_bloom_added_mean_lum"
           < gv "gpu_base_bloom_added_mean_lum"
+       (* CPU/GPU mirror, compose retest measured
+          bright/shoulder/mid/core diffs
+          0.0003/0.0004/0/0; band 0.01 -> 0.002. *)
        && abs_float (gv "gpu_welcome_frame_bright_frac"
                      -. gv "cpu_lightbuf_composite_bright_frac")
-          <= 0.01
+          <= 0.002
        && abs_float (gv "gpu_welcome_frame_shoulder_frac"
                      -. gv "cpu_lightbuf_composite_shoulder_frac")
-          <= 0.01
+          <= 0.002
        && abs_float (gv "gpu_welcome_frame_mid_frac"
                      -. gv "cpu_lightbuf_composite_mid_frac")
-          <= 0.01
+          <= 0.002
        && abs_float (gv "gpu_welcome_frame_core_frac"
                      -. gv "cpu_lightbuf_composite_core_frac")
-          <= 0.01)
+          <= 0.002)
       (Printf.sprintf
          "mean %.4f->%.4f bright %.4f->%.4f dark %.4f->%.4f shoulder %.4f->%.4f mid %.4f->%.4f core %.4f->%.4f max %.4f->%.4f added %.4f->%.4f cpu_bright %.4f cpu_shoulder %.4f src_px %.0f src_max %.4f"
          (gv "gpu_base_frame_mean_lum")
@@ -830,16 +841,28 @@ let () =
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      check "eevee mean lum within 15% of bob traced"
-        (abs_float (emean -. bmean) <= 0.15 *. bmean)
+      (* Compose retest measured vs bob traced:
+         mean 0.2755/0.2761 bright 0.1513/0.1505
+         shoulder 0.0872/0.0842 mid 0.0316/0.0308
+         core 0.0326/0.0354 dark 0.1342/0.1698.
+         Bands tightened to ~3x measured (mean
+         15% -> 3%, fracs 2pp -> 1pp); dark keeps
+         its registered signed gap as a two-sided
+         band (gap 2..5pp, measured 3.56pp) so a
+         dark collapse or overshoot both fail --
+         the old edark>0.05 arm passed a collapse
+         to 6%. *)
+      check "eevee mean lum within 3% of bob traced"
+        (abs_float (emean -. bmean) <= 0.03 *. bmean)
         (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
            emean bmean (emean /. bmean));
       check "distribution vs bob (dark gap residual registered)"
-        (abs_float (ebright -. bbright) <= 0.02
-         && abs_float (eshoulder -. bshoulder) <= 0.02
-         && abs_float (emid -. bmid) <= 0.02
-         && abs_float (ecore -. bcore) <= 0.015
-         && edark > 0.05 && edark < bdark)
+        (abs_float (ebright -. bbright) <= 0.01
+         && abs_float (eshoulder -. bshoulder) <= 0.01
+         && abs_float (emid -. bmid) <= 0.01
+         && abs_float (ecore -. bcore) <= 0.01
+         && bdark -. edark >= 0.02
+         && bdark -. edark <= 0.05)
         (Printf.sprintf
            "bright %.4f/%.4f shoulder %.4f/%.4f mid %.4f/%.4f core %.4f/%.4f dark %.4f/%.4f"
            ebright bbright eshoulder bshoulder emid bmid
