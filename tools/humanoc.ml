@@ -13,14 +13,15 @@
    --no-fast/--spp select the path tracer where registered.
    example/render --gpu-scene-out FILE.json writes the gpu-scene/2
    package (gate-validated, GLBs beside it); nothing rendered.
-   render/example --fastpl is our extra GPU fast pipeline (not
-   bob --fast, which stays bob-native): gpu-scene package ->
-   tools/gpu_build.ml builds build/hb_gpu_probe -> probe
-   --scene-package (package environment fogSigma>0 adds --fog),
-   single-frame PPM out (render --render x.png ffmpeg-converts
-   to PNG). FASTPL frames are never acceptance evidence, never
-   land in preview/, and a blocked probe (no ICD, exit 3)
-   propagates as-is with no bob fallback.
+   render/example --fastpl is our extra PlayCanvas fast
+   pipeline (not bob --fast, which stays bob-native):
+   gpu-scene package -> tools/pc_fast_build.ml builds
+   build/hb_pc_fast -> PlayCanvas lit assembly -> SPIR-V
+   lowering -> hb_gpu Vulkan draw, single-frame PNG+PPM
+   out (docs/PC_FAST.md). FASTPL frames are never
+   acceptance evidence, never land in preview/, and a
+   blocked draw (no ICD, exit 3) propagates as-is with
+   no bob fallback.
    Explicit --bob/--hb-cli/--skip-build skips compiles (printed).
    Defaults bob=$BOB/build/bob/slabob/PATH, hb_cli=$HB_CLI/build.
    --out defaults build/human; --frames always passed to bob. *)
@@ -615,56 +616,28 @@ let cmd_gpu size out_ppm =
        [ probe; "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ])
 
 (* render --fastpl output names: PPM always; --render x.png
-   keeps x_fastpl.ppm and ffmpeg-converts it to x.png. *)
+   keeps x_fastpl.ppm and writes x.png beside it. *)
 let fastpl_render_names render_name =
   match render_name with
   | None -> ("render_fastpl.ppm", None)
   | Some name ->
       (Filename.remove_extension name ^ "_fastpl.ppm", Some name)
 
-(* Package environment.fogSigma (null or number, gate-validated
-   on export): >0 selects the probe fog chain. Missing or
-   malformed fails loudly; fog is never guessed. *)
-let package_fog_sigma pkg =
-  let text = read_file pkg in
-  let find key from =
-    try Str.search_forward (Str.regexp_string key) text from
-    with Not_found ->
-      fail 1
-        "FASTPL: gpu-scene package %s lacks %s; refusing to guess fog"
-        pkg key
-  in
-  let env = find "\"environment\"" 0 in
-  let i = find "\"fogSigma\"" env + String.length "\"fogSigma\"" in
-  let n = String.length text in
-  let rec skip j =
-    if j < n
-       && (text.[j] = ' ' || text.[j] = '\t' || text.[j] = '\n'
-           || text.[j] = '\r' || text.[j] = ':')
-    then skip (j + 1) else j
-  in
-  let j = skip i in
-  if j + 4 <= n && String.sub text j 4 = "null" then 0.0
-  else begin
-    let is_num c =
-      (c >= '0' && c <= '9') || c = '.' || c = 'e' || c = 'E'
-      || c = '+' || c = '-'
-    in
-    let rec scan k = if k < n && is_num text.[k] then scan (k + 1) else k in
-    let tok = String.sub text j (scan j - j) in
-    try float_of_string tok
-    with _ ->
-      fail 1 "FASTPL: bad environment.fogSigma in %s: %S" pkg tok
-  end
-
-(* --fastpl: our extra GPU fast pipeline, single frame.
-   gpu-scene package (out/.fastpl/scene.json + GLBs) ->
-   tools/gpu_build.ml builds build/hb_gpu_probe -> probe
-   --scene-package [--fog iff fogSigma>0] -> PPM (ffmpeg PNG
-   when png_name given). FASTPL is never acceptance evidence,
-   never lands in preview/ (reject gate above), and child
-   failures propagate as-is -- exit 3 (no ICD) included --
-   with no bob fallback. bob is never spawned here. *)
+(* --fastpl: our extra PlayCanvas fast pipeline, single
+   frame (docs/PC_FAST.md). gpu-scene package
+   (out/.fastpl/scene.json + GLBs) ->
+   tools/pc_fast_build.ml builds build/hb_pc_fast ->
+   hb_pc_fast --scene-package (hb_pc_graphics lit
+   assembly -> hb_pc_spirv lowering -> hb_gpu Vulkan
+   draw) -> PNG + PPM, both written by the binary (no
+   ffmpeg in the chain, so GitHub Action census needs
+   no extra tool). FASTPL is never acceptance evidence,
+   never lands in preview/ (reject gate below), and
+   child failures propagate as-is -- exit 3 (no ICD)
+   included -- with no bob fallback. bob is never
+   spawned here. The old hb_gpu_probe package pipeline
+   remains reachable via the gpu command / probe flags;
+   --fastpl is the PlayCanvas render path. *)
 let cmd_fastpl hb_cli project out_dir size ppm_name png_name gen =
   let root = repo_root () in
   let abs_out =
@@ -672,74 +645,60 @@ let cmd_fastpl hb_cli project out_dir size ppm_name png_name gen =
     then Filename.concat (Sys.getcwd ()) out_dir else out_dir
   in
   let ppm = Filename.concat abs_out ppm_name in
+  let png_name =
+    match png_name with
+    | Some name -> name
+    | None -> Filename.remove_extension ppm_name ^ ".png"
+  in
+  let png = Filename.concat abs_out png_name in
   reject_gpu_preview_out ~what:"FASTPL" root ppm;
-  (match png_name with
-   | Some name ->
-       reject_gpu_preview_out ~what:"FASTPL" root
-         (Filename.concat abs_out name)
-   | None -> ());
+  reject_gpu_preview_out ~what:"FASTPL" root png;
   mkdir_p abs_out;
   (* A blocked/failed run must not leave stale finals fresh. *)
   remove_if_exists ppm;
-  (match png_name with
-   | Some name -> remove_if_exists (Filename.concat abs_out name)
-   | None -> ());
+  remove_if_exists png;
   let (w, h) = size in
   Printf.printf
-    "FASTPL: extra GPU fast pipeline (gpu-scene package -> \
-     hb_gpu_probe --scene-package), single frame %dx%d; NOT \
-     acceptance evidence (bob traced is the sole acceptance \
-     truth), no bob fallback\n%!"
+    "FASTPL: extra PlayCanvas fast pipeline (gpu-scene \
+     package -> hb_pc_fast lit assembly/lowering/hb_gpu \
+     draw), single frame %dx%d; NOT acceptance evidence \
+     (bob traced is the sole acceptance truth), no bob \
+     fallback\n%!"
     w h;
   let pkg_dir = Filename.concat abs_out ".fastpl" in
   mkdir_p pkg_dir;
   let pkg = Filename.concat pkg_dir "scene.json" in
   remove_if_exists pkg;
   cmd_gpu_scene hb_cli project pkg size gen;
-  let sigma = package_fog_sigma pkg in
-  let fog = sigma > 0.0 in
-  Printf.printf "FASTPL: environment fogSigma=%g -> probe %s\n%!"
-    sigma (if fog then "--fog" else "(no --fog)");
   mkdir_p (Filename.concat root "build");
-  let build_ml = Filename.concat root "tools/gpu_build.ml" in
-  let probe = Filename.concat root "build/hb_gpu_probe" in
-  Printf.printf "+ ocaml %s %s\n%!" build_ml probe;
-  let code = run_inherit_cwd root [ "ocaml"; build_ml; probe ] in
+  let build_ml = Filename.concat root "tools/pc_fast_build.ml" in
+  let binary = Filename.concat root "build/hb_pc_fast" in
+  Printf.printf "+ ocaml %s %s\n%!" build_ml binary;
+  let code = run_inherit_cwd root [ "ocaml"; build_ml; binary ] in
   if code <> 0 then
-    fail code "FASTPL gpu_build failed (exit %d); no bob fallback" code;
+    fail code "FASTPL pc_fast_build failed (exit %d); no bob fallback" code;
   let argv =
-    [ probe; "--scene-package"; pkg;
-      "--size"; Printf.sprintf "%dx%d" w h; "--out"; ppm ]
-    @ (if fog then [ "--fog" ] else [])
+    [ binary; "--scene-package"; pkg;
+      "--out"; png; "--ppm"; ppm;
+      "--size"; Printf.sprintf "%dx%d" w h ]
   in
   Printf.printf "+ %s\n%!" (String.concat " " argv);
+  let t0 = Unix.gettimeofday () in
   let code = run_inherit_cwd root argv in
+  let secs = Unix.gettimeofday () -. t0 in
   if code <> 0 then
     fail code
-      "FASTPL probe %s (exit %d); nothing rendered, no bob fallback"
+      "FASTPL hb_pc_fast %s (exit %d); nothing rendered, no bob fallback"
       (if code = 3 then "BLOCKED (no ICD/device)" else "failed")
       code;
   if not (file_exists ppm) || (Unix.stat ppm).Unix.st_size = 0 then
-    fail 1 "FASTPL probe reported ok but wrote no/empty %s" ppm;
-  (match png_name with
-   | None -> ()
-   | Some name ->
-       let png = Filename.concat abs_out name in
-       Printf.printf "+ ffmpeg -y -v error -i %s %s\n%!" ppm png;
-       let code =
-         run_inherit [ "ffmpeg"; "-y"; "-v"; "error"; "-i"; ppm; png ]
-       in
-       if code <> 0 then
-         fail code
-           "FASTPL ffmpeg PPM->PNG failed (exit %d); PPM kept at %s"
-           code ppm;
-       if not (file_exists png) || (Unix.stat png).Unix.st_size = 0 then
-         fail 1 "FASTPL ffmpeg reported ok but wrote no/empty %s" png;
-       Printf.printf "FASTPL png: %s (converted from %s)\n%!" png ppm);
+    fail 1 "FASTPL hb_pc_fast reported ok but wrote no/empty %s" ppm;
+  if not (file_exists png) || (Unix.stat png).Unix.st_size = 0 then
+    fail 1 "FASTPL hb_pc_fast reported ok but wrote no/empty %s" png;
   Printf.printf
-    "FASTPL ok: %s (%dx%d, %d bytes%s); NOT acceptance evidence\n%!"
-    ppm w h (Unix.stat ppm).Unix.st_size
-    (if fog then ", fog chain" else "")
+    "FASTPL ok: %s + %s (%dx%d, png %d bytes, draw %.2fs); \
+     NOT acceptance evidence\n%!"
+    png ppm w h (Unix.stat png).Unix.st_size secs
 
 (* Shared build/render: build-pipe -> staging -> bob eval ->
    verify-check -> finals. Any failure leaves no finals. *)

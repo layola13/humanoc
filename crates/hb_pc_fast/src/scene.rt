@@ -1,0 +1,501 @@
+// hb_pc_fast::scene — gpu-scene/2 package -> generic
+// pc-fast draws (2027-01-01). Geometry is the real
+// part GLBs beside scene.json (hb_gpu scene_glb, node
+// transforms baked there, package TRS applied here as
+// the model matrix: T * R(euler XYZ deg) * S, the
+// scene_consume convention). Camera/view/clear come
+// from the package view row; near/far are not in the
+// package, so they are derived from camera distance
+// to the parts' bounds sphere and printed (named
+// derivation, not invented scene data). Ortho uses
+// the registered half-height 1.0 (hb_gpu camera.rt:
+// Extract has no ortho extent). Invisible parts are
+// skipped and counted; degradations (double-sided
+// culling, blend pipeline state, env IBL, shadows,
+// unconsumed GLB attributes) are counted in the
+// report, never silent. bob traced remains the sole
+// acceptance truth.
+
+use hb_gpu::scene_glb::parse_glb_node;
+use hb_gpu::scene_package::GpuScenePackage;
+use hb_gpu::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use hb_pc_render::device::DrawItem;
+use hb_pc_render::math::{self, Mat4};
+use hb_pc_spirv::Base;
+
+use crate::program::{
+    pack_uniform_block, AlphaClass, DrawUniforms,
+};
+
+#[derive(Drop, Clone, Debug)]
+pub struct SceneReport {
+    pub draws: usize,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub invisible_parts: usize,
+    pub double_sided_parts: usize,
+    pub blend_parts: usize,
+    pub shadow_lights: usize,
+    pub env_ibl_stated: bool,
+    pub unconsumed_attrs: Vec<String>,
+    pub near: f32,
+    pub far: f32,
+}
+
+fn euler_rows(deg: (f64, f64, f64)) -> [[f64; 3]; 3] {
+    // XYZ Euler degrees, same convention as hb_gpu
+    // scene_consume::euler_matrix / hb_render gpu_scene.
+    let r = std::f64::consts::PI / 180.0;
+    let (rx, ry, rz) = (deg.0 * r, deg.1 * r, deg.2 * r);
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+    [
+        [cz * cy, cz * sy * sx - sz * cx,
+         cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx,
+         sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+fn model_matrix(
+    translation: (f64, f64, f64),
+    rotation_deg: (f64, f64, f64),
+    scale: (f64, f64, f64),
+) -> Mat4 {
+    let rot = euler_rows(rotation_deg);
+    let s = [scale.0, scale.1, scale.2];
+    let mut m = math::identity();
+    let mut c = 0usize;
+    while c < 3 {
+        let mut r = 0usize;
+        while r < 3 {
+            m[c * 4 + r] = (rot[r][c] * s[c]) as f32;
+            r += 1;
+        }
+        c += 1;
+    }
+    m[12] = translation.0 as f32;
+    m[13] = translation.1 as f32;
+    m[14] = translation.2 as f32;
+    m
+}
+
+/// Inverse-transpose upper 3x3 (R * diag(1/scale)),
+/// column-major std140 order.
+fn normal_matrix(
+    rotation_deg: (f64, f64, f64),
+    scale: (f64, f64, f64),
+) -> [f32; 9] {
+    let rot = euler_rows(rotation_deg);
+    let inv = [1.0 / scale.0, 1.0 / scale.1, 1.0 / scale.2];
+    let mut out = [0.0f32; 9];
+    let mut c = 0usize;
+    while c < 3 {
+        let mut r = 0usize;
+        while r < 3 {
+            out[c * 3 + r] = (rot[r][c] * inv[c]) as f32;
+            r += 1;
+        }
+        c += 1;
+    }
+    out
+}
+
+fn attribute_format(
+    attr: &hb_pc_spirv::glsl_lower::InterfaceVar,
+) -> Result<u32, String> {
+    let base = match attr.ty.base {
+        Base::Float => 100u32,
+        Base::Int => 98,
+        Base::UInt => 99,
+        _ => {
+            return Err(format!(
+                "PCFAST-FAIL class=attribute '{}' base \
+                 {:?} has no vertex format",
+                attr.name, attr.ty.base
+            ));
+        }
+    };
+    match attr.ty.comps {
+        1 => Ok(base),
+        2 => Ok(base + 3),
+        3 => Ok(base + 6),
+        4 => Ok(base + 9),
+        _ => Err(format!(
+            "PCFAST-FAIL class=attribute '{}' comps {}",
+            attr.name, attr.ty.comps
+        )),
+    }
+}
+
+/// View-projection + eye + clear from the package's
+/// first view (the producer writes one main view;
+/// extra views are counted by the caller, the first
+/// is the fastpl frame, named).
+pub fn camera_face(
+    pkg: &GpuScenePackage,
+    width: u32,
+    height: u32,
+) -> Result<(Mat4, [f32; 3], [f32; 4], f32, f32), String> {
+    if pkg.views.is_empty() || pkg.cameras.is_empty() {
+        return Err(
+            "PCFAST-FAIL class=package no view/camera"
+                .to_string(),
+        );
+    }
+    let view = &pkg.views[0];
+    let cam = pkg.camera(view.camera.as_str()).ok_or_else(|| {
+        format!(
+            "PCFAST-FAIL class=package view camera '{}' \
+             missing (gate breach)",
+            view.camera
+        )
+    })?;
+    let eye = [
+        cam.at.0 as f32,
+        cam.at.1 as f32,
+        cam.at.2 as f32,
+    ];
+    let look = [
+        cam.look.0 as f32,
+        cam.look.1 as f32,
+        cam.look.2 as f32,
+    ];
+    // Bounds sphere over visible parts for near/far.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut i = 0usize;
+    while i < pkg.parts.len() {
+        let p = &pkg.parts[i];
+        if p.visible {
+            let bmin = [p.bounds_min.0, p.bounds_min.1,
+                        p.bounds_min.2];
+            let bmax = [p.bounds_max.0, p.bounds_max.1,
+                        p.bounds_max.2];
+            let mut a = 0usize;
+            while a < 3 {
+                if bmin[a] < lo[a] {
+                    lo[a] = bmin[a];
+                }
+                if bmax[a] > hi[a] {
+                    hi[a] = bmax[a];
+                }
+                a += 1;
+            }
+        }
+        i += 1;
+    }
+    let (near, far) = if lo[0].is_finite() {
+        let centre = [
+            (lo[0] + hi[0]) * 0.5,
+            (lo[1] + hi[1]) * 0.5,
+            (lo[2] + hi[2]) * 0.5,
+        ];
+        let diag = ((hi[0] - lo[0]).powi(2)
+            + (hi[1] - lo[1]).powi(2)
+            + (hi[2] - lo[2]).powi(2))
+        .sqrt();
+        let dist = ((cam.at.0 - centre[0]).powi(2)
+            + (cam.at.1 - centre[1]).powi(2)
+            + (cam.at.2 - centre[2]).powi(2))
+        .sqrt();
+        let far = (dist + diag).max(1.0);
+        let near = (far / 10000.0).max(0.001).min(far * 0.5);
+        (near as f32, far as f32)
+    } else {
+        (0.1, 1000.0)
+    };
+    let aspect = width as f32 / height as f32;
+    let proj = if cam.ortho {
+        // Registered half-height 1.0 (camera.rt).
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0 / aspect;
+        m[5] = -1.0;
+        m[10] = 1.0 / (near - far);
+        m[14] = near / (near - far);
+        m[15] = 1.0;
+        m
+    } else {
+        math::perspective_vulkan(
+            cam.fov_deg as f32, aspect, near, far,
+        )
+    };
+    let view_m = math::look_at(eye, look);
+    let vp = math::mul(&proj, &view_m);
+    let clear = [
+        view.clear_color.0 as f32,
+        view.clear_color.1 as f32,
+        view.clear_color.2 as f32,
+        1.0,
+    ];
+    Ok((vp, eye, clear, near, far))
+}
+
+/// Pack every visible part into a DrawItem under its
+/// alpha-class plan. [plan_of] maps class -> plan
+/// index in [plans].
+pub fn pack_draws(
+    pkg: &GpuScenePackage,
+    pkg_dir: &str,
+    plans: &[LitLinkPlan],
+    plan_of: &dyn Fn(AlphaClass) -> usize,
+    view_projection: Mat4,
+    eye: [f32; 3],
+    clear_rgb: [f32; 3],
+    near: f32,
+    far: f32,
+) -> Result<(Vec<DrawItem>, SceneReport), String> {
+    let mut draws: Vec<DrawItem> = Vec::new();
+    let mut report = SceneReport {
+        draws: 0,
+        vertices: 0,
+        triangles: 0,
+        invisible_parts: 0,
+        double_sided_parts: 0,
+        blend_parts: 0,
+        shadow_lights: pkg
+            .lights
+            .iter()
+            .filter(|l| l.shadow)
+            .count(),
+        env_ibl_stated: pkg.environment.env_ibl_stated(),
+        unconsumed_attrs: Vec::new(),
+        near,
+        far,
+    };
+    let mut pi = 0usize;
+    while pi < pkg.parts.len() {
+        let part = &pkg.parts[pi];
+        pi += 1;
+        if !part.visible {
+            report.invisible_parts += 1;
+            continue;
+        }
+        let material = pkg
+            .material(part.material.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "PCFAST-FAIL class=package part '{}' \
+                     material '{}' missing (gate breach)",
+                    part.name, part.material
+                )
+            })?;
+        if material.double_sided {
+            report.double_sided_parts += 1;
+        }
+        let class = AlphaClass::of(material.alpha_mode);
+        if class == AlphaClass::Blend {
+            report.blend_parts += 1;
+        }
+        let plan_index = plan_of(class);
+        let plan = &plans[plan_index];
+        let path = format!("{}/{}", pkg_dir, part.file);
+        let bytes = std::fs::read(path.as_str()).map_err(|e| {
+            format!(
+                "PCFAST-FAIL class=asset read {}: {}",
+                path, e
+            )
+        })?;
+        let mesh = parse_glb_node(
+            &bytes[..],
+            match &part.node {
+                Some(n) => Some(n.as_str()),
+                None => None,
+            },
+        )
+        .map_err(|e| {
+            format!(
+                "PCFAST-FAIL class=asset part '{}': {}",
+                part.name, e
+            )
+        })?;
+        if mesh.positions.len() != mesh.normals.len()
+            || mesh.indices.is_empty()
+            || mesh.positions.is_empty()
+        {
+            return Err(format!(
+                "PCFAST-FAIL class=asset part '{}' \
+                 positions {} normals {} indices {}",
+                part.name,
+                mesh.positions.len(),
+                mesh.normals.len(),
+                mesh.indices.len()
+            ));
+        }
+        let mut ai = 0usize;
+        while ai < mesh.unconsumed_attributes.len() {
+            let name = &mesh.unconsumed_attributes[ai];
+            if !report.unconsumed_attrs.contains(name) {
+                report.unconsumed_attrs.push(name.clone());
+            }
+            ai += 1;
+        }
+        report.vertices += mesh.positions.len();
+        report.triangles += mesh.indices.len() / 3;
+        // Attribute slots in declaration order.
+        let mut slots: Vec<(u32, u32, u32)> = Vec::new();
+        let mut stride = 0u32;
+        let mut a = 0usize;
+        while a < plan.vertex_inputs.len() {
+            let attr = &plan.vertex_inputs[a];
+            slots.push((
+                attr.location,
+                attribute_format(attr)?,
+                stride,
+            ));
+            stride += attr.ty.cols * attr.ty.comps * 4;
+            a += 1;
+        }
+        let mut vertex_bytes: Vec<u8> = Vec::new();
+        let mut v = 0usize;
+        while v < mesh.positions.len() {
+            let pos = mesh.positions[v];
+            let normal = mesh.normals[v];
+            let mut a = 0usize;
+            while a < plan.vertex_inputs.len() {
+                let attr = &plan.vertex_inputs[a];
+                let values: Vec<f32> =
+                    match attr.name.as_str() {
+                        "vertex_position" => {
+                            vec![pos[0], pos[1], pos[2], 1.0]
+                        }
+                        "vertex_normal" => {
+                            vec![normal[0], normal[1], normal[2]]
+                        }
+                        // scene_glb does not consume
+                        // TEXCOORD_0; the constant-diffuse
+                        // frontend does not sample it.
+                        // Registered in the report via
+                        // unconsumed_attrs, named here.
+                        "vertex_texCoord0" => vec![0.0, 0.0],
+                        other => {
+                            return Err(format!(
+                                "PCFAST-FAIL \
+                                 class=attribute '{}' has \
+                                 no registered package \
+                                 value; register it, never \
+                                 zero-feed silently",
+                                other
+                            ));
+                        }
+                    };
+                if values.len()
+                    != (attr.ty.cols * attr.ty.comps) as usize
+                {
+                    return Err(format!(
+                        "PCFAST-FAIL class=attribute '{}' \
+                         {} values, want {}",
+                        attr.name,
+                        values.len(),
+                        attr.ty.cols * attr.ty.comps
+                    ));
+                }
+                let mut i = 0usize;
+                while i < values.len() {
+                    vertex_bytes.extend_from_slice(
+                        &values[i].to_bits().to_le_bytes(),
+                    );
+                    i += 1;
+                }
+                a += 1;
+            }
+            v += 1;
+        }
+        // Mirrored package scale flips winding
+        // (scene_consume parity rule).
+        let mirrored = ((part.scale.0 < 0.0)
+            != (part.scale.1 < 0.0))
+            != (part.scale.2 < 0.0);
+        let mut index_bytes: Vec<u8> = Vec::new();
+        let mut t = 0usize;
+        while t + 2 < mesh.indices.len() {
+            let tri = if mirrored {
+                [mesh.indices[t], mesh.indices[t + 2],
+                 mesh.indices[t + 1]]
+            } else {
+                [mesh.indices[t], mesh.indices[t + 1],
+                 mesh.indices[t + 2]]
+            };
+            let mut k = 0usize;
+            while k < 3 {
+                index_bytes
+                    .extend_from_slice(&tri[k].to_le_bytes());
+                k += 1;
+            }
+            t += 3;
+        }
+        let model = model_matrix(
+            part.translation,
+            part.rotation_deg,
+            part.scale,
+        );
+        let uniforms = DrawUniforms {
+            pkg,
+            material,
+            view_projection,
+            model,
+            normal: normal_matrix(
+                part.rotation_deg, part.scale,
+            ),
+            eye,
+            clear_rgb,
+        };
+        let mut uniform_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            let desc = &plan.descriptors[d];
+            match desc.kind {
+                LinkedKind::UniformBuffer => {
+                    uniform_bytes.push(pack_uniform_block(
+                        &uniforms,
+                        desc.name.as_str(),
+                        desc.block_size,
+                        &desc.members[..],
+                    )?);
+                }
+                LinkedKind::CombinedSampler => {
+                    // Env atlas sampler: the shared
+                    // device clears it to the named
+                    // neutral compensation colour
+                    // (true atlas upload is a
+                    // registered residual). Any other
+                    // sampler has no generic face and
+                    // is loud, never zero-fed.
+                    if desc.name.as_str() != "scene_envAtlas"
+                        && desc.name.as_str() != "scene_skybox"
+                    {
+                        return Err(format!(
+                            "PCFAST-FAIL class=sampler \
+                             descriptor '{}' in generic \
+                             variant; no texture face \
+                             yet, refusing to zero-feed",
+                            desc.name
+                        ));
+                    }
+                    uniform_bytes.push(Vec::new());
+                }
+            }
+            d += 1;
+        }
+        draws.push(DrawItem {
+            plan_index,
+            vertex_bytes,
+            stride,
+            slots,
+            index_bytes,
+            index_count: mesh.indices.len() as u32,
+            uniform_bytes,
+        });
+    }
+    report.draws = draws.len();
+    if draws.is_empty() {
+        return Err(
+            "PCFAST-FAIL class=package no visible parts \
+             to draw"
+                .to_string(),
+        );
+    }
+    Ok((draws, report))
+}

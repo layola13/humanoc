@@ -1,0 +1,103 @@
+# PC_FAST — 通用 PlayCanvas fast 入口（任意 example 一键真出图）
+
+用户指令（2027-01-01）：之前完成的 pc demo 全部支持 pc
+fast 真出图，包括 bevy 所有例子；批量渲染丢 GitHub
+Action，本地只测特性拿几张。**pc fast / fastpl 帧非
+验收**，不进 preview/画廊/相似度台账/verify；bob
+traced 仍是唯一验收真相。本地 SwiftShader、Action
+Mesa lavapipe 均为软件 Vulkan（非真 GPU），不宣称帧率。
+
+## 入口（通用化，非逐例手写）
+
+```
+ocaml tools/humanoc.ml example <name> --fastpl [--size WxH] [--out DIR]
+ocaml tools/humanoc.ml render --project X.humanoc --fastpl [--render x.png]
+# 产物: <out>/<name>_fastpl.png + <name>_fastpl.ppm（同像素）
+# 直接跑二进制:
+ocaml tools/pc_fast_build.ml            # -> build/hb_pc_fast
+./build/hb_pc_fast --scene-package DIR/scene.json \
+    --out frame.png --ppm frame.ppm --size 854x480
+```
+
+链路（每段真执行，失败具名分类
+`PCFAST-FAIL class=package|asset|assemble|lowering|gate|link|uniform|attribute|sampler|draw|io`）：
+
+```
+main.rt / X.humanoc
+  -> Extract -> humanoc-gpu-scene/2 包 (scene.json + part GLB)
+  -> hb_pc_fast (crates/hb_pc_fast): 包解析 (hb_gpu 消费门)
+  -> hb_pc_graphics standard frontend + lit 组装
+     (按 alpha 类 opaque/mask/blend 各一变体)
+  -> hb_pc_spirv lowering (contract 门 + subset, 词相等)
+  -> hb_gpu SPIR-V gate + spirv_lit_link
+  -> hb_pc_render device 面 (lib.rt 共享) Vulkan draw
+  -> PNG + PPM + 分段计时 (program/pack/draw/total ms)
+```
+
+`--fast` 保持 bob 原生不动；`--fastpl` 后端已由旧
+hb_gpu_probe 包管线换为本 PlayCanvas lit 路径（probe
+仍可经 `gpu` 命令到达）。无 ICD/设备 exit 3 大声
+BLOCKED，不回退 bob、不出假帧；用法错误 exit 2。
+
+## 包 -> PlayCanvas 映射（具名，非逐例调参）
+
+- 灯：sun->DIRECTIONAL 颜色 `srgb_lin(color)*power/pi`；
+  point->OMNI、spot->SPOT、area->SPOT 宽锥站位（RECT
+  LTC lowering 仍 blocked，见 PC_RENDER.md），punctual
+  颜色 `srgb_lin(color)*power/(4pi^2)/16`（PC
+  getFalloffInvSquared 的 16/(d^2+1) 对包校准
+  power/(4pi^2)/(d^2+size^2)），area 乘 rect 校准
+  3.9（package_shader 同源）；radius=声明 range，
+  未声明 1e4（window~1，登记近似）。
+- 材质：baseColor sRGB->linear diffuse；gloss=
+  1-roughness（未声明 roughness 0.6 / metallic 0，
+  WEBGPU.md 登记缺省，不把 null 当 0 画黑）；
+  metalness_tint 必开（否则 frontend metalness 常数
+  1 杀 diffuse，实测定位）。
+- 环境：ENVATLAS reflection/ambient 走共享 device
+  的 cleared-neutral sampler（具名补偿，同 welcome
+  A/B 面），skyboxIntensity=envIntensity（useEnv=
+  false 时 0）；background*strength -> constant
+  ambient；fogSigma>0 -> FOG=EXP2 density=sigma
+  （bob exp(-sigma*d) vs PC exp(-(density*d)^2)，
+  具名近似，无体积光束）；exposure stops ->
+  exp2(stops)*EXPOSURE_TRIM（hdr_present 校准），
+  TONEMAP=ACES/GAMMA=SRGB。
+- 相机：包 view/camera 原样；near/far 包内无，由
+  相机到 parts bounds 球距离派生并打印；ortho
+  half-height 1.0 登记值（hb_gpu camera.rt）。
+- 几何：part GLB 真资产（scene_glb，node TRS 烘焙），
+  包 TRS 作 model 矩阵 T*R(euler XYZ)*S，法线逆转置，
+  镜像 scale 翻 winding；invisible part 跳过计数。
+
+## 本地特性抽测（2027-01-01，SwiftShader 854x480）
+
+| 例 | 结果 |
+|---|---|
+| bevy 3d_scene | pass draws=2 covered=62.5% mean_rgb=[75,72,69] distinct=5 total~0.9-1.2s |
+| pc playcanvas_hdr | pass draws=52 verts=93463 covered=37.9% mean_rgb=[84,87,96] distinct=6 total=818ms（贴图面缺失，平涂材质） |
+| bevy animated_mesh | pass 出图 draws=2 mean_rgb=[6,8,5] distinct=10（Fox 剪影真几何，贴图/材质面缺失偏暗） |
+| bevy volumetric_fog | pass draws=1 covered=99.8% mean_rgb=[143,140,130] distinct=29 |
+| pc playcanvas_welcome | **fail class=package**：gpu-scene-export 拒 rig/clips（无包面），未出图、不冒充 |
+
+全量 pass/fail/blocked 清单以 Action census 为准
+（tools/pc_fast_census.ml + pc-fast-census.yml，
+16 分片、lavapipe ICD 钉版、std .rti 缓存复用、
+playcanvas 分支相关路径 push 或 workflow_dispatch
+触发；见 docs/PC_FAST_CENSUS.md）。
+
+## 残余（登记，不假修）
+
+- 包导出拒绝面是当前最大 blocked 类：rig/clips、
+  emissive/贴图通道、camera aperture 等无 Extract
+  包面的例在导出段大声拒（welcome/dof/shafts 等），
+  通用入口不绕过、不拿 bind pose 冒充。
+- 贴图：包材质只有 baseColor，diffuse/emissive
+  texture 不消费（TEXCOORD 未消费计数登记），
+  hdr/animated_mesh 等平涂偏暗。
+- env atlas 真字节未上传（cleared-neutral 补偿）；
+  阴影未执行（shadow 灯计数）；blend pipeline
+  状态未开（opacity uniform 已喂）；double-sided
+  仍 BACK cull（计数）；post/bloom/planar 未执行。
+- 亮度校准为包校准常数直译，未逐例对 bob 调参；
+  帧与 bob 的差异如实存在，不报相似度。

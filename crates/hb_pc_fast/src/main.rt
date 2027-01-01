@@ -1,0 +1,382 @@
+// hb_pc_fast — generic PlayCanvas fast renderer
+// (pc-fast line, 2027-01-01; docs/PC_FAST.md).
+//
+//   hb_pc_fast --scene-package DIR/scene.json \
+//       --out FRAME.png [--ppm FRAME.ppm] \
+//       [--size WxH]
+//
+// Any example (PlayCanvas demo or Bevy example) that
+// exports a humanoc-gpu-scene/2 package renders here
+// through the real PlayCanvas path: hb_pc_graphics
+// standard-frontend lit assembly -> hb_pc_spirv
+// lowering -> hb_gpu SPIR-V gate/link -> hb_gpu
+// Vulkan draw (SwiftShader/lavapipe CPU Vulkan where
+// that is the ICD; device name printed, never
+// claimed as a real GPU). This is the --fastpl
+// backend behind tools/humanoc.ml; --fast stays bob
+// native. The frame is NOT acceptance evidence: bob
+// traced remains the sole acceptance truth and the
+// frame enters no preview/gallery/similarity/verify.
+//
+// Exit: 0 frame written (PNG + optional PPM);
+// 3 BLOCKED no Vulkan ICD/device (loud, no frame,
+// no bob fallback); 2 usage; 1 failure with a
+// PCFAST-FAIL class=<package|asset|assemble|
+// lowering|gate|link|uniform|attribute|sampler|
+// draw|io> line for census classification.
+// Phase timings (assemble+lower / pack / draw /
+// total ms) print on the ok line.
+
+mod program;
+mod scene;
+
+use hb_gpu::scene_package::parse_gpu_scene_json;
+use hb_pc_render::device::{render, RenderOutcome};
+use hb_pc_render::png::encode_rgba_png;
+
+use program::{build_program, AlphaClass};
+use scene::{camera_face, pack_draws};
+
+fn fail(code: u8, msg: String) -> ! {
+    eprintln!("hb_pc_fast: {}", msg);
+    std::process::exit(code as i32);
+}
+
+fn parse_size(v: &str) -> Option<(u32, u32)> {
+    let mut parts = v.split('x');
+    let w = parts.next()?.parse::<u32>().ok()?;
+    let h = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some()
+        || w == 0
+        || h == 0
+        || w > 8192
+        || h > 8192
+    {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn write_out(path: &str, bytes: &[u8]) {
+    if let Some(parent) =
+        std::path::Path::new(path).parent()
+    {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) =
+                std::fs::create_dir_all(parent)
+            {
+                fail(
+                    1,
+                    format!(
+                        "PCFAST-FAIL class=io create {}: {}",
+                        parent.display(),
+                        e
+                    ),
+                );
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(path, bytes) {
+        fail(
+            1,
+            format!(
+                "PCFAST-FAIL class=io write {}: {}",
+                path, e
+            ),
+        );
+    }
+}
+
+fn ppm_bytes(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = format!("P6\n{} {}\n255\n", width, height)
+        .into_bytes();
+    let mut i = 0usize;
+    while i + 3 < rgba.len() {
+        out.push(rgba[i]);
+        out.push(rgba[i + 1]);
+        out.push(rgba[i + 2]);
+        i += 4;
+    }
+    out
+}
+
+fn main() {
+    let t_total = std::time::Instant::now();
+    let args: Vec<String> = std::env::args().collect();
+    let mut package = String::new();
+    let mut out = String::new();
+    let mut ppm = String::new();
+    let mut width = 854u32;
+    let mut height = 480u32;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scene-package" if i + 1 < args.len() => {
+                package = args[i + 1].clone();
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out = args[i + 1].clone();
+                i += 2;
+            }
+            "--ppm" if i + 1 < args.len() => {
+                ppm = args[i + 1].clone();
+                i += 2;
+            }
+            "--size" if i + 1 < args.len() => {
+                match parse_size(args[i + 1].as_str()) {
+                    Some((w, h)) => {
+                        width = w;
+                        height = h;
+                    }
+                    None => fail(
+                        2,
+                        format!(
+                            "--size must be WxH: {}",
+                            args[i + 1]
+                        ),
+                    ),
+                }
+                i += 2;
+            }
+            other => fail(
+                2,
+                format!(
+                    "unknown argument '{}' (usage: \
+                     hb_pc_fast --scene-package \
+                     scene.json --out FRAME.png \
+                     [--ppm FRAME.ppm] [--size WxH])",
+                    other
+                ),
+            ),
+        }
+    }
+    if package.is_empty() || out.is_empty() {
+        fail(
+            2,
+            "--scene-package and --out are required"
+                .to_string(),
+        );
+    }
+    let text = match std::fs::read_to_string(package.as_str()) {
+        Ok(t) => t,
+        Err(e) => fail(
+            1,
+            format!(
+                "PCFAST-FAIL class=package read {}: {}",
+                package, e
+            ),
+        ),
+    };
+    let pkg = match parse_gpu_scene_json(text.as_str()) {
+        Ok(p) => p,
+        Err(e) => fail(
+            1,
+            format!("PCFAST-FAIL class=package {}", e),
+        ),
+    };
+    let pkg_dir = match std::path::Path::new(package.as_str())
+        .parent()
+    {
+        Some(p) if !p.as_os_str().is_empty() => {
+            p.to_string_lossy().to_string()
+        }
+        _ => String::from("."),
+    };
+    println!(
+        "pcfast package {}: parts={} materials={} \
+         lights={} cameras={} views={} frame_id={}",
+        package,
+        pkg.parts.len(),
+        pkg.materials.len(),
+        pkg.lights.len(),
+        pkg.cameras.len(),
+        pkg.views.len(),
+        pkg.frame_id
+    );
+    // One lit program per alpha class actually used.
+    let t_program = std::time::Instant::now();
+    let mut classes: Vec<AlphaClass> = Vec::new();
+    let mut pi = 0usize;
+    while pi < pkg.parts.len() {
+        let part = &pkg.parts[pi];
+        pi += 1;
+        if !part.visible {
+            continue;
+        }
+        if let Some(m) = pkg.material(part.material.as_str()) {
+            let class = AlphaClass::of(m.alpha_mode);
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+    }
+    if classes.is_empty() {
+        fail(
+            1,
+            "PCFAST-FAIL class=package no visible parts"
+                .to_string(),
+        );
+    }
+    let mut plans = Vec::new();
+    let mut ci = 0usize;
+    while ci < classes.len() {
+        match build_program(&pkg, classes[ci]) {
+            Ok(plan) => plans.push(plan),
+            Err(e) => fail(1, e),
+        }
+        ci += 1;
+    }
+    let program_ms = t_program.elapsed().as_millis();
+    let (vp, eye, clear, near, far) =
+        match camera_face(&pkg, width, height) {
+            Ok(v) => v,
+            Err(e) => fail(1, e),
+        };
+    let plan_of = |class: AlphaClass| -> usize {
+        let mut k = 0usize;
+        while k < classes.len() {
+            if classes[k] == class {
+                return k;
+            }
+            k += 1;
+        }
+        0
+    };
+    let t_pack = std::time::Instant::now();
+    let (draws, report) = match pack_draws(
+        &pkg,
+        pkg_dir.as_str(),
+        &plans[..],
+        &plan_of,
+        vp,
+        eye,
+        [clear[0], clear[1], clear[2]],
+        near,
+        far,
+    ) {
+        Ok(v) => v,
+        Err(e) => fail(1, e),
+    };
+    let pack_ms = t_pack.elapsed().as_millis();
+    println!(
+        "pcfast scene: draws={} verts={} tris={} \
+         invisible={} double_sided={} blend={} \
+         shadow_lights={} (shadows not executed) \
+         env_ibl_stated={} (env not sampled) \
+         unconsumed_attrs={:?} near={:.4} far={:.2}",
+        report.draws,
+        report.vertices,
+        report.triangles,
+        report.invisible_parts,
+        report.double_sided_parts,
+        report.blend_parts,
+        report.shadow_lights,
+        report.env_ibl_stated,
+        report.unconsumed_attrs,
+        report.near,
+        report.far
+    );
+    let t_draw = std::time::Instant::now();
+    let frame = match render(
+        &plans[..],
+        &draws[..],
+        width,
+        height,
+        clear,
+        None,
+    ) {
+        RenderOutcome::Ok(f) => f,
+        RenderOutcome::Blocked(r) => {
+            eprintln!(
+                "hb_pc_fast: BLOCKED {} (no ICD/device; \
+                 no frame, no bob fallback)",
+                r
+            );
+            std::process::exit(3);
+        }
+        RenderOutcome::Err(r) => fail(
+            1,
+            format!("PCFAST-FAIL class=draw {}", r),
+        ),
+    };
+    let draw_ms = t_draw.elapsed().as_millis();
+    // Pixel stats: coverage vs clear, mean, distinct.
+    let clear_byte = |v: f32| (v * 255.0 + 0.5) as u8;
+    let clear_px = [
+        clear_byte(clear[0]),
+        clear_byte(clear[1]),
+        clear_byte(clear[2]),
+    ];
+    let count = (width as usize) * (height as usize);
+    let mut covered = 0usize;
+    let mut sum = [0u64; 3];
+    let mut buckets = vec![false; 4096];
+    let mut px = 0usize;
+    while px < count {
+        let r = frame.pixels[px * 4];
+        let g = frame.pixels[px * 4 + 1];
+        let b = frame.pixels[px * 4 + 2];
+        if [r, g, b] != clear_px {
+            covered += 1;
+        }
+        sum[0] += r as u64;
+        sum[1] += g as u64;
+        sum[2] += b as u64;
+        buckets[(((r >> 4) as usize) << 8)
+            | (((g >> 4) as usize) << 4)
+            | ((b >> 4) as usize)] = true;
+        px += 1;
+    }
+    let distinct = buckets.iter().filter(|b| **b).count();
+    if covered == 0 {
+        fail(
+            1,
+            "PCFAST-FAIL class=draw frame is all clear \
+             colour; draw did not rasterize"
+                .to_string(),
+        );
+    }
+    let png = match encode_rgba_png(
+        width,
+        height,
+        &frame.pixels[..],
+    ) {
+        Ok(b) => b,
+        Err(e) => fail(
+            1,
+            format!("PCFAST-FAIL class=io png: {}", e),
+        ),
+    };
+    write_out(out.as_str(), &png[..]);
+    if !ppm.is_empty() {
+        let bytes = ppm_bytes(width, height, &frame.pixels[..]);
+        write_out(ppm.as_str(), &bytes[..]);
+    }
+    println!(
+        "pcfast ok: {} {}x{} on {} (device_type {} \
+         api={:#x}) draws={} covered={}/{} ({:.1}%) \
+         mean_rgb=[{},{},{}] distinct={} \
+         timing_ms program={} pack={} draw={} total={}; \
+         NOT acceptance evidence (bob traced is the \
+         sole acceptance truth)",
+        out,
+        width,
+        height,
+        frame.device_name,
+        frame.device_type,
+        frame.api_version,
+        report.draws,
+        covered,
+        count,
+        covered as f64 * 100.0 / count as f64,
+        sum[0] / count as u64,
+        sum[1] / count as u64,
+        sum[2] / count as u64,
+        distinct,
+        program_ms,
+        pack_ms,
+        draw_ms,
+        t_total.elapsed().as_millis()
+    );
+}
