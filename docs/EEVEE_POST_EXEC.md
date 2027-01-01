@@ -816,9 +816,85 @@ build/。负向探针：zero/wrong-sign/Karis-off
 产物缺失 loud（既有）。残余：feed 仍是
 velocity-warped（渲染器重渲染多帧 color +
 jittered color BLOCKED）、float velocity/depth
-dump 未有（8bit 饱和尾巴 16.79%）、scene-linear
+dump 未有（8bit 饱和尾巴 16.79%，下节已接
+float 通道 + 解析重建）、scene-linear
 HDR 输入仍 analytic 重建标注（renderer HDR
 dump BLOCKED，他线生产方）、真 GPU 帧率未验。
+
+## Float velocity/depth 通道真执行（2027-01-01）
+
+基线复现（改前同树）：selftest 227、GPU checks
+178/178 draws 332、bloom glow 0.015476、deep TAA
+mae_vs_traced true 0.001153 / zero 0.002264 /
+wrong-sign 0.002075、饱和尾巴 55510px =
+16.79% covered、8bit mean (-5.350,+2.264) 对
+生产方 float mean (-5.473,+2.264) 偏差 +0.123。
+
+落地 `velocity_float`（CPU+GPU 共用）+
+`gpu_velocity_float`（welcome 接线）：
+
+- HBVF v1 float 产物契约：头（magic/version/w/h）
+  + 每像素 RGBA16F texel（mx, my, prev_depth01,
+  covered 0/1），与 GPU 上传布局同形。half 范围
+  ±65504，通道内不再有 ±8px 饱和；量化 vel
+  ulp@8px 0.0039（8bit 步长 0.0627）、depth01
+  ulp ~0.0005（8bit 0.0039）。解码 loud 校验：
+  坏 magic/version/尺寸、截断/尾随、非有限
+  texel、covered 非 0/1、depth01 越界全失败。
+- 饱和尾巴解析重建（生产方 float dump 仍
+  BLOCKED，他线）：静态几何 motion 为 prev-cam
+  重投影 m=(-f*sx/z, +f*sy/z)，sx/sy 从生产方
+  stats 文本解析（声明参数，非拟合常数），
+  mx/my=-sx/sy 精确。welcome 饱和 px 全为
+  x-only（my 未饱和），逐像素门：另一分量未
+  饱和、重建值同号且幅值更大、my 隐含深度
+  z=f*sy/my 与 prev_depth01 差 ≤0.01（实测
+  最大 0.0031）；不过门保持截断并计数 skipped。
+  这是 analytic 重建、非生产方 float attachment，
+  报告逐行标注。
+- welcome 全链改吃 float feed：8bit 解码 →
+  重建 → HBVF 写 build/（3279376 bytes）→
+  解码回 float buffers 供 warped feed / deep
+  TAA / Karis glow / GPU 上传；8bit buffers 只
+  留作旧臂对照。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+饱和 legacy 55510（16.79%）→ float 0，
+reconstructed 55510 skipped 0，
+mean_correction 0.992px max 1.804px，HBVF
+roundtrip vel_err 0.003830px depth_err
+0.000191。mean (-5.350,+2.264) →
+(-5.516,+2.264)，对生产方 float -5.473 偏差
++0.123 → -0.043；mean_abs 5.810 → 5.963 对
+5.923 偏差 -0.113 → +0.040；max_abs 8.909 →
+10.560 对生产方 10.267（过冲 +0.29，object
+段残余登记：重建按静态比值，object-moving
+px 的 delta 不在比值内）。门收紧：float mean/
+mean_abs 对生产方 <0.08 且严格优于 8bit 臂。
+旧臂对照：同 feed legacy 8bit TAA
+mae_vs_traced 0.001236 = float 臂 0.001236，
+float-vs-legacy final MAE 0.000257、最老帧
+warp MAE 0.001024（通道真活）；deep TAA
+mae_vs_traced 0.001153 → 0.001236 小幅变差
+如实登记——feed 是 velocity-warped 合成帧，
+真速度更大即旧帧更远，该指标不奖励速度
+精度；zero 0.002264 / wrong-sign 0.002075
+对照不变，true 仍胜约 45%。bloom 非零门
+保留：glow 0.015476 不变、chain temporal
+glow 0.015936（末帧 0.016483）、合成 delta
+0.002929 / halo 23283、intensity0 精确 0。
+selftest 227 → 232（half 位型、超 8bit clip
+roundtrip 饱和消除对 8bit 臂误差 >2px、
+重建恢复、wrong-sign/zero shift/深度不一致
+负向门、坏产物 loud、shift 解析），GPU
+checks 178 → 181/181 draws 332，坏 ICD
+exit3 BLOCKED 无帧。残余：生产方 float
+velocity/depth dump 仍 BLOCKED（落地后只换
+legacy 解码+重建，HBVF 通道与下游不变）；
+重建 object 段残余（上）；feed 仍
+velocity-warped 非渲染器重渲多帧；scene-
+linear HDR 仍 analytic 重建标注；真 GPU
+帧率未验。帧只进 build/，bob traced 唯一验收。
 
 ## Blocked（未假装完成）
 
@@ -865,5 +941,7 @@ dump BLOCKED，他线生产方）、真 GPU 帧率未验。
   Blender OCIO Filmic 精确 LUT/look 配置面未做；
   temporal bloom 已真执行且 welcome 已接真
   velocity + velocity-warped 多帧 feed（上节），
-  残余渲染器重渲染多帧 color + float velocity
-  dump（8bit 饱和尾巴 16.79%）。
+  float velocity/depth 通道已真执行（上节，
+  饱和尾巴解析重建 + RGBA16F feed），残余
+  渲染器重渲染多帧 color + 生产方 float
+  velocity/depth dump（他线）。

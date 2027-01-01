@@ -1,0 +1,666 @@
+// Float velocity/depth channel (line6): the RGBA16F
+// replacement for the 8-bit motion evidence encoding
+// (velocity_artifact). Two pieces, honestly split:
+//
+// 1. Float artifact contract "HBVF" v1: header
+//    (magic, version, w, h as u32 LE) + one RGBA16F
+//    texel per pixel (mx, my, prev_depth01, covered
+//    0/1) in the exact half-float layout the GPU
+//    temporal passes upload. Half range is +-65504,
+//    so a velocity/depth field carried in this
+//    channel cannot saturate at the 8-bit +-8px clip
+//    and quantizes at half ulp (0.0039px at 8px vs
+//    the 8-bit 0.0627px step; depth01 ulp ~0.0005
+//    vs 0.0039). Decode validates loudly: bad magic/
+//    version/size, truncated/trailing bytes,
+//    non-finite texels, covered flag not exactly
+//    0/1, prev_depth01 outside [0,1] all fail, never
+//    a silent reinterpretation. saturated_px in the
+//    decoded buffers counts covered px at the half
+//    clip bound, i.e. truly clipped by this channel.
+//
+// 2. Saturated-tail reconstruction for the legacy
+//    8-bit source that still exists today (producer
+//    float dump BLOCKED, other line): for static
+//    geometry the producer motion is prev-camera
+//    reprojection only, m = (-f*sx/z, +f*sy/z) with
+//    the declared prev-cam shift s parsed from the
+//    producer stats text, so mx/my = -sx/sy exactly
+//    and a clipped mx is recoverable from the
+//    unclipped my (welcome: every saturated px is
+//    x-only, my in [3.2, 4.2]). Reconstruction is
+//    gated per pixel, never blanket: the other
+//    component must be unclipped, the recovered
+//    value must agree in sign with the clipped one
+//    and exceed it in magnitude, and the depth
+//    implied by the unclipped component
+//    (z = f*sy/my) must match the artifact
+//    prev_depth01 within tolerance -- object-moving
+//    px whose prev depth disagrees keep the clipped
+//    value and are counted skipped. This is analytic
+//    reconstruction from declared producer
+//    parameters, labelled as such in every report;
+//    it is not the producer float attachment, and
+//    the object-motion segment residual (recovered
+//    mean still biased vs producer float stats) is
+//    measured and registered, not hidden. When the
+//    producer float dump lands it replaces only the
+//    legacy decode + reconstruction; the HBVF
+//    channel and downstream feed stay.
+//
+// Eevee GPL nothing copied. Frames build/ only;
+// bob traced sole acceptance.
+
+use crate::gbuffer_artifact::{
+    GBUFFER_FAR, GBUFFER_FOCAL_PX, GBUFFER_H,
+    GBUFFER_NEAR, GBUFFER_W,
+};
+use crate::params::{post_err, PostResult};
+use crate::velocity_artifact::{
+    decode_velocity_byte, encode_velocity_byte,
+    VelocityBuffers,
+};
+
+pub const FLOAT_VELOCITY_NAME: &'static str =
+    "welcome-post-velocity-float.hbvf";
+const HBVF_MAGIC: [u8; 4] = [b'H', b'B', b'V', b'F'];
+const HBVF_VERSION: u32 = 1;
+/// Half-float finite max: the channel clip bound.
+pub const HALF_MAX: f64 = 65504.0;
+/// Depth-consistency tolerance for reconstruction,
+/// depth01 units (8-bit B step 0.0039; welcome
+/// saturated px measured max disagreement 0.0031).
+pub const RECON_DEPTH_TOL: f64 = 0.01;
+
+// ---- half float (own copy: gpu_pass is GPU-root
+// ---- only, this module also builds in CPU crate)
+
+pub fn f32_to_half_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00
+            | if frac != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 112;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let mut half = (m >> shift) as u16;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway
+            || (rem == halfway && half & 1 == 1)
+        {
+            half += 1;
+        }
+        return sign | half;
+    }
+    let mut half =
+        sign | ((e as u16) << 10) | ((frac >> 13) as u16);
+    let rem = frac & 0x1fff;
+    if rem > 0x1000
+        || (rem == 0x1000 && half & 1 == 1)
+    {
+        half += 1;
+    }
+    half
+}
+
+pub fn half_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    if exp == 31 {
+        return f32::from_bits(
+            sign | 0x7f80_0000 | (frac << 13));
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e: i32 = -14;
+        let mut f = frac;
+        while f & 0x400 == 0 {
+            f <<= 1;
+            e -= 1;
+        }
+        f &= 0x3ff;
+        return f32::from_bits(
+            sign | (((e + 127) as u32) << 23)
+                | (f << 13));
+    }
+    f32::from_bits(
+        sign | ((exp + 112) << 23) | (frac << 13))
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+fn read_u32_le(b: &[u8], at: usize) -> u32 {
+    b[at] as u32
+        | ((b[at + 1] as u32) << 8)
+        | ((b[at + 2] as u32) << 16)
+        | ((b[at + 3] as u32) << 24)
+}
+
+fn push_half_le(out: &mut Vec<u8>, v: f64) {
+    let h = f32_to_half_bits(v as f32);
+    out.push((h & 0xff) as u8);
+    out.push(((h >> 8) & 0xff) as u8);
+}
+
+fn read_half_le(b: &[u8], at: usize) -> f64 {
+    let h = b[at] as u16 | ((b[at + 1] as u16) << 8);
+    half_bits_to_f32(h) as f64
+}
+
+/// Recompute the summary stats of a buffer set in
+/// place (coverage/mean/mean_abs/max_abs/saturated
+/// at the half clip bound). Shared by decode and
+/// reconstruction so stats always describe the
+/// buffers actually fed downstream.
+fn refresh_stats(vb: &mut VelocityBuffers) {
+    let n = vb.velocity.len().max(1) as f64;
+    let mut cov = 0u64;
+    let mut saturated = 0u64;
+    let mut sum = [0.0f64; 2];
+    let mut sum_abs = 0.0f64;
+    let mut max_abs = 0.0f64;
+    let mut i = 0usize;
+    while i < vb.velocity.len() {
+        if vb.covered[i] {
+            let m = vb.velocity[i];
+            cov += 1;
+            if m[0].abs() >= HALF_MAX
+                || m[1].abs() >= HALF_MAX
+            {
+                saturated += 1;
+            }
+            sum[0] += m[0];
+            sum[1] += m[1];
+            let a = (m[0] * m[0] + m[1] * m[1]).sqrt();
+            sum_abs += a;
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        i += 1;
+    }
+    let covf = cov.max(1) as f64;
+    vb.coverage = cov as f64 / n;
+    vb.saturated_px = saturated;
+    vb.mean_velocity_covered = [sum[0] / covf, sum[1] / covf];
+    vb.mean_abs_covered = sum_abs / covf;
+    vb.max_abs_covered = max_abs;
+}
+
+/// Encode buffers as an HBVF float artifact: header
+/// + RGBA16F texels (mx, my, prev_depth01, covered).
+pub fn encode_float_velocity(
+    vb: &VelocityBuffers,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut k = 0usize;
+    while k < 4 {
+        out.push(HBVF_MAGIC[k]);
+        k += 1;
+    }
+    push_u32_le(&mut out, HBVF_VERSION);
+    push_u32_le(&mut out, vb.width);
+    push_u32_le(&mut out, vb.height);
+    let mut i = 0usize;
+    while i < vb.velocity.len() {
+        push_half_le(&mut out, vb.velocity[i][0]);
+        push_half_le(&mut out, vb.velocity[i][1]);
+        push_half_le(&mut out, vb.prev_depth01[i]);
+        push_half_le(
+            &mut out,
+            if vb.covered[i] { 1.0 } else { 0.0 });
+        i += 1;
+    }
+    out
+}
+
+/// Decode an HBVF float artifact. Exactly the
+/// contract size; any deviation is loud.
+pub fn decode_float_velocity(
+    bytes: &[u8],
+) -> Result<VelocityBuffers, String> {
+    if bytes.len() < 16
+        || bytes[0] != HBVF_MAGIC[0]
+        || bytes[1] != HBVF_MAGIC[1]
+        || bytes[2] != HBVF_MAGIC[2]
+        || bytes[3] != HBVF_MAGIC[3]
+    {
+        return Err(String::from(
+            "float velocity artifact: bad magic"));
+    }
+    let version = read_u32_le(bytes, 4);
+    let w = read_u32_le(bytes, 8);
+    let h = read_u32_le(bytes, 12);
+    if version != HBVF_VERSION {
+        return Err(format!(
+            "float velocity artifact: version {}, \
+             want {}", version, HBVF_VERSION));
+    }
+    if w != GBUFFER_W || h != GBUFFER_H {
+        return Err(format!(
+            "float velocity artifact: size {}x{}, \
+             want {}x{} contract",
+            w, h, GBUFFER_W, GBUFFER_H));
+    }
+    let n = (GBUFFER_W * GBUFFER_H) as usize;
+    if bytes.len() != 16 + n * 8 {
+        return Err(format!(
+            "float velocity artifact: {} bytes, want \
+             {} (truncated/trailing loud)",
+            bytes.len(), 16 + n * 8));
+    }
+    let mut velocity: Vec<[f64; 2]> = Vec::new();
+    let mut prev_depth01: Vec<f64> = Vec::new();
+    let mut covered: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let at = 16 + i * 8;
+        let mx = read_half_le(bytes, at);
+        let my = read_half_le(bytes, at + 2);
+        let d01 = read_half_le(bytes, at + 4);
+        let cov = read_half_le(bytes, at + 6);
+        if !mx.is_finite()
+            || !my.is_finite()
+            || !d01.is_finite()
+            || !cov.is_finite()
+        {
+            return Err(format!(
+                "float velocity artifact: non-finite \
+                 texel at px {}", i));
+        }
+        if cov != 0.0 && cov != 1.0 {
+            return Err(format!(
+                "float velocity artifact: covered \
+                 flag {} at px {}, want 0/1", cov, i));
+        }
+        if d01 < 0.0 || d01 > 1.0 {
+            return Err(format!(
+                "float velocity artifact: \
+                 prev_depth01 {} at px {} outside \
+                 [0,1]", d01, i));
+        }
+        velocity.push([mx, my]);
+        prev_depth01.push(d01);
+        covered.push(cov == 1.0);
+        i += 1;
+    }
+    let mut vb = VelocityBuffers {
+        width: GBUFFER_W,
+        height: GBUFFER_H,
+        velocity,
+        prev_depth01,
+        covered,
+        coverage: 0.0,
+        saturated_px: 0,
+        mean_velocity_covered: [0.0, 0.0],
+        mean_abs_covered: 0.0,
+        max_abs_covered: 0.0,
+    };
+    refresh_stats(&mut vb);
+    Ok(vb)
+}
+
+/// Declared prev-camera shift (sx, sy) parsed from
+/// the producer stats motion line, e.g.
+/// "motion loc5 (prev-cam shift [0.030,0.012,0.000]
+/// + ...". Provenance, not a fitted constant: no
+/// parse, no reconstruction.
+pub fn parse_prev_cam_shift(
+    text: &str,
+) -> Option<[f64; 2]> {
+    let key = "prev-cam shift [";
+    let start = text.find(key)? + key.len();
+    let rest = &text[start..];
+    let comma = rest.find(',')?;
+    let sx: f64 = rest[..comma].parse().ok()?;
+    let rest2 = &rest[comma + 1..];
+    let comma2 = rest2.find(',')?;
+    let sy: f64 = rest2[..comma2].parse().ok()?;
+    Some([sx, sy])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReconStats {
+    /// Saturated px recovered from the unclipped
+    /// component.
+    pub reconstructed_px: u64,
+    /// Saturated px kept clipped (gate failed:
+    /// both components clipped, sign/magnitude
+    /// disagreement, or depth inconsistency).
+    pub skipped_px: u64,
+    /// Mean |recovered - clipped| over recovered px.
+    pub mean_correction_px: f64,
+    pub max_correction_px: f64,
+}
+
+/// Recover the 8-bit saturated tail analytically
+/// (see module header): static-geometry motion
+/// obeys mx/my = -sx/sy for the declared prev-cam
+/// shift. Mutates velocity in place, refreshes
+/// stats, returns what was done. Zero/degenerate
+/// shift recovers nothing (counted skipped), never
+/// a guessed ratio.
+pub fn reconstruct_saturated(
+    vb: &mut VelocityBuffers,
+    shift: [f64; 2],
+) -> ReconStats {
+    let (sx, sy) = (shift[0], shift[1]);
+    let clip = 8.0f64;
+    let mut recon = 0u64;
+    let mut skipped = 0u64;
+    let mut corr_sum = 0.0f64;
+    let mut corr_max = 0.0f64;
+    let mut i = 0usize;
+    while i < vb.velocity.len() {
+        if vb.covered[i] {
+            let m = vb.velocity[i];
+            let x_clipped = m[0].abs() >= clip - 1.0e-9;
+            let y_clipped = m[1].abs() >= clip - 1.0e-9;
+            if x_clipped || y_clipped {
+                // Recover the clipped component from
+                // the unclipped one; depth implied by
+                // the unclipped component must match
+                // prev_depth01 (static geometry:
+                // my = f*sy/z, mx = -f*sx/z).
+                let recovered: Option<[f64; 2]> =
+                    if x_clipped && !y_clipped
+                        && sy.abs() > 1.0e-12
+                        && m[1].abs() > 1.0e-9
+                    {
+                        let rx = -(sx / sy) * m[1];
+                        let z = GBUFFER_FOCAL_PX * sy
+                            / m[1];
+                        let pred = (z - GBUFFER_NEAR)
+                            / (GBUFFER_FAR
+                                - GBUFFER_NEAR);
+                        if rx * m[0] > 0.0
+                            && rx.abs() > m[0].abs()
+                            && z > 0.0
+                            && (pred - vb.prev_depth01[i])
+                                .abs()
+                                <= RECON_DEPTH_TOL
+                        {
+                            Some([rx, m[1]])
+                        } else {
+                            None
+                        }
+                    } else if y_clipped && !x_clipped
+                        && sx.abs() > 1.0e-12
+                        && m[0].abs() > 1.0e-9
+                    {
+                        let ry = -(sy / sx) * m[0];
+                        let z = -GBUFFER_FOCAL_PX * sx
+                            / m[0];
+                        let pred = (z - GBUFFER_NEAR)
+                            / (GBUFFER_FAR
+                                - GBUFFER_NEAR);
+                        if ry * m[1] > 0.0
+                            && ry.abs() > m[1].abs()
+                            && z > 0.0
+                            && (pred - vb.prev_depth01[i])
+                                .abs()
+                                <= RECON_DEPTH_TOL
+                        {
+                            Some([m[0], ry])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                match recovered {
+                    Some(r) => {
+                        let c = (r[0] - m[0]).abs()
+                            .max((r[1] - m[1]).abs());
+                        corr_sum += c;
+                        if c > corr_max {
+                            corr_max = c;
+                        }
+                        vb.velocity[i] = r;
+                        recon += 1;
+                    }
+                    None => {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    refresh_stats(vb);
+    ReconStats {
+        reconstructed_px: recon,
+        skipped_px: skipped,
+        mean_correction_px: if recon > 0 {
+            corr_sum / recon as f64
+        } else {
+            0.0
+        },
+        max_correction_px: corr_max,
+    }
+}
+
+/// Analytic checks (into selftest): half bit
+/// patterns, float roundtrip beyond the 8-bit clip
+/// (saturation eliminated in-channel, measured
+/// against the 8-bit arm on the same synthetic
+/// field), reconstruction recovery + gates
+/// (wrong-sign shift, zero shift, depth-
+/// inconsistent px all recover nothing), loud
+/// bad artifact forms, shift parse.
+pub fn run_velocity_float_checks() -> PostResult<usize> {
+    let check = |cond: bool, msg: &'static str|
+        -> PostResult<usize> {
+        if cond { Ok(1) } else { Err(post_err(msg)) }
+    };
+    let mut n = 0usize;
+    // Known half patterns: 1.0=0x3c00, -2.0=0xc000,
+    // 65504=0x7bff, subnormal min 0x0001 ~ 6e-8.
+    n += check(
+        f32_to_half_bits(1.0) == 0x3c00
+            && f32_to_half_bits(-2.0) == 0xc000
+            && f32_to_half_bits(65504.0) == 0x7bff
+            && (half_bits_to_f32(0x3c00) - 1.0).abs()
+                < 1.0e-9
+            && half_bits_to_f32(0x0001) > 0.0
+            && half_bits_to_f32(0x0001) < 1.0e-6
+            && (half_bits_to_f32(
+                f32_to_half_bits(-10.267)) + 10.267)
+                .abs() < 0.01,
+        "velocity float half bit patterns")?;
+    // Synthetic full-size field: half covered at
+    // true m=(-10.267,+4.107) (ratio -2.5, beyond
+    // the 8-bit clip; producer welcome max_abs
+    // scale), prev_depth01 from z=f*sy/my.
+    let npix = (GBUFFER_W * GBUFFER_H) as usize;
+    let shift = [0.030f64, 0.012f64];
+    let true_m = [-10.267f64, 4.107f64];
+    let z = GBUFFER_FOCAL_PX * shift[1] / true_m[1];
+    let true_d01 =
+        (z - GBUFFER_NEAR) / (GBUFFER_FAR - GBUFFER_NEAR);
+    let mut velocity: Vec<[f64; 2]> = Vec::new();
+    let mut prev_depth01: Vec<f64> = Vec::new();
+    let mut covered: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    while i < npix {
+        if i % 2 == 0 {
+            velocity.push(true_m);
+            prev_depth01.push(true_d01);
+            covered.push(true);
+        } else {
+            velocity.push([0.0, 0.0]);
+            prev_depth01.push(1.0);
+            covered.push(false);
+        }
+        i += 1;
+    }
+    let mut vb = VelocityBuffers {
+        width: GBUFFER_W,
+        height: GBUFFER_H,
+        velocity,
+        prev_depth01,
+        covered,
+        coverage: 0.0,
+        saturated_px: 0,
+        mean_velocity_covered: [0.0, 0.0],
+        mean_abs_covered: 0.0,
+        max_abs_covered: 0.0,
+    };
+    refresh_stats(&mut vb);
+    // 8-bit arm on the same field clips mx at -8
+    // (error 2.267px); float channel keeps it.
+    let byte_err = (decode_velocity_byte(
+        encode_velocity_byte(true_m[0])) - true_m[0])
+        .abs();
+    let bytes = encode_float_velocity(&vb);
+    let back = match decode_float_velocity(&bytes[..]) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(post_err(
+                "velocity float roundtrip decode"))
+        }
+    };
+    n += check(
+        byte_err > 2.0
+            && back.saturated_px == 0
+            && (back.velocity[0][0] - true_m[0]).abs()
+                < 0.01
+            && (back.velocity[0][1] - true_m[1]).abs()
+                < 0.01
+            && (back.prev_depth01[0] - true_d01).abs()
+                < 0.001
+            && back.velocity[1] == [0.0, 0.0]
+            && !back.covered[1]
+            && (back.max_abs_covered - 11.058).abs()
+                < 0.05,
+        "velocity float roundtrip beyond 8bit clip, \
+         saturated tail eliminated in-channel")?;
+    // Reconstruction: clip the field the 8-bit way,
+    // recover from unclipped my + declared shift.
+    let mut clipped = VelocityBuffers {
+        width: GBUFFER_W,
+        height: GBUFFER_H,
+        velocity: vb.velocity.iter().map(|m| {
+            [
+                decode_velocity_byte(
+                    encode_velocity_byte(m[0])),
+                decode_velocity_byte(
+                    encode_velocity_byte(m[1])),
+            ]
+        }).collect(),
+        prev_depth01: vb.prev_depth01.clone(),
+        covered: vb.covered.clone(),
+        coverage: 0.0,
+        saturated_px: 0,
+        mean_velocity_covered: [0.0, 0.0],
+        mean_abs_covered: 0.0,
+        max_abs_covered: 0.0,
+    };
+    refresh_stats(&mut clipped);
+    let clipped_max = clipped.max_abs_covered;
+    let st = reconstruct_saturated(&mut clipped, shift);
+    n += check(
+        st.reconstructed_px == (npix / 2) as u64
+            && st.skipped_px == 0
+            && clipped_max < 9.0
+            && (clipped.velocity[0][0] - true_m[0])
+                .abs() < 0.2
+            && clipped.max_abs_covered > 10.5
+            && st.mean_correction_px > 2.0,
+        "velocity saturated-tail reconstruction \
+         recovers clipped mx from my")?;
+    // Negative gates: wrong-sign shift, zero shift
+    // and depth-inconsistent px recover nothing.
+    let mk_clipped = |d01: f64| -> VelocityBuffers {
+        let mut v: Vec<[f64; 2]> = Vec::new();
+        let mut d: Vec<f64> = Vec::new();
+        let mut c: Vec<bool> = Vec::new();
+        let mut j = 0usize;
+        while j < npix {
+            v.push([-8.0, decode_velocity_byte(
+                encode_velocity_byte(true_m[1]))]);
+            d.push(d01);
+            c.push(true);
+            j += 1;
+        }
+        VelocityBuffers {
+            width: GBUFFER_W,
+            height: GBUFFER_H,
+            velocity: v,
+            prev_depth01: d,
+            covered: c,
+            coverage: 0.0,
+            saturated_px: 0,
+            mean_velocity_covered: [0.0, 0.0],
+            mean_abs_covered: 0.0,
+            max_abs_covered: 0.0,
+        }
+    };
+    let mut wrong_sign = mk_clipped(true_d01);
+    let st_w = reconstruct_saturated(
+        &mut wrong_sign, [-0.030, 0.012]);
+    let mut zero_shift = mk_clipped(true_d01);
+    let st_z = reconstruct_saturated(
+        &mut zero_shift, [0.0, 0.0]);
+    let mut bad_depth = mk_clipped(0.9);
+    let st_d = reconstruct_saturated(
+        &mut bad_depth, shift);
+    n += check(
+        st_w.reconstructed_px == 0
+            && st_z.reconstructed_px == 0
+            && st_d.reconstructed_px == 0
+            && st_w.skipped_px == npix as u64
+            && wrong_sign.velocity[0][0] == -8.0
+            && bad_depth.velocity[0][0] == -8.0,
+        "velocity reconstruction negative gates \
+         (wrong-sign/zero shift/depth mismatch)")?;
+    // Loud artifact forms + shift parse.
+    let mut bad_magic = bytes.clone();
+    bad_magic[0] = b'X';
+    let mut nan_texel = bytes.clone();
+    nan_texel[16] = 0x00;
+    nan_texel[17] = 0x7e;
+    let mut bad_flag = bytes.clone();
+    bad_flag[16 + 6] = 0x00;
+    bad_flag[16 + 7] = 0x38;
+    n += check(
+        decode_float_velocity(&bad_magic[..]).is_err()
+            && decode_float_velocity(
+                &bytes[..bytes.len() - 8]).is_err()
+            && decode_float_velocity(&nan_texel[..])
+                .is_err()
+            && decode_float_velocity(&bad_flag[..])
+                .is_err()
+            && parse_prev_cam_shift(
+                "motion loc5 (prev-cam shift \
+                 [0.030,0.012,0.000] + prev-model")
+                .map(|s| {
+                    (s[0] - 0.030).abs() < 1.0e-12
+                        && (s[1] - 0.012).abs() < 1.0e-12
+                })
+                .unwrap_or(false)
+            && parse_prev_cam_shift("nope").is_none(),
+        "velocity float bad artifact loud + shift \
+         parse")?;
+    Ok(n)
+}
