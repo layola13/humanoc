@@ -1,0 +1,442 @@
+// Bright-core peak truth (eevee branch, material
+// line): where the HDR peak actually sits, and how
+// the GGX specular spike enters the bloom bright
+// core without exploding it.
+//
+// Measured problem (welcome frame, bloom_feed.rt):
+// emissive truth is softbox lum 2.83 / logo 2.39 /
+// sparkle 2.0 (Extract emission 3 / 2.5 / 2, colour
+// verbatim -- see welcome.rt), but the raw frame
+// peak is lum 1241.85 on the floor cell and 282.8
+// on body: the directional approximation of the
+// area softboxes concentrates GGX energy that a
+// true area integration (loud blocked, light
+// line's LTC face) would spread over the panel
+// solid angle into a handful of pixels (floor
+// bright cell = 27 px). Fed raw into a bright
+// pass, those pixels carry soft-knee weight 1 at
+// ~440x the softbox luminance: the blur pyramid
+// either explodes locally (firefly halo) or a
+// downstream hard cap silently discards the
+// specular contribution's shape. Fed clamped to
+// the threshold, specular highlight bloom vanishes.
+//
+// Contract here: identity below the knee, smooth
+// exponential rolloff above it, hue preserved.
+//   knee = 3.0  softbox peak channel: every pure
+//               emissive source passes bit-exact,
+//               emissive truth is never taxed to
+//               pay for the specular spike.
+//   cap  = 4.0  asymptote, matching the core
+//               line's declared firefly cap 4.0,
+//               so material feed and downstream
+//               composite agree on the ceiling
+//               instead of double-capping.
+//   f(l) = l                          l <= knee
+//        = knee + (cap-knee) *
+//          (1 - exp(-(l-knee)/(cap-knee)))
+// A spike pixel still enters the bright core at
+// full soft-knee weight and ~1.4x softbox lum --
+// visible specular bloom, bounded energy. This
+// is a feed contract, not area integration: the
+// spike's pixel footprint stays wrong (too few
+// px, too hot) until LTC/rect specular lands;
+// that residual is registered, not hidden.
+// Peak distribution (p50/p90/p99/p99.9/max, glow
+// vs lit subsets) is measured by exact counting
+// bisection over the frame, no sampling. Frames
+// land in build/ only, never preview/ledger;
+// bob traced remains sole acceptance. GPL: no
+// Eevee code copied; rolloff is published-form
+// soft clipping written from the math.
+
+use crate::bloom_feed::{
+    bloom_bright_weight, luminance, BLOOM_THRESHOLD,
+};
+use crate::error::{expect, EeveeMaterialResult};
+use crate::frame::{
+    frame_params, render_frame_cpu_linear, FRAME_CELL,
+    FRAME_SIZE,
+};
+
+/// Rolloff knee: softbox emissive peak channel.
+pub const CORE_KNEE_LUM: f32 = 3.0;
+/// Rolloff asymptote (core firefly cap).
+pub const CORE_CAP_LUM: f32 = 4.0;
+/// Spike accounting threshold: lum above every
+/// pure emissive source by >3x is specular spike,
+/// not glow.
+pub const SPIKE_LUM: f32 = 10.0;
+
+/// Soft-clipped luminance for the bright core:
+/// identity at/below the knee, exponential
+/// approach to the cap above it. Monotonic,
+/// C1 at the knee (slope 1 both sides).
+pub fn core_rolloff_lum(lum: f32) -> f32 {
+    if lum <= CORE_KNEE_LUM {
+        lum
+    } else {
+        let span = CORE_CAP_LUM - CORE_KNEE_LUM;
+        CORE_KNEE_LUM
+            + span * (1.0 - (-(lum - CORE_KNEE_LUM) / span).exp())
+    }
+}
+
+/// Hue-preserving bright-core feed of one linear
+/// RGB pixel: scale by rolloff(lum)/lum so the
+/// spike keeps its colour ratio (teal/warm panel
+/// tint) instead of clipping channels apart.
+pub fn bright_core_rgb(c: [f32; 3]) -> [f32; 3] {
+    let lum = luminance(c);
+    if lum <= CORE_KNEE_LUM || lum <= 0.0 {
+        c
+    } else {
+        let s = core_rolloff_lum(lum) / lum;
+        [c[0] * s, c[1] * s, c[2] * s]
+    }
+}
+
+/// Whole-frame bright-core feed (RGBA f32 in,
+/// RGBA f32 out, alpha untouched).
+pub fn bright_core_frame(linear: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < linear.len() {
+        let c = bright_core_rgb([
+            linear[i],
+            linear[i + 1],
+            linear[i + 2],
+        ]);
+        out.push(c[0]);
+        out.push(c[1]);
+        out.push(c[2]);
+        out.push(linear[i + 3]);
+        i += 4;
+    }
+    out
+}
+
+fn is_glow_cell(idx: usize) -> bool {
+    idx == 2 || idx == 6 || idx == 7 || idx == 8
+}
+
+fn cell_of(x: usize, y: usize) -> usize {
+    let cell = FRAME_CELL as usize;
+    (y / cell) * 3 + (x / cell)
+}
+
+/// Subset selector for percentile accounting:
+/// 0 = whole frame, 1 = glow cells (logo /
+/// softbox_l / softbox_r / sparkle), 2 = lit
+/// cells (floor / body / pupil / cheek /
+/// backdrop), 3 = pure-emissive cells only
+/// (softbox_l / softbox_r / sparkle; logo is
+/// lit + emissive, so its specular residue
+/// survives an emissive-off probe by design).
+fn in_subset(subset: usize, idx: usize) -> bool {
+    subset == 0
+        || (subset == 1 && is_glow_cell(idx))
+        || (subset == 2 && !is_glow_cell(idx))
+        || (subset == 3 && idx >= 6)
+}
+
+fn pixel_lum(
+    linear: &[f32],
+    x: usize,
+    y: usize,
+    core: bool,
+) -> f32 {
+    let size = FRAME_SIZE as usize;
+    let o = (y * size + x) * 4;
+    let lum = luminance([linear[o], linear[o + 1], linear[o + 2]]);
+    if core {
+        core_rolloff_lum(lum)
+    } else {
+        lum
+    }
+}
+
+/// Exact luminance percentile by counting
+/// bisection: smallest v with at least q of the
+/// subset at lum <= v. Deterministic, no sort,
+/// no sampling; 60 halvings put v within
+/// max/2^60 of the true order statistic.
+pub fn percentile_lum(
+    linear: &[f32],
+    subset: usize,
+    q: f32,
+    core: bool,
+) -> f32 {
+    let size = FRAME_SIZE as usize;
+    let mut count = 0usize;
+    let mut max_lum = 0.0f32;
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            if in_subset(subset, cell_of(x, y)) {
+                count += 1;
+                let lum = pixel_lum(linear, x, y, core);
+                if lum > max_lum {
+                    max_lum = lum;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let target = (q * count as f32).ceil() as usize;
+    let target = target.max(1).min(count);
+    let mut lo = 0.0f32;
+    let mut hi = max_lum;
+    let mut iter = 0usize;
+    while iter < 60 {
+        let mid = 0.5 * (lo + hi);
+        let mut below = 0usize;
+        let mut yy = 0usize;
+        while yy < size {
+            let mut xx = 0usize;
+            while xx < size {
+                if in_subset(subset, cell_of(xx, yy))
+                    && pixel_lum(linear, xx, yy, core) <= mid
+                {
+                    below += 1;
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+        if below >= target {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+        iter += 1;
+    }
+    hi
+}
+
+/// Peak distribution + bright-core accounting
+/// over one linear HDR frame, raw (core=false)
+/// or bright-core-fed (core=true).
+#[derive(Clone, Copy, Debug)]
+pub struct BrightCoreStats {
+    pub p50: f32,
+    pub p90: f32,
+    pub p99: f32,
+    pub p999: f32,
+    pub max_lum: f32,
+    pub glow_p99: f32,
+    pub glow_max_lum: f32,
+    pub lit_p99: f32,
+    pub lit_max_lum: f32,
+    /// Pixels with lum > BLOOM_THRESHOLD (1.0).
+    pub bright_pixels: usize,
+    /// Pixels with lum > SPIKE_LUM (10.0).
+    pub spike_pixels: usize,
+    /// Sum of soft-knee weight * lum, all pixels.
+    pub soft_energy: f64,
+    /// Same, glow cells only.
+    pub glow_soft_energy: f64,
+    /// Same, spike pixels only: the firefly share
+    /// before/after the rolloff.
+    pub spike_soft_energy: f64,
+}
+
+pub fn bright_core_stats(
+    linear: &[f32],
+    core: bool,
+) -> BrightCoreStats {
+    let size = FRAME_SIZE as usize;
+    let mut stats = BrightCoreStats {
+        p50: percentile_lum(linear, 0, 0.5, core),
+        p90: percentile_lum(linear, 0, 0.9, core),
+        p99: percentile_lum(linear, 0, 0.99, core),
+        p999: percentile_lum(linear, 0, 0.999, core),
+        max_lum: 0.0,
+        glow_p99: percentile_lum(linear, 1, 0.99, core),
+        glow_max_lum: 0.0,
+        lit_p99: percentile_lum(linear, 2, 0.99, core),
+        lit_max_lum: 0.0,
+        bright_pixels: 0,
+        spike_pixels: 0,
+        soft_energy: 0.0,
+        glow_soft_energy: 0.0,
+        spike_soft_energy: 0.0,
+    };
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let lum = pixel_lum(linear, x, y, core);
+            let idx = cell_of(x, y);
+            if lum > stats.max_lum {
+                stats.max_lum = lum;
+            }
+            if is_glow_cell(idx) {
+                if lum > stats.glow_max_lum {
+                    stats.glow_max_lum = lum;
+                }
+            } else if lum > stats.lit_max_lum {
+                stats.lit_max_lum = lum;
+            }
+            if lum > BLOOM_THRESHOLD {
+                stats.bright_pixels += 1;
+            }
+            let soft =
+                (bloom_bright_weight(lum) * lum) as f64;
+            stats.soft_energy += soft;
+            if is_glow_cell(idx) {
+                stats.glow_soft_energy += soft;
+            }
+            if lum > SPIKE_LUM {
+                stats.spike_pixels += 1;
+                stats.spike_soft_energy += soft;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    stats
+}
+
+/// Pure emissive luminance per glow surface in
+/// welcome order (logo, softbox_l, softbox_r,
+/// sparkle), audited against Extract emission
+/// x colour verbatim: logo 2.5x(1,0.95,0.9),
+/// softbox 3x panel colour, sparkle 2x white.
+pub fn emissive_lum_audit() -> [f32; 4] {
+    let surfaces = crate::welcome::welcome_surfaces();
+    [
+        luminance(surfaces[2].emissive),
+        luminance(surfaces[6].emissive),
+        luminance(surfaces[7].emissive),
+        luminance(surfaces[8].emissive),
+    ]
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // Rolloff shape: identity through the whole
+    // emissive range (softbox 2.83 bit-exact),
+    // monotonic, spike lands under the cap at
+    // full bright weight, never above it.
+    expect(
+        core_rolloff_lum(0.0) == 0.0
+            && core_rolloff_lum(2.82972) == 2.82972
+            && core_rolloff_lum(CORE_KNEE_LUM)
+                == CORE_KNEE_LUM
+            && core_rolloff_lum(4.0) > 3.6
+            && core_rolloff_lum(4.0) < CORE_CAP_LUM
+            && core_rolloff_lum(1241.850586) > 3.99
+            && core_rolloff_lum(1241.850586) <= CORE_CAP_LUM
+            && core_rolloff_lum(10.0)
+                < core_rolloff_lum(100.0)
+            && bloom_bright_weight(core_rolloff_lum(1241.850586))
+                == 1.0,
+        "bright core rolloff identity/asymptote",
+    )?;
+    passed += 1;
+    // Hue preservation: spike pixel keeps channel
+    // ratios, pure emissive pixel untouched.
+    let spike = bright_core_rgb([1411.732544, 1214.104248, 1016.467468]);
+    let glow = bright_core_rgb([2.25, 3.0, 2.85]);
+    expect(
+        glow == [2.25, 3.0, 2.85]
+            && (spike[0] / spike[1]
+                - 1411.732544 / 1214.104248)
+                .abs()
+                < 0.001
+            && luminance(spike) <= CORE_CAP_LUM
+            && luminance(spike) > 3.99,
+        "bright core hue preserved, emissive exact",
+    )?;
+    passed += 1;
+    // Emissive truth audit vs Extract: logo lum
+    // 2.39 (2.5 x verbatim colour; the former
+    // sRGB-decoded form read 2.27, ~5% low),
+    // softboxes 2.83/2.64, sparkle 2.0.
+    let audit = emissive_lum_audit();
+    expect(
+        audit[0] > 2.38
+            && audit[0] < 2.40
+            && audit[1] > 2.82
+            && audit[1] < 2.84
+            && audit[2] > 2.63
+            && audit[2] < 2.65
+            && audit[3] == 2.0,
+        "bright core emissive audit vs Extract",
+    )?;
+    passed += 1;
+    // Distribution + before/after on the welcome
+    // frame: raw peak is the lit GGX spike, glow
+    // p99 sits at emissive level, core feed caps
+    // the peak without losing one bright pixel or
+    // taxing glow energy, spike energy collapses.
+    let params = frame_params();
+    let linear = render_frame_cpu_linear(&params);
+    let raw = bright_core_stats(&linear[..], false);
+    let fed = bright_core_stats(&linear[..], true);
+    expect(
+        raw.p50 < raw.p90
+            && raw.p90 < raw.p99
+            && raw.p99 <= raw.p999
+            && raw.p999 < raw.max_lum
+            && raw.max_lum > 1000.0
+            && raw.lit_max_lum == raw.max_lum
+            && raw.glow_max_lum < raw.lit_max_lum,
+        "bright core raw distribution ordering",
+    )?;
+    passed += 1;
+    expect(
+        fed.max_lum <= CORE_CAP_LUM
+            && fed.max_lum > 3.99
+            && fed.bright_pixels == raw.bright_pixels
+            && fed.spike_pixels == 0
+            && raw.spike_pixels > 0
+            && fed.spike_soft_energy == 0.0
+            && raw.spike_soft_energy > 0.0
+            && fed.soft_energy < raw.soft_energy,
+        "bright core spike bounded, bright px kept",
+    )?;
+    passed += 1;
+    expect(
+        raw.glow_p99 > 2.0
+            && fed.glow_soft_energy
+                > raw.glow_soft_energy * 0.90,
+        "bright core glow energy near-preserved",
+    )?;
+    passed += 1;
+    // Negative probe: emissive zeroed collapses
+    // the glow bright core (glow p99 falls under
+    // the bloom threshold; only lit specular
+    // residue remains bright).
+    let mut dark = frame_params();
+    dark[2].emissive = [0.0, 0.0, 0.0];
+    dark[6].emissive = [0.0, 0.0, 0.0];
+    dark[7].emissive = [0.0, 0.0, 0.0];
+    dark[8].emissive = [0.0, 0.0, 0.0];
+    let dark_linear = render_frame_cpu_linear(&dark);
+    let dark_stats = bright_core_stats(&dark_linear[..], true);
+    // Pure-emissive cells collapse to background;
+    // logo lit specular residue is the only glow
+    // energy left (named, not hidden).
+    let dark_pure_p99 =
+        percentile_lum(&dark_linear[..], 3, 0.99, true);
+    let live_pure_p99 =
+        percentile_lum(&linear[..], 3, 0.99, true);
+    expect(
+        dark_pure_p99 < BLOOM_THRESHOLD
+            && live_pure_p99 > 2.0
+            && dark_stats.bright_pixels * 2
+                < fed.bright_pixels
+            && dark_stats.glow_soft_energy
+                < fed.glow_soft_energy * 0.5,
+        "bright core emissive-off collapses",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

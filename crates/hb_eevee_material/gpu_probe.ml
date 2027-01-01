@@ -371,6 +371,30 @@ let () =
        (value "bloom_cell_softbox_l_peak_lum")
        (value "bloom_cell_softbox_r_bright")
        (value "bloom_cell_sparkle_bright"));
+  (* Bright-core on the GPU HDR readback: raw GGX
+     spike peak bounded to cap 4.0, bright px kept,
+     emissive audit vs Extract *)
+  check "core GPU readback spike capped, bright px kept"
+    (value "core_raw_max" > 1000.
+     && value "core_fed_max" <= 4.
+     && value "core_fed_max" > 3.99
+     && value "core_fed_bright_pixels"
+        = value "core_raw_bright_pixels"
+     && value "core_fed_spike_pixels" = 0.
+     && value "core_emissive_logo_lum" > 2.38
+     && value "core_emissive_logo_lum" < 2.40
+     && value "core_raw_p99" < 4.
+     && value "core_fed_glow_soft_energy"
+        > value "core_raw_glow_soft_energy" *. 0.99)
+    (Printf.sprintf
+       "p99 %.4f p999 %.4f max %.1f->%.4f bright %.0f glow_soft %.1f->%.1f spike %.0fpx/%.1f"
+       (value "core_raw_p99") (value "core_raw_p999")
+       (value "core_raw_max") (value "core_fed_max")
+       (value "core_fed_bright_pixels")
+       (value "core_raw_glow_soft_energy")
+       (value "core_fed_glow_soft_energy")
+       (value "core_raw_spike_pixels")
+       (value "core_raw_spike_soft_energy"));
   (* Independent parse of HDR evidence PPMs: bright
      mask footprint (grey>127) must be a large glow
      area, display frame exact size *)
@@ -627,6 +651,7 @@ let () =
     [ "src/glsl.rt"; "src/gpu_main.rt"; "src/welcome.rt";
       "src/frame.rt"; "src/gradient.rt";
       "src/gradient_gpu.rt"; "src/bloom_feed.rt";
+      "src/bright_core.rt";
       "src/hdr_gpu.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin

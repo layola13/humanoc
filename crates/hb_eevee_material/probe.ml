@@ -203,12 +203,77 @@ let () =
        (value "bloom_cell_softbox_l_bright")
        (value "bloom_cell_softbox_l_peak_lum")
        (value "bloom_cell_sparkle_bright"));
+  (* Bright-core peak truth: emissive audit vs
+     Extract (logo 2.39 verbatim, not 2.27 decoded),
+     raw distribution spike-dominated at max only,
+     core feed caps peak at 4.0 keeping every
+     bright pixel and >=99% of glow soft energy *)
+  check "core emissive audit logo/softbox/sparkle vs Extract"
+    (value "core_emissive_logo_lum" > 2.38
+     && value "core_emissive_logo_lum" < 2.40
+     && value "core_emissive_softbox_l_lum" > 2.82
+     && value "core_emissive_softbox_l_lum" < 2.84
+     && value "core_emissive_sparkle_lum" = 2.)
+    (Printf.sprintf "logo %.4f soft_l %.4f soft_r %.4f sparkle %.4f"
+       (value "core_emissive_logo_lum")
+       (value "core_emissive_softbox_l_lum")
+       (value "core_emissive_softbox_r_lum")
+       (value "core_emissive_sparkle_lum"));
+  check "core raw distribution p99 emissive-level, max GGX spike"
+    (value "core_raw_p50" < value "core_raw_p90"
+     && value "core_raw_p90" < value "core_raw_p99"
+     && value "core_raw_p99" < 4.
+     && value "core_raw_p999" < 10.
+     && value "core_raw_max" > 1000.
+     && value "core_raw_lit_max" = value "core_raw_max"
+     && value "core_raw_glow_max" < 20.
+     && value "core_raw_spike_pixels" > 0.
+     && value "core_raw_spike_pixels" < 200.)
+    (Printf.sprintf
+       "p50 %.4f p90 %.4f p99 %.4f p999 %.4f max %.1f glow_p99 %.4f lit_p99 %.4f spike %.0fpx"
+       (value "core_raw_p50") (value "core_raw_p90")
+       (value "core_raw_p99") (value "core_raw_p999")
+       (value "core_raw_max") (value "core_raw_glow_p99")
+       (value "core_raw_lit_p99")
+       (value "core_raw_spike_pixels"));
+  check "core fed peak capped 4.0, bright px + glow energy kept"
+    (value "core_fed_max" <= 4.
+     && value "core_fed_max" > 3.99
+     && value "core_fed_bright_pixels"
+        = value "core_raw_bright_pixels"
+     && value "core_fed_spike_pixels" = 0.
+     && value "core_fed_glow_soft_energy"
+        > value "core_raw_glow_soft_energy" *. 0.99
+     && value "core_fed_soft_energy"
+        < value "core_raw_soft_energy")
+    (Printf.sprintf
+       "max %.1f->%.4f bright %.0f->%.0f soft %.1f->%.1f glow_soft %.1f->%.1f spike_soft %.1f"
+       (value "core_raw_max") (value "core_fed_max")
+       (value "core_raw_bright_pixels")
+       (value "core_fed_bright_pixels")
+       (value "core_raw_soft_energy")
+       (value "core_fed_soft_energy")
+       (value "core_raw_glow_soft_energy")
+       (value "core_fed_glow_soft_energy")
+       (value "core_raw_spike_soft_energy"));
+  (* Independent parse of bright-core evidence PPM *)
+  let core_ppm = read_file "build/eevee-material-bright-core.ppm" in
+  let core_header = "P6\n480 480\n255\n" in
+  check "core evidence ppm header + exact size"
+    (String.length core_ppm
+     = String.length core_header + 480 * 480 * 3
+     && String.sub core_ppm 0 (String.length core_header)
+        = core_header
+     && int_of_float (value "core_ppm_bytes")
+        = String.length core_ppm)
+    (Printf.sprintf "%d bytes" (String.length core_ppm));
   (* House rules inside the crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/bxdf.rt"; "src/ball.rt";
       "src/closure.rt"; "src/error.rt"; "src/options.rt";
       "src/surface.rt"; "src/world.rt"; "src/glsl.rt";
-      "src/frame.rt"; "src/bloom_feed.rt"; "src/hdr_gpu.rt";
+      "src/frame.rt"; "src/bloom_feed.rt";
+      "src/bright_core.rt"; "src/hdr_gpu.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter
