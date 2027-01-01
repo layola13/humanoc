@@ -1,65 +1,26 @@
-// hb_eevee_core compose_background: background glow
-// gradient + vignette (line 1/8), semantic
-// reimplementation, no GPL copied. Post stage order:
-// GTAO -> glow -> bloom -> vignette -> film. Pure/
-// deterministic; bob traced sole acceptance, eevee
-// frames build/ only, never preview/ledger.
+// hb_eevee_core compose_background: glow gradient
+// + vignette (line1), no GPL copied. Order GTAO ->
+// glow -> bloom -> vignette -> film. bob traced
+// sole acceptance, eevee frames build/ only.
 
 use crate::defines::{eevee_err, EeveeResult};
 
 /// One projected glow source in frame UV space
-/// (u right, v down, both nominally 0..1; sources
-/// just outside the frame are legal and still glow
-/// into it). `radius` is the horizontal Gaussian
-/// sigma in aspect-corrected UV units and
-/// `radius_y` the vertical sigma (0 = isotropic,
-/// radius_y = radius, exact old form); `strength`
-/// scales the linear radiance added at the source
-/// centre. Anisotropic sources model the projected
-/// shape of the emitting rect: the welcome softbox
-/// panels are vertical bars (0.5x2), so their
-/// in-scatter cloud elongates vertically at
-/// constant footprint area (radius_x * radius_y
-/// preserved by the caller), instead of the
-/// isotropic disc that put teal energy into the
-/// frame centre and starved the top/bottom rows
-/// (welcome bright>128 by row band 13.6/13.9/19.9%
-/// vs bob traced 25.7/25.9/27.6% in the top three
-/// eighths, G gap -3.1 concentrated in the
-/// halo/bright bands). `segment_half` is the
-/// projected half-length of the emitting rect along
-/// v (0 = point source, exact old form): the
-/// vertical falloff is then the Gaussian integrated
-/// over the finite segment (glow_segment_falloff),
-/// because the in-scatter source is the whole panel,
-/// not its centre point -- a centre-peaked Gaussian
-/// piles the cloud at panel mid-height (halo band)
-/// and starves the surround above/below the panel
-/// ends (bright band), while the traced cloud
-/// follows the panel extent. `segment_half_x` is
-/// the same finite extent along u, in the
-/// aspect-corrected units dx is measured in (0 =
-/// point form on that axis): the panel is a finite
-/// rect, not a vertical line segment, so the
-/// horizontal falloff is the separable segment
-/// integral too -- a point Gaussian in u piles the
-/// cloud on the panel centre column (halo/core
-/// bands at the frame edges where the softboxes
-/// sit) and starves the surround toward frame
-/// centre (bright band), at unchanged total energy
-/// on each axis. `beam_dir`/`beam_reach`: the
-/// in-scatter source is the illuminated fog frustum
-/// panel->target, not the panel alone, so the cloud
-/// peaks at the panel and tails toward the target
-/// projection. beam_dir is the unit panel->target
-/// direction in aspect-corrected (dx, dy) space
-/// ([0, 0] = no beam); target-side texels
-/// (p = d . beam_dir > 0) widen the beam-direction
-/// Gaussian sigma by beam_reach (0 = symmetric exact
-/// old form), peak/anti-beam side unchanged.
-/// Diagnosis: left column overbright, beam-crossed
-/// c1 starved, right-top warm overbright -- wrong
-/// distribution, not gain (docs registry).
+/// (u right, v down; sources just outside frame
+/// legal). radius/radius_y: Gaussian sigmas in
+/// aspect-corrected units (radius_y 0 = isotropic
+/// exact). segment_half/_x: projected finite panel
+/// half-extents along v/u (0 = point exact); the
+/// falloff is the segment-integrated Gaussian
+/// (glow_segment_falloff, per-axis energy
+/// conserved) because the in-scatter source is the
+/// whole panel, not its centre. beam_dir/
+/// beam_reach: unit panel->target direction
+/// ([0,0] = none) and bounded target-side tail
+/// reach (0 = symmetric exact). beam_elongate:
+/// frustum warp k (0 = exact) compressing
+/// anti-beam/perpendicular spill (docs registry).
+/// Eevee GPL nothing copied.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlowSource {
     pub uv: [f64; 2],
@@ -71,15 +32,14 @@ pub struct GlowSource {
     pub segment_half_x: f64,
     pub beam_dir: [f64; 2],
     pub beam_reach: f64,
+    pub beam_elongate: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackgroundGlowStats {
     pub miss_px: usize,
-    /// Miss texels whose added luminance exceeds
-    /// 0.01 linear (visible glow, not rounding).
+    /// Texels with added luminance > 0.01 linear.
     pub glow_px: usize,
-    /// Mean added linear RGB over the whole frame.
     pub mean_added_rgb: [f64; 3],
     pub max_added: f64,
 }
@@ -88,7 +48,6 @@ pub struct BackgroundGlowStats {
 pub struct VignetteStats {
     pub mean_factor: f64,
     pub min_factor: f64,
-    /// Texels darkened by more than 1% (factor<0.99).
     pub darkened_px: usize,
 }
 
@@ -96,10 +55,8 @@ fn finite3(p: [f64; 3]) -> bool {
     p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
 }
 
-/// Error function, Abramowitz-Stegun 7.1.26 rational
-/// approximation (public formula, max abs error
-/// 1.5e-7): erf(0) = 0 exactly by the odd form,
-/// saturates to +-1 in the tails.
+/// erf, Abramowitz-Stegun 7.1.26 (public formula,
+/// err 1.5e-7); erf(0)=0 exact, saturates +-1.
 pub fn erf_approx(x: f64) -> f64 {
     if x == 0.0 {
         return 0.0;
@@ -119,19 +76,11 @@ pub fn erf_approx(x: f64) -> f64 {
     sign * (1.0 - poly * (-ax * ax).exp())
 }
 
-/// Vertical glow falloff of a finite emitting
-/// segment: the unit Gaussian of sigma `ry`
-/// averaged over source points t in [-half, half],
-///   S(dy) = sqrt(2*pi)*ry/(2*half)
-///           * (Phi((dy+half)/ry) - Phi((dy-half)/ry))
-/// with Phi the normal CDF via erf_approx. Energy
-/// conserving: integral over dy of S equals the
-/// point Gaussian's sqrt(2*pi)*ry for any half, so
-/// the cloud total is unchanged -- the peak drops
-/// below 1 and the tails past the segment ends
-/// rise, which is the finite-panel in-scatter
-/// shape. half <= 0 recovers the point Gaussian
-/// exp(-dy^2/(2 ry^2)) exactly.
+/// Finite-segment falloff: unit Gaussian sigma ry
+/// averaged over t in [-half,half],
+/// S(dy)=sqrt(2pi)ry/(2half)*(Phi((dy+half)/ry)
+/// -Phi((dy-half)/ry)). Energy conserving (peak
+/// drops, end tails rise); half<=0 = point exact.
 pub fn glow_segment_falloff(dy: f64, ry: f64, half: f64) -> f64 {
     if !(half > 0.0) {
         return (-dy * dy / (2.0 * ry * ry)).exp();
@@ -144,19 +93,11 @@ pub fn glow_segment_falloff(dy: f64, ry: f64, half: f64) -> f64 {
         * cdf_span
 }
 
-/// Additive background glow gradient over miss texels
-/// only (`hit[i]` texels are never touched, so the
-/// subject cannot wash out). Each miss texel gains
-///   background * gradient * (0.5 - v)
-///     (vertical gradient: brighter toward the top
-///     for positive `gradient`, darker below centre)
-///   + sum over sources of
-///     strength * color * exp(-d^2 / (2 radius^2))
-///     with d aspect-corrected (dx scaled by w/h) so
-///     the falloff is circular on screen.
-/// Zero strength sources + zero gradient is an exact
-/// no-op. Extent/parameter/non-finite input fails
-/// loud; nothing is silently clamped into range.
+/// Additive background glow over miss texels only
+/// (hit texels untouched): vertical gradient term
+/// background*gradient*(0.5-v) plus per-source
+/// falloff, d aspect-corrected. Zero sources +
+/// gradient = exact no-op; bad input loud.
 pub fn apply_background_glow(
     combined: &mut [[f64; 4]],
     hit: &[bool],
@@ -172,25 +113,13 @@ pub fn apply_background_glow(
     )
 }
 
-/// Fog in-scatter glow: the same projected-source
-/// falloff, but every texel gains it scaled by the
-/// fog path in front of its surface,
-///   gate(depth) = (1 - exp(-sigma * depth))
-///                 / (1 - exp(-sigma * ref_depth)),
-/// the single-scatter path integral of a homogeneous
-/// fog (sigma = declared fog extinction, ref_depth =
-/// volume far range; miss texels pass ref_depth and
-/// gate to exactly 1, recovering the background form;
-/// a surface at the camera gates to 0). Welcome
-/// diagnosis (2027-01-01): bob traced carries a wide
-/// teal in-scatter cloud over the left background AND
-/// floor (bob-teal left delta G -6.9, halo-band
-/// delta G -18.4) that the miss-only form cannot
-/// reach; the froxel volume source at the declared
-/// sigma is an order below it. The vertical gradient
-/// stays miss-only (background term). sigma <= 0 or
-/// ref_depth <= 0 fails loud; callers that want the
-/// miss-only form use apply_background_glow.
+/// Fog in-scatter glow: same falloff, every texel
+/// scaled by fog path gate(depth) =
+/// (1-exp(-sigma*depth))/(1-exp(-sigma*ref_depth))
+/// (miss = ref_depth gates to 1 exactly, camera
+/// surface to 0; welcome teal cloud over background
+/// AND floor, docs registry). Gradient miss-only.
+/// sigma/ref_depth <= 0 loud.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_fog_glow(
     combined: &mut [[f64; 4]],
@@ -260,10 +189,13 @@ fn glow_impl(
             || !s.beam_dir[1].is_finite()
             || !s.beam_reach.is_finite()
             || s.beam_reach < 0.0
+            || !s.beam_elongate.is_finite()
+            || s.beam_elongate < 0.0
             || s.beam_dir[0] * s.beam_dir[0]
                 + s.beam_dir[1] * s.beam_dir[1]
                 > 1.01
-            || (s.beam_reach > 0.0
+            || ((s.beam_reach > 0.0
+                || s.beam_elongate > 0.0)
                 && s.beam_dir[0] * s.beam_dir[0]
                     + s.beam_dir[1] * s.beam_dir[1]
                     < 0.81)
@@ -345,6 +277,32 @@ fn glow_impl(
                     } else {
                         src.radius
                     };
+                    // Beam frustum warp: compress
+                    // anti-beam p and perpendicular
+                    // q only (target-side stretch
+                    // measured halo/MAE worse, docs
+                    // registry); peak/k=0 exact.
+                    let (dx, dy) = if src.beam_elongate
+                        > 0.0
+                    {
+                        let k = src.beam_elongate;
+                        let bx = src.beam_dir[0];
+                        let by = src.beam_dir[1];
+                        let p = dx * bx + dy * by;
+                        let q = -dx * by + dy * bx;
+                        let p2 = if p > 0.0 {
+                            p
+                        } else {
+                            p * (1.0 + k)
+                        };
+                        let q2 = q * (1.0 + 0.5 * k);
+                        (
+                            p2 * bx - q2 * by,
+                            p2 * by + q2 * bx,
+                        )
+                    } else {
+                        (dx, dy)
+                    };
                     let mut fall = glow_segment_falloff(
                         dx,
                         src.radius,
@@ -420,12 +378,9 @@ fn glow_impl(
     Ok(stats)
 }
 
-/// Full-frame vignette: every texel is multiplied by
-///   1 - strength * smoothstep(inner, outer, r)
-/// with r the normalised radial distance from frame
-/// centre (0 at centre, 1 at corners). Strength 0 is
-/// an exact no-op; strength must lie in [0, 1] and
-/// 0 <= inner < outer, else loud failure.
+/// Vignette: factor 1-strength*smoothstep(inner,
+/// outer, r), r normalised radial (corner 1).
+/// Strength 0 exact no-op; out-of-range loud.
 pub fn apply_vignette(
     combined: &mut [[f64; 4]],
     width: usize,
@@ -523,6 +478,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     let st = apply_background_glow(
         &mut img,
@@ -612,6 +568,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     n += check(
         st2.glow_px == 0
@@ -657,6 +614,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     let mut aniso_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     let no_hit8 = vec![false; 64];
@@ -679,6 +637,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     let mut iso_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     apply_background_glow(
@@ -710,6 +669,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     n += check(
         aniso_img[1 * 8 + 3][1] > aniso_img[3 * 8 + 1][1]
@@ -749,6 +709,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     let mut off_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     let off_st = apply_background_glow(
@@ -802,6 +763,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     n += check(
         (glow_segment_falloff(0.3, 0.33, 0.0)
@@ -842,6 +804,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     let mut seg_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     apply_background_glow(
@@ -876,6 +839,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.375,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     let mut segx_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     apply_background_glow(
@@ -897,6 +861,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: -0.1,
         beam_dir: [0.0, 0.0],
         beam_reach: 0.0,
+        beam_elongate: 0.0,
     }];
     n += check(
         segx_img[3 * 8 + 0][1] > iso_img[3 * 8 + 0][1]
@@ -926,6 +891,7 @@ pub fn selftest() -> EeveeResult<usize> {
         segment_half_x: 0.0,
         beam_dir: [1.0, 0.0],
         beam_reach: 0.25,
+        beam_elongate: 0.0,
     }];
     let mut beam_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
     apply_background_glow(
@@ -972,6 +938,39 @@ pub fn selftest() -> EeveeResult<usize> {
             )
             .is_err(),
         "compose glow beam tail lift/peak+anti exact/loud",
+    )?;
+    // Beam elongate warp: target side lifts,
+    // anti-beam and perpendicular drop, negative /
+    // dir-less elongate loud.
+    let mut elong_src = beam_src;
+    elong_src[0].beam_reach = 0.0;
+    elong_src[0].beam_elongate = 1.0;
+    let mut elong_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
+    apply_background_glow(
+        &mut elong_img, &no_hit8, 8, 8, [0.0; 3], 0.0,
+        &elong_src,
+    )?;
+    let mut bad_elong = elong_src;
+    bad_elong[0].beam_elongate = -0.5;
+    let mut nodir_elong = elong_src;
+    nodir_elong[0].beam_dir = [0.0, 0.0];
+    n += check(
+        elong_img[3 * 8 + 7][1] <= iso_img[3 * 8 + 7][1]
+            && elong_img[3 * 8 + 7][1]
+                > elong_img[3 * 8 + 0][1]
+            && elong_img[3 * 8 + 0][1] < iso_img[3 * 8 + 0][1]
+            && elong_img[0 * 8 + 4][1] < iso_img[0 * 8 + 4][1]
+            && apply_background_glow(
+                &mut elong_img, &no_hit8, 8, 8, [0.0; 3],
+                0.0, &bad_elong,
+            )
+            .is_err()
+            && apply_background_glow(
+                &mut elong_img, &no_hit8, 8, 8, [0.0; 3],
+                0.0, &nodir_elong,
+            )
+            .is_err(),
+        "compose glow beam elongate warp/loud",
     )?;
     // Vignette: centre factor ~1, corners reach
     // 1-strength, mean between, strength 0 exact

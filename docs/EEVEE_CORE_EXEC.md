@@ -1385,6 +1385,64 @@ clamp 补偿（beam 尾只部分替代）；eevee 帧
 只落 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## fog glow warp/shift 否决 + display core 收敛（线1，2027-01-02）
+
+诊断先行（基线同二进制 4-sample 格逐数复现
+登记：mean (73.0,69.8,63.6) bright 12.31/
+core 5.39/halo 6.93/dark 28.14 vs bob traced
+(70.4,71.4,60.1) 14.95/4.69/6.19/28.29，MAE
+(28.99,28.40,29.29)；col8 dG 面板列 +42.4、
+邻列 -46.2 偶极，左列过亮、beam 列缺光）：
+试两族 glow 再分布机制，均否决登记勿重试——
+(1) beam frustum warp（GlowSource.beam_
+elongate，cfg/CLI 接通，0 精确旧形，负/无
+dir loud）：全形（target 拉长+anti/垂直压）
+k0.5 mean (74.1,70.9,64.6) halo 7.84、k1.0
+halo 9.69，strength 对冲 k0.5+0.074 halo
+7.66、k0.25+0.078 halo 7.21，MAE 全涨；
+anti-only 形 k0.5 halo 6.78 但 G 缺口
+-1.6->-2.7、dark 29.37，k0.25+0.088 与
+k0.5+0.096 MAE 仍全涨。(2) in-scatter 质心
+沿 beam 位移（cfg fog_glow_beam_shift，0
+精确）：0.1/0.2/0.3 halo 7.22/7.70/8.52、
+MAE 单调涨。结论：surround texel 多落在
+halo 带，glow 再分布只喂 halo；bright 缺口
+是面板位置/围边面积（偶极），非 glow 分布。
+两机制 welcome/car 均 0（同 near_strength
+先例，机制留、factorial 登记），Eevee GPL
+一行不抄。
+
+转 display core 收敛（同二进制 factorial，
+4 samples）：knee 0.85->0.7 core 5.23、->0.6
+core 5.08/halo 6.84；core gain 0.15->0 core
+5.01；组合 gain0+knee0.7 core 4.88、gain0+
+knee0.6 core 4.74（bob 4.69）halo 6.84
+bright 12.24 dark 28.14 mean (72.4,69.2,
+63.0) MAE (28.49,28.00,28.86) 三通道全降；
+gain0+knee0.5 core 4.56 下穿否决。定版
+welcome display_core_gain 0、highlight_knee
+0.6（car gain 0.5/knee 0 不变）；G 缺口
+-1.6->-2.2、bright -0.07 小回退如实登记。
+selftest core 225->226（elongate warp/负/
+无 dir loud）。真编译真跑（SwiftShader 软件
+Vulkan 非真 GPU，854x480，八线 selftest 全绿
+core226 light53 deferred68 material139
+probe133 volume226 post251 shader100，GPU/
+CPU exact 100% max_byte_diff 1，bloom/
+reflect 双 present 未削）：welcome 8 samples
+mean (73.0,69.8,63.5)->(72.4,69.2,63.0) vs
+bob (70.4,71.4,60.1)，core 5.39->4.68%
+（bob 4.69）halo 6.94->6.84%（6.19）dark
+28.17%（28.29），bright 12.32->12.25%
+（14.95）小回退登记；car glow mean_added
+精确 0 不变；坏 ICD exit3 loud BLOCKED 帧
+mtime 不变。残余：bright -2.70（面板
+偶极）、halo +0.65、G -2.2、centre body-
+mirror 缺光、右部 env/地板缺光、LTC/真
+GGX/envAtlas/GPU glare loud blocked、真
+GPU 未验；eevee 帧只落 build/，不进
+preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
