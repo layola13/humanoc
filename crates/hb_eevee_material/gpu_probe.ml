@@ -249,9 +249,9 @@ let () =
      && value "spirv_fragment_words" > 500.)
     (Printf.sprintf "vert %.0f frag %.0f"
        (value "spirv_vertex_words") (value "spirv_fragment_words"));
-  check "uniform block 144B / 9 members"
-    (value "uniform_block_bytes" = 144.
-     && value "uniform_members" = 9.) "";
+  check "uniform block 224B / 14 members"
+    (value "uniform_block_bytes" = 224.
+     && value "uniform_members" = 14.) "";
   check "pipeline created" (value "gpu_pipeline_created" = 1.) "";
   List.iter
     (fun label ->
@@ -264,7 +264,37 @@ let () =
             (value ("gpu_" ^ label ^ "_mean_err"))
             (value ("gpu_" ^ label ^ "_max_err"))
             (value ("gpu_" ^ label ^ "_bad_pixels"))))
-    [ "lambert"; "oren_nayar"; "lambert_rerun" ];
+    [ "lambert"; "oren_nayar"; "lambert_rerun";
+      "welcome_floor"; "welcome_body"; "welcome_logo";
+      "welcome_pupil"; "welcome_cheek";
+      "welcome_backdrop"; "welcome_softbox_l";
+      "welcome_softbox_r" ];
+  check "welcome surfaces drawn + distinct"
+    (value "gpu_welcome_surfaces" = 8.
+     && value "gpu_welcome_distinct" = 1.) "";
+  (* Linear disc-mean ordering from the CPU mirror
+     stats the probe binary prints (GPU readback above
+     already judged pixel-wise against that mirror). *)
+  check "welcome linear ordering logo/softbox>body>floor"
+    (value "welcome_logo_disc_mean_lum"
+     > value "welcome_body_disc_mean_lum"
+     && value "welcome_softbox_l_disc_mean_lum"
+        > value "welcome_body_disc_mean_lum"
+     && value "welcome_body_disc_mean_lum"
+        > value "welcome_floor_disc_mean_lum"
+     && value "welcome_floor_max_lum"
+        > 3. *. value "welcome_floor_disc_mean_lum")
+    (Printf.sprintf
+       "floor %.4f body %.4f logo %.4f pupil %.4f \
+        cheek %.4f backdrop %.4f soft_l %.4f soft_r %.4f"
+       (value "welcome_floor_disc_mean_lum")
+       (value "welcome_body_disc_mean_lum")
+       (value "welcome_logo_disc_mean_lum")
+       (value "welcome_pupil_disc_mean_lum")
+       (value "welcome_cheek_disc_mean_lum")
+       (value "welcome_backdrop_disc_mean_lum")
+       (value "welcome_softbox_l_disc_mean_lum")
+       (value "welcome_softbox_r_disc_mean_lum"));
   check "oren-nayar differs from lambert on GPU"
     (value "gpu_oren_nayar_differs" = 1.) "";
   check "lambert rerun byte-identical"
@@ -310,13 +340,173 @@ let () =
     (centre > ring_mean && ring_mean > corner)
     (Printf.sprintf "centre %.1f ring %.1f corner %.1f"
        centre ring_mean corner);
+  (* Welcome balls: independent PPM parse, display disc
+     means, 4x2 contact sheet, and quantification vs
+     the bob traced welcome preview (region means, NOT
+     a similarity score: geometry/lighting model differ,
+     bob traced remains sole acceptance). *)
+  let welcome_names =
+    [ "floor"; "body"; "logo"; "pupil"; "cheek";
+      "backdrop"; "softbox_l"; "softbox_r" ] in
+  let welcome_ppms =
+    List.map
+      (fun n ->
+         (n, parse ("build/eevee-material-welcome-" ^ n
+                    ^ ".ppm")))
+      welcome_names in
+  let disc_mean_rgb ppm =
+    let sr = ref 0. and sg = ref 0. and sb = ref 0.
+    and cnt = ref 0 in
+    for y = 0 to 159 do
+      for x = 0 to 159 do
+        let u = (float_of_int x +. 0.5 -. 80.) /. 80.
+                /. 0.92 in
+        let w = (80. -. (float_of_int y +. 0.5)) /. 80.
+                /. 0.92 in
+        if u *. u +. w *. w <= 1. then begin
+          let o = hlen + (y * 160 + x) * 3 in
+          sr := !sr +. float_of_int (Char.code ppm.[o]);
+          sg := !sg +. float_of_int (Char.code ppm.[o+1]);
+          sb := !sb +. float_of_int (Char.code ppm.[o+2]);
+          incr cnt
+        end
+      done
+    done;
+    let n = float_of_int !cnt in
+    (!sr /. n, !sg /. n, !sb /. n) in
+  let lum (r, g, b) = 0.2126 *. r +. 0.7152 *. g
+                       +. 0.0722 *. b in
+  let ball = List.map (fun (n, p) -> (n, disc_mean_rgb p))
+               welcome_ppms in
+  List.iter
+    (fun (n, (r, g, b)) ->
+       Printf.printf
+         "welcome_ball_%s_display_disc_rgb=%.1f,%.1f,%.1f \
+          lum=%.1f\n%!" n r g b (lum (r, g, b)))
+    ball;
+  let ball_lum n = lum (List.assoc n ball) in
+  let (br, bg, bb) = List.assoc "body" ball in
+  let (fr, fg, fb) = List.assoc "floor" ball in
+  check "welcome ball display: body orange, floor dark teal"
+    (br > bg && bg > bb && fb >= fr
+     && ball_lum "floor" < ball_lum "body"
+     && ball_lum "logo" > ball_lum "body"
+     && ball_lum "backdrop" < ball_lum "body")
+    (Printf.sprintf "body %.0f,%.0f,%.0f floor %.0f,%.0f,%.0f"
+       br bg bb fr fg fb);
+  (* Contact sheet 640x320 (4x2 balls, order as above). *)
+  let contact = Bytes.make (640 * 320 * 3) '\000' in
+  List.iteri
+    (fun idx (_, ppm) ->
+       let ox = (idx mod 4) * 160 and oy = (idx / 4) * 160 in
+       for y = 0 to 159 do
+         Bytes.blit_string ppm (hlen + y * 160 * 3)
+           contact (((oy + y) * 640 + ox) * 3) (160 * 3)
+       done)
+    welcome_ppms;
+  let contact_path = "build/eevee-material-welcome-contact.ppm" in
+  let oc = open_out_bin contact_path in
+  output_string oc "P6\n640 320\n255\n";
+  output_bytes oc contact;
+  close_out oc;
+  check "welcome contact sheet written"
+    ((Unix.stat contact_path).Unix.st_size
+     = String.length "P6\n640 320\n255\n" + 640 * 320 * 3)
+    contact_path;
+  (* bob traced对照: decode preview PNG via ffmpeg if
+     present; absence is loud BLOCKED for this compare
+     only, never a fake number. Regions picked on the
+     854x480 preview: body front, floor reflection,
+     right background, left softbox panel, logo chevron. *)
+  let bob_ppm = "build/eevee-material-bob-welcome.ppm" in
+  let ffmpeg_code =
+    Sys.command
+      (Printf.sprintf
+         "ffmpeg -v error -y -i %s -frames:v 1 %s 2>/dev/null"
+         (Filename.quote "preview/png/playcanvas_welcome.png")
+         (Filename.quote bob_ppm)) in
+  if ffmpeg_code <> 0 || not (Sys.file_exists bob_ppm) then
+    Printf.printf
+      "BLOCKED: bob welcome preview decode (ffmpeg) \
+       unavailable; no bob comparison numbers\n%!"
+  else begin
+    let data = read_file bob_ppm in
+    (* P6 header: three whitespace-separated tokens + maxval *)
+    let pos = ref 0 in
+    let token () =
+      while !pos < String.length data
+            && (data.[!pos] = ' ' || data.[!pos] = '\n'
+                || data.[!pos] = '\r' || data.[!pos] = '\t')
+      do incr pos done;
+      let start = !pos in
+      while !pos < String.length data
+            && not (data.[!pos] = ' ' || data.[!pos] = '\n'
+                    || data.[!pos] = '\r'
+                    || data.[!pos] = '\t')
+      do incr pos done;
+      String.sub data start (!pos - start) in
+    let magic = token () in
+    let bw = int_of_string (token ()) in
+    let bh = int_of_string (token ()) in
+    let _maxval = token () in
+    incr pos; (* single whitespace after maxval *)
+    check "bob welcome preview shape 854x480"
+      (magic = "P6" && bw = 854 && bh = 480
+       && String.length data >= !pos + bw * bh * 3)
+      (Printf.sprintf "%s %dx%d" magic bw bh);
+    let region x0 y0 x1 y1 =
+      let sr = ref 0. and sg = ref 0. and sb = ref 0.
+      and cnt = ref 0 in
+      for y = y0 to y1 do
+        for x = x0 to x1 do
+          let o = !pos + (y * bw + x) * 3 in
+          sr := !sr +. float_of_int (Char.code data.[o]);
+          sg := !sg +. float_of_int (Char.code data.[o+1]);
+          sb := !sb +. float_of_int (Char.code data.[o+2]);
+          incr cnt
+        done
+      done;
+      let n = float_of_int !cnt in
+      (!sr /. n, !sg /. n, !sb /. n) in
+    let bob_body = region 380 200 460 280 in
+    let bob_floor = region 360 400 520 465 in
+    let bob_bg = region 700 60 820 180 in
+    let bob_soft = region 278 20 312 170 in
+    let bob_logo = region 530 225 565 300 in
+    let show name (r, g, b) =
+      Printf.printf "bob_welcome_%s_rgb=%.1f,%.1f,%.1f \
+                     lum=%.1f\n%!" name r g b (lum (r, g, b)) in
+    show "body_region" bob_body;
+    show "floor_region" bob_floor;
+    show "background_region" bob_bg;
+    show "softbox_region" bob_soft;
+    show "logo_region" bob_logo;
+    let ratio name ball_name bob =
+      Printf.printf
+        "welcome_vs_bob_%s_ball_over_bob_lum=%.3f\n%!"
+        name (ball_lum ball_name /. lum bob) in
+    ratio "body" "body" bob_body;
+    ratio "floor" "floor" bob_floor;
+    ratio "backdrop" "backdrop" bob_bg;
+    ratio "softbox_l" "softbox_l" bob_soft;
+    ratio "logo" "logo" bob_logo;
+    let (bbr, bbg, bbb) = bob_body in
+    check "bob body region orange, darker floor/bg than body"
+      (bbr > bbg && bbg > bbb
+       && lum bob_floor < lum bob_body
+       && lum bob_bg < lum bob_body
+       && lum bob_soft > lum bob_body)
+      (Printf.sprintf "bob body %.0f,%.0f,%.0f floor lum %.0f"
+         bbr bbg bbb (lum bob_floor))
+  end;
   (* House rules inside the crate *)
   List.iter
     (fun f ->
        let n = count_lines ("crates/hb_eevee_material/" ^ f) in
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
-    [ "src/glsl.rt"; "src/gpu_main.rt"; "gpu_probe.ml" ];
+    [ "src/glsl.rt"; "src/gpu_main.rt"; "src/welcome.rt";
+      "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin
     Printf.printf "gpu_probe FAILED: %d failures\n" !failures;
     exit 1

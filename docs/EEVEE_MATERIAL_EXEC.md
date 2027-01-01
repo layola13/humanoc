@@ -131,3 +131,87 @@ Eevee 为 GPL-2.0-or-later，一行不抄。`bxdf.rt` 全部公式来自公开
   GPU 面只证 fragment 真执行 + readback 与 CPU 一致。
 - 多重散射 GGX 能量补偿未做（粗糙金属反照率 <1 已如实登记）。
 - 环境项为常数近似，未接球谐/atlas probe 采样。
+
+## Welcome 场景接线（真材质参数 → BxDF 球，SwiftShader 真出图）
+
+- 数据源（单一真值，本 crate 不做 IO、只转写一次并标出处）：
+  `examples/playcanvas_welcome/main.rt` MatDecl 表 +
+  `playcanvas_welcome.humanoc` Extract 行。Extract 颜色是
+  sRGB byte/255 拼写（floor 0.149,0.188,0.204 = #263034），
+  进 BxDF 前 sRGB 解码到线性；roughness/metallic/clearcoat/
+  emission 逐字抄。
+- `src/welcome.rt`（374 行）：8 表面——floor #263034
+  roughness 0.07（gloss 0.93）、body 渐变 #ffab45→#f06530
+  线性中点（纹理采样未做，标注近似）roughness 0.25 +
+  clearcoat 0.6 / coat roughness 0.1（clearCoatGloss 0.9，
+  bob fragment 丢弃此项、此处保留上游值）、logo #fffaf5
+  roughness 0.3 + emissive #fff2e6×2.5（上游 8×校准
+  0.3125 的 Extract 值）、pupil #2b2233 roughness 0.5、
+  cheek #ff6f7d roughness 0.6、backdrop unlit（Extract
+  background 0.05,0.07,0.08）、softbox_l/r unlit emissive
+  3×灯色。**welcome 无金属、无受光墙**：全部 Extract
+  mat 行 metallic=0、backdrop unlit，selftest 钉住，
+  不发明金属球填位。
+- 灯 rig 真值：area (-2.7,2,1.3) 青 (0.75,1,0.95) power 70、
+  area (2.8,1.7,1.3) 暖 (1,0.86,0.72) power 70、env fill
+  (0,-4,2.5) (1,0.97,0.94) power 42（bob z-up 坐标映射到
+  球空间 (x,z,-y)），environment studio:0.25 作常数 env。
+  area→方向光 irradiance=power/d² 是命名校准，不声称与
+  bob area-power 语义等价；fog 0.02/bloom/exposure 0.25/
+  neutral tonemap 未施加（显示 Reinhard+gamma 同 ball.rt）。
+- GLSL 扩面：uniform 9→14 vec4（224 字节，前 9 个 offset
+  不变），新增 light2/light3 方向光 + emissive/unlit 项，
+  CPU mirror 同步；零额外光/零 emissive 时与原单光球逐字
+  一致（selftest 钉住）。fragment SPIR-V 4391→4756 词。
+  crate selftest 42→48（glsl +1、welcome +5）。
+- GPU 真 draw（SwiftShader，160×160/球，readback 对 CPU
+  mirror 逐像素）：8 球 mean err 0.41–0.67B、max 1B、
+  bad 0；floor/backdrop、body/logo、softbox 对互不相同。
+  产物 `build/eevee-material-welcome-<name>.ppm` ×8 +
+  contact sheet `build/eevee-material-welcome-contact.ppm`
+  （640×320，gpu_probe.ml 拼，不进仓、不进 preview/）。
+
+### Welcome 量化（2027-01-01 本机实测）
+
+线性 disc 均值亮度（CPU mirror，GPU 对拍一致）：floor
+0.0390（峰 27.27，roughness 0.07 方向光针高光）、body
+0.3537（峰 50.18，clearcoat 针高光）、logo 2.9989、
+pupil 0.0691、cheek 0.2862、backdrop 0.0665、
+softbox_l 2.8297、softbox_r 2.6390。排序
+logo/softbox > body > cheek > pupil/backdrop > floor，
+与 bob traced 画面明暗序一致。
+
+与 bob traced welcome preview（`preview/png/
+playcanvas_welcome.png` 854×480，gpu_probe.ml 经 ffmpeg
+解码取区域均值）显示域对照（球 disc 均值 / bob 区域
+均值亮度比，**不是相似度分数**：几何/灯模型/tonemap
+皆不同）：
+
+| 表面 | 球 disc RGB | bob 区域 RGB | 亮度比 球/bob |
+|---|---|---|---|
+| body | 161.1,109.1,58.5 | 131.7,79.4,29.8 | 1.339 |
+| floor | 39.5,45.8,47.7 | 32.3,23.3,14.5 | 1.818 |
+| backdrop/bg | 64.0,74.0,78.0 | 64.1,56.6,46.3 | 1.257 |
+| softbox_l | 216.0,224.0,222.0 | 241.0,249.0,248.0 | 0.899 |
+| logo | 225.5,222.9,219.9 | 242.2,229.1,211.1 | 0.968 |
+
+判读：色相序全对（body 橙 r>g>b、floor 暗青 b≥r、logo/
+softbox 近白）；球整体偏亮 1.26–1.82 倍（body/floor/
+backdrop），主因是未施加 bob exposure 0.25/neutral
+tonemap + 方向光 irradiance 校准 + env 常数项；emissive
+面（logo/softbox）反偏暗 0.90–0.97（Reinhard 压缩
+2.5–3.0 线性值，bob bloom 抬亮）。floor 比最高：
+bob 区域是反射像+暗部混合，球 disc 含 env 常数项与
+针高光，不可直接等同。调参终值只认 bob traced，
+此处不回写任何 welcome 参数。
+
+### Welcome 残余（blocked/近似，大声登记）
+
+- body 渐变纹理未采样（线性中点近似）；vertexColorGamma
+  无 typed slot（上游登记残余，非本线）。
+- area 灯→方向光、envAtlas→常数 0.25、planar 反射→
+  GGX 针高光（无场景反射像）、fog/bloom/vignette/
+  neutral/exposure 未施加：场景级接线（真几何/真
+  Extract 消费）不在本线，球面量化不冒充场景一致。
+- 无金属/受光墙表面可接（welcome 本身没有），金属
+  BxDF 仍只有参考球验证。
