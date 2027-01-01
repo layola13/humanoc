@@ -164,6 +164,18 @@ gather, SSS twin delta, LUT error bound); evidence
 `build/eevee-volume-*-gpu.ppm` + `.txt`, build/ only.
 Detail: `docs/EEVEE_VOLUME_EXEC.md`.
 
+Froxel density is the exact partial-slice average of
+the field over each slice's own ray segment (same
+closed-form integral, CPU scene/exec + GLSL occupancy/
+scatter + SPIR-V occupancy/scatter): boundary slices
+carry their in-support fraction instead of centre-
+parity full/zero (optical depth was off by up to half
+the slice; car far slices are metres thick), varying
+fields are segment-averaged instead of centre-sampled,
+and occupancy is avg > 0 on all faces. Lighting still
+evaluates at the slice centre (registered: source
+variation across the slice is not integrated).
+
 Volumetric light transmittance T_light =
 exp(-avg_density * (albedo+absorption) * dist) now
 extinguishes the direct beam

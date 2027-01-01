@@ -137,41 +137,37 @@ fn smooth01_dyn(m: &mut ComputeModule, e0: Id, e1: Id, x: Id) -> Id {
     m.fmul(t2, inner)
 }
 
-/// Stage 0: occupancy flags (1 box + 2 blob) per froxel.
+/// Slice ray segment endpoints (edge depths, d.z = -1):
+/// the segment the exact partial-slice density averages
+/// over (CPU scene/exec mirror).
+fn slice_segment(m: &mut ComputeModule, d: V3, z: Id) -> (V3, V3) {
+    let t0 = slice_t(m, z, false);
+    let one_u = m.uconst(1);
+    let z1 = m.iadd(z, one_u);
+    let t1 = slice_t(m, z1, false);
+    let vz0 = view_z_at(m, t0);
+    let vz1 = view_z_at(m, t1);
+    let depth0 = m.fneg(vz0);
+    let depth1 = m.fneg(vz1);
+    (v3_scale(m, d, depth0), v3_scale(m, d, depth1))
+}
+
+/// Stage 0: per-froxel exact partial-slice average
+/// density over the slice segment, stored in the
+/// occupancy buffer (occupied iff > 0; boundary slices
+/// partial, not centre parity full/zero; CPU occupied
+/// count same rule). Scatter reads this density
+/// instead of re-integrating the segment.
 pub fn kernel_occupancy() -> Vec<u32> {
     let mut m = ComputeModule::new(2);
     let gid = m.gid_x();
     let froxels = param_u(&mut m, PARAM_FROXELS);
     m.guard_lt_dyn(gid, froxels);
     let c = froxel_coords(&mut m, gid);
-    let (_d, _depth, pos) = froxel_ray(&mut m, c[0], c[1], c[2]);
-    let lo = p3(&mut m, 8);
-    let hi = p3(&mut m, 11);
-    let mut in_box: Option<Id> = None;
-    let mut i = 0usize;
-    while i < 3 {
-        let ge = m.fge(pos[i], lo[i]);
-        let le = m.fge(hi[i], pos[i]);
-        let both = m.land(ge, le);
-        in_box = Some(match in_box {
-            None => both,
-            Some(prev) => m.land(prev, both),
-        });
-        i += 1;
-    }
-    let center = p3(&mut m, 14);
-    let rel = v3_sub(&mut m, pos, center);
-    let dist_sq = v3_dot(&mut m, rel, rel);
-    let blob_r = m.param(17);
-    let r_sq = m.fmul(blob_r, blob_r);
-    let in_blob = m.fge(r_sq, dist_sq);
-    let zero = m.fconst(0.0);
-    let one = m.fconst(1.0);
-    let two = m.fconst(2.0);
-    let box_flag = m.select_f(in_box.unwrap(), one, zero);
-    let blob_flag = m.select_f(in_blob, two, zero);
-    let flag = m.fadd(box_flag, blob_flag);
-    m.buf_store(1, gid, flag);
+    let (d, _depth, _pos) = froxel_ray(&mut m, c[0], c[1], c[2]);
+    let (p0, p1) = slice_segment(&mut m, d, c[2]);
+    let avg = crate::gpu_shadow::path_average_density(&mut m, p0, p1);
+    m.buf_store(1, gid, avg);
     m.finish()
 }
 
@@ -200,56 +196,15 @@ pub fn kernel_scatter() -> Vec<u32> {
     let ray_scale = v3_length(&mut m, d);
     let thickness = m.fmul(advz, ray_scale);
 
-    let flag = m.buf_load(1, gid);
     let zero = m.fconst(0.0);
     let one = m.fconst(1.0);
     let two = m.fconst(2.0);
-    let three = m.fconst(3.0);
-    let is_one = m.feq(flag, one);
-    let is_three = m.feq(flag, three);
-    // in_box = flag odd (1 or 3): select via equality OR
-    // as max of two 0/1 selects.
-    let b1 = m.select_f(is_one, one, zero);
-    let b3 = m.select_f(is_three, one, zero);
-    let in_box_w = m.fmax(b1, b3);
-    let in_blob_c = m.fge(flag, two);
-    let in_blob_w = m.select_f(in_blob_c, one, zero);
 
-    // Density: box falloff+wisp, blob (CPU density_at).
-    let box_min_y = m.param(9);
-    let h_raw = m.fsub(pos[1], box_min_y);
-    let h = m.fmax(h_raw, zero);
-    let w1 = m.fconst(1.7);
-    let w2 = m.fconst(0.9);
-    let arg_a = m.fmul(pos[0], w1);
-    let arg_b = m.fmul(pos[2], w2);
-    let arg = m.fadd(arg_a, arg_b);
-    let sin_arg = m.fsin(arg);
-    let wisp_amp = m.param(20);
-    let wisp_base = m.fsub(one, wisp_amp);
-    let wisp_s = m.fmul(wisp_amp, sin_arg);
-    let wisp = m.fadd(wisp_base, wisp_s);
-    let height_falloff = m.param(19);
-    let fall_arg_raw = m.fmul(h, height_falloff);
-    let fall_arg = m.fneg(fall_arg_raw);
-    let fall = m.fexp(fall_arg);
-    let density_base = m.param(18);
-    let box_d0 = m.fmul(density_base, fall);
-    let box_d1 = m.fmul(box_d0, wisp);
-    let box_density = m.fmul(box_d1, in_box_w);
-
-    let center = p3(&mut m, 14);
-    let rel = v3_sub(&mut m, pos, center);
-    let rel_len = v3_length(&mut m, rel);
-    let radius = m.param(17);
-    let q = m.fdiv(rel_len, radius);
-    let q2 = m.fmul(q, q);
-    let blob_shape_raw = m.fsub(one, q2);
-    let blob_shape = m.fmax(blob_shape_raw, zero);
-    let blob_density_param = m.param(21);
-    let blob_d0 = m.fmul(blob_density_param, blob_shape);
-    let blob_density = m.fmul(blob_d0, in_blob_w);
-    let density = m.fadd(box_density, blob_density);
+    // Density: exact partial-slice average computed by
+    // the occupancy stage into buffer 1 (CPU scene/exec
+    // mirror; zero outside support, so empty froxels
+    // scatter exactly zero; lighting at slice centre).
+    let density = m.buf_load(1, gid);
 
     let albedo = p3(&mut m, 22);
     let absorb = p3(&mut m, 25);

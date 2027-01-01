@@ -1469,3 +1469,54 @@ occluder 代理非真 GLB 深度、SH 只到 L2 解析
 其余同上（module execute GPU_BLOCKED、temporal
 reprojection、froxel 3D 纹理形态、真 GPU 帧率
 未验）。4-point quadrature 一项残余本轮解除。
+
+## Froxel 部分切片精确密度（线5，本轮）
+
+诊断：froxel 密度/占用此前按切片中心点采样
+（centre parity）：边界切片整片计入或整片丢弃，
+光学深度误差达半个切片（car 远切片厚数米、
+sigma 0.04，单切片 tau 误差可达 ~0.08）；变化场
+（synthetic falloff/wisp/blob）也是中心点求积。
+
+落地：密度 = 切片自身射线段 [edge0, edge1] 上
+密度场的闭式段平均（与 T_light 同一
+path_average_density 积分，单一数据源），
+CPU scene/exec + GLSL occupancy/scatter +
+SPIR-V occupancy/scatter 三面；occupancy buffer
+存段平均密度（occupied iff > 0，scatter 直接读，
+不重复积分）；光照仍在切片中心求值（登记：
+切片内源变化未积分）。均匀场
+（falloff=wisp=blob_density=0，welcome/car）
+GPU 走真分支 base×box 重叠分数（精确同值）：
+branchless exp/sin 积分逐 froxel 使 welcome full
+SwiftShader dispatch 超 60s fence（实测两次
+VK_TIMEOUT），真分支后 gpu_probe 全绿。
+Eevee GPL 未抄。
+
+数字（SwiftShader 软件 Vulkan，非真 GPU，
+854×480）：selftest 235→236（+1 oracle：3/4 入
+支撑段 0.03 精确（旧中心式 0.04）、1/4 入支撑
+段 0.01 精确（旧式恰 0）、GLSL occupancy/scatter
+段形式 pin + 旧 in_box/flag==3.0 缺席负探针）；
+CPU probe 91 ok、gpu_probe 72 ok。occupied
+welcome 1,240,344→1,245,908、car
+975,346→987,892、synthetic 76,411→82,011，
+GPU=CPU 逐数相等；meanT welcome
+0.924561→0.924557（gpu 0.924556）、car
+0.547654→0.547169（gpu 0.547170）、synthetic
+0.522992→0.520884；glow 32.7820→32.7850
+GPU=CPU、beam 6.9412→6.9452（gpu 6.9450）；
+bloom bright/cover 不回退 43026/38064 与
+1188/1265 非零，SSS frame delta diff 3e-8。
+负探针：glow-off byte_delta 恰 0.0000 双场景；
+bad ICD BLOCKED exit 3、帧 mtime 不变、无 CPU
+回退。帧只落 build/，bob traced 唯一验收。
+
+残余（大声登记）：切片内光源/阴影/探针变化仍
+中心点求值未段积分；SSS cone 入射未耦合
+（登记 test channel）；penumbra cap 8 截断；
+atlas analytic 代理非真 GLB 深度；SH L2 解析
+代理；froxel XY tile 4；module execute
+GPU_BLOCKED、temporal reprojection、3D 纹理
+形态、真 GPU 帧率未验。centre-parity 密度一项
+残余本轮解除。深夜本地提交不 push。
