@@ -1105,6 +1105,83 @@ envAtlas bake；GGX 估计器 8 层分层系统性
 散射补偿；mean −0.4% / core −0.28pp；
 真 GPU 未验。
 
+## 19. LTC amp refit（本轮，s28）
+
+**基线复现**（s27 dual-lobe tail ship，
+factorial s28_base 逐数复现）：CPU mean
+0.2755 / bright 14.90% / dark 16.61% /
+bottom 0.1394/64.91% vs bob traced
+0.2761 / 15.05 / 16.98 / 0.1272/60.60%。
+空间诊断（GPU 帧 vs bob，bottom 八分列 +
+行带 + 直方图）：bc1 +0.269、bc2-5
+−0.018..−0.072，bottom 中段 0.10..0.40
+占 6% vs bob 15%（streak 池化、肩部
+饥饿）；r3/r4 欠 0.05..0.10、顶行过
++0.147。无全局曝光：tonemap 1.3/0.67
+未动。
+
+**机制**（`ltc.rt::ltc_amp_correction`，
+CPU + GLSL 同公式，uniform uEnvA1Y.w，
+flag `ltc_amp_corr`，0 = 精确旧臂）：
+rect 居中反射方向的求积对照（小/
+softbox/大 rect @3）显示闭式 (a,b,c,d)
+约化在 roughness 0.25..0.5、ndv
+0.4..0.6 低读 6-18%（ratio 0.82..0.94，
+body 侧面/logo/cheek 所在域），而
+ggx_albedo 本身与方向反照率直接求积
+吻合 ~0.01——缺额是形状约化残差，
+以 (roughness, ndv) 高斯 bump 记入
+amp；拟合域外 roughness >0.65（alpha
+与 albedo 双钳制）高读 0.8 处 1.7x、
+1.0 处 4-6x（真反照率 ndv0.95 处
+0.73→0.54→0.32），指数扩展把 0.8
+拉回 0.95..1.29，1.0 掠射仍高读登记
+（帧内无此接收面：panel spec_scale 0）。
+GPL 一行未抄。validation 加 roughness
+0.8 案例（32→33），specular max rel
+err 0.0931→0.0928，streak 11.706→
+11.916 vs quadrature 11.820（−1.0%→
++0.8%）。selftest 探针：corr 0 精确 1、
+bump 峰 >1.1、floor roughness 处
+<1.03、0.8 扩展 0.55..0.68、头-on
+<1.01。
+
+**factorial s28/s28b 拒绝登记**：
+rect115/130（emitter 加宽）mean/bright/
+mid 过冲、bottom-dark 更差；roughadd
+0.015..0.06 bottom-dark 逼近 bob 但
+dark 崩、bottom mean 更差；diffuse
+0.925..0.95 以 dark 差换 bottom-dark；
+mirror glow 0.6 TL/shoulder 过冲；
+glow/knee 回付 mean/TL 代价大于收益。
+定版 s28_amp1 单独 ship。
+
+**实测（SwiftShader 软件 Vulkan 非真
+GPU，854×480，selftest 53 + probe 99
+ok exit 0，帧 build/ only，bob traced
+唯一验收）**：GPU mean 0.2754（bob
+0.2761）bright 14.94%（15.05）dark
+16.66%（16.98，差 −0.37pp→−0.32pp）
+shoulder/mid/core 8.47/3.21/3.26
+（8.42/3.08/3.54）TL 0.4757（0.4759）
+bottom 0.1396/64.85%（0.1272/60.60%，
+bottom-dark 差 +4.30pp→+4.25pp、
+bottom mean 差 +0.0122→+0.0124 登记）。
+CPU 同表 mean 0.2755 bright 14.91%
+dark 16.60% bottom 0.1396/64.86%。
+probe 门限收紧：LTC specular rel
+0.12→0.10。负向探针：amp_corr 0
+逐数复现 s27、坏 ICD BLOCKED exit 3
+无帧。bloom/reflect 未削（added mean
+0.0186 不变）。
+
+残余：bottom-dark +4.25pp / bottom
+mean +0.0124（bc1 streak placement +
+cols2-5 wash 缺额，真 panel 镜像放置
+属 planar/envAtlas 其他线 loud
+blocked）；roughness 1.0 LTC 掠射仍
+高读；dark −0.32pp；真 GPU 未验。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern

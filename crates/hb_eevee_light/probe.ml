@@ -618,7 +618,7 @@ let () =
     check "ltc cpu quadrature validation (diffuse exact, spec band)"
       (gv "cpu_ltc_cases" >= 30.
        && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
-       && gv "cpu_ltc_specular_max_rel_err" <= 0.12
+       && gv "cpu_ltc_specular_max_rel_err" <= 0.10
        && gv "cpu_ltc_specular_max_abs_err" <= 0.05
        && gv "cpu_ltc_streak" > 5.
        && abs_float (gv "cpu_ltc_streak"
@@ -945,8 +945,8 @@ check "env-diffuse gpu before/after"
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      (* Vs bob traced (dual-lobe LTC tail s27_tail05): mean -0.2%, dark -0.37pp, TL gap -0.0002,
-         bottom mean gap +0.0122 / bottom-dark gap +4.30pp bounded so shape regression fails. *)
+      (* Vs bob traced (LTC amp refit s28_amp1): mean -0.25%, dark -0.32pp, TL gap -0.0002,
+         bottom mean gap +0.0124 / bottom-dark gap +4.25pp bounded so shape regression fails. *)
 check "eevee mean lum within 3% of bob traced"
 (abs_float (emean -. bmean) <= 0.03 *. bmean)
 (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
@@ -986,7 +986,7 @@ ebottom bbottom ebdark bbdark)
       "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt";
       "src/gpu_soft_shadow.rt"; "src/mirror_reflect.rt";
       "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt";
-      "src/env_diffuse.rt"; "probe.ml" ]
+      "src/env_diffuse.rt"; "src/factorial_amp.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->
