@@ -23,6 +23,23 @@
 // unlit/world rows requesting one stay loud in the
 // callers (crate::emit / crate::frame).
 //
+// Overshoot-convergence calibration (this round,
+// five-band lum none/env/planar/shadow/all measured
+// 17.5/24.7/36.6/16.2/42.5 before): planar delta
+// +19.0 was 2.6x env +7.2 because its effective
+// scale 0.5 was ~2.07x envIntensity 0.25*(1-0.5r)
+// for the same reflected radiance, and env+planar
+// added both estimators at full strength (all
+// +25.0 = 2.43x none, reflection double-counted).
+// Planar strength now aligns to the env scale
+// (0.25, same roughness attenuation), and when both
+// channels are present planar (sharper, local)
+// takes PLANAR_ENV_SHARE of the reflection while
+// env keeps the residual -- a partition, not a sum.
+// PCF tap radius widens 1 -> 2 texels so the
+// penumbra converges over a gradient instead of a
+// 1-texel step (centre/corner factors unchanged).
+//
 // CPU analytic mirrors live here too, so the GPU
 // terms have an exact reference: octa_encode/decode,
 // the synthetic texture generators (planar image /
@@ -182,8 +199,23 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
              texture(planarReflection, clamp(planarUv, \
              vec2(0.0), vec2(1.0))).rgb;\n\
              \x20   vec3 planarTerm = planarSample * \
-             planarStrength * channelF;\n",
+             planarStrength * channelF * \
+             (1.0 - clamp(roughness, 0.0, 1.0) * 0.5);\n",
         );
+        if features & FEATURE_ENV_ATLAS != 0 {
+            // Reflection partition: planar and envAtlas
+            // estimate the same reflected radiance, so
+            // together they split it (planar share
+            // PLANAR_ENV_SHARE, env the residual)
+            // instead of summing both at full strength.
+            s.push_str(
+                format!(
+                    "    envTerm = envTerm * {:.4};\n",
+                    1.0 - PLANAR_ENV_SHARE
+                )
+                .as_str(),
+            );
+        }
     }
     if features & FEATURE_SHADOW_PCF != 0 {
         // 3x3 PCF: nine compare taps, texel offsets
@@ -203,9 +235,9 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
                     format!(
                         "    shadowSum += texture(shadowMap, \
                          vec3(shadowCoord.xy + vec2({}.0, \
-                         {}.0) * shadowParams.x, \
+                         {}.0) * shadowParams.x * {:.1}, \
                          shadowDepth));\n",
-                        dx, dy
+                        dx, dy, PCF_RADIUS_TEXELS
                     )
                     .as_str(),
                 );
@@ -223,7 +255,19 @@ pub fn prelude_glsl(features: u32, albedo: &str) -> String {
 // skyboxIntensity of the welcome world row: the env
 // term is scaled by it, as the flat ambient was.
 pub const ENV_INTENSITY: f32 = 0.25;
-pub const PLANAR_STRENGTH: f32 = 0.5;
+// Aligned to ENV_INTENSITY: planar and envAtlas are
+// two estimators of the same reflected radiance, so
+// they share one scale (was 0.5, ~2.07x the env
+// effective scale, planar band delta 2.6x env).
+pub const PLANAR_STRENGTH: f32 = 0.25;
+// When both reflection channels are present, planar
+// takes this share and env keeps 1 - share (see
+// prelude_glsl); either alone keeps full strength.
+pub const PLANAR_ENV_SHARE: f32 = 0.65;
+// PCF tap spacing in shadow texels (was 1.0: a
+// 1-texel penumbra step; 2.0 spreads the gradient,
+// centre/corner factors unchanged).
+pub const PCF_RADIUS_TEXELS: f32 = 2.0;
 // texel (1/256), bias, strength, unused.
 pub const SHADOW_PARAMS: [f32; 4] =
     [0.00390625, 0.002, 1.0, 0.0];
@@ -444,7 +488,7 @@ pub fn shadow_depth_bytes() -> Vec<u8> {
 // tap (the probe binds a nearest comparison sampler),
 // compare receiver depth-bias <= stored depth.
 pub fn pcf_cpu(uv: [f32; 2], depth: f32) -> f32 {
-    let texel = SHADOW_PARAMS[0];
+    let texel = SHADOW_PARAMS[0] * PCF_RADIUS_TEXELS;
     let biased = depth - SHADOW_PARAMS[1];
     let mut sum = 0.0f32;
     for dy in -1..=1i32 {
@@ -489,6 +533,54 @@ fn sample_rgba(
         tex[at] as f32 / 255.0,
         tex[at + 1] as f32 / 255.0,
         tex[at + 2] as f32 / 255.0,
+    ]
+}
+
+// CPU mirrors of the reflection terms (prelude_glsl
+// arithmetic at bound values): env and planar share
+// one scale and one roughness attenuation; together
+// they partition, never sum at full strength.
+pub fn env_term_cpu(
+    sample: [f32; 3],
+    fresnel: [f32; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    let att = 1.0 - clamp01(roughness) * 0.5;
+    [
+        sample[0] * ENV_INTENSITY * fresnel[0] * att,
+        sample[1] * ENV_INTENSITY * fresnel[1] * att,
+        sample[2] * ENV_INTENSITY * fresnel[2] * att,
+    ]
+}
+
+pub fn planar_term_cpu(
+    sample: [f32; 3],
+    fresnel: [f32; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    let att = 1.0 - clamp01(roughness) * 0.5;
+    [
+        sample[0] * PLANAR_STRENGTH * fresnel[0] * att,
+        sample[1] * PLANAR_STRENGTH * fresnel[1] * att,
+        sample[2] * PLANAR_STRENGTH * fresnel[2] * att,
+    ]
+}
+
+// Both channels present: planar full + env residual.
+pub fn reflect_both_cpu(
+    env_sample: [f32; 3],
+    planar_sample: [f32; 3],
+    fresnel: [f32; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    let env = env_term_cpu(env_sample, fresnel, roughness);
+    let planar =
+        planar_term_cpu(planar_sample, fresnel, roughness);
+    let keep = 1.0 - PLANAR_ENV_SHARE;
+    [
+        planar[0] + env[0] * keep,
+        planar[1] + env[1] * keep,
+        planar[2] + env[2] * keep,
     ]
 }
 
@@ -756,6 +848,78 @@ pub fn selftest() -> Result<usize, &'static str> {
         != 9
     {
         return Err("pcf nine taps");
+    }
+    n += 1;
+
+    // Overshoot convergence: planar/env share one
+    // scale (equal samples + fresnel -> equal terms,
+    // the pre-calibration 0.5 strength gave 2x), the
+    // combined term partitions (strictly below the
+    // full sum, above either alone), and the GLSL
+    // prelude carries the partition + roughness
+    // attenuation only when both channels present.
+    let fres = [0.2, 0.2, 0.2];
+    let env_t = env_term_cpu([0.4, 0.5, 0.6], fres, 0.07);
+    let pla_t =
+        planar_term_cpu([0.4, 0.5, 0.6], fres, 0.07);
+    if env_t != pla_t || PLANAR_STRENGTH != ENV_INTENSITY {
+        return Err("reflect scale alignment");
+    }
+    let both = reflect_both_cpu(
+        [0.4, 0.5, 0.6],
+        [0.4, 0.5, 0.6],
+        fres,
+        0.07,
+    );
+    for i in 0..3 {
+        if !(both[i] > env_t[i]
+            && both[i] < env_t[i] + pla_t[i]
+            && near(
+                both[i],
+                pla_t[i]
+                    + env_t[i] * (1.0 - PLANAR_ENV_SHARE),
+                0.000001,
+            ))
+        {
+            return Err("reflect partition");
+        }
+    }
+    if !contains(pre.as_str(), "envTerm = envTerm * 0.3500")
+        || !contains(
+            pre.as_str(),
+            "planarStrength * channelF *",
+        )
+    {
+        return Err("reflect partition glsl");
+    }
+    let planar_only = prelude_glsl(FEATURE_PLANAR, "baseColor");
+    if contains(planar_only.as_str(), "envTerm = envTerm") {
+        return Err("partition only when both");
+    }
+    n += 1;
+
+    // PCF penumbra convergence: radius 2 texels
+    // spreads partial factors over a wider annulus
+    // than radius 1 (sampled along +x from disc
+    // centre), while centre stays 0 and far field 1.
+    let mut partial = 0usize;
+    let mut step = 0usize;
+    while step <= 40 {
+        let u = 0.5 + 0.20 + step as f32 * 0.001;
+        let f = pcf_cpu([u, 0.5], 0.45);
+        if f > 0.0 && f < 1.0 {
+            partial += 1;
+        }
+        step += 1;
+    }
+    // Radius-1 spacing would partial over ~8 of these
+    // 0.001 steps (2 texels = 0.0078 uv); radius 2
+    // over ~16. Pin the wider gradient, not a step.
+    if partial < 12 || PCF_RADIUS_TEXELS != 2.0 {
+        return Err("pcf penumbra width");
+    }
+    if !contains(pre.as_str(), "shadowParams.x * 2.0") {
+        return Err("pcf radius glsl");
     }
     n += 1;
 

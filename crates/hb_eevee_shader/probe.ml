@@ -1,15 +1,9 @@
-(* hb_eevee_shader probe driver (OCaml 4.14.1 glue only).
-   Compile crate standalone (rattle --unproved, precompiled
-   std .rti, hb_pc_spirv real dep) + selftest; lower variants
-   to build/eevee-shader-gpu/; SwiftShader (software Vulkan)
-   C harness in build/: module load + pipeline link 7/7,
-   corrupted module rejected at pipeline creation (forked),
-   welcome frame 854x480 5 bands, channel frame 5 bands
-   (none/env/planar/shadow/all, scene-baked envAtlas +
-   generated planar/shadow bound 1..3), bloom frame. build/ only,
-   never preview/ledger; bob traced sole acceptance truth.
-   Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml
-   Exit 0 ok; 3 BLOCKED (cc/libvulkan/ICD missing); 1 mismatch. *)
+(* hb_eevee_shader probe (OCaml glue): rattle
+   --unproved + std .rti + selftest; SwiftShader
+   (software Vulkan) harness: module/link 7/7,
+   corrupted rejection, welcome/channel 5 bands,
+   bloom frame. build/ only; bob traced sole truth.
+   Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml (0 ok/3 BLOCKED/1 mismatch) *)
 #load "unix.cma";;
 #use "rattle_std.ml";;
 let getenv_or k d = try Sys.getenv k with Not_found -> d
@@ -794,6 +788,17 @@ int main(int argc, char** argv) {
             printf("FAIL planar band not brighter\n"); return 1; }
         if (!(clum[3] < clum[0] - 1.0 && centre < edge - 3.0)) {
             printf("FAIL shadow band not darker centre\n"); return 1; }
+        /* Overshoot gates (pre deltas +7.2/+19.0/+25.0):
+           planar <2x env, all partitions not sums. */
+        double d_env = clum[1] - clum[0];
+        double d_planar = clum[2] - clum[0];
+        double d_shadow = clum[3] - clum[0];
+        double d_all = clum[4] - clum[0];
+        if (!(d_planar < 2.0 * d_env && d_all < 18.0
+              && d_all < d_env + d_planar + d_shadow - 1.0
+              && clum[4] > clum[2] + 0.5)) {
+            printf("FAIL channel overshoot convergence\n");
+            return 1; }
         FILE* cout = fopen(argv[34], "wb");
         if (!cout) { printf("FAIL open %s\n", argv[34]); return 1; }
         fprintf(cout, "P6\n%u %u\n255\n", W, H);
