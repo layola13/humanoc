@@ -504,6 +504,67 @@ any/L/R 1% both 5%；floor px 定义差 275548 vs
 283056 保留 5% 并登记），收紧后复跑全绿。帧只落
 `build/`，不进 preview/台账，bob traced 唯一验收。
 
+## 10. Dark 分布 + TL/底部真修 + VSM 第二帧 cache 真执行
+
+空间诊断（854×480 分区，eevee s7a vs bob traced）：
+TLtop 0.514/0.521、TLleft 0.432/0.433 已对齐，TL 差
+全在 TLmid 远地板（0.251 vs 0.431），mid-right 地板
+0.063/86% dark vs bob 0.208/0%；底部 1/4 是均匀光池
+0.192/0% dark vs bob 0.127/60.6%（78% 底部像素挤在
+display 0.10–0.15）。dark 在错位置，不只是少。
+归因 factorial（CPU 全帧，main.rt stage 8）：no-bloom
+dark 16.05%（bloom 洗暗区）、no-fill 底部
+0.144/32% dark（fill 池）、no-spec 底部 0.136
+（streak）、no-glowL TL 0.293。fill diffuse 距离归一化
+（IBL 替身去近场池，`fill_diffuse_dist_pow`）实测无效
+（底部角落离 fill 也远：pow2 底部 0.192→0.185、dark
+反降），保持 0 并登记。
+
+真机制三项（`bright_core.rt` knob，CPU/GPU 同参数）：
+(1) 光泽地板 backdrop env-specular（`env_spec_scale`
+0.22）：镜像方向采样 backdrop glow 分布（只取 glow
+部分，含背景常数时 scale 0.1 即 dark→0）× Fresnel ×
+GGX directional albedo，远地板掠射反射抬 TLmid；
+(2) tonemap 对比度（exposure 1.3 / gamma 0.67，旧
+0.85/0.52 阴影抬升把底部 HDR ~0.02 抬到 display
+0.12，永不 dark）；(3) fill 0.38 + bloom 0.4 +
+diffuse 0.92 削池，glowL 8.4 买回。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，854×480，
+GPU 帧 build/ only，bob traced 唯一验收）**：
+
+| 量 | s7a | 本轮 GPU | CPU mirror | bob traced |
+|---|---|---|---|---|
+| mean | 0.2755 | 0.2541 | 0.2541 | 0.2761 |
+| bright >0.5 | 15.13% | 16.16% | 16.14% | 15.05% |
+| dark <0.08 | 13.42% | 15.72% | 15.29% | 16.98% |
+| shoulder/mid/core | 8.72/3.16/3.26% | 9.71/3.20/3.26% | 9.69/3.20/3.26% | 8.42/3.08/3.54% |
+| TL 象限 | 0.382 | 0.4065 | 0.4064 | 0.4759 |
+| 底部 1/4 mean/dark | 0.192/0% | 0.1478/45.05% | 0.1478/44.08% | 0.1272/60.6% |
+| diffuse/specular buffer | 0.6040/0.0415 | 0.4094/0.0520 | 0.4089/0.0560 | — |
+| bloom added mean | 0.0295 | 0.0159 | 0.0162 | — |
+
+dark 差 3.56pp→1.26pp、TL 差 0.094→0.069、底部
+mean 差 0.065→0.021、底部 dark 0%→45%。mean
+-8% 如实登记：s7a 的 mean 对齐是底部池补偿 TL/远
+地板缺口，削池后暴露 planar/env 能量缺口（所属线
+loud blocked），不以曝光/池子掩盖。specular GPU/CPU
+差 7.1% 为 RGBA8 viz scale16 量化截断（env-spec 低值
+铺满地板），probe 带宽 10% 登记。probe 门限：dark 差
+双边 0..3pp、TL 差 ≤0.09、底部 mean 差 ≤0.03、
+bottom_dark ≥35%、mean ±10%、bright/shoulder ±2pp。
+selftest 46→47（env-spec/tonemap 已知点）。
+
+**VSM 第二帧 cache 真执行**（§8 残余推进）：GPU
+tagging pass 第二帧重跑，mask 与第一帧 diff 0；
+持久分配 frame2 hits 92 / dirty 0，caster raster
+整帧跳过，direct/class 两 pass 重采样缓存 atlas +
+页表，readback 与第一帧逐字节 diff 0/0（空 dirty
+重渲会清 atlas 翻影区类，门限可抓）。probe 新增
+三项零差断言。残余：增量 dirty 页重渲需 load-op
+pass（hb_gpu 几何 pass 只 clear，范围外）、LOD 粗
+回退、缩放 tilemap 不变。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern

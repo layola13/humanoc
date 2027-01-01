@@ -26,7 +26,7 @@ use hb_gpu::geometry::HostBuffer;
 use hb_gpu::sys::*;
 
 use crate::bright_core::{
-    calibrated_params, previous_params, SourceParams,
+    calibrated_params, s7a_params, SourceParams,
 };
 use crate::culling::TILE_MARGIN;
 use crate::gpu_bloom::run_gpu_bloom;
@@ -93,6 +93,17 @@ pub struct GpuWelcomeResult {
     pub vsm_failed: usize,
     pub vsm_frame2_hits: usize,
     pub vsm_frame2_dirty: usize,
+    /// Second-frame GPU cache execution (dark-zone
+    /// round): tagging pass re-run on GPU, mask
+    /// diff vs frame 1, caster raster skipped
+    /// (dirty 0), direct/class frame passes
+    /// re-sample the cached atlas; byte diffs vs
+    /// the frame-1 readbacks must be 0. Previously
+    /// frame-2 cache was CPU-only + intra-frame
+    /// reuse (docs §8 residual).
+    pub vsm_frame2_tag_diff: usize,
+    pub vsm_frame2_direct_byte_diff: usize,
+    pub vsm_frame2_class_byte_diff: usize,
     pub vsm_taps_checked: usize,
     pub vsm_taps_missing: usize,
     pub frame_mean_lum: f64,
@@ -204,6 +215,18 @@ fn expect_bytes(
             "{} readback missing", what
         ))),
     }
+}
+
+fn byte_diff(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            n += 1;
+        }
+        i += 1;
+    }
+    n + a.len().abs_diff(b.len())
 }
 
 fn stats_of(values: &[f32]) -> (usize, usize, usize) {
@@ -336,7 +359,7 @@ fn frame_uniform_values(
         mode,
     ]);
     push4(&mut v, [
-        WELCOME_EXPOSURE,
+        params.tonemap_exposure,
         SHADOW_DEPTH_BIAS,
         SHADOW_NORMAL_OFFSET,
         WELCOME_AMBIENT,
@@ -388,6 +411,19 @@ fn frame_uniform_values(
         params.glow_left_scale,
         params.diffuse_scale,
         params.spec_knee,
+    ]);
+    // Dark-zone round (bright_core.rt): uCore3 =
+    // (env_spec_scale, fill_diffuse_dist_pow,
+    // fill reference distance, tonemap_gamma).
+    let fill_rel = sub(
+        crate::welcome::BODY_CENTER, lights[2].pos);
+    let fill_ref = crate::welcome::dot(fill_rel, fill_rel)
+        .sqrt();
+    push4(&mut v, [
+        params.env_spec_scale,
+        params.fill_diffuse_dist_pow,
+        fill_ref,
+        params.tonemap_gamma,
     ]);
     v
 }
@@ -690,7 +726,39 @@ unsafe fn run_with_atlas(
          class_rgba, diffuse_viz_rgba,
          specular_viz_rgba, bloom_viz_rgba,
          bloom_added_mean_lum) = buffers_outcome?;
-    let baseline = previous_params();
+    // Second-frame VSM cache execution: re-run the
+    // GPU tagging pass; the persistent allocation
+    // serves the identical tag set from cache
+    // (frame2_hits/dirty in tag.alloc), so the
+    // caster raster is skipped entirely and the
+    // direct/class passes re-sample the cached
+    // atlas + page table. Byte-identical readbacks
+    // prove the cached pages are the ones sampled
+    // (a re-raster with empty dirty would clear
+    // the atlas and flip the shadow classes).
+    let tag2 = run_vsm_tagging(
+        dev, sampler, &words.fullscreen, &words.vsm_tag)?;
+    let mut frame2_tag_diff = 0usize;
+    let mut ti2 = 0usize;
+    while ti2 < VSM_TILE_COUNT {
+        if tag2.mask[ti2] != tag.mask[ti2] {
+            frame2_tag_diff += 1;
+        }
+        ti2 += 1;
+    }
+    let frame2_direct = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        0.0, &calibrated,
+    )?;
+    let frame2_class = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        1.0, &calibrated,
+    )?;
+    let frame2_direct_byte_diff =
+        byte_diff(&frame2_direct, &direct_rgba);
+    let frame2_class_byte_diff =
+        byte_diff(&frame2_class, &class_rgba);
+    let baseline = s7a_params();
     let (base_diffuse_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
         2.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
@@ -713,6 +781,9 @@ unsafe fn run_with_atlas(
         pre_bloom_rgba, bloom_viz_rgba,
         bloom_added_mean_lum,
         base_frame_rgba, base_bloom_added_mean_lum,
+        frame2_tag_diff,
+        frame2_direct_byte_diff,
+        frame2_class_byte_diff,
     ))
 }
 
@@ -817,7 +888,9 @@ unsafe fn run_composite_and_refs(
             WELCOME_BACKGROUND[0] as f32,
             WELCOME_BACKGROUND[1] as f32,
             WELCOME_BACKGROUND[2] as f32,
-            WELCOME_EXPOSURE as f32,
+            params.tonemap_exposure as f32,
+            params.tonemap_gamma as f32,
+            0.0, 0.0, 0.0,
         ],
         "welcome composite uniform",
     )?;
@@ -838,6 +911,8 @@ unsafe fn run_composite_and_refs(
         dev, sampler, &words.fullscreen,
         diffuse_buf, specular_buf, gbuffer,
         params.bloom_strength_scale,
+        params.tonemap_exposure,
+        params.tonemap_gamma,
     )?;
     let frame_rgba = bloom.frame_rgba;
     let direct_rgba = run_frame_pass(
