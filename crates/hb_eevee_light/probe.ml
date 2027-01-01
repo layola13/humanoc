@@ -945,8 +945,8 @@ check "env-diffuse gpu before/after"
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      (* Vs bob traced (bake arm s25_bake135_knee075): mean -0.3%, dark -0.73pp, TL gap 0.0001,
-         bottom mean gap +0.0118 / bottom-dark gap +2.74pp bounded so shape regression fails. *)
+      (* Vs bob traced (GGX-integral arm s26_integral_m250): mean -0.4%, dark -0.16pp, TL gap -0.0004,
+         bottom mean gap +0.0112 / bottom-dark gap +4.87pp bounded so shape regression fails. *)
 check "eevee mean lum within 3% of bob traced"
 (abs_float (emean -. bmean) <= 0.03 *. bmean)
 (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
@@ -956,10 +956,10 @@ check "distribution vs bob (dark/TL/bottom gaps registered)"
 && abs_float (eshoulder -. bshoulder) <= 0.02
 && abs_float (emid -. bmid) <= 0.01
 && abs_float (ecore -. bcore) <= 0.01
-&& abs_float (edark -. bdark) <= 0.015
+&& abs_float (edark -. bdark) <= 0.008
 && abs_float (bquad.(0) -. equad.(0)) <= 0.01
 && ebottom -. bbottom >= 0.0
-&& ebottom -. bbottom <= 0.016
+&& ebottom -. bbottom <= 0.014
 && ebdark >= 0.55
 && abs_float (bbdark -. ebdark) <= 0.05)
 (Printf.sprintf

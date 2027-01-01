@@ -286,9 +286,8 @@ pub fn mirror_dir(
 pub const MIRROR_BLUR_SAMPLES: usize = 8;
 pub const MIRROR_GOLDEN_ANGLE: f64 = 2.39996323;
 
-pub fn mirror_cone_dir(
+pub fn mirror_cone_half(
     normal: [f64; 3],
-    view: [f64; 3],
     roughness: f64,
     sample: usize,
 ) -> [f64; 3] {
@@ -323,12 +322,147 @@ pub fn mirror_cone_dir(
             + normal[a] * cos_h;
         a += 1;
     }
+    h
+}
+
+pub fn mirror_cone_dir(
+    normal: [f64; 3],
+    view: [f64; 3],
+    roughness: f64,
+    sample: usize,
+) -> [f64; 3] {
+    let h = mirror_cone_half(normal, roughness, sample);
     let vdh = dot(view, h);
     [
         2.0 * vdh * h[0] - view[0],
         2.0 * vdh * h[1] - view[1],
         2.0 * vdh * h[2] - view[2],
     ]
+}
+
+/// Smith G1 for GGX (separable form, own code):
+/// 2*ndx / (ndx + sqrt(alpha^2 + (1-alpha^2)
+/// ndx^2)); alpha = roughness^2. G = G1(ndv)
+/// G1(ndl) in the lobe estimator below.
+pub fn smith_g1(ndx: f64, roughness: f64) -> f64 {
+    let alpha = roughness * roughness;
+    let ndx = ndx.max(0.0).min(1.0);
+    2.0 * ndx
+        / (ndx
+            + (alpha * alpha
+                + (1.0 - alpha * alpha) * ndx * ndx)
+                .sqrt())
+}
+
+/// True single-scatter GGX lobe integral
+/// estimator weight for one stratified
+/// half-vector sample (env-specular integral
+/// round, factorial s26). The reflected
+/// specular is integral over incident dirs of
+/// L(wi) D F G / (4 ndv ndl) * ndl dwi.
+/// Sampling h from the GGX distribution
+/// (pdf_h = D * ndh, dwi = 4 vdh dh) gives
+/// the per-sample weight F(vdh) * G(ndv,ndl)
+/// * vdh / (ndv * ndh), ndl = 2 vdh ndh - ndv;
+/// the sample mean of L(refl) * weight is the
+/// lobe integral (constant L: the directional
+/// albedo with Fresnel, no fitted ggx_albedo
+/// factor and no F(ndv) centre-ray stand-in).
+/// Below-horizon / back-facing samples weigh
+/// exactly 0 (masking inside G and the ndl
+/// gate, not a post-hoc radiance mask).
+/// Roughness 0 collapses h onto n: weight =
+/// F(ndv) exactly (G1 = 1 at alpha 0).
+/// GLSL mirror: gpu_welcome_shaders.rt frame
+/// fragment, flag in uEnvA0.w.
+pub fn ggx_lobe_weight(
+    normal: [f64; 3],
+    view: [f64; 3],
+    roughness: f64,
+    sample: usize,
+) -> f64 {
+    let h = mirror_cone_half(normal, roughness, sample);
+    let ndv = dot(normal, view).max(0.0).min(1.0);
+    let ndh = dot(normal, h).max(0.0).min(1.0);
+    let vdh = dot(view, h);
+    let ndl = 2.0 * vdh * ndh - ndv;
+    if ndv <= 0.0 || ndh <= 0.0 || vdh <= 0.0
+        || ndl <= 0.0
+    {
+        return 0.0;
+    }
+    let fres = 0.04 + 0.96 * (1.0 - vdh.min(1.0)).powi(5);
+    fres * smith_g1(ndv, roughness)
+        * smith_g1(ndl, roughness) * vdh
+        / (ndv * ndh)
+}
+
+/// Constant-radiance lobe integral by the
+/// 8-sample estimator (selftest truth pair).
+pub fn ggx_lobe_estimate(
+    normal: [f64; 3],
+    view: [f64; 3],
+    roughness: f64,
+) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0usize;
+    while i < MIRROR_BLUR_SAMPLES {
+        sum += ggx_lobe_weight(normal, view, roughness, i);
+        i += 1;
+    }
+    sum / MIRROR_BLUR_SAMPLES as f64
+}
+
+/// Constant-radiance lobe integral by direct
+/// quadrature over the half-vector hemisphere:
+/// integral of D(h) F G vdh/ndv dh (the
+/// estimator expectation). Selftest truth;
+/// not on the frame path.
+pub fn ggx_albedo_direct(
+    ndv: f64,
+    roughness: f64,
+) -> f64 {
+    let alpha = roughness * roughness;
+    let view = [(1.0 - ndv * ndv).max(0.0).sqrt(), 0.0, ndv];
+    let normal = [0.0, 0.0, 1.0];
+    let (n_theta, n_phi) = (128usize, 256usize);
+    let d_theta = std::f64::consts::FRAC_PI_2
+        / n_theta as f64;
+    let d_phi = 2.0 * std::f64::consts::PI
+        / n_phi as f64;
+    let mut acc = 0.0;
+    let mut i = 0usize;
+    while i < n_theta {
+        let theta = (i as f64 + 0.5) * d_theta;
+        let (sin_t, cos_t) = (theta.sin(), theta.cos());
+        let denom = cos_t * cos_t * (alpha * alpha - 1.0)
+            + 1.0;
+        let d = alpha * alpha
+            / (std::f64::consts::PI * denom * denom);
+        let mut j = 0usize;
+        while j < n_phi {
+            let phi = (j as f64 + 0.5) * d_phi;
+            let h = [
+                sin_t * phi.cos(),
+                sin_t * phi.sin(),
+                cos_t,
+            ];
+            let vdh = dot(view, h);
+            let ndl = 2.0 * vdh * cos_t - ndv;
+            if vdh > 0.0 && ndl > 0.0 {
+                let fres = 0.04
+                    + 0.96 * (1.0 - vdh.min(1.0)).powi(5);
+                acc += d * fres
+                    * smith_g1(ndv, roughness)
+                    * smith_g1(ndl, roughness)
+                    * vdh / ndv * sin_t * d_theta * d_phi;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let _ = normal;
+    acc
 }
 
 /// Scene radiance along one reflected ray:
@@ -429,6 +563,15 @@ pub fn mirror_specular(
     } else {
         1
     };
+    // Integral form (mirror_ggx_integral != 0,
+    // factorial s26): per-sample estimator
+    // weight ggx_lobe_weight replaces the plain
+    // mean x F(ndv) x fitted ggx_albedo. Blur
+    // off / roughness 0 keeps the single centre
+    // sample (weight F(ndv) * G, exact F at
+    // roughness 0). Flag 0 is the exact legacy
+    // form below, bit-untouched.
+    let integral = params.mirror_ggx_integral != 0.0;
     let mut rad = [0.0; 3];
     let mut i = 0usize;
     while i < samples {
@@ -442,19 +585,37 @@ pub fn mirror_specular(
         if dot(refl, normal) > 0.0 {
             let sample_rad =
                 reflected_radiance(origin, refl, params);
+            let w = if integral && samples == 1 {
+                // Centre sample: h = n, vdh = ndl
+                // = ndv, ndh = 1.
+                let f = 0.04
+                    + 0.96 * (1.0 - ndv).powi(5);
+                let g = smith_g1(ndv, eff_rough);
+                f * g * g
+            } else if integral {
+                ggx_lobe_weight(
+                    normal, view, eff_rough, i,
+                ) / samples as f64
+            } else {
+                1.0 / samples as f64
+            };
             let mut a = 0usize;
             while a < 3 {
-                rad[a] += sample_rad[a] / samples as f64;
+                rad[a] += sample_rad[a] * w;
                 a += 1;
             }
         }
         i += 1;
     }
-    let fres = 0.04 + 0.96 * (1.0 - ndv).powi(5);
-    let weight = params.mirror_scale
-        * fres
-        * ggx_albedo(eff_rough, ndv)
-        * spec_scale;
+    let weight = if integral {
+        params.mirror_scale * spec_scale
+    } else {
+        let fres = 0.04 + 0.96 * (1.0 - ndv).powi(5);
+        params.mirror_scale
+            * fres
+            * ggx_albedo(eff_rough, ndv)
+            * spec_scale
+    };
     [rad[0] * weight, rad[1] * weight, rad[2] * weight]
 }
 
@@ -524,6 +685,30 @@ pub fn mirror_selftest() -> Result<usize, &'static str> {
         }
         m
     };
+    // True GGX lobe integral (s26): 8-strata
+    // estimator vs direct half-vector quadrature
+    // of the same integral (constant radiance),
+    // roughness-0 exact F(ndv), grazing above
+    // steep, legacy flag twin differs.
+    let lobe_ok = |ndv: f64, rough: f64| {
+        let view = [
+            (1.0 - ndv * ndv).sqrt(), 0.0, ndv,
+        ];
+        let est = ggx_lobe_estimate(
+            [0.0, 0.0, 1.0], view, rough);
+        let direct = ggx_albedo_direct(ndv, rough);
+        direct > 0.0
+            && (est - direct).abs() <= 0.20 * direct
+    };
+    let mut legacy = cal;
+    legacy.mirror_ggx_integral = 0.0;
+    let body_legacy = mirror_specular(
+        [0.0, -1.2, 0.0], [0.0, 0.0, 1.0], view_body,
+        0.07, 1.0, &legacy);
+    let f_body = 0.04
+        + 0.96 * (1.0 - view_body[2]).powi(5);
+    let est_rough0 = ggx_lobe_estimate(
+        [0.0, 0.0, 1.0], view_body, 0.0);
     if zero != [0.0; 3]
         || far[1] <= near[1]
         || far[1] <= 0.0
@@ -535,13 +720,24 @@ pub fn mirror_selftest() -> Result<usize, &'static str> {
         || cal.fill_diffuse_scale >= dark.fill_diffuse_scale
         || cal.mirror_blur != 1.0
         || dark.mirror_blur != 0.0
+        || cal.mirror_ggx_integral != 1.0
+        || dark.mirror_ggx_integral != 0.0
         || body_sharp[0] <= 0.0
-        || (body_rough0[0]
-            / ggx_albedo(0.0, view_body[2])
-            - body_sharp[0]
-                / ggx_albedo(0.07, view_body[2]))
-            .abs()
-            > 1.0e-9
+        || body_rough0[0] <= 0.0
+        || (body_rough0[0] / body_sharp[0] - 1.0)
+            .abs() > 0.01
+        || (est_rough0 - f_body).abs() > 1.0e-9
+        || !lobe_ok(0.10, 0.07)
+        || !lobe_ok(0.30, 0.35)
+        || !lobe_ok(0.80, 0.35)
+        || !lobe_ok(0.30, 0.60)
+        || ggx_lobe_estimate(
+            [0.0, 0.0, 1.0], [0.995, 0.0, 0.10], 0.07)
+            <= ggx_lobe_estimate(
+                [0.0, 0.0, 1.0], view_body, 0.07)
+        || body_legacy[0] <= 0.0
+        || (body_legacy[0] - body[0]).abs()
+            <= 1.0e-6 * body[0]
         || body_blur_hi[0] >= body_sharp_hi[0]
         || body_blur_hi[0] <= 0.0
         || spread(0.0) > 1.0e-12

@@ -25,7 +25,9 @@ LOD/clipmap（§14），bottom 轮修 bottom placement 并
 rect diffuse 换成 SH L0+L1 环境辐照度（§16，§15
 亮度表已被 §16 取代），dark/bottom/bake 轮把
 拟合质心换成 SH L0+L1+L2 env bake、panel 改
-emissive-only（§17，§16 亮度表已被 §17 取代）。
+emissive-only（§17，§16 亮度表已被 §17 取代），
+env-specular 轮把 mirror-ray 近似换成真 GGX
+lobe 积分估计器（§18，§17 亮度表已被 §18 取代）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -1020,6 +1022,88 @@ mean 0.0203→0.0186 为 knee 压缩 streak
 blocked）；panel 他灯 diffuse 已清、自灯
 项门控为零已实证；env specular 仍
 mirror-ray 近似。
+
+## 18. Env specular 真 GGX lobe 积分（本轮）
+
+**基线复现**（HEAD 47be69d，本线自 8e5b915 未动）：
+GPU mean 0.2753 / bright 14.90% / dark 16.25%
+vs bob traced 0.2761 / 15.05 / 16.98，bottom
+0.1390/63.34% vs 0.1272/60.60%，probe exit 0。
+
+**归因 factorial s26**（CPU 全帧）：bottom 池
+主因 LTC streak（noltcspec bottom
+0.1390→0.0762、mid 3.20→0.04%），mirror 次之
+（nomirror bottom→0.1170、mean→0.2116、dark
+→43.65%），bloom 小（nobloom bottom→0.1378）。
+bc1 列即 LTC streak 池，非 mirror 放置。
+
+**机制**（`mirror_reflect.rt`，CPU + GLSL 同公式，
+flag `mirror_ggx_integral` / uEnvA0.w）：env
+specular 由 mirror-ray 近似（8 样本反射辐照度
+平坦平均 × F(ndv) × 拟合 ggx_albedo）换成真
+单散射 GGX lobe 积分估计器——半向量按 GGX
+分布分层采样（pdf_h = D·ndh，dwi = 4·vdh·dh），
+逐样本权重 F(vdh)·G(ndv,ndl)·vdh/(ndv·ndh)
+（Smith G1 分离式，ndl = 2·vdh·ndh − ndv，
+地平线下样本权重恰 0），样本平均即
+∫L(wi)·D·F·G/(4·ndv·ndl)·ndl dwi。常辐照度时
+即带 Fresnel 的方向反照率，无拟合因子。
+roughness 0 精确 F(ndv)；blur 关为中心样本
+F·G²。flag 0 = 精确旧臂（s26_legacy 逐数复现
+上轮 CPU 表）。GPL 一行未抄。selftest 验
+8 层估计器 vs 半向量半球直接求积真值
+（ndv/roughness 四点，相对差 ≤20%，实测
+0.7–15% 系统性偏低为分层漏峰登记）、
+roughness 0 精确、掠射 > 陡射、legacy twin
+有差。
+
+**factorial s26 拒绝登记**：integral 同 scale
+2.6 mean 0.2767 过 bob、TL 0.4788 过冲
+（掠射远地板 1/E 抬升）；m245 dark 17.07%
+过冲、mean 0.2740；m23 dark 17.91%；
+integral_sharp bright 15.00% 但 TL 0.4793、
+shoulder 8.55% 过；glow 回付臂（glow74 /
+m253_glow76）bright/shoulder 掉到
+14.55/8.12、14.70/8.26 拒绝。定版
+s26_integral_m250（mirror_scale 2.6→2.50
+能量配平，tonemap 1.3/0.67 未动、无全局曝光）。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，
+854×480，selftest 53 项 + probe 全绿 exit 0，
+帧 build/ only，bob traced 唯一验收）**：
+
+| 量 | 上轮 GPU | 本轮 GPU | 本轮 CPU | bob traced |
+|---|---|---|---|---|
+| mean | 0.2753 | **0.2749** | 0.2749 | 0.2761 |
+| bright | 14.90% | **14.89%** | 14.86% | 15.05% |
+| dark | 16.25% | **16.82%** | 16.76% | 16.98% |
+| shoulder/mid/core | 8.45/3.19/3.26 | 8.44/3.19/3.26 | 8.41/3.20/3.26 | 8.42/3.08/3.54 |
+| TL | 0.4758 | **0.4755** | 0.4756 | 0.4759 |
+| bottom mean/dark | 0.1390/63.34% | **0.1384/65.47%** | 0.1384/65.48% | 0.1272/60.60% |
+
+dark 差 −0.73pp→**−0.16pp**、bottom mean 差
++0.0118→+0.0112、TL 差 −0.0001→−0.0004；
+mean 差 −0.3%→−0.4%、bottom-dark 差
++2.74pp→+4.87pp 如实登记为交换（bottom
+mean 仍过而 dark 分数更过 = bc1 streak 亮池
++ 其余 bottom 偏暗的 placement frontier，
+归因已测：LTC streak 主因）。probe 门限收紧：
+dark 差 ≤0.8pp、bottom 差 ≤0.014（bottom-dark
+门限 5pp 不放宽，实测 4.87pp 贴线登记）。
+负向探针：flag 0 legacy 逐数复现、scale 0
+精确零（selftest）、坏 ICD BLOCKED exit 3
+无帧。bloom/reflect 未削（added mean
+0.0186 不变）。
+
+残余：bottom mean +0.0112 / bottom-dark
++4.87pp（bc1 LTC streak placement frontier，
+spec_knee 已压峰、真 panel 镜像放置属
+planar/envAtlas 其他线 loud blocked）；
+bounce lobe 峰值/质心仍为命名声明非真
+envAtlas bake；GGX 估计器 8 层分层系统性
+偏低 ≤15%（高 roughness）、单散射无多重
+散射补偿；mean −0.4% / core −0.28pp；
+真 GPU 未验。
 
 ## Blocked（如实登记，不假修）
 
