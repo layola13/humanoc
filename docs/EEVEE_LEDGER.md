@@ -26,7 +26,17 @@
   真执行：envAtlas 纹理改为场景烘焙（envbake 八面体
   128² texel ×16 子采样射线打 welcome frame 值组成的
   捕获场景）替代解析生成渐变，绑定 1 真采样（见
-  「envAtlas 场景烘焙」节）；planar/shadow 纹理仍生成数据。
+  「envAtlas 场景烘焙」节）；planar/shadow 纹理仍生成数据。本线 bloom 已从
+  extract 单项扩到自有 GLSL 金字塔真执行
+  （extract→4×down tent→4×up-add→composite，
+  10 draw，合成 welcome 向量场景、非场景 pass
+  接线），本轮 bright core 校准（thr 0.35→0.28/
+  knee 0.25→0.18/composite 0.50→0.60/sat
+  1.15→1.20）：extract 峰 0.843→0.937、GPU
+  halo_gain 3.94→5.81/255、core_px 9742→11434、
+  corner_gain 0.00 不变（见「bloom 金字塔 +
+  bright core」节）。语义抄入仍 0，未抄 0 ≠
+  抄完；bloom 执行面 ≠ Eevee bloom pass 接通。
   Eevee pass 真跑仍为
   **0**：该帧是自有 shader 段的带状合成、非场景几何/pass
   执行，只落 build/，无预览、不进相似度/verify 台账；
@@ -216,20 +226,43 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     （RGBA8 clamp x3 glow，483 texel 计数）、
     roughness 预滤波 mip 链（单层、lod clamp）、
     planar pass 真渲染反射图、shadow atlas/tilemap/
-    VSM 生成与更新、bloom blur/composite（线6）、
-    welcome 行请求通道位与场景纹理绑定。采样项
-    落地 ≠ reflect/bloom 场景完成，未抄 0 ≠ 抄完。
+    VSM 生成与更新、welcome 行请求通道位与场景
+    纹理绑定。bloom blur/composite 本线已自有
+    金字塔真执行（合成输入，见 bloom 节），但
+    场景 HDR 输入接线、RGBA8/no-HDR、Karis
+    firefly、dirt/lens、temporal 仍 blocked。
+    采样/金字塔落地 ≠ reflect/bloom 场景完成，
+    未抄 0 ≠ 抄完。
 
 ## 执行面（单独计数，2027-01-01 实测）
 
-各线已提交状态以 git log 实测为准（未提交工作不代报）：
-线1 hb_eevee_core `65155b7`、线2 hb_eevee_material `8d38e3e`、
-线3 hb_eevee_light `e7819e5`、线4 hb_eevee_probe `3a20772`、
-线5 hb_eevee_volume `ce4c90f`、线6 hb_eevee_post `7b2663e`、
-线7 hb_eevee_deferred `78e7668`、线8 hb_eevee_shader `cf79e1b`，
-接线 `f3788a5`（build.ml + hb_cli selftest，454 checks 全绿，
-该数为接线时实测，本节新增 checks 后总数待协调者复测）。
-他线执行深度各自台账/提交说明，本节只记本线执行面。
+各线已提交状态以 git log 实测为准（未提交工作不代报，
+HEAD `5937ca3` 时）：线1 hb_eevee_core `b2747bb`、
+线2 hb_eevee_material `8a599f5`、线3 hb_eevee_light
+`0a12690`、线4 hb_eevee_probe `ab3f585`、线5
+hb_eevee_volume `5937ca3`、线6 hb_eevee_post `2a819c9`、
+线7 hb_eevee_deferred `98dcd0a`、线8 hb_eevee_shader
+`3ddace3`（本轮 bright core 在其上，未提交前不计）。
+接线 `f3788a5`（build.ml + hb_cli selftest，454 checks
+全绿，该数为接线时实测，总数待协调者复测）。
+他线执行深度各自台账/提交说明；下表只转记各线
+commit 自报的 bloom/reflect/bright 数字（线8 未复测、
+不代报完成，语义面抄入仍 0、未抄 0 ≠ 抄完）：
+
+| 线/commit | bloom/reflect/bright 自报数字（commit 原文口径） |
+|---|---|
+| 1 `b2747bb` | 6 级金字塔 2..64px、welcome thr 0.60→0.30 strength 0.455 halo_px 64652 bright>128 9.58%（bob traced 14.95%）、car thr 0.10 strength 0.90 halo_px 47183 bright>128 8.66%（bob 15.81%）；max_lum 246/237 vs bob 255 |
+| 2 `8a599f5` | emissive HDR RGBA16F 真帧缓冲峰通道 3.0/lum 2.8297、bloom bright lum>1 由 0px→68395px；GGX spike 1241.8 登记未钳 |
+| 3 `0a12690` | emissive+LTC 高光 thr 1.0/knee 0.5、5 级金字塔 strength 0.35，welcome mean 0.2453→0.2601 bright 8.79%（bob 0.2761/15.05%） |
+| 4 `ab3f585` | reflect 进 bloom：extract thr 0.75/knee 0.35、反射项 gain 1.4、6 级金字塔，glow mean 0.07256 peak 1.756 halo 56662px，反射贡献 glow +0.03224/floor +0.05039 |
+| 5 `5937ca3` | froxel in-scatter 单独喂 bloom thr 0.014/knee 0.007 intensity 2.4，welcome bright 43768 halo mean_g 0.002152=CPU、car bright 1232；ring gather 非 mip 金字塔（blocked 自报） |
+| 6 `2a819c9` | mip 金字塔重建：soft-knee prefilter+Karis down+6 mips+tent up scatter 0.7，welcome thr 0.60/knee 0.28/int 0.12 mean_delta 0.0127 max 0.293 halo_px 35774；film ratio 1.10 vs bob（double-count 自报） |
+| 7 `98dcd0a` | 3 级金字塔 thr 1.0/knee 0.5 rolloff 0.65，halo px 47835→100482，bloom 线性贡献 +0.0188，全帧 byte 92.09 vs bob 76.58（+20.2%，planar/env 残余自报） |
+| 8 `3ddace3`+本轮 | 自有金字塔合成场景真执行，bright core 校准见 bloom 节；非场景 pass 接线 |
+
+各线数字口径互不相同（HDR/LDR、thr 标度、场景
+不同），不跨线求和、不互比冒充同一进度；与 bob
+traced 的差距各线自报如上，bob traced 仍唯一验收。
 
 本线（线8）执行面，语义重实现、无上游 body 文本：
 
@@ -299,10 +332,12 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
   （blocked #3），body 仍 134/134 loud blocked
   （blocked #1），无预览，bob traced 唯一验收。
   （本轮全帧 draw 见场景接线节，帧只落 build/。）
-- selftest 58 checks（registry 11 + variant 11 + emit 11 +
-  welcome 4 + frame 7 + channels 6 + envbake 8），`--unproved` + 预编译 std `.rti`
-  实跑通过（probe.ml 本轮实测）。hb_cli 全量 selftest
-  本轮未复测（协调者复测口径不变）。
+- selftest 66 checks（registry 11 + variant 11 + emit 11 +
+  welcome 4 + frame 7 + channels 6 + envbake 8 +
+  bloom 8），`--unproved` + 预编译 std `.rti`
+  实跑通过（bloom_probe.ml + probe.ml 本轮实测）。
+  hb_cli 全量 selftest 本轮未复测（协调者复测
+  口径不变）。
 
 ## 场景接线：welcome 对照（2027-01-01 本轮）
 
@@ -385,8 +420,9 @@ planar/shadow 各 +2，含 mat4 std140 打包）；
 无通道位发射字节不变（既有 word pin 全过）。
 unlit/world 请求通道 loud。bloom：shader 侧
 extract 发射（软阈值 0.6/knee 0.2、sceneColor
-binding 1、613 words/136 instr/16B block）；bloom
-blur/composite/pass 归线6，本线未做（#12）。
+binding 1、613 words/136 instr/16B block）；
+blur/composite 已扩为本线自有金字塔（下节），
+场景 pass 接线仍 blocked（#12）。
 
 CPU 解析对照（channels selftest 真跑）：八面体
 encode/decode 往返（含折叠半球/极点）、env atlas
@@ -415,8 +451,8 @@ build/eevee-shader-gpu/eevee-shader-gpu-{channel,
 bloom}.ppm，不进 preview/台账相似度；SwiftShader
 软件 Vulkan；bob traced 唯一验收。planar/shadow
 纹理仍生成数据：planar pass 渲染、shadow atlas/
-tilemap/VSM、bloom blur/composite 仍 blocked
-（#12），不报 reflect/bloom 场景完成。
+tilemap/VSM 仍 blocked（#12），不报 reflect/
+bloom 场景完成。
 
 ### envAtlas 场景烘焙（本轮，blocked #12 出清一项）
 
@@ -452,19 +488,80 @@ HDR clamp 记账、盘缘部分 texel、与生成渐变差异、
 几何 probe 烘焙、HDR atlas、roughness 预滤波 mip
 链仍 blocked；语义抄入仍 0，未抄 0 ≠ 抄完。
 
+### bloom 金字塔 + bright core（`3ddace3` + 本轮校准）
+
+语义面（`crates/hb_eevee_shader/src/bloom.rt`，自有
+GLSL 语义重写、无上游 body）：extract（channels
+软膝项）→ 427×240，4× 9-tap tent down-blur
+（213×120→26×15），4× upsample-add（权重
+1.0/0.9/0.8/0.7），composite（scene + bloom×
+intensity、saturation 控制）→ 854×480。输入是
+合成 welcome 向量场景（冷/暖双 softbox 盘 +
+橙条 + 地板反射纹，生成数据），**不是** welcome
+Extract 场景帧、不是 Eevee bloom pass 接线；
+场景 HDR 输入归各线 pass，本线只证 shader 项 +
+金字塔执行。extract/composite 严格门 words/instr：
+extract 613/136、down 1466/310、up 1557/329、
+composite 539/119（校准只改 uniform 值、发射
+字节不变）。
+
+bright core 校准（本轮，校准前基线同场景实测）：
+thr 0.35→0.28、knee 0.25→0.18、extract int
+1.30 不变、composite int 0.50→0.60、sat
+1.15→1.20。膝脚 thr−knee=0.10 仍高于背景
+max 通道 ~0.09，角落 extract 仍为零——增益
+不是全局洗亮。lum 1.0 核贡献 (1−0.28)×1.30
+=0.936，故意压在 RGBA8 clamp 之下，extract
+峰是真测峰非钳饱和；accum 峰校准前已钳
+1.000、校准后仍 1.000（no-HDR 残余，core_gain
+余量被 clamp 锁死，如实不报峰值提升）。
+
+执行面（单独计数，SwiftShader 软件 Vulkan、
+非真显卡，`bloom_probe.ml` 10 true draw
+854×480，图只落 build/eevee-shader-gpu/
+eevee-shader-gpu-bloom-pyramid-{final,glow}.ppm）：
+
+| 指标 | 校准前 | 校准后 |
+|---|---:|---:|
+| extract 峰 level_max[0]（CPU） | 0.843 | 0.937 |
+| halo_gain GPU（60..120px 环） | 3.94/255 | 5.81/255 |
+| halo_gain CPU | 0.0156 | 0.0228 |
+| corner_gain GPU | 0.00/255 | 0.00/255 |
+| glow_px GPU（gain>10/255） | 31694 | 39445 |
+| core_px GPU（通道≥250） | ~9742（CPU） | 11434（CPU 11436） |
+| core_gain（r<24px 均值增益） | 0.2126（CPU） | 54.40/255 GPU=CPU |
+| max_gain GPU | 95.0/255 | 113.3/255 |
+| final mean lum GPU | 25.38（scene 21.32） | 26.70 |
+| GPU vs CPU mirror | mae 0.038B max 1B | mae 0.003B max 1B within2 100% |
+
+负向探针：corrupted composite SPIR-V 被拒
+（子进程，驱动对非法 opcode 崩溃计拒绝，同
+先例）；selftest 钉死 extract 峰 0.90..0.98、
+halo≥0.018、glow_px≥35000、core_px≥10500
+（基线值全挂，防回退到校准前）。selftest
+58→65（金字塔）→66（bright core）。
+残余 loud blocked：RGBA8 金字塔无 HDR
+half-float（extract 钳在 LDR 场景、accum 峰
+钳 1.0）、无 Karis/dual-filter firefly 钳、
+无 dirt/lens 纹理、无 temporal 累积、合成
+输入非场景帧。语义抄入仍 0，未抄 0 ≠ 抄完；
+bob traced 唯一验收，帧不进 preview/相似度。
+
 ## 本线落地（线8）
 
 - `crates/hb_eevee_shader/`：Rattle 登记 crate（lib +
   registry_surface 59 / registry_light 46 / registry_effects 29
   + variant + emit + welcome + frame（全帧 shader 段）+
   channels（envAtlas/planar/shadow/bloom 发射+CPU 解析）+
-  envbake（envAtlas 场景烘焙）+
-  selftest + main/probe.ml GPU 加载+draw 探针）。
+  envbake（envAtlas 场景烘焙）+ bloom（金字塔 +
+  bright core 校准）+
+  selftest + main/probe.ml/bloom_probe.ml GPU 探针）。
   每行：name/domain/stage/lines/line。
-- selftest 58 checks（census/stage/线拆/唯一性/body
+- selftest 66 checks（census/stage/线拆/唯一性/body
   全量 loud + variant 全枚举/emit 通道 lowering 与
   负向探针/welcome 10 行→5 key/frame 绑定打包与
-  通道五带形状/channels CPU 解析/envbake 烘焙记账），
+  通道五带形状/channels CPU 解析/envbake 烘焙记账/
+  bloom 金字塔与 bright core 钉），
   `--unproved` + 预编译 std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 

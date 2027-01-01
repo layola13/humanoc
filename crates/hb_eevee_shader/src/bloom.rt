@@ -63,16 +63,36 @@ pub const LEVEL_SIZES: [[usize; 2]; 5] = [
 pub const UP_WEIGHTS: [f32; 4] = [1.00, 0.90, 0.80, 0.70];
 pub const DOWN_RADIUS: f32 = 2.0;
 pub const UP_RADIUS: f32 = 2.0;
-pub const COMPOSITE_INTENSITY: f32 = 0.50;
+pub const COMPOSITE_INTENSITY: f32 = 0.60;
 // Pyramid extract parameters: the scene input is
 // LDR (max 1.0, no HDR highlights), so a lower
 // threshold + extract intensity compensate the
 // missing HDR headroom (loud residual above);
 // CPU mirror and GLSL uniforms share these.
-pub const EXTRACT_THRESHOLD: f32 = 0.35;
-pub const EXTRACT_KNEE: f32 = 0.25;
+// Bright-core calibration (this round, measured
+// before -> after on the synthetic welcome-vector
+// scene): threshold 0.35 -> 0.28, knee 0.25 ->
+// 0.18, composite intensity 0.50 -> 0.60,
+// saturation 1.15 -> 1.20, extract intensity
+// held at 1.30. The knee foot (threshold - knee
+// = 0.10) stays above the backdrop max channel
+// (~0.09), so corners still extract to zero --
+// the core/halo gain is not a global wash. The
+// lum-1.0 core contribution rises (1 - 0.28) *
+// 1.30 = 0.936 (was 0.845), deliberately under
+// the RGBA8 clamp so extract peak is a real
+// measured peak, not clamp saturation; the
+// upsampled accumulation peak was already
+// clamped at 1.0 before and stays there (no-HDR
+// residual, core_gain headroom is clamp-bound).
+// Measured: extract peak 0.843 -> 0.937, CPU
+// halo_gain 0.0156 -> 0.0228, glow_px 31506 ->
+// 39252, core_px 9742 -> 11436, corner_gain
+// 0.0000 both, GPU halo 3.94 -> 5.81/255.
+pub const EXTRACT_THRESHOLD: f32 = 0.28;
+pub const EXTRACT_KNEE: f32 = 0.18;
 pub const EXTRACT_INTENSITY: f32 = 1.30;
-pub const COMPOSITE_SATURATION: f32 = 1.15;
+pub const COMPOSITE_SATURATION: f32 = 1.20;
 // Generated scene discs (pixel space, row 0 = top =
 // uv v 0, matching the probe upload/sample chain):
 // cool softbox left, warm softbox right, orange bar.
@@ -304,6 +324,15 @@ pub struct PyramidCpu {
     pub corner_gain: f32,
     pub glow_px: usize,
     pub max_gain: f32,
+    // Bright core: extract peak is level_max[0];
+    // core_peak is the upsampled accumulation peak
+    // (RGBA8-clamped, so 1.0 = saturated core),
+    // core_gain the mean final-vs-scene gain inside
+    // r < 24 px of a disc centre, core_px the final
+    // pixels with a channel >= 250/255.
+    pub core_peak: f32,
+    pub core_gain: f32,
+    pub core_px: usize,
 }
 
 pub fn pyramid_cpu() -> PyramidCpu {
@@ -390,6 +419,9 @@ pub fn pyramid_cpu() -> PyramidCpu {
     let mut corner_n = 0usize;
     let mut glow_px = 0usize;
     let mut max_gain = 0.0f32;
+    let mut core_sum = 0.0f32;
+    let mut core_n = 0usize;
+    let mut core_px = 0usize;
     for y in 0..SCENE_H {
         for x in 0..SCENE_W {
             let at = (y * SCENE_W + x) * 4;
@@ -415,6 +447,16 @@ pub fn pyramid_cpu() -> PyramidCpu {
                 if d < nearest {
                     nearest = d;
                 }
+            }
+            if nearest < 24.0 {
+                core_sum += gain;
+                core_n += 1;
+            }
+            if final_img.px[at].max(final_img.px[at + 1])
+                .max(final_img.px[at + 2])
+                >= 250
+            {
+                core_px += 1;
             }
             if nearest >= 60.0 && nearest < 120.0 {
                 halo_sum += gain;
@@ -449,6 +491,9 @@ pub fn pyramid_cpu() -> PyramidCpu {
         corner_gain: corner_sum / corner_n as f32,
         glow_px,
         max_gain,
+        core_peak: accum.max_lum(),
+        core_gain: core_sum / core_n as f32,
+        core_px,
         scene,
         levels,
         accum0: accum,
@@ -754,11 +799,13 @@ pub fn selftest() -> Result<usize, &'static str> {
     n += 1;
 
     // Extract level: soft-knee keeps the disc core
-    // (contrib 0.65 x intensity 1.3 at lum 1.0),
-    // dark field extracts
-    // to zero, mean is a small fraction of the scene.
-    if pyr.level_max[0] < 0.70
-        || pyr.level_max[0] > 0.95
+    // (contrib 0.72 x intensity 1.3 at lum 1.0 =
+    // 0.936 bright-core peak, under the RGBA8
+    // clamp), dark field extracts to zero (knee
+    // foot 0.10 above backdrop ~0.09), mean is a
+    // small fraction of the scene.
+    if pyr.level_max[0] < 0.90
+        || pyr.level_max[0] > 0.98
         || pyr.level_mean[0] <= 0.0
         || pyr.level_mean[0] > pyr.scene_mean
     {
@@ -792,13 +839,29 @@ pub fn selftest() -> Result<usize, &'static str> {
     // Composite glow is real and local: halo annulus
     // gains clearly, far corners barely move, a wide
     // pixel population glows, final brighter overall.
-    if pyr.halo_gain < 0.008
+    if pyr.halo_gain < 0.018
         || pyr.corner_gain > pyr.halo_gain / 3.0
-        || pyr.glow_px < 20000
-        || pyr.max_gain < 0.15
+        || pyr.glow_px < 35000
+        || pyr.max_gain < 0.40
         || pyr.final_mean <= pyr.scene_mean
     {
         return Err("bloom composite glow locality");
+    }
+    n += 1;
+
+    // Bright core: accumulation peak saturated at
+    // the RGBA8 clamp (loud no-HDR residual, not a
+    // measured HDR peak), core population and core
+    // gain clearly above the pre-calibration
+    // baseline (core_px 9742, core_gain 0.2126 --
+    // gain headroom is clamp-bound, so the pin is
+    // on core_px + extract peak, gain only sanity).
+    if pyr.core_peak < 0.99
+        || pyr.core_px < 10500
+        || pyr.core_gain < 0.20
+        || pyr.core_gain <= pyr.halo_gain
+    {
+        return Err("bloom bright core");
     }
     n += 1;
 

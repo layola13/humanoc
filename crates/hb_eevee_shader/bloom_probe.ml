@@ -554,7 +554,9 @@ int main(int argc, char** argv) {
     unsigned char* scene = read_file(argv[2], &sn);
     unsigned char* cpu = read_file(argv[3], &cn);
     double mae = 0, halo = 0, corner = 0, fmean = 0, smean = 0;
+    double core = 0, cpu_core = 0;
     int maxd = 0, within2 = 0, glow_px = 0, halo_n = 0, corner_n = 0;
+    int core_n = 0, core_px = 0, cpu_core_px = 0;
     double max_gain = 0;
     static const double discs[2][2] = {{273, 298}, {581, 278}};
     for (uint32_t y = 0; y < H; y++)
@@ -578,6 +580,16 @@ int main(int argc, char** argv) {
                 double d = sqrt(dx * dx + dy * dy);
                 if (d < nearest) nearest = d;
             }
+            if (nearest < 24) {
+                core += gain; core_n++;
+                double cl = 0;
+                for (int c = 0; c < 3; c++) cl += cpu[at + c];
+                cpu_core += cl / 3 - sl;
+            }
+            if (px[at] >= 250 || px[at + 1] >= 250
+                || px[at + 2] >= 250) core_px++;
+            if (cpu[at] >= 250 || cpu[at + 1] >= 250
+                || cpu[at + 2] >= 250) cpu_core_px++;
             if (nearest >= 60 && nearest < 120) { halo += gain; halo_n++; }
             if ((x < 60 || x >= W - 60) && (y < 60 || y >= H - 60)) {
                 corner += gain; corner_n++;
@@ -585,15 +597,27 @@ int main(int argc, char** argv) {
         }
     double npix = (double)W * H;
     mae /= npix * 3; halo /= halo_n; corner /= corner_n;
+    core /= core_n; cpu_core /= core_n;
     fmean /= npix; smean /= npix;
     printf("bloom final mean lum %.2f scene %.2f gain %+.2f\n",
            fmean, smean, fmean - smean);
     printf("bloom halo_gain %.2f/255 corner_gain %.2f/255 "
            "glow_px %d max_gain %.1f/255\n",
            halo, corner, glow_px, max_gain);
+    printf("bloom bright core core_gain %.2f/255 cpu %.2f/255 "
+           "core_px %d cpu %d\n", core, cpu_core, core_px,
+           cpu_core_px);
     printf("bloom gpu-vs-cpu mae %.3fB max %dB within2 %.2f%%\n",
            mae, maxd, 100.0 * within2 / (npix * 3));
-    if (!(halo > 2.0 && corner < halo / 3 && glow_px > 20000
+    /* Bright-core pins: pre-calibration baseline was
+       halo 3.94/255, glow_px 31694, core_px ~9742;
+       calibrated halo/core must clear it, corner
+       must stay a small fraction (no global wash),
+       GPU core must match the CPU mirror. */
+    if (!(halo > 4.5 && corner < halo / 3 && glow_px > 35000
+          && core_px > 10500
+          && fabs(core - cpu_core) < 1.0
+          && abs(core_px - cpu_core_px) < 500
           && fmean > smean + 2.0)) {
         printf("FAIL bloom glow locality\n"); return 1;
     }
