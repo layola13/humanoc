@@ -63,7 +63,12 @@
 // (planar reflection, env-atlas IBL, bloom) stays
 // registered blocked, not faked.
 
-use crate::bloom_feed::{bloom_added_frame, bright_source_rgb};
+use crate::bloom_feed::{
+    bloom_added_frame_scaled, bright_source_rgb,
+};
+use crate::bright_core::{
+    calibrated_params, SourceParams,
+};
 use crate::culling::{
     build_tile_bitmap, build_zbins, iterator_range,
     zbin_mask, LightCullingData,
@@ -363,6 +368,18 @@ pub struct LightingBufferStats {
     pub bloom_source_max_lum: f64,
     pub bloom_added_mean_lum: f64,
     pub bloom_added_max_lum: f64,
+    /// Bright-core distribution (bright_core.rt):
+    /// display-lum max, shoulder 0.5<lum<=0.7 frac,
+    /// saturated core lum>0.9 frac, and bright
+    /// (>0.5) pixel counts by surface kind
+    /// (background / floor / body / panel).
+    pub composite_max_lum: f64,
+    pub composite_shoulder_frac: f64,
+    pub composite_core_frac: f64,
+    pub bright_background_px: usize,
+    pub bright_floor_px: usize,
+    pub bright_body_px: usize,
+    pub bright_panel_px: usize,
     pub floor_shadow_l_px: usize,
     pub floor_shadow_r_px: usize,
     pub floor_shadow_any_px: usize,
@@ -402,10 +419,21 @@ pub fn tonemap(col: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Full-frame CPU lighting buffer at the calibrated
+/// bright-core source parameters (bright_core.rt).
+pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
+    run_lighting_buffer_params(&calibrated_params())
+}
+
 /// Full-frame CPU lighting buffer: gated light terms
 /// with analytic shadow truth, leak check against
 /// the tile/Z-bin iterator on every hit pixel.
-pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
+/// Source strength/shape from `params`
+/// (bright_core.rt: baseline = pre-round values,
+/// calibrated = shipped; factorial switches these).
+pub fn run_lighting_buffer_params(
+    params: &SourceParams,
+) -> LightingBufferStats {
     let plan = cull_plan();
     let zbins = build_zbins(
         &plan.sorted_items, plan.zbin_scale, plan.zbin_bias);
@@ -443,6 +471,7 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
     // frame before any pixel can composite.
     let mut hdr_frame: Vec<[f64; 3]> = Vec::new();
     let mut source_frame: Vec<[f64; 3]> = Vec::new();
+    let mut kind_frame: Vec<usize> = Vec::new();
     let mut shadow_l_px = 0usize;
     let mut shadow_r_px = 0usize;
     let mut shadow_any_px = 0usize;
@@ -462,8 +491,27 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
                 while p < 2 {
                     let glow_dir =
                         normalize(sub(panels[p].center, CAM_POS));
-                    let g = dot(dir, glow_dir).max(0.0).powi(24)
-                        * if p == 0 { 0.06 } else { 0.03 };
+                    // Emissive distribution on the
+                    // backdrop (bright_core.rt): angular
+                    // falloff exponent + amplitude are
+                    // calibration knobs, baseline
+                    // pow24 x 0.06/0.03.
+                    // glow_pow shapes the LEFT
+                    // distribution only; the right
+                    // backdrop stays at the baseline
+                    // narrow pow24 (bob's right wall
+                    // is dark, bright_core.rt).
+                    let g = if p == 0 {
+                        dot(dir, glow_dir).max(0.0)
+                            .powf(params.glow_pow)
+                            * params.glow_amp_scale
+                            * 0.06
+                            * params.glow_left_scale
+                    } else {
+                        dot(dir, glow_dir).max(0.0).powi(24)
+                            * params.glow_amp_scale
+                            * 0.03
+                    };
                     let mut a = 0usize;
                     while a < 3 {
                         diffuse[a] += lights[p].color[a] * g;
@@ -604,14 +652,34 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
                         // diffuse form factor exact,
                         // specular analytic LTC; PC cone
                         // and centre shadow multiply
-                        // outside (registered).
-                        let rect = welcome_rect(src);
+                        // outside (registered). Source
+                        // strength/shape calibration
+                        // (bright_core.rt): rect power
+                        // scale per light class, emitter
+                        // size scale at constant power,
+                        // specular lobe widening via
+                        // effective roughness (diffuse
+                        // form factor is roughness-free,
+                        // so diffuse is untouched by it).
+                        let mut rect = welcome_rect(src);
+                        rect.power *= if src < 2 {
+                            params.softbox_scale
+                        } else {
+                            params.fill_scale
+                        };
+                        rect.half = [
+                            rect.half[0]
+                                * params.rect_size_scale,
+                            rect.half[1]
+                                * params.rect_size_scale,
+                        ];
                         let (ltc_diffuse, ltc_specular) =
                             ltc_terms(
                                 s.point,
                                 s.normal,
                                 view,
-                                s.roughness,
+                                s.roughness
+                                    + params.spec_rough_add,
                                 &rect,
                             );
                         let diff_scalar =
@@ -622,13 +690,15 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
                                 s.point,
                                 s.normal,
                                 view,
-                                BODY_CLEARCOAT_ROUGHNESS,
+                                BODY_CLEARCOAT_ROUGHNESS
+                                    + params.spec_rough_add,
                                 &rect,
                             );
                             spec_scalar +=
                                 s.clearcoat * cc_specular;
                         }
-                        spec_scalar *= cone * sh * s.spec_scale;
+                        spec_scalar *= cone * sh * s.spec_scale
+                            * params.specular_scale;
                         let mut a = 0usize;
                         while a < 3 {
                             diffuse[a] +=
@@ -641,11 +711,22 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
                     src += 1;
                 }
                 let fog_d = WELCOME_FOG_DENSITY * s.hit_t;
+                // Emissive source luminance
+                // (bright_core.rt): panel / logo
+                // emission scales are knobs, scene
+                // truth 3.0 / 2.5 at baseline.
+                let emissive_scale = if s.kind >= 3 {
+                    params.panel_emission
+                } else if s.emissive_scale > 0.0 {
+                    params.logo_emission
+                } else {
+                    0.0
+                };
                 LightingSample {
                     diffuse,
                     specular,
                     albedo: s.albedo,
-                    emissive_scale: s.emissive_scale,
+                    emissive_scale,
                     fog_factor: (-fog_d * fog_d).exp(),
                     shadow_l: shadow[0],
                     shadow_r: shadow[1],
@@ -654,6 +735,7 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
             };
             diffuse_sum += lum(sample.diffuse);
             specular_sum += lum(sample.specular);
+            kind_frame.push(s.kind);
             hdr_frame.push(hdr_col(&sample));
             source_frame.push(bright_source_rgb(
                 sample.albedo,
@@ -701,11 +783,19 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
     // into HDR before tonemap. lum_sum/bright/dark
     // above are the pre-bloom frame; composite_*
     // below is post-bloom.
-    let (bloom_added, bloom) = bloom_added_frame(
-        &source_frame, WELCOME_W, WELCOME_H);
+    let (bloom_added, bloom) = bloom_added_frame_scaled(
+        &source_frame,
+        WELCOME_W,
+        WELCOME_H,
+        params.bloom_strength_scale,
+    );
     let mut post_lum_sum = 0.0f64;
     let mut post_bright = 0usize;
     let mut post_dark = 0usize;
+    let mut post_max = 0.0f64;
+    let mut post_shoulder = 0usize;
+    let mut post_core = 0usize;
+    let mut bright_by_kind = [0usize; 5];
     let mut i = 0usize;
     while i < pixels {
         let hdr = hdr_frame[i];
@@ -717,8 +807,18 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
         ]);
         let y = lum(out);
         post_lum_sum += y;
+        if y > post_max {
+            post_max = y;
+        }
         if y > 0.5 {
             post_bright += 1;
+            bright_by_kind[kind_frame[i]] += 1;
+            if y <= 0.7 {
+                post_shoulder += 1;
+            }
+        }
+        if y > 0.9 {
+            post_core += 1;
         }
         if y < 0.08 {
             post_dark += 1;
@@ -752,6 +852,16 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
         bloom_source_max_lum: bloom.source_max_lum,
         bloom_added_mean_lum: bloom.added_mean_lum,
         bloom_added_max_lum: bloom.added_max_lum,
+        composite_max_lum: post_max,
+        composite_shoulder_frac:
+            post_shoulder as f64 / pixels as f64,
+        composite_core_frac:
+            post_core as f64 / pixels as f64,
+        bright_background_px: bright_by_kind[0],
+        bright_floor_px: bright_by_kind[1],
+        bright_body_px: bright_by_kind[2],
+        bright_panel_px: bright_by_kind[3]
+            + bright_by_kind[4],
         floor_shadow_l_px: shadow_l_px,
         floor_shadow_r_px: shadow_r_px,
         floor_shadow_any_px: shadow_any_px,

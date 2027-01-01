@@ -652,6 +652,60 @@ let () =
          (gv "gpu_welcome_frame_bright_frac")
          (gv "gpu_welcome_pre_bloom_dark_frac")
          (gv "gpu_welcome_frame_dark_frac"));
+    (* Bright-core before/after (bright_core.rt):
+       same GPU chain at baseline vs calibrated
+       source params. Calibrated bright/shoulder
+       above baseline, mean within 0.02 of baseline
+       (no mean blow-up), dark not collapsed
+       (at/above baseline), saturated core not
+       grown, max_lum saturated both arms, bloom
+       added mean down (strength trim) and GPU
+       added mean matches CPU on the calibrated
+       arm (checked above). *)
+    check "bright core gpu before/after"
+      (gv "gpu_welcome_frame_bright_frac"
+       > gv "gpu_base_frame_bright_frac" +. 0.02
+       && gv "gpu_welcome_frame_shoulder_frac"
+          > gv "gpu_base_frame_shoulder_frac" +. 0.02
+       && abs_float (gv "gpu_welcome_frame_mean_lum"
+                     -. gv "gpu_base_frame_mean_lum")
+          <= 0.02
+       && gv "gpu_welcome_frame_dark_frac"
+          >= gv "gpu_base_frame_dark_frac" -. 0.005
+       && gv "gpu_welcome_frame_core_frac"
+          <= gv "gpu_base_frame_core_frac" +. 0.005
+       && gv "gpu_welcome_frame_max_lum" > 0.99
+       && gv "gpu_base_frame_max_lum" > 0.99
+       && gv "gpu_bloom_added_mean_lum"
+          < gv "gpu_base_bloom_added_mean_lum"
+       && abs_float (gv "gpu_welcome_frame_bright_frac"
+                     -. gv "cpu_lightbuf_composite_bright_frac")
+          <= 0.01
+       && abs_float (gv "gpu_welcome_frame_shoulder_frac"
+                     -. gv "cpu_lightbuf_composite_shoulder_frac")
+          <= 0.01)
+      (Printf.sprintf
+         "mean %.4f->%.4f bright %.4f->%.4f dark %.4f->%.4f shoulder %.4f->%.4f core %.4f->%.4f max %.4f->%.4f added %.4f->%.4f cpu_bright %.4f cpu_shoulder %.4f src_px %.0f src_max %.4f"
+         (gv "gpu_base_frame_mean_lum")
+         (gv "gpu_welcome_frame_mean_lum")
+         (gv "gpu_base_frame_bright_frac")
+         (gv "gpu_welcome_frame_bright_frac")
+         (gv "gpu_base_frame_dark_frac")
+         (gv "gpu_welcome_frame_dark_frac")
+         (gv "gpu_base_frame_shoulder_frac")
+         (gv "gpu_welcome_frame_shoulder_frac")
+         (gv "gpu_base_frame_core_frac")
+         (gv "gpu_welcome_frame_core_frac")
+         (gv "gpu_base_frame_max_lum")
+         (gv "gpu_welcome_frame_max_lum")
+         (gv "gpu_base_bloom_added_mean_lum")
+         (gv "gpu_bloom_added_mean_lum")
+         (gv "cpu_lightbuf_composite_bright_frac")
+         (gv "cpu_lightbuf_composite_shoulder_frac")
+         (gv "cpu_bloom_source_px")
+         (gv "cpu_bloom_source_max_lum"));
+    ignore (check_ppm (gpu_prefix ^ "-welcome-base.ppm")
+              854 480);
     ignore (check_ppm (gpu_prefix ^ "-welcome-diffuse.ppm")
               854 480);
     ignore (check_ppm (gpu_prefix ^ "-welcome-specular.ppm")
@@ -773,10 +827,11 @@ let () =
       "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt";
       "src/gpu_culling.rt"; "src/gpu_main.rt";
       "src/welcome.rt"; "src/lighting_buffer.rt"; "src/ltc.rt";
-      "src/gpu_welcome.rt";
+      "src/gpu_welcome.rt"; "src/gpu_welcome_stats.rt";
       "src/gpu_welcome_shaders.rt";
       "src/gpu_welcome_atlas.rt"; "src/vsm.rt";
-      "src/bloom_feed.rt"; "src/gpu_bloom.rt";
+      "src/bloom_feed.rt"; "src/bright_core.rt";
+      "src/gpu_bloom.rt";
       "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
       "probe.ml" ]

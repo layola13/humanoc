@@ -25,6 +25,9 @@ use hb_gpu::fog_device::FogDevice;
 use hb_gpu::geometry::HostBuffer;
 use hb_gpu::sys::*;
 
+use crate::bright_core::{
+    baseline_params, calibrated_params, SourceParams,
+};
 use crate::culling::TILE_MARGIN;
 use crate::gpu_bloom::run_gpu_bloom;
 use crate::gpu_pass::{
@@ -53,8 +56,8 @@ use crate::vsm::{
     tag_receivers_cpu, tap_coverage, VSM_ATLAS_H, VSM_ATLAS_W,
     VSM_TILE_COUNT,
 };
+use crate::gpu_welcome_stats::summarize;
 use crate::lighting_buffer::{
-    DIFFUSE_VIZ_SCALE, SPECULAR_VIZ_SCALE,
     WELCOME_AMBIENT, WELCOME_EXPOSURE,
 };
 use crate::ltc::welcome_rect;
@@ -122,6 +125,23 @@ pub struct GpuWelcomeResult {
     pub pre_bloom_dark_frac: f64,
     pub bloom_added_mean_lum: f64,
     pub bloom_viz_rgba: Vec<u8>,
+    /// Bright-core distribution of the calibrated
+    /// frame (bright_core.rt): shoulder 0.5..0.7,
+    /// saturated core >0.9, display max_lum.
+    pub frame_shoulder_frac: f64,
+    pub frame_core_frac: f64,
+    pub frame_max_lum: f64,
+    /// Before arm: same GPU chain at baseline
+    /// source params (bright_core.rt), frame +
+    /// distribution + bloom added mean.
+    pub base_frame_mean_lum: f64,
+    pub base_frame_bright_frac: f64,
+    pub base_frame_dark_frac: f64,
+    pub base_frame_shoulder_frac: f64,
+    pub base_frame_core_frac: f64,
+    pub base_frame_max_lum: f64,
+    pub base_bloom_added_mean_lum: f64,
+    pub base_frame_rgba: Vec<u8>,
 }
 
 #[derive(Drop)]
@@ -240,6 +260,7 @@ pub fn shadow_uniform_values() -> Vec<f32> {
 fn frame_uniform_values(
     plan: &WelcomeCullPlan,
     mode: f64,
+    params: &SourceParams,
 ) -> Vec<f32> {
     let (right, up, fwd) = camera_basis();
     let lights = welcome_lights();
@@ -271,7 +292,12 @@ fn frame_uniform_values(
         };
         push4(&mut v, [
             light.pos[0], light.pos[1], light.pos[2],
-            light.host_power,
+            light.host_power
+                * if i < 2 {
+                    params.softbox_scale
+                } else {
+                    params.fill_scale
+                },
         ]);
         push4(&mut v, [
             light.color[0], light.color[1], light.color[2],
@@ -283,8 +309,8 @@ fn frame_uniform_values(
             if light.cast_shadow { 1.0 } else { 0.0 },
             // Rect emitter size for LTC (ltc.rt);
             // axes appended after the panel uniforms.
-            light.size[0],
-            light.size[1],
+            light.size[0] * params.rect_size_scale,
+            light.size[1] * params.rect_size_scale,
         ]);
         i += 1;
     }
@@ -323,7 +349,7 @@ fn frame_uniform_values(
         let panel = panels[p];
         push4(&mut v, [
             panel.center[0], panel.center[1], panel.center[2],
-            3.0,
+            params.panel_emission,
         ]);
         push4(&mut v, [panel.u[0], panel.u[1], panel.u[2], 0.0]);
         push4(&mut v, [panel.v[0], panel.v[1], panel.v[2], 0.0]);
@@ -346,6 +372,20 @@ fn frame_uniform_values(
         ]);
         r += 1;
     }
+    // Bright-core calibration (bright_core.rt):
+    // uCore / uCore2, declaration order last.
+    push4(&mut v, [
+        params.specular_scale,
+        params.spec_rough_add,
+        params.glow_amp_scale,
+        params.glow_pow,
+    ]);
+    push4(&mut v, [
+        params.logo_emission,
+        params.glow_left_scale,
+        0.0,
+        0.0,
+    ]);
     v
 }
 
@@ -627,19 +667,38 @@ unsafe fn run_with_atlas(
     // composite pass sampling only the buffers.
     // Direct (mode 0), class (mode 1) and buffer viz
     // (modes 5/6) passes alongside for comparison.
+    // Bright-core before/after (bright_core.rt): the
+    // whole chain runs at calibrated source params,
+    // then again at baseline params; only the frame
+    // + bloom added mean of the before arm are kept.
+    let calibrated = calibrated_params();
     let (diffuse_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
         2.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
+        &calibrated,
     )?;
     let buffers_outcome = run_buffers(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        &diffuse_buf,
+        &diffuse_buf, &calibrated,
     );
     diffuse_buf.destroy(dev.device);
     let (frame_rgba, pre_bloom_rgba, direct_rgba,
          class_rgba, diffuse_viz_rgba,
          specular_viz_rgba, bloom_viz_rgba,
          bloom_added_mean_lum) = buffers_outcome?;
+    let baseline = baseline_params();
+    let (base_diffuse_buf, _) = run_frame_image(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        2.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
+        &baseline,
+    )?;
+    let base_outcome = run_buffers(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        &base_diffuse_buf, &baseline,
+    );
+    base_diffuse_buf.destroy(dev.device);
+    let (base_frame_rgba, _, _, _, _, _, _,
+         base_bloom_added_mean_lum) = base_outcome?;
     Ok(summarize(
         plan, tiles, tile_total, tile_max, tile_nonzero,
         width_sum, width_max, zbin_nonempty,
@@ -649,6 +708,7 @@ unsafe fn run_with_atlas(
         direct_rgba, diffuse_viz_rgba, specular_viz_rgba,
         pre_bloom_rgba, bloom_viz_rgba,
         bloom_added_mean_lum,
+        base_frame_rgba, base_bloom_added_mean_lum,
     ))
 }
 
@@ -687,15 +747,16 @@ unsafe fn run_buffers(
     zbins: &FogImage,
     atlas: &AtlasImages,
     diffuse_buf: &FogImage,
+    params: &SourceParams,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>,
              Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     let (specular_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        3.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
+        3.0, VK_FORMAT_R16G16B16A16_SFLOAT, false, params,
     )?;
     let outcome = run_buffers_inner(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        diffuse_buf, &specular_buf,
+        diffuse_buf, &specular_buf, params,
     );
     specular_buf.destroy(dev.device);
     outcome
@@ -711,15 +772,16 @@ unsafe fn run_buffers_inner(
     atlas: &AtlasImages,
     diffuse_buf: &FogImage,
     specular_buf: &FogImage,
+    params: &SourceParams,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>,
              Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     let (gbuffer, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        4.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
+        4.0, VK_FORMAT_R16G16B16A16_SFLOAT, false, params,
     )?;
     let outcome = run_composite_and_refs(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        diffuse_buf, specular_buf, &gbuffer,
+        diffuse_buf, specular_buf, &gbuffer, params,
     );
     gbuffer.destroy(dev.device);
     outcome
@@ -736,6 +798,7 @@ unsafe fn run_composite_and_refs(
     diffuse_buf: &FogImage,
     specular_buf: &FogImage,
     gbuffer: &FogImage,
+    params: &SourceParams,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>,
              Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     barrier_to_sampled(
@@ -770,19 +833,20 @@ unsafe fn run_composite_and_refs(
     let bloom = run_gpu_bloom(
         dev, sampler, &words.fullscreen,
         diffuse_buf, specular_buf, gbuffer,
+        params.bloom_strength_scale,
     )?;
     let frame_rgba = bloom.frame_rgba;
     let direct_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0, params,
     )?;
     let class_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0, params,
     )?;
     let diffuse_viz_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 5.0,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 5.0, params,
     )?;
     let specular_viz_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 6.0,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 6.0, params,
     )?;
     Ok((
         frame_rgba, pre_bloom_rgba, direct_rgba,
@@ -801,10 +865,11 @@ unsafe fn run_frame_pass(
     zbins: &FogImage,
     atlas: &AtlasImages,
     mode: f64,
+    params: &SourceParams,
 ) -> Result<Vec<u8>, GpuError> {
     let (image, bytes) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        mode, VK_FORMAT_R8G8B8A8_UNORM, true,
+        mode, VK_FORMAT_R8G8B8A8_UNORM, true, params,
     )?;
     image.destroy(dev.device);
     expect_bytes(bytes, "welcome frame")
@@ -821,9 +886,10 @@ unsafe fn run_frame_image(
     mode: f64,
     format: u32,
     readback: bool,
+    params: &SourceParams,
 ) -> Result<(FogImage, Option<Vec<u8>>), GpuError> {
     let uniform = uniform_buffer(
-        dev, &frame_uniform_values(plan, mode),
+        dev, &frame_uniform_values(plan, mode, params),
         "welcome frame uniform",
     )?;
     let outcome = run_pass(
@@ -836,158 +902,3 @@ unsafe fn run_frame_image(
     outcome
 }
 
-fn summarize(
-    plan: &WelcomeCullPlan,
-    tiles: usize,
-    tile_total: usize,
-    tile_max: usize,
-    tile_nonzero: usize,
-    width_sum: usize,
-    width_max: usize,
-    zbin_nonempty: usize,
-    filled_l: usize,
-    filled_r: usize,
-    tag: &VsmTagResult,
-    cpu_tagged: usize,
-    tag_diff: usize,
-    taps_checked: usize,
-    taps_missing: usize,
-    frame_rgba: Vec<u8>,
-    class_rgba: Vec<u8>,
-    viz_rgba: Vec<u8>,
-    direct_rgba: Vec<u8>,
-    diffuse_viz_rgba: Vec<u8>,
-    specular_viz_rgba: Vec<u8>,
-    pre_bloom_rgba: Vec<u8>,
-    bloom_viz_rgba: Vec<u8>,
-    bloom_added_mean_lum: f64,
-) -> GpuWelcomeResult {
-    let pixels = WELCOME_W * WELCOME_H;
-    let (lum_sum, bright, dark) = frame_stats(&frame_rgba);
-    let (pre_lum_sum, pre_bright, pre_dark) =
-        frame_stats(&pre_bloom_rgba);
-    let mut floor_px = 0usize;
-    let mut shadow_l = 0usize;
-    let mut shadow_r = 0usize;
-    let mut shadow_both = 0usize;
-    let mut cand_sum = 0.0f64;
-    let mut hit_px = 0usize;
-    let mut j = 0usize;
-    while j < pixels {
-        let code = class_rgba[j * 4];
-        let cand = class_rgba[j * 4 + 1] as f64 / 85.0;
-        let is_floor = class_rgba[j * 4 + 2] > 127;
-        if is_floor {
-            floor_px += 1;
-            if code > 100 && code < 160 {
-                shadow_l += 1;
-            } else if code >= 160 && code < 220 {
-                shadow_r += 1;
-            } else if code >= 220 {
-                shadow_both += 1;
-            }
-        }
-        if cand > 0.01 {
-            hit_px += 1;
-            cand_sum += cand;
-        }
-        j += 1;
-    }
-    GpuWelcomeResult {
-        visible: plan.sorted_items.len(),
-        tiles,
-        avg_tile_list: tile_total as f64 / tiles as f64,
-        max_tile_list: tile_max,
-        empty_tiles: tiles - tile_nonzero,
-        zbin_nonempty,
-        zbin_width_sum: width_sum,
-        zbin_width_max: width_max,
-        shadow_filled_l: filled_l,
-        shadow_filled_r: filled_r,
-        vsm_tagged_l: tag.tagged_l,
-        vsm_tagged_r: tag.tagged_r,
-        vsm_tagged: tag.alloc.tagged,
-        vsm_cpu_tagged: cpu_tagged,
-        vsm_tag_diff: tag_diff,
-        vsm_allocated_new: tag.alloc.allocated_new,
-        vsm_dirty_pages: tag.alloc.dirty.len(),
-        vsm_failed: tag.alloc.failed,
-        vsm_frame2_hits: tag.alloc.frame2_hits,
-        vsm_frame2_dirty: tag.alloc.frame2_dirty,
-        vsm_taps_checked: taps_checked,
-        vsm_taps_missing: taps_missing,
-        frame_mean_lum: lum_sum / pixels as f64,
-        frame_bright_frac: bright as f64 / pixels as f64,
-        frame_dark_frac: dark as f64 / pixels as f64,
-        frame_avg_candidates: if hit_px > 0 {
-            cand_sum / hit_px as f64
-        } else {
-            0.0
-        },
-        floor_px,
-        // Totals per light (both included), matching
-        // the CPU analytic counting in welcome.rt.
-        floor_shadow_l_px: shadow_l + shadow_both,
-        floor_shadow_r_px: shadow_r + shadow_both,
-        floor_shadow_both_px: shadow_both,
-        floor_shadow_any_px: shadow_l + shadow_r + shadow_both,
-        frame_rgba,
-        class_rgba,
-        atlas_viz_rgba: viz_rgba,
-        direct_mean_lum: mean_lum(&direct_rgba, 1.0),
-        diffuse_mean_lum: mean_lum(
-            &diffuse_viz_rgba, DIFFUSE_VIZ_SCALE),
-        specular_mean_lum: mean_lum(
-            &specular_viz_rgba, SPECULAR_VIZ_SCALE),
-        diffuse_viz_rgba,
-        specular_viz_rgba,
-        pre_bloom_mean_lum: pre_lum_sum / pixels as f64,
-        pre_bloom_bright_frac:
-            pre_bright as f64 / pixels as f64,
-        pre_bloom_dark_frac: pre_dark as f64 / pixels as f64,
-        bloom_added_mean_lum,
-        bloom_viz_rgba,
-    }
-}
-
-/// (lum sum, bright px, dark px) of an RGBA8 frame,
-/// bright > 0.5 / dark < 0.08 display luminance
-/// (the probe.ml zone definition).
-fn frame_stats(rgba: &[u8]) -> (f64, usize, usize) {
-    let pixels = WELCOME_W * WELCOME_H;
-    let mut lum_sum = 0.0f64;
-    let mut bright = 0usize;
-    let mut dark = 0usize;
-    let mut i = 0usize;
-    while i < pixels {
-        let r = rgba[i * 4] as f64 / 255.0;
-        let g = rgba[i * 4 + 1] as f64 / 255.0;
-        let b = rgba[i * 4 + 2] as f64 / 255.0;
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        lum_sum += lum;
-        if lum > 0.5 {
-            bright += 1;
-        }
-        if lum < 0.08 {
-            dark += 1;
-        }
-        i += 1;
-    }
-    (lum_sum, bright, dark)
-}
-
-/// Mean luminance of an RGBA8 readback, channels
-/// scaled by `scale` (viz buffer decoding).
-fn mean_lum(rgba: &[u8], scale: f64) -> f64 {
-    let pixels = WELCOME_W * WELCOME_H;
-    let mut sum = 0.0f64;
-    let mut i = 0usize;
-    while i < pixels {
-        let r = rgba[i * 4] as f64 / 255.0 * scale;
-        let g = rgba[i * 4 + 1] as f64 / 255.0 * scale;
-        let b = rgba[i * 4 + 2] as f64 / 255.0 * scale;
-        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        i += 1;
-    }
-    sum / pixels as f64
-}
