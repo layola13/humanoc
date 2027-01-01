@@ -1,0 +1,437 @@
+// Planar reflection pass render (eevee branch,
+// line 8/8): replaces the generated softbox-blob
+// texture (crate::channels::planar_color, now a
+// CPU reference only, never uploaded) as the
+// binding-2 upload with a real pass render --
+// every texel is the reflected radiance at one
+// receiver point of the stage plane z = PLANE_Z
+// (the plane crate::channels::planar_uv maps
+// receivers from: x in [-2,2], y in [-1.5,1.5]),
+// for the welcome camera (crate::frame::VIEW_POS).
+// Per texel, SUBSAMPLES x SUBSAMPLES receiver
+// points reflect the view ray about the plane
+// normal +z and raycast the capture scene built
+// from welcome frame values (same scene family
+// as crate::envbake, own code here):
+//   glow discs   emissive softboxes at the two
+//                spot positions, facing the
+//                light target, emission x3;
+//   body         sphere proxy (centre 0,0,0.48,
+//                r 0.5; superellipsoid body
+//                approximated, registered),
+//                white diffuse lit by both
+//                spots + ambient;
+//   backdrop     y = BACKDROP_Y plane, unlit
+//                background;
+//   miss         world background.
+// Fog mixes hit colour toward the background by
+// distance, as the frame emission does. The
+// RGBA8 texture is what probe.ml uploads at
+// binding 2 and the planar/all channel bands
+// sample on SwiftShader (software Vulkan).
+//
+// Honest residuals (ledger blocked #12): this is
+// an orthographic receiver-plane pass (texel =
+// receiver point, matching the existing
+// planarMatrix), NOT a projective mirrored-
+// camera pass with oblique clipping; capture
+// geometry is a pass setup from frame values,
+// NOT Extract geometry (logo/pupil/cheek/sparkle
+// absent, body is a sphere proxy, receiver
+// points inside the body sphere see no body hit
+// -- first-root only); RGBA8 clamps the x3 glow
+// HDR peak (clamped texels counted, never
+// silent; no RGBA16F planar yet); single mip
+// level, roughness blur is the fragment's
+// (1 - 0.5r) factor only. Eevee GPL/BSL body
+// nothing copied. bob traced remains sole
+// acceptance; texture and frames in build/ only.
+
+use crate::frame::{
+    ambient_color, light_dir, BACKGROUND, FOG_DENSITY,
+    FRAME_ROWS, LIGHT_COLOR, LIGHT_PARAMS, LIGHT_POS,
+    LIGHT_TARGET, VIEW_POS,
+};
+
+pub const PLANAR_SIZE: usize = 256;
+pub const PLANE_Z: f32 = 0.5;
+pub const SUBSAMPLES: usize = 2;
+pub const GLOW_RADIUS: f32 = 0.9;
+pub const BODY_CENTRE: [f32; 3] = [0.0, 0.0, 0.48];
+pub const BODY_RADIUS: f32 = 0.5;
+pub const BACKDROP_Y: f32 = 3.5;
+// glow_l / glow_r rows in FRAME_ROWS (emission x3).
+const GLOW_ROWS: [usize; 2] = [7, 8];
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum PlanarHit {
+    Glow(usize),
+    Body,
+    Backdrop,
+    World,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct PlanarPass {
+    pub rgba: Vec<u8>,
+    pub texels: usize,
+    pub glow_subsamples: usize,
+    pub body_subsamples: usize,
+    pub backdrop_subsamples: usize,
+    pub world_subsamples: usize,
+    // Texels whose linear colour exceeded 1.0 in
+    // some channel and clamped into RGBA8.
+    pub clamped_texels: usize,
+    pub mean_rgb: [f32; 3],
+    pub max_linear: f32,
+    // Uv of the brightest texel (linear mean):
+    // the geometric softbox image position, not
+    // the old invented blob centre.
+    pub peak_uv: [f32; 2],
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn normalize(d: [f32; 3]) -> [f32; 3] {
+    let len = dot(d, d).sqrt();
+    [d[0] / len, d[1] / len, d[2] / len]
+}
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+// Receiver point of a planar uv: exact inverse
+// of crate::channels::planar_uv on the stage
+// plane (uv.x = 0.25x + 0.5, uv.y = y/3 + 0.5).
+pub fn receiver_point(uv: [f32; 2]) -> [f32; 3] {
+    [
+        (uv[0] - 0.5) * 4.0,
+        (uv[1] - 0.5) * 3.0,
+        PLANE_Z,
+    ]
+}
+
+// Reflected view direction at a receiver point:
+// incident camera->point direction mirrored
+// about the plane normal +z.
+pub fn reflect_dir(p: [f32; 3]) -> [f32; 3] {
+    let d = normalize(sub(p, VIEW_POS));
+    [d[0], d[1], -d[2]]
+}
+
+fn fog_mix(c: [f32; 3], dist: f32) -> [f32; 3] {
+    let x = dist * FOG_DENSITY;
+    let f = (-(x * x)).exp();
+    [
+        BACKGROUND[0] + (c[0] - BACKGROUND[0]) * f,
+        BACKGROUND[1] + (c[1] - BACKGROUND[1]) * f,
+        BACKGROUND[2] + (c[2] - BACKGROUND[2]) * f,
+    ]
+}
+
+// Body diffuse at a sphere point: white albedo,
+// ambient + both spots (same attenuation shape
+// as the frame emission / envbake floor).
+fn body_color(p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    let albedo = FRAME_ROWS[2].base_color;
+    let amb = ambient_color();
+    let mut c = [
+        albedo[0] * amb[0] * 4.0,
+        albedo[1] * amb[1] * 4.0,
+        albedo[2] * amb[2] * 4.0,
+    ];
+    for i in 0..2 {
+        let to_light = sub(LIGHT_POS[i], p);
+        let dist = dot(to_light, to_light).sqrt();
+        let l = normalize(to_light);
+        let ndl = dot(n, l).max(0.0);
+        let range = LIGHT_PARAMS[1];
+        let fall = clamp01(1.0 - dist / range);
+        let cosang = dot(
+            normalize(sub(p, LIGHT_POS[i])),
+            light_dir(i),
+        );
+        let cone = clamp01(
+            (cosang - LIGHT_PARAMS[3])
+                / (LIGHT_PARAMS[2] - LIGHT_PARAMS[3]),
+        );
+        let att = LIGHT_PARAMS[0] / (dist * dist)
+            * fall
+            * fall
+            * cone
+            * cone
+            * ndl;
+        for k in 0..3 {
+            c[k] += albedo[k] * LIGHT_COLOR[i][k] * att;
+        }
+    }
+    c
+}
+
+// One pass ray from a receiver point along its
+// reflected view direction: nearest hit among
+// glow discs, body sphere and backdrop plane;
+// world background on miss. The glow/body
+// switches exist for the negative probes in
+// selftest (scene element removed -> its image
+// must vanish); the uploaded pass has both on.
+pub fn pass_ray(
+    p: [f32; 3],
+    glow: bool,
+    body: bool,
+) -> ([f32; 3], PlanarHit) {
+    let dir = reflect_dir(p);
+    let mut best_t = f32::MAX;
+    let mut best = (BACKGROUND, PlanarHit::World);
+    if glow {
+        for i in 0..2 {
+            let centre = LIGHT_POS[i];
+            let normal =
+                normalize(sub(LIGHT_TARGET, centre));
+            let denom = dot(dir, normal);
+            if denom.abs() < 0.0001 {
+                continue;
+            }
+            let t = dot(sub(centre, p), normal) / denom;
+            if t <= 0.0 || t >= best_t {
+                continue;
+            }
+            let q = [
+                p[0] + dir[0] * t,
+                p[1] + dir[1] * t,
+                p[2] + dir[2] * t,
+            ];
+            let d = sub(q, centre);
+            if dot(d, d) <= GLOW_RADIUS * GLOW_RADIUS {
+                best_t = t;
+                best = (
+                    fog_mix(
+                        FRAME_ROWS[GLOW_ROWS[i]]
+                            .emission_color,
+                        t,
+                    ),
+                    PlanarHit::Glow(i),
+                );
+            }
+        }
+    }
+    if body {
+        let oc = sub(p, BODY_CENTRE);
+        let b = dot(oc, dir);
+        let c = dot(oc, oc) - BODY_RADIUS * BODY_RADIUS;
+        let disc = b * b - c;
+        if disc > 0.0 {
+            // First root only: a receiver inside
+            // the sphere (c < 0) gets no body hit.
+            let t = -b - disc.sqrt();
+            if t > 0.001 && t < best_t {
+                let q = [
+                    p[0] + dir[0] * t,
+                    p[1] + dir[1] * t,
+                    p[2] + dir[2] * t,
+                ];
+                let n = normalize(sub(q, BODY_CENTRE));
+                best_t = t;
+                best = (
+                    fog_mix(body_color(q, n), t),
+                    PlanarHit::Body,
+                );
+            }
+        }
+    }
+    if dir[1] > 0.0001 {
+        let t = (BACKDROP_Y - p[1]) / dir[1];
+        if t > 0.0 && t < best_t {
+            best = (BACKGROUND, PlanarHit::Backdrop);
+        }
+    }
+    best
+}
+
+// Render the full planar pass texture:
+// SUBSAMPLES^2 receiver points per texel
+// integrated in linear space, clamped to RGBA8
+// with the clamp counted, never silent.
+pub fn render_planar(glow: bool, body: bool) -> PlanarPass {
+    let mut rgba: Vec<u8> = Vec::new();
+    let mut glow_n = 0usize;
+    let mut body_n = 0usize;
+    let mut backdrop_n = 0usize;
+    let mut world_n = 0usize;
+    let mut clamped = 0usize;
+    let mut sum = [0.0f32; 3];
+    let mut max_linear = 0.0f32;
+    let mut peak = 0.0f32;
+    let mut peak_uv = [0.0f32; 2];
+    let rays = (SUBSAMPLES * SUBSAMPLES) as f32;
+    for y in 0..PLANAR_SIZE {
+        for x in 0..PLANAR_SIZE {
+            let mut acc = [0.0f32; 3];
+            for sy in 0..SUBSAMPLES {
+                for sx in 0..SUBSAMPLES {
+                    let uv = [
+                        (x as f32
+                            + (sx as f32 + 0.5)
+                                / SUBSAMPLES as f32)
+                            / PLANAR_SIZE as f32,
+                        (y as f32
+                            + (sy as f32 + 0.5)
+                                / SUBSAMPLES as f32)
+                            / PLANAR_SIZE as f32,
+                    ];
+                    let (c, hit) = pass_ray(
+                        receiver_point(uv),
+                        glow,
+                        body,
+                    );
+                    match hit {
+                        PlanarHit::Glow(_) => glow_n += 1,
+                        PlanarHit::Body => body_n += 1,
+                        PlanarHit::Backdrop => {
+                            backdrop_n += 1
+                        }
+                        PlanarHit::World => world_n += 1,
+                    }
+                    for k in 0..3 {
+                        acc[k] += c[k] / rays;
+                    }
+                }
+            }
+            let lum = (acc[0] + acc[1] + acc[2]) / 3.0;
+            if lum > peak {
+                peak = lum;
+                peak_uv = [
+                    (x as f32 + 0.5) / PLANAR_SIZE as f32,
+                    (y as f32 + 0.5) / PLANAR_SIZE as f32,
+                ];
+            }
+            let mut texel_clamped = false;
+            for k in 0..3 {
+                if acc[k] > max_linear {
+                    max_linear = acc[k];
+                }
+                if acc[k] > 1.0 {
+                    texel_clamped = true;
+                }
+                sum[k] += clamp01(acc[k]);
+                rgba.push(
+                    (clamp01(acc[k]) * 255.0 + 0.5) as u8,
+                );
+            }
+            if texel_clamped {
+                clamped += 1;
+            }
+            rgba.push(255);
+        }
+    }
+    let texels = PLANAR_SIZE * PLANAR_SIZE;
+    PlanarPass {
+        rgba,
+        texels,
+        glow_subsamples: glow_n,
+        body_subsamples: body_n,
+        backdrop_subsamples: backdrop_n,
+        world_subsamples: world_n,
+        clamped_texels: clamped,
+        mean_rgb: [
+            sum[0] / texels as f32,
+            sum[1] / texels as f32,
+            sum[2] / texels as f32,
+        ],
+        max_linear,
+        peak_uv,
+    }
+}
+
+// The uploaded pass: full scene, both elements.
+pub fn bake_planar() -> PlanarPass {
+    render_planar(true, true)
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Receiver inverse + reflection direction:
+    // centre receiver reflects up (+z) and away
+    // from the camera (+y), unit length.
+    let centre = receiver_point([0.5, 0.5]);
+    if centre != [0.0, 0.0, PLANE_Z]
+        || receiver_point([0.0, 0.0]) != [-2.0, -1.5, PLANE_Z]
+        || receiver_point([1.0, 1.0]) != [2.0, 1.5, PLANE_Z]
+    {
+        return Err("planar receiver inverse");
+    }
+    let r = reflect_dir(centre);
+    if !(r[1] > 0.0 && r[2] > 0.0
+        && (dot(r, r) - 1.0).abs() < 0.0001)
+    {
+        return Err("planar reflect dir");
+    }
+    n += 1;
+
+    // Full pass: hit accounting closes over every
+    // subsample, every scene element is imaged,
+    // the x3 glow peak survives in linear stats
+    // and its RGBA8 clamp is counted.
+    let pass = bake_planar();
+    let total = PLANAR_SIZE * PLANAR_SIZE
+        * SUBSAMPLES
+        * SUBSAMPLES;
+    if pass.rgba.len() != pass.texels * 4
+        || pass.glow_subsamples + pass.body_subsamples
+            + pass.backdrop_subsamples
+            + pass.world_subsamples
+            != total
+        || pass.glow_subsamples == 0
+        || pass.body_subsamples == 0
+        || pass.backdrop_subsamples == 0
+        || pass.max_linear < 2.0
+        || pass.clamped_texels == 0
+    {
+        return Err("planar pass accounting");
+    }
+    n += 1;
+
+    // Peak texel is a softbox image: saturated in
+    // RGBA8 and NOT at either old invented blob
+    // centre (0.30,0.62)/(0.72,0.58) -- geometry,
+    // not the generated gradient, places it.
+    let px = (pass.peak_uv[0] * PLANAR_SIZE as f32) as usize;
+    let py = (pass.peak_uv[1] * PLANAR_SIZE as f32) as usize;
+    let at = (py * PLANAR_SIZE + px) * 4;
+    let d_old = (pass.peak_uv[0] - 0.30).abs()
+        + (pass.peak_uv[1] - 0.62).abs();
+    let d_old_r = (pass.peak_uv[0] - 0.72).abs()
+        + (pass.peak_uv[1] - 0.58).abs();
+    if pass.rgba[at + 1] < 250 || d_old < 0.2 || d_old_r < 0.2
+    {
+        return Err("planar peak geometric");
+    }
+    n += 1;
+
+    // Negative probes: removing the glow discs
+    // removes the HDR peak and dims the pass;
+    // removing the body removes exactly its hits
+    // (they fall through to glow/backdrop/world).
+    let no_glow = render_planar(false, true);
+    if no_glow.glow_subsamples != 0
+        || no_glow.max_linear > 1.0
+        || no_glow.clamped_texels != 0
+        || !(no_glow.mean_rgb[1] < pass.mean_rgb[1] - 0.1)
+    {
+        return Err("planar no-glow probe");
+    }
+    let no_body = render_planar(true, false);
+    if no_body.body_subsamples != 0
+        || no_body.glow_subsamples < pass.glow_subsamples
+        || no_body.rgba == pass.rgba
+    {
+        return Err("planar no-body probe");
+    }
+    n += 1;
+
+    Ok(n)
+}

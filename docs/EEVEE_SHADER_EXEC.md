@@ -852,3 +852,68 @@ eta²/厚度/多散射、Extract 几何 probe 烘焙、
 planar pass、shadow atlas/tilemap/VSM、直接光
 sheen/transmission 项；bob traced 唯一验收。
 pc 青光缺失待 eevee 正确后回修，保留登记。
+
+## planar pass 真渲染（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现 selftest 101、
+五带 17.5/26.2/26.7/16.2/28.5、shadow/all
+words 8412/10920；binding 2 planar 纹理此前是
+解析生成 softbox blob（`channels::planar_color`
+两团发明高斯），非 pass 渲染。本轮新增
+`planarpass` 自有重实现（Eevee GPL/BSL body
+一行不抄）：接收面 z=0.5（`planar_uv` 映射的
+stage 平面 x∈[-2,2]、y∈[-1.5,1.5]）每 texel
+2×2 接收点，相机 VIEW_POS 入射向关于法线 +z
+反射，射线打 welcome frame 值捕获场景——glow
+双盘（spot 位、半径 0.9、朝 light target、
+emission x3）、body 球代理（中心 0,0,0.48
+r0.5、白 diffuse 双 spot+ambient 真着色）、
+backdrop y=3.5、world miss，exp2 fog 距离
+混合，线性积分 clamp RGBA8 且 clamp 计数。
+生成 blob 降为 CPU 对照参考、不再上传；
+接口不变（binding 2、planarMatrix、强度
+0.25、GLSL 未动，机制隔离不调参）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 101→105
+（接收逆映射/反射向、命中记账闭合、peak
+几何落点、去 glow/body 负向探针）；pass
+texels 65536、子采样命中 glow 68865/body
+14115/backdrop 179164/world 0、mean_rgb
+0.3759/0.4047/0.4159、max_linear 2.996、
+clamped 17300 texel、peak_uv 0.002/0.998
+（近接收角的 glow_l 镜像，非旧 blob 中心
+0.30,0.62/0.72,0.58，门钉距离 >0.2）。
+probe+bloom_probe 双 exit 0（bloom halo
+5.11/255、core_px 10952、mae 0.001B 不变），
+words 不变（planar 2105、shadow/all
+8412/10920）；五带 none/env/shadow 逐数不变
+17.5/26.2/16.2，planar 26.7→31.4（delta
++9.2→+13.9）、all 28.5→33.2（delta
++11.0→+15.7）：真纹理 mean ~0.40 比生成
+blob ~0.26 亮，planar 与 env（delta +8.7）
+两反射估计量分歧显形，强度 0.25 是对生成
+纹理的标定、标定债如实登记，本轮不调参
+掩盖（待与 bob 对照的 compose 轮重标）。
+负向探针：去 glow 盘 max_linear ≤1/clamp
+0/mean 降 >0.1、去 body 命中归零且纹理
+变化（selftest 内）；`HB_ENV_MAX_LOD=0`
+env 26.0/delta +8.5 证伪臂复现、planar
+31.4 不变（单 mip 如实）；坏 ICD harness
+exit 3 BLOCKED vkCreateInstance、channel
+帧 mtime 不变无假帧。
+残余 blocked #12：正交接收面 pass 非
+projective mirrored-camera pass（无 oblique
+clipping）、捕获几何非 Extract 几何（body
+球代理非 superellipsoid、logo/pupil/cheek/
+sparkle 缺、接收点在 body 球内无 body
+命中）、planar RGBA8 clamp x3 glow HDR
+（17300 texel，无 RGBA16F/mip 粗糙度模糊）、
+planar/env 估计量分歧与强度重标、shadow
+atlas/tilemap/VSM、Extract 几何 probe
+烘焙、split-sum V=N、sheen 法线向 lod
+近似、transmission eta²/厚度/多散射、直接
+光 sheen/transmission 项；bob traced 唯一
+验收。pc 青光缺失待 eevee 正确后回修，
+保留登记。

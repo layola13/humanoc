@@ -138,6 +138,21 @@
   逐级量化上偏消除、mae 0.002→0.001B，
   selftest 101 门钉 core_peak∈[2.0,2.6]、
   恢复 clamp 负向探针当场挂，五带不变，见
+  EEVEE_SHADER_EXEC 末节）。后续轮：planar
+  pass 真渲染（`planarpass` 接收面 z=0.5 每
+  texel 2×2 反射射线打 welcome 捕获场景
+  glow 双盘/body 球代理/backdrop/world，
+  替生成 softbox blob 纹理作 binding 2 上传；
+  命中 glow 68865/body 14115/backdrop
+  179164/world 0、mean 0.376/0.405/0.416、
+  max_linear 2.996、clamp 17300 texel 计数、
+  peak_uv 0.002/0.998 几何落点非旧 blob
+  中心，selftest 101→105、words 不变 GLSL
+  未动；五带 planar 26.7→31.4 delta
+  +9.2→+13.9、all 28.5→33.2，真纹理比
+  生成 blob 亮、planar/env 两估计量分歧与
+  强度标定债如实登记未调参掩盖，去
+  glow/body 负向探针 + 坏 ICD exit 3，见
   EEVEE_SHADER_EXEC 末节）。台账快照刷新：
   eevee HEAD `36b0eb1`（线3 LTC shear-floor），
   各线最新轮 线1 `88cf3b4`、线2 `ea96ab7`、
@@ -394,7 +409,10 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     `d003226`/`41dd607` 语义消费、表值不抄；
     multi-scatter 补偿已真执行，常数环境积分
     极限、split-sum V=N 登记）、
-    planar pass 真渲染反射图、shadow atlas/tilemap/
+    projective mirrored-camera planar pass（oblique
+    clipping、planar RGBA16F HDR、粗糙度 mip；
+    正交接收面 planar pass 已真渲染，见
+    EEVEE_SHADER_EXEC 末节）、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
     金字塔真执行（合成输入，见 bloom 节），但
