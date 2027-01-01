@@ -168,18 +168,19 @@ Volumetric light transmittance T_light =
 exp(-avg_density * (albedo+absorption) * dist) now
 extinguishes the direct beam
 in froxel scatter (exec/scene CPU + GLSL + SPIR-V,
-avg_density = 4-point midpoint quadrature of the
-density field on the light->receiver segment, zero
-outside volume support) and at the SSS entry (same
-per-light quadrature, density_scale coupled through
-scene resolve + G-buffer + convolve delta; the old
-homogeneous entry form over-attenuated partial-
-support segments, half-support by exp(-tau/2)):
-exact for the homogeneous welcome/car media
-(registered frames bit-unchanged), quadrature
-approximation for varying-density fields; vacuum
-is exactly the previous form, ambient/probe
-indirect carries no T_light (already travelled).
+avg_density = exact closed-form segment integral
+of the density field on the light->receiver segment
+-- box slab x exp/exp-sin antiderivatives + blob
+chord x quadratic, zero outside volume support --
+replacing the 4-point midpoint quadrature that
+quantized partial support to quarters and missed
+thin blobs entirely / charged 7.5x on a midpoint
+hit) and at the SSS entry (same per-light integral,
+density_scale coupled through scene resolve +
+G-buffer + convolve delta): exact for homogeneous
+and varying-density fields alike; vacuum is exactly
+the previous form, ambient/probe indirect carries
+no T_light (already travelled).
 
 Residuals (loud, not faked): bloom halo is a direct
 multi-radius ring gather, not a mip-pyramid

@@ -186,17 +186,146 @@ pub fn hg_phase(g: f32, cos_theta: f32) -> f32 {
     INV_4PI * (1.0 - g * g) / (d * d.sqrt())
 }
 
-/// Midpoint samples for the T_light path-density
-/// quadrature (light -> froxel segment): optical depth
-/// tau = avg_density * (albedo + absorption) * dist
-/// with avg_density the mean of the density field at
-/// these segment midpoints (outside the volume support
-/// the field is 0, so box/blob support, height falloff
-/// and wisp all enter). Homogeneous media (welcome/car)
-/// average to exactly the constant density, so T_light
-/// is exact there; varying fields get a 4-point
-/// midpoint integral (registered quadrature residual).
-pub const T_LIGHT_PATH_SAMPLES: usize = 4;
+/// Exact path-average density on segment a -> b for
+/// the T_light optical depth tau = avg * (albedo +
+/// absorption) * dist. The density field (zero outside
+/// support) is box: base * exp(-falloff*(y-lo_y)) *
+/// ((1-amp) + amp*sin(1.7x + 0.9z)) plus blob:
+/// blob_density * (1 - |q-c|^2/R^2). Along the segment
+/// every factor is elementary in t (exp of linear,
+/// sin of linear, quadratic), so the integral over
+/// t in [0,1] is closed form: box slab interval x
+/// exp/exp-sin antiderivatives + blob chord interval
+/// x polynomial antiderivative. This replaces the old
+/// 4-point midpoint quadrature, which quantized
+/// partial support to quarters and missed thin blobs
+/// entirely (or charged 7.5x when a midpoint landed
+/// inside one); homogeneous media still average to
+/// exactly density * support fraction. Series forms
+/// cover the alpha/phi -> 0 degeneracies. CPU scene/
+/// exec share this; GPU SPIR-V (gpu_shadow) + GLSL
+/// (gpu_plan prelude path_avg_d) mirror it.
+fn exp_integral(alpha: f32, beta: f32, t0: f32, t1: f32) -> f32 {
+    let dt = t1 - t0;
+    let x = alpha * dt;
+    let g = if x.abs() < 0.01 {
+        1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x / 120.0)))
+    } else {
+        (x.exp() - 1.0) / x
+    };
+    (alpha * t0 + beta).exp() * dt * g
+}
+
+fn exp_sin_integral(
+    alpha: f32,
+    beta: f32,
+    phi: f32,
+    psi: f32,
+    t0: f32,
+    t1: f32,
+) -> f32 {
+    let dt = t1 - t0;
+    let theta = phi * t0 + psi;
+    let c = (alpha * t0 + beta).exp();
+    if (alpha * dt).abs() < 0.01 && (phi * dt).abs() < 0.01 {
+        let ad = alpha * dt;
+        let pd = phi * dt;
+        c * dt
+            * (theta.sin()
+                * (1.0 + ad * 0.5 + (ad * ad - pd * pd) / 6.0)
+                + theta.cos() * (pd * 0.5 + ad * pd / 3.0))
+    } else {
+        let denom = alpha * alpha + phi * phi;
+        let f = |u: f32| {
+            (alpha * u).exp()
+                * (alpha * (phi * u + theta).sin()
+                    - phi * (phi * u + theta).cos())
+                / denom
+        };
+        c * (f(dt) - f(0.0))
+    }
+}
+
+pub fn path_average_density(
+    a: [f32; 3],
+    b: [f32; 3],
+    box_min: [f32; 3],
+    box_max: [f32; 3],
+    blob_center: [f32; 3],
+    blob_radius: f32,
+    density_base: f32,
+    height_falloff: f32,
+    wisp_amp: f32,
+    blob_density: f32,
+) -> f32 {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    // Box slab interval intersected with [0, 1].
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let mut i = 0usize;
+    while i < 3 {
+        if d[i].abs() < 1.0e-9 {
+            if a[i] < box_min[i] || a[i] > box_max[i] {
+                t0 = 1.0;
+                t1 = 0.0;
+            }
+        } else {
+            let ta = (box_min[i] - a[i]) / d[i];
+            let tb = (box_max[i] - a[i]) / d[i];
+            t0 = t0.max(ta.min(tb));
+            t1 = t1.min(ta.max(tb));
+        }
+        i += 1;
+    }
+    let mut total = 0.0f32;
+    if t1 > t0 && density_base != 0.0 {
+        let alpha = -height_falloff * d[1];
+        let beta = -height_falloff * (a[1] - box_min[1]);
+        let phi = 1.7 * d[0] + 0.9 * d[2];
+        let psi = 1.7 * a[0] + 0.9 * a[2];
+        total += density_base
+            * ((1.0 - wisp_amp) * exp_integral(alpha, beta, t0, t1)
+                + wisp_amp
+                    * exp_sin_integral(alpha, beta, phi, psi, t0, t1));
+    }
+    // Blob chord interval + quadratic shape integral.
+    if blob_radius > 0.0 && blob_density != 0.0 {
+        let r0 = [
+            a[0] - blob_center[0],
+            a[1] - blob_center[1],
+            a[2] - blob_center[2],
+        ];
+        let aq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let r0_sq = r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2];
+        let r_sq = blob_radius * blob_radius;
+        if aq < 1.0e-12 {
+            total += blob_density * (1.0 - r0_sq / r_sq).max(0.0);
+        } else {
+            let bq = 2.0 * (r0[0] * d[0] + r0[1] * d[1] + r0[2] * d[2]);
+            let cq = r0_sq - r_sq;
+            let disc = bq * bq - 4.0 * aq * cq;
+            if disc > 0.0 {
+                let sq = disc.sqrt();
+                let u0 = ((-bq - sq) / (2.0 * aq)).max(0.0);
+                let u1 = ((-bq + sq) / (2.0 * aq)).min(1.0);
+                if u1 > u0 {
+                    // Chord-centred form: shape =
+                    // (disc/(4aq) - aq (t-tm)^2) / R^2,
+                    // avoiding the raw polynomial's f32
+                    // cancellation on thin chords.
+                    let tm = -bq / (2.0 * aq);
+                    let s0 = u0 - tm;
+                    let s1 = u1 - tm;
+                    let integ = (disc / (4.0 * aq) * (u1 - u0)
+                        - aq * (s1 * s1 * s1 - s0 * s0 * s0) / 3.0)
+                        / r_sq;
+                    total += blob_density * integ;
+                }
+            }
+        }
+    }
+    total
+}
 
 /// Beer-Lambert transmittance over a segment.
 pub fn transmittance(extinction: [f32; 3], distance: f32) -> [f32; 3] {

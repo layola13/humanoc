@@ -1404,3 +1404,68 @@ GLB 深度、SSS cone 入射未耦合、SH 只到 L2
 GPU_BLOCKED、temporal reprojection、froxel
 3D 纹理形态、真 GPU 帧率未验）。XY 线性混
 一项残余本轮解除。
+
+## T_light 路径密度闭式积分（线5，本轮）
+
+攻登记残余「4-point quadrature 薄结构欠分辨」：
+froxel scatter 与 SSS entry 共用的 T_light 路径平均
+密度原为光源→接收段 4 点中点求积。诊断 oracle：
+8m 段上 R=0.2 薄 blob（密度 0.85）真平均
+0.85/30=0.028333，中点间漏检时旧形给 0（整段
+不消光）、压中点时给 0.2125（7.5 倍过消光）；
+部分支撑（box 覆盖段 70%、密度 0.5）真 0.35、
+旧形量化到四分之三给 0.375。基线复现：selftest
+234、welcome occupied 1,240,344 meanT 0.924561
+glow 32.7820、car occupied 975,346 meanT 0.547654
+beam 6.9412、bloom bright 43026/1188。
+
+**形态**：密度场沿线段每因子对 t 初等（box：
+base·exp(-falloff·(y-lo_y))·((1-amp)+amp·sin
+(1.7x+0.9z))，blob：密度·(1-|q-c|²/R²)），故
+积分闭式——`properties::path_average_density`
+单源：box slab 区间 × exp/exp-sin 原函数（α/φ→0
+级数臂）+ blob 弦区间 × 弦中心二次式（原多项式
+形薄弦 f32 大数相消 9e-6，弦中心形消之）。
+scene/exec CPU 共用、GPU SPIR-V
+`gpu_shadow::path_transmittance` 无分支镜像、
+GLSL prelude `path_avg_d` 镜像（scatter/resolve
+两调用点，旧循环形负向探针缺席）。Eevee GPL
+一行不抄。能量/无双计：box+blob 可加与密度场
+定义一致，scatter/entry 不同接收者、view-path T
+独立、ambient/probe 无 T_light 不变。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率，854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 234→**235**（+1 oracle：薄 blob 漏检/
+  压中点两形均 0.028333±1e-6、部分支撑 0.35
+  精确、真空恰 0、均匀满支撑恰 density_base、
+  synthetic 场与 100k 稠密中点积分差 <2e-5
+  （实测 exact 0.23007059 / dense 0.23007067）；
+  GLSL path_avg_d 存在 + 旧 avg_d 循环缺席）。
+  probe 全绿、gpu_probe **72 ok**。
+- 帧 GPU=CPU：welcome/car 均匀介质支撑分数本已
+  精确，数字打印精度内不变（occupied
+  1,240,344/975,346、meanT gpu 0.924560/cpu
+  0.924561 与 0.547655/0.547654、glow
+  32.7819/32.7820、beam 6.9410 双侧、SSS frame
+  delta diff 3e-8、bloom bright 43026/1188
+  cover 38064/1265 非零）；synthetic exec 真变
+  （shaft 0.118852→0.118942、centre
+  0.054139→0.054729、meanT 0.522992 不变）。
+  resolve SPIR-V 129424→129056w。
+- 负向探针：glow-off byte_delta 恰 0.0000/
+  changed 0（welcome/car）；bad ICD → BLOCKED
+  exit 3、帧 mtime 不变、无 CPU 回退。
+
+残余（大声登记，不假修）：SSS cone 入射未耦合
+（登记 test channel）、penumbra cap 8 截断
+（cap2 oracle mae 0.1206）、atlas analytic
+occluder 代理非真 GLB 深度、SH 只到 L2 解析
+代理烘焙、froxel XY 分辨率本身（tile 4）；
+其余同上（module execute GPU_BLOCKED、temporal
+reprojection、froxel 3D 纹理形态、真 GPU 帧率
+未验）。4-point quadrature 一项残余本轮解除。
