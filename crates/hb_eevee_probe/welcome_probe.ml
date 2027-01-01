@@ -204,12 +204,14 @@ let () =
     in
     let filter labeled =
       "[0]scale=854:480[a];[1]scale=854:480[b];\
-       [2]scale=854:480[d];[a][b][d]hstack=inputs=3[c]"
+       [2]scale=854:480[d];[3]scale=854:480[e];\
+       [a][b][d][e]hstack=inputs=4[c]"
       ^ (if labeled then
            ";[c]"
            ^ label "eevee reflect+bloom (non-acc.)" 12
            ^ "," ^ label "eevee reflect no bloom" 866
-           ^ "," ^ label "bob traced (acceptance)" 1720
+           ^ "," ^ label "eevee bloom planar-off" 1720
+           ^ "," ^ label "bob traced (acceptance)" 2574
            ^ "[out]"
          else "")
     in
@@ -218,6 +220,7 @@ let () =
         [ "ffmpeg"; "-y"; "-loglevel"; "error";
           "-i"; "build/eevee-probe-welcome-bloom.ppm";
           "-i"; "build/eevee-probe-welcome-composite.ppm";
+          "-i"; "build/eevee-probe-welcome-bloom-planar-off.ppm";
           "-i"; bob; "-filter_complex"; filter labeled;
           "-map"; (if labeled then "[out]" else "[c]");
           "-frames:v"; "1"; side ]
@@ -232,7 +235,8 @@ let () =
     else
       Printf.printf
         "eevee_probe_welcome: side-by-side %s \
-         (eevee bloom | eevee no-bloom | bob traced)\n%!"
+         (eevee reflect+bloom | reflect no-bloom | \
+          bloom planar-off | bob traced)\n%!"
         side
   end;
   print_endline

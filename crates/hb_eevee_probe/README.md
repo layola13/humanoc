@@ -12,8 +12,8 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 80 checks (semantic +
-exec + planar blur + reflection bloom).
+`tools/rattle_std.ml`). Selftest: 84 checks (semantic +
+exec + planar blur + reflection bloom + bright core).
 
 ## Landed
 
@@ -127,8 +127,30 @@ exec + planar blur + reflection bloom).
   `src/welcome_bloom.rt`; reflection glow isolates
   on vs planar-off, roughness coupling measured
   sharp/blur/rough bright+glow peaks. Evidence
-  `build/eevee-probe-welcome-bloom*` + 3-panel
-  side-by-side (bloom | no-bloom | bob traced).
+  `build/eevee-probe-welcome-bloom*` + side-by-side.
+  Bright-core round: `src/reflect_core.rt` CPU
+  reference + constants single source (fresnel gain
+  2.4->2.7, floor env-spec gain 0.18->0.24,
+  highlight-preserving planar sample 0->0.65 mixing
+  the sharp lod-0 texel back only where the blurred
+  sample is already bright), floor-mask HDR core
+  stats per factorial frame in `src/welcome_core.rt`
+  (on/planar-off/env-off/sharp/rough + refl-only +
+  bloom composite). Diagnosis: capture panel peak
+  ~2.85 suppressed mainly by fresnel x main scale
+  (~0.51 mid-floor), blur second (logo mirror),
+  env spec near-invisible at 0.18. Measured
+  before->after (SwiftShader 854x480): on floor
+  peak 2.303->2.628, p999 2.230->2.550, bright>1
+  7934->9344px, floor mean 0.1363->0.1636, refl-only
+  peak 2.218->2.505, env core delta p999
+  +0.100->+0.140, bloom glow peak 1.756->1.994,
+  halo 56662->57632px; byte floor-zone bloom max
+  224.6->227.6 vs bob traced 228.3 (floor byte mean
+  still above bob, registered residual). Evidence
+  4-panel side-by-side (reflect+bloom | reflect
+  no-bloom | bloom planar-off | bob traced) in
+  `build/eevee-probe-welcome-sidebyside.png`.
 
 ## Loud blocked / residuals
 

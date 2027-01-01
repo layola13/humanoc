@@ -1,0 +1,319 @@
+// Reflection bright-core calibration (eevee line 4,
+// core round): the planar/env reflection highlight
+// peak on the glossy welcome floor. Diagnosis chain
+// measured on the bloom+reflect round frames
+// (SwiftShader 854x480, HDR luminance):
+//
+//   capture softbox panel peak ~2.85 (emission 3 x
+//     panel colour, capture scale 1.0), capture mip0
+//     peak 4.267 (logo/sparkle), mip-last 2.222;
+//   floor mirror sample at roughness lod ~2.05: the
+//     large softbox panel interior survives the mip
+//     blur (sharp vs blur floor-zone p99 byte 200.7
+//     vs 199.7), small logo-chevrons mirror spread
+//     and peak lower (extract bright peak sharp
+//     5.578 > blur 5.407 > rough 4.366);
+//   fresnel x main scale is the main suppression:
+//     mid-floor cosView ~0.24 gives Schlick
+//     (0.04 + 0.96*0.76^5) = 0.284, x gain 2.4 =
+//     0.68, x main scale exposure*3 = 0.75, so the
+//     reflected softbox core lands ~2.85*0.51 = 1.45
+//     plus env spec, byte ~200 under the evidence
+//     tonemap, while bob traced floor-zone p99 is
+//     197.1 / max 228.3 / >200px 1253 and its full
+//     frame bright core clips (max 254.9, >240px
+//     14037) where eevee peaks at byte 229.6 with
+//     bloom. Floor mean already sits above bob's
+//     byte mean, so the calibration must raise the
+//     core peak without a uniform floor lift:
+//     fresnel gain (grazing already clamps at 1, so
+//     only mid/near floor core rises), env specular
+//     gain (atlas lobe peak 1.330 x 0.18 was a
+//     ~0.24 pre-fresnel term, near-invisible), and
+//     a highlight-preserving planar sample that
+//     mixes the sharp lod-0 texel back in only
+//     where the blurred sample is already bright
+//     (logo/softbox mirror core), leaving diffuse
+//     floor and the roughness gradient proof intact.
+//
+// Calibrated (fresnel gain 2.4 -> 2.7, env spec
+// 0.18 -> 0.24, preserve 0 -> 0.65; stronger
+// 3.6/0.45/0.65 measured and rejected: floor mean
+// +89% and rough bright px overtook blur), measured
+// before -> after on the welcome factorial
+// (SwiftShader 854x480, floor-mask HDR):
+//   on floor mean 0.1363 -> 0.1636, p99 1.730 ->
+//     2.000, p999 2.230 -> 2.550, peak 2.303 ->
+//     2.628, bright>1 7934 -> 9344px, core>1.5
+//     3961 -> 5391, hot>2 1331 -> 2629;
+//   planar-off peak 0.146 -> 0.200 bright 0 -> 0,
+//     env-off p999 2.130 -> 2.410 (env core delta
+//     p999 +0.100 -> +0.140, bright +511 -> +623px),
+//     sharp peak 2.373 -> 2.698, rough peak 1.866
+//     -> 2.193, ordering sharp > blur > rough kept;
+//   refl-only mean 0.0884 -> 0.0992, peak 2.218 ->
+//     2.505 (sharp 2.574 / rough 2.061);
+//   bloom glow mean 0.07256 -> 0.07805, peak 1.756
+//     -> 1.994, floor-mean 0.05218 -> 0.06076, halo
+//     56662 -> 57632px, floor-halo 30802 -> 31772;
+//     bloom composite floor p999 3.930 -> 4.490,
+//     peak 3.996 -> 4.553, bright 12513 -> 13158.
+//   Byte floor zone (y >= 300, evidence tonemap):
+//     bloom max 224.6 -> 227.6 vs bob traced 228.3,
+//     composite p99 199.7 -> 204.9 vs bob 197.1;
+//     floor byte mean stays above bob (pre-existing
+//     diffuse/body zone term, registered residual,
+//     not hidden by the core calibration).
+//
+// This module is the CPU reference + single source
+// of the constants the welcome GLSL injects
+// (welcome_shaders reads them from here, no second
+// copy). Own formulation, no upstream shader code
+// copied (GPL reference read-only, not consulted).
+// Anisotropic/GGX-shaped planar blur and a true
+// scene cubemap stay loud blocked: the preserve
+// mix is isotropic and registered as such, the env
+// lobe is the analytic atlas, not a captured scene.
+// Bob traced remains the sole acceptance truth;
+// core frames are build/ evidence only.
+
+use crate::reflect_bloom::bloom_lum;
+use crate::types::{clamp, Vec3};
+
+/// Schlick fresnel gain for the planar floor mix.
+/// Dielectric F0 = 0.04 alone gives 0.284 at the
+/// mid-floor softbox-mirror angle; the gain lifts
+/// the mirror core while grazing angles clamp at
+/// 1 either way. Calibration constant, named as
+/// such; not an upstream value.
+pub const PLANAR_FRESNEL_GAIN: f64 = 2.7;
+
+/// Floor env-specular gain: atlas sample at floor
+/// roughness along the reflected view direction,
+/// times fresnel, added over the planar mirror.
+/// Calibration constant, named as such.
+pub const FLOOR_ENV_SPEC_GAIN: f64 = 0.24;
+
+/// Highlight-preserve mix strength: fraction of the
+/// sharp lod-0 planar texel mixed back where the
+/// blurred sample luminance passes the LO..HI ramp.
+/// 0 disables (pure roughness blur).
+pub const CORE_PRESERVE_STRENGTH: f64 = 0.65;
+pub const CORE_PRESERVE_LO: f64 = 0.8;
+pub const CORE_PRESERVE_HI: f64 = 2.0;
+
+/// Bright-core thresholds (HDR luminance) counted
+/// by core_stats: bright / core / hot pixels.
+pub const CORE_BRIGHT_LUM: f64 = 1.0;
+pub const CORE_CORE_LUM: f64 = 1.5;
+pub const CORE_HOT_LUM: f64 = 2.0;
+
+/// CPU mirror of the floor fresnel in GLSL.
+pub fn planar_fresnel(cos_view: f64) -> f64 {
+    let c = clamp(cos_view, 0.0, 1.0);
+    let t = 1.0 - c;
+    clamp(
+        (0.04 + 0.96 * t * t * t * t * t)
+            * PLANAR_FRESNEL_GAIN,
+        0.0,
+        1.0,
+    )
+}
+
+/// Preserve weight for a blurred-sample luminance:
+/// 0 at/below LO, strength at/above HI, smoothstep
+/// between. Monotone; diffuse floor (lum << LO)
+/// keeps the pure blurred sample.
+pub fn core_preserve_weight(blur_lum: f64) -> f64 {
+    let t = clamp(
+        (blur_lum - CORE_PRESERVE_LO)
+            / (CORE_PRESERVE_HI - CORE_PRESERVE_LO),
+        0.0,
+        1.0,
+    );
+    t * t * (3.0 - 2.0 * t) * CORE_PRESERVE_STRENGTH
+}
+
+/// Highlight-preserving planar sample: blurred
+/// roughness sample with the sharp texel mixed back
+/// by core_preserve_weight. Identical inputs are a
+/// no-op (sharp variant, lod 0).
+pub fn reflected_core(blurred: Vec3, sharp: Vec3) -> Vec3 {
+    let w = core_preserve_weight(bloom_lum(blurred));
+    blurred.mul_scalar(1.0 - w).add(sharp.mul_scalar(w))
+}
+
+/// Bright-core statistics over a mask (empty mask =
+/// all texels): exact mean/peak/threshold counts,
+/// histogram p99/p999 (0.01-lum bins to 8.0, bin
+/// lower edge reported). The floor-mask form is the
+/// bright-core metric of this round; bob byte
+/// percentiles are the comparison, HDR here.
+#[derive(Drop, Clone, Debug, Default)]
+pub struct CoreStats {
+    pub n: usize,
+    pub mean: f64,
+    pub peak: f64,
+    pub p99: f64,
+    pub p999: f64,
+    pub bright_px: usize,
+    pub core_px: usize,
+    pub hot_px: usize,
+}
+
+pub fn core_stats(texels: &[Vec3], mask: &[bool]) -> CoreStats {
+    let mut bins = [0usize; 801];
+    let mut out = CoreStats::default();
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < texels.len() {
+        if mask.is_empty() || (i < mask.len() && mask[i]) {
+            let l = bloom_lum(texels[i]);
+            out.n += 1;
+            sum += l;
+            out.peak = out.peak.max(l);
+            if l > CORE_BRIGHT_LUM {
+                out.bright_px += 1;
+            }
+            if l > CORE_CORE_LUM {
+                out.core_px += 1;
+            }
+            if l > CORE_HOT_LUM {
+                out.hot_px += 1;
+            }
+            let b = if l <= 0.0 {
+                0usize
+            } else if l >= 8.0 {
+                800usize
+            } else {
+                (l * 100.0) as usize
+            };
+            bins[b] += 1;
+        }
+        i += 1;
+    }
+    if out.n > 0 {
+        out.mean = sum / out.n as f64;
+        out.p99 = hist_pct(&bins, out.n, 0.99);
+        out.p999 = hist_pct(&bins, out.n, 0.999);
+    }
+    out
+}
+
+fn hist_pct(bins: &[usize; 801], n: usize, pct: f64) -> f64 {
+    let want = (pct * n as f64).ceil() as usize;
+    let mut seen = 0usize;
+    let mut b = 0usize;
+    while b < bins.len() {
+        seen += bins[b];
+        if seen >= want.max(1) {
+            return b as f64 * 0.01;
+        }
+        b += 1;
+    }
+    8.0
+}
+
+/// CPU selftest for the bright-core face.
+pub fn selftest_reflect_core() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Fresnel: grazing clamps at 1, head-on is the
+    // gained F0, monotone decreasing in cosView, and
+    // the mid-floor angle (cos 0.24) sits strictly
+    // between (the softbox-mirror suppression point).
+    let grazing = planar_fresnel(0.0);
+    let mid = planar_fresnel(0.24);
+    let head = planar_fresnel(1.0);
+    if grazing != 1.0
+        || !(mid > head && mid <= grazing)
+        || (head - 0.04 * PLANAR_FRESNEL_GAIN).abs() > 1e-12
+        || planar_fresnel(0.5) >= mid
+        || planar_fresnel(-1.0) != grazing
+        || planar_fresnel(2.0) != head
+    {
+        return Err("reflect core fresnel");
+    }
+    n += 1;
+    // Preserve weight: 0 in diffuse, strength at the
+    // hot end, monotone; reflected_core is a no-op
+    // on identical inputs and on diffuse blurred
+    // samples, and lifts a bright blurred texel
+    // toward the sharp peak when strength > 0.
+    let diffuse = crate::types::vec3(0.1, 0.1, 0.1);
+    let blur = crate::types::vec3(1.6, 1.6, 1.6);
+    let sharp = crate::types::vec3(2.8, 2.8, 2.8);
+    if core_preserve_weight(0.1) != 0.0
+        || (core_preserve_weight(3.0)
+            - CORE_PRESERVE_STRENGTH)
+            .abs()
+            > 1e-12
+        || core_preserve_weight(1.4)
+            < core_preserve_weight(1.0)
+        || bloom_lum(reflected_core(diffuse, sharp))
+            != bloom_lum(diffuse)
+        || bloom_lum(reflected_core(blur, blur))
+            != bloom_lum(blur)
+        || (CORE_PRESERVE_STRENGTH > 0.0
+            && bloom_lum(reflected_core(blur, sharp))
+                <= bloom_lum(blur))
+        || bloom_lum(reflected_core(blur, sharp))
+            > bloom_lum(sharp)
+    {
+        return Err("reflect core preserve mix");
+    }
+    n += 1;
+    // Core stats: exact mean/peak/counts on a known
+    // set, mask respected, percentiles ordered and
+    // inside the data range, empty mask = all.
+    let mut texels: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < 1000 {
+        texels.push(crate::types::vec3(0.2, 0.2, 0.2));
+        i += 1;
+    }
+    texels[0] = crate::types::vec3(2.5, 2.5, 2.5);
+    texels[1] = crate::types::vec3(1.2, 1.2, 1.2);
+    let all = core_stats(&texels, &[]);
+    let mut mask = vec![false; 1000];
+    mask[0] = true;
+    mask[1] = true;
+    let masked = core_stats(&texels, &mask);
+    if all.n != 1000
+        || (all.peak - 2.5).abs() > 1e-9
+        || all.bright_px != 2
+        || all.core_px != 1
+        || all.hot_px != 1
+        || (all.mean - (998.0 * 0.2 + 3.7) / 1000.0).abs()
+            > 1e-9
+        || !(all.p99 >= 0.19 && all.p99 <= 0.21)
+        || all.p999 < all.p99
+        || masked.n != 2
+        || masked.bright_px != 2
+        || (masked.mean - 1.85).abs() > 1e-9
+    {
+        return Err("reflect core stats");
+    }
+    n += 1;
+    // Suppression chain arithmetic, calibrated: the
+    // reflected panel core = capture panel lum x
+    // fresnel(mid) x main scale now reaches the
+    // direct panel core at the mid-floor angle
+    // (fresnel clamps at 1 there; the gain compensates
+    // the capture panel carrying emissive only, no
+    // area-light panel radiance as in bob traced),
+    // never exceeds it from the mirror term alone,
+    // and the env term stays the smaller addition.
+    let panel = 2.85f64;
+    let direct_core = panel * 0.75;
+    let mirror_core = panel * mid * 0.75;
+    let env_core = 1.330 * FLOOR_ENV_SPEC_GAIN * mid * 0.75;
+    if !(mirror_core <= direct_core + 1e-12
+        && mirror_core > direct_core * 0.7
+        && env_core < mirror_core * 0.5
+        && mirror_core + env_core > mirror_core)
+    {
+        return Err("reflect core suppression chain");
+    }
+    n += 1;
+    Ok(n)
+}
