@@ -1,0 +1,245 @@
+// SSS diffusion kernel CPU evaluation (eevee branch line 5
+// execution round; SSS semantics proper live in
+// hb_eevee_deferred::subsurface, this is the kernel-eval /
+// gather execution face assigned to the volume line).
+//
+// Christensen-Burley normalized diffusion profile, as used
+// by EEVEE's screen-space SSS (learned from Blender
+// eevee_subsurface, GPL-2.0-or-later, reimplemented from
+// the published formula; NO LUT data copied - every value
+// below is formula-generated at run time):
+//
+//   s(A)   = 1.9 - A + 3.5 (A - 0.8)^2    (albedo factor)
+//   d      = radius / (4 pi s)            (diffusion length)
+//   R(r)   = (exp(-r/d) + exp(-r/(3d))) / (8 pi d),
+//            truncated to 0 at r >= 16 d
+//   pdf(r) = (exp(-r/d) + exp(-r/(3d))) / (4 d) = 2 pi R(r)
+//   CDF(r) = 1 - exp(-r/d)/4 - 3 exp(-r/(3d))/4
+//
+// pdf is the radial sampling density: integral over
+// [0, inf) is exactly 1, over the truncated [0, 16d] it is
+// CDF(16d) = 0.9963790093708328. Sample radii come from
+// Newton inversion of the CDF (formula-generated disk
+// samples, golden-angle spiral, paired +-theta so a step
+// edge gathers exactly symmetrically).
+//
+// Blocked, loud: the SSS transmit LUT (64-entry table
+// upstream) is NOT copied and not faked here; transmit
+// evaluation stays BLOCKED until a formula derivation is
+// registered. GPU setup/convolve passes likewise blocked
+// (no backend); this module is CPU kernel evaluation only.
+
+pub const SSS_TRUNCATE: f32 = 16.0;
+pub const SSS_TRUNCATE_CDF: f32 = 0.9963790093708328;
+pub const SSS_TRANSMIT_BLOCKED: &'static str =
+    "BLOCKED: SSS transmit LUT data not copied (GPL table); formula derivation pending";
+const PI: f32 = 3.141592653589793;
+
+/// Albedo factor s(A) of the Burley setup.
+pub fn burley_s(albedo: f32) -> f32 {
+    1.9 - albedo + 3.5 * (albedo - 0.8) * (albedo - 0.8)
+}
+
+/// Diffusion length d from scattering radius + albedo.
+/// Loud error outside radius > 0, albedo in [0, 1].
+pub fn burley_d(radius: f32, albedo: f32) -> Result<f32, &'static str> {
+    if !(radius > 0.0) || !radius.is_finite() {
+        return Err("sss radius must be positive finite");
+    }
+    if !(albedo >= 0.0 && albedo <= 1.0) {
+        return Err("sss albedo outside [0, 1]");
+    }
+    Ok(radius / (4.0 * PI * burley_s(albedo)))
+}
+
+pub fn burley_d_rgb(
+    radius: [f32; 3],
+    albedo: [f32; 3],
+) -> Result<[f32; 3], &'static str> {
+    Ok([
+        burley_d(radius[0], albedo[0])?,
+        burley_d(radius[1], albedo[1])?,
+        burley_d(radius[2], albedo[2])?,
+    ])
+}
+
+/// Diffusion profile R(r), truncated at 16d. d <= 0 or
+/// r < 0 is a loud error, never a silent clamp.
+pub fn profile(d: f32, r: f32) -> Result<f32, &'static str> {
+    if !(d > 0.0) || !(r >= 0.0) {
+        return Err("sss profile needs d > 0, r >= 0");
+    }
+    if r >= SSS_TRUNCATE * d {
+        return Ok(0.0);
+    }
+    let e3 = (-r / (3.0 * d)).exp();
+    let e = e3 * e3 * e3;
+    Ok((e + e3) / (8.0 * PI * d))
+}
+
+pub fn profile_rgb(d: [f32; 3], r: f32) -> Result<[f32; 3], &'static str> {
+    Ok([profile(d[0], r)?, profile(d[1], r)?, profile(d[2], r)?])
+}
+
+/// Radial sampling pdf = 2 pi R(r) (same truncation).
+pub fn radial_pdf(d: f32, r: f32) -> Result<f32, &'static str> {
+    Ok(2.0 * PI * profile(d, r)?)
+}
+
+/// Radial CDF F(r) = 1 - exp(-r/d)/4 - 3 exp(-r/(3d))/4.
+/// Untruncated form (F(inf) = 1); the truncated mass is
+/// F(16d) = SSS_TRUNCATE_CDF.
+pub fn radial_cdf(d: f32, r: f32) -> Result<f32, &'static str> {
+    if !(d > 0.0) || !(r >= 0.0) {
+        return Err("sss cdf needs d > 0, r >= 0");
+    }
+    let e3 = (-r / (3.0 * d)).exp();
+    let e = e3 * e3 * e3;
+    Ok(1.0 - 0.25 * e - 0.75 * e3)
+}
+
+/// Invert the truncated CDF: radius whose CDF equals
+/// x * F(16d), x in [0, 1]. Newton iteration on the
+/// analytic CDF/pdf pair, deterministic seed, <= 32 steps.
+pub fn sample_radius(d: f32, x: f32) -> Result<f32, &'static str> {
+    if !(d > 0.0) {
+        return Err("sss sample needs d > 0");
+    }
+    if !(x >= 0.0 && x <= 1.0) {
+        return Err("sss sample x outside [0, 1]");
+    }
+    let target = x * SSS_TRUNCATE_CDF;
+    // Seed in units of d: small-x quadratic-ish, else tail.
+    let mut u = if target <= 0.9 {
+        (target * target * 2.4).exp() - 1.0
+    } else {
+        15.0
+    };
+    let mut i = 0usize;
+    while i < 32 {
+        let e3 = (-u / 3.0).exp();
+        let e = e3 * e3 * e3;
+        let f = 1.0 - 0.25 * e - 0.75 * e3 - target;
+        let df = 0.25 * e + 0.25 * e3; // dCDF/du at d = 1
+        if f.abs() < 1.0e-7 || df == 0.0 {
+            break;
+        }
+        u = (u - f / df).max(0.0);
+        i += 1;
+    }
+    Ok(u * d)
+}
+
+/// One formula-generated disk sample: offset in units of d
+/// plus the gather weight profile(r)/pdf(r) = 1/(2 pi)
+/// folded with the 1/N strata weight (kept explicit so the
+/// convolve normalization is auditable, then normalized by
+/// the caller over the sample set).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiskSample {
+    pub dx: f32,
+    pub dy: f32,
+    pub radius: f32,
+    pub weight: f32,
+}
+
+/// Deterministic disk samples: golden-angle spiral over CDF
+/// strata, emitted in +-theta pairs (2*n samples) so any
+/// gather over a symmetric field is exactly symmetric.
+/// Offsets are in units of d; scale by channel d at gather.
+pub fn disk_samples(n_pairs: usize) -> Result<Vec<DiskSample>, &'static str> {
+    if n_pairs == 0 || n_pairs > 4096 {
+        return Err("sss disk sample count outside 1..=4096 pairs");
+    }
+    let golden = PI * (3.0 - (5.0f32).sqrt());
+    let mut out: Vec<DiskSample> = Vec::new();
+    let mut i = 0usize;
+    while i < n_pairs {
+        let x = (i as f32 + 0.5) / n_pairs as f32;
+        let r = sample_radius(1.0, x)?;
+        let theta = golden * i as f32;
+        // Importance weight: profile/pdf is the constant
+        // 1/(2 pi); strata weight 1/(2 n_pairs) per sample.
+        let w = 1.0 / (2.0 * PI) / (2.0 * n_pairs as f32);
+        out.push(DiskSample {
+            dx: theta.cos() * r,
+            dy: theta.sin() * r,
+            radius: r,
+            weight: w,
+        });
+        out.push(DiskSample {
+            dx: -theta.cos() * r,
+            dy: -theta.sin() * r,
+            radius: r,
+            weight: w,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// CPU SSS gather over a 1D step edge (radiance 1 for
+/// position < 0, else 0), evaluated at position x with
+/// diffusion length d: the blurred edge profile. Weights
+/// are normalized over the sample set, so a constant field
+/// is preserved exactly and the step centre is exactly 1/2
+/// by the paired-sample symmetry.
+pub fn gather_step_edge(
+    x: f32,
+    d: f32,
+    samples: &Vec<DiskSample>,
+) -> Result<f32, &'static str> {
+    if !(d > 0.0) || samples.len() == 0 {
+        return Err("sss gather needs d > 0 and samples");
+    }
+    let mut acc = 0.0f32;
+    let mut wsum = 0.0f32;
+    let mut i = 0usize;
+    while i < samples.len() {
+        let s = samples[i];
+        let lit = if x + s.dx * d < 0.0 { 1.0 } else { 0.0 };
+        acc += s.weight * lit;
+        wsum += s.weight;
+        i += 1;
+    }
+    Ok(acc / wsum)
+}
+
+/// CPU SSS gather over a constant radiance field: must
+/// return the constant (energy preservation check surface).
+pub fn gather_constant(
+    value: f32,
+    samples: &Vec<DiskSample>,
+) -> Result<f32, &'static str> {
+    if samples.len() == 0 {
+        return Err("sss gather needs samples");
+    }
+    let mut acc = 0.0f32;
+    let mut wsum = 0.0f32;
+    let mut i = 0usize;
+    while i < samples.len() {
+        acc += samples[i].weight * value;
+        wsum += samples[i].weight;
+        i += 1;
+    }
+    Ok(acc / wsum)
+}
+
+/// Numeric radial integral of the pdf over [0, 16d] by
+/// Simpson's rule (even panel count enforced): the analytic
+/// oracle is SSS_TRUNCATE_CDF.
+pub fn pdf_integral_numeric(d: f32, panels: usize) -> Result<f32, &'static str> {
+    if !(d > 0.0) || panels < 2 || panels % 2 != 0 {
+        return Err("sss integral needs d > 0, even panels >= 2");
+    }
+    let hi = SSS_TRUNCATE * d;
+    let h = hi / panels as f32;
+    let mut sum = radial_pdf(d, 0.0)? + radial_pdf(d, hi)?;
+    let mut i = 1usize;
+    while i < panels {
+        let coeff = if i % 2 == 1 { 4.0 } else { 2.0 };
+        sum += coeff * radial_pdf(d, i as f32 * h)?;
+        i += 1;
+    }
+    Ok(sum * h / 3.0)
+}

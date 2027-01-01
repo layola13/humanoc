@@ -14,9 +14,13 @@ use crate::integration::{
 };
 use crate::module::{VolumeModule, VolumeStage};
 use crate::occupancy::{prepass_plan, Hit, HitList, OccupancyMap, PrepassStep};
+use crate::exec::{
+    ppm_bytes, render_fog_scene, render_fog_scene_scaled, verify_frame,
+};
 use crate::properties::{
     hg_phase, scattering_source, transmittance, VolumeProperties, INV_4PI,
 };
+use crate::sss_kernel;
 
 fn near(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() <= eps
@@ -593,6 +597,243 @@ pub fn run_all() -> Result<usize, &'static str> {
         || module.execute(VolumeStage::Resolve).is_ok()
     {
         return Err("module gpu blocked probe");
+    }
+    n += 1;
+
+    // ---- CPU execution face: froxel fog frame ----
+    // Occupancy -> scatter -> integrate -> resolve really
+    // runs; criteria in verify_frame (partial occupancy,
+    // shaft > 1.5x off-shaft, attenuation band, variety).
+    let frame = render_fog_scene()?;
+    verify_frame(&frame)?;
+    n += 1;
+    let fs = frame.stats;
+    if fs.tex_size != [80, 45, 64] || fs.froxel_total != 80 * 45 * 64 {
+        return Err("exec froxel grid shape");
+    }
+    n += 1;
+    // Occupied fraction: fog box + blob cover a substantial
+    // but partial share of the frustum grid.
+    let occ_frac = fs.occupied as f32 / fs.froxel_total as f32;
+    if !(occ_frac > 0.05 && occ_frac < 0.85) {
+        return Err("exec occupancy fraction band");
+    }
+    n += 1;
+    // Determinism: same scene, byte-identical frame.
+    let frame2 = render_fog_scene()?;
+    if frame2.pixels != frame.pixels || frame2.stats != frame.stats {
+        return Err("exec determinism");
+    }
+    n += 1;
+    // PPM encoding: header + exactly w*h*3 payload bytes.
+    let ppm = ppm_bytes(&frame);
+    let header = "P6\n320 180\n255\n";
+    if ppm.len() != header.len() + 320 * 180 * 3
+        || &ppm[..header.len()] != header.as_bytes()
+        || &ppm[header.len()..] != &frame.pixels[..]
+    {
+        return Err("exec ppm encoding");
+    }
+    n += 1;
+    // Negative probe: zero density = clear air. Occupancy
+    // still marks the volume, but transmittance is exactly
+    // 1 everywhere and the frame is brighter than the fog
+    // frame's attenuated background off-shaft.
+    let clear = render_fog_scene_scaled(0.0, 1.0)?;
+    if clear.stats.occupied != fs.occupied
+        || clear.stats.min_transmittance != 1.0
+        || clear.stats.mean_transmittance != 1.0
+    {
+        return Err("exec zero-density clear air");
+    }
+    n += 1;
+    // Negative probe: zero light = pure attenuation, no
+    // in-scatter: mean luminance strictly below clear air,
+    // transmittance identical to the lit frame.
+    let dark = render_fog_scene_scaled(1.0, 0.0)?;
+    let lum = |s: crate::exec::ExecStats| {
+        0.2126 * s.mean_rgb[0] + 0.7152 * s.mean_rgb[1] + 0.0722 * s.mean_rgb[2]
+    };
+    if !(lum(dark.stats) < lum(clear.stats))
+        || !near(
+            dark.stats.mean_transmittance,
+            fs.mean_transmittance,
+            1.0e-6,
+        )
+        || !(lum(fs) > lum(dark.stats))
+    {
+        return Err("exec zero-light attenuation only");
+    }
+    n += 1;
+    // Denser fog attenuates more (monotone in density).
+    let dense = render_fog_scene_scaled(2.0, 1.0)?;
+    if !(dense.stats.mean_transmittance < fs.mean_transmittance)
+        || !(dense.stats.min_transmittance <= fs.min_transmittance)
+    {
+        return Err("exec density monotone attenuation");
+    }
+    n += 1;
+    if render_fog_scene_scaled(-1.0, 1.0).is_ok() {
+        return Err("exec negative scale probe");
+    }
+    n += 1;
+
+    // ---- SSS diffusion kernel: analytic assertions ----
+    // s(A): A=1 -> 1.04, A=0 -> 4.14, A=0.8 -> 1.1.
+    if !near(sss_kernel::burley_s(1.0), 1.04, eps)
+        || !near(sss_kernel::burley_s(0.0), 4.14, eps)
+        || !near(sss_kernel::burley_s(0.8), 1.1, eps)
+    {
+        return Err("sss burley s factor");
+    }
+    n += 1;
+    // d = radius / (4 pi s): radius 1, albedo 1.
+    let d1 = sss_kernel::burley_d(1.0, 1.0)?;
+    if !near(d1, 1.0 / (4.0 * std::f32::consts::PI * 1.04), 1.0e-6) {
+        return Err("sss burley d value");
+    }
+    n += 1;
+    // Higher albedo spreads wider at fixed radius; larger
+    // radius scales d linearly.
+    if !(sss_kernel::burley_d(1.0, 1.0)? > sss_kernel::burley_d(1.0, 0.0)?)
+        || !near(sss_kernel::burley_d(2.0, 1.0)?, 2.0 * d1, 1.0e-6)
+    {
+        return Err("sss burley d monotonicity");
+    }
+    n += 1;
+    if sss_kernel::burley_d(0.0, 0.5).is_ok()
+        || sss_kernel::burley_d(1.0, 1.5).is_ok()
+        || sss_kernel::profile(0.0, 0.0).is_ok()
+        || sss_kernel::profile(d1, -1.0).is_ok()
+    {
+        return Err("sss domain negative probes");
+    }
+    n += 1;
+    // Profile at centre: R(0) = 2/(8 pi d) = 1/(4 pi d).
+    if !near(
+        sss_kernel::profile(d1, 0.0)?,
+        1.0 / (4.0 * std::f32::consts::PI * d1),
+        1.0e-5,
+    ) {
+        return Err("sss profile centre");
+    }
+    n += 1;
+    // Profile strictly decreasing, truncated at 16d.
+    let p0 = sss_kernel::profile(d1, 0.0)?;
+    let p1 = sss_kernel::profile(d1, d1)?;
+    let p4 = sss_kernel::profile(d1, 4.0 * d1)?;
+    if !(p0 > p1 && p1 > p4 && p4 > 0.0)
+        || sss_kernel::profile(d1, 16.0 * d1)? != 0.0
+        || sss_kernel::profile(d1, 100.0 * d1)? != 0.0
+    {
+        return Err("sss profile decay/truncation");
+    }
+    n += 1;
+    // Scale invariance: R_d(r) = 2 * R_{2d}(2r).
+    if !near(
+        sss_kernel::profile(d1, 0.7 * d1)?,
+        2.0 * sss_kernel::profile(2.0 * d1, 1.4 * d1)?,
+        1.0e-6,
+    ) {
+        return Err("sss profile scale invariance");
+    }
+    n += 1;
+    // pdf = 2 pi R exactly; CDF endpoints and truncated
+    // mass F(16d) = 0.9963790093708328.
+    if !near(
+        sss_kernel::radial_pdf(d1, d1)?,
+        2.0 * std::f32::consts::PI * p1,
+        1.0e-6,
+    ) || sss_kernel::radial_cdf(d1, 0.0)? != 0.0
+        || !near(
+            sss_kernel::radial_cdf(d1, 16.0 * d1)?,
+            sss_kernel::SSS_TRUNCATE_CDF,
+            1.0e-6,
+        )
+    {
+        return Err("sss pdf/cdf relations");
+    }
+    n += 1;
+    // Numeric pdf integral over [0, 16d] = truncated CDF
+    // (Simpson, independent of the closed form).
+    if !near(
+        sss_kernel::pdf_integral_numeric(d1, 4096)?,
+        sss_kernel::SSS_TRUNCATE_CDF,
+        2.0e-4,
+    ) {
+        return Err("sss pdf integral vs cdf");
+    }
+    n += 1;
+    // Sample inversion: CDF(sample(x)) = x * F(16d), and
+    // radii monotone in x; x=0 -> 0, x=1 -> ~16d.
+    let mut prev_r = -1.0f32;
+    let mut xi = 0usize;
+    while xi <= 10 {
+        let x = xi as f32 / 10.0;
+        let r = sss_kernel::sample_radius(d1, x)?;
+        if r < prev_r {
+            return Err("sss sample monotone");
+        }
+        prev_r = r;
+        if !near(
+            sss_kernel::radial_cdf(d1, r)?,
+            x * sss_kernel::SSS_TRUNCATE_CDF,
+            2.0e-4,
+        ) {
+            return Err("sss sample cdf inversion");
+        }
+        xi += 1;
+    }
+    n += 1;
+    if sss_kernel::sample_radius(d1, 0.0)? > 1.0e-4
+        || !near(sss_kernel::sample_radius(d1, 1.0)?, 16.0 * d1, 0.05 * d1)
+        || sss_kernel::sample_radius(d1, 1.5).is_ok()
+    {
+        return Err("sss sample endpoints");
+    }
+    n += 1;
+    // RGB kernel: skin-like radii (red widest) -> at large
+    // r red profile exceeds blue; at r=0 blue peaks higher
+    // (narrower kernel, same mass shape).
+    let d_rgb = sss_kernel::burley_d_rgb([1.0, 0.35, 0.2], [0.9, 0.9, 0.9])?;
+    let far = sss_kernel::profile_rgb(d_rgb, 0.25)?;
+    let centre = sss_kernel::profile_rgb(d_rgb, 0.0)?;
+    if !(far[0] > far[2]) || !(centre[2] > centre[0]) {
+        return Err("sss rgb channel spread");
+    }
+    n += 1;
+    // Disk gather: constant field preserved exactly, step
+    // edge centre exactly 1/2 (paired symmetry), shoulders
+    // ordered and approaching the asymptotes.
+    let samples = sss_kernel::disk_samples(256)?;
+    if samples.len() != 512
+        || !near(sss_kernel::gather_constant(0.7, &samples)?, 0.7, 1.0e-5)
+    {
+        return Err("sss gather constant preservation");
+    }
+    n += 1;
+    let step_c = sss_kernel::gather_step_edge(0.0, d1, &samples)?;
+    let step_l = sss_kernel::gather_step_edge(-6.0 * d1, d1, &samples)?;
+    let step_r = sss_kernel::gather_step_edge(6.0 * d1, d1, &samples)?;
+    if !near(step_c, 0.5, 1.0e-5)
+        || !(step_l > 0.85 && step_l <= 1.0)
+        || !(step_r < 0.15 && step_r >= 0.0)
+        || !near(step_l + step_r, 1.0, 1.0e-4)
+    {
+        return Err("sss gather step edge");
+    }
+    n += 1;
+    // Wider kernel = softer edge at fixed offset.
+    let soft_wide = sss_kernel::gather_step_edge(2.0 * d1, 4.0 * d1, &samples)?;
+    let soft_narrow = sss_kernel::gather_step_edge(2.0 * d1, d1, &samples)?;
+    if !(soft_wide > soft_narrow) {
+        return Err("sss gather width softness");
+    }
+    n += 1;
+    if sss_kernel::disk_samples(0).is_ok()
+        || sss_kernel::gather_step_edge(0.0, d1, &Vec::new()).is_ok()
+    {
+        return Err("sss gather negative probes");
     }
     n += 1;
 

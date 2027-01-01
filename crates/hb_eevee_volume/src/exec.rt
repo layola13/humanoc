@@ -1,0 +1,599 @@
+// CPU execution face of the froxel pipeline (eevee branch
+// line 5, execution round). The semantic modules model each
+// EEVEE volume stage; this module actually runs them end to
+// end on the CPU for a synthetic fog scene:
+//
+//   occupancy   analytic ray/box + ray/sphere hit lists per
+//               froxel column, parity inside-test, 1-bit
+//               OccupancyMap fill (occupancy.rt)
+//   properties  density field -> VolumeProperties per
+//               occupied froxel (properties.rt)
+//   scattering  spot light cone + inverse-square falloff +
+//               occluder-sphere shadow + HG phase source
+//               term (properties::scattering_source)
+//   integration front-to-back prefix integration per column
+//               (integration::integrate_column)
+//   resolve     per-pixel sample at scene depth (back wall /
+//               floor plane), resolve_pixel blend, tonemap
+//
+// This is a CPU reference execution, NOT the GPU backend:
+// module::VolumeModule::execute stays loud BLOCKED, and
+// bob traced remains the sole acceptance truth. The frame
+// produced here never enters preview/similarity ledgers.
+// Scene is synthetic and deterministic (no RNG): a fog box
+// with height falloff + a dense sphere blob, lit by a warm
+// spot from upper-left whose cone is the visible light
+// shaft, partially shadowed by an occluder sphere, over a
+// checker back wall/floor so attenuation is measurable.
+
+use crate::depth::{resolve_range, DepthMapping, RangeInputs};
+use crate::grid::{FroxelGrid, VolumeSettings};
+use crate::integration::{
+    integrate_column, resolve_pixel, sample_integrated, IntegratedSlice, SliceInput,
+};
+use crate::occupancy::{Hit, HitList, OccupancyMap};
+use crate::properties::{scattering_source, VolumeProperties, INV_4PI};
+
+pub const EXEC_WIDTH: u32 = 320;
+pub const EXEC_HEIGHT: u32 = 180;
+pub const EXEC_TILE: i32 = 4;
+pub const EXEC_SAMPLES: i32 = 64;
+
+// Camera: origin, looking -Z, vertical fov 55 degrees.
+const TAN_HALF_Y: f32 = 0.52056705; // tan(27.5 deg)
+const RANGE_START: f32 = 0.5;
+const RANGE_END: f32 = 16.0;
+// Fog box (world = view space here).
+const BOX_MIN: [f32; 3] = [-4.5, -2.2, -14.0];
+const BOX_MAX: [f32; 3] = [4.5, 2.6, -3.0];
+// Dense blob inside the box.
+const BLOB_CENTER: [f32; 3] = [1.3, -0.7, -9.5];
+const BLOB_RADIUS: f32 = 1.7;
+// Warm spot, upper left, aimed down-right: the shaft.
+const LIGHT_POS: [f32; 3] = [-3.2, 3.8, -7.0];
+const LIGHT_DIR_RAW: [f32; 3] = [0.55, -1.0, 0.15];
+const LIGHT_COLOR: [f32; 3] = [1.0, 0.82, 0.58];
+const LIGHT_INTENSITY: f32 = 115.0;
+const CONE_COS_OUTER: f32 = 0.91355; // cos(24 deg)
+const CONE_COS_INNER: f32 = 0.96593; // cos(15 deg)
+const AMBIENT: [f32; 3] = [0.025, 0.035, 0.055];
+// Occluder sphere between light and fog centre: cuts a
+// shadow band through the shaft.
+const OCCLUDER_CENTER: [f32; 3] = [-1.7, 2.0, -7.4];
+const OCCLUDER_RADIUS: f32 = 0.8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExecStats {
+    pub width: u32,
+    pub height: u32,
+    pub tex_size: [u32; 3],
+    pub occupied: u64,
+    pub froxel_total: u64,
+    /// Mean resolved linear RGB before tonemap.
+    pub mean_rgb: [f32; 3],
+    pub mean_byte: [f32; 3],
+    pub max_lum: f32,
+    /// Linear-luminance means: shaft band vs far off-shaft,
+    /// image corners vs centre patch.
+    pub shaft_mean: f32,
+    pub off_shaft_mean: f32,
+    pub corner_mean: f32,
+    pub center_mean: f32,
+    pub mean_transmittance: f32,
+    pub min_transmittance: f32,
+    pub distinct_buckets: usize,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExecFrame {
+    pub width: u32,
+    pub height: u32,
+    /// RGB8, row-major, row 0 = top.
+    pub pixels: Vec<u8>,
+    pub stats: ExecStats,
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn length(a: [f32; 3]) -> f32 {
+    dot(a, a).sqrt()
+}
+
+fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let l = length(a).max(1.0e-9);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).max(0.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Ray d*t (d.z = -1, so t = depth magnitude) vs fog box:
+/// slab interval [t0, t1], None on miss.
+fn ray_box(d: [f32; 3]) -> Option<[f32; 2]> {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0e30f32;
+    let mut i = 0usize;
+    while i < 3 {
+        if d[i].abs() < 1.0e-9 {
+            if 0.0 < BOX_MIN[i] || 0.0 > BOX_MAX[i] {
+                return None;
+            }
+        } else {
+            let mut a = BOX_MIN[i] / d[i];
+            let mut b = BOX_MAX[i] / d[i];
+            if a > b {
+                let tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if a > t0 {
+                t0 = a;
+            }
+            if b < t1 {
+                t1 = b;
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if t1 <= 0.0 {
+        None
+    } else {
+        Some([t0.max(0.0), t1])
+    }
+}
+
+/// Ray d*t vs sphere: interval of t inside, None on miss.
+fn ray_sphere(d: [f32; 3], center: [f32; 3], radius: f32) -> Option<[f32; 2]> {
+    let a = dot(d, d);
+    let b = -2.0 * dot(d, center);
+    let c = dot(center, center) - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let t0 = (-b - sq) / (2.0 * a);
+    let t1 = (-b + sq) / (2.0 * a);
+    if t1 <= 0.0 {
+        None
+    } else {
+        Some([t0.max(0.0), t1])
+    }
+}
+
+fn hit_list(interval: Option<[f32; 2]>) -> HitList {
+    let mut list = HitList::new(16);
+    match interval {
+        Some([t0, t1]) => {
+            let _ = list.push(Hit {
+                depth: t0,
+                front_facing: true,
+            });
+            let _ = list.push(Hit {
+                depth: t1,
+                front_facing: false,
+            });
+        }
+        None => {}
+    }
+    list
+}
+
+/// Density field at a froxel centre (only called when the
+/// occupancy parity test says inside box or blob).
+fn density_at(p: [f32; 3], in_box: bool, in_blob: bool) -> f32 {
+    let mut density = 0.0f32;
+    if in_box {
+        // Height falloff: fog pools near the floor.
+        let h = (p[1] - BOX_MIN[1]).max(0.0);
+        let wisp = 0.85 + 0.15 * (p[0] * 1.7 + p[2] * 0.9).sin();
+        density += 0.30 * (-h * 0.22).exp() * wisp;
+    }
+    if in_blob {
+        let q = length(sub(p, BLOB_CENTER)) / BLOB_RADIUS;
+        density += 0.85 * (1.0 - q * q).max(0.0);
+    }
+    density
+}
+
+/// Shadow factor toward the spot: soft occluder-sphere test
+/// on the segment p -> LIGHT_POS. 1 = lit, ~0.08 = umbra.
+fn shadow_at(p: [f32; 3]) -> f32 {
+    let to_light = sub(LIGHT_POS, p);
+    let dist = length(to_light);
+    let dir = normalize(to_light);
+    let rel = sub(OCCLUDER_CENTER, p);
+    let along = dot(rel, dir);
+    if along <= 0.0 || along >= dist {
+        return 1.0;
+    }
+    let closest_sq = (dot(rel, rel) - along * along).max(0.0);
+    let closest = closest_sq.sqrt();
+    let soft = smoothstep(
+        OCCLUDER_RADIUS * 0.75,
+        OCCLUDER_RADIUS * 1.15,
+        closest,
+    );
+    0.08 + 0.92 * soft
+}
+
+/// Scattering source for one occupied froxel: spot cone +
+/// inverse-square + shadow + HG phase, plus a small ambient
+/// term (isotropic, unshadowed).
+fn source_at(
+    props: VolumeProperties,
+    p: [f32; 3],
+    view_dir: [f32; 3],
+    light_scale: f32,
+) -> [f32; 3] {
+    let to_light = sub(LIGHT_POS, p);
+    let dist = length(to_light).max(1.0e-6);
+    let dir_l = normalize(to_light);
+    let spot_dir = normalize(LIGHT_DIR_RAW);
+    let cos_cone = -dot(dir_l, spot_dir);
+    let cone = smoothstep(CONE_COS_OUTER, CONE_COS_INNER, cos_cone);
+    let falloff = LIGHT_INTENSITY * cone / (dist * dist) * light_scale;
+    let incident = [
+        LIGHT_COLOR[0] * falloff,
+        LIGHT_COLOR[1] * falloff,
+        LIGHT_COLOR[2] * falloff,
+    ];
+    // HG cos: light travel direction vs direction to camera.
+    let travel = [-dir_l[0], -dir_l[1], -dir_l[2]];
+    let cos_theta = -dot(travel, view_dir);
+    let shadow = shadow_at(p);
+    let mut src = scattering_source(props, incident, cos_theta, shadow, 1.0e20);
+    let mut i = 0usize;
+    while i < 3 {
+        src[i] += props.scattering[i] * AMBIENT[i] * INV_4PI * light_scale;
+        i += 1;
+    }
+    src
+}
+
+/// Background scene colour + hit depth for a pixel ray:
+/// checker floor (y = BOX_MIN.y) or checker back wall
+/// (z = -RANGE_END), whichever is nearer.
+fn background(d: [f32; 3]) -> ([f32; 3], f32) {
+    let mut t_hit = RANGE_END;
+    let mut on_floor = false;
+    if d[1] < -1.0e-6 {
+        let t_floor = BOX_MIN[1] / d[1];
+        if t_floor > 0.0 && t_floor < t_hit {
+            t_hit = t_floor;
+            on_floor = true;
+        }
+    }
+    let p = [d[0] * t_hit, d[1] * t_hit, d[2] * t_hit];
+    let cell = if on_floor {
+        (p[0] * 0.5).floor() + (p[2] * 0.5).floor()
+    } else {
+        (p[0] * 0.5).floor() + (p[1] * 0.5).floor()
+    };
+    let checker = if (cell as i32) % 2 == 0 { 1.0 } else { 0.45 };
+    let grad = ((d[1] / TAN_HALF_Y) * 0.5 + 0.5).max(0.0).min(1.0);
+    let base = [
+        0.04 + 0.20 * grad,
+        0.05 + 0.23 * grad,
+        0.09 + 0.28 * grad,
+    ];
+    (
+        [
+            base[0] * checker,
+            base[1] * checker,
+            base[2] * checker,
+        ],
+        t_hit,
+    )
+}
+
+fn tonemap_byte(c: f32) -> u8 {
+    // Reinhard + sqrt gamma approximation; deterministic.
+    let x = c.max(0.0);
+    let y = (x / (x + 0.55)).sqrt();
+    (y.max(0.0).min(1.0) * 255.0 + 0.5) as u8
+}
+
+fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Distance from pixel (x, y) to the shaft axis segment in
+/// image space (upper-left light entry to lower-right exit),
+/// used only for region statistics.
+fn shaft_distance(x: f32, y: f32) -> f32 {
+    // Projected spot axis: light (-3.2,3.8,-7) aimed
+    // (0.55,-1,0.15) enters frame top near x=88 and reaches
+    // the fog floor near (150,125).
+    let a = [88.0f32, 0.0];
+    let b = [150.0f32, 125.0];
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let t = (((x - a[0]) * ab[0] + (y - a[1]) * ab[1])
+        / (ab[0] * ab[0] + ab[1] * ab[1]))
+        .max(0.0)
+        .min(1.0);
+    let dx = x - (a[0] + ab[0] * t);
+    let dy = y - (a[1] + ab[1] * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Run the full CPU froxel pipeline. density_scale /
+/// light_scale exist for negative probes (0 density = clear
+/// air, transmittance exactly 1; 0 light = pure attenuation).
+pub fn render_fog_scene_scaled(
+    density_scale: f32,
+    light_scale: f32,
+) -> Result<ExecFrame, &'static str> {
+    if !(density_scale >= 0.0) || !(light_scale >= 0.0) {
+        return Err("exec scale negative or not finite");
+    }
+    let mut settings = VolumeSettings::defaults();
+    settings.tile_size = EXEC_TILE;
+    settings.samples = EXEC_SAMPLES;
+    settings.custom_range = true;
+    settings.start = RANGE_START;
+    settings.end = RANGE_END;
+    let grid = FroxelGrid::resolve(
+        [EXEC_WIDTH as i32, EXEC_HEIGHT as i32],
+        settings,
+        2048,
+    )?;
+    let range = resolve_range(RangeInputs::from_settings(settings, 0.1, 100.0))?;
+    let mapping = DepthMapping::new(range, true, settings.sample_distribution);
+    let tex = grid.tex_size;
+    let aspect = EXEC_WIDTH as f32 / EXEC_HEIGHT as f32;
+    let tan_x = TAN_HALF_Y * aspect;
+
+    // Stages 1-3 per column: occupancy, properties+scatter,
+    // prefix integration. Integrated slices stored flat:
+    // ((cy * tex.x + cx) * tex.z + z), cy from bottom.
+    let mut occupancy = OccupancyMap::new(grid);
+    let mut integrated: Vec<IntegratedSlice> = Vec::new();
+    let mut cy = 0u32;
+    while cy < tex[1] {
+        let ndc_y = ((cy as f32 + 0.5) / tex[1] as f32) * 2.0 - 1.0;
+        let mut cx = 0u32;
+        while cx < tex[0] {
+            let ndc_x = ((cx as f32 + 0.5) / tex[0] as f32) * 2.0 - 1.0;
+            let d = [ndc_x * tan_x, ndc_y * TAN_HALF_Y, -1.0];
+            let ray_scale = length(d);
+            let view_dir = normalize(d);
+            let box_hits = hit_list(ray_box(d));
+            let blob_hits = hit_list(ray_sphere(d, BLOB_CENTER, BLOB_RADIUS));
+            let mut slices: Vec<SliceInput> = Vec::new();
+            let mut z = 0u32;
+            while z < tex[2] {
+                let depth = -mapping.slice_center_view_z(z, tex[2]);
+                let in_box = box_hits.is_inside(depth);
+                let in_blob = blob_hits.is_inside(depth);
+                let thickness = mapping.slice_thickness(z, tex[2]) * ray_scale;
+                if in_box || in_blob {
+                    occupancy.set(cx, cy, z)?;
+                    let p = [d[0] * depth, d[1] * depth, d[2] * depth];
+                    let density = density_at(p, in_box, in_blob) * density_scale;
+                    let props = VolumeProperties::from_density(
+                        density,
+                        [0.72, 0.80, 0.95],
+                        [0.05, 0.035, 0.02],
+                        [0.0, 0.0, 0.0],
+                        0.35,
+                    );
+                    props.validate()?;
+                    slices.push(SliceInput {
+                        source: source_at(props, p, view_dir, light_scale),
+                        extinction: props.extinction,
+                        thickness,
+                    });
+                } else {
+                    slices.push(SliceInput {
+                        source: [0.0, 0.0, 0.0],
+                        extinction: [0.0, 0.0, 0.0],
+                        thickness,
+                    });
+                }
+                z += 1;
+            }
+            let column = integrate_column(&slices)?;
+            let mut i = 0usize;
+            while i < column.len() {
+                integrated.push(column[i]);
+                i += 1;
+            }
+            cx += 1;
+        }
+        cy += 1;
+    }
+    let occupied = occupancy.occupied_count();
+
+    // Stage 4: resolve per pixel at scene depth.
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut sum_rgb = [0.0f32; 3];
+    let mut sum_byte = [0.0f32; 3];
+    let mut max_lum = 0.0f32;
+    let mut shaft_sum = 0.0f32;
+    let mut shaft_n = 0u32;
+    let mut off_sum = 0.0f32;
+    let mut off_n = 0u32;
+    let mut corner_sum = 0.0f32;
+    let mut corner_n = 0u32;
+    let mut center_sum = 0.0f32;
+    let mut center_n = 0u32;
+    let mut buckets: Vec<[u8; 3]> = Vec::new();
+    let mut py = 0u32;
+    while py < EXEC_HEIGHT {
+        let ndc_y = 1.0 - ((py as f32 + 0.5) / EXEC_HEIGHT as f32) * 2.0;
+        let cy_pix = (EXEC_HEIGHT - 1 - py) / (EXEC_TILE as u32);
+        let mut px = 0u32;
+        while px < EXEC_WIDTH {
+            let ndc_x = ((px as f32 + 0.5) / EXEC_WIDTH as f32) * 2.0 - 1.0;
+            let d = [ndc_x * tan_x, ndc_y * TAN_HALF_Y, -1.0];
+            let (scene, t_hit) = background(d);
+            let cx_pix = px / (EXEC_TILE as u32);
+            let base = ((cy_pix * tex[0] + cx_pix) * tex[2]) as usize;
+            let mut column: Vec<IntegratedSlice> = Vec::new();
+            let mut z = 0u32;
+            while z < tex[2] {
+                column.push(integrated[base + z as usize]);
+                z += 1;
+            }
+            let t = match mapping.t_at_view_z(-t_hit) {
+                Some(v) => v.max(0.0).min(1.0),
+                None => 1.0,
+            };
+            let color = resolve_pixel(scene, sample_integrated(&column, t));
+            let lum = luminance(color);
+            if lum > max_lum {
+                max_lum = lum;
+            }
+            let mut i = 0usize;
+            while i < 3 {
+                sum_rgb[i] += color[i];
+                let byte = tonemap_byte(color[i]);
+                sum_byte[i] += byte as f32;
+                pixels.push(byte);
+                i += 1;
+            }
+            let sd = shaft_distance(px as f32, py as f32);
+            if sd < 26.0 {
+                shaft_sum += lum;
+                shaft_n += 1;
+            } else if sd > 72.0 {
+                off_sum += lum;
+                off_n += 1;
+            }
+            if (px < 24 || px >= EXEC_WIDTH - 24)
+                && (py < 24 || py >= EXEC_HEIGHT - 24)
+            {
+                corner_sum += lum;
+                corner_n += 1;
+            }
+            if px >= EXEC_WIDTH / 2 - 20
+                && px < EXEC_WIDTH / 2 + 20
+                && py >= EXEC_HEIGHT / 2 - 20
+                && py < EXEC_HEIGHT / 2 + 20
+            {
+                center_sum += lum;
+                center_n += 1;
+            }
+            let at = pixels.len() - 3;
+            let key = [
+                pixels[at] >> 3,
+                pixels[at + 1] >> 3,
+                pixels[at + 2] >> 3,
+            ];
+            let mut found = false;
+            let mut b = 0usize;
+            while b < buckets.len() {
+                if buckets[b] == key {
+                    found = true;
+                    break;
+                }
+                b += 1;
+            }
+            if !found {
+                buckets.push(key);
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+
+    // Transmittance stats over column-final slices.
+    let mut t_sum = 0.0f32;
+    let mut t_min = 1.0f32;
+    let mut col = 0u32;
+    while col < tex[0] * tex[1] {
+        let last = integrated[(col * tex[2] + tex[2] - 1) as usize];
+        let t = luminance(last.transmittance);
+        t_sum += t;
+        if t < t_min {
+            t_min = t;
+        }
+        col += 1;
+    }
+    let n_pix = (EXEC_WIDTH * EXEC_HEIGHT) as f32;
+    let stats = ExecStats {
+        width: EXEC_WIDTH,
+        height: EXEC_HEIGHT,
+        tex_size: tex,
+        occupied,
+        froxel_total: grid.froxel_count(),
+        mean_rgb: [
+            sum_rgb[0] / n_pix,
+            sum_rgb[1] / n_pix,
+            sum_rgb[2] / n_pix,
+        ],
+        mean_byte: [
+            sum_byte[0] / n_pix,
+            sum_byte[1] / n_pix,
+            sum_byte[2] / n_pix,
+        ],
+        max_lum,
+        shaft_mean: shaft_sum / shaft_n.max(1) as f32,
+        off_shaft_mean: off_sum / off_n.max(1) as f32,
+        corner_mean: corner_sum / corner_n.max(1) as f32,
+        center_mean: center_sum / center_n.max(1) as f32,
+        mean_transmittance: t_sum / (tex[0] * tex[1]) as f32,
+        min_transmittance: t_min,
+        distinct_buckets: buckets.len(),
+    };
+    Ok(ExecFrame {
+        width: EXEC_WIDTH,
+        height: EXEC_HEIGHT,
+        pixels,
+        stats,
+    })
+}
+
+pub fn render_fog_scene() -> Result<ExecFrame, &'static str> {
+    render_fog_scene_scaled(1.0, 1.0)
+}
+
+/// Frame criteria a dead/flat pipeline cannot pass: partial
+/// occupancy, shaft clearly brighter than off-shaft, real
+/// attenuation somewhere (min T well below 1) without the
+/// whole frame going opaque, colour variety present.
+pub fn verify_frame(frame: &ExecFrame) -> Result<(), &'static str> {
+    let s = frame.stats;
+    if frame.pixels.len() != (s.width * s.height * 3) as usize {
+        return Err("exec frame pixel count");
+    }
+    if s.occupied == 0 || s.occupied >= s.froxel_total {
+        return Err("exec occupancy not partial");
+    }
+    if !(s.shaft_mean > s.off_shaft_mean * 1.5) {
+        return Err("exec light shaft not distinguishable");
+    }
+    if !(s.min_transmittance < 0.35) {
+        return Err("exec attenuation too weak (min T)");
+    }
+    if !(s.mean_transmittance > 0.05 && s.mean_transmittance < 0.95) {
+        return Err("exec mean transmittance out of band");
+    }
+    if s.distinct_buckets < 40 {
+        return Err("exec frame colour variety too low");
+    }
+    if !(s.max_lum > s.shaft_mean) {
+        return Err("exec max luminance not above shaft mean");
+    }
+    Ok(())
+}
+
+pub fn ppm_bytes(frame: &ExecFrame) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", frame.width, frame.height);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&frame.pixels[..]);
+    out
+}

@@ -53,9 +53,13 @@ let () =
     prerr_endline "probe: rattle compile failed";
     exit code
   end;
+  (* CPU froxel execution: render fog scene to build/ PPM *)
+  ignore (Sys.command "mkdir -p build");
+  let ppm_path = "build/eevee-volume-fog.ppm" in
   let code =
     Sys.command
-      (Filename.quote out_bin ^ " > " ^ Filename.quote out_txt)
+      (Filename.quote out_bin ^ " --out " ^ Filename.quote ppm_path
+       ^ " > " ^ Filename.quote out_txt)
   in
   let output = read_file out_txt in
   print_string output;
@@ -68,7 +72,9 @@ let () =
     let lh = String.length output and ln = String.length needle in
     let rec find i =
       if i + ln > lh then failwith ("missing probe key " ^ key)
-      else if String.sub output i ln = needle then i + ln
+      else if String.sub output i ln = needle
+              && (i = 0 || output.[i - 1] = '\n')
+      then i + ln
       else find (i + 1)
     in
     let start = find 0 in
@@ -112,11 +118,127 @@ let () =
     (near (value "uniform_l") l_want 1e-3)
     (Printf.sprintf "got %.6f want %.6f" (value "uniform_l") l_want);
   check "occupancy span 64" (value "occupancy_span64" = 64.) "";
+  (* SSS kernel vs analytic oracles computed here *)
+  let pi = 4. *. atan 1. in
+  let d_want = 1. /. (4. *. pi *. 1.04) in
+  check "sss d = 1/(4 pi 1.04)" (near (value "sss_d") d_want 1e-6)
+    (Printf.sprintf "got %.8f want %.8f" (value "sss_d") d_want);
+  check "sss profile(0) = 1/(4 pi d)"
+    (near (value "sss_profile0") (1. /. (4. *. pi *. d_want)) 1e-4)
+    (Printf.sprintf "got %.6f" (value "sss_profile0"));
+  let prof_d_want =
+    (exp (-1.) +. exp (-1. /. 3.)) /. (8. *. pi *. d_want)
+  in
+  check "sss profile(d) closed form"
+    (near (value "sss_profile_d") prof_d_want 1e-4)
+    (Printf.sprintf "got %.6f want %.6f" (value "sss_profile_d") prof_d_want);
+  let cdf16_want = 1. -. exp (-16.) /. 4. -. 3. *. exp (-16. /. 3.) /. 4. in
+  check "sss CDF(16d) truncated mass"
+    (near (value "sss_cdf16") cdf16_want 1e-6)
+    (Printf.sprintf "got %.8f want %.8f" (value "sss_cdf16") cdf16_want);
+  (* Sample at x=0.5: CDF(r) must equal 0.5 * CDF(16d) *)
+  let r50 = value "sss_sample50" in
+  let cdf_r50 =
+    1. -. exp (-.r50 /. d_want) /. 4.
+    -. 3. *. exp (-.r50 /. (3. *. d_want)) /. 4.
+  in
+  check "sss sample(0.5) inverts CDF"
+    (near cdf_r50 (0.5 *. cdf16_want) 2e-4)
+    (Printf.sprintf "r=%.6f cdf=%.6f" r50 cdf_r50);
+  check "sss pdf integral = CDF(16d)"
+    (near (value "sss_pdf_integral") cdf16_want 2e-4)
+    (Printf.sprintf "got %.8f" (value "sss_pdf_integral"));
+  check "sss step centre = 0.5" (near (value "sss_step_center") 0.5 1e-5)
+    (Printf.sprintf "got %.6f" (value "sss_step_center"));
+  check "sss step shoulders symmetric, near asymptotes"
+    (value "sss_step_left" > 0.85 && value "sss_step_right" < 0.15
+     && near (value "sss_step_left" +. value "sss_step_right") 1. 1e-4)
+    (Printf.sprintf "left %.4f right %.4f"
+       (value "sss_step_left") (value "sss_step_right"));
+  (* Exec frame: stat lines + independent PPM byte audit *)
+  check "exec grid 80x45x64"
+    (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
+     && value "exec_tex_z" = 64. && value "exec_froxel_total" = 230400.)
+    "";
+  let occ_frac = value "exec_occupied" /. value "exec_froxel_total" in
+  check "exec occupancy partial" (occ_frac > 0.05 && occ_frac < 0.85)
+    (Printf.sprintf "%.0f/%.0f = %.3f" (value "exec_occupied")
+       (value "exec_froxel_total") occ_frac);
+  check "exec shaft > 1.5x off-shaft"
+    (value "exec_shaft_mean" > value "exec_off_shaft_mean" *. 1.5)
+    (Printf.sprintf "shaft %.4f off %.4f ratio %.2f"
+       (value "exec_shaft_mean") (value "exec_off_shaft_mean")
+       (value "exec_shaft_mean" /. value "exec_off_shaft_mean"));
+  check "exec attenuation band"
+    (value "exec_min_transmittance" < 0.35
+     && value "exec_mean_transmittance" > 0.05
+     && value "exec_mean_transmittance" < 0.95)
+    (Printf.sprintf "meanT %.4f minT %.4f"
+       (value "exec_mean_transmittance") (value "exec_min_transmittance"));
+  let ppm = read_file ppm_path in
+  let header = "P6\n320 180\n255\n" in
+  let hlen = String.length header in
+  check "ppm header + size"
+    (String.length ppm = hlen + 320 * 180 * 3
+     && String.sub ppm 0 hlen = header)
+    (Printf.sprintf "%d bytes -> %s" (String.length ppm) ppm_path);
+  (* Independent pixel stats from PPM bytes: mean bytes must
+     match Rattle stats; shaft band (same axis mask) must be
+     brighter than off-shaft in byte space too. *)
+  let sums = Array.make 3 0. in
+  let shaft = ref (0., 0) and off = ref (0., 0) in
+  let buckets = Hashtbl.create 1024 in
+  for py = 0 to 179 do
+    for px = 0 to 319 do
+      let at = hlen + (py * 320 + px) * 3 in
+      let r = Char.code ppm.[at] in
+      let g = Char.code ppm.[at + 1] in
+      let b = Char.code ppm.[at + 2] in
+      sums.(0) <- sums.(0) +. float_of_int r;
+      sums.(1) <- sums.(1) +. float_of_int g;
+      sums.(2) <- sums.(2) +. float_of_int b;
+      Hashtbl.replace buckets (r lsr 3, g lsr 3, b lsr 3) ();
+      let lum =
+        0.2126 *. float_of_int r +. 0.7152 *. float_of_int g
+        +. 0.0722 *. float_of_int b
+      in
+      let ax, ay, bx, by = (88., 0., 150., 125.) in
+      let abx, aby = (bx -. ax, by -. ay) in
+      let t =
+        max 0. (min 1.
+          (((float_of_int px -. ax) *. abx
+            +. (float_of_int py -. ay) *. aby)
+           /. (abx *. abx +. aby *. aby)))
+      in
+      let dx = float_of_int px -. (ax +. abx *. t) in
+      let dy = float_of_int py -. (ay +. aby *. t) in
+      let dist = sqrt (dx *. dx +. dy *. dy) in
+      if dist < 26. then shaft := (fst !shaft +. lum, snd !shaft + 1)
+      else if dist > 72. then off := (fst !off +. lum, snd !off + 1)
+    done
+  done;
+  let npix = 320. *. 180. in
+  check "ppm mean bytes match exec stats"
+    (near (sums.(0) /. npix) (value "exec_mean_byte_r") 0.01
+     && near (sums.(1) /. npix) (value "exec_mean_byte_g") 0.01
+     && near (sums.(2) /. npix) (value "exec_mean_byte_b") 0.01)
+    (Printf.sprintf "ppm mean %.2f %.2f %.2f"
+       (sums.(0) /. npix) (sums.(1) /. npix) (sums.(2) /. npix));
+  let shaft_byte = fst !shaft /. float_of_int (snd !shaft) in
+  let off_byte = fst !off /. float_of_int (snd !off) in
+  check "ppm shaft brighter than off-shaft (bytes)"
+    (shaft_byte > off_byte *. 1.25)
+    (Printf.sprintf "shaft %.2f off %.2f ratio %.2f distinct %d"
+       shaft_byte off_byte (shaft_byte /. off_byte)
+       (Hashtbl.length buckets));
+  check "ppm distinct buckets match exec stats"
+    (float_of_int (Hashtbl.length buckets) = value "exec_distinct") "";
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
       "src/properties.rt"; "src/occupancy.rt"; "src/integration.rt";
-      "src/module.rt"; "src/probe.rt"; "src/selftest.rt"; "probe.ml" ]
+      "src/module.rt"; "src/probe.rt"; "src/selftest.rt";
+      "src/exec.rt"; "src/sss_kernel.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->
