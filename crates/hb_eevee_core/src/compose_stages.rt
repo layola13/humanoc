@@ -635,19 +635,6 @@ pub struct ProbeCapture {
     pub planar_layers: i64,
 }
 
-fn sh_of(
-    capture: &ProbeCapture,
-) -> hb_eevee_probe::sphere::SphereProbeHarmonic {
-    use hb_eevee_probe::types::vec4;
-    let c = capture.sh_coeffs;
-    hb_eevee_probe::sphere::SphereProbeHarmonic {
-        l0_m0: vec4(c[0][0], c[0][1], c[0][2], c[0][3]),
-        l1_mn1: vec4(c[1][0], c[1][1], c[1][2], c[1][3]),
-        l1_m0: vec4(c[2][0], c[2][1], c[2][2], c[2][3]),
-        l1_mp1: vec4(c[3][0], c[3][1], c[3][2], c[3][3]),
-    }
-}
-
 /// Constant-env sphere-probe capture: Extract declares
 /// an environment intensity but no envAtlas asset is
 /// composable (blocked registry), so the captured
@@ -736,9 +723,30 @@ pub fn probe_capture(
     })
 }
 
-/// Probe ambient (SH diffuse + env specular) on hit
-/// texels, then planar reflection layer blend on floor
-/// texels (core mirrored raster, unblurred).
+/// Indirect apply report: planar reflected texels plus
+/// mean directional-env and bounce radiance added over
+/// hit texels (present gates in probe.ml; a silent
+/// indirect death must fail, not pass as convergence).
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct IndirectReport {
+    pub reflected_px: usize,
+    pub env_mean_added: [f64; 3],
+    pub bounce_mean_added: [f64; 3],
+    pub env_tint: [f64; 3],
+}
+
+/// Probe indirect on hit texels, then planar
+/// reflection layer blend on floor texels (core
+/// mirrored raster, glossy-blurred). The constant-grey
+/// capture above stays as capture/SH closure evidence;
+/// the applied env is directional
+/// (hb_eevee_core::directional_ibl: L1 moment + tint
+/// from the declared studio lights, spherical mean =
+/// capture.env_radiance budget) plus one-bounce
+/// body/floor/mirrored-panel indirect -- the constant
+/// ambient could not move welcome mean G without
+/// moving R/B identically (G 67.5 vs bob 71.4, R/B
+/// already over).
 pub fn probe_planar_apply(
     scene: &WelcomeScene,
     cfg: &ComposeConfig,
@@ -747,36 +755,63 @@ pub fn probe_planar_apply(
     reflection_weight: &[f64],
     capture: &ProbeCapture,
     combined: &mut [[f64; 4]],
-) -> Result<usize, String> {
-    use hb_eevee_probe::types::vec3;
+) -> Result<IndirectReport, String> {
+    let fields = hb_eevee_core::welcome_scene::build_indirect_fields(
+        scene,
+        cfg.light_scale,
+        cfg.env_scale,
+    );
+    // Directional redistribution must keep the captured
+    // env budget: tint-normalised mean vs capture.
+    let mean_lum = (fields.env.mean_rgb[0]
+        + fields.env.mean_rgb[1]
+        + fields.env.mean_rgb[2])
+        / 3.0;
+    if capture.env_radiance > 0.0
+        && (mean_lum / capture.env_radiance - 1.0).abs() > 0.05
+    {
+        return Err(String::from(
+            "directional env mean drifted from capture budget",
+        ));
+    }
     let mut reflected_px = 0usize;
+    let mut hit_px = 0usize;
+    let mut env_added = [0.0f64; 3];
+    let mut bounce_added = [0.0f64; 3];
     let mut i = 0usize;
     while i < gbuffer.len() && i < combined.len() {
         let g = gbuffer[i];
         if g.hit {
+            hit_px += 1;
             let n = normalize(g.normal);
             let view = normalize(sub(scene.camera_pos, g.world));
-            let diffuse = hb_eevee_probe::exec::sample_probe(
-                &capture.atlas,
-                sh_of(capture),
-                vec3(n[0], n[1], n[2]),
-                0.95,
-            )
-            .ok_or_else(|| String::from("probe diffuse"))?;
+            let amb = hb_eevee_core::directional_ibl::env_diffuse(
+                &fields.env,
+                n,
+            );
             let ndv = dot(n, view).max(0.0);
             let refl_dir = [
                 2.0 * ndv * n[0] - view[0],
                 2.0 * ndv * n[1] - view[1],
                 2.0 * ndv * n[2] - view[2],
             ];
-            let env_spec = hb_eevee_probe::exec::sample_probe(
-                &capture.atlas,
-                sh_of(capture),
-                vec3(refl_dir[0], refl_dir[1], refl_dir[2]),
+            let env = hb_eevee_core::directional_ibl::env_specular(
+                &fields.env,
+                refl_dir,
                 g.roughness,
-            )
-            .ok_or_else(|| String::from("probe env spec"))?;
+            );
+            let bounce =
+                hb_eevee_core::directional_ibl::bounce_irradiance(
+                    &fields.bounce,
+                    g.world,
+                    n,
+                );
             let metallic = g.metallic.clamp(0.0, 1.0);
+            let diffuse_factor = (1.0
+                - 0.8
+                    * ((0.3 - g.roughness) / 0.3)
+                        .clamp(0.0, 1.0))
+                * (1.0 - metallic);
             let fresnel = hb_eevee_material::bxdf::fresnel_schlick(
                 ndv as f32,
                 [
@@ -787,13 +822,16 @@ pub fn probe_planar_apply(
             );
             let spec_weight =
                 ENV_SPEC_SCALE * (1.0 - 0.5 * g.roughness);
-            let amb = [diffuse.x, diffuse.y, diffuse.z];
-            let env = [env_spec.x, env_spec.y, env_spec.z];
             let mut c = 0usize;
             while c < 3 {
-                combined[i][c] += g.albedo[c] * amb[c]
+                let env_term = g.albedo[c] * amb[c]
                     * (1.0 - metallic)
                     + fresnel[c] as f64 * env[c] * spec_weight;
+                let bounce_term =
+                    g.albedo[c] * bounce[c] * diffuse_factor;
+                combined[i][c] += env_term + bounce_term;
+                env_added[c] += env_term;
+                bounce_added[c] += bounce_term;
                 c += 1;
             }
             if i < reflection.len()
@@ -812,6 +850,20 @@ pub fn probe_planar_apply(
         }
         i += 1;
     }
-    Ok(reflected_px)
+    let denom = hit_px.max(1) as f64;
+    Ok(IndirectReport {
+        reflected_px,
+        env_mean_added: [
+            env_added[0] / denom,
+            env_added[1] / denom,
+            env_added[2] / denom,
+        ],
+        bounce_mean_added: [
+            bounce_added[0] / denom,
+            bounce_added[1] / denom,
+            bounce_added[2] / denom,
+        ],
+        env_tint: fields.env.mean_rgb,
+    })
 }
 

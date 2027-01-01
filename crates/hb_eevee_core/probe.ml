@@ -440,7 +440,15 @@ let assert_compose_log scene path =
     failwith (scene ^ " compose bloom stage not present");
   if not (contains text "(planar layer present: true)")
   then
-    failwith (scene ^ " compose reflect stage not present")
+    failwith (scene ^ " compose reflect stage not present");
+  (* Directional IBL + body/floor bounce must report
+     present on welcome (declared body/floor parts);
+     car declares neither, so its bounce is honestly
+     zero and not gated here. *)
+  if scene = "welcome"
+     && not (contains text "(indirect present: true)")
+  then
+    failwith (scene ^ " compose indirect stage not present")
 
 let () =
   let welcome_dir = "examples/playcanvas_welcome" in

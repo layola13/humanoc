@@ -1,0 +1,672 @@
+// hb_eevee_core directional_ibl: directional studio
+// environment + one-bounce indirect (eevee branch,
+// line 1/8, indirect face).
+//
+// The compose probe stage and the core raster both
+// carried the Extract environment as a constant grey
+// ambient (welcome env 0.25 x 0.55 = 0.1375 in every
+// direction) and no indirect bounce at all, while bob
+// traced integrates the teal/warm softboxes bouncing
+// off the glossy floor and the orange body onto its
+// neighbours. Measured residue (2027-01-01): welcome
+// mean G 67.5 vs bob traced 71.4 with R/B already over
+// bob, body-orange proxy G -5.9 -- a grey ambient
+// cannot move G without moving R/B the same way.
+//
+// This module replaces the constant with a directional
+// field built from the declared studio layout, plus a
+// one-bounce term from the declared body/floor:
+//   * EnvField: per-channel L1 directional moment of
+//     the declared lights (power-weighted colour
+//     centroid direction) plus a hemisphere term (studio
+//     env bright above, dark floor below), tinted by the
+//     power-weighted light colour. The spherical mean
+//     of the diffuse factor is exactly the old constant
+//     env (linear term integrates to zero over the
+//     sphere; moment magnitude capped so the factor
+//     stays positive), so this redistributes the env
+//     budget directionally instead of adding energy.
+//     Diffuse uses the cosine-lobe L1 weight; specular
+//     samples the same field along the reflection
+//     direction with roughness damping the
+//     directionality (mip blur of the env lobe).
+//   * BounceField: body diffuse bounce (form factor
+//     A_proj/(pi d^2) x receiver cosine, body radiance
+//     from its albedo x direct+env irradiance at the
+//     body centre), floor diffuse bounce (infinite-plane
+//     view factor (1-n_z)/2 x floor radiance), and
+//     glossy-floor specular bounce (declared lights
+//     mirrored across z=0, named reflectance
+//     calibration, receivers above the floor only).
+//     Self terms are excluded geometrically (inside the
+//     body radius / on the floor plane).
+// Public radiometry formulas, own semantics; nothing
+// copied from Eevee (GPL). bob traced sole acceptance;
+// eevee frames stay in build/, never preview/ledger.
+// Residuals registered in docs/EEVEE_CORE_EXEC.md:
+// single L1 lobe (no envAtlas asset, no L2+), bounce
+// is one analytic bounce (no multi-bounce, no
+// occlusion), panel-position bright-core gap remains.
+
+use crate::defines::{eevee_err, EeveeResult};
+
+/// Directional strength of the env L1 term. Factorial
+/// vs bob traced (2027-01-01): 0.85 closed welcome
+/// mean G to -0.9 but over-lifted R/B/dark/halo and
+/// car overhead env; 0.50 keeps the teal/warm G
+/// separation with the env scales recalibrated
+/// (welcome 0.55 -> 0.52, car 0.10 -> 0.09) so the
+/// directional+bounce energy replaces part of the old
+/// constant-grey compensation instead of stacking on
+/// it. Named calibration.
+pub const ENV_DIRECTIONALITY: f64 = 0.50;
+/// Hemisphere moment added on +z (env bright above the
+/// horizon, dark floor below). Named calibration.
+pub const ENV_HEMISPHERE: f64 = 0.15;
+/// Moment magnitude cap: ENV_DIRECTIONALITY x cap < 1
+/// guarantees a positive env factor in all directions
+/// (overhead-strip scenes saturate here instead of
+/// going negative below).
+pub const ENV_MOMENT_CAP: f64 = 0.95;
+/// Glossy-floor specular bounce reflectance: dielectric
+/// floor (roughness 0.07) at the oblique incidence of
+/// the panel->floor->body path, between F0 0.04 and
+/// grazing. Named calibration, registered.
+pub const FLOOR_SPECULAR_BOUNCE: f64 = 0.18;
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = dot(v, v).sqrt();
+    if len <= 0.0 || !len.is_finite() {
+        [0.0, 0.0, 1.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Directional environment: spherical-mean radiance
+/// per channel plus the per-channel L1 moment vector.
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct EnvField {
+    pub mean_rgb: [f64; 3],
+    pub moment: [[f64; 3]; 3],
+}
+
+impl EnvField {
+    pub fn constant(env: f64) -> EnvField {
+        EnvField {
+            mean_rgb: [env, env, env],
+            moment: [[0.0; 3]; 3],
+        }
+    }
+}
+
+/// Build the env field from declared lights around
+/// `origin`: tint = power-weighted light colour
+/// normalised to mean 1 (clamped), moment per channel
+/// = colour-weighted centroid direction of the lights
+/// plus the hemisphere term, magnitude capped. No
+/// lights = grey hemisphere-only field. `env_mean` is
+/// the old constant ambient (env_intensity x env_scale
+/// at the callers); the spherical mean is preserved.
+pub fn build_env_field(
+    light_pos: &[[f64; 3]],
+    light_color: &[[f64; 3]],
+    light_power: &[f64],
+    origin: [f64; 3],
+    env_mean: f64,
+) -> EnvField {
+    let mut tint = [1.0f64; 3];
+    let mut moment = [[0.0f64; 3]; 3];
+    let mut weight_sum = 0.0f64;
+    let mut color_sum = [0.0f64; 3];
+    let mut i = 0usize;
+    while i < light_pos.len()
+        && i < light_color.len()
+        && i < light_power.len()
+    {
+        let w = light_power[i].max(0.0);
+        weight_sum += w;
+        let mut c = 0usize;
+        while c < 3 {
+            color_sum[c] += w * light_color[i][c];
+            c += 1;
+        }
+        i += 1;
+    }
+    if weight_sum > 0.0 {
+        let avg = [
+            color_sum[0] / weight_sum,
+            color_sum[1] / weight_sum,
+            color_sum[2] / weight_sum,
+        ];
+        let mean = (avg[0] + avg[1] + avg[2]) / 3.0;
+        if mean > 0.0 {
+            let mut c = 0usize;
+            while c < 3 {
+                tint[c] = (avg[c] / mean).clamp(0.7, 1.3);
+                c += 1;
+            }
+        }
+        // Per-channel colour-weighted direction centroid.
+        let mut denom = [0.0f64; 3];
+        let mut i = 0usize;
+        while i < light_pos.len() {
+            let w = light_power[i].max(0.0);
+            let d = normalize(sub(light_pos[i], origin));
+            let mut c = 0usize;
+            while c < 3 {
+                let wc = w * light_color[i][c].max(0.0);
+                denom[c] += wc;
+                moment[c][0] += wc * d[0];
+                moment[c][1] += wc * d[1];
+                moment[c][2] += wc * d[2];
+                c += 1;
+            }
+            i += 1;
+        }
+        let mut c = 0usize;
+        while c < 3 {
+            if denom[c] > 0.0 {
+                moment[c][0] /= denom[c];
+                moment[c][1] /= denom[c];
+                moment[c][2] /= denom[c];
+            }
+            c += 1;
+        }
+    }
+    let mut c = 0usize;
+    while c < 3 {
+        moment[c][2] += ENV_HEMISPHERE;
+        let mag = dot(moment[c], moment[c]).sqrt();
+        if mag > ENV_MOMENT_CAP {
+            let s = ENV_MOMENT_CAP / mag;
+            moment[c][0] *= s;
+            moment[c][1] *= s;
+            moment[c][2] *= s;
+        }
+        c += 1;
+    }
+    EnvField {
+        mean_rgb: [
+            env_mean * tint[0],
+            env_mean * tint[1],
+            env_mean * tint[2],
+        ],
+        moment,
+    }
+}
+
+/// Diffuse env irradiance factor for a receiver normal
+/// (multiply by albedo): mean_rgb x (1 + beta * m.n)
+/// with the cosine-lobe L1 weight folded into beta at
+/// build time (named calibration). Spherical mean over
+/// normals is mean_rgb exactly.
+pub fn env_diffuse(field: &EnvField, normal: [f64; 3]) -> [f64; 3] {
+    let n = normalize(normal);
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let f = 1.0 + ENV_DIRECTIONALITY * dot(field.moment[c], n);
+        out[c] = field.mean_rgb[c] * f.max(0.0);
+        c += 1;
+    }
+    out
+}
+
+/// Specular env radiance along a reflection direction:
+/// same field, directionality damped by roughness
+/// (env mip blur: rough surfaces see the mean).
+pub fn env_specular(
+    field: &EnvField,
+    dir: [f64; 3],
+    roughness: f64,
+) -> [f64; 3] {
+    let d = normalize(dir);
+    let r = roughness.clamp(0.0, 1.0);
+    let beta = ENV_DIRECTIONALITY / (1.0 + 4.0 * r * r);
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let f = 1.0 + beta * dot(field.moment[c], d);
+        out[c] = field.mean_rgb[c] * f.max(0.0);
+        c += 1;
+    }
+    out
+}
+
+/// One mirrored declared light for glossy-floor bounce.
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct MirrorLight {
+    pub pos: [f64; 3],
+    pub color: [f64; 3],
+    /// power x light_scale (caller calibration folded).
+    pub att: f64,
+}
+
+/// One-bounce indirect field: body + floor descriptors
+/// and mirrored lights. Empty descriptors (radius 0 /
+/// no mirror lights) contribute exactly zero, so scenes
+/// without a declared body/floor (car) get no invented
+/// bounce.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BounceField {
+    pub body_center: [f64; 3],
+    pub body_radius: f64,
+    pub body_radiance: [f64; 3],
+    pub floor_radiance: [f64; 3],
+    pub has_floor: bool,
+    pub mirror_lights: Vec<MirrorLight>,
+}
+
+impl BounceField {
+    pub fn empty() -> BounceField {
+        BounceField {
+            body_center: [0.0; 3],
+            body_radius: 0.0,
+            body_radiance: [0.0; 3],
+            floor_radiance: [0.0; 3],
+            has_floor: false,
+            mirror_lights: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.body_radius <= 0.0
+            && !self.has_floor
+            && self.mirror_lights.is_empty()
+    }
+}
+
+/// Build the bounce field from declared descriptors.
+/// `body_albedo`/`floor_albedo` are linear; radiances
+/// are albedo x (direct irradiance estimate + env
+/// mean) in the callers' light_scale units: body uses
+/// the convex-average 1/2 facing factor, floor the
+/// up-normal irradiance at the body ground point.
+/// Mirror lights exist only when a floor is declared.
+#[allow(clippy::too_many_arguments)]
+pub fn build_bounce_field(
+    light_pos: &[[f64; 3]],
+    light_color: &[[f64; 3]],
+    light_power: &[f64],
+    light_scale: f64,
+    env_mean: f64,
+    body_center: [f64; 3],
+    body_radius: f64,
+    body_albedo: [f64; 3],
+    floor_albedo: Option<[f64; 3]>,
+) -> BounceField {
+    let mut body_irr = env_mean;
+    let mut floor_irr = env_mean;
+    let ground = [body_center[0], body_center[1], 0.0];
+    let mut mirror_lights: Vec<MirrorLight> = Vec::new();
+    let mut i = 0usize;
+    while i < light_pos.len()
+        && i < light_color.len()
+        && i < light_power.len()
+    {
+        let att = light_power[i].max(0.0) * light_scale;
+        let to_body = sub(light_pos[i], body_center);
+        let d2_body = dot(to_body, to_body).max(1.0);
+        body_irr += 0.5 * att / d2_body;
+        let to_floor = sub(light_pos[i], ground);
+        let d2_floor = dot(to_floor, to_floor).max(0.25);
+        let ndl_up =
+            (to_floor[2] / d2_floor.sqrt()).clamp(0.0, 1.0);
+        floor_irr += att * ndl_up / d2_floor;
+        if floor_albedo.is_some() {
+            mirror_lights.push(MirrorLight {
+                pos: [
+                    light_pos[i][0],
+                    light_pos[i][1],
+                    -light_pos[i][2],
+                ],
+                color: light_color[i],
+                att,
+            });
+        }
+        i += 1;
+    }
+    let (floor_radiance, has_floor) = match floor_albedo {
+        Some(albedo) => (
+            [
+                albedo[0] * floor_irr,
+                albedo[1] * floor_irr,
+                albedo[2] * floor_irr,
+            ],
+            true,
+        ),
+        None => ([0.0; 3], false),
+    };
+    BounceField {
+        body_center,
+        body_radius: body_radius.max(0.0),
+        body_radiance: [
+            body_albedo[0] * body_irr,
+            body_albedo[1] * body_irr,
+            body_albedo[2] * body_irr,
+        ],
+        floor_radiance,
+        has_floor,
+        mirror_lights,
+    }
+}
+
+/// One-bounce indirect irradiance factor at a receiver
+/// (multiply by albedo x diffuse factor at the caller):
+/// body form-factor term + floor view-factor term +
+/// glossy-floor mirrored-light term. Geometric self
+/// exclusion: inside the body radius the body term is
+/// zero; on the floor plane (z ~ 0, up normal) the
+/// floor/mirror terms are zero.
+pub fn bounce_irradiance(
+    field: &BounceField,
+    world: [f64; 3],
+    normal: [f64; 3],
+) -> [f64; 3] {
+    let n = normalize(normal);
+    let mut out = [0.0f64; 3];
+    // Body diffuse bounce.
+    if field.body_radius > 0.0 {
+        let to_body = sub(field.body_center, world);
+        let dist = dot(to_body, to_body).sqrt();
+        if dist > field.body_radius * 1.05 {
+            let dir = [
+                to_body[0] / dist,
+                to_body[1] / dist,
+                to_body[2] / dist,
+            ];
+            let cos_r = dot(n, dir).max(0.0);
+            // Projected-area form factor, clamped so a
+            // receiver hugging the body cannot exceed a
+            // hemisphere of body radiance.
+            let form = (field.body_radius
+                * field.body_radius
+                / (dist * dist))
+                .min(0.85);
+            let f = form * cos_r;
+            let mut c = 0usize;
+            while c < 3 {
+                out[c] += f * field.body_radiance[c];
+                c += 1;
+            }
+        }
+    }
+    let on_floor = world[2] < 0.02 && n[2] > 0.9;
+    if field.has_floor && !on_floor {
+        // Floor diffuse bounce: infinite-plane view
+        // factor for a receiver above the plane.
+        if world[2] > 0.0 {
+            let view_factor = ((1.0 - n[2]) * 0.5).clamp(0.0, 1.0);
+            let mut c = 0usize;
+            while c < 3 {
+                out[c] += view_factor * field.floor_radiance[c];
+                c += 1;
+            }
+        }
+        // Glossy-floor specular bounce: mirrored lights
+        // below the plane, oblique-incidence reflectance.
+        if world[2] > 0.02 {
+            let mut i = 0usize;
+            while i < field.mirror_lights.len() {
+                let ml = field.mirror_lights[i];
+                let to = sub(ml.pos, world);
+                let d2 = dot(to, to).max(0.25);
+                let dist = d2.sqrt();
+                let dir = [to[0] / dist, to[1] / dist, to[2] / dist];
+                let ndl = dot(n, dir).max(0.0);
+                let att =
+                    FLOOR_SPECULAR_BOUNCE * ml.att * ndl / d2;
+                let mut c = 0usize;
+                while c < 3 {
+                    out[c] += att * ml.color[c];
+                    c += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Welcome studio layout (Extract declarations).
+    let pos = [
+        [-2.7, 2.0, 1.3],
+        [2.8, 1.7, 1.3],
+        [0.0, -4.0, 2.5],
+    ];
+    let color = [
+        [0.75, 1.0, 0.95],
+        [1.0, 0.86, 0.72],
+        [1.0, 0.97, 0.94],
+    ];
+    let power = [70.0, 70.0, 42.0];
+    let env = 0.1375;
+    let field = build_env_field(&pos, &color, &power, [0.0, 0.0, 0.5], env);
+    // Tint separates channels: G mean over grey, B under.
+    n += check(
+        field.mean_rgb[1] > env && field.mean_rgb[2] < env,
+        "env tint G over B under",
+    )?;
+    // Spherical mean preservation + positivity over a
+    // deterministic Fibonacci sphere (negative probe: a
+    // directionality that invents energy or goes
+    // negative fails here).
+    let samples = 2048usize;
+    let mut sum = [0.0f64; 3];
+    let mut min_factor = f64::INFINITY;
+    let golden = 2.399963229728653;
+    let mut i = 0usize;
+    while i < samples {
+        let z = 1.0 - 2.0 * (i as f64 + 0.5) / samples as f64;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let theta = golden * i as f64;
+        let dir = [r * theta.cos(), r * theta.sin(), z];
+        let e = env_diffuse(&field, dir);
+        let mut c = 0usize;
+        while c < 3 {
+            sum[c] += e[c];
+            let f = e[c] / field.mean_rgb[c];
+            if f < min_factor {
+                min_factor = f;
+            }
+            c += 1;
+        }
+        i += 1;
+    }
+    let mut mean_ok = true;
+    let mut c = 0usize;
+    while c < 3 {
+        let mean = sum[c] / samples as f64;
+        if (mean / field.mean_rgb[c] - 1.0).abs() > 0.01 {
+            mean_ok = false;
+        }
+        c += 1;
+    }
+    n += check(mean_ok, "env spherical mean preserved")?;
+    n += check(min_factor > 0.1, "env factor positive")?;
+    // Directionality: up normal over mean, down under;
+    // teal-side normal G factor over R, warm-side R over G.
+    let up = env_diffuse(&field, [0.0, 0.0, 1.0]);
+    let down = env_diffuse(&field, [0.0, 0.0, -1.0]);
+    n += check(
+        up[1] > field.mean_rgb[1] && down[1] < field.mean_rgb[1],
+        "env hemisphere up over down",
+    )?;
+    let teal_dir = normalize([-2.7, 2.0, 0.8]);
+    let warm_dir = normalize([2.8, 1.7, 0.8]);
+    let teal = env_diffuse(&field, teal_dir);
+    let warm = env_diffuse(&field, warm_dir);
+    n += check(
+        teal[1] / field.mean_rgb[1]
+            > teal[0] / field.mean_rgb[0],
+        "teal lobe G factor over R",
+    )?;
+    n += check(
+        warm[0] / field.mean_rgb[0]
+            > warm[1] / field.mean_rgb[1],
+        "warm lobe R factor over G",
+    )?;
+    // Specular roughness damping: rough env closer to
+    // the mean than glossy env in the teal direction.
+    let spec_gloss = env_specular(&field, teal_dir, 0.07);
+    let spec_rough = env_specular(&field, teal_dir, 1.0);
+    n += check(
+        (spec_rough[1] - field.mean_rgb[1]).abs()
+            < (spec_gloss[1] - field.mean_rgb[1]).abs(),
+        "env specular roughness damping",
+    )?;
+    // Negative probes: zero env stays zero; no lights
+    // is grey hemisphere-only (tint exactly 1).
+    let zero = build_env_field(&pos, &color, &power, [0.0; 3], 0.0);
+    n += check(
+        env_diffuse(&zero, [0.0, 0.0, 1.0]) == [0.0; 3],
+        "zero env zero diffuse",
+    )?;
+    let bare = build_env_field(&[], &[], &[], [0.0; 3], env);
+    n += check(
+        bare.mean_rgb == [env, env, env]
+            && env_diffuse(&bare, [0.0, 0.0, 1.0])[0] > env,
+        "no lights grey hemisphere",
+    )?;
+    // Overhead-only lights saturate at the moment cap:
+    // down-facing factor still positive (car strips).
+    let overhead = build_env_field(
+        &[[0.0, 0.0, 5.0]],
+        &[[1.0, 1.0, 1.0]],
+        &[100.0],
+        [0.0; 3],
+        env,
+    );
+    n += check(
+        env_diffuse(&overhead, [0.0, 0.0, -1.0])[0] > 0.0,
+        "overhead env down positive",
+    )?;
+
+    // Bounce: welcome body/floor descriptors.
+    let bounce = build_bounce_field(
+        &pos,
+        &color,
+        &power,
+        0.13,
+        env,
+        [0.0, 0.0, 0.5],
+        0.5,
+        [0.94, 0.27, 0.045],
+        Some([0.019, 0.030, 0.035]),
+    );
+    n += check(!bounce.is_empty(), "bounce field present")?;
+    n += check(
+        bounce.body_radiance[0] > bounce.body_radiance[1]
+            && bounce.body_radiance[1] > bounce.body_radiance[2]
+            && bounce.body_radiance[1] > 0.1,
+        "body radiance orange nonzero",
+    )?;
+    // Floor receiver beside the body: orange bounce
+    // R > G > B, nonzero; farther receiver decays.
+    let near = bounce_irradiance(&bounce, [0.9, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let far = bounce_irradiance(&bounce, [3.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    n += check(
+        near[0] > near[1] && near[1] > near[2] && near[1] > 0.0,
+        "body bounce orange on floor",
+    )?;
+    n += check(
+        far[1] > 0.0 && far[1] < near[1],
+        "body bounce decays with distance",
+    )?;
+    // Body front receiver: floor+mirror bounce lifts G
+    // (the mean-G mechanism), teal-side receiver gets
+    // more G than warm-side from the mirrored teal panel.
+    let front = bounce_irradiance(
+        &bounce,
+        [0.0, -0.55, 0.5],
+        [0.0, -1.0, 0.0],
+    );
+    n += check(front[1] > 0.01, "floor bounce lifts body front G")?;
+    let left = bounce_irradiance(
+        &bounce,
+        [-0.55, 0.0, 0.3],
+        [-1.0, 0.0, 0.0],
+    );
+    let right = bounce_irradiance(
+        &bounce,
+        [0.55, 0.0, 0.3],
+        [1.0, 0.0, 0.0],
+    );
+    n += check(
+        left[1] / left[0] > right[1] / right[0],
+        "mirrored teal bounce G/R over warm side",
+    )?;
+    // Negative probes: inside the body no body term
+    // (only floor/mirror may remain, bounded); on the
+    // floor plane no floor/mirror self term; empty
+    // field exactly zero everywhere.
+    let inside = bounce_irradiance(
+        &bounce,
+        [0.0, 0.0, 0.5],
+        [0.0, 0.0, 1.0],
+    );
+    n += check(
+        inside[0] < near[0],
+        "inside body no body self bounce",
+    )?;
+    let no_body = build_bounce_field(
+        &pos,
+        &color,
+        &power,
+        0.13,
+        env,
+        [0.0, 0.0, 0.5],
+        0.0,
+        [0.0; 3],
+        Some([0.019, 0.030, 0.035]),
+    );
+    n += check(
+        bounce_irradiance(&no_body, [0.9, 0.0, 0.0], [0.0, 0.0, 1.0])
+            == [0.0; 3],
+        "floor plane no self bounce",
+    )?;
+    n += check(
+        bounce_irradiance(
+            &BounceField::empty(),
+            [0.0, -0.55, 0.5],
+            [0.0, -1.0, 0.0],
+        ) == [0.0; 3],
+        "empty bounce zero",
+    )?;
+    // No floor declared: no mirror lights invented.
+    let no_floor = build_bounce_field(
+        &pos,
+        &color,
+        &power,
+        0.13,
+        env,
+        [0.0, 0.0, 0.5],
+        0.5,
+        [0.94, 0.27, 0.045],
+        None,
+    );
+    n += check(
+        no_floor.mirror_lights.is_empty() && !no_floor.has_floor,
+        "no floor no mirror bounce",
+    )?;
+    Ok(n)
+}

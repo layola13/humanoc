@@ -658,6 +658,67 @@ LTC/逐样本软阴影/真 GGX lobe/envAtlas/GPU
 compositor glare 仍 loud blocked；eevee 帧只落
 build/，不进 preview/台账，bob traced 唯一验收。
 
+## 方向性 IBL + body bounce（线1，2027-01-01）
+
+welcome mean G 67.5 vs bob traced 71.4（R/B 已过 bob）、
+body-orange 代理区 G -5.9 的根因：compose probe 与 core
+raster 的 env 都是常数灰 ambient（0.25x0.55），无任何
+间接 bounce——灰 ambient 抬 G 必同抬 R/B。真修
+（`directional_ibl.rt` 新 lib 纯面 + `welcome_indirect.rt`
+场景描述符构建，welcome_scene 守 1000 行拆分）：
+方向性 env = 声明灯的逐通道 L1 方向矩（功率加权颜色
+质心方向）+ 半球项 + 功率加权灯色 tint，球面均值精确
+等于原 env 预算（线性项球面积分零、矩幅封顶保正）；
+diffuse 按法线、specular 沿反射方向且粗糙度衰减方向性
+（env mip 模糊）。一次 bounce = body 漫反射（投影面积
+form factor A/(pi d^2) x 接收余弦，body radiance 由其
+albedo x 中心直射+env 辐照度导出）+ 地板漫反射（无限
+平面 view factor (1-n_z)/2）+ 光泽地板镜面 bounce（声明
+灯跨 z=0 镜像，命名反射率 0.18，仅地板上方接收）；
+自项几何排除（body 半径内/地板平面上为零），无
+body/floor 声明的 car 不发明 bounce（bounce_mean_added
+精确 0）。compose probe stage 与 core shade_pixel 同字段
+真执行，常数 capture 保留作 SH 闭合证据且 apply 时校验
+方向性均值不漂移预算；probe.ml 新增 welcome
+`(indirect present: true)` 门，bloom/reflect 非零门不变。
+factorial 如实登记：beta 0.85/hemi 0.30/mirror 0.18
+原 env scale 时 G 缺口 -3.9 -> -0.9，但 R +4.0/B +3.8、
+dark 22.69（bob 28.29）、halo 7.13 过冲，car R +2.0
+回退——可见法线偏上/偏后 + bounce 新能量与旧灰补偿
+叠加。定版 beta 0.50/hemi 0.15/mirror 0.18，env scale
+重标定 welcome 0.55 -> 0.52、car 0.10 -> 0.09 使
+indirect 替代部分旧补偿而非叠加。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非真
+GPU，854x480，8 samples，selftest core 185 -> 205：
+球面均值守恒/正性、teal/warm lobe G/R 分离、粗糙度
+衰减、零 env/无灯/头顶灯负向探针、body bounce 橙色
+衰减/地板自项零/空场零/无地板无镜像）：welcome mean
+(72.0,67.5,62.0) -> (73.0,69.0,62.4) vs bob
+(70.4,71.4,60.1)，G 缺口 -3.9 -> -2.4；bright
+11.86% -> 12.02%（14.95）、core 6.41% -> 6.43%
+（4.69）、halo 5.11% -> 7.26%（6.19，过冲登记）、
+dark 29.63% -> 27.07%（28.29）、max 248.4；env_tint
+(0.1304,0.1356,0.1240) G 最高、env_mean_added
+(0.03380,0.02580,0.02054)、bounce_mean_added
+(0.00647,0.00389,0.00223) indirect present，bloom
+bright_px 28547 halo_px 74323 mean_added
+(0.02260,0.02803,0.02616)、reflect 39379 gain 0.75
+双非零未削。car mean (69.3,50.8,42.2) ->
+(69.7,50.6,41.1) vs bob (63.6,50.8,40.3)：R +0.4
+小回退如实登记，G/B/dark 向 bob 收；bloom/reflect
+present 不变。compose selftests core205 light49
+deferred57 material89 probe103 volume183 post186
+shader84 全绿（兄弟线计数随其提交浮动），GPU/CPU
+film exact 100%、max_byte_diff 1。残余：welcome
+G 缺口 -2.4 未闭（bright 区主因面板位置位移，cell
+分解登记；L1 单 lobe 无 envAtlas 资产/L2+、bounce
+一次解析无遮挡/多 bounce），core/halo 过冲、car
+反射 core/dark，LTC/逐样本软阴影/真 GGX lobe/
+envAtlas/GPU compositor glare 仍 loud blocked；
+eevee 帧只落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
@@ -675,7 +736,8 @@ build/，不进 preview/台账，bob traced 唯一验收。
 - CPU 场景是解析式参考场景（球/地面/盘/雾），不是 Eevee 材质/
   灯光/阴影着色；与 bob traced 无可比性，不进任何验收台账。
 - welcome 着色是 CPU 光栅近似，不是 Eevee GPU 着色也不是
-  bob 光追：无阴影、无 envAtlas IBL 采样（仅 ambient 项）、
+  bob 光追：无阴影、无 envAtlas 资产采样（方向性 L1 IBL
+  + 一次 bounce 解析近似，见上节）、
   area 灯矩形分层积分（LTC 解析式未做）、平面反射各向同性
   粗糙度模糊近似、bloom/背景辉光/
   vignette 为 CPU 近似面（GPU compositor 节点 blocked）、
