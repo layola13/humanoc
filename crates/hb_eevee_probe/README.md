@@ -12,8 +12,8 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 73 checks (semantic +
-exec + planar blur).
+`tools/rattle_std.ml`). Selftest: 80 checks (semantic +
+exec + planar blur + reflection bloom).
 
 ## Landed
 
@@ -117,6 +117,18 @@ exec + planar blur).
   mean preserved 0.0883->0.0884, 854x480 SwiftShader.
   Evidence `build/eevee-probe-welcome*`, never
   preview/ledger. Detail: docs/EEVEE_PROBE_EXEC.md.
+  Bloom+reflect round: `src/reflect_bloom.rt` CPU
+  reference + constants single source, GPU extract
+  (generic HDR soft-threshold + lower-threshold
+  reflection term on max(scene − reflect_off, 0))
+  -> 6-level bright pyramid convolve -> composite
+  at scene `bloom=0.35` intensity, per factorial
+  frame (on/planar-off/env-off/sharp/rough) in
+  `src/welcome_bloom.rt`; reflection glow isolates
+  on vs planar-off, roughness coupling measured
+  sharp/blur/rough bright+glow peaks. Evidence
+  `build/eevee-probe-welcome-bloom*` + 3-panel
+  side-by-side (bloom | no-bloom | bob traced).
 
 ## Loud blocked / residuals
 

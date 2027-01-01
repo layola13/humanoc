@@ -1,0 +1,335 @@
+// Reflection bloom coupling (eevee line 4, bloom+
+// reflect round): planar/env reflection highlights
+// feed the bloom bright-pass, so the glossy welcome
+// floor's reflected softbox/logo bright areas glow
+// instead of ending at a hard mirror edge. Two
+// extraction terms, own formulation (no upstream
+// shader code copied, GPL reference not consulted):
+//
+//   generic: soft-threshold on scene HDR luminance
+//     (direct emissive panels/logo bloom as usual);
+//   reflection: soft-threshold on the reflection-only
+//     signal refl = max(scene - reflect_off, 0) with
+//     a lower threshold, because reflected highlights
+//     arrive dimmed by fresnel x roughness blur and a
+//     generic HDR threshold alone leaves the floor
+//     reflection glow-less. The reflect_off reference
+//     is the same factorial control frame the planar
+//     round already renders, so the reflection term
+//     is exactly zero when reflection is off and the
+//     bloom contribution of reflection isolates by
+//     pixel difference (on vs planar_off).
+//
+// Roughness coupling: the reflection signal is the
+// roughness-blurred planar sample, so raising floor
+// roughness spreads the same reflected energy over
+// more texels, lowers its peak, and pushes less of
+// it over the extraction knee: bright-peak and glow
+// peak fall sharp -> scene-roughness -> rough sweep
+// while the halo widens. The welcome GPU face
+// measures that ordering on the real frames; this
+// module is the CPU reference + single source of the
+// constants the GLSL injects (welcome_shaders reads
+// them from here, no second copy). Bloom intensity
+// itself is parsed from the scene .humanoc
+// (bloom=0.35), not hardcoded here. Bob traced
+// remains the sole acceptance truth; bloom frames
+// are build/ evidence only.
+
+use crate::planar_blur::{
+    build_mip_chain, sample_mip_chain, MipLevel,
+};
+use crate::types::{clamp, vec3, Vec3};
+
+/// Pyramid levels for the bloom bright image:
+/// 854x480 -> 427x240 -> 213x120 -> 106x60 ->
+/// 53x30 -> 26x15. Composite sums levels 1..5.
+pub const BLOOM_LEVELS: usize = 6;
+
+/// Generic HDR extraction: luminance threshold and
+/// soft knee half-width. Main-frame HDR scale is
+/// exposure*3 = 0.75; direct softbox/logo emission
+/// sits well above 1.0, lit body/floor diffuse below
+/// ~0.45, so 0.75/0.35 separates highlights from
+/// diffuse without a hard edge. Calibration
+/// constants, named as such; not upstream values.
+pub const BLOOM_THRESHOLD: f64 = 0.75;
+pub const BLOOM_KNEE: f64 = 0.35;
+
+/// Reflection extraction: lower threshold/knee for
+/// the fresnel- and roughness-dimmed reflection
+/// signal (floor reflect contrib mean 0.088, bright
+/// softbox reflection areas several times that), and
+/// a gain so reflected highlights glow at a strength
+/// comparable to direct ones after the scene bloom
+/// intensity is applied.
+pub const BLOOM_REFL_THRESHOLD: f64 = 0.25;
+pub const BLOOM_REFL_KNEE: f64 = 0.20;
+pub const BLOOM_REFL_GAIN: f64 = 1.4;
+
+/// Composite weights for pyramid levels 1..5 (near
+/// halo dominates, far levels give the wide faint
+/// skirt). Sums to 1; scene bloom intensity scales
+/// the whole sum.
+pub const BLOOM_LEVEL_WEIGHTS: [f64; 5] =
+    [0.34, 0.28, 0.20, 0.11, 0.07];
+
+pub fn bloom_lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// Smoothstep soft-threshold weight: 0 at/below
+/// threshold-knee, 1 at/above threshold+knee,
+/// cubic in between. Monotone in luminance.
+pub fn soft_weight(lum: f64, threshold: f64, knee: f64) -> f64 {
+    let t = clamp(
+        (lum - (threshold - knee)) / (2.0 * knee),
+        0.0,
+        1.0,
+    );
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Bright-pass extraction for one texel: generic
+/// scene term plus reflection term. `reflect_off`
+/// is the same frame rendered with planar reflection
+/// off (env state matched), so scene-reflect_off is
+/// the reflection-only signal; identical inputs give
+/// a zero reflection term by construction.
+pub fn extract_pixel(scene: Vec3, reflect_off: Vec3) -> Vec3 {
+    let generic = scene.mul_scalar(soft_weight(
+        bloom_lum(scene),
+        BLOOM_THRESHOLD,
+        BLOOM_KNEE,
+    ));
+    let refl = vec3(
+        (scene.x - reflect_off.x).max(0.0),
+        (scene.y - reflect_off.y).max(0.0),
+        (scene.z - reflect_off.z).max(0.0),
+    );
+    let refl_term = refl.mul_scalar(
+        soft_weight(
+            bloom_lum(refl),
+            BLOOM_REFL_THRESHOLD,
+            BLOOM_REFL_KNEE,
+        ) * BLOOM_REFL_GAIN,
+    );
+    generic.add(refl_term)
+}
+
+/// CPU bloom glow (the additive term only, scene not
+/// included): extract, box-convolve mip pyramid,
+/// weighted trilinear upsample sum x intensity. The
+/// GPU face runs the same form with convolve draws +
+/// textureLod; means are asserted against each other
+/// on the welcome frame.
+pub fn cpu_bloom_glow(
+    scene: &[Vec3],
+    reflect_off: &[Vec3],
+    width: usize,
+    height: usize,
+    intensity: f64,
+) -> Result<Vec<Vec3>, &'static str> {
+    if width == 0
+        || height == 0
+        || scene.len() < width * height
+        || reflect_off.len() < width * height
+    {
+        return Err("reflect bloom bad input");
+    }
+    let mut bright: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < width * height {
+        bright.push(extract_pixel(scene[i], reflect_off[i]));
+        i += 1;
+    }
+    let chain: Vec<MipLevel> =
+        build_mip_chain(&bright, width, height, BLOOM_LEVELS)?;
+    let mut glow: Vec<Vec3> = Vec::new();
+    let mut y = 0usize;
+    while y < height {
+        let mut x = 0usize;
+        while x < width {
+            let u = (x as f64 + 0.5) / width as f64;
+            let v = (y as f64 + 0.5) / height as f64;
+            let mut sum = vec3(0.0, 0.0, 0.0);
+            let mut level = 1usize;
+            while level < BLOOM_LEVELS {
+                sum = sum.add(
+                    sample_mip_chain(
+                        &chain,
+                        u,
+                        v,
+                        level as f64,
+                    )
+                    .mul_scalar(BLOOM_LEVEL_WEIGHTS[level - 1]),
+                );
+                level += 1;
+            }
+            glow.push(sum.mul_scalar(intensity));
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(glow)
+}
+
+/// Mean/peak luminance + lit-pixel count of a glow or
+/// bright image (lit = lum above `lit_threshold`).
+pub fn glow_stats(
+    texels: &[Vec3],
+    lit_threshold: f64,
+) -> (f64, f64, usize) {
+    let mut sum = 0.0f64;
+    let mut peak = 0.0f64;
+    let mut lit = 0usize;
+    let mut i = 0usize;
+    while i < texels.len() {
+        let l = bloom_lum(texels[i]);
+        sum += l;
+        peak = peak.max(l);
+        if l > lit_threshold {
+            lit += 1;
+        }
+        i += 1;
+    }
+    let mean = if texels.is_empty() {
+        0.0
+    } else {
+        sum / texels.len() as f64
+    };
+    (mean, peak, lit)
+}
+
+/// CPU selftest for the reflection bloom face.
+pub fn selftest_reflect_bloom() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Soft weight: 0 below knee, 1 above, 0.5 at the
+    // threshold, monotone.
+    if soft_weight(0.1, BLOOM_THRESHOLD, BLOOM_KNEE) != 0.0
+        || soft_weight(1.5, BLOOM_THRESHOLD, BLOOM_KNEE) != 1.0
+        || (soft_weight(BLOOM_THRESHOLD, BLOOM_THRESHOLD, BLOOM_KNEE)
+            - 0.5)
+            .abs()
+            > 1e-12
+        || soft_weight(0.7, BLOOM_THRESHOLD, BLOOM_KNEE)
+            <= soft_weight(0.5, BLOOM_THRESHOLD, BLOOM_KNEE)
+    {
+        return Err("reflect bloom soft weight");
+    }
+    n += 1;
+    // Level weights sum to 1.
+    let mut wsum = 0.0f64;
+    let mut i = 0usize;
+    while i < BLOOM_LEVEL_WEIGHTS.len() {
+        wsum += BLOOM_LEVEL_WEIGHTS[i];
+        i += 1;
+    }
+    if (wsum - 1.0).abs() > 1e-12 {
+        return Err("reflect bloom level weights");
+    }
+    n += 1;
+    // Dark diffuse extracts nothing; a direct HDR
+    // highlight extracts at full weight; a dim
+    // reflection-only highlight (below the generic
+    // threshold) still extracts via the reflection
+    // term, and vanishes when reflect_off == scene
+    // (reflection off => no reflection bloom).
+    let dark = extract_pixel(vec3(0.1, 0.1, 0.1), vec3(0.1, 0.1, 0.1));
+    let direct =
+        extract_pixel(vec3(2.0, 2.0, 2.0), vec3(2.0, 2.0, 2.0));
+    let refl_scene = vec3(0.45, 0.40, 0.35);
+    let refl_off = vec3(0.05, 0.05, 0.05);
+    let refl = extract_pixel(refl_scene, refl_off);
+    let refl_none = extract_pixel(refl_scene, refl_scene);
+    if bloom_lum(dark) != 0.0
+        || (bloom_lum(direct) - 2.0).abs() > 1e-9
+        || bloom_lum(refl) < 0.2
+        || bloom_lum(refl_none) >= bloom_lum(refl) * 0.5
+    {
+        return Err("reflect bloom extraction terms");
+    }
+    n += 1;
+    // Constant bright image: glow is the analytic
+    // constant extract x intensity (pyramid of a
+    // constant is constant, weights sum to 1).
+    let flat = vec![vec3(1.2, 1.2, 1.2); 64 * 64];
+    let glow = cpu_bloom_glow(&flat, &flat, 64, 64, 0.35)?;
+    let expect = 1.2 * 0.35;
+    if (bloom_lum(glow[32 * 64 + 32]) - expect).abs() > 1e-9 {
+        return Err("reflect bloom constant glow");
+    }
+    n += 1;
+    // Halo: a single bright texel glows its
+    // neighbourhood (lit px >> 1) with peak below the
+    // source (pyramid spreads, does not amplify).
+    let mut spike = vec![vec3(0.0, 0.0, 0.0); 128 * 128];
+    spike[64 * 128 + 64] = vec3(8.0, 8.0, 8.0);
+    let spike_glow = cpu_bloom_glow(&spike, &spike, 128, 128, 0.35)?;
+    let (_mean, peak, lit) = glow_stats(&spike_glow, 0.001);
+    if lit < 100 || peak <= 0.0 || peak >= 8.0 * 0.35 {
+        return Err("reflect bloom spike halo");
+    }
+    n += 1;
+    // Roughness coupling, CPU form: pre-blurring the
+    // reflection signal (higher planar lod) lowers
+    // the extracted bright peak and the glow peak,
+    // because spread energy falls under the knee.
+    // Sharp: 4x4 reflected highlight block on a dark
+    // floor; blurred twin: same energy box-spread
+    // 16x16 at 1/16 height via the mip chain sample.
+    let mut sharp_scene = vec![vec3(0.04, 0.04, 0.04); 128 * 128];
+    let mut y = 62usize;
+    while y < 66 {
+        let mut x = 62usize;
+        while x < 66 {
+            sharp_scene[y * 128 + x] = vec3(1.24, 1.24, 1.24);
+            x += 1;
+        }
+        y += 1;
+    }
+    let off = vec![vec3(0.04, 0.04, 0.04); 128 * 128];
+    let chain = build_mip_chain(&sharp_scene, 128, 128, 5)?;
+    let mut blur_scene: Vec<Vec3> = Vec::new();
+    y = 0;
+    while y < 128 {
+        let mut x = 0usize;
+        while x < 128 {
+            blur_scene.push(sample_mip_chain(
+                &chain,
+                (x as f64 + 0.5) / 128.0,
+                (y as f64 + 0.5) / 128.0,
+                2.0,
+            ));
+            x += 1;
+        }
+        y += 1;
+    }
+    let bright_peak = |scene: &[Vec3]| {
+        let mut p = 0.0f64;
+        let mut j = 0usize;
+        while j < scene.len() {
+            p = p.max(bloom_lum(extract_pixel(scene[j], off[j])));
+            j += 1;
+        }
+        p
+    };
+    let sharp_glow =
+        cpu_bloom_glow(&sharp_scene, &off, 128, 128, 0.35)?;
+    let blur_glow =
+        cpu_bloom_glow(&blur_scene, &off, 128, 128, 0.35)?;
+    let (_, sharp_gpeak, _) = glow_stats(&sharp_glow, 0.001);
+    let (_, blur_gpeak, _) = glow_stats(&blur_glow, 0.001);
+    if bright_peak(&blur_scene) >= bright_peak(&sharp_scene)
+        || blur_gpeak >= sharp_gpeak
+    {
+        return Err("reflect bloom roughness coupling");
+    }
+    n += 1;
+    // Bad input is loud.
+    if cpu_bloom_glow(&flat[..10], &flat, 64, 64, 0.35).is_ok() {
+        return Err("reflect bloom bad input not loud");
+    }
+    n += 1;
+    Ok(n)
+}

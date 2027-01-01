@@ -1,0 +1,361 @@
+// Welcome reflection-bloom GPU execution (eevee
+// line 4, bloom+reflect round): each factorial main
+// frame (rendered into its own HDR image by
+// welcome_exec) runs extract -> bright pyramid
+// convolve -> composite on Vulkan (SwiftShader),
+// own GLSL via hb_pc_spirv. Extract carries the
+// generic HDR term plus the reflection term on
+// max(scene - reflect_off, 0) (reflect_bloom.rt
+// CPU reference, constants single source), so
+// planar/env reflection highlights glow and the
+// reflection bloom contribution isolates by the
+// on vs planar_off pixel difference. Sharp /
+// scene-roughness / rough-sweep inputs measure the
+// roughness-blur x bloom coupling on the real
+// floor reflection. Intensity is the scene
+// .humanoc bloom= value. Frames are build/
+// evidence only; bob traced welcome remains the
+// sole acceptance truth.
+
+use hb_eevee_probe::mirror::ppm_bytes;
+use hb_eevee_probe::planar_blur::mip_extent;
+use hb_eevee_probe::reflect_bloom::{
+    bloom_lum, cpu_bloom_glow, glow_stats, BLOOM_LEVELS,
+};
+use hb_eevee_probe::types::{vec3, Vec3};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::sys::VkHandle;
+
+use crate::gpu_pass::create_hdr_image;
+use crate::welcome_chain::{
+    run_pass, Chain, WELCOME_H, WELCOME_W,
+};
+use crate::welcome_exec::WelcomeStats;
+use crate::welcome_shaders;
+
+/// One bloom input: scene frame image view, matched
+/// reflect-off control view, CPU scene texels (for
+/// glow = composite - scene).
+#[derive(Drop)]
+pub struct BloomInput<'a> {
+    pub name: &'a str,
+    pub scene_view: VkHandle,
+    pub refl_off_view: VkHandle,
+    pub scene: &'a [Vec3],
+}
+
+#[derive(Drop)]
+struct BloomRun {
+    bright: Vec<Vec3>,
+    composite: Vec<Vec3>,
+    glow: Vec<Vec3>,
+    bright_mean: f64,
+    bright_peak: f64,
+    bright_px: usize,
+    glow_mean: f64,
+    glow_peak: f64,
+    glow_floor_mean: f64,
+    halo_px: usize,
+    floor_halo_px: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_one(
+    chain: &mut Chain,
+    dev: &FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    input: &BloomInput,
+    floor_mask: &[bool],
+    intensity: f64,
+    stats: &mut WelcomeStats,
+) -> Result<BloomRun, ProbeOutcome> {
+    let device = dev.device;
+    let type_flags = &dev.type_flags[..];
+    let bright_img = create_hdr_image(
+        device, type_flags, WELCOME_W as u32,
+        WELCOME_H as u32, BLOOM_LEVELS as u32,
+        "welcome probe bloom bright",
+    )?;
+    let bright_image = bright_img.image;
+    let bright_view = bright_img.view;
+    let bright_mips = bright_img.mip_views.clone();
+    chain.images.push(bright_img);
+    let bright = run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory,
+        format!("welcome-bloom-extract-{}", input.name).as_str(),
+        welcome_shaders::bloom_extract_glsl().as_str(),
+        &[input.scene_view, input.refl_off_view],
+        bright_image, bright_mips[0], 0,
+        WELCOME_W as u32, WELCOME_H as u32, true, stats,
+    )?;
+    let mut mip = 1usize;
+    while mip < BLOOM_LEVELS {
+        run_pass(
+            chain, dev, vertex, rp_sampled, rp_color,
+            rb_buffer, rb_memory,
+            format!("welcome-bloom-convolve-{}", input.name)
+                .as_str(),
+            welcome_shaders::convolve_glsl().as_str(),
+            &[bright_mips[mip - 1]], bright_image,
+            bright_mips[mip], mip as u32,
+            mip_extent(WELCOME_W, mip) as u32,
+            mip_extent(WELCOME_H, mip) as u32, true, stats,
+        )?;
+        mip += 1;
+    }
+    let out_img = create_hdr_image(
+        device, type_flags, WELCOME_W as u32,
+        WELCOME_H as u32, 1, "welcome probe bloom composite",
+    )?;
+    let out_image = out_img.image;
+    let out_view = out_img.mip_views[0];
+    chain.images.push(out_img);
+    let composite = run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory,
+        format!("welcome-bloom-composite-{}", input.name)
+            .as_str(),
+        welcome_shaders::bloom_composite_glsl(intensity)
+            .as_str(),
+        &[input.scene_view, bright_view],
+        out_image, out_view, 0,
+        WELCOME_W as u32, WELCOME_H as u32, false, stats,
+    )?;
+    let mut glow: Vec<Vec3> = Vec::new();
+    let mut floor_sum = 0.0f64;
+    let mut floor_n = 0usize;
+    let mut floor_halo_px = 0usize;
+    let mut i = 0usize;
+    while i < composite.len() {
+        let g = composite[i].sub(input.scene[i]);
+        glow.push(g);
+        if i < floor_mask.len() && floor_mask[i] {
+            floor_sum += bloom_lum(g);
+            floor_n += 1;
+            if bloom_lum(g) > 0.01 {
+                floor_halo_px += 1;
+            }
+        }
+        i += 1;
+    }
+    let (bright_mean, bright_peak, bright_px) =
+        glow_stats(&bright, 0.05);
+    let (glow_mean, glow_peak, halo_px) =
+        glow_stats(&glow, 0.01);
+    Ok(BloomRun {
+        bright,
+        composite,
+        glow,
+        bright_mean,
+        bright_peak,
+        bright_px,
+        glow_mean,
+        glow_peak,
+        glow_floor_mean: if floor_n > 0 {
+            floor_sum / floor_n as f64
+        } else {
+            0.0
+        },
+        halo_px,
+        floor_halo_px,
+    })
+}
+
+/// Run the five bloom inputs in fixed order
+/// [on, planar_off, env_off, sharp, rough], fill
+/// stats.bloom_*, assert the reflection contribution
+/// and roughness coupling, return evidence PPMs.
+/// env_off's reflect-off reference is both_off, so
+/// its reflection term is the planar-alone mirror;
+/// on vs env_off then carries the env-in-reflection
+/// bloom coupling.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn run_bloom(
+    chain: &mut Chain,
+    dev: &FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    inputs: &[BloomInput],
+    floor_mask: &[bool],
+    intensity: f64,
+    stats: &mut WelcomeStats,
+) -> Result<Vec<(String, Vec<u8>)>, ProbeOutcome> {
+    if inputs.len() != 5 {
+        return Err(ProbeOutcome::Err(String::from(
+            "welcome bloom: want 5 inputs",
+        )));
+    }
+    let mut runs: Vec<BloomRun> = Vec::new();
+    let mut i = 0usize;
+    while i < inputs.len() {
+        let run = run_one(
+            chain, dev, vertex, rp_sampled, rp_color,
+            rb_buffer, rb_memory, &inputs[i], floor_mask,
+            intensity, stats,
+        )?;
+        println!(
+            "gpu: welcome bloom {} bright mean {:.5} peak \
+             {:.3} px {}; glow mean {:.5} peak {:.4} \
+             floor-mean {:.5} halo px {} floor-halo px {}",
+            inputs[i].name, run.bright_mean, run.bright_peak,
+            run.bright_px, run.glow_mean, run.glow_peak,
+            run.glow_floor_mean, run.halo_px,
+            run.floor_halo_px
+        );
+        runs.push(run);
+        i += 1;
+    }
+    let on = &runs[0];
+    let planar_off = &runs[1];
+    let env_off = &runs[2];
+    let sharp = &runs[3];
+    let rough = &runs[4];
+    stats.bloom_intensity = intensity;
+    stats.bloom_bright_px = on.bright_px;
+    stats.bloom_bright_peak = on.bright_peak;
+    stats.bloom_glow_mean = on.glow_mean;
+    stats.bloom_glow_peak = on.glow_peak;
+    stats.bloom_glow_floor_mean = on.glow_floor_mean;
+    stats.bloom_halo_px = on.halo_px;
+    stats.bloom_floor_halo_px = on.floor_halo_px;
+    // Reflection bloom contribution: on minus
+    // planar_off glow (generic direct-highlight bloom
+    // is in both and cancels; what remains is the
+    // reflection highlights' glow, floor + halo spill
+    // past the floor mask).
+    stats.bloom_refl_glow_mean =
+        on.glow_mean - planar_off.glow_mean;
+    stats.bloom_refl_glow_floor_mean =
+        on.glow_floor_mean - planar_off.glow_floor_mean;
+    stats.bloom_refl_bright_px = on
+        .bright_px
+        .saturating_sub(planar_off.bright_px);
+    // Env coupling: env light carried into the floor
+    // by the mirror (and env-lit highlights) blooms
+    // in `on` but not in env_off.
+    stats.bloom_env_glow_mean = on.glow_mean - env_off.glow_mean;
+    stats.bloom_env_glow_floor_mean =
+        on.glow_floor_mean - env_off.glow_floor_mean;
+    // Roughness coupling: bright/glow peaks across
+    // sharp (lod 0) -> scene roughness blur -> rough
+    // sweep (lod x2.5).
+    stats.bloom_sharp_bright_peak = sharp.bright_peak;
+    stats.bloom_rough_bright_peak = rough.bright_peak;
+    stats.bloom_sharp_glow_peak = sharp.glow_peak;
+    stats.bloom_rough_glow_peak = rough.glow_peak;
+    stats.bloom_sharp_glow_floor_mean = sharp.glow_floor_mean;
+    stats.bloom_rough_glow_floor_mean = rough.glow_floor_mean;
+    // CPU reference glow for `on` vs GPU glow mean.
+    let cpu_glow = cpu_bloom_glow(
+        inputs[0].scene,
+        inputs[1].scene,
+        WELCOME_W,
+        WELCOME_H,
+        intensity,
+    )
+    .map_err(|e| ProbeOutcome::Err(String::from(e)))?;
+    let (cpu_mean, cpu_peak, _cpu_lit) =
+        glow_stats(&cpu_glow, 0.01);
+    stats.bloom_cpu_glow_mean = cpu_mean;
+    stats.bloom_cpu_glow_peak = cpu_peak;
+    println!(
+        "gpu: welcome bloom reflect contrib glow mean {:+.5} \
+         floor {:+.5} bright px +{}; env-coupled glow \
+         {:+.5} floor {:+.5}; roughness coupling bright \
+         peak sharp {:.3} blur {:.3} rough {:.3}, glow \
+         peak {:.4}/{:.4}/{:.4}, floor glow mean \
+         {:.5}/{:.5}/{:.5}; cpu glow mean {:.5} peak \
+         {:.4} vs gpu {:.5}/{:.4}",
+        stats.bloom_refl_glow_mean,
+        stats.bloom_refl_glow_floor_mean,
+        stats.bloom_refl_bright_px,
+        stats.bloom_env_glow_mean,
+        stats.bloom_env_glow_floor_mean,
+        sharp.bright_peak, on.bright_peak, rough.bright_peak,
+        sharp.glow_peak, on.glow_peak, rough.glow_peak,
+        sharp.glow_floor_mean, on.glow_floor_mean,
+        rough.glow_floor_mean, cpu_mean, cpu_peak,
+        on.glow_mean, on.glow_peak
+    );
+    // Reflection highlights must really glow: floor
+    // glow contribution and halo pixels well above
+    // noise, and the GPU glow must track the CPU
+    // reference (box vs bilinear convolve slack).
+    if stats.bloom_refl_glow_floor_mean < 0.002
+        || stats.bloom_refl_bright_px < 500
+        || on.floor_halo_px < 1000
+        || cpu_mean <= 0.0
+        || (on.glow_mean - cpu_mean).abs() > cpu_mean * 0.35
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe reflection bloom weak: refl \
+             floor glow {} bright px +{} floor halo {} \
+             gpu/cpu glow mean {}/{}",
+            stats.bloom_refl_glow_floor_mean,
+            stats.bloom_refl_bright_px, on.floor_halo_px,
+            on.glow_mean, cpu_mean
+        )));
+    }
+    stats.checks += 1;
+    // Roughness coupling ordering: sharper reflection
+    // peaks higher into bloom, rougher spreads and
+    // peaks lower (bright and glow peaks).
+    if sharp.bright_peak <= on.bright_peak
+        || on.bright_peak <= rough.bright_peak
+        || sharp.glow_peak <= rough.glow_peak
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe bloom roughness coupling \
+             ordering bad: bright peak sharp {} blur {} \
+             rough {}, glow peak sharp {} rough {}",
+            sharp.bright_peak, on.bright_peak,
+            rough.bright_peak, sharp.glow_peak,
+            rough.glow_peak
+        )));
+    }
+    stats.checks += 1;
+    // Evidence: bloom composite, glow x4, reflection
+    // glow x4 (on - planar_off), bright extract.
+    let mut glow_x4: Vec<Vec3> = Vec::new();
+    let mut refl_glow_x4: Vec<Vec3> = Vec::new();
+    i = 0;
+    while i < on.glow.len() {
+        let g = on.glow[i];
+        glow_x4.push(vec3(g.x * 4.0, g.y * 4.0, g.z * 4.0));
+        let r = g.sub(planar_off.glow[i]);
+        refl_glow_x4.push(vec3(r.x * 4.0, r.y * 4.0, r.z * 4.0));
+        i += 1;
+    }
+    let frames_out: [(&str, &Vec<Vec3>); 5] = [
+        ("eevee-probe-welcome-bloom.ppm", &on.composite),
+        ("eevee-probe-welcome-bloom-glow.ppm", &glow_x4),
+        (
+            "eevee-probe-welcome-bloom-reflect-glow.ppm",
+            &refl_glow_x4,
+        ),
+        ("eevee-probe-welcome-bloom-bright.ppm", &on.bright),
+        (
+            "eevee-probe-welcome-bloom-planar-off.ppm",
+            &planar_off.composite,
+        ),
+    ];
+    let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
+    i = 0;
+    while i < frames_out.len() {
+        evidence.push((
+            String::from(frames_out[i].0),
+            ppm_bytes(WELCOME_W, WELCOME_H, frames_out[i].1),
+        ));
+        i += 1;
+    }
+    Ok(evidence)
+}
