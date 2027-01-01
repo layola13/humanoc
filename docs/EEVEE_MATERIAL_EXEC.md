@@ -1082,3 +1082,56 @@ body 0.879 / floor 1.127 / backdrop 1.072 / softbox
   校准为 0（既有校准决定），env 积分在 ball/baseline/
   env 臂与 GPU mirror 上实证，未擅自重开 env 追比值。
   真显卡未验（SwiftShader 软件 Vulkan）。
+
+## transmission multiscatter recovery 真执行（masking deficit 回收，SwiftShader）
+
+上一节（9b43f67）残余「single-scatter masking deficit
+kept not renormalized」本节攻掉。诊断：单散射 R+T 在
+高粗糙远低于 1（ior 1.5、rough 1、mu 0.25 为 0.687，
+半球平均 0.790；rough 0.45 掠射 car 配置 0.916），
+deficit 是 masking——光线在微面之间再撞而非逸出；
+无吸收电介质里这份能量不丢失、弹到从一侧逸出为止，
+保留 deficit 使粗糙玻璃 env 份额系统性暗至 31%。
+比例重归一 (R,T)/(R+T) 否决：回收分流被迫跟随本地
+单散射比（正入射 rough 1 时 98.6% 回收进透射，
+而 masked 光线以更斜角度再撞、Fresnel 更高）。
+bob traced 仍唯一验收；帧只进 `build/`。
+
+- 形态（新 `multiscatter.rt`，Kulla-Conty 2017 能量
+  补偿双通道推广，GPL 一行不抄）：D(mu)=max(0,1-R-T)
+  以半球平均逸出份额分流 sr=R_avg/(R_avg+T_avg)
+  （几何级数：再撞尝试以 R_avg/T_avg 逸出或再被
+  masking），总量恰为 1、半球平均总量 =
+  avg + D_avg·split、smooth/ior1 回收恰为 0 位不变。
+  R_avg/T_avg 表（4 ior × 9 rough）自 R/T 节点
+  Simpson 积分（u=sqrt(mu)，E(u²)·4u³）再生，
+  selftest 全 36 对重导；骑 binding-2 纹理扩至
+  17×40（rows 36+k 为 avg 行）。回收份额走宽 lobe：
+  glass shade CPU+GLSL 以 roughness-1 sigma 采样
+  回收份额、单散射份额保持自身 sigma，thin/stack
+  rec=0 位不变。
+- 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，
+  非真 GPU）：基线先复现（frag 11086w、car inside
+  lum 0.1383、rough graze R 0.2339/T 0.6823）。
+  rough 1 mu 0.25 回收 **0.3129**，总量
+  R **0.0466**/T **0.9534**（sr 0.026，非比例式
+  0.056）；rough 0.45 掠射总量 R 0.2394/T 0.7606
+  （单散射 0.916→1.0）；car（rough 0.05）inside
+  lum 0.1383 不变（deficit 极小），thin 0.1524 /
+  multilayer 0.1407 位不变；frag 11086→**12181w**；
+  selftest lib 130→**136**、main 118→**124**
+  （avg 再生、总量=1 扫掠、smooth/ior1/clamp 负向、
+  回收量级+KC 分流、半球一致性、纹理镜像+GLSL）；
+  CPU probe / transmission_probe 全绿，13 配置
+  readback mean ≤0.3681、max 1、bad 0；负向探针
+  坏 ICD BLOCKED exit 3、帧 mtime 不变。
+
+### 残余（loud 登记，不假修）
+
+- 分流比是半球平均假设，不是 Heitz heightfield
+  随机游走真值；直接 GGX/BTDF lobe 仍单散射
+  （仅 env/backdrop 权重回收）；volume 吸收对回收
+  透射份额只施加一次、非逐弹；ior 仍 clamp [1,2]
+  不外推。
+- 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。

@@ -53,7 +53,7 @@
 // saturate/clamp to the grid edges (mu, roughness
 // in [0,1], ior in [1,2]); ior outside [1,2] is
 // clamped, registered -- no extrapolation claim.
-// GPU: binding-2 17x36 RGBA8 texture in the
+// GPU: binding-2 17x40 RGBA8 texture in the
 // transmission fragment (rows = ior node x
 // roughness node, R and T as 16-bit fixed-point
 // byte pairs like lut.rt), texelFetch + manual
@@ -69,7 +69,11 @@ pub const TRANSMISSION_LUT_ENTRIES: usize = 4 * 9 * 17;
 pub const TRANSMISSION_IOR_NODES: [f32; 4] =
     [1.0, 1.25, 1.5, 2.0];
 pub const TRANSMISSION_LUT_TEX_WIDTH: u32 = 17;
-pub const TRANSMISSION_LUT_TEX_HEIGHT: u32 = 36;
+// 36 R/T rows (ior x roughness) + 4 hemisphere-
+// average rows (one per ior node, texel j =
+// [R_avg, T_avg] at roughness node j, padding
+// texels zero) for multiscatter.rt recovery.
+pub const TRANSMISSION_LUT_TEX_HEIGHT: u32 = 40;
 
 pub const TRANSMISSION_R_LUT: [f32; TRANSMISSION_LUT_ENTRIES] = [
     0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
@@ -499,16 +503,78 @@ pub fn transmission_rt_quadrature(
     [acc[0] / n, acc[1] / n]
 }
 
+/// Hemisphere-average shares [R_avg, T_avg] per
+/// (ior node k, roughness node j), pairs at
+/// (k * 9 + j) * 2: E_avg = 2 * int E(mu) mu dmu
+/// over the mu nodes (u = sqrt(mu), Simpson in u
+/// of E(u^2) * 4 u^3, exact for constant E).
+/// Regenerated from the R/T tables above;
+/// multiscatter.rt selftest re-derives every pair.
+/// Smooth rows sum to 1 (no masking loss);
+/// rough=1, ior=1.5 sums to 0.790 (average
+/// single-scatter masking deficit 0.210).
+pub const TRANSMISSION_RT_AVG: [f32; 72] = [
+    0.000000, 1.000000, 0.000000, 1.000000,
+    0.000000, 1.000000, 0.000000, 1.000000,
+    0.000000, 1.000000, 0.000000, 1.000000,
+    0.000000, 1.000000, 0.000000, 1.000000,
+    0.000000, 1.000000,
+    0.052894, 0.947105, 0.052894, 0.947105,
+    0.052800, 0.947124, 0.051449, 0.947423,
+    0.045918, 0.948392, 0.035507, 0.947364,
+    0.023908, 0.932164, 0.014469, 0.884950,
+    0.007944, 0.802508,
+    0.091775, 0.908224, 0.091775, 0.908224,
+    0.091678, 0.908245, 0.090240, 0.908592,
+    0.083899, 0.910046, 0.070536, 0.911171,
+    0.052979, 0.901021, 0.035425, 0.857606,
+    0.020799, 0.769171,
+    0.160594, 0.839405, 0.160594, 0.839405,
+    0.160499, 0.839424, 0.159065, 0.839748,
+    0.152479, 0.841169, 0.137006, 0.842866,
+    0.112316, 0.835359, 0.081101, 0.794455,
+    0.050026, 0.701189,
+];
+
+/// Bilinear (sqrt roughness / ior segment) sample
+/// of the hemisphere-average shares.
+pub fn transmission_rt_average(
+    roughness: f32,
+    ior: f32,
+) -> [f32; 2] {
+    let (k, fk) = ior_segment(ior);
+    let w = saturate(roughness).sqrt() * 8.0;
+    let j0 = (w as usize).min(7);
+    let fw = w - j0 as f32;
+    let mut out = [0.0f32; 2];
+    let mut c = 0usize;
+    while c < 2 {
+        let a = TRANSMISSION_RT_AVG[(k * 9 + j0) * 2 + c];
+        let b =
+            TRANSMISSION_RT_AVG[(k * 9 + j0 + 1) * 2 + c];
+        let d =
+            TRANSMISSION_RT_AVG[((k + 1) * 9 + j0) * 2 + c];
+        let e = TRANSMISSION_RT_AVG
+            [((k + 1) * 9 + j0 + 1) * 2 + c];
+        out[c] = (a * (1.0 - fw) + b * fw) * (1.0 - fk)
+            + (d * (1.0 - fw) + e * fw) * fk;
+        c += 1;
+    }
+    out
+}
+
 fn encode_pair(value: f32) -> (u8, u8) {
     let q = (saturate(value) * 65535.0 + 0.5) as u32;
     ((q >> 8) as u8, (q & 255) as u8)
 }
 
 /// RGBA8 texels for the binding-2 transmission
-/// LUT texture (17x36): texel (i, k*9+j) carries
+/// LUT texture (17x40): texel (i, k*9+j) carries
 /// R in the R,G byte pair and T in B,A, 16-bit
 /// fixed point as lut.rt (decode
-/// (256*hi + lo) / 257 on UNORM reads).
+/// (256*hi + lo) / 257 on UNORM reads); rows
+/// 36+k carry the hemisphere-average pairs at
+/// texel j (padding texels zero).
 pub fn transmission_lut_texels() -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut idx = 0usize;
@@ -522,6 +588,29 @@ pub fn transmission_lut_texels() -> Vec<u8> {
         out.push(th);
         out.push(tl);
         idx += 1;
+    }
+    let mut k = 0usize;
+    while k < 4 {
+        let mut j = 0usize;
+        while j < 17 {
+            let (rh, rl, th, tl) = if j < 9 {
+                let (a, b) = encode_pair(
+                    TRANSMISSION_RT_AVG[(k * 9 + j) * 2],
+                );
+                let (c, d) = encode_pair(
+                    TRANSMISSION_RT_AVG[(k * 9 + j) * 2 + 1],
+                );
+                (a, b, c, d)
+            } else {
+                (0, 0, 0, 0)
+            };
+            out.push(rh);
+            out.push(rl);
+            out.push(th);
+            out.push(tl);
+            j += 1;
+        }
+        k += 1;
     }
     out
 }

@@ -175,7 +175,7 @@ let () =
      head-on R/T = exact Fresnel split 0.04/0.96;
      grazing rough glass transmits >> smooth point
      value with R+T <= 1; ior 1 identity; texels
-     17x36 RGBA8 *)
+     17x40 RGBA8 (36 R/T rows + 4 avg rows) *)
   check "transmission LUT R/T shares passive, rough graze transmits"
     (near (value "trans_lut_r_head") 0.04 0.001
      && near (value "trans_lut_t_head") 0.96 0.001
@@ -184,12 +184,31 @@ let () =
      && value "trans_lut_r_graze_rough"
         +. value "trans_lut_t_graze_rough" <= 1.
      && value "trans_lut_t_ior_one" = 1.
-     && value "trans_lut_texel_bytes" = 2448.)
+     && value "trans_lut_texel_bytes" = 2720.)
     (Printf.sprintf "head %.4f/%.4f grazeT smooth %.4f rough %.4f R %.4f"
        (value "trans_lut_r_head") (value "trans_lut_t_head")
        (value "trans_lut_t_graze_smooth")
        (value "trans_lut_t_graze_rough")
        (value "trans_lut_r_graze_rough"));
+  (* Multiscatter recovery (multiscatter.rt):
+     rough-1 mu-0.25 deficit ~0.313 recovered,
+     totals sum to 1, mostly transmission;
+     grazing rough-0.45 totals sum to 1 above the
+     single-scatter 0.916; smooth recovers 0 *)
+  check "multiscatter recovery totals=1, smooth rec=0"
+    (near (value "trans_ms_rec_rough") 0.3129 0.01
+     && near (value "trans_ms_r_rough"
+              +. value "trans_ms_t_rough") 1. 0.001
+     && value "trans_ms_t_rough" > 0.9
+     && near (value "trans_ms_r_graze"
+              +. value "trans_ms_t_graze") 1. 0.001
+     && value "trans_ms_t_graze"
+        > value "trans_lut_t_graze_rough"
+     && value "trans_ms_rec_smooth" = 0.)
+    (Printf.sprintf "rough R %.4f T %.4f rec %.4f graze R %.4f T %.4f"
+       (value "trans_ms_r_rough") (value "trans_ms_t_rough")
+       (value "trans_ms_rec_rough") (value "trans_ms_r_graze")
+       (value "trans_ms_t_graze"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)
@@ -410,7 +429,8 @@ let () =
       "src/gpu_main.rt"; "src/multilayer.rt";
       "src/lut.rt"; "src/mirror.rt";
       "src/transmission_glsl.rt";
-      "src/transmission_lut.rt"; "probe.ml";
+      "src/transmission_lut.rt"; "src/multiscatter.rt";
+      "probe.ml";
       "gpu_probe.ml" ]
   in
   List.iter

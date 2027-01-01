@@ -258,9 +258,9 @@ let () =
      && value "gpu_backdrop_texel_bytes" = 589824.) "";
   (* Transmission R/T LUT binding-2 texture truly
      uploaded/sampled; grazing rough shares passive *)
-  check "transmission LUT texture uploaded 17x36, shares passive"
+  check "transmission LUT texture uploaded 17x40, shares passive"
     (value "gpu_trans_lut_texture_uploaded" = 1.
-     && value "gpu_trans_lut_texel_bytes" = 2448.
+     && value "gpu_trans_lut_texel_bytes" = 2720.
      && value "transmission_lut_t_graze_rough" > 0.6
      && value "transmission_lut_r_graze_rough"
         +. value "transmission_lut_t_graze_rough" <= 1.)
@@ -549,7 +549,8 @@ let () =
       "src/attenuation.rt"; "src/transmission_stats.rt";
       "src/transmission_main.rt"; "src/multilayer.rt";
       "src/transmission_glsl.rt";
-      "src/transmission_lut.rt"; "src/main.rt";
+      "src/transmission_lut.rt"; "src/multiscatter.rt";
+      "src/main.rt";
       "src/gradient_gpu.rt"; "src/lib.rt";
       "transmission_probe.ml" ];
   if !failures > 0 then begin

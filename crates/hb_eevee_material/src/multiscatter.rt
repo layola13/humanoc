@@ -1,0 +1,418 @@
+// Multiscatter recovery of the GGX dielectric
+// interface (eevee branch, material line):
+// Kulla-Conty-style energy compensation,
+// generalised to the two exit channels
+// (reflection / transmission) of
+// transmission_lut.rt. Published model (Kulla &
+// Conty 2017, "Revisiting Physically Based
+// Shading at Imageworks"); no Eevee GPL code or
+// table copied -- shares come from the
+// regenerated R/T LUT and its hemisphere
+// averages.
+//
+// Diagnosis: the single-scatter directional
+// albedo R + T falls well below 1 at high
+// roughness (ior 1.5, rough 1: 0.687 at mu 0.25,
+// hemisphere average 0.790; rough 0.45 grazing
+// car config 0.916). That deficit is masking:
+// rays bounced off one microfacet into another
+// instead of exiting. In a non-absorbing
+// dielectric that energy is not lost -- it
+// bounces until it exits on one side or the
+// other -- so glass env weights that keep the
+// deficit (previous section) systematically
+// darken rough glass by up to 31% of the env
+// share. Proportional renormalisation
+// (R, T) / (R + T) is rejected: it forces the
+// recovered split to track the local single-
+// scatter ratio (at head-on rough 1 that sends
+// 98.6% of recovered energy to transmission,
+// although masked rays re-hit facets obliquely
+// where Fresnel is higher).
+//
+// Model: masked share D(mu) = max(0, 1 - R - T)
+// re-enters the microfacet layer with its
+// direction decorrelated from mu; each further
+// attempt exits reflected with the hemisphere-
+// average share R_avg, transmitted with T_avg,
+// or is masked again with D_avg. The geometric
+// series over attempts splits D by
+//   sr = R_avg / (R_avg + T_avg),  st = 1 - sr
+// (Kulla-Conty's E_avg structure with two exit
+// channels), so totals sum to exactly 1 for a
+// non-absorbing interface, the hemisphere
+// average of the totals is
+// R_avg + D_avg * sr / T_avg + D_avg * st, and
+// smooth (D = 0) / ior = 1 shares are bit-
+// unchanged. Recovered energy exits through a
+// broad, diffuse-like lobe, so transmission.rt
+// samples it at the roughness-1 blur sigma
+// while the single-scatter share keeps its own
+// sigma. Registered limits, not hidden: the
+// split ratio is the hemisphere-average
+// assumption, not a Heitz heightfield walk;
+// direct GGX/BTDF lobes stay single-scatter
+// (only env/backdrop weights recover); volume
+// absorption applies once to the recovered
+// transmitted share, not per bounce; ior still
+// clamps to [1, 2]. bob traced remains sole
+// acceptance; frames build/ only.
+
+use crate::bxdf::saturate;
+use crate::error::{expect, EeveeMaterialResult};
+use crate::transmission_lut::{
+    transmission_lut_texels,
+    transmission_lut_texture_sample,
+    transmission_rt_albedo, transmission_rt_average,
+    TRANSMISSION_R_LUT, TRANSMISSION_RT_AVG,
+    TRANSMISSION_T_LUT,
+};
+
+/// [R_ss, T_ss, R_rec, T_rec]: single-scatter
+/// shares from the LUT plus the recovered
+/// masking deficit split by hemisphere-average
+/// exit shares. Totals sum to 1 whenever the
+/// single-scatter sum is <= 1.
+pub fn transmission_rt_ms_split(
+    mu: f32,
+    roughness: f32,
+    ior: f32,
+) -> [f32; 4] {
+    let ss = transmission_rt_albedo(mu, roughness, ior);
+    let avg = transmission_rt_average(roughness, ior);
+    let denom = (avg[0] + avg[1]).max(0.000001);
+    let sr = avg[0] / denom;
+    let d = (1.0 - ss[0] - ss[1]).max(0.0);
+    [ss[0], ss[1], d * sr, d * (1.0 - sr)]
+}
+
+/// Total [R, T] with multiscatter recovery.
+pub fn transmission_rt_ms_albedo(
+    mu: f32,
+    roughness: f32,
+    ior: f32,
+) -> [f32; 2] {
+    let s = transmission_rt_ms_split(mu, roughness, ior);
+    [s[0] + s[2], s[1] + s[3]]
+}
+
+/// CPU mirror of the GPU split sample: decode
+/// single-scatter shares and hemisphere-average
+/// rows (36 + k) from the uploaded texels, same
+/// weights as transmission_rt_ms_split.
+pub fn transmission_ms_texture_sample(
+    texels: &[u8],
+    mu: f32,
+    roughness: f32,
+    ior: f32,
+) -> [f32; 4] {
+    let ss =
+        transmission_lut_texture_sample(texels, mu, roughness, ior);
+    let x = ior.clamp(1.0, 2.0);
+    let (k, fk) = if x < 1.25 {
+        (0usize, (x - 1.0) / 0.25)
+    } else if x < 1.5 {
+        (1usize, (x - 1.25) / 0.25)
+    } else {
+        (2usize, (x - 1.5) / 0.5)
+    };
+    let w = saturate(roughness).sqrt() * 8.0;
+    let j0 = (w as usize).min(7);
+    let fw = w - j0 as f32;
+    let fetch = |kk: usize, j: usize| -> [f32; 2] {
+        let o = ((36 + kk) * 17 + j) * 4;
+        let qr = texels[o] as f32 * 256.0
+            + texels[o + 1] as f32;
+        let qt = texels[o + 2] as f32 * 256.0
+            + texels[o + 3] as f32;
+        [qr / 65535.0, qt / 65535.0]
+    };
+    let mut avg = [0.0f32; 2];
+    let mut c = 0usize;
+    while c < 2 {
+        let a = fetch(k, j0)[c];
+        let b = fetch(k, j0 + 1)[c];
+        let d0 = fetch(k + 1, j0)[c];
+        let e = fetch(k + 1, j0 + 1)[c];
+        avg[c] = (a * (1.0 - fw) + b * fw) * (1.0 - fk)
+            + (d0 * (1.0 - fw) + e * fw) * fk;
+        c += 1;
+    }
+    let denom = (avg[0] + avg[1]).max(0.000001);
+    let sr = avg[0] / denom;
+    let d = (1.0 - ss[0] - ss[1]).max(0.0);
+    [ss[0], ss[1], d * sr, d * (1.0 - sr)]
+}
+
+/// GLSL twin of transmission_rt_ms_split through
+/// the binding-2 texture (spliced after
+/// transmission_lut_glsl by transmission_glsl.rt;
+/// hemisphere-average rows 36 + k).
+pub fn transmission_ms_glsl() -> String {
+    String::from(
+        "vec2 trans_avg_fetch(int j, int k) {\n\
+         \x20    vec4 t = texelFetch(trans_lut_tex,\n\
+         \x20        ivec2(j, 36 + k), 0);\n\
+         \x20    return vec2(\n\
+         \x20        (256.0 * t.r + t.g) / 257.0,\n\
+         \x20        (256.0 * t.b + t.a) / 257.0);\n\
+         }\n\
+         vec4 transmission_rt_ms_split(float mu,\n\
+         \x20    float roughness, float ior) {\n\
+         \x20    vec2 ss = transmission_rt_albedo(mu,\n\
+         \x20        roughness, ior);\n\
+         \x20    float w = sqrt(clamp(roughness,\n\
+         \x20        0.0, 1.0)) * 8.0;\n\
+         \x20    int j0 = min(int(w), 7);\n\
+         \x20    float fw = w - float(j0);\n\
+         \x20    float x = clamp(ior, 1.0, 2.0);\n\
+         \x20    int k = 2;\n\
+         \x20    float fk = (x - 1.5) / 0.5;\n\
+         \x20    if (x < 1.25) {\n\
+         \x20        k = 0;\n\
+         \x20        fk = (x - 1.0) / 0.25;\n\
+         \x20    } else if (x < 1.5) {\n\
+         \x20        k = 1;\n\
+         \x20        fk = (x - 1.25) / 0.25;\n\
+         \x20    }\n\
+         \x20    vec2 avg = (trans_avg_fetch(j0, k)\n\
+         \x20        * (1.0 - fw)\n\
+         \x20        + trans_avg_fetch(j0 + 1, k) * fw)\n\
+         \x20        * (1.0 - fk)\n\
+         \x20        + (trans_avg_fetch(j0, k + 1)\n\
+         \x20        * (1.0 - fw)\n\
+         \x20        + trans_avg_fetch(j0 + 1, k + 1)\n\
+         \x20        * fw) * fk;\n\
+         \x20    float sr = avg.x\n\
+         \x20        / max(avg.x + avg.y, 0.000001);\n\
+         \x20    float d = max(1.0 - ss.x - ss.y, 0.0);\n\
+         \x20    return vec4(ss.x, ss.y, d * sr,\n\
+         \x20        d * (1.0 - sr));\n\
+         }\n",
+    )
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() < tol
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // Provenance: hemisphere-average table
+    // re-derived from the R/T node tables by
+    // Simpson in u = sqrt(mu) of E(u^2) * 4 u^3.
+    let mut max_diff = 0.0f32;
+    let mut k = 0usize;
+    while k < 4 {
+        let mut j = 0usize;
+        while j < 9 {
+            let mut acc = [0.0f32; 2];
+            let mut i = 0usize;
+            while i < 17 {
+                let u = i as f32 / 16.0;
+                let wgt = if i == 0 || i == 16 {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                } / 3.0;
+                let f = wgt * 4.0 * u * u * u / 16.0;
+                let idx = (k * 9 + j) * 17 + i;
+                acc[0] += f * TRANSMISSION_R_LUT[idx];
+                acc[1] += f * TRANSMISSION_T_LUT[idx];
+                i += 1;
+            }
+            max_diff = max_diff
+                .max(
+                    (acc[0]
+                        - TRANSMISSION_RT_AVG
+                            [(k * 9 + j) * 2])
+                        .abs(),
+                )
+                .max(
+                    (acc[1]
+                        - TRANSMISSION_RT_AVG
+                            [(k * 9 + j) * 2 + 1])
+                        .abs(),
+                );
+            j += 1;
+        }
+        k += 1;
+    }
+    expect(
+        max_diff < 0.00001,
+        "multiscatter avg table regeneration",
+    )?;
+    passed += 1;
+    // Energy: totals sum to 1 (non-absorbing),
+    // recovered shares non-negative, single-
+    // scatter shares untouched, over the grid.
+    let mut worst = 0.0f32;
+    let mut ok = true;
+    let mut a = 0usize;
+    while a <= 16 {
+        let mu = (a as f32 / 16.0) * (a as f32 / 16.0);
+        let mut b = 0usize;
+        while b <= 8 {
+            let rough = (b as f32 / 8.0) * (b as f32 / 8.0);
+            let mut c = 0usize;
+            while c <= 4 {
+                let ior = 1.0 + c as f32 / 4.0;
+                let s = transmission_rt_ms_split(
+                    mu, rough, ior,
+                );
+                let ss =
+                    transmission_rt_albedo(mu, rough, ior);
+                worst = worst
+                    .max((s[0] + s[1] + s[2] + s[3] - 1.0).abs());
+                ok = ok
+                    && s[2] >= 0.0
+                    && s[3] >= 0.0
+                    && s[0] == ss[0]
+                    && s[1] == ss[1];
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    expect(
+        ok && worst < 0.002,
+        "multiscatter totals sum to 1, ss untouched",
+    )?;
+    passed += 1;
+    // Negative probes: smooth head-on and ior 1
+    // recover exactly nothing (deficit zero /
+    // no interface); out-of-grid clamps to edge.
+    let smooth = transmission_rt_ms_split(1.0, 0.0, 1.5);
+    let no_iface = transmission_rt_ms_split(0.25, 1.0, 1.0);
+    expect(
+        close(smooth[0], 0.04, 1e-5)
+            && close(smooth[1], 0.96, 1e-5)
+            && smooth[2] == 0.0
+            && smooth[3] == 0.0
+            && no_iface == [0.0, 1.0, 0.0, 0.0]
+            && transmission_rt_ms_split(-1.0, 5.0, 9.0)
+                == transmission_rt_ms_split(0.0, 1.0, 2.0)
+            && transmission_rt_ms_split(2.0, -1.0, 0.5)
+                == transmission_rt_ms_split(1.0, 0.0, 1.0),
+        "multiscatter smooth/ior1/clamp negative probes",
+    )?;
+    passed += 1;
+    // Magnitude + split form: rough 1, mu 0.25,
+    // ior 1.5 deficit 0.313 recovered mostly to
+    // transmission but with the hemisphere-
+    // average reflected share (sr ~0.026), not
+    // the proportional-renormalisation share
+    // (local R/(R+T) ~0.056).
+    let s = transmission_rt_ms_split(0.25, 1.0, 1.5);
+    let d = s[2] + s[3];
+    expect(
+        close(d, 0.3129, 0.01)
+            && close(s[0] + s[2], 0.0466, 0.01)
+            && close(s[1] + s[3], 0.9534, 0.01)
+            && s[2] / d > 0.015
+            && s[2] / d < 0.04
+            && s[2] / d < s[0] / (s[0] + s[1]),
+        "multiscatter rough recovery magnitude + KC split",
+    )?;
+    passed += 1;
+    // Hemisphere consistency: average of totals
+    // at rough 1 / ior 1.5 equals
+    // avg + D_avg * split, sums to 1, and
+    // recovered average is the 0.210 deficit.
+    let avg = transmission_rt_average(1.0, 1.5);
+    let mut acc = [0.0f32; 2];
+    let mut i = 0usize;
+    while i < 17 {
+        let u = i as f32 / 16.0;
+        let wgt = if i == 0 || i == 16 {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        } / 3.0;
+        let f = wgt * 4.0 * u * u * u / 16.0;
+        let t = transmission_rt_ms_albedo(u * u, 1.0, 1.5);
+        acc[0] += f * t[0];
+        acc[1] += f * t[1];
+        i += 1;
+    }
+    let sr = avg[0] / (avg[0] + avg[1]);
+    let d_avg = 1.0 - avg[0] - avg[1];
+    expect(
+        close(d_avg, 0.210, 0.01)
+            && close(acc[0], avg[0] + d_avg * sr, 0.005)
+            && close(acc[1], avg[1] + d_avg * (1.0 - sr), 0.005)
+            && close(acc[0] + acc[1], 1.0, 0.005),
+        "multiscatter hemisphere-average consistency",
+    )?;
+    passed += 1;
+    // Texture mirror matches CPU split within
+    // quantization; GLSL face by name, average
+    // rows addressed, no const table.
+    let texels = transmission_lut_texels();
+    let mut tex_max = 0.0f32;
+    let mut a = 0usize;
+    while a <= 10 {
+        let mu = a as f32 / 10.0;
+        let mut b = 0usize;
+        while b <= 5 {
+            let rough = b as f32 / 5.0;
+            let mut c = 0usize;
+            while c <= 4 {
+                let ior = 1.0 + c as f32 / 4.0;
+                let s = transmission_ms_texture_sample(
+                    &texels, mu, rough, ior,
+                );
+                let t =
+                    transmission_rt_ms_split(mu, rough, ior);
+                let mut ch = 0usize;
+                while ch < 4 {
+                    tex_max =
+                        tex_max.max((s[ch] - t[ch]).abs());
+                    ch += 1;
+                }
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    let glsl = transmission_ms_glsl();
+    expect(
+        tex_max < 0.0001
+            && contains(&glsl, "transmission_rt_ms_split")
+            && contains(&glsl, "36 + k")
+            && !contains(&glsl, "TRANSMISSION_RT_AVG["),
+        "multiscatter texture mirror + glsl rows",
+    )?;
+    passed += 1;
+    Ok(passed)
+}
