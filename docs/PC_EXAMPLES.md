@@ -2,9 +2,9 @@
 
 ## 2027-01-01 复算（线8，tip `ed9e80a`，本节取代下文旧基线计数）
 
-当前树逐目录实点 `examples/playcanvas_*` 共 13 例，
-与下表已建行逐行对齐：**已建 13/20、未建 7/20**
-（ambient-occlusion/dynamic-sky/post-processing/
+当前树逐目录实点 `examples/playcanvas_*` 共 14 例，
+与下表已建行逐行对齐：**已建 14/20、未建 6/20**
+（ambient-occlusion/dynamic-sky/
 catapult/ocean-assault/splash-one/villa-sales）。
 分数逐例（bob traced 对照上游 thumbnail，±5 目检
 估计不硬报；与 SIMILARITY.md 对应行逐行对齐）：
@@ -24,9 +24,10 @@ catapult/ocean-assault/splash-one/villa-sales）。
 | custom-compose-shader | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | hdr | 90 恰线±5（36/28/26） | 恰线不硬报达标 |
 | depth-of-field | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
+| post-processing | 88±5（36/26/26） | 未达 90 如实（线4第14例） |
 
 恰 90 共 11 例 ±5 不硬报达标/不硬报 >90；
-depth-of-field 线3攻90 88→90 恰线±5。13 例
+depth-of-field 线3攻90 88→90 恰线±5。14 例
 preview/png/ 图均在仓（逐文件实点）；
 local-lights 图在仓但 preview/README.md 画廊行
 仍缺失（grep 0 行），登记残余待协调者/画廊线补，
@@ -79,7 +80,7 @@ preview/台账/相似度。
 | camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，线5攻90 90 恰线±5） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，线5攻90轮 90 恰线±5） |
 | camera-frame/lens-flare | 4 | 553 | examples/playcanvas_lens_flare | 已建例（下表，线4第10例，线5攻90 90 恰线±5） |
-| camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
+| camera-frame/post-processing | 4 | 1057 | examples/playcanvas_post_processing | 已建例（下表，线4第14例，88±5 未达90） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例，90 恰线±5） |
 | camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例，线5 攻90轮2 90 恰线±5） |
 | camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，线5 攻90轮2 90 恰线±5） |
@@ -91,16 +92,16 @@ preview/台账/相似度。
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 13/20（welcome/car/shafts/anti-aliasing/taa/
+已建例 14/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights/ink-outline/
 auto-exposure/lens-flare/custom-compose-shader/hdr/
-depth-of-field），未建 7/20。
+depth-of-field/post-processing），未建 6/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
 109/ink-outline 23/auto-exposure 25/lens-flare 61/
-custom-compose-shader 64/hdr 64/depth-of-field 66
+custom-compose-shader 64/hdr 64/depth-of-field 67/post-processing 39
 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
@@ -523,15 +524,59 @@ parts/1 lights，相似度 80→88→现 90 恰线±5
 CameraControls 输入、env IBL、love transmission blocked。
 150 帧交 Action。
 
+## post-processing（camera-frame/post-processing → examples/playcanvas_post_processing）
+
+上游：example.mjs+controls.jsx 1057 行。humanoc：
+main.rt 740 + gen.ml 946 + .humanoc 81 行（线4
+第14例，2027-01-01；选例理由：未建 camera-frame
+仅 ambient-occlusion/dynamic-sky/post-processing，
+前两者 laboratory/tropical-island GLB Draco 压缩
+bob 拒载 loud blocked，真资产禁代理，故选本例）。
+资产真载：area-lights-room.glb（717712B md5
+24b93bf4…，5 节点/5 材质/无扩展）+ statue.glb
+（1333600B md5 d855acab…，8 节点/5 网格/1 材质/
+2 jpeg）+ roboto-regular.json + 7 lens-flare
+shape PNG + 5 cube-LUT PNG，pinned fetch 不进仓。
+
+映射/残余：room 节点平移、statue 上游实体变换
+（pos (-4,0.55,0.8)/euler Y25/scale 0.12） over
+TRS 链烘焙，材质原样，精确重复三角去重；
+三色门板/红白球/orb 上游原语原样（orb
+thumbnail 帧轨道姿态 t=8.75 登记校准）；bob glTF
+emissive 加载死（隔离探针 factor/texture/
+strength 变体全黑）且 box/sphere 索引 prepend+rev
+绕序翻转杀 emissive（探针证），门/orb 拆单件
+matte part + host mat emission override
+（emission 1.2/2），绕序已修；vignette alpha
+渐变 billboard 代偿。线4 真接 hb_pc_*：PcApp
+六系统（Render/Camera/Light/Script/Screen/
+Element 上游原样）+ typed camera/light/render/
+script 行（sun/3 door spots/orb omni 上游值）+
+Screen/2 text Element presence（2D 不渲染）+
+15 资产登记/ListLoader 停 Loading +
+LightingParams atlas 2048 + CameraFrame ACES/
+MSAA4/bloom0.03 blur6/vignette aux 声明、其余
+面板（SSAO/DOF/fog/flare/auto-exposure/grading/
+enhance/LUT/fringing/SMAA/TAA）上游默认关逐项
+声明关+链序探针，共享 World matched=24/
+foreign=4、probes=22、Extract 等价 39 行，bob
+traced spp8 preview 入 preview/png/ verify ok
+17 parts/6 lights，相似度 88±5 估（36/26/26，
+低于 90 如实；门色偏饱和吹白、窗偏亮蓝、两侧
+偏暗、地板光格偏亮）。残余：post 效果执行
+（面板默认关）、vignette pass、CameraControls
+输入、orb 轨道动画、2D 文字 blocked。150 帧
+交 Action。
+
 ## 残余
 
-- 7/20 未建（ambient-occlusion Draco 拒载、
-  dynamic-sky/post-processing/catapult/
+- 6/20 未建（ambient-occlusion Draco 拒载、
+  dynamic-sky/catapult/
   ocean-assault/splash-one/villa-sales）；
   其余例多有形态子面但无独立例与对照帧，
   不计完成。
-- 已建未达 90：无（depth-of-field 线3攻90
-  90恰线±5）；恰 90 十一例 ±5 不硬报达标/不硬报
+- 已建未达 90：post-processing 88±5（线4第14例）；
+  恰 90 十一例 ±5 不硬报达标/不硬报
   >90。local-lights
   的 preview/README.md 画廊行仍缺失，登记
   待补（本线只改台账）。

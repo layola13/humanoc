@@ -624,3 +624,14 @@ examples/playcanvas_depth_of_field（apartment+love+cat
 注册表 spp8）；150 帧交 Action。相似度 80±5
 （34/22/24，低于 90 如实；DOF 模糊不可见、粉 love
 光晕出画）登记 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas post-processing（2027-01-01 线4 第14例）：
+examples/playcanvas_post_processing（room+statue
+真 GLB 变换链烘焙 + 三色门板/红白球/orb 原语，
+2D 文字排除），本地 bob 854×480 traced spp8
+单帧入 png/playcanvas_post_processing.png
+（verify ok 17 parts/6 lights，Extract 等价 ok
+39 行，traced 注册表 spp8）；150 帧交 Action。
+相似度 88±5（36/26/26，低于 90 如实；门色偏
+饱和、窗偏亮蓝、两侧偏暗）登记
+docs/SIMILARITY.md 非 bevy 节。

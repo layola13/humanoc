@@ -37,7 +37,8 @@
         playcanvas_volumetric_fog_local_lights / playcanvas_ink_outline /
         playcanvas_auto_exposure / playcanvas_lens_flare /
         playcanvas_custom_compose_shader /
-        playcanvas_depth_of_field / playcanvas_hdr
+        playcanvas_depth_of_field / playcanvas_hdr /
+        playcanvas_post_processing
         additionally link
         the seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
@@ -400,6 +401,7 @@ let () =
     || name = "playcanvas_custom_compose_shader"
     || name = "playcanvas_depth_of_field"
     || name = "playcanvas_hdr"
+    || name = "playcanvas_post_processing"
   in
   let pc_specs =
     if pc_example then
