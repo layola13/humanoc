@@ -83,6 +83,21 @@ gpu-scene 包材质/资产面（通用墙，非逐例问题）。
 | .gltf 文本资产 | 2 | 包只收 binary GLB，.gltf+外部 .bin 拒绝 | exporter 侧 .gltf→GLB 归一或 loader 收文本 glTF+bin |
 | 帧偏暗/背景 | pass 例普遍 | pc 帧 mean 系统性低于 bob（MAE 23–78），animated_mesh 近黑 | 曝光/环境/背景面校准归 hb_pc_fast 通用路线；调参终值只认 bob |
 
+texture 线跟进（2027-01-01，上表为抽样时点记录不改）：
+包材质 texture 面与 .gltf 文本资产两堵墙已接通全链
+（Extract→包→consumer→采样含 GLB baseColorTexture；
+.gltf exporter 归一 GLB）。本地复抽 SwiftShader
+854x480：billboard pass（draws21 textured18uv
+mean26/26/21，alpha cutout 成立）、gltf_load_gltf
+pass（draws6 textured6uv glb_material6 mean40/40/42，
+FlightHelmet 归一 7159660B；normal/metallicRoughness/
+occlusion 图计数未消费）、animated_mesh pass
+（draws2 textured1uv mean5/5/2，Fox 纹理可见，
+近黑残余为曝光/灯校准+env IBL）、
+asset_repeated_texture pass（boxed3 mean41/41/41）。
+clustered_decals/morph_targets 未本地复抽（morph
+primitive 仍为独立墙）；全量以 Action census 为准。
+
 其余已知墙（抽样未覆盖、Action census 会逐例登记）：
 clearcoat/sheen/subsurface/aniso/transmission/ior/
 rough_tex/bump_tex/normal_tex 通道、fur/bind/rig/clips、
