@@ -440,3 +440,68 @@ dominance [0.372,0.190,0.438]、坏 ICD exit 3
 BLOCKED 无假帧，同轮复跑绿。帧只进 build/，不进
 preview/台账，bob traced 唯一验收；temporal/
 firefly-Karis/anamorphic bloom loud blocked。
+
+## Motion 出口真执行 + vignette 过冲收敛（线 7，2027-01-01 实测）
+
+Motion 出口（此前未做，GBuffer MRT 本已有）：welcome
+GBuffer 增第 6 附件 loc5 RGBA16F（主/镜像两 pass
+同 pipeline）：rg = 屏幕空间速度 px/frame（当前
+fragCoord − 上一帧同表面点位置），b = prev
+depth01，a = 1 覆盖 / 0 背景 clear（零速度）。
+上一帧 = 同静态场景、相机 eye 沿当前 view 轴位移
+−PREV_CAM_SHIFT=[0.03,0.012,0]（声明的每帧相机
+平移；无场景动画，物体运动/prev-model 矩阵登记
+残余）；VS 输出 prev clip varying，FS 透视校正插值
+后除法重投影（Vulkan NDC y 为 framebuffer 向下，
+prevPx 用 +ndc.y；GL 约定版实测 mean_y +89 已修）。
+SwiftShader 软件 Vulkan 854×480 真 draw + readback
+对拍（`gpu_motion_stats.rt`）：covered 330521
+（0.8063，与 header coverage 一致）mean
+(−5.535,+2.263) px/frame、mean_abs 5.980、max_abs
+10.267，镜像附件 covered 49558 mean_abs 6.251；
+CPU 解析镜像（header depth01 重构 view pos +
+`composite::motion_pixel`）expect (−5.511,+2.204)，
+diff_mean 0.06273px（mean_abs 的 1%）、diff_max
+0.13727（分深度 z<4:0.08131/4–8:0.05635/>8:0.02058），
+残余在 depth 重构参考侧（FS 内 vPos 重投影版同数
+已验，非 prevClip 除法）；负向探针：wrong-sign
+期望均值差 11.046px（符号真导出）、零/死附件由
+mean_abs>1 门拦截、bg_bad=0 cov_bad=0。证据
+`build/eevee-deferred-welcome-motion.ppm`，只进
+build/，bob traced 唯一验收。temporal/TAA/motion
+blur 消费端仍 loud blocked（出口已通、消费未接）。
+
+Vignette 过冲收敛：all 过冲 +3.7%（79.39 vs bob
+traced 76.58）主因登记为平色背景/角部过亮（corner
+[59,68,72] vs bob [46,65,60]）且 composite 链缺
+vignette 段。本轮补真 vignette 段（非再砍 gain）：
+factor=1−0.18·r2，r2=(nx²+ny²)/2，中心恰 1
+（亮核不动）、边中 0.91、角 0.82、帧均 0.94 线性；
+8 factorial 格同乘，三槽贡献同比例缩但全 >0。
+实测（SwiftShader 854×480）：all byte 79.39→
+**77.62（+1.04，+1.4%）**，none 73.41→71.76，
+槽 byte planar +3.21→**+3.14** / env +2.03→
+**+1.98** / bloom +1.38→**+1.38**，线性 planar
++0.0075→+0.0069 / env +0.0009→+0.0007 / bloom
++0.0235→+0.0223（双口径全 >0），interaction
++0.000035，重构 max_diff ≤0.006323（CPU
+vignette 参考同源），corner [59,68,72]→[54,62,66]
+（bob [46,65,60]，仍偏亮偏蓝登记），nonbg12
+0.5846→0.4721（vs bob 0.9171，角部变暗后与自身
+corner 色更近、该口径反降，如实登记不冒充改善）。
+bob 带门限 ±5%→±3% 回归锁。gain sweep 同步含
+vignette（shipped 格 77.59 vs GPU all 77.62）。
+selftest 53→55（vignette 中心/角/单调 + motion
+符号/视差/prev depth 已知点）；320×180 CPU exec
+同轮绿（coverage 0.897 dominance
+[0.372,0.190,0.438]）。负向探针：未知槽 ssao
+exit 1、坏 ICD exit 3 BLOCKED 无假帧。
+
+残余（loud/简化登记）：motion 仅相机平移（物体
+运动、prev-model、jitter 未做），TAA/motion-blur
+消费端未接；corner 色差与 nonbg 差距未消（背景
+fog 梯度/exposure 链仍缺）；planar roughness
+blur、外部 envAtlas 资产、temporal/firefly-Karis/
+anamorphic bloom 同前登记。SwiftShader 是 CPU
+Vulkan，真 GPU 帧率未验；帧只进 build/，不进
+preview/台账，bob traced 唯一验收。

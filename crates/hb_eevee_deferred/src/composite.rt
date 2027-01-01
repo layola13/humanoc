@@ -2,7 +2,8 @@
 // deferred segment (eevee branch line 7): lighting
 // combine output is NOT the frame; a final composite
 // pass writes the main color attachment
-//   main = safe(COMPOSITE_GAIN * (combined
+//   main = safe(COMPOSITE_GAIN * vignette(uv)
+//               * (combined
 //               + w_planar * planar_reflection_layer
 //               + w_env    * env_ibl_layer
 //               + w_bloom  * bloom))
@@ -125,6 +126,78 @@ pub const BLOOM_WEIGHT: f32 = 0.35;
 pub const PLANAR_GAIN: f32 = 0.45;
 pub const ENV_HEMI_REPLACE: f32 = 0.80;
 pub const COMPOSITE_GAIN: f32 = 0.82;
+/// Composite vignette strength (overshoot
+/// convergence, this round): the flat background /
+/// frame corners were the remaining systematic
+/// excess (corner byte [59,68,72] vs bob traced
+/// [46,65,60], all +3.7% while the centre bright
+/// core already matched). A vignette stage was
+/// registered missing from the composite chain;
+/// factor = 1 - VIGNETTE_STRENGTH * r2 with
+/// r2 = (nx^2+ny^2)/2, nx/ny in [-1,1] across the
+/// frame: centre exactly 1 (core untouched),
+/// edge-mid 1-S/2, corner 1-S, frame-mean factor
+/// 1-S/3. S=0.18: corner 0.82, mean 0.94 linear.
+/// Applied to the whole main color (all factorial
+/// cells equally), so slot deltas shrink by the
+/// same factor and stay positive. CPU reference
+/// vignette_factor, GLSL single-sourced here.
+pub const VIGNETTE_STRENGTH: f32 = 0.18;
+/// Motion-vector export (this round): the welcome
+/// GBuffer gains a 6th MRT attachment (loc5,
+/// RGBA16F): rg = screen-space velocity in
+/// pixels/frame (current fragment position minus
+/// previous-frame position of the same surface
+/// point), b = previous depth01, a = 1 covered /
+/// 0 background clear. Previous frame = same static
+/// scene, camera eye displaced by -PREV_CAM_SHIFT
+/// in current view axes, so a static point's
+/// previous view position is pos + PREV_CAM_SHIFT
+/// (camera moved +shift into the current frame;
+/// image motion is therefore -x/-y for positive
+/// shift). Shift is a declared per-frame camera
+/// translation (no scene animation exists yet;
+/// object motion / prev-model matrices registered
+/// residual), sized for a slow pan: focal 785,
+/// subject z~4m gives ~6px/frame. CPU reference
+/// motion_pixel; the GPU interpolates previous
+/// clip position and divides in the fragment
+/// shader (exact per-pixel reprojection).
+pub const PREV_CAM_SHIFT: [f32; 3] = [0.03, 0.012, 0.0];
+
+/// Vignette factor at fragment position (fx, fy)
+/// in pixels (gl_FragCoord convention, pixel
+/// centres at +0.5) for a w x h frame.
+pub fn vignette_factor(fx: f32, fy: f32, w: f32, h: f32) -> f32 {
+    let nx = (fx / w - 0.5) * 2.0;
+    let ny = (fy / h - 0.5) * 2.0;
+    let r2 = ((nx * nx + ny * ny) * 0.5).clamp(0.0, 1.0);
+    1.0 - VIGNETTE_STRENGTH * r2
+}
+
+/// Motion vector CPU reference: view-space surface
+/// position -> [motion_x_px, motion_y_px,
+/// prev_depth01] under PREV_CAM_SHIFT. Screen
+/// mapping matches the welcome GBuffer vertex
+/// shader (cx = w/2 + focal*x/z, cy = h/2 -
+/// focal*y/z).
+pub fn motion_pixel(
+    pos: [f32; 3],
+    focal: f32,
+    near: f32,
+    far: f32,
+    w: f32,
+    h: f32,
+) -> [f32; 3] {
+    let s = PREV_CAM_SHIFT;
+    let prev = [pos[0] + s[0], pos[1] + s[1], pos[2] + s[2]];
+    let cx = w * 0.5 + focal * pos[0] / pos[2];
+    let cy = h * 0.5 - focal * pos[1] / pos[2];
+    let px = w * 0.5 + focal * prev[0] / prev[2];
+    let py = h * 0.5 - focal * prev[1] / prev[2];
+    let prev_d01 = ((prev[2] - near) / (far - near)).clamp(0.0, 1.0);
+    [cx - px, cy - py, prev_d01]
+}
 /// Bloom bright-pass threshold (linear HDR luminance)
 /// and soft-knee width: emissive logo/softbox and
 /// specular highlights pass, diffuse body/floor do
@@ -450,16 +523,18 @@ pub fn bloom_mix_pixel(levels: [[f32; 3]; 3]) -> [f32; 3] {
     ]
 }
 
-/// CPU reference for one composite pixel:
-/// COMPOSITE_GAIN * (combined + slot weights *
-/// layers), then safe clamp. NaN in any consumed
+/// CPU reference for one composite pixel at
+/// vignette factor `vig` (1.0 at frame centre):
+/// COMPOSITE_GAIN * vig * (combined + slot weights
+/// * layers), then safe clamp. NaN in any consumed
 /// input is loud magenta (combine rule).
-pub fn composite_pixel(
+pub fn composite_pixel_vignetted(
     combined: [f32; 3],
     planar: [f32; 3],
     env: [f32; 3],
     bloom: [f32; 3],
     plan: CompositePlan,
+    vig: f32,
 ) -> Result<[f32; 3], &'static str> {
     let w = slot_weights(plan)?;
     let mut out = [0.0f32; 3];
@@ -472,12 +547,24 @@ pub fn composite_pixel(
         {
             return Ok([1.0, 0.0, 1.0]);
         }
-        out[c] = COMPOSITE_GAIN
+        out[c] = COMPOSITE_GAIN * vig
             * (combined[c] + w[0] * planar[c] + w[1] * env[c]
                 + w[2] * bloom[c]);
         c += 1;
     }
     Ok(combine::safe_color(out))
+}
+
+/// Centre-frame composite pixel (vignette factor
+/// exactly 1); kept for the factorial CPU checks.
+pub fn composite_pixel(
+    combined: [f32; 3],
+    planar: [f32; 3],
+    env: [f32; 3],
+    bloom: [f32; 3],
+    plan: CompositePlan,
+) -> Result<[f32; 3], &'static str> {
+    composite_pixel_vignetted(combined, planar, env, bloom, plan, 1.0)
 }
 
 /// One-line slot status for frame reports.
@@ -488,6 +575,7 @@ pub fn slot_status() -> &'static str {
      gross-0.80*hemi/0.25, w=0.25) + \
      bloom(binding3, threshold+rolloff0.30 core-dominant 3-level \
      pyramid blur/mix layer, w=0.35) connected, \
-     composite_gain0.82 normalization; \
+     composite_gain0.82 + vignette0.18 normalization, \
+     motion loc5 export (prev-cam shift, px/frame); \
      temporal/firefly-Karis/anamorphic bloom BLOCKED unimplemented"
 }
