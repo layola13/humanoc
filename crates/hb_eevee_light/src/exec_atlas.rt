@@ -1,0 +1,418 @@
+// CPU execution face of the EEVEE virtual shadow page
+// atlas (eevee branch line 3, execution round): page
+// allocation, caching, eviction and dirty tracking really
+// run over a capacity-limited atlas, mirroring the upstream
+// heap + cache-ring semantics of shadow.rt (used tiles get
+// pages, unused allocated pages fall into the cache, a
+// re-used cached page is a hit with no re-render, heap
+// exhaustion evicts the oldest cached page, newly allocated
+// or content-changed tiles are dirty until rendered).
+// Exact GPU heap order / tagging passes stay loud blocked
+// (lib.rt); eviction here is oldest-cached-first (FIFO),
+// the deterministic CPU stand-in for the cache ring.
+// GPL reference read-only, semantics reimplemented, no IO.
+
+use crate::shadow::{page_from_linear, SHADOW_MAX_PAGE};
+
+pub const PAGE_FREE: u8 = 0;
+pub const PAGE_ALLOCATED: u8 = 1;
+pub const PAGE_CACHED: u8 = 2;
+/// Tile key meaning "no owner".
+pub const NO_TILE: i64 = -1;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct PageAtlas {
+    pub capacity: usize,
+    /// Per page: owning tile key or NO_TILE.
+    pub owner: Vec<i64>,
+    pub state: Vec<u8>,
+    pub dirty: Vec<bool>,
+    /// Cached page indices, oldest first (eviction order).
+    pub cache_queue: Vec<usize>,
+    pub frame: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasFrameStats {
+    pub requested: usize,
+    pub allocated_new: usize,
+    pub cache_hits: usize,
+    pub evictions: usize,
+    pub demoted_to_cache: usize,
+    pub dirty: usize,
+    /// Requests that got no page (atlas full of allocated
+    /// pages): loud count, upstream falls back to coarser
+    /// LOD tiles; never silently aliased onto another page.
+    pub failed: usize,
+    pub allocated_total: usize,
+    pub cached_total: usize,
+    pub free_total: usize,
+}
+
+impl PageAtlas {
+    /// Capacity is capped at the upstream atlas size
+    /// (SHADOW_MAX_PAGE); tests use a small capacity so
+    /// eviction/exhaustion really trigger.
+    pub fn new(capacity: usize) -> PageAtlas {
+        let cap = capacity.min(SHADOW_MAX_PAGE).max(1);
+        let mut owner: Vec<i64> = Vec::new();
+        let mut state: Vec<u8> = Vec::new();
+        let mut dirty: Vec<bool> = Vec::new();
+        let mut i = 0usize;
+        while i < cap {
+            owner.push(NO_TILE);
+            state.push(PAGE_FREE);
+            dirty.push(false);
+            i += 1;
+        }
+        PageAtlas {
+            capacity: cap,
+            owner,
+            state,
+            dirty,
+            cache_queue: Vec::new(),
+            frame: 0,
+        }
+    }
+
+    pub fn page_of(&self, tile: u32) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.capacity {
+            if self.owner[i] == tile as i64 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let mut allocated = 0usize;
+        let mut cached = 0usize;
+        let mut free = 0usize;
+        let mut i = 0usize;
+        while i < self.capacity {
+            if self.state[i] == PAGE_ALLOCATED {
+                allocated += 1;
+            } else if self.state[i] == PAGE_CACHED {
+                cached += 1;
+            } else {
+                free += 1;
+            }
+            i += 1;
+        }
+        (allocated, cached, free)
+    }
+
+    fn cache_remove(&mut self, page: usize) {
+        let mut i = 0usize;
+        while i < self.cache_queue.len() {
+            if self.cache_queue[i] == page {
+                self.cache_queue.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// One frame of tile requests. `requested` = tiles tagged
+    /// used this frame (duplicates ignored); `changed` =
+    /// subset whose content moved (dirty even on cache hit).
+    /// Allocated pages not requested demote to cache; cached
+    /// requested pages hit; new tiles take free pages, then
+    /// evict oldest cached; if every page is allocated the
+    /// request fails loudly (counted, no aliasing).
+    pub fn run_frame(
+        &mut self,
+        requested: &[u32],
+        changed: &[u32],
+    ) -> AtlasFrameStats {
+        self.frame += 1;
+        // Dedup requests, keep first-seen order.
+        let mut want: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < requested.len() {
+            let mut seen = false;
+            let mut j = 0usize;
+            while j < want.len() {
+                if want[j] == requested[i] {
+                    seen = true;
+                }
+                j += 1;
+            }
+            if !seen {
+                want.push(requested[i]);
+            }
+            i += 1;
+        }
+        let is_wanted = |tile: i64| -> bool {
+            let mut j = 0usize;
+            while j < want.len() {
+                if want[j] as i64 == tile {
+                    return true;
+                }
+                j += 1;
+            }
+            false
+        };
+        // Demote allocated-but-unused pages into the cache.
+        let mut demoted = 0usize;
+        let mut p = 0usize;
+        while p < self.capacity {
+            if self.state[p] == PAGE_ALLOCATED && !is_wanted(self.owner[p]) {
+                self.state[p] = PAGE_CACHED;
+                self.dirty[p] = false;
+                self.cache_queue.push(p);
+                demoted += 1;
+            }
+            p += 1;
+        }
+        let mut allocated_new = 0usize;
+        let mut cache_hits = 0usize;
+        let mut evictions = 0usize;
+        let mut failed = 0usize;
+        // Claim pass first: requested cached pages become
+        // allocated hits before any eviction, so a new tile
+        // can never evict a page this frame is about to use.
+        let mut w = 0usize;
+        while w < want.len() {
+            if let Some(page) = self.page_of(want[w]) {
+                if self.state[page] == PAGE_CACHED {
+                    self.state[page] = PAGE_ALLOCATED;
+                    self.cache_remove(page);
+                    cache_hits += 1;
+                }
+            }
+            w += 1;
+        }
+        let mut w = 0usize;
+        while w < want.len() {
+            let tile = want[w];
+            match self.page_of(tile) {
+                Some(_) => {}
+                None => {
+                    // Free page first, else evict oldest cached.
+                    let mut page: Option<usize> = None;
+                    let mut q = 0usize;
+                    while q < self.capacity {
+                        if self.state[q] == PAGE_FREE {
+                            page = Some(q);
+                            break;
+                        }
+                        q += 1;
+                    }
+                    if page.is_none() && !self.cache_queue.is_empty() {
+                        let victim = self.cache_queue[0];
+                        self.cache_queue.remove(0);
+                        self.owner[victim] = NO_TILE;
+                        self.state[victim] = PAGE_FREE;
+                        self.dirty[victim] = false;
+                        evictions += 1;
+                        page = Some(victim);
+                    }
+                    match page {
+                        Some(page) => {
+                            self.owner[page] = tile as i64;
+                            self.state[page] = PAGE_ALLOCATED;
+                            self.dirty[page] = true;
+                            allocated_new += 1;
+                        }
+                        None => {
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+            w += 1;
+        }
+        // Content-changed requested tiles are dirty even when
+        // their page was a cache hit.
+        let mut c = 0usize;
+        while c < changed.len() {
+            if let Some(page) = self.page_of(changed[c]) {
+                if self.state[page] == PAGE_ALLOCATED {
+                    self.dirty[page] = true;
+                }
+            }
+            c += 1;
+        }
+        let mut dirty_count = 0usize;
+        let mut p = 0usize;
+        while p < self.capacity {
+            if self.state[p] == PAGE_ALLOCATED && self.dirty[p] {
+                dirty_count += 1;
+            }
+            p += 1;
+        }
+        let (allocated_total, cached_total, free_total) = self.counts();
+        AtlasFrameStats {
+            requested: want.len(),
+            allocated_new,
+            cache_hits,
+            evictions,
+            demoted_to_cache: demoted,
+            dirty: dirty_count,
+            failed,
+            allocated_total,
+            cached_total,
+            free_total,
+        }
+    }
+
+    /// Render pass consumed the dirty set: dirty pages become
+    /// rendered/clean, allocation unchanged.
+    pub fn mark_rendered(&mut self) -> usize {
+        let mut cleared = 0usize;
+        let mut p = 0usize;
+        while p < self.capacity {
+            if self.state[p] == PAGE_ALLOCATED && self.dirty[p] {
+                self.dirty[p] = false;
+                cleared += 1;
+            }
+            p += 1;
+        }
+        cleared
+    }
+
+    /// Dirty pages as atlas coords (x, y, layer), the region
+    /// list a render pass would redraw.
+    pub fn dirty_regions(&self) -> Vec<[u32; 3]> {
+        let mut out: Vec<[u32; 3]> = Vec::new();
+        let mut p = 0usize;
+        while p < self.capacity {
+            if self.state[p] == PAGE_ALLOCATED && self.dirty[p] {
+                if let Some(coords) = page_from_linear(p) {
+                    out.push(coords);
+                }
+            }
+            p += 1;
+        }
+        out
+    }
+
+    /// Invariants: states partition the atlas, owners are
+    /// unique, cache queue holds exactly the cached pages,
+    /// dirty only on allocated pages.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let (allocated, cached, free) = self.counts();
+        if allocated + cached + free != self.capacity {
+            return Err("atlas state partition");
+        }
+        if self.cache_queue.len() != cached {
+            return Err("atlas cache queue length");
+        }
+        let mut p = 0usize;
+        while p < self.capacity {
+            if self.state[p] == PAGE_FREE && self.owner[p] != NO_TILE {
+                return Err("atlas free page owned");
+            }
+            if self.state[p] != PAGE_FREE && self.owner[p] == NO_TILE {
+                return Err("atlas held page unowned");
+            }
+            if self.dirty[p] && self.state[p] != PAGE_ALLOCATED {
+                return Err("atlas dirty non-allocated");
+            }
+            let mut q = p + 1;
+            while q < self.capacity {
+                if self.owner[p] != NO_TILE && self.owner[p] == self.owner[q] {
+                    return Err("atlas page double-owned");
+                }
+                q += 1;
+            }
+            p += 1;
+        }
+        let mut i = 0usize;
+        while i < self.cache_queue.len() {
+            if self.state[self.cache_queue[i]] != PAGE_CACHED {
+                return Err("atlas cache queue state");
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+fn tile_range(start: u32, count: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0u32;
+    while i < count {
+        out.push(start + i);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasExecStats {
+    pub capacity: usize,
+    pub frames: usize,
+    pub total_new: usize,
+    pub total_hits: usize,
+    pub total_evictions: usize,
+    pub total_demoted: usize,
+    pub total_failed: usize,
+    pub last_dirty: usize,
+    pub last_allocated: usize,
+    pub last_cached: usize,
+    pub last_free: usize,
+    pub valid: bool,
+}
+
+/// Deterministic 5-frame scenario over a 64-page atlas:
+/// cold fill 48, slide window (demote + new), jump to a
+/// disjoint set (evictions), slide back (16 cache hits,
+/// 4 of them content-changed, 32 new via eviction), then
+/// over-subscribe 80 > 64 (loud failures, no aliasing).
+/// Each frame renders its dirty set before the next.
+pub fn run_atlas_exec() -> AtlasExecStats {
+    let mut atlas = PageAtlas::new(64);
+    let mut total_new = 0usize;
+    let mut total_hits = 0usize;
+    let mut total_evictions = 0usize;
+    let mut total_demoted = 0usize;
+    let mut total_failed = 0usize;
+    let mut last = AtlasFrameStats {
+        requested: 0,
+        allocated_new: 0,
+        cache_hits: 0,
+        evictions: 0,
+        demoted_to_cache: 0,
+        dirty: 0,
+        failed: 0,
+        allocated_total: 0,
+        cached_total: 0,
+        free_total: 64,
+    };
+    let frames: [(u32, u32); 5] = [(0, 48), (16, 48), (64, 48), (16, 48), (0, 80)];
+    let mut f = 0usize;
+    while f < frames.len() {
+        let want = tile_range(frames[f].0, frames[f].1);
+        let changed: Vec<u32> = if f == 3 {
+            tile_range(48, 4)
+        } else {
+            Vec::new()
+        };
+        last = atlas.run_frame(&want, &changed);
+        total_new += last.allocated_new;
+        total_hits += last.cache_hits;
+        total_evictions += last.evictions;
+        total_demoted += last.demoted_to_cache;
+        total_failed += last.failed;
+        atlas.mark_rendered();
+        f += 1;
+    }
+    AtlasExecStats {
+        capacity: atlas.capacity,
+        frames: atlas.frame,
+        total_new,
+        total_hits,
+        total_evictions,
+        total_demoted,
+        total_failed,
+        last_dirty: last.dirty,
+        last_allocated: last.allocated_total,
+        last_cached: last.cached_total,
+        last_free: last.free_total,
+        valid: atlas.validate().is_ok(),
+    }
+}

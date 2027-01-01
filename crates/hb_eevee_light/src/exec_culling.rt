@@ -1,0 +1,375 @@
+// CPU execution face of EEVEE tiled + Z-bin light culling
+// (eevee branch line 3, execution round). The four compute
+// phases stay GPU-blocked upstream-style (lib.rt loud
+// blocked); here the same buffers are really built and
+// consumed on CPU over a deterministic synthetic scene, and
+// the iterator result is brute-force checked against 3D
+// influence-sphere truth: a fragment sample that a visible
+// local light truly reaches must appear in that fragment's
+// tile-bitmap ∩ zbin-range candidate set (no leaked light).
+// Semantics reimplemented from the data plane in culling.rt
+// (GPL reference read-only, no code copied). No IO here;
+// probe lines / PPM live in main.rt + probe.ml.
+
+use crate::culling::{
+    build_tile_bitmap, build_zbins, iterator_range, plan_tiles,
+    select_visible, set_view, sort_visible, zbin_mask, CullItem,
+    LightCullingData,
+};
+use crate::light::LightType;
+
+pub const EXEC_VIEW_W: usize = 854;
+pub const EXEC_VIEW_H: usize = 480;
+pub const EXEC_LOCALS: usize = 512;
+pub const EXEC_SUNS: usize = 2;
+pub const EXEC_NEAR_Z: f64 = -0.1;
+pub const EXEC_FAR_Z: f64 = -100.1;
+/// Pinhole focal in pixels (vertical fov ~53 deg at 480p).
+pub const EXEC_FOCAL: f64 = 480.0;
+
+/// One synthetic local light in view space (camera at the
+/// origin looking down -Z, upstream sign convention).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExecLight {
+    pub pos: [f64; 3],
+    pub radius: f64,
+    pub light_type: LightType,
+    pub pyramid_visible: bool,
+}
+
+fn lcg(state: &mut u64) -> f64 {
+    // Deterministic Knuth MMIX LCG, top 53 bits -> [0,1).
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ((*state >> 11) as f64) / 9007199254740992.0
+}
+
+/// Synthetic scene: 512 locals scattered through the frustum
+/// (x/y spread grows with depth), radii 1.5..7, omni/spot/
+/// rect mix. Planted culling cases: every 16th light sits
+/// beyond the far plane, every 32nd (offset 8) has zero
+/// influence, every 64th (offset 24) is a spot whose pyramid
+/// misses the view (placed far off-axis, so sphere truth
+/// agrees it reaches no fragment). Suns bypass culling.
+pub fn synthetic_scene() -> Vec<ExecLight> {
+    let mut out: Vec<ExecLight> = Vec::new();
+    let mut state: u64 = 0x5eed_ee7e_1234_5678;
+    let mut i = 0usize;
+    while i < EXEC_LOCALS {
+        let depth = 5.0 + lcg(&mut state) * 85.0;
+        let mut pos = [
+            (lcg(&mut state) * 2.0 - 1.0) * 0.75 * depth,
+            (lcg(&mut state) * 2.0 - 1.0) * 0.45 * depth,
+            -depth,
+        ];
+        let mut radius = 1.5 + lcg(&mut state) * 5.5;
+        let mut light_type = LightType::OmniSphere;
+        if i % 5 == 3 {
+            light_type = LightType::SpotSphere;
+        } else if i % 7 == 5 {
+            light_type = LightType::Rect;
+        }
+        let mut pyramid_visible = true;
+        if i % 16 == 0 {
+            pos[2] = -150.0;
+        }
+        if i % 32 == 8 {
+            radius = 0.0;
+        }
+        if i % 64 == 24 {
+            light_type = LightType::SpotSphere;
+            pyramid_visible = false;
+            pos = [300.0, 0.0, -20.0];
+            radius = 3.0;
+        }
+        out.push(ExecLight {
+            pos,
+            radius,
+            light_type,
+            pyramid_visible,
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Conservative screen disc of the influence sphere: the
+/// projected centre plus a radius covering the sphere
+/// silhouette under the pinhole model (angular radius
+/// asin(r/d), magnified by the off-axis sec^2 factor, 10%
+/// + 2px slack). This is the CPU stand-in for the upstream
+/// per-tile frustum/cone test; conservativeness is what the
+/// brute-force no-leak check below actually verifies.
+pub fn screen_disc(light: &ExecLight) -> ([f64; 2], f64) {
+    let cx = EXEC_VIEW_W as f64 / 2.0;
+    let cy = EXEC_VIEW_H as f64 / 2.0;
+    let depth = (-light.pos[2]).max(0.1);
+    let center = [
+        cx + light.pos[0] / depth * EXEC_FOCAL,
+        cy - light.pos[1] / depth * EXEC_FOCAL,
+    ];
+    let d2 = light.pos[0] * light.pos[0]
+        + light.pos[1] * light.pos[1]
+        + light.pos[2] * light.pos[2];
+    let d = d2.sqrt();
+    if d <= light.radius {
+        return (center, 4096.0);
+    }
+    let tan_ang = light.radius / (d2 - light.radius * light.radius).sqrt();
+    let ox = (center[0] - cx) / EXEC_FOCAL;
+    let oy = (center[1] - cy) / EXEC_FOCAL;
+    let radius = EXEC_FOCAL * tan_ang * (1.0 + ox * ox + oy * oy) * 1.1 + 2.0;
+    (center, radius)
+}
+
+pub fn to_cull_item(index: usize, light: &ExecLight) -> CullItem {
+    let (center, screen_radius) = screen_disc(light);
+    CullItem {
+        source_index: index as u32,
+        light_type: light.light_type,
+        z_dist: light.pos[2],
+        influence_radius: light.radius,
+        screen_center: center,
+        screen_radius,
+        pyramid_visible: light.pyramid_visible,
+    }
+}
+
+/// Per-tile light list (source indices) read back out of the
+/// tile bitmap words, in sorted-buffer order.
+pub fn tile_light_list(
+    bitmap: &[u32],
+    sorted_source: &[u32],
+    tile_word_len: usize,
+    tile_x_len: usize,
+    tx: usize,
+    ty: usize,
+) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let base = (ty * tile_x_len + tx) * tile_word_len;
+    let mut l = 0usize;
+    while l < sorted_source.len() {
+        if bitmap[base + l / 32] & (1u32 << ((l % 32) as u32)) != 0 {
+            out.push(sorted_source[l]);
+        }
+        l += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CullingExecStats {
+    pub locals: usize,
+    pub suns: usize,
+    pub visible: usize,
+    pub culled_select: usize,
+    pub tile_size: usize,
+    pub tile_x_len: usize,
+    pub tile_y_len: usize,
+    pub tile_word_len: usize,
+    pub tiles: usize,
+    pub empty_tiles: usize,
+    pub max_tile_list: usize,
+    pub avg_tile_list: f64,
+    pub samples: usize,
+    pub leaks: usize,
+    pub avg_candidates: f64,
+    pub avg_true: f64,
+    pub max_candidates: usize,
+    /// 1 - avg_candidates/visible: share of the visible set
+    /// the 2.5D iterator removes per fragment sample.
+    pub culling_rate: f64,
+}
+
+/// Run select -> sort -> zbin -> tile -> iterator over the
+/// synthetic scene and brute-force every fragment sample
+/// (pixel grid x geometric depth ladder) against 3D sphere
+/// truth. Deterministic; no IO.
+pub fn run_culling_exec() -> CullingExecStats {
+    let scene = synthetic_scene();
+    let items_all: Vec<CullItem> = {
+        let mut v: Vec<CullItem> = Vec::new();
+        let mut i = 0usize;
+        while i < scene.len() {
+            v.push(to_cull_item(i, &scene[i]));
+            i += 1;
+        }
+        v
+    };
+    // Select phase.
+    let mut visible_items: Vec<CullItem> = Vec::new();
+    let mut i = 0usize;
+    while i < items_all.len() {
+        if select_visible(&items_all[i], EXEC_NEAR_Z, EXEC_FAR_Z) {
+            visible_items.push(items_all[i]);
+        }
+        i += 1;
+    }
+    // Sort phase (source indices in Z order), then rebuild
+    // the sorted item array the zbin/tile phases consume.
+    let sorted_source = sort_visible(&visible_items);
+    let mut sorted_items: Vec<CullItem> = Vec::new();
+    let mut s = 0usize;
+    while s < sorted_source.len() {
+        sorted_items.push(items_all[sorted_source[s] as usize]);
+        s += 1;
+    }
+    // Host planning + view (suns counted in the word budget,
+    // as upstream; they bypass the bitmap itself).
+    let total_lights = EXEC_LOCALS + EXEC_SUNS;
+    let (tile_size, tile_x_len, tile_y_len, word_per_tile, _) =
+        plan_tiles(total_lights, [EXEC_VIEW_W, EXEC_VIEW_H]);
+    let mut data = LightCullingData::zero();
+    data.tile_size = tile_size as f64;
+    data.tile_x_len = tile_x_len as u32;
+    data.tile_y_len = tile_y_len as u32;
+    data.tile_word_len = word_per_tile as u32;
+    data.local_lights_len = EXEC_LOCALS as u32;
+    data.sun_lights_len = EXEC_SUNS as u32;
+    data.visible_count = sorted_items.len() as u32;
+    set_view(
+        &mut data,
+        EXEC_NEAR_Z,
+        EXEC_FAR_Z,
+        [EXEC_VIEW_W as f64, EXEC_VIEW_H as f64],
+        false,
+    );
+    // Z-bin + tile phases.
+    let zbins = build_zbins(&sorted_items, data.zbin_scale, data.zbin_bias);
+    let bitmap = build_tile_bitmap(
+        &sorted_items,
+        data.tile_size,
+        tile_x_len,
+        tile_y_len,
+        word_per_tile,
+    );
+    // Per-tile lists: empties, max, average.
+    let tiles = tile_x_len * tile_y_len;
+    let mut empty_tiles = 0usize;
+    let mut max_tile_list = 0usize;
+    let mut tile_list_total = 0usize;
+    let mut ty = 0usize;
+    while ty < tile_y_len {
+        let mut tx = 0usize;
+        while tx < tile_x_len {
+            let list = tile_light_list(
+                &bitmap,
+                &sorted_source,
+                word_per_tile,
+                tile_x_len,
+                tx,
+                ty,
+            );
+            if list.is_empty() {
+                empty_tiles += 1;
+            }
+            if list.len() > max_tile_list {
+                max_tile_list = list.len();
+            }
+            tile_list_total += list.len();
+            tx += 1;
+        }
+        ty += 1;
+    }
+    // Iterator vs brute force. Fragment point from pixel +
+    // depth under the same pinhole model as screen_disc.
+    let cx = EXEC_VIEW_W as f64 / 2.0;
+    let cy = EXEC_VIEW_H as f64 / 2.0;
+    let mut samples = 0usize;
+    let mut leaks = 0usize;
+    let mut cand_total = 0usize;
+    let mut true_total = 0usize;
+    let mut max_candidates = 0usize;
+    let mut py = 8usize;
+    while py < EXEC_VIEW_H {
+        let mut px = 8usize;
+        while px < EXEC_VIEW_W {
+            let mut di = 0usize;
+            while di < 24 {
+                // Geometric depth ladder 1.0 .. ~95.
+                let depth = (95.0f64).powf(di as f64 / 23.0);
+                let frag = [
+                    (px as f64 - cx) / EXEC_FOCAL * depth,
+                    -(py as f64 - cy) / EXEC_FOCAL * depth,
+                    -depth,
+                ];
+                let (word_offset, range_min, range_max) = iterator_range(
+                    &data,
+                    &zbins,
+                    [px as f64, py as f64],
+                    -depth,
+                );
+                let mut cand = 0usize;
+                if range_min <= range_max {
+                    let mut w = 0usize;
+                    while w < word_per_tile {
+                        let word = bitmap[word_offset + w]
+                            & zbin_mask(w as u32, range_min, range_max);
+                        let mut b = 0usize;
+                        while b < 32 {
+                            if word & (1u32 << (b as u32)) != 0 {
+                                cand += 1;
+                            }
+                            b += 1;
+                        }
+                        w += 1;
+                    }
+                }
+                // Brute truth over visible locals; a true light
+                // outside the candidate set is a leak.
+                let mut l = 0usize;
+                while l < sorted_items.len() {
+                    let light = scene[sorted_source[l] as usize];
+                    let dx = frag[0] - light.pos[0];
+                    let dy = frag[1] - light.pos[1];
+                    let dz = frag[2] - light.pos[2];
+                    if dx * dx + dy * dy + dz * dz
+                        <= light.radius * light.radius
+                    {
+                        true_total += 1;
+                        let in_range = (l as u32) >= range_min
+                            && (l as u32) <= range_max;
+                        let in_tile = bitmap[word_offset + l / 32]
+                            & (1u32 << ((l % 32) as u32))
+                            != 0;
+                        if !in_range || !in_tile {
+                            leaks += 1;
+                        }
+                    }
+                    l += 1;
+                }
+                cand_total += cand;
+                if cand > max_candidates {
+                    max_candidates = cand;
+                }
+                samples += 1;
+                di += 1;
+            }
+            px += 16;
+        }
+        py += 16;
+    }
+    let visible = sorted_items.len();
+    let avg_candidates = cand_total as f64 / samples as f64;
+    CullingExecStats {
+        locals: EXEC_LOCALS,
+        suns: EXEC_SUNS,
+        visible,
+        culled_select: EXEC_LOCALS - visible,
+        tile_size,
+        tile_x_len,
+        tile_y_len,
+        tile_word_len: word_per_tile,
+        tiles,
+        empty_tiles,
+        max_tile_list,
+        avg_tile_list: tile_list_total as f64 / tiles as f64,
+        samples,
+        leaks,
+        avg_candidates,
+        avg_true: true_total as f64 / samples as f64,
+        max_candidates,
+        culling_rate: 1.0 - avg_candidates / visible as f64,
+    }
+}

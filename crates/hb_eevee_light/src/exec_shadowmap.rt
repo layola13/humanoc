@@ -1,0 +1,311 @@
+// CPU shadow-map raster execution (eevee branch line 3,
+// execution round): an orthographic depth map is really
+// rasterized from occluder triangles (box + pyramid), then
+// a ground receiver image is shaded by sampling that map,
+// producing PPM bytes + pixel statistics. This is the CPU
+// stand-in for one virtual-shadow page render + sampling;
+// GPU page rendering / PCF / jitter stay loud blocked
+// (lib.rt). bob traced remains the only acceptance truth;
+// this image never enters preview/ or the similarity
+// ledger. Semantics reimplemented, no GPL code, no IO here
+// (main.rt writes the PPM).
+
+pub const SHADOW_RES: usize = 256;
+pub const IMAGE_W: usize = 320;
+pub const IMAGE_H: usize = 240;
+/// Orthographic half-extent of the shadow frustum (world).
+pub const SHADOW_HALF: f64 = 11.0;
+/// Ground receiver extent: x in [-10,10], z in [-7.5,7.5].
+pub const GROUND_HALF_X: f64 = 10.0;
+pub const GROUND_HALF_Z: f64 = 7.5;
+pub const DEPTH_BIAS: f64 = 0.06;
+
+/// Direction from the scene toward the light (unnormalized
+/// input is normalized by light_dir()).
+pub fn light_dir() -> [f64; 3] {
+    let v: [f64; 3] = [-0.5, 1.0, -0.35];
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Shadow camera basis (u, v, light_dir).
+pub fn shadow_basis() -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let l = light_dir();
+    let u = normalize(cross([0.0, 1.0, 0.0], l));
+    let v = cross(l, u);
+    (u, v, l)
+}
+
+/// Occluder triangles: a 4x5x4 box centred at (-1,2.5,0)
+/// (sitting on the ground) and a pyramid at (4.5,0,2.5)
+/// with 3x3 base, apex height 4.5.
+pub fn occluder_triangles() -> Vec<[[f64; 3]; 3]> {
+    let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
+    // Box corners: x in [-3,1], y in [0,5], z in [-2,2].
+    let c: [[f64; 3]; 8] = [
+        [-3.0, 0.0, -2.0],
+        [1.0, 0.0, -2.0],
+        [1.0, 0.0, 2.0],
+        [-3.0, 0.0, 2.0],
+        [-3.0, 5.0, -2.0],
+        [1.0, 5.0, -2.0],
+        [1.0, 5.0, 2.0],
+        [-3.0, 5.0, 2.0],
+    ];
+    let faces: [[usize; 4]; 6] = [
+        [4, 5, 6, 7],
+        [0, 3, 2, 1],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [1, 2, 6, 5],
+        [3, 0, 4, 7],
+    ];
+    let mut f = 0usize;
+    while f < 6 {
+        let q = faces[f];
+        tris.push([c[q[0]], c[q[1]], c[q[2]]]);
+        tris.push([c[q[0]], c[q[2]], c[q[3]]]);
+        f += 1;
+    }
+    // Pyramid: base corners + apex.
+    let b: [[f64; 3]; 4] = [
+        [3.0, 0.0, 1.0],
+        [6.0, 0.0, 1.0],
+        [6.0, 0.0, 4.0],
+        [3.0, 0.0, 4.0],
+    ];
+    let apex = [4.5, 4.5, 2.5];
+    let mut i = 0usize;
+    while i < 4 {
+        tris.push([b[i], b[(i + 1) % 4], apex]);
+        i += 1;
+    }
+    tris.push([b[0], b[2], b[1]]);
+    tris.push([b[0], b[3], b[2]]);
+    tris
+}
+
+/// Rasterize occluders into the depth map. Depth stored is
+/// dot(p, light_dir): larger = closer to the light. Empty
+/// texels keep -inf sentinel (f64::MIN / 4).
+pub fn render_shadow_map() -> Vec<f64> {
+    let (u, v, l) = shadow_basis();
+    let mut depth: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < SHADOW_RES * SHADOW_RES {
+        depth.push(-1.0e30);
+        i += 1;
+    }
+    let tris = occluder_triangles();
+    let scale = SHADOW_RES as f64 / (2.0 * SHADOW_HALF);
+    let mut t = 0usize;
+    while t < tris.len() {
+        // Project triangle to shadow texel space.
+        let mut sx = [0.0f64; 3];
+        let mut sy = [0.0f64; 3];
+        let mut sd = [0.0f64; 3];
+        let mut k = 0usize;
+        while k < 3 {
+            let p = tris[t][k];
+            sx[k] = (dot(p, u) + SHADOW_HALF) * scale;
+            sy[k] = (dot(p, v) + SHADOW_HALF) * scale;
+            sd[k] = dot(p, l);
+            k += 1;
+        }
+        let min_x = sx[0].min(sx[1]).min(sx[2]).floor().max(0.0) as usize;
+        let max_x = sx[0]
+            .max(sx[1])
+            .max(sx[2])
+            .ceil()
+            .min((SHADOW_RES - 1) as f64) as usize;
+        let min_y = sy[0].min(sy[1]).min(sy[2]).floor().max(0.0) as usize;
+        let max_y = sy[0]
+            .max(sy[1])
+            .max(sy[2])
+            .ceil()
+            .min((SHADOW_RES - 1) as f64) as usize;
+        let denom = (sy[1] - sy[2]) * (sx[0] - sx[2])
+            + (sx[2] - sx[1]) * (sy[0] - sy[2]);
+        if denom.abs() > 1e-12 {
+            let mut y = min_y;
+            while y <= max_y {
+                let mut x = min_x;
+                while x <= max_x {
+                    let px = x as f64 + 0.5;
+                    let py = y as f64 + 0.5;
+                    let w0 = ((sy[1] - sy[2]) * (px - sx[2])
+                        + (sx[2] - sx[1]) * (py - sy[2]))
+                        / denom;
+                    let w1 = ((sy[2] - sy[0]) * (px - sx[2])
+                        + (sx[0] - sx[2]) * (py - sy[2]))
+                        / denom;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let d = w0 * sd[0] + w1 * sd[1] + w2 * sd[2];
+                        let idx = y * SHADOW_RES + x;
+                        if d > depth[idx] {
+                            depth[idx] = d;
+                        }
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+        }
+        t += 1;
+    }
+    depth
+}
+
+/// Is a ground point shadowed? Single tap + depth bias
+/// (PCF/jitter are the blocked GPU sampling face).
+pub fn is_shadowed(depth: &[f64], p: [f64; 3]) -> bool {
+    let (u, v, l) = shadow_basis();
+    let scale = SHADOW_RES as f64 / (2.0 * SHADOW_HALF);
+    let tx = ((dot(p, u) + SHADOW_HALF) * scale) as i32;
+    let ty = ((dot(p, v) + SHADOW_HALF) * scale) as i32;
+    if tx < 0 || ty < 0 || tx >= SHADOW_RES as i32 || ty >= SHADOW_RES as i32 {
+        return false;
+    }
+    let stored = depth[ty as usize * SHADOW_RES + tx as usize];
+    dot(p, l) + DEPTH_BIAS < stored
+}
+
+fn in_footprint(x: f64, z: f64) -> bool {
+    (x >= -3.0 && x <= 1.0 && z >= -2.0 && z <= 2.0)
+        || (x >= 3.0 && x <= 6.0 && z >= 1.0 && z <= 4.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowExecStats {
+    pub shadow_res: usize,
+    pub depth_filled_texels: usize,
+    pub image_w: usize,
+    pub image_h: usize,
+    pub lit_px: usize,
+    pub shadow_px: usize,
+    pub footprint_px: usize,
+    pub shadow_centroid: [f64; 2],
+    pub footprint_centroid: [f64; 2],
+    /// Dot of (shadow - footprint centroid) with the expected
+    /// shadow throw direction (-light_xz): must be > 0.
+    pub throw_alignment: f64,
+}
+
+/// Render the receiver image (top view of the ground):
+/// checkerboard ground, lit warm / shadow cool-dark,
+/// occluder footprints drawn solid. Returns PPM (P6) bytes
+/// plus pixel statistics.
+pub fn render_receiver_ppm() -> (Vec<u8>, ShadowExecStats) {
+    let depth = render_shadow_map();
+    let mut filled = 0usize;
+    let mut i = 0usize;
+    while i < depth.len() {
+        if depth[i] > -1.0e29 {
+            filled += 1;
+        }
+        i += 1;
+    }
+    let header = format!("P6\n{} {}\n255\n", IMAGE_W, IMAGE_H);
+    let mut ppm: Vec<u8> = Vec::new();
+    let hb = header.as_bytes();
+    let mut h = 0usize;
+    while h < hb.len() {
+        ppm.push(hb[h]);
+        h += 1;
+    }
+    let mut lit_px = 0usize;
+    let mut shadow_px = 0usize;
+    let mut footprint_px = 0usize;
+    let mut shadow_sum = [0.0f64, 0.0f64];
+    let mut footprint_sum = [0.0f64, 0.0f64];
+    let mut py = 0usize;
+    while py < IMAGE_H {
+        let mut px = 0usize;
+        while px < IMAGE_W {
+            let x = -GROUND_HALF_X
+                + (px as f64 + 0.5) / IMAGE_W as f64 * 2.0 * GROUND_HALF_X;
+            // Image top = far z (+), bottom = near z (-).
+            let z = GROUND_HALF_Z
+                - (py as f64 + 0.5) / IMAGE_H as f64 * 2.0 * GROUND_HALF_Z;
+            let checker = (((x + 10.0).floor() as i32)
+                + ((z + 7.5).floor() as i32))
+                % 2
+                == 0;
+            let rgb: [u8; 3] = if in_footprint(x, z) {
+                footprint_px += 1;
+                footprint_sum[0] += x;
+                footprint_sum[1] += z;
+                [176, 84, 52]
+            } else if is_shadowed(&depth, [x, 0.0, z]) {
+                shadow_px += 1;
+                shadow_sum[0] += x;
+                shadow_sum[1] += z;
+                if checker {
+                    [52, 58, 84]
+                } else {
+                    [40, 46, 68]
+                }
+            } else {
+                lit_px += 1;
+                if checker {
+                    [232, 214, 170]
+                } else {
+                    [204, 184, 138]
+                }
+            };
+            ppm.push(rgb[0]);
+            ppm.push(rgb[1]);
+            ppm.push(rgb[2]);
+            px += 1;
+        }
+        py += 1;
+    }
+    let shadow_centroid = [
+        shadow_sum[0] / shadow_px.max(1) as f64,
+        shadow_sum[1] / shadow_px.max(1) as f64,
+    ];
+    let footprint_centroid = [
+        footprint_sum[0] / footprint_px.max(1) as f64,
+        footprint_sum[1] / footprint_px.max(1) as f64,
+    ];
+    let l = light_dir();
+    let throw = [
+        shadow_centroid[0] - footprint_centroid[0],
+        shadow_centroid[1] - footprint_centroid[1],
+    ];
+    // Expected throw: away from the light's xz heading.
+    let throw_alignment = throw[0] * (-l[0]) + throw[1] * (-l[2]);
+    (
+        ppm,
+        ShadowExecStats {
+            shadow_res: SHADOW_RES,
+            depth_filled_texels: filled,
+            image_w: IMAGE_W,
+            image_h: IMAGE_H,
+            lit_px,
+            shadow_px,
+            footprint_px,
+            shadow_centroid,
+            footprint_centroid,
+            throw_alignment,
+        },
+    )
+}
