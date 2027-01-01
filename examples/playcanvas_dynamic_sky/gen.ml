@@ -476,6 +476,73 @@ let webp_to_png file =
 (* ---- geometry in glTF Y-up coords (bob: x,-z,y) ---- *)
 let pi = 4. *. atan 1.
 
+
+(* bob does not sample glTF baseColorTexture on parts
+   (probed 2027-01-01: island palm renders white,
+   laboratory Wall white over dark texture, red
+   baseColorFactor probe pure red). Same compensation
+   as ambient-occlusion/anti-aliasing: baseColorFactor
+   = sampled mean of the true texture (ffmpeg 1x1). *)
+let mean_tint file =
+  let d = read_bin file in
+  if String.sub d 0 4 <> "glTF" then fail "%s not GLB" file;
+  let jl = u32 d 12 in
+  let root = parse_json (String.sub d 20 jl) in
+  let bl = u32 d (20 + jl) in
+  let bin = String.sub d (20 + jl + 8) bl in
+  let views = as_arr (field root "bufferViews") in
+  let images = as_arr (field root "images") in
+  let textures = as_arr (field root "textures") in
+  let tinted = ref 0 in
+  let materials =
+    List.map (fun m ->
+      let pbr = field m "pbrMetallicRoughness" in
+      let tex = field pbr "baseColorTexture" in
+      if pbr = Null || tex = Null then m
+      else begin
+        incr tinted;
+        let source =
+          as_int (field
+                    (List.nth textures
+                       (as_int (field tex "index"))) "source") in
+        let image = List.nth images source in
+        let view =
+          List.nth views (as_int (field image "bufferView")) in
+        let off = as_int (field view "byteOffset") in
+        let len = as_int (field view "byteLength") in
+        let tmp = Printf.sprintf "island_mean%d.png" source in
+        let raw = Printf.sprintf "island_mean%d.rgb" source in
+        write_bin tmp (String.sub bin off len);
+        let code = Sys.command
+            (Printf.sprintf
+               "ffmpeg -y -loglevel error -i %s -vf scale=1:1 \
+                -f rawvideo -pix_fmt rgb24 %s"
+               (Filename.quote tmp) (Filename.quote raw)) in
+        if code <> 0 then
+          fail "ffmpeg mean sample failed (%d) for %s" code tmp;
+        let data = read_bin raw in
+        (try Sys.remove tmp with _ -> ());
+        (try Sys.remove raw with _ -> ());
+        if String.length data < 3 then
+          fail "mean sample %s truncated" raw;
+        let f i = float (Char.code data.[i]) /. 255. in
+        set_field "pbrMetallicRoughness"
+          (set_field "baseColorFactor"
+             (Arr [Num (f 0); Num (f 1); Num (f 2); Num 1.])
+             pbr) m
+      end)
+      (as_arr (field root "materials")) in
+  if !tinted = 0 then
+    fail "%s: no materials tinted (asset drift?)" file;
+  let root = set_field "materials" (Arr materials) root in
+  let jbuf = Buffer.create 65536 in
+  json_to_string jbuf root;
+  let binout = Buffer.create bl in
+  Buffer.add_string binout bin;
+  write_glb file (Buffer.contents jbuf) binout;
+  Printf.printf
+    "playcanvas_dynamic_sky: %s mean-tint factor on %d \
+     materials (bob texture unapplied)\n%!" file !tinted
 let disc name (cx, cy, cz) radius rings sectors tile material =
   let pos = ref [] and nor = ref [] and uv = ref []
   and idx = ref [] in
@@ -612,10 +679,12 @@ let () =
   let hb_cli = hb_cli () in
   draco_transcode hb_cli None "island_baked.glb";
   webp_to_png "island_baked.glb";
+  mean_tint "island_baked.glb";
   draco_transcode hb_cli
     (Some "tx=15.5,ty=-0.59,tz=-10.9,ry=140")
     "island2_baked.glb";
   webp_to_png "island2_baked.glb";
+  mean_tint "island2_baked.glb";
   let caustics = read_bin "caustics.jpg" in
   let normal = read_bin "normal-map.png" in
   (* sunset gradient, horizon warm to zenith blue *)
