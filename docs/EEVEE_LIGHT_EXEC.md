@@ -1337,6 +1337,75 @@ loud blocked）；LTC 居中 max ratio
 规模）未定论，segment 形态绕开并
 登记，不冒充根因已明。
 
+## 22. LTC c 轴收窄（本轮，s33）
+
+**诊断**：基线复现 s32（CPU mean
+0.2755 bright 14.91% dark 16.60%
+bottom 0.1396/64.86% vs bob traced
+0.2761/15.05/16.98/0.1272/60.60%，
+selftest 53，leaks 0）。居中 audit
+max ratio 1.92 为小 rect、roughness
+1.0/ndv 0.1（quadrature 0.0162），
+min 0.554 为大 rect 掠射角：拟合
+c/a0 展宽式（1+0.9(1−1.2α)v/(v+0.18)，
+α 钳 0.6 时仍 1.21×）外推过拟合域
+（roughness ≤0.65），真瓣在高粗糙掠射
+沿方位横向收窄。收敛 quadrature
+离线诊断（居中 189 例 + offset rect，
+quad>0.1 共 225 例 / quad>0.01 共
+413 例；基线居中 RMS 0.1499/max
+1.923/min 0.554 逐数复现）：tail-amp
+加大、amp 延伸加强、fres 门、b/d
+平移变体全部居中与 offset 互换、
+拒绝登记；c 收窄（roughness 1.0/
+ndv 0.1 时 ×0.65，门控
+clamp((roughness−0.65)/0.35)·
+clamp((0.45−ndv)/0.35)，roughness
+≤0.65 帧接收面逐位不动）叠加 horizon
+a 轴系数 0.5→0.65，全部子集同向
+改善，非居中过拟合。GPL 一行未抄。
+
+**机制**（`ltc.rt` ltc_params 新参
+c_narrow + GLSL ltcMinv 镜像
+uEnvA2ZZ.w，CPU/GPU 同形；
+c_narrow 0 = s32 精确形态）：居中
+log-ratio RMS 0.1499→0.1396、max
+1.9227→1.5448、min 0.5539→0.5739；
+offset RMS quad>0.1 0.1902→0.1885、
+quad>0.01 0.2559→0.2539（min
+0.355→0.370）。audit 加第 5 臂
+（rms4/max4/min4），selftest/probe
+门同步收紧。validation specular max
+rel err 0.0928、streak 11.9163 vs
+quadrature 11.8200 不变。
+
+**实测（SwiftShader 软件 Vulkan 非真
+GPU，854×480，帧 build/ only，bob
+traced 唯一验收）**：factorial
+s33_base 与 s33_c1 逐数相同（mean
+0.2755 bright 0.1491 dark 0.1660
+bottom 0.1396 bottom_dark 0.6486，
+src_max 3.8740、bloom added 0.0186
+未削）——门控在帧接收面粗糙度之上，
+帧中性如实登记，本节收益在 LTC
+高粗糙掠射域。完整 probe 99 ok
+exit 0（selftest 53），GPU 帧 mean
+0.2754 bright 14.94% dark 16.66%
+bottom 0.1396/64.85% vs bob 上表，
+bloom added 0.0183 未削，leaks 0。
+负向探针：c_narrow 0 精确旧形、
+roughness 0.65/ndv 0.95 处 c 逐位
+不变（selftest 内）、坏 ICD BLOCKED
+exit 3、welcome 帧 mtime 不变。
+
+残余：bottom-dark +4.25pp / bottom
+mean +0.0124 不变（planar/envAtlas
+其他线 loud blocked）；居中 max
+1.54（roughness 0.65/ndv 0.1 软箱
+rect）、offset 远尾 min ~0.37
+（quad>0.01 子集）；dark −0.32pp；
+真 GPU 未验。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
