@@ -719,6 +719,63 @@ envAtlas/GPU compositor glare 仍 loud blocked；
 eevee 帧只落 build/，不进 preview/台账，bob traced
 唯一验收。
 
+## bloom 眩光 PSF 八度权重（线1，2027-01-01）
+
+welcome halo 7.26% vs bob traced 6.19% 过冲、bright
+12.02% vs 14.95% 缺、car R 69.7 vs 63.6 回退的共同
+根因：bloom 金字塔层权重是居中于声明半径（welcome
+28px）的 log-normal 钟形，53% 辉光能量落在 32/64px
+层、2px 层仅 1%——等效 PSF 在源外 ~28px 处成环峰，
+真实眩光核单调衰减不存在环峰；远场倾倒抬 halo 带、
+近场环带缺光压 bright 带。真修（`compose_bloom.rt`
+bloom_level_weights，公开眩光模型自有形式，Eevee
+GPL 一行不抄）：CIE 式 1/r^2 尾 PSF
+L(r)~1/(r^2+core^2)（core=2px 最细层），每层权重 =
+其八度环带 [s/√2,s√2] 内 PSF 能量
+0.5·ln((hi²+core²)/(lo²+core²))，截断于声明 halo
+reach 2·radius；权重和 1，常数场/冲激总能量不变，
+只改空间分布。重分配守恒 factorial 如实登记：
+旧 cap1.35 下 PSF 近场辉光被源衰减咬掉三成
+（mean_added G 0.028->0.018、bright 10.31%、mean G
+缺口 -2.4->-6.6）；显示域加权守恒
+Σatt·glow/Σatt²·glow scale1.272 掉得更多
+（0.0173）——眩光守恒的是辐射能量、显示扩张是
+真实的，源衰减是合成中心权重修正不是能量汇；
+定版线性守恒 Σglow/Σatt·glow + 守卫 cap2.0
+（att·cap≤1 于环带 lum0.35，退化全饱和场守卫）。
+extent 3·radius 格 mean G/bright 回升但 halo
+7.57% 过冲更重、MAE 更差，不取。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非真
+GPU，854x480，8 samples，同树基线复测逐数复现
+d1b4986，selftest core 205->206：PSF 近场权重/
+无层主导/尾部滚降/小半径粗层精确零负向探针；
+坏 ICD exit3 loud BLOCKED 不产帧）：welcome mean
+(73.0,69.0,62.4)->(71.6,67.1,60.6) vs bob
+(70.4,71.4,60.1)，R/B 收、G 缺口 -2.4->-4.3
+回退登记；halo 7.26%->6.15%（6.19）过冲闭合、
+dark 27.07%->28.72%（28.29）收，bright
+12.02%->11.41%（14.95）、core 6.43%->6.77%
+（4.69）回退登记；bloom bright_px28537
+halo_px74352->54730 mean_added
+(0.02261,0.02806,0.02618)->(0.02220,0.02716,
+0.02534) scale2.000 present，reflect 39379
+gain0.75 present 未削。car mean (69.7,50.6,41.1)
+->(65.1,48.3,39.6) vs bob (63.6,50.8,40.3)：
+R 回退闭合、core 1.06%->2.01%（2.63）、dark
+51.03%->57.45%（62.21）、bright 12.60%->
+12.88%（15.81）收，G/halo 回退登记；bloom/
+reflect present。compose selftests core206
+light49 deferred58 material94 probe105
+volume189 post190 shader86 全绿（兄弟线计数
+随其提交浮动，归因不独占），GPU/CPU exact
+100%、max_byte_diff1。残余：welcome G/bright/
+core 缺口未闭（面板位置、env L1 单 lobe、
+bounce 一次解析），car 反射 zone/dark，LTC/
+逐样本软阴影/真 GGX lobe/envAtlas/GPU
+compositor glare 仍 loud blocked；eevee 帧只落
+build/，不进 preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/

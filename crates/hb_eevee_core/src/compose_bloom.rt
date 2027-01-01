@@ -14,8 +14,8 @@ use crate::defines::{eevee_err, EeveeResult};
 /// clipping texels, and the car threshold sat above
 /// the panels' linear luminance). Executed here:
 /// relative soft-knee bright-pass + firefly clamp,
-/// six-level pyramid (2..64 px), log-normal level
-/// weights centred on the declared radius (sum 1,
+/// six-level pyramid (2..64 px), glare-PSF octave
+/// level weights (bloom_level_weights, sum 1,
 /// constant field adds exactly strength*value),
 /// bilinear upsample sum, then source-attenuated
 /// energy-conserving redistribution (below).
@@ -37,15 +37,13 @@ use crate::defines::{eevee_err, EeveeResult};
 /// the base image -- so the composite attenuates
 /// the glow by source luminance
 /// (bloom_source_attenuation) and renormalises by
-/// the luminance-energy ratio, moving added energy
-/// from source texels to the surround. The ratio
-/// is capped (BLOOM_REDISTRIBUTE_CAP): uncapped
-/// linear-energy conservation measured scale 3.19
-/// on welcome and overshot display mean/bright/
-/// core, because energy moved out of display-
-/// saturated texels expands in the display
-/// transform -- conservation has to hold in
-/// display-referred terms, not raw linear terms.
+/// linear-energy conservation (scale = sum(glow) /
+/// sum(att*glow), guard-capped), moving added
+/// energy from source texels to the surround.
+/// Uncapped with the old ring kernel it measured
+/// scale 3.19 and overshot display mean/bright/
+/// core; the PSF-kernel factorial is registered at
+/// the renormalisation site in bloom_glare.
 /// Bloom is not trimmed to zero: surround glow is
 /// lifted by redistribute_scale, halo footprint
 /// grows, and the scale is reported.
@@ -71,17 +69,21 @@ pub struct BloomStats {
 /// welcome panels at lum ~2.9 are display-
 /// saturated and must not receive their own glow.
 pub const BLOOM_SOURCE_LUM: f64 = 0.35;
-/// Cap on the redistribution surround lift (see
-/// the stage-face note: uncapped linear-energy
-/// conservation overshoots in display terms;
-/// cap 1.8 still widened welcome core 6.63% ->
-/// 7.03% because the ring just under the core
-/// (lum ~0.25, attenuation ~0.66) received
-/// 0.66 x 1.8 > 1 times its raw glow -- the cap
-/// must keep attenuation x cap < 1 at ring
-/// luminance while > 1 in the halo/dark surround;
-/// car scale 1.325 sits under the cap unchanged).
-pub const BLOOM_REDISTRIBUTE_CAP: f64 = 1.35;
+/// Guard cap on the redistribution surround lift.
+/// History: linear-energy conservation uncapped
+/// measured scale 3.19 on welcome and overshot
+/// display mean/bright/core; cap 1.8 still widened
+/// core because the ring just under it (lum ~0.25,
+/// attenuation ~0.66) received 0.66 x 1.8 > 1 times
+/// its raw glow, so 1.35 was settled for the ring
+/// kernel. With the monotone PSF kernel 1.35
+/// silently dropped a third of the added energy
+/// (factorial at the renormalisation site); 2.0
+/// keeps attenuation x cap <= 1 at ring luminance
+/// 0.35 (att 0.5) while letting linear-energy
+/// conservation execute, and still guards the
+/// degenerate all-saturated field.
+pub const BLOOM_REDISTRIBUTE_CAP: f64 = 2.0;
 
 /// Source attenuation for the glare composite:
 /// 1 at black, 1/2 at BLOOM_SOURCE_LUM, -> 0
@@ -172,27 +174,58 @@ fn bloom_sample(
     out
 }
 
-/// Normalised log-normal pyramid weights for a
-/// declared halo radius in pixels: level i covers
-/// scale 2^(i+1) px and weighs most when its scale
-/// matches the radius (one-octave sigma). Radius is
-/// a calibration knob, not a blur kernel copied
-/// from anywhere; weights always sum to 1.
+/// Glare PSF core half-width in pixels: the finest
+/// pyramid scale. Below it the PSF saturates (pixel
+/// footprint), above it the tail falls as 1/r^2.
+pub const BLOOM_PSF_CORE_PX: f64 = 2.0;
+
+/// Normalised pyramid weights from a physical glare
+/// PSF instead of a log-normal bell (2027-01-01
+/// convergence round): a bell centred on the declared
+/// radius (welcome 28 px) put 53% of the glow energy
+/// in the 32/64 px levels and 1% in the 2 px level --
+/// an effective PSF that peaks in a ring ~28 px from
+/// the source, which no glare kernel does. Measured
+/// signature vs bob traced: halo band (96-128)
+/// overshoot 7.26% vs 6.19% from the far dump while
+/// the bright band (>128) starved at 12.02% vs
+/// 14.95% for lack of near-field lift. A camera glare
+/// PSF is monotone with a 1/r^2 tail (CIE veiling
+/// glare form), L(r) ~ 1/(r^2 + core^2): equal energy
+/// per octave, so level i (scale s = 2^(i+1) px,
+/// annulus [s/sqrt2, s*sqrt2]) weighs the PSF energy
+/// in its annulus, 0.5*ln((hi^2+core^2)/(lo^2+core^2)),
+/// clipped at the declared halo extent 2*radius px
+/// (radius keeps its declared meaning as the halo
+/// reach; the pyramid depth truncates the tail).
+/// Weights sum to 1, so a constant field still adds
+/// exactly strength*value and total impulse energy
+/// is unchanged -- only the spatial distribution
+/// becomes a monotone glare kernel. Own form from
+/// the public glare model; nothing copied.
 pub fn bloom_level_weights(radius: f64) -> [f64; BLOOM_LEVELS] {
+    let extent = 2.0 * radius.max(1.0);
+    let core2 = BLOOM_PSF_CORE_PX * BLOOM_PSF_CORE_PX;
     let mut w = [0.0f64; BLOOM_LEVELS];
     let mut sum = 0.0f64;
     let mut i = 0usize;
     while i < BLOOM_LEVELS {
         let scale = (1usize << (i + 1)) as f64;
-        let d = (scale / radius).ln();
-        w[i] = (-0.5 * d * d).exp();
-        sum += w[i];
+        let lo = scale / std::f64::consts::SQRT_2;
+        let hi = (scale * std::f64::consts::SQRT_2).min(extent);
+        if hi > lo {
+            w[i] = 0.5
+                * ((hi * hi + core2) / (lo * lo + core2)).ln();
+            sum += w[i];
+        }
         i += 1;
     }
-    let mut i = 0usize;
-    while i < BLOOM_LEVELS {
-        w[i] /= sum;
-        i += 1;
+    if sum > 0.0 {
+        let mut i = 0usize;
+        while i < BLOOM_LEVELS {
+            w[i] /= sum;
+            i += 1;
+        }
     }
     w
 }
@@ -278,8 +311,8 @@ pub fn bloom_glare(
         li += 1;
     }
     // Glow field first (no composite yet): the
-    // redistribution renormalisation needs the raw
-    // vs source-attenuated luminance-energy totals.
+    // redistribution renormalisation needs the
+    // display-weighted glow-energy totals (below).
     let mut glow: Vec<[f64; 3]> = Vec::new();
     let mut raw_energy = 0.0f64;
     let mut attenuated_energy = 0.0f64;
@@ -303,18 +336,40 @@ pub fn bloom_glare(
             let glow_lum = 0.2126 * added_rgb[0]
                 + 0.7152 * added_rgb[1]
                 + 0.0722 * added_rgb[2];
+            let att = bloom_source_attenuation(src_lum[idx]);
             raw_energy += glow_lum;
-            attenuated_energy += glow_lum
-                * bloom_source_attenuation(src_lum[idx]);
+            attenuated_energy += glow_lum * att;
             glow.push(added_rgb);
             x += 1;
         }
         y += 1;
     }
-    // Renormalisation: luminance-energy ratio,
-    // capped for display-referred conservation
-    // (stage-face note). Zero glow (black field)
-    // keeps scale 1 and adds exactly zero.
+    // Renormalisation: linear-energy conservation
+    // scale = sum(glow) / sum(att*glow), guard-capped
+    // (BLOOM_REDISTRIBUTE_CAP). Factorial history:
+    // with the old log-normal ring kernel uncapped
+    // linear conservation measured scale 3.19 and
+    // overshot display mean/bright/core (far-dumped
+    // energy expands maximally in the display
+    // transform), so cap 1.35 was settled; with the
+    // monotone PSF kernel that cap silently dropped
+    // a third of the added energy (welcome
+    // mean_added G 0.028 -> 0.018, bright 12.02% ->
+    // 10.31% vs bob 14.95%, mean G gap -2.4 -> -6.6)
+    // because near-field glow lands where attenuation
+    // bites. Display-weighted conservation
+    // sum(att*glow)/sum(att^2*glow) measured scale
+    // 1.272 and dropped even more (mean_added G
+    // 0.0173): it conserves display increment, but
+    // the traced frame's glare conserves radiant
+    // energy and the display expansion is real.
+    // Glare is an energy-conserving PSF; the source
+    // attenuation is a composite centre-weight
+    // correction, not an energy sink, so linear
+    // conservation is the physical statement and the
+    // cap only guards the degenerate all-saturated
+    // field. Zero glow (black field) keeps scale 1
+    // and adds exactly zero.
     let scale = if attenuated_energy > 0.0 {
         (raw_energy / attenuated_energy)
             .min(BLOOM_REDISTRIBUTE_CAP)
