@@ -1,0 +1,312 @@
+// GLSL subset lowering: type conversion, operand
+// promotion and unary operators (split from
+// glsl_expr.rt for the 1000-line rule; same Lowerer).
+
+use crate::error::SpirvResult;
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+use crate::opcodes::Opcode;
+
+impl Lowerer {
+    pub(crate) fn zero_const(&mut self, ty: GlslType) -> SpirvResult<Value> {
+        let scalar_ty = GlslType::scalar(ty.base);
+        let ty_id = self.type_id(scalar_ty)?;
+        let id = match ty.base {
+            Base::Float => self.b.constant_f32(ty_id, 0.0)?,
+            Base::Int => self.b.constant_i32(ty_id, 0)?,
+            Base::UInt => self.b.constant_u32(ty_id, 0)?,
+            Base::Bool => self.b.constant_bool(ty_id, false)?,
+            Base::Void => {
+                return Err(self.err_here("void has no zero constant"));
+            }
+        };
+        let scalar = Value { id, ty: scalar_ty, is_const: true };
+        self.splat(scalar, ty.comps)
+    }
+
+    // Base-type conversion, component count unchanged.
+    pub(crate) fn convert_base(
+        &mut self,
+        value: Value,
+        base: Base,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if value.ty.base == base {
+            return Ok(value);
+        }
+        let ty = GlslType::vec(base, value.ty.comps);
+        let ty_id = self.type_id(ty)?;
+        let id = match (value.ty.base, base) {
+            (Base::Int, Base::Float) => {
+                self.b.unop(Opcode::ConvertSToF, ty_id, value.id)?
+            }
+            (Base::UInt, Base::Float) => {
+                self.b.unop(Opcode::ConvertUToF, ty_id, value.id)?
+            }
+            (Base::Float, Base::Int) => {
+                self.b.unop(Opcode::ConvertFToS, ty_id, value.id)?
+            }
+            (Base::Float, Base::UInt) => {
+                self.b.unop(Opcode::ConvertFToU, ty_id, value.id)?
+            }
+            (Base::Int, Base::UInt) | (Base::UInt, Base::Int) => {
+                self.b.unop(Opcode::Bitcast, ty_id, value.id)?
+            }
+            (Base::Bool, _) => {
+                let one = {
+                    let scalar_ty = GlslType::scalar(base);
+                    let scalar_id = self.type_id(scalar_ty)?;
+                    let one_id = match base {
+                        Base::Float => {
+                            self.b.constant_f32(scalar_id, 1.0)?
+                        }
+                        Base::Int => self.b.constant_i32(scalar_id, 1)?,
+                        _ => self.b.constant_u32(scalar_id, 1)?,
+                    };
+                    self.splat(
+                        Value {
+                            id: one_id,
+                            ty: scalar_ty,
+                            is_const: true,
+                        },
+                        ty.comps,
+                    )?
+                };
+                let zero = self.zero_const(ty)?;
+                let cond = if value.ty.comps == ty.comps {
+                    value
+                } else {
+                    self.splat(value, ty.comps)?
+                };
+                self.b.select(ty_id, cond.id, one.id, zero.id)?
+            }
+            (_, Base::Bool) => {
+                let zero = self.zero_const(value.ty)?;
+                let op = if value.ty.base == Base::Float {
+                    Opcode::FOrdNotEqual
+                } else {
+                    Opcode::INotEqual
+                };
+                self.b.binop(op, ty_id, value.id, zero.id)?
+            }
+            _ => {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "cannot convert {} to {}",
+                        value.ty.name(),
+                        ty.name()
+                    )
+                    .as_str(),
+                ));
+            }
+        };
+        Ok(Value { id, ty, is_const: value.is_const })
+    }
+
+    pub(crate) fn convert_explicit(
+        &mut self,
+        value: Value,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if value.ty.is_matrix() || ty.is_matrix()
+            || value.ty.is_array() || ty.is_array()
+        {
+            if value.ty == ty {
+                return Ok(value);
+            }
+            return Err(self.err_at(
+                line,
+                format!(
+                    "cannot convert {} to {} (use a matrix constructor)",
+                    value.ty.name(),
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        if value.ty.comps != ty.comps {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "cannot convert {} to {} (component count)",
+                    value.ty.name(),
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        self.convert_base(value, ty.base, line)
+    }
+
+    // GLSL implicit conversion: same type, int->float,
+    // uint->float, int->uint. Component count must match
+    // (no scalar broadcast in assignment).
+    pub(crate) fn convert_implicit(
+        &mut self,
+        value: Value,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if value.ty == ty {
+            return Ok(value);
+        }
+        let allowed = value.ty.comps == ty.comps
+            && value.ty.cols == 1
+            && ty.cols == 1
+            && !value.ty.is_array()
+            && !ty.is_array()
+            && ((value.ty.base == Base::Int && ty.base == Base::Float)
+                || (value.ty.base == Base::UInt && ty.base == Base::Float)
+                || (value.ty.base == Base::Int && ty.base == Base::UInt));
+        if !allowed {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "type mismatch: {} is not implicitly convertible to {}",
+                    value.ty.name(),
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        self.convert_base(value, ty.base, line)
+    }
+
+    // Common type of two operands with scalar broadcast.
+    pub(crate) fn promote_pair(
+        &mut self,
+        a: Value,
+        b: Value,
+        line: usize,
+    ) -> SpirvResult<GlslType> {
+        if a.ty.is_matrix() || b.ty.is_matrix()
+            || a.ty.is_array() || b.ty.is_array()
+        {
+            // Ternary over equal matrices/arrays only.
+            if a.ty == b.ty {
+                return Ok(a.ty);
+            }
+            return Err(self.err_at(
+                line,
+                format!(
+                    "operand type mismatch: {} vs {}",
+                    a.ty.name(),
+                    b.ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        if a.ty.base == Base::Bool || b.ty.base == Base::Bool {
+            if a.ty == b.ty {
+                return Ok(a.ty);
+            }
+            return Err(self.err_at(
+                line,
+                format!(
+                    "bool operand type mismatch: {} vs {}",
+                    a.ty.name(),
+                    b.ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        let base = if a.ty.base == Base::Float || b.ty.base == Base::Float {
+            Base::Float
+        } else if a.ty.base == Base::UInt || b.ty.base == Base::UInt {
+            Base::UInt
+        } else {
+            Base::Int
+        };
+        let comps = if a.ty.comps > b.ty.comps {
+            a.ty.comps
+        } else {
+            b.ty.comps
+        };
+        if (a.ty.comps != comps && a.ty.comps != 1)
+            || (b.ty.comps != comps && b.ty.comps != 1)
+        {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "component count mismatch: {} vs {}",
+                    a.ty.name(),
+                    b.ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        Ok(GlslType::vec(base, comps))
+    }
+
+    pub(crate) fn broadcast(
+        &mut self,
+        value: Value,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let converted = self.convert_base(value, ty.base, line)?;
+        if converted.ty.comps == ty.comps {
+            Ok(converted)
+        } else {
+            self.splat(converted, ty.comps)
+        }
+    }
+
+    pub(crate) fn unary_op(
+        &mut self,
+        op: &str,
+        value: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        match op {
+            "+" => {
+                if value.ty.is_numeric() {
+                    Ok(value)
+                } else {
+                    Err(self.err_at(line, "unary + on a non-numeric value"))
+                }
+            }
+            "-" => {
+                if value.ty.is_matrix() {
+                    return self.matrix_negate(value);
+                }
+                if !value.ty.is_numeric() || value.ty.is_array() {
+                    return Err(
+                        self.err_at(line, "unary - on a non-numeric value")
+                    );
+                }
+                let ty_id = self.type_id(value.ty)?;
+                let opcode = if value.ty.base == Base::Float {
+                    Opcode::FNegate
+                } else {
+                    Opcode::SNegate
+                };
+                let id = self.b.unop(opcode, ty_id, value.id)?;
+                Ok(Value { id, ty: value.ty, is_const: value.is_const })
+            }
+            "!" => {
+                if value.ty.base != Base::Bool {
+                    return Err(self.err_at(line, "unary ! on a non-bool"));
+                }
+                let ty_id = self.type_id(value.ty)?;
+                let id = self.b.unop(Opcode::LogicalNot, ty_id, value.id)?;
+                Ok(Value { id, ty: value.ty, is_const: value.is_const })
+            }
+            "~" => {
+                if value.ty.base != Base::Int
+                    && value.ty.base != Base::UInt
+                {
+                    return Err(
+                        self.err_at(line, "unary ~ on a non-integer")
+                    );
+                }
+                let ty_id = self.type_id(value.ty)?;
+                let id = self.b.unop(Opcode::Not, ty_id, value.id)?;
+                Ok(Value { id, ty: value.ty, is_const: value.is_const })
+            }
+            _ => Err(self.err_at(line, "unknown unary operator")),
+        }
+    }
+
+}

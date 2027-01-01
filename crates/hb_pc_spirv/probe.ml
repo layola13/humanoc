@@ -63,11 +63,13 @@ extern VkResult vkEnumeratePhysicalDevices(Handle, uint32_t*, Handle*);
 extern void vkGetPhysicalDeviceQueueFamilyProperties(Handle, uint32_t*, void*);
 extern VkResult vkCreateDevice(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreateShaderModule(Handle, const void*, const void*, Handle*);
+extern VkResult vkCreateDescriptorSetLayout(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreatePipelineLayout(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreateRenderPass(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreateGraphicsPipelines(Handle, Handle, uint32_t, const void*, const void*, Handle*);
 extern void vkDestroyPipeline(Handle, Handle, const void*);
 extern void vkDestroyRenderPass(Handle, Handle, const void*);
+extern void vkDestroyDescriptorSetLayout(Handle, Handle, const void*);
 extern void vkDestroyPipelineLayout(Handle, Handle, const void*);
 extern void vkDestroyShaderModule(Handle, Handle, const void*);
 extern void vkDestroyDevice(Handle, const void*);
@@ -158,7 +160,8 @@ static Handle make_module(Handle dev, const uint32_t* words, size_t nwords,
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc != 3) { fprintf(stderr, "usage: harness vert.spv frag.spv\n"); return 2; }
+    int lit = (argc == 4 && strcmp(argv[3], "lit") == 0);
+    if (argc != 3 && !lit) { fprintf(stderr, "usage: harness vert.spv frag.spv [lit]\n"); return 2; }
     size_t vwords, fwords;
     uint32_t* vert = read_spv(argv[1], &vwords);
     uint32_t* frag = read_spv(argv[2], &fwords);
@@ -198,7 +201,30 @@ int main(int argc, char** argv) {
     printf("vkCreateShaderModule vert -> %d, frag -> %d\n", vr, fr);
     if (vr != 0 || fr != 0) { printf("FAIL module creation\n"); return 1; }
 
+    /* Lit mode: descriptor set 0 with uniform buffers at
+       bindings 0 (synthesized loose-uniform block) and 1
+       (explicit block), plus an 80-byte vertex push range,
+       matching the lit pair's std140 layout. */
+    struct DslBinding { uint32_t binding; uint32_t type;
+        uint32_t count; uint32_t stages; const void* samplers; };
+    struct DslCI { uint32_t sType; const void* pNext; uint32_t flags;
+        uint32_t count; const void* bindings; };
+    struct PushRange { uint32_t stages; uint32_t offset; uint32_t size; };
+    struct DslBinding dsl_bindings[2] = {
+        {0, 6, 1, 0x11, NULL}, /* UNIFORM_BUFFER, VERTEX|FRAGMENT */
+        {1, 6, 1, 0x11, NULL},
+    };
+    struct DslCI dslci = {32, NULL, 0, 2, dsl_bindings};
+    Handle dsl = NULL;
+    struct PushRange push_range = {1, 0, 80};
     struct LayoutCI lci = {30, NULL, 0, 0, NULL, 0, NULL};
+    if (lit) {
+        r = vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
+        printf("vkCreateDescriptorSetLayout -> %d\n", r);
+        if (r != 0) { printf("FAIL descriptor set layout\n"); return 1; }
+        lci.setCount = 1; lci.pSets = &dsl;
+        lci.pushCount = 1; lci.pPush = &push_range;
+    }
     Handle layout = NULL;
     r = vkCreatePipelineLayout(dev, &lci, NULL, &layout);
     if (r != 0) { printf("FAIL pipeline layout -> %d\n", r); return 1; }
@@ -214,7 +240,20 @@ int main(int argc, char** argv) {
         {18, NULL, 0, 1, vmod, "main", NULL},
         {18, NULL, 0, 16, fmod, "main", NULL},
     };
+    struct VertexBinding { uint32_t binding; uint32_t stride;
+        uint32_t rate; };
+    struct VertexAttr { uint32_t location; uint32_t binding;
+        uint32_t format; uint32_t offset; };
+    struct VertexBinding vbinding = {0, 28, 0};
+    struct VertexAttr vattrs[2] = {
+        {0, 0, 109, 0},  /* R32G32B32A32_SFLOAT */
+        {1, 0, 106, 16}, /* R32G32B32_SFLOAT */
+    };
     struct VertexInputCI vi = {19, NULL, 0, 0, NULL, 0, NULL};
+    if (lit) {
+        vi.bindingCount = 1; vi.pBindings = &vbinding;
+        vi.attrCount = 2; vi.pAttrs = vattrs;
+    }
     struct InputAssemblyCI ia = {20, NULL, 0, 3, 0};
     struct Viewport vp = {0, 0, 64, 64, 0, 1};
     struct Rect2D sc = {0, 0, 64, 64};
@@ -274,6 +313,7 @@ int main(int argc, char** argv) {
     vkDestroyPipeline(dev, pipeline, NULL);
     vkDestroyRenderPass(dev, rp, NULL);
     vkDestroyPipelineLayout(dev, layout, NULL);
+    if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, NULL);
     vkDestroyShaderModule(dev, vmod, NULL);
     vkDestroyShaderModule(dev, fmod, NULL);
     vkDestroyDevice(dev, NULL);
@@ -339,7 +379,17 @@ let () =
           work_dir ^ "/glsl.frag.spv" ]
   in
   if code <> 0 then exit code;
+  (* Lit pair: loose mat4/mat3 uniforms in the synthesized
+     std140 block + push constants + explicit block, loaded
+     with a matching descriptor-set/push/vertex-input
+     layout so the driver validates the block layout. *)
+  print_endline "lowered lit pair (uniform blocks + matrices) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/lit.vert.spv";
+          work_dir ^ "/lit.frag.spv"; "lit" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
-     (emitter proof pair + GLSL-subset-lowered pair) \
-     + corrupted-module rejection"
+     (emitter proof pair + GLSL-subset-lowered pair + lit \
+     uniform-block/matrix pair) + corrupted-module rejection"

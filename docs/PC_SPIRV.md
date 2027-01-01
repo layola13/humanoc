@@ -210,3 +210,73 @@ f32/i32）；auto-location 须调用方对齐 vertex input/varying
 （`void main(){}` 期望 blocked）已被真 lowering 推翻，
 已由线6按新口径更新（空 main 真降过门、uniform 仍
 blocked 命名、lowered 对过门 + draw 回读，见上）。
+
+## uniform block 布局 + mat4/mat3 lowering（线1，2027-01-01）
+
+`src/glsl_uniform.rt` + `src/glsl_matrix.rt`（+ 拆分
+`glsl_type.rt`/`glsl_convert.rt` 保 1000 行规则，
+`src/selftest_uniform.rt`）。自测 213→284（+71）。
+
+- **loose uniform 合成块**：PlayCanvas lit 的
+  `uniform mat4 matrix_model; uniform mat3 matrix_normal;`
+  等 loose uniform 按声明序 gather 进合成 std140 块
+  `pcLooseUniforms`（Vulkan SPIR-V 无 free uniform
+  变量），`layout(binding/set)` 可钉、否则确定性
+  auto-assign 并在 `LoweredGlsl.uniform_blocks` 计数
+  暴露（name/set/binding/push/auto/size + 每 member
+  offset/size/array_stride/matrix_stride/row_major），
+  调用方按此填 UBO。冲突 binding、重复 binding 大声。
+- **显式块**：`layout(std140,binding,set) uniform B
+  {…} inst;` / 无 instance（member 全局）/
+  `layout(push_constant) uniform Push {…} push;`；
+  member `layout(offset=)`（对齐/重叠校验）、
+  `row_major`/`column_major`（member 级覆盖块级）。
+  std140 布局：scalar4/vec2 8/vec3 16对齐12长/vec4 16，
+  矩阵列向量 stride16（mat3=48、mat4=64、mat2x3=32、
+  row_major mat3x2=32），数组元素 stride 向上取整
+  vec4（float[3]=48、vec3[4]=64、vec4[8]=128）。
+  bool/bvec member 存 uint/uvec、load 时转回（Vulkan
+  禁 bool 入 UBO）。member load = OpAccessChain+OpLoad，
+  数组元素/矩阵列索引折进 access chain（动态索引真
+  lower）。装饰：Block/Offset/MatrixStride/ColMajor|
+  RowMajor/ArrayStride/DescriptorSet/Binding 全落。
+- **矩阵类型与运算**：mat2/3/4 + 矩形 matCxR（float，
+  列主序），构造（对角/列向量/标量列主序拼接/
+  vec+scalar 混合/mat3↔mat4 截断嵌入）、
+  `A*B`/`A*v`/`v*A`/`A*s`/`s*A`
+  （OpMatrixTimesMatrix/Vector/VectorTimesMatrix/
+  MatrixTimesScalar）、逐列分解 `A±B`/`-A`/`A/s`/
+  `s/A`/`A±s`、`A==B`/`A!=B` 标量 bool、
+  `m[i]`/`m[i][j]`/`m[i].xy` 读与赋值/复合赋值
+  （动态列 select-chain splice）、const mat 全局、
+  三元 mat、mat varying（location 按列跨占）。
+  维度不匹配/矩阵 swizzle/构造元数大声 error。
+- **仍 blocked 具名**：buffer(SSBO) 块、std430
+  uniform、shared、sampler/image uniform 与 block
+  member、struct member、block 数组、uniform
+  initializer、本地数组、括号数组值动态索引；
+  texture/builtin 调用、控制流、用户函数照旧。
+  旧探针「uniform float/mat4 blocked」已被真 lowering
+  推翻，contract/selftest 探针改 sampler+texture2D
+  形态（full lit 仍 blocked，Shader.ready 不变）。
+- **SwiftShader 真加载**（probe.ml，exit 0）：lit 对
+  lit.vert 408w（loose 块 176B：viewProjection@0+64
+  model@64+64 normal@128+48；push 块 80B mvp@0+64
+  tint@64+16）/ lit.frag 384w（loose 块 96B：
+  mesh_color@0+16 exposure@16+4 palette@32+64；
+  explicit 块 binding1 32B gain@0+4 ambient@16+12），
+  harness lit 模式带匹配 descriptor set layout
+  （binding0/1 UBO）+ 80B push range + vertex input，
+  `vkCreateShaderModule`/`vkCreateDescriptorSetLayout`/
+  `vkCreateGraphicsPipelines` 均返回 0，损坏模块负
+  探针照旧拒绝。诚实登记：SwiftShader 无 validation
+  layer，空 layout 喂 lit 对管线创建也返回 0——驱动
+  不校验 descriptor 兼容，证据口径仅 module+pipeline
+  真加载链接，布局正确性靠 std140 自测钉值。未
+  draw/回读，bob traced 唯一验收，fast/fastpl 帧不
+  进 preview/台账。
+
+残余：SSBO/std430、sampler+texture、builtin 函数库
+（normalize 等）、控制流、struct、本地数组是下一批
+墙；mediump 未建模照旧；WGSL frontend 未做；
+spirv-val/opt 仍缺。

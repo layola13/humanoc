@@ -66,6 +66,8 @@ impl Lowerer {
                 scope: self.scope,
                 used: false,
                 location: -1,
+                member: -1,
+                block_var: 0,
             })?;
             if self.eat_sym(",") {
                 continue;
@@ -178,21 +180,66 @@ impl Lowerer {
         ))
     }
 
+    // Assignment target path: name [.member] then up to two
+    // partial segments: .swizzle, [index], [index].swizzle
+    // or [index][index] (matrix column, then component).
     fn parse_assignment(&mut self, name_tok: Token) -> SpirvResult<()> {
         let idx = self.resolve(name_tok.text.as_str(), name_tok.line)?;
-        let mut swizzle: Vec<u32> = Vec::new();
-        let mut index: Option<Value> = None;
-        if self.eat_sym(".") {
-            let sw = self.expect_name()?;
-            swizzle = self.parse_swizzle(
-                sw.text.as_str(),
-                self.syms[idx].ty,
-                sw.line,
-            )?;
-        } else if self.eat_sym("[") {
-            let idx_value = self.parse_expr()?;
-            self.expect_sym("]")?;
-            index = Some(idx_value);
+        let idx = self.resolve_block_member(idx, name_tok.line)?;
+        // Segments in order; each is (swizzle, index).
+        let mut segments: Vec<(Vec<u32>, Option<Value>)> = Vec::new();
+        let mut part_ty = self.syms[idx].ty;
+        loop {
+            if segments.len() >= 2 {
+                break;
+            }
+            if self.at_sym(".") {
+                if part_ty.is_matrix() || part_ty.is_array() {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "swizzle assignment on {}",
+                            part_ty.name()
+                        )
+                        .as_str(),
+                    ));
+                }
+                self.bump();
+                let sw = self.expect_name()?;
+                let comps = self.parse_swizzle(
+                    sw.text.as_str(),
+                    part_ty,
+                    sw.line,
+                )?;
+                part_ty = GlslType::vec(
+                    part_ty.base,
+                    comps.len() as u32,
+                );
+                segments.push((comps, None));
+            } else if self.at_sym("[") {
+                self.bump();
+                let index = self.parse_expr()?;
+                self.expect_sym("]")?;
+                part_ty = if part_ty.is_matrix() {
+                    part_ty.column()
+                } else if part_ty.is_array() {
+                    part_ty.elem()
+                } else if part_ty.comps > 1 {
+                    GlslType::scalar(part_ty.base)
+                } else {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "index assignment on scalar {}",
+                            part_ty.name()
+                        )
+                        .as_str(),
+                    ));
+                };
+                segments.push((Vec::new(), Some(index)));
+            } else {
+                break;
+            }
         }
         let op_tok = self.bump();
         let compound = match op_tok.text.as_str() {
@@ -220,8 +267,18 @@ impl Lowerer {
         };
         let rhs = self.parse_expr()?;
         self.expect_sym(";")?;
+        if !self.syms[idx].writable {
+            return Err(self.err_at(
+                op_tok.line,
+                format!(
+                    "assignment to read-only '{}'",
+                    self.syms[idx].name
+                )
+                .as_str(),
+            ));
+        }
         let sym_ty = self.syms[idx].ty;
-        if swizzle.is_empty() && index.is_none() {
+        if segments.is_empty() {
             let value = if compound.is_empty() {
                 self.convert_implicit(rhs, sym_ty, op_tok.line)?
             } else {
@@ -232,68 +289,128 @@ impl Lowerer {
             };
             return self.store_symbol(idx, value, op_tok.line);
         }
-        // Partial assignment: load whole, splice, store whole.
+        // Partial assignment: load whole, read old part,
+        // splice the new part back segment by segment.
         let current = self.load_symbol(idx, op_tok.line)?;
-        let mut whole = current;
-        if !swizzle.is_empty() {
-            let mut seen: Vec<u32> = Vec::new();
-            let mut i = 0usize;
-            while i < swizzle.len() {
-                let mut j = 0usize;
-                while j < seen.len() {
-                    if seen[j] == swizzle[i] {
-                        return Err(self.err_at(
-                            op_tok.line,
-                            "duplicate component in swizzle assignment",
-                        ));
-                    }
-                    j += 1;
-                }
-                seen.push(swizzle[i]);
-                i += 1;
-            }
-            let part_ty = GlslType {
-                base: sym_ty.base,
-                comps: swizzle.len() as u32,
-            };
-            let part = if compound.is_empty() {
-                self.convert_implicit(rhs, part_ty, op_tok.line)?
+        let mut old_part = current;
+        let mut s = 0usize;
+        while s < segments.len() {
+            let (swizzle, index) = &segments[s];
+            old_part = if !swizzle.is_empty() {
+                self.swizzle_read(old_part, &swizzle[..])?
+            } else if let Some(index) = index {
+                self.index_read(old_part, *index, op_tok.line)?
             } else {
-                let old_part = self.swizzle_read(current, &swizzle[..])?;
-                let combined =
-                    self.binary_op(compound, old_part, rhs, op_tok.line)?;
-                self.convert_implicit(combined, part_ty, op_tok.line)?
+                old_part
             };
-            let mut k = 0usize;
-            while k < swizzle.len() {
-                let comp = self.extract_comp(part, k as u32)?;
-                let whole_ty_id = self.type_id(sym_ty)?;
-                let id = self.b.emit(
-                    crate::opcodes::Opcode::CompositeInsert,
-                    Some(whole_ty_id),
-                    &[comp.id, whole.id, swizzle[k]],
-                )?;
-                whole = Value { id, ty: sym_ty, is_const: false };
-                k += 1;
-            }
-        } else if let Some(idx_value) = index {
-            let scalar_ty = GlslType::scalar(sym_ty.base);
-            let part = if compound.is_empty() {
-                self.convert_implicit(rhs, scalar_ty, op_tok.line)?
-            } else {
-                let old_part = self.index_read(current, idx_value, op_tok.line)?;
-                let combined =
-                    self.binary_op(compound, old_part, rhs, op_tok.line)?;
-                self.convert_implicit(combined, scalar_ty, op_tok.line)?
-            };
-            let whole_ty_id = self.type_id(sym_ty)?;
-            let id = self.b.emit(
-                crate::opcodes::Opcode::VectorInsertDynamic,
-                Some(whole_ty_id),
-                &[part.id, whole.id, idx_value.id],
-            )?;
-            whole = Value { id, ty: sym_ty, is_const: false };
+            s += 1;
         }
-        self.store_symbol(idx, whole, op_tok.line)
+        let part = if compound.is_empty() {
+            self.convert_implicit(rhs, part_ty, op_tok.line)?
+        } else {
+            let combined =
+                self.binary_op(compound, old_part, rhs, op_tok.line)?;
+            self.convert_implicit(combined, part_ty, op_tok.line)?
+        };
+        // Splice from the innermost segment outwards: first
+        // rebuild each intermediate whole value.
+        let mut wholes: Vec<Value> = vec![current];
+        let mut s = 0usize;
+        while s + 1 < segments.len() {
+            let (swizzle, index) = &segments[s];
+            let next = if !swizzle.is_empty() {
+                self.swizzle_read(wholes[s], &swizzle[..])?
+            } else if let Some(index) = index {
+                self.index_read(wholes[s], *index, op_tok.line)?
+            } else {
+                wholes[s]
+            };
+            wholes.push(next);
+            s += 1;
+        }
+        let mut value = part;
+        let mut s = segments.len();
+        while s > 0 {
+            s -= 1;
+            let (swizzle, index) = &segments[s];
+            let whole = wholes[s];
+            value = if !swizzle.is_empty() {
+                self.splice_swizzle(
+                    whole,
+                    &swizzle[..],
+                    value,
+                    op_tok.line,
+                )?
+            } else if let Some(index) = index {
+                self.splice_index(whole, *index, value, op_tok.line)?
+            } else {
+                value
+            };
+        }
+        self.store_symbol(idx, value, op_tok.line)
+    }
+
+    fn splice_swizzle(
+        &mut self,
+        whole: Value,
+        swizzle: &[u32],
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let mut seen: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < swizzle.len() {
+            let mut j = 0usize;
+            while j < seen.len() {
+                if seen[j] == swizzle[i] {
+                    return Err(self.err_at(
+                        line,
+                        "duplicate component in swizzle assignment",
+                    ));
+                }
+                j += 1;
+            }
+            seen.push(swizzle[i]);
+            i += 1;
+        }
+        let mut out = whole;
+        let whole_ty_id = self.type_id(whole.ty)?;
+        let mut k = 0usize;
+        while k < swizzle.len() {
+            let comp = self.extract_comp(part, k as u32)?;
+            let id = self.b.emit(
+                crate::opcodes::Opcode::CompositeInsert,
+                Some(whole_ty_id),
+                &[comp.id, out.id, swizzle[k]],
+            )?;
+            out = Value { id, ty: whole.ty, is_const: false };
+            k += 1;
+        }
+        Ok(out)
+    }
+
+    fn splice_index(
+        &mut self,
+        whole: Value,
+        index: Value,
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if whole.ty.is_matrix() {
+            return self.splice_column(whole, index, part, line);
+        }
+        if whole.ty.is_array() {
+            return Err(self.blocked_at(
+                line,
+                "array element assignment (local arrays do not lower)",
+            ));
+        }
+        let whole_ty_id = self.type_id(whole.ty)?;
+        let id = self.b.emit(
+            crate::opcodes::Opcode::VectorInsertDynamic,
+            Some(whole_ty_id),
+            &[part.id, whole.id, index.id],
+        )?;
+        Ok(Value { id, ty: whole.ty, is_const: false })
     }
 }

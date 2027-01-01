@@ -27,9 +27,12 @@
 //     gl_InstanceID (vertex); gl_FragColor (location 0),
 //     gl_FragCoord, gl_FrontFacing, gl_PointCoord,
 //     gl_FragDepth (fragment)
-// Blocked (registered in blocked.rt): uniform/buffer/shared
-// globals (no block-layout mapping yet), matrices, arrays,
-// structs, samplers/texture calls, user functions and all
+// Uniforms/matrices: glsl_uniform.rt (loose uniforms ->
+// synthesized std140 block, explicit uniform/push blocks)
+// and glsl_matrix.rt (mat2/3/4 + rectangular, ops).
+// Blocked (registered in blocked.rt): buffer (SSBO)
+// blocks, shared globals, structs, local arrays,
+// samplers/texture calls, user functions and all
 // builtin function calls (normalize, texture2D, ...),
 // control flow (if/for/while/switch), ++/--, other
 // preprocessor directives, compute stage.
@@ -53,107 +56,10 @@ use crate::opcodes::{
     FUNCTION_CONTROL_NONE,
 };
 
-#[derive(Drop, Clone, Copy, Debug, PartialEq)]
-pub enum Base {
-    Float,
-    Int,
-    UInt,
-    Bool,
-    Void,
-}
-
-#[derive(Drop, Clone, Copy, Debug, PartialEq)]
-pub struct GlslType {
-    pub base: Base,
-    pub comps: u32,
-}
-
-impl GlslType {
-    pub fn scalar(base: Base) -> GlslType {
-        GlslType { base, comps: 1 }
-    }
-
-    pub fn name(&self) -> String {
-        let stem = match self.base {
-            Base::Float => "vec",
-            Base::Int => "ivec",
-            Base::UInt => "uvec",
-            Base::Bool => "bvec",
-            Base::Void => "void",
-        };
-        if self.comps == 1 {
-            match self.base {
-                Base::Float => str_of("float"),
-                Base::Int => str_of("int"),
-                Base::UInt => str_of("uint"),
-                Base::Bool => str_of("bool"),
-                Base::Void => str_of("void"),
-            }
-        } else {
-            format!("{}{}", stem, self.comps)
-        }
-    }
-
-    pub fn is_numeric(&self) -> bool {
-        self.base == Base::Float
-            || self.base == Base::Int
-            || self.base == Base::UInt
-    }
-}
-
-pub fn type_of_name(name: &str) -> Option<GlslType> {
-    match name {
-        "float" => Some(GlslType::scalar(Base::Float)),
-        "int" => Some(GlslType::scalar(Base::Int)),
-        "uint" => Some(GlslType::scalar(Base::UInt)),
-        "bool" => Some(GlslType::scalar(Base::Bool)),
-        "vec2" => Some(GlslType { base: Base::Float, comps: 2 }),
-        "vec3" => Some(GlslType { base: Base::Float, comps: 3 }),
-        "vec4" => Some(GlslType { base: Base::Float, comps: 4 }),
-        "ivec2" => Some(GlslType { base: Base::Int, comps: 2 }),
-        "ivec3" => Some(GlslType { base: Base::Int, comps: 3 }),
-        "ivec4" => Some(GlslType { base: Base::Int, comps: 4 }),
-        "uvec2" => Some(GlslType { base: Base::UInt, comps: 2 }),
-        "uvec3" => Some(GlslType { base: Base::UInt, comps: 3 }),
-        "uvec4" => Some(GlslType { base: Base::UInt, comps: 4 }),
-        "bvec2" => Some(GlslType { base: Base::Bool, comps: 2 }),
-        "bvec3" => Some(GlslType { base: Base::Bool, comps: 3 }),
-        "bvec4" => Some(GlslType { base: Base::Bool, comps: 4 }),
-        _ => None,
-    }
-}
-
-fn starts_with(s: &str, prefix: &str) -> bool {
-    let sb = s.as_bytes();
-    let pb = prefix.as_bytes();
-    if pb.len() > sb.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < pb.len() {
-        if sb[i] != pb[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-// Type spellings the subset refuses by name (blocked, not
-// "unknown type"): matrices and opaque/image types are the
-// lit program's next walls.
-pub fn blocked_type_name(name: &str) -> bool {
-    starts_with(name, "mat")
-        || starts_with(name, "dmat")
-        || starts_with(name, "sampler")
-        || starts_with(name, "texture")
-        || starts_with(name, "image")
-        || name == "double"
-        || name == "dvec2"
-        || name == "dvec3"
-        || name == "dvec4"
-        || name == "struct"
-}
+pub use crate::glsl_type::{
+    blocked_type_name, type_of_name, Base, GlslType,
+};
+use crate::glsl_type::starts_with;
 
 #[derive(Drop, Clone, Copy, Debug, PartialEq)]
 pub enum SymKind {
@@ -163,6 +69,14 @@ pub enum SymKind {
     GlobalOut,
     BuiltinIn,
     BuiltinOut,
+    // Member of a uniform/push-constant block (loose
+    // uniforms are gathered into one synthesized std140
+    // block): loaded via OpAccessChain on block_var.
+    UniformMember,
+    PushMember,
+    // Block instance name itself: only `instance.member`
+    // access is legal, never a bare load/store.
+    UniformBlock,
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -178,6 +92,11 @@ pub struct Symbol {
     pub scope: usize,
     pub used: bool,
     pub location: i32,
+    // UniformMember/PushMember: member index inside the
+    // block struct and the block OpVariable id (0 until
+    // the synthesized loose-uniform block is finalized).
+    pub member: i32,
+    pub block_var: Id,
 }
 
 #[derive(Drop, Clone, Copy, Debug)]
@@ -196,6 +115,38 @@ pub(crate) struct PendingConst {
     pub(crate) line: usize,
 }
 
+// One uniform-block member's std140 placement: the caller
+// fills the uniform buffer at `offset` (matrix columns /
+// array elements every matrix_stride / array_stride bytes,
+// 0 when not applicable). size = bytes occupied incl.
+// trailing padding of the last column/element stride slot
+// rounded as std140 lays it out (see glsl_uniform.rt).
+#[derive(Drop, Clone, Debug)]
+pub struct UniformMemberLayout {
+    pub name: String,
+    pub ty: GlslType,
+    pub offset: u32,
+    pub size: u32,
+    pub array_stride: u32,
+    pub matrix_stride: u32,
+    pub row_major: bool,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct UniformBlockLayout {
+    // Block name (synthesized loose-uniform block:
+    // "pcLooseUniforms"; instance name when present).
+    pub name: String,
+    pub set: u32,
+    pub binding: u32,
+    pub push_constant: bool,
+    // True when set/binding were auto-assigned (no layout
+    // binding in source): counted, never hidden.
+    pub auto_binding: bool,
+    pub size: u32,
+    pub members: Vec<UniformMemberLayout>,
+}
+
 #[derive(Drop, Clone, Debug)]
 pub struct LoweredGlsl {
     pub words: Vec<u32>,
@@ -208,6 +159,10 @@ pub struct LoweredGlsl {
     pub inputs: usize,
     pub outputs: usize,
     pub statements: usize,
+    // Uniform/push-constant blocks in declaration order
+    // (synthesized loose-uniform block first when present),
+    // with std140 member offsets for buffer filling.
+    pub uniform_blocks: Vec<UniformBlockLayout>,
 }
 
 #[derive(Drop, Clone, Copy, PartialEq)]
@@ -232,6 +187,26 @@ pub(crate) struct Quals {
     pub(crate) noperspective: bool,
     pub(crate) centroid: bool,
     pub(crate) invariant: bool,
+    // layout(...) uniform-block qualifiers.
+    pub(crate) binding: i32,
+    pub(crate) set: i32,
+    pub(crate) offset: i32,
+    pub(crate) std140: bool,
+    pub(crate) std430: bool,
+    pub(crate) push_constant: bool,
+    pub(crate) row_major: bool,
+    pub(crate) column_major: bool,
+}
+
+// A loose uniform waiting for the synthesized std140
+// block (built once all globals are parsed, before main).
+#[derive(Drop, Clone, Debug)]
+pub(crate) struct PendingUniform {
+    pub(crate) name: String,
+    pub(crate) ty: GlslType,
+    pub(crate) sym: usize,
+    pub(crate) row_major: bool,
+    pub(crate) line: usize,
 }
 
 #[derive(Drop)]
@@ -250,6 +225,13 @@ pub struct Lowerer {
     pub(crate) statements: usize,
     pub(crate) scope: usize,
     pub(crate) frag_depth_used: bool,
+    pub(crate) loose: Vec<PendingUniform>,
+    pub(crate) loose_binding: i32,
+    pub(crate) loose_set: i32,
+    pub(crate) uniform_blocks: Vec<UniformBlockLayout>,
+    // (set, binding) pairs already claimed by blocks.
+    pub(crate) used_bindings: Vec<(u32, u32)>,
+    pub(crate) push_block_seen: bool,
 }
 
 impl Lowerer {
@@ -341,6 +323,12 @@ impl Lowerer {
     }
 
     pub(crate) fn type_id(&mut self, ty: GlslType) -> SpirvResult<Id> {
+        if ty.is_array() {
+            let elem = self.type_id(ty.elem())?;
+            let int_t = self.b.type_int(32, false)?;
+            let len = self.b.constant_u32(int_t, ty.array_len)?;
+            return self.b.type_array(elem, len);
+        }
         let scalar = match ty.base {
             Base::Float => self.b.type_float(32)?,
             Base::Int => self.b.type_int(32, true)?,
@@ -348,7 +336,10 @@ impl Lowerer {
             Base::Bool => self.b.type_bool()?,
             Base::Void => self.b.type_void()?,
         };
-        if ty.comps == 1 {
+        if ty.cols >= 2 {
+            let column = self.b.type_vector(scalar, ty.comps)?;
+            self.b.type_matrix(column, ty.cols)
+        } else if ty.comps == 1 {
             Ok(scalar)
         } else {
             self.b.type_vector(scalar, ty.comps)
@@ -383,45 +374,66 @@ impl Lowerer {
         Ok(self.syms.len() - 1)
     }
 
+    // span = locations consumed (matrix interface vars take
+    // one location per column, consecutive).
     fn alloc_location(
         &mut self,
         input: bool,
         explicit: i32,
+        span: u32,
         line: usize,
         name: &str,
     ) -> SpirvResult<u32> {
-        let used = if input {
-            &mut self.used_loc_in
-        } else {
-            &mut self.used_loc_out
-        };
+        let span = if span == 0 { 1 } else { span };
         if explicit >= 0 {
             let loc = explicit as u32;
-            let mut i = 0usize;
-            while i < used.len() {
-                if used[i] == loc {
-                    return Err(self.err_at(
-                        line,
-                        format!(
-                            "duplicate {} location {} ('{}')",
-                            if input { "input" } else { "output" },
-                            loc,
-                            name
-                        )
-                        .as_str(),
-                    ));
+            let mut s = 0u32;
+            while s < span {
+                let used = if input {
+                    &self.used_loc_in
+                } else {
+                    &self.used_loc_out
+                };
+                let mut i = 0usize;
+                while i < used.len() {
+                    if used[i] == loc + s {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "duplicate {} location {} ('{}')",
+                                if input { "input" } else { "output" },
+                                loc + s,
+                                name
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    i += 1;
                 }
-                i += 1;
+                s += 1;
             }
-            used.push(loc);
+            let mut s = 0u32;
+            while s < span {
+                if input {
+                    self.used_loc_in.push(loc + s);
+                } else {
+                    self.used_loc_out.push(loc + s);
+                }
+                s += 1;
+            }
             Ok(loc)
         } else {
             let mut loc = 0u32;
             loop {
+                let used = if input {
+                    &self.used_loc_in
+                } else {
+                    &self.used_loc_out
+                };
                 let mut taken = false;
                 let mut i = 0usize;
                 while i < used.len() {
-                    if used[i] == loc {
+                    if used[i] >= loc && used[i] < loc + span {
                         taken = true;
                     }
                     i += 1;
@@ -431,7 +443,15 @@ impl Lowerer {
                 }
                 loc += 1;
             }
-            used.push(loc);
+            let mut s = 0u32;
+            while s < span {
+                if input {
+                    self.used_loc_in.push(loc + s);
+                } else {
+                    self.used_loc_out.push(loc + s);
+                }
+                s += 1;
+            }
             self.auto_locations += 1;
             Ok(loc)
         }
@@ -460,8 +480,13 @@ impl Lowerer {
             self.b.decorate_builtin(var, bi)?;
         } else {
             let input = kind == SymKind::GlobalIn;
-            let assigned =
-                self.alloc_location(input, location, line, name)?;
+            let assigned = self.alloc_location(
+                input,
+                location,
+                ty.cols,
+                line,
+                name,
+            )?;
             self.b.decorate_location(var, assigned)?;
             loc = assigned as i32;
         }
@@ -500,6 +525,8 @@ impl Lowerer {
             scope: 0,
             used: false,
             location: loc,
+            member: -1,
+            block_var: 0,
         })
     }
 
@@ -531,7 +558,7 @@ impl Lowerer {
         let spec: Option<(GlslType, SymKind, Option<BuiltIn>, i32)> =
             match name {
                 "gl_Position" if vertex => Some((
-                    GlslType { base: Base::Float, comps: 4 },
+                    GlslType::vec(Base::Float, 4),
                     SymKind::BuiltinOut,
                     Some(BuiltIn::Position),
                     -1,
@@ -555,13 +582,13 @@ impl Lowerer {
                     -1,
                 )),
                 "gl_FragColor" if !vertex => Some((
-                    GlslType { base: Base::Float, comps: 4 },
+                    GlslType::vec(Base::Float, 4),
                     SymKind::GlobalOut,
                     None,
                     0,
                 )),
                 "gl_FragCoord" if !vertex => Some((
-                    GlslType { base: Base::Float, comps: 4 },
+                    GlslType::vec(Base::Float, 4),
                     SymKind::BuiltinIn,
                     Some(BuiltIn::FragCoord),
                     -1,
@@ -573,7 +600,7 @@ impl Lowerer {
                     -1,
                 )),
                 "gl_PointCoord" if !vertex => Some((
-                    GlslType { base: Base::Float, comps: 2 },
+                    GlslType::vec(Base::Float, 2),
                     SymKind::BuiltinIn,
                     Some(BuiltIn::PointCoord),
                     -1,
@@ -640,6 +667,17 @@ impl Lowerer {
                     is_const: sym.kind == SymKind::Const,
                 })
             }
+            SymKind::UniformMember | SymKind::PushMember => {
+                self.load_uniform_member(idx, None, line)
+            }
+            SymKind::UniformBlock => Err(self.err_at(
+                line,
+                format!(
+                    "uniform block instance '{}' used without a member",
+                    sym.name
+                )
+                .as_str(),
+            )),
             _ => {
                 let ty_id = self.type_id(sym.ty)?;
                 let id = self.b.load(ty_id, sym.id)?;
@@ -761,6 +799,12 @@ pub fn lower_glsl_subset(
         statements: 0,
         scope: 0,
         frag_depth_used: false,
+        loose: Vec::new(),
+        loose_binding: -1,
+        loose_set: -1,
+        uniform_blocks: Vec::new(),
+        used_bindings: Vec::new(),
+        push_block_seen: false,
     };
     lw.b.capability(Capability::Shader)?;
     lw.b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450)?;
@@ -777,6 +821,21 @@ pub fn lower_glsl_subset(
         }
         lw.parse_global()?;
     }
+    // Loose uniforms gather into the synthesized std140
+    // block before main's body loads any of them. The
+    // synthesized block is reported first in
+    // uniform_blocks (declaration order of its members).
+    let explicit_blocks =
+        std::mem::replace(&mut lw.uniform_blocks, Vec::new());
+    lw.finalize_loose_uniforms()?;
+    let mut blocks =
+        std::mem::replace(&mut lw.uniform_blocks, Vec::new());
+    let mut bi = 0usize;
+    while bi < explicit_blocks.len() {
+        blocks.push(explicit_blocks[bi].clone());
+        bi += 1;
+    }
+    lw.uniform_blocks = blocks;
     lw.bump();
     lw.bump();
     lw.expect_sym("(")?;
@@ -899,6 +958,7 @@ pub fn lower_glsl_subset(
         inputs,
         outputs,
         statements: lw.statements,
+        uniform_blocks: lw.uniform_blocks.clone(),
     })
 }
 
