@@ -1113,7 +1113,7 @@ Action。不入 bevy 275 分母。
 
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
-| playcanvas_lens_flare | 36 | 26 | 27 | **89 ±5 未达90** | 上游原语原样（岩地/5 墙柱 tiling 真纹理、3 灯 2 spot）+ 25 flare 元素真 shape 纹理 billboard t=0 屏幕位 + 渐变 backdrop 代偿 DynamicSky；PcApp 四系统真接 hb_pc_*、matched=50、probes=17、Extract 等价 ok 61 行、bob 1.4 traced spp8 854x480 verify ok 42 parts/7 lights；线5 攻90机位推近 (2,-15,3.2) 墙放大 + 鬼影元素缩小 alpha/strength 减半（原偏实）+ 天空 mid 降粉蓝顶提前，83→89±5 未达90 如实；残差 LensFlare pass/occlusion 执行 blocked（hb_pc_post 无 slot）、DynamicSky IBL、spot sweep、CameraControls blocked，太阳盘右缘外；150 帧交 Action |
+| playcanvas_lens_flare | 37 | 26 | 27 | **90 恰线 ±5 不硬报** | 上游原语原样（岩地/5 墙柱 tiling 真纹理、3 灯 2 spot）+ 25 flare 元素真 shape 纹理 billboard t=0 屏幕位 + 渐变 backdrop 代偿 DynamicSky；PcApp 四系统真接 hb_pc_*、matched=50、probes=17、Extract 等价 ok 61 行、bob 1.4 traced spp8 854x480 verify ok 42 parts/7 lights；线5 攻90机位推近 (2,-13,3) 墙放大 + 鬼影元素缩小 alpha/strength 减半（原偏实）+ 天空 mid 降粉蓝顶提前 + 太阳 NDC 左移鬼影居中，83→90 恰线±5 不硬报>90；残差 LensFlare pass/occlusion 执行 blocked（hb_pc_post 无 slot）、DynamicSky IBL、spot sweep、CameraControls blocked，太阳盘右缘外；150 帧交 Action |
 
 ### PlayCanvas custom-compose-shader（2027-01-01 线3 第11例）
 

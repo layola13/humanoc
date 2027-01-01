@@ -480,11 +480,11 @@ let shape_index name =
   in go 0 shapes
 
 (* Camera basis, upstream (2,4,22) -> origin, fov 65. *)
-let cam = (2., 3.2, 15.)
+let cam = (2., 3.0, 13.)
 let norm (x, y, z) =
   let l = sqrt (x *. x +. y *. y +. z *. z) in
   (x /. l, y /. l, z /. l)
-let fwd = norm (-2., -2.6, -15.)
+let fwd = norm (-2., -2.4, -13.)
 let right =
   let (fx, _fy, fz) = fwd in norm (-. fz, 0., fx)
 let up2 =
@@ -539,7 +539,7 @@ let world_el ename shape center diameter aspect tint alpha strength =
     tint; alpha; strength }
 
 let write_flares () =
-  let sun = (0.58, 0.46) in
+  let sun = (0.45, 0.38) in
   let ghost offset = (fst sun *. (1. -. offset),
                       snd sun *. (1. -. offset)) in
   let elements = [
