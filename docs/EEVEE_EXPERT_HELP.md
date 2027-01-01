@@ -6,19 +6,15 @@
 > `docs/EEVEE_LEDGER.md`、`docs/PC_LEDGER.md` 与 git log 实测，
 > 不编数；不同线的数字口径（HDR/LDR、场景、阈值标度）互不相同，
 > 不跨线求和、不互比冒充同一进度。快照基线：eevee 分支
-> HEAD `e810abc`（线1 fog-glow 有限面板水平
-> segment）及同日各线最新轮（线2 clearcoat 直接
-> 衰减 E_coat 形 `18f5b15`、线3 LTC shape
-> extension `92e36a2`、线4 reflected-skybox
-> split `6fb17f6`、线5 PCSS 11-tap 双线性
-> visibility PCF `a29e943`、线6 temporal bloom
-> Catmull-Rom history `27fe7fc`、线7 analytic
-> body-AABB shadow occlusion `4a6da95`、线8 本轮
-> BRDF LUT sqrt 节点轴采样，见 §2.4；此前线8
-> shadow PCF 圆盘边缘权重 `05d3b0c`、per-lobe
-> 方向 envAtlas 真采样）；
-> §2.1 另列调度快照数（与仓内轮次口径不同处已标注，
-> 不混算）。日期 2027-01-01。
+> HEAD `4ffe84d1`（线1 planar reflection
+> single-source gain，2027-01-02 深夜本地提交、
+> 未 push）及线8 本轮 shadow PCSS 搜索支撑
+> 覆盖半影伸展 + 7-tap 圆盘核（见 §2.4 末）；
+> §2.5 他线 selftest 数仍为 `e810abc` 时点
+> 自报、本轮未复测他线不代报新数，线8 已
+> 更新至 109。§2.1 另列调度快照数（与仓内
+> 轮次口径不同处已标注，不混算）。
+> 日期 2027-01-02。
 
 ---
 
@@ -341,11 +337,45 @@ V=N、sheen SH/Charlie 加权积分、transmission
 eta²/厚度/多散射、Extract 几何 probe 烘焙；
 pc 青光缺失保留登记待 eevee 正确后回修。
 
-### 2.5 各线 selftest（HEAD `e810abc` 各线最新轮自报，线8 本轮更新）
+后续轮（线8，2027-01-02 深夜）：VNDF BRDF
+LUT 采样（selftest 100）；shadow PCSS
+blocker search 真接线（binding 6 plain-depth
+第二 view、selftest 101）；bloom 金字塔
+RGBA16F HDR 中间层（core_peak 1.000→2.287
+真值、halo 5.11/255）；planar pass 真渲染
+（接收面反射射线替生成 blob、selftest 105、
+planar delta +9.2→+13.9）+ planar RGBA16F
+HDR mip 链/roughness lod/能量守恒重标
+（selftest 107、planar delta +14.0、all
+33.2）；shadow PCSS 半影截断修复（搜索
+9×9/81 taps、clamp 8、selftest 108）。本轮
+补 **shadow PCSS 搜索支撑覆盖半影伸展 +
+7-tap 圆盘核**：搜索支撑 12.5 texel 只对齐
+光半径、远接收（深度 0.90 半影 25.5 texel）
+窗外 blocker 漏检漏光，搜索间距 3→6 texel
+同 81 taps 支撑 24.5 texel、核 5→7 taps
+支撑 3.5 texel、物理支撑 clamp [1.25,30]
+texel；精确圆盘 oracle MAE 深度 0.45/0.70/
+0.90/0.98 = 0.0130/0.0286/0.0609/0.0847
+→ 0.0103/0.0201/0.0323/0.0346，selftest
+108→109、shadow/all words 15856/18380→
+18560/21092，五带 17.5/26.2/31.5/16.2/33.2
+逐数不变（welcome 半影本在旧窗内，如实
+登记非画面收益），probe+bloom_probe 双
+exit 0、坏 ICD exit 3。残余：生成圆盘深度
+非 shadow atlas/tilemap/VSM、6-texel 搜索
+间距薄 blocker/平均偏差、深度约 0.93 以远
+边缘仍可漏、Extract 几何 probe/planar
+projective pass、split-sum V=N、sheen
+法线向 lod、transmission eta²/厚度/
+多散射；pc 青光缺失保留登记待 eevee
+正确后回修。细节见 EEVEE_SHADER_EXEC 末节。
+
+### 2.5 各线 selftest（他线为 HEAD `e810abc` 时点自报未复测，线8 本轮更新）
 
 core 224 / light 53 / deferred 66 / material
 main 125 / probe 124 / volume 223 /
-post 243 / shader 99（本轮），各线 commit
+post 243 / shader 109（本轮），各线 commit
 自报全绿，GPU/CPU exact 100%、
 max_byte_diff 1（线1轮）。各线独立计数，
 不求和。已真执行清单（各线最新轮）：

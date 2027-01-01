@@ -178,10 +178,27 @@
   107→108、shadow/all words
   8412/10944→15856/18380 成本如实，五带
   逐数不变 welcome 深度本不截断，见
-  EEVEE_SHADER_EXEC 末节）。台账快照刷新：
-  诊断时点 eevee HEAD `741d9bd9`（线3 LTC
-  cone subdivision，2027-01-02 深夜），线8
-  本轮在此之上本地提交；他线数字以各自
+  EEVEE_SHADER_EXEC 末节）。后续轮：
+  shadow PCSS 搜索支撑覆盖半影伸展 +
+  7-tap 圆盘核（搜索间距 3→6 texel 同
+  81 taps 支撑 12.5→24.5 texel、核 5→7
+  taps 支撑 3.5 texel、物理支撑 clamp
+  [1.25,30] texel 深度 1 最大半影不截断，
+  CPU/GLSL 单源；oracle MAE 深度 0.45
+  0.0130→0.0103、0.70 0.0286→0.0201、
+  0.90 0.0609→0.0323、0.98
+  0.0847→0.0346，远端漏光 uv(0.80,0.5)
+  深度 0.90 factor 1→0.952，selftest
+  108→109、shadow/all words
+  15856/18380→18560/21092，五带逐数不变
+  welcome 半影本在旧窗内；6-texel 间距
+  薄 blocker/平均偏差与深度约 0.93 以远
+  残余漏光登记，见 EEVEE_SHADER_EXEC
+  末节）。台账快照刷新：
+  诊断时点 eevee HEAD `4ffe84d1`（线1
+  planar reflection single-source gain，
+  2027-01-02 深夜），线8
+  本轮在此之上本地提交不 push；他线数字以各自
   commit 自报为准不代报、本轮未复测他线。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
@@ -222,8 +239,10 @@
   发射并真 draw 一帧五带（执行面）。这**不等于** welcome
   已接通 Eevee：无场景几何/相机/Extract 进 Eevee pass、
   envAtlas 为 frame 值捕获场景烘焙（非 Extract 几何
-  sphere-probe 烘焙）、planar/shadow 纹理仍生成数据
-  （非 planar pass 渲染/shadow atlas，blocked #12）、
+  sphere-probe 烘焙）、planar 为正交接收面 pass
+  真渲染（非 projective mirrored-camera pass）、
+  shadow 深度仍生成圆盘数据（非 shadow
+  atlas/tilemap/VSM，blocked #12）、
   backdrop cull FRONT 与 vertexColorGamma 未表示、五带
   帧不是 welcome 场景帧。未接通不报完成，welcome 验收
   仍只认 bob traced。
