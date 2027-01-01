@@ -1062,3 +1062,25 @@ shadow atlas 单 tap 螺旋偏移 + HG 相位 + TAA 轮换噪声
   traced spp8 单帧 verify ok（2 parts/4 lights）入
   preview/png/，traced 注册表登记 spp8；150 帧交
   Action，不冒充。
+
+### PlayCanvas anti-aliasing / taa（2027-01-01 线6 整合攻90）
+
+对照基准：上游 thumbnail-large + 源码参数
+（camera-frame/anti-aliasing、camera-frame/taa；
+pbr-house 真资产 + playcanvas-cube + table-mountain
+env-atlas）。两例原在 pc-aa/pc-taa worktree 建成
+（aa 86±5、taa 89±5），本轮整合入 playcanvas 树
+（build_example 名单/gallery/traced 注册表/台账）
+并攻90：aa 派生 GLB 保留真 images/textures 段、
+逐 part material 指回原 baseColorTexture（bob 1.4
+真贴图，旧平色采样降为 tint；slabob 1.3.3 忽略
+贴图/白爆，须主树 bob 同 submodule 指针）、背景
+换模糊 backdrop 纹理面（替 sky bands+山影平面）、
+填充光/曝光/相机调参；taa 相机略近、backdrop
+去金调绿。bob traced 唯一验收，fast 不进台账；
+150 帧交 Action。不入 bevy 275 分母。
+
+| 例 | 构 | 光 | 色 | 总 | 形态/残差 |
+|---|---|---|---|---|---|
+| playcanvas_anti_aliasing | 37 | 26 | 26 | **89 ±5 未硬报达标** | pbr-house 716 part 真资产真贴图 + cube 真载 + pattern 标牌真程序几何，PcApp 四系统真接 hb_pc_*、matched=723、Extract 等价 ok 764 行、bob traced spp4 854x480 verify ok 733 parts/3 lights；残差 SMAA 执行/AA 切换 blocked（hb_pc_post 无 slot）、CameraControls 输入/cube 动画 blocked（静态缩略图姿态）、env-atlas 以 backdrop 纹理面代偿（无 IBL 真采样）、底边背景带、屋顶偏暗；ambient-occlusion 例 Draco loud blocked 换例 |
+| playcanvas_taa | 37 | 27 | 26 | **90 恰线 ±5 不硬报** | pbr-house 按材质合并真资产（顶点/纹理字节原样）+ cube t=0 轨道位，PcApp 四系统真接、matched=8、Extract 等价 ok 20 行、bob traced spp8 verify ok 5 parts/2 lights；残差 TAA jitter/history/upscale 执行、cube 动画、CameraControls 输入、env IBL 真采样 blocked，backdrop 代偿 env skybox |

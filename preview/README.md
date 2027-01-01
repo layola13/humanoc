@@ -538,3 +538,23 @@ png/playcanvas_volumetric_fog.png（verify ok 9 parts/2
 lights，Extract 等价 ok 24 行，traced 注册表 spp8）；
 150 帧交 Action。相似度 86±5 估（35/26/25，低于 90
 如实；天空淡奶油 vs 薰衣草渐变、光束弱于上游）。
+
+PlayCanvas anti-aliasing（2027-01-01 线6 整合攻90）：
+examples/playcanvas_anti_aliasing（pbr-house 716 part
+真资产真贴图 + playcanvas-cube + pattern 斜纹标牌，
+2D UI 排除），本地 bob 1.4（主树同 submodule 指针）
+854×480 traced spp4 单帧入
+png/playcanvas_anti_aliasing.png（verify ok 733
+parts/3 lights，Extract 等价 ok 764 行，traced
+注册表 spp4）；150 帧交 Action。相似度 89±5
+（37/26/26，未硬报达标）登记 docs/SIMILARITY.md
+非 bevy 节。
+
+PlayCanvas taa（2027-01-01 线6 整合，线7 建例）：
+examples/playcanvas_taa（pbr-house 按材质合并真资产
++ playcanvas-cube t=0 轨道位，2D UI 排除），本地
+bob 1.4 854×480 traced spp8 单帧入
+png/playcanvas_taa.png（verify ok 5 parts/2 lights，
+Extract 等价 ok 20 行，traced 注册表 spp8）；
+150 帧交 Action。相似度 90 恰线±5（37/27/26，
+不硬报）登记 docs/SIMILARITY.md 非 bevy 节。

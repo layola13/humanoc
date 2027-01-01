@@ -518,7 +518,7 @@ let backdrop_png () =
     let u = float_of_int x /. float_of_int w in
     let v = 1. -. float_of_int y /. float_of_int h in
     let sky =
-      mix3 (0.88, 0.86, 0.78) (0.25, 0.45, 0.70)
+      mix3 (0.90, 0.90, 0.84) (0.30, 0.52, 0.78)
         (smooth 0.34 0.62 v) in
     let sky =
       mix3 sky (0.70, 0.80, 0.88) (smooth 0.34 0.50 v *. 0.45) in
@@ -529,19 +529,19 @@ let backdrop_png () =
       0.385 +. 0.045 *. sin (u *. 9. +. 1.7)
       +. 0.03 *. sin (u *. 23. +. 0.4) in
     let c =
-      mix3 c (0.30, 0.40, 0.48)
+      mix3 c (0.32, 0.44, 0.50)
         (smooth (ridge1 +. 0.035) (ridge1 -. 0.035) v *. 0.85) in
     let ridge2 =
       0.325 +. 0.04 *. sin (u *. 7. +. 4.2)
       +. 0.025 *. sin (u *. 19. +. 2.1) in
     let c =
-      mix3 c (0.28, 0.32, 0.26)
+      mix3 c (0.30, 0.38, 0.30)
         (smooth (ridge2 +. 0.03) (ridge2 -. 0.03) v *. 0.9) in
     let blotch =
       0.5 +. 0.5 *. sin (u *. 31. +. sin (v *. 40.) *. 2.)
       *. sin (v *. 55. +. u *. 12.) in
     let fore =
-      mix3 (0.34, 0.32, 0.20) (0.52, 0.46, 0.30) blotch in
+      mix3 (0.38, 0.42, 0.30) (0.56, 0.55, 0.42) blotch in
     let c = mix3 c fore (smooth 0.30 0.20 v) in
     let c = mix3 c (0.85, 0.80, 0.68) (glow *. smooth 0.36 0.12 v *. 0.4) in
     c)

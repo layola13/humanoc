@@ -15,17 +15,15 @@
    GLBs themselves, pinned size+md5 fetch, never
    committed, no procedural proxy (house 716 mesh nodes
    all named defaultMaterial; bob disambiguates them as
-   defaultMaterial[_N], probed). bob does not apply the
-   house baseColorTexture (probed grey), so gen derives
-   house_colored.glb from the true asset: same geometry,
-   per-part baseColorFactor sampled from the asset's own
-   baseColor JPEGs at vertex UVs (see derivation note
-   below; registered flat-colour deviation). Env atlas
-   is fetched
-   pinned for the declaration; bob has no env-atlas
-   skybox face, so the sky is compensated by gradient
-   sky bands + a muted mountain silhouette strip +
-   area fills (registered, not env sampling).
+   defaultMaterial[_N], probed). gen derives
+   house_colored.glb keeping the true images/textures
+   segments, per-part material pointing back at its
+   original baseColorTexture (bob 1.4 applies it;
+   sampled mean colour is only a tint). Env atlas is
+   fetched pinned for the declaration; bob has no
+   env-atlas skybox face, so the sky is compensated by
+   a blurred backdrop texture plane + area fills
+   (registered, not env sampling).
    Pattern sign is true procedural geometry (upstream
    builds it from box primitives too), baked at 1/100
    scale in bob z-up coords; bar width widened x2 vs
@@ -149,22 +147,13 @@ let write_boxes path boxes =
     boxes;
   Glb.write path !verts !tris
 (* ---- house colour derivation ----
-   bob does not apply this asset's baseColorTexture (probed
-   2026-12-31: texture, factor-in-original, UV-constant and
-   small-PNG variants all render grey; the same factor path
-   on a derived file renders colour). Compensation, true
-   asset only: decode the asset's own baseColor JPEGs
-   (baseline SOF0, 1x1 sampling; DC block-average decode,
-   no IDCT needed for per-part mean colour), sample each
-   part's vertex UVs, and write house_colored.glb: same
-   geometry segment byte-for-byte, one material per part
-   with baseColorFactor = sampled mean colour (sRGB
-   values; bob factor path calibrated on the probe frame),
-   metallic 0, roughness 0.85, doubleSided. Images/
-   textures/samplers dropped, bin truncated to geometry.
-   Registered deviation: per-part flat colour instead of
-   per-texel texture; geometry/normals/UVs are the true
-   asset's. *)
+   Decode the asset own baseColor JPEGs (baseline SOF0,
+   DC block-average) and sample each part vertex UVs for
+   a mean-colour tint; write house_colored.glb with the
+   true geometry/images/samplers/textures segments kept
+   and one material per part pointing back at its
+   original baseColorTexture (bob 1.4 applies it;
+   slabob 1.3.3 ignored it, probed grey). *)
 module Jpeg_dc = struct
   type huff = { mincode : int array; maxcode : int array;
                 valptr : int array; symbols : int array }
@@ -468,14 +457,17 @@ let derive_house_colored () =
     let tex_source = Array.map (fun o -> field_int o "source" 0)
         (split_objects tex_seg) in
     let mat_image = ref [] in
+    let mat_tex = ref [] in
     let pos = ref 0 in
     (try while true do
        let (tex, p1) =
          int_after mat_seg "\"baseColorTexture\":{\"index\":" !pos in
        mat_image := tex_source.(tex) :: !mat_image;
+       mat_tex := tex :: !mat_tex;
        pos := p1
      done with _ -> ());
     let mat_image = Array.of_list (List.rev !mat_image) in
+    let mat_tex = Array.of_list (List.rev !mat_tex) in
     if Array.length parts <> 716 || Array.length mat_image <> 2 then
       fail "house glb: parts=%d materials=%d (want 716/2)"
         (Array.length parts) (Array.length mat_image);
@@ -515,16 +507,34 @@ let derive_house_colored () =
         sb := !sb +. float_of_int (Char.code (Bytes.get rgb (o + 2)))
       done;
       let inv = 1. /. (float_of_int count *. 255.) in
-      (!sr *. inv, !sg *. inv, !sb *. inv)) parts in
+      (* Per-part mean washes out vs per-texel texture:
+         saturation/contrast lift (registered compensation,
+         line6 2027-01-01 similarity pass). *)
+      let r = !sr *. inv and g = !sg *. inv and b = !sb *. inv in
+      let m = (r +. g +. b) /. 3. in
+      let lift c =
+        let c = m +. (c -. m) *. 1.4 in
+        let c = if c <= 0. then 0. else c ** 1.12 in
+        max 0. (min 1. c)
+      in
+      (lift r, lift g, lift b)) parts in
+    (* Keep the true images/samplers/textures segments and
+       point each part material back at its original
+       baseColorTexture (clean material JSON, the form bob
+       applies in the taa merged house); sampled mean colour
+       stays as a mild tint normalised toward white so a
+       bob texture miss still reads coloured, not grey. *)
     let buf = Buffer.create (String.length json) in
-    Buffer.add_string buf (String.sub json 0 p_images);
+    Buffer.add_string buf (String.sub json 0 p_materials);
     Buffer.add_string buf "\"materials\":[";
     Array.iteri (fun i (r, g, b) ->
       if i > 0 then Buffer.add_char buf ',';
+      let tint c = 0.55 +. 0.45 *. c in
       Buffer.add_string buf
         (Printf.sprintf
-           "{\"name\":\"part%d\",\"doubleSided\":true,\"emissiveFactor\":[0,0,0],\"pbrMetallicRoughness\":{\"baseColorFactor\":[%.5f,%.5f,%.5f,1],\"metallicFactor\":0,\"roughnessFactor\":0.85}}"
-           i r g b)) colors;
+           "{\"name\":\"part%d\",\"doubleSided\":true,\"emissiveFactor\":[0,0,0],\"pbrMetallicRoughness\":{\"baseColorFactor\":[%.5f,%.5f,%.5f,1],\"baseColorTexture\":{\"index\":%d},\"metallicFactor\":0,\"roughnessFactor\":0.85}}"
+           i (tint r) (tint g) (tint b)
+           mat_tex.(snd parts.(i)))) colors;
     Buffer.add_string buf "],";
     let counter = ref 0 in
     let i = ref 0 in
@@ -545,19 +555,11 @@ let derive_house_colored () =
         Buffer.add_char buf mesh_seg.[!i]; incr i
       end
     done;
-    Buffer.add_string buf (String.sub json p_nodes (p_samplers - p_nodes));
+    Buffer.add_string buf (String.sub json p_nodes (p_scene - p_nodes));
     Buffer.add_string buf
-      (String.sub json p_scene (p_textures - p_scene - 1));
-    Buffer.add_string buf "}";
-    let geo_len = let (o, l, _) = bvs.(3) in o + l in
+      (String.sub json p_scene (String.length json - p_scene));
+    let geo_len = String.length glb - bin_off in
     let new_json = Buffer.contents buf in
-    let new_json =
-      let key = "\"buffers\":[{\"byteLength\":" in
-      let i = find_from new_json key 0 + String.length key in
-      let j = ref i in
-      while new_json.[!j] >= '0' && new_json.[!j] <= '9' do incr j done;
-      String.sub new_json 0 i ^ string_of_int geo_len
-      ^ String.sub new_json !j (String.length new_json - !j) in
     let pad_json =
       let r = String.length new_json mod 4 in
       if r = 0 then new_json else new_json ^ String.make (4 - r) ' ' in
@@ -580,6 +582,221 @@ let derive_house_colored () =
       "playcanvas_anti_aliasing: derived %s (716 part colours sampled)\n%!"
       dst
   end
+let write_bin name s =
+  let oc = open_out_bin name in
+  output_string oc s; close_out oc
+
+let add_u32 buf v =
+  for i = 0 to 3 do
+    Buffer.add_char buf (Char.chr ((v lsr (8 * i)) land 255))
+  done
+
+let add_f32 buf v =
+  let b = Int32.bits_of_float v in
+  for i = 0 to 3 do
+    Buffer.add_char buf
+      (Char.chr
+         (Int32.to_int
+            (Int32.logand (Int32.shift_right_logical b (8 * i)) 0xffl)))
+  done
+
+let pad4 buf c =
+  while Buffer.length buf mod 4 <> 0 do Buffer.add_char buf c done
+
+let write_glb name json binout =
+  let jbuf = Buffer.create (String.length json + 4) in
+  Buffer.add_string jbuf json; pad4 jbuf ' ';
+  pad4 binout '\000';
+  let total = 12 + 8 + Buffer.length jbuf + 8 + Buffer.length binout in
+  let out = Buffer.create total in
+  Buffer.add_string out "glTF"; add_u32 out 2; add_u32 out total;
+  add_u32 out (Buffer.length jbuf); Buffer.add_string out "JSON";
+  Buffer.add_buffer out jbuf;
+  add_u32 out (Buffer.length binout); Buffer.add_string out "BIN\000";
+  Buffer.add_buffer out binout;
+  write_bin name (Buffer.contents out)
+
+(* ---- minimal JSON parser (GLB JSON chunk only) ---- *)
+type json = Null | Bool of bool | Num of float | Str of string
+  | Arr of json list | Obj of (string * json) list
+
+(* ---- backdrop: env-atlas sky compensation ---- *)
+let crc_table =
+  Array.init 256 (fun n ->
+    let c = ref n in
+    for _ = 1 to 8 do
+      c := if !c land 1 <> 0 then 0xEDB88320 lxor (!c lsr 1)
+           else !c lsr 1
+    done; !c)
+
+let crc32 s =
+  let c = ref 0xFFFFFFFF in
+  String.iter
+    (fun ch ->
+       c := crc_table.((!c lxor Char.code ch) land 255)
+            lxor (!c lsr 8))
+    s;
+  !c lxor 0xFFFFFFFF
+
+let adler32 s =
+  let a = ref 1 and b = ref 0 in
+  String.iter
+    (fun ch ->
+       a := (!a + Char.code ch) mod 65521;
+       b := (!b + !a) mod 65521)
+    s;
+  (!b lsl 16) lor !a
+
+let be32 v =
+  String.init 4 (fun i -> Char.chr ((v lsr (24 - 8 * i)) land 255))
+
+let png_chunk typ data =
+  be32 (String.length data) ^ typ ^ data
+  ^ be32 (crc32 (typ ^ data))
+
+(* RGB PNG, stored-zlib (no external tools). px x y with
+   y from top, returns (r,g,b) 0..1. *)
+let png_rgb w h px =
+  let raw = Buffer.create (h * (w * 3 + 1)) in
+  for y = 0 to h - 1 do
+    Buffer.add_char raw '\000';
+    for x = 0 to w - 1 do
+      let (r, g, b) = px x y in
+      let byte v =
+        Char.chr (max 0 (min 255 (int_of_float (v *. 255. +. 0.5)))) in
+      Buffer.add_char raw (byte r);
+      Buffer.add_char raw (byte g);
+      Buffer.add_char raw (byte b)
+    done
+  done;
+  let raw = Buffer.contents raw in
+  let z = Buffer.create (String.length raw + 64) in
+  Buffer.add_string z "\120\001";
+  let rec blocks off =
+    let len = min 65535 (String.length raw - off) in
+    let last = off + len = String.length raw in
+    Buffer.add_char z (if last then '\001' else '\000');
+    Buffer.add_char z (Char.chr (len land 255));
+    Buffer.add_char z (Char.chr (len lsr 8));
+    Buffer.add_char z (Char.chr (lnot len land 255));
+    Buffer.add_char z (Char.chr (lnot (len lsr 8) land 255));
+    Buffer.add_substring z raw off len;
+    if not last then blocks (off + len)
+  in
+  blocks 0;
+  Buffer.add_string z (be32 (adler32 raw));
+  "\137PNG\r\n\026\n"
+  ^ png_chunk "IHDR" (be32 w ^ be32 h ^ "\008\002\000\000\000")
+  ^ png_chunk "IDAT" (Buffer.contents z)
+  ^ png_chunk "IEND" ""
+
+let clamp01 v = max 0. (min 1. v)
+let smooth a b x =
+  let t = clamp01 ((x -. a) /. (b -. a)) in t *. t *. (3. -. 2. *. t)
+let mix3 (r1, g1, b1) (r2, g2, b2) t =
+  (r1 +. (r2 -. r1) *. t, g1 +. (g2 -. g1) *. t, b1 +. (b2 -. b1) *. t)
+
+(* Sky gradient + sun glow upper right + two soft mountain
+   ridges + warm olive foreground, matching the upstream
+   thumbnail's table-mountain env backdrop impression. *)
+let backdrop_png () =
+  let w = 1024 and h = 512 in
+  png_rgb w h (fun x y ->
+    let u = float_of_int x /. float_of_int w in
+    let v = 1. -. float_of_int y /. float_of_int h in
+    let sky =
+      mix3 (0.90, 0.90, 0.84) (0.30, 0.52, 0.78)
+        (smooth 0.34 0.62 v) in
+    let sky =
+      mix3 sky (0.70, 0.80, 0.88) (smooth 0.34 0.50 v *. 0.45) in
+    let du = u -. 0.82 and dv = (v -. 0.50) *. 1.6 in
+    let glow = exp (-. (du *. du +. dv *. dv) *. 8.) in
+    let c = mix3 sky (1.0, 0.98, 0.92) (glow *. 0.95) in
+    let ridge1 =
+      0.385 +. 0.045 *. sin (u *. 9. +. 1.7)
+      +. 0.03 *. sin (u *. 23. +. 0.4) in
+    let c =
+      mix3 c (0.32, 0.44, 0.50)
+        (smooth (ridge1 +. 0.035) (ridge1 -. 0.035) v *. 0.85) in
+    let ridge2 =
+      0.325 +. 0.04 *. sin (u *. 7. +. 4.2)
+      +. 0.025 *. sin (u *. 19. +. 2.1) in
+    let c =
+      mix3 c (0.30, 0.38, 0.30)
+        (smooth (ridge2 +. 0.03) (ridge2 -. 0.03) v *. 0.9) in
+    let blotch =
+      0.5 +. 0.5 *. sin (u *. 31. +. sin (v *. 40.) *. 2.)
+      *. sin (v *. 55. +. u *. 12.) in
+    let fore =
+      mix3 (0.38, 0.42, 0.30) (0.56, 0.55, 0.42) blotch in
+    let c = mix3 c fore (smooth 0.30 0.20 v) in
+    let c = mix3 c (0.85, 0.80, 0.68) (glow *. smooth 0.36 0.12 v *. 0.4) in
+    c)
+
+let write_backdrop () =
+  (* Plane x[-26,26] at scene y=-8, z[-10,20]; glTF (x,z,-y)
+     so y_gltf = z_scene, z_gltf = 8. Normal toward camera
+     scene +y = glTF -z. UV v=0 at bottom (z_scene=-6). *)
+  let png = backdrop_png () in
+  let pos = Buffer.create 64 and nor = Buffer.create 64
+  and uv = Buffer.create 64 and idx = Buffer.create 64 in
+  List.iter
+    (fun (x, z, uu, vv) ->
+       add_f32 pos x; add_f32 pos z; add_f32 pos 8.;
+       add_f32 nor 0.; add_f32 nor 0.; add_f32 nor (-1.);
+       add_f32 uv uu; add_f32 uv vv)
+    [ (-26., -10., 0., 1.); (26., -10., 1., 1.);
+      (26., 20., 1., 0.); (-26., 20., 0., 0.) ];
+  List.iter (add_u32 idx) [0; 1; 2; 0; 2; 3];
+  let binout = Buffer.create 1024 in
+  let offsets = ref [] in
+  List.iter
+    (fun b ->
+       offsets := Buffer.length binout :: !offsets;
+       Buffer.add_buffer binout b; pad4 binout '\000')
+    [pos; nor; uv; idx];
+  let img_off = Buffer.length binout in
+  Buffer.add_string binout png; pad4 binout '\000';
+  let offs = List.rev !offsets in
+  let lens = List.map Buffer.length [pos; nor; uv; idx] in
+  let view_json =
+    String.concat ","
+      (List.map2
+         (fun o l ->
+            Printf.sprintf
+              "{\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d}" o l)
+         offs lens)
+    ^ Printf.sprintf
+        ",{\"buffer\":0,\"byteOffset\":%d,\"byteLength\":%d}"
+        img_off (String.length png) in
+  let json =
+    Printf.sprintf
+      "{\"asset\":{\"version\":\"2.0\",\"generator\":\
+       \"humanoc playcanvas_anti_aliasing gen backdrop\"},\
+       \"scene\":0,\"scenes\":[{\"nodes\":[0]}],\
+       \"nodes\":[{\"name\":\"backdrop\",\"mesh\":0}],\
+       \"meshes\":[{\"name\":\"backdrop\",\"primitives\":[{\"attributes\":\
+       {\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\
+       \"indices\":3,\"material\":0}]}],\
+       \"materials\":[{\"name\":\"backdrop\",\"doubleSided\":true,\
+       \"emissiveFactor\":[2.2,2.2,2.2],\"emissiveTexture\":{\"index\":0},\
+       \"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\
+       \"baseColorFactor\":[0.75,0.75,0.75,1],\
+       \"metallicFactor\":0,\"roughnessFactor\":1}}],\
+       \"textures\":[{\"sampler\":0,\"source\":0}],\
+       \"images\":[{\"mimeType\":\"image/png\",\"bufferView\":4}],\
+       \"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\
+       \"wrapS\":33071,\"wrapT\":33071}],\
+       \"accessors\":[\
+       {\"bufferView\":0,\"componentType\":5126,\"count\":4,\
+       \"type\":\"VEC3\",\"min\":[-26,-10,8],\"max\":[26,20,8]},\
+       {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\
+       {\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},\
+       {\"bufferView\":3,\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"}],\
+       \"bufferViews\":[%s],\"buffers\":[{\"byteLength\":%d}]}"
+      view_json (Buffer.length binout) in
+  write_glb "backdrop.glb" json binout;
+  print_endline "playcanvas_anti_aliasing: backdrop.glb written"
 let () =
   (* True assets, pinned (playcanvas/engine main at fetch
      time 2026-12-31; size+md5 are the pin). *)
@@ -619,59 +836,12 @@ let () =
     let cx = 0.95 +. float_of_int (6 - i) *. 0.04 in
     write_boxes
       (Printf.sprintf "pattern_bar%d.glb" i)
-      [ ((cx, 1.128, 0.66), scale 0.0032 perp, (0., 0.002, 0.),
+      [ ((cx, 1.128, 0.66), scale 0.0023 perp, (0., 0.002, 0.),
          scale 0.16 dir) ]
   done;
-  (* Sky backdrop: 16 horizontal bands at bob y=-6,
-     width 30, z -4..8 (band height 0.75), colours in
-     main.rt/.humanoc (sky gradient compensation). *)
-  for i = 0 to 31 do
-    let zc = 10. -. (float_of_int i +. 0.5) *. 0.625 in
-    write_boxes
-      (Printf.sprintf "sky_band%d.glb" i)
-      [ ((0., -6., zc), (15., 0., 0.), (0., 0.05, 0.),
-         (0., 0., 0.3125)) ]
-  done;
-  (* Mountain silhouettes: two wavy-top strips in front
-     of the bands (far y=-5.8, near y=-5.4) for env
-     depth compensation. Closed solids. *)
-  let write_mountain path y base amp1 amp2 phase =
-    let verts = ref [] and tris = ref [] in
-    let n = 48 in
-    let top i =
-      let x = -15. +. 30. *. float_of_int i /. float_of_int n in
-      let z =
-        base +. amp1 *. sin (float_of_int i *. 0.55 +. phase)
-        +. amp2 *. sin (float_of_int i *. 1.37 +. 1.3 +. phase)
-      in
-      (x, z)
-    in
-    for i = 0 to n do
-      let (x, z) = top i in
-      verts :=
-        !verts
-        @ [ ((x, y, z), (0., 1., 0.));
-            ((x, y, -4.), (0., 1., 0.));
-            ((x, y -. 0.1, z), (0., -1., 0.));
-            ((x, y -. 0.1, -4.), (0., -1., 0.)) ]
-    done;
-    for i = 0 to n - 1 do
-      let b = i * 4 in
-      tris :=
-        !tris
-        @ [ (b, b + 4, b + 5); (b, b + 5, b + 1);
-            (b + 2, b + 3, b + 7); (b + 2, b + 7, b + 6);
-            (b, b + 2, b + 6); (b, b + 6, b + 4);
-            (b + 1, b + 5, b + 7); (b + 1, b + 7, b + 3) ]
-    done;
-    let e = n * 4 in
-    tris :=
-      !tris
-      @ [ (0, 1, 3); (0, 3, 2);
-          (e, e + 2, e + 3); (e, e + 3, e + 1) ];
-    Glb.write path !verts !tris
-  in
-  write_mountain "mountains.glb" (-5.8) 0.30 0.14 0.07 0.;
-  write_mountain "mountains_near.glb" (-5.4) 0.02 0.10 0.05 2.1;
+  (* Env-atlas sky compensation: blurred backdrop texture
+     plane (same form as playcanvas_taa), replacing the
+     flat sky bands + mountain silhouettes. *)
+  write_backdrop ();
   print_endline
-    "playcanvas_anti_aliasing: assets pinned + pattern/sky geometry ready"
+    "playcanvas_anti_aliasing: assets pinned + pattern/backdrop ready"

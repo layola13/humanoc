@@ -22,7 +22,7 @@
 | 上游例 | 文件 | 行 | humanoc 落点 | 状态 |
 |---|---:|---:|---|---|
 | camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
-| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 线6认领建第4例（2026-12-31，与线7第5例 taa 不同例；pbr-house/playcanvas-cube 真 GLB pinned fetch 校验不进仓，TAA/SMAA 形态有） |
+| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，89±5） |
 | camera-frame/auto-exposure | 4 | 464 | — | 未映射 |
 | camera-frame/custom-compose-shader | 4 | 341 | — | 未映射 |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
@@ -33,7 +33,7 @@
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例） |
 | camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例） |
-| camera-frame/volumetric-fog-local-lights | 4 | 485 | hb_volumetric_fog local_light | 形态落地，未建独立例 |
+| camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，82±5） |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表） |
 | demos/catapult | 4 | 2539 | — | 未映射（物理/VAT 面 blocked） |
@@ -42,12 +42,13 @@
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表） |
 
-已建例 4/20，未映射 16/20（另 volumetric-fog 两例仅
-crate 形态面，不算建例；线6第4例 anti-aliasing 已认领
-在建）。已建例是形态重建（main.rt +
-gen.ml + .humanoc），不是上游 example.mjs 抄码；其中
-四例均已真接 hb_pc_* 校验/声明面（Extract 等价
-56/246/20/20 语义行）；相似度/
+已建例 7/20（welcome/car/shafts/anti-aliasing/taa/
+volumetric-fog/volumetric-fog-local-lights），未建 13/20。
+已建例是形态重建（main.rt + gen.ml + .humanoc），不是
+上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
+声明面（Extract 等价 welcome 56/car 246/shafts 20/
+anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
+109 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -132,6 +133,34 @@ orbit+tumble/CameraControls 输入 blocked、controls UI
 排除、真资产 carbon-sphere 未本地核验（程序几何/代偿
 以 gen.ml 登记为准，不冒充真载）。
 
+## anti-aliasing（camera-frame/anti-aliasing → examples/playcanvas_anti_aliasing）
+
+上游：example.mjs 365 行。humanoc：main.rt + gen.ml 858 +
+.humanoc（线6 第4例，2026-12-31 pc-aa worktree 建成
+86±5，2027-01-01 线6 整合入本树攻90 → 89±5
+37/26/26，未硬报达标；ambient-occlusion 因
+laboratory.glb Draco loud blocked 换例）。资产真载：
+pbr-house.glb（House 03 PBR，Sketchfab CC BY 4.0）+
+playcanvas-cube.glb + table-mountain-env-atlas.png，
+pinned size+md5 fetch 不进仓。
+
+映射/残余：PcApp 四系统 + house 716 render 实体
+（defaultMaterial[_N]）+ cube canvas/play + pattern
+标牌真程序几何（panel+13 bars）+ directional
+light/camera typed 行 + CameraFrame 声明（ACES、
+bloom、9 AA methods 表）+ LightingParams shadow
+atlas 4096，共享 World matched=723、probes=16、
+Extract 等价 764 语义行，bob traced spp4 854x480
+verify ok 733 parts/3 lights。派生 house_colored.glb
+保留真 images/samplers/textures 段、逐 part material
+指回原 baseColorTexture（bob 1.4 真贴图；采样均色
+降为 tint，slabob 1.3.3 忽略贴图须主树 bob）；
+env-atlas 以模糊 backdrop 纹理面代偿。残余 blocked：
+SMAA 执行（hb_pc_post 无 slot）/AA 方法切换/debug
+views、CameraControls 输入、cube 动画（静态缩略图
+姿态）、env-atlas IBL 真采样；150 帧交 Action。
+build_example/gallery/traced 注册表已整合。
+
 ## taa（camera-frame/taa → examples/playcanvas_taa）
 
 上游：example.mjs+controls.jsx 302 行。humanoc：main.rt
@@ -163,7 +192,7 @@ atlas 4096、CameraFrame ACES/bloom0.02/TAA
 jitter1/sharpness1/scale1 声明+链序探针，共享 World
 matched=8/foreign=1，probes=16、Extract 等价 20 行，
 bob traced spp8 preview 入 preview/png/，相似度
-89±5 估（36/27/26，不硬报）。backdrop 程序天空/
+90 恰线±5（37/27/26，不硬报；2027-01-01 线6 整合攻90：相机略近、backdrop 去金）。backdrop 程序天空/
 山景/日晕代偿 env-atlas skybox（bob 无 env 天空采样）。
 残余：TAA jitter/history/upscale 执行、cube 轨道/
 旋转动画、CameraControls 输入、env IBL 真采样
@@ -208,10 +237,10 @@ CameraControls 输入、env IBL/天空真采样、PCSS 阴影
 
 ## 残余
 
-- 16/20 未映射；camera-frame 其余 10 例多有形态子面
+- 13/20 未建；camera-frame 其余例多有形态子面
   （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
 - scripts/esm 与 examples/assets 补检出后，须复跑
   pc_ledger 并更新依赖面；CameraControls/PlanarRenderer
   至今只有用面登记、无源码清点。
-- 三例均非 bevy 自有节，不入 bevy 275 分母；bob traced
+- 各例均非 bevy 自有节，不入 bevy 275 分母；bob traced
   唯一验收，fast/GPU 帧不进 preview/相似度/verify。
