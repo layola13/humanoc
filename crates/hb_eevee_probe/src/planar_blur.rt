@@ -202,6 +202,109 @@ pub fn sample_mip_chain(
         .add(sample_bilinear(&chain[hi], u, v).mul_scalar(t))
 }
 
+/// GGX mip-convolve kernel weight at texel offset
+/// (dx, dy) from the mip texel centre (coverage/
+/// lobe round): the planar capture mip chain was
+/// a 2x2 box, which spreads panel radiance
+/// uniformly over the footprint -- mid-coverage
+/// streak pixels read panel energy the GGX lobe
+/// (tight core, long tail) would put mostly in
+/// the core. Weight is the GGX NDF shape in
+/// radial texel distance, w = 1/(1+(d/a)^2)^2
+/// with a = 1 texel: footprint-centre texels
+/// (offset 0.5,0.5) ~0.44, ring ~0.08, corner
+/// ~0.03. Normalised by the caller, so a
+/// constant capture is invariant (energy
+/// conserving); the lobe is wider than the box
+/// footprint, so a spike peak falls below box
+/// while its tail reaches texels box leaves
+/// exactly black. CPU reference + single source
+/// for the GLSL convolve in welcome_shaders.
+pub fn ggx_mip_kernel_weight(dx: f64, dy: f64) -> f64 {
+    let d2 = dx * dx + dy * dy;
+    let q = 1.0 + d2;
+    1.0 / (q * q)
+}
+
+/// Build a mip chain with the GGX kernel above:
+/// each level texel is the kernel-weighted sum of
+/// the 4x4 source texels centred on its 2x2
+/// footprint, weights
+/// normalised (constant invariant), edge clamp.
+/// Same extents as build_mip_chain. Loud on bad
+/// input like the box builder.
+pub fn build_mip_chain_ggx(
+    texels: &[Vec3],
+    width: usize,
+    height: usize,
+    levels: usize,
+) -> Result<Vec<MipLevel>, &'static str> {
+    if width == 0 || height == 0 || levels == 0
+        || texels.len() < width * height
+    {
+        return Err("planar ggx mip chain bad input");
+    }
+    let mut chain: Vec<MipLevel> = Vec::new();
+    chain.push(MipLevel {
+        width,
+        height,
+        texels: texels[..width * height].to_vec(),
+    });
+    let mut level = 1usize;
+    while level < levels {
+        let prev = &chain[level - 1];
+        let w = mip_extent(width, level);
+        let h = mip_extent(height, level);
+        let mut out: Vec<Vec3> = Vec::new();
+        let mut y = 0usize;
+        while y < h {
+            let mut x = 0usize;
+            while x < w {
+                // 4x4 source texels centred on the
+                // 2x2 footprint: offsets -1.5..1.5
+                // texels from the footprint centre,
+                // GGX-weighted (lobe wider than the
+                // box footprint, tail included).
+                let mut sum = vec3(0.0, 0.0, 0.0);
+                let mut wsum = 0.0f64;
+                let mut dy = -1i64;
+                while dy <= 2 {
+                    let mut dx = -1i64;
+                    while dx <= 2 {
+                        let sx = x as i64 * 2 + dx;
+                        let sy = y as i64 * 2 + dy;
+                        let tx = sx.clamp(
+                            0,
+                            prev.width as i64 - 1,
+                        ) as usize;
+                        let ty = sy.clamp(
+                            0,
+                            prev.height as i64 - 1,
+                        ) as usize;
+                        let wgt = ggx_mip_kernel_weight(
+                            dx as f64 - 0.5,
+                            dy as f64 - 0.5,
+                        );
+                        sum = sum.add(
+                            prev.texels[ty * prev.width + tx]
+                                .mul_scalar(wgt),
+                        );
+                        wsum += wgt;
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                out.push(sum.mul_scalar(1.0 / wsum));
+                x += 1;
+            }
+            y += 1;
+        }
+        chain.push(MipLevel { width: w, height: h, texels: out });
+        level += 1;
+    }
+    Ok(chain)
+}
+
 /// Mean squared luminance gradient over texels whose
 /// right/down neighbour is also in `mask` (empty mask =
 /// all texels). Squared so reflection edges dominate
@@ -263,12 +366,88 @@ pub const ANISO_TAPS: usize = 9;
 /// tail cut; 0.5 keeps the edge tap at w = 0.04.
 pub const ANISO_GGX_ALPHA: f64 = 0.5;
 
-/// Capture-UV tap spacing at stretch 1 before the
-/// blur_scale A/B factor: ~3.4 texels of the 854-wide
-/// capture, comparable to the isotropic lod-2.05
-/// footprint the welcome floor already had, now
-/// spent along the streak instead of in a disc.
-pub const ANISO_SPACING_UV: f64 = 0.004;
+/// GGX lobe tap spacing in capture UV at stretch 1
+/// (coverage/lobe round): derived, not calibrated.
+/// The GGX half-vector lobe has angular width
+/// alpha = roughness^2 (same alpha ggx_convolve
+/// importance-samples); the reflected direction
+/// spreads by ~2*alpha, which in capture UV is
+/// 2*alpha / (2*tan_half_fov) of half-extent,
+/// split over the ANISO_TAPS/2 taps each side.
+/// Welcome floor (rough 0.07, fov 34deg): spacing
+/// ~0.0040 UV -- the old fixed calibration happened
+/// to equal the derived lobe width at this one
+/// roughness/fov, but never scaled: a rougher
+/// floor or narrower fov kept the same footprint.
+/// Now spacing follows alpha/tan_half exactly.
+/// Roughness 0 is a delta lobe: spacing exactly 0.
+pub fn ggx_aniso_spacing(
+    roughness: f64,
+    tan_half_fov: f64,
+) -> f64 {
+    let r = clamp(roughness, 0.0, 1.0);
+    if r == 0.0 || tan_half_fov <= 0.0 {
+        return 0.0;
+    }
+    let alpha = r * r;
+    let half_extent_uv = alpha / tan_half_fov;
+    half_extent_uv / (ANISO_TAPS / 2) as f64
+}
+
+/// Smith G1 masking for the GGX lobe (coverage/
+/// lobe round): the planar sample approximates the
+/// prefiltered radiance L(R); the specular integral
+/// still carries the view masking term
+/// G1(V) = 1 / (1 + lambda(V)),
+/// lambda = (-1 + sqrt(1 + alpha^2 tan^2(theta)))
+/// / 2, alpha = roughness^2. Without it the rough
+/// sweep (blur_scale > 1) and grazing floor read
+/// the full mirror radiance at angles where the
+/// microfacet lobe is masked. G1 = 1 head-on and
+/// at roughness 0, monotone falling as the view
+/// grazes or roughness rises, never above 1 (no
+/// energy injection). CPU mirror of the GLSL term
+/// in welcome_shaders.
+pub fn ggx_smith_g1(cos_view: f64, roughness: f64) -> f64 {
+    let c = clamp(cos_view, 0.0, 1.0);
+    let r = clamp(roughness, 0.0, 1.0);
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if r == 0.0 || c >= 1.0 {
+        return 1.0;
+    }
+    let alpha = r * r;
+    let tan2 = (1.0 - c * c) / (c * c);
+    let lambda =
+        (-1.0 + (1.0 + alpha * alpha * tan2).sqrt()) * 0.5;
+    1.0 / (1.0 + lambda)
+}
+
+/// Planar capture coverage at capture UV (u, v):
+/// 1 well inside the mirrored frustum, fading to
+/// exactly 0 at/outside the border over `margin`
+/// UV (the blur footprint). The capture sampler is
+/// clamp-to-edge, so without this weight floor
+/// points whose mirror projection falls outside
+/// the capture (foreground corners) smeared the
+/// edge texels -- the softbox streak extended to
+/// the frame corner at full strength, coverage
+/// bob traced never shows. The uncovered fraction
+/// is filled by the env probe instead (see
+/// reflect_core FLOOR_ENV_SPEC_GAIN): planar and
+/// env split the specular term by coverage, they
+/// no longer stack (env double-count residual).
+pub fn planar_coverage(u: f64, v: f64, margin: f64) -> f64 {
+    let m = margin.max(1e-6);
+    let fade = |t: f64| {
+        let a = clamp(t / m, 0.0, 1.0);
+        let b = clamp((1.0 - t) / m, 0.0, 1.0);
+        let s = a.min(b);
+        s * s * (3.0 - 2.0 * s)
+    };
+    fade(u) * fade(v)
+}
 
 /// Grazing stretch cap: footprint elongation
 /// 1/cosView clamped here so near-horizon floor
@@ -353,6 +532,52 @@ pub fn sample_aniso_chain(
         return sample_mip_chain(chain, u, v, lod);
     }
     sum.mul_scalar(1.0 / wsum)
+}
+
+/// Coverage-aware aniso sample (coverage/lobe
+/// round): like sample_aniso_chain, but each tap
+/// is weighted by planar_coverage of its own UV
+/// and the sum divides by the FULL kernel weight,
+/// so taps landing outside the capture contribute
+/// nothing instead of clamp-smearing edge texels.
+/// Returns (sample, covered_weight_fraction): a
+/// constant chain well inside reproduces exactly
+/// with fraction 1; at the border the sample dims
+/// by exactly the covered fraction (the caller
+/// fills the rest from the env probe); far
+/// outside is exactly black, fraction 0. CPU
+/// mirror of the GLSL tap loop in welcome_shaders.
+pub fn sample_aniso_chain_covered(
+    chain: &[MipLevel],
+    u: f64,
+    v: f64,
+    lod: f64,
+    dir_u: f64,
+    dir_v: f64,
+    spacing: f64,
+    margin: f64,
+) -> (Vec3, f64) {
+    let half = (ANISO_TAPS / 2) as i64;
+    let mut sum = vec3(0.0, 0.0, 0.0);
+    let mut wsum = 0.0f64;
+    let mut covered = 0.0f64;
+    let mut i = -half;
+    while i <= half {
+        let t = i as f64 / half as f64;
+        let w = ggx_kernel_weight(t, ANISO_GGX_ALPHA);
+        let tu = u + dir_u * spacing * i as f64;
+        let tv = v + dir_v * spacing * i as f64;
+        let cov = planar_coverage(tu, tv, margin);
+        let s = sample_mip_chain(chain, tu, tv, lod);
+        sum = sum.add(s.mul_scalar(w * cov));
+        covered += w * cov;
+        wsum += w;
+        i += 1;
+    }
+    if wsum <= 0.0 {
+        return (vec3(0.0, 0.0, 0.0), 0.0);
+    }
+    (sum.mul_scalar(1.0 / wsum), covered / wsum)
 }
 
 /// CPU selftest for the blur face; returns check count.
@@ -513,6 +738,115 @@ pub fn selftest_planar_blur() -> Result<usize, &'static str> {
         || along <= 0.0
     {
         return Err("planar aniso spike elongation");
+    }
+    n += 1;
+    // GGX lobe spacing: delta at roughness 0,
+    // welcome floor (0.07, tan17deg) near 0.004 UV
+    // (alpha/tan_half/4), monotone in roughness,
+    // wider fov = smaller UV spacing.
+    let sp_welcome = ggx_aniso_spacing(0.07, 0.3057);
+    if ggx_aniso_spacing(0.0, 0.3057) != 0.0
+        || ggx_aniso_spacing(0.07, 0.0) != 0.0
+        || !(sp_welcome > 0.0035 && sp_welcome < 0.0045)
+        || ggx_aniso_spacing(0.2, 0.3057) <= sp_welcome
+        || ggx_aniso_spacing(0.07, 0.6) >= sp_welcome
+    {
+        return Err("planar ggx lobe spacing");
+    }
+    n += 1;
+    // Smith G1: 1 head-on / roughness 0, falls as
+    // view grazes and as roughness rises, 0 at the
+    // horizon, never above 1; welcome floor angle
+    // (cos 0.24, rough 0.07) stays near 1 so the
+    // visible streak is masked, not trimmed away.
+    if ggx_smith_g1(1.0, 0.5) != 1.0
+        || ggx_smith_g1(0.24, 0.0) != 1.0
+        || ggx_smith_g1(0.0, 0.5) != 0.0
+        || ggx_smith_g1(0.1, 0.5) >= ggx_smith_g1(0.5, 0.5)
+        || ggx_smith_g1(0.24, 0.5) >= ggx_smith_g1(0.24, 0.07)
+        || ggx_smith_g1(0.24, 0.07) < 0.95
+        || ggx_smith_g1(0.01, 1.0) > 0.2
+    {
+        return Err("planar ggx smith g1");
+    }
+    n += 1;
+    // Coverage: 1 inside, 0 at/outside every
+    // border, monotone fade across the margin.
+    if planar_coverage(0.5, 0.5, 0.02) != 1.0
+        || planar_coverage(0.0, 0.5, 0.02) != 0.0
+        || planar_coverage(-0.1, 0.5, 0.02) != 0.0
+        || planar_coverage(0.5, 1.1, 0.02) != 0.0
+        || planar_coverage(0.01, 0.5, 0.02) <= 0.0
+        || planar_coverage(0.01, 0.5, 0.02) >= 1.0
+        || planar_coverage(0.005, 0.5, 0.02)
+            >= planar_coverage(0.015, 0.5, 0.02)
+    {
+        return Err("planar coverage fade");
+    }
+    n += 1;
+    // Covered sample: constant chain exact inside
+    // (fraction 1), dims by the covered fraction at
+    // the border, exactly black far outside -- the
+    // clamp-smear negative control: the plain
+    // sample at the same outside UV still reads the
+    // edge texel at full strength.
+    let (inside, frac_in) = sample_aniso_chain_covered(
+        &flat_chain, 0.5, 0.5, 1.0, 0.0, 1.0, 0.02, 0.01,
+    );
+    let (border, frac_border) = sample_aniso_chain_covered(
+        &flat_chain, 0.0, 0.5, 1.0, 1.0, 0.0, 0.02, 0.01,
+    );
+    let (outside, frac_out) = sample_aniso_chain_covered(
+        &flat_chain, -0.3, 0.5, 1.0, 1.0, 0.0, 0.02, 0.01,
+    );
+    let smear =
+        sample_aniso_chain(&flat_chain, -0.3, 0.5, 1.0, 1.0, 0.0, 0.02);
+    if (inside.x - 0.3).abs() > 1e-9
+        || (frac_in - 1.0).abs() > 1e-9
+        || !(frac_border > 0.0 && frac_border < 1.0)
+        || (border.x - 0.3 * frac_border).abs() > 1e-9
+        || outside.x != 0.0
+        || frac_out != 0.0
+        || (smear.x - 0.3).abs() > 1e-9
+    {
+        return Err("planar covered aniso sample");
+    }
+    n += 1;
+    // GGX mip convolve: kernel centre 1 > edge >
+    // corner > 0 (tail, not box), constant chain
+    // invariant at every level, spike peak below
+    // box (lobe wider than footprint) but above
+    // half of it, tail texel box leaves black is
+    // nonzero.
+    let ggx_flat = build_mip_chain_ggx(&flat, 16, 16, 5)?;
+    let ggx_spike = build_mip_chain_ggx(&spike, 64, 64, 4)?;
+    let peak_of = |l: &MipLevel| {
+        let mut p = 0.0f64;
+        let mut i = 0usize;
+        while i < l.texels.len() {
+            p = p.max(l.texels[i].x);
+            i += 1;
+        }
+        p
+    };
+    // Level-1 texel one column left of the spike
+    // footprint (kernel reaches 1 texel past it):
+    // box reads exactly 0 there.
+    let tail = ggx_spike[1].texels[16 * 32 + 15].x;
+    let box_tail = spike_chain[1].texels[16 * 32 + 15].x;
+    if ggx_mip_kernel_weight(0.0, 0.0) != 1.0
+        || ggx_mip_kernel_weight(1.0, 0.0)
+            <= ggx_mip_kernel_weight(1.0, 1.0)
+        || ggx_mip_kernel_weight(1.0, 1.0) <= 0.0
+        || (ggx_flat[4].texels[0].x - 0.3).abs() > 1e-9
+        || peak_of(&ggx_spike[1]) >= peak_of(&spike_chain[1])
+        || peak_of(&ggx_spike[1])
+            <= peak_of(&spike_chain[1]) * 0.5
+        || tail <= 0.0
+        || box_tail != 0.0
+        || build_mip_chain_ggx(&flat, 16, 16, 0).is_ok()
+    {
+        return Err("planar ggx mip convolve");
     }
     n += 1;
     Ok(n)

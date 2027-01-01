@@ -12,9 +12,10 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 103 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 110 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
-bright core + lit diffuse + cubemap + GGX convolve).
+bright core + lit diffuse + cubemap + GGX convolve +
+planar coverage/Smith lobe/GGX mip kernel).
 
 ## Landed
 
@@ -251,6 +252,38 @@ bright core + lit diffuse + cubemap + GGX convolve).
   (excess -21%), planar +15.15, env +2.91, p999 gap
   +61.9, reflection plainly visible. Detail:
   docs/EEVEE_PROBE_EXEC.md.
+  Capture-brightness round then 43.88 (excess
+  +4.29). Coverage/lobe round: zone split showed
+  excess concentrated x0-200 (50.0 vs bob 27.5,
+  bright>100 5935 vs 30px) and foreground, body
+  band already below bob. Root causes: clamp-to-
+  edge sampler smeared capture edge texels over
+  floor points outside the mirrored frustum, and
+  env spec stacked at gain 0.12 over the planar
+  mirror (double count). Landed in planar_blur:
+  planar_coverage fade + coverage-weighted aniso
+  taps (outside taps contribute nothing, full-
+  weight normalisation), Smith G1 GGX lobe factor,
+  aniso spacing derived from alpha=rough^2 /
+  tan_half (welcome 0.0040, equals old calibration
+  at this rough/fov, now scales), 4x4 GGX-kernel
+  planar mip convolve replacing box (CPU+GLSL
+  single source, constant invariant); env spec
+  now fills only the uncovered fraction at gain
+  1.0. Measured (SwiftShader 854x480):
+  reflect+bloom zone 43.88 -> 42.61 vs bob 39.59
+  (excess 4.29 -> 3.02, -30%), on 43.03 -> 41.80,
+  planar +14.49, env +2.73, p999 gap +49.3,
+  reflection plainly visible (panel streak +
+  body/logo mirror; planar-off none), foreground
+  bright>100 4110 -> 3203 vs bob 3218. Env p999
+  delta honestly ~0 unstacked; env gates moved to
+  mean/byte factorial. Negative probes: env gain
+  1.2 trips selftest, bad ICD exit 3 BLOCKED no
+  frame. Residual +3.02: left panel streak inside
+  coverage brighter/narrower than bob's diffuse
+  teal lobe + evidence tonemap; single-probe no
+  parallax, SH/select/volume bake loud blocked.
 
 ## Loud blocked / residuals
 
