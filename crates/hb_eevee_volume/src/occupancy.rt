@@ -1,0 +1,280 @@
+// Occupancy prepass semantics, EEVEE VolumeModule occupancy
+// (eevee_volume.hh/.cc, Blender GPL-2.0-or-later; learned +
+// reimplemented). Object volumes are voxelized into the
+// froxel grid: a froxel inside the geometry must receive the
+// object's properties even though no surface fragment lands
+// in it. Upstream fills, during the prepass:
+//   occupancy_tx  1 bit per froxel (UINT_32, atomic OR),
+//                 (tex.x, tex.y, ceil(tex.z/32))
+//   hit_depth_tx  surface hit list per XY column (depth +
+//                 facing), ray_depth layers
+//   hit_count_tx  atomic hit counter per XY column
+//   front_depth   front-face depth framebuffer attachment
+// Correct inside/outside comes from hit parity along the
+// column: crossing a surface toggles inside-ness. This file
+// is the CPU semantic model of that bitfield + hit list; the
+// GPU raster/atomic prepass itself is loud-blocked.
+
+use crate::grid::FroxelGrid;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct OccupancyMap {
+    pub tex_size: [u32; 3],
+    pub layers: u32,
+    /// words[(y * tex.x + x) * layers + z/32], bit z%32.
+    pub words: Vec<u32>,
+}
+
+impl OccupancyMap {
+    pub fn new(grid: FroxelGrid) -> OccupancyMap {
+        let layers = grid.occupancy_layers();
+        let count = (grid.tex_size[0] * grid.tex_size[1] * layers) as usize;
+        let mut words: Vec<u32> = Vec::new();
+        let mut i = 0usize;
+        while i < count {
+            words.push(0);
+            i += 1;
+        }
+        OccupancyMap {
+            tex_size: grid.tex_size,
+            layers,
+            words,
+        }
+    }
+
+    fn word_index(self: &OccupancyMap, x: u32, y: u32, z: u32) -> Option<usize> {
+        if x >= self.tex_size[0] || y >= self.tex_size[1] || z >= self.tex_size[2] {
+            return None;
+        }
+        Some(((y * self.tex_size[0] + x) * self.layers + z / 32) as usize)
+    }
+
+    /// Atomic-OR set (prepass fragment): returns the previous
+    /// bit, like imageAtomicOr's old value masked to this bit.
+    /// Out-of-grid froxels are a loud error, never clipped
+    /// silently (upstream relies on the infinite projection +
+    /// viewport to keep fragments in range).
+    pub fn set(&mut self, x: u32, y: u32, z: u32) -> Result<bool, &'static str> {
+        match self.word_index(x, y, z) {
+            Some(idx) => {
+                let mask = 1u32 << (z % 32);
+                let was = self.words[idx] & mask != 0;
+                self.words[idx] |= mask;
+                Ok(was)
+            }
+            None => Err("occupancy froxel outside grid"),
+        }
+    }
+
+    pub fn get(self: &OccupancyMap, x: u32, y: u32, z: u32) -> Result<bool, &'static str> {
+        match self.word_index(x, y, z) {
+            Some(idx) => Ok(self.words[idx] & (1u32 << (z % 32)) != 0),
+            None => Err("occupancy froxel outside grid"),
+        }
+    }
+
+    /// Fill a whole column span [z0, z1) (inside interval from
+    /// hit parity): returns froxels newly set.
+    pub fn fill_span(
+        &mut self,
+        x: u32,
+        y: u32,
+        z0: u32,
+        z1: u32,
+    ) -> Result<u32, &'static str> {
+        if z1 > self.tex_size[2] || z0 > z1 {
+            return Err("occupancy span outside grid");
+        }
+        let mut newly = 0u32;
+        let mut z = z0;
+        while z < z1 {
+            match self.set(x, y, z) {
+                Ok(was) => {
+                    if !was {
+                        newly += 1;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            z += 1;
+        }
+        Ok(newly)
+    }
+
+    pub fn occupied_count(self: &OccupancyMap) -> u64 {
+        let mut total = 0u64;
+        let mut i = 0usize;
+        while i < self.words.len() {
+            let mut w = self.words[i];
+            while w != 0 {
+                total += (w & 1) as u64;
+                w >>= 1;
+            }
+            i += 1;
+        }
+        total
+    }
+
+    pub fn clear(&mut self) {
+        let mut i = 0usize;
+        while i < self.words.len() {
+            self.words[i] = 0;
+            i += 1;
+        }
+    }
+}
+
+/// One surface hit in a column: view-space depth magnitude
+/// (positive distance) + facing (true = front face, entering
+/// the volume; false = back face, leaving).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub depth: f32,
+    pub front_facing: bool,
+}
+
+/// Per-column hit list with upstream capacity semantics:
+/// ray_depth clamped [1, 16]; pushes beyond capacity are
+/// counted as overflow (upstream atomic counter keeps
+/// counting, extra hits are dropped) and reported, so a
+/// too-shallow list is visible instead of silently wrong
+/// parity.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct HitList {
+    pub capacity: u32,
+    pub hits: Vec<Hit>,
+    pub overflow: u32,
+    /// Nearest front-face depth seen (front_depth attachment
+    /// model); None until a front face lands.
+    pub front_depth: Option<f32>,
+}
+
+impl HitList {
+    pub fn new(ray_depth: i32) -> HitList {
+        let cap = if ray_depth < 1 {
+            1
+        } else if ray_depth > 16 {
+            16
+        } else {
+            ray_depth
+        };
+        HitList {
+            capacity: cap as u32,
+            hits: Vec::new(),
+            overflow: 0,
+            front_depth: None,
+        }
+    }
+
+    /// Atomic-counter push: returns the slot index, or None on
+    /// overflow (hit dropped, overflow counter incremented).
+    pub fn push(&mut self, hit: Hit) -> Option<u32> {
+        if hit.front_facing {
+            match self.front_depth {
+                Some(d) => {
+                    if hit.depth < d {
+                        self.front_depth = Some(hit.depth);
+                    }
+                }
+                None => self.front_depth = Some(hit.depth),
+            }
+        }
+        if (self.hits.len() as u32) < self.capacity {
+            let idx = self.hits.len() as u32;
+            self.hits.push(hit);
+            Some(idx)
+        } else {
+            self.overflow += 1;
+            None
+        }
+    }
+
+    /// Total hits attempted (stored + overflow), the value
+    /// hit_count_tx would hold.
+    pub fn hit_count(self: &HitList) -> u32 {
+        self.hits.len() as u32 + self.overflow
+    }
+
+    /// Inside test by parity: sort crossings by depth, count
+    /// those nearer than `depth`; odd = inside. Facing is not
+    /// needed for parity of a closed mesh but is kept for the
+    /// front-depth/front-face culling semantics; an open mesh
+    /// yields whatever parity says (upstream behaves the
+    /// same, it does not repair geometry).
+    pub fn is_inside(self: &HitList, depth: f32) -> bool {
+        let mut crossings = 0u32;
+        let mut i = 0usize;
+        while i < self.hits.len() {
+            if self.hits[i].depth < depth {
+                crossings += 1;
+            }
+            i += 1;
+        }
+        crossings % 2 == 1
+    }
+
+    /// Inside intervals [enter, exit) along the column from
+    /// sorted crossings; an unpaired last crossing extends to
+    /// `far_depth` (camera-inside / open-back case).
+    pub fn inside_intervals(self: &HitList, far_depth: f32) -> Vec<[f32; 2]> {
+        let mut depths: Vec<f32> = Vec::new();
+        let mut i = 0usize;
+        while i < self.hits.len() {
+            depths.push(self.hits[i].depth);
+            i += 1;
+        }
+        // Insertion sort: capacity <= 16, deterministic.
+        let mut a = 1usize;
+        while a < depths.len() {
+            let v = depths[a];
+            let mut b = a;
+            while b > 0 && depths[b - 1] > v {
+                depths[b] = depths[b - 1];
+                b -= 1;
+            }
+            depths[b] = v;
+            a += 1;
+        }
+        let mut out: Vec<[f32; 2]> = Vec::new();
+        let mut k = 0usize;
+        while k < depths.len() {
+            let enter = depths[k];
+            let exit = if k + 1 < depths.len() {
+                depths[k + 1]
+            } else {
+                far_depth
+            };
+            if exit > enter {
+                out.push([enter, exit]);
+            }
+            k += 2;
+        }
+        out
+    }
+}
+
+/// Prepass stage order (draw_prepass): occupancy framebuffer
+/// (front_depth) binds, world volume evaluates first (clear +
+/// world properties), then object volumes render with the
+/// infinite-projection volume view (visibility test disabled:
+/// infinite projection makes culling unreliable, #115595).
+/// Skipped entirely when the module is disabled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrepassStep {
+    BindOccupancyFramebuffer,
+    WorldVolumeEval,
+    ObjectVolumeVoxelize,
+}
+
+pub fn prepass_plan(enabled: bool, has_objects: bool) -> Vec<PrepassStep> {
+    let mut v: Vec<PrepassStep> = Vec::new();
+    if !enabled {
+        return v;
+    }
+    v.push(PrepassStep::BindOccupancyFramebuffer);
+    v.push(PrepassStep::WorldVolumeEval);
+    if has_objects {
+        v.push(PrepassStep::ObjectVolumeVoxelize);
+    }
+    v
+}

@@ -1,0 +1,600 @@
+// Selftests + negative probes for hb_eevee_volume. Expected
+// values are upstream-semantics known points / analytic
+// oracles (Beer-Lambert telescoping, endpoint-exact depth
+// mapping, parity), not self-derived echoes.
+
+use crate::depth::{
+    froxel_uvw, padded_extents, projection_jitter, resolve_range, DepthMapping,
+    RangeInputs,
+};
+use crate::grid::{texture_plan, texture_plan_bytes, FroxelGrid, VolumeSettings};
+use crate::integration::{
+    blend_history, exponential_frame_count, history_opacity, integrate_column,
+    resolve_pixel, sample_integrated, uniform_column, HistoryInputs, SliceInput,
+};
+use crate::module::{VolumeModule, VolumeStage};
+use crate::occupancy::{prepass_plan, Hit, HitList, OccupancyMap, PrepassStep};
+use crate::properties::{
+    hg_phase, scattering_source, transmittance, VolumeProperties, INV_4PI,
+};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn run_all() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let eps = 1.0e-4f32;
+    let settings = VolumeSettings::defaults();
+
+    // Grid: 854x480, tile 8, samples 64 -> 107x60x64.
+    let grid = FroxelGrid::resolve([854, 480], settings, 2048)?;
+    if grid.tex_size != [107, 60, 64] || grid.tile_size != 8 || grid.tile_size_lod != 3 {
+        return Err("grid default size");
+    }
+    n += 1;
+    if grid.resolution_fallback || !grid.fits_hardware {
+        return Err("grid no fallback expected");
+    }
+    n += 1;
+    if !near(grid.inv_tex_size[2], 1.0 / 64.0, eps)
+        || grid.occupancy_layers() != 2
+        || grid.scatter_dispatch() != [27, 15, 16]
+        || grid.integration_dispatch() != [14, 8]
+    {
+        return Err("grid derived sizes");
+    }
+    n += 1;
+    // Tile clamp: request 64 -> clamped 16, fallback flagged
+    // (final 16 != requested 64, upstream warning condition).
+    let mut s2 = settings;
+    s2.tile_size = 64;
+    let g2 = FroxelGrid::resolve([854, 480], s2, 2048)?;
+    if g2.tile_size != 16 || !g2.resolution_fallback || g2.tex_size[0] != 54 {
+        return Err("grid tile clamp");
+    }
+    n += 1;
+    // Hardware fallback: max_3d=100 forces tile 8->16 (107>=100,
+    // 54<100) but z=64<100; warning raised.
+    let g3 = FroxelGrid::resolve([854, 480], settings, 100)?;
+    if g3.tile_size != 16 || !g3.resolution_fallback || !g3.fits_hardware {
+        return Err("grid hardware fallback");
+    }
+    n += 1;
+    // Nothing fits: samples 4096 vs max_3d 2048 -> tile exits
+    // at 32, fits_hardware false, tex from tile-16 attempt.
+    let mut s4 = settings;
+    s4.samples = 4096;
+    let g4 = FroxelGrid::resolve([854, 480], s4, 2048)?;
+    if g4.tile_size != 32 || g4.fits_hardware || g4.tex_size[2] != 4096 {
+        return Err("grid nothing fits");
+    }
+    n += 1;
+    // samples <= 0 -> z = 1. Negative extent loud error.
+    let mut s5 = settings;
+    s5.samples = 0;
+    if FroxelGrid::resolve([64, 64], s5, 2048)?.tex_size[2] != 1 {
+        return Err("grid samples floor");
+    }
+    n += 1;
+    if FroxelGrid::resolve([0, 480], settings, 2048).is_ok() {
+        return Err("grid extent negative probe");
+    }
+    n += 1;
+    // coord_scale: extent not a tile multiple -> < 1.
+    let cs = grid.coord_scale([854, 480]);
+    if !near(cs[0], 854.0 / 856.0, eps) || !near(cs[1], 1.0, eps) {
+        return Err("coord scale");
+    }
+    n += 1;
+    // Hit list dims: used -> tex.xy x clamp(ray_depth); unused
+    // -> 1x1x1 dummy.
+    if grid.hit_list_size(true, 16) != [107, 60, 16]
+        || grid.hit_list_size(true, 99) != [107, 60, 16]
+        || grid.hit_list_size(false, 16) != [1, 1, 1]
+    {
+        return Err("hit list size");
+    }
+    n += 1;
+    // Texture plan: 13 entries, scatter/extinction double
+    // copies, byte total positive and occupancy = xy*layers*4.
+    let plan = texture_plan(grid, true, 16);
+    if plan.len() != 13 || texture_plan_bytes(&plan) == 0 {
+        return Err("texture plan shape");
+    }
+    n += 1;
+    if plan[5].name != "occupancy" || plan[5].bytes() != 107 * 60 * 2 * 4 {
+        return Err("texture plan occupancy bytes");
+    }
+    n += 1;
+    // Settings resolution: light clamp, shadow steps.
+    if settings.resolved_light_clamp() != 1.0e20
+        || settings.resolved_shadow_steps() != 0.0
+    {
+        return Err("settings defaults resolve");
+    }
+    n += 1;
+    let mut s6 = settings;
+    s6.light_clamp = 10.0;
+    s6.shadows_enabled = true;
+    if s6.resolved_light_clamp() != 10.0 || s6.resolved_shadow_steps() != 16.0 {
+        return Err("settings explicit resolve");
+    }
+    n += 1;
+
+    // Range: defaults = clip planes negated.
+    let r = resolve_range(RangeInputs::from_settings(settings, 0.1, 100.0))?;
+    if !near(r.near, -0.1, eps) || !near(r.far, -100.0, eps) {
+        return Err("range clip default");
+    }
+    n += 1;
+    // Custom range inside clip.
+    let mut s7 = settings;
+    s7.custom_range = true;
+    s7.start = 1.0;
+    s7.end = 50.0;
+    let r7 = resolve_range(RangeInputs::from_settings(s7, 0.1, 100.0))?;
+    if !near(r7.near, -1.0, eps) || !near(r7.far, -50.0, eps) {
+        return Err("range custom");
+    }
+    n += 1;
+    // Object bounds restrict: bounds view-z [-20,-5] ->
+    // start=max(0.1,5)=5, end=min(100,20)=20. World volume or
+    // panoramic disables the restriction.
+    let mut inp = RangeInputs::from_settings(settings, 0.1, 100.0);
+    inp.object_bounds = Some([-20.0, -5.0]);
+    let rb = resolve_range(inp)?;
+    if !near(rb.near, -5.0, eps) || !near(rb.far, -20.0, eps) {
+        return Err("range object bounds");
+    }
+    n += 1;
+    inp.world_has_volume = true;
+    let rw = resolve_range(inp)?;
+    if !near(rw.near, -0.1, eps) || !near(rw.far, -100.0, eps) {
+        return Err("range world volume skips bounds");
+    }
+    n += 1;
+    inp.world_has_volume = false;
+    inp.is_panoramic = true;
+    let rp = resolve_range(inp)?;
+    if !near(rp.far, -100.0, eps) {
+        return Err("range panoramic skips bounds");
+    }
+    n += 1;
+    // Non-camera ortho: start = -end, then clamped to clip
+    // slack: near = -(max(-100, 0.1-1e-4)) ~ -0.0999.
+    let mut io = RangeInputs::from_settings(settings, 0.1, 100.0);
+    io.is_camera_object = false;
+    io.is_orthographic = true;
+    let ro = resolve_range(io)?;
+    if !near(ro.near, -0.0999, 1.0e-3) || !near(ro.far, -100.0, eps) {
+        return Err("range ortho non-camera");
+    }
+    n += 1;
+    if resolve_range(RangeInputs::from_settings(settings, 100.0, 0.1)).is_ok() {
+        return Err("range invalid clip negative probe");
+    }
+    n += 1;
+
+    // Depth mapping perspective: endpoints exact, inverse
+    // round-trips, slices grow with z.
+    let map = DepthMapping::new(r, true, 0.8);
+    if !near(map.depth_distribution, 0.8, eps)
+        || !near(map.view_z_at(0.0), -0.1, 1.0e-3)
+        || !near(map.view_z_at(1.0), -100.0, 0.05)
+    {
+        return Err("depth mapping endpoints");
+    }
+    n += 1;
+    let mut t = 0.05f32;
+    while t < 1.0 {
+        let vz = map.view_z_at(t);
+        match map.t_at_view_z(vz) {
+            Some(back) => {
+                if !near(back, t, 1.0e-3) {
+                    return Err("depth mapping round trip");
+                }
+            }
+            None => return Err("depth mapping round trip none"),
+        }
+        t += 0.1;
+    }
+    n += 1;
+    if !(map.slice_thickness(63, 64) > map.slice_thickness(0, 64) * 2.0) {
+        return Err("depth slices exponential");
+    }
+    n += 1;
+    // Slice thicknesses sum to the range length.
+    let mut sum = 0.0f32;
+    let mut z = 0u32;
+    while z < 64 {
+        sum += map.slice_thickness(z, 64);
+        z += 1;
+    }
+    if !near(sum, 99.9, 0.05) {
+        return Err("depth thickness sum");
+    }
+    n += 1;
+    // Ortho mapping linear, distribution 0.
+    let omap = DepthMapping::new(r, false, 0.8);
+    if omap.depth_distribution != 0.0
+        || !near(omap.view_z_at(0.5), -50.05, eps)
+        || omap.slice_at_view_z(-50.05, 64) != Some(32)
+    {
+        return Err("depth ortho linear");
+    }
+    n += 1;
+    if map.slice_at_view_z(-0.05, 64).is_some()
+        || map.slice_at_view_z(-200.0, 64).is_some()
+    {
+        return Err("depth slice outside negative probe");
+    }
+    n += 1;
+    // froxel_uvw + jitter centering + padded extents.
+    match froxel_uvw([0.5, 0.5], cs, map.view_z_at(0.25), map) {
+        Some(uvw) => {
+            if !near(uvw[2], 0.25, 1.0e-3) || !near(uvw[1], 0.5, eps) {
+                return Err("froxel uvw");
+            }
+        }
+        None => return Err("froxel uvw none"),
+    }
+    n += 1;
+    let j = projection_jitter([0.0, 0.0], grid.inv_tex_size);
+    if j != [0.0, 0.0] {
+        return Err("jitter first sample centered");
+    }
+    n += 1;
+    let pe = padded_extents(-1.0, 1.0, -0.5625, 0.5625, [107, 60], 8, [854, 480]);
+    if !near(pe[1] - pe[0], 2.0 * 856.0 / 854.0, 1.0e-3)
+        || !near(pe[3] - pe[2], 1.125, eps)
+    {
+        return Err("padded extents");
+    }
+    n += 1;
+
+    // Properties: density/albedo/absorption split.
+    let props = VolumeProperties::from_density(
+        2.0,
+        [0.5, 0.25, 0.0],
+        [0.1, 0.1, 0.1],
+        [0.0, 0.0, 0.0],
+        0.5,
+    );
+    if props.scattering != [1.0, 0.5, 0.0]
+        || !near(props.extinction[0], 1.2, eps)
+        || !near(props.absorption()[0], 0.2, eps)
+        || !props.has_scatter()
+        || !props.has_absorption()
+    {
+        return Err("properties density split");
+    }
+    n += 1;
+    if props.validate().is_err() {
+        return Err("properties validate ok");
+    }
+    n += 1;
+    let mut bad = props;
+    bad.scattering[0] = 99.0;
+    if bad.validate().is_ok() {
+        return Err("properties negative absorption probe");
+    }
+    n += 1;
+    let mut bad2 = props;
+    bad2.phase = 2.0;
+    if bad2.validate().is_ok() {
+        return Err("properties phase range probe");
+    }
+    n += 1;
+    // Additive combine: coefficients sum, phase weighted mean.
+    let a = VolumeProperties::from_density(1.0, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], 0.6);
+    let b = VolumeProperties::from_density(1.0, [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.2, 0.0], -0.6);
+    let ab = a.add(b);
+    if ab.scattering != [2.0, 2.0, 2.0]
+        || !near(ab.phase, 0.0, eps)
+        || !near(ab.emission[0], 0.1, eps)
+        || !near(ab.emission[1], 0.2, eps)
+    {
+        return Err("properties additive phase average");
+    }
+    n += 1;
+    // Vacuum add vacuum: phase stays 0, no NaN.
+    let vv = VolumeProperties::zero().add(VolumeProperties::zero());
+    if vv.phase != 0.0 || vv.albedo() != [0.0, 0.0, 0.0] {
+        return Err("properties vacuum");
+    }
+    n += 1;
+    // HG: g=0 isotropic; forward > side > back for g>0.
+    if !near(hg_phase(0.0, 0.3), INV_4PI, eps)
+        || !(hg_phase(0.5, 1.0) > hg_phase(0.5, 0.0))
+        || !(hg_phase(0.5, 0.0) > hg_phase(0.5, -1.0))
+    {
+        return Err("hg phase shape");
+    }
+    n += 1;
+    // Transmittance Beer-Lambert.
+    let tt = transmittance([0.06, 0.06, 0.06], 10.0);
+    if !near(tt[0], (-0.6f32).exp(), eps) {
+        return Err("transmittance beer lambert");
+    }
+    n += 1;
+    // Scattering source: emission + sigma_s * incident * p *
+    // shadow, light clamp caps the incident term.
+    let src = scattering_source(a, [4.0, 4.0, 4.0], 0.0, 1.0, 1.0e20);
+    let want = 0.1 + 1.0 * 4.0 * hg_phase(0.6, 0.0);
+    if !near(src[0], want, eps) {
+        return Err("scattering source");
+    }
+    n += 1;
+    let clamped = scattering_source(a, [4.0, 4.0, 4.0], 0.0, 1.0, 0.01);
+    if !near(clamped[0], 0.1 + 0.01, eps) {
+        return Err("scattering source light clamp");
+    }
+    n += 1;
+    let shadowed = scattering_source(a, [4.0, 4.0, 4.0], 0.0, 0.0, 1.0e20);
+    if !near(shadowed[0], 0.1, eps) {
+        return Err("scattering source full shadow = emission");
+    }
+    n += 1;
+
+    // Occupancy bitfield: set/get across the 32-bit layer
+    // boundary, atomic old-value, span fill, count, clear.
+    let mut occ = OccupancyMap::new(grid);
+    if occ.set(3, 4, 31)? || occ.set(3, 4, 32)? {
+        return Err("occupancy first set old value");
+    }
+    n += 1;
+    if !occ.set(3, 4, 31)? || !occ.get(3, 4, 32)? || occ.get(3, 4, 30)? {
+        return Err("occupancy layer boundary");
+    }
+    n += 1;
+    if occ.fill_span(0, 0, 0, 64)? != 64 || occ.occupied_count() != 66 {
+        return Err("occupancy span + count");
+    }
+    n += 1;
+    if occ.set(107, 0, 0).is_ok() || occ.get(0, 0, 64).is_ok() {
+        return Err("occupancy outside negative probe");
+    }
+    n += 1;
+    occ.clear();
+    if occ.occupied_count() != 0 {
+        return Err("occupancy clear");
+    }
+    n += 1;
+
+    // Hit list parity: enter 5, exit 15 -> inside at 10 only.
+    let mut hits = HitList::new(16);
+    hits.push(Hit { depth: 15.0, front_facing: false });
+    hits.push(Hit { depth: 5.0, front_facing: true });
+    if hits.is_inside(3.0) || !hits.is_inside(10.0) || hits.is_inside(20.0) {
+        return Err("hit parity");
+    }
+    n += 1;
+    if hits.front_depth != Some(5.0) || hits.hit_count() != 2 {
+        return Err("hit front depth");
+    }
+    n += 1;
+    let intervals = hits.inside_intervals(100.0);
+    if intervals.len() != 1 || intervals[0] != [5.0, 15.0] {
+        return Err("hit intervals");
+    }
+    n += 1;
+    // Unpaired crossing extends to far.
+    let mut open = HitList::new(16);
+    open.push(Hit { depth: 5.0, front_facing: true });
+    let oi = open.inside_intervals(100.0);
+    if oi.len() != 1 || oi[0] != [5.0, 100.0] || !open.is_inside(99.0) {
+        return Err("hit open interval");
+    }
+    n += 1;
+    // Overflow: capacity clamp + dropped hits counted.
+    let mut small = HitList::new(99);
+    if small.capacity != 16 {
+        return Err("hit capacity clamp");
+    }
+    n += 1;
+    let mut one = HitList::new(1);
+    if one.push(Hit { depth: 1.0, front_facing: true }) != Some(0)
+        || one.push(Hit { depth: 2.0, front_facing: false }).is_some()
+        || one.overflow != 1
+        || one.hit_count() != 2
+    {
+        return Err("hit overflow counted");
+    }
+    n += 1;
+    // Prepass plan order / disabled empty / no-objects skip.
+    if prepass_plan(false, true).len() != 0
+        || prepass_plan(true, false).len() != 2
+        || prepass_plan(true, true)[2] != PrepassStep::ObjectVolumeVoxelize
+    {
+        return Err("prepass plan");
+    }
+    n += 1;
+
+    // Integration: uniform column telescopes to analytic
+    // L = S/sigma * (1 - exp(-sigma*D)), T = exp(-sigma*D),
+    // independent of slice count / distribution.
+    let sigma = 0.06f32;
+    let source = [sigma * 0.5, sigma * 0.5, sigma * 0.5];
+    let col = uniform_column(source, [sigma, sigma, sigma], map, 64, 1.0);
+    let integrated = integrate_column(&col)?;
+    let last = integrated[63];
+    let want_t = (-sigma * 99.9).exp();
+    let want_l = 0.5 * (1.0 - want_t);
+    if !near(last.transmittance[0], want_t, 1.0e-3)
+        || !near(last.scatter[0], want_l, 1.0e-3)
+    {
+        return Err("integration analytic telescope");
+    }
+    n += 1;
+    // Prefix monotonic: T non-increasing, L non-decreasing.
+    let mut i = 1usize;
+    while i < integrated.len() {
+        if integrated[i].transmittance[0] > integrated[i - 1].transmittance[0] + eps
+            || integrated[i].scatter[0] + eps < integrated[i - 1].scatter[0]
+        {
+            return Err("integration prefix monotonic");
+        }
+        i += 1;
+    }
+    n += 1;
+    // Vacuum slices: source passes through, T stays 1, L = S*D
+    // (sigma -> 0 limit, no division blowup).
+    let mut vac: Vec<SliceInput> = Vec::new();
+    vac.push(SliceInput { source: [0.1, 0.0, 0.0], extinction: [0.0, 0.0, 0.0], thickness: 10.0 });
+    let vi = integrate_column(&vac)?;
+    if !near(vi[0].scatter[0], 1.0, eps) || vi[0].transmittance[0] != 1.0 {
+        return Err("integration vacuum limit");
+    }
+    n += 1;
+    // Pure absorption: L = 0, T decays.
+    let mut abs_col: Vec<SliceInput> = Vec::new();
+    abs_col.push(SliceInput { source: [0.0, 0.0, 0.0], extinction: [0.1, 0.1, 0.1], thickness: 10.0 });
+    let ai = integrate_column(&abs_col)?;
+    if ai[0].scatter[0] != 0.0 || !near(ai[0].transmittance[0], (-1.0f32).exp(), eps) {
+        return Err("integration pure absorption");
+    }
+    n += 1;
+    // Negative thickness / extinction loud errors.
+    let mut neg: Vec<SliceInput> = Vec::new();
+    neg.push(SliceInput { source: [0.0, 0.0, 0.0], extinction: [0.1, 0.1, 0.1], thickness: -1.0 });
+    if integrate_column(&neg).is_ok() {
+        return Err("integration negative thickness probe");
+    }
+    n += 1;
+    // Sample + resolve: dummy identity, far sample = last
+    // slice, resolve blends scene*T + L.
+    let empty: Vec<crate::integration::IntegratedSlice> = Vec::new();
+    let dummy = sample_integrated(&empty, 0.5);
+    if resolve_pixel([0.2, 0.4, 0.6], dummy) != [0.2, 0.4, 0.6] {
+        return Err("resolve dummy identity");
+    }
+    n += 1;
+    let far_sample = sample_integrated(&integrated, 1.0);
+    if !near(far_sample.scatter[0], last.scatter[0], eps) {
+        return Err("sample far clamp");
+    }
+    n += 1;
+    let px = resolve_pixel([1.0, 1.0, 1.0], last);
+    if !near(px[0], want_l + want_t, 1.0e-3) {
+        return Err("resolve blend");
+    }
+    n += 1;
+
+    // History decision table + opacity.
+    let base = HistoryInputs {
+        is_image_render: false,
+        use_reprojection: true,
+        is_panoramic: false,
+        is_playback: false,
+        is_transforming: false,
+        is_navigating: false,
+        viewport_sampling_is_reset: false,
+    };
+    if exponential_frame_count(base) != 16 {
+        return Err("history cap static");
+    }
+    n += 1;
+    let mut h = base;
+    h.is_navigating = true;
+    if exponential_frame_count(h) != 8 {
+        return Err("history cap navigating");
+    }
+    n += 1;
+    h.is_playback = true;
+    if exponential_frame_count(h) != 3 {
+        return Err("history cap playback priority");
+    }
+    n += 1;
+    h.is_image_render = true;
+    if exponential_frame_count(h) != 0 {
+        return Err("history cap render");
+    }
+    n += 1;
+    let mut h2 = base;
+    h2.viewport_sampling_is_reset = true;
+    if exponential_frame_count(h2) != 0 {
+        return Err("history cap sampling reset");
+    }
+    n += 1;
+    if history_opacity(false, 10, 16) != 0.0
+        || !near(history_opacity(true, 3, 16), 0.75, eps)
+        || !near(history_opacity(true, 100, 16), 16.0 / 17.0, eps)
+    {
+        return Err("history opacity");
+    }
+    n += 1;
+    if blend_history([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0.75) != [0.75, 0.75, 0.75] {
+        return Err("history blend");
+    }
+    n += 1;
+
+    // Module lifecycle: disabled -> empty plan + dummy;
+    // world volume -> enabled, use_lights from scatter,
+    // shadow tagging, stage order; GPU execute loud blocked.
+    let mut module = VolumeModule::new(settings);
+    module.init([854, 480], 2048)?;
+    module.begin_sync();
+    let plan0 = module.end_sync(false, -1, false, true, false, false, false);
+    if plan0.len() != 0 || module.enabled || module.valid_history {
+        return Err("module disabled plan");
+    }
+    n += 1;
+    if resolve_pixel([0.3, 0.3, 0.3], module.dummy_result()) != [0.3, 0.3, 0.3] {
+        return Err("module dummy identity");
+    }
+    n += 1;
+    module.begin_sync();
+    let mut keys: Vec<u64> = Vec::new();
+    keys.push(42);
+    module.object_sync(&keys, false, false);
+    if !module.will_enable(false, -1) || module.will_enable(false, -1) == false {
+        return Err("module will_enable objects");
+    }
+    n += 1;
+    let plan1 = module.end_sync(false, -1, true, true, false, false, false);
+    if plan1.len() != 4
+        || plan1[0] != VolumeStage::MaterialProperties
+        || plan1[3] != VolumeStage::Resolve
+        || !module.use_lights
+        || !module.needs_shadow_tagging()
+    {
+        return Err("module enabled plan");
+    }
+    n += 1;
+    if VolumeStage::scatter_shader(true) != "VOLUME_SCATTER_WITH_LIGHTS"
+        || VolumeStage::scatter_shader(false) != "VOLUME_SCATTER"
+    {
+        return Err("module scatter shader variant");
+    }
+    n += 1;
+    module.after_compute();
+    if !module.valid_history || module.history_frame_count != 1 {
+        return Err("module history after compute");
+    }
+    n += 1;
+    // Object set change invalidates history at next end_sync.
+    module.begin_sync();
+    let plan2 = module.end_sync(true, -1, true, true, false, false, false);
+    if plan2.len() != 4 || module.valid_history {
+        return Err("module object set change invalidates");
+    }
+    n += 1;
+    // Perspective flip invalidates.
+    module.after_compute();
+    module.begin_sync();
+    module.end_sync(true, -1, true, false, false, false, false);
+    if module.valid_history {
+        return Err("module perspective flip invalidates");
+    }
+    n += 1;
+    // GPU execution loud blocked for every stage.
+    if module.execute(VolumeStage::LightScattering).is_ok()
+        || module.execute(VolumeStage::Resolve).is_ok()
+    {
+        return Err("module gpu blocked probe");
+    }
+    n += 1;
+
+    Ok(n)
+}

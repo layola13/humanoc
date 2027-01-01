@@ -1,0 +1,247 @@
+// Per-froxel material properties + scattering source term,
+// EEVEE volume property pass semantics (eevee_volume.hh stage
+// 1: world volume clears/evaluates, object volumes additively
+// render into the same property textures; Blender
+// GPL-2.0-or-later, learned + reimplemented).
+//
+// Property channels (grid.rt texture plan):
+//   scattering  sigma_s (1/m, RGB)  UFLOAT_11_11_10
+//   extinction  sigma_t (1/m, RGB)  UFLOAT_11_11_10
+//   emission    Le (radiance/m)     UFLOAT_11_11_10
+//   phase       anisotropy g        SFLOAT_16
+//   phase_weight accumulation weight SFLOAT_16 (separate image,
+//                upstream driver-bug split)
+// Absorption is derived, never stored: sigma_a = sigma_t -
+// sigma_s. A material with sigma_s > sigma_t is unphysical;
+// validate() rejects it loudly instead of clamping silently.
+
+pub const INV_4PI: f32 = 0.07957747;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeProperties {
+    pub scattering: [f32; 3],
+    pub extinction: [f32; 3],
+    pub emission: [f32; 3],
+    /// Henyey-Greenstein anisotropy g in [-1, 1].
+    pub phase: f32,
+    /// Weight this contribution carries in the phase average
+    /// (typically scattering luminance x density).
+    pub phase_weight: f32,
+}
+
+impl VolumeProperties {
+    pub fn zero() -> VolumeProperties {
+        VolumeProperties {
+            scattering: [0.0, 0.0, 0.0],
+            extinction: [0.0, 0.0, 0.0],
+            emission: [0.0, 0.0, 0.0],
+            phase: 0.0,
+            phase_weight: 0.0,
+        }
+    }
+
+    /// Uniform medium from density + albedo + absorption:
+    /// sigma_s = density * albedo, sigma_a = density *
+    /// absorption coefficient, sigma_t = sigma_s + sigma_a.
+    /// (Principled Volume shape: color tints scattering,
+    /// absorption color tints sigma_a.)
+    pub fn from_density(
+        density: f32,
+        albedo: [f32; 3],
+        absorption: [f32; 3],
+        emission: [f32; 3],
+        anisotropy: f32,
+    ) -> VolumeProperties {
+        let mut scattering = [0.0f32; 3];
+        let mut extinction = [0.0f32; 3];
+        let mut i = 0usize;
+        while i < 3 {
+            scattering[i] = density * albedo[i];
+            extinction[i] = density * (albedo[i] + absorption[i]);
+            i += 1;
+        }
+        let lum = 0.2126 * scattering[0] + 0.7152 * scattering[1] + 0.0722 * scattering[2];
+        VolumeProperties {
+            scattering,
+            extinction,
+            emission,
+            phase: anisotropy,
+            phase_weight: lum,
+        }
+    }
+
+    pub fn validate(self) -> Result<(), &'static str> {
+        let mut i = 0usize;
+        while i < 3 {
+            let s = self.scattering[i];
+            let t = self.extinction[i];
+            let e = self.emission[i];
+            if !s.is_finite() || !t.is_finite() || !e.is_finite() {
+                return Err("volume property not finite");
+            }
+            if s < 0.0 || t < 0.0 || e < 0.0 {
+                return Err("volume property negative");
+            }
+            if s > t + 1.0e-6 {
+                return Err("scattering exceeds extinction (negative absorption)");
+            }
+            i += 1;
+        }
+        if !self.phase.is_finite() || self.phase < -1.0 || self.phase > 1.0 {
+            return Err("phase anisotropy outside [-1, 1]");
+        }
+        if !self.phase_weight.is_finite() || self.phase_weight < 0.0 {
+            return Err("phase weight negative or not finite");
+        }
+        Ok(())
+    }
+
+    /// sigma_a = sigma_t - sigma_s per channel.
+    pub fn absorption(self) -> [f32; 3] {
+        [
+            self.extinction[0] - self.scattering[0],
+            self.extinction[1] - self.scattering[1],
+            self.extinction[2] - self.scattering[2],
+        ]
+    }
+
+    /// Single-scattering albedo sigma_s / sigma_t; 0 where
+    /// extinction is 0 (vacuum scatters nothing).
+    pub fn albedo(self) -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        let mut i = 0usize;
+        while i < 3 {
+            if self.extinction[i] > 0.0 {
+                out[i] = self.scattering[i] / self.extinction[i];
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn has_scatter(self) -> bool {
+        self.scattering[0] > 0.0 || self.scattering[1] > 0.0 || self.scattering[2] > 0.0
+    }
+
+    pub fn has_absorption(self) -> bool {
+        let a = self.absorption();
+        a[0] > 0.0 || a[1] > 0.0 || a[2] > 0.0
+    }
+
+    /// Additive accumulation (object volume over world volume,
+    /// overlapping object volumes): coefficients and emission
+    /// sum; phase becomes the phase_weight-weighted average g.
+    /// Zero total weight keeps g = 0 (isotropic, and with no
+    /// scattering the phase is never sampled).
+    pub fn add(self, other: VolumeProperties) -> VolumeProperties {
+        let w = self.phase_weight + other.phase_weight;
+        let phase = if w > 0.0 {
+            (self.phase * self.phase_weight + other.phase * other.phase_weight) / w
+        } else {
+            0.0
+        };
+        VolumeProperties {
+            scattering: add3(self.scattering, other.scattering),
+            extinction: add3(self.extinction, other.extinction),
+            emission: add3(self.emission, other.emission),
+            phase,
+            phase_weight: w,
+        }
+    }
+
+    /// Density scaling (occupancy / falloff modulation of a
+    /// uniform medium): coefficients + emission scale, g and
+    /// its relative weight scale with density.
+    pub fn scaled(self, k: f32) -> VolumeProperties {
+        VolumeProperties {
+            scattering: scale3(self.scattering, k),
+            extinction: scale3(self.extinction, k),
+            emission: scale3(self.emission, k),
+            phase: self.phase,
+            phase_weight: self.phase_weight * k,
+        }
+    }
+}
+
+pub fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn scale3(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+pub fn mul3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+/// Henyey-Greenstein phase function p(cos_theta), normalized
+/// over the sphere (integral 1). g = 0 gives 1/(4pi).
+/// Caller guarantees |g| < 1 (validate); g = +-1 is a delta
+/// lobe and returns the clamped-denominator value rather than
+/// inf, matching shader practice of avoiding NaN froxels.
+pub fn hg_phase(g: f32, cos_theta: f32) -> f32 {
+    let denom = 1.0 + g * g - 2.0 * g * cos_theta;
+    let d = denom.max(1.0e-6);
+    INV_4PI * (1.0 - g * g) / (d * d.sqrt())
+}
+
+/// Beer-Lambert transmittance over a segment.
+pub fn transmittance(extinction: [f32; 3], distance: f32) -> [f32; 3] {
+    [
+        (-extinction[0] * distance).exp(),
+        (-extinction[1] * distance).exp(),
+        (-extinction[2] * distance).exp(),
+    ]
+}
+
+/// Light-scattering source term for one froxel (stage 2
+/// output before integration): S = emission + sigma_s *
+/// sum_lights(incident_l * p(cos_theta_l) * shadow_l), with
+/// each light's contribution clamped to light_clamp (upstream
+/// volumetric_light_clamp, resolved by grid settings). This
+/// is the CPU semantic reference; the GPU scatter pass that
+/// evaluates lights/probes/shadows per froxel is blocked.
+pub fn scattering_source(
+    props: VolumeProperties,
+    incident: [f32; 3],
+    cos_theta: f32,
+    shadow: f32,
+    light_clamp: f32,
+) -> [f32; 3] {
+    let p = hg_phase(props.phase, cos_theta);
+    let mut out = props.emission;
+    let mut i = 0usize;
+    while i < 3 {
+        let lit = (incident[i] * p * shadow).min(light_clamp);
+        out[i] += props.scattering[i] * lit;
+        i += 1;
+    }
+    out
+}
+
+/// Multi-light accumulation: sources add over lights, emission
+/// counted once. `lights` entries are (incident, cos_theta,
+/// shadow) triples flattened by the caller.
+pub fn scattering_source_multi(
+    props: VolumeProperties,
+    lights: &Vec<([f32; 3], f32, f32)>,
+    light_clamp: f32,
+) -> [f32; 3] {
+    let mut out = props.emission;
+    let p_isotropic_guard = props.phase;
+    let _ = p_isotropic_guard;
+    let mut n = 0usize;
+    while n < lights.len() {
+        let (incident, cos_theta, shadow) = lights[n];
+        let p = hg_phase(props.phase, cos_theta);
+        let mut i = 0usize;
+        while i < 3 {
+            let lit = (incident[i] * p * shadow).min(light_clamp);
+            out[i] += props.scattering[i] * lit;
+            i += 1;
+        }
+        n += 1;
+    }
+    out
+}

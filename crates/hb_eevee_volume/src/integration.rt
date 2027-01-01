@@ -1,0 +1,217 @@
+// Volume integration + resolve + temporal history semantics,
+// EEVEE stages 3-4 (eevee_volume.hh/.cc, Blender
+// GPL-2.0-or-later; learned + reimplemented). Stage 3 marches
+// each XY froxel column front-to-back accumulating scattered
+// light and transmittance; stage 4 samples the integrated
+// textures at the scene depth and blends:
+//   color = integrated_scatter + scene_color * transmittance
+// (custom blend, also correct for alpha-blended materials
+// sampling at their own depth).
+//
+// Per-slice energy-conserving step (Frostbite): for slice
+// source S (radiance per unit length, properties.rt), extinction
+// sigma_t and thickness h:
+//   T_slice = exp(-sigma_t * h)
+//   L_slice = S * (1 - T_slice) / sigma_t   (limit S*h as
+//             sigma_t -> 0, taken via series below)
+//   L_acc += T_acc * L_slice ;  T_acc *= T_slice
+// Integrated values are stored per froxel (prefix up to and
+// including that slice), so resolve is one 3D texture sample.
+
+use crate::depth::DepthMapping;
+use crate::properties::{add3, mul3, scale3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceInput {
+    /// Scattering source S for this froxel.
+    pub source: [f32; 3],
+    pub extinction: [f32; 3],
+    /// Slice thickness along the view ray (> 0).
+    pub thickness: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IntegratedSlice {
+    /// Accumulated in-scattered radiance up to this slice.
+    pub scatter: [f32; 3],
+    /// Accumulated transmittance up to this slice.
+    pub transmittance: [f32; 3],
+}
+
+/// (1 - exp(-x)) / sigma with x = sigma*h, stable at sigma=0:
+/// h * (1 - x/2 + x^2/6 - ...) for small x.
+fn slice_weight(sigma: f32, h: f32) -> f32 {
+    let x = sigma * h;
+    if x.abs() < 1.0e-4 {
+        h * (1.0 - x * 0.5 + x * x / 6.0)
+    } else {
+        (1.0 - (-x).exp()) / sigma
+    }
+}
+
+/// Integrate one column. Loud error on negative thickness or
+/// non-finite input (a NaN froxel upstream poisons the whole
+/// column; here it is caught at the boundary).
+pub fn integrate_column(
+    slices: &Vec<SliceInput>,
+) -> Result<Vec<IntegratedSlice>, &'static str> {
+    let mut out: Vec<IntegratedSlice> = Vec::new();
+    let mut l_acc = [0.0f32; 3];
+    let mut t_acc = [1.0f32; 3];
+    let mut i = 0usize;
+    while i < slices.len() {
+        let s = slices[i];
+        if !(s.thickness >= 0.0) || !s.thickness.is_finite() {
+            return Err("slice thickness negative or not finite");
+        }
+        let mut c = 0usize;
+        while c < 3 {
+            if !s.source[c].is_finite() || !s.extinction[c].is_finite() {
+                return Err("slice source/extinction not finite");
+            }
+            if s.extinction[c] < 0.0 {
+                return Err("slice extinction negative");
+            }
+            c += 1;
+        }
+        let mut l_slice = [0.0f32; 3];
+        let mut t_slice = [0.0f32; 3];
+        let mut c2 = 0usize;
+        while c2 < 3 {
+            t_slice[c2] = (-s.extinction[c2] * s.thickness).exp();
+            l_slice[c2] = s.source[c2] * slice_weight(s.extinction[c2], s.thickness);
+            c2 += 1;
+        }
+        l_acc = add3(l_acc, mul3(t_acc, l_slice));
+        t_acc = mul3(t_acc, t_slice);
+        out.push(IntegratedSlice {
+            scatter: l_acc,
+            transmittance: t_acc,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Build slice inputs for a uniform column from the depth
+/// mapping (thickness per slice from the exponential
+/// distribution; obliquity factor applied by caller through
+/// `ray_scale` = 1/|cos| between view ray and -Z).
+pub fn uniform_column(
+    source: [f32; 3],
+    extinction: [f32; 3],
+    mapping: DepthMapping,
+    tex_z: u32,
+    ray_scale: f32,
+) -> Vec<SliceInput> {
+    let mut v: Vec<SliceInput> = Vec::new();
+    let mut z = 0u32;
+    while z < tex_z {
+        v.push(SliceInput {
+            source,
+            extinction,
+            thickness: mapping.slice_thickness(z, tex_z) * ray_scale,
+        });
+        z += 1;
+    }
+    v
+}
+
+/// Sample integrated column at normalized depth t with linear
+/// interpolation between slice centers (3D texture linear
+/// filter model), clamped to the end slices. Empty column is
+/// the dummy result: scatter 0, transmittance 1.
+pub fn sample_integrated(column: &Vec<IntegratedSlice>, t: f32) -> IntegratedSlice {
+    if column.len() == 0 {
+        return IntegratedSlice {
+            scatter: [0.0, 0.0, 0.0],
+            transmittance: [1.0, 1.0, 1.0],
+        };
+    }
+    let n = column.len() as f32;
+    let x = (t * n - 0.5).max(0.0).min(n - 1.0);
+    let i0 = x as usize;
+    let i1 = if i0 + 1 < column.len() {
+        i0 + 1
+    } else {
+        i0
+    };
+    let f = x - i0 as f32;
+    let a = column[i0];
+    let b = column[i1];
+    IntegratedSlice {
+        scatter: add3(scale3(a.scatter, 1.0 - f), scale3(b.scatter, f)),
+        transmittance: add3(
+            scale3(a.transmittance, 1.0 - f),
+            scale3(b.transmittance, f),
+        ),
+    }
+}
+
+/// Full-screen resolve blend for one pixel.
+pub fn resolve_pixel(scene_color: [f32; 3], integrated: IntegratedSlice) -> [f32; 3] {
+    add3(
+        integrated.scatter,
+        mul3(scene_color, integrated.transmittance),
+    )
+}
+
+// ---- Temporal reprojection / history (set_view) ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistoryInputs {
+    pub is_image_render: bool,
+    pub use_reprojection: bool,
+    pub is_panoramic: bool,
+    pub is_playback: bool,
+    pub is_transforming: bool,
+    pub is_navigating: bool,
+    pub viewport_sampling_is_reset: bool,
+}
+
+/// Exponential-average frame count decision table, upstream
+/// order: render / no-TAA-reprojection / panoramic -> 0;
+/// playback -> 3; transforming -> 3; navigating -> 8;
+/// sampling reset -> 0; otherwise 16.
+pub fn exponential_frame_count(inp: HistoryInputs) -> i32 {
+    if inp.is_image_render {
+        0
+    } else if !inp.use_reprojection {
+        0
+    } else if inp.is_panoramic {
+        0
+    } else if inp.is_playback {
+        3
+    } else if inp.is_transforming {
+        3
+    } else if inp.is_navigating {
+        8
+    } else if inp.viewport_sampling_is_reset {
+        0
+    } else {
+        16
+    }
+}
+
+/// history_opacity for the scatter pass: frame count clamped
+/// to the exponential cap, opacity = n/(n+1) (interactive
+/// exponential average; static mode reuses the same clamped
+/// count), exactly 0 when history is invalid (bypasses the
+/// history sample and the 3D clear).
+pub fn history_opacity(
+    valid_history: bool,
+    history_frame_count: i32,
+    exponential_cap: i32,
+) -> f32 {
+    if !valid_history {
+        return 0.0;
+    }
+    let n = history_frame_count.min(exponential_cap).max(0) as f32;
+    n / (n + 1.0)
+}
+
+/// Blend current scatter/extinction with reprojected history:
+/// out = mix(current, history, history_opacity).
+pub fn blend_history(current: [f32; 3], history: [f32; 3], opacity: f32) -> [f32; 3] {
+    add3(scale3(current, 1.0 - opacity), scale3(history, opacity))
+}

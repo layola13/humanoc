@@ -1,0 +1,231 @@
+// VolumeModule lifecycle state machine, EEVEE
+// eevee_volume.hh/.cc (Blender GPL-2.0-or-later; learned +
+// reimplemented). Four stages:
+//   1 material properties (occupancy prepass, draw_prepass)
+//   2 light scattering    (draw_compute, scatter pass)
+//   3 integration         (draw_compute, integration pass)
+//   4 full-screen resolve (draw_resolve)
+// This crate owns the CPU semantics of every stage; actual
+// GPU execution (raster voxelization, compute dispatch,
+// resolve draw) has no backend here and is LOUD BLOCKED:
+// execute() always errors, never silently no-ops.
+
+use crate::grid::{FroxelGrid, VolumeSettings};
+use crate::integration::IntegratedSlice;
+
+pub const GPU_BLOCKED: &'static str =
+    "BLOCKED: hb_eevee_volume GPU execution (voxelize/scatter/integrate/resolve) has no backend";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VolumeStage {
+    MaterialProperties,
+    LightScattering,
+    Integration,
+    Resolve,
+}
+
+impl VolumeStage {
+    pub fn name(self) -> &'static str {
+        match self {
+            VolumeStage::MaterialProperties => "Volumes.Prepass",
+            VolumeStage::LightScattering => "Volumes.Scatter",
+            VolumeStage::Integration => "Volumes.Integration",
+            VolumeStage::Resolve => "Volumes.Resolve",
+        }
+    }
+    /// Scatter shader variant: with-lights only when some
+    /// medium actually scatters (use_lights).
+    pub fn scatter_shader(use_lights: bool) -> &'static str {
+        if use_lights {
+            "VOLUME_SCATTER_WITH_LIGHTS"
+        } else {
+            "VOLUME_SCATTER"
+        }
+    }
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct VolumeModule {
+    pub settings: VolumeSettings,
+    pub grid: Option<FroxelGrid>,
+    pub enabled: bool,
+    pub use_lights: bool,
+    pub valid_history: bool,
+    pub history_frame_count: i32,
+    pub history_camera_is_perspective: bool,
+    pub viewport_sampling_is_reset: bool,
+    /// Object volume keys (object + instance), previous and
+    /// current sync sets; a set change invalidates history.
+    pub previous_objects: Vec<u64>,
+    pub current_objects: Vec<u64>,
+}
+
+impl VolumeModule {
+    pub fn new(settings: VolumeSettings) -> VolumeModule {
+        VolumeModule {
+            settings,
+            grid: None,
+            enabled: false,
+            use_lights: false,
+            valid_history: false,
+            history_frame_count: 0,
+            history_camera_is_perspective: false,
+            viewport_sampling_is_reset: false,
+            previous_objects: Vec::new(),
+            current_objects: Vec::new(),
+        }
+    }
+
+    /// init(): resolve the froxel grid for the render extent.
+    pub fn init(
+        &mut self,
+        extent: [i32; 2],
+        max_3d: i32,
+    ) -> Result<FroxelGrid, &'static str> {
+        self.enabled = false;
+        let grid = FroxelGrid::resolve(extent, self.settings, max_3d)?;
+        self.grid = Some(grid);
+        Ok(grid)
+    }
+
+    pub fn begin_sync(&mut self) {
+        self.previous_objects = self.current_objects.clone();
+        self.current_objects = Vec::new();
+    }
+
+    /// world_sync: a recalculated world volume invalidates
+    /// history (only when reprojection is on and not playing
+    /// back animation).
+    pub fn world_sync(&mut self, recalc: bool, is_playback: bool) {
+        if !self.settings.use_reprojection {
+            return;
+        }
+        if recalc && !is_playback {
+            self.valid_history = false;
+        }
+    }
+
+    /// object_sync: register instance keys; recalc invalidates
+    /// history under the same conditions as world_sync.
+    pub fn object_sync(&mut self, keys: &Vec<u64>, recalc: bool, is_playback: bool) {
+        let mut i = 0usize;
+        while i < keys.len() {
+            if !contains_u64(&self.current_objects, keys[i]) {
+                self.current_objects.push(keys[i]);
+            }
+            i += 1;
+        }
+        if !self.settings.use_reprojection {
+            return;
+        }
+        if recalc && !is_playback {
+            self.valid_history = false;
+        }
+    }
+
+    /// will_enable(): world volume, any object volume, or a
+    /// film volume light.
+    pub fn will_enable(
+        self: &VolumeModule,
+        world_has_volume: bool,
+        volume_light_id: i32,
+    ) -> bool {
+        world_has_volume || self.current_objects.len() > 0 || volume_light_id != -1
+    }
+
+    pub fn needs_shadow_tagging(self: &VolumeModule) -> bool {
+        self.enabled && self.use_lights
+    }
+
+    /// end_sync core decisions: enabled, use_lights =
+    /// has_scatter (world or objects), history invalidation
+    /// on perspective change / object-set change / freshly
+    /// created scatter textures / disabled. Returns the stage
+    /// plan to execute (empty when disabled: upstream frees
+    /// textures and binds dummies).
+    pub fn end_sync(
+        &mut self,
+        world_has_volume: bool,
+        volume_light_id: i32,
+        has_scatter: bool,
+        camera_is_perspective: bool,
+        scatter_textures_created: bool,
+        is_viewport: bool,
+        sampling_is_reset: bool,
+    ) -> Vec<VolumeStage> {
+        self.enabled = self.will_enable(world_has_volume, volume_light_id);
+        self.viewport_sampling_is_reset = is_viewport && sampling_is_reset;
+        if self.history_camera_is_perspective != camera_is_perspective {
+            self.history_camera_is_perspective = camera_is_perspective;
+            self.valid_history = false;
+        }
+        if self.valid_history && !same_set(&self.current_objects, &self.previous_objects) {
+            self.valid_history = false;
+        }
+        let mut plan: Vec<VolumeStage> = Vec::new();
+        if !self.enabled {
+            self.valid_history = false;
+            self.use_lights = false;
+            return plan;
+        }
+        self.use_lights = has_scatter;
+        if scatter_textures_created {
+            self.valid_history = false;
+        }
+        plan.push(VolumeStage::MaterialProperties);
+        plan.push(VolumeStage::LightScattering);
+        plan.push(VolumeStage::Integration);
+        plan.push(VolumeStage::Resolve);
+        plan
+    }
+
+    /// draw_compute bookkeeping after scatter+integration:
+    /// history becomes valid, frame count increments (the
+    /// swap-chain swap + history matrix copy live GPU-side).
+    pub fn after_compute(&mut self) {
+        if self.enabled {
+            self.valid_history = true;
+            self.history_frame_count += 1;
+        }
+    }
+
+    /// Result binding when disabled: 1x1x1 dummy scatter (0)
+    /// and transmit (1), so resolve is an identity blend.
+    pub fn dummy_result(self: &VolumeModule) -> IntegratedSlice {
+        IntegratedSlice {
+            scatter: [0.0, 0.0, 0.0],
+            transmittance: [1.0, 1.0, 1.0],
+        }
+    }
+
+    /// GPU execution of any stage: loud blocked, always.
+    pub fn execute(self: &VolumeModule, stage: VolumeStage) -> Result<(), &'static str> {
+        let _ = stage;
+        Err(GPU_BLOCKED)
+    }
+}
+
+pub fn contains_u64(v: &Vec<u64>, x: u64) -> bool {
+    let mut i = 0usize;
+    while i < v.len() {
+        if v[i] == x {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn same_set(a: &Vec<u64>, b: &Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if !contains_u64(b, a[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

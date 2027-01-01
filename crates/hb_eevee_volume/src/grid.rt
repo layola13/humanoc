@@ -1,0 +1,369 @@
+// Froxel grid sizing + texture plan, EEVEE VolumeModule::init /
+// end_sync allocation semantics (eevee_volume.cc, Blender
+// GPL-2.0-or-later; interface/algorithm learned, reimplemented
+// in Rattle, no code copied). Frostbite froxel volume: a 3D
+// grid aligned with the view frustum, XY = render extent /
+// tile_size, Z = volumetric_samples depth slices.
+//
+// Upstream rules reproduced exactly:
+// - tile_size clamped to [1, 16] first, then doubled (while
+//   <= 16) until max(tex_size) < GPU_max_texture_3d_size; the
+//   loop may exit with tile_size = 32 when nothing fits, and a
+//   resolution warning is raised whenever the final tile size
+//   differs from the *requested* (unclamped) scene value.
+// - tex_size.z = max(1, volumetric_samples); XY divide-ceil.
+// - tile_size_lod = log2(tile_size) (integer, tile is a power
+//   of two after clamping only if the request was; upstream
+//   truncates, we truncate the same way).
+// - occupancy is a 1-bit-per-froxel bitfield: UINT_32 texture
+//   of (tex.x, tex.y, ceil(tex.z / 32)).
+// - hit list: ray_depth clamped [1, 16] layers at tex.xy when
+//   used, else a 1x1x1 dummy; hit_count is 2D UINT_32 atomic.
+// - property/scatter/integrated textures UFLOAT_11_11_10,
+//   phase + phase_weight separate SFLOAT_16 images (upstream
+//   splits them for an Nvidia driver bug, #122454).
+// GPU allocation/execution itself is loud-blocked (module.rt);
+// this file is the pure sizing/plan surface.
+
+pub const TILE_SIZE_MIN: i32 = 1;
+pub const TILE_SIZE_MAX: i32 = 16;
+/// Scene defaults (DNA_scene_types.h volumetric_*).
+pub const DEFAULT_TILE_SIZE: i32 = 8;
+pub const DEFAULT_SAMPLES: i32 = 64;
+pub const DEFAULT_SAMPLE_DISTRIBUTION: f32 = 0.8;
+pub const DEFAULT_LIGHT_CLAMP: f32 = 0.0;
+pub const DEFAULT_SHADOW_SAMPLES: i32 = 16;
+pub const DEFAULT_RAY_DEPTH: i32 = 16;
+pub const DEFAULT_START: f32 = 0.1;
+pub const DEFAULT_END: f32 = 100.0;
+/// Compute workgroup sizes (eevee_defines.hh).
+pub const VOLUME_GROUP_SIZE: u32 = 4;
+pub const VOLUME_INTEGRATION_GROUP_SIZE: u32 = 8;
+/// light_clamp <= 0 resolves to this (upstream 1e20).
+pub const LIGHT_CLAMP_UNBOUNDED: f32 = 1.0e20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeSettings {
+    pub tile_size: i32,
+    pub samples: i32,
+    pub sample_distribution: f32,
+    pub light_clamp: f32,
+    pub shadow_samples: i32,
+    pub shadows_enabled: bool,
+    pub ray_depth: i32,
+    pub custom_range: bool,
+    pub start: f32,
+    pub end: f32,
+    pub use_reprojection: bool,
+}
+
+impl VolumeSettings {
+    pub fn defaults() -> VolumeSettings {
+        VolumeSettings {
+            tile_size: DEFAULT_TILE_SIZE,
+            samples: DEFAULT_SAMPLES,
+            sample_distribution: DEFAULT_SAMPLE_DISTRIBUTION,
+            light_clamp: DEFAULT_LIGHT_CLAMP,
+            shadow_samples: DEFAULT_SHADOW_SAMPLES,
+            shadows_enabled: false,
+            ray_depth: DEFAULT_RAY_DEPTH,
+            custom_range: false,
+            start: DEFAULT_START,
+            end: DEFAULT_END,
+            use_reprojection: false,
+        }
+    }
+
+    /// Upstream: clamp <= 0 means effectively unbounded.
+    pub fn resolved_light_clamp(self) -> f32 {
+        if self.light_clamp > 0.0 {
+            self.light_clamp
+        } else {
+            LIGHT_CLAMP_UNBOUNDED
+        }
+    }
+
+    /// Upstream: shadow_steps = samples when the volumetric
+    /// shadows flag is on, else exactly 0 (feature off).
+    pub fn resolved_shadow_steps(self) -> f32 {
+        if self.shadows_enabled {
+            self.shadow_samples as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn divide_ceil_u32(a: u32, b: u32) -> u32 {
+    (a + b - 1) / b
+}
+
+fn log2_trunc(v: i32) -> i32 {
+    // Upstream int(log2(tile_size)); tile_size >= 1 here.
+    let mut n = 0i32;
+    let mut x = v;
+    while x > 1 {
+        x /= 2;
+        n += 1;
+    }
+    n
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FroxelGrid {
+    pub tex_size: [u32; 3],
+    pub inv_tex_size: [f32; 3],
+    pub tile_size: i32,
+    pub tile_size_lod: i32,
+    /// True when final tile != requested tile (upstream warns
+    /// "using a resolution of 1:N instead of 1:M").
+    pub resolution_fallback: bool,
+    /// False when even tile 16 did not fit max_3d (upstream
+    /// still allocates at the doubled-out tile size; we flag
+    /// it instead of pretending it fits).
+    pub fits_hardware: bool,
+}
+
+impl FroxelGrid {
+    /// extent = film render extent; max_3d = GPU 3D texture
+    /// size limit. Loud error on non-positive extent/limit
+    /// (upstream would allocate garbage; we fail closed).
+    pub fn resolve(
+        extent: [i32; 2],
+        settings: VolumeSettings,
+        max_3d: i32,
+    ) -> Result<FroxelGrid, &'static str> {
+        if extent[0] <= 0 || extent[1] <= 0 {
+            return Err("froxel extent must be positive");
+        }
+        if max_3d <= 1 {
+            return Err("max 3d texture size must exceed 1");
+        }
+        let mut tile = clamp_i32(settings.tile_size, TILE_SIZE_MIN, TILE_SIZE_MAX);
+        let mut tex = [0u32; 3];
+        let mut fits = false;
+        while tile <= TILE_SIZE_MAX {
+            tex[0] = divide_ceil_u32(extent[0] as u32, tile as u32);
+            tex[1] = divide_ceil_u32(extent[1] as u32, tile as u32);
+            tex[2] = if settings.samples > 1 {
+                settings.samples as u32
+            } else {
+                1
+            };
+            let m = tex[0].max(tex[1]).max(tex[2]);
+            if (m as i32) < max_3d {
+                fits = true;
+                break;
+            }
+            tile *= 2;
+        }
+        if !fits {
+            // Loop doubled past 16: upstream keeps tex_size from
+            // the last (tile=16) iteration and tile_size=32.
+            // Recompute at 16 so tex_size stays the attempted
+            // allocation, flagged fits_hardware=false.
+            tex[0] = divide_ceil_u32(extent[0] as u32, 16);
+            tex[1] = divide_ceil_u32(extent[1] as u32, 16);
+            tex[2] = if settings.samples > 1 {
+                settings.samples as u32
+            } else {
+                1
+            };
+        }
+        Ok(FroxelGrid {
+            tex_size: tex,
+            inv_tex_size: [
+                1.0 / tex[0] as f32,
+                1.0 / tex[1] as f32,
+                1.0 / tex[2] as f32,
+            ],
+            tile_size: tile,
+            tile_size_lod: log2_trunc(tile),
+            resolution_fallback: tile != settings.tile_size,
+            fits_hardware: fits,
+        })
+    }
+
+    pub fn froxel_count(self) -> u64 {
+        self.tex_size[0] as u64 * self.tex_size[1] as u64 * self.tex_size[2] as u64
+    }
+
+    /// coord_scale = render_extent / (tile_size * tex_size.xy):
+    /// makes froxels square when the extent is not a tile
+    /// multiple (set_view).
+    pub fn coord_scale(self, render_extent: [i32; 2]) -> [f32; 2] {
+        [
+            render_extent[0] as f32 / (self.tile_size as f32 * self.tex_size[0] as f32),
+            render_extent[1] as f32 / (self.tile_size as f32 * self.tex_size[1] as f32),
+        ]
+    }
+
+    /// Occupancy bitfield layers: ceil(tex.z / 32), one bit
+    /// per froxel in a UINT_32 texel.
+    pub fn occupancy_layers(self) -> u32 {
+        divide_ceil_u32(self.tex_size[2], 32)
+    }
+
+    pub fn occupancy_size(self) -> [u32; 3] {
+        [self.tex_size[0], self.tex_size[1], self.occupancy_layers()]
+    }
+
+    /// Hit-list dims: (tex.xy, clamp(ray_depth,1,16)) when the
+    /// pipeline uses the hit list, else 1x1x1 dummy.
+    pub fn hit_list_size(self, use_hit_list: bool, ray_depth: i32) -> [u32; 3] {
+        if use_hit_list {
+            [
+                self.tex_size[0],
+                self.tex_size[1],
+                clamp_i32(ray_depth, 1, 16) as u32,
+            ]
+        } else {
+            [1, 1, 1]
+        }
+    }
+
+    /// Scatter dispatch: divide_ceil(tex_size, GROUP^3).
+    pub fn scatter_dispatch(self) -> [u32; 3] {
+        [
+            divide_ceil_u32(self.tex_size[0], VOLUME_GROUP_SIZE),
+            divide_ceil_u32(self.tex_size[1], VOLUME_GROUP_SIZE),
+            divide_ceil_u32(self.tex_size[2], VOLUME_GROUP_SIZE),
+        ]
+    }
+
+    /// Integration dispatch: one thread column per XY froxel,
+    /// divide_ceil(tex.xy, 8^2); Z is marched in-shader.
+    pub fn integration_dispatch(self) -> [u32; 2] {
+        [
+            divide_ceil_u32(self.tex_size[0], VOLUME_INTEGRATION_GROUP_SIZE),
+            divide_ceil_u32(self.tex_size[1], VOLUME_INTEGRATION_GROUP_SIZE),
+        ]
+    }
+
+    pub fn contains(self, x: u32, y: u32, z: u32) -> bool {
+        x < self.tex_size[0] && y < self.tex_size[1] && z < self.tex_size[2]
+    }
+}
+
+/// Texture formats of the volume allocation plan (names mirror
+/// upstream gpu::TextureFormat; byte sizes are the packed
+/// texel sizes used for the memory estimate).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TexFormat {
+    Ufloat111110,
+    Sfloat16,
+    Sfloat32,
+    Uint32,
+    Sfloat32DepthUint8,
+    Unorm8888,
+}
+
+impl TexFormat {
+    pub fn bytes_per_texel(self) -> u64 {
+        match self {
+            TexFormat::Ufloat111110 => 4,
+            TexFormat::Sfloat16 => 2,
+            TexFormat::Sfloat32 => 4,
+            TexFormat::Uint32 => 4,
+            TexFormat::Sfloat32DepthUint8 => 8,
+            TexFormat::Unorm8888 => 4,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            TexFormat::Ufloat111110 => "UFLOAT_11_11_10",
+            TexFormat::Sfloat16 => "SFLOAT_16",
+            TexFormat::Sfloat32 => "SFLOAT_32",
+            TexFormat::Uint32 => "UINT_32",
+            TexFormat::Sfloat32DepthUint8 => "SFLOAT_32_DEPTH_UINT_8",
+            TexFormat::Unorm8888 => "UNORM_8_8_8_8",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TexturePlanEntry {
+    pub name: &'static str,
+    pub format: TexFormat,
+    pub size: [u32; 3],
+    pub copies: u32,
+}
+
+impl TexturePlanEntry {
+    pub fn bytes(self) -> u64 {
+        self.size[0] as u64
+            * self.size[1] as u64
+            * self.size[2] as u64
+            * self.format.bytes_per_texel()
+            * self.copies as u64
+    }
+}
+
+/// Full allocation plan when enabled (end_sync). When disabled
+/// upstream frees all of these and binds 1x1x1 dummies instead
+/// (scatter 0, transmit 1); see module.rt dummy_result.
+pub fn texture_plan(
+    grid: FroxelGrid,
+    use_hit_list: bool,
+    ray_depth: i32,
+) -> Vec<TexturePlanEntry> {
+    let tex = grid.tex_size;
+    let hit = grid.hit_list_size(use_hit_list, ray_depth);
+    let mut v: Vec<TexturePlanEntry> = Vec::new();
+    let mut push = |items: &mut Vec<TexturePlanEntry>,
+                    name: &'static str,
+                    format: TexFormat,
+                    size: [u32; 3],
+                    copies: u32| {
+        items.push(TexturePlanEntry {
+            name,
+            format,
+            size,
+            copies,
+        });
+    };
+    // Material properties (world clear/eval + object additive).
+    push(&mut v, "prop_scattering", TexFormat::Ufloat111110, tex, 1);
+    push(&mut v, "prop_extinction", TexFormat::Ufloat111110, tex, 1);
+    push(&mut v, "prop_emission", TexFormat::Ufloat111110, tex, 1);
+    push(&mut v, "prop_phase", TexFormat::Sfloat16, tex, 1);
+    push(&mut v, "prop_phase_weight", TexFormat::Sfloat16, tex, 1);
+    // Occupancy prepass.
+    push(&mut v, "occupancy", TexFormat::Uint32, grid.occupancy_size(), 1);
+    push(&mut v, "hit_depth", TexFormat::Sfloat32, hit, 1);
+    push(&mut v, "hit_count", TexFormat::Uint32, [hit[0], hit[1], 1], 1);
+    push(
+        &mut v,
+        "front_depth",
+        TexFormat::Sfloat32DepthUint8,
+        [tex[0], tex[1], 1],
+        1,
+    );
+    // Light scattering swap chains (current + history).
+    push(&mut v, "scatter", TexFormat::Ufloat111110, tex, 2);
+    push(&mut v, "extinction", TexFormat::Ufloat111110, tex, 2);
+    // Integration result (the resolve inputs).
+    push(&mut v, "integrated_scatter", TexFormat::Ufloat111110, tex, 1);
+    push(&mut v, "integrated_transmit", TexFormat::Ufloat111110, tex, 1);
+    v
+}
+
+pub fn texture_plan_bytes(plan: &Vec<TexturePlanEntry>) -> u64 {
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < plan.len() {
+        total += plan[i].bytes();
+        i += 1;
+    }
+    total
+}
