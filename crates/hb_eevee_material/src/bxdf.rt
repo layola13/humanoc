@@ -1,0 +1,677 @@
+// BxDF true evaluation, CPU reference (eevee branch,
+// material execution face). GPL red line: Eevee is
+// GPL-2.0-or-later, not one line copied; every formula
+// here is a published model reimplemented from the
+// literature, in the semantic shape of the closure table
+// in closure.rt (diffuse / Oren-Nayar / sheen / GGX
+// reflection closures, clearcoat as a second GGX lobe):
+//   Lambert diffuse            albedo / pi
+//   Oren-Nayar 1994            qualitative A/B form
+//   GGX / Trowbridge-Reitz     Walter et al. 2007,
+//                              alpha = roughness^2
+//   Smith height-correlated G  Heitz 2014
+//   Fresnel-Schlick            Schlick 1994,
+//                              F0 from IOR ((n-1)/(n+1))^2
+//   Clearcoat                  GGX lobe, F0 = 0.04
+//                              (IOR 1.5), attenuates the
+//                              layers below by 1 - cc*F
+//   Sheen                      Charlie NDF + visibility
+//                              approx, Estevez & Kulla
+//                              2017 (production cloth)
+// This is a CPU reference evaluator: it shades points,
+// it is not Eevee's GPU pipeline (gbuffer bins, light
+// culling, probe integration stay with their lines /
+// loud blocked in lib.rt). Refraction, thin glass and
+// BSSRDF closures refuse loudly instead of faking a
+// transmission term. bob traced remains sole acceptance;
+// nothing here enters preview/ledger.
+
+use crate::closure::{ClosureSurfaceParams, ClosureType};
+use crate::error::{expect, EeveeMaterialError, EeveeMaterialResult};
+
+pub const PI: f32 = 3.141592653589793;
+
+pub type Rgb = [f32; 3];
+pub type Vec3 = [f32; 3];
+
+pub fn dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn normalize(v: Vec3) -> Vec3 {
+    let len = dot(v, v).sqrt();
+    if len <= 0.0 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+pub fn saturate(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+fn add(a: Rgb, b: Rgb) -> Rgb {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: Rgb, s: f32) -> Rgb {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn mul(a: Rgb, b: Rgb) -> Rgb {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+fn luminance(c: Rgb) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+// ---- Fresnel ----
+
+/// Normal-incidence reflectance of a dielectric boundary.
+pub fn f0_from_ior(ior: f32) -> f32 {
+    let t = (ior - 1.0) / (ior + 1.0);
+    t * t
+}
+
+/// Schlick approximation, per channel. Endpoints are
+/// exact: cos = 1 gives F0, cos = 0 gives 1.
+pub fn fresnel_schlick(cos_theta: f32, f0: Rgb) -> Rgb {
+    let m = 1.0 - saturate(cos_theta);
+    let m2 = m * m;
+    let m5 = m2 * m2 * m;
+    [
+        f0[0] + (1.0 - f0[0]) * m5,
+        f0[1] + (1.0 - f0[1]) * m5,
+        f0[2] + (1.0 - f0[2]) * m5,
+    ]
+}
+
+// ---- Diffuse lobes ----
+
+pub fn lambert_brdf(albedo: Rgb) -> Rgb {
+    scale(albedo, 1.0 / PI)
+}
+
+/// Oren-Nayar qualitative form (1994): roughness sigma
+/// in radians is mapped from the closure roughness
+/// parameter sigma = roughness * pi/2, the usual
+/// parameterisation. At roughness 0 it reduces to
+/// Lambert exactly (A = 1, B = 0).
+pub fn oren_nayar_brdf(
+    albedo: Rgb,
+    roughness: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let sigma = saturate(roughness) * PI * 0.5;
+    let s2 = sigma * sigma;
+    let a = 1.0 - 0.5 * s2 / (s2 + 0.33);
+    let b = 0.45 * s2 / (s2 + 0.09);
+    let no_l = saturate(dot(n, l));
+    let no_v = saturate(dot(n, v));
+    // Tangential projections for cos(phi_l - phi_v).
+    let tl = [
+        l[0] - n[0] * dot(n, l),
+        l[1] - n[1] * dot(n, l),
+        l[2] - n[2] * dot(n, l),
+    ];
+    let tv = [
+        v[0] - n[0] * dot(n, v),
+        v[1] - n[1] * dot(n, v),
+        v[2] - n[2] * dot(n, v),
+    ];
+    let cos_phi = saturate(dot(normalize(tl), normalize(tv)));
+    let sin_alpha = (1.0 - no_l.max(no_v) * no_l.max(no_v))
+        .max(0.0)
+        .sqrt();
+    let tan_beta = (1.0 - no_l.min(no_v) * no_l.min(no_v))
+        .max(0.0)
+        .sqrt()
+        / no_l.min(no_v).max(1e-4);
+    scale(albedo, (a + b * cos_phi * sin_alpha * tan_beta) / PI)
+}
+
+// ---- GGX specular lobe ----
+
+/// Trowbridge-Reitz NDF. alpha = roughness^2, clamped
+/// away from the delta limit so the CPU reference stays
+/// finite (roughness 0 is a mirror, not a number).
+pub fn ggx_alpha(roughness: f32) -> f32 {
+    let r = saturate(roughness).max(0.02);
+    r * r
+}
+
+pub fn ggx_d(no_h: f32, roughness: f32) -> f32 {
+    let alpha = ggx_alpha(roughness);
+    let a2 = alpha * alpha;
+    let d = no_h * no_h * (a2 - 1.0) + 1.0;
+    a2 / (PI * d * d)
+}
+
+/// Smith G1 for GGX (single direction).
+pub fn smith_g1(no_x: f32, roughness: f32) -> f32 {
+    let alpha = ggx_alpha(roughness);
+    let a2 = alpha * alpha;
+    let x = saturate(no_x);
+    2.0 * x / (x + (a2 + (1.0 - a2) * x * x).sqrt())
+}
+
+/// Height-correlated Smith G (Heitz 2014).
+pub fn smith_g(no_l: f32, no_v: f32, roughness: f32) -> f32 {
+    let alpha = ggx_alpha(roughness);
+    let a2 = alpha * alpha;
+    let l = saturate(no_l);
+    let v = saturate(no_v);
+    let lambda_l = (-1.0
+        + (1.0 + a2 * (1.0 - l * l) / (l * l).max(1e-8)).sqrt())
+        * 0.5;
+    let lambda_v = (-1.0
+        + (1.0 + a2 * (1.0 - v * v) / (v * v).max(1e-8)).sqrt())
+        * 0.5;
+    1.0 / (1.0 + lambda_l + lambda_v)
+}
+
+/// Microfacet specular BRDF D*G*F / (4 NoL NoV).
+/// Returns 0 when either direction is below the horizon.
+pub fn ggx_brdf(
+    f0: Rgb,
+    roughness: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let h = normalize([l[0] + v[0], l[1] + v[1], l[2] + v[2]]);
+    let no_h = saturate(dot(n, h));
+    let vo_h = saturate(dot(v, h));
+    let d = ggx_d(no_h, roughness);
+    let g = smith_g(no_l, no_v, roughness);
+    let f = fresnel_schlick(vo_h, f0);
+    scale(f, d * g / (4.0 * no_l * no_v))
+}
+
+// ---- Sheen lobe (Charlie) ----
+
+/// Charlie NDF (Estevez & Kulla 2017): inverted-velvet
+/// distribution, alpha = roughness^2.
+pub fn charlie_d(no_h: f32, roughness: f32) -> f32 {
+    let alpha = ggx_alpha(roughness);
+    let inv_alpha = 1.0 / alpha;
+    let sin2 = (1.0 - no_h * no_h).max(1e-6);
+    (2.0 + inv_alpha) * sin2.powf(inv_alpha * 0.5)
+        / (2.0 * PI)
+}
+
+/// Sheen BRDF: D * V with the visibility approximation
+/// V = 1 / (4 (NoL + NoV - NoL NoV)), symmetric in
+/// L/V so the lobe is reciprocal.
+pub fn sheen_brdf(
+    color: Rgb,
+    roughness: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let h = normalize([l[0] + v[0], l[1] + v[1], l[2] + v[2]]);
+    let no_h = saturate(dot(n, h));
+    let d = charlie_d(no_h, roughness);
+    let vis = 1.0 / (4.0 * (no_l + no_v - no_l * no_v).max(1e-6));
+    scale(color, d * vis)
+}
+
+// ---- Layered material (principled-shaped parameters) ----
+
+/// Parameter set in the shape of a principled surface:
+/// base diffuse, metallic GGX specular, clearcoat GGX
+/// layer on top, sheen layer. Layering is the standard
+/// energy-aware approximation: specular F0 mixes the
+/// dielectric value toward base color by metallic,
+/// diffuse is killed by metallic and attenuated by the
+/// view Fresnel, clearcoat attenuates everything below
+/// by (1 - coat * F_coat). Not Eevee shader code; the
+/// closure parameters it consumes are closure.rt's.
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialBxdf {
+    pub base_color: Rgb,
+    pub metallic: f32,
+    pub roughness: f32,
+    /// Dielectric IOR for the specular F0 (1.5 default).
+    pub ior: f32,
+    /// Specular intensity scale on the dielectric F0.
+    pub specular: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub sheen: f32,
+    pub sheen_color: Rgb,
+    pub sheen_roughness: f32,
+}
+
+impl MaterialBxdf {
+    pub fn dielectric(base_color: Rgb, roughness: f32) -> MaterialBxdf {
+        MaterialBxdf {
+            base_color,
+            metallic: 0.0,
+            roughness,
+            ior: 1.5,
+            specular: 1.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            sheen: 0.0,
+            sheen_color: [1.0, 1.0, 1.0],
+            sheen_roughness: 0.5,
+        }
+    }
+
+    pub fn f0(&self) -> Rgb {
+        let dielectric = f0_from_ior(self.ior) * self.specular;
+        let m = saturate(self.metallic);
+        [
+            dielectric + (self.base_color[0] - dielectric) * m,
+            dielectric + (self.base_color[1] - dielectric) * m,
+            dielectric + (self.base_color[2] - dielectric) * m,
+        ]
+    }
+
+    /// BRDF value f(L, V) (cosine factor NOT included;
+    /// outgoing = f * Li * NoL for a directional light).
+    pub fn eval(&self, n: Vec3, l: Vec3, v: Vec3) -> Rgb {
+        let no_l = dot(n, l);
+        let no_v = dot(n, v);
+        if no_l <= 0.0 || no_v <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let m = saturate(self.metallic);
+        // Diffuse, attenuated by metallic and by the
+        // fraction the specular layer reflects. The
+        // attenuation averages F(NoL) and F(NoV) so the
+        // BRDF stays reciprocal (a view-only term is
+        // the classic reciprocity break).
+        let f_l = fresnel_schlick(no_l, self.f0());
+        let f_v = fresnel_schlick(no_v, self.f0());
+        let diffuse = mul(
+            lambert_brdf(self.base_color),
+            [
+                (1.0 - 0.5 * (f_l[0] + f_v[0])) * (1.0 - m),
+                (1.0 - 0.5 * (f_l[1] + f_v[1])) * (1.0 - m),
+                (1.0 - 0.5 * (f_l[2] + f_v[2])) * (1.0 - m),
+            ],
+        );
+        let specular = ggx_brdf(self.f0(), self.roughness, n, l, v);
+        let sheen = scale(
+            sheen_brdf(self.sheen_color, self.sheen_roughness, n, l, v),
+            saturate(self.sheen) * (1.0 - m),
+        );
+        let mut below = add(add(diffuse, specular), sheen);
+        // Clearcoat: own GGX lobe at IOR 1.5, layers
+        // below attenuated by what the coat reflects.
+        let coat_w = saturate(self.clearcoat);
+        if coat_w > 0.0 {
+            let coat_f0 = f0_from_ior(1.5);
+            let coat = ggx_brdf(
+                [coat_f0, coat_f0, coat_f0],
+                self.clearcoat_roughness,
+                n,
+                l,
+                v,
+            );
+            // Symmetric attenuation, as diffuse above.
+            let f_coat = 0.5
+                * (fresnel_schlick(no_l, [coat_f0; 3])[0]
+                    + fresnel_schlick(no_v, [coat_f0; 3])[0]);
+            below = add(
+                scale(below, 1.0 - coat_w * f_coat),
+                scale(coat, coat_w),
+            );
+        }
+        below
+    }
+}
+
+// ---- Closure dispatch ----
+
+/// Evaluate one typed closure from closure.rt. The
+/// closure color is albedo for diffuse/sheen and F0
+/// for GGX reflection (the convention the closure
+/// table's data fields imply). Transmission closures
+/// (refraction / thin glass / BSSRDF) and NONE refuse
+/// loudly: no fake transmission term. Translucent is
+/// the wrap-diffuse back term, labelled approximation.
+pub fn eval_closure(
+    p: ClosureSurfaceParams,
+    l: Vec3,
+    v: Vec3,
+) -> EeveeMaterialResult<Rgb> {
+    let n = normalize(p.n);
+    match p.ty {
+        ClosureType::BsdfDiffuse => {
+            if dot(n, l) <= 0.0 {
+                Ok([0.0, 0.0, 0.0])
+            } else {
+                Ok(lambert_brdf(p.color))
+            }
+        }
+        ClosureType::BsdfOrenNayar => {
+            if dot(n, l) <= 0.0 {
+                Ok([0.0, 0.0, 0.0])
+            } else {
+                Ok(oren_nayar_brdf(p.color, p.roughness, n, l, v))
+            }
+        }
+        ClosureType::BsdfSheen => {
+            Ok(sheen_brdf(p.color, p.roughness, n, l, v))
+        }
+        ClosureType::BsdfMicrofacetGgxReflection => {
+            Ok(ggx_brdf(p.color, p.roughness, n, l, v))
+        }
+        ClosureType::BsdfTranslucent => {
+            // Light behind the surface wraps through:
+            // albedo/pi * saturate(-NoL). Approximation,
+            // not a transmission solve.
+            Ok(scale(lambert_brdf(p.color), saturate(-dot(n, l))))
+        }
+        ClosureType::None
+        | ClosureType::BsdfMicrofacetGgxRefraction
+        | ClosureType::BsdfThinGlassTransmission
+        | ClosureType::BssrdfBurley => Err(EeveeMaterialError::blocked(
+            "closure transmission/BSSRDF evaluation (CPU reference covers diffuse/GGX/sheen/clearcoat only)",
+        )),
+    }
+}
+
+// ---- Hemisphere integration (energy checks) ----
+
+/// Directional albedo: integral of f(L,V) * NoL over
+/// the hemisphere, deterministic midpoint quadrature
+/// in (theta, phi). This is the energy-conservation
+/// probe: a passive material must stay <= 1 per
+/// channel (single-scatter GGX loses energy at high
+/// roughness, so metals land below 1, never above).
+pub fn directional_albedo(
+    mat: &MaterialBxdf,
+    n: Vec3,
+    v: Vec3,
+    rings: usize,
+    sectors: usize,
+) -> Rgb {
+    // Tangent frame around n.
+    let helper = if n[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t = normalize([
+        helper[1] * n[2] - helper[2] * n[1],
+        helper[2] * n[0] - helper[0] * n[2],
+        helper[0] * n[1] - helper[1] * n[0],
+    ]);
+    let b = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    let mut acc = [0.0f32, 0.0, 0.0];
+    let d_theta = (PI * 0.5) / rings as f32;
+    let d_phi = (2.0 * PI) / sectors as f32;
+    let mut i = 0usize;
+    while i < rings {
+        let theta = (i as f32 + 0.5) * d_theta;
+        let sin_t = theta.sin();
+        let cos_t = theta.cos();
+        let mut j = 0usize;
+        while j < sectors {
+            let phi = (j as f32 + 0.5) * d_phi;
+            let (sp, cp) = (phi.sin(), phi.cos());
+            let l = [
+                t[0] * sin_t * cp + b[0] * sin_t * sp + n[0] * cos_t,
+                t[1] * sin_t * cp + b[1] * sin_t * sp + n[1] * cos_t,
+                t[2] * sin_t * cp + b[2] * sin_t * sp + n[2] * cos_t,
+            ];
+            let f = mat.eval(n, l, v);
+            let w = cos_t * sin_t * d_theta * d_phi;
+            acc = add(acc, scale(f, w));
+            j += 1;
+        }
+        i += 1;
+    }
+    acc
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() < tol
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let n = [0.0, 0.0, 1.0];
+    // Fresnel endpoints + F0(IOR 1.5) = 0.04 exact.
+    expect(close(f0_from_ior(1.5), 0.04, 1e-7), "f0 ior1.5")?;
+    let f_head = fresnel_schlick(1.0, [0.04, 0.2, 0.9]);
+    let f_graze = fresnel_schlick(0.0, [0.04, 0.2, 0.9]);
+    expect(
+        close(f_head[0], 0.04, 1e-7)
+            && close(f_head[2], 0.9, 1e-7)
+            && close(f_graze[0], 1.0, 1e-7)
+            && close(f_graze[1], 1.0, 1e-7),
+        "schlick endpoints",
+    )?;
+    // Monotone in grazing angle.
+    let f_mid = fresnel_schlick(0.5, [0.04, 0.04, 0.04])[0];
+    expect(
+        f_mid > 0.04 && f_mid < f_graze[0],
+        "schlick monotone",
+    )?;
+    passed += 1;
+    // GGX D peak: NoH=1, roughness 0.5 -> 1/(pi*alpha^2),
+    // alpha=0.25 -> 5.09296. D falls off-axis and the
+    // peak drops as roughness grows.
+    expect(
+        close(ggx_d(1.0, 0.5), 5.092958, 1e-4)
+            && ggx_d(0.9, 0.5) < ggx_d(1.0, 0.5)
+            && ggx_d(1.0, 0.9) < ggx_d(1.0, 0.5)
+            && ggx_d(1.0, 0.1) > ggx_d(1.0, 0.5),
+        "ggx d peak/trend",
+    )?;
+    // Smith G: 1 at normal, <=1, lower at grazing and
+    // lower for rougher surfaces at fixed grazing.
+    expect(
+        close(smith_g1(1.0, 0.5), 1.0, 1e-6)
+            && smith_g(0.2, 0.2, 0.5) < 1.0
+            && smith_g(0.2, 0.2, 0.9)
+                < smith_g(0.2, 0.2, 0.2)
+            && smith_g(0.9, 0.9, 0.5) > smith_g(0.2, 0.2, 0.5),
+        "smith g bounds/trend",
+    )?;
+    passed += 1;
+    // Lambert + Oren-Nayar reduction at roughness 0;
+    // rough ON brightens grazing retroreflection vs
+    // Lambert (the effect the model exists for).
+    let albedo = [0.8, 0.4, 0.2];
+    expect(
+        close(lambert_brdf(albedo)[0], 0.8 / PI, 1e-7),
+        "lambert value",
+    )?;
+    let l_graze = normalize([0.95, 0.0, 0.31]);
+    let on0 = oren_nayar_brdf(albedo, 0.0, n, l_graze, l_graze);
+    let on1 = oren_nayar_brdf(albedo, 1.0, n, l_graze, l_graze);
+    expect(
+        close(on0[0], 0.8 / PI, 1e-5) && on1[0] > on0[0],
+        "oren-nayar reduction + retro",
+    )?;
+    passed += 1;
+    // Reciprocity of the full layered material.
+    let mut mat = MaterialBxdf::dielectric([0.7, 0.3, 0.2], 0.35);
+    mat.clearcoat = 0.6;
+    mat.sheen = 0.4;
+    let l = normalize([-0.4, 0.5, 0.77]);
+    let v = normalize([0.3, -0.2, 0.93]);
+    let f_lv = mat.eval(n, l, v);
+    let f_vl = mat.eval(n, v, l);
+    expect(
+        close(f_lv[0], f_vl[0], 1e-5)
+            && close(f_lv[1], f_vl[1], 1e-5)
+            && f_lv[0] > 0.0,
+        "brdf reciprocity",
+    )?;
+    // Below-horizon light contributes nothing.
+    expect(
+        mat.eval(n, [0.0, 0.0, -1.0], v) == [0.0, 0.0, 0.0],
+        "below horizon zero",
+    )?;
+    passed += 1;
+    // Roughness trend: specular peak (L=V=N) falls with
+    // roughness; off-peak lobe widens (value at 35 deg
+    // half-angle config rises from mirror to rough).
+    let peak = |r: f32| {
+        luminance(ggx_brdf([1.0, 1.0, 1.0], r, n, n, n))
+    };
+    expect(
+        peak(0.1) > peak(0.4) && peak(0.4) > peak(0.9),
+        "roughness peak trend",
+    )?;
+    let l_off = normalize([0.82, 0.0, 0.57]);
+    let off = |r: f32| {
+        luminance(ggx_brdf([1.0, 1.0, 1.0], r, n, l_off, n))
+    };
+    expect(off(0.7) > off(0.1), "roughness lobe widening")?;
+    passed += 1;
+    // Energy: directional albedo <= 1 (+ quadrature
+    // slack) for white diffuse, white metal, clearcoat
+    // over white, and sheen over diffuse; white diffuse
+    // lands near 1, rough metal visibly below 1
+    // (single-scatter loss, reported not hidden).
+    let white_diffuse = MaterialBxdf::dielectric([1.0, 1.0, 1.0], 0.4);
+    let a_diff = directional_albedo(&white_diffuse, n, n, 48, 96);
+    expect(
+        a_diff[0] > 0.9 && a_diff[0] <= 1.02,
+        "energy white diffuse",
+    )?;
+    let mut white_metal = MaterialBxdf::dielectric([1.0, 1.0, 1.0], 0.5);
+    white_metal.metallic = 1.0;
+    let a_metal = directional_albedo(&white_metal, n, n, 48, 96);
+    expect(
+        a_metal[0] > 0.3 && a_metal[0] <= 1.0,
+        "energy white metal",
+    )?;
+    let mut coated = MaterialBxdf::dielectric([1.0, 1.0, 1.0], 0.6);
+    coated.clearcoat = 1.0;
+    coated.clearcoat_roughness = 0.15;
+    let a_coat = directional_albedo(&coated, n, n, 48, 96);
+    expect(a_coat[0] <= 1.05, "energy clearcoat")?;
+    let mut sheeny = MaterialBxdf::dielectric([0.5, 0.5, 0.5], 0.8);
+    sheeny.sheen = 1.0;
+    let a_sheen = directional_albedo(&sheeny, n, n, 48, 96);
+    expect(
+        a_sheen[0] > a_diff[0] * 0.5 && a_sheen[0] <= 1.1,
+        "energy sheen",
+    )?;
+    // Grazing view: still bounded.
+    let v_graze = normalize([0.98, 0.0, 0.2]);
+    let a_graze =
+        directional_albedo(&white_diffuse, n, v_graze, 48, 96);
+    expect(a_graze[0] <= 1.05, "energy grazing view")?;
+    passed += 1;
+    // Sheen shape: stronger at grazing retroreflection
+    // than head-on (velvet rim), non-negative.
+    let sheen_head =
+        luminance(sheen_brdf([1.0, 1.0, 1.0], 0.5, n, n, n));
+    let sheen_rim = luminance(sheen_brdf(
+        [1.0, 1.0, 1.0],
+        0.5,
+        n,
+        l_graze,
+        l_graze,
+    ));
+    expect(
+        sheen_rim > sheen_head && sheen_head >= 0.0,
+        "sheen rim shape",
+    )?;
+    // Clearcoat adds a highlight over the base and the
+    // coat peak sharpens with lower coat roughness.
+    let base = MaterialBxdf::dielectric([0.2, 0.2, 0.2], 0.8);
+    let mut coat_sharp = base;
+    coat_sharp.clearcoat = 1.0;
+    coat_sharp.clearcoat_roughness = 0.05;
+    let mut coat_rough = base;
+    coat_rough.clearcoat = 1.0;
+    coat_rough.clearcoat_roughness = 0.6;
+    expect(
+        luminance(coat_sharp.eval(n, n, n))
+            > luminance(coat_rough.eval(n, n, n))
+            && luminance(coat_rough.eval(n, n, n))
+                > luminance(base.eval(n, n, n)),
+        "clearcoat highlight",
+    )?;
+    passed += 1;
+    // Closure dispatch: diffuse/GGX/sheen evaluate,
+    // transmission family refuses loudly.
+    let mk = |ty: ClosureType, color: Rgb, rough: f32| {
+        ClosureSurfaceParams {
+            ty,
+            color,
+            n,
+            roughness: rough,
+            ior: 1.45,
+            sss_radius: [0.0, 0.0, 0.0],
+            has_roughness: true,
+            has_ior: true,
+            has_sss_radius: false,
+        }
+    };
+    let d = eval_closure(
+        mk(ClosureType::BsdfDiffuse, albedo, 0.0),
+        n,
+        n,
+    )?;
+    let g = eval_closure(
+        mk(
+            ClosureType::BsdfMicrofacetGgxReflection,
+            [0.04, 0.04, 0.04],
+            0.3,
+        ),
+        n,
+        n,
+    )?;
+    expect(
+        close(d[0], 0.8 / PI, 1e-7) && g[0] > 0.0,
+        "closure dispatch eval",
+    )?;
+    expect(
+        eval_closure(
+            mk(
+                ClosureType::BsdfMicrofacetGgxRefraction,
+                albedo,
+                0.3,
+            ),
+            n,
+            n,
+        )
+        .is_err()
+            && eval_closure(
+                mk(ClosureType::BssrdfBurley, albedo, 0.0),
+                n,
+                n,
+            )
+            .is_err()
+            && eval_closure(
+                mk(ClosureType::None, albedo, 0.0),
+                n,
+                n,
+            )
+            .is_err(),
+        "closure transmission blocked",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

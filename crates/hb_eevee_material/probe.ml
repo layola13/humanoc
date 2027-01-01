@@ -1,0 +1,182 @@
+(* hb_eevee_material probe driver (OCaml 4.14.1).
+   Compiles the Rattle crate standalone with --unproved
+   against the precompiled std (.rti roots via
+   tools/rattle_std.ml, user rule 2026-12-31), runs
+   selftest + BxDF/material-ball probe, asserts numbers
+   against analytic oracles computed here independently,
+   and re-parses build/eevee_material_ball.ppm to check
+   centre/edge/corner pixels without trusting the
+   Rattle-side statistics. Usage from repo root:
+     ocaml -I tools crates/hb_eevee_material/probe.ml
+   Env: RATTLE, RATTLE_SRC as in tools/build.ml.
+   The ball image is an Eevee CPU-reference execution
+   proof only: never preview/ledger, bob traced sole
+   acceptance. *)
+#use "rattle_std.ml";;
+
+let getenv_or k d = try Sys.getenv k with Not_found -> d
+let home = getenv_or "HOME" ""
+let rattle = getenv_or "RATTLE" (home ^ "/workspace/rattle/rattle")
+let src = getenv_or "RATTLE_SRC" (home ^ "/workspace/rattle-src/rattle")
+let lib = src ^ "/library"
+let crate = "crates/hb_eevee_material"
+
+let failures = ref 0
+let check name ok detail =
+  Printf.printf "%s %s %s\n%!" (if ok then "ok  " else "FAIL") name detail;
+  if not ok then incr failures
+
+let near a b tol = abs_float (a -. b) <= tol
+
+let read_file path =
+  let ic = open_in_bin path in
+  let n = in_channel_length ic in
+  let s = really_input_string ic n in
+  close_in ic; s
+
+let count_lines path =
+  let s = read_file path in
+  let n = ref 0 in
+  String.iter (fun c -> if c = '\n' then incr n) s;
+  !n
+
+let () =
+  let out_bin = Filename.temp_file "hb_eevee_material_probe" "" in
+  let out_txt = Filename.temp_file "hb_eevee_material_probe" ".txt" in
+  let stdlib_specs = Rattle_std.specs ~rattle ~lib in
+  let args =
+    [ rattle; "build"; "--crate-name"; "hb_eevee_material_probe";
+      "--output"; out_bin; "--unproved";
+      "--library-crates"; Rattle_std.library_crates ]
+    @ stdlib_specs
+    @ [ "hb_eevee_material_probe=" ^ crate ^ "/src/main.rt,core,std" ]
+  in
+  Printf.printf "+ %s\n%!" (String.concat " " args);
+  let code =
+    Sys.command (String.concat " " (List.map Filename.quote args))
+  in
+  if code <> 0 then begin
+    prerr_endline "probe: rattle compile failed";
+    exit code
+  end;
+  let code =
+    Sys.command
+      (Filename.quote out_bin ^ " > " ^ Filename.quote out_txt)
+  in
+  let output = read_file out_txt in
+  print_string output;
+  if code <> 0 then begin
+    prerr_endline "probe: selftest/probe binary failed";
+    exit code
+  end;
+  let value key =
+    let needle = key ^ "=" in
+    let lh = String.length output and ln = String.length needle in
+    let rec find i =
+      if i + ln > lh then failwith ("missing probe key " ^ key)
+      else if String.sub output i ln = needle then i + ln
+      else find (i + 1)
+    in
+    let start = find 0 in
+    let stop = ref start in
+    while
+      !stop < lh
+      && (let c = output.[!stop] in
+          (c >= '0' && c <= '9') || c = '.' || c = '-' || c = 'e')
+    do
+      incr stop
+    done;
+    float_of_string (String.sub output start (!stop - start))
+  in
+  let pi = 4. *. atan 1. in
+  (* Fresnel: F0(IOR 1.5) = ((0.5)/(2.5))^2 = 0.04;
+     Schlick grazing endpoint = 1 *)
+  check "f0 ior1.5 = 0.04" (near (value "f0_ior15") 0.04 1e-5)
+    (Printf.sprintf "got %.6f" (value "f0_ior15"));
+  check "schlick grazing = 1"
+    (near (value "schlick_graze") 1. 1e-5) "";
+  (* GGX D peak at NoH=1, roughness 0.5: alpha=0.25,
+     D = 1/(pi alpha^2) *)
+  let d_want = 1. /. (pi *. 0.0625) in
+  check "ggx D peak r0.5"
+    (near (value "ggx_d_peak_r05") d_want 1e-3)
+    (Printf.sprintf "got %.6f want %.6f"
+       (value "ggx_d_peak_r05") d_want);
+  (* Energy: white diffuse directional albedo near 1,
+     never above; rough white metal below 1
+     (single-scatter loss) but well above 0 *)
+  check "energy white diffuse in (0.9, 1.02]"
+    (value "albedo_white_diffuse" > 0.9
+     && value "albedo_white_diffuse" <= 1.02)
+    (Printf.sprintf "got %.6f" (value "albedo_white_diffuse"));
+  check "energy white metal r0.5 in (0.3, 1.0]"
+    (value "albedo_white_metal_r05" > 0.3
+     && value "albedo_white_metal_r05" <= 1.0)
+    (Printf.sprintf "got %.6f" (value "albedo_white_metal_r05"));
+  (* Ball statistics from the Rattle side *)
+  check "ball centre > 1.5x edge"
+    (value "ball_center_lum" > 1.5 *. value "ball_edge_lum")
+    (Printf.sprintf "centre %.4f edge %.4f"
+       (value "ball_center_lum") (value "ball_edge_lum"));
+  check "ball max > centre, toward light (upper-left)"
+    (value "ball_max_lum" > value "ball_center_lum"
+     && value "ball_max_x" < 80. && value "ball_max_y" < 80.)
+    (Printf.sprintf "max %.4f at %.0f,%.0f"
+       (value "ball_max_lum") (value "ball_max_x")
+       (value "ball_max_y"));
+  check "ball corner dark"
+    (value "ball_corner_lum" < 0.05 *. value "ball_center_lum")
+    "";
+  (* Independent PPM re-parse: header, exact byte count,
+     centre pixel brighter than rim-ring mean and corner *)
+  let ppm = read_file "build/eevee_material_ball.ppm" in
+  let header = "P6\n160 160\n255\n" in
+  let hlen = String.length header in
+  check "ppm header + exact size"
+    (String.length ppm = hlen + 160 * 160 * 3
+     && String.sub ppm 0 hlen = header
+     && int_of_float (value "ball_ppm_bytes")
+        = String.length ppm)
+    (Printf.sprintf "%d bytes" (String.length ppm));
+  let pixel x y =
+    let o = hlen + (y * 160 + x) * 3 in
+    (float_of_int (Char.code ppm.[o])
+     +. float_of_int (Char.code ppm.[o + 1])
+     +. float_of_int (Char.code ppm.[o + 2])) /. 3.
+  in
+  let centre = pixel 80 80 in
+  let corner = pixel 0 0 in
+  let ring = ref 0. and ring_n = ref 0 in
+  for y = 0 to 159 do
+    for x = 0 to 159 do
+      let u = (float_of_int x +. 0.5 -. 80.) /. 80. /. 0.92 in
+      let w = (80. -. (float_of_int y +. 0.5)) /. 80. /. 0.92 in
+      let r = sqrt (u *. u +. w *. w) in
+      if r >= 0.85 && r < 0.98 then begin
+        ring := !ring +. pixel x y;
+        incr ring_n
+      end
+    done
+  done;
+  let ring_mean = !ring /. float_of_int !ring_n in
+  check "ppm centre > ring mean > corner (independent parse)"
+    (centre > ring_mean && ring_mean > corner)
+    (Printf.sprintf "centre %.1f ring %.1f corner %.1f"
+       centre ring_mean corner);
+  (* House rules inside the crate *)
+  let files =
+    [ "src/lib.rt"; "src/main.rt"; "src/bxdf.rt"; "src/ball.rt";
+      "src/closure.rt"; "src/error.rt"; "src/options.rt";
+      "src/surface.rt"; "src/world.rt"; "probe.ml" ]
+  in
+  List.iter
+    (fun f ->
+      let n = count_lines (crate ^ "/" ^ f) in
+      check ("<=1000 lines " ^ f) (n <= 1000)
+        (Printf.sprintf "%d" n))
+    files;
+  if !failures > 0 then begin
+    Printf.printf "probe FAILED: %d failures\n" !failures;
+    exit 1
+  end;
+  print_endline "probe ok: all numeric checks passed"

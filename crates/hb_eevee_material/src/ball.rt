@@ -1,0 +1,254 @@
+// Material-ball probe render (eevee branch, material
+// execution face): a unit sphere shaded by bxdf.rt
+// under one directional light plus a constant
+// environment term, written as binary PPM (P6). This
+// is the execution proof that the closure/BxDF face
+// shades pixels on CPU; it is not Eevee GPU output,
+// never enters preview/ or the similarity ledger, and
+// bob traced remains sole acceptance.
+//
+// Environment term is a constant-colour approximation
+// (diffuse albedo + a fraction of F0 + sheen tint,
+// rim-darkened), NOT probe integration -- spherical
+// probe/atlas evaluation belongs to hb_eevee_probe.
+// Tonemap is Reinhard + gamma 1/2.2 for display only;
+// statistics are taken on linear luminance before it.
+
+use crate::bxdf::{dot, normalize, saturate, MaterialBxdf, Rgb, Vec3};
+use crate::error::{expect, EeveeMaterialResult};
+
+#[derive(Clone, Copy, Debug)]
+pub struct BallScene {
+    pub material: MaterialBxdf,
+    /// Direction TO the light (normalised inside).
+    pub light_dir: Vec3,
+    pub light_color: Rgb,
+    pub env_color: Rgb,
+    pub background: Rgb,
+}
+
+impl BallScene {
+    /// Reference ball: red dielectric, clearcoat +
+    /// sheen on, key light upper-left-front.
+    pub fn reference() -> BallScene {
+        let mut material =
+            MaterialBxdf::dielectric([0.75, 0.18, 0.14], 0.35);
+        material.clearcoat = 0.6;
+        material.clearcoat_roughness = 0.12;
+        material.sheen = 0.35;
+        material.sheen_color = [1.0, 0.6, 0.5];
+        material.sheen_roughness = 0.5;
+        BallScene {
+            material,
+            light_dir: [-0.45, 0.55, 0.7],
+            light_color: [4.6, 4.5, 4.3],
+            env_color: [0.22, 0.24, 0.28],
+            background: [0.008, 0.008, 0.01],
+        }
+    }
+}
+
+/// Linear outgoing radiance at a sphere point with
+/// normal n, camera along +Z (v = (0,0,1)).
+pub fn shade(scene: &BallScene, n: Vec3) -> Rgb {
+    let v = [0.0, 0.0, 1.0];
+    let l = normalize(scene.light_dir);
+    let no_l = dot(n, l).max(0.0);
+    let f = scene.material.eval(n, l, v);
+    let direct = [
+        f[0] * scene.light_color[0] * no_l,
+        f[1] * scene.light_color[1] * no_l,
+        f[2] * scene.light_color[2] * no_l,
+    ];
+    // Constant environment approximation (see header).
+    let mat = &scene.material;
+    let f0 = mat.f0();
+    let m = saturate(mat.metallic);
+    let rim = 0.35 + 0.65 * saturate(dot(n, v));
+    let mut out = direct;
+    let mut c = 0usize;
+    while c < 3 {
+        let env_albedo = mat.base_color[c] * (1.0 - m)
+            + f0[c] * 0.4
+            + mat.sheen_color[c] * saturate(mat.sheen) * 0.15;
+        out[c] += scene.env_color[c] * env_albedo * rim;
+        c += 1;
+    }
+    out
+}
+
+fn luminance(c: Rgb) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BallStats {
+    pub size: usize,
+    pub center_lum: f32,
+    /// Mean linear luminance over the rim ring
+    /// 0.85 <= r < 0.98 (inside the disc).
+    pub edge_mean_lum: f32,
+    pub disc_mean_lum: f32,
+    pub max_lum: f32,
+    pub max_x: usize,
+    pub max_y: usize,
+    pub corner_lum: f32,
+    pub disc_pixels: usize,
+}
+
+/// Render size x size, returning (PPM P6 bytes, stats).
+/// Sphere disc radius 0.92 of half-size, y up.
+pub fn render_ball(
+    scene: &BallScene,
+    size: usize,
+) -> (Vec<u8>, BallStats) {
+    let mut ppm: Vec<u8> = Vec::new();
+    let header = format!("P6\n{} {}\n255\n", size, size);
+    let hb = header.as_bytes();
+    let mut i = 0usize;
+    while i < hb.len() {
+        ppm.push(hb[i]);
+        i += 1;
+    }
+    let mut stats = BallStats {
+        size,
+        center_lum: 0.0,
+        edge_mean_lum: 0.0,
+        disc_mean_lum: 0.0,
+        max_lum: 0.0,
+        max_x: 0,
+        max_y: 0,
+        corner_lum: 0.0,
+        disc_pixels: 0,
+    };
+    let mut edge_sum = 0.0f32;
+    let mut edge_count = 0usize;
+    let mut disc_sum = 0.0f32;
+    let half = size as f32 * 0.5;
+    let radius = 0.92f32;
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let u = ((x as f32 + 0.5) - half) / half / radius;
+            let w = (half - (y as f32 + 0.5)) / half / radius;
+            let r2 = u * u + w * w;
+            let linear = if r2 <= 1.0 {
+                let n = [u, w, (1.0 - r2).sqrt()];
+                shade(scene, n)
+            } else {
+                scene.background
+            };
+            let lum = luminance(linear);
+            if r2 <= 1.0 {
+                stats.disc_pixels += 1;
+                disc_sum += lum;
+                let r = r2.sqrt();
+                if r >= 0.85 && r < 0.98 {
+                    edge_sum += lum;
+                    edge_count += 1;
+                }
+                if lum > stats.max_lum {
+                    stats.max_lum = lum;
+                    stats.max_x = x;
+                    stats.max_y = y;
+                }
+            }
+            if x == size / 2 && y == size / 2 {
+                stats.center_lum = lum;
+            }
+            if x == 0 && y == 0 {
+                stats.corner_lum = lum;
+            }
+            // Display transform: Reinhard + gamma.
+            let mut c = 0usize;
+            while c < 3 {
+                let t = linear[c].max(0.0);
+                let mapped = (t / (1.0 + t)).powf(1.0 / 2.2);
+                ppm.push((saturate(mapped) * 255.0) as u8);
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if edge_count > 0 {
+        stats.edge_mean_lum = edge_sum / edge_count as f32;
+    }
+    if stats.disc_pixels > 0 {
+        stats.disc_mean_lum =
+            disc_sum / stats.disc_pixels as f32;
+    }
+    (ppm, stats)
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let scene = BallScene::reference();
+    let (ppm, stats) = render_ball(&scene, 96);
+    // PPM shape: header + size*size*3 bytes exactly.
+    let header_len = "P6\n96 96\n255\n".len();
+    expect(
+        ppm.len() == header_len + 96 * 96 * 3
+            && ppm[0] == b'P'
+            && ppm[1] == b'6',
+        "ppm shape",
+    )?;
+    // Disc coverage near pi * (0.92*48)^2 / 96^2.
+    let frac = stats.disc_pixels as f32 / (96.0 * 96.0);
+    expect(frac > 0.6 && frac < 0.72, "disc coverage")?;
+    passed += 1;
+    // Lighting shape: centre lit well above the rim
+    // ring and the background corner; highlight peak
+    // sits off-centre toward the light (upper-left:
+    // x < centre, y < centre in image rows).
+    expect(
+        stats.center_lum > stats.edge_mean_lum * 1.5
+            && stats.center_lum > stats.corner_lum * 5.0
+            && stats.max_lum > stats.center_lum,
+        "ball centre/edge/corner",
+    )?;
+    expect(
+        stats.max_x < 48 && stats.max_y < 48,
+        "highlight toward light",
+    )?;
+    expect(
+        stats.disc_mean_lum > stats.edge_mean_lum
+            && stats.disc_mean_lum < stats.max_lum,
+        "disc mean between edge and peak",
+    )?;
+    passed += 1;
+    // Roughness trend on the rendered ball: a polished
+    // ball peaks higher than a rough one, same scene.
+    let mut polished = BallScene::reference();
+    polished.material.roughness = 0.08;
+    polished.material.clearcoat = 0.0;
+    let mut rough = BallScene::reference();
+    rough.material.roughness = 0.85;
+    rough.material.clearcoat = 0.0;
+    let (_, s_polished) = render_ball(&polished, 96);
+    let (_, s_rough) = render_ball(&rough, 96);
+    expect(
+        s_polished.max_lum > s_rough.max_lum * 2.0,
+        "ball roughness peak trend",
+    )?;
+    // Metal ball: tinted reflection, centre still lit,
+    // no diffuse washout (mean below dielectric red
+    // ball is not asserted; peak must exist).
+    let mut metal = BallScene::reference();
+    metal.material.metallic = 1.0;
+    metal.material.base_color = [0.9, 0.7, 0.3];
+    metal.material.roughness = 0.25;
+    let (_, s_metal) = render_ball(&metal, 96);
+    expect(
+        s_metal.max_lum > s_metal.center_lum
+            && s_metal.center_lum > s_metal.corner_lum,
+        "metal ball highlight",
+    )?;
+    passed += 1;
+    // Determinism: same scene, byte-identical PPM.
+    let (ppm2, _) = render_ball(&scene, 96);
+    expect(ppm == ppm2, "ball deterministic")?;
+    passed += 1;
+    Ok(passed)
+}
