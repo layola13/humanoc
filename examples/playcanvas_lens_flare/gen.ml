@@ -378,10 +378,10 @@ let backdrop_png () =
     let u = float_of_int x /. float_of_int w in
     let v = 1. -. float_of_int y /. float_of_int h in
     let horizon = (1.0, 0.60, 0.36) in
-    let mid = (0.86, 0.54, 0.64) in
+    let mid = (0.72, 0.52, 0.68) in
     let top = (0.22, 0.48, 0.95) in
     let c = mix3 horizon mid (smooth 0.245 0.42 v) in
-    let c = mix3 c top (smooth 0.40 0.85 v) in
+    let c = mix3 c top (smooth 0.32 0.70 v) in
     let c = if v < 0.245 then mix3 (0.55, 0.42, 0.34) c
               (smooth 0.10 0.245 v) else c in
     let du = (u -. 0.78) *. 2.2 and dv = (v -. 0.40) *. 2.6 in
@@ -480,11 +480,11 @@ let shape_index name =
   in go 0 shapes
 
 (* Camera basis, upstream (2,4,22) -> origin, fov 65. *)
-let cam = (2., 3.4, 18.5)
+let cam = (2., 3.2, 15.)
 let norm (x, y, z) =
   let l = sqrt (x *. x +. y *. y +. z *. z) in
   (x /. l, y /. l, z /. l)
-let fwd = norm (-2., -3.0, -18.5)
+let fwd = norm (-2., -2.6, -15.)
 let right =
   let (fx, _fy, fz) = fwd in norm (-. fz, 0., fx)
 let up2 =
@@ -558,16 +558,16 @@ let write_flares () =
       (0.35, 0.65, 1.) 0.25 0.85;
     screen_el "ghost_hex_c" "iris_hexagon" (ghost 0.80) 9. 0.03 1.
       (0.35, 0.65, 1.) 0.22 0.8;
-    screen_el "ghost_arc" "spectrum_arc" (ghost 1.1) 9. 0.42 1.
-      (1., 0.8, 0.6) 0.18 0.45;
-    screen_el "ghost_round" "iris_round" (ghost 1.35) 8.5 0.34 1.
-      (1., 0.52, 0.28) 0.16 0.4;
-    screen_el "ghost_pentagon" "iris_pentagon" (ghost 1.75) 8. 0.29 1.
-      (0.45, 0.95, 0.5) 0.15 0.4;
-    screen_el "ghost_rim" "glow_rim" (ghost 2.2) 7.5 0.42 1.
-      (1., 0.42, 0.72) 0.17 0.45;
-    screen_el "ghost_smudge" "spectrum_smudge" (ghost 2.6) 7. 0.24 2.5
-      (1., 0.72, 0.5) 0.15 0.4;
+    screen_el "ghost_arc" "spectrum_arc" (ghost 1.1) 9. 0.30 1.
+      (1., 0.8, 0.6) 0.10 0.22;
+    screen_el "ghost_round" "iris_round" (ghost 1.35) 8.5 0.24 1.
+      (1., 0.52, 0.28) 0.09 0.2;
+    screen_el "ghost_pentagon" "iris_pentagon" (ghost 1.75) 8. 0.20 1.
+      (0.45, 0.95, 0.5) 0.08 0.2;
+    screen_el "ghost_rim" "glow_rim" (ghost 2.2) 7.5 0.30 1.
+      (1., 0.42, 0.72) 0.09 0.22;
+    screen_el "ghost_smudge" "spectrum_smudge" (ghost 2.6) 7. 0.18 2.5
+      (1., 0.72, 0.5) 0.08 0.2;
   ] in
   let lamp_elements =
     List.concat (List.map (fun (tag, pos, tint) -> [
