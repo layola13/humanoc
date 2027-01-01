@@ -592,3 +592,14 @@ traced 注册表 spp8）；150 帧交 Action。相似度 83±5
 （34/24/25，低于 90 如实；flare pass blocked
 billboard 代偿、天空偏粉、鬼影偏实）登记
 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas custom-compose-shader（2027-01-01 线3 第11例）：
+examples/playcanvas_custom_compose_shader（apartment+love
+真 GLB 矩阵链烘焙 + spec-gloss→PBR + 烘焙 emissive，
+2D UI 排除），本地 bob 854×480 traced spp8 单帧入
+png/playcanvas_custom_compose_shader.png（verify ok
+51 parts/1 lights，Extract 等价 ok 64 行，traced
+注册表 spp8）；150 帧交 Action。相似度 85±5
+（35/25/25，低于 90 如实；pixelation compose
+blocked 无圆点、偏亮偏宽）登记 docs/SIMILARITY.md
+非 bevy 节。

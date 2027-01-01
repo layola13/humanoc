@@ -58,7 +58,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
 | camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
 | camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，80±5） |
-| camera-frame/custom-compose-shader | 4 | 341 | — | 未映射 |
+| camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，85±5） |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
 | camera-frame/hdr | 4 | 412 | — | 未映射（HDR present 形态有） |
@@ -76,14 +76,15 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 10/20（welcome/car/shafts/anti-aliasing/taa/
+已建例 11/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights/ink-outline/
-auto-exposure/lens-flare），未建 10/20。
+auto-exposure/lens-flare/custom-compose-shader），未建 9/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
-109/ink-outline 23/auto-exposure 25/lens-flare 61 语义行）；相似度/
+109/ink-outline 23/auto-exposure 25/lens-flare 61/
+custom-compose-shader 64 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -399,9 +400,39 @@ slot，billboard 代偿）、DynamicSky IBL/天空真采样、
 spot sweep 动画、CameraControls 输入 blocked。
 150 帧交 Action。
 
+## custom-compose-shader（camera-frame/custom-compose-shader → examples/playcanvas_custom_compose_shader）
+
+上游：example.mjs+controls.jsx 341 行。humanoc：main.rt
+634 + gen.ml 469 + .humanoc 105 行（线3 第11例，
+2027-01-01）。资产真载：apartment.glb（10961112B md5
+1340e2e2…，Mirror's Edge Apartment CC BY-NC 4.0）+
+love.glb（1606996B md5 e34ef9d4…，Love neon sign
+CC BY 4.0）+ helipad-env-atlas.png（225024B md5
+55f5ce77…），pinned fetch 不进仓。
+
+映射/残余：apartment scale30 + love pos(-80,30,-20)
+scale130 rotate(0,-90,0) emissive 黄，矩阵链烘焙进
+顶点、spec-gloss 重写 PBR、烘焙 emissiveTexture
+原样；51 part 真载（Cube.007_3 混凝土壳 + 7 alpha
+玻璃面不载：bob 下遮挡室内，part 二分探针证，登记
+残余）；host 相机校准入室内贴 thumbnail 构图。线3
+真接 hb_pc_*：PcApp 四系统 + typed camera/render/
+script 行（fov80 far1500）、三资产登记+ListLoader
+停 Loading、spec-gloss/transmission classify
+Supported、LightingParams atlas 2048、CameraFrame
+Neutral/samples4/bloom0.03 blurLevel7/vignette aux
+声明+链序探针，共享 World matched=53、probes=16、
+Extract 等价 64 行，bob traced spp8 preview 入
+preview/png/ verify ok 51 parts/1 lights，相似度
+85±5 估（35/25/25，低于 90 如实）。残余：
+PixelationEffect compose chunk 执行（hb_pc_post 无
+custom-effect slot，tile8/intensity0.5/LDR 已登记）、
+vignette 参数、CameraControls 输入、env IBL 真
+采样、love transmission blocked。150 帧交 Action。
+
 ## 残余
 
-- 10/20 未建；camera-frame 其余例多有形态子面
+- 9/20 未建；camera-frame 其余例多有形态子面
   （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
 - 已建未达 90：anti-aliasing 89±5、volumetric-fog
   86±5、local-lights 82±5；welcome/taa 90 恰线±5

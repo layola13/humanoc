@@ -1114,3 +1114,17 @@ Action。不入 bevy 275 分母。
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
 | playcanvas_lens_flare | 34 | 24 | 25 | **83 ±5 未达90** | 上游原语原样（岩地/5 墙柱 tiling 真纹理、3 灯 2 spot）+ 25 flare 元素真 shape 纹理 billboard t=0 屏幕位 + 渐变 backdrop 代偿 DynamicSky；PcApp 四系统真接 hb_pc_*、matched=50、probes=17、Extract 等价 ok 61 行、bob traced spp8 854x480 verify ok 42 parts/7 lights；残差 LensFlare pass/occlusion 执行 blocked（hb_pc_post 无 slot）、DynamicSky IBL、spot sweep、CameraControls blocked，16:9 墙偏小/天空偏粉/鬼影偏实；150 帧交 Action |
+
+### PlayCanvas custom-compose-shader（2027-01-01 线3 第11例）
+
+对照基准：上游 thumbnail-large + 源码参数
+（camera-frame/custom-compose-shader）。真资产 pinned
+fetch size+md5 不进仓（apartment.glb 10961112/1340e2e2
+CC BY-NC 4.0、love.glb 1606996/e34ef9d4 CC BY 4.0、
+helipad atlas 225024/55f5ce77），无程序化代理冒充
+真资产。bob traced 唯一验收，fast/fastpl 不进台账；
+150 帧交 Action。不入 bevy 275 分母。
+
+| 例 | 构 | 光 | 色 | 总 | 形态/残差 |
+|---|---|---|---|---|---|
+| playcanvas_custom_compose_shader | 35 | 25 | 25 | **85 ±5 未达90** | apartment+love 真资产矩阵链烘焙（spec-gloss→PBR、烘焙 emissiveTexture 原样、love 黄 emissive）51 part，Cube.007_3 壳+7 玻璃面不载（bob 遮挡室内二分探针证）；PcApp 四系统真接 hb_pc_*、matched=53、probes=16、Extract 等价 ok 64 行、bob traced spp8 854x480 verify ok 51 parts/1 lights；残差 pixelation compose chunk/vignette/env IBL/CameraControls blocked，画面偏亮偏宽、天花管线可见、左黑面板；150 帧交 Action |
