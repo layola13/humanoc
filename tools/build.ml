@@ -116,6 +116,18 @@ let hb_crates = [
      faces loud blocked, bob traced sole acceptance *)
   ("hb_pc_scene_ext", "crates/hb_pc_scene_ext/src/lib.rt",
    ["core"; "std"]);
+  (* Eevee compat crates (eevee branch lines 1-8,
+     docs/EEVEE_LEDGER.md): semantic surface only,
+     GPU execution loud blocked, bob traced sole
+     acceptance; core/std only, no hb deps *)
+  ("hb_eevee_core", "crates/hb_eevee_core/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_light", "crates/hb_eevee_light/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_probe", "crates/hb_eevee_probe/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_deferred", "crates/hb_eevee_deferred/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_volume", "crates/hb_eevee_volume/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_material", "crates/hb_eevee_material/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_post", "crates/hb_eevee_post/src/lib.rt", ["core"; "std"]);
+  ("hb_eevee_shader", "crates/hb_eevee_shader/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_face";
@@ -129,7 +141,10 @@ let hb_crates = [
     "hb_diagnostic"; "hb_log"; "hb_tasks";
     "hb_pc_core"; "hb_pc_graphics"; "hb_pc_material";
     "hb_pc_renderer"; "hb_pc_framework"; "hb_pc_asset";
-    "hb_pc_post"; "hb_pc_extras"; "hb_pc_scene_ext"; "hb_pc_spirv"]);
+    "hb_pc_post"; "hb_pc_extras"; "hb_pc_scene_ext"; "hb_pc_spirv";
+    "hb_eevee_core"; "hb_eevee_light"; "hb_eevee_probe";
+    "hb_eevee_deferred"; "hb_eevee_volume"; "hb_eevee_material";
+    "hb_eevee_post"; "hb_eevee_shader"]);
 ]
 
 (* bob is Rattle too (bob/ submodule, read-only): its BUILD.bazel
