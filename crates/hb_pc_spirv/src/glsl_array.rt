@@ -1,0 +1,463 @@
+// GLSL subset lowering: fixed-size arrays (split from
+// glsl_lower.rt for the 1000-line rule; same Lowerer).
+// The LTC ltcPS shape (`vec3 coords[4]; coords[i] = ...;
+// normalize(coords[i])`, `vec3 L_[3]`) that gated the
+// clustered area-light lit variants, plus the generic
+// local-array face around it:
+//
+//   declaration   `vec3 a[4];` / comma declarators with
+//                 per-declarator suffixes, const locals,
+//                 arrays of structs/matrices/bools
+//   initializer   `= vec3[4](...)`, unsized `vec3 a[] =
+//                 vec3[](...)` (length inferred), brace
+//                 list `= { v0, v1, ... }` (trailing
+//                 comma allowed), whole-array value
+//   constructor   `vec3[4](...)` / `vec3[](...)` /
+//                 `Struct[2](...)` as an expression
+//   index read    `a[i]`, dynamic or constant index,
+//                 chained `.swizzle` / `[comp]` /
+//                 `.member` through the segment lvalues
+//   index write   `a[i] = v`, compound `a[i] += v`,
+//                 `a[i].x = v`, `a[i][j] = v` (matrix
+//                 element column), ++/-- on elements
+//   whole array   assignment, in/out/inout parameters,
+//                 equality (element-wise), ternary
+//                 (element-wise select), `.length()`
+//
+// SPIR-V shape: a mutable local is a Function OpVariable
+// of OpTypeArray (type_id already builds it for uniform
+// members); element access spills the whole-array value
+// into a hoisted temp variable and goes through
+// OpAccessChain + OpLoad/OpStore, because SPIR-V has no
+// dynamic composite extract/insert for arrays. That one
+// shape serves locals, parameters, Private globals and
+// rvalue arrays (constructor/call/ternary results)
+// alike, and merges through memory like every other
+// local. Unoptimized by design (no spirv-opt).
+//
+// Outside the subset, loud blocked by construct: multi-
+// dimensional arrays, unsized declaration without an
+// initializer, constant-expression array sizes (only a
+// positive integer literal sizes an array), sampler
+// arrays, array interface variables and array members
+// of structs/uniform blocks (gated at their faces).
+
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+use crate::opcodes::{Opcode, StorageClass};
+
+impl Lowerer {
+    // Optional `[N]` / `[]` declarator suffix after a
+    // name. Returns -2 = no suffix, -1 = unsized (length
+    // from the initializer), > 0 = sized. A second `[`
+    // is a multi-dimensional array: loud blocked.
+    pub(crate) fn parse_array_declarator(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<i32> {
+        if !self.at_sym("[") {
+            return Ok(-2);
+        }
+        self.bump();
+        let len = if self.eat_sym("]") {
+            -1
+        } else {
+            let tok = self.peek();
+            let sized = if tok.kind == TokKind::IntLit
+                && tok.ival > 0
+            {
+                self.bump();
+                tok.ival as i32
+            } else if tok.kind == TokKind::UIntLit
+                && tok.uval > 0
+            {
+                self.bump();
+                tok.uval as i32
+            } else {
+                return Err(self.blocked_at(
+                    line,
+                    format!(
+                        "array size of '{}' (only a positive integer literal sizes an array; constant-expression sizes are not in the subset)",
+                        name
+                    )
+                    .as_str(),
+                ));
+            };
+            if !self.eat_sym("]") {
+                return Err(self.blocked_at(
+                    line,
+                    format!(
+                        "array size of '{}' (only a positive integer literal sizes an array; constant-expression sizes are not in the subset)",
+                        name
+                    )
+                    .as_str(),
+                ));
+            }
+            sized
+        };
+        if self.at_sym("[") {
+            return Err(self.blocked_at(
+                line,
+                format!("multi-dimensional array '{}'", name)
+                    .as_str(),
+            ));
+        }
+        Ok(len)
+    }
+
+    // Array constructor expression: the element type and
+    // the `[N]`/`[]` suffix are already consumed, `(` is
+    // next. declared_len -1 = unsized (infer from the
+    // argument count); each argument converts implicitly
+    // to the element type (GLSL constructor rule).
+    pub(crate) fn parse_array_constructor(
+        &mut self,
+        elem_ty: GlslType,
+        declared_len: i32,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.expect_sym("(")?;
+        let mut args: Vec<Value> = Vec::new();
+        if !self.at_sym(")") {
+            loop {
+                args.push(self.parse_assign_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        self.build_array(elem_ty, declared_len, args, line)
+    }
+
+    // Brace initializer list `{ e0, e1, ... }` for a
+    // declaration (`{` is next); elements are assignment
+    // expressions (nested brace lists for struct elements
+    // stay loud through the expression parser).
+    pub(crate) fn parse_array_brace_init(
+        &mut self,
+        elem_ty: GlslType,
+        declared_len: i32,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.expect_sym("{")?;
+        let mut args: Vec<Value> = Vec::new();
+        if !self.at_sym("}") {
+            loop {
+                args.push(self.parse_assign_expr()?);
+                if self.eat_sym(",") {
+                    if self.at_sym("}") {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym("}")?;
+        self.build_array(elem_ty, declared_len, args, line)
+    }
+
+    fn build_array(
+        &mut self,
+        elem_ty: GlslType,
+        declared_len: i32,
+        args: Vec<Value>,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if args.is_empty() {
+            return Err(self.err_at(
+                line,
+                "array constructor/initializer with no elements",
+            ));
+        }
+        if declared_len > 0
+            && args.len() != declared_len as usize
+        {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "array of {} elements constructed from {} values",
+                    declared_len,
+                    args.len()
+                )
+                .as_str(),
+            ));
+        }
+        let mut ty = elem_ty;
+        ty.array_len = args.len() as u32;
+        let mut ids: Vec<crate::builder::Id> = Vec::new();
+        let mut is_const = true;
+        let mut i = 0usize;
+        while i < args.len() {
+            let converted =
+                self.convert_implicit(args[i], elem_ty, line)?;
+            is_const = is_const && converted.is_const;
+            ids.push(converted.id);
+            i += 1;
+        }
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value { id, ty, is_const })
+    }
+
+    // Index type gate shared by read/write: scalar
+    // int/uint only (GLSL). Bounds are not checked --
+    // an out-of-range dynamic index is undefined in
+    // GLSL and in SPIR-V access chains alike.
+    fn check_array_index(
+        &self,
+        index: Value,
+        line: usize,
+    ) -> SpirvResult<()> {
+        if index.ty.comps != 1
+            || index.ty.cols >= 2
+            || index.ty.is_array()
+            || index.ty.is_struct()
+            || (index.ty.base != Base::Int
+                && index.ty.base != Base::UInt)
+        {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "array index must be a scalar int/uint, got {}",
+                    self.ty_name(index.ty)
+                )
+                .as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Spill a whole-array value into a hoisted Function
+    // temp and return the element pointer for `index`.
+    fn array_element_ptr(
+        &mut self,
+        whole: Value,
+        index: Value,
+        line: usize,
+    ) -> SpirvResult<crate::builder::Id> {
+        self.check_array_index(index, line)?;
+        let temp = self.make_local_var(whole.ty)?;
+        self.b.store(temp, whole.id)?;
+        let elem_ty_id = self.type_id(whole.ty.elem())?;
+        let ptr_ty = self
+            .b
+            .type_pointer(StorageClass::Function, elem_ty_id)?;
+        self.b.access_chain(ptr_ty, temp, &[index.id])
+    }
+
+    // `a[i]` read on a whole-array value (local load,
+    // constructor, call result, const array): spill +
+    // access chain + load. A constant array indexed by
+    // a constant stays a constant expression for the
+    // const-initializer gate (the memory round-trip is
+    // emitted inside the function either way).
+    pub(crate) fn array_index_read(
+        &mut self,
+        whole: Value,
+        index: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let ptr = self.array_element_ptr(whole, index, line)?;
+        let elem_ty = whole.ty.elem();
+        let elem_ty_id = self.type_id(elem_ty)?;
+        let id = self.b.load(elem_ty_id, ptr)?;
+        Ok(Value {
+            id,
+            ty: elem_ty,
+            is_const: whole.is_const && index.is_const,
+        })
+    }
+
+    // `a[i] = part` splice on a whole-array value:
+    // spill, access-chain store, load the whole back.
+    // The lvalue machinery (glsl_ctrl.rt) stores the
+    // result into the base variable.
+    pub(crate) fn array_splice(
+        &mut self,
+        whole: Value,
+        index: Value,
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.check_array_index(index, line)?;
+        let temp = self.make_local_var(whole.ty)?;
+        self.b.store(temp, whole.id)?;
+        let elem_ty_id = self.type_id(whole.ty.elem())?;
+        let ptr_ty = self
+            .b
+            .type_pointer(StorageClass::Function, elem_ty_id)?;
+        let ptr =
+            self.b.access_chain(ptr_ty, temp, &[index.id])?;
+        self.b.store(ptr, part.id)?;
+        let whole_ty_id = self.type_id(whole.ty)?;
+        let id = self.b.load(whole_ty_id, temp)?;
+        Ok(Value { id, ty: whole.ty, is_const: false })
+    }
+
+    // Literal element extract (equality/select walks):
+    // OpCompositeExtract with a literal index, no spill.
+    fn array_elem_const(
+        &mut self,
+        whole: Value,
+        elem: u32,
+    ) -> SpirvResult<Value> {
+        let elem_ty = whole.ty.elem();
+        let ty_id = self.type_id(elem_ty)?;
+        let id =
+            self.b.composite_extract(ty_id, whole.id, &[elem])?;
+        Ok(Value {
+            id,
+            ty: elem_ty,
+            is_const: whole.is_const,
+        })
+    }
+
+    // Array == / != : element-wise, scalar bool result
+    // (GLSL). Elements recurse through binary_op, so
+    // struct/matrix/vector elements compare by their
+    // own rules.
+    pub(crate) fn array_equality(
+        &mut self,
+        op: &str,
+        left: Value,
+        right: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if left.ty != right.ty {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "operator '{}' on {} and {} (array equality needs the same array type)",
+                    op,
+                    self.ty_name(left.ty),
+                    self.ty_name(right.ty)
+                )
+                .as_str(),
+            ));
+        }
+        let bool_ty = GlslType::scalar(Base::Bool);
+        let bool_id = self.type_id(bool_ty)?;
+        let mut acc: Option<Value> = None;
+        let mut i = 0u32;
+        while i < left.ty.array_len {
+            let a = self.array_elem_const(left, i)?;
+            let b = self.array_elem_const(right, i)?;
+            let compared = self.binary_op("==", a, b, line)?;
+            acc = Some(match acc {
+                None => compared,
+                Some(prev) => {
+                    let id = self.b.binop(
+                        Opcode::LogicalAnd,
+                        bool_id,
+                        prev.id,
+                        compared.id,
+                    )?;
+                    Value {
+                        id,
+                        ty: bool_ty,
+                        is_const: prev.is_const
+                            && compared.is_const,
+                    }
+                }
+            });
+            i += 1;
+        }
+        let equal = acc.unwrap();
+        if op == "==" {
+            return Ok(equal);
+        }
+        let id =
+            self.b.unop(Opcode::LogicalNot, bool_id, equal.id)?;
+        Ok(Value { id, ty: bool_ty, is_const: equal.is_const })
+    }
+
+    // Ternary over arrays: OpSelect takes no array
+    // result, so select element-wise and reconstruct
+    // (arms already evaluated; the branching form in
+    // glsl_branch.rt covers side-effecting arms through
+    // a temp variable instead).
+    pub(crate) fn array_select(
+        &mut self,
+        cond: Value,
+        then_value: Value,
+        else_value: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        let mut ids: Vec<crate::builder::Id> = Vec::new();
+        let mut i = 0u32;
+        while i < then_value.ty.array_len {
+            let a = self.array_elem_const(then_value, i)?;
+            let b = self.array_elem_const(else_value, i)?;
+            let picked = if a.ty.is_struct() {
+                self.struct_select(cond, a, b, line)?
+            } else if a.ty.is_matrix() {
+                self.matrix_select(cond, a, b, line)?
+            } else {
+                let ty_id = self.type_id(a.ty)?;
+                let id =
+                    self.b.select(ty_id, cond.id, a.id, b.id)?;
+                Value {
+                    id,
+                    ty: a.ty,
+                    is_const: cond.is_const
+                        && a.is_const
+                        && b.is_const,
+                }
+            };
+            ids.push(picked.id);
+            i += 1;
+        }
+        let ty_id = self.type_id(then_value.ty)?;
+        let id = self.b.composite_construct(ty_id, &ids[..])?;
+        Ok(Value {
+            id,
+            ty: then_value.ty,
+            is_const: cond.is_const
+                && then_value.is_const
+                && else_value.is_const,
+        })
+    }
+
+    // `.length()` postfix on an array (element count),
+    // vector (component count) or matrix (column
+    // count): a compile-time constant int in GLSL.
+    // Returns None when the next tokens are not exactly
+    // `.length()`, leaving the postfix loop to its
+    // swizzle/member errors.
+    pub(crate) fn try_parse_length(
+        &mut self,
+        value: Value,
+    ) -> SpirvResult<Option<Value>> {
+        if !self.at_sym(".")
+            || self.peek_at(1).text.as_str() != "length"
+            || self.peek_at(2).text.as_str() != "("
+            || self.peek_at(3).text.as_str() != ")"
+        {
+            return Ok(None);
+        }
+        let count = if value.ty.is_array() {
+            value.ty.array_len
+        } else if value.ty.is_matrix() {
+            value.ty.cols
+        } else if !value.ty.is_struct()
+            && value.ty.base != Base::Void
+        {
+            value.ty.comps
+        } else {
+            return Ok(None);
+        };
+        self.bump();
+        self.bump();
+        self.bump();
+        self.bump();
+        let ty = GlslType::scalar(Base::Int);
+        let ty_id = self.type_id(ty)?;
+        let id = self.b.constant_i32(ty_id, count as i32)?;
+        Ok(Some(Value { id, ty, is_const: true }))
+    }
+}

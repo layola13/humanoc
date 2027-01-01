@@ -530,3 +530,50 @@ SwiftShader（软件 Vulkan，非真 GPU）
 变体下一堵墙待 hb_gpu gate census 实测，本节不宣称
 clustered 整降；bob traced 仍唯一验收，struct pair
 帧不进 preview/台账。
+
+## local array lowering（2027-01-01）
+
+clustered area/full 变体的下一堵墙 LTC ltcPS 局部数组
+（`vec3 coords[4]`、`vec3 L_[3]`）已解：新增
+`src/glsl_array.rt`。子集：定长声明（逗号 declarator
+各自后缀、const 本地、arrays of structs/matrices/
+bools）、初始化（`vec3[4](...)` 构造、unsized
+`vec3 a[] = vec3[](...)` 推断长度、brace list
+`{ v0, v1, }`、整数组值）、数组构造表达式
+（`Struct[2](...)` 含）、索引读/写（动态/常量索引、
+`a[i] += v`、`a[i]++`、链式 `a[i].x`/`a[i][j]`/
+`items[i].member`）、整数组赋值、`==`/`!=` 逐元素、
+ternary 逐元素 select（副作用臂 branch temp）、
+`.length()`、sized 数组 `in`/`out`/`inout` 参数与
+`vec3[2] f()` 返回（重载按数组长度分发）、const
+数组全局（构造/brace 两种初始化，逐函数 re-lower）、
+Private 数组全局（无初始化器）。SPIR-V 形态：mutable
+本地 = Function `OpVariable` of `OpTypeArray`；元素
+访问把整数组值 spill 到 hoisted temp 再
+`OpAccessChain`+load/store（SPIR-V 无动态 composite
+extract/insert），本地/参数/Private/rvalue 同一形态，
+未优化。`LoweredGlsl.arrays` 计本地数组声明数。
+
+仍 loud blocked 点名行号：多维数组、unsized 无
+初始化器声明、常量表达式数组尺寸（只收正整数字面
+量）、interface 数组、sampler 数组、unsized 数组
+参数/返回、Private 数组全局常量初始化器、struct
+array 成员（上节 arrays of structs 口径作废，本地
+arrays of structs 已通）。类型错误 loud error：长度
+不符、构造元数、元素类型、float 索引、数组算术/
+一元运算、const 元素写。
+
+证据：selftest 519→549（`selftest_array.rt` +29：
+LTC coords/L_ 形态、声明/初始化各形态、动态索引
+循环/复合/链式、整数组赋值/相等/ternary 双臂、
+参数/返回/重载、struct/matrix/bool 元素、const/
+Private 全局、8 blocked + 8 error 负探针；另
+parenthesized uniform 数组索引由 blocked 改整降
++1）；probe 新增 array pair（VS 372w 动态索引
+corner 数组、FS 1761w LTC 形态 + 动态循环 + 数组
+参数/返回）过 SwiftShader（软件 Vulkan，非真 GPU）
+`vkCreateShaderModule`/`vkCreateGraphicsPipelines`
+均返回 0，损坏模块负探针照旧拒绝。clustered
+area/full 整降验证在 census 节续报；bob traced 仍
+唯一验收，array pair 帧不进 preview/台账，pc fast
+非验收。

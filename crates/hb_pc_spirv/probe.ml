@@ -472,6 +472,19 @@ let () =
           work_dir ^ "/struct.frag.spv" ]
   in
   if code <> 0 then exit code;
+  (* Array pair: LTC ltcPS shape (vec3 coords[4] element
+     writes + normalize read-back, vec3 L_[3], dynamic
+     index loop, array parameter/return) in the fragment,
+     dynamically indexed corner array in the vertex, plain
+     layout. OpTypeArray Function variables + OpAccessChain
+     element access must link in the real executor
+     (SwiftShader software Vulkan, not a real GPU). *)
+  print_endline "lowered array pair (LTC coords[4]/L_[3] + dynamic index) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/array.vert.spv";
+          work_dir ^ "/array.frag.spv" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
      (emitter proof pair + GLSL-subset-lowered pair + lit \
@@ -479,5 +492,5 @@ let () =
      with descriptor layouts + sampler-parameter cookie/\
      shadow pair + ctrl function/control-flow \
      pair + math GLSL.std.450 builtin pair + struct \
-     clustered pair) + \
+     clustered pair + array LTC pair) + \
      corrupted-module rejection"
