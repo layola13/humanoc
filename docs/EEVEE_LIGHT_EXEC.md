@@ -1277,6 +1277,66 @@ rect）、offset 远尾大误差、roughness
 culling segfault（基线同点）+ 真
 GPU 未验。
 
+## 21. GPU welcome frame segfault 解除（本轮，s31）
+
+**诊断**：s30 登记的 GPU segfault（exit 139）
+本轮定位：探针点显示 culling/welcome
+tile/zbin/VSM tagging/shadow viz 全过，
+崩在 welcome frame 首个 pass 的 submit
+（SwiftShader 软件 Vulkan 非真 GPU，
+worker 线程 SEGV_MAPERR）。对照实验：
+s29 版 `gpu_welcome_shaders.rt` 在当前
+树上整 GPU 二进制 exit 0、gpu_light_ok=1；
+s30 版（ltcEdge preclip 数组形态
+pts[4]/src[8] + 动态索引循环）确定性
+崩；ltcEdge 早返回实验前两遍 frame 过、
+第三遍崩。标量槽位版（s0..s7/c0..c7
+if 链 + 三元选择链，SPIR-V 更大）同样
+首帧崩，拒绝登记。GPL 一行未抄。
+
+**机制**（`gpu_welcome_shaders.rt`
+ltcEdge 重写，CPU ltc.rt 不动）：边积分
+改为逐段裁剪——4 条 rect 边 + preclip
+闭合边（exit→entry，插入 exit 边之后
+保边界序）逐段做 z≥0 preclip
+（horizon_clip 门控，0 = s29 形态）、
+Minv 变换、z′≥0 postclip，段贡献与
+段间地平线 gap 贡献由 ltcContrib
+累加，末段 gap 回 firstStart 闭合；
+无本地数组。退化情形（全地平线下/
+单段）贡献自消为 0，与旧
+clippedCount<3 返回 0 等价。
+
+**实测（SwiftShader 软件 Vulkan 非真
+GPU，854×480，帧 build/ only，bob
+traced 唯一验收）**：GPU 二进制 exit 0，
+gpu_* 数字与 s29 shader 对照跑逐数
+相同（frame mean 0.2754 bright 14.94%
+dark 16.66% vs bob 0.2761/15.05/16.98，
+bottom 0.1396/64.85% vs bob
+0.1272/60.60%，bloom added 0.0183
+未削）——horizon gate 在帧接收面为 0、
+rect 全在地平线上方，frame 中性与
+s30 CPU factorial 预测一致，s30 GLSL
+镜像（preclip + a 收窄）本轮真帧验证
+补齐。完整 probe 99 ok exit 0
+（selftest 53）。负向探针：坏 ICD
+BLOCKED exit 3、welcome 帧 mtime
+不变。CPU factorial s30_base =
+s30_horizon1 逐数复现（mean 0.2755
+bright 0.1491 dark 0.1660 bottom
+0.1396 bottom_dark 0.6486）。
+
+残余：bottom-dark +4.25pp / bottom
+mean +0.0124（planar/envAtlas 其他线
+loud blocked）；LTC 居中 max ratio
+1.92、offset 远尾、roughness ≤0.35
+掠射居中 ~1.3；dark −0.32pp；真 GPU
+未验。s30 数组形态 segfault 根因
+（lowering 动态索引 vs SwiftShader JIT
+规模）未定论，segment 形态绕开并
+登记，不冒充根因已明。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
