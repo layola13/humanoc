@@ -28,6 +28,27 @@
 // textureQueryLod and derivative-free lod queries stay
 // loud blocked by name.
 //
+// Sampler function parameters: the lit chunks pass
+// samplers into helpers (clustered cookies
+// TEXTURE_ACCEPT(tex), shadow PCF SHADOWMAP_ACCEPT
+// (shadowMap) -- the PlayCanvas device-header macros,
+// webglChunksGLSL fragmentHeader: TEXTURE_ACCEPT(name) =
+// `sampler2D name`, TEXTURE_ACCEPT_HIGHP = `highp
+// sampler2D name`, SHADOWMAP_ACCEPT(name) =
+// `sampler2DShadow name`, TEXTURE_PASS/SHADOWMAP_PASS =
+// identity). The assembled lit text carries the macro
+// spellings (preprocessor strip_defines removes the
+// device header defines, exactly as texture2D/varying/
+// gl_FragColor spellings already reach this frontend), so
+// the frontend recognizes the macro forms directly and
+// lowers the parameter as an OpTypeSampledImage
+// OpFunctionParameter; calls pass the loaded sampled
+// image of a uniform sampler global or of an enclosing
+// sampler parameter. Plain `sampler2D name` parameters
+// lower the same way. out/inout sampler parameters,
+// sampler locals/returns and sampler arrays stay loud
+// blocked (opaque values never flow through Value).
+//
 // Binding: layout(set=N, binding=M) is honored exactly;
 // a missing binding gets the smallest free binding in its
 // set (set defaults to 0), counted in
@@ -250,6 +271,56 @@ pub struct SamplerSym {
 // binding is a per-stage allocation a program linker may
 // renumber; an explicit binding must be honored as-is
 // (line1 lit link).
+// A sampler function parameter in scope: sampled_id is
+// the OpFunctionParameter value (OpTypeSampledImage),
+// image_ty its OpTypeImage for OpImage extraction
+// (texelFetch/textureSize forms). Scope mirrors Symbol
+// scopes; parameters sit at scope 1 and are dropped when
+// the function definition ends.
+#[derive(Drop, Clone, Debug)]
+pub struct SamplerLocal {
+    pub name: String,
+    pub ty: SamplerType,
+    pub sampled_id: Id,
+    pub image_ty: Id,
+    pub sampled_image_ty: Id,
+    pub scope: usize,
+}
+
+// A resolved sampler operand for a texture call or a
+// sampler-parameter argument: sampled_id is the loaded
+// sampled image (uniform global) or the parameter value
+// passed through. name/ty feed diagnostics.
+#[derive(Drop, Clone, Debug)]
+pub struct SamplerRef {
+    pub name: String,
+    pub ty: SamplerType,
+    pub sampled_id: Id,
+    pub image_ty: Id,
+}
+
+// Device-header parameter macros (webglChunksGLSL
+// vertex/fragmentHeader) -> the sampler type they declare.
+// TEXTURE_ACCEPT_HIGHP is highp sampler2D on WebGL.
+pub fn device_accept_sampler(name: &str) -> Option<SamplerType> {
+    match name {
+        "TEXTURE_ACCEPT" | "TEXTURE_ACCEPT_HIGHP" => {
+            sampler_type_of_name("sampler2D")
+        }
+        "SHADOWMAP_ACCEPT" => {
+            sampler_type_of_name("sampler2DShadow")
+        }
+        _ => None,
+    }
+}
+
+// Device-header argument macros: identity on WebGL
+// (TEXTURE_PASS(name) / SHADOWMAP_PASS(name) expand to
+// just the sampler name).
+pub fn is_device_pass_macro(name: &str) -> bool {
+    name == "TEXTURE_PASS" || name == "SHADOWMAP_PASS"
+}
+
 #[derive(Drop, Clone, Debug)]
 pub struct SamplerBinding {
     pub name: String,
@@ -270,6 +341,87 @@ impl Lowerer {
             i += 1;
         }
         None
+    }
+
+    // Innermost sampler parameter with this name, if any
+    // (parameters shadow uniform sampler globals).
+    pub(crate) fn lookup_sampler_local(
+        &self,
+        name: &str,
+    ) -> Option<usize> {
+        let mut i = self.sampler_locals.len();
+        while i > 0 {
+            i -= 1;
+            if self.sampler_locals[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // OpTypeImage + OpTypeSampledImage ids for a sampler
+    // type (builder dedupes identical type instructions,
+    // so globals and parameters of one type share ids).
+    pub(crate) fn sampler_type_ids(
+        &mut self,
+        ty: SamplerType,
+    ) -> SpirvResult<(Id, Id)> {
+        if ty.dim == Dim::Cube && ty.arrayed {
+            self.b.capability(Capability::SampledCubeArray)?;
+        }
+        let sampled_ty = self.type_id(GlslType::scalar(ty.base))?;
+        let image_ty = self.b.type_image(
+            sampled_ty,
+            ty.dim,
+            if ty.shadow { 1 } else { 0 },
+            ty.arrayed,
+            false,
+            1,
+            ImageFormat::Unknown,
+        )?;
+        let sampled_image_ty =
+            self.b.type_sampled_image(image_ty)?;
+        Ok((image_ty, sampled_image_ty))
+    }
+
+    // Resolve a sampler operand name to its sampled-image
+    // value: a sampler parameter passes its
+    // OpFunctionParameter through, a uniform sampler
+    // global is loaded (and marked used). Anything else
+    // is a loud error naming the operand.
+    pub(crate) fn resolve_sampler_ref(
+        &mut self,
+        name: &str,
+        line: usize,
+        context: &str,
+    ) -> SpirvResult<SamplerRef> {
+        if let Some(idx) = self.lookup_sampler_local(name) {
+            let local = self.sampler_locals[idx].clone();
+            return Ok(SamplerRef {
+                name: local.name,
+                ty: local.ty,
+                sampled_id: local.sampled_id,
+                image_ty: local.image_ty,
+            });
+        }
+        if let Some(idx) = self.lookup_sampler(name) {
+            let sampled_id = self.load_sampled_image(idx)?;
+            let sym = self.samplers[idx].clone();
+            return Ok(SamplerRef {
+                name: sym.name,
+                ty: sym.ty,
+                sampled_id,
+                image_ty: sym.image_ty,
+            });
+        }
+        Err(self.err_at(
+            line,
+            format!(
+                "{} '{}' is not a declared uniform sampler or sampler parameter",
+                context, name
+            )
+            .as_str(),
+        ))
     }
 
     // Declare a uniform combined sampler: OpTypeImage +
@@ -345,20 +497,8 @@ impl Lowerer {
             want
         };
         self.used_bindings.push((set, binding));
-        if ty.dim == Dim::Cube && ty.arrayed {
-            self.b.capability(Capability::SampledCubeArray)?;
-        }
-        let sampled_ty = self.type_id(GlslType::scalar(ty.base))?;
-        let image_ty = self.b.type_image(
-            sampled_ty,
-            ty.dim,
-            if ty.shadow { 1 } else { 0 },
-            ty.arrayed,
-            false,
-            1,
-            ImageFormat::Unknown,
-        )?;
-        let sampled_image_ty = self.b.type_sampled_image(image_ty)?;
+        let (image_ty, sampled_image_ty) =
+            self.sampler_type_ids(ty)?;
         let ptr = self
             .b
             .type_pointer(StorageClass::UniformConstant, sampled_image_ty)?;
@@ -391,7 +531,7 @@ impl Lowerer {
     pub(crate) fn check_coord(
         &self,
         fname: &str,
-        sym: &SamplerSym,
+        sym: &SamplerRef,
         coord: Value,
         comps: u32,
         base: Base,
@@ -421,7 +561,7 @@ impl Lowerer {
     // (handled by the caller, dref already separate).
     pub(crate) fn split_dref(
         &mut self,
-        sym: &SamplerSym,
+        sym: &SamplerRef,
         coord: Value,
     ) -> SpirvResult<(Value, Value)> {
         let comps = sym.ty.coord_comps();

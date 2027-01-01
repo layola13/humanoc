@@ -23,8 +23,23 @@ use crate::glsl_lower::{
     blocked_type_name, type_of_name, Base, GlslType, Lowerer, SymKind,
     Symbol, Value,
 };
+use crate::glsl_sampler::{
+    device_accept_sampler, sampler_type_of_name, SamplerLocal,
+    SamplerRef, SamplerType,
+};
 use crate::opcodes::{StorageClass, FUNCTION_CONTROL_NONE};
 
+// Sampler parameters (glsl_sampler.rt): a parameter
+// declared `sampler2D name` or through the device-header
+// TEXTURE_ACCEPT(name) / SHADOWMAP_ACCEPT(name) macros
+// lowers to an OpTypeSampledImage OpFunctionParameter
+// (Param.sampler set, Param.ty a void placeholder that
+// never reaches type_id). Calls pass the sampled image
+// of a uniform sampler global or an enclosing sampler
+// parameter, bare or through TEXTURE_PASS(name) /
+// SHADOWMAP_PASS(name). Sampler parameters are `in` only:
+// out/inout and sampler return types stay loud blocked.
+//
 // User-function registry: prototypes reserve the SPIR-V
 // function id on first call so calls before the
 // definition lower; overloads share a name and differ
@@ -42,6 +57,9 @@ pub(crate) struct Param {
     pub(crate) ty: GlslType,
     pub(crate) mode: ParamMode,
     pub(crate) is_const: bool,
+    // Some(..) = sampler parameter of this type; ty is a
+    // void placeholder then.
+    pub(crate) sampler: Option<SamplerType>,
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -75,6 +93,9 @@ struct Arg {
     value: Option<Value>,
     lvalue: Option<Lvalue>,
     ty: GlslType,
+    // Some(..) = sampler argument (resolved sampled
+    // image); ty is a void placeholder then.
+    sampler: Option<SamplerRef>,
 }
 
 impl Lowerer {
@@ -124,6 +145,7 @@ impl Lowerer {
             || is_precision(text)
             || type_of_name(text).is_some()
             || blocked_type_name(text)
+            || device_accept_sampler(text).is_some()
     }
 
     fn parse_param(&mut self) -> SpirvResult<Param> {
@@ -163,15 +185,52 @@ impl Lowerer {
                 _ => break,
             }
         }
-        let ty = self.parse_type()?;
+        // Sampler parameter, plain or device-macro form:
+        // `sampler2D name`, TEXTURE_ACCEPT(name),
+        // SHADOWMAP_ACCEPT(name). The macro carries the
+        // parameter name inside its parentheses.
+        let head = self.peek();
+        let mut sampler: Option<SamplerType> = None;
         let mut name = String::new();
-        if self.peek().kind == TokKind::Ident {
-            name = self.bump().text;
-        }
+        let ty = if head.kind == TokKind::Ident
+            && device_accept_sampler(head.text.as_str()).is_some()
+        {
+            sampler =
+                device_accept_sampler(head.text.as_str());
+            self.bump();
+            self.expect_sym("(")?;
+            name = self.expect_name()?.text;
+            self.expect_sym(")")?;
+            GlslType::scalar(Base::Void)
+        } else if head.kind == TokKind::Ident
+            && sampler_type_of_name(head.text.as_str()).is_some()
+        {
+            sampler = sampler_type_of_name(head.text.as_str());
+            self.bump();
+            if self.peek().kind == TokKind::Ident {
+                name = self.bump().text;
+            }
+            GlslType::scalar(Base::Void)
+        } else {
+            let ty = self.parse_type()?;
+            if self.peek().kind == TokKind::Ident {
+                name = self.bump().text;
+            }
+            ty
+        };
         if self.at_sym("[") {
             return Err(self.blocked_at(
                 self.peek().line,
-                format!("array parameter '{}'", name).as_str(),
+                format!(
+                    "{} parameter '{}'",
+                    if sampler.is_some() {
+                        "sampler array"
+                    } else {
+                        "array"
+                    },
+                    name
+                )
+                .as_str(),
             ));
         }
         if self.at_sym("=") {
@@ -184,7 +243,17 @@ impl Lowerer {
                 "const qualifier on an out/inout parameter",
             ));
         }
-        Ok(Param { name, ty, mode, is_const })
+        if sampler.is_some() && mode != ParamMode::In {
+            return Err(self.blocked_at(
+                head.line,
+                format!(
+                    "out/inout sampler parameter '{}' (opaque parameters are in-only)",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        Ok(Param { name, ty, mode, is_const, sampler })
     }
 
     fn parse_params(&mut self) -> SpirvResult<Vec<Param>> {
@@ -218,7 +287,9 @@ impl Lowerer {
         }
         let mut i = 0usize;
         while i < a.params.len() {
-            if a.params[i].ty != b.params[i].ty {
+            if a.params[i].ty != b.params[i].ty
+                || a.params[i].sampler != b.params[i].sampler
+            {
                 return false;
             }
             i += 1;
@@ -421,16 +492,34 @@ impl Lowerer {
         let func_id = self.ensure_func_id(idx)?;
         let ret_id = self.type_id(sig.ret)?;
         let mut param_type_ids: Vec<crate::builder::Id> = Vec::new();
+        // (image_ty, sampled_image_ty) per sampler param,
+        // (0, 0) for value parameters.
+        let mut sampler_type_ids: Vec<(crate::builder::Id, crate::builder::Id)> =
+            Vec::new();
         let mut p = 0usize;
         while p < sig.params.len() {
             let param = &sig.params[p];
-            let ty_id = self.type_id(param.ty)?;
-            let param_ty_id = if param.mode == ParamMode::In {
-                ty_id
-            } else {
-                self.b.type_pointer(StorageClass::Function, ty_id)?
-            };
-            param_type_ids.push(param_ty_id);
+            match param.sampler {
+                Some(sty) => {
+                    let ids = self.sampler_type_ids(sty)?;
+                    sampler_type_ids.push(ids);
+                    param_type_ids.push(ids.1);
+                }
+                None => {
+                    sampler_type_ids.push((0, 0));
+                    let ty_id = self.type_id(param.ty)?;
+                    let param_ty_id =
+                        if param.mode == ParamMode::In {
+                            ty_id
+                        } else {
+                            self.b.type_pointer(
+                                StorageClass::Function,
+                                ty_id,
+                            )?
+                        };
+                    param_type_ids.push(param_ty_id);
+                }
+            }
             p += 1;
         }
         let fn_ty = self.b.type_function(ret_id, &param_type_ids[..])?;
@@ -458,7 +547,51 @@ impl Lowerer {
         while r < sig.params.len() {
             let param = sig.params[r].clone();
             if !param.name.is_empty() {
-                if param.mode == ParamMode::In {
+                if let Some(sty) = param.sampler {
+                    // Sampler parameter: the function
+                    // parameter value itself is the sampled
+                    // image; no local variable (opaque).
+                    let mut dup = false;
+                    let mut s = 0usize;
+                    while s < self.sampler_locals.len() {
+                        if self.sampler_locals[s].name.as_str()
+                            == param.name.as_str()
+                            && self.sampler_locals[s].scope
+                                == self.scope
+                        {
+                            dup = true;
+                        }
+                        s += 1;
+                    }
+                    let mut t = 0usize;
+                    while t < self.syms.len() {
+                        if self.syms[t].name.as_str()
+                            == param.name.as_str()
+                            && self.syms[t].scope == self.scope
+                        {
+                            dup = true;
+                        }
+                        t += 1;
+                    }
+                    if dup {
+                        return Err(self.err_at(
+                            line,
+                            format!(
+                                "duplicate parameter name '{}'",
+                                param.name
+                            )
+                            .as_str(),
+                        ));
+                    }
+                    self.sampler_locals.push(SamplerLocal {
+                        name: param.name.clone(),
+                        ty: sty,
+                        sampled_id: param_ids[r],
+                        image_ty: sampler_type_ids[r].0,
+                        sampled_image_ty: sampler_type_ids[r].1,
+                        scope: self.scope,
+                    });
+                } else if param.mode == ParamMode::In {
                     let var = self.make_local_var(param.ty)?;
                     self.b.store(var, param_ids[r])?;
                     self.declare_local(
@@ -540,7 +673,20 @@ impl Lowerer {
                 let mut p = 0usize;
                 while p < args.len() {
                     let param = &sig.params[p];
-                    if param.mode == ParamMode::In {
+                    if param.sampler.is_some()
+                        || args[p].sampler.is_some()
+                    {
+                        // Sampler arguments match sampler
+                        // parameters of the exact type only
+                        // (no implicit opaque conversion).
+                        let arg_ty = match &args[p].sampler {
+                            Some(sref) => Some(sref.ty),
+                            None => None,
+                        };
+                        if param.sampler != arg_ty {
+                            viable = false;
+                        }
+                    } else if param.mode == ParamMode::In {
                         if args[p].ty == param.ty {
                             // exact
                         } else if implicit_ok(args[p].ty, param.ty) {
@@ -572,7 +718,13 @@ impl Lowerer {
                 if p > 0 {
                     shapes.push_str(", ");
                 }
-                shapes.push_str(args[p].ty.name().as_str());
+                match &args[p].sampler {
+                    Some(sref) => {
+                        shapes.push_str(sref.ty.name)
+                    }
+                    None => shapes
+                        .push_str(args[p].ty.name().as_str()),
+                }
                 p += 1;
             }
             return Err(self.err_at(
@@ -667,7 +819,14 @@ impl Lowerer {
         let mut args: Vec<Arg> = Vec::new();
         if !self.at_sym(")") {
             loop {
-                if self.at_lvalue_arg() {
+                if let Some(sref) = self.parse_sampler_arg()? {
+                    args.push(Arg {
+                        value: None,
+                        lvalue: None,
+                        ty: GlslType::scalar(Base::Void),
+                        sampler: Some(sref),
+                    });
+                } else if self.at_lvalue_arg() {
                     let arg_name = self.bump();
                     let lv = self.parse_lvalue(arg_name)?;
                     let ty = self.lvalue_ty(&lv);
@@ -675,6 +834,7 @@ impl Lowerer {
                         value: None,
                         lvalue: Some(lv),
                         ty,
+                        sampler: None,
                     });
                 } else {
                     let value = self.parse_assign_expr()?;
@@ -682,6 +842,7 @@ impl Lowerer {
                         ty: value.ty,
                         value: Some(value),
                         lvalue: None,
+                        sampler: None,
                     });
                 }
                 if self.eat_sym(",") {
@@ -717,7 +878,28 @@ impl Lowerer {
         let mut p = 0usize;
         while p < args.len() {
             let param = sig.params[p].clone();
-            if param.mode == ParamMode::In {
+            if param.sampler.is_some() {
+                // Overload resolution already pinned the
+                // exact sampler type; pass the sampled
+                // image value through.
+                match &args[p].sampler {
+                    Some(sref) => {
+                        operands.push(sref.sampled_id)
+                    }
+                    None => {
+                        return Err(self.err_at(
+                            name_tok.line,
+                            format!(
+                                "argument {} of '{}' must be a sampler (parameter '{}')",
+                                p + 1,
+                                sig.name,
+                                param.name
+                            )
+                            .as_str(),
+                        ));
+                    }
+                }
+            } else if param.mode == ParamMode::In {
                 let value = match args[p].value {
                     Some(v) => v,
                     None => {
@@ -791,111 +973,5 @@ impl Lowerer {
             c += 1;
         }
         Ok(Value { id, ty: sig.ret, is_const: false })
-    }
-}
-
-// Function-entry helpers (split from glsl_lower.rt for
-// the 1000-line rule): local variables, scope
-// retention and const-global re-lowering per function.
-impl Lowerer {
-
-    // Function-storage variable for a mutable local / temp,
-    // hoisted into the entry block by the builder splice.
-    pub(crate) fn make_local_var(
-        &mut self,
-        ty: GlslType,
-    ) -> SpirvResult<Id> {
-        let ty_id = self.type_id(ty)?;
-        let ptr = self.b.type_pointer(StorageClass::Function, ty_id)?;
-        self.b.local_variable(ptr, None)
-    }
-
-    pub(crate) fn declare_local(
-        &mut self,
-        name: &str,
-        ty: GlslType,
-        kind: SymKind,
-        id: Id,
-        writable: bool,
-    ) -> SpirvResult<usize> {
-        self.declare(Symbol {
-            name: str_of(name),
-            ty,
-            kind,
-            id,
-            writable,
-            scope: self.scope,
-            used: false,
-            location: -1,
-            member: -1,
-            block_var: 0,
-        })
-    }
-
-    // Drop symbols deeper than max_scope; globals/builtins
-    // (scope 0) created lazily inside a block/function stay.
-    pub(crate) fn retain_scope(&mut self, max_scope: usize) {
-        let mut kept: Vec<Symbol> = Vec::new();
-        let mut i = 0usize;
-        while i < self.syms.len() {
-            if self.syms[i].scope <= max_scope {
-                kept.push(self.syms[i].clone());
-            }
-            i += 1;
-        }
-        self.syms = kept;
-    }
-
-    // Const globals: initializer is a constant expression
-    // emitted as SSA, so it is re-lowered at every function
-    // entry (declaration order; may reference constants and
-    // earlier const globals only).
-    pub(crate) fn lower_pending_consts(&mut self) -> SpirvResult<()> {
-        let saved_pos = self.pos;
-        let saved_in_const = self.in_const;
-        self.in_const = true;
-        let mut p = 0usize;
-        while p < self.pending.len() {
-            let (name, ty, start, end, line) = {
-                let pc = &self.pending[p];
-                (pc.name.clone(), pc.ty, pc.start, pc.end, pc.line)
-            };
-            self.pos = start;
-            let init = self.parse_expr()?;
-            if self.pos != end {
-                return Err(self.err_at(
-                    line,
-                    format!(
-                        "malformed const initializer for '{}'",
-                        name
-                    )
-                    .as_str(),
-                ));
-            }
-            if !init.is_const {
-                return Err(self.err_at(
-                    line,
-                    format!(
-                        "const global '{}' initializer is not constant",
-                        name
-                    )
-                    .as_str(),
-                ));
-            }
-            let value = self.convert_implicit(init, ty, line)?;
-            let idx = match self.lookup(name.as_str()) {
-                Some(idx) => idx,
-                None => {
-                    return Err(
-                        self.err_at(line, "const global vanished")
-                    );
-                }
-            };
-            self.syms[idx].id = value.id;
-            p += 1;
-        }
-        self.pos = saved_pos;
-        self.in_const = saved_in_const;
-        Ok(())
     }
 }

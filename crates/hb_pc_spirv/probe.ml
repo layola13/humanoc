@@ -427,6 +427,19 @@ let () =
           work_dir ^ "/tex.frag.spv"; "4" ]
   in
   if code <> 0 then exit code;
+  (* Sampler-parameter pair: clustered cookie +
+     shadow PCF helper shapes (TEXTURE_ACCEPT/
+     SHADOWMAP_ACCEPT parameters, texture2DLod/
+     textureShadow), two combined samplers at bindings
+     0..1. OpTypeSampledImage function parameters must
+     link against the descriptor layout in the real
+     executor. *)
+  print_endline "sampler-parameter GLSL pair (cookie + shadow PCF, 2 sampler bindings) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/cookie.vert.spv";
+          work_dir ^ "/cookie.frag.spv"; "2" ]
+  in
+  if code <> 0 then exit code;
   (* Ctrl pair: user functions + control flow, no
      descriptors, plain layout. *)
   print_endline "lowered ctrl pair (user functions + control flow) through SwiftShader:";
@@ -450,6 +463,7 @@ let () =
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
      (emitter proof pair + GLSL-subset-lowered pair + lit \
      uniform-block/matrix pair + textured sampler pair \
-     with descriptor layouts + ctrl function/control-flow \
+     with descriptor layouts + sampler-parameter cookie/\
+     shadow pair + ctrl function/control-flow \
      pair + math GLSL.std.450 builtin pair) + \
      corrupted-module rejection"
