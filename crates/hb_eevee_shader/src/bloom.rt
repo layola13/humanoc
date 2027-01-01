@@ -1,0 +1,894 @@
+// Bloom pyramid (eevee branch, line 8/8): the
+// shader-side extract term in crate::channels grows
+// into a full own-GLSL pyramid here --
+//   extract (channels soft-knee, binding 1 scene)
+//     -> 427x240
+//   down blur x4 (9-tap tent, own emission)
+//     -> 213x120 -> 106x60 -> 53x30 -> 26x15
+//   upsample-add x4 (tent upsample of the coarse
+//     accumulation + finer level, per-level weight)
+//     -> 53x30 -> 106x60 -> 213x120 -> 427x240
+//   composite (scene + bloom * intensity, saturation
+//     control) -> 854x480
+// Every fragment is emitted as GLSL subset text in
+// this crate and lowered through hb_pc_spirv past
+// the strict gate (validate_module + interface
+// accounting: sampler names/bindings/used, uniform
+// members packed at lowered offsets, unknown member
+// loud). No upstream BSL body is copied (GPL route
+// in the ledger); the tent weights and level weights
+// are own constants below.
+//
+// The CPU mirror runs the identical chain on a
+// generated bright-disc scene (synthetic input, NOT
+// a scene bloom pass and NOT Eevee pass wiring --
+// line 6/core own the scene post chain; this crate
+// owns the shader terms + pyramid execution proof).
+// Each CPU pass quantizes to RGBA8 exactly like the
+// GPU render targets and samples bilinear/clamp
+// like the probe sampler, so GPU readback can be
+// diffed against the CPU final pixel by pixel.
+// Frames land in build/ only (bloom_probe.ml,
+// SwiftShader software Vulkan); bob traced remains
+// the sole acceptance truth, nothing here enters
+// preview/ledger/verify.
+//
+// Residuals loud: RGBA8 pyramid (no HDR half-float
+// targets, extract clamps at the LDR scene), single
+// tent radius per pass (no dual-filter/Karis
+// firefly clamp), no dirt/lens texture, no temporal
+// accumulation; scene-colour input is generated,
+// not a rendered Eevee frame.
+
+use crate::channels::{
+    bloom_extract_cpu_params, emit_bloom_extract_fragment,
+};
+
+pub const SCENE_W: usize = 854;
+pub const SCENE_H: usize = 480;
+// Pyramid level sizes, halving (floor) from half res.
+pub const LEVEL_SIZES: [[usize; 2]; 5] = [
+    [427, 240],
+    [213, 120],
+    [106, 60],
+    [53, 30],
+    [26, 15],
+];
+// Upsample-add weights into levels 3, 2, 1, 0: near
+// unity so coarse (wide) glow survives the chain
+// (weights multiply down the up-chain; small
+// weights would strangle the halo), tapering
+// slightly toward fine levels; composite
+// intensity sets the overall strength.
+pub const UP_WEIGHTS: [f32; 4] = [1.00, 0.90, 0.80, 0.70];
+pub const DOWN_RADIUS: f32 = 2.0;
+pub const UP_RADIUS: f32 = 2.0;
+pub const COMPOSITE_INTENSITY: f32 = 0.50;
+// Pyramid extract parameters: the scene input is
+// LDR (max 1.0, no HDR highlights), so a lower
+// threshold + extract intensity compensate the
+// missing HDR headroom (loud residual above);
+// CPU mirror and GLSL uniforms share these.
+pub const EXTRACT_THRESHOLD: f32 = 0.35;
+pub const EXTRACT_KNEE: f32 = 0.25;
+pub const EXTRACT_INTENSITY: f32 = 1.30;
+pub const COMPOSITE_SATURATION: f32 = 1.15;
+// Generated scene discs (pixel space, row 0 = top =
+// uv v 0, matching the probe upload/sample chain):
+// cool softbox left, warm softbox right, orange bar.
+pub const DISC_COOL: [f32; 3] = [273.0, 298.0, 44.0];
+pub const DISC_WARM: [f32; 3] = [581.0, 278.0, 44.0];
+
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+fn quantize(c: [f32; 3]) -> [u8; 4] {
+    [
+        (clamp01(c[0]) * 255.0 + 0.5) as u8,
+        (clamp01(c[1]) * 255.0 + 0.5) as u8,
+        (clamp01(c[2]) * 255.0 + 0.5) as u8,
+        255,
+    ]
+}
+
+// ---- generated scene (synthetic bloom input) ----
+
+pub fn scene_rgba() -> Vec<u8> {
+    let mut px = vec![0u8; SCENE_W * SCENE_H * 4];
+    for y in 0..SCENE_H {
+        for x in 0..SCENE_W {
+            let fx = x as f32;
+            let fy = y as f32;
+            // Dark blue-grey backdrop gradient + floor.
+            let t = fy / SCENE_H as f32;
+            let mut c = [
+                0.030 + 0.020 * (1.0 - t),
+                0.040 + 0.025 * (1.0 - t),
+                0.055 + 0.035 * (1.0 - t),
+            ];
+            if fy > 360.0 {
+                c = [0.055, 0.060, 0.070];
+                // Dim reflection streaks under the discs
+                // (below extract threshold on purpose).
+                for disc in [DISC_COOL, DISC_WARM] {
+                    let dx = (fx - disc[0]) / 30.0;
+                    let streak =
+                        0.10 * (-(dx * dx)).exp()
+                            * clamp01(
+                                1.0 - (fy - 360.0) / 120.0,
+                            );
+                    c[0] += streak;
+                    c[1] += streak;
+                    c[2] += streak;
+                }
+            }
+            // Bright discs: core luminance 1.0, smooth
+            // rim so extract has a soft edge to spread.
+            for (disc, tint) in [
+                (DISC_COOL, [0.72, 0.93, 1.00]),
+                (DISC_WARM, [1.00, 0.82, 0.58]),
+            ] {
+                let dx = fx - disc[0];
+                let dy = fy - disc[1];
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < disc[2] * 1.35 {
+                    let f = clamp01(
+                        1.0 - (d / (disc[2] * 1.35))
+                            * (d / (disc[2] * 1.35)),
+                    );
+                    let glow = 0.18 + 0.82 * f * f;
+                    for i in 0..3 {
+                        c[i] = (c[i] + tint[i] * glow)
+                            .min(1.0);
+                    }
+                }
+            }
+            // Orange bar (logo-like emissive strip).
+            if fx >= 367.0 && fx < 487.0 && fy >= 150.0
+                && fy < 166.0
+            {
+                c = [1.00, 0.55, 0.15];
+            }
+            let q = quantize(c);
+            let at = (y * SCENE_W + x) * 4;
+            px[at] = q[0];
+            px[at + 1] = q[1];
+            px[at + 2] = q[2];
+            px[at + 3] = q[3];
+        }
+    }
+    px
+}
+
+// ---- CPU mirror of the pyramid chain ----
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct Img {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+}
+
+impl Img {
+    fn blank(w: usize, h: usize) -> Img {
+        Img { w, h, px: vec![0u8; w * h * 4] }
+    }
+    fn set(&mut self, x: usize, y: usize, c: [f32; 3]) {
+        let q = quantize(c);
+        let at = (y * self.w + x) * 4;
+        self.px[at] = q[0];
+        self.px[at + 1] = q[1];
+        self.px[at + 2] = q[2];
+        self.px[at + 3] = q[3];
+    }
+    pub fn mean_lum(&self) -> f32 {
+        let mut sum = 0.0f32;
+        for i in 0..self.w * self.h {
+            let at = i * 4;
+            sum += (self.px[at] as f32
+                + self.px[at + 1] as f32
+                + self.px[at + 2] as f32)
+                / 3.0;
+        }
+        sum / (self.w * self.h) as f32 / 255.0
+    }
+    pub fn max_lum(&self) -> f32 {
+        let mut hi = 0.0f32;
+        for i in 0..self.w * self.h {
+            let at = i * 4;
+            let lum = (self.px[at].max(self.px[at + 1]))
+                .max(self.px[at + 2]) as f32
+                / 255.0;
+            if lum > hi {
+                hi = lum;
+            }
+        }
+        hi
+    }
+}
+
+// Bilinear/clamp sample, texel centres at
+// (i + 0.5) / size -- the probe sampler exactly.
+fn sample(img: &Img, u: f32, v: f32) -> [f32; 3] {
+    let fx = (u.clamp(0.0, 1.0) * img.w as f32 - 0.5)
+        .clamp(0.0, (img.w - 1) as f32);
+    let fy = (v.clamp(0.0, 1.0) * img.h as f32 - 0.5)
+        .clamp(0.0, (img.h - 1) as f32);
+    let x0 = fx as usize;
+    let y0 = fy as usize;
+    let x1 = (x0 + 1).min(img.w - 1);
+    let y1 = (y0 + 1).min(img.h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let mut out = [0.0f32; 3];
+    for (x, y, w) in [
+        (x0, y0, (1.0 - tx) * (1.0 - ty)),
+        (x1, y0, tx * (1.0 - ty)),
+        (x0, y1, (1.0 - tx) * ty),
+        (x1, y1, tx * ty),
+    ] {
+        let at = (y * img.w + x) * 4;
+        for i in 0..3 {
+            out[i] += img.px[at + i] as f32 / 255.0 * w;
+        }
+    }
+    out
+}
+
+// 9-tap tent: centre 4, cardinal 2, diagonal 1,
+// normalised by 16. The GLSL emission generates the
+// identical tap list from this table.
+pub const TENT_TAPS: [[f32; 3]; 9] = [
+    [0.0, 0.0, 4.0],
+    [-1.0, 0.0, 2.0],
+    [1.0, 0.0, 2.0],
+    [0.0, -1.0, 2.0],
+    [0.0, 1.0, 2.0],
+    [-1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+    [1.0, 1.0, 1.0],
+];
+
+fn tent(
+    img: &Img,
+    u: f32,
+    v: f32,
+    radius: f32,
+) -> [f32; 3] {
+    let tx = radius / img.w as f32;
+    let ty = radius / img.h as f32;
+    let mut sum = [0.0f32; 3];
+    for tap in TENT_TAPS {
+        let c = sample(
+            img,
+            u + tap[0] * tx,
+            v + tap[1] * ty,
+        );
+        for i in 0..3 {
+            sum[i] += c[i] * tap[2];
+        }
+    }
+    [sum[0] / 16.0, sum[1] / 16.0, sum[2] / 16.0]
+}
+
+pub fn composite_cpu(
+    scene: [f32; 3],
+    bloom: [f32; 3],
+) -> [f32; 3] {
+    let lum = bloom[0].max(bloom[1]).max(bloom[2]);
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let sat = lum
+            + (bloom[i] - lum) * COMPOSITE_SATURATION;
+        out[i] = scene[i] + sat * COMPOSITE_INTENSITY;
+    }
+    out
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct PyramidCpu {
+    pub scene: Img,
+    pub levels: Vec<Img>,
+    pub accum0: Img,
+    pub final_img: Img,
+    pub level_mean: [f32; 5],
+    pub level_max: [f32; 5],
+    pub scene_mean: f32,
+    pub final_mean: f32,
+    // Mean luminance gain final-vs-scene in the halo
+    // annulus around the discs (60..120 px) and in
+    // the far corners: glow must be local, not a wash.
+    pub halo_gain: f32,
+    pub corner_gain: f32,
+    pub glow_px: usize,
+    pub max_gain: f32,
+}
+
+pub fn pyramid_cpu() -> PyramidCpu {
+    let scene = Img {
+        w: SCENE_W,
+        h: SCENE_H,
+        px: scene_rgba(),
+    };
+    // Extract at half res (channels soft-knee term).
+    let mut levels: Vec<Img> = Vec::new();
+    let mut l0 = Img::blank(LEVEL_SIZES[0][0], LEVEL_SIZES[0][1]);
+    for y in 0..l0.h {
+        for x in 0..l0.w {
+            let u = (x as f32 + 0.5) / l0.w as f32;
+            let v = (y as f32 + 0.5) / l0.h as f32;
+            let c = bloom_extract_cpu_params(
+                sample(&scene, u, v),
+                EXTRACT_THRESHOLD,
+                EXTRACT_KNEE,
+                EXTRACT_INTENSITY,
+            );
+            l0.set(x, y, c);
+        }
+    }
+    levels.push(l0);
+    // Down blur x4.
+    for level in 1..5usize {
+        let (w, h) = (LEVEL_SIZES[level][0], LEVEL_SIZES[level][1]);
+        let mut img = Img::blank(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let v = (y as f32 + 0.5) / h as f32;
+                let c = tent(
+                    &levels[level - 1],
+                    u,
+                    v,
+                    DOWN_RADIUS,
+                );
+                img.set(x, y, c);
+            }
+        }
+        levels.push(img);
+    }
+    // Upsample-add x4, coarse to fine.
+    let mut accum = levels[4].clone();
+    for step in 0..4usize {
+        let level = 3 - step;
+        let (w, h) = (LEVEL_SIZES[level][0], LEVEL_SIZES[level][1]);
+        let mut img = Img::blank(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let v = (y as f32 + 0.5) / h as f32;
+                let up = tent(&accum, u, v, UP_RADIUS);
+                let fine = sample(&levels[level], u, v);
+                let weight = UP_WEIGHTS[step];
+                img.set(x, y, [
+                    fine[0] + up[0] * weight,
+                    fine[1] + up[1] * weight,
+                    fine[2] + up[2] * weight,
+                ]);
+            }
+        }
+        accum = img;
+    }
+    // Composite over the scene at full res.
+    let mut final_img = Img::blank(SCENE_W, SCENE_H);
+    for y in 0..SCENE_H {
+        for x in 0..SCENE_W {
+            let u = (x as f32 + 0.5) / SCENE_W as f32;
+            let v = (y as f32 + 0.5) / SCENE_H as f32;
+            let c = composite_cpu(
+                sample(&scene, u, v),
+                sample(&accum, u, v),
+            );
+            final_img.set(x, y, c);
+        }
+    }
+    // Glow locality statistics.
+    let mut halo_sum = 0.0f32;
+    let mut halo_n = 0usize;
+    let mut corner_sum = 0.0f32;
+    let mut corner_n = 0usize;
+    let mut glow_px = 0usize;
+    let mut max_gain = 0.0f32;
+    for y in 0..SCENE_H {
+        for x in 0..SCENE_W {
+            let at = (y * SCENE_W + x) * 4;
+            let gain = ((final_img.px[at] as f32
+                + final_img.px[at + 1] as f32
+                + final_img.px[at + 2] as f32)
+                - (scene.px[at] as f32
+                    + scene.px[at + 1] as f32
+                    + scene.px[at + 2] as f32))
+                / 3.0
+                / 255.0;
+            if gain > 10.0 / 255.0 {
+                glow_px += 1;
+            }
+            if gain > max_gain {
+                max_gain = gain;
+            }
+            let mut nearest = 1.0e9f32;
+            for disc in [DISC_COOL, DISC_WARM] {
+                let dx = x as f32 - disc[0];
+                let dy = y as f32 - disc[1];
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < nearest {
+                    nearest = d;
+                }
+            }
+            if nearest >= 60.0 && nearest < 120.0 {
+                halo_sum += gain;
+                halo_n += 1;
+            }
+            if (x < 60 || x >= SCENE_W - 60)
+                && (y < 60 || y >= SCENE_H - 60)
+            {
+                corner_sum += gain;
+                corner_n += 1;
+            }
+        }
+    }
+    PyramidCpu {
+        scene_mean: scene.mean_lum(),
+        final_mean: final_img.mean_lum(),
+        level_mean: [
+            levels[0].mean_lum(),
+            levels[1].mean_lum(),
+            levels[2].mean_lum(),
+            levels[3].mean_lum(),
+            levels[4].mean_lum(),
+        ],
+        level_max: [
+            levels[0].max_lum(),
+            levels[1].max_lum(),
+            levels[2].max_lum(),
+            levels[3].max_lum(),
+            levels[4].max_lum(),
+        ],
+        halo_gain: halo_sum / halo_n as f32,
+        corner_gain: corner_sum / corner_n as f32,
+        glow_px,
+        max_gain,
+        scene,
+        levels,
+        accum0: accum,
+        final_img,
+    }
+}
+
+// ---- own GLSL emission: down / up / composite ----
+
+fn uv_prelude() -> String {
+    String::from(
+        "    vec2 uv = vec2(vWorldPos.x * 0.25 + 0.5, \
+         vWorldPos.y * 0.3333333 + 0.5);\n",
+    )
+}
+
+fn tent_glsl(sampler: &str, out_var: &str) -> String {
+    let mut s = String::new();
+    s.push_str(
+        format!("    vec3 {} = vec3(0.0);\n", out_var)
+            .as_str(),
+    );
+    for tap in TENT_TAPS {
+        s.push_str(
+            format!(
+                "    {} += texture({}, clamp(uv + \
+                 vec2({:.1} * bloomParams.x, \
+                 {:.1} * bloomParams.y) * \
+                 bloomParams.w, vec2(0.0), \
+                 vec2(1.0))).rgb * {:.1};\n",
+                out_var, sampler, tap[0], tap[1], tap[2]
+            )
+            .as_str(),
+        );
+    }
+    s.push_str(
+        format!("    {} = {} / 16.0;\n", out_var, out_var)
+            .as_str(),
+    );
+    s
+}
+
+// Down blur: binding 1 source level, bloomParams =
+// (src texel x, src texel y, unused, radius).
+pub fn emit_down_fragment() -> String {
+    let mut s = String::from(
+        "// hb_eevee_shader bloom down-blur fragment\n\
+         #version 450\n\
+         layout(location = 1) in vec3 vWorldPos;\n\
+         layout(location = 0) out vec4 fragColor;\n\
+         layout(set = 0, binding = 1) uniform \
+         sampler2D srcTex;\n\
+         uniform vec4 bloomParams;\n\
+         void main() {\n",
+    );
+    s.push_str(uv_prelude().as_str());
+    s.push_str(tent_glsl("srcTex", "blurred").as_str());
+    s.push_str("    fragColor = vec4(blurred, 1.0);\n}\n");
+    s
+}
+
+// Upsample-add: binding 1 coarse accumulation,
+// binding 2 finer level, bloomParams = (coarse
+// texel x, coarse texel y, level weight, radius).
+pub fn emit_up_fragment() -> String {
+    let mut s = String::from(
+        "// hb_eevee_shader bloom upsample-add fragment\n\
+         #version 450\n\
+         layout(location = 1) in vec3 vWorldPos;\n\
+         layout(location = 0) out vec4 fragColor;\n\
+         layout(set = 0, binding = 1) uniform \
+         sampler2D coarseTex;\n\
+         layout(set = 0, binding = 2) uniform \
+         sampler2D fineTex;\n\
+         uniform vec4 bloomParams;\n\
+         void main() {\n",
+    );
+    s.push_str(uv_prelude().as_str());
+    s.push_str(tent_glsl("coarseTex", "up").as_str());
+    s.push_str(
+        "    vec3 fine = texture(fineTex, \
+         clamp(uv, vec2(0.0), vec2(1.0))).rgb;\n\
+         \x20   fragColor = vec4(fine + up * \
+         bloomParams.z, 1.0);\n}\n",
+    );
+    s
+}
+
+// Composite: binding 1 scene, binding 2 bloom
+// accumulation, intensity + saturation controls.
+pub fn emit_composite_fragment() -> String {
+    let mut s = String::from(
+        "// hb_eevee_shader bloom composite fragment\n\
+         #version 450\n\
+         layout(location = 1) in vec3 vWorldPos;\n\
+         layout(location = 0) out vec4 fragColor;\n\
+         layout(set = 0, binding = 1) uniform \
+         sampler2D sceneTex;\n\
+         layout(set = 0, binding = 2) uniform \
+         sampler2D bloomTex;\n\
+         uniform float bloomIntensity;\n\
+         uniform float bloomSaturation;\n\
+         void main() {\n",
+    );
+    s.push_str(uv_prelude().as_str());
+    s.push_str(
+        "    vec3 scene = texture(sceneTex, \
+         clamp(uv, vec2(0.0), vec2(1.0))).rgb;\n\
+         \x20   vec3 bloom = texture(bloomTex, \
+         clamp(uv, vec2(0.0), vec2(1.0))).rgb;\n\
+         \x20   float lum = max(max(bloom.r, bloom.g), \
+         bloom.b);\n\
+         \x20   vec3 sat = mix(vec3(lum), bloom, \
+         bloomSaturation);\n\
+         \x20   fragColor = vec4(scene + sat * \
+         bloomIntensity, 1.0);\n}\n",
+    );
+    s
+}
+
+// ---- lowering strict gate + uniform packing ----
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct BloomPass {
+    pub words: Vec<u32>,
+    pub instructions: usize,
+    pub uniform_block_size: u32,
+    pub uniform_bytes: Vec<u8>,
+}
+
+fn lower_pass(
+    source: &str,
+    samplers: &[(&str, u32)],
+    values: &[(&str, [f32; 4], usize)],
+) -> Result<BloomPass, String> {
+    let lowered = hb_pc_spirv::lower_glsl_subset(
+        source,
+        hb_pc_spirv::ShaderStage::Fragment,
+    )
+    .map_err(|e| e.message)?;
+    let info = hb_pc_spirv::validate_module(&lowered.words[..])
+        .map_err(|e| e.message)?;
+    if lowered.inputs != 1
+        || lowered.outputs != 1
+        || lowered.uniform_blocks.len() != 1
+        || lowered.samplers.len() != samplers.len()
+    {
+        return Err(String::from("bloom pass interface drift"));
+    }
+    for (i, (name, binding)) in samplers.iter().enumerate() {
+        let got = &lowered.samplers[i];
+        if got.name != *name
+            || got.binding != *binding
+            || !got.used
+        {
+            return Err(format!(
+                "bloom sampler drift {} binding {}",
+                name, binding
+            ));
+        }
+    }
+    let block = &lowered.uniform_blocks[0];
+    let mut bytes = vec![0u8; block.size as usize];
+    for m in &block.members {
+        let mut found: Option<([f32; 4], usize)> = None;
+        for (name, vals, comps) in values {
+            if *name == m.name.as_str() {
+                found = Some((*vals, *comps));
+            }
+        }
+        let (vals, comps) = match found {
+            Some(v) => v,
+            None => {
+                return Err(format!(
+                    "bloom unknown uniform {}",
+                    m.name
+                ))
+            }
+        };
+        if m.offset + (comps as u32) * 4 > block.size {
+            return Err(format!(
+                "bloom uniform overflow {}",
+                m.name
+            ));
+        }
+        for c in 0..comps {
+            let bits = vals[c].to_bits();
+            let at = m.offset as usize + c * 4;
+            bytes[at] = (bits & 0xff) as u8;
+            bytes[at + 1] = ((bits >> 8) & 0xff) as u8;
+            bytes[at + 2] = ((bits >> 16) & 0xff) as u8;
+            bytes[at + 3] = ((bits >> 24) & 0xff) as u8;
+        }
+    }
+    Ok(BloomPass {
+        words: lowered.words,
+        instructions: info.instruction_count,
+        uniform_block_size: block.size,
+        uniform_bytes: bytes,
+    })
+}
+
+pub fn lower_down(
+    src_w: usize,
+    src_h: usize,
+) -> Result<BloomPass, String> {
+    lower_pass(
+        emit_down_fragment().as_str(),
+        &[("srcTex", 1)],
+        &[(
+            "bloomParams",
+            [
+                1.0 / src_w as f32,
+                1.0 / src_h as f32,
+                0.0,
+                DOWN_RADIUS,
+            ],
+            4,
+        )],
+    )
+}
+
+pub fn lower_up(
+    coarse_w: usize,
+    coarse_h: usize,
+    weight: f32,
+) -> Result<BloomPass, String> {
+    lower_pass(
+        emit_up_fragment().as_str(),
+        &[("coarseTex", 1), ("fineTex", 2)],
+        &[(
+            "bloomParams",
+            [
+                1.0 / coarse_w as f32,
+                1.0 / coarse_h as f32,
+                weight,
+                UP_RADIUS,
+            ],
+            4,
+        )],
+    )
+}
+
+pub fn lower_composite() -> Result<BloomPass, String> {
+    lower_pass(
+        emit_composite_fragment().as_str(),
+        &[("sceneTex", 1), ("bloomTex", 2)],
+        &[
+            (
+                "bloomIntensity",
+                [COMPOSITE_INTENSITY, 0.0, 0.0, 0.0],
+                1,
+            ),
+            (
+                "bloomSaturation",
+                [COMPOSITE_SATURATION, 0.0, 0.0, 0.0],
+                1,
+            ),
+        ],
+    )
+}
+
+// Pyramid extract: channels emission, pyramid
+// parameters packed (sceneColor at binding 1).
+pub fn lower_extract() -> Result<BloomPass, String> {
+    lower_pass(
+        emit_bloom_extract_fragment().as_str(),
+        &[("sceneColor", 1)],
+        &[
+            (
+                "bloomThreshold",
+                [EXTRACT_THRESHOLD, 0.0, 0.0, 0.0],
+                1,
+            ),
+            (
+                "bloomKnee",
+                [EXTRACT_KNEE, 0.0, 0.0, 0.0],
+                1,
+            ),
+            (
+                "bloomIntensity",
+                [EXTRACT_INTENSITY, 0.0, 0.0, 0.0],
+                1,
+            ),
+        ],
+    )
+}
+
+// ---- selftest: CPU pyramid + gate ----
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let pyr = pyramid_cpu();
+
+    // Scene: bright disc cores, dark corners, shape.
+    if pyr.scene.px.len() != SCENE_W * SCENE_H * 4
+        || pyr.scene.max_lum() < 0.95
+        || pyr.scene_mean <= 0.0
+        || pyr.scene_mean > 0.20
+    {
+        return Err("bloom scene shape");
+    }
+    n += 1;
+
+    // Extract level: soft-knee keeps the disc core
+    // (contrib 0.65 x intensity 1.3 at lum 1.0),
+    // dark field extracts
+    // to zero, mean is a small fraction of the scene.
+    if pyr.level_max[0] < 0.70
+        || pyr.level_max[0] > 0.95
+        || pyr.level_mean[0] <= 0.0
+        || pyr.level_mean[0] > pyr.scene_mean
+    {
+        return Err("bloom extract level");
+    }
+    let corner = sample(&pyr.levels[0], 0.01, 0.01);
+    if corner != [0.0, 0.0, 0.0] {
+        return Err("bloom extract dark not zero");
+    }
+    n += 1;
+
+    // Down pyramid spreads: peak never rises level by
+    // level (disc plateau quantizes equal at fine
+    // levels) and is strictly lower at the coarsest
+    // level, while mean energy is roughly preserved
+    // (tent blur, clamp edges), never amplified.
+    for i in 1..5usize {
+        if pyr.level_max[i] > pyr.level_max[i - 1]
+            || pyr.level_mean[i] <= 0.0
+            || pyr.level_mean[i]
+                > pyr.level_mean[i - 1] * 1.05
+        {
+            return Err("bloom down pyramid spread");
+        }
+    }
+    if pyr.level_max[4] >= pyr.level_max[0] {
+        return Err("bloom coarse peak not spread");
+    }
+    n += 1;
+
+    // Composite glow is real and local: halo annulus
+    // gains clearly, far corners barely move, a wide
+    // pixel population glows, final brighter overall.
+    if pyr.halo_gain < 0.008
+        || pyr.corner_gain > pyr.halo_gain / 3.0
+        || pyr.glow_px < 20000
+        || pyr.max_gain < 0.15
+        || pyr.final_mean <= pyr.scene_mean
+    {
+        return Err("bloom composite glow locality");
+    }
+    n += 1;
+
+    // Composite term: zero bloom is identity, bloom
+    // adds monotonically, saturation pushes colour
+    // away from grey (warm bloom gets warmer).
+    if composite_cpu([0.2, 0.3, 0.4], [0.0, 0.0, 0.0])
+        != [0.2, 0.3, 0.4]
+    {
+        return Err("bloom composite identity");
+    }
+    let warm = composite_cpu([0.0, 0.0, 0.0], [0.4, 0.2, 0.1]);
+    // Saturation > 1 leaves the max channel at
+    // lum * intensity and pushes weaker channels
+    // below their unsaturated share.
+    if !(warm[0] > warm[1] && warm[1] > warm[2]
+        && (warm[0] - 0.4 * COMPOSITE_INTENSITY).abs()
+            < 0.001
+        && warm[2] < 0.1 * COMPOSITE_INTENSITY)
+    {
+        return Err("bloom composite saturation");
+    }
+    n += 1;
+
+    // All three own fragments lower past the strict
+    // gate with packed uniforms; tap table is in the
+    // emission (9 texture taps per blur pass).
+    let down = lower_down(427, 240)
+        .map_err(|_| "bloom down lower")?;
+    let up = lower_up(26, 15, UP_WEIGHTS[0])
+        .map_err(|_| "bloom up lower")?;
+    let comp = lower_composite()
+        .map_err(|_| "bloom composite lower")?;
+    for pass in [&down, &up, &comp] {
+        if pass.words.is_empty()
+            || pass.instructions == 0
+            || pass.uniform_bytes.len()
+                != pass.uniform_block_size as usize
+        {
+            return Err("bloom lowered shape");
+        }
+    }
+    if count_taps(emit_down_fragment().as_str()) != 9
+        || count_taps(emit_up_fragment().as_str()) != 10
+    {
+        return Err("bloom tap count");
+    }
+    n += 1;
+
+    // Negative: a pass whose uniform values are not
+    // supplied is loud, never zero-filled silently.
+    if lower_pass(
+        emit_down_fragment().as_str(),
+        &[("srcTex", 1)],
+        &[],
+    )
+    .is_ok()
+    {
+        return Err("bloom missing uniform must fail");
+    }
+    if lower_pass(
+        emit_up_fragment().as_str(),
+        &[("coarseTex", 1)],
+        &[("bloomParams", [0.0, 0.0, 0.0, 1.0], 4)],
+    )
+    .is_ok()
+    {
+        return Err("bloom sampler drift must fail");
+    }
+    n += 1;
+
+    Ok(n)
+}
+
+fn count_taps(source: &str) -> usize {
+    let h = source.as_bytes();
+    let nd = b"texture(";
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + nd.len() <= h.len() {
+        let mut same = true;
+        for j in 0..nd.len() {
+            if h[i + j] != nd[j] {
+                same = false;
+            }
+        }
+        if same {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
