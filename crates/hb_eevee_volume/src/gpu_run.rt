@@ -1,15 +1,10 @@
-// GPU execution runner for the volume/SSS compute
-// kernels (eevee line 5): Vulkan device bring-up
-// (compute queue), SSBO allocation (host-visible
-// coherent, SwiftShader-friendly), five compute
-// pipelines dispatched in stage order with memory
-// barriers between stages, readback, and numeric
-// comparison against the CPU reference (exec.rt frame
-// stats + sss_kernel gather). No ICD / no device / no
-// compute queue is Blocked, loud, never a CPU frame
-// dressed as GPU. Evidence files go to build/
-// (eevee-volume-gpu*), never preview/; bob traced
-// remains the sole acceptance truth.
+// GPU execution runner for the volume/SSS/bloom
+// compute kernels (eevee line 5): Vulkan bring-up,
+// SSBO allocation (host-visible coherent), six compute
+// pipelines in stage order with barriers, readback,
+// numeric comparison vs CPU reference. No ICD/device
+// is Blocked loud, never a CPU frame dressed as GPU.
+// Evidence build/ only; bob traced sole acceptance.
 
 use crate::composite::{frame_by_name, preview_frame, FrameDesc};
 use crate::exec;
@@ -230,7 +225,7 @@ unsafe fn run_on_device(
     sss_d: f32,
     samples: &Vec<sss_kernel::DiskSample>,
     params: &[f32; GPU_PARAM_FLOATS],
-    modules: &[Vec<u32>; 5],
+    modules: &[Vec<u32>; 6],
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
@@ -240,9 +235,10 @@ unsafe fn run_on_device(
         Err(e) => return GpuOutcome::Failed(format!("frame: {}", e)),
     };
     // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
-    // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas;
+    // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas,
+    // 8 scatter image (bloom feed), 9 bloom halo;
     // sizes from the composite frame descriptor.
-    let sizes: [usize; 8] = [
+    let sizes: [usize; 10] = [
         GPU_PARAM_FLOATS,
         frame.froxels() as usize,
         frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
@@ -251,6 +247,8 @@ unsafe fn run_on_device(
         samples.len() * 3,
         GPU_SSS_TAPS as usize,
         SHADOW_ATLAS_FLOATS,
+        frame.pixels() as usize * 3,
+        frame.pixels() as usize * 3,
     ];
     let mut buffers: Vec<GpuBuffer> = Vec::new();
     let mut i = 0usize;
@@ -281,6 +279,8 @@ unsafe fn run_on_device(
     upload(&buffers[4], &sentinel_pix[..]);
     let sentinel_sss = vec![-777.0f32; sizes[6]];
     upload(&buffers[6], &sentinel_sss[..]);
+    upload(&buffers[8], &sentinel_pix[..]);
+    upload(&buffers[9], &sentinel_pix[..]);
 
     let pool_size = DescriptorPoolSize {
         descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -304,16 +304,17 @@ unsafe fn run_on_device(
     if r != VK_SUCCESS {
         return err_at("vkCreateDescriptorPool", r);
     }
-    let binding_map: [[usize; 4]; 5] = [
+    let binding_map: [[usize; 4]; 6] = [
         [0, 1, 0, 0],
         [0, 1, 2, 7],
         [0, 2, 3, 0],
-        [0, 3, 4, 0],
+        [0, 3, 4, 8],
         [0, 5, 6, 0],
+        [0, 8, 9, 0],
     ];
     let mut pipelines: Vec<StagePipeline> = Vec::new();
     let mut s = 0usize;
-    while s < 5 {
+    while s < 6 {
         let n = stages[s].bindings as usize;
         match create_pipeline(
             dev,
@@ -367,7 +368,7 @@ unsafe fn run_on_device(
         return err_at("vkBeginCommandBuffer", r);
     }
     let mut s2 = 0usize;
-    while s2 < 5 {
+    while s2 < 6 {
         vkCmdBindPipeline(
             cmd,
             VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -445,6 +446,29 @@ unsafe fn run_on_device(
     let integrated = readback(&buffers[3]);
     let pixels = readback(&buffers[4]);
     let sss_out = readback(&buffers[6]);
+    let scat_img = readback(&buffers[8]);
+    let halo = readback(&buffers[9]);
+    // Froxel-glow bloom vs CPU: halo gathered on GPU
+    // from the resolve scatter image; CPU halo from the
+    // CPU frame's scatter (identical descriptor/frame).
+    let bloom_p = crate::bloom::BloomParams::defaults();
+    let cpu_halo = match crate::bloom::bloom_halo(
+        &cpu.scatter, frame.width, frame.height, bloom_p,
+    ) {
+        Ok(v) => v,
+        Err(e) => return GpuOutcome::Failed(format!("cpu bloom: {}", e)),
+    };
+    let gpu_bloom = crate::bloom::bloom_stats(&scat_img, &halo, bloom_p);
+    let cpu_bloom = crate::bloom::bloom_stats(&cpu.scatter, &cpu_halo, bloom_p);
+    let halo_diff = crate::bloom::halo_max_diff(&halo, &cpu_halo);
+    let mut halo_sentinel: u64 = 0;
+    let mut hi = 0usize;
+    while hi < halo.len() {
+        if halo[hi] < -100.0 || scat_img[hi] < -100.0 {
+            halo_sentinel += 1;
+        }
+        hi += 1;
+    }
 
     // ---- comparison against CPU reference ----
     let mut occupied: u64 = 0;
@@ -739,12 +763,34 @@ unsafe fn run_on_device(
         sss_const_max_diff
     ));
     lines.push(format!("gpu_sss_tap16={:.6}", sss_out[16]));
+    // Froxel-glow bloom audit: params chain, scatter
+    // feed, halo strength/coverage GPU vs CPU, and
+    // composite visibility (byte delta vs pre-bloom).
+    let (bloom_byte, bloom_delta, bloom_changed) =
+        crate::bloom::composite_byte_stats(&pixels, &halo);
+    lines.push(format!("bloom_threshold={:.6}", params[crate::gpu_plan::PARAM_BLOOM_THRESHOLD])); lines.push(format!("bloom_intensity={:.6}", params[crate::gpu_plan::PARAM_BLOOM_INTENSITY]));
+    lines.push(format!("gpu_scatter_mean_lum={:.6}", gpu_bloom.scatter_mean_lum));
+    lines.push(format!("cpu_scatter_mean_lum={:.6}", cpu_bloom.scatter_mean_lum));
+    lines.push(format!("gpu_scatter_max_lum={:.6}", gpu_bloom.scatter_max_lum));
+    lines.push(format!("gpu_bloom_bright_px={}", gpu_bloom.bright_px));
+    lines.push(format!("cpu_bloom_bright_px={}", cpu_bloom.bright_px));
+    lines.push(format!("gpu_bloom_mean_halo_g={:.6}", gpu_bloom.mean_halo[1]));
+    lines.push(format!("cpu_bloom_mean_halo_g={:.6}", cpu_bloom.mean_halo[1]));
+    lines.push(format!("gpu_bloom_halo_max_lum={:.6}", gpu_bloom.halo_max_lum));
+    lines.push(format!("cpu_bloom_halo_max_lum={:.6}", cpu_bloom.halo_max_lum));
+    lines.push(format!("gpu_bloom_halo_coverage_px={}", gpu_bloom.halo_coverage_px));
+    lines.push(format!("cpu_bloom_halo_coverage_px={}", cpu_bloom.halo_coverage_px));
+    lines.push(format!("gpu_bloom_halo_max_diff={:.8}", halo_diff));
+    lines.push(format!("gpu_bloom_mean_byte_r={:.4}", bloom_byte[0]));
+    lines.push(format!("gpu_bloom_mean_byte_g={:.4}", bloom_byte[1]));
+    lines.push(format!("gpu_bloom_mean_byte_b={:.4}", bloom_byte[2]));
+    lines.push(format!("gpu_bloom_byte_delta_mean={:.4}", bloom_delta)); lines.push(format!("gpu_bloom_changed_px={}", bloom_changed));
     lines.push(format!(
         "gpu_sentinel_left={}",
-        sentinel_left + pix_sentinel
+        sentinel_left + pix_sentinel + halo_sentinel
     ));
     let mut s3 = 0usize;
-    while s3 < 5 {
+    while s3 < 6 {
         lines.push(format!(
             "gpu_stage_{}_groups={}",
             stages[s3].name, stages[s3].groups
@@ -765,8 +811,20 @@ unsafe fn run_on_device(
     {
         fail.push_str("cpu frame descriptor mismatch; ");
     }
-    if sentinel_left + pix_sentinel != 0 {
+    if sentinel_left + pix_sentinel + halo_sentinel != 0 {
         fail.push_str("sentinel values survived dispatch; ");
+    }
+    // Bloom: halo present, GPU halo matches CPU halo
+    // (same taps/formula; scatter input already pinned
+    // by mean-rgb checks), composite visibly changes px.
+    if gpu_bloom.bright_px == 0 || gpu_bloom.halo_coverage_px == 0
+        || !(gpu_bloom.halo_max_lum > 0.01) || bloom_changed == 0 {
+        fail.push_str("bloom halo absent or invisible; ");
+    }
+    if halo_diff > 0.002
+        || (gpu_bloom.mean_halo[1] - cpu_bloom.mean_halo[1]).abs()
+            > cpu_bloom.mean_halo[1] * 0.10 + 1.0e-6 {
+        fail.push_str("bloom halo off CPU; ");
     }
     if occ_diff > 0.005 {
         fail.push_str("occupancy differs from CPU > 0.5%; ");
@@ -894,14 +952,14 @@ unsafe fn run_on_device(
         ));
     }
 
-    // Evidence: PPM (tonemapped readback) + report text.
+    // Evidence: PPM = tonemap(pixels + bloom halo).
     let mut ppm: Vec<u8> = Vec::new();
     let header =
         format!("P6\n{} {}\n255\n", frame.width, frame.height);
     ppm.extend_from_slice(header.as_bytes());
     let mut p = 0usize;
     while p < pixels.len() {
-        ppm.push(tonemap_byte(pixels[p]));
+        ppm.push(tonemap_byte(pixels[p] + halo[p]));
         p += 1;
     }
     if let Err(e) = std::fs::write(ppm_path, &ppm[..]) {

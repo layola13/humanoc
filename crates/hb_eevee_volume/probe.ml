@@ -300,6 +300,43 @@ let () =
     (Printf.sprintf "delta rgb %.6f %.6f %.6f"
        (value "car_full_sss_delta_r") (value "car_full_sss_delta_g")
        (value "car_full_sss_delta_b"));
+  (* Froxel-glow bloom CPU: scatter-fed halo visible
+     on welcome (broad softbox glow) and car (local
+     beam-core halo), threshold at scatter scale. *)
+  check "welcome full bloom halo visible"
+    (near (value "welcome_full_bloom_threshold") 0.014 1e-9
+     && value "welcome_full_scatter_max_lum"
+        > value "welcome_full_bloom_threshold"
+     && value "welcome_full_bloom_bright_px" > 10000.
+     && value "welcome_full_bloom_halo_coverage_px" > 10000.
+     && value "welcome_full_bloom_halo_max_lum" > 0.03
+     && value "welcome_full_bloom_mean_halo_g" > 0.001)
+    (Printf.sprintf
+       "scatter mean %.6f max %.6f bright %.0f halo mean_g %.6f \
+        max %.6f cover %.0f"
+       (value "welcome_full_scatter_mean_lum")
+       (value "welcome_full_scatter_max_lum")
+       (value "welcome_full_bloom_bright_px")
+       (value "welcome_full_bloom_mean_halo_g")
+       (value "welcome_full_bloom_halo_max_lum")
+       (value "welcome_full_bloom_halo_coverage_px"));
+  check "car full bloom beam halo visible"
+    (value "car_full_scatter_max_lum"
+     > value "car_full_bloom_threshold"
+     && value "car_full_bloom_bright_px" > 100.
+     && value "car_full_bloom_halo_coverage_px" > 100.
+     && value "car_full_bloom_halo_max_lum" > 0.03
+     && value "car_full_bloom_mean_halo_b"
+        > value "car_full_bloom_mean_halo_r")
+    (Printf.sprintf
+       "scatter mean %.6f max %.6f bright %.0f halo mean_b %.6f \
+        max %.6f cover %.0f"
+       (value "car_full_scatter_mean_lum")
+       (value "car_full_scatter_max_lum")
+       (value "car_full_bloom_bright_px")
+       (value "car_full_bloom_mean_halo_b")
+       (value "car_full_bloom_halo_max_lum")
+       (value "car_full_bloom_halo_coverage_px"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -312,6 +349,8 @@ let () =
       "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
+      "src/bloom.rt"; "src/gpu_bloom.rt";
+      "src/selftest_bloom.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

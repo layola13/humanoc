@@ -204,7 +204,8 @@ let () =
      && value "gpu_stage_scatter_groups" = 3600.
      && value "gpu_stage_integrate_groups" = 57.
      && value "gpu_stage_resolve_groups" = 900.
-     && value "gpu_stage_sss_gather_groups" = 1.)
+     && value "gpu_stage_sss_gather_groups" = 1.
+     && value "gpu_stage_bloom_groups" = 900.)
     "";
   (* PPM evidence audit: header/size + mean bytes vs the
      linear-readback stats the binary printed. *)
@@ -224,9 +225,9 @@ let () =
   done;
   let npix = 320. *. 180. in
   check "gpu ppm mean bytes match readback stats"
-    (near (sums.(0) /. npix) (value "gpu_mean_byte_r") 0.01
-     && near (sums.(1) /. npix) (value "gpu_mean_byte_g") 0.01
-     && near (sums.(2) /. npix) (value "gpu_mean_byte_b") 0.01)
+    (near (sums.(0) /. npix) (value "gpu_bloom_mean_byte_r") 0.01
+     && near (sums.(1) /. npix) (value "gpu_bloom_mean_byte_g") 0.01
+     && near (sums.(2) /. npix) (value "gpu_bloom_mean_byte_b") 0.01)
     (Printf.sprintf "ppm mean %.2f %.2f %.2f"
        (sums.(0) /. npix) (sums.(1) /. npix) (sums.(2) /. npix));
   let report = read_file report_path in
@@ -332,7 +333,8 @@ let () =
      && fv "gpu_stage_scatter_groups" = 25680.
      && fv "gpu_stage_integrate_groups" = 402.
      && fv "gpu_stage_resolve_groups" = 6405.
-     && fv "gpu_stage_sss_gather_groups" = 1.)
+     && fv "gpu_stage_sss_gather_groups" = 1.
+     && fv "gpu_stage_bloom_groups" = 6405.)
     "";
   check "welcome full sentinel + occupancy vs CPU"
     (fv "gpu_sentinel_left" = 0.
@@ -374,9 +376,9 @@ let () =
   done;
   let f_npix = 854. *. 480. in
   check "welcome full ppm mean bytes match readback"
-    (near (f_sums.(0) /. f_npix) (fv "gpu_mean_byte_r") 0.01
-     && near (f_sums.(1) /. f_npix) (fv "gpu_mean_byte_g") 0.01
-     && near (f_sums.(2) /. f_npix) (fv "gpu_mean_byte_b") 0.01)
+    (near (f_sums.(0) /. f_npix) (fv "gpu_bloom_mean_byte_r") 0.01
+     && near (f_sums.(1) /. f_npix) (fv "gpu_bloom_mean_byte_g") 0.01
+     && near (f_sums.(2) /. f_npix) (fv "gpu_bloom_mean_byte_b") 0.01)
     (Printf.sprintf "ppm mean %.2f %.2f %.2f"
        (f_sums.(0) /. f_npix) (f_sums.(1) /. f_npix)
        (f_sums.(2) /. f_npix));
@@ -489,6 +491,46 @@ let () =
        (cv "shadow_atlas_min_depth_l0")
        (cv "shadow_atlas_min_depth_l1") (cv "cpu_shadow_delta_r")
        (cv "cpu_shadow_delta_g") (cv "cpu_shadow_delta_b"));
+  (* Froxel-glow bloom: resolve scatter image feeds
+     the bloom stage; GPU halo matches CPU halo,
+     welcome halo broad, car halo local to beam core,
+     composite PPM visibly changed vs pre-bloom. *)
+  check "welcome full bloom halo gpu vs cpu + visible"
+    (near (fv "bloom_threshold") 0.014 1e-9
+     && fv "gpu_bloom_bright_px" > 10000.
+     && fv "gpu_bloom_halo_coverage_px" > 10000.
+     && fv "gpu_bloom_halo_max_lum" > 0.03
+     && fv "gpu_bloom_halo_max_diff" <= 0.002
+     && near (fv "gpu_bloom_mean_halo_g")
+          (fv "cpu_bloom_mean_halo_g")
+          (fv "cpu_bloom_mean_halo_g" *. 0.10 +. 1e-6)
+     && fv "gpu_bloom_changed_px" > 10000.
+     && fv "gpu_bloom_byte_delta_mean" > 0.)
+    (Printf.sprintf
+       "bright %.0f cover %.0f halo mean_g gpu %.6f cpu %.6f \
+        max %.6f diff %.8f changed %.0f byte_delta %.4f"
+       (fv "gpu_bloom_bright_px")
+       (fv "gpu_bloom_halo_coverage_px")
+       (fv "gpu_bloom_mean_halo_g") (fv "cpu_bloom_mean_halo_g")
+       (fv "gpu_bloom_halo_max_lum") (fv "gpu_bloom_halo_max_diff")
+       (fv "gpu_bloom_changed_px") (fv "gpu_bloom_byte_delta_mean"));
+  check "car full bloom beam halo gpu vs cpu + visible"
+    (cv "gpu_bloom_bright_px" > 100.
+     && cv "gpu_bloom_halo_coverage_px" > 100.
+     && cv "gpu_bloom_halo_max_lum" > 0.03
+     && cv "gpu_bloom_halo_max_diff" <= 0.002
+     && near (cv "gpu_bloom_mean_halo_g")
+          (cv "cpu_bloom_mean_halo_g")
+          (cv "cpu_bloom_mean_halo_g" *. 0.10 +. 1e-6)
+     && cv "gpu_bloom_changed_px" > 100.)
+    (Printf.sprintf
+       "bright %.0f cover %.0f halo mean_g gpu %.6f cpu %.6f \
+        max %.6f diff %.8f changed %.0f byte_delta %.4f"
+       (cv "gpu_bloom_bright_px")
+       (cv "gpu_bloom_halo_coverage_px")
+       (cv "gpu_bloom_mean_halo_g") (cv "cpu_bloom_mean_halo_g")
+       (cv "gpu_bloom_halo_max_lum") (cv "gpu_bloom_halo_max_diff")
+       (cv "gpu_bloom_changed_px") (cv "gpu_bloom_byte_delta_mean"));
   check "car full mean rgb vs CPU (sss consumed both sides)"
     (near (cv "gpu_mean_r") (cv "cpu_mean_r") 0.01
      && near (cv "gpu_mean_g") (cv "cpu_mean_g") 0.01
@@ -509,9 +551,9 @@ let () =
     done
   done;
   check "car full ppm mean bytes match readback"
-    (near (c_sums.(0) /. f_npix) (cv "gpu_mean_byte_r") 0.01
-     && near (c_sums.(1) /. f_npix) (cv "gpu_mean_byte_g") 0.01
-     && near (c_sums.(2) /. f_npix) (cv "gpu_mean_byte_b") 0.01)
+    (near (c_sums.(0) /. f_npix) (cv "gpu_bloom_mean_byte_r") 0.01
+     && near (c_sums.(1) /. f_npix) (cv "gpu_bloom_mean_byte_g") 0.01
+     && near (c_sums.(2) /. f_npix) (cv "gpu_bloom_mean_byte_b") 0.01)
     (Printf.sprintf "ppm mean %.2f %.2f %.2f"
        (c_sums.(0) /. f_npix) (c_sums.(1) /. f_npix)
        (c_sums.(2) /. f_npix));
@@ -534,6 +576,8 @@ let () =
       "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
+      "src/bloom.rt"; "src/gpu_bloom.rt";
+      "src/selftest_bloom.rt";
       "src/gpu_main.rt"; "gpu_probe.ml" ]
   in
   List.iter
@@ -548,4 +592,4 @@ let () =
   end;
   print_endline
     "gpu_probe ok: SwiftShader compute dispatch readback \
-     matches CPU (shaft/off, meanT, SSS gather)"
+     matches CPU (shaft/off, meanT, SSS gather, bloom halo)"

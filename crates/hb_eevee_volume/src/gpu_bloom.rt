@@ -1,0 +1,155 @@
+// Froxel-glow bloom compute kernel (eevee line 5,
+// bloom round): SPIR-V counterpart of GLSL_BLOOM in
+// gpu_plan.rt and the CPU reference in bloom.rt --
+// same soft-threshold bright pass on the resolve
+// stage's scatter image (binding 1), same five
+// ring-gather levels/taps/weights (read from bloom.rt
+// constants, single source), border clamp, halo RGB
+// to binding 2. Threshold/knee/intensity/radius-scale
+// arrive via params slots 118..121. Taps are unrolled
+// at emission time (5 levels x 8 dirs = 40 bright
+// evals per pixel); no loop-carried state. bob traced
+// remains sole acceptance; halo frames stay in build/.
+
+use crate::bloom::{BLOOM_DIRS, BLOOM_RADII, BLOOM_WEIGHTS};
+use crate::gpu_plan::{
+    PARAM_BLOOM_INTENSITY, PARAM_BLOOM_KNEE,
+    PARAM_BLOOM_RADIUS_SCALE, PARAM_BLOOM_THRESHOLD,
+    PARAM_FRAME_HEIGHT, PARAM_FRAME_WIDTH, PARAM_PIXELS,
+};
+use crate::gpu_spirv::{ComputeModule, Id};
+
+type V3 = [Id; 3];
+
+fn param_u(m: &mut ComputeModule, index: usize) -> Id {
+    let v = m.param(index as u32);
+    m.f_to_u(v)
+}
+
+/// Bright-passed scatter at clamped float coords,
+/// exact bloom::bright_pass formula/order.
+fn bright_at(
+    m: &mut ComputeModule,
+    width_u: Id,
+    width_f: Id,
+    height_f: Id,
+    x: Id,
+    y: Id,
+    threshold: Id,
+    knee: Id,
+) -> V3 {
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let w_max = m.fsub(width_f, one);
+    let h_max = m.fsub(height_f, one);
+    let cx_f = m.fclamp(x, zero, w_max);
+    let cy_f = m.fclamp(y, zero, h_max);
+    let cx = m.f_to_u(cx_f);
+    let cy = m.f_to_u(cy_f);
+    let row = m.imul(cy, width_u);
+    let pix = m.iadd(row, cx);
+    let stride3 = m.uconst(3);
+    let base = m.imul(pix, stride3);
+    let mut rgb: V3 = [zero, zero, zero];
+    let mut c = 0usize;
+    while c < 3 {
+        let off = m.uconst(c as u32);
+        let idx = m.iadd(base, off);
+        rgb[c] = m.buf_load(1, idx);
+        c += 1;
+    }
+    let lum_r = m.fconst(0.2126);
+    let lum_g = m.fconst(0.7152);
+    let lum_b = m.fconst(0.0722);
+    let lr = m.fmul(rgb[0], lum_r);
+    let lg = m.fmul(rgb[1], lum_g);
+    let lb = m.fmul(rgb[2], lum_b);
+    let lrg = m.fadd(lr, lg);
+    let lum = m.fadd(lrg, lb);
+    // soft = clamp(lum - thr + knee, 0, 2*knee)^2/(4*knee)
+    let d0 = m.fsub(lum, threshold);
+    let d1 = m.fadd(d0, knee);
+    let two = m.fconst(2.0);
+    let two_knee = m.fmul(two, knee);
+    let soft0 = m.fclamp(d1, zero, two_knee);
+    let soft_sq = m.fmul(soft0, soft0);
+    let four = m.fconst(4.0);
+    let four_knee = m.fmul(four, knee);
+    let soft = m.fdiv(soft_sq, four_knee);
+    let above = m.fsub(lum, threshold);
+    let numer = m.fmax(above, soft);
+    let eps = m.fconst(1.0e-6);
+    let denom = m.fmax(lum, eps);
+    let contrib0 = m.fdiv(numer, denom);
+    let contrib = m.fmax(contrib0, zero);
+    [
+        m.fmul(rgb[0], contrib),
+        m.fmul(rgb[1], contrib),
+        m.fmul(rgb[2], contrib),
+    ]
+}
+
+/// Stage 5: bloom halo gather, one invocation/pixel.
+pub fn kernel_bloom() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let gid = m.gid_x();
+    let pixels = param_u(&mut m, PARAM_PIXELS);
+    m.guard_lt_dyn(gid, pixels);
+    let width_u = param_u(&mut m, PARAM_FRAME_WIDTH);
+    let width_f = m.param(PARAM_FRAME_WIDTH as u32);
+    let height_f = m.param(PARAM_FRAME_HEIGHT as u32);
+    let px_u = m.umod(gid, width_u);
+    let py_u = m.udiv(gid, width_u);
+    let px = m.u_to_f(px_u);
+    let py = m.u_to_f(py_u);
+    let threshold = m.param(PARAM_BLOOM_THRESHOLD as u32);
+    let knee = m.param(PARAM_BLOOM_KNEE as u32);
+    let intensity = m.param(PARAM_BLOOM_INTENSITY as u32);
+    let radius_scale = m.param(PARAM_BLOOM_RADIUS_SCALE as u32);
+    let zero = m.fconst(0.0);
+    let mut acc: V3 = [zero, zero, zero];
+    let mut level = 0usize;
+    while level < BLOOM_RADII.len() {
+        let r = BLOOM_RADII[level] * 1.0;
+        let w = BLOOM_WEIGHTS[level] / 8.0;
+        let mut tap = 0usize;
+        while tap < BLOOM_DIRS.len() {
+            // Tap offset = dir * radius * radius_scale,
+            // folded dir*radius as an emission constant
+            // (CPU computes px + dir * (radius*scale);
+            // association differs by <1ulp, clamped
+            // coords truncate identically except on
+            // exact-integer boundaries).
+            let dx = m.fconst(BLOOM_DIRS[tap][0] * r);
+            let dy = m.fconst(BLOOM_DIRS[tap][1] * r);
+            let ox = m.fmul(dx, radius_scale);
+            let oy = m.fmul(dy, radius_scale);
+            let x = m.fadd(px, ox);
+            let y = m.fadd(py, oy);
+            let b = bright_at(
+                &mut m, width_u, width_f, height_f, x, y,
+                threshold, knee,
+            );
+            let w_id = m.fconst(w);
+            let mut c = 0usize;
+            while c < 3 {
+                let term = m.fmul(b[c], w_id);
+                acc[c] = m.fadd(acc[c], term);
+                c += 1;
+            }
+            tap += 1;
+        }
+        level += 1;
+    }
+    let stride3 = m.uconst(3);
+    let base = m.imul(gid, stride3);
+    let mut c = 0usize;
+    while c < 3 {
+        let halo = m.fmul(acc[c], intensity);
+        let off = m.uconst(c as u32);
+        let idx = m.iadd(base, off);
+        m.buf_store(2, idx, halo);
+        c += 1;
+    }
+    m.finish()
+}

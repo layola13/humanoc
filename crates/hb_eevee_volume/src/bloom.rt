@@ -1,0 +1,333 @@
+// Froxel-glow bloom feed (eevee line 5, bloom round).
+//
+// The volume segment previously ended at resolve: the
+// integrated in-scatter (softbox glow / headlight shaft
+// radiance) was tonemapped with no halo, so the shaft
+// read as a hard-edged band. This module feeds that
+// froxel scatter -- and only the scatter, never the
+// analytic scene/panel emissive, which belongs to the
+// post chain's own bloom -- through a soft-threshold
+// bright pass and a five-level ring-gather halo
+// (radii 2..32 px at the 854-wide full frame, scaled
+// by frame width), composited back over the resolved
+// HDR frame before tonemap. CPU here is the reference;
+// gpu_bloom.rt emits the identical formula/taps as a
+// compute kernel (constants below are the single
+// source both sides read; threshold/knee/intensity
+// also travel the GPU params chain, slots 118..121).
+//
+// Declared approximation, not faked: the halo is a
+// direct multi-radius gather, not a mip-pyramid
+// downsample/upsample chain (true pyramid passes are
+// registered blocked in README); ring taps at
+// geometrically spaced radii approximate the pyramid's
+// level blend. bob traced remains sole acceptance;
+// eevee frames stay in build/, never preview/ledger.
+
+/// Soft-threshold centre on scatter luminance. Scatter
+/// is thin-fog radiance (welcome sigma 0.0098), far
+/// below scene/panel HDR, so the threshold sits at
+/// shaft-radiance scale, not the post chain's ~1.0:
+/// measured full-frame scatter max is 0.045 (welcome)
+/// / 0.057 (car beam core) with means 0.0075 / 0.0004,
+/// so 0.014 isolates shaft/beam cores (welcome bright
+/// 10.7% of frame, car 1232 px) above ambient fog
+/// in-scatter; intensity 2.4 lifts the halo to max
+/// ~0.065 lum, visible against the 0.55 tonemap knee
+/// without washing the frame (welcome mean halo
+/// 0.0022, coverage 9.6%).
+pub const BLOOM_THRESHOLD: f32 = 0.014;
+/// Soft knee half-width around the threshold.
+pub const BLOOM_KNEE: f32 = 0.007;
+/// Halo gain composited over the resolved frame.
+pub const BLOOM_INTENSITY: f32 = 2.4;
+/// Gather radii in px at the 854-wide reference frame.
+pub const BLOOM_RADII: [f32; 5] = [2.0, 4.0, 8.0, 16.0, 32.0];
+/// Per-level blend weights (sum 1.0).
+pub const BLOOM_WEIGHTS: [f32; 5] = [0.32, 0.27, 0.20, 0.13, 0.08];
+/// Eight ring tap directions (diagonals unit-scaled).
+pub const BLOOM_DIRS: [[f32; 2]; 8] = [
+    [1.0, 0.0],
+    [-1.0, 0.0],
+    [0.0, 1.0],
+    [0.0, -1.0],
+    [0.70710678, 0.70710678],
+    [-0.70710678, 0.70710678],
+    [0.70710678, -0.70710678],
+    [-0.70710678, -0.70710678],
+];
+/// Reference width the radii are authored at.
+pub const BLOOM_REF_WIDTH: f32 = 854.0;
+/// Halo luminance counted as visible coverage.
+pub const BLOOM_COVER_LUM: f32 = 0.005;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomParams {
+    pub threshold: f32,
+    pub knee: f32,
+    pub intensity: f32,
+}
+
+impl BloomParams {
+    pub fn defaults() -> BloomParams {
+        BloomParams {
+            threshold: BLOOM_THRESHOLD,
+            knee: BLOOM_KNEE,
+            intensity: BLOOM_INTENSITY,
+        }
+    }
+
+    pub fn validate(self) -> Result<(), &'static str> {
+        if !(self.threshold >= 0.0) || !self.threshold.is_finite() {
+            return Err("bloom threshold must be finite >= 0");
+        }
+        if !(self.knee > 0.0) || !self.knee.is_finite() {
+            return Err("bloom knee must be finite > 0");
+        }
+        if !(self.intensity >= 0.0) || !self.intensity.is_finite() {
+            return Err("bloom intensity must be finite >= 0");
+        }
+        Ok(())
+    }
+}
+
+pub fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Radius scale for a frame width (1.0 at full frame).
+pub fn radius_scale(width: u32) -> f32 {
+    width as f32 / BLOOM_REF_WIDTH
+}
+
+/// Soft-threshold bright pass on scatter radiance:
+/// contribution ramps quadratically through the knee
+/// band and reaches (lum - threshold) / lum above it,
+/// so dim fog contributes exactly 0 well below the
+/// threshold and shaft cores pass near-fully.
+pub fn bright_pass(rgb: [f32; 3], p: BloomParams) -> [f32; 3] {
+    let lum = luminance(rgb);
+    let soft = (lum - p.threshold + p.knee)
+        .max(0.0)
+        .min(2.0 * p.knee);
+    let soft = soft * soft / (4.0 * p.knee);
+    let contrib = (lum - p.threshold).max(soft) / lum.max(1.0e-6);
+    let contrib = contrib.max(0.0);
+    [rgb[0] * contrib, rgb[1] * contrib, rgb[2] * contrib]
+}
+
+fn bright_at(
+    scatter: &Vec<f32>,
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    p: BloomParams,
+) -> [f32; 3] {
+    let cx = x.max(0.0).min((width - 1) as f32) as usize;
+    let cy = y.max(0.0).min((height - 1) as f32) as usize;
+    let at = (cy * width as usize + cx) * 3;
+    bright_pass([scatter[at], scatter[at + 1], scatter[at + 2]], p)
+}
+
+/// Halo image (linear RGB per pixel, same extent as
+/// the scatter input): intensity * sum over levels of
+/// weight * mean of the 8 ring-tap bright values.
+/// Edge taps clamp to the frame border (GPU mirror
+/// clamps identically, so border pixels agree).
+pub fn bloom_halo(
+    scatter: &Vec<f32>,
+    width: u32,
+    height: u32,
+    p: BloomParams,
+) -> Result<Vec<f32>, &'static str> {
+    p.validate()?;
+    if width == 0 || height == 0 {
+        return Err("bloom frame extent zero");
+    }
+    if scatter.len() != (width * height * 3) as usize {
+        return Err("bloom scatter length mismatch vs frame");
+    }
+    let scale = radius_scale(width);
+    let mut halo: Vec<f32> = Vec::new();
+    let mut py = 0u32;
+    while py < height {
+        let mut px = 0u32;
+        while px < width {
+            let mut acc = [0.0f32; 3];
+            let mut level = 0usize;
+            while level < BLOOM_RADII.len() {
+                let r = BLOOM_RADII[level] * scale;
+                let w = BLOOM_WEIGHTS[level] / 8.0;
+                let mut tap = 0usize;
+                while tap < BLOOM_DIRS.len() {
+                    let b = bright_at(
+                        scatter,
+                        width,
+                        height,
+                        px as f32 + BLOOM_DIRS[tap][0] * r,
+                        py as f32 + BLOOM_DIRS[tap][1] * r,
+                        p,
+                    );
+                    let mut c = 0usize;
+                    while c < 3 {
+                        acc[c] += b[c] * w;
+                        c += 1;
+                    }
+                    tap += 1;
+                }
+                level += 1;
+            }
+            let mut c = 0usize;
+            while c < 3 {
+                halo.push(acc[c] * p.intensity);
+                c += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    Ok(halo)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomStats {
+    /// Mean froxel scatter luminance (bloom feed).
+    pub scatter_mean_lum: f32,
+    pub scatter_max_lum: f32,
+    /// Pixels whose scatter luminance exceeds threshold.
+    pub bright_px: u64,
+    pub mean_halo: [f32; 3],
+    pub halo_max_lum: f32,
+    /// Pixels with halo luminance above BLOOM_COVER_LUM.
+    pub halo_coverage_px: u64,
+}
+
+pub fn bloom_stats(
+    scatter: &Vec<f32>,
+    halo: &Vec<f32>,
+    p: BloomParams,
+) -> BloomStats {
+    let n = (scatter.len() / 3).max(1) as f32;
+    let mut s_sum = 0.0f32;
+    let mut s_max = 0.0f32;
+    let mut bright = 0u64;
+    let mut h_sum = [0.0f32; 3];
+    let mut h_max = 0.0f32;
+    let mut cover = 0u64;
+    let mut i = 0usize;
+    while i + 2 < scatter.len() && i + 2 < halo.len() {
+        let s_lum =
+            luminance([scatter[i], scatter[i + 1], scatter[i + 2]]);
+        s_sum += s_lum;
+        if s_lum > s_max {
+            s_max = s_lum;
+        }
+        if s_lum > p.threshold {
+            bright += 1;
+        }
+        let h = [halo[i], halo[i + 1], halo[i + 2]];
+        let h_lum = luminance(h);
+        if h_lum > h_max {
+            h_max = h_lum;
+        }
+        if h_lum > BLOOM_COVER_LUM {
+            cover += 1;
+        }
+        let mut c = 0usize;
+        while c < 3 {
+            h_sum[c] += h[c];
+            c += 1;
+        }
+        i += 3;
+    }
+    BloomStats {
+        scatter_mean_lum: s_sum / n,
+        scatter_max_lum: s_max,
+        bright_px: bright,
+        mean_halo: [h_sum[0] / n, h_sum[1] / n, h_sum[2] / n],
+        halo_max_lum: h_max,
+        halo_coverage_px: cover,
+    }
+}
+
+/// Max per-channel |a-b| over two halo images
+/// (GPU readback vs CPU reference); length mismatch
+/// returns infinity so the caller's bound fails loud.
+pub fn halo_max_diff(a: &Vec<f32>, b: &Vec<f32>) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    let mut worst = 0.0f32;
+    let mut i = 0usize;
+    while i < a.len() {
+        let d = (a[i] - b[i]).abs();
+        if d > worst {
+            worst = d;
+        }
+        i += 1;
+    }
+    worst
+}
+
+/// Same tonemap curve as the resolve evidence path
+/// (scene/exec tonemap_byte), applied to hdr + halo.
+pub fn tonemap_byte(c: f32) -> u8 {
+    let x = c.max(0.0);
+    let y = (x / (x + 0.55)).sqrt();
+    (y.max(0.0).min(1.0) * 255.0 + 0.5) as u8
+}
+
+/// Visibility audit of the composite vs pre-bloom:
+/// (mean composited byte RGB, mean per-channel byte
+/// delta, pixels with any channel delta > 3 bytes).
+pub fn composite_byte_stats(
+    hdr: &Vec<f32>,
+    halo: &Vec<f32>,
+) -> ([f32; 3], f32, u64) {
+    let n = (hdr.len() / 3).max(1) as f32;
+    let mut sum = [0u64; 3];
+    let mut delta_sum = 0u64;
+    let mut changed = 0u64;
+    let mut i = 0usize;
+    while i + 2 < hdr.len() && i + 2 < halo.len() {
+        let mut any = false;
+        let mut c = 0usize;
+        while c < 3 {
+            let before = tonemap_byte(hdr[i + c]) as i32;
+            let after = tonemap_byte(hdr[i + c] + halo[i + c]) as i32;
+            sum[c] += after as u64;
+            delta_sum += (after - before).unsigned_abs() as u64;
+            if (after - before).abs() > 3 {
+                any = true;
+            }
+            c += 1;
+        }
+        if any {
+            changed += 1;
+        }
+        i += 3;
+    }
+    (
+        [sum[0] as f32 / n, sum[1] as f32 / n, sum[2] as f32 / n],
+        delta_sum as f32 / (n * 3.0),
+        changed,
+    )
+}
+
+/// Bloom-composited RGB8 bytes: tonemap(hdr + halo).
+pub fn composite_bytes(
+    hdr: &Vec<f32>,
+    halo: &Vec<f32>,
+) -> Result<Vec<u8>, &'static str> {
+    if hdr.len() != halo.len() {
+        return Err("bloom composite length mismatch");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < hdr.len() {
+        out.push(tonemap_byte(hdr[i] + halo[i]));
+        i += 1;
+    }
+    Ok(out)
+}
