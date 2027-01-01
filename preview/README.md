@@ -530,14 +530,11 @@ png/playcanvas_volumetric_fog_shafts.png（verify ok
 登记 docs/SIMILARITY.md 非 bevy 节；上游 fog 做法
 分析 docs/PLAYCANVAS_FOG_ANALYSIS.md。
 
-PlayCanvas anti-aliasing（2026-12-31 线6 第4例）：
-examples/playcanvas_anti_aliasing（pbr-house 716 part
-真资产 + playcanvas-cube + pattern 斜纹标牌，2D UI
-排除），本地 bob 854×480 traced spp4 单帧入
-png/playcanvas_anti_aliasing.png（verify ok 766
-parts/3 lights，Extract 等价 ok 831 行）；150 帧交
-Action。bob 不应用 house baseColorTexture（探针全
-灰），gen.ml OCaml JPEG DC 解码采样真贴图逐 part
-均色派生平色（登记偏差）。相似度 86±5（37/24/25，
-未达 90 如实报）登记 docs/SIMILARITY.md 非 bevy 节；
-ambient-occlusion 例 Draco loud blocked 换例。
+PlayCanvas volumetric-fog（2027-01-01 线5 第7例）：
+examples/playcanvas_volumetric_fog（terrain 真 GLB 按材质
+合并 + 12 朵真云 t=0 环姿态 + 橙 pillar，2D UI 排除），
+本地 bob 854×480 traced spp8 单帧入
+png/playcanvas_volumetric_fog.png（verify ok 9 parts/2
+lights，Extract 等价 ok 24 行，traced 注册表 spp8）；
+150 帧交 Action。相似度 86±5 估（35/26/25，低于 90
+如实；天空淡奶油 vs 薰衣草渐变、光束弱于上游）。
