@@ -209,6 +209,21 @@ let () =
        (value "trans_ms_r_rough") (value "trans_ms_t_rough")
        (value "trans_ms_rec_rough") (value "trans_ms_r_graze")
        (value "trans_ms_t_graze"));
+  (* Direct BTDF multiscatter lobe: Simpson
+     integral recovers ~0.305 transmitted share
+     at rough 1 / mu 0.25 (T_ss ~0.649 -> T_total
+     ~0.953), smooth lobe exactly 0, eta^2 exit
+     scale 1/2.25 *)
+  check "btdf ms lobe integral + eta2 scale"
+    (near (value "btdf_ms_integral_rough") 0.3048 0.01
+     && value "btdf_ms_lobe_rough" > 0.
+     && value "btdf_ms_lobe_smooth" = 0.
+     && near (value "eta2_exit_scale") (1. /. 2.25) 0.0001)
+    (Printf.sprintf "integral %.4f lobe %.4f smooth %.4f eta2 %.4f"
+       (value "btdf_ms_integral_rough")
+       (value "btdf_ms_lobe_rough")
+       (value "btdf_ms_lobe_smooth")
+       (value "eta2_exit_scale"));
   (* Clearcoat E attenuation (lut.rt): rough coat
      over white rim albedo above uncoated base and
      passive, E << point Fresnel at rim *)

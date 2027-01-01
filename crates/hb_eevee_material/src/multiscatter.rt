@@ -48,17 +48,39 @@
 // broad, diffuse-like lobe, so transmission.rt
 // samples it at the roughness-1 blur sigma
 // while the single-scatter share keeps its own
-// sigma. Registered limits, not hidden: the
-// split ratio is the hemisphere-average
-// assumption, not a Heitz heightfield walk;
-// direct GGX/BTDF lobes stay single-scatter
-// (only env/backdrop weights recover); volume
-// absorption applies once to the recovered
-// transmitted share, not per bounce; ior still
-// clamps to [1, 2]. bob traced remains sole
-// acceptance; frames build/ only.
+// sigma. The direct back-light BTDF recovers
+// the same deficit through btdf_ms_lobe below
+// (Kulla-Conty form mirrored from the reflected
+// ggx_ms_brdf): f_ms = D(|NoL|)*D(NoV) /
+// (pi*D_avg) * st, whose hemisphere integral
+// over L is exactly D(NoV)*st (own Simpson
+// audit btdf_ms_integral), so the direct
+// transmitted albedo lands on T_total, not the
+// single-scatter T_ss the old ggx_btdf alone
+// integrated to (rough 1, mu 0.25: 0.649 ->
+// 0.953). Eta^2 convention, explicit: ggx_btdf
+// and this lobe are the effective air-to-air
+// BTDF (light in air behind the glass, viewer
+// in air; entry eta^2 radiance gain and exit
+// 1/eta^2 loss cancel, albedo sums to
+// T_total <= 1). A light whose radiance is
+// stated inside the medium must additionally
+// scale by eta2_exit_radiance_scale = 1/ior^2
+// (basic-radiance L/n^2 invariance); applying
+// it to the air-side back light would double-
+// count the exit interface. Registered limits,
+// not hidden: the split ratio is the
+// hemisphere-average assumption, not a Heitz
+// heightfield walk; D(|NoL|) identifies the
+// internal-side masking deficit with the
+// external LUT deficit (internal TIR truth not
+// claimed); thin-slab / stack direct lobes keep
+// their exact forms; volume absorption applies
+// once to the recovered share, not per bounce;
+// ior still clamps to [1, 2]. bob traced
+// remains sole acceptance; frames build/ only.
 
-use crate::bxdf::saturate;
+use crate::bxdf::{dot, ggx_btdf, saturate, PI, Rgb, Vec3};
 use crate::error::{expect, EeveeMaterialResult};
 use crate::transmission_lut::{
     transmission_lut_texels,
@@ -94,6 +116,110 @@ pub fn transmission_rt_ms_albedo(
 ) -> [f32; 2] {
     let s = transmission_rt_ms_split(mu, roughness, ior);
     [s[0] + s[2], s[1] + s[3]]
+}
+
+/// Masked (single-scatter deficit) share
+/// D(mu) = max(0, 1 - R_ss - T_ss) from the LUT.
+pub fn masked_share_t(
+    mu: f32,
+    roughness: f32,
+    ior: f32,
+) -> f32 {
+    let ss = transmission_rt_albedo(mu, roughness, ior);
+    (1.0 - ss[0] - ss[1]).max(0.0)
+}
+
+/// Exit radiance scale for radiance stated
+/// inside a medium of relative IOR `ior` leaving
+/// to air: 1/ior^2 (L/n^2 invariance). Exactly 1
+/// at ior 1; refused (0) for ior <= 0. NOT
+/// applied to air-side lights (see header).
+pub fn eta2_exit_radiance_scale(ior: f32) -> f32 {
+    if ior <= 0.0 {
+        0.0
+    } else {
+        1.0 / (ior * ior)
+    }
+}
+
+/// Direct multiscatter BTDF lobe f_ms (cosine
+/// factor NOT included, ggx_btdf convention):
+/// D(|NoL|)*D(NoV)/(pi*D_avg)*st with
+/// st = T_avg/(R_avg+T_avg), D_avg the cosine-
+/// weighted hemisphere average of D. Integral
+/// over the far hemisphere of f_ms*|NoL| is
+/// D(NoV)*st. Exactly 0 when smooth / ior 1
+/// (D = 0 or D_avg = 0).
+pub fn btdf_ms_lobe(
+    mu_l: f32,
+    mu_v: f32,
+    roughness: f32,
+    ior: f32,
+) -> f32 {
+    let avg = transmission_rt_average(roughness, ior);
+    let d_avg = (1.0 - avg[0] - avg[1]).max(0.0);
+    if d_avg <= 0.0001 {
+        return 0.0;
+    }
+    let st = avg[1] / (avg[0] + avg[1]).max(1e-6);
+    masked_share_t(mu_l, roughness, ior)
+        * masked_share_t(mu_v, roughness, ior)
+        / (PI * d_avg)
+        * st
+}
+
+/// Hemisphere integral of btdf_ms_lobe*|NoL|
+/// over L by own Simpson quadrature in
+/// u = sqrt(mu_l) (64 intervals; integrand
+/// f_ms(mu)*mu*2pi dmu = f_ms(u^2)*4pi u^3 du).
+/// Audit path: must land on D(mu_v)*st.
+pub fn btdf_ms_integral(
+    mu_v: f32,
+    roughness: f32,
+    ior: f32,
+) -> f32 {
+    let mut acc = 0.0f32;
+    let mut i = 0usize;
+    while i <= 64 {
+        let u = i as f32 / 64.0;
+        let wgt = if i == 0 || i == 64 {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        } / 3.0;
+        acc += wgt / 64.0 * 4.0 * PI * u * u * u
+            * btdf_ms_lobe(u * u, mu_v, roughness, ior);
+        i += 1;
+    }
+    acc
+}
+
+/// GGX refraction BTDF with multiscatter
+/// recovery: ggx_btdf single-scatter plus the
+/// tinted btdf_ms_lobe. Wrong-hemisphere inputs
+/// stay exactly 0 (ggx_btdf gate mirrored).
+pub fn ggx_btdf_ms(
+    tint: Rgb,
+    roughness: f32,
+    ior: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let ss = ggx_btdf(tint, roughness, ior, n, l, v);
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0 {
+        return ss;
+    }
+    let lobe = btdf_ms_lobe(-no_l, no_v, roughness, ior);
+    [
+        ss[0] + tint[0] * lobe,
+        ss[1] + tint[1] * lobe,
+        ss[2] + tint[2] * lobe,
+    ]
 }
 
 /// CPU mirror of the GPU split sample: decode
@@ -157,10 +283,8 @@ pub fn transmission_ms_glsl() -> String {
          \x20        (256.0 * t.r + t.g) / 257.0,\n\
          \x20        (256.0 * t.b + t.a) / 257.0);\n\
          }\n\
-         vec4 transmission_rt_ms_split(float mu,\n\
-         \x20    float roughness, float ior) {\n\
-         \x20    vec2 ss = transmission_rt_albedo(mu,\n\
-         \x20        roughness, ior);\n\
+         vec2 trans_avg(float roughness,\n\
+         \x20    float ior) {\n\
          \x20    float w = sqrt(clamp(roughness,\n\
          \x20        0.0, 1.0)) * 8.0;\n\
          \x20    int j0 = min(int(w), 7);\n\
@@ -183,11 +307,34 @@ pub fn transmission_ms_glsl() -> String {
          \x20        * (1.0 - fw)\n\
          \x20        + trans_avg_fetch(j0 + 1, k + 1)\n\
          \x20        * fw) * fk;\n\
+         \x20    return avg;\n\
+         }\n\
+         vec4 transmission_rt_ms_split(float mu,\n\
+         \x20    float roughness, float ior) {\n\
+         \x20    vec2 ss = transmission_rt_albedo(mu,\n\
+         \x20        roughness, ior);\n\
+         \x20    vec2 avg = trans_avg(roughness, ior);\n\
          \x20    float sr = avg.x\n\
          \x20        / max(avg.x + avg.y, 0.000001);\n\
          \x20    float d = max(1.0 - ss.x - ss.y, 0.0);\n\
          \x20    return vec4(ss.x, ss.y, d * sr,\n\
          \x20        d * (1.0 - sr));\n\
+         }\n\
+         float btdf_ms_lobe(float mu_l, float mu_v,\n\
+         \x20    float roughness, float ior) {\n\
+         \x20    vec2 avg = trans_avg(roughness, ior);\n\
+         \x20    float d_avg = max(1.0 - avg.x - avg.y,\n\
+         \x20        0.0);\n\
+         \x20    if (d_avg <= 0.0001) { return 0.0; }\n\
+         \x20    vec2 sl = transmission_rt_albedo(mu_l,\n\
+         \x20        roughness, ior);\n\
+         \x20    vec2 sv = transmission_rt_albedo(mu_v,\n\
+         \x20        roughness, ior);\n\
+         \x20    float st = avg.y\n\
+         \x20        / max(avg.x + avg.y, 0.000001);\n\
+         \x20    return max(1.0 - sl.x - sl.y, 0.0)\n\
+         \x20        * max(1.0 - sv.x - sv.y, 0.0)\n\
+         \x20        / (3.14159265 * d_avg) * st;\n\
          }\n",
     )
 }
@@ -409,9 +556,108 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
     expect(
         tex_max < 0.0001
             && contains(&glsl, "transmission_rt_ms_split")
+            && contains(&glsl, "btdf_ms_lobe")
             && contains(&glsl, "36 + k")
             && !contains(&glsl, "TRANSMISSION_RT_AVG["),
         "multiscatter texture mirror + glsl rows",
+    )?;
+    passed += 1;
+    // Direct BTDF lobe: own Simpson integral
+    // lands on D(mu_v)*st across roughness/mu,
+    // so T_ss + integral = T_total; smooth and
+    // ior-1 lobes exactly 0; symmetric in
+    // mu_l/mu_v; rough-1 mu-0.25 recovers the
+    // ~0.305 transmitted share single-scatter
+    // BTDF alone dropped.
+    let mut lobe_ok = true;
+    let mut worst_int = 0.0f32;
+    let mut b = 1usize;
+    while b <= 4 {
+        let rough = b as f32 / 4.0;
+        let mut a = 0usize;
+        while a <= 4 {
+            let mu = (a as f32 / 4.0) * (a as f32 / 4.0);
+            let s = transmission_rt_ms_split(mu, rough, 1.5);
+            let integ = btdf_ms_integral(mu, rough, 1.5);
+            worst_int = worst_int.max((integ - s[3]).abs());
+            lobe_ok = lobe_ok
+                && close(s[1] + integ, s[1] + s[3], 0.01)
+                && s[1] + integ <= 1.01;
+            a += 1;
+        }
+        b += 1;
+    }
+    expect(
+        lobe_ok
+            && worst_int < 0.01
+            && btdf_ms_lobe(0.5, 0.5, 0.0, 1.5) == 0.0
+            && btdf_ms_lobe(0.5, 0.5, 1.0, 1.0) == 0.0
+            && btdf_ms_integral(0.25, 0.0, 1.5) == 0.0
+            && close(
+                btdf_ms_lobe(0.8, 0.3, 0.7, 1.5),
+                btdf_ms_lobe(0.3, 0.8, 0.7, 1.5),
+                1e-7,
+            )
+            && close(
+                btdf_ms_integral(0.25, 1.0, 1.5),
+                0.3048,
+                0.01,
+            )
+            && btdf_ms_lobe(0.5, 0.25, 1.0, 1.5) > 0.0,
+        "btdf ms lobe integral = D*st, smooth/ior1 zero",
+    )?;
+    passed += 1;
+    // Eta^2 exit scale + wrapper gates: scale
+    // exact at ior 1 / 1.5 / refused <= 0; smooth
+    // head-on total 0.96 in air convention vs
+    // 0.96/2.25 internal; ggx_btdf_ms adds the
+    // lobe only in the transmission hemisphere
+    // and equals ggx_btdf exactly when smooth.
+    let n = [0.0, 0.0, 1.0];
+    let behind = crate::bxdf::normalize([0.3, 0.2, -0.93]);
+    let rough_ms =
+        ggx_btdf_ms([1.0, 1.0, 1.0], 1.0, 1.5, n, behind, n);
+    let rough_ss =
+        ggx_btdf([1.0, 1.0, 1.0], 1.0, 1.5, n, behind, n);
+    expect(
+        eta2_exit_radiance_scale(1.0) == 1.0
+            && close(
+                eta2_exit_radiance_scale(1.5),
+                0.4444444,
+                1e-6,
+            )
+            && eta2_exit_radiance_scale(0.0) == 0.0
+            && eta2_exit_radiance_scale(-1.5) == 0.0
+            && close(
+                transmission_rt_ms_albedo(1.0, 0.0, 1.5)[1]
+                    * eta2_exit_radiance_scale(1.5),
+                0.96 / 2.25,
+                1e-5,
+            )
+            && rough_ms[0] > rough_ss[0]
+            && close(
+                rough_ms[0] - rough_ss[0],
+                btdf_ms_lobe(0.93, 1.0, 1.0, 1.5),
+                0.02,
+            )
+            && ggx_btdf_ms(
+                [1.0, 1.0, 1.0],
+                0.0,
+                1.5,
+                n,
+                behind,
+                n,
+            ) == ggx_btdf(
+                [1.0, 1.0, 1.0],
+                0.0,
+                1.5,
+                n,
+                behind,
+                n,
+            )
+            && ggx_btdf_ms([1.0, 1.0, 1.0], 1.0, 1.5, n, n, n)
+                == [0.0, 0.0, 0.0],
+        "eta2 exit scale + btdf_ms wrapper gates",
     )?;
     passed += 1;
     Ok(passed)
