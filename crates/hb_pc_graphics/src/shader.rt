@@ -1,13 +1,31 @@
 // Shader (shader.js): definition validation + attribute
-// extraction + ready/failed lifecycle. No shader compilation
-// exists behind it yet: a well-formed definition ends in
-// ready=false with compile_blocked=true, never ready=true.
+// extraction + ready/failed lifecycle, wired to the real
+// GLSL subset lowering in hb_pc_spirv (contract door:
+// AssembledShader + ShaderCompileUnit::try_lower, the sole
+// LoweredFromAssembly constructor). compile() lowers every
+// stage of the exact stored source; ready=true only when
+// all stages lowered and validated, and the compiled units
+// stay stored on the Shader so truth_guard() can recompute
+// the claim. Scope, honestly: ready means "this exact
+// source compiled to SPIR-V through the subset frontend",
+// not GPU-executed, not pipeline-linked, not the standard-
+// material frontend (unbuilt), and not full GLSL -- a
+// construct outside the subset is loud blocked naming it
+// (ready=false, compile_blocked=true, failed=false), a
+// source the frontend rejects as invalid is failed=true,
+// and WGSL stays blocked (no frontend). Execution remains
+// hb_gpu's face; bob traced is the sole acceptance truth.
 // GLSL attribute extraction follows ShaderDefinitionUtils
 // .collectAttributes (known names map to semantics, unknown names
 // get ATTR0, ATTR1, ... in declaration order).
 
+use hb_pc_spirv::{
+    source_hash, AssembledShader, AssemblyLanguage,
+    ShaderCompileUnit, ShaderStage, SpirvError,
+};
+
 use crate::constants::{is_semantic, ShaderLanguage};
-use crate::error::{str_of, GraphicsError, GraphicsResult};
+use crate::error::{check, str_of, GraphicsError, GraphicsResult};
 
 #[derive(Drop, Clone, Debug)]
 pub struct ShaderDefinition {
@@ -189,10 +207,24 @@ pub struct Shader {
     pub language: ShaderLanguage,
     pub is_compute: bool,
     pub attributes: Vec<(String, String)>,
+    // Exact definition sources, retained (upstream keeps the
+    // definition) so compile() lowers what was defined and
+    // truth_guard() can pin compiled units to these bytes.
+    pub vshader: String,
+    pub fshader: String,
+    pub cshader: String,
+    pub use_transform_feedback: bool,
+    // Per-stage compiled units from the last compile()
+    // attempt. A partial set (one stage lowered, the other
+    // blocked/failed) is stored as-is: those words are real,
+    // but ready stays false until every stage is present.
+    pub compiled: Vec<ShaderCompileUnit>,
     pub ready: bool,
     pub failed: bool,
-    // Well-formed but uncompiled: the honest end state until a
-    // real backend (hb_gpu SPIR-V face) is wired.
+    // True while compilation has not succeeded because the
+    // source is outside the lowering subset (or WGSL, or
+    // not attempted yet); false once ready, and false when
+    // the source itself failed (failed=true instead).
     pub compile_blocked: bool,
     pub destroyed: bool,
     pub context_lost: bool,
@@ -263,6 +295,12 @@ impl Shader {
             language: definition.language,
             is_compute: is_compute,
             attributes: attributes,
+            vshader: definition.vshader.clone(),
+            fshader: definition.fshader.clone(),
+            cshader: definition.cshader.clone(),
+            use_transform_feedback:
+                definition.use_transform_feedback,
+            compiled: Vec::new(),
             ready: false,
             failed: false,
             compile_blocked: true,
@@ -295,19 +333,192 @@ impl Shader {
         None
     }
 
+    // Stages this definition must compile, in order.
+    // Owned sources so compile() can store units while
+    // iterating (no borrow of self across the push).
+    fn stages(&self) -> Vec<(ShaderStage, String)> {
+        let mut out: Vec<(ShaderStage, String)> = Vec::new();
+        if self.is_compute {
+            out.push((ShaderStage::Compute, self.cshader.clone()));
+        } else {
+            out.push((ShaderStage::Vertex, self.vshader.clone()));
+            out.push((ShaderStage::Fragment, self.fshader.clone()));
+        }
+        out
+    }
+
+    fn source_of(&self, stage: ShaderStage) -> &str {
+        match stage {
+            ShaderStage::Vertex => self.vshader.as_str(),
+            ShaderStage::Fragment => self.fshader.as_str(),
+            ShaderStage::Compute => self.cshader.as_str(),
+        }
+    }
+
+    // Lower every stage through the hb_pc_spirv contract
+    // door. Idempotent once ready (upstream compiles once).
+    // Blocked (outside subset / WGSL / transform feedback)
+    // and failed (invalid source) both propagate loudly
+    // with the stage named; neither flips ready.
     pub fn compile(&mut self) -> GraphicsResult<()> {
         if self.destroyed {
             return Err(GraphicsError::new("Shader used after destroy"));
         }
-        Err(GraphicsError::blocked(
-            "Shader compile (GLSL/WGSL -> SPIR-V face not wired)",
-        ))
+        if self.context_lost {
+            return Err(GraphicsError::new(
+                "Shader compile while context lost (restore first)",
+            ));
+        }
+        if self.ready {
+            return self.truth_guard();
+        }
+        self.compiled.clear();
+        self.failed = false;
+        self.compile_blocked = true;
+        if self.use_transform_feedback {
+            return Err(GraphicsError::blocked(
+                "Shader compile: transform feedback capture \
+                 is not in the SPIR-V lowering subset",
+            ));
+        }
+        let language = if self.language == ShaderLanguage::Wgsl {
+            AssemblyLanguage::Wgsl
+        } else {
+            AssemblyLanguage::Glsl
+        };
+        let stages = self.stages();
+        let mut i = 0;
+        while i < stages.len() {
+            let stage = stages[i].0;
+            let assembled = match AssembledShader::new(
+                format!("{} {}", self.name, stage.name()).as_str(),
+                stage,
+                language,
+                "main",
+                stages[i].1.as_str(),
+            ) {
+                Ok(a) => a,
+                Err(e) => return Err(map_spirv_error(stage, &e)),
+            };
+            let mut unit = ShaderCompileUnit::new(assembled);
+            match unit.try_lower() {
+                Ok(()) => self.compiled.push(unit),
+                Err(e) => {
+                    if !e.blocked {
+                        self.failed = true;
+                        self.compile_blocked = false;
+                    }
+                    return Err(map_spirv_error(stage, &e));
+                }
+            }
+            i += 1;
+        }
+        self.ready = true;
+        self.compile_blocked = false;
+        match self.truth_guard() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Never leave a ready claim the guard rejects.
+                self.ready = false;
+                self.compile_blocked = true;
+                Err(e)
+            }
+        }
+    }
+
+    // Compiled SPIR-V words for one stage, for the hb_gpu
+    // consumption face. None until that stage has lowered;
+    // presence alone is not ready (see truth_guard).
+    pub fn compiled_words(&self, stage: ShaderStage) -> Option<&[u32]> {
+        let mut i = 0;
+        while i < self.compiled.len() {
+            let unit = &self.compiled[i];
+            if unit.assembled.stage == stage {
+                if let Some(module) = &unit.compiled {
+                    return Some(&module.words[..]);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Guard-checked readiness: a forged ready flag is an
+    // error, not a true (contract.rt pattern).
+    pub fn is_ready(&self) -> GraphicsResult<bool> {
+        self.truth_guard()?;
+        Ok(self.ready)
+    }
+
+    // Recompute every invariant from primary data; stored
+    // flags are claims, not facts.
+    pub fn truth_guard(&self) -> GraphicsResult<()> {
+        // Every stored unit must itself be guard-clean and
+        // pinned to the exact stored source of its stage.
+        let mut i = 0;
+        while i < self.compiled.len() {
+            let unit = &self.compiled[i];
+            unit.truth_guard().map_err(|e| {
+                GraphicsError::new(e.message.as_str())
+            })?;
+            check(
+                unit.ready && !unit.compile_blocked && !unit.executed,
+                "truth guard: stored unit not lowered-ready",
+            )?;
+            check(
+                unit.assembled.hash
+                    == source_hash(self.source_of(unit.assembled.stage)),
+                "truth guard: compiled unit not pinned to \
+                 stored source",
+            )?;
+            i += 1;
+        }
+        if self.destroyed || self.context_lost {
+            check(
+                !self.ready,
+                "truth guard: ready while destroyed/context lost",
+            )?;
+        }
+        if self.ready {
+            check(
+                !self.failed && !self.compile_blocked,
+                "truth guard: ready with failed/compile_blocked",
+            )?;
+            let stages = self.stages();
+            check(
+                self.compiled.len() == stages.len(),
+                "truth guard: ready without every stage compiled",
+            )?;
+            let mut s = 0;
+            while s < stages.len() {
+                check(
+                    self.compiled_words(stages[s].0).is_some(),
+                    "truth guard: ready but a stage has no words",
+                )?;
+                s += 1;
+            }
+        } else {
+            check(
+                self.compile_blocked || self.failed,
+                "truth guard: not ready but neither \
+                 compile_blocked nor failed",
+            )?;
+            check(
+                !(self.compile_blocked && self.failed),
+                "truth guard: compile_blocked and failed both set",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn lose_context(&mut self) {
         self.context_lost = true;
         self.ready = false;
         self.failed = false;
+        self.compile_blocked = true;
+        // The compiled program is gone with the context
+        // (upstream loseContext); restore + compile rebuilds.
+        self.compiled.clear();
     }
 
     pub fn restore_context(&mut self) {
@@ -318,5 +529,17 @@ impl Shader {
     pub fn destroy(&mut self) {
         self.destroyed = true;
         self.ready = false;
+        self.compiled.clear();
     }
+}
+
+// Preserve the blocked/failed distinction across the crate
+// boundary, naming the stage that stopped.
+fn map_spirv_error(stage: ShaderStage, e: &SpirvError) -> GraphicsError {
+    let message = format!(
+        "Shader {} stage compile: {}",
+        stage.name(),
+        e.message
+    );
+    GraphicsError { message: message, blocked: e.blocked }
 }

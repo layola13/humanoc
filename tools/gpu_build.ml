@@ -71,11 +71,12 @@ let crates = [
    ["core"; "std"], false);
   (* hb_pc_graphics: lit assembly face (options -> VS/PS
      text) whose assembled program hb_gpu feeds through
-     lowering + the SPIR-V gate (spirv_lit_gate.rt).
-     Core/std only, no extern; same crate tools/build.ml
-     registers for hb_cli. *)
+     lowering + the SPIR-V gate (spirv_lit_gate.rt), and
+     whose Shader.compile() lowers through hb_pc_spirv's
+     contract door (Shader.ready wiring). No extern; same
+     crate tools/build.ml registers for hb_cli. *)
   ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt",
-   ["core"; "std"], false);
+   ["core"; "std"; "hb_pc_spirv"], false);
   ("hb_gpu", "crates/hb_gpu/src/lib.rt",
    ["core"; "std"; "hb_pc_spirv"; "hb_pc_graphics"], false);
   ("hb_gpu_probe", "crates/hb_gpu/src/probe_main.rt",

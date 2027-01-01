@@ -8,11 +8,14 @@
 零 hb 依赖、零 extern；extern 隔离仍只在 hb_gpu）。
 
 **口径：emitter ≠ compiler；子集 frontend ≠ 完整 compiler。**
-GLSL 子集 lowering 已落地（文末线3节）：最简 lit 形态真降
+GLSL 子集 lowering 已落地（文末线3节）：lit 形态真降
 SPIR-V，子集外构造大声 `blocked=true` 并点名；WGSL lowering
-仍未做。`hb_pc_graphics` 的 `Shader.ready=false /
-compile_blocked=true` 不变（lit 全程序未降）。bob traced 仍是
-唯一验收真相，GPU/fastpl 帧永不进 preview/画廊/台账/verify。
+仍未做。**`hb_pc_graphics` 的 `Shader.ready` 已真接本
+lowering（2027-01-01 线8）**：`Shader.compile()` 过
+contract 门，ready 仅限确切子集源码（lit default 变体
+整降 VS580/FS3031），子集外/WGSL 仍 blocked、ready 不
+表示执行/link。bob traced 仍是唯一验收真相，GPU/fastpl
+帧永不进 preview/画廊/台账/verify。
 
 ## 落地内容
 

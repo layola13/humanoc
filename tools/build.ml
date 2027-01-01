@@ -92,7 +92,16 @@ let hb_crates = [
      existing hb_ecs/hb_app (no duplicate ECS), the rest are
      dependency-free core/std per their ledgers *)
   ("hb_pc_core", "crates/hb_pc_core/src/lib.rt", ["core"; "std"]);
-  ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt", ["core"; "std"]);
+  (* SPIR-V emitter + GLSL subset lowering core
+     (docs/PC_SPIRV.md): registered before hb_pc_graphics,
+     whose Shader.compile() lowers through its contract
+     door (Shader.ready wiring); spirv itself is core/std
+     only, no cycle. Subset lowering only: outside-subset
+     GLSL and WGSL stay loud blocked, bob traced sole
+     acceptance *)
+  ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt", ["core"; "std"]);
+  ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"]);
   ("hb_pc_material", "crates/hb_pc_material/src/lib.rt", ["core"; "std"]);
   ("hb_pc_renderer", "crates/hb_pc_renderer/src/lib.rt", ["core"; "std"]);
   ("hb_pc_framework", "crates/hb_pc_framework/src/lib.rt",
@@ -107,11 +116,6 @@ let hb_crates = [
      faces loud blocked, bob traced sole acceptance *)
   ("hb_pc_scene_ext", "crates/hb_pc_scene_ext/src/lib.rt",
    ["core"; "std"]);
-  (* SPIR-V emitter core (playcanvas SPIR-V round line 1,
-     docs/PC_SPIRV.md): module builder/validator/disasm +
-     proof modules loadable by SwiftShader; GLSL/WGSL
-     lowering stays loud blocked, bob traced sole acceptance *)
-  ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt", ["core"; "std"]);
   ("hb_cli", "crates/hb_cli/src/main.rt",
    ["core"; "std"; "hb_ecs"; "hb_math"; "hb_app"; "hb_asset"; "hb_anim";
     "hb_domain"; "hb_plugins_eye"; "hb_plugins_hair"; "hb_plugins_face";

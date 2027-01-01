@@ -16,9 +16,26 @@
 - 唯一后端是 `BackendKind::Null`：校验、记录、不执行。
   `BackendKind::VulkanHbGpu` 构造 device 直接 loud blocked。
 - `draw()` 校验后记录 `DrawRecord { executed: false }`；
-  `submit()` / present / 纹理上传 / shader 编译 / mip 生成
+  `submit()` / present / 纹理上传 / mip 生成
   全部是带 `blocked=true` 的 loud error，绝不冒充成功。
-- `Shader.ready` 恒为 false，`compile_blocked=true`。
+- **shader 编译已真接（2027-01-01 线8）**：本 crate 依赖
+  `hb_pc_spirv`（core/std only、无环），`Shader.compile()`
+  把存下的确切源码逐 stage 过 contract 门
+  （`AssembledShader` + `ShaderCompileUnit::try_lower`，
+  唯一 `LoweredFromAssembly` 构造点）真 lowering +
+  结构校验，编译单元存回 Shader 本体。
+  `Shader.ready=true` **仅**表示「这份确切源码经 GLSL
+  子集前端编译成 SPIR-V」，不表示 GPU 执行、pipeline
+  link 或标准材质前端（未建）；子集外构造 loud blocked
+  点名（`ready=false, compile_blocked=true, failed=false`，
+  已降的 stage 存着但程序不 ready）、无效源码
+  `failed=true`、WGSL/transform-feedback loud blocked。
+  `truth_guard()`/`is_ready()` 从存下源码 hash + 编译单元
+  重算，伪造 ready loud。`device.compile_shader(id)` 同门；
+  注册本身不 ready。`compile_lit_program` 同步真接返回
+  编译好的 Shader（lit default 变体 + caller frontend 整降，
+  VS 580 / FS 3031 words 钉住）；rich/clustered/shadow/
+  refraction 变体仍在点名缺口 loud blocked。
 - buffer `unlock()` 校验 PlayCanvas range 规则并记录
   `UploadRecord { executed: false }`，字节只在 CPU storage。
 - RenderTarget `initialized` 只表示描述符校验通过，不是
@@ -52,10 +69,12 @@ harness（`tools/pc_glsl_probe.ml` 把 harness 生成到
 gitignored 的 `build/pc-glsl-probe/`，仓内无 .c 文件；
 `--vert/--frag` 可喂预处理装配出的真源码）；extern 隔离
 （foreign 声明只许 hb_gpu）使它进不了本 crate；compute
-stage 未探。故 `Shader.ready` 仍恒 false、
-`compile_blocked=true`、BLOCKED_ITEMS 的 shader compilation
-项不离开清单；真接通仍等 SPIR-V emitter 或 glslang 级
-工具决策。探针退出码：0 编译+负向拒绝、3 BLOCKED
+stage 未探。**后续（2027-01-01 线8）**：仓内
+`hb_pc_spirv` 子集前端已真接 `Shader.compile()`（见上
+「定位与诚实口径」），`Shader.ready` 由它背书、范围限
+子集源码；Mesa oracle 仍不背书 ready，BLOCKED_ITEMS 的
+shader 项改为「子集外完整 GLSL / WGSL」继续在册。
+探针退出码：0 编译+负向拒绝、3 BLOCKED
 （cc/Xvfb/Mesa 缺失大声）、1 verdict 不符。bob traced
 仍是唯一验收真相，探针帧/编译结果不进 preview。
 
@@ -70,14 +89,14 @@ stage 未探。故 `Shader.ready` 仍恒 false、
 | `buffer.rt` | vertex-buffer.js / index-buffer.js | CPU storage、lock/unlock range 校验（4 字节对齐、partial 规则、零长 no-op、首传全量标记）、setData 定长、IndexBuffer writeData/readData 小端编解码、lose/restore context、destroy 后 loud |
 | `texture.rt` | texture.js | 构造默认值（4×4 RGBA8、mipmaps 开、min LINEAR_MIPMAP_LINEAR、mag LINEAR、address REPEAT×3、anisotropy 1、compareFunc LESS）、srgb 格式转换、整数格式强制 NEAREST、MSAA 纹理规则（1-or-max samples、单 mip、格式能力）、numLevels 计算、gpu_size 记账、resize、sampler setter dirty 标记 |
 | `render_target.rt` | render-target.js | 附件尺寸一致性、depth/stencil 由 depth buffer 格式推导、samples clamp（1-or-max）、autoResolve/depthResolveMode=MIN、origin/flipY 默认（WebGL top / WebGPU bottom）、mipLevel 尺寸、init 只一次 |
-| `shader.rt` | shader.js / shader-definition-utils.js | 定义校验（compute 与 graphics 互斥、空源码 loud）、GLSL attribute 提取（已知名字→semantic、未知→ATTR0..15、跳过 `#` 行）、label、ready/failed/compile_blocked 生命周期 |
+| `shader.rt` | shader.js / shader-definition-utils.js | 定义校验（compute 与 graphics 互斥、空源码 loud）、GLSL attribute 提取（已知名字→semantic、未知→ATTR0..15、跳过 `#` 行）、label、源码存留 + `compile()` 过 hb_pc_spirv contract 门真 lowering（ready 范围限确切子集源码、子集外 blocked 点名、无效 failed、WGSL/XFB blocked、部分降存单元不 ready、truth_guard 抓伪造、context loss 丢编译产物 restore 重编、compiled_words 供 hb_gpu 消费） |
 | `device.rt` | graphics-device.js | initOptions 默认值、保守 caps、render-state cache（initializeRenderState 默认 CULLFACE_BACK/DepthState() 与 setDrawStates 默认 NOBLEND/NODEPTH/CULLFACE_NONE 两套都转写）、资源注册表 + VRAM 记账、绑定状态、frame 计数、draw 校验+记录、uniform 命名值存储、context lost/restore 全资源传播、destroy |
 | `uniform.rt` | uniform-buffer-format.js / uniform-buffer.js / scope-id.js / scope-space.js / versioned-object.js | UNIFORMTYPE 清单 50 码（GLSL 名/分量数/storage 家族）、UniformFormat（array update type、mat2/mat3 数组 loud）、std140 布局（vec3 按 vec4 对齐、数组 vec4 stride、byteSize 16 对齐）+ packUniforms 排序、UniformBuffer CPU storage typed 写（mat2/mat3 列 padding、bool 存 int32、家族/长度 loud）、ScopeSpace resolve/revision/removeValue、update_from_scope 写 CPU 后 upload loud blocked 计数 |
 | `bind_group.rt` | bind-group-format.js / bind-group.js / view-bind-group-format.js | BindFormat 四类（uniform/storage buffer、texture、storage texture）、visibility 校验、vertex storage 只读规则、multisampled 强制无 sampler + float→unfilterable、substitute white（uSceneDepthMap）/pink、slot 顺序分配（texture+sampler 占 2）、上游 key 形态、BindGroup 赋值/dirty（同值不脏、generation 变化脏、container 变化脏）、scope update 缺纹理 substitute 记录/缺 storage loud、commit 记录 executed=false、view format 排序 + key 缓存 |
 | `shader_chunks.rt` | shader-chunk-collection.js / shader-chunks/*.js / scene/shader-lib/glsl/collections/ | 16 个 built-in collection 清单（4 个 device header + shaderChunksGLSL 159 名 + composeChunksGLSL 10 上游名与本地 composeBloomPS 键 + shadowChunksGLSL 8 名 + areaLightChunksGLSL 2 名 + particleChunksGLSL 41 名 + gsplatChunksGLSL 25 名 + shaderChunksWGSL 162 名 + composeChunksWGSL 10 上游名与本地 composeBloomPS 键 + shadowChunksWGSL 8 名 + areaLightChunksWGSL 2 名 + particleChunksWGSL 41 名 + gsplatChunksWGSL 26 名）、已转写名 get/include 返回真 body、未转写 loud blocked（不返回空串）、自定义 chunk 注册（重复 loud、填未转写 seeded 名允许）、merge_under 优先级（own include 胜）、#include 递归展开吃真 body（cycle/unknown loud；count 形 `"name, COUNT_DEFINE"` 在 expand_includes 入口 loud 指 preprocess）、set_chunk 覆盖安装（上游 Map.set）、preprocess 装配入口（defines code 前置 + 条件求值，seeded 未转写名 loud blocked、缺名 loud unknown）、conditional directive 检测、`transcribed_body`（scene GLSL 名作用域）/ `transcribed_body_in`（collection 作用域）/ `chunk_body_ledger` / `wgsl_chunk_body_ledger` / `device_header_ledger` / `feature_chunk_body_ledger` / `particle_chunk_body_ledger` / `gsplat_chunk_body_ledger` 台账；feature body 只在自身 collection 作用域解析，跨作用域 None loud |
 | `preprocessor.rt` / `preprocessor_eval.rt` | core/preprocessor.js + shader-definition-utils.js getDefinesCode | Preprocessor.run 语义转写：#define/#undef/#ifdef/#ifndef/#if/#elif/#else/#endif/#extension 条件求值、count include（`{i}` 索引替换）、{NAME} 注入 define、整数 define 数组尺寸替换、注释剥离（`://` 保留）、空行折叠、stripDefines/stripUnusedColorAttachments；表达式求值含上游怪癖（define 值字符串比较 `"10" < "2"`、defined()/!defined()、&&/||/括号、数值/布尔字面量、+/- loud）；defines_code（caps + defines 两段） |
 | `runtime_chunks.rt` | scene/shader-lib/programs/lit-shader.js + constants.js primitiveGlslToWgslTypeMap | 运行时生成 chunk：varyings_code（GLSL `varying type name;` / WGSL `varying name: type;` + VARYING_ define，重复/非法名/WGSL 无映射类型 loud）、install_lit_runtime_chunks 把 varyingsVS/varyingsPS/frontendDeclPS/frontendCodePS 以覆盖语义装入 collection（frontend 缺省空串是真 chunk）；litShadowMainPS 非运行时 chunk（shadow feature collection 静态 body，已转写，merge 该 collection 后 shadow pass 可装配、未 merge 时 loud 点名） |
-| `lit_options.rt` / `lit_assembly.rt` | scene/shader-lib/programs/lit-shader.js + scene/constants.js 名表 | lit 程序组装计划面：LitAssemblyOptions（pass/灯/clustered/env/specular/refraction/clearcoat/uv/skin/morph/frontend/用户 chunk override，枚举名 X-macro 表校验 loud）→ plan_lit_program（lighting/reflections/needsNormal 推导、v/f defines、varyings、attributes、litMainVS/PS 静态 #include 闭包有序 chunk 清单 + missing_chunks 点名）→ assemble_lit_program（scene collection + runtime chunk + preprocessor 真装配完整 VS/PS 文本，executed=false/validated=false/compile_blocked=true）；validate_shader_text/compile_lit_program loud blocked（naga/tint/wgpu/glslangValidator/spirv-val/cargo/rustc 2026-12-31 `command -v` 实测全缺失，VALIDATOR_CANDIDATES 登记）；shadow pass 与定向阴影（shadowCascadesPS）因 feature collection body 不在 scene collection 内 loud 点名 |
+| `lit_options.rt` / `lit_assembly.rt` | scene/shader-lib/programs/lit-shader.js + scene/constants.js 名表 | lit 程序组装计划面：LitAssemblyOptions（pass/灯/clustered/env/specular/refraction/clearcoat/uv/skin/morph/frontend/用户 chunk override，枚举名 X-macro 表校验 loud）→ plan_lit_program（lighting/reflections/needsNormal 推导、v/f defines、varyings、attributes、litMainVS/PS 静态 #include 闭包有序 chunk 清单 + missing_chunks 点名）→ assemble_lit_program（scene collection + runtime chunk + preprocessor 真装配完整 VS/PS 文本，executed=false/validated=false/compile_blocked=true 为装配时标志）；compile_lit_program 真接 Shader.compile 返回编译好的 Shader（default 变体整降 ready、WGSL/子集外 loud blocked）；validate_shader_text 外部校验仍 loud blocked（naga/tint/wgpu/glslangValidator/spirv-val/cargo/rustc 2026-12-31 `command -v` 实测全缺失，VALIDATOR_CANDIDATES 登记；仓内结构校验在 lowering 内做，不冒充 spirv-val）；shadow pass 与定向阴影（shadowCascadesPS）因 feature collection body 不在 scene collection 内 loud 点名 |
 | `chunk_bodies_wgsl_common_frag.rt` / `chunk_bodies_wgsl_common_vert.rt` / `chunk_bodies_wgsl_post.rt` | scene/shader-lib/wgsl/chunks/{common,skybox} + render-pass compose + extras bloom wgsl | WGSL 真 body 53 条（common frag 18 + common vert/compute/skybox 15 + tonemapping/compose/bloom 20，含 compose 空钩子 4） |
 | `chunk_bodies_wgsl_lit_*.rt`（lighting_terms/reflection/clustered/lighting/pass） | scene/shader-lib/wgsl/chunks/lit | WGSL lit 真 body 78 条（lighting terms 27 + reflection 20 + clustered 3 与 litUser 空钩子 8 + lighting 5 + pass/vert/uv 15） |
 | `chunk_bodies_wgsl_standard_surface.rt` / `chunk_bodies_wgsl_standard_frontend.rt` / `chunk_bodies_wgsl_internal.rt` | scene/shader-lib/wgsl/chunks/{standard,internal,lightmapper} | WGSL 真 body 42 条（standard surface 26 + standard frontend 5 + internal/lightmapper 11），scene WGSL 台账清零 |
@@ -341,8 +360,9 @@ collection（local/directional/pcss）由他线认领、
   impl 文件夹。
   上层线（scene/renderer/material）需要哪块再按需开小节，
   不预先空壳。
-- `tools/build.ml` 未碰（只 add 本线路径）：协调者登记
-  `hb_pc_graphics` 进构建图时，deps 为 core+std；自测入口
+- 构建图：`hb_pc_graphics` deps 为 core+std+hb_pc_spirv
+  （2027-01-01 线8 Shader.ready 接线，spirv 注册在
+  graphics 之前；`tools/gpu_build.ml` 同步）；自测入口
   `selftest::run_all()`，或独立根 `src/main.rt`。
 
 ## 自测
@@ -353,8 +373,9 @@ collection（local/directional/pcss）由他线认领、
 rattle build --crate-name hb_pc_graphics --unproved \
   --library-crates core,os,global,access,alloc,heap,std \
   <std .rti specs> \
-  hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std
-# => selftest hb_pc_graphics: 325
+  hb_pc_spirv=crates/hb_pc_spirv/src/lib.rt,core,std \
+  hb_pc_graphics=crates/hb_pc_graphics/src/main.rt,core,std,hb_pc_spirv
+# => selftest hb_pc_graphics: 375
 ```
 
 lib 根另以外部 probe crate 引用验证公开面可链接
