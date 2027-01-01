@@ -1,11 +1,14 @@
 // Welcome deferred frame statistics + evidence writer
 // (eevee branch line 7), split from gpu_welcome.rt:
-// coverage / dominance / HiZ checks, composite main
-// color vs combine identity check, bob traced
-// side-by-side quantification (same byte thresholds),
-// evidence PPMs under build/eevee-deferred-welcome*
-// only. bob traced sole acceptance; eevee main-color
-// frame enters no preview/ledger.
+// coverage / dominance / HiZ checks, planar/env layer
+// statistics, 2^3 factorial composite quantification
+// (8 plans off one GBuffer, per-slot
+// deltas + additivity + CPU reconstruction of every
+// factorial main from combined + w*layer readbacks),
+// bob traced side-by-side quantification (same byte
+// thresholds), evidence PPMs under
+// build/eevee-deferred-welcome* only. bob traced sole
+// acceptance; eevee frames enter no preview/ledger.
 
 use hb_eevee_deferred::exec;
 use hb_eevee_deferred::{composite, gbuffer, hiz};
@@ -13,6 +16,61 @@ use hb_eevee_deferred::{composite, gbuffer, hiz};
 use crate::gpu_shaders::{WELCOME_H, WELCOME_W};
 use crate::gpu_welcome::{mip_size, tone_byte};
 use crate::gpu_welcome_scene::WelcomeScene;
+
+// Readback decoders (split from gpu_welcome.rt for
+// the 1000-line file cap; same f16/f32 semantics).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f32;
+    if exp == 0 {
+        sign * (frac / 1024.0) * (2.0f32).powf(-14.0)
+    } else if exp == 31 {
+        if frac == 0.0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        sign * (1.0 + frac / 1024.0) * (2.0f32).powf((exp - 15) as f32)
+    }
+}
+
+pub fn decode_rgba16f(bytes: &[u8], pixels: usize) -> Vec<[f32; 4]> {
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < pixels {
+        let mut px = [0.0f32; 4];
+        let mut c = 0usize;
+        while c < 4 {
+            let off = (i * 4 + c) * 2;
+            let bits = (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8);
+            px[c] = f16_to_f32(bits);
+            c += 1;
+        }
+        out.push(px);
+        i += 1;
+    }
+    out
+}
+
+pub fn decode_r32f(bytes: &[u8], pixels: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i < pixels {
+        let off = i * 4;
+        let bits = (bytes[off] as u32)
+            | ((bytes[off + 1] as u32) << 8)
+            | ((bytes[off + 2] as u32) << 16)
+            | ((bytes[off + 3] as u32) << 24);
+        out.push(f32::from_bits(bits));
+        i += 1;
+    }
+    out
+}
+
+/// Tonemapped byte exactly as exec::ppm_bytes(tonemap)
+/// writes, for byte-mean comparison against bob's PNG.
 
 /// Parse a binary P6 PPM (bob traced still converted
 /// from PNG) into RGB bytes; loud on anything else.
@@ -116,16 +174,33 @@ pub fn stats_and_write(
     scene: &WelcomeScene,
     bob_ppm: Option<&str>,
     device_name: &str,
+    plan: composite::CompositePlan,
     gpu_header: &Vec<[f32; 4]>,
     gpu_albedo: &Vec<[f32; 4]>,
     gpu_normal: &Vec<[f32; 4]>,
     gpu_emissive: &Vec<[f32; 4]>,
     gpu_combined: &Vec<[f32; 4]>,
     gpu_contrib: &Vec<[f32; 4]>,
-    gpu_main: &Vec<[f32; 4]>,
+    gpu_mains: &Vec<Vec<[f32; 4]>>,
+    gpu_mirror_combined: &Vec<[f32; 4]>,
+    gpu_planar: &Vec<[f32; 4]>,
+    gpu_env: &Vec<[f32; 4]>,
+    gpu_bloom_bright: &Vec<[f32; 4]>,
+    gpu_bloom: &Vec<[f32; 4]>,
     gpu_hiz2: &Vec<f32>,
     gpu_hiz6: &Vec<f32>,
 ) -> Result<String, String> {
+    // Primary factorial frame selected by the plan.
+    let plans = composite::factorial_plans();
+    let mut primary = 7usize;
+    let mut pi = 0usize;
+    while pi < 8 {
+        if plans[pi] == plan {
+            primary = pi;
+        }
+        pi += 1;
+    }
+    let gpu_main = &gpu_mains[primary];
     let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
     let npix = w * h;
     let mut failures: Vec<String> = Vec::new();
@@ -141,11 +216,27 @@ pub fn stats_and_write(
     let mut lum_sum = 0.0f32;
     let mut max_lum = 0.0f32;
     let mut dominance = [0usize; 3];
-    // Composite identity check: with reserved slots at
-    // weight 0, main color must equal safe-clamped
-    // combined pixel for pixel (f16 roundtrip only).
-    let mut main_diff_max = 0.0f32;
-    let mut main_diff_sum = 0.0f32;
+    // Factorial + layer accumulators. Reconstruction
+    // check: every factorial main must equal
+    // safe(combined + w_planar*planar + w_env*env
+    // + w_bloom*bloom) recomputed on CPU from the
+    // layer readbacks (f16 roundtrip only) -- proof
+    // the composite shader really sampled bindings
+    // 1/2/3 at the nonzero weights, not silent zero.
+    let mut recon_max = [0.0f32; 8];
+    let mut factorial_lum = [0.0f32; 8];
+    let mut planar_lum_sum = 0.0f32;
+    let mut planar_max = 0.0f32;
+    let mut planar_px = 0usize;
+    let mut env_lum_sum = 0.0f32;
+    let mut env_max = 0.0f32;
+    let mut env_px = 0usize;
+    let mut bloom_lum_sum = 0.0f32;
+    let mut bloom_max = 0.0f32;
+    let mut bloom_px = 0usize;
+    let mut bright_lum_sum = 0.0f32;
+    let mut bright_px = 0usize;
+    let mut mirror_lum_sum = 0.0f32;
     let mut combine_lum_sum = 0.0f32;
     let mut seen: Vec<u32> = Vec::new();
     let mut deferred_bytes: Vec<u8> = Vec::new();
@@ -173,17 +264,60 @@ pub fn stats_and_write(
         }
         let comb = gpu_combined[idx];
         combine_lum_sum += 0.2126 * comb[0] + 0.7152 * comb[1] + 0.0722 * comb[2];
-        // The synthesized frame is main color, not the
-        // combine intermediate: all frame stats / bytes /
-        // evidence below read gpu_main.
-        let c = gpu_main[idx];
-        let mut ch = 0usize;
-        while ch < 3 {
-            let d = (c[ch] - comb[ch].max(0.0)).abs();
-            main_diff_max = main_diff_max.max(d);
-            main_diff_sum += d;
-            ch += 1;
+        let pl = gpu_planar[idx];
+        let pl_lum = 0.2126 * pl[0] + 0.7152 * pl[1] + 0.0722 * pl[2];
+        planar_lum_sum += pl_lum;
+        planar_max = planar_max.max(pl_lum);
+        if pl_lum > 0.001 {
+            planar_px += 1;
         }
+        let ev = gpu_env[idx];
+        let ev_lum = 0.2126 * ev[0] + 0.7152 * ev[1] + 0.0722 * ev[2];
+        env_lum_sum += ev_lum;
+        env_max = env_max.max(ev_lum);
+        if ev_lum > 0.001 {
+            env_px += 1;
+        }
+        let bl = gpu_bloom[idx];
+        let bl_lum = 0.2126 * bl[0] + 0.7152 * bl[1] + 0.0722 * bl[2];
+        bloom_lum_sum += bl_lum;
+        bloom_max = bloom_max.max(bl_lum);
+        if bl_lum > 0.001 {
+            bloom_px += 1;
+        }
+        let br = gpu_bloom_bright[idx];
+        let br_lum = 0.2126 * br[0] + 0.7152 * br[1] + 0.0722 * br[2];
+        bright_lum_sum += br_lum;
+        if br_lum > 0.001 {
+            bright_px += 1;
+        }
+        let mc = gpu_mirror_combined[idx];
+        mirror_lum_sum += 0.2126 * mc[0] + 0.7152 * mc[1] + 0.0722 * mc[2];
+        let mut fi = 0usize;
+        while fi < 8 {
+            let m = gpu_mains[fi][idx];
+            factorial_lum[fi] +=
+                0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+            let expect = composite::composite_pixel(
+                [comb[0], comb[1], comb[2]],
+                [pl[0], pl[1], pl[2]],
+                [ev[0], ev[1], ev[2]],
+                [bl[0], bl[1], bl[2]],
+                plans[fi],
+            )
+            .unwrap_or([1.0, 0.0, 1.0]);
+            let mut ch = 0usize;
+            while ch < 3 {
+                let d = (m[ch] - expect[ch]).abs();
+                recon_max[fi] = recon_max[fi].max(d);
+                ch += 1;
+            }
+            fi += 1;
+        }
+        // The synthesized frame is the primary main
+        // color, not the combine intermediate: frame
+        // stats / bytes / evidence below read gpu_main.
+        let c = gpu_main[idx];
         let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
         lum_sum += lum;
         max_lum = max_lum.max(lum);
@@ -211,13 +345,86 @@ pub fn stats_and_write(
         format!("welcome coverage {:.4}", coverage),
     );
     check(mean_lum > 0.01, format!("welcome mean lum {:.4}", mean_lum));
+    // Producer layers really produced + consumed.
+    let mut fmean = [0.0f32; 8];
+    let mut fi = 0usize;
+    while fi < 8 {
+        fmean[fi] = factorial_lum[fi] / npix as f32;
+        fi += 1;
+    }
+    let planar_mean = planar_lum_sum / npix as f32;
+    let env_mean = env_lum_sum / npix as f32;
+    let bloom_mean = bloom_lum_sum / npix as f32;
+    let bright_mean = bright_lum_sum / npix as f32;
+    let mirror_mean = mirror_lum_sum / npix as f32;
     check(
-        main_diff_max <= 0.001,
+        planar_px > 1000 && planar_mean > 0.0005,
         format!(
-            "composite main vs combined max diff {:.6} (slots weight 0, must be identity)",
-            main_diff_max
+            "planar layer px={} mean_lum={:.6} (mirrored GLB reflection)",
+            planar_px, planar_mean
         ),
     );
+    check(
+        env_px > 1000 && env_mean > 0.0005,
+        format!(
+            "env layer px={} mean_lum={:.6} (analytic studio IBL)",
+            env_px, env_mean
+        ),
+    );
+    check(
+        bloom_px > 1000 && bloom_mean > 0.0005 && bright_px > 100,
+        format!(
+            "bloom layer px={} mean_lum={:.6} bright px={} mean={:.6} \
+             (threshold+blur)",
+            bloom_px, bloom_mean, bright_px, bright_mean
+        ),
+    );
+    // Blur spreads energy: bloom layer covers more
+    // pixels than the bright-pass source.
+    check(
+        bloom_px > bright_px,
+        format!(
+            "bloom blur spread px {} <= bright px {}",
+            bloom_px, bright_px
+        ),
+    );
+    check(
+        mirror_mean > 0.01,
+        format!("mirror combined mean_lum {:.4}", mirror_mean),
+    );
+    check(
+        fmean[1] > fmean[0] && fmean[2] > fmean[0] && fmean[4] > fmean[0]
+            && fmean[3] > fmean[1] && fmean[3] > fmean[2]
+            && fmean[7] > fmean[3] && fmean[7] > fmean[5]
+            && fmean[7] > fmean[6],
+        format!(
+            "factorial ordering none={:.4} planar={:.4} env={:.4} \
+             bloom={:.4} all={:.4}",
+            fmean[0], fmean[1], fmean[2], fmean[4], fmean[7]
+        ),
+    );
+    // Additivity: all - none == sum of single-slot
+    // deltas up to f16 rounding (interaction ~0,
+    // slots are independent additive layers).
+    let interaction =
+        fmean[7] - fmean[1] - fmean[2] - fmean[4] + 2.0 * fmean[0];
+    check(
+        interaction.abs() < 0.002,
+        format!("factorial interaction {:.6}", interaction),
+    );
+    let mut fi = 0usize;
+    while fi < 8 {
+        check(
+            recon_max[fi] <= 0.01,
+            format!(
+                "composite[{}] reconstruction max diff {:.6} \
+                 (combined + w*layer readbacks)",
+                plans[fi].label(),
+                recon_max[fi]
+            ),
+        );
+        fi += 1;
+    }
     check(seen.len() > 100, format!("distinct colors {}", seen.len()));
     check(
         emissive_px > 100,
@@ -250,6 +457,26 @@ pub fn stats_and_write(
     let hiz6_max = gpu_hiz6.iter().fold(0.0f32, |a, b| a.max(*b));
 
     let deferred_byte = byte_stats(&deferred_bytes[..], npix);
+    // Factorial byte means (same Reinhard+gamma byte
+    // mapping as the bob comparison) + 4x2 evidence
+    // image in factorial order.
+    let mut factorial_byte = [0.0f32; 8];
+    let mut factorial_rgb = [[0.0f32; 3]; 8];
+    let mut factorial_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut fi = 0usize;
+    while fi < 8 {
+        let mut bytes: Vec<u8> = Vec::new();
+        for c in &gpu_mains[fi] {
+            bytes.push(tone_byte(c[0]));
+            bytes.push(tone_byte(c[1]));
+            bytes.push(tone_byte(c[2]));
+        }
+        let bs = byte_stats(&bytes[..], npix);
+        factorial_byte[fi] = bs.mean_lum;
+        factorial_rgb[fi] = bs.mean_rgb;
+        factorial_bytes.push(bytes);
+        fi += 1;
+    }
 
     // Evidence images (build/eevee-deferred-welcome*).
     std::fs::create_dir_all(out_dir)
@@ -281,7 +508,21 @@ pub fn stats_and_write(
         gpu_header.iter().map(|c| [1.0 - c[3]; 3]).collect();
     let (mip2_w, mip2_h) = mip_size(2);
     let hiz_img: Vec<[f32; 3]> = gpu_hiz2.iter().map(|d| [1.0 - *d; 3]).collect();
-    let files: [(&str, &Vec<[f32; 3]>, usize, usize, bool); 5] = [
+    let planar_img: Vec<[f32; 3]> =
+        gpu_planar.iter().map(|c| [c[0], c[1], c[2]]).collect();
+    let env_img: Vec<[f32; 3]> =
+        gpu_env.iter().map(|c| [c[0], c[1], c[2]]).collect();
+    let mirror_img: Vec<[f32; 3]> = gpu_mirror_combined
+        .iter()
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let bloom_img: Vec<[f32; 3]> =
+        gpu_bloom.iter().map(|c| [c[0], c[1], c[2]]).collect();
+    let bright_img: Vec<[f32; 3]> = gpu_bloom_bright
+        .iter()
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let files: [(&str, &Vec<[f32; 3]>, usize, usize, bool); 10] = [
         ("eevee-deferred-welcome.ppm", &combined_img, w, h, true),
         ("eevee-deferred-welcome-albedo.ppm", &albedo_img, w, h, false),
         ("eevee-deferred-welcome-normal.ppm", &normal_img, w, h, false),
@@ -293,12 +534,36 @@ pub fn stats_and_write(
             mip2_h as usize,
             false,
         ),
+        ("eevee-deferred-welcome-planar.ppm", &planar_img, w, h, true),
+        ("eevee-deferred-welcome-env.ppm", &env_img, w, h, true),
+        ("eevee-deferred-welcome-mirror.ppm", &mirror_img, w, h, true),
+        ("eevee-deferred-welcome-bloom.ppm", &bloom_img, w, h, true),
+        ("eevee-deferred-welcome-bloom-bright.ppm", &bright_img, w, h, true),
     ];
     for (name, img, iw, ih, tonemap) in files {
         let path = format!("{}/{}", out_dir, name);
         std::fs::write(path.as_str(), exec::ppm_bytes(img, iw, ih, tonemap).as_slice())
             .map_err(|_| format!("write {} failed", path))?;
     }
+    // Factorial 4x2 in plan order: top none/planar/
+    // env/both, bottom bloom/planar+bloom/env+bloom/all.
+    let mut quad: Vec<u8> = format!("P6\n{} {}\n255\n", w * 4, h * 2).into_bytes();
+    let mut y = 0usize;
+    while y < h * 2 {
+        let base = if y < h { 0usize } else { 4usize };
+        let row = (y % h) * w * 3;
+        let mut col = 0usize;
+        while col < 4 {
+            quad.extend_from_slice(
+                &factorial_bytes[base + col][row..row + w * 3],
+            );
+            col += 1;
+        }
+        y += 1;
+    }
+    let quad_path = format!("{}/eevee-deferred-welcome-factorial.ppm", out_dir);
+    std::fs::write(quad_path.as_str(), quad.as_slice())
+        .map_err(|_| format!("write {} failed", quad_path))?;
 
     // Bob traced side-by-side quantification (optional
     // input; absence is reported, never faked).
@@ -355,21 +620,73 @@ pub fn stats_and_write(
     }
 
     let report = format!(
-        "eevee-deferred-welcome device={} {}x{} parts={} tris={} yaw={:.0} {}\n\
+        "eevee-deferred-welcome device={} {}x{} parts={} tris={} mirror_tris={} yaw={:.0} {} plan={}\n\
          coverage header={:.4} ({}/{}) bad_header={} emissive_px={}\n\
          combine mean_lum_linear={:.4} dominance=[{:.3},{:.3},{:.3}]\n\
-         composite main-color mean_lum_linear={:.4} max_lum={:.4} \
-         distinct_colors={} main_vs_combined max_diff={:.6} mean_diff={:.6}\n\
+         mirror combined mean_lum_linear={:.4}\n\
+         planar layer (binding1 w={:.2}): px(lum>0.001)={} ({:.4}) \
+         mean_lum_linear={:.6} max_lum={:.4}\n\
+         env layer (binding2 w={:.2}): px(lum>0.001)={} ({:.4}) \
+         mean_lum_linear={:.6} max_lum={:.4}\n\
+         bloom bright (threshold={:.2} knee={:.2}): px(lum>0.001)={} \
+         ({:.4}) mean_lum_linear={:.6}\n\
+         bloom layer (binding3 w={:.2}, blur H/V): px(lum>0.001)={} \
+         ({:.4}) mean_lum_linear={:.6} max_lum={:.4}\n\
+         factorial mean_lum_linear none={:.4} planar={:.4} ({:+.4}) \
+         env={:.4} ({:+.4}) both={:.4} ({:+.4}) bloom={:.4} ({:+.4}) \
+         planar+bloom={:.4} env+bloom={:.4} all={:.4} ({:+.4}) \
+         interaction={:+.6}\n\
+         factorial byte mean_lum none={:.2} planar={:.2} ({:+.2}) \
+         env={:.2} ({:+.2}) both={:.2} ({:+.2}) bloom={:.2} ({:+.2}) \
+         planar+bloom={:.2} env+bloom={:.2} all={:.2} ({:+.2})\n\
+         factorial byte mean_rgb none=[{:.1},{:.1},{:.1}] \
+         planar=[{:.1},{:.1},{:.1}] env=[{:.1},{:.1},{:.1}] \
+         bloom=[{:.1},{:.1},{:.1}] all=[{:.1},{:.1},{:.1}]\n\
+         composite reconstruction max_diff none={:.6} planar={:.6} \
+         env={:.6} both={:.6} bloom={:.6} planar+bloom={:.6} \
+         env+bloom={:.6} all={:.6} (CPU combined+w*layer vs GPU)\n\
+         composite primary({}) main-color mean_lum_linear={:.4} \
+         max_lum={:.4} distinct_colors={}\n\
          {}\n\
          hiz mips={} front_texels_mip2(z<3.5m)={} occlusion_ok={} mip6_max={:.4}\n\
          {}\n\
-         evidence {}/eevee-deferred-welcome.ppm (main color; +albedo/normal/depth/hiz, stats txt)",
-        device_name, w, h, scene.parts, scene.triangles, scene.yaw_deg,
-        scene.camera_desc,
+         evidence {}/eevee-deferred-welcome.ppm (primary main color; \
+         +planar/env/bloom/bloom-bright/mirror/factorial/albedo/normal/depth/hiz)",
+        device_name, w, h, scene.parts, scene.triangles,
+        scene.mirror_triangles, scene.yaw_deg, scene.camera_desc,
+        plan.label(),
         coverage, covered, npix, bad_header, emissive_px,
         combine_lum_sum / npix as f32, dom[0], dom[1], dom[2],
-        mean_lum, max_lum, seen.len(), main_diff_max,
-        main_diff_sum / (npix * 3) as f32,
+        mirror_mean,
+        composite::PLANAR_WEIGHT, planar_px,
+        planar_px as f32 / npix as f32, planar_mean, planar_max,
+        composite::ENV_WEIGHT, env_px,
+        env_px as f32 / npix as f32, env_mean, env_max,
+        composite::BLOOM_THRESHOLD, composite::BLOOM_KNEE, bright_px,
+        bright_px as f32 / npix as f32, bright_mean,
+        composite::BLOOM_WEIGHT, bloom_px,
+        bloom_px as f32 / npix as f32, bloom_mean, bloom_max,
+        fmean[0], fmean[1], fmean[1] - fmean[0],
+        fmean[2], fmean[2] - fmean[0],
+        fmean[3], fmean[3] - fmean[0],
+        fmean[4], fmean[4] - fmean[0],
+        fmean[5], fmean[6],
+        fmean[7], fmean[7] - fmean[0], interaction,
+        factorial_byte[0], factorial_byte[1],
+        factorial_byte[1] - factorial_byte[0],
+        factorial_byte[2], factorial_byte[2] - factorial_byte[0],
+        factorial_byte[3], factorial_byte[3] - factorial_byte[0],
+        factorial_byte[4], factorial_byte[4] - factorial_byte[0],
+        factorial_byte[5], factorial_byte[6],
+        factorial_byte[7], factorial_byte[7] - factorial_byte[0],
+        factorial_rgb[0][0], factorial_rgb[0][1], factorial_rgb[0][2],
+        factorial_rgb[1][0], factorial_rgb[1][1], factorial_rgb[1][2],
+        factorial_rgb[2][0], factorial_rgb[2][1], factorial_rgb[2][2],
+        factorial_rgb[4][0], factorial_rgb[4][1], factorial_rgb[4][2],
+        factorial_rgb[7][0], factorial_rgb[7][1], factorial_rgb[7][2],
+        recon_max[0], recon_max[1], recon_max[2], recon_max[3],
+        recon_max[4], recon_max[5], recon_max[6], recon_max[7],
+        plan.label(), mean_lum, max_lum, seen.len(),
         composite::slot_status(),
         hiz::HIZ_MIP_COUNT, front2, occlusion_ok, hiz6_max,
         bob_report,

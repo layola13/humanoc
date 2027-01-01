@@ -250,10 +250,34 @@ void main() {\n\
 // Same deferred shape as above, constants generated from
 // the welcome Extract (camera fov -> focal, area lights
 // -> point lights in view space, background, fog) by
-// gpu_welcome.rt; GBuffer gains a 5th MRT attachment
+// gpu_welcome_scene; GBuffer gains a 5th MRT attachment
 // (packed emissive closure colour, logo/sparkle/softbox
-// glow) sampled as binding 4 in combine. Own GLSL, no
-// upstream text. bob traced sole acceptance.
+// glow) sampled as binding 4 in combine. Reflection
+// producers (composite bindings 1/2, connected):
+//   planar layer: mirrored-GLB scene (geometry reflected
+//     about the floor plane z=0, lights mirrored too)
+//     rendered through its own GBuffer+combine, then a
+//     layer pass masks to the true reflector pixels from
+//     the main GBuffer (world height ~0, normal ~floor
+//     normal) and applies Schlick Fresnel from the spec
+//     closure -- the composite samples that layer at
+//     binding 1, weight 1.0.
+//   env layer: analytic studio environment (Extract
+//     environment=studio:0.25; hemisphere gradient from
+//     the Extract background + the two softbox lobes)
+//     evaluated from the main GBuffer albedo/spec/
+//     normal/roughness -- composite binding 2, w=0.25.
+//     This is NOT an envAtlas texture sample (that asset
+//     stays blocked, docs); it is a real per-pixel IBL
+//     evaluation over GBuffer data, labelled analytic.
+//   bloom layer: threshold bright-pass over combined
+//     HDR + separable Gaussian blur (H then V, 13 taps
+//     each, radius 12px) -- composite binding 3,
+//     w=0.35 (Extract bloom intensity).
+// Composite is lowered in 8 factorial variants (2^3
+// planar/env/bloom) so one GBuffer yields measured
+// per-slot contributions. Own GLSL, no upstream text.
+// bob traced sole acceptance.
 pub const WELCOME_W: u32 = 854;
 pub const WELCOME_H: u32 = 480;
 
@@ -267,6 +291,20 @@ pub struct WelcomeParams {
     pub light_pos: [[f32; 3]; 3], // view space
     pub light_color: [[f32; 3]; 3],
     pub light_intensity: [f32; 3],
+    // Planar mirror pass: area lights reflected about
+    // the floor plane (world z -> -z), view space.
+    pub mirror_light_pos: [[f32; 3]; 3],
+    // Camera basis for view->world reconstruction in
+    // the reflection layer shaders (floor mask, env
+    // direction): world = eye + right*x + up*y + fwd*z.
+    pub eye: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub fwd: [f32; 3],
+    // Analytic studio env softbox lobes: world unit
+    // directions toward the two softboxes + colours.
+    pub env_lobe_dir: [[f32; 3]; 2],
+    pub env_lobe_color: [[f32; 3]; 2],
 }
 
 #[derive(Drop)]
@@ -277,7 +315,15 @@ pub struct WelcomeWords {
     pub hiz_seed_fs: Vec<u32>,
     pub hiz_down_fs: Vec<u32>,
     pub combine_fs: Vec<u32>,
-    pub composite_fs: Vec<u32>,
+    pub combine_mirror_fs: Vec<u32>,
+    pub planar_fs: Vec<u32>,
+    pub env_fs: Vec<u32>,
+    pub bloom_bright_fs: Vec<u32>,
+    pub bloom_blur_h_fs: Vec<u32>,
+    pub bloom_blur_v_fs: Vec<u32>,
+    // Factorial composite variants in
+    // composite::factorial_plans() order.
+    pub composite_fs: [Vec<u32>; 8],
 }
 
 fn f6(v: f32) -> String {
@@ -287,107 +333,22 @@ fn v3(v: [f32; 3]) -> String {
     format!("vec3({}, {}, {})", f6(v[0]), f6(v[1]), f6(v[2]))
 }
 
-pub fn lower_welcome(
-    p: &WelcomeParams,
-    plan: CompositePlan,
-) -> Result<WelcomeWords, String> {
-    // Loud gate before any shader exists: a requested
-    // planar/env/bloom slot with no producer connected
-    // fails here, never as a silent zero-weight frame.
-    let weights = composite::slot_weights(plan).map_err(|e| String::from(e))?;
-    let vs = format!(
-        "layout(location = 0) in vec3 aPos;\n\
-         layout(location = 1) in vec3 aNormal;\n\
-         layout(location = 2) in vec3 aAlbedo;\n\
-         layout(location = 3) in vec3 aSpec;\n\
-         layout(location = 4) in float aRough;\n\
-         layout(location = 5) in vec3 aEmissive;\n\
-         layout(location = 0) out vec3 vPos;\n\
-         layout(location = 1) out vec3 vNormal;\n\
-         layout(location = 2) out vec3 vAlbedo;\n\
-         layout(location = 3) out vec3 vSpec;\n\
-         layout(location = 4) out float vRough;\n\
-         layout(location = 5) out vec3 vEmissive;\n\
-         void main() {{\n\
-         vPos = aPos;\n\
-         vNormal = aNormal;\n\
-         vAlbedo = aAlbedo;\n\
-         vSpec = aSpec;\n\
-         vRough = aRough;\n\
-         vEmissive = aEmissive;\n\
-         gl_Position = vec4(2.0 * {focal} * aPos.x / 854.0,\n\
-         -2.0 * {focal} * aPos.y / 480.0,\n\
-         aPos.z * {za} - {zb}, aPos.z);\n\
-         }}\n",
-        // Linear homogeneous clip z (Vulkan [0,1] depth):
-        // the 80m floor crosses the near/behind-camera
-        // region, so a clamped depth01 clip z would clip
-        // it away; header depth01 stays the linear map
-        // packed in the fragment shader for HiZ/recon.
-        za = f6(p.far / (p.far - p.near)),
-        zb = f6(p.near * p.far / (p.far - p.near)),
-        focal = f6(p.focal),
-    );
-    let fs = format!(
-        "layout(location = 0) in vec3 vPos;\n\
-         layout(location = 1) in vec3 vNormal;\n\
-         layout(location = 2) in vec3 vAlbedo;\n\
-         layout(location = 3) in vec3 vSpec;\n\
-         layout(location = 4) in float vRough;\n\
-         layout(location = 5) in vec3 vEmissive;\n\
-         layout(location = 0) out vec4 oHeader;\n\
-         layout(location = 1) out vec4 oAlbedo;\n\
-         layout(location = 2) out vec4 oSpec;\n\
-         layout(location = 3) out vec4 oNormal;\n\
-         layout(location = 4) out vec4 oEmissive;\n\
-         vec4 packColor(vec3 c) {{\n\
-         float m = max(c.r, max(c.g, c.b));\n\
-         float e = 0.0;\n\
-         if (m > 1.0) {{ e = 1.0; }}\n\
-         if (m > 2.0) {{ e = 2.0; }}\n\
-         if (m > 4.0) {{ e = 3.0; }}\n\
-         return vec4(c / exp2(e), e / 3.0);\n\
-         }}\n\
-         vec2 packNormal(vec3 n) {{\n\
-         float manhattan = abs(n.x) + abs(n.y) + abs(n.z);\n\
-         float x = n.x / manhattan;\n\
-         float y = n.y / manhattan;\n\
-         float z = n.z / manhattan;\n\
-         if (z < 0.0) {{\n\
-         float fx = (1.0 - abs(y)) * (x >= 0.0 ? 1.0 : -1.0);\n\
-         float fy = (1.0 - abs(x)) * (y >= 0.0 ? 1.0 : -1.0);\n\
-         x = fx;\n\
-         y = fy;\n\
-         }}\n\
-         return vec2(x * 0.5 + 0.5, y * 0.5 + 0.5);\n\
-         }}\n\
-         void main() {{\n\
-         vec3 n = normalize(vNormal);\n\
-         if (dot(n, vPos) > 0.0) {{ n = -n; }}\n\
-         float rough = round(clamp(vRough, 0.0, 1.0) * 1023.0) / 1023.0;\n\
-         float d01 = clamp((vPos.z - {near}) / {span}, 0.0, 1.0);\n\
-         oHeader = vec4(33.0, 0.0, rough, d01);\n\
-         oAlbedo = packColor(vAlbedo);\n\
-         oSpec = packColor(vSpec);\n\
-         oNormal = vec4(packNormal(n), 0.0, 1.0);\n\
-         oEmissive = packColor(vEmissive);\n\
-         }}\n",
-        near = f6(p.near),
-        span = f6(p.far - p.near),
-    );
+/// Lighting+combine GLSL for one light placement set
+/// (main scene or floor-mirrored scene).
+fn welcome_combine_src(p: &WelcomeParams, light_pos: &[[f32; 3]; 3]) -> String {
     let mut light_calls = String::new();
     let mut li = 0usize;
     while li < 3 {
         light_calls.push_str(&format!(
             "lightEval(pos, n, view, shininess, {}, {}, {}, diffuseRad, specRad, c{});\n",
-            v3(p.light_pos[li]),
+            v3(light_pos[li]),
             v3(p.light_color[li]),
             f6(p.light_intensity[li]),
             li
         ));
         li += 1;
     }
-    let combine = format!(
+    format!(
         "layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
          layout(set = 0, binding = 1) uniform sampler2D gAlbedo;\n\
          layout(set = 0, binding = 2) uniform sampler2D gSpec;\n\
@@ -470,18 +431,213 @@ pub fn lower_welcome(
         focal = f6(p.focal),
         fog = f6(p.fog),
         lights = light_calls,
-    );
-    // Full-frame composite -> main color: combined HDR
-    // (binding 0) plus the reserved planar/env/bloom
-    // slots (bindings 1/2/3, composite.rs contract).
-    // All four descriptors are really sampled so the
-    // interface path is exercised end to end; reserved
-    // weights come from composite::slot_weights (0
-    // until a producer connects, requesting one already
-    // failed loud above), so main color is exactly the
-    // safe-clamped combined frame today -- verified
-    // pixel-wise against the combine readback.
-    let composite_src = format!(
+    )
+}
+
+/// Shared GBuffer unpack/reconstruct prelude for the
+/// reflection layer shaders (header binding 0, normal
+/// binding 1; caller adds its own bindings after).
+fn layer_prelude(p: &WelcomeParams) -> String {
+    format!(
+        "vec3 unpackColor(vec4 p) {{ return p.rgb * exp2(p.a * 3.0); }}\n\
+         vec3 unpackNormal(vec2 p) {{\n\
+         float x = p.x * 2.0 - 1.0;\n\
+         float y = p.y * 2.0 - 1.0;\n\
+         vec3 v = vec3(x, y, 1.0 - abs(x) - abs(y));\n\
+         float t = max(-v.z, 0.0);\n\
+         v.x += v.x >= 0.0 ? -t : t;\n\
+         v.y += v.y >= 0.0 ? -t : t;\n\
+         return normalize(v);\n\
+         }}\n\
+         vec3 viewPos(vec4 header) {{\n\
+         float z = {near} + header.a * {span};\n\
+         return vec3((gl_FragCoord.x - 427.0) / {focal} * z,\n\
+         -(gl_FragCoord.y - 240.0) / {focal} * z, z);\n\
+         }}\n\
+         vec3 toWorldDir(vec3 d) {{\n\
+         return {right} * d.x + {up} * d.y + {fwd} * d.z;\n\
+         }}\n",
+        near = f6(p.near),
+        span = f6(p.far - p.near),
+        focal = f6(p.focal),
+        right = v3(p.right),
+        up = v3(p.up),
+        fwd = v3(p.fwd),
+    )
+}
+
+/// Planar reflection layer: mirrored-scene combined
+/// radiance (binding 3) masked to true reflector
+/// pixels of the main GBuffer (world height ~ floor
+/// plane z=0 AND normal ~ floor normal, both from
+/// header depth + packed normal) times Schlick
+/// Fresnel from the spec closure (binding 2).
+/// Non-reflector pixels are exactly 0.
+fn planar_layer_src(p: &WelcomeParams) -> String {
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
+         layout(set = 0, binding = 1) uniform sampler2D gNormal;\n\
+         layout(set = 0, binding = 2) uniform sampler2D gSpec;\n\
+         layout(set = 0, binding = 3) uniform sampler2D mirrorTex;\n\
+         layout(location = 0) out vec4 oLayer;\n\
+         {prelude}\
+         void main() {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         vec4 header = texelFetch(gHeader, p, 0);\n\
+         if (header.r < 0.5) {{ oLayer = vec4(0.0, 0.0, 0.0, 1.0); return; }}\n\
+         vec3 pos = viewPos(header);\n\
+         vec3 n = unpackNormal(texelFetch(gNormal, p, 0).rg);\n\
+         float worldZ = {eye_z} + {right_z} * pos.x\n\
+         + {up_z} * pos.y + {fwd_z} * pos.z;\n\
+         vec3 floorN = vec3({right_z}, {up_z}, {fwd_z});\n\
+         float planeMask = 1.0 - smoothstep(0.01, 0.06, abs(worldZ));\n\
+         float normalMask = smoothstep(0.85, 0.98, dot(n, floorN));\n\
+         float mask = planeMask * normalMask;\n\
+         if (mask <= 0.0) {{ oLayer = vec4(0.0, 0.0, 0.0, 1.0); return; }}\n\
+         vec3 f0 = unpackColor(texelFetch(gSpec, p, 0));\n\
+         vec3 view = normalize(-pos);\n\
+         float cosT = clamp(dot(view, n), 0.0, 1.0);\n\
+         float m = pow(1.0 - cosT, 5.0);\n\
+         vec3 fres = f0 + (vec3(1.0, 1.0, 1.0) - f0) * m;\n\
+         vec3 mirrored = texelFetch(mirrorTex, p, 0).rgb;\n\
+         oLayer = vec4(mirrored * fres * mask, 1.0);\n\
+         }}\n",
+        prelude = layer_prelude(p),
+        eye_z = f6(p.eye[2]),
+        right_z = f6(p.right[2]),
+        up_z = f6(p.up[2]),
+        fwd_z = f6(p.fwd[2]),
+    )
+}
+
+/// Env IBL layer: analytic studio environment over
+/// the main GBuffer. Irradiance (hemisphere gradient
+/// from Extract background + softbox lobes, broad)
+/// through albedo + env radiance (gradient + lobes,
+/// roughness-sharpened) through Schlick Fresnel from
+/// the spec closure. Background pixels are exactly 0
+/// (env lights surfaces, not the backdrop).
+fn env_layer_src(p: &WelcomeParams) -> String {
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
+         layout(set = 0, binding = 1) uniform sampler2D gNormal;\n\
+         layout(set = 0, binding = 2) uniform sampler2D gAlbedo;\n\
+         layout(set = 0, binding = 3) uniform sampler2D gSpec;\n\
+         layout(location = 0) out vec4 oLayer;\n\
+         {prelude}\
+         vec3 envGradient(vec3 d) {{\n\
+         float t = d.z * 0.5 + 0.5;\n\
+         vec3 ground = {bg} * 0.55;\n\
+         vec3 sky = {bg} * 1.6 + vec3(0.010, 0.022, 0.026);\n\
+         return mix(ground, sky, t);\n\
+         }}\n\
+         void main() {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         vec4 header = texelFetch(gHeader, p, 0);\n\
+         if (header.r < 0.5) {{ oLayer = vec4(0.0, 0.0, 0.0, 1.0); return; }}\n\
+         vec3 pos = viewPos(header);\n\
+         vec3 n = unpackNormal(texelFetch(gNormal, p, 0).rg);\n\
+         vec3 albedo = unpackColor(texelFetch(gAlbedo, p, 0));\n\
+         vec3 f0 = unpackColor(texelFetch(gSpec, p, 0));\n\
+         float rough = header.b;\n\
+         vec3 view = normalize(-pos);\n\
+         vec3 nw = normalize(toWorldDir(n));\n\
+         vec3 rw = normalize(toWorldDir(reflect(-view, n)));\n\
+         vec3 irr = envGradient(nw);\n\
+         irr += {lobe_c0} * (0.30 * pow(max(dot(nw, {lobe_d0}), 0.0), 4.0));\n\
+         irr += {lobe_c1} * (0.30 * pow(max(dot(nw, {lobe_d1}), 0.0), 4.0));\n\
+         float sharp = 6.0 + 90.0 * (1.0 - rough) * (1.0 - rough);\n\
+         vec3 rad = envGradient(rw);\n\
+         rad += {lobe_c0} * (0.90 * pow(max(dot(rw, {lobe_d0}), 0.0), sharp));\n\
+         rad += {lobe_c1} * (0.90 * pow(max(dot(rw, {lobe_d1}), 0.0), sharp));\n\
+         float cosT = clamp(dot(view, n), 0.0, 1.0);\n\
+         float m = pow(1.0 - cosT, 5.0);\n\
+         vec3 fres = f0 + (vec3(1.0, 1.0, 1.0) - f0) * m;\n\
+         vec3 layer = albedo * irr + rad * fres * (1.0 - 0.5 * rough);\n\
+         oLayer = vec4(max(layer, vec3(0.0, 0.0, 0.0)), 1.0);\n\
+         }}\n",
+        prelude = layer_prelude(p),
+        bg = v3(p.background),
+        lobe_d0 = v3(p.env_lobe_dir[0]),
+        lobe_c0 = v3(p.env_lobe_color[0]),
+        lobe_d1 = v3(p.env_lobe_dir[1]),
+        lobe_c1 = v3(p.env_lobe_color[1]),
+    )
+}
+
+/// Bloom bright-pass: soft-knee threshold on linear
+/// HDR luminance of the combined frame (binding 0),
+/// constants from composite::BLOOM_THRESHOLD/KNEE.
+/// Below threshold-knee output is exactly 0.
+fn bloom_bright_src() -> String {
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D combinedTex;\n\
+         layout(location = 0) out vec4 oBright;\n\
+         void main() {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         vec3 c = texelFetch(combinedTex, p, 0).rgb;\n\
+         float lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;\n\
+         float t = clamp((lum - {lo}) / {span}, 0.0, 1.0);\n\
+         float k = t * t * (3.0 - 2.0 * t);\n\
+         oBright = vec4(c * k, 1.0);\n\
+         }}\n",
+        lo = f6(composite::BLOOM_THRESHOLD - composite::BLOOM_KNEE),
+        span = f6(2.0 * composite::BLOOM_KNEE),
+    )
+}
+
+/// One separable Gaussian blur pass (13 taps, stride
+/// 2px, sigma ~4px, edge clamp) over binding 0.
+/// Run H over the bright-pass, then V over the H
+/// result = the bloom layer sampled at composite
+/// binding 3. Weights are generated here and
+/// normalised, not hand-typed.
+fn bloom_blur_src(horizontal: bool) -> String {
+    let sigma = 4.0f32;
+    let mut taps = String::new();
+    let mut total = 0.0f32;
+    let mut weights: Vec<f32> = Vec::new();
+    let mut i = -6i32;
+    while i <= 6 {
+        let x = (i * 2) as f32;
+        let wgt = (-x * x / (2.0 * sigma * sigma)).exp();
+        weights.push(wgt);
+        total += wgt;
+        i += 1;
+    }
+    let mut i = -6i32;
+    while i <= 6 {
+        let off = i * 2;
+        let (ox, oy) = if horizontal { (off, 0) } else { (0, off) };
+        taps.push_str(&format!(
+            "acc += {} * texelFetch(srcTex, clamp(p + ivec2({}, {}), ivec2(0, 0), last), 0).rgb;\n",
+            f6(weights[(i + 6) as usize] / total),
+            ox,
+            oy
+        ));
+        i += 1;
+    }
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D srcTex;\n\
+         layout(location = 0) out vec4 oBlur;\n\
+         void main() {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         ivec2 last = textureSize(srcTex, 0) - ivec2(1, 1);\n\
+         vec3 acc = vec3(0.0, 0.0, 0.0);\n\
+         {taps}\
+         oBlur = vec4(acc, 1.0);\n\
+         }}\n",
+        taps = taps,
+    )
+}
+
+/// Composite GLSL for one factorial plan: combined
+/// (binding 0) + w_planar * planar layer (binding 1)
+/// + w_env * env layer (binding 2) + w_bloom * bloom
+/// layer (binding 3, threshold+blur producer).
+fn composite_src(plan: CompositePlan) -> Result<String, String> {
+    let w = composite::slot_weights(plan).map_err(|e| String::from(e))?;
+    Ok(format!(
         "layout(set = 0, binding = 0) uniform sampler2D combinedTex;\n\
          layout(set = 0, binding = 1) uniform sampler2D planarTex;\n\
          layout(set = 0, binding = 2) uniform sampler2D envTex;\n\
@@ -495,10 +651,116 @@ pub fn lower_welcome(
          + {wb} * texelFetch(bloomTex, p, 0).rgb;\n\
          oMainColor = vec4(max(main, vec3(0.0, 0.0, 0.0)), 1.0);\n\
          }}\n",
-        wp = f6(weights[0]),
-        we = f6(weights[1]),
-        wb = f6(weights[2]),
+        wp = f6(w[0]),
+        we = f6(w[1]),
+        wb = f6(w[2]),
+    ))
+}
+
+pub fn lower_welcome(
+    p: &WelcomeParams,
+    plan: CompositePlan,
+) -> Result<WelcomeWords, String> {
+    // All three producers (planar/env/bloom) are
+    // connected below at nonzero weights.
+    composite::validate(plan).map_err(|e| String::from(e))?;
+    let vs = format!(
+        "layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec3 aAlbedo;\n\
+         layout(location = 3) in vec3 aSpec;\n\
+         layout(location = 4) in float aRough;\n\
+         layout(location = 5) in vec3 aEmissive;\n\
+         layout(location = 0) out vec3 vPos;\n\
+         layout(location = 1) out vec3 vNormal;\n\
+         layout(location = 2) out vec3 vAlbedo;\n\
+         layout(location = 3) out vec3 vSpec;\n\
+         layout(location = 4) out float vRough;\n\
+         layout(location = 5) out vec3 vEmissive;\n\
+         void main() {{\n\
+         vPos = aPos;\n\
+         vNormal = aNormal;\n\
+         vAlbedo = aAlbedo;\n\
+         vSpec = aSpec;\n\
+         vRough = aRough;\n\
+         vEmissive = aEmissive;\n\
+         gl_Position = vec4(2.0 * {focal} * aPos.x / 854.0,\n\
+         -2.0 * {focal} * aPos.y / 480.0,\n\
+         aPos.z * {za} - {zb}, aPos.z);\n\
+         }}\n",
+        // Linear homogeneous clip z (Vulkan [0,1] depth):
+        // the 80m floor crosses the near/behind-camera
+        // region, so a clamped depth01 clip z would clip
+        // it away; header depth01 stays the linear map
+        // packed in the fragment shader for HiZ/recon.
+        za = f6(p.far / (p.far - p.near)),
+        zb = f6(p.near * p.far / (p.far - p.near)),
+        focal = f6(p.focal),
     );
+    let fs = format!(
+        "layout(location = 0) in vec3 vPos;\n\
+         layout(location = 1) in vec3 vNormal;\n\
+         layout(location = 2) in vec3 vAlbedo;\n\
+         layout(location = 3) in vec3 vSpec;\n\
+         layout(location = 4) in float vRough;\n\
+         layout(location = 5) in vec3 vEmissive;\n\
+         layout(location = 0) out vec4 oHeader;\n\
+         layout(location = 1) out vec4 oAlbedo;\n\
+         layout(location = 2) out vec4 oSpec;\n\
+         layout(location = 3) out vec4 oNormal;\n\
+         layout(location = 4) out vec4 oEmissive;\n\
+         vec4 packColor(vec3 c) {{\n\
+         float m = max(c.r, max(c.g, c.b));\n\
+         float e = 0.0;\n\
+         if (m > 1.0) {{ e = 1.0; }}\n\
+         if (m > 2.0) {{ e = 2.0; }}\n\
+         if (m > 4.0) {{ e = 3.0; }}\n\
+         return vec4(c / exp2(e), e / 3.0);\n\
+         }}\n\
+         vec2 packNormal(vec3 n) {{\n\
+         float manhattan = abs(n.x) + abs(n.y) + abs(n.z);\n\
+         float x = n.x / manhattan;\n\
+         float y = n.y / manhattan;\n\
+         float z = n.z / manhattan;\n\
+         if (z < 0.0) {{\n\
+         float fx = (1.0 - abs(y)) * (x >= 0.0 ? 1.0 : -1.0);\n\
+         float fy = (1.0 - abs(x)) * (y >= 0.0 ? 1.0 : -1.0);\n\
+         x = fx;\n\
+         y = fy;\n\
+         }}\n\
+         return vec2(x * 0.5 + 0.5, y * 0.5 + 0.5);\n\
+         }}\n\
+         void main() {{\n\
+         vec3 n = normalize(vNormal);\n\
+         if (dot(n, vPos) > 0.0) {{ n = -n; }}\n\
+         float rough = round(clamp(vRough, 0.0, 1.0) * 1023.0) / 1023.0;\n\
+         float d01 = clamp((vPos.z - {near}) / {span}, 0.0, 1.0);\n\
+         oHeader = vec4(33.0, 0.0, rough, d01);\n\
+         oAlbedo = packColor(vAlbedo);\n\
+         oSpec = packColor(vSpec);\n\
+         oNormal = vec4(packNormal(n), 0.0, 1.0);\n\
+         oEmissive = packColor(vEmissive);\n\
+         }}\n",
+        near = f6(p.near),
+        span = f6(p.far - p.near),
+    );
+    let combine = welcome_combine_src(p, &p.light_pos);
+    let combine_mirror = welcome_combine_src(p, &p.mirror_light_pos);
+    let plans = composite::factorial_plans();
+    let mut composite_words: [Vec<u32>; 8] = [
+        Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+    ];
+    let mut ci = 0usize;
+    while ci < 8 {
+        let src = composite_src(plans[ci])?;
+        composite_words[ci] = lower(
+            src.as_str(),
+            ShaderStage::Fragment,
+            "welcome composite fs",
+        )?;
+        ci += 1;
+    }
     Ok(WelcomeWords {
         gbuffer_vs: lower(vs.as_str(), ShaderStage::Vertex, "welcome gbuffer vs")?,
         gbuffer_fs: lower(fs.as_str(), ShaderStage::Fragment, "welcome gbuffer fs")?,
@@ -506,10 +768,36 @@ pub fn lower_welcome(
         hiz_seed_fs: lower(HIZ_SEED_FS, ShaderStage::Fragment, "welcome hiz seed fs")?,
         hiz_down_fs: lower(HIZ_DOWN_FS, ShaderStage::Fragment, "welcome hiz down fs")?,
         combine_fs: lower(combine.as_str(), ShaderStage::Fragment, "welcome combine fs")?,
-        composite_fs: lower(
-            composite_src.as_str(),
+        combine_mirror_fs: lower(
+            combine_mirror.as_str(),
             ShaderStage::Fragment,
-            "welcome composite fs",
+            "welcome combine mirror fs",
         )?,
+        planar_fs: lower(
+            planar_layer_src(p).as_str(),
+            ShaderStage::Fragment,
+            "welcome planar layer fs",
+        )?,
+        env_fs: lower(
+            env_layer_src(p).as_str(),
+            ShaderStage::Fragment,
+            "welcome env layer fs",
+        )?,
+        bloom_bright_fs: lower(
+            bloom_bright_src().as_str(),
+            ShaderStage::Fragment,
+            "welcome bloom bright fs",
+        )?,
+        bloom_blur_h_fs: lower(
+            bloom_blur_src(true).as_str(),
+            ShaderStage::Fragment,
+            "welcome bloom blur h fs",
+        )?,
+        bloom_blur_v_fs: lower(
+            bloom_blur_src(false).as_str(),
+            ShaderStage::Fragment,
+            "welcome bloom blur v fs",
+        )?,
+        composite_fs: composite_words,
     })
 }

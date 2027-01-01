@@ -265,3 +265,90 @@ bloom 三生产者未连接（接口已预留、请求 loud）；
 shadow、area 面积积分、gradient 纹理采样、动画
 通道、体积 fog 辉光同上轮登记。eevee 主 color 帧
 只进 build/、不进 preview/台账，bob traced 唯一验收。
+
+## Planar/env/bloom 三槽真接通（线 7，2027-01-01 实测）
+
+上节三槽 weights=0 / 请求 loud BLOCKED 已被本节取代：
+composite binding1/2/3 全部真生产者、真采样、非零权重，
+默认 plan=all，同一 GBuffer 跑 2^3 factorial 八组
+（none/planar/env/both/bloom/planar+bloom/env+bloom/
+all，`build_gpu.ml build <welcome> <bob.ppm> [slot]`
+选主帧，八组恒渲染恒测量）。GPL 一行不抄。
+
+- **Planar（binding1，w=1.0）**：welcome 真 GLB 除 floor
+  反射体外全部部件关于地板平面 z=0 镜像（12824 tris，
+  灯光同步镜像），走自己的 GBuffer MRT + combine
+  （mirror combined mean_lum 线性 0.1987）；planar layer
+  pass 从主 GBuffer 真消费：header depth 重建世界高度
+  ≈0 且 packed normal ≈ 地板法线才算反射像素，spec
+  闭包色作 F0 做 Schlick Fresnel，乘镜像 radiance。
+  layer px(lum>0.001)=263994（64.40%，地板占幅大）、
+  mean 0.033990、max 1.1232；body/softbox 倒影形态与
+  bob traced 对得上（并排图）。
+- **Env（binding2，w=0.25）**：Extract
+  `environment=studio:0.25` 解析校验（值漂移 loud
+  BLOCKED）；analytic studio env（背景半球梯度 + 两
+  softbox lobe）按主 GBuffer albedo/spec/normal/
+  roughness 逐像素求 irradiance + 反射方向 radiance。
+  **不是 envAtlas 纹理采样**（资产仍 blocked，如实
+  标注 analytic）。layer px=330521（=coverage）、
+  mean 0.030153、max 0.2013。
+- **Bloom（binding3，w=0.35）**：Extract `bloom=0.35`
+  解析校验；threshold bright-pass（线性 HDR lum 阈值
+  1.0、soft knee 0.5，logo/softbox emissive 与高光
+  过、漫反射不过）→ separable Gaussian blur H→V
+  （各 13 tap、stride 2px、σ≈4px、边缘 clamp，权重
+  生成归一）。bright px=29145（7.11%）mean 0.156174；
+  blur 后 layer px=47835（11.67%，扩散断言 px 增）、
+  mean 0.156155（能量守恒）、max 3.7493。
+- **真消费断言**：八组 main 逐像素 CPU 重构
+  `safe(combined+1.0·planar+0.25·env+0.35·bloom)`
+  （按 plan 取舍）对 GPU readback，max_diff
+  none 0 / planar 0.000977 / env 0.007645 /
+  bloom 0.007227 / all 0.007156（f16 量级）；factorial
+  可加性 interaction -0.000167。GLSL lowering words：
+  planar 1483、env 1912、bloom bright 425、blur
+  1274/1274、composite 八变体 436..444。
+
+实测（SwiftShader 软件 Vulkan，854×480，coverage
+0.8063 与前轮一致，combine mean_lum 线性 0.2440）：
+
+| plan | 线性 mean_lum | Δ | byte mean_lum | Δbyte |
+|---|---|---|---|---|
+| none | 0.2440 | — | 78.90 | — |
+| planar | 0.2781 | +0.0341 | 88.70 | +9.80 |
+| env | 0.2519 | +0.0079 | 82.86 | +3.96 |
+| both | 0.2857 | +0.0417 | 91.31 | +12.41 |
+| bloom | 0.2987 | +0.0547 | 80.29 | +1.39 |
+| planar+bloom | 0.3326 | +0.0886 | 89.89 | +10.99 |
+| env+bloom | 0.3065 | +0.0625 | 84.18 | +5.28 |
+| all | 0.3404 | +0.0964 | 92.46 | +13.55 |
+
+byte mean_rgb none [77.7,79.6,75.9] / planar
+[88.0,89.3,85.6] / env [81.1,83.5,80.3] / bloom
+[78.9,81.0,77.4] / all [91.2,93.1,89.7]。与 bob
+traced（byte mean_lum 76.58、mean_rgb
+[75.4,78.0,66.3]）对照如实：all 92.46（+15.88，
++20.7%）**过冲**，none 本就 +2.32；差主因平色背景
+（corner [64,74,78] vs bob [46,65,60]，bob 有 fog
+辉光梯度）、远地板掠射 Fresnel→1 的锐利镜像面
+（无 roughness blur）、无 vignette/exposure 链；
+nonbg12 0.4638 vs 0.9171 同因。反射/bloom 形态
+（倒影、logo/softbox 辉光）已真出现，均值未调向
+bob——bob traced 唯一验收，eevee 帧只进 build/
+（welcome/planar/env/bloom/bloom-bright/mirror/
+factorial 4×2/vs-bob PPM + stats），不进
+preview/台账。selftest 45→47（权重/factorial
+可加/层公式含 bloom threshold 已知点/解析负探针）；
+320×180 CPU/GPU 对拍同轮无回归。负向探针：未知槽
+ssao exit 1、坏 ICD exit 3 BLOCKED 无假帧；
+bloom/planar 单开 exit 0。
+
+残余（loud/简化登记）：envAtlas 纹理资产未接
+（analytic env 代，标注不冒充）；planar 无
+roughness blur/mip、镜像 combine 仍点光近似；
+bloom 单级 blur（无 mip 金字塔多级辉光）、阈值
+1.0/knee 0.5 为本面常数非 Extract 声明；
+shadow/area 面积积分/gradient 纹理/动画/vignette/
+exposure 同前登记。SwiftShader 是 CPU Vulkan，
+真 GPU 帧率未验。

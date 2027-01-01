@@ -16,6 +16,8 @@
 // crate must not depend on it. bob traced remains the
 // sole acceptance truth; eevee frames enter no preview.
 
+use hb_eevee_deferred::composite;
+
 use crate::gpu_shaders::WelcomeParams;
 
 pub const WELCOME_NEAR: f32 = 0.5;
@@ -30,6 +32,13 @@ pub const WELCOME_LIGHT_SCALE: f32 = 0.8;
 #[derive(Drop)]
 pub struct WelcomeScene {
     pub verts: Vec<f32>, // 16 f32 per vertex, view space
+    // Planar reflection scene: every part except the
+    // floor reflector itself, reflected about the floor
+    // plane (world z -> -z, normal z flipped), same
+    // 16 f32 layout / view transform. Rendered through
+    // its own GBuffer+combine into the planar layer.
+    pub mirror_verts: Vec<f32>,
+    pub mirror_triangles: usize,
     pub parts: usize,
     pub triangles: usize,
     pub part_report: String,
@@ -267,6 +276,8 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
     let mut lights: Vec<AreaLight> = Vec::new();
     let mut background: Option<[f32; 3]> = None;
     let mut fog: Option<f32> = None;
+    let mut environment: Option<(String, f32)> = None;
+    let mut bloom: Option<f32> = None;
     let mut yaw_deg = 0.0f32;
     let mut parts: Vec<Part> = Vec::new();
     for line in text.lines() {
@@ -372,12 +383,64 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
             if !found {
                 return Err(format!("welcome texture unknown part: {}", line));
             }
+        } else if let Some(rest) = line.strip_prefix("environment=") {
+            // name:intensity -- analytic studio env IBL
+            // (composite binding 2). Only studio at the
+            // composite::ENV_WEIGHT intensity is wired;
+            // anything else is loud BLOCKED below, never
+            // silently approximated at a different scale.
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 2 {
+                return Err(format!("welcome environment line: {}", line));
+            }
+            environment = Some((String::from(f[0]), parse_f32(f[1])?));
+        } else if let Some(rest) = line.strip_prefix("bloom=") {
+            // Bloom intensity -> composite binding 3
+            // weight (threshold+blur producer). Only
+            // composite::BLOOM_WEIGHT is wired; anything
+            // else loud BLOCKED below.
+            bloom = Some(parse_f32(rest)?);
         }
         // Other Extract bookkeeping (schema/rig/bone/clip/
-        // ground/bloom/exposure/environment) is not
-        // consumed by this deferred face; bloom/exposure/
-        // env-atlas are registered blocked in docs, never
-        // silently claimed.
+        // ground/exposure) is not consumed by this
+        // deferred face; exposure/env-atlas texture are
+        // registered blocked in docs, never silently
+        // claimed.
+    }
+    match bloom {
+        Some(v) if (v - composite::BLOOM_WEIGHT).abs() < 1e-6 => {}
+        Some(v) => {
+            return Err(format!(
+                "BLOCKED welcome bloom={} not wired ({} only)",
+                v,
+                composite::BLOOM_WEIGHT
+            ));
+        }
+        None => {
+            return Err(String::from(
+                "BLOCKED welcome Extract: no bloom line for bloom layer",
+            ));
+        }
+    }
+    match &environment {
+        Some((name, intensity))
+            if name == "studio"
+                && (*intensity - composite::ENV_WEIGHT).abs() < 1e-6 => {}
+        Some((name, intensity)) => {
+            return Err(format!(
+                "BLOCKED welcome environment {}:{} not wired \
+                 (analytic studio:{} only)",
+                name,
+                intensity,
+                composite::ENV_WEIGHT
+            ));
+        }
+        None => {
+            return Err(String::from(
+                "BLOCKED welcome Extract: no environment line \
+                 for env IBL layer",
+            ));
+        }
     }
     let (eye, target, fov) = match camera {
         Some(c) => c,
@@ -407,11 +470,23 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
     let yaw = yaw_deg.to_radians();
     let (cy, sy) = (yaw.cos(), yaw.sin());
     let mut verts: Vec<f32> = Vec::new();
+    let mut mirror_verts: Vec<f32> = Vec::new();
+    let mut mirror_triangles = 0usize;
+    let mut floor_parts = 0usize;
     let mut triangles = 0usize;
     let mut part_report = String::new();
     for part in &parts {
         let (positions, normals, indices) = load_glb(dir, part.file.as_str())?;
         triangles += indices.len() / 3;
+        // The floor part is the planar reflector itself:
+        // it is excluded from the mirrored scene (its
+        // reflection is the layer mask, not geometry).
+        let is_floor = part.name == "floor";
+        if is_floor {
+            floor_parts += 1;
+        } else {
+            mirror_triangles += indices.len() / 3;
+        }
         part_report.push_str(&format!(
             "{}:{}tris{} ",
             part.name,
@@ -449,8 +524,28 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
             verts.extend_from_slice(&spec);
             verts.push(part.roughness);
             verts.extend_from_slice(&emissive);
+            if !is_floor {
+                // Reflect about floor plane z=0. Albedo
+                // keeps the unmirrored height ramp (the
+                // gradient is a surface property).
+                let mp = [p[0], p[1], -p[2]];
+                let mn = norm([n[0], n[1], -n[2]]);
+                mirror_verts.extend_from_slice(&to_view(mp));
+                mirror_verts.extend_from_slice(&dir_view(mn));
+                mirror_verts.extend_from_slice(&albedo);
+                mirror_verts.extend_from_slice(&spec);
+                mirror_verts.push(part.roughness);
+                mirror_verts.extend_from_slice(&emissive);
+            }
             t += 1;
         }
+    }
+    if floor_parts != 1 || mirror_triangles == 0 {
+        return Err(format!(
+            "BLOCKED welcome planar reflector: floor parts={} \
+             mirror tris={} (want exactly one floor part)",
+            floor_parts, mirror_triangles
+        ));
     }
     let focal = 240.0 / (fov * 0.5).to_radians().tan();
     let params = WelcomeParams {
@@ -472,9 +567,24 @@ pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
             lights[1].power * WELCOME_LIGHT_SCALE,
             lights[2].power * WELCOME_LIGHT_SCALE,
         ],
+        mirror_light_pos: [
+            to_view([lights[0].pos[0], lights[0].pos[1], -lights[0].pos[2]]),
+            to_view([lights[1].pos[0], lights[1].pos[1], -lights[1].pos[2]]),
+            to_view([lights[2].pos[0], lights[2].pos[1], -lights[2].pos[2]]),
+        ],
+        eye,
+        right,
+        up,
+        fwd,
+        // Studio env lobes toward the two softboxes
+        // (first two area lights), world directions.
+        env_lobe_dir: [norm(lights[0].pos), norm(lights[1].pos)],
+        env_lobe_color: [lights[0].color, lights[1].color],
     };
     Ok(WelcomeScene {
         verts,
+        mirror_verts,
+        mirror_triangles,
         parts: parts.len(),
         triangles,
         part_report,

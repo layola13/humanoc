@@ -3,21 +3,31 @@
 // combine output is NOT the frame; a final composite
 // pass writes the main color attachment
 //   main = safe(combined
-//               + w_planar * planar_reflection
-//               + w_env    * env_atlas_ibl
+//               + w_planar * planar_reflection_layer
+//               + w_env    * env_ibl_layer
 //               + w_bloom  * bloom)
-// Descriptor bindings are reserved now (combined 0,
-// planar 1, env 2, bloom 3) so producers from other
-// lines can connect without reshaping the pass, but no
-// producer is connected yet: requesting any reserved
-// slot is loud Blocked, never a silent zero / black
-// texture pretending to be reflection, IBL or bloom.
-// With no slot requested the composite is the identity
-// on combined (plus safe clamp), which the GPU welcome
-// frame verifies pixel-exact against the combine
-// readback. Own semantics, no upstream (GPL) text;
-// bob traced remains the sole acceptance truth and
-// eevee frames enter no preview/ledger.
+// Descriptor bindings: combined 0, planar 1, env 2,
+// bloom 3. All three producers are CONNECTED in the
+// welcome GPU frame (gpu_welcome.rt): planar is a
+// true mirrored-geometry render of the welcome GLB
+// scene about the floor plane, masked/Fresnel-weighted
+// per pixel from the real GBuffer (header depth ->
+// world height, normal, spec closure); env is an
+// analytic studio environment (Extract
+// environment=studio:0.25 + the two softbox lobes)
+// evaluated per pixel from the real GBuffer (albedo /
+// spec / normal / roughness); bloom is a true
+// threshold bright-pass over the combined HDR frame
+// plus separable Gaussian blur passes (H then V),
+// folded at the Extract bloom intensity (bloom=0.35).
+// All layers are sampled by the composite shader at
+// nonzero weights and the frame runs a 2^3 factorial
+// (none/planar/env/bloom/planar+env/planar+bloom/
+// env+bloom/all) off one GBuffer so each slot's
+// contribution is measured, not asserted.
+// Own semantics, no upstream (GPL) text; bob traced
+// remains the sole acceptance truth and eevee frames
+// enter no preview/ledger.
 
 use crate::combine;
 
@@ -26,9 +36,31 @@ pub const COMPOSITE_BINDING_PLANAR: u32 = 1;
 pub const COMPOSITE_BINDING_ENV: u32 = 2;
 pub const COMPOSITE_BINDING_BLOOM: u32 = 3;
 
-/// Which reserved composite inputs the caller wants
-/// folded into main color. All false = plain deferred
-/// frame (the only connected configuration today).
+/// Planar layer weight when connected: the layer
+/// already carries mask * Schlick Fresnel, so the
+/// composite folds it at 1.0.
+pub const PLANAR_WEIGHT: f32 = 1.0;
+/// Env layer weight when connected: the Extract
+/// environment intensity (environment=studio:0.25 in
+/// playcanvas_welcome.humanoc). The scene loader
+/// verifies the Extract value equals this constant
+/// and fails loud otherwise, so shader weight and
+/// scene declaration cannot drift apart silently.
+pub const ENV_WEIGHT: f32 = 0.25;
+/// Bloom layer weight when connected: the Extract
+/// bloom intensity (bloom=0.35 in
+/// playcanvas_welcome.humanoc), verified by the scene
+/// loader exactly like ENV_WEIGHT.
+pub const BLOOM_WEIGHT: f32 = 0.35;
+/// Bloom bright-pass threshold (linear HDR luminance)
+/// and soft-knee width: emissive logo/softbox and
+/// specular highlights pass, diffuse body/floor do
+/// not. Single source for CPU reference and GLSL.
+pub const BLOOM_THRESHOLD: f32 = 1.0;
+pub const BLOOM_KNEE: f32 = 0.5;
+
+/// Which composite inputs fold into main color.
+/// Default (all) is the full deferred frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct CompositePlan {
     pub planar: bool,
@@ -45,9 +77,27 @@ impl CompositePlan {
         }
     }
 
-    /// Parse one slot name ("planar" / "env" / "bloom" /
-    /// "none"); unknown names are loud Err, never
-    /// silently treated as none.
+    pub fn both() -> CompositePlan {
+        CompositePlan {
+            planar: true,
+            env: true,
+            bloom: false,
+        }
+    }
+
+    pub fn all() -> CompositePlan {
+        CompositePlan {
+            planar: true,
+            env: true,
+            bloom: true,
+        }
+    }
+
+    /// Parse one slot selection ("none" / "planar" /
+    /// "env" / "bloom" / "both" / "planar+env" /
+    /// "planar+bloom" / "env+bloom" / "all");
+    /// unknown names are loud Err, never silently
+    /// treated as none.
     pub fn from_name(name: &str) -> Result<CompositePlan, &'static str> {
         match name {
             "none" => Ok(CompositePlan::none()),
@@ -63,68 +113,181 @@ impl CompositePlan {
                 bloom: true,
                 ..CompositePlan::none()
             }),
-            _ => Err("composite slot name unknown (want none/planar/env/bloom)"),
+            "both" | "planar+env" => Ok(CompositePlan::both()),
+            "planar+bloom" => Ok(CompositePlan {
+                planar: true,
+                env: false,
+                bloom: true,
+            }),
+            "env+bloom" => Ok(CompositePlan {
+                planar: false,
+                env: true,
+                bloom: true,
+            }),
+            "all" => Ok(CompositePlan::all()),
+            _ => Err(
+                "composite slot name unknown \
+                 (want none/planar/env/bloom/both/planar+bloom/env+bloom/all)",
+            ),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match (self.planar, self.env, self.bloom) {
+            (false, false, false) => "none",
+            (true, false, false) => "planar",
+            (false, true, false) => "env",
+            (false, false, true) => "bloom",
+            (true, true, false) => "both",
+            (true, false, true) => "planar+bloom",
+            (false, true, true) => "env+bloom",
+            (true, true, true) => "all",
         }
     }
 }
 
-/// Loud gate: any requested reserved slot fails with a
-/// named Blocked reason until its producer line
-/// connects a real texture + weight. Callers must run
-/// this before building pipelines / writing frames, so
-/// a requested-but-unconnected slot can never degrade
-/// into a silently missing effect.
-pub fn validate(plan: CompositePlan) -> Result<(), &'static str> {
-    if plan.planar {
-        return Err(
-            "BLOCKED composite planar reflection slot reserved \
-             (binding 1) but no planar producer connected",
-        );
+/// The 2^3 factorial configurations, in report order
+/// (bit order planar, env, bloom).
+pub fn factorial_plans() -> [CompositePlan; 8] {
+    let mut plans = [CompositePlan::none(); 8];
+    let mut i = 0usize;
+    while i < 8 {
+        plans[i] = CompositePlan {
+            planar: i & 1 != 0,
+            env: i & 2 != 0,
+            bloom: i & 4 != 0,
+        };
+        i += 1;
     }
-    if plan.env {
-        return Err(
-            "BLOCKED composite env-atlas IBL slot reserved \
-             (binding 2) but no env producer connected",
-        );
-    }
-    if plan.bloom {
-        return Err(
-            "BLOCKED composite bloom slot reserved \
-             (binding 3) but no bloom producer connected",
-        );
-    }
+    plans
+}
+
+/// Gate kept for API shape: all three slots have
+/// producers in the welcome GPU frame, so every plan
+/// validates. (Bloom was loud Blocked until its
+/// threshold/blur producer connected.)
+pub fn validate(_plan: CompositePlan) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Slot weights compiled into the composite shader.
-/// Only reachable after validate() passes, so every
-/// reserved weight is exactly 0 today; when a producer
-/// connects, its weight becomes nonzero here and in
-/// the shader together (single source).
+/// Slot weights compiled into the composite shader,
+/// single source for CPU reference and GLSL.
+/// Connected slots are nonzero: planar 1.0, env
+/// 0.25, bloom 0.35.
 pub fn slot_weights(plan: CompositePlan) -> Result<[f32; 3], &'static str> {
     validate(plan)?;
-    Ok([0.0, 0.0, 0.0])
+    Ok([
+        if plan.planar { PLANAR_WEIGHT } else { 0.0 },
+        if plan.env { ENV_WEIGHT } else { 0.0 },
+        if plan.bloom { BLOOM_WEIGHT } else { 0.0 },
+    ])
 }
 
-/// CPU reference for one composite pixel: identity on
-/// combined (safe-clamped) while no slot is connected;
-/// loud Err the moment a reserved slot is requested.
+/// Schlick Fresnel from the GBuffer spec closure
+/// colour (F0) and cos(view, normal). CPU reference
+/// for the planar/env layer shaders.
+pub fn fresnel_schlick(f0: [f32; 3], cos_theta: f32) -> [f32; 3] {
+    let m = (1.0 - cos_theta.clamp(0.0, 1.0)).powf(5.0);
+    [
+        f0[0] + (1.0 - f0[0]) * m,
+        f0[1] + (1.0 - f0[1]) * m,
+        f0[2] + (1.0 - f0[2]) * m,
+    ]
+}
+
+/// Planar reflection layer pixel: mirrored-scene
+/// radiance seen through the reflector mask (world
+/// height ~ floor plane and normal ~ floor normal,
+/// computed in the layer shader from the GBuffer)
+/// times Schlick Fresnel. Mask 0 = not the reflector,
+/// layer exactly 0 there.
+pub fn planar_layer_pixel(
+    mirrored: [f32; 3],
+    f0: [f32; 3],
+    cos_theta: f32,
+    mask: f32,
+) -> [f32; 3] {
+    let f = fresnel_schlick(f0, cos_theta);
+    let k = mask.clamp(0.0, 1.0);
+    [
+        mirrored[0] * f[0] * k,
+        mirrored[1] * f[1] * k,
+        mirrored[2] * f[2] * k,
+    ]
+}
+
+/// Env IBL layer pixel: diffuse irradiance through
+/// albedo plus specular environment radiance through
+/// Schlick Fresnel, roughness-attenuated. The layer
+/// shader evaluates irradiance/radiance from the
+/// analytic studio env along the GBuffer normal /
+/// reflection direction; this is its CPU reference.
+pub fn env_layer_pixel(
+    albedo: [f32; 3],
+    irradiance: [f32; 3],
+    env_radiance: [f32; 3],
+    f0: [f32; 3],
+    cos_theta: f32,
+    roughness: f32,
+) -> [f32; 3] {
+    let f = fresnel_schlick(f0, cos_theta);
+    let spec_k = 1.0 - 0.5 * roughness.clamp(0.0, 1.0);
+    [
+        albedo[0] * irradiance[0] + env_radiance[0] * f[0] * spec_k,
+        albedo[1] * irradiance[1] + env_radiance[1] * f[1] * spec_k,
+        albedo[2] * irradiance[2] + env_radiance[2] * f[2] * spec_k,
+    ]
+}
+
+/// Bloom bright-pass pixel: soft-knee threshold on
+/// linear HDR luminance. Below threshold-knee the
+/// output is exactly 0; well above threshold the
+/// full HDR colour passes to the blur passes. CPU
+/// reference for the bright-pass shader.
+pub fn bloom_bright_pixel(combined: [f32; 3]) -> [f32; 3] {
+    let lum = 0.2126 * combined[0]
+        + 0.7152 * combined[1]
+        + 0.0722 * combined[2];
+    let t = ((lum - (BLOOM_THRESHOLD - BLOOM_KNEE)) / (2.0 * BLOOM_KNEE))
+        .clamp(0.0, 1.0);
+    let k = t * t * (3.0 - 2.0 * t);
+    [
+        combined[0] * k,
+        combined[1] * k,
+        combined[2] * k,
+    ]
+}
+
+/// CPU reference for one composite pixel. NaN in any
+/// consumed input is loud magenta (combine rule).
 pub fn composite_pixel(
     combined: [f32; 3],
+    planar: [f32; 3],
+    env: [f32; 3],
+    bloom: [f32; 3],
     plan: CompositePlan,
 ) -> Result<[f32; 3], &'static str> {
-    validate(plan)?;
-    if combined[0].is_nan() || combined[1].is_nan() || combined[2].is_nan() {
-        // Same loud-magenta convention as combine NaN.
-        return Ok([1.0, 0.0, 1.0]);
+    let w = slot_weights(plan)?;
+    let mut out = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        if combined[c].is_nan()
+            || (plan.planar && planar[c].is_nan())
+            || (plan.env && env[c].is_nan())
+            || (plan.bloom && bloom[c].is_nan())
+        {
+            return Ok([1.0, 0.0, 1.0]);
+        }
+        out[c] = combined[c] + w[0] * planar[c] + w[1] * env[c]
+            + w[2] * bloom[c];
+        c += 1;
     }
-    Ok(combine::safe_color(combined))
+    Ok(combine::safe_color(out))
 }
 
-/// One-line slot status for frame reports: reserved
-/// slots are named blocked, never omitted.
+/// One-line slot status for frame reports.
 pub fn slot_status() -> &'static str {
-    "composite slots planar(binding1)/env(binding2)/bloom(binding3) \
-     reserved-blocked weights=0 (no producer connected; \
-     requesting one is loud BLOCKED, not silent zero)"
+    "composite slots planar(binding1, mirrored-GLB layer, w=1.0) + \
+     env(binding2, analytic studio IBL layer, w=0.25) + \
+     bloom(binding3, threshold+separable-blur layer, w=0.35) connected"
 }
