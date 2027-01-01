@@ -160,12 +160,18 @@ let vulkan_flag () =
       else "-l:libvulkan.so.1"
 
 let () =
+  (* [out_dir] [welcome_dir] [bob_ppm]: extra args are
+     forwarded to the binary (welcome deferred frame +
+     bob traced side-by-side quantification). *)
+  let run_args = List.tl (Array.to_list Sys.argv) in
   let out_dir =
-    match List.tl (Array.to_list Sys.argv) with
+    match run_args with
     | [] -> "build"
-    | [ d ] -> d
-    | _ -> fail "usage: ocaml -I tools crates/hb_eevee_deferred/build_gpu.ml [out_dir]"
+    | d :: _ -> d
   in
+  if List.length run_args > 3 then
+    fail "usage: ocaml -I tools crates/hb_eevee_deferred/build_gpu.ml \
+          [out_dir] [welcome_dir] [bob_ppm]";
   if not (Sys.file_exists rattle) then
     fail "rattle not found at %s (set $RATTLE)" rattle;
   ignore (Sys.command ("mkdir -p " ^ Filename.quote obj_dir));
@@ -190,12 +196,16 @@ let () =
     getenv_or "EEVEE_DEFERRED_GPU_ICD"
       "/opt/meta-chromium/vk_swiftshader_icd.json"
   in
-  Printf.printf "build_gpu: VK_ICD_FILENAMES=%s %s %s\n%!" icd out out_dir;
+  let forwarded =
+    match run_args with [] -> [ out_dir ] | args -> args
+  in
+  Printf.printf "build_gpu: VK_ICD_FILENAMES=%s %s %s\n%!" icd out
+    (String.concat " " forwarded);
   let code =
     Sys.command
       (Printf.sprintf "VK_ICD_FILENAMES=%s %s %s"
          (Filename.quote icd) (Filename.quote out)
-         (Filename.quote out_dir))
+         (String.concat " " (List.map Filename.quote forwarded)))
   in
   if code <> 0 then begin
     prerr_endline (Printf.sprintf "build_gpu: gpu run exit %d" code);

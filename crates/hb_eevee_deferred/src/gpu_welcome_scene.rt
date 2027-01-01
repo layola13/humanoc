@@ -1,0 +1,488 @@
+// Welcome scene wiring for the deferred GPU face
+// (eevee branch line 7): parse the committed Extract
+// examples/playcanvas_welcome/playcanvas_welcome.humanoc
+// (the declaration set main.rt materialises and bob
+// traced renders) plus the true GLB parts gen.ml writes
+// beside it (tools/glb.ml layout: glTF y-up f32
+// POSITION/NORMAL, u32 indices, one primitive), convert
+// to bob z-up scene frame, apply the clip start yaw to
+// boned parts (bob frame 0 pose), transform to view
+// space, and emit the GBuffer vertex buffer (16 f32:
+// pos/normal/albedo/spec/roughness/emissive) plus the
+// generated-shader constants. Anything malformed or
+// unknown is loud Err, never a partial scene. Own
+// parser: hb_eevee_core's welcome_scene is another
+// line's uncommitted work in this shared tree, so this
+// crate must not depend on it. bob traced remains the
+// sole acceptance truth; eevee frames enter no preview.
+
+use crate::gpu_shaders::WelcomeParams;
+
+pub const WELCOME_NEAR: f32 = 0.5;
+pub const WELCOME_FAR: f32 = 80.0;
+/// Area-light power (bob traced units) -> point-light
+/// intensity for the combine shader (atten = I/d^2,
+/// diffuse / pi). Calibration constant, not a physical
+/// conversion; chosen so the deferred byte mean lands
+/// near the bob traced welcome mean (docs).
+pub const WELCOME_LIGHT_SCALE: f32 = 0.8;
+
+#[derive(Drop)]
+pub struct WelcomeScene {
+    pub verts: Vec<f32>, // 16 f32 per vertex, view space
+    pub parts: usize,
+    pub triangles: usize,
+    pub part_report: String,
+    pub params: WelcomeParams,
+    pub camera_desc: String,
+    pub yaw_deg: f32,
+}
+
+#[derive(Drop, Clone)]
+struct Part {
+    name: String,
+    file: String,
+    color: [f32; 3],
+    boned: bool,
+    roughness: f32,
+    metallic: f32,
+    clearcoat: f32,
+    emissive: [f32; 3],
+    emission: f32,
+    gradient: bool,
+}
+
+#[derive(Drop, Clone, Copy)]
+struct AreaLight {
+    pos: [f32; 3],
+    color: [f32; 3],
+    power: f32,
+}
+
+fn parse_f32(s: &str) -> Result<f32, String> {
+    match s.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("welcome extract bad number '{}'", s)),
+    }
+}
+
+fn parse_vec3(s: &str) -> Result<[f32; 3], String> {
+    let p: Vec<&str> = s.split(',').collect();
+    if p.len() != 3 {
+        return Err(format!("welcome extract bad vec3 '{}'", s));
+    }
+    Ok([parse_f32(p[0])?, parse_f32(p[1])?, parse_f32(p[2])?])
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1e-8);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+/// Body gradient (#ffab45 bottom -> #f06530 top, the
+/// gradient.png ramp gen.ml writes) by world height;
+/// other parts use their Extract colour, linearised.
+fn albedo_of(part: &Part, world_z: f32) -> [f32; 3] {
+    if part.gradient {
+        let t = ((world_z + 0.02) / 1.0).clamp(0.0, 1.0);
+        let lo = [255.0f32, 171.0, 69.0];
+        let hi = [240.0f32, 101.0, 48.0];
+        let mut out = [0.0f32; 3];
+        let mut c = 0usize;
+        while c < 3 {
+            out[c] = srgb_to_linear((lo[c] + (hi[c] - lo[c]) * t) / 255.0);
+            c += 1;
+        }
+        out
+    } else {
+        [
+            srgb_to_linear(part.color[0]),
+            srgb_to_linear(part.color[1]),
+            srgb_to_linear(part.color[2]),
+        ]
+    }
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Result<u32, String> {
+    if at + 4 > bytes.len() {
+        return Err(String::from("welcome GLB truncated"));
+    }
+    Ok(u32::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+    ]))
+}
+
+fn json_numbers(json: &str, key: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut rest = json;
+    while let Some(at) = rest.find(key) {
+        let tail = &rest[at + key.len()..];
+        let mut n: usize = 0;
+        let mut any = false;
+        for c in tail.chars() {
+            if c.is_ascii_digit() {
+                n = n * 10 + (c as usize - '0' as usize);
+                any = true;
+            } else {
+                break;
+            }
+        }
+        if any {
+            out.push(n);
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// One GLB part -> (positions, normals, indices) in bob
+/// z-up scene frame. Layout contract is tools/glb.ml;
+/// anything else is loud Err, never a partial mesh.
+fn load_glb(
+    dir: &str,
+    file: &str,
+) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>), String> {
+    if !file.ends_with(".glb") {
+        return Err(format!("welcome part file not GLB: {}", file));
+    }
+    let path = format!("{}/{}", dir, file);
+    let bytes = std::fs::read(path.as_str())
+        .map_err(|_| format!("welcome GLB unreadable (run gen.ml?): {}", path))?;
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err(format!("welcome GLB bad magic: {}", path));
+    }
+    if read_u32(&bytes[..], 4)? != 2 {
+        return Err(format!("BLOCKED welcome GLB version != 2: {}", path));
+    }
+    let json_len = read_u32(&bytes[..], 12)? as usize;
+    if &bytes[16..20] != b"JSON" || 20 + json_len + 8 > bytes.len() {
+        return Err(format!("welcome GLB bad JSON chunk: {}", path));
+    }
+    let json = String::from_utf8_lossy(&bytes[20..20 + json_len]).into_owned();
+    let bin_at = 20 + json_len + 8;
+    if &bytes[20 + json_len + 4..bin_at] != b"BIN\0" {
+        return Err(format!("welcome GLB bad BIN chunk: {}", path));
+    }
+    // Two true layouts in this scene: tools/glb.ml
+    // (POSITION/NORMAL/indices) and hb_geometry (extra
+    // TEXCOORD_0 accessor before indices). Resolve the
+    // accessor indices from the primitive declaration
+    // instead of assuming positions.
+    let counts = json_numbers(json.as_str(), "\"count\":");
+    let offsets = json_numbers(json.as_str(), "\"byteOffset\":");
+    let types = json_numbers(json.as_str(), "\"componentType\":");
+    let views = json_numbers(json.as_str(), "\"bufferView\":");
+    let pos_acc = json_numbers(json.as_str(), "\"POSITION\":");
+    let norm_acc = json_numbers(json.as_str(), "\"NORMAL\":");
+    let idx_acc = json_numbers(json.as_str(), "\"indices\":");
+    if pos_acc.len() != 1 || norm_acc.len() != 1 || idx_acc.len() != 1 {
+        return Err(format!(
+            "BLOCKED welcome GLB single primitive POSITION/NORMAL/indices only: {}",
+            path
+        ));
+    }
+    let (pa_i, na_i, ia_i) = (pos_acc[0], norm_acc[0], idx_acc[0]);
+    if pa_i >= counts.len()
+        || na_i >= counts.len()
+        || ia_i >= counts.len()
+        || views.len() < counts.len()
+        || types.len() < counts.len()
+    {
+        return Err(format!("welcome GLB accessor table: {}", path));
+    }
+    if types[pa_i] != 5126 || types[na_i] != 5126 || types[ia_i] != 5125 {
+        return Err(format!(
+            "BLOCKED welcome GLB component types f32/f32/u32 only: {}",
+            path
+        ));
+    }
+    let nv = counts[pa_i];
+    if counts[na_i] != nv || counts[ia_i] % 3 != 0 || nv == 0 {
+        return Err(format!("welcome GLB accessor counts: {}", path));
+    }
+    let pos_off = offsets[views[pa_i]];
+    let norm_off = offsets[views[na_i]];
+    let idx_off = offsets[views[ia_i]];
+    let idx_count = counts[ia_i];
+    let f32_at = |at: usize| -> Result<f32, String> {
+        Ok(f32::from_bits(read_u32(&bytes[..], at)?))
+    };
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut v = 0usize;
+    while v < nv {
+        let pa = bin_at + pos_off + v * 12;
+        let na = bin_at + norm_off + v * 12;
+        // glTF y-up (x,y,z) -> bob z-up (x,-z,y).
+        positions.push([f32_at(pa)?, -f32_at(pa + 8)?, f32_at(pa + 4)?]);
+        normals.push([f32_at(na)?, -f32_at(na + 8)?, f32_at(na + 4)?]);
+        v += 1;
+    }
+    let mut indices: Vec<u32> = Vec::new();
+    let mut k = 0usize;
+    while k < idx_count {
+        let ix = read_u32(&bytes[..], bin_at + idx_off + k * 4)?;
+        if ix as usize >= nv {
+            return Err(format!("welcome GLB index range: {}", path));
+        }
+        indices.push(ix);
+        k += 1;
+    }
+    Ok((positions, normals, indices))
+}
+
+/// Load the welcome Extract + GLB parts from `dir`
+/// (examples/playcanvas_welcome) and build the deferred
+/// vertex buffer at 854x480 camera geometry.
+pub fn load_welcome(dir: &str) -> Result<WelcomeScene, String> {
+    let project = format!("{}/playcanvas_welcome.humanoc", dir);
+    let text = std::fs::read_to_string(project.as_str())
+        .map_err(|_| format!("welcome Extract unreadable: {}", project))?;
+    let mut camera: Option<([f32; 3], [f32; 3], f32)> = None;
+    let mut lights: Vec<AreaLight> = Vec::new();
+    let mut background: Option<[f32; 3]> = None;
+    let mut fog: Option<f32> = None;
+    let mut yaw_deg = 0.0f32;
+    let mut parts: Vec<Part> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("camera=") {
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 3 {
+                return Err(format!("welcome camera line: {}", line));
+            }
+            camera = Some((parse_vec3(f[0])?, parse_vec3(f[1])?, parse_f32(f[2])?));
+        } else if let Some(rest) = line.strip_prefix("light=area:") {
+            // pos:target:color:power:size
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 5 {
+                return Err(format!("welcome light line: {}", line));
+            }
+            lights.push(AreaLight {
+                pos: parse_vec3(f[0])?,
+                color: parse_vec3(f[2])?,
+                power: parse_f32(f[3])?,
+            });
+        } else if let Some(rest) = line.strip_prefix("background=") {
+            let f: Vec<&str> = rest.split(':').collect();
+            background = Some(parse_vec3(f[0])?);
+        } else if let Some(rest) = line.strip_prefix("fog=") {
+            fog = Some(parse_f32(rest)?);
+        } else if let Some(rest) = line.strip_prefix("clippose=") {
+            // clip:bone:start_euler:end_euler; frame 0 is
+            // the start pose (bob traced still = frame 0).
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 4 {
+                return Err(format!("welcome clippose line: {}", line));
+            }
+            yaw_deg = parse_vec3(f[2])?[2];
+        } else if let Some(rest) = line.strip_prefix("part=") {
+            // name:file:material:color[:bone]
+            let f: Vec<&str> = rest.split(':').collect();
+            if f.len() != 4 && f.len() != 5 {
+                return Err(format!("welcome part line: {}", line));
+            }
+            parts.push(Part {
+                name: String::from(f[0]),
+                file: String::from(f[1]),
+                color: parse_vec3(f[3])?,
+                boned: f.len() == 5,
+                roughness: 0.5,
+                metallic: 0.0,
+                clearcoat: 0.0,
+                emissive: [0.0; 3],
+                emission: 0.0,
+                gradient: false,
+            });
+        } else if let Some(rest) = line.strip_prefix("mat=") {
+            // name;key=value;... unknown keys loud.
+            let f: Vec<&str> = rest.split(';').collect();
+            let mut idx: Option<usize> = None;
+            let mut i = 0usize;
+            while i < parts.len() {
+                if parts[i].name == f[0] {
+                    idx = Some(i);
+                }
+                i += 1;
+            }
+            let idx = match idx {
+                Some(i) => i,
+                None => return Err(format!("welcome mat for unknown part: {}", line)),
+            };
+            let mut j = 1usize;
+            while j < f.len() {
+                let kv: Vec<&str> = f[j].split('=').collect();
+                if kv.len() != 2 {
+                    return Err(format!("welcome mat field: {}", f[j]));
+                }
+                match kv[0] {
+                    "roughness" => parts[idx].roughness = parse_f32(kv[1])?,
+                    "metallic" => parts[idx].metallic = parse_f32(kv[1])?,
+                    "clearcoat" => parts[idx].clearcoat = parse_f32(kv[1])?,
+                    "emissive" => parts[idx].emissive = parse_vec3(kv[1])?,
+                    "emission" => parts[idx].emission = parse_f32(kv[1])?,
+                    other => {
+                        return Err(format!(
+                            "BLOCKED welcome mat key not wired: {}",
+                            other
+                        ))
+                    }
+                }
+                j += 1;
+            }
+        } else if let Some(rest) = line.strip_prefix("texture=") {
+            let f: Vec<&str> = rest.split(';').collect();
+            let mut i = 0usize;
+            let mut found = false;
+            while i < parts.len() {
+                if parts[i].name == f[0] {
+                    parts[i].gradient = true;
+                    found = true;
+                }
+                i += 1;
+            }
+            if !found {
+                return Err(format!("welcome texture unknown part: {}", line));
+            }
+        }
+        // Other Extract bookkeeping (schema/rig/bone/clip/
+        // ground/bloom/exposure/environment) is not
+        // consumed by this deferred face; bloom/exposure/
+        // env-atlas are registered blocked in docs, never
+        // silently claimed.
+    }
+    let (eye, target, fov) = match camera {
+        Some(c) => c,
+        None => return Err(String::from("welcome Extract: no camera")),
+    };
+    if lights.len() != 3 {
+        return Err(format!(
+            "BLOCKED welcome combine wires 3 lights, Extract has {}",
+            lights.len()
+        ));
+    }
+    if parts.is_empty() {
+        return Err(String::from("welcome Extract: no parts"));
+    }
+    let background = background.unwrap_or([0.05, 0.07, 0.08]);
+    let fog = fog.unwrap_or(0.0);
+    let fwd = norm(sub(target, eye));
+    let right = norm(cross(fwd, [0.0, 0.0, 1.0]));
+    let up = cross(right, fwd);
+    let to_view = |p: [f32; 3]| -> [f32; 3] {
+        let d = sub(p, eye);
+        [dot(d, right), dot(d, up), dot(d, fwd)]
+    };
+    let dir_view = |n: [f32; 3]| -> [f32; 3] {
+        [dot(n, right), dot(n, up), dot(n, fwd)]
+    };
+    let yaw = yaw_deg.to_radians();
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let mut verts: Vec<f32> = Vec::new();
+    let mut triangles = 0usize;
+    let mut part_report = String::new();
+    for part in &parts {
+        let (positions, normals, indices) = load_glb(dir, part.file.as_str())?;
+        triangles += indices.len() / 3;
+        part_report.push_str(&format!(
+            "{}:{}tris{} ",
+            part.name,
+            indices.len() / 3,
+            if part.boned { "(boned)" } else { "" }
+        ));
+        // Reflection closure colour: dielectric F0 plus
+        // clearcoat lobe; metallic parts tint by albedo
+        // (welcome is all dielectric, metallic=0).
+        let alb0 = albedo_of(part, 0.5);
+        let f0 = 0.04 + 0.04 * part.clearcoat;
+        let spec = [
+            f0 + part.metallic * alb0[0],
+            f0 + part.metallic * alb0[1],
+            f0 + part.metallic * alb0[2],
+        ];
+        let emissive = [
+            srgb_to_linear(part.emissive[0]) * part.emission,
+            srgb_to_linear(part.emissive[1]) * part.emission,
+            srgb_to_linear(part.emissive[2]) * part.emission,
+        ];
+        let mut t = 0usize;
+        while t < indices.len() {
+            let vi = indices[t] as usize;
+            let mut p = positions[vi];
+            let mut n = normals[vi];
+            if part.boned {
+                p = [p[0] * cy - p[1] * sy, p[0] * sy + p[1] * cy, p[2]];
+                n = [n[0] * cy - n[1] * sy, n[0] * sy + n[1] * cy, n[2]];
+            }
+            let albedo = albedo_of(part, p[2]);
+            verts.extend_from_slice(&to_view(p));
+            verts.extend_from_slice(&dir_view(norm(n)));
+            verts.extend_from_slice(&albedo);
+            verts.extend_from_slice(&spec);
+            verts.push(part.roughness);
+            verts.extend_from_slice(&emissive);
+            t += 1;
+        }
+    }
+    let focal = 240.0 / (fov * 0.5).to_radians().tan();
+    let params = WelcomeParams {
+        focal,
+        near: WELCOME_NEAR,
+        far: WELCOME_FAR,
+        // Extract background is already a linear radiance
+        // triple in bob units; do not linearise again.
+        background,
+        fog,
+        light_pos: [
+            to_view(lights[0].pos),
+            to_view(lights[1].pos),
+            to_view(lights[2].pos),
+        ],
+        light_color: [lights[0].color, lights[1].color, lights[2].color],
+        light_intensity: [
+            lights[0].power * WELCOME_LIGHT_SCALE,
+            lights[1].power * WELCOME_LIGHT_SCALE,
+            lights[2].power * WELCOME_LIGHT_SCALE,
+        ],
+    };
+    Ok(WelcomeScene {
+        verts,
+        parts: parts.len(),
+        triangles,
+        part_report,
+        params,
+        camera_desc: format!(
+            "eye=({:.2},{:.2},{:.2}) target=({:.2},{:.2},{:.2}) fov={:.0} focal={:.1}",
+            eye[0], eye[1], eye[2], target[0], target[1], target[2], fov, focal
+        ),
+        yaw_deg,
+    })
+}

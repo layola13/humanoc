@@ -134,3 +134,83 @@ combine mean lum GPU 0.1810 vs CPU 0.1811、max
 - 未接 hb_cli 入口（本线只动本 crate + 本文档）；
   `tools/build.ml` 已注册 `hb_eevee_deferred` crate，
   lib interface 步实测通过。
+
+## Welcome 场景接线（线 7，2027-01-01 实测）
+
+`gpu_welcome_scene.rt` 解析 committed Extract
+`examples/playcanvas_welcome/playcanvas_welcome.humanoc`
++ 同目录真 GLB 部件（gen.ml 生成，两种真布局：
+tools/glb.ml 的 POSITION/NORMAL/indices 与 hb_geometry
+带 TEXCOORD_0 的四 accessor，按 primitive 声明解析），
+glTF y-up 转 bob z-up，boned 部件施加 clippose 起始
+yaw -18°（bob 静帧 frame 0 姿态），相机
+(0.85,-3.6,1.25)->(-0.12,0,0.48) fov 34（focal 785）。
+未知 mat 键/缺 GLB/坏布局大声 Err/BLOCKED，无半场景。
+注：hb_eevee_core 的 welcome_scene 是他线未提交工作，
+本 crate 不依赖、自带解析，避免干净检出断链。
+
+`gpu_welcome.rt` + `gpu_shaders::lower_welcome`
+（常量由 Extract 生成：相机 focal、三盏 area 灯转
+view 空间点光、background、fog）：854×480 GBuffer
+MRT×5（header/albedo/spec/normal/emissive 打包闭包色
++ D32，线性齐次 clip z 使 80m floor 跨近平面正确
+裁剪，header depth01 仍线性映射供 HiZ/重建）→ HiZ
+7 mip fragment downsample → lighting+combine（bin0
+Lambert / bin1 Blinn-Phong、emissive 直加、exp2 fog、
+半球 indirect、未知 header 品红）。body 渐变按世界
+高度 #ffab45->#f06530（gradient.png ramp 的顶点等价，
+非纹理采样）；area->point 强度校准常数
+`WELCOME_LIGHT_SCALE=0.8`（命名校准，非物理换算）；
+点光位于 softbox 面中心，dist2 下限 0.30 防爆。
+
+运行（先 bob traced 同机位静帧转 PPM，再并排量化）：
+
+```sh
+ocaml tools/humanoc.ml render --project \
+  examples/playcanvas_welcome/playcanvas_welcome.humanoc \
+  --out build/eevee-deferred-welcome-bob --spp 4 \
+  --size 854x480 --frames 1 \
+  --render welcome_bob_traced.png --bob <bob> --hb-cli build/hb_cli
+ffmpeg -i build/eevee-deferred-welcome-bob/welcome_bob_traced.png \
+  build/eevee-deferred-welcome-bob/welcome_bob_traced.ppm
+ocaml -I tools crates/hb_eevee_deferred/build_gpu.ml build \
+  examples/playcanvas_welcome \
+  build/eevee-deferred-welcome-bob/welcome_bob_traced.ppm
+```
+
+实测（SwiftShader，854×480）：parts 18、tris 12836
+（bob verify faces 12708，差 128 为 body 极点退化
+三角 bob 丢弃、本面保留，如实登记）；coverage
+header 0.8063（330521/409920）、bad_header 0、
+emissive_px 15737、combine mean_lum 线性 0.2440、
+max 25.71、distinct 494、dominance
+[0.331,0.397,0.272]（三灯皆真实占片）、HiZ mip2
+front texel（z<3.5m）8796、遮挡查询 true。
+与 bob traced（spp4，12708 tris，trace 8.4s）并排
+量化（同 byte 阈值、deferred 经 Reinhard+gamma）：
+byte mean_lum deferred 78.90 vs bob 76.58
+（+2.32，+3.0%）；mean_rgb [77.7,79.6,75.9] vs
+[75.4,78.0,66.3]；corner [64,74,78] vs [46,65,60]；
+nonbg12 0.6985 vs 0.9171、nonbg24 0.3934 vs 0.6509
+——差主因 bob 的 fog 辉光梯度背景 + floor 真反射
+抬亮大面积像素，deferred 背景为 Extract 平色、
+floor 无平面反射（见下 blocked），nonbg 不是几何
+覆盖差（header coverage 0.8063 为几何真值）。
+证据 `build/eevee-deferred-welcome.ppm`
+（+albedo/normal/depth/hiz/stats）与并排图
+`build/eevee-deferred-welcome-vs-bob.ppm`
+（左 deferred、右 bob traced），不进 preview/。
+负向探针：坏 ICD exit 3 BLOCKED 无假帧；缺 Extract
+目录 / 缺 GLB exit 1 大声。320×180 CPU 对拍帧与
+selftest 42 同轮复跑无回归。
+
+Welcome 残余（loud blocked / 简化）：floor 平面反射
+与 env-atlas IBL 未接（反射 bin 只有常数 indirect +
+点光 spec 池，bob 的 body/softbox 倒影缺失）；bloom/
+vignette/exposure 链未接（Reinhard+gamma 代）；area
+灯为点光近似（无面积积分/阴影，shadow 全缺）；body
+渐变为顶点高度 ramp 非 gradient.png 纹理采样；
+hop/squash/blink 动画无通道（只 frame 0 yaw，与
+Extract 登记一致）；fog 为 exp2 混背景色，无体积
+散射辉光。eevee 帧非验收、不进 preview/台账，
+bob traced 唯一验收。
