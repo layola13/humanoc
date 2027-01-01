@@ -1,29 +1,28 @@
 // Welcome deferred GPU frame (eevee line 7): true welcome
 // geometry, GBuffer MRT (6 attachments incl. loc5 motion)
 // 854x480 SwiftShader Vulkan, HiZ, combine, planar/env/
-// bloom, 8 factorial composites, motion-blur + HiZ-march
-// consumers; evidence build/ only, bob traced sole
-// acceptance. No device = Blocked exit 3.
-use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device, FogDevice};
+// bloom layers, HiZ raymarch (roughness cone) +
+// bilateral denoise + reflection resolve into composite
+// binding 1, 8 factorial composites, motion-blur
+// consumer; entry in gpu_welcome_run.rt. Evidence
+// build/ only, bob traced sole acceptance.
+use hb_gpu::fog_device::FogDevice;
 use hb_gpu::probe::ProbeOutcome;
 use hb_gpu::resources::create_shader_module;
 use hb_gpu::sys::*;
 
-use hb_eevee_deferred::exec;
-use hb_eevee_deferred::{composite, gbuffer, hiz};
+use hb_eevee_deferred::{composite, hiz};
 
 use crate::gpu_bloom::BloomPyramid;
 use crate::gpu_device::*;
 use crate::gpu_envatlas::upload_env_atlas;
-use crate::gpu_frame::GpuOutcome;
-use crate::gpu_shaders::{lower_welcome, WelcomeWords, WELCOME_H, WELCOME_W};
+use crate::gpu_shaders::{WelcomeWords, WELCOME_H, WELCOME_W};
 use crate::gpu_submit::{submit_copy_to_buffer, submit_draw, DrawPass};
 use crate::gpu_welcome_res::Res;
-use crate::gpu_welcome_scene::{load_welcome, WelcomeScene};
-use crate::gpu_welcome_stats::{decode_r32f, decode_rgba16f};
+use crate::gpu_welcome_scene::WelcomeScene;
+use crate::gpu_welcome_res::{decode_r32f, decode_rgba16f};
 
-
-fn outcome_string(e: ProbeOutcome) -> String {
+pub fn outcome_string(e: ProbeOutcome) -> String {
     match e {
         ProbeOutcome::Ok(_) => String::from("unexpected probe ok"),
         ProbeOutcome::Blocked(m) => format!("BLOCKED {}", m),
@@ -44,78 +43,7 @@ pub fn tone_byte(c: f32) -> u8 {
     (t.powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-pub fn run_welcome(
-    out_dir: &str,
-    welcome_dir: &str,
-    bob_ppm: Option<&str>,
-    plan: composite::CompositePlan,
-) -> GpuOutcome {
-    // All producers run; plan picks primary frame.
-    if let Err(e) = composite::validate(plan) {
-        return GpuOutcome::Blocked(String::from(e));
-    }
-    let scene = match load_welcome(welcome_dir) {
-        Ok(s) => s,
-        Err(e) => {
-            if e.starts_with("BLOCKED") {
-                return GpuOutcome::Blocked(e);
-            }
-            return GpuOutcome::Err(e);
-        }
-    };
-    println!(
-        "eevee-deferred-welcome: extract parts={} tris={} mirror_tris={} yaw={:.0} {} plan={}",
-        scene.parts, scene.triangles, scene.mirror_triangles,
-        scene.yaw_deg, scene.camera_desc, plan.label()
-    );
-    println!("eevee-deferred-welcome: parts {}", scene.part_report);
-    let words = match lower_welcome(&scene.params, plan) {
-        Ok(w) => w,
-        Err(e) => {
-            if e.starts_with("BLOCKED") {
-                return GpuOutcome::Blocked(e);
-            }
-            return GpuOutcome::Err(e);
-        }
-    };
-    println!(
-        "eevee-deferred-welcome: glsl words gbuffer={}/{} combine={}/{} planar={} env={} bloom={}/{}/{}/{}/{} composite=[{},{},{},{},{},{},{},{}]",
-        words.gbuffer_vs.len(), words.gbuffer_fs.len(),
-        words.combine_fs.len(), words.combine_mirror_fs.len(),
-        words.planar_fs.len(), words.env_fs.len(),
-        words.bloom_bright_fs.len(), words.bloom_down_fs.len(),
-        words.bloom_blur_h_fs.len(), words.bloom_blur_v_fs.len(),
-        words.bloom_mix_fs.len(),
-        words.composite_fs[0].len(), words.composite_fs[1].len(),
-        words.composite_fs[2].len(), words.composite_fs[3].len(),
-        words.composite_fs[4].len(), words.composite_fs[5].len(),
-        words.composite_fs[6].len(), words.composite_fs[7].len()
-    );
-    let dev = match unsafe { bring_up_fog_device(b"eevee-deferred-welcome\0") } {
-        Ok(d) => d,
-        Err(ProbeOutcome::Blocked(m)) => return GpuOutcome::Blocked(m),
-        Err(e) => return GpuOutcome::Err(outcome_string(e)),
-    };
-    let mut res = Res::default();
-    let result =
-        unsafe { run_inner(&dev, &scene, &words, &mut res, out_dir, bob_ppm, plan) };
-    unsafe {
-        res.destroy(dev.device);
-        teardown_fog_device(&dev);
-    }
-    match result {
-        Ok(report) => GpuOutcome::Ok(report),
-        Err(e) => {
-            if e.starts_with("BLOCKED ") {
-                GpuOutcome::Blocked(e)
-            } else {
-                GpuOutcome::Err(e)
-            }
-        }
-    }
-}
-
-unsafe fn run_inner(
+pub unsafe fn run_inner(
     dev: &FogDevice,
     scene: &WelcomeScene,
     words: &WelcomeWords,
@@ -135,7 +63,9 @@ unsafe fn run_inner(
     // Images: 0..4 GBuffer, 5 depth, 6 HiZ, 7..8 combine,
     // 9..16 mains, 17..21 mirror GBuffer, 22 mirror depth,
     // 23..24 mirror combine, 25 planar, 26 env, 27/28
-    // motion, 29 motion-blur out, 30 hiz-march out.
+    // motion, 29 motion-blur out, 30 hiz-march out,
+    // 31 hiz-denoise out, 32 resolved reflection layer
+    // (composite binding 1).
     let mut i = 0;
     while i < 5 {
         let img = create_image(
@@ -214,9 +144,10 @@ unsafe fn run_inner(
         i += 1;
     }
     // Motion attachments 27/28 (loc5 main+mirror) +
-    // 29 motion-blur out + 30 hiz-march out.
+    // 29 motion-blur out + 30 hiz-march out +
+    // 31 denoise out + 32 resolved reflection.
     let mut i = 0;
-    while i < 4 {
+    while i < 6 {
         let img = create_image(
             device, type_flags, FORMAT_RGBA16F, sampled_color,
             VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1,
@@ -268,8 +199,9 @@ unsafe fn run_inner(
     res.buffers.push(readback);
 
     // Modules: 0/1 gbuffer, 2 fullscreen, 3/4 hiz, 5/6
-    // combine, 7 planar, 8 env, 9..16 composite, 17 blur, 18 march.
-    let module_words: [&[u32]; 19] = [
+    // combine, 7 planar, 8 env, 9..16 composite, 17 blur,
+    // 18 march, 19 denoise, 20 reflection resolve.
+    let module_words: [&[u32]; 21] = [
         &words.gbuffer_vs[..],
         &words.gbuffer_fs[..],
         &words.fullscreen_vs[..],
@@ -289,6 +221,8 @@ unsafe fn run_inner(
         &words.composite_fs[7][..],
         &words.motion_blur_fs[..],
         &words.hiz_march_fs[..],
+        &words.hiz_denoise_fs[..],
+        &words.reflection_resolve_fs[..],
     ];
     let module_names = [
         "gbuffer vs", "gbuffer fs", "fullscreen vs", "hiz seed fs",
@@ -297,10 +231,11 @@ unsafe fn run_inner(
         "composite planar fs", "composite env fs", "composite both fs",
         "composite bloom fs", "composite planar+bloom fs",
         "composite env+bloom fs", "composite all fs",
-        "motion blur fs", "hiz march fs",
+        "motion blur fs", "hiz march fs", "hiz denoise fs",
+        "reflection resolve fs",
     ];
     let mut i = 0usize;
-    while i < 19 {
+    while i < 21 {
         let module = create_shader_module(device, module_words[i], module_names[i])
             .map_err(outcome_string)?;
         res.modules.push(module);
@@ -375,13 +310,15 @@ unsafe fn run_inner(
     )
     .map_err(outcome_string)?;
     res.atlas = Some(atlas);
-    // Composite set: combined/planar/env/bloom layer.
+    // Composite set: combined/resolved-reflection/
+    // env/bloom layer (binding 1 is the planar+SSR
+    // resolve output, image 32, not raw planar).
     let composite_sets = create_sampler_sets(
         device,
         res.sampler,
         &[vec![
             res.images[7].view,
-            res.images[25].view,
+            res.images[32].view,
             res.images[26].view,
             bloom_layer_view,
         ]],
@@ -397,6 +334,17 @@ unsafe fn run_inner(
         &[vec![res.images[0].view, res.images[3].view,
                hiz_views[1], res.images[7].view]],
     ).map_err(outcome_string)?;
+    // Denoise set: march/header/normal.
+    let denoise_sets = create_sampler_sets(device, res.sampler,
+        &[vec![res.images[30].view, res.images[0].view,
+               res.images[3].view]],
+    ).map_err(outcome_string)?;
+    // Resolve set: planar/ssr/header/normal/spec/combined.
+    let resolve_sets = create_sampler_sets(device, res.sampler,
+        &[vec![res.images[25].view, res.images[31].view,
+               res.images[0].view, res.images[3].view,
+               res.images[2].view, res.images[7].view]],
+    ).map_err(outcome_string)?;
     let hiz_layout_handle = hiz_sets.layout;
     let combine_layout_handle = combine_sets.layout;
     let mirror_combine_layout_handle = mirror_combine_sets.layout;
@@ -405,7 +353,10 @@ unsafe fn run_inner(
     let composite_layout_handle = composite_sets.layout;
     let blur_layout_handle = blur_sets.layout;
     let march_layout_handle = march_sets.layout;
-    // Sets: 0 hiz, 1 combine, 2 mirror, 3 planar, 4 env, 5 composite, 6 blur, 7 march.
+    let denoise_layout_handle = denoise_sets.layout;
+    let resolve_layout_handle = resolve_sets.layout;
+    // Sets: 0 hiz, 1 combine, 2 mirror, 3 planar, 4 env,
+    // 5 composite, 6 blur, 7 march, 8 denoise, 9 resolve.
     res.sets.push(hiz_sets);
     res.sets.push(combine_sets);
     res.sets.push(mirror_combine_sets);
@@ -414,6 +365,8 @@ unsafe fn run_inner(
     res.sets.push(composite_sets);
     res.sets.push(blur_sets);
     res.sets.push(march_sets);
+    res.sets.push(denoise_sets);
+    res.sets.push(resolve_sets);
 
     let gbuffer_layout = create_pipeline_layout(device, 0).map_err(outcome_string)?;
     let hiz_layout =
@@ -434,6 +387,10 @@ unsafe fn run_inner(
         create_pipeline_layout(device, blur_layout_handle).map_err(outcome_string)?;
     let march_layout =
         create_pipeline_layout(device, march_layout_handle).map_err(outcome_string)?;
+    let denoise_layout =
+        create_pipeline_layout(device, denoise_layout_handle).map_err(outcome_string)?;
+    let resolve_layout =
+        create_pipeline_layout(device, resolve_layout_handle).map_err(outcome_string)?;
     res.pipeline_layouts.push(gbuffer_layout);
     res.pipeline_layouts.push(hiz_layout);
     res.pipeline_layouts.push(combine_layout);
@@ -443,6 +400,8 @@ unsafe fn run_inner(
     res.pipeline_layouts.push(env_layout);
     res.pipeline_layouts.push(blur_layout);
     res.pipeline_layouts.push(march_layout);
+    res.pipeline_layouts.push(denoise_layout);
+    res.pipeline_layouts.push(resolve_layout);
 
     let gbuffer_rp = create_render_pass(
         device,
@@ -593,6 +552,12 @@ unsafe fn run_inner(
     let march_fb = create_framebuffer(device, layer_rp,
         &[res.images[30].view], WELCOME_W, WELCOME_H).map_err(outcome_string)?;
     res.framebuffers.push(march_fb);
+    let denoise_fb = create_framebuffer(device, layer_rp,
+        &[res.images[31].view], WELCOME_W, WELCOME_H).map_err(outcome_string)?;
+    res.framebuffers.push(denoise_fb);
+    let resolve_fb = create_framebuffer(device, layer_rp,
+        &[res.images[32].view], WELCOME_W, WELCOME_H).map_err(outcome_string)?;
+    res.framebuffers.push(resolve_fb);
 
     let vec3 = VK_FORMAT_R32G32B32_SFLOAT;
     let gbuffer_pipe = create_pipeline(
@@ -670,6 +635,14 @@ unsafe fn run_inner(
         res.modules[18], march_layout, layer_rp,
         WELCOME_W, WELCOME_H, 1, false, 0, &[]).map_err(outcome_string)?;
     res.pipelines.push(march_pipe);
+    let denoise_pipe = create_pipeline(device, res.modules[2],
+        res.modules[19], denoise_layout, layer_rp,
+        WELCOME_W, WELCOME_H, 1, false, 0, &[]).map_err(outcome_string)?;
+    res.pipelines.push(denoise_pipe);
+    let resolve_pipe = create_pipeline(device, res.modules[2],
+        res.modules[20], resolve_layout, layer_rp,
+        WELCOME_W, WELCOME_H, 1, false, 0, &[]).map_err(outcome_string)?;
+    res.pipelines.push(resolve_pipe);
 
     // Draw 1: GBuffer MRT (motion clear zero velocity).
     let mut clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0];
@@ -842,6 +815,25 @@ unsafe fn run_inner(
             .map_err(outcome_string)?,
         None => return Err(String::from("bloom pyramid missing")),
     }
+    // HiZ raymarch (cone) -> bilateral denoise ->
+    // reflection resolve into image 32, which
+    // composite binding 1 samples: SSR folded into
+    // the frame before the factorial composites.
+    let ssr_draws: [(VkHandle, VkHandle, VkHandle, usize, &str); 3] = [
+        (march_fb, march_pipe, march_layout, 7, "hiz-march"),
+        (denoise_fb, denoise_pipe, denoise_layout, 8, "hiz-denoise"),
+        (resolve_fb, resolve_pipe, resolve_layout, 9, "reflection-resolve"),
+    ];
+    for (fb, pipe, layout, set_idx, label) in ssr_draws {
+        submit_draw(device, queue, family, &DrawPass {
+            render_pass: layer_rp, framebuffer: fb,
+            pipeline: pipe, layout,
+            set: res.sets[set_idx].sets[0], vertex_buffer: 0,
+            vertex_count: 3, width: WELCOME_W, height: WELCOME_H,
+            clears: vec![0.0, 0.0, 0.0, 0.0],
+        }).map_err(outcome_string)?;
+        println!("eevee-deferred-welcome: {} draw ok", label);
+    }
 
     // Factorial composite -> main colors (2^3 slots).
     let plans = composite::factorial_plans();
@@ -881,16 +873,6 @@ unsafe fn run_inner(
         clears: vec![0.0, 0.0, 0.0, 1.0],
     }).map_err(outcome_string)?;
     println!("eevee-deferred-welcome: motion-blur draw ok");
-    // HiZ raymarch consumer: reflection march over
-    // mip1 into image 30 (composite untouched).
-    submit_draw(device, queue, family, &DrawPass {
-        render_pass: layer_rp, framebuffer: march_fb,
-        pipeline: march_pipe, layout: march_layout,
-        set: res.sets[7].sets[0], vertex_buffer: 0,
-        vertex_count: 3, width: WELCOME_W, height: WELCOME_H,
-        clears: vec![0.0, 0.0, 0.0, 0.0],
-    }).map_err(outcome_string)?;
-    println!("eevee-deferred-welcome: hiz-march draw ok");
 
     let npix = (WELCOME_W * WELCOME_H) as usize;
     let mut copy_rgba = |img_idx: usize, from_layout: u32| -> Result<Vec<[f32; 4]>, String> {
@@ -905,6 +887,7 @@ unsafe fn run_inner(
     };
     let gpu_header = copy_rgba(0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_albedo = copy_rgba(1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_spec = copy_rgba(2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_normal = copy_rgba(3, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_emissive = copy_rgba(4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_combined = copy_rgba(7, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
@@ -926,6 +909,8 @@ unsafe fn run_inner(
         copy_rgba(28, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_blur = copy_rgba(29, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_march = copy_rgba(30, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_denoise = copy_rgba(31, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_resolved = copy_rgba(32, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     // Bloom bright/layer full-res + each blurred
     // pyramid level at its own size (per-level
     // contribution quantification in stats).
@@ -976,14 +961,14 @@ unsafe fn run_inner(
     let gpu_hiz2 = copy_hiz(2)?;
     let gpu_hiz6 = copy_hiz(6)?;
     println!(
-        "eevee-deferred-welcome: readbacks ok (gbuffer x4+motion x2, combine x2, factorial mains x8, mirror, planar/env/bloom layers + bloom levels x3, hiz mip2/6)"
+        "eevee-deferred-welcome: readbacks ok (gbuffer x5+motion x2, combine x2, factorial mains x8, mirror, planar/env/bloom layers + bloom levels x3, march/denoise/resolved, hiz mip2/6)"
     );
 
     let report = crate::gpu_welcome_stats::stats_and_write(
         out_dir, scene, bob_ppm, &dev.name, plan,
         &gpu_header, &gpu_albedo, &gpu_normal, &gpu_emissive,
         &gpu_combined, &gpu_contrib, &gpu_mains,
-        &gpu_mirror_combined, &gpu_planar, &gpu_env,
+        &gpu_mirror_combined, &gpu_planar, &gpu_resolved, &gpu_env,
         &gpu_bloom_bright, &gpu_bloom, &gpu_bloom_levels,
         &gpu_hiz2, &gpu_hiz6, &gpu_motion, &gpu_mirror_motion,
     )?;
@@ -992,7 +977,8 @@ unsafe fn run_inner(
     ).map_err(|e| format!("{}\n{}", report, e))?;
     let march = crate::gpu_hiz_march::check_hiz_march(
         out_dir, &scene.params, &gpu_header, &gpu_normal,
-        &gpu_combined, &gpu_march,
+        &gpu_spec, &gpu_combined, &gpu_planar, &gpu_march,
+        &gpu_denoise, &gpu_resolved,
     ).map_err(|e| format!("{}\n{}\n{}", report, blur, e))?;
     Ok(format!("{}\n{}\n{}", report, blur, march))
 }

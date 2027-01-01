@@ -669,3 +669,83 @@ tile/neighbourhood velocity max、无 disocclusion
 bloom 同前登记。SwiftShader 是 CPU Vulkan，真
 GPU 帧率未验；帧只进 build/，不进 preview/台账，
 bob traced 唯一验收。
+
+## HiZ raymarch 折入 composite + 过冲收敛（线 7，2027-01-01 实测）
+
+上轮（README 登记、本文补齐）：bob traced welcome 静帧被
+其他线重生成 76.58→70.41 byte，all 过冲重测 +10.6%；
+漫反射 Fresnel 能量分裂（combine 直接+hemi 漫反射与
+env gross irradiance 乘 (1−F)）收敛到 all 75.10
+（+6.7%，三槽 byte planar +4.11/env +2.48/bloom
++1.46），HiZ raymarch 真执行但写独立附件不进
+composite（hits 52056、hit_mean_lum 0.9117）。
+
+本轮折入：命中辐射改粗糙度锥 9-tap disc 平均
+（r=focal·roughness·hit_dist/hit_z，clamp 32px，
+权重和 1、平场不变、roughness 0 精确点采样；
+`hiz_march::cone_radius_px/cone_sample` 单源
+CPU/GLSL），alpha 改命中 confidence（hit 位置
+64px edge fade × roughness fade × 距离 fade）；
+5×5 bilateral denoise（depth/normal/roughness
+guide，`denoise_pixel` CPU 参考，背景/rough 门控
+精确 0、平场精确、深度边不渗漏 selftest 钉住）；
+reflection resolve 按 confidence mix planar
+net-delta 与 SSR net-delta F·(ssr−combined) 写
+image 32，composite binding1 改采样 resolved
+layer（conf0 精确 planar、conf1 精确 SSR 替换不
+叠加、地板外 SSR 填充 glossy 面）。过冲空间诊断：
+过冲集中下半幅地板（yband4/5 all−bob +29/+32
+byte），上半幅反而不足（−17/−23），none 格下半
+幅已过——根因之一 Extract area 灯 target/size
+此前被解析丢弃，point 近似从 fill rect 背面全量
+照亮前景地板。本轮 combine 真接 area 衰减
+（`composite::area_light_attenuation` 单源：
+emission cosine，rect 背后精确 0；有限 rect
+饱和分母 dist2+area·0.5，大近 rect 不再 1/d²
+冲前景；镜像灯方向同步镜像，size/target 非法
+大声 BLOCKED）。GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan 非真 GPU，854×480，
+coverage 0.8063 不变）：march gated 317543、
+gpu/cpu hits 52044/52044、hit_agree 1.0000、
+rad_diff_mean 0.000246/max 0.003207、
+hit_mean_lum 0.9117→**0.6614**（锥平均去选中峰）、
+conf_mean 0.7679；denoise conf_px 55291、
+fill_px 3390、changed_px 21860、CPU/GPU
+diff_mean 0.000061、gt0.01 114px/max 0.75
+（edge guide 权重翻转，如实登记）、resolve
+diff_mean 0.000003/max 0.000487，planar layer
+mean 0.024196 → resolved 0.021565（不叠加双计）。
+combine mean 线性 0.2319→0.2117、dominance
+[0.213,0.368,0.418] 三灯仍真实占片。factorial
+byte none 63.14 / reflection 67.92（**+4.79**）/
+env 66.06（**+2.92**）/ bloom 64.67（**+1.53**）/
+all **71.20**，线性 +0.0078/+0.0012/+0.0211——
+三槽双口径全 >0、未修没；all vs bob traced
+70.41 过冲 +4.68（+6.7%）→**+0.79（+1.1%）**，
+mean_rgb [70.4,71.6,68.7] vs bob [70.4,71.4,60.1]
+（B 仍 +8.6），band 门收紧 +3%/−3% 回归锁，
+gain sweep shipped 格 71.17 vs GPU all 71.20。
+selftest 59→60（cone 已知点/冲激稀释/confidence
+边界/denoise 平场·填充·深度边·背景/resolve
+conf0·1·填充/area 背后零·饱和单调）；320×180
+CPU exec 同轮绿（coverage 0.897 dominance
+[0.372,0.190,0.438]）。负向探针：未知槽 ssao
+exit 1、坏 ICD exit 3 BLOCKED 无假帧。证据
+build/eevee-deferred-welcome{,-hiz-march,
+-hiz-denoise,-factorial,-vs-bob}.ppm 只进 build/，
+bob traced 唯一验收。
+
+残余（loud/简化登记）：固定步进 march 无 tile
+skip（非反转 depth01 max 金字塔无法证明 tile
+前方为空）；cone disc tap 非预滤 combined mip
+链；denoise spatial-only 无 temporal；area 衰减
+为 emission+饱和近似非 LTC 面积积分；空间分布
+上半幅不足（bob fog/softbox 辉光背景缺失）/
+下半幅地板仍过亮、B 通道过量、corner
+[54,62,66] vs bob [46,65,60]、nonbg12 0.561 vs
+0.912 未消；GGX 镜面能量、外部 envAtlas 资产、
+TAA/jitter、firefly-Karis/anamorphic 同前登记。
+SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；帧
+只进 build/，不进 preview/台账，bob traced
+唯一验收。

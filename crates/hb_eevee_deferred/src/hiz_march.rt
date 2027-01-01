@@ -1,6 +1,7 @@
-// HiZ screen-space ray marching (eevee branch
-// line 7): the true-execution consumer of the HiZ
-// depth pyramid + GBuffer depth/normal exports.
+// HiZ screen-space ray marching + reflection
+// resolve (eevee branch line 7): the true-execution
+// consumer of the HiZ depth pyramid + GBuffer
+// depth/normal exports, now folded into composite.
 // Per covered pixel with roughness at or below
 // MARCH_MAX_ROUGHNESS, the view reflection ray is
 // marched in screen space against HiZ mip
@@ -17,24 +18,64 @@
 // it (the screen-thickness term: crossings deeper
 // than that are behind a thin occluder, not on
 // it); background texels (depth01 ~ 1) never hit.
-// Hit radiance is the combined colour at the hit
-// pixel; alpha carries the segment fraction t of
-// the hit (0 = miss/background/rough-gated).
-// The pass writes its own attachment and does not
-// feed composite yet (planar/env slots unchanged);
-// it is the screen-space reflection producer a
-// later round can fold in. CPU reference
-// march_pixel over the readback pyramid; the GPU
-// pass (gpu_hiz_march.rt) generates GLSL from
-// these constants and is readback-compared.
+//
+// Roughness cone (this round): hit radiance is not
+// a point sample. The GGX lobe footprint at the hit
+// is a cone whose slope grows with reflector
+// roughness; its screen radius
+//   r_px = focal * roughness * MARCH_CONE_SCALE
+//          * hit_dist / hit_z   (clamped)
+// and the combined colour is averaged over a
+// 9-tap disc of that radius (centre weight 1/4,
+// ring 3/32 each, sum 1: a flat field passes
+// unchanged, roughness 0 collapses to the exact
+// point sample). A bright softbox point-hit is
+// therefore averaged with its darker cone
+// neighbourhood, as a rough lobe integral would,
+// instead of feeding composite a selected peak.
+// Alpha carries hit CONFIDENCE in (0,1] (0 = miss /
+// background / rough-gated): screen-edge fade of
+// the hit position (reflected content near the
+// border is truncated), roughness fade to the
+// march gate, and distance fade. Confidence is
+// what the resolve mixes by, so a low-confidence
+// hit cannot double-count reflection energy the
+// planar/env producers already supplied.
+//
+// Denoise (this round): a 5x5 bilateral filter
+// over the march attachment guided by GBuffer
+// depth/normal/roughness (denoise_pixel): spatial
+// Gaussian x depth x normal x roughness weights,
+// hit neighbours only contribute radiance, output
+// alpha is the weighted confidence coverage, so
+// small miss holes inside a hit region fill at
+// reduced confidence and isolated hits smooth
+// without bleeding across depth/normal edges.
+// Background and rough-gated pixels stay exactly 0.
+//
+// Resolve into composite (composite::
+// reflection_resolve_pixel): the denoised SSR
+// net-delta F*(ssr - combined) mixes with the
+// planar net-delta by confidence into the single
+// reflection layer composite binding 1 samples.
+// On the floor a confident SSR hit REPLACES that
+// share of the planar mirror delta (no stacking of
+// two scene reflections); off the floor (planar
+// delta exactly 0) SSR fills glossy surfaces the
+// planar probe cannot reach; on a miss confidence
+// is 0 and the planar layer passes through exact.
+// CPU references march_pixel / denoise_pixel here;
+// the GPU passes (gpu_hiz_march.rt) generate GLSL
+// from these constants and are readback-compared.
 // Registered simplifications: fixed step (no
 // hierarchical tile skipping -- with non-reversed
 // depth01 the max-depth pyramid cannot prove a
 // tile empty in front of the ray, so mip sampling
-// is a footprint approximation), no roughness
-// cone widening, no denoise/temporal. Own
-// semantics, no upstream (GPL) text; bob traced
-// sole acceptance, frames build/ only.
+// is a footprint approximation), cone disc taps
+// instead of a prefiltered combined mip chain,
+// spatial-only denoise (no temporal accumulation).
+// Own semantics, no upstream (GPL) text; bob
+// traced sole acceptance, frames build/ only.
 
 pub const MARCH_MAX_DIST: f32 = 6.0;
 pub const MARCH_STEP_PX: f32 = 2.0;
@@ -43,6 +84,123 @@ pub const MARCH_THICKNESS: f32 = 0.35;
 pub const MARCH_MAX_ROUGHNESS: f32 = 0.5;
 pub const MARCH_MIP: usize = 1;
 pub const MARCH_ORIGIN_BIAS: f32 = 0.03;
+/// Roughness-cone slope scale: cone tangent =
+/// roughness * MARCH_CONE_SCALE (registered
+/// approximation of the GGX lobe width; alpha =
+/// roughness^2 would make the welcome floor cone
+/// sub-pixel and keep the selected-peak bias the
+/// cone exists to remove).
+pub const MARCH_CONE_SCALE: f32 = 1.0;
+pub const MARCH_CONE_MAX_PX: f32 = 32.0;
+/// Confidence fades: hit within this many pixels
+/// of the screen border fades to 0 at the border;
+/// roughness fades from MARCH_CONF_ROUGH_LO to the
+/// march gate; distance fade 1/(1+dist/SCALE).
+pub const MARCH_EDGE_FADE_PX: f32 = 64.0;
+pub const MARCH_CONF_ROUGH_LO: f32 = 0.35;
+pub const MARCH_CONF_DIST_SCALE: f32 = 4.0;
+/// Denoise bilateral guide scales: spatial sigma
+/// in pixels, depth sigma in view metres, normal
+/// weight pow(max(dot,0), MARCH_DENOISE_NORMAL_POW),
+/// roughness sigma.
+pub const MARCH_DENOISE_RADIUS: i32 = 2;
+pub const MARCH_DENOISE_SIGMA_PX: f32 = 1.5;
+pub const MARCH_DENOISE_SIGMA_Z: f32 = 0.35;
+pub const MARCH_DENOISE_NORMAL_POW: f32 = 8.0;
+pub const MARCH_DENOISE_SIGMA_ROUGH: f32 = 0.15;
+
+fn smooth01(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Roughness-cone screen radius in pixels at a hit
+/// `hit_dist` metres along the ray whose view depth
+/// is `hit_z`. Roughness 0 or hit_dist 0 is exactly
+/// 0 (point sample); clamped to MARCH_CONE_MAX_PX.
+pub fn cone_radius_px(
+    roughness: f32,
+    hit_dist: f32,
+    hit_z: f32,
+    focal: f32,
+) -> f32 {
+    (focal * roughness.clamp(0.0, 1.0) * MARCH_CONE_SCALE
+        * hit_dist.max(0.0)
+        / hit_z.max(0.05))
+    .clamp(0.0, MARCH_CONE_MAX_PX)
+}
+
+/// Hit confidence in (0,1]: edge fade of the hit
+/// pixel position, roughness fade, distance fade.
+/// A hit at the screen border, at the roughness
+/// gate, or infinitely far has confidence 0.
+pub fn hit_confidence(
+    hit_px: f32,
+    hit_py: f32,
+    roughness: f32,
+    hit_dist: f32,
+    w: f32,
+    h: f32,
+) -> f32 {
+    let edge = hit_px
+        .min(hit_py)
+        .min(w - 1.0 - hit_px)
+        .min(h - 1.0 - hit_py);
+    let edge_fade = smooth01(edge / MARCH_EDGE_FADE_PX);
+    let rough_fade = 1.0
+        - smooth01(
+            (roughness - MARCH_CONF_ROUGH_LO)
+                / (MARCH_MAX_ROUGHNESS - MARCH_CONF_ROUGH_LO),
+        );
+    let dist_fade =
+        1.0 / (1.0 + hit_dist.max(0.0) / MARCH_CONF_DIST_SCALE);
+    edge_fade * rough_fade * dist_fade
+}
+
+/// Cone-disc sample of the combined colour at hit
+/// pixel (hx, hy) with footprint radius r_px:
+/// centre weight 1/4 + 8 ring taps at radius r_px
+/// (diagonals at r_px/sqrt(2) per axis) weight
+/// 3/32 each; weights sum to 1, flat field exact,
+/// r_px = 0 exact point sample. Tap coordinates
+/// round half up (floor(v+0.5)) on both CPU and
+/// GPU sides.
+pub fn cone_sample(
+    combined: &Vec<[f32; 4]>,
+    hx: f32,
+    hy: f32,
+    r_px: f32,
+    w: usize,
+    h: usize,
+) -> [f32; 3] {
+    let dirs: [[f32; 2]; 8] = [
+        [1.0, 0.0],
+        [-1.0, 0.0],
+        [0.0, 1.0],
+        [0.0, -1.0],
+        [0.70710678, 0.70710678],
+        [0.70710678, -0.70710678],
+        [-0.70710678, 0.70710678],
+        [-0.70710678, -0.70710678],
+    ];
+    let tap = |px: f32, py: f32| -> [f32; 3] {
+        let tx = ((px + 0.5).floor() as i32).clamp(0, w as i32 - 1) as usize;
+        let ty = ((py + 0.5).floor() as i32).clamp(0, h as i32 - 1) as usize;
+        let c = combined[ty * w + tx];
+        [c[0], c[1], c[2]]
+    };
+    let centre = tap(hx, hy);
+    let mut out = [centre[0] * 0.25, centre[1] * 0.25, centre[2] * 0.25];
+    let mut i = 0usize;
+    while i < 8 {
+        let c = tap(hx + dirs[i][0] * r_px, hy + dirs[i][1] * r_px);
+        out[0] += c[0] * 0.09375;
+        out[1] += c[1] * 0.09375;
+        out[2] += c[2] * 0.09375;
+        i += 1;
+    }
+    out
+}
 
 /// Reflection ray for a view-space surface point:
 /// [origin, direction] with the origin biased
@@ -133,14 +291,16 @@ pub fn march_hit(ray_z: f32, surf_depth01: f32, near: f32, far: f32) -> bool {
 /// CPU reference march for one pixel. `hiz_mip` is
 /// the MARCH_MIP level (ceil(w/2) x ceil(h/2)
 /// max-depth01), `combined` the full-res combined
-/// colour sampled on hit. Returns [r, g, b, t]
-/// with t = 0 on miss. Caller gates coverage and
-/// roughness; a camera-bound ray (dir z <= 0.02)
-/// or an endpoint behind the near plane misses.
+/// colour cone-sampled on hit. Returns
+/// [r, g, b, confidence] with confidence 0 on miss.
+/// Caller gates coverage and roughness; a
+/// camera-bound ray (dir z <= 0.02) or an endpoint
+/// behind the near plane misses.
 #[allow(clippy::too_many_arguments)]
 pub fn march_pixel(
     pos: [f32; 3],
     normal: [f32; 3],
+    roughness: f32,
     hiz_mip: &Vec<f32>,
     combined: &Vec<[f32; 4]>,
     focal: f32,
@@ -184,12 +344,104 @@ pub fn march_pixel(
         let ty = ((py as usize) >> MARCH_MIP).min(mh - 1);
         let surf = hiz_mip[ty * mw + tx];
         if march_hit(ray_z, surf, near, far) {
-            let hx = (px as usize).min(w - 1);
-            let hy = (py as usize).min(h - 1);
-            let c = combined[hy * w + hx];
-            return [c[0], c[1], c[2], t];
+            let hit_dist = t * MARCH_MAX_DIST;
+            let r_px = cone_radius_px(roughness, hit_dist, ray_z, focal);
+            let c = cone_sample(combined, px, py, r_px, w, h);
+            let conf = hit_confidence(
+                px, py, roughness, hit_dist, w as f32, h as f32,
+            );
+            return [c[0], c[1], c[2], conf];
         }
         i += 1;
     }
     miss
+}
+
+/// Bilateral denoise CPU reference for one pixel
+/// over the march attachment (`march` rgb = cone
+/// radiance, a = confidence), guided by GBuffer
+/// `header` (r coverage, b roughness, a depth01)
+/// and unit `normal`. Background / rough-gated
+/// centre pixels return exact 0. Neighbour weight
+/// = spatial Gaussian * depth Gaussian (view z) *
+/// normal pow * roughness Gaussian; only covered
+/// neighbours count in the guide denominator, only
+/// confidence > 0 neighbours contribute radiance.
+/// Output alpha = weighted confidence coverage in
+/// [0,1]; a flat hit field passes through exact
+/// (radiance and confidence), an isolated hit in a
+/// miss field keeps its radiance at reduced alpha.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_pixel(
+    march: &Vec<[f32; 4]>,
+    header: &Vec<[f32; 4]>,
+    normal: &Vec<[f32; 3]>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    near: f32,
+    far: f32,
+) -> [f32; 4] {
+    let idx = y * w + x;
+    let centre = header[idx];
+    if centre[0] < 0.5 || centre[2] > MARCH_MAX_ROUGHNESS {
+        return [0.0; 4];
+    }
+    let span = far - near;
+    let cz = near + centre[3] * span;
+    let cn = normal[idx];
+    let mut wsum = 0.0f32;
+    let mut csum = 0.0f32;
+    let mut acc = [0.0f32; 3];
+    let mut dy = -MARCH_DENOISE_RADIUS;
+    while dy <= MARCH_DENOISE_RADIUS {
+        let mut dx = -MARCH_DENOISE_RADIUS;
+        while dx <= MARCH_DENOISE_RADIUS {
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 {
+                let nidx = ny as usize * w + nx as usize;
+                let nh = header[nidx];
+                if nh[0] >= 0.5 {
+                    let nz = near + nh[3] * span;
+                    let nn = normal[nidx];
+                    let ndot = (cn[0] * nn[0] + cn[1] * nn[1]
+                        + cn[2] * nn[2])
+                        .clamp(0.0, 1.0);
+                    let dz = (cz - nz) / MARCH_DENOISE_SIGMA_Z;
+                    let dr = (centre[2] - nh[2])
+                        / MARCH_DENOISE_SIGMA_ROUGH;
+                    let d2 = (dx * dx + dy * dy) as f32;
+                    let weight = (-d2
+                        / (2.0 * MARCH_DENOISE_SIGMA_PX
+                            * MARCH_DENOISE_SIGMA_PX))
+                        .exp()
+                        * (-dz * dz).exp()
+                        * ndot.powf(MARCH_DENOISE_NORMAL_POW)
+                        * (-dr * dr).exp();
+                    wsum += weight;
+                    let m = march[nidx];
+                    if m[3] > 0.0 {
+                        let cw = weight * m[3];
+                        csum += cw;
+                        acc[0] += cw * m[0];
+                        acc[1] += cw * m[1];
+                        acc[2] += cw * m[2];
+                    }
+                }
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    if csum <= 0.0 || wsum <= 0.0 {
+        return [0.0; 4];
+    }
+    [
+        acc[0] / csum,
+        acc[1] / csum,
+        acc[2] / csum,
+        (csum / wsum).clamp(0.0, 1.0),
+    ]
 }
