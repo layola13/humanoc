@@ -1,0 +1,195 @@
+// HiZ screen-space ray marching (eevee branch
+// line 7): the true-execution consumer of the HiZ
+// depth pyramid + GBuffer depth/normal exports.
+// Per covered pixel with roughness at or below
+// MARCH_MAX_ROUGHNESS, the view reflection ray is
+// marched in screen space against HiZ mip
+// MARCH_MIP (2x2 max-depth texels, the pyramid the
+// welcome frame already builds): the ray segment
+// origin -> origin + reflect * MARCH_MAX_DIST is
+// projected once, then stepped at MARCH_STEP_PX
+// screen spacing (capped MARCH_MAX_STEPS), ray view
+// depth interpolated linearly along the projected
+// segment (registered screen-linear approximation,
+// not perspective-correct ray parameterisation).
+// A hit is ray depth at or behind the HiZ surface
+// depth but within MARCH_THICKNESS metres behind
+// it (the screen-thickness term: crossings deeper
+// than that are behind a thin occluder, not on
+// it); background texels (depth01 ~ 1) never hit.
+// Hit radiance is the combined colour at the hit
+// pixel; alpha carries the segment fraction t of
+// the hit (0 = miss/background/rough-gated).
+// The pass writes its own attachment and does not
+// feed composite yet (planar/env slots unchanged);
+// it is the screen-space reflection producer a
+// later round can fold in. CPU reference
+// march_pixel over the readback pyramid; the GPU
+// pass (gpu_hiz_march.rt) generates GLSL from
+// these constants and is readback-compared.
+// Registered simplifications: fixed step (no
+// hierarchical tile skipping -- with non-reversed
+// depth01 the max-depth pyramid cannot prove a
+// tile empty in front of the ray, so mip sampling
+// is a footprint approximation), no roughness
+// cone widening, no denoise/temporal. Own
+// semantics, no upstream (GPL) text; bob traced
+// sole acceptance, frames build/ only.
+
+pub const MARCH_MAX_DIST: f32 = 6.0;
+pub const MARCH_STEP_PX: f32 = 2.0;
+pub const MARCH_MAX_STEPS: usize = 320;
+pub const MARCH_THICKNESS: f32 = 0.35;
+pub const MARCH_MAX_ROUGHNESS: f32 = 0.5;
+pub const MARCH_MIP: usize = 1;
+pub const MARCH_ORIGIN_BIAS: f32 = 0.03;
+
+/// Reflection ray for a view-space surface point:
+/// [origin, direction] with the origin biased
+/// along the reflection direction so the first
+/// steps do not self-hit the originating texel.
+/// Direction z <= 0 rays head back toward the
+/// camera plane and cannot hit screen content.
+pub fn reflection_ray(
+    pos: [f32; 3],
+    normal: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let plen = (pos[0] * pos[0] + pos[1] * pos[1]
+        + pos[2] * pos[2])
+        .sqrt()
+        .max(1e-6);
+    let view = [-pos[0] / plen, -pos[1] / plen, -pos[2] / plen];
+    let nlen = (normal[0] * normal[0]
+        + normal[1] * normal[1]
+        + normal[2] * normal[2])
+        .sqrt()
+        .max(1e-6);
+    let n = [
+        normal[0] / nlen,
+        normal[1] / nlen,
+        normal[2] / nlen,
+    ];
+    let ndv = n[0] * view[0] + n[1] * view[1] + n[2] * view[2];
+    let dir = [
+        2.0 * ndv * n[0] - view[0],
+        2.0 * ndv * n[1] - view[1],
+        2.0 * ndv * n[2] - view[2],
+    ];
+    let origin = [
+        pos[0] + dir[0] * MARCH_ORIGIN_BIAS,
+        pos[1] + dir[1] * MARCH_ORIGIN_BIAS,
+        pos[2] + dir[2] * MARCH_ORIGIN_BIAS,
+    ];
+    (origin, dir)
+}
+
+/// Project a view point to pixel coordinates
+/// (welcome GBuffer convention: cx = w/2 +
+/// focal*x/z, cy = h/2 - focal*y/z).
+pub fn project(
+    pos: [f32; 3],
+    focal: f32,
+    w: f32,
+    h: f32,
+) -> [f32; 2] {
+    [
+        w * 0.5 + focal * pos[0] / pos[2],
+        h * 0.5 - focal * pos[1] / pos[2],
+    ]
+}
+
+/// View position from pixel + depth01 (inverse of
+/// project with z = near + depth01 * span).
+pub fn view_pos(
+    px: f32,
+    py: f32,
+    depth01: f32,
+    focal: f32,
+    near: f32,
+    far: f32,
+    w: f32,
+    h: f32,
+) -> [f32; 3] {
+    let z = near + depth01 * (far - near);
+    [
+        (px - w * 0.5) / focal * z,
+        -(py - h * 0.5) / focal * z,
+        z,
+    ]
+}
+
+/// Hit test at one march sample: ray view depth
+/// against the HiZ surface depth01. Background
+/// (depth01 >= 0.999) never hits; the ray must be
+/// at/behind the surface within the thickness.
+pub fn march_hit(ray_z: f32, surf_depth01: f32, near: f32, far: f32) -> bool {
+    if surf_depth01 >= 0.999 {
+        return false;
+    }
+    let surf_z = near + surf_depth01 * (far - near);
+    ray_z >= surf_z && ray_z - surf_z <= MARCH_THICKNESS
+}
+
+/// CPU reference march for one pixel. `hiz_mip` is
+/// the MARCH_MIP level (ceil(w/2) x ceil(h/2)
+/// max-depth01), `combined` the full-res combined
+/// colour sampled on hit. Returns [r, g, b, t]
+/// with t = 0 on miss. Caller gates coverage and
+/// roughness; a camera-bound ray (dir z <= 0.02)
+/// or an endpoint behind the near plane misses.
+#[allow(clippy::too_many_arguments)]
+pub fn march_pixel(
+    pos: [f32; 3],
+    normal: [f32; 3],
+    hiz_mip: &Vec<f32>,
+    combined: &Vec<[f32; 4]>,
+    focal: f32,
+    near: f32,
+    far: f32,
+    w: usize,
+    h: usize,
+) -> [f32; 4] {
+    let miss = [0.0f32; 4];
+    let (origin, dir) = reflection_ray(pos, normal);
+    if dir[2] <= 0.02 {
+        return miss;
+    }
+    let end = [
+        origin[0] + dir[0] * MARCH_MAX_DIST,
+        origin[1] + dir[1] * MARCH_MAX_DIST,
+        origin[2] + dir[2] * MARCH_MAX_DIST,
+    ];
+    if end[2] <= near {
+        return miss;
+    }
+    let a = project(origin, focal, w as f32, h as f32);
+    let b = project(end, focal, w as f32, h as f32);
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_px = (dx * dx + dy * dy).sqrt();
+    let steps = ((len_px / MARCH_STEP_PX).ceil() as usize)
+        .clamp(1, MARCH_MAX_STEPS);
+    let mw = (w + 1) / 2;
+    let mh = (h + 1) / 2;
+    let mut i = 1usize;
+    while i <= steps {
+        let t = i as f32 / steps as f32;
+        let px = a[0] + dx * t;
+        let py = a[1] + dy * t;
+        if px < 0.0 || py < 0.0 || px >= w as f32 || py >= h as f32 {
+            return miss;
+        }
+        let ray_z = origin[2] + (end[2] - origin[2]) * t;
+        let tx = ((px as usize) >> MARCH_MIP).min(mw - 1);
+        let ty = ((py as usize) >> MARCH_MIP).min(mh - 1);
+        let surf = hiz_mip[ty * mw + tx];
+        if march_hit(ray_z, surf, near, far) {
+            let hx = (px as usize).min(w - 1);
+            let hy = (py as usize).min(h - 1);
+            let c = combined[hy * w + hx];
+            return [c[0], c[1], c[2], t];
+        }
+        i += 1;
+    }
+    miss
+}

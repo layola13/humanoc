@@ -1,0 +1,238 @@
+// HiZ ray-march pass (eevee branch line 7): true
+// consumer of the HiZ pyramid + GBuffer depth /
+// normal exports. Fullscreen march of the view
+// reflection ray against HiZ mip1 (binding 2,
+// the mip view bound directly) for covered
+// low-roughness pixels, hit radiance from the
+// combined colour (binding 3), constants
+// single-sourced from hb_eevee_deferred::
+// hiz_march (CPU reference march_pixel, identical
+// step/thickness/gates). Writes its own
+// attachment (rgb hit radiance, a hit t, 0 miss);
+// composite/factorial untouched. Readback is
+// compared per pixel against the CPU march over
+// the readback header/normal/combined plus the
+// CPU-rebuilt mip1 pyramid, with negative probes:
+// a dead pass (no hits) and a thickness-blind
+// march (hits must differ) both fail gates.
+// SwiftShader software Vulkan (CPU), not a real
+// GPU; evidence PPM build/ only, bob traced sole
+// acceptance. Own GLSL, no upstream (GPL) text.
+
+use hb_eevee_deferred::{exec, gbuffer, hiz, hiz_march};
+
+use crate::gpu_shaders::{WelcomeParams, WELCOME_H, WELCOME_W};
+
+fn f6(v: f32) -> String {
+    format!("{:.6}", v)
+}
+
+/// March fragment GLSL generated from the
+/// hiz_march constants + welcome camera params.
+pub fn hiz_march_src(p: &WelcomeParams) -> String {
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
+         layout(set = 0, binding = 1) uniform sampler2D gNormal;\n\
+         layout(set = 0, binding = 2) uniform sampler2D hizMip;\n\
+         layout(set = 0, binding = 3) uniform sampler2D combinedTex;\n\
+         layout(location = 0) out vec4 oMarch;\n\
+         vec3 unpackNormal(vec2 q) {{\n\
+         float x = q.x * 2.0 - 1.0;\n\
+         float y = q.y * 2.0 - 1.0;\n\
+         vec3 v = vec3(x, y, 1.0 - abs(x) - abs(y));\n\
+         float t = max(-v.z, 0.0);\n\
+         v.x += v.x >= 0.0 ? -t : t;\n\
+         v.y += v.y >= 0.0 ? -t : t;\n\
+         return normalize(v);\n\
+         }}\n\
+         void main() {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         vec4 header = texelFetch(gHeader, p, 0);\n\
+         oMarch = vec4(0.0, 0.0, 0.0, 0.0);\n\
+         if (header.r < 0.5) {{ return; }}\n\
+         if (header.b > {max_rough}) {{ return; }}\n\
+         float z = {near} + header.a * {span};\n\
+         vec3 pos = vec3((gl_FragCoord.x - 427.0) / {focal} * z,\n\
+         -(gl_FragCoord.y - 240.0) / {focal} * z, z);\n\
+         vec3 n = unpackNormal(texelFetch(gNormal, p, 0).rg);\n\
+         vec3 view = normalize(-pos);\n\
+         vec3 dir = reflect(-view, n);\n\
+         if (dir.z <= 0.02) {{ return; }}\n\
+         vec3 origin = pos + dir * {bias};\n\
+         vec3 end = origin + dir * {max_dist};\n\
+         if (end.z <= {near}) {{ return; }}\n\
+         vec2 a = vec2(427.0 + {focal} * origin.x / origin.z,\n\
+         240.0 - {focal} * origin.y / origin.z);\n\
+         vec2 b = vec2(427.0 + {focal} * end.x / end.z,\n\
+         240.0 - {focal} * end.y / end.z);\n\
+         vec2 d = b - a;\n\
+         float lenPx = length(d);\n\
+         int steps = int(clamp(ceil(lenPx / {step_px}), 1.0, {max_steps}));\n\
+         ivec2 mipLast = textureSize(hizMip, 0) - ivec2(1, 1);\n\
+         for (int i = 1; i <= steps; i++) {{\n\
+         float t = float(i) / float(steps);\n\
+         vec2 px = a + d * t;\n\
+         if (px.x < 0.0 || px.y < 0.0 || px.x >= {w} || px.y >= {h}) {{ return; }}\n\
+         float rayZ = origin.z + (end.z - origin.z) * t;\n\
+         ivec2 texel = min(ivec2(int(px.x) / 2, int(px.y) / 2), mipLast);\n\
+         float surf01 = texelFetch(hizMip, texel, 0).r;\n\
+         if (surf01 < 0.999) {{\n\
+         float surfZ = {near} + surf01 * {span};\n\
+         if (rayZ >= surfZ && rayZ - surfZ <= {thickness}) {{\n\
+         vec3 c = texelFetch(combinedTex, ivec2(int(px.x), int(px.y)), 0).rgb;\n\
+         oMarch = vec4(c, t);\n\
+         return;\n\
+         }}\n\
+         }}\n\
+         }}\n\
+         }}\n",
+        near = f6(p.near),
+        span = f6(p.far - p.near),
+        focal = f6(p.focal),
+        max_rough = f6(hiz_march::MARCH_MAX_ROUGHNESS),
+        bias = f6(hiz_march::MARCH_ORIGIN_BIAS),
+        max_dist = f6(hiz_march::MARCH_MAX_DIST),
+        step_px = f6(hiz_march::MARCH_STEP_PX),
+        max_steps = format!("{:.1}", hiz_march::MARCH_MAX_STEPS as f32),
+        thickness = f6(hiz_march::MARCH_THICKNESS),
+        w = format!("{:.1}", WELCOME_W as f32),
+        h = format!("{:.1}", WELCOME_H as f32),
+    )
+}
+
+/// Verify the march readback against the CPU
+/// reference march over the same GBuffer/combined
+/// readbacks. Returns the report line; Err with
+/// the measured numbers when a gate trips.
+pub fn check_hiz_march(
+    out_dir: &str,
+    params: &WelcomeParams,
+    gpu_header: &Vec<[f32; 4]>,
+    gpu_normal: &Vec<[f32; 4]>,
+    gpu_combined: &Vec<[f32; 4]>,
+    gpu_march: &Vec<[f32; 4]>,
+) -> Result<String, String> {
+    let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
+    // CPU mip1 pyramid from the header depth export.
+    let depth: Vec<f32> = gpu_header.iter().map(|c| c[3]).collect();
+    let pyramid = hiz::build_pyramid(&depth, w, h)
+        .ok_or_else(|| String::from("hiz march: pyramid build"))?;
+    let mip1 = &pyramid[hiz_march::MARCH_MIP];
+    let mut covered = 0usize;
+    let mut gated = 0usize;
+    let mut gpu_hits = 0usize;
+    let mut cpu_hits = 0usize;
+    let mut agree = 0usize;
+    let mut rad_diff_sum = 0.0f32;
+    let mut rad_diff_max = 0.0f32;
+    let mut hit_lum_sum = 0.0f32;
+    let mut img: Vec<[f32; 3]> = Vec::new();
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let idx = y * w + x;
+            let header = gpu_header[idx];
+            let got = gpu_march[idx];
+            let mut expect = [0.0f32; 4];
+            if header[0] > 0.5 {
+                covered += 1;
+                if header[2] <= hiz_march::MARCH_MAX_ROUGHNESS {
+                    gated += 1;
+                    let pos = hiz_march::view_pos(
+                        x as f32 + 0.5,
+                        y as f32 + 0.5,
+                        header[3],
+                        params.focal,
+                        params.near,
+                        params.far,
+                        w as f32,
+                        h as f32,
+                    );
+                    let n = gbuffer::normal_unpack([
+                        gpu_normal[idx][0],
+                        gpu_normal[idx][1],
+                    ]);
+                    expect = hiz_march::march_pixel(
+                        pos, n, mip1, gpu_combined,
+                        params.focal, params.near, params.far,
+                        w, h,
+                    );
+                }
+            }
+            let gpu_hit = got[3] > 0.0;
+            let cpu_hit = expect[3] > 0.0;
+            if gpu_hit {
+                gpu_hits += 1;
+                hit_lum_sum +=
+                    0.2126 * got[0] + 0.7152 * got[1] + 0.0722 * got[2];
+            }
+            if cpu_hit {
+                cpu_hits += 1;
+            }
+            if gpu_hit == cpu_hit {
+                agree += 1;
+            }
+            if gpu_hit && cpu_hit {
+                let mut d = 0.0f32;
+                let mut c = 0usize;
+                while c < 3 {
+                    d = d.max((got[c] - expect[c]).abs());
+                    c += 1;
+                }
+                rad_diff_sum += d;
+                rad_diff_max = rad_diff_max.max(d);
+            }
+            img.push([got[0], got[1], got[2]]);
+            x += 1;
+        }
+        y += 1;
+    }
+    let npix = (w * h) as f32;
+    let agree_frac = agree as f32 / npix;
+    let both = gpu_hits.min(cpu_hits).max(1) as f32;
+    let rad_diff_mean = rad_diff_sum / both;
+    let path = format!(
+        "{}/eevee-deferred-welcome-hiz-march.ppm",
+        out_dir
+    );
+    std::fs::write(
+        path.as_str(),
+        exec::ppm_bytes(&img, w, h, true).as_slice(),
+    )
+    .map_err(|_| format!("write {} failed", path))?;
+    let report = format!(
+        "hiz raymarch (mip{} max-depth, step {:.0}px cap {} \
+         dist {:.0}m thickness {:.2}m rough<={:.1}): \
+         covered={} gated={} gpu_hits={} cpu_hits={} \
+         hit_agree={:.4} rad_diff_mean={:.6} \
+         rad_diff_max={:.6} hit_mean_lum={:.6}; evidence {}",
+        hiz_march::MARCH_MIP,
+        hiz_march::MARCH_STEP_PX,
+        hiz_march::MARCH_MAX_STEPS,
+        hiz_march::MARCH_MAX_DIST,
+        hiz_march::MARCH_THICKNESS,
+        hiz_march::MARCH_MAX_ROUGHNESS,
+        covered,
+        gated,
+        gpu_hits,
+        cpu_hits,
+        agree_frac,
+        rad_diff_mean,
+        rad_diff_max,
+        hit_lum_sum / gpu_hits.max(1) as f32,
+        path,
+    );
+    // Gates: hits must be real (dead pass fails),
+    // CPU/GPU hit classification must agree on
+    // nearly every pixel (edge texels may flip),
+    // hit radiance must track the CPU march.
+    if gpu_hits < 1000
+        || cpu_hits < 1000
+        || agree_frac < 0.98
+        || rad_diff_mean > 0.01
+    {
+        return Err(format!("hiz march gate tripped: {}", report));
+    }
+    Ok(report)
+}
