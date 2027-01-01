@@ -1443,6 +1443,88 @@ GGX/envAtlas/GPU glare loud blocked、真
 GPU 未验；eevee 帧只落 build/，不进
 preview/台账，bob traced 唯一验收。
 
+## bloom cap 部分守恒 + glow clamp 退补偿（线1，2027-01-02）
+
+诊断先行（同树基线 4-sample 复现：welcome mean
+(72.4,69.2,63.0) bright 12.24/core 4.74/halo
+6.84/dark 28.14 vs bob traced (70.4,71.4,60.1)
+14.95/4.69/6.19/28.29，MAE (28.49,28.00,28.86)，
+G 缺口 -2.2）：4x4 网格 bright 缺口是空间偶极
+（左列 r2/r3 eevee bright 20.5/19.5% vs bob 0，
+c1 列 bob 57.5/26.3/19.2/15.8 vs eevee
+14.6/14.8/3.2/8.3，面板位置偏移登记不追）；
+直方图 96-128 带过剩、128-160 带缺（eevee
+2.86%）；bloom redistribute_scale 顶 cap 2.000，
+线性能量守恒投递被截。glow 中心 clamp inset
+0.08 是右部 env/地板缺光的旧补偿，方向 env +
+bounce + indirect 落地后右列 dG 已转正过剩
+（col11-14 +10.8/+9.6/+13.4/+10.7），假峰在
+收 MAE 税。
+
+机制（真分布、Eevee GPL 一行不抄）：(1)
+`bloom_glare` 新增 redistribute_cap 参数 +
+`ComposeConfig.bloom_redistribute_cap` 逐场景
+（welcome 2.2，car 保持默认 2.0；非正/非有限
+loud，cap=1 无 lift、放宽 scale 上升负向探针
+入 selftest core 226->227）；(2) welcome glow
+clamp inset 0.08->0.03（中心回向真帧外投影），
+bg_glow_strength 0.082->0.092 回补投递 teal
+云；(3) compose CLI factorial arg13/14/15
+（bloom cap/threshold/scale，-1=cfg）与
+HB_EEVEE_SKIP_SIBLING_SELFTEST=1 筛选开关
+（core 自测恒跑、跳过兄弟套件大声打印，筛选
+数不作 probe 证据，定版全 probe 不跳）。
+
+factorial（welcome 854x480，同二进制 A/B 筛选
+2 samples，base bright 12.18/core 4.82/halo
+6.86/dark 28.21、MAE (28.47,27.97,28.82)，
+勿重试）：cap 单独 2.4/2.8/3.2 bright
+12.73/13.26/13.81 但 core 5.12/5.43/5.77、
+halo 7.21/7.79/8.28、MAE 全涨否决；
+threshold 0.24 bright 12.39 core 4.88 MAE 全涨
+否决；bloom scale 2.3 bright 12.61 core 5.04
+halo 7.11 MAE 全涨否决；beam 0.5+glow 0.078 /
+beam 0.15+glow 0.086 与基线逐数近同否决；
+shoulder 0.68+knee 0.75 halo 5.22/MAE 降但
+bright 11.91/dark 29.24 否决；shoulder
+0.74+knee 0.5 halo 8.32 否决；glow 0.09 单独
+halo 7.00 MAE 涨否决；clamp 0.04 单独 MAE
+(28.03,27.34,28.30) 全降、带平、G 缺口扩大；
+clamp 0+glow 0.095 MAE (27.81,26.90,27.86)
+最低但 dark 28.82/halo 7.08；clamp 0+cap
+2.2+glow 0.095 bright 12.55 dark 28.62；
+定版 clamp 0.03+cap 2.2+glow 0.092 筛选格
+bright 12.53/core 4.98/halo 7.13/dark 28.24、
+mean (72.5,69.6,63.4) G 缺口 -1.8、MAE
+(28.26,27.49,28.61) 三通道全降。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan
+非真 GPU，854x480，8 samples，selftest core
+227、compose 八线全绿 core227 light53
+deferred68 material144 probe135 volume230
+post257 shader101，GPU/CPU exact 100%
+max_byte_diff 1，bloom/reflect 双 present
+未削，redistribute_scale 2.200、bloom
+mean_added G 0.03329->0.03654、reflect
+39379px；坏 ICD exit3 loud BLOCKED 帧 mtime
+不变）：welcome mean (72.4,69.2,63.0)->
+(72.6,69.6,63.5) vs bob (70.4,71.4,60.1)，
+G 缺口 -2.2->-1.8、bright 12.25%->12.60%
+（14.95）向 bob，MAE (28.27,27.51,28.64)
+（2-sample 筛选格 MAE (28.47,27.97,28.82)->
+(28.26,27.49,28.61) 三通道全降）；core
+4.68%->4.86%（4.69）、halo 6.84%->7.11%
+（6.19）回退如实登记，dark 28.21%（28.29）
+近 bob。car 数值不变 mean (62.1,46.8,38.0)
+bright 12.88/core 2.03/halo 4.91/dark 60.26，
+glow mean_added 精确 0、bloom scale 1.299
+未顶 cap。残余：bright -2.35（面板偶极）、
+halo +0.92、core +0.17、G -1.8、centre
+body-mirror 缺光、LTC/真 GGX/envAtlas/GPU
+glare loud blocked、真 GPU 未验；eevee 帧只
+落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
