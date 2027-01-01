@@ -230,4 +230,258 @@ let () =
     "probe ok: eevee-core-gpu film accumulate/resolve/display \
      executed on Vulkan (SwiftShader software) and compared \
      against the CPU accumulator; shading CPU reference, \
-     bob traced sole acceptance"
+     bob traced sole acceptance";;
+
+(* ---- Welcome scene wiring stage ----
+   Real Extract + GLB parts (gen.ml regenerated when
+   missing, same as tools/pc_render_welcome.ml) ->
+   executor shading steps rasterise welcome on CPU ->
+   film accumulate/resolve/display on GPU (SwiftShader)
+   at 854x480 -> side-by-side + quantified comparison
+   against the bob traced preview under build/ only.
+   bob traced remains the sole acceptance truth; the
+   eevee frame enters no preview/gallery/ledger and the
+   numbers below are a difference report, not a
+   similarity score. *)
+#use "png_palette.ml";;
+
+let decode_png path =
+  let data = Png_palette.read_file path in
+  if String.length data < 8
+     || String.sub data 0 8 <> "\137PNG\r\n\026\n" then
+    failwith (path ^ " is not a PNG");
+  let pos = ref 8 in
+  let w = ref 0 and h = ref 0 and ctype = ref (-1) in
+  let idat = Buffer.create 65536 in
+  while !pos + 8 <= String.length data do
+    let len = Png_palette.be32 data !pos in
+    let typ = String.sub data (!pos + 4) 4 in
+    let chunk = String.sub data (!pos + 8) len in
+    (match typ with
+     | "IHDR" ->
+         w := Png_palette.be32 chunk 0;
+         h := Png_palette.be32 chunk 4;
+         if Char.code chunk.[8] <> 8 then
+           failwith (path ^ " bit depth <> 8");
+         ctype := Char.code chunk.[9];
+         if Char.code chunk.[12] <> 0 then
+           failwith (path ^ " interlaced, unsupported")
+     | "IDAT" -> Buffer.add_string idat chunk
+     | _ -> ());
+    pos := !pos + 12 + len
+  done;
+  let channels =
+    match !ctype with
+    | 2 -> 3
+    | 6 -> 4
+    | other ->
+        failwith
+          (Printf.sprintf "%s colour type %d" path other)
+  in
+  let raw = Png_palette.inflate_zlib (Buffer.contents idat) in
+  let stride = !w * channels in
+  let out = Bytes.create (!w * !h * 3) in
+  let prev = Bytes.make stride '\000' in
+  for y = 0 to !h - 1 do
+    let filter = Char.code raw.[y * (stride + 1)] in
+    let row =
+      Bytes.of_string
+        (String.sub raw (y * (stride + 1) + 1) stride)
+    in
+    for x = 0 to stride - 1 do
+      let a =
+        if x >= channels then
+          Char.code (Bytes.get row (x - channels))
+        else 0
+      in
+      let b = Char.code (Bytes.get prev x) in
+      let c =
+        if x >= channels then
+          Char.code (Bytes.get prev (x - channels))
+        else 0
+      in
+      let v = Char.code (Bytes.get row x) in
+      let recon =
+        match filter with
+        | 0 -> v
+        | 1 -> (v + a) land 0xFF
+        | 2 -> (v + b) land 0xFF
+        | 3 -> (v + (a + b) / 2) land 0xFF
+        | 4 ->
+            let p = a + b - c in
+            let pa = abs (p - a) and pb = abs (p - b)
+            and pc = abs (p - c) in
+            let pr =
+              if pa <= pb && pa <= pc then a
+              else if pb <= pc then b
+              else c
+            in
+            (v + pr) land 0xFF
+        | other ->
+            failwith
+              (Printf.sprintf "%s filter %d" path other)
+      in
+      Bytes.set row x (Char.chr recon)
+    done;
+    Bytes.blit row 0 prev 0 stride;
+    for x = 0 to !w - 1 do
+      for ch = 0 to 2 do
+        Bytes.set out ((y * !w + x) * 3 + ch)
+          (Bytes.get row (x * channels + ch))
+      done
+    done
+  done;
+  (!w, !h, Bytes.to_string out)
+
+let read_ppm path =
+  let data = Png_palette.read_file path in
+  let header = "P6\n854 480\n255\n" in
+  let hlen = String.length header in
+  if String.length data <> hlen + 854 * 480 * 3
+     || String.sub data 0 hlen <> header then
+    failwith (path ^ " is not an 854x480 P6 ppm");
+  String.sub data hlen (854 * 480 * 3)
+
+(* mean_rgb, coverage proxy (lum > corner lum + 12),
+   reflection-zone (bottom 38% rows) mean lum + bright
+   fraction (lum > 60). *)
+let frame_stats w h rgb =
+  let n = w * h in
+  let lum i =
+    let r = float_of_int (Char.code rgb.[i * 3]) in
+    let g = float_of_int (Char.code rgb.[i * 3 + 1]) in
+    let b = float_of_int (Char.code rgb.[i * 3 + 2]) in
+    (0.2126 *. r) +. (0.7152 *. g) +. (0.0722 *. b)
+  in
+  let corner = lum 0 in
+  let sum = Array.make 3 0.0 in
+  let covered = ref 0 in
+  let zone_y = int_of_float (0.62 *. float_of_int h) in
+  let zone_n = ref 0 and zone_sum = ref 0.0 in
+  let zone_bright = ref 0 in
+  for y = 0 to h - 1 do
+    for x = 0 to w - 1 do
+      let i = (y * w) + x in
+      for ch = 0 to 2 do
+        sum.(ch) <-
+          sum.(ch) +. float_of_int (Char.code rgb.[i * 3 + ch])
+      done;
+      let l = lum i in
+      if l > corner +. 12.0 then incr covered;
+      if y >= zone_y then begin
+        incr zone_n;
+        zone_sum := !zone_sum +. l;
+        if l > 60.0 then incr zone_bright
+      end
+    done
+  done;
+  ( Array.map (fun s -> s /. float_of_int n) sum,
+    float_of_int !covered /. float_of_int n,
+    !zone_sum /. float_of_int !zone_n,
+    float_of_int !zone_bright /. float_of_int !zone_n )
+
+let () =
+  let welcome_dir = "examples/playcanvas_welcome" in
+  if not (Sys.file_exists (welcome_dir ^ "/body.glb")) then begin
+    if Sys.getenv_opt "HB_CLI" = None
+       && Sys.file_exists "build/hb_cli" then
+      Unix.putenv "HB_CLI"
+        (Filename.concat (Sys.getcwd ()) "build/hb_cli");
+    run
+      [ "sh"; "-c";
+        "cd " ^ Filename.quote welcome_dir ^ " && ocaml gen.ml" ]
+  end;
+  let icd =
+    getenv_or "EEVEE_GPU_ICD"
+      "/opt/meta-chromium/vk_swiftshader_icd.json"
+  in
+  let ev = getenv_or "EEVEE_WELCOME_EV" "0.0" in
+  let cmd =
+    "VK_ICD_FILENAMES=" ^ Filename.quote icd ^ " "
+    ^ String.concat " "
+        (List.map Filename.quote
+           [ gpu_bin; "--welcome"; welcome_dir;
+             "build/eevee-welcome"; "16"; ev ])
+  in
+  Printf.printf "+ %s\n%!" cmd;
+  let code = Sys.command cmd in
+  if code <> 0 then begin
+    Printf.eprintf
+      "eevee-welcome probe FAILED: binary exit %d \
+       (3 = no Vulkan ICD/device or missing GLB part, \
+       loud BLOCKED)\n%!"
+      code;
+    exit code
+  end;
+  verify_ppm "build/eevee-welcome.ppm" 854 480;
+  verify_ppm "build/eevee-welcome-cpu.ppm" 854 480;
+  let eevee = read_ppm "build/eevee-welcome.ppm" in
+  let (bw, bh, bob) =
+    decode_png "preview/png/playcanvas_welcome.png"
+  in
+  if bw <> 854 || bh <> 480 then
+    failwith
+      (Printf.sprintf "bob preview %dx%d, want 854x480" bw bh);
+  let n = 854 * 480 in
+  let mae = Array.make 3 0.0 in
+  let mse = ref 0.0 in
+  for i = 0 to n - 1 do
+    for ch = 0 to 2 do
+      let d =
+        float_of_int (Char.code eevee.[i * 3 + ch])
+        -. float_of_int (Char.code bob.[i * 3 + ch])
+      in
+      mae.(ch) <- mae.(ch) +. abs_float d;
+      mse := !mse +. (d *. d)
+    done
+  done;
+  let mae = Array.map (fun s -> s /. float_of_int n) mae in
+  let rmse = sqrt (!mse /. float_of_int (n * 3)) in
+  let (bmean, bcov, bzone, bbright) = frame_stats 854 480 bob in
+  let (emean, ecov, ezone, ebright) =
+    frame_stats 854 480 eevee
+  in
+  let side = Bytes.create (854 * 2 * 480 * 3) in
+  for y = 0 to 479 do
+    Bytes.blit_string bob (y * 854 * 3) side
+      (y * 854 * 2 * 3) (854 * 3);
+    Bytes.blit_string eevee (y * 854 * 3) side
+      ((y * 854 * 2 * 3) + (854 * 3)) (854 * 3)
+  done;
+  Png_palette.write_png_rgb8
+    "build/eevee-welcome-side-by-side.png" (854 * 2) 480
+    (Bytes.to_string side);
+  let lines =
+    [ "eevee welcome vs bob traced (854x480, build/ only)";
+      "left=bob traced preview/png/playcanvas_welcome.png \
+       right=eevee (welcome Extract+GLB CPU raster -> \
+       executor -> GPU film SwiftShader)";
+      Printf.sprintf
+        "bob   mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
+         reflection_zone_mean_lum=%.1f bright_frac=%.4f"
+        bmean.(0) bmean.(1) bmean.(2) bcov bzone bbright;
+      Printf.sprintf
+        "eevee mean_rgb=(%.1f,%.1f,%.1f) coverage_proxy=%.4f \
+         reflection_zone_mean_lum=%.1f bright_frac=%.4f"
+        emean.(0) emean.(1) emean.(2) ecov ezone ebright;
+      Printf.sprintf
+        "diff mae_rgb=(%.2f,%.2f,%.2f) rmse=%.2f \
+         mean_delta=(%.1f,%.1f,%.1f) coverage_delta=%.4f \
+         zone_lum_delta=%.1f zone_bright_delta=%.4f (byte \
+         units; different renderer/lighting, not a \
+         similarity score, no ledger)"
+        mae.(0) mae.(1) mae.(2) rmse
+        (emean.(0) -. bmean.(0))
+        (emean.(1) -. bmean.(1))
+        (emean.(2) -. bmean.(2))
+        (ecov -. bcov) (ezone -. bzone) (ebright -. bbright) ]
+  in
+  List.iter print_endline lines;
+  let oc = open_out "build/eevee-welcome-stats.txt" in
+  List.iter (fun l -> output_string oc (l ^ "\n")) lines;
+  close_out oc;
+  print_endline
+    "probe ok: eevee welcome frame executed (Extract+GLB \
+     raster, GPU film SwiftShader) and compared against \
+     bob traced preview under build/; bob traced sole \
+     acceptance, eevee frame in no preview/ledger"

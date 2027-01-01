@@ -35,6 +35,8 @@ use hb_eevee_core::gpu_film::{
     compare_rgba8, diff_rgba8, run_frame_capturing,
 };
 use hb_eevee_core::passes::FrameConfig;
+use hb_eevee_core::welcome_glb::attach_glb;
+use hb_eevee_core::welcome_scene::parse_humanoc;
 
 fn fail(msg: String) -> ! {
     use std::io::Write;
@@ -75,24 +77,55 @@ fn main() {
         Err(e) => fail(format!("selftest: {}", e.msg)),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let prefix = if args.is_empty() {
-        String::from("build/eevee-core-gpu")
-    } else {
-        args[0].clone()
-    };
-    let width: usize = parse_or(&args, 1, 160, "width");
-    let height: usize = parse_or(&args, 2, 120, "height");
-    let samples: u64 = parse_or(&args, 3, 16, "samples");
-    let exposure: f64 = parse_or(&args, 4, 0.0, "exposure_ev");
+    // Welcome mode: --welcome <example_dir> [out_prefix]
+    // [samples] [exposure_ev]. Real Extract + GLB parts
+    // at 854x480; shading steps rasterise the welcome
+    // scene on CPU, film accumulate/resolve/display run
+    // on GPU below. Missing generated GLB parts are loud
+    // BLOCKED (exit 3), never a proxy scene.
+    let welcome_mode =
+        !args.is_empty() && args[0] == "--welcome";
+    let (prefix, width, height, samples, exposure) =
+        if welcome_mode {
+            if args.len() < 2 {
+                fail(String::from(
+                    "--welcome needs <example_dir>",
+                ));
+            }
+            (
+                if args.len() > 2 {
+                    args[2].clone()
+                } else {
+                    String::from("build/eevee-welcome")
+                },
+                854usize,
+                480usize,
+                parse_or(&args, 3, 16u64, "samples"),
+                parse_or(&args, 4, 0.0f64, "exposure_ev"),
+            )
+        } else {
+            (
+                if args.is_empty() {
+                    String::from("build/eevee-core-gpu")
+                } else {
+                    args[0].clone()
+                },
+                parse_or(&args, 1, 160usize, "width"),
+                parse_or(&args, 2, 120usize, "height"),
+                parse_or(&args, 3, 16u64, "samples"),
+                parse_or(&args, 4, 0.0f64, "exposure_ev"),
+            )
+        };
 
-    // Full-feature config, same as the CPU probe: raycast
-    // + volume + postfx + debug draws all execute through
-    // the executor before each film accumulate.
+    // Analytic mode: full-feature config, same as the CPU
+    // probe. Welcome mode: volume (fog) + debug draws;
+    // raycast/postfx faces have no welcome input and stay
+    // off, registered in docs/EEVEE_CORE_EXEC.md.
     let mut cfg = FrameConfig::defaults();
-    cfg.has_raycast = true;
+    cfg.has_raycast = !welcome_mode;
     cfg.volume_enabled = true;
-    cfg.motion_blur_postfx = true;
-    cfg.depth_of_field_postfx = true;
+    cfg.motion_blur_postfx = !welcome_mode;
+    cfg.depth_of_field_postfx = !welcome_mode;
     cfg.debug_draws = true;
     let mut exec = match Executor::new(
         cfg,
@@ -105,6 +138,71 @@ fn main() {
         Ok(e) => e,
         Err(e) => fail(String::from(e.msg)),
     };
+    if welcome_mode {
+        let dir = args[1].clone();
+        let extract_path =
+            format!("{}/playcanvas_welcome.humanoc", dir);
+        let text = match std::fs::read_to_string(
+            extract_path.as_str(),
+        ) {
+            Ok(t) => t,
+            Err(e) => fail(format!(
+                "read {}: {}",
+                extract_path, e
+            )),
+        };
+        let mut scene = match parse_humanoc(text.as_str()) {
+            Ok(s) => s,
+            Err(e) => fail(String::from(e.msg)),
+        };
+        let mut pi = 0usize;
+        while pi < scene.parts.len() {
+            let file = scene.parts[pi].file.clone();
+            let path = format!("{}/{}", dir, file);
+            let bytes = match std::fs::read(path.as_str()) {
+                Ok(b) => b,
+                Err(e) => {
+                    let s = format!(
+                        "eevee-core-gpu BLOCKED: welcome \
+                         part {} unreadable ({}); regenerate \
+                         via examples/playcanvas_welcome/\
+                         gen.ml, no proxy scene\n",
+                        path, e
+                    );
+                    let _ =
+                        std::io::stderr().write_all(s.as_bytes());
+                    std::process::exit(3);
+                }
+            };
+            if let Err(e) =
+                attach_glb(&mut scene, file.as_str(), &bytes[..])
+            {
+                fail(String::from(e.msg));
+            }
+            pi += 1;
+        }
+        let s = format!(
+            "eevee-welcome scene: parts {} lights {} \
+             triangles {} vertices {} camera [{:.2}, {:.2}, \
+             {:.2}] fov {:.1} fog {:.3} env {:.2} \
+             exposure_decl {:.2}\n",
+            scene.parts.len(),
+            scene.lights.len(),
+            scene.total_triangles(),
+            scene.total_vertices(),
+            scene.camera_pos[0],
+            scene.camera_pos[1],
+            scene.camera_pos[2],
+            scene.fov_deg,
+            scene.fog_density,
+            scene.env_intensity,
+            scene.exposure,
+        );
+        let _ = std::io::stdout().write_all(s.as_bytes());
+        if let Err(e) = exec.attach_welcome(scene) {
+            fail(String::from(e.msg));
+        }
+    }
     let captured = match run_frame_capturing(&mut exec, samples) {
         Ok(c) => c,
         Err(e) => fail(format!("capture: {}", e.msg)),
@@ -176,6 +274,32 @@ fn main() {
         diff_ppm,
     );
     let _ = std::io::stdout().write_all(s.as_bytes());
+    if let Some(ws) = exec.welcome_stats() {
+        let px = (width * height) as f64;
+        let s = format!(
+            "eevee-welcome frame: coverage {:.4} ({}/{}) \
+             floor_px {} reflection_px {} ({:.4} of frame, \
+             {:.4} of floor) emissive_px {} triangles {} \
+             vertices {} (CPU raster shading + GPU film; \
+             bob traced sole acceptance, no preview \
+             ledger)\n",
+            ws.covered as f64 / px,
+            ws.covered,
+            width * height,
+            ws.floor_px,
+            ws.reflection_px,
+            ws.reflection_px as f64 / px,
+            if ws.floor_px > 0 {
+                ws.reflection_px as f64 / ws.floor_px as f64
+            } else {
+                0.0
+            },
+            ws.emissive_px,
+            ws.triangles,
+            ws.vertices,
+        );
+        let _ = std::io::stdout().write_all(s.as_bytes());
+    }
     // f32 GPU vs f64 CPU accumulation + pow: byte-exact
     // for the overwhelming majority, never off by >2.
     if cmp.max_byte_diff > 2 || cmp.mean_abs_byte_diff > 0.05 {
