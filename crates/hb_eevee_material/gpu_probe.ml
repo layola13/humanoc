@@ -318,6 +318,81 @@ let () =
      && value "gpu_gradient_texel_bytes" = 16384.
      && value "gpu_gradient_gate_differs" = 1.) "";
   check "gpu_material_ok" (value "gpu_material_ok" = 1.) "";
+  (* Emissive HDR bloom feed: RGBA16F framebuffer
+     readback vs CPU linear mirror, glow sources
+     above lum 1 present, LDR form starved *)
+  check "hdr framebuffer readback vs CPU linear mirror"
+    (value "gpu_hdr_ok" = 1.
+     && value "gpu_hdr_pipeline_created" = 1.
+     && value "gpu_hdr_mean_err" <= 0.001
+     && value "gpu_hdr_max_err"
+        <= 0.02 +. 0.001 *. value "bloom_hdr_peak_lum"
+     && value "gpu_hdr_bad_channels" = 0.)
+    (Printf.sprintf "mean %.6f max %.6f bad %.0f"
+       (value "gpu_hdr_mean_err") (value "gpu_hdr_max_err")
+       (value "gpu_hdr_bad_channels"));
+  check "bloom before/after: LDR bright 0, HDR glow bright>68000"
+    (value "bloom_ldr_bright_pixels" = 0.
+     && value "bloom_ldr_peak_lum" <= 1.
+     && value "bloom_emissive_peak_channel" = 3.
+     && value "bloom_emissive_peak_lum" > 2.82
+     && value "bloom_emissive_peak_lum" < 2.84
+     && value "bloom_glow_bright_pixels" > 68000.
+     && value "bloom_glow_bright_pixels" *. 100.
+        > value "bloom_hdr_bright_pixels" *. 99.
+     && value "bloom_hdr_bright_pixels_post"
+        >= value "bloom_hdr_bright_pixels")
+    (Printf.sprintf
+       "ldr peak %.4f bright %.0f -> hdr glow bright %.0f/%0.f post %.0f glow_soft %.1f glow_excess %.1f raw_peak %.1f (GGX spike separate)"
+       (value "bloom_ldr_peak_lum")
+       (value "bloom_ldr_bright_pixels")
+       (value "bloom_glow_bright_pixels")
+       (value "bloom_hdr_bright_pixels")
+       (value "bloom_hdr_bright_pixels_post")
+       (value "bloom_glow_soft_energy")
+       (value "bloom_glow_excess_energy")
+       (value "bloom_hdr_peak_lum"));
+  check "bloom glow cells (softbox/logo/sparkle) bright, backdrop 0"
+    (value "bloom_cell_softbox_l_bright" > 10000.
+     && value "bloom_cell_softbox_r_bright" > 10000.
+     && value "bloom_cell_logo_bright" > 10000.
+     && value "bloom_cell_sparkle_bright" > 10000.
+     && value "bloom_cell_backdrop_bright" = 0.
+     && value "bloom_cell_softbox_l_peak_lum" > 2.8
+     && value "bloom_cell_logo_peak_lum" > 2.)
+    (Printf.sprintf
+       "floor %.0f body %.0f logo %.0f/%.3f backdrop %.0f soft_l %.0f/%.3f soft_r %.0f sparkle %.0f"
+       (value "bloom_cell_floor_bright")
+       (value "bloom_cell_body_bright")
+       (value "bloom_cell_logo_bright")
+       (value "bloom_cell_logo_peak_lum")
+       (value "bloom_cell_backdrop_bright")
+       (value "bloom_cell_softbox_l_bright")
+       (value "bloom_cell_softbox_l_peak_lum")
+       (value "bloom_cell_softbox_r_bright")
+       (value "bloom_cell_sparkle_bright"));
+  (* Independent parse of HDR evidence PPMs: bright
+     mask footprint (grey>127) must be a large glow
+     area, display frame exact size *)
+  let hdr_header = "P6\n480 480\n255\n" in
+  let hdr_hlen = String.length hdr_header in
+  let mask_ppm =
+    read_file "build/eevee-material-welcome-bloom-bright.ppm" in
+  let disp_ppm =
+    read_file "build/eevee-material-welcome-frame-hdr.ppm" in
+  let mask_hot = ref 0 in
+  for i = 0 to 480 * 480 - 1 do
+    if Char.code mask_ppm.[hdr_hlen + i * 3] > 127 then
+      incr mask_hot
+  done;
+  check "hdr evidence ppms + bright mask footprint"
+    (String.length mask_ppm = hdr_hlen + 480 * 480 * 3
+     && String.length disp_ppm = hdr_hlen + 480 * 480 * 3
+     && String.sub mask_ppm 0 hdr_hlen = hdr_header
+     && !mask_hot > 30000)
+    (Printf.sprintf "mask_hot %d mask %dB disp %dB"
+       !mask_hot (String.length mask_ppm)
+       (String.length disp_ppm));
   (* Independent PPM re-parse of both evidence images. *)
   let header = "P6\n160 160\n255\n" in
   let hlen = String.length header in
@@ -551,7 +626,8 @@ let () =
          (Printf.sprintf "%d" n))
     [ "src/glsl.rt"; "src/gpu_main.rt"; "src/welcome.rt";
       "src/frame.rt"; "src/gradient.rt";
-      "src/gradient_gpu.rt";
+      "src/gradient_gpu.rt"; "src/bloom_feed.rt";
+      "src/hdr_gpu.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin
     Printf.printf "gpu_probe FAILED: %d failures\n" !failures;

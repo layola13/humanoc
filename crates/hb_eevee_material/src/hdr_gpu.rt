@@ -1,0 +1,652 @@
+// Emissive HDR framebuffer draw (eevee branch,
+// material line): the welcome 3x3 material frame
+// drawn with the HDR fragment variant
+// (frame_fragment_glsl_hdr, linear radiance
+// unclamped) into an RGBA16F colour attachment,
+// read back at 8 bytes/pixel and judged against
+// the CPU linear mirror + bloom_feed accounting.
+// This is the proof that softbox/logo/sparkle
+// emissive intensity above 1.0 truly enters the
+// framebuffer a bloom bright-pass consumes,
+// instead of being Reinhard-clamped into LDR by
+// the display fragment. Standalone-root module
+// only (declared by gpu_main.rt, never lib.rt):
+// foreign calls go through hb_gpu helpers /
+// hb_gpu::sys, hb_cli never links it. Own submit
+// path because hb_gpu submit_pass reads back
+// 4 bytes/pixel (RGBA8 form); RGBA16F needs 8.
+// SwiftShader software Vulkan (pinned ICD in
+// gpu_probe.ml); evidence PPMs in build/ only,
+// never preview/ledger; bob traced remains sole
+// acceptance. The blur/composite half of bloom
+// is downstream lines' face, not faked here.
+
+use crate::gradient_gpu::GradientTexture;
+use hb_eevee_material::bloom_feed::{
+    bloom_bright_ppm, bloom_feed_stats, compare_hdr,
+    decode_rgba16f, hdr_display_ppm,
+    ldr_bright_accounting, welcome_emissive_peak,
+};
+use hb_eevee_material::frame::{
+    frame_params, pack_frame_uniform,
+    render_frame_cpu_linear, render_frame_cpu_rgba,
+    FRAME_SIZE,
+};
+use hb_gpu::fog_depth::{
+    buffer_write, create_color_render_pass,
+    create_fog_image, create_framebuffer,
+    create_pass_descriptor, create_pass_pipeline,
+    create_pipeline_layout, image_write, FogImage,
+    PassDescriptor,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::geometry::{
+    upload_host_buffer, DescriptorBufferInfo,
+    GeometryOutcome, HostBuffer,
+};
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+
+fn say(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().write_all(b"\n");
+}
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => {
+            Err(ProbeOutcome::Err(String::from(
+                "eevee material hdr: geometry outcome misuse",
+            )))
+        }
+    }
+}
+
+/// Every handle the HDR draw creates; zero = not
+/// created yet, destroy() runs on every path.
+#[derive(Drop)]
+struct HdrChain {
+    color_img: FogImage,
+    descriptor: PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+}
+
+impl HdrChain {
+    fn new() -> HdrChain {
+        HdrChain {
+            color_img: FogImage {
+                image: 0,
+                memory: 0,
+                view: 0,
+            },
+            descriptor: PassDescriptor {
+                layout: 0,
+                pool: 0,
+                set: 0,
+            },
+            layout: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            pipeline: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(
+                device, self.pipeline, std::ptr::null(),
+            );
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device, self.framebuffer, std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device, self.render_pass, std::ptr::null(),
+            );
+        }
+        if self.layout != 0 {
+            vkDestroyPipelineLayout(
+                device, self.layout, std::ptr::null(),
+            );
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.fragment_module,
+                std::ptr::null(),
+            );
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(
+                device, self.vertex_module, std::ptr::null(),
+            );
+        }
+        self.descriptor.destroy(device);
+        self.color_img.destroy(device);
+    }
+}
+
+/// Draw the HDR frame, read back RGBA16F, judge
+/// vs CPU linear mirror, print bloom-feed
+/// accounting (before LDR vs after HDR), write
+/// evidence PPMs. Any mismatch is a loud error.
+pub unsafe fn draw_frame_hdr(
+    dev: &FogDevice,
+    vertex_words: &[u32],
+    hdr_words: &[u32],
+    gradient: &GradientTexture,
+) -> Result<(), ProbeOutcome> {
+    let params = frame_params();
+    let uniform = map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &pack_frame_uniform(&params)[..],
+        "eevee material hdr frame uniform",
+    ))?;
+    let readback = match map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; (FRAME_SIZE * FRAME_SIZE * 8) as usize][..],
+        "eevee material hdr frame readback",
+    )) {
+        Ok(b) => b,
+        Err(outcome) => {
+            uniform.destroy(dev.device);
+            return Err(outcome);
+        }
+    };
+    let mut chain = HdrChain::new();
+    let outcome = draw_hdr_inner(
+        dev,
+        &mut chain,
+        &uniform,
+        &readback,
+        vertex_words,
+        hdr_words,
+        gradient,
+    );
+    chain.destroy(dev.device);
+    readback.destroy(dev.device);
+    uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn draw_hdr_inner(
+    dev: &FogDevice,
+    chain: &mut HdrChain,
+    uniform: &HostBuffer,
+    readback: &HostBuffer,
+    vertex_words: &[u32],
+    hdr_words: &[u32],
+    gradient: &GradientTexture,
+) -> Result<(), ProbeOutcome> {
+    chain.color_img = create_fog_image(
+        dev.device,
+        &dev.type_flags[..],
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        FRAME_SIZE,
+        FRAME_SIZE,
+        "eevee material hdr frame colour out",
+    )?;
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let bindings = [
+        (
+            0u32,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            1u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+    ];
+    let image_info = gradient.descriptor_info();
+    let writes = [
+        buffer_write(0, &buffer_info),
+        image_write(1, &image_info),
+    ];
+    chain.descriptor = create_pass_descriptor(
+        dev.device,
+        &bindings,
+        &writes,
+        gradient.sampler,
+    )?;
+    chain.layout =
+        create_pipeline_layout(dev.device, chain.descriptor.layout)?;
+    chain.vertex_module = create_shader_module(
+        dev.device,
+        vertex_words,
+        "vkCreateShaderModule(eevee material hdr vertex)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        dev.device,
+        hdr_words,
+        "vkCreateShaderModule(eevee material hdr fragment)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        dev.device,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        dev.device,
+        chain.render_pass,
+        &[chain.color_img.view],
+        FRAME_SIZE,
+        FRAME_SIZE,
+    )?;
+    chain.pipeline = create_pass_pipeline(
+        dev.device,
+        chain.vertex_module,
+        chain.fragment_module,
+        chain.layout,
+        chain.render_pass,
+        FRAME_SIZE,
+        FRAME_SIZE,
+        1,
+        false,
+        false,
+    )?;
+    say("gpu_hdr_pipeline_created=1");
+    let bytes = submit_hdr(dev, chain, readback)?;
+    judge_hdr(&bytes[..])
+}
+
+/// Own submit: render pass + fullscreen triangle,
+/// barrier to transfer-src, copy image to buffer,
+/// fence wait, map 8 bytes/pixel. Magenta clear
+/// (1,0,1) in HDR: no shaded pixel equals it, so
+/// an untouched attachment cannot pass the judge.
+unsafe fn submit_hdr(
+    dev: &FogDevice,
+    chain: &HdrChain,
+    readback: &HostBuffer,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        dev.device, &pool_info, std::ptr::null(), &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(hdr frame)", r));
+    }
+    let result = submit_hdr_inner(dev, pool, chain, readback);
+    vkDestroyCommandPool(dev.device, pool, std::ptr::null());
+    result
+}
+
+unsafe fn submit_hdr_inner(
+    dev: &FogDevice,
+    pool: VkHandle,
+    chain: &HdrChain,
+    readback: &HostBuffer,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(
+        dev.device, &alloc_info, &mut cmd,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(hdr frame)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(hdr frame)", r));
+    }
+    let clear = [1.0f32, 0.0, 1.0, 1.0];
+    let rp_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: chain.render_pass,
+        framebuffer: chain.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: FRAME_SIZE,
+                height: FRAME_SIZE,
+            },
+        },
+        clear_value_count: 1,
+        p_clear_values: clear.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(
+        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, chain.pipeline,
+    );
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        chain.layout,
+        0,
+        1,
+        &chain.descriptor.set,
+        0,
+        std::ptr::null(),
+    );
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dst_access_mask: VK_ACCESS_TRANSFER_READ,
+        old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image: chain.color_img.image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D {
+            width: FRAME_SIZE,
+            height: FRAME_SIZE,
+            depth: 1,
+        },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        chain.color_img.image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        readback.buffer,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(hdr frame)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        dev.device, &fence_info, std::ptr::null(), &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(hdr frame)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(dev.queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(dev.device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(hdr frame)", r));
+    }
+    // 30 s fence timeout: SwiftShader runs on CPU;
+    // a hang must fail loudly, not block forever.
+    let r =
+        vkWaitForFences(dev.device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(dev.device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(hdr frame)", r));
+    }
+    let byte_len =
+        FRAME_SIZE as usize * FRAME_SIZE as usize * 8;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        dev.device, readback.memory, 0, VK_WHOLE_SIZE, 0,
+        &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(hdr readback)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(dev.device, readback.memory);
+    Ok(pixels)
+}
+
+/// Judge RGBA16F readback vs CPU linear mirror and
+/// print the bloom-feed before/after accounting.
+fn judge_hdr(bytes: &[u8]) -> Result<(), ProbeOutcome> {
+    let params = frame_params();
+    let cpu = render_frame_cpu_linear(&params);
+    let gpu = decode_rgba16f(bytes);
+    if gpu.len() != cpu.len() {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material hdr: readback {} channels != {}",
+            gpu.len(),
+            cpu.len()
+        )));
+    }
+    let (mean, max_err, bad) = compare_hdr(&gpu[..], &cpu[..]);
+    say(format!("gpu_hdr_mean_err={:.6}", mean).as_str());
+    say(format!("gpu_hdr_max_err={:.6}", max_err).as_str());
+    say(format!("gpu_hdr_bad_channels={}", bad).as_str());
+    let feed = bloom_feed_stats(&gpu[..]);
+    let cpu_feed = bloom_feed_stats(&cpu[..]);
+    let (ldr_peak, ldr_bright) = ldr_bright_accounting(
+        &render_frame_cpu_rgba(&params)[..],
+    );
+    say(format!("bloom_ldr_peak_lum={:.6}", ldr_peak).as_str());
+    say(format!("bloom_ldr_bright_pixels={}", ldr_bright).as_str());
+    say(format!(
+        "bloom_hdr_peak_rgb={:.6},{:.6},{:.6}",
+        feed.peak_rgb[0], feed.peak_rgb[1], feed.peak_rgb[2]
+    )
+    .as_str());
+    say(format!("bloom_hdr_peak_lum={:.6}", feed.peak_lum).as_str());
+    say(format!(
+        "bloom_hdr_bright_pixels={}",
+        feed.bright_pixels
+    )
+    .as_str());
+    say(format!(
+        "bloom_hdr_bright_pixels_post={}",
+        feed.bright_pixels_post
+    )
+    .as_str());
+    say(format!(
+        "bloom_hdr_soft_energy={:.4}",
+        feed.soft_energy
+    )
+    .as_str());
+    say(format!(
+        "bloom_hdr_excess_energy={:.4}",
+        feed.excess_energy
+    )
+    .as_str());
+    say(format!(
+        "bloom_glow_bright_pixels={}",
+        feed.glow_bright_pixels
+    )
+    .as_str());
+    say(format!(
+        "bloom_glow_soft_energy={:.4}",
+        feed.glow_soft_energy
+    )
+    .as_str());
+    say(format!(
+        "bloom_glow_excess_energy={:.4}",
+        feed.glow_excess_energy
+    )
+    .as_str());
+    say(format!(
+        "bloom_glow_peak_lum={:.6}",
+        feed.glow_peak_lum
+    )
+    .as_str());
+    let (em_lum, em_channel) = welcome_emissive_peak();
+    say(format!("bloom_emissive_peak_lum={:.6}", em_lum).as_str());
+    say(format!(
+        "bloom_emissive_peak_channel={:.6}",
+        em_channel
+    )
+    .as_str());
+    let names = [
+        "floor", "body", "logo", "pupil", "cheek",
+        "backdrop", "softbox_l", "softbox_r", "sparkle",
+    ];
+    let mut i = 0usize;
+    while i < 9 {
+        say(format!(
+            "bloom_cell_{}_peak_lum={:.6}",
+            names[i], feed.cell_peak_lum[i]
+        )
+        .as_str());
+        say(format!(
+            "bloom_cell_{}_bright={}",
+            names[i], feed.cell_bright[i]
+        )
+        .as_str());
+        i += 1;
+    }
+    // Evidence PPMs from the GPU HDR buffer itself:
+    // display mapping for the eye + bright mask.
+    let _ = std::fs::create_dir_all("build");
+    let display = hdr_display_ppm(&gpu[..]);
+    let mask = bloom_bright_ppm(&gpu[..]);
+    let wrote = std::fs::write(
+        "build/eevee-material-welcome-frame-hdr.ppm",
+        &display,
+    )
+    .is_ok()
+        && std::fs::write(
+            "build/eevee-material-welcome-bloom-bright.ppm",
+            &mask,
+        )
+        .is_ok();
+    if !wrote {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material hdr: cannot write evidence ppm",
+        )));
+    }
+    say(format!("gpu_hdr_ppm_bytes={}", display.len()).as_str());
+    say("gpu_hdr_ppm=build/eevee-material-welcome-frame-hdr.ppm");
+    say(
+        "gpu_hdr_bright_ppm=\
+         build/eevee-material-welcome-bloom-bright.ppm",
+    );
+    // Pass bar: f16-quantised mirror agreement and
+    // bright accounting matching CPU within the
+    // threshold-edge pixel noise; glow sources
+    // present, backdrop absent.
+    let bright_delta = if feed.bright_pixels
+        >= cpu_feed.bright_pixels
+    {
+        feed.bright_pixels - cpu_feed.bright_pixels
+    } else {
+        cpu_feed.bright_pixels - feed.bright_pixels
+    };
+    if mean > 0.001
+        || max_err > 0.02 + 0.001 * cpu_feed.peak_lum
+        || bad > 0
+        || feed.glow_peak_lum < 2.8
+        || feed.glow_bright_pixels < 68000
+        || bright_delta > 64
+        || feed.cell_bright[5] != 0
+        || ldr_bright != 0
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material hdr: mean {:.6} max {:.6} \
+             bad {} glow_peak {:.4} bright {} cpu_bright {} \
+             backdrop_bright {} ldr_bright {}",
+            mean,
+            max_err,
+            bad,
+            feed.glow_peak_lum,
+            feed.bright_pixels,
+            cpu_feed.bright_pixels,
+            feed.cell_bright[5],
+            ldr_bright
+        )));
+    }
+    say("gpu_hdr_ok=1");
+    Ok(())
+}

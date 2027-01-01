@@ -41,7 +41,16 @@
 // are directional power/d^2 calibration, not area integration;
 // envAtlas IBL is the constant studio 0.25 term,
 // no atlas sampling; planar floor reflection,
-// shadow, fog/bloom/neutral tonemap absent. The
+// shadow, fog/neutral tonemap absent. Bloom: the
+// LDR fragment Reinhard+gamma-clamps emissive HDR
+// (softbox 3.0 / logo 2.5 / sparkle 2.0) into
+// [0,1], so no lum>1 bright pixel can ever reach a
+// downstream bloom bright-pass from it; the HDR
+// fragment variant below writes linear radiance
+// unclamped into an RGBA16F framebuffer instead
+// (bloom_feed.rt stats, hdr_gpu.rt draw). The blur/
+// composite half of bloom stays downstream lines'
+// face, not faked here. The
 // frame is synthetic (balls, not scene geometry),
 // enters build/ only, never preview/ledger; bob
 // traced remains sole acceptance. GPL: Eevee code
@@ -130,20 +139,24 @@ pub fn pack_frame_uniform(
     out
 }
 
-/// CPU mirror of the frame fragment: cell from
-/// top-left (readback row 0 is gl_FragCoord.y
-/// low, the convention the ball shader w term
-/// already relies on; frame main rows by fragY
-/// directly, measured cell permutation otherwise), ball normal inside the cell, shade_cpu
-/// per material, background outside the disc,
-/// Reinhard+gamma truncation as glsl.rt.
-pub fn render_frame_cpu_rgba(
+/// CPU mirror of the frame fragment, linear HDR:
+/// cell from top-left (readback row 0 is
+/// gl_FragCoord.y low, the convention the ball
+/// shader w term already relies on; frame main
+/// rows by fragY directly, measured cell
+/// permutation otherwise), ball normal inside the
+/// cell, shade_cpu per material, background
+/// outside the disc. No tonemap, no clamp:
+/// emissive radiance above 1.0 (softbox/logo/
+/// sparkle) survives verbatim -- this is the
+/// buffer a bloom bright-pass must consume.
+pub fn render_frame_cpu_linear(
     params: &[GpuBallParams; 9],
-) -> Vec<u8> {
+) -> Vec<f32> {
     let size = FRAME_SIZE as usize;
     let cell = FRAME_CELL as usize;
     let half = FRAME_CELL as f32 * 0.5;
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<f32> = Vec::new();
     let mut y = 0usize;
     while y < size {
         let mut x = 0usize;
@@ -162,20 +175,40 @@ pub fn render_frame_cpu_rgba(
             } else {
                 params[idx].scene.background
             };
-            let mut c = 0usize;
-            while c < 3 {
-                let t = linear[c].max(0.0);
-                let mapped =
-                    (t / (1.0 + t)).powf(1.0 / 2.2);
-                out.push(
-                    (mapped.clamp(0.0, 1.0) * 255.0) as u8,
-                );
-                c += 1;
-            }
-            out.push(255);
+            out.push(linear[0]);
+            out.push(linear[1]);
+            out.push(linear[2]);
+            out.push(1.0);
             x += 1;
         }
         y += 1;
+    }
+    out
+}
+
+/// LDR display form of the same frame:
+/// Reinhard+gamma truncation as glsl.rt. Kept for
+/// the existing readback judge; its [0,1] clamp is
+/// exactly what starves bloom (bloom_feed.rt
+/// counts the lum>1 pixels it destroys).
+pub fn render_frame_cpu_rgba(
+    params: &[GpuBallParams; 9],
+) -> Vec<u8> {
+    let linear = render_frame_cpu_linear(params);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < linear.len() {
+        let mut c = 0usize;
+        while c < 3 {
+            let t = linear[i + c].max(0.0);
+            let mapped = (t / (1.0 + t)).powf(1.0 / 2.2);
+            out.push(
+                (mapped.clamp(0.0, 1.0) * 255.0) as u8,
+            );
+            c += 1;
+        }
+        out.push(255);
+        i += 4;
     }
     out
 }
@@ -396,13 +429,28 @@ vec3 shade_ball(vec3 n) {\n\
     return out_c;\n\
 }\n";
 
-/// Frame fragment GLSL: header + nine named
-/// material member groups + BxDF body + generated
-/// cell select + main. Generated from the same
-/// count the packer writes, so member count and
-/// pack size cannot drift apart silently (layout
-/// still asserted against lowering in gpu_main).
+/// Frame fragment GLSL (LDR display): header +
+/// nine named material member groups + BxDF body
+/// + generated cell select + main with Reinhard+
+/// gamma clamp. Generated from the same count the
+/// packer writes, so member count and pack size
+/// cannot drift apart silently (layout still
+/// asserted against lowering in gpu_main).
 pub fn frame_fragment_glsl() -> String {
+    frame_fragment_glsl_impl(false)
+}
+
+/// HDR frame fragment GLSL: identical shading,
+/// main writes linear radiance unclamped (only
+/// the negative floor) for an RGBA16F framebuffer,
+/// so emissive intensity above 1.0 truly enters
+/// the framebuffer a bloom bright-pass reads.
+/// Tonemap belongs after bloom, not before it.
+pub fn frame_fragment_glsl_hdr() -> String {
+    frame_fragment_glsl_impl(true)
+}
+
+fn frame_fragment_glsl_impl(hdr: bool) -> String {
     let mut s = String::from(FRAME_GLSL_HEAD);
     let mut i = 0usize;
     while i < FRAME_MATERIALS {
@@ -476,14 +524,27 @@ pub fn frame_fragment_glsl() -> String {
           if (r2 <= 1.0) {\n\
           vec3 n = vec3(u, w, sqrt(1.0 - r2));\n\
           linear = shade_ball(n);\n\
-          }\n\
-          vec3 t = max(linear, vec3(0.0));\n\
-          vec3 mapped = pow(t / (vec3(1.0) + t),\n\
-          vec3(1.0 / 2.2));\n\
-          out_color = vec4(clamp(mapped, vec3(0.0),\n\
-          vec3(1.0)), 1.0);\n\
-         }\n",
+          }\n",
     );
+    if hdr {
+        // Linear HDR out: no Reinhard, no gamma, no
+        // [0,1] clamp -- emissive >1 reaches the
+        // RGBA16F attachment (bloom bright-pass).
+        s.push_str(
+            "          out_color = vec4(max(linear,\n\
+             vec3(0.0)), 1.0);\n\
+             }\n",
+        );
+    } else {
+        s.push_str(
+            "          vec3 t = max(linear, vec3(0.0));\n\
+             vec3 mapped = pow(t / (vec3(1.0) + t),\n\
+             vec3(1.0 / 2.2));\n\
+             out_color = vec4(clamp(mapped, vec3(0.0),\n\
+             vec3(1.0)), 1.0);\n\
+             }\n",
+        );
+    }
     s
 }
 
@@ -617,6 +678,29 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             && rgba[body_bottom + 1]
                 != rgba[body_top + 1],
         "frame body gradient gate + variation live",
+    )?;
+    passed += 1;
+    // HDR form: linear buffer keeps softbox emissive
+    // verbatim at its cell centre (2.25,3,2.85 --
+    // above 1, where the LDR byte form saturates),
+    // and the HDR fragment carries no tonemap/clamp
+    // tail while the LDR one still does.
+    let linear = render_frame_cpu_linear(&params);
+    // softbox_l is cell 6: row 2, col 0.
+    let soft_l = ((320 + 80) * 480 + 80) * 4;
+    let hdr_glsl = frame_fragment_glsl_hdr();
+    expect(
+        linear.len() == 480 * 480 * 4
+            && linear[soft_l] == 2.25
+            && linear[soft_l + 1] == 3.0
+            && linear[soft_l + 2] == 2.85
+            && contains(
+                hdr_glsl.as_str(),
+                "out_color = vec4(max(linear,",
+            )
+            && !contains(hdr_glsl.as_str(), "mapped")
+            && contains(glsl.as_str(), "mapped"),
+        "frame HDR linear emissive + no tonemap tail",
     )?;
     passed += 1;
     Ok(passed)

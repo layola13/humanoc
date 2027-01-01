@@ -163,11 +163,52 @@ let () =
     (centre > ring_mean && ring_mean > corner)
     (Printf.sprintf "centre %.1f ring %.1f corner %.1f"
        centre ring_mean corner);
+  (* Emissive HDR bloom feed: LDR clamp form has no
+     lum>1 pixel (before), HDR linear form carries the
+     softbox/logo/sparkle glow sources (after) *)
+  check "bloom LDR bright=0 peak<=1 (clamp starvation)"
+    (value "bloom_ldr_bright_pixels" = 0.
+     && value "bloom_ldr_peak_lum" <= 1.)
+    (Printf.sprintf "peak %.4f bright %.0f"
+       (value "bloom_ldr_peak_lum")
+       (value "bloom_ldr_bright_pixels"));
+  check "bloom HDR glow bright>68000 emissive peak 3.0/2.83"
+    (value "bloom_glow_bright_pixels" > 68000.
+     && value "bloom_glow_bright_pixels" *. 100.
+        > value "bloom_hdr_bright_pixels" *. 99.
+     && value "bloom_emissive_peak_channel" = 3.
+     && value "bloom_emissive_peak_lum" > 2.82
+     && value "bloom_emissive_peak_lum" < 2.84
+     && value "bloom_hdr_bright_pixels_post"
+        >= value "bloom_hdr_bright_pixels"
+     && value "bloom_glow_excess_energy" > 0.)
+    (Printf.sprintf
+       "glow bright %.0f/%0.f post %.0f glow_excess %.1f raw_peak %.1f (GGX spike, separate)"
+       (value "bloom_glow_bright_pixels")
+       (value "bloom_hdr_bright_pixels")
+       (value "bloom_hdr_bright_pixels_post")
+       (value "bloom_glow_excess_energy")
+       (value "bloom_hdr_peak_lum"));
+  check "bloom glow cells bright, backdrop none"
+    (value "bloom_cell_softbox_l_bright" > 10000.
+     && value "bloom_cell_softbox_r_bright" > 10000.
+     && value "bloom_cell_logo_bright" > 10000.
+     && value "bloom_cell_sparkle_bright" > 10000.
+     && value "bloom_cell_backdrop_bright" = 0.
+     && value "bloom_cell_softbox_l_peak_lum" > 2.8
+     && value "bloom_cell_logo_peak_lum" > 2.)
+    (Printf.sprintf "logo %.0f/%.3f soft_l %.0f/%.3f sparkle %.0f"
+       (value "bloom_cell_logo_bright")
+       (value "bloom_cell_logo_peak_lum")
+       (value "bloom_cell_softbox_l_bright")
+       (value "bloom_cell_softbox_l_peak_lum")
+       (value "bloom_cell_sparkle_bright"));
   (* House rules inside the crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/bxdf.rt"; "src/ball.rt";
       "src/closure.rt"; "src/error.rt"; "src/options.rt";
       "src/surface.rt"; "src/world.rt"; "src/glsl.rt";
+      "src/frame.rt"; "src/bloom_feed.rt"; "src/hdr_gpu.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

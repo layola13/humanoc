@@ -1,0 +1,533 @@
+// Emissive HDR bloom feed (eevee branch, material
+// line): the material half of bloom. Welcome glow
+// sources carry true HDR emissive radiance --
+// softbox panels 3.0x light colour, logo 2.5x,
+// sparkle 2.0x (welcome.rt, Extract values) -- but
+// the LDR frame fragment Reinhard+gamma-clamps
+// them into [0,1] before the framebuffer, so a
+// downstream bloom bright-pass (declared
+// thresholds: deferred line HDR lum 1.0 knee 0.5,
+// post line soft threshold 0.8) sees zero lum>1
+// pixels and the glow sources are indistinguishable
+// from lit white. This module is the feed contract
+// that fixes the material side: linear HDR frame
+// (frame.rt render_frame_cpu_linear /
+// frame_fragment_glsl_hdr into RGBA16F, drawn in
+// hdr_gpu.rt), bright-pixel accounting at both
+// declared thresholds, soft-knee bright weight,
+// and IEEE half encode/decode for the RGBA16F
+// readback judge. The blur pyramid + composite
+// half of bloom stays the post/deferred lines'
+// face; nothing here fakes it. GPL: no Eevee code
+// copied; threshold/knee are the downstream lines'
+// declared constants, the weight curve and half
+// conversion are written from the published math.
+// Frames land in build/ only, never preview/ledger;
+// bob traced remains sole acceptance.
+
+use crate::error::{expect, EeveeMaterialResult};
+use crate::frame::{
+    frame_params, render_frame_cpu_linear,
+    render_frame_cpu_rgba, FRAME_CELL, FRAME_SIZE,
+};
+
+/// Declared downstream bright-pass threshold
+/// (deferred composite slot: HDR lum 1.0).
+pub const BLOOM_THRESHOLD: f32 = 1.0;
+/// Declared downstream soft knee around it.
+pub const BLOOM_KNEE: f32 = 0.5;
+/// Declared post-chain soft threshold (second
+/// consumer; counted alongside, never conflated).
+pub const BLOOM_THRESHOLD_POST: f32 = 0.8;
+
+pub fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Soft-knee bright weight: 0 at threshold-knee,
+/// 0.5 at threshold, 1 at threshold+knee, smooth
+/// (cubic Hermite) between, so a glow source just
+/// above 1.0 feeds bloom partially instead of
+/// popping at a hard cut.
+pub fn bloom_bright_weight(lum: f32) -> f32 {
+    let t = ((lum - (BLOOM_THRESHOLD - BLOOM_KNEE))
+        / (2.0 * BLOOM_KNEE))
+        .clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Bright-source accounting over one linear HDR
+/// frame (FRAME_SIZE square, RGBA f32, cell order
+/// = welcome_surfaces order). Glow-cell fields
+/// separate the emissive sources (logo/softbox_l/
+/// softbox_r/sparkle, cells 2/6/7/8) from lit
+/// specular spikes: the directional approximation
+/// of the area softboxes makes GGX highlights on
+/// floor/body spike to lum ~1242/~283 at a few
+/// pixels (area integration is the loud blocked
+/// item), which dominates raw energy while being
+/// 0.5% of bright pixels. Reporting the raw peak
+/// as an emissive peak would be false; both are
+/// counted, neither is clamped away silently.
+#[derive(Clone, Copy, Debug)]
+pub struct BloomFeedStats {
+    pub peak_rgb: [f32; 3],
+    pub peak_lum: f32,
+    /// Pixels with lum > BLOOM_THRESHOLD (1.0).
+    pub bright_pixels: usize,
+    /// Pixels with lum > BLOOM_THRESHOLD_POST (0.8).
+    pub bright_pixels_post: usize,
+    /// Sum of soft-knee weight * lum: the energy a
+    /// bright-pass would hand the blur pyramid.
+    pub soft_energy: f64,
+    /// Sum of max(lum - 1, 0): HDR excess only.
+    pub excess_energy: f64,
+    pub cell_peak_lum: [f32; 9],
+    pub cell_bright: [usize; 9],
+    /// Bright pixels inside the four glow cells.
+    pub glow_bright_pixels: usize,
+    pub glow_soft_energy: f64,
+    pub glow_excess_energy: f64,
+    /// Peak lum inside the glow cells (logo lit +
+    /// emissive highlight; softbox/sparkle cells
+    /// are pure emissive, see cell_peak_lum).
+    pub glow_peak_lum: f32,
+}
+
+/// Pure emissive peak of the welcome glow sources
+/// (max emissive lum, max emissive channel) from
+/// welcome.rt values: softbox_l (2.25,3,2.85).
+pub fn welcome_emissive_peak() -> (f32, f32) {
+    let surfaces = crate::welcome::welcome_surfaces();
+    let mut peak_lum = 0.0f32;
+    let mut peak_channel = 0.0f32;
+    let mut i = 0usize;
+    while i < surfaces.len() {
+        let e = surfaces[i].emissive;
+        let lum = luminance(e);
+        if lum > peak_lum {
+            peak_lum = lum;
+        }
+        let mut c = 0usize;
+        while c < 3 {
+            if e[c] > peak_channel {
+                peak_channel = e[c];
+            }
+            c += 1;
+        }
+        i += 1;
+    }
+    (peak_lum, peak_channel)
+}
+
+fn is_glow_cell(idx: usize) -> bool {
+    idx == 2 || idx == 6 || idx == 7 || idx == 8
+}
+
+pub fn bloom_feed_stats(linear: &[f32]) -> BloomFeedStats {
+    let size = FRAME_SIZE as usize;
+    let cell = FRAME_CELL as usize;
+    let mut stats = BloomFeedStats {
+        peak_rgb: [0.0; 3],
+        peak_lum: 0.0,
+        bright_pixels: 0,
+        bright_pixels_post: 0,
+        soft_energy: 0.0,
+        excess_energy: 0.0,
+        cell_peak_lum: [0.0; 9],
+        cell_bright: [0; 9],
+        glow_bright_pixels: 0,
+        glow_soft_energy: 0.0,
+        glow_excess_energy: 0.0,
+        glow_peak_lum: 0.0,
+    };
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let o = (y * size + x) * 4;
+            let c = [linear[o], linear[o + 1], linear[o + 2]];
+            let lum = luminance(c);
+            let mut ch = 0usize;
+            while ch < 3 {
+                if c[ch] > stats.peak_rgb[ch] {
+                    stats.peak_rgb[ch] = c[ch];
+                }
+                ch += 1;
+            }
+            if lum > stats.peak_lum {
+                stats.peak_lum = lum;
+            }
+            let idx = (y / cell) * 3 + (x / cell);
+            if lum > stats.cell_peak_lum[idx] {
+                stats.cell_peak_lum[idx] = lum;
+            }
+            if is_glow_cell(idx)
+                && lum > stats.glow_peak_lum
+            {
+                stats.glow_peak_lum = lum;
+            }
+            if lum > BLOOM_THRESHOLD {
+                stats.bright_pixels += 1;
+                stats.cell_bright[idx] += 1;
+                stats.excess_energy +=
+                    (lum - BLOOM_THRESHOLD) as f64;
+                if is_glow_cell(idx) {
+                    stats.glow_bright_pixels += 1;
+                    stats.glow_excess_energy +=
+                        (lum - BLOOM_THRESHOLD) as f64;
+                }
+            }
+            if lum > BLOOM_THRESHOLD_POST {
+                stats.bright_pixels_post += 1;
+            }
+            stats.soft_energy +=
+                (bloom_bright_weight(lum) * lum) as f64;
+            if is_glow_cell(idx) {
+                stats.glow_soft_energy +=
+                    (bloom_bright_weight(lum) * lum) as f64;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    stats
+}
+
+/// The before picture: bright accounting over the
+/// LDR byte frame the old fragment produced.
+/// Returns (peak normalised lum, lum>1 pixels);
+/// the clamp makes the second number structurally
+/// zero, which is the starvation being fixed --
+/// computed, not asserted.
+pub fn ldr_bright_accounting(rgba: &[u8]) -> (f32, usize) {
+    let mut peak = 0.0f32;
+    let mut bright = 0usize;
+    let mut i = 0usize;
+    while i + 3 < rgba.len() {
+        let c = [
+            rgba[i] as f32 / 255.0,
+            rgba[i + 1] as f32 / 255.0,
+            rgba[i + 2] as f32 / 255.0,
+        ];
+        let lum = luminance(c);
+        if lum > peak {
+            peak = lum;
+        }
+        if lum > BLOOM_THRESHOLD {
+            bright += 1;
+        }
+        i += 4;
+    }
+    (peak, bright)
+}
+
+/// IEEE 754 binary16 -> binary32 (readback decode;
+/// written from the format definition).
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x3ff) as u32;
+    let bits: u32 = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            // Subnormal half: normalise.
+            let mut e = -14i32;
+            let mut f = frac;
+            while f & 0x400 == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            (sign << 31)
+                | (((e + 127) as u32) << 23)
+                | (f << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (frac << 13)
+    } else {
+        (sign << 31)
+            | (((exp - 15 + 127) as u32) << 23)
+            | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// IEEE 754 binary32 -> binary16, round-to-nearest
+/// even, saturating finite overflow to the largest
+/// finite half (65504) instead of inf: emissive
+/// peaks must stay finite numbers a bright-pass
+/// can weight. NaN maps to a quiet NaN half.
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7fffff;
+    if exp == 255 {
+        // Inf / NaN.
+        return sign | 0x7c00 | if frac != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        // Subnormal half with rounding.
+        let m = frac | 0x800000;
+        let shift = (14 - e) as u32;
+        let mut half_frac = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway
+            || (rem == halfway && half_frac & 1 == 1)
+        {
+            half_frac += 1;
+        }
+        return sign | half_frac as u16;
+    }
+    // Normal: round mantissa 23 -> 10 bits.
+    let mut half = sign | ((e as u16) << 10) | (frac >> 13) as u16;
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) {
+        half += 1;
+    }
+    half
+}
+
+/// Decode an RGBA16F readback (8 bytes/pixel,
+/// little-endian halves) to linear f32 RGBA.
+pub fn decode_rgba16f(bytes: &[u8]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let h = bytes[i] as u16 | ((bytes[i + 1] as u16) << 8);
+        out.push(f16_to_f32(h));
+        i += 2;
+    }
+    out
+}
+
+/// GPU HDR readback vs CPU linear mirror:
+/// (mean abs err, max abs err, channels beyond
+/// tol). Tol is 0.02 + 0.1% of magnitude: f16 ulp
+/// is ~0.002 at the 3.0 softbox peak and scales
+/// with value (gloss peaks run far higher), so a
+/// flat tol would flag quantisation, while a
+/// clamped/tonemapped buffer still errs by >1.0
+/// at the glow peaks and fails loudly.
+pub fn compare_hdr(
+    gpu: &[f32],
+    cpu: &[f32],
+) -> (f64, f32, usize) {
+    let n = gpu.len().min(cpu.len());
+    let mut sum = 0.0f64;
+    let mut max_err = 0.0f32;
+    let mut bad = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let d = (gpu[i] - cpu[i]).abs();
+        sum += d as f64;
+        if d > max_err {
+            max_err = d;
+        }
+        if d > 0.02 + 0.001 * cpu[i].abs() {
+            bad += 1;
+        }
+        i += 1;
+    }
+    (sum / n.max(1) as f64, max_err, bad)
+}
+
+fn ppm_header() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let header = format!(
+        "P6\n{} {}\n255\n",
+        FRAME_SIZE, FRAME_SIZE
+    );
+    let bytes = header.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Evidence display PPM of the HDR frame
+/// (Reinhard+gamma for the eye only; the buffer
+/// judged is the linear one).
+pub fn hdr_display_ppm(linear: &[f32]) -> Vec<u8> {
+    let mut out = ppm_header();
+    let mut i = 0usize;
+    while i + 3 < linear.len() {
+        let mut c = 0usize;
+        while c < 3 {
+            let t = linear[i + c].max(0.0);
+            let mapped = (t / (1.0 + t)).powf(1.0 / 2.2);
+            out.push((mapped.clamp(0.0, 1.0) * 255.0) as u8);
+            c += 1;
+        }
+        i += 4;
+    }
+    out
+}
+
+/// Evidence bright-mask PPM: soft-knee weight as
+/// grey (255 = full bloom source, 0 = none), so
+/// the glow-source footprint is directly countable
+/// from the file.
+pub fn bloom_bright_ppm(linear: &[f32]) -> Vec<u8> {
+    let mut out = ppm_header();
+    let mut i = 0usize;
+    while i + 3 < linear.len() {
+        let lum =
+            luminance([linear[i], linear[i + 1], linear[i + 2]]);
+        let v = (bloom_bright_weight(lum) * 255.0) as u8;
+        out.push(v);
+        out.push(v);
+        out.push(v);
+        i += 4;
+    }
+    out
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // Half conversion: glow peaks exact, >1
+    // preserved, saturation finite, subnormal and
+    // negative sane.
+    expect(
+        f16_to_f32(f32_to_f16(3.0)) == 3.0
+            && f16_to_f32(f32_to_f16(2.5)) == 2.5
+            && f16_to_f32(f32_to_f16(2.0)) == 2.0
+            && f16_to_f32(f32_to_f16(1.0)) == 1.0
+            && (f16_to_f32(f32_to_f16(0.05)) - 0.05).abs()
+                < 0.0001
+            && f16_to_f32(f32_to_f16(1.0e9)) == 65504.0
+            && (f16_to_f32(f32_to_f16(-2.85)) + 2.85).abs()
+                < 0.002
+            && f32_to_f16(0.0) == 0,
+        "bloom f16 peaks exact, saturates finite",
+    )?;
+    passed += 1;
+    // Soft knee endpoints + monotonicity.
+    expect(
+        bloom_bright_weight(0.5) == 0.0
+            && bloom_bright_weight(1.0) == 0.5
+            && bloom_bright_weight(1.5) == 1.0
+            && bloom_bright_weight(3.0) == 1.0
+            && bloom_bright_weight(0.8)
+                < bloom_bright_weight(1.2),
+        "bloom soft-knee weight endpoints",
+    )?;
+    passed += 1;
+    // Welcome frame accounting: HDR buffer carries
+    // the glow sources (softbox/logo/sparkle cells
+    // bright, backdrop cell exactly none), LDR form
+    // carries none at all -- the before/after.
+    let params = frame_params();
+    let linear = render_frame_cpu_linear(&params);
+    let stats = bloom_feed_stats(&linear);
+    let (ldr_peak, ldr_bright) =
+        ldr_bright_accounting(&render_frame_cpu_rgba(&params)[..]);
+    expect(
+        stats.peak_rgb[1] >= 3.0
+            && stats.peak_lum > 2.8
+            && stats.bright_pixels > 40000
+            && stats.bright_pixels_post
+                >= stats.bright_pixels
+            && stats.cell_bright[6] > 10000
+            && stats.cell_bright[7] > 10000
+            && stats.cell_bright[2] > 10000
+            && stats.cell_bright[8] > 10000
+            && stats.cell_bright[5] == 0
+            && stats.cell_peak_lum[6] > 2.8
+            && stats.cell_peak_lum[5] < 0.1
+            && stats.excess_energy > 0.0
+            && stats.soft_energy > 0.0
+            && ldr_peak <= 1.0
+            && ldr_bright == 0,
+        "bloom HDR bright sources vs LDR starvation",
+    )?;
+    passed += 1;
+    // Glow separation: emissive cells are >99% of
+    // bright pixels; pure emissive peak is the
+    // softbox 3.0 channel / 2.83 lum, while the raw
+    // frame peak is a lit GGX spike far above it
+    // (registered, not clamped, not mislabelled).
+    let (em_lum, em_channel) = welcome_emissive_peak();
+    expect(
+        stats.glow_bright_pixels > 68000
+            && stats.glow_bright_pixels * 100
+                > stats.bright_pixels * 99
+            && stats.glow_excess_energy > 0.0
+            && stats.glow_soft_energy
+                < stats.soft_energy
+            && em_channel == 3.0
+            && em_lum > 2.82
+            && em_lum < 2.84
+            && stats.cell_peak_lum[6] > 2.82
+            && stats.cell_peak_lum[6] < 2.84
+            && stats.cell_peak_lum[8] == 2.0
+            && stats.peak_lum > stats.glow_peak_lum,
+        "bloom glow separation + emissive peak true",
+    )?;
+    passed += 1;
+    // Negative probe: emissive zeroed on logo /
+    // softboxes / sparkle collapses the bright
+    // count (specular residue only) and the softbox
+    // cell peak falls to background -- emissive is
+    // the source, not a shading accident.
+    let mut dark = frame_params();
+    dark[2].emissive = [0.0, 0.0, 0.0];
+    dark[6].emissive = [0.0, 0.0, 0.0];
+    dark[7].emissive = [0.0, 0.0, 0.0];
+    dark[8].emissive = [0.0, 0.0, 0.0];
+    let dark_stats =
+        bloom_feed_stats(&render_frame_cpu_linear(&dark)[..]);
+    expect(
+        dark_stats.bright_pixels * 2 < stats.bright_pixels
+            && dark_stats.cell_peak_lum[6] < 0.1
+            && dark_stats.cell_bright[6] == 0
+            && dark_stats.cell_bright[8] == 0,
+        "bloom emissive-off negative probe collapses",
+    )?;
+    passed += 1;
+    // Readback judge: exact f16 round-trip of the
+    // CPU frame passes; a tonemapped/clamped copy
+    // (the old behaviour) fails loudly.
+    let mut packed: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < linear.len() {
+        let h = f32_to_f16(linear[i]);
+        packed.push((h & 0xff) as u8);
+        packed.push((h >> 8) as u8);
+        i += 1;
+    }
+    let decoded = decode_rgba16f(&packed[..]);
+    let (mean, max_err, bad) =
+        compare_hdr(&decoded[..], &linear[..]);
+    let mut clamped = linear.clone();
+    let mut j = 0usize;
+    while j < clamped.len() {
+        clamped[j] = clamped[j].clamp(0.0, 1.0);
+        j += 1;
+    }
+    let (_, clamp_max, clamp_bad) =
+        compare_hdr(&clamped[..], &linear[..]);
+    expect(
+        decoded.len() == linear.len()
+            && mean < 0.001
+            && max_err < 0.02 + 0.001 * stats.peak_lum
+            && bad == 0
+            && clamp_max > 1.0
+            && clamp_bad > 10000,
+        "bloom HDR judge passes f16, rejects clamp",
+    )?;
+    passed += 1;
+    Ok(passed)
+}
