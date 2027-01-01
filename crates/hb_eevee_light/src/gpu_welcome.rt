@@ -4,14 +4,15 @@
 //   1. tiled + Z-bin culling construction (tile
 //      bitmap / zbin / tile counts / zbin widths, the
 //      gpu_culling shaders over the 3 real lights),
-//   2. shadow atlas raster (both softbox perspective
-//      maps, PC outer cone, body-box casters, hardware
-//      depth test, MRT linear-depth value),
+//   2. virtual shadow map (GPU receiver tagging ->
+//      page allocation -> dirty-page atlas raster +
+//      page table, body-box casters, hardware depth
+//      test, MRT linear-depth value; vsm.rt),
 //   3. deferred lighting buffer 854x480 (analytic
 //      geometry, per-fragment tile-bitmap ∩ zbin
 //      iterator gating of the 3 lights, PC cone +
 //      LTC rect integration (ltc.rt mirror),
-//      3x3 PCF atlas sampling): diffuse + specular
+//      3x3 PCF through the VSM page table): diffuse + specular
 //      RGBA16F buffers + gbuffer, then a composite
 //      pass that samples only those buffers; direct
 //      one-pass mode and shadow-class pass alongside
@@ -44,13 +45,21 @@ use crate::gpu_welcome_atlas::{
 };
 use crate::gpu_shaders::{
     lower_fragment, lower_vertex, FULLSCREEN_VERTEX_GLSL,
-    SHADOW_FRAGMENT_GLSL, SHADOW_VIZ_FRAGMENT_GLSL,
+    SHADOW_VIZ_FRAGMENT_GLSL,
     TILE_BITMAP_FRAGMENT_GLSL, TILE_COUNT_FRAGMENT_GLSL,
     ZBIN_FRAGMENT_GLSL, ZBIN_WIDTH_FRAGMENT_GLSL,
 };
+use crate::gpu_vsm::{filled_per_light, run_vsm_tagging, VsmTagResult};
+use crate::gpu_vsm_shaders::{
+    VSM_CASTER_FRAGMENT_GLSL, VSM_CASTER_VERTEX_GLSL,
+    VSM_TAG_FRAGMENT_GLSL,
+};
 use crate::gpu_welcome_shaders::{
-    WELCOME_COMPOSITE_FRAGMENT_GLSL,
-    WELCOME_FRAME_FRAGMENT_GLSL, WELCOME_SHADOW_VERTEX_GLSL,
+    WELCOME_COMPOSITE_FRAGMENT_GLSL, WELCOME_FRAME_FRAGMENT_GLSL,
+};
+use crate::vsm::{
+    tag_receivers_cpu, tap_coverage, VSM_ATLAS_H, VSM_ATLAS_W,
+    VSM_TILE_COUNT,
 };
 use crate::lighting_buffer::{
     DIFFUSE_VIZ_SCALE, SPECULAR_VIZ_SCALE,
@@ -59,10 +68,10 @@ use crate::lighting_buffer::{
 use crate::ltc::welcome_rect;
 use crate::welcome::{
     camera_basis, cull_plan, focal_px, light_basis,
-    normalize, sub, welcome_lights, welcome_panels,
-    WelcomeCullPlan, BODY_CENTER, CAM_POS,
+    normalize, shadow_tan_outer, sub, welcome_lights,
+    welcome_panels, WelcomeCullPlan, CAM_POS,
     SHADOW_DEPTH_BIAS, SHADOW_NEAR, SHADOW_NORMAL_OFFSET,
-    SHADOW_RES, WELCOME_BACKGROUND, WELCOME_FOG_DENSITY,
+    WELCOME_BACKGROUND, WELCOME_FOG_DENSITY,
     WELCOME_H, WELCOME_W,
 };
 
@@ -78,6 +87,19 @@ pub struct GpuWelcomeResult {
     pub zbin_width_max: usize,
     pub shadow_filled_l: usize,
     pub shadow_filled_r: usize,
+    /// VSM tagging/allocation (GPU-tagged set).
+    pub vsm_tagged_l: usize,
+    pub vsm_tagged_r: usize,
+    pub vsm_tagged: usize,
+    pub vsm_cpu_tagged: usize,
+    pub vsm_tag_diff: usize,
+    pub vsm_allocated_new: usize,
+    pub vsm_dirty_pages: usize,
+    pub vsm_failed: usize,
+    pub vsm_frame2_hits: usize,
+    pub vsm_frame2_dirty: usize,
+    pub vsm_taps_checked: usize,
+    pub vsm_taps_missing: usize,
     pub frame_mean_lum: f64,
     pub frame_bright_frac: f64,
     pub frame_dark_frac: f64,
@@ -108,8 +130,9 @@ struct Words {
     zbin: Vec<u32>,
     tile_count: Vec<u32>,
     zbin_width: Vec<u32>,
-    shadow_vertex: Vec<u32>,
-    shadow_fragment: Vec<u32>,
+    vsm_caster_vertex: Vec<u32>,
+    vsm_caster_fragment: Vec<u32>,
+    vsm_tag: Vec<u32>,
     shadow_viz: Vec<u32>,
     frame: Vec<u32>,
     composite: Vec<u32>,
@@ -131,10 +154,12 @@ fn lower_all() -> Result<Words, GpuError> {
             TILE_COUNT_FRAGMENT_GLSL, "tile count"))?,
         zbin_width: map(lower_fragment(
             ZBIN_WIDTH_FRAGMENT_GLSL, "zbin width"))?,
-        shadow_vertex: map(lower_vertex(
-            WELCOME_SHADOW_VERTEX_GLSL, "welcome shadow vertex"))?,
-        shadow_fragment: map(lower_fragment(
-            SHADOW_FRAGMENT_GLSL, "shadow fragment"))?,
+        vsm_caster_vertex: map(lower_vertex(
+            VSM_CASTER_VERTEX_GLSL, "vsm caster vertex"))?,
+        vsm_caster_fragment: map(lower_fragment(
+            VSM_CASTER_FRAGMENT_GLSL, "vsm caster fragment"))?,
+        vsm_tag: map(lower_fragment(
+            VSM_TAG_FRAGMENT_GLSL, "vsm tagging"))?,
         shadow_viz: map(lower_fragment(
             SHADOW_VIZ_FRAGMENT_GLSL, "shadow viz"))?,
         frame: map(lower_fragment(
@@ -186,23 +211,11 @@ pub fn shadow_uniform_values() -> Vec<f32> {
     while i < 2 {
         let light = lights[i];
         let (right, up, fwd) = light_basis(&light);
-        // EEVEE tilemap-style fit: the shadow frustum
-        // fits the caster bounding sphere (+15% margin)
-        // instead of the full PC 60deg outer cone
-        // (cone falloff stays shading-side); the body
-        // shadow lies inside this frustum by
-        // construction, outside samples return lit.
-        let to_body = sub(BODY_CENTER, light.pos);
-        let dist = (to_body[0] * to_body[0]
-            + to_body[1] * to_body[1]
-            + to_body[2] * to_body[2])
-            .sqrt();
-        let sin_fit = (0.8660254 / dist).min(0.99);
-        let tan_outer = sin_fit / (1.0 - sin_fit * sin_fit).sqrt()
-            * 1.15;
-        let offset = if i == 0 { 0.0 } else { 0.5 };
+        // Caster-fit frustum (welcome::shadow_tan_outer,
+        // single source with CPU tagging/projection).
+        let tan_outer = shadow_tan_outer(&light);
         let rows: [[f64; 4]; 4] = [
-            [light.pos[0], light.pos[1], light.pos[2], offset],
+            [light.pos[0], light.pos[1], light.pos[2], 0.0],
             [right[0], right[1], right[2], tan_outer],
             [up[0], up[1], up[2], SHADOW_NEAR],
             [fwd[0], fwd[1], fwd[2], light.range],
@@ -571,9 +584,16 @@ unsafe fn run_with_atlas(
     width_max: usize,
     zbin_nonempty: usize,
 ) -> Result<GpuWelcomeResult, GpuError> {
-    rasterize_atlas(dev, atlas, &words.shadow_vertex, &words.shadow_fragment)?;
+    // VSM: GPU receiver tagging -> page allocation ->
+    // dirty-page raster + page table (vsm.rt).
+    let tag = run_vsm_tagging(
+        dev, sampler, &words.fullscreen, &words.vsm_tag)?;
+    rasterize_atlas(
+        dev, atlas, &words.vsm_caster_vertex,
+        &words.vsm_caster_fragment, &tag.alloc)?;
     barrier_to_sampled(dev, &[atlas.depth_value.image])?;
-    // Atlas viz readback (filled texels per half).
+    // Atlas viz readback (filled texels per light,
+    // summed over allocated pages).
     let viz_uniform = uniform_buffer(
         dev, &[0.0f32, 0.0, 0.0, 0.0], "welcome viz uniform",
     )?;
@@ -583,20 +603,24 @@ unsafe fn run_with_atlas(
     let viz_outcome = run_viz(dev, sampler, words, atlas);
     viz_uniform.destroy(dev.device);
     let viz_rgba = viz_outcome?;
-    let mut filled_l = 0usize;
-    let mut filled_r = 0usize;
-    let atlas_w = SHADOW_RES * 2;
-    let mut i = 0usize;
-    while i < atlas_w * SHADOW_RES {
-        if viz_rgba[i * 4] > 100 {
-            if i % atlas_w < SHADOW_RES {
-                filled_l += 1;
-            } else {
-                filled_r += 1;
-            }
+    let (filled_l, filled_r) = filled_per_light(&viz_rgba, &tag.alloc);
+    // CPU tagging mirror + PCF tap coverage audit
+    // against the GPU-tagged allocation.
+    let cpu_mask = tag_receivers_cpu();
+    let mut cpu_tagged = 0usize;
+    let mut tag_diff = 0usize;
+    let mut ti = 0usize;
+    while ti < VSM_TILE_COUNT {
+        if cpu_mask[ti] {
+            cpu_tagged += 1;
         }
-        i += 1;
+        if cpu_mask[ti] != tag.mask[ti] {
+            tag_diff += 1;
+        }
+        ti += 1;
     }
+    let (taps_checked, taps_missing) =
+        tap_coverage(&tag.alloc.page_table);
     // Deferred lighting buffer: diffuse / specular /
     // gbuffer RGBA16F passes (modes 2/3/4), barrier,
     // composite pass sampling only the buffers.
@@ -616,7 +640,9 @@ unsafe fn run_with_atlas(
     Ok(summarize(
         plan, tiles, tile_total, tile_max, tile_nonzero,
         width_sum, width_max, zbin_nonempty,
-        filled_l, filled_r, frame_rgba, class_rgba, viz_rgba,
+        filled_l, filled_r, &tag, cpu_tagged, tag_diff,
+        taps_checked, taps_missing,
+        frame_rgba, class_rgba, viz_rgba,
         direct_rgba, diffuse_viz_rgba, specular_viz_rgba,
     ))
 }
@@ -637,8 +663,8 @@ unsafe fn run_viz(
     let writes = [image_write(0, &info)];
     let (image, bytes) = run_fullscreen_pass(
         dev, sampler, &words.fullscreen, &words.shadow_viz,
-        &bindings, &writes, (SHADOW_RES * 2) as u32,
-        SHADOW_RES as u32, VK_FORMAT_R8G8B8A8_UNORM,
+        &bindings, &writes, VSM_ATLAS_W as u32,
+        VSM_ATLAS_H as u32, VK_FORMAT_R8G8B8A8_UNORM,
         [0.0, 0.0, 0.0, 1.0], true, "welcome shadow viz",
     )?;
     image.destroy(dev.device);
@@ -803,6 +829,11 @@ fn summarize(
     zbin_nonempty: usize,
     filled_l: usize,
     filled_r: usize,
+    tag: &VsmTagResult,
+    cpu_tagged: usize,
+    tag_diff: usize,
+    taps_checked: usize,
+    taps_missing: usize,
     frame_rgba: Vec<u8>,
     class_rgba: Vec<u8>,
     viz_rgba: Vec<u8>,
@@ -867,6 +898,18 @@ fn summarize(
         zbin_width_max: width_max,
         shadow_filled_l: filled_l,
         shadow_filled_r: filled_r,
+        vsm_tagged_l: tag.tagged_l,
+        vsm_tagged_r: tag.tagged_r,
+        vsm_tagged: tag.alloc.tagged,
+        vsm_cpu_tagged: cpu_tagged,
+        vsm_tag_diff: tag_diff,
+        vsm_allocated_new: tag.alloc.allocated_new,
+        vsm_dirty_pages: tag.alloc.dirty.len(),
+        vsm_failed: tag.alloc.failed,
+        vsm_frame2_hits: tag.alloc.frame2_hits,
+        vsm_frame2_dirty: tag.alloc.frame2_dirty,
+        vsm_taps_checked: taps_checked,
+        vsm_taps_missing: taps_missing,
         frame_mean_lum: lum_sum / pixels as f64,
         frame_bright_frac: bright as f64 / pixels as f64,
         frame_dark_frac: dark as f64 / pixels as f64,

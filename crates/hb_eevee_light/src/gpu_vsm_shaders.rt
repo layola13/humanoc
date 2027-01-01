@@ -1,0 +1,262 @@
+// Own GLSL for the welcome virtual shadow map GPU
+// face (eevee line 3, VSM round; contract + scaled
+// shape in vsm.rt, docs/EEVEE_LIGHT_EXEC.md §8). No
+// GPL/PC shader code copied; lowered through
+// hb_pc_spirv like gpu_welcome_shaders.rt.
+//
+// Tagging fragment: one fragment per screen pixel
+// (compute dispatch stays loud blocked, fragment
+// work-item form as in the culling phases). Analytic
+// receiver geometry mirrors the frame fragment
+// selection (floor/body/panels, background untagged);
+// for each softbox it projects the normal-offset
+// receiver into the virtual map and encodes centre
+// tile + PCF-edge neighbour code: RGBA8 =
+// (tileL+1, tileR+1, codeL, codeR) / 255, 0 = no tag.
+// Code (dx+1)*3+(dy+1), dx/dy in {-1,0,1}, marks the
+// neighbour direction the 3x3 PCF taps can cross
+// into (1 texel radius + half-texel margin,
+// vsm.rt mirror); decode expands the 2x2 block.
+//
+// Caster vertex/fragment: body-box casters duplicated
+// per dirty physical page (aCol = light, page, tile)
+// and page-table quads (aCol.x = 2, entry, value)
+// in ONE draw into the 768x520 atlas (12x8 pages of
+// 64px + table strip at y 512..520, constants must
+// match vsm.rt). The vertex maps virtual tile space
+// onto the physical page (clip.y = 2*py/520-1, the
+// Vulkan framebuffer-row convention this stack's
+// texture()/texelFetch sampling shares; the opposite
+// sign silently mirrors pages and the table strip).
+// The fragment writes far depth (gl_FragDepth = 1)
+// outside the tile-local [0,1]^2 so the depth test
+// blocks spill into neighbouring pages (tile-local
+// derived from uv*depth/depth varyings: plain local
+// interpolation is not perspective-correct and did
+// spill, measured shadow_any 126193 vs 112442);
+// table quads write gl_FragDepth = 0 (their value
+// payload page+1 must not become the depth).
+
+pub const VSM_TAG_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uCamPos;\n\
+uniform vec4 uCamRight;\n\
+uniform vec4 uCamUp;\n\
+uniform vec4 uCamFwd;\n\
+uniform vec4 uPanel0Center;\n\
+uniform vec4 uPanel0U;\n\
+uniform vec4 uPanel0V;\n\
+uniform vec4 uPanel0W;\n\
+uniform vec4 uPanel0Half;\n\
+uniform vec4 uPanel1Center;\n\
+uniform vec4 uPanel1U;\n\
+uniform vec4 uPanel1V;\n\
+uniform vec4 uPanel1W;\n\
+uniform vec4 uPanel1Half;\n\
+uniform vec4 uSh0Pos;\n\
+uniform vec4 uSh0Right;\n\
+uniform vec4 uSh0Up;\n\
+uniform vec4 uSh0Fwd;\n\
+uniform vec4 uSh1Pos;\n\
+uniform vec4 uSh1Right;\n\
+uniform vec4 uSh1Up;\n\
+uniform vec4 uSh1Fwd;\n\
+uniform vec4 uMisc;\n\
+vec4 rayBox(vec3 origin, vec3 dir, vec3 center, vec3 halfExt) {\n\
+    vec3 lo = center - halfExt;\n\
+    vec3 hi = center + halfExt;\n\
+    vec3 inv = vec3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);\n\
+    vec3 tA = (lo - origin) * inv;\n\
+    vec3 tB = (hi - origin) * inv;\n\
+    vec3 tMin = min(tA, tB);\n\
+    vec3 tMax = max(tA, tB);\n\
+    float t0 = max(max(tMin.x, tMin.y), tMin.z);\n\
+    float t1 = min(min(tMax.x, tMax.y), tMax.z);\n\
+    if (t1 < t0 || t0 <= 0.0) {\n\
+        return vec4(1.0e30, 0.0, 0.0, 1.0);\n\
+    }\n\
+    vec3 n = vec3(0.0, 0.0, 1.0);\n\
+    if (t0 == tMin.x) {\n\
+        n = vec3(dir.x > 0.0 ? -1.0 : 1.0, 0.0, 0.0);\n\
+    } else if (t0 == tMin.y) {\n\
+        n = vec3(0.0, dir.y > 0.0 ? -1.0 : 1.0, 0.0);\n\
+    } else {\n\
+        n = vec3(0.0, 0.0, dir.z > 0.0 ? -1.0 : 1.0);\n\
+    }\n\
+    return vec4(t0, n);\n\
+}\n\
+float rayPanel(vec3 origin, vec3 dir, vec3 center,\n\
+               vec3 axisU, vec3 axisV, vec3 axisW, vec3 halfExt) {\n\
+    vec3 rel = origin - center;\n\
+    vec3 localOrigin = vec3(dot(rel, axisU), dot(rel, axisV),\n\
+                            dot(rel, axisW));\n\
+    vec3 localDir = vec3(dot(dir, axisU), dot(dir, axisV),\n\
+                         dot(dir, axisW));\n\
+    vec4 hit = rayBox(localOrigin, localDir, vec3(0.0), halfExt);\n\
+    return hit.x;\n\
+}\n\
+vec2 tagLight(int src, vec3 point, vec3 normal) {\n\
+    vec3 pos = src == 0 ? uSh0Pos.xyz : uSh1Pos.xyz;\n\
+    vec3 right = src == 0 ? uSh0Right.xyz : uSh1Right.xyz;\n\
+    float tanOuter = src == 0 ? uSh0Right.w : uSh1Right.w;\n\
+    vec3 up = src == 0 ? uSh0Up.xyz : uSh1Up.xyz;\n\
+    float nearZ = src == 0 ? uSh0Up.w : uSh1Up.w;\n\
+    vec3 fwd = src == 0 ? uSh0Fwd.xyz : uSh1Fwd.xyz;\n\
+    float farZ = src == 0 ? uSh0Fwd.w : uSh1Fwd.w;\n\
+    vec3 rel = point + normal * uMisc.x - pos;\n\
+    float depth = dot(rel, fwd);\n\
+    if (depth < nearZ || depth > farZ) {\n\
+        return vec2(0.0);\n\
+    }\n\
+    float clipX = dot(rel, right) / (tanOuter * depth);\n\
+    float clipY = -dot(rel, up) / (tanOuter * depth);\n\
+    if (clipX < -1.0 || clipX > 1.0\n\
+        || clipY < -1.0 || clipY > 1.0) {\n\
+        return vec2(0.0);\n\
+    }\n\
+    vec2 uv = vec2((clipX + 1.0) * 0.5, (1.0 - clipY) * 0.5);\n\
+    float gx = uv.x * 8.0;\n\
+    float gy = uv.y * 8.0;\n\
+    int tx = clamp(int(floor(gx)), 0, 7);\n\
+    int ty = clamp(int(floor(gy)), 0, 7);\n\
+    float lx = (gx - float(tx)) * 64.0;\n\
+    float ly = (gy - float(ty)) * 64.0;\n\
+    int dxState = lx < 1.5 ? -1 : (lx > 62.5 ? 1 : 0);\n\
+    int dyState = ly < 1.5 ? -1 : (ly > 62.5 ? 1 : 0);\n\
+    float code = float((dxState + 1) * 3 + (dyState + 1));\n\
+    return vec2(float(ty * 8 + tx + 1), code);\n\
+}\n\
+void main() {\n\
+    vec2 px = gl_FragCoord.xy;\n\
+    float nx = (px.x - 427.0) / uCamPos.w;\n\
+    float ny = (240.0 - px.y) / uCamPos.w;\n\
+    vec3 dir = normalize(uCamFwd.xyz + uCamRight.xyz * nx\n\
+                         + uCamUp.xyz * ny);\n\
+    vec3 origin = uCamPos.xyz;\n\
+    vec4 bodyHit = rayBox(origin, dir, vec3(0.0, 0.0, 0.48),\n\
+                          vec3(0.5, 0.5, 0.5));\n\
+    float floorT = dir.z < -0.000001\n\
+        ? -origin.z / dir.z : 1.0e30;\n\
+    if (floorT <= 0.0) {\n\
+        floorT = 1.0e30;\n\
+    }\n\
+    float panel0T = rayPanel(origin, dir, uPanel0Center.xyz,\n\
+        uPanel0U.xyz, uPanel0V.xyz, uPanel0W.xyz,\n\
+        uPanel0Half.xyz);\n\
+    float panel1T = rayPanel(origin, dir, uPanel1Center.xyz,\n\
+        uPanel1U.xyz, uPanel1V.xyz, uPanel1W.xyz,\n\
+        uPanel1Half.xyz);\n\
+    int kind = 0;\n\
+    float hitT = 1.0e30;\n\
+    if (floorT < hitT) {\n\
+        kind = 1;\n\
+        hitT = floorT;\n\
+    }\n\
+    if (bodyHit.x < hitT) {\n\
+        kind = 2;\n\
+        hitT = bodyHit.x;\n\
+    }\n\
+    if (panel0T < hitT) {\n\
+        kind = 3;\n        hitT = panel0T;\n    }\n\
+    if (panel1T < hitT) {\n\
+        kind = 4;\n        hitT = panel1T;\n    }\n\
+    if (kind == 0) {\n\
+        oColor = vec4(0.0);\n\
+        return;\n\
+    }\n\
+    vec3 point = origin + dir * hitT;\n\
+    vec3 normal = vec3(0.0, 0.0, 1.0);\n\
+    if (kind == 2) {\n\
+        normal = bodyHit.yzw;\n\
+    }\n\
+    if (kind == 3 || kind == 4) {\n\
+        normal = kind == 3 ? uPanel0W.xyz : uPanel1W.xyz;\n\
+        if (dot(normal, dir) > 0.0) {\n\
+            normal = -normal;\n\
+        }\n\
+    }\n\
+    vec2 tagL = tagLight(0, point, normal);\n\
+    vec2 tagR = tagLight(1, point, normal);\n\
+    oColor = vec4(tagL.x, tagR.x, tagL.y, tagR.y) / 255.0;\n\
+}\n\
+";
+
+pub const VSM_CASTER_VERTEX_GLSL: &str = "#version 450\n\
+layout(location = 0) in vec3 aPos;\n\
+layout(location = 1) in vec3 aCol;\n\
+layout(location = 0) out float vDepth;\n\
+layout(location = 1) out vec2 vUvW;\n\
+layout(location = 2) out vec2 vTile;\n\
+layout(location = 3) out float vW;\n\
+uniform vec4 uSh0Pos;\n\
+uniform vec4 uSh0Right;\n\
+uniform vec4 uSh0Up;\n\
+uniform vec4 uSh0Fwd;\n\
+uniform vec4 uSh1Pos;\n\
+uniform vec4 uSh1Right;\n\
+uniform vec4 uSh1Up;\n\
+uniform vec4 uSh1Fwd;\n\
+void main() {\n\
+    if (aCol.x > 1.5) {\n\
+        vec2 px = vec2(aCol.y * 4.0 + aPos.x,\n\
+                       512.0 + aPos.y);\n\
+        vec2 clip = vec2(2.0 * px.x / 768.0 - 1.0,\n\
+                         2.0 * px.y / 520.0 - 1.0);\n\
+        gl_Position = vec4(clip, 0.0, 1.0);\n\
+        vDepth = aCol.z;\n\
+        vUvW = vec2(0.5);\n\
+        vTile = vec2(3.5);\n\
+        vW = 1.0;\n\
+        return;\n\
+    }\n\
+    int src = int(aCol.x + 0.5);\n\
+    vec3 pos = src == 0 ? uSh0Pos.xyz : uSh1Pos.xyz;\n\
+    vec3 right = src == 0 ? uSh0Right.xyz : uSh1Right.xyz;\n\
+    float tanOuter = src == 0 ? uSh0Right.w : uSh1Right.w;\n\
+    vec3 up = src == 0 ? uSh0Up.xyz : uSh1Up.xyz;\n\
+    float nearZ = src == 0 ? uSh0Up.w : uSh1Up.w;\n\
+    vec3 fwd = src == 0 ? uSh0Fwd.xyz : uSh1Fwd.xyz;\n\
+    float farZ = src == 0 ? uSh0Fwd.w : uSh1Fwd.w;\n\
+    vec3 rel = aPos - pos;\n\
+    float depth = max(dot(rel, fwd), 0.001);\n\
+    float clipX = dot(rel, right) / (tanOuter * depth);\n\
+    float clipY = -dot(rel, up) / (tanOuter * depth);\n\
+    float zLin = (depth - nearZ) / (farZ - nearZ);\n\
+    vec2 uv = vec2((clipX + 1.0) * 0.5, (1.0 - clipY) * 0.5);\n\
+    float tile = aCol.z;\n\
+    float tx = mod(tile, 8.0);\n\
+    float ty = floor(tile / 8.0);\n\
+    vec2 local = vec2(uv.x * 8.0 - tx, uv.y * 8.0 - ty);\n\
+    float page = aCol.y;\n\
+    float col = mod(page, 12.0);\n\
+    float row = floor(page / 12.0);\n\
+    vec2 px = vec2((col + local.x) * 64.0,\n\
+                   (row + local.y) * 64.0);\n\
+    vec2 clip = vec2(2.0 * px.x / 768.0 - 1.0,\n\
+                     2.0 * px.y / 520.0 - 1.0);\n\
+    gl_Position = vec4(clip.x * depth, clip.y * depth,\n\
+                       zLin * depth, depth);\n\
+    vDepth = zLin;\n\
+    vUvW = uv * depth;\n\
+    vTile = vec2(tx, ty);\n\
+    vW = depth;\n\
+}\n\
+";
+
+pub const VSM_CASTER_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) in float vDepth;\n\
+layout(location = 1) in vec2 vUvW;\n\
+layout(location = 2) in vec2 vTile;\n\
+layout(location = 3) in float vW;\n\
+layout(location = 0) out vec4 oColor;\n\
+layout(location = 1) out float oDepth;\n\
+void main() {\n\
+    vec2 local = vUvW / vW * 8.0 - vTile;\n\
+    bool outside = local.x < 0.0 || local.x > 1.0\n\
+        || local.y < 0.0 || local.y > 1.0;\n\
+    gl_FragDepth = vTile.x == 3.5 ? 0.0\n\
+        : (outside ? 1.0 : vDepth);\n\
+    oColor = vec4(vDepth, vDepth, vDepth, 1.0);\n\
+    oDepth = outside ? 1.0 : vDepth;\n\
+}\n\
+";

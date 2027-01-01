@@ -1,0 +1,190 @@
+// Welcome VSM GPU tagging execution (eevee line 3,
+// VSM round): the tagging fragment
+// (gpu_vsm_shaders.rt) really runs on SwiftShader
+// over the 854x480 welcome frame, readback decodes
+// centre tiles + PCF neighbour masks into the tagged
+// mask, and vsm::allocate assigns physical pages
+// through PageAtlas heap/cache semantics. The atlas
+// raster (gpu_welcome_atlas) then draws only dirty
+// pages + the page-table strip, and the frame
+// fragment resolves every PCF tap through the table.
+// CPU mirror: vsm::tag_receivers_cpu. bob traced
+// stays sole acceptance; frames stay in build/.
+
+use hb_gpu::fog_depth::buffer_write;
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::sys::*;
+
+use crate::gpu_pass::{
+    buffer_info, run_fullscreen_pass, uniform_buffer, GpuError,
+};
+use crate::gpu_welcome::shadow_uniform_values;
+use crate::vsm::{
+    allocate, mask_count, VsmAllocation, VSM_ATLAS_W, VSM_PAGE_RES,
+    VSM_TABLE_Y, VSM_TILES_PER_LIGHT, VSM_TILE_COUNT, VSM_TILE_RES,
+};
+use crate::welcome::{
+    camera_basis, focal_px, welcome_panels, CAM_POS,
+    SHADOW_NORMAL_OFFSET, WELCOME_H, WELCOME_W,
+};
+
+#[derive(Drop)]
+pub struct VsmTagResult {
+    pub mask: [bool; VSM_TILE_COUNT],
+    pub tagged_l: usize,
+    pub tagged_r: usize,
+    pub alloc: VsmAllocation,
+}
+
+fn tag_uniform_values() -> Vec<f32> {
+    let (right, up, fwd) = camera_basis();
+    let panels = welcome_panels();
+    let mut v: Vec<f32> = Vec::new();
+    let mut push4 = |v: &mut Vec<f32>, a: [f64; 4]| {
+        v.push(a[0] as f32);
+        v.push(a[1] as f32);
+        v.push(a[2] as f32);
+        v.push(a[3] as f32);
+    };
+    push4(&mut v, [CAM_POS[0], CAM_POS[1], CAM_POS[2], focal_px()]);
+    push4(&mut v, [right[0], right[1], right[2], 0.0]);
+    push4(&mut v, [up[0], up[1], up[2], 0.0]);
+    push4(&mut v, [fwd[0], fwd[1], fwd[2], 0.0]);
+    let mut p = 0usize;
+    while p < 2 {
+        let panel = panels[p];
+        push4(&mut v, [panel.center[0], panel.center[1], panel.center[2], 0.0]);
+        push4(&mut v, [panel.u[0], panel.u[1], panel.u[2], 0.0]);
+        push4(&mut v, [panel.v[0], panel.v[1], panel.v[2], 0.0]);
+        push4(&mut v, [panel.w[0], panel.w[1], panel.w[2], 0.0]);
+        push4(&mut v, [panel.half[0], panel.half[1], panel.half[2], 0.0]);
+        p += 1;
+    }
+    let shadow = shadow_uniform_values();
+    let mut s = 0usize;
+    while s < shadow.len() {
+        v.push(shadow[s]);
+        s += 1;
+    }
+    push4(&mut v, [SHADOW_NORMAL_OFFSET, 0.0, 0.0, 0.0]);
+    v
+}
+
+/// Decode one light's (tile+1, neighbour code) byte
+/// pair into the mask: centre tile plus the in-bounds
+/// 2x2 block toward (dx, dy), code = (dx+1)*3+(dy+1).
+fn decode_tag(mask: &mut [bool; VSM_TILE_COUNT], light: usize, tile_plus: u8, code: u8) {
+    if tile_plus == 0 || code > 8 {
+        return;
+    }
+    let tile = (tile_plus - 1) as usize;
+    if tile >= VSM_TILES_PER_LIGHT {
+        return;
+    }
+    let tx = (tile % VSM_TILE_RES) as i64;
+    let ty = (tile / VSM_TILE_RES) as i64;
+    let dx_state = (code / 3) as i64 - 1;
+    let dy_state = (code % 3) as i64 - 1;
+    let mut j = 0i64;
+    while j <= 1 {
+        let mut i = 0i64;
+        while i <= 1 {
+            let nx = tx + dx_state * i;
+            let ny = ty + dy_state * j;
+            if nx >= 0
+                && ny >= 0
+                && nx < VSM_TILE_RES as i64
+                && ny < VSM_TILE_RES as i64
+            {
+                mask[light * VSM_TILES_PER_LIGHT
+                    + ny as usize * VSM_TILE_RES
+                    + nx as usize] = true;
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+/// Run the tagging pass and allocate pages for the
+/// GPU-tagged set.
+pub unsafe fn run_vsm_tagging(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    fullscreen_words: &[u32],
+    tag_words: &[u32],
+) -> Result<VsmTagResult, GpuError> {
+    let uniform = uniform_buffer(dev, &tag_uniform_values(), "vsm tag uniform")?;
+    let info = buffer_info(&uniform);
+    let bindings = [(0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                     VK_SHADER_STAGE_FRAGMENT)];
+    let writes = [buffer_write(0, &info)];
+    let outcome = run_fullscreen_pass(
+        dev, sampler, fullscreen_words, tag_words,
+        &bindings, &writes, WELCOME_W as u32, WELCOME_H as u32,
+        VK_FORMAT_R8G8B8A8_UNORM, [0.0, 0.0, 0.0, 1.0], true,
+        "vsm tagging",
+    );
+    uniform.destroy(dev.device);
+    let (image, bytes) = outcome?;
+    image.destroy(dev.device);
+    let rgba = match bytes {
+        Some(b) => b,
+        None => {
+            return Err(GpuError::Err(String::from(
+                "vsm tagging readback missing",
+            )))
+        }
+    };
+    let mut mask = [false; VSM_TILE_COUNT];
+    let mut i = 0usize;
+    while i < WELCOME_W * WELCOME_H {
+        decode_tag(&mut mask, 0, rgba[i * 4], rgba[i * 4 + 2]);
+        decode_tag(&mut mask, 1, rgba[i * 4 + 1], rgba[i * 4 + 3]);
+        i += 1;
+    }
+    let tagged_l = mask_count(&mask, 0);
+    let tagged_r = mask_count(&mask, 1);
+    let alloc = allocate(&mask);
+    Ok(VsmTagResult { mask, tagged_l, tagged_r, alloc })
+}
+
+/// Filled texels per light from the atlas viz
+/// readback (viz red > 100, same definition as the
+/// fixed-atlas count), summed over each light's
+/// allocated pages; table strip excluded.
+pub fn filled_per_light(
+    viz_rgba: &[u8],
+    alloc: &VsmAllocation,
+) -> (usize, usize) {
+    // page -> light, -1 = unallocated.
+    let mut owner = [-1i64; crate::vsm::VSM_CAPACITY];
+    let mut t = 0usize;
+    while t < VSM_TILE_COUNT {
+        let page = alloc.page_table[t];
+        if page >= 0 {
+            owner[page as usize] =
+                (t / VSM_TILES_PER_LIGHT) as i64;
+        }
+        t += 1;
+    }
+    let mut filled = [0usize; 2];
+    let mut y = 0usize;
+    while y < VSM_TABLE_Y {
+        let mut x = 0usize;
+        while x < VSM_ATLAS_W {
+            if viz_rgba[(y * VSM_ATLAS_W + x) * 4] > 100 {
+                let page = (y / VSM_PAGE_RES)
+                    * crate::vsm::VSM_PAGE_COLS
+                    + x / VSM_PAGE_RES;
+                let light = owner[page];
+                if light >= 0 {
+                    filled[light as usize] += 1;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (filled[0], filled[1])
+}

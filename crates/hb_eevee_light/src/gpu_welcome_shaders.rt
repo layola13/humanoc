@@ -6,11 +6,11 @@
 // Lowered through hb_pc_spirv like gpu_shaders.rt;
 // outside-subset sources fail loudly at lowering.
 //
-// Shadow atlas vertex: body-box casters for both
-// softbox lights in ONE draw (aCol.x = light index),
-// perspective clip from the PC outer cone (60 deg),
-// linear depth in vDepth (MRT fragment shared with
-// gpu_shadow), left/right atlas halves in clip x.
+// Virtual shadow sampling: shadowFactor resolves
+// every 3x3 PCF tap through the page table strip of
+// the physical atlas (gpu_vsm_shaders.rt caster /
+// tagging, vsm.rt contract; unallocated tap = lit
+// fallback, coverage-audited to zero missing).
 // Frame fragment: analytic welcome geometry (floor
 // plane, body box proxy, two glow panels; rounded
 // corners/logo/eye geometry are registered proxies,
@@ -30,38 +30,6 @@
 // WELCOME_COMPOSITE_FRAGMENT_GLSL is the deferred
 // consumer: it samples only the three buffers (no
 // lights/culling/atlas) and composites + tonemaps.
-
-pub const WELCOME_SHADOW_VERTEX_GLSL: &str = "#version 450\n\
-layout(location = 0) in vec3 aPos;\n\
-layout(location = 1) in vec3 aCol;\n\
-layout(location = 0) out float vDepth;\n\
-uniform vec4 uSh0Pos;\n\
-uniform vec4 uSh0Right;\n\
-uniform vec4 uSh0Up;\n\
-uniform vec4 uSh0Fwd;\n\
-uniform vec4 uSh1Pos;\n\
-uniform vec4 uSh1Right;\n\
-uniform vec4 uSh1Up;\n\
-uniform vec4 uSh1Fwd;\n\
-void main() {\n\
-    vec3 pos = aCol.x < 0.5 ? uSh0Pos.xyz : uSh1Pos.xyz;\n\
-    float offset = aCol.x < 0.5 ? uSh0Pos.w : uSh1Pos.w;\n\
-    vec3 right = aCol.x < 0.5 ? uSh0Right.xyz : uSh1Right.xyz;\n\
-    float tanOuter = aCol.x < 0.5 ? uSh0Right.w : uSh1Right.w;\n\
-    vec3 up = aCol.x < 0.5 ? uSh0Up.xyz : uSh1Up.xyz;\n\
-    float nearZ = aCol.x < 0.5 ? uSh0Up.w : uSh1Up.w;\n\
-    vec3 fwd = aCol.x < 0.5 ? uSh0Fwd.xyz : uSh1Fwd.xyz;\n\
-    float farZ = aCol.x < 0.5 ? uSh0Fwd.w : uSh1Fwd.w;\n\
-    vec3 rel = aPos - pos;\n\
-    float depth = max(dot(rel, fwd), 0.001);\n\
-    float clipX = dot(rel, right) / (tanOuter * depth);\n\
-    float clipY = -dot(rel, up) / (tanOuter * depth);\n\
-    float zLin = (depth - nearZ) / (farZ - nearZ);\n\
-    float atlasX = clipX * 0.5 + offset * 2.0 - 0.5;\n\
-    gl_Position = vec4(atlasX * depth, clipY * depth,\n\
-                       zLin * depth, depth);\n\
-    vDepth = zLin;\n\
-}\n";
 
 pub const WELCOME_FRAME_FRAGMENT_GLSL: &str = "#version 450\n\
 layout(binding = 1) uniform sampler2D uBitmap;\n\
@@ -151,7 +119,6 @@ float rayPanel(vec3 origin, vec3 dir, vec3 center,\n\
 }\n\
 float shadowFactor(int src, vec3 point, vec3 normal) {\n\
     vec3 pos = src == 0 ? uSh0Pos.xyz : uSh1Pos.xyz;\n\
-    float offset = src == 0 ? uSh0Pos.w : uSh1Pos.w;\n\
     vec3 right = src == 0 ? uSh0Right.xyz : uSh1Right.xyz;\n\
     float tanOuter = src == 0 ? uSh0Right.w : uSh1Right.w;\n\
     vec3 up = src == 0 ? uSh0Up.xyz : uSh1Up.xyz;\n\
@@ -171,18 +138,33 @@ float shadowFactor(int src, vec3 point, vec3 normal) {\n\
         return 1.0;\n\
     }\n\
     float zLin = (depth - nearZ) / (farZ - nearZ);\n\
-    vec2 uv = vec2((clipX * 0.5 + 0.5) * 0.5 + offset,\n\
-                   (1.0 - clipY) * 0.5);\n\
+    vec2 uv = vec2((clipX + 1.0) * 0.5, (1.0 - clipY) * 0.5);\n\
     float lit = 0.0;\n\
     for (int dy = -1; dy <= 1; dy++) {\n\
         for (int dx = -1; dx <= 1; dx++) {\n\
-            vec2 tap = uv + vec2(float(dx) / 1024.0,\n\
-                                 float(dy) / 512.0);\n\
-            tap.x = clamp(tap.x, offset + 0.001,\n\
-                          offset + 0.499);\n\
-            tap.y = clamp(tap.y, 0.001, 0.999);\n\
-            float stored = texture(uShadowAtlas, tap).r;\n\
-            lit += zLin <= stored + uMisc.y ? 1.0 : 0.0;\n\
+            vec2 tap = clamp(\n\
+                uv + vec2(float(dx), float(dy)) / 512.0,\n\
+                vec2(0.0009765625), vec2(0.9990234375));\n\
+            float tx = floor(tap.x * 8.0);\n\
+            float ty = floor(tap.y * 8.0);\n\
+            float entry = float(src) * 64.0 + ty * 8.0 + tx;\n\
+            float pagePlus = texelFetch(\n\
+                uShadowAtlas,\n\
+                ivec2(int(entry * 4.0 + 2.0), 516), 0).r;\n\
+            if (pagePlus < 0.5) {\n\
+                lit += 1.0;\n\
+            } else {\n\
+                float page = pagePlus - 1.0;\n\
+                float col = mod(page, 12.0);\n\
+                float row = floor(page / 12.0);\n\
+                vec2 local = vec2(tap.x * 8.0 - tx,\n\
+                                  tap.y * 8.0 - ty);\n\
+                vec2 phys = vec2(\n\
+                    (col + local.x) * 64.0 / 768.0,\n\
+                    (row + local.y) * 64.0 / 520.0);\n\
+                float stored = texture(uShadowAtlas, phys).r;\n\
+                lit += zLin <= stored + uMisc.y ? 1.0 : 0.0;\n\
+            }\n\
         }\n\
     }\n\
     return lit / 9.0;\n\
@@ -456,8 +438,10 @@ void main() {\n\
             normal = -normal;\n\
         }\n\
     }\n\
-    float shadowL = shadowFactor(0, point, normal);\n\
-    float shadowR = shadowFactor(1, point, normal);\n\
+    float shadowL = kind == 0 ? 1.0\n\
+        : shadowFactor(0, point, normal);\n\
+    float shadowR = kind == 0 ? 1.0\n\
+        : shadowFactor(1, point, normal);\n\
     int tile = int(px.y / uCull.x) * int(uCull.y)\n\
         + int(px.x / uCull.x);\n\
     float viewDepth = dot(point - origin, uCamFwd.xyz);\n\

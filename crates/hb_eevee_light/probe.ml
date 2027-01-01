@@ -278,6 +278,30 @@ let () =
      && value "atlas_last_cached" = 0.
      && value "atlas_last_free" = 0.
      && value "atlas_valid" = 1.) "";
+  (* VSM CPU: tagging fits capacity, no failures,
+     frame 2 all cache-served, PCF taps all covered,
+     physical atlas smaller than the fixed double map. *)
+  check "vsm cpu tagging/allocation/coverage"
+    (value "vsm_tagged_l" > 0. && value "vsm_tagged_r" > 0.
+     && value "vsm_tagged"
+        = value "vsm_tagged_l" +. value "vsm_tagged_r"
+     && value "vsm_tagged" <= value "vsm_capacity"
+     && value "vsm_allocated_new" = value "vsm_tagged"
+     && value "vsm_dirty_pages" = value "vsm_tagged"
+     && value "vsm_failed" = 0.
+     && value "vsm_frame2_hits" = value "vsm_tagged"
+     && value "vsm_frame2_dirty" = 0.
+     && value "vsm_taps_checked" > 0.
+     && value "vsm_taps_missing" = 0.
+     && value "vsm_physical_texels" < value "vsm_fixed_texels"
+     && value "vsm_rendered_texels" <= value "vsm_physical_texels"
+     && value "vsm_valid" = 1.)
+    (Printf.sprintf
+       "tagged %.0f+%.0f=%.0f/%.0f taps %.0f missing %.0f texels %.0f/%.0f"
+       (value "vsm_tagged_l") (value "vsm_tagged_r")
+       (value "vsm_tagged") (value "vsm_capacity")
+       (value "vsm_taps_checked") (value "vsm_taps_missing")
+       (value "vsm_rendered_texels") (value "vsm_fixed_texels"));
   (* Shadow PPM: independent byte-level verification. *)
   let ppm = read_file ppm_path in
   let header = "P6\n320 240\n255\n" in
@@ -467,15 +491,39 @@ let () =
          (gv "gpu_welcome_zbin_nonempty")
          (gv "gpu_welcome_zbin_width_sum")
          (gv "cpu_welcome_avg_candidates"));
-    check "welcome shadow atlas filled both halves"
-      (gv "gpu_welcome_shadow_filled_l" > 26214.
-       && gv "gpu_welcome_shadow_filled_r" > 26214.
+    check "vsm gpu tagging = cpu, allocation clean"
+      (gv "gpu_vsm_tagged_l" = gv "cpu_vsm_tagged_l"
+       && gv "gpu_vsm_tagged_r" = gv "cpu_vsm_tagged_r"
+       && gv "gpu_vsm_tagged" = gv "cpu_vsm_tagged"
+       && gv "gpu_vsm_cpu_tagged" = gv "cpu_vsm_tagged"
+       && gv "gpu_vsm_tag_diff" = 0.
+       && gv "gpu_vsm_allocated_new" = gv "gpu_vsm_tagged"
+       && gv "gpu_vsm_dirty_pages" = gv "gpu_vsm_tagged"
+       && gv "gpu_vsm_failed" = 0.
+       && gv "gpu_vsm_frame2_hits" = gv "gpu_vsm_tagged"
+       && gv "gpu_vsm_frame2_dirty" = 0.
+       && gv "gpu_vsm_taps_checked" > 0.
+       && gv "gpu_vsm_taps_missing" = 0.
+       && gv "cpu_vsm_taps_missing" = 0.)
+      (Printf.sprintf
+         "tagged L %.0f R %.0f diff %.0f failed %.0f taps %.0f missing %.0f"
+         (gv "gpu_vsm_tagged_l") (gv "gpu_vsm_tagged_r")
+         (gv "gpu_vsm_tag_diff") (gv "gpu_vsm_failed")
+         (gv "gpu_vsm_taps_checked") (gv "gpu_vsm_taps_missing"));
+    check "welcome vsm atlas filled in allocated pages"
+      (gv "gpu_welcome_shadow_filled_l" > 50000.
+       && gv "gpu_welcome_shadow_filled_r" > 50000.
+       && gv "gpu_welcome_shadow_filled_l"
+          <= gv "gpu_vsm_tagged_l" *. 4096.
+       && gv "gpu_welcome_shadow_filled_r"
+          <= gv "gpu_vsm_tagged_r" *. 4096.
        && abs_float (gv "gpu_welcome_shadow_filled_l"
                      -. gv "gpu_welcome_shadow_filled_r")
           <= 0.2 *. gv "gpu_welcome_shadow_filled_l")
-      (Printf.sprintf "filled L %.0f R %.0f of 262144 each"
+      (Printf.sprintf "filled L %.0f R %.0f in %.0f/%.0f pages"
          (gv "gpu_welcome_shadow_filled_l")
-         (gv "gpu_welcome_shadow_filled_r"));
+         (gv "gpu_welcome_shadow_filled_r")
+         (gv "gpu_vsm_tagged_l") (gv "gpu_vsm_tagged_r"));
     let within key cpu frac =
       abs_float (gv key -. gv cpu) <= frac *. gv cpu
     in
@@ -570,7 +618,7 @@ let () =
     let (class_ppm, class_hlen) =
       check_ppm (gpu_prefix ^ "-welcome-class.ppm") 854 480 in
     ignore (check_ppm (gpu_prefix ^ "-welcome-shadow.ppm")
-              1024 512);
+              768 520);
     (* Class PPM recount vs reported GPU stats. *)
     let cfloor = ref 0 and cshadow = ref 0 in
     for i = 0 to 854 * 480 - 1 do
@@ -682,7 +730,8 @@ let () =
       "src/welcome.rt"; "src/lighting_buffer.rt"; "src/ltc.rt";
       "src/gpu_welcome.rt";
       "src/gpu_welcome_shaders.rt";
-      "src/gpu_welcome_atlas.rt";
+      "src/gpu_welcome_atlas.rt"; "src/vsm.rt";
+      "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
       "probe.ml" ]
   in
   List.iter

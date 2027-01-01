@@ -1,0 +1,469 @@
+// Virtual shadow map execution for the welcome dual
+// softbox (eevee line 3, VSM round): receiver tagging,
+// page allocation through exec_atlas::PageAtlas, page
+// table and PCF tap coverage, really run on CPU as the
+// reference for the GPU tagging pass + physical page
+// raster + indirection sampling in gpu_welcome{,_atlas}
+// and gpu_vsm_shaders (docs/EEVEE_LIGHT_EXEC.md §8).
+//
+// Shape (scaled, registered): upstream tilemap is
+// 32x32 tiles of 256px pages over an 8192px virtual
+// map; here each softbox keeps the previous fixed
+// map's 512px virtual resolution (clean A/B against
+// the fixed-atlas frame) as an 8x8 tilemap of 64px
+// pages, both lights sharing one physical atlas of
+// 96 pages (12x8 grid, 768x512) plus a page-table
+// strip in the same texture (the pass descriptor caps
+// at 4 bindings, so the table cannot be a 5th sampler;
+// it rides in the atlas image below the pages).
+// Tagging marks every tile a visible receiver's 3x3
+// PCF taps can touch (centre tile + edge neighbours),
+// allocation is heap/cache semantics from exec_atlas,
+// only dirty pages rasterize, sampling resolves each
+// tap through the table. Unallocated tap = lit
+// fallback, counted loudly in coverage, never aliased.
+// GPL reference read-only, semantics reimplemented.
+
+use crate::exec_atlas::PageAtlas;
+use crate::welcome::{
+    camera_ray, dot, ray_body, shadow_project, sub, welcome_lights,
+    welcome_panels, CAM_POS, SHADOW_NORMAL_OFFSET, WELCOME_H, WELCOME_W,
+};
+
+/// Virtual map resolution per light (previous fixed
+/// map resolution, for A/B).
+pub const VSM_VIRTUAL_RES: usize = 512;
+/// Tiles per axis in one light's tilemap.
+pub const VSM_TILE_RES: usize = 8;
+/// Physical page resolution (one tile).
+pub const VSM_PAGE_RES: usize = VSM_VIRTUAL_RES / VSM_TILE_RES;
+/// Tiles per light / both lights.
+pub const VSM_TILES_PER_LIGHT: usize = VSM_TILE_RES * VSM_TILE_RES;
+pub const VSM_TILE_COUNT: usize = 2 * VSM_TILES_PER_LIGHT;
+/// Physical atlas page grid and capacity.
+pub const VSM_PAGE_COLS: usize = 12;
+pub const VSM_PAGE_ROWS: usize = 8;
+pub const VSM_CAPACITY: usize = VSM_PAGE_COLS * VSM_PAGE_ROWS;
+/// Atlas image: pages 768x512 + page-table strip
+/// (128 entries x 4px blocks, 8px tall) below.
+pub const VSM_ATLAS_W: usize = VSM_PAGE_COLS * VSM_PAGE_RES;
+pub const VSM_TABLE_Y: usize = VSM_PAGE_ROWS * VSM_PAGE_RES;
+pub const VSM_TABLE_ENTRY_W: usize = 4;
+pub const VSM_TABLE_H: usize = 8;
+pub const VSM_ATLAS_H: usize = VSM_TABLE_Y + VSM_TABLE_H;
+/// PCF tap radius in virtual texels (3x3 kernel).
+pub const VSM_PCF_RADIUS: usize = 1;
+
+/// Tile key: light * 64 + ty * 8 + tx (PageAtlas key).
+pub fn tile_key(light: usize, tx: usize, ty: usize) -> u32 {
+    (light * VSM_TILES_PER_LIGHT + ty * VSM_TILE_RES + tx) as u32
+}
+
+pub fn tile_light(key: u32) -> usize {
+    key as usize / VSM_TILES_PER_LIGHT
+}
+
+/// Receiver hit for one camera pixel, mirroring the
+/// frame fragment geometry selection (floor / body box
+/// / glow panels, nearest wins; background = None).
+/// Returns (point, normal) before the shadow normal
+/// offset; panel normal is the panel w axis flipped
+/// toward the camera, exactly as the frame shader.
+pub fn receiver_hit(px: usize, py: usize) -> Option<([f64; 3], [f64; 3])> {
+    let dir = camera_ray(px, py);
+    let mut kind = 0usize;
+    let mut hit_t = 1.0e30f64;
+    if dir[2] < -1.0e-6 {
+        let t = -CAM_POS[2] / dir[2];
+        if t > 0.0 && t < hit_t {
+            kind = 1;
+            hit_t = t;
+        }
+    }
+    let mut body_normal = [0.0, 0.0, 1.0];
+    if let Some((t_enter, _)) = ray_body(CAM_POS, dir) {
+        if t_enter > 0.0 && t_enter < hit_t {
+            // Face normal: axis whose slab entry is t.
+            let point = [
+                CAM_POS[0] + dir[0] * t_enter,
+                CAM_POS[1] + dir[1] * t_enter,
+                CAM_POS[2] + dir[2] * t_enter,
+            ];
+            let center = crate::welcome::BODY_CENTER;
+            let half = crate::welcome::BODY_HALF;
+            let mut best = 1.0e30f64;
+            let mut a = 0usize;
+            while a < 3 {
+                let d_lo = (point[a] - (center[a] - half[a])).abs();
+                let d_hi = (point[a] - (center[a] + half[a])).abs();
+                if d_lo < best {
+                    best = d_lo;
+                    body_normal = [0.0, 0.0, 0.0];
+                    body_normal[a] = -1.0;
+                }
+                if d_hi < best {
+                    best = d_hi;
+                    body_normal = [0.0, 0.0, 0.0];
+                    body_normal[a] = 1.0;
+                }
+                a += 1;
+            }
+            kind = 2;
+            hit_t = t_enter;
+        }
+    }
+    let panels = welcome_panels();
+    let mut panel_normal = [0.0, 0.0, 1.0];
+    let mut p = 0usize;
+    while p < 2 {
+        let panel = panels[p];
+        let rel = sub(CAM_POS, panel.center);
+        let local_origin = [
+            dot(rel, panel.u),
+            dot(rel, panel.v),
+            dot(rel, panel.w),
+        ];
+        let local_dir = [dot(dir, panel.u), dot(dir, panel.v), dot(dir, panel.w)];
+        let mut t0 = 0.0f64;
+        let mut t1 = 1.0e30f64;
+        let mut ok = true;
+        let mut a = 0usize;
+        while a < 3 {
+            if local_dir[a].abs() < 1.0e-12 {
+                if local_origin[a] < -panel.half[a]
+                    || local_origin[a] > panel.half[a]
+                {
+                    ok = false;
+                }
+            } else {
+                let mut ta = (-panel.half[a] - local_origin[a]) / local_dir[a];
+                let mut tb = (panel.half[a] - local_origin[a]) / local_dir[a];
+                if ta > tb {
+                    let tmp = ta;
+                    ta = tb;
+                    tb = tmp;
+                }
+                if ta > t0 {
+                    t0 = ta;
+                }
+                if tb < t1 {
+                    t1 = tb;
+                }
+                if t0 > t1 {
+                    ok = false;
+                }
+            }
+            a += 1;
+        }
+        if ok && t0 > 0.0 && t0 < hit_t {
+            kind = 3 + p;
+            hit_t = t0;
+            panel_normal = panel.w;
+            if dot(panel_normal, dir) > 0.0 {
+                panel_normal = [-panel.w[0], -panel.w[1], -panel.w[2]];
+            }
+        }
+        p += 1;
+    }
+    if kind == 0 {
+        return None;
+    }
+    let point = [
+        CAM_POS[0] + dir[0] * hit_t,
+        CAM_POS[1] + dir[1] * hit_t,
+        CAM_POS[2] + dir[2] * hit_t,
+    ];
+    let normal = if kind == 1 {
+        [0.0, 0.0, 1.0]
+    } else if kind == 2 {
+        body_normal
+    } else {
+        panel_normal
+    };
+    Some((point, normal))
+}
+
+/// Tiles one receiver touches for one light: centre
+/// tile of the normal-offset projection plus the
+/// neighbour tiles its 3x3 PCF taps (radius 1 virtual
+/// texel, half-texel safety margin matching the GPU
+/// tagging shader) can cross into. Empty when the
+/// point projects outside the fitted frustum (lit,
+/// no sampling). Writes into `out`, returns count.
+pub fn receiver_tiles(
+    light: usize,
+    point: [f64; 3],
+    normal: [f64; 3],
+    out: &mut [u32; 4],
+) -> usize {
+    let lights = welcome_lights();
+    let lifted = [
+        point[0] + normal[0] * SHADOW_NORMAL_OFFSET,
+        point[1] + normal[1] * SHADOW_NORMAL_OFFSET,
+        point[2] + normal[2] * SHADOW_NORMAL_OFFSET,
+    ];
+    let (uv, _) = match shadow_project(&lights[light], lifted) {
+        Some(pair) => pair,
+        None => return 0,
+    };
+    let gx = uv[0] * VSM_TILE_RES as f64;
+    let gy = uv[1] * VSM_TILE_RES as f64;
+    let tx = (gx.floor() as i64).clamp(0, VSM_TILE_RES as i64 - 1);
+    let ty = (gy.floor() as i64).clamp(0, VSM_TILE_RES as i64 - 1);
+    // Local texel position inside the tile.
+    let lx = (gx - tx as f64) * VSM_PAGE_RES as f64;
+    let ly = (gy - ty as f64) * VSM_PAGE_RES as f64;
+    let margin = VSM_PCF_RADIUS as f64 + 0.5;
+    let dxs: [i64; 3] = [
+        if lx < margin { -1 } else { 0 },
+        0,
+        if lx > VSM_PAGE_RES as f64 - margin { 1 } else { 0 },
+    ];
+    let dys: [i64; 3] = [
+        if ly < margin { -1 } else { 0 },
+        0,
+        if ly > VSM_PAGE_RES as f64 - margin { 1 } else { 0 },
+    ];
+    let mut n = 0usize;
+    let mut j = 0usize;
+    while j < 3 {
+        let mut i = 0usize;
+        while i < 3 {
+            let nx = tx + dxs[i];
+            let ny = ty + dys[j];
+            if nx >= 0
+                && ny >= 0
+                && nx < VSM_TILE_RES as i64
+                && ny < VSM_TILE_RES as i64
+            {
+                let key = tile_key(light, nx as usize, ny as usize);
+                let mut seen = false;
+                let mut k = 0usize;
+                while k < n {
+                    if out[k] == key {
+                        seen = true;
+                    }
+                    k += 1;
+                }
+                if !seen && n < 4 {
+                    out[n] = key;
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    n
+}
+
+/// Full-frame CPU tagging reference: union of
+/// receiver_tiles over every visible receiver pixel,
+/// as a 128-entry mask indexed by tile key.
+pub fn tag_receivers_cpu() -> [bool; VSM_TILE_COUNT] {
+    let mut mask = [false; VSM_TILE_COUNT];
+    let mut py = 0usize;
+    while py < WELCOME_H {
+        let mut px = 0usize;
+        while px < WELCOME_W {
+            if let Some((point, normal)) = receiver_hit(px, py) {
+                let mut light = 0usize;
+                while light < 2 {
+                    let mut tiles = [0u32; 4];
+                    let n = receiver_tiles(light, point, normal, &mut tiles);
+                    let mut i = 0usize;
+                    while i < n {
+                        mask[tiles[i] as usize] = true;
+                        i += 1;
+                    }
+                    light += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    mask
+}
+
+pub fn mask_count(mask: &[bool; VSM_TILE_COUNT], light: usize) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < VSM_TILES_PER_LIGHT {
+        if mask[light * VSM_TILES_PER_LIGHT + i] {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Allocation result: page table (tile key -> physical
+/// page or -1), dirty pages to rasterize this frame
+/// (tile key, page), frame-1 and frame-2 (same tag
+/// set re-run: cache hits, no dirty) statistics.
+#[derive(Drop)]
+pub struct VsmAllocation {
+    pub page_table: [i64; VSM_TILE_COUNT],
+    pub dirty: Vec<(u32, usize)>,
+    pub tagged: usize,
+    pub allocated_new: usize,
+    pub failed: usize,
+    pub frame2_hits: usize,
+    pub frame2_dirty: usize,
+    pub valid: bool,
+}
+
+/// Allocate physical pages for a tagged mask through
+/// PageAtlas heap/cache semantics, mark rendered, then
+/// re-run the identical tag set as frame 2 to prove
+/// the cache path (all hits, zero dirty re-render).
+pub fn allocate(mask: &[bool; VSM_TILE_COUNT]) -> VsmAllocation {
+    let mut want: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < VSM_TILE_COUNT {
+        if mask[i] {
+            want.push(i as u32);
+        }
+        i += 1;
+    }
+    let mut atlas = PageAtlas::new(VSM_CAPACITY);
+    let frame1 = atlas.run_frame(&want, &[]);
+    let mut page_table = [-1i64; VSM_TILE_COUNT];
+    let mut dirty: Vec<(u32, usize)> = Vec::new();
+    let mut w = 0usize;
+    while w < want.len() {
+        if let Some(page) = atlas.page_of(want[w]) {
+            page_table[want[w] as usize] = page as i64;
+            if atlas.dirty[page] {
+                dirty.push((want[w], page));
+            }
+        }
+        w += 1;
+    }
+    atlas.mark_rendered();
+    let frame2 = atlas.run_frame(&want, &[]);
+    VsmAllocation {
+        page_table,
+        dirty,
+        tagged: want.len(),
+        allocated_new: frame1.allocated_new,
+        failed: frame1.failed,
+        // Served from existing pages (allocated or
+        // cache-hit) with no re-render: all of them.
+        frame2_hits: want.len() - frame2.allocated_new - frame2.failed,
+        frame2_dirty: frame2.dirty,
+        valid: atlas.validate().is_ok(),
+    }
+}
+
+/// PCF tap coverage audit: for every visible receiver
+/// and both lights, every 3x3 tap's tile must have a
+/// page in the table. Returns (taps_checked,
+/// missing_taps); missing > 0 means the tagging /
+/// allocation would fall back to lit in the frame.
+pub fn tap_coverage(page_table: &[i64; VSM_TILE_COUNT]) -> (usize, usize) {
+    let lights = welcome_lights();
+    let mut checked = 0usize;
+    let mut missing = 0usize;
+    let mut py = 0usize;
+    while py < WELCOME_H {
+        let mut px = 0usize;
+        while px < WELCOME_W {
+            if let Some((point, normal)) = receiver_hit(px, py) {
+                let lifted = [
+                    point[0] + normal[0] * SHADOW_NORMAL_OFFSET,
+                    point[1] + normal[1] * SHADOW_NORMAL_OFFSET,
+                    point[2] + normal[2] * SHADOW_NORMAL_OFFSET,
+                ];
+                let mut light = 0usize;
+                while light < 2 {
+                    if let Some((uv, _)) =
+                        shadow_project(&lights[light], lifted)
+                    {
+                        let mut dy = -1i64;
+                        while dy <= 1 {
+                            let mut dx = -1i64;
+                            while dx <= 1 {
+                                let tu = (uv[0]
+                                    + dx as f64 / VSM_VIRTUAL_RES as f64)
+                                    .clamp(
+                                        0.5 / VSM_VIRTUAL_RES as f64,
+                                        1.0 - 0.5 / VSM_VIRTUAL_RES as f64,
+                                    );
+                                let tv = (uv[1]
+                                    + dy as f64 / VSM_VIRTUAL_RES as f64)
+                                    .clamp(
+                                        0.5 / VSM_VIRTUAL_RES as f64,
+                                        1.0 - 0.5 / VSM_VIRTUAL_RES as f64,
+                                    );
+                                let tx = ((tu * VSM_TILE_RES as f64).floor()
+                                    as usize)
+                                    .min(VSM_TILE_RES - 1);
+                                let ty = ((tv * VSM_TILE_RES as f64).floor()
+                                    as usize)
+                                    .min(VSM_TILE_RES - 1);
+                                checked += 1;
+                                if page_table
+                                    [tile_key(light, tx, ty) as usize]
+                                    < 0
+                                {
+                                    missing += 1;
+                                }
+                                dx += 1;
+                            }
+                            dy += 1;
+                        }
+                    }
+                    light += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    (checked, missing)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VsmCpuStats {
+    pub tagged_l: usize,
+    pub tagged_r: usize,
+    pub tagged: usize,
+    pub capacity: usize,
+    pub allocated_new: usize,
+    pub dirty_pages: usize,
+    pub failed: usize,
+    pub frame2_hits: usize,
+    pub frame2_dirty: usize,
+    pub taps_checked: usize,
+    pub taps_missing: usize,
+    pub physical_texels: usize,
+    pub rendered_texels: usize,
+    pub fixed_texels: usize,
+    pub valid: bool,
+}
+
+/// CPU VSM execution: tag, allocate, audit coverage.
+pub fn run_vsm_cpu() -> VsmCpuStats {
+    let mask = tag_receivers_cpu();
+    let alloc = allocate(&mask);
+    let (checked, missing) = tap_coverage(&alloc.page_table);
+    VsmCpuStats {
+        tagged_l: mask_count(&mask, 0),
+        tagged_r: mask_count(&mask, 1),
+        tagged: alloc.tagged,
+        capacity: VSM_CAPACITY,
+        allocated_new: alloc.allocated_new,
+        dirty_pages: alloc.dirty.len(),
+        failed: alloc.failed,
+        frame2_hits: alloc.frame2_hits,
+        frame2_dirty: alloc.frame2_dirty,
+        taps_checked: checked,
+        taps_missing: missing,
+        physical_texels: VSM_CAPACITY * VSM_PAGE_RES * VSM_PAGE_RES,
+        rendered_texels: alloc.dirty.len() * VSM_PAGE_RES * VSM_PAGE_RES,
+        fixed_texels: 2 * VSM_VIRTUAL_RES * VSM_VIRTUAL_RES,
+        valid: alloc.valid,
+    }
+}

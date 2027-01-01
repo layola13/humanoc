@@ -1,11 +1,14 @@
-// Welcome shadow-atlas raster (eevee line 3, scene
-// round): both softbox perspective shadow maps in
-// one 1024x512 atlas (512x512 halves), body-box
-// casters, hardware D32 depth test + MRT linear
-// depth value, caster-fit frustum from
-// gpu_welcome::shadow_uniform_values. Split from
+// Welcome virtual-shadow atlas raster (eevee line 3,
+// VSM round): only the dirty physical pages of the
+// tagged allocation (vsm.rt) rasterize, body-box
+// casters duplicated per dirty page plus page-table
+// quads in one draw into the 768x520 atlas (12x8
+// pages of 64px + table strip), hardware D32 depth
+// test + MRT linear depth value, caster-fit frustum
+// from gpu_welcome::shadow_uniform_values, far-depth
+// fragment clips each page to its tile. Split from
 // gpu_welcome.rt for the 1000-line rule; semantics
-// and residuals in docs/EEVEE_LIGHT_EXEC.md.
+// and residuals in docs/EEVEE_LIGHT_EXEC.md §8.
 
 use hb_gpu::fog_depth::{
     buffer_write, create_fog_image, create_framebuffer,
@@ -23,11 +26,18 @@ use crate::gpu_pass::{
     uniform_buffer, GpuError,
 };
 use crate::gpu_welcome::shadow_uniform_values;
-use crate::welcome::{BODY_CENTER, BODY_HALF, SHADOW_RES};
+use crate::vsm::{
+    VsmAllocation, VSM_ATLAS_H, VSM_ATLAS_W, VSM_TABLE_ENTRY_W,
+    VSM_TABLE_H, VSM_TILES_PER_LIGHT, VSM_TILE_COUNT,
+};
+use crate::welcome::{BODY_CENTER, BODY_HALF};
 
-/// Body-box caster vertices for both lights
-/// (pos + aCol.x = light index), 12 tris x 2.
-fn caster_vertex_bytes() -> (Vec<u8>, u32) {
+/// Vertex stream for one atlas draw: body-box
+/// casters (12 tris) duplicated per dirty page
+/// (aCol = light, physical page, tile in light),
+/// then one quad per page-table entry (aCol.x = 2,
+/// entry, page+1 or 0; aPos = strip corner offset).
+fn caster_vertex_bytes(alloc: &VsmAllocation) -> (Vec<u8>, u32) {
     let lo = [
         BODY_CENTER[0] - BODY_HALF[0],
         BODY_CENTER[1] - BODY_HALF[1],
@@ -58,8 +68,11 @@ fn caster_vertex_bytes() -> (Vec<u8>, u32) {
         [1, 5, 7, 3],
     ];
     let mut values: Vec<f32> = Vec::new();
-    let mut light = 0usize;
-    while light < 2 {
+    let mut d = 0usize;
+    while d < alloc.dirty.len() {
+        let (key, page) = alloc.dirty[d];
+        let light = key as usize / VSM_TILES_PER_LIGHT;
+        let tile = key as usize % VSM_TILES_PER_LIGHT;
         let mut f = 0usize;
         while f < 6 {
             let quad = faces[f];
@@ -76,17 +89,42 @@ fn caster_vertex_bytes() -> (Vec<u8>, u32) {
                     values.push(c[1] as f32);
                     values.push(c[2] as f32);
                     values.push(light as f32);
-                    values.push(0.0);
-                    values.push(0.0);
+                    values.push(page as f32);
+                    values.push(tile as f32);
                     k += 1;
                 }
                 t += 1;
             }
             f += 1;
         }
-        light += 1;
+        d += 1;
     }
-    (f32_bytes(&values), 72)
+    // Page-table strip quads (all entries, so
+    // unallocated tiles read 0, not the clear value).
+    let ew = VSM_TABLE_ENTRY_W as f32;
+    let eh = VSM_TABLE_H as f32;
+    let quad_corners: [[f32; 2]; 6] = [
+        [0.0, 0.0], [ew, 0.0], [ew, eh],
+        [0.0, 0.0], [ew, eh], [0.0, eh],
+    ];
+    let mut entry = 0usize;
+    while entry < VSM_TILE_COUNT {
+        let page = alloc.page_table[entry];
+        let value = if page >= 0 { page as f32 + 1.0 } else { 0.0 };
+        let mut k = 0usize;
+        while k < 6 {
+            values.push(quad_corners[k][0]);
+            values.push(quad_corners[k][1]);
+            values.push(0.0);
+            values.push(2.0);
+            values.push(entry as f32);
+            values.push(value);
+            k += 1;
+        }
+        entry += 1;
+    }
+    let count = (values.len() / 6) as u32;
+    (f32_bytes(&values), count)
 }
 
 #[derive(Drop)]
@@ -107,8 +145,8 @@ impl AtlasImages {
 pub unsafe fn create_atlas_images(
     dev: &FogDevice,
 ) -> Result<AtlasImages, GpuError> {
-    let w = (SHADOW_RES * 2) as u32;
-    let h = SHADOW_RES as u32;
+    let w = VSM_ATLAS_W as u32;
+    let h = VSM_ATLAS_H as u32;
     let dummy = match create_fog_image(
         dev.device, &dev.type_flags, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT, VK_IMAGE_ASPECT_COLOR,
@@ -143,18 +181,20 @@ pub unsafe fn create_atlas_images(
     Ok(AtlasImages { dummy, depth_value, depth_test })
 }
 
-/// Rasterize both lights' casters into the atlas in
-/// one draw (geometry render pass, MRT depth value).
+/// Rasterize the allocation's dirty pages + page
+/// table into the atlas in one draw (geometry render
+/// pass, MRT depth value).
 pub unsafe fn rasterize_atlas(
     dev: &FogDevice,
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
+    alloc: &VsmAllocation,
 ) -> Result<(), GpuError> {
     let uniform = uniform_buffer(
         dev, &shadow_uniform_values(), "welcome shadow uniform",
     )?;
-    let outcome = rasterize_atlas_inner(dev, images, vertex_words, fragment_words, &uniform);
+    let outcome = rasterize_atlas_inner(dev, images, vertex_words, fragment_words, alloc, &uniform);
     uniform.destroy(dev.device);
     outcome
 }
@@ -164,6 +204,7 @@ unsafe fn rasterize_atlas_inner(
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
+    alloc: &VsmAllocation,
     uniform: &HostBuffer,
 ) -> Result<(), GpuError> {
     let info = buffer_info(uniform);
@@ -176,7 +217,7 @@ unsafe fn rasterize_atlas_inner(
         Ok(d) => d,
         Err(e) => return Err(from_probe(e)),
     };
-    let outcome = rasterize_with_desc(dev, images, vertex_words, fragment_words, &desc);
+    let outcome = rasterize_with_desc(dev, images, vertex_words, fragment_words, alloc, &desc);
     desc.destroy(dev.device);
     outcome
 }
@@ -186,6 +227,7 @@ unsafe fn rasterize_with_desc(
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
+    alloc: &VsmAllocation,
     desc: &hb_gpu::fog_depth::PassDescriptor,
 ) -> Result<(), GpuError> {
     let layout = match create_pipeline_layout(dev.device, desc.layout) {
@@ -193,7 +235,7 @@ unsafe fn rasterize_with_desc(
         Err(e) => return Err(from_probe(e)),
     };
     let outcome = rasterize_with_layout(
-        dev, images, vertex_words, fragment_words, desc, layout,
+        dev, images, vertex_words, fragment_words, alloc, desc, layout,
     );
     vkDestroyPipelineLayout(dev.device, layout, std::ptr::null());
     outcome
@@ -204,6 +246,7 @@ unsafe fn rasterize_with_layout(
     images: &AtlasImages,
     vertex_words: &[u32],
     fragment_words: &[u32],
+    alloc: &VsmAllocation,
     desc: &hb_gpu::fog_depth::PassDescriptor,
     layout: VkHandle,
 ) -> Result<(), GpuError> {
@@ -226,7 +269,7 @@ unsafe fn rasterize_with_layout(
         }
     };
     let outcome = rasterize_with_modules(
-        dev, images, desc, layout, vertex_module, fragment_module,
+        dev, images, desc, layout, vertex_module, fragment_module, alloc,
     );
     vkDestroyShaderModule(dev.device, fragment_module, std::ptr::null());
     vkDestroyShaderModule(dev.device, vertex_module, std::ptr::null());
@@ -240,6 +283,7 @@ unsafe fn rasterize_with_modules(
     layout: VkHandle,
     vertex_module: VkHandle,
     fragment_module: VkHandle,
+    alloc: &VsmAllocation,
 ) -> Result<(), GpuError> {
     let render_pass = match create_geometry_render_pass(dev.device) {
         Ok(r) => r,
@@ -247,7 +291,7 @@ unsafe fn rasterize_with_modules(
     };
     let outcome = rasterize_with_pass(
         dev, images, desc, layout, vertex_module,
-        fragment_module, render_pass,
+        fragment_module, render_pass, alloc,
     );
     vkDestroyRenderPass(dev.device, render_pass, std::ptr::null());
     outcome
@@ -261,9 +305,10 @@ unsafe fn rasterize_with_pass(
     vertex_module: VkHandle,
     fragment_module: VkHandle,
     render_pass: VkHandle,
+    alloc: &VsmAllocation,
 ) -> Result<(), GpuError> {
-    let w = (SHADOW_RES * 2) as u32;
-    let h = SHADOW_RES as u32;
+    let w = VSM_ATLAS_W as u32;
+    let h = VSM_ATLAS_H as u32;
     let views = [
         images.dummy.view,
         images.depth_value.view,
@@ -277,7 +322,7 @@ unsafe fn rasterize_with_pass(
     };
     let outcome = rasterize_with_fb(
         dev, desc, layout, vertex_module, fragment_module,
-        render_pass, framebuffer, w, h,
+        render_pass, framebuffer, w, h, alloc,
     );
     vkDestroyFramebuffer(dev.device, framebuffer, std::ptr::null());
     outcome
@@ -293,6 +338,7 @@ unsafe fn rasterize_with_fb(
     framebuffer: VkHandle,
     w: u32,
     h: u32,
+    alloc: &VsmAllocation,
 ) -> Result<(), GpuError> {
     let pipeline = match create_pass_pipeline(
         dev.device, vertex_module, fragment_module, layout,
@@ -302,7 +348,7 @@ unsafe fn rasterize_with_fb(
         Err(e) => return Err(from_probe(e)),
     };
     let outcome = submit_casters(
-        dev, desc, layout, render_pass, framebuffer, pipeline, w, h,
+        dev, desc, layout, render_pass, framebuffer, pipeline, w, h, alloc,
     );
     vkDestroyPipeline(dev.device, pipeline, std::ptr::null());
     outcome
@@ -317,8 +363,9 @@ unsafe fn submit_casters(
     pipeline: VkHandle,
     w: u32,
     h: u32,
+    alloc: &VsmAllocation,
 ) -> Result<(), GpuError> {
-    let (bytes, vertex_count) = caster_vertex_bytes();
+    let (bytes, vertex_count) = caster_vertex_bytes(alloc);
     let vertices = match upload_host_buffer(
         dev.device, &dev.type_flags, VK_BUFFER_USAGE_VERTEX_BUFFER,
         &bytes, "welcome shadow casters",

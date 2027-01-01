@@ -8,7 +8,10 @@ reference 对拍），场景轮把 welcome 真灯光接同一链出光影帧
 输出为 deferred 可消费的光照缓冲并查因校准亮度（§6，
 §5 亮度表已被 §6 取代），LTC 轮把双 softbox rect-spot
 与 env fill 的点/展宽-lobe 近似换成 rect LTC 解析积分
-进同一 deferred 光照缓冲（§7，§6 亮度表已被 §7 取代）。
+进同一 deferred 光照缓冲（§7，§6 亮度表已被 §7 取代），
+VSM 轮把双 softbox 的固定双页 shadow atlas 换成虚拟阴影
+atlas tagging + 页分配 + dirty 页渲染 + 页表间接 PCF
+真执行（§8，§5–7 的固定 atlas 影区/亮度数已被 §8 取代）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -21,7 +24,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（40 项，语义 31 + 执行 9）、
+独立编译 `src/main.rt`，跑 selftest（42 项，语义 31 + 执行 11）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -30,7 +33,7 @@ OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
 上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
 `build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular}.ppm` 逐字节复核，并以 ffmpeg 解码
-bob traced welcome preview 做亮/暗区量化对照（§5–7）。
+bob traced welcome preview 做亮/暗区量化对照（§5–8）。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
 
@@ -375,25 +378,102 @@ IBL + bloom（loud blocked），不以曝光/曲线凑
 尾部相对误差大但绝对 ≤0.0038（上表）；clearcoat
 为第二 LTC lobe（roughness 0.1）同式。
 
+## 8. VSM 虚拟阴影 atlas tagging + PCF 真执行（`src/vsm.rt` + `gpu_vsm{,_shaders}.rt`）
+
+双 softbox 不再用 §5 的固定 1024×512 双页 atlas：每灯一张
+512×512 虚拟 shadow map（与固定图同分辨率，为干净 A/B），
+切 8×8 tilemap、每 tile 一张 64×64 物理页，双灯共用
+96 页物理 atlas（12×8 页网格 768×512）+ 同纹理底部
+页表条带（128 entry × 4px 块，768×520；pass descriptor
+4-binding 上限使页表不能做第 5 个 sampler，故骑在 atlas
+图内）。上游形态为 32×32 tile × 256px 页 / 8192 虚拟图，
+本轮为缩放形态，如实登记（见 Blocked）。
+
+**链路真执行**（SwiftShader，854×480 deferred 真帧同 §7）：
+
+1. **Tagging**：GPU fragment 逐像素解析接收面（地板/body/
+   panel，背景不 tag，帧 shader 背景像素亦跳过 shadow 采样、
+   输出不变），normal offset 后投影进双灯虚拟图，编码
+   中心 tile + PCF 边缘邻居方向码（3×3 tap 半径 1 texel
+   + 半 texel 余量）RGBA8 readback，CPU 解码展开。
+   与 CPU 全帧 tagging 参考（`vsm::tag_receivers_cpu`）
+   **逐 tile 精确一致**：L 43 + R 49 = 92/128 tile，diff 0。
+2. **分配**：`exec_atlas::PageAtlas` heap/cache 语义分配
+   92 页（容量 96），failed 0；同 tag 集第二帧全 cache
+   服务（hits 92、dirty 0、不重渲，CPU 验；GPU 帧内
+   diffuse/specular/gbuffer/direct/class 五遍复用同一
+   atlas）。超订仍大声计数、未分配 tap 回退 lit，绝不别名。
+3. **Dirty 页渲染**：仅 92 张 dirty 页光栅（body 盒 caster
+   逐页复制 + 页表 quad 一次 draw，硬件 D32 + MRT 线性
+   深度）；页外 fragment 写 far depth 由深度测试挡溢页
+   （tile-local 由 uv·depth/depth varying 导出，普通 local
+   插值非透视正确、实测溢页 shadow_any 126193）。
+   渲染 texel 376832 vs 固定双图 524288（71.9%），
+   物理容量 texel 393216（75%）。
+4. **PCF 间接采样**：帧 shader 每 tap 先查页表条带
+   （texelFetch），再采样物理页 3×3 PCF + normal offset
+   0.05 + depth bias 0.002（同 §5 校准）。CPU tap 覆盖
+   审计：全帧接收面 2719719 个 tap，missing **0**。
+   坐标约定实测钉死：caster clip.y=2·py/520−1 与本栈
+   texture()/texelFetch 行序一致，反号静默镜像页与条带
+   （影区 132522/0 两版错数均由此，页表 quad 的
+   gl_FragDepth 须写 0、payload page+1 不得当深度）。
+
+**量化**（GPU VSM vs CPU 解析真值 vs §7 固定 atlas vs
+bob traced；eevee 帧 build/ only、不进 preview/台账）：
+
+| 量 | VSM GPU | CPU 解析 | 固定 atlas（§7） |
+|---|---|---|---|
+| floor shadow L px | 58563 | 58600（−0.06%） | 60132 |
+| floor shadow R px | 58059 | 58063（−0.01%） | 59633 |
+| shadow both px | 5920 | 5939（−0.3%） | 7323 |
+| shadow any px | **110702** | 110724（−0.02%） | 112442 |
+| filled texel L/R（已分配页内） | 91288/92544 | — | 100363/99034（全图） |
+| diffuse buffer mean GPU/CPU | 0.6505/0.6509 | — | 0.6420/0.6509 |
+| specular buffer mean GPU/CPU | 0.3088/0.3168 | — | 同左 |
+| deferred = direct mean lum | 0.2453 = 0.2453（CPU 0.2452） | — | 0.2436 |
+| mean Y vs bob 0.2761 | **0.2453（−11.2%）** | — | 0.2436（−11.8%） |
+| bright Y>0.5 / dark Y<0.08 | 7.6% / 15.8%（bob 15.1%/17.0%） | — | 7.3% / 15.8% |
+| 象限 TL/TR/BL/BR | .289/.192/.296/.204（bob .476/.258/.202/.169） | — | .289/.190/.296/.200 |
+| 底部 1/4 mean / dark | .209 / 0%（bob .127 / 60.6%） | — | .209 / 0% |
+
+影区与解析真值差从固定 atlas 的 +1.6% 收到 −0.02%
+（固定图采样行序与 caster 不一致的残差一并消除）；
+mean/bright 向 bob 靠近但 TL/bright/底部差距仍为
+planar 反射 + env-atlas IBL + bloom 未接（loud blocked），
+不以曝光凑数（曝光 0.85 未动）。selftest 40→42
+（VSM tagging/分配/覆盖 + 已知点/页表双射）。
+证据 `build/eevee-light-gpu-welcome{,-class,-shadow}.ppm`
+（shadow 为 768×520 物理 atlas viz，build/ only）。
+
+残余：缩放 tilemap（8×8/64px 页，非上游 32×32/256px/
+8192 虚拟图）；LOD mip 粗 tile 回退、clipmap/cascade、
+cube 六面、jitter/ray 采样未执行；第二帧 cache 命中
+为 CPU 验 + 帧内复用，非独立第二帧 GPU 重渲跳过实测；
+tagging 为 fragment work-item 非 compute dispatch
+（§4 同因）；casters 仍仅 body 盒代理。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
   两处范围外缺口）；fragment work-item 形态已真跑。
-- GPU tile tagging / 虚拟阴影 page 渲染、jitter/ray
-  采样：无执行器（atlas 仍 CPU §2，shadow 单 tap §4；
-  welcome §5 为固定 atlas + 3×3 PCF，非虚拟页/tagging）。
+- jitter/ray 采样、VSM LOD mip 粗 tile 回退：无执行器
+  （tagging + dirty 页渲染 + 页表 PCF 已真执行 §8，
+  缩放 8×8 tilemap/64px 页，非上游 32×32/256px/8192；
+  超订只大声计数 + lit 回退，粗 LOD 回退未执行）。
 - tile 测试为保守屏幕圆盘，非上游逐 tile frustum/cone 精确
   测试（候选余量 2.39× 已登记）；GPU 版同公式同余量。
 - atlas 淘汰为 FIFO 最旧优先，非 GPU heap/cache ring 精确
   顺序；超订时上游的粗 LOD tile 回退未执行（只大声计数）。
-- shadow map 为单页正交 + 单 tap（§4）/ welcome 双页透视
-  atlas + PCF（§5）；clipmap/cascade 多级、cube face 六面、
-  LOD mip 页采样未执行（语义面已落）。
+- shadow map 为单页正交 + 单 tap（§4）/ welcome 双灯
+  虚拟 tilemap + 页表 PCF（§8，缩放形态）；clipmap/
+  cascade 多级、cube face 六面、LOD mip 页采样未执行
+  （语义面已落）。
 - welcome 几何为解析代理（body 盒非圆角超椭球、eye/cheek/
   logo 为面贴花、casters 仅 body 盒）；真 GLB 网格光栅、
   planar 反射、env-atlas IBL、bloom 未接本线
   （probe/core/post 面，loud），bright/TL/底部差距见
-  §7 量化表，不冒充等价。rect 已 LTC 解析积分（§7）；
+  §8 量化表，不冒充等价。rect 已 LTC 解析积分（§7）；
   残余为 cone/shadow 中心值、解析参数域外钳制、
   specular 尾部相对误差（绝对小）；tonemap 曲线为
   命名校准，非 PC neutral / EEVEE filmic。
