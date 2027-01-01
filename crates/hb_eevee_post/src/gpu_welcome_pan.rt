@@ -1,0 +1,336 @@
+// Moving HDR temporal pan (line6, split from
+// gpu_welcome_hdr for the 1000-line cap): 9f
+// analytic camera pan (1.5px/frame) over the
+// scene-linear HDR welcome reconstruction, deep
+// TAA (variance + Karis + Catmull-Rom) CPU
+// true-mv vs zero-mv control and GPU ping-pong
+// with per-frame current + motion/depth rewrite
+// on SwiftShader (software Vulkan, not real
+// GPU). Scene-fixed lum-64 firefly alternates on
+// odd frames; right columns disocclude (reset)
+// every frame. Bloom glow + additive composite +
+// AgX on the GPU moving output; intensity-0 glow
+// must measure exactly zero, bloom never trimmed
+// to zero. Analytic pan feed only -- renderer
+// multi-frame color/velocity stay BLOCKED, bob
+// traced sole acceptance, frames build/ only.
+// Own code; GPL not copied.
+
+use crate::exec_taa::{TaaExecParams, TaaHistory};
+use crate::gpu_chain::PostChainWords;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{
+    image_of_gpu, mae_max_rgb, rgba_of, Checks,
+};
+use crate::gpu_welcome_hdr::{
+    box_mean_lum, glow_cpu, glow_cpu_intensity,
+    mean_lum, post,
+};
+use crate::gpu_welcome_temporal::taa_uniform;
+use crate::image::{
+    image_stats, mean_abs_error, Image,
+};
+use crate::params::PostResult;
+use crate::view_transform::agx_image;
+use crate::welcome_scene::WelcomeBuffers;
+
+/// Analytic camera-pan frame t: HDR scene sampled
+/// at x + pan*t (content moves left pan px/frame,
+/// so the true motion vector is [+pan, 0] under
+/// prev = cur + mv). Optional scene-fixed lum-64
+/// firefly whose screen x starts at 72 and pans
+/// with the scene (final frame x = 72 - pan*8).
+fn pan_hdr_frame(
+    hdr: &Image,
+    t: u32,
+    pan: f64,
+    fire: bool,
+) -> PostResult<Image> {
+    let mut img = Image::new(hdr.width, hdr.height)?;
+    let shift = pan * t as f64;
+    let mut y = 0u32;
+    while y < hdr.height {
+        let mut x = 0u32;
+        while x < hdr.width {
+            img.set(
+                x, y,
+                hdr.sample_bilinear(
+                    x as f64 + shift, y as f64));
+            x += 1;
+        }
+        y += 1;
+    }
+    if fire {
+        let fx = (72.0 - shift).round() as u32;
+        img.set(fx, 40, [64.0, 64.0, 64.0]);
+    }
+    Ok(img)
+}
+
+/// Depth field panned with the color (bilinear,
+/// edge-clamped), same shift as pan_hdr_frame.
+fn pan_depth(
+    depth: &[f64],
+    w: u32,
+    h: u32,
+    t: u32,
+    pan: f64,
+) -> Vec<f64> {
+    let shift = pan * t as f64;
+    let mut out: Vec<f64> = Vec::new();
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let fx = x as f64 + shift;
+            let x0 = fx.floor() as i32;
+            let tx = fx - x0 as f64;
+            let clamp_x = |v: i32| -> usize {
+                if v < 0 {
+                    0
+                } else if v > w as i32 - 1 {
+                    (w - 1) as usize
+                } else {
+                    v as usize
+                }
+            };
+            let row = (y * w) as usize;
+            let d0 = depth[row + clamp_x(x0)];
+            let d1 = depth[row + clamp_x(x0 + 1)];
+            out.push(d0 * (1.0 - tx) + d1 * tx);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_welcome_pan(
+    gpu: &mut PostGpu,
+    words: &PostChainWords,
+    hdr: &Image,
+    buf: &WelcomeBuffers,
+    agx_ev: f64,
+    fx: i32,
+    fy: i32,
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (hdr.width, hdr.height);
+    let p_deep = TaaExecParams::deep();
+    let zero_velocity =
+        vec![[0.0f64, 0.0]; hdr.pixels.len()];
+    let add_glow = |base: &Image, glow: &Image|
+     -> PostResult<Image> {
+        let mut out = Image::new(w, h)?;
+        let mut i = 0usize;
+        while i < out.pixels.len() {
+            out.pixels[i] = [
+                base.pixels[i][0] + glow.pixels[i][0],
+                base.pixels[i][1] + glow.pixels[i][1],
+                base.pixels[i][2] + glow.pixels[i][2],
+            ];
+            i += 1;
+        }
+        Ok(out)
+    };
+    // ---- Moving HDR temporal: analytic pan ----
+    // 9f, pan 1.5px/frame, firefly on odd frames
+    // (scene-fixed, final screen x=60). CPU true-mv
+    // vs zero-mv control, GPU ping-pong true-mv
+    // with per-frame current + motion/depth
+    // rewrite. Ideal settled output tracks the
+    // final current frame; zero-mv lags/ghosts.
+    let pan = 1.5f64;
+    let true_mv: Vec<[f64; 2]> =
+        vec![[pan, 0.0]; hdr.pixels.len()];
+    let pan_arm = |mv: &Vec<[f64; 2]>|
+     -> Result<(Image, u64, u64), GpuOutcome> {
+        let mut hist = post(TaaHistory::new(w, h))?;
+        let mut reset = 0u64;
+        let mut clamped = 0u64;
+        let mut t = 0u32;
+        while t < 9 {
+            let frame = post(pan_hdr_frame(
+                hdr, t, pan, t % 2 == 1))?;
+            let dep = pan_depth(
+                &buf.depth[..], w, h, t, pan);
+            let st = post(hist.accumulate(
+                &frame, mv, &dep, p_deep))?;
+            reset = st.reset_pixels;
+            clamped = st.clamped_pixels;
+            t += 1;
+        }
+        Ok((hist.image.clone(), reset, clamped))
+    };
+    let (pan_cpu, pan_reset, pan_clamped) =
+        pan_arm(&true_mv)?;
+    let (pan_zero, pan_zero_reset, _) =
+        pan_arm(&zero_velocity)?;
+    let pan_final =
+        post(pan_hdr_frame(hdr, 8, pan, false))?;
+    let mae_pan_true =
+        mean_abs_error(&pan_cpu, &pan_final)
+            .unwrap_or(-1.0);
+    let mae_pan_zero =
+        mean_abs_error(&pan_zero, &pan_final)
+            .unwrap_or(-1.0);
+    // GPU ping-pong, same feed: seed frame 0 +
+    // depth0 in alpha, motion [pan,0,depth_t,0]
+    // rewritten per frame with current.
+    let pan0 = post(pan_hdr_frame(hdr, 0, pan, false))?;
+    let dep0 = pan_depth(&buf.depth[..], w, h, 0, pan);
+    let mv_seed: Vec<[f64; 4]> = pan0.pixels.iter()
+        .enumerate()
+        .map(|(i, c)| [c[0], c[1], c[2], dep0[i]])
+        .collect();
+    let mv_hist_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&mv_seed[..])[..],
+        "welcome hdr pan history seed")?;
+    let mv_cur_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&pan0, 1.0))[..],
+        "welcome hdr pan current")?;
+    let md0: Vec<[f64; 4]> = dep0.iter()
+        .map(|d| [pan, 0.0, *d, 0.0]).collect();
+    let mv_motion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&md0[..])[..],
+        "welcome hdr pan motion depth")?;
+    let mut mv_a =
+        gpu.create_output(w, h, "welcome hdr pan a")?;
+    let mut mv_b =
+        gpu.create_output(w, h, "welcome hdr pan b")?;
+    let mut mv_pixels: Vec<[f32; 4]> = Vec::new();
+    let mut t = 1u32;
+    while t < 9 {
+        let frame = post(pan_hdr_frame(
+            hdr, t, pan, t % 2 == 1))?;
+        let dep = pan_depth(&buf.depth[..], w, h, t, pan);
+        gpu.rewrite_image(
+            &mv_cur_img,
+            &rgba16f_bytes(&rgba_of(&frame, 1.0))[..],
+            "welcome hdr pan current rewrite")?;
+        let md: Vec<[f64; 4]> = dep.iter()
+            .map(|d| [pan, 0.0, *d, 0.0]).collect();
+        gpu.rewrite_image(
+            &mv_motion_img,
+            &rgba16f_bytes(&md[..])[..],
+            "welcome hdr pan motion rewrite")?;
+        let uniform = taa_uniform(w, h, t, p_deep);
+        let last = t + 1 == 9;
+        let got = if t == 1 {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&mv_cur_img, &mv_hist_img,
+                  &mv_motion_img],
+                &mut mv_a, last,
+                "welcome hdr pan accumulate")?
+        } else if t % 2 == 0 {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&mv_cur_img, &mv_a, &mv_motion_img],
+                &mut mv_b, last,
+                "welcome hdr pan accumulate")?
+        } else {
+            gpu.run_pass(
+                &words.taa[..], uniform,
+                &[&mv_cur_img, &mv_b, &mv_motion_img],
+                &mut mv_a, last,
+                "welcome hdr pan accumulate")?
+        };
+        if let Some(px) = got {
+            mv_pixels = px;
+        }
+        t += 1;
+    }
+    if mv_pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "welcome hdr pan readback missing")));
+    }
+    let (mae_mv_gpu, max_mv_gpu) =
+        mae_max_rgb(&mv_pixels, &pan_cpu);
+    let mv_gpu = post(image_of_gpu(&mv_pixels, w, h))?;
+    gpu.destroy_image(&mv_hist_img);
+    gpu.destroy_image(&mv_cur_img);
+    gpu.destroy_image(&mv_motion_img);
+    gpu.destroy_image(&mv_a);
+    gpu.destroy_image(&mv_b);
+    // Bloom + additive + AgX on the moving GPU
+    // output; intensity-0 glow exactly zero.
+    let glow_mv = post(glow_cpu(&mv_gpu, true))?;
+    let glow_mv0 =
+        post(glow_cpu_intensity(&mv_gpu, true, 0.0))?;
+    let comp_mv = post(agx_image(
+        &post(add_glow(&mv_gpu, &glow_mv))?, agx_ev))?;
+    let comp_mv_nobloom =
+        post(agx_image(&mv_gpu, agx_ev))?;
+    let glow_pan_final = post(glow_cpu(&pan_final, true))?;
+    let comp_pan_base = post(agx_image(
+        &post(add_glow(&pan_final, &glow_pan_final))?,
+        agx_ev))?;
+    let pan_fire =
+        post(pan_hdr_frame(hdr, 8, pan, true))?;
+    let glow_pan_fire = post(glow_cpu(&pan_fire, true))?;
+    let comp_pan_fire = post(agx_image(
+        &post(add_glow(&pan_fire, &glow_pan_fire))?,
+        agx_ev))?;
+    let nb_mv = box_mean_lum(&comp_mv, fx, fy, 4);
+    let nb_pan_base =
+        box_mean_lum(&comp_pan_base, fx, fy, 4);
+    let nb_pan_fire =
+        box_mean_lum(&comp_pan_fire, fx, fy, 4);
+    let bloom_mv_delta =
+        mean_lum(&comp_mv) - mean_lum(&comp_mv_nobloom);
+    report.push_str(&format!(
+        "welcome-hdr-pan: 9f pan1.5px/f HDR deep \
+         TAA mae_vs_final true-mv={:.6} \
+         zero-mv={:.6} reset true={} zero={} \
+         clamped={} gpu-vs-cpu mae={:.6} \
+         max={:.6} | bloom glow_mean={:.6} \
+         intensity0 glow_mean={:.6} glow_max={:.6} \
+         bloom+AgX nb temporal={:.4} base={:.4} \
+         firefly-single={:.4} nobloom-delta={:+.6} \
+         mean={:.4}\n",
+        mae_pan_true, mae_pan_zero, pan_reset,
+        pan_zero_reset, pan_clamped, mae_mv_gpu,
+        max_mv_gpu, mean_lum(&glow_mv),
+        mean_lum(&glow_mv0),
+        image_stats(&glow_mv0).max_luminance,
+        nb_mv, nb_pan_base, nb_pan_fire,
+        bloom_mv_delta, mean_lum(&comp_mv)));
+    checks.check(
+        mae_pan_zero > 0.0005
+            && mae_pan_true < mae_pan_zero * 0.5,
+        "HDR pan true-mv tracks final, zero-mv \
+         ghosts (motion compensation executed)");
+    checks.check(
+        pan_reset >= 2 * h as u64,
+        "HDR pan disocclusion reset right columns");
+    checks.check(
+        mae_mv_gpu < 0.005 && max_mv_gpu < 0.05,
+        "HDR pan TAA gpu-vs-cpu MAE/max");
+    checks.check(
+        mean_lum(&glow_mv) > 0.005
+            && mean_lum(&glow_mv0) == 0.0
+            && image_stats(&glow_mv0).max_luminance
+                == 0.0
+            && bloom_mv_delta > 0.0005
+            && nb_pan_fire > nb_pan_base + 0.003
+            && nb_mv < nb_pan_fire
+                - 0.3 * (nb_pan_fire - nb_pan_base)
+            && nb_mv > nb_pan_base * 0.9,
+        "HDR pan bloom non-zero, intensity0 exact \
+         zero, firefly neighbourhood settled");
+    post(comp_mv.write_ppm(
+        format!("{}/welcome-hdr-pan-taa-agx.ppm",
+            out_dir).as_str()))?;
+    Ok(())
+}

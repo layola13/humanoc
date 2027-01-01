@@ -257,8 +257,23 @@ impl TaaHistory {
                     && py <= (current.height - 1) as f64;
                 let mut use_history = in_frame;
                 if use_history {
-                    let prev_depth =
-                        sample_scalar(&self.depth, current, px, py);
+                    // Depth is identity, not color:
+                    // nearest texel, never filtered.
+                    // Bilinear/Catmull depth across a
+                    // discontinuity invents phantom
+                    // depths (1|9 edge reads 5) that
+                    // pass the tolerance test for a
+                    // surface that was never there;
+                    // CPU/GPU reset decisions diverged
+                    // there (pan max diff 0.139).
+                    let nx = crate::image::clamp_i(
+                        px.round() as i32,
+                        0, current.width as i32 - 1);
+                    let ny = crate::image::clamp_i(
+                        py.round() as i32,
+                        0, current.height as i32 - 1);
+                    let prev_depth = self.depth
+                        [current.index(nx as u32, ny as u32)];
                     if (depth[idx] - prev_depth).abs()
                         > p.depth_tolerance
                     {
@@ -359,26 +374,6 @@ fn neighborhood_box(
         dy += 1;
     }
     (lo, hi)
-}
-
-fn sample_scalar(
-    buf: &Vec<f64>,
-    img: &Image,
-    fx: f64,
-    fy: f64,
-) -> f64 {
-    let x0 = fx.floor() as i32;
-    let y0 = fy.floor() as i32;
-    let tx = fx - x0 as f64;
-    let ty = fy - y0 as f64;
-    let g = |x: i32, y: i32| -> f64 {
-        let cx = crate::image::clamp_i(x, 0, img.width as i32 - 1);
-        let cy = crate::image::clamp_i(y, 0, img.height as i32 - 1);
-        buf[img.index(cx as u32, cy as u32)]
-    };
-    let top = g(x0, y0) * (1.0 - tx) + g(x0 + 1, y0) * tx;
-    let bot = g(x0, y0 + 1) * (1.0 - tx) + g(x0 + 1, y0 + 1) * tx;
-    top * (1.0 - ty) + bot * ty
 }
 
 /// Catmull-Rom cubic weights for fractional offset
@@ -718,6 +713,156 @@ pub fn run_taa_deep_checks() -> PostResult<usize> {
             && (fetched[0] - 0.4).abs() < 1.0e-12
             && ident_fetch == img.get(2, 2),
         "taa catmull-rom weights/identity/constant")?;
+    // Moving pan oracle: 1.5px/frame camera pan over
+    // a smooth HDR field (quadratic ramp to lum ~4;
+    // a hard edge would make true-mv history
+    // resampling diffusion and zero-mv ghosting the
+    // same magnitude -- measured 0.0125 vs 0.0192 --
+    // so the oracle scene is the smooth case where
+    // reprojection is near-exact), 9 frames. True
+    // motion vectors ([+1.5,0], prev = cur + mv)
+    // reproject history onto the same surface, so
+    // the settled output tracks the final frame;
+    // the zero-motion control (the pre-pan static
+    // assumption) lags by the local gradient. The
+    // right 2 columns reproject out of frame every
+    // frame and must reset (disocclusion), zero arm
+    // resets none (constant depth).
+    let (pw, ph) = (64u32, 32u32);
+    let mut pan_base = Image::new(pw, ph)?;
+    let mut py = 0u32;
+    while py < ph {
+        let mut px = 0u32;
+        while px < pw {
+            let xf = px as f64;
+            let c = [
+                0.10 + 0.001 * xf * xf,
+                0.30 + 0.020 * xf,
+                0.35 + 0.005 * py as f64,
+            ];
+            pan_base.set(px, py, c);
+            px += 1;
+        }
+        py += 1;
+    }
+    let pan_depth: Vec<f64> =
+        vec![5.0; (pw * ph) as usize];
+    let pan_run = |mv: [f64; 2]|
+     -> PostResult<(Image, u64)> {
+        let motion: Vec<[f64; 2]> =
+            vec![mv; (pw * ph) as usize];
+        let mut hist = TaaHistory::new(pw, ph)?;
+        let mut reset = 0u64;
+        let mut t = 0u32;
+        while t < 9 {
+            let mut frame = Image::new(pw, ph)?;
+            let shift = 1.5 * t as f64;
+            let mut y = 0u32;
+            while y < ph {
+                let mut x = 0u32;
+                while x < pw {
+                    frame.set(
+                        x, y,
+                        pan_base.sample_bilinear(
+                            x as f64 + shift, y as f64));
+                    x += 1;
+                }
+                y += 1;
+            }
+            let st = hist.accumulate(
+                &frame, &motion, &pan_depth,
+                TaaExecParams::deep())?;
+            reset = st.reset_pixels;
+            if t == 8 {
+                return Ok((hist.image.clone(), reset));
+            }
+            t += 1;
+        }
+        Ok((hist.image.clone(), reset))
+    };
+    let mut pan_final = Image::new(pw, ph)?;
+    let mut fy = 0u32;
+    while fy < ph {
+        let mut fx = 0u32;
+        while fx < pw {
+            pan_final.set(
+                fx, fy,
+                pan_base.sample_bilinear(
+                    fx as f64 + 12.0, fy as f64));
+            fx += 1;
+        }
+        fy += 1;
+    }
+    let (pan_true, pan_reset) = pan_run([1.5, 0.0])?;
+    let (pan_zero, zero_reset) = pan_run([0.0, 0.0])?;
+    let mae_true =
+        crate::image::mean_abs_error(&pan_true, &pan_final)?;
+    let mae_zero =
+        crate::image::mean_abs_error(&pan_zero, &pan_final)?;
+    // Measured: mae_true 0.000182 vs mae_zero
+    // 0.017177 (94x), reset 64 vs 0.
+    n += check(
+        mae_zero > 0.01
+            && mae_true < mae_zero * 0.5
+            && pan_reset == 64
+            && zero_reset == 0,
+        "taa pan true-mv tracks, zero-mv ghosts, \
+         edge resets")?;
+    // Depth disocclusion reset isolated: clamp off,
+    // bright settled history, dark current. A depth
+    // jump past tolerance resets to current exactly;
+    // same depth ghosts (clamp off negative arm).
+    let depth_jump: Vec<f64> =
+        vec![1.0; (w * h) as usize];
+    let jump_run = |dep: &Vec<f64>|
+     -> PostResult<(f64, u64)> {
+        let mut hist = TaaHistory::new(w, h)?;
+        hist.image = Image::filled(w, h, [2.5, 2.5, 2.5])?;
+        hist.depth = depth.clone();
+        hist.frames = 9;
+        hist.valid = true;
+        let st = hist.accumulate(
+            &dark, &motion0, dep, p_off)?;
+        Ok((hist.image.get(8, 8)[0], st.reset_pixels))
+    };
+    let (jump_val, jump_reset) = jump_run(&depth_jump)?;
+    let (same_val, same_reset) = jump_run(&depth)?;
+    n += check(
+        (jump_val - 0.1).abs() < 1.0e-12
+            && jump_reset == (w * h) as u64
+            && same_val > 1.8
+            && same_reset == 0,
+        "taa depth-jump reset exact, same-depth ghost")?;
+    // Phantom-depth guard: history depth steps
+    // 1|9 at x=8, motion +0.5px, tolerance 5.
+    // Pixel x=7 reprojects to 7.5: filtered depth
+    // would read 5 (|5-1|=4 <= 5, ghost admitted),
+    // nearest texel reads 9 (|9-1|=8 > 5, reset
+    // exact). Pixel x=6 reprojects to 6.5, nearest
+    // depth 1 matches, history ghosts (clamp off).
+    let mut step_depth: Vec<f64> =
+        vec![1.0; (w * h) as usize];
+    let mut si = 0usize;
+    while si < step_depth.len() {
+        if si % w as usize >= 8 {
+            step_depth[si] = 9.0;
+        }
+        si += 1;
+    }
+    let half_mv: Vec<[f64; 2]> =
+        vec![[0.5, 0.0]; (w * h) as usize];
+    let mut p_tol = p_off;
+    p_tol.depth_tolerance = 5.0;
+    let mut hist = TaaHistory::new(w, h)?;
+    hist.image = Image::filled(w, h, [2.5, 2.5, 2.5])?;
+    hist.depth = step_depth.clone();
+    hist.frames = 9;
+    hist.valid = true;
+    hist.accumulate(&dark, &half_mv, &step_depth, p_tol)?;
+    n += check(
+        (hist.image.get(7, 8)[0] - 0.1).abs() < 1.0e-12
+            && hist.image.get(6, 8)[0] > 1.8,
+        "taa nearest-depth no phantom, edge reset")?;
     // Invalid gamma loud.
     let mut bad = TaaExecParams::deep();
     bad.variance_gamma = 0.0;
