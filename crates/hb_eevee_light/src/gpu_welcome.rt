@@ -1,21 +1,18 @@
-// GPU welcome scene execution (eevee line 3): the
-// welcome lights run the full chain on SwiftShader --
-//   1. tiled + Z-bin culling construction,
-//   2. virtual shadow map (tagging -> allocation ->
-//      dirty-page atlas + page table; vsm.rt),
-//   3. deferred lighting buffer 854x480 (analytic
-//      geometry, iterator gating, PC cone + LTC,
-//      3x3 PCF via page table): diffuse/specular/
-//      gbuffer RGBA16F + composite pass; direct and
-//      shadow-class passes alongside (lighting_buffer.rt),
-//   4. bright-source bloom feed (gpu_bloom.rt):
-//      emissive + LTC specular pyramid into the HDR
-//      composite pre-tonemap; plain composite stays
-//      pre-bloom reference, frame_* is post-bloom.
-// Readback vs CPU reference in probe.ml; bob traced
-// welcome is the zone comparison, never acceptance,
-// frame never enters preview/. Compute dispatch
-// stays loud blocked (gpu_shaders.rt header).
+// GPU welcome scene execution (eevee line 3): full
+// chain on SwiftShader -- tiled + Z-bin culling,
+// virtual shadow map (tagging -> allocation ->
+// dirty-page atlas + page table; vsm.rt), deferred
+// lighting buffer 854x480 (analytic geometry,
+// iterator gating, PC cone + LTC, jitter-tap soft
+// shadow via page table, docs section 13):
+// diffuse/specular/gbuffer RGBA16F + composite,
+// direct/class/soft-viz passes alongside, bright-
+// source bloom feed into HDR pre-tonemap (plain
+// composite = pre-bloom reference, frame_* post).
+// Readback vs CPU in probe.ml; bob traced welcome
+// is zone comparison, never acceptance, frame
+// never enters preview/. Compute dispatch loud
+// blocked (gpu_shaders.rt header).
 
 use hb_gpu::fog_depth::{
     buffer_write, create_nearest_sampler, image_write,
@@ -94,21 +91,13 @@ pub struct GpuWelcomeResult {
     pub vsm_failed: usize,
     pub vsm_frame2_hits: usize,
     pub vsm_frame2_dirty: usize,
-    /// Second-frame GPU cache execution (dark-zone
-    /// round): tagging pass re-run on GPU, mask
-    /// diff vs frame 1, caster raster skipped
-    /// (dirty 0), direct/class frame passes
-    /// re-sample the cached atlas; byte diffs vs
-    /// the frame-1 readbacks must be 0. Previously
-    /// frame-2 cache was CPU-only + intra-frame
-    /// reuse (docs §8 residual).
+    /// Second-frame cache: tagging re-run, raster
+    /// skipped (dirty 0), cached atlas re-sampled,
+    /// byte diffs vs frame 1 must be 0.
     pub vsm_frame2_tag_diff: usize,
     pub vsm_frame2_direct_byte_diff: usize,
     pub vsm_frame2_class_byte_diff: usize,
-    /// Incremental dirty re-render (docs §11):
-    /// frame-3 load-op subset, diffs vs frame 1 = 0;
-    /// frame-4 moved inside > 0 / outside 0; frame-5
-    /// clearing negative large.
+    /// Incremental dirty re-render (docs section 11).
     pub vsm_incr_changed: usize,
     pub vsm_incr_hits: usize,
     pub vsm_incr_dirty: usize,
@@ -131,6 +120,17 @@ pub struct GpuWelcomeResult {
     pub floor_shadow_r_px: usize,
     pub floor_shadow_both_px: usize,
     pub floor_shadow_any_px: usize,
+    /// Consumed jitter soft factor floor stats (mode 7
+    /// viz; hard = scale-0 old-PCF negative arm).
+    pub soft_penumbra_l_px: usize,
+    pub soft_penumbra_r_px: usize,
+    pub soft_umbra_l_px: usize,
+    pub soft_umbra_r_px: usize,
+    pub soft_mean_vis_l: f64,
+    pub soft_mean_vis_r: f64,
+    pub soft_hard_penumbra_l_px: usize,
+    pub soft_hard_penumbra_r_px: usize,
+    pub softviz_rgba: Vec<u8>,
     pub frame_rgba: Vec<u8>,
     pub class_rgba: Vec<u8>,
     pub atlas_viz_rgba: Vec<u8>,
@@ -143,26 +143,19 @@ pub struct GpuWelcomeResult {
     pub specular_mean_lum: f64,
     pub diffuse_viz_rgba: Vec<u8>,
     pub specular_viz_rgba: Vec<u8>,
-    /// Bright-source bloom feed (gpu_bloom.rt):
-    /// pre-bloom composite stats, viz-decoded added
-    /// mean luminance, viz frame. frame_* above is
-    /// post-bloom.
+    /// Bloom feed: pre-bloom stats + added mean;
+    /// frame_* above is post-bloom.
     pub pre_bloom_mean_lum: f64,
     pub pre_bloom_bright_frac: f64,
     pub pre_bloom_dark_frac: f64,
     pub bloom_added_mean_lum: f64,
     pub bloom_viz_rgba: Vec<u8>,
-    /// Bright-core distribution of the calibrated
-    /// frame (bright_core.rt): shoulder 0.5..0.7,
-    /// saturated core >0.9, display max_lum.
+    /// Bright-core distribution (bright_core.rt).
     pub frame_shoulder_frac: f64,
     pub frame_mid_frac: f64,
     pub frame_core_frac: f64,
     pub frame_max_lum: f64,
-    /// Before arm: same GPU chain at previous
-    /// shipped source params (bright_core.rt
-    /// previous_params), frame + distribution +
-    /// bloom added mean.
+    /// Before arm at previous shipped params.
     pub base_frame_mean_lum: f64,
     pub base_frame_bright_frac: f64,
     pub base_frame_dark_frac: f64,
@@ -298,11 +291,14 @@ pub fn shadow_uniform_values() -> Vec<f32> {
 }
 
 /// Frame uniform packing, declaration order of
-/// WELCOME_FRAME_FRAGMENT_GLSL (44 vec4).
+/// WELCOME_FRAME_FRAGMENT_GLSL (45 vec4; last is
+/// uSoft = (soft scale, tap radius cap texels, 0, 0),
+/// scale 1 shipped / 0 old-PCF negative arm).
 fn frame_uniform_values(
     plan: &WelcomeCullPlan,
     mode: f64,
     params: &SourceParams,
+    soft_scale: f64,
 ) -> Vec<f32> {
     let (right, up, fwd) = camera_basis();
     let lights = welcome_lights();
@@ -440,6 +436,11 @@ fn frame_uniform_values(
         params.fill_diffuse_dist_pow,
         fill_ref,
         params.tonemap_gamma,
+    ]);
+    push4(&mut v, [
+        soft_scale,
+        crate::vsm::VSM_TAP_RADIUS_TEXELS as f64,
+        0.0, 0.0,
     ]);
     v
 }
@@ -717,21 +718,14 @@ unsafe fn run_with_atlas(
     }
     let (taps_checked, taps_missing) =
         tap_coverage(&tag.alloc.page_table);
-    // Deferred lighting buffer: diffuse / specular /
-    // gbuffer RGBA16F passes (modes 2/3/4), barrier,
-    // composite pass sampling only the buffers.
-    // Direct (mode 0), class (mode 1) and buffer viz
-    // (modes 5/6) passes alongside for comparison.
-    // Bright-core before/after (bright_core.rt): the
-    // whole chain runs at calibrated source params,
-    // then again at previous shipped params; only
-    // the frame + bloom added mean of the before
-    // arm are kept.
+    // Deferred buffers (modes 2/3/4) + composite;
+    // direct/class/viz alongside. Bright-core
+    // before/after: calibrated, then previous params.
     let calibrated = calibrated_params();
     let (diffuse_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
         2.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
-        &calibrated,
+        &calibrated, 1.0,
     )?;
     let buffers_outcome = run_buffers(
         dev, sampler, words, plan, bitmap, zbins, atlas,
@@ -742,16 +736,17 @@ unsafe fn run_with_atlas(
          class_rgba, diffuse_viz_rgba,
          specular_viz_rgba, bloom_viz_rgba,
          bloom_added_mean_lum) = buffers_outcome?;
-    // Second-frame VSM cache execution: re-run the
-    // GPU tagging pass; the persistent allocation
-    // serves the identical tag set from cache
-    // (frame2_hits/dirty in tag.alloc), so the
-    // caster raster is skipped entirely and the
-    // direct/class passes re-sample the cached
-    // atlas + page table. Byte-identical readbacks
-    // prove the cached pages are the ones sampled
-    // (a re-raster with empty dirty would clear
-    // the atlas and flip the shadow classes).
+    // Soft visibility viz (mode 7) shipped jitter arm
+    // + scale-0 old-PCF negative arm (docs section 13).
+    let softviz_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        7.0, &calibrated, 1.0)?;
+    let softviz_hard_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        7.0, &calibrated, 0.0)?;
+    // Second-frame cache: tagging re-run, raster
+    // skipped, cached atlas re-sampled; byte-
+    // identical readbacks prove cache consumption.
     let tag2 = run_vsm_tagging(
         dev, sampler, &words.fullscreen, &words.vsm_tag)?;
     let mut frame2_tag_diff = 0usize;
@@ -764,11 +759,11 @@ unsafe fn run_with_atlas(
     }
     let frame2_direct = run_frame_pass(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        0.0, &calibrated,
+        0.0, &calibrated, 1.0,
     )?;
     let frame2_class = run_frame_pass(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        1.0, &calibrated,
+        1.0, &calibrated, 1.0,
     )?;
     let frame2_direct_byte_diff =
         byte_diff(&frame2_direct, &direct_rgba);
@@ -778,7 +773,7 @@ unsafe fn run_with_atlas(
     let (base_diffuse_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
         2.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
-        &baseline,
+        &baseline, 1.0,
     )?;
     let base_outcome = run_buffers(
         dev, sampler, words, plan, bitmap, zbins, atlas,
@@ -787,21 +782,18 @@ unsafe fn run_with_atlas(
     base_diffuse_buf.destroy(dev.device);
     let (base_frame_rgba, _, _, _, _, _, _,
          base_bloom_added_mean_lum) = base_outcome?;
-    // Incremental dirty re-render after both arms
-    // consumed the frame-1 atlas (moved/clear arms
-    // destroy it): frame 3 changed subset load-op,
-    // direct/class re-sample, then moved + clear
-    // negative arms (gpu_vsm_incremental, docs §11).
+    // Incremental dirty re-render (docs section 11):
+    // load-op subset, then moved + clear arms.
     let mut incr = run_vsm_incremental(
         dev, sampler, &words.fullscreen, &words.shadow_viz,
         &words.vsm_caster_vertex, &words.vsm_caster_fragment,
         atlas, &mut tag, &viz_rgba)?;
     let incr_direct = run_frame_pass(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        0.0, &calibrated)?;
+        0.0, &calibrated, 1.0)?;
     let incr_class = run_frame_pass(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        1.0, &calibrated)?;
+        1.0, &calibrated, 1.0)?;
     incr.direct_byte_diff = byte_diff(&incr_direct, &direct_rgba);
     incr.class_byte_diff = byte_diff(&incr_class, &class_rgba);
     run_vsm_incremental_moved(
@@ -821,7 +813,7 @@ unsafe fn run_with_atlas(
         frame2_tag_diff,
         frame2_direct_byte_diff,
         frame2_class_byte_diff,
-        &incr,
+        &incr, softviz_rgba, softviz_hard_rgba,
     ))
 }
 
@@ -841,7 +833,7 @@ unsafe fn run_buffers(
              Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     let (specular_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        3.0, VK_FORMAT_R16G16B16A16_SFLOAT, false, params,
+        3.0, VK_FORMAT_R16G16B16A16_SFLOAT, false, params, 1.0,
     )?;
     let outcome = run_buffers_inner(
         dev, sampler, words, plan, bitmap, zbins, atlas,
@@ -866,7 +858,7 @@ unsafe fn run_buffers_inner(
              Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     let (gbuffer, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        4.0, VK_FORMAT_R16G16B16A16_SFLOAT, false, params,
+        4.0, VK_FORMAT_R16G16B16A16_SFLOAT, false, params, 1.0,
     )?;
     let outcome = run_composite_and_refs(
         dev, sampler, words, plan, bitmap, zbins, atlas,
@@ -930,16 +922,16 @@ unsafe fn run_composite_and_refs(
     )?;
     let frame_rgba = bloom.frame_rgba;
     let direct_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0, params,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0, params, 1.0,
     )?;
     let class_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0, params,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0, params, 1.0,
     )?;
     let diffuse_viz_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 5.0, params,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 5.0, params, 1.0,
     )?;
     let specular_viz_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 6.0, params,
+        dev, sampler, words, plan, bitmap, zbins, atlas, 6.0, params, 1.0,
     )?;
     Ok((
         frame_rgba, pre_bloom_rgba, direct_rgba,
@@ -959,10 +951,11 @@ unsafe fn run_frame_pass(
     atlas: &AtlasImages,
     mode: f64,
     params: &SourceParams,
+    soft_scale: f64,
 ) -> Result<Vec<u8>, GpuError> {
     let (image, bytes) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
-        mode, VK_FORMAT_R8G8B8A8_UNORM, true, params,
+        mode, VK_FORMAT_R8G8B8A8_UNORM, true, params, soft_scale,
     )?;
     image.destroy(dev.device);
     expect_bytes(bytes, "welcome frame")
@@ -980,9 +973,10 @@ unsafe fn run_frame_image(
     format: u32,
     readback: bool,
     params: &SourceParams,
+    soft_scale: f64,
 ) -> Result<(FogImage, Option<Vec<u8>>), GpuError> {
     let uniform = uniform_buffer(
-        dev, &frame_uniform_values(plan, mode, params),
+        dev, &frame_uniform_values(plan, mode, params, soft_scale),
         "welcome frame uniform",
     )?;
     let outcome = run_pass(

@@ -1,27 +1,9 @@
-(* hb_eevee_light execution probe driver (OCaml 4.14.1).
-   Compiles the Rattle crate standalone with --unproved
-   against the precompiled std (.rti roots via
-   tools/rattle_std.ml, user rule 2026-12-31), runs
-   selftest + execution stats, asserts numbers against
-   independently computed expectations, and verifies the
-   CPU shadow-map PPM in build/ byte by byte (header, size,
-   colour-class pixel counts). Usage from repo root:
-     ocaml -I tools crates/hb_eevee_light/probe.ml
-   Env: RATTLE, RATTLE_SRC as in tools/build.ml.
-   bob traced stays sole acceptance; the PPM is an
-   execution artifact, never preview/ledger material.
-   GPU round: also builds src/gpu_main.rt through the
-   foreign-code chain (rattle imports/image/link,
-   hb_gpu + hb_pc_spirv + hb_pc_graphics as library
-   crates, intermediates in build/eevee-light-gpu-obj/)
-   and runs it on SwiftShader
-   (VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json
-   when present), asserting GPU readback numbers
-   against the CPU reference within stated bands and
-   verifying evidence PPMs build/eevee-light-gpu-*.ppm
-   byte by byte. No ICD/device = loud failure here
-   (evidence is required on this machine), never a
-   fake pass. *)
+(* hb_eevee_light execution probe driver (OCaml 4.14.1): compiles the crate --unproved against
+   precompiled std .rti (tools/rattle_std.ml), runs selftest + stats, asserts numbers, verifies
+   build/ PPMs byte by byte; builds gpu_main via foreign-code chain and runs it on SwiftShader
+   (VK_ICD_FILENAMES swiftshader icd when present), GPU readback vs CPU in stated bands.
+   Usage: ocaml -I tools crates/hb_eevee_light/probe.ml (repo root). No ICD = loud failure,
+   never fake pass. bob traced sole acceptance; PPMs are artifacts, never preview/ledger. *)
 #load "unix.cma";;
 #use "rattle_std.ml";;
 
@@ -327,6 +309,21 @@ let () =
        (value "soft_mean_vis_l") (value "soft_mean_vis_r") (value "soft_sub_mean_abs_16_64")
        (value "soft_sub_penumbra_half_px") (value "soft_sub_penumbra_true_px")
        (value "soft_sub_penumbra_double_px"));
+  (* Soft visibility consumed by CPU deferred buffer (docs s13): penumbra/umbra exact vs analytic
+     soft run, mean vis in band (floor denominator differs), vis<0.5 class inside hard shadow. *)
+  check "soft shadow consumed cpu deferred"
+    (value "lightbuf_floor_penumbra_l_px" = value "soft_penumbra_l_px"
+     && value "lightbuf_floor_penumbra_r_px" = value "soft_penumbra_r_px"
+     && value "lightbuf_floor_umbra_l_px" = value "soft_umbra_l_px"
+     && value "lightbuf_floor_umbra_r_px" = value "soft_umbra_r_px"
+     && abs_float (value "lightbuf_floor_mean_vis_l" -. value "soft_mean_vis_l") <= 0.01
+     && abs_float (value "lightbuf_floor_mean_vis_r" -. value "soft_mean_vis_r") <= 0.01
+     && value "lightbuf_floor_shadow_any_px" < value "welcome_floor_shadow_any_px"
+     && value "lightbuf_floor_shadow_any_px" > 0.97 *. value "welcome_floor_shadow_any_px")
+    (Printf.sprintf "penumbra %.0f/%.0f vis %.4f/%.4f class %.0f hard %.0f"
+       (value "lightbuf_floor_penumbra_l_px") (value "lightbuf_floor_penumbra_r_px")
+       (value "lightbuf_floor_mean_vis_l") (value "lightbuf_floor_mean_vis_r")
+       (value "lightbuf_floor_shadow_any_px") (value "welcome_floor_shadow_any_px"));
   (* Shadow PPM: independent byte-level verification. *)
   let ppm = read_file ppm_path in
   let header = "P6\n320 240\n255\n" in
@@ -573,11 +570,7 @@ let () =
     let within key cpu frac =
       abs_float (gv key -. gv cpu) <= frac *. gv cpu
     in
-    (* Compose-retest tightening: measured shadow
-       any/L/R within 0.07% of CPU analytic, both
-       within 0.32%; floor px keeps 5% (GPU floor
-       275548 vs analytic 283056, definition gap
-       registered, not shadow error). *)
+    (* Shadow class within 1% CPU analytic; floor px 5% (definition gap registered). *)
     check "welcome floor shadow gpu ~ cpu analytic"
       (within "gpu_welcome_floor_px" "cpu_welcome_floor_px" 0.05
        && within "gpu_welcome_floor_shadow_l_px"
@@ -658,14 +651,30 @@ let () =
          (gv "gpu_soft_mean_vis_r") (gv "cpu_soft_mean_vis_r") (gv "gpu_soft_hard_penumbra_px")
          (gv "gpu_soft_hard_shadow_l_px") (gv "cpu_soft_hard_shadow_l_px")
          (gv "gpu_soft_hard_shadow_r_px") (gv "cpu_soft_hard_shadow_r_px"));
-    (* Compose retest: measured diffuse GPU/CPU
-       0.6040/0.6034 (0.1%), specular 0.0415/0.0418
-       (0.7%); bands tightened from 15%/35%.
-       Dark-zone round: env-spec spreads low
-       specular over the floor, RGBA8 viz scale 16
-       truncation biases the decoded mean down
-       (measured GPU 0.0520 vs CPU 0.0560, 7.1%);
-       specular band 10%, diffuse stays 2%. *)
+    (* Soft jitter consumed GPU welcome (docs s13): penumbra >> scale-0 PCF arm, within 30% of
+       analytic, umbra within 3%, mean vis within 0.005 of CPU deferred consumed factor. *)
+    check "soft shadow consumed gpu welcome jitter"
+      (gv "gpu_welcome_soft_penumbra_l_px" > 5. *. gv "gpu_welcome_soft_hard_penumbra_l_px"
+       && gv "gpu_welcome_soft_penumbra_r_px" > 5. *. gv "gpu_welcome_soft_hard_penumbra_r_px"
+       && abs_float (gv "gpu_welcome_soft_penumbra_l_px" -. gv "cpu_soft_penumbra_l_px")
+          <= 0.30 *. gv "cpu_soft_penumbra_l_px"
+       && abs_float (gv "gpu_welcome_soft_penumbra_r_px" -. gv "cpu_soft_penumbra_r_px")
+          <= 0.30 *. gv "cpu_soft_penumbra_r_px"
+       && abs_float (gv "gpu_welcome_soft_umbra_l_px" -. gv "cpu_soft_umbra_l_px")
+          <= 0.03 *. gv "cpu_soft_umbra_l_px"
+       && abs_float (gv "gpu_welcome_soft_umbra_r_px" -. gv "cpu_soft_umbra_r_px")
+          <= 0.03 *. gv "cpu_soft_umbra_r_px"
+       && abs_float (gv "gpu_welcome_soft_mean_vis_l" -. gv "cpu_lightbuf_floor_mean_vis_l") <= 0.005
+       && abs_float (gv "gpu_welcome_soft_mean_vis_r" -. gv "cpu_lightbuf_floor_mean_vis_r") <= 0.005)
+      (Printf.sprintf "penumbra %.0f/%.0f analytic %.0f/%.0f hard %.0f/%.0f umbra %.0f/%.0f vis %.4f/%.4f cpu %.4f/%.4f"
+         (gv "gpu_welcome_soft_penumbra_l_px") (gv "gpu_welcome_soft_penumbra_r_px")
+         (gv "cpu_soft_penumbra_l_px") (gv "cpu_soft_penumbra_r_px")
+         (gv "gpu_welcome_soft_hard_penumbra_l_px") (gv "gpu_welcome_soft_hard_penumbra_r_px")
+         (gv "gpu_welcome_soft_umbra_l_px") (gv "gpu_welcome_soft_umbra_r_px")
+         (gv "gpu_welcome_soft_mean_vis_l") (gv "gpu_welcome_soft_mean_vis_r")
+         (gv "cpu_lightbuf_floor_mean_vis_l") (gv "cpu_lightbuf_floor_mean_vis_r"));
+    (* Compose retest bands: diffuse 2%, specular 10%
+       (RGBA8 viz scale-16 truncation, measured 7.1%). *)
     check "lightbuf gpu diffuse/specular ~ cpu analytic"
       (abs_float (gv "gpu_lightbuf_diffuse_mean_lum"
                   -. gv "cpu_lightbuf_diffuse_mean_lum")
@@ -679,10 +688,7 @@ let () =
          (gv "cpu_lightbuf_diffuse_mean_lum")
          (gv "gpu_lightbuf_specular_mean_lum")
          (gv "cpu_lightbuf_specular_mean_lum"));
-    (* Pre-bloom deferred composite = direct frame
-       (buffer consumable proof, unchanged algebra);
-       post-bloom frame = CPU composite (bloom feed
-       mirror). *)
+    (* Pre-bloom deferred = direct; post-bloom = CPU composite. *)
     check "pre-bloom deferred = direct, post-bloom = cpu"
       (abs_float (gv "gpu_welcome_pre_bloom_mean_lum"
                   -. gv "gpu_lightbuf_direct_mean_lum") <= 0.002
@@ -703,11 +709,7 @@ let () =
          (gv "cpu_lightbuf_composite_mean_lum")
          (gv "gpu_welcome_frame_bright_frac")
          (gv "cpu_lightbuf_composite_bright_frac"));
-    (* Bright-source bloom feed: source present
-       (panels + LTC streak), GPU viz-decoded added
-       mean matches CPU pyramid added mean (viz
-       scale 8, no clamp in range), post-bloom
-       mean/bright above pre-bloom on both faces. *)
+    (* Bloom feed: GPU added mean ~ CPU pyramid, post > pre. *)
     check "bloom feed gpu ~ cpu, post > pre"
       (gv "cpu_bloom_source_px" > 10000.
        && gv "cpu_bloom_source_max_lum" > 1.
@@ -732,16 +734,7 @@ let () =
          (gv "gpu_welcome_frame_bright_frac")
          (gv "gpu_welcome_pre_bloom_dark_frac")
          (gv "gpu_welcome_frame_dark_frac"));
-    (* Dark-zone before/after (bright_core.rt):
-same GPU chain at s7a shipped vs calibrated
-dark-zone params. Measured s7a -> calibrated:
-mean 0.2755->0.2541 bright 0.1513->0.1616
-dark 0.1342->0.1572 shoulder 0.0872->0.0971
-mid 0.0316->0.0320 core 0.0326->0.0326
-bloom added 0.0295->0.0159. Dark must rise
-materially, core/mid held, mean deficit
-bounded (exposed planar/env gap, registered),
-GPU distribution matches CPU mirror. *)
+    (* Dark-zone before/after: dark rises, core/mid held, mean deficit bounded, CPU mirror. *)
 check "dark zone gpu before/after"
 (gv "gpu_welcome_frame_dark_frac"
 > gv "gpu_base_frame_dark_frac" +. 0.015
@@ -806,7 +799,7 @@ check "dark zone gpu before/after"
     let (class_ppm, class_hlen) =
       check_ppm (gpu_prefix ^ "-welcome-class.ppm") 854 480 in
     ignore (check_ppm (gpu_prefix ^ "-welcome-shadow.ppm")
-              768 520);
+              896 520);
     (* Soft-shadow viz PPM recount: B=floor mask, R/G=vis. *)
     let (soft_ppm, soft_hlen) =
       check_ppm (gpu_prefix ^ "-soft-shadow.ppm") 854 480 in
@@ -822,6 +815,18 @@ check "dark zone gpu before/after"
       (float_of_int !sfloor = gv "gpu_soft_floor_px"
        && float_of_int !spen = gv "gpu_soft_penumbra_l_px")
       (Printf.sprintf "floor %d penumbra_l %d" !sfloor !spen);
+    let (wsoft_ppm, wsoft_hlen) =
+      check_ppm (gpu_prefix ^ "-welcome-soft.ppm") 854 480 in
+    let wpen = ref 0 in
+    for i = 0 to 854 * 480 - 1 do
+      if Char.code wsoft_ppm.[wsoft_hlen + i * 3 + 2] > 127 then begin
+        let r = Char.code wsoft_ppm.[wsoft_hlen + i * 3] in
+        if r > 0 && r < 255 then incr wpen
+      end
+    done;
+    check "welcome soft ppm matches gpu stats"
+      (float_of_int !wpen = gv "gpu_welcome_soft_penumbra_l_px")
+      (Printf.sprintf "penumbra_l %d" !wpen);
     (* Class PPM recount vs reported GPU stats. *)
     let cfloor = ref 0 and cshadow = ref 0 in
     for i = 0 to 854 * 480 - 1 do
@@ -923,18 +928,8 @@ check "dark zone gpu before/after"
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      (* Dark-zone round measured vs bob traced:
-mean 0.2541/0.2761 bright 0.1616/0.1505
-shoulder 0.0971/0.0842 mid 0.0320/0.0308
-core 0.0326/0.0354 dark 0.1572/0.1698
-TL 0.4065/0.4759 bottom 0.1478/0.4505
-vs 0.1272/0.6060 (s7a: dark gap 3.56pp,
-TL gap 0.094, bottom 0.192/0%). Mean
-deficit -8% is the exposed planar/env
-gap (registered, bright_core.rt), band
-10% so further collapse fails; dark gap
-two-sided 0..3pp, TL/bottom gaps bounded
-so shape regression fails. *)
+      (* Vs bob traced: mean deficit = exposed planar/env gap (registered), dark gap
+         two-sided 0..3pp, TL/bottom gaps bounded so shape regression fails. *)
 check "eevee mean lum within 10% of bob traced"
 (abs_float (emean -. bmean) <= 0.10 *. bmean)
 (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"

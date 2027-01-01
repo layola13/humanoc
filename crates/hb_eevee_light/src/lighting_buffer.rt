@@ -15,8 +15,9 @@
 // pass; deferred-vs-direct is asserted near-identical, which is the consumable proof. bob traced
 // welcome stays sole acceptance: buffers/frames live in build/ only, never preview/ or the
 // similarity ledger.  This module is the CPU analytic mirror of the GPU lighting pass: same
-// geometry proxy, same light terms, analytic segment-vs-body shadow truth instead of the shadow
-// atlas + PCF. GPU readback (viz-encoded buffer means, deferred frame lum, floor shadow classes)
+// geometry proxy, same light terms, per-sample rect-emitter soft visibility (soft_shadow.rt,
+// docs section 13) instead of the GPU VSM jitter-tap factor. GPU readback (viz-encoded buffer
+// means, deferred frame lum, floor shadow classes)
 // is compared against these numbers in probe.ml; culling leaks (a light whose influence sphere
 // contains the receiver but which the tile/Z-bin iterator did not offer) must be 0 over the full
 // frame here.  Brightness calibration (vs bob traced mean lum 0.2761, eevee was 0.2133): row-band
@@ -38,9 +39,10 @@ use crate::culling::{
     zbin_mask, LightCullingData,
 };
 use crate::ltc::{ggx_albedo, ltc_terms, welcome_rect};
+use crate::soft_shadow::{soft_visibility, SOFT_GRID};
 use crate::welcome::{
     camera_basis, camera_ray, cull_plan, dot,
-    normalize, point_shadowed, ray_body, sub,
+    normalize, ray_body, sub,
     welcome_lights, welcome_panels, BODY_CENTER,
     BODY_HALF, CAM_POS, SHADOW_NORMAL_OFFSET,
     WELCOME_BACKGROUND, WELCOME_FOG_DENSITY,
@@ -344,6 +346,17 @@ pub struct LightingBufferStats {
     pub floor_shadow_l_px: usize,
     pub floor_shadow_r_px: usize,
     pub floor_shadow_any_px: usize,
+    /// Per-sample soft shadow consumed by this buffer
+    /// (soft_shadow.rt, docs section 13): floor penumbra
+    /// px (0<vis<1), umbra px (vis=0) and mean visibility
+    /// per softbox. floor_shadow_* above is the vis<0.5
+    /// class count of the same consumed factor.
+    pub floor_penumbra_l_px: usize,
+    pub floor_penumbra_r_px: usize,
+    pub floor_umbra_l_px: usize,
+    pub floor_umbra_r_px: usize,
+    pub floor_mean_vis_l: f64,
+    pub floor_mean_vis_r: f64,
     /// Deferred algebra vs direct algebra, max abs channel difference over the frame (identity check of
     /// the buffer contract on CPU).
     pub deferred_direct_max_diff: f64,
@@ -434,7 +447,7 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
     run_lighting_buffer_params(&calibrated_params())
 }
 
-/// Full-frame CPU lighting buffer: gated light terms with analytic shadow truth, leak check against
+/// Full-frame CPU lighting buffer: gated light terms with per-sample soft visibility, leak check against
 /// the tile/Z-bin iterator on every hit pixel. Source strength/shape from `params` (bright_core.rt:
 /// baseline = pre-round values, calibrated = shipped; factorial switches these).
 pub fn run_lighting_buffer_params(
@@ -480,6 +493,9 @@ pub fn run_lighting_buffer_params(
     let mut shadow_l_px = 0usize;
     let mut shadow_r_px = 0usize;
     let mut shadow_any_px = 0usize;
+    let mut penumbra_px = [0usize; 2];
+    let mut umbra_px = [0usize; 2];
+    let mut vis_sum = [0.0f64; 2];
     let mut max_diff = 0.0f64;
     let mut py = 0usize;
     while py < WELCOME_H {
@@ -548,18 +564,32 @@ pub fn run_lighting_buffer_params(
                     s.point[1] + s.normal[1] * SHADOW_NORMAL_OFFSET,
                     s.point[2] + s.normal[2] * SHADOW_NORMAL_OFFSET,
                 ];
-                let shadow = [
-                    if point_shadowed(lifted, &lights[0]) {
-                        0.0
-                    } else {
-                        1.0
-                    },
-                    if point_shadowed(lifted, &lights[1]) {
-                        0.0
-                    } else {
-                        1.0
-                    },
-                ];
+                // Per-sample soft shadow consumed here
+                // (soft_shadow.rt, docs section 13): the
+                // shadow factor gating diffuse/specular
+                // below is the stratified rect-emitter
+                // visibility (16 samples/light over the
+                // same rect the LTC terms integrate,
+                // rect_size_scale included), not the
+                // centre hard value. Grid 1 / scale 0
+                // would be the exact centre twin
+                // (selftest-pinned in soft_shadow.rt).
+                let mut shadow = [1.0f64; 2];
+                let mut sl = 0usize;
+                while sl < 2 {
+                    let mut rect = welcome_rect(sl);
+                    rect.half = [
+                        rect.half[0]
+                            * params.rect_size_scale,
+                        rect.half[1]
+                            * params.rect_size_scale,
+                    ];
+                    shadow[sl] = soft_visibility(
+                        lifted, &rect, SOFT_GRID, 1.0,
+                    )
+                    .unwrap();
+                    sl += 1;
+                }
                 if s.kind == 1 {
                     if shadow[0] < 0.5 {
                         shadow_l_px += 1;
@@ -569,6 +599,16 @@ pub fn run_lighting_buffer_params(
                     }
                     if shadow[0] < 0.5 || shadow[1] < 0.5 {
                         shadow_any_px += 1;
+                    }
+                    let mut sl = 0usize;
+                    while sl < 2 {
+                        vis_sum[sl] += shadow[sl];
+                        if shadow[sl] == 0.0 {
+                            umbra_px[sl] += 1;
+                        } else if shadow[sl] < 1.0 {
+                            penumbra_px[sl] += 1;
+                        }
+                        sl += 1;
                     }
                 }
                 let view = normalize(sub(CAM_POS, s.point));
@@ -620,7 +660,7 @@ pub fn run_lighting_buffer_params(
                             1.0
                         };
                         // LTC rect integration (ltc.rt): diffuse form factor exact, specular analytic LTC; PC cone and
-                        // centre shadow multiply outside (registered). Source strength/shape calibration (bright_core.rt):
+                        // per-sample soft visibility multiply outside. Source strength/shape calibration (bright_core.rt):
                         // rect power scale per light class, emitter size scale at constant power, specular lobe widening
                         // via effective roughness (diffuse form factor is roughness-free, so diffuse is untouched by it).
                         let mut rect = welcome_rect(src);
@@ -930,6 +970,20 @@ pub fn run_lighting_buffer_params(
         floor_shadow_l_px: shadow_l_px,
         floor_shadow_r_px: shadow_r_px,
         floor_shadow_any_px: shadow_any_px,
+        floor_penumbra_l_px: penumbra_px[0],
+        floor_penumbra_r_px: penumbra_px[1],
+        floor_umbra_l_px: umbra_px[0],
+        floor_umbra_r_px: umbra_px[1],
+        floor_mean_vis_l: if floor_px > 0 {
+            vis_sum[0] / floor_px as f64
+        } else {
+            1.0
+        },
+        floor_mean_vis_r: if floor_px > 0 {
+            vis_sum[1] / floor_px as f64
+        } else {
+            1.0
+        },
         deferred_direct_max_diff: max_diff,
         tl_mean_lum: tl_sum / tl_n as f64,
         bottom_mean_lum: bottom_sum / bottom_n as f64,

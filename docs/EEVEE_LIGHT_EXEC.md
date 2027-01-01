@@ -14,8 +14,10 @@ atlas tagging + 页分配 + dirty 页渲染 + 页表间接 PCF
 真执行（§8，§5–7 的固定 atlas 影区/亮度数已被 §8 取代），
 增量轮把 changed 子集页 load-op 重渲真执行（§11），
 soft-shadow 轮把双 softbox 的中心 shadow factor 换成
-rect emitter 逐样本可见性真执行（§12，帧消费仍中心
-PCF、登记残余）。
+rect emitter 逐样本可见性真执行（§12），消费轮把该
+可见性真消费进 CPU deferred 光照缓冲、GPU welcome
+帧以同一分层样本做 VSM jitter tap + blocker search
+（§13，§8/§11/§12 的 tagging/影区数已被 §13 取代）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -36,7 +38,7 @@ OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 （依赖 hb_gpu/hb_pc_spirv/hb_pc_graphics，不链 hb_cli），在
 SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
 上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
-`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular,soft-shadow}.ppm` 逐字节复核，并以 ffmpeg 解码
+`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular,welcome-soft,soft-shadow}.ppm` 逐字节复核，并以 ffmpeg 解码
 bob traced welcome preview 做亮/暗区量化对照（§5–8）。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
@@ -667,22 +669,102 @@ floor 283056/penumbra_l 4422）。坏 ICD 负向探针
 BLOCKED exit 3。帧只落 `build/`，bob traced 唯一
 验收，bloom/reflect 未削。
 
-残余：soft visibility 尚未被 deferred 光照缓冲/
-welcome 帧消费（帧仍中心 VSM PCF）——接入需 VSM
-tagging margin 扩到 jitter tap 覆盖范围（或逐样本
-atlas 重渲），登记 loud 不假接；cone 仍中心值；
-caster 仍 body 盒代理；样本为分层确定性网格，
-非上游 jitter 序列/时域累积。
+残余（本轮时点）：soft visibility 尚未被 deferred
+光照缓冲/welcome 帧消费——已由 §13 真消费（CPU
+解析可见性进 deferred、GPU VSM jitter tap +
+tagging margin 扩）；cone 仍中心值；caster 仍
+body 盒代理；样本为分层确定性网格，非上游
+jitter 序列/时域累积。
+
+## 13. Soft shadow 真消费：CPU deferred + GPU VSM jitter
+
+§12 的逐样本可见性此前只是独立 viz，帧仍中心
+3×3 PCF。本轮真消费两条路径，同一 4×4 分层
+emitter 样本（`soft_shadow.rt` strata）：
+
+**CPU deferred（`lighting_buffer.rt`）**：shadow
+因子 = `soft_visibility`（16 样本/灯，rect 与 LTC
+同一 emitter、含 `rect_size_scale`），直接 gate
+diffuse/specular 并进 packed shadow alpha；bloom
+源（specular）随之消费。floor penumbra/umbra 与
+§12 解析运行**逐计数 exact**（4422/8227、
+56271/53578，probe 门限钉死），mean vis
+0.7876/0.7900（floor 分母 275548 与 §12 的
+283056 定义差），vis<0.5 类 57822/56667、any
+108817（硬影 58600/58063/110724 之内）。
+diffuse mean 0.4089→0.4086、composite mean
+0.2541→0.2540、dark 0.1529→0.1518，bloom added
+0.0162 不变、specular 0.0560 不变——半影对称，
+能量基本守恒，不以曝光补偿。
+
+**GPU welcome（`gpu_welcome_shaders.rt`
+shadowFactor）**：blocker-search jitter——先以
+cap 半径 16 分层 tap 搜遮挡深度均值，无遮挡
+= lit；penumbra ratio =(depth−blocker)/blocker，
+16 tap 沿 rect emitter 基（axisU/V 半 extents
+投影进 shadow-map uv，anisotropic）展开，半径
+cap 40 virtual texel（`VSM_TAP_RADIUS_TEXELS`，
+远地板最宽半影被截断、如实登记）。每 tap 仍
+经页表间接采样物理 atlas。`uSoft.x<0.5` 为旧
+3×3 PCF 精确负向臂（不 ship）。
+**Tagging margin 同步扩**：CPU `receiver_tiles`
+与 GPU tagging shader margin 1.5→40.5 texel，
+邻居编码改双侧 bitmask 状态（code=dx*4+dy，
+margin>32 时中 tile 双侧邻居，旧 {-1,0,1} 单
+方向编码不够）；coverage audit 改 cap 偏移
+8 方向最坏情况。工作集 tagged 92→**106**
+（L52+R54，CPU=GPU diff 0）超旧容量 96
+（实测 failed 10/taps missing 54444），物理
+atlas 扩 12→14 列 = 112 页（896×520，physical
+458752 < fixed 524288，rendered 434176），
+failed 0、taps 2719719 missing **0**、frame2
+hits 106/dirty 0、增量 changed 27 load-op
+diff 0/moved 内 124331 外 0/clear 负向 465099。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，
+854×480，probe 91 项 + selftest 49 全绿，帧
+build/ only，bob traced 唯一验收）**：
+
+| 量 | GPU jitter | CPU 解析消费 | 旧 PCF 臂/基线 |
+|---|---|---|---|
+| floor penumbra L/R | **5212/7883** | 4422/8227 | 568/738 |
+| floor umbra L/R | 55848/53916 | 56271/53578 | — |
+| floor mean vis L/R | 0.7876/0.7896 | 0.7876/0.7900 | — |
+| shadow 类 any | 110053 | 108817（vis<0.5） | 110702 |
+| mean/bright/dark | 0.2540/0.1616/0.1568 | 0.2540/0.1614/0.1518 | 0.2541/0.1616/0.1572 |
+| diffuse/specular buffer | 0.4091/0.0520 | 0.4086/0.0560 | 0.4094/0.0520 |
+| bloom added | 0.0159 | 0.0162 | 0.0159 |
+
+penumbra 为旧 PCF 臂 9–11×、与解析差
++18%/−4%（cap 截断 + blocker 均值近似），
+umbra 差 −0.8%/+0.6%，mean vis 差 ≤0.0004；
+probe 门限：penumbra >5× hard 臂且解析 ±30%、
+umbra ±3%、mean vis ±0.005。shoulder/mid/core
+0.0971/0.0320/0.0326 与基线逐项一致，bloom/
+reflect（env-spec）未削未回归；vs bob traced
+mean 0.2540/0.2761、dark 差 1.30pp、TL
+0.4064/0.4759、底部 0.1478/0.1272 dark
+44.86%/60.60%（缺口仍 planar/env，登记）。
+证据 `build/eevee-light-gpu-welcome-soft.ppm`
+（mode 7 viz，probe 逐字节复核 penumbra_l）。
+坏 ICD 负向探针 BLOCKED exit 3 无帧。
+
+残余：tap cap 40 texel 截断远地板最宽半影
+（解析 penumbra L 差 +18% 即此与 blocker
+均值近似）；blocker search 同 cap，cap 外
+遮挡不产生半影；cone 仍中心值；caster 仍
+body 盒代理；样本分层确定性、非时域累积；
+VSM LOD 粗回退未执行（见 Blocked）。
 
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
   两处范围外缺口）；fragment work-item 形态已真跑。
-- soft visibility 帧消费、VSM LOD mip 粗 tile 回退：
-  逐样本可见性已真执行（§12），但 deferred 缓冲/
-  welcome 帧仍中心 VSM PCF，接入需 tagging margin
-  扩 jitter tap 覆盖（未执行）；tagging + dirty 页
-  渲染 + 页表 PCF 已真执行 §8，缩放 8×8 tilemap/
+- VSM LOD mip 粗 tile 回退：soft visibility 已真
+  消费（§13，CPU deferred + GPU jitter tap +
+  tagging margin 扩，tap cap 40 texel 截断最宽
+  半影登记）；tagging + dirty 页渲染 + 页表
+  jitter 已真执行 §8/§13，缩放 8×8 tilemap/
   64px 页，非上游 32×32/256px/8192；超订只大声
   计数 + lit 回退，粗 LOD 回退未执行。
 - tile 测试为保守屏幕圆盘，非上游逐 tile frustum/cone 精确
@@ -690,7 +772,7 @@ caster 仍 body 盒代理；样本为分层确定性网格，
 - atlas 淘汰为 FIFO 最旧优先，非 GPU heap/cache ring 精确
   顺序；超订时上游的粗 LOD tile 回退未执行（只大声计数）。
 - shadow map 为单页正交 + 单 tap（§4）/ welcome 双灯
-  虚拟 tilemap + 页表 PCF（§8，缩放形态）；clipmap/
+  虚拟 tilemap + 页表 jitter（§8/§13，缩放形态）；clipmap/
   cascade 多级、cube face 六面、LOD mip 页采样未执行
   （语义面已落）。
 - welcome 几何为解析代理（body 盒非圆角超椭球、eye/cheek/
@@ -698,7 +780,7 @@ caster 仍 body 盒代理；样本为分层确定性网格，
   planar 反射、env-atlas IBL 未接本线（所属线 loud
   blocked；亮源 bloom feed 已接 §9），TL/底部/dark
   差距见 §9 量化表，不冒充等价。rect 已 LTC 解析积分（§7）、
-  shadow 已逐样本可见性（§12，帧消费残余见上）；
+  shadow 已逐样本可见性并真消费（§12/§13）；
   残余为 cone 中心值、解析参数域外钳制、
   specular 尾部相对误差（绝对小）；tonemap 曲线为
   命名校准，非 PC neutral / EEVEE filmic。

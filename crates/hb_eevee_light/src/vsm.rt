@@ -12,12 +12,13 @@
 // map's 512px virtual resolution (clean A/B against
 // the fixed-atlas frame) as an 8x8 tilemap of 64px
 // pages, both lights sharing one physical atlas of
-// 96 pages (12x8 grid, 768x512) plus a page-table
+// 112 pages (14x8 grid, 896x512; widened from 12 cols in docs section 13, jitter tagging working set 106 > old capacity 96) plus a page-table
 // strip in the same texture (the pass descriptor caps
 // at 4 bindings, so the table cannot be a 5th sampler;
 // it rides in the atlas image below the pages).
-// Tagging marks every tile a visible receiver's 3x3
-// PCF taps can touch (centre tile + edge neighbours),
+// Tagging marks every tile a visible receiver's
+// jitter taps can touch (centre tile + neighbours
+// within the tap radius cap, docs section 13),
 // allocation is heap/cache semantics from exec_atlas,
 // only dirty pages rasterize, sampling resolves each
 // tap through the table. Unallocated tap = lit
@@ -41,18 +42,27 @@ pub const VSM_PAGE_RES: usize = VSM_VIRTUAL_RES / VSM_TILE_RES;
 pub const VSM_TILES_PER_LIGHT: usize = VSM_TILE_RES * VSM_TILE_RES;
 pub const VSM_TILE_COUNT: usize = 2 * VSM_TILES_PER_LIGHT;
 /// Physical atlas page grid and capacity.
-pub const VSM_PAGE_COLS: usize = 12;
+pub const VSM_PAGE_COLS: usize = 14;
 pub const VSM_PAGE_ROWS: usize = 8;
 pub const VSM_CAPACITY: usize = VSM_PAGE_COLS * VSM_PAGE_ROWS;
-/// Atlas image: pages 768x512 + page-table strip
+/// Atlas image: pages 896x512 + page-table strip
 /// (128 entries x 4px blocks, 8px tall) below.
 pub const VSM_ATLAS_W: usize = VSM_PAGE_COLS * VSM_PAGE_RES;
 pub const VSM_TABLE_Y: usize = VSM_PAGE_ROWS * VSM_PAGE_RES;
 pub const VSM_TABLE_ENTRY_W: usize = 4;
 pub const VSM_TABLE_H: usize = 8;
 pub const VSM_ATLAS_H: usize = VSM_TABLE_Y + VSM_TABLE_H;
-/// PCF tap radius in virtual texels (3x3 kernel).
-pub const VSM_PCF_RADIUS: usize = 1;
+/// Jitter tap radius cap in virtual texels (docs
+/// section 13): the GPU welcome shadow factor spreads
+/// its 16 stratified emitter-sample taps over a
+/// blocker-search radius, capped at this many texels
+/// so one neighbour tile in each direction always
+/// covers every tap (page is 64px) and tagging only
+/// needs only the neighbour-state code. The cap
+/// truncates the widest far-floor penumbra, named
+/// and measured against the analytic soft shadow,
+/// never hidden. Scale-0 arm keeps the old 3x3 PCF.
+pub const VSM_TAP_RADIUS_TEXELS: usize = 40;
 
 /// Tile key: light * 64 + ty * 8 + tx (PageAtlas key).
 pub fn tile_key(light: usize, tx: usize, ty: usize) -> u32 {
@@ -185,16 +195,17 @@ pub fn receiver_hit(px: usize, py: usize) -> Option<([f64; 3], [f64; 3])> {
 
 /// Tiles one receiver touches for one light: centre
 /// tile of the normal-offset projection plus the
-/// neighbour tiles its 3x3 PCF taps (radius 1 virtual
-/// texel, half-texel safety margin matching the GPU
-/// tagging shader) can cross into. Empty when the
+/// neighbour tiles its jitter taps (radius cap
+/// VSM_TAP_RADIUS_TEXELS virtual texels, half-texel
+/// safety margin matching the GPU tagging shader)
+/// can cross into. Empty when the
 /// point projects outside the fitted frustum (lit,
 /// no sampling). Writes into `out`, returns count.
 pub fn receiver_tiles(
     light: usize,
     point: [f64; 3],
     normal: [f64; 3],
-    out: &mut [u32; 4],
+    out: &mut [u32; 9],
 ) -> usize {
     let lights = welcome_lights();
     let lifted = [
@@ -213,7 +224,7 @@ pub fn receiver_tiles(
     // Local texel position inside the tile.
     let lx = (gx - tx as f64) * VSM_PAGE_RES as f64;
     let ly = (gy - ty as f64) * VSM_PAGE_RES as f64;
-    let margin = VSM_PCF_RADIUS as f64 + 0.5;
+    let margin = VSM_TAP_RADIUS_TEXELS as f64 + 0.5;
     let dxs: [i64; 3] = [
         if lx < margin { -1 } else { 0 },
         0,
@@ -245,7 +256,7 @@ pub fn receiver_tiles(
                     }
                     k += 1;
                 }
-                if !seen && n < 4 {
+                if !seen && n < 9 {
                     out[n] = key;
                     n += 1;
                 }
@@ -269,7 +280,7 @@ pub fn tag_receivers_cpu() -> [bool; VSM_TILE_COUNT] {
             if let Some((point, normal)) = receiver_hit(px, py) {
                 let mut light = 0usize;
                 while light < 2 {
-                    let mut tiles = [0u32; 4];
+                    let mut tiles = [0u32; 9];
                     let n = receiver_tiles(light, point, normal, &mut tiles);
                     let mut i = 0usize;
                     while i < n {
@@ -434,8 +445,10 @@ pub fn allocate(mask: &[bool; VSM_TILE_COUNT]) -> VsmAllocation {
     }
 }
 
-/// PCF tap coverage audit: for every visible receiver
-/// and both lights, every 3x3 tap's tile must have a
+/// Jitter tap coverage audit: for every visible
+/// receiver and both lights, the tile at every
+/// worst-case tap offset (cap radius in the 8
+/// compass directions, docs section 13) must have a
 /// page in the table. Returns (taps_checked,
 /// missing_taps); missing > 0 means the tagging /
 /// allocation would fall back to lit in the frame.
@@ -463,13 +476,17 @@ pub fn tap_coverage(page_table: &[i64; VSM_TILE_COUNT]) -> (usize, usize) {
                             let mut dx = -1i64;
                             while dx <= 1 {
                                 let tu = (uv[0]
-                                    + dx as f64 / VSM_VIRTUAL_RES as f64)
+                                    + (dx * VSM_TAP_RADIUS_TEXELS as i64)
+                                        as f64
+                                        / VSM_VIRTUAL_RES as f64)
                                     .clamp(
                                         0.5 / VSM_VIRTUAL_RES as f64,
                                         1.0 - 0.5 / VSM_VIRTUAL_RES as f64,
                                     );
                                 let tv = (uv[1]
-                                    + dy as f64 / VSM_VIRTUAL_RES as f64)
+                                    + (dy * VSM_TAP_RADIUS_TEXELS as i64)
+                                        as f64
+                                        / VSM_VIRTUAL_RES as f64)
                                     .clamp(
                                         0.5 / VSM_VIRTUAL_RES as f64,
                                         1.0 - 0.5 / VSM_VIRTUAL_RES as f64,
