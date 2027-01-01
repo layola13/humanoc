@@ -776,6 +776,46 @@ bounce 一次解析），car 反射 zone/dark，LTC/
 compositor glare 仍 loud blocked；eevee 帧只落
 build/，不进 preview/台账，bob traced 唯一验收。
 
+## bloom 源衰减四次形 + car 反射/env 对冲（线1，2027-01-01）
+
+welcome core>200 6.77% vs bob traced 4.69% 过宽、bright>128
+11.41% vs 14.95% 缺、halo 6.15% vs 6.19% 已贴、mean G 缺口
+-4.3 的共同形态：饱和源面积过大而亮带环绕缺光，halo/dark
+已贴 bob 说明全局抬升必过冲（factorial 实测：redistribute
+cap 2.0->2.8 bright 12.70% 但 core 7.27%/halo 6.68%/R+3.0
+过冲否决；radius 28->40 bright 12.42% 但 halo 7.59%/dark
+26.92% 否决；shoulder 0.71->0.76+knee 0.85->0.65 bright
+11.98% 但 halo 8.63%/dark 24.77% 否决）。真修只动辉光落点
+分布：`bloom_source_attenuation` 二次形 1/(1+r²) 改四次形
+1/(1+r⁴)，半点 BLOOM_SOURCE_LUM 不变，lum0.2 环绕 att
+0.75->0.90、lum0.7 饱和环 att 0.20->0.059——贴合 display
+肩部斜率在 knee 上方塌陷、knee 下方近线性的形态；线性
+能量守恒重分配不变（scale 仍 cap2.0），自有形式 Eevee GPL
+一行不抄。car 反射区 mean lum 24.9 vs bob 39.3：reflection
+gain 0.35->0.55 抬区至 28.7、bright/halo 向 bob，dark 代价
+由 CAR_ENV_SCALE 0.09->0.055 对冲（env ambient 是 dark 带
+泄漏源）；car bloom scale3.6/radius30 格 core 2.98% 过冲
+bob 2.63%、dark 55.83% 否决登记。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，8 samples，隔离 worktree 同树基线逐数复现
+ce5d8a2，selftest core206 不变新增四次形过渡断言并入既有
+检查，compose 八线 selftest 全绿，GPU/CPU exact 100%
+max_byte_diff1）：welcome mean (71.6,67.1,60.6)->(71.6,67.3,
+60.7) vs bob (70.4,71.4,60.1) G 缺口 -4.3->-4.1，bright
+11.41%->11.59%、core 6.77%->6.45%、halo 6.15%->6.22%、
+dark 28.72%->28.71%（bob 14.95/4.69/6.19/28.29）四带全向
+bob；car mean (65.1,48.3,39.6)->(63.3,47.2,38.2) vs bob
+(63.6,50.8,40.3) R 过冲闭合、G/B 缺口扩大登记，bright
+12.88%->12.92%、dark 57.45%->59.10%（bob 15.81/62.21）
+向 bob，core 2.01%->1.86%、halo 5.07%->4.86%（bob
+2.63/7.91）回退登记；bloom/reflect present 未削。残余：
+welcome bright/core/G 缺口未闭（源面积/面板位置、env L1
+单 lobe、一次 bounce 解析，bloom/display 全局格已证伪）、
+car 反射 zone/core/halo、LTC/真 GGX/envAtlas/GPU glare
+loud blocked；eevee 帧只落 build/，不进 preview/台账，
+bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
