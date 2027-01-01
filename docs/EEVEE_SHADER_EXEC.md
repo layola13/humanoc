@@ -27,7 +27,9 @@ bob traced 唯一验收、帧只落 `build/`、SwiftShader 为
   483 instr、sampler envAtlas set0/binding1/used；
   通道五带 854×480 真 draw，env lum 24.7（none
   17.5，+7.2；生成渐变时 +13.2，烘焙更暗如实）、
-  all 42.5（+25.0）。帧只落 `build/eevee-shader-gpu/`。
+  all 当时 42.5（+25.0），后经 `270c601` 过冲
+  收敛为 27.9（+10.4，见下节）。帧只落
+  `build/eevee-shader-gpu/`。
 - selftest 50→58（envbake 8：形状/确定性、命中记账、
   glow 线性色相+RGBA8 饱和、地板/背景/world 三区、
   HDR clamp 记账、盘缘部分 texel、与生成渐变差异、
@@ -37,4 +39,41 @@ bob traced 唯一验收、帧只落 `build/`、SwiftShader 为
   Eevee sphere-probe pass）；RGBA8 丢 x3 glow HDR
   色相；单 mip 层、roughness lod clamp、无预滤波链；
   planar/shadow 纹理仍生成数据，planar pass / shadow
-  atlas / bloom blur-composite 未接。
+  atlas 未接。bloom blur/composite 后已自有金字塔
+  真执行（合成输入，见下节），场景 HDR 接线仍 blocked。
+
+## bloom 金字塔 + 过冲收敛（`3ddace3`/`92b347f`/`270c601`）
+
+语义面：extract（thr 0.28/knee 0.18/int 1.30）→
+4× 9-tap tent down（427×240..26×15）→ 4× up-add
+（权重 1.0/0.9/0.8/0.7）→ composite（int
+0.60→0.52、sat 1.20→1.15，`270c601` 回敛；
+extract 不动）。通道侧 planar 强度 0.5→0.25 对齐
+env 尺度 + 双反射能量分配（planar 0.65/env 0.35）
++ PCF 半径 1→2 texel。合成 welcome 向量场景，
+非 Eevee bloom pass 接线；RGBA8/no-HDR、Karis、
+dirt、temporal、scene-HDR loud blocked。
+
+## compose 复测（HEAD `72dcda9`，2027-01-01）
+
+语义面：无新语义抄入（仍 0，未抄 0 ≠ 抄完）；
+本轮只复跑既有发射/分配/双边带钉，未改 shader
+语义。执行面（单独计数，SwiftShader 软件 Vulkan
+非真显卡，854×480，帧只落 `build/`）：
+`probe.ml` + `bloom_probe.ml` 双 exit 0，
+selftest 69；通道五带 lum none/env/planar/
+shadow/all = 17.5/24.7/26.7/16.2/27.9（delta
++7.2/+9.2/-1.3/+10.4，求和口径 15.1，shadow
+中心 4.3/边缘 18.5），与 `270c601` 逐数复现、
+无回归；严格门 words 五带 1663/2259/2105/
+2988/3742、bloom extract/down/up/composite
+613/1466/1557/539，sampler binding/used 全核；
+bloom extract 全帧 mean lum 5.3/max 85/暗部
+86.3%，金字塔 10 draw halo_gain GPU 5.08/255
+（CPU 0.0199）、corner 0.00、glow_px 36492、
+core_px 10774（CPU 10776）、core_gain
+54.40/255 GPU=CPU、max_gain 107.0/255、final
+mean 26.25（scene 21.32）、GPU-vs-CPU mae
+0.002B/max 1B/within2 100%，corrupted
+composite 被拒。收敛 ≠ 与 bob traced 对齐
+（本线无场景帧对照），bob traced 唯一验收。

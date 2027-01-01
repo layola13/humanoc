@@ -252,31 +252,31 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
 ## 执行面（单独计数，2027-01-01 实测）
 
 各线已提交状态以 git log 实测为准（未提交工作不代报，
-HEAD `8227645` 时，bright-core 轮）：线1
-hb_eevee_core `55081a7`、线2 hb_eevee_material
-`0902430`、线3 hb_eevee_light `8227645`、线4
-hb_eevee_probe `69b7a16`、线5 hb_eevee_volume
-`9601a56`、线6 hb_eevee_post `d44fdba`、线7
-hb_eevee_deferred `d2ebbf7`、线8 hb_eevee_shader
-`92b347f`（本轮过冲收敛在其上，未提交前不计）。
+HEAD `72dcda9` 时，compose 复测轮；线1-4/6-8 已过
+overshoot 收敛轮，线5 仍停 bright-core 轮）：线1
+hb_eevee_core `72dcda9`、线2 hb_eevee_material
+`8255bda`、线3 hb_eevee_light `deab8c2`、线4
+hb_eevee_probe `5f46f1e`、线5 hb_eevee_volume
+`9601a56`、线6 hb_eevee_post `431522b`、线7
+hb_eevee_deferred `8a0c7e0`、线8 hb_eevee_shader
+`270c601`（本轮 compose 复测在其上，见下）。
 接线 `f3788a5`（build.ml + hb_cli selftest，454 checks
 全绿，该数为接线时实测，总数待协调者复测）。
 他线执行深度各自台账/提交说明；下表只转记各线
-bright-core commit 自报的过冲/残余数字（线8 未复测、
+overshoot 收敛 commit 自报数字（线8 未复测他线、
 不代报完成，语义面抄入仍 0、未抄 0 ≠ 抄完；
-过冲收敛口径：他线残余是其收敛输入，本线只登记
-不代修）：
+他线残余是其收敛输入，本线只登记不代修）：
 
-| 线/commit | bright-core 自报数字与过冲残余（commit 原文口径） |
+| 线/commit | overshoot 收敛自报数字与残余（commit 原文口径） |
 |---|---|
-| 1 `55081a7` | ACES 肩 + bright-core gain 0.5：welcome bright>128 9.58%→11.26%（bob 14.95）、core>200 3.96%→7.34%（bob 4.69，过冲残余自报）、dark<32 3.93%→24.78%；car core>200 0.06%→2.43%（bob 2.63） |
-| 2 `0902430` | logo emissive 真值修正 + GGX spike 软滚降 cap 4.0：fed max 1241.84→4.000、bright px 68395 不变、spike px 40→0；full-frame bright 缺口归下游曝光/合成（自报） |
-| 3 `8227645` | 源校准 softbox 0.7+logo emission 4.0+左 glow×6：welcome mean 0.2601→0.2763（bob 0.2761）、bright 8.79%→13.26%（bob 15.05）、shoulder 1.90%→6.70%、core 6.32%（bob 3.54，core 过剩残余自报） |
-| 4 `69b7a16` | fresnel gain 2.4→2.7、floor env-spec 0.18→0.24、planar sharp 混回 0.65：floor peak 2.303→2.628、bright>1 7934→9344px、floor byte mean 仍高于 bob（残余自报）；更强 3.6/0.45 实测拒绝 |
-| 5 `9601a56` | froxel 中心 core 项 thr 0.032/gain 1.8、ring intensity 2.4→2.2：welcome max 0.066→0.113、cover 39415→36752；ring gather 非 mip 金字塔（blocked 自报） |
-| 6 `d44fdba` | thr 0.55/knee 0.15/int 0.17/scatter 0.65：welcome mean_delta 0.0127→0.0170、core_px 10860→14655、halo 35774→36222；film ratio vs bob 1.102→1.139（double-count 自报，bound 1.20 未放宽） |
-| 7 `d2ebbf7` | planar/env 净增量重平衡去双计 + bloom core rolloff 0.65→0.30：全帧 byte 92.09→87.34 vs bob 76.58（过冲 +20.2%→+14.0%，残余自报）、planar 贡献 byte +9.80→+6.20、env +3.75→+1.82 |
-| 8 `92b347f`+本轮 | 自有金字塔合成场景真执行；本轮过冲收敛见通道/bloom 节（五带 lum + halo/core 双边带）；非场景 pass 接线 |
+| 1 `72dcda9` | welcome core>200 7.34%→6.87%（bob 4.69，源面积残余自报）、halo96-128 9.15→6.54（bob 6.19）、mean (72.1,66.9,60.8)、dark<32 27.62、bright>128 10.89（bob 14.95 缺口登记）；bloom halo_px 64652/reflect 39379px 未被压死；car 帧 byte-identical |
+| 2 `8255bda` | env 双计去除 + direct ×0.7：welcome 比值 vs bob body 1.302→0.939、floor 1.818→1.188、logo 0.968→0.960、backdrop 1.257（残余自报）；body peak 282.8→197.9 高光保留 |
+| 3 `deab8c2` | spec soft-knee 0.8：welcome mean 0.2755（bob 0.2761）、bright 15.13（bob 15.05）、core 3.26（bob 3.54）、dark 13.42（bob 16.98 残余自报） |
+| 4 `5f46f1e` | fresnel 2.7→2.4/env-spec 0.24→0.12：floor mean 0.1636→0.1239、bloom composite floor p999 4.490→3.540、byte floor bloom 82.3→73.0（bob 39.3，planar-off 独 48.3 残余归他线自报） |
+| 5 `9601a56` | 未进 overshoot 轮（HEAD 时无新 commit）：froxel 中心 core 项 thr 0.032/gain 1.8、ring intensity 2.4→2.2，welcome max 0.066→0.113、cover 39415→36752；ring gather 非 mip 金字塔（blocked 自报） |
+| 6 `431522b` | bloom rim-cut thr 0.62/knee 0.08 + concentrate：film ratio 1.139→1.126（bound 收紧 1.15）、halo 36222→26517、core_mean 0.328→0.345；ratio 仍 >1 double-count 残余自报 |
+| 7 `8a0c7e0` | composite 归一化三常数：全帧 byte 87.34→79.39 vs bob 76.58（过冲 +14.0%→+3.7%）、slot byte planar +3.21/env +2.03/bloom +1.38 全 >0 |
+| 8 `270c601`+复测 | 五带 lum 17.5/24.7/26.7/16.2/27.9、bloom halo 5.08/255/core_px 10774；compose 复测（HEAD `72dcda9`）probe+bloom_probe 双 exit 0 逐数复现无回归（见通道/bloom 节与 EEVEE_SHADER_EXEC 复测节）；非场景 pass 接线 |
 
 各线数字口径互不相同（HDR/LDR、thr 标度、场景
 不同），不跨线求和、不互比冒充同一进度；与 bob
@@ -353,7 +353,10 @@ traced 的差距各线自报如上，bob traced 仍唯一验收。
 - selftest 69 checks（registry 11 + variant 11 + emit 11 +
   welcome 4 + frame 7 + channels 8 + envbake 8 +
   bloom 9），`--unproved` + 预编译 std `.rti`
-  实跑通过（bloom_probe.ml + probe.ml 本轮实测）。
+  实跑通过（compose 复测 HEAD `72dcda9`：
+  bloom_probe.ml + probe.ml 双 exit 0，五带/
+  halo/core/严格门 words 与 `270c601` 逐数
+  复现无回归，语义面仍 0 与执行面分开登记）。
   hb_cli 全量 selftest 本轮未复测（协调者复测
   口径不变）。
 
