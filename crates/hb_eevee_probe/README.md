@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 142 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 147 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -859,13 +859,57 @@ specular / volume bake blocked, real GPU
 unverified; frames build/ only, bob traced
 sole acceptance.
 
+Volume-bake round (line 4): diagnosis first --
+baseline exact reflect+bloom zone 41.31 vs bob
+traced 39.59 planar +17.90 env +5.12, bands
+x0-150 +12.6 / x150-300 +8.4 / centre -14.2 /
+right-mid halo -12.8 byte lum; env diffuse was a
+two-probe influence blend of L0+L1 SH, two points
+for a spatial irradiance field (probe E/pi up
+already 0.0478 vs 0.0617). Landed
+`src/volume_bake.rt` + `src/welcome_volume.rt`:
+3x2x2 irradiance grid (x[-1.8,1.8] y[-1.9,-0.9]
+z[0.3,0.9]), every node a true scene cubemap
+capture (6x48^2, env off in faces, single
+bounce) projected to L0+L1 SH, shDiffuse
+trilinear tent blend (clamped local, unrolled,
+no dynamic indexing) at the same E/pi x
+SH_DIFFUSE_GAIN; sphere probes keep specular
+select/parallax, volume carries diffuse only.
+Node E/pi up min 0.0412 max 0.0881 spread
+0.0469 (gate > 0.005, collapsed bake loud).
+Measured (SwiftShader software Vulkan, not real
+GPU, 854x480): zone 41.31 -> 41.38 vs bob 39.59
+(+0.07 registered small regression; diffuse term
+is small, the gain is the spatial mechanism),
+on 40.72 -> 40.79, planar-off 22.82 -> 22.96,
+env-off 35.60 / both-off 21.79 bit-unchanged,
+planar +17.83, env +5.19, interaction +4.01,
+p999 gap +41.9, reflection plainly visible,
+planar-off none; centre band -14.2 -> -14.1,
+other bands unchanged. Selftest 142 -> 147,
+welcome checks 21 -> 22, gpu_probe 6 green.
+Negative probes: uniform weights trip volume
+spatial gradient, bad ICD BLOCKED exit 3 frame
+mtime unchanged. Cost registered: 72 face
+captures raise welcome shader lowerings
+86 -> 305 (no module cache), runtime ~4x.
+Residual: centre -14.1 (panel scene skew), left
+streak, right-mid halo -12.8, surfel bake /
+mix-to-SH specular / sunlight extraction
+blocked, no volume visibility/offset, real GPU
+unverified; frames build/ only, bob traced sole
+acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
   roughness mix-to-SH specular shader (SH
-  extraction/diffuse landed, sh_extract.rt),
+  extraction/diffuse landed, sh_extract.rt;
+  irradiance volume grid bake landed,
+  volume_bake.rt),
   sunlight extraction, irradiance atlas composition,
-  volume/surfel bake passes
+  surfel bake passes
   (LightEval/RayBuild/LightPropagate/IrradianceCapture/
   IrradianceOffset/Bounds), viewport display passes.
   (Two-probe influence select + per-probe box

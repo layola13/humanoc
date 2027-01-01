@@ -159,6 +159,27 @@ let () =
        (value "sheen_e_avg_r05") (value "sheen_coup_white_r05")
        (value "sheen_furnace_head_r05")
        (value "sheen_furnace_head_r1"));
+  (* Coat underside coupling (coat.rt): sr pins,
+     white coupling = 1/(1-sr), white/white furnace
+     head-on near 1 rough + smooth (attenuation-only
+     baseline rough-1 head was 0.956 class) *)
+  check "coat coupling sr/white/furnace"
+    (near (value "coat_sr_r0") 0.0864 0.002
+     && near (value "coat_sr_r1") 0.0465 0.002
+     && near (value "coat_coup_white_r1")
+          (1. /. (1. -. value "coat_sr_r1")) 0.002
+     && value "coat_furnace_head_r1" > 0.97
+     && value "coat_furnace_head_r1" <= 1.02
+     && value "coat_furnace_head_r025" > 0.97
+     && value "coat_furnace_head_r025" <= 1.02
+     && value "coat_rough_albedo_head" > 0.97
+     && value "coat_rough_albedo_head" <= 1.02)
+    (Printf.sprintf "sr %.4f/%.4f coup %.4f furnace %.4f/%.4f rough %.4f"
+       (value "coat_sr_r0") (value "coat_sr_r1")
+       (value "coat_coup_white_r1")
+       (value "coat_furnace_head_r1")
+       (value "coat_furnace_head_r025")
+       (value "coat_rough_albedo_head"));
   (* LUT texture binding: 17x18 RGBA8 texels carrying
      sheen/coat (rows 0..8) and GGX env A/B (rows
      9..17) as 16-bit fixed-point pairs; decoded

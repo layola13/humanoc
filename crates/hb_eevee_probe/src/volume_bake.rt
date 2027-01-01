@@ -1,0 +1,386 @@
+// Irradiance volume bake (eevee line 4, volume
+// round): diagnosis first, reflect not trimmed.
+// Baseline (546ff0a6 sidecar, reproduced capture
+// stats identical): reflect+bloom floor zone byte
+// lum 41.31 vs bob traced 39.59, planar +17.90,
+// env +5.12, interaction +4.08; bands x0-150
+// +12.6, x150-300 +8.4, centre x300-450 -14.2,
+// x450-600 -2.5, x600-854 +3.3; right-mid halo
+// -12.8. Env diffuse was a two-probe influence
+// blend of L0+L1 SH (sh_extract): two captured
+// points cannot represent the spatial irradiance
+// field -- the left floor reads the same diffuse
+// env as the centre body-mirror band and the
+// right floor, while the captured probes already
+// differ (E/pi up 0.0478 vs 0.0617). Volume bake
+// was the registered blocked item carrying
+// exactly this spatial term.
+//
+// Landed form (own formulation, Eevee GPL/BSL
+// nothing copied): a 3x2x2 irradiance grid over
+// the welcome stage; every node is a true scene
+// cubemap capture (welcome_volume.rt, env off in
+// the faces, single bounce, no feedback) projected
+// to L0+L1 SH by sh_extract::extract_sh, and
+// shDiffuse(point, normal) trilinearly blends the
+// node coefficients (tent weights, clamped local
+// coordinate, volume::trilinear_weights form)
+// before the same E/pi evaluation and
+// SH_DIFFUSE_GAIN share as the two-probe form.
+// Sphere probes keep specular select/parallax;
+// the volume carries diffuse only, the Eevee
+// division of labour. Env-off factorial arm stays
+// exactly zero through the ENV_ON gate in the
+// raster shader. Bob traced sole acceptance;
+// frames build/ only.
+
+use crate::sh_extract::{
+    sh_irradiance_over_pi, ShCoeffs, SH_DIFFUSE_GAIN,
+    SH_ZERO,
+};
+use crate::sphere::{SH_L0, SH_L1};
+use crate::types::{clamp, vec3, Vec3};
+
+/// Grid dimensions (x, y, z) and node count. 3
+/// across x resolves teal-centre-warm; 2 deep /
+/// 2 high resolves foreground-floor vs body band.
+pub const VOLUME_DIMS: (usize, usize, usize) = (3, 2, 2);
+pub const VOLUME_NODES: usize = 12;
+/// Node bounds in world units: x spans panel to
+/// panel, y camera-side floor to body front
+/// (body surface y=-0.5, nodes stay clear), z
+/// floor band to body top.
+pub const VOLUME_MIN: [f64; 3] = [-1.8, -1.9, 0.3];
+pub const VOLUME_MAX: [f64; 3] = [1.8, -0.9, 0.9];
+/// Cubemap face extent per node capture: SH
+/// L0+L1 is low-frequency, 48^2 texels per face
+/// oversamples it while keeping the 72-face bake
+/// inside the SwiftShader budget.
+pub const VOLUME_FACE_EXTENT: usize = 48;
+
+/// Node world position, index x + 3*(y + 2*z).
+/// Loud None out of range.
+pub fn volume_node_pos(index: usize) -> Option<[f64; 3]> {
+    if index >= VOLUME_NODES {
+        return None;
+    }
+    let ix = index % VOLUME_DIMS.0;
+    let iy = (index / VOLUME_DIMS.0) % VOLUME_DIMS.1;
+    let iz = index / (VOLUME_DIMS.0 * VOLUME_DIMS.1);
+    let axis = |i: usize, dim: usize, a: usize| {
+        VOLUME_MIN[a]
+            + (VOLUME_MAX[a] - VOLUME_MIN[a])
+                * i as f64
+                / (dim - 1) as f64
+    };
+    Some([
+        axis(ix, VOLUME_DIMS.0, 0),
+        axis(iy, VOLUME_DIMS.1, 1),
+        axis(iz, VOLUME_DIMS.2, 2),
+    ])
+}
+
+/// Grid-local coordinate of a world point, clamped
+/// to the node lattice (outside points read the
+/// border nodes, never extrapolate).
+pub fn volume_local(pos: Vec3) -> Vec3 {
+    let axis = |v: f64, a: usize, dim: usize| {
+        let t = (v - VOLUME_MIN[a])
+            / (VOLUME_MAX[a] - VOLUME_MIN[a]);
+        clamp(t, 0.0, 1.0) * (dim - 1) as f64
+    };
+    vec3(
+        axis(pos.x, 0, VOLUME_DIMS.0),
+        axis(pos.y, 1, VOLUME_DIMS.1),
+        axis(pos.z, 2, VOLUME_DIMS.2),
+    )
+}
+
+/// Tent (trilinear) weight of node `index` at a
+/// grid-local coordinate: product of per-axis
+/// max(0, 1-|local-node|); weights over all nodes
+/// sum to exactly 1 on the clamped lattice.
+pub fn volume_node_weight(
+    index: usize,
+    local: Vec3,
+) -> f64 {
+    if index >= VOLUME_NODES {
+        return 0.0;
+    }
+    let ix = (index % VOLUME_DIMS.0) as f64;
+    let iy = ((index / VOLUME_DIMS.0)
+        % VOLUME_DIMS.1) as f64;
+    let iz = (index
+        / (VOLUME_DIMS.0 * VOLUME_DIMS.1)) as f64;
+    let tent = |v: f64, n: f64| {
+        (1.0 - (v - n).abs()).max(0.0)
+    };
+    tent(local.x, ix) * tent(local.y, iy)
+        * tent(local.z, iz)
+}
+
+/// Trilinearly blended SH coefficients at a world
+/// point. Loud None on a wrong node count or a
+/// non-finite point -- never a partial grid.
+pub fn sample_volume_sh(
+    nodes: &[ShCoeffs],
+    pos: Vec3,
+) -> Option<ShCoeffs> {
+    if nodes.len() != VOLUME_NODES || !pos.is_finite() {
+        return None;
+    }
+    let local = volume_local(pos);
+    let mut out = SH_ZERO;
+    let mut i = 0usize;
+    while i < VOLUME_NODES {
+        let w = volume_node_weight(i, local);
+        if w > 0.0 {
+            let mut k = 0usize;
+            while k < 4 {
+                out[k] = out[k].add_scaled(nodes[i][k], w);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// CPU mirror of the GLSL shDiffuse: blended
+/// E/pi at the normal x SH_DIFFUSE_GAIN.
+pub fn volume_diffuse(
+    nodes: &[ShCoeffs],
+    pos: Vec3,
+    normal: Vec3,
+) -> Option<Vec3> {
+    let coeffs = sample_volume_sh(nodes, pos)?;
+    let e = sh_irradiance_over_pi(coeffs, normal)?;
+    Some(e.mul_scalar(SH_DIFFUSE_GAIN))
+}
+
+/// GLSL single source: node coefficient constants
+/// + shDiffuse(point, normal) with the same tent
+/// weights unrolled (no dynamic indexing -- that
+/// segfaulted SwiftShader in this crate before).
+/// Wrong node count yields an exactly-zero
+/// shDiffuse, never a partial grid; the welcome
+/// gate asserts the count before this is built.
+pub fn volume_diffuse_glsl(nodes: &[ShCoeffs]) -> String {
+    let mut s = String::new();
+    if nodes.len() != VOLUME_NODES {
+        s.push_str(
+            "vec3 shDiffuse(vec3 p, vec3 n) {\n\
+             return vec3(0.0, 0.0, 0.0);\n}\n",
+        );
+        return s;
+    }
+    let mut i = 0usize;
+    while i < VOLUME_NODES {
+        let mut k = 0usize;
+        while k < 4 {
+            s.push_str(
+                format!(
+                    "const vec3 VOL{}_{} = \
+                     vec3({:.6}, {:.6}, {:.6});\n",
+                    i, k, nodes[i][k].x, nodes[i][k].y,
+                    nodes[i][k].z
+                )
+                .as_str(),
+            );
+            k += 1;
+        }
+        i += 1;
+    }
+    s.push_str(
+        format!(
+            "vec3 shDiffuse(vec3 p, vec3 n) {{\n\
+             vec3 nn = normalize(n);\n\
+             vec3 local = vec3(\n\
+             clamp((p.x - ({:.6})) / {:.6}, 0.0, 1.0)\n\
+             * {:.1},\n\
+             clamp((p.y - ({:.6})) / {:.6}, 0.0, 1.0)\n\
+             * {:.1},\n\
+             clamp((p.z - ({:.6})) / {:.6}, 0.0, 1.0)\n\
+             * {:.1});\n\
+             vec3 e = vec3(0.0, 0.0, 0.0);\n",
+            VOLUME_MIN[0],
+            VOLUME_MAX[0] - VOLUME_MIN[0],
+            (VOLUME_DIMS.0 - 1) as f64,
+            VOLUME_MIN[1],
+            VOLUME_MAX[1] - VOLUME_MIN[1],
+            (VOLUME_DIMS.1 - 1) as f64,
+            VOLUME_MIN[2],
+            VOLUME_MAX[2] - VOLUME_MIN[2],
+            (VOLUME_DIMS.2 - 1) as f64,
+        )
+        .as_str(),
+    );
+    i = 0;
+    while i < VOLUME_NODES {
+        let ix = i % VOLUME_DIMS.0;
+        let iy = (i / VOLUME_DIMS.0) % VOLUME_DIMS.1;
+        let iz = i / (VOLUME_DIMS.0 * VOLUME_DIMS.1);
+        s.push_str(
+            format!(
+                "{{ float w = max(0.0, 1.0 - abs(\n\
+                 local.x - {:.1})) * max(0.0, 1.0\n\
+                 - abs(local.y - {:.1})) * max(0.0,\n\
+                 1.0 - abs(local.z - {:.1}));\n\
+                 e += w * (VOL{}_0 * {:.6}\n\
+                 + {:.6} * (VOL{}_1 * nn.y\n\
+                 + VOL{}_2 * nn.z\n\
+                 + VOL{}_3 * nn.x)); }}\n",
+                ix as f64,
+                iy as f64,
+                iz as f64,
+                i,
+                SH_L0,
+                (2.0 / 3.0) * SH_L1,
+                i,
+                i,
+                i,
+            )
+            .as_str(),
+        );
+        i += 1;
+    }
+    s.push_str(
+        format!(
+            "return max(e, vec3(0.0, 0.0, 0.0))\n\
+             * {:.6};\n}}\n",
+            SH_DIFFUSE_GAIN
+        )
+        .as_str(),
+    );
+    s
+}
+
+/// CPU selftest: lattice geometry, weight
+/// partition of unity, constant-grid invariance,
+/// spatial gradient direction, border clamp,
+/// loud bad input, GLSL carries every node. A
+/// collapsed grid (all nodes one point) or a
+/// two-probe influence blend trips the gradient
+/// arm; a missing node trips the loud arm.
+pub fn selftest_volume_bake() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Lattice corners/centre exact, out of range
+    // loud.
+    let lo = volume_node_pos(0).ok_or("volume node 0")?;
+    let hi = volume_node_pos(VOLUME_NODES - 1)
+        .ok_or("volume node last")?;
+    let mid = volume_node_pos(1).ok_or("volume node 1")?;
+    if lo != VOLUME_MIN
+        || (hi[0] - VOLUME_MAX[0]).abs() > 1e-12
+        || (hi[1] - VOLUME_MAX[1]).abs() > 1e-12
+        || (hi[2] - VOLUME_MAX[2]).abs() > 1e-12
+        || mid[0].abs() > 1e-12
+        || volume_node_pos(VOLUME_NODES).is_some()
+    {
+        return Err("volume lattice");
+    }
+    n += 1;
+    // Weights partition unity on and off lattice.
+    let probes = [
+        vec3(0.0, -1.4, 0.6),
+        vec3(-1.8, -1.9, 0.3),
+        vec3(5.0, 5.0, 5.0),
+        vec3(0.37, -1.11, 0.83),
+    ];
+    let mut pi = 0usize;
+    while pi < probes.len() {
+        let local = volume_local(probes[pi]);
+        let mut sum = 0.0f64;
+        let mut i = 0usize;
+        while i < VOLUME_NODES {
+            sum += volume_node_weight(i, local);
+            i += 1;
+        }
+        if (sum - 1.0).abs() > 1e-12 {
+            return Err("volume weight partition");
+        }
+        pi += 1;
+    }
+    n += 1;
+    // Constant grid: diffuse is the constant
+    // environment E/pi x gain at every point.
+    let l = vec3(0.3, 0.5, 0.7);
+    let const_node: ShCoeffs = [
+        l.mul_scalar(1.0 / SH_L0),
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    ];
+    // E/pi for c0 = L/Y0 is L (sh_extract energy
+    // form), so diffuse = L x gain exactly.
+    let grid: Vec<ShCoeffs> =
+        vec![const_node; VOLUME_NODES];
+    let d = volume_diffuse(
+        &grid,
+        vec3(0.4, -1.2, 0.5),
+        vec3(0.0, 0.0, 1.0),
+    )
+    .ok_or("volume const diffuse")?;
+    if !d.equals_approx(
+        l.mul_scalar(SH_DIFFUSE_GAIN),
+        1e-9,
+    ) {
+        return Err("volume constant invariance");
+    }
+    n += 1;
+    // Spatial gradient: node L0 rising with x
+    // reads monotone diffuse left -> centre ->
+    // right, and outside clamps to the border.
+    let mut grad: Vec<ShCoeffs> = Vec::new();
+    let mut i = 0usize;
+    while i < VOLUME_NODES {
+        let pos = volume_node_pos(i).ok_or("volume grad")?;
+        let v = 0.1 + 0.1 * (pos[0] + 1.8);
+        grad.push([
+            vec3(v / SH_L0, v / SH_L0, v / SH_L0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ]);
+        i += 1;
+    }
+    let up = vec3(0.0, 0.0, 1.0);
+    let dl = volume_diffuse(&grad, vec3(-1.8, -1.4, 0.6), up)
+        .ok_or("volume grad left")?;
+    let dc = volume_diffuse(&grad, vec3(0.0, -1.4, 0.6), up)
+        .ok_or("volume grad centre")?;
+    let dr = volume_diffuse(&grad, vec3(1.8, -1.4, 0.6), up)
+        .ok_or("volume grad right")?;
+    let dout = volume_diffuse(&grad, vec3(9.0, -1.4, 0.6), up)
+        .ok_or("volume grad outside")?;
+    if !(dl.x < dc.x && dc.x < dr.x)
+        || (dout.x - dr.x).abs() > 1e-12
+        || (dc.x - (dl.x + dr.x) * 0.5).abs() > 1e-9
+    {
+        return Err("volume spatial gradient");
+    }
+    n += 1;
+    // Loud bad input + GLSL completeness.
+    let short: Vec<ShCoeffs> = vec![const_node; 3];
+    if sample_volume_sh(&short, vec3(0.0, 0.0, 0.0))
+        .is_some()
+        || sample_volume_sh(
+            &grid,
+            vec3(f64::NAN, 0.0, 0.0),
+        )
+        .is_some()
+        || !volume_diffuse_glsl(&short)
+            .contains("vec3(0.0, 0.0, 0.0)")
+    {
+        return Err("volume loud bad input");
+    }
+    let glsl = volume_diffuse_glsl(&grid);
+    if !glsl.contains("shDiffuse")
+        || !glsl.contains("VOL0_0")
+        || !glsl.contains("VOL11_3")
+    {
+        return Err("volume glsl nodes");
+    }
+    n += 1;
+    Ok(n)
+}

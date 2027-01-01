@@ -1,0 +1,202 @@
+// Irradiance volume grid capture (eevee line 4,
+// volume round): bake the 3x2x2 node grid of
+// hb_eevee_probe::volume_bake by rasterising the
+// true GLB welcome scene from every node into six
+// 90-degree faces (48x48, env off in the faces so
+// the diffuse term never feeds back into its own
+// bake, single bounce) and projecting each node
+// to L0+L1 SH (sh_extract). The main / planar
+// capture frames then read env diffuse from the
+// trilinear volume (volume_bake GLSL) instead of
+// the two-probe influence blend; sphere probes
+// keep specular select/parallax. Own GLSL via
+// hb_pc_spirv, SwiftShader software Vulkan draw +
+// readback; bob traced welcome sole acceptance,
+// frames build/ only. Mechanism/diagnosis:
+// volume_bake.rt header + docs/EEVEE_PROBE_EXEC.md.
+
+use hb_eevee_probe::cubemap::face_basis;
+use hb_eevee_probe::types::{vec3, Vec3};
+use hb_eevee_probe::volume_bake::{
+    volume_node_pos, VOLUME_FACE_EXTENT, VOLUME_NODES,
+};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::sys::*;
+
+use crate::gpu_pass::create_hdr_image;
+use crate::welcome_chain::{
+    lower_module, run_raster_frame_sized, Chain,
+};
+use crate::welcome_exec::WelcomeStats;
+use crate::welcome_shaders;
+use crate::welcome_shaders::WelcomeParams;
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// Bake all grid nodes. Gates: every node extracts
+/// real directional irradiance (E/pi up above a
+/// floor, down non-negative) and the node field
+/// really varies in space (up-irradiance spread
+/// across nodes) -- a collapsed or constant bake
+/// fails loud instead of silently degrading to
+/// the old two-probe form. Fills the volume stats
+/// fields; returns node coefficients in
+/// volume_bake index order.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn capture_volume_grid(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    params: &WelcomeParams,
+    dummy_atlas_view: VkHandle,
+    main_vb: VkHandle,
+    main_vc: u32,
+    stats: &mut WelcomeStats,
+) -> Result<
+    Vec<hb_eevee_probe::sh_extract::ShCoeffs>,
+    ProbeOutcome,
+> {
+    let device = dev.device;
+    let type_flags = &dev.type_flags[..];
+    let extent = VOLUME_FACE_EXTENT;
+    let bg =
+        welcome_shaders::background_cube_glsl(params, 1.0);
+    let mut nodes: Vec<
+        hb_eevee_probe::sh_extract::ShCoeffs,
+    > = Vec::new();
+    let mut up_min = f64::INFINITY;
+    let mut up_max = 0.0f64;
+    let mut node = 0usize;
+    while node < VOLUME_NODES {
+        let pos = match volume_node_pos(node) {
+            Some(p) => p,
+            None => {
+                return Err(ProbeOutcome::Err(format!(
+                    "welcome probe volume node {} \
+                     out of lattice",
+                    node
+                )));
+            }
+        };
+        let mut cube_params = params.clone();
+        cube_params.fov_deg = 90.0;
+        cube_params.cam = pos;
+        let frag = welcome_shaders::raster_fragment_glsl(
+            &cube_params, pos, 1.0, false, false, false,
+            false, 1.0, 1.0, true, true, 0.0, 1.0,
+            hb_eevee_probe::sh_extract::sh_diffuse_glsl(
+                hb_eevee_probe::sh_extract::SH_ZERO,
+                hb_eevee_probe::sh_extract::SH_ZERO,
+                true,
+            )
+            .as_str(),
+        );
+        let mut faces: Vec<Vec<Vec3>> = Vec::new();
+        let mut face = 0usize;
+        while face < 6 {
+            let (r, u, f) = face_basis(face);
+            let vs = lower_module(
+                chain, device, "welcome-volume-vs",
+                hb_pc_spirv::ShaderStage::Vertex,
+                welcome_shaders::raster_vertex_basis_glsl(
+                    &cube_params,
+                    pos,
+                    [r.x, r.y, r.z],
+                    [u.x, u.y, u.z],
+                    [f.x, f.y, f.z],
+                )
+                .as_str(),
+                stats,
+            )?;
+            let img = create_hdr_image(
+                device, type_flags, extent as u32,
+                extent as u32, 1,
+                "welcome probe volume face",
+            )?;
+            let image = img.image;
+            let view = img.mip_views[0];
+            chain.images.push(img);
+            faces.push(run_raster_frame_sized(
+                chain, dev, vertex, vs, rp_sampled,
+                rp_color, rb_buffer, rb_memory,
+                "welcome-volume-face", bg.as_str(),
+                frag.as_str(),
+                &[dummy_atlas_view, dummy_atlas_view],
+                image, view, main_vb, main_vc, extent,
+                extent, stats,
+            )?);
+            face += 1;
+        }
+        let sh = match hb_eevee_probe::sh_extract::extract_sh(
+            &faces, extent,
+        ) {
+            Some(c) => c,
+            None => {
+                return Err(ProbeOutcome::Err(format!(
+                    "welcome probe volume node {} SH \
+                     extraction failed",
+                    node
+                )));
+            }
+        };
+        let up = hb_eevee_probe::sh_extract::sh_irradiance_over_pi(
+            sh,
+            vec3(0.0, 0.0, 1.0),
+        );
+        let down =
+            hb_eevee_probe::sh_extract::sh_irradiance_over_pi(
+                sh,
+                vec3(0.0, 0.0, -1.0),
+            );
+        let (up_lum, down_lum) = match (up, down) {
+            (Some(a), Some(b)) => (lum(a), lum(b)),
+            _ => (-1.0, -1.0),
+        };
+        println!(
+            "gpu: welcome volume node {} at \
+             [{:.2}, {:.2}, {:.2}] E/pi up {:.4} \
+             down {:.4}",
+            node, pos[0], pos[1], pos[2], up_lum,
+            down_lum
+        );
+        if up_lum <= 0.003 || down_lum < 0.0 {
+            return Err(ProbeOutcome::Err(format!(
+                "welcome probe volume node {} \
+                 irradiance weak: up {} down {}",
+                node, up_lum, down_lum
+            )));
+        }
+        up_min = up_min.min(up_lum);
+        up_max = up_max.max(up_lum);
+        nodes.push(sh);
+        node += 1;
+    }
+    stats.volume_nodes = nodes.len();
+    stats.volume_up_min = up_min;
+    stats.volume_up_max = up_max;
+    stats.volume_up_spread = up_max - up_min;
+    println!(
+        "gpu: welcome volume bake {} nodes E/pi up \
+         min {:.4} max {:.4} spread {:.4}",
+        stats.volume_nodes, up_min, up_max,
+        stats.volume_up_spread
+    );
+    if nodes.len() != VOLUME_NODES
+        || stats.volume_up_spread <= 0.005
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe volume bake spatial \
+             variation missing: nodes {} spread {}",
+            nodes.len(),
+            stats.volume_up_spread
+        )));
+    }
+    stats.checks += 1;
+    Ok(nodes)
+}

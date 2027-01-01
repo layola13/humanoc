@@ -1110,3 +1110,64 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   mix-to-SH specular/volume bake blocked、
   真 GPU 未验。帧只落 build/，bob traced
   唯一验收。深夜本地 commit 不 push。
+
+## Irradiance volume grid bake 真机制（线4，2027-01-02 本地实测）
+- 诊断：同树基线精确复现（第三跑；前两跑
+  SwiftShader 在 8 线内存压力下 segfault，位置
+  不定，登记）selftest 142、welcome 21、
+  reflect+bloom zone 41.31 vs bob traced 39.59、
+  planar +17.90、env +5.12、interaction +4.08；
+  地板带 x0-150 +12.6、x150-300 +8.4、中心
+  x300-450 -14.2、x450-600 -2.5、x600-854 +3.3
+  byte lum，right-mid halo -12.8。env diffuse
+  此前是双探针 influence 混合的 L0+L1 SH
+  （sh_extract）：两个捕获点代表不了空间
+  irradiance 场，左地板/中心镜像带/右地板读
+  同一 diffuse env，而双探针 E/pi up 已差
+  0.0478 vs 0.0617。volume bake 为登记 blocked
+  项，正承载此空间项。未削 reflect、未抬曝光。
+- 落地 `src/volume_bake.rt`（CPU 参考+GLSL
+  单源）+ `src/welcome_volume.rt`（真捕获）：
+  3x2x2 irradiance grid 覆盖 welcome 舞台
+  （x[-1.8,1.8] y[-1.9,-0.9] z[0.3,0.9]），
+  每节点真场景 cubemap 六面 48²（env off 入面、
+  单次反弹无反馈）投影 L0+L1 SH
+  （sh_extract::extract_sh），shDiffuse 三线性
+  tent 权重混合节点系数（clamp local、无动态
+  索引展开）后同一 E/pi x SH_DIFFUSE_GAIN。
+  sphere probe 保留 specular select/parallax，
+  volume 只承载 diffuse。GPL/BSL 未抄。
+  节点 E/pi up 实测 min 0.0412（角落）max
+  0.0881（中心前低节点）spread 0.0469，空间
+  场真实；gate spread>0.005，塌缩/常数 bake
+  loud 失败。select-off twin 此后只隔离
+  specular select（SH 不再塌回探针1），
+  delta abs_mean 0.000131->0.000106。
+- 实测（SwiftShader 软件 Vulkan 非真 GPU
+  854x480）：reflect+bloom zone 41.31->41.38
+  vs bob 39.59（+0.07 小回退如实登记：diffuse
+  项量级小，收益是空间机制出清非均值）、on
+  40.72->40.79、planar-off 22.82->22.96、
+  env-off 35.60 与 both-off 21.79 逐字不变
+  （volume 被 env 双生隔离）、planar
+  +17.90->+17.83、env +5.12->+5.19、
+  interaction +4.08->+4.01、p999 gap +41.9
+  持平，reflect 肉眼可见（并排目检 panel
+  streak + body 镜像）、planar-off 无
+  （bloom-planar-off p999 102.0 vs on 155.7）；
+  地板带中心 -14.2->-14.1，其余带不变
+  （+12.6/+8.4/-2.4/+3.3）。selftest
+  142->147、welcome checks 21->22、gpu_probe
+  6 全绿。代价登记：72 面捕获使 welcome
+  shader lowering 86->305 次（无 module
+  cache），运行时约 4x，cache 待后轮。
+- 负向探针：权重改均匀 1/12 自测挂
+  （volume spatial gradient）；坏 ICD exit 3
+  loud BLOCKED、帧 mtime 不变。
+- 残余：centre -14.1（panel 场景版本 skew）、
+  左 streak +12.6/x150-300 +8.4、right-mid
+  halo -12.8、surfel bake/mix-to-SH specular/
+  sunlight extraction blocked、volume 无
+  visibility/offset 修正、真 GPU 未验。帧只落
+  build/，bob traced 唯一验收。深夜本地
+  commit 不 push。

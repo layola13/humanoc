@@ -1319,3 +1319,66 @@ coat E_ss=0.0123、E_total=0.0446。bob traced 仍唯一
   （他线面）；thin/stack 直射瓣仍精确形（ea96ab73
   direct BTDF ms 已落）；真显卡未验（SwiftShader
   软件 Vulkan）。
+
+## clearcoat underside return series（coat/diffuse 互反射，SwiftShader）
+
+上一节残余「coat/下层互反射耦合未建模、粗糙 coat 白底
+反照率 0.953/0.956 低于炉温」本节攻掉（sheen underside
+series 已落 sheen.rt，coat 是其界面孪生）。诊断：直射
+衰减 (1-w·E_total(NoL))(1-w·E_total(NoV)) 之下，白
+diffuse（specular 0）+ 全 coat 方向反照率积分 =
+E_total(mu_v)+(1-E_total(mu_v))(1-sr)，因 E_total 的
+半球平均恰为 sr（E_avg=sr·(A_avg+B_avg) 且
+A_avg+B_avg+D_avg=1）；rough 1 正入射 0.956 量级
+（实测 rough coat over white rim 0.9526/head 0.9562，
+含 base specular），而同栈 env 嵌套 share 形炉温恰 1
+——两路能量差 ~4.4%，白/白栈无吸收，diffuse 光在 coat
+下表面被散回的份额被丢弃。bob traced 仍唯一验收；
+帧只进 `build/`，不进 preview/台账。GPL 一行不抄。
+
+- 形态（`coat.rt`）：`clearcoat_sr(roughness)` =
+  interface_ms_avg 在 F0=0.04/ceiling=1 的逸出分流
+  （smooth 0.0864、rough 1 0.0465，外角测度下的有效
+  下表面回光份额，非内 Fresnel 半球平均，不冒充）；
+  `clearcoat_coupling(rho_eff,w,rough)` =
+  1/(1-rho_eff·w·sr) 逐通道几何级数，只挂 coat 下
+  diffuse 瓣，四面接通 bxdf eval / mirror ON 路径 /
+  glsl / frame GLSL（lut_glsl 拼接 clearcoat_coupling
+  twin，w=0 早退恰 1）。白 rho=w=1 diffuse 积分
+  (1-sr)/(1-sr)=1，栈反照率恰 1；w=0/rho=0 恰 1。
+- 量化（2027-01-02 本机 SwiftShader 软件 Vulkan，非真
+  GPU；基线先复现 selftest 137、probe 全绿、coat
+  rough 0.9526/0.9562）：sr 0.086425/0.046536、白
+  coupling rough1 **1.048808**；白/白炉温 head rough1
+  **1.000112**、rough0.25 **1.000078**（smooth 窄瓣
+  方向求积漏采，解析恒等式 E+(1-E)(1-sr)·coupling=1
+  钉住）；rough coat over white rim 0.9526→**0.9892**、
+  head 0.9562→**0.9988**（残差为 base specular 瓣无
+  回光级数，见残余）；ball centre 0.3558→0.3628、
+  disc 0.3142→0.3187；welcome 五比值 body
+  0.903→**0.911**（向 bob 靠，body coat 0.6/rough
+  0.1 的 diffuse 回光，未靠 gain 追）、floor 1.131 /
+  backdrop 1.072 / softbox_l 0.899 / logo 0.960 不变，
+  pin 全过。SPIR-V frag 11059 / frame 14825 / hdr
+  14741（coat coupling GLSL 本体，frag cap
+  11000→11500 按实测，仍低于 const-array 与 19k
+  abort）。
+- 验证：selftest 137→**139**（coat +2：sr pin/单调/
+  coupling 恒等/饱和/通道序，白/灰闭式/黑=E_total
+  炉温 oracle + smooth 解析恒等，GLSL
+  clearcoat_coupling 在场）；CPU probe 72 ok 全绿；
+  gpu_probe 81 ok 全绿，readback bad_pixels 0（welcome body
+  mean_err 0.3200、floor 0.3188，max 1）；坏 ICD
+  直跑二进制超时（并发负载）、帧 mtime 不变，未冒称
+  BLOCKED。关通道负向：w=0/rho=0 coupling 恰 1
+  （coat_off 臂 disc 不变），能量守恒白炉如上。
+
+### 残余（loud 登记，不假修）
+
+- coat 下 specular/sheen 瓣无回光级数（出射非
+  diffuse）：白电介质栈仍差一个 specular 份额到炉温
+  （rough coat rim 0.989/head 0.999 即此界）。
+- sr 是半球平均逸出假设，非 Heitz heightfield 随机
+  游走；env 嵌套 rho<1 仍 share 形非级数形。
+- 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。

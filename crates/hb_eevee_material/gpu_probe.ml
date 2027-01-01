@@ -330,13 +330,15 @@ let () =
      split (env_glsl.rt avg-shared forms) measured
      frag 10528 / frame 14351 / HDR 14267 before
      wrapper removal, caps raised to
-     11000/15000/15000 -- still under the
+     11000/15000/15000; coat underside coupling
+     GLSL measured frag 11059 / frame 14825 /
+     HDR 14741, frag cap 11500 -- still under the
      const-array sizes and the 19k SwiftShader
      abort, const-array regression still trips *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
      && value "gpu_lut_texel_bytes" = 1224.
-     && value "spirv_fragment_words" < 11000.
+     && value "spirv_fragment_words" < 11500.
      && value "spirv_frame_fragment_words" < 15000.
      && value "spirv_frame_hdr_fragment_words" < 15000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
