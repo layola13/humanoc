@@ -896,6 +896,44 @@ velocity-warped 非渲染器重渲多帧；scene-
 linear HDR 仍 analytic 重建标注；真 GPU
 帧率未验。帧只进 build/，bob traced 唯一验收。
 
+## DOF polygon blades GPU 真执行（线6）
+
+诊断：blades 此前 CPU-only（exec_dof scatter
+polygon sprite），GPU scatter 恒圆形、gpu_run 只
+登记不执行；且 blades∈(0,3)/负数在 CPU validate
+静默落回圆形（假装 circular）。基线复现：
+selftest 237、GPU 183/183 draws 341、dof
+gpu-vs-cpu mae 0.000090 max 0.001070、welcome
+bloom glow 0.015476。
+
+落地：DOF GLSL 加 polyRadius/inBokeh 与 CPU
+in_bokeh 同形（cos(pi/sides)/cos(theta-side*
+floor((sides*theta+pi)/2pi))，theta=atan2(dy,dx)
+-rotation 归一 [0,2pi)，gather 形测 deposit 偏移
+(-dx,-dy)，disk count 同 polygon 偏移归一、能量
+守恒）；uniform u.b.w=blades、u.c.x=rotation，
+blades=0（chain/welcome 声明 profile）精确旧圆形
+形、welcome/chain 数字不变。CPU validate 收紧：
+blades 须 0 或 >=3，否则 loud（负向探针 CPU+GPU
+臂）。Eevee GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU）：
+blades=6 rotation=0.3 同场景 gpu-vs-cpu mae
+0.000090 max 0.001320（圆形臂 mae/max 不变），
+shape_mae_vs_circular 0.001292（形状真变），
+scatter energy 58.1178->58.1178 ratio 1.0000
+（非零、守恒），dof spirv 3259w。bloom 非零门
+保留：welcome glow 0.015476 不变、intensity0
+glow 精确 0。selftest 237->241（hexagon 平边切/
+顶点增亮、能量守恒、rotation 移顶点、blades 门
+loud），GPU checks 183->187/187 draws 341->342，
+坏 ICD exit3 BLOCKED 无帧 mtime 不变。残余：DOF
+tile/half-res/hole-fill/slight-focus/jitter 累积/
+bokeh LUT 预计算未做，blades 未接 welcome/chain
+profile（无声明 aperture，不擅自改 film ratio），
+生产方 HDR/float dump、OCIO LUT、真 GPU 帧率
+仍 blocked。帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -910,8 +948,9 @@ linear HDR 仍 analytic 重建标注；真 GPU
   BLOCKED、hb_gpu::sys 无 vkCreateComputePipelines/
   vkCmdDispatch extern——本面 fragment，不绕。
 - DOF：上游 tile dilate/flatten、half-res gather、hole fill、
-  slight-focus 与 jitter 累积、polygon blades（GPU）未做；
-  本面全分辨率单 pass gather+scatter 圆盘。
+  slight-focus 与 jitter 累积未做；polygon blades
+  CPU+GPU 已真执行（上节，未接 welcome/chain
+  profile）；本面全分辨率单 pass gather+scatter。
 - TAA/film：film 像素滤波权重已接（gpu_chain 累积段），
   但上游 overscan/scaling/panoramic 历史、cryptomatte、
   sample table GPU 权重（本面权重 CPU 表 + uniform）未接；
@@ -920,8 +959,8 @@ linear HDR 仍 analytic 重建标注；真 GPU
   temporal/Karis 全链已入 welcome（上节），
   film+TAA 串联双累积非上游单 film 双模式；
   renderer jittered color/velocity prepass 未有；
-  anamorphic bloom 已真执行（上节），残余未接
-  welcome 链 + 垂直 streak 未做。
+  anamorphic bloom 双轴已真执行，残余未接
+  welcome 链（无 profile 声明）。
 - AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
   thickness 启发式未做；本面 cos 可见度近似。
 - GBuffer 已接真 deferred raster（上节），残余：
