@@ -61,7 +61,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，85±5） |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
-| camera-frame/hdr | 4 | 412 | — | 未映射（HDR present 形态有） |
+| camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，84±5） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，86±5） |
 | camera-frame/lens-flare | 4 | 553 | examples/playcanvas_lens_flare | 已建例（下表，线4第10例，83±5） |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
@@ -76,15 +76,16 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 11/20（welcome/car/shafts/anti-aliasing/taa/
+已建例 12/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights/ink-outline/
-auto-exposure/lens-flare/custom-compose-shader），未建 9/20。
+auto-exposure/lens-flare/custom-compose-shader/hdr），
+未建 8/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
 109/ink-outline 23/auto-exposure 25/lens-flare 61/
-custom-compose-shader 64 语义行）；相似度/
+custom-compose-shader 64/hdr 64 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -430,10 +431,46 @@ custom-effect slot，tile8/intensity0.5/LDR 已登记）、
 vignette 参数、CameraControls 输入、env IBL 真
 采样、love transmission blocked。150 帧交 Action。
 
+## hdr（camera-frame/hdr → examples/playcanvas_hdr）
+
+上游：example.mjs+controls.jsx 412 行。humanoc：main.rt
+683 + gen.ml 483 + .humanoc 108 行（线3 第12例，
+2027-01-01；depth-of-field 为线4 第13例在建，不同例）。
+资产真载：apartment.glb（10961112B md5 1340e2e2…，
+CC BY-NC 4.0）+ love.glb（1606996B md5 e34ef9d4…，
+CC BY 4.0）+ helipad-env-atlas.png（225024B md5
+55f5ce77…）+ colors.webp（52272B md5 8a569a8f…）+
+lut-blue.png（5399B md5 ee9b1271…，256x16 cube LUT），
+pinned fetch 不进仓。
+
+映射/残余：apartment scale30 + love pos(-80,30,-20)
+scale130 rotate(0,-90,0) emissiveIntensity 200 粉
+FF00BB，矩阵链烘焙、spec-gloss→PBR、烘焙
+emissiveTexture 原样；51 part 真载（Cube.007_3 壳 +
+7 玻璃面不载，同第11例探针）；host 低机位校准贴
+thumbnail（上游原机位 bob 换算实测被立柱挡）。线3
+真接 hb_pc_*：PcApp 七系统（Render/Camera/Light/
+Script/Screen/Button/Element 上游原样）+ typed
+camera/render/script 行（fov80 far1500、CameraControls
+focus/sceneSize/move/zoom、PerspectiveCorrection）+
+Screen/Element 实体声明（2D colors checker 不渲染，
+UI 排除）+ 五资产登记/ListLoader 停 Loading +
+spec-gloss/transmission classify + LightingParams
+atlas 2048 + CameraFrame HDR/ACES/samples4/bloom0.03
+blurLevel7/colorLUT+vignette aux 声明+链序探针，
+共享 World matched=53、probes=17、Extract 等价
+64 行，bob traced spp8 preview 入 preview/png/
+verify ok 51 parts/1 lights，相似度 84±5 估
+（34/25/25，低于 90 如实）。残余：HDR present/
+colorLUT（lut-blue intensity1.0）/vignette 执行、
+2D checker、PerspectiveCorrection/CameraControls
+输入、env IBL、love transmission blocked。
+150 帧交 Action。
+
 ## 残余
 
-- 9/20 未建；camera-frame 其余例多有形态子面
-  （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
+- 8/20 未建；camera-frame 其余例多有形态子面
+  （SSAO/bloom）但无独立例与对照帧，不计完成。
 - 已建未达 90：anti-aliasing 89±5、volumetric-fog
   86±5、local-lights 82±5；welcome/taa 90 恰线±5
   不硬报达标。fog/local-lights 的 SIMILARITY.md

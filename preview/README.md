@@ -603,3 +603,14 @@ png/playcanvas_custom_compose_shader.png（verify ok
 （35/25/25，低于 90 如实；pixelation compose
 blocked 无圆点、偏亮偏宽）登记 docs/SIMILARITY.md
 非 bevy 节。
+
+PlayCanvas hdr（2027-01-01 线3 第12例）：
+examples/playcanvas_hdr（apartment+love 真 GLB 矩阵链
+烘焙 + spec-gloss→PBR + 粉 neon emissive，colors/
+lut-blue 真资产登记，2D UI 排除），本地 bob
+854×480 traced spp8 单帧入 png/playcanvas_hdr.png
+（verify ok 51 parts/1 lights，Extract 等价 ok
+64 行，traced 注册表 spp8）；150 帧交 Action。
+相似度 84±5（34/25/25，低于 90 如实；HDR/LUT
+执行 blocked、无 checker、偏亮）登记
+docs/SIMILARITY.md 非 bevy 节。

@@ -36,7 +36,8 @@
         playcanvas_volumetric_fog /
         playcanvas_volumetric_fog_local_lights / playcanvas_ink_outline /
         playcanvas_auto_exposure / playcanvas_lens_flare /
-        playcanvas_custom_compose_shader additionally link
+        playcanvas_custom_compose_shader / playcanvas_hdr
+        additionally link
         the seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
         PlayCanvas framework/material/asset/post/renderer
@@ -396,6 +397,7 @@ let () =
     || name = "playcanvas_auto_exposure"
     || name = "playcanvas_lens_flare"
     || name = "playcanvas_custom_compose_shader"
+    || name = "playcanvas_hdr"
   in
   let pc_specs =
     if pc_example then
