@@ -1,0 +1,246 @@
+// Own GLSL for the deferred GPU execution face (eevee
+// branch line 7): GBuffer MRT raster, HiZ seed/downsample,
+// lighting+combine. Written from the pipeline shape and
+// this crate's CPU semantics (exec.rt / gbuffer.rt /
+// combine.rt); no upstream (GPL) shader text copied.
+// Lowered to SPIR-V by hb_pc_spirv's GLSL subset frontend
+// (no glslang on this machine), executed by SwiftShader
+// Vulkan. Fixed 320x180 to match the CPU reference frame
+// pixel for pixel in the readback comparison; focal =
+// 1.1 * height, near 1, far 16 (exec::NEAR_Z/FAR_Z).
+// bob traced remains the sole acceptance truth; these
+// frames enter no preview/ledger.
+
+use hb_pc_spirv::{lower_glsl_subset, ShaderStage};
+
+pub const GPU_W: u32 = 320;
+pub const GPU_H: u32 = 180;
+
+#[derive(Drop)]
+pub struct ShaderWords {
+    pub gbuffer_vs: Vec<u32>,
+    pub gbuffer_fs: Vec<u32>,
+    pub fullscreen_vs: Vec<u32>,
+    pub hiz_seed_fs: Vec<u32>,
+    pub hiz_down_fs: Vec<u32>,
+    pub combine_fs: Vec<u32>,
+}
+
+fn lower(src: &str, stage: ShaderStage, what: &str) -> Result<Vec<u32>, String> {
+    match lower_glsl_subset(src, stage) {
+        Ok(m) => Ok(m.words),
+        Err(e) => Err(format!("glsl lower {}: {}", what, e.message)),
+    }
+}
+
+pub fn lower_all() -> Result<ShaderWords, String> {
+    Ok(ShaderWords {
+        gbuffer_vs: lower(GBUFFER_VS, ShaderStage::Vertex, "gbuffer vs")?,
+        gbuffer_fs: lower(GBUFFER_FS, ShaderStage::Fragment, "gbuffer fs")?,
+        fullscreen_vs: lower(FULLSCREEN_VS, ShaderStage::Vertex, "fullscreen vs")?,
+        hiz_seed_fs: lower(HIZ_SEED_FS, ShaderStage::Fragment, "hiz seed fs")?,
+        hiz_down_fs: lower(HIZ_DOWN_FS, ShaderStage::Fragment, "hiz down fs")?,
+        combine_fs: lower(COMBINE_FS, ShaderStage::Fragment, "combine fs")?,
+    })
+}
+
+// View space in (camera origin, +z forward). clip w = view
+// z, clip z = depth01(z) * z so the D32 attachment and the
+// packed depth channel agree; NDC matches exec::rasterize
+// screen mapping (focal 198, centre 160/90).
+const GBUFFER_VS: &str = "\
+layout(location = 0) in vec3 aPos;\n\
+layout(location = 1) in vec3 aNormal;\n\
+layout(location = 2) in vec3 aAlbedo;\n\
+layout(location = 3) in vec3 aSpec;\n\
+layout(location = 4) in float aRough;\n\
+layout(location = 0) out vec3 vPos;\n\
+layout(location = 1) out vec3 vNormal;\n\
+layout(location = 2) out vec3 vAlbedo;\n\
+layout(location = 3) out vec3 vSpec;\n\
+layout(location = 4) out float vRough;\n\
+void main() {\n\
+    vPos = aPos;\n\
+    vNormal = aNormal;\n\
+    vAlbedo = aAlbedo;\n\
+    vSpec = aSpec;\n\
+    vRough = aRough;\n\
+    float d01 = clamp((aPos.z - 1.0) / 15.0, 0.0, 1.0);\n\
+    gl_Position = vec4(2.0 * 198.0 * aPos.x / 320.0,\n\
+                       -2.0 * 198.0 * aPos.y / 180.0,\n\
+                       d01 * aPos.z, aPos.z);\n\
+}\n";
+
+// MRT: loc0 header/roughness/depth01, loc1 albedo closure
+// colour (shared exponent), loc2 spec closure colour,
+// loc3 octahedral normal. Header raw 33 = bin0 diffuse(1)
+// | bin1 reflection(2) << 4, same bits Header::closure_set
+// produces on CPU; background clears to header 0, depth 1.
+const GBUFFER_FS: &str = "\
+layout(location = 0) in vec3 vPos;\n\
+layout(location = 1) in vec3 vNormal;\n\
+layout(location = 2) in vec3 vAlbedo;\n\
+layout(location = 3) in vec3 vSpec;\n\
+layout(location = 4) in float vRough;\n\
+layout(location = 0) out vec4 oHeader;\n\
+layout(location = 1) out vec4 oAlbedo;\n\
+layout(location = 2) out vec4 oSpec;\n\
+layout(location = 3) out vec4 oNormal;\n\
+vec4 packColor(vec3 c) {\n\
+    float m = max(c.r, max(c.g, c.b));\n\
+    float e = 0.0;\n\
+    if (m > 1.0) { e = 1.0; }\n\
+    if (m > 2.0) { e = 2.0; }\n\
+    if (m > 4.0) { e = 3.0; }\n\
+    return vec4(c / exp2(e), e / 3.0);\n\
+}\n\
+vec2 packNormal(vec3 n) {\n\
+    float manhattan = abs(n.x) + abs(n.y) + abs(n.z);\n\
+    float x = n.x / manhattan;\n\
+    float y = n.y / manhattan;\n\
+    float z = n.z / manhattan;\n\
+    if (z < 0.0) {\n\
+        float fx = (1.0 - abs(y)) * (x >= 0.0 ? 1.0 : -1.0);\n\
+        float fy = (1.0 - abs(x)) * (y >= 0.0 ? 1.0 : -1.0);\n\
+        x = fx;\n\
+        y = fy;\n\
+    }\n\
+    return vec2(x * 0.5 + 0.5, y * 0.5 + 0.5);\n\
+}\n\
+void main() {\n\
+    vec3 n = normalize(vNormal);\n\
+    if (dot(n, vPos) > 0.0) { n = -n; }\n\
+    float rough = round(clamp(vRough, 0.0, 1.0) * 1023.0) / 1023.0;\n\
+    float d01 = clamp((vPos.z - 1.0) / 15.0, 0.0, 1.0);\n\
+    oHeader = vec4(33.0, 0.0, rough, d01);\n\
+    oAlbedo = packColor(vAlbedo);\n\
+    oSpec = packColor(vSpec);\n\
+    oNormal = vec4(packNormal(n), 0.0, 1.0);\n\
+}\n";
+
+const FULLSCREEN_VS: &str = "\
+void main() {\n\
+    vec2 p = gl_VertexID == 0 ? vec2(-1.0, -1.0)\n\
+        : (gl_VertexID == 1 ? vec2(3.0, -1.0) : vec2(-1.0, 3.0));\n\
+    gl_Position = vec4(p, 0.0, 1.0);\n\
+}\n";
+
+// HiZ mip0 seed: depth01 out of the header attachment
+// (background cleared to 1 there, covered pixels carry
+// their packed depth).
+const HIZ_SEED_FS: &str = "\
+layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
+layout(location = 0) out vec4 oDepth;\n\
+void main() {\n\
+    ivec2 p = ivec2(gl_FragCoord.xy);\n\
+    float d = texelFetch(gHeader, p, 0).a;\n\
+    oDepth = vec4(d, 0.0, 0.0, 1.0);\n\
+}\n";
+
+// HiZ downsample: 2x2 max of the parent mip, edge texels
+// clamped (same rule as hiz::build_pyramid). Fragment
+// pass because the hb_pc_spirv frontend has no compute
+// stage yet (registered blocked, docs).
+const HIZ_DOWN_FS: &str = "\
+layout(set = 0, binding = 0) uniform sampler2D hizPrev;\n\
+layout(location = 0) out vec4 oDepth;\n\
+void main() {\n\
+    ivec2 p = ivec2(gl_FragCoord.xy) * 2;\n\
+    ivec2 last = textureSize(hizPrev, 0) - ivec2(1);\n\
+    float a = texelFetch(hizPrev, min(p, last), 0).r;\n\
+    float b = texelFetch(hizPrev, min(p + ivec2(1, 0), last), 0).r;\n\
+    float c = texelFetch(hizPrev, min(p + ivec2(0, 1), last), 0).r;\n\
+    float d = texelFetch(hizPrev, min(p + ivec2(1, 1), last), 0).r;\n\
+    oDepth = vec4(max(max(a, b), max(c, d)), 0.0, 0.0, 1.0);\n\
+}\n";
+
+// Lighting + combine: unpack the GBuffer, rebuild view
+// position from depth01, evaluate the same 3 point lights
+// as exec::lights into bin radiance (bin0 diffuse Lambert,
+// bin1 Blinn-Phong), add hemisphere indirect, and combine
+// with the combine_pixel default order (exit colour per
+// bin, clamp unclamped, scale 1, safe clamp at 0).
+// loc1 carries per-light diffuse contribution sums so the
+// CPU side can recompute light dominance from GPU data.
+// Unknown header bins write magenta, never silently black.
+const COMBINE_FS: &str = "\
+layout(set = 0, binding = 0) uniform sampler2D gHeader;\n\
+layout(set = 0, binding = 1) uniform sampler2D gAlbedo;\n\
+layout(set = 0, binding = 2) uniform sampler2D gSpec;\n\
+layout(set = 0, binding = 3) uniform sampler2D gNormal;\n\
+layout(location = 0) out vec4 oCombined;\n\
+layout(location = 1) out vec4 oContrib;\n\
+vec3 unpackColor(vec4 p) {\n\
+    return p.rgb * exp2(p.a * 3.0);\n\
+}\n\
+vec3 unpackNormal(vec2 p) {\n\
+    float x = p.x * 2.0 - 1.0;\n\
+    float y = p.y * 2.0 - 1.0;\n\
+    vec3 v = vec3(x, y, 1.0 - abs(x) - abs(y));\n\
+    float t = max(-v.z, 0.0);\n\
+    v.x += v.x >= 0.0 ? -t : t;\n\
+    v.y += v.y >= 0.0 ? -t : t;\n\
+    return normalize(v);\n\
+}\n\
+void lightEval(vec3 pos, vec3 n, vec3 view, float shininess,\n\
+               vec3 lightPos, vec3 lightColor, float intensity,\n\
+               inout vec3 diffuseRad, inout vec3 specRad,\n\
+               inout float contrib) {\n\
+    vec3 toL = lightPos - pos;\n\
+    float dist2 = max(dot(toL, toL), 0.05);\n\
+    vec3 ldir = toL / sqrt(dist2);\n\
+    float ndl = max(dot(n, ldir), 0.0);\n\
+    float atten = intensity / dist2;\n\
+    vec3 dif = lightColor * (atten * ndl / 3.14159265);\n\
+    diffuseRad += dif;\n\
+    contrib = dif.r + dif.g + dif.b;\n\
+    vec3 halfVec = normalize(ldir + view);\n\
+    float ndh = max(dot(n, halfVec), 0.0);\n\
+    float sp = atten * pow(ndh, shininess)\n\
+        * (shininess + 2.0) / (2.0 * 3.14159265)\n\
+        * max(ndl, 0.001);\n\
+    specRad += lightColor * sp;\n\
+}\n\
+void main() {\n\
+    ivec2 p = ivec2(gl_FragCoord.xy);\n\
+    vec4 header = texelFetch(gHeader, p, 0);\n\
+    if (header.r < 0.5) {\n\
+        float t = gl_FragCoord.y / 180.0;\n\
+        oCombined = vec4(0.05 + 0.05 * t, 0.07 + 0.06 * t,\n\
+                         0.12 + 0.10 * t, 1.0);\n\
+        oContrib = vec4(0.0);\n\
+        return;\n\
+    }\n\
+    if (abs(header.r - 33.0) > 0.5) {\n\
+        oCombined = vec4(1.0, 0.0, 1.0, 1.0);\n\
+        oContrib = vec4(0.0);\n\
+        return;\n\
+    }\n\
+    vec3 albedo = unpackColor(texelFetch(gAlbedo, p, 0));\n\
+    vec3 spec = unpackColor(texelFetch(gSpec, p, 0));\n\
+    vec3 n = unpackNormal(texelFetch(gNormal, p, 0).rg);\n\
+    float rough = header.b;\n\
+    float z = 1.0 + header.a * 15.0;\n\
+    vec3 pos = vec3((gl_FragCoord.x - 160.0) / 198.0 * z,\n\
+                    -(gl_FragCoord.y - 90.0) / 198.0 * z, z);\n\
+    vec3 view = normalize(-pos);\n\
+    float shininess = 4.0 + 220.0 * (1.0 - rough) * (1.0 - rough);\n\
+    vec3 diffuseRad = vec3(0.0);\n\
+    vec3 specRad = vec3(0.0);\n\
+    float c0 = 0.0;\n\
+    float c1 = 0.0;\n\
+    float c2 = 0.0;\n\
+    lightEval(pos, n, view, shininess, vec3(-3.0, 2.5, 3.0),\n\
+              vec3(1.0, 0.72, 0.45), 26.0, diffuseRad, specRad, c0);\n\
+    lightEval(pos, n, view, shininess, vec3(4.2, 0.4, 3.6),\n\
+              vec3(0.38, 0.58, 1.0), 20.0, diffuseRad, specRad, c1);\n\
+    lightEval(pos, n, view, shininess, vec3(0.0, 4.2, 7.0),\n\
+              vec3(0.95, 0.97, 1.0), 22.0, diffuseRad, specRad, c2);\n\
+    float hemi = 0.05 + 0.05 * (n.y * 0.5 + 0.5);\n\
+    vec3 indirectDiff = vec3(hemi * 0.8, hemi * 0.9, hemi * 1.15);\n\
+    vec3 indirectSpec = vec3(0.025, 0.028, 0.035);\n\
+    vec3 combined = (diffuseRad + indirectDiff) * albedo\n\
+        + (specRad + indirectSpec) * spec;\n\
+    oCombined = vec4(max(combined, vec3(0.0)), 1.0);\n\
+    oContrib = vec4(c0, c1, c2, 1.0);\n\
+}\n";

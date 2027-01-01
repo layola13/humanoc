@@ -1,0 +1,855 @@
+// Vulkan device helpers for the deferred GPU face (eevee
+// branch line 7), on hb_gpu's sys FFI surface + fog_device
+// bring-up (the only extern declarations stay in
+// hb_gpu::sys). Generic MRT/sampler plumbing the fog
+// helpers do not cover: multi-attachment render passes,
+// 5-attribute vertex input, mip views, descriptor sets
+// beyond 4 bindings total across sets, image->buffer
+// readback of named subresources. SwiftShader is a CPU
+// Vulkan implementation: success proves the
+// module/descriptor/pipeline contract and the deferred
+// math, not real-GPU frame rate. bob traced remains the
+// sole acceptance truth.
+
+use hb_gpu::fog_depth::{DescriptorImageInfo, SamplerCreateInfo};
+use hb_gpu::geometry::{
+    DescriptorPoolCreateInfo, DescriptorPoolSize,
+    DescriptorSetAllocateInfo, DescriptorSetLayoutBinding,
+    DescriptorSetLayoutCreateInfo, WriteDescriptorSet,
+};
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::allocate;
+use hb_gpu::scene_setup::{
+    VertexInputAttributeDescription, VertexInputBindingDescription,
+};
+use hb_gpu::sys::*;
+
+pub type GResult<T> = Result<T, ProbeOutcome>;
+
+pub const FORMAT_RGBA16F: u32 = VK_FORMAT_R16G16B16A16_SFLOAT;
+pub const FORMAT_R32F: u32 = VK_FORMAT_R32_SFLOAT;
+pub const FORMAT_D32: u32 = VK_FORMAT_D32_SFLOAT;
+pub const COMPARE_LESS: u32 = 1;
+
+#[derive(Drop, Clone, Copy)]
+pub struct GpuImage {
+    pub image: VkHandle,
+    pub memory: VkHandle,
+    pub view: VkHandle, // whole-image (mip 0..levels) view
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+}
+
+impl GpuImage {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.view != 0 {
+            vkDestroyImageView(device, self.view, std::ptr::null());
+        }
+        if self.image != 0 {
+            vkDestroyImage(device, self.image, std::ptr::null());
+        }
+        if self.memory != 0 {
+            vkFreeMemory(device, self.memory, std::ptr::null());
+        }
+    }
+}
+
+unsafe fn make_view(
+    device: VkHandle,
+    image: VkHandle,
+    format: u32,
+    aspect: u32,
+    base_mip: u32,
+    levels: u32,
+) -> GResult<VkHandle> {
+    let info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: base_mip,
+            level_count: levels,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = vkCreateImageView(device, &info, std::ptr::null(), &mut view);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImageView(deferred gpu)", r));
+    }
+    Ok(view)
+}
+
+pub unsafe fn mip_view(
+    device: VkHandle,
+    img: &GpuImage,
+    mip: u32,
+) -> GResult<VkHandle> {
+    make_view(device, img.image, img.format, VK_IMAGE_ASPECT_COLOR, mip, 1)
+}
+
+pub unsafe fn create_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    format: u32,
+    usage: u32,
+    aspect: u32,
+    width: u32,
+    height: u32,
+    mips: u32,
+    what: &str,
+) -> GResult<GpuImage> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: mips,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(deferred gpu)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = match allocate(
+        device,
+        type_flags,
+        &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL,
+        0,
+        what,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(e);
+        }
+    };
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkBindImageMemory(deferred gpu)", r));
+    }
+    let view = match make_view(device, image, format, aspect, 0, mips) {
+        Ok(v) => v,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            vkFreeMemory(device, memory, std::ptr::null());
+            return Err(e);
+        }
+    };
+    Ok(GpuImage {
+        image,
+        memory,
+        view,
+        format,
+        width,
+        height,
+        mips,
+    })
+}
+
+#[derive(Drop, Clone, Copy)]
+pub struct GpuBuffer {
+    pub buffer: VkHandle,
+    pub memory: VkHandle,
+    pub size: u64,
+}
+
+impl GpuBuffer {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.buffer != 0 {
+            vkDestroyBuffer(device, self.buffer, std::ptr::null());
+        }
+        if self.memory != 0 {
+            vkFreeMemory(device, self.memory, std::ptr::null());
+        }
+    }
+}
+
+/// Host-visible coherent buffer (vertex upload / readback).
+pub unsafe fn create_host_buffer(
+    device: VkHandle,
+    type_flags: &[u32],
+    size: u64,
+    usage: u32,
+    what: &str,
+) -> GResult<GpuBuffer> {
+    let info = BufferCreateInfo {
+        s_type: ST_BUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        size,
+        usage,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+    };
+    let mut buffer: VkHandle = 0;
+    let r = vkCreateBuffer(device, &info, std::ptr::null(), &mut buffer);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateBuffer(deferred gpu)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetBufferMemoryRequirements(device, buffer, &mut req);
+    let want = VK_MEMORY_PROPERTY_HOST_VISIBLE
+        | VK_MEMORY_PROPERTY_HOST_COHERENT;
+    let memory = match allocate(device, type_flags, &req, want, want, what) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyBuffer(device, buffer, std::ptr::null());
+            return Err(e);
+        }
+    };
+    let r = vkBindBufferMemory(device, buffer, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyBuffer(device, buffer, std::ptr::null());
+        return Err(err_at("vkBindBufferMemory(deferred gpu)", r));
+    }
+    Ok(GpuBuffer { buffer, memory, size })
+}
+
+pub unsafe fn buffer_write_f32(
+    device: VkHandle,
+    buf: &GpuBuffer,
+    data: &[f32],
+) -> GResult<()> {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device,
+        buf.memory,
+        0,
+        (data.len() * 4) as u64,
+        0,
+        &mut ptr,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(vertex upload)", r));
+    }
+    let dst = ptr as *mut f32;
+    let mut i = 0usize;
+    while i < data.len() {
+        *dst.add(i) = data[i];
+        i += 1;
+    }
+    vkUnmapMemory(device, buf.memory);
+    Ok(())
+}
+
+pub unsafe fn buffer_read_bytes(
+    device: VkHandle,
+    buf: &GpuBuffer,
+    len: usize,
+) -> GResult<Vec<u8>> {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(device, buf.memory, 0, len as u64, 0, &mut ptr);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(readback)", r));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        out.push(*ptr.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, buf.memory);
+    Ok(out)
+}
+
+pub unsafe fn create_nearest_sampler(device: VkHandle) -> GResult<VkHandle> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: VK_FILTER_NEAREST,
+        min_filter: VK_FILTER_NEAREST,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(deferred gpu)", r));
+    }
+    Ok(sampler)
+}
+
+/// One descriptor layout (combined image samplers, fragment
+/// stage) + pool + `sets` sets; writes supplied per set as
+/// image views in binding order.
+#[derive(Drop)]
+pub struct SamplerSets {
+    pub layout: VkHandle,
+    pub pool: VkHandle,
+    pub sets: Vec<VkHandle>,
+}
+
+impl SamplerSets {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.pool != 0 {
+            vkDestroyDescriptorPool(device, self.pool, std::ptr::null());
+        }
+        if self.layout != 0 {
+            vkDestroyDescriptorSetLayout(device, self.layout, std::ptr::null());
+        }
+    }
+}
+
+pub unsafe fn create_sampler_sets(
+    device: VkHandle,
+    sampler: VkHandle,
+    set_views: &[Vec<VkHandle>],
+) -> GResult<SamplerSets> {
+    if set_views.is_empty() || set_views[0].is_empty() {
+        return Err(ProbeOutcome::Err(String::from(
+            "deferred gpu descriptor: no sets/views",
+        )));
+    }
+    let bindings = set_views[0].len();
+    let mut layout_bindings: Vec<DescriptorSetLayoutBinding> = Vec::new();
+    let mut b = 0usize;
+    while b < bindings {
+        layout_bindings.push(DescriptorSetLayoutBinding {
+            binding: b as u32,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        });
+        b += 1;
+    }
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: bindings as u32,
+        p_bindings: layout_bindings.as_ptr(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorSetLayout(deferred gpu)", r));
+    }
+    let pool_size = DescriptorPoolSize {
+        descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        descriptor_count: (bindings * set_views.len()) as u32,
+    };
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: set_views.len() as u32,
+        pool_size_count: 1,
+        p_pool_sizes: &pool_size,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut pool,
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkCreateDescriptorPool(deferred gpu)", r));
+    }
+    let mut layouts: Vec<VkHandle> = Vec::new();
+    let mut sets: Vec<VkHandle> = vec![0; set_views.len()];
+    let mut i = 0usize;
+    while i < set_views.len() {
+        layouts.push(layout);
+        i += 1;
+    }
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: pool,
+        descriptor_set_count: set_views.len() as u32,
+        p_set_layouts: layouts.as_ptr(),
+    };
+    let r = vkAllocateDescriptorSets(
+        device,
+        &alloc_info as *const DescriptorSetAllocateInfo as *const u8,
+        sets.as_mut_ptr(),
+    );
+    if r != VK_SUCCESS {
+        vkDestroyDescriptorPool(device, pool, std::ptr::null());
+        vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+        return Err(err_at("vkAllocateDescriptorSets(deferred gpu)", r));
+    }
+    // Image infos must outlive the update call: build all
+    // first, then all writes, then one update.
+    let mut infos: Vec<DescriptorImageInfo> = Vec::new();
+    let mut s = 0usize;
+    while s < set_views.len() {
+        if set_views[s].len() != bindings {
+            vkDestroyDescriptorPool(device, pool, std::ptr::null());
+            vkDestroyDescriptorSetLayout(device, layout, std::ptr::null());
+            return Err(ProbeOutcome::Err(String::from(
+                "deferred gpu descriptor: ragged set views",
+            )));
+        }
+        let mut b = 0usize;
+        while b < bindings {
+            infos.push(DescriptorImageInfo {
+                sampler,
+                image_view: set_views[s][b],
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            });
+            b += 1;
+        }
+        s += 1;
+    }
+    let mut writes: Vec<WriteDescriptorSet> = Vec::new();
+    let mut s = 0usize;
+    while s < set_views.len() {
+        let mut b = 0usize;
+        while b < bindings {
+            writes.push(WriteDescriptorSet {
+                s_type: ST_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: sets[s],
+                dst_binding: b as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                p_image_info: &infos[s * bindings + b]
+                    as *const DescriptorImageInfo as *const u8,
+                p_buffer_info: std::ptr::null(),
+                p_texel_buffer_view: std::ptr::null(),
+            });
+            b += 1;
+        }
+        s += 1;
+    }
+    vkUpdateDescriptorSets(
+        device,
+        writes.len() as u32,
+        writes.as_ptr() as *const WriteDescriptorSet as *const u8,
+        0,
+        std::ptr::null(),
+    );
+    Ok(SamplerSets { layout, pool, sets })
+}
+
+pub unsafe fn create_pipeline_layout(
+    device: VkHandle,
+    set_layout: VkHandle,
+) -> GResult<VkHandle> {
+    let info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: if set_layout != 0 { 1 } else { 0 },
+        p_set_layouts: if set_layout != 0 {
+            &set_layout
+        } else {
+            std::ptr::null()
+        },
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreatePipelineLayout(device, &info, std::ptr::null(), &mut layout);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreatePipelineLayout(deferred gpu)", r));
+    }
+    Ok(layout)
+}
+
+fn attachment(format: u32, final_layout: u32) -> AttachmentDescription {
+    AttachmentDescription {
+        flags: 0,
+        format,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout,
+    }
+}
+
+/// Colour attachments (formats, all left in final_layout)
+/// plus optional D32 depth attachment appended last.
+pub unsafe fn create_render_pass(
+    device: VkHandle,
+    color_formats: &[u32],
+    final_layout: u32,
+    with_depth: bool,
+) -> GResult<VkHandle> {
+    let mut attachments: Vec<AttachmentDescription> = Vec::new();
+    let mut color_refs: Vec<AttachmentReference> = Vec::new();
+    let mut i = 0usize;
+    while i < color_formats.len() {
+        attachments.push(attachment(color_formats[i], final_layout));
+        color_refs.push(AttachmentReference {
+            attachment: i as u32,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        });
+        i += 1;
+    }
+    let depth_ref = AttachmentReference {
+        attachment: color_formats.len() as u32,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    if with_depth {
+        attachments.push(attachment(
+            FORMAT_D32,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        ));
+    }
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: color_refs.len() as u32,
+        p_color_attachments: color_refs.as_ptr(),
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: if with_depth {
+            &depth_ref
+        } else {
+            std::ptr::null()
+        },
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependencies = [
+        SubpassDependency {
+            src_subpass: VK_SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+            src_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dependency_flags: 0,
+        },
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: VK_SUBPASS_EXTERNAL,
+            src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+            dst_stage_mask: VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_TRANSFER,
+            src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_TRANSFER_READ,
+            dependency_flags: 0,
+        },
+    ];
+    let info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: attachments.len() as u32,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: dependencies.len() as u32,
+        p_dependencies: dependencies.as_ptr(),
+    };
+    let mut rp: VkHandle = 0;
+    let r = vkCreateRenderPass(device, &info, std::ptr::null(), &mut rp);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(deferred gpu)", r));
+    }
+    Ok(rp)
+}
+
+pub unsafe fn create_framebuffer(
+    device: VkHandle,
+    render_pass: VkHandle,
+    views: &[VkHandle],
+    width: u32,
+    height: u32,
+) -> GResult<VkHandle> {
+    let info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass,
+        attachment_count: views.len() as u32,
+        p_attachments: views.as_ptr(),
+        width,
+        height,
+        layers: 1,
+    };
+    let mut fb: VkHandle = 0;
+    let r = vkCreateFramebuffer(device, &info, std::ptr::null(), &mut fb);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(deferred gpu)", r));
+    }
+    Ok(fb)
+}
+
+/// Graphics pipeline. vertex_attrs: (location, format,
+/// offset) triples on binding 0 with `stride`; empty means
+/// fullscreen-triangle (gl_VertexID) input.
+pub unsafe fn create_pipeline(
+    device: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    width: u32,
+    height: u32,
+    color_attachments: u32,
+    depth_test: bool,
+    stride: u32,
+    vertex_attrs: &[(u32, u32, u32)],
+) -> GResult<VkHandle> {
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding = VertexInputBindingDescription {
+        binding: 0,
+        stride,
+        input_rate: 0,
+    };
+    let mut attributes: Vec<VertexInputAttributeDescription> = Vec::new();
+    let mut i = 0usize;
+    while i < vertex_attrs.len() {
+        attributes.push(VertexInputAttributeDescription {
+            location: vertex_attrs[i].0,
+            binding: 0,
+            format: vertex_attrs[i].1,
+            offset: vertex_attrs[i].2,
+        });
+        i += 1;
+    }
+    let has_input = !vertex_attrs.is_empty();
+    let vertex_input_state = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: if has_input { 1 } else { 0 },
+        p_vertex_binding_descriptions: if has_input {
+            &binding as *const VertexInputBindingDescription as *const u8
+        } else {
+            std::ptr::null()
+        },
+        vertex_attribute_description_count: attributes.len() as u32,
+        p_vertex_attribute_descriptions: if has_input {
+            attributes.as_ptr() as *const u8
+        } else {
+            std::ptr::null()
+        },
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: if depth_test { 1 } else { 0 },
+        depth_write_enable: if depth_test { 1 } else { 0 },
+        depth_compare_op: COMPARE_LESS,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let mut blends: Vec<PipelineColorBlendAttachmentState> = Vec::new();
+    let mut i = 0u32;
+    while i < color_attachments {
+        blends.push(blend);
+        i += 1;
+    }
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: color_attachments,
+        p_attachments: blends.as_ptr(),
+        blend_constants: [0.0; 4],
+    };
+    let info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input_state,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout,
+        render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkHandle = 0;
+    let r = vkCreateGraphicsPipelines(
+        device, 0, 1, &info, std::ptr::null(), &mut pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateGraphicsPipelines(deferred gpu)", r));
+    }
+    Ok(pipeline)
+}
+

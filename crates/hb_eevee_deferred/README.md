@@ -16,14 +16,20 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
 | `subsurface` | `eevee_subsurface.hh/.cc`、`eevee_subsurface_shared.hh` | Burley setup/eval/pdf/sample、16 样本黄金角预计算、min_radius、split radiance 决策、setup→convolve、SSS 门控 |
 | `combine` | `shaders/eevee_deferred_combine.bsl.hh`、colorspace/sampling clamp | per-pixel CPU 参考：bin 索引取 radiance、exit color 平方、diffuse/specular/transmission 桶、feedback 先于 clamp、clamp 后 scale、NaN 品红/feedback 黑、平均法线/粗糙度 |
 | `exec` | deferred 管线形态（线 7 执行面，`docs/EEVEE_DEFERRED_EXEC.md`） | mini deferred 真执行：CPU 光栅 336 三角形场景 → 打包 GBuffer（header/albedo/spec/八面体法线/10bit roughness/depth，逐像素解包断言）→ HiZ 7 mip 真算+逐 texel 独立重算+遮挡查询 → 3 点光源 bin radiance → `combine_pixel` 合成 → PPM（+albedo/normal/depth 调试图） |
+| `gpu_*` + `build_gpu.ml` | deferred 管线形态（线 7 GPU 面） | 自有 GLSL（GPL 一行不抄）经 hb_pc_spirv lowering → SwiftShader Vulkan 真 draw：GBuffer MRT（RGBA16F×4 + D32，packed header/albedo/spec/八面体法线/roughness/depth01）→ HiZ R32F 7 mip fragment downsample → lighting+combine 全屏采样合成（+contrib MRT）→ readback 与 CPU 对拍断言（coverage/mean lum/dominance 等）。独立二进制根 `gpu_main.rt`，lib 面不链 GPU |
 
 ## 残余 / loud blocked
 
-- GPU 执行全部 loud blocked（`gpu_execution()` 恒 Err）：GBuffer
-  fill、HiZ downsample dispatch、HiZ ray marching、SSS gather、
-  combine shader、tile classify/compact 的 GPU 侧均未执行；
-  `exec` 是 CPU 参考执行器，不是 GPU 渲染器，帧不进
-  preview/台账（bob traced 唯一验收）。
+- GPU 已接（线 7）：GBuffer MRT fill、HiZ downsample、
+  lighting+combine 在 SwiftShader 真 draw 并 readback 对拍
+  （数见 `docs/EEVEE_DEFERRED_EXEC.md`）。仍 loud blocked：
+  HiZ compute dispatch（hb_pc_spirv 无 compute stage，HiZ
+  走 fragment downsample）、HiZ ray marching、SSS gather、
+  tile classify/compact、refraction 第二层、shadow 的
+  GPU 侧；lib 面 `gpu_execution()` 恒 Err（不链 GPU，
+  入口是 `build/eevee-deferred-gpu` 二进制）。CPU/GPU 帧
+  都不进 preview/台账（bob traced 唯一验收）；SwiftShader
+  是 CPU Vulkan，真 GPU 帧率未验。
 - 执行面简化：单层 opaque（refraction/SSS/raytrace/shadow/
   tile classify 未执行）、Blinn-Phong 代 GGX、indirect 常数
   半球 ambient、无裁剪/MSAA、线性 depth。详见
@@ -45,4 +51,7 @@ standalone probe（std 预编译 .rti 复用，`--unproved`）：
 `ocaml -I tools crates/hb_eevee_deferred/build_exec.ml build`
 出 `build/eevee_deferred.ppm`（320×180，覆盖 89.7%，
 三灯 dominance 37.2%/19.0%/43.8%，图统计见
-`docs/EEVEE_DEFERRED_EXEC.md`）。
+`docs/EEVEE_DEFERRED_EXEC.md`）。GPU 面：
+`ocaml -I tools crates/hb_eevee_deferred/build_gpu.ml build`
+出 `build/eevee-deferred-gpu.ppm` 等证据 + stats txt，
+断言全过 exit 0，无 ICD blocked exit 3。

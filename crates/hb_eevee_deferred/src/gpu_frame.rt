@@ -1,0 +1,888 @@
+// Deferred GPU frame (eevee branch line 7): the CPU
+// reference scene (exec::scene, 336 triangles) rasterized
+// into a packed GBuffer MRT on SwiftShader Vulkan, HiZ
+// 7-mip max-depth pyramid built by fragment downsample
+// passes, lighting+combine fullscreen pass sampling the
+// GBuffer, then readback compared against the CPU
+// reference (exec::rasterize + hiz::build_pyramid +
+// exec::run_frame): coverage, packed-channel error,
+// HiZ texels, mean luminance, light dominance. Any
+// assertion failure is a loud Err, no device is Blocked
+// (exit 3 in gpu_main), never a fake frame. Evidence
+// PPMs/stats land in build/eevee-deferred-gpu* only;
+// bob traced remains the sole acceptance truth, nothing
+// here enters preview/ledger.
+
+use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device, FogDevice};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+
+use hb_eevee_deferred::exec;
+use hb_eevee_deferred::{gbuffer, hiz};
+
+use crate::gpu_device::*;
+use crate::gpu_shaders::{lower_all, GPU_H, GPU_W};
+use crate::gpu_submit::{submit_copy_to_buffer, submit_draw, DrawPass};
+
+#[derive(Drop)]
+pub enum GpuOutcome {
+    Ok(String),
+    Blocked(String),
+    Err(String),
+}
+
+fn outcome_string(e: ProbeOutcome) -> String {
+    match e {
+        ProbeOutcome::Ok(_) => String::from("unexpected probe ok"),
+        ProbeOutcome::Blocked(m) => format!("BLOCKED {}", m),
+        ProbeOutcome::Err(m) => m,
+    }
+}
+
+#[derive(Drop, Default)]
+struct Res {
+    images: Vec<GpuImage>,
+    extra_views: Vec<VkHandle>,
+    buffers: Vec<GpuBuffer>,
+    modules: Vec<VkHandle>,
+    pipeline_layouts: Vec<VkHandle>,
+    render_passes: Vec<VkHandle>,
+    framebuffers: Vec<VkHandle>,
+    pipelines: Vec<VkHandle>,
+    sampler: VkHandle,
+    sets: Vec<SamplerSets>,
+}
+
+impl Res {
+    unsafe fn destroy(&self, device: VkHandle) {
+        let _ = vkDeviceWaitIdle(device);
+        for h in &self.pipelines {
+            vkDestroyPipeline(device, *h, std::ptr::null());
+        }
+        for h in &self.framebuffers {
+            vkDestroyFramebuffer(device, *h, std::ptr::null());
+        }
+        for h in &self.render_passes {
+            vkDestroyRenderPass(device, *h, std::ptr::null());
+        }
+        for h in &self.pipeline_layouts {
+            vkDestroyPipelineLayout(device, *h, std::ptr::null());
+        }
+        for s in &self.sets {
+            s.destroy(device);
+        }
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        for h in &self.modules {
+            vkDestroyShaderModule(device, *h, std::ptr::null());
+        }
+        for h in &self.extra_views {
+            vkDestroyImageView(device, *h, std::ptr::null());
+        }
+        for b in &self.buffers {
+            b.destroy(device);
+        }
+        for img in &self.images {
+            img.destroy(device);
+        }
+    }
+}
+
+fn ceil_div(a: u32, b: u32) -> u32 {
+    (a + b - 1) / b
+}
+
+fn mip_size(mip: u32) -> (u32, u32) {
+    (
+        ceil_div(GPU_W, 1u32 << mip),
+        ceil_div(GPU_H, 1u32 << mip),
+    )
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f32;
+    if exp == 0 {
+        sign * (frac / 1024.0) * (2.0f32).powf(-14.0)
+    } else if exp == 31 {
+        if frac == 0.0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        sign * (1.0 + frac / 1024.0) * (2.0f32).powf((exp - 15) as f32)
+    }
+}
+
+fn decode_rgba16f(bytes: &[u8], pixels: usize) -> Vec<[f32; 4]> {
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < pixels {
+        let mut px = [0.0f32; 4];
+        let mut c = 0usize;
+        while c < 4 {
+            let off = (i * 4 + c) * 2;
+            let bits = (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8);
+            px[c] = f16_to_f32(bits);
+            c += 1;
+        }
+        out.push(px);
+        i += 1;
+    }
+    out
+}
+
+fn decode_r32f(bytes: &[u8], pixels: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i < pixels {
+        let off = i * 4;
+        let bits = (bytes[off] as u32)
+            | ((bytes[off + 1] as u32) << 8)
+            | ((bytes[off + 2] as u32) << 16)
+            | ((bytes[off + 3] as u32) << 24);
+        out.push(f32::from_bits(bits));
+        i += 1;
+    }
+    out
+}
+
+pub fn run_gpu_frame(out_dir: &str) -> GpuOutcome {
+    // Lower first: a GLSL subset failure is an error on
+    // any machine, ICD or not.
+    let words = match lower_all() {
+        Ok(w) => w,
+        Err(e) => return GpuOutcome::Err(e),
+    };
+    println!(
+        "eevee-deferred-gpu: glsl lowered words gbuffer_vs={} gbuffer_fs={} fullscreen_vs={} hiz_seed_fs={} hiz_down_fs={} combine_fs={}",
+        words.gbuffer_vs.len(),
+        words.gbuffer_fs.len(),
+        words.fullscreen_vs.len(),
+        words.hiz_seed_fs.len(),
+        words.hiz_down_fs.len(),
+        words.combine_fs.len()
+    );
+    let dev = match unsafe { bring_up_fog_device(b"eevee-deferred-gpu\0") } {
+        Ok(d) => d,
+        Err(ProbeOutcome::Blocked(m)) => return GpuOutcome::Blocked(m),
+        Err(e) => return GpuOutcome::Err(outcome_string(e)),
+    };
+    let mut res = Res::default();
+    let result = unsafe { run_inner(&dev, &words, &mut res, out_dir) };
+    unsafe {
+        res.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(report) => GpuOutcome::Ok(report),
+        Err(e) => {
+            if e.starts_with("BLOCKED ") {
+                GpuOutcome::Blocked(e)
+            } else {
+                GpuOutcome::Err(e)
+            }
+        }
+    }
+}
+
+unsafe fn run_inner(
+    dev: &FogDevice,
+    words: &crate::gpu_shaders::ShaderWords,
+    res: &mut Res,
+    out_dir: &str,
+) -> Result<String, String> {
+    let device = dev.device;
+    let queue = dev.queue;
+    let family = dev.family;
+    let type_flags = &dev.type_flags[..];
+    let sampled_color = VK_IMAGE_USAGE_SAMPLED
+        | VK_IMAGE_USAGE_COLOR_ATTACHMENT
+        | VK_IMAGE_USAGE_TRANSFER_SRC;
+
+    // Images: 0..3 GBuffer, 4 depth, 5 HiZ, 6..7 combine.
+    let mut i = 0;
+    while i < 4 {
+        let img = create_image(
+            device, type_flags, FORMAT_RGBA16F, sampled_color,
+            VK_IMAGE_ASPECT_COLOR, GPU_W, GPU_H, 1, "gbuffer",
+        )
+        .map_err(outcome_string)?;
+        res.images.push(img);
+        i += 1;
+    }
+    let depth_img = create_image(
+        device, type_flags, FORMAT_D32,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH, GPU_W, GPU_H, 1, "depth",
+    )
+    .map_err(outcome_string)?;
+    res.images.push(depth_img);
+    let hiz_img = create_image(
+        device, type_flags, FORMAT_R32F, sampled_color,
+        VK_IMAGE_ASPECT_COLOR, GPU_W, GPU_H,
+        hiz::HIZ_MIP_COUNT as u32, "hiz",
+    )
+    .map_err(outcome_string)?;
+    res.images.push(hiz_img);
+    let mut i = 0;
+    while i < 2 {
+        let img = create_image(
+            device, type_flags, FORMAT_RGBA16F,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT
+                | VK_IMAGE_USAGE_TRANSFER_SRC,
+            VK_IMAGE_ASPECT_COLOR, GPU_W, GPU_H, 1, "combine",
+        )
+        .map_err(outcome_string)?;
+        res.images.push(img);
+        i += 1;
+    }
+    // HiZ per-mip views.
+    let mut hiz_views: Vec<VkHandle> = Vec::new();
+    let mut m = 0u32;
+    while m < hiz::HIZ_MIP_COUNT as u32 {
+        let v = mip_view(device, &res.images[5], m).map_err(outcome_string)?;
+        hiz_views.push(v);
+        res.extra_views.push(v);
+        m += 1;
+    }
+
+    // Vertex buffer from the CPU scene (13 f32 per vertex).
+    let tris = exec::scene();
+    let mut verts: Vec<f32> = Vec::new();
+    for tri in &tris {
+        for v in tri {
+            verts.extend_from_slice(&v.pos);
+            verts.extend_from_slice(&v.normal);
+            verts.extend_from_slice(&v.albedo);
+            verts.extend_from_slice(&v.spec);
+            verts.push(v.roughness);
+        }
+    }
+    let vertex_count = (verts.len() / 13) as u32;
+    let vbuf = create_host_buffer(
+        device, type_flags, (verts.len() * 4) as u64,
+        VK_BUFFER_USAGE_VERTEX_BUFFER, "vertex",
+    )
+    .map_err(outcome_string)?;
+    res.buffers.push(vbuf);
+    buffer_write_f32(device, &vbuf, &verts[..]).map_err(outcome_string)?;
+    let readback = create_host_buffer(
+        device, type_flags, (GPU_W * GPU_H * 8) as u64,
+        VK_BUFFER_USAGE_TRANSFER_DST, "readback",
+    )
+    .map_err(outcome_string)?;
+    res.buffers.push(readback);
+
+    // Shader modules.
+    let module_words: [&[u32]; 6] = [
+        &words.gbuffer_vs[..],
+        &words.gbuffer_fs[..],
+        &words.fullscreen_vs[..],
+        &words.hiz_seed_fs[..],
+        &words.hiz_down_fs[..],
+        &words.combine_fs[..],
+    ];
+    let module_names = [
+        "vkCreateShaderModule(gbuffer vs)",
+        "vkCreateShaderModule(gbuffer fs)",
+        "vkCreateShaderModule(fullscreen vs)",
+        "vkCreateShaderModule(hiz seed fs)",
+        "vkCreateShaderModule(hiz down fs)",
+        "vkCreateShaderModule(combine fs)",
+    ];
+    let mut i = 0usize;
+    while i < 6 {
+        let module = create_shader_module(device, module_words[i], module_names[i])
+            .map_err(outcome_string)?;
+        res.modules.push(module);
+        i += 1;
+    }
+
+    // Sampler + descriptor sets.
+    res.sampler = create_nearest_sampler(device).map_err(outcome_string)?;
+    let mut hiz_set_views: Vec<Vec<VkHandle>> = vec![vec![res.images[0].view]];
+    let mut m = 0usize;
+    while m + 1 < hiz::HIZ_MIP_COUNT {
+        hiz_set_views.push(vec![hiz_views[m]]);
+        m += 1;
+    }
+    let hiz_sets = create_sampler_sets(device, res.sampler, &hiz_set_views[..])
+        .map_err(outcome_string)?;
+    let combine_sets = create_sampler_sets(
+        device,
+        res.sampler,
+        &[vec![
+            res.images[0].view,
+            res.images[1].view,
+            res.images[2].view,
+            res.images[3].view,
+        ]],
+    )
+    .map_err(outcome_string)?;
+    let hiz_layout_handle = hiz_sets.layout;
+    let combine_layout_handle = combine_sets.layout;
+    res.sets.push(hiz_sets);
+    res.sets.push(combine_sets);
+
+    // Pipeline layouts: gbuffer (none), hiz, combine.
+    let gbuffer_layout =
+        create_pipeline_layout(device, 0).map_err(outcome_string)?;
+    let hiz_layout =
+        create_pipeline_layout(device, hiz_layout_handle).map_err(outcome_string)?;
+    let combine_layout = create_pipeline_layout(device, combine_layout_handle)
+        .map_err(outcome_string)?;
+    res.pipeline_layouts.push(gbuffer_layout);
+    res.pipeline_layouts.push(hiz_layout);
+    res.pipeline_layouts.push(combine_layout);
+
+    // Render passes.
+    let gbuffer_rp = create_render_pass(
+        device,
+        &[FORMAT_RGBA16F, FORMAT_RGBA16F, FORMAT_RGBA16F, FORMAT_RGBA16F],
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        true,
+    )
+    .map_err(outcome_string)?;
+    let hiz_rp = create_render_pass(
+        device,
+        &[FORMAT_R32F],
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        false,
+    )
+    .map_err(outcome_string)?;
+    let combine_rp = create_render_pass(
+        device,
+        &[FORMAT_RGBA16F, FORMAT_RGBA16F],
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        false,
+    )
+    .map_err(outcome_string)?;
+    res.render_passes.push(gbuffer_rp);
+    res.render_passes.push(hiz_rp);
+    res.render_passes.push(combine_rp);
+
+    // Framebuffers.
+    let gbuffer_fb = create_framebuffer(
+        device,
+        gbuffer_rp,
+        &[
+            res.images[0].view,
+            res.images[1].view,
+            res.images[2].view,
+            res.images[3].view,
+            res.images[4].view,
+        ],
+        GPU_W,
+        GPU_H,
+    )
+    .map_err(outcome_string)?;
+    res.framebuffers.push(gbuffer_fb);
+    let mut hiz_fbs: Vec<VkHandle> = Vec::new();
+    let mut m = 0u32;
+    while m < hiz::HIZ_MIP_COUNT as u32 {
+        let (mw, mh) = mip_size(m);
+        let fb = create_framebuffer(device, hiz_rp, &[hiz_views[m as usize]], mw, mh)
+            .map_err(outcome_string)?;
+        hiz_fbs.push(fb);
+        res.framebuffers.push(fb);
+        m += 1;
+    }
+    let combine_fb = create_framebuffer(
+        device,
+        combine_rp,
+        &[res.images[6].view, res.images[7].view],
+        GPU_W,
+        GPU_H,
+    )
+    .map_err(outcome_string)?;
+    res.framebuffers.push(combine_fb);
+
+    // Pipelines.
+    let vec3 = VK_FORMAT_R32G32B32_SFLOAT;
+    let gbuffer_pipe = create_pipeline(
+        device, res.modules[0], res.modules[1], gbuffer_layout, gbuffer_rp,
+        GPU_W, GPU_H, 4, true, 52,
+        &[
+            (0, vec3, 0),
+            (1, vec3, 12),
+            (2, vec3, 24),
+            (3, vec3, 36),
+            (4, FORMAT_R32F, 48),
+        ],
+    )
+    .map_err(outcome_string)?;
+    res.pipelines.push(gbuffer_pipe);
+    let hiz_seed_pipe = create_pipeline(
+        device, res.modules[2], res.modules[3], hiz_layout, hiz_rp,
+        GPU_W, GPU_H, 1, false, 0, &[],
+    )
+    .map_err(outcome_string)?;
+    res.pipelines.push(hiz_seed_pipe);
+    let mut hiz_down_pipes: Vec<VkHandle> = Vec::new();
+    let mut m = 1u32;
+    while m < hiz::HIZ_MIP_COUNT as u32 {
+        let (mw, mh) = mip_size(m);
+        let pipe = create_pipeline(
+            device, res.modules[2], res.modules[4], hiz_layout, hiz_rp,
+            mw, mh, 1, false, 0, &[],
+        )
+        .map_err(outcome_string)?;
+        hiz_down_pipes.push(pipe);
+        res.pipelines.push(pipe);
+        m += 1;
+    }
+    let combine_pipe = create_pipeline(
+        device, res.modules[2], res.modules[5], combine_layout, combine_rp,
+        GPU_W, GPU_H, 2, false, 0, &[],
+    )
+    .map_err(outcome_string)?;
+    res.pipelines.push(combine_pipe);
+
+    // Draw 1: GBuffer MRT (header clear depth01 = 1).
+    let mut clears: Vec<f32> = vec![0.0, 0.0, 0.0, 1.0];
+    let mut i = 0;
+    while i < 3 {
+        clears.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+        i += 1;
+    }
+    clears.extend_from_slice(&[1.0, 0.0, 0.0, 0.0]); // D32 clear
+    submit_draw(
+        device, queue, family,
+        &DrawPass {
+            render_pass: gbuffer_rp,
+            framebuffer: gbuffer_fb,
+            pipeline: gbuffer_pipe,
+            layout: gbuffer_layout,
+            set: 0,
+            vertex_buffer: vbuf.buffer,
+            vertex_count,
+            width: GPU_W,
+            height: GPU_H,
+            clears,
+        },
+    )
+    .map_err(outcome_string)?;
+    println!(
+        "eevee-deferred-gpu: gbuffer MRT draw ok tris={} verts={}",
+        tris.len(),
+        vertex_count
+    );
+
+    // Draw 2..8: HiZ seed + 6 downsamples.
+    submit_draw(
+        device, queue, family,
+        &DrawPass {
+            render_pass: hiz_rp,
+            framebuffer: hiz_fbs[0],
+            pipeline: hiz_seed_pipe,
+            layout: hiz_layout,
+            set: res.sets[0].sets[0],
+            vertex_buffer: 0,
+            vertex_count: 3,
+            width: GPU_W,
+            height: GPU_H,
+            clears: vec![1.0, 0.0, 0.0, 1.0],
+        },
+    )
+    .map_err(outcome_string)?;
+    let mut m = 1u32;
+    while m < hiz::HIZ_MIP_COUNT as u32 {
+        let (mw, mh) = mip_size(m);
+        submit_draw(
+            device, queue, family,
+            &DrawPass {
+                render_pass: hiz_rp,
+                framebuffer: hiz_fbs[m as usize],
+                pipeline: hiz_down_pipes[(m - 1) as usize],
+                layout: hiz_layout,
+                set: res.sets[0].sets[m as usize],
+                vertex_buffer: 0,
+                vertex_count: 3,
+                width: mw,
+                height: mh,
+                clears: vec![1.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .map_err(outcome_string)?;
+        m += 1;
+    }
+    println!("eevee-deferred-gpu: hiz seed+{} downsample draws ok", hiz::HIZ_MIP_COUNT - 1);
+
+    // Draw 9: lighting + combine.
+    submit_draw(
+        device, queue, family,
+        &DrawPass {
+            render_pass: combine_rp,
+            framebuffer: combine_fb,
+            pipeline: combine_pipe,
+            layout: combine_layout,
+            set: res.sets[1].sets[0],
+            vertex_buffer: 0,
+            vertex_count: 3,
+            width: GPU_W,
+            height: GPU_H,
+            clears: vec![0.0; 8],
+        },
+    )
+    .map_err(outcome_string)?;
+    println!("eevee-deferred-gpu: combine draw ok");
+
+    // Readbacks.
+    let npix = (GPU_W * GPU_H) as usize;
+    let mut copy_rgba = |img_idx: usize, from_layout: u32| -> Result<Vec<[f32; 4]>, String> {
+        submit_copy_to_buffer(
+            device, queue, family, res.images[img_idx].image, 0,
+            GPU_W, GPU_H, from_layout, readback.buffer,
+        )
+        .map_err(outcome_string)?;
+        let bytes = buffer_read_bytes(device, &readback, npix * 8)
+            .map_err(outcome_string)?;
+        Ok(decode_rgba16f(&bytes[..], npix))
+    };
+    let gpu_header = copy_rgba(0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_albedo = copy_rgba(1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_spec = copy_rgba(2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_normal = copy_rgba(3, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    let gpu_combined = copy_rgba(6, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)?;
+    let gpu_contrib = copy_rgba(7, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)?;
+    let mut copy_hiz = |mip: u32| -> Result<Vec<f32>, String> {
+        let (mw, mh) = mip_size(mip);
+        submit_copy_to_buffer(
+            device, queue, family, res.images[5].image, mip, mw, mh,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, readback.buffer,
+        )
+        .map_err(outcome_string)?;
+        let bytes = buffer_read_bytes(device, &readback, (mw * mh * 4) as usize)
+            .map_err(outcome_string)?;
+        Ok(decode_r32f(&bytes[..], (mw * mh) as usize))
+    };
+    let gpu_hiz0 = copy_hiz(0)?;
+    let gpu_hiz2 = copy_hiz(2)?;
+    let gpu_hiz6 = copy_hiz(6)?;
+    println!("eevee-deferred-gpu: readbacks ok (gbuffer x4, combine x2, hiz mip0/2/6)");
+
+    compare_and_write(
+        out_dir,
+        &gpu_header, &gpu_albedo, &gpu_spec, &gpu_normal,
+        &gpu_combined, &gpu_contrib, &gpu_hiz0, &gpu_hiz2, &gpu_hiz6,
+        &dev.name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_and_write(
+    out_dir: &str,
+    gpu_header: &Vec<[f32; 4]>,
+    gpu_albedo: &Vec<[f32; 4]>,
+    gpu_spec: &Vec<[f32; 4]>,
+    gpu_normal: &Vec<[f32; 4]>,
+    gpu_combined: &Vec<[f32; 4]>,
+    gpu_contrib: &Vec<[f32; 4]>,
+    gpu_hiz0: &Vec<f32>,
+    gpu_hiz2: &Vec<f32>,
+    gpu_hiz6: &Vec<f32>,
+    device_name: &str,
+) -> Result<String, String> {
+    let (w, h) = (GPU_W as usize, GPU_H as usize);
+    let npix = w * h;
+    let tris = exec::scene();
+    let (cpu_gb, _, _, _, _) = exec::rasterize(&tris, w, h);
+    let cpu_pyramid = hiz::build_pyramid(&cpu_gb.depth, w, h)
+        .ok_or("cpu hiz build failed")?;
+    let cpu_frame = exec::run_frame(w, h).map_err(|e| String::from(e))?;
+    let cpu = &cpu_frame.stats;
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |ok: bool, msg: String| {
+        if !ok {
+            failures.push(msg);
+        }
+    };
+
+    // Coverage + header bins.
+    let mut gpu_covered = 0usize;
+    let mut bad_header = 0usize;
+    for px in gpu_header {
+        if px[0] > 0.5 {
+            gpu_covered += 1;
+            if (px[0] - 33.0).abs() > 0.5 {
+                bad_header += 1;
+            }
+        }
+    }
+    let gpu_coverage = gpu_covered as f32 / npix as f32;
+    check(bad_header == 0, format!("bad header pixels {}", bad_header));
+    check(
+        (gpu_coverage - cpu.coverage).abs() < 0.01,
+        format!("coverage gpu {:.4} cpu {:.4}", gpu_coverage, cpu.coverage),
+    );
+
+    // Packed channels where both covered.
+    let mut both = 0usize;
+    let mut albedo_err_sum = 0.0f32;
+    let mut albedo_err_max = 0.0f32;
+    let mut spec_err_max = 0.0f32;
+    let mut normal_dot_sum = 0.0f32;
+    let mut normal_dot_min = 1.0f32;
+    let mut rough_err_max = 0.0f32;
+    let mut depth_err_max = 0.0f32;
+    let mut depth_bad = 0usize;
+    // Silhouette pixels where GPU/CPU raster rules pick a
+    // different triangle: counted, budgeted, never hidden
+    // behind the mean (max values stay in the report).
+    let mut channel_bad = 0usize;
+    let mut idx = 0usize;
+    while idx < npix {
+        if cpu_gb.header[idx] != 0 && gpu_header[idx][0] > 0.5 {
+            both += 1;
+            let cpu_alb = gbuffer::closure_color_unpack(cpu_gb.albedo_packed[idx]);
+            let gpu_alb = gbuffer::closure_color_unpack(gpu_albedo[idx]);
+            let cpu_spc = gbuffer::closure_color_unpack(cpu_gb.spec_packed[idx]);
+            let gpu_spc = gbuffer::closure_color_unpack(gpu_spec[idx]);
+            let mut c = 0usize;
+            while c < 3 {
+                let e = (gpu_alb[c] - cpu_alb[c]).abs();
+                albedo_err_sum += e;
+                albedo_err_max = albedo_err_max.max(e);
+                spec_err_max = spec_err_max.max((gpu_spc[c] - cpu_spc[c]).abs());
+                c += 1;
+            }
+            let cpu_n = gbuffer::normal_unpack(cpu_gb.normal_packed[idx]);
+            let gpu_n = gbuffer::normal_unpack([
+                gpu_normal[idx][0],
+                gpu_normal[idx][1],
+            ]);
+            let d = cpu_n[0] * gpu_n[0] + cpu_n[1] * gpu_n[1] + cpu_n[2] * gpu_n[2];
+            normal_dot_sum += d;
+            normal_dot_min = normal_dot_min.min(d);
+            rough_err_max =
+                rough_err_max.max((gpu_header[idx][2] - cpu_gb.roughness_q[idx]).abs());
+            let de = (gpu_header[idx][3] - cpu_gb.depth[idx]).abs();
+            depth_err_max = depth_err_max.max(de);
+            if de > 0.01 {
+                depth_bad += 1;
+            }
+            let alb_bad = (gpu_alb[0] - cpu_alb[0]).abs() > 0.05
+                || (gpu_alb[1] - cpu_alb[1]).abs() > 0.05
+                || (gpu_alb[2] - cpu_alb[2]).abs() > 0.05;
+            let rough_bad =
+                (gpu_header[idx][2] - cpu_gb.roughness_q[idx]).abs() > 0.002;
+            if alb_bad || rough_bad || d < 0.9 {
+                channel_bad += 1;
+            }
+        }
+        idx += 1;
+    }
+    let albedo_err_mean = albedo_err_sum / (both.max(1) * 3) as f32;
+    let normal_dot_mean = normal_dot_sum / both.max(1) as f32;
+    check(both as f32 > 0.85 * npix as f32, format!("both-covered {}", both));
+    check(albedo_err_mean < 0.002, format!("albedo err mean {:.5}", albedo_err_mean));
+    check(normal_dot_mean > 0.999, format!("normal dot mean {:.6}", normal_dot_mean));
+    // Edge-pixel budget: 0.05% of both-covered (observed
+    // silhouette disagreement is single-digit pixels).
+    check(
+        channel_bad as f32 <= 0.0005 * both as f32,
+        format!("channel_bad pixels {} of {}", channel_bad, both),
+    );
+    check(
+        depth_bad as f32 <= 0.005 * both as f32,
+        format!("depth err>0.01 pixels {} of {}", depth_bad, both),
+    );
+
+    // HiZ texels vs CPU pyramid (mip0/2/6 read back).
+    let hiz_cmp = |gpu: &Vec<f32>, mip: usize| -> (f32, f32, usize) {
+        let cpu_mip = &cpu_pyramid[mip];
+        let mut sum = 0.0f32;
+        let mut max = 0.0f32;
+        let mut front = 0usize;
+        let mut i = 0usize;
+        while i < gpu.len().min(cpu_mip.len()) {
+            let e = (gpu[i] - cpu_mip[i]).abs();
+            sum += e;
+            max = max.max(e);
+            if gpu[i] < 0.2 {
+                front += 1;
+            }
+            i += 1;
+        }
+        (sum / gpu.len().max(1) as f32, max, front)
+    };
+    let (hiz0_mean, hiz0_max, _) = hiz_cmp(gpu_hiz0, 0);
+    let (hiz2_mean, hiz2_max, gpu_front2) = hiz_cmp(gpu_hiz2, 2);
+    let (hiz6_mean, hiz6_max, _) = hiz_cmp(gpu_hiz6, 6);
+    check(hiz0_mean < 0.002, format!("hiz0 err mean {:.5}", hiz0_mean));
+    check(hiz2_mean < 0.005, format!("hiz2 err mean {:.5}", hiz2_mean));
+    check(hiz6_mean < 0.01, format!("hiz6 err mean {:.5}", hiz6_mean));
+    check(
+        gpu_front2 > 0
+            && (gpu_front2 as i64 - cpu.hiz_front_texels as i64).abs()
+                <= (cpu.hiz_front_texels / 10 + 8) as i64,
+        format!(
+            "hiz mip2 front texels gpu {} cpu {}",
+            gpu_front2, cpu.hiz_front_texels
+        ),
+    );
+    // Occlusion query on GPU mip2: behind the front
+    // occluder is occluded, in front of it is not.
+    let (mip2_w, _) = mip_size(2);
+    let mut occlusion_ok = false;
+    let mut i = 0usize;
+    while i < gpu_hiz2.len() {
+        if gpu_hiz2[i] < 0.2 {
+            occlusion_ok = exec::depth01(6.0) > gpu_hiz2[i]
+                && exec::depth01(1.5) <= gpu_hiz2[i];
+            break;
+        }
+        i += 1;
+    }
+    let _ = mip2_w;
+    check(occlusion_ok, String::from("gpu hiz occlusion query wrong"));
+
+    // Combine image stats + dominance from GPU contrib.
+    let mut lum_sum = 0.0f32;
+    let mut max_lum = 0.0f32;
+    let mut dominance = [0usize; 3];
+    let mut seen: Vec<u32> = Vec::new();
+    let mut idx = 0usize;
+    while idx < npix {
+        let c = gpu_combined[idx];
+        let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        lum_sum += lum;
+        max_lum = max_lum.max(lum);
+        if gpu_header[idx][0] > 0.5 {
+            let k = gpu_contrib[idx];
+            let best = if k[0] >= k[1] && k[0] >= k[2] {
+                0
+            } else if k[1] >= k[2] {
+                1
+            } else {
+                2
+            };
+            dominance[best] += 1;
+        }
+        let key = (((c[0] / (1.0 + c[0])).clamp(0.0, 1.0) * 31.0) as u32) << 10
+            | (((c[1] / (1.0 + c[1])).clamp(0.0, 1.0) * 31.0) as u32) << 5
+            | ((c[2] / (1.0 + c[2])).clamp(0.0, 1.0) * 31.0) as u32;
+        if !seen.contains(&key) {
+            seen.push(key);
+        }
+        idx += 1;
+    }
+    let mean_lum = lum_sum / npix as f32;
+    let gpu_dominance = [
+        dominance[0] as f32 / gpu_covered.max(1) as f32,
+        dominance[1] as f32 / gpu_covered.max(1) as f32,
+        dominance[2] as f32 / gpu_covered.max(1) as f32,
+    ];
+    check(
+        (mean_lum - cpu.mean_luminance).abs() <= 0.05 * cpu.mean_luminance,
+        format!("mean lum gpu {:.4} cpu {:.4}", mean_lum, cpu.mean_luminance),
+    );
+    let mut li = 0usize;
+    while li < 3 {
+        check(
+            (gpu_dominance[li] - cpu.light_dominance[li]).abs() < 0.03,
+            format!(
+                "dominance[{}] gpu {:.3} cpu {:.3}",
+                li, gpu_dominance[li], cpu.light_dominance[li]
+            ),
+        );
+        li += 1;
+    }
+    check(seen.len() > 200, format!("distinct colors {}", seen.len()));
+
+    // Evidence images (build/eevee-deferred-gpu* only).
+    std::fs::create_dir_all(out_dir)
+        .map_err(|_| String::from("create evidence dir failed"))?;
+    let combined_img: Vec<[f32; 3]> = gpu_combined
+        .iter()
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let albedo_img: Vec<[f32; 3]> = gpu_albedo
+        .iter()
+        .map(|c| gbuffer::closure_color_unpack(*c))
+        .collect();
+    // Background (header 0) stays black like the CPU
+    // debug image; unpacking octa (0,0) would invent one.
+    let mut normal_img: Vec<[f32; 3]> = Vec::new();
+    let mut idx = 0usize;
+    while idx < npix {
+        if gpu_header[idx][0] > 0.5 {
+            let c = gpu_normal[idx];
+            let n = gbuffer::normal_unpack([c[0], c[1]]);
+            normal_img.push([
+                (n[0] + 1.0) * 0.5,
+                (n[1] + 1.0) * 0.5,
+                (n[2] + 1.0) * 0.5,
+            ]);
+        } else {
+            normal_img.push([0.0, 0.0, 0.0]);
+        }
+        idx += 1;
+    }
+    let depth_img: Vec<[f32; 3]> = gpu_header
+        .iter()
+        .map(|c| [1.0 - c[3]; 3])
+        .collect();
+    let (mip2_w, mip2_h) = mip_size(2);
+    let hiz_img: Vec<[f32; 3]> =
+        gpu_hiz2.iter().map(|d| [1.0 - *d; 3]).collect();
+    let files: [(&str, &Vec<[f32; 3]>, usize, usize, bool); 5] = [
+        ("eevee-deferred-gpu.ppm", &combined_img, w, h, true),
+        ("eevee-deferred-gpu-albedo.ppm", &albedo_img, w, h, false),
+        ("eevee-deferred-gpu-normal.ppm", &normal_img, w, h, false),
+        ("eevee-deferred-gpu-depth.ppm", &depth_img, w, h, false),
+        (
+            "eevee-deferred-gpu-hiz.ppm",
+            &hiz_img,
+            mip2_w as usize,
+            mip2_h as usize,
+            false,
+        ),
+    ];
+    for (name, img, iw, ih, tonemap) in files {
+        let path = format!("{}/{}", out_dir, name);
+        std::fs::write(path.as_str(), exec::ppm_bytes(img, iw, ih, tonemap).as_slice())
+            .map_err(|_| format!("write {} failed", path))?;
+    }
+
+    let report = format!(
+        "eevee-deferred-gpu device={} {}x{} tris={}\n\
+         coverage gpu={:.4} ({}/{}) cpu={:.4} bad_header={}\n\
+         gbuffer both_covered={} albedo_err mean={:.2e} max={:.2e} spec_err_max={:.2e} normal_dot mean={:.6} min={:.6} roughness_err_max={:.2e} depth_err_max={:.2e} depth_bad={} channel_bad={}\n\
+         hiz mips={} err_mean mip0={:.2e} mip2={:.2e} mip6={:.2e} err_max mip0={:.2e} mip2={:.2e} mip6={:.2e} front_texels_mip2 gpu={} cpu={} occlusion_ok={}\n\
+         combine mean_lum gpu={:.4} cpu={:.4} max_lum gpu={:.4} cpu={:.4} distinct_colors gpu={} cpu={} dominance gpu=[{:.3},{:.3},{:.3}] cpu=[{:.3},{:.3},{:.3}]\n\
+         evidence {}/eevee-deferred-gpu.ppm (+albedo/normal/depth/hiz, stats txt)",
+        device_name, w, h, cpu.triangles,
+        gpu_coverage, gpu_covered, npix, cpu.coverage, bad_header,
+        both, albedo_err_mean, albedo_err_max, spec_err_max,
+        normal_dot_mean, normal_dot_min, rough_err_max,
+        depth_err_max, depth_bad, channel_bad,
+        hiz::HIZ_MIP_COUNT, hiz0_mean, hiz2_mean, hiz6_mean,
+        hiz0_max, hiz2_max, hiz6_max, gpu_front2,
+        cpu.hiz_front_texels, occlusion_ok,
+        mean_lum, cpu.mean_luminance, max_lum, cpu.max_luminance,
+        seen.len(), cpu.distinct_colors,
+        gpu_dominance[0], gpu_dominance[1], gpu_dominance[2],
+        cpu.light_dominance[0], cpu.light_dominance[1],
+        cpu.light_dominance[2],
+        out_dir,
+    );
+    let stats_path = format!("{}/eevee-deferred-gpu-stats.txt", out_dir);
+    std::fs::write(stats_path.as_str(), report.as_bytes())
+        .map_err(|_| format!("write {} failed", stats_path))?;
+    if failures.is_empty() {
+        Ok(report)
+    } else {
+        Err(format!(
+            "{}\nASSERT FAILURES: {}",
+            report,
+            failures.join("; ")
+        ))
+    }
+}
