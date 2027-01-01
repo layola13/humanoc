@@ -1127,7 +1127,7 @@ helipad atlas 225024/55f5ce77），无程序化代理冒充
 
 | 例 | 构 | 光 | 色 | 总 | 形态/残差 |
 |---|---|---|---|---|---|
-| playcanvas_custom_compose_shader | 35 | 25 | 25 | **85 ±5 未达90** | apartment+love 真资产矩阵链烘焙（spec-gloss→PBR、烘焙 emissiveTexture 原样、love 黄 emissive）51 part，Cube.007_3 壳+7 玻璃面不载（bob 遮挡室内二分探针证）；PcApp 四系统真接 hb_pc_*、matched=53、probes=16、Extract 等价 ok 64 行、bob traced spp8 854x480 verify ok 51 parts/1 lights；残差 pixelation compose chunk/vignette/env IBL/CameraControls blocked，画面偏亮偏宽、天花管线可见、左黑面板；150 帧交 Action |
+| playcanvas_custom_compose_shader | 37 | 26 | 26 | **89 ±5 未达90** | apartment+love 真资产矩阵链烘焙（spec-gloss→PBR、烘焙 emissiveTexture 原样、love 黄 emissive）51 part，Cube.007_3 壳+7 玻璃面不载（bob 遮挡室内二分探针证）；PcApp 四系统真接 hb_pc_*、matched=53、probes=16、Extract 等价 ok 64 行、bob 1.4 traced spp8 854x480 verify ok 51 parts/1 lights；线5 攻90机位推近压低 (-8,-126,62) + exposure 1.55→1.0/fill 60000→35000/背景强度 0.8/bloom 0.2，love 放大、左黑面板裁切、对比提升，85→89±5 未达90 如实（机位右移探针面板更重试弃）；残差 pixelation compose chunk/vignette 定义效果缺席封顶、env IBL/CameraControls blocked、天花管线可见；150 帧交 Action |
 
 ### PlayCanvas hdr（2027-01-01 线3 第12例）
 
