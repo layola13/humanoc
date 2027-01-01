@@ -534,6 +534,240 @@ pub fn build_data(
     })
 }
 
+/// Which single accumulation the film resolve reads.
+/// Upstream film is one system with two modes:
+/// static weighted accumulation of jittered samples
+/// (final render; AccumulationState without
+/// reprojection) vs history reprojection/rectification
+/// (interactive viewport; use_reprojection). Running
+/// both sequentially (film weighted sum over the TAA
+/// state stream) is neither: early samples enter
+/// every later TAA state and get film-weighted again.
+/// Measured on the welcome chain config (8 samples,
+/// radius 1.5 film weights, min_alpha 0.1): legacy
+/// double effective weight of sample 0 is 0.3932
+/// (film 0.2154, TAA-final 0.1250), effective sample
+/// size 4.43/8 (film 7.22, TAA 8.00), ramp-index mean
+/// 1.716 vs uniform 3.500 -- a large early-sample
+/// bias, not extra smoothing. LegacyDouble stays
+/// selectable as the exact control arm only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccumulationMode {
+    /// Film pixel-filter weighted sum of the raw
+    /// jittered samples; resolve normalizes by the
+    /// weight sum. No history state is read.
+    FilmAccumulate,
+    /// Final rectified history state only; film
+    /// resolve is exposure/mist over that state
+    /// (weight 1), no second weighted sum.
+    TaaHistory,
+    /// Pre-existing sequential form (film sum over
+    /// TAA states), kept as measured control.
+    LegacyDouble,
+}
+
+impl AccumulationMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            AccumulationMode::FilmAccumulate => {
+                "film-accumulate"
+            }
+            AccumulationMode::TaaHistory => "taa-history",
+            AccumulationMode::LegacyDouble => {
+                "legacy-double"
+            }
+        }
+    }
+}
+
+/// Normalized effective weight of each input sample
+/// under a mode, for the chain's alpha schedule
+/// alpha_f = max(1/(f+1), min_alpha) (f >= 1, seed
+/// state = sample 0). Rectification/Karis are
+/// nonlinear and sit on top of the TAA weights; this
+/// is the linear skeleton both single modes and the
+/// legacy double share, and the oracle the GPU chain
+/// wiring is checked against. Loud on empty /
+/// non-positive / non-finite film weights and on
+/// min_alpha outside (0, 1].
+pub fn effective_sample_weights(
+    mode: AccumulationMode,
+    film_weights: &[f64],
+    min_alpha: f64,
+) -> PostResult<Vec<f64>> {
+    if film_weights.is_empty()
+        || !(min_alpha > 0.0)
+        || min_alpha > 1.0
+    {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: accumulation weights empty \
+             or min_alpha outside (0,1]"));
+    }
+    let mut total = 0.0;
+    let mut i = 0usize;
+    while i < film_weights.len() {
+        let w = film_weights[i];
+        if !w.is_finite() || w <= 0.0 {
+            return Err(crate::params::post_err(
+                "hb_eevee_post: film weight not \
+                 positive finite"));
+        }
+        total += w;
+        i += 1;
+    }
+    let n = film_weights.len();
+    let mut out: Vec<f64> = vec![0.0; n];
+    if mode == AccumulationMode::FilmAccumulate {
+        let mut k = 0usize;
+        while k < n {
+            out[k] = film_weights[k] / total;
+            k += 1;
+        }
+        return Ok(out);
+    }
+    // TAA state weights, advanced sample by sample;
+    // LegacyDouble film-weights every state (seed
+    // included), TaaHistory reads only the last.
+    let mut state: Vec<f64> = vec![0.0; n];
+    state[0] = 1.0;
+    if mode == AccumulationMode::LegacyDouble {
+        let mut k = 0usize;
+        while k < n {
+            out[k] += film_weights[0] * state[k];
+            k += 1;
+        }
+    }
+    let mut f = 1usize;
+    while f < n {
+        let running = 1.0 / (f as f64 + 1.0);
+        let alpha = if running > min_alpha {
+            running
+        } else {
+            min_alpha
+        };
+        let mut k = 0usize;
+        while k < f {
+            state[k] *= 1.0 - alpha;
+            k += 1;
+        }
+        state[f] = alpha;
+        if mode == AccumulationMode::LegacyDouble {
+            let mut j = 0usize;
+            while j < n {
+                out[j] += film_weights[f] * state[j];
+                j += 1;
+            }
+        }
+        f += 1;
+    }
+    if mode == AccumulationMode::TaaHistory {
+        return Ok(state);
+    }
+    let mut k = 0usize;
+    while k < n {
+        out[k] /= total;
+        k += 1;
+    }
+    Ok(out)
+}
+
+/// Effective sample size 1/sum(p^2) of normalized
+/// weights: n for uniform, 1 for a single sample.
+pub fn effective_sample_size(weights: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    let mut i = 0usize;
+    while i < weights.len() {
+        acc += weights[i] * weights[i];
+        i += 1;
+    }
+    if acc > 0.0 {
+        1.0 / acc
+    } else {
+        0.0
+    }
+}
+
+/// CPU oracle for the accumulation modes (selftest
+/// counts these): hand-derived effective weights,
+/// welcome-config ESS/early bias, loud bad input.
+pub fn accumulation_mode_checks() -> PostResult<usize> {
+    let approx = |a: f64, b: f64| (a - b).abs() < 1.0e-9;
+    let bad = |msg: &'static str| {
+        Err(crate::params::post_err(msg))
+    };
+    // Uniform film weights, min_alpha 0.5 forces the
+    // EMA tail. Hand-derived: film [.25]*4; TAA final
+    // [.125,.125,.25,.5]; double = mean of the four
+    // TAA states [.46875,.21875,.1875,.125]. Ramp
+    // (sample index) means: film 1.5 exact, TAA 2.125,
+    // double 0.96875 -- early-sample bias quantified.
+    let uni: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
+    let w_film = effective_sample_weights(
+        AccumulationMode::FilmAccumulate, &uni, 0.5)?;
+    let w_taa = effective_sample_weights(
+        AccumulationMode::TaaHistory, &uni, 0.5)?;
+    let w_dbl = effective_sample_weights(
+        AccumulationMode::LegacyDouble, &uni, 0.5)?;
+    let ramp = |w: &[f64]| w[1] + 2.0 * w[2] + 3.0 * w[3];
+    if !(approx(w_film[0], 0.25)
+        && approx(ramp(&w_film), 1.5)
+        && approx(w_taa[0], 0.125)
+        && approx(w_taa[3], 0.5)
+        && approx(ramp(&w_taa), 2.125)
+        && approx(w_dbl[0], 0.46875)
+        && approx(w_dbl[3], 0.125)
+        && approx(ramp(&w_dbl), 0.96875))
+    {
+        return bad("accumulation mode effective weights");
+    }
+    // Welcome chain config (8 samples, radius 1.5,
+    // min_alpha 0.1): TAA schedule is the running
+    // average (1/8 > 0.1) so TAA-final is uniform and
+    // ESS 8; film ESS 7.22; double sample-0 weight
+    // 0.3932 and ESS 4.43 (measured, header above).
+    let jit_d2: [f64; 8] = [
+        0.0, 0.3125, 0.3125, 0.3125,
+        0.3125, 0.15625, 0.15625, 0.15625,
+    ];
+    let mut wchain: Vec<f64> = Vec::new();
+    let mut ji = 0usize;
+    while ji < 8 {
+        wchain.push(film_filter_weight(1.5, jit_d2[ji]));
+        ji += 1;
+    }
+    let c_film = effective_sample_weights(
+        AccumulationMode::FilmAccumulate, &wchain, 0.1)?;
+    let c_taa = effective_sample_weights(
+        AccumulationMode::TaaHistory, &wchain, 0.1)?;
+    let c_dbl = effective_sample_weights(
+        AccumulationMode::LegacyDouble, &wchain, 0.1)?;
+    if !(approx(c_taa[0], 0.125)
+        && approx(effective_sample_size(&c_taa), 8.0)
+        && (effective_sample_size(&c_film) - 7.222).abs()
+            < 0.01
+        && (c_dbl[0] - 0.3932).abs() < 0.001
+        && (effective_sample_size(&c_dbl) - 4.430).abs()
+            < 0.01
+        && c_dbl[0] > c_film[0] * 1.8)
+    {
+        return bad("accumulation welcome-config ESS/bias");
+    }
+    if !(effective_sample_weights(
+            AccumulationMode::FilmAccumulate, &[], 0.1)
+            .is_err()
+        && effective_sample_weights(
+            AccumulationMode::TaaHistory, &uni, 0.0)
+            .is_err()
+        && effective_sample_weights(
+            AccumulationMode::LegacyDouble,
+            &[1.0, -1.0], 0.1)
+            .is_err())
+    {
+        return bad("accumulation weights loud bad input");
+    }
+    Ok(3)
+}
+
 pub fn execute_gpu() -> PostResult<()> {
     Err(gpu_blocked("film accumulate/copy/cryptomatte sort"))
 }

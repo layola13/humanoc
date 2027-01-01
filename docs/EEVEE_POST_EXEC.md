@@ -1195,6 +1195,63 @@ jitter 为 resample 模拟、motion=jitter delta
 双模式、OCIO Filmic LUT、真 GPU 帧率未验。
 帧只进 build/，bob traced 唯一验收。
 
+## 单 film 双模式：去串联双累积（线6）
+
+诊断：上游 film 是单系统双模式（静态加权累积
+vs 交互 history 重投影/整流），全链此前串联
+两者（film 像素滤波加权和 over TAA 状态流）。
+有效样本权重实测（`film::effective_sample_
+weights`，welcome 配置 8 样本/radius 1.5/
+min_alpha 0.1）：legacy double 样本 0 权重
+0.3932（film 0.2154、TAA-final 0.1250），有效
+样本量 ESS 4.43/8（film 7.22、TAA 8.00），
+ramp 序号均值 1.716 vs 均匀 3.500——早期样本
+偏置，不是额外平滑。基线复现 selftest 263；
+基线 GPU 首跑 8 线争用下 SwiftShader segfault
+exit139（登记，基线数字取上节提交实测）。
+
+落地 `AccumulationMode` 三模式单选：
+`TaaHistory`（默认，最终整流状态单次 weight 1
+入 resolve）、`FilmAccumulate`（raw jitter 样本
+像素滤波加权和，离线形态可选）、`LegacyDouble`
+（旧串联形，仅对照臂）。`gpu_chain` film step
+按模式选源，weight_expected 随模式（taa=1、
+其余 sum(w)），report 行 `accumulation_mode=`
+见证；参数面拆 `gpu_chain_params.rt`（1000 行
+规则，re-export 公开面不变）。合成 oracle
+`gpu_chain_modes`：160x120 平场 + 逐样本噪声
+0.05 三模式全链（bloom=0 按设计隔离累积，
+非零门在 welcome/HDR），truth=pre-jitter 帧。
+Eevee GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU，
+854x480）：合成噪声 MAE taa-history 0.005728 <
+legacy-double 0.007293 < film-accumulate
+0.008762——double 的整流流胜过 raw film 加权
+（ESS 收益抵不过整流缺失），故默认 taa 而非
+film；film 默认试跑全链 film MAE 全面回退
+（welcome 0.007442->0.007648、HDR AgX
+0.029761->0.029999）如实登记、门改为 taa
+最优 + film 差于 double 见证。taa 默认终值：
+welcome film mae 0.007442->0.007280 ratio
+1.0179->1.0185、HDR AgX 0.029761->0.029701、
+Filmic 0.024351->0.024066、bloom=0 对照
+0.029012->0.028924 且 glow 精确 0.000000；
+gbuffer film mae 0.012162->0.012428 小幅变差
+登记（film=taa 态，旧双累积在此臂恰好更近
+traced）。bloom 非零门保留：welcome glow
+0.015476、HDR glow 0.006747 halo 28613、
+anamorphic vertical aspect 0.319 均不变。
+selftest 263->266（手算权重/ramp/ESS/坏输入
+loud），GPU checks 203->223/223、draws
+362->413（模式 oracle +86、taa 默认每链 -7
+共 -35），坏 ICD exit3 BLOCKED 报告 mtime
+不变。残余：renderer 多帧 color/velocity/HDR
+dump 仍 BLOCKED（chain jitter resample 模拟）、
+film-accumulate 在真 renderer jitter feed 上
+未验（无此 feed）、OCIO Filmic LUT、真 GPU
+帧率未验。帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -1218,7 +1275,8 @@ jitter 为 resample 模拟、motion=jitter delta
   TAA 本面为邻域盒/variance clamp + Karis 权重 +
   Catmull-Rom fetch + EMA 的执行参考（上节），
   temporal/Karis 全链已入 welcome（上节），
-  film+TAA 串联双累积非上游单 film 双模式；
+  film+TAA 已改单选模式（上节，默认 taa-history，
+  legacy double 仅对照）；
   renderer jittered color/velocity prepass 未有；
   anamorphic bloom 双轴已真执行，残余未接
   welcome 链（无 profile 声明）。
