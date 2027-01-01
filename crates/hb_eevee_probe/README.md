@@ -316,6 +316,34 @@ planar coverage/Smith lobe/GGX mip kernel).
   lobe; multi-probe select/influence, SH/volume
   bake loud blocked.
 
+Energy-allocation round (line 4): floor albedo
+was the Extract sRGB spelling #263034 used as
+linear (~6.5x luminance over-read; material-line
+caliber decodes Extract colours before the BxDF,
+body gradient already linear) with gain 0.08
+absorbing the colour-space error, pooling diffuse
+foreground/corners (both-off corner 22.6 vs bob
+12.2) while the body band sat below bob. Landed
+srgb_decode3 single-source FLOOR_COL decode +
+FLOOR_DIRECT_GAIN 1/pi (decode alone overshot
+zone 35.12, gain sweep 0.16/0.24/1/pi measured),
+bloom extraction energy partition (base/refl
+parts extracted once, extract <= scene; old form
+read 2.05 from a 1.2 texel), PANEL_ENV_SPEC_
+WEIGHT=0 (emitter = emissive only). Measured
+(SwiftShader 854x480): reflect+bloom zone
+42.09 -> 39.02 vs bob traced 39.59 (excess
++2.50 -> -0.57, with left-over/centre-under
+cancellation registered, not per-band pass),
+on 38.36, planar +15.57, env +2.91, interaction
++2.42, p999 gap +42.0, reflection plainly
+visible, planar-off none, selftest 114->116.
+Negative probes: env-spec weight 0.5 / gain 0.08
+trip selftest, bad ICD exit 3. Residual: left
+streak/env fallback over, centre body-mirror
+band under (-17.22), corner diffuse still over
+bob, non-floor part albedo decode pending.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:

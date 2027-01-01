@@ -770,3 +770,76 @@ preview/台账；bob traced 唯一验收）。证据新增
   parallax（SH/volume）、SH extraction、volume
   bake 同前 blocked。单探针 parallax 已真执行，
   上节「单探针无 parallax」supersede。
+
+## 能量分配/去双计：地板 albedo 线性化 + bloom 分区（线4，2027-01-01 本地实测）
+
+攻登记残余地板区超额 +2.50（reflect+bloom byte
+42.09 vs bob traced 39.59）。入口同
+`welcome_probe.ml`（SwiftShader 软件 Vulkan，非真
+显卡；帧只进 build/，不进 preview/台账；bob
+traced 唯一验收）。同树基线先精确复现 42.09。
+
+- 分区诊断（先量后修）：超额集中 x0-150（+14.31）、
+  x150-300 streak（+10.74）、前景 y420+（+6.19），
+  body 镜像带 x300-450 反而 -14.93；both-off 角落
+  byte 22.57 vs bob 12.17——无反射无 env 时 diffuse
+  本身已超。根因：地板 albedo 用 Extract sRGB 拼写
+  #263034=0.149,0.188,0.204 当线性值（材料线已立
+  口径：Extract 颜色 sRGB byte/255、进 BxDF 前解码；
+  body 渐变硬编码已是线性，唯地板未解码），亮度约
+  6.5× 过读，FLOOR_DIRECT_GAIN=0.08 是吸收色彩
+  空间错误标定补丁。另两处双计：bloom 提取
+  generic（全 scene）+ refl 项叠加，scene 1.2/off
+  0.2 的 texel 提取 2.05 超过 texel 本身能量；
+  emitter 表面 env-spec 读含自身 panel 的 atlas
+  （上轮去 diffuse 自反馈后残留的 specular 自反馈）。
+- 落地：`reflect_core::srgb_decode3`（标准 sRGB
+  EOTF 自有形式）单源解码 FLOOR_COL（地板 diffuse
+  与 env floor-bounce 同读线性值，diffuse 改用
+  FLOOR_COL 不再 vAlbedo 原值），FLOOR_DIRECT_GAIN
+  0.08→0.31831=1/π（Lambert 分配形式；direct-sum
+  权重仍是命名标定份额，不声称物理 irradiance）；
+  bloom 提取能量分区（base=min(scene,off) 按
+  generic 权重、refl 部分按 max(generic, refl
+  权重×gain)，extract≤scene 逐分量，CPU+GLSL
+  单源）；`PANEL_ENV_SPEC_WEIGHT=0` emitter 辐射
+  =emissive only。自测钉死解码已知点/1/π/双权重 0/
+  分区上限。reflect_core 历史注释头压缩（全文在
+  本 doc），文件均 ≤1000 行。
+- Factorial 证据（SwiftShader 854×480，zone y≥300
+  byte）：基线 42.09（on 41.43、planar-off 27.41、
+  env-off 38.62、both-off 26.61）；preserve-off
+  实验 42.00（-0.09，peak 0.552→0.536，拒绝：可见
+  性代价大于收益）；bloom 分区+emitter env-spec
+  42.08（-0.01 如实：地板 texel 多在 generic 阈值
+  下、emitter env-spec 量级小，机制正确但非主项）；
+  纯解码（gain 0.08）35.12 过冲 -4.47；解码+gain
+  0.16→36.54、0.24→37.84、1/π→39.02。落地
+  reflect+bloom 42.09→39.02（bob 39.59，超额
+  +2.50→-0.57）、on 38.36、planar-off 22.79、
+  env-off 35.45、both-off 22.30；贡献 planar
+  +15.57、env +2.91、interaction +2.42、
+  bloom_planar +16.21、p999 gap +42.0，reflect
+  肉眼可见（目检并排 panel streak + body/logo
+  镜像清晰，planar-off 无反射），refl peak 0.552
+  不变。分区：x0-150 +14.31→+10.93、x150-300
+  +10.74→+8.46、x600-754 +7.61→+3.33、前景
+  y420+ +6.19→+2.46；x300-450 -14.93→-17.22、
+  both-off 角落 22.57→17.65（仍超 bob 12.17）——
+  zone 接近含左右超/中心欠的抵消，如实登记不冒充
+  逐区达标。selftest 114→116、welcome 15、
+  gpu_probe 6 全绿。负向探针：
+  PANEL_ENV_SPEC_WEIGHT=0.5 自测挂（visibility
+  floor）、gain 回退 0.08 自测挂（srgb decode
+  检查），均已还原；无 ICD exit 3 loud BLOCKED、
+  无帧。
+- Blocked/残余：左 streak/env fallback 仍超
+  （x0-300 +10.93/+8.46，streak 比 bob diffuse
+  teal lobe 窄且偏白）、中心 body 镜像带欠
+  -17.22、角落 diffuse 仍超 bob、证据 tonemap
+  暗部抬升；其余 part albedo（eye/cheek/plain）
+  sRGB 拼写未在本节解码（只地板，登记待续）；
+  多探针 select/influence、diffuse parallax
+  （SH/volume）、SH extraction、volume bake
+  同前 blocked。上节「地板区超 +2.50」supersede
+  为 -0.57（含抵消，见上）。
