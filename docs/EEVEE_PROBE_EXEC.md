@@ -532,3 +532,79 @@ build/，不进 preview/台账；bob traced 唯一验收）。
   多次反弹）、GGX convolve 仍 box mip、SH/
   select/volume bake 同前 blocked。上节「真场景
   cubemap capture blocked」已被本节 supersede。
+
+## GGX convolve 真执行 + 地板区收敛（线4 GGX 轮，2027-01-01 本地实测）
+
+攻登记的「GGX convolve 仍 box mip」blocked：env atlas
+的 mip 链此前是逐级 2×2 box 下采样，box 把 softbox
+panel 辐射均匀摊满 texel 足迹——该错过 panel 的方向
+也采到 panel 能量（地板 env 项宽域抬升）、正中方向
+反而被稀释。本轮三条 atlas 链（CPU exec 解析 atlas、
+GPU synthetic atlas、welcome 解析 atlas + 真场景
+cubemap scene atlas）全换 GGX 重要性预滤波真执行。
+入口同 `probe.ml` / `gpu_probe.ml` / `welcome_probe.ml`
+（SwiftShader 软件 Vulkan，非真显卡；帧只进 build/，
+不进 preview/台账；bob traced 唯一验收）。
+
+- 落地：`src/ggx_convolve.rt`（新，CPU 参考 + GLSL
+  单源）：mip k 以 `mip_roughness(k)=k/4×0.7`
+  （`roughness_to_lod` 精确逆映射，自测钉死）从
+  mip0 直积预滤波、不逐级链式模糊；64 样本/ texel，
+  半向量按 GGX CDF 反演重要性采样（alpha=r²，
+  方位分层 + golden-ratio Weyl 序列驱动 CDF 变元，
+  CPU/GLSL 同一序列），估计量为 split-sum 形
+  ΣL(wᵢ)·NdotL/ΣNdotL（N=V=R，D 与 pdf 相消），
+  归一化使常数环境任意 roughness 精确复现（能量
+  守恒自测钉死，不注入不削减）。selftest +7
+  （逆映射/序列分布/半向量瓣宽/常数能量/spike
+  集中：r0.175 峰保留 >35% 且 90° 侧向 <峰 10%/
+  建链/loud 门），95→103（含下条 body env +1）。
+  planar capture mip 链与 bloom 金字塔仍 box
+  （那两处 box 足迹即预期模糊，不冒充 GGX）。
+- 收敛修正两项（同为 env 双计类）：(a) body/panel
+  env spec 漏乘场景 environment intensity
+  （studio:0.25）——与 diffuse/env 轮修的地板
+  env spec 同类 bug，权重常量单源进
+  `reflect_core`（F0+clearcoat×gain）×ENV_I，
+  CPU mirror + 自测钉缩放；(b) body 直射光的
+  per-light ambient floor（0.08/0.25）与下方
+  atlas env diffuse 项双计，且使 planar capture
+  里 body 底面过亮、地板镜像随之抬升——直射改
+  纯 lambert，ambient 只经 env 项到达。
+- 实测（SwiftShader 854×480）：scene atlas GGX
+  peak mip0 4.150→mip1 2.712→mip4 0.306（box
+  mip4 0.735，GGX 把 panel 能量收回 lobe）、
+  mean 0.0721→0.0717→0.0678；解析 atlas peak
+  1.330→0.539。synthetic CPU/GPU 对拍：mip4
+  err mean 0.00017/max 0.0005，sun mip4 box
+  1.754→GGX 0.955，CPU sun r0.35 box 13.490→
+  GGX 2.501（box 虚保留峰），采样探针 err mean
+  0.00021、reflect contrib GPU/CPU 0.1159/0.1160
+  未削。byte 地板区 reflect+bloom 52.19→49.57
+  （bob 39.59，超额 12.60→9.98，-21%）、on
+  51.05→48.48、planar-off 34.52→33.32、env-off
+  48.23→45.56、both-off 33.51→32.11；贡献
+  planar +15.15、env +2.91、interaction +1.70、
+  bloom_planar +16.23、p999 gap +52.4→+61.9
+  （reflect 更可见、未修没，目检并排 panel streak
+  + body 镜像清晰、body 镜像暗度更近 bob）。
+  线性地板 mean 0.0515→0.0495、refl-only mean
+  0.0390→0.0370 peak 0.897→0.872；bloom refl
+  floor glow +0.00968→+0.00910，CPU/GPU glow
+  0.04481/0.04450。welcome checks 13→14（新增
+  GGX peak/mean 门），gpu_probe 6 checks，
+  selftest 103 全绿。负向探针：Weyl 步长改 0.5
+  自测挂（variates duplicate，exit 1）；无 ICD
+  exit 3 loud BLOCKED、无帧。
+- Blocked/残余（如实登记）：地板区仍高于 bob
+  +9.98 byte，残余为 capture body/background
+  亮度（light×1.15 未归一、无阴影、env diffuse
+  系数 0.35 校准）+ 证据 tonemap 分布；body
+  上部 band 均值低于 bob（ambient 改走 env 项后
+  env diffuse/SH 尚未承载全部 ambient，登记待
+  SH extraction 轮）；cubemap 探针单点无
+  parallax/influence、面着色 env 关单次捕获、
+  GGX 预滤波源采样无 pdf lod bias（接缝 clamp
+  vs CPU fold 差已登记、门按此 sizing）、SH/
+  select/volume bake 同前 blocked。上节「GGX
+  convolve 仍 box mip」已被本节 supersede。

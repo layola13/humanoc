@@ -5,8 +5,9 @@
 // of the three probe mechanisms, so reflection pixels are
 // really computed, not registered:
 //   1. sphere probe: analytic environment captured into an
-//      octahedral atlas tile, box-downsampled mip chain
-//      (SPHERE_PROBE_MIPMAP_LEVELS), fold-aware bilinear +
+//      octahedral atlas tile, GGX-importance-convolved mip
+//      chain (ggx_convolve.rt, each level prefiltered from
+//      mip 0 at its roughness), fold-aware bilinear +
 //      roughness trilinear sampling, roughness mix toward
 //      SH irradiance (roughness_mix_factor).
 //   2. planar probe: mirror reflection rendered for real —
@@ -29,6 +30,7 @@
 // preview/similarity/ledger. Deterministic, no IO here
 // (main.rt writes the PPM bytes this module returns).
 
+use crate::ggx_convolve::build_ggx_mip;
 use crate::mirror::{atlas_ppm, ppm_bytes, render_planar, RenderStats};
 use crate::planar::{reflect_direction, reflect_point, sync_planar};
 use crate::sphere::{
@@ -150,35 +152,24 @@ pub fn capture_atlas(kind: u32, constant: Vec3) -> OctahedralAtlas {
         }
         y += 1;
     }
-    // Convolve chain: 2x2 box downsample per level (the
-    // CPU form of the convolve dispatch plan; box mean is
-    // preserved exactly, checked in run_exec).
+    // Convolve chain: GGX importance prefilter per
+    // level, integrated directly from mip 0 at
+    // mip_roughness(mip) (ggx_convolve.rt; the box
+    // downsample it replaces spread panel/sun energy
+    // uniformly over the texel footprint). A failed
+    // build is a programming error here (extent and
+    // mip are compile-time in range), never a silent
+    // box fallback.
     let mut mips: Vec<Vec<Vec3>> = Vec::new();
-    mips.push(level);
     let mut mip = 1usize;
     while mip < SPHERE_PROBE_MIPMAP_LEVELS as usize {
-        let src_extent = ATLAS_EXTENT >> (mip - 1);
-        let dst_extent = ATLAS_EXTENT >> mip;
-        let mut dst: Vec<Vec3> = Vec::new();
-        let mut dy = 0usize;
-        while dy < dst_extent {
-            let mut dx = 0usize;
-            while dx < dst_extent {
-                let sx = dx * 2;
-                let sy = dy * 2;
-                let s = &mips[mip - 1];
-                let sum = s[sy * src_extent + sx]
-                    .add(s[sy * src_extent + sx + 1])
-                    .add(s[(sy + 1) * src_extent + sx])
-                    .add(s[(sy + 1) * src_extent + sx + 1]);
-                dst.push(sum.mul_scalar(0.25));
-                dx += 1;
-            }
-            dy += 1;
-        }
-        mips.push(dst);
+        mips.push(
+            build_ggx_mip(&level, ATLAS_EXTENT, mip)
+                .expect("ggx convolve mip build"),
+        );
         mip += 1;
     }
+    mips.insert(0, level);
     OctahedralAtlas { mips }
 }
 
@@ -406,24 +397,46 @@ pub fn run_exec() -> Result<(ExecStats, Vec<u8>, Vec<u8>), &'static str> {
     }
     n += 1;
 
-    // 3. Mip chain shape + box mean preservation.
+    // 3. Mip chain shape + GGX convolve behaviour:
+    // the sun peak really falls level over level and
+    // the chain mean stays bounded (a normalised
+    // prefilter redistributes energy; it does not
+    // preserve the texel mean exactly like the old
+    // box chain, because octahedral texels subtend
+    // unequal solid angles and the lobe weights the
+    // hemisphere -- constant-env exactness is pinned
+    // in ggx_convolve selftest instead).
     if atlas.mips.len() != SPHERE_PROBE_MIPMAP_LEVELS as usize
         || atlas.extent(0) != 128
         || atlas.extent(4) != 8
     {
         return Err("mip chain shape");
     }
-    let mean_of = |mip: usize| {
-        let mut sum = Vec3::ZERO;
+    let mean_lum_of = |mip: usize| {
+        let mut sum = 0.0f64;
         let mut k = 0usize;
         while k < atlas.mips[mip].len() {
-            sum = sum.add(atlas.mips[mip][k]);
+            sum += lum(atlas.mips[mip][k]);
             k += 1;
         }
-        sum.mul_scalar(1.0 / atlas.mips[mip].len() as f64)
+        sum / atlas.mips[mip].len() as f64
     };
-    if !mean_of(4).equals_approx(mean_of(0), 1e-9) {
-        return Err("mip mean preservation");
+    let peak_lum_of = |mip: usize| {
+        let mut p = 0.0f64;
+        let mut k = 0usize;
+        while k < atlas.mips[mip].len() {
+            p = p.max(lum(atlas.mips[mip][k]));
+            k += 1;
+        }
+        p
+    };
+    if !(peak_lum_of(0) > peak_lum_of(1)
+        && peak_lum_of(1) > peak_lum_of(2)
+        && peak_lum_of(2) > peak_lum_of(4))
+        || mean_lum_of(4) < mean_lum_of(0) * 0.5
+        || mean_lum_of(4) > mean_lum_of(0) * 1.5
+    {
+        return Err("ggx mip chain peak/mean");
     }
     n += 1;
 

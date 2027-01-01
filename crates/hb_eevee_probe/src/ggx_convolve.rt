@@ -1,0 +1,649 @@
+// GGX importance convolve for the sphere-probe
+// octahedral atlas (eevee line 4, GGX convolve
+// round). Until this round every atlas mip was a
+// 2x2 box downsample of the previous level: a box
+// mip spreads a bright softbox panel's radiance
+// uniformly over the whole texel footprint, so
+// directions that should miss the panel still
+// sample panel energy (broad lift of the floor
+// env term) while the direction that hits it is
+// diluted. This module replaces the box chain
+// with a true GGX prefilter: mip k is the
+// split-sum prefiltered radiance at the roughness
+// roughness_to_lod maps to lod k, integrated
+// directly from mip 0 (never chained, so blur
+// does not compound):
+//
+//   L_prefilter(R, r) =
+//     sum_i L(w_i) * max(dot(N, w_i), 0)
+//     / sum_i max(dot(N, w_i), 0),   N = V = R
+//
+// where the half vectors h_i are importance
+// sampled from the GGX distribution D (alpha =
+// r^2) by inverting its CDF, w_i = reflect(-V,
+// h_i). Sampling h from D makes D and the pdf
+// cancel in the estimator, leaving the NdotL
+// weighting above; the normalisation makes a
+// constant environment reproduce exactly at every
+// roughness (energy conserving, selftest-pinned),
+// so the convolve redistributes panel energy
+// into the lobe instead of injecting or trimming
+// it. The deterministic sample sequence (stratified
+// azimuth x golden-ratio Weyl sequence for the CDF
+// variate) is single-sourced here: the CPU
+// reference and the GLSL generator below evaluate
+// the identical sequence, so GPU readback can be
+// asserted against the CPU texel-for-texel.
+// Own formulation (standard GGX CDF inversion);
+// no upstream shader code copied (GPL reference
+// read-only, not consulted). Bob traced remains
+// the sole acceptance truth; frames build/ only.
+
+use crate::sphere::{
+    octahedral_decode, octahedral_encode, roughness_to_lod,
+};
+use crate::types::{
+    vec2, vec3, Vec3, SPHERE_PROBE_MIPMAP_LEVELS,
+    SPHERE_PROBE_MIP_MAX_ROUGHNESS,
+};
+
+/// Importance samples per prefiltered texel. The
+/// atlas is 128x128 with 5 mips (5440 output
+/// texels), so 64 samples is ~350k source fetches
+/// per atlas on the GPU face -- trivial -- while
+/// keeping the narrow mip-1 lobe (roughness 0.175,
+/// alpha 0.031) from aliasing the panel edge.
+pub const GGX_CONVOLVE_SAMPLES: usize = 64;
+
+/// Golden-ratio conjugate driving the Weyl
+/// sequence for the CDF variate: xi_y(i) =
+/// fract((i + 0.5) * phi^-1) is equidistributed
+/// in [0,1) and decorrelated from the stratified
+/// azimuth xi_x(i) = (i + 0.5) / N.
+pub const GGX_WEYL_STEP: f64 = 0.6180339887498949;
+
+const PI: f64 = 3.141592653589793;
+
+/// Roughness a mip level is prefiltered at: the
+/// exact inverse of sphere::roughness_to_lod, so
+/// sampling the chain at roughness r trilinearly
+/// interpolates between prefilters bracketing r.
+/// Mip 4 is 0.7 (SPHERE_PROBE_MIP_MAX_ROUGHNESS),
+/// not 1.0: rougher than that the probe sample
+/// mixes toward SH irradiance instead.
+pub fn mip_roughness(mip: usize) -> f64 {
+    let levels = (SPHERE_PROBE_MIPMAP_LEVELS - 1) as f64;
+    (mip as f64 / levels).min(1.0)
+        * SPHERE_PROBE_MIP_MAX_ROUGHNESS
+}
+
+/// Deterministic sample variates (xi_x, xi_y) for
+/// sample i of GGX_CONVOLVE_SAMPLES. Loud None
+/// out of range, never a wrapped duplicate.
+pub fn sample_variates(i: usize) -> Option<(f64, f64)> {
+    if i >= GGX_CONVOLVE_SAMPLES {
+        return None;
+    }
+    let fi = i as f64 + 0.5;
+    let y = fi * GGX_WEYL_STEP;
+    Some((fi / GGX_CONVOLVE_SAMPLES as f64, y - y.floor()))
+}
+
+/// GGX half vector for variates (xi_x, xi_y) about
+/// unit normal n at the given roughness: invert
+/// the GGX CDF, cos(theta) =
+/// sqrt((1 - xi_y) / (1 + (alpha^2 - 1) xi_y))
+/// with alpha = roughness^2, azimuth 2 pi xi_x.
+/// Roughness 0 is the delta lobe: h = n exactly.
+/// Loud None on bad input.
+pub fn ggx_half_vector(
+    n: Vec3,
+    roughness: f64,
+    xi_x: f64,
+    xi_y: f64,
+) -> Option<Vec3> {
+    if !roughness.is_finite()
+        || roughness < 0.0
+        || roughness > 1.0
+        || !xi_x.is_finite()
+        || !xi_y.is_finite()
+        || xi_y < 0.0
+        || xi_y >= 1.0
+    {
+        return None;
+    }
+    let n = n.try_normalize()?;
+    if roughness == 0.0 {
+        return Some(n);
+    }
+    let alpha = roughness * roughness;
+    let phi = 2.0 * PI * xi_x;
+    let cos_theta = ((1.0 - xi_y)
+        / (1.0 + (alpha * alpha - 1.0) * xi_y))
+        .sqrt();
+    let sin_theta = (1.0 - cos_theta * cos_theta)
+        .max(0.0)
+        .sqrt();
+    // Tangent frame about n (same branch the GLSL
+    // evaluates, so CPU/GPU sample directions agree).
+    let a = if n.z.abs() < 0.999 {
+        vec3(0.0, 0.0, 1.0)
+    } else {
+        vec3(1.0, 0.0, 0.0)
+    };
+    let t = a.cross(n).try_normalize()?;
+    let b = n.cross(t);
+    Some(
+        t.mul_scalar(sin_theta * phi.cos())
+            .add(b.mul_scalar(sin_theta * phi.sin()))
+            .add(n.mul_scalar(cos_theta))
+            .normalize(),
+    )
+}
+
+/// Fold-aware bilinear fetch of the mip-0 octahedral
+/// source (extent x extent texels) in a direction:
+/// out-of-tile indices wrap through the octahedral
+/// fold (decode out-of-range uv, re-encode), the
+/// same topology exec::fetch_fold uses. The GPU
+/// face fetches with a clamp sampler instead, so
+/// texels whose lobe straddles the octahedral seam
+/// differ slightly CPU vs GPU -- registered, and
+/// the readback gate is sized for it.
+fn sample_source(
+    source: &[Vec3],
+    extent: usize,
+    dir: Vec3,
+) -> Option<Vec3> {
+    let uv = octahedral_encode(dir)?;
+    let e = extent as f64;
+    let fx = uv.x * e - 0.5;
+    let fy = uv.y * e - 0.5;
+    let ix = fx.floor() as i64;
+    let iy = fy.floor() as i64;
+    let tx = fx - ix as f64;
+    let ty = fy - iy as f64;
+    let fetch = |x: i64, y: i64| -> Vec3 {
+        let ext = extent as i64;
+        if x >= 0 && y >= 0 && x < ext && y < ext {
+            return source[y as usize * extent + x as usize];
+        }
+        let ouv = vec2(
+            (x as f64 + 0.5) / e,
+            (y as f64 + 0.5) / e,
+        );
+        match octahedral_decode(ouv) {
+            Some(d) => match octahedral_encode(d) {
+                Some(w) => {
+                    let cx = ((w.x * e) as i64)
+                        .min(ext - 1)
+                        .max(0) as usize;
+                    let cy = ((w.y * e) as i64)
+                        .min(ext - 1)
+                        .max(0) as usize;
+                    source[cy * extent + cx]
+                }
+                None => Vec3::ZERO,
+            },
+            None => Vec3::ZERO,
+        }
+    };
+    let top = fetch(ix, iy)
+        .mul_scalar(1.0 - tx)
+        .add(fetch(ix + 1, iy).mul_scalar(tx));
+    let bot = fetch(ix, iy + 1)
+        .mul_scalar(1.0 - tx)
+        .add(fetch(ix + 1, iy + 1).mul_scalar(tx));
+    Some(top.mul_scalar(1.0 - ty).add(bot.mul_scalar(ty)))
+}
+
+/// Prefiltered radiance in direction dir at the
+/// given roughness, integrated from the mip-0
+/// source texels. Roughness 0 returns the source
+/// sample itself (delta lobe, no estimator noise).
+/// Loud None on bad input / degenerate weight.
+pub fn ggx_prefilter(
+    source: &[Vec3],
+    extent: usize,
+    dir: Vec3,
+    roughness: f64,
+) -> Option<Vec3> {
+    if extent < 2
+        || source.len() < extent * extent
+        || !roughness.is_finite()
+        || roughness < 0.0
+        || roughness > 1.0
+    {
+        return None;
+    }
+    let n = dir.try_normalize()?;
+    if roughness == 0.0 {
+        return sample_source(source, extent, n);
+    }
+    let mut acc = Vec3::ZERO;
+    let mut weight = 0.0f64;
+    let mut i = 0usize;
+    while i < GGX_CONVOLVE_SAMPLES {
+        let (xi_x, xi_y) = sample_variates(i)?;
+        let h = ggx_half_vector(n, roughness, xi_x, xi_y)?;
+        // w = reflect(-V, h) with V = N = R.
+        let wi = h
+            .mul_scalar(2.0 * n.dot(h))
+            .sub(n)
+            .normalize();
+        let ndl = n.dot(wi);
+        if ndl > 0.0 {
+            let l = sample_source(source, extent, wi)?;
+            acc = acc.add(l.mul_scalar(ndl));
+            weight += ndl;
+        }
+        i += 1;
+    }
+    if weight <= 0.0 {
+        return None;
+    }
+    Some(acc.mul_scalar(1.0 / weight))
+}
+
+/// Build mip `mip` (1..5) of the atlas chain from
+/// the mip-0 source by GGX prefilter at
+/// mip_roughness(mip): output extent is
+/// extent >> mip, each texel centre decodes to its
+/// direction and integrates the source. Loud None
+/// on bad input; mip 0 is the source itself and
+/// is refused here so callers cannot silently
+/// re-filter it.
+pub fn build_ggx_mip(
+    source: &[Vec3],
+    extent: usize,
+    mip: usize,
+) -> Option<Vec<Vec3>> {
+    if mip == 0
+        || mip >= SPHERE_PROBE_MIPMAP_LEVELS as usize
+        || extent < 2
+        || source.len() < extent * extent
+    {
+        return None;
+    }
+    let dst = extent >> mip;
+    if dst == 0 {
+        return None;
+    }
+    let roughness = mip_roughness(mip);
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut y = 0usize;
+    while y < dst {
+        let mut x = 0usize;
+        while x < dst {
+            let uv = vec2(
+                (x as f64 + 0.5) / dst as f64,
+                (y as f64 + 0.5) / dst as f64,
+            );
+            let dir = octahedral_decode(uv)?;
+            out.push(ggx_prefilter(
+                source, extent, dir, roughness,
+            )?);
+            x += 1;
+        }
+        y += 1;
+    }
+    Some(out)
+}
+
+/// GLSL for one GGX convolve draw: binding 0 is
+/// the mip-0 source view, the target is mip `mip`
+/// of the same atlas image. Constants (sample
+/// count, Weyl step, roughness) are injected from
+/// this module so CPU and GPU evaluate the
+/// identical estimator; octahedral encode/decode
+/// are the same own forms as gpu_shaders /
+/// welcome_shaders. Lowered through hb_pc_spirv
+/// by the GPU faces (SwiftShader software Vulkan
+/// on this host, not a real GPU).
+pub fn ggx_convolve_glsl(mip: usize) -> String {
+    format!(
+        "#version 450\n\
+         layout(location = 0) in vec2 vUv;\n\
+         layout(location = 0) out vec4 outColor;\n\
+         layout(binding = 0) uniform sampler2D srcTex;\n\
+         float signNotZero(float v) {{\n\
+             return v >= 0.0 ? 1.0 : -1.0;\n\
+         }}\n\
+         vec3 octaDecode(vec2 uv) {{\n\
+             vec2 p = uv * 2.0 - 1.0;\n\
+             float z = 1.0 - abs(p.x) - abs(p.y);\n\
+             vec3 d = vec3(p.x, p.y, z);\n\
+             if (z < 0.0) {{\n\
+                 float ox = d.x;\n\
+                 float oy = d.y;\n\
+                 d.x = (1.0 - abs(oy)) * signNotZero(ox);\n\
+                 d.y = (1.0 - abs(ox)) * signNotZero(oy);\n\
+             }}\n\
+             return normalize(d);\n\
+         }}\n\
+         vec2 octaEncode(vec3 dir) {{\n\
+             vec3 d = normalize(dir);\n\
+             float denom = abs(d.x) + abs(d.y) + abs(d.z);\n\
+             vec2 p = vec2(d.x / denom, d.y / denom);\n\
+             if (d.z < 0.0) {{\n\
+                 float ox = p.x;\n\
+                 float oy = p.y;\n\
+                 p.x = (1.0 - abs(oy)) * signNotZero(ox);\n\
+                 p.y = (1.0 - abs(ox)) * signNotZero(oy);\n\
+             }}\n\
+             return p * 0.5 + 0.5;\n\
+         }}\n\
+         void main() {{\n\
+             vec3 n = octaDecode(vUv);\n\
+             float roughness = {:.6};\n\
+             float alpha = roughness * roughness;\n\
+             vec3 a = vec3(0.0, 0.0, 1.0);\n\
+             if (abs(n.z) >= 0.999) {{\n\
+                 a = vec3(1.0, 0.0, 0.0);\n\
+             }}\n\
+             vec3 t = normalize(cross(a, n));\n\
+             vec3 b = cross(n, t);\n\
+             vec3 acc = vec3(0.0, 0.0, 0.0);\n\
+             float weight = 0.0;\n\
+             for (int i = 0; i < {}; i++) {{\n\
+                 float fi = float(i) + 0.5;\n\
+                 float xiX = fi / {:.1};\n\
+                 float wy = fi * {:.10};\n\
+                 float xiY = wy - floor(wy);\n\
+                 float phi = 6.283185307179586 * xiX;\n\
+                 float cosTheta = sqrt((1.0 - xiY)\n\
+                     / (1.0 + (alpha * alpha - 1.0) * xiY));\n\
+                 float sinTheta = sqrt(max(\n\
+                     1.0 - cosTheta * cosTheta, 0.0));\n\
+                 vec3 h = normalize(\n\
+                     t * (sinTheta * cos(phi))\n\
+                     + b * (sinTheta * sin(phi))\n\
+                     + n * cosTheta);\n\
+                 vec3 wi = normalize(\n\
+                     h * (2.0 * dot(n, h)) - n);\n\
+                 float ndl = dot(n, wi);\n\
+                 if (ndl > 0.0) {{\n\
+                     acc += textureLod(srcTex,\n\
+                         octaEncode(wi), 0.0).rgb * ndl;\n\
+                     weight += ndl;\n\
+                 }}\n\
+             }}\n\
+             outColor = vec4(acc / weight, 1.0);\n\
+         }}\n",
+        mip_roughness(mip),
+        GGX_CONVOLVE_SAMPLES,
+        GGX_CONVOLVE_SAMPLES as f64,
+        GGX_WEYL_STEP
+    )
+}
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// CPU selftest for the GGX convolve face.
+pub fn selftest_ggx_convolve() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Mip roughness is the exact inverse of the
+    // sampling lod mapping at every level.
+    let mut mip = 0usize;
+    while mip < SPHERE_PROBE_MIPMAP_LEVELS as usize {
+        if (roughness_to_lod(mip_roughness(mip)) - mip as f64)
+            .abs()
+            > 1e-12
+        {
+            return Err("ggx convolve mip roughness inverse");
+        }
+        mip += 1;
+    }
+    if mip_roughness(0) != 0.0
+        || (mip_roughness(4)
+            - SPHERE_PROBE_MIP_MAX_ROUGHNESS)
+            .abs()
+            > 1e-12
+    {
+        return Err("ggx convolve mip roughness endpoints");
+    }
+    n += 1;
+    // Sample sequence: in [0,1), azimuth stratified
+    // (exact i/N grid), Weyl variate equidistributed
+    // (mean ~0.5, no duplicates at 1e-9).
+    let mut mean_y = 0.0f64;
+    let mut i = 0usize;
+    while i < GGX_CONVOLVE_SAMPLES {
+        let (xi_x, xi_y) = match sample_variates(i) {
+            Some(v) => v,
+            None => return Err("ggx convolve variates"),
+        };
+        if !(xi_x > 0.0 && xi_x < 1.0)
+            || !(xi_y >= 0.0 && xi_y < 1.0)
+            || (xi_x
+                - (i as f64 + 0.5)
+                    / GGX_CONVOLVE_SAMPLES as f64)
+                .abs()
+                > 1e-15
+        {
+            return Err("ggx convolve variates range");
+        }
+        mean_y += xi_y;
+        let mut j = i + 1;
+        while j < GGX_CONVOLVE_SAMPLES {
+            let (_, other_y) = match sample_variates(j) {
+                Some(v) => v,
+                None => return Err("ggx convolve variates"),
+            };
+            if (xi_y - other_y).abs() < 1e-9 {
+                return Err("ggx convolve variates duplicate");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    mean_y /= GGX_CONVOLVE_SAMPLES as f64;
+    if (mean_y - 0.5).abs() > 0.02
+        || sample_variates(GGX_CONVOLVE_SAMPLES).is_some()
+    {
+        return Err("ggx convolve variates distribution");
+    }
+    n += 1;
+    // Half vectors: unit, in the hemisphere, delta
+    // at roughness 0, and the lobe really widens
+    // (mean cos(theta) falls) with roughness.
+    let axis = vec3(0.3, -0.4, 0.85).normalize();
+    let mut mean_cos = [0.0f64; 3];
+    let roughs = [0.175, 0.35, 0.7];
+    let mut k = 0usize;
+    while k < 3 {
+        let mut sum = 0.0f64;
+        i = 0;
+        while i < GGX_CONVOLVE_SAMPLES {
+            let (xi_x, xi_y) = match sample_variates(i) {
+                Some(v) => v,
+                None => return Err("ggx convolve half"),
+            };
+            let h = match ggx_half_vector(
+                axis, roughs[k], xi_x, xi_y,
+            ) {
+                Some(h) => h,
+                None => return Err("ggx convolve half"),
+            };
+            if (h.length() - 1.0).abs() > 1e-12
+                || axis.dot(h) <= 0.0
+                || axis.dot(h) > 1.0 + 1e-12
+            {
+                return Err("ggx convolve half hemisphere");
+            }
+            sum += axis.dot(h);
+            i += 1;
+        }
+        mean_cos[k] = sum / GGX_CONVOLVE_SAMPLES as f64;
+        k += 1;
+    }
+    let delta = match ggx_half_vector(axis, 0.0, 0.31, 0.77) {
+        Some(h) => h,
+        None => return Err("ggx convolve half delta"),
+    };
+    if !delta.equals_approx(axis, 1e-12)
+        || !(mean_cos[0] > mean_cos[1]
+            && mean_cos[1] > mean_cos[2])
+        || mean_cos[0] < 0.99
+    {
+        return Err("ggx convolve half lobe width");
+    }
+    n += 1;
+    // Constant environment reproduces exactly at
+    // every roughness (normalised estimator: no
+    // energy injected or trimmed by the convolve).
+    let extent = 32usize;
+    let constant = vec3(0.4, 0.25, 0.9);
+    let const_src = vec![constant; extent * extent];
+    let dirs = [
+        vec3(0.0, 0.0, 1.0),
+        vec3(1.0, 0.2, -0.3).normalize(),
+        vec3(-0.5, 0.8, -0.6).normalize(),
+    ];
+    let mut d = 0usize;
+    while d < dirs.len() {
+        k = 0;
+        while k < 3 {
+            let got = match ggx_prefilter(
+                &const_src, extent, dirs[d], roughs[k],
+            ) {
+                Some(c) => c,
+                None => return Err("ggx convolve constant"),
+            };
+            if !got.equals_approx(constant, 1e-12) {
+                return Err("ggx convolve constant energy");
+            }
+            k += 1;
+        }
+        d += 1;
+    }
+    n += 1;
+    // Spike environment (one bright panel texel on
+    // a dark field): on-axis peak falls monotone
+    // with roughness, and the lobe concentrates --
+    // at mip-1 roughness the on-axis value keeps
+    // most of the spike while a direction 90
+    // degrees away stays near the dark field,
+    // where a box mip of the same footprint would
+    // lift both toward the footprint mean.
+    let spike_dir = vec3(0.25, 0.55, 0.8).normalize();
+    let mut spike_src = vec![vec3(0.02, 0.02, 0.02);
+        extent * extent];
+    let mut y = 0usize;
+    while y < extent {
+        let mut x = 0usize;
+        while x < extent {
+            let uv = vec2(
+                (x as f64 + 0.5) / extent as f64,
+                (y as f64 + 0.5) / extent as f64,
+            );
+            let dir = match octahedral_decode(uv) {
+                Some(v) => v,
+                None => return Err("ggx convolve spike"),
+            };
+            if dir.dot(spike_dir) > 0.995 {
+                spike_src[y * extent + x] =
+                    vec3(4.0, 3.6, 3.2);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut peaks = [0.0f64; 4];
+    let all_roughs = [0.0, 0.175, 0.35, 0.7];
+    k = 0;
+    while k < 4 {
+        peaks[k] = match ggx_prefilter(
+            &spike_src, extent, spike_dir, all_roughs[k],
+        ) {
+            Some(c) => lum(c),
+            None => return Err("ggx convolve spike peak"),
+        };
+        k += 1;
+    }
+    let side_dir = vec3(-0.8, 0.55, -0.25).normalize();
+    let side = match ggx_prefilter(
+        &spike_src, extent, side_dir, 0.175,
+    ) {
+        Some(c) => lum(c),
+        None => return Err("ggx convolve spike side"),
+    };
+    if !(peaks[0] > peaks[1]
+        && peaks[1] > peaks[2]
+        && peaks[2] > peaks[3])
+        || peaks[1] < peaks[0] * 0.35
+        || side > 0.1
+        || side > peaks[1] * 0.1
+    {
+        return Err("ggx convolve spike concentration");
+    }
+    n += 1;
+    // Built mip levels: extents halve, constant
+    // source stays constant through the chain, and
+    // the spike peak falls level over level.
+    let const_mip2 = match build_ggx_mip(&const_src, extent, 2)
+    {
+        Some(m) => m,
+        None => return Err("ggx convolve build mip"),
+    };
+    if const_mip2.len() != 64 {
+        return Err("ggx convolve build extent");
+    }
+    i = 0;
+    while i < const_mip2.len() {
+        if !const_mip2[i].equals_approx(constant, 1e-12) {
+            return Err("ggx convolve build constant");
+        }
+        i += 1;
+    }
+    let mut level_peak = [0.0f64; 2];
+    let mut lv = 0usize;
+    while lv < 2 {
+        let built =
+            match build_ggx_mip(&spike_src, extent, lv + 1) {
+                Some(m) => m,
+                None => return Err("ggx convolve build spike"),
+            };
+        let mut p = 0.0f64;
+        i = 0;
+        while i < built.len() {
+            p = p.max(lum(built[i]));
+            i += 1;
+        }
+        level_peak[lv] = p;
+        lv += 1;
+    }
+    if !(level_peak[0] > level_peak[1]
+        && level_peak[1] > 0.02)
+    {
+        return Err("ggx convolve build peak fall");
+    }
+    n += 1;
+    // Loud doors: bad roughness / direction /
+    // source / mip never silently prefilter.
+    if ggx_prefilter(&const_src, extent, Vec3::ZERO, 0.35)
+        .is_some()
+        || ggx_prefilter(
+            &const_src,
+            extent,
+            dirs[0],
+            f64::NAN,
+        )
+        .is_some()
+        || ggx_prefilter(&const_src, extent, dirs[0], -0.1)
+            .is_some()
+        || ggx_prefilter(&const_src[..8], extent, dirs[0], 0.35)
+            .is_some()
+        || build_ggx_mip(&const_src, extent, 0).is_some()
+        || build_ggx_mip(&const_src, extent, 5).is_some()
+        || ggx_half_vector(axis, 0.35, 0.5, 1.0).is_some()
+        || ggx_half_vector(Vec3::ZERO, 0.35, 0.5, 0.5)
+            .is_some()
+    {
+        return Err("ggx convolve loud doors");
+    }
+    n += 1;
+    Ok(n)
+}

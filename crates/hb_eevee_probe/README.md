@@ -12,9 +12,9 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 91 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 103 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
-bright core + lit diffuse + visibility floors).
+bright core + lit diffuse + cubemap + GGX convolve).
 
 ## Landed
 
@@ -75,7 +75,8 @@ bright core + lit diffuse + visibility floors).
 ## Exec face (line 4 exec round)
 
 - `src/exec.rt` — octahedral atlas capture (128 tile,
-  analytic HDR env), 5-level box mip chain, fold-aware
+  analytic HDR env), 5-level GGX-convolved mip chain
+  (`src/ggx_convolve.rt`), fold-aware
   bilinear + roughness trilinear sampling, roughness mix
   to SH diffuse; SH L0+L1 projection by Fibonacci
   quadrature vs closed-form coefficients/irradiance.
@@ -239,12 +240,21 @@ bright core + lit diffuse + visibility floors).
   brightness + evidence-tonemap distribution,
   registered residual. Detail:
   docs/EEVEE_PROBE_EXEC.md.
+  Cubemap + GGX convolve rounds: true scene cubemap
+  atlas (52.19) then GGX importance prefilter chain
+  replacing box mips on analytic/scene/synthetic
+  atlases (CPU+GPU same 64-sample sequence, mip4
+  readback err mean 0.00017), body env-spec ENV_I
+  factor restored, direct-light ambient floors
+  removed as env-diffuse double count; reflect+bloom
+  byte floor zone 52.19 -> 49.57 vs bob 39.59
+  (excess -21%), planar +15.15, env +2.91, p999 gap
+  +61.9, reflection plainly visible. Detail:
+  docs/EEVEE_PROBE_EXEC.md.
 
 ## Loud blocked / residuals
 
-- GPU execution still blocked: cubemap scene capture
-  (atlas capture here evaluates the analytic env, not a
-  rendered scene), GGX importance convolve (box here),
+- GPU execution still blocked:
   SH extraction/sum + roughness mix-to-SH shader,
   sunlight extraction, probe select shader, irradiance
   atlas composition, volume/surfel bake passes

@@ -171,9 +171,13 @@ let vulkan_flag () =
    cubemap round cut it further to 52.19 by
    capturing the true scene cubemap into the env
    atlas and removing the CORE_BOOST energy
-   injection; the remaining gap is capture
-   body/background brightness + evidence-tonemap
-   distribution, reported, never hidden). *)
+   injection; GGX convolve round cut it to 49.57
+   (GGX importance prefilter atlas chain + body
+   env-spec ENV_I factor + direct-light ambient
+   floors removed as env-diffuse double count);
+   the remaining gap is capture body/background
+   brightness + evidence-tonemap distribution,
+   reported, never hidden). *)
 type zone = { zmean : float; zp999 : float; zmax : float }
 
 let ppm_zone path =
@@ -319,12 +323,12 @@ let floor_zone_report bob =
     (fun l -> output_string oc (l ^ "\n"))
     (lines @ [ contrib ]);
   close_out oc;
-  (* Visibility floors (measured cubemap round:
-     planar +16.53, env +2.83, interaction +1.81,
-     bloom_floor +1.13, bloom_planar +17.65, p999
-     gap +52.4; floors sit far below all of them,
-     so trimming the mean cannot trim the
-     reflection away unseen). *)
+  (* Visibility floors (measured GGX convolve
+     round: planar +15.15, env +2.91, interaction
+     +1.70, bloom_floor +1.09, bloom_planar
+     +16.23, p999 gap +61.9; floors sit far below
+     all of them, so trimming the mean cannot trim
+     the reflection away unseen). *)
   if planar < 5.0 || env < 1.0 || bloom_floor < 0.5
      || bloom_planar < 5.0
      || (snd on).zp999 -. (snd planar_off).zp999 < 20.0
