@@ -1,0 +1,436 @@
+# Eevee 全量台账（eevee 分支，线8/8）
+
+快照：上游 Blender main `0b1a7e06ba6e68b1676ff6a9835ed1923fa5b18a`
+（2026-12-31，"Refactor: Port some compositor shaders into BSL"），
+清点面 `source/blender/draw/engines/eevee/` 全部文件（只读，
+2027-01-01 实测）。行数口径：文件物理行（末行无换行也计 1）。
+上游许可 GPL-2.0-or-later（文件头 SPDX 实测）：按 AGENTS.md
+许可红线，GPL 代码一行不抄——语义重实现，数据表/LUT 另行决策
+（见 blocked #5/#6）。本台账只登记，不转写任何上游 body。
+
+## 状态口径（不注水）
+
+- 清点登记：**219 文件 / 115724 行**（下表逐文件）。
+- 语义抄入：**0**（本线口径；他线 crate 进度各自台账，不在此代报）。
+  登记 ≠ 抄入，抄入 ≠ 执行完成。
+- 执行完成：**0**（本线）。无 Eevee pass 真跑，无帧、无预览、
+  不进相似度/verify 台账；bob traced 仍是唯一验收真相。
+- 不给完成率百分比；各线独立计数，不跨线求和冒充进度。
+- `eevee_lut.cc` 一文件 55554 行（LTC/sheen 等数据表），
+  占总行数 48%；剔除它后 60170 行。
+  行数对比一律标注含/不含 lut，不拿数据表撑工作量。
+
+## 总量（按面拆）
+
+| 面 | 文件 | 行 |
+|---|---:|---:|
+| 宿主 C++（根目录 .cc/.hh/.h） | 83 | 83697 |
+| 其中 eevee_lut.cc 数据表 | 1 | 55554 |
+| BSL shader（shaders/*.bsl.hh） | 134 | 31850 |
+| shaders/ 构建+lint（CMakeLists.txt + bsl_shader_linting.cc） | 2 | 177 |
+| **合计** | **219** | **115724** |
+
+扩展名：`.cc` 32 文件 73742 行 / `.h` 1 文件 27 行 / `.hh` 185 文件 41916 行 / `.txt` 1 文件 39 行。
+根目录 36 个模块组（同 stem 的 .cc/.hh/_shared.hh 归一组，见下）。
+
+## BSL stage 拆分（入口属性实测）
+
+stage 按文件内 `[[vertex]]`/`[[fragment]]`/`[[compute]]` 属性判定；
+无入口属性 = lib chunk（被入口 shader include 的库面）。
+
+| stage | 文件 | 行 |
+|---|---:|---:|
+| lib | 98 | 21097 |
+| vertex | 9 | 1672 |
+| fragment | 8 | 1334 |
+| vertex+fragment | 14 | 4818 |
+| compute | 5 | 2929 |
+
+BSL `#include` 共 682 条：eevee 内部 416，外部 `gpu_*` 196、
+`draw_*` 70——外部面不在本清点内，是 blocked #2 的依赖面。
+
+## 8 线映射
+
+crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
+只作映射对齐，不代报其进度）。每上游文件恰归一线，无双计。
+
+| 线 | 范围 | crate | 上游模块/域 | 文件 | 行 | 其中 BSL |
+|---|---|---|---|---:|---:|---:|
+| 1 | 核心/实例/同步/视图/相机 | hb_eevee_core | engine/instance/sync/view/camera/transform/defines/debug/uniform(shared) | 19 | 5486 | 4 |
+| 2 | 材质/节点/BxDF | hb_eevee_material | material/world/lookdev/precompute | 41 | 7776 | 31 |
+| 3 | 光照/阴影 | hb_eevee_light | light/shadow/lightcache | 32 | 9273 | 24 |
+| 4 | 光探针/GI/光追 | hb_eevee_probe | lightprobe/lightprobe_planar/lightprobe_sphere/lightprobe_volume/raytrace | 34 | 11230 | 22 |
+| 5 | 体积/次表面/LUT | hb_eevee_volume | volume/subsurface/lut | 14 | 58469 | 6 |
+| 6 | 胶片/后期/采样/AO | hb_eevee_post | film/depth_of_field/motion_blur/velocity/cryptomatte/sampling/hizbuffer/ambient_occlusion | 41 | 11857 | 19 |
+| 7 | 延迟管线/GBuffer/shader 宿主 | hb_eevee_deferred | pipeline/gbuffer/renderbuffers/shader + shaders/CMakeLists.txt + shaders/bsl_shader_linting.cc | 38 | 11633 | 28 |
+| 8 | 台账 + BSL 清单登记（本线） | hb_eevee_shader | （无上游文件；own docs/EEVEE_LEDGER.md + crates/hb_eevee_shader/，登记全部 134 BSL） | 0 | 0 | 0 |
+
+注：线5 行数含 lut 数据表 55554 行，剔除后线5 为 2915 行；
+线8 无上游文件归属，登记面覆盖全部 134 BSL（不重复计数）。
+
+## 根目录模块组（36 组）
+
+| 模块 | 文件 | 行 | 线 |
+|---|---:|---:|---:|
+| eevee_ambient_occlusion | 2 | 164 | 6 |
+| eevee_camera | 3 | 788 | 1 |
+| eevee_cryptomatte | 2 | 222 | 6 |
+| eevee_debug | 1 | 78 | 1 |
+| eevee_defines | 1 | 327 | 1 |
+| eevee_depth_of_field | 3 | 1143 | 6 |
+| eevee_engine | 2 | 137 | 1 |
+| eevee_film | 3 | 1749 | 6 |
+| eevee_gbuffer | 1 | 254 | 7 |
+| eevee_hizbuffer | 3 | 297 | 6 |
+| eevee_instance | 2 | 1489 | 1 |
+| eevee_light | 3 | 1228 | 3 |
+| eevee_lightcache | 2 | 449 | 3 |
+| eevee_lightprobe | 3 | 915 | 4 |
+| eevee_lightprobe_planar | 2 | 325 | 4 |
+| eevee_lightprobe_sphere | 2 | 613 | 4 |
+| eevee_lightprobe_volume | 2 | 1785 | 4 |
+| eevee_lookdev | 2 | 881 | 2 |
+| eevee_lut | 2 | 55602 | 5 |
+| eevee_material | 3 | 956 | 2 |
+| eevee_motion_blur | 3 | 458 | 6 |
+| eevee_pipeline | 2 | 2777 | 7 |
+| eevee_precompute | 3 | 257 | 2 |
+| eevee_raytrace | 3 | 1282 | 4 |
+| eevee_renderbuffers | 3 | 329 | 7 |
+| eevee_sampling | 3 | 830 | 6 |
+| eevee_shader | 2 | 2243 | 7 |
+| eevee_shadow | 3 | 2312 | 3 |
+| eevee_subsurface | 3 | 381 | 5 |
+| eevee_sync | 2 | 654 | 1 |
+| eevee_transform | 1 | 117 | 1 |
+| eevee_uniform | 1 | 125 | 1 |
+| eevee_velocity | 3 | 725 | 6 |
+| eevee_view | 2 | 695 | 1 |
+| eevee_volume | 3 | 801 | 5 |
+| eevee_world | 2 | 309 | 2 |
+
+## BSL 域（按文件名前缀）
+
+| 域 | 文件 | 行 | 线 |
+|---|---:|---:|---:|
+| attributes | 5 | 270 | 2 |
+| bxdf | 7 | 2240 | 2 |
+| camera | 1 | 325 | 1 |
+| closure | 1 | 59 | 2 |
+| colorspace | 1 | 99 | 2 |
+| cryptomatte | 2 | 214 | 6 |
+| debug | 1 | 675 | 1 |
+| deferred | 4 | 1204 | 7 |
+| depth_of_field | 9 | 3081 | 6 |
+| fast_gi | 1 | 1138 | 4 |
+| film | 1 | 1564 | 6 |
+| filter | 1 | 66 | 6 |
+| forward | 2 | 282 | 7 |
+| gbuffer | 3 | 1315 | 7 |
+| geom | 7 | 638 | 2 |
+| hiz | 2 | 266 | 6 |
+| light | 7 | 1860 | 3 |
+| lightprobe | 9 | 2351 | 4 |
+| lookdev | 2 | 227 | 2 |
+| ltc | 2 | 638 | 5 |
+| material | 1 | 92 | 2 |
+| motion_blur | 1 | 603 | 6 |
+| nodetree | 6 | 1661 | 2 |
+| occupancy | 2 | 304 | 7 |
+| pipeline | 1 | 44 | 7 |
+| ray | 7 | 2173 | 4 |
+| renderpass | 2 | 112 | 7 |
+| reverse_z | 1 | 35 | 6 |
+| sampling | 1 | 49 | 6 |
+| shadow | 17 | 3424 | 3 |
+| subsurface | 2 | 328 | 5 |
+| surf | 9 | 1531 | 7 |
+| surfel | 5 | 648 | 4 |
+| test | 5 | 1061 | 7 |
+| thickness | 1 | 87 | 2 |
+| uniform | 1 | 17 | 1 |
+| utility | 1 | 59 | 1 |
+| velocity | 1 | 391 | 6 |
+| volume | 2 | 719 | 5 |
+
+## blocked 清单（登记，不假修）
+
+1. **BSL body 未转写 134/134**：hb_eevee_shader 只登记名字/域/stage/行数/线；body() 一律 loud blocked（NotTranscribed/Unknown 区分），不返回空串、不程序化冒充。各线转写后逐个出清。
+2. **BSL 前端/编译面缺失**：BSL 是类 C++ shader 语言，靠 Blender gpu/draw 的 BSL 基础设施（create-info、转译）编译；该面在 eevee/ 之外未清点。BSL 外部 include gpu_* 196 + draw_* 70 条。无前端则任何 BSL 都不能真编译/真执行，chunk 转写完也不等于抄完。
+3. **GPU 执行未接**：无 Eevee pass 接 hb_gpu/bob 真跑；本机 SwiftShader 是软件 Vulkan（非真显卡），真 GPU 帧率/行为未验。执行帧不进 preview/相似度/verify。
+4. **材质节点树编译依赖**：nodetree_* BSL 由 Blender 节点系统生成/驱动，节点图、closure 展开在 eevee/ 之外；只抄 eevee/ 内文件接不通材质。
+5. **LUT 数据表 55554 行**：eevee_lut.cc 是 LTC/sheen 等拟合数据表。GPL 数据整表搬入与许可红线冲突；重生成（bxdf_lut_gen/ltc 路径）或语义重拟合待决策，未决策前不搬、不计工作量。
+6. **GPL-2.0-or-later 许可**：上游全 GPL。逐字转写 body 会污染本仓许可；路线定为语义重实现（同 mpfb2 GPL 代码一行不抄先例）。若要改路线须用户决策。
+7. **eevee/ 外依赖未清点**：draw 引擎基础设施（DRW）、gpu 模块、DNA/RNA、depsgraph、compositor、OCIO 色彩、cryptomatte 库等均不在本清点面；接通 Eevee 的真实总量大于本台账 219 文件。
+8. **烘焙/缓存持久化**：lightcache、lightprobe sphere/volume bake 的落盘与资产 IO 未接；lookdev HDRI 等资产未克隆/未登记。
+9. **上游 test shader 无 harness**：eevee_test_* 5 文件 1061 行，上游 GPU test harness 不在本仓，登记不等于验过。
+10. **验收口径未定**：Eevee 例/预览/相似度标准未定（Bevy 90% 口径不自动套用）；定版前不报任何达标数。
+11. **hb_eevee_shader 未接线**：本线只改 docs/EEVEE_LEDGER.md 与 crates/hb_eevee_shader/；未接 hb_cli selftest 表与 tools/build.ml（他线路径），接线债登记待协调者/对应线。
+
+## 本线落地（线8）
+
+- `crates/hb_eevee_shader/`：Rattle 登记 crate（lib +
+  registry_surface 59 / registry_light 46 / registry_effects 29
+  + selftest）。每行：name/domain/stage/lines/line。
+- selftest 11 checks（census 总数/stage 拆/线拆/唯一性/
+  lookup 精确匹配/body 全量 loud blocked 负向探针），
+  `--unproved` + 预编译 std `.rti` 实跑通过。
+- 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
+
+## 全量文件表（219，逐文件）
+
+### 线1 核心/实例/同步/视图/相机（19 文件 / 5486 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_camera.cc | 504 | camera | cc |
+| eevee_camera.hh | 191 | camera | hh |
+| eevee_camera_shared.hh | 93 | camera | hh |
+| eevee_debug_shared.hh | 78 | debug | hh |
+| eevee_defines.hh | 327 | defines | hh |
+| eevee_engine.cc | 110 | engine | cc |
+| eevee_engine.h | 27 | engine | h |
+| eevee_instance.cc | 1072 | instance | cc |
+| eevee_instance.hh | 417 | instance | hh |
+| eevee_sync.cc | 555 | sync | cc |
+| eevee_sync.hh | 99 | sync | hh |
+| eevee_transform.hh | 117 | transform | hh |
+| eevee_uniform_shared.hh | 125 | uniform | hh |
+| eevee_view.cc | 494 | view | cc |
+| eevee_view.hh | 201 | view | hh |
+| shaders/eevee_camera_lib.bsl.hh | 325 | camera | lib |
+| shaders/eevee_debug.bsl.hh | 675 | debug | vertex+fragment |
+| shaders/eevee_uniform.bsl.hh | 17 | uniform | lib |
+| shaders/eevee_utility_tx.bsl.hh | 59 | utility | lib |
+
+### 线2 材质/节点/BxDF（41 文件 / 7776 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_lookdev.cc | 653 | lookdev | cc |
+| eevee_lookdev.hh | 228 | lookdev | hh |
+| eevee_material.cc | 437 | material | cc |
+| eevee_material.hh | 442 | material | hh |
+| eevee_material_shared.hh | 77 | material | hh |
+| eevee_precompute.cc | 52 | precompute | cc |
+| eevee_precompute.hh | 173 | precompute | hh |
+| eevee_precompute_shared.hh | 32 | precompute | hh |
+| eevee_world.cc | 175 | world | cc |
+| eevee_world.hh | 134 | world | hh |
+| shaders/eevee_attributes_curves_lib.bsl.hh | 63 | attributes | lib |
+| shaders/eevee_attributes_mesh_lib.bsl.hh | 59 | attributes | lib |
+| shaders/eevee_attributes_pointcloud_lib.bsl.hh | 50 | attributes | lib |
+| shaders/eevee_attributes_volume_lib.bsl.hh | 50 | attributes | lib |
+| shaders/eevee_attributes_world_lib.bsl.hh | 48 | attributes | lib |
+| shaders/eevee_bxdf.bsl.hh | 199 | bxdf | lib |
+| shaders/eevee_bxdf_diffuse.bsl.hh | 304 | bxdf | lib |
+| shaders/eevee_bxdf_lut_gen.bsl.hh | 732 | bxdf | compute |
+| shaders/eevee_bxdf_lut_lib.bsl.hh | 177 | bxdf | lib |
+| shaders/eevee_bxdf_microfacet.bsl.hh | 569 | bxdf | lib |
+| shaders/eevee_bxdf_sheen.bsl.hh | 122 | bxdf | lib |
+| shaders/eevee_bxdf_types.bsl.hh | 137 | bxdf | lib |
+| shaders/eevee_closure.bsl.hh | 59 | closure | lib |
+| shaders/eevee_colorspace_lib.bsl.hh | 99 | colorspace | lib |
+| shaders/eevee_geom_curves.bsl.hh | 144 | geom | vertex |
+| shaders/eevee_geom_gsplat.bsl.hh | 123 | geom | vertex |
+| shaders/eevee_geom_mesh.bsl.hh | 104 | geom | vertex |
+| shaders/eevee_geom_pointcloud.bsl.hh | 126 | geom | vertex |
+| shaders/eevee_geom_types_lib.bsl.hh | 47 | geom | lib |
+| shaders/eevee_geom_volume.bsl.hh | 52 | geom | vertex |
+| shaders/eevee_geom_world.bsl.hh | 42 | geom | vertex |
+| shaders/eevee_lookdev_copy_world.bsl.hh | 136 | lookdev | lib |
+| shaders/eevee_lookdev_display.bsl.hh | 91 | lookdev | vertex+fragment |
+| shaders/eevee_material_variants.bsl.hh | 92 | material | lib |
+| shaders/eevee_nodetree.bsl.hh | 13 | nodetree | lib |
+| shaders/eevee_nodetree_closures_lib.bsl.hh | 105 | nodetree | lib |
+| shaders/eevee_nodetree_frag_lib.bsl.hh | 43 | nodetree | lib |
+| shaders/eevee_nodetree_lib.bsl.hh | 1456 | nodetree | lib |
+| shaders/eevee_nodetree_type.bsl.hh | 22 | nodetree | lib |
+| shaders/eevee_nodetree_vert_lib.bsl.hh | 22 | nodetree | lib |
+| shaders/eevee_thickness_lib.bsl.hh | 87 | thickness | lib |
+
+### 线3 光照/阴影（32 文件 / 9273 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_light.cc | 695 | light | cc |
+| eevee_light.hh | 224 | light | hh |
+| eevee_light_shared.hh | 309 | light | hh |
+| eevee_lightcache.cc | 367 | lightcache | cc |
+| eevee_lightcache.hh | 82 | lightcache | hh |
+| eevee_shadow.cc | 1436 | shadow | cc |
+| eevee_shadow.hh | 500 | shadow | hh |
+| eevee_shadow_shared.hh | 376 | shadow | hh |
+| shaders/eevee_light_culling.bsl.hh | 563 | light | vertex+fragment |
+| shaders/eevee_light_data.bsl.hh | 20 | light | lib |
+| shaders/eevee_light_eval.bsl.hh | 190 | light | lib |
+| shaders/eevee_light_iter.bsl.hh | 277 | light | lib |
+| shaders/eevee_light_lib.bsl.hh | 283 | light | lib |
+| shaders/eevee_light_shadow_setup.bsl.hh | 357 | light | lib |
+| shaders/eevee_light_shape_display.bsl.hh | 170 | light | vertex+fragment |
+| shaders/eevee_shadow.bsl.hh | 97 | shadow | lib |
+| shaders/eevee_shadow_page_allocate.bsl.hh | 59 | shadow | lib |
+| shaders/eevee_shadow_page_clear.bsl.hh | 37 | shadow | lib |
+| shaders/eevee_shadow_page_defrag.bsl.hh | 65 | shadow | lib |
+| shaders/eevee_shadow_page_free.bsl.hh | 70 | shadow | lib |
+| shaders/eevee_shadow_page_mask.bsl.hh | 231 | shadow | lib |
+| shaders/eevee_shadow_page_ops.bsl.hh | 235 | shadow | lib |
+| shaders/eevee_shadow_tag_update.bsl.hh | 150 | shadow | vertex+fragment |
+| shaders/eevee_shadow_tag_usage.bsl.hh | 378 | shadow | lib |
+| shaders/eevee_shadow_tag_usage_transparent.bsl.hh | 295 | shadow | vertex+fragment |
+| shaders/eevee_shadow_tilemap_amend.bsl.hh | 142 | shadow | lib |
+| shaders/eevee_shadow_tilemap_bounds.bsl.hh | 160 | shadow | lib |
+| shaders/eevee_shadow_tilemap_finalize.bsl.hh | 283 | shadow | lib |
+| shaders/eevee_shadow_tilemap_init.bsl.hh | 136 | shadow | lib |
+| shaders/eevee_shadow_tilemap_lib.bsl.hh | 413 | shadow | lib |
+| shaders/eevee_shadow_tracing.bsl.hh | 557 | shadow | lib |
+| shaders/eevee_shadow_visibility.bsl.hh | 116 | shadow | lib |
+
+### 线4 光探针/GI/光追（34 文件 / 11230 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_lightprobe.cc | 373 | lightprobe | cc |
+| eevee_lightprobe.hh | 255 | lightprobe | hh |
+| eevee_lightprobe_planar.cc | 222 | lightprobe_planar | cc |
+| eevee_lightprobe_planar.hh | 103 | lightprobe_planar | hh |
+| eevee_lightprobe_shared.hh | 287 | lightprobe | hh |
+| eevee_lightprobe_sphere.cc | 385 | lightprobe_sphere | cc |
+| eevee_lightprobe_sphere.hh | 228 | lightprobe_sphere | hh |
+| eevee_lightprobe_volume.cc | 1506 | lightprobe_volume | cc |
+| eevee_lightprobe_volume.hh | 279 | lightprobe_volume | hh |
+| eevee_raytrace.cc | 846 | raytrace | cc |
+| eevee_raytrace.hh | 310 | raytrace | hh |
+| eevee_raytrace_shared.hh | 126 | raytrace | hh |
+| shaders/eevee_fast_gi.bsl.hh | 1138 | fast_gi | compute |
+| shaders/eevee_lightprobe.bsl.hh | 83 | lightprobe | lib |
+| shaders/eevee_lightprobe_display.bsl.hh | 302 | lightprobe | vertex+fragment |
+| shaders/eevee_lightprobe_plane.bsl.hh | 67 | lightprobe | lib |
+| shaders/eevee_lightprobe_sphere.bsl.hh | 259 | lightprobe | lib |
+| shaders/eevee_lightprobe_sphere_bake.bsl.hh | 548 | lightprobe | lib |
+| shaders/eevee_lightprobe_sphere_culling.bsl.hh | 52 | lightprobe | lib |
+| shaders/eevee_lightprobe_volume.bsl.hh | 316 | lightprobe | lib |
+| shaders/eevee_lightprobe_volume_bake.bsl.hh | 483 | lightprobe | compute |
+| shaders/eevee_lightprobe_volume_load.bsl.hh | 241 | lightprobe | compute |
+| shaders/eevee_ray_data_lib.bsl.hh | 36 | ray | lib |
+| shaders/eevee_ray_denoise.bsl.hh | 779 | ray | lib |
+| shaders/eevee_ray_generate.bsl.hh | 103 | ray | lib |
+| shaders/eevee_ray_tile.bsl.hh | 199 | ray | lib |
+| shaders/eevee_ray_trace.bsl.hh | 441 | ray | lib |
+| shaders/eevee_ray_trace_screen_lib.bsl.hh | 440 | ray | lib |
+| shaders/eevee_ray_types_lib.bsl.hh | 175 | ray | lib |
+| shaders/eevee_surfel.bsl.hh | 24 | surfel | lib |
+| shaders/eevee_surfel_cluster.bsl.hh | 46 | surfel | lib |
+| shaders/eevee_surfel_light.bsl.hh | 93 | surfel | lib |
+| shaders/eevee_surfel_list.bsl.hh | 335 | surfel | compute |
+| shaders/eevee_surfel_ray.bsl.hh | 150 | surfel | lib |
+
+### 线5 体积/次表面/LUT（14 文件 / 58469 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_lut.cc | 55554 | lut | cc |
+| eevee_lut.hh | 48 | lut | hh |
+| eevee_subsurface.cc | 212 | subsurface | cc |
+| eevee_subsurface.hh | 91 | subsurface | hh |
+| eevee_subsurface_shared.hh | 78 | subsurface | hh |
+| eevee_volume.cc | 510 | volume | cc |
+| eevee_volume.hh | 226 | volume | hh |
+| eevee_volume_shared.hh | 65 | volume | hh |
+| shaders/eevee_ltc_lib.bsl.hh | 434 | ltc | lib |
+| shaders/eevee_ltc_lut_lib.bsl.hh | 204 | ltc | lib |
+| shaders/eevee_subsurface.bsl.hh | 293 | subsurface | lib |
+| shaders/eevee_subsurface_lib.bsl.hh | 35 | subsurface | lib |
+| shaders/eevee_volume.bsl.hh | 453 | volume | vertex+fragment |
+| shaders/eevee_volume_lib.bsl.hh | 266 | volume | lib |
+
+### 线6 胶片/后期/采样/AO（41 文件 / 11857 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_ambient_occlusion.cc | 107 | ambient_occlusion | cc |
+| eevee_ambient_occlusion.hh | 57 | ambient_occlusion | hh |
+| eevee_cryptomatte.cc | 142 | cryptomatte | cc |
+| eevee_cryptomatte.hh | 80 | cryptomatte | hh |
+| eevee_depth_of_field.cc | 805 | depth_of_field | cc |
+| eevee_depth_of_field.hh | 220 | depth_of_field | hh |
+| eevee_depth_of_field_shared.hh | 118 | depth_of_field | hh |
+| eevee_film.cc | 1164 | film | cc |
+| eevee_film.hh | 422 | film | hh |
+| eevee_film_shared.hh | 163 | film | hh |
+| eevee_hizbuffer.cc | 133 | hizbuffer | cc |
+| eevee_hizbuffer.hh | 136 | hizbuffer | hh |
+| eevee_hizbuffer_shared.hh | 28 | hizbuffer | hh |
+| eevee_motion_blur.cc | 271 | motion_blur | cc |
+| eevee_motion_blur.hh | 136 | motion_blur | hh |
+| eevee_motion_blur_shared.hh | 51 | motion_blur | hh |
+| eevee_sampling.cc | 461 | sampling | cc |
+| eevee_sampling.hh | 282 | sampling | hh |
+| eevee_sampling_shared.hh | 87 | sampling | hh |
+| eevee_velocity.cc | 470 | velocity | cc |
+| eevee_velocity.hh | 192 | velocity | hh |
+| eevee_velocity_shared.hh | 63 | velocity | hh |
+| shaders/eevee_cryptomatte.bsl.hh | 119 | cryptomatte | lib |
+| shaders/eevee_cryptomatte_sort.bsl.hh | 95 | cryptomatte | lib |
+| shaders/eevee_depth_of_field_accumulator.bsl.hh | 757 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_bokeh_lut.bsl.hh | 77 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_filter.bsl.hh | 188 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_gather.bsl.hh | 246 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_lib.bsl.hh | 335 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_resolve.bsl.hh | 268 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_scatter.bsl.hh | 160 | depth_of_field | vertex+fragment |
+| shaders/eevee_depth_of_field_setup.bsl.hh | 821 | depth_of_field | lib |
+| shaders/eevee_depth_of_field_tiles.bsl.hh | 229 | depth_of_field | lib |
+| shaders/eevee_film.bsl.hh | 1564 | film | vertex+fragment |
+| shaders/eevee_filter.bsl.hh | 66 | filter | lib |
+| shaders/eevee_hiz.bsl.hh | 39 | hiz | lib |
+| shaders/eevee_hiz_update.bsl.hh | 227 | hiz | lib |
+| shaders/eevee_motion_blur.bsl.hh | 603 | motion_blur | lib |
+| shaders/eevee_reverse_z_lib.bsl.hh | 35 | reverse_z | lib |
+| shaders/eevee_sampling_lib.bsl.hh | 49 | sampling | lib |
+| shaders/eevee_velocity.bsl.hh | 391 | velocity | lib |
+
+### 线7 延迟管线/GBuffer/shader 宿主（38 文件 / 11633 行）
+
+| 文件 | 行 | 模块/域 | 类型/stage |
+|---|---:|---|---|
+| eevee_gbuffer.hh | 254 | gbuffer | hh |
+| eevee_pipeline.cc | 1786 | pipeline | cc |
+| eevee_pipeline.hh | 991 | pipeline | hh |
+| eevee_renderbuffers.cc | 172 | renderbuffers | cc |
+| eevee_renderbuffers.hh | 88 | renderbuffers | hh |
+| eevee_renderbuffers_shared.hh | 69 | renderbuffers | hh |
+| eevee_shader.cc | 1935 | shader | cc |
+| eevee_shader.hh | 308 | shader | hh |
+| shaders/CMakeLists.txt | 39 | shader-host | build/lint |
+| shaders/bsl_shader_linting.cc | 138 | shader-host | build/lint |
+| shaders/eevee_deferred_combine.bsl.hh | 329 | deferred | vertex |
+| shaders/eevee_deferred_eval.bsl.hh | 629 | deferred | vertex |
+| shaders/eevee_deferred_thickness_amend.bsl.hh | 174 | deferred | vertex+fragment |
+| shaders/eevee_deferred_tile_classify.bsl.hh | 72 | deferred | vertex+fragment |
+| shaders/eevee_forward_lib.bsl.hh | 197 | forward | lib |
+| shaders/eevee_forward_resolve.bsl.hh | 85 | forward | vertex+fragment |
+| shaders/eevee_gbuffer_read.bsl.hh | 225 | gbuffer | lib |
+| shaders/eevee_gbuffer_types.bsl.hh | 684 | gbuffer | lib |
+| shaders/eevee_gbuffer_write.bsl.hh | 406 | gbuffer | lib |
+| shaders/eevee_occupancy_convert.bsl.hh | 123 | occupancy | vertex |
+| shaders/eevee_occupancy_lib.bsl.hh | 181 | occupancy | lib |
+| shaders/eevee_pipeline.bsl.hh | 44 | pipeline | lib |
+| shaders/eevee_renderpass.bsl.hh | 48 | renderpass | lib |
+| shaders/eevee_renderpass_clear.bsl.hh | 64 | renderpass | vertex+fragment |
+| shaders/eevee_surf_capture.bsl.hh | 117 | surf | fragment |
+| shaders/eevee_surf_common.bsl.hh | 197 | surf | lib |
+| shaders/eevee_surf_deferred.bsl.hh | 336 | surf | fragment |
+| shaders/eevee_surf_depth.bsl.hh | 163 | surf | fragment |
+| shaders/eevee_surf_forward.bsl.hh | 175 | surf | fragment |
+| shaders/eevee_surf_occupancy.bsl.hh | 95 | surf | fragment |
+| shaders/eevee_surf_shadow.bsl.hh | 148 | surf | fragment |
+| shaders/eevee_surf_volume.bsl.hh | 200 | surf | fragment |
+| shaders/eevee_surf_world.bsl.hh | 100 | surf | fragment |
+| shaders/eevee_test_fast_gi.bsl.hh | 52 | test | lib |
+| shaders/eevee_test_gbuffer_closure.bsl.hh | 350 | test | lib |
+| shaders/eevee_test_gbuffer_normal.bsl.hh | 208 | test | lib |
+| shaders/eevee_test_occupancy.bsl.hh | 119 | test | lib |
+| shaders/eevee_test_shadow.bsl.hh | 332 | test | lib |
+
+线8：无上游文件（见 8 线映射注）。
