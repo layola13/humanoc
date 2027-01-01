@@ -734,16 +734,16 @@ let () =
          (gv "gpu_welcome_frame_bright_frac")
          (gv "gpu_welcome_pre_bloom_dark_frac")
          (gv "gpu_welcome_frame_dark_frac"));
-    (* Bottom-placement before/after (dark arm -> blur+body/glow split+elev+filldiff): mean and dark rise, bright/shoulder settle toward bob, mid/core held, CPU mirror. *)
-check "bottom-placement gpu before/after"
-(gv "gpu_welcome_frame_dark_frac"
-> gv "gpu_base_frame_dark_frac" +. 0.015
+    (* Env-diffuse before/after (dark arm -> mirror blur/split + SH env diffuse s21): mean rises toward bob, bright/shoulder settle, dark held in bob band, mid/core held, CPU mirror. *)
+check "env-diffuse gpu before/after"
+(gv "gpu_welcome_frame_dark_frac" >= 0.14
+&& gv "gpu_welcome_frame_dark_frac" <= 0.19
 && gv "gpu_welcome_frame_mean_lum"
 > gv "gpu_base_frame_mean_lum" +. 0.01
 && gv "gpu_welcome_frame_mean_lum"
-< gv "gpu_base_frame_mean_lum" +. 0.025
-&& gv "gpu_welcome_frame_bright_frac"
-> gv "gpu_base_frame_bright_frac" -. 0.012
+< gv "gpu_base_frame_mean_lum" +. 0.03
+&& gv "gpu_welcome_frame_bright_frac" >= 0.14
+&& gv "gpu_welcome_frame_bright_frac" <= 0.16
 && gv "gpu_welcome_frame_shoulder_frac"
 < gv "gpu_base_frame_shoulder_frac"
 && abs_float (gv "gpu_welcome_frame_mid_frac"
@@ -945,10 +945,10 @@ check "bottom-placement gpu before/after"
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      (* Vs bob traced (bottom arm s17_i7): mean -3.7% registered, dark +0.9pp, TL gap 0.003,
-         bottom mean gap +0.013 / bottom-dark gap -5.3pp bounded so shape regression fails. *)
-check "eevee mean lum within 10% of bob traced"
-(abs_float (emean -. bmean) <= 0.10 *. bmean)
+      (* Vs bob traced (env arm s21_g78_l004): mean -0.2%, dark -1.5pp, TL gap 0.0003,
+         bottom mean gap +0.014 / bottom-dark gap +0.02pp bounded so shape regression fails. *)
+check "eevee mean lum within 3% of bob traced"
+(abs_float (emean -. bmean) <= 0.03 *. bmean)
 (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
 emean bmean (emean /. bmean));
 check "distribution vs bob (dark/TL/bottom gaps registered)"
@@ -956,12 +956,12 @@ check "distribution vs bob (dark/TL/bottom gaps registered)"
 && abs_float (eshoulder -. bshoulder) <= 0.02
 && abs_float (emid -. bmid) <= 0.01
 && abs_float (ecore -. bcore) <= 0.01
-&& abs_float (edark -. bdark) <= 0.03
+&& abs_float (edark -. bdark) <= 0.025
 && abs_float (bquad.(0) -. equad.(0)) <= 0.01
 && ebottom -. bbottom >= 0.0
 && ebottom -. bbottom <= 0.02
-&& ebdark >= 0.50
-&& bbdark -. ebdark <= 0.10)
+&& ebdark >= 0.55
+&& abs_float (bbdark -. ebdark) <= 0.05)
 (Printf.sprintf
 "bright %.4f/%.4f shoulder %.4f/%.4f mid %.4f/%.4f core %.4f/%.4f dark %.4f/%.4f TL %.4f/%.4f bottom %.4f/%.4f bottom_dark %.4f/%.4f"
 ebright bbright eshoulder bshoulder emid bmid
@@ -980,13 +980,13 @@ ebottom bbottom ebdark bbdark)
       "src/gpu_welcome.rt"; "src/gpu_welcome_stats.rt";
       "src/gpu_welcome_shaders.rt";
       "src/gpu_welcome_atlas.rt"; "src/vsm.rt";
-      "src/bloom_feed.rt"; "src/bright_core.rt";
-      "src/gpu_bloom.rt";
+      "src/bloom_feed.rt"; "src/bright_core.rt"; "src/gpu_bloom.rt";
       "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
       "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt";
       "src/gpu_soft_shadow.rt"; "src/mirror_reflect.rt";
-      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt"; "probe.ml" ]
+      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt";
+      "src/env_diffuse.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->

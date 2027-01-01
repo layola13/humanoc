@@ -21,7 +21,9 @@ rect emitter 逐样本可见性真执行（§12），消费轮把该
 mean-gap 轮接 mirror-ray 反射 + cone 积分 + VSM
 LOD/clipmap（§14），bottom 轮修 bottom placement 并
 真执行 mirror roughness blur（§15，§14 亮度表已被
-§15 取代）。
+§15 取代），env-diffuse 轮把 ambient 常量 + fill
+rect diffuse 换成 SH L0+L1 环境辐照度（§16，§15
+亮度表已被 §16 取代）。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -34,7 +36,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（51 项）、
+独立编译 `src/main.rt`，跑 selftest（52 项）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -868,6 +870,73 @@ below-horizon 样本 masking 零（与 ggx_albedo 部分
 双计，地板 roughness 下可忽略、登记）；body
 irradiance/mirror fractions 为命名校准；planar/
 envAtlas 真采样属其他线 loud blocked。
+
+## 16. SH env diffuse（mean 缺口查因轮）
+
+**空间诊断先行**（4×4 cell，GPU 帧 vs bob traced）：
+中心 cell r1c1/c2、r2c1/c2 欠 bob 0.17..0.23、dark
+24..36% vs bob 0%，左列/顶行过 0.09..0.20；通道均值
+R −0.022 / G −0.011 / B +0.024。根因：body 正面
+（normal −y）diffuse 只有 ambient 0.03 + 被砍到
+0.10 的 fill rect diffuse ≈0.05 E/pi——双 softbox
+在其平面之后（LTC diffuse form factor ≈0），而
+bob traced 带声明的 studio 环境
+（`environment=studio:0.25`）半球 IBL 辐照度。
+fill rect form factor 是错形状：按接收位置池化
+（近地板），不按 normal，这正是 s10–s17 每条
+fill-diffuse 恢复都把 bottom 池回去的原因。
+
+**机制**（`env_diffuse.rt`，CPU + GLSL 同公式，
+uSoft.w/uCore5.w/uCore6.x）：SH L0+L1 环境辐照度
+`E(n)/pi = fill_colour * env_sh_scale *
+max(env_sh_l0 + dot(n, env_dir), 0)`，env_dir 为
+拟合 L1 质心方向 `(0,-sqrt(1-z²),z)`，替代
+ambient 常量 + fill rect diffuse（fill specular
+保留 LTC 积分，panel 只留 ambient，env 只计
+一次）。scale 0 = 精确旧臂（s18_env0 与 s17_i7
+逐数相同）。GPL 一行未抄。
+
+**factorial s18–s21**（CPU 全帧逐臂）：fill 仰角
+z 0.53 时 env012 mean 0.2735 但 dark
+17.87→12.71%、bottom_dark 55.3→49.9%（bob
+16.98/60.6）——floor seed 随 body 一起涨，
+front/floor lobe 比上限 1.6；拟合 z 降低分离：
+z000/s022 mean 0.2815、dark 15.37、bottom_dark
+60.35。定版 s21_g78_l004（scale 0.19、l0 0.04、
+z 0.06、glow_left 8.2→7.8 回付左列过亮）。
+
+**实测（SwiftShader 软件 Vulkan 非真 GPU，854×480，
+selftest 52 项 + probe 全绿，帧 build/ only，bob
+traced 唯一验收）**：
+
+| 量 | 上轮 CPU | 本轮 CPU | bob traced |
+|---|---|---|---|
+| mean | 0.2658 | **0.2755** | 0.2761 |
+| bright | 15.29% | 14.89% | 15.05% |
+| dark | 17.87% | 15.46% | 16.98% |
+| shoulder/mid/core | 8.81/2.96/3.52 | 8.43/2.98/3.48 | 8.42/3.08/3.54 |
+| TL | 0.4729 | **0.4756** | 0.4759 |
+| bottom mean/dark | 0.1400/55.3% | 0.1416/**60.62%** | 0.1272/60.6% |
+
+mean 差 −3.7%→−0.2%、bottom-dark 差
+−5.3pp→+0.02pp、TL 差 −0.003→−0.0003、
+shoulder 差 +0.39pp→+0.01pp；dark 差
++0.89pp→−1.52pp、bottom mean 差 +0.013→+0.014
+如实登记为残余。GPU 同 params：mean 0.2755、
+bright 14.92%、dark 15.59%、shoulder 8.46%、
+mid 3.12%、core 3.33%、TL 0.4757、bottom
+0.1416/60.96%（CPU/GPU mean 精确同，probe 98
+项全绿）。负向探针：
+scale 0 精确 ambient twin + s18_env0 逐数复现
+s17_i7（selftest/factorial）、坏 ICD BLOCKED
+exit 3 无帧。
+
+残余：dark −1.52pp / bottom mean +0.014（toe
+像素与 bottom pool 的 frontier）；SH 只 L0+L1、
+L1 质心为拟合系数非 env bake、负瓣 clamp；
+panel diffuse（softbox LTC）仍双计登记；env
+specular 仍 mirror-ray 近似，envAtlas 真采样
+属其他线 loud blocked。
 
 ## Blocked（如实登记，不假修）
 
