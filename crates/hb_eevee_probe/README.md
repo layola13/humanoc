@@ -87,19 +87,38 @@ Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
   (eevee-probe-planar.ppm, eevee-probe-atlas.ppm),
   not committed. Detail: docs/EEVEE_PROBE_EXEC.md.
 
+## GPU exec face (line 4 GPU round)
+
+- `gpu_probe.ml` + `src/gpu_main.rt` (separate binary
+  root, rattle imports/image/link chain, hb_cli stays
+  extern-free; extern only in hb_gpu::sys) +
+  `src/gpu_shaders.rt` (own GLSL, no upstream shader
+  code) lowered via hb_pc_spirv + `src/gpu_pass.rt` /
+  `src/gpu_exec.rt`: octahedral atlas capture into a
+  128 RGBA16F 5-mip image, per-mip convolve draws
+  (bilinear 2x2 box), roughness trilinear atlas sampling
+  probe, planar mirrored-camera capture RT + main frame
+  with projective floor sampling and atlas env
+  reflection, all really drawn on Vulkan (SwiftShader
+  ICD) and read back against the CPU reference.
+  Evidence `build/eevee-probe-gpu{,-planar,-capture,
+  -atlas,-sample}.ppm/.txt`, never preview/ledger.
+  No ICD/device: loud BLOCKED exit 3, no frame.
+
 ## Loud blocked / residuals
 
-- GPU execution, all of it: cubemap capture, octahedral
-  remap shader, convolve shader, SH extraction/sum
-  shaders, sunlight extraction, probe select shader,
-  planar capture passes + framebuffers, irradiance atlas
-  texture creation/upload/composition shaders, surfel
-  bake passes (LightEval/RayBuild/LightPropagate/
-  IrradianceCapture/IrradianceOffset/Bounds), viewport
-  display passes. `*_gpu_blocked()` returns a loud error;
-  the exec face above is CPU reference only. Bob traced
-  remains the acceptance
-  truth; no probe frame enters preview/similarity/verify.
+- GPU execution still blocked: cubemap scene capture
+  (atlas capture here evaluates the analytic env, not a
+  rendered scene), GGX importance convolve (box here),
+  SH extraction/sum + roughness mix-to-SH shader,
+  sunlight extraction, probe select shader, irradiance
+  atlas composition, volume/surfel bake passes
+  (LightEval/RayBuild/LightPropagate/IrradianceCapture/
+  IrradianceOffset/Bounds), viewport display passes,
+  parallax/influence selection in the GPU sample.
+  `*_gpu_blocked()` returns a loud error for those
+  faces. Bob traced remains the acceptance truth; no
+  probe frame enters preview/similarity/verify.
 - Shader-side formulas not in the assigned upstream files
   are CPU reference forms from the shared constants/layout,
   registered unverified against the GLSL: roughness→lod

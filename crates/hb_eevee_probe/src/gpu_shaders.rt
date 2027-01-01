@@ -1,0 +1,330 @@
+// Own GLSL for the probe/GI GPU execution face (eevee
+// line 4, GPU round). Written from the CPU reference
+// semantics in exec.rt / mirror.rt (analytic environment,
+// octahedral mapping, planar mirror scene); no upstream
+// shader code copied (GPL reference stays read-only and
+// was not consulted for these sources). Lowered through
+// hb_pc_spirv::lower_glsl_subset, executed on Vulkan
+// (SwiftShader) by gpu_exec.rt. Bob traced remains the
+// sole acceptance truth; these frames enter no
+// preview/similarity/ledger.
+//
+// Convention: vUv (0,0) is the framebuffer top-left texel
+// centre row, matching CPU row-major pixels and Vulkan
+// texture v=0 at the first stored row, so GPU readback
+// compares texel-for-texel with the CPU reference.
+
+pub const VERTEX_GLSL: &str = "#version 450\n\
+layout(location = 0) out vec2 vUv;\n\
+void main() {\n\
+    vec2 p = gl_VertexID == 0 ? vec2(-1.0, -1.0)\n\
+        : (gl_VertexID == 1 ? vec2(3.0, -1.0) : vec2(-1.0, 3.0));\n\
+    gl_Position = vec4(p, 0.0, 1.0);\n\
+    vUv = p * 0.5 + 0.5;\n\
+}\n";
+
+const FRAG_HEAD: &str = "#version 450\n\
+layout(location = 0) in vec2 vUv;\n\
+layout(location = 0) out vec4 outColor;\n";
+
+const ATLAS_SAMPLER: &str =
+    "layout(binding = 0) uniform sampler2D atlasTex;\n";
+
+const CAPTURE_SAMPLER: &str =
+    "layout(binding = 1) uniform sampler2D planarTex;\n";
+
+/// Octahedral mapping + analytic environment: the GLSL
+/// form of sphere.rt encode/decode and exec.rt
+/// analytic_env (sky gradient, sun disc, three lobes).
+const COMMON_GLSL: &str = "\
+float signNotZero(float v) {\n\
+    return v >= 0.0 ? 1.0 : -1.0;\n\
+}\n\
+vec3 octaDecode(vec2 uv) {\n\
+    vec2 p = uv * 2.0 - 1.0;\n\
+    float z = 1.0 - abs(p.x) - abs(p.y);\n\
+    vec3 d = vec3(p.x, p.y, z);\n\
+    if (z < 0.0) {\n\
+        float ox = d.x;\n\
+        float oy = d.y;\n\
+        d.x = (1.0 - abs(oy)) * signNotZero(ox);\n\
+        d.y = (1.0 - abs(ox)) * signNotZero(oy);\n\
+    }\n\
+    return normalize(d);\n\
+}\n\
+vec2 octaEncode(vec3 dir) {\n\
+    vec3 d = normalize(dir);\n\
+    float denom = abs(d.x) + abs(d.y) + abs(d.z);\n\
+    vec2 p = vec2(d.x / denom, d.y / denom);\n\
+    if (d.z < 0.0) {\n\
+        float ox = p.x;\n\
+        float oy = p.y;\n\
+        p.x = (1.0 - abs(oy)) * signNotZero(ox);\n\
+        p.y = (1.0 - abs(ox)) * signNotZero(oy);\n\
+    }\n\
+    return p * 0.5 + 0.5;\n\
+}\n\
+vec3 analyticEnv(vec3 dir) {\n\
+    vec3 d = normalize(dir);\n\
+    vec3 horizon = vec3(0.62, 0.68, 0.74);\n\
+    vec3 zenith = vec3(0.10, 0.28, 0.72);\n\
+    vec3 ground = vec3(0.10, 0.09, 0.08);\n\
+    vec3 c = d.z >= 0.0\n\
+        ? mix(horizon, zenith, sqrt(d.z))\n\
+        : mix(horizon, ground, clamp(-d.z * 2.5, 0.0, 1.0));\n\
+    vec3 sunDir = normalize(vec3(0.45, 0.35, 0.82));\n\
+    float sd = max(dot(d, sunDir), 0.0);\n\
+    c += vec3(1.0, 0.92, 0.78) * (pow(sd, 350.0) * 24.0);\n\
+    c += vec3(1.0, 0.85, 0.60) * (pow(sd, 8.0) * 0.35);\n\
+    float t1 = max(dot(d, normalize(vec3(-0.75, 0.45, 0.35))), 0.0);\n\
+    c += vec3(0.85, 0.16, 0.10) * (pow(t1, 6.0) * 0.55);\n\
+    float t2 = max(dot(d, normalize(vec3(0.80, -0.30, 0.30))), 0.0);\n\
+    c += vec3(0.10, 0.30, 0.95) * (pow(t2, 6.0) * 0.50);\n\
+    float t3 = max(dot(d, normalize(vec3(0.05, 0.90, 0.25))), 0.0);\n\
+    c += vec3(0.12, 0.80, 0.25) * (pow(t3, 6.0) * 0.45);\n\
+    return c;\n\
+}\n";
+
+/// Atlas roughness sampling: roughness -> lod over the
+/// 5-level convolved chain (sphere.rt mapping, max
+/// roughness 0.7), hardware trilinear via textureLod.
+/// The SH-diffuse mix at roughness >= 0.7 is not in this
+/// shader (loud blocked, registered in the doc); every
+/// roughness used here is <= 0.7 where the CPU mix
+/// factor is exactly 0.
+const ATLAS_SAMPLE_GLSL: &str = "\
+vec3 sampleAtlas(vec3 dir, float roughness) {\n\
+    float lod = clamp(roughness / 0.7, 0.0, 1.0) * 4.0;\n\
+    return textureLod(atlasTex, octaEncode(dir), lod).rgb;\n\
+}\n";
+
+/// Mirror scene trace (mirror.rt objects): red/blue
+/// spheres, green box, emissive yellow pillar. Hit state
+/// in globals (subset-friendly, no structs).
+const SCENE_GLSL: &str = "\
+float gT;\n\
+vec3 gN;\n\
+vec3 gAlbedo;\n\
+vec3 gEmissive;\n\
+float gRough;\n\
+bool hitSphere(vec3 o, vec3 d, vec3 c, float r, vec3 albedo) {\n\
+    vec3 oc = o - c;\n\
+    float b = dot(oc, d);\n\
+    float cc = dot(oc, oc) - r * r;\n\
+    float disc = b * b - cc;\n\
+    if (disc < 0.0) { return false; }\n\
+    float t = -b - sqrt(disc);\n\
+    if (t <= 0.0001 || t >= gT) { return false; }\n\
+    gT = t;\n\
+    gN = (o + d * t - c) / r;\n\
+    gAlbedo = albedo;\n\
+    gEmissive = vec3(0.0);\n\
+    gRough = 0.22;\n\
+    return true;\n\
+}\n\
+bool hitBox(vec3 o, vec3 d, vec3 c, vec3 halfExt,\n\
+            vec3 albedo, vec3 emissive) {\n\
+    vec3 dd = d + vec3(0.0000001);\n\
+    vec3 inv = vec3(1.0) / dd;\n\
+    vec3 t0 = (c - halfExt - o) * inv;\n\
+    vec3 t1 = (c + halfExt - o) * inv;\n\
+    vec3 tminV = min(t0, t1);\n\
+    vec3 tmaxV = max(t0, t1);\n\
+    float tmin = max(max(tminV.x, tminV.y), tminV.z);\n\
+    float tmax = min(min(tmaxV.x, tmaxV.y), tmaxV.z);\n\
+    if (tmax < tmin || tmin <= 0.0001 || tmin >= gT) {\n\
+        return false;\n\
+    }\n\
+    gT = tmin;\n\
+    if (tminV.x >= tminV.y && tminV.x >= tminV.z) {\n\
+        gN = vec3(-signNotZero(dd.x), 0.0, 0.0);\n\
+    } else if (tminV.y >= tminV.z) {\n\
+        gN = vec3(0.0, -signNotZero(dd.y), 0.0);\n\
+    } else {\n\
+        gN = vec3(0.0, 0.0, -signNotZero(dd.z));\n\
+    }\n\
+    gAlbedo = albedo;\n\
+    gEmissive = emissive;\n\
+    gRough = 0.35;\n\
+    return true;\n\
+}\n\
+bool traceObjects(vec3 o, vec3 d) {\n\
+    gT = 1000000.0;\n\
+    bool hit = false;\n\
+    hit = hitSphere(o, d, vec3(-1.6, 0.8, 1.05),\n\
+                    1.05, vec3(0.85, 0.10, 0.08)) || hit;\n\
+    hit = hitSphere(o, d, vec3(1.75, 1.15, 0.78),\n\
+                    0.78, vec3(0.08, 0.22, 0.90)) || hit;\n\
+    hit = hitBox(o, d, vec3(0.15, 2.35, 0.85),\n\
+                 vec3(0.72, 0.72, 0.85), vec3(0.10, 0.75, 0.22),\n\
+                 vec3(0.0)) || hit;\n\
+    hit = hitBox(o, d, vec3(-3.0, 2.7, 1.45),\n\
+                 vec3(0.34, 0.34, 1.45), vec3(0.90, 0.72, 0.10),\n\
+                 vec3(0.55, 0.40, 0.05)) || hit;\n\
+    return hit;\n\
+}\n\
+vec3 shadeObject(vec3 dir, vec3 normal) {\n\
+    vec3 sunDir = normalize(vec3(0.45, 0.35, 0.82));\n\
+    float diffuse = 0.30 + 0.85 * max(dot(normal, sunDir), 0.0);\n\
+    vec3 reflDir = dir - normal * (2.0 * dot(dir, normal));\n\
+    vec3 env = sampleAtlas(reflDir, gRough);\n\
+    return gAlbedo * diffuse + env * 0.38 + gEmissive;\n\
+}\n\
+vec3 gF;\n\
+vec3 gR;\n\
+vec3 gU;\n\
+void setBasis(vec3 cam, vec3 target) {\n\
+    gF = normalize(target - cam);\n\
+    gR = normalize(cross(gF, vec3(0.0, 0.0, 1.0)));\n\
+    gU = cross(gR, gF);\n\
+}\n\
+vec3 camRay(vec2 uv) {\n\
+    float aspect = 320.0 / 180.0;\n\
+    float tanHalf = 0.36;\n\
+    float ndcX = (2.0 * uv.x - 1.0) * aspect * tanHalf;\n\
+    float ndcY = (1.0 - 2.0 * uv.y) * tanHalf;\n\
+    return normalize(gF + gR * ndcX + gU * ndcY);\n\
+}\n";
+
+/// Atlas capture: octahedral remap of the analytic
+/// environment into the mip-0 tile.
+pub fn capture_atlas_glsl() -> String {
+    let mut s = String::from(FRAG_HEAD);
+    s.push_str(COMMON_GLSL);
+    s.push_str(
+        "void main() {\n\
+             outColor = vec4(analyticEnv(octaDecode(vUv)), 1.0);\n\
+         }\n",
+    );
+    s
+}
+
+/// Mip convolve: bilinear fetch of the previous level at
+/// the destination texel centre is exactly the 2x2 box
+/// mean the CPU chain builds (linear filter, single-level
+/// source view).
+pub fn convolve_glsl() -> String {
+    let mut s = String::from(FRAG_HEAD);
+    s.push_str("layout(binding = 0) uniform sampler2D srcTex;\n");
+    s.push_str(
+        "void main() {\n\
+             outColor = vec4(texture(srcTex, vUv).rgb, 1.0);\n\
+         }\n",
+    );
+    s
+}
+
+/// Atlas sampling probe: direction sweep (z>0 hemisphere,
+/// sun inside) with roughness ramping 0 -> 0.7 across x,
+/// so the convolve blur is measured against the CPU
+/// trilinear sample texel-for-texel.
+pub fn sample_atlas_glsl() -> String {
+    let mut s = String::from(FRAG_HEAD);
+    s.push_str(ATLAS_SAMPLER);
+    s.push_str(COMMON_GLSL);
+    s.push_str(ATLAS_SAMPLE_GLSL);
+    s.push_str(
+        "void main() {\n\
+             vec3 dir = normalize(vec3((vUv.x * 2.0 - 1.0) * 1.6,\n\
+                                       (0.5 - vUv.y) * 1.2, 1.0));\n\
+             outColor = vec4(sampleAtlas(dir, vUv.x * 0.7), 1.0);\n\
+         }\n",
+    );
+    s
+}
+
+/// Planar capture: mirrored camera below the z=0 floor
+/// renders the original scene into the capture RT. The
+/// reflected ray at a floor point p is the continuation
+/// of the mirrored-camera ray through p (mirrored cam,
+/// p and the reflected hit are collinear), so projective
+/// sampling of this RT at p returns exactly the CPU
+/// reflected-ray shading; background is the atlas env at
+/// the capture ray direction (roughness 0.06, as CPU).
+pub fn planar_capture_glsl() -> String {
+    let mut s = String::from(FRAG_HEAD);
+    s.push_str(ATLAS_SAMPLER);
+    s.push_str(COMMON_GLSL);
+    s.push_str(ATLAS_SAMPLE_GLSL);
+    s.push_str(SCENE_GLSL);
+    s.push_str(
+        "void main() {\n\
+             vec3 cam = vec3(0.0, -7.2, -3.1);\n\
+             setBasis(cam, vec3(0.0, 0.9, -0.55));\n\
+             vec3 dir = camRay(vUv);\n\
+             vec3 color;\n\
+             if (traceObjects(cam, dir)) {\n\
+                 color = shadeObject(dir, gN);\n\
+             } else {\n\
+                 color = sampleAtlas(dir, 0.06);\n\
+             }\n\
+             outColor = vec4(color, 1.0);\n\
+         }\n",
+    );
+    s
+}
+
+/// Main frame: primary rays shade objects with atlas env
+/// reflection; floor pixels projectively sample the
+/// planar capture RT (floor point projected into the
+/// mirrored camera) and fresnel-mix, exactly the CPU
+/// planar form with the capture texture standing in for
+/// the reflected trace. reflect_on = 0 renders the
+/// diffuse-only floor control for the contribution
+/// measurement.
+pub fn main_glsl(reflect_on: bool) -> String {
+    let mut s = String::from(FRAG_HEAD);
+    s.push_str(ATLAS_SAMPLER);
+    s.push_str(CAPTURE_SAMPLER);
+    s.push_str(COMMON_GLSL);
+    s.push_str(ATLAS_SAMPLE_GLSL);
+    s.push_str(SCENE_GLSL);
+    s.push_str(if reflect_on {
+        "const float REFLECT_ON = 1.0;\n"
+    } else {
+        "const float REFLECT_ON = 0.0;\n"
+    });
+    s.push_str(
+        "void main() {\n\
+             vec3 cam = vec3(0.0, -7.2, 3.1);\n\
+             setBasis(cam, vec3(0.0, 0.9, 0.55));\n\
+             vec3 dir = camRay(vUv);\n\
+             vec3 color;\n\
+             if (traceObjects(cam, dir)) {\n\
+                 color = shadeObject(dir, gN);\n\
+             } else if (dir.z < -0.000000001) {\n\
+                 float t = -cam.z / dir.z;\n\
+                 vec3 p = cam + dir * t;\n\
+                 if (abs(p.x) < 9.0 && p.y > -4.0 && p.y < 9.0) {\n\
+                     float checker = mod(\n\
+                         floor(p.x) + floor(p.y), 2.0);\n\
+                     vec3 floorAlbedo = mix(\n\
+                         vec3(0.16, 0.17, 0.19),\n\
+                         vec3(0.34, 0.35, 0.38), checker);\n\
+                     vec3 diffuse = floorAlbedo * 0.85;\n\
+                     vec3 mcam = vec3(0.0, -7.2, -3.1);\n\
+                     setBasis(mcam, vec3(0.0, 0.9, -0.55));\n\
+                     vec3 v = p - mcam;\n\
+                     float depth = dot(v, gF);\n\
+                     float a = dot(v, gR) / depth;\n\
+                     float b = dot(v, gU) / depth;\n\
+                     float aspect = 320.0 / 180.0;\n\
+                     vec2 puv = vec2(\n\
+                         0.5 + 0.5 * a / (aspect * 0.36),\n\
+                         0.5 - 0.5 * b / 0.36);\n\
+                     vec3 reflected = texture(planarTex, puv).rgb;\n\
+                     float cosView = clamp(-dir.z, 0.0, 1.0);\n\
+                     float fresnel = (0.55 + 0.45 * pow(\n\
+                         1.0 - cosView, 5.0)) * REFLECT_ON;\n\
+                     color = mix(diffuse, reflected, fresnel);\n\
+                 } else {\n\
+                     color = sampleAtlas(dir, 0.0);\n\
+                 }\n\
+             } else {\n\
+                 color = sampleAtlas(dir, 0.0);\n\
+             }\n\
+             outColor = vec4(color, 1.0);\n\
+         }\n",
+    );
+    s
+}

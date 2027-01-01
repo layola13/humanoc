@@ -1,0 +1,908 @@
+// Probe/GI GPU execution (eevee line 4, GPU round):
+// octahedral atlas capture + mip convolve + atlas
+// roughness sampling + planar mirror capture/main,
+// really drawn on Vulkan (SwiftShader ICD) from own GLSL
+// (gpu_shaders.rt) lowered through hb_pc_spirv, read back
+// and asserted against the CPU reference (exec.rt /
+// mirror.rt). This replaces the CPU-round "GPU loud
+// blocked" for these faces; what remains blocked is
+// registered in docs/EEVEE_PROBE_EXEC.md (SH extraction/
+// mix shader, probe select, volume bake, GGX convolve).
+// Bob traced remains the sole acceptance truth; evidence
+// PPMs land in build/eevee-probe-gpu*, never preview/.
+
+use hb_eevee_probe::exec::{
+    capture_atlas, project_sh, sample_roughness, ATLAS_EXTENT,
+    RENDER_H, RENDER_W,
+};
+use hb_eevee_probe::mirror::{ppm_bytes, render_planar};
+use hb_eevee_probe::types::{vec3, Vec3};
+use hb_gpu::fog_depth::{
+    create_color_render_pass, create_framebuffer,
+    create_pass_descriptor, create_pass_pipeline,
+    create_pipeline_layout, image_write, DescriptorImageInfo,
+    PassDescriptor,
+};
+use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device};
+use hb_gpu::geometry::{upload_host_buffer, GeometryOutcome, HostBuffer};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+use hb_pc_spirv::{lower_glsl_subset, validate_module, ShaderStage};
+
+use crate::gpu_pass::{
+    create_empty_layout, create_hdr_image, create_linear_sampler,
+    half_to_f64, submit_draw, GpuImage, PassDraw, Readback,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_shaders;
+
+pub const SAMPLE_W: usize = 256;
+pub const SAMPLE_H: usize = 144;
+
+#[derive(Drop, Clone, Debug, Default)]
+pub struct GpuStats {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub shader_words: usize,
+    pub atlas_mip0_mean_err: f64,
+    pub atlas_mip0_max_err: f64,
+    pub atlas_mip4_mean_err: f64,
+    pub atlas_mip4_max_err: f64,
+    pub atlas_sun_mip0_lum: f64,
+    pub atlas_sun_mip4_lum: f64,
+    pub sample_mean_err: f64,
+    pub sample_max_err: f64,
+    pub sample_max_lum_gpu: f64,
+    pub sample_max_lum_cpu: f64,
+    pub capture_red_px: usize,
+    pub capture_blue_px: usize,
+    pub capture_green_px: usize,
+    pub main_mean_err: f64,
+    pub main_max_err: f64,
+    pub main_mean_lum_gpu: f64,
+    pub main_mean_lum_cpu: f64,
+    pub reflect_contrib_gpu: f64,
+    pub reflect_contrib_cpu: f64,
+    pub reflect_red_px: usize,
+    pub reflect_blue_px: usize,
+    pub reflect_green_px: usize,
+    pub checks: usize,
+}
+
+#[derive(Drop)]
+pub struct GpuFail {
+    pub blocked: bool,
+    pub msg: String,
+}
+
+fn fail_of(outcome: ProbeOutcome) -> GpuFail {
+    match outcome {
+        ProbeOutcome::Blocked(msg) => GpuFail { blocked: true, msg },
+        ProbeOutcome::Err(msg) => GpuFail { blocked: false, msg },
+        ProbeOutcome::Ok(_) => GpuFail {
+            blocked: false,
+            msg: String::from("probe gpu: outcome misuse"),
+        },
+    }
+}
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// Decode RGBA16F readback bytes to HDR texels.
+fn decode_hdr(bytes: &[u8], count: usize) -> Result<Vec<Vec3>, GpuFail> {
+    if bytes.len() < count * 8 {
+        return Err(GpuFail {
+            blocked: false,
+            msg: format!(
+                "probe gpu readback short: {} bytes for {} texels",
+                bytes.len(), count
+            ),
+        });
+    }
+    let mut out: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i < count {
+        let ch = |k: usize| {
+            let lo = bytes[i * 8 + k * 2] as u16;
+            let hi = bytes[i * 8 + k * 2 + 1] as u16;
+            half_to_f64(lo | (hi << 8))
+        };
+        out.push(vec3(ch(0), ch(1), ch(2)));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn err_stats(gpu: &[Vec3], cpu: &[Vec3]) -> (f64, f64) {
+    let mut sum = 0.0;
+    let mut max = 0.0f64;
+    let mut i = 0usize;
+    while i < gpu.len() && i < cpu.len() {
+        let e = (gpu[i].x - cpu[i].x).abs()
+            .max((gpu[i].y - cpu[i].y).abs())
+            .max((gpu[i].z - cpu[i].z).abs());
+        sum += e;
+        if e > max {
+            max = e;
+        }
+        i += 1;
+    }
+    (sum / gpu.len().max(1) as f64, max)
+}
+
+/// Every Vulkan handle the chain creates; destroy() runs
+/// on every path in reverse dependency order.
+#[derive(Drop)]
+struct Chain {
+    pipelines: Vec<VkHandle>,
+    framebuffers: Vec<VkHandle>,
+    modules: Vec<VkHandle>,
+    layouts: Vec<VkHandle>,
+    descriptors: Vec<PassDescriptor>,
+    render_passes: Vec<VkHandle>,
+    images: Vec<GpuImage>,
+    sampler: VkHandle,
+    readback: Option<HostBuffer>,
+}
+
+impl Chain {
+    fn new() -> Chain {
+        Chain {
+            pipelines: Vec::new(),
+            framebuffers: Vec::new(),
+            modules: Vec::new(),
+            layouts: Vec::new(),
+            descriptors: Vec::new(),
+            render_passes: Vec::new(),
+            images: Vec::new(),
+            sampler: 0,
+            readback: None,
+        }
+    }
+
+    unsafe fn destroy(&mut self, device: VkHandle) {
+        let _ = vkDeviceWaitIdle(device);
+        let mut i = 0usize;
+        while i < self.pipelines.len() {
+            vkDestroyPipeline(device, self.pipelines[i], std::ptr::null());
+            i += 1;
+        }
+        i = 0;
+        while i < self.framebuffers.len() {
+            vkDestroyFramebuffer(
+                device, self.framebuffers[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.render_passes.len() {
+            vkDestroyRenderPass(
+                device, self.render_passes[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.layouts.len() {
+            vkDestroyPipelineLayout(
+                device, self.layouts[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.modules.len() {
+            vkDestroyShaderModule(
+                device, self.modules[i], std::ptr::null(),
+            );
+            i += 1;
+        }
+        i = 0;
+        while i < self.descriptors.len() {
+            self.descriptors[i].destroy(device);
+            i += 1;
+        }
+        if self.sampler != 0 {
+            vkDestroySampler(device, self.sampler, std::ptr::null());
+        }
+        if let Some(rb) = &self.readback {
+            rb.destroy(device);
+        }
+        i = 0;
+        while i < self.images.len() {
+            self.images[i].destroy(device);
+            i += 1;
+        }
+    }
+}
+
+/// Lower own GLSL through hb_pc_spirv (loud blocked naming
+/// the construct when outside the subset), validate the
+/// words, create the shader module.
+unsafe fn lower_module(
+    chain: &mut Chain,
+    device: VkHandle,
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+    stats: &mut GpuStats,
+) -> Result<VkHandle, ProbeOutcome> {
+    let lowered = match lower_glsl_subset(source, stage) {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(ProbeOutcome::Err(format!(
+                "probe gpu GLSL {} lowering {}: {}",
+                name,
+                if e.blocked { "BLOCKED" } else { "failed" },
+                e.message
+            )));
+        }
+    };
+    if let Err(e) = validate_module(&lowered.words[..]) {
+        return Err(ProbeOutcome::Err(format!(
+            "probe gpu SPIR-V {} invalid: {}", name, e.message
+        )));
+    }
+    stats.shader_words += lowered.words.len();
+    println!(
+        "gpu: probe {} lowered {} words ({} statements, \
+         {} samplers, {} auto-locations)",
+        name,
+        lowered.words.len(),
+        lowered.statements,
+        lowered.samplers.len(),
+        lowered.auto_locations
+    );
+    let module = create_shader_module(device, &lowered.words[..], name)?;
+    chain.modules.push(module);
+    Ok(module)
+}
+
+/// Descriptor set + pipeline layout for sampler views at
+/// bindings 0..n (linear sampler immutable, as hb_gpu
+/// pass descriptors do for bindings 0/1).
+unsafe fn sampler_layout(
+    chain: &mut Chain,
+    device: VkHandle,
+    views: &[VkHandle],
+) -> Result<(VkHandle, VkHandle), ProbeOutcome> {
+    let mut infos: Vec<DescriptorImageInfo> = Vec::new();
+    let mut i = 0usize;
+    while i < views.len() {
+        infos.push(DescriptorImageInfo {
+            sampler: chain.sampler,
+            image_view: views[i],
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        });
+        i += 1;
+    }
+    let mut bindings: Vec<(u32, u32, u32)> = Vec::new();
+    let mut writes = Vec::new();
+    i = 0;
+    while i < views.len() {
+        bindings.push((
+            i as u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ));
+        writes.push(image_write(i as u32, &infos[i]));
+        i += 1;
+    }
+    let desc = create_pass_descriptor(
+        device, &bindings[..], &writes[..], chain.sampler,
+    )?;
+    chain.descriptors.push(desc);
+    let layout = create_pipeline_layout(device, desc.layout)?;
+    chain.layouts.push(layout);
+    Ok((layout, desc.set))
+}
+
+unsafe fn make_pipeline(
+    chain: &mut Chain,
+    device: VkHandle,
+    vertex_module: VkHandle,
+    frag_module: VkHandle,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    width: u32,
+    height: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let pipeline = create_pass_pipeline(
+        device, vertex_module, frag_module, layout, render_pass,
+        width, height, 1, false, false,
+    )?;
+    chain.pipelines.push(pipeline);
+    Ok(pipeline)
+}
+
+unsafe fn make_framebuffer(
+    chain: &mut Chain,
+    device: VkHandle,
+    render_pass: VkHandle,
+    view: VkHandle,
+    width: u32,
+    height: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let fb = create_framebuffer(
+        device, render_pass, &[view], width, height,
+    )?;
+    chain.framebuffers.push(fb);
+    Ok(fb)
+}
+
+pub fn run_gpu() -> Result<(GpuStats, Vec<(String, Vec<u8>)>), GpuFail> {
+    let mut stats = GpuStats::default();
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-eevee-probe-gpu\0") {
+            Ok(d) => d,
+            Err(outcome) => return Err(fail_of(outcome)),
+        }
+    };
+    stats.device_name = dev.name.clone();
+    stats.device_type = dev.device_type;
+    stats.api_version = dev.api_version;
+    let mut chain = Chain::new();
+    let result = unsafe { run_chain(&dev, &mut chain, &mut stats) };
+    unsafe {
+        chain.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(evidence) => Ok((stats, evidence)),
+        Err(outcome) => Err(fail_of(outcome)),
+    }
+}
+
+unsafe fn run_chain(
+    dev: &hb_gpu::fog_device::FogDevice,
+    chain: &mut Chain,
+    stats: &mut GpuStats,
+) -> Result<Vec<(String, Vec<u8>)>, ProbeOutcome> {
+    let device = dev.device;
+    let type_flags = &dev.type_flags[..];
+    // CPU reference first (same scene/env as GPU shaders).
+    let cpu_atlas = capture_atlas(0, Vec3::ZERO);
+    let cpu_sh = project_sh(0, Vec3::ZERO, None, 16384);
+    let (cpu_main, cpu_render) = render_planar(&cpu_atlas, cpu_sh);
+
+    let readback_len = RENDER_W * RENDER_H * 8;
+    let readback = match upload_host_buffer(
+        device, type_flags, VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; readback_len], "probe gpu readback",
+    ) {
+        Ok(b) => b,
+        Err(GeometryOutcome::Blocked(m)) => {
+            return Err(ProbeOutcome::Blocked(m));
+        }
+        Err(GeometryOutcome::Err(m)) => {
+            return Err(ProbeOutcome::Err(m));
+        }
+        Err(GeometryOutcome::Ok(_)) => {
+            return Err(ProbeOutcome::Err(String::from(
+                "probe gpu readback outcome misuse",
+            )));
+        }
+    };
+    let rb_buffer = readback.buffer;
+    let rb_memory = readback.memory;
+    chain.readback = Some(readback);
+    chain.sampler = create_linear_sampler(device)?;
+
+    let rp_sampled = create_color_render_pass(
+        device, FORMAT_RGBA16F,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    )?;
+    chain.render_passes.push(rp_sampled);
+    let rp_color = create_color_render_pass(
+        device, FORMAT_RGBA16F,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.render_passes.push(rp_color);
+
+    let vertex = lower_module(
+        chain, device, "vertex", ShaderStage::Vertex,
+        gpu_shaders::VERTEX_GLSL, stats,
+    )?;
+
+    // ---- atlas capture + convolve chain ----
+    let atlas = create_hdr_image(
+        device, type_flags, ATLAS_EXTENT as u32,
+        ATLAS_EXTENT as u32, 5, "probe gpu atlas",
+    )?;
+    let atlas_image = atlas.image;
+    let atlas_view = atlas.view;
+    let mip_views = atlas.mip_views.clone();
+    chain.images.push(atlas);
+
+    let capture_frag = lower_module(
+        chain, device, "atlas-capture", ShaderStage::Fragment,
+        gpu_shaders::capture_atlas_glsl().as_str(), stats,
+    )?;
+    let empty_layout = create_empty_layout(device)?;
+    chain.layouts.push(empty_layout);
+    let capture_pipe = make_pipeline(
+        chain, device, vertex, capture_frag, empty_layout,
+        rp_sampled, ATLAS_EXTENT as u32, ATLAS_EXTENT as u32,
+    )?;
+    let capture_fb = make_framebuffer(
+        chain, device, rp_sampled, mip_views[0],
+        ATLAS_EXTENT as u32, ATLAS_EXTENT as u32,
+    )?;
+    let mut gpu_mips: Vec<Vec<Vec3>> = Vec::new();
+    let bytes = submit_draw(
+        device, dev.queue, dev.family,
+        &PassDraw {
+            render_pass: rp_sampled,
+            framebuffer: capture_fb,
+            pipeline: capture_pipe,
+            layout: empty_layout,
+            set: 0,
+            width: ATLAS_EXTENT as u32,
+            height: ATLAS_EXTENT as u32,
+        },
+        Some(Readback {
+            image: atlas_image,
+            mip: 0,
+            width: ATLAS_EXTENT as u32,
+            height: ATLAS_EXTENT as u32,
+            old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            buffer: rb_buffer,
+            memory: rb_memory,
+        }),
+    )?
+    .ok_or_else(|| ProbeOutcome::Err(String::from(
+        "probe gpu atlas capture: no readback",
+    )))?;
+    gpu_mips.push(
+        decode_hdr(&bytes, ATLAS_EXTENT * ATLAS_EXTENT)
+            .map_err(|f| ProbeOutcome::Err(f.msg))?,
+    );
+
+    let convolve_frag = lower_module(
+        chain, device, "atlas-convolve", ShaderStage::Fragment,
+        gpu_shaders::convolve_glsl().as_str(), stats,
+    )?;
+    let mut mip = 1usize;
+    while mip < 5 {
+        let extent = (ATLAS_EXTENT >> mip) as u32;
+        let (layout, set) =
+            sampler_layout(chain, device, &[mip_views[mip - 1]])?;
+        let pipe = make_pipeline(
+            chain, device, vertex, convolve_frag, layout,
+            rp_sampled, extent, extent,
+        )?;
+        let fb = make_framebuffer(
+            chain, device, rp_sampled, mip_views[mip],
+            extent, extent,
+        )?;
+        let bytes = submit_draw(
+            device, dev.queue, dev.family,
+            &PassDraw {
+                render_pass: rp_sampled,
+                framebuffer: fb,
+                pipeline: pipe,
+                layout,
+                set,
+                width: extent,
+                height: extent,
+            },
+            Some(Readback {
+                image: atlas_image,
+                mip: mip as u32,
+                width: extent,
+                height: extent,
+                old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                buffer: rb_buffer,
+                memory: rb_memory,
+            }),
+        )?
+        .ok_or_else(|| ProbeOutcome::Err(String::from(
+            "probe gpu atlas convolve: no readback",
+        )))?;
+        gpu_mips.push(
+            decode_hdr(&bytes, (extent * extent) as usize)
+                .map_err(|f| ProbeOutcome::Err(f.msg))?,
+        );
+        mip += 1;
+    }
+
+    // Atlas对拍: mip0 capture + mip4 convolve vs CPU.
+    let (mean0, max0) = err_stats(&gpu_mips[0], &cpu_atlas.mips[0]);
+    let (mean4, max4) = err_stats(&gpu_mips[4], &cpu_atlas.mips[4]);
+    stats.atlas_mip0_mean_err = mean0;
+    stats.atlas_mip0_max_err = max0;
+    stats.atlas_mip4_mean_err = mean4;
+    stats.atlas_mip4_max_err = max4;
+    let sun_lum = |texels: &[Vec3]| {
+        let mut m = 0.0f64;
+        let mut i = 0usize;
+        while i < texels.len() {
+            m = m.max(lum(texels[i]));
+            i += 1;
+        }
+        m
+    };
+    stats.atlas_sun_mip0_lum = sun_lum(&gpu_mips[0]);
+    stats.atlas_sun_mip4_lum = sun_lum(&gpu_mips[4]);
+    println!(
+        "gpu: probe atlas capture mip0 err mean {:.5} max {:.4}; \
+         convolve mip4 err mean {:.5} max {:.4}; sun lum mip0 {:.3} \
+         mip4 {:.3}",
+        mean0, max0, mean4, max4,
+        stats.atlas_sun_mip0_lum, stats.atlas_sun_mip4_lum
+    );
+    // Half-float quantisation at the sun peak (~24) is
+    // ~0.016 ulp; f32 pow edge texels dominate max err.
+    if mean0 > 0.01 || max0 > 1.0 || mean4 > 0.01 || max4 > 0.1 {
+        return Err(ProbeOutcome::Err(format!(
+            "probe gpu atlas对拍 failed: mip0 mean {} max {}, \
+             mip4 mean {} max {}",
+            mean0, max0, mean4, max4
+        )));
+    }
+    if !(stats.atlas_sun_mip0_lum > 8.0
+        && stats.atlas_sun_mip4_lum < stats.atlas_sun_mip0_lum * 0.5)
+    {
+        return Err(ProbeOutcome::Err(String::from(
+            "probe gpu atlas convolve blur missing (sun peak)",
+        )));
+    }
+    stats.checks += 2;
+
+    // ---- atlas roughness sampling probe ----
+    let sample_img = create_hdr_image(
+        device, type_flags, SAMPLE_W as u32, SAMPLE_H as u32, 1,
+        "probe gpu sample",
+    )?;
+    let sample_image = sample_img.image;
+    let sample_view = sample_img.mip_views[0];
+    chain.images.push(sample_img);
+    let sample_frag = lower_module(
+        chain, device, "atlas-sample", ShaderStage::Fragment,
+        gpu_shaders::sample_atlas_glsl().as_str(), stats,
+    )?;
+    let (sample_layout, sample_set) =
+        sampler_layout(chain, device, &[atlas_view])?;
+    let sample_pipe = make_pipeline(
+        chain, device, vertex, sample_frag, sample_layout,
+        rp_color, SAMPLE_W as u32, SAMPLE_H as u32,
+    )?;
+    let sample_fb = make_framebuffer(
+        chain, device, rp_color, sample_view,
+        SAMPLE_W as u32, SAMPLE_H as u32,
+    )?;
+    let bytes = submit_draw(
+        device, dev.queue, dev.family,
+        &PassDraw {
+            render_pass: rp_color,
+            framebuffer: sample_fb,
+            pipeline: sample_pipe,
+            layout: sample_layout,
+            set: sample_set,
+            width: SAMPLE_W as u32,
+            height: SAMPLE_H as u32,
+        },
+        Some(Readback {
+            image: sample_image,
+            mip: 0,
+            width: SAMPLE_W as u32,
+            height: SAMPLE_H as u32,
+            old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            buffer: rb_buffer,
+            memory: rb_memory,
+        }),
+    )?
+    .ok_or_else(|| ProbeOutcome::Err(String::from(
+        "probe gpu atlas sample: no readback",
+    )))?;
+    let gpu_sample = decode_hdr(&bytes, SAMPLE_W * SAMPLE_H)
+        .map_err(|f| ProbeOutcome::Err(f.msg))?;
+    let mut cpu_sample: Vec<Vec3> = Vec::new();
+    let mut py = 0usize;
+    while py < SAMPLE_H {
+        let mut px = 0usize;
+        while px < SAMPLE_W {
+            let u = (px as f64 + 0.5) / SAMPLE_W as f64;
+            let v = (py as f64 + 0.5) / SAMPLE_H as f64;
+            let dir = vec3((u * 2.0 - 1.0) * 1.6, (0.5 - v) * 1.2, 1.0)
+                .normalize();
+            cpu_sample.push(
+                sample_roughness(&cpu_atlas, dir, u * 0.7)
+                    .unwrap_or(Vec3::ZERO),
+            );
+            px += 1;
+        }
+        py += 1;
+    }
+    let (smean, smax) = err_stats(&gpu_sample, &cpu_sample);
+    stats.sample_mean_err = smean;
+    stats.sample_max_err = smax;
+    stats.sample_max_lum_gpu = sun_lum(&gpu_sample);
+    stats.sample_max_lum_cpu = sun_lum(&cpu_sample);
+    println!(
+        "gpu: probe atlas sample {}x{} err mean {:.5} max {:.4}; \
+         max lum gpu {:.3} cpu {:.3}",
+        SAMPLE_W, SAMPLE_H, smean, smax,
+        stats.sample_max_lum_gpu, stats.sample_max_lum_cpu
+    );
+    if smean > 0.01 || smax > 0.5 {
+        return Err(ProbeOutcome::Err(format!(
+            "probe gpu atlas sample对拍 failed: mean {} max {}",
+            smean, smax
+        )));
+    }
+    stats.checks += 1;
+
+    // ---- planar capture (mirrored camera -> RT) ----
+    let capture_img = create_hdr_image(
+        device, type_flags, RENDER_W as u32, RENDER_H as u32, 1,
+        "probe gpu planar capture",
+    )?;
+    let capture_image = capture_img.image;
+    let capture_view = capture_img.view;
+    let capture_mip0 = capture_img.mip_views[0];
+    chain.images.push(capture_img);
+    let planar_frag = lower_module(
+        chain, device, "planar-capture", ShaderStage::Fragment,
+        gpu_shaders::planar_capture_glsl().as_str(), stats,
+    )?;
+    let (planar_layout, planar_set) =
+        sampler_layout(chain, device, &[atlas_view])?;
+    let planar_pipe = make_pipeline(
+        chain, device, vertex, planar_frag, planar_layout,
+        rp_sampled, RENDER_W as u32, RENDER_H as u32,
+    )?;
+    let planar_fb = make_framebuffer(
+        chain, device, rp_sampled, capture_mip0,
+        RENDER_W as u32, RENDER_H as u32,
+    )?;
+    let bytes = submit_draw(
+        device, dev.queue, dev.family,
+        &PassDraw {
+            render_pass: rp_sampled,
+            framebuffer: planar_fb,
+            pipeline: planar_pipe,
+            layout: planar_layout,
+            set: planar_set,
+            width: RENDER_W as u32,
+            height: RENDER_H as u32,
+        },
+        Some(Readback {
+            image: capture_image,
+            mip: 0,
+            width: RENDER_W as u32,
+            height: RENDER_H as u32,
+            old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            buffer: rb_buffer,
+            memory: rb_memory,
+        }),
+    )?
+    .ok_or_else(|| ProbeOutcome::Err(String::from(
+        "probe gpu planar capture: no readback",
+    )))?;
+    let gpu_capture = decode_hdr(&bytes, RENDER_W * RENDER_H)
+        .map_err(|f| ProbeOutcome::Err(f.msg))?;
+    // Mirrored objects must be in the capture RT: dominant
+    // channel counts (env background is blue-ish, so blue
+    // uses a stricter dominance margin).
+    let mut i = 0usize;
+    while i < gpu_capture.len() {
+        let c = gpu_capture[i];
+        if c.x > 0.35 && c.x > c.y * 1.8 && c.x > c.z * 1.8 {
+            stats.capture_red_px += 1;
+        } else if c.z > 0.45 && c.z > c.x * 2.2 && c.z > c.y * 1.6 {
+            stats.capture_blue_px += 1;
+        } else if c.y > 0.35 && c.y > c.x * 1.8 && c.y > c.z * 1.4 {
+            stats.capture_green_px += 1;
+        }
+        i += 1;
+    }
+    println!(
+        "gpu: probe planar capture {}x{} mirrored-object px \
+         red {} blue {} green {}",
+        RENDER_W, RENDER_H, stats.capture_red_px,
+        stats.capture_blue_px, stats.capture_green_px
+    );
+    if stats.capture_red_px < 200
+        || stats.capture_blue_px < 300
+        || stats.capture_green_px < 200
+    {
+        return Err(ProbeOutcome::Err(String::from(
+            "probe gpu planar capture missing mirrored objects",
+        )));
+    }
+    stats.checks += 1;
+
+    // ---- main frame, reflection on + off control ----
+    let main_img = create_hdr_image(
+        device, type_flags, RENDER_W as u32, RENDER_H as u32, 1,
+        "probe gpu main",
+    )?;
+    let main_image = main_img.image;
+    let main_view = main_img.mip_views[0];
+    chain.images.push(main_img);
+    let (main_layout, main_set) =
+        sampler_layout(chain, device, &[atlas_view, capture_view])?;
+    let main_fb = make_framebuffer(
+        chain, device, rp_color, main_view,
+        RENDER_W as u32, RENDER_H as u32,
+    )?;
+    let mut gpu_frames: Vec<Vec<Vec3>> = Vec::new();
+    let mut variant = 0usize;
+    while variant < 2 {
+        let frag = lower_module(
+            chain, device,
+            if variant == 0 { "main-reflect" } else { "main-diffuse" },
+            ShaderStage::Fragment,
+            gpu_shaders::main_glsl(variant == 0).as_str(), stats,
+        )?;
+        let pipe = make_pipeline(
+            chain, device, vertex, frag, main_layout, rp_color,
+            RENDER_W as u32, RENDER_H as u32,
+        )?;
+        let bytes = submit_draw(
+            device, dev.queue, dev.family,
+            &PassDraw {
+                render_pass: rp_color,
+                framebuffer: main_fb,
+                pipeline: pipe,
+                layout: main_layout,
+                set: main_set,
+                width: RENDER_W as u32,
+                height: RENDER_H as u32,
+            },
+            Some(Readback {
+                image: main_image,
+                mip: 0,
+                width: RENDER_W as u32,
+                height: RENDER_H as u32,
+                old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                buffer: rb_buffer,
+                memory: rb_memory,
+            }),
+        )?
+        .ok_or_else(|| ProbeOutcome::Err(String::from(
+            "probe gpu main: no readback",
+        )))?;
+        gpu_frames.push(
+            decode_hdr(&bytes, RENDER_W * RENDER_H)
+                .map_err(|f| ProbeOutcome::Err(f.msg))?,
+        );
+        variant += 1;
+    }
+    let gpu_main = &gpu_frames[0];
+    let gpu_off = &gpu_frames[1];
+    let (mmean, mmax) = err_stats(gpu_main, &cpu_main);
+    stats.main_mean_err = mmean;
+    stats.main_max_err = mmax;
+    let mean_lum = |px: &[Vec3]| {
+        let mut s = 0.0;
+        let mut i = 0usize;
+        while i < px.len() {
+            s += lum(px[i]);
+            i += 1;
+        }
+        s / px.len() as f64
+    };
+    stats.main_mean_lum_gpu = mean_lum(gpu_main);
+    stats.main_mean_lum_cpu = cpu_render.image_mean_lum;
+    // Reflection contribution: on-off luminance over the
+    // whole frame; CPU equivalent is floor contrib mean
+    // scaled by the floor fraction.
+    stats.reflect_contrib_gpu =
+        mean_lum(gpu_main) - mean_lum(gpu_off);
+    stats.reflect_contrib_cpu = cpu_render.floor_reflect_contrib_mean
+        * cpu_render.floor_px as f64
+        / (RENDER_W * RENDER_H) as f64;
+    // Reflection object pixels from the on-off
+    // difference: env-sky reflection is blue-dominant
+    // over the whole floor, so object classes also
+    // require the channel the object lacks to stay near
+    // or below the diffuse floor level (red object: blue
+    // diff ~0; blue object: red diff ~0; green box:
+    // green dominates blue and red stays low).
+    i = 0;
+    while i < gpu_main.len() {
+        let d = gpu_main[i].sub(gpu_off[i]);
+        if d.x > 0.12 && d.x > d.y && d.z < 0.05 {
+            stats.reflect_red_px += 1;
+        } else if d.z > 0.18 && d.z > d.y * 1.6 && d.x < 0.04 {
+            stats.reflect_blue_px += 1;
+        } else if d.y > 0.12 && d.y > d.z * 1.3 && d.x < 0.08 {
+            stats.reflect_green_px += 1;
+        }
+        i += 1;
+    }
+    println!(
+        "gpu: probe main {}x{} err mean {:.5} max {:.4}; mean lum \
+         gpu {:.4} cpu {:.4}; reflect contrib gpu {:.4} cpu {:.4}; \
+         reflect px red {} blue {} green {} (cpu floor reflect \
+         object {} red {} blue {} green {})",
+        RENDER_W, RENDER_H, mmean, mmax,
+        stats.main_mean_lum_gpu, stats.main_mean_lum_cpu,
+        stats.reflect_contrib_gpu, stats.reflect_contrib_cpu,
+        stats.reflect_red_px, stats.reflect_blue_px,
+        stats.reflect_green_px,
+        cpu_render.floor_reflect_object_px,
+        cpu_render.floor_reflect_red_px,
+        cpu_render.floor_reflect_blue_px,
+        cpu_render.floor_reflect_green_px
+    );
+    if mmean > 0.03
+        || (stats.main_mean_lum_gpu - stats.main_mean_lum_cpu).abs()
+            > 0.03
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "probe gpu main对拍 failed: mean err {} lum gpu {} cpu {}",
+            mmean, stats.main_mean_lum_gpu, stats.main_mean_lum_cpu
+        )));
+    }
+    if stats.reflect_contrib_gpu < stats.reflect_contrib_cpu * 0.6
+        || stats.reflect_contrib_gpu > stats.reflect_contrib_cpu * 1.5
+        || stats.reflect_red_px < 300
+        || stats.reflect_blue_px < 150
+        || stats.reflect_green_px < 100
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "probe gpu planar reflection weak: contrib gpu {} cpu \
+             {}, px red {} blue {} green {}",
+            stats.reflect_contrib_gpu, stats.reflect_contrib_cpu,
+            stats.reflect_red_px, stats.reflect_blue_px,
+            stats.reflect_green_px
+        )));
+    }
+    stats.checks += 2;
+
+    // ---- evidence PPMs (GPU readback texels) ----
+    let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
+    evidence.push((
+        String::from("eevee-probe-gpu-planar.ppm"),
+        ppm_bytes(RENDER_W, RENDER_H, gpu_main),
+    ));
+    evidence.push((
+        String::from("eevee-probe-gpu-capture.ppm"),
+        ppm_bytes(RENDER_W, RENDER_H, &gpu_capture),
+    ));
+    evidence.push((
+        String::from("eevee-probe-gpu-sample.ppm"),
+        ppm_bytes(SAMPLE_W, SAMPLE_H, &gpu_sample),
+    ));
+    // Atlas mip strip from GPU readbacks, same layout as
+    // the CPU atlas PPM.
+    let mut strip_w = 0usize;
+    mip = 0;
+    while mip < 5 {
+        strip_w += (ATLAS_EXTENT >> mip) + 2;
+        mip += 1;
+    }
+    let mut strip: Vec<Vec3> = Vec::new();
+    i = 0;
+    while i < strip_w * ATLAS_EXTENT {
+        strip.push(vec3(0.02, 0.02, 0.02));
+        i += 1;
+    }
+    let mut x_off = 0usize;
+    mip = 0;
+    while mip < 5 {
+        let extent = ATLAS_EXTENT >> mip;
+        let mut y = 0usize;
+        while y < extent {
+            let mut x = 0usize;
+            while x < extent {
+                strip[y * strip_w + x_off + x] =
+                    gpu_mips[mip][y * extent + x];
+                x += 1;
+            }
+            y += 1;
+        }
+        x_off += extent + 2;
+        mip += 1;
+    }
+    evidence.push((
+        String::from("eevee-probe-gpu-atlas.ppm"),
+        ppm_bytes(strip_w, ATLAS_EXTENT, &strip),
+    ));
+    Ok(evidence)
+}

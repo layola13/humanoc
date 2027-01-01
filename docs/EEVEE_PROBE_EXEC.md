@@ -1,11 +1,14 @@
-# EEVEE probe/GI CPU 执行面（线4 exec 轮）
+# EEVEE probe/GI 执行面（线4 exec 轮 + GPU 轮）
 
 `crates/hb_eevee_probe/` 语义面（sphere/planar/volume/
 lightcache/registry）之上新增真执行面：反射像素真算出来，
 不是登记。GPL 参考只读、语义重实现，一行未抄。bob traced
-仍是唯一验收；本面帧不进 preview/相似度台账。GPU
-capture/remap/convolve/select/planar capture shader 仍
-loud blocked（`execution_blocked`），本面是 CPU 参考执行。
+仍是唯一验收；本面帧不进 preview/相似度台账。CPU 参考
+执行（exec/mirror）之外，GPU 轮已把 octahedral atlas
+capture/mip convolve/采样与 planar mirror capture/main
+接真 GPU（自有 GLSL 经 hb_pc_spirv lowering，SwiftShader
+Vulkan 真 draw + readback 对拍 CPU，见文末 GPU 节）；
+SH/select/bake 等仍 loud blocked。
 
 ## 落地
 
@@ -53,13 +56,62 @@ loud blocked（`execution_blocked`），本面是 CPU 参考执行。
   env 反射采样亮度均值 0.4076，全图平均亮度 0.5075。
   目检：红/蓝球、绿盒、黄柱镜像在地板中清晰可辨。
 
+## GPU 执行面（线4 GPU 轮，2027-01-01 本地实测）
+
+入口：`ocaml -I tools crates/hb_eevee_probe/gpu_probe.ml`
+（rattle `--unproved`，std `.rti` 复用，imports/image/link
+foreign 链同 tools/gpu_build.ml 形态；extern 只在
+hb_gpu::sys，hb_cli 不链 GPU。VK_ICD_FILENAMES 未设时
+默认 `/opt/meta-chromium/vk_swiftshader_icd.json`；
+无 ICD/设备 loud BLOCKED exit 3、无帧，负向探针已验）。
+证据 `build/eevee-probe-gpu-planar.ppm`（主帧反射真出图）、
+`-gpu-capture.ppm`、`-gpu-atlas.ppm`（5 级 mip 条）、
+`-gpu-sample.ppm`、`-gpu.txt` sidecar；不进 preview/台账。
+设备 SwiftShader Device (Subzero) type=cpu（软件 Vulkan，
+非真显卡）。
+
+- 落地：`src/gpu_shaders.rt`（自有 GLSL，GPL 一行未抄：
+  八面体 encode/decode、解析环境、atlas roughness 采样、
+  镜像场景 trace、planar 投影采样）经
+  `hb_pc_spirv::lower_glsl_subset` lowering + validate
+  （7 个 shader 共 15890 words）；`src/gpu_pass.rt`
+  （RGBA16F 5-mip image、linear/trilinear sampler、
+  fullscreen pass submit + mip 级 readback，layout
+  barrier 恢复）；`src/gpu_exec.rt` 编排 9 个 pass：
+  atlas capture（128² octahedral remap 写 mip0）→
+  convolve mip1..4 逐级 draw（bilinear 2×2 box，与 CPU
+  box 链同口径）→ atlas 采样探针 256×144（方向扫掠、
+  roughness 0→0.7，textureLod 三线性）→ planar capture
+  （镜像相机在地板下渲染原场景到 320×180 RT；反射光线
+  是镜像相机射线穿地板点的延续，投影采样即 CPU 反射
+  追踪等价）→ main 反射开/关两帧（地板投影采样 capture
+  RT + fresnel 混合，物体/背景采样 atlas env 反射）。
+- readback 对拍 CPU（HDR texel 级，6 项断言全过）：
+  atlas mip0 误差 mean 0.00012 / max 0.0085，convolve
+  mip4 mean 0.00015 / max 0.0005；太阳峰值亮度 mip0
+  21.714 → mip4 1.754（convolve 真模糊）；采样探针
+  mean 0.00025 / max 0.0032，最大亮度 GPU/CPU 同为
+  6.691；planar capture RT 内镜像物体像素红 336 /
+  蓝 738 / 绿 332；主帧 mean err 0.00051（max 0.7105
+  为反射物体边缘 capture 双线性 vs CPU 精确追踪），
+  全图平均亮度 GPU 0.5077 vs CPU 0.5075；反射贡献
+  （开-关帧亮度差）GPU 0.1159 vs CPU 0.1159；反射
+  物体像素（开-关差保守分类，env 天空蓝已排除）
+  红 551 / 蓝 360 / 绿 637（CPU 精确命中红 2821 /
+  蓝 1451 / 绿 1540，分类是保守子集不冒充命中数）。
+  目检主帧：红/蓝球、绿盒、黄柱地板镜像清晰，与 CPU
+  帧一致。
+
 ## Blocked / 残余（如实登记）
 
-- GPU 执行全 blocked：cubemap capture、octahedral
-  remap/convolve shader、SH extraction/sum shader、
-  probe select、planar capture pass/framebuffer、
-  irradiance atlas 上传、surfel bake。本面 CPU 参考
-  不冒充 GPU 等价。
+- GPU 仍 blocked：真实场景 cubemap capture（atlas
+  capture 是解析环境求值，非场景渲染）、GGX 重要性
+  convolve（现 box）、SH extraction/sum 与 roughness
+  混向 SH 的 shader（采样 roughness ≤0.7，CPU mix
+  因子恰为 0 的区间）、sunlight extraction、probe
+  select、irradiance atlas 合成、volume/surfel bake、
+  viewport display、parallax/influence 选择进 GPU 采样。
+  CPU 参考不冒充这些面已等价。
 - convolve 为 2×2 box 下采样，非上游 GGX 重要性采样
   convolve；roughness→lod 沿用语义面共享常数映射，
   shader 精确 lod bias 未对 GLSL 核（语义面已登记）。

@@ -1,0 +1,515 @@
+// Vulkan pass machinery for the probe/GI GPU face
+// (eevee line 4, GPU round): HDR image with mip chain,
+// linear sampler, fullscreen pass submission with
+// optional mip-level readback. Extern declarations stay
+// in hb_gpu::sys (AGENTS.md isolation); this module only
+// calls hb_gpu's public surface. Bob traced remains the
+// sole acceptance truth.
+
+use hb_gpu::fog_depth::SamplerCreateInfo;
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::allocate;
+use hb_gpu::sys::*;
+
+// VK_FILTER_LINEAR / VK_SAMPLER_MIPMAP_MODE_LINEAR: sys
+// carries the NEAREST forms so far (same local-constant
+// pattern as hb_gpu planar composite modules).
+const FILTER_LINEAR: u32 = 1;
+const MIPMAP_MODE_LINEAR: u32 = 1;
+pub const FORMAT_RGBA16F: u32 = VK_FORMAT_R16G16B16A16_SFLOAT;
+pub const BYTES_PER_PIXEL: usize = 8;
+
+/// One HDR image: full-mip view plus one view per mip
+/// level (attachment + single-level sampling forms).
+#[derive(Drop)]
+pub struct GpuImage {
+    pub image: VkHandle,
+    pub memory: VkHandle,
+    pub view: VkHandle,
+    pub mip_views: Vec<VkHandle>,
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+}
+
+impl GpuImage {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        let mut i = 0usize;
+        while i < self.mip_views.len() {
+            if self.mip_views[i] != 0 {
+                vkDestroyImageView(
+                    device, self.mip_views[i], std::ptr::null(),
+                );
+            }
+            i += 1;
+        }
+        if self.view != 0 {
+            vkDestroyImageView(device, self.view, std::ptr::null());
+        }
+        if self.image != 0 {
+            vkDestroyImage(device, self.image, std::ptr::null());
+        }
+        if self.memory != 0 {
+            vkFreeMemory(device, self.memory, std::ptr::null());
+        }
+    }
+}
+
+unsafe fn make_view(
+    device: VkHandle,
+    image: VkHandle,
+    base_mip: u32,
+    level_count: u32,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: FORMAT_RGBA16F,
+        components: ComponentMapping {
+            r: VK_COMPONENT_SWIZZLE_IDENTITY,
+            g: VK_COMPONENT_SWIZZLE_IDENTITY,
+            b: VK_COMPONENT_SWIZZLE_IDENTITY,
+            a: VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: base_mip,
+            level_count,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    let mut view: VkHandle = 0;
+    let r = vkCreateImageView(device, &info, std::ptr::null(), &mut view);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImageView(probe gpu)", r));
+    }
+    Ok(view)
+}
+
+/// RGBA16F colour-attachment + sampled + transfer-src
+/// image with `mips` levels. Loud on any failure; no
+/// format fallback (a device without RGBA16F attachment
+/// + linear filtering is a registered blocked, surfaced
+/// by the caller, never silently downgraded to RGBA8).
+pub unsafe fn create_hdr_image(
+    device: VkHandle,
+    type_flags: &[u32],
+    width: u32,
+    height: u32,
+    mips: u32,
+    what: &str,
+) -> Result<GpuImage, ProbeOutcome> {
+    let info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: FORMAT_RGBA16F,
+        extent: Extent3D { width, height, depth: 1 },
+        mip_levels: mips,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_SAMPLED
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        queue_family_index_count: 0,
+        p_queue_family_indices: std::ptr::null(),
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    let mut image: VkHandle = 0;
+    let r = vkCreateImage(device, &info, std::ptr::null(), &mut image);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateImage(probe gpu hdr)", r));
+    }
+    let mut req = MemoryRequirements {
+        size: 0,
+        alignment: 0,
+        memory_type_bits: 0,
+    };
+    vkGetImageMemoryRequirements(device, image, &mut req);
+    let memory = match allocate(
+        device, type_flags, &req,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL, 0, what,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyImage(device, image, std::ptr::null());
+            return Err(e);
+        }
+    };
+    let r = vkBindImageMemory(device, image, memory, 0);
+    if r != VK_SUCCESS {
+        vkFreeMemory(device, memory, std::ptr::null());
+        vkDestroyImage(device, image, std::ptr::null());
+        return Err(err_at("vkBindImageMemory(probe gpu)", r));
+    }
+    let mut out = GpuImage {
+        image,
+        memory,
+        view: 0,
+        mip_views: Vec::new(),
+        width,
+        height,
+        mips,
+    };
+    match make_view(device, image, 0, mips) {
+        Ok(v) => out.view = v,
+        Err(e) => {
+            out.destroy(device);
+            return Err(e);
+        }
+    }
+    let mut mip = 0u32;
+    while mip < mips {
+        match make_view(device, image, mip, 1) {
+            Ok(v) => out.mip_views.push(v),
+            Err(e) => {
+                out.destroy(device);
+                return Err(e);
+            }
+        }
+        mip += 1;
+    }
+    Ok(out)
+}
+
+/// Linear/trilinear clamp sampler: atlas trilinear and
+/// planar projective sampling both need real filtering.
+pub unsafe fn create_linear_sampler(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: FILTER_LINEAR,
+        min_filter: FILTER_LINEAR,
+        mipmap_mode: MIPMAP_MODE_LINEAR,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 16.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(probe gpu linear)", r));
+    }
+    Ok(sampler)
+}
+
+/// Pipeline layout with no descriptor sets (atlas capture
+/// pass samples nothing).
+pub unsafe fn create_empty_layout(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 0,
+        p_set_layouts: std::ptr::null(),
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let mut layout: VkHandle = 0;
+    let r = vkCreatePipelineLayout(
+        device, &info, std::ptr::null(), &mut layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreatePipelineLayout(probe gpu empty)", r));
+    }
+    Ok(layout)
+}
+
+/// Optional readback of one mip level after the draw:
+/// barrier old_layout -> transfer-src, copy, barrier
+/// back to old_layout so later sampling passes see the
+/// layout they expect.
+#[derive(Clone, Copy)]
+pub struct Readback {
+    pub image: VkHandle,
+    pub mip: u32,
+    pub width: u32,
+    pub height: u32,
+    pub old_layout: u32,
+    pub buffer: VkHandle,
+    pub memory: VkHandle,
+}
+
+#[derive(Clone, Copy)]
+pub struct PassDraw {
+    pub render_pass: VkHandle,
+    pub framebuffer: VkHandle,
+    pub pipeline: VkHandle,
+    pub layout: VkHandle,
+    pub set: VkHandle, // 0 = bind nothing
+    pub width: u32,
+    pub height: u32,
+}
+
+unsafe fn barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    mip: u32,
+    old_layout: u32,
+    new_layout: u32,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) {
+    let b = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: mip,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd, src_stage, dst_stage, 0, 0, std::ptr::null(), 0,
+        std::ptr::null(), 1, &b,
+    );
+}
+
+/// Submit one fullscreen-triangle pass, fence-wait, and
+/// optionally read back RGBA16F texels (8 bytes each).
+pub unsafe fn submit_draw(
+    device: VkHandle,
+    queue: VkHandle,
+    family: u32,
+    draw: &PassDraw,
+    readback: Option<Readback>,
+) -> Result<Option<Vec<u8>>, ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        device, &pool_info, std::ptr::null(), &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(probe gpu)", r));
+    }
+    let result = submit_inner(device, queue, pool, draw, readback);
+    vkDestroyCommandPool(device, pool, std::ptr::null());
+    result
+}
+
+unsafe fn submit_inner(
+    device: VkHandle,
+    queue: VkHandle,
+    pool: VkHandle,
+    draw: &PassDraw,
+    readback: Option<Readback>,
+) -> Result<Option<Vec<u8>>, ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(
+        device, &alloc_info, &mut cmd,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkAllocateCommandBuffers(probe gpu)", r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(probe gpu)", r));
+    }
+    let clear = [0.0f32, 0.0, 0.0, 1.0];
+    let rp_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: draw.render_pass,
+        framebuffer: draw.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: draw.width,
+                height: draw.height,
+            },
+        },
+        clear_value_count: 1,
+        p_clear_values: clear.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(
+        cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline,
+    );
+    if draw.set != 0 {
+        vkCmdBindDescriptorSets(
+            cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.layout, 0, 1,
+            &draw.set, 0, std::ptr::null(),
+        );
+    }
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    if let Some(rb) = readback {
+        barrier(
+            cmd, rb.image, rb.mip, rb.old_layout,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+                | VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE
+                | VK_ACCESS_SHADER_READ,
+            VK_ACCESS_TRANSFER_READ,
+        );
+        let region = BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: ImageSubresourceLayers {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR,
+                mip_level: rb.mip,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: Extent3D {
+                width: rb.width,
+                height: rb.height,
+                depth: 1,
+            },
+        };
+        vkCmdCopyImageToBuffer(
+            cmd, rb.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            rb.buffer, 1, &region,
+        );
+        barrier(
+            cmd, rb.image, rb.mip,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.old_layout,
+            VK_PIPELINE_STAGE_TRANSFER,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+            VK_ACCESS_TRANSFER_READ,
+            VK_ACCESS_SHADER_READ
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        );
+    }
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(probe gpu)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        device, &fence_info, std::ptr::null(), &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(probe gpu)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(probe gpu)", r));
+    }
+    // 30 s fence timeout, same discipline as hb_gpu
+    // submit_pass: SwiftShader runs on CPU, a hang must
+    // fail loudly instead of blocking forever.
+    let r = vkWaitForFences(device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(probe gpu)", r));
+    }
+    let rb = match readback {
+        Some(rb) => rb,
+        None => return Ok(None),
+    };
+    let byte_len =
+        rb.width as usize * rb.height as usize * BYTES_PER_PIXEL;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(probe gpu readback)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, rb.memory);
+    Ok(Some(pixels))
+}
+
+/// IEEE half -> f64 (readback decode; sun-disc HDR values
+/// quantise to half ulp, accounted in the tolerances).
+pub fn half_to_f64(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let frac = (h & 0x3ff) as f64 / 1024.0;
+    if exp == 0 {
+        sign * frac * (2.0f64).powf(-14.0)
+    } else if exp == 31 {
+        if frac == 0.0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + frac) * (2.0f64).powf((exp - 15) as f64)
+    }
+}
