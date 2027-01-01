@@ -65,11 +65,11 @@ extern VkResult vkCreateDevice(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreateShaderModule(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreateDescriptorSetLayout(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreatePipelineLayout(Handle, const void*, const void*, Handle*);
+extern void vkDestroyDescriptorSetLayout(Handle, Handle, const void*);
 extern VkResult vkCreateRenderPass(Handle, const void*, const void*, Handle*);
 extern VkResult vkCreateGraphicsPipelines(Handle, Handle, uint32_t, const void*, const void*, Handle*);
 extern void vkDestroyPipeline(Handle, Handle, const void*);
 extern void vkDestroyRenderPass(Handle, Handle, const void*);
-extern void vkDestroyDescriptorSetLayout(Handle, Handle, const void*);
 extern void vkDestroyPipelineLayout(Handle, Handle, const void*);
 extern void vkDestroyShaderModule(Handle, Handle, const void*);
 extern void vkDestroyDevice(Handle, const void*);
@@ -131,6 +131,10 @@ struct BlendCI { uint32_t sType; const void* pNext; uint32_t flags;
 struct LayoutCI { uint32_t sType; const void* pNext; uint32_t flags;
     uint32_t setCount; const void* pSets; uint32_t pushCount;
     const void* pPush; };
+struct DescBinding { uint32_t binding; uint32_t type; uint32_t count;
+    uint32_t stageFlags; const void* pImmutable; };
+struct DescLayoutCI { uint32_t sType; const void* pNext; uint32_t flags;
+    uint32_t bindingCount; const void* pBindings; };
 struct AttachDesc { uint32_t flags; uint32_t format; uint32_t samples;
     uint32_t loadOp; uint32_t storeOp; uint32_t stencilLoad;
     uint32_t stencilStore; uint32_t initial; uint32_t final; };
@@ -161,7 +165,13 @@ static Handle make_module(Handle dev, const uint32_t* words, size_t nwords,
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int lit = (argc == 4 && strcmp(argv[3], "lit") == 0);
-    if (argc != 3 && !lit) { fprintf(stderr, "usage: harness vert.spv frag.spv [lit]\n"); return 2; }
+    /* Optional 4th arg: "lit" (uniform-block layout) or N
+       combined-image-sampler bindings (set 0, bindings
+       0..N-1, fragment stage) declared in the fragment
+       shader; the pipeline layout must carry a matching
+       descriptor set layout. */
+    int nsamplers = (argc == 4 && !lit) ? atoi(argv[3]) : 0;
+    if (argc != 3 && argc != 4) { fprintf(stderr, "usage: harness vert.spv frag.spv [lit|frag_sampler_bindings]\n"); return 2; }
     size_t vwords, fwords;
     uint32_t* vert = read_spv(argv[1], &vwords);
     uint32_t* frag = read_spv(argv[2], &fwords);
@@ -204,7 +214,8 @@ int main(int argc, char** argv) {
     /* Lit mode: descriptor set 0 with uniform buffers at
        bindings 0 (synthesized loose-uniform block) and 1
        (explicit block), plus an 80-byte vertex push range,
-       matching the lit pair's std140 layout. */
+       matching the lit pair's std140 layout. Sampler mode:
+       N combined-image-sampler bindings, fragment stage. */
     struct DslBinding { uint32_t binding; uint32_t type;
         uint32_t count; uint32_t stages; const void* samplers; };
     struct DslCI { uint32_t sType; const void* pNext; uint32_t flags;
@@ -214,16 +225,32 @@ int main(int argc, char** argv) {
         {0, 6, 1, 0x11, NULL}, /* UNIFORM_BUFFER, VERTEX|FRAGMENT */
         {1, 6, 1, 0x11, NULL},
     };
-    struct DslCI dslci = {32, NULL, 0, 2, dsl_bindings};
+    struct DescBinding* dbind = NULL;
     Handle dsl = NULL;
     struct PushRange push_range = {1, 0, 80};
     struct LayoutCI lci = {30, NULL, 0, 0, NULL, 0, NULL};
     if (lit) {
+        struct DslCI dslci = {32, NULL, 0, 2, dsl_bindings};
         r = vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
         printf("vkCreateDescriptorSetLayout -> %d\n", r);
         if (r != 0) { printf("FAIL descriptor set layout\n"); return 1; }
         lci.setCount = 1; lci.pSets = &dsl;
         lci.pushCount = 1; lci.pPush = &push_range;
+    } else if (nsamplers > 0) {
+        dbind = malloc(nsamplers * sizeof(*dbind));
+        for (int i = 0; i < nsamplers; i++) {
+            dbind[i].binding = i;
+            dbind[i].type = 1; /* COMBINED_IMAGE_SAMPLER */
+            dbind[i].count = 1;
+            dbind[i].stageFlags = 16; /* FRAGMENT */
+            dbind[i].pImmutable = NULL;
+        }
+        struct DescLayoutCI dci2 = {32, NULL, 0, (uint32_t)nsamplers, dbind};
+        r = vkCreateDescriptorSetLayout(dev, &dci2, NULL, &dsl);
+        printf("vkCreateDescriptorSetLayout (%d sampler bindings) -> %d\n",
+               nsamplers, r);
+        if (r != 0) { printf("FAIL descriptor set layout -> %d\n", r); return 1; }
+        lci.setCount = 1; lci.pSets = &dsl;
     }
     Handle layout = NULL;
     r = vkCreatePipelineLayout(dev, &lci, NULL, &layout);
@@ -389,7 +416,19 @@ let () =
           work_dir ^ "/lit.frag.spv"; "lit" ]
   in
   if code <> 0 then exit code;
+  (* Textured pair: four combined samplers at bindings
+     0..3 in the fragment; the harness builds the matching
+     descriptor set layout. Pipeline creation failing here
+     means the sampler lowering's decorations/types do not
+     link against a real descriptor layout. *)
+  print_endline "textured GLSL pair (4 sampler bindings) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/tex.vert.spv";
+          work_dir ^ "/tex.frag.spv"; "4" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
      (emitter proof pair + GLSL-subset-lowered pair + lit \
-     uniform-block/matrix pair) + corrupted-module rejection"
+     uniform-block/matrix pair + textured sampler pair \
+     with descriptor layouts) + corrupted-module rejection"

@@ -1,0 +1,668 @@
+// GLSL subset lowering: texture builtin calls (split
+// from glsl_sampler.rt for the 1000-line rule; same
+// Lowerer). texture2D/textureCube/texture, textureProj,
+// textureLod, textureGrad, texelFetch, textureGather,
+// textureSize, textureQueryLevels over the combined
+// samplers declared in glsl_sampler.rt; shadow forms go
+// through the Dref opcodes and return scalar float.
+// Anything else texture-shaped is loud blocked by name.
+
+use crate::blocked::ShaderStage;
+use crate::builder::Id;
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+use crate::opcodes::{Capability, Dim, Opcode};
+
+// ImageOperands mask bits (SPIR-V spec, ImageOperands).
+const IMG_BIAS: u32 = 0x1;
+const IMG_LOD: u32 = 0x2;
+const IMG_GRAD: u32 = 0x4;
+
+pub fn is_texture_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "texture"
+            | "texture2D"
+            | "textureCube"
+            | "textureProj"
+            | "texture2DProj"
+            | "textureLod"
+            | "texture2DLodEXT"
+            | "textureGrad"
+            | "texture2DGradEXT"
+            | "texelFetch"
+            | "textureGather"
+            | "textureSize"
+            | "textureQueryLevels"
+    )
+}
+
+// Texture builtins that exist in GLSL but stay loud
+// blocked here, named rather than "unknown function".
+pub fn blocked_texture_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "textureOffset"
+            | "textureProjOffset"
+            | "textureLodOffset"
+            | "textureGradOffset"
+            | "textureProjGrad"
+            | "textureGatherOffset"
+            | "textureGatherOffsets"
+            | "textureQueryLod"
+            | "texture2DGrad"
+            | "texelFetchOffset"
+    )
+}
+
+impl Lowerer {
+    // Parse a texture builtin call; '(' is not yet consumed.
+    // First argument must be a uniform sampler identifier:
+    // opaque values never flow through Value.
+    pub(crate) fn parse_texture_call(
+        &mut self,
+        fname: &str,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.expect_sym("(")?;
+        let name_tok = self.peek();
+        if name_tok.kind != TokKind::Ident {
+            return Err(self.err_at(
+                name_tok.line,
+                format!(
+                    "{}() first argument must be a uniform sampler",
+                    fname
+                )
+                .as_str(),
+            ));
+        }
+        self.bump();
+        let idx = match self.lookup_sampler(name_tok.text.as_str()) {
+            Some(idx) => idx,
+            None => {
+                return Err(self.err_at(
+                    name_tok.line,
+                    format!(
+                        "{}() first argument '{}' is not a declared uniform sampler",
+                        fname, name_tok.text
+                    )
+                    .as_str(),
+                ));
+            }
+        };
+        let sym = self.samplers[idx].clone();
+        // Legacy spellings pin the dimension.
+        let dim_ok = match fname {
+            "texture2D" | "texture2DProj" | "texture2DLodEXT"
+            | "texture2DGradEXT" => {
+                sym.ty.dim == Dim::Dim2D && !sym.ty.arrayed
+            }
+            "textureCube" => sym.ty.dim == Dim::Cube && !sym.ty.arrayed,
+            _ => true,
+        };
+        if !dim_ok {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{}() on {} '{}' (wrong dimension for the legacy spelling)",
+                    fname, sym.ty.name, sym.name
+                )
+                .as_str(),
+            ));
+        }
+        let mut args: Vec<Value> = Vec::new();
+        while self.eat_sym(",") {
+            args.push(self.parse_expr()?);
+        }
+        self.expect_sym(")")?;
+        match fname {
+            "textureSize" => self.texture_size(idx, &args[..], line),
+            "textureQueryLevels" => {
+                self.texture_levels(idx, &args[..], line)
+            }
+            "texelFetch" => self.texel_fetch(idx, &args[..], line),
+            "textureGather" => self.texture_gather(idx, &args[..], line),
+            "textureLod" | "texture2DLodEXT" => {
+                self.sample_lod(idx, &args[..], line)
+            }
+            "textureGrad" | "texture2DGradEXT" => {
+                self.sample_grad(idx, &args[..], line)
+            }
+            "textureProj" | "texture2DProj" => {
+                self.sample_proj(idx, &args[..], line)
+            }
+            _ => self.sample_implicit(idx, fname, &args[..], line),
+        }
+    }
+
+    fn arity(
+        &self,
+        fname: &str,
+        args: &[Value],
+        min: usize,
+        max: usize,
+        line: usize,
+    ) -> SpirvResult<()> {
+        if args.len() < min || args.len() > max {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{}() takes {}..={} arguments after the sampler, got {}",
+                    fname,
+                    min,
+                    max,
+                    args.len()
+                )
+                .as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn tex_float_scalar(
+        &mut self,
+        value: Value,
+        what: &str,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if value.ty.comps != 1 {
+            return Err(self.err_at(
+                line,
+                format!("{} must be a scalar float", what).as_str(),
+            ));
+        }
+        self.convert_implicit(value, GlslType::scalar(Base::Float), line)
+    }
+
+    fn tex_int_scalar(
+        &mut self,
+        value: Value,
+        what: &str,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        if value.ty != GlslType::scalar(Base::Int) {
+            return Err(self.err_at(
+                line,
+                format!("{} must be a scalar int", what).as_str(),
+            ));
+        }
+        Ok(value)
+    }
+
+    // Shared sample emission. extra is the ImageOperands
+    // tail (mask word first) or empty.
+    fn emit_sample(
+        &mut self,
+        idx: usize,
+        opcode: Opcode,
+        coord: Value,
+        dref: Option<Value>,
+        extra: &[u32],
+    ) -> SpirvResult<Value> {
+        let sym = self.samplers[idx].clone();
+        let sampled = self.load_sampled_image(idx)?;
+        let result_ty = sym.ty.result_type();
+        let result_ty_id = self.type_id(result_ty)?;
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(sampled);
+        ops.push(coord.id);
+        if let Some(d) = dref {
+            ops.push(d.id);
+        }
+        let mut i = 0usize;
+        while i < extra.len() {
+            ops.push(extra[i]);
+            i += 1;
+        }
+        let id = self.b.emit(opcode, Some(result_ty_id), &ops[..])?;
+        Ok(Value { id, ty: result_ty, is_const: false })
+    }
+
+    // Coordinate + optional separate compare (cube-array
+    // shadow) at args[0..]; returns (coord, dref, consumed).
+    fn sample_coord(
+        &mut self,
+        fname: &str,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<(Value, Option<Value>, usize)> {
+        let sym = self.samplers[idx].clone();
+        self.check_coord(
+            fname,
+            &sym,
+            args[0],
+            sym.ty.coord_comps(),
+            Base::Float,
+            line,
+        )?;
+        if !sym.ty.shadow {
+            return Ok((args[0], None, 1));
+        }
+        if sym.ty.dim == Dim::Cube && sym.ty.arrayed {
+            if args.len() < 2 {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{}({} {}) needs a separate compare argument",
+                        fname, sym.ty.name, sym.name
+                    )
+                    .as_str(),
+                ));
+            }
+            let dref = self.tex_float_scalar(args[1], "shadow compare", line)?;
+            return Ok((args[0], Some(dref), 2));
+        }
+        let (coord, dref) = self.split_dref(&sym, args[0])?;
+        Ok((coord, Some(dref), 1))
+    }
+
+    fn sample_implicit(
+        &mut self,
+        idx: usize,
+        fname: &str,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity(fname, args, 1, 3, line)?;
+        let sym = self.samplers[idx].clone();
+        let (coord, dref, used) = self.sample_coord(fname, idx, args, line)?;
+        let rest = args.len() - used;
+        if rest > 1 {
+            return Err(self.err_at(
+                line,
+                format!("{}() too many arguments", fname).as_str(),
+            ));
+        }
+        let fragment = self.stage == ShaderStage::Fragment;
+        if rest == 1 {
+            if !fragment {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "{}() bias is fragment-only",
+                        fname
+                    )
+                    .as_str(),
+                ));
+            }
+            let bias = self.tex_float_scalar(args[used], "bias", line)?;
+            let opcode = if sym.ty.shadow {
+                Opcode::ImageSampleDrefImplicitLod
+            } else {
+                Opcode::ImageSampleImplicitLod
+            };
+            return self.emit_sample(
+                idx,
+                opcode,
+                coord,
+                dref,
+                &[IMG_BIAS, bias.id],
+            );
+        }
+        if fragment {
+            let opcode = if sym.ty.shadow {
+                Opcode::ImageSampleDrefImplicitLod
+            } else {
+                Opcode::ImageSampleImplicitLod
+            };
+            self.emit_sample(idx, opcode, coord, dref, &[])
+        } else {
+            // Vertex texture() has no derivatives: explicit
+            // lod 0, the glslang shape.
+            let lod = self.zero_lod()?;
+            let opcode = if sym.ty.shadow {
+                Opcode::ImageSampleDrefExplicitLod
+            } else {
+                Opcode::ImageSampleExplicitLod
+            };
+            self.emit_sample(idx, opcode, coord, dref, &[IMG_LOD, lod])
+        }
+    }
+
+    fn zero_lod(&mut self) -> SpirvResult<Id> {
+        let ty = GlslType::scalar(Base::Float);
+        let ty_id = self.type_id(ty)?;
+        self.b.constant_f32(ty_id, 0.0)
+    }
+
+    fn sample_proj(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("textureProj", args, 1, 2, line)?;
+        let sym = self.samplers[idx].clone();
+        if sym.ty.arrayed || sym.ty.dim == Dim::Cube {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "textureProj() on {} '{}' (projective sampling is 2D/3D only)",
+                    sym.ty.name, sym.name
+                )
+                .as_str(),
+            ));
+        }
+        // Projective coordinate widths in GLSL: 2D takes
+        // vec3 or vec4, 3D vec4, 2D-shadow vec4 (compare
+        // rides before q).
+        let ok = if sym.ty.shadow {
+            args[0].ty.comps == 4
+        } else if sym.ty.dim == Dim::Dim2D {
+            args[0].ty.comps == 3 || args[0].ty.comps == 4
+        } else {
+            args[0].ty.comps == 4
+        };
+        if !ok || args[0].ty.base != Base::Float {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "textureProj({} {}, ...) coordinate width {} is not a projective form",
+                    sym.ty.name,
+                    sym.name,
+                    args[0].ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        let (coord, dref) = if sym.ty.shadow {
+            // vec4 = (s, t, compare, q): SPIR-V wants the
+            // projected coordinate (s, t, q) + separate dref.
+            let dref = self.extract_comp(args[0], 2)?;
+            let lanes = [0u32, 1, 3];
+            let coord = self.swizzle_read(args[0], &lanes[..])?;
+            (coord, Some(dref))
+        } else {
+            (args[0], None)
+        };
+        let fragment = self.stage == ShaderStage::Fragment;
+        if args.len() == 2 {
+            if !fragment {
+                return Err(self.err_at(
+                    line,
+                    "textureProj() bias is fragment-only",
+                ));
+            }
+            let bias = self.tex_float_scalar(args[1], "bias", line)?;
+            let opcode = if sym.ty.shadow {
+                Opcode::ImageSampleProjDrefImplicitLod
+            } else {
+                Opcode::ImageSampleProjImplicitLod
+            };
+            return self.emit_sample(
+                idx,
+                opcode,
+                coord,
+                dref,
+                &[IMG_BIAS, bias.id],
+            );
+        }
+        if fragment {
+            let opcode = if sym.ty.shadow {
+                Opcode::ImageSampleProjDrefImplicitLod
+            } else {
+                Opcode::ImageSampleProjImplicitLod
+            };
+            self.emit_sample(idx, opcode, coord, dref, &[])
+        } else {
+            let lod = self.zero_lod()?;
+            let opcode = if sym.ty.shadow {
+                Opcode::ImageSampleProjDrefExplicitLod
+            } else {
+                Opcode::ImageSampleProjExplicitLod
+            };
+            self.emit_sample(idx, opcode, coord, dref, &[IMG_LOD, lod])
+        }
+    }
+
+    fn sample_lod(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("textureLod", args, 2, 3, line)?;
+        let sym = self.samplers[idx].clone();
+        let (coord, dref, used) =
+            self.sample_coord("textureLod", idx, args, line)?;
+        if args.len() != used + 1 {
+            return Err(self.err_at(line, "textureLod() needs a lod argument"));
+        }
+        let lod = self.tex_float_scalar(args[used], "lod", line)?;
+        let opcode = if sym.ty.shadow {
+            Opcode::ImageSampleDrefExplicitLod
+        } else {
+            Opcode::ImageSampleExplicitLod
+        };
+        self.emit_sample(idx, opcode, coord, dref, &[IMG_LOD, lod.id])
+    }
+
+    fn sample_grad(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("textureGrad", args, 3, 4, line)?;
+        if self.stage != ShaderStage::Fragment {
+            return Err(self.err_at(
+                line,
+                "textureGrad() is fragment-only (derivatives)",
+            ));
+        }
+        let sym = self.samplers[idx].clone();
+        let (coord, dref, used) =
+            self.sample_coord("textureGrad", idx, args, line)?;
+        if args.len() != used + 2 {
+            return Err(self.err_at(
+                line,
+                "textureGrad() needs dPdx and dPdy arguments",
+            ));
+        }
+        // Gradient width = coordinate width without compare
+        // and without the array layer.
+        let grad_comps = match sym.ty.dim {
+            Dim::Dim2D => 2,
+            _ => 3,
+        };
+        self.check_coord(
+            "textureGrad dPdx",
+            &sym,
+            args[used],
+            grad_comps,
+            Base::Float,
+            line,
+        )?;
+        self.check_coord(
+            "textureGrad dPdy",
+            &sym,
+            args[used + 1],
+            grad_comps,
+            Base::Float,
+            line,
+        )?;
+        let opcode = if sym.ty.shadow {
+            Opcode::ImageSampleDrefExplicitLod
+        } else {
+            Opcode::ImageSampleExplicitLod
+        };
+        self.emit_sample(
+            idx,
+            opcode,
+            coord,
+            dref,
+            &[IMG_GRAD, args[used].id, args[used + 1].id],
+        )
+    }
+
+    fn texel_fetch(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("texelFetch", args, 2, 2, line)?;
+        let sym = self.samplers[idx].clone();
+        if sym.ty.shadow {
+            return Err(self.blocked_at(
+                line,
+                format!(
+                    "texelFetch() on shadow sampler '{}'",
+                    sym.name
+                )
+                .as_str(),
+            ));
+        }
+        self.check_coord(
+            "texelFetch",
+            &sym,
+            args[0],
+            sym.ty.fetch_comps(),
+            Base::Int,
+            line,
+        )?;
+        let lod = self.tex_int_scalar(args[1], "texelFetch lod", line)?;
+        // OpImageFetch takes the image, not the sampled
+        // image (unlike the OpImageSample*/Gather family):
+        // extract it with OpImage first, glslang shape.
+        // Feeding the sampled image desyncs SwiftShader's
+        // decoder (observed segfault, 2027-01-01).
+        let sampled = self.load_sampled_image(idx)?;
+        let image =
+            self.b.emit(Opcode::Image, Some(sym.image_ty), &[sampled])?;
+        let result_ty = sym.ty.result_type();
+        let result_ty_id = self.type_id(result_ty)?;
+        let id = self.b.emit(
+            Opcode::ImageFetch,
+            Some(result_ty_id),
+            &[image, args[0].id, IMG_LOD, lod.id],
+        )?;
+        Ok(Value { id, ty: result_ty, is_const: false })
+    }
+
+    fn texture_gather(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("textureGather", args, 1, 2, line)?;
+        let sym = self.samplers[idx].clone();
+        if sym.ty.shadow {
+            // textureGather(sampler2DShadow, vec2, compare)
+            // is OpImageDrefGather; coord stays vec2.
+            self.check_coord(
+                "textureGather",
+                &sym,
+                args[0],
+                2,
+                Base::Float,
+                line,
+            )?;
+            if args.len() != 2 {
+                return Err(self.err_at(
+                    line,
+                    "textureGather() on a shadow sampler needs a compare argument",
+                ));
+            }
+            let dref = self.tex_float_scalar(args[1], "shadow compare", line)?;
+            return self.emit_sample(
+                idx,
+                Opcode::ImageDrefGather,
+                args[0],
+                Some(dref),
+                &[],
+            );
+        }
+        if sym.ty.dim != Dim::Dim2D || sym.ty.arrayed {
+            return Err(self.blocked_at(
+                line,
+                format!(
+                    "textureGather() on {} '{}' (2D only in the subset)",
+                    sym.ty.name, sym.name
+                )
+                .as_str(),
+            ));
+        }
+        self.check_coord(
+            "textureGather",
+            &sym,
+            args[0],
+            2,
+            Base::Float,
+            line,
+        )?;
+        let comp = if args.len() == 2 {
+            let c = self.tex_int_scalar(args[1], "textureGather component", line)?;
+            if !c.is_const {
+                return Err(self.err_at(
+                    line,
+                    "textureGather() component must be a constant expression",
+                ));
+            }
+            c.id
+        } else {
+            let ty_id = self.type_id(GlslType::scalar(Base::Int))?;
+            self.b.constant_i32(ty_id, 0)?
+        };
+        // OpImageGather takes the component as a plain
+        // operand, not an ImageOperands tail.
+        let sampled = self.load_sampled_image(idx)?;
+        let result_ty = sym.ty.result_type();
+        let result_ty_id = self.type_id(result_ty)?;
+        let id = self.b.emit(
+            Opcode::ImageGather,
+            Some(result_ty_id),
+            &[sampled, args[0].id, comp],
+        )?;
+        Ok(Value { id, ty: result_ty, is_const: false })
+    }
+
+    fn texture_size(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("textureSize", args, 1, 1, line)?;
+        // OpImageQuery* needs the ImageQuery capability;
+        // without it SwiftShader's decoder desyncs and
+        // segfaults in pipeline creation (observed).
+        self.b.capability(Capability::ImageQuery)?;
+        let sym = self.samplers[idx].clone();
+        let lod = self.tex_int_scalar(args[0], "textureSize lod", line)?;
+        let sampled = self.load_sampled_image(idx)?;
+        let image = self.b.emit(Opcode::Image, Some(sym.image_ty), &[sampled])?;
+        let result_ty = GlslType::vec(Base::Int, sym.ty.size_comps());
+        let result_ty_id = self.type_id(result_ty)?;
+        let id = self.b.emit(
+            Opcode::ImageQuerySizeLod,
+            Some(result_ty_id),
+            &[image, lod.id],
+        )?;
+        Ok(Value { id, ty: result_ty, is_const: false })
+    }
+
+    fn texture_levels(
+        &mut self,
+        idx: usize,
+        args: &[Value],
+        line: usize,
+    ) -> SpirvResult<Value> {
+        self.arity("textureQueryLevels", args, 0, 0, line)?;
+        self.b.capability(Capability::ImageQuery)?;
+        let sym = self.samplers[idx].clone();
+        let sampled = self.load_sampled_image(idx)?;
+        let image = self.b.emit(Opcode::Image, Some(sym.image_ty), &[sampled])?;
+        let result_ty = GlslType::scalar(Base::Int);
+        let result_ty_id = self.type_id(result_ty)?;
+        let id = self.b.emit(
+            Opcode::ImageQueryLevels,
+            Some(result_ty_id),
+            &[image],
+        )?;
+        Ok(Value { id, ty: result_ty, is_const: false })
+    }
+}

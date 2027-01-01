@@ -1,0 +1,436 @@
+// GLSL subset lowering: sampler/texture face (split from
+// glsl_lower.rt; same Lowerer). Combined sampler types,
+// uniform sampler globals with DescriptorSet/Binding
+// decorations, and the texture builtin calls the lit
+// program uses, lowered to OpTypeImage/OpTypeSampledImage
+// + OpImageSample*/OpImageFetch/OpImageQuery* through the
+// builder. This is the sampler half of the uniform wall:
+// plain uniform blocks/scalars and matrices are the other
+// line's face and stay loud blocked here.
+//
+// Supported sampler types (float/int/uint where GLSL has
+// them): sampler2D, sampler3D, samplerCube,
+// sampler2DArray, samplerCubeArray and the shadow forms
+// sampler2DShadow, samplerCubeShadow,
+// sampler2DArrayShadow, samplerCubeArrayShadow (float
+// only). 1D/Rect/Buffer/MS samplers, storage images and
+// separate texture/sampler types are loud blocked by name.
+// Sampler arrays are loud blocked (array face).
+//
+// Supported calls: texture2D/textureCube/texture (implicit
+// lod in fragment, explicit lod 0 in vertex, optional bias
+// in fragment), textureProj/texture2DProj, textureLod/
+// texture2DLodEXT, textureGrad/texture2DGradEXT,
+// texelFetch, textureGather, textureSize,
+// textureQueryLevels. Shadow forms return scalar float
+// through the Dref opcodes. textureOffset and friends
+// (constant-offset operands this subset cannot fold),
+// textureQueryLod and derivative-free lod queries stay
+// loud blocked by name.
+//
+// Binding: layout(set=N, binding=M) is honored exactly;
+// a missing binding gets the smallest free binding in its
+// set (set defaults to 0), counted in
+// LoweredGlsl.auto_bindings and listed in
+// LoweredGlsl.samplers so the caller can build the
+// descriptor layout -- never hidden. Duplicate
+// (set, binding) is a loud error, checked against the
+// shared used_bindings registry so sampler vs uniform
+// block collisions are caught too (explicit loose-block
+// binding reserved; loose block allocates last).
+//
+// SPIR-V 1.0 entry interface lists Input/Output only, so
+// UniformConstant sampler variables are not interface
+// operands. Shader.ready stays false until the whole lit
+// program lowers; bob traced remains sole acceptance.
+
+use crate::builder::Id;
+use crate::error::{str_of, SpirvResult};
+use crate::glsl_lower::{Base, GlslType, Lowerer, Value};
+use crate::opcodes::{
+    Capability, Decoration, Dim, ImageFormat, StorageClass,
+};
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct SamplerType {
+    pub base: Base,
+    pub dim: Dim,
+    pub arrayed: bool,
+    pub shadow: bool,
+    pub name: &'static str,
+}
+
+impl SamplerType {
+    // Coordinate components for texture()-family calls,
+    // shadow compare included (cube-array shadow takes the
+    // compare as a separate argument in GLSL, so its
+    // coordinate stays vec4).
+    pub fn coord_comps(&self) -> u32 {
+        let base = match self.dim {
+            Dim::Dim2D => 2,
+            Dim::Dim3D => 3,
+            Dim::Cube => 3,
+            _ => 2,
+        };
+        let with_array = if self.arrayed { base + 1 } else { base };
+        if self.shadow && !(self.dim == Dim::Cube && self.arrayed) {
+            with_array + 1
+        } else {
+            with_array
+        }
+    }
+
+    // texelFetch coordinate components (integer).
+    pub fn fetch_comps(&self) -> u32 {
+        match self.dim {
+            Dim::Dim2D => {
+                if self.arrayed {
+                    3
+                } else {
+                    2
+                }
+            }
+            Dim::Dim3D => 3,
+            Dim::Cube => {
+                if self.arrayed {
+                    4
+                } else {
+                    3
+                }
+            }
+            _ => 2,
+        }
+    }
+
+    // textureSize result components.
+    pub fn size_comps(&self) -> u32 {
+        match self.dim {
+            Dim::Dim2D => {
+                if self.arrayed {
+                    3
+                } else {
+                    2
+                }
+            }
+            Dim::Dim3D => 3,
+            Dim::Cube => {
+                if self.arrayed {
+                    3
+                } else {
+                    2
+                }
+            }
+            _ => 2,
+        }
+    }
+
+    pub fn result_type(&self) -> GlslType {
+        if self.shadow {
+            GlslType::scalar(Base::Float)
+        } else {
+            GlslType::vec(self.base, 4)
+        }
+    }
+}
+
+fn st(
+    base: Base,
+    dim: Dim,
+    arrayed: bool,
+    shadow: bool,
+    name: &'static str,
+) -> SamplerType {
+    SamplerType { base, dim, arrayed, shadow, name }
+}
+
+pub fn sampler_type_of_name(name: &str) -> Option<SamplerType> {
+    Some(match name {
+        "sampler2D" => st(Base::Float, Dim::Dim2D, false, false, "sampler2D"),
+        "sampler3D" => st(Base::Float, Dim::Dim3D, false, false, "sampler3D"),
+        "samplerCube" => {
+            st(Base::Float, Dim::Cube, false, false, "samplerCube")
+        }
+        "sampler2DArray" => {
+            st(Base::Float, Dim::Dim2D, true, false, "sampler2DArray")
+        }
+        "samplerCubeArray" => {
+            st(Base::Float, Dim::Cube, true, false, "samplerCubeArray")
+        }
+        "sampler2DShadow" => {
+            st(Base::Float, Dim::Dim2D, false, true, "sampler2DShadow")
+        }
+        "samplerCubeShadow" => {
+            st(Base::Float, Dim::Cube, false, true, "samplerCubeShadow")
+        }
+        "sampler2DArrayShadow" => st(
+            Base::Float,
+            Dim::Dim2D,
+            true,
+            true,
+            "sampler2DArrayShadow",
+        ),
+        "samplerCubeArrayShadow" => st(
+            Base::Float,
+            Dim::Cube,
+            true,
+            true,
+            "samplerCubeArrayShadow",
+        ),
+        "isampler2D" => st(Base::Int, Dim::Dim2D, false, false, "isampler2D"),
+        "isampler3D" => st(Base::Int, Dim::Dim3D, false, false, "isampler3D"),
+        "isamplerCube" => {
+            st(Base::Int, Dim::Cube, false, false, "isamplerCube")
+        }
+        "isampler2DArray" => {
+            st(Base::Int, Dim::Dim2D, true, false, "isampler2DArray")
+        }
+        "isamplerCubeArray" => {
+            st(Base::Int, Dim::Cube, true, false, "isamplerCubeArray")
+        }
+        "usampler2D" => st(Base::UInt, Dim::Dim2D, false, false, "usampler2D"),
+        "usampler3D" => st(Base::UInt, Dim::Dim3D, false, false, "usampler3D"),
+        "usamplerCube" => {
+            st(Base::UInt, Dim::Cube, false, false, "usamplerCube")
+        }
+        "usampler2DArray" => {
+            st(Base::UInt, Dim::Dim2D, true, false, "usampler2DArray")
+        }
+        "usamplerCubeArray" => {
+            st(Base::UInt, Dim::Cube, true, false, "usamplerCubeArray")
+        }
+        _ => return None,
+    })
+}
+
+// Spellings that name an opaque sampler/texture type this
+// subset refuses by name (blocked, not "unknown type"):
+// unsupported dimensions/forms and separate texture types.
+pub fn blocked_sampler_type_name(name: &str) -> bool {
+    let starts = |prefix: &str| {
+        let (a, b) = (name.as_bytes(), prefix.as_bytes());
+        if b.len() > a.len() {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < b.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    };
+    sampler_type_of_name(name).is_none()
+        && (starts("sampler")
+            || starts("isampler")
+            || starts("usampler")
+            || starts("texture")
+            || starts("itexture")
+            || starts("utexture")
+            || starts("image")
+            || starts("iimage")
+            || starts("uimage"))
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct SamplerSym {
+    pub name: String,
+    pub ty: SamplerType,
+    pub var_id: Id,
+    pub image_ty: Id,
+    pub sampled_image_ty: Id,
+    pub set: u32,
+    pub binding: u32,
+    pub used: bool,
+}
+
+// Caller-facing descriptor record (LoweredGlsl.samplers).
+#[derive(Drop, Clone, Debug)]
+pub struct SamplerBinding {
+    pub name: String,
+    pub type_name: String,
+    pub set: u32,
+    pub binding: u32,
+    pub used: bool,
+}
+
+impl Lowerer {
+    pub(crate) fn lookup_sampler(&self, name: &str) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.samplers.len() {
+            if self.samplers[i].name.as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Declare a uniform combined sampler: OpTypeImage +
+    // OpTypeSampledImage + UniformConstant OpVariable with
+    // DescriptorSet/Binding decorations. set/binding < 0
+    // means "not in source" (auto binding, counted).
+    pub(crate) fn declare_sampler(
+        &mut self,
+        name: &str,
+        ty: SamplerType,
+        set: i32,
+        binding: i32,
+        line: usize,
+    ) -> SpirvResult<usize> {
+        if self.lookup(name).is_some() || self.lookup_sampler(name).is_some()
+        {
+            return Err(self.err_at(
+                line,
+                format!("duplicate declaration of '{}'", name).as_str(),
+            ));
+        }
+        let set = if set >= 0 { set as u32 } else { 0 };
+        // Shared descriptor registry with the uniform-block
+        // face (glsl_uniform.rt used_bindings): duplicate
+        // (set, binding) across samplers and blocks is loud,
+        // auto-binding skips both. The synthesized loose
+        // block allocates last, so an explicit loose
+        // binding/set is reserved here too.
+        let loose_reserved = |lw: &Lowerer, want: u32| {
+            lw.loose_binding >= 0
+                && (lw.loose_set.max(0) as u32) == set
+                && (lw.loose_binding as u32) == want
+        };
+        let binding = if binding >= 0 {
+            let want = binding as u32;
+            let mut dup = loose_reserved(self, want);
+            let mut i = 0usize;
+            while i < self.used_bindings.len() {
+                if self.used_bindings[i] == (set, want) {
+                    dup = true;
+                }
+                i += 1;
+            }
+            if dup {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "duplicate descriptor set {} binding {} ('{}')",
+                        set, want, name
+                    )
+                    .as_str(),
+                ));
+            }
+            want
+        } else {
+            let mut want = 0u32;
+            loop {
+                let mut taken = loose_reserved(self, want);
+                let mut i = 0usize;
+                while i < self.used_bindings.len() {
+                    if self.used_bindings[i] == (set, want) {
+                        taken = true;
+                    }
+                    i += 1;
+                }
+                if !taken {
+                    break;
+                }
+                want += 1;
+            }
+            self.auto_bindings += 1;
+            want
+        };
+        self.used_bindings.push((set, binding));
+        if ty.dim == Dim::Cube && ty.arrayed {
+            self.b.capability(Capability::SampledCubeArray)?;
+        }
+        let sampled_ty = self.type_id(GlslType::scalar(ty.base))?;
+        let image_ty = self.b.type_image(
+            sampled_ty,
+            ty.dim,
+            if ty.shadow { 1 } else { 0 },
+            ty.arrayed,
+            false,
+            1,
+            ImageFormat::Unknown,
+        )?;
+        let sampled_image_ty = self.b.type_sampled_image(image_ty)?;
+        let ptr = self
+            .b
+            .type_pointer(StorageClass::UniformConstant, sampled_image_ty)?;
+        let var = self
+            .b
+            .global_variable(ptr, StorageClass::UniformConstant, None)?;
+        self.b.name(var, name)?;
+        self.b.decorate(var, Decoration::DescriptorSet, &[set])?;
+        self.b.decorate(var, Decoration::Binding, &[binding])?;
+        self.samplers.push(SamplerSym {
+            name: str_of(name),
+            ty,
+            var_id: var,
+            image_ty,
+            sampled_image_ty,
+            set,
+            binding,
+            used: false,
+        });
+        Ok(self.samplers.len() - 1)
+    }
+
+    pub(crate) fn load_sampled_image(&mut self, idx: usize) -> SpirvResult<Id> {
+        self.samplers[idx].used = true;
+        let sym = self.samplers[idx].clone();
+        self.b.load(sym.sampled_image_ty, sym.var_id)
+    }
+
+    pub(crate) fn check_coord(
+        &self,
+        fname: &str,
+        sym: &SamplerSym,
+        coord: Value,
+        comps: u32,
+        base: Base,
+        line: usize,
+    ) -> SpirvResult<()> {
+        let want = GlslType::vec(base, comps);
+        if coord.ty != want {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "{}({} {}, ...) needs a {} coordinate, got {}",
+                    fname,
+                    sym.ty.name,
+                    sym.name,
+                    want.name(),
+                    coord.ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Split a shadow coordinate into (coord, dref): the
+    // compare value is the last component except cube-array
+    // shadow, where GLSL passes it as its own argument
+    // (handled by the caller, dref already separate).
+    pub(crate) fn split_dref(
+        &mut self,
+        sym: &SamplerSym,
+        coord: Value,
+    ) -> SpirvResult<(Value, Value)> {
+        let comps = sym.ty.coord_comps();
+        let dref = self.extract_comp(coord, comps - 1)?;
+        let coord_ty = GlslType::vec(Base::Float, comps - 1);
+        let coord = if coord_ty.comps == 1 {
+            self.extract_comp(coord, 0)?
+        } else {
+            let mut lanes: Vec<u32> = Vec::new();
+            let mut c = 0u32;
+            while c < comps - 1 {
+                lanes.push(c);
+                c += 1;
+            }
+            self.swizzle_read(coord, &lanes[..])?
+        };
+        Ok((coord, dref))
+    }
+
+}
