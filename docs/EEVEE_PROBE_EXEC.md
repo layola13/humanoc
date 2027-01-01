@@ -1171,3 +1171,59 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   visibility/offset 修正、真 GPU 未验。帧只落
   build/，bob traced 唯一验收。深夜本地
   commit 不 push。
+
+## Bloom pyramid tent/binomial filter pair 真机制（线4，2027-01-02 本地实测）
+- 诊断：基线 sidecar（37356dc3）reflect+bloom zone
+  41.38 vs bob traced 39.59、planar +17.83、env
+  +5.19、interaction +4.01、bloom_floor +0.60、
+  glow mean 0.02783 peak 0.6902 halo_px 41830
+  floor_halo_px 18274、地板带 +12.6/+8.4/centre
+  -14.1/-2.4/+3.3、right-mid halo -12.8 byte
+  lum。本轮同树基线两次 SwiftShader segfault
+  （8 线内存压、blur-rough draw 处、bloom 前，
+  与改动无关登记），volume 节点 E/pi up
+  min 0.0412 max 0.0881 spread 0.0469 逐数复现。
+  机制缺陷：bloom 金字塔下采样是单次 bilinear
+  fetch（2x2 box）、composite 每级单次 bilinear
+  textureLod，核在 texel footprint 处硬截断，
+  halo 能量堆在硬边 skirt 而非宽淡 falloff。
+- 落地 reflect_bloom.rt（CPU+GLSL 单源，GPL/BSL
+  未抄、未削 reflect/未调 intensity/权重）：
+  下采样 separable binomial [1,3,3,1]/8 over
+  4x4 源 texel（build_bloom_chain +
+  bloom_downsample_glsl 16 taps），composite
+  3x3 tent [1,2,1]/4/轴 +-1 level texel
+  （sample_bloom_tent + bloom_composite_glsl
+  45 taps）；能量守恒、常数不变、权重 partition
+  unity。welcome_shaders 改 wrapper（1000->966
+  行），welcome_bloom 传源尺寸。
+- 实测（SwiftShader 软件 Vulkan 非真 GPU
+  854x480，welcome 第二跑 exit 0、checks 22）：
+  glow mean 0.02783->0.02789、peak
+  0.6902->0.6715、halo_px 41830->52959、
+  floor_halo_px 18274->24161、floor glow mean
+  0.00486->0.00612、refl floor contrib +0.00361
+  持平、cpu glow mean 0.02802 peak
+  0.6897->0.6734（GPU/CPU mean 差 <1%）；
+  reflect+bloom zone 41.38->41.59 vs bob 39.59
+  （+0.21 回退如实登记：bloom_floor
+  +0.60->+0.80，halo 变宽把能量送进地板带）、
+  on/planar-off/env-off/both-off 逐数不变
+  （40.79/22.96/35.60/21.79，factorial 隔离）、
+  planar +17.83 env +5.19 interaction +4.01
+  不变、p999 gap +41.9 持平、reflect 肉眼可见
+  （bloom-planar-off p999 102.1 vs on 155.0，
+  planar-off 无反射）；地板带 +12.85/+8.94/
+  centre -14.13/-1.98/+3.37（左 streak 变差
+  +0.25/+0.54 登记、x450-600 向 bob +0.42）。
+  selftest 147->149、gpu_probe 6 全绿。
+- 负向探针：box/bilinear 回退自测挂（tent halo
+  width/peak 对照旧形重算）；坏 ICD exit 3 loud
+  BLOCKED、帧 mtime 不变。
+- 残余：centre -14.1（panel 场景版本 skew）、
+  左 streak +12.85/+8.94、right-mid halo 仍欠、
+  zone +2.00 over bob、surfel bake/mix-to-SH
+  specular/sunlight extraction blocked、volume
+  无 visibility/offset、真 GPU 未验。帧只落
+  build/，bob traced 唯一验收。深夜本地 commit
+  不 push。

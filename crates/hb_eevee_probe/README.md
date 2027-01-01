@@ -901,6 +901,35 @@ blocked, no volume visibility/offset, real GPU
 unverified; frames build/ only, bob traced sole
 acceptance.
 
+Bloom-pyramid filter round (line 4): diagnosis
+first -- baseline sidecar zone 41.38 vs bob traced
+39.59, glow mean 0.02783 peak 0.6902 halo_px
+41830, right-mid halo -12.8; pyramid was 2x2 box
+downsample (single bilinear fetch) + single
+bilinear textureLod per level, kernel hard-cut at
+the texel footprint. Landed in reflect_bloom.rt
+(CPU+GLSL single source): binomial [1,3,3,1]/8
+4x4 downsample + 3x3 tent [1,2,1]/4 composite
+upsample, energy-conserving, no intensity/weight
+trim. Measured (SwiftShader software Vulkan, not
+real GPU, 854x480, welcome checks 22): glow mean
+0.02789, peak 0.6715, halo_px 52959,
+floor_halo_px 24161, refl floor contrib +0.00361
+held, zone 41.38 -> 41.59 (+0.21 regression
+registered, bloom_floor +0.60 -> +0.80), factorial
+on/planar-off/env-off/both-off bit-unchanged,
+planar +17.83 env +5.19 interaction +4.01,
+reflection plainly visible, planar-off none
+(p999 102.1 vs 155.0); bands +12.85/+8.94/centre
+-14.13/-1.98/+3.37. Selftest 147 -> 149,
+gpu_probe 6 green. Negative probes: box/bilinear
+reversion trips tent halo width selftest, bad ICD
+BLOCKED exit 3 frame mtime unchanged. Residual:
+centre -14.1, left streak, right-mid halo still
+short, surfel/mix-to-SH/sunlight blocked, real
+GPU unverified; frames build/ only, bob traced
+sole acceptance.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:

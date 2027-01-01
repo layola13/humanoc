@@ -35,9 +35,26 @@
 // (bloom=0.35), not hardcoded here. Bob traced
 // remains the sole acceptance truth; bloom frames
 // are build/ evidence only.
+//
+// Pyramid filter round (line 4, right warm halo
+// -12.8 byte lum at volume-bake baseline): the
+// pyramid was a 2x2 box downsample (single bilinear
+// fetch per mip) + single bilinear textureLod per
+// level at composite, so each level's kernel ended
+// at its texel footprint -- halo energy stayed in
+// a hard-edged skirt instead of the wide faint
+// falloff a real bloom pyramid produces. Landed
+// own filter pair, energy-conserving (constant
+// invariant, weights partition unity): downsample
+// separable binomial [1,3,3,1]/8 over the 4x4
+// source texels centred on the footprint, composite
+// 3x3 tent [1,2,1]/4 per axis at +-1 level texel.
+// CPU chain/sample + GLSL below single source;
+// no intensity/weight trim, reflect not trimmed.
 
 use crate::planar_blur::{
-    build_mip_chain, sample_mip_chain, MipLevel,
+    build_mip_chain, mip_extent, sample_mip_chain,
+    MipLevel,
 };
 use crate::types::{clamp, vec3, Vec3};
 
@@ -143,12 +160,126 @@ pub fn extract_pixel(scene: Vec3, reflect_off: Vec3) -> Vec3 {
         .add(refl.mul_scalar(w_refl))
 }
 
+/// Downsample axis kernel over source offsets
+/// -1.5,-0.5,+0.5,+1.5 texels from the footprint
+/// centre: binomial [1,3,3,1]/8, partition unity.
+pub const BLOOM_DOWN_KERNEL: [f64; 4] =
+    [0.125, 0.375, 0.375, 0.125];
+/// Composite tent axis kernel at -1,0,+1 level
+/// texels: [1,2,1]/4, partition unity.
+pub const BLOOM_TENT_KERNEL: [f64; 3] = [0.25, 0.5, 0.25];
+
+/// Bloom pyramid chain: each level texel is the
+/// separable binomial-weighted sum of the 4x4
+/// source texels centred on its 2x2 footprint
+/// (edge clamp), replacing the 2x2 box. Constant
+/// invariant; a spike peak falls below box while
+/// its tail reaches texels box leaves black.
+/// Loud on bad input.
+pub fn build_bloom_chain(
+    texels: &[Vec3],
+    width: usize,
+    height: usize,
+    levels: usize,
+) -> Result<Vec<MipLevel>, &'static str> {
+    if width == 0 || height == 0 || levels == 0
+        || texels.len() < width * height
+    {
+        return Err("bloom chain bad input");
+    }
+    let mut chain: Vec<MipLevel> = Vec::new();
+    chain.push(MipLevel {
+        width,
+        height,
+        texels: texels[..width * height].to_vec(),
+    });
+    let mut level = 1usize;
+    while level < levels {
+        let prev = &chain[level - 1];
+        let w = mip_extent(width, level);
+        let h = mip_extent(height, level);
+        let mut out: Vec<Vec3> = Vec::new();
+        let mut y = 0usize;
+        while y < h {
+            let mut x = 0usize;
+            while x < w {
+                let mut sum = vec3(0.0, 0.0, 0.0);
+                let mut ky = 0usize;
+                while ky < 4 {
+                    let sy = (y * 2 + ky) as i64 - 1;
+                    let cy = sy.clamp(
+                        0,
+                        prev.height as i64 - 1,
+                    ) as usize;
+                    let mut kx = 0usize;
+                    while kx < 4 {
+                        let sx = (x * 2 + kx) as i64 - 1;
+                        let cx = sx.clamp(
+                            0,
+                            prev.width as i64 - 1,
+                        ) as usize;
+                        sum = sum.add_scaled(
+                            prev.texels[cy * prev.width + cx],
+                            BLOOM_DOWN_KERNEL[kx]
+                                * BLOOM_DOWN_KERNEL[ky],
+                        );
+                        kx += 1;
+                    }
+                    ky += 1;
+                }
+                out.push(sum);
+                x += 1;
+            }
+            y += 1;
+        }
+        chain.push(MipLevel { width: w, height: h, texels: out });
+        level += 1;
+    }
+    Ok(chain)
+}
+
+/// Tent upsample of one pyramid level at (u, v):
+/// 3x3 taps at +-1 level texel, tent weights.
+/// Constant invariant; wider skirt than the single
+/// bilinear fetch it replaces.
+pub fn sample_bloom_tent(
+    chain: &[MipLevel],
+    u: f64,
+    v: f64,
+    level: usize,
+    base_width: usize,
+    base_height: usize,
+) -> Vec3 {
+    let lw = mip_extent(base_width, level) as f64;
+    let lh = mip_extent(base_height, level) as f64;
+    let mut sum = vec3(0.0, 0.0, 0.0);
+    let mut ky = 0i64;
+    while ky < 3 {
+        let mut kx = 0i64;
+        while kx < 3 {
+            sum = sum.add_scaled(
+                sample_mip_chain(
+                    chain,
+                    u + (kx - 1) as f64 / lw,
+                    v + (ky - 1) as f64 / lh,
+                    level as f64,
+                ),
+                BLOOM_TENT_KERNEL[kx as usize]
+                    * BLOOM_TENT_KERNEL[ky as usize],
+            );
+            kx += 1;
+        }
+        ky += 1;
+    }
+    sum
+}
+
 /// CPU bloom glow (the additive term only, scene not
-/// included): extract, box-convolve mip pyramid,
-/// weighted trilinear upsample sum x intensity. The
-/// GPU face runs the same form with convolve draws +
-/// textureLod; means are asserted against each other
-/// on the welcome frame.
+/// included): extract, binomial-downsample pyramid,
+/// tent-upsample weighted sum x intensity. The GPU
+/// face runs the same form with convolve draws +
+/// textureLod tent taps; means are asserted against
+/// each other on the welcome frame.
 pub fn cpu_bloom_glow(
     scene: &[Vec3],
     reflect_off: &[Vec3],
@@ -170,7 +301,7 @@ pub fn cpu_bloom_glow(
         i += 1;
     }
     let chain: Vec<MipLevel> =
-        build_mip_chain(&bright, width, height, BLOOM_LEVELS)?;
+        build_bloom_chain(&bright, width, height, BLOOM_LEVELS)?;
     let mut glow: Vec<Vec3> = Vec::new();
     let mut y = 0usize;
     while y < height {
@@ -182,11 +313,8 @@ pub fn cpu_bloom_glow(
             let mut level = 1usize;
             while level < BLOOM_LEVELS {
                 sum = sum.add(
-                    sample_mip_chain(
-                        &chain,
-                        u,
-                        v,
-                        level as f64,
+                    sample_bloom_tent(
+                        &chain, u, v, level, width, height,
                     )
                     .mul_scalar(BLOOM_LEVEL_WEIGHTS[level - 1]),
                 );
@@ -225,6 +353,105 @@ pub fn glow_stats(
         sum / texels.len() as f64
     };
     (mean, peak, lit)
+}
+
+const BLOOM_FRAG_HEAD: &str = "#version 450\n\
+    layout(location = 0) in vec2 vUv;\n\
+    layout(location = 0) out vec4 outColor;\n";
+
+/// GLSL bloom downsample: binomial 4x4 taps over
+/// the source level (src_w x src_h), CPU mirror
+/// build_bloom_chain. Tap uv offsets are source
+/// texels -1.5..+1.5 from the footprint centre;
+/// the destination texel centre maps to source uv
+/// vUv, so offsets divide by the source extent.
+pub fn bloom_downsample_glsl(
+    src_w: usize,
+    src_h: usize,
+) -> String {
+    let mut s = String::from(BLOOM_FRAG_HEAD);
+    s.push_str(
+        "layout(binding = 0) uniform sampler2D srcTex;\n\
+         void main() {\n\
+             vec3 sum = vec3(0.0, 0.0, 0.0);\n",
+    );
+    let mut ky = 0usize;
+    while ky < 4 {
+        let mut kx = 0usize;
+        while kx < 4 {
+            s.push_str(
+                format!(
+                    "sum += texture(srcTex, vUv + vec2(\
+                     {:.6}, {:.6})).rgb * {:.6};\n",
+                    (kx as f64 - 1.5) / src_w as f64,
+                    (ky as f64 - 1.5) / src_h as f64,
+                    BLOOM_DOWN_KERNEL[kx]
+                        * BLOOM_DOWN_KERNEL[ky],
+                )
+                .as_str(),
+            );
+            kx += 1;
+        }
+        ky += 1;
+    }
+    s.push_str("outColor = vec4(sum, 1.0);\n}\n");
+    s
+}
+
+/// GLSL bloom composite: scene + intensity x
+/// weighted tent-upsample sum of levels 1..5.
+/// Level texel size from the base extent
+/// (854x480 welcome frame, mip_extent halving).
+/// CPU mirror cpu_bloom_glow.
+pub fn bloom_composite_glsl(
+    intensity: f64,
+    base_w: usize,
+    base_h: usize,
+) -> String {
+    let mut s = String::from(BLOOM_FRAG_HEAD);
+    s.push_str(
+        "layout(binding = 0) uniform sampler2D sceneTex;\n\
+         layout(binding = 1) uniform sampler2D bloomTex;\n\
+         void main() {\n\
+             vec3 scene = texture(sceneTex, vUv).rgb;\n\
+             vec3 glow = vec3(0.0, 0.0, 0.0);\n",
+    );
+    let mut level = 1usize;
+    while level < BLOOM_LEVELS {
+        let lw = mip_extent(base_w, level) as f64;
+        let lh = mip_extent(base_h, level) as f64;
+        let mut ky = 0i64;
+        while ky < 3 {
+            let mut kx = 0i64;
+            while kx < 3 {
+                s.push_str(
+                    format!(
+                        "glow += textureLod(bloomTex, \
+                         vUv + vec2({:.6}, {:.6}), \
+                         {:.1}).rgb * {:.6};\n",
+                        (kx - 1) as f64 / lw,
+                        (ky - 1) as f64 / lh,
+                        level as f64,
+                        BLOOM_LEVEL_WEIGHTS[level - 1]
+                            * BLOOM_TENT_KERNEL[kx as usize]
+                            * BLOOM_TENT_KERNEL[ky as usize],
+                    )
+                    .as_str(),
+                );
+                kx += 1;
+            }
+            ky += 1;
+        }
+        level += 1;
+    }
+    s.push_str(
+        format!(
+            "outColor = vec4(scene + glow * {:.6}, 1.0);\n}}\n",
+            intensity
+        )
+        .as_str(),
+    );
+    s
 }
 
 /// CPU selftest for the reflection bloom face.
@@ -380,6 +607,56 @@ pub fn selftest_reflect_bloom() -> Result<usize, &'static str> {
         || blur_gpeak >= sharp_gpeak
     {
         return Err("reflect bloom roughness coupling");
+    }
+    n += 1;
+    // Pyramid filter pair: kernels partition unity,
+    // binomial chain constant-invariant, and the
+    // spike halo is wider + lower-peaked than the
+    // old box/bilinear form recomputed here. A
+    // box-chain or single-fetch reversion trips the
+    // width/peak arms.
+    let dsum: f64 = BLOOM_DOWN_KERNEL.iter().sum();
+    let tsum: f64 = BLOOM_TENT_KERNEL.iter().sum();
+    let flat_chain =
+        build_bloom_chain(&flat, 64, 64, BLOOM_LEVELS)?;
+    let flat_l5 = flat_chain[BLOOM_LEVELS - 1].texels[0];
+    if (dsum - 1.0).abs() > 1e-12
+        || (tsum - 1.0).abs() > 1e-12
+        || (bloom_lum(flat_l5) - 1.2).abs() > 1e-9
+        || build_bloom_chain(&flat[..10], 64, 64, 3).is_ok()
+    {
+        return Err("reflect bloom filter kernels");
+    }
+    n += 1;
+    let old_chain =
+        build_mip_chain(&spike, 128, 128, BLOOM_LEVELS)?;
+    let mut old_glow: Vec<Vec3> = Vec::new();
+    let mut oy = 0usize;
+    while oy < 128 {
+        let mut ox = 0usize;
+        while ox < 128 {
+            let mut sum = vec3(0.0, 0.0, 0.0);
+            let mut level = 1usize;
+            while level < BLOOM_LEVELS {
+                sum = sum.add(
+                    sample_mip_chain(
+                        &old_chain,
+                        (ox as f64 + 0.5) / 128.0,
+                        (oy as f64 + 0.5) / 128.0,
+                        level as f64,
+                    )
+                    .mul_scalar(BLOOM_LEVEL_WEIGHTS[level - 1]),
+                );
+                level += 1;
+            }
+            old_glow.push(sum.mul_scalar(0.35));
+            ox += 1;
+        }
+        oy += 1;
+    }
+    let (_, old_peak, old_lit) = glow_stats(&old_glow, 0.001);
+    if lit <= old_lit || peak >= old_peak {
+        return Err("reflect bloom tent halo width");
     }
     n += 1;
     // Bad input is loud.
