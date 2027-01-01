@@ -1,0 +1,318 @@
+// hb_pc_fast::rig — package rig/clips evaluation at a
+// stated sample time (pc-fast line, 2027-01-01). The
+// package carries the declared animation verbatim
+// (scene_face); this evaluates it in package Y-up space:
+// custom-rig bones parents-first, each bone world =
+// parent world * T(head) * R(turn) * T(-head), turn =
+// static pose turn + first clip's swing eased
+// from->to->from with pipe_writer's exact factor
+// 0.5-0.5*cos(2*pi*t/seconds), pose_move outermost.
+// A part bound to one declared bone rides it rigidly
+// (bob bind(p, "bone") for accessories/transform rigs,
+// the welcome cube / orbit hierarchy shape). Honest
+// limits, all loud or counted, never bind-posed:
+// named-kind rigs (bone geometry bob-internal, builtin
+// cycle), multi-bone bind (skinning), mirrored _r bones
+// and builtin first clips refuse by name; unbound parts
+// in a rigged scene stay static and are counted
+// (whole-pose auto-weight skinning not executed).
+// bob traced remains the sole acceptance truth.
+
+use hb_gpu::scene_package::GpuScenePackage;
+use hb_pc_render::math::{self, Mat4};
+
+use crate::scene::euler_rows;
+
+#[derive(Drop, Clone, Debug)]
+pub struct RigEval {
+    /// Per-part bone world matrix (None = static part).
+    pub part_world: Vec<Option<Mat4>>,
+    pub bound_parts: usize,
+    pub unbound_static: usize,
+    pub clip_name: String,
+    pub other_clips: usize,
+    pub pose_turns: usize,
+}
+
+fn fail(msg: String) -> String {
+    format!("PCFAST-FAIL class=package {}", msg)
+}
+
+fn translation(p: (f64, f64, f64)) -> Mat4 {
+    let mut m = math::identity();
+    m[12] = p.0 as f32;
+    m[13] = p.1 as f32;
+    m[14] = p.2 as f32;
+    m
+}
+
+fn rotation(deg: (f64, f64, f64)) -> Mat4 {
+    let rot = euler_rows(deg);
+    let mut m = math::identity();
+    let mut c = 0usize;
+    while c < 3 {
+        let mut r = 0usize;
+        while r < 3 {
+            m[c * 4 + r] = rot[r][c] as f32;
+            r += 1;
+        }
+        c += 1;
+    }
+    m
+}
+
+/// Inverse-transpose upper 3x3 of a model matrix,
+/// column-major std140 order (general form of the TRS
+/// normal matrix; rigid bone rotations included).
+pub fn normal_from_model(m: &Mat4) -> [f32; 9] {
+    let a = [
+        [m[0] as f64, m[4] as f64, m[8] as f64],
+        [m[1] as f64, m[5] as f64, m[9] as f64],
+        [m[2] as f64, m[6] as f64, m[10] as f64],
+    ];
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if det == 0.0 || !det.is_finite() {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    // Cofactor matrix / det = inverse-transpose.
+    let cof = [
+        [
+            a[1][1] * a[2][2] - a[1][2] * a[2][1],
+            a[1][2] * a[2][0] - a[1][0] * a[2][2],
+            a[1][0] * a[2][1] - a[1][1] * a[2][0],
+        ],
+        [
+            a[0][2] * a[2][1] - a[0][1] * a[2][2],
+            a[0][0] * a[2][2] - a[0][2] * a[2][0],
+            a[0][1] * a[2][0] - a[0][0] * a[2][1],
+        ],
+        [
+            a[0][1] * a[1][2] - a[0][2] * a[1][1],
+            a[0][2] * a[1][0] - a[0][0] * a[1][2],
+            a[0][0] * a[1][1] - a[0][1] * a[1][0],
+        ],
+    ];
+    let mut out = [0.0f32; 9];
+    let mut c = 0usize;
+    while c < 3 {
+        let mut r = 0usize;
+        while r < 3 {
+            out[c * 3 + r] = (cof[r][c] / det) as f32;
+            r += 1;
+        }
+        c += 1;
+    }
+    out
+}
+
+pub fn evaluate(pkg: &GpuScenePackage, time: f64)
+    -> Result<RigEval, String>
+{
+    let mut eval = RigEval {
+        part_world: Vec::new(),
+        bound_parts: 0,
+        unbound_static: 0,
+        clip_name: String::new(),
+        other_clips: 0,
+        pose_turns: 0,
+    };
+    let mut i = 0usize;
+    while i < pkg.parts.len() {
+        eval.part_world.push(None);
+        i += 1;
+    }
+    let rig = match &pkg.rig {
+        None => return Ok(eval),
+        Some(r) => r,
+    };
+    if rig.kind.as_str() != "custom" {
+        let mut bound = false;
+        i = 0;
+        while i < pkg.parts.len() {
+            if !pkg.parts[i].bind_bones.is_empty() {
+                bound = true;
+            }
+            i += 1;
+        }
+        if bound || !rig.pose.is_empty() || !pkg.clips.is_empty() {
+            return Err(fail(format!(
+                "rig kind '{}' bone geometry is bob-internal; \
+                 named-rig pose/cycle/bind not executed in \
+                 pc-fast (package face carried, frame refused \
+                 rather than bind-posed)",
+                rig.kind)));
+        }
+        return Ok(eval);
+    }
+    // First clip plays (bob clips() declaration order);
+    // later clips are counted, not blended.
+    let mut swing_turns: Vec<(String, (f64, f64, f64))> = Vec::new();
+    if !pkg.clips.is_empty() {
+        let clip = &pkg.clips[0];
+        eval.clip_name = clip.name.clone();
+        eval.other_clips = pkg.clips.len() - 1;
+        if clip.swings.is_empty() {
+            return Err(fail(format!(
+                "first clip '{}' is a bob builtin cycle; \
+                 cycle execution not in pc-fast (own-clip \
+                 swings evaluate, builtin refused by name)",
+                clip.name)));
+        }
+        let seconds = match clip.seconds {
+            Some(s) if s > 0.0 => s,
+            _ => return Err(fail(format!(
+                "clip '{}' swings without positive seconds",
+                clip.name))),
+        };
+        let u = 0.5 - 0.5
+            * (2.0 * core::f64::consts::PI * time / seconds).cos();
+        let mut s = 0usize;
+        while s < clip.swings.len() {
+            let sw = &clip.swings[s];
+            swing_turns.push((sw.bone.clone(), (
+                sw.from_deg.0 + (sw.to_deg.0 - sw.from_deg.0) * u,
+                sw.from_deg.1 + (sw.to_deg.1 - sw.from_deg.1) * u,
+                sw.from_deg.2 + (sw.to_deg.2 - sw.from_deg.2) * u,
+            )));
+            s += 1;
+        }
+    }
+    eval.pose_turns = rig.pose.len();
+    // Bone worlds, parents first (gate-enforced order).
+    let mut worlds: Vec<(String, Mat4)> = Vec::new();
+    i = 0;
+    while i < rig.bones.len() {
+        let bone = &rig.bones[i];
+        let head = match bone.head {
+            Some(h) => h,
+            None => {
+                let parent = match &bone.parent {
+                    Some(p) => p,
+                    None => return Err(fail(format!(
+                        "root bone '{}' has no head", bone.name))),
+                };
+                match rig.bone(parent.as_str()) {
+                    Some(pb) => pb.tail,
+                    None => return Err(fail(format!(
+                        "bone '{}' parent '{}' undeclared",
+                        bone.name, parent))),
+                }
+            }
+        };
+        let mut turn = (0.0, 0.0, 0.0);
+        let mut t = 0usize;
+        while t < rig.pose.len() {
+            if rig.pose[t].bone == bone.name {
+                turn.0 += rig.pose[t].turn_deg.0;
+                turn.1 += rig.pose[t].turn_deg.1;
+                turn.2 += rig.pose[t].turn_deg.2;
+            }
+            t += 1;
+        }
+        t = 0;
+        while t < swing_turns.len() {
+            if swing_turns[t].0 == bone.name {
+                turn.0 += swing_turns[t].1.0;
+                turn.1 += swing_turns[t].1.1;
+                turn.2 += swing_turns[t].1.2;
+            }
+            t += 1;
+        }
+        let local = math::mul(
+            &translation(head),
+            &math::mul(
+                &rotation(turn),
+                &translation((-head.0, -head.1, -head.2)),
+            ),
+        );
+        let world = match &bone.parent {
+            None => local,
+            Some(parent) => {
+                let mut pw = math::identity();
+                let mut found = false;
+                let mut k = 0usize;
+                while k < worlds.len() {
+                    if worlds[k].0.as_str() == parent.as_str() {
+                        pw = worlds[k].1;
+                        found = true;
+                    }
+                    k += 1;
+                }
+                if !found {
+                    return Err(fail(format!(
+                        "bone '{}' parent '{}' not evaluated",
+                        bone.name, parent)));
+                }
+                math::mul(&pw, &local)
+            }
+        };
+        worlds.push((bone.name.clone(), world));
+        i += 1;
+    }
+    // Pose/clip turns naming undeclared (mirrored) bones:
+    // geometry unknown here, refuse rather than ignore.
+    let mut t = 0usize;
+    while t < rig.pose.len() {
+        if rig.bone(rig.pose[t].bone.as_str()).is_none() {
+            return Err(fail(format!(
+                "pose bone '{}' is not a declared bone \
+                 (mirrored/named geometry not executed)",
+                rig.pose[t].bone)));
+        }
+        t += 1;
+    }
+    t = 0;
+    while t < swing_turns.len() {
+        if rig.bone(swing_turns[t].0.as_str()).is_none() {
+            return Err(fail(format!(
+                "clip bone '{}' is not a declared bone \
+                 (mirrored/named geometry not executed)",
+                swing_turns[t].0)));
+        }
+        t += 1;
+    }
+    let move_m = match rig.pose_move {
+        Some(p) => translation(p),
+        None => math::identity(),
+    };
+    i = 0;
+    while i < pkg.parts.len() {
+        let part = &pkg.parts[i];
+        if part.bind_bones.is_empty() {
+            if part.visible {
+                eval.unbound_static += 1;
+            }
+        } else if part.bind_bones.len() > 1 {
+            return Err(fail(format!(
+                "part '{}' binds {} bones; multi-bone \
+                 skinning not executed in pc-fast",
+                part.name, part.bind_bones.len())));
+        } else {
+            let bone = part.bind_bones[0].as_str();
+            let mut found: Option<Mat4> = None;
+            let mut k = 0usize;
+            while k < worlds.len() {
+                if worlds[k].0.as_str() == bone {
+                    found = Some(worlds[k].1);
+                }
+                k += 1;
+            }
+            match found {
+                Some(w) => {
+                    eval.part_world[i] = Some(math::mul(&move_m, &w));
+                    if part.visible {
+                        eval.bound_parts += 1;
+                    }
+                }
+                None => return Err(fail(format!(
+                    "part '{}' bind bone '{}' is not a declared \
+                     bone (mirrored/named geometry not executed)",
+                    part.name, bone))),
+            }
+        }
+        i += 1;
+    }
+    Ok(eval)
+}
