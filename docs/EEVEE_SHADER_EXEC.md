@@ -917,3 +917,67 @@ atlas/tilemap/VSM、Extract 几何 probe
 光 sheen/transmission 项；bob traced 唯一
 验收。pc 青光缺失待 eevee 正确后回修，
 保留登记。
+
+## planar RGBA16F HDR mip 链 + roughness lod + 能量守恒重标（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现 selftest 105、
+五带 17.5/26.2/31.4/16.2/33.2（delta env
++8.7/planar +13.9/shadow -1.3/all +15.7）、
+bloom halo 5.11/255、core_px 10952、mae
+0.001B、shadow 中心 4.3/边缘 18.5；planar
+上传仍 RGBA8 单 mip，clamp 17300 texel，
+真 linear mean 0.742/0.895/0.851（lum
+0.829）对 clamp mean lum 0.399——上传丢弃
+过半反射能量，粗糙度只有标量 (1-0.5r)、无
+lod 模糊，env 侧早已 RGBA16F+mip lod 两
+通道采样口径不一致。本轮 binding 2 改
+RGBA16F HDR mip 链（5 级 256..16、linear
+box 下采样、自有 f16 codec，698368B），
+GLSL 改 textureLod(roughness*4.0) 与 env
+同形；强度按能量守恒重标 0.25→0.1203
+（=0.25×clamp/linear mean lum 0.4810，
+selftest 对新 bake 钉比值）：先只上 HDR
+不重标实测 planar delta +13.9→+28.8、all
++30.6，过冲门当场挂（登记、未弱化门），
+重标后总能量回到标定值、HDR 只重分配
+峰值/模糊。Eevee GPL/BSL body 一行不抄。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 105→107
+（mip 链字节数/各级 mean 能量守恒/存 f16
+峰 >2 解码对 max_linear/no-glow 链无 HDR/
+各级 maxima 严格递减）；mip maxima
+2.996/2.995/2.995/2.995/2.993（glow 像是
+宽平台、lod 模糊对峰值作用小，如实登记）。
+probe+bloom_probe 双 exit 0（bloom halo
+5.11/255、core_px 10952、mae 0.001B 不
+变），planar words 2105→2129、all
+10920→10944、shadow 8412 不变；五带
+none/env/shadow 逐数不变 17.5/26.2/16.2，
+planar 31.4→31.5（delta +13.9→+14.0）、
+all 33.2 不变（delta +15.7）：能量守恒
+成立，planar 色相由 clamp 的
+(27.0,33.4,33.9) 变 (25.8,34.5,34.1)，
+x3 glow 青峰不再被 clamp 压平。负向探针：
+HB_PLANAR_MAX_LOD=0 五带打印精度不变
+（floor roughness 0.07、lod 0.28 模糊本
+就小，lod 作用由 selftest maxima 递减钉）；
+HB_ENV_MAX_LOD=0 env 26.2→26.0/delta +8.5、
+planar 31.5 真隔离不变（sampler lod 环境
+变量按纹理分离）；no-glow 链 max≤1
+（selftest 内）；坏 ICD harness exit 3
+BLOCKED vkCreateInstance、channel 帧 mtime
+不变无假帧。
+残余 blocked #12：正交接收面 pass 非
+projective mirrored-camera pass（无 oblique
+clipping）、捕获几何非 Extract 几何（body
+球代理、logo/pupil/cheek/sparkle 缺）、mip
+为 box 下采样非 GGX 卷积预滤波、planar/env
+估计量分歧（delta 1.6x）待 bob compose 轮
+重标、shadow atlas/tilemap/VSM、Extract
+几何 probe 烘焙、split-sum V=N、sheen
+法线向 lod 近似、transmission eta²/厚度/
+多散射、直接光 sheen/transmission 项；
+bob traced 唯一验收。pc 青光缺失待 eevee
+正确后回修，保留登记。

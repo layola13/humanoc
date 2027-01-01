@@ -26,9 +26,14 @@
 //   miss         world background.
 // Fog mixes hit colour toward the background by
 // distance, as the frame emission does. The
-// RGBA8 texture is what probe.ml uploads at
-// binding 2 and the planar/all channel bands
-// sample on SwiftShader (software Vulkan).
+// upload at binding 2 is an RGBA16F HDR mip
+// chain (PLANAR_MIPS levels, box downsample in
+// linear space, own f16 codec crate::envhdr)
+// sampled with roughness lod like the envAtlas;
+// the RGBA8 image stays as CPU reference only,
+// its clamp counted, never uploaded. The
+// planar/all channel bands sample the chain on
+// SwiftShader (software Vulkan).
 //
 // Honest residuals (ledger blocked #12): this is
 // an orthographic receiver-plane pass (texel =
@@ -39,11 +44,11 @@
 // NOT Extract geometry (logo/pupil/cheek/sparkle
 // absent, body is a sphere proxy, receiver
 // points inside the body sphere see no body hit
-// -- first-root only); RGBA8 clamps the x3 glow
-// HDR peak (clamped texels counted, never
-// silent; no RGBA16F planar yet); single mip
-// level, roughness blur is the fragment's
-// (1 - 0.5r) factor only. Eevee GPL/BSL body
+// -- first-root only); mip chain is a plain box
+// downsample of the pass image (not a GGX-
+// convolved prefilter; roughness lod selects
+// blur width only, fragment keeps its (1 - 0.5r)
+// factor). Eevee GPL/BSL body
 // nothing copied. bob traced remains sole
 // acceptance; texture and frames in build/ only.
 
@@ -54,6 +59,11 @@ use crate::frame::{
 };
 
 pub const PLANAR_SIZE: usize = 256;
+// RGBA16F mip levels 256..16; fragment lod =
+// roughness * PLANAR_MAX_LOD, same range shape
+// as the envAtlas chain.
+pub const PLANAR_MIPS: usize = 5;
+pub const PLANAR_MAX_LOD: f32 = 4.0;
 pub const PLANE_Z: f32 = 0.5;
 pub const SUBSAMPLES: usize = 2;
 pub const GLOW_RADIUS: f32 = 0.9;
@@ -74,6 +84,9 @@ pub enum PlanarHit {
 #[derive(Drop, Clone, Debug, PartialEq)]
 pub struct PlanarPass {
     pub rgba: Vec<u8>,
+    // Linear HDR texels (rgb per texel, unclamped):
+    // source of the RGBA16F mip chain upload.
+    pub linear: Vec<f32>,
     pub texels: usize,
     pub glow_subsamples: usize,
     pub body_subsamples: usize,
@@ -82,7 +95,11 @@ pub struct PlanarPass {
     // Texels whose linear colour exceeded 1.0 in
     // some channel and clamped into RGBA8.
     pub clamped_texels: usize,
+    // Clamped (RGBA8-reference) mean and true
+    // linear mean; their gap is the HDR energy
+    // the old RGBA8 upload discarded.
     pub mean_rgb: [f32; 3],
+    pub mean_linear_rgb: [f32; 3],
     pub max_linear: f32,
     // Uv of the brightest texel (linear mean):
     // the geometric softbox image position, not
@@ -258,12 +275,14 @@ pub fn pass_ray(
 // with the clamp counted, never silent.
 pub fn render_planar(glow: bool, body: bool) -> PlanarPass {
     let mut rgba: Vec<u8> = Vec::new();
+    let mut linear: Vec<f32> = Vec::new();
     let mut glow_n = 0usize;
     let mut body_n = 0usize;
     let mut backdrop_n = 0usize;
     let mut world_n = 0usize;
     let mut clamped = 0usize;
     let mut sum = [0.0f32; 3];
+    let mut sum_linear = [0.0f32; 3];
     let mut max_linear = 0.0f32;
     let mut peak = 0.0f32;
     let mut peak_uv = [0.0f32; 2];
@@ -318,6 +337,8 @@ pub fn render_planar(glow: bool, body: bool) -> PlanarPass {
                     texel_clamped = true;
                 }
                 sum[k] += clamp01(acc[k]);
+                sum_linear[k] += acc[k];
+                linear.push(acc[k]);
                 rgba.push(
                     (clamp01(acc[k]) * 255.0 + 0.5) as u8,
                 );
@@ -331,6 +352,7 @@ pub fn render_planar(glow: bool, body: bool) -> PlanarPass {
     let texels = PLANAR_SIZE * PLANAR_SIZE;
     PlanarPass {
         rgba,
+        linear,
         texels,
         glow_subsamples: glow_n,
         body_subsamples: body_n,
@@ -342,6 +364,11 @@ pub fn render_planar(glow: bool, body: bool) -> PlanarPass {
             sum[1] / texels as f32,
             sum[2] / texels as f32,
         ],
+        mean_linear_rgb: [
+            sum_linear[0] / texels as f32,
+            sum_linear[1] / texels as f32,
+            sum_linear[2] / texels as f32,
+        ],
         max_linear,
         peak_uv,
     }
@@ -350,6 +377,113 @@ pub fn render_planar(glow: bool, body: bool) -> PlanarPass {
 // The uploaded pass: full scene, both elements.
 pub fn bake_planar() -> PlanarPass {
     render_planar(true, true)
+}
+
+// 2x2 box downsample of a linear rgb level
+// (energy preserving: level mean = source mean).
+fn downsample(cur: &[f32], size: usize) -> Vec<f32> {
+    let half = size / 2;
+    let mut out: Vec<f32> = Vec::new();
+    for y in 0..half {
+        for x in 0..half {
+            for k in 0..3 {
+                let mut s = 0.0f32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        s += cur[((2 * y + dy) * size
+                            + 2 * x + dx)
+                            * 3
+                            + k];
+                    }
+                }
+                out.push(s * 0.25);
+            }
+        }
+    }
+    out
+}
+
+// Per-level linear means of the mip chain
+// (level 0 = pass mean_linear_rgb).
+pub fn mip_level_means(
+    pass: &PlanarPass,
+) -> Vec<[f32; 3]> {
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    let mut cur = pass.linear.clone();
+    let mut size = PLANAR_SIZE;
+    for lv in 0..PLANAR_MIPS {
+        let mut sum = [0.0f32; 3];
+        let mut i = 0usize;
+        while i < cur.len() {
+            for k in 0..3 {
+                sum[k] += cur[i + k];
+            }
+            i += 3;
+        }
+        let texels = (size * size) as f32;
+        out.push([
+            sum[0] / texels,
+            sum[1] / texels,
+            sum[2] / texels,
+        ]);
+        if lv + 1 < PLANAR_MIPS {
+            cur = downsample(&cur[..], size);
+            size /= 2;
+        }
+    }
+    out
+}
+
+// Per-level linear maxima: roughness lod blur
+// must pull the sharp glow peak down level by
+// level (means conserve, peaks do not).
+pub fn mip_level_maxima(pass: &PlanarPass) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut cur = pass.linear.clone();
+    let mut size = PLANAR_SIZE;
+    for lv in 0..PLANAR_MIPS {
+        let mut m = 0.0f32;
+        for v in &cur {
+            if *v > m {
+                m = *v;
+            }
+        }
+        out.push(m);
+        if lv + 1 < PLANAR_MIPS {
+            cur = downsample(&cur[..], size);
+            size /= 2;
+        }
+    }
+    out
+}
+
+// Binding-2 upload bytes: PLANAR_MIPS RGBA16F
+// levels concatenated (256..16, alpha 1), HDR
+// peak stored unclamped in f16.
+pub fn mip_chain_f16(pass: &PlanarPass) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut cur = pass.linear.clone();
+    let mut size = PLANAR_SIZE;
+    for lv in 0..PLANAR_MIPS {
+        let mut i = 0usize;
+        while i < cur.len() {
+            for k in 0..3 {
+                let half = crate::envhdr::f32_to_f16_bits(
+                    cur[i + k],
+                );
+                out.push((half & 0xff) as u8);
+                out.push((half >> 8) as u8);
+            }
+            out.push(0x00);
+            out.push(0x3c);
+            i += 3;
+        }
+        if lv + 1 < PLANAR_MIPS {
+            cur = downsample(&cur[..], size);
+            size /= 2;
+        }
+    }
+    out
 }
 
 pub fn selftest() -> Result<usize, &'static str> {
@@ -430,6 +564,90 @@ pub fn selftest() -> Result<usize, &'static str> {
         || no_body.rgba == pass.rgba
     {
         return Err("planar no-body probe");
+    }
+    n += 1;
+
+    // HDR mip chain: exact RGBA16F byte size for
+    // 256..16, level means conserve the linear
+    // mean (box downsample), the stored f16 peak
+    // decodes > 1 (no RGBA8 clamp in the upload),
+    // and the roughest level peak is blurred
+    // below the sharp peak. Negative probe: the
+    // no-glow pass chain stores no HDR at all.
+    let chain = mip_chain_f16(&pass);
+    let mut want_bytes = 0usize;
+    let mut sz = PLANAR_SIZE;
+    for _ in 0..PLANAR_MIPS {
+        want_bytes += sz * sz * 8;
+        sz /= 2;
+    }
+    let means = mip_level_means(&pass);
+    if chain.len() != want_bytes
+        || means.len() != PLANAR_MIPS
+        || pass.linear.len() != pass.texels * 3
+    {
+        return Err("planar mip chain size");
+    }
+    for lv in 0..PLANAR_MIPS {
+        for k in 0..3 {
+            if (means[lv][k] - pass.mean_linear_rgb[k])
+                .abs()
+                > 0.001
+            {
+                return Err("planar mip energy");
+            }
+        }
+    }
+    if !(pass.mean_linear_rgb[1] > pass.mean_rgb[1] + 0.05)
+    {
+        return Err("planar hdr mean gap");
+    }
+    let mut stored_max = 0.0f32;
+    let mut i = 0usize;
+    while i < PLANAR_SIZE * PLANAR_SIZE * 8 {
+        for k in 0..3 {
+            let half = chain[i + k * 2] as u16
+                | ((chain[i + k * 2 + 1] as u16) << 8);
+            let v = crate::envhdr::f16_bits_to_f32(half);
+            if v > stored_max {
+                stored_max = v;
+            }
+        }
+        i += 8;
+    }
+    if !(stored_max > 2.0
+        && (stored_max - pass.max_linear).abs() < 0.01)
+    {
+        return Err("planar hdr stored peak");
+    }
+    // Lod blur oracle: level maxima strictly
+    // decrease (replicated level-0 layers would
+    // tie); the drop is small because the glow
+    // image is a broad plateau, registered.
+    let maxima = mip_level_maxima(&pass);
+    for lv in 1..PLANAR_MIPS {
+        if !(maxima[lv] < maxima[lv - 1]) {
+            return Err("planar mip maxima blur");
+        }
+    }
+    n += 1;
+    let no_glow_chain = mip_chain_f16(&no_glow);
+    let mut ng_max = 0.0f32;
+    let mut j = 0usize;
+    while j < no_glow_chain.len() {
+        for k in 0..3 {
+            let half = no_glow_chain[j + k * 2] as u16
+                | ((no_glow_chain[j + k * 2 + 1] as u16)
+                    << 8);
+            let v = crate::envhdr::f16_bits_to_f32(half);
+            if v > ng_max {
+                ng_max = v;
+            }
+        }
+        j += 8;
+    }
+    if ng_max > 1.0 {
+        return Err("planar no-glow chain hdr");
     }
     n += 1;
 

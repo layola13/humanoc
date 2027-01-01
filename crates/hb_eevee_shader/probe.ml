@@ -165,6 +165,7 @@ static Handle tex_image_g[8]; static int tex_image_n_g;
    in tex_image_g for the shadowDepth second view. */
 static void make_texture(const char* path, uint32_t w, uint32_t h,
         uint32_t format, uint32_t aspect, int compare, int mips,
+        const char* lod_env,
         Handle* out_view, Handle* out_sampler) {
     long n; unsigned char* data = read_file(path, &n);
     Handle smem = NULL;
@@ -205,7 +206,7 @@ static void make_texture(const char* path, uint32_t w, uint32_t h,
     r = vkCreateImageView(dev_g, &ivci, NULL, out_view);
     if (r != 0) { printf("FAIL tex view -> %d\n", r); exit(1); }
     uint32_t filter = compare ? 0 : 1;
-    const char* lod_s = mips > 1 ? getenv("HB_ENV_MAX_LOD") : NULL;
+    const char* lod_s = lod_env ? getenv(lod_env) : NULL;
     float maxlod = lod_s ? (float)atof(lod_s) : 4.0f;
     struct SamplerCI sci = {31, NULL, 0, filter, filter,
         mips > 1 ? 1u : 0u, 2, 2, 2, 0,
@@ -645,11 +646,11 @@ int main(int argc, char** argv) {
            second view b6 (PCSS blocker), LUTs b4/b5. */
         queue_g = queue; cpool_g = cpool;
         Handle tex_view[5], tex_sampler[5];
-        make_texture(argv[31], 128, 128, 97, 1, 0, 5, &tex_view[0], &tex_sampler[0]);
-        make_texture(argv[32], 256, 256, 37, 1, 0, 1, &tex_view[1], &tex_sampler[1]);
-        make_texture(argv[33], 256, 256, 126, 2, 1, 1, &tex_view[2], &tex_sampler[2]);
-        make_texture(argv[34], 64, 64, 97, 1, 0, 1, &tex_view[3], &tex_sampler[3]);
-        make_texture(argv[39], 17, 9, 97, 1, 0, 1, &tex_view[4], &tex_sampler[4]);
+        make_texture(argv[31], 128, 128, 97, 1, 0, 5, "HB_ENV_MAX_LOD", &tex_view[0], &tex_sampler[0]);
+        make_texture(argv[32], 256, 256, 97, 1, 0, 5, "HB_PLANAR_MAX_LOD", &tex_view[1], &tex_sampler[1]);
+        make_texture(argv[33], 256, 256, 126, 2, 1, 1, NULL, &tex_view[2], &tex_sampler[2]);
+        make_texture(argv[34], 64, 64, 97, 1, 0, 1, NULL, &tex_view[3], &tex_sampler[3]);
+        make_texture(argv[39], 17, 9, 97, 1, 0, 1, NULL, &tex_view[4], &tex_sampler[4]);
         Handle shadow_depth_view = NULL, shadow_depth_sampler = NULL;
         { struct ImageViewCI ivci = {15, NULL, 0, tex_image_g[2], 1, 126, {0,0,0,0}, 2, 0, 1, 0, 1};
           r = vkCreateImageView(dev, &ivci, NULL, &shadow_depth_view);
@@ -931,7 +932,7 @@ let variants = [
   "eevee-shader-gpu-channel-shadow.uniform.bin";
   "eevee-shader-gpu-channel-all.uniform.bin";
   "eevee-shader-gpu-env-atlas.rgba16f.bin";
-  "eevee-shader-gpu-planar.rgba.bin";
+  "eevee-shader-gpu-planar.rgba16f.bin";
   "eevee-shader-gpu-shadow-depth.f32.bin";
   "eevee-shader-gpu-brdf-lut.rgba16f.bin";
   "eevee-shader-gpu-channel.ppm";

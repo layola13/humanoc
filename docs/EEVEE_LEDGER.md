@@ -153,7 +153,19 @@
   生成 blob 亮、planar/env 两估计量分歧与
   强度标定债如实登记未调参掩盖，去
   glow/body 负向探针 + 坏 ICD exit 3，见
-  EEVEE_SHADER_EXEC 末节）。台账快照刷新：
+  EEVEE_SHADER_EXEC 末节）。后续轮：planar
+  RGBA16F HDR mip 链（5 级 256..16 box 下
+  采样）+ roughness textureLod 与 env 同形，
+  强度能量守恒重标 0.25→0.1203（clamp/
+  linear mean lum 0.4810；只上 HDR 不重标
+  planar delta +28.8 过冲门当场挂、未弱化
+  门）；selftest 105→107、planar words
+  2105→2129、all 10920→10944，五带 planar
+  31.4→31.5 delta +14.0、all 33.2 delta
+  +15.7 不变、bloom halo 5.11 不变，mip
+  maxima 近平（glow 宽平台）如实登记，
+  planar/env 估计量分歧待 bob compose 重标，
+  见 EEVEE_SHADER_EXEC 末节）。台账快照刷新：
   eevee HEAD `36b0eb1`（线3 LTC shear-floor），
   各线最新轮 线1 `88cf3b4`、线2 `ea96ab7`、
   线3 `36b0eb1`、线4 `3467aa7`、
@@ -410,8 +422,9 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     multi-scatter 补偿已真执行，常数环境积分
     极限、split-sum V=N 登记）、
     projective mirrored-camera planar pass（oblique
-    clipping、planar RGBA16F HDR、粗糙度 mip；
-    正交接收面 planar pass 已真渲染，见
+    clipping、GGX 卷积预滤波 mip；正交接收面
+    planar pass 已真渲染、RGBA16F HDR mip 链
+    + roughness lod 已真采样，见
     EEVEE_SHADER_EXEC 末节）、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
