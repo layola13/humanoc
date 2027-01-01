@@ -62,7 +62,15 @@ let crates = [
   ("heap", lib ^ "/heap/src/lib.rt", ["core"; "access"; "os"], true);
   ("std", lib ^ "/std/src/lib.rt",
    ["core"; "access"; "alloc"; "global"; "heap"; "os"], true);
-  ("hb_gpu", "crates/hb_gpu/src/lib.rt", ["core"; "std"], false);
+  (* hb_pc_spirv: emitter crate (core/std, no extern) whose
+     generated modules hb_gpu feeds through its SPIR-V
+     consumption gate (spirv_emitter_gate.rt). Same crate
+     tools/build.ml registers for hb_cli; built here into
+     build/gpu-obj/ because hb_gpu is not in hb_cli. *)
+  ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt",
+   ["core"; "std"], false);
+  ("hb_gpu", "crates/hb_gpu/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"], false);
   ("hb_gpu_probe", "crates/hb_gpu/src/probe_main.rt",
    ["core"; "std"; "hb_gpu"], false);
 ]
@@ -113,6 +121,17 @@ let build_crate (name, root, deps, is_lib) =
     || List.exists
          (fun d -> newer (artifact d ".rti") rts)
          (transitive name)
+    (* hb_pc_spirv modules beside lib.rt, same rule *)
+    || (name = "hb_pc_spirv"
+        && List.exists
+             (fun f ->
+                newer ("crates/hb_pc_spirv/src/" ^ f) rts)
+             [ "lib.rt"; "blocked.rt"; "builder.rt";
+               "builder_fn.rt"; "builder_types.rt";
+               "contract.rt"; "disasm.rt"; "error.rt";
+               "opcodes.rt"; "selftest.rt";
+               "selftest_contract.rt"; "shaders.rt";
+               "validate.rt" ])
     (* hb_gpu modules beside lib.rt: any .rt newer rebuilds it *)
     || (name = "hb_gpu"
         && List.exists
@@ -164,6 +183,11 @@ let build_crate (name, root, deps, is_lib) =
                "fog_package_shadow.rt";
                "fog_shadow_producer/multi.rt";
                "package_surface_shadow.rt";
+               "spirv_consume.rt";
+               "spirv_consume_selftest.rt";
+               "spirv_emitter_gate.rt";
+               "spirv_emitter_gate_selftest.rt";
+               "spirv_module_frame.rt";
                "sys/pipeline_types.rt" ])
   in
   if not stale then

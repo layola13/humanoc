@@ -691,3 +691,59 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   模块进 pipeline 绘制未落（现绘制仍手写对）。
   bob traced 唯一验收真相，GPU/fast 帧不进
   preview/台账/verify。
+
+### emitter 模块喂消费门 + word-diff 对账（线2，2027-01-01）
+
+- 形态：`spirv_emitter_gate.rt` 把 hb_pc_spirv emitter
+  运行时生成的三证明模块（fullscreen vertex /
+  triangle vertex / solid fragment，色 = 手写
+  TRIANGLE_RGBA）喂 spirv_consume 严格门：
+  plan_spirv_module + require_create_version（1.0）+
+  字节流往返（words_to_bytes→plan_spirv_bytes +
+  words_from_bytes 逐词等同）+ 双校验对账（emitter
+  validate_module 与消费门独立实现，version/
+  generator/bound/词数/指令数/函数数/capability 数/
+  entry model+name+id 全须一致，分歧即 Err）+
+  compare_spirv 对 HAND_MODULES 最近手写模块
+  word-diff 登记。接线：tools/gpu_build.ml 注册
+  hb_pc_spirv crate（core/std 预编译 .rti 复用，
+  --unproved），hb_gpu 依赖之；hb_cli/build.ml 不动。
+- 登记实数（selftest pin，漂移大声、改 pin 须同
+  commit 改本文与 PC_SPIRV.md）：fullscreen
+  144w/bound27/iface2/35 指令 vs fog fullscreen
+  vertex（189w/bound37，带 varying）differing 174、
+  first_diff 词 3（bound）；triangle 144w/bound27
+  vs 手写 triangle vertex（142w/bound28，同常量
+  ±0.75）differing 98、first 3；solid fragment
+  78w/bound13/iface1/21 指令 vs 手写 triangle
+  fragment（78w/bound14，同色）differing 36、
+  first 3。三者均非 byte-identical（id 分配/布局
+  不同），same entry main、same stage；identical
+  只指字节等同，不宣称语义等价或不等价。
+- 自测：756（717→+39）：登记 pin、生成确定性
+  （两次逐词等同）、gated 词与报告一致、变异电池
+  （未知 opcode 4416/截断/字节序翻转/bound 缩小
+  双校验同拒、奇数字节流拒不填充）、版本分裂
+  （1.3 词流 plan+结构校验过、创建门大声拒不
+  降级）、lowering blocked 面（compile_glsl/
+  wgsl_to_spirv 恒 blocked=true Err、注册表 6 项
+  含 GLSL/WGSL）。
+- 实测：`--spirv-module` SwiftShader ICD 可逆指向
+  exit 0：手写对（142w/b28 + 78w/b14）+ emitter
+  三模块（144w/b27、144w/b27、78w/b13）全经门
+  真 vkCreateShaderModule 创建销毁，
+  mutant_refused 与 emitter_mutant_refused 均 true
+  （变异体驱动前拒）；无 ICD BLOCKED exit 3 不
+  回落；--triangle 854x480 readback 回归 exit 0。
+  SwiftShader 是 CPU Vulkan，非真 GPU，帧率未验。
+- 残余（如实登记）：GLSL/WGSL → SPIR-V lowering
+  未做（emitter ≠ compiler，无 frontend；chunk
+  文本仍喂不了此门，hb_pc_graphics Shader.ready
+  仍 false / compile_blocked 仍 true）；emitter
+  模块进 pipeline 绘制未落（只验 module 创建，
+  绘制仍手写对）；SPIR-V >1.0 创建被 Vulkan 1.0
+  pin 挡；扩展 opcode >332 大声拒；单 entry
+  契约；门不做类型检查（无 spirv-val，驱动为
+  类型校验者）；fullscreen diff 对手带 varying，
+  非同接口等价对。bob traced 唯一验收真相，
+  GPU/fast 帧不进 preview/台账/verify。

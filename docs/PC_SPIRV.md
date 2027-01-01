@@ -75,9 +75,19 @@ triangle 管线帧已做像素回读；本线证明模块与之同形态）。
 - SPIR-V 版本默认 1.0（与 hb_gpu instance apiVersion pin 一致）；
   builder 可设 1.3/1.6，校验接受 1.0–1.6，但 1.4+ 的 entry
   interface 收窄规则未单独建模（仍按 1.0 全局变量规则校验）。
-- 未接 hb_gpu：emitter 词流进 hb_gpu 管线（替代/补充手写
-  `shader.rt` 等）是后续线事项，本线不改 hb_gpu（extern 隔离
-  与地盘划分）。
+- ~~未接 hb_gpu~~ 已接消费门（线2，2027-01-01）：
+  `hb_gpu::spirv_emitter_gate` 把三证明模块喂
+  spirv_consume 严格门（plan + 1.0 创建门 + 字节往返 +
+  双校验对账 + 对手写模块 word-diff 登记：fullscreen
+  144w/b27 vs fog fullscreen differing 174、triangle
+  144w/b27 vs 手写 142w/b28 differing 98、solid
+  78w/b13 vs 手写 78w/b14 differing 36，first_diff
+  均词 3），`--spirv-module` SwiftShader 真
+  vkCreateShaderModule 三模块全过、变异体驱动前拒，
+  hb_gpu selftest 717→756。仍未落：emitter 模块进
+  pipeline 绘制（只验 module 创建）、GLSL/WGSL
+  lowering（上条，Shader.ready 仍 false）。细节见
+  docs/GPU_SPIKE.md「emitter 模块喂消费门」节。
 
 ## lit 组装 → lowering 接口契约 + truth guard（线8 shader 编译面守卫）
 
