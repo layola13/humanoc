@@ -1,0 +1,288 @@
+// hb_pc_render_exec::device — Vulkan execution of the
+// ForwardRenderer forward pass (line R1, 2027-01-01).
+// The shader is the real PlayCanvas lit program with
+// the real standard-material frontend (constant diffuse
+// tint, no maps) and one directional light, assembled
+// by hb_pc_graphics, lowered through hb_pc_spirv's
+// contract door, gated by hb_gpu::spirv_consume and
+// program-linked by hb_gpu::spirv_lit_link — the same
+// chain spirv_lit_draw proves on a fullscreen triangle,
+// here driven by hb_pc_renderer's composition/render
+// actions/frame plan over real indexed geometry with
+// per-draw uniform buffers (model/normal matrices,
+// material diffuse) and a depth attachment deciding
+// occlusion. Foreign declarations stay in hb_gpu::sys
+// (extern isolation, AGENTS.md); this crate only calls
+// hb_gpu's public face. SwiftShader is a CPU Vulkan
+// implementation: success proves the module/descriptor/
+// pipeline/draw contract, not real-GPU frame rate. No
+// ICD/device is Blocked, never a fake frame and never a
+// bob fallback. bob traced remains the sole acceptance
+// truth; this frame enters no preview, gallery,
+// similarity ledger, or verify.
+
+use hb_gpu::fog_device::{bring_up_fog_device, teardown_fog_device};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::spirv_consume::{
+    plan_spirv_module, require_create_version,
+};
+use hb_gpu::spirv_lit_gate::LitPair;
+use hb_gpu::spirv_lit_link::{link_lit_pair, LinkedKind, LitLinkPlan};
+use hb_pc_graphics::{
+    apply_standard_frontend, assemble_lit_program, LitAssemblyOptions,
+    LitLightOptions, StandardFrontendOptions,
+};
+use hb_pc_spirv::{
+    lower_glsl_subset, AssembledShader, AssemblyLanguage, LoweredGlsl,
+    ShaderCompileUnit, ShaderStage,
+};
+
+use crate::frame_exec::execute;
+use crate::resources::Handles;
+use crate::scene::ScenePlan;
+use crate::uniform::{pack_indices, pack_uniform_block, pack_vertices};
+
+#[derive(Drop, Clone, Debug)]
+pub struct ExecReport {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub vertex_words: usize,
+    pub fragment_words: usize,
+    pub descriptors: usize,
+    pub vertex_attributes: usize,
+    pub matched_varyings: usize,
+    pub remapped_bindings: usize,
+    pub draws: usize,
+    pub vertices: usize,
+    pub indices: usize,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum ExecOutcome {
+    Ok(ExecReport),
+    Blocked(String),
+    Err(String),
+}
+
+fn outcome_of(outcome: ProbeOutcome) -> ExecOutcome {
+    match outcome {
+        ProbeOutcome::Blocked(r) => ExecOutcome::Blocked(r),
+        ProbeOutcome::Err(r) => ExecOutcome::Err(r),
+        ProbeOutcome::Ok(_) => ExecOutcome::Err(String::from(
+            "pc-render-exec: unexpected frame outcome from device bring-up",
+        )),
+    }
+}
+
+/// Assemble the standard-frontend directional lit
+/// program and lower both stages through the contract
+/// door (AssembledShader + ShaderCompileUnit::try_lower,
+/// word-identical subset lowering for reflection, then
+/// the strict SPIR-V gate) — the spirv_lit_gate chain,
+/// applied to this scene's variant.
+fn lower_stage(
+    name: &str,
+    stage: ShaderStage,
+    source: &str,
+) -> Result<(Vec<u32>, LoweredGlsl), String> {
+    let assembled = AssembledShader::new(
+        name,
+        stage,
+        AssemblyLanguage::Glsl,
+        "main",
+        source,
+    )
+    .map_err(|e| format!("{}: {}", name, e.message))?;
+    let mut unit = ShaderCompileUnit::new(assembled);
+    unit.try_lower()
+        .map_err(|e| format!("{} lowering blocked: {}", name, e.message))?;
+    if !unit.ready || unit.compile_blocked || unit.executed {
+        return Err(format!(
+            "{}: lowered unit flags ready={} compile_blocked={} executed={}",
+            name, unit.ready, unit.compile_blocked, unit.executed
+        ));
+    }
+    let words = match &unit.compiled {
+        Some(m) => m.words.clone(),
+        None => {
+            return Err(format!("{}: try_lower ok but no module", name));
+        }
+    };
+    let lowered = lower_glsl_subset(source, stage)
+        .map_err(|e| format!("{} subset lowering: {}", name, e.message))?;
+    if lowered.words != words {
+        return Err(format!(
+            "{}: contract/subset lowering words differ ({} vs {})",
+            name,
+            words.len(),
+            lowered.words.len()
+        ));
+    }
+    let plan = plan_spirv_module(&words[..], name)?;
+    require_create_version(&plan, name)?;
+    Ok((words, lowered))
+}
+
+fn assemble_and_link() -> Result<LitLinkPlan, String> {
+    let mut options = LitAssemblyOptions::new();
+    options.use_specular = true;
+    options.use_uv = vec![true];
+    options.use_unmodified_uv = vec![true];
+    options.lights.push(LitLightOptions::new("DIRECTIONAL"));
+    // Caller scene defines, same labelled face as
+    // spirv_lit_gate (upstream scene defines are not
+    // invented by lit-shader.js).
+    options.scene_defines.push((
+        String::from("TONEMAP"),
+        String::from("NONE"),
+    ));
+    options
+        .scene_defines
+        .push((String::from("FOG"), String::from("NONE")));
+    options
+        .scene_defines
+        .push((String::from("GAMMA"), String::from("NONE")));
+    let std = StandardFrontendOptions::new();
+    apply_standard_frontend(&mut options, &std)
+        .map_err(|e| format!("standard frontend: {}", e.message))?;
+    let program = assemble_lit_program(&options)
+        .map_err(|e| format!("lit assembly: {}", e.message))?;
+    if !program.plan.missing_chunks.is_empty() {
+        return Err(format!(
+            "pc-render-exec: {} missing chunks in lit assembly",
+            program.plan.missing_chunks.len()
+        ));
+    }
+    let (vertex_words, vertex) = lower_stage(
+        "pc render exec vertex",
+        ShaderStage::Vertex,
+        program.vertex_source.as_str(),
+    )?;
+    let (fragment_words, fragment) = lower_stage(
+        "pc render exec fragment",
+        ShaderStage::Fragment,
+        program.fragment_source.as_str(),
+    )?;
+    let vertex_plan =
+        plan_spirv_module(&vertex_words[..], "pc render exec vertex")?;
+    let fragment_plan =
+        plan_spirv_module(&fragment_words[..], "pc render exec fragment")?;
+    let pair = LitPair {
+        name: "pc render exec standard dirlight",
+        vertex_words,
+        vertex_plan,
+        vertex,
+        fragment_words,
+        fragment_plan,
+        fragment,
+    };
+    link_lit_pair(&pair)
+}
+
+/// Execute one frame: plan + geometry + uniforms are
+/// packed purely first (unregistered member/attribute/
+/// sampler fails before any device object exists), then
+/// the forward pass draws every item in scene order.
+pub fn run_frame(scene: &ScenePlan) -> ExecOutcome {
+    let plan = match assemble_and_link() {
+        Ok(p) => p,
+        Err(e) => return ExecOutcome::Err(e),
+    };
+    let mut d = 0usize;
+    while d < plan.descriptors.len() {
+        if plan.descriptors[d].kind == LinkedKind::CombinedSampler {
+            return ExecOutcome::Err(format!(
+                "pc-render-exec: sampler descriptor '{}' ({}) has no \
+                 scene texture face in this frame; registered \
+                 residual, refusing to clear-feed it",
+                plan.descriptors[d].name, plan.descriptors[d].type_name
+            ));
+        }
+        d += 1;
+    }
+    let (vertex_bytes, stride, vertex_offsets) =
+        match pack_vertices(scene, &plan.vertex_inputs[..]) {
+            Ok(v) => v,
+            Err(e) => return ExecOutcome::Err(e),
+        };
+    let (index_bytes, index_firsts) = pack_indices(scene);
+    // Per-draw uniform bytes, per descriptor.
+    let mut uniform_bytes: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut di = 0usize;
+    while di < scene.draws.len() {
+        let mut per_draw: Vec<Vec<u8>> = Vec::new();
+        let mut d = 0usize;
+        while d < plan.descriptors.len() {
+            let desc = &plan.descriptors[d];
+            match pack_uniform_block(
+                scene,
+                &scene.draws[di],
+                desc.name.as_str(),
+                desc.block_size,
+                &desc.members[..],
+            ) {
+                Ok(bytes) => per_draw.push(bytes),
+                Err(e) => return ExecOutcome::Err(e),
+            }
+            d += 1;
+        }
+        uniform_bytes.push(per_draw);
+        di += 1;
+    }
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-pc-render-exec\0") {
+            Ok(dev) => dev,
+            Err(outcome) => return outcome_of(outcome),
+        }
+    };
+    let mut handles = Handles::new();
+    let result = unsafe {
+        execute(
+            &dev,
+            scene,
+            &plan,
+            &vertex_bytes[..],
+            stride,
+            &vertex_offsets[..],
+            &index_bytes[..],
+            &index_firsts[..],
+            &uniform_bytes,
+            &mut handles,
+        )
+    };
+    unsafe {
+        handles.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(pixels) => {
+            let mut vertices = 0usize;
+            let mut indices = 0usize;
+            let mut mi = 0usize;
+            while mi < scene.meshes.len() {
+                vertices += scene.meshes[mi].vertices.len();
+                indices += scene.meshes[mi].indices.len();
+                mi += 1;
+            }
+            ExecOutcome::Ok(ExecReport {
+                device_name: dev.name.clone(),
+                device_type: dev.device_type,
+                api_version: dev.api_version,
+                vertex_words: plan.vertex_words.len(),
+                fragment_words: plan.fragment_words.len(),
+                descriptors: plan.descriptors.len(),
+                vertex_attributes: plan.vertex_inputs.len(),
+                matched_varyings: plan.matched_varyings,
+                remapped_bindings: plan.remapped_bindings,
+                draws: scene.draws.len(),
+                vertices,
+                indices,
+                pixels,
+            })
+        }
+        Err(outcome) => outcome_of(outcome),
+    }
+}
+
