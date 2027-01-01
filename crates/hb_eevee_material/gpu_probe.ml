@@ -743,6 +743,7 @@ let () =
       "src/gradient_gpu.rt"; "src/bloom_feed.rt";
       "src/bright_core.rt";
       "src/hdr_gpu.rt"; "src/multilayer.rt";
+      "src/lut.rt"; "src/mirror.rt";
       "src/transmission_glsl.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin

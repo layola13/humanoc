@@ -1,0 +1,344 @@
+// CPU mirror of the glsl.rt material-ball
+// fragment (eevee branch, material line):
+// eval_cpu / shade_cpu / render_cpu_rgba +
+// readback compare, split from glsl.rt for
+// the 1000-line cap; API re-exported there
+// unchanged. Arithmetic mirrors the fragment
+// operation for operation (LUT sheen/coat
+// env nesting included) so GPU readback is
+// judged pixel by pixel. bob traced remains
+// sole acceptance.
+
+use crate::bxdf::{
+    dot, fresnel_schlick, ggx_brdf, normalize,
+    oren_nayar_brdf, saturate, sheen_brdf,
+    MaterialBxdf, Rgb, Vec3,
+};
+use crate::glsl::GpuBallParams;
+use crate::gradient::gradient_linear_for_w;
+
+/// Layered BRDF mirror of the fragment eval_surface:
+/// Lambert path is MaterialBxdf::eval itself; the
+/// Oren-Nayar path replicates its layering with the
+/// diffuse lobe swapped (same Fresnel attenuation,
+/// specular, sheen, clearcoat terms from bxdf.rt).
+/// Material with the vcolor uniform and/or sampled
+/// gradient applied to base colour at disc height w
+/// (GLSL base_tint); both disabled = verbatim copy.
+/// Gradient sample is the analytic gradient.rt mirror
+/// of the binding-1 sampler.
+pub fn effective_material_at(
+    params: &GpuBallParams,
+    w: f32,
+) -> MaterialBxdf {
+    let mut mat = params.scene.material;
+    if params.vcolor_enable {
+        mat.base_color = [
+            mat.base_color[0] * params.vcolor[0],
+            mat.base_color[1] * params.vcolor[1],
+            mat.base_color[2] * params.vcolor[2],
+        ];
+    }
+    if params.gradient_enable {
+        let g = gradient_linear_for_w(w);
+        mat.base_color = [
+            mat.base_color[0] * g[0],
+            mat.base_color[1] * g[1],
+            mat.base_color[2] * g[2],
+        ];
+    }
+    mat
+}
+
+/// Centre-height form (w = 0).
+pub fn effective_material(
+    params: &GpuBallParams,
+) -> MaterialBxdf {
+    effective_material_at(params, 0.0)
+}
+
+pub fn eval_cpu(
+    params: &GpuBallParams,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let owned = effective_material_at(params, n[1]);
+    let mat = &owned;
+    if params.diffuse_roughness <= 0.0 {
+        return mat.eval(n, l, v);
+    }
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l <= 0.0 || no_v <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let m = saturate(mat.metallic);
+    let f_l = mat.fresnel(no_l);
+    let f_v = mat.fresnel(no_v);
+    let on = oren_nayar_brdf(
+        mat.base_color,
+        params.diffuse_roughness,
+        n,
+        l,
+        v,
+    );
+    let mut below = [0.0f32; 3];
+    let specular = crate::bxdf::ggx_brdf_scaled(
+        mat.f0(),
+        mat.fresnel_ceiling(),
+        mat.roughness,
+        n,
+        l,
+        v,
+    );
+    let sheen = sheen_brdf(mat.sheen_color, mat.sheen_roughness, n, l, v);
+    let sheen_w = saturate(mat.sheen) * (1.0 - m);
+    // Sheen layer attenuation, mirror of
+    // MaterialBxdf::eval / GLSL eval_surface.
+    let e_l = crate::lut::sheen_env_albedo(
+        no_l,
+        mat.sheen_roughness,
+    );
+    let e_v = crate::lut::sheen_env_albedo(
+        no_v,
+        mat.sheen_roughness,
+    );
+    let mut c = 0usize;
+    while c < 3 {
+        let diffuse = on[c]
+            * (1.0 - f_l[c]) * (1.0 - f_v[c]) * (1.0 - m);
+        let att = (1.0
+            - sheen_w * saturate(mat.sheen_color[c]) * e_l)
+            * (1.0
+                - sheen_w * saturate(mat.sheen_color[c]) * e_v);
+        below[c] = (diffuse + specular[c]) * att
+            + sheen[c] * sheen_w;
+        c += 1;
+    }
+    let coat_w = saturate(mat.clearcoat);
+    if coat_w > 0.0 {
+        let coat_f0 = crate::bxdf::f0_from_ior(1.5);
+        let coat = ggx_brdf(
+            [coat_f0, coat_f0, coat_f0],
+            mat.clearcoat_roughness,
+            n,
+            l,
+            v,
+        );
+        let f_coat_l = fresnel_schlick(no_l, [coat_f0; 3])[0];
+        let f_coat_v = fresnel_schlick(no_v, [coat_f0; 3])[0];
+        let coat_atten = (1.0 - coat_w * f_coat_l)
+            * (1.0 - coat_w * f_coat_v);
+        let mut c = 0usize;
+        while c < 3 {
+            below[c] =
+                below[c] * coat_atten + coat[c] * coat_w;
+            c += 1;
+        }
+    }
+    below
+}
+
+/// CPU mirror of the fragment shade_ball (three
+/// directional direct terms + constant env + emissive,
+/// unlit short-circuit; ball.rt shape). Single-light
+/// Lambert with zero extras is ball::shade itself,
+/// asserted in selftest.
+pub fn shade_cpu(params: &GpuBallParams, n: Vec3) -> Rgb {
+    if params.unlit {
+        return params.emissive;
+    }
+    let scene = &params.scene;
+    let v = [0.0, 0.0, 1.0];
+    let dirs = [
+        scene.light_dir,
+        params.light2_dir,
+        params.light3_dir,
+    ];
+    let colors = [
+        scene.light_color,
+        params.light2_color,
+        params.light3_color,
+    ];
+    let mut out = params.emissive;
+    let mut k = 0usize;
+    while k < 3 {
+        let l = normalize(dirs[k]);
+        let no_l = dot(n, l).max(0.0);
+        let f = eval_cpu(params, n, l, v);
+        let mut c = 0usize;
+        while c < 3 {
+            out[c] += f[c] * colors[k][c] * no_l;
+            c += 1;
+        }
+        k += 1;
+    }
+    let owned = effective_material_at(params, n[1]);
+    let mat = &owned;
+    let f0 = mat.f0();
+    let m = saturate(mat.metallic);
+    let no_v = saturate(dot(n, v));
+    let rim = 0.35 + 0.65 * no_v;
+    // LUT env nesting, mirror of ball::shade /
+    // GLSL shade_ball.
+    let coat_e = saturate(mat.clearcoat)
+        * crate::lut::clearcoat_albedo(
+            no_v,
+            mat.clearcoat_roughness,
+        );
+    let sheen_e = crate::lut::sheen_env_albedo(
+        no_v,
+        mat.sheen_roughness,
+    );
+    let sheen_w = saturate(mat.sheen) * (1.0 - m);
+    let mut c = 0usize;
+    while c < 3 {
+        let base_env = (mat.base_color[c] * (1.0 - m)
+            + f0[c] * 0.4)
+            * rim;
+        let sheen_share =
+            sheen_w * saturate(mat.sheen_color[c]) * sheen_e;
+        let under_coat = sheen_share
+            + (1.0 - sheen_share) * base_env;
+        let env_albedo =
+            coat_e + (1.0 - coat_e) * under_coat;
+        out[c] += scene.env_color[c] * env_albedo;
+        c += 1;
+    }
+    out
+}
+
+/// CPU display RGBA bytes for the whole ball, same
+/// geometry and Reinhard+gamma truncation as ball.rt.
+/// GPU UNORM readback rounds instead of truncating, so
+/// a <=1 byte per-channel difference is expected even
+/// for bit-identical linear values.
+pub fn render_cpu_rgba(params: &GpuBallParams) -> Vec<u8> {
+    let size = params.size as usize;
+    let mut out: Vec<u8> = Vec::new();
+    let half = params.size as f32 * 0.5;
+    let mut y = 0usize;
+    while y < size {
+        let mut x = 0usize;
+        while x < size {
+            let u = ((x as f32 + 0.5) - half) / half / 0.92;
+            let w = (half - (y as f32 + 0.5)) / half / 0.92;
+            let r2 = u * u + w * w;
+            let linear = if r2 <= 1.0 {
+                shade_cpu(params, [u, w, (1.0 - r2).sqrt()])
+            } else {
+                params.scene.background
+            };
+            let mut c = 0usize;
+            while c < 3 {
+                let t = linear[c].max(0.0);
+                let mapped = (t / (1.0 + t)).powf(1.0 / 2.2);
+                out.push((saturate(mapped) * 255.0) as u8);
+                c += 1;
+            }
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// Readback comparison metrics (byte units).
+#[derive(Clone, Copy, Debug)]
+pub struct CompareMetrics {
+    pub mean_err: f32,
+    pub max_err: f32,
+    /// Pixels with any channel off by more than 4 bytes.
+    pub bad_pixels: usize,
+    pub pixels: usize,
+}
+
+pub fn compare_rgba(gpu: &[u8], cpu: &[u8]) -> CompareMetrics {
+    let pixels = gpu.len() / 4;
+    let mut sum = 0.0f32;
+    let mut max_err = 0.0f32;
+    let mut bad = 0usize;
+    let mut i = 0usize;
+    while i < pixels {
+        let mut pixel_bad = false;
+        let mut c = 0usize;
+        while c < 4 {
+            let g = gpu[i * 4 + c] as f32;
+            let cpu_v = if i * 4 + c < cpu.len() {
+                cpu[i * 4 + c] as f32
+            } else {
+                0.0
+            };
+            let err = (g - cpu_v).abs();
+            sum += err;
+            if err > max_err {
+                max_err = err;
+            }
+            if err > 4.0 {
+                pixel_bad = true;
+            }
+            c += 1;
+        }
+        if pixel_bad {
+            bad += 1;
+        }
+        i += 1;
+    }
+    CompareMetrics {
+        mean_err: if pixels > 0 {
+            sum / (pixels as f32 * 4.0)
+        } else {
+            0.0
+        },
+        max_err,
+        bad_pixels: bad,
+        pixels,
+    }
+}
+
+/// PPM P6 bytes from RGBA readback (alpha dropped).
+pub fn ppm_from_rgba(rgba: &[u8], size: u32) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", size, size);
+    let mut out: Vec<u8> = Vec::new();
+    let hb = header.as_bytes();
+    let mut i = 0usize;
+    while i < hb.len() {
+        out.push(hb[i]);
+        i += 1;
+    }
+    let mut p = 0usize;
+    while p + 4 <= rgba.len() {
+        out.push(rgba[p]);
+        out.push(rgba[p + 1]);
+        out.push(rgba[p + 2]);
+        p += 4;
+    }
+    out
+}
+
+pub fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+

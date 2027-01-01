@@ -127,6 +127,26 @@ let () =
     (value "albedo_white_metal_r05" > 0.3
      && value "albedo_white_metal_r05" <= 1.0)
     (Printf.sprintf "got %.6f" (value "albedo_white_metal_r05"));
+  (* LUT: raw Charlie sheen E > 1 at grazing/low
+     roughness (the defect), normalized env albedo
+     <= 0.99, coat head-on = F0 = 0.04 exactly,
+     coat grazing passive, and the executed cloth
+     material (white diffuse + full sheen r0.1)
+     stays passive at grazing view *)
+  check "lut sheen raw E>1, normalized <=0.99, coat pins"
+    (value "sheen_e_graze_r01" > 2.
+     && value "sheen_env_e_graze_r01" <= 0.99
+     && value "sheen_env_e_graze_r01" > 0.9
+     && near (value "coat_e_head_r0") 0.04 1e-5
+     && value "coat_e_graze_r01" > 0.5
+     && value "coat_e_graze_r01" <= 1.)
+    (Printf.sprintf "sheenE %.4f envE %.4f coatHead %.6f coatGraze %.4f"
+       (value "sheen_e_graze_r01") (value "sheen_env_e_graze_r01")
+       (value "coat_e_head_r0") (value "coat_e_graze_r01"));
+  check "energy cloth grazing in (0.5, 1.02]"
+    (value "albedo_cloth_graze" > 0.5
+     && value "albedo_cloth_graze" <= 1.02)
+    (Printf.sprintf "got %.6f" (value "albedo_cloth_graze"));
   (* Ball statistics from the Rattle side *)
   check "ball centre > 1.5x edge"
     (value "ball_center_lum" > 1.5 *. value "ball_edge_lum")
@@ -336,6 +356,7 @@ let () =
       "src/backdrop.rt"; "src/thin_sss.rt";
       "src/albedo.rt"; "src/glass_configs.rt";
       "src/gpu_main.rt"; "src/multilayer.rt";
+      "src/lut.rt"; "src/mirror.rt";
       "src/transmission_glsl.rt"; "probe.ml";
       "gpu_probe.ml" ]
   in
