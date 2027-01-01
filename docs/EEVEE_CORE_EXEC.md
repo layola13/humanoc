@@ -1176,6 +1176,82 @@ G 缺口 -2.2、dark 回退，右部 env/地板缺光靠
 glow clamp 补偿；eevee 帧只落 build/，不进
 preview/台账，bob traced 唯一验收。
 
+## fog glow 有限面板 segment 积分（线1，2027-01-01）
+
+诊断先行（基线 c5fee0a 统计复现：welcome mean
+(72.5,69.3,63.1) vs bob traced (70.4,71.4,60.1)、
+bright 12.27/core 5.38/halo 6.87/dark 28.95 vs
+14.95/4.69/6.19/28.29，4-sample 筛选格基线
+12.26/5.37/6.86/28.93）：直方图压缩形态——
+lum 64-96 过剩 +5.74pp、96-110 +1.05，128-200
+缺 -3.37，core +0.69；4x4 网格 bright 缺口在
+c1 列（bob 面板/云落点，面板位置偏移登记不追）、
+halo 过冲在 body/地板中段、dark 过冲在左列与
+底行。fog in-scatter 云的源是整块 0.5x2 面板，
+旧形却是中心点高斯（各向异性 sigma 只拉长
+足迹、峰仍在面板中高）：云能量堆在中段 halo 带，
+面板两端外的围边（bright 带）与底行尾部
+（dark 带）同缺。点源形态与有限源不符，是
+分布缺陷不是增益缺陷，勿全局曝光凑数。
+
+机制（真分布、Eevee GPL 一行不抄）：
+`compose_background::glow_segment_falloff` 把
+垂直 falloff 换成高斯在有限 segment
+[-half,half] 上的平均积分闭式
+sqrt(2pi)*ry/(2*half)*(Phi((dy+half)/ry)-
+Phi((dy-half)/ry))，Phi 经自有 erf 近似
+（Abramowitz-Stegun 7.1.26 公开式，erf(0)
+精确 0、奇函数、尾饱和）；dy 积分恒等于点
+高斯 sqrt(2pi)*ry（能量守恒，峰降至 ~0.81、
+端外尾升）。`GlowSource.segment_half` 0 =
+点高斯精确旧形（car/退化尺寸不变），负/非
+有限 loud。caller（compose_volume_post）投影
+rect 长轴两端（pos+-up*half[1]）取 v 中点/
+半长接线，u clamp 保留为右部 env/地板缺光
+已登记补偿（segment 半长是 extent 不 clamp）。
+strength 0.078->0.088 回补：segment 尾越过
+面板端后被帧边裁掉，投递 mean_added G
+0.01263->0.01153，0.088 恢复投递量而峰仍为
+点形 0.91 倍。
+
+factorial（welcome 854x480，筛选格 4 samples，
+定版 8 samples 全 probe 复核，勿重试）：
+segment 单独（strength 0.078）bright 12.24/
+core 5.37/halo 6.76/dark 28.74、mean
+(72.0,68.9,62.7)、MAE 三通道全降但 bright/G
+回退（投递能量被帧边裁）；segment+0.088
+bright 12.29/core 5.38/halo 6.87/dark 28.44、
+mean (72.6,69.4,63.2)；再加 strength 只会把
+dark 压到 bob 以下（28.44 已近 28.29）并抬
+halo，否决。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非
+真 GPU，854x480，8 samples，selftest core
+221->223：segment 能量守恒数值积分/峰<1<尾
+相对点形/half=0 精确旧形/erf 已知点/负
+segment loud、segment 过 pass 端外升中心降；
+compose 八线 selftest 全绿 core 223 light 53
+deferred 65 material 136 probe 123 volume 223
+post 241 shader 97，GPU/CPU exact 100%
+max_byte_diff 1，bloom/reflect 双 present
+未削）：welcome mean (72.5,69.3,63.1)->
+(72.6,69.4,63.2) vs bob (70.4,71.4,60.1)，
+bright 12.27%->12.29%（14.95）、dark
+28.95%->28.47%（28.29）、G 缺口 -2.2->-2.0
+向 bob，halo 6.87% 平（6.19）、core
+5.38%->5.39%（4.69）小回退登记，MAE
+(29.11,28.37,29.14)->(28.93,28.29,29.16)
+R/G 降 B +0.02，zone lum 41.3->41.6
+（bob 40.0）回退登记。car 数值不变（miss~0，
+segment 不落帧）mean (62.1,46.8,38.0)
+bright 12.88/core 2.03/halo 4.91/dark 60.26；
+坏 ICD exit3 loud BLOCKED 帧 mtime 不变。
+残余：welcome bright 仍 -2.66（面板位置偏移+
+围边辉光面积，LTC/真 GGX/envAtlas blocked）、
+core +0.70、halo +0.68、G 缺口 -2.0，右部
+env/地板缺光靠 glow clamp 补偿；eevee 帧只落
+build/，不进 preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
