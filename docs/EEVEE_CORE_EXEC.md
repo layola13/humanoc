@@ -455,6 +455,53 @@ envAtlas、platform 平面偏移/反射模糊、体积
 声明以 Reinhard 参考站位，不冒名；vignette/背景辉光
 CPU 面已真执行，见上节）。
 
+## 过冲收敛（线1 core/compose，2027-01-01）
+
+welcome 显示过冲（bob traced 对照）：core>200
+7.34% vs 4.69%、halo 带 96-128 9.15% vs 6.19%、
+mean (75.4,70.0,63.8) vs (70.4,71.4,60.1)。
+诊断：EV factorial -0.1/-0.2/-0.3 使 halo
+6.05/4.04/3.57、dark<32 28.42/32.52/36.61
+（bob 28.29）先收敛/过冲，core 只
+7.18/7.02/6.81——饱和面板/反射面积过宽，
+曝光压不动；ACES 反演离线模拟证 display-only
+强压 core 到 4.69% 须 cap max_lum ~220，
+会杀亮核，拒绝。收敛参数单源
+（compose cfg -> DisplayTransform -> GPU
+uShoulder，CPU/GPU 同式 exact 100%
+max_byte_diff 1）：welcome shoulder_exposure
+0.75->0.71、core_gain 0.5->0.15、新增
+highlight softcap knee 0.85（hue 保持标量
+(1+(lum_x/knee)^2)^-0.25，指数常数
+HIGHLIGHT_SOFTCAP_EXPO，knee 0=关；car core
+2.43% 已低于 bob 2.63%，knee 保持 0 不回退，
+car 帧逐字不变）。compose 新增
+shoulder_exposure/highlight_knee 覆盖参数做
+factorial：before 格（0.75/0.5/knee0）复现
+基线逐项、knee-off 格 core 7.18%、gain0 格
+core 6.55%（bright/halo 与 after 相同）。
+SwiftShader 软件 Vulkan（非真 GPU）854x480
+after：core 6.87%、halo 6.54%、mean
+(72.1,66.9,60.8)、dark 27.62%、bright>128
+10.89%（bob 14.95%，缺口略宽如实登记）、
+max_lum 249.3（bob 254.9）。bloom/reflect
+未修没：线性阶段统计 before/after 逐字相同
+（bloom halo_px 64652 mean_added
+(0.05163,0.06750,0.06310) present、reflect
+reflected_px 39379 gain 0.75 present），byte
+halo 6.54% / bright 10.89% 仍显著 >0。
+selftest core 160->161，probe 全绿
+（core161 light46 deferred53 material82
+probe86 volume166 post171 shader69）。
+三联图 build/eevee-overshoot-welcome-3panel.png
+（before|after|bob），eevee 帧只落 build/，
+不进 preview/台账，bob traced 唯一验收。
+残余：core 面积残余 6.87% vs 4.69% 属
+light/material/probe 源面积（显示层已证
+压不动），mean G 通道 -4.5 为色相残余，
+bright>128 缺口同源；AgX/Filmic、GPU
+compositor glare/TAA 仍 loud blocked。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
