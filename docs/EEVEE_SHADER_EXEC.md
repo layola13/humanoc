@@ -254,3 +254,61 @@ traced 唯一验收。
 （ACES/AgX/Filmic、VSM、temporal/Karis、GGX
 convolve 采样预算）、约束追加独立不依赖
 Blender/PlayCanvas 与 pc 青光缺失待后修。
+
+## envAtlas convolve pdf source-mip 真执行（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：二选一选 pdf source-mip（sheen/clearcoat/
+transmission LUT 仍 blocked 登记）。此前 256
+Hammersley 样本/texel 全读源 level0：尾部样本代表
+大立体角却取一个锐 texel，glow 亮 texel 以
+firefly 形式进粗糙级，峰由采样方差而非 lobe
+积分决定。现 `envsample.rt` 自有重实现公开
+solid-angle 选级：GGX pdf（V=N，pdf_L=D/4）→
+样本立体角 1/(N·pdf)、源 texel 立体角
+4π/128²（八面体 texel 非等面积，取均值登记为
+近似）、源 lod=0.5·log2(Ωs/Ωp) clamp 0..7；
+源金字塔 128→1（dest texel 四子中心双线性
+tent 下采样、缝折叠继承、常数场精确），样本
+三线性读源。峰样本 lod 0、尾样本读模糊源级。
+envbake 自测拆 `envbake_selftest.rt` 守 1000 行
+（envbake 658 行，公开 API 不变）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先逐数复现
+selftest 87/五带/envmip 后对照）：src_lod_mean
+各级 0/0.678/2.025/2.633/3.000、src_lod_max
+0/6.003/4.046/3.223/3.000（rough1 全样本
+lod≈3 即 Ω 比 64，公式自洽）；envmip peak
+2.961/2.491→2.496/0.923→0.931/0.467→0.466/
+0.395→0.383，mean_linear 粗糙级微升（L4
+0.1971/0.2341/0.2373→0.2002/0.2375/0.2403，
+尾样本模糊源把 glow 能量摊回暗 texel 而非
+单 texel 命中/错过），五带 lum
+17.5/26.2/26.7/16.2/28.5 逐数不变（0.1 lum
+舍入内，如实登记量级小；收益为尾样本积分
+正确性与 lod 统计证据非画面数字）。selftest
+87→88（峰 lod0/尾 lod 单调/rough1 峰 lod≈3/
+金字塔形状/常数场任意 lod 精确/glow 峰随 lod
+摊降/chain lod 统计随粗糙升，固定 level0 全零
+会被抓住），probe+bloom_probe 双 exit 0
+（bloom halo_gain 0.0199、core_px 10776、
+GPU-vs-CPU mae 0.002B/max 1B 不变）。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5 复现
+证伪臂（level0 未动）；坏 ICD harness exit 3
+BLOCKED vkCreateInstance、channel 帧 mtime
+不变无假帧。残余 blocked #12：256 样本/texel
+固定（逐级预算未缩放）、八面体 texel 等面积
+近似、Extract 几何 probe 烘焙、sheen/
+clearcoat/transmission LUT、planar pass、shadow
+atlas/tilemap/VSM、bloom RGBA8/no-HDR；bob
+traced 唯一验收。
+
+同轮刷新 `docs/EEVEE_EXPERT_HELP.md` 快照基线至
+HEAD `4758b81` 及各线最新轮（线1 bloom 四次
+源衰减、线2 thin/BSSRDF、线3 mirror-ray/LTC
+cone/VSM LOD、线4 planar coverage、线5 PCSS/
+SH/SSS entry、线6 scene-linear HDR AgX/Filmic+
+Karis、线7 HiZ raymarch、线8 本轮 pdf
+source-mip），口径分开不混算，pc 青光缺失待修
+保留登记。

@@ -41,14 +41,14 @@
 // clamped CPU reference (would-clamp texels still
 // counted per level, never silent).
 //
+// Convolve samples pick a source mip by GGX pdf
+// solid angle (envsample::ggx_source_lod, trilinear
+// source pyramid), not fixed level 0.
 // Honest residuals (ledger blocked #12): capture
-// geometry placement (disc radius, floor/backdrop
-// planes, capture point = light target) is a bake
-// setup composed from frame values, NOT welcome
-// Extract geometry -- body/logo meshes are not in
-// the bake scene and no Eevee sphere-probe pass
-// runs; no split-sum BRDF LUT / multi-scatter
-// term; bloom pyramid RGBA8/no-HDR is separate.
+// geometry is a bake setup from frame values, NOT
+// Extract geometry (body/logo absent, no sphere-
+// probe pass); 256 samples/texel fixed; sheen /
+// clearcoat / transmission LUTs; bloom RGBA8.
 // bob traced remains sole acceptance; baked
 // texture and frames land in build/ only.
 
@@ -94,13 +94,13 @@ pub struct EnvBake {
     pub max_linear: f32,
 }
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn normalize(d: [f32; 3]) -> [f32; 3] {
+pub fn normalize(d: [f32; 3]) -> [f32; 3] {
     let len = dot(d, d).sqrt();
     [d[0] / len, d[1] / len, d[2] / len]
 }
@@ -345,6 +345,10 @@ pub struct EnvMipChain {
     pub max_linear: Vec<f32>,
     pub mean_linear: Vec<[f32; 3]>,
     pub clamped_texels: Vec<usize>,
+    // pdf source-lod stats per level (level 0 = 0):
+    // proof tail samples really read blurred source.
+    pub source_lod_mean: Vec<f32>,
+    pub source_lod_max: Vec<f32>,
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -374,20 +378,23 @@ fn hammersley(i: usize, n: usize) -> [f32; 2] {
 }
 
 // Convolve source: bilinear HDR sample (envsample).
-fn sample_linear(bake: &EnvBake, dir: [f32; 3]) -> [f32; 3] {
+pub fn sample_linear(bake: &EnvBake, dir: [f32; 3]) -> [f32; 3] {
     crate::envsample::sample_bilinear(&bake.linear, ENV_SIZE, dir)
 }
 
 // One prefiltered texel: GGX importance-sampled
 // split-sum first term around N (V = N), weighted
-// by NdotL, reading the linear HDR bake.
+// by NdotL; each sample reads the source pyramid
+// at its pdf solid-angle lod (envsample). Returns
+// (colour, lod sum, lod max, sample count).
 fn prefilter_texel(
     bake: &EnvBake,
+    pyr: &crate::envsample::SourcePyramid,
     n: [f32; 3],
     roughness: f32,
-) -> [f32; 3] {
+) -> ([f32; 3], f32, f32, usize) {
     if roughness <= 0.0 {
-        return sample_linear(bake, n);
+        return (sample_linear(bake, n), 0.0, 0.0, 0);
     }
     let up = if n[1].abs() < 0.999 {
         [0.0, 1.0, 0.0]
@@ -400,6 +407,10 @@ fn prefilter_texel(
     let a2 = alpha * alpha;
     let mut acc = [0.0f32; 3];
     let mut weight = 0.0f32;
+    let mut lod_sum = 0.0f32;
+    let mut lod_max = 0.0f32;
+    let mut lod_n = 0usize;
+    let max_lod = (pyr.sizes.len() - 1) as f32;
     for i in 0..PREFILTER_SAMPLES {
         let xi = hammersley(i, PREFILTER_SAMPLES);
         let phi = 6.2831855 * xi[0];
@@ -431,7 +442,18 @@ fn prefilter_texel(
         ];
         let ndl = dot(n, l);
         if ndl > 0.0 {
-            let c = sample_linear(bake, normalize(l));
+            let lod = crate::envsample::ggx_source_lod(
+                alpha, vdh, PREFILTER_SAMPLES, ENV_SIZE,
+                max_lod,
+            );
+            lod_sum += lod;
+            if lod > lod_max {
+                lod_max = lod;
+            }
+            lod_n += 1;
+            let c = crate::envsample::sample_source(
+                pyr, normalize(l), lod,
+            );
             for k in 0..3 {
                 acc[k] += c[k] * ndl;
             }
@@ -439,9 +461,12 @@ fn prefilter_texel(
         }
     }
     if weight <= 0.0 {
-        return sample_linear(bake, n);
+        return (sample_linear(bake, n), 0.0, 0.0, 0);
     }
-    [acc[0] / weight, acc[1] / weight, acc[2] / weight]
+    (
+        [acc[0] / weight, acc[1] / weight, acc[2] / weight],
+        lod_sum, lod_max, lod_n,
+    )
 }
 
 pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
@@ -453,7 +478,12 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
         max_linear: Vec::new(),
         mean_linear: Vec::new(),
         clamped_texels: Vec::new(),
+        source_lod_mean: Vec::new(),
+        source_lod_max: Vec::new(),
     };
+    let pyr = crate::envsample::build_source_pyramid(
+        &bake.linear, ENV_SIZE,
+    );
     for level in 0..MIP_LEVELS {
         let size = ENV_SIZE >> level;
         let roughness = level as f32 / 4.0;
@@ -463,6 +493,9 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
         let mut sum = [0.0f32; 3];
         let mut max_linear = 0.0f32;
         let mut clamped = 0usize;
+        let mut lod_sum = 0.0f32;
+        let mut lod_max = 0.0f32;
+        let mut lod_n = 0usize;
         for y in 0..size {
             for x in 0..size {
                 let uv = [
@@ -477,11 +510,16 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
                         bake.linear[at + 2],
                     ]
                 } else {
-                    prefilter_texel(
-                        bake,
-                        octa_decode(uv),
+                    let (c, ls, lm, ln) = prefilter_texel(
+                        bake, &pyr, octa_decode(uv),
                         roughness,
-                    )
+                    );
+                    lod_sum += ls;
+                    if lm > lod_max {
+                        lod_max = lm;
+                    }
+                    lod_n += ln;
+                    c
                 };
                 let mut texel_clamped = false;
                 for k in 0..3 {
@@ -523,6 +561,12 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
             sum[2] / texels,
         ]);
         chain.clamped_texels.push(clamped);
+        chain.source_lod_mean.push(if lod_n > 0 {
+            lod_sum / lod_n as f32
+        } else {
+            0.0
+        });
+        chain.source_lod_max.push(lod_max);
     }
     chain
 }
@@ -609,379 +653,6 @@ pub fn sample_mip_hdr(
     out
 }
 
-fn near(a: f32, b: f32, tol: f32) -> bool {
-    (a - b).abs() <= tol
-}
-
 pub fn selftest() -> Result<usize, &'static str> {
-    let mut n = 0usize;
-    let bake = bake_env_atlas();
-
-    // Shape + determinism: same bake, same bytes.
-    let again = bake_env_atlas();
-    if bake.rgba.len() != ENV_SIZE * ENV_SIZE * 4
-        || bake.texels != ENV_SIZE * ENV_SIZE
-        || again.rgba != bake.rgba
-    {
-        return Err("envbake shape/determinism");
-    }
-    n += 1;
-
-    // Hit accounting: every subsample ray classified,
-    // all four kinds present, glow discs are a small
-    // solid angle (not a gradient wash).
-    let total = bake.texels * SUBSAMPLES * SUBSAMPLES;
-    let counted = bake.glow_subsamples
-        + bake.floor_subsamples
-        + bake.backdrop_subsamples
-        + bake.world_subsamples;
-    if counted != total
-        || bake.glow_subsamples == 0
-        || bake.glow_subsamples * 4 >= total
-        || bake.floor_subsamples == 0
-        || bake.backdrop_subsamples == 0
-        || bake.world_subsamples == 0
-    {
-        return Err("envbake hit accounting");
-    }
-    n += 1;
-
-    // Glow directions: linear bake ray has the right
-    // hue (left cool g>r, right warm r>g) -- discs
-    // sit where the spots are, not painted by
-    // azimuth like the analytic gradient. The RGBA8
-    // sample saturates (x3 emission clamps, hue lost
-    // in LDR -- the counted HDR residual below).
-    let (left_lin, left_hit) = bake_ray(normalize(
-        sub(LIGHT_POS[0], CAPTURE_POS),
-    ));
-    let (right_lin, right_hit) = bake_ray(normalize(
-        sub(LIGHT_POS[1], CAPTURE_POS),
-    ));
-    let left = sample_baked(
-        &bake.rgba[..],
-        normalize(sub(LIGHT_POS[0], CAPTURE_POS)),
-    );
-    let right = sample_baked(
-        &bake.rgba[..],
-        normalize(sub(LIGHT_POS[1], CAPTURE_POS)),
-    );
-    if left_hit != BakeHit::Glow(0)
-        || right_hit != BakeHit::Glow(1)
-        || !(left_lin[1] > left_lin[0] && left_lin[1] > 2.0)
-        || !(right_lin[0] > right_lin[1]
-            && right_lin[0] > 2.0)
-        || !(left[1] > 0.9 && right[0] > 0.9)
-    {
-        return Err("envbake glow hue/brightness");
-    }
-    n += 1;
-
-    // Down = lit floor (dark), back = backdrop
-    // background, up = world background: three
-    // distinct scene regions, floor darkest.
-    let down = sample_baked(&bake.rgba[..], [0.0, -1.0, 0.0]);
-    let back = sample_baked(&bake.rgba[..], [0.0, 0.0, -1.0]);
-    let up = sample_baked(&bake.rgba[..], [0.0, 1.0, 0.0]);
-    if !(down[1] < back[1] - 0.03)
-        || !near(back[0], BACKGROUND[0], 0.01)
-        || !near(back[1], BACKGROUND[1], 0.01)
-        || !near(up[1], BACKGROUND[1], 0.01)
-    {
-        return Err("envbake floor/backdrop/world");
-    }
-    n += 1;
-
-    // HDR clamp is real and counted: glow emission
-    // x3 exceeds RGBA8, clamped texels exist but are
-    // a minority, linear max near the x3 emission.
-    if bake.clamped_texels == 0
-        || bake.clamped_texels * 4 >= bake.texels
-        || !(bake.max_linear > 2.0 && bake.max_linear < 3.5)
-    {
-        return Err("envbake hdr clamp accounting");
-    }
-    n += 1;
-
-    // Subsample integration leaves partial texels at
-    // disc edges (anti-aliased bake, not a hard mask):
-    // some texels sit strictly between background and
-    // saturated glow.
-    let mut partial = 0usize;
-    let mut i = 0usize;
-    while i < bake.texels {
-        let lum = (bake.rgba[i * 4] as f32
-            + bake.rgba[i * 4 + 1] as f32
-            + bake.rgba[i * 4 + 2] as f32)
-            / (3.0 * 255.0);
-        if lum > 0.30 && lum < 0.90 {
-            partial += 1;
-        }
-        i += 1;
-    }
-    if partial == 0 {
-        return Err("envbake disc edge partial texels");
-    }
-    n += 1;
-
-    // Baked != analytic generated gradient: mean
-    // absolute byte difference is large and the baked
-    // atlas is darker on average (scene background,
-    // not a bright sky wash). The gradient is a
-    // comparison reference only, never uploaded.
-    let analytic = env_atlas_rgba();
-    let mut diff = 0.0f32;
-    let mut analytic_sum = 0.0f32;
-    let mut j = 0usize;
-    while j < bake.texels {
-        for k in 0..3 {
-            let b = bake.rgba[j * 4 + k] as f32 / 255.0;
-            let a = analytic[j * 4 + k] as f32 / 255.0;
-            diff += (b - a).abs();
-            analytic_sum += a;
-        }
-        j += 1;
-    }
-    let mean_diff = diff / (bake.texels * 3) as f32;
-    let analytic_mean =
-        analytic_sum / (bake.texels * 3) as f32;
-    let baked_mean =
-        (bake.mean_rgb[0] + bake.mean_rgb[1] + bake.mean_rgb[2])
-            / 3.0;
-    if !(mean_diff > 0.05 && baked_mean < analytic_mean) {
-        return Err("envbake differs from generated gradient");
-    }
-    n += 1;
-
-    // Strict-gate tie: the floor row with only the
-    // env channel lowers through hb_pc_spirv with
-    // exactly the envAtlas sampler (set 0 binding 1,
-    // used) that this baked texture binds to, plus
-    // the split-sum brdfLut sampler (binding 4).
-    let lowered = lower_frame_fragment(
-        &FRAME_ROWS[0],
-        FrameFeatures {
-            shadow: false,
-            env_atlas: true,
-            planar: false,
-        },
-    )
-    .map_err(|_| "envbake env fragment lower")?;
-    if lowered.sampler_infos.len() != 2
-        || lowered.sampler_infos[0].name != "envAtlas"
-        || lowered.sampler_infos[0].set != 0
-        || lowered.sampler_infos[0].binding != 1
-        || !lowered.sampler_infos[0].used
-        || lowered.sampler_infos[1].name != "brdfLut"
-        || lowered.sampler_infos[1].binding != 4
-        || !lowered.sampler_infos[1].used
-        || lowered.words.is_empty()
-    {
-        return Err("envbake sampler binding gate");
-    }
-    n += 1;
-
-    // GGX prefilter shape: 5 levels halving from the
-    // bake, level 0 byte-identical to the sharp bake
-    // (lod 0 unchanged), concatenated upload size is
-    // the level sum, linear source retained.
-    let chain = prefilter_ggx(&bake);
-    if chain.sizes != [128, 64, 32, 16, 8]
-        || chain.levels[0] != bake.rgba
-        || bake.linear.len() != bake.texels * 3
-        || mip_chain_bytes(&chain).len()
-            != (16384 + 4096 + 1024 + 256 + 64) * 4
-    {
-        return Err("envbake ggx mip shape");
-    }
-    n += 1;
-
-    // Determinism: same bake, same convolved bytes.
-    if prefilter_ggx(&bake).levels != chain.levels {
-        return Err("envbake ggx determinism");
-    }
-    n += 1;
-
-    // Convolve peak falls monotonically with
-    // roughness (glow energy spreads, not copied):
-    // every level peak below the previous, roughest
-    // well under the x3 sharp peak, clamp count
-    // shrinks as HDR peak leaves RGBA8 saturation.
-    let mut peak_ok = chain.max_linear[0] > 2.0
-        && chain.max_linear[4] < chain.max_linear[0] * 0.6;
-    for level in 1..MIP_LEVELS {
-        peak_ok = peak_ok
-            && chain.max_linear[level]
-                < chain.max_linear[level - 1]
-            && chain.clamped_texels[level]
-                <= chain.clamped_texels[level - 1];
-    }
-    if !peak_ok {
-        return Err("envbake ggx peak spread");
-    }
-    n += 1;
-
-    // Contrast: level 1 std rises above level 0
-    // (HDR glow spreads out of RGBA8 clamp into
-    // more bright texels -- measured 0.155->0.180),
-    // then strictly falls every level as blur wins
-    // (0.148/0.100/0.084), roughest under 60% of
-    // sharp. Wrong roughness order breaks this.
-    let mut stds: Vec<f32> = Vec::new();
-    for level in 0..MIP_LEVELS {
-        let bytes = &chain.levels[level];
-        let texels = chain.sizes[level] * chain.sizes[level];
-        let mut mean = 0.0f32;
-        for i in 0..texels {
-            mean += (bytes[i * 4] as f32
-                + bytes[i * 4 + 1] as f32
-                + bytes[i * 4 + 2] as f32)
-                / (3.0 * 255.0);
-        }
-        mean /= texels as f32;
-        let mut var = 0.0f32;
-        for i in 0..texels {
-            let lum = (bytes[i * 4] as f32
-                + bytes[i * 4 + 1] as f32
-                + bytes[i * 4 + 2] as f32)
-                / (3.0 * 255.0);
-            var += (lum - mean) * (lum - mean);
-        }
-        stds.push((var / texels as f32).sqrt());
-    }
-    if !(stds[1] > stds[0]
-        && stds[2] < stds[1]
-        && stds[3] < stds[2]
-        && stds[4] < stds[3]
-        && stds[4] < stds[0] * 0.6)
-    {
-        return Err("envbake ggx contrast fall");
-    }
-    n += 1;
-
-    // Energy roughly preserved, not invented: each
-    // level linear mean stays within 30% of level 0
-    // (octahedral texels are not equal solid angle,
-    // so exact preservation is not claimed).
-    let base_mean = (chain.mean_linear[0][0]
-        + chain.mean_linear[0][1]
-        + chain.mean_linear[0][2])
-        / 3.0;
-    let mut energy_ok = base_mean > 0.0;
-    for level in 1..MIP_LEVELS {
-        let m = (chain.mean_linear[level][0]
-            + chain.mean_linear[level][1]
-            + chain.mean_linear[level][2])
-            / 3.0;
-        energy_ok = energy_ok
-            && m > base_mean * 0.7
-            && m < base_mean * 1.3;
-    }
-    if !energy_ok {
-        return Err("envbake ggx energy");
-    }
-    n += 1;
-
-    // Lod mapping (CPU mirror of textureLod rough*4):
-    // roughness 0 = sharp bake sample, roughness 1
-    // dims the glow direction and lifts the dark
-    // floor direction (spread both ways), roughness
-    // past 1 clamps to the roughest level. Swapped
-    // roughness would invert both inequalities.
-    let glow_dir =
-        normalize(sub(LIGHT_POS[1], CAPTURE_POS));
-    let sharp = sample_mip(&chain, glow_dir, 0.0);
-    let rough = sample_mip(&chain, glow_dir, 1.0);
-    let over = sample_mip(&chain, glow_dir, 2.0);
-    let baked_glow = sample_baked(&bake.rgba[..], glow_dir);
-    let floor_sharp =
-        sample_mip(&chain, [0.0, -1.0, 0.0], 0.0);
-    let floor_rough =
-        sample_mip(&chain, [0.0, -1.0, 0.0], 1.0);
-    if !near(sharp[0], baked_glow[0], 0.01)
-        || !(rough[0] < sharp[0] - 0.05)
-        || !near(over[0], rough[0], 0.001)
-        || !(floor_rough[1] > floor_sharp[1] + 0.01)
-    {
-        return Err("envbake ggx lod mapping");
-    }
-    n += 1;
-
-    // f16 codec known values + round-to-nearest-even
-    // tie + subnormal + inf/nan (negative probe:
-    // truncation or flush-to-zero breaks these).
-    if f32_to_f16_bits(0.0) != 0x0000
-        || f32_to_f16_bits(1.0) != 0x3c00
-        || f32_to_f16_bits(-2.0) != 0xc000
-        || f32_to_f16_bits(65504.0) != 0x7bff
-        || f32_to_f16_bits(1.00048828125) != 0x3c00
-        || f32_to_f16_bits(5.9604645e-8) != 0x0001
-        || f32_to_f16_bits(f32::INFINITY) != 0x7c00
-        || !f16_bits_to_f32(0x7e00).is_nan()
-        || !near(f16_bits_to_f32(0x0001), 5.9604645e-8, 1e-12)
-        || !near(
-            f16_bits_to_f32(f32_to_f16_bits(2.961)),
-            2.961,
-            0.002,
-        )
-    {
-        return Err("envbake f16 codec");
-    }
-    n += 1;
-
-    // RGBA16F storage keeps the HDR peak the RGBA8
-    // reference clamps: stored max tracks linear max
-    // per level (level 0/1 > 2), upload is exactly
-    // 8B/texel, deterministic.
-    let mut hdr_ok = mip_chain_bytes_f16(&chain).len()
-        == (16384 + 4096 + 1024 + 256 + 64) * 8
-        && prefilter_ggx(&bake).levels_f16 == chain.levels_f16;
-    for level in 0..MIP_LEVELS {
-        hdr_ok = hdr_ok
-            && near(
-                chain.max_stored[level],
-                chain.max_linear[level],
-                chain.max_linear[level] * 0.001 + 0.001,
-            );
-    }
-    if !hdr_ok || !(chain.max_stored[0] > 2.0) {
-        return Err("envbake rgba16f hdr storage");
-    }
-    n += 1;
-
-    // HDR sample mirror: glow direction exceeds 1
-    // (RGBA8 mirror saturates at 1), hue preserved
-    // (right warm r>g), roughness spreads peak down
-    // but level-1 lod still HDR.
-    let hdr_sharp = sample_mip_hdr(&chain, glow_dir, 0.0);
-    let hdr_mid = sample_mip_hdr(&chain, glow_dir, 0.25);
-    if !(hdr_sharp[0] > 1.5 && hdr_sharp[0] > hdr_sharp[1])
-        || !(sharp[0] <= 1.0)
-        || !(hdr_mid[0] < hdr_sharp[0] && hdr_mid[0] > 1.0)
-    {
-        return Err("envbake rgba16f hdr sample");
-    }
-    n += 1;
-
-    // Bilinear convolve source (envsample): constant
-    // bake prefilters to the constant at every level
-    // (weights sum 1, seam folding included; tol is
-    // f32 accumulation over texels), sampling is
-    // continuous across texel borders (nearest snapped).
-    let mut flat = bake.clone();
-    for i in 0..flat.linear.len() { flat.linear[i] = 0.7; }
-    let flat_chain = prefilter_ggx(&flat);
-    let mut bilin_ok = near(sample_linear(&flat, [0.3, 0.35, -0.9])[0], 0.7, 1e-5);
-    for level in 0..MIP_LEVELS { for k in 0..3 {
-        bilin_ok = bilin_ok && near(flat_chain.mean_linear[level][k], 0.7, 0.002);
-    } }
-    let d = |a: f32| normalize([a, 0.35, -0.9]);
-    let step = (sample_linear(&bake, d(0.3001))[0] - sample_linear(&bake, d(0.2999))[0]).abs();
-    let wide = (sample_linear(&bake, d(0.31))[0] - sample_linear(&bake, d(0.29))[0]).abs();
-    if !bilin_ok || !(step < wide * 0.2 + 0.001) {
-        return Err("envbake ggx bilinear source");
-    }
-    n += 1;
-
-    Ok(n)
+    crate::envbake_selftest::selftest()
 }

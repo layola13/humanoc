@@ -56,8 +56,16 @@
   同轮交付 docs/EEVEE_EXPERT_HELP.md 专家求助
   需求说明（背景/实测/难点/负结果/Q1–Q18/
   约束/验收判据，数据以仓内 docs 与 git log
-  为准）。语义抄入仍 0，未抄 0 ≠
-  抄完。本线 bloom 已从
+  为准）。后续轮：convolve 源双线性八面体采样
+  （envsample，selftest 87）；本轮 pdf
+  source-mip 真执行（GGX pdf solid-angle 选源
+  lod 0..7、源金字塔 128→1 三线性读源，
+  src_lod_mean 0/0.678/2.025/2.633/3.000，
+  envmip peak L4 0.395→0.383、五带逐数不变，
+  selftest 88，HB_ENV_MAX_LOD=0 证伪臂 +
+  坏 ICD exit 3；见 EEVEE_SHADER_EXEC 末节），
+  专家文档快照刷新至 HEAD `4758b81`。语义抄入
+  仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
   10 draw，合成 welcome 向量场景、非场景 pass
@@ -275,7 +283,10 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     would-clamp 483/145/0/0/0 降为计数参考）；
     再出清一项：split-sum BRDF LUT（自有 GGX
     积分表、RGBA16F 绑定 4、env 项 F0*A+B，
-    见「BRDF LUT」节）。
+    见「BRDF LUT」节）；再出清一项：convolve
+    pdf source-mip（solid-angle 选源 lod +
+    源金字塔三线性，256 样本/texel 固定与
+    八面体等面积近似登记残余）。
     仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
