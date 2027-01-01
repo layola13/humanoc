@@ -375,9 +375,11 @@ pub fn stats_and_write(
     // Net-delta semantics: planar net stays positive
     // (mirror brighter than the Fresnel share it
     // replaces, but far below the gross +0.0340);
-    // env net mean is negative on welcome (scaled
-    // true IBL replaces a brighter hemisphere
-    // placeholder -- the removed double-count).
+    // env net mean turned positive after
+    // ENV_HEMI_REPLACE=0.80 (full replacement
+    // measured -0.0024 layer / -0.0006 frame linear:
+    // scaled studio-atlas IBL dimmer than the
+    // placeholder, atlas has no scene bounce).
     // Both layers must really vary both ways.
     check(
         planar_px > 1000 && planar_mean > 0.0005 && planar_min < 0.0,
@@ -388,10 +390,11 @@ pub fn stats_and_write(
         ),
     );
     check(
-        env_px > 1000 && env_mean < -0.0005 && env_min < 0.0,
+        env_px > 1000 && env_mean > 0.0005 && env_min < 0.0,
         format!(
             "env net-delta layer px={} mean_lum={:.6} min={:.4} \
-             (envAtlas IBL minus hemisphere placeholder)",
+             (envAtlas IBL minus ENV_HEMI_REPLACE share of \
+             hemisphere placeholder)",
             env_px, env_mean, env_min
         ),
     );
@@ -461,14 +464,16 @@ pub fn stats_and_write(
         mirror_mean > 0.01,
         format!("mirror combined mean_lum {:.4}", mirror_mean),
     );
-    // Factorial ordering under net-delta semantics:
-    // planar/bloom add, env subtracts its removed
-    // double-count, all = both + bloom and sits
-    // below planar+bloom by exactly the env delta.
+    // Factorial ordering after overshoot
+    // convergence: all three slots contribute
+    // positive linear delta (env turned positive by
+    // ENV_HEMI_REPLACE, planar/bloom scaled but
+    // nonzero), every superset cell above its
+    // subsets, all the brightest cell.
     check(
-        fmean[1] > fmean[0] && fmean[2] < fmean[0] && fmean[4] > fmean[0]
-            && fmean[3] < fmean[1] && fmean[3] > fmean[2]
-            && fmean[7] > fmean[3] && fmean[7] < fmean[5]
+        fmean[1] > fmean[0] && fmean[2] > fmean[0] && fmean[4] > fmean[0]
+            && fmean[3] > fmean[1] && fmean[3] > fmean[2]
+            && fmean[7] > fmean[3] && fmean[7] > fmean[5]
             && fmean[7] > fmean[6],
         format!(
             "factorial ordering none={:.4} planar={:.4} env={:.4} \
@@ -550,6 +555,27 @@ pub fn stats_and_write(
         factorial_bytes.push(bytes);
         fi += 1;
     }
+    // Overshoot-convergence contract: each slot's
+    // single-slot byte contribution stays clearly
+    // positive after normalization (no slot zeroed
+    // to converge), and all sits above every
+    // two-slot cell.
+    check(
+        factorial_byte[1] - factorial_byte[0] > 0.2
+            && factorial_byte[2] - factorial_byte[0] > 0.2
+            && factorial_byte[4] - factorial_byte[0] > 0.2
+            && factorial_byte[7] > factorial_byte[3]
+            && factorial_byte[7] > factorial_byte[5]
+            && factorial_byte[7] > factorial_byte[6],
+        format!(
+            "slot byte contributions planar={:+.2} env={:+.2} \
+             bloom={:+.2} all={:.2} (must stay >0)",
+            factorial_byte[1] - factorial_byte[0],
+            factorial_byte[2] - factorial_byte[0],
+            factorial_byte[4] - factorial_byte[0],
+            factorial_byte[7]
+        ),
+    );
 
     // Evidence images (build/eevee-deferred-welcome*).
     std::fs::create_dir_all(out_dir)
@@ -644,6 +670,7 @@ pub fn stats_and_write(
         "bob traced: not supplied (pass welcome bob PPM path); \
          no side-by-side numbers claimed",
     );
+    let mut bob_mean = 0.0f32;
     if let Some(path) = bob_ppm {
         let (bw, bh, bob_bytes) = read_ppm(path)?;
         if bw != w || bh != h {
@@ -653,6 +680,22 @@ pub fn stats_and_write(
             ));
         }
         let bob_byte = byte_stats(&bob_bytes[..], npix);
+        bob_mean = bob_byte.mean_lum;
+        // Converged band vs bob traced: all-cell byte
+        // mean within +/-8% (was +14.0% pre-normali-
+        // zation; the band also rejects dark collapse
+        // from over-cutting gains).
+        check(
+            factorial_byte[7] < bob_mean * 1.08
+                && factorial_byte[7] > bob_mean * 0.92,
+            format!(
+                "all byte {:.2} vs bob traced {:.2} ({:+.1}%) \
+                 outside converged +/-8% band",
+                factorial_byte[7],
+                bob_mean,
+                100.0 * (factorial_byte[7] - bob_mean) / bob_mean.max(1.0)
+            ),
+        );
         // Side-by-side: deferred main color (left) | bob traced.
         let mut side: Vec<u8> = format!("P6\n{} {}\n255\n", w * 2, h).into_bytes();
         let mut y = 0usize;
@@ -692,16 +735,153 @@ pub fn stats_and_write(
         );
     }
 
+    // Gain sweep (overshoot-convergence evidence):
+    // CPU byte-mean over the layer readbacks for
+    // candidate (planar_gain, bloom_gain,
+    // composite_gain) triples at the shipped env
+    // layer, step-3 subsample, exact tone_byte.
+    // The shipped triple is one grid cell and must
+    // reproduce the GPU all-cell byte mean within
+    // subsample tolerance. Rejected cells stay in
+    // the report: pg=1/cg=1 is the pre-round
+    // overshoot, deep cuts collapse below bob.
+    let pg_grid = [1.0f32, 0.7, 0.55, 0.45, 0.35, 0.25];
+    let bg_grid = [1.0f32, 0.8];
+    let cg_grid = [1.0f32, 0.92, 0.85, 0.82, 0.78];
+    let nvar = pg_grid.len() * bg_grid.len() * cg_grid.len();
+    let mut sweep_sum = vec![0.0f32; nvar];
+    let mut sweep_n = 0usize;
+    let mut sy = 0usize;
+    while sy < h {
+        let mut sx = 0usize;
+        while sx < w {
+            let idx = sy * w + sx;
+            let comb = gpu_combined[idx];
+            let pl = gpu_planar[idx];
+            let ev = gpu_env[idx];
+            let bl = gpu_bloom[idx];
+            let mut vi = 0usize;
+            let mut pi = 0usize;
+            while pi < pg_grid.len() {
+                let mut bi = 0usize;
+                while bi < bg_grid.len() {
+                    // Pre-gain main color channels.
+                    let mut pre = [0.0f32; 3];
+                    let mut c = 0usize;
+                    while c < 3 {
+                        pre[c] = comb[c]
+                            + pg_grid[pi] * composite::PLANAR_WEIGHT * pl[c]
+                            + composite::ENV_WEIGHT * ev[c]
+                            + bg_grid[bi] * composite::BLOOM_WEIGHT * bl[c];
+                        c += 1;
+                    }
+                    let mut ci = 0usize;
+                    while ci < cg_grid.len() {
+                        let g = cg_grid[ci];
+                        sweep_sum[vi] += 0.2126 * tone_byte(g * pre[0]) as f32
+                            + 0.7152 * tone_byte(g * pre[1]) as f32
+                            + 0.0722 * tone_byte(g * pre[2]) as f32;
+                        vi += 1;
+                        ci += 1;
+                    }
+                    bi += 1;
+                }
+                pi += 1;
+            }
+            sweep_n += 1;
+            sx += 3;
+        }
+        sy += 3;
+    }
+    let sweep_cell = |pi: usize, bi: usize, ci: usize| -> f32 {
+        sweep_sum[(pi * bg_grid.len() + bi) * cg_grid.len() + ci]
+            / sweep_n.max(1) as f32
+    };
+    // Locate shipped triple in the grid (loud if the
+    // constants drift off-grid: sweep must contain
+    // the shipped cell as evidence).
+    let mut ship = (usize::MAX, usize::MAX, usize::MAX);
+    let mut pi = 0usize;
+    while pi < pg_grid.len() {
+        if (pg_grid[pi] - composite::PLANAR_GAIN).abs() < 1e-6 {
+            ship.0 = pi;
+        }
+        pi += 1;
+    }
+    let mut ci = 0usize;
+    while ci < cg_grid.len() {
+        if (cg_grid[ci] - composite::COMPOSITE_GAIN).abs() < 1e-6 {
+            ship.2 = ci;
+        }
+        ci += 1;
+    }
+    ship.1 = 0; // bloom gain 1.0 shipped
+    check(
+        ship.0 != usize::MAX && ship.2 != usize::MAX,
+        format!(
+            "shipped gains pg={} cg={} off sweep grid",
+            composite::PLANAR_GAIN,
+            composite::COMPOSITE_GAIN
+        ),
+    );
+    let mut sweep_report = String::from(
+        "gain sweep byte mean (step3 subsample, env layer as shipped; \
+         rows planar_gain, cols composite_gain, bloom_gain=1.0):",
+    );
+    if ship.0 != usize::MAX && ship.2 != usize::MAX {
+        let shipped = sweep_cell(ship.0, ship.1, ship.2);
+        check(
+            (shipped - factorial_byte[7]).abs() < 0.35,
+            format!(
+                "sweep shipped cell {:.2} vs GPU all byte {:.2}",
+                shipped, factorial_byte[7]
+            ),
+        );
+        let mut pi = 0usize;
+        while pi < pg_grid.len() {
+            sweep_report.push_str(&format!(
+                "\n  pg={:.2}: cg1.00={:.2} cg0.92={:.2} cg0.85={:.2} \
+                 cg0.82={:.2} cg0.78={:.2}",
+                pg_grid[pi],
+                sweep_cell(pi, 0, 0),
+                sweep_cell(pi, 0, 1),
+                sweep_cell(pi, 0, 2),
+                sweep_cell(pi, 0, 3),
+                sweep_cell(pi, 0, 4),
+            ));
+            pi += 1;
+        }
+        sweep_report.push_str(&format!(
+            "\n  shipped pg={:.2} bg=1.00 cg={:.2} sweep={:.2} \
+             (GPU all={:.2}); bloom_gain0.80 at shipped pg/cg={:.2} \
+             (rejected: bright-core cut for small byte gain); \
+             pre-round pg=1.00 cg=1.00 cell={:.2} at shipped env layer",
+            composite::PLANAR_GAIN,
+            composite::COMPOSITE_GAIN,
+            shipped,
+            factorial_byte[7],
+            sweep_cell(ship.0, 1, ship.2),
+            sweep_cell(0, 0, 0),
+        ));
+        if bob_mean > 0.0 {
+            sweep_report.push_str(&format!(
+                "; bob traced byte={:.2}",
+                bob_mean
+            ));
+        }
+    }
+
     let report = format!(
         "eevee-deferred-welcome device={} {}x{} parts={} tris={} mirror_tris={} yaw={:.0} {} plan={}\n\
          coverage header={:.4} ({}/{}) bad_header={} emissive_px={}\n\
          combine mean_lum_linear={:.4} dominance=[{:.3},{:.3},{:.3}]\n\
          mirror combined mean_lum_linear={:.4}\n\
-         planar net-delta layer (binding1 w={:.2}, \
+         planar net-delta layer (binding1 w={:.2} \
+         =1.0*planar_gain{:.2}, \
          mask*F*(mirrored-combined)): px(|lum|>0.001)={} ({:.4}) \
          mean_lum_linear={:.6} max_lum={:.4} min_lum={:.4}\n\
          env net-delta layer (binding2 w={:.2}, \
-         gross_ibl-hemi/0.25): px(|lum|>0.001)={} ({:.4}) \
+         gross_ibl-{:.2}*hemi/0.25): px(|lum|>0.001)={} ({:.4}) \
          mean_lum_linear={:.6} max_lum={:.4} min_lum={:.4}\n\
          bloom bright (threshold={:.2} knee={:.2} rolloff={:.2}): \
          px(lum>0.001)={} ({:.4}) mean_lum_linear={:.6}\n\
@@ -724,7 +904,8 @@ pub fn stats_and_write(
          bloom=[{:.1},{:.1},{:.1}] all=[{:.1},{:.1},{:.1}]\n\
          composite reconstruction max_diff none={:.6} planar={:.6} \
          env={:.6} both={:.6} bloom={:.6} planar+bloom={:.6} \
-         env+bloom={:.6} all={:.6} (CPU combined+w*layer vs GPU)\n\
+         env+bloom={:.6} all={:.6} (CPU gain*(combined+w*layer) vs GPU)\n\
+         {}\n\
          composite primary({}) main-color mean_lum_linear={:.4} \
          max_lum={:.4} distinct_colors={}\n\
          {}\n\
@@ -738,10 +919,11 @@ pub fn stats_and_write(
         coverage, covered, npix, bad_header, emissive_px,
         combine_lum_sum / npix as f32, dom[0], dom[1], dom[2],
         mirror_mean,
-        composite::PLANAR_WEIGHT, planar_px,
+        composite::PLANAR_WEIGHT * composite::PLANAR_GAIN,
+        composite::PLANAR_GAIN, planar_px,
         planar_px as f32 / npix as f32, planar_mean, planar_max,
         planar_min,
-        composite::ENV_WEIGHT, env_px,
+        composite::ENV_WEIGHT, composite::ENV_HEMI_REPLACE, env_px,
         env_px as f32 / npix as f32, env_mean, env_max, env_min,
         composite::BLOOM_THRESHOLD, composite::BLOOM_KNEE,
         composite::BLOOM_HIGHLIGHT_ROLLOFF, bright_px,
@@ -750,11 +932,14 @@ pub fn stats_and_write(
         bloom_px as f32 / npix as f32, bloom_px01, bloom_px05,
         bloom_mean, bloom_max,
         level_mean[0], level_max[0], lw[0],
-        composite::BLOOM_WEIGHT * lw[0] * level_mean[0],
+        composite::COMPOSITE_GAIN * composite::BLOOM_WEIGHT * lw[0]
+            * level_mean[0],
         level_mean[1], level_max[1], lw[1],
-        composite::BLOOM_WEIGHT * lw[1] * level_mean[1],
+        composite::COMPOSITE_GAIN * composite::BLOOM_WEIGHT * lw[1]
+            * level_mean[1],
         level_mean[2], level_max[2], lw[2],
-        composite::BLOOM_WEIGHT * lw[2] * level_mean[2],
+        composite::COMPOSITE_GAIN * composite::BLOOM_WEIGHT * lw[2]
+            * level_mean[2],
         mix_expect, bloom_mean,
         fmean[0], fmean[1], fmean[1] - fmean[0],
         fmean[2], fmean[2] - fmean[0],
@@ -776,6 +961,7 @@ pub fn stats_and_write(
         factorial_rgb[7][0], factorial_rgb[7][1], factorial_rgb[7][2],
         recon_max[0], recon_max[1], recon_max[2], recon_max[3],
         recon_max[4], recon_max[5], recon_max[6], recon_max[7],
+        sweep_report,
         plan.label(), mean_lum, max_lum, seen.len(),
         composite::slot_status(),
         hiz::HIZ_MIP_COUNT, front2, occlusion_ok, hiz6_max,
