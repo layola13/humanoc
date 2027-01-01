@@ -1,0 +1,530 @@
+// Thin glass + BSSRDF true evaluation (eevee
+// branch, material line). GPL red line: no Eevee
+// shader code copied; every formula is a published
+// model reimplemented from the literature:
+//   exact dielectric Fresnel   unpolarised
+//     Rs/Rp average, total internal reflection
+//     when sin^2(theta_t) >= 1 (the Schlick form
+//     in bxdf.rt never reaches 1 before grazing,
+//     so a BTDF built on it leaks transmission
+//     past the critical angle; ggx_btdf now uses
+//     this exact form at the microfacet)
+//   thin glass slab            two parallel
+//     interfaces, zero thickness: exit direction
+//     equals incident direction (no lateral
+//     displacement, no bend), incoherent multiple
+//     internal reflections sum to
+//     T = (1-F)^2 / (1-F^2) = (1-F)/(1+F),
+//     R = F + (1-F)^2 F / (1-F^2) = 2F/(1+F),
+//     R + T = 1 exactly. Roughness spreads the
+//     transmitted lobe around the straight-through
+//     direction with a GGX-shaped kernel D(cos dev)
+//     normalised by 1/NoV so the transmitted
+//     directional albedo lands at T (selftest
+//     integrates it, normal and oblique view).
+//     The thin-glass closure carries roughness
+//     only (closure.rt data.x), so the slab IOR
+//     is the declared dielectric default 1.5,
+//     same convention as clearcoat in bxdf.rt;
+//     an explicit ior in the params overrides it.
+//   BSSRDF diffusion profile   Burley normalized
+//     diffusion shape (two exponentials, scale
+//     ratio 3), renormalised here from first
+//     principles: R(r) = A / (20 pi d^2) *
+//     (exp(-r/d) + exp(-r/(3d))) integrates over
+//     the plane to exactly the albedo A
+//     (integral of r*exp(-r/d) is d^2, of
+//     r*exp(-r/(3d)) is 9d^2). The profile scale
+//     d = radius / 5.6 makes the mean diffusion
+//     distance E[r] = 5.6 d equal the declared
+//     subsurface radius exactly (selftest pins
+//     both the plane integral and the mean).
+//     Per-channel radius: red diffuses widest in
+//     skin-like media, the profile keeps that.
+//   BSSRDF gather              outgoing radiance
+//     (1/pi) * sum_i R(r_i) E_i A_i over caller
+//     samples (distance, area, irradiance); under
+//     uniform irradiance over a disk it reduces
+//     to albedo * E / pi * CDF(disk radius),
+//     pinned against the analytic CDF. The
+//     pointwise eval_closure face returns that
+//     uniform-field reduction albedo/pi, labelled
+//     as such: a BSSRDF is spatial, and the
+//     non-uniform term is this gather, not a
+//     BRDF value. Screen-space gather execution
+//     over a scene G-buffer is the volume line's
+//     face; multi-layer refraction stays blocked.
+// bob traced remains sole acceptance; nothing here
+// enters preview/ledger.
+
+use crate::bxdf::{dot, ggx_d, saturate, Rgb, Vec3, PI};
+use crate::error::{expect, EeveeMaterialResult};
+
+/// Declared thin-glass slab IOR (closure data
+/// carries roughness only).
+pub const THIN_GLASS_IOR: f32 = 1.5;
+
+/// Exact unpolarised dielectric Fresnel reflectance
+/// for incidence cosine `cos_i` from medium
+/// `eta_i` into `eta_o`. Endpoints exact: normal
+/// incidence ((eta_i-eta_o)/(eta_i+eta_o))^2,
+/// grazing 1, and 1 throughout total internal
+/// reflection (eta_i > eta_o past the critical
+/// angle) -- the case Schlick leaks.
+pub fn fresnel_exact(cos_i: f32, eta_i: f32, eta_o: f32) -> f32 {
+    if eta_i <= 0.0 || eta_o <= 0.0 {
+        return 1.0;
+    }
+    let c = saturate(cos_i);
+    let ratio = eta_i / eta_o;
+    let sin2_t = ratio * ratio * (1.0 - c * c);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (eta_i * c - eta_o * cos_t)
+        / (eta_i * c + eta_o * cos_t);
+    let rp = (eta_i * cos_t - eta_o * c)
+        / (eta_i * cos_t + eta_o * c);
+    saturate(0.5 * (rs * rs + rp * rp))
+}
+
+/// Single-interface Fresnel of the thin slab from
+/// the air side at view cosine `cos_v`.
+pub fn thin_slab_fresnel(cos_v: f32, ior: f32) -> f32 {
+    fresnel_exact(cos_v, 1.0, ior)
+}
+
+/// Thin-slab transmittance with incoherent
+/// multiple internal reflections: (1-F)/(1+F).
+/// Centre (IOR 1.5): 0.96/1.04 = 0.923077, below
+/// the single-interface 0.96 -- the second
+/// interface is not free.
+pub fn thin_slab_transmittance(cos_v: f32, ior: f32) -> f32 {
+    let f = thin_slab_fresnel(cos_v, ior);
+    (1.0 - f) / (1.0 + f)
+}
+
+/// Thin-slab reflectance 2F/(1+F); R + T = 1.
+pub fn thin_slab_reflectance(cos_v: f32, ior: f32) -> f32 {
+    let f = thin_slab_fresnel(cos_v, ior);
+    2.0 * f / (1.0 + f)
+}
+
+/// Thin-glass BTDF f_t(L, V): L to the light on
+/// the far side (NoL < 0), V to the viewer
+/// (NoV > 0). The lobe centres on the
+/// straight-through direction L = -V (parallel
+/// slab: no bend, no displacement) with GGX shape
+/// in the deviation cosine dot(V, -L), weighted
+/// by the slab transmittance at the view angle
+/// and 1/NoV (delta-lobe normalisation, see
+/// header). Cosine factor NOT included: outgoing
+/// = f_t * Li * |NoL|. Zero in the wrong
+/// hemisphere, like ggx_btdf.
+pub fn thin_glass_btdf(
+    tint: Rgb,
+    roughness: f32,
+    ior: f32,
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+) -> Rgb {
+    let no_l = dot(n, l);
+    let no_v = dot(n, v);
+    if no_l >= 0.0 || no_v <= 0.0 || ior <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let cos_dev = saturate(dot(v, [-l[0], -l[1], -l[2]]));
+    let t = thin_slab_transmittance(no_v, ior);
+    let w = t * ggx_d(cos_dev, roughness) / no_v.max(0.05);
+    [tint[0] * w, tint[1] * w, tint[2] * w]
+}
+
+/// Transmitted directional albedo of the thin
+/// slab: integral of f_t * |NoL| over the far
+/// hemisphere, midpoint quadrature (mirror of
+/// bxdf::transmitted_albedo). Energy probe: must
+/// land near thin_slab_transmittance(NoV) and
+/// never above 1.
+pub fn thin_transmitted_albedo(
+    tint: Rgb,
+    roughness: f32,
+    ior: f32,
+    n: Vec3,
+    v: Vec3,
+    rings: usize,
+    sectors: usize,
+) -> Rgb {
+    let helper = if n[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t = crate::bxdf::normalize([
+        helper[1] * n[2] - helper[2] * n[1],
+        helper[2] * n[0] - helper[0] * n[2],
+        helper[0] * n[1] - helper[1] * n[0],
+    ]);
+    let b = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    let mut acc = [0.0f32, 0.0, 0.0];
+    let d_theta = (PI * 0.5) / rings as f32;
+    let d_phi = (2.0 * PI) / sectors as f32;
+    let mut i = 0usize;
+    while i < rings {
+        let theta = (i as f32 + 0.5) * d_theta;
+        let (sin_t, cos_t) = (theta.sin(), theta.cos());
+        let mut j = 0usize;
+        while j < sectors {
+            let phi = (j as f32 + 0.5) * d_phi;
+            let (sp, cp) = (phi.sin(), phi.cos());
+            let l = [
+                t[0] * sin_t * cp + b[0] * sin_t * sp
+                    - n[0] * cos_t,
+                t[1] * sin_t * cp + b[1] * sin_t * sp
+                    - n[1] * cos_t,
+                t[2] * sin_t * cp + b[2] * sin_t * sp
+                    - n[2] * cos_t,
+            ];
+            let f = thin_glass_btdf(
+                tint, roughness, ior, n, l, v,
+            );
+            let w = cos_t * sin_t * d_theta * d_phi;
+            acc = [
+                acc[0] + f[0] * w,
+                acc[1] + f[1] * w,
+                acc[2] + f[2] * w,
+            ];
+            j += 1;
+        }
+        i += 1;
+    }
+    acc
+}
+
+// ---- BSSRDF Burley diffusion profile ----
+
+/// Mean diffusion distance per unit profile scale
+/// d: E[r] = 5.6 d for the two-exponential shape,
+/// so d = radius / 5.6 puts the mean at radius.
+pub const BSSRDF_MEAN_PER_SCALE: f32 = 5.6;
+
+/// Diffusion profile R(r) per channel (1/area):
+/// albedo / (20 pi d^2) * (exp(-r/d) +
+/// exp(-r/(3d))), d = radius/5.6 per channel.
+/// Plane integral is exactly the albedo. Radius
+/// 0 is the local limit (profile concentrated at
+/// r = 0, returned as 0 away from it; the gather
+/// and CDF handle the limit); negative radius or
+/// distance is refused as 0, never a gain.
+pub fn bssrdf_profile(
+    r: f32,
+    albedo: Rgb,
+    radius: Rgb,
+) -> Rgb {
+    let mut out = [0.0f32; 3];
+    if r < 0.0 {
+        return out;
+    }
+    let mut c = 0usize;
+    while c < 3 {
+        if radius[c] > 0.0 {
+            let d = radius[c] / BSSRDF_MEAN_PER_SCALE;
+            let x = r / d;
+            out[c] = saturate(albedo[c])
+                / (20.0 * PI * d * d)
+                * ((-x).exp() + (-x / 3.0).exp());
+        }
+        c += 1;
+    }
+    out
+}
+
+/// Fraction of the profile energy inside disk
+/// radius `disk_r`, per channel:
+/// 1 - [(1+x) exp(-x) + 9 (1+x/3) exp(-x/3)] / 10
+/// with x = disk_r / d. Radius 0 (local limit):
+/// all energy at r = 0, CDF 1 for any disk_r >= 0.
+pub fn bssrdf_cdf(disk_r: f32, radius: Rgb) -> Rgb {
+    let mut out = [0.0f32; 3];
+    if disk_r < 0.0 {
+        return out;
+    }
+    let mut c = 0usize;
+    while c < 3 {
+        if radius[c] <= 0.0 {
+            out[c] = 1.0;
+        } else {
+            let x = disk_r
+                / (radius[c] / BSSRDF_MEAN_PER_SCALE);
+            out[c] = saturate(
+                1.0 - ((1.0 + x) * (-x).exp()
+                    + 9.0 * (1.0 + x / 3.0)
+                        * (-x / 3.0).exp())
+                    / 10.0,
+            );
+        }
+        c += 1;
+    }
+    out
+}
+
+/// BSSRDF gather: outgoing radiance
+/// (1/pi) * sum_i R(r_i) * E_i * A_i over caller
+/// samples. Lengths must match; a mismatch is
+/// refused as black rather than a partial sum
+/// (callers gate on the CDF energy captured).
+pub fn bssrdf_gather(
+    distances: &[f32],
+    areas: &[f32],
+    irradiance: &[Rgb],
+    albedo: Rgb,
+    radius: Rgb,
+) -> Rgb {
+    if distances.len() != areas.len()
+        || distances.len() != irradiance.len()
+    {
+        return [0.0, 0.0, 0.0];
+    }
+    let mut acc = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < distances.len() {
+        let prof =
+            bssrdf_profile(distances[i], albedo, radius);
+        let mut c = 0usize;
+        while c < 3 {
+            acc[c] += prof[c] * irradiance[i][c] * areas[i];
+            c += 1;
+        }
+        i += 1;
+    }
+    [acc[0] / PI, acc[1] / PI, acc[2] / PI]
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let n = [0.0, 0.0, 1.0];
+    // Exact Fresnel: normal incidence = F0(IOR),
+    // grazing 1, Brewster dip below the grazing
+    // rise, and TIR: from inside IOR 1.5 past the
+    // critical angle asin(1/1.5) = 41.81deg the
+    // reflectance is exactly 1 where Schlick at
+    // the same cosine still leaks (1-F > 0.9).
+    let cos_crit = (1.0f32 - 1.0 / 2.25).sqrt();
+    expect(
+        close(fresnel_exact(1.0, 1.0, 1.5), 0.04, 1e-6)
+            && close(fresnel_exact(0.0, 1.0, 1.5), 1.0, 1e-6)
+            && close(fresnel_exact(1.0, 1.5, 1.0), 0.04, 1e-6)
+            && fresnel_exact(0.5547, 1.0, 1.5) > 0.04
+            && fresnel_exact(0.5547, 1.0, 1.5) < 0.10
+            && fresnel_exact(cos_crit * 0.99, 1.5, 1.0)
+                == 1.0
+            && fresnel_exact(cos_crit * 1.01, 1.5, 1.0)
+                < 1.0
+            && crate::bxdf::fresnel_schlick(
+                cos_crit * 0.99,
+                [0.04, 0.04, 0.04],
+            )[0] < 0.1,
+        "exact fresnel endpoints + TIR, schlick leaks",
+    )?;
+    passed += 1;
+    // Slab sums: R + T = 1 at every angle, centre
+    // T = 0.96/1.04 below single-interface 0.96,
+    // grazing T -> 0 / R -> 1, IOR 1 slab is
+    // exactly transparent (no interfaces).
+    let mut slab_ok = true;
+    let mut k = 0usize;
+    while k <= 10 {
+        let cos_v = k as f32 / 10.0;
+        let sum = thin_slab_transmittance(cos_v, 1.5)
+            + thin_slab_reflectance(cos_v, 1.5);
+        if !close(sum, 1.0, 1e-6) {
+            slab_ok = false;
+        }
+        k += 1;
+    }
+    expect(
+        slab_ok
+            && close(
+                thin_slab_transmittance(1.0, 1.5),
+                0.96 / 1.04,
+                1e-6,
+            )
+            && thin_slab_transmittance(0.0, 1.5) < 0.01
+            && thin_slab_reflectance(0.0, 1.5) > 0.99
+            && thin_slab_transmittance(0.5, 1.0) == 1.0
+            && thin_slab_reflectance(0.5, 1.0) == 0.0,
+        "thin slab R+T=1, centre/grazing/ior1",
+    )?;
+    passed += 1;
+    // Thin BTDF: straight-through peak falls with
+    // roughness, wrong hemisphere exactly 0, and
+    // the transmitted albedo integral lands at the
+    // slab T at normal view (0.923) and at the
+    // oblique slab T (45deg), never above 1 --
+    // the 1/NoV normalisation is pinned by the
+    // oblique integral, not by convention.
+    let behind = [0.0, 0.0, -1.0];
+    let peak = |r: f32| {
+        thin_glass_btdf([1.0, 1.0, 1.0], r, 1.5, n, behind, n)
+            [0]
+    };
+    let a_normal = thin_transmitted_albedo(
+        [1.0, 1.0, 1.0],
+        0.4,
+        1.5,
+        n,
+        n,
+        64,
+        128,
+    );
+    let v45 = crate::bxdf::normalize([0.7071068, 0.0, 0.7071068]);
+    let a_oblique = thin_transmitted_albedo(
+        [1.0, 1.0, 1.0],
+        0.4,
+        1.5,
+        n,
+        v45,
+        64,
+        128,
+    );
+    expect(
+        peak(0.2) > peak(0.5)
+            && peak(0.5) > 0.0
+            && thin_glass_btdf(
+                [1.0, 1.0, 1.0],
+                0.3,
+                1.5,
+                n,
+                n,
+                n,
+            ) == [0.0, 0.0, 0.0]
+            && close(a_normal[0], 0.96 / 1.04, 0.03)
+            && a_normal[0] <= 1.0
+            && close(
+                a_oblique[0],
+                thin_slab_transmittance(0.7071068, 1.5),
+                0.05,
+            )
+            && a_oblique[0] <= 1.0,
+        "thin btdf peak + albedo = slab T",
+    )?;
+    passed += 1;
+    // BSSRDF profile: plane integral = albedo and
+    // mean radius = declared radius, both by ring
+    // quadrature (midpoint, r to 8x radius); CDF
+    // endpoints + value at r = radius (~0.598);
+    // wider channel radius diffuses wider (CDF
+    // lower at fixed disk, profile higher far out).
+    let albedo = [0.8, 0.5, 0.3];
+    let radius = [0.30, 0.18, 0.10];
+    let rings = 400usize;
+    let r_max = 8.0 * radius[0];
+    let dr = r_max / rings as f32;
+    let mut integral = [0.0f32; 3];
+    let mut moment = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < rings {
+        let r = (i as f32 + 0.5) * dr;
+        let prof = bssrdf_profile(r, albedo, radius);
+        let mut c = 0usize;
+        while c < 3 {
+            let w = prof[c] * 2.0 * PI * r * dr;
+            integral[c] += w;
+            moment[c] += w * r;
+            c += 1;
+        }
+        i += 1;
+    }
+    let cdf_r = bssrdf_cdf(radius[0], radius);
+    expect(
+        close(integral[0], albedo[0], 0.01)
+            && close(integral[1], albedo[1], 0.01)
+            && close(integral[2], albedo[2], 0.01)
+            && close(
+                moment[0] / integral[0],
+                radius[0],
+                0.01,
+            )
+            && close(
+                moment[2] / integral[2],
+                radius[2],
+                0.01,
+            )
+            && bssrdf_cdf(0.0, radius) == [0.0, 0.0, 0.0]
+            && close(cdf_r[0], 0.598, 0.01)
+            && cdf_r[0] < cdf_r[2]
+            && bssrdf_cdf(100.0, radius)[0] > 0.999
+            && bssrdf_profile(0.5, albedo, radius)[0]
+                > bssrdf_profile(0.5, albedo, radius)[2],
+        "bssrdf profile integral/mean/cdf",
+    )?;
+    passed += 1;
+    // Gather: uniform irradiance over a disk of
+    // 3x radius (ring samples) reduces to
+    // albedo * E / pi * CDF(3 radius); a dark
+    // half (irradiance 0 on outer rings) strictly
+    // dims it; length mismatch refused black;
+    // radius 0 profile away from centre is 0 and
+    // its CDF is the local limit 1.
+    let grings = 200usize;
+    let g_max = 3.0 * radius[0];
+    let gdr = g_max / grings as f32;
+    let mut dist: Vec<f32> = Vec::new();
+    let mut areas: Vec<f32> = Vec::new();
+    let mut irr: Vec<Rgb> = Vec::new();
+    let mut irr_dark: Vec<Rgb> = Vec::new();
+    let mut gi = 0usize;
+    while gi < grings {
+        let r = (gi as f32 + 0.5) * gdr;
+        dist.push(r);
+        areas.push(2.0 * PI * r * gdr);
+        irr.push([2.0, 2.0, 2.0]);
+        irr_dark.push(if r < radius[0] {
+            [2.0, 2.0, 2.0]
+        } else {
+            [0.0, 0.0, 0.0]
+        });
+        gi += 1;
+    }
+    let gathered =
+        bssrdf_gather(&dist[..], &areas[..], &irr[..], albedo, radius);
+    let gathered_dark = bssrdf_gather(
+        &dist[..],
+        &areas[..],
+        &irr_dark[..],
+        albedo,
+        radius,
+    );
+    let expect_gather = albedo[0] * 2.0 / PI
+        * bssrdf_cdf(g_max, radius)[0];
+    expect(
+        close(gathered[0], expect_gather, 0.01)
+            && gathered_dark[0] < gathered[0] * 0.8
+            && gathered_dark[0] > 0.0
+            && bssrdf_gather(
+                &dist[..],
+                &areas[..],
+                &irr[..10],
+                albedo,
+                radius,
+            ) == [0.0, 0.0, 0.0]
+            && bssrdf_profile(0.1, albedo, [0.0, 0.0, 0.0])
+                == [0.0, 0.0, 0.0]
+            && bssrdf_cdf(0.1, [0.0, 0.0, 0.0])
+                == [1.0, 1.0, 1.0]
+            && bssrdf_profile(-1.0, albedo, radius)
+                == [0.0, 0.0, 0.0],
+        "bssrdf gather uniform-disk reduction + gates",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

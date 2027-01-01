@@ -25,13 +25,18 @@
 // it is not Eevee's GPU pipeline (gbuffer bins, light
 // culling, probe integration stay with their lines /
 // loud blocked in lib.rt). GGX refraction evaluates
-// truly (ggx_btdf below); thin glass and BSSRDF
-// closures still refuse loudly instead of faking a
-// transmission term. bob traced remains sole acceptance;
+// truly (ggx_btdf below, exact Fresnel with TIR);
+// thin glass and BSSRDF evaluate in thin_sss.rt
+// and dispatch from eval_closure below. bob traced
+// remains sole acceptance;
 // nothing here enters preview/ledger.
 
 use crate::closure::{ClosureSurfaceParams, ClosureType};
 use crate::error::{expect, EeveeMaterialError, EeveeMaterialResult};
+
+pub use crate::albedo::{
+    directional_albedo, transmitted_albedo,
+};
 
 pub const PI: f32 = 3.141592653589793;
 
@@ -55,11 +60,11 @@ pub fn saturate(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
 }
 
-fn add(a: Rgb, b: Rgb) -> Rgb {
+pub fn add(a: Rgb, b: Rgb) -> Rgb {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-fn scale(a: Rgb, s: f32) -> Rgb {
+pub fn scale(a: Rgb, s: f32) -> Rgb {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
@@ -279,8 +284,13 @@ pub fn sheen_brdf(
 /// roughness 0.4 -- the eta_o^2 labelling found in
 /// some write-ups integrates to (1-F)/ior^2 here,
 /// i.e. it belongs to the swapped direction
-/// convention). Fresnel is Schlick at |V.h| with
-/// F0 from IOR; G is the same height-correlated
+/// convention). Fresnel is the EXACT dielectric
+/// form (thin_sss::fresnel_exact) at the internal
+/// incidence |L.h|, eta_i = ior -> eta_o = 1, so
+/// microfacets past the critical angle totally
+/// internally reflect (F = 1, no transmission)
+/// where Schlick leaked ~90% through; G is the
+/// same height-correlated
 /// Smith term with |NoL|. Returns 0 when L is not
 /// behind the surface or V is not in front (the
 /// reflection hemisphere is ggx_brdf's face), and
@@ -319,79 +329,13 @@ pub fn ggx_btdf(
     if denom.abs() <= 1e-8 {
         return [0.0, 0.0, 0.0];
     }
-    let f0 = f0_from_ior(ior);
-    let f = fresnel_schlick(vo_h.abs(), [f0, f0, f0])[0];
+    let f = crate::thin_sss::fresnel_exact(lo_h.abs(), ior, 1.0);
     let d = ggx_d(saturate(no_h), roughness);
     let g = smith_g(-no_l, no_v, roughness);
     let jac = (lo_h * vo_h).abs() / (-no_l * no_v)
         * (ior * ior * (1.0 - f) * g * d)
         / (denom * denom);
     scale(tint, jac)
-}
-
-/// Transmitted directional albedo: integral of
-/// f_t(L, V) * |NoL| over the far hemisphere,
-/// deterministic midpoint quadrature (mirror of
-/// directional_albedo on the transmission side).
-/// Energy probe: white tint must land <= 1 and,
-/// at moderate roughness, near 1 - F (single-
-/// scatter loss grows with roughness, reported
-/// not hidden; near-delta roughness under-reads
-/// on any fixed grid, so gates use roughness
-/// >= 0.2).
-pub fn transmitted_albedo(
-    tint: Rgb,
-    roughness: f32,
-    ior: f32,
-    n: Vec3,
-    v: Vec3,
-    rings: usize,
-    sectors: usize,
-) -> Rgb {
-    let helper = if n[1].abs() < 0.9 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let t = normalize([
-        helper[1] * n[2] - helper[2] * n[1],
-        helper[2] * n[0] - helper[0] * n[2],
-        helper[0] * n[1] - helper[1] * n[0],
-    ]);
-    let b = [
-        n[1] * t[2] - n[2] * t[1],
-        n[2] * t[0] - n[0] * t[2],
-        n[0] * t[1] - n[1] * t[0],
-    ];
-    let mut acc = [0.0f32, 0.0, 0.0];
-    let d_theta = (PI * 0.5) / rings as f32;
-    let d_phi = (2.0 * PI) / sectors as f32;
-    let mut i = 0usize;
-    while i < rings {
-        // Theta from the -n axis into the far side.
-        let theta = (i as f32 + 0.5) * d_theta;
-        let sin_t = theta.sin();
-        let cos_t = theta.cos();
-        let mut j = 0usize;
-        while j < sectors {
-            let phi = (j as f32 + 0.5) * d_phi;
-            let (sp, cp) = (phi.sin(), phi.cos());
-            let l = [
-                t[0] * sin_t * cp + b[0] * sin_t * sp
-                    - n[0] * cos_t,
-                t[1] * sin_t * cp + b[1] * sin_t * sp
-                    - n[1] * cos_t,
-                t[2] * sin_t * cp + b[2] * sin_t * sp
-                    - n[2] * cos_t,
-            ];
-            let f = ggx_btdf(tint, roughness, ior, n, l, v);
-            let w = cos_t * sin_t * d_theta * d_phi;
-            acc = add(acc, scale(f, w));
-            j += 1;
-        }
-        i += 1;
-    }
-    acc
 }
 
 // ---- Layered material (principled-shaped parameters) ----
@@ -549,8 +493,17 @@ impl MaterialBxdf {
 /// evaluates the Walter BTDF (color = transmitted
 /// tint, ior from the closure data; a refraction
 /// closure without an ior refuses loudly rather
-/// than inventing one). Thin glass / BSSRDF and
-/// NONE still refuse loudly: no fake term.
+/// than inventing one). Thin glass evaluates the
+/// two-interface slab BTDF (thin_sss; ior from
+/// params when present, else the declared slab
+/// default -- its closure data carries roughness
+/// only). BSSRDF returns the uniform-field
+/// reduction albedo/pi of the diffusion profile
+/// (thin_sss::bssrdf_profile/gather is the spatial
+/// term; a pointwise BRDF cannot carry it, and
+/// this reduction is exact under uniform
+/// irradiance, labelled not faked); missing or
+/// negative sss_radius refuses. NONE refuses.
 /// Translucent is
 /// the wrap-diffuse back term, labelled approximation.
 pub fn eval_closure(
@@ -597,70 +550,35 @@ pub fn eval_closure(
                 ))
             }
         }
-        ClosureType::None
-        | ClosureType::BsdfThinGlassTransmission
-        | ClosureType::BssrdfBurley => Err(EeveeMaterialError::blocked(
-            "thin glass/BSSRDF closure evaluation (GGX refraction BTDF evaluates; thin/BSSRDF not done)",
+        ClosureType::BsdfThinGlassTransmission => {
+            let ior = if p.has_ior && p.ior > 0.0 {
+                p.ior
+            } else {
+                crate::thin_sss::THIN_GLASS_IOR
+            };
+            Ok(crate::thin_sss::thin_glass_btdf(
+                p.color, p.roughness, ior, n, l, v,
+            ))
+        }
+        ClosureType::BssrdfBurley => {
+            if !p.has_sss_radius
+                || p.sss_radius[0] < 0.0
+                || p.sss_radius[1] < 0.0
+                || p.sss_radius[2] < 0.0
+            {
+                Err(EeveeMaterialError::blocked(
+                    "BSSRDF closure without valid sss_radius data",
+                ))
+            } else if dot(n, l) <= 0.0 {
+                Ok([0.0, 0.0, 0.0])
+            } else {
+                Ok(lambert_brdf(p.color))
+            }
+        }
+        ClosureType::None => Err(EeveeMaterialError::blocked(
+            "CLOSURE_NONE evaluation (no typed closure)",
         )),
     }
-}
-
-// ---- Hemisphere integration (energy checks) ----
-
-/// Directional albedo: integral of f(L,V) * NoL over
-/// the hemisphere, deterministic midpoint quadrature
-/// in (theta, phi). This is the energy-conservation
-/// probe: a passive material must stay <= 1 per
-/// channel (single-scatter GGX loses energy at high
-/// roughness, so metals land below 1, never above).
-pub fn directional_albedo(
-    mat: &MaterialBxdf,
-    n: Vec3,
-    v: Vec3,
-    rings: usize,
-    sectors: usize,
-) -> Rgb {
-    // Tangent frame around n.
-    let helper = if n[1].abs() < 0.9 {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let t = normalize([
-        helper[1] * n[2] - helper[2] * n[1],
-        helper[2] * n[0] - helper[0] * n[2],
-        helper[0] * n[1] - helper[1] * n[0],
-    ]);
-    let b = [
-        n[1] * t[2] - n[2] * t[1],
-        n[2] * t[0] - n[0] * t[2],
-        n[0] * t[1] - n[1] * t[0],
-    ];
-    let mut acc = [0.0f32, 0.0, 0.0];
-    let d_theta = (PI * 0.5) / rings as f32;
-    let d_phi = (2.0 * PI) / sectors as f32;
-    let mut i = 0usize;
-    while i < rings {
-        let theta = (i as f32 + 0.5) * d_theta;
-        let sin_t = theta.sin();
-        let cos_t = theta.cos();
-        let mut j = 0usize;
-        while j < sectors {
-            let phi = (j as f32 + 0.5) * d_phi;
-            let (sp, cp) = (phi.sin(), phi.cos());
-            let l = [
-                t[0] * sin_t * cp + b[0] * sin_t * sp + n[0] * cos_t,
-                t[1] * sin_t * cp + b[1] * sin_t * sp + n[1] * cos_t,
-                t[2] * sin_t * cp + b[2] * sin_t * sp + n[2] * cos_t,
-            ];
-            let f = mat.eval(n, l, v);
-            let w = cos_t * sin_t * d_theta * d_phi;
-            acc = add(acc, scale(f, w));
-            j += 1;
-        }
-        i += 1;
-    }
-    acc
 }
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -851,9 +769,10 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
         "clearcoat highlight",
     )?;
     passed += 1;
-    // Closure dispatch: diffuse/GGX/sheen and GGX
-    // refraction evaluate; thin glass/BSSRDF/NONE
-    // still refuse loudly.
+    // Closure dispatch: diffuse/GGX/sheen, GGX
+    // refraction, thin glass (behind only) and
+    // BSSRDF (uniform-field albedo/pi, radius
+    // required) evaluate; NONE refuses loudly.
     let mk = |ty: ClosureType, color: Rgb, rough: f32| {
         ClosureSurfaceParams {
             ty,
@@ -885,6 +804,18 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
         close(d[0], 0.8 / PI, 1e-7) && g[0] > 0.0,
         "closure dispatch eval",
     )?;
+    let mut sss_ok = mk(ClosureType::BssrdfBurley, albedo, 0.0);
+    sss_ok.has_sss_radius = true;
+    sss_ok.sss_radius = [0.3, 0.18, 0.1];
+    let thin_behind = eval_closure(
+        mk(
+            ClosureType::BsdfThinGlassTransmission,
+            albedo,
+            0.3,
+        ),
+        [0.0, 0.0, -1.0],
+        n,
+    )?;
     expect(
         eval_closure(
             mk(ClosureType::BssrdfBurley, albedo, 0.0),
@@ -892,6 +823,12 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             n,
         )
         .is_err()
+            && close(
+                eval_closure(sss_ok, n, n)?[0],
+                0.8 / PI,
+                1e-7,
+            )
+            && thin_behind[0] > 0.0
             && eval_closure(
                 mk(
                     ClosureType::BsdfThinGlassTransmission,
@@ -900,15 +837,14 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
                 ),
                 n,
                 n,
-            )
-            .is_err()
+            )? == [0.0, 0.0, 0.0]
             && eval_closure(
                 mk(ClosureType::None, albedo, 0.0),
                 n,
                 n,
             )
             .is_err(),
-        "thin glass/BSSRDF/NONE blocked",
+        "thin/BSSRDF dispatch, NONE + missing radius refused",
     )?;
     passed += 1;
     // GGX refraction BTDF: straight-through peak

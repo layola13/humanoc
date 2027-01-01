@@ -95,6 +95,20 @@ let () =
     (Printf.sprintf "got %.6f" (value "f0_ior15"));
   check "schlick grazing = 1"
     (near (value "schlick_graze") 1. 1e-5) "";
+  (* Thin slab centre: T = (1-F)/(1+F) = 0.96/1.04,
+     R = 2F/(1+F), R+T = 1; exact Fresnel TIR = 1
+     past critical angle; BSSRDF CDF at r = radius
+     for the two-exponential profile ~0.598. *)
+  check "thin slab centre T/R, R+T=1, TIR, bssrdf cdf"
+    (near (value "thin_slab_t_center") (0.96 /. 1.04) 1e-5
+     && near (value "thin_slab_r_center") (0.08 /. 1.04) 1e-5
+     && near (value "thin_slab_t_center"
+              +. value "thin_slab_r_center") 1. 1e-5
+     && value "fresnel_exact_tir" = 1.
+     && near (value "bssrdf_cdf_at_radius") 0.598 0.01)
+    (Printf.sprintf "T %.6f R %.6f tir %.3f cdf %.4f"
+       (value "thin_slab_t_center") (value "thin_slab_r_center")
+       (value "fresnel_exact_tir") (value "bssrdf_cdf_at_radius"));
   (* GGX D peak at NoH=1, roughness 0.5: alpha=0.25,
      D = 1/(pi alpha^2) *)
   let d_want = 1. /. (pi *. 0.0625) in
@@ -319,7 +333,8 @@ let () =
       "src/bright_core.rt"; "src/hdr_gpu.rt";
       "src/overshoot.rt"; "src/welcome.rt";
       "src/gradient.rt"; "src/transmission.rt";
-      "src/backdrop.rt";
+      "src/backdrop.rt"; "src/thin_sss.rt";
+      "src/albedo.rt"; "src/glass_configs.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

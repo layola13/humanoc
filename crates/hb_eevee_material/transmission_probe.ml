@@ -270,6 +270,7 @@ let () =
     [ "transmission_car"; "transmission_opaque";
       "transmission_ior_one"; "transmission_rough";
       "transmission_volume"; "transmission_volume_off";
+      "transmission_thin"; "transmission_thin_off";
       "transmission_car_rerun" ];
   check "negative probes differ + rerun identical"
     (value "gpu_transmission_opaque_differs" = 1.
@@ -277,6 +278,8 @@ let () =
      && value "gpu_transmission_rough_differs" = 1.
      && value "gpu_transmission_volume_differs" = 1.
      && value "gpu_transmission_volume_off_identical" = 1.
+     && value "gpu_transmission_thin_differs" = 1.
+     && value "gpu_transmission_thin_off_identical" = 1.
      && value "gpu_transmission_rerun_identical" = 1.) "";
   check "volume attenuation: centre<rim, red most, car=1"
     (value "transmission_car_attenuation_mean_lum" = 1.
@@ -299,6 +302,15 @@ let () =
        (value "transmission_attenuation_rim_r")
        (value "transmission_inside_mean_lum")
        (value "transmission_volume_inside_mean_lum"));
+  check "thin slab: offset exactly 0, inside lum sane"
+    (value "transmission_thin_mean_offset_px" = 0.
+     && value "transmission_thin_inside_mean_lum" > 0.
+     && value "transmission_thin_inside_mean_lum"
+        < value "transmission_inside_mean_lum" *. 1.5)
+    (Printf.sprintf "offset %.4fpx inside lum %.4f (car %.4f)"
+       (value "transmission_thin_mean_offset_px")
+       (value "transmission_thin_inside_mean_lum")
+       (value "transmission_inside_mean_lum"));
   check "BTDF lobe spreads: rough peak down, mean up"
     (value "transmission_btdf_peak_lum"
      > value "transmission_rough_btdf_peak_lum"
@@ -389,11 +401,17 @@ let () =
     parse "build/eevee-material-transmission-volume.ppm" in
   let volume_off_ppm =
     parse "build/eevee-material-transmission-volume-off.ppm" in
+  let thin_ppm =
+    parse "build/eevee-material-transmission-thin.ppm" in
+  let thin_off_ppm =
+    parse "build/eevee-material-transmission-thin-off.ppm" in
   check "evidence PPMs pairwise differ"
     (car_ppm <> opaque_ppm && car_ppm <> ior_ppm
      && opaque_ppm <> ior_ppm && rough_ppm <> car_ppm
      && volume_ppm <> car_ppm
-     && volume_off_ppm = car_ppm) "";
+     && volume_off_ppm = car_ppm
+     && thin_ppm <> car_ppm
+     && thin_off_ppm = car_ppm) "";
   let pixel ppm x y =
     let o = hlen + (y * 854 + x) * 3 in
     (float_of_int (Char.code ppm.[o])
@@ -426,6 +444,8 @@ let () =
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
     [ "src/transmission.rt"; "src/backdrop.rt";
+      "src/thin_sss.rt"; "src/albedo.rt";
+      "src/glass_configs.rt"; "src/bxdf.rt";
       "src/attenuation.rt"; "src/transmission_stats.rt";
       "src/transmission_main.rt";
       "src/gradient_gpu.rt"; "src/lib.rt";
