@@ -171,6 +171,25 @@ let () =
        (value "base_env_white_head")
        (value "base_env_white_graze")
        (value "base_env_black_graze"));
+  (* Transmission LUT (transmission_lut.rt): car
+     head-on R/T = exact Fresnel split 0.04/0.96;
+     grazing rough glass transmits >> smooth point
+     value with R+T <= 1; ior 1 identity; texels
+     17x36 RGBA8 *)
+  check "transmission LUT R/T shares passive, rough graze transmits"
+    (near (value "trans_lut_r_head") 0.04 0.001
+     && near (value "trans_lut_t_head") 0.96 0.001
+     && value "trans_lut_t_graze_smooth" < 0.3
+     && value "trans_lut_t_graze_rough" > 0.6
+     && value "trans_lut_r_graze_rough"
+        +. value "trans_lut_t_graze_rough" <= 1.
+     && value "trans_lut_t_ior_one" = 1.
+     && value "trans_lut_texel_bytes" = 2448.)
+    (Printf.sprintf "head %.4f/%.4f grazeT smooth %.4f rough %.4f R %.4f"
+       (value "trans_lut_r_head") (value "trans_lut_t_head")
+       (value "trans_lut_t_graze_smooth")
+       (value "trans_lut_t_graze_rough")
+       (value "trans_lut_r_graze_rough"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)
@@ -390,7 +409,8 @@ let () =
       "src/albedo.rt"; "src/glass_configs.rt";
       "src/gpu_main.rt"; "src/multilayer.rt";
       "src/lut.rt"; "src/mirror.rt";
-      "src/transmission_glsl.rt"; "probe.ml";
+      "src/transmission_glsl.rt";
+      "src/transmission_lut.rt"; "probe.ml";
       "gpu_probe.ml" ]
   in
   List.iter
