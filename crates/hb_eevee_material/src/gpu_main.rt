@@ -36,8 +36,12 @@ use hb_eevee_material::frame::{
 use hb_eevee_material::welcome::{
     welcome_params, welcome_stats, welcome_surfaces,
 };
+mod gradient_gpu;
+
+use gradient_gpu::{upload_gradient_texture, GradientTexture};
 use hb_gpu::fog_depth::{
     buffer_write, create_color_render_pass, create_fog_image,
+    image_write,
     create_framebuffer, create_pass_descriptor,
     create_pass_pipeline, create_pipeline_layout, submit_pass,
     FogImage, PassDescriptor, PassSubmit,
@@ -375,7 +379,7 @@ unsafe fn draw_and_judge(
 }
 
 /// Synthetic composite frame: all nine welcome
-/// materials in one 1008-byte uniform buffer, one
+/// materials in one 1152-byte uniform buffer, one
 /// 480x480 draw (3x3 balls), readback judged pixel
 /// by pixel against render_frame_cpu_rgba. Own
 /// chain/buffers, destroyed on every path.
@@ -383,6 +387,7 @@ unsafe fn draw_frame(
     dev: &FogDevice,
     vertex_words: &[u32],
     frame_words: &[u32],
+    gradient: &GradientTexture,
 ) -> Result<(), ProbeOutcome> {
     let params = frame_params();
     let uniform = map_geometry(upload_host_buffer(
@@ -414,6 +419,7 @@ unsafe fn draw_frame(
         vertex_words,
         frame_words,
         &params,
+        gradient,
     );
     chain.destroy(dev.device);
     readback.destroy(dev.device);
@@ -429,6 +435,7 @@ unsafe fn draw_frame_inner(
     vertex_words: &[u32],
     frame_words: &[u32],
     params: &[GpuBallParams; 9],
+    gradient: &GradientTexture,
 ) -> Result<(), ProbeOutcome> {
     chain.color_img = create_fog_image(
         dev.device,
@@ -446,14 +453,29 @@ unsafe fn draw_frame_inner(
         offset: 0,
         range: uniform.size,
     };
-    let bindings = [(
-        0u32,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        VK_SHADER_STAGE_FRAGMENT,
-    )];
-    let writes = [buffer_write(0, &buffer_info)];
-    chain.descriptor =
-        create_pass_descriptor(dev.device, &bindings, &writes, 0)?;
+    let bindings = [
+        (
+            0u32,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            1u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+    ];
+    let image_info = gradient.descriptor_info();
+    let writes = [
+        buffer_write(0, &buffer_info),
+        image_write(1, &image_info),
+    ];
+    chain.descriptor = create_pass_descriptor(
+        dev.device,
+        &bindings,
+        &writes,
+        gradient.sampler,
+    )?;
     chain.layout =
         create_pipeline_layout(dev.device, chain.descriptor.layout)?;
     chain.vertex_module = create_shader_module(
@@ -616,6 +638,19 @@ unsafe fn run(
             return Err(outcome);
         }
     };
+    // Gradient texture: regenerated texels uploaded
+    // once, sampled by ball + frame fragments at
+    // binding 1 (uniform gate per material).
+    let gradient = match upload_gradient_texture(dev) {
+        Ok(t) => t,
+        Err(outcome) => {
+            readback.destroy(dev.device);
+            uniform.destroy(dev.device);
+            return Err(outcome);
+        }
+    };
+    say("gpu_gradient_texture_uploaded=1");
+    say("gpu_gradient_texel_bytes=16384");
     let mut chain = Chain::new();
     let outcome = run_inner(
         dev,
@@ -627,8 +662,10 @@ unsafe fn run(
         &lambert,
         &oren_nayar,
         frame_words,
+        &gradient,
     );
     chain.destroy(dev.device);
+    gradient.destroy(dev.device);
     readback.destroy(dev.device);
     uniform.destroy(dev.device);
     outcome
@@ -644,6 +681,7 @@ unsafe fn run_inner(
     lambert: &GpuBallParams,
     oren_nayar: &GpuBallParams,
     frame_words: &[u32],
+    gradient: &GradientTexture,
 ) -> Result<(), ProbeOutcome> {
     chain.color_img = create_fog_image(
         dev.device,
@@ -660,14 +698,29 @@ unsafe fn run_inner(
         offset: 0,
         range: uniform.size,
     };
-    let bindings = [(
-        0u32,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        VK_SHADER_STAGE_FRAGMENT,
-    )];
-    let writes = [buffer_write(0, &buffer_info)];
-    chain.descriptor =
-        create_pass_descriptor(dev.device, &bindings, &writes, 0)?;
+    let bindings = [
+        (
+            0u32,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            1u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+    ];
+    let image_info = gradient.descriptor_info();
+    let writes = [
+        buffer_write(0, &buffer_info),
+        image_write(1, &image_info),
+    ];
+    chain.descriptor = create_pass_descriptor(
+        dev.device,
+        &bindings,
+        &writes,
+        gradient.sampler,
+    )?;
     chain.layout =
         create_pipeline_layout(dev.device, chain.descriptor.layout)?;
     chain.vertex_module = create_shader_module(
@@ -831,9 +884,35 @@ unsafe fn run_inner(
     }
     say("gpu_welcome_distinct=1");
     say(format!("gpu_welcome_surfaces={}", surfaces.len()).as_str());
+    // Negative probe: body with the gradient gate off
+    // (white base) must differ from the sampled body
+    // readback, and still match its CPU mirror.
+    let mut body_off = welcome_params(&surfaces[1], SIZE);
+    body_off.gradient_enable = false;
+    rewrite_uniform(
+        dev.device,
+        uniform,
+        &body_off.pack_uniform()[..],
+    )?;
+    let off_pixels = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        &body_off,
+        "welcome_body_gradient_off",
+        "build/eevee-material-welcome-body-gradient-off.ppm",
+    )?;
+    if off_pixels == welcome_pixels[1] {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material gpu: gradient-off body \
+             identical to sampled body (sampler not \
+             executing)",
+        )));
+    }
+    say("gpu_gradient_gate_differs=1");
     // Synthetic composite frame: one uniform buffer
     // with all nine materials, one draw.
-    draw_frame(dev, vertex_words, frame_words)?;
+    draw_frame(dev, vertex_words, frame_words, gradient)?;
     Ok(())
 }
 

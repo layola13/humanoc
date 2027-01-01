@@ -1,0 +1,305 @@
+// Gradient texture true sampling (eevee branch,
+// material line): the welcome body gradient
+// (#ffab45 -> #f06530, diffuseVertexColor upstream,
+// gradient.png boxed texture in the host scene) as a
+// real sampled texture instead of the former single
+// vcolor midpoint uniform.
+//
+// Texels are REGENERATED here from the two endpoint
+// colours by the same row formula the welcome
+// generator documents (16x256, row 0 = top #f06530,
+// t = 1 - row/255, byte lerp with rounding); no table
+// is copied and no PNG is read (this crate does no
+// IO). The GPU face (gpu_main.rt + gradient_gpu.rt)
+// uploads these exact bytes into a sampled image and
+// the ball/frame fragments sample it through a
+// combined-image-sampler binding gated by a uniform
+// enable; the CPU functions below are the analytic
+// mirror (Vulkan linear filtering, clamp-to-edge,
+// texel centres) the SwiftShader readback is judged
+// against pixel by pixel.
+//
+// Colour space: texels are sRGB bytes in an UNORM
+// image; sampling returns sRGB-encoded values and
+// the shader decodes to linear before the BxDF
+// (diffuse-map semantics; vertexColorGamma has no
+// typed slot upstream and stays a registered
+// residual, not silently folded in here). Every
+// gradient channel is >= 48/255, above the sRGB
+// piecewise knee, so the shader pow form and the
+// CPU piecewise decode agree exactly on this ramp.
+//
+// Gradient coordinate: the material ball has no UVs,
+// so the disc height w in [-1,1] (normal.y) is the
+// vertex-gradient analogue: w = +1 (top) samples
+// image row 0 (#f06530, darker red-orange), w = -1
+// (bottom) samples the last row (#ffab45, lighter
+// yellow-orange), matching the PNG row order. Scene
+// geometry UV/vertex-colour interpolation is the
+// composite line's face, not claimed here.
+//
+// Loud gaps kept: area-light integration (LTC /
+// rect specular + shadow) and envAtlas IBL sampling
+// are NOT done in this crate; the welcome rig stays
+// directional power/d^2 calibration + constant
+// studio env, and lib.rt refuses both by name.
+// bob traced remains sole acceptance; frames from
+// this face land in build/ only, never preview/ or
+// the similarity ledger. GPL: no Eevee code copied.
+
+use crate::bxdf::Rgb;
+use crate::error::{expect, EeveeMaterialResult};
+
+pub const GRADIENT_WIDTH: u32 = 16;
+pub const GRADIENT_HEIGHT: u32 = 256;
+/// Image row 0 (top): #f06530.
+pub const GRADIENT_TOP_BYTES: [u8; 3] = [240, 101, 48];
+/// Image last row (bottom): #ffab45.
+pub const GRADIENT_BOTTOM_BYTES: [u8; 3] = [255, 171, 69];
+
+fn row_bytes(row: u32) -> [u8; 3] {
+    let t = 1.0f32
+        - row.min(GRADIENT_HEIGHT - 1) as f32
+            / (GRADIENT_HEIGHT - 1) as f32;
+    let mut out = [0u8; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let top = GRADIENT_TOP_BYTES[c] as f32;
+        let bottom = GRADIENT_BOTTOM_BYTES[c] as f32;
+        // t = 1 at row 0 (top colour), 0 at last row.
+        let v = bottom + (top - bottom) * t;
+        out[c] = (v + 0.5) as u8;
+        c += 1;
+    }
+    out
+}
+
+/// Regenerated RGBA8 texels, row-major, row 0 = top,
+/// alpha 255. Columns are identical (the ramp is
+/// vertical); uploaded verbatim to the GPU image.
+pub fn gradient_texels_rgba() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut row = 0u32;
+    while row < GRADIENT_HEIGHT {
+        let rgb = row_bytes(row);
+        let mut col = 0u32;
+        while col < GRADIENT_WIDTH {
+            out.push(rgb[0]);
+            out.push(rgb[1]);
+            out.push(rgb[2]);
+            out.push(255);
+            col += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+fn texel_srgb(col: i32, row: i32) -> Rgb {
+    let c = col.clamp(0, GRADIENT_WIDTH as i32 - 1) as u32;
+    let _ = c;
+    let rgb = row_bytes(
+        row.clamp(0, GRADIENT_HEIGHT as i32 - 1) as u32,
+    );
+    [
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+    ]
+}
+
+/// Analytic Vulkan linear-filter sample: normalized
+/// coordinates, texel centres at (i + 0.5) / size,
+/// clamp-to-edge on both axes. Returns sRGB-encoded
+/// values exactly as an UNORM sampler returns them.
+pub fn sample_gradient_srgb(u: f32, v: f32) -> Rgb {
+    let x = u.clamp(0.0, 1.0) * GRADIENT_WIDTH as f32 - 0.5;
+    let y = v.clamp(0.0, 1.0) * GRADIENT_HEIGHT as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let a = texel_srgb(x0, y0);
+    let b = texel_srgb(x0 + 1, y0);
+    let c = texel_srgb(x0, y0 + 1);
+    let d = texel_srgb(x0 + 1, y0 + 1);
+    let mut out = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        out[i] = top + (bottom - top) * fy;
+        i += 1;
+    }
+    out
+}
+
+/// sRGB-encoded -> linear, piecewise (same decode
+/// welcome.rt applies to Extract colours).
+pub fn srgb_to_linear(c: Rgb) -> Rgb {
+    let mut out = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let v = c[i].clamp(0.0, 1.0);
+        out[i] = if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        };
+        i += 1;
+    }
+    out
+}
+
+/// Linear sampled gradient colour at normalized
+/// (u, v): what the fragment multiplies into the
+/// white body base after its sRGB decode.
+pub fn sample_gradient_linear(u: f32, v: f32) -> Rgb {
+    srgb_to_linear(sample_gradient_srgb(u, v))
+}
+
+/// Ball gradient coordinate: disc height w (normal.y)
+/// in [-1, 1] -> v in [0, 1], top (w = 1) at image
+/// row 0. u is fixed mid-ramp (columns identical).
+pub fn gradient_v_for_w(w: f32) -> f32 {
+    0.5 - 0.5 * w.clamp(-1.0, 1.0)
+}
+
+pub fn gradient_linear_for_w(w: f32) -> Rgb {
+    sample_gradient_linear(0.5, gradient_v_for_w(w))
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // Regenerated texels: exact shape, endpoint rows
+    // byte-exact, columns identical, green channel
+    // monotone non-decreasing top -> bottom.
+    let texels = gradient_texels_rgba();
+    expect(
+        texels.len()
+            == (GRADIENT_WIDTH * GRADIENT_HEIGHT * 4) as usize
+            && texels[0] == 240
+            && texels[1] == 101
+            && texels[2] == 48
+            && texels[3] == 255,
+        "gradient texels shape + top row #f06530",
+    )?;
+    let last = texels.len() - 4;
+    expect(
+        texels[last] == 255
+            && texels[last + 1] == 171
+            && texels[last + 2] == 69,
+        "gradient bottom row #ffab45",
+    )?;
+    let mut columns_same = true;
+    let mut monotone = true;
+    let mut prev_g = 0u8;
+    let mut row = 0usize;
+    while row < GRADIENT_HEIGHT as usize {
+        let base = row * GRADIENT_WIDTH as usize * 4;
+        let mut col = 1usize;
+        while col < GRADIENT_WIDTH as usize {
+            let o = base + col * 4;
+            if texels[o] != texels[base]
+                || texels[o + 1] != texels[base + 1]
+                || texels[o + 2] != texels[base + 2]
+            {
+                columns_same = false;
+            }
+            col += 1;
+        }
+        if texels[base + 1] < prev_g {
+            monotone = false;
+        }
+        prev_g = texels[base + 1];
+        row += 1;
+    }
+    expect(
+        columns_same && monotone,
+        "gradient columns identical, green monotone",
+    )?;
+    passed += 1;
+    // Analytic sampler: texel-centre exactness,
+    // clamp-to-edge outside [0,1], u invariance, and
+    // bilinear midpoint = average of neighbour rows.
+    let centre_top =
+        sample_gradient_srgb(0.5, 0.5 / 256.0);
+    expect(
+        close(centre_top[0], 240.0 / 255.0, 1e-6)
+            && close(centre_top[1], 101.0 / 255.0, 1e-6)
+            && close(centre_top[2], 48.0 / 255.0, 1e-6),
+        "gradient sample at top texel centre exact",
+    )?;
+    let clamped_hi = sample_gradient_srgb(0.5, 2.0);
+    let clamped_lo = sample_gradient_srgb(0.5, -1.0);
+    expect(
+        close(clamped_hi[1], 171.0 / 255.0, 1e-6)
+            && close(clamped_lo[1], 101.0 / 255.0, 1e-6)
+            && sample_gradient_srgb(0.0, 0.3)
+                == sample_gradient_srgb(1.0, 0.3),
+        "gradient clamp-to-edge + u invariance",
+    )?;
+    let row_a = row_bytes(100);
+    let row_b = row_bytes(101);
+    let between =
+        sample_gradient_srgb(0.5, 101.0 / 256.0);
+    expect(
+        close(
+            between[1],
+            (row_a[1] as f32 + row_b[1] as f32) * 0.5
+                / 255.0,
+            1e-6,
+        ),
+        "gradient bilinear between rows is average",
+    )?;
+    passed += 1;
+    // Linear decode + ball coordinate: top darker and
+    // redder (lower green) than bottom, centre between
+    // them, and the w-mean of the sampled ramp is NOT
+    // the old linear midpoint (sampling really varies;
+    // difference bounded and reported in docs).
+    let top = gradient_linear_for_w(1.0);
+    let bottom = gradient_linear_for_w(-1.0);
+    let mid = gradient_linear_for_w(0.0);
+    expect(
+        top[1] < mid[1]
+            && mid[1] < bottom[1]
+            && top[0] > top[1]
+            && top[1] > top[2]
+            && bottom[0] > bottom[1]
+            && gradient_v_for_w(1.0) == 0.0
+            && gradient_v_for_w(-1.0) == 1.0
+            && gradient_v_for_w(5.0) == 0.0,
+        "gradient ball coordinate top dark bottom light",
+    )?;
+    let mut mean = [0.0f32; 3];
+    let steps = 512usize;
+    let mut i = 0usize;
+    while i < steps {
+        let w = -1.0
+            + 2.0 * (i as f32 + 0.5) / steps as f32;
+        let c = gradient_linear_for_w(w);
+        mean[0] += c[0] / steps as f32;
+        mean[1] += c[1] / steps as f32;
+        mean[2] += c[2] / steps as f32;
+        i += 1;
+    }
+    let old_mid = [
+        0.5 * (top[0] + bottom[0]),
+        0.5 * (top[1] + bottom[1]),
+        0.5 * (top[2] + bottom[2]),
+    ];
+    expect(
+        (mean[1] - old_mid[1]).abs() > 0.001
+            && (mean[1] - old_mid[1]).abs() < 0.05
+            && mean[0] > 0.8
+            && mean[2] < 0.1,
+        "gradient sampled mean differs from midpoint",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

@@ -1,0 +1,363 @@
+// Gradient texture GPU upload (eevee branch,
+// material line): regenerated gradient texels
+// (hb_eevee_material::gradient) into a sampled
+// Vulkan image + linear clamp sampler, bound at
+// descriptor binding 1 of the ball and frame
+// fragments. Standalone-root module only (declared
+// by gpu_main.rt, never in lib.rt): foreign calls go
+// through hb_gpu helpers / hb_gpu::sys exactly like
+// the rest of the GPU face, hb_cli never links it.
+//
+// Upload is a real staging-buffer copy with layout
+// transitions UNDEFINED -> TRANSFER_DST ->
+// SHADER_READ_ONLY, fence-waited; any failure is a
+// loud ProbeOutcome error, never a CPU fallback or a
+// silently unbound sampler. SwiftShader software
+// Vulkan is the device here (pinned ICD in
+// gpu_probe.ml); bob traced remains sole acceptance
+// and frames land in build/ only.
+
+use hb_eevee_material::gradient::{
+    gradient_texels_rgba, GRADIENT_HEIGHT, GRADIENT_WIDTH,
+};
+use hb_gpu::fog_depth::{
+    create_fog_image, DescriptorImageInfo, FogImage,
+    SamplerCreateInfo,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::geometry::{
+    upload_host_buffer, GeometryOutcome, HostBuffer,
+};
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::sys::*;
+
+// sys carries the NEAREST forms; linear values are
+// the Vulkan spec constants (same local-constant
+// pattern as other eevee GPU modules).
+const FILTER_LINEAR: u32 = 1;
+const MIPMAP_MODE_LINEAR: u32 = 1;
+
+#[derive(Drop)]
+pub struct GradientTexture {
+    pub image: FogImage,
+    pub sampler: VkHandle,
+    pub staging: HostBuffer,
+}
+
+impl GradientTexture {
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        if self.sampler != 0 {
+            vkDestroySampler(
+                device, self.sampler, std::ptr::null(),
+            );
+        }
+        self.image.destroy(device);
+        self.staging.destroy(device);
+    }
+
+    pub fn descriptor_info(&self) -> DescriptorImageInfo {
+        DescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: self.image.view,
+            image_layout:
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        }
+    }
+}
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(
+            String::from(
+                "eevee material gradient: geometry \
+                 outcome misuse",
+            ),
+        )),
+    }
+}
+
+unsafe fn create_linear_sampler(
+    device: VkHandle,
+) -> Result<VkHandle, ProbeOutcome> {
+    let info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: FILTER_LINEAR,
+        min_filter: FILTER_LINEAR,
+        mipmap_mode: MIPMAP_MODE_LINEAR,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let mut sampler: VkHandle = 0;
+    let r = vkCreateSampler(
+        device,
+        &info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(gradient)", r));
+    }
+    Ok(sampler)
+}
+
+unsafe fn barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    old_layout: u32,
+    new_layout: u32,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+) {
+    let b = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd, src_stage, dst_stage, 0, 0, std::ptr::null(),
+        0, std::ptr::null(), 1, &b,
+    );
+}
+
+/// Create + upload the gradient texture. Texel bytes
+/// come from gradient.rt regeneration, never a file.
+pub unsafe fn upload_gradient_texture(
+    dev: &FogDevice,
+) -> Result<GradientTexture, ProbeOutcome> {
+    let texels = gradient_texels_rgba();
+    let staging = map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_TRANSFER_SRC,
+        &texels[..],
+        "eevee material gradient staging",
+    ))?;
+    let image = match create_fog_image(
+        dev.device,
+        &dev.type_flags[..],
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_COLOR,
+        GRADIENT_WIDTH,
+        GRADIENT_HEIGHT,
+        "eevee material gradient texture",
+    ) {
+        Ok(img) => img,
+        Err(e) => {
+            staging.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    let sampler = match create_linear_sampler(dev.device) {
+        Ok(s) => s,
+        Err(e) => {
+            image.destroy(dev.device);
+            staging.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    let texture = GradientTexture {
+        image,
+        sampler,
+        staging,
+    };
+    match copy_staging(dev, &texture) {
+        Ok(()) => Ok(texture),
+        Err(e) => {
+            texture.destroy(dev.device);
+            Err(e)
+        }
+    }
+}
+
+unsafe fn copy_staging(
+    dev: &FogDevice,
+    texture: &GradientTexture,
+) -> Result<(), ProbeOutcome> {
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        dev.device, &pool_info, std::ptr::null(), &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateCommandPool(gradient upload)",
+            r,
+        ));
+    }
+    let result = copy_inner(dev, pool, texture);
+    vkDestroyCommandPool(dev.device, pool, std::ptr::null());
+    result
+}
+
+unsafe fn copy_inner(
+    dev: &FogDevice,
+    pool: VkHandle,
+    texture: &GradientTexture,
+) -> Result<(), ProbeOutcome> {
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(
+        dev.device, &alloc_info, &mut cmd,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkAllocateCommandBuffers(gradient upload)",
+            r,
+        ));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkBeginCommandBuffer(gradient upload)",
+            r,
+        ));
+    }
+    barrier(
+        cmd,
+        texture.image.image,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        VK_ACCESS_TRANSFER_WRITE,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D {
+            width: GRADIENT_WIDTH,
+            height: GRADIENT_HEIGHT,
+            depth: 1,
+        },
+    };
+    vkCmdCopyBufferToImage(
+        cmd,
+        texture.staging.buffer,
+        texture.image.image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &region,
+    );
+    barrier(
+        cmd,
+        texture.image.image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_ACCESS_SHADER_READ,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkEndCommandBuffer(gradient upload)",
+            r,
+        ));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(
+        dev.device, &fence_info, std::ptr::null(), &mut fence,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(gradient upload)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(dev.queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(dev.device, fence, std::ptr::null());
+        return Err(err_at(
+            "vkQueueSubmit(gradient upload)",
+            r,
+        ));
+    }
+    let r =
+        vkWaitForFences(dev.device, 1, &fence, 1, 30_000_000_000);
+    vkDestroyFence(dev.device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkWaitForFences(gradient upload)",
+            r,
+        ));
+    }
+    Ok(())
+}

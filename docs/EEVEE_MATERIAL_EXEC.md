@@ -266,9 +266,9 @@ vcolor 全部经 uniform buffer 进自有 GLSL BxDF，SwiftShader
 
 ### 缺口 loud 登记（不假执行）
 
-- **gradient texture**：body 渐变只绑一个 vcolor uniform
-  值（中点），逐顶点/逐像素渐变采样未做；
-  vertexColorGamma 无 typed slot（上游登记残余）。
+- **gradient texture**：当时只绑 vcolor 中点——已被下节
+  真采样取代；vertexColorGamma 无 typed slot 仍是
+  上游登记残余。
 - **area 灯**：方向光 power/d² 命名校准，非 area 积分、
   无 LTC/阴影；**envAtlas**：常数 studio 0.25 env 项，
   无 atlas 采样/IBL；planar 地板反射、fog/bloom/
@@ -277,3 +277,85 @@ vcolor 全部经 uniform buffer 进自有 GLSL BxDF，SwiftShader
 - welcome 无金属（9 材质 metallic 全 0，selftest 钉住），
   金属 BxDF 仍只有参考球验证；真显卡未验（SwiftShader
   软件 Vulkan）。
+
+## Gradient 纹理真采样（uniform 门 + sampler，SwiftShader 真 draw）
+
+攻掉上一节的 gradient blocked：welcome body 不再用
+vcolor 线性中点，改为真采样渐变纹理。bob traced 仍
+唯一验收；帧只进 `build/`，不进 preview/台账。
+
+- `src/gradient.rt`（305 行，纯模块进 lib）：texel
+  **重生成不搬表**——端点 #f06530（row0 顶）/#ffab45
+  （末行底），16×256、t=1-row/255 字节 lerp 舍入，
+  与 welcome 生成器文档公式同语义，不读 PNG、本 crate
+  不做 IO。CPU 解析采样 = Vulkan linear filtering
+  （texel 中心、clamp-to-edge）+ sRGB 分段解码；
+  球面梯度坐标 w=normal.y∈[-1,1]→v=0.5-0.5w
+  （顶暗红橙、底亮黄橙，同 PNG 行序）。解析值：
+  top 线性 (0.871367,0.130136,0.029557)、mid
+  (0.934393,0.246201,0.043020)、bottom
+  (1.000000,0.407240,0.059511)；mid 绿 0.246 ≠
+  旧线性中点绿 0.269，采样均值与中点差由 selftest
+  钉住（>0.001 且 <0.05）。texel 16384B。
+- GLSL 通道：ball uniform 15→16 vec4（256B，
+  `gradient_enable` offset 240）+ `layout(binding=1)
+  uniform sampler2D gradient_tex`；frame 每材质
+  6→7 vec4（63→72 vec4、1008→1152B，body gradient
+  flag 在 frame offset 352）+ 同一 sampler。
+  fragment 在 `base_tint` 里 texture() 采样→sRGB
+  pow 解码（渐变通道全 ≥48/255 在分段膝点之上，
+  与 CPU 分段式严格一致）→乘白底；vcolor 通道保留，
+  body 的中点值留作对照记录、禁用。CPU mirror
+  `effective_material_at(params, n.y)` 同步采样，
+  ball/frame/welcome stats 全走同一路径。
+- `src/gradient_gpu.rt`（363 行，standalone 根模块，
+  不进 lib、hb_cli 不链）：staging buffer 真 copy
+  上传（UNDEFINED→TRANSFER_DST→SHADER_READ_ONLY
+  barrier + fence），linear/clamp sampler，ball 与
+  frame descriptor 均绑 binding0 uniform + binding1
+  combined sampler（immutable sampler 同绑）。
+  失败 loud ProbeOutcome，不回退 CPU、不假绑。
+- welcome body：`gradient_enable=true`（9 材质仅
+  body，selftest 钉住），vcolor_enable=false。
+
+### 量化（2027-01-01 本机 SwiftShader 软件 Vulkan 实测）
+
+- device SwiftShader Device (Subzero)；ball fragment
+  SPIR-V 4886→5209 词，frame fragment 8547→9192 词；
+  uniform layout lowering 断言 256B/16 与 1152B/72
+  全过。crate selftest 53→58（gradient +3、glsl
+  gradient 门 +1、welcome 梯度变化 +1）。
+- readback vs CPU 解析镜像逐像素：welcome_body
+  mean 0.4184B、max 1B、bad 0（25600px）；frame
+  mean 0.4353B、max 1B、bad 0（230400px），frame
+  PPM vs 逐球 contact 最大差仍 0B；其余 8 球与
+  lambert/ON 数值不变。负向探针：body gradient
+  门关（白底）真 draw mean 0.4158B/max 1B/bad 0 且
+  与采样版 readback 不同（sampler 真执行）；
+  坏 ICD BLOCKED exit 3、无帧。
+- body 量化变化（采样取代中点）：线性 disc 均值
+  亮度 0.3537→0.3315，disc RGB 线性
+  (0.706394,0.242435,0.109199)，显示 disc
+  161.0,104.6,57.5（原 161.1,109.1,58.5），与 bob
+  traced body 区域亮度比 1.339→1.302（仍偏亮，
+  主因未施加 exposure/tonemap，非梯度本身；不是
+  相似度分数）。frame body 格中心 170,109,56。
+  产物 `build/eevee-material-welcome-body.ppm`、
+  `...-body-gradient-off.ppm`、contact/frame PPM
+  （+ 本地转 PNG 目检：顶暗红橙→底亮黄橙渐变
+  可见），全在 build/ 不进仓。
+
+### 残余（loud 登记，不假修）
+
+- **area 灯**：仍方向光 power/d² 命名校准，非
+  LTC/rect 积分、无阴影；`area_light_integration_
+  blocked` 在 lib 显式拒绝（selftest 钉住）。
+  接通属 light 线面，本线不冒充。
+- **envAtlas**：仍常数 studio 0.25 env 项，无 atlas
+  采样/IBL；`env_atlas_blocked` 显式拒绝。接通属
+  probe 线面。
+- 场景几何 UV/顶点色插值未做：球面以 disc 高度
+  w 作顶点梯度类比坐标，真几何插值是合成线面；
+  vertexColorGamma 无 typed slot（上游残余）；
+  planar/fog/bloom/neutral/exposure 未施加；
+  welcome 无金属；真显卡未验（SwiftShader）。

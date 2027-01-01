@@ -249,12 +249,12 @@ let () =
      && value "spirv_fragment_words" > 500.)
     (Printf.sprintf "vert %.0f frag %.0f"
        (value "spirv_vertex_words") (value "spirv_fragment_words"));
-  check "ball uniform block 240B / 15 members (vcolor)"
-    (value "ball_uniform_block_bytes" = 240.
-     && value "ball_uniform_members" = 15.) "";
-  check "frame uniform block 1008B / 63 members (9 mats)"
-    (value "frame_uniform_block_bytes" = 1008.
-     && value "frame_uniform_members" = 63.) "";
+  check "ball uniform block 256B / 16 members (gradient)"
+    (value "ball_uniform_block_bytes" = 256.
+     && value "ball_uniform_members" = 16.) "";
+  check "frame uniform block 1152B / 72 members (9 mats)"
+    (value "frame_uniform_block_bytes" = 1152.
+     && value "frame_uniform_members" = 72.) "";
   check "frame draw readback vs CPU mean<=1 max<=4 bad=0"
     (value "gpu_frame_mean_err" <= 1.
      && value "gpu_frame_max_err" <= 4.
@@ -281,7 +281,8 @@ let () =
       "welcome_floor"; "welcome_body"; "welcome_logo";
       "welcome_pupil"; "welcome_cheek";
       "welcome_backdrop"; "welcome_softbox_l";
-      "welcome_softbox_r"; "welcome_sparkle" ];
+      "welcome_softbox_r"; "welcome_sparkle";
+      "welcome_body_gradient_off" ];
   check "welcome surfaces drawn + distinct"
     (value "gpu_welcome_surfaces" = 9.
      && value "gpu_welcome_distinct" = 1.) "";
@@ -312,6 +313,10 @@ let () =
     (value "gpu_oren_nayar_differs" = 1.) "";
   check "lambert rerun byte-identical"
     (value "gpu_lambert_rerun_identical" = 1.) "";
+  check "gradient texture uploaded + gate differs"
+    (value "gpu_gradient_texture_uploaded" = 1.
+     && value "gpu_gradient_texel_bytes" = 16384.
+     && value "gpu_gradient_gate_differs" = 1.) "";
   check "gpu_material_ok" (value "gpu_material_ok" = 1.) "";
   (* Independent PPM re-parse of both evidence images. *)
   let header = "P6\n160 160\n255\n" in
@@ -545,7 +550,8 @@ let () =
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
     [ "src/glsl.rt"; "src/gpu_main.rt"; "src/welcome.rt";
-      "src/frame.rt";
+      "src/frame.rt"; "src/gradient.rt";
+      "src/gradient_gpu.rt";
       "src/lib.rt"; "gpu_probe.ml" ];
   if !failures > 0 then begin
     Printf.printf "gpu_probe FAILED: %d failures\n" !failures;
