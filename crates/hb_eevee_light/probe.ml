@@ -620,9 +620,9 @@ let () =
        && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
        && gv "cpu_ltc_specular_max_rel_err" <= 0.10
        && gv "cpu_ltc_specular_max_abs_err" <= 0.05
+       && gv "cpu_ltc_shape_rms1" <= 0.35 && gv "cpu_ltc_shape_max1" <= 3.0 && gv "cpu_ltc_shape_max0" >= 10.0
        && gv "cpu_ltc_streak" > 5.
-       && abs_float (gv "cpu_ltc_streak"
-                     -. gv "cpu_ltc_streak_quadrature")
+       && abs_float (gv "cpu_ltc_streak" -. gv "cpu_ltc_streak_quadrature")
           <= 0.05 *. gv "cpu_ltc_streak_quadrature")
       (Printf.sprintf
          "cases %.0f diff_rel %.6f spec_rel %.4f spec_abs %.4f streak %.4f/%.4f"
