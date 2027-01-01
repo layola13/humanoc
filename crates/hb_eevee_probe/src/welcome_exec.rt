@@ -25,6 +25,10 @@
 // preview/ledger.
 
 use hb_eevee_probe::mirror::ppm_bytes;
+use hb_eevee_probe::planar_blur::{
+    gradient_energy, mip_extent, planar_roughness_lod,
+    PLANAR_MIP_LEVELS,
+};
 use hb_eevee_probe::types::{vec3, Vec3};
 use hb_eevee_probe::welcome_glb::soup_bytes;
 use hb_gpu::fog_depth::create_color_render_pass;
@@ -88,6 +92,18 @@ pub struct WelcomeStats {
     pub clip_yaw_deg: f64,
     pub clip_end_yaw_deg: f64,
     pub clip_capture_diff_px: usize,
+    pub planar_mip_levels: usize,
+    pub capture_mip_peak0: f64,
+    pub capture_mip_peak_last: f64,
+    pub capture_mip_mean0: f64,
+    pub capture_mip_mean_last: f64,
+    pub floor_lod_rough: f64,
+    pub floor_grad_sharp: f64,
+    pub floor_grad_blur: f64,
+    pub floor_grad_rough: f64,
+    pub sharp_contrib_mean: f64,
+    pub rough_mean_lum: f64,
+    pub sharp_mean_lum: f64,
     pub checks: usize,
 }
 
@@ -145,6 +161,41 @@ pub fn run_welcome(
         Ok(evidence) => Ok((stats, evidence)),
         Err(outcome) => Err(fail_of(outcome)),
     }
+}
+
+/// Build the planar capture mip chain (blur round):
+/// convolve draws mip k-1 -> mip k for k=1..levels,
+/// bilinear 2x2 box, same form as the atlas convolve.
+/// Returns each generated level's readback texels so
+/// peak/mean per level are asserted, not assumed.
+#[allow(clippy::too_many_arguments)]
+unsafe fn convolve_capture_mips(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    image: VkHandle,
+    mip_views: &[VkHandle],
+    stats: &mut WelcomeStats,
+) -> Result<Vec<Vec<Vec3>>, ProbeOutcome> {
+    let mut levels: Vec<Vec<Vec3>> = Vec::new();
+    let mut mip = 1usize;
+    while mip < PLANAR_MIP_LEVELS {
+        let w = mip_extent(WELCOME_W, mip) as u32;
+        let h = mip_extent(WELCOME_H, mip) as u32;
+        levels.push(run_pass(
+            chain, dev, vertex, rp_sampled, rp_color,
+            rb_buffer, rb_memory, "welcome-planar-convolve",
+            welcome_shaders::convolve_glsl().as_str(),
+            &[mip_views[mip - 1]], image, mip_views[mip],
+            mip as u32, w, h, true, stats,
+        )?);
+        mip += 1;
+    }
+    Ok(levels)
 }
 
 unsafe fn run_chain(
@@ -321,11 +372,12 @@ unsafe fn run_chain(
     // fragment shader), env on/off twins + clip-end twin.
     let capture_img = create_hdr_image(
         device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
-        1, "welcome probe planar capture",
+        PLANAR_MIP_LEVELS as u32, "welcome probe planar capture",
     )?;
     let capture_image = capture_img.image;
     let capture_view = capture_img.view;
     let capture_mip0 = capture_img.mip_views[0];
+    let capture_mip_views = capture_img.mip_views.clone();
     chain.images.push(capture_img);
     let capture_bg = |env_on: bool| {
         welcome_shaders::background_glsl(
@@ -335,7 +387,7 @@ unsafe fn run_chain(
     let capture_frag = |env_on: bool| {
         welcome_shaders::raster_fragment_glsl(
             params, mirror_cam, aspect, env_on, false, false,
-            true, 1.0,
+            true, 1.0, 1.0,
         )
     };
     let gpu_capture = run_raster_frame(
@@ -345,16 +397,26 @@ unsafe fn run_chain(
         &[atlas_view], capture_image, capture_mip0,
         capture_vb, capture_vc, stats,
     )?;
+    // Roughness-blur mip chain over the capture RT: the
+    // floor fragment textureLod-samples these levels.
+    let capture_mips = convolve_capture_mips(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, capture_image,
+        &capture_mip_views, stats,
+    )?;
     // Env-off twin capture: composite factorial needs the
     // planar mirror rendered without atlas sampling, or
     // the env-off frame keeps env light inside the mirror.
     let capture_noenv_img = create_hdr_image(
         device, type_flags, WELCOME_W as u32, WELCOME_H as u32,
-        1, "welcome probe planar capture env-off",
+        PLANAR_MIP_LEVELS as u32,
+        "welcome probe planar capture env-off",
     )?;
     let capture_noenv_image = capture_noenv_img.image;
     let capture_noenv_view = capture_noenv_img.view;
     let capture_noenv_mip0 = capture_noenv_img.mip_views[0];
+    let capture_noenv_mip_views =
+        capture_noenv_img.mip_views.clone();
     chain.images.push(capture_noenv_img);
     let gpu_capture_noenv = run_raster_frame(
         chain, dev, vertex, capture_vs, rp_sampled, rp_color,
@@ -362,6 +424,11 @@ unsafe fn run_chain(
         capture_bg(false).as_str(), capture_frag(false).as_str(),
         &[atlas_view], capture_noenv_image, capture_noenv_mip0,
         capture_vb, capture_vc, stats,
+    )?;
+    convolve_capture_mips(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, capture_noenv_image,
+        &capture_noenv_mip_views, stats,
     )?;
     // Clip-end twin: same mirrored capture at clip
     // t=duration (yaw +18). The pixel diff against the
@@ -436,16 +503,22 @@ unsafe fn run_chain(
     let main_image = main_img.image;
     let main_view = main_img.mip_views[0];
     chain.images.push(main_img);
+    // blur_scale: 1 = scene-roughness mip blur (the
+    // composite frame), 0 = previous sharp lod-0 mirror
+    // A/B control, 2.5 = rough sweep proof. Only the
+    // floor planar lod changes between blur variants.
     let variants = [
-        ("welcome-composite", true, true),
-        ("welcome-main-planar-off", false, true),
-        ("welcome-main-env-off", true, false),
-        ("welcome-main-both-off", false, false),
+        ("welcome-composite", true, true, 1.0),
+        ("welcome-main-planar-off", false, true, 1.0),
+        ("welcome-main-env-off", true, false, 1.0),
+        ("welcome-main-both-off", false, false, 1.0),
+        ("welcome-main-sharp", true, true, 0.0),
+        ("welcome-main-blur-rough", true, true, 2.5),
     ];
     let mut frames: Vec<Vec<Vec3>> = Vec::new();
     let mut vi = 0usize;
     while vi < variants.len() {
-        let (name, reflect_on, env_on) = variants[vi];
+        let (name, reflect_on, env_on, blur_scale) = variants[vi];
         let cap_view =
             if env_on { capture_view } else { capture_noenv_view };
         frames.push(run_raster_frame(
@@ -458,7 +531,7 @@ unsafe fn run_chain(
             .as_str(),
             welcome_shaders::raster_fragment_glsl(
                 params, params.cam, aspect, env_on, reflect_on,
-                true, false, main_scale,
+                true, false, main_scale, blur_scale,
             )
             .as_str(),
             &[atlas_view, cap_view], main_image, main_view,
@@ -470,6 +543,8 @@ unsafe fn run_chain(
     let planar_off = &frames[1];
     let env_off = &frames[2];
     let both_off = &frames[3];
+    let sharp = &frames[4];
+    let rough_blur = &frames[5];
     let mean_lum = |px: &[Vec3]| {
         let mut s = 0.0;
         let mut i = 0usize;
@@ -620,6 +695,99 @@ unsafe fn run_chain(
     }
     stats.checks += 1;
 
+    // ---- planar roughness blur quantification ----
+    // Reflection-only images (variant - planar_off) over
+    // the floor mask: gradient energy must drop sharp ->
+    // scene-roughness blur -> rough sweep, while the
+    // mean reflection contribution is preserved (blur
+    // redistributes, it does not dim). Capture mip
+    // peak must fall and mean stay put (box convolve).
+    stats.planar_mip_levels = PLANAR_MIP_LEVELS;
+    stats.floor_lod_rough =
+        planar_roughness_lod(params.floor_rough, 5.0);
+    stats.sharp_mean_lum = mean_lum(sharp);
+    stats.rough_mean_lum = mean_lum(rough_blur);
+    let mut floor_mask: Vec<bool> = Vec::new();
+    let mut refl_sharp: Vec<Vec3> = Vec::new();
+    let mut refl_blur: Vec<Vec3> = Vec::new();
+    let mut refl_rough: Vec<Vec3> = Vec::new();
+    let mut sharp_sum = 0.0f64;
+    i = 0;
+    while i < on.len() {
+        let d = on[i].sub(planar_off[i]);
+        floor_mask.push(lum(d).abs() > 0.002);
+        refl_blur.push(d);
+        let ds = sharp[i].sub(planar_off[i]);
+        refl_sharp.push(ds);
+        if floor_mask[i] {
+            sharp_sum += lum(ds);
+        }
+        refl_rough.push(rough_blur[i].sub(planar_off[i]));
+        i += 1;
+    }
+    if stats.floor_px > 0 {
+        stats.sharp_contrib_mean =
+            sharp_sum / stats.floor_px as f64;
+    }
+    stats.floor_grad_sharp = gradient_energy(
+        &refl_sharp, WELCOME_W, WELCOME_H, &floor_mask,
+    );
+    stats.floor_grad_blur = gradient_energy(
+        &refl_blur, WELCOME_W, WELCOME_H, &floor_mask,
+    );
+    stats.floor_grad_rough = gradient_energy(
+        &refl_rough, WELCOME_W, WELCOME_H, &floor_mask,
+    );
+    let mip_last = &capture_mips[capture_mips.len() - 1];
+    stats.capture_mip_peak0 = peak(&gpu_capture);
+    stats.capture_mip_peak_last = peak(mip_last);
+    stats.capture_mip_mean0 = mean_lum(&gpu_capture);
+    stats.capture_mip_mean_last = mean_lum(mip_last);
+    println!(
+        "gpu: welcome planar blur mips {} floor rough {:.3} \
+         lod@5m {:.2} (dist3 {:.2} dist20 {:.2}); floor \
+         reflection gradient sharp {:.5} blur {:.5} \
+         rough-sweep {:.5}; contrib mean sharp {:.4} \
+         blur {:.4}; capture mip peak {:.3}->{:.3} mean \
+         {:.4}->{:.4}; mean lum sharp {:.4} blur {:.4} \
+         rough {:.4}",
+        stats.planar_mip_levels, params.floor_rough,
+        stats.floor_lod_rough,
+        planar_roughness_lod(params.floor_rough, 3.0),
+        planar_roughness_lod(params.floor_rough, 20.0),
+        stats.floor_grad_sharp, stats.floor_grad_blur,
+        stats.floor_grad_rough, stats.sharp_contrib_mean,
+        stats.floor_contrib_mean, stats.capture_mip_peak0,
+        stats.capture_mip_peak_last, stats.capture_mip_mean0,
+        stats.capture_mip_mean_last, stats.sharp_mean_lum,
+        stats.main_mean_lum, stats.rough_mean_lum
+    );
+    if stats.floor_grad_blur >= stats.floor_grad_sharp * 0.9
+        || stats.floor_grad_rough >= stats.floor_grad_blur
+        || stats.capture_mip_peak_last
+            >= stats.capture_mip_peak0
+        || (stats.capture_mip_mean_last
+            - stats.capture_mip_mean0)
+            .abs()
+            > stats.capture_mip_mean0 * 0.1
+        || (stats.floor_contrib_mean
+            - stats.sharp_contrib_mean)
+            .abs()
+            > stats.sharp_contrib_mean * 0.2
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe planar roughness blur weak: grad \
+             sharp {} blur {} rough {} contrib sharp {} \
+             blur {} mip peak {}->{} mean {}->{}",
+            stats.floor_grad_sharp, stats.floor_grad_blur,
+            stats.floor_grad_rough, stats.sharp_contrib_mean,
+            stats.floor_contrib_mean, stats.capture_mip_peak0,
+            stats.capture_mip_peak_last,
+            stats.capture_mip_mean0, stats.capture_mip_mean_last
+        )));
+    }
+    stats.checks += 1;
+
     // ---- evidence PPMs (GPU readback texels) ----
     let mut diff: Vec<Vec3> = Vec::new();
     let mut composite_diff: Vec<Vec3> = Vec::new();
@@ -668,7 +836,16 @@ unsafe fn run_chain(
         x_off += extent + 2;
         mip += 1;
     }
-    let frames_out: [(&str, &Vec<Vec3>); 9] = [
+    let mut blur_diff: Vec<Vec3> = Vec::new();
+    i = 0;
+    while i < on.len() {
+        let d = sharp[i].sub(on[i]);
+        blur_diff.push(vec3(
+            0.08 + d.x * 4.0, 0.08 + d.y * 4.0, 0.08 + d.z * 4.0,
+        ));
+        i += 1;
+    }
+    let frames_out: [(&str, &Vec<Vec3>); 12] = [
         ("eevee-probe-welcome.ppm", on),
         ("eevee-probe-welcome-off.ppm", planar_off),
         ("eevee-probe-welcome-diff.ppm", &diff),
@@ -681,6 +858,9 @@ unsafe fn run_chain(
             "eevee-probe-welcome-capture-clip-end.ppm",
             &gpu_capture_clip_end,
         ),
+        ("eevee-probe-welcome-sharp.ppm", sharp),
+        ("eevee-probe-welcome-blur-rough.ppm", rough_blur),
+        ("eevee-probe-welcome-blur-diff.ppm", &blur_diff),
     ];
     let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
     i = 0;
@@ -694,6 +874,48 @@ unsafe fn run_chain(
     evidence.push((
         String::from("eevee-probe-welcome-atlas.ppm"),
         ppm_bytes(strip_w, ATLAS_EXTENT, &strip),
+    ));
+    // Planar capture mip strip: level 0 then each
+    // convolve level, top-aligned, so the roughness
+    // blur chain is visible in one PPM.
+    let mut cap_strip_w = 0usize;
+    mip = 0;
+    while mip < PLANAR_MIP_LEVELS {
+        cap_strip_w += mip_extent(WELCOME_W, mip) + 2;
+        mip += 1;
+    }
+    let mut cap_strip: Vec<Vec3> = Vec::new();
+    i = 0;
+    while i < cap_strip_w * WELCOME_H {
+        cap_strip.push(vec3(0.02, 0.02, 0.02));
+        i += 1;
+    }
+    x_off = 0;
+    mip = 0;
+    while mip < PLANAR_MIP_LEVELS {
+        let w = mip_extent(WELCOME_W, mip);
+        let h = mip_extent(WELCOME_H, mip);
+        let texels: &[Vec3] = if mip == 0 {
+            &gpu_capture
+        } else {
+            &capture_mips[mip - 1]
+        };
+        let mut y = 0usize;
+        while y < h {
+            let mut x = 0usize;
+            while x < w {
+                cap_strip[y * cap_strip_w + x_off + x] =
+                    texels[y * w + x];
+                x += 1;
+            }
+            y += 1;
+        }
+        x_off += w + 2;
+        mip += 1;
+    }
+    evidence.push((
+        String::from("eevee-probe-welcome-capture-mips.ppm"),
+        ppm_bytes(cap_strip_w, WELCOME_H, &cap_strip),
     ));
     Ok(evidence)
 }

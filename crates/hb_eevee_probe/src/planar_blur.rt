@@ -1,0 +1,330 @@
+// Planar roughness blur (eevee line 4, blur round):
+// the planar capture RT now carries a real mip chain
+// and the reflector fragment samples it with
+// textureLod at a lod derived from the reflector
+// roughness (plus a viewing-distance term), so a
+// glossy-but-not-mirror floor softens its reflection
+// instead of showing a razor-sharp mirror. This module
+// is the CPU reference + single source of the lod
+// constants the welcome GLSL injects (welcome_shaders
+// reads them from here, no second copy); the GPU face
+// builds the same chain with convolve draws into each
+// mip of the capture image (welcome_exec) and the
+// trilinear sampler does the interpolation. Own
+// formulation, no upstream shader code copied (GPL
+// reference read-only, not consulted). Anisotropic /
+// GGX-shaped planar blur stays loud blocked: the mip
+// blur is isotropic box convolve, registered as such.
+// Bob traced remains the sole acceptance truth.
+
+use crate::types::{clamp, vec3, Vec3};
+
+/// Mip levels in the planar capture chain: 854x480 ->
+/// 427x240 -> 213x120 -> 106x60 -> 53x30 -> 26x15 ->
+/// 13x7. Roughness 1 would clamp at the last level.
+pub const PLANAR_MIP_LEVELS: usize = 7;
+
+/// Lod per unit roughness. The welcome floor is
+/// roughness 0.07 (parsed from the .humanoc), which
+/// lands near lod 1.7 before the distance term: a
+/// visible softening of the mirror image while the
+/// body/softbox shapes stay readable, matching the
+/// soft glossy reflection in bob traced welcome
+/// better than the previous lod-0 sharp mirror.
+/// Calibration constant, named as such; it is not an
+/// upstream value.
+pub const PLANAR_ROUGH_LOD_SCALE: f64 = 24.0;
+
+/// Extra lod per doubling of viewing distance past
+/// PLANAR_DIST_LOD_REF, capped: far floor points see
+/// the reflected scene compressed at grazing angle,
+/// so their reflection footprint covers more capture
+/// texels and blurs more.
+pub const PLANAR_DIST_LOD_REF: f64 = 3.0;
+pub const PLANAR_DIST_LOD_SCALE: f64 = 0.5;
+pub const PLANAR_DIST_LOD_MAX: f64 = 1.0;
+
+/// Roughness (+ distance) -> mip lod, clamped to the
+/// chain. Monotone non-decreasing in both inputs;
+/// roughness 0 at reference distance is lod 0 (true
+/// mirror). The welcome fragment shader evaluates
+/// this same formula in GLSL with these constants.
+pub fn planar_roughness_lod(roughness: f64, dist: f64) -> f64 {
+    let rough = clamp(roughness, 0.0, 1.0);
+    let dist_term = clamp(
+        (dist.max(PLANAR_DIST_LOD_REF) / PLANAR_DIST_LOD_REF)
+            .log2()
+            * PLANAR_DIST_LOD_SCALE,
+        0.0,
+        PLANAR_DIST_LOD_MAX,
+    );
+    clamp(
+        rough * PLANAR_ROUGH_LOD_SCALE + dist_term,
+        0.0,
+        (PLANAR_MIP_LEVELS - 1) as f64,
+    )
+}
+
+/// Extent of mip `level` for a base extent, Vulkan
+/// floor-halving with a 1-texel floor.
+pub fn mip_extent(base: usize, level: usize) -> usize {
+    let e = base >> level;
+    if e == 0 {
+        1
+    } else {
+        e
+    }
+}
+
+/// One mip level of a CPU capture chain.
+#[derive(Drop, Clone, Debug)]
+pub struct MipLevel {
+    pub width: usize,
+    pub height: usize,
+    pub texels: Vec<Vec3>,
+}
+
+/// Build the full box-convolve mip chain from level 0
+/// texels (row-major, width*height). Each level is the
+/// 2x2 box average of the previous with edge clamp on
+/// odd extents, the same convolve the GPU face draws
+/// with bilinear fetches. Loud on a short input.
+pub fn build_mip_chain(
+    texels: &[Vec3],
+    width: usize,
+    height: usize,
+    levels: usize,
+) -> Result<Vec<MipLevel>, &'static str> {
+    if width == 0 || height == 0 || levels == 0
+        || texels.len() < width * height
+    {
+        return Err("planar blur mip chain bad input");
+    }
+    let mut chain: Vec<MipLevel> = Vec::new();
+    chain.push(MipLevel {
+        width,
+        height,
+        texels: texels[..width * height].to_vec(),
+    });
+    let mut level = 1usize;
+    while level < levels {
+        let prev = &chain[level - 1];
+        let w = mip_extent(width, level);
+        let h = mip_extent(height, level);
+        let mut out: Vec<Vec3> = Vec::new();
+        let mut y = 0usize;
+        while y < h {
+            let mut x = 0usize;
+            while x < w {
+                let mut sum = vec3(0.0, 0.0, 0.0);
+                let mut dy = 0usize;
+                while dy < 2 {
+                    let sy = (y * 2 + dy).min(prev.height - 1);
+                    let mut dx = 0usize;
+                    while dx < 2 {
+                        let sx =
+                            (x * 2 + dx).min(prev.width - 1);
+                        sum = sum.add(
+                            prev.texels[sy * prev.width + sx],
+                        );
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                out.push(sum.mul_scalar(0.25));
+                x += 1;
+            }
+            y += 1;
+        }
+        chain.push(MipLevel { width: w, height: h, texels: out });
+        level += 1;
+    }
+    Ok(chain)
+}
+
+fn sample_bilinear(level: &MipLevel, u: f64, v: f64) -> Vec3 {
+    let fx = clamp(u, 0.0, 1.0) * level.width as f64 - 0.5;
+    let fy = clamp(v, 0.0, 1.0) * level.height as f64 - 0.5;
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let xi = x0 as i64;
+    let yi = y0 as i64;
+    let texel = |x: i64, y: i64| {
+        let cx = x.clamp(0, level.width as i64 - 1) as usize;
+        let cy = y.clamp(0, level.height as i64 - 1) as usize;
+        level.texels[cy * level.width + cx]
+    };
+    let top = texel(xi, yi).mul_scalar(1.0 - tx)
+        .add(texel(xi + 1, yi).mul_scalar(tx));
+    let bot = texel(xi, yi + 1).mul_scalar(1.0 - tx)
+        .add(texel(xi + 1, yi + 1).mul_scalar(tx));
+    top.mul_scalar(1.0 - ty).add(bot.mul_scalar(ty))
+}
+
+/// Trilinear sample of the chain at (u, v, lod): the
+/// CPU mirror of the GPU textureLod fetch. Lod clamps
+/// to the chain; lod 0 is plain bilinear level 0.
+pub fn sample_mip_chain(
+    chain: &[MipLevel],
+    u: f64,
+    v: f64,
+    lod: f64,
+) -> Vec3 {
+    if chain.is_empty() {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    let max_lod = (chain.len() - 1) as f64;
+    let l = clamp(lod, 0.0, max_lod);
+    let lo = l.floor() as usize;
+    let hi = (lo + 1).min(chain.len() - 1);
+    let t = l - lo as f64;
+    sample_bilinear(&chain[lo], u, v).mul_scalar(1.0 - t)
+        .add(sample_bilinear(&chain[hi], u, v).mul_scalar(t))
+}
+
+/// Mean squared luminance gradient over texels whose
+/// right/down neighbour is also in `mask` (empty mask =
+/// all texels). Squared so reflection edges dominate
+/// over the large smooth floor area (a plain mean
+/// gradient is diluted to a few percent by smooth
+/// texels even when edges visibly soften). The blur
+/// proof metric: a true mip blur drops gradient energy
+/// while keeping mean luminance.
+pub fn gradient_energy(
+    texels: &[Vec3],
+    width: usize,
+    height: usize,
+    mask: &[bool],
+) -> f64 {
+    let lum = |c: Vec3| 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+    let inside = |x: usize, y: usize| {
+        mask.is_empty() || mask[y * width + x]
+    };
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    let mut y = 0usize;
+    while y < height {
+        let mut x = 0usize;
+        while x < width {
+            if inside(x, y) {
+                let c = lum(texels[y * width + x]);
+                if x + 1 < width && inside(x + 1, y) {
+                    let d = lum(texels[y * width + x + 1]) - c;
+                    sum += d * d;
+                    count += 1;
+                }
+                if y + 1 < height && inside(x, y + 1) {
+                    let d = lum(texels[(y + 1) * width + x]) - c;
+                    sum += d * d;
+                    count += 1;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f64
+    }
+}
+
+/// CPU selftest for the blur face; returns check count.
+pub fn selftest_planar_blur() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Lod formula: mirror at rough 0 / ref distance,
+    // welcome floor rough 0.07 lands in (1, 3), monotone
+    // in roughness and distance, clamps at chain end.
+    if planar_roughness_lod(0.0, PLANAR_DIST_LOD_REF) != 0.0
+        || !(planar_roughness_lod(0.07, 5.0) > 1.0
+            && planar_roughness_lod(0.07, 5.0) < 3.0)
+        || planar_roughness_lod(0.2, 5.0)
+            <= planar_roughness_lod(0.07, 5.0)
+        || planar_roughness_lod(0.07, 20.0)
+            <= planar_roughness_lod(0.07, 5.0)
+        || planar_roughness_lod(1.0, 100.0)
+            != (PLANAR_MIP_LEVELS - 1) as f64
+        || planar_roughness_lod(-1.0, 1.0) != 0.0
+    {
+        return Err("planar blur lod formula");
+    }
+    n += 1;
+    // Chain extents for the welcome capture size.
+    let extents: [(usize, usize); PLANAR_MIP_LEVELS] = [
+        (854, 480), (427, 240), (213, 120), (106, 60),
+        (53, 30), (26, 15), (13, 7),
+    ];
+    let mut level = 0usize;
+    while level < PLANAR_MIP_LEVELS {
+        if mip_extent(854, level) != extents[level].0
+            || mip_extent(480, level) != extents[level].1
+        {
+            return Err("planar blur mip extents");
+        }
+        level += 1;
+    }
+    n += 1;
+    // Checkerboard 64x64: gradient energy drops every
+    // level, mean luminance preserved by box convolve.
+    let mut board: Vec<Vec3> = Vec::new();
+    let mut y = 0usize;
+    while y < 64 {
+        let mut x = 0usize;
+        while x < 64 {
+            let v = if (x + y) % 2 == 0 { 1.0 } else { 0.0 };
+            board.push(vec3(v, v, v));
+            x += 1;
+        }
+        y += 1;
+    }
+    let chain = build_mip_chain(&board, 64, 64, 5)?;
+    let mean = |l: &MipLevel| {
+        let mut s = 0.0f64;
+        let mut i = 0usize;
+        while i < l.texels.len() {
+            s += l.texels[i].x;
+            i += 1;
+        }
+        s / l.texels.len() as f64
+    };
+    if (mean(&chain[0]) - 0.5).abs() > 1e-9
+        || (mean(&chain[4]) - 0.5).abs() > 1e-9
+        || gradient_energy(&chain[0].texels, 64, 64, &[]) < 0.9
+        || gradient_energy(&chain[1].texels, 32, 32, &[]) > 0.01
+        || gradient_energy(&chain[4].texels, 4, 4, &[]) > 0.01
+    {
+        return Err("planar blur checkerboard convolve");
+    }
+    n += 1;
+    // Constant image is invariant at every lod; lod 0
+    // sample of a ramp equals the bilinear texel blend;
+    // higher lod pulls a bright texel toward the mean.
+    let flat = vec![vec3(0.3, 0.5, 0.7); 16 * 16];
+    let flat_chain = build_mip_chain(&flat, 16, 16, 5)?;
+    let s = sample_mip_chain(&flat_chain, 0.37, 0.73, 2.5);
+    if (s.x - 0.3).abs() > 1e-9 || (s.y - 0.5).abs() > 1e-9 {
+        return Err("planar blur constant invariance");
+    }
+    n += 1;
+    let mut spike = vec![vec3(0.0, 0.0, 0.0); 64 * 64];
+    spike[32 * 64 + 32] = vec3(64.0, 64.0, 64.0);
+    let spike_chain = build_mip_chain(&spike, 64, 64, 7)?;
+    let u = 32.5 / 64.0;
+    let sharp = sample_mip_chain(&spike_chain, u, u, 0.0).x;
+    let blurred = sample_mip_chain(&spike_chain, u, u, 3.0).x;
+    if sharp < 60.0 || blurred > sharp * 0.1 || blurred <= 0.0 {
+        return Err("planar blur spike softening");
+    }
+    n += 1;
+    // Bad input is loud, never a half chain.
+    if build_mip_chain(&flat, 16, 16, 0).is_ok()
+        || build_mip_chain(&flat[..10], 16, 16, 3).is_ok()
+    {
+        return Err("planar blur bad input not loud");
+    }
+    n += 1;
+    Ok(n)
+}

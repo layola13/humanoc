@@ -12,7 +12,8 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 62 checks (45 semantic + 17 exec).
+`tools/rattle_std.ml`). Selftest: 73 checks (semantic +
+exec + planar blur).
 
 ## Landed
 
@@ -104,12 +105,26 @@ Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
   Evidence `build/eevee-probe-gpu{,-planar,-capture,
   -atlas,-sample}.ppm/.txt`, never preview/ledger.
   No ICD/device: loud BLOCKED exit 3, no frame.
+- `welcome_probe.ml` + `src/welcome_*.rt`: true GLB
+  welcome scene, planar mirrored capture + env atlas
+  factorial frames. Blur round: capture RT carries a
+  7-level mip chain (`src/planar_blur.rt` CPU
+  reference + lod constants single source) and the
+  floor samples it with textureLod at
+  roughness+distance lod (floor rough 0.07 -> lod
+  ~2.05 @5m); floor reflection gradient energy
+  sharp 0.00165 -> blur 0.00034 (-79%) with contrib
+  mean preserved 0.0883->0.0884, 854x480 SwiftShader.
+  Evidence `build/eevee-probe-welcome*`, never
+  preview/ledger. Detail: docs/EEVEE_PROBE_EXEC.md.
 
 ## Loud blocked / residuals
 
 - GPU execution still blocked: cubemap scene capture
   (atlas capture here evaluates the analytic env, not a
   rendered scene), GGX importance convolve (box here),
+  anisotropic/GGX-shaped planar blur (isotropic mip
+  blur landed, see above),
   SH extraction/sum + roughness mix-to-SH shader,
   sunlight extraction, probe select shader, irradiance
   atlas composition, volume/surfel bake passes

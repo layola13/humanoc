@@ -317,3 +317,62 @@ Vulkan，非真显卡；无 ICD loud BLOCKED exit 3）。
   shader、volume bake 同前。上节「GLB 网格光栅
   blocked / clip 未接」已被本节 supersede，不再
   引用旧口径。
+
+## Welcome planar roughness blur（线4 blur 轮，2027-01-01 本地实测）
+
+攻掉上节登记的「roughness 模糊 planar」blocked：
+welcome 地板反射此前 lod0 锐利镜像，本轮 capture RT
+建真 mip 链、地板 fragment 按粗糙度 textureLod 采样。
+入口同 `welcome_probe.ml`（SwiftShader 软件 Vulkan，
+非真显卡；无 ICD loud BLOCKED exit 3，负向探针已验）。
+证据新增 `build/eevee-probe-welcome-sharp.ppm`
+（blur 关 A/B 对照）、`-blur-rough.ppm`（粗糙扫掠）、
+`-blur-diff.ppm`（sharp-blur ×4+中灰偏置）、
+`-capture-mips.ppm`（capture 7 级 mip 条）、
+`-sidebyside.png`（左 eevee blur 合成非验收 / 右 bob
+traced 唯一验收）；只进 build/，不进 preview/台账。
+
+- 落地：`src/planar_blur.rt`（新，CPU 参考+常数单源：
+  `planar_roughness_lod(rough,dist)` = clamp(rough×24
+  + clamp(log2(dist/3)×0.5,0,1), 0, 6)，rough×24 为
+  具名校准常数非上游值；box convolve mip 链构建、
+  三线性采样、平方梯度能量度量；selftest +6，
+  67→73：lod 单调/钳位、854×480 链 extents、棋盘
+  convolve 能量塌陷+均值守恒、常数不变、尖峰软化、
+  坏输入 loud）。`welcome_exec.rt`：planar capture 与
+  env-off 双生 RT 改 7 级 mip（854×480→13×7），
+  capture 后逐级 convolve draw（bilinear 2×2 box，
+  同 atlas convolve 形态）真建链并逐级 readback；
+  主帧增 sharp（blur_scale 0）与 rough 扫掠
+  （blur_scale 2.5）两变体，合成帧 blur_scale 1。
+  `welcome_shaders.rt` 地板采样改 textureLod，
+  lod 公式在 GLSL 内以 planar_blur 常数注入求值
+  （单源，无第二份拷贝），FLOOR_ROUGH 仍解析自
+  .humanoc（0.07）。welcome checks 7→8。
+- 量化（854×480）：地板 rough 0.07 → lod@3m 1.68 /
+  @5m 2.05 / @20m 2.68（距离项：远地板掠射压缩、
+  反射足迹大、模糊更多）。地板反射平方梯度能量
+  sharp 0.00165 → blur 0.00034（-79%）→ rough 扫掠
+  0.00004，单调真模糊；反射贡献均值 sharp +0.0883
+  → blur +0.0884 守恒（模糊只重分布不调暗），全帧
+  mean lum sharp/blur 同为 0.2401、rough 0.2402。
+  capture mip 峰值亮度 4.267→2.222、均值
+  0.2132→0.2116（box convolve 守恒）。factorial
+  不变口径：combined +0.0878 = planar +0.0493 +
+  env +0.0312 + interaction +0.0073，地板 262251 px；
+  反射像素分类橙 27524→28083、teal 12512→13655、
+  warm 0→506（模糊摊开色相，右 softbox 镜像首次
+  单独分类出）、logo 1531→1242。目检 sharp/blur
+  地板裁剪与并排 bob：softbox/logo 镜像边缘真软化、
+  形状仍可读，更接近 bob traced 柔光泽地板；差异
+  如实——地平线地板带仍偏灰亮（bob 更暗、带竖向
+  光 streak）、无 bloom/vignette/光晕、饱和/曝光
+  校准近似，不冒充 bob 等价。
+- Blocked/残余（如实登记）：各向异性/GGX 形 planar
+  blur 未做（现各向同性 box mip blur，掠射竖向
+  streak 形态不冒充）；hop/squash/blink 不在 clip
+  数据、gradient.png 纹理、真场景 cubemap capture
+  （atlas 仍解析环境）、GGX convolve（sphere atlas
+  仍 box）、parallax/influence、probe select、SH
+  shader、volume bake 同前。上节「roughness 模糊
+  planar blocked」已被本节 supersede。
