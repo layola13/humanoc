@@ -10,12 +10,13 @@ use crate::composite::preview_frame;
 use crate::gpu_kernels::gpu_modules;
 use crate::gpu_plan::{
     gpu_glsl, gpu_params_frame, GPU_PARAM_FLOATS, PARAM_PROBE_MODE,
-    PARAM_PROBE_VALUES,
+    PARAM_PROBE_SH, PARAM_PROBE_VALUES,
 };
 use crate::gpu_spirv::spirv_sane;
 use crate::light_probe::{
-    sample_probes, validate_probe_mode, PROBE_COUNT, PROBE_FLOATS,
-    PROBE_MODE_GRID, PROBE_MODE_OFF,
+    sample_probes, sample_probes_sh, validate_probe_mode,
+    PROBE_COUNT, PROBE_FLOATS, PROBE_MODE_GRID, PROBE_MODE_OFF,
+    PROBE_MODE_SH, PROBE_SH_FLOATS,
 };
 use crate::scene::{
     bake_scene_probe, car_scene, render_scene, synthetic_scene,
@@ -30,15 +31,16 @@ pub fn run() -> Result<usize, &'static str> {
     let mut n = 0usize;
     let welcome = welcome_scene();
     let car = car_scene();
-    // Registered modes: welcome grid, synthetic constant
-    // (exec oracle pinned), car off (ambient 0 upstream);
-    // unknown modes loud.
-    if welcome.probe_mode != PROBE_MODE_GRID
+    // Registered modes: welcome SH grid, synthetic
+    // constant (exec oracle pinned), car off (ambient 0
+    // upstream); unknown modes loud.
+    if welcome.probe_mode != PROBE_MODE_SH
         || synthetic_scene().probe_mode != PROBE_MODE_OFF
         || car.probe_mode != PROBE_MODE_OFF
-        || validate_probe_mode(2.0).is_ok()
+        || validate_probe_mode(3.0).is_ok()
         || validate_probe_mode(-1.0).is_ok()
         || validate_probe_mode(PROBE_MODE_GRID).is_err()
+        || validate_probe_mode(PROBE_MODE_SH).is_err()
     {
         return Err("light probe mode registration");
     }
@@ -55,9 +57,9 @@ pub fn run() -> Result<usize, &'static str> {
         return Err("light probe bake energy/variation");
     }
     n += 1;
-    // Determinism: rebake byte-identical.
+    // Determinism: rebake byte-identical (DC + SH L1).
     let again = bake_scene_probe(&welcome)?;
-    if again.values != grid.values {
+    if again.values != grid.values || again.sh_l1 != grid.sh_l1 {
         return Err("light probe bake determinism");
     }
     n += 1;
@@ -91,16 +93,24 @@ pub fn run() -> Result<usize, &'static str> {
         return Err("light probe spatial tint/bounce");
     }
     n += 1;
-    // Car ambient exactly 0 bakes an exactly-zero grid:
-    // no indirect light invented.
+    // Car ambient exactly 0 bakes exactly-zero DC + SH:
+    // no indirect light or direction invented.
     let car_grid = bake_scene_probe(&car)?;
     let mut k = 0usize;
-    let mut car_zero = true;
+    let mut car_zero = car_grid.sh_l1.len() == PROBE_SH_FLOATS
+        && car_grid.sh_max_moment == 0.0;
     while k < car_grid.values.len() {
         if car_grid.values[k] != 0.0 {
             car_zero = false;
         }
         k += 1;
+    }
+    let mut k2 = 0usize;
+    while k2 < car_grid.sh_l1.len() {
+        if car_grid.sh_l1[k2] != 0.0 {
+            car_zero = false;
+        }
+        k2 += 1;
     }
     if !car_zero {
         return Err("light probe car zero grid");
@@ -116,11 +126,13 @@ pub fn run() -> Result<usize, &'static str> {
         welcome.sss_channel,
     )?;
     if params.len() != GPU_PARAM_FLOATS
-        || GPU_PARAM_FLOATS != PARAM_PROBE_VALUES + PROBE_FLOATS
-        || params[PARAM_PROBE_MODE] != PROBE_MODE_GRID
+        || GPU_PARAM_FLOATS != PARAM_PROBE_SH + PROBE_SH_FLOATS
+        || PARAM_PROBE_SH != PARAM_PROBE_VALUES + PROBE_FLOATS
+        || params[PARAM_PROBE_MODE] != PROBE_MODE_SH
         || params[PARAM_PROBE_VALUES] != grid.values[0]
+        || params[PARAM_PROBE_SH] != grid.sh_l1[0]
         || params[GPU_PARAM_FLOATS - 1]
-            != grid.values[PROBE_FLOATS - 1]
+            != grid.sh_l1[PROBE_SH_FLOATS - 1]
         || !gpu_glsl(1)
             .ok_or("light probe scatter glsl")?
             .contains("probe_sample")
@@ -135,6 +147,64 @@ pub fn run() -> Result<usize, &'static str> {
             return Err("light probe spirv sane");
         }
         mi += 1;
+    }
+    n += 1;
+    // SH bake: real directional moment, bounded so
+    // L(u) >= 0 (|A| <= DC every probe/channel).
+    if grid.sh_l1.len() != PROBE_SH_FLOATS
+        || !(grid.sh_mean_moment > 0.05)
+        || !(grid.sh_max_moment > grid.sh_mean_moment)
+        || grid.sh_max_moment > 0.95
+    {
+        return Err("light probe sh moment bounds");
+    }
+    let mut bounded = true;
+    let mut pk = 0usize;
+    while pk < PROBE_COUNT {
+        let mut ch = 0usize;
+        while ch < 3 {
+            let dc = grid.values[pk * 3 + ch];
+            let mut len_sq = 0.0f32;
+            let mut axis = 0usize;
+            while axis < 3 {
+                let a = grid.sh_l1[(pk * 3 + ch) * 3 + axis];
+                len_sq += a * a;
+                axis += 1;
+            }
+            if len_sq.sqrt() > dc + 1.0e-6 {
+                bounded = false;
+            }
+            ch += 1;
+        }
+        pk += 1;
+    }
+    if !bounded {
+        return Err("light probe sh nonnegative radiance");
+    }
+    n += 1;
+    // SH evaluation: g = 0 is exactly the scalar grid;
+    // opposite views antisymmetrise around DC (energy
+    // preserved); backdrop-ahead (-z) and floor-below
+    // (-y) views gather more than their opposites at
+    // the welcome centre (forward HG, g = 0.3).
+    let centre = [0.0f32, 0.0, -5.0];
+    let dc_c = sample_probes(&grid, centre);
+    let g0 = sample_probes_sh(&grid, centre, [0.0, 0.0, -1.0], 0.0)?;
+    let fwd = sample_probes_sh(&grid, centre, [0.0, 0.0, -1.0], 0.3)?;
+    let back = sample_probes_sh(&grid, centre, [0.0, 0.0, 1.0], 0.3)?;
+    let down = sample_probes_sh(&grid, centre, [0.0, -1.0, 0.0], 0.3)?;
+    let up = sample_probes_sh(&grid, centre, [0.0, 1.0, 0.0], 0.3)?;
+    if g0 != dc_c
+        || !near(fwd[1] + back[1], 2.0 * dc_c[1], 1.0e-6)
+        || !(fwd[1] > dc_c[1])
+        || !(back[1] < dc_c[1])
+        || !(down[1] > up[1])
+        || sample_probes_sh(&grid, centre, [0.0, 0.0, -1.0], 1.5)
+            .is_ok()
+        || sample_probes_sh(&grid, centre, [f32::INFINITY, 0.0, 0.0], 0.3)
+            .is_ok()
+    {
+        return Err("light probe sh evaluation");
     }
     n += 1;
     // Twin quantification (preview): probe grid vs
@@ -165,6 +235,36 @@ pub fn run() -> Result<usize, &'static str> {
         )
     {
         return Err("light probe twin delta/energy");
+    }
+    n += 1;
+    // SH vs scalar twin (preview): directionality is a
+    // real frame delta, occupancy/transmittance exact
+    // unchanged, mean shift small (redistribution).
+    let mut scalar_desc = welcome;
+    scalar_desc.probe_mode = PROBE_MODE_GRID;
+    let scalar = render_scene(&scalar_desc)?;
+    let mut sh_max_delta = 0.0f32;
+    let mut spx = 0usize;
+    while spx < on.hdr.len() {
+        let d = (on.hdr[spx] - scalar.hdr[spx]).abs();
+        if d > sh_max_delta {
+            sh_max_delta = d;
+        }
+        spx += 1;
+    }
+    let sh_mean_delta_g =
+        on.stats.mean_rgb[1] - scalar.stats.mean_rgb[1];
+    if !(sh_max_delta > 1.0e-5)
+        || !(sh_mean_delta_g.abs()
+            < 0.01 * scalar.stats.mean_rgb[1])
+        || on.stats.occupied != scalar.stats.occupied
+        || !near(
+            on.stats.mean_transmittance,
+            scalar.stats.mean_transmittance,
+            1.0e-6,
+        )
+    {
+        return Err("light probe sh twin delta/energy");
     }
     n += 1;
     // Negative probes: bad mode in render + params loud,

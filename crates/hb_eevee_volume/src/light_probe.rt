@@ -21,24 +21,47 @@
 // ambient intensity 0) bakes an exactly-zero grid: no
 // indirect light is invented. Synthetic keeps mode OFF
 // (exec.rt oracle pinned, constant ambient); welcome
-// registers ON (its ambient is the exp2 fog colour).
+// registers SH (its ambient is the exp2 fog colour).
 // Residual: probes bake from analytic proxies, not a
 // captured scene cubemap / true GI bake (loud, docs).
+//
+// Directional SH L1 (mode 2): incident radiance per probe
+// is L(u) = (DC + A.u) / 4pi in ambient units, u = unit
+// direction toward the indirect source, DC = scalar grid
+// value above, A = per-channel L1 vector baked from the
+// same analytic terms (floor bounce from below, backdrop
+// env from ahead/above, body-colour bounce toward the
+// cube proxy), share-weighted by term / raw factor so
+// |A| <= DC and L(u) >= 0 for every u. Scatter consumes
+// the exact HG phase convolution: with phase p(mu)
+// normalised over the sphere, int L(u) p(u.v) du =
+// (DC + g * A.v) / 4pi (l=1 Legendre coefficient of HG
+// is g; v = view ray direction, same convention as the
+// direct-light cos_theta). So g = 0 reproduces the
+// scalar grid exactly and the sphere-average energy is
+// unchanged: directionality redistributes, never adds.
+// Mode 1 (scalar grid) stays as the twin/A-B surface.
 
 pub const PROBE_MODE_OFF: f32 = 0.0;
 pub const PROBE_MODE_GRID: f32 = 1.0;
+pub const PROBE_MODE_SH: f32 = 2.0;
 pub const PROBE_NX: usize = 5;
 pub const PROBE_NY: usize = 3;
 pub const PROBE_NZ: usize = 5;
 pub const PROBE_COUNT: usize = PROBE_NX * PROBE_NY * PROBE_NZ;
-/// RGB floats in the baked grid (params-chain payload).
+/// RGB floats in the baked DC grid (params payload).
 pub const PROBE_FLOATS: usize = PROBE_COUNT * 3;
+/// L1 floats: per probe, per channel, xyz vector.
+pub const PROBE_SH_FLOATS: usize = PROBE_COUNT * 9;
 
 pub fn validate_probe_mode(mode: f32) -> Result<(), &'static str> {
-    if mode == PROBE_MODE_OFF || mode == PROBE_MODE_GRID {
+    if mode == PROBE_MODE_OFF
+        || mode == PROBE_MODE_GRID
+        || mode == PROBE_MODE_SH
+    {
         Ok(())
     } else {
-        Err("volume light probe mode unknown (0 off / 1 grid)")
+        Err("volume light probe mode unknown (0 off / 1 grid / 2 sh)")
     }
 }
 
@@ -63,6 +86,9 @@ pub struct ProbeGrid {
     /// Irradiance in ambient units, RGB per probe,
     /// index ((iz*NY + iy)*NX + ix)*3.
     pub values: Vec<f32>,
+    /// SH L1 vectors A, index ((probe*3 + ch)*3 + axis),
+    /// ambient units; |A| <= DC per probe/channel.
+    pub sh_l1: Vec<f32>,
     pub box_min: [f32; 3],
     pub box_max: [f32; 3],
     /// Factor (= value/ambient, or normalised raw factor
@@ -71,6 +97,10 @@ pub struct ProbeGrid {
     pub min_factor: f32,
     pub max_factor: f32,
     pub mean_factor: f32,
+    /// |A|/DC moment ratio over probe/channels with
+    /// DC > 0 (0 for an exactly-zero bake).
+    pub sh_mean_moment: f32,
+    pub sh_max_moment: f32,
 }
 
 fn clamp01(x: f32) -> f32 {
@@ -92,30 +122,72 @@ fn probe_pos(b: &ProbeBake, ix: usize, iy: usize, iz: usize) -> [f32; 3] {
     p
 }
 
-/// Raw (pre-normalisation) spatial factor at one probe.
-fn raw_factor(b: &ProbeBake, p: [f32; 3]) -> [f32; 3] {
+/// Raw (pre-normalisation) spatial factor at one probe
+/// plus the SH L1 moment ratio per channel: each
+/// directional term contributes term/raw * direction
+/// toward its indirect source (floor bounce from below
+/// (0,-1,0); backdrop env from ahead/above
+/// (0,1/3,-sqrt(8)/3); body bounce toward the cube
+/// centre); the 0.52 base is isotropic. |moment| < 1
+/// by the triangle bound (clamped 0.95 as a guard), so
+/// baked L(u) = DC + A.u stays nonnegative.
+fn raw_terms(
+    b: &ProbeBake,
+    p: [f32; 3],
+) -> ([f32; 3], [[f32; 3]; 3]) {
     let span_y = (b.box_max[1] - b.box_min[1]).max(1.0e-6);
     let grad = clamp01((p[1] - b.box_min[1]) / span_y);
     let bounce = (-(p[1] - b.floor_y).max(0.0) / 2.5).exp();
+    let rel = [
+        b.cube_center[0] - p[0],
+        b.cube_center[1] - p[1],
+        b.cube_center[2] - p[2],
+    ];
+    let dist_sq = rel[0] * rel[0] + rel[1] * rel[1]
+        + rel[2] * rel[2];
     let cube_w = if b.cube_half > 0.0 {
-        let dx = p[0] - b.cube_center[0];
-        let dy = p[1] - b.cube_center[1];
-        let dz = p[2] - b.cube_center[2];
         let h2 = b.cube_half * b.cube_half;
-        h2 / (dx * dx + dy * dy + dz * dz + h2)
+        h2 / (dist_sq + h2)
     } else {
         0.0
     };
+    let dist = dist_sq.sqrt();
+    let cube_dir = if dist > 1.0e-6 && b.cube_half > 0.0 {
+        [rel[0] / dist, rel[1] / dist, rel[2] / dist]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let floor_term = 0.55 * bounce * b.floor_dim;
     let mut f = [0.0f32; 3];
+    let mut moment = [[0.0f32; 3]; 3];
     let mut i = 0usize;
     while i < 3 {
         let env = b.scene_base[i] + b.scene_slope[i] * grad;
-        f[i] = 0.52 + 0.55 * bounce * b.floor_dim
-            + 0.65 * cube_w * b.cube_color[i]
-            + 2.0 * env;
+        let cube_term = 0.65 * cube_w * b.cube_color[i];
+        let env_term = (2.0 * env).max(0.0);
+        f[i] = 0.52 + floor_term + cube_term + 2.0 * env;
+        if f[i] > 0.0 {
+            let mut m = [
+                cube_term * cube_dir[0] / f[i],
+                (-floor_term + env_term / 3.0
+                    + cube_term * cube_dir[1])
+                    / f[i],
+                (-0.942809 * env_term
+                    + cube_term * cube_dir[2])
+                    / f[i],
+            ];
+            let len = (m[0] * m[0] + m[1] * m[1]
+                + m[2] * m[2])
+                .sqrt();
+            if len > 0.95 {
+                let s = 0.95 / len;
+                m = [m[0] * s, m[1] * s, m[2] * s];
+            }
+            moment[i] = m;
+        }
         i += 1;
     }
-    f
+    (f, moment)
 }
 
 pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
@@ -130,6 +202,7 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
         i += 1;
     }
     let mut raw: Vec<f32> = Vec::new();
+    let mut moments: Vec<f32> = Vec::new();
     let mut mean = [0.0f32; 3];
     let mut iz = 0usize;
     while iz < PROBE_NZ {
@@ -137,11 +210,17 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
         while iy < PROBE_NY {
             let mut ix = 0usize;
             while ix < PROBE_NX {
-                let f = raw_factor(b, probe_pos(b, ix, iy, iz));
+                let (f, moment) =
+                    raw_terms(b, probe_pos(b, ix, iy, iz));
                 let mut c = 0usize;
                 while c < 3 {
                     raw.push(f[c]);
                     mean[c] += f[c];
+                    let mut axis = 0usize;
+                    while axis < 3 {
+                        moments.push(moment[c][axis]);
+                        axis += 1;
+                    }
                     c += 1;
                 }
                 ix += 1;
@@ -159,15 +238,38 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
         c += 1;
     }
     let mut values: Vec<f32> = Vec::new();
+    let mut sh_l1: Vec<f32> = Vec::new();
     let mut min_factor = 1.0e30f32;
     let mut max_factor = 0.0f32;
     let mut sum_factor = 0.0f32;
+    let mut sum_moment = 0.0f32;
+    let mut max_moment = 0.0f32;
+    let mut moment_n = 0usize;
     let mut k = 0usize;
     while k < PROBE_COUNT {
         let mut ch = 0usize;
         while ch < 3 {
             let factor = raw[k * 3 + ch] / mean[ch];
-            values.push(b.ambient[ch] * factor);
+            let dc = b.ambient[ch] * factor;
+            values.push(dc);
+            // A = DC * moment: zero ambient (car) bakes
+            // exactly-zero L1, no direction invented.
+            let mut len_sq = 0.0f32;
+            let mut axis = 0usize;
+            while axis < 3 {
+                let m = moments[(k * 3 + ch) * 3 + axis];
+                sh_l1.push(dc * m);
+                len_sq += m * m;
+                axis += 1;
+            }
+            if dc > 0.0 {
+                let ratio = len_sq.sqrt();
+                sum_moment += ratio;
+                if ratio > max_moment {
+                    max_moment = ratio;
+                }
+                moment_n += 1;
+            }
             if factor < min_factor {
                 min_factor = factor;
             }
@@ -181,18 +283,27 @@ pub fn bake_probes(b: &ProbeBake) -> Result<ProbeGrid, &'static str> {
     }
     Ok(ProbeGrid {
         values,
+        sh_l1,
         box_min: b.box_min,
         box_max: b.box_max,
         min_factor,
         max_factor,
         mean_factor: sum_factor / (PROBE_COUNT * 3) as f32,
+        sh_mean_moment: if moment_n > 0 {
+            sum_moment / moment_n as f32
+        } else {
+            0.0
+        },
+        sh_max_moment: max_moment,
     })
 }
 
-/// Trilinear sample at a froxel centre (clamped to the
-/// grid box). Exact mirror: gpu_light_probe SPIR-V +
-/// gpu_plan GLSL probe_sample, same weights/indexing.
-pub fn sample_probes(grid: &ProbeGrid, p: [f32; 3]) -> [f32; 3] {
+/// Trilinear cell (base index + fraction) at p, clamped
+/// to the grid box; shared by DC and SH sampling.
+fn trilinear_cell(
+    grid: &ProbeGrid,
+    p: [f32; 3],
+) -> ([usize; 3], [f32; 3]) {
     let dims = [PROBE_NX, PROBE_NY, PROBE_NZ];
     let mut base = [0usize; 3];
     let mut frac = [0.0f32; 3];
@@ -206,21 +317,39 @@ pub fn sample_probes(grid: &ProbeGrid, p: [f32; 3]) -> [f32; 3] {
         frac[i] = clamp01(u - i0 as f32);
         i += 1;
     }
+    (base, frac)
+}
+
+fn corner_weight(frac: [f32; 3], d: [usize; 3]) -> f32 {
+    let mut w = 1.0f32;
+    let mut i = 0usize;
+    while i < 3 {
+        w *= if d[i] == 0 { 1.0 - frac[i] } else { frac[i] };
+        i += 1;
+    }
+    w
+}
+
+fn corner_probe(base: [usize; 3], d: [usize; 3]) -> usize {
+    ((base[2] + d[2]) * PROBE_NY + (base[1] + d[1]))
+        * PROBE_NX
+        + (base[0] + d[0])
+}
+
+/// Trilinear DC sample at a froxel centre. Exact mirror:
+/// gpu_light_probe SPIR-V + gpu_plan GLSL probe_sample,
+/// same weights/indexing.
+pub fn sample_probes(grid: &ProbeGrid, p: [f32; 3]) -> [f32; 3] {
+    let (base, frac) = trilinear_cell(grid, p);
     let mut out = [0.0f32; 3];
     let mut dz = 0usize;
     while dz < 2 {
-        let wz = if dz == 0 { 1.0 - frac[2] } else { frac[2] };
         let mut dy = 0usize;
         while dy < 2 {
-            let wy = if dy == 0 { 1.0 - frac[1] } else { frac[1] };
             let mut dx = 0usize;
             while dx < 2 {
-                let wx = if dx == 0 { 1.0 - frac[0] } else { frac[0] };
-                let w = wx * wy * wz;
-                let idx = (((base[2] + dz) * PROBE_NY + (base[1] + dy))
-                    * PROBE_NX
-                    + (base[0] + dx))
-                    * 3;
+                let w = corner_weight(frac, [dx, dy, dz]);
+                let idx = corner_probe(base, [dx, dy, dz]) * 3;
                 let mut ch = 0usize;
                 while ch < 3 {
                     out[ch] += w * grid.values[idx + ch];
@@ -233,4 +362,59 @@ pub fn sample_probes(grid: &ProbeGrid, p: [f32; 3]) -> [f32; 3] {
         dz += 1;
     }
     out
+}
+
+/// Directional SH sample: DC + g * (A . view_dir) per
+/// channel, DC and A both trilinear (header derivation:
+/// exact HG-convolved indirect term, ambient units).
+/// view_dir is the unit view-ray direction (camera into
+/// scene, direct-light cos convention). Loud error on
+/// g outside [-1, 1] or non-finite view_dir; g = 0 is
+/// exactly sample_probes. Mirror: gpu_light_probe
+/// SPIR-V + gpu_plan GLSL probe_sample_sh.
+pub fn sample_probes_sh(
+    grid: &ProbeGrid,
+    p: [f32; 3],
+    view_dir: [f32; 3],
+    g: f32,
+) -> Result<[f32; 3], &'static str> {
+    if !(g >= -1.0 && g <= 1.0)
+        || !view_dir[0].is_finite()
+        || !view_dir[1].is_finite()
+        || !view_dir[2].is_finite()
+    {
+        return Err("volume light probe sh g/view invalid");
+    }
+    let (base, frac) = trilinear_cell(grid, p);
+    let mut out = [0.0f32; 3];
+    let mut dz = 0usize;
+    while dz < 2 {
+        let mut dy = 0usize;
+        while dy < 2 {
+            let mut dx = 0usize;
+            while dx < 2 {
+                let w = corner_weight(frac, [dx, dy, dz]);
+                let probe = corner_probe(base, [dx, dy, dz]);
+                let mut ch = 0usize;
+                while ch < 3 {
+                    let mut dot = 0.0f32;
+                    let mut axis = 0usize;
+                    while axis < 3 {
+                        dot += grid.sh_l1
+                            [(probe * 3 + ch) * 3 + axis]
+                            * view_dir[axis];
+                        axis += 1;
+                    }
+                    out[ch] += w
+                        * (grid.values[probe * 3 + ch]
+                            + g * dot);
+                    ch += 1;
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+    Ok(out)
 }

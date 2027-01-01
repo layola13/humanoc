@@ -338,18 +338,22 @@ let () =
        (value "car_full_bloom_halo_max_lum")
        (value "car_full_bloom_halo_coverage_px"));
   (* Core overshoot convergence factorial vs pre-core
-     ring-only baseline (intensity 2.4: welcome max
-     0.066007 mean_g 0.002152 cover 39415, car max
-     0.063918 mean_g 0.000086 cover 1391) and legacy
-     linear overshoot cell (welcome 0.112840, car
-     0.153921): chosen peak converged (below 0.85x
-     legacy, still 1.25..1.6x pre-core so the shaft
-     core is not flattened), glow retained (mean
-     >= 0.9x legacy, coverage and byte delta above
-     legacy), linear-cut cell presses mean/coverage
-     below chosen, core-off peak falls back, glow-off
-     exact. *)
-  let convergence prefix pre_max pre_cover =
+     ring-only baseline max (intensity 2.4: welcome
+     0.066007, car 0.063918) and legacy linear
+     overshoot cell: chosen peak converged (below
+     0.85x legacy, still 1.25..1.6x pre-core so the
+     shaft core is not flattened), glow retained
+     (mean >= 0.9x legacy, coverage/byte delta above
+     legacy), linear-cut presses mean/coverage below
+     chosen, core-off peak falls back, glow-off exact.
+     Coverage is gated against the same-feed core-off
+     twin, not the historical pre-core cover pin
+     (39415, constant-ambient scatter era): the SH
+     probe feed legitimately widens scatter coverage
+     ~0.9% (39981 scalar -> 40341 SH, core-off twin
+     also 40341), so the old pin measured feed drift,
+     not core blow-up. *)
+  let convergence prefix pre_max =
     let v k = value (prefix ^ "_bloom_" ^ k) in
     check (prefix ^ " core convergence factorial")
       (near (v "core_threshold") 0.032 1e-9
@@ -360,7 +364,7 @@ let () =
        && v "halo_max_lum" < pre_max *. 1.6
        && v "mean_halo_g" >= v "legacy_mean_g" *. 0.9
        && v "halo_coverage_px" > v "legacy_cover_px"
-       && v "halo_coverage_px" < pre_cover *. 1.02
+       && v "halo_coverage_px" < v "coreoff_cover_px" *. 1.02
        && v "byte_delta_mean" >= v "legacy_byte_delta" *. 0.95
        && v "lincut_mean_g" < v "mean_halo_g"
        && v "lincut_cover_px" < v "halo_coverage_px"
@@ -382,28 +386,50 @@ let () =
          (v "halo_coverage_px") (v "byte_delta_mean")
          (v "changed_px"))
   in
-  convergence "welcome_full" 0.066007 39415.;
-  convergence "car_full" 0.063918 1391.;
-  (* Light-probe grid replaces constant ambient (welcome):
-     mean factor 1 = energy preserved, no double count;
-     spatial range real; twin delta measurable but mean
-     shift tiny vs frame mean. *)
-  check "welcome light probe grid energy + twin"
-    (value "welcome_probe_mode" = 1.
+  convergence "welcome_full" 0.066007;
+  convergence "car_full" 0.063918;
+  (* Light-probe SH grid replaces constant ambient
+     (welcome mode 2): mean factor 1 = energy preserved,
+     no double count; L1 moment real but bounded <= 0.95
+     (nonnegative radiance); fwd/back antisymmetrise
+     around DC; SH-vs-scalar twin delta measurable but
+     mean shift tiny vs frame mean. *)
+  check "welcome light probe sh energy + twin"
+    (value "welcome_probe_mode" = 2.
      && near (value "welcome_probe_mean_factor") 1. 1e-5
      && value "welcome_probe_min_factor" < 0.95
      && value "welcome_probe_max_factor" > 1.05
+     && value "welcome_probe_sh_mean_moment" > 0.05
+     && value "welcome_probe_sh_max_moment" <= 0.95
+     && value "welcome_probe_sh_fwd_g"
+        > value "welcome_probe_sh_dc_g"
+     && value "welcome_probe_sh_back_g"
+        < value "welcome_probe_sh_dc_g"
+     && near
+          (value "welcome_probe_sh_fwd_g"
+           +. value "welcome_probe_sh_back_g")
+          (2. *. value "welcome_probe_sh_dc_g") 2e-6
      && value "welcome_probe_twin_max_delta" > 1e-4
      && abs_float (value "welcome_probe_twin_mean_delta_g")
+        < 0.01 *. value "welcome_mean_g"
+     && value "welcome_probe_sh_twin_max_delta" > 1e-5
+     && abs_float (value "welcome_probe_sh_twin_mean_delta_g")
         < 0.01 *. value "welcome_mean_g")
     (Printf.sprintf
-       "factor min %.6f max %.6f mean %.6f twin max %.6f \
-        mean_delta_g %.6f"
+       "factor min %.6f max %.6f mean %.6f moment %.6f/%.6f \
+        dc/fwd/back g %.6f/%.6f/%.6f twin max %.6f \
+        sh twin max %.6f mean_delta_g %.6f"
        (value "welcome_probe_min_factor")
        (value "welcome_probe_max_factor")
        (value "welcome_probe_mean_factor")
+       (value "welcome_probe_sh_mean_moment")
+       (value "welcome_probe_sh_max_moment")
+       (value "welcome_probe_sh_dc_g")
+       (value "welcome_probe_sh_fwd_g")
+       (value "welcome_probe_sh_back_g")
        (value "welcome_probe_twin_max_delta")
-       (value "welcome_probe_twin_mean_delta_g"));
+       (value "welcome_probe_sh_twin_max_delta")
+       (value "welcome_probe_sh_twin_mean_delta_g"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
