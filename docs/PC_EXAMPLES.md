@@ -5,20 +5,18 @@
 当前树逐目录实点 `examples/playcanvas_*` 共 7 例，
 与下表已建行逐行对齐：**已建 7/20、未建 13/20**。
 分数逐例（bob traced 对照上游 thumbnail，±5 目检
-估计不硬报；welcome/car/shafts/anti/taa 见
-SIMILARITY.md 对应行，fog/local-lights 分数目前
-只登记在本文件与建例提交，SIMILARITY.md 尚无
-对应行，登记残余待补）：
+估计不硬报；7 例分数均见 SIMILARITY.md 对应行，
+线5 攻90轮更新 anti/volumetric-fog/local-lights 三行）：
 
 | 例 | 分数 | 状态 |
 |---|---|---|
 | welcome | 90 恰线±5（36/27/27） | 恰线不硬报达标 |
 | car | 91（38/27/26） | ≥90 |
 | volumetric-fog-shafts | 91±5（36/27/28） | 估不硬报 |
-| anti-aliasing | 89±5（37/26/26） | 未达 90 |
+| anti-aliasing | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | taa | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
-| volumetric-fog | 86±5（35/26/25） | 未达 90 |
-| volumetric-fog-local-lights | 82±5（32/25/25） | 未达 90 |
+| volumetric-fog | 88±5（35/27/26） | 未达 90 |
+| volumetric-fog-local-lights | 86±5（33/27/26） | 未达 90 |
 
 7 例 preview/png/ 图均在仓（逐文件实点）；
 local-lights 图在仓但 preview/README.md 画廊行
@@ -58,7 +56,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | 上游例 | 文件 | 行 | humanoc 落点 | 状态 |
 |---|---:|---:|---|---|
 | camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
-| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，89±5） |
+| camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
 | camera-frame/auto-exposure | 4 | 464 | — | 未映射 |
 | camera-frame/custom-compose-shader | 4 | 341 | — | 未映射 |
 | camera-frame/depth-of-field | 4 | 399 | — | 未映射 |
@@ -68,8 +66,8 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/lens-flare | 4 | 553 | — | 未映射 |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例，90 恰线±5） |
-| camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例，86±5 未达 90） |
-| camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，82±5） |
+| camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例，线5 攻90轮 88±5 未达 90） |
+| camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，线5 攻90轮 86±5 未达 90） |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表，91±5） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
 | demos/catapult | 4 | 2539 | — | 未映射（物理/VAT 面 blocked） |
@@ -173,8 +171,8 @@ orbit+tumble/CameraControls 输入 blocked、controls UI
 
 上游：example.mjs 365 行。humanoc：main.rt 617 + gen.ml 847 +
 .humanoc（线6 第4例，2026-12-31 pc-aa worktree 建成
-86±5，2027-01-01 线6 整合入本树攻90 → 89±5
-37/26/26，未硬报达标；ambient-occlusion 因
+86±5，2027-01-01 线6 整合入本树攻90 → 89±5，线5 攻90轮 → 90 恰线±5
+37/27/26，恰线不硬报；ambient-occlusion 因
 laboratory.glb Draco loud blocked 换例）。资产真载：
 pbr-house.glb（House 03 PBR，Sketchfab CC BY 4.0）+
 playcanvas-cube.glb + table-mountain-env-atlas.png，
@@ -265,7 +263,7 @@ sharpness0.5/bloom0.01/volumetric fog 全参声明+链序
 探针，共享 World matched=12/foreign=1，probes=16、
 Extract 等价 24 行，bob traced spp8 preview 入
 preview/png/ verify ok 9 parts/2 lights，相似度
-86±5 估（35/26/25，低于 90 如实不硬报）。残余：fog
+88±5 估（35/27/26，线5 攻90轮暖 sun/fill+mauve 背景+fog 0.075，低于 90 如实不硬报）。残余：fog
 raymarch/HG/height/tint 分离、云轨道动画+洗牌、
 CameraControls 输入、env IBL/天空真采样、PCSS 阴影
 图、云 receiveShadows=false 逐节点 blocked；相机推近/
@@ -298,12 +296,12 @@ ACES/bloom0.015/TAA/volumetric fog local15/16
 声明+链序探针，共享 World entities=55/
 matched=54、probes=18、Extract 等价 109 行，
 bob traced spp8 preview 入 preview/png/ verify
-ok 44 parts/9 lights，相似度 82±5 估（32/25/25，
-低于 90 如实不硬报，光束弱/地形平）。残余：fog
+ok 44 parts/9 lights，相似度 86±5 估（33/27/26，线5 攻90轮 spot 520/fill 34/fog 0.3，
+低于 90 如实不硬报，pink 光束 t=0 姿态/无山体剪影）。残余：fog
 raymarch/逐灯体积散射真执行、云动画、
 CameraControls 输入、env IBL 真采样、PCSS
-阴影图 blocked；preview/README.md 画廊行与
-SIMILARITY.md 分数行缺失登记待补。150 帧交 Action。
+阴影图 blocked；preview/README.md 画廊行缺失登记待补；
+SIMILARITY.md 分数行线5 攻90轮已补。150 帧交 Action。
 
 ## 残余
 

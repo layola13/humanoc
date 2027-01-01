@@ -536,8 +536,8 @@ examples/playcanvas_volumetric_fog（terrain 真 GLB 按材质
 本地 bob 854×480 traced spp8 单帧入
 png/playcanvas_volumetric_fog.png（verify ok 9 parts/2
 lights，Extract 等价 ok 24 行，traced 注册表 spp8）；
-150 帧交 Action。相似度 86±5 估（35/26/25，低于 90
-如实；天空淡奶油 vs 薰衣草渐变、光束弱于上游）。
+150 帧交 Action。相似度 88±5 估（35/27/26，线5 攻90轮，低于 90
+如实；天空淡奶油 vs 薰衣草渐变）。
 
 PlayCanvas anti-aliasing（2027-01-01 线6 整合攻90）：
 examples/playcanvas_anti_aliasing（pbr-house 716 part
@@ -546,8 +546,8 @@ examples/playcanvas_anti_aliasing（pbr-house 716 part
 854×480 traced spp4 单帧入
 png/playcanvas_anti_aliasing.png（verify ok 733
 parts/3 lights，Extract 等价 ok 764 行，traced
-注册表 spp4）；150 帧交 Action。相似度 89±5
-（37/26/26，未硬报达标）登记 docs/SIMILARITY.md
+注册表 spp4）；150 帧交 Action。相似度 90 恰线±5
+（37/27/26，线5 攻90轮 backdrop 淡蓝天空+消底边带，恰线不硬报）登记 docs/SIMILARITY.md
 非 bevy 节。
 
 PlayCanvas taa（2027-01-01 线6 整合，线7 建例）：
