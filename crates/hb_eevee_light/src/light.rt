@@ -1,0 +1,666 @@
+// EEVEE light data plane, semantics learned from Blender
+// source/blender/draw/engines/eevee/eevee_light{,_shared}.hh
+// + eevee_light.cc (GPL-2.0-or-later, Blender Authors; reference
+// read-only, reimplemented in Rattle, no code copied verbatim).
+// f64 here where upstream GPU structs are f32: values/formulas
+// are the upstream ones, packing to GPU buffers is the blocked
+// execution face (see lib.rt). No reflection, no IO.
+
+pub const LIGHT_NO_SHADOW: i32 = -1;
+pub const WORLD_SUN_COMBINED: u32 = 0;
+pub const WORLD_SUN_DIFFUSE: u32 = 0;
+pub const WORLD_SUN_GLOSSY: u32 = 1;
+pub const WORLD_SUN_MAX: u32 = 2;
+
+// power_factor[] indices (eevee_uniform_shared.hh LightingType).
+pub const LIGHT_DIFFUSE: usize = 0;
+pub const LIGHT_SPECULAR: usize = 1;
+pub const LIGHT_TRANSMISSION: usize = 2;
+pub const LIGHT_VOLUME: usize = 3;
+
+pub const PI: f64 = 3.141592653589793;
+
+/// eLightType codes are upstream-stable (shader switches on
+/// them): sun < 10 <= local, area >= 20.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightType {
+    Sun,
+    SunOrtho,
+    OmniSphere,
+    OmniDisk,
+    SpotSphere,
+    SpotDisk,
+    Rect,
+    Ellipse,
+}
+
+impl LightType {
+    pub fn code(self) -> u32 {
+        match self {
+            LightType::Sun => 0,
+            LightType::SunOrtho => 1,
+            LightType::OmniSphere => 10,
+            LightType::OmniDisk => 11,
+            LightType::SpotSphere => 12,
+            LightType::SpotDisk => 13,
+            LightType::Rect => 20,
+            LightType::Ellipse => 21,
+        }
+    }
+    /// Unknown code is None (loud); upstream enum has no such
+    /// value and shader switches would fall through.
+    pub fn from_code(code: u32) -> Option<LightType> {
+        match code {
+            0 => Some(LightType::Sun),
+            1 => Some(LightType::SunOrtho),
+            10 => Some(LightType::OmniSphere),
+            11 => Some(LightType::OmniDisk),
+            12 => Some(LightType::SpotSphere),
+            13 => Some(LightType::SpotDisk),
+            20 => Some(LightType::Rect),
+            21 => Some(LightType::Ellipse),
+            _ => None,
+        }
+    }
+    pub fn is_area(self) -> bool {
+        self.code() >= 20
+    }
+    pub fn is_point(self) -> bool {
+        self.code() >= 10 && self.code() <= 13
+    }
+    pub fn is_spot(self) -> bool {
+        self == LightType::SpotSphere || self == LightType::SpotDisk
+    }
+    pub fn is_sphere(self) -> bool {
+        self == LightType::SpotSphere || self == LightType::OmniSphere
+    }
+    pub fn is_oriented_disk(self) -> bool {
+        self == LightType::SpotDisk || self == LightType::OmniDisk
+    }
+    pub fn is_sun(self) -> bool {
+        self.code() < 10
+    }
+    pub fn is_local(self) -> bool {
+        self.code() >= 10
+    }
+}
+
+/// DNA light kinds feeding to_light_type (eevee_light.cc):
+/// soft falloff turns point/spot sphere shapes into oriented
+/// disks; disk/ellipse area shapes become Ellipse, the rest
+/// Rect; unknown kinds fall to local (upstream default arm).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DnaLightKind {
+    Local,
+    Sun,
+    Spot,
+    Area,
+    Other,
+}
+
+pub fn to_light_type(
+    kind: DnaLightKind,
+    area_is_disk_or_ellipse: bool,
+    use_soft_falloff: bool,
+) -> LightType {
+    match kind {
+        DnaLightKind::Sun => LightType::Sun,
+        DnaLightKind::Spot => {
+            if use_soft_falloff {
+                LightType::SpotDisk
+            } else {
+                LightType::SpotSphere
+            }
+        }
+        DnaLightKind::Area => {
+            if area_is_disk_or_ellipse {
+                LightType::Ellipse
+            } else {
+                LightType::Rect
+            }
+        }
+        _ => {
+            if use_soft_falloff {
+                LightType::OmniDisk
+            } else {
+                LightType::OmniSphere
+            }
+        }
+    }
+}
+
+// LightFlag bits.
+pub const LIGHT_CAMERA_HIDDEN: u32 = 1 << 0;
+pub const LIGHT_USE_SHADOW_JITTER: u32 = 1 << 1;
+
+pub fn light_flags(shadow_jitter: bool, camera_hidden: bool) -> u32 {
+    let mut flags = 0u32;
+    if shadow_jitter {
+        flags |= LIGHT_USE_SHADOW_JITTER;
+    }
+    if camera_hidden {
+        flags |= LIGHT_CAMERA_HIDDEN;
+    }
+    flags
+}
+
+/// LightLocalCommon: shared head of every local light union arm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightLocalCommon {
+    /// Shift from light origin to shadow projection origin,
+    /// light space.
+    pub shadow_position: [f64; 3],
+    pub shadow_radius: f64,
+    pub shape_radius: f64,
+    /// Max influence radius (= clip far), culling bound.
+    pub influence_radius_max: f64,
+    pub influence_radius_invsqr_surface: f64,
+    pub influence_radius_invsqr_volume: f64,
+}
+
+impl LightLocalCommon {
+    pub fn zero() -> LightLocalCommon {
+        LightLocalCommon {
+            shadow_position: [0.0, 0.0, 0.0],
+            shadow_radius: 0.0,
+            shape_radius: 0.0,
+            influence_radius_max: 0.0,
+            influence_radius_invsqr_surface: 0.0,
+            influence_radius_invsqr_volume: 0.0,
+        }
+    }
+}
+
+/// LightSpotData (also the omni arm; spot fields are neutral
+/// 1/0/1/0 for omni upstream).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightSpotData {
+    pub local: LightLocalCommon,
+    pub tilemaps_count: i32,
+    pub spot_mul: f64,
+    pub spot_size_inv: [f64; 2],
+    pub spot_tan: f64,
+    pub spot_bias: f64,
+}
+
+/// LightAreaData.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightAreaData {
+    pub local: LightLocalCommon,
+    pub tilemaps_count: i32,
+    /// Half extents after scale (upstream size *= scale.xy/2).
+    pub size: [f64; 2],
+    pub shadow_scale: f64,
+}
+
+/// LightSunData: clipmap/cascade fields are filled by the
+/// directional shadow distribution (cascade.rt).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightSunData {
+    pub direction: [f64; 3],
+    pub shape_radius: f64,
+    pub clipmap_base_offset_neg: [i32; 2],
+    pub clipmap_base_offset_pos: [i32; 2],
+    pub shadow_angle: f64,
+    pub shadow_angle_cos: f64,
+    pub clipmap_origin: [f64; 2],
+    pub clipmap_lod_min: i32,
+    pub clipmap_lod_max: i32,
+}
+
+impl LightSunData {
+    pub fn zero() -> LightSunData {
+        LightSunData {
+            direction: [0.0, 0.0, 0.0],
+            shape_radius: 0.0,
+            clipmap_base_offset_neg: [0, 0],
+            clipmap_base_offset_pos: [0, 0],
+            shadow_angle: 0.0,
+            shadow_angle_cos: 1.0,
+            clipmap_origin: [0.0, 0.0],
+            clipmap_lod_min: 0,
+            clipmap_lod_max: 0,
+        }
+    }
+}
+
+/// The union arm of LightData, kept typed instead of upstream
+/// reinterpretation; Local is the untyped common view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightShape {
+    Local(LightLocalCommon, i32),
+    Spot(LightSpotData),
+    Area(LightAreaData),
+    Sun(LightSunData),
+}
+
+impl LightShape {
+    pub fn local_common(&self) -> Option<LightLocalCommon> {
+        match *self {
+            LightShape::Local(common, _) => Some(common),
+            LightShape::Spot(spot) => Some(spot.local),
+            LightShape::Area(area) => Some(area.local),
+            LightShape::Sun(_) => None,
+        }
+    }
+    pub fn tilemaps_count(&self) -> i32 {
+        match *self {
+            LightShape::Local(_, count) => count,
+            LightShape::Spot(spot) => spot.tilemaps_count,
+            LightShape::Area(area) => area.tilemaps_count,
+            LightShape::Sun(_) => 0,
+        }
+    }
+}
+
+/// LightData head. object_to_world is the normalized (scale
+/// removed, handedness fixed) matrix, row-major here; upstream
+/// stores it transposed/compact for the GPU. Sun shading must
+/// use sun.direction, not this matrix (it is jittered).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightData {
+    pub object_to_world: [[f64; 4]; 4],
+    pub power_factor: [f64; 4],
+    pub shape_power: f64,
+    pub point_power: f64,
+    pub resource_id: u32,
+    pub flags: u32,
+    pub color: [f64; 3],
+    pub light_type: LightType,
+    /// Ordered-int bits of near/far clip (atomic friendly).
+    pub clip_near_bits: i32,
+    pub clip_far_bits: i32,
+    /// First tilemap index, LIGHT_NO_SHADOW when not casting.
+    pub tilemap_index: i32,
+    pub filter_radius: f64,
+    pub lod_bias: f64,
+    pub lod_min: f64,
+    pub light_set_membership: [u32; 2],
+    pub shape: LightShape,
+}
+
+impl LightData {
+    pub fn position(&self) -> [f64; 3] {
+        [
+            self.object_to_world[0][3],
+            self.object_to_world[1][3],
+            self.object_to_world[2][3],
+        ]
+    }
+    pub fn x_axis(&self) -> [f64; 3] {
+        [
+            self.object_to_world[0][0],
+            self.object_to_world[1][0],
+            self.object_to_world[2][0],
+        ]
+    }
+    pub fn y_axis(&self) -> [f64; 3] {
+        [
+            self.object_to_world[0][1],
+            self.object_to_world[1][1],
+            self.object_to_world[2][1],
+        ]
+    }
+    pub fn z_axis(&self) -> [f64; 3] {
+        [
+            self.object_to_world[0][2],
+            self.object_to_world[1][2],
+            self.object_to_world[2][2],
+        ]
+    }
+    /// tilemap_max_get: sun range spans clipmap LODs, local
+    /// range spans its allocated tilemaps.
+    pub fn tilemap_max(&self) -> i32 {
+        if self.light_type.is_sun() {
+            match self.shape {
+                LightShape::Sun(sun) => {
+                    self.tilemap_index + (sun.clipmap_lod_max - sun.clipmap_lod_min)
+                }
+                _ => self.tilemap_index,
+            }
+        } else {
+            self.tilemap_index + self.shape.tilemaps_count() - 1
+        }
+    }
+    /// local_tilemap_count: wide spots (>45deg half angle) and
+    /// area lights need 5 faces, narrow spots 1, omni 6.
+    pub fn local_tilemap_count(&self) -> i32 {
+        if self.light_type.is_spot() {
+            let spot_tan = match self.shape {
+                LightShape::Spot(spot) => spot.spot_tan,
+                _ => 0.0,
+            };
+            if spot_tan > (PI / 4.0).tan() {
+                5
+            } else {
+                1
+            }
+        } else if self.light_type.is_area() {
+            5
+        } else {
+            6
+        }
+    }
+    pub fn casts_shadow(&self) -> bool {
+        self.tilemap_index != LIGHT_NO_SHADOW
+    }
+}
+
+/// uint64 membership mask split, low word first.
+pub fn uint64_to_uint2(data: u64) -> [u32; 2] {
+    [data as u32, (data >> 32) as u32]
+}
+
+fn safe_rcp(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        1.0 / x
+    }
+}
+
+fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// attenuation_radius_get: custom distance wins, else the
+/// inverse-square distance where power hits the threshold.
+pub fn attenuation_radius(
+    custom_attenuation: bool,
+    att_dist: f64,
+    light_threshold: f64,
+    light_power: f64,
+) -> f64 {
+    if custom_attenuation {
+        att_dist
+    } else {
+        (light_power / light_threshold).sqrt()
+    }
+}
+
+/// Influence radii for a local light (shape_parameters_set
+/// head). Returns (common with influence fields set,
+/// clip_near, clip_far) as plain distances; bit storage is
+/// ordered_float_bits below.
+pub fn influence_radii(
+    color: [f64; 3],
+    power: f64,
+    diff_fac: f64,
+    spec_fac: f64,
+    transmission_fac: f64,
+    volume_fac: f64,
+    custom_attenuation: bool,
+    att_dist: f64,
+    threshold: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let max_color = color[0].max(color[1]).max(color[2]);
+    let max_power = max_color * (power / 100.0).abs();
+    let surface_max = diff_fac.max(spec_fac).max(transmission_fac) * max_power;
+    let volume_max = volume_fac * max_power;
+    let radius_surface =
+        attenuation_radius(custom_attenuation, att_dist, threshold, surface_max);
+    let radius_volume =
+        attenuation_radius(custom_attenuation, att_dist, threshold, volume_max);
+    let radius_max = radius_surface.max(radius_volume);
+    (
+        radius_max,
+        safe_rcp(radius_surface * radius_surface),
+        safe_rcp(radius_volume * radius_volume),
+        radius_max / 4000.0,
+        radius_max,
+    )
+}
+
+/// float_as_int / ordered bits: upstream stores clip distances
+/// as orderedIntBitsToFloat so atomics order like floats.
+/// For the non-negative distances used here the ordered form
+/// is the plain IEEE bits; negatives flip (kept for the
+/// directional -FLT_MAX sentinel in cascade.rt).
+pub fn ordered_float_bits(v: f64) -> i32 {
+    let bits = (v as f32).to_bits() as i32;
+    if bits < 0 {
+        bits ^ 0x7fff_ffff
+    } else {
+        bits
+    }
+}
+
+pub fn float_from_ordered_bits(bits: i32) -> f64 {
+    let raw = if bits < 0 { bits ^ 0x7fff_ffff } else { bits };
+    f32::from_bits(raw as u32) as f64
+}
+
+/// Jitter trace scaling: overblur percent only when both the
+/// scene jitter and the light jitter flag are on.
+pub fn trace_scaling(use_jitter: bool, light_jitter: bool, overblur: f64) -> f64 {
+    if use_jitter && light_jitter {
+        overblur / 100.0
+    } else {
+        1.0
+    }
+}
+
+/// Sun arm of shape_parameters_set. sun_angle is the full disk
+/// angle in radians, clamped to 179.9 degrees before halving.
+pub fn sun_shape(sun_angle: f64, z_axis: [f64; 3], trace_scale: f64) -> LightSunData {
+    let max_angle = 179.9 * PI / 180.0;
+    let half = sun_angle.min(max_angle) / 2.0;
+    let mut shadow_angle = half * trace_scale;
+    shadow_angle = if half > 0.0 {
+        shadow_angle.max(1e-8)
+    } else {
+        0.0
+    };
+    let mut sun = LightSunData::zero();
+    sun.direction = z_axis;
+    sun.shadow_angle = shadow_angle;
+    sun.shadow_angle_cos = shadow_angle.cos();
+    sun.shape_radius = clamp(half.tan(), 0.001, 20.0);
+    sun
+}
+
+/// Area arm. size_in is (area_size, area_sizey or area_size);
+/// irregular shapes (rect/ellipse) use the second extent.
+/// A near-zero area forces influence_radius_max = 0 so the
+/// light is culled, then size clamps to 0.003 minimum.
+pub fn area_shape(
+    mut common: LightLocalCommon,
+    size_in: [f64; 2],
+    scale_xy: [f64; 2],
+    trace_scale: f64,
+) -> LightAreaData {
+    let mut size = [
+        size_in[0] * scale_xy[0] / 2.0,
+        size_in[1] * scale_xy[1] / 2.0,
+    ];
+    let shadow_radius = (size[0] * size[0] + size[1] * size[1]).sqrt() * trace_scale;
+    if size[0] * size[1] < 0.00001 {
+        common.influence_radius_max = 0.0;
+    }
+    size = [size[0].max(0.003), size[1].max(0.003)];
+    common.shadow_position = [0.0, 0.0, 0.0];
+    common.shadow_radius = shadow_radius;
+    common.shape_radius =
+        ((size[0] * size[0] + size[1] * size[1]).sqrt() / 2.0).max(0.001);
+    LightAreaData {
+        local: common,
+        tilemaps_count: 0,
+        size,
+        shadow_scale: trace_scale,
+    }
+}
+
+/// Point/spot arm. spotsize is the full cone angle (radians),
+/// spotblend the blend fraction; scale is the object scale
+/// removed from object_to_world.
+pub fn spot_shape(
+    mut common: LightLocalCommon,
+    is_spot: bool,
+    spotsize: f64,
+    spotblend: f64,
+    scale: [f64; 3],
+    radius: f64,
+    trace_scale: f64,
+) -> LightSpotData {
+    let (spot_mul, spot_bias, spot_tan, spot_size_inv) = if is_spot {
+        let spot_size = (spotsize * 0.5).cos();
+        let blend = (1.0 - spot_size) * spotblend;
+        let mul = 1.0 / blend.max(1e-8);
+        (
+            mul,
+            -spot_size * mul,
+            (spotsize * 0.5).min(PI / 2.0 - 0.0001).tan(),
+            [
+                scale[2] / scale[0].max(1e-8),
+                scale[2] / scale[1].max(1e-8),
+            ],
+        )
+    } else {
+        (0.0, 1.0, 0.0, [1.0, 1.0])
+    };
+    let mut shadow_radius = radius.max(0.0) * trace_scale;
+    shadow_radius = if radius > 0.0 {
+        shadow_radius.max(1e-8)
+    } else {
+        0.0
+    };
+    common.shadow_position = [0.0, 0.0, 0.0];
+    common.shadow_radius = shadow_radius;
+    common.shape_radius = radius.max(0.001);
+    LightSpotData {
+        local: common,
+        tilemaps_count: 0,
+        spot_mul,
+        spot_size_inv,
+        spot_tan,
+        spot_bias,
+    }
+}
+
+/// Spot falloff factor the mul/bias pair encodes:
+/// clamp(cos_angle * mul + bias) is the shader-side use;
+/// kept here as the data-plane identity for tests.
+pub fn spot_factor(spot: &LightSpotData, cos_angle: f64) -> f64 {
+    clamp(cos_angle * spot.spot_mul + spot.spot_bias, 0.0, 1.0)
+}
+
+/// shape_radiance_get: flux/irradiance to radiance factor.
+pub fn shape_radiance(light_type: LightType, shape: &LightShape) -> f64 {
+    match light_type {
+        LightType::Rect | LightType::Ellipse => {
+            let size = match *shape {
+                LightShape::Area(area) => area.size,
+                _ => [0.0, 0.0],
+            };
+            let mut area = size[0] * size[1] * 4.0;
+            if light_type == LightType::Ellipse {
+                area *= PI / 4.0;
+            }
+            (1.0 / PI) / area
+        }
+        LightType::OmniSphere
+        | LightType::OmniDisk
+        | LightType::SpotSphere
+        | LightType::SpotDisk => {
+            let radius = shape
+                .local_common()
+                .map(|c| c.shape_radius)
+                .unwrap_or(0.0);
+            let area = 4.0 * PI * radius * radius;
+            1.0 / (area * PI)
+        }
+        LightType::Sun | LightType::SunOrtho => {
+            let radius = match *shape {
+                LightShape::Sun(sun) => sun.shape_radius,
+                _ => 0.0,
+            };
+            let inv_sin_sq = 1.0 + 1.0 / (radius * radius);
+            (1.0 / PI) * inv_sin_sq
+        }
+    }
+}
+
+/// point_radiance_get: volume evaluation treats every light
+/// as a point; area uses the most-representative-point fit.
+pub fn point_radiance(light_type: LightType, shape: &LightShape) -> f64 {
+    match light_type {
+        LightType::Rect | LightType::Ellipse => {
+            let size = match *shape {
+                LightShape::Area(area) => area.size,
+                _ => [0.0, 0.0],
+            };
+            let area = size[0] * size[1] * 4.0;
+            let tmp = (PI / 2.0) / (PI / 2.0 + area.sqrt());
+            let mrp_scaling = tmp + (1.0 - tmp) / PI;
+            (1.0 / PI) * mrp_scaling
+        }
+        LightType::OmniSphere
+        | LightType::OmniDisk
+        | LightType::SpotSphere
+        | LightType::SpotDisk => 1.0 / (4.0 * PI),
+        LightType::Sun | LightType::SunOrtho => 1.0,
+    }
+}
+
+/// power_factor from per-closure factors and visibility:
+/// hidden closures zero their factor.
+pub fn power_factors(
+    diff_fac: f64,
+    spec_fac: f64,
+    transmission_fac: f64,
+    volume_fac: f64,
+    diffuse_visible: bool,
+    glossy_visible: bool,
+    transmission_visible: bool,
+    volume_visible: bool,
+) -> [f64; 4] {
+    [
+        if diffuse_visible { diff_fac } else { 0.0 },
+        if glossy_visible { spec_fac } else { 0.0 },
+        if transmission_visible {
+            transmission_fac
+        } else {
+            0.0
+        },
+        if volume_visible { volume_fac } else { 0.0 },
+    ]
+}
+
+/// shadow_lod_min_get. max_res_unit is the UI property
+/// (shadow_maximum_resolution, mm upstream comment);
+/// SHADOW_MAP_MAX_RES = 8192 (shadow.rt). Local absolute mode
+/// stores the value negated.
+pub fn shadow_lod_min(
+    light_type: LightType,
+    max_res_unit: f64,
+    absolute_mode: bool,
+) -> f64 {
+    if light_type.is_sun() {
+        (max_res_unit * 8192.0).log2() - 1.0
+    } else if absolute_mode {
+        -max_res_unit
+    } else {
+        max_res_unit
+    }
+}
+
+/// Base power: unnormalized lights scale by emitting area
+/// (BKE_light_area is the caller's input here).
+pub fn base_power(power: f64, unnormalized: bool, emitting_area: f64) -> f64 {
+    if unnormalized {
+        power * emitting_area
+    } else {
+        power
+    }
+}
+
+/// Light threshold floor from LightModule::begin_sync.
+pub fn light_threshold(scene_threshold: f64) -> f64 {
+    scene_threshold.max(1e-16)
+}

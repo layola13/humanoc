@@ -1,0 +1,599 @@
+// Selftests + negative probes for hb_eevee_light. run_all
+// returns checks passed; first failure is its name. Expected
+// values are upstream-formula known points computed by hand,
+// not echoes of the implementation where an anchor exists.
+
+use crate::cascade::{
+    apply_directional, cascade_distribution, cascade_level_range,
+    clipmap_distribution, clipmap_level_range, directional_reuse,
+    distribution_type, punctual_excess, punctual_faces, sync_cubeface,
+    sync_orthographic, LevelRange, ShadowCamera,
+};
+use crate::culling::{
+    build_tile_bitmap, build_zbins, dispatch_sizes, iterator_range,
+    lights_allocated, plan_tiles, select_visible, set_view, sort_visible,
+    spot_pyramid_tested, sun_culled_index, tile_word_coords, trim_light_counts,
+    z_to_zbin, zbin_mask, CullItem, LightCullingData, ZBIN_EMPTY,
+};
+use crate::light::{
+    area_shape, attenuation_radius, float_from_ordered_bits, influence_radii,
+    light_flags, ordered_float_bits, point_radiance, power_factors,
+    shadow_lod_min, shape_radiance, spot_factor, spot_shape, sun_shape,
+    to_light_type, trace_scaling, uint64_to_uint2, DnaLightKind, LightData,
+    LightLocalCommon, LightShape, LightType, LIGHT_CAMERA_HIDDEN,
+    LIGHT_USE_SHADOW_JITTER, PI,
+};
+use crate::shadow::{
+    cube_face_for_direction, directional_coverage, directional_tile_size,
+    lod_offset_pack, lod_offset_unpack, page_from_linear, page_linear_index,
+    page_pack, page_texel_origin, page_unpack, sampling_tile_create,
+    sampling_tile_pack, sampling_tile_unpack, tile_pack, tile_unpack,
+    tilemap_lod_len, tilemap_lod_offset, CubeFace, ShadowProjectionType,
+    ShadowSamplingTile, ShadowTileData, ShadowTileMapData, TileMapPool,
+    SHADOW_IS_USED, SHADOW_MAX_PAGE, SHADOW_TILEDATA_PER_TILEMAP,
+};
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn identity() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn make_light(light_type: LightType, shape: LightShape) -> LightData {
+    LightData {
+        object_to_world: identity(),
+        power_factor: [1.0, 1.0, 1.0, 1.0],
+        shape_power: 0.0,
+        point_power: 0.0,
+        resource_id: 0,
+        flags: 0,
+        color: [1.0, 1.0, 1.0],
+        light_type,
+        clip_near_bits: 0,
+        clip_far_bits: 0,
+        tilemap_index: -1,
+        filter_radius: 0.0,
+        lod_bias: 0.0,
+        lod_min: 0.0,
+        light_set_membership: [0, 0],
+        shape,
+    }
+}
+
+fn cull_item(index: u32, z_dist: f64, radius: f64, center: [f64; 2]) -> CullItem {
+    CullItem {
+        source_index: index,
+        light_type: LightType::OmniSphere,
+        z_dist,
+        influence_radius: radius,
+        screen_center: center,
+        screen_radius: 4.0,
+        pyramid_visible: true,
+    }
+}
+
+pub fn run_all() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let eps = 1e-9;
+
+    // Light type codes + predicates + unknown code loud.
+    if LightType::Sun.code() != 0
+        || LightType::SunOrtho.code() != 1
+        || LightType::OmniSphere.code() != 10
+        || LightType::SpotDisk.code() != 13
+        || LightType::Rect.code() != 20
+        || LightType::Ellipse.code() != 21
+        || LightType::from_code(11) != Some(LightType::OmniDisk)
+        || LightType::from_code(2).is_some()
+        || LightType::from_code(22).is_some()
+    {
+        return Err("light type codes");
+    }
+    n += 1;
+    if !LightType::Sun.is_sun()
+        || LightType::OmniSphere.is_sun()
+        || !LightType::SpotDisk.is_spot()
+        || !LightType::SpotDisk.is_oriented_disk()
+        || !LightType::OmniSphere.is_sphere()
+        || !LightType::Ellipse.is_area()
+        || !LightType::Rect.is_local()
+        || LightType::SunOrtho.is_local()
+        || !LightType::SpotSphere.is_point()
+        || LightType::Rect.is_point()
+    {
+        return Err("light type predicates");
+    }
+    n += 1;
+    if to_light_type(DnaLightKind::Local, false, false) != LightType::OmniSphere
+        || to_light_type(DnaLightKind::Local, false, true) != LightType::OmniDisk
+        || to_light_type(DnaLightKind::Spot, false, true) != LightType::SpotDisk
+        || to_light_type(DnaLightKind::Sun, false, true) != LightType::Sun
+        || to_light_type(DnaLightKind::Area, true, false) != LightType::Ellipse
+        || to_light_type(DnaLightKind::Area, false, false) != LightType::Rect
+        || to_light_type(DnaLightKind::Other, false, false) != LightType::OmniSphere
+    {
+        return Err("to_light_type");
+    }
+    n += 1;
+    if light_flags(true, true) != (LIGHT_USE_SHADOW_JITTER | LIGHT_CAMERA_HIDDEN)
+        || light_flags(false, false) != 0
+        || uint64_to_uint2(0x1122334455667788) != [0x55667788, 0x11223344]
+        || trace_scaling(true, true, 150.0) != 1.5
+        || trace_scaling(true, false, 150.0) != 1.0
+        || trace_scaling(false, true, 150.0) != 1.0
+    {
+        return Err("flags membership trace scaling");
+    }
+    n += 1;
+
+    // Influence radii: max_power=100, surface 100, volume 25,
+    // threshold 0.01 -> radii 100 / 50.
+    let (radius_max, inv_surface, inv_volume, clip_near, clip_far) =
+        influence_radii(
+            [1.0, 0.5, 0.5],
+            10000.0,
+            1.0,
+            0.5,
+            0.0,
+            0.25,
+            false,
+            0.0,
+            0.01,
+        );
+    if !near(radius_max, 100.0, eps)
+        || !near(inv_surface, 0.0001, eps)
+        || !near(inv_volume, 0.0004, eps)
+        || !near(clip_near, 0.025, eps)
+        || !near(clip_far, 100.0, eps)
+        || attenuation_radius(true, 7.0, 0.01, 100.0) != 7.0
+        || !near(attenuation_radius(false, 7.0, 0.01, 100.0), 100.0, eps)
+    {
+        return Err("influence radii");
+    }
+    n += 1;
+    // Ordered float bits: order preserved across signs.
+    if ordered_float_bits(1.0) != 0x3f80_0000
+        || !(ordered_float_bits(-2.0) < ordered_float_bits(-1.0))
+        || !(ordered_float_bits(-1.0) < ordered_float_bits(0.0))
+        || !(ordered_float_bits(0.0) < ordered_float_bits(1.0))
+        || float_from_ordered_bits(ordered_float_bits(-3.5)) != -3.5
+        || float_from_ordered_bits(ordered_float_bits(2.25)) != 2.25
+    {
+        return Err("ordered float bits");
+    }
+    n += 1;
+
+    // Sun shape: zero angle, and half-angle atan(0.5).
+    let sun0 = sun_shape(0.0, [0.0, 0.0, 1.0], 1.0);
+    let sun1 = sun_shape(2.0 * 0.5f64.atan(), [0.0, 0.0, 1.0], 2.0);
+    if sun0.shadow_angle != 0.0
+        || sun0.shadow_angle_cos != 1.0
+        || sun0.shape_radius != 0.001
+        || !near(sun1.shape_radius, 0.5, 1e-12)
+        || !near(sun1.shadow_angle, 2.0 * 0.5f64.atan(), eps)
+        || sun_shape(PI, [0.0, 0.0, 1.0], 1.0).shape_radius > 20.0
+    {
+        return Err("sun shape");
+    }
+    n += 1;
+    // Area shape: size halved by scale, tiny area culled.
+    let mut common = LightLocalCommon::zero();
+    common.influence_radius_max = 50.0;
+    let area = area_shape(common, [2.0, 1.0], [1.0, 1.0], 1.0);
+    let tiny = area_shape(common, [0.001, 0.001], [1.0, 1.0], 1.0);
+    if area.size != [1.0, 0.5]
+        || !near(area.local.shadow_radius, 1.25f64.sqrt(), eps)
+        || !near(area.local.shape_radius, 1.25f64.sqrt() / 2.0, eps)
+        || tiny.local.influence_radius_max != 0.0
+        || tiny.size != [0.003, 0.003]
+    {
+        return Err("area shape");
+    }
+    n += 1;
+    // Spot shape: 90deg cone, blend 0.5.
+    let spot = spot_shape(common, true, PI / 2.0, 0.5, [1.0, 2.0, 4.0], 0.25, 1.0);
+    let omni = spot_shape(common, false, 0.0, 0.0, [1.0, 1.0, 1.0], 0.0, 1.0);
+    if !near(spot.spot_tan, 1.0, 1e-12)
+        || spot.spot_size_inv != [4.0, 2.0]
+        || !near(spot_factor(&spot, 1.0), 1.0, eps)
+        || !near(spot_factor(&spot, (PI / 4.0).cos()), 0.0, 1e-12)
+        || omni.spot_mul != 0.0
+        || omni.spot_bias != 1.0
+        || omni.local.shadow_radius != 0.0
+        || omni.local.shape_radius != 0.001
+    {
+        return Err("spot shape");
+    }
+    n += 1;
+    // Radiance factors.
+    let rect_shape = LightShape::Area(area);
+    let omni_shape = LightShape::Spot(spot_shape(
+        common,
+        false,
+        0.0,
+        0.0,
+        [1.0, 1.0, 1.0],
+        0.5,
+        1.0,
+    ));
+    let sun_shape_arm = LightShape::Sun(sun1);
+    if !near(shape_radiance(LightType::Rect, &rect_shape), 0.5 / PI, eps)
+        || !near(
+            shape_radiance(LightType::Ellipse, &rect_shape),
+            2.0 / (PI * PI),
+            eps,
+        )
+        || !near(
+            shape_radiance(LightType::OmniSphere, &omni_shape),
+            1.0 / (PI * PI),
+            eps,
+        )
+        || !near(shape_radiance(LightType::Sun, &sun_shape_arm), 5.0 / PI, eps)
+        || !near(point_radiance(LightType::OmniSphere, &omni_shape), 1.0 / (4.0 * PI), eps)
+        || point_radiance(LightType::Sun, &sun_shape_arm) != 1.0
+        || !near(point_radiance(LightType::Rect, &rect_shape), 0.2156, 1e-3)
+    {
+        return Err("radiance factors");
+    }
+    n += 1;
+    if power_factors(1.0, 2.0, 3.0, 4.0, true, false, true, false)
+        != [1.0, 0.0, 3.0, 0.0]
+        || shadow_lod_min(LightType::Sun, 1.0, false) != 12.0
+        || shadow_lod_min(LightType::OmniSphere, 2.0, true) != -2.0
+        || shadow_lod_min(LightType::OmniSphere, 2.0, false) != 2.0
+    {
+        return Err("power factors lod min");
+    }
+    n += 1;
+    // Tilemap counts per light kind.
+    let mut narrow = spot;
+    narrow.spot_tan = 0.99;
+    let mut wide = spot;
+    wide.spot_tan = 1.01;
+    if make_light(LightType::SpotSphere, LightShape::Spot(narrow))
+        .local_tilemap_count()
+        != 1
+        || make_light(LightType::SpotSphere, LightShape::Spot(wide))
+            .local_tilemap_count()
+            != 5
+        || make_light(LightType::Rect, rect_shape).local_tilemap_count() != 5
+        || make_light(LightType::OmniSphere, omni_shape).local_tilemap_count() != 6
+    {
+        return Err("local tilemap count");
+    }
+    n += 1;
+
+    // Culling planning.
+    if lights_allocated(0) != 256
+        || lights_allocated(257) != 512
+        || trim_light_counts(70000, 10) != (65536, 0, true)
+        || trim_light_counts(10, 70000) != (10, 65526, true)
+        || trim_light_counts(3, 4) != (3, 4, false)
+    {
+        return Err("culling alloc trim");
+    }
+    n += 1;
+    let (tile_size, tx, ty, words, total) = plan_tiles(32, [1920, 1080]);
+    let (big_tile, bx, by, _, _) = plan_tiles(1, [8192, 8192]);
+    if tile_size != 32
+        || tx != 60
+        || ty != 34
+        || words != 1
+        || total != 2048
+        || big_tile != 128
+        || bx != 64
+        || by != 64
+    {
+        return Err("plan tiles");
+    }
+    n += 1;
+    let mut cull = LightCullingData::zero();
+    cull.tile_size = 32.0;
+    cull.tile_x_len = 60;
+    cull.tile_y_len = 34;
+    cull.tile_word_len = 1;
+    set_view(&mut cull, -0.1, -100.1, [1920.0, 1080.0], false);
+    if !near(cull.zbin_scale, -40.96, eps)
+        || !near(cull.zbin_bias, -4.096, eps)
+        || z_to_zbin(cull.zbin_scale, cull.zbin_bias, -0.1) != 0
+        // Far plane lands on bin 4096 (clamped to 4095 by
+        // callers); f64 rounding may truncate to 4095.
+        || z_to_zbin(cull.zbin_scale, cull.zbin_bias, -100.1) < 4095
+        || z_to_zbin(cull.zbin_scale, cull.zbin_bias, -50.1) < 2047
+        || z_to_zbin(cull.zbin_scale, cull.zbin_bias, -50.1) > 2048
+        || dispatch_sizes(300, 2048) != [2, 2, 1, 8]
+        || dispatch_sizes(0, 0) != [1, 1, 1, 0]
+    {
+        return Err("set view zbin dispatch");
+    }
+    n += 1;
+    // Select / sort / zbin / tile mirrors.
+    let items = [
+        cull_item(10, -10.0, 5.0, [16.0, 16.0]),
+        cull_item(11, -20.0, 5.0, [48.0, 16.0]),
+        cull_item(12, -15.0, 1.0, [16.0, 16.0]),
+        cull_item(13, -200.0, 5.0, [16.0, 16.0]),
+        cull_item(14, -10.0, 0.0, [16.0, 16.0]),
+    ];
+    if !select_visible(&items[0], -0.1, -100.1)
+        || select_visible(&items[3], -0.1, -100.1)
+        || select_visible(&items[4], -0.1, -100.1)
+        || !spot_pyramid_tested(9.9)
+        || spot_pyramid_tested(10.0)
+    {
+        return Err("select visible");
+    }
+    n += 1;
+    let visible = [items[0], items[1], items[2]];
+    if sort_visible(&visible) != [11, 12, 10] {
+        return Err("sort visible");
+    }
+    n += 1;
+    let sorted = [items[1], items[2], items[0]];
+    let zbins = build_zbins(&sorted, cull.zbin_scale, cull.zbin_bias);
+    // Item 0 (z=-20,r=5) spans bins 610..=1019; bin 0 empty.
+    if zbins.len() != 4096
+        || zbins[0] != ZBIN_EMPTY
+        || zbins[610] & 0xFFFF != 0
+        || zbins[1019] >> 16 != 0
+        || zbins[1020] != ZBIN_EMPTY
+        || zbin_mask(0, 2, 5) != 0b111100
+        || zbin_mask(1, 30, 40) != 511
+        || zbin_mask(3, 2, 5) != 0
+    {
+        return Err("zbins mask");
+    }
+    n += 1;
+    let bitmap = build_tile_bitmap(&sorted, 32.0, 2, 1, 1);
+    let (word_offset, range_min, range_max) =
+        iterator_range(&cull, &zbins, [40.0, 10.0], -20.0);
+    // Sorted order is [11@tile1, 12@tile0, 10@tile0].
+    if bitmap != [0b110, 0b001]
+        || tile_word_coords(5, 2, 3) != (1, 2, 0)
+        || word_offset != 1
+        || range_min != 0
+        || range_max != 0
+        || sun_culled_index(7, 2) != 9
+    {
+        return Err("tile bitmap iterator");
+    }
+    n += 1;
+
+    // Shadow constants + packing round-trips.
+    if SHADOW_TILEDATA_PER_TILEMAP != 1365
+        || tilemap_lod_len(0) != Some(1024)
+        || tilemap_lod_len(5) != Some(1)
+        || tilemap_lod_len(6).is_some()
+        || tilemap_lod_offset(5) != Some(1364)
+        || page_pack([7, 7, 127]) != 8191
+        || page_unpack(8191) != [7, 7, 127]
+        || page_linear_index([7, 7, 127]) != SHADOW_MAX_PAGE - 1
+        || page_from_linear(SHADOW_MAX_PAGE - 1) != Some([7, 7, 127])
+        || page_from_linear(SHADOW_MAX_PAGE).is_some()
+        || page_texel_origin([1, 2, 3]) != [256, 512, 3]
+    {
+        return Err("shadow constants page pack");
+    }
+    n += 1;
+    let tile = ShadowTileData {
+        page: [3, 5, 100],
+        cache_index: 8191,
+        is_used: true,
+        do_update: true,
+        is_allocated: false,
+        is_rendered: true,
+        is_cached: true,
+    };
+    let packed = tile_pack(&tile);
+    let mut both_tile = tile;
+    both_tile.is_allocated = true;
+    if tile_unpack(packed) != tile
+        || packed & SHADOW_IS_USED == 0
+        || tile.validate().is_err()
+        || both_tile.validate().is_ok()
+    {
+        return Err("tile pack validate");
+    }
+    n += 1;
+    let sampling = ShadowSamplingTile {
+        page: [1, 2, 3],
+        lod: 2,
+        lod_offset: [3, 5],
+        is_valid: true,
+    };
+    let lod0 = ShadowSamplingTile {
+        page: sampling.page,
+        lod: 0,
+        lod_offset: [0, 0],
+        is_valid: true,
+    };
+    let mut invalid_sampling = sampling;
+    invalid_sampling.is_valid = false;
+    if sampling_tile_unpack(sampling_tile_pack(&sampling)) != sampling
+        || sampling_tile_pack(&invalid_sampling) != 0
+        || sampling_tile_pack(&lod0) == 0
+        || sampling_tile_unpack(sampling_tile_pack(&lod0)).lod_offset != [0, 0]
+        || lod_offset_unpack(lod_offset_pack([255, 17])) != [255, 17]
+        || !sampling_tile_create(&tile, 1).is_valid
+        || sampling_tile_create(&ShadowTileData::no_data(), 1).is_valid
+    {
+        return Err("sampling tile pack");
+    }
+    n += 1;
+    if cube_face_for_direction([0.0, 0.0, -1.0]) != CubeFace::ZNeg
+        || cube_face_for_direction([2.0, 1.0, 0.0]) != CubeFace::XPos
+        || cube_face_for_direction([-2.0, 1.0, 0.0]) != CubeFace::XNeg
+        || cube_face_for_direction([0.0, -3.0, 1.0]) != CubeFace::YNeg
+        || cube_face_for_direction([0.0, 0.0, 5.0]) != CubeFace::ZPos
+        || CubeFace::from_code(6).is_some()
+        || directional_coverage(5) != 32.0
+        || directional_tile_size(5) != 1.0
+        || directional_coverage(-1) != 0.5
+    {
+        return Err("cube face coverage");
+    }
+    n += 1;
+    // Pool free-list: first acquire 0, then one tilemap span.
+    let mut pool = TileMapPool::new();
+    let first = pool.acquire();
+    let second = pool.acquire();
+    // Simulate the previous end_sync watermark.
+    pool.last_free_len = pool.free_indices.len();
+    pool.release(&[first]);
+    if first != 0
+        || second != SHADOW_TILEDATA_PER_TILEMAP as u32
+        || pool.newly_unused() != [0]
+        || TileMapPool::tilemap_texture_extent() != [2048, 2048]
+        || TileMapPool::unused_dummy(0).clip_data_index != -1
+    {
+        return Err("tilemap pool");
+    }
+    n += 1;
+
+    // Directional distribution.
+    let ortho_cam = ShadowCamera {
+        is_perspective: false,
+        is_panoramic: false,
+        position: [0.0, 0.0, 0.0],
+        forward: [1.0, 0.0, 0.0],
+        clip_near: 1.0,
+        clip_far: 101.0,
+        screen_diagonal_length: 10.0,
+        bound_center: [0.0, 0.0, 0.0],
+        bound_radius: 100.0,
+    };
+    let mut persp_cam = ortho_cam;
+    persp_cam.is_perspective = true;
+    persp_cam.clip_near = 0.5;
+    let cascade_range = cascade_level_range(&ortho_cam, &identity());
+    let clipmap_range = clipmap_level_range(&persp_cam);
+    if distribution_type(&ortho_cam) != ShadowProjectionType::Cascade
+        || distribution_type(&persp_cam) != ShadowProjectionType::Clipmap
+        || cascade_range.start != 5
+        || cascade_range.size != 7
+        || clipmap_range.start != 0
+        || clipmap_range.size != 9
+    {
+        return Err("distribution ranges");
+    }
+    n += 1;
+    let cascade = cascade_distribution(
+        &ortho_cam,
+        &identity(),
+        LevelRange { start: 5, size: 7 },
+    );
+    if cascade.light_type != LightType::SunOrtho
+        || cascade.grid_offsets[0] != [-1, 0]
+        || cascade.grid_offsets[6] != [-97, 0]
+        || cascade.clipmap_base_offset_pos != [-1048576, 0]
+        || cascade.clipmap_origin != [-1.0, 0.0]
+    {
+        return Err("cascade distribution");
+    }
+    n += 1;
+    let mut clip_cam = persp_cam;
+    clip_cam.position = [10.02, 0.0, 0.0];
+    let clipmap = clipmap_distribution(
+        &clip_cam,
+        &identity(),
+        LevelRange { start: 0, size: 3 },
+    );
+    if clipmap.light_type != LightType::Sun
+        || clipmap.grid_offsets != [[321, 0], [160, 0], [80, 0]]
+        || clipmap.clipmap_base_offset_pos != [1, 0]
+        || clipmap.clipmap_base_offset_neg != [0, 0]
+        || !near(clipmap.clipmap_origin[0], 10.0, eps)
+    {
+        return Err("clipmap distribution");
+    }
+    n += 1;
+    let mut sun_light = make_light(LightType::Sun, LightShape::Sun(sun1));
+    apply_directional(&mut sun_light, &cascade);
+    let reuse = directional_reuse(
+        LevelRange { start: 2, size: 4 },
+        LevelRange { start: 3, size: 4 },
+    );
+    if sun_light.light_type != LightType::SunOrtho
+        || sun_light.tilemap_max() != -1 + 6
+        || reuse.keep != 3
+        || reuse.acquire_after != 1
+        || reuse.release_before != 1
+        || punctual_faces(5).len() != 5
+        || punctual_faces(6)[5] != CubeFace::ZPos
+        || punctual_excess(6, 5) != 1
+        || punctual_excess(5, 6) != 0
+    {
+        return Err("apply directional reuse punctual");
+    }
+    n += 1;
+    // Tilemap sync dirty semantics.
+    let mut tilemap = ShadowTileMapData::new(0);
+    tilemap.set_updated();
+    let dirty1 = sync_orthographic(
+        &mut tilemap,
+        5,
+        false,
+        [3, -2],
+        5,
+        ShadowProjectionType::Cascade,
+        [u32::MAX, u32::MAX],
+        &identity(),
+    );
+    let shift = tilemap.grid_shift;
+    tilemap.set_updated();
+    let dirty2 = sync_orthographic(
+        &mut tilemap,
+        5,
+        false,
+        [4, -2],
+        5,
+        ShadowProjectionType::Cascade,
+        [u32::MAX, u32::MAX],
+        &identity(),
+    );
+    if !dirty1
+        || shift != [3, -2]
+        || dirty2
+        || tilemap.grid_shift != [1, 0]
+        || tilemap.half_size != 16.0
+        || tilemap.center_offset != [4.0, -2.0]
+    {
+        return Err("sync orthographic");
+    }
+    n += 1;
+    let mut face_map = ShadowTileMapData::new(0);
+    face_map.set_updated();
+    let face_dirty = sync_cubeface(
+        &mut face_map,
+        CubeFace::ZNeg,
+        false,
+        LightType::OmniSphere,
+        0.1,
+        50.0,
+        CubeFace::ZNeg,
+        [u32::MAX, u32::MAX],
+        [1.0, 2.0, 3.0],
+    );
+    if !face_dirty
+        || face_map.half_size != 0.1
+        || face_map.corners[0] != [1.0, 2.0, 3.0, 0.0]
+        || !near(face_map.corners[2][0], 100.0 / 32.0, eps)
+    {
+        return Err("sync cubeface");
+    }
+    n += 1;
+    // GPU execution is loud blocked, never faked.
+    if crate::gpu_execute_culling().is_ok() || crate::gpu_execute_shadow().is_ok() {
+        return Err("gpu blocked loud");
+    }
+    n += 1;
+
+    Ok(n)
+}

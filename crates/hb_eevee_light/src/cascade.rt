@@ -1,0 +1,539 @@
+// EEVEE directional shadow distribution (clip-map vs
+// cascade) + punctual tilemap sync, semantics learned from
+// Blender eevee_shadow.cc (GPL-2.0-or-later, Blender Authors;
+// reference read-only, reimplemented in Rattle).
+//
+// Clip-map: log2-sized tile-maps centered on the view
+// position, best for large FOV / perspective, cache friendly.
+// Cascade: equal-LOD tile-maps spaced linearly along the
+// frustum in light space, for orthographic / tiny FOV,
+// uniform density. Both write the same LightSunData fields;
+// cascade flips the light type to LIGHT_SUN_ORTHO.
+
+use crate::light::{ordered_float_bits, LightData, LightShape, LightType};
+use crate::shadow::{
+    cascade_grid_offset, directional_coverage, directional_tile_size, CubeFace,
+    ShadowProjectionType, ShadowTileMapData, SHADOW_TILEMAP_RES,
+};
+
+/// Camera facts the distribution reads (eevee Camera subset).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowCamera {
+    pub is_perspective: bool,
+    pub is_panoramic: bool,
+    pub position: [f64; 3],
+    pub forward: [f64; 3],
+    pub clip_near: f64,
+    pub clip_far: f64,
+    pub screen_diagonal_length: f64,
+    pub bound_center: [f64; 3],
+    pub bound_radius: f64,
+}
+
+/// Perspective/panoramic -> clipmap, else cascade.
+pub fn distribution_type(camera: &ShadowCamera) -> ShadowProjectionType {
+    if camera.is_perspective || camera.is_panoramic {
+        ShadowProjectionType::Clipmap
+    } else {
+        ShadowProjectionType::Cascade
+    }
+}
+
+/// IndexRange mirror: start + size, last = start+size-1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelRange {
+    pub start: i32,
+    pub size: i32,
+}
+
+impl LevelRange {
+    pub fn last(&self) -> i32 {
+        self.start + self.size - 1
+    }
+    pub fn one_after_last(&self) -> i32 {
+        self.start + self.size
+    }
+    pub fn intersect(&self, other: LevelRange) -> LevelRange {
+        let start = self.start.max(other.start);
+        let end = self.one_after_last().min(other.one_after_last());
+        LevelRange {
+            start,
+            size: (end - start).max(0),
+        }
+    }
+    /// take_back(n): keep the top n levels (still covering).
+    pub fn take_back(&self, n: i32) -> LevelRange {
+        if self.size <= n {
+            *self
+        } else {
+            LevelRange {
+                start: self.one_after_last() - n,
+                size: n,
+            }
+        }
+    }
+}
+
+fn distance3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Transform a world offset into light space by the transpose
+/// (rotation inverse) of object_to_world's 3x3.
+pub fn to_light_space(object_to_world: &[[f64; 4]; 4], v: [f64; 3]) -> [f64; 3] {
+    [
+        object_to_world[0][0] * v[0]
+            + object_to_world[1][0] * v[1]
+            + object_to_world[2][0] * v[2],
+        object_to_world[0][1] * v[0]
+            + object_to_world[1][1] * v[1]
+            + object_to_world[2][1] * v[2],
+        object_to_world[0][2] * v[0]
+            + object_to_world[1][2] * v[1]
+            + object_to_world[2][2] * v[2],
+    ]
+}
+
+/// Near/far frustum points in light space: camera position
+/// stepped back along forward by clip distances (forward
+/// points into the scene, hence the subtraction upstream).
+pub fn cascade_near_far_points(
+    camera: &ShadowCamera,
+    object_to_world: &[[f64; 4]; 4],
+) -> ([f64; 3], [f64; 3]) {
+    let near_world = [
+        camera.position[0] - camera.forward[0] * camera.clip_near,
+        camera.position[1] - camera.forward[1] * camera.clip_near,
+        camera.position[2] - camera.forward[2] * camera.clip_near,
+    ];
+    let far_world = [
+        camera.position[0] - camera.forward[0] * camera.clip_far,
+        camera.position[1] - camera.forward[1] * camera.clip_far,
+        camera.position[2] - camera.forward[2] * camera.clip_far,
+    ];
+    (
+        to_light_space(object_to_world, near_world),
+        to_light_space(object_to_world, far_world),
+    )
+}
+
+pub const CASCADE_MAX_TILEMAP_PER_SHADOW: i32 = 16;
+pub const CLIPMAP_MAX_TILEMAP_PER_SHADOW: i32 = 24;
+
+/// cascade_level_range: one shared LOD for all tile-maps,
+/// count covers the depth range at half-coverage steps.
+/// Range start is the LOD, size is the tilemap count (the
+/// upstream IndexRange abuse, kept and documented).
+pub fn cascade_level_range(
+    camera: &ShadowCamera,
+    object_to_world: &[[f64; 4]; 4],
+) -> LevelRange {
+    let (near_point, far_point) = cascade_near_far_points(camera, object_to_world);
+    let dx = far_point[0] - near_point[0];
+    let dy = far_point[1] - near_point[1];
+    let depth_range = (dx * dx + dy * dy).sqrt();
+    let min_depth_size = 2.0 * (depth_range / CASCADE_MAX_TILEMAP_PER_SHADOW as f64);
+    let mut min_diagonal_size = camera.screen_diagonal_length;
+    if camera.is_perspective {
+        min_diagonal_size *= camera.clip_far / camera.clip_near;
+    }
+    min_diagonal_size = min_diagonal_size.max(0.5);
+    let lod_level =
+        (min_depth_size.max(min_diagonal_size).log2() + 0.5).ceil() as i32;
+    let per_tilemap_coverage = directional_coverage(lod_level) * 0.5;
+    let tilemap_len = (0.5 + depth_range / per_tilemap_coverage).ceil() as i32;
+    LevelRange {
+        start: lod_level,
+        size: tilemap_len,
+    }
+}
+
+/// clipmap_level_range: min level covers clip_near (clamped
+/// at 0, negative levels unsupported), max covers the view
+/// bound sphere plus one snapping level, capped to the top
+/// 24 levels.
+pub fn clipmap_level_range(camera: &ShadowCamera) -> LevelRange {
+    let min_level = (camera.clip_near.abs().log2().floor()).max(0.0) as i32;
+    let farthest =
+        camera.bound_radius + distance3(camera.bound_center, camera.position);
+    let mut max_level = farthest.log2().ceil() as i32;
+    max_level = min_level.max(max_level) + 1;
+    let range = LevelRange {
+        start: min_level,
+        size: max_level - min_level + 1,
+    };
+    range.take_back(CLIPMAP_MAX_TILEMAP_PER_SHADOW)
+}
+
+fn round_i32(v: f64) -> i32 {
+    // math::round: half away from zero.
+    if v >= 0.0 {
+        (v + 0.5).floor() as i32
+    } else {
+        (v - 0.5).ceil() as i32
+    }
+}
+
+/// Orthographic window matrix (row-major, OpenGL clip):
+/// left/right/bottom/top/near/far as upstream projection.
+pub fn orthographic(
+    left: f64,
+    right: f64,
+    bottom: f64,
+    top: f64,
+    near: f64,
+    far: f64,
+) -> [[f64; 4]; 4] {
+    let mut m = [[0.0; 4]; 4];
+    m[0][0] = 2.0 / (right - left);
+    m[1][1] = 2.0 / (top - bottom);
+    m[2][2] = -2.0 / (far - near);
+    m[0][3] = -(right + left) / (right - left);
+    m[1][3] = -(top + bottom) / (top - bottom);
+    m[2][3] = -(far + near) / (far - near);
+    m[3][3] = 1.0;
+    m
+}
+
+/// Symmetric perspective window matrix for cube faces.
+pub fn perspective_symmetric(half: f64, near: f64, far: f64) -> [[f64; 4]; 4] {
+    let mut m = [[0.0; 4]; 4];
+    m[0][0] = near / half;
+    m[1][1] = near / half;
+    m[2][2] = -(far + near) / (far - near);
+    m[2][3] = -2.0 * far * near / (far - near);
+    m[3][2] = -1.0;
+    m
+}
+
+fn transpose4(m: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    let mut r = 0usize;
+    while r < 4 {
+        let mut c = 0usize;
+        while c < 4 {
+            out[r][c] = m[c][r];
+            c += 1;
+        }
+        r += 1;
+    }
+    out
+}
+
+/// sync_orthographic data semantics: dirty on projection /
+/// level / membership / object-matrix change, grid_shift is
+/// the origin delta, half_size = coverage/2, center_offset =
+/// grid_offset * tile_size, winmat ortho around the center
+/// with near/far deferred to GPU caster bounds (-1..1).
+/// Returns true when the tilemap became dirty.
+pub fn sync_orthographic(
+    tilemap: &mut ShadowTileMapData,
+    prev_level: i32,
+    object_mat_changed: bool,
+    origin_offset: [i32; 2],
+    level: i32,
+    projection_type: ShadowProjectionType,
+    shadow_set_membership: [u32; 2],
+    object_mat: &[[f64; 4]; 4],
+) -> bool {
+    let mut became_dirty = false;
+    if tilemap.projection_type != projection_type
+        || prev_level != level
+        || tilemap.shadow_set_membership != shadow_set_membership
+    {
+        tilemap.set_dirty();
+        became_dirty = true;
+    }
+    tilemap.projection_type = projection_type;
+    tilemap.light_type = LightType::Sun;
+    tilemap.shadow_set_membership = shadow_set_membership;
+    tilemap.grid_shift = [
+        origin_offset[0] - tilemap.grid_offset[0],
+        origin_offset[1] - tilemap.grid_offset[1],
+    ];
+    tilemap.grid_offset = origin_offset;
+    if object_mat_changed {
+        tilemap.set_dirty();
+        became_dirty = true;
+    }
+    let tile_size = directional_tile_size(level);
+    tilemap.viewmat = transpose4(object_mat);
+    tilemap.half_size = directional_coverage(level) / 2.0;
+    tilemap.center_offset = [
+        origin_offset[0] as f64 * tile_size,
+        origin_offset[1] as f64 * tile_size,
+    ];
+    tilemap.winmat = orthographic(
+        -tilemap.half_size + tilemap.center_offset[0],
+        tilemap.half_size + tilemap.center_offset[0],
+        -tilemap.half_size + tilemap.center_offset[1],
+        tilemap.half_size + tilemap.center_offset[1],
+        -1.0,
+        1.0,
+    );
+    became_dirty
+}
+
+/// sync_cubeface data semantics: dirty on projection / face /
+/// membership / clip / matrix change; half_size = near;
+/// corners are origin, far corner (-far,-far,-far) in face
+/// space, and per-tile deltas. Corner transform needs the
+/// full inverse; here corners are given in face space and
+/// the caller supplies the world origin (residual: exact
+/// viewinv corner transform rides the matrix line).
+pub fn sync_cubeface(
+    tilemap: &mut ShadowTileMapData,
+    prev_face: CubeFace,
+    object_mat_changed: bool,
+    light_type: LightType,
+    near: f64,
+    far: f64,
+    face: CubeFace,
+    shadow_set_membership: [u32; 2],
+    world_origin: [f64; 3],
+) -> bool {
+    let mut became_dirty = false;
+    if tilemap.projection_type != ShadowProjectionType::Cubeface
+        || prev_face != face
+        || tilemap.shadow_set_membership != shadow_set_membership
+    {
+        tilemap.set_dirty();
+        became_dirty = true;
+    }
+    tilemap.projection_type = ShadowProjectionType::Cubeface;
+    tilemap.grid_offset = [0, 0];
+    tilemap.light_type = light_type;
+    tilemap.shadow_set_membership = shadow_set_membership;
+    if tilemap.clip_near != near || tilemap.clip_far != far {
+        tilemap.set_dirty();
+        became_dirty = true;
+    }
+    tilemap.clip_near = near;
+    tilemap.half_size = near;
+    tilemap.clip_far = far;
+    tilemap.center_offset = [0.0, 0.0];
+    if object_mat_changed {
+        tilemap.set_dirty();
+        became_dirty = true;
+    }
+    tilemap.winmat = perspective_symmetric(near, near, far);
+    let res = SHADOW_TILEMAP_RES as f64;
+    tilemap.corners = [
+        [world_origin[0], world_origin[1], world_origin[2], 0.0],
+        [-far, -far, -far, 0.0],
+        [2.0 * far / res, 0.0, 0.0, 0.0],
+        [0.0, 2.0 * far / res, 0.0, 0.0],
+    ];
+    became_dirty
+}
+
+/// Result of a directional distribution: per-tilemap grid
+/// offsets in order, plus the sun fields to store.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct DirectionalDistribution {
+    pub projection_type: ShadowProjectionType,
+    pub levels: LevelRange,
+    pub grid_offsets: Vec<[i32; 2]>,
+    pub clipmap_base_offset_neg: [i32; 2],
+    pub clipmap_base_offset_pos: [i32; 2],
+    pub clipmap_origin: [f64; 2],
+    pub light_type: LightType,
+    /// Light-space camera/near point stored into the light
+    /// matrix translation upstream for smooth transitions.
+    pub transition_point: [f64; 3],
+}
+
+/// cascade_tilemaps_distribution: equal spacing along the
+/// light-space view direction, base offset in 1<<16 fixed
+/// point divided by (count-1).
+pub fn cascade_distribution(
+    camera: &ShadowCamera,
+    object_to_world: &[[f64; 4]; 4],
+    levels: LevelRange,
+) -> DirectionalDistribution {
+    let level = levels.start;
+    let half_size = directional_coverage(level) / 2.0;
+    let tile_size = directional_tile_size(level);
+    let (near_point, far_point) = cascade_near_far_points(camera, object_to_world);
+    let dir = [far_point[0] - near_point[0], far_point[1] - near_point[1]];
+    let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+    let local_view_direction = if len > 0.0 {
+        [dir[0] / len, dir[1] / len]
+    } else {
+        [0.0, 0.0]
+    };
+    let farthest_center = [
+        local_view_direction[0] * half_size * (levels.size - 1) as f64,
+        local_view_direction[1] * half_size * (levels.size - 1) as f64,
+    ];
+    let origin_offset = [
+        round_i32(near_point[0] / tile_size),
+        round_i32(near_point[1] / tile_size),
+    ];
+    let offset_vector = [
+        round_i32(farthest_center[0] / tile_size),
+        round_i32(farthest_center[1] / tile_size),
+    ];
+    let denom = (levels.size - 1).max(1);
+    let base_pos = [
+        (offset_vector[0] * (1 << 16)) / denom,
+        (offset_vector[1] * (1 << 16)) / denom,
+    ];
+    let mut grid_offsets: Vec<[i32; 2]> = Vec::new();
+    let mut i = 0i32;
+    while i < levels.size {
+        let step = cascade_grid_offset(base_pos, i);
+        grid_offsets.push([origin_offset[0] + step[0], origin_offset[1] + step[1]]);
+        i += 1;
+    }
+    DirectionalDistribution {
+        projection_type: ShadowProjectionType::Cascade,
+        levels,
+        grid_offsets,
+        clipmap_base_offset_neg: [0, 0],
+        clipmap_base_offset_pos: base_pos,
+        clipmap_origin: [
+            origin_offset[0] as f64 * tile_size,
+            origin_offset[1] as f64 * tile_size,
+        ],
+        light_type: LightType::SunOrtho,
+        transition_point: near_point,
+    }
+}
+
+/// clipmap_tilemaps_distribution: each level snapped to the
+/// camera position in light space; inter-level deltas (each
+/// in [-1,1]) packed one bit per level into pos/neg offsets.
+pub fn clipmap_distribution(
+    camera: &ShadowCamera,
+    object_to_world: &[[f64; 4]; 4],
+    levels: LevelRange,
+) -> DirectionalDistribution {
+    let light_space_pos = to_light_space(object_to_world, camera.position);
+    let mut grid_offsets: Vec<[i32; 2]> = Vec::new();
+    let mut lod = 0i32;
+    while lod < levels.size {
+        let level = levels.start + lod;
+        let tile_size = directional_tile_size(level);
+        grid_offsets.push([
+            round_i32(light_space_pos[0] / tile_size),
+            round_i32(light_space_pos[1] / tile_size),
+        ]);
+        lod += 1;
+    }
+    let mut pos_offset = [0i32; 2];
+    let mut neg_offset = [0i32; 2];
+    let mut i = 0i32;
+    while i + 1 < levels.size {
+        let next = grid_offsets[(i + 1) as usize];
+        let cur = grid_offsets[i as usize];
+        let delta = [cur[0] - next[0] * 2, cur[1] - next[1] * 2];
+        let mut axis = 0usize;
+        while axis < 2 {
+            if delta[axis] > 0 {
+                pos_offset[axis] |= delta[axis] << i;
+            } else if delta[axis] < 0 {
+                neg_offset[axis] |= (-delta[axis]) << i;
+            }
+            axis += 1;
+        }
+        i += 1;
+    }
+    let tile_size_max = directional_tile_size(levels.last());
+    let offset_max = grid_offsets[(levels.size - 1) as usize];
+    DirectionalDistribution {
+        projection_type: ShadowProjectionType::Clipmap,
+        levels,
+        grid_offsets,
+        clipmap_base_offset_neg: neg_offset,
+        clipmap_base_offset_pos: pos_offset,
+        clipmap_origin: [
+            offset_max[0] as f64 * tile_size_max,
+            offset_max[1] as f64 * tile_size_max,
+        ],
+        light_type: LightType::Sun,
+        transition_point: light_space_pos,
+    }
+}
+
+/// Apply a distribution to a sun light: type flip, clipmap
+/// fields, and the directional clip sentinels (ordered bits
+/// of +FLT_MAX / -FLT_MAX) set in end_sync.
+pub fn apply_directional(light: &mut LightData, dist: &DirectionalDistribution) {
+    light.light_type = dist.light_type;
+    light.clip_near_bits = ordered_float_bits(3.4028235e38);
+    light.clip_far_bits = ordered_float_bits(-3.4028235e38);
+    match light.shape {
+        LightShape::Sun(mut sun) => {
+            sun.clipmap_base_offset_neg = dist.clipmap_base_offset_neg;
+            sun.clipmap_base_offset_pos = dist.clipmap_base_offset_pos;
+            sun.clipmap_origin = dist.clipmap_origin;
+            sun.clipmap_lod_min = dist.levels.start;
+            sun.clipmap_lod_max = dist.levels.last();
+            light.shape = LightShape::Sun(sun);
+        }
+        _ => {}
+    }
+}
+
+/// Punctual end_sync plan: faces are the culling-order prefix
+/// of length local_tilemap_count, near/far come from the
+/// light clip distances.
+pub fn punctual_faces(tilemaps_needed: i32) -> Vec<CubeFace> {
+    let mut faces: Vec<CubeFace> = Vec::new();
+    let mut i = 0i32;
+    while i < tilemaps_needed && i < 6 {
+        match CubeFace::from_code(i as u32) {
+            Some(face) => faces.push(face),
+            None => {}
+        }
+        i += 1;
+    }
+    faces
+}
+
+/// release_excess_tilemaps (punctual): keep the front
+/// `needed` tilemaps, release the tail.
+pub fn punctual_excess(current: usize, needed: usize) -> usize {
+    if current > needed {
+        current - needed
+    } else {
+        0
+    }
+}
+
+/// Directional tilemap reuse plan when the level range
+/// changes: acquire `before` new at the front, keep the
+/// intersection, acquire `after` at the back; release the
+/// non-intersecting head/tail of the old range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectionalReuse {
+    pub acquire_before: i32,
+    pub keep: i32,
+    pub acquire_after: i32,
+    pub release_before: i32,
+    pub release_after: i32,
+}
+
+pub fn directional_reuse(old: LevelRange, new: LevelRange) -> DirectionalReuse {
+    if old == new {
+        return DirectionalReuse {
+            acquire_before: 0,
+            keep: old.size,
+            acquire_after: 0,
+            release_before: 0,
+            release_after: 0,
+        };
+    }
+    let isect = new.intersect(old);
+    DirectionalReuse {
+        acquire_before: isect.start - new.start,
+        keep: isect.size,
+        acquire_after: new.one_after_last() - isect.one_after_last(),
+        release_before: isect.start - old.start,
+        release_after: old.one_after_last() - isect.one_after_last(),
+    }
+}

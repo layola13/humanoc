@@ -1,0 +1,470 @@
+// EEVEE tiled + Z-bin light culling data plane, semantics
+// learned from Blender eevee_light.hh/.cc (host planning),
+// eevee_light_shared.hh (LightCullingData) and
+// shaders/eevee_light_culling.bsl.hh + eevee_light_iter.bsl.hh
+// (select/sort/zbin/tile phases; GPL-2.0-or-later, Blender
+// Authors; reference read-only, reimplemented in Rattle).
+// The four compute phases run on GPU upstream; here they are
+// pure CPU mirrors over the same buffers so the semantics are
+// testable. GPU dispatch itself is loud blocked (lib.rt).
+//
+// Method: Drobot, "Improved Culling for Tiled and Clustered
+// Rendering" (cited upstream). Suns bypass 2.5D culling: they
+// are copied to the tail of the culled buffer; locals are
+// view-selected, Z-sorted, Z-binned and tile-bitmapped.
+
+use crate::light::LightType;
+
+pub const LIGHT_CHUNK: usize = 256;
+pub const CULLING_MAX_ITEM: usize = 65536;
+pub const CULLING_ZBIN_COUNT: usize = 4096;
+pub const CULLING_TILE_RES: usize = 16;
+pub const CULLING_SELECT_GROUP_SIZE: usize = 256;
+pub const CULLING_SORT_GROUP_SIZE: usize = 256;
+pub const CULLING_ZBIN_GROUP_SIZE: usize = 1024;
+pub const CULLING_TILE_GROUP_SIZE: usize = 256;
+
+// LightModule memory guards: tile bitmap budget 32 MiB,
+// at most 8192 tiles; tile size doubles until both fit.
+pub const MAX_MEMORY_THRESHOLD: usize = 32 * 1024 * 1024;
+pub const MAX_WORD_COUNT_THRESHOLD: usize = MAX_MEMORY_THRESHOLD / 4;
+pub const MAX_TILE_COUNT_THRESHOLD: usize = 8192;
+
+/// The 4 compute phases in dispatch order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CullingPhase {
+    Select,
+    Sort,
+    ZBin,
+    Tile,
+}
+
+pub fn culling_phases() -> [CullingPhase; 4] {
+    [
+        CullingPhase::Select,
+        CullingPhase::Sort,
+        CullingPhase::ZBin,
+        CullingPhase::Tile,
+    ]
+}
+
+/// LightCullingData (host+shader shared).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightCullingData {
+    pub tile_to_uv_fac: [f64; 2],
+    pub zbin_scale: f64,
+    pub zbin_bias: f64,
+    pub items_count: u32,
+    pub local_lights_len: u32,
+    pub sun_lights_len: u32,
+    pub visible_count: u32,
+    pub tile_size: f64,
+    pub tile_x_len: u32,
+    pub tile_y_len: u32,
+    pub tile_word_len: u32,
+    pub view_is_flipped: bool,
+}
+
+impl LightCullingData {
+    pub fn zero() -> LightCullingData {
+        LightCullingData {
+            tile_to_uv_fac: [0.0, 0.0],
+            zbin_scale: 0.0,
+            zbin_bias: 0.0,
+            items_count: 0,
+            local_lights_len: 0,
+            sun_lights_len: 0,
+            visible_count: 0,
+            tile_size: 0.0,
+            tile_x_len: 0,
+            tile_y_len: 0,
+            tile_word_len: 0,
+            view_is_flipped: false,
+        }
+    }
+}
+
+pub fn divide_ceil(a: usize, b: usize) -> usize {
+    (a + b - 1) / b
+}
+
+pub fn ceil_to_multiple(a: usize, multiple: usize) -> usize {
+    divide_ceil(a, multiple) * multiple
+}
+
+/// Buffer allocation granularity: lights allocated in
+/// LIGHT_CHUNK blocks, at least one chunk.
+pub fn lights_allocated(count: usize) -> usize {
+    ceil_to_multiple(count.max(1), LIGHT_CHUNK)
+}
+
+/// Overflow trim (end_sync): suns keep priority, locals take
+/// the remainder of CULLING_MAX_ITEM; excess is dropped with
+/// an upstream error note, never silently reordered.
+/// Returns (sun_len, local_len, trimmed).
+pub fn trim_light_counts(sun_len: usize, local_len: usize) -> (usize, usize, bool) {
+    if sun_len + local_len > CULLING_MAX_ITEM {
+        let sun = sun_len.min(CULLING_MAX_ITEM);
+        let local = local_len.min(CULLING_MAX_ITEM - sun);
+        (sun, local, true)
+    } else {
+        (sun_len, local_len, false)
+    }
+}
+
+/// Host tile planning (end_sync): word_per_tile covers all
+/// lights (suns included) at 32 lights/word; tile_size starts
+/// at 32 (16 doubled once) and doubles while the tile count
+/// exceeds 8192 or the bitmap exceeds 32 MiB. Total words are
+/// then aligned up to 32 for storage-buffer requirements.
+/// Returns (tile_size, tile_x_len, tile_y_len, word_per_tile,
+/// total_word_count).
+pub fn plan_tiles(
+    lights_len: usize,
+    max_extent: [usize; 2],
+) -> (usize, usize, usize, usize, usize) {
+    let word_per_tile = divide_ceil(lights_len.max(1), 32);
+    let mut tile_size = 16usize;
+    let mut tiles_extent = [0usize, 0usize];
+    let mut total_word_count = 0usize;
+    let mut tile_size_valid = false;
+    while total_word_count > MAX_WORD_COUNT_THRESHOLD || !tile_size_valid {
+        tile_size *= 2;
+        tiles_extent = [
+            divide_ceil(max_extent[0], tile_size),
+            divide_ceil(max_extent[1], tile_size),
+        ];
+        let tile_count = tiles_extent[0] * tiles_extent[1];
+        if tile_count > MAX_TILE_COUNT_THRESHOLD {
+            continue;
+        }
+        total_word_count = tile_count * word_per_tile;
+        tile_size_valid = true;
+    }
+    total_word_count = ceil_to_multiple(total_word_count, 32);
+    (
+        tile_size,
+        tiles_extent[0],
+        tiles_extent[1],
+        word_per_tile,
+        total_word_count,
+    )
+}
+
+/// set_view: near_z/far_z are signed view-space clips
+/// (negative in front of the camera upstream), so zbin_scale
+/// is negative and nearer (more negative) Z maps to higher
+/// bins. visible_count resets each view.
+pub fn set_view(
+    data: &mut LightCullingData,
+    near_z: f64,
+    far_z: f64,
+    extent: [f64; 2],
+    view_is_flipped: bool,
+) {
+    data.zbin_scale = -(CULLING_ZBIN_COUNT as f64) / (far_z - near_z).abs();
+    data.zbin_bias = -near_z * data.zbin_scale;
+    data.tile_to_uv_fac = [data.tile_size / extent[0], data.tile_size / extent[1]];
+    data.visible_count = 0;
+    data.view_is_flipped = view_is_flipped;
+}
+
+/// culling_z_to_zbin: truncating cast, no clamp (callers
+/// clamp). Truncation toward zero matters for negative Z.
+pub fn z_to_zbin(scale: f64, bias: f64, z: f64) -> i32 {
+    (z * scale + bias) as i32
+}
+
+pub fn z_to_zbin_clamped(scale: f64, bias: f64, z: f64) -> usize {
+    let bin = z_to_zbin(scale, bias, z);
+    if bin < 0 {
+        0
+    } else if bin as usize >= CULLING_ZBIN_COUNT {
+        CULLING_ZBIN_COUNT - 1
+    } else {
+        bin as usize
+    }
+}
+
+/// Dispatch sizes for the 4 phases (culling_pass_sync):
+/// select/sort over all lights (at least 1), zbin is a single
+/// workgroup (LDS min/max), tile over bitmap words.
+pub fn dispatch_sizes(lights_len: usize, total_word_count: usize) -> [usize; 4] {
+    let safe = lights_len.max(1);
+    [
+        divide_ceil(safe, CULLING_SELECT_GROUP_SIZE),
+        divide_ceil(safe, CULLING_SORT_GROUP_SIZE),
+        1,
+        divide_ceil(total_word_count, CULLING_TILE_GROUP_SIZE),
+    ]
+}
+
+/// One local light as the culling phases see it: index into
+/// the source buffer, signed Z distance along view forward
+/// (negative in front), influence radius, and the screen-space
+/// disc the tile phase tests (CPU mirror of the tile-frustum
+/// sphere test; upstream builds cone/cylinder+frustum bounds
+/// per tile, same accept set up to the 0.02 tile margin).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CullItem {
+    pub source_index: u32,
+    pub light_type: LightType,
+    pub z_dist: f64,
+    pub influence_radius: f64,
+    pub screen_center: [f64; 2],
+    pub screen_radius: f64,
+    /// Spot pyramid pre-test result (spot_tan < 10 upstream);
+    /// true for non-spots / wide spots that skip it.
+    pub pyramid_visible: bool,
+}
+
+/// Select phase predicate for locals: zero-influence lights
+/// are dropped, spot pyramid must hit the view, and the
+/// influence sphere must intersect the view Z range
+/// [far_z, near_z] (signed, far < near < 0). Suns are not
+/// selected here; they copy to the buffer tail.
+pub fn select_visible(item: &CullItem, near_z: f64, far_z: f64) -> bool {
+    if item.light_type.is_sun() {
+        return false;
+    }
+    if item.influence_radius < 1e-8 {
+        return false;
+    }
+    if item.light_type.is_spot() && !item.pyramid_visible {
+        return false;
+    }
+    let z_near_side = item.z_dist + item.influence_radius;
+    let z_far_side = item.z_dist - item.influence_radius;
+    z_far_side <= near_z && z_near_side >= far_z
+}
+
+/// Spot pyramid gate: only cones narrower than ~170 degrees
+/// (spot_tan < 10) get the pyramid test upstream.
+pub fn spot_pyramid_tested(spot_tan: f64) -> bool {
+    spot_tan < 10.0
+}
+
+/// Sort phase: counting-sort rank of each visible light by
+/// z_dist; ties break by select order (earlier index first),
+/// exactly the shader prefix-sum. Returns source indices in
+/// sorted order (the culled buffer's local prefix).
+pub fn sort_visible(items: &[CullItem]) -> Vec<u32> {
+    let mut order: Vec<u32> = Vec::new();
+    let mut rank = 0usize;
+    while rank < items.len() {
+        let mut i = 0usize;
+        while i < items.len() {
+            // rank of item i
+            let mut prefix = 0usize;
+            let mut j = 0usize;
+            while j < items.len() {
+                if items[j].z_dist < items[i].z_dist
+                    || (items[j].z_dist == items[i].z_dist && j < i)
+                {
+                    prefix += 1;
+                }
+                j += 1;
+            }
+            if prefix == rank {
+                order.push(items[i].source_index);
+            }
+            i += 1;
+        }
+        rank += 1;
+    }
+    order
+}
+
+/// Z-bin phase: each sorted local registers its sorted index
+/// into every bin its influence sphere spans; bins pack
+/// (max << 16) | (min & 0xFFFF). Empty bins keep the upstream
+/// sentinel min=~0, max=0 -> 0x0000FFFF (min > max = empty).
+/// items must already be in sorted order.
+pub fn build_zbins(
+    items_sorted: &[CullItem],
+    zbin_scale: f64,
+    zbin_bias: f64,
+) -> Vec<u32> {
+    let mut mins: Vec<u32> = Vec::new();
+    let mut maxs: Vec<u32> = Vec::new();
+    let mut b = 0usize;
+    while b < CULLING_ZBIN_COUNT {
+        mins.push(u32::MAX);
+        maxs.push(0);
+        b += 1;
+    }
+    let mut index = 0usize;
+    while index < items_sorted.len() {
+        let item = items_sorted[index];
+        let z_min = z_to_zbin_clamped(
+            zbin_scale,
+            zbin_bias,
+            item.z_dist + item.influence_radius,
+        );
+        let z_max = z_to_zbin_clamped(
+            zbin_scale,
+            zbin_bias,
+            item.z_dist - item.influence_radius,
+        );
+        let mut z = z_min;
+        while z <= z_max {
+            if (index as u32) < mins[z] {
+                mins[z] = index as u32;
+            }
+            if (index as u32) > maxs[z] {
+                maxs[z] = index as u32;
+            }
+            z += 1;
+        }
+        index += 1;
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < CULLING_ZBIN_COUNT {
+        out.push((maxs[i] << 16) | (mins[i] & 0xFFFF));
+        i += 1;
+    }
+    out
+}
+
+pub fn zbin_min(packed: u32) -> u32 {
+    packed & 0xFFFF
+}
+
+pub fn zbin_max(packed: u32) -> u32 {
+    packed >> 16
+}
+
+/// Empty-bin sentinel as packed upstream.
+pub const ZBIN_EMPTY: u32 = 0x0000_FFFF;
+
+/// zbin_mask from the iterator: bits of [min, max] inside one
+/// 32-light word. Caller guarantees min <= max (non-empty).
+pub fn zbin_mask(word_index: u32, min_index: u32, max_index: u32) -> u32 {
+    let word_start = word_index * 32;
+    let word_end = word_start + 31;
+    let local_min = min_index.max(word_start);
+    let local_max = max_index.min(word_end);
+    if local_max < local_min {
+        return 0;
+    }
+    let width = local_max - local_min + 1;
+    let mask = if width >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << width) - 1
+    };
+    mask << (local_min - word_start)
+}
+
+/// Tile phase word layout: one thread per word, word_idx =
+/// global % tile_word_len, tile_idx = global / tile_word_len,
+/// tile_co = (tile_idx % tile_x_len, tile_idx / tile_x_len);
+/// bit (l_idx % 32) set when sorted local l_idx hits the tile.
+pub fn tile_word_coords(
+    global_word: usize,
+    tile_word_len: usize,
+    tile_x_len: usize,
+) -> (usize, usize, usize) {
+    let word_idx = global_word % tile_word_len;
+    let tile_idx = global_word / tile_word_len;
+    (word_idx, tile_idx % tile_x_len, tile_idx / tile_x_len)
+}
+
+/// Tile margin upstream expands the tile frustum by 0.02 tile
+/// on each side (tile_to_ndc).
+pub const TILE_MARGIN: f64 = 0.02;
+
+/// CPU mirror of the tile test: screen disc vs tile rect
+/// expanded by TILE_MARGIN tiles. items_sorted order defines
+/// bit positions; returns tile_y_len*tile_x_len*tile_word_len
+/// words in upstream layout.
+pub fn build_tile_bitmap(
+    items_sorted: &[CullItem],
+    tile_size: f64,
+    tile_x_len: usize,
+    tile_y_len: usize,
+    tile_word_len: usize,
+) -> Vec<u32> {
+    let mut words: Vec<u32> = Vec::new();
+    let total = tile_x_len * tile_y_len * tile_word_len;
+    let mut i = 0usize;
+    while i < total {
+        words.push(0);
+        i += 1;
+    }
+    let margin_px = TILE_MARGIN * tile_size;
+    let mut ty = 0usize;
+    while ty < tile_y_len {
+        let mut tx = 0usize;
+        while tx < tile_x_len {
+            let rect_min = [
+                tx as f64 * tile_size - margin_px,
+                ty as f64 * tile_size - margin_px,
+            ];
+            let rect_max = [
+                (tx + 1) as f64 * tile_size + margin_px,
+                (ty + 1) as f64 * tile_size + margin_px,
+            ];
+            let mut l = 0usize;
+            while l < items_sorted.len() {
+                let item = items_sorted[l];
+                if item.light_type.is_spot() && !item.pyramid_visible {
+                    l += 1;
+                    continue;
+                }
+                let cx = item
+                    .screen_center[0]
+                    .max(rect_min[0])
+                    .min(rect_max[0]);
+                let cy = item
+                    .screen_center[1]
+                    .max(rect_min[1])
+                    .min(rect_max[1]);
+                let dx = item.screen_center[0] - cx;
+                let dy = item.screen_center[1] - cy;
+                if dx * dx + dy * dy <= item.screen_radius * item.screen_radius {
+                    let word = (ty * tile_x_len + tx) * tile_word_len + l / 32;
+                    words[word] |= 1u32 << ((l % 32) as u32);
+                }
+                l += 1;
+            }
+            tx += 1;
+        }
+        ty += 1;
+    }
+    words
+}
+
+/// Iterator init arithmetic: tile of a pixel, word offset,
+/// and the zbin (min, max) a fragment must intersect with
+/// the tile bitmap. Empty bin -> min > max -> no locals.
+pub fn iterator_range(
+    data: &LightCullingData,
+    zbins: &[u32],
+    pixel: [f64; 2],
+    linear_view_z: f64,
+) -> (usize, u32, u32) {
+    let tile_x = (pixel[0] / data.tile_size) as usize;
+    let tile_y = (pixel[1] / data.tile_size) as usize;
+    let word_offset =
+        (tile_x + tile_y * data.tile_x_len as usize) * data.tile_word_len as usize;
+    let bin = z_to_zbin_clamped(data.zbin_scale, data.zbin_bias, linear_view_z);
+    let packed = zbins[bin];
+    (word_offset, zbin_min(packed), zbin_max(packed))
+}
+
+/// Sun placement in the culled buffer: locals occupy
+/// [0, visible_count), suns copy to
+/// [local_lights_len, local_lights_len + sun_lights_len)
+/// keeping source order (select shader comment says "packed
+/// at the end"; host packs suns first in the source buffer).
+pub fn sun_culled_index(local_lights_len: usize, sun_source_index: usize) -> usize {
+    local_lights_len + sun_source_index
+}
+
+/// World-sun marker in the select shader: negative red
+/// channel means "copy color/orientation from sunlight_buf".
+pub fn is_world_sun_marker(color: [f64; 3]) -> bool {
+    color[0] < 0.0
+}

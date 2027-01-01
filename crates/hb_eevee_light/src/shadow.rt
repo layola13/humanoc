@@ -1,0 +1,605 @@
+// EEVEE virtual shadow map data plane, semantics learned
+// from Blender eevee_shadow{,_shared}.hh, eevee_shadow.cc and
+// eevee_defines.hh (GPL-2.0-or-later, Blender Authors;
+// reference read-only, reimplemented in Rattle).
+//
+// Model: each shadow is 1/5/6 punctual cube-face tile-maps or
+// a directional clip-map/cascade stack. A tile-map is a
+// 32x32-tile indirection table (plus LOD mips) over a physical
+// page atlas (256px pages, 8x8 pages per layer, 128 layers =
+// 8192 pages). Tiles are tagged used/update on GPU, pages are
+// allocated/cached/freed through heap+cache buffers; only the
+// data semantics live here, GPU passes are loud blocked.
+
+use crate::light::LightType;
+
+// eevee_defines.hh, non-debug branch (the #if 0 debug values
+// TILEMAP_RES=4 / PAGE_RES=8 are not the shipping constants).
+pub const SHADOW_TILEMAP_RES: usize = 32;
+pub const SHADOW_TILEMAP_LOD: usize = 5;
+pub const SHADOW_TILEMAP_LOD0_LEN: usize = 32 * 32;
+pub const SHADOW_TILEMAP_LOD1_LEN: usize = 16 * 16;
+pub const SHADOW_TILEMAP_LOD2_LEN: usize = 8 * 8;
+pub const SHADOW_TILEMAP_LOD3_LEN: usize = 4 * 4;
+pub const SHADOW_TILEMAP_LOD4_LEN: usize = 2 * 2;
+pub const SHADOW_TILEMAP_LOD5_LEN: usize = 1;
+pub const SHADOW_TILEMAP_PER_ROW: usize = 64;
+pub const SHADOW_TILEDATA_PER_TILEMAP: usize = SHADOW_TILEMAP_LOD0_LEN
+    + SHADOW_TILEMAP_LOD1_LEN
+    + SHADOW_TILEMAP_LOD2_LEN
+    + SHADOW_TILEMAP_LOD3_LEN
+    + SHADOW_TILEMAP_LOD4_LEN
+    + SHADOW_TILEMAP_LOD5_LEN;
+pub const SHADOW_TILEMAP_MAX_CLIPMAP_LOD: usize = 8;
+pub const SHADOW_PAGE_RES: usize = 256;
+pub const SHADOW_PAGE_LOD: usize = 8;
+pub const SHADOW_PAGE_CLEAR_GROUP_SIZE: usize = 32;
+pub const SHADOW_MAP_MAX_RES: usize = SHADOW_PAGE_RES * SHADOW_TILEMAP_RES;
+pub const SHADOW_MAX_TILEMAP: usize = 4096;
+pub const SHADOW_MAX_TILE: usize = SHADOW_MAX_TILEMAP * SHADOW_TILEDATA_PER_TILEMAP;
+pub const SHADOW_MAX_PAGE: usize = 8192;
+pub const SHADOW_VIEW_MAX: usize = 64;
+pub const SHADOW_RENDER_MAP_SIZE: usize = SHADOW_VIEW_MAX * SHADOW_TILEMAP_LOD0_LEN;
+pub const SHADOW_PAGE_PER_ROW: usize = 8;
+pub const SHADOW_PAGE_PER_COL: usize = 8;
+pub const SHADOW_PAGE_MAX_LAYER: usize = 128;
+pub const SHADOW_PAGE_PER_LAYER: usize = SHADOW_PAGE_PER_ROW * SHADOW_PAGE_PER_COL;
+pub const SHADOW_MAX_STEP: usize = 16;
+pub const SHADOW_MAX_RAY: usize = 4;
+
+/// Tiles at a tile-map mip level: level 0 is 32x32, each mip
+/// halves both axes down to 1x1 at level 5. Out of range is
+/// None (loud), upstream arrays would read past the tilemap.
+pub fn tilemap_lod_len(lod: usize) -> Option<usize> {
+    match lod {
+        0 => Some(SHADOW_TILEMAP_LOD0_LEN),
+        1 => Some(SHADOW_TILEMAP_LOD1_LEN),
+        2 => Some(SHADOW_TILEMAP_LOD2_LEN),
+        3 => Some(SHADOW_TILEMAP_LOD3_LEN),
+        4 => Some(SHADOW_TILEMAP_LOD4_LEN),
+        5 => Some(SHADOW_TILEMAP_LOD5_LEN),
+        _ => None,
+    }
+}
+
+/// Offset of a mip level inside one tilemap's tile range.
+pub fn tilemap_lod_offset(lod: usize) -> Option<usize> {
+    match lod {
+        0 => Some(0),
+        1 => Some(SHADOW_TILEMAP_LOD0_LEN),
+        2 => Some(SHADOW_TILEMAP_LOD0_LEN + SHADOW_TILEMAP_LOD1_LEN),
+        3 => Some(
+            SHADOW_TILEMAP_LOD0_LEN + SHADOW_TILEMAP_LOD1_LEN + SHADOW_TILEMAP_LOD2_LEN,
+        ),
+        4 => Some(
+            SHADOW_TILEMAP_LOD0_LEN
+                + SHADOW_TILEMAP_LOD1_LEN
+                + SHADOW_TILEMAP_LOD2_LEN
+                + SHADOW_TILEMAP_LOD3_LEN,
+        ),
+        5 => Some(SHADOW_TILEDATA_PER_TILEMAP - 1),
+        _ => None,
+    }
+}
+
+/// eCubeFace order is culling order: shallow cones cull the
+/// later faces first, so a spot keeps a prefix of this list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CubeFace {
+    ZNeg,
+    XPos,
+    XNeg,
+    YPos,
+    YNeg,
+    ZPos,
+}
+
+impl CubeFace {
+    pub fn code(self) -> u32 {
+        match self {
+            CubeFace::ZNeg => 0,
+            CubeFace::XPos => 1,
+            CubeFace::XNeg => 2,
+            CubeFace::YPos => 3,
+            CubeFace::YNeg => 4,
+            CubeFace::ZPos => 5,
+        }
+    }
+    pub fn from_code(code: u32) -> Option<CubeFace> {
+        match code {
+            0 => Some(CubeFace::ZNeg),
+            1 => Some(CubeFace::XPos),
+            2 => Some(CubeFace::XNeg),
+            3 => Some(CubeFace::YPos),
+            4 => Some(CubeFace::YNeg),
+            5 => Some(CubeFace::ZPos),
+            _ => None,
+        }
+    }
+    /// shadow_face_mat rows, applied after the view matrix.
+    pub fn face_matrix(self) -> [[f64; 3]; 3] {
+        match self {
+            CubeFace::ZNeg => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            CubeFace::XPos => [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            CubeFace::XNeg => [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            CubeFace::YPos => [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            CubeFace::YNeg => [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+            CubeFace::ZPos => [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+        }
+    }
+}
+
+/// Face for a light-space direction: dominant axis wins,
+/// ties keep the earlier culling-order face. This mirrors
+/// "face index computed from light's object space
+/// coordinates"; exact shader tie behaviour is a residual.
+pub fn cube_face_for_direction(dir: [f64; 3]) -> CubeFace {
+    let ax = dir[0].abs();
+    let ay = dir[1].abs();
+    let az = dir[2].abs();
+    if az >= ax && az >= ay {
+        if dir[2] < 0.0 {
+            CubeFace::ZNeg
+        } else {
+            CubeFace::ZPos
+        }
+    } else if ax >= ay {
+        if dir[0] >= 0.0 {
+            CubeFace::XPos
+        } else {
+            CubeFace::XNeg
+        }
+    } else if dir[1] >= 0.0 {
+        CubeFace::YPos
+    } else {
+        CubeFace::YNeg
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShadowProjectionType {
+    Cubeface,
+    Clipmap,
+    Cascade,
+}
+
+impl ShadowProjectionType {
+    pub fn code(self) -> u32 {
+        match self {
+            ShadowProjectionType::Cubeface => 0,
+            ShadowProjectionType::Clipmap => 1,
+            ShadowProjectionType::Cascade => 2,
+        }
+    }
+}
+
+/// shadow_cascade_grid_offset: fixed-point (1<<16) base
+/// offset scaled by cascade index, truncating division.
+pub fn cascade_grid_offset(base_offset: [i32; 2], level_relative: i32) -> [i32; 2] {
+    [
+        (base_offset[0] * level_relative) / (1 << 16),
+        (base_offset[1] * level_relative) / (1 << 16),
+    ]
+}
+
+/// Directional coverage of a whole tile-map at a level:
+/// exp2(level) world units (valid for negative levels too).
+pub fn directional_coverage(level: i32) -> f64 {
+    (level as f64).exp2()
+}
+
+/// World size of one tile at a directional level.
+pub fn directional_tile_size(level: i32) -> f64 {
+    directional_coverage(level) / SHADOW_TILEMAP_RES as f64
+}
+
+/// ShadowTileMapData: per-tilemap descriptor uploaded each
+/// redraw. Matrices row-major here (upstream float4x4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowTileMapData {
+    pub viewmat: [[f64; 4]; 4],
+    pub winmat: [[f64; 4]; 4],
+    /// Punctual frustum corners (origin, far corner, deltas).
+    pub corners: [[f64; 4]; 4],
+    pub grid_offset: [i32; 2],
+    pub grid_shift: [i32; 2],
+    pub projection_type: ShadowProjectionType,
+    /// Multiple of SHADOW_TILEDATA_PER_TILEMAP.
+    pub tiles_index: i32,
+    pub clip_data_index: i32,
+    pub light_type: LightType,
+    pub is_dirty: bool,
+    pub effective_lod_min: i32,
+    pub clip_near: f64,
+    pub clip_far: f64,
+    pub half_size: f64,
+    pub center_offset: [f64; 2],
+    pub shadow_set_membership: [u32; 2],
+}
+
+impl ShadowTileMapData {
+    /// Pool constructor: clip index derived from tiles index,
+    /// starts dirty.
+    pub fn new(tiles_index: i32) -> ShadowTileMapData {
+        ShadowTileMapData {
+            viewmat: identity4(),
+            winmat: identity4(),
+            corners: [[0.0; 4]; 4],
+            grid_offset: [0, 0],
+            grid_shift: [0, 0],
+            projection_type: ShadowProjectionType::Cubeface,
+            tiles_index,
+            clip_data_index: tiles_index / SHADOW_TILEDATA_PER_TILEMAP as i32,
+            light_type: LightType::Sun,
+            is_dirty: true,
+            effective_lod_min: 0,
+            clip_near: 0.0,
+            clip_far: 0.0,
+            half_size: 0.0,
+            center_offset: [0.0, 0.0],
+            shadow_set_membership: [u32::MAX, u32::MAX],
+        }
+    }
+    pub fn set_dirty(&mut self) {
+        self.is_dirty = true;
+    }
+    pub fn set_updated(&mut self) {
+        self.is_dirty = false;
+    }
+}
+
+pub fn identity4() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// ShadowRenderView: render-only lightweight tilemap view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowRenderView {
+    /// Positive radial distance for point lights, 0 disabled.
+    pub clip_distance_inv: f64,
+    pub viewport_index: u32,
+    pub is_directional: bool,
+    pub clip_near: f64,
+    pub tilemap_tiles_index: i32,
+    pub tilemap_lod: i32,
+    pub rect_min: [i32; 2],
+    pub shadow_set_membership: [u32; 2],
+}
+
+/// ShadowTileMapClip: GPU-persistent per-tilemap clip state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowTileMapClip {
+    pub clip_near_stored: f64,
+    pub clip_far_stored: f64,
+    /// Ordered-int bits, positive like camera parameters.
+    pub clip_near_bits: i32,
+    pub clip_far_bits: i32,
+    pub grid_offset: [i32; 2],
+}
+
+/// ShadowPagesInfoData: page heap/cache bookkeeping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowPagesInfo {
+    pub page_free_count: i32,
+    pub page_alloc_count: i32,
+    pub page_cached_next: u32,
+    pub page_cached_start: u32,
+    pub page_cached_end: u32,
+}
+
+/// ShadowStatistics read back a few frames later; upstream
+/// warns only view_needed_count is certainly accurate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowStatistics {
+    pub page_used_count: i32,
+    pub page_update_count: i32,
+    pub page_allocated_count: i32,
+    pub page_rendered_count: i32,
+    pub view_needed_count: i32,
+}
+
+/// Decoded ShadowTileData. is_allocated and is_cached are
+/// mutually exclusive upstream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowTileData {
+    /// Page coords in the atlas: x,y in [0,8), layer [0,128).
+    pub page: [u32; 3],
+    pub cache_index: u32,
+    pub is_used: bool,
+    pub do_update: bool,
+    pub is_allocated: bool,
+    pub is_rendered: bool,
+    pub is_cached: bool,
+}
+
+impl ShadowTileData {
+    pub fn no_data() -> ShadowTileData {
+        ShadowTileData {
+            page: [0, 0, 0],
+            cache_index: 0,
+            is_used: false,
+            do_update: false,
+            is_allocated: false,
+            is_rendered: false,
+            is_cached: false,
+        }
+    }
+    /// Upstream invariant check, loud instead of assumed.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.is_allocated && self.is_cached {
+            return Err("shadow tile allocated and cached");
+        }
+        if self.page[0] as usize >= SHADOW_PAGE_PER_ROW
+            || self.page[1] as usize >= SHADOW_PAGE_PER_COL
+            || self.page[2] as usize >= SHADOW_PAGE_MAX_LAYER
+        {
+            return Err("shadow tile page out of atlas");
+        }
+        if self.cache_index as usize >= SHADOW_MAX_PAGE {
+            return Err("shadow tile cache index out of range");
+        }
+        Ok(())
+    }
+}
+
+pub const SHADOW_NO_DATA: u32 = 0;
+pub const SHADOW_IS_CACHED: u32 = 1 << 27;
+pub const SHADOW_IS_ALLOCATED: u32 = 1 << 28;
+pub const SHADOW_DO_UPDATE: u32 = 1 << 29;
+pub const SHADOW_IS_RENDERED: u32 = 1 << 30;
+pub const SHADOW_IS_USED: u32 = 1 << 31;
+/// Tag-update reuses the used bit before LOD propagation.
+pub const SHADOW_TAG_UPDATE: u32 = 1 << 31;
+
+/// shadow_page_pack: x 3 bits, y 3 bits, layer 7 bits.
+pub fn page_pack(page: [u32; 3]) -> u32 {
+    page[0] | (page[1] << 3) | (page[2] << 6)
+}
+
+pub fn page_unpack(data: u32) -> [u32; 3] {
+    [data & 7, (data >> 3) & 7, (data >> 6) & 127]
+}
+
+/// Linear page index in the atlas (layer-major), and back.
+pub fn page_linear_index(page: [u32; 3]) -> usize {
+    page[2] as usize * SHADOW_PAGE_PER_LAYER
+        + page[1] as usize * SHADOW_PAGE_PER_ROW
+        + page[0] as usize
+}
+
+pub fn page_from_linear(index: usize) -> Option<[u32; 3]> {
+    if index >= SHADOW_MAX_PAGE {
+        return None;
+    }
+    let layer = index / SHADOW_PAGE_PER_LAYER;
+    let rest = index % SHADOW_PAGE_PER_LAYER;
+    Some([
+        (rest % SHADOW_PAGE_PER_ROW) as u32,
+        (rest / SHADOW_PAGE_PER_ROW) as u32,
+        layer as u32,
+    ])
+}
+
+/// Atlas texel origin of a page (page res 256).
+pub fn page_texel_origin(page: [u32; 3]) -> [usize; 3] {
+    [
+        page[0] as usize * SHADOW_PAGE_RES,
+        page[1] as usize * SHADOW_PAGE_RES,
+        page[2] as usize,
+    ]
+}
+
+/// shadow_tile_pack: page 13 bits (masked to MAX_PAGE-1 so
+/// invalid pages stay trackable), cache index 13 bits at 14,
+/// flags at 27..31.
+pub fn tile_pack(tile: &ShadowTileData) -> u32 {
+    let mut data = page_pack(tile.page) & (SHADOW_MAX_PAGE as u32 - 1);
+    data |= (tile.cache_index & 8191) << 14;
+    if tile.is_used {
+        data |= SHADOW_IS_USED;
+    }
+    if tile.is_allocated {
+        data |= SHADOW_IS_ALLOCATED;
+    }
+    if tile.is_cached {
+        data |= SHADOW_IS_CACHED;
+    }
+    if tile.is_rendered {
+        data |= SHADOW_IS_RENDERED;
+    }
+    if tile.do_update {
+        data |= SHADOW_DO_UPDATE;
+    }
+    data
+}
+
+pub fn tile_unpack(data: u32) -> ShadowTileData {
+    ShadowTileData {
+        page: page_unpack(data),
+        cache_index: (data >> 14) & 8191,
+        is_used: data & SHADOW_IS_USED != 0,
+        do_update: data & SHADOW_DO_UPDATE != 0,
+        is_allocated: data & SHADOW_IS_ALLOCATED != 0,
+        is_rendered: data & SHADOW_IS_RENDERED != 0,
+        is_cached: data & SHADOW_IS_CACHED != 0,
+    }
+}
+
+/// ShadowSamplingTile: render-side repack in tilemap_tx.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSamplingTile {
+    pub page: [u32; 3],
+    pub lod: u32,
+    pub lod_offset: [u32; 2],
+    pub is_valid: bool,
+}
+
+pub fn lod_offset_pack(ofs: [u32; 2]) -> u32 {
+    ofs[0] | (ofs[1] << SHADOW_TILEMAP_MAX_CLIPMAP_LOD as u32)
+}
+
+pub fn lod_offset_unpack(data: u32) -> [u32; 2] {
+    let mask = (1u32 << SHADOW_TILEMAP_MAX_CLIPMAP_LOD as u32) - 1;
+    [
+        data & mask,
+        (data >> SHADOW_TILEMAP_MAX_CLIPMAP_LOD as u32) & mask,
+    ]
+}
+
+/// Invalid tiles pack to 0; valid LOD0 tiles get lod_offset.x
+/// forced to 1 so no valid packed tile is ever 0.
+pub fn sampling_tile_pack(tile: &ShadowSamplingTile) -> u32 {
+    if !tile.is_valid {
+        return 0;
+    }
+    let mut offset = tile.lod_offset;
+    if tile.lod == 0 {
+        offset[0] = 1;
+    }
+    let mut data = page_pack(tile.page);
+    data |= (tile.lod & 7) << 13;
+    data |= lod_offset_pack(offset) << 16;
+    data
+}
+
+pub fn sampling_tile_unpack(data: u32) -> ShadowSamplingTile {
+    let lod = (data >> 13) & 7;
+    let mut offset = lod_offset_unpack(data >> 16);
+    // CPU test parity upstream: LOD0 offset.x reads back 0.
+    if lod == 0 {
+        offset[0] = 0;
+    }
+    ShadowSamplingTile {
+        page: page_unpack(data),
+        lod,
+        lod_offset: offset,
+        is_valid: data != 0,
+    }
+}
+
+/// shadow_sampling_tile_create: valid iff the tile was used.
+pub fn sampling_tile_create(tile: &ShadowTileData, lod: u32) -> ShadowSamplingTile {
+    ShadowSamplingTile {
+        page: tile.page,
+        lod,
+        lod_offset: [0, 0],
+        is_valid: tile.is_used,
+    }
+}
+
+/// Tilemap pool free-list semantics: seeded in reverse so the
+/// first acquire gets tiles_index 0; release appends (pages
+/// are freed by the GPU setup pass over the unused list).
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct TileMapPool {
+    pub free_indices: Vec<u32>,
+    pub allocated_count: usize,
+    pub last_free_len: usize,
+}
+
+impl TileMapPool {
+    pub fn new() -> TileMapPool {
+        let mut free_indices: Vec<u32> = Vec::new();
+        let mut i = SHADOW_MAX_TILEMAP;
+        while i > 0 {
+            i -= 1;
+            free_indices.push((i * SHADOW_TILEDATA_PER_TILEMAP) as u32);
+        }
+        TileMapPool {
+            free_indices,
+            allocated_count: 0,
+            last_free_len: 0,
+        }
+    }
+    /// tilemap_tx extent: 64 maps per row of 32 tiles.
+    pub fn tilemap_texture_extent() -> [usize; 2] {
+        [
+            SHADOW_MAX_TILEMAP.min(SHADOW_TILEMAP_PER_ROW) * SHADOW_TILEMAP_RES,
+            (SHADOW_MAX_TILEMAP / SHADOW_TILEMAP_PER_ROW) * SHADOW_TILEMAP_RES,
+        ]
+    }
+    /// Acquire pops the back; an empty list regrows by the
+    /// full capacity range upstream (buffer resize path).
+    pub fn acquire(&mut self) -> u32 {
+        if self.free_indices.is_empty() {
+            let start = self.free_indices.len();
+            let mut i = start;
+            while i < SHADOW_MAX_TILEMAP {
+                self.free_indices
+                    .push((i * SHADOW_TILEDATA_PER_TILEMAP) as u32);
+                i += 1;
+            }
+        }
+        let index = self.free_indices[self.free_indices.len() - 1];
+        self.free_indices.pop();
+        self.allocated_count += 1;
+        index
+    }
+    pub fn release(&mut self, tiles_indices: &[u32]) {
+        let mut i = 0usize;
+        while i < tiles_indices.len() {
+            self.free_indices.push(tiles_indices[i]);
+            if self.allocated_count > 0 {
+                self.allocated_count -= 1;
+            }
+            i += 1;
+        }
+    }
+    /// Newly unused tilemaps since last end_sync: these get
+    /// dummy descriptors (clip_data_index -1, grid_shift =
+    /// TILEMAP_RES) so the setup pass releases their pages.
+    pub fn newly_unused(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        if self.free_indices.len() > self.last_free_len {
+            let mut i = self.last_free_len;
+            while i < self.free_indices.len() {
+                out.push(self.free_indices[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    pub fn unused_dummy(tiles_index: u32) -> ShadowTileMapData {
+        let mut data = ShadowTileMapData::new(tiles_index as i32);
+        data.clip_data_index = -1;
+        data.grid_shift = [SHADOW_TILEMAP_RES as i32, SHADOW_TILEMAP_RES as i32];
+        data.projection_type = ShadowProjectionType::Cubeface;
+        data
+    }
+    /// Capacity the tile/clip buffers must hold; a change
+    /// forces a full page-heap re-init upstream.
+    pub fn needed_capacity(&self) -> usize {
+        self.free_indices.len() + self.allocated_count
+    }
+}
+
+/// Module-level shadow settings (ShadowModule tail fields).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowModuleSettings {
+    pub global_lod_bias: f64,
+    pub page_size: usize,
+    pub page_len: usize,
+    pub enabled: bool,
+    pub do_full_update: bool,
+}
+
+impl ShadowModuleSettings {
+    pub fn defaults() -> ShadowModuleSettings {
+        ShadowModuleSettings {
+            global_lod_bias: 0.0,
+            page_size: SHADOW_PAGE_RES,
+            page_len: SHADOW_MAX_TILEMAP,
+            enabled: true,
+            do_full_update: true,
+        }
+    }
+    /// reset(): all shadows update next sync.
+    pub fn reset(&mut self) {
+        self.do_full_update = true;
+    }
+}
