@@ -63,3 +63,22 @@ extract 7.8s (ffmpeg PNG decode dominates), compile
 0.96s deps (cached) + 0.93s this crate, lowering 5ms,
 upload 172ms, draw submit->fence 784ms (includes texture
 upload copies in the same command buffer), run total 1.15s.
+
+Second measured run (2027-01-01, line7 rerun, SwiftShader CPU
+Vulkan, same 854x480 / 51 draws): full driver 11.3s wall
+(extract 4.0s, compile deps 2.6s + crate 1.8s, run 1.75s,
+png+composite 0.75s); in-run lowering 6ms, link 1ms, upload
+175ms, draw submit->fence 1.175s. Bare binary three runs
+1.190/0.980/1.167s wall, frames byte-identical (md5
+06d08bd576d3a978ffd7566d1290e327). No ICD: loud BLOCKED
+exit 2, no bob fallback (probed). Vs bob traced preview
+(quantified comparison only, not a similarity score): pc
+mean RGB 121.0/129.0/136.8 vs bob 122.4/125.0/128.2 (pc
+bluer), MAE 11.86/12.20/16.16 avg 13.41, RMSE 19.51,
+pixels maxdiff<=16 55.8%, <=32 87.9%. Visible residuals:
+aliasing (no MSAA4/mips), cooler cast, thinner neon, no
+bloom. Frames + report copied to
+~/workspace/proactivity/2027-01-01-hdr-fastpl/ (outside the
+repo, never preview/gallery/ledger). Note: this example
+runs via this pc_render driver; the `humanoc.ml --fastpl`
+flag itself is still unwired (docs/FASTPL.md contract).
