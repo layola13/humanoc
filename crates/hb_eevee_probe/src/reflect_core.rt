@@ -215,14 +215,175 @@ pub fn body_env_spec_weight(
         * env_intensity
 }
 
-/// Floor diffuse direct-light gain: lambert terms
-/// from the two softboxes + front fill (same light
-/// positions/colours as the body term) summed and
-/// scaled by this before albedo. Replaces the old
-/// flat albedo*0.14 ambient: diffuse now falls off
-/// with light direction/distance across the floor
-/// instead of reading as a uniform lift.
-/// Calibration constant, named as such.
+/// Direct-light weights for the three parsed area
+/// lights (softbox L, softbox R, front fill), the
+/// total budget the old shader spread as
+/// 0.85/0.85/0.75 and then multiplied by an
+/// unnormalised 1.15 on non-floor parts only
+/// (capture-brightness round). The 1.15 is gone:
+/// weights are single-sourced here, the same sum
+/// feeds body, panels and floor diffuse, and the
+/// spatial variation now comes from the area-light
+/// form factor + body occlusion below instead of a
+/// flat per-part lift. Calibration shares, named
+/// as such; the parsed intensities (70/70/42) are
+/// not folded in because their radiance-vs-power
+/// reading is unverified against bob and folding
+/// either reading in halves the body front or
+/// blows the body side (registered residual).
+pub const DIRECT_WEIGHTS: [f64; 3] = [0.85, 0.85, 0.75];
+
+/// Near-field clamp for the solid-angle
+/// attenuation: a surface point arbitrarily close
+/// to an emitter centre (the emissive panel under
+/// its own co-located area light) must not blow
+/// up; the emitter-cosine factor already kills
+/// the self term there, this bounds the rest.
+pub const DIRECT_ATT_MAX: f64 = 2.0;
+
+/// Body occluder for direct-light shadowing: the
+/// welcome body is a rounded cube, centre
+/// (0, 0, 0.48), half extent 0.5 (gen.ml), yawed
+/// by the turn clip. The axis-aligned box here
+/// widens x/y half extents to 0.56 to cover the
+/// yawed footprint without plumbing clip yaw into
+/// every capture variant; the overlap-length
+/// penumbra in body_visibility keeps the widened
+/// corners partial instead of hard. Registered
+/// approximation, not a shadow map.
+pub const BODY_OCCLUDER_CENTER: [f64; 3] = [0.0, 0.0, 0.48];
+pub const BODY_OCCLUDER_HALF: [f64; 3] = [0.56, 0.56, 0.5];
+
+/// Segment-vs-body-box visibility in [0, 1] for a
+/// surface point lit from `light_pos`: 1 = fully
+/// lit, 0 = fully shadowed. The origin is offset
+/// along the surface normal so body-surface points
+/// do not self-shadow on the box approximation.
+/// Occlusion is graded by the ray's chord length
+/// through the box (grazing rays through a corner
+/// shadow partially), a cheap area-light
+/// penumbra; a ray ending inside the box (light
+/// co-located with a panel) is not occluded by
+/// the final stretch. CPU mirror of the GLSL
+/// bodyVisibility in welcome_shaders.
+pub fn body_visibility(
+    point: Vec3,
+    normal: Vec3,
+    light_pos: Vec3,
+) -> f64 {
+    let origin = point.add(normal.mul_scalar(0.06));
+    let to_light = light_pos.sub(origin);
+    let dist = to_light.length();
+    if dist <= 0.0 {
+        return 1.0;
+    }
+    let dir = to_light.mul_scalar(1.0 / dist);
+    let c = crate::types::vec3(
+        BODY_OCCLUDER_CENTER[0],
+        BODY_OCCLUDER_CENTER[1],
+        BODY_OCCLUDER_CENTER[2],
+    );
+    let lo = crate::types::vec3(
+        c.x - BODY_OCCLUDER_HALF[0],
+        c.y - BODY_OCCLUDER_HALF[1],
+        c.z - BODY_OCCLUDER_HALF[2],
+    );
+    let hi = crate::types::vec3(
+        c.x + BODY_OCCLUDER_HALF[0],
+        c.y + BODY_OCCLUDER_HALF[1],
+        c.z + BODY_OCCLUDER_HALF[2],
+    );
+    let o = [origin.x, origin.y, origin.z];
+    let d = [dir.x, dir.y, dir.z];
+    let mn = [lo.x, lo.y, lo.z];
+    let mx = [hi.x, hi.y, hi.z];
+    let mut t_min = 0.0f64;
+    let mut t_max = dist;
+    let mut axis = 0usize;
+    while axis < 3 {
+        if d[axis].abs() < 1e-9 {
+            if o[axis] < mn[axis] || o[axis] > mx[axis] {
+                return 1.0;
+            }
+        } else {
+            let mut t0 = (mn[axis] - o[axis]) / d[axis];
+            let mut t1 = (mx[axis] - o[axis]) / d[axis];
+            if t0 > t1 {
+                let tmp = t0;
+                t0 = t1;
+                t1 = tmp;
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_max < t_min {
+                return 1.0;
+            }
+        }
+        axis += 1;
+    }
+    // Chord through the box before reaching the
+    // light; the last 0.05 before the emitter does
+    // not count (panel self-occlusion guard).
+    let chord = (t_max.min(dist - 0.05) - t_min).max(0.0);
+    1.0 - clamp(chord / 0.35, 0.0, 1.0)
+}
+
+/// Area-light form factor for one parsed light:
+/// weight x max(dot(n, l), 0) x emitter cosine
+/// max(dot(-l, aim), 0) x solid-angle attenuation
+/// (ref_d2 + r2) / (d2 + r2), r2 = area / pi (the
+/// disc-equivalent radius squared), normalised so
+/// a point at the light's aim target reads
+/// attenuation exactly 1, clamped at
+/// DIRECT_ATT_MAX, times body visibility. Before
+/// this round the shader used direction-only
+/// lambert: the emissive panels were diffuse-lit
+/// at full strength by the far front fill and by
+/// each other (about a third of capture panel
+/// radiance, inflating the floor mirror streak),
+/// the foreground floor read the softboxes as if
+/// it sat under the body, and nothing shadowed
+/// the floor behind the body. CPU mirror of the
+/// GLSL directLight in welcome_shaders; colour is
+/// applied by the caller.
+pub fn direct_light_factor(
+    point: Vec3,
+    normal: Vec3,
+    light_pos: Vec3,
+    light_aim: Vec3,
+    area: f64,
+    ref_d2: f64,
+    weight: f64,
+) -> f64 {
+    let to_light = light_pos.sub(point);
+    let d2 = to_light.length_sq();
+    if d2 <= 0.0 || area <= 0.0 || ref_d2 <= 0.0 {
+        return 0.0;
+    }
+    let l = to_light.mul_scalar(1.0 / d2.sqrt());
+    let ndl = normal.dot(l).max(0.0);
+    let emit = l.neg().dot(light_aim).max(0.0);
+    if ndl == 0.0 || emit == 0.0 {
+        return 0.0;
+    }
+    let r2 = area / std::f64::consts::PI;
+    let att = ((ref_d2 + r2) / (d2 + r2)).min(DIRECT_ATT_MAX);
+    weight
+        * ndl
+        * emit
+        * att
+        * body_visibility(point, normal, light_pos)
+}
+
+/// Floor diffuse direct-light gain: the weighted
+/// form-factor direct sum (same lights/weights/
+/// occlusion as the body term) scaled by this
+/// before albedo. Replaces the old flat
+/// albedo*0.14 ambient: diffuse now falls off
+/// with light direction/distance and shadows
+/// behind the body instead of reading as a
+/// uniform lift. Calibration constant, named as
+/// such.
 pub const FLOOR_DIRECT_GAIN: f64 = 0.08;
 
 /// Floor diffuse env-irradiance coefficient: atlas
@@ -400,6 +561,81 @@ fn hist_pct(bins: &[usize; 801], n: usize, pct: f64) -> f64 {
     8.0
 }
 
+/// Direct area-light shading (capture-brightness
+/// round): form factor + body-box occlusion,
+/// constants injected from reflect_core (single
+/// source, CPU mirrors direct_light_factor /
+/// body_visibility). Replaces direction-only
+/// lambert x1.15, which diffuse-lit the emissive
+/// panels at full strength from far lights
+/// (inflating the planar capture and the floor
+/// mirror streak) and never shadowed the floor.
+pub fn direct_light_glsl() -> String {
+    format!(
+        "float bodyVisibility(vec3 p, vec3 n,\n\
+             vec3 lpos) {{\n\
+             vec3 o = p + n * 0.06;\n\
+             vec3 lv = lpos - o;\n\
+             float dist = length(lv);\n\
+             vec3 d = lv / dist\n\
+                 + vec3(0.0000001, 0.0000001,\n\
+                        0.0000001);\n\
+             vec3 mn = vec3({:.6}, {:.6}, {:.6});\n\
+             vec3 mx = vec3({:.6}, {:.6}, {:.6});\n\
+             vec3 invD = vec3(1.0, 1.0, 1.0) / d;\n\
+             vec3 t0 = (mn - o) * invD;\n\
+             vec3 t1 = (mx - o) * invD;\n\
+             vec3 tLo = min(t0, t1);\n\
+             vec3 tHi = max(t0, t1);\n\
+             float tMin = max(max(tLo.x, tLo.y),\n\
+                 max(tLo.z, 0.0));\n\
+             float tMax = min(min(tHi.x, tHi.y),\n\
+                 min(tHi.z, dist));\n\
+             float chord = max(\n\
+                 min(tMax, dist - 0.05) - tMin, 0.0);\n\
+             return 1.0 - clamp(chord / 0.35, 0.0, 1.0);\n\
+         }}\n\
+         vec3 directLight(vec3 p, vec3 n, vec3 lpos,\n\
+             vec3 laim, vec3 lcol, float area,\n\
+             float refD2, float w) {{\n\
+             vec3 lv = lpos - p;\n\
+             float d2 = dot(lv, lv);\n\
+             vec3 l = lv / sqrt(d2);\n\
+             float ndl = max(dot(n, l), 0.0);\n\
+             float emit = max(dot(-l, laim), 0.0);\n\
+             float r2 = area / 3.14159265;\n\
+             float att = min((refD2 + r2) / (d2 + r2),\n\
+                 {:.6});\n\
+             return lcol * (w * ndl * emit * att\n\
+                 * bodyVisibility(p, n, lpos));\n\
+         }}\n\
+         vec3 directSum(vec3 p, vec3 n) {{\n\
+             return directLight(p, n, LIGHT_POS_0,\n\
+                     LIGHT_AIM_0, LIGHT_COL_0,\n\
+                     LIGHT_AREA_0, LIGHT_REFD2_0,\n\
+                     {:.6})\n\
+                 + directLight(p, n, LIGHT_POS_1,\n\
+                     LIGHT_AIM_1, LIGHT_COL_1,\n\
+                     LIGHT_AREA_1, LIGHT_REFD2_1,\n\
+                     {:.6})\n\
+                 + directLight(p, n, LIGHT_POS_2,\n\
+                     LIGHT_AIM_2, LIGHT_COL_2,\n\
+                     LIGHT_AREA_2, LIGHT_REFD2_2,\n\
+                     {:.6});\n\
+         }}\n",
+        BODY_OCCLUDER_CENTER[0] - BODY_OCCLUDER_HALF[0],
+        BODY_OCCLUDER_CENTER[1] - BODY_OCCLUDER_HALF[1],
+        BODY_OCCLUDER_CENTER[2] - BODY_OCCLUDER_HALF[2],
+        BODY_OCCLUDER_CENTER[0] + BODY_OCCLUDER_HALF[0],
+        BODY_OCCLUDER_CENTER[1] + BODY_OCCLUDER_HALF[1],
+        BODY_OCCLUDER_CENTER[2] + BODY_OCCLUDER_HALF[2],
+        DIRECT_ATT_MAX,
+        DIRECT_WEIGHTS[0],
+        DIRECT_WEIGHTS[1],
+        DIRECT_WEIGHTS[2],
+    )
+}
+
 /// CPU selftest for the bright-core face.
 pub fn selftest_reflect_core() -> Result<usize, &'static str> {
     let mut n = 0usize;
@@ -564,6 +800,120 @@ pub fn selftest_reflect_core() -> Result<usize, &'static str> {
         || w_scene < 0.01
     {
         return Err("reflect core body env spec weight");
+    }
+    n += 1;
+    // Area-light form factor (capture-brightness
+    // round): at the aim target attenuation is
+    // exactly 1 and emitter cosine 1, so the factor
+    // is weight x ndl; a panel point lit by the far
+    // front fill reads well under the old
+    // direction-only lambert (distance + emitter
+    // cosine); a point behind the emitter plane
+    // and a back-facing point read exactly 0; the
+    // near-field clamp bounds a point on top of
+    // the emitter.
+    let v3 = crate::types::vec3;
+    let soft_l = v3(-2.7, 2.0, 1.3);
+    let front = v3(0.0, -4.0, 2.5);
+    let aim_target = v3(0.0, 0.0, 0.5);
+    let front_aim = aim_target.sub(front).normalize();
+    let front_ref_d2 =
+        aim_target.sub(front).length_sq();
+    // Synthetic aim target outside the body box
+    // (the real target sits inside it, where
+    // visibility correctly reads shadowed).
+    let synth_target = v3(0.0, -1.0, 1.5);
+    let synth_aim = synth_target.sub(front).normalize();
+    let synth_ref_d2 = synth_target.sub(front).length_sq();
+    let at_target = direct_light_factor(
+        synth_target,
+        v3(0.0, -1.0, 0.0),
+        front,
+        synth_aim,
+        6.0,
+        synth_ref_d2,
+        DIRECT_WEIGHTS[2],
+    );
+    let panel_point = soft_l;
+    let panel_normal = v3(0.804, -0.595, 0.0);
+    let panel_front = direct_light_factor(
+        panel_point,
+        panel_normal,
+        front,
+        front_aim,
+        6.0,
+        front_ref_d2,
+        DIRECT_WEIGHTS[2],
+    );
+    let old_panel_front = DIRECT_WEIGHTS[2]
+        * panel_normal
+            .dot(front.sub(panel_point).normalize())
+            .max(0.0);
+    let behind = direct_light_factor(
+        v3(0.0, -6.0, 2.5),
+        v3(0.0, 1.0, 0.0),
+        front,
+        front_aim,
+        6.0,
+        front_ref_d2,
+        DIRECT_WEIGHTS[2],
+    );
+    let near = direct_light_factor(
+        front.add(v3(0.0, 0.01, 0.0)),
+        v3(0.0, -1.0, 0.0),
+        front,
+        front_aim,
+        6.0,
+        front_ref_d2,
+        DIRECT_WEIGHTS[2],
+    );
+    if (at_target
+        - DIRECT_WEIGHTS[2]
+            * v3(0.0, -1.0, 0.0)
+                .dot(front.sub(synth_target).normalize()))
+    .abs()
+        > 1e-9
+        || !(panel_front < old_panel_front * 0.55)
+        || panel_front <= 0.0
+        || behind != 0.0
+        || near > DIRECT_WEIGHTS[2] * DIRECT_ATT_MAX
+        || direct_light_factor(
+            aim_target,
+            v3(0.0, -1.0, 0.0),
+            front,
+            front_aim,
+            0.0,
+            front_ref_d2,
+            DIRECT_WEIGHTS[2],
+        ) != 0.0
+    {
+        return Err("reflect core direct form factor");
+    }
+    n += 1;
+    // Body occlusion: floor behind the body is
+    // shadowed from the front fill, foreground
+    // floor is fully lit from it, floor under the
+    // body is shadowed from a softbox, and a body
+    // front-surface point does not self-shadow
+    // toward the front fill (normal offset).
+    let up = v3(0.0, 0.0, 1.0);
+    let vis_behind =
+        body_visibility(v3(0.0, 1.2, 0.0), up, front);
+    let vis_fore =
+        body_visibility(v3(0.0, -2.0, 0.0), up, front);
+    let vis_under =
+        body_visibility(v3(0.0, 0.0, 0.0), up, soft_l);
+    let vis_body_front = body_visibility(
+        v3(0.0, -0.5, 0.48),
+        v3(0.0, -1.0, 0.0),
+        front,
+    );
+    if vis_behind > 0.05
+        || vis_fore != 1.0
+        || vis_under > 0.05
+        || vis_body_front != 1.0
+    {
+        return Err("reflect core body occlusion");
     }
     n += 1;
     // Visibility floors + energy ceiling (cubemap

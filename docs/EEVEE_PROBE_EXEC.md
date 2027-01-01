@@ -608,3 +608,83 @@ cubemap scene atlas）全换 GGX 重要性预滤波真执行。
   vs CPU fold 差已登记、门按此 sizing）、SH/
   select/volume bake 同前 blocked。上节「GGX
   convolve 仍 box mip」已被本节 supersede。
+
+## Capture 亮度归一 + body 阴影（线4 capture 轮，2027-01-01 本地实测）
+
+攻登记残余「地板区仍超 bob +9.98 byte，capture
+body/background 亮度（light×1.15 未归一、无阴影、
+env diffuse 系数）」。分区量化先行（y>=300 内）：
+超额集中左 softbox 镜像带（x0-200 eevee 55.0 vs
+bob 27.5）与前景地板（y420-480 43.0 vs 30.1），
+body 镜像带 x200-450 反而低于 bob（56.9 vs
+59.8）——不是反射整体过亮，是 capture 里
+emissive panel 被直射光重复照亮 + 地板 diffuse
+无衰减无阴影。旧直射光是纯方向 lambert：panel
+被远处 front fill 与另一块 softbox 以全强度
+diffuse 照亮（约占 capture panel 辐射 1/3），
+前景地板读 softbox 如同坐在 body 下方，body
+后方地板无阴影，body/panel 再乘未归一 ×1.15。
+
+- 落地：`welcome_scene.rt` 解析 `.humanoc` 三行
+  `light=area:`（位置/aim target/颜色/强度/面积，
+  恰 3 盏 loud 校验，位置不再 GLSL 硬编码，解析
+  env 瓣方向同步改读解析位置）；`reflect_core.rt`
+  新增 area-light form factor CPU 参考 + GLSL
+  单源（`direct_light_factor`/`direct_light_glsl`）：
+  weight × max(dot(n,l),0) × emitter cosine
+  max(dot(-l,aim),0) × 立体角衰减
+  (ref_d2+r²)/(d²+r²)（r²=area/π，aim target 处
+  衰减恰 1，近场钳 2.0），权重 0.85/0.85/0.75
+  单源 `DIRECT_WEIGHTS`，body/panel/地板 diffuse
+  同一 `directSum`，×1.15 删除。body 盒遮挡
+  `body_visibility`：线段 vs body AABB（中心
+  (0,0,0.48) 半宽 (0.56,0.56,0.5) 覆盖 clip yaw
+  足迹，登记近似非 shadow map），法线偏移防
+  自阴影，弦长/0.35 分级半影。env diffuse 系数
+  0.35 由 body 侧裸字面量改单源
+  `FLOOR_ENV_DIFFUSE_GAIN`（值未动：mip4 GGX
+  预滤波采样本就宽于 cosine irradiance，系数
+  是该比值的近似，抬到物理 1.0 只会抬地板区，
+  登记待 SH extraction 轮以真 irradiance 定标）。
+  解析强度 70/70/42 已携带但未折入权重：其
+  radiance/power 读法未对 bob 核实，任一读法
+  折入都会 body 正面减半或侧面爆亮，登记残余。
+  selftest 103→105（form factor：target 处衰减
+  恰 1、panel 受 front fill < 旧方向 lambert
+  55%、emitter 背面恰 0、近场钳位、零面积 0；
+  遮挡：body 后地板影、前景全亮、body 下影、
+  body 正面不自影）。
+- 实测（SwiftShader 软件 Vulkan，非真显卡，
+  854×480；帧只进 build/，bob traced 唯一验收）：
+  byte 地板区 reflect+bloom 49.57→43.88（bob
+  39.59，超额 9.98→4.29，-57%）、on 48.48→
+  43.03、planar-off 33.32→27.83、env-off
+  45.56→39.71、both-off 32.11→26.61；贡献
+  planar +15.20、env +3.32、interaction +2.09、
+  bloom_planar +16.03、p999 gap +49.5，reflect
+  肉眼可见未修没（目检并排：panel streak +
+  body 镜像 + chevron 镜像清晰，planar-off
+  对照见 body 接触阴影）。线性 refl-only mean
+  0.0370→0.0315、peak 0.872→0.682；bloom refl
+  floor glow +0.00910→+0.00557，CPU/GPU glow
+  0.03497/0.03473。body 正面盒（x480-620,
+  y200-320）R 116.4→107.8（bob 142.4，仍暗于
+  bob，登记：env diffuse/SH 尚未承载 ambient，
+  未靠抬直射光掩盖）；前景右地板盒 28.1→24.4
+  （bob 20.8）。welcome checks 14、gpu_probe 6
+  checks、selftest 105 全绿。负向探针：遮挡盒
+  半宽清零自测挂（body occlusion，exit 1，
+  已还原）；无 ICD exit 3 loud BLOCKED、无帧。
+- Blocked/残余（如实登记）：地板区仍超 bob
+  +4.29 byte，剩余为 panel 镜像 streak 宽于
+  bob GGX lobe（planar blur 守恒均值、bob
+  lobe 覆盖率 <1）+ 证据 tonemap 分布；
+  cubemap 探针单点无 parallax/influence、面
+  着色 env 关单次捕获、GGX 预滤波源采样无
+  pdf lod bias、SH/select/volume bake 同前
+  blocked。body 遮挡为 AABB 近似（clip-end
+  capture 同盒、yaw 符号未分），非 shadow map/
+  VSM；area-light 强度读法与 env diffuse
+  真 irradiance 定标待后续轮。上节「地板区
+  仍高于 bob +9.98」已被本节 supersede 为
+  +4.29。
