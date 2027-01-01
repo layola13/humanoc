@@ -646,3 +646,18 @@ png/playcanvas_catapult.png（verify ok 33 parts/
 Action。相似度 82±5（34/24/24，低于 90 如实；
 树锥均匀、远山平棕、无光束）登记
 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas splash-one（2027-01-01 线5 第16例）：
+examples/playcanvas_splash_one（experimental-fighter
+真 GLB 变换烘焙 + 地形公式 verbatim 固定 seed/heading
++ 云/天空/水代偿，2D HUD 排除），本地 bob 854×480
+traced spp8 单帧入 png/playcanvas_splash_one.png
+（verify ok 93 parts/2 lights，Extract 等价 ok
+108 行）；150 帧交 Action。相似度 81±5（33/24/24，
+低于 90 如实；云卡通平、天空色带、地形田块平、
+海面饱和）登记 docs/SIMILARITY.md 非 bevy 节。
+pc fast（--fastpl）本地抽样：census --only 卡
+build_example pc 名单未注册（待协调者），render
+--fastpl 直验卡 hb_gpu spirv_lit_gate selftest
+gated count（他线 WIP），精确登记未假报；批量
+census 交 Action。fastpl 帧不进 preview/台账。

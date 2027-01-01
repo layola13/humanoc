@@ -97,7 +97,7 @@ preview/台账/相似度。
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
 | demos/catapult | 4 | 2539 | examples/playcanvas_catapult | 已建例（下表，线5第15例，82±5 未达90） |
 | demos/ocean-assault | 6 | 1905 | examples/playcanvas_ocean_assault | 线4在建（线5原认领撞例已让，2027-01-01） |
-| demos/splash-one | 9 | 13258 | examples/playcanvas_splash_one | 线5认领第16例（2027-01-01，与线4错开；真 experimental-fighter GLB + 地形公式，HUD/音频排除/blocked） |
+| demos/splash-one | 9 | 13258 | examples/playcanvas_splash_one | 已建例（下表，线5第16例，81±5 未达90；ocean 撞线4让出后改选） |
 | demos/villa-sales | 4 | 1561 | examples/playcanvas_villa_sales | 线5认领第17例（2027-01-01；真 .sog GSplat 解码 billboard，销售 UI 排除） |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
@@ -621,11 +621,49 @@ preview/png/ verify ok 33 parts/2 lights，相似度
 待协调者整合（本线只改新例+preview+台账行）。
 150 帧交 Action。
 
+## splash-one（demos/splash-one → examples/playcanvas_splash_one）
+
+上游：7 文件 13258 行。humanoc：main.rt 576 +
+gen.ml 953 + .humanoc 151 行（线5 第16例，
+2027-01-01；ocean-assault 原认领与线4在建撞例
+让出后改选）。资产真载：experimental-fighter.glb
+（5044052B md5 347654e0…，67 mesh 节点/7 材质/
+3 jpeg 无扩展）变换链烘焙（jet (0,720,0) bank
+-4°），pinned fetch 不进仓；frigate/地形纹理/
+flare 资产登记 ListLoader 不解码。
+
+映射/残余：地形 _rawHeight 公式 verbatim（imul
+梯度噪声、continent/hills/ridged/massifs/ring，
+seed 4177/heading 4.45 固定帧替上游随机登记，
+140×135 网格 x[-7000,7000] z[-11000,2500] 截断
+登记）12 palette 桶替层 shader、水面/云椭球/
+天空 8 色带/尾迹/nav 光代偿。PcApp 七系统
+（Render/Camera/Light/Script/Screen/Element/
+Button 上游原样）+ typed camera（fov60 near3
+far60000）/light（PCF3 2048/2400 bias0.4/0.6）
+/render 行 + HUD presence（2D 排除）+ 25 资产
+登记/ListLoader 停 Loading + LightingParams
+PCF3 atlas2048 + CameraFrame ACES/MSAA4/
+sceneDepth/sharpness0.25/bloom0.025 blur7/
+vignette aux 声明+链序探针，共享 World
+matched=96/foreign=2、probes=14、Extract 等价
+108 行，bob traced spp8 preview 入 preview/png/
+verify ok 93 parts/2 lights，相似度 81±5 估
+（33/24/24，低于 90 如实；云卡通平、天空色带、
+田块平无树、海面饱和）。pc fast 本地抽样卡
+build_example pc 名单未注册（待协调者）+
+render --fastpl 直验卡 hb_gpu spirv_lit_gate
+selftest gated count（他线 WIP），精确登记；
+批量 census/150 帧交 Action，fastpl 不进
+preview/台账。残余：游戏循环/武器/HUD/音频/
+DynamicSky IBL/体积云/水深 shader/地形层
+shader blocked。
+
 ## 残余
 
-- 5/20 未建（ambient-occlusion Draco 拒载、
-  dynamic-sky/
-  ocean-assault/splash-one/villa-sales）；
+- 未建（ambient-occlusion Draco 拒载、
+  dynamic-sky/ocean-assault 线4在建、
+  villa-sales 线5第17例认领）；
   其余例多有形态子面但无独立例与对照帧，
   不计完成。
 - 已建未达 90：post-processing 88±5（线4第14例）、catapult 82±5（线5第15例）；
