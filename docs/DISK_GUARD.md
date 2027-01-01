@@ -21,7 +21,9 @@ ok 时按上表清，清完把 freed 量写进当节 commit 说明。
 
 - tier1 tmp/staging：`build/**/.staging`、`build/*.tmp-*`、
   `build/**` 下 `.tmp/.gif/.mp4/.y4m/.webm/.mov/.pipe`、
-  `preview/glb_work/`。中间物，随时可清。
+  `preview/glb_work/`、`preview/**/.staging`、`preview/**`
+  下 stray `.glb/.gltf/.obj/.tmp/.gif/.mp4/.y4m/.webm/.mov/
+  .pipe`（线7 复核补，见下）。中间物，随时可清。
 - tier2 build 产物：`build/examples`、`build/examples_rattle`
   及 `build/` 下其余目录（keep 名单除外）。gen.ml/驱动
   重跑再生；清前确认没有其他线正在该树渲染。
@@ -35,7 +37,8 @@ ok 时按上表清，清完把 freed 量写进当节 commit 说明。
   `docs/`；git tracked 文件一律不删（候选树含 tracked
   文件整棵拒绝并大声报）。
 - `preview/` 验收面（png/画廊/logs）：bob traced 唯一验收
-  真相，清缓存不得动预览图；仅 `preview/glb_work/` 例外。
+  真相，清缓存不得动预览图；仅中间物例外（`glb_work/`、
+  `.staging/`、stray 网格/媒体/pipe 文件，tier1）。
 - `build/rattle-std/`（std 预编译 .rti 复用，用户
   2026-12-31）与 `build/hb_cli`（当前驱动二进制）。
 - `bob/` submodule；仓外路径、symlink 指向一律拒绝，
@@ -48,7 +51,8 @@ ok 时按上表清，清完把 freed 量写进当节 commit 说明。
 非仓根拒绝、--only preview/源码拒绝且不扩散成整扫、
 阈值下 clean no-op、阈值上 clean 无 --force 触发、
 tier3 无 --critical 保留、keep 名单保留、symlink
-逃逸目标不动。16/16 ok（2027-01-01 线8 实测）。
+逃逸目标不动、preview .staging/pipe 入 tier1 且清后
+png 保留。16 项 ok（2027-01-01 线7 复核实测）。
 
 ## 2027-01-01 线8 盘点与清理实测
 
@@ -78,3 +82,31 @@ tier3 无 --critical 保留、keep 名单保留、symlink
 - 残余：tier2 的 examples_rattle/examples 与 tier3
   GLB 本节未清（未达阈值且其他线在用），阈值触发时
   按上表清；worktree 回收归协调者/各线自清。
+
+## 2027-01-01 线7 复核（磁盘守卫 + truth_guard）
+
+- OCaml 工具链又消失（`ocaml: command not found`），经
+  `~/workspace/occx-toolchain/restore-toolchain.sh` 离线缓存
+  恢复 4.14.1 + dune 3.14 后复核。
+- 盘点：use=59%、free=61.8GiB，verdict=ok，未达阈值不整扫。
+  tier1 22 路径 0.2MiB、tier2 14 路径 378.5MiB
+  （examples_rattle 347.5）、tier3 111 文件 333.3MiB
+  （复核期间他线新增 depth_of_field 资产后 114/348.7）。
+  `~/workspace/refs` 1.4G 在仓外、守卫不覆盖，只登记；
+  18 棵 worktree 他线在用，不代删。
+- 真缺口（复核抓到）：`preview/png/.staging/` 下 2 个 GLB
+  （2.3MiB）+ `preview/png/mount.pipe`（01:36 UTC 陈旧
+  中间物）两守卫都不管——disk_guard tier1 只认
+  `preview/glb_work`，gpu_truth_guard 只认 PPM 类与带
+  GPU 标记 PNG；与 AGENTS「GLB/pipe/.staging 不进
+  preview、中间物提交前清理」脱节。
+- 补齐：disk_guard tier1 扩 `preview/**/.staging` 与 stray
+  网格/媒体/pipe 文件（tracked fail-closed 不变）；
+  gpu_truth_guard 新增 preview 中间物违规类。自测：
+  disk_guard 16 项 ok（+2 preview 中间物探针）、
+  truth_guard 6/6（+1 staging 中间物探针）。
+- 清理：`--clean --force --only preview/png/.staging
+  --only preview/png/mount.pipe` freed 2.3MiB（verdict ok
+  故 --only 限定、不整扫）；清后 truth_guard 真仓
+  preview_png=305、violations=0。bob traced 唯一验收，
+  fast/fastpl 不进 preview/台账口径不变。

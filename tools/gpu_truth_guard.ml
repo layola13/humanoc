@@ -12,6 +12,13 @@
       marker (hb_gpu / swiftshader / vulkan / gpu-clear / gpu
       frame). Example names like shader_gpu_* are bob renders and
       are NOT flagged: only provenance markers count.
+   1b. preview/ holds no render intermediates either (AGENTS.md:
+      GLB/gif/mp4/.pipe/.staging never land in preview/, cleaned
+      before commit): no .glb/.gltf/.obj/.gif/.mp4/.y4m/.webm/
+      .mov/.pipe file and nothing under a .staging/ tree.
+      Found live 2027-01-01 line7 recheck (preview/png/.staging
+      GLBs + mount.pipe outside both guards); disk_guard tier1
+      is the cleanup path.
    2. The ledger/gallery surfaces (docs/SIMILARITY.md,
       preview/README.md, preview/gallery.html, preview/index.html,
       preview/examples_list.txt) carry no line crediting a GPU
@@ -147,6 +154,9 @@ let check_preview root =
   end else begin
     let files = walk preview [] in
     let pngs = ref 0 in
+    let intermediate_suffixes =
+      [ ".glb"; ".gltf"; ".obj"; ".gif"; ".mp4"; ".y4m";
+        ".webm"; ".mov"; ".pipe" ] in
     List.iter
       (fun p ->
          if has_suffix_ci p ".ppm" || has_suffix_ci p ".pgm"
@@ -155,6 +165,15 @@ let check_preview root =
            violate
              "%s: non-PNG image in preview/ (hb_gpu probe emits PPM; \
               bob previews are PNG -- GPU artefact must not land here)"
+             p
+         else if contains p "/.staging/"
+                 || List.exists (has_suffix_ci p)
+                      intermediate_suffixes
+         then
+           violate
+             "%s: render intermediate in preview/ (GLB/media/pipe/\
+              .staging never land in preview/; clean via \
+              disk_guard tier1 --only)"
              p
          else if has_suffix_ci p ".png" then begin
            incr pngs;
@@ -253,7 +272,8 @@ let fixture_png text_opt =
      | None -> "")
   ^ png_chunk "IEND" ""
 
-let make_fixture base ~ppm ~marked_png ~ledger_line ~fastpl_reject =
+let make_fixture base ~ppm ~marked_png ~ledger_line ~fastpl_reject
+    ~intermediate =
   ignore (Sys.command ("rm -rf " ^ Filename.quote base));
   mkdir_p (Filename.concat base "preview/png");
   mkdir_p (Filename.concat base "docs");
@@ -265,6 +285,12 @@ let make_fixture base ~ppm ~marked_png ~ledger_line ~fastpl_reject =
   if ppm then
     write_file (Filename.concat base "preview/png/gpu-clear.ppm")
       "P6\n1 1\n255\n\x00\x00\x00";
+  if intermediate then begin
+    mkdir_p (Filename.concat base "preview/png/.staging");
+    write_file
+      (Filename.concat base "preview/png/.staging/scene.glb")
+      "staged"
+  end;
   write_file (Filename.concat base "docs/SIMILARITY.md")
     ("| fog | 90 | bob |\n" ^ ledger_line ^ "\n");
   write_file (Filename.concat base "preview/README.md")
@@ -283,19 +309,23 @@ let selftest () =
     Printf.sprintf "/tmp/gpu_truth_guard_selftest_%d" (Unix.getpid ())
   in
   let cases =
-    [ ("clean fixture passes", false, false, "", true, 0);
-      ("PPM in preview fires", true, false, "", true, 1);
-      ("GPU-marked PNG text fires", false, true, "", true, 1);
+    [ ("clean fixture passes", false, false, "", true, false, 0);
+      ("PPM in preview fires", true, false, "", true, false, 1);
+      ("GPU-marked PNG text fires", false, true, "", true,
+       false, 1);
       ("GPU-credited ledger line fires", false, false,
-       "| fog | 90 | swiftshader frame |", true, 1);
+       "| fog | 90 | swiftshader frame |", true, false, 1);
       ("fastpl preview rejection missing fires", false, false,
-       "", false, 1) ]
+       "", false, false, 1);
+      ("preview staging intermediate fires", false, false, "",
+       true, true, 1) ]
   in
   let failed = ref 0 in
   List.iter
-    (fun (name, ppm, marked, ledger, fastpl_reject, expect) ->
+    (fun (name, ppm, marked, ledger, fastpl_reject, intermediate,
+          expect) ->
        make_fixture base ~ppm ~marked_png:marked ~ledger_line:ledger
-         ~fastpl_reject;
+         ~fastpl_reject ~intermediate;
        let (v, _, _, _) = run base in
        let ok = List.length v = expect in
        Printf.printf "selftest %-32s violations=%d expect=%d %s\n%!"
@@ -308,7 +338,7 @@ let selftest () =
     prerr_endline "gpu_truth_guard selftest: FAIL";
     exit 1
   end;
-  print_endline "gpu_truth_guard selftest: ok (5/5)"
+  print_endline "gpu_truth_guard selftest: ok (6/6)"
 
 let () =
   let args = List.tl (Array.to_list Sys.argv) in

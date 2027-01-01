@@ -6,8 +6,11 @@
    - Only ever deletes inside the repo root, only allowlisted
      regenerable paths, never follows symlinks.
    - Never touches source (crates/ examples/*/main.rt gen.ml
-     tools/ docs/), preview/ (png/gallery/logs are acceptance
-     surface; only preview/glb_work/ intermediates), bob/
+     tools/ docs/), preview/ acceptance surface (png/gallery/
+     logs; only preview intermediates are tier1: glb_work/,
+     any .staging/ tree, stray .glb/.gltf/.obj/media/.pipe
+     files -- AGENTS.md: preview intermediates cleaned before
+     commit, GLB/pipe never land there), bob/
      submodule, build/rattle-std/ (precompiled std, reused via
      .rti) or build/hb_cli (current driver binary).
    - Tracked files (git ls-files) are never deleted; a tracked
@@ -19,7 +22,9 @@
 
    Tiers (deleted in order, stop once back under threshold):
      tier1 tmp/staging: build/**/*.staging, build/*.tmp-*,
-       build/**/*.{tmp,gif,mp4,y4m,webm,mov,pipe}, preview/glb_work
+       build/**/*.{tmp,gif,mp4,y4m,webm,mov,pipe},
+       preview/glb_work, preview/**/*.staging,
+       preview/**/*.{glb,gltf,obj,tmp,gif,mp4,y4m,webm,mov,pipe}
      tier2 build products: build/examples, build/examples_rattle,
        any other build/* except the keep list above
      tier3 generated/fetched meshes under examples/ (.glb/.gltf/
@@ -182,6 +187,32 @@ let collect root =
       (Sys.readdir build)
   end;
   add 1 "preview/glb_work";
+  (* tier1 preview intermediates: .staging trees and stray
+     mesh/media/pipe files anywhere under preview/ (acceptance
+     png/gallery/logs untouched; tracked check in deletable
+     still fail-closes). Found live 2027-01-01 line7 recheck:
+     preview/png/.staging/*.glb + preview/png/mount.pipe sat
+     outside both guards. *)
+  let preview = Filename.concat root "preview" in
+  if is_dir preview then begin
+    let stray_suffixes =
+      [ ".glb"; ".gltf"; ".obj" ] @ media_suffixes in
+    let rec scan dir rel =
+      Array.iter
+        (fun n ->
+           let p = Filename.concat dir n in
+           let r = rel ^ "/" ^ n in
+           if r = "preview/glb_work" then ()
+           else if n = ".staging" && is_dir p
+                   && not (is_symlink p) then add 1 r
+           else if is_dir p && not (is_symlink p) then scan p r
+           else if List.exists (has_suffix n) stray_suffixes
+                   && not (is_symlink p)
+           then add 1 r)
+        (Sys.readdir dir)
+    in
+    scan preview "preview"
+  end;
   (* tier3: generated/fetched meshes under examples/ *)
   let examples = Filename.concat root "examples" in
   if is_dir examples then begin
@@ -357,10 +388,13 @@ let selftest () =
   write_file (Filename.concat outside "precious.txt") "keep me";
   List.iter mkdir_p
     [ base; base ^ "/preview/png"; base ^ "/preview/glb_work";
+      base ^ "/preview/png/.staging";
       base ^ "/build/rattle-std"; base ^ "/build/examples/x/.staging";
       base ^ "/examples/demo"; base ^ "/crates/demo" ];
   write_file (base ^ "/.disk-guard-fixture") "";
   write_file (base ^ "/preview/png/demo.png") "bob traced png";
+  write_file (base ^ "/preview/png/.staging/scene.glb") "staged";
+  write_file (base ^ "/preview/png/mount.pipe") "pipe";
   write_file (base ^ "/preview/glb_work/junk.glb") "junk";
   write_file (base ^ "/build/rattle-std/std.rti") "precompiled";
   write_file (base ^ "/build/hb_cli") "driver";
@@ -384,6 +418,14 @@ let selftest () =
   check "inventory excludes preview/png"
     (not (List.exists
             (fun c -> c.rel = "preview/png/demo.png") cands));
+  check "inventory tiers preview staging/pipe as tier1"
+    (List.exists
+       (fun c -> c.rel = "preview/png/.staging" && c.tier = 1)
+       cands
+     && List.exists
+          (fun c -> c.rel = "preview/png/mount.pipe"
+                    && c.tier = 1)
+          cands);
   check "inventory tiers examples glb as tier3"
     (List.exists
        (fun c -> c.rel = "examples/demo/gen.glb" && c.tier = 3)
@@ -436,6 +478,10 @@ let selftest () =
   check "build/examples + preview/glb_work removed"
     (not (exists (base ^ "/build/examples"))
      && not (exists (base ^ "/preview/glb_work")));
+  check "preview staging/pipe removed, png kept"
+    (not (exists (base ^ "/preview/png/.staging"))
+     && not (exists (base ^ "/preview/png/mount.pipe"))
+     && exists (base ^ "/preview/png/demo.png"));
   check "keep: rattle-std, hb_cli, preview png, source"
     (exists (base ^ "/build/rattle-std/std.rti")
      && exists (base ^ "/build/hb_cli")
