@@ -78,3 +78,41 @@ triangle 管线帧已做像素回读；本线证明模块与之同形态）。
 - 未接 hb_gpu：emitter 词流进 hb_gpu 管线（替代/补充手写
   `shader.rt` 等）是后续线事项，本线不改 hb_gpu（extern 隔离
   与地盘划分）。
+
+## lit 组装 → lowering 接口契约 + truth guard（线8 shader 编译面守卫）
+
+`src/contract.rt`（+ `src/selftest_contract.rt` 负向探针，自测
+120→153）：组装产物与 emitter/lowering 之间的唯一接口面，
+`hb_pc_graphics` 的 lit VS/PS 文本组装后续按此形态喂入，本线
+未改 graphics（其 feature chunk WIP 在途）。
+
+- `AssembledShader`：name/stage/language(GLSL|WGSL)/entry_point/
+  source + FNV-1a64 source hash，空字段大声失败。
+- `CompiledModule::from_words`：唯一公开构造门——结构校验
+  （validate.rt）+ stage/entry 与模块自身 OpEntryPoint 对钉，
+  vertex 模块不能改标 fragment、错 entry 名大声、损坏词流大声；
+  `LoweredFromAssembly` provenance 在此门大声 blocked（无
+  frontend 能产出它，认领即造假）。
+- `lower_assembled`：lowering 唯一入口，GLSL/WGSL ×
+  vertex/fragment/compute 全 blocked；将来 frontend 落地时
+  在此接线并成为 LoweredFromAssembly 唯一构造点，hash 钉
+  随之启用——在此之前 ready=true 对 lit 组装不可达，这是
+  真相不是占位。
+- `ShaderCompileUnit`：ready 只能经 `attach_compiled` 且
+  provenance 必须为 LoweredFromAssembly + stage/entry/hash
+  全对钉；emitter proof / hand-written 模块是真 SPIR-V 但
+  不是任何组装的 lowering，attach 大声 provenance mismatch，
+  不冒充 ready。blocked 的 try_lower 不改 unit 状态。
+- `executed` 在编译面恒 false：`mark_executed` 大声 blocked，
+  执行证据只来自 hb_gpu，且 GPU/fastpl 帧永不进
+  preview/台账，bob traced 唯一验收。
+- `truth_guard()`（hb_pc_post exec-plan 同形态，字段 pub）：
+  重算 source hash、重校验 compiled 词流、拒绝伪造
+  ready/executed/compile_blocked=false/篡改 source/偷塞
+  proof 模块；`is_ready()` 先过 guard，伪造 ready 是错误
+  不是 true。
+
+残余：frontend 仍缺（glslang/tint/naga 缺失，路线决策未做）；
+ready 正向路径在 frontend 落地前不可达、未验（负向全验）；
+graphics 侧 lit 组装尚未改喂 AssembledShader（等其 WIP 落地
+后接线）；hash 为 FNV 非密码学，仅作对钉。

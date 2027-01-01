@@ -1,0 +1,377 @@
+// Interface contract between lit assembly output
+// (hb_pc_graphics: chunk bodies + lit VS/PS text assembly)
+// and the SPIR-V emitter/lowering face (this crate), plus
+// the truth guard that keeps Shader.ready honest while
+// GLSL/WGSL -> SPIR-V lowering is unbuilt (blocked.rt).
+//
+// The contract in one paragraph: assembly produces an
+// AssembledShader (stage + language + entry point + source
+// text). The ONLY way a ShaderCompileUnit wrapping it may
+// become ready is attach_compiled() with a CompiledModule
+// whose provenance is LoweredFromAssembly, whose stage and
+// entry point match the assembly, and whose words pass
+// validate_module. Today lower_assembled() is loud blocked
+// (no glslang/tint/naga, no in-tree frontend), and a
+// LoweredFromAssembly module cannot be constructed through
+// any other door, so ready=true is unreachable for lit
+// assembly -- which is the truth, not a placeholder.
+// Emitter proof modules (shaders.rt) and hand-written
+// modules (hb_gpu) are real SPIR-V but they are NOT
+// lowerings of any assembly; attaching one to an assembly
+// unit is loud provenance mismatch, never a silent ready.
+//
+// executed is always false here: this crate compiles (once
+// lowering exists) and validates, it never executes.
+// Execution belongs to hb_gpu; mark_executed() is loud
+// blocked so no caller can claim a GPU run from this face.
+// GPU/fastpl frames never enter preview/ledger; bob traced
+// remains the sole acceptance truth.
+//
+// Fields are pub (hb_pc_post exec-plan pattern) so
+// truth_guard() has something real to recompute: it
+// re-derives the source hash, re-validates compiled words,
+// and rejects any forged ready/executed/compile_blocked
+// combination loudly instead of trusting stored flags.
+
+use crate::blocked::{
+    compile_glsl_to_spirv, compile_wgsl_to_spirv, ShaderStage,
+};
+use crate::error::{check, str_of, SpirvError, SpirvResult};
+use crate::opcodes::ExecutionModel;
+use crate::validate::validate_module;
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum AssemblyLanguage {
+    Glsl,
+    Wgsl,
+}
+
+impl AssemblyLanguage {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AssemblyLanguage::Glsl => "glsl",
+            AssemblyLanguage::Wgsl => "wgsl",
+        }
+    }
+}
+
+// FNV-1a 64 over the source bytes. Not cryptographic: it
+// pins "these words claim to come from this exact text"
+// for the guard, nothing more.
+pub fn source_hash(source: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    h
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct AssembledShader {
+    pub name: String,
+    pub stage: ShaderStage,
+    pub language: AssemblyLanguage,
+    pub entry_point: String,
+    pub source: String,
+    pub hash: u64,
+}
+
+impl AssembledShader {
+    pub fn new(
+        name: &str,
+        stage: ShaderStage,
+        language: AssemblyLanguage,
+        entry_point: &str,
+        source: &str,
+    ) -> SpirvResult<AssembledShader> {
+        check(!name.is_empty(), "assembled shader name empty")?;
+        check(
+            !entry_point.is_empty(),
+            "assembled shader entry point empty",
+        )?;
+        check(!source.is_empty(), "assembled shader source empty")?;
+        Ok(AssembledShader {
+            name: str_of(name),
+            stage: stage,
+            language: language,
+            entry_point: str_of(entry_point),
+            source: str_of(source),
+            hash: source_hash(source),
+        })
+    }
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum ModuleProvenance {
+    // Emitted by this crate's builder as a proof module
+    // (shaders.rt). Real SPIR-V, not a lowering.
+    EmitterProof,
+    // Hand-written word stream (hb_gpu shader face).
+    // Real SPIR-V, not a lowering.
+    HandWritten,
+    // Produced by lowering an AssembledShader. No frontend
+    // exists, so this provenance is currently
+    // unconstructible: from_words() refuses it and
+    // lower_assembled() is blocked. When a frontend lands
+    // it becomes the single constructor path.
+    LoweredFromAssembly,
+}
+
+impl ModuleProvenance {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ModuleProvenance::EmitterProof => "emitter-proof",
+            ModuleProvenance::HandWritten => "hand-written",
+            ModuleProvenance::LoweredFromAssembly => {
+                "lowered-from-assembly"
+            }
+        }
+    }
+}
+
+pub fn stage_model(stage: ShaderStage) -> ExecutionModel {
+    match stage {
+        ShaderStage::Vertex => ExecutionModel::Vertex,
+        ShaderStage::Fragment => ExecutionModel::Fragment,
+        ShaderStage::Compute => ExecutionModel::GLCompute,
+    }
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct CompiledModule {
+    pub words: Vec<u32>,
+    pub stage: ShaderStage,
+    pub entry_point: String,
+    pub provenance: ModuleProvenance,
+    // Hash of the assembly source this module claims to be
+    // lowered from; 0 for proof/hand modules, which claim
+    // no source. truth_guard pins it against the unit.
+    pub source_hash: u64,
+}
+
+impl CompiledModule {
+    // The only public constructor. Validates the word
+    // stream structurally and pins stage + entry point
+    // against the module's own OpEntryPoint, so a vertex
+    // module cannot be relabelled fragment (or vice versa)
+    // by the caller.
+    pub fn from_words(
+        words: Vec<u32>,
+        stage: ShaderStage,
+        entry_point: &str,
+        provenance: ModuleProvenance,
+    ) -> SpirvResult<CompiledModule> {
+        if provenance == ModuleProvenance::LoweredFromAssembly {
+            return Err(SpirvError::blocked(
+                "lowered-from-assembly provenance claimed but \
+                 no GLSL/WGSL frontend exists to produce it",
+            ));
+        }
+        check(!entry_point.is_empty(), "compiled entry point empty")?;
+        let module = CompiledModule {
+            words: words,
+            stage: stage,
+            entry_point: str_of(entry_point),
+            provenance: provenance,
+            source_hash: 0,
+        };
+        module.validate_words()?;
+        Ok(module)
+    }
+
+    pub fn validate_words(&self) -> SpirvResult<()> {
+        let info = validate_module(&self.words[..])?;
+        let want_model = stage_model(self.stage).code();
+        let mut found = false;
+        let mut i = 0usize;
+        while i < info.entry_points.len() {
+            let (model, name, _func) = &info.entry_points[i];
+            if *model == want_model && name.as_str() == self.entry_point.as_str() {
+                found = true;
+            }
+            i += 1;
+        }
+        check(
+            found,
+            "compiled module has no entry point matching \
+             declared stage + entry name",
+        )
+    }
+}
+
+// The lowering door. Blocked today for both languages and
+// every stage; when a frontend lands, this is where it
+// plugs in and the returned module is the only
+// LoweredFromAssembly construction site.
+pub fn lower_assembled(
+    assembled: &AssembledShader,
+) -> SpirvResult<CompiledModule> {
+    match assembled.language {
+        AssemblyLanguage::Glsl => {
+            compile_glsl_to_spirv(
+                assembled.source.as_str(),
+                assembled.stage,
+            )?;
+        }
+        AssemblyLanguage::Wgsl => {
+            compile_wgsl_to_spirv(
+                assembled.source.as_str(),
+                assembled.stage,
+            )?;
+        }
+    }
+    // Unreachable while both compile_* are blocked; if one
+    // ever returns words, failing loud here forces the
+    // frontend author to wire provenance + hash pinning
+    // instead of silently inheriting a ready path.
+    Err(SpirvError::blocked(
+        "lowering returned words but contract wiring \
+         (provenance/source-hash pin) is not built",
+    ))
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct ShaderCompileUnit {
+    pub assembled: AssembledShader,
+    pub compiled: Option<CompiledModule>,
+    pub ready: bool,
+    pub executed: bool,
+    pub compile_blocked: bool,
+}
+
+impl ShaderCompileUnit {
+    pub fn new(assembled: AssembledShader) -> ShaderCompileUnit {
+        ShaderCompileUnit {
+            assembled: assembled,
+            compiled: None,
+            ready: false,
+            executed: false,
+            compile_blocked: true,
+        }
+    }
+
+    // Attempt lowering; on blocked (today: always) the unit
+    // is left exactly as it was -- still not ready, still
+    // compile_blocked -- and the blocked error propagates.
+    pub fn try_lower(&mut self) -> SpirvResult<()> {
+        let module = lower_assembled(&self.assembled)?;
+        self.attach_compiled(module)
+    }
+
+    pub fn attach_compiled(
+        &mut self,
+        module: CompiledModule,
+    ) -> SpirvResult<()> {
+        check(
+            module.stage == self.assembled.stage,
+            "compiled stage does not match assembled stage",
+        )?;
+        check(
+            module.entry_point.as_str()
+                == self.assembled.entry_point.as_str(),
+            "compiled entry point does not match assembled \
+             entry point",
+        )?;
+        if module.provenance != ModuleProvenance::LoweredFromAssembly {
+            return Err(SpirvError::named(
+                "provenance mismatch",
+                format!(
+                    "{} module is not a lowering of assembly \
+                     '{}'; attaching it would fake ready",
+                    module.provenance.name(),
+                    self.assembled.name
+                )
+                .as_str(),
+            ));
+        }
+        check(
+            module.source_hash == self.assembled.hash,
+            "compiled source hash does not match assembled \
+             source hash",
+        )?;
+        module.validate_words()?;
+        self.compiled = Some(module);
+        self.ready = true;
+        self.compile_blocked = false;
+        self.truth_guard()
+    }
+
+    // This crate never executes shaders. Execution evidence
+    // comes from hb_gpu runs, and even those never enter
+    // preview/ledger (bob traced is sole acceptance).
+    pub fn mark_executed(&mut self) -> SpirvResult<()> {
+        Err(SpirvError::blocked(
+            "hb_pc_spirv does not execute shaders; executed \
+             stays false on the compile face",
+        ))
+    }
+
+    // Guard-checked readiness: a forged ready flag is an
+    // error, not a true.
+    pub fn is_ready(&self) -> SpirvResult<bool> {
+        self.truth_guard()?;
+        Ok(self.ready)
+    }
+
+    // Recompute every invariant from primary data; stored
+    // flags are claims, not facts.
+    pub fn truth_guard(&self) -> SpirvResult<()> {
+        check(
+            !self.assembled.name.is_empty()
+                && !self.assembled.entry_point.is_empty()
+                && !self.assembled.source.is_empty(),
+            "truth guard: assembled fields empty",
+        )?;
+        check(
+            self.assembled.hash
+                == source_hash(self.assembled.source.as_str()),
+            "truth guard: assembled hash does not match source",
+        )?;
+        check(
+            !self.executed,
+            "truth guard: executed=true on compile face",
+        )?;
+        match &self.compiled {
+            None => {
+                check(
+                    !self.ready,
+                    "truth guard: ready without compiled module",
+                )?;
+                check(
+                    self.compile_blocked,
+                    "truth guard: compile_blocked=false without \
+                     compiled module",
+                )?;
+            }
+            Some(module) => {
+                check(
+                    module.provenance
+                        == ModuleProvenance::LoweredFromAssembly,
+                    "truth guard: non-lowering module attached \
+                     to assembly unit",
+                )?;
+                check(
+                    module.stage == self.assembled.stage
+                        && module.entry_point.as_str()
+                            == self.assembled.entry_point.as_str(),
+                    "truth guard: compiled stage/entry mismatch",
+                )?;
+                check(
+                    module.source_hash == self.assembled.hash,
+                    "truth guard: compiled source hash mismatch",
+                )?;
+                module.validate_words()?;
+                check(
+                    self.ready && !self.compile_blocked,
+                    "truth guard: lowered module attached but \
+                     ready/compile_blocked flags inconsistent",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
