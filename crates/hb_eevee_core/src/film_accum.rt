@@ -1,0 +1,420 @@
+// hb_eevee_core film_accum: true CPU-reference film
+// accumulation (eevee branch, line 1/8, execution face).
+//
+// Semantic reimplementation of the Eevee film accumulate
+// *algorithm* (multi-sample jittered accumulation with a
+// Gaussian-filter sample table, exposure scale from
+// film.rt, display transform) in Rattle. Blender Eevee is
+// GPL-2.0-or-later: no upstream code or shader body is
+// copied or transcribed; only the algorithm principle,
+// parameters and flow are reimplemented. The GPU film
+// accumulate/display/readback remains loud BLOCKED (see
+// BLOCKED_FACES in lib.rt); this module is the CPU
+// reference the executor dispatches, never acceptance
+// evidence: bob traced remains the sole acceptance truth
+// and eevee frames enter no preview/similarity ledger.
+//
+// Accumulation model: each jittered sample image is
+// gathered through the precomputed sample table
+// (film_sample::update_sample_table): output texel =
+// sum_k table[k].weight * sample[texel + table[k].texel]
+// / table.weight_total, then added to the running sum
+// with the sample weight. Resolve divides by the total
+// accumulated weight per texel, so a constant image
+// resolves to exactly that constant for any sample count,
+// jitter sequence or filter table (edge texels replicate,
+// which preserves constants at the border too).
+
+use crate::defines::{eevee_err, EeveeResult};
+use crate::film_sample::SampleTable;
+
+/// Deterministic low-discrepancy sequence (Halton). Index
+/// starts at 1; index 0 is the degenerate all-zero point
+/// and is never emitted by sample_rng below.
+pub fn halton(mut index: u64, base: u64) -> f64 {
+    let mut result = 0.0f64;
+    let mut f = 1.0f64 / base as f64;
+    while index > 0 {
+        result += f * (index % base) as f64;
+        index /= base;
+        f /= base as f64;
+    }
+    result
+}
+
+/// Per-sample RNG pair feeding film_sample::pixel_jitter
+/// (the SAMPLING_FILTER_U slot upstream). Deterministic:
+/// same sample index, same pair, on every run.
+pub fn sample_rng(sample_index: u64) -> [f64; 2] {
+    [
+        halton(sample_index + 1, 2),
+        halton(sample_index + 1, 3),
+    ]
+}
+
+#[derive(Drop)]
+pub struct FilmAccumulator {
+    pub width: usize,
+    pub height: usize,
+    sum: Vec<[f64; 4]>,
+    weight: Vec<f64>,
+    pub samples: u64,
+}
+
+impl FilmAccumulator {
+    pub fn new(width: usize, height: usize) -> EeveeResult<FilmAccumulator> {
+        if width == 0 || height == 0 {
+            return Err(eevee_err(
+                "hb_eevee_core: film accumulator empty extent",
+            ));
+        }
+        if width > 8192 || height > 8192 {
+            return Err(eevee_err(
+                "hb_eevee_core: film accumulator extent too large",
+            ));
+        }
+        let n = width * height;
+        Ok(FilmAccumulator {
+            width,
+            height,
+            sum: vec![[0.0; 4]; n],
+            weight: vec![0.0; n],
+            samples: 0,
+        })
+    }
+
+    fn check_image(
+        &self,
+        image: &[[f64; 4]],
+        sample_weight: f64,
+    ) -> EeveeResult<()> {
+        if image.len() != self.width * self.height {
+            return Err(eevee_err(
+                "hb_eevee_core: film sample extent mismatch",
+            ));
+        }
+        if !sample_weight.is_finite() || sample_weight <= 0.0 {
+            return Err(eevee_err(
+                "hb_eevee_core: film sample weight not positive",
+            ));
+        }
+        let mut i = 0usize;
+        while i < image.len() {
+            let mut c = 0usize;
+            while c < 4 {
+                if !image[i][c].is_finite() {
+                    return Err(eevee_err(
+                        "hb_eevee_core: film sample non-finite pixel",
+                    ));
+                }
+                c += 1;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Add one sample image with a scalar weight (box
+    /// filter / unfiltered accumulation).
+    pub fn add_sample(
+        &mut self,
+        image: &[[f64; 4]],
+        sample_weight: f64,
+    ) -> EeveeResult<()> {
+        self.check_image(image, sample_weight)?;
+        let mut i = 0usize;
+        while i < image.len() {
+            let mut c = 0usize;
+            while c < 4 {
+                self.sum[i][c] += image[i][c] * sample_weight;
+                c += 1;
+            }
+            self.weight[i] += sample_weight;
+            i += 1;
+        }
+        self.samples += 1;
+        Ok(())
+    }
+
+    /// Add one jittered sample gathered through the film
+    /// sample table. Tables whose weights are computed on
+    /// GPU upstream (scaled rendering, panoramic: weight
+    /// total -1 / 0) are loud BLOCKED here, never faked.
+    pub fn add_sample_filtered(
+        &mut self,
+        image: &[[f64; 4]],
+        table: &SampleTable,
+        sample_weight: f64,
+    ) -> EeveeResult<()> {
+        self.check_image(image, sample_weight)?;
+        if table.weight_total <= 0.0 || !table.weight_total.is_finite() {
+            return Err(crate::defines::blocked(
+                "BLOCKED: hb_eevee_core film table weights are \
+                 GPU-computed (scaled/panoramic)",
+            ));
+        }
+        if table.samples_len == 0
+            || table.samples_len > table.samples.len()
+        {
+            return Err(eevee_err(
+                "hb_eevee_core: film sample table length invalid",
+            ));
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let mut y = 0i32;
+        while y < h {
+            let mut x = 0i32;
+            while x < w {
+                let mut acc = [0.0f64; 4];
+                let mut k = 0usize;
+                while k < table.samples_len {
+                    let s = table.samples[k];
+                    if s.weight != 0.0 {
+                        // Edge replicate: preserves constant
+                        // images exactly at the border.
+                        let sx = (x + s.texel[0]).clamp(0, w - 1);
+                        let sy = (y + s.texel[1]).clamp(0, h - 1);
+                        let px = image[(sy * w + sx) as usize];
+                        let mut c = 0usize;
+                        while c < 4 {
+                            acc[c] += px[c] * s.weight;
+                            c += 1;
+                        }
+                    }
+                    k += 1;
+                }
+                let idx = (y * w + x) as usize;
+                let scale = sample_weight / table.weight_total;
+                let mut c = 0usize;
+                while c < 4 {
+                    self.sum[idx][c] += acc[c] * scale;
+                    c += 1;
+                }
+                self.weight[idx] += sample_weight;
+                x += 1;
+            }
+            y += 1;
+        }
+        self.samples += 1;
+        Ok(())
+    }
+
+    /// Weighted mean image. Zero accumulated samples (or a
+    /// texel with zero weight) is loud, never a black fake.
+    pub fn resolve(&self) -> EeveeResult<Vec<[f64; 4]>> {
+        if self.samples == 0 {
+            return Err(eevee_err(
+                "hb_eevee_core: film resolve with no samples",
+            ));
+        }
+        let mut out: Vec<[f64; 4]> = Vec::new();
+        let mut i = 0usize;
+        while i < self.sum.len() {
+            if self.weight[i] <= 0.0 {
+                return Err(eevee_err(
+                    "hb_eevee_core: film texel with zero weight",
+                ));
+            }
+            let inv = 1.0 / self.weight[i];
+            out.push([
+                self.sum[i][0] * inv,
+                self.sum[i][1] * inv,
+                self.sum[i][2] * inv,
+                self.sum[i][3] * inv,
+            ]);
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn total_weight(&self) -> f64 {
+        if self.weight.is_empty() {
+            0.0
+        } else {
+            self.weight[0]
+        }
+    }
+}
+
+// ---- Display transform (CPU reference) ----
+//
+// Exposure scale is 2^EV exactly as film_layout computes
+// it. The tonemap is a Reinhard curve x/(1+x) followed by
+// sRGB encoding: a documented CPU reference, NOT Blender's
+// AgX/Filmic view transform (that colour-management face
+// stays blocked/unimplemented, never approximated under
+// its name).
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayTransform {
+    pub exposure_ev: f64,
+}
+
+impl DisplayTransform {
+    pub fn new(exposure_ev: f64) -> EeveeResult<DisplayTransform> {
+        if !exposure_ev.is_finite() {
+            return Err(eevee_err(
+                "hb_eevee_core: exposure not finite",
+            ));
+        }
+        Ok(DisplayTransform { exposure_ev })
+    }
+
+    pub fn exposure_scale(&self) -> f64 {
+        2.0f64.powf(self.exposure_ev)
+    }
+
+    /// Linear HDR pixel -> display-referred [0,1] RGBA.
+    pub fn apply_pixel(&self, px: [f64; 4]) -> EeveeResult<[f64; 4]> {
+        let scale = self.exposure_scale();
+        let mut out = [0.0f64; 4];
+        let mut c = 0usize;
+        while c < 3 {
+            if !px[c].is_finite() {
+                return Err(eevee_err(
+                    "hb_eevee_core: display transform non-finite",
+                ));
+            }
+            let exposed = (px[c] * scale).max(0.0);
+            let mapped = exposed / (1.0 + exposed);
+            out[c] = srgb_encode(mapped);
+            c += 1;
+        }
+        if !px[3].is_finite() {
+            return Err(eevee_err(
+                "hb_eevee_core: display transform non-finite alpha",
+            ));
+        }
+        out[3] = px[3].clamp(0.0, 1.0);
+        Ok(out)
+    }
+}
+
+pub fn srgb_encode(x: f64) -> f64 {
+    let v = x.clamp(0.0, 1.0);
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageStats {
+    pub mean_rgb: [f64; 3],
+    pub min_lum: f64,
+    pub max_lum: f64,
+    pub distinct_colors: usize,
+    pub checksum: u64,
+}
+
+/// Resolve + display-transform + quantize to RGBA8, with
+/// pixel statistics over the quantized image. Distinct
+/// colours are counted exactly via a sorted key list.
+pub fn to_rgba8(
+    image: &[[f64; 4]],
+    transform: &DisplayTransform,
+) -> EeveeResult<(Vec<u8>, ImageStats)> {
+    if image.is_empty() {
+        return Err(eevee_err("hb_eevee_core: empty image to display"));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut keys: Vec<u32> = Vec::new();
+    let mut mean = [0.0f64; 3];
+    let mut min_lum = f64::MAX;
+    let mut max_lum = f64::MIN;
+    // FNV-1a over quantized RGB: determinism evidence.
+    let mut hash: u64 = 1469598103934665603;
+    let mut i = 0usize;
+    while i < image.len() {
+        let d = transform.apply_pixel(image[i])?;
+        let mut q = [0u8; 4];
+        let mut c = 0usize;
+        while c < 4 {
+            q[c] = (d[c] * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+            bytes.push(q[c]);
+            c += 1;
+        }
+        let mut c = 0usize;
+        while c < 3 {
+            mean[c] += q[c] as f64 / 255.0;
+            hash ^= q[c] as u64;
+            hash = hash.wrapping_mul(1099511628211);
+            c += 1;
+        }
+        let lum = 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        if lum < min_lum {
+            min_lum = lum;
+        }
+        if lum > max_lum {
+            max_lum = lum;
+        }
+        keys.push(
+            ((q[0] as u32) << 16) | ((q[1] as u32) << 8) | q[2] as u32,
+        );
+        i += 1;
+    }
+    keys.sort();
+    let mut distinct = 0usize;
+    let mut i = 0usize;
+    while i < keys.len() {
+        if i == 0 || keys[i] != keys[i - 1] {
+            distinct += 1;
+        }
+        i += 1;
+    }
+    let inv = 1.0 / image.len() as f64;
+    Ok((
+        bytes,
+        ImageStats {
+            mean_rgb: [mean[0] * inv, mean[1] * inv, mean[2] * inv],
+            min_lum,
+            max_lum,
+            distinct_colors: distinct,
+            checksum: hash,
+        },
+    ))
+}
+
+/// Binary PPM (P6) bytes from RGBA8. Probe artefact only:
+/// written under build/, never into preview/.
+pub fn ppm_bytes(
+    width: usize,
+    height: usize,
+    rgba8: &[u8],
+) -> EeveeResult<Vec<u8>> {
+    if rgba8.len() != width * height * 4 {
+        return Err(eevee_err("hb_eevee_core: ppm extent mismatch"));
+    }
+    let header = format!("P6\n{} {}\n255\n", width, height);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(header.as_bytes());
+    let mut i = 0usize;
+    while i < width * height {
+        out.push(rgba8[i * 4]);
+        out.push(rgba8[i * 4 + 1]);
+        out.push(rgba8[i * 4 + 2]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Mean RGB of a linear image (convergence checks).
+pub fn mean_rgb(image: &[[f64; 4]]) -> EeveeResult<[f64; 3]> {
+    if image.is_empty() {
+        return Err(eevee_err("hb_eevee_core: mean of empty image"));
+    }
+    let mut m = [0.0f64; 3];
+    let mut i = 0usize;
+    while i < image.len() {
+        let mut c = 0usize;
+        while c < 3 {
+            m[c] += image[i][c];
+            c += 1;
+        }
+        i += 1;
+    }
+    let inv = 1.0 / image.len() as f64;
+    Ok([m[0] * inv, m[1] * inv, m[2] * inv])
+}

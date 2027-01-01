@@ -1,0 +1,999 @@
+// hb_eevee_core executor: frame-executor state machine
+// (eevee branch, line 1/8, execution face).
+//
+// Dispatches the passes.rt plan strictly in order, one
+// step at a time, with per-step resource dependency and
+// lifecycle validation: a step may only read resources
+// that are allocated and already written, may only write
+// allocated resources, acquire/release must pair up, and
+// finishing with a leaked acquire is loud. Out-of-order
+// dispatch, skipping a required step, dispatching after
+// failure/completion and handler failure all fail loud
+// and latch the executor into Failed; nothing is silently
+// skipped or faked.
+//
+// Two modes, honestly labelled:
+//   CpuReference - shading/capture/film steps execute the
+//     analytic CPU-reference scene (cpu_scene.rt) and the
+//     true film accumulator (film_accum.rt); sync/setup
+//     steps execute their bookkeeping. This produces real
+//     pixels and proves scheduling/accumulation semantics.
+//   GpuStrict - the first step that would need the GPU
+//     fails loud BLOCKED with the trace prefix intact.
+//     GPU execution itself is NOT implemented anywhere in
+//     this crate (passes::execute_plan stays BLOCKED).
+//
+// Blender Eevee is GPL-2.0-or-later: pass order, resource
+// names and flow are interface facts reimplemented
+// semantically; no upstream code/shader body is copied.
+// bob traced remains the sole acceptance truth; executor
+// frames enter no preview/similarity ledger.
+
+use crate::cpu_scene::{
+    apply_ao, apply_background, apply_depth_of_field,
+    apply_forward_disc, apply_motion_blur, apply_volume,
+    build_gbuffer, capture_world, probe_ambient,
+    shade_deferred, GBufferPixel, SCENE_FAR,
+};
+use crate::defines::{blocked, eevee_err, EeveeResult};
+use crate::film_accum::{
+    mean_rgb, ppm_bytes, sample_rng, to_rgba8, DisplayTransform,
+    FilmAccumulator, ImageStats,
+};
+use crate::film_sample::{pixel_jitter, update_sample_table, SampleTable};
+use crate::passes::{
+    build_frame_plan, build_sample_plan, FrameConfig, PassStep,
+    PlanStep,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecMode {
+    CpuReference,
+    GpuStrict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecState {
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    Combined,
+    Depth,
+    GBuffer,
+    GBufferTex,
+    RenderBuffers,
+    PostFx,
+    FilmAccum,
+    ProbeCapture,
+    Lookdev,
+    Velocity,
+    Raycast,
+    Hiz,
+    Volume,
+}
+
+pub const RESOURCES: &[Resource] = &[
+    Resource::Combined,
+    Resource::Depth,
+    Resource::GBuffer,
+    Resource::GBufferTex,
+    Resource::RenderBuffers,
+    Resource::PostFx,
+    Resource::FilmAccum,
+    Resource::ProbeCapture,
+    Resource::Lookdev,
+    Resource::Velocity,
+    Resource::Raycast,
+    Resource::Hiz,
+    Resource::Volume,
+];
+
+pub fn resource_name(r: Resource) -> &'static str {
+    match r {
+        Resource::Combined => "combined_tx",
+        Resource::Depth => "depth_tx",
+        Resource::GBuffer => "gbuffer",
+        Resource::GBufferTex => "gbuffer_tex",
+        Resource::RenderBuffers => "render_buffers",
+        Resource::PostFx => "postfx_tx",
+        Resource::FilmAccum => "film_accum_tx",
+        Resource::ProbeCapture => "probe_capture",
+        Resource::Lookdev => "lookdev_tx",
+        Resource::Velocity => "velocity_tx",
+        Resource::Raycast => "raycast_tx",
+        Resource::Hiz => "hiz_tx",
+        Resource::Volume => "volume_tx",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    /// Pure bookkeeping: executes in both modes.
+    Bookkeeping,
+    /// Needs a shading/capture/film execution backend:
+    /// CPU reference here, BLOCKED in GpuStrict mode.
+    Backend,
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepSpec {
+    pub reads: &'static [Resource],
+    pub writes: &'static [Resource],
+    pub acquires: &'static [Resource],
+    pub acquires_if_absent: &'static [Resource],
+    pub releases: &'static [Resource],
+    pub releases_if_present: &'static [Resource],
+    pub kind: StepKind,
+    /// Only debug/display steps may be skipped; every
+    /// other step is required and skipping it is loud.
+    pub optional: bool,
+}
+
+const NONE: &[Resource] = &[];
+use Resource as R;
+use StepKind::{Backend, Bookkeeping};
+
+fn spec(
+    reads: &'static [Resource],
+    writes: &'static [Resource],
+    kind: StepKind,
+) -> StepSpec {
+    StepSpec {
+        reads,
+        writes,
+        acquires: NONE,
+        acquires_if_absent: NONE,
+        releases: NONE,
+        releases_if_present: NONE,
+        kind,
+        optional: false,
+    }
+}
+
+/// Resource contract per pass step. This table is the
+/// dependency/lifecycle law the executor enforces; it
+/// follows the passes.rt order (planar/capture before
+/// deferred, deferred before background/volume/AO/forward,
+/// postfx before film accumulate, accumulate last).
+pub fn step_spec(step: PassStep) -> StepSpec {
+    match step {
+        PassStep::InitModules
+        | PassStep::RequestStaticShaders
+        | PassStep::BeginSyncModules
+        | PassStep::ObjectSyncWalk
+        | PassStep::VelocityGeometrySteps
+        | PassStep::EndSyncModules
+        | PassStep::SamplingStep
+        | PassStep::FilmUpdateSampleTable
+        | PassStep::UniformPushUpdate
+        | PassStep::ViewUpdate
+        | PassStep::ShadowsSetView
+        | PassStep::VolumeSetView
+        | PassStep::RaytraceThicknessSetup
+        | PassStep::GsplatEnsureRadiance
+        | PassStep::LightsSetView
+        | PassStep::MotionBlurStep
+        | PassStep::VelocityStepSwap => spec(NONE, NONE, Bookkeeping),
+        PassStep::PlanarProbesSetView => {
+            // Queries its own gbuffer before the main one.
+            spec(NONE, &[R::ProbeCapture], Backend)
+        }
+        PassStep::CaptureWorld => spec(NONE, &[R::ProbeCapture], Backend),
+        PassStep::LookdevRotateWorld => {
+            spec(&[R::ProbeCapture], &[R::ProbeCapture], Bookkeeping)
+        }
+        PassStep::CaptureProbes => {
+            spec(&[R::ProbeCapture], &[R::ProbeCapture], Backend)
+        }
+        PassStep::RenderBuffersAcquire => {
+            let mut s = spec(NONE, NONE, Bookkeeping);
+            s.acquires = &[R::RenderBuffers];
+            s
+        }
+        PassStep::GBufferAcquire => {
+            let mut s = spec(NONE, NONE, Bookkeeping);
+            s.acquires = &[R::GBuffer];
+            s
+        }
+        PassStep::ClearVelocity => {
+            let mut s = spec(NONE, &[R::Velocity], Backend);
+            s.acquires_if_absent = &[R::Velocity];
+            s
+        }
+        PassStep::ClearRaycastBuffers => {
+            let mut s = spec(NONE, &[R::Raycast], Backend);
+            s.acquires_if_absent = &[R::Raycast];
+            s
+        }
+        PassStep::ClearCombined => {
+            spec(NONE, &[R::Combined, R::Depth], Backend)
+        }
+        PassStep::BackgroundClear => {
+            spec(&[R::Combined], &[R::Combined], Backend)
+        }
+        PassStep::HizSetSource => {
+            let mut s = spec(&[R::Depth], &[R::Hiz], Backend);
+            s.acquires_if_absent = &[R::Hiz];
+            s
+        }
+        PassStep::VolumePrepass => {
+            let mut s = spec(&[R::Depth], &[R::Volume], Backend);
+            s.acquires_if_absent = &[R::Volume];
+            s
+        }
+        PassStep::DeferredRender => spec(
+            &[R::Depth, R::ProbeCapture],
+            &[R::GBuffer, R::GBufferTex, R::Combined, R::Depth],
+            Backend,
+        ),
+        PassStep::BackgroundRender => spec(
+            &[R::Depth, R::GBuffer],
+            &[R::Combined],
+            Backend,
+        ),
+        PassStep::GBufferRelease => {
+            let mut s = spec(NONE, NONE, Bookkeeping);
+            s.releases = &[R::GBuffer];
+            s
+        }
+        PassStep::VolumeCompute => {
+            spec(&[R::Volume, R::Depth], &[R::Volume], Backend)
+        }
+        PassStep::VolumeResolve => {
+            spec(&[R::Volume, R::GBufferTex], &[R::Combined], Backend)
+        }
+        PassStep::AmbientOcclusionPass => {
+            spec(&[R::Depth, R::GBufferTex], &[R::Combined], Backend)
+        }
+        PassStep::ForwardRender => {
+            spec(&[R::Depth, R::GBufferTex], &[R::Combined], Backend)
+        }
+        PassStep::LightShapeDisplay | PassStep::DebugDraws => {
+            let mut s = spec(&[R::Combined], &[R::Combined], Backend);
+            s.optional = true;
+            s
+        }
+        PassStep::PostFxMotionBlur | PassStep::PostFxDepthOfField => {
+            let mut s = spec(
+                &[R::Combined, R::Depth],
+                &[R::PostFx, R::Combined],
+                Backend,
+            );
+            s.acquires_if_absent = &[R::PostFx];
+            s
+        }
+        PassStep::FilmAccumulate => {
+            spec(&[R::Combined], &[R::FilmAccum], Backend)
+        }
+        PassStep::RenderBuffersRelease => {
+            let mut s =
+                spec(NONE, NONE, Bookkeeping);
+            s.releases = &[R::RenderBuffers];
+            s.releases_if_present = &[R::PostFx];
+            s
+        }
+        PassStep::LookdevRender => {
+            spec(&[R::ProbeCapture], &[R::Lookdev], Backend)
+        }
+        PassStep::CryptomatteSort => {
+            spec(&[R::FilmAccum], NONE, Bookkeeping)
+        }
+        PassStep::RenderReadResult => {
+            spec(&[R::FilmAccum], NONE, Backend)
+        }
+        PassStep::ViewportCompositorPasses => {
+            spec(&[R::FilmAccum], NONE, Backend)
+        }
+        PassStep::FilmDisplay => {
+            spec(&[R::FilmAccum], NONE, Backend)
+        }
+        PassStep::LookdevDisplay => {
+            spec(&[R::Lookdev], NONE, Backend)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceOutcome {
+    Executed,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceEntry {
+    pub index: usize,
+    pub sample: u64,
+    pub step: PassStep,
+    pub name: &'static str,
+    pub outcome: TraceOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResourceState {
+    allocated: bool,
+    written: bool,
+    version: u64,
+}
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct FrameReport {
+    pub steps_executed: usize,
+    pub steps_skipped: usize,
+    pub samples: u64,
+    pub width: usize,
+    pub height: usize,
+    pub linear_mean_rgb: [f64; 3],
+    pub stats: ImageStats,
+}
+
+#[derive(Drop)]
+pub struct Executor {
+    pub cfg: FrameConfig,
+    pub mode: ExecMode,
+    pub width: usize,
+    pub height: usize,
+    pub filter_radius: f64,
+    pub transform: DisplayTransform,
+    pub state: ExecState,
+    pub trace: Vec<TraceEntry>,
+    /// Test/failure-injection hook: dispatching this step
+    /// fails loud, as a backend error would.
+    pub fail_at: Option<PassStep>,
+    queue: Vec<PlanStep>,
+    cursor: usize,
+    sample_index: u64,
+    resources: Vec<ResourceState>,
+    combined: Vec<[f64; 4]>,
+    gbuffer: Vec<GBufferPixel>,
+    capture: Vec<[f64; 4]>,
+    ambient: [f64; 3],
+    jitter: [f64; 2],
+    sample_table: Option<SampleTable>,
+    film: FilmAccumulator,
+    readback_rgba8: Option<Vec<u8>>,
+    uniform_version: u64,
+    forward_blended: usize,
+}
+
+impl Executor {
+    pub fn new(
+        cfg: FrameConfig,
+        mode: ExecMode,
+        width: usize,
+        height: usize,
+        filter_radius: f64,
+        exposure_ev: f64,
+    ) -> EeveeResult<Executor> {
+        if !filter_radius.is_finite() || filter_radius < 0.0 {
+            return Err(eevee_err(
+                "hb_eevee_core: executor filter radius invalid",
+            ));
+        }
+        let film = FilmAccumulator::new(width, height)?;
+        let mut resources: Vec<ResourceState> = Vec::new();
+        let mut i = 0usize;
+        while i < RESOURCES.len() {
+            // Film textures are ensured at init upstream:
+            // combined/depth/film-accum/probe/lookdev are
+            // frame-owned; gbuffer/render-buffers/postfx and
+            // the lazy buffers are acquired by plan steps.
+            let frame_owned = matches!(
+                RESOURCES[i],
+                R::Combined
+                    | R::Depth
+                    | R::FilmAccum
+                    | R::ProbeCapture
+                    | R::Lookdev
+                    | R::GBufferTex
+            );
+            resources.push(ResourceState {
+                allocated: frame_owned,
+                written: false,
+                version: 0,
+            });
+            i += 1;
+        }
+        Ok(Executor {
+            cfg,
+            mode,
+            width,
+            height,
+            filter_radius,
+            transform: DisplayTransform::new(exposure_ev)?,
+            state: ExecState::Idle,
+            trace: Vec::new(),
+            fail_at: None,
+            queue: Vec::new(),
+            cursor: 0,
+            sample_index: 0,
+            resources,
+            combined: vec![[0.0, 0.0, 0.0, 1.0]; width * height],
+            gbuffer: Vec::new(),
+            capture: Vec::new(),
+            ambient: [0.0; 3],
+            jitter: [0.0; 2],
+            sample_table: None,
+            film,
+            readback_rgba8: None,
+            uniform_version: 0,
+            forward_blended: 0,
+        })
+    }
+
+    fn res_index(r: Resource) -> usize {
+        let mut i = 0usize;
+        while i < RESOURCES.len() {
+            if RESOURCES[i] == r {
+                return i;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    pub fn resource_version(&self, r: Resource) -> u64 {
+        self.resources[Self::res_index(r)].version
+    }
+
+    pub fn resource_allocated(&self, r: Resource) -> bool {
+        self.resources[Self::res_index(r)].allocated
+    }
+
+    pub fn film_samples(&self) -> u64 {
+        self.film.samples
+    }
+
+    pub fn combined(&self) -> &[[f64; 4]] {
+        &self.combined
+    }
+
+    pub fn jitter(&self) -> [f64; 2] {
+        self.jitter
+    }
+
+    pub fn forward_blended(&self) -> usize {
+        self.forward_blended
+    }
+
+    fn fail<T>(&mut self, msg: &'static str) -> EeveeResult<T> {
+        self.state = ExecState::Failed;
+        Err(eevee_err(msg))
+    }
+
+    /// Load a plan as the dispatch queue. A failed or
+    /// mid-plan executor refuses a new plan loudly.
+    pub fn load_plan(
+        &mut self,
+        plan: Vec<PlanStep>,
+        sample_index: u64,
+    ) -> EeveeResult<()> {
+        if self.state == ExecState::Failed {
+            return Err(eevee_err(
+                "hb_eevee_core: executor failed, plan refused",
+            ));
+        }
+        if self.cursor < self.queue.len() {
+            return Err(eevee_err(
+                "hb_eevee_core: executor plan already in flight",
+            ));
+        }
+        if plan.is_empty() {
+            return Err(eevee_err("hb_eevee_core: empty plan"));
+        }
+        self.queue = plan;
+        self.cursor = 0;
+        self.sample_index = sample_index;
+        self.state = ExecState::Running;
+        Ok(())
+    }
+
+    pub fn next_step(&self) -> Option<PlanStep> {
+        if self.cursor < self.queue.len() {
+            Some(self.queue[self.cursor])
+        } else {
+            None
+        }
+    }
+
+    fn record(&mut self, step: PlanStep, outcome: TraceOutcome) {
+        let index = self.trace.len();
+        self.trace.push(TraceEntry {
+            index,
+            sample: self.sample_index,
+            step: step.step,
+            name: step.name,
+            outcome,
+        });
+    }
+
+    /// Dispatch exactly the next plan step. Any other step
+    /// is out-of-order and fails loud.
+    pub fn dispatch_step(
+        &mut self,
+        step: PassStep,
+    ) -> EeveeResult<TraceEntry> {
+        match self.next_step() {
+            Some(next) if next.step == step => self.dispatch_next(),
+            Some(_) => {
+                let next = self.queue[self.cursor];
+                self.record(next, TraceOutcome::Failed);
+                self.fail(
+                    "hb_eevee_core: executor dispatch out of order",
+                )
+            }
+            None => self.fail(
+                "hb_eevee_core: executor dispatch past plan end",
+            ),
+        }
+    }
+
+    /// Skip the next step; only optional (debug/display)
+    /// steps may be skipped, required steps fail loud.
+    pub fn skip_next(&mut self) -> EeveeResult<TraceEntry> {
+        if self.state == ExecState::Failed {
+            return Err(eevee_err("hb_eevee_core: executor failed"));
+        }
+        let next = match self.next_step() {
+            Some(n) => n,
+            None => {
+                return self.fail(
+                    "hb_eevee_core: executor skip past plan end",
+                )
+            }
+        };
+        if !step_spec(next.step).optional {
+            self.record(next, TraceOutcome::Failed);
+            return self.fail(
+                "hb_eevee_core: executor required step not skippable",
+            );
+        }
+        self.cursor += 1;
+        self.record(next, TraceOutcome::Skipped);
+        Ok(self.trace[self.trace.len() - 1])
+    }
+
+    pub fn dispatch_next(&mut self) -> EeveeResult<TraceEntry> {
+        if self.state == ExecState::Failed {
+            return Err(eevee_err("hb_eevee_core: executor failed"));
+        }
+        let next = match self.next_step() {
+            Some(n) => n,
+            None => {
+                return self.fail(
+                    "hb_eevee_core: executor dispatch past plan end",
+                )
+            }
+        };
+        let spec = step_spec(next.step);
+        // Lifecycle + dependency validation, before any
+        // buffer is touched.
+        let mut i = 0usize;
+        while i < spec.acquires.len() {
+            let st = self.resources[Self::res_index(spec.acquires[i])];
+            if st.allocated {
+                self.record(next, TraceOutcome::Failed);
+                return self.fail(
+                    "hb_eevee_core: executor double acquire",
+                );
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < spec.reads.len() {
+            let st = self.resources[Self::res_index(spec.reads[i])];
+            if !st.allocated || !st.written {
+                self.record(next, TraceOutcome::Failed);
+                return self.fail(
+                    "hb_eevee_core: executor read of unwritten \
+                     resource",
+                );
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < spec.writes.len() {
+            let st = self.resources[Self::res_index(spec.writes[i])];
+            let lazy = spec.acquires_if_absent.contains(&spec.writes[i]);
+            if !st.allocated && !lazy {
+                self.record(next, TraceOutcome::Failed);
+                return self.fail(
+                    "hb_eevee_core: executor write of unallocated \
+                     resource",
+                );
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < spec.releases.len() {
+            let st = self.resources[Self::res_index(spec.releases[i])];
+            if !st.allocated {
+                self.record(next, TraceOutcome::Failed);
+                return self.fail(
+                    "hb_eevee_core: executor release of unallocated \
+                     resource",
+                );
+            }
+            i += 1;
+        }
+        if self.mode == ExecMode::GpuStrict
+            && spec.kind == StepKind::Backend
+        {
+            self.record(next, TraceOutcome::Failed);
+            self.state = ExecState::Failed;
+            return Err(blocked(
+                "BLOCKED: hb_eevee_core executor GPU step \
+                 (no GPU backend wired to eevee)",
+            ));
+        }
+        if self.fail_at == Some(next.step) {
+            self.record(next, TraceOutcome::Failed);
+            return self.fail(
+                "hb_eevee_core: executor backend step failed",
+            );
+        }
+        // Apply acquires, execute, apply writes/releases.
+        let mut i = 0usize;
+        while i < spec.acquires.len() {
+            let idx = Self::res_index(spec.acquires[i]);
+            self.resources[idx].allocated = true;
+            self.resources[idx].written = false;
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < spec.acquires_if_absent.len() {
+            let idx = Self::res_index(spec.acquires_if_absent[i]);
+            if !self.resources[idx].allocated {
+                self.resources[idx].allocated = true;
+                self.resources[idx].written = false;
+            }
+            i += 1;
+        }
+        if let Err(e) = self.execute_step(next.step) {
+            self.record(next, TraceOutcome::Failed);
+            self.state = ExecState::Failed;
+            return Err(e);
+        }
+        let mut i = 0usize;
+        while i < spec.writes.len() {
+            let idx = Self::res_index(spec.writes[i]);
+            self.resources[idx].written = true;
+            self.resources[idx].version += 1;
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < spec.releases.len() {
+            let idx = Self::res_index(spec.releases[i]);
+            self.resources[idx].allocated = false;
+            self.resources[idx].written = false;
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < spec.releases_if_present.len() {
+            let idx = Self::res_index(spec.releases_if_present[i]);
+            self.resources[idx].allocated = false;
+            self.resources[idx].written = false;
+            i += 1;
+        }
+        self.cursor += 1;
+        self.record(next, TraceOutcome::Executed);
+        Ok(self.trace[self.trace.len() - 1])
+    }
+
+    fn execute_step(&mut self, step: PassStep) -> EeveeResult<()> {
+        match step {
+            PassStep::SamplingStep => {
+                let rng = sample_rng(self.sample_index);
+                self.jitter = pixel_jitter(
+                    rng,
+                    self.filter_radius,
+                    false,
+                    false,
+                    1,
+                    self.sample_index,
+                );
+                // Per-sample contents are stale until the
+                // capture/clear steps rewrite them; a plan
+                // that reads them first must fail loud.
+                let stale = [
+                    R::Combined,
+                    R::Depth,
+                    R::ProbeCapture,
+                ];
+                let mut i = 0usize;
+                while i < stale.len() {
+                    let idx = Self::res_index(stale[i]);
+                    self.resources[idx].written = false;
+                    i += 1;
+                }
+                self.sample_table = None;
+            }
+            PassStep::FilmUpdateSampleTable => {
+                self.sample_table = Some(update_sample_table(
+                    self.jitter,
+                    self.filter_radius,
+                    false,
+                    1,
+                    &[],
+                    &[],
+                )?);
+            }
+            PassStep::UniformPushUpdate => {
+                self.uniform_version += 1;
+            }
+            PassStep::CaptureWorld | PassStep::PlanarProbesSetView => {
+                self.capture = capture_world(32);
+                self.ambient = probe_ambient(&self.capture);
+            }
+            PassStep::CaptureProbes => {
+                if self.capture.is_empty() {
+                    return Err(eevee_err(
+                        "hb_eevee_core: capture probes before world",
+                    ));
+                }
+                self.ambient = probe_ambient(&self.capture);
+            }
+            PassStep::ClearCombined => {
+                let mut i = 0usize;
+                while i < self.combined.len() {
+                    self.combined[i] = [0.0, 0.0, 0.0, 1.0];
+                    i += 1;
+                }
+                self.gbuffer = Vec::new();
+            }
+            PassStep::DeferredRender => {
+                self.gbuffer =
+                    build_gbuffer(self.width, self.height, self.jitter);
+                shade_deferred(
+                    &mut self.combined,
+                    &self.gbuffer,
+                    self.ambient,
+                );
+            }
+            PassStep::BackgroundRender => {
+                apply_background(
+                    &mut self.combined,
+                    &self.gbuffer,
+                    self.width,
+                    self.height,
+                    self.jitter,
+                );
+            }
+            PassStep::AmbientOcclusionPass => {
+                apply_ao(
+                    &mut self.combined,
+                    &self.gbuffer,
+                    self.width,
+                    self.height,
+                    self.jitter,
+                );
+            }
+            PassStep::VolumeResolve => {
+                apply_volume(&mut self.combined, &self.gbuffer, 0.055);
+            }
+            PassStep::ForwardRender => {
+                self.forward_blended = apply_forward_disc(
+                    &mut self.combined,
+                    &self.gbuffer,
+                    self.width,
+                    self.height,
+                    self.jitter,
+                );
+            }
+            PassStep::PostFxMotionBlur => {
+                apply_motion_blur(
+                    &mut self.combined,
+                    self.width,
+                    self.height,
+                );
+            }
+            PassStep::PostFxDepthOfField => {
+                apply_depth_of_field(
+                    &mut self.combined,
+                    &self.gbuffer,
+                    self.width,
+                    self.height,
+                );
+            }
+            PassStep::FilmAccumulate => {
+                let table = match &self.sample_table {
+                    Some(t) => *t,
+                    None => {
+                        return Err(eevee_err(
+                            "hb_eevee_core: film accumulate before \
+                             sample table update",
+                        ))
+                    }
+                };
+                let image = self.combined.clone();
+                self.film.add_sample_filtered(&image, &table, 1.0)?;
+            }
+            PassStep::LookdevRender => {
+                // Miniature lookdev sphere: reuse the scene
+                // at capture size into the capture buffer's
+                // sibling; content is the ambient-lit sky.
+                self.capture = capture_world(16);
+            }
+            PassStep::RenderReadResult
+            | PassStep::FilmDisplay
+            | PassStep::ViewportCompositorPasses => {
+                let resolved = self.film.resolve()?;
+                let (bytes, _stats) =
+                    to_rgba8(&resolved, &self.transform)?;
+                self.readback_rgba8 = Some(bytes);
+            }
+            _ => {
+                // Bookkeeping and clear/setup steps whose
+                // contract is the resource state transition
+                // itself (validated in dispatch_next).
+                let _ = SCENE_FAR;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatch the whole loaded plan, then validate that
+    /// no acquired resource leaked past the plan end.
+    pub fn run_loaded_plan(&mut self) -> EeveeResult<usize> {
+        let mut n = 0usize;
+        while self.next_step().is_some() {
+            self.dispatch_next()?;
+            n += 1;
+        }
+        let mut i = 0usize;
+        while i < RESOURCES.len() {
+            let r = RESOURCES[i];
+            let frame_owned = matches!(
+                r,
+                R::Combined
+                    | R::Depth
+                    | R::FilmAccum
+                    | R::ProbeCapture
+                    | R::Lookdev
+                    | R::GBufferTex
+                    | R::Velocity
+                    | R::Raycast
+                    | R::Hiz
+                    | R::Volume
+            );
+            if !frame_owned && self.resources[i].allocated {
+                return self.fail(
+                    "hb_eevee_core: executor leaked acquired \
+                     resource at plan end",
+                );
+            }
+            i += 1;
+        }
+        Ok(n)
+    }
+
+    /// Whole frame: init/sync prefix once, the sample plan
+    /// repeated `samples` times (jitter + film accumulation
+    /// per sample), then the finish suffix. The prefix and
+    /// suffix are split out of build_frame_plan and checked
+    /// against build_sample_plan, so the executed order is
+    /// exactly the passes.rt contract.
+    pub fn run_frame(&mut self, samples: u64) -> EeveeResult<FrameReport> {
+        if samples == 0 {
+            return Err(eevee_err(
+                "hb_eevee_core: executor frame with no samples",
+            ));
+        }
+        if self.cfg.is_viewport && self.cfg.finished_viewport {
+            // Redisplay only: no sampling, film must already
+            // hold a resolved image from an earlier frame.
+            let plan = build_sample_plan(&self.cfg)?;
+            self.load_plan(plan, 0)?;
+            self.run_loaded_plan()?;
+            self.state = ExecState::Done;
+            return self.report();
+        }
+        let frame = build_frame_plan(&self.cfg)?;
+        let sample = build_sample_plan(&self.cfg)?;
+        // Split frame = prefix + sample + suffix by length
+        // and verify the embedded sample matches exactly.
+        if frame.len() < sample.len() {
+            return Err(eevee_err(
+                "hb_eevee_core: frame plan shorter than sample plan",
+            ));
+        }
+        let mut start = None;
+        let mut i = 0usize;
+        while i + sample.len() <= frame.len() {
+            if frame[i].step == sample[0].step
+                && frame[i + sample.len() - 1].step
+                    == sample[sample.len() - 1].step
+            {
+                start = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let start = match start {
+            Some(s) => s,
+            None => {
+                return Err(eevee_err(
+                    "hb_eevee_core: sample plan not embedded in \
+                     frame plan",
+                ))
+            }
+        };
+        let mut k = 0usize;
+        while k < sample.len() {
+            if frame[start + k].step != sample[k].step {
+                return Err(eevee_err(
+                    "hb_eevee_core: embedded sample plan mismatch",
+                ));
+            }
+            k += 1;
+        }
+        let prefix: Vec<PlanStep> = frame[..start].to_vec();
+        let suffix: Vec<PlanStep> =
+            frame[start + sample.len()..].to_vec();
+        if !prefix.is_empty() {
+            self.load_plan(prefix, 0)?;
+            self.run_loaded_plan()?;
+        }
+        let mut s = 0u64;
+        while s < samples {
+            self.load_plan(sample.clone(), s)?;
+            self.run_loaded_plan()?;
+            s += 1;
+        }
+        if !suffix.is_empty() {
+            self.load_plan(suffix, samples - 1)?;
+            self.run_loaded_plan()?;
+        }
+        self.state = ExecState::Done;
+        self.report()
+    }
+
+    fn report(&self) -> EeveeResult<FrameReport> {
+        let resolved = self.film.resolve()?;
+        let (_bytes, stats) = to_rgba8(&resolved, &self.transform)?;
+        let mut executed = 0usize;
+        let mut skipped = 0usize;
+        let mut i = 0usize;
+        while i < self.trace.len() {
+            match self.trace[i].outcome {
+                TraceOutcome::Executed => executed += 1,
+                TraceOutcome::Skipped => skipped += 1,
+                TraceOutcome::Failed => {}
+            }
+            i += 1;
+        }
+        Ok(FrameReport {
+            steps_executed: executed,
+            steps_skipped: skipped,
+            samples: self.film.samples,
+            width: self.width,
+            height: self.height,
+            linear_mean_rgb: mean_rgb(&resolved)?,
+            stats,
+        })
+    }
+
+    /// Resolved linear image (film mean over samples).
+    pub fn resolved(&self) -> EeveeResult<Vec<[f64; 4]>> {
+        self.film.resolve()
+    }
+
+    /// Display-transformed PPM bytes of the resolved film.
+    pub fn ppm(&self) -> EeveeResult<Vec<u8>> {
+        let resolved = self.film.resolve()?;
+        let (bytes, _stats) = to_rgba8(&resolved, &self.transform)?;
+        ppm_bytes(self.width, self.height, &bytes)
+    }
+
+    pub fn readback_rgba8(&self) -> Option<&[u8]> {
+        match &self.readback_rgba8 {
+            Some(b) => Some(&b[..]),
+            None => None,
+        }
+    }
+}
