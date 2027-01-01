@@ -705,10 +705,10 @@ let backdrop_png () =
     let u = float_of_int x /. float_of_int w in
     let v = 1. -. float_of_int y /. float_of_int h in
     let sky =
-      mix3 (0.90, 0.90, 0.84) (0.30, 0.52, 0.78)
+      mix3 (0.88, 0.90, 0.92) (0.22, 0.48, 0.95)
         (smooth 0.34 0.62 v) in
     let sky =
-      mix3 sky (0.70, 0.80, 0.88) (smooth 0.34 0.50 v *. 0.45) in
+      mix3 sky (0.62, 0.76, 0.96) (smooth 0.34 0.50 v *. 0.45) in
     let du = u -. 0.82 and dv = (v -. 0.50) *. 1.6 in
     let glow = exp (-. (du *. du +. dv *. dv) *. 8.) in
     let c = mix3 sky (1.0, 0.98, 0.92) (glow *. 0.95) in
@@ -716,25 +716,25 @@ let backdrop_png () =
       0.385 +. 0.045 *. sin (u *. 9. +. 1.7)
       +. 0.03 *. sin (u *. 23. +. 0.4) in
     let c =
-      mix3 c (0.32, 0.44, 0.50)
+      mix3 c (0.40, 0.52, 0.62)
         (smooth (ridge1 +. 0.035) (ridge1 -. 0.035) v *. 0.85) in
     let ridge2 =
       0.325 +. 0.04 *. sin (u *. 7. +. 4.2)
       +. 0.025 *. sin (u *. 19. +. 2.1) in
     let c =
-      mix3 c (0.30, 0.38, 0.30)
+      mix3 c (0.44, 0.48, 0.36)
         (smooth (ridge2 +. 0.03) (ridge2 -. 0.03) v *. 0.9) in
     let blotch =
       0.5 +. 0.5 *. sin (u *. 31. +. sin (v *. 40.) *. 2.)
       *. sin (v *. 55. +. u *. 12.) in
     let fore =
-      mix3 (0.38, 0.42, 0.30) (0.56, 0.55, 0.42) blotch in
+      mix3 (0.52, 0.52, 0.38) (0.74, 0.68, 0.52) blotch in
     let c = mix3 c fore (smooth 0.30 0.20 v) in
     let c = mix3 c (0.85, 0.80, 0.68) (glow *. smooth 0.36 0.12 v *. 0.4) in
     c)
 
 let write_backdrop () =
-  (* Plane x[-26,26] at scene y=-8, z[-10,20]; glTF (x,z,-y)
+  (* Plane x[-26,26] at scene y=-8, z[-18,20]; glTF (x,z,-y)
      so y_gltf = z_scene, z_gltf = 8. Normal toward camera
      scene +y = glTF -z. UV v=0 at bottom (z_scene=-6). *)
   let png = backdrop_png () in
@@ -745,7 +745,7 @@ let write_backdrop () =
        add_f32 pos x; add_f32 pos z; add_f32 pos 8.;
        add_f32 nor 0.; add_f32 nor 0.; add_f32 nor (-1.);
        add_f32 uv uu; add_f32 uv vv)
-    [ (-26., -10., 0., 1.); (26., -10., 1., 1.);
+    [ (-26., -18., 0., 1.); (26., -18., 1., 1.);
       (26., 20., 1., 0.); (-26., 20., 0., 0.) ];
   List.iter (add_u32 idx) [0; 1; 2; 0; 2; 3];
   let binout = Buffer.create 1024 in
@@ -789,7 +789,7 @@ let write_backdrop () =
        \"wrapS\":33071,\"wrapT\":33071}],\
        \"accessors\":[\
        {\"bufferView\":0,\"componentType\":5126,\"count\":4,\
-       \"type\":\"VEC3\",\"min\":[-26,-10,8],\"max\":[26,20,8]},\
+       \"type\":\"VEC3\",\"min\":[-26,-18,8],\"max\":[26,20,8]},\
        {\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},\
        {\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},\
        {\"bufferView\":3,\"componentType\":5125,\"count\":6,\"type\":\"SCALAR\"}],\
