@@ -1,0 +1,221 @@
+// compose_lighting: direct-lighting stage of the
+// full-frame composition root, split from
+// compose_stages (1000-line cap; semantic split).
+// Declared area lights integrate over their rect
+// extent (hb_eevee_core::area_light); shadow/cone
+// factors stay centre-evaluated in compose_stages.
+// Standalone-root module only (not lib.rt), links
+// sibling hb_eevee_* crates read-only. Eevee GPL;
+// nothing copied. bob traced sole acceptance.
+
+use hb_eevee_core::cpu_scene::GBufferPixel;
+use hb_eevee_core::welcome_scene::WelcomeScene;
+
+use crate::compose_stages::{
+    cone_factor_cfg, normalize, shadow_factor_cfg, sub,
+    ComposeConfig,
+};
+
+// ---- lighting (per sample) ----
+
+/// Direct lighting from the GBuffer: two-bin deferred
+/// combine (diffuse bin radiance x albedo, reflection
+/// bin pre-multiplied GGX/clearcoat radiance x white,
+/// emissive seed). Source geometry: declared area
+/// lights integrate over their rect extent
+/// (hb_eevee_core::area_light stratified samples,
+/// emitter cosine, per-sample GGX) instead of
+/// collapsing to the centre point -- the point form
+/// concentrated specular into a core wider than bob
+/// traced while the bright surround stayed dark.
+/// Irradiance calibration unchanged: Extract area
+/// power x cfg.light_scale x pi, so the Lambert 1/pi
+/// term lands at the core raster scale (bob area-power
+/// units are not physical irradiance; named
+/// calibration, registered). Shadow/cone stay
+/// centre-evaluated (per-sample soft shadow not
+/// claimed). Metallic surfaces tint F0 by albedo and
+/// suppress diffuse (welcome metallic is 0).
+pub fn lighting(
+    scene: &WelcomeScene,
+    gbuffer: &[GBufferPixel],
+    use_shadow: bool,
+    combined: &mut [[f64; 4]],
+    cfg: &ComposeConfig,
+) {
+    use hb_eevee_deferred::combine::{
+        combine_pixel, CombineClosure, CombineParams,
+    };
+    use hb_eevee_deferred::gbuffer::{GBUF_DIFFUSE, GBUF_REFLECTION};
+    let pi = std::f64::consts::PI;
+    // Rect source geometry per light, built once:
+    // (sample points, emitter normal); degenerate size
+    // (spot) collapses to the centre point term.
+    let mut sources: Vec<(Vec<[f64; 3]>, Option<[f64; 3]>)> =
+        Vec::new();
+    let mut sli = 0usize;
+    while sli < scene.lights.len() {
+        let light = &scene.lights[sli];
+        match hb_eevee_core::area_light::rect_light(
+            light.pos,
+            light.target,
+            light.size,
+        ) {
+            Some(rect) => {
+                sources.push((rect.points, Some(rect.normal)))
+            }
+            None => sources.push((vec![light.pos], None)),
+        }
+        sli += 1;
+    }
+    let mut i = 0usize;
+    while i < gbuffer.len() && i < combined.len() {
+        let g = gbuffer[i];
+        if !g.hit {
+            combined[i] = [0.0, 0.0, 0.0, 1.0];
+            i += 1;
+            continue;
+        }
+        let n = normalize(g.normal);
+        let view = normalize(sub(scene.camera_pos, g.world));
+        let mut diffuse_rad = [0.0f64; 3];
+        let mut spec_rad = [0.0f64; 3];
+        // Glossy diffuse suppression (core shade_pixel
+        // calibration: glossy dielectric reflects rather
+        // than diffuse-scatters).
+        let diffuse_factor = (1.0
+            - 0.8
+                * ((0.3 - g.roughness) / 0.3).clamp(0.0, 1.0))
+            * (1.0 - g.metallic.clamp(0.0, 1.0));
+        let metallic = g.metallic.clamp(0.0, 1.0);
+        let f0 = [
+            (0.04 + (g.albedo[0] - 0.04) * metallic) as f32,
+            (0.04 + (g.albedo[1] - 0.04) * metallic) as f32,
+            (0.04 + (g.albedo[2] - 0.04) * metallic) as f32,
+        ];
+        let mut li = 0usize;
+        while li < scene.lights.len() {
+            let light = &scene.lights[li];
+            // Shadow/cone centre-evaluated (registered).
+            let shadow = if use_shadow {
+                shadow_factor_cfg(cfg, scene, li, g.world, n)
+            } else {
+                1.0
+            };
+            let centre = light.power * cfg.light_scale * pi
+                * cone_factor_cfg(cfg, scene, li, g.world)
+                * shadow;
+            let (points, emitter_normal) = &sources[li];
+            let mut si = 0usize;
+            while si < points.len() {
+                let term = hb_eevee_core::area_light::sample_term(
+                    *emitter_normal,
+                    points.len(),
+                    points[si],
+                    g.world,
+                    n,
+                );
+                if let Some((l, weight, ndl)) = term {
+                    let att = centre * weight;
+                    let spec = hb_eevee_material::bxdf::ggx_brdf(
+                        f0,
+                        g.roughness.max(0.05) as f32,
+                        [n[0] as f32, n[1] as f32, n[2] as f32],
+                        [l[0] as f32, l[1] as f32, l[2] as f32],
+                        [
+                            view[0] as f32,
+                            view[1] as f32,
+                            view[2] as f32,
+                        ],
+                    );
+                    let coat_spec = if g.clearcoat > 0.0 {
+                        hb_eevee_material::bxdf::ggx_brdf(
+                            f0,
+                            0.1,
+                            [n[0] as f32, n[1] as f32, n[2] as f32],
+                            [l[0] as f32, l[1] as f32, l[2] as f32],
+                            [
+                                view[0] as f32,
+                                view[1] as f32,
+                                view[2] as f32,
+                            ],
+                        )
+                    } else {
+                        [0.0f32; 3]
+                    };
+                    let mut c = 0usize;
+                    while c < 3 {
+                        diffuse_rad[c] += light.color[c] * att
+                            * ndl
+                            / pi
+                            * diffuse_factor;
+                        spec_rad[c] += (spec[c] as f64
+                            + coat_spec[c] as f64 * g.clearcoat)
+                            * light.color[c]
+                            * att
+                            * ndl;
+                        c += 1;
+                    }
+                }
+                si += 1;
+            }
+            li += 1;
+        }
+        let closures: Vec<CombineClosure> = vec![
+            CombineClosure {
+                mode: GBUF_DIFFUSE,
+                bin_index: 0,
+                color: [
+                    g.albedo[0] as f32,
+                    g.albedo[1] as f32,
+                    g.albedo[2] as f32,
+                ],
+                normal: [n[0] as f32, n[1] as f32, n[2] as f32],
+                perceived_roughness: g.roughness as f32,
+            },
+            CombineClosure {
+                mode: GBUF_REFLECTION,
+                bin_index: 1,
+                color: [1.0, 1.0, 1.0],
+                normal: [n[0] as f32, n[1] as f32, n[2] as f32],
+                perceived_roughness: g.roughness as f32,
+            },
+        ];
+        let direct: Vec<[f32; 3]> = vec![
+            [
+                diffuse_rad[0] as f32,
+                diffuse_rad[1] as f32,
+                diffuse_rad[2] as f32,
+            ],
+            [
+                spec_rad[0] as f32,
+                spec_rad[1] as f32,
+                spec_rad[2] as f32,
+            ],
+        ];
+        let indirect: Vec<[f32; 3]> =
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let mut params = CombineParams::defaults();
+        params.use_split_radiance = false;
+        params.clamp_direct = 16.0;
+        params.seed_direct = [
+            g.emissive[0] as f32,
+            g.emissive[1] as f32,
+            g.emissive[2] as f32,
+        ];
+        params.surface_normal =
+            [n[0] as f32, n[1] as f32, n[2] as f32];
+        let out = combine_pixel(&closures, &direct, &indirect, &params);
+        combined[i] = [
+            out.combined[0] as f64,
+            out.combined[1] as f64,
+            out.combined[2] as f64,
+            1.0,
+        ];
+        i += 1;
+    }
+    // BackgroundRender: miss texels take Extract bg.
+    hb_eevee_core::welcome_scene::apply_welcome_background(
+        scene, combined, gbuffer,
+    );
+}

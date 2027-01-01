@@ -541,6 +541,69 @@ planar GPU capture/模糊、envAtlas 资产采样仍 loud
 blocked；eevee 帧只落 build/，不进 preview/台账，
 bob traced 唯一验收。
 
+## 源面积/softbox 几何真修（线1，2027-01-01）
+
+welcome core>200 6.87% vs bob traced 4.69%、bright>128
+10.89% vs 14.95%、mean G 66.9 vs 71.4 的根因定位：
+Extract 声明的 area 灯带真实尺寸（softbox 0.5x2、fill
+3x2、car 灯条 0.14x19、面板 6x3），但 compose lighting
+与 core shade_pixel 都把每盏灯塌缩成中心点——高光能量
+浓缩成过宽饱和核心、有限源应抬起的亮围边反而暗；且
+地板平面反射是完美镜面，把 teal 面板核心原样复制进
+地板（bob 底行 core=0，eevee 底行 core 格 41%/13%）。
+真修（不靠全局曝光、bloom/reflect 不修没）：
+
+- `area_light.rt`：矩形源几何单一数据源——声明位姿的
+  rect 帧（法线朝 target、高轴世界 Z 投影、头顶灯条
+  回退 Y）+ 按长宽比分层采样（预算 16，softbox 2x8、
+  fill 5x3、car 灯条 1x16、面板 6x3）；辐射度
+  L=Phi/(pi*A) 分层估计 mean(cos_r*cos_e/d^2)，远场
+  与旧点式差 cos_e、近场能量摊到源面积；specular 逐
+  样本方向算 GGX，峰值稀释、足迹变宽。spot/点光是
+  N=1、cos_e=1 退化项同式。compose lighting（拆
+  `compose_lighting.rt`）与 shade_pixel_full 共用；
+  shadow/cone 仍中心评估（逐样本软阴影登记未做）。
+- `reflection_blur.rt`：glossy 反射足迹扩散——sigma 由
+  反射体 roughness x 焦距导出（welcome 地板 0.07、
+  fov34、480p -> sigma_x 约 13.7px），y 向按掠射
+  1/ndv 拉长（上限 3x/40px）；premultiplied RGBA
+  滑动窗 box 模糊、能量守恒、边缘不重归一化。welcome
+  与 car 两处 layer 构建单点模糊，executor 与 compose
+  同口径；各向同性近似，真 GGX lobe 形状/各向异性
+  拉伸方向仍登记 blocked。
+- 语义拆分守 1000 行：welcome_parse.rt（Extract 解析）、
+  compose_lighting.rt（direct lighting），API 不变。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，8 samples；期间兄弟线 material/volume/post/
+probe/light 各轮已提交，数字含其新基线，归因不独占）：
+welcome mean (71.0,66.3,60.8) vs bob (70.4,71.4,60.1)、
+bright 11.07% vs 14.95%（复测 10.89）、core 6.63% vs
+4.69%（复测 6.87）、halo 4.63% vs 6.19%、dark 30.31%
+vs 28.29%、max 249.3 vs 254.9、zone_lum +7.3（复测
++8.6）；executor welcome（无 compose 叠加）core
+6.43% -> 4.34%（bob 4.69）。car mean (66.7,49.4,41.2)
+vs bob (63.6,50.8,40.3)、bright 12.07% vs 15.81%、
+core 2.45% vs 2.63%、dark 53.27% vs 62.21%（复测
+50.73，向 bob 收）。bloom/reflect 双场景非零可见：
+welcome bloom bright_px 28077 halo_px 66627
+mean_added (0.05408,0.07064,0.06627)、reflect
+reflected_px 39379 gain 0.75；car bloom bright_px
+77613 halo_px 57216、reflect 153958 gain 0.35。
+selftests core 161 -> 184（area_light 16 +
+reflection_blur 7：网格形状、帧正交、远场点式、近场
+摊开、掠射抬升、面板背后零泄漏、模糊能量守恒/峰值
+稀释/围边抬升、亚阈值 sigma no-op 负向探针），compose
+selftests core184 light47 deferred55 material86
+probe91 volume176 post176 shader75 全绿；坏 ICD
+负向探针 exit 3 loud BLOCKED 不产帧。残余：welcome
+core 仍高（面板直射核心面积 + bloom 叠加，面板位置/
+宽度与 bob 预览差登记）、mean G/bright/halo 缺口未闭
+（背景辉光/volume 散射围边），LTC 解析积分、逐样本
+软阴影、真 GGX lobe 反射、planar GPU capture、
+envAtlas 仍 loud blocked；eevee 帧只落 build/，不进
+preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
@@ -559,7 +622,8 @@ bob traced 唯一验收。
   灯光/阴影着色；与 bob traced 无可比性，不进任何验收台账。
 - welcome 着色是 CPU 光栅近似，不是 Eevee GPU 着色也不是
   bob 光追：无阴影、无 envAtlas IBL 采样（仅 ambient 项）、
-  area 灯为点光源近似、平面反射未模糊、bloom/背景辉光/
+  area 灯矩形分层积分（LTC 解析式未做）、平面反射各向同性
+  粗糙度模糊近似、bloom/背景辉光/
   vignette 为 CPU 近似面（GPU compositor 节点 blocked）、
   raycast 面未接 welcome 输入。量化对照是差异报告，
   不进相似度台账。

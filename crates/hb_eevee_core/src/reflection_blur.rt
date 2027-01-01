@@ -1,0 +1,267 @@
+// hb_eevee_core reflection_blur: glossy planar
+// reflection footprint spread (eevee branch, line 1/8).
+//
+// The planar reflection layer is a mirrored raster: a
+// perfect mirror. The welcome floor is glossy
+// (roughness 0.07), so bob traced spreads the softbox
+// panel reflection over the GGX lobe footprint -- the
+// traced floor has bright reflection but zero core>200
+// pixels, while the unblurred mirror duplicated the
+// panel's saturated core into the floor (welcome
+// bottom-row core cells 41%/13% vs bob 0%). This module
+// spreads the reflection layer energy over the lobe
+// footprint before the planar apply: premultiplied
+// RGBA box-blur passes (sliding window, energy
+// preserving, alpha renormalised at apply) with sigma
+// derived from reflector roughness and camera focal
+// length, not a display trim. Reflection stays present
+// and visible; only its spatial distribution becomes
+// glossy instead of mirror-sharp. Anisotropic stretch
+// along the view direction and true GGX lobe shape
+// remain registered blocked (isotropic Gaussian
+// approximation here). Eevee GPL; nothing copied.
+// bob traced sole acceptance.
+
+use crate::defines::{eevee_err, EeveeResult};
+
+/// Screen-space sigma (px) for a glossy reflector:
+/// GGX lobe angular width ~ roughness (alpha), mapped
+/// through the camera focal length; the 0.25 factor
+/// converts lobe full width to Gaussian sigma and
+/// accounts for the virtual-image distance being
+/// roughly twice the floor distance. Clamped so a
+/// rough reflector cannot wash the layer out.
+pub fn reflection_sigma_px(
+    roughness: f64,
+    fov_deg: f64,
+    height: usize,
+) -> f64 {
+    if !(roughness > 0.0) || !(fov_deg > 0.0 && fov_deg < 180.0)
+    {
+        return 0.0;
+    }
+    let focal = (height as f64 * 0.5)
+        / (fov_deg * 0.5).to_radians().tan();
+    (roughness * focal * 0.25).clamp(0.0, 16.0)
+}
+
+/// One sliding-window box pass (horizontal or
+/// vertical) over premultiplied RGBA, edge-clamped.
+fn box_pass(
+    src: &[[f64; 4]],
+    dst: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    radius: usize,
+    horizontal: bool,
+) {
+    let (lines, len, stride) = if horizontal {
+        (height, width, 1usize)
+    } else {
+        (width, height, width)
+    };
+    let inv = 1.0 / (2 * radius + 1) as f64;
+    let mut line = 0usize;
+    while line < lines {
+        let base = if horizontal {
+            line * width
+        } else {
+            line
+        };
+        let mut acc = [0.0f64; 4];
+        let mut k = 0usize;
+        while k <= 2 * radius {
+            let idx = (k as i64 - radius as i64)
+                .clamp(0, len as i64 - 1) as usize;
+            let p = src[base + idx * stride];
+            let mut c = 0usize;
+            while c < 4 {
+                acc[c] += p[c];
+                c += 1;
+            }
+            k += 1;
+        }
+        let mut i = 0usize;
+        while i < len {
+            let mut c = 0usize;
+            while c < 4 {
+                dst[base + i * stride][c] = acc[c] * inv;
+                c += 1;
+            }
+            let out_idx = (i as i64 - radius as i64)
+                .clamp(0, len as i64 - 1) as usize;
+            let in_idx = (i as i64 + radius as i64 + 1)
+                .clamp(0, len as i64 - 1) as usize;
+            let po = src[base + out_idx * stride];
+            let pi = src[base + in_idx * stride];
+            let mut c = 0usize;
+            while c < 4 {
+                acc[c] += pi[c] - po[c];
+                c += 1;
+            }
+            i += 1;
+        }
+        line += 1;
+    }
+}
+
+/// Blur a premultiplied reflection layer in place.
+/// Two box passes per direction approximate a Gaussian
+/// of the given sigmas (box radius from sigma via the
+/// standard variance match). The footprint is
+/// anisotropic: a glossy floor reflection stretches
+/// along the view direction by ~1/ndv (grazing
+/// foreshortening), so sigma_y > sigma_x for floor
+/// reflectors. Both sigmas < 0.5px is a no-op (mirror
+/// reflector stays sharp, honestly).
+pub fn blur_reflection_layer(
+    layer: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) {
+    if (sigma_x < 0.5 && sigma_y < 0.5)
+        || width == 0
+        || height == 0
+    {
+        return;
+    }
+    if layer.len() < width * height {
+        return;
+    }
+    // Two boxes of radius r: variance 2*( (2r+1)^2-1 )/12
+    // ~= sigma^2; radius factor solved numerically
+    // enough for a footprint approximation.
+    let radius_x = (sigma_x * 1.22).round().max(1.0) as usize;
+    let radius_y = (sigma_y * 1.22).round().max(1.0) as usize;
+    let mut tmp = vec![[0.0f64; 4]; width * height];
+    let mut pass = 0usize;
+    while pass < 2 {
+        if sigma_x >= 0.5 {
+            box_pass(
+                layer, &mut tmp, width, height, radius_x, true,
+            );
+            layer.copy_from_slice(&tmp);
+        }
+        if sigma_y >= 0.5 {
+            box_pass(
+                layer, &mut tmp, width, height, radius_y, false,
+            );
+            layer.copy_from_slice(&tmp);
+        }
+        pass += 1;
+    }
+}
+
+/// Glossy-spread a reflection layer in place: input
+/// RGB is straight colour with alpha 1 where the
+/// mirrored raster hit, 0 elsewhere; output RGB is
+/// premultiplied by the blurred coverage alpha, so
+/// apply sites (combined = lit*(1-w) + refl*gain*w)
+/// conserve energy at reflection edges without
+/// renormalisation. Sigma 0 leaves the layer untouched
+/// (premultiplied == straight at alpha 0/1).
+pub fn glossy_blur_layer(
+    layer: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    sigma_x: f64,
+    sigma_y: f64,
+) {
+    if sigma_x < 0.5 && sigma_y < 0.5 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < layer.len() {
+        let a = layer[i][3];
+        layer[i][0] *= a;
+        layer[i][1] *= a;
+        layer[i][2] *= a;
+        i += 1;
+    }
+    blur_reflection_layer(layer, width, height, sigma_x, sigma_y);
+}
+
+/// Anisotropic sigmas [x, y]: y stretched by the
+/// grazing factor 1/ndv (clamped), x the lobe sigma.
+pub fn reflection_sigmas_px(
+    roughness: f64,
+    fov_deg: f64,
+    height: usize,
+    ndv: f64,
+) -> [f64; 2] {
+    let sigma = reflection_sigma_px(roughness, fov_deg, height);
+    let stretch = (1.0 / ndv.max(0.2)).clamp(1.0, 3.0);
+    [sigma, (sigma * stretch).clamp(0.0, 40.0)]
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Welcome floor: roughness 0.07, fov 34, 480p.
+    let sigma = reflection_sigma_px(0.07, 34.0, 480);
+    n += check(
+        sigma > 10.0 && sigma < 16.0,
+        "welcome floor sigma",
+    )?;
+    n += check(
+        reflection_sigma_px(0.0, 34.0, 480) == 0.0
+            && reflection_sigma_px(0.07, 0.0, 480) == 0.0,
+        "degenerate sigma zero",
+    )?;
+    n += check(
+        reflection_sigma_px(1.0, 34.0, 480) == 16.0,
+        "sigma clamped",
+    )?;
+    // Energy preservation + peak dilution: a saturated
+    // core block spreads, total premultiplied energy
+    // conserved (interior block, edge clamp aside),
+    // peak drops, surround lifts from zero.
+    let (w, h) = (64usize, 64usize);
+    let mut layer = vec![[0.0f64; 4]; w * h];
+    let mut y = 24usize;
+    while y < 40 {
+        let mut x = 24usize;
+        while x < 40 {
+            layer[y * w + x] = [3.0, 3.0, 3.0, 1.0];
+            x += 1;
+        }
+        y += 1;
+    }
+    let energy_before: f64 =
+        layer.iter().map(|p| p[1]).sum();
+    blur_reflection_layer(&mut layer, w, h, 6.0, 6.0);
+    let energy_after: f64 = layer.iter().map(|p| p[1]).sum();
+    let peak = layer
+        .iter()
+        .map(|p| p[1])
+        .fold(0.0f64, |a, b| a.max(b));
+    n += check(
+        (energy_after / energy_before - 1.0).abs() < 0.02,
+        "blur preserves energy",
+    )?;
+    n += check(peak < 2.0, "blur dilutes core peak")?;
+    n += check(
+        layer[32 * w + 16][1] > 0.0
+            && layer[32 * w + 16][3] > 0.0,
+        "blur lifts surround",
+    )?;
+    // Negative probe: sigma below threshold leaves the
+    // layer bit-identical (mirror stays mirror).
+    let mut sharp = vec![[0.0f64; 4]; 16];
+    sharp[5] = [2.0, 2.0, 2.0, 1.0];
+    blur_reflection_layer(&mut sharp, 4, 4, 0.25, 0.25);
+    n += check(
+        sharp[5] == [2.0, 2.0, 2.0, 1.0] && sharp[6][1] == 0.0,
+        "sub-threshold sigma no-op",
+    )?;
+    Ok(n)
+}

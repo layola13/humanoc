@@ -1,0 +1,389 @@
+// hb_eevee_core area_light: rect area-light source
+// geometry (eevee branch, line 1/8, source-area face).
+//
+// The Extract declares every welcome/car studio light
+// as an area light with a real extent (welcome
+// softboxes 0.5x2, fill 3x2; car strips 0.14x19,
+// panel 6x3), but the compose lighting and the core
+// raster shading both collapsed each one to its centre
+// point: specular energy concentrated into a saturated
+// core wider than bob traced (welcome core>200 6.87%
+// vs bob 4.69%) while the bright surround the finite
+// source should lift stayed dark (bright>128 10.89%
+// vs 14.95%). This module is the source geometry both
+// callers now integrate over: a rect frame at the
+// declared pose plus deterministic stratified sample
+// points over the declared extent. Nothing here is
+// copied from Eevee (GPL); rect integration is plain
+// radiometry written from the Extract declarations.
+//
+// Radiometry: a Lambertian rect of area A and total
+// power Phi has radiance L = Phi/(pi*A); irradiance at
+// a receiver is L * integral(cos_r * cos_e / d^2 dA).
+// With the callers' named calibration Phi_eff =
+// power * light_scale * pi (so the old point form
+// landed at power*light_scale*ndl/d^2), the stratified
+// estimate is power*light_scale * mean(cos_r*cos_e/d^2)
+// over the samples: far field matches the point form
+// times cos_e, near field spreads the same energy over
+// the source extent. Specular uses the same per-sample
+// weight with the BRDF evaluated per sample direction,
+// which dilutes the highlight peak and widens its
+// footprint instead of a display-side cap. Spot/point
+// lights (declared size degenerate) are the N=1,
+// cos_e=1 special case of the same term formula.
+// Shadow and cone factors stay centre-evaluated in the
+// callers (registered: per-sample soft shadow is not
+// claimed here). bob traced sole acceptance.
+
+use crate::defines::{eevee_err, EeveeResult};
+
+/// Stratified sample budget per rect light. Grid shape
+/// follows the declared aspect so cell spacing stays
+/// near-square; total lands at 12..=18.
+pub const RECT_SAMPLE_TARGET: usize = 16;
+
+#[derive(Drop, Clone, Debug)]
+pub struct RectLight {
+    /// Unit emission direction (centre -> target).
+    pub normal: [f64; 3],
+    /// Unit width axis (size[0] direction).
+    pub right: [f64; 3],
+    /// Unit height axis (size[1] direction).
+    pub up: [f64; 3],
+    pub half: [f64; 2],
+    pub grid: [usize; 2],
+    /// Stratified cell-centre sample points, row-major.
+    pub points: Vec<[f64; 3]>,
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = dot(v, v).sqrt();
+    if len <= 0.0 || !len.is_finite() {
+        [0.0, 0.0, 1.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Grid shape for a declared extent: near-square cells
+/// at the sample budget, at least one cell per axis.
+pub fn rect_grid(size: [f64; 2]) -> [usize; 2] {
+    let aspect = (size[0] / size[1]).max(1e-6);
+    let nx = ((RECT_SAMPLE_TARGET as f64 * aspect).sqrt().round()
+        as i64)
+        .clamp(1, RECT_SAMPLE_TARGET as i64) as usize;
+    let ny = ((RECT_SAMPLE_TARGET as f64 / nx as f64).round()
+        as i64)
+        .clamp(1, RECT_SAMPLE_TARGET as i64) as usize;
+    [nx, ny]
+}
+
+/// Stratified cell-centre point (ix, iy) of a rect
+/// frame at centre `pos`; allocation-free form for
+/// per-pixel callers.
+pub fn sample_point(
+    rect: &RectLight,
+    pos: [f64; 3],
+    ix: usize,
+    iy: usize,
+) -> [f64; 3] {
+    let u = ((ix as f64 + 0.5) / rect.grid[0] as f64) * 2.0 - 1.0;
+    let v = ((iy as f64 + 0.5) / rect.grid[1] as f64) * 2.0 - 1.0;
+    [
+        pos[0] + rect.right[0] * u * rect.half[0]
+            + rect.up[0] * v * rect.half[1],
+        pos[1] + rect.right[1] * u * rect.half[0]
+            + rect.up[1] * v * rect.half[1],
+        pos[2] + rect.right[2] * u * rect.half[0]
+            + rect.up[2] * v * rect.half[1],
+    ]
+}
+
+/// Build the rect frame (no sample Vec) for one
+/// declared area light. None when the declared size is
+/// degenerate (spot/point light: caller uses the
+/// centre point). Height axis is world Z projected
+/// orthogonal to the emission direction (tall
+/// softboxes stand upright); overhead strips (normal
+/// near Z) fall back to world Y so the long axis runs
+/// along the scene depth.
+pub fn rect_frame(
+    pos: [f64; 3],
+    target: [f64; 3],
+    size: [f64; 2],
+) -> Option<RectLight> {
+    if !(size[0] > 0.0 && size[1] > 0.0)
+        || !size[0].is_finite()
+        || !size[1].is_finite()
+    {
+        return None;
+    }
+    let normal = normalize(sub(target, pos));
+    let seed = if normal[2].abs() > 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let up = normalize([
+        seed[0] - normal[0] * dot(seed, normal),
+        seed[1] - normal[1] * dot(seed, normal),
+        seed[2] - normal[2] * dot(seed, normal),
+    ]);
+    let right = cross(up, normal);
+    Some(RectLight {
+        normal,
+        right,
+        up,
+        half: [size[0] * 0.5, size[1] * 0.5],
+        grid: rect_grid(size),
+        points: Vec::new(),
+    })
+}
+
+/// Frame + materialised sample points (per-frame
+/// callers precompute once, then loop points).
+pub fn rect_light(
+    pos: [f64; 3],
+    target: [f64; 3],
+    size: [f64; 2],
+) -> Option<RectLight> {
+    let mut rect = rect_frame(pos, target, size)?;
+    let mut iy = 0usize;
+    while iy < rect.grid[1] {
+        let mut ix = 0usize;
+        while ix < rect.grid[0] {
+            let p = sample_point(&rect, pos, ix, iy);
+            rect.points.push(p);
+            ix += 1;
+        }
+        iy += 1;
+    }
+    Some(rect)
+}
+
+/// One sample's radiometric term at a receiver:
+/// (unit direction to sample, weight, ndl) with
+/// weight = cos_e / (N * d^2). Diffuse radiance is
+/// albedo/pi * color * power*light_scale*pi * weight
+/// * ndl; specular is BRDF * color *
+/// power*light_scale*pi * weight * ndl. None when the
+/// sample is behind the emitter plane or below the
+/// receiver horizon. `normal` None = point/spot light
+/// (cos_e = 1, N = 1: the pre-rect point form).
+pub fn sample_term(
+    emitter_normal: Option<[f64; 3]>,
+    sample_count: usize,
+    point: [f64; 3],
+    world: [f64; 3],
+    n: [f64; 3],
+) -> Option<([f64; 3], f64, f64)> {
+    let to = sub(point, world);
+    let dist = dot(to, to).sqrt().max(0.05);
+    let l = [to[0] / dist, to[1] / dist, to[2] / dist];
+    let ndl = dot(n, l);
+    if ndl <= 0.0 {
+        return None;
+    }
+    let cos_e = match emitter_normal {
+        Some(en) => -dot(en, l),
+        None => 1.0,
+    };
+    if cos_e <= 0.0 {
+        return None;
+    }
+    let weight =
+        cos_e / (sample_count.max(1) as f64 * dist * dist);
+    Some((l, weight, ndl))
+}
+
+/// Diffuse integral mean(cos_r*cos_e/d^2) over the
+/// rect (the factor power*light_scale multiplies).
+/// Exposed for selftest pinning of the far-field,
+/// near-field spread and grazing-lift behaviour.
+pub fn diffuse_integral(
+    rect: &RectLight,
+    world: [f64; 3],
+    n: [f64; 3],
+) -> f64 {
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < rect.points.len() {
+        if let Some((_, weight, ndl)) = sample_term(
+            Some(rect.normal),
+            rect.points.len(),
+            rect.points[i],
+            world,
+            n,
+        ) {
+            sum += weight * ndl;
+        }
+        i += 1;
+    }
+    sum
+}
+
+fn check(cond: bool, msg: &'static str) -> EeveeResult<usize> {
+    if cond {
+        Ok(1)
+    } else {
+        Err(eevee_err(msg))
+    }
+}
+
+pub fn selftest() -> EeveeResult<usize> {
+    let mut n = 0usize;
+    // Grid shapes follow declared aspect at budget.
+    n += check(rect_grid([0.5, 2.0]) == [2, 8], "grid softbox")?;
+    n += check(rect_grid([3.0, 2.0]) == [5, 3], "grid fill")?;
+    n += check(
+        rect_grid([0.14, 19.0]) == [1, 16],
+        "grid car strip",
+    )?;
+    n += check(rect_grid([6.0, 3.0]) == [6, 3], "grid car panel")?;
+    // Degenerate size = point/spot, loud None not a
+    // zero-area rect silently eating the light.
+    n += check(
+        rect_light([0.0; 3], [0.0, 0.0, -1.0], [0.0, 0.0])
+            .is_none(),
+        "degenerate size none",
+    )?;
+    n += check(
+        rect_light([0.0; 3], [0.0, 0.0, -1.0], [0.5, 0.0])
+            .is_none(),
+        "half-degenerate size none",
+    )?;
+    // Welcome left softbox frame: orthonormal, normal
+    // toward target, samples inside extent, centroid at
+    // the declared centre.
+    let rect = match rect_light(
+        [-2.7, 2.0, 1.3],
+        [0.0, 0.0, 0.5],
+        [0.5, 2.0],
+    ) {
+        Some(r) => r,
+        None => return Err(eevee_err("softbox rect missing")),
+    };
+    n += check(rect.points.len() == 16, "softbox samples")?;
+    n += check(
+        (dot(rect.normal, rect.right)).abs() < 1e-12
+            && (dot(rect.normal, rect.up)).abs() < 1e-12
+            && (dot(rect.right, rect.up)).abs() < 1e-12
+            && (dot(rect.normal, rect.normal) - 1.0).abs()
+                < 1e-12,
+        "rect frame orthonormal",
+    )?;
+    n += check(
+        dot(rect.normal, [2.7, -2.0, -0.8]) > 0.0
+            && rect.up[2] > 0.9,
+        "softbox normal/upright",
+    )?;
+    let mut centroid = [0.0f64; 3];
+    let mut inside = true;
+    let mut i = 0usize;
+    while i < rect.points.len() {
+        let rel = sub(rect.points[i], [-2.7, 2.0, 1.3]);
+        if dot(rel, rect.right).abs() > rect.half[0]
+            || dot(rel, rect.up).abs() > rect.half[1]
+            || dot(rel, rect.normal).abs() > 1e-12
+        {
+            inside = false;
+        }
+        centroid[0] += rect.points[i][0];
+        centroid[1] += rect.points[i][1];
+        centroid[2] += rect.points[i][2];
+        i += 1;
+    }
+    n += check(inside, "samples inside extent")?;
+    n += check(
+        (centroid[0] / 16.0 + 2.7).abs() < 1e-12
+            && (centroid[1] / 16.0 - 2.0).abs() < 1e-12
+            && (centroid[2] / 16.0 - 1.3).abs() < 1e-12,
+        "sample centroid is centre",
+    )?;
+    // Far field: integral -> cos_r*cos_e/d^2 (point form
+    // times emitter cosine), within 1% at d=100.
+    let far_rect = match rect_light(
+        [0.0, 0.0, 100.0],
+        [0.0, 0.0, 0.0],
+        [3.0, 2.0],
+    ) {
+        Some(r) => r,
+        None => return Err(eevee_err("far rect missing")),
+    };
+    let far = diffuse_integral(&far_rect, [0.0; 3], [0.0, 0.0, 1.0]);
+    n += check(
+        (far / (1.0 / 10000.0) - 1.0).abs() < 0.01,
+        "far field matches point",
+    )?;
+    // Near field spread: same total power over a 3x2
+    // rect 1m away delivers less than the centre point
+    // (energy spread over extent, not concentrated).
+    let near_rect = match rect_light(
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [3.0, 2.0],
+    ) {
+        Some(r) => r,
+        None => return Err(eevee_err("near rect missing")),
+    };
+    let near =
+        diffuse_integral(&near_rect, [0.0; 3], [0.0, 0.0, 1.0]);
+    n += check(
+        near > 0.0 && near < 0.6,
+        "near field spreads energy",
+    )?;
+    // Grazing lift: receiver normal perpendicular to
+    // the centre direction gets zero from a point light
+    // but real irradiance from the rect extent -- the
+    // bright-surround mechanism.
+    let grazing = diffuse_integral(
+        &near_rect,
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+    );
+    n += check(grazing > 0.0, "grazing receiver lifted")?;
+    // Negative probe: receiver behind the emitter plane
+    // gets exactly zero (no back-face leak).
+    let behind = diffuse_integral(
+        &near_rect,
+        [0.0, 0.0, 2.0],
+        [0.0, 0.0, -1.0],
+    );
+    n += check(behind == 0.0, "behind panel zero")?;
+    // Point form is the degenerate term: weight 1/d^2.
+    let term = sample_term(
+        None,
+        1,
+        [0.0, 0.0, 2.0],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+    );
+    n += check(
+        match term {
+            Some((_, w, ndl)) => {
+                (w - 0.25).abs() < 1e-12
+                    && (ndl - 1.0).abs() < 1e-12
+            }
+            None => false,
+        },
+        "point term degenerate",
+    )?;
+    Ok(n)
+}
