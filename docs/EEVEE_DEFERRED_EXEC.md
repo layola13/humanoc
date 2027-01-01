@@ -1167,3 +1167,79 @@ welcome 帧 mtime 不变无假帧。
 firefly-Karis/anamorphic 同前。SwiftShader 是
 CPU Vulkan，真 GPU 帧率未验；帧只进 build/，
 不进 preview/台账，bob traced 唯一验收。
+
+## Planar mirror capture 去 fog glow（线 7，2027-01-02 实测）
+
+基线复现（同树 SwiftShader 软件 Vulkan 非真 GPU，
+854×480，bob traced `build/bob-welcome.ppm`；即
+split-sum DFG 轮后状态，该轮台账只落 README、
+本文件缺节，此处以复现数为准）：all 70.17 vs bob
+traced 70.41（-0.3%），mean_rgb [69.5,70.7,66.4]
+vs [70.4,71.4,60.1]（B +6.3），三槽 byte
+reflection +4.57 / env +1.90 / bloom +0.97、线性
++0.0080/+0.0010/+0.0166，MAE 均值 29.46，
+nonbg12 0.681。任务背景 all +0.2%/B +6.8 为
+DFG 前旧数，已被本复现取代。
+
+诊断先行：factorial 空间分解，none 侧地板已过
+（左 [+17.6,+17.9,+20.8]、右 [+18.1,+23.1,
++25.7]），planar 再叠左地板 +9.4/+11.7/+10.8、
+r3c0/r4c0 +13~16，而中心地板 none R -15.2、
+planar 只补 +7.7。mirror 帧左地板 byte
+[102,118,118]（线性约 [0.13,0.18,0.18]），远超
+bg [0.05,0.07,0.08]：mirror combine 与主帧同式
+烘 fog in-scatter glow，镜像灯在地板下方、continued
+ray 朝镜像灯走 HG g0.8 前向峰，glow 被烘进反射
+表面辐射，再经 net-delta 以 DFG 份额重复计入
+（相机路径 glow 已在 combined 里）。反射捕获应
+只带表面辐射，glow 是相机路径项。
+
+本轮落地：`composite::MIRROR_FOG_GLOW_SCALE =
+0.0` 单源，`welcome_combine_src` 增 glow_scale
+参数（主帧 1.0、mirror 精确 0，covered 与 miss
+两处同乘），fog extinction 向 bg 保留（到镜像
+表面的直线距离即反射路径长）。GPL 一行不抄。
+单变量实测：all 70.17→69.65（-1.1%），B
++6.3→+5.8，planar 槽 byte +4.57→+4.01、线性
++0.0080→+0.0071，左/右地板过量各降约 1，
+MAE 29.46→29.22，nonbg12 0.681→0.691。
+供资二选一实测：PLANAR_GAIN 0.45→0.55
+（sweep 格 70.33）all 70.28（-0.2%）但 MAE
+29.60、侧地板回升超基线，拒；FOG_GLOW_STRENGTH
+0.025→0.028（glow 落顶带/背景不足区）all
+70.13（-0.4%），MAE 29.17。
+
+ship 实测：all **70.13 vs bob traced 70.41
+（-0.4%）**，mean_rgb [69.4,70.6,66.3]（R
+-1.0/G -0.8/B +6.2，R/G 微降登记），none
+63.16→63.80，三槽 byte reflection **+3.89** /
+env **+1.85** / bloom **+0.95**、线性
++0.0070/+0.0010/+0.0167 双口径全 >0 未修没，
+interaction +0.000046；MAE [25.78,29.95,31.78]
+均值 29.46→29.17，nonbg12 0.681→0.702 /
+nonbg24 0.337→0.375 向 bob（0.912/0.707），
+corner [56,67,69]→[57,68,70] 微升登记；左地板
+[+28.5,+31.8,+33.3]→[+27.8,+30.8,+32.4]、右
+地板 [+20.8,+26.1,+28.6]→[+19.8,+25.4,+28.1]
+向 bob，中心地板 [-7.3,-1.9,+5.9] 基本不变，
+主体 [-19.8,-21.1,-8.5] 不变。不拿均值冒充
+空间收敛：侧地板与主体残余仍大。
+
+selftest 68（MIRROR_FOG_GLOW_SCALE 精确 0 折入
+fog-glow 检查）；320×180 CPU exec 同轮绿
+（coverage 0.897、combine mean 0.1524 不变）。
+负向探针：未知槽 ssao exit 1、坏 ICD exit 3
+BLOCKED 且 welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：SSR resolve 采样 combined
+仍带命中像素相机路径 glow（与 planar 同型、
+未拆）、反射段 in-scatter 不再计（glow 全归
+相机路径近似）、侧地板过量主项转 none
+（direct fill 池化 + hemi/env 间接遮挡未做）、
+主体/顶带不足与面板位置差跨线、B +6.2、
+corner/nonbg、coat 粗糙度 0.1 命名默认、
+prepass+GBuffer 两遍几何、TAA/jitter、外部
+envAtlas 资产、firefly-Karis/anamorphic 同前。
+SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；
+帧只进 build/，不进 preview/台账，bob traced
+唯一验收。

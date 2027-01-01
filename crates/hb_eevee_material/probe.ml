@@ -227,7 +227,7 @@ let () =
   (* Clearcoat E attenuation (lut.rt): rough coat
      over white rim albedo above uncoated base and
      passive, E << point Fresnel at rim *)
-  check "clearcoat E attenuation rough rim passive, near base"
+  check "clearcoat E_total split rough rim passive, near base"
     (value "coat_rough_albedo_rim"
      <= value "coat_base_albedo_rim" +. 0.02
      && value "coat_rough_albedo_rim" > 0.8
@@ -235,12 +235,25 @@ let () =
      && value "coat_rough_albedo_head" > 0.85
      && value "coat_rough_albedo_head" <= 1.02
      && value "coat_e_rim_r1" < 0.1
-     && value "coat_f_rim" > 0.7)
-    (Printf.sprintf "rim %.4f base %.4f head %.4f E %.4f F %.4f"
+     && value "coat_f_rim" > 0.7
+     && value "coat_etot_mu25_r1"
+        > value "coat_ess_mu25_r1" +. 0.015
+     && value "coat_etot_mu25_r1" < 0.08
+     && value "coat_etot_head_r1" > 0.04
+     && value "coat_etot_head_r1" < 0.05
+     && value "coat_ms_lobe_r1" > 0.
+     && value "coat_ms_lobe_smooth" = 0.)
+    (Printf.sprintf
+       "rim %.4f base %.4f head %.4f E %.4f F %.4f \
+        Etot %.4f Ess %.4f EtotHead %.4f lobe %.4f"
        (value "coat_rough_albedo_rim")
        (value "coat_base_albedo_rim")
        (value "coat_rough_albedo_head")
-       (value "coat_e_rim_r1") (value "coat_f_rim"));
+       (value "coat_e_rim_r1") (value "coat_f_rim")
+       (value "coat_etot_mu25_r1")
+       (value "coat_ess_mu25_r1")
+       (value "coat_etot_head_r1")
+       (value "coat_ms_lobe_r1"));
   (* Base diffuse E attenuation (env.rt): rough
      white rim albedo recovered from the point-F
      sink (~0.26), passive head/rim, E << F *)
@@ -496,6 +509,7 @@ let () =
       "src/env.rt"; "src/env_glsl.rt";
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
+      "src/coat.rt";
       "probe.ml";
       "gpu_probe.ml" ]
   in

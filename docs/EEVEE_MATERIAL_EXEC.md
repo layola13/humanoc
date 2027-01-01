@@ -1261,3 +1261,61 @@ E=0.0123、白金属 rough1 head 远低于炉温 1。bob traced 仍
   仍嵌套近似。
 - 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
   （他线面）；真显卡未验（SwiftShader 软件 Vulkan）。
+
+## clearcoat masked split（E_total + ms 瓣，SwiftShader）
+
+上一节残余「clearcoat/sheen 层仍 E 形衰减、multiscatter
+瓣未落」本节攻 clearcoat（sheen 仍残余）。诊断：coat 是
+电介质 GGX 界面（F0=0.04、ceiling=1），却保留 E_ss 形
+衰减 (1-w·E_ss) 与单散射直射瓣，masked 份额 D 全计透射、
+从不反射。coat roughness 1、mu 0.25：E_ss=0.0343、
+D=0.403、sr=0.0465，每侧过透射 D·sr=0.0187
+（1-E_ss=0.9657 vs 真 T_total=0.9469），直射 coat 反照率
+只积分到 E_ss 而非 E_total=0.0531（1.55×）；正入射粗糙
+coat E_ss=0.0123、E_total=0.0446。bob traced 仍唯一
+验收；帧只进 `build/`，不进 preview/台账。GPL 不抄。
+
+- 形态（新 `coat.rt`，env.rt E+T+D 分解在 coat 界面
+  复用）：E_total=E_ss+D·sr、T_total=T_ss+D·st、和恰 1；
+  直射衰减 (1-w·E_total(NoL))(1-w·E_total(NoV))
+  （恒等 ((1-w)+w·T_total)/侧）；直射瓣加
+  clearcoat_ms_lobe=ggx_ms_brdf@coat roughness，积分
+  D(NoV)·sr；env 嵌套份额 w·E_total（下层因子
+  1-w·E_total 自动正确）。四面接通 bxdf/mirror CPU、
+  glsl/frame GLSL、ball/mirror/glsl/frame env 嵌套；
+  lut 旧 clearcoat_attenuation 双面删除防回潮。
+  smooth（D=0）、w=0 精确旧形。
+- 量化（2027-01-02 本机 SwiftShader 软件 Vulkan，非真
+  GPU；基线先复现 probe 全绿、coat rim 0.9771）：
+  E_total(0.25,1)=**0.0531** vs E_ss 0.0343、
+  E_total(1,1)=**0.0446**、ms 瓣 (0.25,0.25,1)=0.0041、
+  smooth 瓣恰 0；粗糙 coat 白底方向反照率 rim
+  0.9771→**0.9526**、head 0.9821→**0.9562**（如实
+  下降：旧值靠过透射补偿缺失的 coat/下层互反射，
+  见残余；base rim 0.9961 不变）；ball centre/edge
+  0.3485/0.2590 不变，welcome 五比值
+  0.903/1.131/1.072/0.899/0.960 不变（coat rough
+  0.1、D 小，未靠 gain 追），overshoot body/floor
+  disc 0.4642/0.2202 不变。
+- 验证：selftest main 129→**132**（coat +3：总量扫掠
+  +量级+smooth 旧形、衰减 w0/饱和/互易/旧形差+
+  瓣 Simpson 积分=E_total-E_ss、GLSL total 面在场+
+  旧 E 形函数不存在负向探针）；CPU probe 68 ok 全绿；
+  gpu_probe 81 ok 全绿（readback mean_err ≤0.5823、
+  bad 0，SPIR-V frag 10065→**10304**、frame
+  13888→**14117**、hdr 13804→**14033**，coat GLSL
+  本体成本，cap 内）；坏 ICD 直跑二进制在 CPU 阶段
+  超时（并发负载）、帧 mtime 不变，未冒称 BLOCKED。
+
+### 残余（loud 登记，不假修）
+
+- coat/下层互反射耦合未建模（下层回光在 coat 内表面
+  的半球平均反射含 TIR、远大于外部 sr，不拿 sr 冒充）：
+  粗糙 coat 白底反照率 0.953/0.956 低于炉温 1，
+  这是下一节候选；env 嵌套仍 share 形近似。
+- sheen 层仍 E 形衰减、其 multiscatter 瓣未落；
+  sr 是半球平均逸出假设，非 Heitz 随机游走。
+- 方向性 envAtlas/LTC/G-buffer SSS 仍 blocked
+  （他线面）；thin/stack 直射瓣仍精确形（ea96ab73
+  direct BTDF ms 已落）；真显卡未验（SwiftShader
+  软件 Vulkan）。
