@@ -438,3 +438,45 @@ shadow atlas）；其余同上（module execute
 GPU_BLOCKED、SSS object-id/depth 拒绝、temporal
 reprojection、froxel 3D 纹理形态、真 GPU 帧率
 未验）。scatter shadow atlas 一项 blocked 本轮解除。
+
+## froxel-glow bloom feed + core 收敛 + compose 复测（线5）
+
+resolve 导出 integrated in-scatter 图单独喂 bloom stage
+（scene/panel emissive 不进、不与 post/core bloom 双计）：
+soft-threshold bright pass thr 0.014/knee 0.007 + 五级
+ring-gather halo（半径 2..32px）+ centre bright-core
+项（soft excess 高于 core thr 0.032/knee 0.007、gain
+1.8 在 intensity 内、rational soft rolloff cap 0.012
+收敛 linear-core 过冲、ring intensity 2.2→2.35 部分
+恢复），HDR tonemap 前合成；CPU `bloom.rt` 单源常数 →
+GPU bloom stage（params 126 float，bloom 链 118..125，
+SPIR-V 10962w）。factorial legacy/lincut/rollonly/
+core-off/glow-off 在 probe（lincut 压 mean/coverage，
+已拒）。
+
+compose 复测（各线 overshoot 收敛后，头 72dcda9 起，
+SwiftShader 软件 Vulkan 非真 GPU、854×480，probe +
+gpu_probe 全绿复跑）：
+
+- welcome：occupied GPU=CPU=1,240,344 diff 0；meanT
+  0.924560/0.924561；glow 32.9406/32.9407；bright
+  43768、core 2460；halo mean_g GPU=CPU=0.002222、
+  max 0.090934/0.090932（legacy linear 0.112840、
+  pre-core 0.066007）、cover 38779/38777、halo
+  max_diff 4.11e-6、byte_delta 0.6947、changed
+  23701；glow-off byte_delta 0、changed 0。
+- car：occupied GPU=CPU=975,346 diff 0；meanT
+  0.547655/0.547654；beam 6.7378=CPU；bright 1232、
+  core 240；halo mean_g GPU=CPU=0.000098、max
+  0.094702=CPU（legacy 0.153921、pre-core
+  0.063918）、cover 1371=CPU、halo max_diff
+  8.2e-7、byte_delta 0.0779、changed 2245；
+  glow-off byte_delta 0、changed 0。
+- 小回归修复：gpu_probe halo max_diff 门 0.002 过松
+  （实测 ≤4.11e-6），收紧至 1e-5 作回归锁；本节
+  回填（此前 bloom/core 数字只在 README）。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt，只在 build/，不进 preview/台账；bob traced
+  唯一验收。残余同上：ring gather 非 mip pyramid、
+  light-probe/module-execute/temporal 大声 blocked、
+  真 GPU 帧率未验。

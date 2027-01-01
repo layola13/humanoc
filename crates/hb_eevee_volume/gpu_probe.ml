@@ -509,7 +509,7 @@ let () =
      && near (fv "gpu_bloom_halo_max_lum")
           (fv "cpu_bloom_halo_max_lum") 0.002
      && fv "gpu_bloom_mean_halo_g" < 0.002152 *. 1.3
-     && fv "gpu_bloom_halo_max_diff" <= 0.002
+     && fv "gpu_bloom_halo_max_diff" <= 0.00001
      && near (fv "gpu_bloom_mean_halo_g")
           (fv "cpu_bloom_mean_halo_g")
           (fv "cpu_bloom_mean_halo_g" *. 0.10 +. 1e-6)
@@ -534,7 +534,7 @@ let () =
      && near (cv "gpu_bloom_halo_max_lum")
           (cv "cpu_bloom_halo_max_lum") 0.002
      && cv "gpu_bloom_mean_halo_g" < 0.000086 *. 1.3
-     && cv "gpu_bloom_halo_max_diff" <= 0.002
+     && cv "gpu_bloom_halo_max_diff" <= 0.00001
      && near (cv "gpu_bloom_mean_halo_g")
           (cv "cpu_bloom_mean_halo_g")
           (cv "cpu_bloom_mean_halo_g" *. 0.10 +. 1e-6)
