@@ -1,0 +1,846 @@
+// playcanvas_hdr pc-render Vulkan face: draws every
+// scene part with the linked lit program on SwiftShader
+// (hb_gpu device bring-up, externs stay in hb_gpu::sys).
+// One pipeline, one descriptor pool, per-draw descriptor
+// sets + uniform/vertex buffers, scene textures uploaded
+// once via staging buffers, colour+depth attachments,
+// single submit, readback. No ICD/device is a loud
+// blocked error, never a bob fallback. GPU frames enter
+// no preview/gallery/ledger/verify.
+
+use hb_gpu::fog_depth::{DescriptorImageInfo, SamplerCreateInfo};
+use hb_gpu::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use hb_gpu::geometry::{
+    DescriptorBufferInfo, DescriptorPoolCreateInfo,
+    DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo,
+    WriteDescriptorSet,
+};
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::scene_setup::{
+    VertexInputAttributeDescription,
+    VertexInputBindingDescription,
+};
+use hb_gpu::spirv_lit_link::{LinkedKind, LitLinkPlan};
+use hb_gpu::sys::*;
+
+use crate::pc_render_handles::{
+    create_filled_buffer, create_image, Handles,
+};
+use crate::pc_render_scene::PcScene;
+use crate::{pack_uniforms, pack_vertices, sampler_choice, SceneValues};
+
+const VK_FILTER_LINEAR: u32 = 1;
+const VK_SAMPLER_ADDRESS_MODE_REPEAT: u32 = 0;
+const VK_COMPARE_OP_LESS_OR_EQUAL: u32 = 3;
+fn outcome_string(outcome: ProbeOutcome) -> String {
+    match outcome {
+        ProbeOutcome::Blocked(r) => format!("BLOCKED {}", r),
+        ProbeOutcome::Err(r) => r,
+        ProbeOutcome::Ok(_) => {
+            String::from("unexpected frame outcome")
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct DrawGpu {
+    pub vertex_buffer: VkHandle,
+    pub vertex_count: u32,
+    pub sets: Vec<VkHandle>,
+}
+
+pub fn draw_scene(
+    plan: &LitLinkPlan,
+    scene: &PcScene,
+    values: &SceneValues,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-pc-render-hdr\0") {
+            Ok(d) => d,
+            Err(outcome) => return Err(outcome_string(outcome)),
+        }
+    };
+    println!(
+        "phase device-up name={} type={} api={}.{}.{}",
+        dev.name,
+        dev.device_type,
+        (dev.api_version >> 22) & 0x3ff,
+        (dev.api_version >> 12) & 0x3ff,
+        dev.api_version & 0xfff
+    );
+    let mut h = Handles::new();
+    let result =
+        unsafe { draw_scene_inner(&dev, &mut h, plan, scene, values, width, height) };
+    unsafe {
+        // Readback buffer/memory are owned by h.buffers
+        // (create_filled_buffer registers them); the named
+        // fields are aliases for submit, not second owners.
+        h.readback = 0;
+        h.readback_memory = 0;
+        h.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(pixels) => Ok(pixels),
+        Err(outcome) => Err(outcome_string(outcome)),
+    }
+}
+
+unsafe fn draw_scene_inner(
+    dev: &FogDevice,
+    h: &mut Handles,
+    plan: &LitLinkPlan,
+    scene: &PcScene,
+    values: &SceneValues,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    // Pure packing first: unregistered member/attribute/
+    // sampler fails before any device object exists.
+    let mut packed: Vec<(
+        Vec<u8>,
+        u32,
+        Vec<(u32, u32, u32)>,
+        Vec<Vec<u8>>,
+        Vec<i32>,
+    )> = Vec::new();
+    let mut d = 0usize;
+    while d < scene.draws.len() {
+        let draw = &scene.draws[d];
+        let (vb, stride, slots) = match pack_vertices(plan, draw) {
+            Ok(v) => v,
+            Err(e) => return Err(ProbeOutcome::Err(e)),
+        };
+        let uniforms = match pack_uniforms(plan, draw, values) {
+            Ok(v) => v,
+            Err(e) => return Err(ProbeOutcome::Err(e)),
+        };
+        let choices = match sampler_choice(plan, draw) {
+            Ok(v) => v,
+            Err(e) => return Err(ProbeOutcome::Err(e)),
+        };
+        packed.push((vb, stride, slots, uniforms, choices));
+        d += 1;
+    }
+    let stride = packed[0].1;
+    let slots = packed[0].2.clone();
+
+    // Colour + depth attachments, readback.
+    let (image, memory, view) = create_image(
+        dev,
+        width,
+        height,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        "pc-render colour",
+    )?;
+    h.image = image;
+    h.image_memory = memory;
+    h.view = view;
+    let (depth, depth_memory, depth_view) = create_image(
+        dev,
+        width,
+        height,
+        VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH,
+        "pc-render depth",
+    )?;
+    h.depth = depth;
+    h.depth_memory = depth_memory;
+    h.depth_view = depth_view;
+    let readback_len = (width as usize) * (height as usize) * 4;
+    let readback_bytes = vec![0u8; readback_len];
+    h.readback = create_filled_buffer(
+        dev,
+        h,
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &readback_bytes[..],
+        "pc-render readback",
+    )?;
+    h.readback_memory = h.buffers[h.buffers.len() - 1].1;
+
+    // Sampler: linear + repeat (glTF default wrap), no mips
+    // (mip generation blocked, named in main header scope).
+    let sampler_info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: VK_FILTER_LINEAR,
+        min_filter: VK_FILTER_LINEAR,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let r = vkCreateSampler(
+        device,
+        &sampler_info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut h.sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(pc-render)", r));
+    }
+
+    // Scene textures + white/black/env-grey constants.
+    // Texture views indexed: scene textures first, then
+    // white, black, env grey-blue (constant env stand-in;
+    // true envAtlas sampling blocked, named).
+    let mut tex_views: Vec<VkHandle> = Vec::new();
+    // (staging, image, width, height, layers)
+    let mut uploads: Vec<(VkHandle, VkHandle, u32, u32, u32)> =
+        Vec::new();
+    let mut t = 0usize;
+    while t < scene.textures.len() {
+        let tex = &scene.textures[t];
+        let (img, mem, vw) = create_image(
+            dev,
+            tex.width,
+            tex.height,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+            VK_IMAGE_ASPECT_COLOR,
+            "pc-render texture",
+        )?;
+        h.textures.push((img, mem, vw));
+        let staging = create_filled_buffer(
+            dev,
+            h,
+            VK_BUFFER_USAGE_TRANSFER_SRC,
+            &tex.rgba[..],
+            "pc-render texture staging",
+        )?;
+        uploads.push((staging, img, tex.width, tex.height, 1));
+        tex_views.push(vw);
+        t += 1;
+    }
+    let constants: [([u8; 4], u32); 3] = [
+        ([255, 255, 255, 255], 1),
+        ([0, 0, 0, 255], 1),
+        // Env grey-blue: helipad sky average stand-in.
+        ([120, 140, 165, 255], 4),
+    ];
+    let mut c = 0usize;
+    while c < constants.len() {
+        let (rgba, size) = constants[c];
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut i = 0u32;
+        while i < size * size {
+            bytes.extend_from_slice(&rgba[..]);
+            i += 1;
+        }
+        let (img, mem, vw) = create_image(
+            dev,
+            size,
+            size,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+            VK_IMAGE_ASPECT_COLOR,
+            "pc-render constant texture",
+        )?;
+        h.textures.push((img, mem, vw));
+        let staging = create_filled_buffer(
+            dev,
+            h,
+            VK_BUFFER_USAGE_TRANSFER_SRC,
+            &bytes[..],
+            "pc-render constant staging",
+        )?;
+        uploads.push((staging, img, size, size, 1));
+        tex_views.push(vw);
+        c += 1;
+    }
+    // Skybox cube constant (scene_skybox samplerCube).
+    let cube_bytes = vec![120u8, 140, 165, 255];
+    let (cube_img, cube_mem, cube_view) =
+        crate::pc_render_handles::create_cube_image(
+            dev,
+            1,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+            "pc-render skybox cube",
+        )?;
+    h.textures.push((cube_img, cube_mem, cube_view));
+    let cube_staging = create_filled_buffer(
+        dev,
+        h,
+        VK_BUFFER_USAGE_TRANSFER_SRC,
+        &cube_bytes[..],
+        "pc-render skybox staging",
+    )?;
+    uploads.push((cube_staging, cube_img, 1, 1, 6));
+    let white_view = tex_views[scene.textures.len()];
+    let black_view = tex_views[scene.textures.len() + 1];
+    let env_view = tex_views[scene.textures.len() + 2];
+
+    // Descriptor layouts (per set) + one pool for all draws.
+    let mut max_set = 0u32;
+    let mut dd = 0usize;
+    while dd < plan.descriptors.len() {
+        if plan.descriptors[dd].set > max_set {
+            max_set = plan.descriptors[dd].set;
+        }
+        dd += 1;
+    }
+    let set_count = (max_set + 1) as usize;
+    let mut s = 0usize;
+    while s < set_count {
+        let mut bindings: Vec<DescriptorSetLayoutBinding> =
+            Vec::new();
+        let mut dd = 0usize;
+        while dd < plan.descriptors.len() {
+            let desc = &plan.descriptors[dd];
+            if desc.set as usize == s {
+                bindings.push(DescriptorSetLayoutBinding {
+                    binding: desc.binding,
+                    descriptor_type: match desc.kind {
+                        LinkedKind::UniformBuffer => {
+                            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                        }
+                        LinkedKind::CombinedSampler => {
+                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                        }
+                    },
+                    descriptor_count: 1,
+                    stage_flags: desc.stage_flags,
+                    p_immutable_samplers: std::ptr::null(),
+                });
+            }
+            dd += 1;
+        }
+        let layout_info = DescriptorSetLayoutCreateInfo {
+            s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            binding_count: bindings.len() as u32,
+            p_bindings: if bindings.is_empty() {
+                std::ptr::null()
+            } else {
+                bindings.as_ptr()
+            },
+        };
+        let mut layout: VkHandle = 0;
+        let r = vkCreateDescriptorSetLayout(
+            device,
+            &layout_info as *const DescriptorSetLayoutCreateInfo
+                as *const u8,
+            std::ptr::null(),
+            &mut layout,
+        );
+        if r != VK_SUCCESS {
+            return Err(err_at(
+                "vkCreateDescriptorSetLayout(pc-render)",
+                r,
+            ));
+        }
+        h.descriptor_layouts.push(layout);
+        s += 1;
+    }
+    let draw_count = scene.draws.len() as u32;
+    let pool_sizes = [
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: draw_count
+                * (plan.descriptors.len() as u32),
+        },
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: draw_count
+                * (plan.descriptors.len() as u32),
+        },
+    ];
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: draw_count * (set_count as u32),
+        pool_size_count: 2,
+        p_pool_sizes: pool_sizes.as_ptr(),
+    };
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut h.descriptor_pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorPool(pc-render)", r));
+    }
+
+    // Per-draw buffers + descriptor sets.
+    let mut draw_gpus: Vec<DrawGpu> = Vec::new();
+    let mut d = 0usize;
+    while d < scene.draws.len() {
+        let (vb, _, _, uniforms, choices) = &packed[d];
+        let vertex_buffer = create_filled_buffer(
+            dev,
+            h,
+            VK_BUFFER_USAGE_VERTEX_BUFFER,
+            &vb[..],
+            "pc-render vertex buffer",
+        )?;
+        let mut sets: Vec<VkHandle> = vec![0; set_count];
+        let alloc_info = DescriptorSetAllocateInfo {
+            s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            descriptor_pool: h.descriptor_pool,
+            descriptor_set_count: set_count as u32,
+            p_set_layouts: h.descriptor_layouts.as_ptr(),
+        };
+        let r = vkAllocateDescriptorSets(
+            device,
+            &alloc_info as *const DescriptorSetAllocateInfo
+                as *const u8,
+            sets.as_mut_ptr(),
+        );
+        if r != VK_SUCCESS {
+            return Err(err_at(
+                "vkAllocateDescriptorSets(pc-render)",
+                r,
+            ));
+        }
+        let mut image_infos: Vec<DescriptorImageInfo> = Vec::new();
+        let mut buffer_infos: Vec<DescriptorBufferInfo> = Vec::new();
+        let mut dd = 0usize;
+        while dd < plan.descriptors.len() {
+            let desc = &plan.descriptors[dd];
+            match desc.kind {
+                LinkedKind::UniformBuffer => {
+                    let buffer = create_filled_buffer(
+                        dev,
+                        h,
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+                        &uniforms[dd][..],
+                        "pc-render uniform buffer",
+                    )?;
+                    buffer_infos.push(DescriptorBufferInfo {
+                        buffer,
+                        offset: 0,
+                        range: desc.block_size as u64,
+                    });
+                    image_infos.push(DescriptorImageInfo {
+                        sampler: 0,
+                        image_view: 0,
+                        image_layout: 0,
+                    });
+                }
+                LinkedKind::CombinedSampler => {
+                    let choice = choices[dd];
+                    let view = if choice >= 0 {
+                        tex_views[choice as usize]
+                    } else if choice == -1 {
+                        white_view
+                    } else if choice == -2 {
+                        black_view
+                    } else if choice == -4 {
+                        cube_view
+                    } else {
+                        env_view
+                    };
+                    buffer_infos.push(DescriptorBufferInfo {
+                        buffer: 0,
+                        offset: 0,
+                        range: 0,
+                    });
+                    image_infos.push(DescriptorImageInfo {
+                        sampler: h.sampler,
+                        image_view: view,
+                        image_layout:
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    });
+                }
+            }
+            dd += 1;
+        }
+        let mut writes: Vec<WriteDescriptorSet> = Vec::new();
+        let mut dd = 0usize;
+        while dd < plan.descriptors.len() {
+            let desc = &plan.descriptors[dd];
+            writes.push(WriteDescriptorSet {
+                s_type: ST_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: sets[desc.set as usize],
+                dst_binding: desc.binding,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: match desc.kind {
+                    LinkedKind::UniformBuffer => {
+                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                    }
+                    LinkedKind::CombinedSampler => {
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                    }
+                },
+                p_image_info: if desc.kind
+                    == LinkedKind::CombinedSampler
+                {
+                    &image_infos[dd] as *const DescriptorImageInfo
+                        as *const u8
+                } else {
+                    std::ptr::null()
+                },
+                p_buffer_info: if desc.kind
+                    == LinkedKind::UniformBuffer
+                {
+                    &buffer_infos[dd]
+                } else {
+                    std::ptr::null()
+                },
+                p_texel_buffer_view: std::ptr::null(),
+            });
+            dd += 1;
+        }
+        vkUpdateDescriptorSets(
+            device,
+            writes.len() as u32,
+            writes.as_ptr() as *const WriteDescriptorSet
+                as *const u8,
+            0,
+            std::ptr::null(),
+        );
+        draw_gpus.push(DrawGpu {
+            vertex_buffer,
+            vertex_count: scene.draws[d].vertex_count,
+            sets,
+        });
+        d += 1;
+    }
+    println!(
+        "phase uploaded textures={} draws={} buffers={}",
+        uploads.len(),
+        draw_gpus.len(),
+        h.buffers.len()
+    );
+
+    // Render pass colour+depth, framebuffer, pipeline.
+    let attachments = [
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_R8G8B8A8_UNORM,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        },
+        AttachmentDescription {
+            flags: 0,
+            format: VK_FORMAT_D32_SFLOAT,
+            samples: VK_SAMPLE_COUNT_1,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout:
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        },
+    ];
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let depth_ref = AttachmentReference {
+        attachment: 1,
+        layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: &depth_ref,
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependency = SubpassDependency {
+        src_subpass: VK_SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS,
+        src_access_mask: 0,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE
+            | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE,
+        dependency_flags: 0,
+    };
+    let pass_info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 2,
+        p_attachments: attachments.as_ptr(),
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 1,
+        p_dependencies: &dependency,
+    };
+    let r = vkCreateRenderPass(
+        device,
+        &pass_info,
+        std::ptr::null(),
+        &mut h.render_pass,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(pc-render)", r));
+    }
+    let fb_attachments = [h.view, h.depth_view];
+    let fb_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass: h.render_pass,
+        attachment_count: 2,
+        p_attachments: fb_attachments.as_ptr(),
+        width,
+        height,
+        layers: 1,
+    };
+    let r = vkCreateFramebuffer(
+        device,
+        &fb_info,
+        std::ptr::null(),
+        &mut h.framebuffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(pc-render)", r));
+    }
+    h.vertex_module = create_shader_module(
+        device,
+        &plan.vertex_words[..],
+        "vkCreateShaderModule(pc-render vertex)",
+    )?;
+    h.fragment_module = create_shader_module(
+        device,
+        &plan.fragment_words[..],
+        "vkCreateShaderModule(pc-render fragment)",
+    )?;
+    let layout_info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: h.descriptor_layouts.len() as u32,
+        p_set_layouts: h.descriptor_layouts.as_ptr(),
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let r = vkCreatePipelineLayout(
+        device,
+        &layout_info,
+        std::ptr::null(),
+        &mut h.pipeline_layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreatePipelineLayout(pc-render)", r));
+    }
+    let entry_name = b"main\0";
+    let stages = [
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_VERTEX,
+            module: h.vertex_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+        PipelineShaderStageCreateInfo {
+            s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_FRAGMENT,
+            module: h.fragment_module,
+            p_name: entry_name.as_ptr(),
+            p_specialization_info: std::ptr::null(),
+        },
+    ];
+    let binding_desc = [VertexInputBindingDescription {
+        binding: 0,
+        stride,
+        input_rate: 0,
+    }];
+    let mut attribute_descs: Vec<VertexInputAttributeDescription> =
+        Vec::new();
+    let mut a = 0usize;
+    while a < slots.len() {
+        attribute_descs.push(VertexInputAttributeDescription {
+            location: slots[a].0,
+            binding: 0,
+            format: slots[a].1,
+            offset: slots[a].2,
+        });
+        a += 1;
+    }
+    let vertex_input = PipelineVertexInputStateCreateInfo {
+        s_type: ST_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        vertex_binding_description_count: 1,
+        p_vertex_binding_descriptions: binding_desc.as_ptr()
+            as *const u8,
+        vertex_attribute_description_count:
+            attribute_descs.len() as u32,
+        p_vertex_attribute_descriptions: attribute_descs.as_ptr()
+            as *const u8,
+    };
+    let input_assembly = PipelineInputAssemblyStateCreateInfo {
+        s_type: ST_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        primitive_restart_enable: 0,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = Rect2D {
+        offset: Offset2D { x: 0, y: 0 },
+        extent: Extent2D { width, height },
+    };
+    let viewport_state = PipelineViewportStateCreateInfo {
+        s_type: ST_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        viewport_count: 1,
+        p_viewports: &viewport,
+        scissor_count: 1,
+        p_scissors: &scissor,
+    };
+    let rasterization = PipelineRasterizationStateCreateInfo {
+        s_type: ST_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_clamp_enable: 0,
+        rasterizer_discard_enable: 0,
+        polygon_mode: VK_POLYGON_MODE_FILL,
+        cull_mode: VK_CULL_MODE_NONE,
+        front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        depth_bias_enable: 0,
+        depth_bias_constant_factor: 0.0,
+        depth_bias_clamp: 0.0,
+        depth_bias_slope_factor: 0.0,
+        line_width: 1.0,
+    };
+    let multisample = PipelineMultisampleStateCreateInfo {
+        s_type: ST_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        rasterization_samples: VK_SAMPLE_COUNT_1,
+        sample_shading_enable: 0,
+        min_sample_shading: 0.0,
+        p_sample_mask: std::ptr::null(),
+        alpha_to_coverage_enable: 0,
+        alpha_to_one_enable: 0,
+    };
+    let stencil_off = StencilOpState {
+        fail_op: 0,
+        pass_op: 0,
+        depth_fail_op: 0,
+        compare_op: 0,
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    };
+    let depth_stencil = PipelineDepthStencilStateCreateInfo {
+        s_type: ST_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        depth_test_enable: 1,
+        depth_write_enable: 1,
+        depth_compare_op: VK_COMPARE_OP_LESS_OR_EQUAL,
+        depth_bounds_test_enable: 0,
+        stencil_test_enable: 0,
+        front: stencil_off,
+        back: stencil_off,
+        min_depth_bounds: 0.0,
+        max_depth_bounds: 1.0,
+    };
+    let blend_attachment = PipelineColorBlendAttachmentState {
+        blend_enable: 0,
+        src_color_blend_factor: 0,
+        dst_color_blend_factor: 0,
+        color_blend_op: 0,
+        src_alpha_blend_factor: 0,
+        dst_alpha_blend_factor: 0,
+        alpha_blend_op: 0,
+        color_write_mask: VK_COLOR_COMPONENT_ALL,
+    };
+    let color_blend = PipelineColorBlendStateCreateInfo {
+        s_type: ST_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        logic_op_enable: 0,
+        logic_op: 0,
+        attachment_count: 1,
+        p_attachments: &blend_attachment,
+        blend_constants: [0.0; 4],
+    };
+    let pipeline_info = GraphicsPipelineCreateInfo {
+        s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage_count: 2,
+        p_stages: stages.as_ptr(),
+        p_vertex_input_state: &vertex_input,
+        p_input_assembly_state: &input_assembly,
+        p_tessellation_state: std::ptr::null(),
+        p_viewport_state: &viewport_state,
+        p_rasterization_state: &rasterization,
+        p_multisample_state: &multisample,
+        p_depth_stencil_state: &depth_stencil,
+        p_color_blend_state: &color_blend,
+        p_dynamic_state: std::ptr::null(),
+        layout: h.pipeline_layout,
+        render_pass: h.render_pass,
+        subpass: 0,
+        base_pipeline_handle: 0,
+        base_pipeline_index: -1,
+    };
+    let r = vkCreateGraphicsPipelines(
+        device,
+        0,
+        1,
+        &pipeline_info,
+        std::ptr::null(),
+        &mut h.pipeline,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at(
+            "vkCreateGraphicsPipelines(pc-render)",
+            r,
+        ));
+    }
+    crate::pc_render_submit::submit(dev, h, width, height, &uploads[..], &draw_gpus[..])
+}
+
