@@ -620,6 +620,19 @@ let () =
        (value "pcss_audit_cap_max") (value "pcss_audit_cap_jump")
        (value "pcss_audit_cap2_mae") (value "pcss_audit_cap2_max")
        (value "pcss_audit_cap2_jump"));
+  (* Resolve trilinear vs nearest-column oracle:
+     linear field exact under trilinear, quantised
+     under the old nearest tile column. *)
+  check "resolve trilinear linear-field oracle"
+    (value "trilinear_audit_mae_trilinear" < 1e-6
+     && value "trilinear_audit_jump_trilinear" < 0.002
+     && value "trilinear_audit_mae_nearest" > 0.005
+     && value "trilinear_audit_jump_nearest" > 0.02)
+    (Printf.sprintf "mae near %.6f tri %.6f jump near %.4f tri %.4f"
+       (value "trilinear_audit_mae_nearest")
+       (value "trilinear_audit_mae_trilinear")
+       (value "trilinear_audit_jump_nearest")
+       (value "trilinear_audit_jump_trilinear"));
   (* SSS entry shadow coupling: car body sits outside
      both headlight shadow frustums (visibility exactly
      1, frame unchanged), welcome light-facing entry is
@@ -652,7 +665,7 @@ let () =
       "src/module.rt"; "src/probe.rt"; "src/selftest.rt";
       "src/composite.rt"; "src/selftest_composite.rt";
       "src/selftest_car_sss.rt"; "src/shadow_map.rt";
-      "src/selftest_shadow.rt";
+      "src/selftest_shadow.rt"; "src/selftest_resolve.rt";
       "src/exec.rt"; "src/sss_kernel.rt"; "src/scene.rt";
       "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";

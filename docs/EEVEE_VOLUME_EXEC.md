@@ -1255,3 +1255,76 @@ SSS cone 入射未耦合；SH 只到 L2、探针烘焙自解析
 GPU_BLOCKED、temporal reprojection、froxel 3D
 纹理形态、真 GPU 帧率未验）。penumbra cap 4
 截断一项残余本轮解除（cap 8 截断登记为新残余）。
+
+## Resolve 三线性采样（线5，本轮）
+
+攻 resolve 采样形态缺陷：集成 froxel 网格只在 Z 向
+线性插值，XY 取最近 tile 列（px/tile），scatter/
+transmittance 在每个 4px tile 内分片常数。基线先
+复现（同树 probe 全绿）：selftest 223、welcome
+occupied 1,240,344 meanT 0.924561 glow 32.6837
+bloom bright 45807/cover 40321、car occupied
+975,346 meanT 0.547654 beam 6.9339 bloom 1232。
+全帧相邻像素亮度跳变实测（build/ 帧）：x 向 tile
+边界均值 welcome 0.5406 vs tile 内部 0.3356
+（1.61x）、car 0.3242 vs 0.1383（2.34x）；y 向
+welcome 0.2910/0.2809、car 0.2962/0.2181——边界
+系统性更陡，场景边缘解释不了（边缘在边界/内部
+同分布），是采样形态缺陷非增益。
+
+**形态**：3D 线性过滤三线性采样
+`integration::sample_integrated_trilinear`——XY 在
+froxel 列中心间双线性（像素中心映射
+((px+0.5)/width)*tex_x-0.5，fy 自底行同式）、Z
+沿用 slice 中心线性、边缘 clamp（clamped texture
+形态）；中心处与旧形逐位一致、线性场精确。
+CPU scene/exec 两 resolve 面 + GLSL resolve +
+手发 SPIR-V gpu_kernels resolve（8 tap host 展开）
+三面同步。Eevee GPL 一行不抄。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报
+帧率，854x480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- 线性场 oracle（`trilinear_linear_audit`，场对
+  (cx,cy,z) 恰线性、子列步进扫描）：mae 最近列
+  0.014255 → 三线性 <1e-6（打印 0.000000）、
+  相邻跳变 0.0300 → 0.0015（=斜率x步长）。
+  selftest 223→**226**（+3 selftest_resolve：
+  oracle 门、中心逐位/边缘 clamp/空与错形网格
+  dummy、GLSL 三线性存在 + 最近列形缺席负向
+  探针）；probe 全绿、gpu_probe **72 ok**。
+- 帧 GPU=CPU（重分布非增益，如实登记）：welcome
+  occupied/meanT 逐位不变（1,240,344/0.924561），
+  mean RGB (0.247400,0.230946,0.204115)→
+  (0.247386,0.230938,0.204112)，glow gpu 32.6834
+  cpu 32.6835（基线 32.6837），scatter max lum
+  0.045447→0.044517（峰被正确摊开），bloom
+  bright 45807→45702/cover 40321→40286；car
+  occupied/meanT 不变，mean RGB
+  (0.043250,0.018023,0.020880)→(0.043252,0.018025,
+  0.020882) GPU=CPU，beam 6.9339→6.9312 双侧
+  一致，bloom bright 1232→1224/cover 1371→1306。
+  resolve SPIR-V 120837→122064w（8 tap 展开成本）。
+- tile 边界跳变复测：x 边界 welcome
+  0.5406→0.4865（内部 0.3356→0.3533，比
+  1.61→1.38）、car 0.3242→0.2491（内部
+  0.1383→0.1617，比 2.34→1.54）；y 边界 welcome
+  0.2910→0.2105、car 0.2962→0.1806（均已低于
+  内部均值）。x 比仍 >1 登记（竖直场景边缘 +
+  froxel 分辨率本身，非采样阶跃）。
+- 负向探针：bad ICD → BLOCKED exit 3、帧 mtime
+  不变、无假帧不回退 CPU；空/错形网格 dummy
+  （scatter 0/T 1）自测门。
+
+残余（大声登记，不假修）：froxel XY 分辨率本身
+（tile 4）仍限 shaft 锐度，三线性只去阶跃不增
+分辨率；penumbra cap 8 截断（cap2 oracle mae
+0.1206）、car tap 量化跳变 0.236、atlas analytic
+occluder 代理非真 GLB 深度、SSS cone 入射未
+耦合、SH 只到 L2 解析代理烘焙；其余同上
+（module execute GPU_BLOCKED、temporal
+reprojection、froxel 3D 纹理形态、真 GPU 帧率
+未验）。resolve 最近列采样一项残余本轮解除。

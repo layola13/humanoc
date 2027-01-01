@@ -148,6 +148,153 @@ pub fn sample_integrated(column: &Vec<IntegratedSlice>, t: f32) -> IntegratedSli
     }
 }
 
+/// Trilinear sample of the integrated froxel grid
+/// (layout (cy*tex_x+cx)*tex_z+z, the CPU/GPU shared
+/// buffer order): fx/fy are continuous froxel-centre
+/// coordinates (integer = column centre, caller maps
+/// pixel centre ((px+0.5)/width)*tex_x-0.5, fy from
+/// the bottom row likewise), t the normalized depth
+/// of sample_integrated. This is the 3D-texture linear
+/// filter resolve must use: the old nearest-column
+/// form (px/tile) made scatter/transmittance piecewise
+/// constant over each tile, so adjacent-pixel jumps at
+/// tile boundaries measured 1.6x (welcome) / 2.3x (car)
+/// the tile-interior mean on the full frames -- a
+/// block step no scene edge explains. Exact on fields
+/// linear in (cx, cy, z) between centres, exact at
+/// centres (old form), edge-clamped like a clamped
+/// texture. GPU resolve mirrors this (gpu_kernels
+/// SPIR-V + gpu_plan GLSL, 8 taps). Empty/mismatched
+/// grid is the dummy result, never a panic.
+pub fn sample_integrated_trilinear(
+    grid: &Vec<IntegratedSlice>,
+    tex: [u32; 3],
+    fx: f32,
+    fy: f32,
+    t: f32,
+) -> IntegratedSlice {
+    let dummy = IntegratedSlice {
+        scatter: [0.0, 0.0, 0.0],
+        transmittance: [1.0, 1.0, 1.0],
+    };
+    if tex[0] == 0 || tex[1] == 0 || tex[2] == 0
+        || grid.len()
+            != (tex[0] * tex[1] * tex[2]) as usize
+        || !fx.is_finite() || !fy.is_finite() || !t.is_finite()
+    {
+        return dummy;
+    }
+    let cx = fx.max(0.0).min(tex[0] as f32 - 1.0);
+    let cy = fy.max(0.0).min(tex[1] as f32 - 1.0);
+    let x0 = cx as usize;
+    let y0 = cy as usize;
+    let x1 = (x0 + 1).min(tex[0] as usize - 1);
+    let y1 = (y0 + 1).min(tex[1] as usize - 1);
+    let ax = cx - x0 as f32;
+    let ay = cy - y0 as f32;
+    let nz = tex[2] as f32;
+    let cz = (t * nz - 0.5).max(0.0).min(nz - 1.0);
+    let z0 = cz as usize;
+    let z1 = (z0 + 1).min(tex[2] as usize - 1);
+    let az = cz - z0 as f32;
+    let mut scatter = [0.0f32; 3];
+    let mut trans = [0.0f32; 3];
+    let mut jy = 0usize;
+    while jy < 2 {
+        let wy = if jy == 0 { 1.0 - ay } else { ay };
+        let yy = if jy == 0 { y0 } else { y1 };
+        let mut jx = 0usize;
+        while jx < 2 {
+            let wx = if jx == 0 { 1.0 - ax } else { ax };
+            let xx = if jx == 0 { x0 } else { x1 };
+            let base = (yy * tex[0] as usize + xx)
+                * tex[2] as usize;
+            let mut jz = 0usize;
+            while jz < 2 {
+                let wz = if jz == 0 { 1.0 - az } else { az };
+                let zz = if jz == 0 { z0 } else { z1 };
+                let w = wx * wy * wz;
+                let s = grid[base + zz];
+                let mut c = 0usize;
+                while c < 3 {
+                    scatter[c] += w * s.scatter[c];
+                    trans[c] += w * s.transmittance[c];
+                    c += 1;
+                }
+                jz += 1;
+            }
+            jx += 1;
+        }
+        jy += 1;
+    }
+    IntegratedSlice {
+        scatter,
+        transmittance: trans,
+    }
+}
+
+/// Linear-field oracle for the resolve filter: grid
+/// scatter/transmittance exactly linear in (cx, cy, z),
+/// scanned at sub-column steps between centres. The
+/// trilinear form reproduces the field (mae ~0, jump =
+/// slope*step); the old nearest-column form quantises
+/// it (mae ~ slope/4, jump = full slope at tile
+/// boundaries). Returns [mae_nearest, mae_trilinear,
+/// jump_nearest, jump_trilinear] on scatter[0].
+pub fn trilinear_linear_audit() -> [f32; 4] {
+    let tex = [8u32, 6, 4];
+    let field = |cx: f32, cy: f32, z: f32| {
+        0.10 + 0.03 * cx + 0.05 * cy + 0.02 * z
+    };
+    let mut grid: Vec<IntegratedSlice> = Vec::new();
+    let mut cy = 0u32;
+    while cy < tex[1] {
+        let mut cx = 0u32;
+        while cx < tex[0] {
+            let mut z = 0u32;
+            while z < tex[2] {
+                let v = field(cx as f32, cy as f32, z as f32);
+                grid.push(IntegratedSlice {
+                    scatter: [v, v, v],
+                    transmittance: [1.0 - v, 1.0 - v, 1.0 - v],
+                });
+                z += 1;
+            }
+            cx += 1;
+        }
+        cy += 1;
+    }
+    // t = 0.5 -> cz = 1.5, fy = 2.3 fixed, fx scan.
+    let mut mae_n = 0.0f32;
+    let mut mae_t = 0.0f32;
+    let mut jump_n = 0.0f32;
+    let mut jump_t = 0.0f32;
+    let mut prev_n = -1.0f32;
+    let mut prev_t = -1.0f32;
+    let mut k = 0i32;
+    while k <= 140 {
+        let fx = k as f32 * 0.05;
+        let want = field(fx, 2.3, 1.5);
+        let tri = sample_integrated_trilinear(
+            &grid, tex, fx, 2.3, 0.5,
+        )
+        .scatter[0];
+        // Old form: nearest column, z-linear only.
+        let ncx = (fx + 0.5).floor().max(0.0).min(7.0);
+        let near = field(ncx, 2.0, 1.5);
+        mae_n += (near - want).abs();
+        mae_t += (tri - want).abs();
+        if prev_n >= 0.0 {
+            jump_n = jump_n.max((near - prev_n).abs());
+            jump_t = jump_t.max((tri - prev_t).abs());
+        }
+        prev_n = near;
+        prev_t = tri;
+        k += 1;
+    }
+    [mae_n / 141.0, mae_t / 141.0, jump_n, jump_t]
+}
+
 /// Full-screen resolve blend for one pixel.
 pub fn resolve_pixel(scene_color: [f32; 3], integrated: IntegratedSlice) -> [f32; 3] {
     add3(
