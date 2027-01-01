@@ -1,12 +1,10 @@
 // Welcome scene wiring execution (eevee line 4):
-// env probe (GGX convolve) + planar floor reflection
-// on the true GLB welcome scene, params parsed from
-// the .humanoc (loud on missing field), own GLSL via
-// hb_pc_spirv on Vulkan (SwiftShader). Planar capture
-// = 17 non-reflector parts, mirrored camera; main =
-// 18 parts, planar x env factorial. Clip t=0;
-// hop/squash/blink loud blocked. Bob traced sole
-// acceptance; evidence build/ only, never preview.
+// env probe (GGX convolve, box-projection parallax)
+// + planar floor reflection on the true GLB welcome
+// scene, own GLSL via hb_pc_spirv on Vulkan
+// (SwiftShader). Planar x env factorial + blur /
+// parallax A/B twins. Bob traced sole acceptance;
+// evidence build/ only, never preview.
 
 use hb_eevee_probe::mirror::ppm_bytes;
 use hb_eevee_probe::planar_blur::{
@@ -32,7 +30,9 @@ use crate::welcome_chain::{
     ATLAS_EXTENT, WELCOME_H, WELCOME_W,
 };
 use crate::welcome_bloom::{run_bloom, BloomInput};
-use crate::welcome_core::{run_core, strip_evidence};
+use crate::welcome_core::{
+    run_core, run_parallax, strip_evidence,
+};
 use crate::welcome_cube::capture_scene_atlas;
 use crate::welcome_scene::{
     fail, load_welcome_scene, WelcomeFail, WelcomeScene,
@@ -149,6 +149,8 @@ pub struct WelcomeStats {
     pub bloom_core_peak: f64,
     pub bloom_core_bright_px: usize,
     pub bloom_core_floor_mean: f64,
+    pub parallax_delta_mean: f64, pub parallax_abs_mean: f64,
+    pub parallax_px: usize,
     pub checks: usize,
 }
 
@@ -454,7 +456,7 @@ unsafe fn run_chain(
     let capture_frag = |env_on: bool| {
         welcome_shaders::raster_fragment_glsl(
             params, mirror_cam, aspect, env_on, false, false,
-            true, 1.0, 1.0,
+            true, 1.0, 1.0, true,
         )
     };
     let gpu_capture = run_raster_frame(
@@ -557,33 +559,26 @@ unsafe fn run_chain(
     stats.checks += 1;
 
     // ---- composite main frames: full 2x2 factorial ----
-    // All 18 GLB parts rasterised; floor fragment
-    // samples the planar capture RT. composite
-    // (planar+env) / planar off / env off / both off
-    // baseline. Env-off variants sample the env-off
-    // capture twin, so no env light leaks through the
-    // mirror into a control frame.
-    // Each variant gets its own HDR image (bloom
-    // round): the bloom extract/composite passes
-    // sample the scene frames on GPU, so they must
-    // stay alive side by side, not overwrite one RT.
+    // Env-off variants sample the env-off capture
+    // twin (no env leak through the mirror). Each
+    // variant keeps its own HDR image for bloom.
     let mut variant_views: Vec<VkHandle> = Vec::new();
-    // blur_scale: 1 = scene-roughness mip blur (the
-    // composite frame), 0 = previous sharp lod-0 mirror
-    // A/B control, 2.5 = rough sweep proof. Only the
-    // floor planar lod changes between blur variants.
+    // blur_scale 1/0/2.5 = blur/sharp/rough twins;
+    // parallax_on false = raw-direction A/B twin.
     let variants = [
-        ("welcome-composite", true, true, 1.0),
-        ("welcome-main-planar-off", false, true, 1.0),
-        ("welcome-main-env-off", true, false, 1.0),
-        ("welcome-main-both-off", false, false, 1.0),
-        ("welcome-main-sharp", true, true, 0.0),
-        ("welcome-main-blur-rough", true, true, 2.5),
+        ("welcome-composite", true, true, 1.0, true),
+        ("welcome-main-planar-off", false, true, 1.0, true),
+        ("welcome-main-env-off", true, false, 1.0, true),
+        ("welcome-main-both-off", false, false, 1.0, true),
+        ("welcome-main-sharp", true, true, 0.0, true),
+        ("welcome-main-blur-rough", true, true, 2.5, true),
+        ("welcome-main-parallax-off", true, true, 1.0, false),
     ];
     let mut frames: Vec<Vec<Vec3>> = Vec::new();
     let mut vi = 0usize;
     while vi < variants.len() {
-        let (name, reflect_on, env_on, blur_scale) = variants[vi];
+        let (name, reflect_on, env_on, blur_scale, parallax_on) =
+            variants[vi];
         let cap_view =
             if env_on { capture_view } else { capture_noenv_view };
         let main_img = create_hdr_image(
@@ -604,7 +599,7 @@ unsafe fn run_chain(
             .as_str(),
             welcome_shaders::raster_fragment_glsl(
                 params, params.cam, aspect, env_on, reflect_on,
-                true, false, main_scale, blur_scale,
+                true, false, main_scale, blur_scale, parallax_on,
             )
             .as_str(),
             &[scene_atlas_view, cap_view], main_image, main_view,
@@ -618,6 +613,7 @@ unsafe fn run_chain(
     let both_off = &frames[3];
     let sharp = &frames[4];
     let rough_blur = &frames[5];
+    let parallax_off = &frames[6];
     let mean_lum = |px: &[Vec3]| {
         let mut s = 0.0;
         let mut i = 0usize;
@@ -876,6 +872,9 @@ unsafe fn run_chain(
         on, planar_off, env_off, sharp, rough_blur,
         &floor_mask, stats,
     )?;
+    // ---- single-probe parallax A/B (parallax round) ----
+    let parallax_diff =
+        run_parallax(on, parallax_off, stats)?;
 
     // ---- reflection bloom (bloom+reflect round) ----
     // Extract (generic + reflection term) -> pyramid
@@ -950,14 +949,8 @@ unsafe fn run_chain(
         ));
         i += 1;
     }
-    // Full 2x2 planar/env factorial byte frames:
-    // on / planar-off / env-off / both-off (env-off
-    // evidence added in the compose retest round --
-    // before that only its mean lum was recorded, so
-    // the env byte contribution and the factorial
-    // interaction could not be recomputed from the
-    // evidence frames).
-    let frames_out: [(&str, &Vec<Vec3>); 13] = [
+    // Factorial + A/B byte evidence frames.
+    let frames_out: [(&str, &Vec<Vec3>); 15] = [
         ("eevee-probe-welcome.ppm", on),
         ("eevee-probe-welcome-off.ppm", planar_off),
         ("eevee-probe-welcome-env-off.ppm", env_off),
@@ -974,6 +967,8 @@ unsafe fn run_chain(
         ("eevee-probe-welcome-sharp.ppm", sharp),
         ("eevee-probe-welcome-blur-rough.ppm", rough_blur),
         ("eevee-probe-welcome-blur-diff.ppm", &blur_diff),
+        ("eevee-probe-welcome-parallax-off.ppm", parallax_off),
+        ("eevee-probe-welcome-parallax-diff.ppm", &parallax_diff),
     ];
     let mut evidence: Vec<(String, Vec<u8>)> = Vec::new();
     i = 0;

@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 110 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 114 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -284,6 +284,37 @@ planar coverage/Smith lobe/GGX mip kernel).
   coverage brighter/narrower than bob's diffuse
   teal lobe + evidence tonemap; single-probe no
   parallax, SH/select/volume bake loud blocked.
+  Parallax/zone round: single-probe box-projection
+  parallax correction really executed (cubemap.rt
+  CPU reference + GLSL single source, studio box
+  [-3.4,-2.6,0]..[3.4,2.6,2.6], floor+body env
+  specular re-aimed probe->box hit; parallax-off
+  A/B twin delta abs mean 0.000185 / 5788 px,
+  gate trips if correction dies). Zone excess
+  root: emitter surfaces (softbox panels, logo,
+  sparkles) were diffuse-lit on top of emissive
+  (env-diffuse self-feedback through the scene
+  atlas, panel radiance ~15% over emissive,
+  desaturated) and borrowed body clearcoat;
+  now emissive + env specular only
+  (PANEL_DIFFUSE_WEIGHT=0 pinned), clearcoat
+  body-only, minor-axis lobe widened (aniso relief
+  0.5->0.25, preserve 0.85->0.5; zone-neutral
+  redistribution, refl peak 0.588->0.552, gradient
+  blur halved; stretch cap 2 measured worse,
+  rejected). Measured (SwiftShader 854x480):
+  reflect+bloom zone 42.61 -> 42.09 vs bob 39.59
+  (excess 3.02 -> 2.50, -17%), on 41.43,
+  planar +14.03, env +2.81, interaction +2.01,
+  p999 gap +42.3, reflection plainly visible,
+  planar-off none. Negative probes: panel diffuse
+  weight 0.5 trips selftest, bad ICD exit 3.
+  Residual +2.50: corner/foreground diffuse +
+  env fallback and evidence-tonemap shadow lift
+  (both-off corner byte 22.6 vs bob 12.2), streak
+  still narrower/whiter than bob diffuse teal
+  lobe; multi-probe select/influence, SH/volume
+  bake loud blocked.
 
 ## Loud blocked / residuals
 
@@ -293,7 +324,8 @@ planar coverage/Smith lobe/GGX mip kernel).
   atlas composition, volume/surfel bake passes
   (LightEval/RayBuild/LightPropagate/IrradianceCapture/
   IrradianceOffset/Bounds), viewport display passes,
-  parallax/influence selection in the GPU sample.
+  multi-probe parallax/influence selection in the
+  GPU sample (single-probe box projection landed).
   `*_gpu_blocked()` returns a loud error for those
   faces. Bob traced remains the acceptance truth; no
   probe frame enters preview/similarity/verify.

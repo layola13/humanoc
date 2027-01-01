@@ -687,4 +687,86 @@ diffuse 照亮（约占 capture panel 辐射 1/3），
   VSM；area-light 强度读法与 env diffuse
   真 irradiance 定标待后续轮。上节「地板区
   仍高于 bob +9.98」已被本节 supersede 为
-  +4.29。
+  +4.29。（其后 coverage/lobe 轮 041709f：
+  planar coverage fade + env 只补未覆盖分量，
+  zone 43.88→42.61、超额 +3.02，详见该 commit
+  与 README；本节以下为 parallax 轮。）
+
+## 单探针 parallax 真执行 + 地板区收敛（线4 parallax 轮，2027-01-01 本地实测）
+
+攻登记残余两项：地板区超额 +3.02（reflect+bloom
+byte 42.61 vs bob traced 39.59，左 panel streak
+比 bob diffuse teal lobe 更亮更窄）与「单探针无
+parallax」。入口同 `welcome_probe.ml`（SwiftShader
+软件 Vulkan，非真显卡；帧只进 build/，不进
+preview/台账；bob traced 唯一验收）。证据新增
+`build/eevee-probe-welcome-parallax-off.ppm` 与
+`-parallax-diff.ppm`（×8+中灰）。
+
+- 分区诊断（先量后修）：超额集中 x0-150
+  （+14.5，planar +8.5 且 off 已 22.3 vs bob
+  16.3）、x150-300 streak（+13.5）、前景
+  y420+（+6.7）；body 镜像带 x300-450 反而
+  -15.0。streak 像素 eevee 130,144,141 vs bob
+  同像素 58,94,88（bob lobe 质心更右更 diffuse）；
+  panel 直接像 eevee 217,224,223 近白去饱和 vs
+  bob 156,196,189 teal——emitter 表面在 emissive
+  之上又吃 diffuse 直射 + env diffuse（env
+  diffuse 读含 panel 自身的 scene atlas，自反馈），
+  panel 辐射约超 emissive 15%，且 panel/logo
+  借用 body clearcoat 0.6 的 env spec 权重。
+- 落地一（parallax 真执行）：`cubemap.rt` 新增
+  box-projection 自有形式（GPL 一行未抄）：studio
+  盒 [-3.4,-2.6,0]..[3.4,2.6,2.6]（地板面为盒底，
+  探针 (0,-1.8,0.7) 与双 panel 在盒内），CPU
+  `parallax_corrected_dir`（反射射线与盒远交点，
+  自探针重瞄；探针点恒等、盒外前景点远交点校正、
+  零/NaN/背离射线 loud None）+ GLSL 单源
+  `parallax_glsl`（常量注入，miss 回退 raw
+  direction 登记差异）。地板 env spec 与 body
+  env spec 改 `sampleAtlasParallax(vWorld,...)`；
+  diffuse irradiance 不校正（SH/volume 面登记）。
+  welcome 新增 parallax-off A/B twin variant，
+  `welcome_core::run_parallax` 量化+门。
+  selftest 110→114（盒/恒等弯折/盒外 loud/轴向）。
+- 落地二（zone 收敛）：emitter 表面（emissive
+  lum>1：softbox panel、logo chevron、sparkle）
+  辐射改 emissive + env specular only，
+  `reflect_core::PANEL_DIFFUSE_WEIGHT=0.0` 自测
+  钉死；clearcoat env-spec 权重只归 body kind。
+  lobe 宽度：aniso minor-axis relief 0.5→0.25
+  （base-lod@5m 1.05→1.55）+ preserve 0.85→0.5，
+  streak 向 bob diffuse lobe 重分布（zone 中性，
+  refl peak 0.588→0.552、blur 梯度能量减半）；
+  stretch cap 4→2 实测 zone 42.16→42.29 变差，
+  拒绝还原。core/bloom 可见性门按新辐射重标
+  （refl peak 门 0.6→0.4、bloom refl floor glow
+  门 0.005→0.003，均为实测约 2/3，登记）。
+- 实测（SwiftShader 854×480）：reflect+bloom
+  byte 地板区 42.61→42.09（bob 39.59，超额
+  3.02→2.50，-17%）、on 41.80→41.43、
+  planar-off 27.31→27.41、env-off 39.06→38.62、
+  both-off 26.61 不变；factorial 贡献 planar
+  +14.03、env +2.81、interaction +2.01、
+  bloom_planar +14.66、p999 gap +42.3，reflect
+  肉眼可见未修没（目检并排 panel streak +
+  body/logo 镜像清晰，planar-off 无反射）。
+  parallax delta mean +0.000096、abs mean
+  0.000185、5788 px（env specular 重分布，
+  zone +0.09 如实：校正后 env 放置更准而非
+  调暗）；capture mip peak 3.201→2.953、mean
+  0.1579→0.1458；refl-only mean 0.0290、peak
+  0.552。welcome checks 14→15、gpu_probe 6、
+  selftest 114 全绿。负向探针：
+  PANEL_DIFFUSE_WEIGHT=0.5 自测挂（visibility
+  floor，已还原）；无 ICD exit 3 loud BLOCKED、
+  无帧。
+- Blocked/残余（如实登记）：地板区仍超 bob
+  +2.50 byte，残余为角落/前景 diffuse（front
+  fill 近场，both-off 角落 byte 22.6 vs bob
+  12.2）+ env fallback + 证据 tonemap 暗部抬升，
+  streak 仍比 bob diffuse teal lobe 窄且偏白；
+  多探针 select/influence 混合、diffuse
+  parallax（SH/volume）、SH extraction、volume
+  bake 同前 blocked。单探针 parallax 已真执行，
+  上节「单探针无 parallax」supersede。
