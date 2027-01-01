@@ -380,8 +380,116 @@ let () =
     (Printf.sprintf "ppm mean %.2f %.2f %.2f"
        (f_sums.(0) /. f_npix) (f_sums.(1) /. f_npix)
        (f_sums.(2) /. f_npix));
+  (* Car volumetric full frame: true density/anisotropy/
+     local intensity headlight beams + analytic SSS test
+     channel (params slot nonzero) through the same
+     froxel dispatch, CPU-vs-GPU at 854x480. *)
+  let c_ppm = "build/eevee-volume-car-full-gpu.ppm" in
+  let c_report = "build/eevee-volume-car-full-gpu.txt" in
+  let c_txt = Filename.temp_file "hb_eevee_volume_car" ".txt" in
+  let c_cmd =
+    Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene car --frame full \
+       --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote c_ppm) (Filename.quote c_report)
+      (Filename.quote c_txt)
+  in
+  Printf.printf "+ %s\n%!" c_cmd;
+  let c_code = Sys.command c_cmd in
+  let c_output = read_file c_txt in
+  print_string c_output;
+  if c_code <> 0 then begin
+    Printf.eprintf "gpu_probe: car full gpu failed (%d)\n%!" c_code;
+    exit 1
+  end;
+  let cv = value_in c_output in
+  check "car full true params + sss slot nonzero in report"
+    (cv "frame_width" = 854. && cv "frame_height" = 480.
+     && near (cv "car_vol_density") 0.04 1e-9
+     && near (cv "car_vol_anisotropy") 0.5 1e-9
+     && near (cv "car_local_intensity") 0.24 1e-9
+     && near (cv "car_headlight_intensity") 10. 1e-9
+     && cv "sss_channel" > 0.
+     && near (cv "sss_channel") (cv "car_sss_channel") 1e-9
+     && cv "sss_lut_size" = 64.
+     && cv "sss_lut_max_error" > 0.
+     && cv "sss_lut_max_error" < 0.002)
+    (Printf.sprintf
+       "density %.4f aniso %.2f local %.2f sss %.4f lut_err %.8f"
+       (cv "car_vol_density") (cv "car_vol_anisotropy")
+       (cv "car_local_intensity") (cv "sss_channel")
+       (cv "sss_lut_max_error"));
+  check "car full sentinel + occupancy vs CPU"
+    (cv "gpu_sentinel_left" = 0.
+     && cv "gpu_occ_diff_frac" <= 0.005)
+    (Printf.sprintf "gpu %.0f cpu %.0f diff %.6f"
+       (cv "gpu_occupied") (cv "cpu_occupied")
+       (cv "gpu_occ_diff_frac"));
+  check "car full meanT volumetric band + CPU match"
+    (cv "gpu_mean_transmittance" > 0.10
+     && cv "gpu_mean_transmittance" < 0.90
+     && near (cv "gpu_mean_transmittance")
+          (cv "cpu_mean_transmittance") 0.02
+     && near (cv "cpu_clear_mean_transmittance") 1.0 1e-6)
+    (Printf.sprintf "gpu %.6f cpu %.6f min gpu %.6f cpu %.6f"
+       (cv "gpu_mean_transmittance") (cv "cpu_mean_transmittance")
+       (cv "gpu_min_transmittance") (cv "cpu_min_transmittance"));
+  check "car full beam ratio + volume/sss deltas"
+    (cv "gpu_shaft_ratio" > 1.5
+     && near (cv "gpu_shaft_ratio") (cv "cpu_shaft_ratio")
+          (cv "cpu_shaft_ratio" *. 0.10)
+     && abs_float (cv "cpu_volume_delta_b") > 1e-5
+     && cv "cpu_sss_delta_r" > 0.001
+     && cv "cpu_sss_delta_r" > cv "cpu_sss_delta_g"
+     && cv "cpu_sss_delta_g" >= cv "cpu_sss_delta_b"
+     && cv "cpu_sss_delta_b" >= 0.)
+    (Printf.sprintf
+       "beam gpu %.4f cpu %.4f vol_delta_b %.6f sss_delta %.6f %.6f %.6f"
+       (cv "gpu_shaft_ratio") (cv "cpu_shaft_ratio")
+       (cv "cpu_volume_delta_b") (cv "cpu_sss_delta_r")
+       (cv "cpu_sss_delta_g") (cv "cpu_sss_delta_b"));
+  check "car full mean rgb vs CPU (sss consumed both sides)"
+    (near (cv "gpu_mean_r") (cv "cpu_mean_r") 0.01
+     && near (cv "gpu_mean_g") (cv "cpu_mean_g") 0.01
+     && near (cv "gpu_mean_b") (cv "cpu_mean_b") 0.01)
+    (Printf.sprintf "gpu %.6f %.6f %.6f cpu %.6f %.6f %.6f"
+       (cv "gpu_mean_r") (cv "gpu_mean_g") (cv "gpu_mean_b")
+       (cv "cpu_mean_r") (cv "cpu_mean_g") (cv "cpu_mean_b"));
+  let cppm = read_file c_ppm in
+  check "car full gpu ppm header + size"
+    (String.length cppm = f_hlen + 854 * 480 * 3
+     && String.sub cppm 0 f_hlen = f_header)
+    (Printf.sprintf "%d bytes -> %s" (String.length cppm) c_ppm);
+  let c_sums = Array.make 3 0. in
+  for i = 0 to 854 * 480 - 1 do
+    for c = 0 to 2 do
+      c_sums.(c) <- c_sums.(c)
+        +. float_of_int (Char.code cppm.[f_hlen + i * 3 + c])
+    done
+  done;
+  check "car full ppm mean bytes match readback"
+    (near (c_sums.(0) /. f_npix) (cv "gpu_mean_byte_r") 0.01
+     && near (c_sums.(1) /. f_npix) (cv "gpu_mean_byte_g") 0.01
+     && near (c_sums.(2) /. f_npix) (cv "gpu_mean_byte_b") 0.01)
+    (Printf.sprintf "ppm mean %.2f %.2f %.2f"
+       (c_sums.(0) /. f_npix) (c_sums.(1) /. f_npix)
+       (c_sums.(2) /. f_npix));
+  (* Negative probe: unknown scene fails loudly (exit 1),
+     never a silent substitute scene. *)
+  let bad_code =
+    Sys.command
+      (Printf.sprintf
+         "VK_ICD_FILENAMES=%s %s --scene bogus --frame full \
+          --out build/eevee-volume-bogus.ppm \
+          --report build/eevee-volume-bogus.txt > /dev/null 2>&1"
+         (Filename.quote icd) (Filename.quote out_bin))
+  in
+  check "unknown scene loud failure" (bad_code = 1 || bad_code = 256)
+    (Printf.sprintf "exit status %d" bad_code);
   let files =
     [ "src/composite.rt"; "src/selftest_composite.rt";
+      "src/selftest_car_sss.rt"; "src/sss_kernel.rt";
       "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";

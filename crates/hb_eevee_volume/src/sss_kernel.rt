@@ -23,16 +23,28 @@
 // samples, golden-angle spiral, paired +-theta so a step
 // edge gathers exactly symmetrically).
 //
-// Blocked, loud: the SSS transmit LUT (64-entry table
-// upstream) is NOT copied and not faked here; transmit
-// evaluation stays BLOCKED until a formula derivation is
-// registered. GPU setup/convolve passes likewise blocked
-// (no backend); this module is CPU kernel evaluation only.
+// Transmit LUT: the upstream 64-entry table data is NOT
+// copied. It is regenerated analytically below from the
+// Burley radial CDF survival function
+//   T(u) = 1 - CDF(u) = exp(-u)/4 + 3 exp(-u/3)/4,
+// u = thickness / d (diffusion lengths through the slab):
+// the fraction of profile energy diffusing at least u.
+// 64 entries on a quadratic warp u = 16 t^2, t in [0,1]
+// (dense where T is steep), linear interpolation on
+// lookup; lookup-vs-analytic error is swept in selftest.
+// GPU resolve regenerates the two bracketing entries by
+// the same formula (no table stored or copied either
+// side); CPU resolve looks up the generated Vec LUT, so
+// CPU-vs-GPU frame comparison also bounds LUT error.
+// Remaining blocked, loud: SSS object-id/depth rejection
+// gather against a real G-buffer (no such input here).
 
 pub const SSS_TRUNCATE: f32 = 16.0;
 pub const SSS_TRUNCATE_CDF: f32 = 0.9963790093708328;
-pub const SSS_TRANSMIT_BLOCKED: &'static str =
-    "BLOCKED: SSS transmit LUT data not copied (GPL table); formula derivation pending";
+/// Formula-generated transmit LUT shape (own derivation
+/// above; entry values are never table-copied).
+pub const SSS_LUT_SIZE: usize = 64;
+pub const SSS_LUT_U_MAX: f32 = 16.0;
 const PI: f32 = 3.141592653589793;
 
 /// Albedo factor s(A) of the Burley setup.
@@ -242,4 +254,121 @@ pub fn pdf_integral_numeric(d: f32, panels: usize) -> Result<f32, &'static str> 
         i += 1;
     }
     Ok(sum * h / 3.0)
+}
+
+/// Analytic SSS slab transmit T(u), u = thickness / d:
+/// Burley CDF survival exp(-u)/4 + 3 exp(-u/3)/4.
+/// T(0) = 1, monotone decreasing, T(16) ~= 0.00362.
+/// Loud error for u < 0 or non-finite.
+pub fn transmit_analytic(u: f32) -> Result<f32, &'static str> {
+    if !(u >= 0.0) || !u.is_finite() {
+        return Err("sss transmit u must be finite >= 0");
+    }
+    let e3 = (-u / 3.0).exp();
+    let e = e3 * e3 * e3;
+    Ok(0.25 * e + 0.75 * e3)
+}
+
+/// Warped LUT coordinate: entry i sits at
+/// u = SSS_LUT_U_MAX * (i / (SSS_LUT_SIZE - 1))^2.
+pub fn transmit_lut_u(i: usize) -> f32 {
+    let t = i as f32 / (SSS_LUT_SIZE - 1) as f32;
+    SSS_LUT_U_MAX * t * t
+}
+
+/// Generate the 64-entry transmit LUT from the analytic
+/// formula (regenerated every call; no stored table).
+pub fn generate_transmit_lut() -> Vec<f32> {
+    let mut lut: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i < SSS_LUT_SIZE {
+        // transmit_lut_u(i) >= 0 finite by construction.
+        lut.push(match transmit_analytic(transmit_lut_u(i)) {
+            Ok(v) => v,
+            Err(_) => 0.0,
+        });
+        i += 1;
+    }
+    lut
+}
+
+/// LUT lookup with quadratic-warp inverse + linear
+/// interpolation; u beyond the domain clamps to the last
+/// entry (T(16), the truncated-profile tail). Wrong-size
+/// LUT or bad u is a loud error, never a silent zero.
+pub fn transmit_lut_lookup(
+    lut: &Vec<f32>,
+    u: f32,
+) -> Result<f32, &'static str> {
+    if lut.len() != SSS_LUT_SIZE {
+        return Err("sss transmit lut size mismatch");
+    }
+    if !(u >= 0.0) || !u.is_finite() {
+        return Err("sss transmit u must be finite >= 0");
+    }
+    let t = (u.min(SSS_LUT_U_MAX) / SSS_LUT_U_MAX).sqrt();
+    let x = t * (SSS_LUT_SIZE - 1) as f32;
+    let i0 = (x.floor() as usize).min(SSS_LUT_SIZE - 2);
+    let f = (x - i0 as f32).max(0.0).min(1.0);
+    Ok(lut[i0] * (1.0 - f) + lut[i0 + 1] * f)
+}
+
+/// Max |LUT lookup - analytic| over a uniform sweep of
+/// [0, SSS_LUT_U_MAX] (the auditable LUT error bound).
+pub fn transmit_lut_max_error(
+    lut: &Vec<f32>,
+    samples: usize,
+) -> Result<f32, &'static str> {
+    if samples < 2 {
+        return Err("sss lut sweep needs >= 2 samples");
+    }
+    let mut worst = 0.0f32;
+    let mut i = 0usize;
+    while i < samples {
+        let u = SSS_LUT_U_MAX * i as f32 / (samples - 1) as f32;
+        let diff =
+            (transmit_lut_lookup(lut, u)? - transmit_analytic(u)?).abs();
+        if diff > worst {
+            worst = diff;
+        }
+        i += 1;
+    }
+    Ok(worst)
+}
+
+/// Analytic SSS scattering channel RGB: per channel
+///   out = channel * albedo * T(thickness / d) * incident
+/// with d from the Burley setup (radius + albedo) and T
+/// from the formula-generated transmit LUT. channel = 0
+/// is exactly zero (welcome/synthetic registration);
+/// negative channel/thickness or bad radius/albedo is
+/// loud. This is the term composite resolve adds on the
+/// analytic body proxy; GPU resolve mirrors it with
+/// formula-regenerated LUT entries.
+pub fn sss_scatter_rgb(
+    lut: &Vec<f32>,
+    channel: f32,
+    radius: [f32; 3],
+    albedo: [f32; 3],
+    thickness: f32,
+    incident: [f32; 3],
+) -> Result<[f32; 3], &'static str> {
+    if !(channel >= 0.0) || !channel.is_finite() {
+        return Err("sss channel must be finite >= 0");
+    }
+    if !(thickness >= 0.0) || !thickness.is_finite() {
+        return Err("sss thickness must be finite >= 0");
+    }
+    let d = burley_d_rgb(radius, albedo)?;
+    let mut out = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        if !incident[i].is_finite() {
+            return Err("sss incident not finite");
+        }
+        let t = transmit_lut_lookup(lut, thickness / d[i])?;
+        out[i] = channel * albedo[i] * t * incident[i];
+        i += 1;
+    }
+    Ok(out)
 }

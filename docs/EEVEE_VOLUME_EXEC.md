@@ -275,3 +275,96 @@ SSS object-id/depth 拒绝、shadow atlas/light probe
 真采样、temporal reprojection、car 场景、softbox
 range/rect/env IBL、froxel 3D 纹理形态、真 GPU
 帧率未验）。
+
+## SSS 解析 LUT + car 体积光全帧（本轮）
+
+攻两项 blocked：SSS transmit LUT 与 car volumetric。
+
+**SSS LUT 解析重生成（不搬表）**：上游 64 项表数据
+一行不抄。`sss_kernel` 由 Burley 径向 CDF 生存函数
+解析导出 transmit `T(u)=exp(-u)/4+3exp(-u/3)/4`
+（u=thickness/d，扩散至少 u 的能量分数），64 项
+二次 warp `u=16t²` 公式生成 LUT + 线性插值查表；
+4097 点扫查表 vs 解析最大误差 **0.00047195**
+（门槛 0.002，selftest/probe/gpu 报告三处断言）。
+CPU resolve 查生成的 Vec LUT；GPU resolve 按同一
+公式重生成相邻两项再插值（两侧都不存表、不抄表）。
+
+**SSS 解析散射通道真消费**：`channel × albedo ×
+T(thickness/d) × incident`（d 由 Burley setup，
+incident = 描述符灯 colour×intensity/dist² 在车身
+代理中心求和，无 cone/shadow，登记近似）。params
+扩 92→98 float：槽 90 SSS channel、91 thickness、
+92..94 radius RGB、95..97 albedo RGB；槽 90 必须
+等于场景描述符登记值，不符 loud（防漂移）。
+welcome/synthetic 通道恰 0（帧逐像素不变，selftest
+钉住）；car 通道 **0.65 非零**——上游 car 无 SSS
+材质声明，这是登记在案的解析测试材质（红深
+radius 0.55/0.32/0.22、albedo 0.85/0.45/0.35、
+thickness 0.18），不冒充上游真值。SSS-off 孪生
+量化：全帧 mean RGB delta
+(+0.004879, +0.000142, +0.000047)，红深序成立。
+
+**car 体积光真参数**（只读
+examples/playcanvas_car/main.rt + .humanoc 头）：
+vol density **0.04**、anisotropy **0.5**、height
+falloff 0、ambient intensity **0**（ambient 源恰
+零，只剩双头灯光束）、max distance 30、local spot、
+local intensity **0.24**（BEAMS_LIT）、头灯 colour
+(0.85,0.92,1) intensity 10（froxel 有效强度
+10×0.24=2.4）cone 12/28°、host 相机 fov 39
+lookAt 基预计算 view 空间位置、背景
+(0.02,0.02,0.025)。density 映射为均匀 froxel
+sigma；resolve 车身为红色 analytic cube 代理 +
+floor/backdrop 平色，**不是 bob shading、不是
+CarConcept GLB**；strip area light / env IBL 非
+volumetric 源（local spot only）不进 scatter。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+    build/eevee-volume-gpu-bin --scene car --frame full \
+      --out build/eevee-volume-car-full-gpu.ppm \
+      --report build/eevee-volume-car-full-gpu.txt
+
+- selftest 120→**130**（+10 selftest_car_sss：
+  transmit 解析点/LUT 形状误差/散射通道/car 真
+  参数/params 链/GLSL+SPIR-V 消费/beam band/SSS
+  孪生/clear 孪生/全帧 CPU；probe 另加 OCaml 独立
+  解析对拍 T(1)=0.62936831、LUT 查表 0.62938893）。
+- car full GPU vs CPU：occupied
+  **975,346=975,346**（diff 0）；meanT GPU
+  **0.547655** vs CPU 0.547654；minT 0.287313 vs
+  0.287312；beam/off GPU **6.7365** = CPU 6.7365
+  （beam 0.108510 / off 0.016108）；mean RGB GPU
+  (0.044054,0.018055,0.020889) = CPU 六位一致
+  （SSS 两侧真消费）；sentinel 残留 0；resolve
+  SPIR-V 2530→3744 words；SSS gather tap 同前
+  （max diff 0 / 常量 8.3e-7）。
+- 体积通道量化（fog − density=0 清空孪生）：
+  mean RGB delta (−0.015840,−0.009542,−0.011525)，
+  清空 meanT 恰 1.0；密度 0.04 下净衰减为主，
+  光束为局部增亮（beam band 6.74×）。
+- 不回退：synthetic shaft 1.8289 / meanT 0.522993 /
+  occupied 76,411 不变；welcome preview glow
+  32.9124、welcome full glow 32.8640 / meanT
+  0.924560 不变（gpu_probe 全 ok，含未知场景
+  loud exit 1 负探针；无 ICD → BLOCKED exit 3
+  口径不变）。
+- 证据 build/eevee-volume-car-full-gpu.ppm
+  （854×480，1,229,775 B）+ .txt 全统计，只在
+  build/，不进仓、不进 preview/、不进相似度台账；
+  bob traced 唯一验收。图面如实：暗展厅棋盘
+  backdrop/floor + 左侧双头灯 panel 与 faint 光束
+  + 红色车身 cube 代理（SSS 增亮），非真车模。
+
+残余（大声登记，不假修）：SSS object-id/depth
+拒绝 gather 与真实 G-buffer 输入未接（gather 仍
+合成阶跃/常量 tap）；SSS incident 无 cone/shadow/
+法线项；car resolve analytic 代理非 GLB/shading，
+strip/env/planar/bloom 未进本通道；其余同上
+（module execute GPU_BLOCKED、shadow atlas/light
+probe 真采样、temporal reprojection、froxel 3D
+纹理形态、真 GPU 帧率未验）。SSS transmit LUT
+与 car volumetric 两项 blocked 本轮解除。

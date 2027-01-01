@@ -155,6 +155,20 @@ let () =
      && near (value "sss_step_left" +. value "sss_step_right") 1. 1e-4)
     (Printf.sprintf "left %.4f right %.4f"
        (value "sss_step_left") (value "sss_step_right"));
+  (* Formula-generated transmit LUT vs analytic survival
+     T(u) = exp(-u)/4 + 3 exp(-u/3)/4 computed here. *)
+  let transmit_u1_want =
+    exp (-1.) /. 4. +. 3. *. exp (-1. /. 3.) /. 4.
+  in
+  check "sss transmit analytic T(1) + generated LUT lookup"
+    (value "sss_lut_size" = 64.
+     && near (value "sss_transmit_u1") transmit_u1_want 1e-6
+     && near (value "sss_lut_lookup_u1") transmit_u1_want 0.002
+     && value "sss_lut_max_error" > 0.
+     && value "sss_lut_max_error" < 0.002)
+    (Printf.sprintf "T(1) %.8f lut %.8f max_err %.8f"
+       (value "sss_transmit_u1") (value "sss_lut_lookup_u1")
+       (value "sss_lut_max_error"));
   (* Exec frame: stat lines + independent PPM byte audit *)
   check "exec grid 80x45x64"
     (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
@@ -260,12 +274,39 @@ let () =
        (value "welcome_full_glow_ratio")
        (value "welcome_full_volume_delta_g")
        (value "welcome_full_occupied"));
+  (* Car volumetric full frame CPU: true density/
+     anisotropy, beam band, SSS test channel nonzero
+     with red-deep twin delta, clear twin T=1. *)
+  check "car full true vol params + beam + sss channel"
+    (near (value "car_vol_density") 0.04 1e-9
+     && near (value "car_vol_anisotropy") 0.5 1e-9
+     && value "car_sss_channel" > 0.
+     && value "car_full_beam_ratio" > 1.5
+     && value "car_full_mean_transmittance" > 0.10
+     && value "car_full_mean_transmittance" < 0.90
+     && near (value "car_full_clear_mean_transmittance") 1.0 1e-6
+     && abs_float (value "car_full_volume_delta_b") > 1e-5)
+    (Printf.sprintf
+       "density %.4f aniso %.2f beam %.4f meanT %.6f occ %.0f"
+       (value "car_vol_density") (value "car_vol_anisotropy")
+       (value "car_full_beam_ratio")
+       (value "car_full_mean_transmittance")
+       (value "car_full_occupied"));
+  check "car full sss twin delta red-deep positive"
+    (value "car_full_sss_delta_r" > 0.001
+     && value "car_full_sss_delta_r" > value "car_full_sss_delta_g"
+     && value "car_full_sss_delta_g" >= value "car_full_sss_delta_b"
+     && value "car_full_sss_delta_b" >= 0.)
+    (Printf.sprintf "delta rgb %.6f %.6f %.6f"
+       (value "car_full_sss_delta_r") (value "car_full_sss_delta_g")
+       (value "car_full_sss_delta_b"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
       "src/properties.rt"; "src/occupancy.rt"; "src/integration.rt";
       "src/module.rt"; "src/probe.rt"; "src/selftest.rt";
       "src/composite.rt"; "src/selftest_composite.rt";
+      "src/selftest_car_sss.rt";
       "src/exec.rt"; "src/sss_kernel.rt"; "src/scene.rt";
       "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";

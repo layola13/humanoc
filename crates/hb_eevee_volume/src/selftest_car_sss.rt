@@ -1,0 +1,246 @@
+// Car volumetric + analytic SSS channel selftests
+// (eevee line 5): formula-generated transmit LUT vs
+// analytic survival function, car true parameters in
+// descriptor/params chain, SSS channel consumed in
+// composite resolve (SSS-on vs SSS-off twin), car beam
+// frame CPU bands at preview + full 854x480. Split from
+// selftest.rt (1000-line cap); counts add into the same
+// selftest total. bob traced sole acceptance; frames
+// here are CPU reference for the SwiftShader dispatch.
+
+use crate::composite::full_frame;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_params_frame, PARAM_SSS_ALBEDO, PARAM_SSS_CHANNEL,
+    PARAM_SSS_RADIUS, PARAM_SSS_THICKNESS,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::scene::{
+    car_scene, render_scene, render_scene_frame, render_scene_scaled,
+    welcome_scene, CAR_HEADLIGHT_INTENSITY, CAR_LOCAL_INTENSITY,
+    CAR_SSS_ALBEDO, CAR_SSS_CHANNEL, CAR_SSS_RADIUS, CAR_SSS_THICKNESS,
+    CAR_VOL_ANISOTROPY, CAR_VOL_DENSITY,
+};
+use crate::sss_kernel;
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Transmit analytic known points: T(0)=1,
+    // T(1)=0.25/e + 0.75*exp(-1/3), T(3) likewise,
+    // monotone decreasing; negative u loud.
+    let t0 = sss_kernel::transmit_analytic(0.0)?;
+    let t1 = sss_kernel::transmit_analytic(1.0)?;
+    let t3 = sss_kernel::transmit_analytic(3.0)?;
+    let t1_want = 0.25 * (-1.0f32).exp() + 0.75 * (-1.0f32 / 3.0).exp();
+    let t3_want = 0.25 * (-3.0f32).exp() + 0.75 * (-1.0f32).exp();
+    if t0 != 1.0
+        || !near(t1, t1_want, 1.0e-7)
+        || !near(t3, t3_want, 1.0e-7)
+        || !(t0 > t1 && t1 > t3 && t3 > 0.0)
+        || sss_kernel::transmit_analytic(-1.0).is_ok()
+    {
+        return Err("sss transmit analytic points");
+    }
+    n += 1;
+    // Generated LUT: 64 entries, endpoints exact-ish,
+    // monotone, lookup-vs-analytic sweep error bounded
+    // (and nonzero: interpolation really happens),
+    // wrong-size LUT / bad u loud.
+    let lut = sss_kernel::generate_transmit_lut();
+    let mut monotone = lut.len() == sss_kernel::SSS_LUT_SIZE;
+    let mut i = 1usize;
+    while i < lut.len() {
+        if !(lut[i] < lut[i - 1]) {
+            monotone = false;
+        }
+        i += 1;
+    }
+    let lut_err = sss_kernel::transmit_lut_max_error(&lut, 4097)?;
+    if !monotone
+        || lut[0] != 1.0
+        || !near(
+            lut[lut.len() - 1],
+            sss_kernel::transmit_analytic(16.0)?,
+            1.0e-7,
+        )
+        || !(lut_err > 0.0 && lut_err < 0.002)
+        || !near(sss_kernel::transmit_lut_lookup(&lut, 0.0)?, 1.0, 0.0)
+        || sss_kernel::transmit_lut_lookup(&vec![1.0, 0.5], 1.0).is_ok()
+        || sss_kernel::transmit_lut_lookup(&lut, -0.5).is_ok()
+    {
+        return Err("sss transmit lut generated shape/error");
+    }
+    n += 1;
+    // SSS scatter channel: zero channel exactly zero,
+    // car parameters red-deep positive, thicker slab
+    // transmits less, bad radius/albedo/channel loud.
+    let incident = [0.9f32, 0.95, 1.0];
+    let off = sss_kernel::sss_scatter_rgb(
+        &lut,
+        0.0,
+        CAR_SSS_RADIUS,
+        CAR_SSS_ALBEDO,
+        CAR_SSS_THICKNESS,
+        incident,
+    )?;
+    let on = sss_kernel::sss_scatter_rgb(
+        &lut,
+        CAR_SSS_CHANNEL,
+        CAR_SSS_RADIUS,
+        CAR_SSS_ALBEDO,
+        CAR_SSS_THICKNESS,
+        incident,
+    )?;
+    let thick = sss_kernel::sss_scatter_rgb(
+        &lut,
+        CAR_SSS_CHANNEL,
+        CAR_SSS_RADIUS,
+        CAR_SSS_ALBEDO,
+        CAR_SSS_THICKNESS * 4.0,
+        incident,
+    )?;
+    if off != [0.0, 0.0, 0.0]
+        || !(on[0] > on[1] && on[1] > on[2] && on[2] > 0.0)
+        || !(thick[0] < on[0] && thick[0] > 0.0)
+        || sss_kernel::sss_scatter_rgb(
+            &lut,
+            -1.0,
+            CAR_SSS_RADIUS,
+            CAR_SSS_ALBEDO,
+            CAR_SSS_THICKNESS,
+            incident,
+        )
+        .is_ok()
+        || sss_kernel::sss_scatter_rgb(
+            &lut,
+            CAR_SSS_CHANNEL,
+            [0.0, 0.32, 0.22],
+            CAR_SSS_ALBEDO,
+            CAR_SSS_THICKNESS,
+            incident,
+        )
+        .is_ok()
+    {
+        return Err("sss scatter channel shape/negatives");
+    }
+    n += 1;
+    // Car descriptor carries the true upstream volumetric
+    // parameters; welcome SSS stays exactly zero.
+    let car = car_scene();
+    if car.name != "car"
+        || car.density_base != CAR_VOL_DENSITY
+        || car.density_base != 0.04
+        || car.anisotropy != CAR_VOL_ANISOTROPY
+        || car.anisotropy != 0.5
+        || car.ambient != [0.0, 0.0, 0.0]
+        || car.range_end != 30.0
+        || car.lights[0].color != [0.85, 0.92, 1.0]
+        || !near(
+            car.lights[0].intensity,
+            CAR_HEADLIGHT_INTENSITY * CAR_LOCAL_INTENSITY,
+            1.0e-7,
+        )
+        || !near(car.lights[0].cone_cos_inner, 0.978148, 1.0e-6)
+        || !near(car.lights[0].cone_cos_outer, 0.882948, 1.0e-6)
+        || car.sss_channel != CAR_SSS_CHANNEL
+        || !(car.sss_channel > 0.0)
+        || welcome_scene().sss_channel != 0.0
+    {
+        return Err("car descriptor true params");
+    }
+    n += 1;
+    // Params chain at full frame: SSS slot 90 nonzero
+    // with thickness/radius/albedo behind it, scene id 2,
+    // density/anisotropy slots true; a caller SSS value
+    // mismatching the descriptor is loud.
+    let full = full_frame();
+    let cp = gpu_params_frame(&car, full, 0.25, 0.7, CAR_SSS_CHANNEL)?;
+    if !near(cp[7], 2.0, 0.0)
+        || !near(cp[18], 0.04, 0.0)
+        || !near(cp[28], 0.5, 0.0)
+        || !near(cp[PARAM_SSS_CHANNEL], CAR_SSS_CHANNEL, 0.0)
+        || !near(cp[PARAM_SSS_THICKNESS], CAR_SSS_THICKNESS, 0.0)
+        || !near(cp[PARAM_SSS_RADIUS], CAR_SSS_RADIUS[0], 0.0)
+        || !near(cp[PARAM_SSS_ALBEDO], CAR_SSS_ALBEDO[0], 0.0)
+        || gpu_params_frame(&car, full, 0.25, 0.7, 0.0).is_ok()
+        || gpu_params_frame(&welcome_scene(), full, 0.25, 0.7, 0.65)
+            .is_ok()
+    {
+        return Err("car params sss chain");
+    }
+    n += 1;
+    // GLSL resolve mirror consumes params SSS slots;
+    // emitted resolve SPIR-V sane and grown past the
+    // pre-SSS module (2530 words last segment).
+    let res = gpu_glsl(3).ok_or("car glsl resolve")?;
+    let modules = gpu_modules();
+    if !res.contains("p[90]")
+        || !res.contains("p[91]")
+        || !res.contains("transmit")
+        || !spirv_sane(&modules[3])
+        || modules[3].len() <= 2530
+    {
+        return Err("car glsl/spirv sss consumption");
+    }
+    n += 1;
+    // Car CPU preview: beam band brighter than off-band,
+    // volumetric meanT band, occupancy covers frustum.
+    let frame = render_scene(&car)?;
+    let s = frame.stats;
+    if !(s.shaft_mean > s.off_shaft_mean * 1.5)
+        || !(s.mean_transmittance > 0.10
+            && s.mean_transmittance < 0.90)
+        || s.occupied * 2 < s.froxel_total
+        || !(s.max_lum > 0.5)
+    {
+        return Err("car cpu beam frame bands");
+    }
+    n += 1;
+    // SSS twin: channel zeroed changes the frame with a
+    // red-deep mean delta (resolve really consumes it);
+    // welcome twin is pixel-identical (channel 0).
+    let mut car_off = car;
+    car_off.sss_channel = 0.0;
+    let off_frame = render_scene(&car_off)?;
+    let d_r = s.mean_rgb[0] - off_frame.stats.mean_rgb[0];
+    let d_g = s.mean_rgb[1] - off_frame.stats.mean_rgb[1];
+    let d_b = s.mean_rgb[2] - off_frame.stats.mean_rgb[2];
+    let welcome = welcome_scene();
+    let mut welcome_off = welcome;
+    welcome_off.sss_channel = 0.0;
+    if !(d_r > 0.001 && d_r > d_g && d_g >= d_b && d_b >= 0.0)
+        || frame.pixels == off_frame.pixels
+        || render_scene(&welcome)?.pixels
+            != render_scene(&welcome_off)?.pixels
+    {
+        return Err("car sss twin delta / welcome zero");
+    }
+    n += 1;
+    // Clear-air twin: T exactly 1, beam volume delta
+    // measurable against the fogged frame.
+    let clear = render_scene_scaled(&car, 0.0, 1.0)?;
+    if !near(clear.stats.mean_transmittance, 1.0, 1.0e-9)
+        || near(s.mean_rgb[2], clear.stats.mean_rgb[2], 1.0e-6)
+    {
+        return Err("car clear-air negative probe");
+    }
+    n += 1;
+    // Car full composite frame CPU: 854x480, meanT and
+    // beam ratio continuous with preview.
+    let full_cpu = render_scene_frame(&car, full, 1.0, 1.0)?;
+    let fs = full_cpu.stats;
+    if fs.width != 854
+        || fs.height != 480
+        || fs.tex_size != [214, 120, 64]
+        || !near(fs.mean_transmittance, s.mean_transmittance, 0.02)
+        || !(fs.shaft_mean > fs.off_shaft_mean * 1.5)
+    {
+        return Err("car full cpu frame bands");
+    }
+    n += 1;
+    Ok(n)
+}

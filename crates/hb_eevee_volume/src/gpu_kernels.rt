@@ -7,8 +7,9 @@
 
 use crate::gpu_plan::{
     GPU_SSS_TAPS, PARAM_COLUMNS, PARAM_FRAME_HEIGHT, PARAM_FRAME_WIDTH,
-    PARAM_FROXELS, PARAM_PIXELS, PARAM_TEX_X, PARAM_TEX_Y, PARAM_TEX_Z,
-    PARAM_TILE,
+    PARAM_FROXELS, PARAM_PIXELS, PARAM_SSS_ALBEDO, PARAM_SSS_CHANNEL,
+    PARAM_SSS_RADIUS, PARAM_SSS_THICKNESS, PARAM_TEX_X, PARAM_TEX_Y,
+    PARAM_TEX_Z, PARAM_TILE,
 };
 use crate::gpu_spirv::{ComputeModule, Id};
 
@@ -446,6 +447,58 @@ pub fn kernel_integrate() -> Vec<u32> {
     m.finish()
 }
 
+/// SSS transmit LUT lookup, formula-regenerated entries:
+/// 64 entries at u = 16 (i/63)^2, entry value = Burley
+/// CDF survival 0.25 exp(-u) + 0.75 exp(-u/3), linear
+/// interpolation -- exact mirror of sss_kernel::
+/// transmit_lut_lookup over generate_transmit_lut()
+/// (no table stored or copied on either side).
+fn sss_transmit_lut(m: &mut ComputeModule, u: Id) -> Id {
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let u_max = m.fconst(16.0);
+    let u_clamped = m.fmin(u, u_max);
+    let ratio = m.fdiv(u_clamped, u_max);
+    let t = m.fsqrt(ratio);
+    let last = m.fconst(63.0);
+    let x = m.fmul(t, last);
+    let x_floor = m.ffloor(x);
+    let i_max = m.fconst(62.0);
+    let i0 = m.fmin(x_floor, i_max);
+    let f_raw = m.fsub(x, i0);
+    let f = m.fclamp(f_raw, zero, one);
+    let i1 = m.fadd(i0, one);
+    let t0 = m.fdiv(i0, last);
+    let t1 = m.fdiv(i1, last);
+    let t0_sq = m.fmul(t0, t0);
+    let t1_sq = m.fmul(t1, t1);
+    let u0 = m.fmul(u_max, t0_sq);
+    let u1 = m.fmul(u_max, t1_sq);
+    let quarter = m.fconst(0.25);
+    let three_quarter = m.fconst(0.75);
+    let three = m.fconst(3.0);
+    let neg_u0 = m.fneg(u0);
+    let e_u0 = m.fexp(neg_u0);
+    let u0_3 = m.fdiv(u0, three);
+    let neg_u0_3 = m.fneg(u0_3);
+    let e_u0_3 = m.fexp(neg_u0_3);
+    let a0 = m.fmul(quarter, e_u0);
+    let b0 = m.fmul(three_quarter, e_u0_3);
+    let entry0 = m.fadd(a0, b0);
+    let neg_u1 = m.fneg(u1);
+    let e_u1 = m.fexp(neg_u1);
+    let u1_3 = m.fdiv(u1, three);
+    let neg_u1_3 = m.fneg(u1_3);
+    let e_u1_3 = m.fexp(neg_u1_3);
+    let a1 = m.fmul(quarter, e_u1);
+    let b1 = m.fmul(three_quarter, e_u1_3);
+    let entry1 = m.fadd(a1, b1);
+    let one_m_f = m.fsub(one, f);
+    let part0 = m.fmul(entry0, one_m_f);
+    let part1 = m.fmul(entry1, f);
+    m.fadd(part0, part1)
+}
+
 /// Stage 3: per-pixel resolve against checker scene.
 pub fn kernel_resolve() -> Vec<u32> {
     let mut m = ComputeModule::new(3);
@@ -567,6 +620,59 @@ pub fn kernel_resolve() -> Vec<u32> {
     while cc < 3 {
         scene[cc] = m.select_f(cube_hit, cube_color[cc], scene[cc]);
         cc += 1;
+    }
+
+    // SSS analytic scattering channel on cube/body hits:
+    // channel * albedo * T(thickness/d) * incident, all
+    // from params slots 90..97 (welcome channel 0 adds
+    // exactly zero; car nonzero). Incident = sum over
+    // descriptor lights of colour*intensity/dist^2 at
+    // the body centre, mirror of scene::sss_incident.
+    // Unselected arms stay finite (d > 0 validated in
+    // params); contribution gated by cube_hit select.
+    let sss_channel = m.param(PARAM_SSS_CHANNEL as u32);
+    let sss_thickness = m.param(PARAM_SSS_THICKNESS as u32);
+    let mut incident: V3 = [zero, zero, zero];
+    let mut sli = 0u32;
+    while sli < 2 {
+        let lb = 52 + sli * 14;
+        let light_pos = p3(&mut m, lb);
+        let rel = v3_sub(&mut m, light_pos, cube_center);
+        let dist_sq_raw = v3_dot(&mut m, rel, rel);
+        let dist_sq = m.fmax(dist_sq_raw, eps);
+        let intensity = m.param(lb + 9);
+        let gain = m.fdiv(intensity, dist_sq);
+        let light_color = p3(&mut m, lb + 6);
+        let part = v3_scale(&mut m, light_color, gain);
+        incident = v3_add(&mut m, incident, part);
+        sli += 1;
+    }
+    let mut sc = 0usize;
+    while sc < 3 {
+        let albedo =
+            m.param((PARAM_SSS_ALBEDO + sc) as u32);
+        let radius =
+            m.param((PARAM_SSS_RADIUS + sc) as u32);
+        // Burley d = radius / (4 pi s(albedo)).
+        let c19 = m.fconst(1.9);
+        let c35 = m.fconst(3.5);
+        let c08 = m.fconst(0.8);
+        let alb_m = m.fsub(albedo, c08);
+        let alb_sq = m.fmul(alb_m, alb_m);
+        let s_term = m.fmul(c35, alb_sq);
+        let s_base = m.fsub(c19, albedo);
+        let s_val = m.fadd(s_base, s_term);
+        let four_pi = m.fconst(12.566370614359172);
+        let denom = m.fmul(four_pi, s_val);
+        let d_val = m.fdiv(radius, denom);
+        let u_val = m.fdiv(sss_thickness, d_val);
+        let transmit = sss_transmit_lut(&mut m, u_val);
+        let gain0 = m.fmul(sss_channel, albedo);
+        let gain1 = m.fmul(gain0, transmit);
+        let sss_term = m.fmul(gain1, incident[sc]);
+        let scene_sss = m.fadd(scene[sc], sss_term);
+        scene[sc] = m.select_f(cube_hit, scene_sss, scene[sc]);
+        sc += 1;
     }
 
     // Emissive light panels (panel_radius 0 disables).
