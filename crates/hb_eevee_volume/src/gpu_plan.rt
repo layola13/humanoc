@@ -18,8 +18,11 @@
 //              (linear RGB out, tonemap stays CPU-side so
 //              readback compares linear values)
 //   sss_gather per output tap: Burley disk-sample gather
-//              over a step edge (taps 0..32) and a constant
-//              field (taps 32..64, energy preservation)
+//              over a step edge (taps 0..32), a constant
+//              field (32..64, energy preservation), the
+//              step edge with object-id/depth rejection
+//              (64..96, sharp silhouette) and the constant
+//              field under rejection (96..128, renormalised)
 //
 // GLSL below is original work for this crate (GPL upstream
 // read for semantics only, no code or LUT copied). The
@@ -51,7 +54,10 @@ pub const GPU_WIDTH: u32 = 320;
 pub const GPU_HEIGHT: u32 = 180;
 pub const GPU_PIXELS: u32 = GPU_WIDTH * GPU_HEIGHT;
 pub const GPU_LOCAL_SIZE: u32 = 64;
-pub const GPU_SSS_TAPS: u32 = 64;
+/// 128 SSS taps: plain step / plain constant /
+/// object-id+depth-rejected step / rejected constant
+/// (gpu_sss.rt + sss_kernel surface fields).
+pub const GPU_SSS_TAPS: u32 = 128;
 pub const GPU_SSS_PAIRS: usize = 64;
 /// Floats per froxel in the scatter buffer:
 /// source RGB, extinction RGB, thickness.
@@ -182,7 +188,7 @@ pub fn gpu_stages_frame(frame: FrameDesc) -> [GpuStage; GPU_STAGE_COUNT] {
         GpuStage {
             name: "sss_gather",
             bindings: 3,
-            groups: 1,
+            groups: groups_for(GPU_SSS_TAPS),
             invocations: GPU_SSS_TAPS,
         },
         GpuStage {
@@ -759,23 +765,42 @@ layout(std430, binding = 1) readonly buffer Samp { float samp[]; };
 layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
 void main() {
   uint gid = gl_GlobalInvocationID.x;
-  if (gid >= 64u) return;
+  if (gid >= 128u) return;
   float d = p[5];
-  // Taps 0..32: step edge at x = -3d..+3d; taps 32..64:
-  // constant field p[6] (energy preservation).
+  // Modes of 32 taps over x = -3d..+3d: 0 plain step,
+  // 1 plain constant p[6], 2 step with object-id/depth
+  // rejection (lit object 1 depth 2, dark object 2
+  // depth 5, threshold 0.5), 3 constant split by
+  // disk-offset sign into centre/far objects. Rejected
+  // samples drop radiance and weight; accepted weights
+  // renormalise (constant preserved, edge stays sharp);
+  // all-rejected falls back to the centre radiance.
+  uint mode = gid / 32u;
+  bool is_const = (mode % 2u) == 1u;
+  bool reject = mode >= 2u;
   float x = (float(gid % 32u) / 31.0 * 6.0 - 3.0) * d;
+  bool centre_near = is_const || x < 0.0;
+  float centre_id = centre_near ? 1.0 : 2.0;
+  float centre_depth = centre_near ? 2.0 : 5.0;
+  float centre_rad = is_const ? p[6] : (x < 0.0 ? 1.0 : 0.0);
   float acc = 0.0;
   float wsum = 0.0;
   for (uint i = 0u; i < 128u; i++) {
     float dx = samp[i * 3u];
     float w = samp[i * 3u + 2u];
-    float lit = gid < 32u
-      ? ((x + dx * d < 0.0) ? 1.0 : 0.0)
-      : p[6];
-    acc += w * lit;
-    wsum += w;
+    bool lit_side = x + dx * d < 0.0;
+    float lit = is_const ? p[6] : (lit_side ? 1.0 : 0.0);
+    bool sample_near = is_const ? dx < 0.0 : lit_side;
+    float sample_id = sample_near ? 1.0 : 2.0;
+    float sample_depth = sample_near ? 2.0 : 5.0;
+    bool keep = !reject
+      || (sample_id == centre_id
+          && abs(sample_depth - centre_depth) <= 0.5);
+    float eff_w = keep ? w : 0.0;
+    acc += eff_w * lit;
+    wsum += eff_w;
   }
-  outv[gid] = acc / wsum;
+  outv[gid] = wsum > 0.0 ? acc / wsum : centre_rad;
 }
 "#;
 

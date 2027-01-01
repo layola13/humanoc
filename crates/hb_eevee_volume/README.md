@@ -57,14 +57,17 @@ glow-off falls back exactly, GPU halo vs CPU max
 diff <= 4.2e-6 full frame SwiftShader), `sss_kernel` (Burley
 diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
-channel consumed in composite resolve), and the GPU
+channel consumed in composite resolve; object-id/depth
+rejection gather with renormalisation, CPU + GPU taps
+64..128 sharp-edge/constant-preserved), and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
 stage and buffer plan, params 2152 floats with bloom
 chain at 118..125 + light-probe DC 127..352 + SH L1
 352..1027 + SH L2 1027..2152), `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
-compute/SSBO), `gpu_kernels` (five kernel bodies) +
+compute/SSBO), `gpu_kernels` (four kernel bodies) +
+`gpu_sss` (SSS gather incl. rejection taps) +
 `gpu_bloom` (bloom halo gather + centre core kernel,
 taps unrolled from bloom.rt constants).
 The Vulkan runner (`gpu_sys`/`gpu_device`/`gpu_run`)
@@ -99,9 +102,10 @@ executed in scatter (welcome; L2 only, no L3+; baked
 from analytic proxies, not a captured cubemap/true
 GI bake; shadow
 atlas likewise analytic occluder proxies, not true
-GLB depth), SSS
-object-id/depth rejection,
-history reprojection execution, 3D-texture froxel
+GLB depth), SSS rejection against a real scene
+G-buffer (synthetic surface fields execute; per-pixel
+id/depth feed not wired), history reprojection
+execution, 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader
 software Vulkan only).

@@ -1,0 +1,206 @@
+// SSS disk-gather compute kernel (eevee line 5, SSS
+// rejection round): SPIR-V counterpart of
+// GLSL_SSS_GATHER in gpu_plan.rt and the CPU reference
+// in sss_kernel.rt -- same Burley disk samples (binding
+// 1: dx, dy, weight per sample), same formulas/order.
+// Split from gpu_kernels.rt (1000-line cap), as with
+// gpu_bloom / gpu_light_probe.
+//
+// 128 taps in four 32-tap modes over x = -3d..+3d:
+//   0..32   step edge, plain gather (pinned twin)
+//   32..64  constant field, plain (energy preservation)
+//   64..96  step edge with object-id/depth rejection:
+//           lit side object 1 depth 2, dark side object
+//           2 depth 5 (sss_kernel surface field); samples
+//           across the silhouette are rejected and the
+//           accepted weights renormalise, so the edge
+//           stays sharp instead of bleeding
+//   96..128 constant field split by disk-offset sign
+//           into centre/far objects: half the disk is
+//           rejected, renormalisation must still return
+//           the constant exactly
+// Plain modes accumulate eff_w = w in the original
+// order, so taps 0..64 are bitwise the previous kernel.
+// All-rejected fallback is the centre radiance (never
+// 0/0), mirroring sss_kernel::gather_rejected. bob
+// traced remains sole acceptance; taps are audit
+// values, never preview/ledger material.
+
+use crate::gpu_plan::GPU_SSS_TAPS;
+use crate::gpu_spirv::{ComputeModule, Id};
+use crate::sss_kernel::{self, DiskSample};
+
+pub fn kernel_sss_gather() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let gid = m.gid_x();
+    m.guard_lt(gid, GPU_SSS_TAPS);
+    let d = m.param(5);
+    let constant = m.param(6);
+    let tap32 = m.uconst(32);
+    let mode = m.udiv(gid, tap32);
+    let tap = m.umod(gid, tap32);
+    let tap_f = m.u_to_f(tap);
+    let den = m.fconst(31.0);
+    let frac = m.fdiv(tap_f, den);
+    let six = m.fconst(6.0);
+    let three = m.fconst(3.0);
+    let scaled = m.fmul(frac, six);
+    let centred = m.fsub(scaled, three);
+    let x = m.fmul(centred, d);
+    let zero_f = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    // Odd modes are the constant field, modes >= 2 reject.
+    let two_u = m.uconst(2);
+    let mode_odd = m.umod(mode, two_u);
+    let one_u = m.uconst(1);
+    let is_const = m.ieq(mode_odd, one_u);
+    let mode_lt2 = m.ult(mode, two_u);
+    let reject = m.lnot(mode_lt2);
+    // Centre surface: step modes follow sign(x), constant
+    // modes are the near object (sss_kernel fields).
+    let centre_lit = m.flt(x, zero_f);
+    let centre_near01 = m.select_f(centre_lit, one, zero_f);
+    let centre_near_v = m.select_f(is_const, one, centre_near01);
+    let near_id = m.fconst(sss_kernel::SSS_EDGE_OBJECT_NEAR as f32);
+    let far_id = m.fconst(sss_kernel::SSS_EDGE_OBJECT_FAR as f32);
+    let near_depth = m.fconst(sss_kernel::SSS_EDGE_DEPTH_NEAR);
+    let far_depth = m.fconst(sss_kernel::SSS_EDGE_DEPTH_FAR);
+    let centre_is_near = m.fge(centre_near_v, one);
+    let centre_id = m.select_f(centre_is_near, near_id, far_id);
+    let centre_depth =
+        m.select_f(centre_is_near, near_depth, far_depth);
+    let centre_step_rad = m.select_f(centre_lit, one, zero_f);
+    let centre_rad = m.select_f(is_const, constant, centre_step_rad);
+    let threshold = m.fconst(sss_kernel::SSS_REJECT_DEPTH_THRESHOLD);
+    let acc_var = m.local_float(zero_f);
+    let wsum_var = m.local_float(zero_f);
+    let zero_u = m.uconst(0);
+    let counter = m.local_uint(zero_u);
+    let labels = m.loop_begin(counter, 128);
+    let i = m.load_u(counter);
+    let stride3 = m.uconst(3);
+    let sbase = m.imul(i, stride3);
+    let dx = m.buf_load(1, sbase);
+    let off_w = m.uconst(2);
+    let w_idx = m.iadd(sbase, off_w);
+    let w = m.buf_load(1, w_idx);
+    let dx_d = m.fmul(dx, d);
+    let sample_x = m.fadd(x, dx_d);
+    let lit_c = m.flt(sample_x, zero_f);
+    let lit_step = m.select_f(lit_c, one, zero_f);
+    let lit = m.select_f(is_const, constant, lit_step);
+    // Sample surface: step modes by sample position,
+    // constant modes by disk-offset sign.
+    let dx_neg = m.flt(dx, zero_f);
+    let dx_neg01 = m.select_f(dx_neg, one, zero_f);
+    let sample_near01 = m.select_f(is_const, dx_neg01, lit_step);
+    let sample_near = m.fge(sample_near01, one);
+    let sample_id = m.select_f(sample_near, near_id, far_id);
+    let sample_depth =
+        m.select_f(sample_near, near_depth, far_depth);
+    let same_object = m.feq(sample_id, centre_id);
+    let depth_diff = m.fsub(sample_depth, centre_depth);
+    let depth_abs = m.fabs(depth_diff);
+    let depth_over = m.flt(threshold, depth_abs);
+    let depth_ok = m.lnot(depth_over);
+    let accepted_reject = m.land(same_object, depth_ok);
+    let accepted01 = m.select_f(accepted_reject, one, zero_f);
+    let keep = m.select_f(reject, accepted01, one);
+    let keep_bool = m.fge(keep, one);
+    let eff_w = m.select_f(keep_bool, w, zero_f);
+    let acc = m.load_f(acc_var);
+    let w_lit = m.fmul(eff_w, lit);
+    let acc_new = m.fadd(acc, w_lit);
+    m.store(acc_var, acc_new);
+    let wsum = m.load_f(wsum_var);
+    let wsum_new = m.fadd(wsum, eff_w);
+    m.store(wsum_var, wsum_new);
+    m.loop_end(counter, labels);
+    let acc = m.load_f(acc_var);
+    let wsum = m.load_f(wsum_var);
+    let gathered = m.fdiv(acc, wsum);
+    let has_weight = m.flt(zero_f, wsum);
+    let out = m.select_f(has_weight, gathered, centre_rad);
+    m.buf_store(2, gid, out);
+    m.finish()
+}
+
+/// CPU-vs-GPU audit of the 128 SSS taps (gpu_run report
+/// + assertion surface; pure, library-safe). Diffs are
+/// max |GPU - CPU| per mode against sss_kernel with the
+/// identical disk samples; bleed is the CPU rejection
+/// edge's max distance from the sharp 1/0 edge (0 when
+/// rejection holds), accepted_centre the accepted weight
+/// fraction at the centre tap (x just right of the edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SssTapAudit {
+    pub step_max_diff: f32,
+    pub const_max_diff: f32,
+    pub reject_max_diff: f32,
+    pub reject_const_max_diff: f32,
+    pub reject_bleed: f32,
+    pub plain_centre: f32,
+    pub reject_centre: f32,
+    pub accepted_centre: f32,
+}
+
+pub fn sss_tap_audit(
+    sss_out: &Vec<f32>,
+    d: f32,
+    constant: f32,
+    samples: &Vec<DiskSample>,
+) -> Result<SssTapAudit, &'static str> {
+    if sss_out.len() != GPU_SSS_TAPS as usize {
+        return Err("sss tap audit length mismatch");
+    }
+    let thr = sss_kernel::SSS_REJECT_DEPTH_THRESHOLD;
+    let mut audit = SssTapAudit {
+        step_max_diff: 0.0,
+        const_max_diff: 0.0,
+        reject_max_diff: 0.0,
+        reject_const_max_diff: 0.0,
+        reject_bleed: 0.0,
+        plain_centre: 0.0,
+        reject_centre: 0.0,
+        accepted_centre: 0.0,
+    };
+    let mut tap = 0usize;
+    while tap < 32 {
+        let x = (tap as f32 / 31.0 * 6.0 - 3.0) * d;
+        let plain = sss_kernel::gather_step_edge(x, d, samples)?;
+        let rej = sss_kernel::gather_step_edge_surface(
+            x, d, samples, thr, true,
+        )?;
+        let sharp = if x < 0.0 { 1.0 } else { 0.0 };
+        audit.step_max_diff =
+            audit.step_max_diff.max((sss_out[tap] - plain).abs());
+        audit.const_max_diff = audit
+            .const_max_diff
+            .max((sss_out[32 + tap] - constant).abs());
+        audit.reject_max_diff = audit
+            .reject_max_diff
+            .max((sss_out[64 + tap] - rej.value).abs());
+        audit.reject_const_max_diff = audit
+            .reject_const_max_diff
+            .max((sss_out[96 + tap] - constant).abs());
+        audit.reject_bleed =
+            audit.reject_bleed.max((rej.value - sharp).abs());
+        if tap == 16 {
+            audit.plain_centre = plain;
+            audit.reject_centre = rej.value;
+            audit.accepted_centre = rej.accepted_fraction;
+        }
+        tap += 1;
+    }
+    // Constant-surface CPU twin: rejected half-disk must
+    // still return the constant (renormalisation).
+    let const_rej =
+        sss_kernel::gather_constant_surface(constant, samples, thr)?;
+    if (const_rej.value - constant).abs() > 1.0e-6
+        || !(const_rej.accepted_fraction > 0.0
+            && const_rej.accepted_fraction < 1.0)
+    {
+        return Err("sss constant rejection not energy preserving");
+    }
+    Ok(audit)
+}

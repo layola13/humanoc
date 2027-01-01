@@ -36,8 +36,10 @@
 // the same formula (no table stored or copied either
 // side); CPU resolve looks up the generated Vec LUT, so
 // CPU-vs-GPU frame comparison also bounds LUT error.
-// Remaining blocked, loud: SSS object-id/depth rejection
-// gather against a real G-buffer (no such input here).
+// Object-id/depth rejection gather executes below
+// (gather_rejected + synthetic surface fields, GPU taps
+// 64..128); feeding it a real scene G-buffer remains
+// loud-blocked (no per-pixel id/depth input here yet).
 
 pub const SSS_TRUNCATE: f32 = 16.0;
 pub const SSS_TRUNCATE_CDF: f32 = 0.9963790093708328;
@@ -371,4 +373,190 @@ pub fn sss_scatter_rgb(
         i += 1;
     }
     Ok(out)
+}
+
+/// Object-id / depth rejection gather (this round; the
+/// blocked item registered in the header). Screen-space
+/// SSS must not bleed across a silhouette: a disk sample
+/// is accepted only when it belongs to the same object as
+/// the centre pixel AND its view depth is within
+/// `depth_threshold` of the centre depth. Rejected
+/// samples contribute neither radiance nor weight; the
+/// accepted weights renormalise, so a constant field is
+/// preserved exactly no matter how much weight was
+/// rejected (energy conservation), and a step edge
+/// between two objects stays sharp instead of blurring
+/// across. If every sample is rejected (accepted weight
+/// exactly 0) the result falls back to the centre
+/// radiance with accepted_fraction 0 -- never a 0/0, and
+/// the fraction makes the fallback auditable. Semantics
+/// reimplemented from the published screen-space SSS
+/// model; no upstream code or table copied. The surface
+/// fields below are the synthetic G-buffer stand-ins the
+/// CPU/GPU taps share formula-for-formula; feeding a real
+/// scene G-buffer (per-pixel id/depth from the deferred
+/// frame) stays loud-blocked in the exec doc.
+pub const SSS_REJECT_DEPTH_THRESHOLD: f32 = 0.5;
+pub const SSS_EDGE_DEPTH_NEAR: f32 = 2.0;
+pub const SSS_EDGE_DEPTH_FAR: f32 = 5.0;
+pub const SSS_EDGE_OBJECT_NEAR: u32 = 1;
+pub const SSS_EDGE_OBJECT_FAR: u32 = 2;
+
+/// One G-buffer surface sample at a disk offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SssSurfaceTap {
+    pub radiance: f32,
+    pub object_id: u32,
+    pub depth: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SssRejectResult {
+    pub value: f32,
+    /// Accepted weight / total disk weight, in [0, 1].
+    pub accepted_fraction: f32,
+    pub rejected: usize,
+}
+
+/// Rejection gather over explicit surface taps (one per
+/// disk sample, same order). Bad threshold, length
+/// mismatch, non-finite radiance/depth or negative
+/// sample weight is a loud error, never a silent clamp.
+pub fn gather_rejected(
+    centre: SssSurfaceTap,
+    taps: &Vec<SssSurfaceTap>,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+) -> Result<SssRejectResult, &'static str> {
+    if samples.len() == 0 || taps.len() != samples.len() {
+        return Err("sss rejection tap/sample length mismatch");
+    }
+    if !(depth_threshold >= 0.0) || !depth_threshold.is_finite() {
+        return Err("sss rejection depth threshold bad");
+    }
+    if !centre.radiance.is_finite() || !centre.depth.is_finite() {
+        return Err("sss rejection centre not finite");
+    }
+    let mut acc = 0.0f32;
+    let mut w_acc = 0.0f32;
+    let mut w_total = 0.0f32;
+    let mut rejected = 0usize;
+    let mut i = 0usize;
+    while i < samples.len() {
+        let w = samples[i].weight;
+        let t = taps[i];
+        if !(w >= 0.0) || !w.is_finite() {
+            return Err("sss rejection sample weight bad");
+        }
+        if !t.radiance.is_finite() || !t.depth.is_finite() {
+            return Err("sss rejection tap not finite");
+        }
+        w_total += w;
+        let same_object = t.object_id == centre.object_id;
+        let depth_ok =
+            (t.depth - centre.depth).abs() <= depth_threshold;
+        if same_object && depth_ok {
+            acc += w * t.radiance;
+            w_acc += w;
+        } else {
+            rejected += 1;
+        }
+        i += 1;
+    }
+    if !(w_total > 0.0) {
+        return Err("sss rejection total weight not positive");
+    }
+    let value = if w_acc > 0.0 {
+        acc / w_acc
+    } else {
+        centre.radiance
+    };
+    Ok(SssRejectResult {
+        value,
+        accepted_fraction: w_acc / w_total,
+        rejected,
+    })
+}
+
+/// Step-edge surface field: lit side (position < 0) is
+/// radiance 1 at SSS_EDGE_DEPTH_NEAR, dark side radiance
+/// 0 at SSS_EDGE_DEPTH_FAR. With `object_split` the two
+/// sides are different objects; without it they share one
+/// object id so only the depth test can reject (the two
+/// rejection arms are separately exercisable). Centre
+/// tap follows the sign of x, exactly as the GPU kernel
+/// derives it. A threshold >= the depth jump with no
+/// object split reproduces gather_step_edge exactly.
+pub fn gather_step_edge_surface(
+    x: f32,
+    d: f32,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+    object_split: bool,
+) -> Result<SssRejectResult, &'static str> {
+    if !(d > 0.0) || !x.is_finite() {
+        return Err("sss rejection edge needs d > 0, finite x");
+    }
+    let side = |pos: f32| -> SssSurfaceTap {
+        if pos < 0.0 {
+            SssSurfaceTap {
+                radiance: 1.0,
+                object_id: SSS_EDGE_OBJECT_NEAR,
+                depth: SSS_EDGE_DEPTH_NEAR,
+            }
+        } else {
+            SssSurfaceTap {
+                radiance: 0.0,
+                object_id: if object_split {
+                    SSS_EDGE_OBJECT_FAR
+                } else {
+                    SSS_EDGE_OBJECT_NEAR
+                },
+                depth: SSS_EDGE_DEPTH_FAR,
+            }
+        }
+    };
+    let mut taps: Vec<SssSurfaceTap> = Vec::new();
+    let mut i = 0usize;
+    while i < samples.len() {
+        taps.push(side(x + samples[i].dx * d));
+        i += 1;
+    }
+    gather_rejected(side(x), &taps, samples, depth_threshold)
+}
+
+/// Constant-radiance surface field split by disk-offset
+/// sign: dx < 0 samples are the centre object at near
+/// depth, the rest a far object. Rejection discards the
+/// far half of the disk; renormalisation must still
+/// return the constant exactly (energy conservation
+/// under rejection, the GPU constant-reject taps).
+pub fn gather_constant_surface(
+    value: f32,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+) -> Result<SssRejectResult, &'static str> {
+    if !value.is_finite() {
+        return Err("sss rejection constant not finite");
+    }
+    let centre = SssSurfaceTap {
+        radiance: value,
+        object_id: SSS_EDGE_OBJECT_NEAR,
+        depth: SSS_EDGE_DEPTH_NEAR,
+    };
+    let mut taps: Vec<SssSurfaceTap> = Vec::new();
+    let mut i = 0usize;
+    while i < samples.len() {
+        if samples[i].dx < 0.0 {
+            taps.push(centre);
+        } else {
+            taps.push(SssSurfaceTap {
+                radiance: value,
+                object_id: SSS_EDGE_OBJECT_FAR,
+                depth: SSS_EDGE_DEPTH_FAR,
+            });
+        }
+        i += 1;
+    }
+    gather_rejected(centre, &taps, samples, depth_threshold)
 }

@@ -725,3 +725,71 @@ bake 仍未做，本轮攻的是 SH L2 一项）；其余同上
 拒绝、temporal reprojection、bloom ring 非 mip
 pyramid、froxel 3D 纹理形态、真 GPU 帧率未验）。
 探针 L2 方向性一项残余本轮解除。
+
+## SSS object-id/depth rejection gather（线5，本轮）
+
+攻残余「SSS object-id/depth 拒绝 gather 未接」：屏幕空间
+SSS 盘采样不再跨轮廓渗光。样本接受条件 = 与中心像素
+同 object-id 且 |depth 差| ≤ 阈值 0.5（自有登记值，
+`SSS_REJECT_DEPTH_THRESHOLD` 单源）；拒绝样本辐射与权重
+一并剔除、接受权重重归一——能量守恒：常量场无论拒绝
+多少权重仍恰还原常量，阶跃边保持锐利；全拒绝时回退
+中心辐射、accepted_fraction=0 可审计，永不 0/0。
+语义按公开屏幕空间 SSS 模型重实现，GPL 一行不抄、
+无 LUT 数据。**防双计不变**：拒绝只改 SSS gather 权重，
+不新增能量源；bloom 喂入仍 integrated in-scatter 单独
+导出（本轮 bloom 数字逐位不变，见下）。
+
+**形态**：`sss_kernel` 新增 `gather_rejected`（显式
+surface taps：radiance/object_id/depth）+ 合成 G-buffer
+面 `gather_step_edge_surface`（亮侧 object 1/depth 2、
+暗侧 object 2/depth 5；`object_split=false` 时同 id
+只剩深度臂）与 `gather_constant_surface`（盘偏移符号
+分中心/远物体）。GPU SSS taps 64→**128**（新模块
+`gpu_sss.rt`，gpu_kernels 1000 行上限拆分）：0..32
+plain 阶跃、32..64 plain 常量（算术序不变、逐位孪生）、
+64..96 拒绝阶跃、96..128 拒绝常量；GLSL 镜像 +
+手发 SPIR-V（625 words，dispatch groups 1→2）与 CPU
+逐式同权。`gpu_sss::sss_tap_audit` 做四模式 CPU/GPU
+对拍进 gpu_run 报告+断言。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧 welcome/car 同跑）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 183→**189**（+6 selftest_sss_reject：锐边
+  vs plain 渗光、id/深度双臂分离+宽阈值还原 plain、
+  常量重归一、全拒绝回退+阈值边界含等号、负探针
+  阈值负/NaN/长度不符/非有限 tap/坏 d 大声、GLSL/
+  SPIR-V/stage 链）；probe 72 ok、gpu_probe 60 ok。
+- CPU（256 对盘采样）：x=+0.1d 拒绝值 **0.000000**
+  vs plain **0.437497** 渗光，accepted_fraction
+  **0.562498**；常量 0.7 拒绝半盘后 **0.699997**
+  （f32 权重和舍入，门 1e-5）、accepted **0.499998**。
+- GPU=CPU 六位：reject tap max diff **0.00000000**、
+  reject-const max diff **0.00000048**、bleed
+  **0.00000000**、plain centre 0.437500、reject centre
+  恰 0、accepted centre 0.562500；plain taps diff
+  0 / const 8.3e-7 不变。
+- 不回退：welcome occupied 1,240,344、meanT
+  0.924560/0.924561、bloom bright 45806/cover 40326；
+  car occupied 975,346、meanT 0.547655、bloom bright
+  1232/cover 1371——与 SH L2 轮逐位一致（拒绝不进
+  scatter/bloom 喂入，无双计）；sentinel 0。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt（含 gpu_sss_reject_* 全统计），只在 build/，
+  不进 preview/台账；bob traced 唯一验收。负探针：
+  无 ICD → BLOCKED exit 3 无帧不回退 CPU。hb_cli
+  构建核查 ok（gpu_sss 纯模块不破主构建、不链
+  libvulkan）。
+
+残余（大声登记，不假修）：拒绝 gather 的 surface 面是
+合成 G-buffer 替身，真场景 per-pixel object-id/depth
+喂入未接（analytic resolve 无 G-buffer，待跨线几何帧
+合并）；SH 只到 L2（无 L3+）、探针烘焙自解析代理非
+捕获 cubemap/真 GI；其余同上（module execute
+GPU_BLOCKED、temporal reprojection、bloom ring 非 mip
+pyramid、froxel 3D 纹理形态、真 GPU 帧率未验）。
+SSS rejection 执行一项残余本轮解除。

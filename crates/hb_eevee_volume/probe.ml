@@ -169,6 +169,20 @@ let () =
     (Printf.sprintf "T(1) %.8f lut %.8f max_err %.8f"
        (value "sss_transmit_u1") (value "sss_lut_lookup_u1")
        (value "sss_lut_max_error"));
+  (* Object-id/depth rejection: sharp at x=+0.1d where the
+     plain gather bleeds; constant preserved with exactly
+     half the disk weight rejected (renormalisation). *)
+  check "sss rejection sharp edge + constant preserved"
+    (near (value "sss_reject_edge") 0. 1e-6
+     && value "sss_plain_edge" > 0.2
+     && value "sss_reject_accepted" > 0.
+     && value "sss_reject_accepted" < 1.
+     && near (value "sss_reject_const") 0.7 1e-5
+     && near (value "sss_reject_const_accepted") 0.5 1e-5)
+    (Printf.sprintf "reject %.6f plain %.6f accepted %.6f const %.6f/%.6f"
+       (value "sss_reject_edge") (value "sss_plain_edge")
+       (value "sss_reject_accepted") (value "sss_reject_const")
+       (value "sss_reject_const_accepted"));
   (* Exec frame: stat lines + independent PPM byte audit *)
   check "exec grid 80x45x64"
     (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
@@ -466,6 +480,7 @@ let () =
       "src/bloom.rt"; "src/gpu_bloom.rt";
       "src/selftest_bloom.rt"; "src/light_probe.rt";
       "src/gpu_light_probe.rt"; "src/selftest_light_probe.rt";
+      "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

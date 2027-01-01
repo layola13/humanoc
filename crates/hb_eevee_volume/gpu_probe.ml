@@ -199,12 +199,32 @@ let () =
     (value "gpu_sss_const_max_diff" <= 1e-5)
     (Printf.sprintf "max diff %.8f"
        (value "gpu_sss_const_max_diff"));
+  (* Object-id/depth rejection taps 64..128: GPU matches
+     CPU rejection gather, edge sharp (bleed 0, centre tap
+     exactly 0 where plain bleeds), constant preserved
+     under rejection (renormalisation). *)
+  check "gpu sss rejection sharp + constant preserved"
+    (value "gpu_sss_reject_max_diff" <= 1e-4
+     && value "gpu_sss_reject_const_max_diff" <= 1e-5
+     && value "cpu_sss_reject_bleed" <= 1e-6
+     && value "cpu_sss_plain_centre" > 0.2
+     && value "cpu_sss_reject_centre" = 0.
+     && value "gpu_sss_reject_tap80" = 0.
+     && value "cpu_sss_reject_accepted_centre" > 0.
+     && value "cpu_sss_reject_accepted_centre" < 1.)
+    (Printf.sprintf
+       "reject diff %.8f const diff %.8f bleed %.8f plain %.6f accepted %.6f"
+       (value "gpu_sss_reject_max_diff")
+       (value "gpu_sss_reject_const_max_diff")
+       (value "cpu_sss_reject_bleed")
+       (value "cpu_sss_plain_centre")
+       (value "cpu_sss_reject_accepted_centre"));
   check "gpu dispatch groups cover stages"
     (value "gpu_stage_occupancy_groups" = 3600.
      && value "gpu_stage_scatter_groups" = 3600.
      && value "gpu_stage_integrate_groups" = 57.
      && value "gpu_stage_resolve_groups" = 900.
-     && value "gpu_stage_sss_gather_groups" = 1.
+     && value "gpu_stage_sss_gather_groups" = 2.
      && value "gpu_stage_bloom_groups" = 900.)
     "";
   (* PPM evidence audit: header/size + mean bytes vs the
@@ -333,7 +353,7 @@ let () =
      && fv "gpu_stage_scatter_groups" = 25680.
      && fv "gpu_stage_integrate_groups" = 402.
      && fv "gpu_stage_resolve_groups" = 6405.
-     && fv "gpu_stage_sss_gather_groups" = 1.
+     && fv "gpu_stage_sss_gather_groups" = 2.
      && fv "gpu_stage_bloom_groups" = 6405.)
     "";
   check "welcome full sentinel + occupancy vs CPU"
@@ -612,7 +632,8 @@ let () =
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
       "src/bloom.rt"; "src/gpu_bloom.rt";
-      "src/selftest_bloom.rt";
+      "src/selftest_bloom.rt"; "src/gpu_sss.rt";
+      "src/selftest_sss_reject.rt";
       "src/gpu_main.rt"; "gpu_probe.ml" ]
   in
   List.iter
