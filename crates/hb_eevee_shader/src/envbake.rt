@@ -1,0 +1,474 @@
+// Scene-baked envAtlas texture (eevee branch,
+// line 8/8): replaces the analytic generated env
+// texture (crate::channels::env_color gradient) as
+// the binding-1 upload with a real bake -- every
+// octahedral texel casts SUBSAMPLES x SUBSAMPLES
+// rays from the capture point into a capture scene
+// built from the welcome frame values (crate::frame:
+// world background #263034, skyboxIntensity, exp2
+// fog, two rect spots, glow emissives x3, floor
+// diffuse) and integrates the nearest hit:
+//   glow discs   emissive softboxes centred on the
+//                two spot positions, facing the
+//                capture point, glow_l/glow_r
+//                premultiplied emission colours;
+//   floor plane  y = FLOOR_Y, floor diffuse lit by
+//                both spots (distance + cone
+//                attenuation, same params as the
+//                frame emission) + world ambient;
+//   backdrop     z = BACKDROP_Z plane, unlit
+//                background (frame backdrop row);
+//   miss         world background.
+// Fog mixes hit colour toward the background by
+// distance, as the frame emission does. The baked
+// RGBA8 texture is what probe.ml uploads at binding
+// 1 and the env/all channel bands sample on
+// SwiftShader (software Vulkan); the analytic
+// gradient stays only as a CPU comparison reference
+// in selftest, never uploaded.
+//
+// Honest residuals (ledger blocked #12): capture
+// geometry placement (disc radius, floor/backdrop
+// planes, capture point = light target) is a bake
+// setup composed from frame values, NOT welcome
+// Extract geometry -- body/logo meshes are not in
+// the bake scene and no Eevee sphere-probe pass
+// runs; RGBA8 clamps the x3 glow HDR (counted in
+// stats, loud); single mip level, so the fragment
+// roughness lod clamps (no roughness prefilter
+// chain yet). bob traced remains sole acceptance;
+// baked texture and frames land in build/ only.
+
+use crate::channels::{env_atlas_rgba, octa_decode, ENV_SIZE};
+use crate::frame::{
+    ambient_color, light_dir, lower_frame_fragment,
+    FrameFeatures, BACKGROUND, FOG_DENSITY, FRAME_ROWS,
+    LIGHT_COLOR, LIGHT_PARAMS, LIGHT_POS, LIGHT_TARGET,
+};
+
+pub const CAPTURE_POS: [f32; 3] = LIGHT_TARGET;
+pub const GLOW_RADIUS: f32 = 0.9;
+pub const FLOOR_Y: f32 = -1.5;
+pub const BACKDROP_Z: f32 = -1.0;
+pub const SUBSAMPLES: usize = 4;
+// glow_l / glow_r rows in FRAME_ROWS (emission x3).
+const GLOW_ROWS: [usize; 2] = [7, 8];
+
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub enum BakeHit {
+    Glow(usize),
+    Floor,
+    Backdrop,
+    World,
+}
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct EnvBake {
+    pub rgba: Vec<u8>,
+    pub texels: usize,
+    pub glow_subsamples: usize,
+    pub floor_subsamples: usize,
+    pub backdrop_subsamples: usize,
+    pub world_subsamples: usize,
+    // Texels whose linear colour exceeded 1.0 in some
+    // channel and clamped into RGBA8 (HDR loss, loud).
+    pub clamped_texels: usize,
+    pub mean_rgb: [f32; 3],
+    pub max_linear: f32,
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn normalize(d: [f32; 3]) -> [f32; 3] {
+    let len = dot(d, d).sqrt();
+    [d[0] / len, d[1] / len, d[2] / len]
+}
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+// Spot diffuse at a floor point: same attenuation
+// shape as the frame emission (intensity / d^2,
+// range falloff, cone smoothstep between the
+// cosines in LIGHT_PARAMS).
+fn floor_color(p: [f32; 3]) -> [f32; 3] {
+    let albedo = FRAME_ROWS[0].base_color;
+    let amb = ambient_color();
+    let mut c = [
+        albedo[0] * amb[0] * 4.0,
+        albedo[1] * amb[1] * 4.0,
+        albedo[2] * amb[2] * 4.0,
+    ];
+    for i in 0..2 {
+        let to_light = sub(LIGHT_POS[i], p);
+        let dist = dot(to_light, to_light).sqrt();
+        let l = normalize(to_light);
+        let ndl = l[1].max(0.0);
+        let range = LIGHT_PARAMS[1];
+        let fall = clamp01(1.0 - dist / range);
+        let cosang = dot(
+            normalize(sub(p, LIGHT_POS[i])),
+            light_dir(i),
+        );
+        let cone = clamp01(
+            (cosang - LIGHT_PARAMS[3])
+                / (LIGHT_PARAMS[2] - LIGHT_PARAMS[3]),
+        );
+        let att = LIGHT_PARAMS[0] / (dist * dist)
+            * fall
+            * fall
+            * cone
+            * cone
+            * ndl;
+        for k in 0..3 {
+            c[k] += albedo[k] * LIGHT_COLOR[i][k] * att;
+        }
+    }
+    c
+}
+
+fn fog_mix(c: [f32; 3], dist: f32) -> [f32; 3] {
+    let x = dist * FOG_DENSITY;
+    let f = (-(x * x)).exp();
+    [
+        BACKGROUND[0] + (c[0] - BACKGROUND[0]) * f,
+        BACKGROUND[1] + (c[1] - BACKGROUND[1]) * f,
+        BACKGROUND[2] + (c[2] - BACKGROUND[2]) * f,
+    ]
+}
+
+// One bake ray: nearest hit among glow discs, floor
+// and backdrop planes; world background on miss.
+// Returns linear colour (pre-clamp) + hit kind.
+pub fn bake_ray(dir: [f32; 3]) -> ([f32; 3], BakeHit) {
+    let origin = CAPTURE_POS;
+    let mut best_t = f32::MAX;
+    let mut best = (BACKGROUND, BakeHit::World);
+    // Glow discs facing the capture point.
+    for i in 0..2 {
+        let centre = LIGHT_POS[i];
+        let normal = normalize(sub(origin, centre));
+        let denom = dot(dir, normal);
+        if denom.abs() < 0.0001 {
+            continue;
+        }
+        let t = dot(sub(centre, origin), normal) / denom;
+        if t <= 0.0 || t >= best_t {
+            continue;
+        }
+        let p = [
+            origin[0] + dir[0] * t,
+            origin[1] + dir[1] * t,
+            origin[2] + dir[2] * t,
+        ];
+        let d = sub(p, centre);
+        if dot(d, d) <= GLOW_RADIUS * GLOW_RADIUS {
+            best_t = t;
+            best = (
+                fog_mix(FRAME_ROWS[GLOW_ROWS[i]].emission_color, t),
+                BakeHit::Glow(i),
+            );
+        }
+    }
+    // Floor plane (bounded stage extent).
+    if dir[1] < -0.0001 {
+        let t = (FLOOR_Y - origin[1]) / dir[1];
+        if t > 0.0 && t < best_t {
+            let px = origin[0] + dir[0] * t;
+            let pz = origin[2] + dir[2] * t;
+            if px.abs() <= 4.0 && pz >= -2.0 && pz <= 4.0 {
+                best_t = t;
+                best = (
+                    fog_mix(
+                        floor_color([px, FLOOR_Y, pz]),
+                        t,
+                    ),
+                    BakeHit::Floor,
+                );
+            }
+        }
+    }
+    // Backdrop plane (bounded).
+    if dir[2] < -0.0001 {
+        let t = (BACKDROP_Z - origin[2]) / dir[2];
+        if t > 0.0 && t < best_t {
+            let px = origin[0] + dir[0] * t;
+            let py = origin[1] + dir[1] * t;
+            if px.abs() <= 4.0 && py.abs() <= 3.0 {
+                best_t = t;
+                best = (BACKGROUND, BakeHit::Backdrop);
+            }
+        }
+    }
+    best
+}
+
+// Bake the full octahedral atlas: SUBSAMPLES^2 rays
+// per texel integrated in linear space, clamped to
+// RGBA8 with the clamp counted, never silent.
+pub fn bake_env_atlas() -> EnvBake {
+    let mut rgba: Vec<u8> = Vec::new();
+    let mut glow = 0usize;
+    let mut floor = 0usize;
+    let mut backdrop = 0usize;
+    let mut world = 0usize;
+    let mut clamped = 0usize;
+    let mut sum = [0.0f32; 3];
+    let mut max_linear = 0.0f32;
+    let rays = (SUBSAMPLES * SUBSAMPLES) as f32;
+    for y in 0..ENV_SIZE {
+        for x in 0..ENV_SIZE {
+            let mut acc = [0.0f32; 3];
+            for sy in 0..SUBSAMPLES {
+                for sx in 0..SUBSAMPLES {
+                    let uv = [
+                        (x as f32
+                            + (sx as f32 + 0.5)
+                                / SUBSAMPLES as f32)
+                            / ENV_SIZE as f32,
+                        (y as f32
+                            + (sy as f32 + 0.5)
+                                / SUBSAMPLES as f32)
+                            / ENV_SIZE as f32,
+                    ];
+                    let (c, hit) =
+                        bake_ray(octa_decode(uv));
+                    match hit {
+                        BakeHit::Glow(_) => glow += 1,
+                        BakeHit::Floor => floor += 1,
+                        BakeHit::Backdrop => backdrop += 1,
+                        BakeHit::World => world += 1,
+                    }
+                    for k in 0..3 {
+                        acc[k] += c[k] / rays;
+                    }
+                }
+            }
+            let mut texel_clamped = false;
+            for k in 0..3 {
+                if acc[k] > max_linear {
+                    max_linear = acc[k];
+                }
+                if acc[k] > 1.0 {
+                    texel_clamped = true;
+                }
+                sum[k] += clamp01(acc[k]);
+                rgba.push(
+                    (clamp01(acc[k]) * 255.0 + 0.5) as u8,
+                );
+            }
+            if texel_clamped {
+                clamped += 1;
+            }
+            rgba.push(255);
+        }
+    }
+    let texels = ENV_SIZE * ENV_SIZE;
+    EnvBake {
+        rgba,
+        texels,
+        glow_subsamples: glow,
+        floor_subsamples: floor,
+        backdrop_subsamples: backdrop,
+        world_subsamples: world,
+        clamped_texels: clamped,
+        mean_rgb: [
+            sum[0] / texels as f32,
+            sum[1] / texels as f32,
+            sum[2] / texels as f32,
+        ],
+        max_linear,
+    }
+}
+
+// CPU nearest sample of the baked atlas along a
+// direction (mirror of the GPU octahedral lookup at
+// lod 0, nearest texel).
+pub fn sample_baked(rgba: &[u8], dir: [f32; 3]) -> [f32; 3] {
+    let uv = crate::channels::octa_encode(dir);
+    let x = ((clamp01(uv[0]) * ENV_SIZE as f32) as usize)
+        .min(ENV_SIZE - 1);
+    let y = ((clamp01(uv[1]) * ENV_SIZE as f32) as usize)
+        .min(ENV_SIZE - 1);
+    let at = (y * ENV_SIZE + x) * 4;
+    [
+        rgba[at] as f32 / 255.0,
+        rgba[at + 1] as f32 / 255.0,
+        rgba[at + 2] as f32 / 255.0,
+    ]
+}
+
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+pub fn selftest() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let bake = bake_env_atlas();
+
+    // Shape + determinism: same bake, same bytes.
+    let again = bake_env_atlas();
+    if bake.rgba.len() != ENV_SIZE * ENV_SIZE * 4
+        || bake.texels != ENV_SIZE * ENV_SIZE
+        || again.rgba != bake.rgba
+    {
+        return Err("envbake shape/determinism");
+    }
+    n += 1;
+
+    // Hit accounting: every subsample ray classified,
+    // all four kinds present, glow discs are a small
+    // solid angle (not a gradient wash).
+    let total = bake.texels * SUBSAMPLES * SUBSAMPLES;
+    let counted = bake.glow_subsamples
+        + bake.floor_subsamples
+        + bake.backdrop_subsamples
+        + bake.world_subsamples;
+    if counted != total
+        || bake.glow_subsamples == 0
+        || bake.glow_subsamples * 4 >= total
+        || bake.floor_subsamples == 0
+        || bake.backdrop_subsamples == 0
+        || bake.world_subsamples == 0
+    {
+        return Err("envbake hit accounting");
+    }
+    n += 1;
+
+    // Glow directions: linear bake ray has the right
+    // hue (left cool g>r, right warm r>g) -- discs
+    // sit where the spots are, not painted by
+    // azimuth like the analytic gradient. The RGBA8
+    // sample saturates (x3 emission clamps, hue lost
+    // in LDR -- the counted HDR residual below).
+    let (left_lin, left_hit) = bake_ray(normalize(
+        sub(LIGHT_POS[0], CAPTURE_POS),
+    ));
+    let (right_lin, right_hit) = bake_ray(normalize(
+        sub(LIGHT_POS[1], CAPTURE_POS),
+    ));
+    let left = sample_baked(
+        &bake.rgba[..],
+        normalize(sub(LIGHT_POS[0], CAPTURE_POS)),
+    );
+    let right = sample_baked(
+        &bake.rgba[..],
+        normalize(sub(LIGHT_POS[1], CAPTURE_POS)),
+    );
+    if left_hit != BakeHit::Glow(0)
+        || right_hit != BakeHit::Glow(1)
+        || !(left_lin[1] > left_lin[0] && left_lin[1] > 2.0)
+        || !(right_lin[0] > right_lin[1]
+            && right_lin[0] > 2.0)
+        || !(left[1] > 0.9 && right[0] > 0.9)
+    {
+        return Err("envbake glow hue/brightness");
+    }
+    n += 1;
+
+    // Down = lit floor (dark), back = backdrop
+    // background, up = world background: three
+    // distinct scene regions, floor darkest.
+    let down = sample_baked(&bake.rgba[..], [0.0, -1.0, 0.0]);
+    let back = sample_baked(&bake.rgba[..], [0.0, 0.0, -1.0]);
+    let up = sample_baked(&bake.rgba[..], [0.0, 1.0, 0.0]);
+    if !(down[1] < back[1] - 0.03)
+        || !near(back[0], BACKGROUND[0], 0.01)
+        || !near(back[1], BACKGROUND[1], 0.01)
+        || !near(up[1], BACKGROUND[1], 0.01)
+    {
+        return Err("envbake floor/backdrop/world");
+    }
+    n += 1;
+
+    // HDR clamp is real and counted: glow emission
+    // x3 exceeds RGBA8, clamped texels exist but are
+    // a minority, linear max near the x3 emission.
+    if bake.clamped_texels == 0
+        || bake.clamped_texels * 4 >= bake.texels
+        || !(bake.max_linear > 2.0 && bake.max_linear < 3.5)
+    {
+        return Err("envbake hdr clamp accounting");
+    }
+    n += 1;
+
+    // Subsample integration leaves partial texels at
+    // disc edges (anti-aliased bake, not a hard mask):
+    // some texels sit strictly between background and
+    // saturated glow.
+    let mut partial = 0usize;
+    let mut i = 0usize;
+    while i < bake.texels {
+        let lum = (bake.rgba[i * 4] as f32
+            + bake.rgba[i * 4 + 1] as f32
+            + bake.rgba[i * 4 + 2] as f32)
+            / (3.0 * 255.0);
+        if lum > 0.30 && lum < 0.90 {
+            partial += 1;
+        }
+        i += 1;
+    }
+    if partial == 0 {
+        return Err("envbake disc edge partial texels");
+    }
+    n += 1;
+
+    // Baked != analytic generated gradient: mean
+    // absolute byte difference is large and the baked
+    // atlas is darker on average (scene background,
+    // not a bright sky wash). The gradient is a
+    // comparison reference only, never uploaded.
+    let analytic = env_atlas_rgba();
+    let mut diff = 0.0f32;
+    let mut analytic_sum = 0.0f32;
+    let mut j = 0usize;
+    while j < bake.texels {
+        for k in 0..3 {
+            let b = bake.rgba[j * 4 + k] as f32 / 255.0;
+            let a = analytic[j * 4 + k] as f32 / 255.0;
+            diff += (b - a).abs();
+            analytic_sum += a;
+        }
+        j += 1;
+    }
+    let mean_diff = diff / (bake.texels * 3) as f32;
+    let analytic_mean =
+        analytic_sum / (bake.texels * 3) as f32;
+    let baked_mean =
+        (bake.mean_rgb[0] + bake.mean_rgb[1] + bake.mean_rgb[2])
+            / 3.0;
+    if !(mean_diff > 0.05 && baked_mean < analytic_mean) {
+        return Err("envbake differs from generated gradient");
+    }
+    n += 1;
+
+    // Strict-gate tie: the floor row with only the
+    // env channel lowers through hb_pc_spirv with
+    // exactly the envAtlas sampler (set 0 binding 1,
+    // used) that this baked texture binds to.
+    let lowered = lower_frame_fragment(
+        &FRAME_ROWS[0],
+        FrameFeatures {
+            shadow: false,
+            env_atlas: true,
+            planar: false,
+        },
+    )
+    .map_err(|_| "envbake env fragment lower")?;
+    if lowered.sampler_infos.len() != 1
+        || lowered.sampler_infos[0].name != "envAtlas"
+        || lowered.sampler_infos[0].set != 0
+        || lowered.sampler_infos[0].binding != 1
+        || !lowered.sampler_infos[0].used
+        || lowered.words.is_empty()
+    {
+        return Err("envbake sampler binding gate");
+    }
+    n += 1;
+
+    Ok(n)
+}

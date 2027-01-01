@@ -5,8 +5,8 @@
    C harness in build/: module load + pipeline link 7/7,
    corrupted module rejected at pipeline creation (forked),
    welcome frame 854x480 5 bands, channel frame 5 bands
-   (none/env/planar/shadow/all, generated textures bound
-   bindings 1..3), bloom-extract frame. Frames build/ only,
+   (none/env/planar/shadow/all, scene-baked envAtlas +
+   generated planar/shadow bound 1..3), bloom frame. build/ only,
    never preview/ledger; bob traced sole acceptance truth.
    Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml
    Exit 0 ok; 3 BLOCKED (cc/libvulkan/ICD missing); 1 mismatch. *)
@@ -661,9 +661,9 @@ int main(int argc, char** argv) {
         printf("frame ppm -> %s (build/ only, not preview/ledger)\n",
                argv[20]);
         /* ---- Channel frame: floor row, 5 bands
-           none/env/planar/shadow/all, generated
-           textures bound at bindings 1..3 (envAtlas
-           octahedral, planar reflection, shadow PCF).
+           none/env/planar/shadow/all, scene-baked
+           envAtlas + generated planar/shadow bound
+           at bindings 1..3 (octahedral/planar/PCF).
            Reflect channels truly sample; verdicts are
            the CPU-analytic directions (env/planar
            brighten, shadow darkens centre). ---- */
@@ -916,7 +916,7 @@ let variants = [
   "eevee-shader-gpu-frame-logo-emission.uniform.bin";
   "eevee-shader-gpu-frame-world-background.uniform.bin";
   "eevee-shader-gpu-frame.ppm";
-  (* Channel bands + generated textures + bloom. *)
+  (* Channel bands + baked/generated textures + bloom. *)
   "eevee-shader-gpu-channel-none.frag.spv";
   "eevee-shader-gpu-channel-env.frag.spv";
   "eevee-shader-gpu-channel-planar.frag.spv";
