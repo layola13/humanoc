@@ -16,20 +16,26 @@
 // This module replaces the constant with a directional
 // field built from the declared studio layout, plus a
 // one-bounce term from the declared body/floor:
-//   * EnvField: per-channel L1 directional moment of
-//     the declared lights (power-weighted colour
-//     centroid direction) plus a hemisphere term (studio
-//     env bright above, dark floor below), tinted by the
-//     power-weighted light colour. The spherical mean
-//     of the diffuse factor is exactly the old constant
-//     env (linear term integrates to zero over the
-//     sphere; moment magnitude capped so the factor
-//     stays positive), so this redistributes the env
-//     budget directionally instead of adding energy.
-//     Diffuse uses the cosine-lobe L1 weight; specular
+//   * EnvField: one directional lobe per declared
+//     light (power-weighted colour weight, lobe
+//     direction toward the light) plus a hemisphere
+//     term (studio env bright above, dark floor
+//     below). The earlier single per-channel L1
+//     centroid cancelled the teal-left / warm-right
+//     softboxes against each other (welcome spatial
+//     diagnosis 2027-01-01: bob-teal left third of
+//     frame delta G -6.9 / R +10.4, right teal
+//     delta G +9.7 -- separation, not level, was
+//     missing). Lobe weights sum to the tint, so
+//     the spherical mean is exactly the old constant
+//     env (linear terms integrate to zero over the
+//     sphere; directionality < 1 keeps the factor
+//     positive), redistributing the env budget by
+//     direction and colour instead of adding energy.
+//     Diffuse uses the cosine-lobe weight; specular
 //     samples the same field along the reflection
 //     direction with roughness damping the
-//     directionality (mip blur of the env lobe).
+//     directionality (mip blur of the env lobes).
 //   * BounceField: body diffuse bounce (form factor
 //     A_proj/(pi d^2) x receiver cosine, body radiance
 //     from its albedo x direct+env irradiance at the
@@ -44,30 +50,31 @@
 // copied from Eevee (GPL). bob traced sole acceptance;
 // eevee frames stay in build/, never preview/ledger.
 // Residuals registered in docs/EEVEE_CORE_EXEC.md:
-// single L1 lobe (no envAtlas asset, no L2+), bounce
-// is one analytic bounce (no multi-bounce, no
-// occlusion), panel-position bright-core gap remains.
+// per-light linear lobes (no envAtlas asset, no
+// higher-order/env-map sampling), bounce is one
+// analytic bounce (no multi-bounce, no occlusion),
+// panel-position bright-core gap remains.
 
 use crate::defines::{eevee_err, EeveeResult};
 
-/// Directional strength of the env L1 term. Factorial
-/// vs bob traced (2027-01-01): 0.85 closed welcome
-/// mean G to -0.9 but over-lifted R/B/dark/halo and
-/// car overhead env; 0.50 keeps the teal/warm G
-/// separation with the env scales recalibrated
+/// Directional strength of the env lobe terms.
+/// Factorial vs bob traced (2027-01-01): the old
+/// single-centroid form at 0.85 closed welcome mean
+/// G to -0.9 but over-lifted R/B/dark/halo and car
+/// overhead env; 0.50 with env scales recalibrated
 /// (welcome 0.55 -> 0.52, car 0.10 -> 0.09) so the
-/// directional+bounce energy replaces part of the old
-/// constant-grey compensation instead of stacking on
-/// it. Named calibration.
+/// directional+bounce energy replaces part of the
+/// old constant-grey compensation instead of
+/// stacking on it. Per-light lobes keep 0.50: the
+/// separation comes from lobe geometry, not a
+/// stronger global directionality. Named
+/// calibration.
 pub const ENV_DIRECTIONALITY: f64 = 0.50;
-/// Hemisphere moment added on +z (env bright above the
-/// horizon, dark floor below). Named calibration.
+/// Hemisphere term on +z (env bright above the
+/// horizon, dark floor below), scaled by
+/// ENV_DIRECTIONALITY like the lobe terms. Named
+/// calibration.
 pub const ENV_HEMISPHERE: f64 = 0.15;
-/// Moment magnitude cap: ENV_DIRECTIONALITY x cap < 1
-/// guarantees a positive env factor in all directions
-/// (overhead-strip scenes saturate here instead of
-/// going negative below).
-pub const ENV_MOMENT_CAP: f64 = 0.95;
 /// Glossy-floor specular bounce reflectance: dielectric
 /// floor (roughness 0.07) at the oblique incidence of
 /// the panel->floor->body path, between F0 0.04 and
@@ -90,32 +97,52 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
         [v[0] / len, v[1] / len, v[2] / len]
     }
 }
+/// One declared-light env lobe: direction toward the
+/// light and per-channel colour weight. Weights over
+/// all lobes sum to the field tint per channel.
+#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+pub struct EnvLobe {
+    pub dir: [f64; 3],
+    pub weight_rgb: [f64; 3],
+}
 
 /// Directional environment: spherical-mean radiance
-/// per channel plus the per-channel L1 moment vector.
-#[derive(Drop, Clone, Copy, Debug, PartialEq)]
+/// per channel plus per-light lobes. Evaluation:
+/// env_c(d) = mean_rgb_c + env_mean * beta *
+/// (sum_k weight_kc * (dir_k . d)
+///  + hemisphere * tint_c * d_z),
+/// tint_c = mean_rgb_c / env_mean. Spherical mean
+/// over d is mean_rgb exactly; beta < 1 and lobe
+/// weights summing to tint keep the factor positive
+/// (worst case 1 - beta * (1 + hemisphere) > 0).
+#[derive(Drop, Clone, Debug, PartialEq)]
 pub struct EnvField {
     pub mean_rgb: [f64; 3],
-    pub moment: [[f64; 3]; 3],
+    pub env_mean: f64,
+    pub hemisphere: f64,
+    pub lobes: Vec<EnvLobe>,
 }
 
 impl EnvField {
     pub fn constant(env: f64) -> EnvField {
         EnvField {
             mean_rgb: [env, env, env],
-            moment: [[0.0; 3]; 3],
+            env_mean: env,
+            hemisphere: 0.0,
+            lobes: Vec::new(),
         }
     }
 }
 
 /// Build the env field from declared lights around
 /// `origin`: tint = power-weighted light colour
-/// normalised to mean 1 (clamped), moment per channel
-/// = colour-weighted centroid direction of the lights
-/// plus the hemisphere term, magnitude capped. No
-/// lights = grey hemisphere-only field. `env_mean` is
-/// the old constant ambient (env_intensity x env_scale
-/// at the callers); the spherical mean is preserved.
+/// normalised to mean 1 (clamped), one lobe per
+/// light with weight power/total x colour/mean(avg)
+/// renormalised per channel so weights sum to the
+/// clamped tint exactly. No lights = grey
+/// hemisphere-only field. `env_mean` is the old
+/// constant ambient (env_intensity x env_scale at
+/// the callers); the spherical mean is preserved.
 pub fn build_env_field(
     light_pos: &[[f64; 3]],
     light_color: &[[f64; 3]],
@@ -124,7 +151,7 @@ pub fn build_env_field(
     env_mean: f64,
 ) -> EnvField {
     let mut tint = [1.0f64; 3];
-    let mut moment = [[0.0f64; 3]; 3];
+    let mut lobes: Vec<EnvLobe> = Vec::new();
     let mut weight_sum = 0.0f64;
     let mut color_sum = [0.0f64; 3];
     let mut i = 0usize;
@@ -136,7 +163,7 @@ pub fn build_env_field(
         weight_sum += w;
         let mut c = 0usize;
         while c < 3 {
-            color_sum[c] += w * light_color[i][c];
+            color_sum[c] += w * light_color[i][c].max(0.0);
             c += 1;
         }
         i += 1;
@@ -154,45 +181,42 @@ pub fn build_env_field(
                 tint[c] = (avg[c] / mean).clamp(0.7, 1.3);
                 c += 1;
             }
-        }
-        // Per-channel colour-weighted direction centroid.
-        let mut denom = [0.0f64; 3];
-        let mut i = 0usize;
-        while i < light_pos.len() {
-            let w = light_power[i].max(0.0);
-            let d = normalize(sub(light_pos[i], origin));
-            let mut c = 0usize;
-            while c < 3 {
-                let wc = w * light_color[i][c].max(0.0);
-                denom[c] += wc;
-                moment[c][0] += wc * d[0];
-                moment[c][1] += wc * d[1];
-                moment[c][2] += wc * d[2];
-                c += 1;
+            let mut i = 0usize;
+            while i < light_pos.len()
+                && i < light_color.len()
+                && i < light_power.len()
+            {
+                let share =
+                    light_power[i].max(0.0) / weight_sum;
+                if share > 0.0 {
+                    let mut weight_rgb = [0.0f64; 3];
+                    let mut c = 0usize;
+                    while c < 3 {
+                        // Unclamped-tint weight, rescaled
+                        // to the clamped tint so the lobe
+                        // sum is exact per channel.
+                        let raw = share
+                            * light_color[i][c].max(0.0)
+                            / mean;
+                        let unclamped = avg[c] / mean;
+                        weight_rgb[c] = if unclamped > 0.0 {
+                            raw * tint[c] / unclamped
+                        } else {
+                            0.0
+                        };
+                        c += 1;
+                    }
+                    lobes.push(EnvLobe {
+                        dir: normalize(sub(
+                            light_pos[i],
+                            origin,
+                        )),
+                        weight_rgb,
+                    });
+                }
+                i += 1;
             }
-            i += 1;
         }
-        let mut c = 0usize;
-        while c < 3 {
-            if denom[c] > 0.0 {
-                moment[c][0] /= denom[c];
-                moment[c][1] /= denom[c];
-                moment[c][2] /= denom[c];
-            }
-            c += 1;
-        }
-    }
-    let mut c = 0usize;
-    while c < 3 {
-        moment[c][2] += ENV_HEMISPHERE;
-        let mag = dot(moment[c], moment[c]).sqrt();
-        if mag > ENV_MOMENT_CAP {
-            let s = ENV_MOMENT_CAP / mag;
-            moment[c][0] *= s;
-            moment[c][1] *= s;
-            moment[c][2] *= s;
-        }
-        c += 1;
     }
     EnvField {
         mean_rgb: [
@@ -200,46 +224,56 @@ pub fn build_env_field(
             env_mean * tint[1],
             env_mean * tint[2],
         ],
-        moment,
+        env_mean,
+        hemisphere: ENV_HEMISPHERE,
+        lobes,
     }
 }
 
-/// Diffuse env irradiance factor for a receiver normal
-/// (multiply by albedo): mean_rgb x (1 + beta * m.n)
-/// with the cosine-lobe L1 weight folded into beta at
-/// build time (named calibration). Spherical mean over
-/// normals is mean_rgb exactly.
-pub fn env_diffuse(field: &EnvField, normal: [f64; 3]) -> [f64; 3] {
-    let n = normalize(normal);
-    let mut out = [0.0f64; 3];
+fn env_eval(field: &EnvField, dir: [f64; 3], beta: f64) -> [f64; 3] {
+    let d = normalize(dir);
+    let mut out = field.mean_rgb;
+    if field.env_mean == 0.0 {
+        return [0.0; 3];
+    }
     let mut c = 0usize;
     while c < 3 {
-        let f = 1.0 + ENV_DIRECTIONALITY * dot(field.moment[c], n);
-        out[c] = field.mean_rgb[c] * f.max(0.0);
+        let tint = field.mean_rgb[c] / field.env_mean;
+        let mut directional =
+            field.hemisphere * tint * d[2];
+        let mut k = 0usize;
+        while k < field.lobes.len() {
+            directional += field.lobes[k].weight_rgb[c]
+                * dot(field.lobes[k].dir, d);
+            k += 1;
+        }
+        out[c] = (field.mean_rgb[c]
+            + field.env_mean * beta * directional)
+            .max(0.0);
         c += 1;
     }
     out
 }
 
+/// Diffuse env irradiance factor for a receiver normal
+/// (multiply by albedo), cosine-lobe weight folded
+/// into ENV_DIRECTIONALITY (named calibration).
+/// Spherical mean over normals is mean_rgb exactly.
+pub fn env_diffuse(field: &EnvField, normal: [f64; 3]) -> [f64; 3] {
+    env_eval(field, normal, ENV_DIRECTIONALITY)
+}
+
 /// Specular env radiance along a reflection direction:
-/// same field, directionality damped by roughness
+/// same lobes, directionality damped by roughness
 /// (env mip blur: rough surfaces see the mean).
 pub fn env_specular(
     field: &EnvField,
     dir: [f64; 3],
     roughness: f64,
 ) -> [f64; 3] {
-    let d = normalize(dir);
     let r = roughness.clamp(0.0, 1.0);
     let beta = ENV_DIRECTIONALITY / (1.0 + 4.0 * r * r);
-    let mut out = [0.0f64; 3];
-    let mut c = 0usize;
-    while c < 3 {
-        let f = 1.0 + beta * dot(field.moment[c], d);
-        out[c] = field.mean_rgb[c] * f.max(0.0);
-        c += 1;
-    }
-    out
+    env_eval(field, dir, beta)
 }
 
 /// One mirrored declared light for glossy-floor bounce.
@@ -287,10 +321,13 @@ impl BounceField {
 
 /// Build the bounce field from declared descriptors.
 /// `body_albedo`/`floor_albedo` are linear; radiances
-/// are albedo x (direct irradiance estimate + env
-/// mean) in the callers' light_scale units: body uses
-/// the convex-average 1/2 facing factor, floor the
-/// up-normal irradiance at the body ground point.
+/// are albedo x per-channel (direct irradiance
+/// estimate + env mean) in the callers' light_scale
+/// units: body uses the convex-average 1/2 facing
+/// factor, floor the up-normal irradiance at the
+/// body ground point. Irradiance is per-channel --
+/// the grey form washed the teal panel's floor
+/// bounce toward neutral (welcome left-teal G gap).
 /// Mirror lights exist only when a floor is declared.
 #[allow(clippy::too_many_arguments)]
 pub fn build_bounce_field(
@@ -304,8 +341,8 @@ pub fn build_bounce_field(
     body_albedo: [f64; 3],
     floor_albedo: Option<[f64; 3]>,
 ) -> BounceField {
-    let mut body_irr = env_mean;
-    let mut floor_irr = env_mean;
+    let mut body_irr = [env_mean; 3];
+    let mut floor_irr = [env_mean; 3];
     let ground = [body_center[0], body_center[1], 0.0];
     let mut mirror_lights: Vec<MirrorLight> = Vec::new();
     let mut i = 0usize;
@@ -316,12 +353,17 @@ pub fn build_bounce_field(
         let att = light_power[i].max(0.0) * light_scale;
         let to_body = sub(light_pos[i], body_center);
         let d2_body = dot(to_body, to_body).max(1.0);
-        body_irr += 0.5 * att / d2_body;
         let to_floor = sub(light_pos[i], ground);
         let d2_floor = dot(to_floor, to_floor).max(0.25);
         let ndl_up =
             (to_floor[2] / d2_floor.sqrt()).clamp(0.0, 1.0);
-        floor_irr += att * ndl_up / d2_floor;
+        let mut c = 0usize;
+        while c < 3 {
+            let col = light_color[i][c].max(0.0);
+            body_irr[c] += 0.5 * att * col / d2_body;
+            floor_irr[c] += att * col * ndl_up / d2_floor;
+            c += 1;
+        }
         if floor_albedo.is_some() {
             mirror_lights.push(MirrorLight {
                 pos: [
@@ -338,9 +380,9 @@ pub fn build_bounce_field(
     let (floor_radiance, has_floor) = match floor_albedo {
         Some(albedo) => (
             [
-                albedo[0] * floor_irr,
-                albedo[1] * floor_irr,
-                albedo[2] * floor_irr,
+                albedo[0] * floor_irr[0],
+                albedo[1] * floor_irr[1],
+                albedo[2] * floor_irr[2],
             ],
             true,
         ),
@@ -350,9 +392,9 @@ pub fn build_bounce_field(
         body_center,
         body_radius: body_radius.max(0.0),
         body_radiance: [
-            body_albedo[0] * body_irr,
-            body_albedo[1] * body_irr,
-            body_albedo[2] * body_irr,
+            body_albedo[0] * body_irr[0],
+            body_albedo[1] * body_irr[1],
+            body_albedo[2] * body_irr[2],
         ],
         floor_radiance,
         has_floor,
@@ -525,6 +567,39 @@ pub fn selftest() -> EeveeResult<usize> {
             > warm[1] / field.mean_rgb[1],
         "warm lobe R factor over G",
     )?;
+    // Multi-lobe separation (the centroid form
+    // cancelled teal-left against warm-right): a
+    // left-facing normal sees G factor over R, a
+    // right-facing normal the reverse, and lobe
+    // weights sum to the tint exactly per channel.
+    let left_env = env_diffuse(&field, [-1.0, 0.0, 0.0]);
+    let right_env = env_diffuse(&field, [1.0, 0.0, 0.0]);
+    n += check(
+        left_env[1] / field.mean_rgb[1]
+            > left_env[0] / field.mean_rgb[0]
+            && right_env[0] / field.mean_rgb[0]
+                > right_env[1] / field.mean_rgb[1]
+            && left_env[1] > right_env[1],
+        "env lobes teal-left warm-right separation",
+    )?;
+    let mut lobe_sum = [0.0f64; 3];
+    let mut k = 0usize;
+    while k < field.lobes.len() {
+        let mut c = 0usize;
+        while c < 3 {
+            lobe_sum[c] += field.lobes[k].weight_rgb[c];
+            c += 1;
+        }
+        k += 1;
+    }
+    n += check(
+        field.lobes.len() == 3
+            && (lobe_sum[1] - field.mean_rgb[1] / env).abs()
+                < 1e-9
+            && (lobe_sum[0] - field.mean_rgb[0] / env).abs()
+                < 1e-9,
+        "env lobe weights sum to tint",
+    )?;
     // Specular roughness damping: rough env closer to
     // the mean than glossy env in the teal direction.
     let spec_gloss = env_specular(&field, teal_dir, 0.07);
@@ -547,8 +622,8 @@ pub fn selftest() -> EeveeResult<usize> {
             && env_diffuse(&bare, [0.0, 0.0, 1.0])[0] > env,
         "no lights grey hemisphere",
     )?;
-    // Overhead-only lights saturate at the moment cap:
-    // down-facing factor still positive (car strips).
+    // Overhead-only lights: down-facing factor still
+    // positive (car strips; beta < 1 bound).
     let overhead = build_env_field(
         &[[0.0, 0.0, 5.0]],
         &[[1.0, 1.0, 1.0]],
@@ -574,6 +649,15 @@ pub fn selftest() -> EeveeResult<usize> {
         Some([0.019, 0.030, 0.035]),
     );
     n += check(!bounce.is_empty(), "bounce field present")?;
+    // Per-channel irradiance: floor radiance G/R
+    // exceeds the floor albedo G/R (teal-weighted
+    // incident light); the grey-irradiance form
+    // pinned the ratio at the albedo ratio exactly.
+    n += check(
+        bounce.floor_radiance[1] / bounce.floor_radiance[0]
+            > 0.030 / 0.019,
+        "floor bounce radiance teal-tinted",
+    )?;
     n += check(
         bounce.body_radiance[0] > bounce.body_radiance[1]
             && bounce.body_radiance[1] > bounce.body_radiance[2]

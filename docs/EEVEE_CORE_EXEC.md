@@ -816,6 +816,71 @@ car 反射 zone/core/halo、LTC/真 GGX/envAtlas/GPU glare
 loud blocked；eevee 帧只落 build/，不进 preview/台账，
 bob traced 唯一验收。
 
+## fog in-scatter glow + 反射方向反照率 + 多 lobe env（线1，2027-01-01）
+
+空间/通道诊断先行（隔离 worktree 同树基线逐数复现
+4758b81：welcome mean (71.6,67.3,60.7) vs bob traced
+(70.4,71.4,60.1)、bright 11.59/core 6.45/halo 6.22/
+dark 28.71 vs 14.95/4.69/6.19/28.29）：G 缺口集中在
+bob-teal 左半帧（占帧 31.88%，delta G -6.9/R +10.4；
+右 teal delta G +9.7 是分离缺失不是电平缺失）、
+halo 带 delta G -18.4、左下 cell +37.5/+35.1（地板
+反射过亮）、底行 core 4.5-5.5% vs bob 0-0.6%（近
+地板镜面条纹）、顶行 bright 13.8% vs bob 25.7%
+（面板辉光面积缺）。并排图确认：bob 左背景+地板
+有大面积 teal 体积辉光，我们 miss-only bg_glow
+mean_added G 仅 0.0066 且 hit texel 全不沾，froxel
+volume 源在声明 sigma 下低一个量级。
+
+三机制真执行（非全局曝光/非 bloom 全局增益，
+Eevee GPL 一行不抄，公开辐射度形式自有语义）：
+(1) fog in-scatter glow（`compose_background::
+apply_fog_glow`）：投影光源高斯落点不变，新增深度
+门 gate=(1-exp(-sigma*depth))/(1-exp(-sigma*ref))
+（均匀雾单次散射路径积分，sigma=声明 fog 消光，
+miss texel gate 精确 1 回到背景形，相机深度 hit
+精确 0），welcome strength 0.07->0.06（门控覆盖
+hit 后重标定），car sigma=0 保 miss-only 逐位不变；
+(2) 平面反射方向反照率权重（`reflection_blur::
+planar_reflection_weight`）：w=0.75*F_schlick(ndv,
+0.04+0.5*rough^2) 替代常数 base 0.22+0.40*Fresnel，
+近地板 ndv0.9 w 0.22->0.03、掠射 ndv0.05 w
+0.52->0.59，反射能量移到电介质真反射的方向；
+(3) 多 lobe env + 逐通道 bounce（`directional_ibl`）：
+每声明灯一 lobe（权重和精确=tint，球面均值守恒）
+替代单 L1 质心（teal 左/warm 右互相抵消），bounce
+辐照度逐通道（灰形把 teal 地板 bounce 洗向中性）。
+
+factorial 如实登记：cell1 仅 (3) 中性（mean/bands
+逐数不变、halo -0.04，env 量级太小，保留为分离
+正确性不冒充收敛）；cell2 (1)+(3) strength 0.16
+否决（mean (81.3,76.8,69.4)、halo 15.30%、dark
+23.44% 全过冲）；定版 strength 0.06+(2)+(3)。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，8 samples，selftest core 206->211：lobe
+分离/权重和、bounce teal tint、fog gate miss 全量/
+浅 hit 折减/相机深度零/sigma<=0 loud、反射权重
+近零掠射强单调；坏 ICD exit3 loud BLOCKED 不产帧；
+关机制精确回落由 gate/权重负向探针与 car sigma=0
+逐位不变钉住）：welcome mean (71.6,67.3,60.7)->
+(71.7,68.3,62.2) vs bob (70.4,71.4,60.1) G 缺口
+-4.1->-3.1，core 6.45%->5.82%（4.69）、halo
+6.22%->6.21%（6.19）、zone lum 47.6->43.8（bob
+40.0）向 bob，bright 11.59%->11.57%（14.95）平、
+dark 28.71%->29.31%（28.29）与 B +0.6->+2.1 回退
+登记；bob-teal 左 delta G -6.9->-4.9、halo 带
+delta G -18.4->-14.4。car mean (63.3,47.2,38.2)
+不变 vs bob (63.6,50.8,40.3)，bright 12.92/core
+1.86/dark 59.10 不变、halo 4.86%->4.88%（7.91）；
+bloom/reflect present 未削。残余：welcome bright
+顶行面板辉光面积、core 仍 +1.13、G 缺口 -3.1、
+dark/B 回退，car 反射 zone/core/halo，env lobe
+线性形无 envAtlas 采样、bounce 一次解析无遮挡、
+fog glow 高斯落点非逐射线散射积分、LTC/真 GGX/
+GPU glare loud blocked；eevee 帧只落 build/，不进
+preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
@@ -833,7 +898,7 @@ bob traced 唯一验收。
 - CPU 场景是解析式参考场景（球/地面/盘/雾），不是 Eevee 材质/
   灯光/阴影着色；与 bob traced 无可比性，不进任何验收台账。
 - welcome 着色是 CPU 光栅近似，不是 Eevee GPU 着色也不是
-  bob 光追：无阴影、无 envAtlas 资产采样（方向性 L1 IBL
+  bob 光追：无阴影、无 envAtlas 资产采样（方向性多 lobe IBL
   + 一次 bounce 解析近似，见上节）、
   area 灯矩形分层积分（LTC 解析式未做）、平面反射各向同性
   粗糙度模糊近似、bloom/背景辉光/

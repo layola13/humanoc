@@ -74,10 +74,73 @@ pub fn apply_background_glow(
     gradient: f64,
     sources: &[GlowSource],
 ) -> EeveeResult<BackgroundGlowStats> {
+    glow_impl(
+        combined, hit, None, 0.0, 1.0, width, height,
+        background, gradient, sources,
+    )
+}
+
+/// Fog in-scatter glow: the same projected-source
+/// falloff, but every texel gains it scaled by the
+/// fog path in front of its surface,
+///   gate(depth) = (1 - exp(-sigma * depth))
+///                 / (1 - exp(-sigma * ref_depth)),
+/// the single-scatter path integral of a homogeneous
+/// fog (sigma = declared fog extinction, ref_depth =
+/// volume far range; miss texels pass ref_depth and
+/// gate to exactly 1, recovering the background form;
+/// a surface at the camera gates to 0). Welcome
+/// diagnosis (2027-01-01): bob traced carries a wide
+/// teal in-scatter cloud over the left background AND
+/// floor (bob-teal left delta G -6.9, halo-band
+/// delta G -18.4) that the miss-only form cannot
+/// reach; the froxel volume source at the declared
+/// sigma is an order below it. The vertical gradient
+/// stays miss-only (background term). sigma <= 0 or
+/// ref_depth <= 0 fails loud; callers that want the
+/// miss-only form use apply_background_glow.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_fog_glow(
+    combined: &mut [[f64; 4]],
+    hit: &[bool],
+    depth: &[f64],
+    sigma: f64,
+    ref_depth: f64,
+    width: usize,
+    height: usize,
+    background: [f64; 3],
+    gradient: f64,
+    sources: &[GlowSource],
+) -> EeveeResult<BackgroundGlowStats> {
+    if !(sigma > 0.0) || !(ref_depth > 0.0) {
+        return Err(eevee_err(
+            "hb_eevee_core: compose fog glow sigma/ref",
+        ));
+    }
+    glow_impl(
+        combined, hit, Some(depth), sigma, ref_depth,
+        width, height, background, gradient, sources,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn glow_impl(
+    combined: &mut [[f64; 4]],
+    hit: &[bool],
+    depth: Option<&[f64]>,
+    sigma: f64,
+    ref_depth: f64,
+    width: usize,
+    height: usize,
+    background: [f64; 3],
+    gradient: f64,
+    sources: &[GlowSource],
+) -> EeveeResult<BackgroundGlowStats> {
     let n = width * height;
     if n == 0
         || combined.len() != n
         || hit.len() != n
+        || depth.map_or(false, |d| d.len() != n)
         || !finite3(background)
         || !gradient.is_finite()
     {
@@ -115,7 +178,31 @@ pub fn apply_background_glow(
         let mut x = 0usize;
         while x < width {
             let i = y * width + x;
-            if !hit[i] {
+            // Miss-only form touches miss texels; fog
+            // form touches every texel through the
+            // depth gate (miss depth = ref -> gate 1).
+            let gate = match depth {
+                None => {
+                    if hit[i] {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                }
+                Some(d) => {
+                    let di = d[i];
+                    if !di.is_finite() || di < 0.0 {
+                        return Err(eevee_err(
+                            "hb_eevee_core: compose fog glow \
+                             depth",
+                        ));
+                    }
+                    ((1.0 - (-sigma * di).exp())
+                        / (1.0 - (-sigma * ref_depth).exp()))
+                    .clamp(0.0, 1.0)
+                }
+            };
+            if gate > 0.0 {
                 if !finite3([
                     combined[i][0],
                     combined[i][1],
@@ -126,12 +213,18 @@ pub fn apply_background_glow(
                          non-finite",
                     ));
                 }
-                stats.miss_px += 1;
+                if !hit[i] {
+                    stats.miss_px += 1;
+                }
                 let u = (x as f64 + 0.5) / width as f64;
+                // Vertical gradient is a background term:
+                // miss texels only, never gated onto the
+                // subject.
+                let grad = if hit[i] { 0.0 } else { gradient };
                 let mut added = [
-                    background[0] * gradient * (0.5 - v),
-                    background[1] * gradient * (0.5 - v),
-                    background[2] * gradient * (0.5 - v),
+                    background[0] * grad * (0.5 - v),
+                    background[1] * grad * (0.5 - v),
+                    background[2] * grad * (0.5 - v),
                 ];
                 let mut s = 0usize;
                 while s < sources.len() {
@@ -144,8 +237,10 @@ pub fn apply_background_glow(
                         .exp();
                     let mut c = 0usize;
                     while c < 3 {
-                        added[c] +=
-                            src.strength * src.color[c] * fall;
+                        added[c] += gate
+                            * src.strength
+                            * src.color[c]
+                            * fall;
                         c += 1;
                     }
                     s += 1;
@@ -297,6 +392,51 @@ pub fn selftest() -> EeveeResult<usize> {
             && st.max_added > 0.15
             && st.mean_added_rgb[0] > 0.0,
         "compose background glow centre/falloff/hit-mask",
+    )?;
+    // Fog glow: miss texel at ref depth gains the
+    // full source term (background form recovered),
+    // a shallow hit texel gains strictly less, a
+    // camera-depth hit texel gains exactly zero, and
+    // sigma <= 0 fails loud (negative probes).
+    let mut fog_img = vec![[0.0, 0.0, 0.0, 1.0]; 64];
+    let mut fog_hit = vec![false; 64];
+    let mut fog_depth = vec![11.0f64; 64];
+    fog_hit[3 * 8 + 4] = true;
+    fog_depth[3 * 8 + 4] = 2.0;
+    fog_hit[3 * 8 + 5] = true;
+    fog_depth[3 * 8 + 5] = 0.0;
+    let fst = apply_fog_glow(
+        &mut fog_img,
+        &fog_hit,
+        &fog_depth,
+        0.01,
+        11.0,
+        8,
+        8,
+        [0.05, 0.07, 0.08],
+        0.0,
+        &src,
+    )?;
+    n += check(
+        fst.miss_px == 62
+            && fog_img[3 * 8 + 3][0] > 0.15
+            && fog_img[3 * 8 + 4][0] > 0.0
+            && fog_img[3 * 8 + 4][0] < fog_img[3 * 8 + 3][0]
+            && fog_img[3 * 8 + 5] == [0.0, 0.0, 0.0, 1.0]
+            && apply_fog_glow(
+                &mut fog_img,
+                &fog_hit,
+                &fog_depth,
+                0.0,
+                11.0,
+                8,
+                8,
+                [0.05, 0.07, 0.08],
+                0.0,
+                &src,
+            )
+            .is_err(),
+        "compose fog glow depth gate + loud sigma",
     )?;
     let mut flat = vec![[0.1, 0.2, 0.3, 1.0]; 16];
     let no_hit = vec![false; 16];
