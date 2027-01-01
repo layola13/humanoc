@@ -33,16 +33,26 @@ pub(crate) struct LoopCtx {
     pub(crate) continue_label: crate::builder::Id,
 }
 
+// One partial-access segment of an lvalue: .swizzle,
+// [index] (vector component / matrix column / uniform
+// array element), or .member (struct member, by registry
+// member index; glsl_struct.rt).
+#[derive(Drop, Clone, Debug)]
+pub(crate) enum Segment {
+    Swizzle(Vec<u32>),
+    Index(Value),
+    Member(u32),
+}
+
 // An assignable place: symbol (block instance already
-// resolved to its member) plus up to two partial
-// segments: .swizzle, [index], [index].swizzle or
-// [index][index] (matrix column, then component) --
-// the segment model of the matrix/uniform face.
-// Index values are evaluated once, at parse time.
+// resolved to its member) plus partial segments
+// (.member.swizzle, [index].swizzle, [index][index],
+// nested .member.member, ...). Index values are
+// evaluated once, at parse time.
 #[derive(Drop, Clone, Debug)]
 pub(crate) struct Lvalue {
     pub(crate) idx: usize,
-    pub(crate) segments: Vec<(Vec<u32>, Option<Value>)>,
+    pub(crate) segments: Vec<Segment>,
     pub(crate) part_ty: GlslType,
     pub(crate) line: usize,
 }
@@ -80,13 +90,22 @@ impl Lowerer {
     ) -> SpirvResult<Lvalue> {
         let idx = self.resolve(name_tok.text.as_str(), name_tok.line)?;
         let idx = self.resolve_block_member(idx, name_tok.line)?;
-        let mut segments: Vec<(Vec<u32>, Option<Value>)> = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
         let mut part_ty = self.syms[idx].ty;
         loop {
-            if segments.len() >= 2 {
-                break;
-            }
             if self.at_sym(".") {
+                self.bump();
+                let field = self.expect_name()?;
+                if part_ty.is_struct() {
+                    let (index, member_ty) = self.struct_member(
+                        part_ty,
+                        field.text.as_str(),
+                        field.line,
+                    )?;
+                    part_ty = member_ty;
+                    segments.push(Segment::Member(index));
+                    continue;
+                }
                 if part_ty.is_matrix() || part_ty.is_array() {
                     return Err(self.err_at(
                         name_tok.line,
@@ -97,21 +116,28 @@ impl Lowerer {
                         .as_str(),
                     ));
                 }
-                self.bump();
-                let sw = self.expect_name()?;
                 let comps = self.parse_swizzle(
-                    sw.text.as_str(),
+                    field.text.as_str(),
                     part_ty,
-                    sw.line,
+                    field.line,
                 )?;
                 part_ty =
                     GlslType::vec(part_ty.base, comps.len() as u32);
-                segments.push((comps, None));
+                segments.push(Segment::Swizzle(comps));
             } else if self.at_sym("[") {
                 self.bump();
                 let index = self.parse_assign_expr()?;
                 self.expect_sym("]")?;
-                part_ty = if part_ty.is_matrix() {
+                part_ty = if part_ty.is_struct() {
+                    return Err(self.err_at(
+                        name_tok.line,
+                        format!(
+                            "index assignment on struct {} (use .member)",
+                            self.ty_name(part_ty)
+                        )
+                        .as_str(),
+                    ));
+                } else if part_ty.is_matrix() {
                     part_ty.column()
                 } else if part_ty.is_array() {
                     part_ty.elem()
@@ -127,7 +153,7 @@ impl Lowerer {
                         .as_str(),
                     ));
                 };
-                segments.push((Vec::new(), Some(index)));
+                segments.push(Segment::Index(index));
             } else {
                 break;
             }
@@ -163,30 +189,78 @@ impl Lowerer {
         if (kind == SymKind::UniformMember
             || kind == SymKind::PushMember)
             && lv.segments.len() == 1
-            && lv.segments[0].1.is_some()
             && (self.syms[lv.idx].ty.is_array()
                 || self.syms[lv.idx].ty.is_matrix())
         {
-            return self.load_uniform_member(
-                lv.idx,
-                lv.segments[0].1,
-                lv.line,
-            );
+            if let Segment::Index(index) = lv.segments[0] {
+                return self.load_uniform_member(
+                    lv.idx,
+                    Some(index),
+                    lv.line,
+                );
+            }
         }
         let mut value = self.load_symbol(lv.idx, lv.line)?;
         let mut s = 0usize;
         while s < lv.segments.len() {
-            let (swizzle, index) = &lv.segments[s];
-            value = if !swizzle.is_empty() {
-                self.swizzle_read(value, &swizzle[..])?
-            } else if let Some(index) = index {
-                self.index_read(value, *index, lv.line)?
-            } else {
-                value
-            };
+            value =
+                self.segment_read(value, &lv.segments[s], lv.line)?;
             s += 1;
         }
         Ok(value)
+    }
+
+    fn segment_read(
+        &mut self,
+        value: Value,
+        segment: &Segment,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        match segment {
+            Segment::Swizzle(comps) => {
+                self.swizzle_read(value, &comps[..])
+            }
+            Segment::Index(index) => {
+                self.index_read(value, *index, line)
+            }
+            Segment::Member(index) => {
+                let member_ty = self.structs
+                    [value.ty.struct_idx as usize]
+                    .members[*index as usize]
+                    .ty;
+                let ty_id = self.type_id(member_ty)?;
+                let id = self.b.composite_extract(
+                    ty_id,
+                    value.id,
+                    &[*index],
+                )?;
+                Ok(Value {
+                    id,
+                    ty: member_ty,
+                    is_const: value.is_const,
+                })
+            }
+        }
+    }
+
+    fn segment_splice(
+        &mut self,
+        whole: Value,
+        segment: &Segment,
+        part: Value,
+        line: usize,
+    ) -> SpirvResult<Value> {
+        match segment {
+            Segment::Swizzle(comps) => {
+                self.splice_swizzle(whole, &comps[..], part, line)
+            }
+            Segment::Index(index) => {
+                self.splice_index(whole, *index, part, line)
+            }
+            Segment::Member(index) => {
+                self.struct_insert(whole, *index, part)
+            }
+        }
     }
 
     // Part value must already be converted to lvalue_ty.
@@ -212,14 +286,11 @@ impl Lowerer {
         let mut wholes: Vec<Value> = vec![current];
         let mut s = 0usize;
         while s + 1 < lv.segments.len() {
-            let (swizzle, index) = &lv.segments[s];
-            let next = if !swizzle.is_empty() {
-                self.swizzle_read(wholes[s], &swizzle[..])?
-            } else if let Some(index) = index {
-                self.index_read(wholes[s], *index, lv.line)?
-            } else {
-                wholes[s]
-            };
+            let next = self.segment_read(
+                wholes[s],
+                &lv.segments[s],
+                lv.line,
+            )?;
             wholes.push(next);
             s += 1;
         }
@@ -227,20 +298,12 @@ impl Lowerer {
         let mut s = lv.segments.len();
         while s > 0 {
             s -= 1;
-            let (swizzle, index) = &lv.segments[s];
-            let whole = wholes[s];
-            value = if !swizzle.is_empty() {
-                self.splice_swizzle(
-                    whole,
-                    &swizzle[..],
-                    value,
-                    lv.line,
-                )?
-            } else if let Some(index) = index {
-                self.splice_index(whole, *index, value, lv.line)?
-            } else {
-                value
-            };
+            value = self.segment_splice(
+                wholes[s],
+                &lv.segments[s],
+                value,
+                lv.line,
+            )?;
         }
         self.store_symbol(lv.idx, value, lv.line)
     }
@@ -377,7 +440,7 @@ impl Lowerer {
         if self.peek().kind != TokKind::Ident {
             return false;
         }
-        match self.skip_lvalue_segments(1, 3) {
+        match self.skip_lvalue_segments(1, 6) {
             Some(j) => {
                 let op = self.peek_at(j);
                 op.kind == TokKind::Sym
@@ -763,8 +826,12 @@ impl Lowerer {
             || self.at_ident("highp")
             || self.at_ident("mediump")
             || self.at_ident("lowp")
+            || self.at_ident("struct")
             || (self.peek().kind == TokKind::Ident
-                && type_of_name(self.peek().text.as_str()).is_some()
+                && (type_of_name(self.peek().text.as_str()).is_some()
+                    || self.is_struct_name(
+                        self.peek().text.as_str(),
+                    ))
                 && self.peek_at(1).kind == TokKind::Ident)
         {
             let is_const = self.at_ident("const");

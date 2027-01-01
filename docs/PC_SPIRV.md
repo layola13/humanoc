@@ -483,3 +483,50 @@ create，无 ICD BLOCKED exit 3。守卫口径同步
 （gpu_truth_guard）：bob traced + pc-render 双证据
 并列，pc-render PPM 无 sidecar 即违规，preview/
 画廊/相似度仍 bob-only 不冒充。
+
+## struct lowering（线1，2027-01-01）
+
+clustered FS 的 `struct` 卡点已解（上节 census 为历史
+记录）：`src/glsl_struct.rt` 落地用户 struct 类型
+lowering，`GlslType.struct_idx` 指向 Lowerer 注册表。
+子集：`struct Name { ... };` 声明（匿名 struct、
+specifier 带 declarator、函数内声明均可；成员
+scalar/vector/matrix/bool/先声明的嵌套 struct，
+多 declarator 成员）、构造 `Name(args)`（成员数精确、
+逐成员隐式转换）、成员读 `OpCompositeExtract`、成员写
+load+`OpCompositeInsert`+store（lvalue Segment 枚举化：
+Swizzle/Index/Member，`.member.swizzle`、`.member[i]`、
+嵌套 `.member.member` 链均通）、整 struct 赋值、
+`in`/`out`/`inout` 参数与返回（含 prototype、重载按
+struct 类型分发、成员 lvalue 实参 temp copyback）、
+struct `==`/`!=` 逐成员比较、struct ternary 逐成员
+select（OpSelect 不收 struct 结果；有副作用臂走
+branch temp）、Private struct 全局（无初始化器）、
+const struct 全局/本地。`OpTypeStruct` 带
+`OpName`/`OpMemberName`（disasm 同步解码 MemberName
+字符串）；`LoweredGlsl.structs` 计数。struct 名
+translation-unit 作用域（函数内声明注册全局、
+重定义/遮蔽 loud，登记残余）。
+
+仍 loud blocked 点名行号：array 成员、sampler/opaque
+成员、struct interface（in/out）变量、struct loose
+uniform、struct uniform/push block 成员（std140
+struct 布局未做）、arrays of structs、struct Private
+全局常量初始化器、嵌套 struct specifier。类型错误
+loud error：未知成员、构造元数/成员类型、struct
+算术、struct 赋值类型不符、递归/重复成员/空 struct、
+struct 实参无重载。
+
+证据：selftest 480→519（`selftest_struct.rt` +39：
+clustered 13 成员 ClusterLightData decode/evaluate +
+spot 构造返回、VogelDiskData out/inout、嵌套/相等/
+ternary/const/匿名、Private/const 全局、vertex
+prototype、8 blocked + 13 error 负探针）；probe 新增
+struct pair（VS 360w struct Corner helper、FS 1309w
+clustered 形态 + VogelDiskData out/inout）过
+SwiftShader（软件 Vulkan，非真 GPU）
+`vkCreateShaderModule`/`vkCreateGraphicsPipelines`
+均返回 0，损坏模块负探针照旧拒绝。clustered lit
+变体下一堵墙待 hb_gpu gate census 实测，本节不宣称
+clustered 整降；bob traced 仍唯一验收，struct pair
+帧不进 preview/台账。

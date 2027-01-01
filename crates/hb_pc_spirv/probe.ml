@@ -459,11 +459,25 @@ let () =
           work_dir ^ "/math.frag.spv" ]
   in
   if code <> 0 then exit code;
+  (* Struct pair: clustered-lighting shape (13-member
+     ClusterLightData decode/evaluate, spot constructor
+     return, out/inout VogelDiskData parameters) in the
+     fragment, struct corner helper in the vertex, plain
+     layout. OpTypeStruct composite locals/parameters/
+     returns must link in the real executor (SwiftShader
+     software Vulkan, not a real GPU). *)
+  print_endline "lowered struct pair (clustered ClusterLightData + out/inout VogelDiskData) through SwiftShader:";
+  let code =
+    run [ harness; work_dir ^ "/struct.vert.spv";
+          work_dir ^ "/struct.frag.spv" ]
+  in
+  if code <> 0 then exit code;
   print_endline
     "probe ok: hb_pc_spirv selftest + SwiftShader module/pipeline load \
      (emitter proof pair + GLSL-subset-lowered pair + lit \
      uniform-block/matrix pair + textured sampler pair \
      with descriptor layouts + sampler-parameter cookie/\
      shadow pair + ctrl function/control-flow \
-     pair + math GLSL.std.450 builtin pair) + \
+     pair + math GLSL.std.450 builtin pair + struct \
+     clustered pair) + \
      corrupted-module rejection"
