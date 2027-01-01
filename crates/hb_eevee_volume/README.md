@@ -26,23 +26,27 @@ in-scatter image alone, soft-threshold bright pass at
 scatter-radiance scale 0.014/knee 0.007 + five-level
 ring-gather halo radii 2..32px + centre bright-core
 peak term (soft excess above core threshold 0.032/
-knee 0.007, gain 1.8 inside intensity, ring intensity
-trimmed 2.4 -> 2.2 so the mean holds while the shaft
-peak rises), composited over HDR before tonemap;
-welcome bright 43768 core 2460 halo coverage 36752px
-mean_g 0.002125 (pre-core 0.002152) max 0.112840
-(pre-core 0.066007) byte_delta 0.653, car bright 1232
-core 240 coverage 1315px mean_g 0.000106 max 0.153921
-(pre-core 0.063918) byte_delta 0.078, glow-off falls
-back exactly, GPU halo vs CPU max diff <= 9.5e-6 full
-frame SwiftShader), `sss_kernel` (Burley
+knee 0.007, gain 1.8 inside intensity, rational
+soft rolloff cap 0.012 on the core excess converging
+the linear-core overshoot, ring intensity partly
+restored 2.2 -> 2.35 so coverage/mean recover),
+composited over HDR before tonemap; welcome bright
+43768 core 2460 halo coverage 38777px mean_g 0.002222
+max 0.090932 (legacy linear 0.112840, pre-core
+0.066007) byte_delta 0.695, car bright 1232 core 240
+coverage 1371px mean_g 0.000098 max 0.094702 (legacy
+0.153921, pre-core 0.063918) byte_delta 0.078;
+factorial legacy/lincut/rollonly/core-off/glow-off
+in probe (lincut presses mean/coverage, rejected),
+glow-off falls back exactly, GPU halo vs CPU max
+diff <= 4.2e-6 full frame SwiftShader), `sss_kernel` (Burley
 diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
 channel consumed in composite resolve), and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
-stage and buffer plan, params 125 floats with bloom
-chain at 118..124), `gpu_spirv` (own SPIR-V 1.0 compute
+stage and buffer plan, params 126 floats with bloom
+chain at 118..125), `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (five kernel bodies) +
 `gpu_bloom` (bloom halo gather + centre core kernel,

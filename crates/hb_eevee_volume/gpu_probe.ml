@@ -498,12 +498,16 @@ let () =
   check "welcome full bloom halo gpu vs cpu + visible"
     (near (fv "bloom_threshold") 0.014 1e-9
      && near (fv "bloom_core_threshold") 0.032 1e-9
+     && near (fv "bloom_core_soft_cap") 0.012 1e-9
      && fv "gpu_bloom_bright_px" > 10000.
      && fv "gpu_bloom_core_px" > 0.
      && fv "gpu_bloom_core_px" *. 4. < fv "gpu_bloom_bright_px"
      && near (fv "gpu_bloom_core_px") (fv "cpu_bloom_core_px") 2.
      && fv "gpu_bloom_halo_coverage_px" > 10000.
-     && fv "gpu_bloom_halo_max_lum" > 0.066007 *. 1.5
+     && fv "gpu_bloom_halo_max_lum" > 0.066007 *. 1.25
+     && fv "gpu_bloom_halo_max_lum" < 0.112840 *. 0.85
+     && near (fv "gpu_bloom_halo_max_lum")
+          (fv "cpu_bloom_halo_max_lum") 0.002
      && fv "gpu_bloom_mean_halo_g" < 0.002152 *. 1.3
      && fv "gpu_bloom_halo_max_diff" <= 0.002
      && near (fv "gpu_bloom_mean_halo_g")
@@ -525,7 +529,10 @@ let () =
      && cv "gpu_bloom_core_px" *. 4. < cv "gpu_bloom_bright_px"
      && near (cv "gpu_bloom_core_px") (cv "cpu_bloom_core_px") 2.
      && cv "gpu_bloom_halo_coverage_px" > 100.
-     && cv "gpu_bloom_halo_max_lum" > 0.063918 *. 1.5
+     && cv "gpu_bloom_halo_max_lum" > 0.063918 *. 1.25
+     && cv "gpu_bloom_halo_max_lum" < 0.153921 *. 0.85
+     && near (cv "gpu_bloom_halo_max_lum")
+          (cv "cpu_bloom_halo_max_lum") 0.002
      && cv "gpu_bloom_mean_halo_g" < 0.000086 *. 1.3
      && cv "gpu_bloom_halo_max_diff" <= 0.002
      && near (cv "gpu_bloom_mean_halo_g")

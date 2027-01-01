@@ -337,56 +337,53 @@ let () =
        (value "car_full_bloom_mean_halo_b")
        (value "car_full_bloom_halo_max_lum")
        (value "car_full_bloom_halo_coverage_px"));
-  (* Bright-core peak calibration vs pre-core measured
-     baseline (ring-only intensity 2.4: welcome halo
-     max 0.066007 mean_g 0.002152 cover 39415, car max
-     0.063918 mean_g 0.000086 cover 1391): peak up
-     >= 1.5x, mean held within +30%, coverage not
-     grown, core region narrow vs bright region, and
-     glow-off (intensity 0) falls back exactly. *)
-  check "welcome bright core peak up mean held glow-off exact"
-    (near (value "welcome_full_bloom_core_threshold") 0.032 1e-9
-     && value "welcome_full_bloom_halo_max_lum" > 0.066007 *. 1.5
-     && value "welcome_full_bloom_mean_halo_g" < 0.002152 *. 1.3
-     && value "welcome_full_bloom_halo_coverage_px" < 39415.
-     && value "welcome_full_bloom_core_px" > 0.
-     && value "welcome_full_bloom_core_px" *. 4.
-        < value "welcome_full_bloom_bright_px"
-     && value "welcome_full_bloom_byte_delta_mean" > 0.
-     && value "welcome_full_bloom_off_byte_delta_mean" = 0.
-     && value "welcome_full_bloom_off_changed_px" = 0.)
-    (Printf.sprintf
-       "core %.0f/bright %.0f halo max %.6f mean_g %.6f cover %.0f \
-        byte_delta %.4f changed %.0f off_delta %.4f"
-       (value "welcome_full_bloom_core_px")
-       (value "welcome_full_bloom_bright_px")
-       (value "welcome_full_bloom_halo_max_lum")
-       (value "welcome_full_bloom_mean_halo_g")
-       (value "welcome_full_bloom_halo_coverage_px")
-       (value "welcome_full_bloom_byte_delta_mean")
-       (value "welcome_full_bloom_changed_px")
-       (value "welcome_full_bloom_off_byte_delta_mean"));
-  check "car bright core peak up mean held glow-off exact"
-    (value "car_full_bloom_halo_max_lum" > 0.063918 *. 1.5
-     && value "car_full_bloom_mean_halo_g" < 0.000086 *. 1.3
-     && value "car_full_bloom_halo_coverage_px" < 1391.
-     && value "car_full_bloom_core_px" > 0.
-     && value "car_full_bloom_core_px" *. 4.
-        < value "car_full_bloom_bright_px"
-     && value "car_full_bloom_byte_delta_mean" > 0.
-     && value "car_full_bloom_off_byte_delta_mean" = 0.
-     && value "car_full_bloom_off_changed_px" = 0.)
-    (Printf.sprintf
-       "core %.0f/bright %.0f halo max %.6f mean_g %.6f cover %.0f \
-        byte_delta %.4f changed %.0f off_delta %.4f"
-       (value "car_full_bloom_core_px")
-       (value "car_full_bloom_bright_px")
-       (value "car_full_bloom_halo_max_lum")
-       (value "car_full_bloom_mean_halo_g")
-       (value "car_full_bloom_halo_coverage_px")
-       (value "car_full_bloom_byte_delta_mean")
-       (value "car_full_bloom_changed_px")
-       (value "car_full_bloom_off_byte_delta_mean"));
+  (* Core overshoot convergence factorial vs pre-core
+     ring-only baseline (intensity 2.4: welcome max
+     0.066007 mean_g 0.002152 cover 39415, car max
+     0.063918 mean_g 0.000086 cover 1391) and legacy
+     linear overshoot cell (welcome 0.112840, car
+     0.153921): chosen peak converged (below 0.85x
+     legacy, still 1.25..1.6x pre-core so the shaft
+     core is not flattened), glow retained (mean
+     >= 0.9x legacy, coverage and byte delta above
+     legacy), linear-cut cell presses mean/coverage
+     below chosen, core-off peak falls back, glow-off
+     exact. *)
+  let convergence prefix pre_max pre_cover =
+    let v k = value (prefix ^ "_bloom_" ^ k) in
+    check (prefix ^ " core convergence factorial")
+      (near (v "core_threshold") 0.032 1e-9
+       && near (v "core_soft_cap") 0.012 1e-9
+       && v "legacy_max_lum" > pre_max *. 1.6
+       && v "halo_max_lum" < v "legacy_max_lum" *. 0.85
+       && v "halo_max_lum" > pre_max *. 1.25
+       && v "halo_max_lum" < pre_max *. 1.6
+       && v "mean_halo_g" >= v "legacy_mean_g" *. 0.9
+       && v "halo_coverage_px" > v "legacy_cover_px"
+       && v "halo_coverage_px" < pre_cover *. 1.02
+       && v "byte_delta_mean" >= v "legacy_byte_delta" *. 0.95
+       && v "lincut_mean_g" < v "mean_halo_g"
+       && v "lincut_cover_px" < v "halo_coverage_px"
+       && v "rollonly_max_lum" < v "halo_max_lum"
+       && v "rollonly_cover_px" < v "halo_coverage_px"
+       && v "coreoff_max_lum" < v "halo_max_lum" *. 0.8
+       && v "coreoff_cover_px" >= v "halo_coverage_px" *. 0.99
+       && v "core_px" > 0.
+       && v "core_px" *. 4. < v "bright_px"
+       && v "off_byte_delta_mean" = 0.
+       && v "off_changed_px" = 0.)
+      (Printf.sprintf
+         "max legacy %.6f -> chosen %.6f (pre %.6f, lincut %.6f, \
+          rollonly %.6f, coreoff %.6f) mean_g %.6f cover %.0f \
+          byte_delta %.4f changed %.0f"
+         (v "legacy_max_lum") (v "halo_max_lum") pre_max
+         (v "lincut_max_lum") (v "rollonly_max_lum")
+         (v "coreoff_max_lum") (v "mean_halo_g")
+         (v "halo_coverage_px") (v "byte_delta_mean")
+         (v "changed_px"))
+  in
+  convergence "welcome_full" 0.066007 39415.;
+  convergence "car_full" 0.063918 1391.;
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";

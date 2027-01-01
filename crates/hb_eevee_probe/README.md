@@ -12,8 +12,9 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 84 checks (semantic +
-exec + planar blur + reflection bloom + bright core).
+`tools/rattle_std.ml`). Selftest: 86 checks (semantic +
+exec + planar blur + reflection bloom + bright core +
+visibility floors).
 
 ## Landed
 
@@ -151,6 +152,28 @@ exec + planar blur + reflection bloom + bright core).
   4-panel side-by-side (reflect+bloom | reflect
   no-bloom | bloom planar-off | bob traced) in
   `build/eevee-probe-welcome-sidebyside.png`.
+  Convergence round: integrated reflection zone
+  mean byte lum 51.2 vs bob traced 40 (+28%) and
+  bloom composite floor p999 4.490 meant the mean
+  overshot, not the peak; broad terms trimmed
+  (fresnel gain 2.7->2.4, floor env-spec
+  0.24->0.12, bloom reflection gain 1.4->0.85)
+  with preserve 0.65->0.85 holding the bright
+  core, visibility floors added to CPU selftest
+  and the welcome factorial gates. Measured
+  before->after (SwiftShader 854x480): floor mean
+  0.1636->0.1239 (-24%), peak 2.628->2.305,
+  bright>1 9344->7973px, refl-only mean
+  0.0992->0.0894 (mirror streak retained, peak
+  2.246), env delta p999 +0.140->+0.070 / bright
+  +623->+345px (still > 0), bloom composite floor
+  mean 0.2243->0.1644, p999 4.490->3.540, refl
+  glow floor contrib +0.05896->+0.03872, CPU/GPU
+  glow mean 0.06549/0.06510. Proxy floor byte
+  mean stays above bob (planar-off alone 48.3 vs
+  bob 39.3 in the y>=300 zone: diffuse/body +
+  tonemap term, registered residual outside this
+  line).
 
 ## Loud blocked / residuals
 
