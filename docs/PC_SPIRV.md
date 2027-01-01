@@ -381,15 +381,16 @@ PCSS directional/local define 按 _setupLightingDefines
 | 变体 | VS | FS |
 |---|---|---|
 | default | 580w lower+gate+create | 2928w lower+gate+create（priv46） |
-| dirlight（specular+uv+方向光） | 931w | 4748w |
-| env-omni（ENVATLASHQ+GGX+tangent+vertexColor） | 1266w | 6775w（sampler2） |
+| dirlight（specular+uv+方向光） | 931w | 4746w |
+| env-omni（ENVATLASHQ+GGX+tangent+vertexColor） | 1266w | 6773w（sampler2） |
 | rich（clearcoat/sheen/iridescence/metalness/anisotropy/normals/heights/ao/ssao/skin/spot-shadow-cookie+omni） | 2525w | 卡 frontend 声明的 `dAnisotropy`（standard frontend 未建） |
-| clustered（cookies） | 847w lower+gate | 组装成（21347B、missing 0），卡 `TEXTURE_ACCEPT` device header 宏（不在 lit include 闭包） |
+| clustered（cookies） | 847w lower+gate | 组装成（21342B、missing 0），过 `TEXTURE_ACCEPT` 宏展开 + sampler 参数后卡 `struct` lowering |
 | refraction（dynamic+dispersion+diffuseTransmission） | 1089w | 卡 `getGrabScreenPos()`（device grab chunk 不在 lit include 闭包） |
 | morph-inst（morph pos/normal+instancing） | 983w | 2928w |
 | shadow pass | 580w lower+gate | 650w lower+gate（litShadowMainPS 真 body） |
+| dirshadow（方向光 cast_shadow，line7） | 931w lower+gate（同 dirlight VS） | 7450w lower+gate+create（sampler1，light0_shadowMap sampler2DShadow） |
 
-13 个 lowered stage 共 26830w 经严格 gate，mutant
+15 个 lowered stage 共 35207w 经严格 gate，mutant
 未知 opcode 门前拒绝。
 
 ## lit pipeline link/draw 真接（line1，2027-01-01）
@@ -414,15 +415,71 @@ default 51（0.8×ambient0.25）/dirlight 102/env-omni
 72/morph-inst 51/shadow 255，SwiftShader CPU exit 0，
 无 ICD BLOCKED exit 3。lowering 新增 reflection 面
 （`LoweredGlsl.interface_in/out` + sampler
-`auto_binding`，词流不变）。残余逐项：standard
-frontend 组装、device header/grab chunk 入闭包
-（TEXTURE_ACCEPT / SHADOWMAP_ACCEPT /
-getGrabScreenPos）、struct lowering（clustered-full
-FS 卡 `struct`）、push-constant link/draw 面、shadow
-sampler/3D/array sampler 图像面（2D/cube 已通）、
-WGSL frontend、spirv-val 缺失（结构 validator +
-SwiftShader 代替，非等价）。GPU 帧不进 preview/
-台账/相似度，bob traced 唯一验收。
+`auto_binding`，词流不变）。残余逐项（line7 后更新）：
+standard frontend 入 gate 注册（graphics 侧已落、
+gate rich 仍 caller frontend）、device grab chunk
+（getGrabScreenPos；header 参数宏已由 gate 展开，
+见下节）、struct lowering（clustered FS 当前卡点）、
+push-constant link/draw 面、cube-array sampler 真
+draw（shape 已 pin，imageCubeArray feature 未在探针
+device 启用）、WGSL frontend、spirv-val 缺失（结构
+validator + SwiftShader 代替，非等价）。验收口径
+（用户 2027-01-01）：bob traced preview 与
+pc-render 出图双证据并列对照，pc-render 图入
+build/pc-render 带 provenance sidecar，不进
+preview/画廊/相似度台账冒充 bob。
 WGSL 静态闭包 missing `cookiePS`（上游 WGSL scene
 collection 注释掉该 chunk）如实登记、不拿 GLSL
 body 冒充。
+
+## lit shadow/3D/array sampler draw 面（line7，2027-01-01）
+
+draw 面 sampler 图像从 2D/cube 扩到全部反射形态
+（`sampler_image_shape` 纯分类 + selftest pin）：
+sampler2D/cube/3D/2DArray/cubeArray 彩色图（array
+层数 caller 场景值 4 层/2 cube、整图 clear 已知色），
+shadow 四形（2D/cube/2DArray/cubeArray）建 D32 depth
+图 + comparison sampler（LESS_OR_EQUAL）+
+`vkCmdClearDepthStencilImage` clear depth 1.0（远平面
+全 lit），barrier/view 走 depth aspect；整数 sampler
+同 shape 换整数 texel format；未知类型名 loud 不替
+代。gate 侧补 caller device-header 面：上游 device
+prepend header 后由 GLSL 编译器展开
+`SHADOWMAP_ACCEPT(name)`/`TEXTURE_ACCEPT(name)`/
+`TEXTURE_ACCEPT_HIGHP(name)` 参数宏，lit include
+闭包不带 header、lowering preprocessor 不收
+`#define`，gate 对组装文本做同一展开（
+chunk_bodies_device 的 GLSL 行）再 lowering，其余
+文本不改。dirshadow 变体（方向光 cast_shadow）入
+census 并真 link+draw：VS 931w / FS 7450w（sampler
+参数 lowering 线2 已落），descriptor 含
+light0_shadowMap sampler2DShadow；caller 面另补
+light-setup define `LIGHT0_SHADOW_SAMPLE_ORTHO`
+（assembly 未设时 shadow ref z 算成 0、depth-0
+clear 仍全 lit，实测后补齐）+ shadowMatrix z 平移
+0.5 场景值（ref 0.5）。clustered FS 推进到
+`struct` 卡点。cube/array shadow 与 3D/array 彩色
+形无 lit pair 覆盖，以标注 synthetic 的 shadow
+sampler probe pair 真验（非 lit 程序）：
+sampler2DShadow+cubeShadow+2DArrayShadow（depth
+1.0、ref 0.25、comparison 读 lit=1×3）+
+sampler3D+2DArray 彩色（灰 0.5×2）均值 0.8，
+中心 204 解析值精确；负探针 depth clear 改 0：
+dirshadow 中心 102→51（ambient）、probe 204→51，
+均被判据拒绝，证 comparison 真采样真衰减。
+真出图（用户 2027-01-01 新口径）：draw 几何改
+32x32 grid 真网格 + dome 法线（frontend 法线改读
+dVertexNormalW），`--lit-draw` 默认把每 pair
+854x480 PPM 写 `build/pc-render/lit-draw-<pair>.ppm`
++ `lit-draw.txt` provenance sidecar（device 名、
+SwiftShader 软件 Vulkan 非真 GPU 如实标注、中心/
+角/均值），`--out` 可改 stem，落 preview/ 直接
+拒绝。实测 SwiftShader：6 lit 对 + 1 synthetic
+probe 对全覆盖 409920px，中心 default/morph 51、
+dirlight/dirshadow 102（角 83、dome 梯度判据）、
+env-omni 72（角 54）、shadow 255、probe 204；
+selftest 884，`--spirv-module` 15 stage/35207w 真
+create，无 ICD BLOCKED exit 3。守卫口径同步
+（gpu_truth_guard）：bob traced + pc-render 双证据
+并列，pc-render PPM 无 sidecar 即违规，preview/
+画廊/相似度仍 bob-only 不冒充。

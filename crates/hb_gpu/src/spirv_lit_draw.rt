@@ -7,7 +7,7 @@
 // set layouts from the linked descriptors, vertex
 // input from the reflected attributes, uniform buffers
 // filled by member name, sampler images cleared to
-// known colours -- draws one fullscreen triangle per
+// known colours -- draws one grid-geometry frame per
 // pair and reads the frame back. This file is the
 // pure face: scene values, vertex packing, pixel
 // criteria; the device face is spirv_lit_draw_device.
@@ -31,10 +31,16 @@
 // similarity ledger, or verify.
 
 use hb_pc_spirv::glsl_lower::InterfaceVar;
-use hb_pc_spirv::{Base, GlslType, UniformMemberLayout};
+use hb_pc_spirv::{
+    lower_glsl_subset, Base, GlslType, ShaderStage,
+    UniformMemberLayout,
+};
 
 use crate::probe::CLEAR_RGBA;
-use crate::spirv_lit_gate::gated_lit_pairs;
+use crate::spirv_consume::{
+    plan_spirv_module, require_create_version,
+};
+use crate::spirv_lit_gate::{gated_lit_pairs, LitPair};
 use crate::spirv_lit_link::{link_lit_pairs, LitLinkPlan};
 
 #[derive(Drop, Clone, Debug)]
@@ -48,6 +54,10 @@ pub struct LitPairDraw {
     pub center_rgba: [u8; 4],
     pub corner_rgba: [u8; 4],
     pub mean_rgb: [u32; 3],
+    /// Readback RGBA pixels (pc-render evidence image
+    /// source; written to build/pc-render by the probe
+    /// entry, never into preview/).
+    pub pixels: Vec<u8>,
 }
 
 #[derive(Drop, Clone, Debug)]
@@ -83,18 +93,102 @@ pub fn run_lit_draw_probe(
         Ok(p) => p,
         Err(e) => return LitDrawOutcome::Err(e),
     };
-    if pairs.len() != 5 {
+    if pairs.len() != 6 {
         return LitDrawOutcome::Err(format!(
-            "lit draw: {} gated pairs, want 5 (census \
+            "lit draw: {} gated pairs, want 6 (census \
              regression, refusing to draw a subset)",
             pairs.len()
         ));
+    }
+    let mut pairs = pairs;
+    match shadow_sampler_probe_pair() {
+        Ok(pair) => pairs.push(pair),
+        Err(e) => return LitDrawOutcome::Err(e),
     }
     let plans = match link_lit_pairs(&pairs[..]) {
         Ok(p) => p,
         Err(e) => return LitDrawOutcome::Err(e),
     };
     crate::spirv_lit_draw_device::draw_plans(&plans[..], width, height)
+}
+
+/// Synthetic shadow/3D/array sampler probe pair
+/// (line7, labelled synthetic -- not a lit program):
+/// the gated lit dirshadow pair exercises the 2D
+/// shadow form for real; no lit pair exercises the
+/// cube/array shadow or 3D/array colour forms, so
+/// this pair samples
+/// sampler2DShadow + samplerCubeShadow +
+/// sampler2DArrayShadow (depth cleared 1.0, ref 0.25,
+/// LESS_OR_EQUAL reads lit = 1 each) plus sampler3D +
+/// sampler2DArray colour (cleared grey 0.5 each) and
+/// writes the mean: (3 + 0.5 + 0.5) / 5 = 0.8, byte
+/// 204. A broken comparison or shape face moves the
+/// centre far outside its range. Cube-array shape is
+/// pinned pure only (imageCubeArray feature not
+/// enabled on the probe device, registered).
+fn shadow_sampler_probe_pair() -> Result<LitPair, String> {
+    let vertex_source = "\
+        attribute vec4 vertex_position;\n\
+        varying vec2 vUv;\n\
+        void main() {\n\
+            vUv = vertex_position.xy * 0.5 + vec2(0.5);\n\
+            gl_Position = vertex_position;\n\
+        }\n";
+    let fragment_source = "\
+        uniform sampler2DShadow shadowMap;\n\
+        uniform samplerCubeShadow shadowCube;\n\
+        uniform sampler2DArrayShadow shadowLayers;\n\
+        uniform sampler3D volumeTex;\n\
+        uniform sampler2DArray layerTex;\n\
+        varying vec2 vUv;\n\
+        void main() {\n\
+            float s = texture(shadowMap, vec3(vUv, 0.25));\n\
+            s += texture(shadowCube, vec4(0.0, 1.0, 0.0, 0.25));\n\
+            s += texture(shadowLayers, vec4(vUv, 1.0, 0.25));\n\
+            s += texture(volumeTex, vec3(vUv, 0.5)).r;\n\
+            s += texture(layerTex, vec3(vUv, 2.0)).r;\n\
+            gl_FragColor = vec4(vec3(s / 5.0), 1.0);\n\
+        }\n";
+    let vertex = lower_glsl_subset(
+        vertex_source,
+        ShaderStage::Vertex,
+    )
+    .map_err(|e| {
+        format!("shadow sampler probe VS: {}", e.message)
+    })?;
+    let fragment = lower_glsl_subset(
+        fragment_source,
+        ShaderStage::Fragment,
+    )
+    .map_err(|e| {
+        format!("shadow sampler probe FS: {}", e.message)
+    })?;
+    let vertex_plan = plan_spirv_module(
+        &vertex.words[..],
+        "shadow sampler probe vertex",
+    )?;
+    require_create_version(
+        &vertex_plan,
+        "shadow sampler probe vertex",
+    )?;
+    let fragment_plan = plan_spirv_module(
+        &fragment.words[..],
+        "shadow sampler probe fragment",
+    )?;
+    require_create_version(
+        &fragment_plan,
+        "shadow sampler probe fragment",
+    )?;
+    Ok(LitPair {
+        name: "shadow sampler probe",
+        vertex_words: vertex.words.clone(),
+        vertex_plan,
+        vertex,
+        fragment_words: fragment.words.clone(),
+        fragment_plan,
+        fragment,
+    })
 }
 
 fn starts_with(s: &str, prefix: &str) -> bool {
@@ -162,13 +256,26 @@ fn member_values(
 ) -> Option<Vec<f32>> {
     if ty.cols >= 2 {
         // Any matrix uniform in the lit shape is a
-        // transform: identity scene.
+        // transform: identity scene. Shadow matrices
+        // additionally translate z by +0.5 so the
+        // shadow coordinate ref is 0.5 (the triangle
+        // sits at z 0; ref 0 would read lit against
+        // even a zero-depth shadow map and the draw
+        // could not distinguish comparison failure).
         let mut out: Vec<f32> = Vec::new();
         let mut c = 0u32;
         while c < ty.cols {
             let mut r = 0u32;
             while r < ty.comps {
-                out.push(if c == r { 1.0 } else { 0.0 });
+                let mut value =
+                    if c == r { 1.0 } else { 0.0 };
+                if contains(name, "shadowMatrix")
+                    && c == 3
+                    && r == 2
+                {
+                    value = 0.5;
+                }
+                out.push(value);
                 r += 1;
             }
             c += 1;
@@ -214,6 +321,23 @@ fn member_values(
                 && ends_with(name, "_radius")
             {
                 &[10.0]
+            } else if ends_with(name, "_shadowIntensity") {
+                &[1.0]
+            } else if ends_with(name, "_shadowParams") {
+                // x = shadow map size (the cleared 4x4
+                // depth image; PCF divides by it), rest
+                // bias/depth-range terms zero in the
+                // identity scene.
+                &[4.0, 0.0, 0.0, 0.0]
+            } else if ends_with(
+                name,
+                "_shadowCascadeDistances",
+            ) {
+                &[1000.0, 1000.0, 1000.0, 1000.0]
+            } else if ends_with(name, "_shadowCascadeCount") {
+                &[1.0]
+            } else if ends_with(name, "_shadowCascadeBlend") {
+                &[0.0]
             } else if contains(name, "morph") {
                 &[0.0, 0.0, 0.0, 0.0]
             } else {
@@ -318,19 +442,52 @@ pub fn pack_uniform_block(
     Ok(bytes)
 }
 
-// Fullscreen triangle positions (clip space, z 0).
-pub const LIT_TRIANGLE: [[f32; 2]; 3] =
-    [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+// Real grid geometry (line7 pc-render image): a
+// 32x32-segment plane covering clip space, dome
+// normals tilting outward (normalize(x*0.9, y*0.9, 1))
+// so diffuse/specular/env shading varies across the
+// frame and the written image is a lit surface, not a
+// flat clear. Centre normal stays +Z, keeping the
+// analytic centre colours. Non-indexed triangles.
+pub const LIT_GRID_SEGMENTS: usize = 32;
+pub const LIT_VERTEX_COUNT: usize =
+    LIT_GRID_SEGMENTS * LIT_GRID_SEGMENTS * 6;
+
+fn grid_position(vertex: usize) -> [f32; 2] {
+    let quad = vertex / 6;
+    let corner = vertex % 6;
+    let gx = quad % LIT_GRID_SEGMENTS;
+    let gy = quad / LIT_GRID_SEGMENTS;
+    let offsets: [[usize; 2]; 6] = [
+        [0, 0],
+        [1, 0],
+        [0, 1],
+        [1, 0],
+        [1, 1],
+        [0, 1],
+    ];
+    let seg = LIT_GRID_SEGMENTS as f32;
+    [
+        ((gx + offsets[corner][0]) as f32 / seg) * 2.0 - 1.0,
+        ((gy + offsets[corner][1]) as f32 / seg) * 2.0 - 1.0,
+    ]
+}
 
 fn attribute_values(
     name: &str,
     ty: GlslType,
     vertex: usize,
 ) -> Option<Vec<f32>> {
-    let pos = LIT_TRIANGLE[vertex];
+    let pos = grid_position(vertex);
+    // Dome normal for this vertex (see grid header).
+    let nx = pos[0] * 0.9;
+    let ny = pos[1] * 0.9;
+    let inv_len =
+        1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+    let normal = [nx * inv_len, ny * inv_len, inv_len];
     let v: &[f32] = match name {
         "vertex_position" => &[pos[0], pos[1], 0.0, 1.0],
-        "vertex_normal" => &[0.0, 0.0, 1.0],
+        "vertex_normal" => &normal[..],
         "vertex_texCoord0" | "vertex_texCoord1" => {
             // Leaked-shape workaround below: uv computed
             // in the comps loop via name check.
@@ -422,7 +579,7 @@ fn attribute_format(
     }
 }
 
-/// Pack the 3-vertex fullscreen triangle interleaved
+/// Pack the grid geometry (LIT_VERTEX_COUNT verts) interleaved
 /// in attribute declaration order; returns (bytes,
 /// stride, slots). Unknown attribute = loud Err.
 pub fn pack_lit_vertices(
@@ -463,7 +620,7 @@ pub fn pack_lit_vertices(
     }
     let mut bytes: Vec<u8> = Vec::new();
     let mut vertex = 0usize;
-    while vertex < 3 {
+    while vertex < LIT_VERTEX_COUNT {
         let mut a = 0usize;
         while a < plan.vertex_inputs.len() {
             let attr = &plan.vertex_inputs[a];
@@ -588,11 +745,12 @@ pub fn verify_lit_pixels(
             (sum[1] / count as u64) as u32,
             (sum[2] / count as u64) as u32,
         ],
+        pixels: pixels.to_vec(),
     };
     if covered * 100 < count * 99 {
         return Err(format!(
             "{} lit-draw: covered {}/{} pixels (<99%); \
-             fullscreen triangle did not rasterize \
+             grid geometry did not rasterize \
              (centre {:?}, clear {:?})",
             plan.name, covered, count, center, clear
         ));
@@ -623,10 +781,16 @@ pub fn verify_lit_pixels(
         // around the analytic values.
         "lit default" | "lit morph-inst" => (48u8, 54u8),
         "lit dirlight" => (96, 108),
+        // Dirshadow: shadow map cleared depth 1.0
+        // (fully lit), so the centre matches dirlight.
+        "lit dirshadow" => (96, 108),
         "lit env-omni" => (64, 80),
         // Shadow pass writes vec4(1) colour (depth in
         // gl_FragDepth, no depth attachment here).
         "lit shadow" => (250, 255),
+        // Synthetic probe: (3 shadow-lit + 0.5 + 0.5)/5
+        // = 0.8 -> byte 204 (see probe pair header).
+        "shadow sampler probe" => (196, 212),
         _ => (1, 254),
     };
     if center[0] < want_lo || center[0] > want_hi {
@@ -637,5 +801,62 @@ pub fn verify_lit_pixels(
             report.mean_rgb
         ));
     }
+    // Real-geometry gradient: dome normals make the
+    // lit pairs shade darker toward the corner; a flat
+    // frame (dead varyings / constant normal) fails.
+    if (plan.name == "lit dirlight"
+        || plan.name == "lit dirshadow"
+        || plan.name == "lit env-omni")
+        && center[0] < corner[0] + 8
+    {
+        return Err(format!(
+            "{} lit-draw: centre {:?} not brighter than \
+             corner {:?} by 8; dome-normal gradient \
+             missing (flat frame suspected)",
+            plan.name, center, corner
+        ));
+    }
     Ok(report)
+}
+
+/// PPM (P6) bytes for one pair's readback: the
+/// pc-render evidence image form (build/pc-render/,
+/// registered alongside bob, never preview/).
+pub fn lit_ppm_bytes(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let header =
+        format!("P6\n{} {}\n255\n", width, height);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(header.as_bytes());
+    let mut i = 0usize;
+    while i + 3 < pixels.len() {
+        out.push(pixels[i]);
+        out.push(pixels[i + 1]);
+        out.push(pixels[i + 2]);
+        i += 4;
+    }
+    out
+}
+
+/// File slug for a pair name ("lit dirshadow" ->
+/// "lit-dirshadow").
+pub fn lit_pair_slug(name: &str) -> String {
+    let mut out = String::new();
+    let bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() {
+            out.push((b as char).to_ascii_lowercase());
+        } else if !out.is_empty()
+            && !out.ends_with("-")
+        {
+            out.push_str("-");
+        }
+        i += 1;
+    }
+    out
 }

@@ -16,6 +16,7 @@
 // gallery, similarity ledger, or verify.
 
 use crate::fog_depth::{create_nearest_sampler, DescriptorImageInfo};
+use crate::fog_local_pipeline::create_compare_sampler;
 use crate::fog_device::{
     bring_up_fog_device, teardown_fog_device, FogDevice,
 };
@@ -34,7 +35,7 @@ use crate::spirv_lit_draw::{
 };
 use crate::spirv_lit_draw_resources::{
     create_filled_buffer, create_lit_descriptors,
-    create_sampler_image, LitHandles,
+    create_sampler_image, LitHandles, SamplerImageShape,
 };
 use crate::spirv_lit_link::{LinkedKind, LitLinkPlan};
 use crate::sys::*;
@@ -270,8 +271,11 @@ unsafe fn draw_plan_inner(
         "lit vertex buffer",
     )?;
     let mut descriptor_buffers: Vec<VkHandle> = Vec::new();
-    let mut sampler_images: Vec<(VkHandle, u32, [f32; 4])> =
-        Vec::new();
+    let mut sampler_images: Vec<(
+        VkHandle,
+        SamplerImageShape,
+        [f32; 4],
+    )> = Vec::new();
     let mut image_infos: Vec<DescriptorImageInfo> = Vec::new();
     let mut buffer_infos: Vec<DescriptorBufferInfo> = Vec::new();
     h.sampler = create_nearest_sampler(device)?;
@@ -300,13 +304,26 @@ unsafe fn draw_plan_inner(
                 });
             }
             LinkedKind::CombinedSampler => {
-                let (image, view, layers) = create_sampler_image(
+                let (image, view, shape) = create_sampler_image(
                     dev,
                     h,
                     plan.name,
                     desc.name.as_str(),
                     desc.type_name.as_str(),
                 )?;
+                // Shadow forms sample through the
+                // comparison sampler (LESS_OR_EQUAL,
+                // created once per plan); colour forms
+                // through the plain nearest sampler.
+                let sampler = if shape.shadow {
+                    if h.shadow_sampler == 0 {
+                        h.shadow_sampler =
+                            create_compare_sampler(device)?;
+                    }
+                    h.shadow_sampler
+                } else {
+                    h.sampler
+                };
                 descriptor_buffers.push(0);
                 buffer_infos.push(DescriptorBufferInfo {
                     buffer: 0,
@@ -314,14 +331,14 @@ unsafe fn draw_plan_inner(
                     range: 0,
                 });
                 image_infos.push(DescriptorImageInfo {
-                    sampler: h.sampler,
+                    sampler,
                     image_view: view,
                     image_layout:
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 });
                 sampler_images.push((
                     image,
-                    layers,
+                    shape,
                     sampler_clear_color(desc.name.as_str()),
                 ));
             }
@@ -630,6 +647,7 @@ unsafe fn draw_plan_inner(
         width,
         height,
         vertex_buffer,
+        (vertex_bytes.len() / stride as usize) as u32,
         &sets[..],
         &sampler_images[..],
     )
@@ -639,6 +657,7 @@ unsafe fn image_barrier(
     cmd: VkHandle,
     image: VkHandle,
     layers: u32,
+    aspect: u32,
     old_layout: u32,
     new_layout: u32,
     src_stage: u32,
@@ -657,7 +676,7 @@ unsafe fn image_barrier(
         dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
         image,
         subresource_range: ImageSubresourceRange {
-            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            aspect_mask: aspect,
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
@@ -684,8 +703,9 @@ unsafe fn submit_plan(
     width: u32,
     height: u32,
     vertex_buffer: VkHandle,
+    vertex_count: u32,
     sets: &[VkHandle],
-    sampler_images: &[(VkHandle, u32, [f32; 4])],
+    sampler_images: &[(VkHandle, SamplerImageShape, [f32; 4])],
 ) -> Result<Vec<u8>, ProbeOutcome> {
     let device = dev.device;
     let pool_info = CommandPoolCreateInfo {
@@ -730,13 +750,17 @@ unsafe fn submit_plan(
     }
     // Sampler images: undefined -> transfer-dst clear ->
     // shader-read, all layers (cube faces included).
+    // Shadow forms clear depth 1.0 (far plane: every
+    // comparison ref <= 1.0 reads lit) with the depth
+    // aspect, never a colour clear on a D32 image.
     let mut i = 0usize;
     while i < sampler_images.len() {
-        let (image, layers, color) = sampler_images[i];
+        let (image, shape, color) = sampler_images[i];
         image_barrier(
             cmd,
             image,
-            layers,
+            shape.layers,
+            shape.aspect,
             VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_PIPELINE_STAGE_TOP_OF_PIPE,
@@ -745,24 +769,38 @@ unsafe fn submit_plan(
             VK_ACCESS_TRANSFER_WRITE,
         );
         let range = ImageSubresourceRange {
-            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            aspect_mask: shape.aspect,
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
-            layer_count: layers,
+            layer_count: shape.layers,
         };
-        vkCmdClearColorImage(
-            cmd,
-            image,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            color.as_ptr(),
-            1,
-            &range,
-        );
+        if shape.shadow {
+            // VkClearDepthStencilValue {depth, stencil}.
+            let clear_depth: [f32; 2] = [1.0, 0.0];
+            vkCmdClearDepthStencilImage(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                clear_depth.as_ptr() as *const u8,
+                1,
+                &range,
+            );
+        } else {
+            vkCmdClearColorImage(
+                cmd,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                color.as_ptr(),
+                1,
+                &range,
+            );
+        }
         image_barrier(
             cmd,
             image,
-            layers,
+            shape.layers,
+            shape.aspect,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_TRANSFER,
@@ -807,12 +845,13 @@ unsafe fn submit_plan(
     );
     let vertex_offset = 0u64;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &vertex_offset);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdDraw(cmd, vertex_count, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
     image_barrier(
         cmd,
         h.image,
         1,
+        VK_IMAGE_ASPECT_COLOR,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
