@@ -117,3 +117,82 @@ barrier、local_size 64），与 CPU 参考逐式镜像：
   本轮为 SSBO 形态（语义等价、非上游纹理布局冒充）。
 - hb_pc_spirv GLSL 前端 compute/SSBO 仍 blocked：
   本轮绕行手发 SPIR-V，未改该 crate（不在本线路径）。
+
+## 场景接线 welcome 对照（本轮，只动本 crate + 本文档）
+
+welcome **有雾、非零通道**（不假装、也不登记为零）：
+上游 exp2 fog density 0.035、背景 #263034、camera
+fov 34、双 rect-spot softbox（intensity 6、range 10、
+cone 40/60°、teal (0.75,1,0.95) / warm (1,0.86,0.72)、
+glow emissiveIntensity 3），数据只读自
+examples/playcanvas_welcome/main.rt 与 .humanoc 头，
+未改 welcome 任何文件。welcome 无 SSS 材质（clearcoat
+塑料身 + matte logo/cheek）：SSS 场景通道登记为
+**恰好 0**（WELCOME_SSS_CHANNEL），SSS gather 仍走
+同一 dispatch 入口跑合成阶跃/常量 tap，不冒充
+welcome SSS。
+
+同一接线入口：`src/scene.rt`（716 行）SceneDesc 描述符
++ 通用 CPU froxel 渲染器；GPU params 扩为 84 float
+场景布局（gpu_plan::gpu_params_scene），五 kernel
+（GLSL 镜像 + 手发 SPIR-V）全部改读 params、双灯、
+analytic cube/softbox panel resolve——synthetic 与
+welcome 只差描述符值。synthetic 描述符 CPU 渲染与
+exec.rt oracle 逐项对拍（occupied/meanT/mean_rgb/
+shaft 1e-6 内，selftest 钉住），GPU synthetic 数字
+与上一轮逐位一致（shaft 1.8289、meanT 0.522993、
+occupied 76411），参数化未回退。
+
+welcome 映射（大声登记近似）：exp2 均匀雾 →
+均匀 froxel 密度 sigma=0.035²×8=0.0098，在校准
+深度 8 m 处 T 与 exp2 同为 0.9246；雾色 in-scatter
+作 ambient 源 sigma×bg（复现 exp2 向背景色混合）；
+softbox 为 scatter 源（HG g=0.3 上游未声明、假设
+登记；range 10 截断未接）；lookAt 基预计算 view
+空间位置；resolve 为 analytic 平色（cube 盒、softbox
+高椭球 panel、floor/backdrop 平面），**不是 bob
+shading**，构图对照 bob preview
+（preview/png/playcanvas_welcome.png，854×480 traced）
+仅 cube 居中 + 双 softbox + 深色 floor/backdrop
+成立，圆角/五官/反射/渐变均不在本通道。
+
+验证（本机实测，SwiftShader 软件 Vulkan，非真 GPU）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+    build/eevee-volume-gpu-bin --scene welcome \
+      --out build/eevee-volume-welcome-gpu.ppm \
+      --report build/eevee-volume-welcome-gpu.txt
+
+- selftest 107→113（+6：synthetic 描述符=oracle、
+  sigma/exp2 T 对拍 + SSS 零通道、welcome CPU band、
+  density=0 清空负探针、welcome params 布局、确定性）。
+- welcome GPU vs CPU：occupied 173760=173760
+  （230400 froxel 的 75.4%，diff 0）；meanT GPU
+  0.924627 vs CPU 0.924628（清空孪生恰 1.0）；
+  minT 0.885220 vs 0.885221；mean RGB
+  (0.248358,0.231252,0.204324) GPU=CPU 6 位；
+  glow band/off 比 32.9124 vs CPU 32.9125；
+  sentinel 残留 0；SSS tap 同 synthetic
+  （max diff 0 / 常量 8.3e-7）。
+- 体积通道量化（CPU fog 孪生 − density=0 清空孪生）：
+  mean RGB delta (−0.008471,−0.007127,−0.005943)，
+  即薄雾净衰减大于 in-scatter，量级约 mean 的 3%；
+  meanT 0.9246 与 exp2@8m 校准点吻合。
+- 证据 build/eevee-volume-welcome-gpu.ppm（320×180，
+  172815 B）+ .txt 全统计，不进仓、不进 preview/、
+  不进相似度台账；bob traced 唯一验收。
+- 负探针：无 ICD → BLOCKED exit 3 不回退 CPU；
+  --scene car → loud Failed exit 1（不静默换
+  synthetic；car volumetric 数据未接本入口，登记
+  残余）。
+- hb_cli 构建核查 ok（scene 纯模块不破主构建、
+  不链 libvulkan）。
+
+残余追加：car/fog 场景（vol density 0.04、
+anisotropy 0.5、local spot）未接同一入口（welcome
+已验证入口，car 待下一节）；analytic resolve 非
+真实 G-buffer/shading；softbox range 截断、rect
+形状、env IBL in-scatter 未接；其余 blocked 同上
+（module execute、SSS LUT/transmit、temporal、
+shadow atlas 真采样、真 GPU）。

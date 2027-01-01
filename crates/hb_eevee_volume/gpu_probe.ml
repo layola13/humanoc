@@ -143,7 +143,7 @@ let () =
     Printf.eprintf "gpu_probe: gpu binary failed (exit %d)\n%!" code;
     exit 1
   end;
-  let value key =
+  let value_in output key =
     let needle = key ^ "=" in
     let lh = String.length output and ln = String.length needle in
     let rec find i =
@@ -164,6 +164,7 @@ let () =
     done;
     float_of_string (String.sub output start (!stop - start))
   in
+  let value = value_in output in
   check "gpu sentinel fully overwritten"
     (value "gpu_sentinel_left" = 0.) "";
   check "gpu occupancy matches CPU within 0.5%"
@@ -231,8 +232,68 @@ let () =
   let report = read_file report_path in
   check "gpu report file carries device + ratio"
     (String.length report > 100) report_path;
+  (* Welcome scene through the same dispatch entry:
+     exp2 fog + softboxes, SSS channel registered zero. *)
+  let w_ppm = "build/eevee-volume-welcome-gpu.ppm" in
+  let w_report = "build/eevee-volume-welcome-gpu.txt" in
+  let w_txt = Filename.temp_file "hb_eevee_volume_welcome" ".txt" in
+  let w_cmd =
+    Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene welcome --out %s \
+       --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote w_ppm) (Filename.quote w_report)
+      (Filename.quote w_txt)
+  in
+  Printf.printf "+ %s\n%!" w_cmd;
+  let w_code = Sys.command w_cmd in
+  let w_output = read_file w_txt in
+  print_string w_output;
+  if w_code <> 0 then begin
+    Printf.eprintf "gpu_probe: welcome gpu binary failed (%d)\n%!"
+      w_code;
+    exit 1
+  end;
+  let wv = value_in w_output in
+  check "welcome gpu sentinel fully overwritten"
+    (wv "gpu_sentinel_left" = 0.) "";
+  check "welcome fog sigma + sss channel registered"
+    (near (wv "welcome_fog_sigma") 0.0098 1e-6
+     && wv "welcome_sss_channel" = 0.)
+    (Printf.sprintf "sigma %.6f sss %.1f"
+       (wv "welcome_fog_sigma") (wv "welcome_sss_channel"));
+  check "welcome gpu occupancy matches CPU within 0.5%"
+    (wv "gpu_occ_diff_frac" <= 0.005)
+    (Printf.sprintf "gpu %.0f cpu %.0f"
+       (wv "gpu_occupied") (wv "cpu_occupied"));
+  check "welcome thin-fog meanT band + CPU match"
+    (wv "gpu_mean_transmittance" > 0.80
+     && wv "gpu_mean_transmittance" < 0.995
+     && near (wv "gpu_mean_transmittance")
+          (wv "cpu_mean_transmittance") 0.02
+     && near (wv "cpu_clear_mean_transmittance") 1.0 1e-6)
+    (Printf.sprintf "gpu %.4f cpu %.4f clear %.4f"
+       (wv "gpu_mean_transmittance")
+       (wv "cpu_mean_transmittance")
+       (wv "cpu_clear_mean_transmittance"));
+  check "welcome glow band ratio > 1.5 and near CPU"
+    (wv "gpu_shaft_ratio" > 1.5
+     && near (wv "gpu_shaft_ratio") (wv "cpu_shaft_ratio")
+          (wv "cpu_shaft_ratio" *. 0.10))
+    (Printf.sprintf "gpu %.3f cpu %.3f"
+       (wv "gpu_shaft_ratio") (wv "cpu_shaft_ratio"));
+  check "welcome volume channel delta nonzero"
+    (abs_float (wv "cpu_volume_delta_g") > 1e-5)
+    (Printf.sprintf "delta rgb %.6f %.6f %.6f"
+       (wv "cpu_volume_delta_r") (wv "cpu_volume_delta_g")
+       (wv "cpu_volume_delta_b"));
+  let wppm = read_file w_ppm in
+  check "welcome gpu ppm header + size"
+    (String.length wppm = hlen + 320 * 180 * 3
+     && String.sub wppm 0 hlen = header)
+    (Printf.sprintf "%d bytes -> %s" (String.length wppm) w_ppm);
   let files =
-    [ "src/gpu_plan.rt"; "src/gpu_spirv.rt";
+    [ "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
       "src/gpu_main.rt"; "gpu_probe.ml" ]

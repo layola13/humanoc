@@ -238,7 +238,7 @@ let () =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
       "src/properties.rt"; "src/occupancy.rt"; "src/integration.rt";
       "src/module.rt"; "src/probe.rt"; "src/selftest.rt";
-      "src/exec.rt"; "src/sss_kernel.rt";
+      "src/exec.rt"; "src/sss_kernel.rt"; "src/scene.rt";
       "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
