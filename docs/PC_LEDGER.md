@@ -1,119 +1,173 @@
 # PlayCanvas 全量清单台账（线7复算，playcanvas 分支）
 
-## 2027-01-01 复算（线7，tip `21469bb`，本节取代下文旧基线计数）
+## 2027-01-01 复算（线6，tip `bc96b92`，本节取代下文旧基线计数）
 
-快照：playcanvas 分支 HEAD `21469bb`（rebase 到
-origin/playcanvas 后整合提交：9 个等价提交跳过、
-db53089 台账复算被后继取代、feature chunk WIP 与
-远端等价已入树）。前轮本地/远端分叉口径（f08d5d3
-vs 9a85495）已合并为单树，本节全部按当前 tip
-工作树实数：crate 文件/行逐 crate `find`+`wc`
-实测，模块状态逐行点下文 55 行台账表，examples
-逐目录点 `examples/playcanvas_*`。selftest 数：
-graphics 334 / spirv 213 / framework 1010 为
-`21469bb` 提交实跑登记；其余 crate 文件/行与
-前轮复算逐数相同，selftest 沿用前轮实跑数并
-标注，不冒充本轮重跑。
+快照：playcanvas 分支 HEAD `bc96b92`（21469bb 后
+20 提交：spirv uniform/mat/sampler/控制流/用户
+函数/Private 全局/math builtin 六轮 lowering +
+装配 lit 程序真 lowering + hb_gpu SPIR-V 门 +
+Shader.ready 真接线；examples #8 ink-outline/
+#9 auto-exposure/#10 lens-flare/#11
+custom-compose-shader 建例 + anti/taa/fog/
+local-lights 攻90；disk guard 两轮）。crate 文件/
+行按 HEAD 归档（git archive）实测，避开他线
+工作树 WIP（dof/hdr 两例未跟踪在建，不计数、
+不预支）；模块状态逐行点下文 55 行台账表；
+examples 逐目录点归档内 `examples/playcanvas_*`。
+selftest 数：graphics 375 / spirv 464 / hb_gpu
+824 为 bc96b92 提交实跑登记；其余 crate 树未变
+（文件/行与前轮逐数相同），selftest 沿用前轮
+实跑数并标注，不冒充本轮重跑。
 
 模块状态不变：**55 = 语义抄入（子面）44（含
 执行 blocked 标注 2：framework/physics、
 platform/graphics）/ 形态落地（未抄）2 / 未抄
-0 / blocked 9**。逐行点表：语义 42 + 语义
-（执行 blocked）2 = 44，形态 2，blocked 9，
-合计 55。未抄 0 ≠ 抄完：44 均为子面，执行
-blocked 一项未因本轮深化出清。数字不跨类/
-跨线求和，不给完成率。
+0 / blocked 9**。本轮全是已语义子面内深化 +
+examples 建例，无模块状态升级，执行 blocked
+一项未出清。未抄 0 ≠ 抄完：44 均为子面。
+数字不跨类/跨线求和，不给完成率。
 
-crate 实数（当前 tip，.rt 文件 / 行 / selftest）：
+crate 实数（HEAD bc96b92 归档，.rt 文件 / 行 /
+selftest）：
 
 | crate | 文件 / 行 | selftest |
 |---|---|---:|
 | hb_pc_core | 24 / 7329 | 115（前轮实跑，树未变） |
-| hb_pc_graphics | 67 / 36549 | 334（21469bb 实跑） |
+| hb_pc_graphics | 67 / 37139 | 375（bc96b92 实跑，337→375） |
 | hb_pc_material | 10 / 5447 | 83（前轮实跑，树未变） |
 | hb_pc_renderer | 13 / 6816 | 81（前轮实跑，树未变） |
-| hb_pc_framework | 47 / 16019 | 1010（21469bb 实跑） |
+| hb_pc_framework | 47 / 16019 | 1010（前轮实跑，树未变） |
 | hb_pc_asset | 19 / 10758 | 507（前轮实跑，树未变） |
 | hb_pc_post | 9 / 3652 | 113（前轮实跑，树未变） |
 | hb_pc_extras | 16 / 4853 | 162（前轮实跑，树未变） |
 | hb_pc_scene_ext | 16 / 6483 | 106（前轮实跑，树未变） |
-| hb_pc_spirv | 20 / 7904 | 213（21469bb 实跑；153→213 为 GLSL lowering 前端 f2a71a4） |
+| hb_pc_spirv | 38 / 17693 | 464（bc96b92 实跑；213→464） |
 
-feature chunk body：当前树已清零——shadow 8/8 +
-areaLight 2/2（GLSL/WGSL 各一份，20 条）+
-localShadow 2/1 + directionalShadow 1/1 +
-directionalPcss 1/1（7 条）+ particle 41/41
-（82 条）+ gsplat 25/26（51 条），逐 collection
-台账未转写 0、OCaml 校验器逐字节 bad=0；上游
-WGSL 无 shadowPCSSPS loud unknown 不冒充，
-gsplat compute 源与 gsplatUser hook 非 collection
-成员 loud 登记。转写清零 ≠ 编译/执行：shader
-编译仍 blocked（见下）。
+上游清点复跑（tools/pc_ledger.ml，只读文本）：
+src 1434 文件 / 283817 行 / export 2860 /
+class 959，与前轮逐数一致。**稀疏检出残余
+本轮出清（清点面）**：参考仓
+`~/workspace/refs/playcanvas`（c76b6ff，
+2.26.0-beta.5）已扩 sparse-checkout 至
+`examples/assets` + `examples/src` 全类 +
+`scripts`（用户 2027-01-01 指示全量克隆资产、
+不用逐项审查提问）。examples 全量：25 类 /
+322 例 / 1324 文件 / 147950 行 / 644 二进制
+（thumbnail）；scripts 80 文件 / 48092 行
+（esm 48 / 26685）。本地 20 例口径不变
+（camera-frame 14 + demos 6），其余 302 例
+只清点登记、未建不冒充。
 
-SPIR-V / lit lowering 进展（如实分层）：emitter
-核心（builder/validator/disasm）+ compile-face
-contract guard + **GLSL 子集→SPIR-V lowering
-最小真链已落（f2a71a4，spirv selftest
-153→213）**：glsl_lex/glsl_lower/glsl_global/
-glsl_stmt/glsl_expr 前端（常量/赋值/向量构造/
-interface in-out + builtin 输出、#define
-gl_FragColor 别名、attribute/varying、const
-全局、swizzle/index lvalue、三元/算术/比较/
-逻辑/位运算、隐式转换、标量广播、SSA 局部、
-used-only entry interface）；子集外构造 loud
-blocked 点名 construct+line（uniform/buffer/
-shared、mat/sampler/texture 类型、数组、struct、
-用户/builtin 调用、控制流、++/--、指令、
-compute）。`lower_assembled` 为 LoweredFromAssembly
-唯一构造门（provenance+hash pin）；**子集内
-ShaderCompileUnit 可 ready=true、executed=false；
-完整 lit 程序（uniform block 布局/mat4/texture+
-builtin 库/控制流）仍不可 lowering，WGSL 前端
-缺席、compute/非 main 入口仍 blocked**。
-hb_gpu SPIR-V 消费门已消费 emitter 证明模块
-（956b10a，hb_gpu selftest 717→756，emitter
-fullscreen/triangle/solid 经严格 plan + 真
-vkCreateShaderModule，SwiftShader CPU 非真 GPU）。
-**hb_pc_graphics 的 Shader.ready 仍恒 false、
-compile_blocked=true**（shader.rt 构造与失败路径
-均置 false，lowering 未接此面）；子集 unit 的
-ready 不等于 graphics Shader ready，更不等于
-lit 编译出清。残余：无 spirv-val 类型检查、
-SPIR-V>1.0 create 被 Vulkan 1.0 pin 挡、
-extension opcode>332 loud、mediump 未建模
-（f32/i32）、emitter 模块未进 pipeline draw。
+资产全量克隆（资产线，docs/PC_ASSETS.md +
+tools/pc_assets.ml）：examples/assets **437
+文件 / 556742696 字节（531.0 MiB）**，逐文件
+size+md5+license+used-by 清单入仓，资产本体
+仓外缓存不进仓。被本地 20 例引用 49 个，
+20 例静态 `assets/...` 引用缺失 0。verify
+实跑：437 行 md5 全对 bad=0；examples
+playcanvas_*/gen.ml 的 size+md5 pin 与克隆
+交叉核对 27 checked / 0 bad / 1 external
+（car 的 CarConcept.glb 为 Khronos 源，非 PC
+资产；含 dof/hdr 未跟踪 WIP 的 pin，登记不
+计数）。2D UI 资产（fonts/sprites/ui）与音频
+已克隆登记、不建 UI/不播放；wasm（ammo/
+draco 等 18 文件）已克隆但不执行，bob 拒
+Draco 口径不变。克隆 ≠ 解码/执行：Draco/
+WebP/meshopt 解码、fetch 活接线仍 blocked。
 
-examples：当前树已建 **7/20**（welcome/car/
+feature chunk body：当前树已清零（同前轮，
+shadow/area 20 + local/directional/pcss 7 +
+particle 82 + gsplat 51，逐字节 bad=0）。
+转写清零 ≠ 编译/执行。
+
+SPIR-V / lit lowering 进展（如实分层，21469bb
+后六轮 + 接线）：GLSL 子集大幅扩面——uniform
+block std140 布局 + loose uniform 合成块 +
+push_constant、mat2/3/4 全运算、combined
+sampler 全家（2D/3D/Cube/Array/shadow）+
+texture/textureLod/texelFetch/gather、结构化
+控制流（if/for/while/do-while/break/continue/
+短路真分支）、用户函数（重载/in-out 参数/
+递归 loud）、Private 全局 + 常量初始化折叠 +
+死代码计数、91 个 math builtin（GLSL.std.450
+OpExtInst + core Dot/FMod/Transpose 等）。
+子集外构造仍 loud blocked 点名（switch/
+struct/局部数组/SSBO/sampler 数组/1D/MS/
+textureOffset/modf 等 34+ 已知 builtin 登记）。
+**装配 lit 程序真 lowering 已通（feb3f73）**：
+hb_pc_graphics lit 装配（options→defines/
+varyings/include 闭包）经 contract 门
+lower_assembled（LoweredFromAssembly 唯一
+构造门）整降：default VS580/FS3031、
+dirlight 931/4851、env-omni 1266/6878、
+morph-inst 983/3031；rich FS 停
+dAnisotropy、refraction 停 getGrabScreenPos
+（grab chunk 在 lit 闭包外）、clustered 拒
+lightBufferDefinesPS、shadow 拒
+litShadowMainPS，逐项点名不替代。10 个
+lowered lit stage（25165w）经 hb_gpu 严格门
+真 vkCreateShaderModule（SwiftShader CPU
+软件 Vulkan，非真 GPU）返回 0 + 变异负向
+拒绝；lowered draw 854x480 readback ok。
+**Shader.ready 真接线（bc96b92）**：
+hb_pc_graphics 依赖 hb_pc_spirv，Shader 存
+精确源 + 每 stage ShaderCompileUnit，
+compile() 经 contract 门 lowering——ready=true
+仅限子集内精确 GLSL 源，永不等于 executed/
+linked/standard 前端；子集外 loud blocked
+（ready=false/compile_blocked=true/failed=
+false，部分 lowered stage 不冒充 ready），
+坏源 failed=true，WGSL/transform-feedback
+blocked，伪造 ready 由源 hash+unit 重算
+loud 拒，context loss 丢弃+restore 重编；
+compile_lit_program 返回已编译 Shader
+（lit default + caller frontend VS580/FS3031
+pinned）。BLOCKED_ITEMS 仍 10 项（shader 项
+重定界为子集外/WGSL）。残余：standard
+frontend 装配、clustered+shadow feature
+collection 合并、grab chunk 闭包、lit
+pipeline link+draw、WGSL 前端、无 spirv-val
+（结构校验 + SwiftShader 仅有）、SPIR-V>1.0
+被 Vulkan 1.0 pin 挡。executed/validated
+恒 false，bob traced 唯一验收。
+
+examples：归档内已建 **11/20**（welcome/car/
 shafts/anti-aliasing/taa/volumetric-fog/
-volumetric-fog-local-lights），未建 13/20，
-逐例分数见 PC_EXAMPLES.md：welcome 90 恰线±5、
-car 91、shafts 91±5、anti-aliasing 89±5、
-taa 90 恰线±5、volumetric-fog 86±5、
-local-lights 82±5。恰线/低于 90 均不硬报达标；
+volumetric-fog-local-lights/ink-outline/
+auto-exposure/lens-flare/custom-compose-
+shader），未建 9/20（ambient-occlusion Draco
+拒载、depth-of-field/hdr 他线 WIP 未跟踪、
+dynamic-sky/post-processing/catapult/
+ocean-assault/splash-one/villa-sales）。
+分数（bob traced 对照上游 thumbnail，±5
+目检不硬报）：welcome 90 恰线、car 91、
+shafts 91±5、anti-aliasing 90 恰线、taa 90
+恰线、volumetric-fog 88±5、local-lights
+86±5、ink-outline 86±5、auto-exposure
+80±5、lens-flare 83±5、custom-compose-
+shader 85±5。恰线/低于 90 均不硬报达标；
 150 帧 verify 交 Action。
 
-blocked 总表逐项出清条件（下文总表同口径，
-本轮状态更新）：shader 编译——完整 lit 装配源
-真 lowering + 坏源负向探针 + hb_gpu 真执行，
-子集 lowering/emitter/消费门/Mesa oracle 均不
-出清，Shader.ready 仍 false；GPU 执行——
-hb_pc_graphics Null 后端 BLOCKED_ITEMS 10 项
-（backend.rt 逐项点数），hb_gpu 接线定版 +
-逐项真执行/负向探针；feature body——转写面
-已清零（出清仅指转写面）；Ammo——CPU 子集
-球-球接触/睡眠已落，island/joint/CCD/非球
-接触/trigger/Ammo wasm 仍 blocked，
-simulation_enabled 仍 false；GPU 粒子/gsplat
-GPU·streaming·Worker/SOG——hb_gpu compute/上传
-真执行；资产 fetch/Draco/WebP/meshopt——解码面
-决策 + pinned fetch 逐例，禁代理冒充；exporters
-活遍历/canvas/zip——活接线 + 面决策；post/
-lightmapper/picker GPU——计划面已深化
-（executed_here 全 false），真消费对拍才出清；
-DOM/XR/WebAudio/UI/net 9 模块——除非用户改
-口径；examples 未建 13/20——逐例建例 + bob
-traced 对照 ≥90。bob traced 唯一验收，
-fast/fastpl/GPU 帧永不进 preview/台账/相似度。
+blocked 总表状态更新（下文总表同口径）：
+shader 编译——子集 lowering + 装配 lit 整降
++ Shader.ready 子集接线已落，子集外/WGSL/
+standard frontend/clustered/shadow/grab
+仍 blocked，executed 恒 false，不出清；
+GPU 执行——hb_pc_graphics Null 后端
+BLOCKED_ITEMS 10 项不变，hb_gpu SPIR-V 门
+已消费 lowered lit stage（create+draw
+readback），graphics 面 draw/上传/present
+仍未接；资产——全量克隆+清单+verify 已落
+（清点/缓存面出清），Draco/WebP/meshopt
+解码与 fetch 活接线仍 blocked；scripts/esm
+与 examples 全类清点残余出清（源在本地，
+CameraControls/PlanarRenderer 等脚本执行
+仍 blocked/未抄）；Ammo/GPU 粒子/gsplat/
+exporters/post·lightmapper·picker GPU/
+DOM·XR·WebAudio·UI·net 9 模块——不变；
+examples 未建 9/20——逐例建例 + bob traced
+对照 ≥90。bob traced 唯一验收，fast/
+fastpl/GPU 帧永不进 preview/台账/相似度。
 
 ---
 
@@ -171,11 +225,10 @@ particle/gsplat body 等）不计数、不预支。模块状态
   `export` 行数、class-decls = `class` 声明行数，均为
   API 面近似清点，不是精确符号数。src 内全部 1434 文件
   均为 `.js`，无二进制文件。
-- 稀疏检出残余：参考仓无 `scripts/`（CameraControls/
-  PlanarRenderer 等 esm 脚本源不在本地）、无
-  `examples/assets/`、examples 只有 camera-frame+demos
-  两类（见 PC_EXAMPLES.md）。本台账的「全量」= 本地检出
-  的全量，上游其余 examples/scripts 未清点，登记残余。
+- 稀疏检出残余：2027-01-01 已扩检出至
+  `examples/assets` + `examples/src` 全类 +
+  `scripts`（见首节复算），清点残余出清；脚本
+  执行/资产解码仍 blocked，不因源在本地出清。
 - 各线独立计数，不跨线求和：下表 selftest 逐 crate 报，
   不给总和；模块状态只数模块个数，不折算行数完成率。
 - 复算时他线在建未提交文件（如 hb_pc_graphics feature
@@ -341,10 +394,9 @@ bob traced 唯一验收。
   platform/input、xr、sound、font/i18n、extras/input、
   mini-stats、net、deprecated 维持 blocked（9），
   除非用户改口径。
-- 参考仓稀疏残余：scripts/esm（camera-controls、
-  planar-renderer、first-person-controller、vat 等）与
-  examples/assets 未在本地，清点数不含之；补检出后用
-  pc_ledger.ml 复跑并更新本表。
+- 参考仓稀疏残余：2027-01-01 已补检出
+  scripts + examples 全类 + examples/assets，
+  pc_ledger/pc_assets 复跑入首节与 PC_ASSETS.md。
 - bob traced 仍是唯一验收真相；本台账的语义/形态证据
   多为 CPU 探针与 fast/GPU 帧，永不进 preview/相似度/
   verify。
