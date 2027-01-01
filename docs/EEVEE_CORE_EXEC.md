@@ -1653,6 +1653,69 @@ GGX/envAtlas/GPU glare loud blocked、真 GPU
 未验；eevee 帧只落 build/，不进 preview/台
 账，bob traced 唯一验收。
 
+## clearcoat 层衰减 + env share + 耦合（线1 s37，2027-01-02）
+
+诊断先行（s36 帧 2-sample welcome mean
+(72.3,70.0,63.5) bright 12.63/core 4.99/halo
+9.06/dark 28.20、MAE (27.92,27.65,28.70) vs
+bob traced (70.4,71.4,60.1) 14.95/4.69/6.19/
+28.29；body 掩码 lum 101.5 vs bob 99.2、R
++8.2/G -0.3/B +9.6、47.5% body texel 落
+96-128 halo 带）：coat 此前折入 reflection
+bin 无层衰减（COMPOSE_BLOCKED 登记项）——base
+diffuse/specular 穿 coat 不衰减、coat lobe 被
+base/metal F0 染色、env 无 coat share、planar
+反射层 shade_pixel 同缺。body clearcoat 0.6
+掠射轮廓 F(0.2)~0.36 的反射份额从未扣 base。
+
+机制（Eevee GPL/BSL 一行不抄）：新 lib 模块
+`coat_layer`（COAT_F0 0.04 介电、COAT_ROUGHNESS
+0.1 单源、Schlick 形供 lib 反射层）；compose
+直射逐 sample base 衰减
+(1-w*E_total(NoL))(1-w*E_total(NoV))（material
+coat E_total 形）、coat lobe 介电 F0 + ms
+recovery lobe、diffuse 下表面回耦合
+1/(1-rho*w*sr)（白 diffuse 全 coat furnace）、
+env 嵌套 share=w*E_total(NoV) 反射 env@coat
+roughness 且 base env/bounce 出口衰减+耦合、
+rect cap e_coat 改 E_total；反射层 shade_pixel
+同式衰减/耦合（Schlick 近似登记）。cfg
+coat_layer + compose CLI factorial arg18
+（0=旧折叠形）；probe_planar_apply 语义拆
+compose_indirect（1000 行上限）。Schlick E 入
+compose 否决登记：与 E_total 近同（bright
+12.40 vs 12.41），非过衰减主因，勿重试。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真
+GPU，854x480 2 samples 筛选、同二进制
+factorial、core selftest 235->240、GPU/CPU
+exact 100% max_byte_diff 1 双场景、bloom/
+reflect 双 present 未削 welcome bloom
+mean_added G 0.03663->0.03659 reflect
+39379px、car reflect 153958px）：welcome
+coat-off (72.3,70.0,63.5) 12.63/4.99/9.06/
+28.23 MAE (27.95,27.65,28.70) -> coat-on
+(72.0,69.7,63.5) bright 12.41/core 4.99/halo
+8.62/dark 28.26、MAE (28.04,27.68,28.66)：
+halo/dark/mean R/body lum 101.4->99.8 向 bob，
+bright -0.22 与 G 缺口 -1.4->-1.7、MAE R/G
+小涨如实登记（标定此前补偿无 coat body，
+不以全局 gain 追数）。car coat-off
+(62.0,46.8,38.0) 12.93/2.05/4.80/59.44 MAE
+(33.58,25.40,21.77) -> coat-on (60.2,47.5,
+38.7) bright 13.01/core 2.07/halo 4.89/dark
+59.59 向 bob、MAE R 32.69 降 G/B 25.93/22.29
+涨登记。坏 ICD exit3 loud BLOCKED 帧 mtime
+不变；全量八线 selftest 被他线 light WIP
+（soft shadow per-sample）挡住登记，core
+240 绿为筛选证据不冒充全 probe。残余：
+bright -2.54 面板偶极、halo
++2.43、core +0.30、G -1.7、diffuse Fresnel
+衰减仍 blocked、LTC/真 GGX/envAtlas/GPU
+glare loud blocked、真 GPU 未验；eevee 帧只
+落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
