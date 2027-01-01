@@ -19,8 +19,17 @@
 // intersection, per fragment), PC cone falloff +
 // inverse-square host-power attenuation, 3x3 PCF
 // shadow-atlas sampling with PC normal offset.
-// Mode 1 (uOrder.w) emits shadow-class codes instead
-// of colour for CPU analytic comparison.
+// Deferred lighting buffer modes (uOrder.w; contract
+// in lighting_buffer.rt, CPU analytic mirror there):
+//   0 direct composite (one-pass algebra reference)
+//   1 shadow-class codes for CPU analytic comparison
+//   2 diffuse buffer  RGBA16F irradiance + fog factor
+//   3 specular buffer RGBA16F radiance + packed shadow
+//   4 gbuffer         RGBA16F albedo + emissive scale
+//   5/6 RGBA8 viz of 2/3 (evidence PPMs, scaled)
+// WELCOME_COMPOSITE_FRAGMENT_GLSL is the deferred
+// consumer: it samples only the three buffers (no
+// lights/culling/atlas) and composites + tonemaps.
 
 pub const WELCOME_SHADOW_VERTEX_GLSL: &str = "#version 450\n\
 layout(location = 0) in vec3 aPos;\n\
@@ -86,6 +95,7 @@ uniform vec4 uSh1Fwd;\n\
 uniform vec4 uCull;\n\
 uniform vec4 uOrder;\n\
 uniform vec4 uMisc;\n\
+uniform vec4 uFog;\n\
 uniform vec4 uPanel0Center;\n\
 uniform vec4 uPanel0U;\n\
 uniform vec4 uPanel0V;\n\
@@ -171,15 +181,38 @@ float shadowFactor(int src, vec3 point, vec3 normal) {\n\
     }\n\
     return lit / 9.0;\n\
 }\n\
-vec3 shadeLight(int src, vec3 point, vec3 normal,\n\
-                vec3 albedo, float roughness, float specStrength,\n\
+float ggxSpecular(vec3 normal, vec3 view, vec3 ldir,\n\
+                  float roughness, float lightRadius,\n\
+                  float dist) {\n\
+    float ndl = max(dot(normal, ldir), 0.0);\n\
+    float ndv = max(dot(normal, view), 0.02);\n\
+    if (ndl <= 0.0) {\n\
+        return 0.0;\n\
+    }\n\
+    vec3 halfVec = normalize(ldir + view);\n\
+    float ndh = max(dot(normal, halfVec), 0.0);\n\
+    float vdh = max(dot(view, halfVec), 0.0);\n\
+    float alpha = max(roughness * roughness, 0.001);\n\
+    float widen = lightRadius / max(dist, 0.05);\n\
+    float alphaEff = min(alpha + widen * widen, 1.0);\n\
+    float denom = ndh * ndh\n\
+        * (alphaEff * alphaEff - 1.0) + 1.0;\n\
+    float dTerm = alphaEff * alphaEff\n\
+        / (3.14159 * denom * denom);\n\
+    float k = alphaEff * 0.5;\n\
+    float gL = ndl / (ndl * (1.0 - k) + k);\n\
+    float gV = ndv / (ndv * (1.0 - k) + k);\n\
+    float fres = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);\n\
+    return min(dTerm * gL * gV * fres / (4.0 * ndv), 4.0);\n\
+}\n\
+vec3 lightTerms(int src, vec3 point, vec3 normal,\n\
+                float roughness, float clearcoat,\n\
+                float specScale,\n\
                 float shadowL, float shadowR) {\n\
     vec3 pos = src == 0 ? uL0Pos.xyz\n\
         : (src == 1 ? uL1Pos.xyz : uL2Pos.xyz);\n\
     float power = src == 0 ? uL0Pos.w\n\
         : (src == 1 ? uL1Pos.w : uL2Pos.w);\n\
-    vec3 color = src == 0 ? uL0Col.xyz\n\
-        : (src == 1 ? uL1Col.xyz : uL2Col.xyz);\n\
     vec3 dir = src == 0 ? uL0Dir.xyz\n\
         : (src == 1 ? uL1Dir.xyz : uL2Dir.xyz);\n\
     float cosInner = src == 0 ? uL0Dir.w\n\
@@ -188,6 +221,8 @@ vec3 shadeLight(int src, vec3 point, vec3 normal,\n\
         : (src == 1 ? uL1Misc.x : uL2Misc.x);\n\
     float cast = src == 0 ? uL0Misc.y\n\
         : (src == 1 ? uL1Misc.y : uL2Misc.y);\n\
+    float radius = src == 0 ? uL0Misc.w\n\
+        : (src == 1 ? uL1Misc.w : uL2Misc.w);\n\
     vec3 toLight = pos - point;\n\
     float dist = max(length(toLight), 0.05);\n\
     vec3 ldir = toLight / dist;\n\
@@ -202,12 +237,14 @@ vec3 shadeLight(int src, vec3 point, vec3 normal,\n\
     float atten = power / (3.14159 * dist * dist);\n\
     float ndl = max(dot(normal, ldir), 0.0);\n\
     vec3 view = normalize(uCamPos.xyz - point);\n\
-    vec3 halfVec = normalize(ldir + view);\n\
-    float shininess = mix(220.0, 24.0, roughness);\n\
-    float spec = pow(max(dot(normal, halfVec), 0.0), shininess)\n\
-        * specStrength;\n\
-    return (albedo * ndl + vec3(spec)) * color\n\
-        * (atten * cone * shadow);\n\
+    float spec = ggxSpecular(normal, view, ldir,\n\
+                             roughness, radius, dist);\n\
+    if (clearcoat > 0.0) {\n\
+        spec += clearcoat * ggxSpecular(\n\
+            normal, view, ldir, 0.1, radius, dist);\n\
+    }\n\
+    float gate = atten * cone * shadow;\n\
+    return vec3(ndl * gate, spec * specScale * gate, 0.0);\n\
 }\n\
 void main() {\n\
     vec2 px = gl_FragCoord.xy;\n\
@@ -249,32 +286,36 @@ void main() {\n\
     }\n\
     vec3 point = origin + dir * min(hitT, 30.0);\n\
     vec3 normal = vec3(0.0, 0.0, 1.0);\n\
-    vec3 albedo = vec3(0.022, 0.035, 0.042);\n\
+    vec3 albedo = vec3(0.0194, 0.0296, 0.0343);\n\
     float roughness = 0.07;\n\
-    float specStrength = 0.08;\n\
-    vec3 emissive = vec3(0.0);\n\
+    float clearcoat = 0.0;\n\
+    float emissiveScale = 0.0;\n\
+    float specScale = 1.0;\n\
     if (kind == 2) {\n\
         normal = bodyHit.yzw;\n\
         float grad = clamp(point.z, 0.0, 1.0);\n\
-        albedo = mix(vec3(1.0, 0.40, 0.06),\n\
-                     vec3(0.86, 0.14, 0.03), grad);\n\
+        albedo = mix(vec3(1.0, 0.4072, 0.0595),\n\
+                     vec3(0.8714, 0.1301, 0.0296), grad);\n\
         roughness = 0.25;\n\
-        specStrength = 0.35;\n\
+        clearcoat = 0.6;\n\
         if (normal.y < -0.9) {\n\
             float eyeL = pow((point.x + 0.17) / 0.045, 2.0)\n\
                 + pow((point.z - 0.58) / 0.065, 2.0);\n\
             float eyeR = pow((point.x - 0.17) / 0.045, 2.0)\n\
                 + pow((point.z - 0.58) / 0.065, 2.0);\n\
             if (eyeL < 1.0 || eyeR < 1.0) {\n\
-                albedo = vec3(0.03, 0.02, 0.04);\n\
+                albedo = vec3(0.0242, 0.0160, 0.0331);\n\
                 roughness = 0.5;\n\
+                clearcoat = 0.0;\n\
             }\n\
             float cheekL = pow((point.x + 0.30) / 0.055, 2.0)\n\
                 + pow((point.z - 0.40) / 0.028, 2.0);\n\
             float cheekR = pow((point.x - 0.30) / 0.055, 2.0)\n\
                 + pow((point.z - 0.40) / 0.028, 2.0);\n\
             if (cheekL < 1.0 || cheekR < 1.0) {\n\
-                albedo = vec3(1.0, 0.17, 0.21);\n\
+                albedo = vec3(1.0, 0.1590, 0.2051);\n\
+                roughness = 0.6;\n\
+                clearcoat = 0.0;\n\
             }\n\
         }\n\
         if (normal.x > 0.9 || normal.z > 0.9) {\n\
@@ -284,16 +325,21 @@ void main() {\n\
             float chev = abs(abs(b)\n\
                              - (0.18 - abs(a) * 0.55));\n\
             if (abs(a) < 0.30 && chev < 0.045) {\n\
-                emissive = vec3(1.0, 0.95, 0.90) * 2.5;\n\
-                albedo = vec3(1.0, 0.98, 0.96);\n\
-            }\n        }\n\
+                albedo = vec3(1.0, 0.9560, 0.9131);\n\
+                roughness = 0.3;\n\
+                clearcoat = 0.0;\n\
+                emissiveScale = 2.5;\n\
+            }\n\
+        }\n\
     }\n\
     if (kind == 3 || kind == 4) {\n\
         vec3 panelColor = kind == 3 ? uL0Col.xyz : uL1Col.xyz;\n\
         float emission = kind == 3 ? uPanel0Center.w\n\
                                    : uPanel1Center.w;\n\
-        emissive = panelColor * emission;\n\
         albedo = panelColor;\n\
+        emissiveScale = emission;\n\
+        specScale = 0.0;\n\
+        roughness = 1.0;\n\
         normal = kind == 3 ? uPanel0W.xyz : uPanel1W.xyz;\n\
         if (dot(normal, dir) > 0.0) {\n\
             normal = -normal;\n\
@@ -309,19 +355,21 @@ void main() {\n\
     float packed = texelFetch(uZbins, ivec2(bin, 0), 0).r;\n\
     int mn = int(mod(packed, 4096.0));\n\
     int mx = int(packed / 4096.0);\n\
-    vec3 col = vec3(0.0);\n\
+    vec3 diffuse = vec3(0.85, 0.92, 1.0) * uMisc.w;\n\
+    vec3 specular = vec3(0.0);\n\
+    float fogF = exp(-pow(hitT * uFog.w, 2.0));\n\
     float candidates = 0.0;\n\
     if (kind == 0) {\n\
-        col = vec3(0.004, 0.008, 0.010);\n\
+        albedo = vec3(1.0);\n\
+        diffuse = uFog.xyz;\n\
         vec3 glowDir0 = normalize(uPanel0Center.xyz - origin);\n\
         vec3 glowDir1 = normalize(uPanel1Center.xyz - origin);\n\
-        col += uL0Col.xyz\n\
+        diffuse += uL0Col.xyz\n\
             * (pow(max(dot(dir, glowDir0), 0.0), 24.0) * 0.06);\n\
-        col += uL1Col.xyz\n\
+        diffuse += uL1Col.xyz\n\
             * (pow(max(dot(dir, glowDir1), 0.0), 24.0) * 0.03);\n\
+        fogF = 1.0;\n\
     } else {\n\
-        col = albedo * vec3(0.85, 0.92, 1.0) * uMisc.w\n\
-            + emissive;\n\
         for (int i = 0; i < 3; i++) {\n\
             float inTile = texelFetch(uBitmap,\n\
                                       ivec2(i, tile), 0).r;\n\
@@ -329,15 +377,18 @@ void main() {\n\
                 candidates += 1.0;\n\
                 int src = int(i == 0 ? uOrder.x\n\
                               : (i == 1 ? uOrder.y : uOrder.z));\n\
-                col += shadeLight(src, point, normal, albedo,\n\
-                                  roughness, specStrength,\n\
-                                  shadowL, shadowR);\n\
+                vec3 lightColor = src == 0 ? uL0Col.xyz\n\
+                    : (src == 1 ? uL1Col.xyz : uL2Col.xyz);\n\
+                vec3 terms = lightTerms(\n\
+                    src, point, normal, roughness,\n\
+                    clearcoat, specScale, shadowL, shadowR);\n\
+                diffuse += lightColor * terms.x;\n\
+                specular += lightColor * terms.y;\n\
             }\n\
         }\n\
-        float fogF = exp(-pow(hitT * 0.09, 2.0));\n\
-        col = mix(vec3(0.010, 0.020, 0.022), col, fogF);\n\
     }\n\
-    if (uOrder.w > 0.5) {\n\
+    float mode = uOrder.w;\n\
+    if (mode > 0.5 && mode < 1.5) {\n\
         float code = 0.0;\n\
         if (kind == 1) {\n\
             bool sl = shadowL < 0.5;\n\
@@ -349,8 +400,55 @@ void main() {\n\
                       kind == 1 ? 1.0 : 0.0, 1.0);\n\
         return;\n\
     }\n\
+    if (mode > 1.5 && mode < 2.5) {\n\
+        oColor = vec4(diffuse, fogF);\n\
+        return;\n\
+    }\n\
+    if (mode > 2.5 && mode < 3.5) {\n\
+        oColor = vec4(specular,\n\
+                      (shadowL + 2.0 * shadowR) / 3.0);\n\
+        return;\n\
+    }\n\
+    if (mode > 3.5 && mode < 4.5) {\n\
+        oColor = vec4(albedo, emissiveScale);\n\
+        return;\n\
+    }\n\
+    if (mode > 4.5 && mode < 5.5) {\n\
+        oColor = vec4(clamp(diffuse / 4.0, 0.0, 1.0), 1.0);\n\
+        return;\n\
+    }\n\
+    if (mode > 5.5) {\n\
+        oColor = vec4(clamp(specular / 4.0, 0.0, 1.0), 1.0);\n\
+        return;\n\
+    }\n\
+    vec3 col = albedo * (diffuse + emissiveScale) + specular;\n\
+    col = mix(uFog.xyz, col, fogF);\n\
     vec3 mapped = vec3(1.0) - exp(-col * uMisc.x);\n\
     oColor = vec4(pow(mapped.r, 0.52),\n\
                   pow(mapped.g, 0.52),\n\
                   pow(mapped.b, 0.52), 1.0);\n\
+}\n";
+
+/// Deferred composite consumer: samples only the
+/// diffuse/specular/gbuffer lighting buffers
+/// (bindings 1/2/3), no lights, culling or shadow
+/// atlas. uComp = (background rgb, exposure).
+pub const WELCOME_COMPOSITE_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uDiffuse;\n\
+layout(binding = 2) uniform sampler2D uSpecular;\n\
+layout(binding = 3) uniform sampler2D uGbuffer;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uComp;\n\
+void main() {\n\
+ivec2 px = ivec2(gl_FragCoord.xy);\n\
+vec4 diffuse = texelFetch(uDiffuse, px, 0);\n\
+vec3 specular = texelFetch(uSpecular, px, 0).rgb;\n\
+vec4 gbuffer = texelFetch(uGbuffer, px, 0);\n\
+vec3 col = gbuffer.rgb * (diffuse.rgb + gbuffer.a)\n\
++ specular;\n\
+col = mix(uComp.xyz, col, diffuse.a);\n\
+vec3 mapped = vec3(1.0) - exp(-col * uComp.w);\n\
+oColor = vec4(pow(mapped.r, 0.52),\n\
+pow(mapped.g, 0.52),\n\
+pow(mapped.b, 0.52), 1.0);\n\
 }\n";

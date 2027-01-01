@@ -512,6 +512,44 @@ let () =
          (gv "gpu_welcome_frame_bright_frac")
          (gv "gpu_welcome_frame_dark_frac")
          (gv "gpu_welcome_frame_avg_candidates"));
+    (* Deferred lighting buffer: CPU analytic vs GPU
+       viz-decoded buffer means, deferred composite vs
+       direct one-pass frame, leaks = 0 full frame. *)
+    check "lightbuf cpu leaks=0 + buffer bytes"
+      (gv "cpu_lightbuf_leaks" = 0.
+       && gv "cpu_lightbuf_bytes" = 6558720.
+       && gv "cpu_lightbuf_gbuffer_bytes" = 3279360.)
+      (Printf.sprintf "leaks %.0f bytes %.0f+%.0f cand %.4f"
+         (gv "cpu_lightbuf_leaks") (gv "cpu_lightbuf_bytes")
+         (gv "cpu_lightbuf_gbuffer_bytes")
+         (gv "cpu_lightbuf_avg_candidates"));
+    check "lightbuf gpu diffuse/specular ~ cpu analytic"
+      (abs_float (gv "gpu_lightbuf_diffuse_mean_lum"
+                  -. gv "cpu_lightbuf_diffuse_mean_lum")
+       <= 0.15 *. gv "cpu_lightbuf_diffuse_mean_lum"
+       && abs_float (gv "gpu_lightbuf_specular_mean_lum"
+                     -. gv "cpu_lightbuf_specular_mean_lum")
+          <= 0.35 *. gv "cpu_lightbuf_specular_mean_lum"
+       && gv "gpu_lightbuf_specular_mean_lum" > 0.01)
+      (Printf.sprintf "diffuse %.4f/%.4f specular %.4f/%.4f"
+         (gv "gpu_lightbuf_diffuse_mean_lum")
+         (gv "cpu_lightbuf_diffuse_mean_lum")
+         (gv "gpu_lightbuf_specular_mean_lum")
+         (gv "cpu_lightbuf_specular_mean_lum"));
+    check "deferred composite = direct frame (buffer consumable)"
+      (abs_float (gv "gpu_welcome_frame_mean_lum"
+                  -. gv "gpu_lightbuf_direct_mean_lum") <= 0.002
+       && abs_float (gv "gpu_welcome_frame_mean_lum"
+                     -. gv "cpu_lightbuf_composite_mean_lum")
+          <= 0.05 *. gv "cpu_lightbuf_composite_mean_lum")
+      (Printf.sprintf "deferred %.4f direct %.4f cpu %.4f"
+         (gv "gpu_welcome_frame_mean_lum")
+         (gv "gpu_lightbuf_direct_mean_lum")
+         (gv "cpu_lightbuf_composite_mean_lum"));
+    ignore (check_ppm (gpu_prefix ^ "-welcome-diffuse.ppm")
+              854 480);
+    ignore (check_ppm (gpu_prefix ^ "-welcome-specular.ppm")
+              854 480);
     let (welcome_ppm, welcome_hlen) =
       check_ppm (gpu_prefix ^ "-welcome.ppm") 854 480 in
     let (class_ppm, class_hlen) =
@@ -608,12 +646,12 @@ let () =
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      check "eevee mean lum within 30% of bob traced"
-        (abs_float (emean -. bmean) <= 0.30 *. bmean)
+      check "eevee mean lum within 15% of bob traced"
+        (abs_float (emean -. bmean) <= 0.15 *. bmean)
         (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
            emean bmean (emean /. bmean));
-      check "bright/dark gap registered (eevee darker zones)"
-        (ebright < bbright && edark > 0.01 && edark < bdark)
+      check "bright/dark gap registered (planar/env/bloom blocked)"
+        (ebright < bbright && edark > 0.05 && edark < bdark)
         (Printf.sprintf
            "bright eevee %.4f bob %.4f dark eevee %.4f bob %.4f"
            ebright bbright edark bdark)
@@ -626,7 +664,8 @@ let () =
       "src/exec_atlas.rt"; "src/exec_shadowmap.rt"; "src/selftest.rt";
       "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt";
       "src/gpu_culling.rt"; "src/gpu_main.rt";
-      "src/welcome.rt"; "src/gpu_welcome.rt";
+      "src/welcome.rt"; "src/lighting_buffer.rt";
+      "src/gpu_welcome.rt";
       "src/gpu_welcome_shaders.rt";
       "src/gpu_welcome_atlas.rt";
       "probe.ml" ]

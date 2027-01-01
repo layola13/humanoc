@@ -4,7 +4,9 @@
 执行链先在 CPU 上真跑（下 §1–3），GPU 轮再把 shadow raster 与
 tiled+Z-bin culling 接真 GPU（§4，SwiftShader readback 与 CPU
 reference 对拍），场景轮把 welcome 真灯光接同一链出光影帧
-并与 bob traced welcome 量化对照（§5）。GPL 参考只读（`~/workspace/refs/blender`），
+并与 bob traced welcome 量化对照（§5），合成轮把同一链
+输出为 deferred 可消费的光照缓冲并查因校准亮度（§6，
+§5 亮度表已被 §6 取代）。GPL 参考只读（`~/workspace/refs/blender`），
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
 仍是唯一验收真相：本轮产物不进 `preview/`、不进相似度台账。
 
@@ -15,7 +17,7 @@ ocaml -I tools crates/hb_eevee_light/probe.ml   # 仓根执行
 ```
 
 probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
-独立编译 `src/main.rt`，跑 selftest（37 项，语义 31 + 执行 6）、
+独立编译 `src/main.rt`，跑 selftest（39 项，语义 31 + 执行 8）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 随后以 foreign-code 链（rattle imports/image/link，中间物
@@ -23,8 +25,8 @@ OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
 （依赖 hb_gpu/hb_pc_spirv/hb_pc_graphics，不链 hb_cli），在
 SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
 上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
-`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow}.ppm` 逐字节复核，并以 ffmpeg 解码
-bob traced welcome preview 做亮/暗区量化对照（§5）。
+`build/eevee-light-gpu-{shadow,receiver,culling,welcome,welcome-class,welcome-shadow,welcome-diffuse,welcome-specular}.ppm` 逐字节复核，并以 ffmpeg 解码
+bob traced welcome preview 做亮/暗区量化对照（§5–6）。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
 
@@ -203,6 +205,85 @@ preview/台账）：
 非相似度调参。构图同相机：左 panel 入画、右 panel 出画，
 与 bob 一致。
 
+## 6. 合成全帧光照段：deferred 光照缓冲 + 亮度查因校准
+
+契约与 CPU 解析参考在 `src/lighting_buffer.rt`，GPU 执行在
+`gpu_welcome{,_shaders}.rt`。双 softbox rect-spot + env fill
+经同一 tiled/Z-bin iterator 门控 + 双透视 shadow atlas
+（§5 链不变）写三张 854×480 RGBA16F 缓冲，deferred
+composite pass 只采样这三张（uniform + 3 sampler = pass
+descriptor 4-binding 上限），不再碰灯光/剔除/atlas：
+
+| 缓冲 | 内容 | 字节 |
+|---|---|---|
+| diffuse | RGB 漫射辐照度（门控灯 Σ color·atten·cone·shadow·ndl + env ambient），A = fog factor | 3279360 |
+| specular | RGB GGX+Fresnel 高光辐射（rect 等面积圆盘展宽 lobe、body clearcoat 0.6 第二 lobe），A = packed shadow (L+2R)/3（诊断，影已烘入 RGB） | 3279360 |
+| gbuffer | RGB albedo，A = emissive scale（emissive = albedo×scale，panel 3 / logo 2.5 本场景成立） | 3279360 |
+
+composite：`col = albedo×(diffuse+emissive_scale)+specular`，
+再 `mix(background, col, fog_factor)` + tonemap。背景像素
+albedo=1、diffuse=background+panel glow、specular=0。
+direct 一遍模式（mode 0）同代数对照：deferred 帧 mean lum
+0.2505 = direct 0.2505（probe 断言差 ≤0.002），缓冲可消费
+实证而非口头契约。证据（build/ only）：
+`eevee-light-gpu-welcome{,-diffuse,-specular}.ppm`。
+
+**CPU analytic 对拍**（`run_lighting_buffer_cpu` 全帧
+409920 px，解析线段-盒影真值，GPU 为 atlas+3×3 PCF）：
+
+| 项 | GPU | CPU | 差 |
+|---|---|---|---|
+| diffuse mean lum（viz 解码） | 0.8229 | 0.8596 | −4.3% |
+| specular mean lum（viz 解码） | 0.0466 | 0.0577 | −19%（PCF 半影 + viz 量化/钳制） |
+| composite mean lum | 0.2505 | 0.2523 | −0.7% |
+| floor px | 275548 | 275548 | 0（panel 遮挡已含，两侧一致） |
+| floor shadow any | 112442 | 110724 | +1.6%（§5 同数） |
+| culling leaks（全帧逐命中像素） | — | **0** | 候选 avg 2.5536（CPU 命中口径） |
+
+probe 断言带：diffuse ≤15%、specular ≤35%、composite
+≤5%、leaks=0、buffer 字节精确。selftest 37→39（光照缓冲
+全帧 + GGX 已知点：背光=0、掠射>正射 Fresnel）。
+
+**亮度查因（不硬凑）**：上轮 mean 0.2133 vs bob 0.2761
+（−23%）。60 行带诊断：顶部三带 eevee 0.207/0.184/0.227
+vs bob 0.363/0.369/0.405，底部带 eevee 0.169 vs bob
+0.118——暗在顶部、底部已偏亮，抬曝光是错方向，曝光
+0.85 本轮未动。查出的场景真值错误逐项修正：
+
+1. 背景/雾：首帧用近黑背景 (0.004..0.010) + 0.09 高斯雾
+   到近黑；bob 实际渲染用 host background
+   (0.05,0.07,0.08) + fog 0.02（`.humanoc`/`HOST_*`）。
+   改为该真值，fog 色=背景色、exp2 因子。
+2. 材质色：手写近似线性色地板偏亮达 22%；改精确
+   sRGB→linear（floor #263034、body 渐变、cheek/eye/logo）。
+3. 高光：首帧 flat 0.08 Blinn 把 gloss 0.93 地板的 panel
+   反射 streak（bob 亮区主体）压没；改 GGX+Fresnel
+   （F0=0.04 介质）+ rect 展宽 lobe + body clearcoat。
+   球光能量归一化实测把 streak 峰压 ~300 倍
+   （specular mean 0.0003），弃用并登记：rect 反射量是
+   辐射亮度（power/area），真 LTC 未执行（Blocked）。
+   等效半径用等面积圆盘 sqrt(area/π)，半对角过展宽
+   抬底部（mean 0.2715 但底部 0.259 更偏），弃用。
+4. env ambient 未加倍：envAtlas 0.25 在 bob 侧由 env
+   fill 代偿，本段保留 fill、不再叠满额 env ambient。
+
+修正后（SwiftShader 854×480 deferred 真帧）：
+
+| 量（亮度 Y） | eevee 上轮 | eevee 本轮 | bob traced |
+|---|---|---|---|
+| mean | 0.2133 | **0.2505（−9.3%）** | 0.2761 |
+| bright Y>0.5 | 3.9% | 6.3% | 15.1% |
+| dark Y<0.08 | 1.3% | 14.7% | 17.0% |
+| 象限 TL/TR/BL/BR | .259/.149/.219/.226 | .292/.192/.290/.228 | .476/.258/.202/.169 |
+| 底部 1/4 mean / dark | .176 / 0% | .211 / 0% | .127 / 60.6% |
+
+均值差 −23%→−9.3%、dark 1.3%→14.7%（近 bob 17%），
+但分布仍偏：TL 仍暗（planar 地板反射 + env-atlas IBL +
+bloom 未接，probe/core/post 线面）、底部仍亮（tonemap
+曲线抬暗部 + 地板漫射池，bob 底部以反射暗区为主）。
+不以曝光/曲线拟合凑均值，差距如实登记。probe 亮度断言
+带由 30% 收紧到 15%。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
@@ -219,8 +300,12 @@ preview/台账）：
   LOD mip 页采样未执行（语义面已落）。
 - welcome 几何为解析代理（body 盒非圆角超椭球、eye/cheek/
   logo 为面贴花、casters 仅 body 盒）；真 GLB 网格光栅、
-  planar 反射、env-atlas IBL 未接本线（probe/core 面），
-  bright/dark 差距见 §5 量化表，不冒充等价。
+  planar 反射、env-atlas IBL、bloom 未接本线
+  （probe/core/post 面），bright/TL/底部差距见 §6 量化表，
+  不冒充等价。rect 高光为展宽-lobe GGX 近似，非真 LTC；
+  diffuse 为点近似（无 emitter cosine/LTC form factor，
+  PC cone 代偿）；tonemap 曲线为命名校准，非 PC neutral
+  / EEVEE filmic。
 - DNA/BKE 输入（功率/颜色/可见性）仍为普通参数；welcome
   场景已接（§5），Blender DNA 场景同步仍未接。
 - 真 GPU（非 SwiftShader 软件 Vulkan）帧率/驱动差异未验。

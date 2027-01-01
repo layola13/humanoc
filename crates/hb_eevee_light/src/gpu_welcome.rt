@@ -7,10 +7,15 @@
 //   2. shadow atlas raster (both softbox perspective
 //      maps, PC outer cone, body-box casters, hardware
 //      depth test, MRT linear-depth value),
-//   3. welcome lit frame 854x480 (analytic geometry,
-//      per-fragment tile-bitmap ∩ zbin iterator gating
-//      of the 3 lights, PC cone + inverse-square,
-//      3x3 PCF atlas sampling) + shadow-class pass.
+//   3. deferred lighting buffer 854x480 (analytic
+//      geometry, per-fragment tile-bitmap ∩ zbin
+//      iterator gating of the 3 lights, PC cone +
+//      inverse-square, GGX/Fresnel rect specular,
+//      3x3 PCF atlas sampling): diffuse + specular
+//      RGBA16F buffers + gbuffer, then a composite
+//      pass that samples only those buffers; direct
+//      one-pass mode and shadow-class pass alongside
+//      for comparison (contract: lighting_buffer.rt).
 // Readback stats compare against the CPU reference in
 // welcome.rt (culling exact, floor shadow classes in
 // a stated band: shadow-map resolution/bias/PCF vs
@@ -44,24 +49,21 @@ use crate::gpu_shaders::{
     ZBIN_FRAGMENT_GLSL, ZBIN_WIDTH_FRAGMENT_GLSL,
 };
 use crate::gpu_welcome_shaders::{
+    WELCOME_COMPOSITE_FRAGMENT_GLSL,
     WELCOME_FRAME_FRAGMENT_GLSL, WELCOME_SHADOW_VERTEX_GLSL,
+};
+use crate::lighting_buffer::{
+    DIFFUSE_VIZ_SCALE, SPECULAR_VIZ_SCALE,
+    WELCOME_AMBIENT, WELCOME_EXPOSURE,
 };
 use crate::welcome::{
     camera_basis, cull_plan, focal_px, light_basis,
     normalize, sub, welcome_lights, welcome_panels,
     WelcomeCullPlan, BODY_CENTER, CAM_POS,
     SHADOW_DEPTH_BIAS, SHADOW_NEAR, SHADOW_NORMAL_OFFSET,
-    SHADOW_RES, WELCOME_H, WELCOME_W,
+    SHADOW_RES, WELCOME_BACKGROUND, WELCOME_FOG_DENSITY,
+    WELCOME_H, WELCOME_W,
 };
-
-/// Named calibration: host area power -> frame
-/// exposure (1-exp(-c*k) tonemap) and env ambient.
-/// Chosen so the eevee frame's mean luminance sits in
-/// the bob traced welcome neighbourhood for zone
-/// comparison; NOT a similarity/acceptance tuning,
-/// bob traced remains sole acceptance.
-pub const WELCOME_EXPOSURE: f64 = 0.85;
-pub const WELCOME_AMBIENT: f64 = 0.03;
 
 #[derive(Drop)]
 pub struct GpuWelcomeResult {
@@ -87,6 +89,15 @@ pub struct GpuWelcomeResult {
     pub frame_rgba: Vec<u8>,
     pub class_rgba: Vec<u8>,
     pub atlas_viz_rgba: Vec<u8>,
+    /// Direct one-pass frame mean lum (deferred
+    /// composite must match it: buffer consumable).
+    pub direct_mean_lum: f64,
+    /// Viz-decoded lighting buffer means (RGBA8
+    /// evidence encoding, scales in lighting_buffer).
+    pub diffuse_mean_lum: f64,
+    pub specular_mean_lum: f64,
+    pub diffuse_viz_rgba: Vec<u8>,
+    pub specular_viz_rgba: Vec<u8>,
 }
 
 #[derive(Drop)]
@@ -100,6 +111,7 @@ struct Words {
     shadow_fragment: Vec<u32>,
     shadow_viz: Vec<u32>,
     frame: Vec<u32>,
+    composite: Vec<u32>,
 }
 
 fn lower_all() -> Result<Words, GpuError> {
@@ -126,6 +138,9 @@ fn lower_all() -> Result<Words, GpuError> {
             SHADOW_VIZ_FRAGMENT_GLSL, "shadow viz"))?,
         frame: map(lower_fragment(
             WELCOME_FRAME_FRAGMENT_GLSL, "welcome frame"))?,
+        composite: map(lower_fragment(
+            WELCOME_COMPOSITE_FRAGMENT_GLSL,
+            "welcome deferred composite"))?,
     })
 }
 
@@ -206,7 +221,7 @@ pub fn shadow_uniform_values() -> Vec<f32> {
 }
 
 /// Frame uniform packing, declaration order of
-/// WELCOME_FRAME_FRAGMENT_GLSL (37 vec4).
+/// WELCOME_FRAME_FRAGMENT_GLSL (38 vec4).
 fn frame_uniform_values(
     plan: &WelcomeCullPlan,
     mode: f64,
@@ -252,7 +267,11 @@ fn frame_uniform_values(
             cos_outer,
             if light.cast_shadow { 1.0 } else { 0.0 },
             light.pc_intensity,
-            light.size[0] * light.size[1],
+            // Equal-area disc radius: specular lobe
+            // widening radius (lighting_buffer.rt).
+            (light.size[0] * light.size[1]
+                / std::f64::consts::PI)
+                .sqrt(),
         ]);
         i += 1;
     }
@@ -279,6 +298,12 @@ fn frame_uniform_values(
         SHADOW_DEPTH_BIAS,
         SHADOW_NORMAL_OFFSET,
         WELCOME_AMBIENT,
+    ]);
+    push4(&mut v, [
+        WELCOME_BACKGROUND[0],
+        WELCOME_BACKGROUND[1],
+        WELCOME_BACKGROUND[2],
+        WELCOME_FOG_DENSITY,
     ]);
     let mut p = 0usize;
     while p < 2 {
@@ -560,17 +585,27 @@ unsafe fn run_with_atlas(
         }
         i += 1;
     }
-    // Lit frame + class pass.
-    let frame_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0,
+    // Deferred lighting buffer: diffuse / specular /
+    // gbuffer RGBA16F passes (modes 2/3/4), barrier,
+    // composite pass sampling only the buffers.
+    // Direct (mode 0), class (mode 1) and buffer viz
+    // (modes 5/6) passes alongside for comparison.
+    let (diffuse_buf, _) = run_frame_image(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        2.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
     )?;
-    let class_rgba = run_frame_pass(
-        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0,
-    )?;
+    let buffers_outcome = run_buffers(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        &diffuse_buf,
+    );
+    diffuse_buf.destroy(dev.device);
+    let (frame_rgba, direct_rgba, class_rgba,
+         diffuse_viz_rgba, specular_viz_rgba) = buffers_outcome?;
     Ok(summarize(
         plan, tiles, tile_total, tile_max, tile_nonzero,
         width_sum, width_max, zbin_nonempty,
         filled_l, filled_r, frame_rgba, class_rgba, viz_rgba,
+        direct_rgba, diffuse_viz_rgba, specular_viz_rgba,
     ))
 }
 
@@ -598,6 +633,109 @@ unsafe fn run_viz(
     expect_bytes(bytes, "welcome shadow viz")
 }
 
+/// Specular + gbuffer buffers, deferred composite,
+/// direct/class/viz passes. Caller owns diffuse_buf.
+unsafe fn run_buffers(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    atlas: &AtlasImages,
+    diffuse_buf: &FogImage,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), GpuError> {
+    let (specular_buf, _) = run_frame_image(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        3.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
+    )?;
+    let outcome = run_buffers_inner(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        diffuse_buf, &specular_buf,
+    );
+    specular_buf.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_buffers_inner(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    atlas: &AtlasImages,
+    diffuse_buf: &FogImage,
+    specular_buf: &FogImage,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), GpuError> {
+    let (gbuffer, _) = run_frame_image(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        4.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
+    )?;
+    let outcome = run_composite_and_refs(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        diffuse_buf, specular_buf, &gbuffer,
+    );
+    gbuffer.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_composite_and_refs(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    atlas: &AtlasImages,
+    diffuse_buf: &FogImage,
+    specular_buf: &FogImage,
+    gbuffer: &FogImage,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), GpuError> {
+    barrier_to_sampled(
+        dev,
+        &[diffuse_buf.image, specular_buf.image, gbuffer.image],
+    )?;
+    // Deferred composite: uniform + the three buffers
+    // only (bindings 0..3, the pass-descriptor limit).
+    let comp_uniform = uniform_buffer(
+        dev,
+        &[
+            WELCOME_BACKGROUND[0] as f32,
+            WELCOME_BACKGROUND[1] as f32,
+            WELCOME_BACKGROUND[2] as f32,
+            WELCOME_EXPOSURE as f32,
+        ],
+        "welcome composite uniform",
+    )?;
+    let comp_outcome = run_pass(
+        dev, sampler, words, &words.composite, &comp_uniform,
+        &[diffuse_buf, specular_buf, gbuffer],
+        WELCOME_W as u32, WELCOME_H as u32,
+        VK_FORMAT_R8G8B8A8_UNORM, true, "welcome deferred composite",
+    );
+    comp_uniform.destroy(dev.device);
+    let (comp_image, comp_bytes) = comp_outcome?;
+    comp_image.destroy(dev.device);
+    let frame_rgba = expect_bytes(comp_bytes, "welcome composite")?;
+    let direct_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas, 0.0,
+    )?;
+    let class_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas, 1.0,
+    )?;
+    let diffuse_viz_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas, 5.0,
+    )?;
+    let specular_viz_rgba = run_frame_pass(
+        dev, sampler, words, plan, bitmap, zbins, atlas, 6.0,
+    )?;
+    Ok((
+        frame_rgba, direct_rgba, class_rgba,
+        diffuse_viz_rgba, specular_viz_rgba,
+    ))
+}
+
 unsafe fn run_frame_pass(
     dev: &FogDevice,
     sampler: VkHandle,
@@ -608,6 +746,26 @@ unsafe fn run_frame_pass(
     atlas: &AtlasImages,
     mode: f64,
 ) -> Result<Vec<u8>, GpuError> {
+    let (image, bytes) = run_frame_image(
+        dev, sampler, words, plan, bitmap, zbins, atlas,
+        mode, VK_FORMAT_R8G8B8A8_UNORM, true,
+    )?;
+    image.destroy(dev.device);
+    expect_bytes(bytes, "welcome frame")
+}
+
+unsafe fn run_frame_image(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &Words,
+    plan: &WelcomeCullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    atlas: &AtlasImages,
+    mode: f64,
+    format: u32,
+    readback: bool,
+) -> Result<(FogImage, Option<Vec<u8>>), GpuError> {
     let uniform = uniform_buffer(
         dev, &frame_uniform_values(plan, mode),
         "welcome frame uniform",
@@ -616,12 +774,10 @@ unsafe fn run_frame_pass(
         dev, sampler, words, &words.frame, &uniform,
         &[bitmap, zbins, &atlas.depth_value],
         WELCOME_W as u32, WELCOME_H as u32,
-        VK_FORMAT_R8G8B8A8_UNORM, true, "welcome frame",
+        format, readback, "welcome frame",
     );
     uniform.destroy(dev.device);
-    let (image, bytes) = outcome?;
-    image.destroy(dev.device);
-    expect_bytes(bytes, "welcome frame")
+    outcome
 }
 
 fn summarize(
@@ -638,6 +794,9 @@ fn summarize(
     frame_rgba: Vec<u8>,
     class_rgba: Vec<u8>,
     viz_rgba: Vec<u8>,
+    direct_rgba: Vec<u8>,
+    diffuse_viz_rgba: Vec<u8>,
+    specular_viz_rgba: Vec<u8>,
 ) -> GpuWelcomeResult {
     let pixels = WELCOME_W * WELCOME_H;
     let mut lum_sum = 0.0f64;
@@ -714,5 +873,28 @@ fn summarize(
         frame_rgba,
         class_rgba,
         atlas_viz_rgba: viz_rgba,
+        direct_mean_lum: mean_lum(&direct_rgba, 1.0),
+        diffuse_mean_lum: mean_lum(
+            &diffuse_viz_rgba, DIFFUSE_VIZ_SCALE),
+        specular_mean_lum: mean_lum(
+            &specular_viz_rgba, SPECULAR_VIZ_SCALE),
+        diffuse_viz_rgba,
+        specular_viz_rgba,
     }
+}
+
+/// Mean luminance of an RGBA8 readback, channels
+/// scaled by `scale` (viz buffer decoding).
+fn mean_lum(rgba: &[u8], scale: f64) -> f64 {
+    let pixels = WELCOME_W * WELCOME_H;
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < pixels {
+        let r = rgba[i * 4] as f64 / 255.0 * scale;
+        let g = rgba[i * 4 + 1] as f64 / 255.0 * scale;
+        let b = rgba[i * 4 + 2] as f64 / 255.0 * scale;
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        i += 1;
+    }
+    sum / pixels as f64
 }
