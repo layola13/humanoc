@@ -1033,3 +1033,66 @@ coat 粗糙度 0.1 命名默认、prepass+GBuffer 两遍
 firefly-Karis/anamorphic 同前。SwiftShader 是
 CPU Vulkan，真 GPU 帧率未验；帧只进 build/，
 不进 preview/台账，bob traced 唯一验收。
+
+## Shadow 遮挡体八角棱柱 slab（线 7，2027-01-01 实测）
+
+基线复现（同树 SwiftShader 软件 Vulkan 非真 GPU，
+854×480，bob traced `build/bob-welcome.ppm`）：
+stats 与上轮逐字一致，all 69.99 vs bob traced
+70.41（-0.6%），mean_rgb [69.4,70.5,66.2] vs
+[70.4,71.4,60.1]（B +6.1），分带 delta 顶
+[-8.1,-11.2,-2.9]、y80-160 [-15.6,-18.1,-9.4]、
+底 y400-480 [+11.7,+15.1,+19.2]，三槽 byte
+reflection +5.27 / env +2.13 / bloom +0.98。
+
+诊断先行：残余「AABB 角高估圆角 body 剪影」。
+先试 6 高度带 AABB：体积比 0.981、各带 half_xy
+≈(0.57,0.57)——body 不收分，高度分带几乎不收紧
+（all 不变 69.99）。但对角 extent 比
+max|(x-cx)±(y-cy)|/(rx+ry)=0.74（椭圆 0.707）：
+横截面近圆，空的是 AABB 四角。故遮挡体升级为
+6 个八角棱柱 slab：带 AABB（x/y 由带内 boned
+真顶点、带宽外扩 1/4 带容跨界三角，z 全带区间）
+加对角切面 |(x-cx)±(y-cy)|≤diag，diag 由同一批
+真顶点测得——全部 boned 顶点仍在棱柱内，空角
+被切；棱柱⊂union 盒，影子只向真剪影收缩、永不
+扩大。空带 loud BLOCKED。`rect_light::
+segment_blocked_prism/inside_prism`（box 区间 +
+对角平面裁剪，diag≥rx+ry 精确退化 box）CPU 参考
+与 combine GLSL（主/镜像展开 6 棱柱）同式，
+spec/coat 仍按可见几何权重份额缩放，接收点在
+任一棱柱内不自遮。GPL 一行不抄。
+
+实测：棱柱体积比 0.850（union 盒
+[-0.57..0.57,-0.58..0.57,-0.02..1.01]），all
+69.99→**70.19 vs bob traced 70.41（-0.6%→
+-0.3%）**，none 62.14→62.38，三槽 byte
+reflection **+5.23** / env **+2.12** / bloom
+**+0.98**、线性 +0.0088/+0.0013/+0.0166 双口径
+全 >0 未修没，interaction +0.000057，重构
+max_diff ≤0.007725；mean_rgb [69.6,70.7,66.4]
+（B +6.1→+6.3 微升登记），corner [56,67,69]
+不变，nonbg12 0.658→0.656 / nonbg24
+0.341→0.332 微降登记。分带：上带不变，底带
+[+11.7,+15.1,+19.2]→[+12.3,+16.0,+20.0] 微升
+如实登记——影子收窄抬亮前景地板，均值向 bob
+但底带空间残余（hemi/env 无间接遮挡、背景蓝
+调）仍在，不拿均值冒充空间收敛。combine 线性
+0.1860→0.1862，dominance [0.183,0.297,0.519]
+三灯仍占片。selftest 66→67（slab 角部空区不挡/
+中心挡、inside-any、棱柱角段逃逸/中心挡/
+diag=rx+ry 精确 box、inside-prism、求积子集
+单调）；320×180 CPU exec 同轮绿（coverage
+0.897、combine mean 0.1524 不变）。负向探针：
+未知槽 ssao exit 1、坏 ICD exit 3 BLOCKED 且
+welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：棱柱内仍高估（真 mesh
+shadow/shadow map/volumetric shadow 未做）、
+hemi-env 间接遮挡未做（底带/B 过量主项候选）、
+LTC 面积 spec、corner/nonbg、coat 粗糙度 0.1
+命名默认、prepass+GBuffer 两遍几何、TAA/jitter、
+外部 envAtlas 资产、firefly-Karis/anamorphic
+同前。SwiftShader 是 CPU Vulkan，真 GPU 帧率
+未验；帧只进 build/，不进 preview/台账，bob
+traced 唯一验收。
