@@ -110,13 +110,22 @@
   0.00227/0.02472→0.00137/0.00839，仓内审计
   0.00024/0.00229，selftest 99、env/all words
   3998/7141→4037/7180、五带逐数不变如实，
-  见 EEVEE_SHADER_EXEC 末节）。台账快照刷新：
-  eevee HEAD `e810abc`（线1 fog-glow 水平
-  segment），各线最新轮 线1 `e810abc`、线2
-  `18f5b15`、线3 `92e36a2`、线4 `6fb17f6`、
-  线5 `a29e943`、线6 `27fe7fc`、线7
-  `4a6da95`、线8 本轮（此前 `05d3b0c`）；
-  他线数字以各自 commit 自报为准不代报。
+  见 EEVEE_SHADER_EXEC 末节）。后续轮：BRDF
+  LUT VNDF 可见法线采样真接线（H 分布采样
+  Gvis 掠射无界权重→VNDF 权重化简 G1(L)≤1；
+  离线 524288 参考 oracle 1024 样本 mae/max
+  0.00151/0.01016→0.00040/0.00138，两估计量
+  524288 交叉一致 max diff 0.00015，仓内
+  estimator 审计 0.00054/0.00149 门
+  mae<0.001/max<0.004，selftest 100、words
+  不变、五带逐数不变如实，见 EEVEE_SHADER_EXEC
+  末节）。台账快照刷新：eevee HEAD `0565c6a`
+  （线1 fog-glow beam tail），各线最新轮 线1
+  `0565c6a`、线2 `33f7305`、线3 `9ed1efd`、
+  线4 `c3c0437`、线5 `cc14c9f`、线6
+  `cb7eb50`、线7 `bab9694`、线8 本轮（此前
+  `c96cb3a`）；他线数字以各自 commit 自报为准
+  不代报。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行

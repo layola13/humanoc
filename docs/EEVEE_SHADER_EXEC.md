@@ -686,3 +686,57 @@ planar pass、shadow atlas/tilemap/VSM、
 bloom RGBA8/no-HDR、直接光 sheen/
 transmission 项；bob traced 唯一验收。
 pc 青光缺失待 eevee 正确后回修，保留登记。
+
+## BRDF LUT VNDF 可见法线采样真接线（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：split-sum LUT texel 积分此前按 H 分布
+重要性采样，估计量权重 Gvis=G·VdotH/(NdotH·
+NdotV) 在掠射视角无界，是 texel 噪声主源
+（上轮登记残余：1024 样本/texel 掠射 texel 与
+524288 样本差约 0.008）。本轮换可见法线分布
+（VNDF）采样（已发表 Heitz 2018 采样形态自有
+重实现，Eevee GPL/BSL body 一行不抄）：拉伸 V
+入半球构型、采样可见法线球冠、反拉伸得 H；
+D_v(H)=G1(V)·max(0,VdotH)·D(H)/NdotV 使估计量
+权重化简为 G1(L)≤1（可分离 Smith），无掠射
+firefly texel。离线 oracle（OCaml，掠射加权
+12×9 探针网格对 524288 样本参考）：1024 样本
+旧 H 采样 mae 0.00151/max 0.01016 → VNDF mae
+0.00040/max 0.00138（mae 约 1/4、max 约 1/7）；
+两估计量在 524288 样本交叉一致 max diff
+0.00015，是方差改进非模型变更。仓内新增
+`estimator_error_audit`（12 掠射探针、1024 对
+65536 样本）main.rt 打印 est_mae/est_max、
+selftest 门 mae<0.001/max<0.004（旧估计量离线
+数会双双触发）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先复现
+selftest 99/五带 17.5/26.2/26.7/16.2/28.5）：
+selftest 99→100；est_mae 0.00054/est_max
+0.00149；锚点 graze 0.1089/0.8546→
+0.1097/0.8562（524288 真值 0.10963/0.85584，
+向真值靠拢）、head 1.0000/0.0000、floor
+0.9686/0.0314、rough1 0.3073 不变、eavg_r0
+1.0003/eavg_r1 0.3768→0.3772、furnace_rough1
+1.0000、max_a_plus_b 1.0001→1.0000；interp
+审计 mae 0.00024 不变、max 0.00229→0.00284
+（如实登记，共享估计量相关误差减小后插值
+误差更显形，仍远低于门 0.015）。strict gate
+sampler/words 不变（env 4037/all 7180，GLSL
+未动），probe+bloom_probe 双 exit 0，五带逐数
+不变 17.5/26.2/26.7/16.2/28.5（floor 落点
+LUT 变化在 0.1 lum 舍入内，如实登记非画面
+收益；收益为 LUT texel 真值精度）。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5 证伪臂
+复现；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无假帧。
+残余 blocked #12：1024 样本估计量残余噪声
+（mae 0.00040 量级）、split-sum V=N 无视角依赖
+lobe、sheen 法线向 lod 辐照度近似、transmission
+eta²/厚度/多散射、Extract 几何 probe 烘焙、
+planar pass、shadow atlas/tilemap/VSM、bloom
+RGBA8/no-HDR、直接光 sheen/transmission 项；
+bob traced 唯一验收。pc 青光缺失待 eevee
+正确后回修，保留登记。
