@@ -1128,6 +1128,73 @@ float velocity/depth dump、scene-linear
 HDR、OCIO LUT、真 GPU 帧率仍 blocked。
 帧只进 build/，bob traced 唯一验收。
 
+## Deep TAA 入 AO/DOF/bloom/film 全链（线6）
+
+诊断：deep TAA（variance rectify + Karis 时间
+权重 + Catmull-Rom history fetch）已在 temporal/
+pan/HDR-temporal 臂真执行，但全链
+（GTAO→composite→DOF→motion→bloom→TAA→film，
+welcome LDR 与 HDR AgX/Filmic 共用
+`gpu_chain::run_post_chain`）的 TAA stage 仍是
+legacy uniform：box clamp + bilinear fetch +
+Karis 关（uniform b=(depth_tol,0,0,0) c=0），
+是全链最后一个 legacy 形 stage。chain-config
+CPU oracle（8 jitter 样本、motion=jitter delta、
+min_alpha 0.1、depth tol 0.5，HDR 场 bg 0.2 +
+lum6 disc + lum64 单 texel，truth=无 firefly
+干净帧）：legacy mae 0.050613 swing 0.046401，
+deep mae 0.037790（-25%）swing 0.046310，
+disc 中心精确 6.0 两臂同。sustained firefly
+中心 deep 16.65 > legacy 15.31 如实登记：每样本
+都亮的 texel 对 chain feed 是合法小特征，
+Karis 入口抑制针对单帧 firefly，deep 赢在
+扩散/边缘 MAE 不在中心峰。
+
+落地：`PostChainParams` 新增
+`taa_rectify/taa_variance_gamma/taa_karis/
+taa_history_filter`，`welcome()` 默认 deep
+（Variance/1.0/true/CatmullRom，与
+`TaaExecParams::deep()` 同形），uniform 布局与
+`gpu_welcome_temporal::taa_uniform` 单源同形
+（b=(depth_tol,rectify,gamma,karis)
+c=(catmull,0,0,0)，同一 GLSL）；legacy
+（Box/false/Bilinear）保留为对照臂、精确旧
+uniform。validate 新增 gamma (0,8] /
+min_alpha (0,1] / depth_tol >=0 loud 拒绝
+（此前 chain 侧无此校验，NaN gamma 会静默进
+uniform）。report 行新增 `taa_form=` 见证。
+Eevee GPL 一行不抄。bloom stage 在 TAA 之前，
+glow 统计/intensity0 精确零门不受影响。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU，
+854x480）：welcome taa-stage mae
+0.007342->0.007280、film-final mae
+0.007501->0.007442、film ratio
+1.0180->1.0179（bob traced 口径），bloom
+glow 0.015476 不变（stage 在 TAA 前）；
+gbuffer film mae 0.012209->0.012162 ratio
+0.9311->0.9310；HDR AgX film mae
+0.029893->0.029761、Filmic
+0.024408->0.024351、bloom=0 对照 mae
+0.029136->0.029012 且 glow 精确 0.000000
+（非零门塌陷见证）、HDR glow 0.006747
+halo 28613 不变、bloom display delta
++0.002313->+0.002319；temporal/pan 臂数字
+不变（swing 0.2026 vs karis-off 10.6612、
+pan mae true-mv 0.000923）。5 条 chain
+report 均 `taa_form=deep(...)`。selftest
+262->263（chain-config oracle），GPU checks
+203/203 draws 362 不变，坏 ICD exit3
+BLOCKED 帧 mtime 不变。基线 GPU 首跑在
+8 线争用下 SwiftShader segfault（exit139，
+登记；改后重跑 exit0，基线数字取 HEAD
+提交实测口径）。残余：renderer 多帧
+color/velocity/HDR dump 仍 BLOCKED（chain
+jitter 为 resample 模拟、motion=jitter delta
+声明在案）、film+TAA 双累积非上游单 film
+双模式、OCIO Filmic LUT、真 GPU 帧率未验。
+帧只进 build/，bob traced 唯一验收。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/

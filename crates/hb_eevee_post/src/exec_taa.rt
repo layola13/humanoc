@@ -42,9 +42,11 @@
 // weight instead of alpha; constant colors are exact
 // identity, legitimate sustained brightening still
 // converges monotonically, just slower (registered).
-// Defaults stay Box + karis off: every pre-existing
-// chain number is byte-unchanged; deep mode is opt-in
-// per call site and exercised by gpu_taa_deep.
+// Defaults stay Box + karis off (legacy control
+// arm); deep mode is opt-in per call site:
+// gpu_taa_deep, welcome temporal/pan arms, and the
+// full AO/DOF/bloom/film chain stage (gpu_chain,
+// chain-config oracle in the checks below).
 
 use crate::image::{luminance, Image};
 use crate::params::{clamp_f, post_err, PostResult};
@@ -873,5 +875,100 @@ pub fn run_taa_deep_checks() -> PostResult<usize> {
             && bad2.validate().is_err()
             && TaaExecParams::deep().validate().is_ok(),
         "taa variance gamma invalid loud")?;
+    // Chain-config oracle (gpu_chain TAA stage form):
+    // 8 jitter samples of one HDR frame (bg 0.2, disc
+    // lum 6 r6, one lum-64 firefly texel), motion =
+    // jitter delta, min_alpha 0.1, depth tol 0.5 --
+    // exactly the full-chain (AO/DOF/bloom/film)
+    // stage configuration. Legacy box+bilinear+no-
+    // Karis vs deep variance+Karis+Catmull: truth is
+    // the clean frame (no firefly). The chain stage
+    // ran legacy while temporal/pan arms ran deep;
+    // this oracle is the measured cost of that split.
+    let (cw, ch) = (64u32, 64u32);
+    let mut clean_hdr = Image::filled(cw, ch, [0.2, 0.2, 0.2])?;
+    let mut yy = 0u32;
+    while yy < ch {
+        let mut xx = 0u32;
+        while xx < cw {
+            let dx = xx as f64 - 32.0;
+            let dy = yy as f64 - 32.0;
+            if dx * dx + dy * dy <= 36.0 {
+                clean_hdr.set(xx, yy, [6.0, 6.0, 6.0]);
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+    let mut fire_hdr = clean_hdr.clone();
+    fire_hdr.set(16, 16, [64.0, 64.0, 64.0]);
+    let cdepth: Vec<f64> = vec![5.0; (cw * ch) as usize];
+    let jitters: [[f64; 2]; 8] = [
+        [0.0, 0.0], [0.5, -0.25], [-0.375, 0.375],
+        [0.25, 0.5], [-0.5, -0.375], [0.375, 0.125],
+        [-0.125, -0.5], [0.125, 0.25],
+    ];
+    let chain_run = |p: TaaExecParams|
+     -> PostResult<(f64, f64, f64, f64)> {
+        let mut hist = TaaHistory::new(cw, ch)?;
+        let mut prev: Option<Image> = None;
+        let mut swing = 0.0f64;
+        let mut t = 0usize;
+        while t < 8 {
+            let off = jitters[t];
+            let mut frame = Image::new(cw, ch)?;
+            let mut y = 0u32;
+            while y < ch {
+                let mut x = 0u32;
+                while x < cw {
+                    frame.set(x, y, fire_hdr.sample_bilinear(
+                        x as f64 + off[0],
+                        y as f64 + off[1]));
+                    x += 1;
+                }
+                y += 1;
+            }
+            let mv = if t == 0 {
+                [0.0, 0.0]
+            } else {
+                [off[0] - jitters[t - 1][0],
+                 off[1] - jitters[t - 1][1]]
+            };
+            let motion: Vec<[f64; 2]> =
+                vec![mv; (cw * ch) as usize];
+            hist.accumulate(&frame, &motion, &cdepth, p)?;
+            if let Some(pr) = &prev {
+                swing += crate::image::mean_abs_error(
+                    &hist.image, pr)?;
+            }
+            prev = Some(hist.image.clone());
+            t += 1;
+        }
+        let mae = crate::image::mean_abs_error(
+            &hist.image, &clean_hdr)?;
+        Ok((mae, hist.image.get(16, 16)[0],
+            hist.image.get(32, 32)[0], swing / 7.0))
+    };
+    let (mae_leg, fire_leg, disc_leg, swing_leg) =
+        chain_run(TaaExecParams::defaults())?;
+    let mut p_deep = TaaExecParams::deep();
+    p_deep.depth_tolerance = 0.5;
+    let (mae_deep, fire_deep, disc_deep, swing_deep) =
+        chain_run(p_deep)?;
+    // Measured: legacy mae 0.050613 swing 0.046401,
+    // deep mae 0.037790 (-25%) swing 0.046310, disc
+    // centre exact 6.0 both. Sustained-firefly centre
+    // reads deep 16.65 vs legacy 15.31 (registered:
+    // a texel bright in every sample is a legitimate
+    // small feature to the chain feed, Karis entry
+    // suppression is for one-frame fireflies; deep
+    // wins on spread/edge MAE, not centre peak).
+    n += check(
+        mae_deep < mae_leg * 0.85
+            && swing_deep <= swing_leg
+            && (disc_leg - 6.0).abs() < 1.0e-9
+            && (disc_deep - 6.0).abs() < 1.0e-9
+            && fire_deep > fire_leg,
+        "taa chain-config deep beats legacy oracle")?;
     Ok(n)
 }
