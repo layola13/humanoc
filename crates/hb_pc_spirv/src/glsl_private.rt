@@ -1,0 +1,610 @@
+// GLSL subset lowering: mutable Private-storage globals
+// (line2 lit-feed round). The lit program keeps its
+// working state in globals without a storage qualifier
+// (dPositionW, dModelMatrix, litArgs_*, dDiffuseLight,
+// dBlendModeFogFactor = 1.0, ...): those are SPIR-V
+// Private OpVariables, writable from every function,
+// never entry interface operands. This file creates the
+// variable and evaluates its initializer, which GLSL
+// requires to be a constant expression: literals,
+// constructors of literals, unary minus and scalar/
+// vector/matrix arithmetic over literals fold here into
+// an OpConstant (composite for vec/mat). Anything else
+// (a uniform, a call, a const-global reference) is loud
+// blocked naming the global, never approximated with a
+// runtime store the source did not write.
+
+use crate::builder::Id;
+use crate::error::SpirvResult;
+use crate::glsl_lex::TokKind;
+use crate::glsl_lower::{
+    type_of_name, Base, GlslType, Lowerer, SymKind, Symbol,
+};
+use crate::opcodes::StorageClass;
+
+// One folded constant: components in column-major order
+// (matrix columns consecutive), base type alongside.
+#[derive(Drop, Clone, Debug)]
+struct ConstVal {
+    base: Base,
+    comps: u32,
+    cols: u32,
+    floats: Vec<f32>,
+    ints: Vec<i64>,
+    bools: Vec<bool>,
+}
+
+impl ConstVal {
+    fn scalar_float(v: f32) -> ConstVal {
+        ConstVal {
+            base: Base::Float,
+            comps: 1,
+            cols: 1,
+            floats: vec![v],
+            ints: Vec::new(),
+            bools: Vec::new(),
+        }
+    }
+    fn count(&self) -> usize {
+        (self.comps * self.cols) as usize
+    }
+    fn as_float(&self, i: usize) -> f32 {
+        match self.base {
+            Base::Float => self.floats[i],
+            Base::Int | Base::UInt => self.ints[i] as f32,
+            _ => 0.0,
+        }
+    }
+    fn as_int(&self, i: usize) -> i64 {
+        match self.base {
+            Base::Float => self.floats[i] as i64,
+            _ => self.ints[i],
+        }
+    }
+}
+
+impl Lowerer {
+    // `vec3 dPositionW;` / `float dFog = 1.0;` at global
+    // scope (glsl_global.rt Storage::None arm).
+    pub(crate) fn declare_private_global(
+        &mut self,
+        name: &str,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<()> {
+        if ty.base == Base::Void {
+            return Err(self.err_at(
+                line,
+                format!("void global '{}'", name).as_str(),
+            ));
+        }
+        let mut initializer: Option<Id> = None;
+        if self.eat_sym("=") {
+            let value = self.parse_const_expr(name, line)?;
+            initializer = Some(
+                self.const_id_for(name, ty, &value, line)?,
+            );
+        } else if self.at_sym("(") {
+            // Constructor form: vec3 x(1.0);
+            self.bump();
+            let value = self.parse_const_expr(name, line)?;
+            self.expect_sym(")")?;
+            let splatted = if value.count() == 1
+                && (ty.comps > 1 || ty.cols > 1)
+            {
+                self.parse_const_splat(name, ty, &value, line)?
+            } else {
+                value
+            };
+            initializer = Some(
+                self.const_id_for(name, ty, &splatted, line)?,
+            );
+        }
+        let ty_id = self.type_id(ty)?;
+        let ptr = self
+            .b
+            .type_pointer(StorageClass::Private, ty_id)?;
+        let var = self.b.global_variable(
+            ptr,
+            StorageClass::Private,
+            initializer,
+        )?;
+        self.b.name(var, name)?;
+        self.private_globals += 1;
+        self.declare(Symbol {
+            name: crate::error::str_of(name),
+            ty,
+            kind: SymKind::PrivateGlobal,
+            id: var,
+            writable: true,
+            scope: 0,
+            used: false,
+            location: -1,
+            member: -1,
+            block_var: 0,
+        })?;
+        Ok(())
+    }
+
+    fn parse_const_splat(
+        &mut self,
+        _name: &str,
+        ty: GlslType,
+        value: &ConstVal,
+        _line: usize,
+    ) -> SpirvResult<ConstVal> {
+        let want = (ty.comps * ty.cols) as usize;
+        let mut out = ConstVal {
+            base: ty.base,
+            comps: ty.comps,
+            cols: ty.cols,
+            floats: Vec::new(),
+            ints: Vec::new(),
+            bools: Vec::new(),
+        };
+        let mut i = 0usize;
+        while i < want {
+            let diagonal = ty.cols >= 2
+                && (i / ty.comps as usize)
+                    == (i % ty.comps as usize);
+            match ty.base {
+                Base::Float => out.floats.push(
+                    if ty.cols >= 2 && !diagonal {
+                        0.0
+                    } else {
+                        value.as_float(0)
+                    },
+                ),
+                Base::Bool => out.bools.push(value.bools[0]),
+                _ => out.ints.push(
+                    if ty.cols >= 2 && !diagonal {
+                        0
+                    } else {
+                        value.as_int(0)
+                    },
+                ),
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn const_id_for(
+        &mut self,
+        name: &str,
+        ty: GlslType,
+        value: &ConstVal,
+        line: usize,
+    ) -> SpirvResult<Id> {
+        // Splat a single scalar across the target shape
+        // (vec3 x = 1.0 is not GLSL, but a constructor
+        // already splatted; a bare scalar for a vector
+        // target is a loud type error below).
+        if value.comps != ty.comps || value.cols != ty.cols {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "initializer of '{}' is {}x{}, want {}",
+                    name,
+                    value.cols,
+                    value.comps,
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        if ty.base == Base::Bool && value.base != Base::Bool {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "initializer of '{}' is not bool",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        if ty.base != Base::Bool && value.base == Base::Bool {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "initializer of '{}' is bool, want {}",
+                    name,
+                    ty.name()
+                )
+                .as_str(),
+            ));
+        }
+        let scalar_ty = GlslType::scalar(ty.base);
+        let scalar_id = self.type_id(scalar_ty)?;
+        let mut scalars: Vec<Id> = Vec::new();
+        let mut i = 0usize;
+        while i < value.count() {
+            let id = match ty.base {
+                Base::Float => self.b.constant_f32(
+                    scalar_id,
+                    value.as_float(i),
+                )?,
+                Base::Int => self.b.constant_i32(
+                    scalar_id,
+                    value.as_int(i) as i32,
+                )?,
+                Base::UInt => self.b.constant_u32(
+                    scalar_id,
+                    value.as_int(i) as u32,
+                )?,
+                Base::Bool => self.b.constant_bool(
+                    scalar_id,
+                    value.bools[i],
+                )?,
+                Base::Void => {
+                    return Err(self.err_at(
+                        line,
+                        "void constant initializer",
+                    ));
+                }
+            };
+            scalars.push(id);
+            i += 1;
+        }
+        if ty.cols >= 2 {
+            let col_ty = ty.column();
+            let col_ty_id = self.type_id(col_ty)?;
+            let mut columns: Vec<Id> = Vec::new();
+            let mut c = 0usize;
+            while c < ty.cols as usize {
+                let start = c * ty.comps as usize;
+                let end = start + ty.comps as usize;
+                columns.push(self.b.constant_composite(
+                    col_ty_id,
+                    &scalars[start..end],
+                )?);
+                c += 1;
+            }
+            let ty_id = self.type_id(ty)?;
+            self.b.constant_composite(ty_id, &columns[..])
+        } else if ty.comps >= 2 {
+            let ty_id = self.type_id(ty)?;
+            self.b.constant_composite(ty_id, &scalars[..])
+        } else {
+            Ok(scalars[0])
+        }
+    }
+
+    // Constant-expression fold: + - * / over folded
+    // operands (componentwise, scalar broadcast),
+    // unary -, parentheses, literals, constructors.
+    fn parse_const_expr(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<ConstVal> {
+        let mut left = self.parse_const_term(name, line)?;
+        loop {
+            if self.at_sym("+") || self.at_sym("-") {
+                let op = self.bump().text.clone();
+                let right = self.parse_const_term(name, line)?;
+                left = self.const_binary(
+                    name, op.as_str(), left, right, line,
+                )?;
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_const_term(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<ConstVal> {
+        let mut left = self.parse_const_factor(name, line)?;
+        loop {
+            if self.at_sym("*") || self.at_sym("/") {
+                let op = self.bump().text.clone();
+                let right = self.parse_const_factor(name, line)?;
+                left = self.const_binary(
+                    name, op.as_str(), left, right, line,
+                )?;
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn const_binary(
+        &mut self,
+        name: &str,
+        op: &str,
+        left: ConstVal,
+        right: ConstVal,
+        line: usize,
+    ) -> SpirvResult<ConstVal> {
+        if left.base == Base::Bool || right.base == Base::Bool {
+            return Err(self.blocked_at(
+                line,
+                format!(
+                    "non-constant initializer for global '{}' (bool arithmetic)",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        let comps = if left.comps > right.comps {
+            left.comps
+        } else {
+            right.comps
+        };
+        let cols = if left.cols > right.cols {
+            left.cols
+        } else {
+            right.cols
+        };
+        if (left.comps != comps && left.count() != 1)
+            || (right.comps != comps && right.count() != 1)
+            || (left.cols != cols && left.count() != 1)
+            || (right.cols != cols && right.count() != 1)
+        {
+            return Err(self.err_at(
+                line,
+                format!(
+                    "initializer of '{}' component mismatch",
+                    name
+                )
+                .as_str(),
+            ));
+        }
+        let float = left.base == Base::Float
+            || right.base == Base::Float;
+        let count = (comps * cols) as usize;
+        let mut out = ConstVal {
+            base: if float {
+                Base::Float
+            } else if left.base == Base::UInt
+                || right.base == Base::UInt
+            {
+                Base::UInt
+            } else {
+                Base::Int
+            },
+            comps,
+            cols,
+            floats: Vec::new(),
+            ints: Vec::new(),
+            bools: Vec::new(),
+        };
+        let mut i = 0usize;
+        while i < count {
+            let li = if left.count() == 1 { 0 } else { i };
+            let ri = if right.count() == 1 { 0 } else { i };
+            if float {
+                let a = left.as_float(li);
+                let b = right.as_float(ri);
+                out.floats.push(match op {
+                    "+" => a + b,
+                    "-" => a - b,
+                    "*" => a * b,
+                    _ => a / b,
+                });
+            } else {
+                let a = left.as_int(li);
+                let b = right.as_int(ri);
+                if op == "/" && b == 0 {
+                    return Err(self.err_at(
+                        line,
+                        format!(
+                            "initializer of '{}' divides by zero",
+                            name
+                        )
+                        .as_str(),
+                    ));
+                }
+                out.ints.push(match op {
+                    "+" => a + b,
+                    "-" => a - b,
+                    "*" => a * b,
+                    _ => a / b,
+                });
+            }
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn parse_const_factor(
+        &mut self,
+        name: &str,
+        line: usize,
+    ) -> SpirvResult<ConstVal> {
+        let tok = self.bump();
+        match tok.kind {
+            TokKind::FloatLit => {
+                Ok(ConstVal::scalar_float(tok.fval))
+            }
+            TokKind::IntLit => Ok(ConstVal {
+                base: Base::Int,
+                comps: 1,
+                cols: 1,
+                floats: Vec::new(),
+                ints: vec![tok.ival],
+                bools: Vec::new(),
+            }),
+            TokKind::UIntLit => Ok(ConstVal {
+                base: Base::UInt,
+                comps: 1,
+                cols: 1,
+                floats: Vec::new(),
+                ints: vec![tok.uval as i64],
+                bools: Vec::new(),
+            }),
+            TokKind::Sym => {
+                if tok.text.as_str() == "-" {
+                    let mut value =
+                        self.parse_const_factor(name, line)?;
+                    let mut i = 0usize;
+                    while i < value.floats.len() {
+                        value.floats[i] = -value.floats[i];
+                        i += 1;
+                    }
+                    let mut j = 0usize;
+                    while j < value.ints.len() {
+                        value.ints[j] = -value.ints[j];
+                        j += 1;
+                    }
+                    Ok(value)
+                } else if tok.text.as_str() == "+" {
+                    self.parse_const_factor(name, line)
+                } else if tok.text.as_str() == "(" {
+                    let value = self.parse_const_expr(name, line)?;
+                    self.expect_sym(")")?;
+                    Ok(value)
+                } else {
+                    Err(self.blocked_at(
+                        tok.line,
+                        format!(
+                            "non-constant initializer for global '{}' near '{}'",
+                            name, tok.text
+                        )
+                        .as_str(),
+                    ))
+                }
+            }
+            TokKind::Ident => {
+                if tok.text.as_str() == "true"
+                    || tok.text.as_str() == "false"
+                {
+                    return Ok(ConstVal {
+                        base: Base::Bool,
+                        comps: 1,
+                        cols: 1,
+                        floats: Vec::new(),
+                        ints: Vec::new(),
+                        bools: vec![tok.text.as_str() == "true"],
+                    });
+                }
+                if let Some(ty) = type_of_name(tok.text.as_str()) {
+                    if self.at_sym("(") {
+                        return self.parse_const_constructor(
+                            name, ty, line,
+                        );
+                    }
+                }
+                Err(self.blocked_at(
+                    tok.line,
+                    format!(
+                        "non-constant initializer for global '{}' ('{}' is not a literal)",
+                        name, tok.text
+                    )
+                    .as_str(),
+                ))
+            }
+            TokKind::Eof => Err(self.err_at(
+                tok.line,
+                "unexpected end of GLSL source in initializer",
+            )),
+        }
+    }
+
+    fn parse_const_constructor(
+        &mut self,
+        name: &str,
+        ty: GlslType,
+        line: usize,
+    ) -> SpirvResult<ConstVal> {
+        self.expect_sym("(")?;
+        let mut args: Vec<ConstVal> = Vec::new();
+        if !self.at_sym(")") {
+            loop {
+                args.push(self.parse_const_expr(name, line)?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        if args.is_empty() {
+            return Err(self.err_at(
+                line,
+                "constructor with no arguments in initializer",
+            ));
+        }
+        // Single scalar splats (vec3(1.0), mat4(1.0)
+        // diagonal); otherwise splice components in
+        // order, truncating/padding is a loud error.
+        let want = (ty.comps * ty.cols) as usize;
+        let mut floats: Vec<f32> = Vec::new();
+        let mut ints: Vec<i64> = Vec::new();
+        let mut bools: Vec<bool> = Vec::new();
+        if args.len() == 1 && args[0].count() == 1 {
+            let mut i = 0usize;
+            while i < want {
+                let diagonal = ty.cols >= 2
+                    && (i % (ty.comps as usize + 1)) == 0
+                    && (i / ty.comps as usize)
+                        == (i % ty.comps as usize);
+                match ty.base {
+                    Base::Float => floats.push(
+                        if ty.cols >= 2 && !diagonal {
+                            0.0
+                        } else {
+                            args[0].as_float(0)
+                        },
+                    ),
+                    Base::Bool => bools.push(args[0].bools[0]),
+                    _ => ints.push(
+                        if ty.cols >= 2 && !diagonal {
+                            0
+                        } else {
+                            args[0].as_int(0)
+                        },
+                    ),
+                }
+                i += 1;
+            }
+        } else {
+            let mut a = 0usize;
+            while a < args.len() {
+                let mut i = 0usize;
+                while i < args[a].count() {
+                    match ty.base {
+                        Base::Float => {
+                            floats.push(args[a].as_float(i))
+                        }
+                        Base::Bool => {
+                            if args[a].base != Base::Bool {
+                                return Err(self.err_at(
+                                    line,
+                                    "bool constructor from non-bool in initializer",
+                                ));
+                            }
+                            bools.push(args[a].bools[i]);
+                        }
+                        _ => ints.push(args[a].as_int(i)),
+                    }
+                    i += 1;
+                }
+                a += 1;
+            }
+            if floats.len() + ints.len() + bools.len() != want {
+                return Err(self.err_at(
+                    line,
+                    format!(
+                        "initializer constructor for '{}' has wrong component count, want {}",
+                        name, want
+                    )
+                    .as_str(),
+                ));
+            }
+        }
+        Ok(ConstVal {
+            base: ty.base,
+            comps: ty.comps,
+            cols: ty.cols,
+            floats,
+            ints,
+            bools,
+        })
+    }
+}
