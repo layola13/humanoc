@@ -611,6 +611,17 @@ let () =
          (gv "cpu_lightbuf_leaks") (gv "cpu_lightbuf_bytes")
          (gv "cpu_lightbuf_gbuffer_bytes")
          (gv "cpu_lightbuf_avg_candidates"));
+    check "cone x vis joint audit (s36 joint4 vs s35 form)"
+      (value "conevis_cases" = 336. && value "conevis_diff_rms_joint4" <= 0.10
+       && value "conevis_diff_rms_joint4" < value "conevis_diff_rms_vis8"
+       && value "conevis_diff_zero_cur" >= 1. && value "conevis_diff_zero_joint4" = 0.
+       && value "conevis_diff_wmae_joint4" < value "conevis_diff_wmae_cur"
+       && value "conevis_diff_rms_adapt" <= 0.10 && value "conevis_spec_wmae_joint4" < value "conevis_spec_wmae_cur")
+      (Printf.sprintf "diff_rms %.4f->%.4f vis8 %.4f wmae %.4f->%.4f spec %.4f->%.4f zero %.0f->%.0f"
+         (value "conevis_diff_rms_cur") (value "conevis_diff_rms_joint4") (value "conevis_diff_rms_vis8")
+         (value "conevis_diff_wmae_cur") (value "conevis_diff_wmae_joint4")
+         (value "conevis_spec_wmae_cur") (value "conevis_spec_wmae_joint4")
+         (value "conevis_diff_zero_cur") (value "conevis_diff_zero_joint4"));
     check "ltc cpu quadrature validation (diffuse exact, spec band)"
       (gv "cpu_ltc_cases" >= 30.
        && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
@@ -970,22 +981,12 @@ ebottom bbottom ebdark bbdark)
   end;
   (* House rules inside the crate *)
   let files =
-    [ "src/lib.rt"; "src/main.rt"; "src/light.rt"; "src/culling.rt";
-      "src/shadow.rt"; "src/cascade.rt"; "src/exec_culling.rt";
-      "src/exec_atlas.rt"; "src/exec_shadowmap.rt"; "src/selftest.rt";
-      "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt";
-      "src/gpu_culling.rt"; "src/gpu_main.rt";
-      "src/welcome.rt"; "src/lighting_buffer.rt"; "src/ltc.rt";
-      "src/gpu_welcome.rt"; "src/gpu_welcome_stats.rt";
-      "src/gpu_welcome_shaders.rt";
-      "src/gpu_welcome_atlas.rt"; "src/vsm.rt";
-      "src/bloom_feed.rt"; "src/bright_core.rt"; "src/gpu_bloom.rt";
-      "src/gpu_bloom_shaders.rt";
-      "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
-      "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt";
-      "src/gpu_soft_shadow.rt"; "src/mirror_reflect.rt";
-      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt";
-      "src/env_diffuse.rt"; "src/factorial_amp.rt"; "probe.ml" ]
+    [ "src/lib.rt"; "src/main.rt"; "src/light.rt"; "src/culling.rt"; "src/shadow.rt"; "src/cascade.rt"; "src/exec_culling.rt"; "src/exec_atlas.rt";
+      "src/exec_shadowmap.rt"; "src/selftest.rt"; "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt"; "src/gpu_culling.rt"; "src/gpu_main.rt";
+      "src/welcome.rt"; "src/lighting_buffer.rt"; "src/ltc.rt"; "src/gpu_welcome.rt"; "src/gpu_welcome_stats.rt"; "src/gpu_welcome_shaders.rt";
+      "src/gpu_welcome_atlas.rt"; "src/vsm.rt"; "src/bloom_feed.rt"; "src/bright_core.rt"; "src/gpu_bloom.rt"; "src/gpu_bloom_shaders.rt";
+      "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt"; "src/gpu_vsm_incremental.rt"; "src/soft_shadow.rt"; "src/gpu_soft_shadow.rt"; "src/mirror_reflect.rt";
+      "src/factorial_stage9.rt"; "src/vsm_lod.rt"; "src/factorial_bottom.rt"; "src/env_diffuse.rt"; "src/factorial_amp.rt"; "probe.ml" ]
   in
   List.iter
     (fun f ->

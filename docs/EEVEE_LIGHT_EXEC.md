@@ -1406,6 +1406,103 @@ rect）、offset 远尾 min ~0.37
 （quad>0.01 子集）；dark −0.32pp；
 真 GPU 未验。
 
+## 23. Joint cone x visibility subdivision（本轮，s36）
+
+注：s34 dual-Minv F0 / s35 cone subdivision
+两节数以提交信息为准（本文件 §22 后未补节）；
+s35 ship CPU mean 0.2760 / bright 14.91% /
+dark 16.59% / bottom 0.1396/64.86% vs bob
+traced 0.2761 / 15.05 / 16.98 /
+0.1272/60.60%，居中 audit RMS 0.1346 /
+max 1.5285 / min 0.5701，selftest 53。
+本轮基线复现逐数相同（leaks 0，bloom
+added 0.0187 未削）；基线完整 probe 的
+GPU 段在 gpu_shadow 后 segfault exit 139
+（s30 同点，SwiftShader 软件 Vulkan 非
+真 GPU，8 线争用下复现，改动前基线同点，
+非本轮引入，待复测）。
+
+**诊断**：s35 形 = cone 细分 LTC 项 ×
+uniform 16 样本 soft visibility。uniform
+vis 把遮挡按面积均值计价，且 16 样本全
+挡时精确量化为 0——umbra 尾部仍有可见
+emitter sliver 携带 diffuse 时整项归零。
+新审计 `run_cone_vis_audit`（floor 网格
+13×11 + body-front 25 点，双 softbox，
+336 例，64×64 逐样本 cone×vis 求积真值，
+`cone_vis_quadrature`）：s35 形 diffuse
+log-RMS **2.4621**（5/286 floor 例 form=0
+而真值 diffuse > 0.01，body 例真值全
+≤0.01 不入 RMS）、diffuse wMAE 0.0070、
+specular wMAE 0.0187 / band RMS 0.2107 /
+bias +0.0120。拒绝登记：joint gate_sub 2
+（64 样本）diffuse RMS 1.9146 仍漏
+sliver；uniform vis8（64 样本）RMS
+0.1055 / wMAE 0.0060 / specular 不变，
+不如 joint4 且动 soft 统计口径。
+
+**机制**（`soft_shadow.rt`
+`cone_vis_subdiv_terms`，与 s35 共用
+`subdiv_terms` 核心；knob
+`ltc_vis_subdiv`，0 = 精确 s35 臂）：
+同 2×8 emitter cell，每 cell gate =
+cone(sample)×unblocked(sample) 在
+4×4 子网格（256 样本，segment 自
+normal-offset lifted 接收点，同
+soft_visibility 约定）的均值，cell LTC
+项按自有 gate 计价。消费 CPU
+lighting_buffer diffuse+specular+
+clearcoat，自适应门控 vis16 < 1 才走
+joint（vis16 = 1 保持 s35 形，成本
+控制；audit adapt diffuse RMS 0.0656
+vs joint4 全量 0.0638，specular wMAE
+adapt 0.0187 = s35 形、joint4 的
+0.0181 增益未保留，如实登记）。GPU
+镜像保持 s35 形（VSM shadowFactor
+uniform + 1×2 cell，逐 cell 解析
+rayBox 镜像未执行，登记 divergence；
+CPU/GPU compose 带宽见下）。GPL/BSL
+一行未抄。审计：diffuse log-RMS
+2.4621 → joint4 **0.0638** / adapt
+**0.0656**，zero 例 5 → 0，diffuse
+wMAE 0.0070 → 0.0057，specular wMAE
+0.0187 → 0.0181（joint4），band
+0.2107 → 0.2092。
+
+**实测（CPU，帧 build/ only，bob traced
+唯一验收）**：factorial s36_base 精确
+复现 s35（mean 0.2760 bright 0.1491
+dark 0.1659 bottom 0.1396/0.6486
+tl 0.4760 added 0.0187），s36_joint1
+mean **0.2761**（bob 0.2761）bright
+0.1491 守住、dark 0.1657（bob 0.1698，
+−0.02pp 登记）、bottom 0.1396 守住 /
+bottom_dark **0.6479**（bob 0.6060，
+差 +4.26pp → +4.19pp）、tl 0.4761
+（bob 0.4759）、bloom added 0.0187
+未削、src_px 25932 守住、leaks 0。
+selftest 53（joint twin cone-full+
+unoccluded 精确 whole-rect、degenerate
+cone/gate 大声、audit 网格 sliver 例
+vis16=0 而 joint4 diffuse > 0.01）。
+负向探针：vis_subdiv 0 精确 twin、
+坏 ICD BLOCKED exit 3、welcome 帧
+mtime 不变。完整 probe 本轮 54 ok +
+1 FAIL：GPU 段 gpu_shadow 后 segfault
+exit 139，基线同点 + GPU 二进制直跑
+3/3 同点复现（SwiftShader 软件 Vulkan
+非真 GPU），非本轮引入、GPU 帧本轮
+未验，不冒充 GPU 已验；CPU 段含新
+conevis 门全绿。
+
+残余：bottom-dark +4.19pp / bottom
+mean +0.0124（planar/envAtlas 其他线
+loud blocked）；dark −0.41pp；居中
+max 1.53 / min 0.570；GPU grid 1×2
+vs CPU 2×8 + GPU 无 joint vis
+divergence；adapt specular 增益未
+保留；真 GPU 未验。
+
 ## Blocked（如实登记，不假修）
 
 - GPU compute 四相 dispatch：见 §4（lowering + sys extern
