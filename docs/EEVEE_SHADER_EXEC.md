@@ -354,3 +354,63 @@ texel 等面积近似、Extract 几何 probe 烘焙、
 sheen/clearcoat/transmission LUT、planar pass、
 shadow atlas/tilemap/VSM、bloom RGBA8/no-HDR；
 bob traced 唯一验收。
+
+## envAtlas convolve 精确八面体 texel 立体角（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：二选一选 envAtlas GGX convolve 真 lobe
+（sheen/clearcoat/transmission LUT 本线仍 blocked；
+线2 已在 material crate 重生成 sheen/clearcoat
+方向反照率 LUT `d003226`，本线 shader 采样接线
+未做、transmission LUT 未做，分开登记不代报）。
+此前 pdf source-lod 的源 texel 立体角取均值
+4π/128²（等面积近似登记残余），源金字塔下采样
+为 uv 面积 tent 均值。八面体 texel 实际非等面积：
+decode 的未归一 q(p) 在中央菱形与折叠角区均为
+p 的仿射形、|q|₁=1、det(q,q_px,q_py)=±1，故
+dΩ=4/|q|³·du·dv，单位方向 d 下一 texel 立体角
+Ω=4(Σ|dᵢ|)³/size²——极点/轴 4/size²、体对角
+4·3√3/size²、比 5.196、全图积分恰 4π。均值形
+把 lod 在极点误设 −0.83、对角 +0.36。现
+`envsample::octa_texel_solid_angle` 精确式进
+`ggx_source_lod(alpha, ndoth, dir, ...)`（dir 为
+反射样本方向），源金字塔 4 tap 改立体角加权均值
+（dest texel = 区域立体角平均辐射、非常数 uv
+平均；权重归一、常数场仍精确），
+`EnvMipChain.source_lod_min` 新增统计、main.rt
+envmip 行打印。残余：texel 立体角中心求值
+（极点 texel 与 texel 积分差约 2%）、split-sum
+V=N lobe 无视角依赖、Extract 几何 probe 烘焙。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先逐数复现
+selftest 89/五带/envmip 后对照）：src_lod_mean
+0/0.678→0.696/1.528→1.507/1.634→1.595/
+1.500→1.461，src_lod_min 0/0/0.139/0.811/1.137、
+src_lod_max 0/6.003→6.776/3.568→4.321/
+2.225→2.972/1.500→2.318——rough1 旧形全样本
+同 lod 1.500，精确形 spread 1.181（理论极点
+2.326/对角 1.137，实测 max 2.318、min 1.137
+逐数对上）；envmip peak
+2.961/2.496→2.497/0.920/0.465/0.383，
+mean_linear 各级微降 ≤0.0002（L4
+0.1999/0.2370/0.2399→0.1997/0.2368/0.2397），
+五带 lum 17.5/26.2/26.7/16.2/28.5 逐数不变
+（量级小如实登记，收益为 lobe 积分的源级选择
+与金字塔均值口径正确性，非画面数字）。
+selftest 89→90（极点/对角 Ω 锚点、比 5.196、
+texel 中心 Ω 和=4π、rough1 lod 极点−对角差
+1.189、chain L4 spread>0.8；均值面积形比 1、
+lod 差 0、spread 0 全被抓住），probe+
+bloom_probe 双 exit 0（bloom halo_gain
+0.0199、core_px 10776、GPU-vs-CPU mae
+0.002B/max 1B 不变）。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5 复现
+证伪臂；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无假帧。
+残余 blocked #12：Extract 几何 probe 烘焙、
+sheen/clearcoat 本线采样接线 + transmission
+LUT、planar pass、shadow atlas/tilemap/VSM、
+bloom RGBA8/no-HDR；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记
+（见 EEVEE_EXPERT_HELP §6.8）。

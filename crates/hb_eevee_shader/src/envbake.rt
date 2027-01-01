@@ -42,8 +42,10 @@
 // counted per level, never silent).
 //
 // Convolve samples pick a source mip by GGX pdf
-// solid angle (envsample::ggx_source_lod, trilinear
-// source pyramid), not fixed level 0. Sample budget
+// solid angle (envsample::ggx_source_lod with the
+// exact octahedral texel solid angle at the sample
+// direction, trilinear solid-angle-weighted source
+// pyramid), not fixed level 0. Sample budget
 // scales per level (prefilter_samples: 256/512/
 // 1024/2048 for levels 1..4): rough lobes cover a
 // wider solid angle per texel while texel count
@@ -54,8 +56,10 @@
 // Honest residuals (ledger blocked #12): capture
 // geometry is a bake setup from frame values, NOT
 // Extract geometry (body/logo absent, no sphere-
-// probe pass); octahedral equal-area texel
-// approximation in the lod; sheen / clearcoat /
+// probe pass); texel solid angle centre-evaluated
+// (~2% at pole texels, not texel-integrated);
+// split-sum V = N lobe (no view-dependent lobe);
+// sheen / clearcoat /
 // transmission LUTs; bloom RGBA8.
 // bob traced remains sole acceptance; baked
 // texture and frames land in build/ only.
@@ -370,7 +374,11 @@ pub struct EnvMipChain {
     pub clamped_texels: Vec<usize>,
     // pdf source-lod stats per level (level 0 = 0):
     // proof tail samples really read blurred source.
+    // min < max at roughness 1 proves the lod is
+    // direction-dependent (exact texel solid angle);
+    // the old mean-area form gave min = mean = max.
     pub source_lod_mean: Vec<f32>,
+    pub source_lod_min: Vec<f32>,
     pub source_lod_max: Vec<f32>,
     // Convolve samples/texel actually spent per
     // level (prefilter_samples schedule, printed by
@@ -413,16 +421,16 @@ pub fn sample_linear(bake: &EnvBake, dir: [f32; 3]) -> [f32; 3] {
 // split-sum first term around N (V = N), weighted
 // by NdotL; each sample reads the source pyramid
 // at its pdf solid-angle lod (envsample). Returns
-// (colour, lod sum, lod max, sample count).
+// (colour, lod sum, lod min, lod max, sample count).
 fn prefilter_texel(
     bake: &EnvBake,
     pyr: &crate::envsample::SourcePyramid,
     n: [f32; 3],
     roughness: f32,
     samples: usize,
-) -> ([f32; 3], f32, f32, usize) {
+) -> ([f32; 3], f32, f32, f32, usize) {
     if roughness <= 0.0 || samples == 0 {
-        return (sample_linear(bake, n), 0.0, 0.0, 0);
+        return (sample_linear(bake, n), 0.0, 0.0, 0.0, 0);
     }
     let up = if n[1].abs() < 0.999 {
         [0.0, 1.0, 0.0]
@@ -436,6 +444,7 @@ fn prefilter_texel(
     let mut acc = [0.0f32; 3];
     let mut weight = 0.0f32;
     let mut lod_sum = 0.0f32;
+    let mut lod_min = f32::MAX;
     let mut lod_max = 0.0f32;
     let mut lod_n = 0usize;
     let max_lod = (pyr.sizes.len() - 1) as f32;
@@ -470,17 +479,21 @@ fn prefilter_texel(
         ];
         let ndl = dot(n, l);
         if ndl > 0.0 {
+            let dir = normalize(l);
             let lod = crate::envsample::ggx_source_lod(
-                alpha, vdh, samples, ENV_SIZE,
+                alpha, vdh, dir, samples, ENV_SIZE,
                 max_lod,
             );
             lod_sum += lod;
+            if lod < lod_min {
+                lod_min = lod;
+            }
             if lod > lod_max {
                 lod_max = lod;
             }
             lod_n += 1;
             let c = crate::envsample::sample_source(
-                pyr, normalize(l), lod,
+                pyr, dir, lod,
             );
             for k in 0..3 {
                 acc[k] += c[k] * ndl;
@@ -489,11 +502,11 @@ fn prefilter_texel(
         }
     }
     if weight <= 0.0 {
-        return (sample_linear(bake, n), 0.0, 0.0, 0);
+        return (sample_linear(bake, n), 0.0, 0.0, 0.0, 0);
     }
     (
         [acc[0] / weight, acc[1] / weight, acc[2] / weight],
-        lod_sum, lod_max, lod_n,
+        lod_sum, lod_min, lod_max, lod_n,
     )
 }
 
@@ -507,6 +520,7 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
         mean_linear: Vec::new(),
         clamped_texels: Vec::new(),
         source_lod_mean: Vec::new(),
+        source_lod_min: Vec::new(),
         source_lod_max: Vec::new(),
         samples: Vec::new(),
     };
@@ -523,6 +537,7 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
         let mut max_linear = 0.0f32;
         let mut clamped = 0usize;
         let mut lod_sum = 0.0f32;
+        let mut lod_min = f32::MAX;
         let mut lod_max = 0.0f32;
         let mut lod_n = 0usize;
         for y in 0..size {
@@ -539,14 +554,18 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
                         bake.linear[at + 2],
                     ]
                 } else {
-                    let (c, ls, lm, ln) = prefilter_texel(
-                        bake, &pyr, octa_decode(uv),
-                        roughness,
-                        prefilter_samples(level),
-                    );
+                    let (c, ls, lmin, lmax, ln) =
+                        prefilter_texel(
+                            bake, &pyr, octa_decode(uv),
+                            roughness,
+                            prefilter_samples(level),
+                        );
                     lod_sum += ls;
-                    if lm > lod_max {
-                        lod_max = lm;
+                    if lmin < lod_min {
+                        lod_min = lmin;
+                    }
+                    if lmax > lod_max {
+                        lod_max = lmax;
                     }
                     lod_n += ln;
                     c
@@ -593,6 +612,11 @@ pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
         chain.clamped_texels.push(clamped);
         chain.source_lod_mean.push(if lod_n > 0 {
             lod_sum / lod_n as f32
+        } else {
+            0.0
+        });
+        chain.source_lod_min.push(if lod_n > 0 {
+            lod_min
         } else {
             0.0
         });

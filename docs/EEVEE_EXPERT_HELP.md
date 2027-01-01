@@ -6,16 +6,15 @@
 > `docs/EEVEE_LEDGER.md`、`docs/PC_LEDGER.md` 与 git log 实测，
 > 不编数；不同线的数字口径（HDR/LDR、场景、阈值标度）互不相同，
 > 不跨线求和、不互比冒充同一进度。快照基线：eevee 分支
-> HEAD `4758b81`（线1 bloom 源衰减四次形轮）及同日各线
-> 最新轮（线2 thin glass/BSSRDF + exact Fresnel/TIR
-> `6ad5b28`、线3 mirror-ray 反射 + LTC cone gate +
-> VSM LOD/clipmap `24dba07`、线4 planar coverage +
-> GGX lobe `041709f`、线5 PCSS froxel shadow + SH
-> 量级审计 + SSS surface entry `0b1d13a`、线6
-> scene-linear HDR welcome AgX/Filmic 链 + temporal/
-> Karis firefly `4c80dcd`、线7 HiZ raymarch + diffuse
-> Fresnel split `b3f9d58`、线8 本轮 envAtlas
-> convolve pdf source-mip，见 §2.4）；
+> HEAD `487732f`（线1 各向异性 fog-glow 足迹 + 方向性
+> env 背景轮）及同日各线最新轮（线2 sheen/clearcoat
+> LUT 重生成 + sheen 能量归一 `d003226`、线3 SH env
+> diffuse mean-gap 收敛 `8f3f504`、线4 线性 floor
+> albedo + bloom 能量分区 `4469363`、线5 SSS RGB
+> convolve 表面耦合 `d5f42c9`、线6 anamorphic bloom
+> `bd905b3`、线7 fog in-scatter glow march + vignette
+> `22b6273`、线8 本轮 envAtlas convolve 精确八面体
+> texel 立体角，见 §2.4）；
 > §2.1 另列调度快照数（与仓内轮次口径不同处已标注，
 > 不混算）。日期 2027-01-01。
 
@@ -124,61 +123,53 @@ alpha 玻璃、MSAA。也就是说：PlayCanvas 的 shader 语义
 
 ## 2. 当前实测数（vs bob traced）
 
-### 2.1 welcome（仓内最新轮 HEAD `4758b81` + 调度快照）
+### 2.1 welcome（仓内最新轮 HEAD `487732f` + 调度快照）
 
-调度快照（线8任务面数字，口径与下表仓内轮次不完全
+调度快照（旧任务面数字，口径与下表仓内轮次不完全
 同源、并列登记不混算）：**core 6.41 vs bob 4.69、
-bright 11.86 vs 14.95、地板 zone 52.19 vs 39.59**，
-mean G 仍缺、car 反射 core/dark 仍缺（§2.2）。
-仓内 `4758b81`（线1：bloom 源衰减二次形
-1/(1+r²)→四次形 1/(1+r⁴)、半点不变，factorial
-证全局抬升必过冲——cap 2.0→2.8/radius 28→40/
-shoulder+knee 三格全拒绝登记；SwiftShader
-854×480 隔离 worktree 同树基线逐数复现
-`ce5d8a2` 后对照）：mean (71.6,67.1,60.6)→
-**(71.6,67.3,60.7)** vs bob (70.4,71.4,60.1)，
-**G 缺口 −4.3→−4.1**；bright 11.41→**11.59 vs
-14.95**、core 6.77→**6.45 vs 4.69**、halo
-6.15→**6.22 vs 6.19**、dark 28.72→**28.71 vs
-28.29**，四带全向 bob；bloom/reflect present
-未削。形态不变：**bright 缺、core 过、G 缺**——
-分布形状问题非曝光问题，残余登记为源面积/
-面板位置/env L1 单 lobe/一次解析 bounce
-（bloom/display 全局格已证伪）。
+bright 11.86 vs 14.95、地板 zone 52.19 vs 39.59**。
+仓内 `487732f`（线1：fog in-scatter glow 各向异性
+足迹（softbox 尺寸形状、面积守恒）+ 方向性 env
+背景（miss texel 沿视线求 directional_ibl、球面
+均值扣除守恒）；factorial 拒绝 hue 肩部/display
+softcap/area-sample lobe 加宽（core 5.82→8.29）/
+bloom PSF 尾指数等全局格并登记；SwiftShader 软件
+Vulkan 854×480）：mean (71.7,68.3,62.2)→
+**(72.1,68.7,62.6)** vs bob (70.4,71.4,60.1)，
+**G 缺口 −3.1→−2.7**；bright 11.57→**11.65 vs
+14.95**、core 5.82→**5.83 vs 4.69**（左地板条纹
+直射 GGX specular 标定缺口、面板位置偏移登记不追）、
+halo 6.21→**6.13 vs 6.19**、dark 29.31→**28.02 vs
+28.29**；R/B 过冲 +1.7/+2.5 与 G MAE 29.35→29.79
+回退登记。形态不变：**bright 缺、core 过、G 缺**——
+分布形状问题非曝光问题。
 
-| 量 | Eevee（`4758b81`） | bob traced | 差 |
+| 量 | Eevee（`487732f`） | bob traced | 差 |
 |---|---|---|---|
-| mean RGB | (71.6, 67.3, 60.7) | (70.4, 71.4, 60.1) | R +1.2 / **G −4.1** / B +0.6 |
-| bright >128 | 11.59% | 14.95% | −3.36 |
-| core >200 | 6.45% | 4.69% | +1.76（过冲） |
-| halo 96–128 | 6.22% | 6.19% | +0.03 |
-| dark <32 | 28.71% | 28.29% | +0.42 |
+| mean RGB | (72.1, 68.7, 62.6) | (70.4, 71.4, 60.1) | R +1.7 / **G −2.7** / B +2.5 |
+| bright >128 | 11.65% | 14.95% | −3.30 |
+| core >200 | 5.83% | 4.69% | +1.14（过冲） |
+| halo 96–128 | 6.13% | 6.19% | −0.06 |
+| dark <32 | 28.02% | 28.29% | −0.27 |
 
-CPU/GPU film exact 100%、max_byte_diff 1（线1轮）。
-他线同场景不同口径并列不混算：线3 `24dba07`
-线性域 mean 0.2715 vs bob 0.2761（−1.7%）、
-bright 15.20 vs 15.05、dark 19.21 vs 16.98
-（+2.23pp 过，放置残余）、core 3.26 vs 3.54，
-mirror-ray 地板反射 + LTC cone gate + VSM
-LOD/clipmap 真执行后空间再分配闭合 mean 缺口
-（无全局曝光）；线7 `b3f9d58` byte 全帧
-77.86→75.10 vs bob 70.41（bob 帧被他线重生成
-76.58→70.41 后重测，过冲 +10.6%→+6.7%），
-factorial planar +4.11/env +2.48/bloom +1.46，
-HiZ raymarch 真执行（hits GPU=CPU 52056）；
-线2 `6ad5b28` 比值 body 0.879/floor 1.127/
-backdrop 1.072/logo 0.959/softbox 0.899 不变，
-dark 高/bright 低定性为显示变换形状非材质
-增益（factorial 无材质侧差分臂）。
+CPU/GPU exact 100%、max_byte_diff 1（线1轮）。
+他线同场景不同口径并列不混算：线3 `8f3f504` SH
+L0+L1 env irradiance 替 ambient+fill rect diffuse，
+线性域 mean 0.2657→0.2755 vs bob 0.2761（缺口
+−3.8%→−0.2%）、bright 14.92 vs 15.05、dark 15.59
+vs 16.98、core 3.33 vs 3.54；线2 `d003226` sheen/
+clearcoat 方向反照率 LUT 自有重生成（上游 GPL 表
+不抄）+ sheen 能量归一，比值 body 0.879/floor
+1.127/backdrop 1.072/logo 0.959/softbox 0.899 不变。
 
-### 2.2 car（仓内最新轮 `4758b81`）
+### 2.2 car（仓内最新轮 `487732f`，本轮未动）
 
 | 量 | Eevee | bob traced | 差 |
 |---|---|---|---|
 | mean RGB | (63.3, 47.2, 38.2) | (63.6, 50.8, 40.3) | R −0.3（过冲闭合）/ **G −3.6** / B −2.1 |
 | bright >128 | 12.92% | 15.81% | −2.89 |
 | core >200 | 1.86% | 2.63% | **−0.77（反射 core 缺）** |
-| halo 96–128 | 4.86% | 7.91% | −3.05（回退登记） |
+| halo 96–128 | 4.88% | 7.91% | −3.03（回退登记） |
 | dark <32 | 59.10% | 62.21% | −3.11（向 bob） |
 
 线1本轮：反射区 mean lum 24.9 vs bob 39.3 →
@@ -275,30 +266,52 @@ peak 2.961/2.491→2.496/0.923→0.931/0.467→
 登记）；selftest 87→88，probe+bloom_probe 双
 exit 0，`HB_ENV_MAX_LOD=0` env 26.0/delta
 +8.5 证伪臂、坏 ICD exit 3 BLOCKED 无假帧。
-残余：256 样本/texel 固定、等面积近似、
+残余当时：256 样本/texel 固定、等面积近似、
 Extract 几何 probe 烘焙、sheen/clearcoat/
 transmission LUT。
 
-### 2.5 各线 selftest（HEAD `4758b81` 各线最新轮自报，线8 本轮更新）
+后续轮（线8）：convolve 逐级采样预算
+256/512/1024/2048（`34e9ef5`，selftest 89）；
+本轮补 **convolve 精确八面体 texel 立体角**
+真执行（二选一选此项，sheen/clearcoat 本线
+采样接线 + transmission LUT 仍 blocked；线2
+已重生成 sheen/clearcoat LUT 不代报）：源 texel
+立体角由均值 4π/128² 改精确式
+Ω=4(Σ|dᵢ|)³/size²（极点 4/size²、体对角
+4·3√3/size²、比 5.196、全图积分 4π；均值形
+lod 极点误设 −0.83/对角 +0.36），源金字塔改
+立体角加权均值。实测（SwiftShader 软件 Vulkan
+854×480，同树基线逐数复现后）：src_lod_mean
+0/0.696/1.507/1.595/1.461、min
+0/0/0.139/0.811/1.137、max
+0/6.776/4.321/2.972/2.318（rough1 旧形全样本
+同 lod 1.500，精确形 spread 1.181 对理论
+极点 2.326/对角 1.137），envmip peak
+2.961/2.497/0.920/0.465/0.383，五带逐数不变
+（量级小如实登记）；selftest 89→90，
+probe+bloom_probe 双 exit 0，
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5
+证伪臂、坏 ICD exit 3 BLOCKED 无假帧。残余：
+texel 立体角中心求值（极点约 2%）、split-sum
+V=N 无视角 lobe、Extract 几何 probe 烘焙、
+sheen/clearcoat 采样接线/transmission LUT。
 
-core 206 / light 51 / deferred 59 / material 101 /
-probe 110 / volume 194 / post 200 / shader 88（本轮），
+### 2.5 各线 selftest（HEAD `487732f` 各线最新轮自报，线8 本轮更新）
+
+core 213 / light 52 / deferred 61 / material 117 /
+probe 116 / volume 208 / post 224 / shader 90（本轮），
 各线自报全绿，GPU/CPU exact 100%、max_byte_diff 1
 （线1轮）。各线独立计数，不求和。已真执行清单
-（各线最新轮）：bloom 四次源衰减 + car 反射/env
-对冲（线1）、thin glass/BSSRDF + exact Fresnel/
-TIR + volume attenuation（线2）、mirror-ray 反射
-+ LTC cone gate + VSM LOD/clipmap + 逐样本软
-阴影（线3）、planar coverage + GGX lobe/env
-fallback + capture 归一（线4）、PCSS froxel
-shadow + SH 量级审计 + SSS surface entry/拒绝
-gather（线5）、scene-linear HDR AgX/Filmic 链
-（解析重建非 renderer HDR，AgX MAE 0.029894/
-PSNR 23.80、Filmic 0.024409/24.01）+ temporal/
-Karis firefly（线6）、HiZ raymarch + diffuse
-Fresnel split + motion-blur 消费（线7）、
-envAtlas 烘焙/GGX convolve/RGBA16F/BRDF LUT/
-multi-scatter/双线性源采样/pdf source-mip（线8）。
+（各线最新轮）：各向异性 fog-glow 足迹 + 方向性
+env 背景（线1）、sheen/clearcoat LUT 重生成 +
+sheen 能量归一（线2）、SH env diffuse 收敛
+（线3）、线性 floor albedo + bloom 能量分区
+（线4）、SSS RGB convolve 表面耦合（线5）、
+anamorphic bloom（线6）、fog in-scatter glow
+march + vignette（线7）、envAtlas 烘焙/GGX
+convolve/RGBA16F/BRDF LUT/multi-scatter/双线性
+源采样/pdf source-mip/逐级预算/精确 texel
+立体角（线8）。
 
 ---
 
@@ -450,7 +463,8 @@ shadow atlas/tilemap/VSM 为缩放形态（8×8 tile/64px 页，
 | capture 面板 direction-only lambert×1.15 | 面板被远光全强照亮、地板镜像带 55.0 vs bob 27.5 | 已换 area form factor + 单源权重（`df72c01`，§2.3） |
 | SSS plain disk gather | 跨轮廓渗色（暗侧中心 tap 0.4375） | 已换 object-id/depth 拒绝 gather + 权重重归一（`9419dca`） |
 | GGX convolve 最近 texel 源采样 | 重要性样本吸附 texel 中心、低粗糙级台阶/firefly | 已换双线性八面体采样（§2.4；数字量级小如实登记） |
-| GGX convolve 源固定 level0 | 尾样本大立体角取锐 texel、峰由方差决定 | 已换 pdf solid-angle 选源 mip + 源金字塔三线性（本轮，§2.4；五带不变、lod 统计为据） |
+| GGX convolve 源固定 level0 | 尾样本大立体角取锐 texel、峰由方差决定 | 已换 pdf solid-angle 选源 mip + 源金字塔三线性（§2.4；五带不变、lod 统计为据） |
+| GGX convolve 等面积 texel 近似 | 源 texel 立体角取均值 4π/128²，lod 极点误设 −0.83/对角 +0.36、rough1 全样本同 lod | 已换精确 Ω=4(Σ|dᵢ|)³/size² + 金字塔立体角加权（本轮，§2.4；spread 1.181、五带不变） |
 | bloom 全局抬升三格（cap 2.8/radius 40/shoulder+knee） | bright 升但 core/halo/dark 全过冲（线1 factorial） | 全局格证伪，定版四次源衰减 1/(1+r⁴)（`4758b81`） |
 | planar clamp-to-edge + env spec 叠加 | 视锥外地板抹边、地板区超额（线4） | 已换 coverage fade + env 只补未覆盖份额增益 1.0（`041709f`） |
 | LDR 帧翻 bool 冒充 HDR 输入 | additive/AgX 双计风险（线6） | 已换像素证据门（max lum>2 且 ≥0.1% px>1），冒充 loud BLOCKED（`4c80dcd`） |
@@ -615,12 +629,14 @@ Karis 平均应放在 bloom extract、temporal 累积还是
 temporal 历史拒绝（disocclusion/depth）在无 float
 velocity 出口时做到什么程度够？
 
-**Q22（GGX convolve 采样预算）**：双线性源采样 + pdf 选源 mip 已真执行（本轮 src_lod_mean 0/0.678/2.025/2.633/3.000，五带不变），
-数字量级小（§2.4）。256 Hammersley/texel 固定、八面体等面积近似——
-逐级样本数缩放、
-128² atlas 分辨率、等面积近似三者哪个是
-envAtlas 精度瓶颈？给可测的误差探针设计（与
-4096 样本参考 convolve 对拍的预期量级）。
+**Q22（GGX convolve 采样预算）**：双线性源采样 + pdf 选源 mip + 逐级预算
+256/512/1024/2048 + 精确八面体 texel 立体角已真执行
+（本轮 src_lod_mean 0/0.696/1.507/1.595/1.461、rough1
+spread 1.181，五带不变），数字量级小（§2.4）。
+128² atlas 分辨率、texel 立体角中心求值（极点约 2%）、
+split-sum V=N 无视角 lobe 三者哪个是 envAtlas 精度
+瓶颈？给可测的误差探针设计（与 4096 样本参考
+convolve 对拍的预期量级）。
 
 ---
 
