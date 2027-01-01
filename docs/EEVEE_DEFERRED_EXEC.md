@@ -749,3 +749,70 @@ TAA/jitter、firefly-Karis/anamorphic 同前登记。
 SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；帧
 只进 build/，不进 preview/台账，bob traced
 唯一验收。
+
+## Fog in-scatter glow + vignette 声明值（线 7，2027-01-01 实测）
+
+空间/通道诊断先行（factorial 8 格 vs bob traced
+逐 y 带）：过冲均值 +1.1% 是抵消结果——顶带 all
+[68.5,78.2,81.3] vs bob [82.5,96.5,89.8] 不足、
+底带 [53.4,60.1,60.6] vs bob [30.0,32.0,27.3]
+过亮，背景全平 [54,62,66]（TL/TR 逐字节同），
+bob 顶背景左 teal [64.8,92.3,86.2] / 右暖
+[74.2,65.1,53.2]。根因：combine fog 只有消光
+（covered 向平背景色混合、miss 精确平背景色），
+exp2 fog 里的 softbox in-scatter halo 全缺。
+
+本轮真接 fog in-scatter glow：combine 内沿 view
+射线 8 步中点单散射 march（miss 段到 depth 9
+越过 softbox、hit 段到表面 z），每步同三盏 area
+灯、同 `area_light_attenuation`（emission cosine
++ 有限 rect 饱和，rect 背后精确 0）、HG 相位
+g=0.8 前向瓣、权重 sigma·exp(-sigma·t)·dt
+（sigma=Extract fog=0.02）；`composite::
+fog_glow_pixel` CPU 参考与 GLSL 单源常量
+（FOG_GLOW_*），combine GLSL 拆 `gpu_combine.rt`
+保 1000 行上限（gpu_shaders 1031→860，拆分后
+factorial 逐项不变）。镜像 combine 同步带 glow
+（反射见雾）。供资不砍全局 gain：vignette
+0.18→0.25（Extract 声明的上游 vignette 值，
+形式仍自有 r2/2），顶/背景升、角/底降。
+GPL 一行不抄。
+
+factorial 格（SwiftShader 软件 Vulkan 非真 GPU，
+854×480）：s0.07/g0.35 all 80.84（+14.8%）拒；
+s0.025/g0.6/vig0.18 all 75.60（+7.4%）拒；
+s0.012/g0.8/vig0.25 all 72.78（+3.4%，band 外）
+拒；ship s0.006/g0.8/vig0.25：all 71.20→**71.70**
+vs bob traced 70.41（+1.1%→**+1.8%**，均值过冲
+小幅回退如实登记、band ±3% 内），none
+63.14→64.39，三槽 byte reflection +4.79→**+4.24**
+/ env +2.92→**+2.54** / bloom +1.53→**+1.39**、
+线性 +0.0076/+0.0010/+0.0207——双口径全 >0
+未修没。空间：顶带 all →[69.6,79.1,81.9] 向
+bob、次带 [72.2,76.5,77.3]→[73.5,77.6,78.3]
+向 bob [93.3,101.1,92.1]、底带 →[52.9,59.5,
+60.0] 向 bob、BL/BR 角降，TL60/TR60 背景由
+全同变 R 55.2/56.2 分离（bob 51.9/85.3，量级
+仍远），corner [54,62,66]→[53,61,65] vs bob
+[46,65,60]。回退登记：B 通道 all 68.7→69.1
+（bob 60.1，+8.6→+9.0）、nonbg12 0.561→0.530
+（bob 0.912，corner 参考口径）、中带 y240-319
+略升。march/denoise/resolve/motion-blur 数字
+基本不变（hits 52044/52044、hit_mean_lum
+0.6614→0.6672、denoise diff_mean 6.2e-5）。
+selftest 60→61（sigma0/depth0 精确零、forward>
+back、miss>shallow、behind-rect 精确零、teal
+G>R 分离）；320×180 CPU exec 同轮绿。负向探针：
+未知槽 ssao exit 1、坏 ICD exit 3 BLOCKED 无
+假帧。证据 build/eevee-deferred-welcome{,
+-factorial,-vs-bob}.ppm 只进 build/，bob traced
+唯一验收。
+
+残余（loud/简化登记）：单散射无体积阴影/多次
+散射，strength 为测量定标（4π 相位归一吸收
+其中）；底带地板过亮主项未消（fill 近场/LTC
+面积积分仍近似）、B 通道过量、nonbg、GGX
+镜面能量、外部 envAtlas 资产、TAA/jitter、
+firefly-Karis/anamorphic 同前登记。SwiftShader
+是 CPU Vulkan，真 GPU 帧率未验；帧只进
+build/，不进 preview/台账，bob traced 唯一验收。

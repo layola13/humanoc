@@ -220,12 +220,17 @@ pub const COMPOSITE_GAIN: f32 = 0.82;
 /// r2 = (nx^2+ny^2)/2, nx/ny in [-1,1] across the
 /// frame: centre exactly 1 (core untouched),
 /// edge-mid 1-S/2, corner 1-S, frame-mean factor
-/// 1-S/3. S=0.18: corner 0.82, mean 0.94 linear.
+/// 1-S/3. S was 0.18 (corner 0.82); fog-glow round
+/// raised it to the Extract-declared upstream
+/// vignette 0.25 (corner 0.75, mean 0.917 linear),
+/// spatially funding the in-scatter glow (top/
+/// background up, corners/bottom down) instead of
+/// a global gain cut. Form remains own (r2/2).
 /// Applied to the whole main color (all factorial
 /// cells equally), so slot deltas shrink by the
 /// same factor and stay positive. CPU reference
 /// vignette_factor, GLSL single-sourced here.
-pub const VIGNETTE_STRENGTH: f32 = 0.18;
+pub const VIGNETTE_STRENGTH: f32 = 0.25;
 /// Motion-vector export: the welcome GBuffer 6th
 /// MRT attachment (loc5, RGBA16F): rg = screen
 /// velocity px/frame (current fragment minus
@@ -784,6 +789,104 @@ pub fn area_light_attenuation(
         / (dist2.max(0.30) + area.max(0.0) * AREA_LIGHT_SATURATION)
 }
 
+/// Fog in-scatter glow (this round): combine fog
+/// was extinction-only -- covered pixels blended
+/// toward the flat Extract background and miss
+/// pixels were exactly that flat colour, so the
+/// teal-left / warm-right softbox halo bob traced
+/// shows through the exp2 fog was absent (top
+/// background bob [64.8,92.3,86.2] left /
+/// [74.2,65.1,53.2] right vs flat [55,64,68]
+/// deferred, nonbg12 0.561 vs bob 0.912).
+/// Single-scatter march along the view ray:
+/// FOG_GLOW_STEPS midpoint samples over
+/// [0, depth_z / dir.z] (miss rays run to
+/// FOG_GLOW_MISS_DEPTH, past the softboxes),
+/// each sample gathers the same area lights with
+/// the same area_light_attenuation as combine
+/// diffuse, Henyey-Greenstein phase
+/// (g = FOG_GLOW_PHASE_G, forward lobe toward
+/// the softboxes; the 4pi phase normalisation is
+/// absorbed in FOG_GLOW_STRENGTH, the measured
+/// calibration), weight sigma * exp(-sigma t) dt
+/// at the Extract fog sigma. sigma <= 0 or
+/// depth <= 0 is exactly 0 (no fog, no glow);
+/// behind-rect lights contribute exactly 0 via
+/// the emission cosine. Foreground floor rays
+/// (short segment, fill light behind the camera,
+/// back-scatter phase) gather ~nothing, so the
+/// glow lands top/background, not on the already
+/// overbright bottom bands. CPU reference, GLSL
+/// single-sourced from these constants. Own form,
+/// no upstream text; volumetric shadow / multiple
+/// scattering remain residual.
+pub const FOG_GLOW_STRENGTH: f32 = 0.006;
+pub const FOG_GLOW_PHASE_G: f32 = 0.8;
+pub const FOG_GLOW_STEPS: usize = 8;
+pub const FOG_GLOW_MISS_DEPTH: f32 = 9.0;
+pub fn fog_glow_pixel(
+    ray_dir: [f32; 3],
+    depth_z: f32,
+    sigma: f32,
+    light_pos: &[[f32; 3]; 3],
+    light_dir: &[[f32; 3]; 3],
+    light_color: &[[f32; 3]; 3],
+    light_intensity: &[f32; 3],
+    light_area: &[f32; 3],
+) -> [f32; 3] {
+    if sigma <= 0.0 || depth_z <= 0.0 {
+        return [0.0; 3];
+    }
+    let len = depth_z / ray_dir[2].max(0.05);
+    let dt = len / FOG_GLOW_STEPS as f32;
+    let g = FOG_GLOW_PHASE_G;
+    let mut glow = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < FOG_GLOW_STEPS {
+        let t = (i as f32 + 0.5) * dt;
+        let p = [ray_dir[0] * t, ray_dir[1] * t, ray_dir[2] * t];
+        let w = sigma * (-sigma * t).exp() * dt;
+        let mut li = 0usize;
+        while li < 3 {
+            let to_l = [
+                light_pos[li][0] - p[0],
+                light_pos[li][1] - p[1],
+                light_pos[li][2] - p[2],
+            ];
+            let dist2 = to_l[0] * to_l[0]
+                + to_l[1] * to_l[1]
+                + to_l[2] * to_l[2];
+            let inv = 1.0 / dist2.max(1e-8).sqrt();
+            let ldir = [to_l[0] * inv, to_l[1] * inv, to_l[2] * inv];
+            let emit = -(light_dir[li][0] * ldir[0]
+                + light_dir[li][1] * ldir[1]
+                + light_dir[li][2] * ldir[2]);
+            let atten = area_light_attenuation(
+                light_intensity[li],
+                dist2,
+                emit,
+                light_area[li],
+            );
+            let cos_phase = (ray_dir[0] * ldir[0]
+                + ray_dir[1] * ldir[1]
+                + ray_dir[2] * ldir[2])
+                .clamp(-1.0, 1.0);
+            let denom = 1.0 + g * g - 2.0 * g * cos_phase;
+            let phase = (1.0 - g * g) / (denom * denom.sqrt());
+            let k = FOG_GLOW_STRENGTH * w * atten * phase
+                / 3.14159265;
+            let mut c = 0usize;
+            while c < 3 {
+                glow[c] += light_color[li][c] * k;
+                c += 1;
+            }
+            li += 1;
+        }
+        i += 1;
+    }
+    glow
+}
+
 /// One-line slot status for frame reports.
 pub fn slot_status() -> &'static str {
     "composite slots reflection(binding1, planar mirrored-GLB \
@@ -795,9 +898,10 @@ pub fn slot_status() -> &'static str {
      gross-0.80*hemi/0.25, w=0.25) + \
      bloom(binding3, threshold+rolloff0.30 core-dominant 3-level \
      pyramid blur/mix layer, w=0.35) connected, \
-     composite_gain0.82 + vignette0.18 normalization, \
-     area-light emission-cosine + finite-rect saturation in \
-     combine, motion loc5 export (prev-cam + prev-model \
+     composite_gain0.82 + vignette0.25 normalization, \
+     area-light emission-cosine + finite-rect saturation + \
+     fog in-scatter glow march (8-step single-scatter, \
+     HG g0.8) in combine, motion loc5 export (prev-cam + prev-model \
      clip-yaw object motion, px/frame, a=2 object-moving) \
      consumed by motion-blur gather (9-tap trailing shutter \
      over all), diffuse (1-F) Fresnel energy split in \
