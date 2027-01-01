@@ -617,3 +617,55 @@ BLOCKED、jitter 未做）；TAA/motion-blur 消费端
 同前登记。SwiftShader 是 CPU Vulkan，真 GPU
 帧率未验；帧只进 build/，不进 preview/台账，
 bob traced 唯一验收。
+
+## Motion-blur 消费端真执行（线 7，2027-01-01 实测）
+
+残余清单挑项：motion 出口消费端（此前出口已通、
+TAA/motion-blur 消费未接）。本轮真接 motion-blur
+gather：新语义模块 `motion_blur.rt`（CPU 参考
+`motion_blur_pixel`）+ GPU pass `gpu_motion_blur.rt`
+（GLSL 由同一常量生成），fullscreen 采样 factorial
+all 主色（binding 0）+ loc5 motion（binding 1），
+9 tap 均匀 trailing shutter（t=i/8，sample=p−t·v，
+曝光区间止于帧时刻，半帧平均滞后为登记约定），
+权重和 1 能量守恒，速度长 clamp 32px，背景
+（a=0）精确 identity（rg 垃圾也不 gather），写
+独立附件 image 29，主色/factorial 不动。composite
+mains 改 sampled + final layout shader-readable 供
+采样（颜色值不变，见下零回归）。取整两边统一
+floor(coord+0.5)：首测 round() 半值语义 CPU/GPU
+不一致，11px 在精确 .5 采样坐标单 texel 翻转
+（diff_max 0.269@(560,245) 亮边），统一后
+diff_gt0.01=0。gpu_welcome 达行数上限，Res 资源
+表语义拆到 `gpu_welcome_res.rt`（无语义变化）。
+GPL 一行不抄。
+
+实测（SwiftShader 软件 Vulkan，device type=cpu，
+非真 GPU，854×480）：covered 330521，CPU/GPU
+diff_mean **0.000068** / diff_max 0.001953@(201,21)
+（RGBA16F 量化量级），covered_delta_mean 0.028480、
+changed>0.01 共 67222px（streak 真实，死/identity
+pass 过不了门），bg_delta_max **0.000000**（背景
+精确 identity），wrong-sign 探针 mean 0.051487
+（正确符号 diff 的约 760×，符号真消费），mean_g
+main 0.225426 → blur 0.224108（能量近守恒，差为
+边缘 clamp/覆盖外采样）。颜色零回归：factorial
+与上节逐项一致（byte none 71.76 / planar +3.38 /
+env +1.98 / bloom +1.38 / all 77.86，线性
++0.0071/+0.0007/+0.0223，三槽双口径全 >0；all vs
+bob traced 76.58 过冲 +1.7% 不变）。selftest
+57→58（平场不变/冲激 trailing streak 已知点/
+wrong-sign 侧零/背景垃圾速度 identity/速度
+clamp）；320×180 CPU exec 同轮绿。负向探针：未知
+槽 ssao exit 1、坏 ICD exit 3 BLOCKED 无假帧。
+证据 `build/eevee-deferred-welcome-motion-blur.ppm`
+只进 build/，bob traced 唯一验收。
+
+残余（loud/简化登记）：plain per-pixel gather（无
+tile/neighbourhood velocity max、无 disocclusion
+深度拒绝，a=2 标记未消费于拒绝逻辑）；TAA/jitter
+仍未接；corner 色差/nonbg、GGX 镜面能量衰减、
+外部 envAtlas 资产、firefly-Karis/anamorphic
+bloom 同前登记。SwiftShader 是 CPU Vulkan，真
+GPU 帧率未验；帧只进 build/，不进 preview/台账，
+bob traced 唯一验收。

@@ -1,0 +1,198 @@
+// Motion-blur consumer pass (eevee branch line 7):
+// first true consumer of the GBuffer loc5 motion
+// export. Fullscreen gather over the composite main
+// color (binding 0, factorial "all") along the
+// motion attachment velocity (binding 1), trailing
+// shutter, constants single-sourced from
+// hb_eevee_deferred::motion_blur (CPU reference
+// motion_blur_pixel, identical tap order/rounding/
+// clamp). Writes its own attachment; the main color
+// and factorial cells are untouched (colour zero
+// regression). Readback is compared per pixel
+// against the CPU reference plus negative probes:
+// identity/dead pass (covered delta must be real),
+// background must stay exact identity, wrong-sign
+// velocity CPU gather must disagree far more than
+// the correct-sign one. SwiftShader software Vulkan
+// (CPU), not a real GPU; evidence PPM build/ only,
+// bob traced sole acceptance. Own GLSL, no upstream
+// (GPL) text.
+
+use hb_eevee_deferred::{exec, motion_blur};
+
+use crate::gpu_shaders::{WELCOME_H, WELCOME_W};
+
+/// Motion-blur fragment GLSL generated from the
+/// motion_blur constants (taps unrolled).
+pub fn motion_blur_src() -> String {
+    let mut taps = String::new();
+    let mut i = 0usize;
+    while i < motion_blur::MOTION_BLUR_TAPS {
+        let t = i as f32 / (motion_blur::MOTION_BLUR_TAPS - 1) as f32;
+        taps.push_str(&format!(
+            "acc += texelFetch(mainTex, clamp(ivec2(floor(vec2(p) \
+             - {:.6} * vel + 0.5)), ivec2(0, 0), last), 0).rgb;\n",
+            t
+        ));
+        i += 1;
+    }
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D mainTex;\n\
+         layout(set = 0, binding = 1) uniform sampler2D motionTex;\n\
+         layout(location = 0) out vec4 oBlur;\n\
+         void main() {{\n\
+         ivec2 p = ivec2(gl_FragCoord.xy);\n\
+         ivec2 last = textureSize(mainTex, 0) - ivec2(1, 1);\n\
+         vec4 m = texelFetch(motionTex, p, 0);\n\
+         vec2 vel = vec2(0.0, 0.0);\n\
+         if (m.a > 0.5) {{ vel = m.rg; }}\n\
+         float len2 = dot(vel, vel);\n\
+         if (len2 > {max2}) {{\n\
+         vel = vel * ({maxpx} / sqrt(len2));\n\
+         }}\n\
+         vec3 acc = vec3(0.0, 0.0, 0.0);\n\
+         {taps}\
+         oBlur = vec4(acc * {inv}, 1.0);\n\
+         }}\n",
+        max2 = format!(
+            "{:.6}",
+            motion_blur::MOTION_BLUR_MAX_PX
+                * motion_blur::MOTION_BLUR_MAX_PX
+        ),
+        maxpx = format!("{:.6}", motion_blur::MOTION_BLUR_MAX_PX),
+        taps = taps,
+        inv = format!(
+            "{:.8}",
+            1.0 / motion_blur::MOTION_BLUR_TAPS as f32
+        ),
+    )
+}
+
+/// Verify the motion-blur readback against the CPU
+/// reference over the same main-color + motion
+/// readbacks. Returns the report line; Err with the
+/// measured numbers when a gate trips.
+pub fn check_motion_blur(
+    out_dir: &str,
+    gpu_main: &Vec<[f32; 4]>,
+    gpu_motion: &Vec<[f32; 4]>,
+    gpu_blur: &Vec<[f32; 4]>,
+) -> Result<String, String> {
+    let (w, h) = (WELCOME_W as usize, WELCOME_H as usize);
+    // Wrong-sign probe motion (velocity negated).
+    let mut neg_motion: Vec<[f32; 4]> = Vec::new();
+    for m in gpu_motion {
+        neg_motion.push([-m[0], -m[1], m[2], m[3]]);
+    }
+    let mut covered = 0usize;
+    let mut diff_sum = 0.0f32;
+    let mut diff_max = 0.0f32;
+    let mut diff_at = (0usize, 0usize);
+    let mut wrong_sum = 0.0f32;
+    let mut delta_sum = 0.0f32;
+    let mut changed = 0usize;
+    let mut diff_gt = 0usize;
+    let mut bg_delta_max = 0.0f32;
+    let mut mean_main = 0.0f32;
+    let mut mean_blur = 0.0f32;
+    let mut img: Vec<[f32; 3]> = Vec::new();
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let idx = y * w + x;
+            let expect = motion_blur::motion_blur_pixel(
+                gpu_main, gpu_motion, x, y, w, h,
+            );
+            let wrong = motion_blur::motion_blur_pixel(
+                gpu_main, &neg_motion, x, y, w, h,
+            );
+            let got = gpu_blur[idx];
+            let mut d = 0.0f32;
+            let mut wd = 0.0f32;
+            let mut delta = 0.0f32;
+            let mut c = 0usize;
+            while c < 3 {
+                d = d.max((got[c] - expect[c]).abs());
+                wd = wd.max((got[c] - wrong[c]).abs());
+                delta = delta.max((got[c] - gpu_main[idx][c]).abs());
+                c += 1;
+            }
+            if gpu_motion[idx][3] > 0.5 {
+                covered += 1;
+                diff_sum += d;
+                if d > diff_max {
+                    diff_max = d;
+                    diff_at = (x, y);
+                }
+                wrong_sum += wd;
+                delta_sum += delta;
+                if delta > 0.01 {
+                    changed += 1;
+                }
+                if d > 0.01 {
+                    diff_gt += 1;
+                }
+            } else {
+                bg_delta_max = bg_delta_max.max(delta);
+            }
+            mean_main += gpu_main[idx][1];
+            mean_blur += got[1];
+            img.push([got[0], got[1], got[2]]);
+            x += 1;
+        }
+        y += 1;
+    }
+    let cov = covered.max(1) as f32;
+    let npix = (w * h) as f32;
+    let diff_mean = diff_sum / cov;
+    let wrong_mean = wrong_sum / cov;
+    let delta_mean = delta_sum / cov;
+    let path = format!(
+        "{}/eevee-deferred-welcome-motion-blur.ppm",
+        out_dir
+    );
+    std::fs::write(
+        path.as_str(),
+        exec::ppm_bytes(&img, w, h, true).as_slice(),
+    )
+    .map_err(|_| format!("write {} failed", path))?;
+    let report = format!(
+        "motion-blur consumer (loc5 velocity gather, {} taps \
+         trailing shutter, clamp {:.0}px, over factorial all): \
+         covered={} cpu/gpu diff_mean={:.6} \
+         diff_max={:.6}@({},{}) \
+         wrong_sign_probe_mean={:.6} covered_delta_mean={:.6} \
+         changed_gt0.01={} diff_gt0.01={} bg_delta_max={:.6} \
+         mean_g main={:.6} blur={:.6}; evidence {}",
+        motion_blur::MOTION_BLUR_TAPS,
+        motion_blur::MOTION_BLUR_MAX_PX,
+        covered,
+        diff_mean,
+        diff_max,
+        diff_at.0,
+        diff_at.1,
+        wrong_mean,
+        delta_mean,
+        changed,
+        diff_gt,
+        bg_delta_max,
+        mean_main / npix,
+        mean_blur / npix,
+        path,
+    );
+    // Gates: CPU/GPU agreement at RGBA16F quantization
+    // scale; streak must be real (dead/identity pass
+    // fails delta+changed); background exact identity;
+    // sign must be the exported one.
+    if diff_mean > 0.001
+        || diff_max > 0.01
+        || delta_mean < 0.002
+        || changed < 1000
+        || bg_delta_max > 0.001
+        || wrong_mean < diff_mean * 5.0 + 0.002
+    {
+        return Err(format!("motion-blur gate tripped: {}", report));
+    }
+    Ok(report)
+}
