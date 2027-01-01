@@ -14,10 +14,20 @@
 - 语义抄入：**0**（本线口径；他线 crate 进度各自台账，不在此代报）。
   登记 ≠ 抄入，抄入 ≠ 执行完成。未抄 0 ≠ 抄完。
 - 执行面（单独计数，不与抄入混算）：本线 variant 选择真执行 +
-  自有 GLSL lit fragment 发射 + 仓内 hb_pc_spirv 严格门 3/3 +
-  SwiftShader vkCreateShaderModule 3/3 与 pipeline link 3/3
-  （见「执行面」节）。Eevee pass 真跑仍为 **0**：无帧、无预览、
-  不进相似度/verify 台账；bob traced 仍是唯一验收真相。
+  自有 GLSL lit fragment 发射 + 仓内 hb_pc_spirv 严格门 7/7 +
+  SwiftShader vkCreateShaderModule 7/7 与 pipeline link 7/7
+  （3 回归 + 4 welcome 新增，welcome lit 复用 base；见
+  「执行面」「场景接线」节）。Eevee pass 真跑仍为 **0**：
+  无帧、无预览、不进相似度/verify 台账；bob traced 仍是
+  唯一验收真相。
+- 场景接线口径（语义面 vs 执行面分开）：welcome 场景需求
+  已登记为可执行需求表（9 材质 + world → 5 个 distinct
+  variant key，语义映射见「场景接线」节），5/5 variant
+  形状真 lowering + SwiftShader pipeline link（执行面）。
+  这**不等于** welcome 已接通 Eevee：材质值未绑定、双
+  spot 光/阴影/envAtlas IBL/exp2 fog 未进发射、backdrop
+  cull FRONT 与 vertexColorGamma 未表示、无场景帧产出。
+  未接通不报完成，welcome 验收仍只认 bob traced。
 - 不给完成率百分比；各线独立计数，不跨线求和冒充进度。
 - `eevee_lut.cc` 一文件 55554 行（LTC/sheen 等数据表），
   占总行数 48%；剔除它后 60170 行。
@@ -206,35 +216,48 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
   fragment（单方向光 Blinn-Phong，非上游文本、非 surf body
   宣称），仅 forward pass（含 world geometry）；deferred/
   depth/shadow/capture/volume 等非 lit pass loud
-  UnsupportedPass。emission/transparent closure 位真改变
-  发射接口（uniform 7→9）与 body，key 随之移动；同 options
-  同字节（确定性自测）。
+  UnsupportedPass。已实现 closure 位：diffuse/glossy lit、
+  emission、transparent、coat（第二白色高光瓣，
+  coatWeight/coatRoughness uniform）、emission-only unlit
+  （无 diffuse/glossy 时扁平 emissionColor、inputs=0）；
+  FEATURE_VERTEX_COLOR 加 vColor 输入（location 2）调制
+  diffuse。其余 closure/feature 位（subsurface/refract/
+  holdout/displacement 等）loud UnsupportedClosure/
+  UnsupportedFeature，不再静默丢项。emission/transparent
+  真改变发射接口（uniform 7→9）与 body，key 随之移动；
+  同 options 同字节（确定性自测），welcome 扩面未改
+  base/rich/world-diffuse 发射字节（word pin 不变实测）。
 - **hb_pc_spirv 严格门（仓内真接线，2027-01-01 本轮）**：
   tools/build.ml 给 hb_eevee_shader 加 hb_pc_spirv 依赖，
   `emit::lower_lit_fragment` 仓内真跑
   `lower_glsl_subset(Fragment)` + `validate_module` + 接口
   交叉核对（inputs/outputs/auto_locations/uniform_blocks/
   samplers/entry point 与发射形状对不上 loud
-  LoweringFailed），3/3 通过——forward-mesh-base
+  LoweringFailed），7/7 通过——回归 3：forward-mesh-base
   706 words/157 instr、forward-mesh-emission+transparent
   769 words/169 instr、forward-world 706 words/157 instr；
-  inputs=2/outputs=1/auto_locations=0/uniform_blocks=1
-  （loose uniforms 合成 std140 块）/samplers=0，与此前
-  仓外 harness 数一致。word/instr 数 pin 在 emit selftest，
-  lowering 漂移即 loud 失败待台账重数。
+  welcome 新增 4：unlit 164/40（in 0/uniform 1）、
+  body-coat-vcolor 874/192（in 3/uniform 9）、
+  logo-emission 737/163（in 2/uniform 8）、
+  world-background 164/40（in 0/uniform 1，key 与 unlit
+  不同、body 形状同）。outputs=1/auto_locations=0/
+  uniform_blocks=1（loose uniforms 合成 std140 块）/
+  samplers=0 全量成立。word/instr 数 pin 在 emit +
+  welcome selftest，lowering 漂移即 loud 失败待台账重数。
 - **SwiftShader GPU 加载（probe.ml 实测）**：
   `ocaml -I tools crates/hb_eevee_shader/probe.ml` 编译
   standalone probe（`--unproved` + 预编译 std `.rti`，
-  hb_pc_spirv 真依赖 spec）→ selftest → 三 variant +
-  自有 vertex companion（173 words/43 instr，喂
-  vNormal/vWorldPos）lower 写 `build/eevee-shader-gpu/*.spv`
+  hb_pc_spirv 真依赖 spec）→ selftest → 七 variant +
+  自有 vertex companion（206 words/51 instr，喂
+  vNormal/vWorldPos/vColor）lower 写
+  `build/eevee-shader-gpu/*.spv`
   → 生成 C harness（build/ 内，生产 Vulkan extern 仍只在
   hb_gpu）cc 链 libvulkan、VK_ICD_FILENAMES 钉
   `/opt/meta-chromium/vk_swiftshader_icd.json` 实跑：
-  vkCreateShaderModule vertex + 3 fragment 全 -> 0，
+  vkCreateShaderModule vertex + 7 fragment 全 -> 0，
   vkCreateGraphicsPipelines（descriptor set 0 binding 0
-  uniform buffer/fragment stage + vertex 输入 vec3×2）
-  3/3 -> 0。负向探针：损坏 fragment（未知 opcode）在
+  uniform buffer/fragment stage + vertex 输入 vec3×3）
+  7/7 -> 0。负向探针：损坏 fragment（未知 opcode）在
   module 创建阶段被驱动懒接受（-> 0，如实登记），
   pipeline 创建阶段被拒（子进程信号 11，驱动对非法
   SPIR-V 崩溃计拒绝，同 hb_pc_spirv probe 先例）。
@@ -243,22 +266,47 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
   BSL 前端仍缺失（blocked #2），GPU pass 执行未接
   （blocked #3），body 仍 134/134 loud blocked
   （blocked #1），无帧、无预览，bob traced 唯一验收。
-- selftest 31 checks（registry 11 + variant 11 + emit 9，
-  emit 新增真 lowering/确定性/负向探针），`--unproved` +
-  预编译 std `.rti` 实跑通过；hb_cli 全量构建
-  （`ocaml tools/build.ml hb_cli build/eevee-shader-gpu-hb_cli`）
-  + `selftest` 全绿实测（hb_eevee_shader: 31；该次构建含
-  他线未提交工作树文件，他线计数不代报）。
+- selftest 35 checks（registry 11 + variant 11 + emit 9 +
+  welcome 4），`--unproved` + 预编译 std `.rti` 实跑通过
+  （probe.ml 本轮实测）。hb_cli 全量 selftest 本轮未复测
+  （上轮 31 时全绿，协调者复测口径不变）。
+
+## 场景接线：welcome 对照（2027-01-01 本轮）
+
+需求来源实测：`examples/playcanvas_welcome/main.rt` 物化
+的 9 个 StandardMaterial + world 背景。语义面登记为
+可执行需求表 `crates/hb_eevee_shader/src/welcome.rt`
+（10 行 → 5 个 distinct variant key，slug/key 分区自测
+钉死）；执行面为 5/5 形状真 lowering + SwiftShader
+pipeline link（welcome lit = base，新增 4 见执行面节）。
+语义映射 ≠ 场景接通，下表「未表示/残余」逐行如实。
+
+| welcome 行 | 形状 | variant slug | 未表示/残余 |
+|---|---|---|---|
+| floor/pupil/cheek | diffuse+gloss, metalness 0 | lit | planar 反射（floor）/envAtlas IBL 未进发射 |
+| body | diffuse+gloss+clearCoat 0.6/gloss 0.9+顶点色 | body-coat-vcolor | vertexColorGamma 无槽位 loud（hb_pc_material 同口径），vColor gamma 未处理 |
+| logo | diffuse+gloss+emissive×8 | logo-emission | intensity 值侧预乘进 emissionColor，非 variant |
+| sparkle/glow_l/glow_r | useLighting=false+emissive（glow×3） | unlit | 同上预乘 |
+| backdrop | useLighting=false, cull FRONT, 无 emissive | unlit（形状） | 值来源不同（上游扁平 diffuse vs emissionColor uniform）；cull FRONT 是 pipeline state 未表示；host 以背景+fog 补偿，无 Eevee backdrop pass |
+| world | 背景色+skyboxIntensity 0.25+envAtlas+exp2 fog 0.035 | world-background | envAtlas IBL 采样、exp2 fog 未进发射（仅 ambientColor uniform 面） |
+
+场景级未接通（不报完成）：材质值未绑定到 uniform、
+双 spot 光 + PCF 阴影未进发射（emit 单方向光无阴影项）、
+几何/相机/Extract 未接 Eevee pass、无 welcome 帧产出、
+与 bob traced 的对照图不存在。welcome 验收仍只认
+bob traced（preview/相似度口径不变），本节 5/5 只是
+variant 形状的 lowering/link 执行面计数。
 
 ## 本线落地（线8）
 
 - `crates/hb_eevee_shader/`：Rattle 登记 crate（lib +
   registry_surface 59 / registry_light 46 / registry_effects 29
-  + variant + emit + selftest + main/probe.ml GPU 加载探针）。
-  每行：name/domain/stage/lines/line。
-- selftest 31 checks（census 总数/stage 拆/线拆/唯一性/
+  + variant + emit + welcome + selftest + main/probe.ml
+  GPU 加载探针）。每行：name/domain/stage/lines/line。
+- selftest 35 checks（census 总数/stage 拆/线拆/唯一性/
   lookup 精确匹配/body 全量 loud blocked 负向探针 +
-  variant 全枚举/emit 真 lowering 与负向探针），
+  variant 全枚举/emit 真 lowering 与负向探针/welcome
+  需求表 10 行→5 key 全行 lowering），
   `--unproved` + 预编译 std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 

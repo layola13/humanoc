@@ -22,9 +22,16 @@
 //     stand-in, so they fail by name.
 //   - one directional light, Blinn-Phong specular,
 //     no shadows/probes/textures/closure evaluation.
-//     Closure bits beyond diffuse/glossy/emission/
-//     transparent do not add terms yet; emission and
-//     transparent really change the emitted interface.
+//     Implemented closure bits: diffuse/glossy lit,
+//     emission, transparent, coat (second specular
+//     lobe), and emission-only unlit (no diffuse/
+//     glossy: flat emissionColor, the welcome
+//     sparkle/glow/backdrop/world-background shape).
+//     FEATURE_VERTEX_COLOR widens the interface with
+//     a vColor input modulating diffuse (welcome
+//     body). Every other closure/feature bit is loud
+//     UnsupportedClosure/UnsupportedFeature, never
+//     silently dropped from the emitted terms.
 //
 // Lowering is wired in-crate: tools/build.ml gives
 // this crate the hb_pc_spirv dependency, and
@@ -42,8 +49,17 @@
 
 use crate::variant::{
     select_variant, ShaderOptions, VariantError,
-    CLOSURE_EMISSION, CLOSURE_TRANSPARENT, PASS_FORWARD,
+    CLOSURE_COAT, CLOSURE_DIFFUSE, CLOSURE_EMISSION,
+    CLOSURE_GLOSSY, CLOSURE_TRANSPARENT,
+    FEATURE_VERTEX_COLOR, PASS_FORWARD,
 };
+
+// Closure bits this emission really implements.
+const CLOSURE_IMPLEMENTED: u32 = CLOSURE_DIFFUSE
+    | CLOSURE_GLOSSY
+    | CLOSURE_EMISSION
+    | CLOSURE_TRANSPARENT
+    | CLOSURE_COAT;
 
 #[derive(Drop, Clone, Debug, PartialEq)]
 pub enum EmitError {
@@ -53,6 +69,16 @@ pub enum EmitError {
     // Selected fine, but this pass has no lit-fragment
     // emission in the current subset. Carries the pass.
     UnsupportedPass(u8),
+    // Closure bits with no emitted term in this subset
+    // (subsurface/refract/holdout/...), or a lit-only
+    // bit (coat/transparent) without diffuse/glossy.
+    // Carries the full closure mask; loud, never a
+    // silently term-dropped fragment.
+    UnsupportedClosure(u32),
+    // Feature bits with no emitted shape here
+    // (displacement/thickness/transparent-shadow, or
+    // vertex colour on the unlit emission-only shape).
+    UnsupportedFeature(u32),
     // hb_pc_spirv lowering / structural validation /
     // interface cross-check failed on the emitted text.
     // Carries the lowering error message verbatim; loud,
@@ -67,6 +93,14 @@ impl EmitError {
             EmitError::UnsupportedPass(_) => {
                 "lit fragment emission is forward-pass \
                  only in this subset"
+            }
+            EmitError::UnsupportedClosure(_) => {
+                "closure bits have no emitted term in \
+                 this subset (loud, not dropped)"
+            }
+            EmitError::UnsupportedFeature(_) => {
+                "feature bits have no emitted shape in \
+                 this subset (loud, not dropped)"
             }
             EmitError::LoweringFailed(_) => {
                 "hb_pc_spirv lowering/validation failed \
@@ -104,9 +138,38 @@ pub fn emit_lit_fragment(
     if options.pass != PASS_FORWARD {
         return Err(EmitError::UnsupportedPass(options.pass));
     }
+    if options.closure_mask & !CLOSURE_IMPLEMENTED != 0 {
+        return Err(EmitError::UnsupportedClosure(
+            options.closure_mask,
+        ));
+    }
+    if options.features & !FEATURE_VERTEX_COLOR != 0 {
+        return Err(EmitError::UnsupportedFeature(
+            options.features,
+        ));
+    }
     let emission = options.closure_mask & CLOSURE_EMISSION != 0;
     let transparent =
         options.closure_mask & CLOSURE_TRANSPARENT != 0;
+    let coat = options.closure_mask & CLOSURE_COAT != 0;
+    let lit = options.closure_mask
+        & (CLOSURE_DIFFUSE | CLOSURE_GLOSSY)
+        != 0;
+    let vertex_color =
+        options.features & FEATURE_VERTEX_COLOR != 0;
+    // Unlit shape is emission-only exactly; coat and
+    // transparent are lit-only terms, and a mask with
+    // no lit and no emission term has nothing to emit.
+    if !lit && options.closure_mask != CLOSURE_EMISSION {
+        return Err(EmitError::UnsupportedClosure(
+            options.closure_mask,
+        ));
+    }
+    if !lit && vertex_color {
+        return Err(EmitError::UnsupportedFeature(
+            options.features,
+        ));
+    }
 
     let mut s = String::new();
     s.push_str(
@@ -118,8 +181,37 @@ pub fn emit_lit_fragment(
             .as_str(),
     );
     s.push_str("#version 450\n");
+    if !lit {
+        // Unlit emission-only: flat emissionColor (the
+        // caller premultiplies intensity into it, e.g.
+        // welcome logo/glow emissiveIntensity), no
+        // lighting inputs at all.
+        s.push_str(
+            "layout(location = 0) out vec4 fragColor;\n",
+        );
+        s.push_str("uniform vec3 emissionColor;\n");
+        s.push_str("void main() {\n");
+        s.push_str(
+            "    fragColor = vec4(emissionColor, 1.0);\n",
+        );
+        s.push_str("}\n");
+        return Ok(EmittedFragment {
+            key: selected.key,
+            source: s,
+            uniforms: 1,
+            inputs: 0,
+            outputs: 1,
+        });
+    }
     s.push_str("layout(location = 0) in vec3 vNormal;\n");
     s.push_str("layout(location = 1) in vec3 vWorldPos;\n");
+    let mut inputs = 2usize;
+    if vertex_color {
+        s.push_str(
+            "layout(location = 2) in vec3 vColor;\n",
+        );
+        inputs += 1;
+    }
     s.push_str("layout(location = 0) out vec4 fragColor;\n");
     s.push_str("uniform vec3 baseColor;\n");
     s.push_str("uniform vec3 lightDir;\n");
@@ -137,7 +229,23 @@ pub fn emit_lit_fragment(
         s.push_str("uniform float opacity;\n");
         uniforms += 1;
     }
+    if coat {
+        s.push_str("uniform float coatWeight;\n");
+        s.push_str("uniform float coatRoughness;\n");
+        uniforms += 2;
+    }
     s.push_str("void main() {\n");
+    // albedo line only when vertex colour widens the
+    // shape, so the pre-welcome variants keep their
+    // exact emitted bytes (and pinned word counts).
+    let albedo = if vertex_color {
+        s.push_str(
+            "    vec3 albedo = baseColor * vColor;\n",
+        );
+        "albedo"
+    } else {
+        "baseColor"
+    };
     s.push_str("    vec3 n = normalize(vNormal);\n");
     s.push_str("    vec3 l = normalize(lightDir);\n");
     s.push_str(
@@ -152,19 +260,38 @@ pub fn emit_lit_fragment(
     );
     s.push_str("    float spec = pow(ndh, shininess);\n");
     s.push_str(
-        "    vec3 diffuse = baseColor * (1.0 - metallic);\n",
+        format!("    vec3 diffuse = {} * (1.0 - metallic);\n", albedo).as_str(),
     );
     s.push_str(
-        "    vec3 specColor = mix(vec3(0.04), baseColor, \
-         metallic);\n",
+        format!("    vec3 specColor = mix(vec3(0.04), {}, \
+         metallic);\n", albedo).as_str(),
     );
+    if coat {
+        // Coat: second white specular lobe over the
+        // base, own roughness, weighted (welcome body
+        // clearCoat/clearCoatGloss shape).
+        s.push_str(
+            "    float coatShininess = mix(256.0, 16.0, \
+             clamp(coatRoughness, 0.0, 1.0));\n",
+        );
+        s.push_str(
+            "    float coatSpec = pow(ndh, \
+             coatShininess) * clamp(coatWeight, 0.0, \
+             1.0);\n",
+        );
+    }
     s.push_str(
-        "    vec3 color = ambientColor * baseColor\n",
+        format!("    vec3 color = ambientColor * {}\n", albedo).as_str(),
     );
     s.push_str("        + diffuse * lightColor * ndl\n");
     s.push_str(
         "        + specColor * lightColor * spec * ndl",
     );
+    if coat {
+        s.push_str(
+            "\n        + lightColor * coatSpec * ndl",
+        );
+    }
     if emission {
         s.push_str("\n        + emissionColor");
     }
@@ -183,7 +310,7 @@ pub fn emit_lit_fragment(
         key: selected.key,
         source: s,
         uniforms,
-        inputs: 2,
+        inputs,
         outputs: 1,
     })
 }
@@ -265,9 +392,9 @@ pub fn lower_lit_fragment(
 // ---- selftest ----
 
 use crate::variant::{
-    CLOSURE_DIFFUSE, CLOSURE_GLOSSY, GEOM_MESH, GEOM_VOLUME,
-    GEOM_WORLD, PASS_DEFERRED, PASS_PREPASS_OVERLAP,
-    PASS_SHADOW, PASS_VOLUME_MATERIAL,
+    GEOM_MESH, GEOM_VOLUME, GEOM_WORLD, PASS_DEFERRED,
+    PASS_PREPASS_OVERLAP, PASS_SHADOW,
+    PASS_VOLUME_MATERIAL,
 };
 
 fn contains(haystack: &str, needle: &str) -> bool {

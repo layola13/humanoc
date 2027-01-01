@@ -7,9 +7,11 @@
       gives hb_cli -- and run its selftest (variant
       selection + own GLSL emit + in-crate lowering
       strict gate).
-   2. Lower the three forward lit variants in-crate and
-      write their SPIR-V words to build/eevee-shader-gpu/
-      (gitignored; generated .spv never enters the tree).
+   2. Lower the forward lit variants in-crate (3
+      regression + 4 welcome-scene; welcome lit reuses
+      base) and write their SPIR-V words to
+      build/eevee-shader-gpu/ (gitignored; generated
+      .spv never enters the tree).
    3. SwiftShader loadability: generate a minimal Vulkan
       C harness into build/eevee-shader-gpu/ (same shape
       as crates/hb_pc_spirv/probe.ml: OCaml driving the
@@ -17,7 +19,7 @@
       Vulkan externs stay in hb_gpu per AGENTS.md),
       compile with cc against libvulkan.so.1, run with
       VK_ICD_FILENAMES pinned to the SwiftShader ICD.
-      vkCreateShaderModule must accept all three lowered
+      vkCreateShaderModule must accept all seven lowered
       fragment modules (plus the own vertex companion),
       vkCreateGraphicsPipelines must link each fragment
       against that vertex + a descriptor layout carrying
@@ -223,8 +225,9 @@ int main(int argc, char** argv) {
 
     /* Pipeline link: descriptor set 0 binding 0 uniform
        buffer (fragment stage) for the synthesized loose-
-       uniform block; vertex inputs aPos/aNormal vec3 at
-       locations 0/1 matching the own vertex companion. */
+       uniform block; vertex inputs aPos/aNormal/aColor
+       vec3 at locations 0/1/2 matching the own vertex
+       companion (aColor feeds the welcome body vColor). */
     struct DescBinding dbinding = {0, 6, 1, 16, NULL};
     struct DescLayoutCI dslci = {32, NULL, 0, 1, &dbinding};
     Handle dsl = NULL;
@@ -242,12 +245,13 @@ int main(int argc, char** argv) {
     Handle rp = NULL;
     r = vkCreateRenderPass(dev, &rpci, NULL, &rp);
     if (r != 0) { printf("FAIL render pass -> %d\n", r); return 1; }
-    struct VertexBinding vbinding = {0, 24, 0};
-    struct VertexAttr vattrs[2] = {
+    struct VertexBinding vbinding = {0, 36, 0};
+    struct VertexAttr vattrs[3] = {
         {0, 0, 106, 0},   /* R32G32B32_SFLOAT aPos */
         {1, 0, 106, 12},  /* R32G32B32_SFLOAT aNormal */
+        {2, 0, 106, 24},  /* R32G32B32_SFLOAT aColor */
     };
-    struct VertexInputCI vi = {19, NULL, 0, 1, &vbinding, 2, vattrs};
+    struct VertexInputCI vi = {19, NULL, 0, 1, &vbinding, 3, vattrs};
     struct InputAssemblyCI ia = {20, NULL, 0, 3, 0};
     struct Viewport vp = {0, 0, 64, 64, 0, 1};
     struct Rect2D sc = {0, 0, 64, 64};
@@ -331,6 +335,10 @@ let variants = [
   "eevee-shader-gpu-forward-mesh-base.frag.spv";
   "eevee-shader-gpu-forward-mesh-emission-transparent.frag.spv";
   "eevee-shader-gpu-forward-world.frag.spv";
+  "eevee-shader-gpu-welcome-unlit.frag.spv";
+  "eevee-shader-gpu-welcome-body-coat-vcolor.frag.spv";
+  "eevee-shader-gpu-welcome-logo-emission.frag.spv";
+  "eevee-shader-gpu-welcome-world-background.frag.spv";
 ]
 
 let () =
@@ -386,6 +394,6 @@ let () =
   if code <> 0 then exit code;
   print_endline
     "probe ok: hb_eevee_shader selftest (in-crate lowering strict \
-     gate) + SwiftShader vkCreateShaderModule 3/3 fragments \
-     (+vertex) + vkCreateGraphicsPipelines link 3/3 + \
+     gate) + SwiftShader vkCreateShaderModule 7/7 fragments \
+     (+vertex) + vkCreateGraphicsPipelines link 7/7 + \
      corrupted-module pipeline rejection"
