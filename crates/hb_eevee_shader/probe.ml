@@ -1,8 +1,6 @@
-(* hb_eevee_shader probe: rattle --unproved + std .rti
-   + selftest; SwiftShader (software Vulkan) harness:
-   module/link 7/7, corrupted rejection, welcome/
-   channel 5 bands, bloom. build/ only. Usage:
-   ocaml -I tools crates/hb_eevee_shader/probe.ml *)
+(* hb_eevee_shader probe: rattle --unproved + std .rti + selftest;
+   SwiftShader harness, build/ only.
+   Usage: ocaml -I tools crates/hb_eevee_shader/probe.ml *)
 #load "unix.cma";;
 #use "rattle_std.ml";;
 let getenv_or k d = try Sys.getenv k with Not_found -> d
@@ -161,9 +159,10 @@ static Handle new_cmd(void) {
     if (r != 0) { printf("FAIL cmd begin -> %d\n", r); exit(1); }
     return cmd;
 }
-/* Upload texture (mips>1: concatenated halving levels,
-   envAtlas GGX chain; HB_ENV_MAX_LOD=0 clamps lod to
-   level 0 for the mip-visibility negative probe). */
+static Handle tex_image_g[8]; static int tex_image_n_g;
+/* Upload texture (mips>1: halving levels; HB_ENV_MAX_LOD=0
+   clamps lod for the negative probe). Image handles kept
+   in tex_image_g for the shadowDepth second view. */
 static void make_texture(const char* path, uint32_t w, uint32_t h,
         uint32_t format, uint32_t aspect, int compare, int mips,
         Handle* out_view, Handle* out_sampler) {
@@ -213,6 +212,7 @@ static void make_texture(const char* path, uint32_t w, uint32_t h,
         0, 1.0f, compare ? 1u : 0u, 3, 0, maxlod, 0, 0};
     r = vkCreateSampler(dev_g, &sci, NULL, out_sampler);
     if (r != 0) { printf("FAIL sampler -> %d\n", r); exit(1); }
+    tex_image_g[tex_image_n_g++] = image;
     printf("texture %s %ux%u fmt %u mips %d maxlod %.1f sampled\n",
            path, w, h, format, mips, maxlod);
 }
@@ -351,9 +351,7 @@ static Handle make_module(Handle dev, const uint32_t* words, size_t nwords,
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    /* argv: vert, 7 frag, frame vert/frag/bin, ppm,
-       channel frag/bin, env/planar/shadow/brdf tex,
-       ppm, bloom frag/bin/ppm, lobe-lut tex (40). */
+    /* argv: 40 harness paths (frag/bin/tex/ppm). */
     if (argc != 40) { fprintf(stderr, "usage: harness ... 40 args\n"); return 2; }
     struct AppInfo app = {0, NULL, "eevee-shader-gpu", 1,
                           "hb_eevee_shader", 1, (1u << 22)};
@@ -447,9 +445,7 @@ int main(int argc, char** argv) {
         vkDestroyPipeline(dev, pipeline, NULL);
     }
 
-    /* Negative: corrupted fragment must not link; forked
-       child, error OR signal death = rejection (SwiftShader
-       may segfault on invalid SPIR-V), exit 0 = failure. */
+    /* Negative: corrupted fragment must not link (forked). */
     uint32_t* bad = malloc(first_frag_words * 4);
     memcpy(bad, first_frag, first_frag_words * 4);
     bad[5] = (2u << 16) | 9999u;
@@ -623,10 +619,7 @@ int main(int argc, char** argv) {
                    i, names[i], mean[i][0], mean[i][1], mean[i][2], lo, hi);
             if (hi == 0) { printf("FAIL frame band %d black\n", i); return 1; }
         }
-        /* Pixel verdicts: world band = background #263034
-           (38,48,52); unlit/logo emission saturates; body
-           (white+coat) brighter than floor (dark diffuse);
-           lit bands shade (not flat clear). */
+        /* Pixel verdicts: world = background, lit bands shade. */
         if (mean[4][0] < 35 || mean[4][0] > 41 || mean[4][1] < 45 ||
             mean[4][1] > 51 || mean[4][2] < 49 || mean[4][2] > 55) {
             printf("FAIL world band != background\n"); return 1;
@@ -647,28 +640,30 @@ int main(int argc, char** argv) {
         vkUnmapMemory(dev, rmem);
         printf("frame ppm -> %s (build/ only, not preview/ledger)\n",
                argv[20]);
-        /* Channel frame: floor 5 bands none/env/planar/
-           shadow/all; GGX-mip RGBA16F HDR envAtlas
-           (fmt 97 = R16G16B16A16_SFLOAT) + generated
-           planar/shadow at bindings 1..3, split-sum
-           BRDF LUT RGBA16F 64x64 at binding 4. */
+        /* Channel frame: floor 5 bands; envAtlas b1,
+           planar b2, shadow compare b3 + plain-depth
+           second view b6 (PCSS blocker), LUTs b4/b5. */
         queue_g = queue; cpool_g = cpool;
         Handle tex_view[5], tex_sampler[5];
-        make_texture(argv[31], 128, 128, 97, 1, 0, 5,
-                     &tex_view[0], &tex_sampler[0]);
-        make_texture(argv[32], 256, 256, 37, 1, 0, 1,
-                     &tex_view[1], &tex_sampler[1]);
-        make_texture(argv[33], 256, 256, 126, 2, 1, 1,
-                     &tex_view[2], &tex_sampler[2]);
-        make_texture(argv[34], 64, 64, 97, 1, 0, 1,
-                     &tex_view[3], &tex_sampler[3]);
-        make_texture(argv[39], 17, 9, 97, 1, 0, 1,
-                     &tex_view[4], &tex_sampler[4]); /* lobe b5 */
-        struct DescBinding cbind[6] = {
+        make_texture(argv[31], 128, 128, 97, 1, 0, 5, &tex_view[0], &tex_sampler[0]);
+        make_texture(argv[32], 256, 256, 37, 1, 0, 1, &tex_view[1], &tex_sampler[1]);
+        make_texture(argv[33], 256, 256, 126, 2, 1, 1, &tex_view[2], &tex_sampler[2]);
+        make_texture(argv[34], 64, 64, 97, 1, 0, 1, &tex_view[3], &tex_sampler[3]);
+        make_texture(argv[39], 17, 9, 97, 1, 0, 1, &tex_view[4], &tex_sampler[4]);
+        Handle shadow_depth_view = NULL, shadow_depth_sampler = NULL;
+        { struct ImageViewCI ivci = {15, NULL, 0, tex_image_g[2], 1, 126, {0,0,0,0}, 2, 0, 1, 0, 1};
+          r = vkCreateImageView(dev, &ivci, NULL, &shadow_depth_view);
+          if (r != 0) { printf("FAIL shadowDepth view -> %d\n", r); return 1; }
+          struct SamplerCI sci = {31, NULL, 0, 0, 0, 0, 2, 2, 2, 0, 0, 1.0f, 0, 3, 0, 0.0f, 0, 0};
+          r = vkCreateSampler(dev, &sci, NULL, &shadow_depth_sampler);
+          if (r != 0) { printf("FAIL shadowDepth sampler -> %d\n", r); return 1; }
+          printf("texture shadowDepth second view binding 6 sampled\n"); }
+        struct DescBinding cbind[7] = {
             {0, 6, 1, 16, NULL}, {1, 1, 1, 16, NULL},
             {2, 1, 1, 16, NULL}, {3, 1, 1, 16, NULL},
-            {4, 1, 1, 16, NULL}, {5, 1, 1, 16, NULL}};
-        struct DescLayoutCI cdslci = {32, NULL, 0, 6, cbind};
+            {4, 1, 1, 16, NULL}, {5, 1, 1, 16, NULL},
+            {6, 1, 1, 16, NULL}};
+        struct DescLayoutCI cdslci = {32, NULL, 0, 7, cbind};
         Handle cdsl = NULL;
         r = vkCreateDescriptorSetLayout(dev, &cdslci, NULL, &cdsl);
         if (r != 0) { printf("FAIL channel dsl -> %d\n", r); return 1; }
@@ -676,7 +671,7 @@ int main(int argc, char** argv) {
         Handle clayout = NULL;
         r = vkCreatePipelineLayout(dev, &clci, NULL, &clayout);
         if (r != 0) { printf("FAIL channel layout -> %d\n", r); return 1; }
-        struct DescPoolSize cpsizes[2] = {{6, 6}, {1, 30}};
+        struct DescPoolSize cpsizes[2] = {{6, 6}, {1, 42}};
         struct DescPoolCI cdpci = {33, NULL, 0, 6, 2, cpsizes};
         Handle cpool2 = NULL;
         r = vkCreateDescriptorPool(dev, &cdpci, NULL, &cpool2);
@@ -702,6 +697,9 @@ int main(int argc, char** argv) {
                     (uint32_t)(t + 1), 0, 1, 1, &dii, NULL, NULL};
                 vkUpdateDescriptorSets(dev, 1, &tw, 0, NULL);
             }
+            { struct DescImageInfo dii = {shadow_depth_sampler, shadow_depth_view, 5};
+              struct WriteDesc tw = {35, NULL, csets[i], 6, 0, 1, 1, &dii, NULL, NULL};
+              vkUpdateDescriptorSets(dev, 1, &tw, 0, NULL); }
         }
         Handle cpipes[5];
         pci.layout = clayout;

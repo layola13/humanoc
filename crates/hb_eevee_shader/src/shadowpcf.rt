@@ -15,13 +15,28 @@
 // against the old support-3 disc mae is still
 // 0.0390. The narrower support is the registered
 // trade; fully shadowed/lit factors stay 0 / 1.
+// PCSS: blocker search over the same depth image
+// read as plain depth (binding 6 shadowDepth,
+// non-compare view; compare taps stay binding 3),
+// penumbra = lightRadius * (zRecv - zBlocker) /
+// zBlocker in shadow uv, PCF spacing scaled by
+// penumbra / support clamped [0.5, 4] (contact
+// hardening: near-contact penumbra narrower than
+// the old fixed kernel, far wider). Oracle
+// (0.001-uv steps across the disc edge): partial
+// steps fixed PCF 16 at every receiver depth,
+// PCSS 8 / 39 / 43 at depth 0.32 / 0.45 / 0.70;
+// centre 0 and corner 1 exact at every depth.
 // Residuals loud: generated disc depth, NOT a
 // shadow atlas/tilemap/VSM or Extract-geometry
 // shadow pass; nearest comparison sampler (no
 // hardware linear compare filtering claimed);
-// fixed radius (no blocker-search/PCSS penumbra
-// scaling). SwiftShader software Vulkan, build/
-// only, bob traced sole acceptance.
+// blocker search window 5x5 at 3-texel spacing
+// (support 7.5 texels) can miss blockers for
+// penumbra wider than the window, light radius
+// is a bound constant not a scene light size.
+// SwiftShader software Vulkan, build/ only, bob
+// traced sole acceptance.
 
 pub const SHADOW_SIZE: usize = 256;
 pub const SHADOW_OCCLUDER_DEPTH: f32 = 0.30;
@@ -33,6 +48,13 @@ pub const PCF_SUPPORT_TEXELS: f32 = 2.5;
 // GLSL/CPU normaliser, so a fully lit receiver is
 // 1 within f32 rounding, fully shadowed exactly 0.
 pub const PCF_NORM: f32 = 1.000006;
+// PCSS bound values: light radius in shadow uv
+// (shadowParams.w), blocker-search tap spacing in
+// texels, PCF spacing scale clamp.
+pub const PCSS_LIGHT_RADIUS_UV: f32 = 0.05;
+pub const PCSS_SEARCH_TEXELS: f32 = 3.0;
+pub const PCSS_MIN_SCALE: f32 = 0.5;
+pub const PCSS_MAX_SCALE: f32 = 4.0;
 
 fn clamp01(x: f32) -> f32 {
     if x < 0.0 {
@@ -75,15 +97,30 @@ pub fn shadow_depth_bytes() -> Vec<u8> {
     out
 }
 
-// CPU PCF mirror of the GLSL taps in
-// crate::channels::prelude_glsl: nearest texel per
-// tap (the probe binds a nearest comparison
-// sampler), compare receiver depth-bias <= stored
-// depth, disc-marginal weighted.
-pub fn pcf_cpu(
+// Nearest texel centre of a tap uv, clamp to edge
+// (the probe binds nearest samplers both views).
+fn nearest_centre(tap: [f32; 2]) -> [f32; 2] {
+    let tx = clamp01(tap[0]);
+    let ty = clamp01(tap[1]);
+    [
+        ((tx * SHADOW_SIZE as f32) as usize)
+            .min(SHADOW_SIZE - 1) as f32
+            / SHADOW_SIZE as f32
+            + 0.5 / SHADOW_SIZE as f32,
+        ((ty * SHADOW_SIZE as f32) as usize)
+            .min(SHADOW_SIZE - 1) as f32
+            / SHADOW_SIZE as f32
+            + 0.5 / SHADOW_SIZE as f32,
+    ]
+}
+
+// CPU PCF mirror of the GLSL compare taps:
+// receiver depth-bias <= stored depth,
+// disc-marginal weighted, tap spacing in uv.
+fn pcf_spacing_cpu(
     uv: [f32; 2],
     depth: f32,
-    texel: f32,
+    spacing: f32,
     bias: f32,
 ) -> f32 {
     let biased = depth - bias;
@@ -91,27 +128,310 @@ pub fn pcf_cpu(
     for dy in -2..=2i32 {
         for dx in -2..=2i32 {
             let tap = [
-                uv[0] + dx as f32 * texel,
-                uv[1] + dy as f32 * texel,
+                uv[0] + dx as f32 * spacing,
+                uv[1] + dy as f32 * spacing,
             ];
-            // Nearest texel centre, clamp to edge.
-            let tx = clamp01(tap[0]);
-            let ty = clamp01(tap[1]);
-            let centre = [
-                ((tx * SHADOW_SIZE as f32) as usize)
-                    .min(SHADOW_SIZE - 1) as f32
-                    / SHADOW_SIZE as f32
-                    + 0.5 / SHADOW_SIZE as f32,
-                ((ty * SHADOW_SIZE as f32) as usize)
-                    .min(SHADOW_SIZE - 1) as f32
-                    / SHADOW_SIZE as f32
-                    + 0.5 / SHADOW_SIZE as f32,
-            ];
-            if biased <= shadow_depth_at(centre) {
+            if biased
+                <= shadow_depth_at(nearest_centre(tap))
+            {
                 sum += PCF_WEIGHTS[(dx + 2) as usize]
                     * PCF_WEIGHTS[(dy + 2) as usize];
             }
         }
     }
     sum / PCF_NORM
+}
+
+// Fixed-radius PCF (spacing = 1 texel): the
+// pre-PCSS form, kept as the audit control.
+pub fn pcf_cpu(
+    uv: [f32; 2],
+    depth: f32,
+    texel: f32,
+    bias: f32,
+) -> f32 {
+    pcf_spacing_cpu(uv, depth, texel, bias)
+}
+
+// Blocker search mirror: 5x5 plain-depth taps at
+// PCSS_SEARCH_TEXELS spacing, average of depths
+// in front of the biased receiver. Returns
+// [avg, count]; count 0 = no blocker in window.
+pub fn blocker_avg_cpu(
+    uv: [f32; 2],
+    depth: f32,
+    texel: f32,
+    bias: f32,
+) -> [f32; 2] {
+    let biased = depth - bias;
+    let mut sum = 0.0f32;
+    let mut count = 0.0f32;
+    for dy in -2..=2i32 {
+        for dx in -2..=2i32 {
+            let tap = [
+                uv[0]
+                    + dx as f32
+                        * PCSS_SEARCH_TEXELS
+                        * texel,
+                uv[1]
+                    + dy as f32
+                        * PCSS_SEARCH_TEXELS
+                        * texel,
+            ];
+            let bd =
+                shadow_depth_at(nearest_centre(tap));
+            if bd < biased {
+                sum += bd;
+                count += 1.0;
+            }
+        }
+    }
+    if count > 0.0 {
+        [sum / count, count]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+// PCF spacing scale from the penumbra estimate:
+// penumbra uv / kernel support uv, clamped; no
+// blocker = minimum scale (taps all lit anyway,
+// and a just-outside-window edge stays sharp
+// rather than inventing a penumbra).
+pub fn pcss_scale_cpu(
+    uv: [f32; 2],
+    depth: f32,
+    texel: f32,
+    bias: f32,
+    light_radius_uv: f32,
+) -> f32 {
+    let blocker = blocker_avg_cpu(uv, depth, texel, bias);
+    if blocker[1] <= 0.0 {
+        return PCSS_MIN_SCALE;
+    }
+    let penumbra = light_radius_uv
+        * (depth - bias - blocker[0])
+        / blocker[0].max(0.001);
+    (penumbra / (PCF_SUPPORT_TEXELS * texel))
+        .max(PCSS_MIN_SCALE)
+        .min(PCSS_MAX_SCALE)
+}
+
+pub fn pcss_cpu(
+    uv: [f32; 2],
+    depth: f32,
+    texel: f32,
+    bias: f32,
+    light_radius_uv: f32,
+) -> f32 {
+    let scale = pcss_scale_cpu(
+        uv,
+        depth,
+        texel,
+        bias,
+        light_radius_uv,
+    );
+    pcf_spacing_cpu(uv, depth, texel * scale, bias)
+}
+
+// GLSL prelude: projective coord, blocker search
+// on shadowDepth (binding 6, plain depth .r),
+// penumbra scale, 25 disc-marginal compare taps
+// on shadowMap (binding 3) at scaled spacing.
+// Requires vWorldPos + shadowMatrix/shadowParams
+// (x texel, y bias, z strength, w light radius
+// uv) in scope; branchless blocker accumulation
+// (step) mirrors blocker_avg_cpu exactly.
+pub fn prelude_glsl() -> String {
+    let mut s = String::new();
+    s.push_str(
+        "    vec4 shadowProj = shadowMatrix * \
+         vec4(vWorldPos, 1.0);\n\
+         \x20   vec3 shadowCoord = shadowProj.xyz / \
+         shadowProj.w;\n\
+         \x20   float receiverDepth = shadowCoord.z - \
+         shadowParams.y;\n\
+         \x20   float blockerSum = 0.0;\n\
+         \x20   float blockerCount = 0.0;\n",
+    );
+    for dy in -2..=2i32 {
+        for dx in -2..=2i32 {
+            s.push_str(
+                format!(
+                    "    float bd{}_{} = \
+                     texture(shadowDepth, \
+                     shadowCoord.xy + vec2({:.1}, \
+                     {:.1}) * shadowParams.x).r;\n\
+                     \x20   float bw{}_{} = 1.0 - \
+                     step(receiverDepth, bd{}_{});\n\
+                     \x20   blockerSum += bd{}_{} * \
+                     bw{}_{};\n\
+                     \x20   blockerCount += bw{}_{};\n",
+                    dx + 2,
+                    dy + 2,
+                    dx as f32 * PCSS_SEARCH_TEXELS,
+                    dy as f32 * PCSS_SEARCH_TEXELS,
+                    dx + 2,
+                    dy + 2,
+                    dx + 2,
+                    dy + 2,
+                    dx + 2,
+                    dy + 2,
+                    dx + 2,
+                    dy + 2,
+                    dx + 2,
+                    dy + 2
+                )
+                .as_str(),
+            );
+        }
+    }
+    s.push_str(
+        format!(
+            "    float blockerAvg = blockerSum / \
+             max(blockerCount, 1.0);\n\
+             \x20   float penumbra = shadowParams.w * \
+             (receiverDepth - blockerAvg) / \
+             max(blockerAvg, 0.001);\n\
+             \x20   float pcssScale = clamp(penumbra / \
+             ({:.1} * shadowParams.x), {:.1}, \
+             {:.1}) * step(0.5, blockerCount) + \
+             {:.1} * (1.0 - step(0.5, \
+             blockerCount));\n\
+             \x20   float shadowSum = 0.0;\n",
+            PCF_SUPPORT_TEXELS,
+            PCSS_MIN_SCALE,
+            PCSS_MAX_SCALE,
+            PCSS_MIN_SCALE
+        )
+        .as_str(),
+    );
+    for dy in -2..=2i32 {
+        for dx in -2..=2i32 {
+            let w = PCF_WEIGHTS[(dx + 2) as usize]
+                * PCF_WEIGHTS[(dy + 2) as usize];
+            s.push_str(
+                format!(
+                    "    shadowSum += {:.6} * \
+                     texture(shadowMap, vec3(\
+                     shadowCoord.xy + vec2({}.0, \
+                     {}.0) * shadowParams.x * \
+                     pcssScale, receiverDepth));\n",
+                    w, dx, dy
+                )
+                .as_str(),
+            );
+        }
+    }
+    s.push_str(
+        "    float shadowFactor = shadowSum / \
+         1.000006;\n",
+    );
+    s
+}
+
+// PCSS audit (called from channels selftest with
+// the emitted prelude + bound shadowParams):
+// blocker avg at disc centre is the occluder
+// depth over all 25 search taps, corner finds
+// none; spacing scale at the disc edge is
+// contact-clamped 0.5 / 2.526 / max-clamped 4.0
+// at receiver depth 0.32 / 0.45 / 0.70 and the
+// partial penumbra width (0.001-uv steps) grows
+// 8 -> 39 -> 43 where fixed PCF stays 16
+// (contact hardening, oracle-measured); centre
+// 0 / corner 1 exact; 25 blocker taps in GLSL
+// and the old fixed-spacing tap form absent.
+pub fn selftest(
+    prelude: &str,
+    params: [f32; 4],
+) -> Result<usize, &'static str> {
+    let (texel, bias, radius) =
+        (params[0], params[1], params[3]);
+    let bc = blocker_avg_cpu([0.5, 0.5], 0.45, texel, bias);
+    let bk =
+        blocker_avg_cpu([0.1, 0.125], 0.45, texel, bias);
+    if (bc[0] - 0.30).abs() > 0.000001
+        || bc[1] != 25.0
+        || bk[1] != 0.0
+    {
+        return Err("pcss blocker avg");
+    }
+    for (depth, want_scale, want_partial) in [
+        (0.32f32, 0.5f32, 8usize),
+        (0.45, 2.526, 39),
+        (0.70, 4.0, 43),
+    ] {
+        let scale = pcss_scale_cpu(
+            [0.72, 0.5],
+            depth,
+            texel,
+            bias,
+            radius,
+        );
+        if (scale - want_scale).abs() > 0.01 {
+            return Err("pcss scale");
+        }
+        let mut partial = 0usize;
+        let mut i = 0usize;
+        while i <= 60 {
+            let f = pcss_cpu(
+                [0.70 + i as f32 * 0.001, 0.5],
+                depth,
+                texel,
+                bias,
+                radius,
+            );
+            if f > 0.0 && f < 1.0 {
+                partial += 1;
+            }
+            i += 1;
+        }
+        if partial != want_partial {
+            return Err("pcss penumbra width");
+        }
+    }
+    let centre = pcss_cpu([0.5, 0.5], 0.45, texel, bias, radius);
+    let corner =
+        pcss_cpu([0.1, 0.125], 0.45, texel, bias, radius);
+    if centre != 0.0 || (corner - 1.0).abs() > 0.000001 {
+        return Err("pcss extremes");
+    }
+    let taps = count_occurrences(prelude, "texture(shadowDepth");
+    if taps != 25
+        || count_occurrences(
+            prelude,
+            "* shadowParams.x, receiverDepth",
+        ) > 0
+    {
+        return Err("pcss glsl taps");
+    }
+    Ok(1)
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    let h = haystack.as_bytes();
+    let nd = needle.as_bytes();
+    if nd.is_empty() || nd.len() > h.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + nd.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < nd.len() {
+            if h[i + j] != nd[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            count += 1;
+            i += nd.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
 }

@@ -740,3 +740,63 @@ planar pass、shadow atlas/tilemap/VSM、bloom
 RGBA8/no-HDR、直接光 sheen/transmission 项；
 bob traced 唯一验收。pc 青光缺失待 eevee
 正确后回修，保留登记。
+
+## shadow PCSS blocker search 真接线（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：此前 shadow 通道固定半径 PCF（5×5 圆盘
+边缘权重、1 texel 间距），半影宽与接收面深度
+无关——接触处过软、远处过硬。诊断先行：离线
+OCaml oracle（圆盘深度、0.001 uv 步进跨盘缘）
+固定 PCF partial 步数在接收深度 0.32/0.45/0.70
+恒 16。本轮 PCSS 自有重实现（Eevee GPL/BSL body
+一行不抄）：同一 depth 图第二 view 非 compare
+采样（binding 6 shadowDepth，plain depth .r；
+compare tap 仍 binding 3 shadowMap），5×5
+blocker search（3 texel 间距、支撑 7.5 texel）
+平均遮挡深度，penumbra = lightRadiusUv(0.05,
+shadowParams.w) × (zRecv−zBlocker)/zBlocker，
+PCF 间距 scale = clamp(penumbra/支撑, 0.5, 4)，
+无 blocker 时 min scale。CPU/GLSL 单源
+`crate::shadowpcf`（prelude 自 channels 移入，
+channels 974 行守上限），branchless step 累积
+镜像 CPU blocker_avg。oracle：scale 盘缘
+0.5（接触钳）/2.526/4.0（上限钳），partial
+步数 8→39→43（contact hardening），中心 0/
+角 1 各深度精确，max jump 仍 0.248（nearest
+texel 阶跃未变，如实）。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`，同树基线先复现
+selftest 100/五带 17.5/26.2/26.7/16.2/28.5）：
+selftest 100→101（blocker avg 中心 0.30/25 tap、
+角 count 0、scale 三深度、partial 8/39/43、
+GLSL 25 blocker tap + 旧固定间距形负向断言）；
+strict gate sampler shadow 1→2、all 5→6 全 used
+（binding 6 shadowDepth），shadow/all words
+4652/7141→8412/10920（25 blocker tap 成本如实
+登记）。probe+bloom_probe 双 exit 0（bloom
+halo_gain 5.08/255、core_px 10774、mae 0.002B
+不变），五带逐数不变 17.5/26.2/26.7/16.2/28.5、
+shadow 中心 4.3/边缘 18.5 不变（半影区占带
+面积小、0.1 lum 分辨率下量级小，如实登记非
+画面收益）。GPU 真活证伪臂：lightRadius 临时
+置 0（scale 恒 min）重跑，shadow 带 4226px 与
+正式帧不同、max 4/255，all 带 4406px/max 5，
+其余三带 0 差；半径 0 且不改自测期望时
+selftest 门 pcss scale 当场触发。负向探针：
+`HB_ENV_MAX_LOD=0` env 26.0/delta +8.5 证伪臂
+复现；坏 ICD harness exit 3 BLOCKED
+vkCreateInstance、channel 帧 mtime 不变无假帧。
+残余 blocked #12：生成圆盘深度非 shadow
+atlas/tilemap/VSM、非 Extract 几何 shadow
+pass、nearest 比较采样（无硬件线性 compare
+filtering）、blocker search 窗口 7.5 texel
+支撑外 blocker 漏检（超宽半影边缘偏硬）、
+light radius 为绑定常数非场景光源尺寸、
+1024 样本估计量残余噪声、split-sum V=N、
+sheen 法线向 lod 辐照度近似、transmission
+eta²/厚度/多散射、Extract 几何 probe 烘焙、
+planar pass、bloom RGBA8/no-HDR、直接光
+sheen/transmission 项；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记。

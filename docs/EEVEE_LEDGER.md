@@ -119,13 +119,22 @@
   estimator 审计 0.00054/0.00149 门
   mae<0.001/max<0.004，selftest 100、words
   不变、五带逐数不变如实，见 EEVEE_SHADER_EXEC
-  末节）。台账快照刷新：eevee HEAD `0565c6a`
-  （线1 fog-glow beam tail），各线最新轮 线1
-  `0565c6a`、线2 `33f7305`、线3 `9ed1efd`、
-  线4 `c3c0437`、线5 `cc14c9f`、线6
-  `cb7eb50`、线7 `bab9694`、线8 本轮（此前
-  `c96cb3a`）；他线数字以各自 commit 自报为准
-  不代报。
+  末节）。后续轮：shadow PCSS blocker search
+  真接线（同 depth 图 binding 6 plain-depth
+  第二 view、5×5 blocker 平均、penumbra
+  scale clamp[0.5,4]；oracle partial 步数
+  固定 PCF 恒 16→PCSS 8/39/43 随接收深度
+  0.32/0.45/0.70，selftest 101、sampler
+  shadow 1→2/all 5→6、shadow/all words
+  4652/7141→8412/10920、五带逐数不变如实，
+  半径 0 证伪臂 shadow 带 4226px 差，见
+  EEVEE_SHADER_EXEC 末节）。台账快照刷新：
+  eevee HEAD `d2dcd50`（线7 DFG reflection
+  share），各线最新轮 线1 `88cf3b4`、线2
+  `966947f`、线3 `acd1cdb`、线4 `3467aa7`、
+  线5 `ea550d1`、线6 `7d3b4c9`、线7
+  `d2dcd50`、线8 本轮（此前 `8a1de9c`）；
+  他线数字以各自 commit 自报为准不代报。
   语义抄入
   仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
