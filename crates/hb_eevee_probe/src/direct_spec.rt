@@ -1,0 +1,281 @@
+// Direct area-light specular (eevee line 4, centre
+// body-mirror round): diagnosis first, reflect not
+// trimmed. Baseline reproduced exact (reflect+bloom
+// floor zone 39.98 vs bob traced 39.59, planar
+// +17.10, env-off 34.60 / both-off 21.69): centre
+// x300-450 -17.2 byte lum, body-top x400-550/
+// y120-200 -34.2 (eevee 133,78,50 vs bob
+// 162,114,76 -- brighter AND desaturated), body-mid
+// -19.7, lower body already over (+12.8 x400-450/
+// y260-300), orange-mask lum 85.8 vs bob 100.6 at
+// near-identical centroid. Root cause is a missing
+// term, not exposure: non-floor shading was diffuse
+// direct + env spec/diffuse only, NO direct specular
+// at all, while the parsed body material is
+// roughness 0.25 / clearcoat 0.6 -- bob traced's
+// top highlight is the softbox GGX/clearcoat lobe.
+// A diffuse or env lift would also raise the lower
+// body that is already over bob.
+//
+// Landed form (own formulation, Eevee GPL nothing
+// copied): per parsed area light, GGX D x Smith G x
+// Schlick F (F0 = 0.04 + clearcoat x 0.04) with the
+// lobe broadened by the emitter's angular size,
+// alpha_eff^2 = alpha^2 + r^2/d^2 (r^2 = area/pi,
+// the same disc-equivalent radius the diffuse form
+// factor uses; a finite panel cannot produce the
+// point-light D peak 1/(pi alpha^2) = 81 at body
+// roughness, the broadened peak is ~10). Allocation
+// matches the diffuse budget: diffuse reads
+// albedo x weight x ndl x emit x att, i.e.
+// irradiance/pi = weight x emit x att, so specular
+// reads pi x F D G/(4 ndv) x weight x emit x att
+// (ndl cancels against the BRDF denominator) times
+// body visibility and DIRECT_SPEC_GAIN, a named
+// calibration share like DIRECT_WEIGHTS (parsed
+// intensities still not folded in, registered).
+// Emitter surfaces stay gated out in the shader
+// (specGate, PANEL_ENV_SPEC_WEIGHT mechanism);
+// floor keeps planar+env spec (its direct lobe is
+// the mirror streak, adding GGX there would
+// double-count the capture).
+//
+// CPU mirror direct_spec_factor + GLSL single
+// source direct_spec_glsl (constants injected).
+// Bob traced sole acceptance; frames build/ only.
+
+use crate::reflect_core::{
+    body_visibility, DIRECT_ATT_MAX, DIRECT_WEIGHTS,
+};
+use crate::types::{clamp, Vec3};
+
+/// Named calibration share for the direct specular
+/// lobe (factorial in docs/EEVEE_PROBE_EXEC.md).
+/// 0 would delete the term; >1 would exceed the
+/// diffuse-budget allocation derived above.
+pub const DIRECT_SPEC_GAIN: f64 = 0.6;
+
+/// Clearcoat contribution to F0: clearcoat 0.6 on
+/// the body adds 0.024 over the dielectric 0.04.
+pub const DIRECT_SPEC_CC_F0: f64 = 0.04;
+
+fn smith_g1(ndx: f64, alpha_eff2: f64) -> f64 {
+    let x = clamp(ndx, 0.0, 1.0);
+    2.0 * x
+        / (x
+            + (alpha_eff2 + (1.0 - alpha_eff2) * x * x)
+                .sqrt())
+        .max(1e-9)
+}
+
+/// Scalar multiplier for one light's colour: the
+/// direct specular factor at `point` with unit
+/// `normal` and unit view direction `view`
+/// (surface -> camera). Exactly 0 when the light
+/// is behind the surface, the emitter faces away,
+/// or the view is below the horizon; finite and
+/// bounded for every roughness/area.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_spec_factor(
+    point: Vec3,
+    normal: Vec3,
+    view: Vec3,
+    light_pos: Vec3,
+    light_aim: Vec3,
+    area: f64,
+    ref_d2: f64,
+    weight: f64,
+    roughness: f64,
+    clearcoat: f64,
+) -> f64 {
+    let to_light = light_pos.sub(point);
+    let d2 = to_light.length_sq();
+    if d2 <= 0.0 || area <= 0.0 || ref_d2 <= 0.0 {
+        return 0.0;
+    }
+    let l = to_light.mul_scalar(1.0 / d2.sqrt());
+    let ndl = normal.dot(l);
+    let ndv = normal.dot(view);
+    let emit = l.neg().dot(light_aim);
+    if ndl <= 0.0 || ndv <= 0.0 || emit <= 0.0 {
+        return 0.0;
+    }
+    let h = l.add(view);
+    let hl = h.length();
+    if hl <= 0.0 {
+        return 0.0;
+    }
+    let h = h.mul_scalar(1.0 / hl);
+    let ndh = clamp(normal.dot(h), 0.0, 1.0);
+    let vdh = clamp(view.dot(h), 0.0, 1.0);
+    let rough = clamp(roughness, 0.03, 1.0);
+    let alpha = rough * rough;
+    let r2 = area / std::f64::consts::PI;
+    let alpha_eff2 = alpha * alpha + r2 / d2;
+    let denom = ndh * ndh * (alpha_eff2 - 1.0) + 1.0;
+    let d_ggx = alpha_eff2
+        / (std::f64::consts::PI * denom * denom);
+    let g = smith_g1(ndv, alpha_eff2)
+        * smith_g1(ndl, alpha_eff2);
+    let f0 = 0.04
+        + clamp(clearcoat, 0.0, 1.0) * DIRECT_SPEC_CC_F0;
+    let t = 1.0 - vdh;
+    let fres = f0 + (1.0 - f0) * t * t * t * t * t;
+    let att = ((ref_d2 + r2) / (d2 + r2))
+        .min(DIRECT_ATT_MAX);
+    DIRECT_SPEC_GAIN
+        * weight
+        * emit
+        * att
+        * body_visibility(point, normal, light_pos)
+        * std::f64::consts::PI
+        * fres
+        * d_ggx
+        * g
+        / (4.0 * ndv)
+}
+
+/// GLSL direct specular sum over the three parsed
+/// area lights (single source: constants injected
+/// from here + DIRECT_WEIGHTS; bodyVisibility from
+/// reflect_core::direct_light_glsl, pushed first).
+pub fn direct_spec_glsl() -> String {
+    format!(
+        "vec3 directSpecLight(vec3 p, vec3 n, vec3 v,\n\
+             vec3 lpos, vec3 laim, vec3 lcol, float area,\n\
+             float refD2, float w, float rough, float cc) {{\n\
+             vec3 lv = lpos - p;\n\
+             float d2 = dot(lv, lv);\n\
+             vec3 l = lv / sqrt(d2);\n\
+             float ndl = dot(n, l);\n\
+             float ndv = dot(n, v);\n\
+             float emit = dot(-l, laim);\n\
+             if (ndl <= 0.0 || ndv <= 0.0 || emit <= 0.0) {{\n\
+                 return vec3(0.0);\n\
+             }}\n\
+             vec3 h = normalize(l + v);\n\
+             float ndh = clamp(dot(n, h), 0.0, 1.0);\n\
+             float vdh = clamp(dot(v, h), 0.0, 1.0);\n\
+             float rr = clamp(rough, 0.03, 1.0);\n\
+             float alpha = rr * rr;\n\
+             float r2 = area / 3.14159265;\n\
+             float a2 = alpha * alpha + r2 / d2;\n\
+             float den = ndh * ndh * (a2 - 1.0) + 1.0;\n\
+             float dGgx = a2 / (3.14159265 * den * den);\n\
+             float gV = 2.0 * ndv / (ndv + sqrt(a2\n\
+                 + (1.0 - a2) * ndv * ndv));\n\
+             float gL = 2.0 * ndl / (ndl + sqrt(a2\n\
+                 + (1.0 - a2) * ndl * ndl));\n\
+             float f0 = 0.04 + clamp(cc, 0.0, 1.0) * {:.6};\n\
+             float ft = 1.0 - vdh;\n\
+             float fres = f0 + (1.0 - f0) * ft * ft * ft\n\
+                 * ft * ft;\n\
+             float att = min((refD2 + r2) / (d2 + r2), {:.6});\n\
+             float f = {:.6} * w * emit * att\n\
+                 * bodyVisibility(p, n, lpos)\n\
+                 * 3.14159265 * fres * dGgx * gV * gL\n\
+                 / (4.0 * ndv);\n\
+             return lcol * f;\n\
+         }}\n\
+         vec3 directSpecSum(vec3 p, vec3 n, vec3 v,\n\
+             float rough, float cc) {{\n\
+             return directSpecLight(p, n, v, LIGHT_POS_0,\n\
+                     LIGHT_AIM_0, LIGHT_COL_0, LIGHT_AREA_0,\n\
+                     LIGHT_REFD2_0, {:.6}, rough, cc)\n\
+                 + directSpecLight(p, n, v, LIGHT_POS_1,\n\
+                     LIGHT_AIM_1, LIGHT_COL_1, LIGHT_AREA_1,\n\
+                     LIGHT_REFD2_1, {:.6}, rough, cc)\n\
+                 + directSpecLight(p, n, v, LIGHT_POS_2,\n\
+                     LIGHT_AIM_2, LIGHT_COL_2, LIGHT_AREA_2,\n\
+                     LIGHT_REFD2_2, {:.6}, rough, cc);\n\
+         }}\n",
+        DIRECT_SPEC_CC_F0,
+        DIRECT_ATT_MAX,
+        DIRECT_SPEC_GAIN,
+        DIRECT_WEIGHTS[0],
+        DIRECT_WEIGHTS[1],
+        DIRECT_WEIGHTS[2],
+    )
+}
+
+/// CPU selftest: lobe shape (peak at half-vector
+/// alignment, falls with roughness and with emitter
+/// angular size), exact zeros behind the surface /
+/// facing away, clearcoat raises F0, gain bounded
+/// so the term can neither vanish nor exceed its
+/// allocation.
+pub fn selftest_direct_spec() -> Result<usize, &'static str> {
+    use crate::types::vec3;
+    let mut n = 0usize;
+    // Body-front geometry facing camera + front fill
+    // (parsed positions): half-vector near alignment,
+    // where the lobe shape assertions hold. Off-peak
+    // (body top vs softboxes) a broader lobe reads
+    // HIGHER -- that is the shape, not a defect.
+    let p = vec3(0.0, -0.5, 0.48);
+    let nrm = vec3(0.0, -1.0, 0.0);
+    let cam = vec3(0.85, -3.6, 1.25);
+    let v = cam.sub(p);
+    let v = v.mul_scalar(1.0 / v.length());
+    let lpos = vec3(0.0, -4.0, 2.5);
+    let aim_raw = vec3(0.0, 0.0, 0.5).sub(lpos);
+    let aim = aim_raw.mul_scalar(1.0 / aim_raw.length());
+    let ref_d2 = aim_raw.length_sq();
+    let base = direct_spec_factor(
+        p, nrm, v, lpos, aim, 6.0, ref_d2,
+        DIRECT_WEIGHTS[2], 0.25, 0.6,
+    );
+    if !(base > 0.001 && base < 1.0) {
+        return Err("direct spec base magnitude");
+    }
+    n += 1;
+    // Rougher surface: peak spreads and drops here.
+    let rough = direct_spec_factor(
+        p, nrm, v, lpos, aim, 6.0, ref_d2,
+        DIRECT_WEIGHTS[2], 0.9, 0.6,
+    );
+    // Larger emitter at same centre: broader lobe,
+    // lower peak (area broadening, not injection).
+    let big = direct_spec_factor(
+        p, nrm, v, lpos, aim, 36.0, ref_d2,
+        DIRECT_WEIGHTS[2], 0.25, 0.6,
+    );
+    // No clearcoat: strictly less (F0 term).
+    let nocc = direct_spec_factor(
+        p, nrm, v, lpos, aim, 6.0, ref_d2,
+        DIRECT_WEIGHTS[2], 0.25, 0.0,
+    );
+    if !(rough < base && big < base && nocc < base
+        && rough > 0.0 && big > 0.0 && nocc > 0.0)
+    {
+        return Err("direct spec lobe shape");
+    }
+    n += 1;
+    // Exact zeros: light behind surface, emitter
+    // facing away, view below horizon.
+    let behind = direct_spec_factor(
+        p, nrm, v, vec3(0.0, 2.0, 0.48), aim, 6.0,
+        ref_d2, DIRECT_WEIGHTS[0], 0.25, 0.6,
+    );
+    let away = direct_spec_factor(
+        p, nrm, v, lpos, aim.neg(), 1.0, ref_d2,
+        DIRECT_WEIGHTS[0], 0.25, 0.6,
+    );
+    let below = direct_spec_factor(
+        p, nrm, vec3(0.0, 1.0, 0.0), lpos, aim, 6.0,
+        ref_d2, DIRECT_WEIGHTS[0], 0.25, 0.6,
+    );
+    if behind != 0.0 || away != 0.0 || below != 0.0 {
+        return Err("direct spec exact zeros");
+    }
+    n += 1;
+    // Gain calibration bounds: neither deleted nor
+    // past the diffuse-budget allocation.
+    if !(DIRECT_SPEC_GAIN > 0.05
+        && DIRECT_SPEC_GAIN <= 1.0)
+    {
+        return Err("direct spec gain bounds");
+    }
+    n += 1;
+    Ok(n)
+}

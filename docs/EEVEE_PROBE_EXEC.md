@@ -1,60 +1,23 @@
-# EEVEE probe/GI 执行面（线4 exec 轮 + GPU 轮）
+# EEVEE probe/GI 执行面（线4）
 
-`crates/hb_eevee_probe/` 语义面（sphere/planar/volume/
-lightcache/registry）之上新增真执行面：反射像素真算出来，
-不是登记。GPL 参考只读、语义重实现，一行未抄。bob traced
-仍是唯一验收；本面帧不进 preview/相似度台账。CPU 参考
-执行（exec/mirror）之外，GPU 轮已把 octahedral atlas
-capture/mip convolve/采样与 planar mirror capture/main
-接真 GPU（自有 GLSL 经 hb_pc_spirv lowering，SwiftShader
-Vulkan 真 draw + readback 对拍 CPU，见文末 GPU 节）；
-SH/select/bake 等仍 loud blocked。
+`crates/hb_eevee_probe/` 语义面之上真执行面：反射像素真算，
+非登记。GPL 只读、语义重实现一行未抄。bob traced 唯一验收，
+帧不进 preview/台账。CPU 参考（exec/mirror）+ GPU
+（SwiftShader 软件 Vulkan 非真 GPU，自有 GLSL 经
+hb_pc_spirv，atlas/planar capture/main 真 draw+readback）；
+SH/select/bake 等 loud blocked。
 
-## 落地
+## 落地（早期节压缩，全文 git 历史）
 
-- `src/exec.rt`（698 行）
-  - sphere probe 八面体 atlas：解析环境（天空梯度+太阳盘+
-    红/蓝/绿方向瓣，HDR）逐 texel 中心 decode 捕获进
-    128×128 八面体 tile；2×2 box 下采样建 5 级 mip 链
-    （128→8，`SPHERE_PROBE_MIPMAP_LEVELS`）；fold-aware
-    双线性采样（越界 texel 经 decode→re-encode 折回，
-    -z 极点/赤道缝连续）；roughness→lod 三线性采样；
-    roughness≥0.7 起按 `roughness_mix_factor` 混向 SH
-    diffuse（irradiance/π），0.9 纯 SH。
-  - SH L0+L1 投影/求值：Fibonacci 球求积经
-    `sh_accumulate` 投影解析环境，与闭式系数/irradiance
-    断言（常数环境 c0=L·2√π、E=πL；线性梯度
-    L=base+slope·z 的 c_z=slope·SH_L1·4π/3、
-    E(±z)=π·base±(2π/3)·slope）；基正交归一数值验；
-    capture→SH→irradiance 闭环；low-freq 主方向。
-- `src/mirror.rt`（423 行）
-  - planar mirror CPU 参考渲染 320×180：z=0 光泽棋盘
-    地板即同步的 planar probe 平面，反射光线走
-    `reflect_direction` 真追踪镜像场景（红/蓝球、绿盒、
-    黄柱在地板中镜像可辨）；球体/盒着色采样 sphere
-    probe atlas 做 env 反射（welcome 反射缺失痛点面）；
-    背景亦 atlas 采样。PPM 写出（tonemap c/(1+c)+gamma）。
-- 入口：`ocaml -I tools crates/hb_eevee_probe/probe.ml`
-  （rattle `--unproved`，std `.rti` 复用）→ selftest
-  含 exec 断言，另写 `build/eevee-probe-planar.ppm` 与
-  `build/eevee-probe-atlas.ppm`（5 级 mip 并排条）并
-  打印像素统计。生成图不进仓。
-
-## 实测（2027-01-01 本地）
-
-- selftest 62（语义 45 + exec 17）全过。
-- 八面体 encode/decode 往返最大方向误差 3.331e-16
-  （4096 Fibonacci 方向 + 六轴）。
-- 太阳峰值亮度随 roughness 单调下降：r=0 → 21.070，
-  r=0.35 → 13.490，r=0.7 → 1.074（mip convolve 真模糊）。
-- SH irradiance 闭式误差：常数环境 1.726e-7，梯度
-  环境 6.827e-10。
-- planar 帧 320×180：地板 32102 px，其中反射命中物体
-  6321 px（红 2821 / 蓝 1451 / 绿 1540 / 其余黄柱），
-  物体 7966 px，背景 17532 px；地板平均亮度 0.4288，
-  反射贡献均值 +0.2080（相对纯 diffuse 地板），物体
-  env 反射采样亮度均值 0.4076，全图平均亮度 0.5075。
-  目检：红/蓝球、绿盒、黄柱镜像在地板中清晰可辨。
+- `src/exec.rt`：八面体 atlas 解析环境捕获、5 级 mip、
+  fold-aware 双线性、roughness→lod、≥0.7 混 SH diffuse；
+  SH L0+L1 Fibonacci 投影 vs 闭式断言、闭环、low-freq。
+- `src/mirror.rt`：planar mirror CPU 320×180 真追踪镜像，
+  球/盒采样 atlas env 反射，PPM tonemap 写出。
+- 入口 `ocaml -I tools crates/hb_eevee_probe/probe.ml`
+  （`--unproved`，std `.rti` 复用），图只落 build/。
+- 早期实测：selftest 62、往返误差 3.331e-16、太阳峰值
+  21.070→13.490→1.074、SH 误差 1.7e-7/6.8e-10、反射 +0.2080。
 
 ## GPU 执行面（线4 GPU 轮，2027-01-01 本地实测）
 
@@ -998,3 +961,40 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   +11.17；角落 diffuse 超；SH extraction/
   volume bake/N 探针 atlas-array 同前 blocked。
   帧只落 build/，bob traced 唯一验收。
+
+## Direct specular 真机制（线4，2027-01-01 本地实测）
+- 诊断：同树基线精确复现 reflect+bloom zone 39.98
+  vs bob traced 39.59、planar +17.10、env-off
+  34.60/both-off 21.69；centre x300-450 -17.2、
+  body-top -34.2 byte lum（133,78,50 vs bob
+  162,114,76，更亮且去饱和）、body-mid -19.7、
+  下身已超、env 对 body-top 贡献仅 +3.3。缺项：
+  non-floor 只有 diffuse direct + env spec/diffuse，
+  无 direct specular，而 body 解析材质 roughness
+  0.25/clearcoat 0.6。未削 reflect、未抬曝光。
+- 落地 `src/direct_spec.rt`：逐解析 area light
+  GGX D×Smith G×Schlick F（F0=0.04+cc×0.04），
+  lobe 按发射体角尺寸展宽 alpha_eff²=alpha²+r²/d²
+  （有限 panel，无点光 D 峰），分配与 diffuse
+  预算一致（πFDG/(4ndv)×weight×emit×att×body
+  visibility），CPU 镜像+GLSL 单源，emitter 门控，
+  地板排除（planar streak 已承载）。GPL 未抄。
+- Factorial（SwiftShader 软件 Vulkan 非真 GPU
+  854×480）：gain 0.35 body-top -30.4/centre
+  -16.7/zone 40.32；1.0 body-top -25.4/centre
+  -16.0/zone 40.84 但下身超 +15.5（拒）；定版
+  0.6：body-top -34.2→-28.3、body-mid -16.8、
+  centre -17.2→-16.5、x450-600 -7.6→-5.2、
+  orange-mask lum 85.8→89.4（bob 100.6）、zone
+  39.98→40.53 vs bob 39.59（超额是左 streak
+  +12.7，本项未动它）、planar +17.57、env
+  +4.77、p999 gap +37.7，reflect 肉眼可见
+  （并排目检）、planar-off 无。selftest
+  124→128、welcome 19、gpu_probe 6 全绿。
+- 负向探针：gain 0 自测挂（base magnitude）；
+  坏 ICD exit 3 loud BLOCKED、帧 mtime 不变。
+- 残余：body-top -28.3（direct diffuse/gradient
+  纹理标定，纹理采样 blocked）、centre -16.5、
+  左 streak +12.7、mid halo -15.1/-19.8、SH
+  extraction/volume bake blocked。帧只落
+  build/，bob traced 唯一验收。

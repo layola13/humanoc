@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 124 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 128 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -569,6 +569,51 @@ body-mirror -17.2 (body-top itself -25.6
 vs bob, direct/env calibration), TL -6.8,
 top-mid +3.3, SH extraction/volume bake
 blocked; frames build/ only, bob traced
+sole acceptance.
+
+Direct-specular round (line 4): diagnosis first,
+reflect not trimmed. Baseline reproduced exact
+(reflect+bloom zone 39.98 vs bob traced 39.59,
+planar +17.10, env-off 34.60 / both-off 21.69);
+centre x300-450 -17.2 byte lum, body-top
+x400-550/y120-200 -34.2 (eevee 133,78,50 vs bob
+162,114,76, brighter and desaturated), body-mid
+-19.7, lower body already over, env contribution
+on body-top only +3.3. Missing term: non-floor
+shading had diffuse direct + env spec/diffuse
+only, NO direct specular, while parsed body is
+roughness 0.25 / clearcoat 0.6. Landed
+`src/direct_spec.rt`: per parsed area light GGX
+D x Smith G x Schlick F (F0 0.04 + clearcoat x
+0.04), lobe broadened by emitter angular size
+alpha_eff^2 = alpha^2 + r^2/d^2 (finite panel,
+no point-light D peak), allocation matched to
+the diffuse budget (pi F D G/(4 ndv) x weight x
+emit x att x body visibility), CPU mirror +
+GLSL single source, emitter-gated, floor
+excluded (planar streak already carries it).
+Eevee GPL nothing copied. Factorial gain
+(SwiftShader software Vulkan, not real GPU,
+854x480): 0.35 body-top -30.4 / centre -16.7 /
+zone 40.32; 1.0 body-top -25.4 / centre -16.0 /
+zone 40.84 but lower body over +15.5 (rejected);
+shipped 0.6 body-top -28.3, body-mid -16.8,
+centre x300-450 -17.2 -> -16.5, x450-600
+-7.6 -> -5.2, orange-mask lum 85.8 -> 89.4
+(bob 100.6), reflect+bloom zone 39.98 -> 40.53
+vs bob 39.59 (zone over is the left streak
++12.7, unchanged by this term), planar +17.57,
+env +4.77, p999 gap +37.7, reflection plainly
+visible, planar-off none (side-by-side visual
+check). Selftest 124 -> 128, welcome checks 19,
+gpu_probe 6 green. Negative probes: gain 0
+trips selftest (direct spec base magnitude),
+bad ICD BLOCKED exit 3, frame mtime unchanged.
+Residual: body-top still -28.3 (direct diffuse /
+gradient-texture calibration, texture sampling
+loud blocked), centre -16.5, left streak +12.7,
+mid halo -15.1/-19.8, SH extraction/volume
+bake blocked; frames build/ only, bob traced
 sole acceptance.
 
 ## Loud blocked / residuals
