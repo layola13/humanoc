@@ -359,8 +359,20 @@ BLOCKED exit 3）。调用方供给面如实标注：scene define
 （frontend_decl 含真 `litShaderArgsPS` chunk，
 frontend_code 赋 litArgs）；standard-material frontend
 组装（stdDeclarationPS/stdFrontEndPS 生成）未建，
-是残余，不是已抄完。`Shader.ready` 仍 false，
-executed/validated 仍 false，bob traced 唯一验收。
+是残余，不是已抄完。装配 executed/validated 仍
+false；`Shader.ready` 已接同一 contract 门（子集内
+exact text 才 ready、仍不执行），bob traced 唯一验收。
+feature collection 已合并进 lit（线2）：shadow /
+directional / local / directional-pcss / area-light 五套
+（app-base 默认 installFeatures 集、post-order）merge
+under scene collection，`lightBufferDefinesPS` 按
+lights-buffer.js 逐字生成安装，clustered
+cookies/shadows/area/shapes/dynamic 与 AREA_LIGHTS /
+PCSS directional/local define 按 _setupLightingDefines
+补齐，shadow 默认名改上游 `PCF3_32F`/`PCF3`（原
+`PCF3`/`PCF` 不命中任何上游分支）；lexer 接受 float
+`f` 后缀（shadow PCF chunk 的 `1.0f`，`1f`/`1.0ff`
+仍 loud）。
 
 | 变体 | VS | FS |
 |---|---|---|
@@ -368,15 +380,24 @@ executed/validated 仍 false，bob traced 唯一验收。
 | dirlight（specular+uv+方向光） | 931w | 4851w |
 | env-omni（ENVATLASHQ+GGX+tangent+vertexColor） | 1266w | 6878w（sampler2） |
 | rich（clearcoat/sheen/iridescence/metalness/anisotropy/normals/heights/ao/ssao/skin/spot-shadow-cookie+omni） | 2525w | 卡 frontend 声明的 `dAnisotropy`（standard frontend 未建） |
-| clustered | 组装拒：`lightBufferDefinesPS`（clustered feature collection 未合并） | 同左 |
+| clustered（cookies） | 847w lower+gate | 组装成（21491B、missing 0），卡 `TEXTURE_ACCEPT` device header 宏（不在 lit include 闭包） |
 | refraction（dynamic+dispersion+diffuseTransmission） | 1089w | 卡 `getGrabScreenPos()`（device grab chunk 不在 lit include 闭包） |
 | morph-inst（morph pos/normal+instancing） | 983w | 3031w |
-| shadow pass | 组装拒：`litShadowMainPS`（shadow feature collection 未合并） | 同左 |
+| shadow pass | 580w lower+gate | 650w lower+gate（litShadowMainPS 真 body） |
 
-10 个 lowered stage 共 25165w 全部 SwiftShader 真创建
-返回 0，mutant 未知 opcode 门前拒绝。残余逐项：
-standard frontend 组装、clustered/shadow feature
-collection 合并、device grab chunk 入闭包、lit
+13 个 lowered stage 共 27242w 经严格 gate，mutant
+未知 opcode 门前拒绝；SwiftShader 真创建上一轮
+10 stage 已验，本轮新增 3 stage（clustered VS +
+shadow VS/FS）的 `--spirv-module` 真创建被同树
+lit-link 线 pair-count pin（shadow pair 新增）挡在
+selftest 前，未冒充已验，待该线更新 pin 后复跑。
+残余逐项：standard frontend 组装、device
+header/grab chunk 入闭包（TEXTURE_ACCEPT /
+SHADOWMAP_ACCEPT / getGrabScreenPos）、struct
+lowering（clustered-full FS 卡 `struct`）、lit
 pipeline link/draw（descriptor/vertex-input 接线，
 现仅 module 创建）、WGSL frontend、spirv-val 缺失
 （结构 validator + SwiftShader 代替，非等价）。
+WGSL 静态闭包 missing `cookiePS`（上游 WGSL scene
+collection 注释掉该 chunk）如实登记、不拿 GLSL
+body 冒充。
