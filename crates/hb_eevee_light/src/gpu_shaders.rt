@@ -1,0 +1,275 @@
+// Own GLSL for the eevee light/shadow GPU execution
+// face (eevee branch line 3, GPU round). Written from
+// the semantics in exec_shadowmap.rt / exec_culling.rt /
+// culling.rt; no GPL shader code copied (Blender
+// reference read-only, never transcribed). Every source
+// below is lowered through hb_pc_spirv's GLSL subset
+// frontend (lower_glsl_subset) and the words are handed
+// to vkCreateShaderModule by gpu_pass/gpu_shadow; a
+// source outside the subset fails loudly at lowering,
+// never silently falls back to a hand module.
+//
+// Compute stage honesty: the subset frontend registers
+// the compute stage itself as loud blocked (SSBO blocks
+// likewise), and hb_gpu::sys declares no
+// vkCreateComputePipelines / vkCmdDispatch (externs are
+// sys-only by house rule, and this line may not edit
+// hb_gpu). So the tiled+Z-bin culling math below runs
+// as fragment invocations, one work item per fragment
+// (tile x light, zbin, fragment sample) -- real GPU
+// execution of the same arithmetic, explicitly NOT a
+// compute dispatch. compute_lowering_probe() proves
+// the blocked face at runtime instead of asserting it.
+
+use hb_pc_spirv::{lower_glsl_subset, ShaderStage};
+
+/// Fullscreen triangle from gl_VertexID, no attributes.
+pub const FULLSCREEN_VERTEX_GLSL: &str = "#version 450\n\
+void main() {\n\
+    vec2 p = gl_VertexID == 0 ? vec2(-1.0, -1.0)\n\
+        : (gl_VertexID == 1 ? vec2(3.0, -1.0) : vec2(-1.0, 3.0));\n\
+    gl_Position = vec4(p, 0.0, 1.0);\n\
+}\n";
+
+/// Shadow caster vertex: world pos -> light clip space.
+/// The VP matrix (built in gpu_shadow.rt) maps
+/// dot(p,u)/half -> clip.x, -dot(p,v)/half -> clip.y
+/// (so framebuffer rows match the CPU texel grid), and
+/// 0.5 - dot(p,l)/(2*half) -> clip.z (closer to the
+/// light = smaller Vulkan depth, LESS test, clear 1).
+pub const SHADOW_VERTEX_GLSL: &str = "#version 450\n\
+layout(location = 0) in vec3 aPos;\n\
+layout(location = 1) in vec3 aCol;\n\
+layout(location = 0) out float vDepth;\n\
+uniform mat4 uLightVp;\n\
+void main() {\n\
+    vec4 clip = uLightVp * vec4(aPos, 1.0);\n\
+    gl_Position = clip;\n\
+    vDepth = clip.z + aCol.x * 0.0;\n\
+}\n";
+
+/// Shadow caster fragment: MRT out0 dummy colour (the
+/// geometry render-pass shape), out1 = R32F light-space
+/// depth value the receiver/viz passes sample. Hardware
+/// D32 depth test does the occlusion; this stored value
+/// is the same depth, readable as a texture.
+pub const SHADOW_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) in float vDepth;\n\
+layout(location = 0) out vec4 oColor;\n\
+layout(location = 1) out float oDepth;\n\
+void main() {\n\
+    oColor = vec4(vDepth, vDepth, vDepth, 1.0);\n\
+    oDepth = vDepth;\n\
+}\n";
+
+/// Shadow-map visualization: texelFetch the R32F depth,
+/// clear texels (1.0) dark slate, occluder texels warm
+/// by closeness. Readback counts filled texels.
+pub const SHADOW_VIZ_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 0) uniform sampler2D uShadow;\n\
+layout(location = 0) out vec4 oColor;\n\
+void main() {\n\
+    float d = texelFetch(uShadow, ivec2(gl_FragCoord.xy), 0).r;\n\
+    vec3 c = d >= 0.999 ? vec3(0.08, 0.08, 0.12)\n\
+        : vec3(1.0 - d, 0.85 * (1.0 - d), 0.6 * (1.0 - d));\n\
+    oColor = vec4(c, 1.0);\n\
+}\n";
+
+/// Ground receiver: same scene/formulas as the CPU
+/// exec_shadowmap receiver (checker ground, footprint,
+/// single-tap + bias shadow test), sampling the GPU
+/// shadow map. uBasisU/V/L = shadow basis rows,
+/// uParams = (half, bias in depth units, ground half
+/// x, ground half z), uImage = (w, h, shadow res, 0).
+/// Colours are the CPU PPM class colours so readback
+/// pixel classes compare directly.
+pub const RECEIVER_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uShadow;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uBasisU;\n\
+uniform vec4 uBasisV;\n\
+uniform vec4 uBasisL;\n\
+uniform vec4 uParams;\n\
+uniform vec4 uImage;\n\
+void main() {\n\
+    vec2 px = gl_FragCoord.xy;\n\
+    float x = -uParams.z + px.x / uImage.x * 2.0 * uParams.z;\n\
+    float z = uParams.w - px.y / uImage.y * 2.0 * uParams.w;\n\
+    vec3 p = vec3(x, 0.0, z);\n\
+    float su = (dot(p, uBasisU.xyz) + uParams.x) / (2.0 * uParams.x);\n\
+    float sv = (dot(p, uBasisV.xyz) + uParams.x) / (2.0 * uParams.x);\n\
+    float stored = texture(uShadow, vec2(su, sv)).r;\n\
+    float gz = 0.5 - dot(p, uBasisL.xyz) / (2.0 * uParams.x);\n\
+    bool inside = su >= 0.0 && su < 1.0 && sv >= 0.0 && sv < 1.0;\n\
+    bool shadowed = inside && gz > stored + uParams.y;\n\
+    bool foot = (x >= -3.0 && x <= 1.0 && z >= -2.0 && z <= 2.0)\n\
+        || (x >= 3.0 && x <= 6.0 && z >= 1.0 && z <= 4.0);\n\
+    float checker = mod(floor(x + 10.0) + floor(z + 7.5), 2.0);\n\
+    vec3 lit = checker < 0.5 ? vec3(232.0, 214.0, 170.0) / 255.0\n\
+        : vec3(204.0, 184.0, 138.0) / 255.0;\n\
+    vec3 shd = checker < 0.5 ? vec3(52.0, 58.0, 84.0) / 255.0\n\
+        : vec3(40.0, 46.0, 68.0) / 255.0;\n\
+    vec3 col = foot ? vec3(176.0, 84.0, 52.0) / 255.0\n\
+        : (shadowed ? shd : lit);\n\
+    oColor = vec4(col, 1.0);\n\
+}\n";
+
+/// Tile-bitmap build, one fragment per (light, tile):
+/// output R32F [visible x tiles], 1.0 when the light's
+/// screen disc hits the margin-expanded tile rect --
+/// the build_tile_bitmap test, on GPU. Light data
+/// texture rows: 0 centre x, 1 centre y, 2 screen
+/// radius, 3 z_dist, 4 influence radius.
+/// uTile = (tile size, tile x len, margin px, visible).
+pub const TILE_BITMAP_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uLights;\n\
+layout(location = 0) out float oBit;\n\
+uniform vec4 uTile;\n\
+void main() {\n\
+    int light = int(gl_FragCoord.x);\n\
+    int tile = int(gl_FragCoord.y);\n\
+    int tx = tile % int(uTile.y);\n\
+    int ty = tile / int(uTile.y);\n\
+    float cx = texelFetch(uLights, ivec2(light, 0), 0).r;\n\
+    float cy = texelFetch(uLights, ivec2(light, 1), 0).r;\n\
+    float r = texelFetch(uLights, ivec2(light, 2), 0).r;\n\
+    vec2 rmin = vec2(float(tx) * uTile.x - uTile.z,\n\
+                     float(ty) * uTile.x - uTile.z);\n\
+    vec2 rmax = vec2(float(tx + 1) * uTile.x + uTile.z,\n\
+                     float(ty + 1) * uTile.x + uTile.z);\n\
+    vec2 cl = clamp(vec2(cx, cy), rmin, rmax);\n\
+    vec2 d = vec2(cx, cy) - cl;\n\
+    oBit = dot(d, d) <= r * r ? 1.0 : 0.0;\n\
+}\n";
+
+/// Z-bin build, one fragment per bin (4096x1 R32F):
+/// loop the sorted visible lights, keep min/max index
+/// whose [z-radius, z+radius] bin span covers this
+/// bin -- build_zbins on GPU. Packed out as
+/// min + max*4096; empty bin = 4095 (min 4095 > max 0,
+/// the iterator's no-locals sentinel shape).
+/// uZbin = (scale, bias, bin count, visible).
+pub const ZBIN_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uLights;\n\
+layout(location = 0) out float oPacked;\n\
+uniform vec4 uZbin;\n\
+int to_bin(float z) {\n\
+    int b = int(z * uZbin.x + uZbin.y);\n\
+    return clamp(b, 0, int(uZbin.z) - 1);\n\
+}\n\
+void main() {\n\
+    int bin = int(gl_FragCoord.x);\n\
+    int mn = 4095;\n\
+    int mx = 0;\n\
+    for (int i = 0; i < int(uZbin.w); i++) {\n\
+        float zd = texelFetch(uLights, ivec2(i, 3), 0).r;\n\
+        float r = texelFetch(uLights, ivec2(i, 4), 0).r;\n\
+        if (bin >= to_bin(zd + r) && bin <= to_bin(zd - r)) {\n\
+            mn = min(mn, i);\n\
+            mx = max(mx, i);\n\
+        }\n\
+    }\n\
+    oPacked = float(mn + mx * 4096);\n\
+}\n";
+
+/// Iterator candidate count, one fragment per CPU
+/// fragment sample (pixel grid x depth ladder, same
+/// layout as exec_culling: px = 8+16*sx, py = 8+16*sy,
+/// depth = 95^(di/23); output x = sx*24+di, y = sy).
+/// Counts tile-bitmap bits inside the zbin index
+/// range -- the iterator_range intersection, on GPU.
+/// uView = (tile size, tile x len, zbin scale, bias).
+pub const CANDIDATE_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uBitmap;\n\
+layout(binding = 2) uniform sampler2D uZbins;\n\
+layout(location = 0) out float oCount;\n\
+uniform vec4 uView;\n\
+void main() {\n\
+    int sx = int(gl_FragCoord.x) / 24;\n\
+    int di = int(gl_FragCoord.x) % 24;\n\
+    int sy = int(gl_FragCoord.y);\n\
+    float px = 8.0 + float(sx) * 16.0;\n\
+    float py = 8.0 + float(sy) * 16.0;\n\
+    float depth = pow(95.0, float(di) / 23.0);\n\
+    int tile = int(py / uView.x) * int(uView.y) + int(px / uView.x);\n\
+    int bin = clamp(int(-depth * uView.z + uView.w), 0, 4095);\n\
+    float packed = texelFetch(uZbins, ivec2(bin, 0), 0).r;\n\
+    int mn = int(mod(packed, 4096.0));\n\
+    int mx = int(packed / 4096.0);\n\
+    float count = 0.0;\n\
+    for (int i = mn; i <= mx; i++) {\n\
+        count += texelFetch(uBitmap, ivec2(i, tile), 0).r;\n\
+    }\n\
+    oCount = count;\n\
+}\n";
+
+/// Per-tile list length, one fragment per tile:
+/// sum the tile's bitmap column. uTile.w = visible.
+pub const TILE_COUNT_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uBitmap;\n\
+layout(location = 0) out float oCount;\n\
+uniform vec4 uTile;\n\
+void main() {\n\
+    int tile = int(gl_FragCoord.y) * int(uTile.y)\n\
+        + int(gl_FragCoord.x);\n\
+    float count = 0.0;\n\
+    for (int i = 0; i < int(uTile.w); i++) {\n\
+        count += texelFetch(uBitmap, ivec2(i, tile), 0).r;\n\
+    }\n\
+    oCount = count;\n\
+}\n";
+
+/// Z-bin range width, one fragment per bin: readback
+/// sum/max compare against the CPU zbins directly.
+pub const ZBIN_WIDTH_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uZbins;\n\
+layout(location = 0) out float oWidth;\n\
+void main() {\n\
+    float packed = texelFetch(uZbins,\n\
+        ivec2(int(gl_FragCoord.x), 0), 0).r;\n\
+    int mn = int(mod(packed, 4096.0));\n\
+    int mx = int(packed / 4096.0);\n\
+    oWidth = mn > mx ? 0.0 : float(mx - mn + 1);\n\
+}\n";
+
+/// Lower one own-GLSL source through hb_pc_spirv;
+/// loud error naming the shader on any refusal.
+pub fn lower_own_glsl(
+    source: &str,
+    stage: ShaderStage,
+    what: &str,
+) -> Result<Vec<u32>, String> {
+    match lower_glsl_subset(source, stage) {
+        Ok(lowered) => Ok(lowered.words),
+        Err(e) => Err(format!(
+            "GLSL lowering refused {}: {}",
+            what, e.message
+        )),
+    }
+}
+
+pub fn lower_vertex(source: &str, what: &str) -> Result<Vec<u32>, String> {
+    lower_own_glsl(source, ShaderStage::Vertex, what)
+}
+
+pub fn lower_fragment(
+    source: &str,
+    what: &str,
+) -> Result<Vec<u32>, String> {
+    lower_own_glsl(source, ShaderStage::Fragment, what)
+}
+
+/// Runtime proof of the compute face: a minimal own
+/// compute shader through the same lowering door.
+/// Returns the refusal message; Ok(words) would mean
+/// the subset grew compute and this line must revisit
+/// the dispatch wiring instead of fragment work items.
+pub fn compute_lowering_probe() -> Result<Vec<u32>, String> {
+    let source = "#version 450\n\
+        layout(local_size_x = 64) in;\n\
+        void main() {}\n";
+    match lower_glsl_subset(source, ShaderStage::Compute) {
+        Ok(lowered) => Ok(lowered.words),
+        Err(e) => Err(e.message),
+    }
+}

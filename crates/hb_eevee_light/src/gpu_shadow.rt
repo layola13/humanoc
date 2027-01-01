@@ -1,0 +1,616 @@
+// GPU shadow-map execution (eevee line 3, GPU round):
+// the exec_shadowmap scene (box + pyramid occluders,
+// same light direction/basis/extents) rasterized on
+// the GPU into a 256x256 R32F light-space depth map
+// with a hardware D32 depth test, then sampled by a
+// GPU receiver pass shading the same ground image the
+// CPU reference produces. Readback pixel classes
+// (lit/shadow/footprint) and filled depth texels are
+// compared against the CPU reference by the caller;
+// raster edge rules differ (GPU fill rule vs CPU
+// barycentric centre test), so counts are asserted
+// within a stated band, never claimed bit-exact.
+// Own GLSL via hb_pc_spirv lowering (gpu_shaders.rt);
+// bob traced remains sole acceptance, evidence images
+// never enter preview/.
+
+use hb_gpu::fog_depth::{
+    buffer_write, create_fog_image, create_framebuffer,
+    create_geometry_render_pass, create_nearest_sampler,
+    create_pass_descriptor, create_pass_pipeline,
+    create_pipeline_layout, image_write, submit_pass,
+    DescriptorImageInfo, FogImage, PassSubmit,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::geometry::{upload_host_buffer, HostBuffer};
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+
+use crate::exec_shadowmap::{
+    occluder_triangles, shadow_basis, DEPTH_BIAS,
+    GROUND_HALF_X, GROUND_HALF_Z, IMAGE_H, IMAGE_W,
+    SHADOW_HALF, SHADOW_RES,
+};
+use crate::gpu_pass::{
+    barrier_to_sampled, buffer_info, f32_bytes, from_geometry,
+    from_probe, run_fullscreen_pass, uniform_buffer, GpuError,
+};
+use crate::gpu_shaders::{
+    lower_fragment, lower_vertex, FULLSCREEN_VERTEX_GLSL,
+    RECEIVER_FRAGMENT_GLSL, SHADOW_FRAGMENT_GLSL,
+    SHADOW_VERTEX_GLSL, SHADOW_VIZ_FRAGMENT_GLSL,
+};
+
+#[derive(Drop)]
+pub struct GpuShadowResult {
+    pub depth_filled_texels: usize,
+    pub lit_px: usize,
+    pub shadow_px: usize,
+    pub footprint_px: usize,
+    pub other_px: usize,
+    /// RGBA8 readback of the shadow-map viz (256x256).
+    pub viz_rgba: Vec<u8>,
+    /// RGBA8 readback of the receiver (320x240).
+    pub receiver_rgba: Vec<u8>,
+    pub vertex_words: usize,
+    pub fragment_words: usize,
+}
+
+/// Light view-projection, column-major for the uniform
+/// block: clip.x = dot(p,u)/half, clip.y =
+/// -dot(p,v)/half (framebuffer row = CPU texel row),
+/// clip.z = 0.5 - dot(p,l)/(2*half), clip.w = 1.
+fn light_vp() -> [f32; 16] {
+    let (u, v, l) = shadow_basis();
+    let h = SHADOW_HALF;
+    // Rows first, then transpose into column-major.
+    let rows: [[f64; 4]; 4] = [
+        [u[0] / h, u[1] / h, u[2] / h, 0.0],
+        [-v[0] / h, -v[1] / h, -v[2] / h, 0.0],
+        [
+            -l[0] / (2.0 * h),
+            -l[1] / (2.0 * h),
+            -l[2] / (2.0 * h),
+            0.5,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut m = [0.0f32; 16];
+    let mut c = 0usize;
+    while c < 4 {
+        let mut r = 0usize;
+        while r < 4 {
+            m[c * 4 + r] = rows[r][c] as f32;
+            r += 1;
+        }
+        c += 1;
+    }
+    m
+}
+
+/// Occluder vertices, stride 24 (pos + dummy colour),
+/// the geometry pass vertex-input shape.
+fn occluder_vertex_bytes() -> (Vec<u8>, u32) {
+    let tris = occluder_triangles();
+    let mut values: Vec<f32> = Vec::new();
+    let mut t = 0usize;
+    while t < tris.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            values.push(tris[t][k][0] as f32);
+            values.push(tris[t][k][1] as f32);
+            values.push(tris[t][k][2] as f32);
+            values.push(0.0);
+            values.push(0.0);
+            values.push(0.0);
+            k += 1;
+        }
+        t += 1;
+    }
+    (f32_bytes(&values), (tris.len() * 3) as u32)
+}
+
+#[derive(Drop)]
+struct ShadowImages {
+    dummy: FogImage,
+    depth_value: FogImage,
+    depth_test: FogImage,
+}
+
+impl ShadowImages {
+    unsafe fn destroy(&self, device: VkHandle) {
+        self.depth_test.destroy(device);
+        self.depth_value.destroy(device);
+        self.dummy.destroy(device);
+    }
+}
+
+unsafe fn create_shadow_images(
+    dev: &FogDevice,
+) -> Result<ShadowImages, GpuError> {
+    let res = SHADOW_RES as u32;
+    let dummy = match create_fog_image(
+        dev.device,
+        &dev.type_flags,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT,
+        VK_IMAGE_ASPECT_COLOR,
+        res,
+        res,
+        "eevee shadow dummy colour",
+    ) {
+        Ok(i) => i,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let depth_value = match create_fog_image(
+        dev.device,
+        &dev.type_flags,
+        VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_SAMPLED,
+        VK_IMAGE_ASPECT_COLOR,
+        res,
+        res,
+        "eevee shadow depth value",
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            dummy.destroy(dev.device);
+            return Err(from_probe(e));
+        }
+    };
+    let depth_test = match create_fog_image(
+        dev.device,
+        &dev.type_flags,
+        VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        VK_IMAGE_ASPECT_DEPTH,
+        res,
+        res,
+        "eevee shadow depth test",
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            depth_value.destroy(dev.device);
+            dummy.destroy(dev.device);
+            return Err(from_probe(e));
+        }
+    };
+    Ok(ShadowImages { dummy, depth_value, depth_test })
+}
+
+/// Rasterize casters into the depth-value image.
+/// On return it is colour-attachment layout; the
+/// caller barriers it to shader-read before sampling.
+unsafe fn rasterize_casters(
+    dev: &FogDevice,
+    images: &ShadowImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+) -> Result<(), GpuError> {
+    let res = SHADOW_RES as u32;
+    let vp = light_vp();
+    let uniform = uniform_buffer(dev, &vp, "eevee shadow VP")?;
+    let outcome = rasterize_with_uniform(
+        dev, images, vertex_words, fragment_words, &uniform, res,
+    );
+    uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn rasterize_with_uniform(
+    dev: &FogDevice,
+    images: &ShadowImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    uniform: &HostBuffer,
+    res: u32,
+) -> Result<(), GpuError> {
+    let info = buffer_info(uniform);
+    let bindings = [(0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                     VK_SHADER_STAGE_VERTEX)];
+    let writes = [buffer_write(0, &info)];
+    let desc = match create_pass_descriptor(
+        dev.device, &bindings, &writes, 0,
+    ) {
+        Ok(d) => d,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_descriptor(
+        dev, images, vertex_words, fragment_words, res, &desc,
+    );
+    desc.destroy(dev.device);
+    outcome
+}
+
+unsafe fn rasterize_with_descriptor(
+    dev: &FogDevice,
+    images: &ShadowImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    res: u32,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+) -> Result<(), GpuError> {
+    let layout = match create_pipeline_layout(dev.device, desc.layout) {
+        Ok(l) => l,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_layout(
+        dev, images, vertex_words, fragment_words, res, desc, layout,
+    );
+    vkDestroyPipelineLayout(dev.device, layout, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_layout(
+    dev: &FogDevice,
+    images: &ShadowImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    res: u32,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+) -> Result<(), GpuError> {
+    let vertex_module = match create_shader_module(
+        dev.device, vertex_words, "vkCreateShaderModule(shadow vs)",
+    ) {
+        Ok(m) => m,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let fragment_module = match create_shader_module(
+        dev.device, fragment_words, "vkCreateShaderModule(shadow fs)",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyShaderModule(
+                dev.device, vertex_module, std::ptr::null());
+            return Err(from_probe(e));
+        }
+    };
+    let outcome = rasterize_with_modules(
+        dev, images, res, desc, layout, vertex_module, fragment_module,
+    );
+    vkDestroyShaderModule(dev.device, fragment_module, std::ptr::null());
+    vkDestroyShaderModule(dev.device, vertex_module, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_modules(
+    dev: &FogDevice,
+    images: &ShadowImages,
+    res: u32,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+) -> Result<(), GpuError> {
+    let render_pass = match create_geometry_render_pass(dev.device) {
+        Ok(r) => r,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_render_pass(
+        dev, images, res, desc, layout, vertex_module,
+        fragment_module, render_pass,
+    );
+    vkDestroyRenderPass(dev.device, render_pass, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_render_pass(
+    dev: &FogDevice,
+    images: &ShadowImages,
+    res: u32,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+) -> Result<(), GpuError> {
+    let views = [
+        images.dummy.view,
+        images.depth_value.view,
+        images.depth_test.view,
+    ];
+    let framebuffer = match create_framebuffer(
+        dev.device, render_pass, &views, res, res,
+    ) {
+        Ok(f) => f,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = rasterize_with_framebuffer(
+        dev, res, desc, layout, vertex_module, fragment_module,
+        render_pass, framebuffer,
+    );
+    vkDestroyFramebuffer(dev.device, framebuffer, std::ptr::null());
+    outcome
+}
+
+unsafe fn rasterize_with_framebuffer(
+    dev: &FogDevice,
+    res: u32,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+) -> Result<(), GpuError> {
+    let pipeline = match create_pass_pipeline(
+        dev.device,
+        vertex_module,
+        fragment_module,
+        layout,
+        render_pass,
+        res,
+        res,
+        2,
+        true,
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = submit_casters(
+        dev, res, desc, layout, render_pass, framebuffer, pipeline,
+    );
+    vkDestroyPipeline(dev.device, pipeline, std::ptr::null());
+    outcome
+}
+
+unsafe fn submit_casters(
+    dev: &FogDevice,
+    res: u32,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+) -> Result<(), GpuError> {
+    let (bytes, vertex_count) = occluder_vertex_bytes();
+    let vertices = match upload_host_buffer(
+        dev.device,
+        &dev.type_flags,
+        VK_BUFFER_USAGE_VERTEX_BUFFER,
+        &bytes,
+        "eevee shadow casters",
+    ) {
+        Ok(b) => b,
+        Err(e) => return Err(from_geometry(e)),
+    };
+    // Clear: dummy magenta, depth value 1.0, D32 1.0.
+    let clear = [
+        1.0f32, 0.0, 1.0, 1.0,
+        1.0, 0.0, 0.0, 0.0,
+        1.0, 0.0, 0.0, 0.0,
+    ];
+    let submit = PassSubmit {
+        render_pass,
+        framebuffer,
+        pipeline,
+        layout,
+        set: desc.set,
+        vertex_buffer: vertices.buffer,
+        vertex_count,
+        clear,
+        clear_count: 3,
+        copy_image: 0,
+    };
+    let outcome = submit_pass(
+        dev.device, dev.queue, dev.family, &submit, res, res, 0, 0,
+    );
+    vertices.destroy(dev.device);
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(e) => Err(from_probe(e)),
+    }
+}
+
+/// Count receiver pixel classes from RGBA8 readback,
+/// exact CPU class colours.
+fn count_receiver_classes(rgba: &[u8]) -> (usize, usize, usize, usize) {
+    let mut lit = 0usize;
+    let mut shadow = 0usize;
+    let mut foot = 0usize;
+    let mut other = 0usize;
+    let mut i = 0usize;
+    while i + 4 <= rgba.len() {
+        let rgb = (rgba[i], rgba[i + 1], rgba[i + 2]);
+        if rgb == (232, 214, 170) || rgb == (204, 184, 138) {
+            lit += 1;
+        } else if rgb == (52, 58, 84) || rgb == (40, 46, 68) {
+            shadow += 1;
+        } else if rgb == (176, 84, 52) {
+            foot += 1;
+        } else {
+            other += 1;
+        }
+        i += 4;
+    }
+    (lit, shadow, foot, other)
+}
+
+/// Filled texels from viz readback: clear texels are
+/// the dark slate (20,20,31)-ish, occluder texels warm
+/// with R > 100 (depth z <= ~0.55 -> 1-z >= 0.45).
+fn count_filled(viz_rgba: &[u8]) -> usize {
+    let mut filled = 0usize;
+    let mut i = 0usize;
+    while i + 4 <= viz_rgba.len() {
+        if viz_rgba[i] > 100 {
+            filled += 1;
+        }
+        i += 4;
+    }
+    filled
+}
+
+/// Full GPU shadow chain: caster raster -> barrier ->
+/// viz readback -> receiver readback.
+pub unsafe fn run_gpu_shadow(
+    dev: &FogDevice,
+) -> Result<GpuShadowResult, GpuError> {
+    let vertex_words = match lower_vertex(
+        SHADOW_VERTEX_GLSL, "shadow vertex",
+    ) {
+        Ok(w) => w,
+        Err(m) => return Err(GpuError::Err(m)),
+    };
+    let fragment_words = match lower_fragment(
+        SHADOW_FRAGMENT_GLSL, "shadow fragment",
+    ) {
+        Ok(w) => w,
+        Err(m) => return Err(GpuError::Err(m)),
+    };
+    let fullscreen_words = match lower_vertex(
+        FULLSCREEN_VERTEX_GLSL, "fullscreen vertex",
+    ) {
+        Ok(w) => w,
+        Err(m) => return Err(GpuError::Err(m)),
+    };
+    let viz_words = match lower_fragment(
+        SHADOW_VIZ_FRAGMENT_GLSL, "shadow viz fragment",
+    ) {
+        Ok(w) => w,
+        Err(m) => return Err(GpuError::Err(m)),
+    };
+    let receiver_words = match lower_fragment(
+        RECEIVER_FRAGMENT_GLSL, "receiver fragment",
+    ) {
+        Ok(w) => w,
+        Err(m) => return Err(GpuError::Err(m)),
+    };
+    let sampler = match create_nearest_sampler(dev.device) {
+        Ok(s) => s,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_gpu_shadow_inner(
+        dev, sampler, &vertex_words, &fragment_words,
+        &fullscreen_words, &viz_words, &receiver_words,
+    );
+    vkDestroySampler(dev.device, sampler, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_gpu_shadow_inner(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    fullscreen_words: &[u32],
+    viz_words: &[u32],
+    receiver_words: &[u32],
+) -> Result<GpuShadowResult, GpuError> {
+    let images = create_shadow_images(dev)?;
+    let outcome = run_with_shadow_images(
+        dev, sampler, &images, vertex_words, fragment_words,
+        fullscreen_words, viz_words, receiver_words,
+    );
+    images.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_with_shadow_images(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    images: &ShadowImages,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    fullscreen_words: &[u32],
+    viz_words: &[u32],
+    receiver_words: &[u32],
+) -> Result<GpuShadowResult, GpuError> {
+    rasterize_casters(dev, images, vertex_words, fragment_words)?;
+    barrier_to_sampled(dev, &[images.depth_value.image])?;
+    let res = SHADOW_RES as u32;
+    // Viz pass: sample depth map, readback RGBA8.
+    let viz_info = DescriptorImageInfo {
+        sampler,
+        image_view: images.depth_value.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let viz_bindings = [(0u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                         VK_SHADER_STAGE_FRAGMENT)];
+    let viz_writes = [image_write(0, &viz_info)];
+    let (viz_image, viz_bytes) = run_fullscreen_pass(
+        dev, sampler, fullscreen_words, viz_words, &viz_bindings,
+        &viz_writes, res, res, VK_FORMAT_R8G8B8A8_UNORM,
+        [0.0, 0.0, 0.0, 1.0], true, "eevee shadow viz",
+    )?;
+    viz_image.destroy(dev.device);
+    let viz_rgba = match viz_bytes {
+        Some(b) => b,
+        None => {
+            return Err(GpuError::Err(String::from(
+                "shadow viz readback missing",
+            )))
+        }
+    };
+    // Receiver pass: uniform basis/params + shadow map.
+    let (u, v, l) = shadow_basis();
+    let bias_z = (DEPTH_BIAS / (2.0 * SHADOW_HALF)) as f32;
+    let uniform_values: [f32; 20] = [
+        u[0] as f32, u[1] as f32, u[2] as f32, 0.0,
+        v[0] as f32, v[1] as f32, v[2] as f32, 0.0,
+        l[0] as f32, l[1] as f32, l[2] as f32, 0.0,
+        SHADOW_HALF as f32, bias_z,
+        GROUND_HALF_X as f32, GROUND_HALF_Z as f32,
+        IMAGE_W as f32, IMAGE_H as f32, SHADOW_RES as f32, 0.0,
+    ];
+    let uniform = uniform_buffer(
+        dev, &uniform_values, "eevee receiver uniform",
+    )?;
+    let outcome = run_receiver(
+        dev, sampler, images, fullscreen_words, receiver_words,
+        &uniform,
+    );
+    uniform.destroy(dev.device);
+    let receiver_rgba = outcome?;
+    let (lit, shadow, foot, other) =
+        count_receiver_classes(&receiver_rgba);
+    Ok(GpuShadowResult {
+        depth_filled_texels: count_filled(&viz_rgba),
+        lit_px: lit,
+        shadow_px: shadow,
+        footprint_px: foot,
+        other_px: other,
+        viz_rgba,
+        receiver_rgba,
+        vertex_words: vertex_words.len(),
+        fragment_words: fragment_words.len(),
+    })
+}
+
+unsafe fn run_receiver(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    images: &ShadowImages,
+    fullscreen_words: &[u32],
+    receiver_words: &[u32],
+    uniform: &HostBuffer,
+) -> Result<Vec<u8>, GpuError> {
+    let info = buffer_info(uniform);
+    let image_info = DescriptorImageInfo {
+        sampler,
+        image_view: images.depth_value.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let bindings = [
+        (0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_SHADER_STAGE_FRAGMENT),
+        (1u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_SHADER_STAGE_FRAGMENT),
+    ];
+    let writes = [buffer_write(0, &info), image_write(1, &image_info)];
+    let (image, bytes) = run_fullscreen_pass(
+        dev, sampler, fullscreen_words, receiver_words, &bindings,
+        &writes, IMAGE_W as u32, IMAGE_H as u32,
+        VK_FORMAT_R8G8B8A8_UNORM, [0.0, 0.0, 0.0, 1.0], true,
+        "eevee shadow receiver",
+    )?;
+    image.destroy(dev.device);
+    match bytes {
+        Some(b) => Ok(b),
+        None => Err(GpuError::Err(String::from(
+            "receiver readback missing",
+        ))),
+    }
+}

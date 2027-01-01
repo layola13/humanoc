@@ -1,0 +1,231 @@
+// Standalone GPU probe binary root for hb_eevee_light
+// (eevee line 3, GPU round). Separate crate root
+// because GPU execution needs hb_gpu's foreign-code
+// link chain (rattle imports/image/link, probe.ml)
+// and hb_gpu must not link into hb_cli or this crate's
+// CPU lib/main roots. Prints key=value GPU stats next
+// to the CPU reference numbers, writes evidence PPMs
+// to argv[1] prefix (default build/eevee-light-gpu):
+//   <prefix>-shadow.ppm    shadow-map viz readback
+//   <prefix>-receiver.ppm  receiver readback
+//   <prefix>-culling.ppm   candidate-count viz
+// Exit 3 = no usable Vulkan ICD/device (loud BLOCKED,
+// registered degradation), 1 = failure, 0 = ran.
+// bob traced remains sole acceptance; evidence never
+// enters preview/ or the similarity ledger.
+
+mod cascade;
+mod culling;
+mod exec_atlas;
+mod exec_culling;
+mod exec_shadowmap;
+mod gpu_culling;
+mod gpu_pass;
+mod gpu_shadow;
+mod gpu_shaders;
+mod light;
+mod shadow;
+
+use hb_gpu::fog_device::{
+    bring_up_fog_device, teardown_fog_device,
+};
+
+use crate::gpu_pass::{err_string, GpuError};
+
+fn say(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().write_all(b"\n");
+}
+
+fn write_ppm(path: &str, rgba: &[u8], w: usize, h: usize) -> bool {
+    let header = format!("P6\n{} {}\n255\n", w, h);
+    let mut ppm: Vec<u8> = Vec::new();
+    let hb = header.as_bytes();
+    let mut i = 0usize;
+    while i < hb.len() {
+        ppm.push(hb[i]);
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i + 4 <= rgba.len() {
+        ppm.push(rgba[i]);
+        ppm.push(rgba[i + 1]);
+        ppm.push(rgba[i + 2]);
+        i += 4;
+    }
+    match std::fs::write(path, &ppm[..]) {
+        Ok(()) => {
+            say(format!("evidence_ppm={} bytes={}", path, ppm.len())
+                .as_str());
+            true
+        }
+        Err(e) => {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(
+                format!("evidence ppm write FAILED {}: {}\n", path, e)
+                    .as_bytes(),
+            );
+            false
+        }
+    }
+}
+
+fn main() {
+    let mut prefix = String::from("build/eevee-light-gpu");
+    let mut argi = 0usize;
+    for arg in std::env::args() {
+        if argi == 1 {
+            prefix = arg;
+        }
+        argi += 1;
+    }
+    // Compute face probe first: lowering refusal is
+    // evidence, printed whether or not a device exists.
+    match gpu_shaders::compute_lowering_probe() {
+        Ok(words) => {
+            say(format!(
+                "gpu_compute_lowering_blocked=0 words={}",
+                words.len()
+            )
+            .as_str());
+        }
+        Err(message) => {
+            say("gpu_compute_lowering_blocked=1");
+            say(format!("gpu_compute_blocked_reason={}", message)
+                .as_str());
+        }
+    }
+    say("gpu_compute_dispatch_blocked=1");
+    // CPU reference numbers (same scene/formulas).
+    let cpu_cull = exec_culling::run_culling_exec();
+    let (_, cpu_shadow) = exec_shadowmap::render_receiver_ppm();
+    let (cpu_zbin_nonempty, cpu_zbin_width_sum, cpu_zbin_width_max) =
+        gpu_culling::cpu_zbin_stats();
+    say(format!("cpu_cull_visible={}", cpu_cull.visible).as_str());
+    say(format!("cpu_cull_avg_tile_list={:.4}", cpu_cull.avg_tile_list)
+        .as_str());
+    say(format!("cpu_cull_max_tile_list={}", cpu_cull.max_tile_list)
+        .as_str());
+    say(format!("cpu_cull_empty_tiles={}", cpu_cull.empty_tiles)
+        .as_str());
+    say(format!("cpu_cull_avg_candidates={:.4}",
+                cpu_cull.avg_candidates)
+        .as_str());
+    say(format!("cpu_cull_max_candidates={}", cpu_cull.max_candidates)
+        .as_str());
+    say(format!("cpu_cull_samples={}", cpu_cull.samples).as_str());
+    say(format!("cpu_zbin_nonempty={}", cpu_zbin_nonempty).as_str());
+    say(format!("cpu_zbin_width_sum={}", cpu_zbin_width_sum).as_str());
+    say(format!("cpu_zbin_width_max={}", cpu_zbin_width_max).as_str());
+    say(format!("cpu_shadow_depth_filled={}",
+                cpu_shadow.depth_filled_texels)
+        .as_str());
+    say(format!("cpu_shadow_lit_px={}", cpu_shadow.lit_px).as_str());
+    say(format!("cpu_shadow_shadow_px={}", cpu_shadow.shadow_px)
+        .as_str());
+    say(format!("cpu_shadow_footprint_px={}",
+                cpu_shadow.footprint_px)
+        .as_str());
+
+    let dev = unsafe {
+        match bring_up_fog_device(b"hb_eevee_light_gpu\0") {
+            Ok(d) => d,
+            Err(outcome) => {
+                let e = gpu_pass::from_probe(outcome);
+                use std::io::Write;
+                let _ = std::io::stderr().write_all(
+                    format!("{}\n", err_string(&e)).as_bytes(),
+                );
+                match e {
+                    GpuError::Blocked(_) => std::process::exit(3),
+                    GpuError::Err(_) => std::process::exit(1),
+                }
+            }
+        }
+    };
+    say(format!("gpu_device={}", dev.name).as_str());
+    let shadow_outcome = unsafe { gpu_shadow::run_gpu_shadow(&dev) };
+    let shadow = match shadow_outcome {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe { teardown_fog_device(&dev) };
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(
+                format!("gpu shadow {}\n", err_string(&e)).as_bytes(),
+            );
+            match e {
+                GpuError::Blocked(_) => std::process::exit(3),
+                GpuError::Err(_) => std::process::exit(1),
+            }
+        }
+    };
+    say(format!("gpu_shadow_vertex_words={}", shadow.vertex_words)
+        .as_str());
+    say(format!("gpu_shadow_fragment_words={}", shadow.fragment_words)
+        .as_str());
+    say(format!("gpu_shadow_depth_filled={}",
+                shadow.depth_filled_texels)
+        .as_str());
+    say(format!("gpu_shadow_lit_px={}", shadow.lit_px).as_str());
+    say(format!("gpu_shadow_shadow_px={}", shadow.shadow_px).as_str());
+    say(format!("gpu_shadow_footprint_px={}", shadow.footprint_px)
+        .as_str());
+    say(format!("gpu_shadow_other_px={}", shadow.other_px).as_str());
+    let cull_outcome = unsafe { gpu_culling::run_gpu_culling(&dev) };
+    let cull = match cull_outcome {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe { teardown_fog_device(&dev) };
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(
+                format!("gpu culling {}\n", err_string(&e)).as_bytes(),
+            );
+            match e {
+                GpuError::Blocked(_) => std::process::exit(3),
+                GpuError::Err(_) => std::process::exit(1),
+            }
+        }
+    };
+    unsafe { teardown_fog_device(&dev) };
+    say(format!("gpu_cull_visible={}", cull.visible).as_str());
+    say(format!("gpu_cull_tiles={}", cull.tiles).as_str());
+    say(format!("gpu_cull_avg_tile_list={:.4}", cull.tile_avg_list)
+        .as_str());
+    say(format!("gpu_cull_max_tile_list={}", cull.tile_max_list)
+        .as_str());
+    say(format!("gpu_cull_empty_tiles={}", cull.tile_empty).as_str());
+    say(format!("gpu_zbin_nonempty={}", cull.zbin_nonempty).as_str());
+    say(format!("gpu_zbin_width_sum={}", cull.zbin_width_sum).as_str());
+    say(format!("gpu_zbin_width_max={}", cull.zbin_width_max).as_str());
+    say(format!("gpu_cull_samples={}", cull.samples).as_str());
+    say(format!("gpu_cull_candidate_total={}", cull.candidate_total)
+        .as_str());
+    say(format!("gpu_cull_avg_candidates={:.4}", cull.candidate_avg)
+        .as_str());
+    say(format!("gpu_cull_max_candidates={}", cull.candidate_max)
+        .as_str());
+    let mut ok = true;
+    ok = write_ppm(
+        format!("{}-shadow.ppm", prefix).as_str(),
+        &shadow.viz_rgba,
+        exec_shadowmap::SHADOW_RES,
+        exec_shadowmap::SHADOW_RES,
+    ) && ok;
+    ok = write_ppm(
+        format!("{}-receiver.ppm", prefix).as_str(),
+        &shadow.receiver_rgba,
+        exec_shadowmap::IMAGE_W,
+        exec_shadowmap::IMAGE_H,
+    ) && ok;
+    ok = write_ppm(
+        format!("{}-culling.ppm", prefix).as_str(),
+        &cull.candidate_rgba,
+        cull.candidate_w,
+        cull.candidate_h,
+    ) && ok;
+    if !ok {
+        std::process::exit(1);
+    }
+    say("gpu_light_ok=1");
+}

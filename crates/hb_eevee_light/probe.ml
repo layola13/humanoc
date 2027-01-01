@@ -9,7 +9,20 @@
      ocaml -I tools crates/hb_eevee_light/probe.ml
    Env: RATTLE, RATTLE_SRC as in tools/build.ml.
    bob traced stays sole acceptance; the PPM is an
-   execution artifact, never preview/ledger material. *)
+   execution artifact, never preview/ledger material.
+   GPU round: also builds src/gpu_main.rt through the
+   foreign-code chain (rattle imports/image/link,
+   hb_gpu + hb_pc_spirv + hb_pc_graphics as library
+   crates, intermediates in build/eevee-light-gpu-obj/)
+   and runs it on SwiftShader
+   (VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json
+   when present), asserting GPU readback numbers
+   against the CPU reference within stated bands and
+   verifying evidence PPMs build/eevee-light-gpu-*.ppm
+   byte by byte. No ICD/device = loud failure here
+   (evidence is required on this machine), never a
+   fake pass. *)
+#load "unix.cma";;
 #use "rattle_std.ml";;
 
 let getenv_or k d = try Sys.getenv k with Not_found -> d
@@ -36,6 +49,159 @@ let count_lines path =
   let n = ref 0 in
   String.iter (fun c -> if c = '\n' then incr n) s;
   !n
+
+let value_of output key =
+  let needle = key ^ "=" in
+  let lh = String.length output and ln = String.length needle in
+  let rec find i =
+    if i + ln > lh then failwith ("missing probe key " ^ key)
+    else if String.sub output i ln = needle
+            && (i = 0 || output.[i - 1] = '\n') then i + ln
+    else find (i + 1)
+  in
+  let start = find 0 in
+  let stop = ref start in
+  while
+    !stop < lh
+    && (let c = output.[!stop] in
+        (c >= '0' && c <= '9') || c = '.' || c = '-' || c = 'e')
+  do
+    incr stop
+  done;
+  float_of_string (String.sub output start (!stop - start))
+
+(* ---- GPU probe build (foreign-code chain) ---- *)
+
+let gpu_obj_dir = "build/eevee-light-gpu-obj"
+let gpu_bin = "build/eevee-light-gpu"
+let gpu_prefix = "build/eevee-light-gpu"
+
+(* name, root, deps, src dir scanned for staleness *)
+let gpu_crates = [
+  ("hb_pc_spirv", "crates/hb_pc_spirv/src/lib.rt",
+   ["core"; "std"], "crates/hb_pc_spirv/src");
+  ("hb_pc_graphics", "crates/hb_pc_graphics/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"], "crates/hb_pc_graphics/src");
+  ("hb_gpu", "crates/hb_gpu/src/lib.rt",
+   ["core"; "std"; "hb_pc_spirv"; "hb_pc_graphics"],
+   "crates/hb_gpu/src");
+  ("hb_eevee_light_gpu", crate ^ "/src/gpu_main.rt",
+   ["core"; "std"; "hb_gpu"; "hb_pc_spirv"], crate ^ "/src");
+]
+
+let gpu_artifact name ext =
+  if List.exists (fun (n, _, _, _) -> n = name) gpu_crates
+  then gpu_obj_dir ^ "/" ^ name ^ ext
+  else Rattle_std.artifact name ext
+
+let rec gpu_transitive name =
+  let deps =
+    match List.find_opt (fun (n, _, _, _) -> n = name) gpu_crates with
+    | Some (_, _, deps, _) -> deps
+    | None ->
+        (match List.assoc_opt name Rattle_std.crates with
+         | Some deps -> deps
+         | None -> [])
+  in
+  let below = List.concat_map (fun d -> gpu_transitive d @ [d]) deps in
+  List.fold_left
+    (fun acc d -> if List.mem d acc then acc else acc @ [d])
+    [] below
+
+let mtime p = try (Unix.stat p).Unix.st_mtime with _ -> 0.0
+
+let rec collect_rt dir acc =
+  let entries = try Sys.readdir dir |> Array.to_list with _ -> [] in
+  List.fold_left
+    (fun acc e ->
+       let p = dir ^ "/" ^ e in
+       if (try Sys.is_directory p with _ -> false)
+       then collect_rt p acc
+       else if Filename.check_suffix e ".rt" then p :: acc
+       else acc)
+    acc entries
+
+let run_cmd args =
+  Printf.printf "+ %s\n%!" (String.concat " " args);
+  let code =
+    Sys.command (String.concat " " (List.map Filename.quote args))
+  in
+  if code <> 0 then begin
+    Printf.eprintf "probe: command failed (exit %d): %s\n" code
+      (String.concat " " args);
+    exit code
+  end
+
+let build_gpu_crate rattle (name, root, deps, src_dir) =
+  let rti = gpu_artifact name ".rti" in
+  let rtc = gpu_artifact name ".rtc" in
+  let rtb = gpu_artifact name ".rtb" in
+  let rtg = gpu_artifact name ".rtg" in
+  let rts = gpu_artifact name ".rts" in
+  let stale =
+    not (Sys.file_exists rts)
+    || List.exists (fun p -> mtime p > mtime rts)
+         (collect_rt src_dir [])
+    || List.exists
+         (fun d -> mtime (gpu_artifact d ".rti") > mtime rts)
+         (gpu_transitive name)
+  in
+  if not stale then
+    Printf.printf "gpu probe: %s cached\n%!" name
+  else begin
+    let dep_args =
+      List.concat_map
+        (fun d -> [ "--interface"; gpu_artifact d ".rti";
+                    "--codegen-interface"; gpu_artifact d ".rtc" ])
+        deps
+    in
+    let step s extra =
+      run_cmd ([ rattle; s; "--crate-name"; name;
+                 "--library-crates"; Rattle_std.library_crates ]
+               @ extra)
+    in
+    step "interface"
+      ([ "--output"; rti; "--codegen-output"; rtc ] @ dep_args @ [ root ]);
+    step "bodies"
+      ([ "--output"; rtb; "--export-output"; rtg ] @ dep_args @ [ root ]);
+    step "object"
+      ([ "--output"; rts; rtb ]
+       @ List.map (fun d -> gpu_artifact d ".rtg")
+           (gpu_transitive name))
+  end
+
+let build_gpu_probe rattle lib =
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote gpu_obj_dir));
+  ignore (Rattle_std.ensure ~rattle ~lib);
+  List.iter (build_gpu_crate rattle) gpu_crates;
+  let std_names = String.split_on_char ',' Rattle_std.library_crates in
+  let objects =
+    List.map (fun d -> Rattle_std.artifact d ".rts") std_names
+    @ List.map (fun (n, _, _, _) -> gpu_artifact n ".rts") gpu_crates
+  in
+  let imports_o = gpu_obj_dir ^ "/hb_eevee_light_gpu.imports.o" in
+  let image = gpu_obj_dir ^ "/hb_eevee_light_gpu.image" in
+  run_cmd ([ rattle; "imports"; "--crate-name"; "hb_eevee_light_gpu";
+             "--library-crates"; Rattle_std.library_crates;
+             "--output"; imports_o ] @ objects);
+  let vulkan_flag =
+    match Sys.getenv_opt "VULKAN_LIB" with
+    | Some v -> v
+    | None ->
+        let candidates =
+          [ "/usr/lib/x86_64-linux-gnu/libvulkan.so";
+            "/usr/lib/libvulkan.so"; "/usr/local/lib/libvulkan.so" ]
+        in
+        if List.exists Sys.file_exists candidates then "-lvulkan"
+        else "-l:libvulkan.so.1"
+  in
+  let cc = getenv_or "CC" "cc" in
+  run_cmd [ cc; imports_o; "-o"; image; vulkan_flag;
+            "-lpthread"; "-ldl"; "-lm" ];
+  run_cmd ([ rattle; "link"; "--crate-name"; "hb_eevee_light_gpu";
+             "--library-crates"; Rattle_std.library_crates;
+             "--output"; gpu_bin; "--unproved"; "--image"; image ]
+           @ objects)
 
 let () =
   ignore (Sys.command "mkdir -p build");
@@ -150,11 +316,141 @@ let () =
     (value "shadow_depth_filled" > 0.
      && value "shadow_depth_filled" < 256. *. 256.)
     (Printf.sprintf "%.0f/65536 texels" (value "shadow_depth_filled"));
+  (* GPU execution: build gpu_main, run on SwiftShader,
+     assert readback vs CPU reference. *)
+  build_gpu_probe rattle lib;
+  let gpu_txt = Filename.temp_file "hb_eevee_light_gpu" ".txt" in
+  let icd = "/opt/meta-chromium/vk_swiftshader_icd.json" in
+  let env_prefix =
+    if Sys.file_exists icd
+    then "VK_ICD_FILENAMES=" ^ Filename.quote icd ^ " "
+    else ""
+  in
+  let gpu_code =
+    Sys.command
+      (env_prefix ^ Filename.quote gpu_bin ^ " "
+       ^ Filename.quote gpu_prefix
+       ^ " > " ^ Filename.quote gpu_txt ^ " 2>&1")
+  in
+  let gpu_output = read_file gpu_txt in
+  print_string gpu_output;
+  check "gpu probe ran (exit 0, not BLOCKED)"
+    (gpu_code = 0)
+    (Printf.sprintf "exit %d" gpu_code);
+  if gpu_code = 0 then begin
+    let gv = value_of gpu_output in
+    check "compute lowering loud blocked"
+      (gv "gpu_compute_lowering_blocked" = 1.
+       && gv "gpu_compute_dispatch_blocked" = 1.) "";
+    check "gpu cull visible = cpu"
+      (gv "gpu_cull_visible" = gv "cpu_cull_visible"
+       && gv "gpu_cull_samples" = gv "cpu_cull_samples")
+      (Printf.sprintf "visible %.0f samples %.0f"
+         (gv "gpu_cull_visible") (gv "gpu_cull_samples"));
+    check "gpu tile list avg/max/empty ~ cpu"
+      (abs_float (gv "gpu_cull_avg_tile_list"
+                  -. gv "cpu_cull_avg_tile_list") <= 0.01
+       && abs_float (gv "gpu_cull_max_tile_list"
+                     -. gv "cpu_cull_max_tile_list") <= 2.
+       && gv "gpu_cull_empty_tiles" = gv "cpu_cull_empty_tiles")
+      (Printf.sprintf "avg %.4f vs %.4f max %.0f vs %.0f"
+         (gv "gpu_cull_avg_tile_list") (gv "cpu_cull_avg_tile_list")
+         (gv "gpu_cull_max_tile_list") (gv "cpu_cull_max_tile_list"));
+    check "gpu zbin nonempty/width ~ cpu"
+      (abs_float (gv "gpu_zbin_nonempty"
+                  -. gv "cpu_zbin_nonempty") <= 8.
+       && abs_float (gv "gpu_zbin_width_sum"
+                     -. gv "cpu_zbin_width_sum")
+          <= 0.01 *. gv "cpu_zbin_width_sum"
+       && abs_float (gv "gpu_zbin_width_max"
+                     -. gv "cpu_zbin_width_max") <= 2.)
+      (Printf.sprintf "nonempty %.0f/%.0f width_sum %.0f/%.0f max %.0f/%.0f"
+         (gv "gpu_zbin_nonempty") (gv "cpu_zbin_nonempty")
+         (gv "gpu_zbin_width_sum") (gv "cpu_zbin_width_sum")
+         (gv "gpu_zbin_width_max") (gv "cpu_zbin_width_max"));
+    check "gpu candidate avg/max ~ cpu"
+      (abs_float (gv "gpu_cull_avg_candidates"
+                  -. gv "cpu_cull_avg_candidates") <= 0.01
+       && abs_float (gv "gpu_cull_max_candidates"
+                     -. gv "cpu_cull_max_candidates") <= 2.)
+      (Printf.sprintf "avg %.4f vs %.4f max %.0f vs %.0f total %.0f"
+         (gv "gpu_cull_avg_candidates") (gv "cpu_cull_avg_candidates")
+         (gv "gpu_cull_max_candidates") (gv "cpu_cull_max_candidates")
+         (gv "gpu_cull_candidate_total"));
+    check "gpu shadow depth filled ~ cpu (2%)"
+      (abs_float (gv "gpu_shadow_depth_filled"
+                  -. gv "cpu_shadow_depth_filled")
+       <= 0.02 *. gv "cpu_shadow_depth_filled")
+      (Printf.sprintf "%.0f vs %.0f"
+         (gv "gpu_shadow_depth_filled")
+         (gv "cpu_shadow_depth_filled"));
+    check "gpu receiver lit/shadow/footprint ~ cpu"
+      (gv "gpu_shadow_other_px" = 0.
+       && abs_float (gv "gpu_shadow_shadow_px"
+                     -. gv "cpu_shadow_shadow_px")
+          <= 0.03 *. gv "cpu_shadow_shadow_px"
+       && abs_float (gv "gpu_shadow_lit_px"
+                     -. gv "cpu_shadow_lit_px")
+          <= 0.03 *. gv "cpu_shadow_lit_px"
+       && abs_float (gv "gpu_shadow_footprint_px"
+                     -. gv "cpu_shadow_footprint_px")
+          <= 0.02 *. gv "cpu_shadow_footprint_px")
+      (Printf.sprintf "lit %.0f/%.0f shadow %.0f/%.0f foot %.0f/%.0f other %.0f"
+         (gv "gpu_shadow_lit_px") (gv "cpu_shadow_lit_px")
+         (gv "gpu_shadow_shadow_px") (gv "cpu_shadow_shadow_px")
+         (gv "gpu_shadow_footprint_px") (gv "cpu_shadow_footprint_px")
+         (gv "gpu_shadow_other_px"));
+    (* Evidence PPMs: header/size + class counts. *)
+    let check_ppm path w h =
+      let ppm = read_file path in
+      let header = Printf.sprintf "P6\n%d %d\n255\n" w h in
+      let ok =
+        String.length ppm = String.length header + w * h * 3
+        && String.sub ppm 0 (String.length header) = header
+      in
+      check ("evidence ppm " ^ path) ok
+        (Printf.sprintf "%d bytes" (String.length ppm));
+      (ppm, String.length header)
+    in
+    let (recv_ppm, recv_hlen) =
+      check_ppm (gpu_prefix ^ "-receiver.ppm") 320 240 in
+    let rlit = ref 0 and rshadow = ref 0 and rfoot = ref 0 in
+    for i = 0 to 320 * 240 - 1 do
+      let rgb =
+        (Char.code recv_ppm.[recv_hlen + i * 3],
+         Char.code recv_ppm.[recv_hlen + i * 3 + 1],
+         Char.code recv_ppm.[recv_hlen + i * 3 + 2])
+      in
+      if rgb = (232, 214, 170) || rgb = (204, 184, 138)
+      then incr rlit
+      else if rgb = (52, 58, 84) || rgb = (40, 46, 68)
+      then incr rshadow
+      else if rgb = (176, 84, 52) then incr rfoot
+    done;
+    check "receiver ppm classes match gpu stats"
+      (float_of_int !rlit = gv "gpu_shadow_lit_px"
+       && float_of_int !rshadow = gv "gpu_shadow_shadow_px"
+       && float_of_int !rfoot = gv "gpu_shadow_footprint_px")
+      (Printf.sprintf "lit %d shadow %d foot %d"
+         !rlit !rshadow !rfoot);
+    let (viz_ppm, viz_hlen) =
+      check_ppm (gpu_prefix ^ "-shadow.ppm") 256 256 in
+    let filled = ref 0 in
+    for i = 0 to 256 * 256 - 1 do
+      if Char.code viz_ppm.[viz_hlen + i * 3] > 100 then incr filled
+    done;
+    check "shadow ppm filled matches gpu stats"
+      (float_of_int !filled = gv "gpu_shadow_depth_filled")
+      (Printf.sprintf "filled %d" !filled);
+    ignore (check_ppm (gpu_prefix ^ "-culling.ppm") 1272 30)
+  end;
   (* House rules inside the crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/light.rt"; "src/culling.rt";
       "src/shadow.rt"; "src/cascade.rt"; "src/exec_culling.rt";
       "src/exec_atlas.rt"; "src/exec_shadowmap.rt"; "src/selftest.rt";
+      "src/gpu_shaders.rt"; "src/gpu_pass.rt"; "src/gpu_shadow.rt";
+      "src/gpu_culling.rt"; "src/gpu_main.rt";
       "probe.ml" ]
   in
   List.iter

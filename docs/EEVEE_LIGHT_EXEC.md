@@ -1,9 +1,10 @@
 # EEVEE light/shadow 执行面（线3，eevee 分支）
 
 语义面见 `crates/hb_eevee_light/src/{light,culling,shadow,cascade}.rt`；
-本轮把三条执行链在 CPU 上真跑起来（GPU compute/采样仍大声 blocked，
-`lib.rt` 的 `gpu_execute_culling/shadow` 不变）。GPL 参考只读
-（`~/workspace/refs/blender`），语义重实现、一行未抄。bob traced
+执行链先在 CPU 上真跑（下 §1–3），GPU 轮再把 shadow raster 与
+tiled+Z-bin culling 接真 GPU（§4，SwiftShader readback 与 CPU
+reference 对拍）。GPL 参考只读（`~/workspace/refs/blender`），
+语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
 仍是唯一验收真相：本轮产物不进 `preview/`、不进相似度台账。
 
 ## 跑法
@@ -16,6 +17,12 @@ probe.ml 用 `--unproved` + 预编译 std `.rti`（`tools/rattle_std.ml`）
 独立编译 `src/main.rt`，跑 selftest（35 项，语义 31 + 执行 4）、
 打印 key=value 执行统计、写 `build/eevee_light_shadow.ppm`，并在
 OCaml 侧独立断言数字与 PPM 字节（头/尺寸/三色像素计数）。
+随后以 foreign-code 链（rattle imports/image/link，中间物
+`build/eevee-light-gpu-obj/`）编译独立根 `src/gpu_main.rt`
+（依赖 hb_gpu/hb_pc_spirv/hb_pc_graphics，不链 hb_cli），在
+SwiftShader（`VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json`）
+上运行并断言 GPU readback 与 CPU reference 对拍、证据 PPM
+`build/eevee-light-gpu-{shadow,receiver,culling}.ppm` 逐字节复核。
 
 ## 1. Tiled + Z-bin 光源剔除真执行（`src/exec_culling.rt`）
 
@@ -72,14 +79,66 @@ shadow 4324（5.6%）、遮挡足迹 6400（8.3%），深度图填充
 −light_xz 方向投影对齐值 0.523 > 0，投影方向正确；目检阴影
 为足迹右上方清晰深蓝区，棋盘格在阴影内可辨。
 
+## 4. GPU 执行（`src/gpu_{shaders,pass,shadow,culling,main}.rt`）
+
+自有 GLSL（`gpu_shaders.rt`，语义重写、GPL 一行未抄）经
+hb_pc_spirv `lower_glsl_subset` lowering，hb_gpu 公共 helper
+（fog device/pass 资源、host buffer、image upload）驱动
+SwiftShader Vulkan（device[0] SwiftShader Device (Subzero)，
+api 1.3.0）真 draw + readback。`lib.rt` 的
+`gpu_execute_*` 仍大声 Err：lib 面不能链 hb_gpu（extern 隔离），
+执行面在独立 `gpu_main` probe 根，Err 文案指向该根。
+
+**Shadow**：§3 同场景（18 三角、同一 basis/范围）GPU raster
+进 256×256 R32F light-space depth（MRT out1 + 硬件 D32 LESS
+深度测试，clear 1.0），barrier 后 viz pass 与 receiver pass
+（320×240，单 tap + bias，同 CPU 公式/三色类）采样同一图，
+双 readback。实测对拍（2027-01-01 本机 probe）：
+
+| 项 | GPU | CPU | 差 |
+|---|---|---|---|
+| depth filled texel | 4809 | 4842 | −33（0.7%，光栅边缘规则差） |
+| receiver lit px | 66029 | 66076 | −47 |
+| receiver shadow px | 4371 | 4324 | +47（1.1%） |
+| receiver footprint px | 6400 | 6400 | 0（解析式） |
+| other px | 0 | 0 | — |
+
+probe 断言带：filled ≤2%、lit/shadow ≤3%、footprint ≤2%、
+other=0；证据 PPM 像素类计数与上报数字逐字节一致。
+
+**Culling**：§1 的 select+sort 结果（456 visible）以数据纹理
+上传（centre/radius/z/radius 五行 R32F），三相在 GPU 上建：
+tile bitmap（456×405 R32F，屏幕圆盘 vs margin 扩张 tile rect）、
+zbin（4096×1 R32F packed min/max）、iterator 候选计数
+（53×30 像素网格 × 24 深度梯 = 38160 样本，与 CPU 同布局），
+另 per-tile list 长与 zbin width 两 pass 直读。实测与 CPU
+**精确一致**（f32/f64 无边缘翻转）：tile avg 48.3432/max 80/
+空 0，zbin nonempty 3919/width_sum 224543/width_max 80，
+候选 total 474074/avg 12.4233/max 44。probe 断言带 avg ≤0.01、
+max ≤2（留 f32 边缘余量，不冒充恒等证明）。
+
+**Compute 诚实口径**：真 compute dispatch 仍 blocked，两处
+都在本线改动范围外——hb_pc_spirv lowering 登记 compute stage
+与 SSBO block 为 loud blocked（运行时探针实证：
+`gpu_compute_lowering_blocked=1`，reason
+`GLSL subset lowering: compute stage`），hb_gpu::sys 无
+`vkCreateComputePipelines`/`vkCmdDispatch` 声明（extern 只许
+sys.rt，本线不改 hb_gpu）。故 culling 三相以 fragment
+invocation 一 work item 一片段执行同一算术，是真 GPU 执行、
+**不是 compute dispatch**，不冒充。坏 ICD 负向探针：
+`VK_ICD_FILENAMES=/nonexistent.json` → BLOCKED exit 3。
+
 ## Blocked（如实登记，不假修）
 
-- GPU compute 四相 dispatch、GPU tile tagging / page 渲染、
-  PCF/jitter/ray 采样：无执行器，`gpu_execute_*` 大声 Err。
+- GPU compute 四相 dispatch：见 §4（lowering + sys extern
+  两处范围外缺口）；fragment work-item 形态已真跑。
+- GPU tile tagging / 虚拟阴影 page 渲染、PCF/jitter/ray
+  采样：无执行器（atlas 仍 CPU §2，shadow 单 tap §4）。
 - tile 测试为保守屏幕圆盘，非上游逐 tile frustum/cone 精确
-  测试（候选余量 2.39× 已登记）。
+  测试（候选余量 2.39× 已登记）；GPU 版同公式同余量。
 - atlas 淘汰为 FIFO 最旧优先，非 GPU heap/cache ring 精确
   顺序；超订时上游的粗 LOD tile 回退未执行（只大声计数）。
 - shadow map 为单页正交 + 单 tap；clipmap/cascade 多级、
   cube face 六面、LOD mip 页采样未执行（语义面已落）。
 - DNA/BKE 输入（功率/颜色/可见性）仍为普通参数，未接场景。
+- 真 GPU（非 SwiftShader 软件 Vulkan）帧率/驱动差异未验。

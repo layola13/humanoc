@@ -1,0 +1,502 @@
+// Generic GPU pass plumbing for the eevee light GPU
+// face, built only on hb_gpu's public helpers (fog
+// device bring-up, fog_depth pass resources, geometry
+// host buffers, upsample image upload). No extern
+// declarations here: foreign code stays in hb_gpu::sys
+// by house rule. bob traced remains sole acceptance;
+// nothing here enters preview/ or ledgers.
+
+use hb_gpu::fog_depth::{
+    create_color_render_pass, create_fog_image,
+    create_framebuffer, create_pass_descriptor,
+    create_pass_pipeline, create_pipeline_layout,
+    submit_pass, FogImage, PassSubmit,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::fog_pipeline::submit_image_barriers;
+use hb_gpu::fog_upsample_pipeline::upload_upsample_image;
+use hb_gpu::geometry::{
+    upload_host_buffer, DescriptorBufferInfo, GeometryOutcome,
+    HostBuffer,
+};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+
+/// Blocked = no usable ICD/device (exit 3 in the probe
+/// main, registered degradation); Err = real failure.
+#[derive(Drop)]
+pub enum GpuError {
+    Blocked(String),
+    Err(String),
+}
+
+pub fn from_probe(outcome: ProbeOutcome) -> GpuError {
+    match outcome {
+        ProbeOutcome::Blocked(m) => GpuError::Blocked(m),
+        ProbeOutcome::Err(m) => GpuError::Err(m),
+        ProbeOutcome::Ok(_) => {
+            GpuError::Err(String::from("unexpected probe Ok"))
+        }
+    }
+}
+
+pub fn from_geometry(outcome: GeometryOutcome) -> GpuError {
+    match outcome {
+        GeometryOutcome::Blocked(m) => GpuError::Blocked(m),
+        GeometryOutcome::Err(m) => GpuError::Err(m),
+        GeometryOutcome::Ok(_) => {
+            GpuError::Err(String::from("unexpected geometry Ok"))
+        }
+    }
+}
+
+pub fn err_string(e: &GpuError) -> String {
+    match e {
+        GpuError::Blocked(m) => format!("BLOCKED: {}", m),
+        GpuError::Err(m) => m.clone(),
+    }
+}
+
+/// Pack f32s little-endian (host + Vulkan texel order
+/// on this machine; upload readback-verifies bytes).
+pub fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < values.len() {
+        let bits = values[i].to_bits();
+        out.push((bits & 0xff) as u8);
+        out.push(((bits >> 8) & 0xff) as u8);
+        out.push(((bits >> 16) & 0xff) as u8);
+        out.push(((bits >> 24) & 0xff) as u8);
+        i += 1;
+    }
+    out
+}
+
+pub fn bytes_f32(bytes: &[u8]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let bits = (bytes[i] as u32)
+            | ((bytes[i + 1] as u32) << 8)
+            | ((bytes[i + 2] as u32) << 16)
+            | ((bytes[i + 3] as u32) << 24);
+        out.push(f32::from_bits(bits));
+        i += 4;
+    }
+    out
+}
+
+/// Host-visible uniform buffer holding `values`.
+pub unsafe fn uniform_buffer(
+    dev: &FogDevice,
+    values: &[f32],
+    what: &str,
+) -> Result<HostBuffer, GpuError> {
+    let bytes = f32_bytes(values);
+    match upload_host_buffer(
+        dev.device,
+        &dev.type_flags,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &bytes,
+        what,
+    ) {
+        Ok(b) => Ok(b),
+        Err(e) => Err(from_geometry(e)),
+    }
+}
+
+pub fn buffer_info(buffer: &HostBuffer) -> DescriptorBufferInfo {
+    DescriptorBufferInfo {
+        buffer: buffer.buffer,
+        offset: 0,
+        range: buffer.size,
+    }
+}
+
+/// Sampled R32F data texture uploaded from CPU f32s,
+/// left shader-read-only. Caller destroys the image.
+pub unsafe fn upload_data_texture(
+    dev: &FogDevice,
+    values: &[f32],
+    width: u32,
+    height: u32,
+    what: &str,
+) -> Result<FogImage, GpuError> {
+    if values.len() != (width as usize) * (height as usize) {
+        return Err(GpuError::Err(format!(
+            "{}: {} values for {}x{} texture",
+            what,
+            values.len(),
+            width,
+            height
+        )));
+    }
+    let image = match create_fog_image(
+        dev.device,
+        &dev.type_flags,
+        VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        what,
+    ) {
+        Ok(i) => i,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let bytes = f32_bytes(values);
+    let staging = match upload_host_buffer(
+        dev.device,
+        &dev.type_flags,
+        VK_BUFFER_USAGE_TRANSFER_SRC,
+        &bytes,
+        what,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            image.destroy(dev.device);
+            return Err(from_geometry(e));
+        }
+    };
+    let outcome = upload_upsample_image(
+        dev.device,
+        dev.queue,
+        dev.family,
+        &staging,
+        &image,
+        width,
+        height,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+    );
+    staging.destroy(dev.device);
+    match outcome {
+        Ok(()) => Ok(image),
+        Err(e) => {
+            image.destroy(dev.device);
+            Err(from_probe(e))
+        }
+    }
+}
+
+/// One fullscreen pass into a fresh colour image
+/// (RGBA8 or R32F, 4 bytes/px either way). Optionally
+/// copies the image to a readback buffer in the same
+/// submission. Returns the image (caller destroys;
+/// layout is colour-attachment, or transfer-src when
+/// copied) plus readback bytes when requested.
+/// Bindings/writes follow create_pass_descriptor's
+/// contract (1..=4 bindings, writes dst_set patched).
+pub unsafe fn run_fullscreen_pass(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    bindings: &[(u32, u32, u32)],
+    writes: &[hb_gpu::geometry::WriteDescriptorSet],
+    width: u32,
+    height: u32,
+    format: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+) -> Result<(FogImage, Option<Vec<u8>>), GpuError> {
+    let image = match create_fog_image(
+        dev.device,
+        &dev.type_flags,
+        format,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_SAMPLED
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        width,
+        height,
+        what,
+    ) {
+        Ok(i) => i,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_fullscreen_inner(
+        dev, sampler, vertex_words, fragment_words, bindings,
+        writes, width, height, format, clear, copy_readback,
+        what, &image,
+    );
+    match outcome {
+        Ok(bytes) => Ok((image, bytes)),
+        Err(e) => {
+            image.destroy(dev.device);
+            Err(e)
+        }
+    }
+}
+
+unsafe fn run_fullscreen_inner(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    bindings: &[(u32, u32, u32)],
+    writes: &[hb_gpu::geometry::WriteDescriptorSet],
+    width: u32,
+    height: u32,
+    format: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    let desc = match create_pass_descriptor(
+        dev.device, bindings, writes, sampler,
+    ) {
+        Ok(d) => d,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_with_descriptor(
+        dev, vertex_words, fragment_words, width, height,
+        format, clear, copy_readback, what, image, &desc,
+    );
+    desc.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_with_descriptor(
+    dev: &FogDevice,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    width: u32,
+    height: u32,
+    format: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    let layout = match create_pipeline_layout(dev.device, desc.layout) {
+        Ok(l) => l,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_with_layout(
+        dev, vertex_words, fragment_words, width, height,
+        format, clear, copy_readback, what, image, desc, layout,
+    );
+    vkDestroyPipelineLayout(dev.device, layout, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_with_layout(
+    dev: &FogDevice,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    width: u32,
+    height: u32,
+    format: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    let vertex_module = match create_shader_module(
+        dev.device, vertex_words, "vkCreateShaderModule(fullscreen vs)",
+    ) {
+        Ok(m) => m,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let fragment_module = match create_shader_module(
+        dev.device, fragment_words, "vkCreateShaderModule(pass fs)",
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            vkDestroyShaderModule(
+                dev.device, vertex_module, std::ptr::null());
+            return Err(from_probe(e));
+        }
+    };
+    let outcome = run_with_modules(
+        dev, vertex_module, fragment_module, width, height,
+        format, clear, copy_readback, what, image, desc, layout,
+    );
+    vkDestroyShaderModule(dev.device, fragment_module, std::ptr::null());
+    vkDestroyShaderModule(dev.device, vertex_module, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_with_modules(
+    dev: &FogDevice,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    width: u32,
+    height: u32,
+    format: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    let render_pass = match create_color_render_pass(
+        dev.device,
+        format,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    ) {
+        Ok(r) => r,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_with_render_pass(
+        dev, vertex_module, fragment_module, width, height,
+        clear, copy_readback, what, image, desc, layout,
+        render_pass,
+    );
+    vkDestroyRenderPass(dev.device, render_pass, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_with_render_pass(
+    dev: &FogDevice,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    width: u32,
+    height: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    render_pass: VkHandle,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    let framebuffer = match create_framebuffer(
+        dev.device, render_pass, &[image.view], width, height,
+    ) {
+        Ok(f) => f,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_with_framebuffer(
+        dev, vertex_module, fragment_module, width, height,
+        clear, copy_readback, what, image, desc, layout,
+        render_pass, framebuffer,
+    );
+    vkDestroyFramebuffer(dev.device, framebuffer, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_with_framebuffer(
+    dev: &FogDevice,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    width: u32,
+    height: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    let pipeline = match create_pass_pipeline(
+        dev.device,
+        vertex_module,
+        fragment_module,
+        layout,
+        render_pass,
+        width,
+        height,
+        1,
+        false,
+        false,
+    ) {
+        Ok(p) => p,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = submit_fullscreen(
+        dev, width, height, clear, copy_readback, what, image,
+        desc, layout, render_pass, framebuffer, pipeline,
+    );
+    vkDestroyPipeline(dev.device, pipeline, std::ptr::null());
+    outcome
+}
+
+unsafe fn submit_fullscreen(
+    dev: &FogDevice,
+    width: u32,
+    height: u32,
+    clear: [f32; 4],
+    copy_readback: bool,
+    what: &str,
+    image: &FogImage,
+    desc: &hb_gpu::fog_depth::PassDescriptor,
+    layout: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+) -> Result<Option<Vec<u8>>, GpuError> {
+    // Readback buffer sized w*h*4 (RGBA8 and R32F alike).
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut zeros: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        zeros.push(0);
+        i += 1;
+    }
+    let readback = match upload_host_buffer(
+        dev.device,
+        &dev.type_flags,
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &zeros,
+        what,
+    ) {
+        Ok(b) => b,
+        Err(e) => return Err(from_geometry(e)),
+    };
+    let mut clear12 = [0.0f32; 12];
+    clear12[0] = clear[0];
+    clear12[1] = clear[1];
+    clear12[2] = clear[2];
+    clear12[3] = clear[3];
+    let submit = PassSubmit {
+        render_pass,
+        framebuffer,
+        pipeline,
+        layout,
+        set: desc.set,
+        vertex_buffer: 0,
+        vertex_count: 3,
+        clear: clear12,
+        clear_count: 1,
+        copy_image: if copy_readback { image.image } else { 0 },
+    };
+    let outcome = submit_pass(
+        dev.device,
+        dev.queue,
+        dev.family,
+        &submit,
+        width,
+        height,
+        readback.buffer,
+        readback.memory,
+    );
+    readback.destroy(dev.device);
+    match outcome {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(from_probe(e)),
+    }
+}
+
+/// Colour-attachment -> shader-read barrier for images
+/// a later pass samples (fog_pipeline helper).
+pub unsafe fn barrier_to_sampled(
+    dev: &FogDevice,
+    images: &[VkHandle],
+) -> Result<(), GpuError> {
+    match submit_image_barriers(dev.device, dev.queue, dev.family, images)
+    {
+        Ok(()) => Ok(()),
+        Err(e) => Err(from_probe(e)),
+    }
+}

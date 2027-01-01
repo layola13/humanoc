@@ -1,0 +1,567 @@
+// GPU tiled + Z-bin culling execution (eevee line 3,
+// GPU round): the exec_culling synthetic scene's
+// select+sort result (456 visible locals, CPU data
+// plane) is uploaded as a data texture, and the three
+// culling construction/iterator phases run on GPU as
+// fragment work items (compute dispatch is loud
+// blocked, see gpu_shaders.rt header):
+//   1. tile bitmap build  [visible x tiles] R32F
+//   2. zbin build         [4096 x 1] R32F packed
+//   3. iterator candidate count per CPU fragment
+//      sample (53x30 pixel grid x 24 depth ladder)
+// plus per-tile list lengths and zbin widths for
+// direct readback comparison against the CPU
+// reference (run_culling_exec + build_zbins widths).
+// Same formulas as culling.rt (screen-disc tile test
+// with 0.02-tile margin, zbin scale/bias, iterator
+// intersection); float32 GPU vs float64 CPU edge flips
+// are counted and asserted within a stated band.
+
+use hb_gpu::fog_depth::{
+    buffer_write, create_nearest_sampler, image_write,
+    DescriptorImageInfo, FogImage,
+};
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::sys::*;
+
+use crate::culling::{
+    build_zbins, plan_tiles, select_visible, set_view,
+    sort_visible, zbin_max, zbin_min, CullItem,
+    LightCullingData, TILE_MARGIN,
+};
+use crate::exec_culling::{
+    synthetic_scene, to_cull_item, EXEC_FAR_Z,
+    EXEC_LOCALS, EXEC_NEAR_Z, EXEC_SUNS, EXEC_VIEW_H,
+    EXEC_VIEW_W,
+};
+use crate::gpu_pass::{
+    barrier_to_sampled, buffer_info, bytes_f32, from_probe,
+    run_fullscreen_pass, uniform_buffer, upload_data_texture,
+    GpuError,
+};
+use crate::gpu_shaders::{
+    lower_fragment, lower_vertex, CANDIDATE_FRAGMENT_GLSL,
+    FULLSCREEN_VERTEX_GLSL, TILE_BITMAP_FRAGMENT_GLSL,
+    TILE_COUNT_FRAGMENT_GLSL, ZBIN_FRAGMENT_GLSL,
+    ZBIN_WIDTH_FRAGMENT_GLSL,
+};
+
+pub const SAMPLE_X: usize = 53;
+pub const SAMPLE_Y: usize = 30;
+pub const SAMPLE_DEPTHS: usize = 24;
+
+#[derive(Drop)]
+pub struct GpuCullingResult {
+    pub visible: usize,
+    pub tiles: usize,
+    pub tile_avg_list: f64,
+    pub tile_max_list: usize,
+    pub tile_empty: usize,
+    pub zbin_nonempty: usize,
+    pub zbin_width_sum: usize,
+    pub zbin_width_max: usize,
+    pub samples: usize,
+    pub candidate_total: usize,
+    pub candidate_avg: f64,
+    pub candidate_max: usize,
+    /// Candidate counts as RGBA8 viz (1272x30 scaled),
+    /// evidence image only.
+    pub candidate_rgba: Vec<u8>,
+    pub candidate_w: usize,
+    pub candidate_h: usize,
+}
+
+/// CPU-side sorted visible items + planning, mirroring
+/// run_culling_exec's select/sort/plan exactly.
+#[derive(Drop)]
+struct CullPlan {
+    sorted_items: Vec<CullItem>,
+    tile_size: usize,
+    tile_x_len: usize,
+    tile_y_len: usize,
+    zbin_scale: f64,
+    zbin_bias: f64,
+}
+
+fn build_plan() -> CullPlan {
+    let scene = synthetic_scene();
+    let mut items_all: Vec<CullItem> = Vec::new();
+    let mut i = 0usize;
+    while i < scene.len() {
+        items_all.push(to_cull_item(i, &scene[i]));
+        i += 1;
+    }
+    let mut visible_items: Vec<CullItem> = Vec::new();
+    let mut i = 0usize;
+    while i < items_all.len() {
+        if select_visible(&items_all[i], EXEC_NEAR_Z, EXEC_FAR_Z) {
+            visible_items.push(items_all[i]);
+        }
+        i += 1;
+    }
+    let sorted_source = sort_visible(&visible_items);
+    let mut sorted_items: Vec<CullItem> = Vec::new();
+    let mut s = 0usize;
+    while s < sorted_source.len() {
+        sorted_items.push(items_all[sorted_source[s] as usize]);
+        s += 1;
+    }
+    let (tile_size, tile_x_len, tile_y_len, word_per_tile, _) =
+        plan_tiles(EXEC_LOCALS + EXEC_SUNS, [EXEC_VIEW_W, EXEC_VIEW_H]);
+    let mut data = LightCullingData::zero();
+    data.tile_size = tile_size as f64;
+    data.tile_x_len = tile_x_len as u32;
+    data.tile_y_len = tile_y_len as u32;
+    data.tile_word_len = word_per_tile as u32;
+    data.local_lights_len = EXEC_LOCALS as u32;
+    data.sun_lights_len = EXEC_SUNS as u32;
+    set_view(
+        &mut data,
+        EXEC_NEAR_Z,
+        EXEC_FAR_Z,
+        [EXEC_VIEW_W as f64, EXEC_VIEW_H as f64],
+        false,
+    );
+    CullPlan {
+        sorted_items,
+        tile_size,
+        tile_x_len,
+        tile_y_len,
+        zbin_scale: data.zbin_scale,
+        zbin_bias: data.zbin_bias,
+    }
+}
+
+/// CPU zbin width stats for the readback comparison
+/// (same build_zbins the iterator consumes).
+pub fn cpu_zbin_stats() -> (usize, usize, usize) {
+    let plan = build_plan();
+    let zbins = build_zbins(
+        &plan.sorted_items, plan.zbin_scale, plan.zbin_bias,
+    );
+    let mut nonempty = 0usize;
+    let mut width_sum = 0usize;
+    let mut width_max = 0usize;
+    let mut i = 0usize;
+    while i < zbins.len() {
+        let mn = zbin_min(zbins[i]);
+        let mx = zbin_max(zbins[i]);
+        if mn <= mx {
+            nonempty += 1;
+            let w = (mx - mn + 1) as usize;
+            width_sum += w;
+            if w > width_max {
+                width_max = w;
+            }
+        }
+        i += 1;
+    }
+    (nonempty, width_sum, width_max)
+}
+
+/// Light data texture values [visible x 5 rows]:
+/// centre x/y, screen radius, z_dist, influence radius.
+fn light_texture_values(plan: &CullPlan) -> Vec<f32> {
+    let visible = plan.sorted_items.len();
+    let mut values: Vec<f32> = Vec::new();
+    let mut row = 0usize;
+    while row < 5 {
+        let mut i = 0usize;
+        while i < visible {
+            let item = plan.sorted_items[i];
+            let v = if row == 0 {
+                item.screen_center[0]
+            } else if row == 1 {
+                item.screen_center[1]
+            } else if row == 2 {
+                item.screen_radius
+            } else if row == 3 {
+                item.z_dist
+            } else {
+                item.influence_radius
+            };
+            values.push(v as f32);
+            i += 1;
+        }
+        row += 1;
+    }
+    values
+}
+
+#[derive(Drop)]
+struct CullWords {
+    fullscreen: Vec<u32>,
+    tile_bitmap: Vec<u32>,
+    zbin: Vec<u32>,
+    candidate: Vec<u32>,
+    tile_count: Vec<u32>,
+    zbin_width: Vec<u32>,
+}
+
+fn lower_all() -> Result<CullWords, GpuError> {
+    let map = |r: Result<Vec<u32>, String>| match r {
+        Ok(w) => Ok(w),
+        Err(m) => Err(GpuError::Err(m)),
+    };
+    Ok(CullWords {
+        fullscreen: map(lower_vertex(
+            FULLSCREEN_VERTEX_GLSL, "fullscreen vertex"))?,
+        tile_bitmap: map(lower_fragment(
+            TILE_BITMAP_FRAGMENT_GLSL, "tile bitmap fragment"))?,
+        zbin: map(lower_fragment(
+            ZBIN_FRAGMENT_GLSL, "zbin fragment"))?,
+        candidate: map(lower_fragment(
+            CANDIDATE_FRAGMENT_GLSL, "candidate fragment"))?,
+        tile_count: map(lower_fragment(
+            TILE_COUNT_FRAGMENT_GLSL, "tile count fragment"))?,
+        zbin_width: map(lower_fragment(
+            ZBIN_WIDTH_FRAGMENT_GLSL, "zbin width fragment"))?,
+    })
+}
+
+/// Full GPU culling chain. Images/uniforms are
+/// destroyed on every path after their last use.
+pub unsafe fn run_gpu_culling(
+    dev: &FogDevice,
+) -> Result<GpuCullingResult, GpuError> {
+    let words = lower_all()?;
+    let plan = build_plan();
+    let sampler = match create_nearest_sampler(dev.device) {
+        Ok(s) => s,
+        Err(e) => return Err(from_probe(e)),
+    };
+    let outcome = run_gpu_culling_inner(dev, sampler, &words, &plan);
+    vkDestroySampler(dev.device, sampler, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_gpu_culling_inner(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &CullWords,
+    plan: &CullPlan,
+) -> Result<GpuCullingResult, GpuError> {
+    let visible = plan.sorted_items.len();
+    let tiles = plan.tile_x_len * plan.tile_y_len;
+    let lights = upload_data_texture(
+        dev,
+        &light_texture_values(plan),
+        visible as u32,
+        5,
+        "eevee culling lights",
+    )?;
+    let outcome = run_with_lights(dev, sampler, words, plan, &lights);
+    lights.destroy(dev.device);
+    let _ = tiles;
+    outcome
+}
+
+unsafe fn run_with_lights(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &CullWords,
+    plan: &CullPlan,
+    lights: &FogImage,
+) -> Result<GpuCullingResult, GpuError> {
+    let visible = plan.sorted_items.len();
+    let tiles = plan.tile_x_len * plan.tile_y_len;
+    // Pass 1: tile bitmap [visible x tiles] R32F.
+    let tile_uniform_values: [f32; 4] = [
+        plan.tile_size as f32,
+        plan.tile_x_len as f32,
+        (TILE_MARGIN * plan.tile_size as f64) as f32,
+        visible as f32,
+    ];
+    let tile_uniform = uniform_buffer(
+        dev, &tile_uniform_values, "eevee tile uniform",
+    )?;
+    let bitmap_outcome = run_bitmap_pass(
+        dev, sampler, words, lights, &tile_uniform, visible, tiles,
+    );
+    let bitmap = match bitmap_outcome {
+        Ok(b) => b,
+        Err(e) => {
+            tile_uniform.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    // Pass 2: zbin packed [4096 x 1] R32F.
+    let zbin_uniform_values: [f32; 4] = [
+        plan.zbin_scale as f32,
+        plan.zbin_bias as f32,
+        4096.0,
+        visible as f32,
+    ];
+    let zbin_uniform = match uniform_buffer(
+        dev, &zbin_uniform_values, "eevee zbin uniform",
+    ) {
+        Ok(u) => u,
+        Err(e) => {
+            bitmap.destroy(dev.device);
+            tile_uniform.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    let zbins_outcome = run_zbin_pass(
+        dev, sampler, words, lights, &zbin_uniform,
+    );
+    zbin_uniform.destroy(dev.device);
+    let zbins = match zbins_outcome {
+        Ok(z) => z,
+        Err(e) => {
+            bitmap.destroy(dev.device);
+            tile_uniform.destroy(dev.device);
+            return Err(e);
+        }
+    };
+    // Both construction outputs become sampled inputs.
+    let barrier = barrier_to_sampled(
+        dev, &[bitmap.image, zbins.image],
+    );
+    if let Err(e) = barrier {
+        zbins.destroy(dev.device);
+        bitmap.destroy(dev.device);
+        tile_uniform.destroy(dev.device);
+        return Err(e);
+    }
+    let outcome = run_readback_passes(
+        dev, sampler, words, plan, &bitmap, &zbins, &tile_uniform,
+    );
+    zbins.destroy(dev.device);
+    bitmap.destroy(dev.device);
+    tile_uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_bitmap_pass(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &CullWords,
+    lights: &FogImage,
+    uniform: &hb_gpu::geometry::HostBuffer,
+    visible: usize,
+    tiles: usize,
+) -> Result<FogImage, GpuError> {
+    let info = buffer_info(uniform);
+    let image_info = DescriptorImageInfo {
+        sampler,
+        image_view: lights.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let bindings = [
+        (0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_SHADER_STAGE_FRAGMENT),
+        (1u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_SHADER_STAGE_FRAGMENT),
+    ];
+    let writes = [buffer_write(0, &info), image_write(1, &image_info)];
+    let (image, _) = run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, &words.tile_bitmap,
+        &bindings, &writes, visible as u32, tiles as u32,
+        VK_FORMAT_R32_SFLOAT, [0.0, 0.0, 0.0, 0.0], false,
+        "eevee tile bitmap",
+    )?;
+    Ok(image)
+}
+
+unsafe fn run_zbin_pass(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &CullWords,
+    lights: &FogImage,
+    uniform: &hb_gpu::geometry::HostBuffer,
+) -> Result<FogImage, GpuError> {
+    let info = buffer_info(uniform);
+    let image_info = DescriptorImageInfo {
+        sampler,
+        image_view: lights.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let bindings = [
+        (0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_SHADER_STAGE_FRAGMENT),
+        (1u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_SHADER_STAGE_FRAGMENT),
+    ];
+    let writes = [buffer_write(0, &info), image_write(1, &image_info)];
+    let (image, _) = run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, &words.zbin,
+        &bindings, &writes, 4096, 1,
+        VK_FORMAT_R32_SFLOAT, [0.0, 0.0, 0.0, 0.0], false,
+        "eevee zbin build",
+    )?;
+    Ok(image)
+}
+
+fn stats_of(values: &[f32]) -> (usize, usize, usize) {
+    // (total, max, nonzero count), values are counts.
+    let mut total = 0usize;
+    let mut max = 0usize;
+    let mut nonzero = 0usize;
+    let mut i = 0usize;
+    while i < values.len() {
+        let v = values[i].round() as usize;
+        total += v;
+        if v > max {
+            max = v;
+        }
+        if v > 0 {
+            nonzero += 1;
+        }
+        i += 1;
+    }
+    (total, max, nonzero)
+}
+
+unsafe fn run_readback_passes(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &CullWords,
+    plan: &CullPlan,
+    bitmap: &FogImage,
+    zbins: &FogImage,
+    tile_uniform: &hb_gpu::geometry::HostBuffer,
+) -> Result<GpuCullingResult, GpuError> {
+    let visible = plan.sorted_items.len();
+    let tiles = plan.tile_x_len * plan.tile_y_len;
+    let bitmap_info = DescriptorImageInfo {
+        sampler,
+        image_view: bitmap.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let zbins_info = DescriptorImageInfo {
+        sampler,
+        image_view: zbins.view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    // Per-tile list lengths [tile_x x tile_y].
+    let tile_info = buffer_info(tile_uniform);
+    let tile_bindings = [
+        (0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_SHADER_STAGE_FRAGMENT),
+        (1u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_SHADER_STAGE_FRAGMENT),
+    ];
+    let tile_writes = [
+        buffer_write(0, &tile_info),
+        image_write(1, &bitmap_info),
+    ];
+    let (tile_image, tile_bytes) = run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, &words.tile_count,
+        &tile_bindings, &tile_writes,
+        plan.tile_x_len as u32, plan.tile_y_len as u32,
+        VK_FORMAT_R32_SFLOAT, [0.0, 0.0, 0.0, 0.0], true,
+        "eevee tile counts",
+    )?;
+    tile_image.destroy(dev.device);
+    let tile_values = bytes_f32(&expect_bytes(tile_bytes, "tile counts")?);
+    let (tile_total, tile_max, tile_nonzero) = stats_of(&tile_values);
+    // Zbin widths [4096 x 1] (no uniform: dummy binding
+    // reuses tile uniform, shader declares only sampler
+    // at binding 1; layout must still match bindings).
+    let width_writes = [
+        buffer_write(0, &tile_info),
+        image_write(1, &zbins_info),
+    ];
+    let (width_image, width_bytes) = run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, &words.zbin_width,
+        &tile_bindings, &width_writes, 4096, 1,
+        VK_FORMAT_R32_SFLOAT, [0.0, 0.0, 0.0, 0.0], true,
+        "eevee zbin widths",
+    )?;
+    width_image.destroy(dev.device);
+    let width_values =
+        bytes_f32(&expect_bytes(width_bytes, "zbin widths")?);
+    let (width_sum, width_max, zbin_nonempty) = stats_of(&width_values);
+    // Iterator candidate counts [53*24 x 30].
+    let view_uniform_values: [f32; 4] = [
+        plan.tile_size as f32,
+        plan.tile_x_len as f32,
+        plan.zbin_scale as f32,
+        plan.zbin_bias as f32,
+    ];
+    let view_uniform = uniform_buffer(
+        dev, &view_uniform_values, "eevee candidate uniform",
+    )?;
+    let candidate_outcome = run_candidate_pass(
+        dev, sampler, words, &bitmap_info, &zbins_info, &view_uniform,
+    );
+    view_uniform.destroy(dev.device);
+    let candidate_values = candidate_outcome?;
+    let (candidate_total, candidate_max, _) =
+        stats_of(&candidate_values);
+    let samples = SAMPLE_X * SAMPLE_Y * SAMPLE_DEPTHS;
+    // Evidence viz: candidate count scaled to grey.
+    let mut candidate_rgba: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < candidate_values.len() {
+        let scaled = (candidate_values[i] * 5.0).min(255.0) as u8;
+        candidate_rgba.push(scaled);
+        candidate_rgba.push((scaled as u16 * 3 / 4) as u8);
+        candidate_rgba.push(255 - scaled);
+        candidate_rgba.push(255);
+        i += 1;
+    }
+    Ok(GpuCullingResult {
+        visible,
+        tiles,
+        tile_avg_list: tile_total as f64 / tiles as f64,
+        tile_max_list: tile_max,
+        tile_empty: tiles - tile_nonzero,
+        zbin_nonempty,
+        zbin_width_sum: width_sum,
+        zbin_width_max: width_max,
+        samples,
+        candidate_total,
+        candidate_avg: candidate_total as f64 / samples as f64,
+        candidate_max,
+        candidate_rgba,
+        candidate_w: SAMPLE_X * SAMPLE_DEPTHS,
+        candidate_h: SAMPLE_Y,
+    })
+}
+
+fn expect_bytes(
+    bytes: Option<Vec<u8>>,
+    what: &str,
+) -> Result<Vec<u8>, GpuError> {
+    match bytes {
+        Some(b) => Ok(b),
+        None => Err(GpuError::Err(format!(
+            "{} readback missing", what
+        ))),
+    }
+}
+
+unsafe fn run_candidate_pass(
+    dev: &FogDevice,
+    sampler: VkHandle,
+    words: &CullWords,
+    bitmap_info: &DescriptorImageInfo,
+    zbins_info: &DescriptorImageInfo,
+    uniform: &hb_gpu::geometry::HostBuffer,
+) -> Result<Vec<f32>, GpuError> {
+    let info = buffer_info(uniform);
+    let bindings = [
+        (0u32, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_SHADER_STAGE_FRAGMENT),
+        (1u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_SHADER_STAGE_FRAGMENT),
+        (2u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_SHADER_STAGE_FRAGMENT),
+    ];
+    let writes = [
+        buffer_write(0, &info),
+        image_write(1, bitmap_info),
+        image_write(2, zbins_info),
+    ];
+    let (image, bytes) = run_fullscreen_pass(
+        dev, sampler, &words.fullscreen, &words.candidate,
+        &bindings, &writes,
+        (SAMPLE_X * SAMPLE_DEPTHS) as u32, SAMPLE_Y as u32,
+        VK_FORMAT_R32_SFLOAT, [0.0, 0.0, 0.0, 0.0], true,
+        "eevee candidate counts",
+    )?;
+    image.destroy(dev.device);
+    Ok(bytes_f32(&expect_bytes(bytes, "candidate counts")?))
+}
