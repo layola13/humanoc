@@ -27,7 +27,10 @@ rect diffuse 换成 SH L0+L1 环境辐照度（§16，§15
 拟合质心换成 SH L0+L1+L2 env bake、panel 改
 emissive-only（§17，§16 亮度表已被 §17 取代），
 env-specular 轮把 mirror-ray 近似换成真 GGX
-lobe 积分估计器（§18，§17 亮度表已被 §18 取代）。
+lobe 积分估计器（§18，§17 亮度表已被 §18 取代），
+LTC amp/shape/horizon 三轮（§19/§20，s28–s30）
+把高粗糙掠射峰池化与地平线下漏光逐项修到
+居中 audit RMS 0.194。
 GPL 参考只读（`~/workspace/refs/blender`），
 LTC 表不搬、参数解析/重拟合生成（§7）。
 语义重实现、一行未抄，自有 GLSL 同样一行未抄。bob traced
@@ -1181,6 +1184,98 @@ cols2-5 wash 缺额，真 panel 镜像放置
 属 planar/envAtlas 其他线 loud
 blocked）；roughness 1.0 LTC 掠射仍
 高读；dark −0.32pp；真 GPU 未验。
+
+## 20. LTC horizon clip + a 轴重拟合（本轮，s30）
+
+**基线复现**（s29 shape ship，92e36a2）：
+CPU mean 0.2755 / bright 14.91% / dark
+16.60% / bottom 0.1396/64.86% vs bob
+traced 0.2761 / 15.05 / 16.98 /
+0.1272/60.60%；居中 rect audit（105 例，
+roughness 0.5..1.0）RMS log-ratio
+0.2387、max ratio 2.1264。无全局曝光：
+tonemap 1.3/0.67 未动。注：§19 为 s28，
+s29 数以 92e36a2 提交信息为准，本节
+基线即 s29。
+
+**诊断**：audit max 是大 rect（half
+1×1 @3）ndv 0.1..0.2 / roughness
+0.65..1.0。edge integral 只裁变换后
+多边形（z′≥0），rect 在接收面地平线
+以下（切空间 z<0、GGX 被积函数恒为
+0）的部分经 shear d 漏入，s29 该域
+LTC 积分大半来自地平线下发射面。
+先把 rect 多边形裁到 z≥0 再变换是
+正确积分域，但单独裁把该域 ratio
+翻到 0.37..0.55（RMS 0.2386 不动、
+min 0.555→0.374）：a 轴 ndv 衰减是
+roughness ≤0.65 拟合面外推，高粗糙
+掠射峰塌（roughness 1.0/ndv 0.1 同
+参数小 rect ratio 1.29、大 rect 裁后
+0.43，峰/肩形状失配，非 amp 可修）。
+
+**机制**（`ltc.rt`，flag
+`ltc_horizon_clip`，CPU + GLSL 镜像
+uniform uEnvA2XY.w，0 = 精确 s29 臂，
+历史 stage 全 pin 0）：edge integral
+变换前 Sutherland–Hodgman 裁 z≥0
+（diffuse Minv=I 同裁、数学恒等）；
+a 轴门控收窄 a ×= 1 + 0.5·gate，
+gate = clamp((roughness−0.5)/0.3)·
+clamp((0.45−ndv)/0.3)。GPL 一行未抄。
+居中 audit：RMS 0.2387→**0.1936**、
+max 2.1264→**1.9227**、min **0.5539**
+（s29 min 0.555 基本守住）。offset
+rect audit（反射方向 xz 偏转
+±0.18/0.35/0.6 rad，390 例，求积
+>0.01 子集 233 例）RMS 1.30→1.13，
+非居中过拟合；offset 远尾绝对误差
+仍大，登记。拒绝登记：单独预裁
+（min 0.374）、单独 a 收窄（RMS
+0.244、max 2.20）、tail-amp/c 轴/
+alpha-cap/amp-ext/shear 变体居中
+RMS 全更差。
+
+**实测（CPU，帧 build/ only，bob
+traced 唯一验收）**：factorial
+s30_base 与 s30_horizon1 打印精度
+逐数相同（mean 0.2755 bright
+0.1491 dark 0.1660 shoulder 0.0844
+mid 0.0321 core 0.0326 TL 0.4757
+bottom 0.1396 bottom_dark 0.6486，
+added_mean 0.0186 bloom 未削）——
+帧接收面 roughness ≤0.5 或 ndv
+≥0.45 处 gate=0，只剩域裁且帧内
+rect 全在地平线上方。selftest 53
+（audit 门收紧 rms2≤0.22/max2≤2.0/
+min2≥0.5、a 收窄已知点、低粗糙
+gate 关精确相等）。probe 门同步
+收紧。负向探针：horizon 0 audit
+rms1/max1 逐数复现 s29、坏 ICD
+BLOCKED exit 3 帧 mtime 不变。
+
+**GPU 未验（登记）**：本轮 probe
+SwiftShader（软件 Vulkan 非真 GPU）
+在 gpu_shadow 之后、culling 入口
+segfault exit 139，**改动前基线同点
+逐数复现**（baseline 与 s30 两次
+probe 同一 FAIL、其余 54 ok），非
+本轮引入；welcome GLSL 镜像
+（ltcEdge 预裁 + ltcMinv a 收窄，
+所用形态均为该 shader 既有子集
+形态）本轮未经 lowering/真帧验证，
+待 segfault 解除后复测，不冒充
+GPU 已验。
+
+残余：bottom-dark +4.25pp / bottom
+mean +0.0124 不变（planar/envAtlas
+其他线 loud blocked）；LTC 居中
+max ratio 1.92（r0.5/ndv0.1 小
+rect）、offset 远尾大误差、roughness
+≤0.35 掠射居中 ratio ~1.3（gate
+保护帧几何）；dark −0.32pp；GPU
+culling segfault（基线同点）+ 真
+GPU 未验。
 
 ## Blocked（如实登记，不假修）
 
