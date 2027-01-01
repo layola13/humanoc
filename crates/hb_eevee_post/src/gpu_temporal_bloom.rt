@@ -1,0 +1,303 @@
+// Temporal bloom GPU probe (line6): a moving,
+// flickering HDR disc sequence -> per-frame glow
+// field from the real bloom pyramid (bloom_cpu
+// Additive minus base = pre-composite glow) ->
+// temporal accumulation of the glow only, CPU
+// (exec_temporal_bloom) vs GPU fragment pass
+// (TEMPORAL_BLOOM_FRAGMENT_GLSL, history ping-
+// pong resident on SwiftShader). Quantifies:
+// flicker swing of glow mean in vs out, mean
+// (energy) preservation so smoothing cannot
+//修没 bloom, reprojection vs zero-motion
+// trailing, and scene-cut rectification (black
+// glow frame after bright history). The welcome
+// chain is single-frame and does not enable
+// this yet: it needs a multi-frame glow feed
+// from the renderer (registered residual, docs/
+// EEVEE_POST_EXEC.md), not a simulated one.
+// Frames build/ only; bob traced sole acceptance.
+
+use crate::exec_temporal_bloom::{
+    TemporalBloomHistory, TemporalBloomParams,
+};
+use crate::gpu_bloom::bloom_cpu;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuOutcome, PostGpu, FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{
+    image_of_gpu, mae_max_rgb, mean_luminance_gpu,
+    rgba_of, Checks,
+};
+use crate::image::{mean_abs_error, Image};
+use crate::params::{BloomComposite, PostResult};
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+/// One sequence frame: dark ground + bright disc
+/// at cx with luminance v (flicker + motion).
+fn disc_frame(
+    w: u32,
+    h: u32,
+    cx: f64,
+    v: f64,
+) -> PostResult<Image> {
+    let mut img = Image::filled(w, h, [0.03, 0.03, 0.04])?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - 36.0;
+            if dx * dx + dy * dy < 144.0 {
+                img.set(x, y, [v, v * 0.55, v * 0.2]);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+/// Pre-composite glow of a frame from the real
+/// pyramid: Additive composite minus base.
+fn glow_of(base: &Image) -> PostResult<Image> {
+    let comp = bloom_cpu(
+        base, 0.62, 0.08, 0.21, 0.55, 6,
+        BloomComposite::Additive)?;
+    let mut glow =
+        Image::new(base.width, base.height)?;
+    let mut i = 0usize;
+    while i < glow.pixels.len() {
+        glow.pixels[i] = [
+            comp.pixels[i][0] - base.pixels[i][0],
+            comp.pixels[i][1] - base.pixels[i][1],
+            comp.pixels[i][2] - base.pixels[i][2],
+        ];
+        i += 1;
+    }
+    Ok(glow)
+}
+
+pub fn run_temporal_bloom_synth(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 72u32);
+    let frames = 16u32;
+    let p = TemporalBloomParams::defaults();
+    // Glow sequence: disc +2px/frame, lum flicker
+    // 2.2 / 1.2 alternating (both phases above threshold+knee: glow flickers, never switches off) (threshold-crossing
+    // halo shimmer, the temporal-bloom target).
+    let mut glows: Vec<Image> = Vec::new();
+    let mut t = 0u32;
+    while t < frames {
+        let v = if t % 2 == 0 { 2.2 } else { 1.2 };
+        let base = post(disc_frame(
+            w, h, 34.0 + 2.0 * t as f64, v))?;
+        glows.push(post(glow_of(&base))?);
+        t += 1;
+    }
+    let motion_mv: Vec<[f64; 2]> =
+        vec![[-2.0, 0.0]; (w * h) as usize];
+    let motion0: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; (w * h) as usize];
+    // CPU: reprojected + zero-motion control.
+    let mut hist = post(TemporalBloomHistory::new(w, h))?;
+    let mut hist_z =
+        post(TemporalBloomHistory::new(w, h))?;
+    let mut in_lo = f64::MAX;
+    let mut in_hi = f64::MIN;
+    let mut out_lo = f64::MAX;
+    let mut out_hi = f64::MIN;
+    let mut in_sum = 0.0f64;
+    let mut out_sum = 0.0f64;
+    let mut stat_n = 0u32;
+    let mut clamped_last = 0u64;
+    let mut t = 0u32;
+    while t < frames {
+        let st = post(hist.accumulate(
+            &glows[t as usize], &motion_mv, p))?;
+        post(hist_z.accumulate(
+            &glows[t as usize], &motion0, p))?;
+        clamped_last = st.clamped_pixels;
+        if t >= frames - 6 {
+            if st.glow_mean_in < in_lo {
+                in_lo = st.glow_mean_in;
+            }
+            if st.glow_mean_in > in_hi {
+                in_hi = st.glow_mean_in;
+            }
+            if st.glow_mean_out < out_lo {
+                out_lo = st.glow_mean_out;
+            }
+            if st.glow_mean_out > out_hi {
+                out_hi = st.glow_mean_out;
+            }
+            in_sum += st.glow_mean_in;
+            out_sum += st.glow_mean_out;
+            stat_n += 1;
+        }
+        t += 1;
+    }
+    let cpu_final = hist.glow.clone();
+    let last_glow = glows[(frames - 1) as usize].clone();
+    let mae_reproj =
+        post(mean_abs_error(&cpu_final, &last_glow))?;
+    let mae_zero =
+        post(mean_abs_error(&hist_z.glow, &last_glow))?;
+    let in_swing = in_hi - in_lo;
+    let out_swing = out_hi - out_lo;
+    let in_mean = in_sum / stat_n as f64;
+    let out_mean = out_sum / stat_n as f64;
+
+    // GPU: history ping-pong resident, current glow
+    // + motion re-uploaded per frame.
+    let glow_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
+        "temporal bloom glow")?;
+    let history_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&glows[0], 1.0))[..],
+        "temporal bloom history seed")?;
+    let mut md: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < (w * h) as usize {
+        md.push([-2.0, 0.0, 0.0, 0.0]);
+        i += 1;
+    }
+    let motion_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&md[..])[..],
+        "temporal bloom motion")?;
+    let mut out_a =
+        gpu.create_output(w, h, "temporal bloom a")?;
+    let mut out_b =
+        gpu.create_output(w, h, "temporal bloom b")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, p.alpha as f32, 1.0,
+        p.clamp_expand_rel as f32,
+        p.clamp_expand_abs as f32, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let mut pixels: Vec<[f32; 4]> = Vec::new();
+    let mut f = 1u32;
+    while f < frames {
+        gpu.rewrite_image(
+            &glow_img,
+            &rgba16f_bytes(
+                &rgba_of(&glows[f as usize], 1.0))[..],
+            "temporal bloom glow rewrite")?;
+        let last = f + 1 == frames;
+        let got = if f == 1 {
+            gpu.run_pass(
+                words, uniform,
+                &[&glow_img, &history_img, &motion_img],
+                &mut out_a, last,
+                "temporal bloom accumulate")?
+        } else if f % 2 == 0 {
+            gpu.run_pass(
+                words, uniform,
+                &[&glow_img, &out_a, &motion_img],
+                &mut out_b, last,
+                "temporal bloom accumulate")?
+        } else {
+            gpu.run_pass(
+                words, uniform,
+                &[&glow_img, &out_b, &motion_img],
+                &mut out_a, last,
+                "temporal bloom accumulate")?
+        };
+        if let Some(px) = got {
+            pixels = px;
+        }
+        f += 1;
+    }
+    if pixels.is_empty() {
+        return Err(GpuOutcome::Err(String::from(
+            "temporal bloom readback missing")));
+    }
+    let (mae, max_e) = mae_max_rgb(&pixels, &cpu_final);
+    let gpu_img = post(image_of_gpu(&pixels, w, h))?;
+    let gpu_mean = mean_luminance_gpu(&pixels);
+
+    // Scene cut: black glow frame on bright history
+    // (frame 15 output is in out_a: odd f writes a).
+    let black = post(Image::filled(w, h, [0.0, 0.0, 0.0]))?;
+    gpu.rewrite_image(
+        &glow_img,
+        &rgba16f_bytes(&rgba_of(&black, 1.0))[..],
+        "temporal bloom cut glow")?;
+    let cut_got = gpu.run_pass(
+        words, uniform,
+        &[&glow_img, &out_a, &motion_img],
+        &mut out_b, true, "temporal bloom cut")?;
+    let cut_pixels = match cut_got {
+        Some(px) => px,
+        None => {
+            return Err(GpuOutcome::Err(String::from(
+                "temporal bloom cut readback missing")))
+        }
+    };
+    let cut_mean = mean_luminance_gpu(&cut_pixels);
+    let cut_cpu = post(hist.accumulate(
+        &black, &motion_mv, p))?;
+
+    report.push_str(&format!(
+        "temporal-bloom {}f {}x{} gpu-vs-cpu mae={:.6} \
+         max={:.6} glow_mean in={:.6} out={:.6} \
+         gpu={:.6} swing in={:.6} out={:.6} \
+         clamped_last={} mae_vs_glow reproj={:.6} \
+         zero-motion={:.6} cut_mean gpu={:.6} \
+         cpu={:.6}\n",
+        frames, w, h, mae, max_e, in_mean, out_mean,
+        gpu_mean, in_swing, out_swing, clamped_last,
+        mae_reproj, mae_zero, cut_mean,
+        cut_cpu.glow_mean_out
+    ));
+    checks.check(
+        mae < 0.005 && max_e < 0.03,
+        "temporal bloom gpu-vs-cpu MAE/max");
+    checks.check(
+        out_swing < in_swing * 0.5 && in_swing > 0.001,
+        "temporal bloom flicker swing halved");
+    checks.check(
+        out_mean > in_mean * 0.85
+            && out_mean < in_mean * 1.15
+            && out_mean > 0.001,
+        "temporal bloom glow energy preserved");
+    checks.check(
+        mae_reproj < mae_zero,
+        "temporal bloom reprojection beats trailing");
+    checks.check(
+        cut_mean < 0.01
+            && cut_mean < gpu_mean * 0.1
+            && cut_cpu.glow_mean_out < 0.01,
+        "temporal bloom scene cut rectified");
+    post(last_glow.write_ppm(
+        format!(
+            "{}/eevee-post-gpu-temporal-bloom-glow.ppm",
+            out_dir).as_str()))?;
+    post(gpu_img.write_ppm(
+        format!(
+            "{}/eevee-post-gpu-temporal-bloom-output.ppm",
+            out_dir).as_str()))?;
+    post(cpu_final.write_ppm(
+        format!(
+            "{}/eevee-post-gpu-temporal-bloom-cpu.ppm",
+            out_dir).as_str()))?;
+    gpu.destroy_image(&glow_img);
+    gpu.destroy_image(&history_img);
+    gpu.destroy_image(&motion_img);
+    gpu.destroy_image(&out_a);
+    gpu.destroy_image(&out_b);
+    Ok(())
+}

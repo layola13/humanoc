@@ -1,0 +1,458 @@
+// Temporal bloom execution (line6): history
+// accumulation of the bloom GLOW field (the
+// pre-composite tent(accum) x intensity), not of
+// the composited frame. Why glow-only: the base
+// image must never ghost, and the glow is the
+// part that flickers (mip-pyramid aliasing on
+// moving/threshold-crossing highlights reads as
+// halo shimmer). Accumulating glow before the
+// Additive/ScreenDisplay composite keeps both
+// composite forms and the double-count guard
+// untouched; bloom energy is preserved in the
+// mean (EMA of a stationary glow converges to
+// its mean, never to zero -- gated in checks so
+// temporal smoothing cannot修没 bloom).
+//
+// Per frame: reproject history glow by per-pixel
+// motion (prev_pos = cur_pos + mv, velocity
+// convention), rectify into the current glow's
+// 3x3 neighborhood box EXPANDED by
+// pad = clamp_expand_rel * max(|lo|,|hi|)
+//     + clamp_expand_abs,
+// then out = hist*(1-alpha) + cur*alpha.
+// The expansion is the difference from exec_taa's
+// tight box: glow plateaus are spatially flat, so
+// a tight box would clamp history to the current
+// value everywhere and temporal smoothing would
+// do exactly nothing on uniform flicker (the
+// failure this expansion exists to avoid), while
+// expand_abs stays tiny so a scene cut to black
+// still rectifies history to ~0 in one frame.
+// Out-of-frame reprojection resets (alpha=1).
+// Own code from the public temporal-accumulation
+// algorithm family; upstream GPL not copied.
+// Frames build/ only; bob traced sole acceptance.
+
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::{clamp_f, post_err, PostResult};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalBloomParams {
+    /// Current-frame glow weight, in (0,1].
+    /// 1 = exact identity (temporal off).
+    pub alpha: f64,
+    /// Neighborhood rectification on/off (off =
+    /// negative-probe surface: cut ghost returns).
+    pub clamp_history: bool,
+    /// Box expansion relative to glow magnitude.
+    pub clamp_expand_rel: f64,
+    /// Box expansion absolute floor (scene-cut
+    /// ghost bound per frame).
+    pub clamp_expand_abs: f64,
+}
+
+impl TemporalBloomParams {
+    pub fn defaults() -> TemporalBloomParams {
+        TemporalBloomParams {
+            alpha: 0.25,
+            clamp_history: true,
+            clamp_expand_rel: 1.0,
+            clamp_expand_abs: 0.001,
+        }
+    }
+    pub fn validate(self) -> PostResult<()> {
+        if !(self.alpha > 0.0) || self.alpha > 1.0 {
+            return Err(post_err(
+                "hb_eevee_post: temporal bloom alpha \
+                 out of (0,1]"));
+        }
+        if !(self.clamp_expand_rel >= 0.0)
+            || !self.clamp_expand_rel.is_finite()
+            || !(self.clamp_expand_abs >= 0.0)
+            || !self.clamp_expand_abs.is_finite()
+        {
+            return Err(post_err(
+                "hb_eevee_post: temporal bloom clamp \
+                 expand invalid"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalBloomStats {
+    pub frames_accumulated: u64,
+    pub clamped_pixels: u64,
+    pub reset_pixels: u64,
+    pub alpha: f64,
+    /// Mean glow luminance in / out this frame:
+    /// the energy-preservation witness.
+    pub glow_mean_in: f64,
+    pub glow_mean_out: f64,
+}
+
+/// Glow history state. Feed per-frame glow fields
+/// (pre-composite) with accumulate(), read
+/// result glow from `glow`.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct TemporalBloomHistory {
+    pub glow: Image,
+    pub frames: u64,
+    pub valid: bool,
+}
+
+fn mean_lum(img: &Image) -> f64 {
+    let mut s = 0.0f64;
+    let mut i = 0usize;
+    while i < img.pixels.len() {
+        s += luminance(img.pixels[i]);
+        i += 1;
+    }
+    s / img.pixels.len() as f64
+}
+
+impl TemporalBloomHistory {
+    pub fn new(
+        width: u32,
+        height: u32,
+    ) -> PostResult<TemporalBloomHistory> {
+        Ok(TemporalBloomHistory {
+            glow: Image::new(width, height)?,
+            frames: 0,
+            valid: false,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.frames = 0;
+        self.valid = false;
+    }
+
+    /// One temporal-bloom frame. `glow` is the
+    /// current pre-composite glow field, `motion`
+    /// per-pixel offsets into the previous frame.
+    /// First frame (or after reset) is verbatim.
+    pub fn accumulate(
+        &mut self,
+        glow: &Image,
+        motion: &Vec<[f64; 2]>,
+        p: TemporalBloomParams,
+    ) -> PostResult<TemporalBloomStats> {
+        p.validate()?;
+        glow.validate_finite()?;
+        if glow.width != self.glow.width
+            || glow.height != self.glow.height
+            || motion.len() != glow.pixels.len()
+        {
+            return Err(post_err(
+                "hb_eevee_post: temporal bloom extent \
+                 mismatch"));
+        }
+        let mut i = 0usize;
+        while i < motion.len() {
+            if !motion[i][0].is_finite()
+                || !motion[i][1].is_finite()
+            {
+                return Err(post_err(
+                    "hb_eevee_post: temporal bloom \
+                     motion non-finite"));
+            }
+            i += 1;
+        }
+        let mean_in = mean_lum(glow);
+        if !self.valid {
+            self.glow = glow.clone();
+            self.frames = 1;
+            self.valid = true;
+            return Ok(TemporalBloomStats {
+                frames_accumulated: 1,
+                clamped_pixels: 0,
+                reset_pixels: glow.pixels.len() as u64,
+                alpha: 1.0,
+                glow_mean_in: mean_in,
+                glow_mean_out: mean_in,
+            });
+        }
+        let mut out =
+            Image::new(glow.width, glow.height)?;
+        let mut clamped = 0u64;
+        let mut reset = 0u64;
+        let mut y = 0u32;
+        while y < glow.height {
+            let mut x = 0u32;
+            while x < glow.width {
+                let idx = glow.index(x, y);
+                let cur = glow.pixels[idx];
+                let mv = motion[idx];
+                let px = x as f64 + mv[0];
+                let py = y as f64 + mv[1];
+                let in_frame = px >= 0.0
+                    && py >= 0.0
+                    && px <= (glow.width - 1) as f64
+                    && py <= (glow.height - 1) as f64;
+                if !in_frame {
+                    reset += 1;
+                    out.pixels[idx] = cur;
+                } else {
+                    let mut hist =
+                        self.glow.sample_bilinear(px, py);
+                    if p.clamp_history {
+                        let (lo, hi) =
+                            neighborhood_box(glow, x, y);
+                        let mut was = false;
+                        let mut k = 0usize;
+                        while k < 3 {
+                            let c = clamp_f(
+                                hist[k],
+                                lo[k]
+                                    / (1.0
+                                        + p.clamp_expand_rel)
+                                    - p.clamp_expand_abs,
+                                hi[k]
+                                    * (1.0
+                                        + p.clamp_expand_rel)
+                                    + p.clamp_expand_abs);
+                            if c != hist[k] {
+                                was = true;
+                            }
+                            hist[k] = c;
+                            k += 1;
+                        }
+                        if was {
+                            clamped += 1;
+                        }
+                    }
+                    out.pixels[idx] = [
+                        hist[0] * (1.0 - p.alpha)
+                            + cur[0] * p.alpha,
+                        hist[1] * (1.0 - p.alpha)
+                            + cur[1] * p.alpha,
+                        hist[2] * (1.0 - p.alpha)
+                            + cur[2] * p.alpha,
+                    ];
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        let mean_out = mean_lum(&out);
+        self.glow = out;
+        self.frames += 1;
+        Ok(TemporalBloomStats {
+            frames_accumulated: self.frames,
+            clamped_pixels: clamped,
+            reset_pixels: reset,
+            alpha: p.alpha,
+            glow_mean_in: mean_in,
+            glow_mean_out: mean_out,
+        })
+    }
+}
+
+/// 3x3 per-channel min/max of the current glow
+/// (edge clamped), the rectification box before
+/// expansion.
+fn neighborhood_box(
+    img: &Image,
+    x: u32,
+    y: u32,
+) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let c = img.get_clamped(
+                x as i32 + dx, y as i32 + dy);
+            let mut k = 0usize;
+            while k < 3 {
+                if c[k] < lo[k] {
+                    lo[k] = c[k];
+                }
+                if c[k] > hi[k] {
+                    hi[k] = c[k];
+                }
+                k += 1;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    (lo, hi)
+}
+
+/// Analytic checks (into selftest): constant-glow
+/// invariance, flicker swing reduction with mean
+/// (energy) preservation, scene-cut rectification
+/// vs clamp-off ghost, moving-glow reprojection
+/// vs zero motion, alpha=1 identity, loud params.
+pub fn run_temporal_bloom_checks() -> PostResult<usize> {
+    let check = |cond: bool, msg: &'static str|
+        -> PostResult<usize> {
+        if cond {
+            Ok(1)
+        } else {
+            Err(post_err(msg))
+        }
+    };
+    let mut n = 0usize;
+    let (w, h) = (64u32, 36u32);
+    let motion0: Vec<[f64; 2]> =
+        vec![[0.0, 0.0]; (w * h) as usize];
+    let p = TemporalBloomParams::defaults();
+
+    // Constant glow: exact invariance, energy kept.
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let const_glow =
+        Image::filled(w, h, [0.30, 0.20, 0.10])?;
+    let mut t = 0u32;
+    while t < 8 {
+        hist.accumulate(&const_glow, &motion0, p)?;
+        t += 1;
+    }
+    n += check(
+        mean_abs_error(&hist.glow, &const_glow)? < 1e-12,
+        "temporal bloom constant glow invariant")?;
+
+    // Uniform flicker 0.2/0.6 (mean 0.4): output
+    // swing must shrink, mean must stay ~0.4
+    // (bloom not smoothed away).
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let mut in_lo = f64::MAX;
+    let mut in_hi = f64::MIN;
+    let mut out_lo = f64::MAX;
+    let mut out_hi = f64::MIN;
+    let mut out_sum = 0.0f64;
+    let mut out_n = 0u32;
+    let mut t = 0u32;
+    while t < 24 {
+        let v = if t % 2 == 0 { 0.2 } else { 0.6 };
+        let frame = Image::filled(w, h, [v, v, v])?;
+        let st = hist.accumulate(&frame, &motion0, p)?;
+        if t >= 16 {
+            if st.glow_mean_in < in_lo {
+                in_lo = st.glow_mean_in;
+            }
+            if st.glow_mean_in > in_hi {
+                in_hi = st.glow_mean_in;
+            }
+            if st.glow_mean_out < out_lo {
+                out_lo = st.glow_mean_out;
+            }
+            if st.glow_mean_out > out_hi {
+                out_hi = st.glow_mean_out;
+            }
+            out_sum += st.glow_mean_out;
+            out_n += 1;
+        }
+        t += 1;
+    }
+    let in_swing = in_hi - in_lo;
+    let out_swing = out_hi - out_lo;
+    let out_mean = out_sum / out_n as f64;
+    n += check(
+        out_swing < in_swing * 0.45 && out_swing > 0.0,
+        "temporal bloom flicker swing reduced")?;
+    n += check(
+        (out_mean - 0.4).abs() < 0.025 && out_mean > 0.35,
+        "temporal bloom flicker mean preserved")?;
+
+    // Scene cut: bright glow then black. Clamp on
+    // rectifies in one frame; clamp off ghosts.
+    let bright = Image::filled(w, h, [0.8, 0.8, 0.8])?;
+    let black = Image::filled(w, h, [0.0, 0.0, 0.0])?;
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let mut t = 0u32;
+    while t < 4 {
+        hist.accumulate(&bright, &motion0, p)?;
+        t += 1;
+    }
+    let cut = hist.accumulate(&black, &motion0, p)?;
+    n += check(
+        cut.glow_mean_out < 0.01
+            && cut.clamped_pixels
+                == (w * h) as u64,
+        "temporal bloom cut rectified by clamp")?;
+    let mut p_off = p;
+    p_off.clamp_history = false;
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    let mut t = 0u32;
+    while t < 4 {
+        hist.accumulate(&bright, &motion0, p_off)?;
+        t += 1;
+    }
+    let ghost_st =
+        hist.accumulate(&black, &motion0, p_off)?;
+    n += check(
+        ghost_st.glow_mean_out > 0.4,
+        "temporal bloom clamp-off ghost returns")?;
+
+    // Moving glow disc +3px/frame: reprojected
+    // history tracks current glow far better than
+    // zero-motion history (trailing halo).
+    let disc = |cx: f64| -> PostResult<Image> {
+        let mut img =
+            Image::filled(w, h, [0.0, 0.0, 0.0])?;
+        let mut y = 0u32;
+        while y < h {
+            let mut x = 0u32;
+            while x < w {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - 18.0;
+                let d2 = dx * dx + dy * dy;
+                if d2 < 100.0 {
+                    let v = 0.6 * (1.0 - d2 / 100.0);
+                    img.set(x, y, [v, v * 0.8, v * 0.5]);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        Ok(img)
+    };
+    let motion_mv: Vec<[f64; 2]> =
+        vec![[-3.0, 0.0]; (w * h) as usize];
+    let mut hist_r = TemporalBloomHistory::new(w, h)?;
+    let mut hist_z = TemporalBloomHistory::new(w, h)?;
+    let mut last = disc(20.0)?;
+    let mut t = 0u32;
+    while t < 8 {
+        last = disc(20.0 + 3.0 * t as f64)?;
+        hist_r.accumulate(&last, &motion_mv, p)?;
+        hist_z.accumulate(&last, &motion0, p)?;
+        t += 1;
+    }
+    let mae_r = mean_abs_error(&hist_r.glow, &last)?;
+    let mae_z = mean_abs_error(&hist_z.glow, &last)?;
+    n += check(
+        mae_r < mae_z * 0.5 && mae_z > 0.001,
+        "temporal bloom reprojection tracks motion")?;
+
+    // alpha=1 exact identity; loud params/extent.
+    let mut p_id = p;
+    p_id.alpha = 1.0;
+    let mut hist = TemporalBloomHistory::new(w, h)?;
+    hist.accumulate(&bright, &motion0, p_id)?;
+    hist.accumulate(&const_glow, &motion0, p_id)?;
+    n += check(
+        mean_abs_error(&hist.glow, &const_glow)? == 0.0,
+        "temporal bloom alpha=1 identity")?;
+    let mut p_bad = p;
+    p_bad.alpha = 0.0;
+    let mut p_bad2 = p;
+    p_bad2.clamp_expand_rel = -0.1;
+    let mut nan_glow = const_glow.clone();
+    nan_glow.pixels[0] = [f64::NAN, 0.0, 0.0];
+    n += check(
+        hist.accumulate(&bright, &motion0, p_bad)
+            .is_err()
+            && hist
+                .accumulate(&bright, &motion0, p_bad2)
+                .is_err()
+            && hist
+                .accumulate(&nan_glow, &motion0, p)
+                .is_err(),
+        "temporal bloom invalid params loud")?;
+    Ok(n)
+}

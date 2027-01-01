@@ -463,7 +463,7 @@ max 0.000230；ramp_out 0→0、0.18→0.4968、
 NaN/Inf loud。残余：无 scene-linear HDR welcome
 输入（bob/deferred 无 HDR 出口），AgX 链内
 pass 已接但 welcome 不启用（启用即 BLOCKED，
-如实）；temporal bloom 未做（Filmic 见下节）。
+如实）；temporal bloom 见后节。
 
 ## Filmic view transform 真执行（2027-01-01）
 
@@ -506,8 +506,63 @@ BLOCKED 无 CPU 回退。证据 PPM 新增
 eevee-post-gpu-filmic-{output,cpu}，只进
 build/。残余：无 scene-linear HDR welcome
 输入（Filmic/AgX welcome 启用即 BLOCKED，
-如实）、OCIO Filmic 精确 LUT/look、temporal
-bloom 未做。
+如实）、OCIO Filmic 精确 LUT/look 未做；
+temporal bloom 见下节。
+
+## Temporal bloom 真执行（2027-01-01）
+
+残余清单 temporal bloom 一项做实：只累积
+**glow 场**（composite 前 tent(accum)×intensity），
+不累积合成帧——底图永不 ghost，Additive/
+ScreenDisplay 合成与 double-count 守卫不动。
+三件：`exec_temporal_bloom.rt` CPU 执行器
+（motion 重投影 + 邻域 rectification + EMA
+alpha=0.25）、`gpu_shaders`
+TEMPORAL_BLOOM fragment（SPIR-V 1634w，自有
+GLSL）、`gpu_temporal_bloom.rt` 合成序列编排
+（真 bloom 金字塔 glow = bloom_cpu Additive
+减 base，GPU history ping-pong 常驻）。
+
+rectification 口径是本节关键：glow 平台空间
+平坦，TAA 式紧 3×3 盒会把历史处处 clamp 到
+当前值，uniform flicker 下时域平滑恰好什么
+都不做；加性 pad（∝当前值）又不对称——暗相
+pad 小、亮相 pad 大，累积均值被压低（实测
+rel=0.5 时 0.325 vs 真 0.4）。故用比率域扩宽
+盒 [lo/(1+rel)-abs, hi*(1+rel)+abs]（rel=1.0、
+abs=0.001）：相位对称保均值，cut 到黑时
+hi*(1+rel)+abs≈0 仍一帧 rectify。探针教训
+登记：dim 相 lum 低于 threshold-knee 时 glow
+本就为零（on/off 非 flicker，均值守恒无从
+谈起），序列双相须都在 threshold+knee 之上。
+
+实测（SwiftShader 软件 Vulkan，112/112 checks、
+151 draws；CPU selftest 178→186，+8 temporal
+解析断言：常数不变、flicker swing/均值、
+cut clamp vs clamp-off ghost、运动重投影、
+alpha=1 恒等、非法 loud）：
+
+```
+temporal-bloom 16f 128x72 gpu-vs-cpu mae=0.000005 max=0.000648 glow_mean in=0.018609 out=0.018746 gpu=0.017940 swing in=0.010143 out=0.001640 clamped_last=0 mae_vs_glow reproj=0.004401 zero-motion=0.004977 cut_mean gpu=0.000413 cpu=0.000413
+welcome bloom glow_mean=0.015476 composited mean_delta=0.002938 halo=23989 film mae=0.007501 ratio=1.0180 (unchanged)
+```
+
+判读：移动+flicker 圆盘（+2px/帧、lum
+2.2/1.2 交替）glow 均值 swing 0.010143→
+0.001640（-84%），均值 0.018609→0.018746
+守恒（bloom 没修没）；重投影 MAE 0.004401
+< 零运动拖尾 0.004977；cut 到黑一帧
+0.000413（CPU clamp-off 对照 ghost>0.4 进
+selftest）。clamped_last=0 如实：比率盒宽，
+稳态历史在盒内，clamp 只在 cut/突变时咬合。
+welcome 链数字逐位不变（上行）。证据 PPM
+eevee-post-gpu-temporal-bloom-{glow,output,cpu}
+只进 build/。负向探针：坏 ICD exit3 BLOCKED
+无 CPU 回退。残余：welcome chain 单帧未启用
+temporal（需渲染器多帧 glow feed + 真 velocity，
+现只有静态零速度真值，启用即须声明来源、
+不模拟）；AgX scene-linear HDR 链仍等 HDR
+输入源（bob/deferred 无 HDR 出口）。
 
 ## Blocked（未假装完成）
 
@@ -546,5 +601,6 @@ bloom 未做。
   真执行（上两节），但 scene-linear HDR 帧
   输入未有（bob/deferred 无 HDR 出口），
   welcome 链 view 启用即 loud BLOCKED；
-  Blender OCIO Filmic 精确 LUT/look 配置面、
-  temporal bloom 未做。
+  Blender OCIO Filmic 精确 LUT/look 配置面未做；
+  temporal bloom 已真执行（上节），但 welcome
+  chain 多帧 glow feed/真 velocity 未接。
