@@ -1,0 +1,187 @@
+// hb_eevee_core gpu_main: standalone GPU film probe root
+// (eevee branch, line 1/8). Links hb_eevee_core (executor
+// + gpu_film capture/GLSL/packing) with hb_pc_spirv
+// (GLSL lowering) and hb_gpu (Vulkan execution) — the
+// only root that does; lib.rt/hb_cli stay core/std-only
+// and no extern is declared in this crate (hb_gpu::sys
+// owns the foreign surface).
+//
+//   eevee-core-gpu [out_prefix] [w] [h] [samples] [ev]
+//     selftest, capture a full-feature executor frame at
+//     the FilmAccumulate steps, execute film accumulate /
+//     resolve / display on the GPU (own GLSL, fullscreen
+//     draw, RGBA8 readback), compare against the CPU
+//     FilmAccumulator oracle for the same samples/tables,
+//     write <prefix>.ppm (GPU), <prefix>-cpu.ppm and
+//     <prefix>-diff.ppm (x16 amplified) under build/.
+//     Exit 3 = no Vulkan ICD/device (loud BLOCKED, no
+//     fake frame, no bob fallback).
+//
+// Shading/capture steps still execute on the CPU
+// reference; GPU shading remains BLOCKED (GpuStrict).
+// SwiftShader is a CPU Vulkan implementation. bob traced
+// remains the sole acceptance truth; these frames enter
+// no preview/gallery/similarity/verify ledger.
+
+mod gpu_device;
+mod gpu_device_pipeline;
+mod gpu_device_resources;
+mod gpu_device_submit;
+
+use gpu_device::{run_gpu_film, GpuFilmOutcome};
+use hb_eevee_core::executor::{ExecMode, Executor};
+use hb_eevee_core::film_accum::ppm_bytes;
+use hb_eevee_core::gpu_film::{
+    compare_rgba8, diff_rgba8, run_frame_capturing,
+};
+use hb_eevee_core::passes::FrameConfig;
+
+fn fail(msg: String) -> ! {
+    use std::io::Write;
+    let s = format!("eevee-core-gpu FAILED: {}\n", msg);
+    let _ = std::io::stderr().write_all(s.as_bytes());
+    std::process::exit(1);
+}
+
+fn parse_or<T: std::str::FromStr + Drop>(
+    args: &[String],
+    idx: usize,
+    default: T,
+    what: &str,
+) -> T {
+    if idx >= args.len() {
+        return default;
+    }
+    match args[idx].parse::<T>() {
+        Ok(v) => v,
+        Err(_) => fail(format!("bad {}: {}", what, args[idx])),
+    }
+}
+
+fn write_ppm(path: &str, width: usize, height: usize, rgba8: &[u8]) {
+    let bytes = match ppm_bytes(width, height, rgba8) {
+        Ok(b) => b,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    if let Err(e) = std::fs::write(path, &bytes[..]) {
+        fail(format!("write {}: {}", path, e));
+    }
+}
+
+fn main() {
+    use std::io::Write;
+    let n = match hb_eevee_core::selftest() {
+        Ok(n) => n,
+        Err(e) => fail(format!("selftest: {}", e.msg)),
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let prefix = if args.is_empty() {
+        String::from("build/eevee-core-gpu")
+    } else {
+        args[0].clone()
+    };
+    let width: usize = parse_or(&args, 1, 160, "width");
+    let height: usize = parse_or(&args, 2, 120, "height");
+    let samples: u64 = parse_or(&args, 3, 16, "samples");
+    let exposure: f64 = parse_or(&args, 4, 0.0, "exposure_ev");
+
+    // Full-feature config, same as the CPU probe: raycast
+    // + volume + postfx + debug draws all execute through
+    // the executor before each film accumulate.
+    let mut cfg = FrameConfig::defaults();
+    cfg.has_raycast = true;
+    cfg.volume_enabled = true;
+    cfg.motion_blur_postfx = true;
+    cfg.depth_of_field_postfx = true;
+    cfg.debug_draws = true;
+    let mut exec = match Executor::new(
+        cfg,
+        ExecMode::CpuReference,
+        width,
+        height,
+        1.5,
+        exposure,
+    ) {
+        Ok(e) => e,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let captured = match run_frame_capturing(&mut exec, samples) {
+        Ok(c) => c,
+        Err(e) => fail(format!("capture: {}", e.msg)),
+    };
+    let exposure_scale = exec.transform.exposure_scale();
+    let report = match run_gpu_film(
+        &captured,
+        width,
+        height,
+        exposure_scale,
+    ) {
+        GpuFilmOutcome::Ok(r) => r,
+        GpuFilmOutcome::Blocked(r) => {
+            let s = format!("eevee-core-gpu BLOCKED: {}\n", r);
+            let _ = std::io::stderr().write_all(s.as_bytes());
+            std::process::exit(3);
+        }
+        GpuFilmOutcome::Err(r) => fail(r),
+    };
+    let cmp = match compare_rgba8(&report.pixels[..], &captured.cpu_rgba8[..])
+    {
+        Ok(c) => c,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    let gpu_ppm = format!("{}.ppm", prefix);
+    let cpu_ppm = format!("{}-cpu.ppm", prefix);
+    let diff_ppm = format!("{}-diff.ppm", prefix);
+    write_ppm(&gpu_ppm, width, height, &report.pixels[..]);
+    write_ppm(&cpu_ppm, width, height, &captured.cpu_rgba8[..]);
+    let diff = match diff_rgba8(&report.pixels[..], &captured.cpu_rgba8[..]) {
+        Ok(d) => d,
+        Err(e) => fail(String::from(e.msg)),
+    };
+    write_ppm(&diff_ppm, width, height, &diff[..]);
+    let exact_pct = 100.0 * cmp.exact_pixels as f64 / cmp.pixels as f64;
+    let s = format!(
+        "eevee-core-gpu: selftest {} device \"{}\" type {} api {:#x} \
+         {}x{} samples {} steps {} draws {} descriptors {} \
+         vertex_words {} fragment_words {} atlas_texels {} \
+         readback {} bytes compare pixels {} exact {:.2}% \
+         max_byte_diff {} mean_abs_byte_diff {:.4} over_1 {} \
+         over_2 {} cpu_checksum {:016x} -> {} {} {} \
+         (GPU film accumulate/resolve/display, shading CPU \
+         reference; bob traced sole acceptance, no preview \
+         ledger)\n",
+        n,
+        report.device_name,
+        report.device_type,
+        report.api_version,
+        width,
+        height,
+        samples,
+        captured.report.steps_executed,
+        report.draws,
+        report.descriptors,
+        report.vertex_words,
+        report.fragment_words,
+        report.atlas_texels,
+        report.pixels.len(),
+        cmp.pixels,
+        exact_pct,
+        cmp.max_byte_diff,
+        cmp.mean_abs_byte_diff,
+        cmp.pixels_over_1,
+        cmp.pixels_over_2,
+        captured.cpu_stats.checksum,
+        gpu_ppm,
+        cpu_ppm,
+        diff_ppm,
+    );
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    // f32 GPU vs f64 CPU accumulation + pow: byte-exact
+    // for the overwhelming majority, never off by >2.
+    if cmp.max_byte_diff > 2 || cmp.mean_abs_byte_diff > 0.05 {
+        fail(format!(
+            "GPU/CPU film compare out of tolerance: max {} mean {:.4}",
+            cmp.max_byte_diff, cmp.mean_abs_byte_diff
+        ));
+    }
+}

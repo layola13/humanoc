@@ -1,0 +1,691 @@
+// hb_eevee_core gpu_device: Vulkan execution of the GPU
+// film accumulate/resolve/display pass (eevee branch,
+// line 1/8). NOT part of lib.rt: this module links
+// hb_gpu + hb_pc_spirv and is compiled only into the
+// standalone gpu_main root (probe.ml), so hb_cli and the
+// hb_eevee_core library stay core/std-only and no extern
+// is declared here (foreign declarations stay in
+// hb_gpu::sys, AGENTS.md extern isolation; this file only
+// calls hb_gpu's public face, same discipline as
+// hb_pc_render_exec).
+//
+// Chain: own GLSL (gpu_film.rt, semantic reimplementation,
+// no upstream GPL shader body) -> hb_pc_spirv subset
+// lowering -> structural validate + hb_gpu spirv_consume
+// create gate -> vkCreateShaderModule -> descriptor set
+// (sample atlas + sample-table texture + loose-uniform
+// block, bindings read from the lowering, never assumed)
+// -> fullscreen-triangle draw -> RGBA8 readback. The
+// fragment loop gathers every captured sample through
+// its sample table in f32 registers, resolves and
+// display-transforms; gpu_main compares the readback
+// against the CPU FilmAccumulator oracle.
+//
+// SwiftShader is a CPU Vulkan implementation: success
+// proves the module/descriptor/pipeline/draw contract
+// and the accumulation arithmetic, not real-GPU frame
+// rate. No ICD/device is Blocked, never a fake frame and
+// never a bob fallback. bob traced remains the sole
+// acceptance truth; this frame enters no preview,
+// gallery, similarity ledger, or verify.
+
+use hb_eevee_core::gpu_film::{
+    pack_atlas, pack_table, uniform_values, CapturedFrame,
+    GPU_FILM_FRAGMENT_GLSL, GPU_FILM_VERTEX_GLSL,
+};
+use hb_gpu::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use hb_gpu::fog_depth::{DescriptorImageInfo, SamplerCreateInfo};
+use hb_gpu::geometry::{
+    DescriptorBufferInfo, DescriptorPoolCreateInfo,
+    DescriptorPoolSize, DescriptorSetAllocateInfo,
+    DescriptorSetLayoutBinding, DescriptorSetLayoutCreateInfo,
+    WriteDescriptorSet,
+};
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::spirv_consume::{plan_spirv_module, require_create_version};
+use hb_gpu::sys::*;
+use hb_pc_spirv::{lower_glsl_subset, validate_module, ShaderStage};
+
+use crate::gpu_device_pipeline::create_pipeline;
+use crate::gpu_device_resources::{create_buffer, create_image, Handles};
+use crate::gpu_device_submit::submit;
+
+// VK_FORMAT_R32G32B32A32_SFLOAT (Vulkan spec value; not
+// yet named in hb_gpu::sys). Sampled-only here, never a
+// colour attachment, so no float-renderable feature is
+// required.
+const FORMAT_RGBA32F: u32 = 109;
+
+#[derive(Drop, Clone, Debug)]
+pub struct GpuFilmReport {
+    pub device_name: String,
+    pub device_type: u32,
+    pub api_version: u32,
+    pub vertex_words: usize,
+    pub fragment_words: usize,
+    pub descriptors: usize,
+    pub draws: usize,
+    pub samples: usize,
+    pub atlas_texels: usize,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub enum GpuFilmOutcome {
+    Ok(GpuFilmReport),
+    Blocked(String),
+    Err(String),
+}
+
+fn outcome_of(outcome: ProbeOutcome) -> GpuFilmOutcome {
+    match outcome {
+        ProbeOutcome::Blocked(r) => GpuFilmOutcome::Blocked(r),
+        ProbeOutcome::Err(r) => GpuFilmOutcome::Err(r),
+        ProbeOutcome::Ok(_) => GpuFilmOutcome::Err(String::from(
+            "eevee-core-gpu: unexpected frame outcome from \
+             device bring-up",
+        )),
+    }
+}
+
+#[derive(Drop)]
+struct Lowered {
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+    atlas_binding: u32,
+    table_binding: u32,
+    uniform_binding: u32,
+    uniform_bytes: Vec<u8>,
+}
+
+/// Lower both stages and pack the loose-uniform block at
+/// the member offsets the lowering reports. Any contract
+/// surprise (missing sampler, unknown member, binding
+/// collision, non-zero set) is loud before a device
+/// object exists.
+fn lower_and_pack(
+    width: usize,
+    height: usize,
+    samples: usize,
+    exposure_scale: f64,
+) -> Result<Lowered, String> {
+    let vertex = lower_glsl_subset(
+        GPU_FILM_VERTEX_GLSL,
+        ShaderStage::Vertex,
+    )
+    .map_err(|e| format!("eevee-core-gpu vertex lowering: {}", e.message))?;
+    let fragment = lower_glsl_subset(
+        GPU_FILM_FRAGMENT_GLSL,
+        ShaderStage::Fragment,
+    )
+    .map_err(|e| {
+        format!("eevee-core-gpu fragment lowering: {}", e.message)
+    })?;
+    validate_module(&vertex.words[..])
+        .map_err(|e| format!("eevee-core-gpu vertex validate: {}", e.message))?;
+    validate_module(&fragment.words[..]).map_err(|e| {
+        format!("eevee-core-gpu fragment validate: {}", e.message)
+    })?;
+    let vplan = plan_spirv_module(&vertex.words[..], "eevee film vertex")?;
+    require_create_version(&vplan, "eevee film vertex")?;
+    let fplan =
+        plan_spirv_module(&fragment.words[..], "eevee film fragment")?;
+    require_create_version(&fplan, "eevee film fragment")?;
+
+    let mut atlas_binding: Option<u32> = None;
+    let mut table_binding: Option<u32> = None;
+    let mut i = 0usize;
+    while i < fragment.samplers.len() {
+        let s = &fragment.samplers[i];
+        if s.set != 0 {
+            return Err(format!(
+                "eevee-core-gpu: sampler {} in set {}, expected 0",
+                s.name, s.set
+            ));
+        }
+        match s.name.as_str() {
+            "uAtlas" => atlas_binding = Some(s.binding),
+            "uTable" => table_binding = Some(s.binding),
+            other => {
+                return Err(format!(
+                    "eevee-core-gpu: unexpected sampler {}",
+                    other
+                ))
+            }
+        }
+        i += 1;
+    }
+    let atlas_binding = match atlas_binding {
+        Some(b) => b,
+        None => {
+            return Err(String::from(
+                "eevee-core-gpu: uAtlas sampler missing after lowering",
+            ))
+        }
+    };
+    let table_binding = match table_binding {
+        Some(b) => b,
+        None => {
+            return Err(String::from(
+                "eevee-core-gpu: uTable sampler missing after lowering",
+            ))
+        }
+    };
+    if fragment.uniform_blocks.len() != 1 {
+        return Err(format!(
+            "eevee-core-gpu: {} uniform blocks, expected 1",
+            fragment.uniform_blocks.len()
+        ));
+    }
+    let block = &fragment.uniform_blocks[0];
+    if block.set != 0 || block.push_constant {
+        return Err(format!(
+            "eevee-core-gpu: uniform block set {} push {}",
+            block.set, block.push_constant
+        ));
+    }
+    if block.binding == atlas_binding || block.binding == table_binding {
+        return Err(format!(
+            "eevee-core-gpu: uniform binding {} collides with sampler",
+            block.binding
+        ));
+    }
+    let values = uniform_values(width, height, samples, exposure_scale);
+    let mut uniform_bytes = vec![0u8; block.size as usize];
+    let mut v = 0usize;
+    while v < values.len() {
+        let (name, comps) = values[v];
+        let mut found = false;
+        let mut m = 0usize;
+        while m < block.members.len() {
+            let member = &block.members[m];
+            if member.name == name {
+                if member.size < 16 {
+                    return Err(format!(
+                        "eevee-core-gpu: uniform {} size {} < vec4",
+                        name, member.size
+                    ));
+                }
+                let mut c = 0usize;
+                while c < 4 {
+                    let off = member.offset as usize + c * 4;
+                    let bytes = comps[c].to_le_bytes();
+                    let mut b = 0usize;
+                    while b < 4 {
+                        uniform_bytes[off + b] = bytes[b];
+                        b += 1;
+                    }
+                    c += 1;
+                }
+                found = true;
+            }
+            m += 1;
+        }
+        if !found {
+            return Err(format!(
+                "eevee-core-gpu: uniform member {} missing",
+                name
+            ));
+        }
+        v += 1;
+    }
+    Ok(Lowered {
+        vertex_words: vertex.words,
+        fragment_words: fragment.words,
+        atlas_binding,
+        table_binding,
+        uniform_binding: block.binding,
+        uniform_bytes,
+    })
+}
+
+/// Execute the GPU film pass for one captured frame.
+pub fn run_gpu_film(
+    frame: &CapturedFrame,
+    width: usize,
+    height: usize,
+    exposure_scale: f64,
+) -> GpuFilmOutcome {
+    let samples = frame.samples.len();
+    let lowered = match lower_and_pack(width, height, samples, exposure_scale)
+    {
+        Ok(l) => l,
+        Err(e) => return GpuFilmOutcome::Err(e),
+    };
+    let (atlas_bytes, atlas_w, atlas_h) = match pack_atlas(frame, width, height)
+    {
+        Ok(v) => v,
+        Err(e) => return GpuFilmOutcome::Err(String::from(e.msg)),
+    };
+    let (table_bytes, table_w, table_h) = match pack_table(frame) {
+        Ok(v) => v,
+        Err(e) => return GpuFilmOutcome::Err(String::from(e.msg)),
+    };
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-eevee-core-gpu\0") {
+            Ok(dev) => dev,
+            Err(outcome) => return outcome_of(outcome),
+        }
+    };
+    let mut handles = Handles::new();
+    let result = unsafe {
+        execute(
+            &dev,
+            &lowered,
+            width as u32,
+            height as u32,
+            &atlas_bytes[..],
+            atlas_w,
+            atlas_h,
+            &table_bytes[..],
+            table_w,
+            table_h,
+            &mut handles,
+        )
+    };
+    unsafe {
+        handles.destroy(dev.device);
+        teardown_fog_device(&dev);
+    }
+    match result {
+        Ok(pixels) => GpuFilmOutcome::Ok(GpuFilmReport {
+            device_name: dev.name.clone(),
+            device_type: dev.device_type,
+            api_version: dev.api_version,
+            vertex_words: lowered.vertex_words.len(),
+            fragment_words: lowered.fragment_words.len(),
+            descriptors: 3,
+            draws: 1,
+            samples,
+            atlas_texels: (atlas_w as usize) * (atlas_h as usize),
+            pixels,
+        }),
+        Err(outcome) => outcome_of(outcome),
+    }
+}
+
+unsafe fn execute(
+    dev: &FogDevice,
+    lowered: &Lowered,
+    width: u32,
+    height: u32,
+    atlas_bytes: &[u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    table_bytes: &[u8],
+    table_w: u32,
+    table_h: u32,
+    h: &mut Handles,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    let sampled = VK_IMAGE_USAGE_SAMPLED | VK_IMAGE_USAGE_TRANSFER_DST;
+    let (image, memory, view) = create_image(
+        dev, atlas_w, atlas_h, FORMAT_RGBA32F, sampled,
+        "eevee-core-gpu atlas image",
+    )?;
+    h.atlas_image = image;
+    h.atlas_memory = memory;
+    h.atlas_view = view;
+    let (image, memory, view) = create_image(
+        dev, table_w, table_h, FORMAT_RGBA32F, sampled,
+        "eevee-core-gpu table image",
+    )?;
+    h.table_image = image;
+    h.table_memory = memory;
+    h.table_view = view;
+    let (image, memory, view) = create_image(
+        dev,
+        width,
+        height,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        "eevee-core-gpu output image",
+    )?;
+    h.out_image = image;
+    h.out_memory = memory;
+    h.out_view = view;
+
+    let (atlas_upload, _) = create_buffer(
+        dev, h, VK_BUFFER_USAGE_TRANSFER_SRC, atlas_bytes.len(),
+        atlas_bytes, "eevee-core-gpu atlas upload",
+    )?;
+    let (table_upload, _) = create_buffer(
+        dev, h, VK_BUFFER_USAGE_TRANSFER_SRC, table_bytes.len(),
+        table_bytes, "eevee-core-gpu table upload",
+    )?;
+    let (uniform_buffer, _) = create_buffer(
+        dev,
+        h,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        lowered.uniform_bytes.len(),
+        &lowered.uniform_bytes[..],
+        "eevee-core-gpu uniform buffer",
+    )?;
+    // Fullscreen triangle positions (NDC).
+    let tri: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+    let mut tri_bytes: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < tri.len() {
+        tri_bytes.extend_from_slice(&tri[i].to_le_bytes());
+        i += 1;
+    }
+    let (vertex_buffer, _) = create_buffer(
+        dev, h, VK_BUFFER_USAGE_VERTEX_BUFFER, tri_bytes.len(),
+        &tri_bytes[..], "eevee-core-gpu vertex buffer",
+    )?;
+    let readback_len = (width as usize) * (height as usize) * 4;
+    let (readback, readback_memory) = create_buffer(
+        dev, h, VK_BUFFER_USAGE_TRANSFER_DST, readback_len, &[],
+        "eevee-core-gpu readback",
+    )?;
+
+    // Nearest/clamp sampler (texelFetch ignores filtering,
+    // the sampler object still must exist for the
+    // combined descriptor).
+    let sampler_info = SamplerCreateInfo {
+        s_type: ST_SAMPLER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        mag_filter: VK_FILTER_NEAREST,
+        min_filter: VK_FILTER_NEAREST,
+        mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        mip_lod_bias: 0.0,
+        anisotropy_enable: 0,
+        max_anisotropy: 1.0,
+        compare_enable: 0,
+        compare_op: 0,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        border_color: VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: 0,
+    };
+    let r = vkCreateSampler(
+        device,
+        &sampler_info as *const SamplerCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut h.sampler,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateSampler(eevee-core-gpu)", r));
+    }
+
+    // Descriptor layout/pool/set from the lowered bindings.
+    let bindings = [
+        DescriptorSetLayoutBinding {
+            binding: lowered.atlas_binding,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        },
+        DescriptorSetLayoutBinding {
+            binding: lowered.table_binding,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        },
+        DescriptorSetLayoutBinding {
+            binding: lowered.uniform_binding,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+        },
+    ];
+    let layout_info = DescriptorSetLayoutCreateInfo {
+        s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: bindings.len() as u32,
+        p_bindings: bindings.as_ptr(),
+    };
+    let r = vkCreateDescriptorSetLayout(
+        device,
+        &layout_info as *const DescriptorSetLayoutCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut h.descriptor_layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorSetLayout(eevee-core-gpu)", r));
+    }
+    let pool_sizes = [
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 2,
+        },
+        DescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            descriptor_count: 1,
+        },
+    ];
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 1,
+        pool_size_count: pool_sizes.len() as u32,
+        p_pool_sizes: pool_sizes.as_ptr(),
+    };
+    let r = vkCreateDescriptorPool(
+        device,
+        &pool_info as *const DescriptorPoolCreateInfo as *const u8,
+        std::ptr::null(),
+        &mut h.descriptor_pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateDescriptorPool(eevee-core-gpu)", r));
+    }
+    let alloc_info = DescriptorSetAllocateInfo {
+        s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        descriptor_pool: h.descriptor_pool,
+        descriptor_set_count: 1,
+        p_set_layouts: &h.descriptor_layout,
+    };
+    let mut set: VkHandle = 0;
+    let r = vkAllocateDescriptorSets(
+        device,
+        &alloc_info as *const DescriptorSetAllocateInfo as *const u8,
+        &mut set,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkAllocateDescriptorSets(eevee-core-gpu)", r));
+    }
+    let atlas_info = DescriptorImageInfo {
+        sampler: h.sampler,
+        image_view: h.atlas_view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let table_info = DescriptorImageInfo {
+        sampler: h.sampler,
+        image_view: h.table_view,
+        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    let uniform_info = DescriptorBufferInfo {
+        buffer: uniform_buffer,
+        offset: 0,
+        range: lowered.uniform_bytes.len() as u64,
+    };
+    let writes = [
+        WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: set,
+            dst_binding: lowered.atlas_binding,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            p_image_info: &atlas_info as *const DescriptorImageInfo
+                as *const u8,
+            p_buffer_info: std::ptr::null(),
+            p_texel_buffer_view: std::ptr::null(),
+        },
+        WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: set,
+            dst_binding: lowered.table_binding,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            p_image_info: &table_info as *const DescriptorImageInfo
+                as *const u8,
+            p_buffer_info: std::ptr::null(),
+            p_texel_buffer_view: std::ptr::null(),
+        },
+        WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: set,
+            dst_binding: lowered.uniform_binding,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            p_image_info: std::ptr::null(),
+            p_buffer_info: &uniform_info,
+            p_texel_buffer_view: std::ptr::null(),
+        },
+    ];
+    vkUpdateDescriptorSets(
+        device,
+        writes.len() as u32,
+        writes.as_ptr() as *const WriteDescriptorSet as *const u8,
+        0,
+        std::ptr::null(),
+    );
+
+    // Render pass: one RGBA8 colour attachment, cleared,
+    // stored, left in colour-attachment layout for the
+    // explicit transfer barrier below.
+    let attachment = AttachmentDescription {
+        flags: 0,
+        format: VK_FORMAT_R8G8B8A8_UNORM,
+        samples: VK_SAMPLE_COUNT_1,
+        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let color_ref = AttachmentReference {
+        attachment: 0,
+        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = SubpassDescription {
+        flags: 0,
+        pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+        input_attachment_count: 0,
+        p_input_attachments: std::ptr::null(),
+        color_attachment_count: 1,
+        p_color_attachments: &color_ref,
+        p_resolve_attachments: std::ptr::null(),
+        p_depth_stencil_attachment: std::ptr::null(),
+        preserve_attachment_count: 0,
+        p_preserve_attachments: std::ptr::null(),
+    };
+    let dependency = SubpassDependency {
+        src_subpass: VK_SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+        dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        src_access_mask: VK_ACCESS_SHADER_READ,
+        dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        dependency_flags: 0,
+    };
+    let pass_info = RenderPassCreateInfo {
+        s_type: ST_RENDER_PASS_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        attachment_count: 1,
+        p_attachments: &attachment,
+        subpass_count: 1,
+        p_subpasses: &subpass,
+        dependency_count: 1,
+        p_dependencies: &dependency,
+    };
+    let r = vkCreateRenderPass(
+        device,
+        &pass_info,
+        std::ptr::null(),
+        &mut h.render_pass,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateRenderPass(eevee-core-gpu)", r));
+    }
+    let fb_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        render_pass: h.render_pass,
+        attachment_count: 1,
+        p_attachments: &h.out_view,
+        width,
+        height,
+        layers: 1,
+    };
+    let r = vkCreateFramebuffer(
+        device,
+        &fb_info,
+        std::ptr::null(),
+        &mut h.framebuffer,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFramebuffer(eevee-core-gpu)", r));
+    }
+    h.vertex_module = create_shader_module(
+        device,
+        &lowered.vertex_words[..],
+        "vkCreateShaderModule(eevee-core-gpu vertex)",
+    )?;
+    h.fragment_module = create_shader_module(
+        device,
+        &lowered.fragment_words[..],
+        "vkCreateShaderModule(eevee-core-gpu fragment)",
+    )?;
+    let pipeline_layout_info = PipelineLayoutCreateInfo {
+        s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 1,
+        p_set_layouts: &h.descriptor_layout,
+        push_constant_range_count: 0,
+        p_push_constant_ranges: std::ptr::null(),
+    };
+    let r = vkCreatePipelineLayout(
+        device,
+        &pipeline_layout_info,
+        std::ptr::null(),
+        &mut h.pipeline_layout,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreatePipelineLayout(eevee-core-gpu)", r));
+    }
+    create_pipeline(dev, h, width, height)?;
+    submit(
+        dev,
+        h,
+        width,
+        height,
+        atlas_upload,
+        atlas_w,
+        atlas_h,
+        table_upload,
+        table_w,
+        table_h,
+        vertex_buffer,
+        set,
+        readback,
+        readback_memory,
+    )
+}
+

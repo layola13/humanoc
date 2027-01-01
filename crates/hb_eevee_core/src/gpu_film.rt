@@ -1,0 +1,457 @@
+// hb_eevee_core gpu_film: GPU film accumulate / resolve /
+// display face (eevee branch, line 1/8, GPU execution).
+//
+// The executor's per-sample shading steps still run on the
+// CPU reference (cpu_scene.rt; GPU shading stays loud
+// BLOCKED, GpuStrict unchanged), but the film accumulation
+// itself now executes on the GPU: run_frame_capturing
+// drives the executor step by step and snapshots the
+// combined image + sample table at every FilmAccumulate
+// step, then gpu_main.rt / gpu_device.rt lower the own
+// GLSL below through hb_pc_spirv and draw it on Vulkan
+// (SwiftShader here) via hb_gpu, read back RGBA8 and
+// compare against the CPU FilmAccumulator result for the
+// exact same samples/tables.
+//
+// The GLSL is written from scratch for this crate
+// (semantic reimplementation of the accumulation
+// algorithm: Gaussian sample-table gather with edge
+// replicate, weighted resolve, exposure + Reinhard +
+// sRGB display reference). Blender Eevee is
+// GPL-2.0-or-later: no upstream shader body is copied or
+// transcribed. This module is pure (no extern, no GPU
+// deps) so hb_eevee_core stays core/std-only in hb_cli;
+// the Vulkan face lives in gpu_device.rt, which only the
+// standalone gpu_main root links. bob traced remains the
+// sole acceptance truth; GPU film frames enter no
+// preview/gallery/similarity/verify ledger.
+
+use crate::defines::{blocked, eevee_err, EeveeResult};
+use crate::executor::{
+    ExecState, Executor, FrameReport, TraceOutcome,
+};
+use crate::film::FILM_PRECOMP_SAMPLE_MAX;
+use crate::film_accum::{to_rgba8, ImageStats};
+use crate::film_sample::SampleTable;
+use crate::passes::{split_frame_plan, PassStep};
+
+/// Samples the fused GPU accumulate loop accepts. The
+/// loop bound is baked into the GLSL; more samples is
+/// loud, never silently truncated.
+pub const GPU_FILM_MAX_SAMPLES: usize = 64;
+
+/// One executor sample as the GPU film pass consumes it:
+/// the combined image at the FilmAccumulate step and the
+/// sample table that step gathers through.
+#[derive(Drop, Clone, Debug)]
+pub struct CapturedSample {
+    pub combined: Vec<[f64; 4]>,
+    pub table: SampleTable,
+}
+
+#[derive(Drop, Clone, Debug)]
+pub struct CapturedFrame {
+    pub report: FrameReport,
+    pub samples: Vec<CapturedSample>,
+    /// CPU-reference display bytes for the same samples
+    /// (executor film resolve + to_rgba8): the numeric
+    /// oracle the GPU readback is compared against.
+    pub cpu_rgba8: Vec<u8>,
+    pub cpu_stats: ImageStats,
+}
+
+/// Drive a whole frame on the executor, snapshotting at
+/// every FilmAccumulate step. Plan order is exactly
+/// split_frame_plan (prefix once, sample plan repeated,
+/// suffix once), identical to Executor::run_frame; the
+/// executor's own CPU film accumulates in parallel and
+/// provides the oracle bytes. Finished-viewport redisplay
+/// has no samples to accumulate and is loud here.
+pub fn run_frame_capturing(
+    exec: &mut Executor,
+    samples: u64,
+) -> EeveeResult<CapturedFrame> {
+    if samples == 0 {
+        return Err(eevee_err(
+            "hb_eevee_core: gpu film frame with no samples",
+        ));
+    }
+    if samples as usize > GPU_FILM_MAX_SAMPLES {
+        return Err(blocked(
+            "BLOCKED: hb_eevee_core gpu film sample count \
+             exceeds fused-loop bound (64)",
+        ));
+    }
+    if exec.cfg.is_viewport && exec.cfg.finished_viewport {
+        return Err(blocked(
+            "BLOCKED: hb_eevee_core gpu film finished-viewport \
+             redisplay has no accumulate step",
+        ));
+    }
+    let (prefix, sample, suffix) = split_frame_plan(&exec.cfg)?;
+    if !prefix.is_empty() {
+        exec.load_plan(prefix, 0)?;
+        exec.run_loaded_plan()?;
+    }
+    let mut captured: Vec<CapturedSample> = Vec::new();
+    let mut s = 0u64;
+    while s < samples {
+        exec.load_plan(sample.clone(), s)?;
+        while let Some(next) = exec.next_step() {
+            if next.step == PassStep::FilmAccumulate {
+                let table = match exec.sample_table() {
+                    Some(t) => t,
+                    None => {
+                        return Err(eevee_err(
+                            "hb_eevee_core: gpu film capture \
+                             before sample table update",
+                        ))
+                    }
+                };
+                if table.weight_total <= 0.0
+                    || !table.weight_total.is_finite()
+                {
+                    return Err(blocked(
+                        "BLOCKED: hb_eevee_core gpu film table \
+                         weights are GPU-computed upstream \
+                         (scaled/panoramic)",
+                    ));
+                }
+                captured.push(CapturedSample {
+                    combined: exec.combined().to_vec(),
+                    table,
+                });
+            }
+            exec.dispatch_next()?;
+        }
+        exec.check_no_leaked_resources()?;
+        s += 1;
+    }
+    if captured.len() as u64 != samples {
+        return Err(eevee_err(
+            "hb_eevee_core: gpu film capture count != samples",
+        ));
+    }
+    if !suffix.is_empty() {
+        exec.load_plan(suffix, samples - 1)?;
+        exec.run_loaded_plan()?;
+    }
+    exec.state = ExecState::Done;
+    let resolved = exec.resolved()?;
+    let (cpu_rgba8, cpu_stats) =
+        to_rgba8(&resolved, &exec.transform)?;
+    let mut executed = 0usize;
+    let mut skipped = 0usize;
+    let mut i = 0usize;
+    while i < exec.trace.len() {
+        match exec.trace[i].outcome {
+            TraceOutcome::Executed => executed += 1,
+            TraceOutcome::Skipped => skipped += 1,
+            TraceOutcome::Failed => {}
+        }
+        i += 1;
+    }
+    let report = FrameReport {
+        steps_executed: executed,
+        steps_skipped: skipped,
+        samples: exec.film_samples(),
+        width: exec.width,
+        height: exec.height,
+        linear_mean_rgb: crate::film_accum::mean_rgb(&resolved)?,
+        stats: cpu_stats,
+    };
+    Ok(CapturedFrame {
+        report,
+        samples: captured,
+        cpu_rgba8,
+        cpu_stats,
+    })
+}
+
+// ---- Own GLSL (semantic reimplementation) ----
+//
+// Vertex: fullscreen triangle from a vec2 attribute.
+// Fragment: fused film accumulate + resolve + display.
+// Inputs (set 0): binding 0 sample atlas (RGBA32F,
+// width x height*samples, sample k in rows
+// [k*height, (k+1)*height)), binding 1 sample-table
+// texture (RGBA32F, 16 x samples; texel (t, k) =
+// (texel_offset_x, texel_offset_y, weight, weight_total)),
+// binding 2 loose-uniform block (uExtent = width, height,
+// samples, taps; uDisplay = exposure scale, 1/samples,
+// 0, 0). The gather mirrors film_accum: edge-replicate
+// clamp, weight/weight_total per tap, sample weight 1,
+// resolve divides by the sample count; display mirrors
+// DisplayTransform (exposure, Reinhard, sRGB encode,
+// alpha clamp). texelFetch only: no filtering, so the
+// accumulation is exact texel arithmetic in f32.
+
+pub const GPU_FILM_VERTEX_GLSL: &str = "\
+layout(location = 0) in vec2 aPos;\n\
+void main() {\n\
+    gl_Position = vec4(aPos, 0.0, 1.0);\n\
+}\n";
+
+pub const GPU_FILM_FRAGMENT_GLSL: &str = "\
+layout(set = 0, binding = 0) uniform sampler2D uAtlas;\n\
+layout(set = 0, binding = 1) uniform sampler2D uTable;\n\
+uniform vec4 uExtent;\n\
+uniform vec4 uDisplay;\n\
+float srgb_encode(float v) {\n\
+    float c = clamp(v, 0.0, 1.0);\n\
+    if (c <= 0.0031308) {\n\
+        return 12.92 * c;\n\
+    }\n\
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;\n\
+}\n\
+void main() {\n\
+    int width = int(uExtent.x);\n\
+    int height = int(uExtent.y);\n\
+    int sample_count = int(uExtent.z);\n\
+    int tap_count = int(uExtent.w);\n\
+    int px = int(gl_FragCoord.x);\n\
+    int py = int(gl_FragCoord.y);\n\
+    vec4 acc = vec4(0.0);\n\
+    for (int s = 0; s < 64; s++) {\n\
+        if (s >= sample_count) {\n\
+            break;\n\
+        }\n\
+        for (int t = 0; t < 16; t++) {\n\
+            if (t >= tap_count) {\n\
+                break;\n\
+            }\n\
+            vec4 tap = texelFetch(uTable, ivec2(t, s), 0);\n\
+            if (tap.z != 0.0) {\n\
+                int sx = clamp(px + int(tap.x), 0, width - 1);\n\
+                int sy = clamp(py + int(tap.y), 0, height - 1);\n\
+                vec4 sample_px = texelFetch(uAtlas, ivec2(sx, s * height + sy), 0);\n\
+                acc += sample_px * (tap.z / tap.w);\n\
+            }\n\
+        }\n\
+    }\n\
+    vec4 resolved = acc * uDisplay.y;\n\
+    vec3 exposed = max(resolved.rgb * uDisplay.x, vec3(0.0));\n\
+    vec3 mapped = exposed / (vec3(1.0) + exposed);\n\
+    gl_FragColor = vec4(\n\
+        srgb_encode(mapped.r),\n\
+        srgb_encode(mapped.g),\n\
+        srgb_encode(mapped.b),\n\
+        clamp(resolved.a, 0.0, 1.0));\n\
+}\n";
+
+// ---- Packing (pure, selftest-covered) ----
+
+fn push_f32(bytes: &mut Vec<u8>, v: f64) -> EeveeResult<()> {
+    if !v.is_finite() {
+        return Err(eevee_err(
+            "hb_eevee_core: gpu film pack non-finite value",
+        ));
+    }
+    bytes.extend_from_slice(&(v as f32).to_le_bytes());
+    Ok(())
+}
+
+/// Atlas bytes: RGBA32F little-endian, sample-major rows.
+/// Returns (bytes, atlas_width, atlas_height).
+pub fn pack_atlas(
+    frame: &CapturedFrame,
+    width: usize,
+    height: usize,
+) -> EeveeResult<(Vec<u8>, u32, u32)> {
+    if frame.samples.is_empty() || width == 0 || height == 0 {
+        return Err(eevee_err("hb_eevee_core: gpu film empty atlas"));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut s = 0usize;
+    while s < frame.samples.len() {
+        let img = &frame.samples[s].combined;
+        if img.len() != width * height {
+            return Err(eevee_err(
+                "hb_eevee_core: gpu film sample extent mismatch",
+            ));
+        }
+        let mut i = 0usize;
+        while i < img.len() {
+            let mut c = 0usize;
+            while c < 4 {
+                push_f32(&mut bytes, img[i][c])?;
+                c += 1;
+            }
+            i += 1;
+        }
+        s += 1;
+    }
+    Ok((
+        bytes,
+        width as u32,
+        (height * frame.samples.len()) as u32,
+    ))
+}
+
+/// Sample-table texture bytes: RGBA32F, 16 taps wide,
+/// one row per sample; unused taps are zero-weight (the
+/// shader skips them, exactly like the CPU gather).
+/// Returns (bytes, table_width, table_height).
+pub fn pack_table(
+    frame: &CapturedFrame,
+) -> EeveeResult<(Vec<u8>, u32, u32)> {
+    if frame.samples.is_empty() {
+        return Err(eevee_err("hb_eevee_core: gpu film empty table"));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut s = 0usize;
+    while s < frame.samples.len() {
+        let table = &frame.samples[s].table;
+        if table.weight_total <= 0.0
+            || !table.weight_total.is_finite()
+        {
+            return Err(blocked(
+                "BLOCKED: hb_eevee_core gpu film table weights \
+                 are GPU-computed upstream (scaled/panoramic)",
+            ));
+        }
+        if table.samples_len > FILM_PRECOMP_SAMPLE_MAX {
+            return Err(eevee_err(
+                "hb_eevee_core: gpu film table overflow",
+            ));
+        }
+        let mut t = 0usize;
+        while t < FILM_PRECOMP_SAMPLE_MAX {
+            if t < table.samples_len {
+                let tap = table.samples[t];
+                push_f32(&mut bytes, tap.texel[0] as f64)?;
+                push_f32(&mut bytes, tap.texel[1] as f64)?;
+                push_f32(&mut bytes, tap.weight)?;
+            } else {
+                push_f32(&mut bytes, 0.0)?;
+                push_f32(&mut bytes, 0.0)?;
+                push_f32(&mut bytes, 0.0)?;
+            }
+            push_f32(&mut bytes, table.weight_total)?;
+            t += 1;
+        }
+        s += 1;
+    }
+    Ok((
+        bytes,
+        FILM_PRECOMP_SAMPLE_MAX as u32,
+        frame.samples.len() as u32,
+    ))
+}
+
+/// Loose-uniform values by name; the device face packs
+/// them at the offsets hb_pc_spirv reports for the
+/// synthesized block (unknown member = loud there).
+pub fn uniform_values(
+    width: usize,
+    height: usize,
+    samples: usize,
+    exposure_scale: f64,
+) -> Vec<(&'static str, [f32; 4])> {
+    vec![
+        (
+            "uExtent",
+            [
+                width as f32,
+                height as f32,
+                samples as f32,
+                FILM_PRECOMP_SAMPLE_MAX as f32,
+            ],
+        ),
+        (
+            "uDisplay",
+            [exposure_scale as f32, 1.0 / samples as f32, 0.0, 0.0],
+        ),
+    ]
+}
+
+// ---- Readback comparison ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompareStats {
+    pub pixels: usize,
+    pub exact_pixels: usize,
+    pub max_byte_diff: u32,
+    pub mean_abs_byte_diff: f64,
+    pub pixels_over_1: usize,
+    pub pixels_over_2: usize,
+}
+
+/// Byte-wise RGBA8 comparison of GPU readback against the
+/// CPU oracle. Length mismatch is loud.
+pub fn compare_rgba8(
+    gpu: &[u8],
+    cpu: &[u8],
+) -> EeveeResult<CompareStats> {
+    if gpu.len() != cpu.len() || gpu.is_empty() || gpu.len() % 4 != 0 {
+        return Err(eevee_err(
+            "hb_eevee_core: gpu film compare extent mismatch",
+        ));
+    }
+    let pixels = gpu.len() / 4;
+    let mut exact = 0usize;
+    let mut max_diff = 0u32;
+    let mut sum = 0f64;
+    let mut over_1 = 0usize;
+    let mut over_2 = 0usize;
+    let mut i = 0usize;
+    while i < pixels {
+        let mut pixel_max = 0u32;
+        let mut c = 0usize;
+        while c < 4 {
+            let d = (gpu[i * 4 + c] as i32 - cpu[i * 4 + c] as i32)
+                .unsigned_abs();
+            if d > pixel_max {
+                pixel_max = d;
+            }
+            sum += d as f64;
+            c += 1;
+        }
+        if pixel_max == 0 {
+            exact += 1;
+        }
+        if pixel_max > max_diff {
+            max_diff = pixel_max;
+        }
+        if pixel_max > 1 {
+            over_1 += 1;
+        }
+        if pixel_max > 2 {
+            over_2 += 1;
+        }
+        i += 1;
+    }
+    Ok(CompareStats {
+        pixels,
+        exact_pixels: exact,
+        max_byte_diff: max_diff,
+        mean_abs_byte_diff: sum / gpu.len() as f64,
+        pixels_over_1: over_1,
+        pixels_over_2: over_2,
+    })
+}
+
+/// Amplified absolute-difference image (x16, alpha 255)
+/// for the build/ evidence PPM; never acceptance.
+pub fn diff_rgba8(gpu: &[u8], cpu: &[u8]) -> EeveeResult<Vec<u8>> {
+    if gpu.len() != cpu.len() || gpu.len() % 4 != 0 {
+        return Err(eevee_err(
+            "hb_eevee_core: gpu film diff extent mismatch",
+        ));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < gpu.len() / 4 {
+        let mut c = 0usize;
+        while c < 3 {
+            let d = (gpu[i * 4 + c] as i32 - cpu[i * 4 + c] as i32)
+                .unsigned_abs()
+                * 16;
+            out.push(d.min(255) as u8);
+            c += 1;
+        }
+        out.push(255);
+        i += 1;
+    }
+    Ok(out)
+}

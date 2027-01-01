@@ -1,0 +1,282 @@
+// hb_eevee_core gpu_device_submit: command recording
+// for the GPU film pass (atlas/table upload barriers +
+// copies, fullscreen draw, readback copy, fence wait;
+// split from gpu_device.rt for the 1000-line cap). Only
+// the standalone gpu_main root links this module;
+// foreign declarations stay in hb_gpu::sys. bob traced
+// remains the sole acceptance truth.
+
+use hb_gpu::fog_device::FogDevice;
+use hb_gpu::pipeline::err_at;
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::sys::*;
+
+use crate::gpu_device_resources::Handles;
+
+unsafe fn image_barrier(
+    cmd: VkHandle,
+    image: VkHandle,
+    src_stage: u32,
+    dst_stage: u32,
+    src_access: u32,
+    dst_access: u32,
+    old_layout: u32,
+    new_layout: u32,
+) {
+    let barrier = ImageMemoryBarrier {
+        s_type: ST_IMAGE_MEMORY_BARRIER,
+        p_next: std::ptr::null(),
+        src_access_mask: src_access,
+        dst_access_mask: dst_access,
+        old_layout,
+        new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image,
+        subresource_range: ImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    };
+    vkCmdPipelineBarrier(
+        cmd,
+        src_stage,
+        dst_stage,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        1,
+        &barrier,
+    );
+}
+
+/// Execute the GPU film pass for one captured frame.
+
+unsafe fn upload_image(
+    cmd: VkHandle,
+    buffer: VkHandle,
+    image: VkHandle,
+    width: u32,
+    height: u32,
+) {
+    image_barrier(
+        cmd,
+        image,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE,
+        VK_PIPELINE_STAGE_TRANSFER,
+        0,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyBufferToImage(
+        cmd,
+        buffer,
+        image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &region,
+    );
+    image_barrier(
+        cmd,
+        image,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER,
+        VK_ACCESS_TRANSFER_WRITE,
+        VK_ACCESS_SHADER_READ,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    );
+}
+
+pub unsafe fn submit(
+    dev: &FogDevice,
+    h: &mut Handles,
+    width: u32,
+    height: u32,
+    atlas_upload: VkHandle,
+    atlas_w: u32,
+    atlas_h: u32,
+    table_upload: VkHandle,
+    table_w: u32,
+    table_h: u32,
+    vertex_buffer: VkHandle,
+    set: VkHandle,
+    readback: VkHandle,
+    readback_memory: VkHandle,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let device = dev.device;
+    let pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let r = vkCreateCommandPool(
+        device,
+        &pool_info,
+        std::ptr::null(),
+        &mut h.command_pool,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateCommandPool(eevee-core-gpu)", r));
+    }
+    let alloc_info = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: h.command_pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(device, &alloc_info, &mut cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkAllocateCommandBuffers(eevee-core-gpu)", r));
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkBeginCommandBuffer(eevee-core-gpu)", r));
+    }
+    upload_image(cmd, atlas_upload, h.atlas_image, atlas_w, atlas_h);
+    upload_image(cmd, table_upload, h.table_image, table_w, table_h);
+    let clear_values: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    let pass_begin = RenderPassBeginInfo {
+        s_type: ST_RENDER_PASS_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        render_pass: h.render_pass,
+        framebuffer: h.framebuffer,
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        },
+        clear_value_count: 1,
+        p_clear_values: clear_values.as_ptr(),
+    };
+    vkCmdBeginRenderPass(cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, h.pipeline);
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        h.pipeline_layout,
+        0,
+        1,
+        &set,
+        0,
+        std::ptr::null(),
+    );
+    let vertex_offset = 0u64;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &vertex_offset);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    image_barrier(
+        cmd,
+        h.out_image,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+        VK_PIPELINE_STAGE_TRANSFER,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE,
+        VK_ACCESS_TRANSFER_READ,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    );
+    let region = BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: ImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: Extent3D { width, height, depth: 1 },
+    };
+    vkCmdCopyImageToBuffer(
+        cmd,
+        h.out_image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        readback,
+        1,
+        &region,
+    );
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkEndCommandBuffer(eevee-core-gpu)", r));
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        return Err(err_at("vkCreateFence(eevee-core-gpu)", r));
+    }
+    let submit_info = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(dev.queue, 1, &submit_info, fence);
+    if r != VK_SUCCESS {
+        vkDestroyFence(device, fence, std::ptr::null());
+        return Err(err_at("vkQueueSubmit(eevee-core-gpu)", r));
+    }
+    let r = vkWaitForFences(device, 1, &fence, 1, 10_000_000_000);
+    vkDestroyFence(device, fence, std::ptr::null());
+    if r != VK_SUCCESS {
+        return Err(err_at("vkWaitForFences(eevee-core-gpu)", r));
+    }
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut mapped: *mut u8 = std::ptr::null_mut();
+    let r = vkMapMemory(
+        device,
+        readback_memory,
+        0,
+        VK_WHOLE_SIZE,
+        0,
+        &mut mapped,
+    );
+    if r != VK_SUCCESS {
+        return Err(err_at("vkMapMemory(eevee-core-gpu readback)", r));
+    }
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < byte_len {
+        pixels.push(*mapped.add(i));
+        i += 1;
+    }
+    vkUnmapMemory(device, readback_memory);
+    Ok(pixels)
+}
