@@ -25,8 +25,8 @@ use crate::params::{
     validate_bloom_composite, BloomComposite, PostResult,
 };
 use crate::view_transform::{
-    agx_image, agx_rgb, validate_view_transform,
-    ViewTransform,
+    agx_image, agx_rgb, filmic_image, filmic_rgb,
+    validate_view_transform, ViewTransform,
 };
 
 fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
@@ -78,6 +78,19 @@ pub fn run_view_synth(
             && agx_rgb([1.0, 1.0, 1.0], f64::INFINITY)
                 .is_err(),
         "agx non-finite input/exposure loud");
+    checks.check(
+        validate_view_transform(
+            ViewTransform::Filmic, true, 0.0).is_err()
+            && validate_view_transform(
+                ViewTransform::Filmic, false, 0.0)
+                .is_ok()
+            && filmic_rgb([f64::NAN, 0.0, 0.0], 0.0)
+                .is_err()
+            && filmic_rgb(
+                [1.0, 1.0, 1.0], f64::INFINITY)
+                .is_err(),
+        "Filmic on display-referred BLOCKED, \
+         scene-linear ok, non-finite loud");
 
     // Synthetic HDR frame 160x90: top half neutral
     // ramp bands, bottom half saturated HDR blocks
@@ -218,6 +231,107 @@ pub fn run_view_synth(
         luminance(mid1) > luminance(mid0)
             && luminance(mid1) < 1.0,
         "agx +1EV exposure brightens, bounded");
+    // ---- Filmic pass on the same HDR frame
+    // (mode=1), CPU mirror filmic_image. ----
+    let fcpu = post(filmic_image(&img, 0.0))?;
+    let fbase = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "filmic synthetic hdr base")?;
+    let mut fout = gpu.create_output(
+        w, h, "filmic view transform")?;
+    let funiform: [f32; 12] = [
+        w as f32, h as f32, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let fgot = gpu.run_pass(
+        words, funiform, &[&fbase], &mut fout,
+        true, "filmic view transform")?;
+    let fpixels = match fgot {
+        Some(p) => p,
+        None => {
+            return Err(GpuOutcome::Err(String::from(
+                "filmic view readback missing")))
+        }
+    };
+    let fgpu = post(image_of_gpu(&fpixels, w, h))?;
+    gpu.destroy_image(&fbase);
+    gpu.destroy_image(&fout);
+    let fmae = post(mean_abs_error(&fgpu, &fcpu))?;
+    let mut fmax = 0.0f64;
+    let mut fi = 0usize;
+    while fi < fgpu.pixels.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (fgpu.pixels[fi][k]
+                - fcpu.pixels[fi][k]).abs();
+            if d > fmax {
+                fmax = d;
+            }
+            k += 1;
+        }
+        fi += 1;
+    }
+    let mut framp: Vec<f64> = Vec::new();
+    let mut fb = 0usize;
+    while fb < RAMP.len() {
+        framp.push(luminance(
+            fgpu.get(fb as u32 * 16 + 8, 22)));
+        fb += 1;
+    }
+    let fred = fgpu.get(20, 67);
+    let fmid0 = post(filmic_rgb([0.18, 0.18, 0.18], 0.0))?;
+    let fmid1 = post(filmic_rgb([0.18, 0.18, 0.18], 1.0))?;
+    report.push_str(&format!(
+        "filmic {}x{} gpu-vs-cpu mae={:.6} max={:.6} \
+         ramp_out=[{:.4},{:.4},{:.4},{:.4},{:.4},\
+         {:.4},{:.4},{:.4},{:.4},{:.4}] \
+         red8=({:.4},{:.4},{:.4}) \
+         midgray 0EV={:.4} +1EV={:.4} \
+         (Hable rational form, not OCIO Filmic; \
+         scene-linear HDR only)\n",
+        w, h, fmae, fmax,
+        framp[0], framp[1], framp[2], framp[3],
+        framp[4], framp[5], framp[6], framp[7],
+        framp[8], framp[9],
+        fred[0], fred[1], fred[2],
+        luminance(fmid0), luminance(fmid1)));
+    checks.check(
+        fmae < 0.005 && fmax < 0.03,
+        "filmic gpu-vs-cpu mirror (mae/max)");
+    // Filmic shoulder: monotone, black ~black,
+    // hard white point (8 and 16 both clamp to
+    // ~1, unlike AgX soft asymptote), mid gray
+    // darker than AgX on the same input.
+    let mut fmono = true;
+    let mut fm = 1usize;
+    while fm < framp.len() {
+        if framp[fm] < framp[fm - 1] - 1.0e-4 {
+            fmono = false;
+        }
+        fm += 1;
+    }
+    checks.check(
+        fmono
+            && framp[0] < 0.01
+            && framp[8] > 0.99 && framp[9] > 0.99
+            && framp[9] <= 1.0
+            && framp[3] < ramp_out[3] * 0.6
+            && framp[5] > 0.3 && framp[5] < 0.7,
+        "filmic shoulder monotone hard-white, \
+         mid darker than AgX");
+    // Per-channel curve keeps saturated hue:
+    // red8 g/b ~0 where AgX desaturated >0.05.
+    checks.check(
+        fred[0] > 0.99
+            && fred[1] < 0.01 && fred[2] < 0.01
+            && red[1] > 0.05,
+        "filmic saturated HDR hue kept (vs AgX desat)");
+    checks.check(
+        luminance(fmid1) > luminance(fmid0)
+            && luminance(fmid1) < 1.0,
+        "filmic +1EV exposure brightens, bounded");
     let ppm = |im: &Image, name: &str|
         -> Result<(), GpuOutcome> {
         post(im.write_ppm(
@@ -225,5 +339,7 @@ pub fn run_view_synth(
     };
     ppm(&gpu_img, "eevee-post-gpu-agx-output.ppm")?;
     ppm(&cpu, "eevee-post-gpu-agx-cpu.ppm")?;
+    ppm(&fgpu, "eevee-post-gpu-filmic-output.ppm")?;
+    ppm(&fcpu, "eevee-post-gpu-filmic-cpu.ppm")?;
     Ok(())
 }

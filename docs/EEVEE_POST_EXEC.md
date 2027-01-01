@@ -463,7 +463,51 @@ max 0.000230；ramp_out 0→0、0.18→0.4968、
 NaN/Inf loud。残余：无 scene-linear HDR welcome
 输入（bob/deferred 无 HDR 出口），AgX 链内
 pass 已接但 welcome 不启用（启用即 BLOCKED，
-如实）；Filmic 形未做、temporal bloom 未做。
+如实）；temporal bloom 未做（Filmic 见下节）。
+
+## Filmic view transform 真执行（2027-01-01）
+
+残余清单 Filmic 一项做实：`ViewTransform::Filmic`
+入枚举，CPU `view_transform::filmic_rgb/image`
++ GPU VIEW fragment mode=1（u.a.w，0=AgX
+1=Filmic，SPIR-V 1516w）+ chain film resolve
+后可选 pass（scene-linear 才允许）三处同式。
+形态明说：经典 Hable 有理 filmic 算子（公开
+常量 A=0.15 B=0.50 C=0.10 D=0.20 E=0.02
+F=0.30、exposure bias 2.0、white 11.2 归一，
+自有代码）——**不是 Blender OCIO Filmic
+config/LUT/look**，OCIO 精确形与 look 配置面
+仍 BLOCKED，不冒充。逐通道有理曲线：硬白点
+（scene ≥ white/2=5.6 钳 1）+ 饱和色保色相
+（无 inset/outset 去饱和），与 AgX 的软渐近
++ 高光去饱和形成可量化对照，同 HDR 合成帧
+（160×90 ramp 0..16 + 饱和块）双 pass 对拍。
+
+实测（SwiftShader 软件 Vulkan，107/107 checks、
+135 draws；CPU selftest 176→178）：
+
+```
+agx    gpu-vs-cpu mae=0.000081 max=0.000230 ramp 0.18->0.4968 1->0.7870 8->0.9707 16->0.9979 red8=(1.0000,0.5918,0.5918) midgray 0EV=0.4967 +1EV=0.6211
+filmic gpu-vs-cpu mae=0.000038 max=0.000141 ramp 0.18->0.1284 1->0.4929 4->0.9180 8->1.0000 16->1.0000 red8=(1.0000,0.0000,0.0000) midgray 0EV=0.1283 +1EV=0.2343
+welcome bloom glow_mean=0.015476 composited mean_delta=0.002938 halo=23989 film mae=0.007501 ratio=1.0180 (unchanged)
+```
+
+判读：Filmic 中灰明显暗于 AgX（0.128 vs
+0.497，display-linear 口径）、8/16 硬钳白丢
+HDR 层次、红 8 保纯红（AgX 去饱和 g/b
+0.5918）——两形取舍量化登记，不宣称谁优于
+bob traced。welcome 链不变（view=None、
+ScreenDisplay 合成）：bloom 非零可见且
+double-count 不回潮（上行数字与上轮逐位
+同）。负向探针：Filmic-on-display 在
+validate 与 welcome chain 双处 loud BLOCKED
+（进 checks）、NaN/Inf loud、坏 ICD exit3
+BLOCKED 无 CPU 回退。证据 PPM 新增
+eevee-post-gpu-filmic-{output,cpu}，只进
+build/。残余：无 scene-linear HDR welcome
+输入（Filmic/AgX welcome 启用即 BLOCKED，
+如实）、OCIO Filmic 精确 LUT/look、temporal
+bloom 未做。
 
 ## Blocked（未假装完成）
 
@@ -498,8 +542,9 @@ pass 已接但 welcome 不启用（启用即 BLOCKED，
   时刻姿态未记录（恒等姿态 + IoU 守卫）、HDR scatter
   在 LDR traced 帧源=0 关断。真 GPU 帧率未验
   （SwiftShader 软件 Vulkan）。
-- view transform：AgX 已真执行（上节），但
-  scene-linear HDR 帧输入未有（bob/deferred 无
-  HDR 出口），welcome 链 AgX 启用即 loud
-  BLOCKED；Filmic 形、look/OCIO 配置面、
+- view transform：AgX + Filmic（Hable 形）已
+  真执行（上两节），但 scene-linear HDR 帧
+  输入未有（bob/deferred 无 HDR 出口），
+  welcome 链 view 启用即 loud BLOCKED；
+  Blender OCIO Filmic 精确 LUT/look 配置面、
   temporal bloom 未做。
