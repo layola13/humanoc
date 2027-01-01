@@ -599,19 +599,64 @@ let () =
          (gv "cpu_lightbuf_diffuse_mean_lum")
          (gv "gpu_lightbuf_specular_mean_lum")
          (gv "cpu_lightbuf_specular_mean_lum"));
-    check "deferred composite = direct frame (buffer consumable)"
-      (abs_float (gv "gpu_welcome_frame_mean_lum"
+    (* Pre-bloom deferred composite = direct frame
+       (buffer consumable proof, unchanged algebra);
+       post-bloom frame = CPU composite (bloom feed
+       mirror). *)
+    check "pre-bloom deferred = direct, post-bloom = cpu"
+      (abs_float (gv "gpu_welcome_pre_bloom_mean_lum"
                   -. gv "gpu_lightbuf_direct_mean_lum") <= 0.002
+       && abs_float (gv "gpu_welcome_pre_bloom_mean_lum"
+                     -. gv "cpu_lightbuf_pre_bloom_mean_lum")
+          <= 0.01
        && abs_float (gv "gpu_welcome_frame_mean_lum"
                      -. gv "cpu_lightbuf_composite_mean_lum")
-          <= 0.05 *. gv "cpu_lightbuf_composite_mean_lum")
-      (Printf.sprintf "deferred %.4f direct %.4f cpu %.4f"
-         (gv "gpu_welcome_frame_mean_lum")
+          <= 0.01
+       && abs_float (gv "gpu_welcome_frame_bright_frac"
+                     -. gv "cpu_lightbuf_composite_bright_frac")
+          <= 0.01)
+      (Printf.sprintf
+         "pre %.4f direct %.4f post %.4f cpu %.4f bright %.4f/%.4f"
+         (gv "gpu_welcome_pre_bloom_mean_lum")
          (gv "gpu_lightbuf_direct_mean_lum")
-         (gv "cpu_lightbuf_composite_mean_lum"));
+         (gv "gpu_welcome_frame_mean_lum")
+         (gv "cpu_lightbuf_composite_mean_lum")
+         (gv "gpu_welcome_frame_bright_frac")
+         (gv "cpu_lightbuf_composite_bright_frac"));
+    (* Bright-source bloom feed: source present
+       (panels + LTC streak), GPU viz-decoded added
+       mean matches CPU pyramid added mean (viz
+       scale 8, no clamp in range), post-bloom
+       mean/bright above pre-bloom on both faces. *)
+    check "bloom feed gpu ~ cpu, post > pre"
+      (gv "cpu_bloom_source_px" > 10000.
+       && gv "cpu_bloom_source_max_lum" > 1.
+       && abs_float (gv "gpu_bloom_added_mean_lum"
+                     -. gv "cpu_bloom_added_mean_lum")
+          <= 0.15 *. gv "cpu_bloom_added_mean_lum"
+       && gv "gpu_welcome_frame_mean_lum"
+          > gv "gpu_welcome_pre_bloom_mean_lum"
+       && gv "gpu_welcome_frame_bright_frac"
+          > gv "gpu_welcome_pre_bloom_bright_frac"
+       && gv "gpu_welcome_frame_dark_frac"
+          < gv "gpu_welcome_pre_bloom_dark_frac")
+      (Printf.sprintf
+         "source_px %.0f max %.4f added gpu %.4f cpu %.4f mean %.4f->%.4f bright %.4f->%.4f dark %.4f->%.4f"
+         (gv "cpu_bloom_source_px")
+         (gv "cpu_bloom_source_max_lum")
+         (gv "gpu_bloom_added_mean_lum")
+         (gv "cpu_bloom_added_mean_lum")
+         (gv "gpu_welcome_pre_bloom_mean_lum")
+         (gv "gpu_welcome_frame_mean_lum")
+         (gv "gpu_welcome_pre_bloom_bright_frac")
+         (gv "gpu_welcome_frame_bright_frac")
+         (gv "gpu_welcome_pre_bloom_dark_frac")
+         (gv "gpu_welcome_frame_dark_frac"));
     ignore (check_ppm (gpu_prefix ^ "-welcome-diffuse.ppm")
               854 480);
     ignore (check_ppm (gpu_prefix ^ "-welcome-specular.ppm")
+              854 480);
+    ignore (check_ppm (gpu_prefix ^ "-welcome-bloom.ppm")
               854 480);
     let (welcome_ppm, welcome_hlen) =
       check_ppm (gpu_prefix ^ "-welcome.ppm") 854 480 in
@@ -713,7 +758,7 @@ let () =
         (abs_float (emean -. bmean) <= 0.15 *. bmean)
         (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
            emean bmean (emean /. bmean));
-      check "bright/dark gap registered (planar/env/bloom blocked)"
+      check "bright/dark gap registered (planar/env blocked)"
         (ebright < bbright && edark > 0.05 && edark < bdark)
         (Printf.sprintf
            "bright eevee %.4f bob %.4f dark eevee %.4f bob %.4f"
@@ -731,6 +776,8 @@ let () =
       "src/gpu_welcome.rt";
       "src/gpu_welcome_shaders.rt";
       "src/gpu_welcome_atlas.rt"; "src/vsm.rt";
+      "src/bloom_feed.rt"; "src/gpu_bloom.rt";
+      "src/gpu_bloom_shaders.rt";
       "src/gpu_vsm.rt"; "src/gpu_vsm_shaders.rt";
       "probe.ml" ]
   in

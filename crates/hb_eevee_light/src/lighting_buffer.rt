@@ -63,6 +63,7 @@
 // (planar reflection, env-atlas IBL, bloom) stays
 // registered blocked, not faked.
 
+use crate::bloom_feed::{bloom_added_frame, bright_source_rgb};
 use crate::culling::{
     build_tile_bitmap, build_zbins, iterator_range,
     zbin_mask, LightCullingData,
@@ -352,6 +353,16 @@ pub struct LightingBufferStats {
     pub composite_mean_lum: f64,
     pub composite_bright_frac: f64,
     pub composite_dark_frac: f64,
+    /// No-bloom frame (before/after pair for the
+    /// bright-source bloom feed, bloom_feed.rt).
+    pub pre_bloom_mean_lum: f64,
+    pub pre_bloom_bright_frac: f64,
+    pub pre_bloom_dark_frac: f64,
+    pub bloom_source_px: usize,
+    pub bloom_source_mean_lum: f64,
+    pub bloom_source_max_lum: f64,
+    pub bloom_added_mean_lum: f64,
+    pub bloom_added_max_lum: f64,
     pub floor_shadow_l_px: usize,
     pub floor_shadow_r_px: usize,
     pub floor_shadow_any_px: usize,
@@ -361,8 +372,9 @@ pub struct LightingBufferStats {
     pub deferred_direct_max_diff: f64,
 }
 
-/// Deferred composite of one sample (tonemapped).
-pub fn composite(sample: &LightingSample) -> [f64; 3] {
+/// HDR composite of one sample before tonemap
+/// (bloom is added at this stage, bloom_feed.rt).
+pub fn hdr_col(sample: &LightingSample) -> [f64; 3] {
     let mut col = [0.0; 3];
     let mut a = 0usize;
     while a < 3 {
@@ -373,7 +385,13 @@ pub fn composite(sample: &LightingSample) -> [f64; 3] {
             + col[a] * sample.fog_factor;
         a += 1;
     }
-    tonemap(col)
+    col
+}
+
+/// Deferred composite of one sample (tonemapped,
+/// no bloom: the pre-bloom reference algebra).
+pub fn composite(sample: &LightingSample) -> [f64; 3] {
+    tonemap(hdr_col(sample))
 }
 
 pub fn tonemap(col: [f64; 3]) -> [f64; 3] {
@@ -420,6 +438,11 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
     let mut lum_sum = 0.0f64;
     let mut bright = 0usize;
     let mut dark = 0usize;
+    // HDR + bright-source frames for the bloom feed
+    // (bloom_feed.rt): the pyramid needs the whole
+    // frame before any pixel can composite.
+    let mut hdr_frame: Vec<[f64; 3]> = Vec::new();
+    let mut source_frame: Vec<[f64; 3]> = Vec::new();
     let mut shadow_l_px = 0usize;
     let mut shadow_r_px = 0usize;
     let mut shadow_any_px = 0usize;
@@ -432,8 +455,8 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
             let dir = camera_ray(px, py);
             let sample = if s.kind == 0 {
                 // Background: host background colour +
-                // panel glow (bloom itself is the post
-                // line's, registered blocked here).
+                // panel glow (the bloom halo itself is
+                // the bright-source feed below).
                 let mut diffuse = WELCOME_BACKGROUND;
                 let mut p = 0usize;
                 while p < 2 {
@@ -631,6 +654,13 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
             };
             diffuse_sum += lum(sample.diffuse);
             specular_sum += lum(sample.specular);
+            hdr_frame.push(hdr_col(&sample));
+            source_frame.push(bright_source_rgb(
+                sample.albedo,
+                sample.emissive_scale,
+                sample.specular,
+                sample.fog_factor,
+            ));
             let out = composite(&sample);
             // Direct algebra identity: same terms
             // combined without the buffer round-trip.
@@ -666,6 +696,35 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
         }
         py += 1;
     }
+    // Bright-source bloom feed: pyramid over the
+    // emissive + LTC specular source frame, added
+    // into HDR before tonemap. lum_sum/bright/dark
+    // above are the pre-bloom frame; composite_*
+    // below is post-bloom.
+    let (bloom_added, bloom) = bloom_added_frame(
+        &source_frame, WELCOME_W, WELCOME_H);
+    let mut post_lum_sum = 0.0f64;
+    let mut post_bright = 0usize;
+    let mut post_dark = 0usize;
+    let mut i = 0usize;
+    while i < pixels {
+        let hdr = hdr_frame[i];
+        let add = bloom_added[i];
+        let out = tonemap([
+            hdr[0] + add[0],
+            hdr[1] + add[1],
+            hdr[2] + add[2],
+        ]);
+        let y = lum(out);
+        post_lum_sum += y;
+        if y > 0.5 {
+            post_bright += 1;
+        }
+        if y < 0.08 {
+            post_dark += 1;
+        }
+        i += 1;
+    }
     LightingBufferStats {
         pixels,
         hit_px,
@@ -681,9 +740,18 @@ pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
         },
         diffuse_mean_lum: diffuse_sum / pixels as f64,
         specular_mean_lum: specular_sum / pixels as f64,
-        composite_mean_lum: lum_sum / pixels as f64,
-        composite_bright_frac: bright as f64 / pixels as f64,
-        composite_dark_frac: dark as f64 / pixels as f64,
+        composite_mean_lum: post_lum_sum / pixels as f64,
+        composite_bright_frac:
+            post_bright as f64 / pixels as f64,
+        composite_dark_frac: post_dark as f64 / pixels as f64,
+        pre_bloom_mean_lum: lum_sum / pixels as f64,
+        pre_bloom_bright_frac: bright as f64 / pixels as f64,
+        pre_bloom_dark_frac: dark as f64 / pixels as f64,
+        bloom_source_px: bloom.source_px,
+        bloom_source_mean_lum: bloom.source_mean_lum,
+        bloom_source_max_lum: bloom.source_max_lum,
+        bloom_added_mean_lum: bloom.added_mean_lum,
+        bloom_added_max_lum: bloom.added_max_lum,
         floor_shadow_l_px: shadow_l_px,
         floor_shadow_r_px: shadow_r_px,
         floor_shadow_any_px: shadow_any_px,

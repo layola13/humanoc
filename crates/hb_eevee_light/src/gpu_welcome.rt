@@ -1,30 +1,21 @@
-// GPU welcome scene execution (eevee line 3, scene
-// round): the welcome lights from welcome.rt run the
-// full light/shadow chain on SwiftShader --
-//   1. tiled + Z-bin culling construction (tile
-//      bitmap / zbin / tile counts / zbin widths, the
-//      gpu_culling shaders over the 3 real lights),
-//   2. virtual shadow map (GPU receiver tagging ->
-//      page allocation -> dirty-page atlas raster +
-//      page table, body-box casters, hardware depth
-//      test, MRT linear-depth value; vsm.rt),
+// GPU welcome scene execution (eevee line 3): the
+// welcome lights run the full chain on SwiftShader --
+//   1. tiled + Z-bin culling construction,
+//   2. virtual shadow map (tagging -> allocation ->
+//      dirty-page atlas + page table; vsm.rt),
 //   3. deferred lighting buffer 854x480 (analytic
-//      geometry, per-fragment tile-bitmap ∩ zbin
-//      iterator gating of the 3 lights, PC cone +
-//      LTC rect integration (ltc.rt mirror),
-//      3x3 PCF through the VSM page table): diffuse + specular
-//      RGBA16F buffers + gbuffer, then a composite
-//      pass that samples only those buffers; direct
-//      one-pass mode and shadow-class pass alongside
-//      for comparison (contract: lighting_buffer.rt).
-// Readback stats compare against the CPU reference in
-// welcome.rt (culling exact, floor shadow classes in
-// a stated band: shadow-map resolution/bias/PCF vs
-// analytic segment truth). bob traced welcome is the
-// bright/dark-zone comparison in probe.ml; this frame
-// is not acceptance and never enters preview/.
-// Compute dispatch stays loud blocked (gpu_shaders.rt
-// header): culling phases are fragment work items.
+//      geometry, iterator gating, PC cone + LTC,
+//      3x3 PCF via page table): diffuse/specular/
+//      gbuffer RGBA16F + composite pass; direct and
+//      shadow-class passes alongside (lighting_buffer.rt),
+//   4. bright-source bloom feed (gpu_bloom.rt):
+//      emissive + LTC specular pyramid into the HDR
+//      composite pre-tonemap; plain composite stays
+//      pre-bloom reference, frame_* is post-bloom.
+// Readback vs CPU reference in probe.ml; bob traced
+// welcome is the zone comparison, never acceptance,
+// frame never enters preview/. Compute dispatch
+// stays loud blocked (gpu_shaders.rt header).
 
 use hb_gpu::fog_depth::{
     buffer_write, create_nearest_sampler, image_write,
@@ -35,6 +26,7 @@ use hb_gpu::geometry::HostBuffer;
 use hb_gpu::sys::*;
 
 use crate::culling::TILE_MARGIN;
+use crate::gpu_bloom::run_gpu_bloom;
 use crate::gpu_pass::{
     barrier_to_sampled, buffer_info, bytes_f32, from_probe,
     run_fullscreen_pass, uniform_buffer,
@@ -121,6 +113,15 @@ pub struct GpuWelcomeResult {
     pub specular_mean_lum: f64,
     pub diffuse_viz_rgba: Vec<u8>,
     pub specular_viz_rgba: Vec<u8>,
+    /// Bright-source bloom feed (gpu_bloom.rt):
+    /// pre-bloom composite stats, viz-decoded added
+    /// mean luminance, viz frame. frame_* above is
+    /// post-bloom.
+    pub pre_bloom_mean_lum: f64,
+    pub pre_bloom_bright_frac: f64,
+    pub pre_bloom_dark_frac: f64,
+    pub bloom_added_mean_lum: f64,
+    pub bloom_viz_rgba: Vec<u8>,
 }
 
 #[derive(Drop)]
@@ -635,8 +636,10 @@ unsafe fn run_with_atlas(
         &diffuse_buf,
     );
     diffuse_buf.destroy(dev.device);
-    let (frame_rgba, direct_rgba, class_rgba,
-         diffuse_viz_rgba, specular_viz_rgba) = buffers_outcome?;
+    let (frame_rgba, pre_bloom_rgba, direct_rgba,
+         class_rgba, diffuse_viz_rgba,
+         specular_viz_rgba, bloom_viz_rgba,
+         bloom_added_mean_lum) = buffers_outcome?;
     Ok(summarize(
         plan, tiles, tile_total, tile_max, tile_nonzero,
         width_sum, width_max, zbin_nonempty,
@@ -644,6 +647,8 @@ unsafe fn run_with_atlas(
         taps_checked, taps_missing,
         frame_rgba, class_rgba, viz_rgba,
         direct_rgba, diffuse_viz_rgba, specular_viz_rgba,
+        pre_bloom_rgba, bloom_viz_rgba,
+        bloom_added_mean_lum,
     ))
 }
 
@@ -682,7 +687,8 @@ unsafe fn run_buffers(
     zbins: &FogImage,
     atlas: &AtlasImages,
     diffuse_buf: &FogImage,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), GpuError> {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>,
+             Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     let (specular_buf, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
         3.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
@@ -705,7 +711,8 @@ unsafe fn run_buffers_inner(
     atlas: &AtlasImages,
     diffuse_buf: &FogImage,
     specular_buf: &FogImage,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), GpuError> {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>,
+             Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     let (gbuffer, _) = run_frame_image(
         dev, sampler, words, plan, bitmap, zbins, atlas,
         4.0, VK_FORMAT_R16G16B16A16_SFLOAT, false,
@@ -729,7 +736,8 @@ unsafe fn run_composite_and_refs(
     diffuse_buf: &FogImage,
     specular_buf: &FogImage,
     gbuffer: &FogImage,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), GpuError> {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>,
+             Vec<u8>, Vec<u8>, Vec<u8>, f64), GpuError> {
     barrier_to_sampled(
         dev,
         &[diffuse_buf.image, specular_buf.image, gbuffer.image],
@@ -755,7 +763,15 @@ unsafe fn run_composite_and_refs(
     comp_uniform.destroy(dev.device);
     let (comp_image, comp_bytes) = comp_outcome?;
     comp_image.destroy(dev.device);
-    let frame_rgba = expect_bytes(comp_bytes, "welcome composite")?;
+    let pre_bloom_rgba =
+        expect_bytes(comp_bytes, "welcome composite")?;
+    // Bright-source bloom feed over the same buffers:
+    // post-bloom frame + viz + added mean (gpu_bloom.rt).
+    let bloom = run_gpu_bloom(
+        dev, sampler, &words.fullscreen,
+        diffuse_buf, specular_buf, gbuffer,
+    )?;
+    let frame_rgba = bloom.frame_rgba;
     let direct_rgba = run_frame_pass(
         dev, sampler, words, plan, bitmap, zbins, atlas, 0.0,
     )?;
@@ -769,8 +785,10 @@ unsafe fn run_composite_and_refs(
         dev, sampler, words, plan, bitmap, zbins, atlas, 6.0,
     )?;
     Ok((
-        frame_rgba, direct_rgba, class_rgba,
-        diffuse_viz_rgba, specular_viz_rgba,
+        frame_rgba, pre_bloom_rgba, direct_rgba,
+        class_rgba, diffuse_viz_rgba,
+        specular_viz_rgba, bloom.viz_rgba,
+        bloom.added_mean_lum,
     ))
 }
 
@@ -840,26 +858,14 @@ fn summarize(
     direct_rgba: Vec<u8>,
     diffuse_viz_rgba: Vec<u8>,
     specular_viz_rgba: Vec<u8>,
+    pre_bloom_rgba: Vec<u8>,
+    bloom_viz_rgba: Vec<u8>,
+    bloom_added_mean_lum: f64,
 ) -> GpuWelcomeResult {
     let pixels = WELCOME_W * WELCOME_H;
-    let mut lum_sum = 0.0f64;
-    let mut bright = 0usize;
-    let mut dark = 0usize;
-    let mut i = 0usize;
-    while i < pixels {
-        let r = frame_rgba[i * 4] as f64 / 255.0;
-        let g = frame_rgba[i * 4 + 1] as f64 / 255.0;
-        let b = frame_rgba[i * 4 + 2] as f64 / 255.0;
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        lum_sum += lum;
-        if lum > 0.5 {
-            bright += 1;
-        }
-        if lum < 0.08 {
-            dark += 1;
-        }
-        i += 1;
-    }
+    let (lum_sum, bright, dark) = frame_stats(&frame_rgba);
+    let (pre_lum_sum, pre_bright, pre_dark) =
+        frame_stats(&pre_bloom_rgba);
     let mut floor_px = 0usize;
     let mut shadow_l = 0usize;
     let mut shadow_r = 0usize;
@@ -935,7 +941,39 @@ fn summarize(
             &specular_viz_rgba, SPECULAR_VIZ_SCALE),
         diffuse_viz_rgba,
         specular_viz_rgba,
+        pre_bloom_mean_lum: pre_lum_sum / pixels as f64,
+        pre_bloom_bright_frac:
+            pre_bright as f64 / pixels as f64,
+        pre_bloom_dark_frac: pre_dark as f64 / pixels as f64,
+        bloom_added_mean_lum,
+        bloom_viz_rgba,
     }
+}
+
+/// (lum sum, bright px, dark px) of an RGBA8 frame,
+/// bright > 0.5 / dark < 0.08 display luminance
+/// (the probe.ml zone definition).
+fn frame_stats(rgba: &[u8]) -> (f64, usize, usize) {
+    let pixels = WELCOME_W * WELCOME_H;
+    let mut lum_sum = 0.0f64;
+    let mut bright = 0usize;
+    let mut dark = 0usize;
+    let mut i = 0usize;
+    while i < pixels {
+        let r = rgba[i * 4] as f64 / 255.0;
+        let g = rgba[i * 4 + 1] as f64 / 255.0;
+        let b = rgba[i * 4 + 2] as f64 / 255.0;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lum_sum += lum;
+        if lum > 0.5 {
+            bright += 1;
+        }
+        if lum < 0.08 {
+            dark += 1;
+        }
+        i += 1;
+    }
+    (lum_sum, bright, dark)
 }
 
 /// Mean luminance of an RGBA8 readback, channels

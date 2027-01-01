@@ -1,0 +1,186 @@
+// Own GLSL for the bright-source bloom feed GPU
+// face (eevee line 3, bloom round; contract and
+// parameters in bloom_feed.rt, CPU mirror there).
+// Pass chain (gpu_bloom.rt), all fragment work
+// items lowered through hb_pc_spirv like the other
+// welcome shaders; outside-subset sources fail
+// loudly at lowering:
+//   bright   diffuse/specular/gbuffer buffers ->
+//            half-res soft-knee weighted bright
+//            source (emissive + LTC specular, fog
+//            attenuated, 2x2 box taps)
+//   down     generic 2x2 box downsample level
+//   up-add   weighted level + bilinear upsample of
+//            the accumulated coarser sum (nested
+//            accumulation, CPU-identical algebra)
+//   hdr      deferred buffers -> HDR composite
+//            (no tonemap; bloom adds at this stage)
+//   final    HDR + strength x bloom, tonemap;
+//            mode 1 = bloom viz encoding instead
+// Descriptor shape: uniform at binding 0, samplers
+// at 1.. (create_pass_descriptor 1..=4 bindings, so
+// the final pass samples HDR + bloom only -- the
+// three lighting buffers were already consumed by
+// the hdr/bright passes).
+
+/// Bright-source extraction at half resolution.
+/// uBloom = (threshold, knee, src_w, src_h).
+pub const BLOOM_BRIGHT_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uDiffuse;\n\
+layout(binding = 2) uniform sampler2D uSpecular;\n\
+layout(binding = 3) uniform sampler2D uGbuffer;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uBloom;\n\
+vec3 brightTap(ivec2 px) {\n\
+vec4 diffuse = texelFetch(uDiffuse, px, 0);\n\
+vec3 specular = texelFetch(uSpecular, px, 0).rgb;\n\
+vec4 gbuffer = texelFetch(uGbuffer, px, 0);\n\
+vec3 src = (gbuffer.rgb * gbuffer.a + specular)\n\
+* diffuse.a;\n\
+float lum = 0.2126 * src.r + 0.7152 * src.g\n\
++ 0.0722 * src.b;\n\
+float t = clamp((lum - uBloom.x) / uBloom.y, 0.0, 1.0);\n\
+float w = t * t * (3.0 - 2.0 * t);\n\
+return src * w;\n\
+}\n\
+void main() {\n\
+ivec2 base = ivec2(gl_FragCoord.xy) * 2;\n\
+int maxX = int(uBloom.z) - 1;\n\
+int maxY = int(uBloom.w) - 1;\n\
+vec3 sum = brightTap(base)\n\
++ brightTap(ivec2(min(base.x + 1, maxX), base.y))\n\
++ brightTap(ivec2(base.x, min(base.y + 1, maxY)))\n\
++ brightTap(ivec2(min(base.x + 1, maxX),\n\
+min(base.y + 1, maxY)));\n\
+oColor = vec4(sum * 0.25, 1.0);\n\
+}\n";
+
+/// Generic 2x2 box downsample. uDown = (src_w,
+/// src_h, 0, 0); destination is half size.
+pub const BLOOM_DOWN_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uSrc;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uDown;\n\
+void main() {\n\
+ivec2 base = ivec2(gl_FragCoord.xy) * 2;\n\
+int maxX = int(uDown.x) - 1;\n\
+int maxY = int(uDown.y) - 1;\n\
+vec3 sum = texelFetch(uSrc, base, 0).rgb\n\
++ texelFetch(uSrc,\n\
+ivec2(min(base.x + 1, maxX), base.y), 0).rgb\n\
++ texelFetch(uSrc,\n\
+ivec2(base.x, min(base.y + 1, maxY)), 0).rgb\n\
++ texelFetch(uSrc, ivec2(min(base.x + 1, maxX),\n\
+min(base.y + 1, maxY)), 0).rgb;\n\
+oColor = vec4(sum * 0.25, 1.0);\n\
+}\n";
+
+/// Nested upsample-add: out = weight * level +
+/// bilinear(coarse accumulated sum). Manual bilinear
+/// over texelFetch (nearest sampler only on this
+/// face), texel-centre convention matching the CPU
+/// sample_bilinear in bloom_feed.rt.
+/// uUp = (weight, coarse_w, coarse_h, dst_w),
+/// uUp2 = (dst_h, coarse_scale, 0, 0); the seed
+/// pass (coarsest level) runs coarse_scale 0 so
+/// acc starts at exactly weight x coarsest.
+pub const BLOOM_UP_ADD_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uLevel;\n\
+layout(binding = 2) uniform sampler2D uCoarse;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uUp;\n\
+uniform vec4 uUp2;\n\
+vec3 sampleCoarse(vec2 uv) {\n\
+float x = clamp(uv.x * uUp.y - 0.5, 0.0, uUp.y - 1.0);\n\
+float y = clamp(uv.y * uUp.z - 0.5, 0.0, uUp.z - 1.0);\n\
+int x0 = int(floor(x));\n\
+int y0 = int(floor(y));\n\
+int x1 = min(x0 + 1, int(uUp.y) - 1);\n\
+int y1 = min(y0 + 1, int(uUp.z) - 1);\n\
+float fx = x - float(x0);\n\
+float fy = y - float(y0);\n\
+vec3 top = texelFetch(uCoarse, ivec2(x0, y0), 0).rgb\n\
+* (1.0 - fx)\n\
++ texelFetch(uCoarse, ivec2(x1, y0), 0).rgb * fx;\n\
+vec3 bot = texelFetch(uCoarse, ivec2(x0, y1), 0).rgb\n\
+* (1.0 - fx)\n\
++ texelFetch(uCoarse, ivec2(x1, y1), 0).rgb * fx;\n\
+return top * (1.0 - fy) + bot * fy;\n\
+}\n\
+void main() {\n\
+ivec2 px = ivec2(gl_FragCoord.xy);\n\
+vec3 level = texelFetch(uLevel, px, 0).rgb;\n\
+vec2 uv = vec2(gl_FragCoord.x / uUp.w,\n\
+gl_FragCoord.y / uUp2.x);\n\
+oColor = vec4(level * uUp.x\n\
++ sampleCoarse(uv) * uUp2.y, 1.0);\n\
+}\n";
+
+/// HDR deferred composite (no tonemap): same
+/// algebra as WELCOME_COMPOSITE_FRAGMENT_GLSL,
+/// output stays linear HDR for the bloom add.
+/// uComp = (background rgb, exposure unused here).
+pub const BLOOM_HDR_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uDiffuse;\n\
+layout(binding = 2) uniform sampler2D uSpecular;\n\
+layout(binding = 3) uniform sampler2D uGbuffer;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uComp;\n\
+void main() {\n\
+ivec2 px = ivec2(gl_FragCoord.xy);\n\
+vec4 diffuse = texelFetch(uDiffuse, px, 0);\n\
+vec3 specular = texelFetch(uSpecular, px, 0).rgb;\n\
+vec4 gbuffer = texelFetch(uGbuffer, px, 0);\n\
+vec3 col = gbuffer.rgb * (diffuse.rgb + gbuffer.a)\n\
++ specular;\n\
+col = mix(uComp.xyz, col, diffuse.a);\n\
+oColor = vec4(col, 1.0);\n\
+}\n";
+
+/// Final: HDR + strength x bilinear(bloom pyramid
+/// sum), tonemap. Mode 1 outputs the viz encoding
+/// clamp(added / viz_scale) for evidence/stats.
+/// uFinal = (exposure, strength, viz_scale, mode),
+/// uFinal2 = (bloom_w, bloom_h, frame_w, frame_h).
+pub const BLOOM_FINAL_FRAGMENT_GLSL: &str = "#version 450\n\
+layout(binding = 1) uniform sampler2D uHdr;\n\
+layout(binding = 2) uniform sampler2D uBloom;\n\
+layout(location = 0) out vec4 oColor;\n\
+uniform vec4 uFinal;\n\
+uniform vec4 uFinal2;\n\
+vec3 sampleBloom(vec2 uv) {\n\
+float x = clamp(uv.x * uFinal2.x - 0.5, 0.0,\n\
+uFinal2.x - 1.0);\n\
+float y = clamp(uv.y * uFinal2.y - 0.5, 0.0,\n\
+uFinal2.y - 1.0);\n\
+int x0 = int(floor(x));\n\
+int y0 = int(floor(y));\n\
+int x1 = min(x0 + 1, int(uFinal2.x) - 1);\n\
+int y1 = min(y0 + 1, int(uFinal2.y) - 1);\n\
+float fx = x - float(x0);\n\
+float fy = y - float(y0);\n\
+vec3 top = texelFetch(uBloom, ivec2(x0, y0), 0).rgb\n\
+* (1.0 - fx)\n\
++ texelFetch(uBloom, ivec2(x1, y0), 0).rgb * fx;\n\
+vec3 bot = texelFetch(uBloom, ivec2(x0, y1), 0).rgb\n\
+* (1.0 - fx)\n\
++ texelFetch(uBloom, ivec2(x1, y1), 0).rgb * fx;\n\
+return top * (1.0 - fy) + bot * fy;\n\
+}\n\
+void main() {\n\
+ivec2 px = ivec2(gl_FragCoord.xy);\n\
+vec3 hdr = texelFetch(uHdr, px, 0).rgb;\n\
+vec2 uv = vec2(gl_FragCoord.x / uFinal2.z,\n\
+gl_FragCoord.y / uFinal2.w);\n\
+vec3 added = sampleBloom(uv) * uFinal.y;\n\
+if (uFinal.w > 0.5) {\n\
+oColor = vec4(clamp(added / uFinal.z,\n\
+vec3(0.0), vec3(1.0)), 1.0);\n\
+return;\n\
+}\n\
+vec3 col = hdr + added;\n\
+vec3 mapped = vec3(1.0) - exp(-col * uFinal.x);\n\
+oColor = vec4(pow(mapped.r, 0.52),\n\
+pow(mapped.g, 0.52),\n\
+pow(mapped.b, 0.52), 1.0);\n\
+}\n";

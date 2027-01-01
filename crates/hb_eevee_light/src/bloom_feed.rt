@@ -1,0 +1,319 @@
+// Bright-source bloom feed (eevee line 3, bloom
+// round): the light side's contribution to bloom is
+// the bright-source luminance the lighting buffer
+// already carries -- emissive surfaces (the dual
+// softbox glow panels, logo chevrons) plus the LTC
+// rect specular streaks on the gloss floor / body
+// clearcoat -- extracted with a soft-knee threshold,
+// blurred through a five-level box-downsample
+// pyramid with nested bilinear upsample-add, and
+// added back into the HDR composite before tonemap
+// (lighting_buffer.rt CPU, gpu_bloom.rt GPU mirror).
+// Diffuse irradiance does NOT feed bloom here: the
+// orange body is bright by albedo, not a light
+// source, and blooming it washes the frame; the
+// panels/streaks are the sources bob's traced frame
+// glows around. Whole-frame luminance bloom stays
+// the post/compose lines' stage; this feed is the
+// light buffer's own bright-source channel, named
+// as such, not a claim of the full EEVEE/PC bloom.
+//
+// Parameters, provenance named:
+//   strength 0.35 = host declaration bloom=0.35
+//     (playcanvas_welcome.humanoc / HOST_BLOOM in
+//     main.rt), the same number the bob traced
+//     welcome was rendered with; upstream PC bloom
+//     intensity 0.03 / blur_level 6 is a different
+//     HDR scale (their panel emission chain), not
+//     copied as a value here.
+//   threshold 1.0 HDR luminance: panels sit at
+//     ~2.7 (emission 3 x colour), logo ~2.4, LTC
+//     floor streak peak ~11.7 (ltc.rt quadrature),
+//     diffuse-lit surfaces stay below; knee 0.5
+//     soft ramp above threshold (deferred line's
+//     bloom slot uses the same 1.0/0.5 shape).
+//   five pyramid levels (854x480 -> 427x240 ->
+//     213x120 -> 106x60 -> 53x30 -> 26x15), equal
+//     weight per level (weights sum to 1). Wider
+//     weightings / a sixth level were measured and
+//     rejected: the coarsest level becomes a global
+//     glow, mean overshoots bob traced and the dark
+//     zone collapses -- that is background glow,
+//     not bloom, and belongs to other lines.
+// bob traced welcome stays sole acceptance; frames
+// live in build/ only, never preview/ledger.
+
+/// Host-declared bloom strength (see header).
+pub const BLOOM_STRENGTH: f64 = 0.35;
+/// Bright-source luminance threshold (HDR).
+pub const BLOOM_THRESHOLD: f64 = 1.0;
+/// Soft-knee ramp width above the threshold.
+pub const BLOOM_KNEE: f64 = 0.5;
+/// Pyramid levels below full resolution.
+pub const BLOOM_LEVELS: usize = 5;
+/// Per-level weights, finest first, summing to 1.
+pub const BLOOM_WEIGHTS: [f64; 5] =
+    [0.20, 0.20, 0.20, 0.20, 0.20];
+/// Viz encoding scale for the GPU bloom evidence
+/// PPM (added HDR / scale, clamped); probe.ml
+/// decodes the mean with the same number. Scale 8:
+/// added peak is ~5.6 (streak core), so at scale 2
+/// the viz clamp understated the decoded mean by
+/// ~28% (measured); 8 keeps the whole range.
+pub const BLOOM_VIZ_SCALE: f64 = 8.0;
+
+pub fn luminance(c: [f64; 3]) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Soft-knee bright-pass weight for one HDR
+/// luminance: 0 at/below threshold, smoothstep
+/// ramp to 1 at threshold + knee.
+pub fn bright_weight(lum: f64) -> f64 {
+    let t = ((lum - BLOOM_THRESHOLD) / BLOOM_KNEE)
+        .max(0.0)
+        .min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Bright-source RGB of one lighting sample:
+/// emissive (albedo x emissive scale) + specular
+/// (LTC streak / clearcoat), fog-attenuated like
+/// the composite it feeds. Diffuse excluded by
+/// design (see header).
+pub fn bright_source_rgb(
+    albedo: [f64; 3],
+    emissive_scale: f64,
+    specular: [f64; 3],
+    fog_factor: f64,
+) -> [f64; 3] {
+    [
+        (albedo[0] * emissive_scale + specular[0])
+            * fog_factor,
+        (albedo[1] * emissive_scale + specular[1])
+            * fog_factor,
+        (albedo[2] * emissive_scale + specular[2])
+            * fog_factor,
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomStats {
+    /// Full-res pixels with bright weight > 0.
+    pub source_px: usize,
+    /// Mean luminance of the weighted bright
+    /// source over the full frame (HDR).
+    pub source_mean_lum: f64,
+    /// Peak weighted source luminance (panel /
+    /// streak core).
+    pub source_max_lum: f64,
+    /// Mean luminance added back by the pyramid
+    /// (strength applied, HDR, full frame).
+    pub added_mean_lum: f64,
+    /// Peak added luminance (halo core).
+    pub added_max_lum: f64,
+    pub levels: usize,
+}
+
+fn downsample(
+    src: &[[f64; 3]],
+    w: usize,
+    h: usize,
+) -> (Vec<[f64; 3]>, usize, usize) {
+    let dw = (w / 2).max(1);
+    let dh = (h / 2).max(1);
+    let mut out = vec![[0.0f64; 3]; dw * dh];
+    let mut y = 0usize;
+    while y < dh {
+        let mut x = 0usize;
+        while x < dw {
+            let mut sum = [0.0f64; 3];
+            let mut dy = 0usize;
+            while dy < 2 {
+                let sy = (y * 2 + dy).min(h - 1);
+                let mut dx = 0usize;
+                while dx < 2 {
+                    let sx = (x * 2 + dx).min(w - 1);
+                    let p = src[sy * w + sx];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            out[y * dw + x] =
+                [sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25];
+            x += 1;
+        }
+        y += 1;
+    }
+    (out, dw, dh)
+}
+
+/// Bilinear sample at normalised (u, v), texel-centre
+/// convention shared with the GPU mirror shader.
+fn sample_bilinear(
+    img: &[[f64; 3]],
+    w: usize,
+    h: usize,
+    u: f64,
+    v: f64,
+) -> [f64; 3] {
+    let x = (u * w as f64 - 0.5)
+        .max(0.0)
+        .min((w - 1) as f64);
+    let y = (v * h as f64 - 0.5)
+        .max(0.0)
+        .min((h - 1) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let mut out = [0.0f64; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let top = img[y0 * w + x0][c] * (1.0 - fx)
+            + img[y0 * w + x1][c] * fx;
+        let bot = img[y1 * w + x0][c] * (1.0 - fx)
+            + img[y1 * w + x1][c] * fx;
+        out[c] = top * (1.0 - fy) + bot * fy;
+        c += 1;
+    }
+    out
+}
+
+/// Full bloom feed over a bright-source frame:
+/// soft-knee extraction, five-level pyramid,
+/// nested upsample-add (coarsest first, each level
+/// adds its weighted downsample to the bilinear
+/// upsample of the accumulated coarser sum -- the
+/// exact accumulation the GPU pass chain runs),
+/// strength applied at the end. Returns the added
+/// HDR frame at full resolution plus stats. A
+/// constant bright field adds exactly
+/// strength x weighted source (weights sum to 1,
+/// pyramid of a constant is the constant); a black
+/// or sub-threshold field adds exactly zero.
+pub fn bloom_added_frame(
+    source: &[[f64; 3]],
+    width: usize,
+    height: usize,
+) -> (Vec<[f64; 3]>, BloomStats) {
+    let n = width * height;
+    let mut stats = BloomStats {
+        source_px: 0,
+        source_mean_lum: 0.0,
+        source_max_lum: 0.0,
+        added_mean_lum: 0.0,
+        added_max_lum: 0.0,
+        levels: BLOOM_LEVELS,
+    };
+    let mut weighted: Vec<[f64; 3]> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let p = source[i];
+        let lum = luminance(p);
+        let w = bright_weight(lum);
+        if w > 0.0 {
+            stats.source_px += 1;
+        }
+        let q = [p[0] * w, p[1] * w, p[2] * w];
+        let qlum = luminance(q);
+        stats.source_mean_lum += qlum;
+        if qlum > stats.source_max_lum {
+            stats.source_max_lum = qlum;
+        }
+        weighted.push(q);
+        i += 1;
+    }
+    if n > 0 {
+        stats.source_mean_lum /= n as f64;
+    }
+    // Pyramid levels, finest first.
+    let mut levels: Vec<(Vec<[f64; 3]>, usize, usize)> =
+        Vec::new();
+    let mut cur = weighted;
+    let mut cw = width;
+    let mut ch = height;
+    let mut level = 0usize;
+    while level < BLOOM_LEVELS {
+        let (next, nw, nh) = downsample(&cur, cw, ch);
+        levels.push((next.clone(), nw, nh));
+        cur = next;
+        cw = nw;
+        ch = nh;
+        level += 1;
+    }
+    // Nested upsample-add from the coarsest level.
+    let last = BLOOM_LEVELS - 1;
+    let (ref coarse, coarse_w, coarse_h) = levels[last];
+    let mut acc: Vec<[f64; 3]> = Vec::new();
+    let mut j = 0usize;
+    while j < coarse_w * coarse_h {
+        let p = coarse[j];
+        let w = BLOOM_WEIGHTS[last];
+        acc.push([p[0] * w, p[1] * w, p[2] * w]);
+        j += 1;
+    }
+    let mut acc_w = coarse_w;
+    let mut acc_h = coarse_h;
+    let mut li = last;
+    while li > 0 {
+        li -= 1;
+        let (ref img, iw, ih) = levels[li];
+        let mut next: Vec<[f64; 3]> = Vec::new();
+        let mut y = 0usize;
+        while y < ih {
+            let v = (y as f64 + 0.5) / ih as f64;
+            let mut x = 0usize;
+            while x < iw {
+                let u = (x as f64 + 0.5) / iw as f64;
+                let up = sample_bilinear(
+                    &acc, acc_w, acc_h, u, v);
+                let p = img[y * iw + x];
+                let w = BLOOM_WEIGHTS[li];
+                next.push([
+                    p[0] * w + up[0],
+                    p[1] * w + up[1],
+                    p[2] * w + up[2],
+                ]);
+                x += 1;
+            }
+            y += 1;
+        }
+        acc = next;
+        acc_w = iw;
+        acc_h = ih;
+    }
+    // Final upsample to full resolution + strength.
+    let mut added: Vec<[f64; 3]> = Vec::new();
+    let mut y = 0usize;
+    while y < height {
+        let v = (y as f64 + 0.5) / height as f64;
+        let mut x = 0usize;
+        while x < width {
+            let u = (x as f64 + 0.5) / width as f64;
+            let p = sample_bilinear(&acc, acc_w, acc_h, u, v);
+            let q = [
+                p[0] * BLOOM_STRENGTH,
+                p[1] * BLOOM_STRENGTH,
+                p[2] * BLOOM_STRENGTH,
+            ];
+            let qlum = luminance(q);
+            stats.added_mean_lum += qlum;
+            if qlum > stats.added_max_lum {
+                stats.added_max_lum = qlum;
+            }
+            added.push(q);
+            x += 1;
+        }
+        y += 1;
+    }
+    if n > 0 {
+        stats.added_mean_lum /= n as f64;
+    }
+    (added, stats)
+}
