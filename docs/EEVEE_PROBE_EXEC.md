@@ -1060,3 +1060,53 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   specular、sunlight extraction、volume
   bake blocked。帧只落 build/，bob traced
   唯一验收。
+
+## Superellipsoid body occluder 真机制（线4，2027-01-02 本地实测）
+- 诊断：同树基线精确复现 selftest 134、welcome
+  21、reflect+bloom zone 40.80 vs bob traced
+  39.59、planar +17.38、env +5.04；centre
+  x300-450 -16.3、body-top -29.0、right-mid
+  halo -16.7、左地板 x0-150 +12.9 byte lum。
+  body 分区 front 已超 bob（ratio 0.92-0.98）、
+  top 欠（1.10-1.23）、side 欠（1.36-1.45），
+  非增益缺陷。direct occluder 是为 turn clip
+  yaw 加宽到 0.56 的 AABB，方角误影 body 自身
+  圆角：side-front 点对 front fill visibility
+  0.25、warm softbox 0.76、top-front edge
+  0.80。另诊断 bob panel 在 x280-320、我们
+  x160-200（场景 softbox -2.7 vs upstream
+  -1.9，验收 preview 早于场景移动），centre/
+  streak 偏移一部分是场景版本 skew，登记，
+  不移 panel/camera 凑数。拒绝臂：aniso lod
+  relief 0.25->0（zone 40.82 分区不变）、HG
+  相函数 glare（洗 top-mid）、penumbra chord
+  0.35->0.18（zone 42.01 vs 42.06 无收益）。
+- 落地 reflect_core：occluder 改 body 自身
+  superellipsoid 隐式形（centre (0,0,0.48)、
+  half 0.5、指数 2/0.38 出自 gen.ml e=0.38），
+  chord 32 采样 + smooth inside weight，
+  CPU+GLSL 单一源，GPL 未抄。reflect_core
+  头部历史压缩至本文，文件 953 行。
+- 实测（SwiftShader 软件 Vulkan 非真 GPU
+  854x480）：reflect+bloom zone 40.80->42.06
+  vs bob 39.59（zone 回退如实登记：centre/右
+  地板镜像与地板 diffuse 随去误影 body 上升，
+  左 streak +13.0 不变是超额主体）、on
+  41.46、planar-off 23.72、env-off 36.49、
+  both-off 22.69、planar +17.74、env +4.98、
+  interaction +3.94、p999 gap +37.9，reflect
+  肉眼可见（并排目检）、planar-off 无反射；
+  centre -16.3->-12.5、x450-600 -4.7->-1.5、
+  body-top -29.0->-24.4、full -12.7->-11.6、
+  right-mid -16.4。selftest 134->135、welcome
+  21、gpu_probe 6 全绿。
+- 负向探针：occluder half 回退 0.56 自测挂
+  （superellipsoid occluder）；坏 ICD exit 3
+  loud BLOCKED、帧 mtime 不变。
+- 残余：centre -12.5（panel 场景版本 skew +
+  body 标定）、body-top -24.4、左 streak
+  +13.0、right-mid halo -16.4、clip yaw 与
+  soup/occluder 均未 yaw、SH 空间变化/
+  mix-to-SH specular/volume bake blocked、
+  真 GPU 未验。帧只落 build/，bob traced
+  唯一验收。深夜本地 commit 不 push。

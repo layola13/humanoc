@@ -12,7 +12,7 @@ no code copied verbatim). Constants are anchored in
 
 Probe: `ocaml -I tools crates/hb_eevee_probe/probe.ml`
 (rattle `--unproved`, precompiled std `.rti` reuse via
-`tools/rattle_std.ml`). Selftest: 134 checks (semantic +
+`tools/rattle_std.ml`). Selftest: 135 checks (semantic +
 exec + planar blur + aniso GGX + reflection bloom +
 bright core + lit diffuse + cubemap + GGX convolve +
 planar coverage/Smith lobe/GGX mip kernel).
@@ -694,6 +694,61 @@ gradient calibration), body-top -27.7, left streak
 mix-to-SH specular / volume bake blocked, real GPU
 unverified; frames build/ only, bob traced sole
 acceptance.
+
+## Superellipsoid body occluder round (line 4)
+
+Diagnosis: baseline exact (selftest 134, welcome
+21, reflect+bloom zone 40.80 vs bob traced 39.59,
+planar +17.38, env +5.04); centre x300-450
+-16.3, body-top -29.0, right-mid halo -16.7,
+left floor x0-150 +12.9 byte lum. Body regions:
+front already over bob (ratio 0.92-0.98), top
+under (1.10-1.23), side under (1.36-1.45) --
+not a gain defect. The direct-light occluder
+was an AABB widened to 0.56 x/y for turn-clip
+yaw; its square corners false-shadowed the
+body's own rounded corners: side-front point
+visibility toward front fill 0.25 / warm
+softbox 0.76, top-front edge 0.80. Also
+diagnosed: bob panel sits x280-320 vs ours
+x160-200 (scene softbox at -2.7 vs upstream
+-1.9; acceptance preview predates the scene
+move), so part of the centre/streak offset is
+scene-version skew, registered, not chased by
+moving panel/camera. Rejected arms: aniso lod
+relief 0.25->0 (zone 40.82, bands unchanged),
+HG phase glare (washes top-mid), penumbra
+chord 0.35->0.18 (zone 42.01 vs 42.06).
+Landed: occluder is the body's own
+superellipsoid implicit form (centre
+(0,0,0.48), half 0.5, exponent 2/0.38 from
+gen.ml e=0.38), chord sampled 32x with smooth
+inside weight, CPU + GLSL single source in
+reflect_core, Eevee GPL nothing copied.
+Measured (SwiftShader software Vulkan, not
+real GPU, 854x480): reflect+bloom zone
+40.80 -> 42.06 vs bob 39.59 (zone regression
+registered: centre/right floor mirror and
+floor diffuse rise with the un-shadowed body;
+left streak +13.0 unchanged is the overage),
+on 41.46, planar-off 23.72, env-off 36.49,
+both-off 22.69, planar +17.74, env +4.98,
+interaction +3.94, p999 gap +37.9, reflection
+plainly visible, planar-off none (side-by-side
+visual check); centre -16.3 -> -12.5,
+x450-600 -4.7 -> -1.5, body-top -29.0 ->
+-24.4, full -12.7 -> -11.6, right-mid -16.4.
+Selftest 134 -> 135, welcome 21, gpu_probe 6
+green. Negative probes: occluder half revert
+to 0.56 trips selftest (superellipsoid
+occluder), bad ICD BLOCKED exit 3, frame
+mtime unchanged. Residual: centre -12.5
+(panel scene-version skew + body calibration),
+body-top -24.4, left streak +13.0, right-mid
+halo -16.4, clip-yaw occluder/soup unyawed,
+SH spatial variation / mix-to-SH specular /
+volume bake blocked, real GPU unverified;
+frames build/ only, bob traced sole acceptance.
 
 ## Loud blocked / residuals
 
