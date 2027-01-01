@@ -931,3 +931,26 @@ gltf_gltf_extension_mesh_2d 为 EXCLUDED 登记、无 main.rt。
   shard 1 的 19 例补验与 673b7d2 超时治理
   确认以 run 310/317 中先跑完的完整 run
   注解为准。
+
+## 2027-01-01 线8 核查（最新完整 run 查不到，如实登记）
+
+- 核查时点 2027-01-01 约 01:06 UTC（playcanvas 分支
+  HEAD 21469bb）。公开 API
+  `repos/layola13/humanoc/actions/workflows/render-examples.yml/runs`
+  未认证请求返回 403 rate limit exceeded；`gh` 未登录
+  （无 GH_TOKEN）、GitHub connector 未连接、deploy key
+  无 Actions 读权限。故**最新完整 run 状态本节查不到，
+  不编数**：run 号、ok/fail 计数、shard 1 的 19 例
+  补验与 673b7d2 超时治理确认均未核实，待 API 限额
+  恢复或有凭证通道时补登。
+- 台账内最近完整跑完的全量 run 仍为 run 299
+  （3d47aaa，274 ok / 0 fail / 19 未跑 / 293 例，
+  见上节）；其后 run 310 in_progress、run 317
+  pending 是 2026-12-31 08:11 UTC 时点状态，现况
+  未核实，不冒充已完成、不预先计数。
+- 分支口径：workflow 只在 push `main`（+ 手动
+  dispatch）触发，playcanvas 分支推送不触发渲染
+  run；本分支新例（anti_aliasing/taa/volumetric_fog
+  等）的 150 帧 verify 须待合入 main 后的完整 run
+  或手动 dispatch，本地等价/单帧不冒充 Action
+  verify，bob traced 仍是唯一验收真相。
