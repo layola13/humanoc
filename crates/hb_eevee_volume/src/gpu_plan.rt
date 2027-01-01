@@ -1,41 +1,18 @@
 // GPU compute plan for the froxel volume + SSS gather
-// (eevee branch line 5, GPU execution round).
-//
-// Five own GLSL compute kernels mirror the CPU reference
-// stages in exec.rt / sss_kernel.rt one to one:
-//
-//   occupancy  per froxel: slice-centre point in fog box /
-//              dense blob -> flag word (1 = box, 2 = blob)
-//   scatter    per froxel: density field -> properties ->
-//              spot cone + inverse-square + occluder soft
-//              shadow + HG phase source, extinction,
-//              slice thickness (7 floats / froxel)
-//   integrate  per column: front-to-back prefix integration
-//              over 64 slices (6 floats / froxel: scatter
-//              RGB + transmittance RGB)
-//   resolve    per pixel: checker floor/back-wall scene,
-//              integrated sample at scene depth, blend
-//              (linear RGB out, tonemap stays CPU-side so
-//              readback compares linear values)
-//   sss_gather per output tap: Burley disk-sample gather
-//              over a step edge (taps 0..32), a constant
-//              field (32..64, energy preservation), the
-//              step edge with object-id/depth rejection
-//              (64..96, sharp silhouette) and the constant
-//              field under rejection (96..128, renormalised)
-//
-// GLSL below is original work for this crate (GPL upstream
-// read for semantics only, no code or LUT copied). The
-// hb_pc_spirv GLSL frontend loud-blocks compute stage and
-// SSBO blocks (its blocked.rt registry), so the modules
-// are emitted by gpu_spirv.rt / gpu_kernels.rt, a small
-// own SPIR-V emitter in the hb_gpu hand-module mode; the
-// GLSL text is the auditable source form of exactly what
-// the emitter produces (same formulas, same constants).
-// Execution is a separate binary root (gpu_main.rt) so
-// hb_cli / the library never link libvulkan; bob traced
-// remains the sole acceptance truth and GPU frames never
-// enter preview/ or the similarity ledger.
+// (eevee line 5). Six own GLSL compute kernels mirror
+// the CPU stages one to one: occupancy (froxel flag),
+// scatter (source/extinction/thickness, 7 floats),
+// integrate (scatter+transmittance, 6 floats), resolve
+// (linear RGB out), sss_gather (synthetic taps + lum/RGB
+// G-buffer probe gathers with id/depth rejection),
+// bloom (scatter-fed halo). GLSL is original work (GPL
+// upstream semantics only, nothing copied); the hb_pc
+// GLSL frontend loud-blocks compute/SSBO, so modules are
+// emitted by gpu_spirv/gpu_kernels and this GLSL text is
+// the auditable source form of the same formulas.
+// Execution is the gpu_main binary root only (hb_cli /
+// library never link libvulkan); bob traced sole
+// acceptance, GPU frames never enter preview/ledger.
 
 use crate::composite::{preview_frame, FrameDesc};
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
@@ -59,16 +36,15 @@ pub const GPU_LOCAL_SIZE: u32 = 64;
 /// (gpu_sss.rt + sss_kernel surface fields).
 pub const GPU_SSS_TAPS: u32 = 128;
 pub const GPU_SSS_PAIRS: usize = 64;
-/// G-buffer probe outputs appended after the synthetic
-/// taps: GPU_SSS_GBUFFER_PROBES field gathers over the
-/// materialised scene id/depth field (binding 3: lum/id/
-/// depth per pixel; binding 4: probe centre indices,
-/// gbuffer::select_probes) plus the same probes over a
-/// constant radiance field on the identical id/depth
-/// field (conservation). CPU twin: gbuffer::gather_at.
+/// G-buffer probe outputs after the synthetic taps
+/// (binding 3: rgb/id/depth stride 5; binding 4: probe
+/// centres): lum field + lum constant probes, then RGB
+/// field + RGB constant probes (3 per centre, per-
+/// channel radius scale, sss_rgb round). CPU twins:
+/// gbuffer::gather_at / sss_rgb::gather_rgb_at.
 pub const GPU_SSS_GBUFFER_PROBES: u32 = 256;
 pub const GPU_SSS_OUT: u32 =
-    GPU_SSS_TAPS + 2 * GPU_SSS_GBUFFER_PROBES;
+    GPU_SSS_TAPS + 8 * GPU_SSS_GBUFFER_PROBES;
 /// Floats per froxel in the scatter buffer:
 /// source RGB, extinction RGB, thickness.
 pub const GPU_SCATTER_STRIDE: u32 = 7;
@@ -827,40 +803,57 @@ layout(std430, binding = 3) readonly buffer GBuf { float gbuf[]; };
 layout(std430, binding = 4) readonly buffer Probe { float probe_idx[]; };
 void main() {
   uint gid = gl_GlobalInvocationID.x;
-  if (gid >= 640u) return;
+  if (gid >= 2176u) return;
   if (gid >= 128u) {
-    // G-buffer probe gather over the materialised scene
-    // id/depth field (gbuffer.rt): 256 field probes then
-    // the same 256 over constant radiance p[6] on the
-    // identical field. Disk scale 2 px per d, nearest
-    // taps, out-of-frame rejected (never clamped),
-    // same-object + |depth diff| <= 0.5 acceptance,
-    // renormalised; all-rejected falls back to centre.
-    bool const_field = gid >= 384u;
-    uint probe = gid - (const_field ? 384u : 128u);
+    // G-buffer probe gathers over the materialised
+    // rgb/id/depth field (stride 5): lum field/constant
+    // probes, then sss_rgb field/constant probes (3 per
+    // centre, channel scale 2*radius_c/max(radius) from
+    // p[92..94], constant RGB 0.7/0.35/0.175). Nearest
+    // taps, out-of-frame rejected, same-object +
+    // |depth diff| <= 0.5, renormalised, centre fallback.
+    bool rgb = gid >= 640u;
+    bool const_field = rgb ? gid >= 1408u : gid >= 384u;
+    uint local = rgb ? gid - (const_field ? 1408u : 640u)
+                     : gid - (const_field ? 384u : 128u);
+    uint probe = rgb ? local / 3u : local;
+    uint ch = rgb ? local % 3u : 0u;
     uint centre = uint(probe_idx[probe]);
     float width = p[81];
     float height = p[82];
     float cx = float(centre % uint(width));
     float cy = float(centre / uint(width));
-    float centre_id = gbuf[centre * 3u + 1u];
-    float centre_depth = gbuf[centre * 3u + 2u];
-    float centre_rad = const_field ? p[6] : gbuf[centre * 3u];
+    float centre_id = gbuf[centre * 5u + 3u];
+    float centre_depth = gbuf[centre * 5u + 4u];
+    float r_max = max(p[92], max(p[93], p[94]));
+    float scale = rgb ? 2.0 * p[92u + ch] / r_max : 2.0;
+    float const_rgb = ch == 0u ? 0.7 : (ch == 1u ? 0.35 : 0.175);
+    float centre_lum = 0.2126 * gbuf[centre * 5u]
+      + 0.7152 * gbuf[centre * 5u + 1u]
+      + 0.0722 * gbuf[centre * 5u + 2u];
+    float centre_rad = const_field
+      ? (rgb ? const_rgb : p[6])
+      : (rgb ? gbuf[centre * 5u + ch] : centre_lum);
     float acc = 0.0;
     float wsum = 0.0;
     for (uint i = 0u; i < 128u; i++) {
-      float nx = floor(cx + samp[i * 3u] * 2.0 + 0.5);
-      float ny = floor(cy + samp[i * 3u + 1u] * 2.0 + 0.5);
+      float nx = floor(cx + samp[i * 3u] * scale + 0.5);
+      float ny = floor(cy + samp[i * 3u + 1u] * scale + 0.5);
       bool inside = nx >= 0.0 && ny >= 0.0
         && nx < width && ny < height;
       uint at = inside
         ? uint(ny) * uint(width) + uint(nx) : centre;
-      float lum = const_field ? p[6] : gbuf[at * 3u];
+      float tap_lum = 0.2126 * gbuf[at * 5u]
+        + 0.7152 * gbuf[at * 5u + 1u]
+        + 0.0722 * gbuf[at * 5u + 2u];
+      float rad = const_field
+        ? (rgb ? const_rgb : p[6])
+        : (rgb ? gbuf[at * 5u + ch] : tap_lum);
       bool keep = inside
-        && gbuf[at * 3u + 1u] == centre_id
-        && abs(gbuf[at * 3u + 2u] - centre_depth) <= 0.5;
+        && gbuf[at * 5u + 3u] == centre_id
+        && abs(gbuf[at * 5u + 4u] - centre_depth) <= 0.5;
       float eff_w = keep ? samp[i * 3u + 2u] : 0.0;
-      acc += eff_w * lum;
+      acc += eff_w * rad;
       wsum += eff_w;
     }
     outv[gid] = wsum > 0.0 ? acc / wsum : centre_rad;

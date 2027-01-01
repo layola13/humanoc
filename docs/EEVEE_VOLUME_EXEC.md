@@ -877,3 +877,81 @@ gather 未做）；gather 只 lum 通道（RGB 三通道 convolve
 GI；其余同上（module execute GPU_BLOCKED、temporal
 reprojection、froxel 3D 纹理形态、真 GPU 帧率未验）。
 SSS rejection 真场景 G-buffer 一项残余本轮解除。
+
+## SSS RGB convolve 表面耦合（线5，本轮）
+
+攻残余「gather 只 lum 通道、RGB 三通道 convolve 未接
+resolve 合成」：新模块 `src/sss_rgb.rt`（402 行）在真
+场景 G-buffer 场上做 per-channel Burley 盘 gather，
+通道盘尺度 `scale_c = 2 * radius_c / max(radius)`
+（声明 radius 0.55/0.32/0.22 → 尺度 2/1.164/0.8 px/d，
+红最宽保持原 lum 足迹 ~25px、蓝最窄），同 id +
+|depth 差| ≤ 0.5 拒绝、逐通道重归一，常量 RGB 场
+(0.7/0.35/0.175，逐通道不同值防通道串话) 恰守恒。
+`resolve_scene_rgb` 是 resolve 阶段形态：场景色场
+（gbuffer rgb，即 composite resolve 在体积混合前着色
+的量）body 像素按场景 SSS channel 权重向 gather RGB
+混合，非 body 像素逐位拷贝。body 辐射已含 analytic
+SSS transmit 项，故这是扩散既有 SSS 辐射、不新增能量
+源、不进 scatter/bloom 喂入（无双计）；登记限制：
+本线 analytic resolve 未分离 diffuse 与 SSS 出射，
+convolve 作用于二者之和（仅 body）。GPU：SSS stage
+输出 640→2176（+256 RGB field 探针×3 +256 RGB 常量
+孪生×3，groups 10→34），binding3 场 lum/id/depth
+改 rgb/id/depth stride5，lum 臂由 rgb 按 lum_at 权重/
+次序派生（旧数字逐位不变），GLSL 镜像 + 手发
+SPIR-V 1104→1505w，通道尺度读 params radius 92..94。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率，
+854×480 全帧 welcome/car）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 202→**208**（+6 selftest_sss_rgb：通道尺度/
+  等半径、car 全 body 审计、welcome 零权重恒等+审计、
+  radius 顺序 load-bearing 负探针、radius/权重/阈值/
+  中心越界大声、GPU chain）；probe 80 ok、gpu_probe
+  66 ok。
+- welcome full：body 18906、轮廓 body 9614；plain
+  RGB 漏光 max R **0.541438** / G 0.130059 / B
+  0.012579（mean R 0.077556），rejected 界违规 **0**，
+  常量 err R/G/B 8.3e-7/4.2e-7/2.1e-7，accepted mean
+  R/G/B 0.955775/0.974165/0.982748（盘越宽拒绝越多，
+  通道尺度真生效）；权重 0 → body changed **0**、
+  nonbody changed 0（恒等，不发明 SSS）。
+- car full：body 31350、轮廓 body 12774；plain 漏光
+  max R **0.294465** / G 0.007853 / B 0.004854，界
+  违规 0，常量 err 同上，accepted mean
+  0.965433/0.979846/0.986528；权重 0.65 → body
+  changed 31350/31350、nonbody changed **0**，body
+  mean R 0.44429773→0.44429663（Δ−1.1e-6，能量近
+  守恒如实小）、G 0.02681522→0.02681526，max delta
+  R 0.002722。
+- GPU=CPU：RGB field/const 探针 max diff 三通道
+  **0.00000000**（welcome/car 双场），常量 err 同
+  CPU；lum 臂 diff 0 不变。
+- 不回退：welcome occupied GPU=CPU=1,240,344、meanT
+  0.924560/0.924561、glow 32.7559/32.7560、bloom
+  bright 45694/cover 40290；car occupied 975,346、
+  meanT 0.547655/0.547654、beam 6.9341 双侧、bloom
+  bright 1232/cover 1371——与上一轮逐位一致
+  （convolve 不进 scatter/bloom 喂入）；sentinel 0。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  + .txt（含 sss_rgb_* 全统计），只在 build/，不进
+  preview/台账；bob traced 唯一验收。负探针：bad ICD
+  → BLOCKED exit 3 无帧不回退 CPU；radius 零/负/NaN、
+  权重越界/NaN、阈值负大声。hb_cli 构建核查 ok
+  （sss_rgb 纯模块不链 libvulkan）。
+
+残余（大声登记，不假修）：convolve 已是 resolve
+阶段形态并全 body CPU + GPU 探针真执行，但帧循环
+接线未做（CPU scene resolve + GPU resolve kernel 需
+消费 gbuffer/samples binding，下一节）；diffuse/SSS
+出射未分离（lumped 辐射扩散）；场是 analytic 几何
+真场，跨线 deferred/GLB G-buffer 合并未接；GPU 只
+跑 256 探针中心（全 body 审计在 CPU）；SH 只到 L2、
+探针烘焙自解析代理非 cubemap GI；其余同上（module
+execute GPU_BLOCKED、temporal reprojection、froxel
+3D 纹理形态、真 GPU 帧率未验）。SSS RGB convolve
+一项残余本轮解除（帧接线登记为新残余）。

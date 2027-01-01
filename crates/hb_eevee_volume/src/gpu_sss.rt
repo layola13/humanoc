@@ -19,9 +19,10 @@
 //           into centre/far objects: half the disk is
 //           rejected, renormalisation must still return
 //           the constant exactly
-// Outputs 128..384 / 384..640 are the G-buffer probe
-// gathers (field / constant twin) over the materialised
-// scene id/depth field (gbuffer.rt, bindings 3/4).
+// Outputs 128..640 are the lum G-buffer probe gathers
+// (field / constant twin) and 640..2176 the sss_rgb
+// per-channel gathers over the materialised rgb/id/
+// depth field (gbuffer.rt + sss_rgb.rt, bindings 3/4).
 // Plain modes accumulate eff_w = w in the original
 // order, so taps 0..64 are bitwise the previous kernel.
 // All-rejected fallback is the centre radiance (never
@@ -42,27 +43,68 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     m.guard_lt(gid, GPU_SSS_OUT);
     // G-buffer probe arm (gid >= 128): centre from the
     // probe-index buffer (binding 4) into the materialised
-    // lum/id/depth field (binding 3); gid >= 384 is the
-    // constant-radiance conservation twin on the same
-    // field. Computed alongside the synthetic taps in the
+    // rgb/id/depth field (binding 3, stride 5). Outputs
+    // 128..384 lum field, 384..640 lum constant twin,
+    // 640..1408 sss_rgb field (3 channels per centre,
+    // per-channel radius scale), 1408..2176 RGB constant
+    // twin. Computed alongside the synthetic taps in the
     // same sample loop, selected at the end, so taps
     // 0..128 keep their exact arithmetic order.
     let gid_f = m.u_to_f(gid);
     let taps_u = m.uconst(GPU_SSS_TAPS);
     let gid_lt_taps = m.ult(gid, taps_u);
     let is_gbuffer = m.lnot(gid_lt_taps);
+    let lum_out_u =
+        m.uconst(GPU_SSS_TAPS + 2 * GPU_SSS_GBUFFER_PROBES);
+    let gid_lt_rgb = m.ult(gid, lum_out_u);
+    let is_rgb = m.lnot(gid_lt_rgb);
+    let rgb_const_u = m.uconst(
+        GPU_SSS_TAPS + 5 * GPU_SSS_GBUFFER_PROBES,
+    );
+    let gid_lt_rgb_const = m.ult(gid, rgb_const_u);
+    let rgb_const = m.lnot(gid_lt_rgb_const);
     let const_base_u =
         m.uconst(GPU_SSS_TAPS + GPU_SSS_GBUFFER_PROBES);
     let gid_lt_const = m.ult(gid, const_base_u);
-    let const_field = m.lnot(gid_lt_const);
+    let lum_const = m.lnot(gid_lt_const);
+    // const_any = rgb ? rgb_const : lum_const, via 0/1.
+    let one_c = m.fconst(1.0);
+    let zero_c = m.fconst(0.0);
+    let rgb_const01 = m.select_f(rgb_const, one_c, zero_c);
+    let lum_const01 = m.select_f(lum_const, one_c, zero_c);
+    let const_any01 =
+        m.select_f(is_rgb, rgb_const01, lum_const01);
+    let const_field = m.fge(const_any01, one_c);
+    // Probe index: lum arm gid-base, RGB arm local/3 with
+    // channel local%3 (float exact at these magnitudes).
     let const_base_f =
         m.fconst((GPU_SSS_TAPS + GPU_SSS_GBUFFER_PROBES) as f32);
     let taps_f = m.fconst(GPU_SSS_TAPS as f32);
-    let base_f = m.select_f(const_field, const_base_f, taps_f);
-    let probe_f = m.fsub(gid_f, base_f);
-    let zero_c = m.fconst(0.0);
-    let probe_clamped = m.fmax(probe_f, zero_c);
+    let base_f = m.select_f(lum_const, const_base_f, taps_f);
+    let lum_probe_f = m.fsub(gid_f, base_f);
+    let rgb_const_base_f = m.fconst(
+        (GPU_SSS_TAPS + 5 * GPU_SSS_GBUFFER_PROBES) as f32,
+    );
+    let rgb_field_base_f = m.fconst(
+        (GPU_SSS_TAPS + 2 * GPU_SSS_GBUFFER_PROBES) as f32,
+    );
+    let rgb_base_f = m.select_f(
+        rgb_const,
+        rgb_const_base_f,
+        rgb_field_base_f,
+    );
+    let rgb_local_f = m.fsub(gid_f, rgb_base_f);
+    let three_c = m.fconst(3.0);
+    let rgb_probe_raw = m.fdiv(rgb_local_f, three_c);
+    let rgb_probe_f = m.ffloor(rgb_probe_raw);
+    let probe_sel_f =
+        m.select_f(is_rgb, rgb_probe_f, lum_probe_f);
+    let probe_clamped = m.fmax(probe_sel_f, zero_c);
     let probe_u = m.f_to_u(probe_clamped);
+    let probe_x3 = m.fmul(rgb_probe_f, three_c);
+    let channel_f = m.fsub(rgb_local_f, probe_x3);
+    let channel_clamped = m.fmax(channel_f, zero_c);
+    let channel_u = m.f_to_u(channel_clamped);
     let centre_f = m.buf_load(4, probe_u);
     let centre_u = m.f_to_u(centre_f);
     let width_f = m.param(81);
@@ -72,15 +114,54 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     let cx_f = m.u_to_f(cx_u);
     let cy_u = m.udiv(centre_u, width_u);
     let cy_f = m.u_to_f(cy_u);
-    let three_u = m.uconst(3);
-    let centre_base = m.imul(centre_u, three_u);
+    let five_u = m.uconst(5);
+    let centre_base = m.imul(centre_u, five_u);
     let one_u0 = m.uconst(1);
     let two_u0 = m.uconst(2);
-    let centre_lum_g = m.buf_load(3, centre_base);
-    let centre_id_idx = m.iadd(centre_base, one_u0);
+    let three_u0 = m.uconst(3);
+    let four_u0 = m.uconst(4);
+    let centre_r = m.buf_load(3, centre_base);
+    let centre_g_idx = m.iadd(centre_base, one_u0);
+    let centre_g = m.buf_load(3, centre_g_idx);
+    let centre_b_idx = m.iadd(centre_base, two_u0);
+    let centre_b = m.buf_load(3, centre_b_idx);
+    let centre_id_idx = m.iadd(centre_base, three_u0);
     let centre_id_g = m.buf_load(3, centre_id_idx);
-    let centre_depth_idx = m.iadd(centre_base, two_u0);
+    let centre_depth_idx = m.iadd(centre_base, four_u0);
     let centre_depth_g = m.buf_load(3, centre_depth_idx);
+    // Lum derived from rgb, lum_at weights/order exactly.
+    let wr = m.fconst(0.2126);
+    let wg = m.fconst(0.7152);
+    let wb = m.fconst(0.0722);
+    let lum_r = m.fmul(wr, centre_r);
+    let lum_g = m.fmul(wg, centre_g);
+    let lum_b = m.fmul(wb, centre_b);
+    let lum_rg = m.fadd(lum_r, lum_g);
+    let centre_lum_g = m.fadd(lum_rg, lum_b);
+    // Channel select (centre radiance + constant RGB).
+    let ch_is0 = m.feq(channel_f, zero_c);
+    let ch_is1 = m.feq(channel_f, one_c);
+    let centre_gb = m.select_f(ch_is1, centre_g, centre_b);
+    let centre_ch = m.select_f(ch_is0, centre_r, centre_gb);
+    let const_r = m.fconst(crate::sss_rgb::SSS_RGB_CONSTANT[0]);
+    let const_g = m.fconst(crate::sss_rgb::SSS_RGB_CONSTANT[1]);
+    let const_b = m.fconst(crate::sss_rgb::SSS_RGB_CONSTANT[2]);
+    let const_gb = m.select_f(ch_is1, const_g, const_b);
+    let const_rgb = m.select_f(ch_is0, const_r, const_gb);
+    // Disk scale: lum 2 px/d; RGB 2*radius_c/max(radius)
+    // from params 92..94 (sss_rgb::channel_scales order).
+    let radius_base_u = m.uconst(92);
+    let radius_idx = m.iadd(radius_base_u, channel_u);
+    let radius_c = m.buf_load(0, radius_idx);
+    let radius0 = m.param(92);
+    let radius1 = m.param(93);
+    let radius2 = m.param(94);
+    let r_max12 = m.fmax(radius1, radius2);
+    let r_max = m.fmax(radius0, r_max12);
+    let two_c = m.fconst(2.0);
+    let scale_num = m.fmul(two_c, radius_c);
+    let scale_rgb = m.fdiv(scale_num, r_max);
+    let g_scale = m.select_f(is_rgb, scale_rgb, two_c);
     let d = m.param(5);
     let constant = m.param(6);
     let tap32 = m.uconst(32);
@@ -164,20 +245,19 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     let wsum = m.load_f(wsum_var);
     let wsum_new = m.fadd(wsum, eff_w);
     m.store(wsum_var, wsum_new);
-    // G-buffer tap: nearest neighbour at disk scale
-    // SSS_GBUFFER_PX_PER_D, out-of-frame rejected (index
-    // clamped to centre for the load, weight zeroed),
-    // same-id + depth-threshold acceptance -- the exact
-    // gbuffer::gather_at classification.
+    // G-buffer tap: nearest neighbour at the arm disk
+    // scale (lum 2 px/d, RGB per-channel), out-of-frame
+    // rejected (index clamped to centre for the load,
+    // weight zeroed), same-id + depth-threshold
+    // acceptance -- gather_at / gather_rgb_at exactly.
     let dy_idx = m.iadd(sbase, one_u0);
     let dy = m.buf_load(1, dy_idx);
-    let scale = m.fconst(gbuffer::SSS_GBUFFER_PX_PER_D);
     let half = m.fconst(0.5);
-    let dx_scaled = m.fmul(dx, scale);
+    let dx_scaled = m.fmul(dx, g_scale);
     let nx_raw = m.fadd(cx_f, dx_scaled);
     let nx_half = m.fadd(nx_raw, half);
     let nx = m.ffloor(nx_half);
-    let dy_scaled = m.fmul(dy, scale);
+    let dy_scaled = m.fmul(dy, g_scale);
     let ny_raw = m.fadd(cy_f, dy_scaled);
     let ny_half = m.fadd(ny_raw, half);
     let ny = m.ffloor(ny_half);
@@ -192,13 +272,26 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     let at_f_raw = m.fadd(at_row, nx);
     let at_f = m.select_f(inside, at_f_raw, centre_f);
     let at_u = m.f_to_u(at_f);
-    let gbase = m.imul(at_u, three_u);
-    let tap_lum = m.buf_load(3, gbase);
-    let tap_id_idx = m.iadd(gbase, one_u0);
+    let gbase = m.imul(at_u, five_u);
+    let tap_r = m.buf_load(3, gbase);
+    let tap_g_idx = m.iadd(gbase, one_u0);
+    let tap_g = m.buf_load(3, tap_g_idx);
+    let tap_b_idx = m.iadd(gbase, two_u0);
+    let tap_b = m.buf_load(3, tap_b_idx);
+    let tap_id_idx = m.iadd(gbase, three_u0);
     let tap_id = m.buf_load(3, tap_id_idx);
-    let tap_depth_idx = m.iadd(gbase, two_u0);
+    let tap_depth_idx = m.iadd(gbase, four_u0);
     let tap_depth = m.buf_load(3, tap_depth_idx);
-    let lum_g = m.select_f(const_field, constant, tap_lum);
+    let tap_lum_r = m.fmul(wr, tap_r);
+    let tap_lum_g = m.fmul(wg, tap_g);
+    let tap_lum_b = m.fmul(wb, tap_b);
+    let tap_lum_rg = m.fadd(tap_lum_r, tap_lum_g);
+    let tap_lum = m.fadd(tap_lum_rg, tap_lum_b);
+    let tap_gb = m.select_f(ch_is1, tap_g, tap_b);
+    let tap_ch = m.select_f(ch_is0, tap_r, tap_gb);
+    let field_rad = m.select_f(is_rgb, tap_ch, tap_lum);
+    let const_rad = m.select_f(is_rgb, const_rgb, constant);
+    let lum_g = m.select_f(const_field, const_rad, field_rad);
     let same_g = m.feq(tap_id, centre_id_g);
     let depth_diff_g = m.fsub(tap_depth, centre_depth_g);
     let depth_abs_g = m.fabs(depth_diff_g);
@@ -224,8 +317,15 @@ pub fn kernel_sss_gather() -> Vec<u32> {
     let wsum_g = m.load_f(wsum_g_var);
     let gathered_g = m.fdiv(acc_g, wsum_g);
     let has_weight_g = m.flt(zero_f, wsum_g);
-    let centre_rad_g =
-        m.select_f(const_field, constant, centre_lum_g);
+    let centre_field_rad =
+        m.select_f(is_rgb, centre_ch, centre_lum_g);
+    let centre_const_rad =
+        m.select_f(is_rgb, const_rgb, constant);
+    let centre_rad_g = m.select_f(
+        const_field,
+        centre_const_rad,
+        centre_field_rad,
+    );
     let g_out =
         m.select_f(has_weight_g, gathered_g, centre_rad_g);
     let out = m.select_f(is_gbuffer, g_out, synth_out);
@@ -372,6 +472,87 @@ pub fn gbuffer_probe_audit(
             audit.plain_bleed_max = audit.plain_bleed_max.max(
                 (field.plain_value - field.value).abs(),
             );
+        }
+        i += 1;
+    }
+    Ok(audit)
+}
+
+/// CPU-vs-GPU audit of the RGB probe outputs
+/// (sss_out[640..1408] field, [1408..2176] constant
+/// twin, 3 channels per probe centre) against
+/// sss_rgb::gather_rgb_at at the identical centres,
+/// samples and scene radius. plain_bleed_max is the CPU
+/// plain-vs-rejected deviation per channel over the
+/// silhouette half of the probes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RgbProbeAudit {
+    pub field_max_diff: [f32; 3],
+    pub const_max_diff: [f32; 3],
+    pub const_err_max: [f32; 3],
+    pub plain_bleed_max: [f32; 3],
+    pub accepted_fraction_min: [f32; 3],
+}
+
+pub fn rgb_probe_audit(
+    sss_out: &Vec<f32>,
+    gb: &GBuffer,
+    probes: &Vec<u32>,
+    samples: &Vec<DiskSample>,
+    radius: [f32; 3],
+) -> Result<RgbProbeAudit, &'static str> {
+    if sss_out.len() != GPU_SSS_OUT as usize
+        || probes.len() != GPU_SSS_GBUFFER_PROBES as usize
+    {
+        return Err("rgb probe audit length mismatch");
+    }
+    let thr = sss_kernel::SSS_REJECT_DEPTH_THRESHOLD;
+    let field_base =
+        (GPU_SSS_TAPS + 2 * GPU_SSS_GBUFFER_PROBES) as usize;
+    let const_base =
+        (GPU_SSS_TAPS + 5 * GPU_SSS_GBUFFER_PROBES) as usize;
+    let mut audit = RgbProbeAudit {
+        field_max_diff: [0.0; 3],
+        const_max_diff: [0.0; 3],
+        const_err_max: [0.0; 3],
+        plain_bleed_max: [0.0; 3],
+        accepted_fraction_min: [1.0; 3],
+    };
+    let mut i = 0usize;
+    while i < probes.len() {
+        let at = probes[i];
+        let px = at % gb.width;
+        let py = at / gb.width;
+        let field = crate::sss_rgb::gather_rgb_at(
+            gb, px, py, samples, thr, radius, false,
+        )?;
+        let konst = crate::sss_rgb::gather_rgb_at(
+            gb, px, py, samples, thr, radius, true,
+        )?;
+        let mut c = 0usize;
+        while c < 3 {
+            let gpu_field = sss_out[field_base + i * 3 + c];
+            let gpu_const = sss_out[const_base + i * 3 + c];
+            audit.field_max_diff[c] = audit.field_max_diff[c]
+                .max((gpu_field - field.value[c]).abs());
+            audit.const_max_diff[c] = audit.const_max_diff[c]
+                .max((gpu_const - konst.value[c]).abs());
+            audit.const_err_max[c] = audit.const_err_max[c].max(
+                (gpu_const
+                    - crate::sss_rgb::SSS_RGB_CONSTANT[c])
+                    .abs(),
+            );
+            audit.accepted_fraction_min[c] =
+                audit.accepted_fraction_min[c]
+                    .min(field.accepted_fraction[c]);
+            if i < probes.len() / 2 {
+                audit.plain_bleed_max[c] =
+                    audit.plain_bleed_max[c].max(
+                        (field.plain_value[c] - field.value[c])
+                            .abs(),
+                    );
+            }
+            c += 1;
         }
         i += 1;
     }

@@ -209,6 +209,37 @@ let () =
        (value "welcome_gbuffer_const_max_err")
        (value "car_gbuffer_plain_bleed_max")
        (value "car_gbuffer_const_max_err"));
+  (* RGB SSS convolve (preview, whole-body): per-channel
+     plain bleed real, bound zero, constant RGB conserved;
+     welcome weight 0 identity, car body-only change. *)
+  check "sss rgb convolve welcome/car body-only + const"
+    (value "welcome_sss_rgb_body_px" > 0.
+     && value "welcome_sss_rgb_plain_bleed_max_r" > 0.
+     && value "welcome_sss_rgb_plain_bleed_max_g" > 0.
+     && value "welcome_sss_rgb_plain_bleed_max_b" > 0.
+     && value "welcome_sss_rgb_bound_violations" = 0.
+     && value "welcome_sss_rgb_const_max_err_r" <= 1e-5
+     && value "welcome_sss_rgb_const_max_err_b" <= 1e-5
+     && value "welcome_sss_rgb_body_changed_px" = 0.
+     && value "welcome_sss_rgb_nonbody_changed_px" = 0.
+     && value "car_sss_rgb_body_px" > 0.
+     && value "car_sss_rgb_plain_bleed_max_r" > 0.
+     && value "car_sss_rgb_plain_bleed_max_g" > 0.
+     && value "car_sss_rgb_plain_bleed_max_b" > 0.
+     && value "car_sss_rgb_bound_violations" = 0.
+     && value "car_sss_rgb_const_max_err_g" <= 1e-5
+     && value "car_sss_rgb_body_changed_px" > 0.
+     && value "car_sss_rgb_nonbody_changed_px" = 0.
+     && value "car_sss_rgb_max_delta_r" > 0.)
+    (Printf.sprintf
+       "welcome bleed r %.6f car bleed rgb %.6f/%.6f/%.6f changed %.0f mean r %.8f->%.8f"
+       (value "welcome_sss_rgb_plain_bleed_max_r")
+       (value "car_sss_rgb_plain_bleed_max_r")
+       (value "car_sss_rgb_plain_bleed_max_g")
+       (value "car_sss_rgb_plain_bleed_max_b")
+       (value "car_sss_rgb_body_changed_px")
+       (value "car_sss_rgb_body_mean_before_r")
+       (value "car_sss_rgb_body_mean_after_r"));
   (* Exec frame: stat lines + independent PPM byte audit *)
   check "exec grid 80x45x64"
     (value "exec_tex_x" = 80. && value "exec_tex_y" = 45.
@@ -547,6 +578,7 @@ let () =
       "src/selftest_light_probe.rt";
       "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
       "src/gbuffer.rt"; "src/selftest_gbuffer.rt";
+      "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

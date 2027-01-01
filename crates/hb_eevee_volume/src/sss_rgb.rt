@@ -1,0 +1,402 @@
+// RGB SSS convolve over the materialised scene G-buffer
+// (eevee line 5, SSS surface-coupling round). Until now
+// the rejection gather audited only luminance over the
+// gbuffer field and the SSS channel in resolve was the
+// analytic transmit term alone (sss_kernel): no spatial
+// diffusion of the surface radiance, and no per-channel
+// radius (red diffuses farther than blue in the declared
+// sss_radius). Here the Burley disk gather runs per RGB
+// channel over the real id/depth field, each channel at
+// its own disk scale
+//   scale_c = SSS_GBUFFER_PX_PER_D * radius_c / max(radius)
+// so the widest channel keeps the established lum
+// footprint (~25 px) and narrower channels gather
+// tighter -- the same samples, the same same-object +
+// depth-threshold rejection, renormalised per channel
+// (constant RGB field preserved exactly, no accepted tap
+// crosses a silhouette in any channel).
+//
+// resolve_scene_rgb is the resolve-stage form: the scene
+// colour field (gbuffer rgb, exactly what composite
+// resolve shades before the volume blend) with body
+// pixels blended toward their gathered RGB by the scene
+// SSS channel weight; non-body pixels are exact copies.
+// The body radiance already carries the analytic SSS
+// transmit term, so this diffuses existing SSS-bearing
+// radiance -- no new energy source, nothing added to the
+// scatter/bloom feed (no double count). Registered
+// lumped-radiance limitation: diffuse and SSS exitance
+// are not separated in this line's analytic resolve, so
+// the convolve acts on their sum on body pixels only.
+// Frame-loop wiring (CPU scene resolve + GPU resolve
+// kernel consuming gbuffer/samples bindings) stays a
+// loud residual; this round executes the convolve CPU
+// whole-body + GPU probe gathers (gpu_sss) against it.
+// bob traced remains sole acceptance; fields never enter
+// preview/ or the similarity ledger. GPL: semantics
+// only, no code or table copied.
+
+use crate::gbuffer::{GBuffer, GB_BODY, SSS_GBUFFER_PX_PER_D};
+use crate::sss_kernel::DiskSample;
+
+/// Constant RGB audit field: distinct per channel so a
+/// channel mix-up cannot pass as conservation.
+pub const SSS_RGB_CONSTANT: [f32; 3] = [0.7, 0.35, 0.175];
+
+fn validate_radius(radius: [f32; 3]) -> Result<f32, &'static str> {
+    let mut r_max = 0.0f32;
+    let mut c = 0usize;
+    while c < 3 {
+        if !(radius[c] > 0.0) || !radius[c].is_finite() {
+            return Err("sss rgb radius must be finite > 0");
+        }
+        r_max = r_max.max(radius[c]);
+        c += 1;
+    }
+    Ok(r_max)
+}
+
+/// Per-channel disk scale in pixels per diffusion
+/// length d (widest channel = SSS_GBUFFER_PX_PER_D).
+pub fn channel_scales(
+    radius: [f32; 3],
+) -> Result<[f32; 3], &'static str> {
+    let r_max = validate_radius(radius)?;
+    Ok([
+        SSS_GBUFFER_PX_PER_D * radius[0] / r_max,
+        SSS_GBUFFER_PX_PER_D * radius[1] / r_max,
+        SSS_GBUFFER_PX_PER_D * radius[2] / r_max,
+    ])
+}
+
+/// One centre pixel's RGB gather: rejected value, plain
+/// value, accepted weight fraction, cross-object weight
+/// and accepted same-object radiance range, per channel
+/// (tap positions differ per channel, so classification
+/// is per channel). With `constant` the tap radiance is
+/// SSS_RGB_CONSTANT on the real id/depth field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GatherRgb {
+    pub value: [f32; 3],
+    pub plain_value: [f32; 3],
+    pub accepted_fraction: [f32; 3],
+    pub cross_weight: [f32; 3],
+    pub same_min: [f32; 3],
+    pub same_max: [f32; 3],
+}
+
+pub fn gather_rgb_at(
+    gb: &GBuffer,
+    px: u32,
+    py: u32,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+    radius: [f32; 3],
+    constant: bool,
+) -> Result<GatherRgb, &'static str> {
+    if px >= gb.width || py >= gb.height {
+        return Err("sss rgb gather centre outside frame");
+    }
+    if samples.len() == 0 {
+        return Err("sss rgb gather needs samples");
+    }
+    if !(depth_threshold >= 0.0) || !depth_threshold.is_finite() {
+        return Err("sss rgb gather depth threshold bad");
+    }
+    let scales = channel_scales(radius)?;
+    let centre = (py * gb.width + px) as usize;
+    let centre_id = gb.id[centre];
+    let centre_depth = gb.depth[centre];
+    let centre_rgb = if constant {
+        SSS_RGB_CONSTANT
+    } else {
+        [
+            gb.rgb[centre * 3],
+            gb.rgb[centre * 3 + 1],
+            gb.rgb[centre * 3 + 2],
+        ]
+    };
+    let mut out = GatherRgb {
+        value: centre_rgb,
+        plain_value: centre_rgb,
+        accepted_fraction: [0.0; 3],
+        cross_weight: [0.0; 3],
+        same_min: centre_rgb,
+        same_max: centre_rgb,
+    };
+    let mut c = 0usize;
+    while c < 3 {
+        let mut acc = 0.0f32;
+        let mut w_acc = 0.0f32;
+        let mut plain_acc = 0.0f32;
+        let mut plain_w = 0.0f32;
+        let mut w_total = 0.0f32;
+        let mut i = 0usize;
+        while i < samples.len() {
+            let s = samples[i];
+            if !(s.weight >= 0.0) || !s.weight.is_finite() {
+                return Err("sss rgb gather sample weight bad");
+            }
+            w_total += s.weight;
+            let nx = (px as f32 + s.dx * scales[c] + 0.5).floor();
+            let ny = (py as f32 + s.dy * scales[c] + 0.5).floor();
+            if nx < 0.0 || ny < 0.0
+                || nx >= gb.width as f32
+                || ny >= gb.height as f32
+            {
+                i += 1;
+                continue;
+            }
+            let at = (ny as u32 * gb.width + nx as u32) as usize;
+            let rad = if constant {
+                SSS_RGB_CONSTANT[c]
+            } else {
+                gb.rgb[at * 3 + c]
+            };
+            if !rad.is_finite() || !gb.depth[at].is_finite() {
+                return Err("sss rgb gather tap not finite");
+            }
+            plain_acc += s.weight * rad;
+            plain_w += s.weight;
+            if gb.id[at] != centre_id {
+                out.cross_weight[c] += s.weight;
+            } else if (gb.depth[at] - centre_depth).abs()
+                > depth_threshold
+            {
+                // Depth arm: same object, far surface.
+            } else {
+                acc += s.weight * rad;
+                w_acc += s.weight;
+                out.same_min[c] = out.same_min[c].min(rad);
+                out.same_max[c] = out.same_max[c].max(rad);
+            }
+            i += 1;
+        }
+        if !(w_total > 0.0) {
+            return Err("sss rgb gather total weight not positive");
+        }
+        if w_acc > 0.0 {
+            out.value[c] = acc / w_acc;
+        }
+        if plain_w > 0.0 {
+            out.plain_value[c] = plain_acc / plain_w;
+        }
+        out.accepted_fraction[c] = w_acc / w_total;
+        c += 1;
+    }
+    Ok(out)
+}
+
+fn validate_weight(weight: f32) -> Result<(), &'static str> {
+    if !(weight >= 0.0) || weight > 1.0 || !weight.is_finite() {
+        return Err("sss rgb resolve weight outside 0..=1");
+    }
+    Ok(())
+}
+
+/// Resolve-stage scene colour: gbuffer rgb with body
+/// pixels blended toward the RGB gather by `weight`
+/// (the scene SSS channel; 0 = exact copy everywhere,
+/// welcome's registered value). Non-body pixels are
+/// exact copies at any weight.
+pub fn resolve_scene_rgb(
+    gb: &GBuffer,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+    radius: [f32; 3],
+    weight: f32,
+) -> Result<Vec<f32>, &'static str> {
+    validate_weight(weight)?;
+    channel_scales(radius)?;
+    if gb.rgb.len() != gb.pixels() * 3
+        || gb.id.len() != gb.pixels()
+    {
+        return Err("sss rgb field shape mismatch");
+    }
+    let mut out = gb.rgb.clone();
+    if weight == 0.0 {
+        return Ok(out);
+    }
+    let mut py = 0u32;
+    while py < gb.height {
+        let mut px = 0u32;
+        while px < gb.width {
+            let at = (py * gb.width + px) as usize;
+            if gb.id[at] == GB_BODY {
+                let g = gather_rgb_at(
+                    gb,
+                    px,
+                    py,
+                    samples,
+                    depth_threshold,
+                    radius,
+                    false,
+                )?;
+                let mut c = 0usize;
+                while c < 3 {
+                    out[at * 3 + c] = (1.0 - weight)
+                        * gb.rgb[at * 3 + c]
+                        + weight * g.value[c];
+                    c += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    Ok(out)
+}
+
+/// Whole-body audit of the RGB convolve at one resolve
+/// weight: per-channel plain cross-silhouette bleed over
+/// body centres whose disk reaches another object,
+/// convex bound violations (rejected value escaping the
+/// accepted same-object range), constant-RGB
+/// conservation, accepted fractions, and the resolve
+/// blend's body mean shift / changed-pixel census
+/// (non-body must be exactly unchanged).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RgbAudit {
+    pub body_px: usize,
+    pub silhouette_body_px: usize,
+    pub plain_bleed_max: [f32; 3],
+    pub plain_bleed_mean: [f32; 3],
+    pub bound_violations: [u64; 3],
+    pub bound_overshoot_max: [f32; 3],
+    pub const_max_err: [f32; 3],
+    pub accepted_fraction_mean: [f32; 3],
+    pub body_mean_before: [f32; 3],
+    pub body_mean_after: [f32; 3],
+    pub body_changed_px: usize,
+    pub nonbody_changed_px: usize,
+    pub max_delta: [f32; 3],
+}
+
+pub fn audit_rgb(
+    gb: &GBuffer,
+    samples: &Vec<DiskSample>,
+    depth_threshold: f32,
+    radius: [f32; 3],
+    weight: f32,
+) -> Result<RgbAudit, &'static str> {
+    validate_weight(weight)?;
+    let resolved =
+        resolve_scene_rgb(gb, samples, depth_threshold, radius, weight)?;
+    let mut audit = RgbAudit {
+        body_px: 0,
+        silhouette_body_px: 0,
+        plain_bleed_max: [0.0; 3],
+        plain_bleed_mean: [0.0; 3],
+        bound_violations: [0; 3],
+        bound_overshoot_max: [0.0; 3],
+        const_max_err: [0.0; 3],
+        accepted_fraction_mean: [0.0; 3],
+        body_mean_before: [0.0; 3],
+        body_mean_after: [0.0; 3],
+        body_changed_px: 0,
+        nonbody_changed_px: 0,
+        max_delta: [0.0; 3],
+    };
+    let mut bleed_sum = [0.0f32; 3];
+    let mut bleed_n = [0usize; 3];
+    let mut py = 0u32;
+    while py < gb.height {
+        let mut px = 0u32;
+        while px < gb.width {
+            let at = (py * gb.width + px) as usize;
+            let mut changed = false;
+            let mut c = 0usize;
+            while c < 3 {
+                let delta =
+                    (resolved[at * 3 + c] - gb.rgb[at * 3 + c]).abs();
+                if delta > 0.0 {
+                    changed = true;
+                }
+                if gb.id[at] == GB_BODY {
+                    audit.max_delta[c] =
+                        audit.max_delta[c].max(delta);
+                    audit.body_mean_before[c] += gb.rgb[at * 3 + c];
+                    audit.body_mean_after[c] += resolved[at * 3 + c];
+                }
+                c += 1;
+            }
+            if gb.id[at] != GB_BODY {
+                if changed {
+                    audit.nonbody_changed_px += 1;
+                }
+                px += 1;
+                continue;
+            }
+            audit.body_px += 1;
+            if changed {
+                audit.body_changed_px += 1;
+            }
+            let g = gather_rgb_at(
+                gb,
+                px,
+                py,
+                samples,
+                depth_threshold,
+                radius,
+                false,
+            )?;
+            let k = gather_rgb_at(
+                gb,
+                px,
+                py,
+                samples,
+                depth_threshold,
+                radius,
+                true,
+            )?;
+            let mut silhouette = false;
+            let mut c2 = 0usize;
+            while c2 < 3 {
+                audit.accepted_fraction_mean[c2] +=
+                    g.accepted_fraction[c2];
+                audit.const_max_err[c2] = audit.const_max_err[c2]
+                    .max((k.value[c2] - SSS_RGB_CONSTANT[c2]).abs());
+                let over = (g.same_min[c2] - g.value[c2])
+                    .max(g.value[c2] - g.same_max[c2])
+                    .max(0.0);
+                if over > 1.0e-5 {
+                    audit.bound_violations[c2] += 1;
+                }
+                audit.bound_overshoot_max[c2] =
+                    audit.bound_overshoot_max[c2].max(over);
+                if g.cross_weight[c2] > 0.0 {
+                    silhouette = true;
+                    let bleed =
+                        (g.plain_value[c2] - g.value[c2]).abs();
+                    audit.plain_bleed_max[c2] =
+                        audit.plain_bleed_max[c2].max(bleed);
+                    bleed_sum[c2] += bleed;
+                    bleed_n[c2] += 1;
+                }
+                c2 += 1;
+            }
+            if silhouette {
+                audit.silhouette_body_px += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    // body_px == 0 (synthetic descriptor, no cube) is a
+    // legitimate identity convolve, reported explicitly
+    // in body_px; means stay 0 rather than dividing by 0.
+    let mut c = 0usize;
+    while c < 3 {
+        if audit.body_px > 0 {
+            audit.accepted_fraction_mean[c] /= audit.body_px as f32;
+            audit.body_mean_before[c] /= audit.body_px as f32;
+            audit.body_mean_after[c] /= audit.body_px as f32;
+        }
+        if bleed_n[c] > 0 {
+            audit.plain_bleed_mean[c] =
+                bleed_sum[c] / bleed_n[c] as f32;
+        }
+        c += 1;
+    }
+    Ok(audit)
+}

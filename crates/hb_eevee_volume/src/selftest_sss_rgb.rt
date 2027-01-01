@@ -1,0 +1,197 @@
+// RGB SSS convolve selftests (eevee line 5, SSS
+// surface-coupling round): per-channel disk scales from
+// the declared radius, whole-body audit on welcome/car
+// fields (per-channel plain bleed real, convex bound
+// held, constant RGB conserved, resolve blend body-only
+// with non-body exact), weight/radius/threshold loud
+// negatives, GPU chain (SSS outputs extended with RGB
+// probe gathers, GLSL rgb text, SPIR-V sane). Split
+// from selftest.rt (1000-line cap); counts add into the
+// same total. bob traced sole acceptance.
+
+use crate::composite::preview_frame;
+use crate::gbuffer::{materialize, GB_BODY};
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_stages, GPU_SSS_GBUFFER_PROBES, GPU_SSS_OUT,
+    GPU_SSS_TAPS,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::scene::{car_scene, welcome_scene};
+use crate::sss_kernel::{self, SSS_REJECT_DEPTH_THRESHOLD};
+use crate::sss_rgb::{
+    audit_rgb, channel_scales, gather_rgb_at, resolve_scene_rgb,
+};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let frame = preview_frame();
+    let samples = sss_kernel::disk_samples(64)?;
+    let thr = SSS_REJECT_DEPTH_THRESHOLD;
+    let car = car_scene();
+    let welcome = welcome_scene();
+    // Channel scales: widest channel keeps the lum
+    // footprint 2 px/d, narrower channels scale by their
+    // radius ratio (car radius 0.55/0.32/0.22, red
+    // widest); equal radii give equal scales.
+    let scales = channel_scales(car.sss_radius)?;
+    let equal = channel_scales([0.4, 0.4, 0.4])?;
+    if !near(scales[0], 2.0, 1.0e-6)
+        || !near(scales[1], 2.0 * 0.32 / 0.55, 1.0e-6)
+        || !near(scales[2], 2.0 * 0.22 / 0.55, 1.0e-6)
+        || !(scales[0] > scales[1] && scales[1] > scales[2])
+        || equal != [2.0, 2.0, 2.0]
+    {
+        return Err("sss rgb channel scales");
+    }
+    n += 1;
+    // Car whole-body audit at the scene channel weight:
+    // body present, silhouette body centres exist, plain
+    // RGB gather bleeds across the body contour in every
+    // channel, rejected value never escapes the accepted
+    // same-object range, constant RGB conserved per
+    // channel, resolve blend changes body pixels only.
+    let cgb = materialize(&car, frame)?;
+    let ca = audit_rgb(&cgb, &samples, thr, car.sss_radius, car.sss_channel)?;
+    let mut car_ok = ca.body_px == cgb.count_of(GB_BODY)
+        && ca.silhouette_body_px > 0
+        && ca.nonbody_changed_px == 0
+        && ca.body_changed_px > 0;
+    let mut c = 0usize;
+    while c < 3 {
+        car_ok = car_ok
+            && ca.plain_bleed_max[c] > 0.001
+            && ca.plain_bleed_mean[c] > 0.0
+            && ca.bound_violations[c] == 0
+            && ca.bound_overshoot_max[c] <= 1.0e-5
+            && ca.const_max_err[c] <= 1.0e-5
+            && ca.accepted_fraction_mean[c] > 0.0
+            && ca.accepted_fraction_mean[c] <= 1.0
+            && ca.max_delta[c] > 0.0
+            && ca.body_mean_after[c].is_finite();
+        c += 1;
+    }
+    if !car_ok {
+        return Err("sss rgb car whole-body audit");
+    }
+    n += 1;
+    // Welcome weight is registered exactly 0: resolve is
+    // an exact copy (no invented SSS on the cube), while
+    // the gather itself still audits clean at weight 1
+    // (bound + constant), proving the kernel not the
+    // weight is what holds the silhouette.
+    let wgb = materialize(&welcome, frame)?;
+    let w_resolved = resolve_scene_rgb(
+        &wgb,
+        &samples,
+        thr,
+        welcome.sss_radius,
+        welcome.sss_channel,
+    )?;
+    let wa = audit_rgb(&wgb, &samples, thr, welcome.sss_radius, 1.0)?;
+    let mut w_ok = welcome.sss_channel == 0.0
+        && w_resolved == wgb.rgb
+        && wa.body_px > 0
+        && wa.nonbody_changed_px == 0;
+    let mut c2 = 0usize;
+    while c2 < 3 {
+        w_ok = w_ok
+            && wa.bound_violations[c2] == 0
+            && wa.const_max_err[c2] <= 1.0e-5
+            && wa.plain_bleed_max[c2] > 0.001;
+        c2 += 1;
+    }
+    if !w_ok {
+        return Err("sss rgb welcome zero-weight identity + audit");
+    }
+    n += 1;
+    // Radius order is load-bearing: swapping red/blue
+    // radii changes the gathered RGB at a silhouette body
+    // centre (per-channel footprint, not one lum kernel
+    // recoloured). Find the first body pixel whose disk
+    // reaches another object in the red channel.
+    let swapped = [car.sss_radius[2], car.sss_radius[1], car.sss_radius[0]];
+    let mut swap_diff = 0.0f32;
+    let mut py = 0u32;
+    while py < cgb.height && swap_diff == 0.0 {
+        let mut px = 0u32;
+        while px < cgb.width {
+            let at = (py * cgb.width + px) as usize;
+            if cgb.id[at] == GB_BODY {
+                let g = gather_rgb_at(
+                    &cgb, px, py, &samples, thr, car.sss_radius, false,
+                )?;
+                if g.cross_weight[0] > 0.0 {
+                    let s = gather_rgb_at(
+                        &cgb, px, py, &samples, thr, swapped, false,
+                    )?;
+                    swap_diff = (g.value[0] - s.value[0]).abs()
+                        + (g.value[2] - s.value[2]).abs();
+                    break;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    if !(swap_diff > 0.0) {
+        return Err("sss rgb radius order not load-bearing");
+    }
+    n += 1;
+    // Loud negatives: radius zero/negative/NaN, weight
+    // outside 0..=1 / NaN, bad threshold, centre outside
+    // frame. None may silently fall back.
+    let nan = 0.0f32 / 0.0f32;
+    if channel_scales([0.0, 0.3, 0.2]).is_ok()
+        || channel_scales([0.5, -0.3, 0.2]).is_ok()
+        || channel_scales([0.5, 0.3, nan]).is_ok()
+        || resolve_scene_rgb(&cgb, &samples, thr, car.sss_radius, -0.1)
+            .is_ok()
+        || resolve_scene_rgb(&cgb, &samples, thr, car.sss_radius, 1.1)
+            .is_ok()
+        || resolve_scene_rgb(&cgb, &samples, thr, car.sss_radius, nan)
+            .is_ok()
+        || audit_rgb(&cgb, &samples, -1.0, car.sss_radius, 0.5).is_ok()
+        || gather_rgb_at(
+            &cgb,
+            cgb.width,
+            0,
+            &samples,
+            thr,
+            car.sss_radius,
+            false,
+        )
+        .is_ok()
+    {
+        return Err("sss rgb negative probes not loud");
+    }
+    n += 1;
+    // GPU chain: SSS outputs = synthetic taps + lum
+    // field/constant probes + RGB field/constant probes
+    // (3 per probe centre), stage invocations/groups
+    // follow, GLSL carries the rgb arm, SPIR-V sane and
+    // deterministic.
+    let stages = gpu_stages();
+    let glsl = match gpu_glsl(4) {
+        Some(s) => s,
+        None => return Err("sss rgb glsl stage missing"),
+    };
+    let modules = gpu_modules();
+    if GPU_SSS_OUT
+        != GPU_SSS_TAPS + 8 * GPU_SSS_GBUFFER_PROBES
+        || stages[4].bindings != 5
+        || stages[4].invocations != GPU_SSS_OUT
+        || stages[4].groups != (GPU_SSS_OUT + 63) / 64
+        || !glsl.contains("sss_rgb")
+        || !spirv_sane(&modules[4])
+        || modules[4] != gpu_modules()[4]
+    {
+        return Err("sss rgb gpu chain");
+    }
+    n += 1;
+    Ok(n)
+}

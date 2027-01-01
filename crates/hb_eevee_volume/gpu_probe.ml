@@ -242,7 +242,7 @@ let () =
      && value "gpu_stage_scatter_groups" = 3600.
      && value "gpu_stage_integrate_groups" = 57.
      && value "gpu_stage_resolve_groups" = 900.
-     && value "gpu_stage_sss_gather_groups" = 10.
+     && value "gpu_stage_sss_gather_groups" = 34.
      && value "gpu_stage_bloom_groups" = 900.)
     "";
   (* PPM evidence audit: header/size + mean bytes vs the
@@ -371,7 +371,7 @@ let () =
      && fv "gpu_stage_scatter_groups" = 25680.
      && fv "gpu_stage_integrate_groups" = 402.
      && fv "gpu_stage_resolve_groups" = 6405.
-     && fv "gpu_stage_sss_gather_groups" = 10.
+     && fv "gpu_stage_sss_gather_groups" = 34.
      && fv "gpu_stage_bloom_groups" = 6405.)
     "";
   check "welcome full sentinel + occupancy vs CPU"
@@ -566,6 +566,58 @@ let () =
        (cv "cpu_gbuffer_plain_bleed_mean")
        (cv "cpu_gbuffer_const_max_err")
        (cv "gpu_gbuffer_field_max_diff"));
+  (* RGB SSS convolve at full frame: per-channel plain
+     bleed real, bound zero, constant RGB conserved,
+     GPU RGB probes match CPU; welcome weight 0 identity
+     (body unchanged), car weight 0.65 changes body only. *)
+  check "welcome full sss rgb convolve identity + gpu twin"
+    (fv "sss_rgb_body_px" > 0.
+     && fv "sss_rgb_silhouette_body_px" > 0.
+     && fv "cpu_sss_rgb_plain_bleed_max_r" > 0.
+     && fv "cpu_sss_rgb_plain_bleed_max_g" > 0.
+     && fv "cpu_sss_rgb_plain_bleed_max_b" > 0.
+     && fv "cpu_sss_rgb_bound_violations" = 0.
+     && fv "cpu_sss_rgb_const_max_err_r" <= 1e-5
+     && fv "cpu_sss_rgb_const_max_err_g" <= 1e-5
+     && fv "cpu_sss_rgb_const_max_err_b" <= 1e-5
+     && fv "sss_rgb_body_changed_px" = 0.
+     && fv "sss_rgb_nonbody_changed_px" = 0.
+     && fv "gpu_sss_rgb_field_max_diff_r" <= 1e-4
+     && fv "gpu_sss_rgb_field_max_diff_g" <= 1e-4
+     && fv "gpu_sss_rgb_field_max_diff_b" <= 1e-4
+     && fv "gpu_sss_rgb_const_err_max_r" <= 1e-5)
+    (Printf.sprintf
+       "body %.0f bleed rgb %.6f/%.6f/%.6f gpu diff %.8f/%.8f/%.8f"
+       (fv "sss_rgb_body_px")
+       (fv "cpu_sss_rgb_plain_bleed_max_r")
+       (fv "cpu_sss_rgb_plain_bleed_max_g")
+       (fv "cpu_sss_rgb_plain_bleed_max_b")
+       (fv "gpu_sss_rgb_field_max_diff_r")
+       (fv "gpu_sss_rgb_field_max_diff_g")
+       (fv "gpu_sss_rgb_field_max_diff_b"));
+  check "car full sss rgb convolve body-only + gpu twin"
+    (cv "sss_rgb_body_px" > 0.
+     && cv "sss_rgb_silhouette_body_px" > 0.
+     && cv "cpu_sss_rgb_plain_bleed_max_r" > 0.
+     && cv "cpu_sss_rgb_plain_bleed_max_g" > 0.
+     && cv "cpu_sss_rgb_plain_bleed_max_b" > 0.
+     && cv "cpu_sss_rgb_bound_violations" = 0.
+     && cv "cpu_sss_rgb_const_max_err_r" <= 1e-5
+     && cv "sss_rgb_body_changed_px" > 0.
+     && cv "sss_rgb_nonbody_changed_px" = 0.
+     && cv "cpu_sss_rgb_max_delta_r" > 0.
+     && cv "gpu_sss_rgb_field_max_diff_r" <= 1e-4
+     && cv "gpu_sss_rgb_field_max_diff_g" <= 1e-4
+     && cv "gpu_sss_rgb_field_max_diff_b" <= 1e-4
+     && cv "gpu_sss_rgb_const_max_diff_r" <= 1e-5
+     && cv "gpu_sss_rgb_const_err_max_b" <= 1e-5)
+    (Printf.sprintf
+       "body %.0f changed %.0f bleed r %.6f mean r %.8f->%.8f gpu diff %.8f"
+       (cv "sss_rgb_body_px") (cv "sss_rgb_body_changed_px")
+       (cv "cpu_sss_rgb_plain_bleed_max_r")
+       (cv "cpu_sss_rgb_body_mean_before_r")
+       (cv "cpu_sss_rgb_body_mean_after_r")
+       (cv "gpu_sss_rgb_field_max_diff_r"));
   (* Light-probe SH chain: welcome mode 3 with nonzero
      L1+L2 payload in the 2152-float params; car mode 0
      with exactly-zero L1+L2 (ambient 0 upstream). *)
