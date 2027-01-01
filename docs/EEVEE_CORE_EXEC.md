@@ -1031,6 +1031,85 @@ halo/dark 回退，car 反射 zone/core/halo；
 eevee 帧只落 build/，不进 preview/台账，bob
 traced 唯一验收。
 
+## bloom PSF 尾指数 + 半径/标定再分配（线1，2027-01-01）
+
+诊断先行（同树基线逐数复现 47be69d：welcome mean
+(72.2,68.9,62.7) vs bob traced (70.4,71.4,60.1)、
+bright 11.84/core 5.66/halo 6.47/dark 28.74 vs
+14.95/4.69/6.19/28.29）：4x4 网格+色类诊断——teal
+类（占帧 34.2%）delta G -14.7、类内 bright 26.8%
+vs bob 34.4%，顶行 bright 宽 eevee x120-239 vs bob
+x118-333（左缘齐、右尾缺）；core 过冲仍在左地板
+r2c0/r3c0 6.5/5.2% vs bob 0；右上 r0c3 delta
++13.0/+24.9/+34.4 全通道过剩（warm softbox 投影
+u~1.17 在帧外、glow 中心被 clamp 到 0.92 在帧内
+造峰），但右中 r2c3 dark 已靠该假峰补偿 env/地板
+右部缺光（见否决 A/B）。bloom redistribute_scale
+顶 cap 2.000，投递能量被截。
+
+机制（真分布、非全局曝光，Eevee GPL 一行不抄）：
+(1) bloom glare PSF 尾指数 `BLOOM_PSF_TAIL`
+1.0->1.12（`compose_bloom::bloom_level_weights`
+annulus 能量闭式 ((lo²+core²)^(1-p)-
+(hi²+core²)^(1-p))/(2(p-1))，p=1 回到 ln 形，
+权重和恒 1、总冲量能量守恒）：纯 1/r² 尾把面板
+围边能量过多落进 halo 带，traced 围边是近面板
+集中的体积 in-scatter 云；(2) welcome bloom
+radius 28->34 + scale 1.7->2.0（尾陡化把能量移
+入源衰减近场、投递量下降，scale 恢复投递，
+radius 扩围边 reach）；(3) rect specular scale
+0.40->0.32（粗糙度门控不变，地板条纹再压，
+bright/G 成本由 (1)(2) 买回）。另落 off-frame
+glow 中心负向探针自测（帧外源只落 falloff、
+不造帧内峰），caller clamp 保留为 env/地板
+右部缺光的已登记补偿（否决 A/B 实测）。
+
+factorial 否决登记（welcome 854x480，筛选格
+4 samples、定版 8 samples 复核，勿重试）：A 去
+glow 中心 clamp mean (68.6,65.9,60.1) bright
+11.84/dark 31.93/G 缺口 -5.5（右部 env/地板
+缺光暴露）；B A+fog 0.11 bright 12.00/halo
+6.93/dark 31.37/G -4.6；C bloom radius 40
+bright 12.96/G -0.2 但 halo 8.58/MAE 全退；
+D radius34+rect0.32（尾 1.0）bright 12.33/core
+5.60/G -1.6 但 halo 7.38；E 尾 1.25+scale1.7
+MAE 三通道全降、core 5.15/halo 6.00 但 bright
+10.75/G -4.6（近场被源衰减吃）；F 尾1.25+
+scale2.2 bright 11.39/core 5.50/halo 6.30/G
+-3.4；G 尾1.25+scale2.6 bright 11.83/core
+5.83；I 尾1.18+scale2.1 bright 11.74/G -2.7/
+halo 6.63；J 定版+fog radius 0.26 bright
+12.10/G -0.6 但 halo 7.28/dark 26.88 过冲；
+K fog radius 0.24 bright 12.06/halo 7.09/dark
+27.66。
+
+真编译真跑全 probe（SwiftShader 软件 Vulkan 非
+真 GPU，854x480，8 samples，selftest core
+216->218：PSF 陡尾近场份额/权重和/尾单调、
+off-frame glow falloff 负向探针；compose 八线
+selftest 全绿，GPU/CPU exact 100% max_byte_diff
+1，bloom/reflect 双 present 未削）：welcome
+mean (72.2,68.9,62.7)->(72.4,69.2,63.0) vs bob
+(70.4,71.4,60.1)，G 缺口 -2.5->-2.2、bright
+11.84%->12.00%（14.95）、core 5.66%->5.62%
+（4.69）、dark 28.74%->28.48%（28.29）向 bob，
+halo 6.47%->6.93%（6.19）回退如实登记；MAE
+(29.26,28.74,29.40)->(29.04,28.29,29.06) 三
+通道全降，zone lum 41.6->41.2（bob 40.0）。
+car（仅 PSF 尾共享，rect/bloom 标定未动）mean
+(62.7,47.0,38.1)->(61.9,46.6,37.8) vs bob
+(63.6,50.8,40.3)，bright 12.87->12.90/core
+1.81->2.09/halo 4.84->4.65/dark 59.30->60.48
+（bob 15.81/2.63/7.91/62.21），MAE 三通道全降；
+坏 ICD exit3 loud BLOCKED 不产帧。残余：
+welcome bright 仍 -2.95（面板位置偏移+围边
+辉光面积，LTC/真 GGX/envAtlas blocked）、core
+仍 +0.93（地板条纹积分量级）、G 缺口 -2.2、
+halo 回退 +0.46、右部 env/地板缺光靠 glow
+clamp 补偿（真 env 背景/地板反射未闭），car
+反射 zone/core/halo；eevee 帧只落 build/，
+不进 preview/台账，bob traced 唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
