@@ -652,28 +652,31 @@ let () =
          (gv "gpu_welcome_frame_bright_frac")
          (gv "gpu_welcome_pre_bloom_dark_frac")
          (gv "gpu_welcome_frame_dark_frac"));
-    (* Bright-core before/after (bright_core.rt):
-       same GPU chain at baseline vs calibrated
-       source params. Calibrated bright/shoulder
-       above baseline, mean within 0.02 of baseline
-       (no mean blow-up), dark not collapsed
-       (at/above baseline), saturated core not
-       grown, max_lum saturated both arms, bloom
-       added mean down (strength trim) and GPU
-       added mean matches CPU on the calibrated
-       arm (checked above). *)
+    (* Core-overshoot before/after (bright_core.rt):
+       same GPU chain at previous shipped vs
+       calibrated source params. Saturated core
+       pressed down materially (specular soft
+       knee), shoulder + mid band up, bright up,
+       mean held within 0.01 of the before arm
+       (no global exposure move), dark not
+       collapsed, max_lum saturated both arms,
+       bloom added mean down (capped streak
+       source), GPU distribution matches the CPU
+       mirror on the calibrated arm. *)
     check "bright core gpu before/after"
       (gv "gpu_welcome_frame_bright_frac"
-       > gv "gpu_base_frame_bright_frac" +. 0.02
+       > gv "gpu_base_frame_bright_frac" +. 0.01
        && gv "gpu_welcome_frame_shoulder_frac"
-          > gv "gpu_base_frame_shoulder_frac" +. 0.02
+          > gv "gpu_base_frame_shoulder_frac" +. 0.01
+       && gv "gpu_welcome_frame_mid_frac"
+          > gv "gpu_base_frame_mid_frac" +. 0.02
        && abs_float (gv "gpu_welcome_frame_mean_lum"
                      -. gv "gpu_base_frame_mean_lum")
-          <= 0.02
+          <= 0.01
        && gv "gpu_welcome_frame_dark_frac"
           >= gv "gpu_base_frame_dark_frac" -. 0.005
        && gv "gpu_welcome_frame_core_frac"
-          <= gv "gpu_base_frame_core_frac" +. 0.005
+          < gv "gpu_base_frame_core_frac" -. 0.02
        && gv "gpu_welcome_frame_max_lum" > 0.99
        && gv "gpu_base_frame_max_lum" > 0.99
        && gv "gpu_bloom_added_mean_lum"
@@ -683,9 +686,15 @@ let () =
           <= 0.01
        && abs_float (gv "gpu_welcome_frame_shoulder_frac"
                      -. gv "cpu_lightbuf_composite_shoulder_frac")
+          <= 0.01
+       && abs_float (gv "gpu_welcome_frame_mid_frac"
+                     -. gv "cpu_lightbuf_composite_mid_frac")
+          <= 0.01
+       && abs_float (gv "gpu_welcome_frame_core_frac"
+                     -. gv "cpu_lightbuf_composite_core_frac")
           <= 0.01)
       (Printf.sprintf
-         "mean %.4f->%.4f bright %.4f->%.4f dark %.4f->%.4f shoulder %.4f->%.4f core %.4f->%.4f max %.4f->%.4f added %.4f->%.4f cpu_bright %.4f cpu_shoulder %.4f src_px %.0f src_max %.4f"
+         "mean %.4f->%.4f bright %.4f->%.4f dark %.4f->%.4f shoulder %.4f->%.4f mid %.4f->%.4f core %.4f->%.4f max %.4f->%.4f added %.4f->%.4f cpu_bright %.4f cpu_shoulder %.4f src_px %.0f src_max %.4f"
          (gv "gpu_base_frame_mean_lum")
          (gv "gpu_welcome_frame_mean_lum")
          (gv "gpu_base_frame_bright_frac")
@@ -694,6 +703,8 @@ let () =
          (gv "gpu_welcome_frame_dark_frac")
          (gv "gpu_base_frame_shoulder_frac")
          (gv "gpu_welcome_frame_shoulder_frac")
+         (gv "gpu_base_frame_mid_frac")
+         (gv "gpu_welcome_frame_mid_frac")
          (gv "gpu_base_frame_core_frac")
          (gv "gpu_welcome_frame_core_frac")
          (gv "gpu_base_frame_max_lum")
@@ -740,6 +751,7 @@ let () =
     let zone_stats ppm hlen =
       let n = 854 * 480 in
       let sum = ref 0. and bright = ref 0 and dark = ref 0 in
+      let shoulder = ref 0 and mid = ref 0 and core = ref 0 in
       let quad = Array.make 4 0. in
       let bottom = ref 0. and bottom_dark = ref 0 in
       for i = 0 to n - 1 do
@@ -751,7 +763,12 @@ let () =
                 /. 255. in
         let y = 0.2126 *. r +. 0.7152 *. g +. 0.0722 *. b in
         sum := !sum +. y;
-        if y > 0.5 then incr bright;
+        if y > 0.5 then begin
+          incr bright;
+          if y <= 0.7 then incr shoulder
+          else if y <= 0.9 then incr mid
+          else incr core
+        end;
         if y < 0.08 then incr dark;
         let x = i mod 854 and yy = i / 854 in
         let q = (if yy >= 240 then 2 else 0)
@@ -765,11 +782,15 @@ let () =
       let nf = float_of_int n in
       (!sum /. nf, float_of_int !bright /. nf,
        float_of_int !dark /. nf,
+       float_of_int !shoulder /. nf,
+       float_of_int !mid /. nf,
+       float_of_int !core /. nf,
        Array.map (fun v -> v /. (nf /. 4.)) quad,
        !bottom /. (nf /. 4.),
        float_of_int !bottom_dark /. (nf /. 4.))
     in
-    let (emean, ebright, edark, equad, ebottom, ebdark) =
+    let (emean, ebright, edark, eshoulder, emid, ecore,
+         equad, ebottom, ebdark) =
       zone_stats welcome_ppm welcome_hlen in
     check "welcome ppm lum matches gpu stats"
       (abs_float (emean -. gv "gpu_welcome_frame_mean_lum")
@@ -793,14 +814,15 @@ let () =
       (Printf.sprintf "exit %d" decode_code);
     if decode_code = 0 then begin
       let (bob_ppm, bob_hlen) = check_ppm bob_ppm_path 854 480 in
-      let (bmean, bbright, bdark, bquad, bbottom, bbdark) =
+      let (bmean, bbright, bdark, bshoulder, bmid, bcore,
+           bquad, bbottom, bbdark) =
         zone_stats bob_ppm bob_hlen in
       Printf.printf
-        "bob_welcome_mean=%.4f bob_welcome_bright=%.4f bob_welcome_dark=%.4f\n%!"
-        bmean bbright bdark;
+        "bob_welcome_mean=%.4f bob_welcome_bright=%.4f bob_welcome_dark=%.4f bob_welcome_shoulder=%.4f bob_welcome_mid=%.4f bob_welcome_core=%.4f\n%!"
+        bmean bbright bdark bshoulder bmid bcore;
       Printf.printf
-        "eevee_welcome_mean=%.4f eevee_welcome_bright=%.4f eevee_welcome_dark=%.4f\n%!"
-        emean ebright edark;
+        "eevee_welcome_mean=%.4f eevee_welcome_bright=%.4f eevee_welcome_dark=%.4f eevee_welcome_shoulder=%.4f eevee_welcome_mid=%.4f eevee_welcome_core=%.4f\n%!"
+        emean ebright edark eshoulder emid ecore;
       Printf.printf
         "welcome_quad_eevee=%.4f,%.4f,%.4f,%.4f welcome_quad_bob=%.4f,%.4f,%.4f,%.4f\n%!"
         equad.(0) equad.(1) equad.(2) equad.(3)
@@ -812,11 +834,16 @@ let () =
         (abs_float (emean -. bmean) <= 0.15 *. bmean)
         (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
            emean bmean (emean /. bmean));
-      check "bright/dark gap registered (planar/env blocked)"
-        (ebright < bbright && edark > 0.05 && edark < bdark)
+      check "distribution vs bob (dark gap residual registered)"
+        (abs_float (ebright -. bbright) <= 0.02
+         && abs_float (eshoulder -. bshoulder) <= 0.02
+         && abs_float (emid -. bmid) <= 0.02
+         && abs_float (ecore -. bcore) <= 0.015
+         && edark > 0.05 && edark < bdark)
         (Printf.sprintf
-           "bright eevee %.4f bob %.4f dark eevee %.4f bob %.4f"
-           ebright bbright edark bdark)
+           "bright %.4f/%.4f shoulder %.4f/%.4f mid %.4f/%.4f core %.4f/%.4f dark %.4f/%.4f"
+           ebright bbright eshoulder bshoulder emid bmid
+           ecore bcore edark bdark)
     end
   end;
   (* House rules inside the crate *)
