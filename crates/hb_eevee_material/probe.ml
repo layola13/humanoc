@@ -319,6 +319,7 @@ let () =
       "src/bright_core.rt"; "src/hdr_gpu.rt";
       "src/overshoot.rt"; "src/welcome.rt";
       "src/gradient.rt"; "src/transmission.rt";
+      "src/backdrop.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

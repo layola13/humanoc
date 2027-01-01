@@ -287,6 +287,36 @@ let () =
        (value "transmission_btdf_mean_lum")
        (value "transmission_rough_btdf_peak_lum")
        (value "transmission_rough_btdf_mean_lum"));
+  check "env rough blur: sigma exact, std frosts, mean kept"
+    (abs_float (value "transmission_env_sigma_transmitted"
+                -. 0.003) < 0.000001
+     && abs_float (value "transmission_env_sigma_reflected"
+                   -. 0.006) < 0.000001
+     && abs_float (value "transmission_rough_env_sigma_transmitted"
+                   -. 0.027) < 0.000001
+     && abs_float (value "transmission_rough_env_sigma_reflected"
+                   -. 0.054) < 0.000001
+     && value "transmission_rough_transmitted_lum_std"
+        < value "transmission_transmitted_lum_std"
+     && value "transmission_rough_reflected_lum_std"
+        < value "transmission_reflected_lum_std"
+     && value "transmission_rough_transmitted_mean_lum"
+        > 0.85 *. value "transmission_transmitted_mean_lum"
+     && value "transmission_rough_transmitted_mean_lum"
+        < 1.15 *. value "transmission_transmitted_mean_lum")
+    (Printf.sprintf
+       "sigma t %.4f->%.4f r %.4f->%.4f trans std %.4f->%.4f \
+        refl std %.4f->%.4f trans mean %.4f->%.4f"
+       (value "transmission_env_sigma_transmitted")
+       (value "transmission_rough_env_sigma_transmitted")
+       (value "transmission_env_sigma_reflected")
+       (value "transmission_rough_env_sigma_reflected")
+       (value "transmission_transmitted_lum_std")
+       (value "transmission_rough_transmitted_lum_std")
+       (value "transmission_reflected_lum_std")
+       (value "transmission_rough_reflected_lum_std")
+       (value "transmission_transmitted_mean_lum")
+       (value "transmission_rough_transmitted_mean_lum"));
   check "refraction quantified: bend + transmitted diff"
     (value "transmission_glass_pixels" > 100000.
      && value "transmission_mean_offset_px" > 5.
@@ -365,7 +395,8 @@ let () =
        let n = count_lines ("crates/hb_eevee_material/" ^ f) in
        check ("<=1000 lines " ^ f) (n <= 1000)
          (Printf.sprintf "%d" n))
-    [ "src/transmission.rt"; "src/transmission_main.rt";
+    [ "src/transmission.rt"; "src/backdrop.rt";
+      "src/transmission_main.rt";
       "src/gradient_gpu.rt"; "src/lib.rt";
       "transmission_probe.ml" ];
   if !failures > 0 then begin

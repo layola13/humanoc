@@ -703,9 +703,8 @@ welcome 五比值 gpu_probe 复跑不变）。
 
 - thin glass / BSSRDF Burley 闭包仍 blocked；
   体积衰减（attenuation/物理厚度）、多层折射
-  未做。backdrop 环境采样本身仍未按粗糙度
-  模糊（扩散只在方向背光 BTDF 瓣上，环境
-  透射模糊需 mip/预滤波，属 probe 面）。
+  未做。backdrop 环境采样粗糙模糊已真执行
+  （见下节 env-sample rough blur）。
 - Fresnel 为 Schlick 近似（非精确 Fresnel，
   TIR 区以近似计）；近 delta 粗糙度透射反照率
   固定网格欠读（0.05 积分 0.167 是求积欠采样
@@ -713,3 +712,78 @@ welcome 五比值 gpu_probe 复跑不变）。
 - canopy 合成椭球、thickness 命名标度、
   envAtlas/area LTC 仍 blocked（probe/light
   线面）；真显卡未验（SwiftShader 软件 Vulkan）。
+
+## env-sample rough blur 真执行（854×480 SwiftShader）
+
+攻掉 blocked 一项：backdrop 环境采样按粗糙度模糊。
+此前 roughness 只进正面高光与 BTDF 背光瓣，透射/
+反射 backdrop 采样恒锐利——rough 玻璃后的棋盘/
+灯条仍是针尖锐利，与磨砂玻璃不符。bob traced 仍
+唯一验收；帧只进 `build/`，不进 preview/台账。
+bloom/reflect 未动（本节未改其文件，welcome CPU
+检查随 probe 全绿）。
+
+- 新模块 `backdrop.rt`（179 行，自 transmission
+  按语义拆分保 1000 行上限，transmission 再导出
+  公开名、API 不变）：texels/线性采样器移入，
+  新增 `env_blur_sigma(roughness, scale) =
+  saturate(roughness) × scale`（感知粗糙度即方向
+  扩散 sigma，实时预滤波链的线性 roughness→lod
+  映射；透射 scale=thickness、反射
+  scale=REFLECT_SCALE，UV 各向同性与既有折射
+  偏移模型一致）与 `sample_backdrop_rough`：
+  确定性 5×5 二项式 gather（权重 [1,4,6,4,1]/16
+  可分离、和恰 1、单轴方差恰 sigma²，先 sRGB
+  解码再线性域加权，如预滤波 mip）。硬件 mip
+  链**不冒充**：上传面单级（gradient_gpu/hb_gpu
+  不在本线范围），gather 即真执行的预滤波。
+  sigma≤0（roughness 0/负）恰退化锐利采样
+  bit-exact，roughness>1 饱和。
+- 接通：`shade_pixel` 透射/反射两处环境采样与
+  GLSL 镜像（`binomial5`/`sample_backdrop_rough`
+  同公式同 tap 序 ky 外 kx 内）全走 rough 版；
+  canopy 外背景不经材质、保持锐利。car 真值
+  roughness 0.05 → sigma_t 0.003 UV（帧面约
+  2.6px，玻璃后灯条轻微软化）、sigma_r 0.006；
+  rough 配置 0.45 → 0.027/0.054。
+
+### 量化（2027-01-01 本机 SwiftShader 软件 Vulkan）
+
+- readback vs CPU 逐像素（409920px/配置，854×480）：
+  car mean 0.3685B、opaque 0.3672B、ior-one
+  0.3675B、rough 0.3678B、car 重跑 0.3685B，
+  max 全 1B、bad 0；重跑字节一致；三负向探针
+  readback 均与 car 不同；坏 ICD BLOCKED exit 3、
+  无帧。fragment SPIR-V 4116→4606 词，uniform
+  不变 96B/6 member。产物
+  `build/eevee-material-transmission-{car,opaque,ior-one,rough}.ppm`
+  （各 1229775B，不进仓）。
+- 磨砂量化（canopy 内，CPU 统计、probe 驱动门）：
+  sigma_t 0.0030→0.0270、sigma_r 0.0060→0.0540
+  （car→rough，精确值门）；透射亮度 std
+  **0.1050→0.0611**（−42%）、反射亮度 std
+  **0.2761→0.1231**（−55%）——对比度真磨掉；
+  透射均亮 0.1176→0.1238（+5.3%，能量守恒
+  非压暗，门 0.85–1.15 倍）。BTDF 瓣不变
+  （峰 195.13→0.1269、均值 0.002133→0.002192），
+  canopy 内均亮 0.1371（car，含轻微模糊的
+  透射/反射）、折射 offset mean 12.54px 不变。
+- crate selftest 88→89（env blur sigma/权重和/
+  sigma0 恒等/饱和/std 降 mean 守 +1）；CPU
+  probe / transmission_probe 全绿（含 backdrop.rt
+  行数门 179、transmission.rt 899）。
+
+### 残余（loud 登记，不假修）
+
+- thin glass / BSSRDF Burley 闭包仍 blocked；
+  体积衰减、多层折射未做（下一候选 thin
+  transmission）。
+- gather 是固定 5×5 核：sigma 大时（roughness
+  →1、反射 sigma 0.12 UV）核截断在 ±2sigma，
+  非真 mip 链的无限支撑；envAtlas 真 IBL
+  （probe 线）接入后应换预滤波 atlas 采样，
+  本核只对 backdrop env proxy 成立，不冒充
+  envAtlas 粗糙 IBL。
+- canopy 合成椭球、thickness 命名标度、area
+  LTC 仍 blocked；真显卡未验（SwiftShader
+  软件 Vulkan，非真 GPU）。

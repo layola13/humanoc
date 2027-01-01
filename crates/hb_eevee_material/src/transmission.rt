@@ -22,8 +22,18 @@
 // closure to it), so roughness truly spreads the
 // transmitted lobe instead of only sharpening the
 // front highlight -- the rough-glass config in
-// the probe is that evidence. NOT volumetric
-// attenuation, NOT multi-layer refraction, NOT
+// the probe is that evidence. The environment
+// samples themselves are roughness-blurred too
+// (sample_backdrop_rough: deterministic 5x5
+// binomial gather in linear space, sigma =
+// roughness x sample-plane distance scale, so
+// rough glass truly frosts the transmitted and
+// reflected backdrop instead of only spreading
+// the directional lobe; a hardware mip chain is
+// NOT claimed -- the upload face is single-level,
+// the gather is the executed prefilter). NOT
+// volumetric attenuation, NOT multi-layer
+// refraction, NOT
 // thin glass/BSSRDF -- those stay loud blocked.
 //
 // Base colour: the Khronos original states no
@@ -51,13 +61,18 @@ use crate::bxdf::{
     dot, f0_from_ior, fresnel_schlick, ggx_brdf,
     ggx_btdf, normalize, saturate, Rgb, Vec3,
 };
+use crate::backdrop::{
+    backdrop_bytes, binomial5, env_blur_sigma,
+    sample_backdrop_linear, sample_backdrop_rough,
+};
 use crate::error::{expect, EeveeMaterialResult};
-use crate::gradient::srgb_to_linear;
+
+pub use crate::backdrop::{
+    backdrop_texels_rgba, BACKDROP_HEIGHT, BACKDROP_WIDTH,
+};
 
 pub const FRAME_WIDTH: u32 = 854;
 pub const FRAME_HEIGHT: u32 = 480;
-pub const BACKDROP_WIDTH: u32 = 512;
-pub const BACKDROP_HEIGHT: u32 = 288;
 /// Canopy ellipse in UV: centre + radii. Synthetic
 /// canopy silhouette for the material face; scene
 /// geometry / Extract consumption is the composite
@@ -123,9 +138,9 @@ pub fn car_glass_ior_one() -> GlassParams {
 /// Rough-glass variant: same stated transmission/
 /// IOR, roughness 0.45. The BTDF back-light lobe
 /// must spread (peak down, canopy mean up vs the
-/// smooth needle); the screen-space sample alone
-/// could not show this (roughness never touched
-/// the transmitted term before the BTDF landed).
+/// smooth needle) and the env samples must frost
+/// (transmitted/reflected backdrop contrast std
+/// down, mean kept) via sample_backdrop_rough.
 pub fn car_glass_rough() -> GlassParams {
     let mut p = car_glass();
     p.roughness = 0.45;
@@ -153,108 +168,6 @@ pub fn btdf_back_term(params: &GlassParams, n: Vec3) -> Rgb {
         f[1] * BACK_LIGHT_COLOR[1] * w,
         f[2] * BACK_LIGHT_COLOR[2] * w,
     ]
-}
-
-// ---- backdrop texels (regenerated, sRGB bytes) ----
-
-fn lerp_byte(a: f32, b: f32, t: f32) -> u8 {
-    (a + (b - a) * t + 0.5) as u8
-}
-
-fn backdrop_bytes(col: u32, row: u32) -> [u8; 3] {
-    let u = (col as f32 + 0.5) / BACKDROP_WIDTH as f32;
-    let v = (row as f32 + 0.5) / BACKDROP_HEIGHT as f32;
-    // Wall gradient down to the horizon, checker
-    // floor below it.
-    let mut rgb = if v < 0.62 {
-        let t = v / 0.62;
-        [
-            lerp_byte(38.0, 96.0, t),
-            lerp_byte(48.0, 110.0, t),
-            lerp_byte(64.0, 128.0, t),
-        ]
-    } else {
-        let cx = (u * 16.0).floor() as i32;
-        let cy = ((v - 0.62) * 24.0).floor() as i32;
-        if (cx + cy) % 2 == 0 {
-            [52, 58, 66]
-        } else {
-            [82, 90, 100]
-        }
-    };
-    // Softbox strips + warm strip + horizontal light
-    // bar: high-contrast features whose displacement
-    // inside the canopy is the refraction evidence.
-    if v < 0.62
-        && ((u > 0.08 && u < 0.14)
-            || (u > 0.86 && u < 0.92))
-    {
-        rgb = [240, 244, 248];
-    }
-    if v < 0.62 && u > 0.30 && u < 0.325 {
-        rgb = [255, 214, 170];
-    }
-    if v > 0.16 && v < 0.20 {
-        rgb = [205, 225, 238];
-    }
-    rgb
-}
-
-/// Regenerated RGBA8 backdrop texels, row-major,
-/// row 0 = top, alpha 255. Uploaded verbatim.
-pub fn backdrop_texels_rgba() -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut row = 0u32;
-    while row < BACKDROP_HEIGHT {
-        let mut col = 0u32;
-        while col < BACKDROP_WIDTH {
-            let rgb = backdrop_bytes(col, row);
-            out.push(rgb[0]);
-            out.push(rgb[1]);
-            out.push(rgb[2]);
-            out.push(255);
-            col += 1;
-        }
-        row += 1;
-    }
-    out
-}
-
-fn texel_srgb(col: i32, row: i32) -> Rgb {
-    let rgb = backdrop_bytes(
-        col.clamp(0, BACKDROP_WIDTH as i32 - 1) as u32,
-        row.clamp(0, BACKDROP_HEIGHT as i32 - 1) as u32,
-    );
-    [
-        rgb[0] as f32 / 255.0,
-        rgb[1] as f32 / 255.0,
-        rgb[2] as f32 / 255.0,
-    ]
-}
-
-/// Analytic Vulkan linear-filter sample of the
-/// backdrop (texel centres, clamp-to-edge), sRGB
-/// decoded to linear exactly as the fragment does.
-pub fn sample_backdrop_linear(u: f32, v: f32) -> Rgb {
-    let x = u.clamp(0.0, 1.0) * BACKDROP_WIDTH as f32 - 0.5;
-    let y = v.clamp(0.0, 1.0) * BACKDROP_HEIGHT as f32 - 0.5;
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
-    let a = texel_srgb(x0, y0);
-    let b = texel_srgb(x0 + 1, y0);
-    let c = texel_srgb(x0, y0 + 1);
-    let d = texel_srgb(x0 + 1, y0 + 1);
-    let mut srgb = [0.0f32; 3];
-    let mut i = 0usize;
-    while i < 3 {
-        let top = a[i] + (b[i] - a[i]) * fx;
-        let bottom = c[i] + (d[i] - c[i]) * fx;
-        srgb[i] = top + (bottom - top) * fy;
-        i += 1;
-    }
-    srgb_to_linear(srgb)
 }
 
 // ---- refraction core (Snell, published) ----
@@ -330,20 +243,27 @@ pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
     let cos_v = saturate(dot(n, view));
     let f0 = f0_from_ior(params.ior);
     let fres = fresnel_schlick(cos_v, [f0, f0, f0])[0];
-    // Transmitted: true sample at the bent UV.
+    // Transmitted: true sample at the bent UV,
+    // roughness-blurred over the thickness plane.
     let tuv = refracted_uv(params, u, v, n);
-    let transmitted = sample_backdrop_linear(tuv[0], tuv[1]);
+    let transmitted = sample_backdrop_rough(
+        tuv[0],
+        tuv[1],
+        env_blur_sigma(params.roughness, params.thickness),
+    );
     // Reflected: sample along the reflected direction
     // (backdrop as env proxy; envAtlas IBL proper is
-    // still blocked in lib.rt, not claimed here).
+    // still blocked in lib.rt, not claimed here),
+    // blurred over the env proxy distance.
     let r = [
         2.0 * cos_v * n[0],
         2.0 * cos_v * n[1],
         2.0 * cos_v * n[2] - 1.0,
     ];
-    let reflected = sample_backdrop_linear(
+    let reflected = sample_backdrop_rough(
         u + r[0] * REFLECT_SCALE,
         v + r[1] * REFLECT_SCALE,
+        env_blur_sigma(params.roughness, REFLECT_SCALE),
     );
     let l = normalize(params.light_dir);
     let no_l = saturate(dot(n, l));
@@ -420,6 +340,16 @@ pub struct GlassStats {
     /// (spread energy at rough roughness).
     pub btdf_peak_lum: f32,
     pub btdf_mean_lum: f32,
+    /// Env-sample rough blur: sigmas (UV) and the
+    /// inside-canopy luminance mean/std of the
+    /// blurred transmitted / reflected samples.
+    /// Rough glass must drop std (contrast frosted)
+    /// while the mean stays (energy conserved).
+    pub env_sigma_transmitted: f32,
+    pub env_sigma_reflected: f32,
+    pub transmitted_mean_lum: f32,
+    pub transmitted_lum_std: f32,
+    pub reflected_lum_std: f32,
 }
 
 fn luminance(c: Rgb) -> f32 {
@@ -434,6 +364,14 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
     let mut inside_sum = 0.0f32;
     let mut btdf_sum = 0.0f32;
     let mut btdf_peak = 0.0f32;
+    let sigma_t =
+        env_blur_sigma(params.roughness, params.thickness);
+    let sigma_r =
+        env_blur_sigma(params.roughness, REFLECT_SCALE);
+    let mut trans_sum = 0.0f32;
+    let mut trans_sq = 0.0f32;
+    let mut refl_sum = 0.0f32;
+    let mut refl_sq = 0.0f32;
     let mut outside_sum = 0.0f32;
     let mut outside_n = 0usize;
     let mut y = 0u32;
@@ -454,11 +392,23 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
                         max_offset = off;
                     }
                     let direct = sample_backdrop_linear(u, v);
-                    let through =
-                        sample_backdrop_linear(tuv[0], tuv[1]);
+                    let through = sample_backdrop_rough(
+                        tuv[0], tuv[1], sigma_t,
+                    );
                     diff_sum += (luminance(through)
                         - luminance(direct))
                     .abs();
+                    let tl = luminance(through);
+                    trans_sum += tl;
+                    trans_sq += tl * tl;
+                    let cos_v = saturate(n[2]);
+                    let rl = luminance(sample_backdrop_rough(
+                        u + 2.0 * cos_v * n[0] * REFLECT_SCALE,
+                        v + 2.0 * cos_v * n[1] * REFLECT_SCALE,
+                        sigma_r,
+                    ));
+                    refl_sum += rl;
+                    refl_sq += rl * rl;
                     inside_sum +=
                         luminance(shade_pixel(params, u, v));
                     let bt = luminance(btdf_back_term(params, n));
@@ -478,6 +428,9 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
         y += 1;
     }
     let f0 = f0_from_ior(params.ior);
+    let gn = glass_pixels as f32;
+    let trans_mean = trans_sum / gn;
+    let refl_mean = refl_sum / gn;
     GlassStats {
         glass_pixels,
         mean_offset_px: offset_sum / glass_pixels as f32,
@@ -489,6 +442,17 @@ pub fn glass_stats(params: &GlassParams) -> GlassStats {
         outside_mean_lum: outside_sum / outside_n as f32,
         btdf_peak_lum: btdf_peak,
         btdf_mean_lum: btdf_sum / glass_pixels as f32,
+        env_sigma_transmitted: sigma_t,
+        env_sigma_reflected: sigma_r,
+        transmitted_mean_lum: trans_mean,
+        transmitted_lum_std: (trans_sq / gn
+            - trans_mean * trans_mean)
+            .max(0.0)
+            .sqrt(),
+        reflected_lum_std: (refl_sq / gn
+            - refl_mean * refl_mean)
+            .max(0.0)
+            .sqrt(),
     }
 }
 
@@ -530,6 +494,23 @@ vec3 sample_backdrop(vec2 uv) {\n\
     vec3 s = texture(backdrop_tex, uv).rgb;\n\
     return vec3(srgb_one(s.x), srgb_one(s.y),\n\
                 srgb_one(s.z));\n\
+}\n\
+float binomial5(float k) {\n\
+    float a = max(k, -k);\n\
+    return (6.0 - 1.5 * a - 0.5 * k * k) / 16.0;\n\
+}\n\
+vec3 sample_backdrop_rough(vec2 uv, float sigma) {\n\
+    if (sigma <= 0.0) { return sample_backdrop(uv); }\n\
+    vec3 acc = vec3(0.0);\n\
+    for (int ky = -2; ky <= 2; ky++) {\n\
+        float wy = binomial5(float(ky));\n\
+        for (int kx = -2; kx <= 2; kx++) {\n\
+            float w = wy * binomial5(float(kx));\n\
+            acc += sample_backdrop(uv\n\
+                + vec2(float(kx), float(ky)) * sigma) * w;\n\
+        }\n\
+    }\n\
+    return acc;\n\
 }\n\
 vec3 snell_refract(vec3 i, vec3 n, float eta) {\n\
     float cos_i = -dot(n, i);\n\
@@ -631,12 +612,13 @@ void main() {\n\
         vec3 bent = snell_refract(vec3(0.0, 0.0, -1.0), n,\n\
                                   1.0 / trans.glass.y);\n\
         vec2 tuv = uv + bent.xy * trans.glass.w;\n\
-        vec3 transmitted = sample_backdrop(tuv);\n\
+        vec3 transmitted = sample_backdrop_rough(tuv,\n\
+            sat(trans.glass.z) * trans.glass.w);\n\
         vec3 r = vec3(2.0 * cos_v * n.x,\n\
                       2.0 * cos_v * n.y,\n\
                       2.0 * cos_v * n.z - 1.0);\n\
-        vec3 reflected = sample_backdrop(\n\
-            uv + r.xy * 0.12);\n\
+        vec3 reflected = sample_backdrop_rough(\n\
+            uv + r.xy * 0.12, sat(trans.glass.z) * 0.12);\n\
         vec3 l = safe_normalize(trans.light_dir.xyz);\n\
         float no_l = sat(dot(n, l));\n\
         vec3 spec = ggx_spec(vec3(f0), trans.glass.z,\n\
@@ -852,8 +834,10 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
         contains(FRAGMENT_GLSL, "backdrop_tex")
             && contains(FRAGMENT_GLSL, "snell_refract")
             && contains(FRAGMENT_GLSL, "ggx_btdf")
+            && contains(FRAGMENT_GLSL, "sample_backdrop_rough")
+            && contains(FRAGMENT_GLSL, "binomial5")
             && contains(FRAGMENT_GLSL, "texture(backdrop_tex"),
-        "transmission glsl sampler + snell + btdf present",
+        "transmission glsl sampler + snell + btdf + rough blur",
     )?;
     passed += 1;
     // BTDF back-light lobe: rough glass spreads it
@@ -869,6 +853,46 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
                 == 0.0
             && render_cpu_rgba(&car_glass_rough()) != frame,
         "btdf lobe spreads with roughness, opaque none",
+    )?;
+    passed += 1;
+    // Env-sample rough blur: sigma mapping exact
+    // (car 0.05 x thickness/reflect scale, rough
+    // 0.45x), kernel weights sum to exactly 1,
+    // sigma 0 / negative roughness is the sharp
+    // sample bit-exact, and rough glass frosts the
+    // backdrop (transmitted + reflected luminance
+    // std down vs car) while the transmitted mean
+    // is preserved (energy conserved, not dimmed).
+    let wsum = binomial5(-2.0) + binomial5(-1.0)
+        + binomial5(0.0) + binomial5(1.0) + binomial5(2.0);
+    expect(
+        close(stats.env_sigma_transmitted, 0.003, 1e-7)
+            && close(stats.env_sigma_reflected, 0.006, 1e-7)
+            && close(
+                rough_stats.env_sigma_transmitted,
+                0.027,
+                1e-7,
+            )
+            && close(
+                rough_stats.env_sigma_reflected,
+                0.054,
+                1e-7,
+            )
+            && wsum == 1.0
+            && env_blur_sigma(-0.5, REFLECT_SCALE) == 0.0
+            && env_blur_sigma(2.0, REFLECT_SCALE)
+                == REFLECT_SCALE
+            && sample_backdrop_rough(0.31, 0.4, 0.0)
+                == sample_backdrop_linear(0.31, 0.4)
+            && rough_stats.transmitted_lum_std
+                < stats.transmitted_lum_std
+            && rough_stats.reflected_lum_std
+                < stats.reflected_lum_std
+            && rough_stats.transmitted_mean_lum
+                > 0.85 * stats.transmitted_mean_lum
+            && rough_stats.transmitted_mean_lum
+                < 1.15 * stats.transmitted_mean_lum,
+        "env rough blur sigma + frosts std, mean kept",
     )?;
     passed += 1;
     Ok(passed)

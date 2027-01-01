@@ -1,0 +1,179 @@
+// Backdrop environment texture + samplers (eevee
+// branch, material line): regenerated showroom
+// backdrop texels (formula, never a copied table
+// or file; this crate does no IO), the analytic
+// Vulkan linear-filter CPU sampler mirror, and
+// the roughness-blurred environment sample
+// (deterministic 5x5 binomial gather in linear
+// space; hardware mip chain NOT claimed -- the
+// upload face is single-level, the gather is the
+// executed prefilter). Split out of transmission
+// for the 1000-line cap; transmission re-exports
+// the public names so its API is unchanged. bob
+// traced remains sole acceptance; frames land in
+// build/ only. GPL: no Eevee code copied.
+
+use crate::bxdf::{saturate, Rgb};
+use crate::gradient::srgb_to_linear;
+
+pub const BACKDROP_WIDTH: u32 = 512;
+pub const BACKDROP_HEIGHT: u32 = 288;
+
+// ---- backdrop texels (regenerated, sRGB bytes) ----
+
+fn lerp_byte(a: f32, b: f32, t: f32) -> u8 {
+    (a + (b - a) * t + 0.5) as u8
+}
+
+pub fn backdrop_bytes(col: u32, row: u32) -> [u8; 3] {
+    let u = (col as f32 + 0.5) / BACKDROP_WIDTH as f32;
+    let v = (row as f32 + 0.5) / BACKDROP_HEIGHT as f32;
+    // Wall gradient down to the horizon, checker
+    // floor below it.
+    let mut rgb = if v < 0.62 {
+        let t = v / 0.62;
+        [
+            lerp_byte(38.0, 96.0, t),
+            lerp_byte(48.0, 110.0, t),
+            lerp_byte(64.0, 128.0, t),
+        ]
+    } else {
+        let cx = (u * 16.0).floor() as i32;
+        let cy = ((v - 0.62) * 24.0).floor() as i32;
+        if (cx + cy) % 2 == 0 {
+            [52, 58, 66]
+        } else {
+            [82, 90, 100]
+        }
+    };
+    // Softbox strips + warm strip + horizontal light
+    // bar: high-contrast features whose displacement
+    // inside the canopy is the refraction evidence.
+    if v < 0.62
+        && ((u > 0.08 && u < 0.14)
+            || (u > 0.86 && u < 0.92))
+    {
+        rgb = [240, 244, 248];
+    }
+    if v < 0.62 && u > 0.30 && u < 0.325 {
+        rgb = [255, 214, 170];
+    }
+    if v > 0.16 && v < 0.20 {
+        rgb = [205, 225, 238];
+    }
+    rgb
+}
+
+/// Regenerated RGBA8 backdrop texels, row-major,
+/// row 0 = top, alpha 255. Uploaded verbatim.
+pub fn backdrop_texels_rgba() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut row = 0u32;
+    while row < BACKDROP_HEIGHT {
+        let mut col = 0u32;
+        while col < BACKDROP_WIDTH {
+            let rgb = backdrop_bytes(col, row);
+            out.push(rgb[0]);
+            out.push(rgb[1]);
+            out.push(rgb[2]);
+            out.push(255);
+            col += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+fn texel_srgb(col: i32, row: i32) -> Rgb {
+    let rgb = backdrop_bytes(
+        col.clamp(0, BACKDROP_WIDTH as i32 - 1) as u32,
+        row.clamp(0, BACKDROP_HEIGHT as i32 - 1) as u32,
+    );
+    [
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+    ]
+}
+
+/// Analytic Vulkan linear-filter sample of the
+/// backdrop (texel centres, clamp-to-edge), sRGB
+/// decoded to linear exactly as the fragment does.
+pub fn sample_backdrop_linear(u: f32, v: f32) -> Rgb {
+    let x = u.clamp(0.0, 1.0) * BACKDROP_WIDTH as f32 - 0.5;
+    let y = v.clamp(0.0, 1.0) * BACKDROP_HEIGHT as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let a = texel_srgb(x0, y0);
+    let b = texel_srgb(x0 + 1, y0);
+    let c = texel_srgb(x0, y0 + 1);
+    let d = texel_srgb(x0 + 1, y0 + 1);
+    let mut srgb = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        srgb[i] = top + (bottom - top) * fy;
+        i += 1;
+    }
+    srgb_to_linear(srgb)
+}
+
+/// Roughness blur sigma (UV) for an environment
+/// sample whose plane sits `scale` UV per unit
+/// direction away: perceptual roughness is the
+/// direction-spread sigma (linear roughness->lod
+/// mapping realtime prefilter chains use), so the
+/// UV footprint is roughness x scale. Transmitted
+/// scale is the thickness, reflected scale is
+/// REFLECT_SCALE. Roughness 0 (or below) is
+/// exactly sharp; above 1 saturates.
+pub fn env_blur_sigma(roughness: f32, scale: f32) -> f32 {
+    saturate(roughness) * scale
+}
+
+/// 5-tap binomial weight [1,4,6,4,1]/16 at integer
+/// offset k in -2..2 (quadratic through the three
+/// distinct values, exact in f32; same formula in
+/// GLSL). Separable 5x5 product weights sum to
+/// exactly 1 and the per-axis variance is sigma^2
+/// for tap step sigma, so the gather is an
+/// energy-conserving Gaussian of that sigma.
+pub fn binomial5(k: f32) -> f32 {
+    (6.0 - 1.5 * k.abs() - 0.5 * k * k) / 16.0
+}
+
+/// Roughness-blurred backdrop sample: 5x5 binomial
+/// gather of sharp linear samples (decode first,
+/// weight in linear space, as a prefiltered mip
+/// would). Sigma <= 0 is the sharp sample exactly.
+/// UV-isotropic, matching the refraction offset
+/// model. CPU mirror of the GLSL gather, same tap
+/// order (ky outer, kx inner).
+pub fn sample_backdrop_rough(u: f32, v: f32, sigma: f32) -> Rgb {
+    if sigma <= 0.0 {
+        return sample_backdrop_linear(u, v);
+    }
+    let mut acc = [0.0f32; 3];
+    let mut ky = -2i32;
+    while ky <= 2 {
+        let wy = binomial5(ky as f32);
+        let mut kx = -2i32;
+        while kx <= 2 {
+            let w = wy * binomial5(kx as f32);
+            let s = sample_backdrop_linear(
+                u + kx as f32 * sigma,
+                v + ky as f32 * sigma,
+            );
+            acc[0] += s[0] * w;
+            acc[1] += s[1] * w;
+            acc[2] += s[2] * w;
+            kx += 1;
+        }
+        ky += 1;
+    }
+    acc
+}
+
