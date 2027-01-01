@@ -1,0 +1,232 @@
+// True scene cubemap capture face (eevee line 4,
+// cubemap round): the env atlas the welcome frame
+// samples is no longer only the analytic welcomeEnv
+// lobe function -- the real GLB scene is rasterised
+// from a probe position into six 90-degree faces and
+// remapped into the octahedral atlas (welcome_exec /
+// welcome_shaders GPU face), so env specular/diffuse
+// sampling reads captured scene radiance (softbox
+// panels, body, floor, background) with real occlusion
+// by the body, instead of a fitted lobe. This module
+// is the CPU reference + single source of the face
+// basis table the GLSL injects: face order
+// +x -x +y -y +z -z, each face an orthonormal
+// (right, up, forward) basis in the welcome raster
+// convention (right x up = -forward, uv (0,0) is the
+// top-left texel row, dir = forward + right*s + up*t
+// with s = 2u-1, t = 1-2v at tan(45deg) = 1).
+// Own formulation; no upstream shader code copied
+// (GPL reference read-only, not consulted). Bob
+// traced remains the sole acceptance truth; cubemap
+// frames are build/ evidence only.
+
+use crate::types::{vec3, Vec3};
+
+/// Cubemap face extent (texels per side) the GPU
+/// capture rasterises; the octahedral atlas it feeds
+/// stays 128x128 with the existing 5-mip convolve.
+pub const CUBEMAP_FACE_EXTENT: usize = 256;
+
+/// Probe position for the welcome scene capture:
+/// in front of the body, above the floor, clear of
+/// every part (body centre ~(0,0,0.48), softboxes
+/// behind at y~1.8), so faces see body front, both
+/// panels, floor below and studio background --
+/// the radiance the floor/body env terms sample.
+pub const CUBEMAP_PROBE_POS: [f64; 3] = [0.0, -1.8, 0.7];
+
+/// Face basis (right, up, forward) per face index
+/// 0..6 = +x -x +y -y +z -z. Orthonormal, and
+/// right x up = -forward (the welcome raster
+/// convention: main camera r = cross(f, z),
+/// u = cross(r, f) gives the same handedness).
+pub fn face_basis(face: usize) -> (Vec3, Vec3, Vec3) {
+    match face {
+        0 => (
+            vec3(0.0, -1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+            vec3(1.0, 0.0, 0.0),
+        ),
+        1 => (
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+            vec3(-1.0, 0.0, 0.0),
+        ),
+        2 => (
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+            vec3(0.0, 1.0, 0.0),
+        ),
+        3 => (
+            vec3(-1.0, 0.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+            vec3(0.0, -1.0, 0.0),
+        ),
+        4 => (
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, -1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+        ),
+        _ => (
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, -1.0),
+        ),
+    }
+}
+
+/// Direction -> (face, uv): dominant axis picks the
+/// face (ties resolve x, then y, then z, matching
+/// the GLSL remap), uv from the face basis
+/// projection s = dot(d,right)/dot(d,forward),
+/// t = dot(d,up)/dot(d,forward). Zero/non-finite
+/// direction is loud (None), never a silent face 0.
+pub fn dir_to_face_uv(dir: Vec3) -> Option<(usize, f64, f64)> {
+    if !dir.is_finite() || dir.length_sq() == 0.0 {
+        return None;
+    }
+    let a = dir.abs();
+    let face = if a.x >= a.y && a.x >= a.z {
+        if dir.x >= 0.0 { 0 } else { 1 }
+    } else if a.y >= a.z {
+        if dir.y >= 0.0 { 2 } else { 3 }
+    } else if dir.z >= 0.0 {
+        4
+    } else {
+        5
+    };
+    let (right, up, forward) = face_basis(face);
+    let denom = dir.dot(forward);
+    let s = dir.dot(right) / denom;
+    let t = dir.dot(up) / denom;
+    Some((face, 0.5 + 0.5 * s, 0.5 - 0.5 * t))
+}
+
+/// Face uv -> unit direction (inverse of
+/// dir_to_face_uv): forward + right*(2u-1) +
+/// up*(1-2v), normalised. Out-of-range uv still
+/// returns the geometric direction (the GPU sampler
+/// clamps texels; the direction math does not hide
+/// it), face >= 6 is loud (None).
+pub fn face_uv_to_dir(
+    face: usize,
+    u: f64,
+    v: f64,
+) -> Option<Vec3> {
+    if face >= 6 || !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    let (right, up, forward) = face_basis(face);
+    Some(
+        forward
+            .add_scaled(right, 2.0 * u - 1.0)
+            .add_scaled(up, 1.0 - 2.0 * v)
+            .normalize(),
+    )
+}
+
+/// CPU selftest for the cubemap face math.
+pub fn selftest_cubemap() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Basis table: orthonormal, right x up = -forward,
+    // forward is the named axis.
+    let axes = [
+        vec3(1.0, 0.0, 0.0),
+        vec3(-1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, -1.0, 0.0),
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.0, -1.0),
+    ];
+    let mut face = 0usize;
+    while face < 6 {
+        let (r, u, f) = face_basis(face);
+        if !f.equals_approx(axes[face], 1e-12)
+            || (r.length() - 1.0).abs() > 1e-12
+            || (u.length() - 1.0).abs() > 1e-12
+            || r.dot(u).abs() > 1e-12
+            || r.dot(f).abs() > 1e-12
+            || u.dot(f).abs() > 1e-12
+            || !r.cross(u).equals_approx(f.neg(), 1e-12)
+        {
+            return Err("cubemap face basis");
+        }
+        face += 1;
+    }
+    n += 1;
+    // Axis directions land on their face centre;
+    // face centre uv returns the axis.
+    face = 0;
+    while face < 6 {
+        let (got, u, v) = match dir_to_face_uv(axes[face]) {
+            Some(t) => t,
+            None => return Err("cubemap axis face"),
+        };
+        let centre = match face_uv_to_dir(face, 0.5, 0.5) {
+            Some(d) => d,
+            None => return Err("cubemap axis centre"),
+        };
+        if got != face
+            || (u - 0.5).abs() > 1e-12
+            || (v - 0.5).abs() > 1e-12
+            || !centre.equals_approx(axes[face], 1e-12)
+        {
+            return Err("cubemap axis face");
+        }
+        face += 1;
+    }
+    n += 1;
+    // Round trip over a direction sweep (Fibonacci
+    // sphere): dir -> face/uv -> dir reproduces the
+    // direction, uv stays in [0,1] on the chosen
+    // face, and neighbouring faces agree on shared
+    // edges (corner directions resolve to a face
+    // whose uv is a corner).
+    let mut max_err = 0.0f64;
+    let mut i = 0usize;
+    while i < 2048 {
+        let z = 1.0 - 2.0 * (i as f64 + 0.5) / 2048.0;
+        let phi = i as f64 * 2.399963229728653;
+        let rad = (1.0 - z * z).max(0.0).sqrt();
+        let dir = vec3(rad * phi.cos(), rad * phi.sin(), z);
+        let (f2, u, v) = match dir_to_face_uv(dir) {
+            Some(t) => t,
+            None => return Err("cubemap round trip"),
+        };
+        if !(u >= -1e-9 && u <= 1.0 + 1e-9)
+            || !(v >= -1e-9 && v <= 1.0 + 1e-9)
+        {
+            return Err("cubemap uv range");
+        }
+        let back = match face_uv_to_dir(f2, u, v) {
+            Some(d) => d,
+            None => return Err("cubemap round trip"),
+        };
+        max_err = max_err.max(back.sub(dir).length());
+        i += 1;
+    }
+    let corner = vec3(1.0, 1.0, 1.0).normalize();
+    let (cf, cu, cv) = match dir_to_face_uv(corner) {
+        Some(t) => t,
+        None => return Err("cubemap corner"),
+    };
+    if max_err > 1e-9
+        || cf != 0
+        || (cu - 0.0).abs() > 1e-9
+        || (cv - 0.0).abs() > 1e-9
+    {
+        return Err("cubemap round trip");
+    }
+    n += 1;
+    // Loud doors: zero/non-finite direction and bad
+    // face never silently sample.
+    if dir_to_face_uv(vec3(0.0, 0.0, 0.0)).is_some()
+        || dir_to_face_uv(vec3(f64::NAN, 0.0, 0.0)).is_some()
+        || face_uv_to_dir(6, 0.5, 0.5).is_some()
+        || face_uv_to_dir(0, f64::INFINITY, 0.5).is_some()
+    {
+        return Err("cubemap loud doors");
+    }
+    n += 1;
+    Ok(n)
+}

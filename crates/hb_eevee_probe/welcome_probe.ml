@@ -167,12 +167,13 @@ let vulkan_flag () =
    not. Bob traced is the acceptance reference, not
    a gate target: the eevee floor mean staying above
    bob is a registered residual (diffuse/env round
-   cut reflect+bloom 73.01 -> 57.38 vs bob 39.59 by
-   fixing the env-spec ENV_I omission, the 2.4
-   fresnel gain and the flat diffuse; the remaining
-   gap is capture body/background brightness +
-   evidence-tonemap distribution, reported, never
-   hidden). *)
+   cut reflect+bloom 73.01 -> 57.38 vs bob 39.59;
+   cubemap round cut it further to 52.19 by
+   capturing the true scene cubemap into the env
+   atlas and removing the CORE_BOOST energy
+   injection; the remaining gap is capture
+   body/background brightness + evidence-tonemap
+   distribution, reported, never hidden). *)
 type zone = { zmean : float; zp999 : float; zmax : float }
 
 let ppm_zone path =
@@ -318,10 +319,10 @@ let floor_zone_report bob =
     (fun l -> output_string oc (l ^ "\n"))
     (lines @ [ contrib ]);
   close_out oc;
-  (* Visibility floors (measured diffuse/env round:
-     planar +18.45, env +4.88, interaction +1.45,
-     bloom_floor +2.00, bloom_planar +20.43, p999
-     gap +77.9; floors sit far below all of them,
+  (* Visibility floors (measured cubemap round:
+     planar +16.53, env +2.83, interaction +1.81,
+     bloom_floor +1.13, bloom_planar +17.65, p999
+     gap +52.4; floors sit far below all of them,
      so trimming the mean cannot trim the
      reflection away unseen). *)
   if planar < 5.0 || env < 1.0 || bloom_floor < 0.5

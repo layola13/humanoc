@@ -454,3 +454,81 @@ y>=300 均值 73.01 vs bob traced 39.59）与登记的
   SH/select/parallax/volume bake 同前 blocked。
   上节「各向异性/GGX 形 planar blur 未做」已被
   本节 supersede。
+
+## Welcome 真场景 cubemap + 能量守恒核心（线4 cubemap 轮，2027-01-01 本地实测）
+
+攻登记的「真场景 cubemap capture blocked」与地板
+zone 过冲（reflect+bloom byte 57.38 vs bob traced
+39.59）两项。入口同 `welcome_probe.ml`
+（SwiftShader 软件 Vulkan，非真显卡；帧只进
+build/，不进 preview/台账；bob traced 唯一验收）。
+证据新增 `build/eevee-probe-welcome-cubemap.ppm`
+（六面并排）、`-scene-atlas.ppm`（捕获 atlas
+5 级 mip 条）。
+
+- 落地：`src/cubemap.rt`（新，CPU 参考+单源：
+  六面 basis 表（+x -x +y -y +z -z，right×up=
+  -forward）、dir↔face/uv、探针位 (0,-1.8,0.7)；
+  selftest +4，91→95：basis 正交/手性、轴面心、
+  2048 方向往返误差 <1e-9、坏输入 loud）。
+  `src/welcome_cube.rt`（新）：18 parts 真 GLB
+  从探针位六面 90° 光栅 256²（env 关，解析瓣不
+  回喂捕获；背景为场景 BG），两段 remap 进
+  128² 八面体 scene atlas（共享 descriptor 上限
+  4 bindings，故 faces 0..3→temp、faces 4/5+temp
+  →atlas），同口径 box convolve 5 级 mip。
+  planar capture 与 main 帧 env spec/diffuse 改
+  采 scene atlas；解析 atlas 保留为对照证据+
+  面着色 dummy binding。`welcome_shaders.rt`
+  增 cubemap remap GLSL（basis 常量注入单源）、
+  面 VS/背景；`welcome_chain.rt` 光栅帧尺寸
+  参数化。
+- 能量守恒：reflect_core CORE_BOOST 2.0→1.0。
+  反射的延展 panel 辐射不能超过 panel 辐射×
+  fresnel，2.0 是 diffuse/env 轮为恢复峰值注入
+  的能量、携带大半 zone 均值过冲；preserve mix
+  只在 blur/sharp 间重分布。自测钉死 boost==1.0，
+  负向探针 boost=2 自测挂（preserve mix）。
+- 实测（SwiftShader 854×480）：cube 面 peak/mean
+  +x 0.051/0.0348、-x 0.051/0.0348、+y
+  4.258/0.2606（body 橙 6426px、panel teal
+  1424px）、-y 0.051/0.0348（bright 0，纯背景）、
+  +z 0.020/0.0199、-z 0.051/0.0506（地板）；
+  scene atlas peak mip0 4.258→mip4 0.735、mean
+  0.0761 vs 解析 atlas 0.2503（捕获非解析拷贝，
+  门要求均值差 >20%）、bright>1 127px（panel
+  真进 atlas）。byte 地板区 on 55.39→51.05、
+  reflect+bloom 57.38→52.19（bob 39.59，超额
+  17.79→12.60，-29%）、planar-off 36.94→34.52、
+  env-off 50.51→48.23、both-off 33.51 不变；
+  贡献 planar +16.53、env +2.83、interaction
+  +1.81、bloom_planar +17.65、p999 gap +52.4，
+  reflect 肉眼可见未削没（目检并排：softbox
+  streak+body 镜像清晰，body 出现 scene-atlas
+  env 高光）。线性地板 mean 0.0748→0.0515、
+  p999 1.670→0.890、peak 1.730→0.914、
+  bright>1 5303→0（能量守恒后诚实为 0，不冒充
+  旧注入峰）、refl-only mean 0.0618→0.0390
+  peak 0.897；env delta p999 +0.010。bloom refl
+  floor glow +0.00968、floor halo 23941px、
+  CPU/GPU glow 0.04660/0.04628。welcome checks
+  11→13，gpu_probe 6 checks 全绿。
+- 门重标（如实登记）：core 门由注入能量量级
+  （refl peak>1.2、bright>1000px）改 p999 间隙
+  >0.4 + refl peak>0.6/mean>0.025（实测
+  0.83/0.897/0.0390 的约 2/3）；bloom 门 refl
+  floor glow 0.01→0.005、env-coupled
+  0.0002→0.00005（实测 0.00968/0.00018），
+  bright peak 排序改非递增（sharp=blur=rough=
+  3.170，body/logo 核心饱和，floor glow mean
+  0.01161>0.01147>0.01109 严格排序承载耦合）。
+  负向探针：CORE_BOOST=2 自测挂；无 ICD
+  exit 3 loud BLOCKED、无帧。
+- Blocked/残余（如实登记）：地板区仍高于 bob
+  +12.60 byte，残余为 capture body/background
+  亮度（light×1.15 未归一、无阴影）+ 证据
+  tonemap 分布；cubemap 探针单点无 parallax/
+  influence 选择、面着色 env 关（单次捕获无
+  多次反弹）、GGX convolve 仍 box mip、SH/
+  select/volume bake 同前 blocked。上节「真场景
+  cubemap capture blocked」已被本节 supersede。

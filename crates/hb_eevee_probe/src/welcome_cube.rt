@@ -1,0 +1,329 @@
+// True scene cubemap capture (eevee line 4,
+// cubemap round): rasterise the real 18-part GLB
+// welcome scene from the probe position into six
+// 90-degree faces (256x256, explicit face basis,
+// env term off so the analytic lobe does not feed
+// back into the capture), remap the faces into the
+// 128x128 octahedral atlas and convolve the same
+// 5-mip chain the analytic atlas used. The main
+// and planar-capture frames then sample this
+// captured scene atlas for env specular/diffuse --
+// softbox panels, body and floor radiance with
+// real occlusion -- instead of the fitted
+// welcomeEnv lobe (kept only as comparison
+// evidence + dummy binding for the face shading).
+// Own GLSL via hb_pc_spirv, SwiftShader software
+// Vulkan draw + readback; bob traced welcome
+// remains the sole acceptance truth, frames are
+// build/ evidence only.
+
+use hb_eevee_probe::cubemap::{
+    face_basis, CUBEMAP_FACE_EXTENT, CUBEMAP_PROBE_POS,
+};
+use hb_eevee_probe::mirror::ppm_bytes;
+use hb_eevee_probe::types::{vec3, Vec3};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::sys::*;
+
+use crate::gpu_pass::create_hdr_image;
+use crate::welcome_chain::{
+    lower_module, run_pass, run_raster_frame_sized,
+    Chain, ATLAS_EXTENT,
+};
+use crate::welcome_exec::WelcomeStats;
+use crate::welcome_shaders;
+use crate::welcome_shaders::WelcomeParams;
+
+pub struct CubeCapture {
+    pub atlas_view: VkHandle,
+    pub evidence: Vec<(String, Vec<u8>)>,
+}
+
+fn lum(c: Vec3) -> f64 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn peak_mean(texels: &[Vec3]) -> (f64, f64) {
+    let mut peak = 0.0f64;
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < texels.len() {
+        let l = lum(texels[i]);
+        peak = peak.max(l);
+        sum += l;
+        i += 1;
+    }
+    (peak, sum / texels.len().max(1) as f64)
+}
+
+/// Capture the scene cubemap and build the scene
+/// octahedral atlas. `dummy_atlas_view` binds the
+/// fragment atlas sampler during face shading
+/// (env_on = false, so it contributes exactly 0);
+/// `analytic_mean` is the analytic atlas mip0 mean
+/// the captured mean must measurably differ from
+/// (a capture that reproduces the fitted lobe is
+/// not a capture). Assertions: +y face really
+/// contains body orange + panel teal, -y face
+/// (behind the probe: background only) has no
+/// bright texel, -z floor face is darker than +y,
+/// scene atlas peak carries the panel radiance and
+/// its mip chain really blurs.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn capture_scene_atlas(
+    chain: &mut Chain,
+    dev: &hb_gpu::fog_device::FogDevice,
+    vertex: VkHandle,
+    rp_sampled: VkHandle,
+    rp_color: VkHandle,
+    rb_buffer: VkHandle,
+    rb_memory: VkHandle,
+    params: &WelcomeParams,
+    dummy_atlas_view: VkHandle,
+    analytic_mean: f64,
+    main_vb: VkHandle,
+    main_vc: u32,
+    stats: &mut WelcomeStats,
+) -> Result<CubeCapture, ProbeOutcome> {
+    let device = dev.device;
+    let type_flags = &dev.type_flags[..];
+    let mut cube_params = params.clone();
+    cube_params.fov_deg = 90.0;
+    cube_params.cam = CUBEMAP_PROBE_POS;
+    let extent = CUBEMAP_FACE_EXTENT;
+    let frag = welcome_shaders::raster_fragment_glsl(
+        &cube_params, CUBEMAP_PROBE_POS, 1.0, false,
+        false, false, false, 1.0, 1.0,
+    );
+    let bg =
+        welcome_shaders::background_cube_glsl(params, 1.0);
+    let mut face_views: Vec<VkHandle> = Vec::new();
+    let mut faces: Vec<Vec<Vec3>> = Vec::new();
+    let mut face = 0usize;
+    while face < 6 {
+        let (r, u, f) = face_basis(face);
+        let vs = lower_module(
+            chain, device, "welcome-cube-vs",
+            hb_pc_spirv::ShaderStage::Vertex,
+            welcome_shaders::raster_vertex_basis_glsl(
+                &cube_params,
+                CUBEMAP_PROBE_POS,
+                [r.x, r.y, r.z],
+                [u.x, u.y, u.z],
+                [f.x, f.y, f.z],
+            )
+            .as_str(),
+            stats,
+        )?;
+        let img = create_hdr_image(
+            device, type_flags, extent as u32,
+            extent as u32, 1, "welcome probe cube face",
+        )?;
+        let image = img.image;
+        let view = img.mip_views[0];
+        face_views.push(view);
+        chain.images.push(img);
+        faces.push(run_raster_frame_sized(
+            chain, dev, vertex, vs, rp_sampled, rp_color,
+            rb_buffer, rb_memory, "welcome-cube-face",
+            bg.as_str(), frag.as_str(),
+            &[dummy_atlas_view], image, view, main_vb,
+            main_vc, extent, extent, stats,
+        )?);
+        let (peak, mean) = peak_mean(&faces[face]);
+        println!(
+            "gpu: welcome cube face {} peak {:.3} mean {:.4}",
+            face, peak, mean
+        );
+        face += 1;
+    }
+    // Face content classification (+y = face 2 sees
+    // body front + both panels; -y = face 3 is
+    // background only; -z = face 5 is the floor).
+    let mut orange = 0usize;
+    let mut teal = 0usize;
+    let mut i = 0usize;
+    while i < faces[2].len() {
+        let c = faces[2][i];
+        if c.x > 0.30 && c.x > c.y * 1.45 && c.y > c.z {
+            orange += 1;
+        } else if c.y > 0.30 && c.y > c.x * 1.25 && c.z > c.x
+        {
+            teal += 1;
+        }
+        i += 1;
+    }
+    let mut back_bright = 0usize;
+    i = 0;
+    while i < faces[3].len() {
+        if lum(faces[3][i]) > 0.5 {
+            back_bright += 1;
+        }
+        i += 1;
+    }
+    let (_, mean_py) = peak_mean(&faces[2]);
+    let (_, mean_nz) = peak_mean(&faces[5]);
+    stats.cube_face_orange_px = orange;
+    stats.cube_face_teal_px = teal;
+    stats.cube_back_bright_px = back_bright;
+    if orange < 100 || teal < 100 || back_bright != 0
+        || mean_nz >= mean_py
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe cubemap face content bad: \
+             +y orange {} teal {} -y bright {} \
+             mean -z {:.4} +y {:.4}",
+            orange, teal, back_bright, mean_nz, mean_py
+        )));
+    }
+    stats.checks += 1;
+
+    // Remap faces into the octahedral scene atlas,
+    // then the same box convolve mip chain.
+    let atlas = create_hdr_image(
+        device, type_flags, ATLAS_EXTENT as u32,
+        ATLAS_EXTENT as u32, 5, "welcome probe scene atlas",
+    )?;
+    let atlas_image = atlas.image;
+    let atlas_view = atlas.view;
+    let mip_views = atlas.mip_views.clone();
+    chain.images.push(atlas);
+    // Two-stage remap (descriptor path caps at 4
+    // bindings): faces 0..3 into a temp atlas, then
+    // faces 4/5 + temp into the scene atlas mip0.
+    let temp = create_hdr_image(
+        device, type_flags, ATLAS_EXTENT as u32,
+        ATLAS_EXTENT as u32, 1, "welcome probe cube temp",
+    )?;
+    let temp_image = temp.image;
+    let temp_view = temp.mip_views[0];
+    chain.images.push(temp);
+    run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, "welcome-cube-remap0",
+        welcome_shaders::cubemap_remap_glsl(params, 0)
+            .as_str(),
+        &face_views[0..4], temp_image, temp_view, 0,
+        ATLAS_EXTENT as u32, ATLAS_EXTENT as u32, true,
+        stats,
+    )?;
+    let mut mips: Vec<Vec<Vec3>> = Vec::new();
+    mips.push(run_pass(
+        chain, dev, vertex, rp_sampled, rp_color,
+        rb_buffer, rb_memory, "welcome-cube-remap1",
+        welcome_shaders::cubemap_remap_glsl(params, 1)
+            .as_str(),
+        &[face_views[4], face_views[5], temp_view],
+        atlas_image, mip_views[0], 0,
+        ATLAS_EXTENT as u32, ATLAS_EXTENT as u32, true,
+        stats,
+    )?);
+    let mut mip = 1usize;
+    while mip < 5 {
+        let e = (ATLAS_EXTENT >> mip) as u32;
+        mips.push(run_pass(
+            chain, dev, vertex, rp_sampled, rp_color,
+            rb_buffer, rb_memory,
+            "welcome-scene-atlas-convolve",
+            welcome_shaders::convolve_glsl().as_str(),
+            &[mip_views[mip - 1]], atlas_image,
+            mip_views[mip], mip as u32, e, e, true, stats,
+        )?);
+        mip += 1;
+    }
+    let (peak0, mean0) = peak_mean(&mips[0]);
+    let (peak4, _) = peak_mean(&mips[4]);
+    let mut bright = 0usize;
+    i = 0;
+    while i < mips[0].len() {
+        if lum(mips[0][i]) > 1.0 {
+            bright += 1;
+        }
+        i += 1;
+    }
+    stats.cube_atlas_peak0 = peak0;
+    stats.cube_atlas_peak4 = peak4;
+    stats.cube_atlas_mean0 = mean0;
+    stats.analytic_atlas_mean0 = analytic_mean;
+    stats.cube_bright_px = bright;
+    println!(
+        "gpu: welcome scene atlas peak mip0 {:.3} \
+         mip4 {:.3} mean {:.4} (analytic {:.4}) \
+         bright>1 {}px",
+        peak0, peak4, mean0, analytic_mean, bright
+    );
+    if peak0 <= 1.5 || bright < 50 || peak4 >= peak0
+        || (mean0 - analytic_mean).abs()
+            <= analytic_mean * 0.2
+    {
+        return Err(ProbeOutcome::Err(format!(
+            "welcome probe scene atlas weak: peak0 {} \
+             peak4 {} mean {} analytic {} bright {}",
+            peak0, peak4, mean0, analytic_mean, bright
+        )));
+    }
+    stats.checks += 1;
+
+    // Evidence: six faces side by side + scene atlas
+    // mip strip (build/ only, never preview/ledger).
+    let strip_w = extent * 6 + 10;
+    let mut strip: Vec<Vec3> =
+        vec![vec3(0.02, 0.02, 0.02); strip_w * extent];
+    face = 0;
+    while face < 6 {
+        let x_off = face * (extent + 2);
+        let mut y = 0usize;
+        while y < extent {
+            let mut x = 0usize;
+            while x < extent {
+                strip[y * strip_w + x_off + x] =
+                    faces[face][y * extent + x];
+                x += 1;
+            }
+            y += 1;
+        }
+        face += 1;
+    }
+    let mut atlas_w = 0usize;
+    mip = 0;
+    while mip < 5 {
+        atlas_w += (ATLAS_EXTENT >> mip) + 2;
+        mip += 1;
+    }
+    let mut atlas_strip: Vec<Vec3> =
+        vec![vec3(0.02, 0.02, 0.02); atlas_w * ATLAS_EXTENT];
+    let mut x_off = 0usize;
+    mip = 0;
+    while mip < 5 {
+        let e = ATLAS_EXTENT >> mip;
+        let mut y = 0usize;
+        while y < e {
+            let mut x = 0usize;
+            while x < e {
+                atlas_strip[y * atlas_w + x_off + x] =
+                    mips[mip][y * e + x];
+                x += 1;
+            }
+            y += 1;
+        }
+        x_off += e + 2;
+        mip += 1;
+    }
+    Ok(CubeCapture {
+        atlas_view,
+        evidence: vec![
+            (
+                String::from(
+                    "eevee-probe-welcome-cubemap.ppm",
+                ),
+                ppm_bytes(strip_w, extent, &strip),
+            ),
+            (
+                String::from(
+                    "eevee-probe-welcome-scene-atlas.ppm",
+                ),
+                ppm_bytes(atlas_w, ATLAS_EXTENT, &atlas_strip),
+            ),
+        ],
+    })
+}
