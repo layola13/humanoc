@@ -1,0 +1,265 @@
+// Sheen/diffuse interreflection coupling (eevee
+// branch, material line): the registered residual
+// "sheen layer still E-form" (coat.rt / env.rt).
+// Diagnosis first, baseline numbers from the
+// executed LUT (build/sheen_diag.ml, 20000-strata
+// hemisphere average of the normalized sheen
+// albedo E(mu) = sheen_env_albedo): E_avg =
+// 2*int E(mu) mu dmu is 0.0349 at sheen roughness
+// 0.1, 0.1698 at 0.5, 0.2418 at 1.0. The direct
+// stack attenuated the below diffuse by
+// (1 - w*c*E(NoL))(1 - w*c*E(NoV)) and stopped:
+// white sheen (w = c = 1) over white diffuse then
+// integrates to E(NoV) + (1 - E(NoV))(1 - E_avg),
+// i.e. 0.836 head-on at roughness 0.5 and 0.792
+// at roughness 1.0, while the env nesting of the
+// same stack (ball/glsl/frame: share +
+// (1 - share)*base_env) is furnace-exact 1. Two
+// paths, one stack, 16-21% energy disagreement;
+// no absorption exists in a white/white stack, so
+// the direct form was losing the diffuse light
+// the fiber layer scatters back down on exit.
+// Mechanism (same geometric-series structure as
+// env::diffuse_coupling for the base interface,
+// Eevee GPL nothing copied): diffuse light
+// returning to the sheen underside is scattered
+// back down with hemisphere-average share
+// s = w*c*E_avg per channel, re-reflects off the
+// substrate rho_eff, and so on; the diffuse lobe
+// carries coupling 1/(1 - rho_eff*s). White
+// rho_eff = 1, w = c = 1: diffuse integral
+// (1 - E_avg)/(1 - E_avg) = 1 under the
+// (1 - E(NoV)) exit factor, stack albedo exactly
+// E(NoV) + (1 - E(NoV)) = 1, matching env.
+// w = 0, c = 0 or rho_eff = 0 is exactly 1
+// (welcome/car sheen = 0 frames bit-unchanged).
+// Residuals, loud: E_avg is the hemisphere-
+// average underside share, not a fiber walk; the
+// specular lobe under sheen gets no return
+// series (its outgoing distribution is not
+// diffuse), so a white dielectric stack stays a
+// specular-share below furnace; env nesting for
+// rho_eff < 1 keeps the share form, not the
+// series form. bob traced sole acceptance;
+// frames build/ only.
+
+use crate::bxdf::{saturate, Rgb};
+use crate::error::{expect, EeveeMaterialResult};
+
+/// Hemisphere average of the normalized sheen
+/// directional albedo, E_avg(roughness) =
+/// 2*int_0^1 sheen_env_albedo(mu) mu dmu, by
+/// deterministic midpoint strata in mu (the GLSL
+/// twin runs the identical 32 strata over the LUT
+/// texture). Strata count is a parameter so
+/// selftest can prove convergence; runtime 32.
+pub fn sheen_albedo_avg_n(
+    roughness: f32,
+    nmu: usize,
+) -> f32 {
+    let mut acc = 0.0f32;
+    let mut i = 0usize;
+    while i < nmu {
+        let mu = (i as f32 + 0.5) / nmu as f32;
+        acc += crate::lut::sheen_env_albedo(mu, roughness)
+            * mu;
+        i += 1;
+    }
+    2.0 * acc / nmu as f32
+}
+
+/// Runtime E_avg (32 strata, CPU/GLSL same form).
+pub fn sheen_albedo_avg(roughness: f32) -> f32 {
+    sheen_albedo_avg_n(roughness, 32)
+}
+
+/// Sheen/diffuse interreflection coupling
+/// 1/(1 - rho_eff * w * color * E_avg) per
+/// channel, applied to the diffuse lobe under the
+/// sheen layer (bxdf eval, mirror/glsl/frame
+/// twins). `weight` is the executed sheen weight
+/// (saturate(sheen)*(1-metallic) at callers),
+/// rho_eff = base_color*(1-metallic). Exactly 1
+/// when weight, color or rho_eff is 0; inputs
+/// saturate, never NaN.
+pub fn sheen_coupling(
+    rho_eff: Rgb,
+    weight: f32,
+    color: Rgb,
+    roughness: f32,
+) -> Rgb {
+    let w = saturate(weight);
+    if w <= 0.0 {
+        return [1.0, 1.0, 1.0];
+    }
+    let e_avg = sheen_albedo_avg(roughness);
+    let mut out = [1.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let s = w * saturate(color[c]) * e_avg;
+        out[c] = 1.0
+            / (1.0 - saturate(rho_eff[c]) * s).max(1e-4);
+        c += 1;
+    }
+    out
+}
+
+/// GLSL twin, spliced by lut::lut_glsl after
+/// coat_glsl (sheen_env_albedo there). Identical
+/// 32 midpoint strata; weight 0 early-outs to
+/// exactly 1 so sheen-free frames are unchanged.
+pub fn sheen_glsl() -> String {
+    String::from(
+        "float sheen_albedo_avg(float roughness) {\n\
+         \x20    float acc = 0.0;\n\
+         \x20    for (int i = 0; i < 32; i++) {\n\
+         \x20        float mu = (float(i) + 0.5) / 32.0;\n\
+         \x20        acc += sheen_env_albedo(mu,\n\
+         \x20            roughness) * mu;\n\
+         \x20    }\n\
+         \x20    return 2.0 * acc / 32.0;\n\
+         }\n\
+         vec3 sheen_coupling(vec3 rho_eff,\n\
+         \x20    float weight, vec3 color,\n\
+         \x20    float roughness) {\n\
+         \x20    float w = clamp(weight, 0.0, 1.0);\n\
+         \x20    if (w <= 0.0) { return vec3(1.0); }\n\
+         \x20    vec3 s = w * clamp(color, 0.0, 1.0)\n\
+         \x20        * sheen_albedo_avg(roughness);\n\
+         \x20    return vec3(1.0) / max(vec3(1.0)\n\
+         \x20        - clamp(rho_eff, 0.0, 1.0) * s,\n\
+         \x20        vec3(0.0001));\n\
+         }\n",
+    )
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() < tol
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    // E_avg: 32-strata runtime form converges to
+    // the 256-strata form, magnitudes match the
+    // diagnosis (0.0349/0.1698/0.2418 at roughness
+    // 0.1/0.5/1.0), monotone in roughness, passive.
+    let mut conv = 0.0f32;
+    let mut mono = true;
+    let mut prev = -1.0f32;
+    let mut j = 0usize;
+    while j <= 10 {
+        let rough = j as f32 / 10.0;
+        let a = sheen_albedo_avg(rough);
+        conv = conv
+            .max((a - sheen_albedo_avg_n(rough, 256)).abs());
+        mono = mono && a >= prev - 0.002 && a >= 0.0
+            && a <= 1.0;
+        prev = a;
+        j += 1;
+    }
+    expect(
+        conv < 0.002
+            && mono
+            && close(sheen_albedo_avg(0.1), 0.0349, 0.004)
+            && close(sheen_albedo_avg(0.5), 0.1698, 0.004)
+            && close(sheen_albedo_avg(1.0), 0.2418, 0.004),
+        "sheen E_avg convergence + diagnosis pins",
+    )?;
+    passed += 1;
+    // Coupling identities: zero weight/color/rho
+    // exactly 1, saturation, white rough-0.5 value
+    // 1/(1-E_avg) ~ 1.2045, tinted channel order.
+    let white = sheen_coupling(
+        [1.0, 1.0, 1.0],
+        1.0,
+        [1.0, 1.0, 1.0],
+        0.5,
+    );
+    let tinted = sheen_coupling(
+        [1.0, 0.5, 0.0],
+        1.0,
+        [1.0, 1.0, 1.0],
+        0.5,
+    );
+    expect(
+        sheen_coupling([1.0; 3], 0.0, [1.0; 3], 0.5)
+            == [1.0, 1.0, 1.0]
+            && sheen_coupling([1.0; 3], -1.0, [1.0; 3], 0.5)
+                == [1.0, 1.0, 1.0]
+            && sheen_coupling([0.0; 3], 1.0, [1.0; 3], 0.5)
+                == [1.0, 1.0, 1.0]
+            && sheen_coupling([1.0; 3], 1.0, [0.0; 3], 0.5)
+                == [1.0, 1.0, 1.0]
+            && sheen_coupling([1.0; 3], 2.0, [1.0; 3], 0.5)
+                == white
+            && close(white[0], 1.2045, 0.01)
+            && tinted[0] > tinted[1]
+            && tinted[1] > 1.0
+            && tinted[2] == 1.0,
+        "sheen coupling identities + white value",
+    )?;
+    passed += 1;
+    // Furnace oracle through the executed eval:
+    // white diffuse (specular 0) + full white sheen
+    // integrates to 1 head-on and at mu_v 0.5,
+    // roughness 0.5 and 1.0 (baseline E-form was
+    // 0.836/0.869 and 0.792/0.828); grey rho 0.5
+    // lands on the series closed form; black base
+    // is the sheen lobe alone. Passive throughout.
+    let n = [0.0, 0.0, 1.0];
+    let v_half = crate::bxdf::normalize([0.8660254, 0.0, 0.5]);
+    let mut ok = true;
+    let mut worst = 0.0f32;
+    for rough in [0.5f32, 1.0] {
+        let mut mat = crate::bxdf::MaterialBxdf::dielectric(
+            [1.0, 1.0, 1.0],
+            0.6,
+        );
+        mat.specular = 0.0;
+        mat.sheen = 1.0;
+        mat.sheen_roughness = rough;
+        for v in [n, v_half] {
+            let a = crate::bxdf::directional_albedo(
+                &mat, n, v, 64, 128,
+            )[0];
+            worst = worst.max((a - 1.0).abs());
+            ok = ok && a > 0.97 && a <= 1.02;
+        }
+    }
+    let mut grey = crate::bxdf::MaterialBxdf::dielectric(
+        [0.5, 0.5, 0.5],
+        0.6,
+    );
+    grey.specular = 0.0;
+    grey.sheen = 1.0;
+    grey.sheen_roughness = 0.5;
+    let a_grey =
+        crate::bxdf::directional_albedo(&grey, n, n, 64, 128)[0];
+    let e_v = crate::lut::sheen_env_albedo(1.0, 0.5);
+    let e_avg = sheen_albedo_avg(0.5);
+    let grey_closed = e_v
+        + (1.0 - e_v) * (1.0 - e_avg) * 0.5
+            / (1.0 - 0.5 * e_avg);
+    let mut black = grey;
+    black.base_color = [0.0, 0.0, 0.0];
+    let a_black =
+        crate::bxdf::directional_albedo(&black, n, n, 64, 128)[0];
+    expect(
+        ok && worst < 0.03
+            && close(a_grey, grey_closed, 0.01)
+            && close(a_black, e_v, 0.01),
+        "sheen furnace white/grey/black oracles",
+    )?;
+    passed += 1;
+    // GLSL face present in the spliced LUT fragment
+    // (negative probe: coupling cannot silently
+    // drop out of the GPU twin).
+    let glsl = crate::lut::lut_glsl();
+    expect(
+        crate::glsl::contains(&glsl, "sheen_albedo_avg")
+            && crate::glsl::contains(&glsl, "sheen_coupling"),
+        "sheen glsl coupling face present",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

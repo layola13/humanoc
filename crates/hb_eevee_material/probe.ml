@@ -143,6 +143,22 @@ let () =
     (Printf.sprintf "sheenE %.4f envE %.4f coatHead %.6f coatGraze %.4f"
        (value "sheen_e_graze_r01") (value "sheen_env_e_graze_r01")
        (value "coat_e_head_r0") (value "coat_e_graze_r01"));
+  (* Sheen underside coupling (sheen.rt): E_avg
+     pin, white coupling = 1/(1-E_avg), white/white
+     furnace head-on near 1 (E-form baseline was
+     0.836 at roughness 0.5, 0.792 at 1.0) *)
+  check "sheen coupling E_avg/white/furnace"
+    (near (value "sheen_e_avg_r05") 0.1698 0.004
+     && near (value "sheen_coup_white_r05")
+          (1. /. (1. -. value "sheen_e_avg_r05")) 0.002
+     && value "sheen_furnace_head_r05" > 0.97
+     && value "sheen_furnace_head_r05" <= 1.02
+     && value "sheen_furnace_head_r1" > 0.97
+     && value "sheen_furnace_head_r1" <= 1.02)
+    (Printf.sprintf "Eavg %.4f coup %.4f furnace %.4f/%.4f"
+       (value "sheen_e_avg_r05") (value "sheen_coup_white_r05")
+       (value "sheen_furnace_head_r05")
+       (value "sheen_furnace_head_r1"));
   (* LUT texture binding: 17x18 RGBA8 texels carrying
      sheen/coat (rows 0..8) and GGX env A/B (rows
      9..17) as 16-bit fixed-point pairs; decoded
@@ -522,7 +538,7 @@ let () =
       "src/env.rt"; "src/env_glsl.rt";
       "src/transmission_glsl.rt";
       "src/transmission_lut.rt"; "src/multiscatter.rt";
-      "src/coat.rt";
+      "src/coat.rt"; "src/sheen.rt";
       "probe.ml";
       "gpu_probe.ml" ]
   in
