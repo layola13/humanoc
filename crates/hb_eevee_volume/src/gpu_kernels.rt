@@ -525,9 +525,11 @@ fn sss_transmit_lut(m: &mut ComputeModule, u: Id) -> Id {
 /// binding 3 = scatter image alone (bloom feed),
 /// binding 4 = SSS convolve delta (sss_resolve stage,
 /// body-only exact 0 elsewhere) added to the scene
-/// colour before the volume blend (sss_frame twin).
+/// colour before the volume blend (sss_frame twin),
+/// binding 5 = baked shadow atlas (SSS entry shadow
+/// coupling, same buffer scatter reads at binding 3).
 pub fn kernel_resolve() -> Vec<u32> {
-    let mut m = ComputeModule::new(5);
+    let mut m = ComputeModule::new(6);
     let gid = m.gid_x();
     let pixels = param_u(&mut m, PARAM_PIXELS);
     m.guard_lt_dyn(gid, pixels);
@@ -654,10 +656,14 @@ pub fn kernel_resolve() -> Vec<u32> {
     // zero; car nonzero). Surface-coupled mirror of
     // scene background + sss_kernel: face normal =
     // dominant axis of hit-centre, incident = sum over
-    // lights of colour*intensity/dist^2 * max(ndl,0) at
-    // the hit point, thickness_eff = thickness /
-    // clamp(cos_view, 1/3, 1) grazing slab. Unselected
-    // arms stay finite; gated by cube_hit select.
+    // lights of colour*intensity/dist^2 * max(ndl,0) *
+    // shadow visibility at the hit point (same mode
+    // dispatch as scatter: off 1 / analytic sphere /
+    // atlas PCSS at binding 5, sampled at hit +
+    // normal*0.02 SSS_SHADOW_NORMAL_OFFSET),
+    // thickness_eff = thickness / clamp(cos_view, 1/3, 1)
+    // grazing slab. Unselected arms stay finite; gated
+    // by cube_hit select.
     let sss_channel = m.param(PARAM_SSS_CHANNEL as u32);
     let sss_thickness = m.param(PARAM_SSS_THICKNESS as u32);
     let hit = v3_scale(&mut m, d, cube_t0);
@@ -695,6 +701,9 @@ pub fn kernel_resolve() -> Vec<u32> {
     let cos_view = m.fclamp(cos_raw, third, one);
     let thickness_eff = m.fdiv(sss_thickness, cos_view);
     let mut incident: V3 = [zero, zero, zero];
+    let off_k = m.fconst(0.02);
+    let n_off = v3_scale(&mut m, normal, off_k);
+    let hit_off = v3_add(&mut m, hit, n_off);
     let mut sli = 0u32;
     while sli < 2 {
         let lb = 52 + sli * 14;
@@ -706,9 +715,61 @@ pub fn kernel_resolve() -> Vec<u32> {
         let n_dot_rel = v3_dot(&mut m, normal, rel);
         let ndl_raw = m.fdiv(n_dot_rel, dist);
         let ndl = m.fmax(ndl_raw, zero);
+        // Shadow visibility at the offset point, exact
+        // mirror of scene::sss_visibility_at dispatch.
+        let to_light_off = v3_sub(&mut m, light_pos, hit_off);
+        let dist_off_raw = v3_length(&mut m, to_light_off);
+        let dist_off = m.fmax(dist_off_raw, eps);
+        let inv_off = m.fdiv(one, dist_off);
+        let dir_off = v3_scale(&mut m, to_light_off, inv_off);
+        let occ_center = p3(&mut m, 32);
+        let occ_rel = v3_sub(&mut m, occ_center, hit_off);
+        let along = v3_dot(&mut m, occ_rel, dir_off);
+        let occ_sq = v3_dot(&mut m, occ_rel, occ_rel);
+        let along_sq = m.fmul(along, along);
+        let closest_sq_raw = m.fsub(occ_sq, along_sq);
+        let closest_sq = m.fmax(closest_sq_raw, zero);
+        let closest = m.fsqrt(closest_sq);
+        let occ_r = m.param(35);
+        let e_lo_k = m.fconst(0.75);
+        let e_hi_k = m.fconst(1.15);
+        let e_lo = m.fmul(occ_r, e_lo_k);
+        let e_hi = m.fmul(occ_r, e_hi_k);
+        let soft = smooth01_dyn(&mut m, e_lo, e_hi, closest);
+        let c092 = m.fconst(0.92);
+        let c008 = m.fconst(0.08);
+        let shadow_band = m.fmul(c092, soft);
+        let shadow_in = m.fadd(c008, shadow_band);
+        let along_pos = m.flt(zero, along);
+        let along_lt = m.flt(along, dist_off);
+        let in_segment = m.land(along_pos, along_lt);
+        let occ_on = m.flt(zero, occ_r);
+        let analytic_on = m.land(in_segment, occ_on);
+        let shadow_analytic =
+            m.select_f(analytic_on, shadow_in, one);
+        let spot_raw = p3(&mut m, lb + 3);
+        let spot_len = v3_length(&mut m, spot_raw);
+        let spot_len_safe = m.fmax(spot_len, eps);
+        let inv_spot = m.fdiv(one, spot_len_safe);
+        let spot_dir = v3_scale(&mut m, spot_raw, inv_spot);
+        let emitter_radius = m.param(lb + 12);
+        let shadow_atlas =
+            crate::gpu_shadow::shadow_atlas_sample_binding(
+                &mut m, 5, sli, hit_off, light_pos, spot_dir,
+                dist_off, emitter_radius,
+            );
+        let mode = m.param(PARAM_SHADOW_MODE as u32);
+        let c05 = m.fconst(0.5);
+        let c15 = m.fconst(1.5);
+        let is_atlas = m.flt(c15, mode);
+        let is_analytic = m.flt(c05, mode);
+        let shadow_mid =
+            m.select_f(is_analytic, shadow_analytic, one);
+        let shadow = m.select_f(is_atlas, shadow_atlas, shadow_mid);
         let intensity = m.param(lb + 9);
         let gain0 = m.fdiv(intensity, dist_sq);
-        let gain = m.fmul(gain0, ndl);
+        let gain1 = m.fmul(gain0, ndl);
+        let gain = m.fmul(gain1, shadow);
         let light_color = p3(&mut m, lb + 6);
         let part = v3_scale(&mut m, light_color, gain);
         incident = v3_add(&mut m, incident, part);

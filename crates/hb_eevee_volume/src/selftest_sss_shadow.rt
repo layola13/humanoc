@@ -1,0 +1,238 @@
+// SSS entry shadow coupling selftests (eevee line 5):
+// per-light visibility from the same dispatch froxel
+// scatter uses (off exact twin / analytic occluder
+// sphere / PCSS depth atlas at a normal-offset point)
+// multiplies the SSS surface entry irradiance, CPU +
+// GPU resolve mirror. Cone stays excluded (registered:
+// car headlight cones point away from the body).
+// bob traced sole acceptance.
+
+use crate::composite::preview_frame;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{gpu_glsl, gpu_stages};
+use crate::gpu_spirv::spirv_sane;
+use crate::scene::{
+    bake_scene_shadow, car_scene, sss_incident_at,
+    sss_visibility_at, synthetic_scene, welcome_scene,
+};
+use crate::shadow_map::{
+    SHADOW_MODE_ANALYTIC, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF,
+};
+use crate::sss_kernel;
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    // Kernel form: visibility [1,1] is the exact
+    // unshadowed twin, [0,0] exactly zero, one light
+    // at 0.5 halves only its own contribution, bad
+    // visibility loud (never clamped).
+    let pos = [[0.0, 0.0, -2.0], [2.0, 0.0, -2.0]];
+    let col = [[1.0, 0.5, 0.25], [0.25, 0.5, 1.0]];
+    let inten = [4.0, 4.0];
+    let pt = [0.0, 0.0, -4.0];
+    let nrm = [0.0, 0.0, 1.0];
+    let plain =
+        sss_kernel::sss_surface_incident(pos, col, inten, pt, nrm)?;
+    let twin = sss_kernel::sss_surface_incident_shadowed(
+        pos, col, inten, [1.0, 1.0], pt, nrm,
+    )?;
+    let dark = sss_kernel::sss_surface_incident_shadowed(
+        pos, col, inten, [0.0, 0.0], pt, nrm,
+    )?;
+    let half = sss_kernel::sss_surface_incident_shadowed(
+        pos, col, [4.0, 0.0], [0.5, 1.0], pt, nrm,
+    )?;
+    let one =
+        sss_kernel::sss_surface_incident(pos, col, [4.0, 0.0], pt, nrm)?;
+    if plain != twin
+        || dark != [0.0, 0.0, 0.0]
+        || !(plain[0] > 0.0 && plain[2] > 0.0)
+        || (half[0] * 2.0 - one[0]).abs() > 1.0e-7
+        || (half[2] * 2.0 - one[2]).abs() > 1.0e-7
+        || sss_kernel::sss_surface_incident_shadowed(
+            pos, col, inten, [1.5, 1.0], pt, nrm,
+        )
+        .is_ok()
+        || sss_kernel::sss_surface_incident_shadowed(
+            pos, col, inten, [1.0, -0.1], pt, nrm,
+        )
+        .is_ok()
+    {
+        return Err("sss shadow kernel form/twin/loud");
+    }
+    n += 1;
+    // Analytic dispatch: occluder sphere on the
+    // light->entry segment dims to the shadow floor
+    // band; moved away or mode off is exactly lit.
+    let mut syn = synthetic_scene();
+    syn.shadow_mode = SHADOW_MODE_ANALYTIC;
+    let syn_atlas = bake_scene_shadow(&syn);
+    let entry = [0.0, 0.0, -7.0];
+    let to_light = [
+        syn.lights[0].pos[0] - entry[0],
+        syn.lights[0].pos[1] - entry[1],
+        syn.lights[0].pos[2] - entry[2],
+    ];
+    let ll = (to_light[0] * to_light[0]
+        + to_light[1] * to_light[1]
+        + to_light[2] * to_light[2])
+        .sqrt();
+    let face = [
+        to_light[0] / ll,
+        to_light[1] / ll,
+        to_light[2] / ll,
+    ];
+    syn.occluder_center = [
+        entry[0] + to_light[0] * 0.5,
+        entry[1] + to_light[1] * 0.5,
+        entry[2] + to_light[2] * 0.5,
+    ];
+    syn.occluder_radius = 0.8;
+    let blocked = sss_visibility_at(&syn, &syn_atlas, entry, face);
+    syn.occluder_center = [50.0, 50.0, -50.0];
+    let clear = sss_visibility_at(&syn, &syn_atlas, entry, face);
+    syn.occluder_center = [
+        entry[0] + to_light[0] * 0.5,
+        entry[1] + to_light[1] * 0.5,
+        entry[2] + to_light[2] * 0.5,
+    ];
+    syn.shadow_mode = SHADOW_MODE_OFF;
+    let off = sss_visibility_at(&syn, &syn_atlas, entry, face);
+    if !(blocked[0] < 0.2)
+        || clear[0] != 1.0
+        || off != [1.0, 1.0]
+    {
+        return Err("sss shadow analytic dispatch");
+    }
+    n += 1;
+    // Atlas dispatch (welcome softboxes sit behind the
+    // body, -z side): entry on the light-facing (-z)
+    // face is lit (normal offset defeats self-acne),
+    // entry on the far (+z) face with normal toward
+    // the lights is occluded by the body itself in
+    // the atlas (measured floor band).
+    let wel = welcome_scene();
+    if wel.shadow_mode != SHADOW_MODE_ATLAS {
+        return Err("sss shadow welcome mode drift");
+    }
+    let wel_atlas = bake_scene_shadow(&wel);
+    let lit_face = [
+        wel.cube_center[0],
+        wel.cube_center[1],
+        wel.cube_center[2] - wel.cube_half,
+    ];
+    let vis_lit =
+        sss_visibility_at(&wel, &wel_atlas, lit_face, [0.0, 0.0, -1.0]);
+    let far_face = [
+        wel.cube_center[0],
+        wel.cube_center[1],
+        wel.cube_center[2] + wel.cube_half,
+    ];
+    let vis_far =
+        sss_visibility_at(&wel, &wel_atlas, far_face, [0.0, 0.0, -1.0]);
+    if !(vis_lit[0] > 0.5 && vis_lit[0] <= 1.0)
+        || !(vis_lit[1] > 0.5 && vis_lit[1] <= 1.0)
+        || !(vis_far[0] < 0.2)
+        || !(vis_far[1] < 0.2)
+    {
+        return Err("sss shadow atlas lit/far face");
+    }
+    n += 1;
+    // Car entry: shadow-coupled incident never exceeds
+    // the unshadowed sum componentwise (occlusion only
+    // removes), and shadow_mode off reproduces the
+    // unshadowed kernel sum exactly.
+    let car = car_scene();
+    let car_atlas = bake_scene_shadow(&car);
+    let car_front = [
+        car.cube_center[0],
+        car.cube_center[1],
+        car.cube_center[2] + car.cube_half,
+    ];
+    let inc_shadow =
+        sss_incident_at(&car, &car_atlas, car_front, [0.0, 0.0, 1.0])?;
+    let inc_plain = sss_kernel::sss_surface_incident(
+        [car.lights[0].pos, car.lights[1].pos],
+        [car.lights[0].color, car.lights[1].color],
+        [car.lights[0].intensity, car.lights[1].intensity],
+        car_front,
+        [0.0, 0.0, 1.0],
+    )?;
+    let mut car_off = car;
+    car_off.shadow_mode = SHADOW_MODE_OFF;
+    let inc_off = sss_incident_at(
+        &car_off,
+        &car_atlas,
+        car_front,
+        [0.0, 0.0, 1.0],
+    )?;
+    let vis_car =
+        sss_visibility_at(&car, &car_atlas, car_front, [0.0, 0.0, 1.0]);
+    if inc_off != inc_plain
+        || !(inc_shadow[0] <= inc_plain[0] + 1.0e-9)
+        || !(inc_shadow[1] <= inc_plain[1] + 1.0e-9)
+        || !(inc_shadow[2] <= inc_plain[2] + 1.0e-9)
+        || !(vis_car[0] >= 0.0 && vis_car[0] <= 1.0)
+        || !(vis_car[1] >= 0.0 && vis_car[1] <= 1.0)
+    {
+        return Err("sss shadow car entry bound/twin");
+    }
+    n += 1;
+    // Field level: analytic occluder parked between
+    // the car headlights and the body front strictly
+    // reduces total SSS exitance in the materialised
+    // G-buffer vs the shadow-off twin, while diffuse
+    // (rgb - sss) stays bit-identical (separation).
+    let mut occ = car;
+    occ.shadow_mode = SHADOW_MODE_ANALYTIC;
+    occ.occluder_center = [
+        (car_front[0] + car.lights[0].pos[0]) * 0.5,
+        (car_front[1] + car.lights[0].pos[1]) * 0.5,
+        (car_front[2] + car.lights[0].pos[2]) * 0.5,
+    ];
+    occ.occluder_radius = 0.55;
+    let gb_occ = crate::gbuffer::materialize(&occ, preview_frame())?;
+    let gb_off =
+        crate::gbuffer::materialize(&car_off, preview_frame())?;
+    let mut sss_occ = 0.0f64;
+    let mut sss_off = 0.0f64;
+    // Diffuse = rgb - sss: identical up to f32
+    // add/subtract roundoff (sss term differs).
+    let mut diffuse_max = 0.0f32;
+    let mut i = 0usize;
+    while i < gb_occ.rgb.len() {
+        sss_occ += gb_occ.sss[i] as f64;
+        sss_off += gb_off.sss[i] as f64;
+        let dd = ((gb_occ.rgb[i] - gb_occ.sss[i])
+            - (gb_off.rgb[i] - gb_off.sss[i]))
+            .abs();
+        if dd > diffuse_max {
+            diffuse_max = dd;
+        }
+        i += 1;
+    }
+    if !(sss_off > 0.0)
+        || !(sss_occ < sss_off * 0.98)
+        || !(diffuse_max < 1.0e-6)
+    {
+        return Err("sss shadow field dimming/diffuse split");
+    }
+    n += 1;
+    // GPU chain: resolve declares the atlas binding,
+    // GLSL carries the sss_shadow dispatch, SPIR-V
+    // sane + deterministic.
+    let stages = gpu_stages();
+    let glsl = gpu_glsl(4).ok_or("sss shadow glsl resolve")?;
+    let modules = gpu_modules();
+    if stages[4].name != "resolve"
+        || stages[4].bindings != 6
+        || !glsl.contains("binding = 5")
+        || !glsl.contains("sss_shadow")
+        || !spirv_sane(&modules[4])
+        || modules[4] != gpu_modules()[4]
+    {
+        return Err("sss shadow gpu chain");
+    }
+    n += 1;
+    Ok(n)
+}

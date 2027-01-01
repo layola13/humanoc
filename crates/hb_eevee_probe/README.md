@@ -429,6 +429,39 @@ radiance cannot reach it), centre body-mirror
 -17.86, left streak +11.17, corner diffuse
 over, SH extraction/volume bake blocked.
 
+Halo-kernel round (line 4): the pow6 skybox lobe
+was a kernel-width defect (TL/top-mid already on
+bob traced, TR -27.78 / right-mid -38.24 in the
+previous round's regions; any gain lift washes
+the aligned TL). The skybox now reads the
+prefiltered env: cos^p kernel p = 3 (GGX
+equivalent of blur roughness 0.63,
+p = 2/alpha^2 - 2) with energy-conserving
+amplitude ENV_LOBE_GAIN * (p+1)/7 (hemisphere
+integral of cos^p), peak drops / tails rise,
+nothing injected; below the horizon only the
+studio base mixes toward the floor bounce, the
+lobes keep the halo (IBL form keeps the
+whole-sum mix). Factorial: p = 2 TR -5.2 but
+TL +3.8 -> -13.5 (rejected), p = 4 TL -2.4 /
+TR -18.0 (rejected). Measured shipped
+(SwiftShader 854x480): reflect+bloom zone
+38.03 -> 38.01 vs bob traced 39.59, planar
++15.09, env +2.81, interaction +2.18,
+bloom_planar +15.68, p999 gap +39.8, reflection
+plainly visible, planar-off none; env-off
+34.60 / both-off 21.69 unchanged. Background
+byte lum TL 91.1 -> 80.2 (bob 87.3), top-mid
+55.9 -> 63.8 (bob 58.4), TR 38.8 -> 54.8
+(bob 66.6), right x700-854/y60-300 28.4 ->
+34.9 (bob 55.9); floor bands x0-150 +11.2 ->
++8.9, centre x300-450 -17.8 unchanged.
+Selftest 121 -> 122, welcome checks 19.
+Residual: right warm halo still under (finite-
+panel fog scatter / envAtlas asset), centre
+body-mirror -17.8, top-mid +5.4 over, SH
+extraction/volume bake blocked.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:

@@ -590,6 +590,31 @@ let () =
        (value "welcome_probe_l2_rel_max")
        (value "car_sss_front_incident_b")
        (value "car_sss_back_incident_b"));
+  (* SSS entry shadow coupling: car body sits outside
+     both headlight shadow frustums (visibility exactly
+     1, frame unchanged), welcome light-facing entry is
+     lit in the atlas, and an analytic occluder between
+     headlight and body strictly dims SSS exitance. *)
+  check "sss shadow coupling"
+    (value "car_sss_shadow_vis0" = 1.
+     && value "car_sss_shadow_vis1" = 1.
+     && value "car_sss_shadow_vis_min" = 1.
+     && value "car_sss_shadow_vis_mean" = 1.
+     && value "welcome_sss_shadow_vis0" > 0.5
+     && value "welcome_sss_shadow_vis0" <= 1.
+     && value "welcome_sss_shadow_vis1" > 0.5
+     && value "welcome_sss_shadow_vis1" <= 1.
+     && value "car_sss_shadow_field_ratio" > 0.
+     && value "car_sss_shadow_field_ratio" < 0.98)
+    (Printf.sprintf
+       "car vis %.3f/%.3f min %.3f welcome vis %.3f/%.3f \
+        field ratio %.4f"
+       (value "car_sss_shadow_vis0")
+       (value "car_sss_shadow_vis1")
+       (value "car_sss_shadow_vis_min")
+       (value "welcome_sss_shadow_vis0")
+       (value "welcome_sss_shadow_vis1")
+       (value "car_sss_shadow_field_ratio"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
@@ -608,7 +633,7 @@ let () =
       "src/selftest_light_probe.rt";
       "src/gpu_sss.rt"; "src/selftest_sss_reject.rt";
       "src/gbuffer.rt"; "src/selftest_gbuffer.rt";
-      "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/scene_desc.rt";
+      "src/sss_rgb.rt"; "src/selftest_sss_rgb.rt"; "src/sss_frame.rt"; "src/selftest_sss_frame.rt"; "src/selftest_sss_split.rt"; "src/selftest_sss_shadow.rt"; "src/scene_desc.rt";
       "src/gpu_main.rt"; "probe.ml"; "gpu_probe.ml" ]
   in
   List.iter

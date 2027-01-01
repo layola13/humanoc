@@ -70,10 +70,18 @@ diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
 channel consumed in composite resolve, surface-coupled:
 entry irradiance at the hit point/face normal
-(colour*intensity/dist^2 * max(ndl,0), back face
-exactly 0) + grazing slab thickness/cos_view capped
-3x, replacing the flat body-centre incident; cone/
-shadow exclusion registered, test channel only;
+(colour*intensity/dist^2 * max(ndl,0) * shadow
+visibility, back face exactly 0) + grazing slab
+thickness/cos_view capped 3x, replacing the flat
+body-centre incident; shadow coupling executed --
+per-light visibility from the same dispatch scatter
+uses (off exact twin / analytic occluder sphere /
+PCSS atlas at a normal-offset point, GPU resolve
+atlas binding 5; car body outside both headlight
+frustums so car visibility is exactly 1 and the car
+frame is unchanged, welcome light-facing entry
+0.779/1.000, analytic occluder field ratio 0.4045);
+cone exclusion registered, test channel only;
 object-id/depth rejection gather with renormalisation,
 CPU + GPU taps 64..128 sharp-edge/constant-preserved;
 rejection now also runs over the materialised scene
@@ -141,8 +149,9 @@ from analytic proxies, not a captured cubemap/true
 GI bake; shadow
 atlas likewise analytic occluder proxies, not true
 GLB depth; PCSS blocker search window 3x3 + penumbra
-cap 4 texels truncate wider penumbrae), SSS cone/
-shadow-coupled entry (rejection executes over the
+cap 4 texels truncate wider penumbrae), SSS cone-
+coupled entry (shadow-coupled entry executed, see
+above; rejection executes over the
 materialised analytic-geometry G-buffer; cross-line
 deferred/GLB G-buffer merge not wired -- body is still
 the analytic cube proxy), history reprojection
