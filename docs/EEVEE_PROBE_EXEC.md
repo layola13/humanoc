@@ -843,3 +843,97 @@ traced 唯一验收）。同树基线先精确复现 42.09。
   （SH/volume）、SH extraction、volume bake
   同前 blocked。上节「地板区超 +2.50」supersede
   为 -0.57（含抵消，见上）。
+
+## 非地板 part 解码一致性 + 双探针 select 真执行（线4，2027-01-01 本地实测）
+
+攻上节登记两项：其余 part albedo sRGB 未解码、
+多探针 select/influence blocked。入口同
+`welcome_probe.ml`（SwiftShader 软件 Vulkan，
+非真显卡；帧只进 build/，bob traced 唯一验收）。
+同树基线先精确复现 reflect+bloom zone 39.02。
+
+- 分区诊断（先量后修，y>=300 byte，bloom 帧
+  vs bob traced）：x0-150 +10.93（planar 贡献
+  +10.07，bob 该带总亮度约等于我方 both-off，
+  即 bob 远左地板几乎无反射、我方 streak 摊
+  入）、x150-300 +8.46、中心 x300-450 -17.22
+  （planar 仅 +10.48，capture body 正面亮度
+  约 bob 0.72，中心欠是 capture body 亮度+
+  镜像位置，不是反射整体弱）、角落-L
+  21.2,25.6,26.4 vs bob 9.6,13.0,11.7。
+  列剖面：我方 streak 核 x150-250、bob 宽
+  lobe x150-350；body 镜像核位置亦偏移
+  （登记残余，不靠移 panel/camera 追）。
+- 落地一（解码一致性）：soup albedo/emissive
+  在 `welcome_glb::build_soup` 经
+  `reflect_core::srgb_decode3` 单源解码（eye
+  0.17,0.13,0.2 -> 线性约 0.025,0.015,0.033；
+  cheek G 0.44 -> 0.163；softbox emissive
+  teal R 0.75 -> 0.523，辐射饱和不再近白）；
+  params 颜色拼写（logo/softbox/eye/cheek/
+  light 三色 + welcomeEnv 前 fill 瓣字面量）
+  在 `params_glsl` 同源解码。body 渐变字面量
+  已是 #ffab45/#f06530 的解码值，自测钉死
+  防双解码。BG 保持 raw 登记：背景 pass/fog
+  读它作标定辐射代理（BG*0.30），缺的是
+  env-skybox 辐射项，解码到近黑只会掩盖。
+- Factorial（SwiftShader 854x480，zone byte）：
+  soup 解码 39.02 -> 38.55（streak 带
+  +8.46 -> +6.76，左 +10.93 -> +10.80，中心
+  -17.22 -> -17.51）；+params 解码 -> 37.85
+  （streak +6.44，左 +10.22，中心 -18.13，
+  both-off 22.30 -> 21.69，panel-L R/G
+  0.92 -> 0.85 向 bob 0.72 靠）。解码去的是
+  过读能量，zone 落到 bob 下方含左右超/中心
+  欠抵消，如实登记不冒充逐区达标。
+- 落地二（双探针 select 真执行）：第二探针
+  (1.9,-0.6,0.8) 右前真 scene cubemap capture
+  （18 parts 六面 256²，env 关）-> 八面体
+  atlas + GGX convolve（peak mip0 2.642、
+  mean 0.0520、bright>1 245px；probe1
+  2.649/0.0413/125px）；`cubemap.rt` influence
+  权重 CPU 参考（sphere 形
+  clamp01((1-d)/falloff)，distance 3.2、
+  falloff 0.5，归一化权重和恒 1、远场回退
+  probe1 不黑）+ GLSL 单源
+  `sampleAtlasSelect`，全部 env 采样（地板/
+  body specular + diffuse）按权重混合两张
+  捕获 atlas，各自 box-parallax 重瞄。analytic
+  atlas 均值约 scene 的 5 倍，混入即注能量，
+  故双探针均为真捕获。select-off A/B twin
+  （probe1 only）delta mean +0.000012、abs
+  mean 0.000081、3141px，门约实测 60%。
+- 实测（落地后）：reflect+bloom zone
+  37.85 -> 37.96（bob 39.59，-1.63）、on
+  37.35、planar-off 22.16、env-off 34.60、
+  both-off 21.69；贡献 planar +15.19、env
+  +2.75、interaction +2.28、bloom_planar
+  +15.77、p999 gap +39.8，reflect 肉眼可见
+  （目检并排 panel streak + body/logo 镜像
+  清晰，planar-off 无反射）。分区 x0-150
+  +10.28、x150-300 +6.45、中心 -17.90、
+  x450-600 -8.28、角落-L 仍超 bob。selftest
+  116 -> 118、welcome checks 15 -> 19、
+  gpu_probe 6 全绿。证据新增
+  `-cubemap2.ppm`/`-scene-atlas2.ppm`/
+  `-select-off.ppm`/`-select-diff.ppm`。
+- 门重标（如实登记）：composite combined
+  0.0204 -> 0.0193（解码去过读），旧门 0.02
+  坐在基线实测 98%，任何正确去能量都误触，
+  改 0.013（约实测 2/3）；bloom env-coupled
+  floor glow 9.96e-6，门 1e-5 -> 5e-6（原
+  sizing 规则实测一半，env 贡献均值仍
+  0.0089/247517px）。负向探针：soup 解码
+  回退自测挂（welcome soup expansion，
+  exit 1）；probe2 位塌到 probe1 位 select
+  delta 恰 0 挂门（exit 1）；无 ICD exit 3
+  loud BLOCKED、无帧。均已还原。
+- Blocked/残余：左 streak 位置/宽度 vs bob
+  diffuse lobe（x0-150 +10.28）、中心 body
+  镜像欠 -17.90（capture body 直射/env 标定
+  + 镜像位置，非色彩空间）、角落 diffuse
+  超、BG env-skybox 辐射缺、证据 tonemap
+  暗部抬升；N 探针 atlas-array 通用 select
+  shader、SH extraction、volume bake 同前
+  blocked。上节「其余 part 未解码 / 多探针
+  select blocked」supersede。

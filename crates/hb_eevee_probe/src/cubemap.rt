@@ -35,6 +35,62 @@ pub const CUBEMAP_FACE_EXTENT: usize = 256;
 /// the radiance the floor/body env terms sample.
 pub const CUBEMAP_PROBE_POS: [f64; 3] = [0.0, -1.8, 0.7];
 
+/// Second probe position (multi-probe select round):
+/// right-front of the body, clear of every part
+/// (body half-width ~0.56, warm softbox centre
+/// (2.8,1.7,1.3)), so its capture reads the body
+/// right/logo side, the warm panel and the right
+/// floor -- the radiance probe 1 sees only at a
+/// grazing angle. Env sampling blends the two
+/// captured atlases by influence weight (below);
+/// both atlases are true scene captures, so the
+/// blend redistributes captured radiance and never
+/// injects the analytic lobe's fitted energy.
+pub const CUBEMAP_PROBE2_POS: [f64; 3] = [1.9, -0.6, 0.8];
+
+/// Influence sphere radius + falloff for probe
+/// selection, sphere.rt influence form:
+/// factor = clamp01((1 - d) / falloff) with
+/// d = |point - probe| / distance. At the body
+/// centre both probes read ~0.8 (near-even blend);
+/// left floor reads probe 1 dominant, right floor
+/// probe 2 dominant, far corners fall to the
+/// nearer probe by normalisation (never black).
+pub const SELECT_INFLUENCE_DISTANCE: f64 = 3.2;
+pub const SELECT_FALLOFF: f64 = 0.5;
+
+/// Raw influence factor of one probe at a point
+/// (sphere::influence_factor ellipsoid form with
+/// scale = bias = 1/falloff). Non-finite point
+/// reads 0 (loud at the weights level below).
+pub fn probe_influence(point: Vec3, probe: [f64; 3]) -> f64 {
+    if !point.is_finite() {
+        return 0.0;
+    }
+    let d = point
+        .sub(vec3(probe[0], probe[1], probe[2]))
+        .length()
+        / SELECT_INFLUENCE_DISTANCE;
+    crate::types::clamp01((1.0 - d) / SELECT_FALLOFF)
+}
+
+/// Normalised two-probe select weights at a point:
+/// (w1, w2) summing to exactly 1 wherever either
+/// probe has influence; both-zero (far outside the
+/// studio) falls back to probe 1 alone, never a
+/// black env sample. CPU mirror of the GLSL
+/// sampleAtlasSelect weights (select_glsl).
+pub fn probe_select_weights(point: Vec3) -> (f64, f64) {
+    let a = probe_influence(point, CUBEMAP_PROBE_POS);
+    let b = probe_influence(point, CUBEMAP_PROBE2_POS);
+    let s = a + b;
+    if s <= 0.0 {
+        (1.0, 0.0)
+    } else {
+        (a / s, b / s)
+    }
+}
+
 /// Face basis (right, up, forward) per face index
 /// 0..6 = +x -x +y -y +z -z. Orthonormal, and
 /// right x up = -forward (the welcome raster
@@ -139,10 +195,11 @@ pub fn face_uv_to_dir(
 /// reads the radiance in the direction the reflected
 /// ray actually travels through the room, not the
 /// direction from the probe alone. Multi-probe
-/// selection / influence blending stays loud blocked
-/// (single probe, weight 1); diffuse irradiance
-/// keeps the uncorrected normal sample (SH/volume
-/// face, registered).
+/// selection (select round) re-aims from each
+/// probe through the same box and blends by
+/// influence weight; diffuse irradiance samples
+/// the same select blend along the normal (SH
+/// extraction proper stays registered blocked).
 pub const PARALLAX_BOX_MIN: [f64; 3] = [-3.4, -2.6, 0.0];
 pub const PARALLAX_BOX_MAX: [f64; 3] = [3.4, 2.6, 2.6];
 
@@ -221,7 +278,8 @@ pub fn parallax_corrected_dir(
 /// still shades; CPU reference is loud instead).
 pub fn parallax_glsl(parallax_on: bool) -> String {
     format!(
-        "vec3 parallaxCorrectedDir(vec3 p, vec3 dir) {{\n\
+        "vec3 parallaxCorrectedDirFrom(vec3 p, vec3 dir,\n\
+             vec3 probe) {{\n\
              vec3 d = normalize(dir);\n\
              vec3 mn = vec3({:.6}, {:.6}, {:.6});\n\
              vec3 mx = vec3({:.6}, {:.6}, {:.6});\n\
@@ -238,10 +296,13 @@ pub fn parallax_glsl(parallax_on: bool) -> String {
                  return d;\n\
              }}\n\
              vec3 hit = p + d * tMax;\n\
-             vec3 probe = vec3({:.6}, {:.6}, {:.6});\n\
              vec3 cd = hit - probe;\n\
              float cl = length(cd);\n\
              return cl > 0.000001 ? cd / cl : d;\n\
+         }}\n\
+         vec3 parallaxCorrectedDir(vec3 p, vec3 dir) {{\n\
+             return parallaxCorrectedDirFrom(p, dir,\n\
+                 vec3({:.6}, {:.6}, {:.6}));\n\
          }}\n\
          vec3 sampleAtlasParallax(vec3 p, vec3 dir,\n\
              float roughness) {{\n\
@@ -259,6 +320,57 @@ pub fn parallax_glsl(parallax_on: bool) -> String {
         CUBEMAP_PROBE_POS[0],
         CUBEMAP_PROBE_POS[1],
         CUBEMAP_PROBE_POS[2],
+        if parallax_on { 1.0 } else { 0.0 },
+    )
+}
+
+/// GLSL two-probe select (select round): influence
+/// weights (CPU mirror probe_select_weights,
+/// constants injected single source) blend the two
+/// captured atlases, each sampled along its own
+/// box-parallax-corrected direction. The caller
+/// defines sampleAtlas / sampleAtlas2 (bindings
+/// 0/1) and includes parallax_glsl first.
+/// `select_on=false` bakes the A/B control (probe 1
+/// only, weight exactly (1,0)) so the factorial
+/// isolates selection by pixel difference;
+/// parallax_on=false keeps raw directions in both
+/// probes (the parallax A/B stays orthogonal).
+pub fn select_glsl(parallax_on: bool, select_on: bool) -> String {
+    format!(
+        "float probeInfluence(vec3 p, vec3 probe) {{\n\
+             float d = length(p - probe) / {:.6};\n\
+             return clamp((1.0 - d) / {:.6}, 0.0, 1.0);\n\
+         }}\n\
+         vec3 sampleAtlasSelect(vec3 p, vec3 dir,\n\
+             float roughness) {{\n\
+             vec3 probe1 = vec3({:.6}, {:.6}, {:.6});\n\
+             vec3 probe2 = vec3({:.6}, {:.6}, {:.6});\n\
+             float a = probeInfluence(p, probe1);\n\
+             float b = {:.1} > 0.5\n\
+                 ? probeInfluence(p, probe2) : 0.0;\n\
+             float s = a + b;\n\
+             float w1 = s > 0.0 ? a / s : 1.0;\n\
+             float w2 = s > 0.0 ? b / s : 0.0;\n\
+             vec3 d1 = {:.1} > 0.5\n\
+                 ? parallaxCorrectedDirFrom(p, dir, probe1)\n\
+                 : normalize(dir);\n\
+             vec3 d2 = {:.1} > 0.5\n\
+                 ? parallaxCorrectedDirFrom(p, dir, probe2)\n\
+                 : normalize(dir);\n\
+             return sampleAtlas(d1, roughness) * w1\n\
+                 + sampleAtlas2(d2, roughness) * w2;\n\
+         }}\n",
+        SELECT_INFLUENCE_DISTANCE,
+        SELECT_FALLOFF,
+        CUBEMAP_PROBE_POS[0],
+        CUBEMAP_PROBE_POS[1],
+        CUBEMAP_PROBE_POS[2],
+        CUBEMAP_PROBE2_POS[0],
+        CUBEMAP_PROBE2_POS[1],
+        CUBEMAP_PROBE2_POS[2],
+        if select_on { 1.0 } else { 0.0 },
+        if parallax_on { 1.0 } else { 0.0 },
         if parallax_on { 1.0 } else { 0.0 },
     )
 }
@@ -458,6 +570,44 @@ pub fn selftest_cubemap() -> Result<usize, &'static str> {
             }
         }
         None => return Err("cubemap parallax axis"),
+    }
+    n += 1;
+    // Two-probe select weights (select round): sum
+    // to 1 everywhere, probe 1 dominant on the left
+    // floor, probe 2 dominant on the right floor,
+    // near-even at the body centre, far outside the
+    // studio falls back to probe 1 (never black),
+    // influence is 1 at the probe and 0 at the
+    // influence boundary.
+    let body = probe_select_weights(vec3(0.0, 0.0, 0.48));
+    let left = probe_select_weights(vec3(-2.0, -1.0, 0.0));
+    let right = probe_select_weights(vec3(2.0, -1.0, 0.0));
+    let far = probe_select_weights(vec3(50.0, 50.0, 50.0));
+    if (body.0 + body.1 - 1.0).abs() > 1e-12
+        || (left.0 + left.1 - 1.0).abs() > 1e-12
+        || !(left.0 > left.1 && right.1 > right.0)
+        || body.0 < 0.35
+        || body.0 > 0.65
+        || far != (1.0, 0.0)
+        || probe_influence(
+            vec3(
+                CUBEMAP_PROBE_POS[0],
+                CUBEMAP_PROBE_POS[1],
+                CUBEMAP_PROBE_POS[2],
+            ),
+            CUBEMAP_PROBE_POS,
+        ) != 1.0
+        || probe_influence(
+            vec3(
+                CUBEMAP_PROBE_POS[0]
+                    + SELECT_INFLUENCE_DISTANCE,
+                CUBEMAP_PROBE_POS[1],
+                CUBEMAP_PROBE_POS[2],
+            ),
+            CUBEMAP_PROBE_POS,
+        ) != 0.0
+    {
+        return Err("cubemap probe select weights");
     }
     n += 1;
     Ok(n)

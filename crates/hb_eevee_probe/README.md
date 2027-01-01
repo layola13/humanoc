@@ -344,16 +344,59 @@ streak/env fallback over, centre body-mirror
 band under (-17.22), corner diffuse still over
 bob, non-floor part albedo decode pending.
 
+Decode + multi-probe select round (line 4):
+non-floor part albedo/emissive and params colour
+spellings (logo/softbox/eye/cheek/light colours)
+now decode sRGB->linear once (soup build_soup +
+params_glsl, srgb_decode3 single source; body
+gradient pinned already-linear, BG raw registered
+radiance proxy). Factorial: soup decode zone
+39.02 -> 38.55, +params decode -> 37.85 (streak
+band x150-300 +8.46 -> +6.44, panel saturation
+toward bob teal; centre -17.22 -> -18.13, body
+capture brightness is the centre term, not
+colour space). Two-probe select really executed:
+second true scene cubemap capture at (1.9,-0.6,
+0.8) + GGX atlas, influence-blended with probe 1
+in every env sample (specular + diffuse, each
+box-parallax re-aimed from its own probe;
+cubemap CPU weights + GLSL single source,
+select-off A/B twin delta abs mean 0.000081 /
+3141 px, gate trips at exactly 0 when probe 2
+collapses onto probe 1). Measured (SwiftShader
+854x480): reflect+bloom zone 37.96 vs bob traced
+39.59, on 37.35, planar-off 22.16, env-off
+34.60, both-off 21.69, planar +15.19, env
++2.75, interaction +2.28, bloom_planar +15.77,
+p999 gap +39.8, reflection plainly visible,
+planar-off none; bands x0-150 +10.28, x150-300
++6.45, centre x300-450 -17.90, corner-L still
+over bob. Selftest 116->118, welcome checks
+15->19, gpu_probe 6. Gates re-sized ~2/3 of
+measured where decode removed over-read energy
+(composite combined floor 0.02 -> 0.013, bloom
+env-coupled floor 1e-5 -> 5e-6), registered.
+Negative probes: soup decode revert trips
+selftest, probe2=probe1 select delta exactly 0
+trips gate, bad ICD exit 3 BLOCKED no frame.
+Residual: left streak placement/width vs bob
+diffuse lobe, centre body-mirror deficit (body
+direct/env calibration + mirror placement),
+corner diffuse over, BG env-skybox radiance
+missing, SH extraction/volume bake blocked.
+
 ## Loud blocked / residuals
 
 - GPU execution still blocked:
   SH extraction/sum + roughness mix-to-SH shader,
-  sunlight extraction, probe select shader, irradiance
-  atlas composition, volume/surfel bake passes
+  sunlight extraction, irradiance atlas composition,
+  volume/surfel bake passes
   (LightEval/RayBuild/LightPropagate/IrradianceCapture/
-  IrradianceOffset/Bounds), viewport display passes,
-  multi-probe parallax/influence selection in the
-  GPU sample (single-probe box projection landed).
+  IrradianceOffset/Bounds), viewport display passes.
+  (Two-probe influence select + per-probe box
+  parallax landed in the welcome GPU sample;
+  general N-probe atlas-array select shader stays
+  blocked.)
   `*_gpu_blocked()` returns a loud error for those
   faces. Bob traced remains the acceptance truth; no
   probe frame enters preview/similarity/verify.
