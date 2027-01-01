@@ -63,7 +63,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
 | camera-frame/hdr | 4 | 412 | — | 未映射（HDR present 形态有） |
 | camera-frame/ink-outline | 4 | 671 | examples/playcanvas_ink_outline | 已建例（下表，线4第8例，86±5） |
-| camera-frame/lens-flare | 4 | 553 | — | 未映射 |
+| camera-frame/lens-flare | 4 | 553 | examples/playcanvas_lens_flare | 已建例（下表，线4第10例，83±5） |
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例，90 恰线±5） |
 | camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例，线5 攻90轮 88±5 未达 90） |
@@ -76,14 +76,14 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | demos/villa-sales | 4 | 1561 | — | 未映射 |
 | demos/welcome | 3 | 540 | examples/playcanvas_welcome | 已建例（下表，90 恰线±5） |
 
-已建例 9/20（welcome/car/shafts/anti-aliasing/taa/
+已建例 10/20（welcome/car/shafts/anti-aliasing/taa/
 volumetric-fog/volumetric-fog-local-lights/ink-outline/
-auto-exposure），未建 11/20。
+auto-exposure/lens-flare），未建 10/20。
 已建例是形态重建（main.rt + gen.ml + .humanoc），不是
 上游 example.mjs 抄码；其中各例均已真接 hb_pc_* 校验/
 声明面（Extract 等价 welcome 56/car 246/shafts 20/
 anti-aliasing 764/taa 20/volumetric-fog 24/local-lights
-109/ink-outline 23/auto-exposure 25 语义行）；相似度/
+109/ink-outline 23/auto-exposure 25/lens-flare 61 语义行）；相似度/
 verify 口径见 SIMILARITY/BEVY_EXAMPLES 与 PLAYCANVAS_EVAL，
 fast 帧永不进验收。
 
@@ -363,9 +363,45 @@ AutoExposureEffect 直方图适应（无 slot，参数已
 登记）、Ammo 物理/角色控制器/输入、env IBL 真采样、
 vignette 执行 blocked。150 帧交 Action。
 
+## lens-flare（camera-frame/lens-flare → examples/playcanvas_lens_flare）
+
+上游：example.mjs+controls.jsx 553 行。humanoc：main.rt
+634 + gen.ml 643 + .humanoc 105 行（线4 第10例，
+2027-01-01；与线3 在建 custom-compose-shader 不同例）。
+资产真载：aerial_rocks_02_diff_1k.jpg（254462B md5
+1023e682…）+ 15 张 lens-flare shape PNG（glow_soft/
+disc/rim、halo、iris_hexagon/round/pentagon/triangle、
+spike_6、burst_star、glint、anamorphic_streak/glow、
+spectrum_arc/smudge，逐个 pinned size+md5 在 gen.ml），
+fetch 不进仓（全量资产克隆缓存见资产线 pc_assets）。
+
+映射/残余：上游原语原样（ground 120×1×120 tiling12、
+5 岩墙/柱 tiling3、3 灯 pole+emissive bulb、2 spot
+mast+fixture 球近似登记）；flare 元素以真 shape 纹理
+emissive alpha billboard 落 t=0 屏幕位（sun 轴 offset
+0..2.6、lamp glow/spike、spot glow/streak/glint，共
+25 元素），渐变 backdrop 代偿 DynamicSky 日落。线4
+真接 hb_pc_*：PcApp 四系统（Render/Camera/Light/
+Script，上游原样）+ typed camera/light/render/script
+行（sun shadow2048/60、3 omni intensity2/range14、2
+spot intensity6/range40 cone outer25/20 inner0.6×）、
+16 纹理资产登记+ListLoader 停 Loading、rock gloss0.3/
+bulb emissiveIntensity12 material 值物化、
+LightingParams atlas 2048、CameraFrame Neutral/
+samples4/bloom0.02/depth map 声明+链序探针，共享
+World matched=50/foreign=1，probes=17、Extract 等价
+61 行，bob traced spp8 preview 入 preview/png/
+verify ok 42 parts/7 lights，相似度 83±5 估
+（34/24/25，低于 90 如实；16:9 vs 缩略图 4:3 墙体
+偏小、天空偏粉、鬼影偏实）。残余：LensFlareEffect
+屏幕空间 pass+occlusion fade 执行（hb_pc_post 无
+slot，billboard 代偿）、DynamicSky IBL/天空真采样、
+spot sweep 动画、CameraControls 输入 blocked。
+150 帧交 Action。
+
 ## 残余
 
-- 11/20 未建；camera-frame 其余例多有形态子面
+- 10/20 未建；camera-frame 其余例多有形态子面
   （SSAO/HDR/bloom）但无独立例与对照帧，不计完成。
 - 已建未达 90：anti-aliasing 89±5、volumetric-fog
   86±5、local-lights 82±5；welcome/taa 90 恰线±5

@@ -581,3 +581,14 @@ lights，Extract 等价 ok 25 行，traced 注册表 spp8）；
 150 帧交 Action。相似度 80±5（31/23/26，低于 90
 如实；缩略图隧道侧门、我方庭院侧拱门偏亮）登记
 docs/SIMILARITY.md 非 bevy 节。
+
+PlayCanvas lens-flare（2027-01-01 线4 第10例）：
+examples/playcanvas_lens_flare（真 rock 纹理原语场景
++ 15 真 flare shape 纹理 25 billboard 元素 + 渐变
+backdrop 代偿 DynamicSky，2D UI 排除），本地 bob
+854×480 traced spp8 单帧入 png/playcanvas_lens_flare.png
+（verify ok 42 parts/7 lights，Extract 等价 ok 61 行，
+traced 注册表 spp8）；150 帧交 Action。相似度 83±5
+（34/24/25，低于 90 如实；flare pass blocked
+billboard 代偿、天空偏粉、鬼影偏实）登记
+docs/SIMILARITY.md 非 bevy 节。

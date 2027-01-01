@@ -1101,3 +1101,16 @@ Action。不入 bevy 275 分母。
 |---|---|---|---|---|---|
 | playcanvas_ink_outline | 37 | 24 | 25 | **86 ±5 未达90** | house 真资产 2 节点 scale100 补丁 + 2506 重复面退化去重、20 气泡上游 LCG t=0、90 火花星 billboard、渐变 backdrop 代偿 env sky；PcApp 五系统（含 ParticleSystem）真接 hb_pc_*、matched=12、probes=16、Extract 等价 ok 23 行、bob traced spp8 854x480 verify ok 9 parts/2 lights；残差 ink 描边 depth/colour edge pass 执行 blocked（hb_pc_post 无 slot，grab+depth 需求已声明）、气泡 iridescence/动画、火花粒子运动、env IBL 真采样 blocked，天空偏淡/地平带；150 帧交 Action |
 | playcanvas_auto_exposure | 31 | 23 | 26 | **80 ±5 未达90** | fps-map 真资产 11 part 矩阵链烘焙（entity euler -90 双符号探针证 chain 本身 Y-up、登记偏差）+ unlit→emissiveTexture 烘焙贴图、sky 面代偿 env sky；PcApp 六系统（含 Collision/RigidBody）真接、matched=14、probes=16、Extract 等价 ok 25 行、bob traced spp8 verify ok 12 parts/1 lights；残差 auto-exposure 直方图适应 blocked（无 slot）、Ammo 物理/角色控制器/输入、env IBL、vignette 执行 blocked，机位为庭院侧拱门 vs 缩略图隧道侧门；150 帧交 Action |
+
+### PlayCanvas lens-flare（2027-01-01 线4 第10例）
+
+对照基准：上游 thumbnail-large + 源码参数
+（camera-frame/lens-flare）。真资产 pinned fetch
+size+md5 不进仓（aerial_rocks jpg 254462/1023e682 +
+15 flare shape PNG），无程序化代理冒充真资产。
+bob traced 唯一验收，fast/fastpl 不进台账；150 帧交
+Action。不入 bevy 275 分母。
+
+| 例 | 构 | 光 | 色 | 总 | 形态/残差 |
+|---|---|---|---|---|---|
+| playcanvas_lens_flare | 34 | 24 | 25 | **83 ±5 未达90** | 上游原语原样（岩地/5 墙柱 tiling 真纹理、3 灯 2 spot）+ 25 flare 元素真 shape 纹理 billboard t=0 屏幕位 + 渐变 backdrop 代偿 DynamicSky；PcApp 四系统真接 hb_pc_*、matched=50、probes=17、Extract 等价 ok 61 行、bob traced spp8 854x480 verify ok 42 parts/7 lights；残差 LensFlare pass/occlusion 执行 blocked（hb_pc_post 无 slot）、DynamicSky IBL、spot sweep、CameraControls blocked，16:9 墙偏小/天空偏粉/鬼影偏实；150 帧交 Action |

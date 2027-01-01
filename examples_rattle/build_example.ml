@@ -35,7 +35,8 @@
         playcanvas_anti_aliasing / playcanvas_taa /
         playcanvas_volumetric_fog /
         playcanvas_volumetric_fog_local_lights / playcanvas_ink_outline /
-        playcanvas_auto_exposure additionally link the
+        playcanvas_auto_exposure / playcanvas_lens_flare /
+        additionally link the
         seven hb_pc_* crates, same specs
         as tools/build.ml, so their main.rt can truly call the
         PlayCanvas framework/material/asset/post/renderer
@@ -393,6 +394,7 @@ let () =
     || name = "playcanvas_volumetric_fog_local_lights"
     || name = "playcanvas_ink_outline"
     || name = "playcanvas_auto_exposure"
+    || name = "playcanvas_lens_flare"
   in
   let pc_specs =
     if pc_example then
