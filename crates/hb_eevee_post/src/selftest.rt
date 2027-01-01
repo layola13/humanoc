@@ -533,6 +533,165 @@ pub fn run_all() -> PostResult<usize> {
         "chain invalid config loud")?;
     n += check(Size::new(0, 10).is_err(), "size zero loud")?;
 
+    // ---- deferred GBuffer artifact contract ----
+    {
+        use crate::gbuffer_artifact::{
+            decode_depth_byte, decode_gbuffer,
+            decode_normal_bytes, depth_quant_step_m,
+            encode_depth_byte, film_jitter_offsets,
+            parse_stats_coverage, pos_view_from_depth,
+            static_velocity_motion, GBUFFER_FAR,
+            GBUFFER_H, GBUFFER_NEAR, GBUFFER_W,
+        };
+        // Depth byte roundtrip within half quant step;
+        // clear byte 0 = far, byte 255 = near.
+        let z = 3.45f64;
+        let back = decode_depth_byte(encode_depth_byte(z));
+        n += check(
+            (back - z).abs() <= depth_quant_step_m() * 0.5
+                + 1.0e-9
+                && approx(decode_depth_byte(0), GBUFFER_FAR)
+                && approx(
+                    decode_depth_byte(255), GBUFFER_NEAR)
+                && (depth_quant_step_m() - 79.5 / 255.0)
+                    .abs() < 1.0e-12,
+            "gbuffer depth byte decode/quant step")?;
+        // Normal: deferred +z forward flips to post
+        // +z toward camera; black = uncovered.
+        let (nrm, cov) =
+            decode_normal_bytes([128, 128, 0]);
+        let (bg, bg_cov) = decode_normal_bytes([0, 0, 0]);
+        n += check(
+            cov && nrm[2] > 0.99 && !bg_cov
+                && approx(bg[2], 1.0),
+            "gbuffer normal flip/uncovered")?;
+        // Centre pixel pos is on-axis at -depth.
+        let p = pos_view_from_depth(
+            GBUFFER_W / 2, GBUFFER_H / 2,
+            GBUFFER_W, GBUFFER_H, 4.0);
+        n += check(
+            p[0].abs() < 0.01 && p[1].abs() < 0.01
+                && approx(p[2], -4.0),
+            "gbuffer pos reconstruct centre")?;
+        // Full-size synthetic artifact decode + loud
+        // negatives (wrong size, non-gray depth).
+        let npix = (GBUFFER_W * GBUFFER_H) as usize;
+        let mut dppm: Vec<u8> = format!(
+            "P6\n{} {}\n255\n", GBUFFER_W, GBUFFER_H)
+            .into_bytes();
+        let mut nppm = dppm.clone();
+        let mut i = 0usize;
+        while i < npix {
+            let b = if i % 2 == 0 { 246u8 } else { 0u8 };
+            dppm.push(b);
+            dppm.push(b);
+            dppm.push(b);
+            if i % 2 == 0 {
+                nppm.push(128);
+                nppm.push(128);
+                nppm.push(0);
+            } else {
+                nppm.push(0);
+                nppm.push(0);
+                nppm.push(0);
+            }
+            i += 1;
+        }
+        let gb = match decode_gbuffer(&dppm[..], &nppm[..])
+        {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(post_err(
+                    "gbuffer synthetic decode failed"))
+            }
+        };
+        n += check(
+            (gb.coverage - 0.5).abs() < 0.001
+                && (gb.depth_coverage - 0.5).abs() < 0.001
+                && gb.distinct_depth_levels == 2
+                && gb.depth_min_covered > 3.0
+                && gb.depth_min_covered < 3.6,
+            "gbuffer synthetic coverage/levels")?;
+        let mut bad = dppm.clone();
+        let hdr = bad.len() - npix * 3;
+        bad[hdr + 1] = 7;
+        n += check(
+            decode_gbuffer(&bad[..], &nppm[..]).is_err()
+                && decode_gbuffer(
+                    b"P6\n2 2\n255\n123456789012",
+                    &nppm[..]).is_err(),
+            "gbuffer non-gray/wrong-size loud")?;
+        n += check(
+            parse_stats_coverage(
+                "coverage header=0.8063 (330521/409920)")
+                .map(|v| (v - 0.8063).abs() < 1.0e-9)
+                .unwrap_or(false)
+                && parse_stats_coverage("nope").is_none(),
+            "gbuffer stats coverage parse")?;
+        // Film jitter offsets: 8 samples in [-0.5,0.5),
+        // deterministic, not all identical.
+        let offs = film_jitter_offsets(8)?;
+        let offs2 = film_jitter_offsets(8)?;
+        let mut in_range = offs.len() == 8;
+        let mut distinct = false;
+        let mut t = 0usize;
+        while t < offs.len() {
+            in_range = in_range
+                && offs[t][0] >= -0.5 && offs[t][0] < 0.5
+                && offs[t][1] >= -0.5 && offs[t][1] < 0.5
+                && offs[t] == offs2[t];
+            if offs[t] != offs[0] {
+                distinct = true;
+            }
+            t += 1;
+        }
+        n += check(in_range && distinct,
+            "film jitter offsets halton range")?;
+        // Static velocity: motion = jitter delta;
+        // moving camera loud BLOCKED.
+        let m = static_velocity_motion(
+            false, false, [0.25, -0.1], [0.0, 0.1]);
+        n += check(
+            m.map(|v| approx(v[0], 0.25)
+                && approx(v[1], -0.2)).unwrap_or(false)
+                && static_velocity_motion(
+                    true, true, [0.0, 0.0], [0.0, 0.0])
+                    .is_err(),
+            "static velocity motion/blocked")?;
+    }
+
+    // ---- bloom params/threshold ----
+    {
+        use crate::params::{
+            bloom_threshold_factor, BloomParams,
+        };
+        let bp = BloomParams::defaults();
+        n += check(
+            approx(bp.threshold, 0.8)
+                && approx(bp.knee, 0.5)
+                && bp.levels == 4 && bp.validate().is_ok(),
+            "bloom defaults")?;
+        let mut bad = bp;
+        bad.levels = 0;
+        n += check(bad.validate().is_err(),
+            "bloom levels zero loud")?;
+        // Below threshold-knee: 0; at threshold: soft
+        // knee admits (0.5^2/(4*0.5))/0.8=0.15625;
+        // lum 2: excess 1.2/2=0.6; monotone.
+        let f = |lum: f64| {
+            bloom_threshold_factor(lum, 0.8, 0.5)
+        };
+        n += check(
+            approx(f(0.2), 0.0)
+                && (f(0.8) - 0.15625).abs() < 1.0e-12
+                && approx(f(2.0), 0.6)
+                && f(0.5) < f(0.8) && f(0.8) < f(1.0)
+                && approx(
+                    bloom_threshold_factor(2.0, 0.8, 0.0),
+                    0.6),
+            "bloom soft threshold factor")?;
+    }
+
     // ---- CPU exec face (dof gather/scatter, taa
     // ---- reprojection/clamp, gtao-style ao) ----
     n += crate::exec_scene::run_exec_checks()?;

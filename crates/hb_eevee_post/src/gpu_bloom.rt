@@ -1,0 +1,180 @@
+// Bloom pyramid execution (line6): soft-threshold
+// downsample -> plain downsamples -> separable blur
+// per level -> bilinear upsample-add composite per
+// level (weights 0.4/0.3/0.2/0.1... x intensity),
+// GPU-resident fragment passes on SwiftShader.
+// Split from gpu_chain (1000-line rule); chain owns
+// stage order/params, this module owns the pyramid.
+// Own GLSL (gpu_shaders BLOOM_FRAGMENT_GLSL),
+// upstream GPL not copied. Output build/ only via
+// caller evidence; bob traced sole acceptance.
+
+use crate::gpu_pass::{GpuImage, GpuOutcome, PostGpu};
+use crate::gpu_scene::{image_of_gpu, Checks};
+use crate::image::{luminance, Image};
+use crate::params::PostResult;
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+/// Run bloom over `base_img` (GPU) / `base` (CPU, for
+/// delta quantification). Returns (bloomed image,
+/// mean delta lum, max delta lum). Caller destroys
+/// base_img.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bloom(
+    gpu: &mut PostGpu,
+    bloom_words: &[u32],
+    base_img: &GpuImage,
+    base: &Image,
+    threshold: f64,
+    knee: f64,
+    intensity: f64,
+    levels: u32,
+    checks: &mut Checks,
+) -> Result<(Image, f64, f64), GpuOutcome> {
+    let (w, h) = (base.width, base.height);
+    // ---- Bloom pyramid -> composite ----
+    // Soft-threshold downsample, plain downsamples,
+    // separable blur per level, upsample-add composite
+    // per level (weights 0.4/0.3/0.2/0.1 x intensity).
+    let bloom_weights = [0.4f64, 0.3, 0.2, 0.1,
+        0.05, 0.03, 0.02, 0.01];
+    let mut level_imgs: Vec<crate::gpu_pass::GpuImage> =
+        Vec::new();
+    let mut level_dims: Vec<(u32, u32)> = Vec::new();
+    {
+        let mut src_w = w;
+        let mut src_h = h;
+        let mut lvl = 0u32;
+        while lvl < levels {
+            let lw = (src_w + 1) / 2;
+            let lh = (src_h + 1) / 2;
+            let mut down = gpu.create_output(
+                lw, lh, "chain bloom down")?;
+            let mode = if lvl == 0 { 0.0 } else { 1.0 };
+            let uniform: [f32; 12] = [
+                lw as f32, lh as f32, mode, src_w as f32,
+                src_h as f32,
+                threshold as f32,
+                knee as f32, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+            ];
+            if lvl == 0 {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[base_img], &mut down, false,
+                    "chain bloom threshold down")?;
+            } else {
+                let prev = &level_imgs[
+                    (lvl - 1) as usize];
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[prev], &mut down, false,
+                    "chain bloom down")?;
+            }
+            // Separable blur H then V (ping-pong).
+            let mut blur_a = gpu.create_output(
+                lw, lh, "chain bloom blur a")?;
+            let mut blur_b = gpu.create_output(
+                lw, lh, "chain bloom blur b")?;
+            let blur_uniform = |dx: f32, dy: f32|
+                -> [f32; 12] {
+                [lw as f32, lh as f32, 2.0, lw as f32,
+                 lh as f32, 0.0, 0.0, 0.0,
+                 dx, dy, 0.0, 0.0]
+            };
+            gpu.run_pass(
+                bloom_words, blur_uniform(1.0, 0.0),
+                &[&down], &mut blur_a, false,
+                "chain bloom blur h")?;
+            gpu.run_pass(
+                bloom_words, blur_uniform(0.0, 1.0),
+                &[&blur_a], &mut blur_b, false,
+                "chain bloom blur v")?;
+            gpu.destroy_image(&down);
+            gpu.destroy_image(&blur_a);
+            level_imgs.push(blur_b);
+            level_dims.push((lw, lh));
+            src_w = lw;
+            src_h = lh;
+            lvl += 1;
+        }
+    }
+    let mut bloom_a = gpu.create_output(
+        w, h, "chain bloom composite a")?;
+    let mut bloom_b = gpu.create_output(
+        w, h, "chain bloom composite b")?;
+    let mut bloom_pixels: Vec<[f32; 4]> = Vec::new();
+    {
+        let mut lvl = 0u32;
+        while lvl < levels {
+            let (lw, lh) = level_dims[lvl as usize];
+            let uniform: [f32; 12] = [
+                w as f32, h as f32, 3.0, lw as f32,
+                lh as f32, 0.0, 0.0,
+                (intensity
+                    * bloom_weights[lvl as usize]) as f32,
+                0.0, 0.0, 0.0, 0.0,
+            ];
+            let last = lvl + 1 == levels;
+            let got = if lvl == 0 {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[&level_imgs[lvl as usize], base_img],
+                    &mut bloom_a, last,
+                    "chain bloom composite")?
+            } else if lvl % 2 == 1 {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[&level_imgs[lvl as usize], &bloom_a],
+                    &mut bloom_b, last,
+                    "chain bloom composite")?
+            } else {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[&level_imgs[lvl as usize], &bloom_b],
+                    &mut bloom_a, last,
+                    "chain bloom composite")?
+            };
+            if let Some(p) = got {
+                bloom_pixels = p;
+            }
+            lvl += 1;
+        }
+    }
+    let bloom = post(image_of_gpu(&bloom_pixels, w, h))?;
+    let mut bloom_delta_sum = 0.0;
+    let mut bloom_delta_max = 0.0f64;
+    let mut bi = 0usize;
+    while bi < bloom.pixels.len() {
+        let d = luminance(bloom.pixels[bi])
+            - luminance(base.pixels[bi]);
+        bloom_delta_sum += d;
+        if d > bloom_delta_max {
+            bloom_delta_max = d;
+        }
+        bi += 1;
+    }
+    let bloom_mean_delta =
+        bloom_delta_sum / bloom.pixels.len() as f64;
+    gpu.destroy_image(&bloom_a);
+    gpu.destroy_image(&bloom_b);
+    {
+        let mut li = 0usize;
+        while li < level_imgs.len() {
+            gpu.destroy_image(&level_imgs[li]);
+            li += 1;
+        }
+    }
+
+    checks.check(
+        bloom_mean_delta >= -1.0e-6
+            && bloom_delta_max >= 0.0,
+        "post-chain bloom additive (mean delta >= 0)");
+    Ok((bloom, bloom_mean_delta, bloom_delta_max))
+}

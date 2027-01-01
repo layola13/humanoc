@@ -31,6 +31,11 @@
 // traced is sole acceptance.
 
 use crate::frame_png::decode_png_linear;
+use crate::gbuffer_artifact::{
+    decode_gbuffer, depth_quant_step_m,
+    normal_quant_step, parse_stats_coverage,
+    DEPTH_PPM_NAME, NORMAL_PPM_NAME, STATS_NAME,
+};
 use crate::gpu_chain::{
     run_post_chain, validate_post_chain, DepthSource,
     JitterSource, PostChainParams, PostChainWords,
@@ -90,6 +95,7 @@ pub fn run_welcome(
     words: &PostChainWords,
     welcome_png: &str,
     out_dir: &str,
+    gbuffer_dir: &str,
     checks: &mut Checks,
     report: &mut String,
 ) -> Result<(), GpuOutcome> {
@@ -135,8 +141,9 @@ pub fn run_welcome(
             && classes[3] > 1000,
         "welcome scene classes present (cube/floor/softbox)");
 
-    // Loud provenance gaps: renderer GBuffer / jitter
-    // claims must BLOCK, not silently simulate.
+    // Loud provenance gaps: GBuffer claim without
+    // descriptor / renderer jitter claim must BLOCK,
+    // not silently simulate.
     let params = PostChainParams::welcome();
     let mut fake_gbuffer = params;
     fake_gbuffer.depth_source = DepthSource::RendererGBuffer;
@@ -144,7 +151,7 @@ pub fn run_welcome(
         validate_post_chain(
             &traced, &buf.depth[..], &buf.pos_view[..],
             &buf.normal_view[..], fake_gbuffer).is_err(),
-        "renderer GBuffer provenance loud BLOCKED");
+        "GBuffer claim w/o descriptor loud BLOCKED");
     let mut fake_jitter = params;
     fake_jitter.jitter_source = JitterSource::RendererSamples;
     checks.check(
@@ -153,10 +160,10 @@ pub fn run_welcome(
             &buf.normal_view[..], fake_jitter).is_err(),
         "renderer jitter provenance loud BLOCKED");
     report.push_str(
-        "welcome-post: BLOCKED renderer GBuffer \
-         depth/normal/motion + renderer jitter samples \
-         (analytic depth + resample jitter in use, \
-         provenance loud in chain params)\n");
+        "welcome-post: analytic chain first (baseline); \
+         BLOCKED renderer jitter samples (no \
+         re-rendered jittered color); true deferred \
+         GBuffer chain follows\n");
 
     // ---- Full post chain on color + depth ----
     let out = run_post_chain(
@@ -259,6 +266,22 @@ pub fn run_welcome(
             < comp_stats.gradient_energy,
         "welcome DOF lowers gradient energy (defocus blur)");
 
+    // ---- Bloom stage ----
+    let bloom_mae =
+        post(mean_abs_error(&out.bloom, &traced))?;
+    report.push_str(&format!(
+        "welcome-post: bloom vs bob-traced mae={:.6} \
+         psnr_lum={:.2}dB mean_delta_lum={:.6} \
+         max_delta_lum={:.6} (dof mae vs traced={:.6})\n",
+        bloom_mae, psnr_lum(&out.bloom, &traced),
+        out.bloom_mean_delta_lum,
+        out.bloom_max_delta_lum,
+        post(mean_abs_error(&out.dof, &traced))?));
+    checks.check(
+        out.bloom_mean_delta_lum > 0.0
+            && out.bloom_max_delta_lum > 0.001,
+        "welcome bloom adds measurable glow");
+
     // ---- TAA stage vs baseline, film stage on top ----
     let taa_mae = post(mean_abs_error(&out.taa, &traced))?;
     let taa_psnr = psnr_lum(&out.taa, &traced);
@@ -273,10 +296,14 @@ pub fn run_welcome(
         out.jitter_mae_vs_dof, out.shimmer_frame_to_frame,
         out.taa_mae_vs_dof, gradient_energy(&out.dof),
         gradient_energy(&out.taa)));
+    // Pre-bloom baseline is now a delta reference
+    // only: bloom stage intentionally changes TAA/
+    // film input, exact reproduction no longer holds
+    // and is not claimed.
     checks.check(
-        (taa_mae - BASELINE_TAA_MAE).abs() < 0.0005,
-        "welcome TAA stage reproduces baseline MAE \
-         0.004540 within 0.0005 (chain refactor exact)");
+        taa_mae < 0.03,
+        "welcome TAA stage MAE vs traced < 0.03 \
+         (pre-bloom baseline delta reported)");
     checks.check(
         out.taa_mae_vs_dof < out.shimmer_frame_to_frame,
         "welcome TAA residual below frame-to-frame shimmer");
@@ -351,11 +378,216 @@ pub fn run_welcome(
         &out.composite, out_dir,
         "welcome-post-ao-composite.ppm")?;
     write_ppm(&out.dof, out_dir, "welcome-post-dof.ppm")?;
+    write_ppm(&out.bloom, out_dir,
+        "welcome-post-bloom.ppm")?;
     write_ppm(&out.taa, out_dir, "welcome-post-taa.ppm")?;
     write_ppm(&out.film, out_dir, "welcome-post-final.ppm")?;
     write_ppm(&mist_map, out_dir, "welcome-post-mist.ppm")?;
     write_ppm(&depth_img, out_dir, "welcome-post-depth.ppm")?;
     write_ppm(&coc_img, out_dir, "welcome-post-coc.ppm")?;
     write_ppm(&diff_img, out_dir, "welcome-post-diff-x4.ppm")?;
+
+    // ---- True deferred GBuffer chain ----
+    run_gbuffer_chain(
+        gpu, words, &traced, &buf, gbuffer_dir, out_dir,
+        checks, report)
+}
+
+/// Post chain on true deferred GBuffer depth/normal
+/// (hb_eevee_deferred build artifacts, read-only) +
+/// film-table jitter / static velocity, same traced
+/// color and same chain params as the analytic run so
+/// stage deltas isolate provenance. Missing artifact
+/// is loud BLOCKED (run deferred build_gpu first),
+/// never a silent analytic fallback.
+#[allow(clippy::too_many_arguments)]
+fn run_gbuffer_chain(
+    gpu: &mut PostGpu,
+    words: &PostChainWords,
+    traced: &Image,
+    buf: &crate::welcome_scene::WelcomeBuffers,
+    gbuffer_dir: &str,
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let read_artifact = |name: &str|
+        -> Result<Vec<u8>, GpuOutcome> {
+        let path = format!("{}/{}", gbuffer_dir, name);
+        std::fs::read(path.as_str()).map_err(|_| {
+            GpuOutcome::Blocked(format!(
+                "deferred GBuffer artifact {} missing; \
+                 run ocaml -I tools \
+                 crates/hb_eevee_deferred/build_gpu.ml \
+                 first (no analytic fallback)", path))
+        })
+    };
+    let depth_ppm = read_artifact(DEPTH_PPM_NAME)?;
+    let normal_ppm = read_artifact(NORMAL_PPM_NAME)?;
+    let stats_bytes = read_artifact(STATS_NAME)?;
+    let stats_text = String::from_utf8_lossy(
+        &stats_bytes[..]).into_owned();
+    let gb = match decode_gbuffer(
+        &depth_ppm[..], &normal_ppm[..])
+    {
+        Ok(g) => g,
+        Err(e) => return Err(GpuOutcome::Err(e)),
+    };
+    let stats_cov = parse_stats_coverage(
+        stats_text.as_str());
+    report.push_str(&format!(
+        "gbuffer-post: source {}/{{depth,normal}}.ppm \
+         (hb_eevee_deferred welcome raster, \
+         SwiftShader) coverage={:.4} \
+         depth_coverage={:.4} stats_coverage={} \
+         depth_levels={} depth_covered=[{:.3},{:.3}]m \
+         depth_quant_step={:.4}m \
+         normal_quant_step={:.4}\n",
+        gbuffer_dir, gb.coverage, gb.depth_coverage,
+        match stats_cov {
+            Some(v) => format!("{:.4}", v),
+            None => String::from("unparsed"),
+        },
+        gb.distinct_depth_levels, gb.depth_min_covered,
+        gb.depth_max_covered, depth_quant_step_m(),
+        normal_quant_step()));
+    checks.check(
+        stats_cov.map(|v| (v - gb.coverage).abs() < 0.01)
+            .unwrap_or(false),
+        "gbuffer decoded coverage matches producer \
+         header coverage within 0.01");
+    checks.check(
+        (gb.coverage - gb.depth_coverage).abs() < 0.01,
+        "gbuffer normal/depth coverage agree");
+    checks.check(
+        gb.distinct_depth_levels >= 8,
+        "gbuffer depth has >=8 distinct levels");
+    // Provenance audit vs analytic buffers on covered,
+    // non-background pixels (quantization included).
+    let mut depth_mae = 0.0;
+    let mut depth_bias = 0.0;
+    let mut normal_dot = 0.0;
+    let mut audit_n = 0u64;
+    let mut i = 0usize;
+    while i < gb.depth.len() {
+        if gb.covered[i] && buf.class[i] != 0 {
+            let d = gb.depth[i] - buf.depth[i];
+            depth_mae += d.abs();
+            depth_bias += d;
+            let a = gb.normal_view[i];
+            let b = buf.normal_view[i];
+            normal_dot += (a[0] * b[0] + a[1] * b[1]
+                + a[2] * b[2]).clamp(-1.0, 1.0);
+            audit_n += 1;
+        }
+        i += 1;
+    }
+    let audit_nf = audit_n.max(1) as f64;
+    report.push_str(&format!(
+        "gbuffer-post: vs analytic covered-nonbg n={} \
+         depth_mae={:.4}m depth_bias={:+.4}m \
+         normal_mean_dot={:.4} (8bit quant step \
+         {:.3}m included)\n",
+        audit_n, depth_mae / audit_nf,
+        depth_bias / audit_nf, normal_dot / audit_nf,
+        depth_quant_step_m()));
+    checks.check(
+        audit_n > 100000
+            && depth_mae / audit_nf < 1.0
+            && normal_dot / audit_nf > 0.5,
+        "gbuffer depth/normal broadly agree analytic");
+
+    let mut params = PostChainParams::welcome();
+    params.depth_source = DepthSource::RendererGBuffer;
+    params.gbuffer_coverage = gb.coverage;
+    params.gbuffer_depth_quant_m = depth_quant_step_m();
+    params.jitter_source =
+        JitterSource::FilmTableResample;
+    let out = run_post_chain(
+        gpu, words, traced, &gb.depth[..],
+        &gb.pos_view[..], &gb.normal_view[..], params,
+        checks, report)?;
+    let (ao_contact, contact_n) =
+        region_mean(&out.ao_field[..], buf, 0);
+    let (ao_open, open_n) =
+        region_mean(&out.ao_field[..], buf, 1);
+    let traced_stats = image_stats(traced);
+    let stage = |name: &str, img: &Image| -> String {
+        let mae = mean_abs_error(img, traced)
+            .unwrap_or(-1.0);
+        format!(
+            "{} mae={:.6} psnr_lum={:.2}dB", name, mae,
+            psnr_lum(img, traced))
+    };
+    let film_stats = image_stats(&out.film);
+    let (mist_cube, _) =
+        region_mean(&out.mist_field[..], buf, 3);
+    let (mist_bg, _) =
+        region_mean(&out.mist_field[..], buf, 4);
+    report.push_str(&format!(
+        "gbuffer-post: gtao mean={:.4} min={:.4} \
+         contact_floor={:.4} (n={}) open_floor={:.4} \
+         (n={}) corner_gap={:+.4}\n",
+        out.ao_field.iter().sum::<f64>()
+            / out.ao_field.len() as f64,
+        out.ao_min, ao_contact, contact_n, ao_open,
+        open_n, ao_open - ao_contact));
+    report.push_str(&format!(
+        "gbuffer-post: vs bob-traced {} | {} | {} | {} | {} \
+         film mean_lum ratio={:.4} grad ratio={:.4} \
+         jitter_mae={:.6} shimmer={:.6} \
+         taa_mae_vs_dof={:.6} mist cube={:.4} \
+         bg+softbox={:.4} chain_draws={}\n",
+        stage("ao-composite", &out.composite),
+        stage("dof", &out.dof),
+        stage("bloom", &out.bloom),
+        stage("taa", &out.taa),
+        stage("film-final", &out.film),
+        film_stats.mean_luminance
+            / traced_stats.mean_luminance,
+        film_stats.gradient_energy
+            / traced_stats.gradient_energy,
+        out.jitter_mae_vs_dof,
+        out.shimmer_frame_to_frame,
+        out.taa_mae_vs_dof, mist_cube, mist_bg,
+        out.draws));
+    report.push_str(
+        "gbuffer-post: BLOCKED renderer jittered color \
+         samples + float GBuffer dump + moving-camera \
+         velocity prepass (film-table offsets + static \
+         zero velocity + bilinear resample in use)\n");
+    let film_mae = post(mean_abs_error(&out.film, traced))?;
+    checks.check(
+        film_mae < 0.03,
+        "gbuffer film-final MAE vs traced < 0.03");
+    checks.check(
+        mist_bg > mist_cube + 0.2,
+        "gbuffer mist depth-ordered bg > cube + 0.2");
+    // Evidence (build/ only).
+    let mut ao_map = post(Image::new(854, 480))?;
+    let mut depth_img = post(Image::new(854, 480))?;
+    let mut diff_img = post(Image::new(854, 480))?;
+    let mut d = 0usize;
+    while d < gb.depth.len() {
+        let a = out.ao_field[d];
+        ao_map.pixels[d] = [a, a, a];
+        let dv = 1.0 - (gb.depth[d] / 14.0).min(1.0);
+        depth_img.pixels[d] = [dv, dv, dv];
+        let e = (luminance(out.film.pixels[d])
+            - luminance(traced.pixels[d])).abs() * 4.0;
+        diff_img.pixels[d] = [e, e, e];
+        d += 1;
+    }
+    write_ppm(&ao_map, out_dir, "gbuffer-post-ao-map.ppm")?;
+    write_ppm(&out.composite, out_dir,
+        "gbuffer-post-ao-composite.ppm")?;
+    write_ppm(&out.dof, out_dir, "gbuffer-post-dof.ppm")?;
+    write_ppm(&out.bloom, out_dir,
+        "gbuffer-post-bloom.ppm")?;
+    write_ppm(&out.taa, out_dir, "gbuffer-post-taa.ppm")?;
+    write_ppm(&out.film, out_dir, "gbuffer-post-final.ppm")?;
+    write_ppm(&depth_img, out_dir, "gbuffer-post-depth.ppm")?;
+    write_ppm(&diff_img, out_dir,
+        "gbuffer-post-diff-x4.ppm")?;
     Ok(())
 }

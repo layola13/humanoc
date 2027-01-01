@@ -270,6 +270,74 @@ softbox/背景虚、接触暗角可辨；mist 图立方暗、背景
 仍只进 build/。负向探针：welcome PNG 缺失 loud
 exit1（复验）、renderer 来源声明 BLOCKED（上）。
 
+## Bloom + 真 deferred GBuffer provenance（2027-01-01）
+
+用户优先项 bloom 真 pass 入链，段序更新为 GTAO →
+composite → DOF → **bloom** → TAA → film（chain
+35 draws/链）。bloom：软阈值（threshold 0.8/knee
+0.5，`params::bloom_threshold_factor` CPU 镜像 +
+GLSL 同式）2×2 downsample → 3 级 plain downsample
+（427×240→214×120→107×60→54×30）→ 每级可分离
+9-tap 二项 blur H/V → 每级双线性 upsample-add
+composite（权重 0.4/0.3/0.2/0.1 × intensity）。
+intensity=0.5 为 LDR traced 帧探针值明说（上游
+0.05 假设 HDR radiance≫1；本帧 max_lum 0.9994）。
+新 GLSL fragment lowering 真 draw（SwiftShader）。
+
+GBuffer provenance 攻坚：post chain 新增第二条
+welcome 链消费 **hb_eevee_deferred 真 raster
+GBuffer**（只读复用其 build 产物契约，勿改他线）：
+`build/eevee-deferred-welcome-{depth,normal}.ppm`
++ stats txt，`gbuffer_artifact` 解码（depth
+byte=round((1-depth01)*255)，depth01 线性
+near0.5/far80；normal (n+1)/2、deferred z-forward
+翻 post z-toward-camera；pos 由 focal 785px 重建）。
+来源守卫：`DepthSource::RendererGBuffer` 须带
+provenance 描述符（coverage + depth quant step）
+否则 validate loud BLOCKED（负向探针保留）；产物
+缺失 loud BLOCKED exit3、无解析回退（负向探针
+实测）。velocity/jitter 真来源：静态相机/场景下
+`velocity::camera_has_motion` 判定几何 velocity
+恒 0（真值，非模拟），TAA motion = jitter delta；
+jitter 偏移来自 `film::pixel_jitter`（filter
+radius 1.5）+ Halton(2,3) FILTER rng 的 film
+sample 表。仍 BLOCKED：renderer 重渲染 jittered
+color（deferred 二进制无 jitter 输入；双线性
+重采样低估锯齿，nearest 点采样亚像素偏移恒等
+实测 jitter_mae=0 故不用）、float GBuffer dump
+（现 8bit 证据编码）、moving-camera velocity
+prepass。
+
+实测（SwiftShader，59/59 checks、99 draws；CPU
+selftest 144→155，+8 GBuffer 契约 +3 bloom）：
+
+```
+gbuffer-post: coverage=0.8063 depth_coverage=0.8063 stats_coverage=0.8063 depth_levels=88 depth_covered=[2.371,51.006]m depth_quant_step=0.3118m
+gbuffer-post: vs analytic covered-nonbg n=314898 depth_mae=0.1362m depth_bias=-0.0202m normal_mean_dot=0.9668
+welcome-post: bloom vs bob-traced mae=0.006016 psnr=32.35dB mean_delta_lum=+0.003887 max_delta_lum=0.096029 (dof mae=0.003445)
+gbuffer-post: gtao mean=0.8845 min=0.4443 contact=0.8049 open=0.8764 corner_gap=+0.0715
+gbuffer-post: vs bob-traced ao-composite mae=0.009780/31.49dB dof 0.012136/29.08 bloom 0.012739/29.18 taa 0.013559/28.94 film 0.013250/29.12
+welcome-post: film-final mae=0.007109 psnr=32.21dB mean_lum ratio=1.0262 (pre-bloom 0.004681/33.80dB)
+```
+
+判读如实：coverage 与生产方 header 计数逐位
+吻合（0.8063），depth MAE 0.136m < 半量化步长
+0.156m、法线 dot 0.967，provenance 真且对齐。
+但 8bit depth 量化步长 0.312m 造成深度台阶，
+GTAO 误遮挡（mean 0.8845 vs 解析链 0.9915、
+min 0.4443），同参不调参掩盖，GBuffer 链 film
+MAE 0.013250/29.12dB 差于解析链 0.007109/
+32.21dB——真来源、量化代价量化登记，float
+dump 到位只换解码器。bloom 可测辉光（mean
++0.0039、max +0.096，softbox/logo 高光区），但
+traced 已含光追辉光，bloom 叠加使 MAE 变差
+（dof 0.003445→bloom 0.006016），不宣称优于
+traced；pre-bloom TAA 基线 0.004540 只作 delta
+参照、精确复现不再声称。证据 PPM 新增
+welcome-post-bloom、gbuffer-post-{ao-map,
+ao-composite,dof,bloom,taa,final,depth,diff-x4}，
+只进 build/。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
@@ -291,13 +359,12 @@ exit1（复验）、renderer 来源声明 BLOCKED（上）。
   串联双累积非上游单 film 双模式（见上节明说）。
 - AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
   thickness 启发式未做；本面 cos 可见度近似。
-- 渲染器 GBuffer 接线仍 BLOCKED：bob/eevee 无
-  depth/normal/motion/jitter 缓冲出口，welcome 链的
-  depth/normal 为解析重建（IoU/recall 量化对齐）、TAA/
-  film jitter 为重采样模拟；来源声明 renderer 时
-  chain validate loud BLOCKED（代码守卫+负向探针），
-  真 GBuffer 到位后替换 welcome_scene 输入面并翻
-  来源枚举，链本身不变。眼睛/腮红/logo
+- GBuffer 已接真 deferred raster（上节），残余：
+  float GBuffer dump 未有（8bit 证据编码 depth
+  步长 0.312m 台阶误遮挡）、renderer jittered
+  color 未有（film 表偏移+静态零 velocity 真、
+  color 双线性重采样）、moving-camera velocity
+  prepass 未执行。解析链保留作基线对照。眼睛/腮红/logo
   贴花深度忽略（立方表面近似）、立方 turn clip 预览
   时刻姿态未记录（恒等姿态 + IoU 守卫）、HDR scatter
   在 LDR traced 帧源=0 关断。真 GPU 帧率未验

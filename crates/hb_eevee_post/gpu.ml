@@ -155,15 +155,19 @@ let vulkan_flag () =
       else blocked "libvulkan not found (no Vulkan loader)"
 
 let () =
-  let out_dir, welcome_png =
+  let out_dir, welcome_png, gbuffer_dir =
     match List.tl (Array.to_list Sys.argv) with
     | [] -> ("build/eevee-post-gpu-evidence",
-             "preview/png/playcanvas_welcome.png")
+             "preview/png/playcanvas_welcome.png", "build")
     | [ o ] when not (String.length o > 0 && o.[0] = '-') ->
-        (o, "preview/png/playcanvas_welcome.png")
+        (o, "preview/png/playcanvas_welcome.png", "build")
     | [ o; p ]
-      when not (String.length o > 0 && o.[0] = '-') -> (o, p)
-    | _ -> fail "usage: ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir] [welcome_png]"
+      when not (String.length o > 0 && o.[0] = '-') ->
+        (o, p, "build")
+    | [ o; p; g ]
+      when not (String.length o > 0 && o.[0] = '-') ->
+        (o, p, g)
+    | _ -> fail "usage: ocaml -I tools crates/hb_eevee_post/gpu.ml [out_dir] [welcome_png] [gbuffer_dir]"
   in
   if not (Sys.file_exists rattle) then
     fail "rattle not found at %s (set $RATTLE)" rattle;
@@ -189,12 +193,13 @@ let () =
          "--output"; binary; "--unproved";
          "--image"; image ] @ objects);
   Unix.putenv "VK_ICD_FILENAMES" icd;
-  Printf.printf "+ VK_ICD_FILENAMES=%s %s %s %s\n%!"
-    icd binary out_dir welcome_png;
+  Printf.printf "+ VK_ICD_FILENAMES=%s %s %s %s %s\n%!"
+    icd binary out_dir welcome_png gbuffer_dir;
   let code =
     Sys.command
       (Filename.quote binary ^ " " ^ Filename.quote out_dir
-       ^ " " ^ Filename.quote welcome_png)
+       ^ " " ^ Filename.quote welcome_png
+       ^ " " ^ Filename.quote gbuffer_dir)
   in
   if code = 3 then
     blocked "binary reports no usable Vulkan device (SwiftShader)"

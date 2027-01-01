@@ -1,0 +1,364 @@
+// Deferred GBuffer build-artifact contract (line6
+// consuming line7 hb_eevee_deferred read-only): the
+// deferred welcome GPU run writes evidence PPMs under
+// build/ (never preview/ledger):
+//
+//   eevee-deferred-welcome-depth.ppm   854x480 P6
+//   eevee-deferred-welcome-normal.ppm  854x480 P6
+//   eevee-deferred-welcome-stats.txt   coverage/camera
+//
+// Encoding (deferred gpu_welcome_stats + exec::ppm_
+// bytes, tonemap=false, byte=round(clamp01(v)*255)):
+// depth v = 1-depth01, depth01=(z-near)/(far-near)
+// linear view depth, near=0.5 far=80 (WELCOME_NEAR/
+// FAR); normal v=(n+1)/2 per component, n = view-space
+// unit normal in deferred convention (x right, y up,
+// z FORWARD), uncovered pixels black; depth clear
+// depth01=1 -> byte 0. This module decodes that
+// contract into post-chain buffers (pos/normal in
+// welcome_scene convention: x right, y up, z = -depth,
+// normal z toward camera) and quantifies what the
+// 8-bit evidence encoding costs: depth step is
+// (far-near)/255 = 0.312m -- coarse terraces, named
+// here and in every report, never smoothed over or
+// presented as the renderer's float GBuffer. The
+// provenance is real (rasterized deferred GBuffer,
+// SwiftShader) but lossy; a float dump from deferred
+// would replace only this decoder.
+//
+// Velocity/jitter provenance: the deferred frame is a
+// static camera + static scene, so by velocity::
+// camera_has_motion (prev==curr==next) the true
+// geometry velocity is exactly zero; TAA reprojection
+// motion is then exactly the film jitter delta.
+// Jitter offsets come from film::pixel_jitter (the
+// film sample semantics, filter radius 1.5) fed by a
+// deterministic Halton FILTER_U/V rng -- the same
+// offsets a renderer sample table would carry. What
+// still does NOT exist: renderer re-rendered jittered
+// color samples (deferred binary takes no jitter
+// input); the chain bilinear-resamples the DOF frame at
+// those offsets, registered loud as
+// JitterSource::FilmTableResample, and
+// RendererSamples stays BLOCKED.
+
+use crate::film::pixel_jitter;
+use crate::params::{FilmParams, PostResult, Size};
+use crate::velocity::camera_has_motion;
+
+pub const GBUFFER_W: u32 = 854;
+pub const GBUFFER_H: u32 = 480;
+pub const GBUFFER_NEAR: f64 = 0.5;
+pub const GBUFFER_FAR: f64 = 80.0;
+/// Focal length in px: 240/tan(17deg), fov 34.
+pub const GBUFFER_FOCAL_PX: f64 = 785.0;
+pub const DEPTH_PPM_NAME: &'static str =
+    "eevee-deferred-welcome-depth.ppm";
+pub const NORMAL_PPM_NAME: &'static str =
+    "eevee-deferred-welcome-normal.ppm";
+pub const STATS_NAME: &'static str =
+    "eevee-deferred-welcome-stats.txt";
+
+/// Depth quantization step of the 8-bit artifact, m.
+pub fn depth_quant_step_m() -> f64 {
+    (GBUFFER_FAR - GBUFFER_NEAR) / 255.0
+}
+
+/// Normal component quantization step (unit sphere).
+pub fn normal_quant_step() -> f64 {
+    2.0 / 255.0
+}
+
+pub fn decode_depth_byte(b: u8) -> f64 {
+    let depth01 = 1.0 - b as f64 / 255.0;
+    GBUFFER_NEAR + depth01 * (GBUFFER_FAR - GBUFFER_NEAR)
+}
+
+pub fn encode_depth_byte(z: f64) -> u8 {
+    let depth01 = (z - GBUFFER_NEAR)
+        / (GBUFFER_FAR - GBUFFER_NEAR);
+    let v = (1.0 - depth01).clamp(0.0, 1.0);
+    (v * 255.0).round() as u8
+}
+
+/// Decode one normal texel to post convention
+/// (z toward camera). Returns (normal, covered);
+/// uncovered (black) gets facing-camera normal.
+pub fn decode_normal_bytes(rgb: [u8; 3]) -> ([f64; 3], bool) {
+    if rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0 {
+        return ([0.0, 0.0, 1.0], false);
+    }
+    let n = [
+        rgb[0] as f64 / 255.0 * 2.0 - 1.0,
+        rgb[1] as f64 / 255.0 * 2.0 - 1.0,
+        // deferred z forward -> post z toward camera
+        -(rgb[2] as f64 / 255.0 * 2.0 - 1.0),
+    ];
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        .sqrt();
+    if l > 1.0e-9 {
+        ([n[0] / l, n[1] / l, n[2] / l], true)
+    } else {
+        ([0.0, 0.0, 1.0], true)
+    }
+}
+
+/// View position from pixel + view depth (post
+/// convention, -z forward).
+pub fn pos_view_from_depth(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    depth: f64,
+) -> [f64; 3] {
+    [
+        (x as f64 + 0.5 - w as f64 * 0.5)
+            / GBUFFER_FOCAL_PX * depth,
+        (h as f64 * 0.5 - y as f64 - 0.5)
+            / GBUFFER_FOCAL_PX * depth,
+        -depth,
+    ]
+}
+
+#[derive(Drop)]
+pub struct GBufferBuffers {
+    pub width: u32,
+    pub height: u32,
+    pub depth: Vec<f64>,
+    pub pos_view: Vec<[f64; 3]>,
+    pub normal_view: Vec<[f64; 3]>,
+    pub covered: Vec<bool>,
+    pub coverage: f64,
+    pub depth_coverage: f64,
+    pub distinct_depth_levels: u64,
+    pub depth_min_covered: f64,
+    pub depth_max_covered: f64,
+}
+
+/// Parse a binary P6/255 PPM body (header tokens +
+/// single whitespace + RGB bytes). Loud Err on any
+/// deviation; no guessing at other formats.
+pub fn parse_ppm_rgb(
+    bytes: &[u8],
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut i = 0usize;
+    let mut toks: Vec<String> = Vec::new();
+    while toks.len() < 4 {
+        while i < bytes.len() && bytes[i] <= b' ' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] > b' ' {
+            i += 1;
+        }
+        if start == i {
+            return Err(String::from(
+                "gbuffer artifact: bad PPM header"));
+        }
+        let mut tok = String::new();
+        let mut k = start;
+        while k < i {
+            tok.push(bytes[k] as char);
+            k += 1;
+        }
+        toks.push(tok);
+    }
+    i += 1;
+    if toks[0] != "P6" || toks[3] != "255" {
+        return Err(format!(
+            "gbuffer artifact: not P6/255 ({} {})",
+            toks[0], toks[3]));
+    }
+    let w: u32 = toks[1].parse().map_err(|_| {
+        String::from("gbuffer artifact: bad width")
+    })?;
+    let h: u32 = toks[2].parse().map_err(|_| {
+        String::from("gbuffer artifact: bad height")
+    })?;
+    let need = (w * h * 3) as usize;
+    if bytes.len() < i + need {
+        return Err(format!(
+            "gbuffer artifact: truncated {}x{} PPM",
+            w, h));
+    }
+    Ok((w, h, bytes[i..i + need].to_vec()))
+}
+
+/// Decode depth+normal PPM bytes into chain buffers.
+/// Both must be exactly the contract size.
+pub fn decode_gbuffer(
+    depth_ppm: &[u8],
+    normal_ppm: &[u8],
+) -> Result<GBufferBuffers, String> {
+    let (dw, dh, drgb) = parse_ppm_rgb(depth_ppm)?;
+    let (nw, nh, nrgb) = parse_ppm_rgb(normal_ppm)?;
+    if dw != GBUFFER_W || dh != GBUFFER_H
+        || nw != GBUFFER_W || nh != GBUFFER_H
+    {
+        return Err(format!(
+            "gbuffer artifact: size depth {}x{} normal \
+             {}x{}, want {}x{} contract",
+            dw, dh, nw, nh, GBUFFER_W, GBUFFER_H));
+    }
+    let n = (GBUFFER_W * GBUFFER_H) as usize;
+    let mut depth: Vec<f64> = Vec::new();
+    let mut pos_view: Vec<[f64; 3]> = Vec::new();
+    let mut normal_view: Vec<[f64; 3]> = Vec::new();
+    let mut covered: Vec<bool> = Vec::new();
+    let mut seen = [false; 256];
+    let mut cov = 0usize;
+    let mut dcov = 0usize;
+    let mut dmin = f64::MAX;
+    let mut dmax = 0.0f64;
+    let mut i = 0usize;
+    while i < n {
+        let db = drgb[i * 3];
+        // Depth PPM is grayscale by contract; a
+        // non-gray texel means the artifact changed
+        // encoding -- loud, never reinterpret.
+        if drgb[i * 3 + 1] != db || drgb[i * 3 + 2] != db
+        {
+            return Err(format!(
+                "gbuffer artifact: depth texel {} not \
+                 grayscale ({},{},{}); encoding contract \
+                 broken",
+                i, db, drgb[i * 3 + 1], drgb[i * 3 + 2]));
+        }
+        seen[db as usize] = true;
+        let z = decode_depth_byte(db);
+        let (nrm, is_cov) = decode_normal_bytes([
+            nrgb[i * 3], nrgb[i * 3 + 1], nrgb[i * 3 + 2],
+        ]);
+        if is_cov {
+            cov += 1;
+            if z < dmin {
+                dmin = z;
+            }
+            if z > dmax {
+                dmax = z;
+            }
+        }
+        if db > 0 {
+            dcov += 1;
+        }
+        depth.push(z);
+        pos_view.push(pos_view_from_depth(
+            (i as u32) % GBUFFER_W,
+            (i as u32) / GBUFFER_W,
+            GBUFFER_W, GBUFFER_H, z));
+        normal_view.push(nrm);
+        covered.push(is_cov);
+        i += 1;
+    }
+    let mut levels = 0u64;
+    let mut s = 0usize;
+    while s < 256 {
+        if seen[s] {
+            levels += 1;
+        }
+        s += 1;
+    }
+    Ok(GBufferBuffers {
+        width: GBUFFER_W,
+        height: GBUFFER_H,
+        depth,
+        pos_view,
+        normal_view,
+        covered,
+        coverage: cov as f64 / n as f64,
+        depth_coverage: dcov as f64 / n as f64,
+        distinct_depth_levels: levels,
+        depth_min_covered: dmin,
+        depth_max_covered: dmax,
+    })
+}
+
+/// Extract `coverage header=<f>` from deferred stats
+/// text for cross-checking the decoded coverage
+/// against the producer's own header count.
+pub fn parse_stats_coverage(text: &str) -> Option<f64> {
+    let key = "coverage header=";
+    let start = text.find(key)? + key.len();
+    let rest = &text[start..];
+    let mut end = 0usize;
+    let bytes = rest.as_bytes();
+    while end < bytes.len()
+        && (bytes[end].is_ascii_digit() || bytes[end] == b'.')
+    {
+        end += 1;
+    }
+    rest[..end].parse().ok()
+}
+
+fn radical_inverse(mut index: u64, base: u64) -> f64 {
+    let mut f = 1.0f64;
+    let mut r = 0.0f64;
+    while index > 0 {
+        f /= base as f64;
+        r += f * (index % base) as f64;
+        index /= base;
+    }
+    r
+}
+
+/// Film sample-table jitter offsets for `samples`
+/// samples: film::pixel_jitter (filter radius 1.5,
+/// perspective, scaling 1) over deterministic Halton
+/// (2,3) FILTER_U/V rng, sample index starting at 1
+/// (index 0 is the unjittered centre in Halton).
+/// Offsets in pixels, each component in [-0.5,0.5).
+pub fn film_jitter_offsets(
+    samples: u32,
+) -> PostResult<Vec<[f64; 2]>> {
+    let extent = Size::new(GBUFFER_W, GBUFFER_H)?;
+    let film = FilmParams::defaults(extent);
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut t = 0u32;
+    while t < samples {
+        let idx = t as u64 + 1;
+        let rng = [
+            radical_inverse(idx, 2),
+            radical_inverse(idx, 3),
+        ];
+        out.push(pixel_jitter(
+            film, film.filter_radius, rng, [0.0, 0.0],
+            false, idx));
+        t += 1;
+    }
+    Ok(out)
+}
+
+/// True geometry velocity for the static deferred
+/// frame: camera prev==curr==next and no object
+/// motion input exists, so velocity is exactly zero
+/// and TAA motion = jitter delta. Returns Err loud
+/// if the static premise is ever violated by caller
+/// flags -- a moving camera needs the real velocity
+/// prepass, which stays BLOCKED (velocity::
+/// execute_gpu), never approximated here.
+pub fn static_velocity_motion(
+    prev_differs_curr: bool,
+    next_differs_curr: bool,
+    jitter_curr: [f64; 2],
+    jitter_prev: [f64; 2],
+) -> Result<[f64; 2], String> {
+    if camera_has_motion(
+        false, prev_differs_curr, next_differs_curr)
+    {
+        return Err(String::from(
+            "hb_eevee_post: BLOCKED moving-camera \
+             velocity (velocity prepass not executed; \
+             refusing to fabricate motion buffer)"));
+    }
+    Ok([
+        jitter_curr[0] - jitter_prev[0],
+        jitter_curr[1] - jitter_prev[1],
+    ])
+}

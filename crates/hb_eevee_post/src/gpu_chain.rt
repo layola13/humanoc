@@ -10,19 +10,19 @@
 //   -> film weighted accumulation + resolve
 //      (pixel-filter weights, exposure, mist value)
 //
-// This is the seam a real renderer frame plugs into:
-// when bob/eevee emit GBuffer depth/normal/motion and
-// jittered samples, only the input provenance changes,
-// the chain does not. Until then provenance is explicit
-// and loud: DepthSource::RendererGBuffer and
-// JitterSource::RendererSamples are BLOCKED errors in
-// validate (no such buffers exist; claiming them would
-// be fabrication), while AnalyticReconstruction /
-// ResampleSimulated name exactly what the welcome
-// wiring feeds today (analytic raycast depth, bilinear
-// resample jitter -- aliasing understated vs true
-// point-sampled jitter, registered in
-// docs/EEVEE_POST_EXEC.md).
+// Provenance is explicit and loud. Depth:
+// AnalyticReconstruction (welcome_scene raycast) or
+// RendererGBuffer (hb_eevee_deferred welcome raster
+// via its build-artifact contract, gbuffer_artifact:
+// real rasterized depth/normal, 8-bit evidence
+// encoding, depth step 0.312m -- descriptor required
+// in params or validate BLOCKs the claim). Jitter:
+// ResampleSimulated (legacy bilinear, baseline),
+// FilmTableResample (film::pixel_jitter offsets
+// + static-camera zero velocity + bilinear
+// resample), RendererSamples still BLOCKED (no
+// re-rendered jittered color exists; claiming it
+// would be fabrication). See docs/EEVEE_POST_EXEC.md.
 //
 // Film semantics note, stated plainly: upstream film
 // accumulation and TAA history rectification are two
@@ -43,6 +43,9 @@
 // traced is sole acceptance.
 
 use crate::film::{exposure_scale, film_filter_weight};
+use crate::gbuffer_artifact::{
+    film_jitter_offsets, static_velocity_motion,
+};
 use crate::gpu_pass::{
     r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuOutcome,
     PostGpu, FORMAT_R32F, FORMAT_RGBA16F, FORMAT_RGBA32F,
@@ -58,8 +61,17 @@ pub enum DepthSource {
     /// (welcome_scene today), alignment quantified by
     /// the caller against the traced frame.
     AnalyticReconstruction,
-    /// True renderer GBuffer. BLOCKED: bob/eevee emit
-    /// no depth/normal/motion buffers yet.
+    /// True deferred GBuffer (hb_eevee_deferred
+    /// welcome raster, SwiftShader) via its build
+    /// artifact contract (gbuffer_artifact decode).
+    /// Allowed only with a provenance descriptor in
+    /// params (gbuffer_coverage in (0,1] +
+    /// gbuffer_depth_quant_m > 0, cross-checked by
+    /// the caller against the producer stats);
+    /// claiming it without one stays loud BLOCKED.
+    /// The artifact is 8-bit evidence encoding
+    /// (depth step 0.312m), not float GBuffer --
+    /// the quant step rides in params and reports.
     RendererGBuffer,
 }
 
@@ -70,8 +82,18 @@ pub enum JitterSource {
     /// noise, exact motion = jitter delta. Understates
     /// point-sample aliasing; named, not hidden.
     ResampleSimulated,
+    /// Film sample-table jitter offsets
+    /// (film::pixel_jitter over Halton FILTER rng)
+    /// + static-camera true velocity (geometry
+    /// velocity exactly 0, motion = jitter delta,
+    /// gbuffer_artifact::static_velocity_motion),
+    /// color bilinear-resampled at those offsets
+    /// (aliasing understated). Still not
+    /// renderer re-rendered samples -- named so.
+    FilmTableResample,
     /// True renderer jittered samples + motion buffer.
-    /// BLOCKED: no such buffer exists yet.
+    /// BLOCKED: deferred binary takes no jitter
+    /// input, no such buffer exists yet.
     RendererSamples,
 }
 
@@ -79,6 +101,10 @@ pub enum JitterSource {
 pub struct PostChainParams {
     pub depth_source: DepthSource,
     pub jitter_source: JitterSource,
+    // RendererGBuffer provenance descriptor (0/0 =
+    // absent; validate BLOCKs the claim then).
+    pub gbuffer_coverage: f64,
+    pub gbuffer_depth_quant_m: f64,
     // GTAO.
     pub ao_slices: u32,
     pub ao_steps: u32,
@@ -105,6 +131,11 @@ pub struct PostChainParams {
     pub mist_start: f64,
     pub mist_distance: f64,
     pub mist_exponent: f64,
+    // Bloom pyramid (threshold/knee/intensity/levels).
+    pub bloom_threshold: f64,
+    pub bloom_knee: f64,
+    pub bloom_intensity: f64,
+    pub bloom_levels: u32,
 }
 
 impl PostChainParams {
@@ -119,6 +150,8 @@ impl PostChainParams {
         PostChainParams {
             depth_source: DepthSource::AnalyticReconstruction,
             jitter_source: JitterSource::ResampleSimulated,
+            gbuffer_coverage: 0.0,
+            gbuffer_depth_quant_m: 0.0,
             ao_slices: 4,
             ao_steps: 12,
             ao_radius_px: 48.0,
@@ -140,6 +173,12 @@ impl PostChainParams {
             mist_start: 2.5,
             mist_distance: 10.0,
             mist_exponent: 1.0,
+            bloom_threshold: 0.8,
+            bloom_knee: 0.5,
+            // LDR traced frame probe intensity
+            // (upstream 0.05 assumes HDR >> 1).
+            bloom_intensity: 0.5,
+            bloom_levels: 4,
         }
     }
 }
@@ -152,6 +191,7 @@ pub struct PostChainWords {
     pub ao: Vec<u32>,
     pub composite: Vec<u32>,
     pub film: Vec<u32>,
+    pub bloom: Vec<u32>,
 }
 
 /// Stage outputs + quantified intermediates. Region
@@ -163,6 +203,9 @@ pub struct PostChainOutput {
     pub ao_min: f64,
     pub composite: Image,
     pub dof: Image,
+    pub bloom: Image,
+    pub bloom_mean_delta_lum: f64,
+    pub bloom_max_delta_lum: f64,
     pub taa: Image,
     pub film: Image,
     pub coc: Vec<f64>,
@@ -188,8 +231,7 @@ fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
 fn blocked(what: &str) -> GpuOutcome {
     GpuOutcome::Err(format!(
         "hb_eevee_post post-chain: BLOCKED {} \
-         (no renderer buffer exists yet; refusing to \
-         fabricate provenance)", what))
+         (refusing to fabricate provenance)", what))
 }
 
 /// Validate inputs + provenance. Renderer provenance
@@ -202,9 +244,14 @@ pub fn validate_post_chain(
     normal_view: &[[f64; 3]],
     params: PostChainParams,
 ) -> Result<(), GpuOutcome> {
-    if params.depth_source == DepthSource::RendererGBuffer {
+    if params.depth_source == DepthSource::RendererGBuffer
+        && !(params.gbuffer_coverage > 0.0
+            && params.gbuffer_coverage <= 1.0
+            && params.gbuffer_depth_quant_m > 0.0)
+    {
         return Err(blocked(
-            "renderer GBuffer depth/normal/motion"));
+            "renderer GBuffer claim without provenance \
+             descriptor (coverage/quant step)"));
     }
     if params.jitter_source == JitterSource::RendererSamples {
         return Err(blocked(
@@ -241,6 +288,11 @@ pub fn validate_post_chain(
         || !(params.coc_max > 0.0)
         || !(params.mist_distance > 0.0)
         || !(params.film_filter_radius > 0.0)
+        || params.bloom_levels == 0
+        || params.bloom_levels > 8
+        || !(params.bloom_threshold >= 0.0)
+        || !(params.bloom_knee >= 0.0)
+        || !(params.bloom_intensity >= 0.0)
         || params.dof_samples == 0
         || params.ao_slices == 0
         || params.ao_steps == 0
@@ -280,12 +332,37 @@ pub fn jitter_table() -> [[f64; 2]; 8] {
     ]
 }
 
+/// Jitter offsets actually consumed, by provenance:
+/// ResampleSimulated keeps the legacy table (baseline
+/// reproduction), FilmTableResample uses the
+/// film sample table (pixel_jitter/Halton).
+pub fn jitter_offsets(
+    params: PostChainParams,
+) -> Vec<[f64; 2]> {
+    if params.jitter_source
+        == JitterSource::FilmTableResample
+    {
+        match film_jitter_offsets(params.samples) {
+            Ok(v) => return v,
+            Err(_) => {}
+        }
+    }
+    let table = jitter_table();
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut t = 0u32;
+    while t < params.samples {
+        out.push(table[t as usize]);
+        t += 1;
+    }
+    out
+}
+
 /// Film pixel-filter weight per sample (film semantics:
 /// Gaussian fitted to Blackman-Harris at jitter offset).
 pub fn film_sample_weights(
     params: PostChainParams,
 ) -> Vec<f64> {
-    let jitters = jitter_table();
+    let jitters = jitter_offsets(params);
     let mut weights: Vec<f64> = Vec::new();
     let mut t = 0u32;
     while t < params.samples {
@@ -396,6 +473,9 @@ pub fn run_post_chain(
         if params.jitter_source
             == JitterSource::ResampleSimulated {
             "resample-simulated"
+        } else if params.jitter_source
+            == JitterSource::FilmTableResample {
+            "film-table-resample+static-velocity"
         } else {
             "renderer-samples"
         },
@@ -512,10 +592,18 @@ pub fn run_post_chain(
     gpu.destroy_image(&coc_img);
     gpu.destroy_image(&comp_img);
     let dof = post(image_of_gpu(&dof_pixels, w, h))?;
+
+    // ---- Bloom pyramid -> composite ----
+    let (bloom, bloom_mean_delta, bloom_delta_max) =
+        crate::gpu_bloom::run_bloom(
+            gpu, &words.bloom[..], &dof_img, &dof,
+            params.bloom_threshold, params.bloom_knee,
+            params.bloom_intensity, params.bloom_levels,
+            checks)?;
     gpu.destroy_image(&dof_img);
 
     // ---- TAA + film over jittered samples ----
-    let jitters = jitter_table();
+    let jitters = jitter_offsets(params);
     let weights = film_sample_weights(params);
     let mut weight_expected = 0.0;
     let mut wi = 0usize;
@@ -525,12 +613,19 @@ pub fn run_post_chain(
     }
     let jitter_frame = |t: u32| -> Image {
         let off = jitters[t as usize];
-        let mut img = dof.clone();
+        let mut img = bloom.clone();
         let mut y = 0u32;
         while y < h {
             let mut x = 0u32;
             while x < w {
-                let c = dof.sample_bilinear(
+                // Bilinear resample at the jitter
+                // offset (nearest-texel of a subpixel
+                // offset is identity -- measured
+                // jitter_mae=0 -- so it cannot stand
+                // in for a jittered point sample;
+                // bilinear understates aliasing,
+                // registered in docs).
+                let c = bloom.sample_bilinear(
                     x as f64 + off[0], y as f64 + off[1]);
                 let n = hash_noise(x, y, t)
                     * params.jitter_noise_amp;
@@ -547,7 +642,7 @@ pub fn run_post_chain(
     let mut t = 0u32;
     while t < params.samples {
         let frame = jitter_frame(t);
-        jitter_mae_sum += post(mean_abs_error(&frame, &dof))?;
+        jitter_mae_sum += post(mean_abs_error(&frame, &bloom))?;
         if let Some(prev) = &prev_frame {
             shimmer_sum +=
                 post(mean_abs_error(&frame, prev))?;
@@ -613,12 +708,16 @@ pub fn run_post_chain(
             &current_img,
             &rgba16f_bytes(&rgba_of(&frame, 1.0))[..],
             "chain taa current rewrite")?;
-        let motion = [
-            jitters[f as usize][0]
-                - jitters[(f - 1) as usize][0],
-            jitters[f as usize][1]
-                - jitters[(f - 1) as usize][1],
-        ];
+        // Static scene/camera: true geometry
+        // velocity is 0, motion = jitter delta
+        // (loud Err if premise flags ever change).
+        let motion = match static_velocity_motion(
+            false, false, jitters[f as usize],
+            jitters[(f - 1) as usize])
+        {
+            Ok(m) => m,
+            Err(e) => return Err(GpuOutcome::Err(e)),
+        };
         let mut md: Vec<[f64; 4]> = Vec::new();
         let mut m = 0usize;
         while m < depth.len() {
@@ -719,7 +818,7 @@ pub fn run_post_chain(
             "chain taa readback missing")));
     }
     let taa = post(image_of_gpu(&taa_pixels, w, h))?;
-    let taa_mae = post(mean_abs_error(&taa, &dof))?;
+    let taa_mae = post(mean_abs_error(&taa, &bloom))?;
     let film_acc = readback(film_pixels, "chain film accum")?;
     let mut weight_sum = 0.0;
     let mut q = 0usize;
@@ -793,11 +892,17 @@ pub fn run_post_chain(
     report.push_str(&format!(
         "post-chain: gtao mean={:.4} min={:.4} \
          scatter_sources={} color_max_lum={:.4} \
-         jitter_mae_vs_dof={:.6} shimmer={:.6} \
-         taa_mae_vs_dof={:.6} film_weight_sum={:.4} \
+         bloom thr={:.2} knee={:.2} intensity={:.2} \
+         levels={} mean_delta_lum={:.6} \
+         max_delta_lum={:.6} \
+         jitter_mae_vs_bloom={:.6} shimmer={:.6} \
+         taa_mae_vs_bloom={:.6} film_weight_sum={:.4} \
          (expected {:.4}) mist_mean={:.4} \
          mist_range=[{:.4},{:.4}] draws={}\n",
         ao_mean, ao_min, scatter_sources, color_max_lum,
+        params.bloom_threshold, params.bloom_knee,
+        params.bloom_intensity, params.bloom_levels,
+        bloom_mean_delta, bloom_delta_max,
         jitter_mae, shimmer, taa_mae, weight_sum,
         weight_expected, mist_mean, mist_min, mist_max,
         draws));
@@ -806,6 +911,9 @@ pub fn run_post_chain(
         ao_min,
         composite,
         dof,
+        bloom,
+        bloom_mean_delta_lum: bloom_mean_delta,
+        bloom_max_delta_lum: bloom_delta_max,
         taa,
         film,
         coc,
