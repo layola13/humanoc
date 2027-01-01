@@ -16,7 +16,7 @@
 | anti-aliasing | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | taa | 90 恰线±5（37/27/26） | 恰线不硬报达标 |
 | volumetric-fog | 90 恰线±5（35/27/28） | 恰线不硬报达标（线5攻90轮2） |
-| volumetric-fog-local-lights | 86±5（33/27/26） | 未达 90 |
+| volumetric-fog-local-lights | 90 恰线±5（35/28/27） | 恰线不硬报达标（线5攻90轮2） |
 
 7 例 preview/png/ 图均在仓（逐文件实点）；
 local-lights 图在仓但 preview/README.md 画廊行
@@ -67,7 +67,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/post-processing | 4 | 1057 | — | 未映射（bloom 标量面有） |
 | camera-frame/taa | 4 | 302 | examples/playcanvas_taa | 已建例（下表，线7第5例，90 恰线±5） |
 | camera-frame/volumetric-fog | 4 | 418 | examples/playcanvas_volumetric_fog | 已建例（下表，线5第7例，线5 攻90轮2 90 恰线±5） |
-| camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，线5 攻90轮 86±5 未达 90） |
+| camera-frame/volumetric-fog-local-lights | 4 | 485 | examples/playcanvas_volumetric_fog_local_lights | 已建例（线4第6例，线5 攻90轮2 90 恰线±5） |
 | camera-frame/volumetric-fog-shafts | 4 | 478 | examples/playcanvas_volumetric_fog_shafts | 已建例（下表，91±5） |
 | demos/car-showcase | 6 | 1985 | examples/playcanvas_car | 已建例（下表，91） |
 | demos/catapult | 4 | 2539 | — | 未映射（物理/VAT 面 blocked） |
