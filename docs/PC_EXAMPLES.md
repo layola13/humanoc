@@ -58,7 +58,7 @@ Action，bob traced 唯一验收，fast/fastpl/GPU
 | camera-frame/ambient-occlusion | 4 | 380 | — | 未映射 loud blocked（laboratory.glb Draco 压缩 bob 拒载、资产不在本地，真资产禁程序化代理冒充；线6第4例因此换例，SSAO 形态 hb_gpu 有） |
 | camera-frame/anti-aliasing | 4 | 365 | examples/playcanvas_anti_aliasing | 已建例（下表，线6第4例，2027-01-01 整合入本树攻90，线5 攻90轮 90 恰线±5 不硬报） |
 | camera-frame/auto-exposure | 4 | 464 | examples/playcanvas_auto_exposure | 已建例（下表，线4第9例，线5攻90 90 恰线±5） |
-| camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，线5攻90 89±5 未达90） |
+| camera-frame/custom-compose-shader | 4 | 341 | examples/playcanvas_custom_compose_shader | 已建例（下表，线3第11例，线5攻90 90 恰线±5） |
 | camera-frame/depth-of-field | 4 | 399 | examples/playcanvas_depth_of_field | 已建例（下表，线4第13例，线5攻90 87±5 未达90） |
 | camera-frame/dynamic-sky | 4 | 433 | — | 未映射 |
 | camera-frame/hdr | 4 | 412 | examples/playcanvas_hdr | 已建例（下表，线3第12例，线5攻90 89±5 未达90） |
