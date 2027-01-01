@@ -574,6 +574,11 @@ corner 数组、FS 1761w LTC 形态 + 动态循环 + 数组
 参数/返回）过 SwiftShader（软件 Vulkan，非真 GPU）
 `vkCreateShaderModule`/`vkCreateGraphicsPipelines`
 均返回 0，损坏模块负探针照旧拒绝。clustered
-area/full 整降验证在 census 节续报；bob traced 仍
-唯一验收，array pair 帧不进 preview/台账，pc fast
-非验收。
+area/full 整降已验（hb_pc_graphics
+selftest_lit_census 五变体全 ready 钉词数：VS 847，
+FS base 9340 / cookies 10215 / shadows 12284 /
+area 18829 / full 22441；本地 hb_cli selftest ok，
+graphics 449 + spirv 549，全量 census 以
+pc-lit-census GitHub Action 为准不本地冒充）；
+bob traced 仍唯一验收，array pair 帧不进
+preview/台账，pc fast 非验收。
