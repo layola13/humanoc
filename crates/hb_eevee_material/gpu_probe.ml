@@ -510,7 +510,7 @@ let () =
      the GPU readback itself, not only in the CPU
      overshoot stats. Measured compose retest:
      floor 255.0, body 254.0, logo 242.6,
-     softbox_l 222.2, backdrop 72.2 (unlit, = disc
+     softbox_l 222.2, backdrop 61.6 (unlit, = disc
      mean). *)
   let disc_max_lum ppm =
     let mx = ref 0. in
@@ -675,27 +675,29 @@ let () =
         "welcome_vs_bob_%s_ball_over_bob_lum=%.3f\n%!"
         name r;
       r in
-    (* Regression pins around the compose-retest
-       measured ratios (body 0.939, floor 1.188,
-       backdrop 1.257, softbox_l 0.899, logo 0.960;
-       identical to the 8255bda overshoot round --
-       core/light compose changes did not move the
-       material face). Previously logo/softbox/
-       backdrop were printed but ungated and
-       body/floor only had a loose 0.8..1.4 band, so
-       a silent drift back toward the pre-calibration
-       overshoot would pass. Bands are measured
-       +/-~0.06; if the bob traced preview itself
-       changes, this fails loudly for re-measure,
-       it is not widened silently. *)
+    (* Regression pins around the residual-round
+       measured ratios (body 0.879, floor 1.127,
+       backdrop 1.072, softbox_l 0.899, logo 0.959;
+       product diffuse/coat attenuation + host
+       background scale, overshoot.rt residual
+       factorial; compose-retest was body 0.939,
+       floor 1.188, backdrop 1.257). Previously
+       logo/softbox/backdrop were printed but
+       ungated and body/floor only had a loose
+       0.8..1.4 band, so a silent drift back toward
+       the pre-calibration overshoot would pass.
+       Bands are measured +/-~0.06; if the bob
+       traced preview itself changes, this fails
+       loudly for re-measure, it is not widened
+       silently. *)
     let pin name ball_name bob lo hi =
       let r = ratio name ball_name bob in
       check ("welcome vs bob ratio pin " ^ name)
         (r >= lo && r <= hi)
         (Printf.sprintf "%.3f in [%.2f,%.2f]" r lo hi) in
-    pin "body" "body" bob_body 0.88 1.00;
-    pin "floor" "floor" bob_floor 1.10 1.27;
-    pin "backdrop" "backdrop" bob_bg 1.18 1.34;
+    pin "body" "body" bob_body 0.82 0.94;
+    pin "floor" "floor" bob_floor 1.07 1.19;
+    pin "backdrop" "backdrop" bob_bg 1.01 1.13;
     pin "softbox_l" "softbox_l" bob_soft 0.84 0.96;
     pin "logo" "logo" bob_logo 0.90 1.02;
     (* Overshoot before/after on GPU readback PPMs:

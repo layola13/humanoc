@@ -559,3 +559,85 @@ compose 变更未移动材质面。bob traced 仍唯一验收；
   （planar/env-atlas 属 probe 线、exposure/neutral
   属 core 线），不以材质增益追；area LTC、envAtlas
   IBL 仍 blocked；真显卡未验（SwiftShader）。
+
+## 残余轮（floor 1.188 / backdrop 1.257，材质/env 双计真修）
+
+攻 compose 复测残余 floor 1.188、backdrop 1.257（body
+0.939、logo 0.960、softbox 0.899 不过冲）。先在
+calibrated 参数上做 residual factorial
+（`overshoot.rt residual_arms`，10 臂：live/spec_off/
+diffuse_off/fill_off/softbox_off/rough_half/
+rough_double/emissive_x07/direct_x07/env_bg，main.rt
+打印五比值面），定因后再修。bob traced 仍唯一验收；
+帧只进 `build/`，不进 preview/台账，比值不是相似度
+分数。SwiftShader 软件 Vulkan，非真显卡。
+
+- 定因：floor 显示域 disc 是 **diffuse 主导**——
+  spec_off 显示 disc 0.1170 反高于 live（修前
+  0.1143），diffuse_off 显示 disc 仅 0.0121：
+  specular 线性占 disc 89%（0.0767/0.0863）但针高光
+  Reinhard 饱和，显示均值由 diffuse 月牙带；
+  fill diffuse 一项占显示 disc 约 58%
+  （fill_off 0.0483/0.1143，修前口径）。压
+  specular 只压高光峰不治 disc 过冲（与上轮
+  factorial 一致）。backdrop unlit，只有 emissive
+  一项可动（其余臂逐字不变，factorial 实测）。
+- 真缺陷一：**diffuse/clearcoat 衰减平均式双计**。
+  旧衰减 `1-(F(NoL)+F(NoV))/2`：掠射视角界面
+  Fresnel→1（几乎全反射）时 diffuse 仍透过约一半。
+  物理分层是透射进出乘积 `(1-F_l)(1-F_v)`
+  （clearcoat 同理 `(1-coat*F_l)(1-coat*F_v)`），
+  对称故互易性保留。`bxdf.rt` eval + `glsl.rt`
+  GLSL/CPU mirror + `frame.rt` GLSL 四处同步；
+  specular 针本身不动，高光峰保留。
+- 真缺陷二：**host background 代偿未带校准**。
+  backdrop emissive 与 scene background
+  (0.05,0.07,0.08) 是 HOST_* 发明代偿值（同 area
+  power），此前逐字进入无曝光显示，其余 host
+  代偿都带 direct ×0.7。新增
+  `WelcomeSurface.host_background`（仅 backdrop），
+  `welcome_params_with` 对 backdrop emissive 与
+  scene background 同乘 direct_scale；上游
+  verbatim emission（softbox/logo/sparkle）不缩放，
+  baseline 参数（scale 1）逐字不变作 before 对照。
+- 量化（2027-01-01 本机 SwiftShader，GPU readback
+  PPM 独立重解析，球 disc 显示亮度 / bob traced
+  区域）：body **0.939→0.879**（114.6,69.0,37.5 vs
+  131.7,79.4,29.8）、floor **1.188→1.127**
+  （24.0,28.6,29.7 vs 32.3,23.3,14.5）、backdrop
+  **1.257→1.072**（55.0,63.0,67.0 vs
+  64.1,56.6,46.3）、logo 0.960→0.959、softbox_l
+  0.899 不变。五面全在 0.88–1.13。
+- highlight peak 保留：线性峰 floor 869.3、body
+  197.5（修前 869.3/197.9）；GPU disc 显示峰 byte
+  floor 255.0、body 254.0、logo 242.6、softbox_l
+  222.2、backdrop 61.6（=disc 均值，unlit）。
+  transmission 不动：car/opaque/ior-one/rerun
+  mirror 0.3696/0.3682/0.3686/0.3696B max 1 bad 0
+  与修前逐字一致。
+- CPU/GPU mirror：welcome 9 球 mean 0.08–0.58B、
+  max 1B、bad 0；frame 0.3284B、frame vs contact
+  最大差 0B；lambert/ON 0.2483/0.2495B；HDR linear
+  mirror mean 0.000044。crate selftest 84→86
+  （welcome host-background 门 + overshoot residual
+  钉：floor/backdrop display disc 低于修前实测、
+  峰值保留、spec_off 显示 disc 高于 live 的
+  diffuse 主导事实）；CPU probe selftest 77→79。
+  负向探针：baseline backdrop/background 逐字
+  不变、softbox emissive live=baseline（selftest
+  钉）、坏 ICD BLOCKED exit 3 无帧。
+- 口径变化登记：baseline factorial 臂同受乘积
+  衰减影响，gpu_probe before/after 变为 body
+  1.256→0.879、floor 1.766→1.127（历史
+  1.302/1.818 是平均衰减口径，不再与新 before
+  混报）。gpu_probe 五比值回归钉更新为新实测
+  ±约 0.06（body [0.82,0.94]、floor [1.07,1.19]、
+  backdrop [1.01,1.13]）。
+- 残余（loud 登记）：floor 1.127 与色相差（球暗青
+  diffuse 24,29,30 vs bob 暖反射区 32,23,15）是
+  几何/planar 反射（probe 线）+ 显示变换
+  （Reinhard+gamma vs bob exposure/neutral，core
+  线）残余，不以材质增益追；body 0.879 为五面
+  最低（clearcoat 乘积衰减 rim 压暗，如实报）；
+  area LTC、envAtlas IBL 仍 blocked；真显卡未验
+  （SwiftShader）。
