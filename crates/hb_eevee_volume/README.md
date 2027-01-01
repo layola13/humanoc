@@ -12,8 +12,13 @@ ledgers.
 Modules: `grid`, `depth`, `properties`, `occupancy`,
 `integration`, `module` (semantics), `exec` (CPU froxel
 occupancy -> scattering -> integration -> resolve fog
-scene), `sss_kernel` (Burley diffusion kernel +
-disk gather, formula-generated, no LUT), and the GPU
+scene), `scene` (SceneDesc wiring: synthetic + PlayCanvas
+welcome exp2 fog/twin softboxes), `composite`
+(composite-frame descriptor: preview 320x180 / full
+854x480 extent+tile+samples through the params chain,
+SSS channel weight registered), `sss_kernel` (Burley
+diffusion kernel + disk gather, formula-generated, no
+LUT), and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather + stage and
 buffer plan), `gpu_spirv` (own SPIR-V 1.0 compute
@@ -30,9 +35,11 @@ Verify (repo root, precompiled std `.rti`, `--unproved`):
 
 The GPU probe builds via the hb_gpu imports/image/link
 chain and dispatches all five kernels on SwiftShader
-Vulkan, asserting readback vs CPU (occupied exact,
-shaft/off ratio, mean/min transmittance, SSS gather);
-evidence `build/eevee-volume-gpu.ppm` + `.txt`.
+Vulkan (synthetic preview, welcome preview, welcome
+full 854x480 — same modules, frame via params chain),
+asserting readback vs CPU (occupied exact, glow/shaft
+ratio, mean/min transmittance, SSS gather); evidence
+`build/eevee-volume-*-gpu.ppm` + `.txt`, build/ only.
 Detail: `docs/EEVEE_VOLUME_EXEC.md`.
 
 Residuals (loud, not faked): `VolumeModule::execute`

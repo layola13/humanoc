@@ -292,8 +292,97 @@ let () =
     (String.length wppm = hlen + 320 * 180 * 3
      && String.sub wppm 0 hlen = header)
     (Printf.sprintf "%d bytes -> %s" (String.length wppm) w_ppm);
+  (* Welcome composite full frame: same modules, frame
+     extent/counts through the params chain, 854x480
+     froxel dispatch vs CPU at the identical frame. *)
+  let f_ppm = "build/eevee-volume-welcome-full-gpu.ppm" in
+  let f_report = "build/eevee-volume-welcome-full-gpu.txt" in
+  let f_txt = Filename.temp_file "hb_eevee_volume_full" ".txt" in
+  let f_cmd =
+    Printf.sprintf
+      "VK_ICD_FILENAMES=%s %s --scene welcome --frame full \
+       --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote f_ppm) (Filename.quote f_report)
+      (Filename.quote f_txt)
+  in
+  Printf.printf "+ %s\n%!" f_cmd;
+  let f_code = Sys.command f_cmd in
+  let f_output = read_file f_txt in
+  print_string f_output;
+  if f_code <> 0 then begin
+    Printf.eprintf "gpu_probe: welcome full gpu failed (%d)\n%!"
+      f_code;
+    exit 1
+  end;
+  let fv = value_in f_output in
+  check "welcome full frame chain in params report"
+    (fv "frame_width" = 854. && fv "frame_height" = 480.
+     && fv "frame_tex_x" = 214. && fv "frame_tex_y" = 120.
+     && fv "frame_tex_z" = 64. && fv "frame_tile" = 4.
+     && fv "frame_froxels" = 1643520.
+     && fv "frame_pixels" = 409920.
+     && fv "sss_channel" = 0.
+     && fv "welcome_sss_channel" = 0.)
+    (Printf.sprintf "tex %.0fx%.0fx%.0f froxels %.0f sss %.1f"
+       (fv "frame_tex_x") (fv "frame_tex_y") (fv "frame_tex_z")
+       (fv "frame_froxels") (fv "sss_channel"));
+  check "welcome full dispatch groups cover frame"
+    (fv "gpu_stage_occupancy_groups" = 25680.
+     && fv "gpu_stage_scatter_groups" = 25680.
+     && fv "gpu_stage_integrate_groups" = 402.
+     && fv "gpu_stage_resolve_groups" = 6405.
+     && fv "gpu_stage_sss_gather_groups" = 1.)
+    "";
+  check "welcome full sentinel + occupancy vs CPU"
+    (fv "gpu_sentinel_left" = 0.
+     && fv "gpu_occ_diff_frac" <= 0.005)
+    (Printf.sprintf "gpu %.0f cpu %.0f diff %.6f"
+       (fv "gpu_occupied") (fv "cpu_occupied")
+       (fv "gpu_occ_diff_frac"));
+  check "welcome full meanT thin fog + CPU match"
+    (fv "gpu_mean_transmittance" > 0.80
+     && fv "gpu_mean_transmittance" < 0.995
+     && near (fv "gpu_mean_transmittance")
+          (fv "cpu_mean_transmittance") 0.02
+     && near (fv "cpu_clear_mean_transmittance") 1.0 1e-6)
+    (Printf.sprintf "gpu %.6f cpu %.6f min gpu %.6f cpu %.6f"
+       (fv "gpu_mean_transmittance") (fv "cpu_mean_transmittance")
+       (fv "gpu_min_transmittance") (fv "cpu_min_transmittance"));
+  check "welcome full glow ratio + volume delta"
+    (fv "gpu_shaft_ratio" > 1.5
+     && near (fv "gpu_shaft_ratio") (fv "cpu_shaft_ratio")
+          (fv "cpu_shaft_ratio" *. 0.10)
+     && abs_float (fv "cpu_volume_delta_g") > 1e-5)
+    (Printf.sprintf "glow gpu %.4f cpu %.4f delta rgb %.6f %.6f %.6f"
+       (fv "gpu_shaft_ratio") (fv "cpu_shaft_ratio")
+       (fv "cpu_volume_delta_r") (fv "cpu_volume_delta_g")
+       (fv "cpu_volume_delta_b"));
+  let fppm = read_file f_ppm in
+  let f_header = "P6\n854 480\n255\n" in
+  let f_hlen = String.length f_header in
+  check "welcome full gpu ppm header + size"
+    (String.length fppm = f_hlen + 854 * 480 * 3
+     && String.sub fppm 0 f_hlen = f_header)
+    (Printf.sprintf "%d bytes -> %s" (String.length fppm) f_ppm);
+  let f_sums = Array.make 3 0. in
+  for i = 0 to 854 * 480 - 1 do
+    for c = 0 to 2 do
+      f_sums.(c) <- f_sums.(c)
+        +. float_of_int (Char.code fppm.[f_hlen + i * 3 + c])
+    done
+  done;
+  let f_npix = 854. *. 480. in
+  check "welcome full ppm mean bytes match readback"
+    (near (f_sums.(0) /. f_npix) (fv "gpu_mean_byte_r") 0.01
+     && near (f_sums.(1) /. f_npix) (fv "gpu_mean_byte_g") 0.01
+     && near (f_sums.(2) /. f_npix) (fv "gpu_mean_byte_b") 0.01)
+    (Printf.sprintf "ppm mean %.2f %.2f %.2f"
+       (f_sums.(0) /. f_npix) (f_sums.(1) /. f_npix)
+       (f_sums.(2) /. f_npix));
   let files =
-    [ "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
+    [ "src/composite.rt"; "src/selftest_composite.rt";
+      "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";
       "src/gpu_main.rt"; "gpu_probe.ml" ]

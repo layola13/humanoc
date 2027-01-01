@@ -36,7 +36,8 @@
 // same dispatch entry (never claimed as welcome SSS).
 
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
-use crate::exec::{ExecFrame, ExecStats, EXEC_HEIGHT, EXEC_SAMPLES, EXEC_TILE, EXEC_WIDTH};
+use crate::composite::{preview_frame, FrameDesc};
+use crate::exec::{ExecFrame, ExecStats};
 use crate::grid::{FroxelGrid, VolumeSettings};
 use crate::integration::{
     integrate_column, resolve_pixel, sample_integrated, IntegratedSlice, SliceInput,
@@ -484,43 +485,74 @@ fn luminance(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
-pub fn stat_distance(s: &SceneDesc, x: f32, y: f32) -> f32 {
-    let ab = [s.stat_b[0] - s.stat_a[0], s.stat_b[1] - s.stat_a[1]];
-    let t = (((x - s.stat_a[0]) * ab[0] + (y - s.stat_a[1]) * ab[1])
+fn segment_distance(a: [f32; 2], b: [f32; 2], x: f32, y: f32) -> f32 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let t = (((x - a[0]) * ab[0] + (y - a[1]) * ab[1])
         / (ab[0] * ab[0] + ab[1] * ab[1]))
         .max(0.0)
         .min(1.0);
-    let dx = x - (s.stat_a[0] + ab[0] * t);
-    let dy = y - (s.stat_a[1] + ab[1] * t);
+    let dx = x - (a[0] + ab[0] * t);
+    let dy = y - (a[1] + ab[1] * t);
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Generic CPU froxel pipeline for any descriptor.
-/// density_scale/light_scale are negative-probe knobs
-/// (0 density = clear air, T exactly 1).
-pub fn render_scene_scaled(
+pub fn stat_distance(s: &SceneDesc, x: f32, y: f32) -> f32 {
+    segment_distance(s.stat_a, s.stat_b, x, y)
+}
+
+/// Statistic segment scaled from its 320x180 authoring
+/// frame into the composite frame (identity at preview).
+pub fn stat_distance_frame(
     s: &SceneDesc,
+    frame: FrameDesc,
+    x: f32,
+    y: f32,
+) -> f32 {
+    let sx = frame.stat_scale_x();
+    let sy = frame.stat_scale_y();
+    segment_distance(
+        [s.stat_a[0] * sx, s.stat_a[1] * sy],
+        [s.stat_b[0] * sx, s.stat_b[1] * sy],
+        x,
+        y,
+    )
+}
+
+/// Generic CPU froxel pipeline for any descriptor at any
+/// composite frame (preview 320x180 / full 854x480; the
+/// frame descriptor is the same one the GPU params chain
+/// carries, composite.rt). density_scale/light_scale are
+/// negative-probe knobs (0 density = clear air, T exactly
+/// 1). Statistic bands scale with the frame so glow/off
+/// means the same image region at either extent.
+pub fn render_scene_frame(
+    s: &SceneDesc,
+    frame: FrameDesc,
     density_scale: f32,
     light_scale: f32,
 ) -> Result<ExecFrame, &'static str> {
     if !(density_scale >= 0.0) || !(light_scale >= 0.0) {
         return Err("scene scale negative or not finite");
     }
+    frame.validate()?;
     let mut settings = VolumeSettings::defaults();
-    settings.tile_size = EXEC_TILE;
-    settings.samples = EXEC_SAMPLES;
+    settings.tile_size = frame.tile;
+    settings.samples = frame.samples;
     settings.custom_range = true;
     settings.start = s.range_start;
     settings.end = s.range_end;
     let grid = FroxelGrid::resolve(
-        [EXEC_WIDTH as i32, EXEC_HEIGHT as i32],
+        [frame.width as i32, frame.height as i32],
         settings,
         2048,
     )?;
+    if grid.tex_size != frame.tex_size()? {
+        return Err("scene frame grid mismatch vs composite frame");
+    }
     let range = resolve_range(RangeInputs::from_settings(settings, 0.1, 100.0))?;
     let mapping = DepthMapping::new(range, true, settings.sample_distribution);
     let tex = grid.tex_size;
-    let tan_x = s.tan_half_y * (EXEC_WIDTH as f32 / EXEC_HEIGHT as f32);
+    let tan_x = s.tan_half_y * frame.aspect();
 
     let mut occupancy = OccupancyMap::new(grid);
     let mut integrated: Vec<IntegratedSlice> = Vec::new();
@@ -584,7 +616,8 @@ pub fn render_scene_scaled(
 
     let mut pixels: Vec<u8> = Vec::new();
     let mut sum_rgb = [0.0f32; 3];
-    let mut sum_byte = [0.0f32; 3];
+    // Exact u64 byte sums (f32 drifts at full frame).
+    let mut sum_byte = [0u64; 3];
     let mut max_lum = 0.0f32;
     let mut shaft_sum = 0.0f32;
     let mut shaft_n = 0u32;
@@ -595,16 +628,24 @@ pub fn render_scene_scaled(
     let mut center_sum = 0.0f32;
     let mut center_n = 0u32;
     let mut buckets: Vec<[u8; 3]> = Vec::new();
+    let stat_radius = s.stat_radius * frame.stat_scale_x();
+    let stat_off = stat_radius + 46.0 * frame.stat_scale_x();
+    let corner_x = 24.0 * frame.stat_scale_x();
+    let corner_y = 24.0 * frame.stat_scale_y();
+    let center_dx = 20.0 * frame.stat_scale_x();
+    let center_dy = 20.0 * frame.stat_scale_y();
     let mut py = 0u32;
-    while py < EXEC_HEIGHT {
-        let ndc_y = 1.0 - ((py as f32 + 0.5) / EXEC_HEIGHT as f32) * 2.0;
-        let cy_pix = (EXEC_HEIGHT - 1 - py) / (EXEC_TILE as u32);
+    while py < frame.height {
+        let ndc_y =
+            1.0 - ((py as f32 + 0.5) / frame.height as f32) * 2.0;
+        let cy_pix = (frame.height - 1 - py) / (frame.tile as u32);
         let mut px = 0u32;
-        while px < EXEC_WIDTH {
-            let ndc_x = ((px as f32 + 0.5) / EXEC_WIDTH as f32) * 2.0 - 1.0;
+        while px < frame.width {
+            let ndc_x =
+                ((px as f32 + 0.5) / frame.width as f32) * 2.0 - 1.0;
             let d = [ndc_x * tan_x, ndc_y * s.tan_half_y, -1.0];
             let (scene, t_hit) = background(s, d);
-            let cx_pix = px / (EXEC_TILE as u32);
+            let cx_pix = px / (frame.tile as u32);
             let base = ((cy_pix * tex[0] + cx_pix) * tex[2]) as usize;
             let mut column: Vec<IntegratedSlice> = Vec::new();
             let mut z = 0u32;
@@ -625,28 +666,31 @@ pub fn render_scene_scaled(
             while i < 3 {
                 sum_rgb[i] += color[i];
                 let byte = tonemap_byte(color[i]);
-                sum_byte[i] += byte as f32;
+                sum_byte[i] += byte as u64;
                 pixels.push(byte);
                 i += 1;
             }
-            let sd = stat_distance(s, px as f32, py as f32);
-            if sd < s.stat_radius {
+            let sd =
+                stat_distance_frame(s, frame, px as f32, py as f32);
+            if sd < stat_radius {
                 shaft_sum += lum;
                 shaft_n += 1;
-            } else if sd > s.stat_radius + 46.0 {
+            } else if sd > stat_off {
                 off_sum += lum;
                 off_n += 1;
             }
-            if (px < 24 || px >= EXEC_WIDTH - 24)
-                && (py < 24 || py >= EXEC_HEIGHT - 24)
+            if ((px as f32) < corner_x
+                || (px as f32) >= frame.width as f32 - corner_x)
+                && ((py as f32) < corner_y
+                    || (py as f32) >= frame.height as f32 - corner_y)
             {
                 corner_sum += lum;
                 corner_n += 1;
             }
-            if px >= EXEC_WIDTH / 2 - 20
-                && px < EXEC_WIDTH / 2 + 20
-                && py >= EXEC_HEIGHT / 2 - 20
-                && py < EXEC_HEIGHT / 2 + 20
+            if (px as f32) >= frame.width as f32 / 2.0 - center_dx
+                && (px as f32) < frame.width as f32 / 2.0 + center_dx
+                && (py as f32) >= frame.height as f32 / 2.0 - center_dy
+                && (py as f32) < frame.height as f32 / 2.0 + center_dy
             {
                 center_sum += lum;
                 center_n += 1;
@@ -686,14 +730,14 @@ pub fn render_scene_scaled(
         }
         col += 1;
     }
-    let n_pix = (EXEC_WIDTH * EXEC_HEIGHT) as f32;
+    let n_pix = frame.pixels() as f32;
     Ok(ExecFrame {
-        width: EXEC_WIDTH,
-        height: EXEC_HEIGHT,
+        width: frame.width,
+        height: frame.height,
         pixels,
         stats: ExecStats {
-            width: EXEC_WIDTH,
-            height: EXEC_HEIGHT,
+            width: frame.width,
+            height: frame.height,
             tex_size: tex,
             occupied,
             froxel_total: grid.froxel_count(),
@@ -703,9 +747,9 @@ pub fn render_scene_scaled(
                 sum_rgb[2] / n_pix,
             ],
             mean_byte: [
-                sum_byte[0] / n_pix,
-                sum_byte[1] / n_pix,
-                sum_byte[2] / n_pix,
+                sum_byte[0] as f32 / n_pix,
+                sum_byte[1] as f32 / n_pix,
+                sum_byte[2] as f32 / n_pix,
             ],
             max_lum,
             shaft_mean: shaft_sum / shaft_n.max(1) as f32,
@@ -717,6 +761,15 @@ pub fn render_scene_scaled(
             distinct_buckets: buckets.len(),
         },
     })
+}
+
+/// Preview-frame entry (previous segment, pinned).
+pub fn render_scene_scaled(
+    s: &SceneDesc,
+    density_scale: f32,
+    light_scale: f32,
+) -> Result<ExecFrame, &'static str> {
+    render_scene_frame(s, preview_frame(), density_scale, light_scale)
 }
 
 pub fn render_scene(s: &SceneDesc) -> Result<ExecFrame, &'static str> {

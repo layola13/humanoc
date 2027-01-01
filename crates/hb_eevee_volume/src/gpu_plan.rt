@@ -34,9 +34,10 @@
 // remains the sole acceptance truth and GPU frames never
 // enter preview/ or the similarity ledger.
 
+use crate::composite::{preview_frame, FrameDesc};
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
 use crate::grid::{FroxelGrid, VolumeSettings};
-use crate::scene::{synthetic_scene, SceneDesc};
+use crate::scene::{synthetic_scene, SceneDesc, WELCOME_SSS_CHANNEL};
 
 pub const GPU_TEX_X: u32 = 80;
 pub const GPU_TEX_Y: u32 = 45;
@@ -55,8 +56,23 @@ pub const GPU_SCATTER_STRIDE: u32 = 7;
 /// Floats per froxel in the integrated buffer:
 /// scatter RGB, transmittance RGB.
 pub const GPU_INTEGRATED_STRIDE: u32 = 6;
-/// Params buffer float count (see gpu_params_scene).
-pub const GPU_PARAM_FLOATS: usize = 84;
+/// Params buffer float count (see gpu_params_frame).
+pub const GPU_PARAM_FLOATS: usize = 92;
+/// Composite-frame parameter chain slots (composite.rt):
+/// kernels read every extent/count from here, so one
+/// module set serves preview and full frames.
+pub const PARAM_FRAME_WIDTH: usize = 81;
+pub const PARAM_FRAME_HEIGHT: usize = 82;
+pub const PARAM_TEX_X: usize = 83;
+pub const PARAM_TEX_Y: usize = 84;
+pub const PARAM_TEX_Z: usize = 85;
+pub const PARAM_TILE: usize = 86;
+pub const PARAM_FROXELS: usize = 87;
+pub const PARAM_PIXELS: usize = 88;
+pub const PARAM_COLUMNS: usize = 89;
+/// SSS material weight in the composite frame (welcome
+/// registered exactly 0; gather taps stay synthetic).
+pub const PARAM_SSS_CHANNEL: usize = 90;
 /// Params index of light i's 14-float block:
 /// pos3 dir3 color3 intensity cone_out cone_in
 /// panel_radius panel_gain.
@@ -80,31 +96,33 @@ fn groups_for(n: u32) -> u32 {
     (n + GPU_LOCAL_SIZE - 1) / GPU_LOCAL_SIZE
 }
 
-pub fn gpu_stages() -> [GpuStage; GPU_STAGE_COUNT] {
+/// Stage dispatch plan for one composite frame: counts
+/// come from the frame descriptor, never baked extents.
+pub fn gpu_stages_frame(frame: FrameDesc) -> [GpuStage; GPU_STAGE_COUNT] {
     [
         GpuStage {
             name: "occupancy",
             bindings: 2,
-            groups: groups_for(GPU_FROXELS),
-            invocations: GPU_FROXELS,
+            groups: groups_for(frame.froxels()),
+            invocations: frame.froxels(),
         },
         GpuStage {
             name: "scatter",
             bindings: 3,
-            groups: groups_for(GPU_FROXELS),
-            invocations: GPU_FROXELS,
+            groups: groups_for(frame.froxels()),
+            invocations: frame.froxels(),
         },
         GpuStage {
             name: "integrate",
             bindings: 3,
-            groups: groups_for(GPU_COLUMNS),
-            invocations: GPU_COLUMNS,
+            groups: groups_for(frame.columns()),
+            invocations: frame.columns(),
         },
         GpuStage {
             name: "resolve",
             bindings: 3,
-            groups: groups_for(GPU_PIXELS),
-            invocations: GPU_PIXELS,
+            groups: groups_for(frame.pixels()),
+            invocations: frame.pixels(),
         },
         GpuStage {
             name: "sss_gather",
@@ -113,6 +131,11 @@ pub fn gpu_stages() -> [GpuStage; GPU_STAGE_COUNT] {
             invocations: GPU_SSS_TAPS,
         },
     ]
+}
+
+/// Preview-frame stage plan (previous segment, pinned).
+pub fn gpu_stages() -> [GpuStage; GPU_STAGE_COUNT] {
+    gpu_stages_frame(preview_frame())
 }
 
 /// Params buffer contents, uploaded once. Layout:
@@ -127,29 +150,45 @@ pub fn gpu_stages() -> [GpuStage; GPU_STAGE_COUNT] {
 /// 39..42 scene_base, 42..45 scene_slope,
 /// 45..48 cube_center, 48 cube_half, 49..52 cube_color,
 /// 52..66 light0, 66..80 light1 (see GPU_LIGHT0_PARAM),
-/// 80 floor_dim, 81..84 reserved zero.
-/// One wiring entry: any SceneDesc drives the same five
-/// kernels; depth mapping resolves through the semantic
-/// modules the CPU path uses, never re-derived.
-pub fn gpu_params_scene(
+/// 80 floor_dim, 81 frame width, 82 frame height,
+/// 83..86 froxel tex x/y/z, 86 tile, 87 froxels,
+/// 88 pixels, 89 columns, 90 SSS channel weight,
+/// 91 reserved zero.
+/// One wiring entry: any SceneDesc at any composite
+/// frame drives the same five kernels; depth mapping
+/// resolves through the semantic modules the CPU path
+/// uses, never re-derived. sss_channel is the scene's
+/// registered SSS material weight in this frame
+/// (welcome exactly 0).
+pub fn gpu_params_frame(
     s: &SceneDesc,
+    frame: FrameDesc,
     sss_d: f32,
     sss_constant: f32,
+    sss_channel: f32,
 ) -> Result<[f32; GPU_PARAM_FLOATS], &'static str> {
+    if !(sss_channel >= 0.0) {
+        return Err("gpu params sss channel negative or not finite");
+    }
+    frame.validate()?;
     let mut settings = VolumeSettings::defaults();
-    settings.tile_size = 4;
-    settings.samples = 64;
+    settings.tile_size = frame.tile;
+    settings.samples = frame.samples;
     settings.custom_range = true;
     settings.start = s.range_start;
     settings.end = s.range_end;
-    let grid = FroxelGrid::resolve([320, 180], settings, 2048)?;
-    if grid.tex_size != [GPU_TEX_X, GPU_TEX_Y, GPU_TEX_Z] {
-        return Err("gpu plan grid mismatch vs semantic grid");
+    let grid = FroxelGrid::resolve(
+        [frame.width as i32, frame.height as i32],
+        settings,
+        2048,
+    )?;
+    if grid.tex_size != frame.tex_size()? {
+        return Err("gpu plan grid mismatch vs composite frame");
     }
     let range = resolve_range(RangeInputs::from_settings(settings, 0.1, 100.0))?;
     let mapping = DepthMapping::new(range, true, settings.sample_distribution);
     let tan_y = s.tan_half_y;
-    let tan_x = tan_y * (GPU_WIDTH as f32 / GPU_HEIGHT as f32);
+    let tan_x = tan_y * frame.aspect();
     let mut p = [0.0f32; GPU_PARAM_FLOATS];
     p[0] = mapping.depth_near;
     p[1] = mapping.depth_far;
@@ -201,7 +240,33 @@ pub fn gpu_params_scene(
         li += 1;
     }
     p[80] = s.floor_dim;
+    let tex = grid.tex_size;
+    p[PARAM_FRAME_WIDTH] = frame.width as f32;
+    p[PARAM_FRAME_HEIGHT] = frame.height as f32;
+    p[PARAM_TEX_X] = tex[0] as f32;
+    p[PARAM_TEX_Y] = tex[1] as f32;
+    p[PARAM_TEX_Z] = tex[2] as f32;
+    p[PARAM_TILE] = frame.tile as f32;
+    p[PARAM_FROXELS] = frame.froxels() as f32;
+    p[PARAM_PIXELS] = frame.pixels() as f32;
+    p[PARAM_COLUMNS] = frame.columns() as f32;
+    p[PARAM_SSS_CHANNEL] = sss_channel;
     Ok(p)
+}
+
+/// Preview-frame params (previous entry, same scene
+/// values; SSS channel from the scene registration).
+pub fn gpu_params_scene(
+    s: &SceneDesc,
+    sss_d: f32,
+    sss_constant: f32,
+) -> Result<[f32; GPU_PARAM_FLOATS], &'static str> {
+    let sss_channel = if s.name == "welcome" {
+        WELCOME_SSS_CHANNEL
+    } else {
+        0.0
+    };
+    gpu_params_frame(s, preview_frame(), sss_d, sss_constant, sss_channel)
 }
 
 /// Synthetic-scene params (previous entry, same values).
@@ -213,18 +278,25 @@ pub fn gpu_params(
 }
 
 /// Shared GLSL prelude: params + froxel geometry helpers.
-/// All scene values come from the params buffer
-/// (SceneDesc layout above); no scene constants baked in.
+/// All scene AND composite-frame values come from the
+/// params buffer (layout above; frame chain at 81..91);
+/// no scene or extent constants baked in, so the same
+/// modules dispatch preview and full frames.
 pub const GLSL_PRELUDE: &'static str = r#"#version 450
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Params { float p[]; };
-const uint TEX_X = 80u; const uint TEX_Y = 45u; const uint TEX_Z = 64u;
+// Composite-frame chain: 81 width, 82 height, 83..85 tex
+// x/y/z, 86 tile, 87 froxels, 88 pixels, 89 columns,
+// 90 SSS channel weight (welcome registered 0).
+uint tex_x() { return uint(p[83]); }
+uint tex_y() { return uint(p[84]); }
+uint tex_z() { return uint(p[85]); }
 float view_z_at(float t) {
   return (exp2(t / p[2]) - p[0]) / p[1];
 }
 vec3 froxel_dir(uint cx, uint cy) {
-  float ndc_x = ((float(cx) + 0.5) / float(TEX_X)) * 2.0 - 1.0;
-  float ndc_y = ((float(cy) + 0.5) / float(TEX_Y)) * 2.0 - 1.0;
+  float ndc_x = ((float(cx) + 0.5) / p[83]) * 2.0 - 1.0;
+  float ndc_y = ((float(cy) + 0.5) / p[84]) * 2.0 - 1.0;
   return vec3(ndc_x * p[3], ndc_y * p[4], -1.0);
 }
 vec3 p3(uint i) { return vec3(p[i], p[i + 1u], p[i + 2u]); }
@@ -234,12 +306,12 @@ pub const GLSL_OCCUPANCY: &'static str = r#"
 layout(std430, binding = 1) writeonly buffer Occ { float occ[]; };
 void main() {
   uint gid = gl_GlobalInvocationID.x;
-  if (gid >= TEX_X * TEX_Y * TEX_Z) return;
-  uint z = gid % TEX_Z;
-  uint cx = (gid / TEX_Z) % TEX_X;
-  uint cy = gid / (TEX_Z * TEX_X);
+  if (gid >= uint(p[87])) return;
+  uint z = gid % tex_z();
+  uint cx = (gid / tex_z()) % tex_x();
+  uint cy = gid / (tex_z() * tex_x());
   vec3 d = froxel_dir(cx, cy);
-  float depth = -view_z_at((float(z) + 0.5) / float(TEX_Z));
+  float depth = -view_z_at((float(z) + 0.5) / p[85]);
   vec3 pos = d * depth;
   bool in_box = all(greaterThanEqual(pos, p3(8u)))
              && all(lessThanEqual(pos, p3(11u)));
@@ -258,15 +330,15 @@ float smooth01(float e0, float e1, float x) {
 }
 void main() {
   uint gid = gl_GlobalInvocationID.x;
-  if (gid >= TEX_X * TEX_Y * TEX_Z) return;
-  uint z = gid % TEX_Z;
-  uint cx = (gid / TEX_Z) % TEX_X;
-  uint cy = gid / (TEX_Z * TEX_X);
+  if (gid >= uint(p[87])) return;
+  uint z = gid % tex_z();
+  uint cx = (gid / tex_z()) % tex_x();
+  uint cy = gid / (tex_z() * tex_x());
   vec3 d = froxel_dir(cx, cy);
   float ray_scale = length(d);
-  float depth = -view_z_at((float(z) + 0.5) / float(TEX_Z));
-  float thick = abs(view_z_at(float(z) / float(TEX_Z))
-                  - view_z_at(float(z + 1u) / float(TEX_Z))) * ray_scale;
+  float depth = -view_z_at((float(z) + 0.5) / p[85]);
+  float thick = abs(view_z_at(float(z) / p[85])
+                  - view_z_at(float(z + 1u) / p[85])) * ray_scale;
   uint base = gid * 7u;
   float flag = occ[gid];
   if (flag == 0.0) {
@@ -328,11 +400,11 @@ layout(std430, binding = 1) readonly buffer Src { float src[]; };
 layout(std430, binding = 2) writeonly buffer Int { float acc[]; };
 void main() {
   uint col = gl_GlobalInvocationID.x;
-  if (col >= TEX_X * TEX_Y) return;
+  if (col >= uint(p[89])) return;
   vec3 l_acc = vec3(0.0);
   vec3 t_acc = vec3(1.0);
-  for (uint z = 0u; z < TEX_Z; z++) {
-    uint sbase = (col * TEX_Z + z) * 7u;
+  for (uint z = 0u; z < tex_z(); z++) {
+    uint sbase = (col * tex_z() + z) * 7u;
     vec3 source = vec3(src[sbase], src[sbase + 1u], src[sbase + 2u]);
     vec3 sigma = vec3(src[sbase + 3u], src[sbase + 4u], src[sbase + 5u]);
     float h = src[sbase + 6u];
@@ -343,7 +415,7 @@ void main() {
                  lessThan(abs(x), vec3(1e-4)));
     l_acc += t_acc * source * weight;
     t_acc *= t_slice;
-    uint abase = (col * TEX_Z + z) * 6u;
+    uint abase = (col * tex_z() + z) * 6u;
     acc[abase] = l_acc.x; acc[abase + 1u] = l_acc.y;
     acc[abase + 2u] = l_acc.z; acc[abase + 3u] = t_acc.x;
     acc[abase + 4u] = t_acc.y; acc[abase + 5u] = t_acc.z;
@@ -355,16 +427,16 @@ pub const GLSL_RESOLVE: &'static str = r#"
 layout(std430, binding = 1) readonly buffer Int { float acc[]; };
 layout(std430, binding = 2) writeonly buffer Pix { float pix[]; };
 vec3 slice_at(uint col, uint z, uint off) {
-  uint b = (col * TEX_Z + z) * 6u + off;
+  uint b = (col * tex_z() + z) * 6u + off;
   return vec3(acc[b], acc[b + 1u], acc[b + 2u]);
 }
 void main() {
   uint gid = gl_GlobalInvocationID.x;
-  if (gid >= 320u * 180u) return;
-  uint px = gid % 320u;
-  uint py = gid / 320u;
-  float ndc_x = ((float(px) + 0.5) / 320.0) * 2.0 - 1.0;
-  float ndc_y = 1.0 - ((float(py) + 0.5) / 180.0) * 2.0;
+  if (gid >= uint(p[88])) return;
+  uint px = gid % uint(p[81]);
+  uint py = gid / uint(p[81]);
+  float ndc_x = ((float(px) + 0.5) / p[81]) * 2.0 - 1.0;
+  float ndc_y = 1.0 - ((float(py) + 0.5) / p[82]) * 2.0;
   vec3 d = vec3(ndc_x * p[3], ndc_y * p[4], -1.0);
   float t_hit = p[37];
   bool on_floor = false;
@@ -409,14 +481,14 @@ void main() {
       t_hit = t0; scene = p3(lb + 6u) * p[lb + 13u];
     }
   }
-  uint cx = px / 4u;
-  uint cy = (179u - py) / 4u;
-  uint col = cy * TEX_X + cx;
+  uint cx = px / uint(p[86]);
+  uint cy = (uint(p[82]) - 1u - py) / uint(p[86]);
+  uint col = cy * tex_x() + cx;
   float arg = -t_hit * p[1] + p[0];
   float t = arg > 0.0 ? clamp(p[2] * log2(arg), 0.0, 1.0) : 1.0;
-  float x = clamp(t * float(TEX_Z) - 0.5, 0.0, float(TEX_Z) - 1.0);
+  float x = clamp(t * p[85] - 0.5, 0.0, p[85] - 1.0);
   uint z0 = uint(x);
-  uint z1 = min(z0 + 1u, TEX_Z - 1u);
+  uint z1 = min(z0 + 1u, tex_z() - 1u);
   float f = x - float(z0);
   vec3 scatter = mix(slice_at(col, z0, 0u), slice_at(col, z1, 0u), f);
   vec3 trans = mix(slice_at(col, z0, 3u), slice_at(col, z1, 3u), f);

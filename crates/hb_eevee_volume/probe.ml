@@ -233,11 +233,39 @@ let () =
        (Hashtbl.length buckets));
   check "ppm distinct buckets match exec stats"
     (float_of_int (Hashtbl.length buckets) = value "exec_distinct") "";
+  (* Welcome composite full frame (854x480) CPU stats:
+     exp2 fog sigma + twin softbox glow, SSS channel
+     registered zero, clear twin exactly T=1. *)
+  check "welcome full frame extent + froxel tex"
+    (value "welcome_full_width" = 854.
+     && value "welcome_full_height" = 480.
+     && value "welcome_full_tex_x" = 214.
+     && value "welcome_full_tex_y" = 120.
+     && value "welcome_full_tex_z" = 64.
+     && value "welcome_full_froxels" = 1643520.)
+    (Printf.sprintf "tex %.0fx%.0fx%.0f froxels %.0f"
+       (value "welcome_full_tex_x") (value "welcome_full_tex_y")
+       (value "welcome_full_tex_z") (value "welcome_full_froxels"));
+  check "welcome full thin-fog meanT + glow + sss zero"
+    (value "welcome_full_mean_transmittance" > 0.80
+     && value "welcome_full_mean_transmittance" < 0.995
+     && near (value "welcome_full_mean_transmittance")
+          (value "welcome_mean_transmittance") 0.01
+     && value "welcome_full_glow_ratio" > 1.5
+     && near (value "welcome_full_clear_mean_transmittance") 1.0 1e-6
+     && abs_float (value "welcome_full_volume_delta_g") > 1e-5
+     && value "welcome_sss_channel" = 0.)
+    (Printf.sprintf "meanT %.6f glow %.4f delta_g %.6f occ %.0f"
+       (value "welcome_full_mean_transmittance")
+       (value "welcome_full_glow_ratio")
+       (value "welcome_full_volume_delta_g")
+       (value "welcome_full_occupied"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";
       "src/properties.rt"; "src/occupancy.rt"; "src/integration.rt";
       "src/module.rt"; "src/probe.rt"; "src/selftest.rt";
+      "src/composite.rt"; "src/selftest_composite.rt";
       "src/exec.rt"; "src/sss_kernel.rt"; "src/scene.rt";
       "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";

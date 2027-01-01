@@ -196,3 +196,82 @@ anisotropy 0.5、local spot）未接同一入口（welcome
 形状、env IBL in-scatter 未接；其余 blocked 同上
 （module execute、SSS LUT/transmit、temporal、
 shadow atlas 真采样、真 GPU）。
+
+## 合成全帧体积段 welcome 854×480（本轮）
+
+体积段进合成帧参数链：新增 `src/composite.rt`
+FrameDesc（preview 320×180 / full 854×480，tile 4、
+samples 64；tile 保持上一段每像素 froxel 密度使
+meanT/glow 与 320 段可比，上游默认 tile 8 是质量
+旋钮、大声登记为有意选择）。帧 extent/tex/counts/
+tile 与 SSS 通道权重进 GPU params 链（84→92 float，
+槽位 81 宽、82 高、83–85 tex x/y/z、86 tile、
+87 froxels、88 pixels、89 columns、90 SSS channel）；
+五 kernel（GLSL 镜像 + 手发 SPIR-V，guard/loop 动态
+limit）全部改读 params，**同一模块集**跑 preview
+与 full，只差 params + dispatch 组数 + buffer 尺寸。
+CPU `scene::render_scene_frame` 同帧对拍（统计 glow
+band 按帧缩放，preview 恒等、数字不变）；byte 和改
+u64 精确累加（f32 累加 41 万像素漂移约 0.05 mean
+byte，实测抓出后修，非放宽门槛）。
+
+welcome 全帧：exp2 fog sigma 0.0098 + 双 softbox
+scatter（teal/warm、intensity 6、cone 40/60°、glow
+gain 3）经 froxel compute 真 dispatch；tex
+214×120×64（854/4 上取整、pad 到 856，coord_scale
+854/856 同 grid 语义），froxels 1,643,520、columns
+25,680、pixels 409,920；dispatch 组 occupancy/
+scatter 25,680、integrate 402、resolve 6,405、
+sss_gather 1；SPIR-V words 734/2930/906/2530/449。
+SSS 通道登记：welcome 无 SSS 材质，params 槽 90
+`sss_channel=0.000000` 与 `welcome_sss_channel=0`
+双登记，gather 仍跑合成阶跃/常量 tap（max diff
+0 / 8.3e-7），不冒充 welcome SSS。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+    build/eevee-volume-gpu-bin --scene welcome \
+      --frame full \
+      --out build/eevee-volume-welcome-full-gpu.ppm \
+      --report build/eevee-volume-welcome-full-gpu.txt
+
+- selftest 113→120（+7 composite：帧描述符/params
+  链/组数/GLSL 链/全帧 CPU band/clear 负探针/未知
+  帧与 SSS 负权重 loud；新文件 selftest_composite.rt
+  拆分守 1000 行）。
+- welcome full GPU vs CPU：occupied
+  1,240,344=1,240,344（75.5%，diff 0）；meanT GPU
+  0.924560 vs CPU 0.924561（preview 0.924627，连续）；
+  minT 0.884923 vs 0.884924；mean RGB GPU
+  (0.247254,0.230713,0.203926)；glow band/off GPU
+  32.8640 vs CPU 32.8641（shaft 0.765465 / off
+  0.023292；preview 32.9124）；sentinel 残留 0。
+- 体积通道量化（全帧 fog − density=0 清空孪生）：
+  mean RGB delta (−0.007856,−0.008146,−0.005754)，
+  清空 meanT 恰 1.0；薄雾净衰减约 mean 的 3%。
+- 不回退：synthetic preview shaft 1.8289、meanT
+  0.522993、occupied 76,411 不变；welcome preview
+  glow 32.9124、meanT 0.924627 不变（gpu_probe
+  36 项 ok，含三跑 PPM 字节 mean 对拍）。
+- 证据 build/eevee-volume-welcome-full-gpu.ppm
+  （854×480，1,229,775 B）+ .txt，只在 build/，
+  不进仓、不进 preview/、不进相似度台账；bob
+  traced 唯一验收。
+- 负探针：无 ICD → BLOCKED exit 3；--frame huge →
+  loud Failed exit 1；--scene car → loud Failed
+  exit 1（均不静默替代）。
+- hb_cli 构建核查 ok（composite/scene/gpu_plan 纯
+  模块不破主构建、不链 libvulkan）。
+
+残余（大声登记，不假修）：resolve 仍 analytic 平色
+（cube 盒/softbox 椭球 panel/floor-backdrop），非
+bob shading、非真实 G-buffer 深度输入，合成帧
+参数链已通但与 core/deferred 的真几何帧尚未合并
+（跨线接线待协调者）；其余同上（module execute
+GPU_BLOCKED、SSS transmit LUT 不抄未公式生成、
+SSS object-id/depth 拒绝、shadow atlas/light probe
+真采样、temporal reprojection、car 场景、softbox
+range/rect/env IBL、froxel 3D 纹理形态、真 GPU
+帧率未验）。

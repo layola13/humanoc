@@ -11,16 +11,15 @@
 // (eevee-volume-gpu*), never preview/; bob traced
 // remains the sole acceptance truth.
 
+use crate::composite::{frame_by_name, preview_frame, FrameDesc};
 use crate::exec;
 use crate::gpu_kernels::gpu_modules;
 use crate::gpu_plan::{
-    gpu_params_scene, gpu_stages, GPU_COLUMNS, GPU_FROXELS, GPU_HEIGHT,
-    GPU_INTEGRATED_STRIDE, GPU_PARAM_FLOATS, GPU_PIXELS,
-    GPU_SCATTER_STRIDE, GPU_SSS_PAIRS, GPU_SSS_TAPS, GPU_TEX_Z,
-    GPU_WIDTH,
+    gpu_params_frame, gpu_stages_frame, GPU_INTEGRATED_STRIDE,
+    GPU_PARAM_FLOATS, GPU_SCATTER_STRIDE, GPU_SSS_PAIRS, GPU_SSS_TAPS,
 };
 use crate::scene::{
-    render_scene, render_scene_scaled, stat_distance, synthetic_scene,
+    render_scene_frame, stat_distance_frame, synthetic_scene,
     welcome_scene, SceneDesc, WELCOME_FOG_SIGMA, WELCOME_SSS_CHANNEL,
 };
 use crate::gpu_spirv::spirv_sane;
@@ -41,12 +40,24 @@ pub fn run_gpu_volume(ppm_path: &str, report_path: &str) -> GpuOutcome {
     run_gpu_scene("synthetic", ppm_path, report_path)
 }
 
-/// Same wiring entry, scene chosen by name: "synthetic"
-/// (exec oracle) or "welcome" (PlayCanvas welcome fog +
-/// softboxes through scene::welcome_scene). Unknown scene
-/// is loud Failed, never a silent synthetic substitute.
+/// Same wiring entry at the preview frame.
 pub fn run_gpu_scene(
     scene_name: &str,
+    ppm_path: &str,
+    report_path: &str,
+) -> GpuOutcome {
+    run_gpu_scene_frame(scene_name, "preview", ppm_path, report_path)
+}
+
+/// Scene x composite frame: "synthetic" (exec oracle at
+/// preview) or "welcome" (PlayCanvas welcome exp2 fog +
+/// twin softbox scatter), frame "preview" (320x180) or
+/// "full" (854x480). The frame descriptor travels the
+/// params chain (composite.rt); unknown scene/frame is
+/// loud Failed, never a silent substitute.
+pub fn run_gpu_scene_frame(
+    scene_name: &str,
+    frame_name: &str,
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
@@ -60,36 +71,48 @@ pub fn run_gpu_scene(
             ));
         }
     };
-    unsafe { run_inner(&desc, ppm_path, report_path) }
+    let frame = match frame_by_name(frame_name) {
+        Some(f) => f,
+        None => {
+            return GpuOutcome::Failed(format!(
+                "unknown frame {} (preview|full)",
+                frame_name
+            ));
+        }
+    };
+    unsafe { run_inner(&desc, frame, ppm_path, report_path) }
 }
 
 unsafe fn run_inner(
     desc: &SceneDesc,
+    frame: FrameDesc,
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
     // CPU reference first (also the comparison oracle):
-    // synthetic keeps the exec.rt oracle, welcome uses the
-    // generic descriptor renderer.
-    let cpu = if desc.name == "synthetic" {
+    // synthetic at preview keeps the exec.rt oracle; every
+    // other scene/frame uses the generic descriptor
+    // renderer at the identical composite frame.
+    let cpu = if desc.name == "synthetic" && frame == preview_frame() {
         match exec::render_fog_scene() {
-            Ok(frame) => frame,
+            Ok(f) => f,
             Err(e) => {
                 return GpuOutcome::Failed(format!("cpu exec: {}", e));
             }
         }
     } else {
-        match render_scene(desc) {
-            Ok(frame) => frame,
+        match render_scene_frame(desc, frame, 1.0, 1.0) {
+            Ok(f) => f,
             Err(e) => {
                 return GpuOutcome::Failed(format!("cpu scene: {}", e));
             }
         }
     };
-    // Clear-air twin (density 0) quantifies the volume
-    // channel alone: mean-rgb delta fog vs no fog.
-    let clear = match render_scene_scaled(desc, 0.0, 1.0) {
-        Ok(frame) => frame,
+    // Clear-air twin (density 0) at the same frame
+    // quantifies the volume channel alone: mean-rgb
+    // delta fog vs no fog.
+    let clear = match render_scene_frame(desc, frame, 0.0, 1.0) {
+        Ok(f) => f,
         Err(e) => {
             return GpuOutcome::Failed(format!("cpu clear: {}", e));
         }
@@ -104,12 +127,23 @@ unsafe fn run_inner(
             return GpuOutcome::Failed(format!("sss samples: {}", e));
         }
     };
-    let params = match gpu_params_scene(desc, sss_d, 0.7) {
-        Ok(v) => v,
-        Err(e) => return GpuOutcome::Failed(format!("params: {}", e)),
+    // SSS channel registration rides the params chain:
+    // welcome declares no SSS material (exactly 0),
+    // synthetic likewise; gather taps stay synthetic.
+    let sss_channel = if desc.name == "welcome" {
+        WELCOME_SSS_CHANNEL
+    } else {
+        0.0
     };
+    let params =
+        match gpu_params_frame(desc, frame, sss_d, 0.7, sss_channel) {
+            Ok(v) => v,
+            Err(e) => {
+                return GpuOutcome::Failed(format!("params: {}", e));
+            }
+        };
     let modules = gpu_modules();
-    let stages = gpu_stages();
+    let stages = gpu_stages_frame(frame);
     let mut s = 0usize;
     while s < modules.len() {
         if !spirv_sane(&modules[s]) {
@@ -128,6 +162,7 @@ unsafe fn run_inner(
     let outcome = run_on_device(
         &dev,
         desc,
+        frame,
         &cpu,
         &clear,
         sss_d,
@@ -146,6 +181,7 @@ unsafe fn run_inner(
 unsafe fn run_on_device(
     dev: &Device,
     desc: &SceneDesc,
+    frame: FrameDesc,
     cpu: &exec::ExecFrame,
     clear: &exec::ExecFrame,
     sss_d: f32,
@@ -155,15 +191,20 @@ unsafe fn run_on_device(
     ppm_path: &str,
     report_path: &str,
 ) -> GpuOutcome {
-    let stages = gpu_stages();
+    let stages = gpu_stages_frame(frame);
+    let tex = match frame.tex_size() {
+        Ok(t) => t,
+        Err(e) => return GpuOutcome::Failed(format!("frame: {}", e)),
+    };
     // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
-    // 4 pixels, 5 sss samples, 6 sss out.
+    // 4 pixels, 5 sss samples, 6 sss out; every size from
+    // the composite frame descriptor.
     let sizes: [usize; 7] = [
         GPU_PARAM_FLOATS,
-        GPU_FROXELS as usize,
-        GPU_FROXELS as usize * GPU_SCATTER_STRIDE as usize,
-        GPU_FROXELS as usize * GPU_INTEGRATED_STRIDE as usize,
-        GPU_PIXELS as usize * 3,
+        frame.froxels() as usize,
+        frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
+        frame.froxels() as usize * GPU_INTEGRATED_STRIDE as usize,
+        frame.pixels() as usize * 3,
         samples.len() * 3,
         GPU_SSS_TAPS as usize,
     ];
@@ -374,18 +415,22 @@ unsafe fn run_on_device(
         k += 1;
     }
     let mut sum_rgb = [0.0f32; 3];
-    let mut sum_byte = [0.0f32; 3];
+    // Byte sums exact in u64: f32 accumulation over a
+    // full 854x480 frame drifts ~0.05 mean byte.
+    let mut sum_byte = [0u64; 3];
     let mut shaft_sum = 0.0f32;
     let mut shaft_n = 0u32;
     let mut off_sum = 0.0f32;
     let mut off_n = 0u32;
     let mut max_lum = 0.0f32;
     let mut pix_sentinel: u64 = 0;
+    let stat_radius = desc.stat_radius * frame.stat_scale_x();
+    let stat_off = stat_radius + 46.0 * frame.stat_scale_x();
     let mut py = 0u32;
-    while py < GPU_HEIGHT {
+    while py < frame.height {
         let mut px = 0u32;
-        while px < GPU_WIDTH {
-            let at = ((py * GPU_WIDTH + px) * 3) as usize;
+        while px < frame.width {
+            let at = ((py * frame.width + px) * 3) as usize;
             let rgb = [pixels[at], pixels[at + 1], pixels[at + 2]];
             if rgb[0] < -100.0 {
                 pix_sentinel += 1;
@@ -397,14 +442,15 @@ unsafe fn run_on_device(
             let mut c = 0usize;
             while c < 3 {
                 sum_rgb[c] += rgb[c];
-                sum_byte[c] += tonemap_byte(rgb[c]) as f32;
+                sum_byte[c] += tonemap_byte(rgb[c]) as u64;
                 c += 1;
             }
-            let sd = stat_distance(desc, px as f32, py as f32);
-            if sd < desc.stat_radius {
+            let sd =
+                stat_distance_frame(desc, frame, px as f32, py as f32);
+            if sd < stat_radius {
                 shaft_sum += lum;
                 shaft_n += 1;
-            } else if sd > desc.stat_radius + 46.0 {
+            } else if sd > stat_off {
                 off_sum += lum;
                 off_n += 1;
             }
@@ -412,24 +458,24 @@ unsafe fn run_on_device(
         }
         py += 1;
     }
-    let n_pix = GPU_PIXELS as f32;
+    let n_pix = frame.pixels() as f32;
     let mean_rgb = [
         sum_rgb[0] / n_pix,
         sum_rgb[1] / n_pix,
         sum_rgb[2] / n_pix,
     ];
     let mean_byte = [
-        sum_byte[0] / n_pix,
-        sum_byte[1] / n_pix,
-        sum_byte[2] / n_pix,
+        sum_byte[0] as f32 / n_pix,
+        sum_byte[1] as f32 / n_pix,
+        sum_byte[2] as f32 / n_pix,
     ];
     let shaft_mean = shaft_sum / shaft_n.max(1) as f32;
     let off_mean = off_sum / off_n.max(1) as f32;
     let mut t_sum = 0.0f32;
     let mut t_min = 1.0f32;
     let mut col = 0u32;
-    while col < GPU_COLUMNS {
-        let froxel = col * GPU_TEX_Z + GPU_TEX_Z - 1;
+    while col < frame.columns() {
+        let froxel = col * tex[2] + tex[2] - 1;
         let at = (froxel * GPU_INTEGRATED_STRIDE + 3) as usize;
         let t = 0.2126 * integrated[at]
             + 0.7152 * integrated[at + 1]
@@ -440,7 +486,7 @@ unsafe fn run_on_device(
         }
         col += 1;
     }
-    let mean_t = t_sum / GPU_COLUMNS as f32;
+    let mean_t = t_sum / frame.columns() as f32;
 
     // SSS taps vs CPU gather with identical samples.
     let mut sss_max_diff = 0.0f32;
@@ -471,12 +517,26 @@ unsafe fn run_on_device(
 
     let cpu_stats = cpu.stats;
     let occ_diff = (occupied as f32 - cpu_stats.occupied as f32).abs()
-        / GPU_FROXELS as f32;
+        / frame.froxels() as f32;
     let gpu_ratio = shaft_mean / off_mean.max(1.0e-9);
     let cpu_ratio = cpu_stats.shaft_mean
         / cpu_stats.off_shaft_mean.max(1.0e-9);
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("scene={}", desc.name));
+    lines.push(format!("frame={}", frame.name));
+    lines.push(format!("frame_width={}", frame.width));
+    lines.push(format!("frame_height={}", frame.height));
+    lines.push(format!("frame_tile={}", frame.tile));
+    lines.push(format!("frame_tex_x={}", tex[0]));
+    lines.push(format!("frame_tex_y={}", tex[1]));
+    lines.push(format!("frame_tex_z={}", tex[2]));
+    lines.push(format!("frame_froxels={}", frame.froxels()));
+    lines.push(format!("frame_columns={}", frame.columns()));
+    lines.push(format!("frame_pixels={}", frame.pixels()));
+    lines.push(format!(
+        "sss_channel={:.6}",
+        params[crate::gpu_plan::PARAM_SSS_CHANNEL]
+    ));
     lines.push(format!("scene_density_base={:.6}", desc.density_base));
     lines.push(format!(
         "cpu_clear_mean_transmittance={:.6}",
@@ -556,6 +616,12 @@ unsafe fn run_on_device(
 
     // Assertions: a dead/flat/wrong GPU pipeline fails.
     let mut fail = String::new();
+    if cpu_stats.width != frame.width
+        || cpu_stats.height != frame.height
+        || cpu_stats.tex_size != tex
+    {
+        fail.push_str("cpu frame descriptor mismatch; ");
+    }
     if sentinel_left + pix_sentinel != 0 {
         fail.push_str("sentinel values survived dispatch; ");
     }
@@ -600,7 +666,7 @@ unsafe fn run_on_device(
         if !(mean_t < 0.995 && mean_t > 0.80) {
             fail.push_str("welcome mean T outside thin-fog band; ");
         }
-        if occupied * 2 < GPU_FROXELS as u64 {
+        if occupied * 2 < frame.froxels() as u64 {
             fail.push_str("welcome occupancy under half froxels; ");
         }
         if WELCOME_SSS_CHANNEL != 0.0 {
@@ -616,7 +682,8 @@ unsafe fn run_on_device(
 
     // Evidence: PPM (tonemapped readback) + report text.
     let mut ppm: Vec<u8> = Vec::new();
-    let header = format!("P6\n{} {}\n255\n", GPU_WIDTH, GPU_HEIGHT);
+    let header =
+        format!("P6\n{} {}\n255\n", frame.width, frame.height);
     ppm.extend_from_slice(header.as_bytes());
     let mut p = 0usize;
     while p < pixels.len() {
