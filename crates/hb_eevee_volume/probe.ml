@@ -633,6 +633,17 @@ let () =
        (value "trilinear_audit_mae_trilinear")
        (value "trilinear_audit_jump_nearest")
        (value "trilinear_audit_jump_trilinear"));
+  (* Partial-slice Z resolve: exact sub-slice form vs
+     linear texture mix on a thick-slice uniform column
+     (analytic T/L oracle in integration::exp_z_audit). *)
+  check "resolve partial-slice z oracle"
+    (value "exp_z_mae_linear" > 0.002
+     && value "exp_z_max_linear" > 0.02
+     && value "exp_z_mae_partial" < 1e-6
+     && value "exp_z_mae_partial_l" < 1e-6)
+    (Printf.sprintf "mae lin %.6f partial %.6f max lin %.4f L %.6f"
+       (value "exp_z_mae_linear") (value "exp_z_mae_partial")
+       (value "exp_z_max_linear") (value "exp_z_mae_partial_l"));
   (* SSS entry shadow coupling: car body sits outside
      both headlight shadow frustums (visibility exactly
      1, frame unchanged), welcome light-facing entry is

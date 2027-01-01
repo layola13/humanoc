@@ -10,7 +10,15 @@ truth; eevee/GPU frames never enter preview/similarity
 ledgers.
 
 Modules: `grid`, `depth`, `properties`, `occupancy`,
-`integration`, `module` (semantics), `exec` (CPU froxel
+`integration` (prefix integration + resolve sampling:
+XY bilinear between froxel column centres, Z exact
+partial-slice step T = T_a*r^f / L factor (1-r^f)/(1-r)
+with r = T_b/T_a under the constant-source/extinction
+slice model -- the linear 3D-texture Z mix over-read
+T by mae 0.0044 / max 0.031 at slice optical depth 1.2,
+partial form exact at f32 rounding, exp_z_audit;
+CPU + GLSL + SPIR-V three faces), `module`
+(semantics), `exec` (CPU froxel
 occupancy -> scattering -> integration -> resolve fog
 scene), `scene` (SceneDesc wiring: synthetic + PlayCanvas
 welcome exp2 fog/twin softboxes + car volumetric

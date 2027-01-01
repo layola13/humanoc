@@ -117,10 +117,48 @@ pub fn uniform_column(
     v
 }
 
-/// Sample integrated column at normalized depth t with linear
-/// interpolation between slice centers (3D texture linear
-/// filter model), clamped to the end slices. Empty column is
-/// the dummy result: scatter 0, transmittance 1.
+/// Exact partial-slice step between two integrated
+/// prefixes, one channel: returns (transmittance,
+/// scatter factor) at fraction f from prefix a toward
+/// prefix b. Integration assumed constant source /
+/// extinction inside slice b, so with slice ratio
+/// r = T_b / T_a = exp(-a_opt) the exact sub-slice
+/// form is T = T_a * r^f and L = L_a + (L_b - L_a) *
+/// (1 - r^f) / (1 - r) -- not the 3D-texture linear
+/// mix, which over-reads T (convex) and under-reads
+/// L (concave) between centres: at slice optical
+/// depth 1.2 the linear T error reaches 0.10 of T_a
+/// (exp_z_audit). Endpoints exact (f = 0 -> a,
+/// f = 1 -> b up to the r clamp), vacuum r = 1 is
+/// exactly the linear form (series branch), opaque
+/// r -> 0 saturates scatter immediately; a_opt is
+/// clamped to 30 so log/exp stay finite at T_b = 0
+/// (the scatter increment there is already ~0).
+/// Mirrors: gpu_plan GLSL resolve + gpu_kernels
+/// SPIR-V, same formula (log2 * ln2 form).
+pub fn slice_partial(t_a: f32, t_b: f32, f: f32) -> (f32, f32) {
+    let r = if t_a > 0.0 {
+        (t_b / t_a).max(0.0).min(1.0)
+    } else {
+        0.0
+    };
+    let a_opt = (-r.max(9.35762296884e-14).log2()
+        * 0.6931471805599453)
+        .min(30.0)
+        .max(0.0);
+    let rf = (-a_opt * f).exp();
+    let factor = if a_opt < 1.0e-3 {
+        f * (1.0 + a_opt * (1.0 - f) * 0.5)
+    } else {
+        (1.0 - rf) / (1.0 - (-a_opt).exp())
+    };
+    (t_a.max(0.0) * rf, factor)
+}
+
+/// Sample integrated column at normalized depth t:
+/// exact partial-slice step (slice_partial) between
+/// slice centres, clamped to the end slices. Empty
+/// column is the dummy: scatter 0, transmittance 1.
 pub fn sample_integrated(column: &Vec<IntegratedSlice>, t: f32) -> IntegratedSlice {
     if column.len() == 0 {
         return IntegratedSlice {
@@ -139,13 +177,87 @@ pub fn sample_integrated(column: &Vec<IntegratedSlice>, t: f32) -> IntegratedSli
     let f = x - i0 as f32;
     let a = column[i0];
     let b = column[i1];
-    IntegratedSlice {
-        scatter: add3(scale3(a.scatter, 1.0 - f), scale3(b.scatter, f)),
-        transmittance: add3(
-            scale3(a.transmittance, 1.0 - f),
-            scale3(b.transmittance, f),
-        ),
+    let mut scatter = [0.0f32; 3];
+    let mut trans = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let (tz, factor) =
+            slice_partial(a.transmittance[c], b.transmittance[c], f);
+        trans[c] = tz;
+        scatter[c] = a.scatter[c]
+            + (b.scatter[c] - a.scatter[c]) * factor;
+        c += 1;
     }
+    IntegratedSlice {
+        scatter,
+        transmittance: trans,
+    }
+}
+
+/// Partial-slice oracle audit: uniform column (sigma
+/// 0.8, equilibrium L_inf 0.6, 8 slices of thickness
+/// 1.5, slice optical depth 1.2 -- synthetic-blob
+/// scale) sampled between centres vs the analytic
+/// T = exp(-sigma*h*(k+1+f)), L = L_inf*(1-T).
+/// Returns [mae_linear_T, mae_partial_T,
+/// max_linear_T, mae_partial_L]: linear texture mix
+/// errs mae 0.0044 / max 0.031 on T, exact partial
+/// form is at f32 rounding. The equilibrium
+/// invariant L + L_inf*T = L_inf holds for both
+/// forms and is not the discriminator; pointwise
+/// exactness under the integration model is.
+pub fn exp_z_audit() -> [f32; 4] {
+    let sigma = 0.8f32;
+    let l_inf = 0.6f32;
+    let h = 1.5f32;
+    let mut slices: Vec<SliceInput> = Vec::new();
+    let mut z = 0usize;
+    while z < 8 {
+        slices.push(SliceInput {
+            source: [sigma * l_inf, sigma * l_inf, sigma * l_inf],
+            extinction: [sigma, sigma, sigma],
+            thickness: h,
+        });
+        z += 1;
+    }
+    let column = match integrate_column(&slices) {
+        Ok(v) => v,
+        Err(_) => return [0.0, 1.0, 0.0, 1.0],
+    };
+    let mut mae_lin = 0.0f32;
+    let mut mae_part = 0.0f32;
+    let mut max_lin = 0.0f32;
+    let mut mae_part_l = 0.0f32;
+    let mut count = 0.0f32;
+    let mut k = 0usize;
+    while k < 7 {
+        let mut fi = 1usize;
+        while fi < 20 {
+            let f = fi as f32 / 20.0;
+            let want_t =
+                (-sigma * h * (k as f32 + 1.0 + f)).exp();
+            let want_l = l_inf * (1.0 - want_t);
+            let lin_t = column[k].transmittance[0] * (1.0 - f)
+                + column[k + 1].transmittance[0] * f;
+            let got = sample_integrated(
+                &column,
+                (k as f32 + f + 0.5) / 8.0,
+            );
+            mae_lin += (lin_t - want_t).abs();
+            max_lin = max_lin.max((lin_t - want_t).abs());
+            mae_part += (got.transmittance[0] - want_t).abs();
+            mae_part_l += (got.scatter[0] - want_l).abs();
+            count += 1.0;
+            fi += 1;
+        }
+        k += 1;
+    }
+    [
+        mae_lin / count,
+        mae_part / count,
+        max_lin,
+        mae_part_l / count,
+    ]
 }
 
 /// Trilinear sample of the integrated froxel grid
@@ -154,18 +266,16 @@ pub fn sample_integrated(column: &Vec<IntegratedSlice>, t: f32) -> IntegratedSli
 /// coordinates (integer = column centre, caller maps
 /// pixel centre ((px+0.5)/width)*tex_x-0.5, fy from
 /// the bottom row likewise), t the normalized depth
-/// of sample_integrated. This is the 3D-texture linear
-/// filter resolve must use: the old nearest-column
-/// form (px/tile) made scatter/transmittance piecewise
-/// constant over each tile, so adjacent-pixel jumps at
-/// tile boundaries measured 1.6x (welcome) / 2.3x (car)
-/// the tile-interior mean on the full frames -- a
-/// block step no scene edge explains. Exact on fields
-/// linear in (cx, cy, z) between centres, exact at
-/// centres (old form), edge-clamped like a clamped
-/// texture. GPU resolve mirrors this (gpu_kernels
-/// SPIR-V + gpu_plan GLSL, 8 taps). Empty/mismatched
-/// grid is the dummy result, never a panic.
+/// of sample_integrated. XY is bilinear between
+/// column centres (the old nearest-column form
+/// px/tile stepped at tile boundaries, jumps 1.6x
+/// welcome / 2.3x car the tile-interior mean); Z is
+/// the exact partial-slice step (slice_partial) per
+/// column before the XY mix, not a linear texture
+/// mix. Exact at centres, edge-clamped like a
+/// clamped texture. GPU resolve mirrors this
+/// (gpu_kernels SPIR-V + gpu_plan GLSL). Empty /
+/// mismatched grid is the dummy, never a panic.
 pub fn sample_integrated_trilinear(
     grid: &Vec<IntegratedSlice>,
     tex: [u32; 3],
@@ -209,19 +319,22 @@ pub fn sample_integrated_trilinear(
             let xx = if jx == 0 { x0 } else { x1 };
             let base = (yy * tex[0] as usize + xx)
                 * tex[2] as usize;
-            let mut jz = 0usize;
-            while jz < 2 {
-                let wz = if jz == 0 { 1.0 - az } else { az };
-                let zz = if jz == 0 { z0 } else { z1 };
-                let w = wx * wy * wz;
-                let s = grid[base + zz];
-                let mut c = 0usize;
-                while c < 3 {
-                    scatter[c] += w * s.scatter[c];
-                    trans[c] += w * s.transmittance[c];
-                    c += 1;
-                }
-                jz += 1;
+            let w = wx * wy;
+            let sa = grid[base + z0];
+            let sb = grid[base + z1];
+            let mut c = 0usize;
+            while c < 3 {
+                let (tz, factor) = slice_partial(
+                    sa.transmittance[c],
+                    sb.transmittance[c],
+                    az,
+                );
+                scatter[c] += w
+                    * (sa.scatter[c]
+                        + (sb.scatter[c] - sa.scatter[c])
+                            * factor);
+                trans[c] += w * tz;
+                c += 1;
             }
             jx += 1;
         }
@@ -233,13 +346,16 @@ pub fn sample_integrated_trilinear(
     }
 }
 
-/// Linear-field oracle for the resolve filter: grid
-/// scatter/transmittance exactly linear in (cx, cy, z),
-/// scanned at sub-column steps between centres. The
-/// trilinear form reproduces the field (mae ~0, jump =
-/// slope*step); the old nearest-column form quantises
-/// it (mae ~ slope/4, jump = full slope at tile
-/// boundaries). Returns [mae_nearest, mae_trilinear,
+/// Linear-field oracle for the XY resolve filter:
+/// grid scatter/transmittance exactly linear in
+/// (cx, cy, z), scanned at sub-column steps between
+/// centres at a slice centre (cz = 2 exact, so the
+/// partial-slice Z form is the identity and XY is
+/// isolated; Z exactness is exp_z_audit). Bilinear
+/// reproduces the field (mae ~0, jump = slope*step);
+/// the old nearest-column form quantises it (mae ~
+/// slope/4, jump = full slope at tile boundaries).
+/// Returns [mae_nearest, mae_trilinear,
 /// jump_nearest, jump_trilinear] on scatter[0].
 pub fn trilinear_linear_audit() -> [f32; 4] {
     let tex = [8u32, 6, 4];
@@ -264,7 +380,7 @@ pub fn trilinear_linear_audit() -> [f32; 4] {
         }
         cy += 1;
     }
-    // t = 0.5 -> cz = 1.5, fy = 2.3 fixed, fx scan.
+    // t = 0.625 -> cz = 2.0 centre, fy = 2.3, fx scan.
     let mut mae_n = 0.0f32;
     let mut mae_t = 0.0f32;
     let mut jump_n = 0.0f32;
@@ -274,14 +390,14 @@ pub fn trilinear_linear_audit() -> [f32; 4] {
     let mut k = 0i32;
     while k <= 140 {
         let fx = k as f32 * 0.05;
-        let want = field(fx, 2.3, 1.5);
+        let want = field(fx, 2.3, 2.0);
         let tri = sample_integrated_trilinear(
-            &grid, tex, fx, 2.3, 0.5,
+            &grid, tex, fx, 2.3, 0.625,
         )
         .scatter[0];
-        // Old form: nearest column, z-linear only.
+        // Old form: nearest column (fy row 2 likewise).
         let ncx = (fx + 0.5).floor().max(0.0).min(7.0);
-        let near = field(ncx, 2.0, 1.5);
+        let near = field(ncx, 2.0, 2.0);
         mae_n += (near - want).abs();
         mae_t += (tri - want).abs();
         if prev_n >= 0.0 {
