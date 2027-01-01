@@ -24,22 +24,29 @@ welcome/car; synthetic keeps analytic sphere), `bloom`
 (froxel-glow bloom feed: resolve exports the integrated
 in-scatter image alone, soft-threshold bright pass at
 scatter-radiance scale 0.014/knee 0.007 + five-level
-ring-gather halo radii 2..32px, intensity 2.4,
-composited over HDR before tonemap; welcome halo
-coverage 39418px mean_g 0.002152 max 0.066009, car
-beam halo coverage 1391px max 0.063918, GPU halo vs
-CPU max diff <= 2.4e-6 full frame SwiftShader), `sss_kernel` (Burley
+ring-gather halo radii 2..32px + centre bright-core
+peak term (soft excess above core threshold 0.032/
+knee 0.007, gain 1.8 inside intensity, ring intensity
+trimmed 2.4 -> 2.2 so the mean holds while the shaft
+peak rises), composited over HDR before tonemap;
+welcome bright 43768 core 2460 halo coverage 36752px
+mean_g 0.002125 (pre-core 0.002152) max 0.112840
+(pre-core 0.066007) byte_delta 0.653, car bright 1232
+core 240 coverage 1315px mean_g 0.000106 max 0.153921
+(pre-core 0.063918) byte_delta 0.078, glow-off falls
+back exactly, GPU halo vs CPU max diff <= 9.5e-6 full
+frame SwiftShader), `sss_kernel` (Burley
 diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
 channel consumed in composite resolve), and the GPU
 compute face: `gpu_plan` (own GLSL for occupancy /
 scatter / integrate / resolve / sss_gather / bloom +
-stage and buffer plan, params 122 floats with bloom
-chain at 118..121), `gpu_spirv` (own SPIR-V 1.0 compute
+stage and buffer plan, params 125 floats with bloom
+chain at 118..124), `gpu_spirv` (own SPIR-V 1.0 compute
 emitter; hb_pc_spirv's GLSL frontend loud-blocks
 compute/SSBO), `gpu_kernels` (five kernel bodies) +
-`gpu_bloom` (bloom halo gather kernel, taps unrolled
-from bloom.rt constants).
+`gpu_bloom` (bloom halo gather + centre core kernel,
+taps unrolled from bloom.rt constants).
 The Vulkan runner (`gpu_sys`/`gpu_device`/`gpu_run`)
 is reachable only from the `gpu_main` binary root, so
 the library and hb_cli never link libvulkan.

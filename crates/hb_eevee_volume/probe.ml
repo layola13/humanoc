@@ -337,6 +337,56 @@ let () =
        (value "car_full_bloom_mean_halo_b")
        (value "car_full_bloom_halo_max_lum")
        (value "car_full_bloom_halo_coverage_px"));
+  (* Bright-core peak calibration vs pre-core measured
+     baseline (ring-only intensity 2.4: welcome halo
+     max 0.066007 mean_g 0.002152 cover 39415, car max
+     0.063918 mean_g 0.000086 cover 1391): peak up
+     >= 1.5x, mean held within +30%, coverage not
+     grown, core region narrow vs bright region, and
+     glow-off (intensity 0) falls back exactly. *)
+  check "welcome bright core peak up mean held glow-off exact"
+    (near (value "welcome_full_bloom_core_threshold") 0.032 1e-9
+     && value "welcome_full_bloom_halo_max_lum" > 0.066007 *. 1.5
+     && value "welcome_full_bloom_mean_halo_g" < 0.002152 *. 1.3
+     && value "welcome_full_bloom_halo_coverage_px" < 39415.
+     && value "welcome_full_bloom_core_px" > 0.
+     && value "welcome_full_bloom_core_px" *. 4.
+        < value "welcome_full_bloom_bright_px"
+     && value "welcome_full_bloom_byte_delta_mean" > 0.
+     && value "welcome_full_bloom_off_byte_delta_mean" = 0.
+     && value "welcome_full_bloom_off_changed_px" = 0.)
+    (Printf.sprintf
+       "core %.0f/bright %.0f halo max %.6f mean_g %.6f cover %.0f \
+        byte_delta %.4f changed %.0f off_delta %.4f"
+       (value "welcome_full_bloom_core_px")
+       (value "welcome_full_bloom_bright_px")
+       (value "welcome_full_bloom_halo_max_lum")
+       (value "welcome_full_bloom_mean_halo_g")
+       (value "welcome_full_bloom_halo_coverage_px")
+       (value "welcome_full_bloom_byte_delta_mean")
+       (value "welcome_full_bloom_changed_px")
+       (value "welcome_full_bloom_off_byte_delta_mean"));
+  check "car bright core peak up mean held glow-off exact"
+    (value "car_full_bloom_halo_max_lum" > 0.063918 *. 1.5
+     && value "car_full_bloom_mean_halo_g" < 0.000086 *. 1.3
+     && value "car_full_bloom_halo_coverage_px" < 1391.
+     && value "car_full_bloom_core_px" > 0.
+     && value "car_full_bloom_core_px" *. 4.
+        < value "car_full_bloom_bright_px"
+     && value "car_full_bloom_byte_delta_mean" > 0.
+     && value "car_full_bloom_off_byte_delta_mean" = 0.
+     && value "car_full_bloom_off_changed_px" = 0.)
+    (Printf.sprintf
+       "core %.0f/bright %.0f halo max %.6f mean_g %.6f cover %.0f \
+        byte_delta %.4f changed %.0f off_delta %.4f"
+       (value "car_full_bloom_core_px")
+       (value "car_full_bloom_bright_px")
+       (value "car_full_bloom_halo_max_lum")
+       (value "car_full_bloom_mean_halo_g")
+       (value "car_full_bloom_halo_coverage_px")
+       (value "car_full_bloom_byte_delta_mean")
+       (value "car_full_bloom_changed_px")
+       (value "car_full_bloom_off_byte_delta_mean"));
   (* House rules inside the new crate *)
   let files =
     [ "src/lib.rt"; "src/main.rt"; "src/grid.rt"; "src/depth.rt";

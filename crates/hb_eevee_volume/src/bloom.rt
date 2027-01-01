@@ -1,4 +1,5 @@
-// Froxel-glow bloom feed (eevee line 5, bloom round).
+// Froxel-glow bloom feed (eevee line 5, bloom round;
+// bright-core peak round on top).
 //
 // The volume segment previously ended at resolve: the
 // integrated in-scatter (softbox glow / headlight shaft
@@ -14,7 +15,22 @@
 // gpu_bloom.rt emits the identical formula/taps as a
 // compute kernel (constants below are the single
 // source both sides read; threshold/knee/intensity
-// also travel the GPU params chain, slots 118..121).
+// and the core chain travel the GPU params chain,
+// slots 118..124).
+//
+// Bright-core peak: the ring gather alone has no
+// centre tap and bright_pass subtracts the threshold,
+// so the shaft core peak was diluted into the skirt
+// (halo max 0.066 welcome / 0.064 car spread over
+// 39415 / 1391 coverage px, peak/mean ~31 / ~740).
+// A centre core term now adds the soft excess above
+// a higher core threshold (only near-peak scatter
+// passes), scaled by core_gain inside the same
+// intensity so glow-off (intensity 0) kills ring and
+// core together; ring intensity is trimmed so the
+// frame mean holds while the peak rises -- core
+// toward the bob traced shaft peak without washing
+// the whole frame (bob remains sole acceptance).
 //
 // Declared approximation, not faked: the halo is a
 // direct multi-radius gather, not a mip-pyramid
@@ -32,15 +48,31 @@
 /// / 0.057 (car beam core) with means 0.0075 / 0.0004,
 /// so 0.014 isolates shaft/beam cores (welcome bright
 /// 10.7% of frame, car 1232 px) above ambient fog
-/// in-scatter; intensity 2.4 lifts the halo to max
-/// ~0.065 lum, visible against the 0.55 tonemap knee
-/// without washing the frame (welcome mean halo
-/// 0.0022, coverage 9.6%).
+/// in-scatter. Ring intensity trimmed 2.4 -> 2.2 in
+/// the core round: the centre core term (below)
+/// carries the peak, the ring only the skirt, and
+/// the welcome halo mean holds near its pre-core
+/// 0.002152 instead of rising with the peak.
 pub const BLOOM_THRESHOLD: f32 = 0.014;
 /// Soft knee half-width around the threshold.
 pub const BLOOM_KNEE: f32 = 0.007;
 /// Halo gain composited over the resolved frame.
-pub const BLOOM_INTENSITY: f32 = 2.4;
+pub const BLOOM_INTENSITY: f32 = 2.2;
+/// Bright-core threshold: ~2.3x the bright threshold,
+/// so only near-peak shaft/beam scatter (welcome max
+/// 0.045, car max 0.057) feeds the centre peak term;
+/// the broad bright region (welcome 43768 px) does
+/// not, which is what keeps the core from washing
+/// the frame.
+pub const BLOOM_CORE_THRESHOLD: f32 = 0.032;
+/// Soft knee half-width around the core threshold.
+pub const BLOOM_CORE_KNEE: f32 = 0.007;
+/// Centre core gain relative to intensity: peak add
+/// is intensity * gain * soft_excess(max lum), i.e.
+/// 2.2 * 1.8 * 0.0133 ~= 0.053 at the welcome shaft
+/// peak and 2.2 * 1.8 * 0.0248 ~= 0.098 at the car
+/// beam peak, on top of the trimmed ring skirt.
+pub const BLOOM_CORE_GAIN: f32 = 1.8;
 /// Gather radii in px at the 854-wide reference frame.
 pub const BLOOM_RADII: [f32; 5] = [2.0, 4.0, 8.0, 16.0, 32.0];
 /// Per-level blend weights (sum 1.0).
@@ -66,6 +98,9 @@ pub struct BloomParams {
     pub threshold: f32,
     pub knee: f32,
     pub intensity: f32,
+    pub core_threshold: f32,
+    pub core_knee: f32,
+    pub core_gain: f32,
 }
 
 impl BloomParams {
@@ -74,6 +109,9 @@ impl BloomParams {
             threshold: BLOOM_THRESHOLD,
             knee: BLOOM_KNEE,
             intensity: BLOOM_INTENSITY,
+            core_threshold: BLOOM_CORE_THRESHOLD,
+            core_knee: BLOOM_CORE_KNEE,
+            core_gain: BLOOM_CORE_GAIN,
         }
     }
 
@@ -86,6 +124,17 @@ impl BloomParams {
         }
         if !(self.intensity >= 0.0) || !self.intensity.is_finite() {
             return Err("bloom intensity must be finite >= 0");
+        }
+        if !(self.core_threshold >= self.threshold)
+            || !self.core_threshold.is_finite()
+        {
+            return Err("bloom core threshold must be >= threshold");
+        }
+        if !(self.core_knee > 0.0) || !self.core_knee.is_finite() {
+            return Err("bloom core knee must be finite > 0");
+        }
+        if !(self.core_gain >= 0.0) || !self.core_gain.is_finite() {
+            return Err("bloom core gain must be finite >= 0");
         }
         Ok(())
     }
@@ -100,6 +149,16 @@ pub fn radius_scale(width: u32) -> f32 {
     width as f32 / BLOOM_REF_WIDTH
 }
 
+/// Soft excess luminance above a threshold: ramps
+/// quadratically through the knee band, then tracks
+/// (lum - threshold). Exactly 0 at/below
+/// threshold - knee.
+pub fn soft_excess(lum: f32, threshold: f32, knee: f32) -> f32 {
+    let soft = (lum - threshold + knee).max(0.0).min(2.0 * knee);
+    let soft = soft * soft / (4.0 * knee);
+    (lum - threshold).max(soft).max(0.0)
+}
+
 /// Soft-threshold bright pass on scatter radiance:
 /// contribution ramps quadratically through the knee
 /// band and reaches (lum - threshold) / lum above it,
@@ -107,12 +166,23 @@ pub fn radius_scale(width: u32) -> f32 {
 /// threshold and shaft cores pass near-fully.
 pub fn bright_pass(rgb: [f32; 3], p: BloomParams) -> [f32; 3] {
     let lum = luminance(rgb);
-    let soft = (lum - p.threshold + p.knee)
-        .max(0.0)
-        .min(2.0 * p.knee);
-    let soft = soft * soft / (4.0 * p.knee);
-    let contrib = (lum - p.threshold).max(soft) / lum.max(1.0e-6);
-    let contrib = contrib.max(0.0);
+    let contrib =
+        soft_excess(lum, p.threshold, p.knee) / lum.max(1.0e-6);
+    [rgb[0] * contrib, rgb[1] * contrib, rgb[2] * contrib]
+}
+
+/// Centre bright-core term (pre-intensity): the soft
+/// excess above the higher core threshold, colour
+/// preserved, times core_gain. Zero for the broad
+/// bright region at/below core_threshold - core_knee,
+/// so only the shaft/beam peak itself is lifted;
+/// bloom_halo scales it by intensity together with
+/// the ring, so glow-off removes both.
+pub fn core_pass(rgb: [f32; 3], p: BloomParams) -> [f32; 3] {
+    let lum = luminance(rgb);
+    let contrib = soft_excess(lum, p.core_threshold, p.core_knee)
+        / lum.max(1.0e-6)
+        * p.core_gain;
     [rgb[0] * contrib, rgb[1] * contrib, rgb[2] * contrib]
 }
 
@@ -131,10 +201,11 @@ fn bright_at(
 }
 
 /// Halo image (linear RGB per pixel, same extent as
-/// the scatter input): intensity * sum over levels of
-/// weight * mean of the 8 ring-tap bright values.
-/// Edge taps clamp to the frame border (GPU mirror
-/// clamps identically, so border pixels agree).
+/// the scatter input): intensity * (sum over levels
+/// of weight * mean of the 8 ring-tap bright values
+/// + centre core_pass). Edge taps clamp to the frame
+/// border (GPU mirror clamps identically, so border
+/// pixels agree).
 pub fn bloom_halo(
     scatter: &Vec<f32>,
     width: u32,
@@ -178,9 +249,14 @@ pub fn bloom_halo(
                 }
                 level += 1;
             }
+            let at = ((py * width + px) * 3) as usize;
+            let core = core_pass(
+                [scatter[at], scatter[at + 1], scatter[at + 2]],
+                p,
+            );
             let mut c = 0usize;
             while c < 3 {
-                halo.push(acc[c] * p.intensity);
+                halo.push((acc[c] + core[c]) * p.intensity);
                 c += 1;
             }
             px += 1;
@@ -197,6 +273,10 @@ pub struct BloomStats {
     pub scatter_max_lum: f32,
     /// Pixels whose scatter luminance exceeds threshold.
     pub bright_px: u64,
+    /// Pixels whose scatter luminance exceeds the core
+    /// threshold (the narrow bright-core peak region;
+    /// must stay a small fraction of bright_px).
+    pub core_px: u64,
     pub mean_halo: [f32; 3],
     pub halo_max_lum: f32,
     /// Pixels with halo luminance above BLOOM_COVER_LUM.
@@ -212,6 +292,7 @@ pub fn bloom_stats(
     let mut s_sum = 0.0f32;
     let mut s_max = 0.0f32;
     let mut bright = 0u64;
+    let mut core = 0u64;
     let mut h_sum = [0.0f32; 3];
     let mut h_max = 0.0f32;
     let mut cover = 0u64;
@@ -225,6 +306,9 @@ pub fn bloom_stats(
         }
         if s_lum > p.threshold {
             bright += 1;
+        }
+        if s_lum > p.core_threshold {
+            core += 1;
         }
         let h = [halo[i], halo[i + 1], halo[i + 2]];
         let h_lum = luminance(h);
@@ -245,6 +329,7 @@ pub fn bloom_stats(
         scatter_mean_lum: s_sum / n,
         scatter_max_lum: s_max,
         bright_px: bright,
+        core_px: core,
         mean_halo: [h_sum[0] / n, h_sum[1] / n, h_sum[2] / n],
         halo_max_lum: h_max,
         halo_coverage_px: cover,
