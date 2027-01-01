@@ -1,32 +1,16 @@
-// Deferred lighting buffer contract + CPU analytic reference (eevee line 3, full-frame lighting
-// round).  The welcome lights (dual softbox rect-spot + env fill, welcome.rt) run through the
-// tiled + Z-bin iterator gating and the dual perspective shadow atlas and write a lighting buffer
-// a deferred lighting/composite pass consumes without touching lights, culling or shadow maps
-// again:  diffuse buffer  RGBA16F: RGB diffuse irradiance (sum over gated lights of colour * LTC
-// diffuse * cone * shadow, plus env ambient term), A = fog factor exp(-(density*d)^2) specular
-// buffer RGBA16F: RGB specular radiance (analytic LTC rect integral, ltc.rt, body clearcoat lobe),
-// A = packed shadow factors (shadowL + 2*shadowR)/3, diagnostic only -- shadow is already baked
-// into both RGBs gbuffer         RGBA16F: RGB albedo, A = emissive scale (emissive = albedo *
-// scale; true for the glow panels (scale 3) and the logo chevrons (scale 2.5) in this scene proxy)
-// background pixels: albedo 1, diffuse = background colour + panel glow, specular 0, fog factor 1 
-// Deferred composite (gpu_welcome_shaders WELCOME_COMPOSITE_FRAGMENT_GLSL): col = albedo *
-// (diffuse + emissive_scale) + specular col = mix(background, col, fog_factor) out = pow(1 -
-// exp(-col * exposure), 0.52) Direct mode (frame shader mode 0) computes the same algebra in one
-// pass; deferred-vs-direct is asserted near-identical, which is the consumable proof. bob traced
-// welcome stays sole acceptance: buffers/frames live in build/ only, never preview/ or the
-// similarity ledger.  This module is the CPU analytic mirror of the GPU lighting pass: same
-// geometry proxy, same light terms, per-sample rect-emitter soft visibility (soft_shadow.rt,
-// docs section 13) instead of the GPU VSM jitter-tap factor. GPU readback (viz-encoded buffer
-// means, deferred frame lum, floor shadow classes) is compared against these numbers in
-// probe.ml; culling leaks (influence-contained light not offered) must be 0 over the full frame.
-// Brightness calibration (vs bob traced mean lum 0.2761, eevee was 0.2133): row-band
-// diagnosis showed the deficit is top-of-frame (background / fog / floor reflection), while bottom
-// rows were already brighter than bob, so exposure is NOT raised. Corrections are scene-data
-// truths the first frame got wrong, each named at its site: host background/fog (welcome.rt),
-// exact linear material colours (below), GGX+Fresnel area specular replacing a flat 0.08 Blinn
-// term (the gloss-0.93 floor's panel streaks are bob's bright zone), body clearcoat 0.6. Remaining
-// gap (planar reflection, env-atlas IBL, bloom) stays registered blocked, not faked.
-
+// Deferred lighting buffer contract + CPU analytic
+// reference (eevee line 3; history docs section 6).
+// Welcome lights (dual softbox + env fill) run the
+// tiled/Z-bin iterator + shadow atlas and write
+// diffuse/specular/gbuffer RGBA16F buffers a deferred
+// composite consumes: col = albedo*(diffuse+emissive)
+// + specular, fog-mixed, tonemapped. Direct mode is
+// the same algebra in one pass (asserted near-equal).
+// CPU mirror of the GPU pass (per-sample soft
+// visibility vs GPU VSM jitter, docs section 13);
+// probe.ml compares GPU readback against these
+// numbers, culling leaks must be 0. bob traced sole
+// acceptance; frames build/ only.
 use crate::bloom_feed::{
     bloom_added_frame_scaled, bright_source_rgb,
 };
@@ -37,7 +21,10 @@ use crate::culling::{
     build_tile_bitmap, build_zbins, iterator_range,
     zbin_mask, LightCullingData,
 };
-use crate::env_diffuse::env_diffuse_seed;
+use crate::env_diffuse::{
+    env_bake_coeffs, env_diffuse_seed,
+    env_diffuse_seed_baked,
+};
 use crate::ltc::{ggx_albedo, ltc_terms, welcome_rect};
 use crate::mirror_reflect::mirror_specular;
 use crate::soft_shadow::{cone_visibility, soft_visibility, SOFT_GRID};
@@ -49,7 +36,6 @@ use crate::welcome::{
     WELCOME_BACKGROUND, WELCOME_FOG_DENSITY,
     WELCOME_H, WELCOME_W,
 };
-
 /// Named calibration carried from the scene round: host area power -> frame exposure / env ambient.
 /// Exposure deliberately unchanged this round (see header: the dark zone was background/fog/spec,
 /// bottom rows already over bob).
@@ -66,7 +52,6 @@ pub const SPECULAR_VIZ_SCALE: f64 = 16.0;
 pub const LIGHTING_BUFFER_BYTES: usize =
     2 * WELCOME_W * WELCOME_H * 8;
 pub const GBUFFER_BYTES: usize = WELCOME_W * WELCOME_H * 8;
-
 // Material colours, exact sRGB->linear of the scene declarations (gen.ml / main.rt / .humanoc):
 // floor #263034, body gradient #ffab45 -> #f06530, cheek #ff6f7d, eye #2b2233, logo #fffaf5. The
 // first frame's hand-rounded linears were up to 22% bright on the floor (bottom rows over bob).
@@ -85,20 +70,16 @@ pub const BODY_CLEARCOAT_ROUGHNESS: f64 = 0.1;
 pub const LOGO_ROUGHNESS: f64 = 0.3;
 pub const EYE_ROUGHNESS: f64 = 0.5;
 pub const CHEEK_ROUGHNESS: f64 = 0.6;
-
 fn clamp01(t: f64) -> f64 {
     t.max(0.0).min(1.0)
 }
-
 fn smooth01(t: f64) -> f64 {
     let c = clamp01(t);
     c * c * (3.0 - 2.0 * c)
 }
-
 fn lum(c: [f64; 3]) -> f64 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface {
     pub kind: usize, // 0 bg, 1 floor, 2 body, 3/4 panel
@@ -111,7 +92,6 @@ pub struct Surface {
     pub spec_scale: f64,
     pub hit_t: f64,
 }
-
 fn ray_panel(
     origin: [f64; 3],
     dir: [f64; 3],
@@ -158,7 +138,6 @@ fn ray_panel(
         None
     }
 }
-
 fn body_normal(point: [f64; 3], dir: [f64; 3]) -> [f64; 3] {
     // Face of the box proxy the ray entered: axis with the largest |local|/half ratio.
     let local = sub(point, BODY_CENTER);
@@ -177,7 +156,6 @@ fn body_normal(point: [f64; 3], dir: [f64; 3]) -> [f64; 3] {
     n[axis] = if dir[axis] > 0.0 { -1.0 } else { 1.0 };
     n
 }
-
 /// Analytic surface for one pixel (mirror of the GPU frame fragment's geometry/material proxy).
 pub fn surface_at(px: usize, py: usize) -> Surface {
     let dir = camera_ray(px, py);
@@ -284,7 +262,6 @@ pub fn surface_at(px: usize, py: usize) -> Surface {
     }
     s
 }
-
 /// One pixel of the lighting buffer + gbuffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightingSample {
@@ -297,7 +274,6 @@ pub struct LightingSample {
     pub shadow_r: f64,
     pub candidates: usize,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightingBufferStats {
     pub pixels: usize,
@@ -369,7 +345,6 @@ pub struct LightingBufferStats {
     pub bottom_mean_lum: f64,
     pub bottom_dark_frac: f64,
 }
-
 /// HDR composite of one sample before tonemap (bloom is added at this stage, bloom_feed.rt).
 pub fn hdr_col(sample: &LightingSample) -> [f64; 3] {
     let mut col = [0.0; 3];
@@ -384,16 +359,13 @@ pub fn hdr_col(sample: &LightingSample) -> [f64; 3] {
     }
     col
 }
-
 /// Deferred composite of one sample (tonemapped, no bloom: the pre-bloom reference algebra).
 pub fn composite(sample: &LightingSample) -> [f64; 3] {
     tonemap(hdr_col(sample))
 }
-
 pub fn tonemap(col: [f64; 3]) -> [f64; 3] {
     tonemap_curve(col, WELCOME_EXPOSURE, WELCOME_GAMMA)
 }
-
 /// Tonemap with explicit exposure / display exponent (bright_core.rt tonemap knobs; GPU mirrors in
 /// gpu_welcome_shaders / gpu_bloom_shaders final passes).
 pub fn tonemap_curve(
@@ -407,15 +379,12 @@ pub fn tonemap_curve(
         (1.0 - (-col[2] * exposure).exp()).powf(gamma),
     ]
 }
-
 /// Backdrop radiance moved to mirror_reflect.rt (1000-line cap); re-exported, API unchanged.
 pub use crate::mirror_reflect::backdrop_radiance;
-
 /// Full-frame CPU lighting buffer at the calibrated bright-core source parameters (bright_core.rt).
 pub fn run_lighting_buffer_cpu() -> LightingBufferStats {
     run_lighting_buffer_params(&calibrated_params())
 }
-
 /// Full-frame CPU lighting buffer: gated light terms with per-sample soft visibility, leak check against
 /// the tile/Z-bin iterator on every hit pixel. Source strength/shape from `params` (bright_core.rt:
 /// baseline = pre-round values, calibrated = shipped; factorial switches these).
@@ -442,6 +411,9 @@ pub fn run_lighting_buffer_params(
     let (_, _, fwd) = camera_basis();
     let lights = welcome_lights();
     let panels = welcome_panels();
+    // SH env bake once per frame (env_diffuse.rt);
+    // fitted form ignores the coefficients.
+    let env_coeffs = env_bake_coeffs(params);
     let pixels = WELCOME_W * WELCOME_H;
     let mut hit_px = 0usize;
     let mut floor_px = 0usize;
@@ -582,14 +554,25 @@ pub fn run_lighting_buffer_params(
                 }
                 let view = normalize(sub(CAM_POS, s.point));
                 // SH env diffuse seed (env_diffuse.rt): floor/body
-                // get L0+L1 irradiance, panels ambient only.
+                // get L0+L1 irradiance (fitted centroid or
+                // baked coefficients), panels ambient only
+                // scaled by panel_diffuse_scale (emitter
+                // double-count knob, bright_core.rt).
                 let mut diffuse = if s.kind <= 2 {
-                    env_diffuse_seed(s.normal, params)
+                    if params.env_sh_bake != 0.0 {
+                        env_diffuse_seed_baked(
+                            s.normal, params, &env_coeffs)
+                    } else {
+                        env_diffuse_seed(s.normal, params)
+                    }
                 } else {
                     [
-                        0.85 * WELCOME_AMBIENT,
-                        0.92 * WELCOME_AMBIENT,
-                        1.0 * WELCOME_AMBIENT,
+                        0.85 * WELCOME_AMBIENT
+                            * params.panel_diffuse_scale,
+                        0.92 * WELCOME_AMBIENT
+                            * params.panel_diffuse_scale,
+                        1.0 * WELCOME_AMBIENT
+                            * params.panel_diffuse_scale,
                     ]
                 };
                 let mut specular = [0.0; 3];
@@ -687,10 +670,25 @@ pub fn run_lighting_buffer_params(
                         // the seed above, rect diffuse term
                         // zeroed so env counts once (fill
                         // specular LTC below untouched).
+                        // Panel reception: emissive panels
+                        // receiving softbox diffuse double-
+                        // counts the emitter (own light =
+                        // panel_self_scale on top).
+                        let panel_factor = if s.kind >= 3 {
+                            params.panel_diffuse_scale
+                                * if src == s.kind - 3 {
+                                    params.panel_self_scale
+                                } else {
+                                    1.0
+                                }
+                        } else {
+                            1.0
+                        };
                         let diff_scalar = ltc_diffuse
                             * gate
                             * params.diffuse_scale
                             * fill_norm
+                            * panel_factor
                             * if src == 2 {
                                 if params.env_sh_scale != 0.0 {
                                     0.0

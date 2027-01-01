@@ -55,7 +55,10 @@
 // only.
 
 use crate::bright_core::SourceParams;
-use crate::welcome::{dot, welcome_lights};
+use crate::welcome::{
+    dot, normalize, sub, welcome_lights, BODY_CENTER,
+    WELCOME_BACKGROUND,
+};
 
 /// Env lobe direction (0,-sqrt(1-z^2),z) with
 /// z = env_sh_dir_z, the fitted SH L1 centroid
@@ -102,6 +105,356 @@ pub fn env_diffuse_seed(
     let color = welcome_lights()[2].color;
     let s = params.env_sh_scale * lobe;
     [color[0] * s, color[1] * s, color[2] * s]
+}
+
+/// Declared frontal floor-bounce centroid: the
+/// bright camera-side floor pool (left streak
+/// column, factorial s22 cell diagnosis bc1)
+/// seen from the body centre sits below the
+/// horizon, so its env lobe lights the body
+/// front while barely seeding the floor
+/// normal -- the separation the fitted
+/// centroid z 0.06 was approximating. Colour
+/// is the left softbox (streak) colour.
+pub const ENV_BOUNCE_POINT: [f64; 3] =
+    [-0.5, -0.85, 0.0];
+/// Bounce lobe peak radiance estimate (floor
+/// streak exitance scale; env_sh_scale is the
+/// calibrated gain on top, same role as
+/// mirror_scale) and angular power (broad
+/// bounce, not a mirror lobe).
+pub const ENV_BOUNCE_RADIANCE: f64 = 0.9;
+pub const ENV_BOUNCE_POW: f64 = 6.0;
+/// Background fraction in the full bake: the
+/// declared host background is a display-space
+/// value, same linear-radiance correction the
+/// mirror ray applies (MIRROR_BG_FRACTION).
+pub const ENV_BG_FRACTION: f64 = 0.35;
+
+fn env_bounce_dir() -> [f64; 3] {
+    normalize(sub(ENV_BOUNCE_POINT, BODY_CENTER))
+}
+
+/// Declared env radiance field L(w) for the
+/// bake. Mode 1: frontal floor-bounce lobe
+/// only. Mode 2 (full): background fraction
+/// constant + fill emitter lobe (peak matched
+/// to the fill rect solid angle from the body
+/// centre, power from its angular half-width)
+/// + bounce lobe. Softbox panels are NOT in
+/// the field: their diffuse is already the
+/// LTC rect integral, baking them in would
+/// double-count. GPL nothing copied.
+pub fn env_radiance(
+    dir: [f64; 3],
+    params: &SourceParams,
+) -> [f64; 3] {
+    let lights = welcome_lights();
+    let mut rad = [0.0; 3];
+    if params.env_sh_bake >= 2.0 {
+        let mut a = 0usize;
+        while a < 3 {
+            rad[a] +=
+                WELCOME_BACKGROUND[a] * ENV_BG_FRACTION;
+            a += 1;
+        }
+        // Fill emitter lobe: Le = power/(pi*area)
+        // at fill_scale, solid angle Omega =
+        // area*cos/d^2 from the body centre; the
+        // cos^p lobe peak A keeps the integral:
+        // A * 2pi/(p+1) = Le * Omega.
+        let fill = lights[2];
+        let to_fill = sub(fill.pos, BODY_CENTER);
+        let dist = dot(to_fill, to_fill).sqrt();
+        let fill_dir = normalize(to_fill);
+        let area = fill.size[0] * fill.size[1];
+        let le = fill.host_power * params.fill_scale
+            / (std::f64::consts::PI * area);
+        let cos_inc = (to_fill[2] / dist).abs();
+        let omega = area * cos_inc / (dist * dist);
+        let p = 20.0f64;
+        let amp = le * omega * (p + 1.0)
+            / (2.0 * std::f64::consts::PI);
+        let g = amp
+            * dot(dir, fill_dir).max(0.0).powf(p);
+        let mut a = 0usize;
+        while a < 3 {
+            rad[a] += fill.color[a] * g;
+            a += 1;
+        }
+    }
+    let g = ENV_BOUNCE_RADIANCE
+        * dot(dir, env_bounce_dir()).max(0.0)
+            .powf(ENV_BOUNCE_POW);
+    let mut a = 0usize;
+    while a < 3 {
+        rad[a] += lights[0].color[a] * g;
+        a += 1;
+    }
+    rad
+}
+
+/// Real SH basis values [Y00, Y1x, Y1y, Y1z,
+/// Y2xy, Y2yz, Y2zz, Y2xz, Y2xx] at unit dir
+/// (standard orthonormal form, own code).
+fn sh_basis(dir: [f64; 3]) -> [f64; 9] {
+    let pi = std::f64::consts::PI;
+    let (x, y, z) = (dir[0], dir[1], dir[2]);
+    [
+        1.0 / (2.0 * pi.sqrt()),
+        (3.0 / (4.0 * pi)).sqrt() * x,
+        (3.0 / (4.0 * pi)).sqrt() * y,
+        (3.0 / (4.0 * pi)).sqrt() * z,
+        (15.0 / (4.0 * pi)).sqrt() * x * y,
+        (15.0 / (4.0 * pi)).sqrt() * y * z,
+        (5.0 / (16.0 * pi)).sqrt() * (3.0 * z * z - 1.0),
+        (15.0 / (4.0 * pi)).sqrt() * x * z,
+        (15.0 / (16.0 * pi)).sqrt() * (x * x - y * y),
+    ]
+}
+
+/// Baked SH L0+L1+L2 coefficients by
+/// deterministic spherical quadrature
+/// (midpoint lat-long, sin-weighted) of the
+/// declared radiance, folded with the
+/// clamped-cosine irradiance convolution
+/// (A0=pi, A1=2pi/3, A2=pi/4) and basis
+/// constants, so per channel:
+/// seed(n) = env_sh_scale * max(c0 + cx*nx +
+/// cy*ny + cz*nz + cxy*nx*ny + cyz*ny*nz +
+/// czz*(3nz^2-1) + cxz*nx*nz +
+/// cxx*(nx^2-ny^2), 0) = E(n)/pi projection.
+/// L2 matters: L0+L1 spreads the below-
+/// horizon bounce lobe isotropically through
+/// c0 and over-seeds the floor normal
+/// (factorial s22 bake1 dark 15.43 vs fitted
+/// negative-z 16.36); L2 concentrates it.
+/// Returns 9 folded coeffs per channel.
+pub fn env_bake_coeffs(
+    params: &SourceParams,
+) -> [[f64; 3]; 9] {
+    env_bake_coeffs_grid(params, 64, 128)
+}
+
+pub fn env_bake_coeffs_grid(
+    params: &SourceParams,
+    n_theta: usize,
+    n_phi: usize,
+) -> [[f64; 3]; 9] {
+    let mut lm = [[0.0; 3]; 9];
+    let d_theta = std::f64::consts::PI
+        / n_theta as f64;
+    let d_phi = 2.0 * std::f64::consts::PI
+        / n_phi as f64;
+    let mut i = 0usize;
+    while i < n_theta {
+        let theta = (i as f64 + 0.5) * d_theta;
+        let (sin_t, cos_t) = (theta.sin(), theta.cos());
+        let mut j = 0usize;
+        while j < n_phi {
+            let phi = (j as f64 + 0.5) * d_phi;
+            let dir = [
+                sin_t * phi.cos(),
+                sin_t * phi.sin(),
+                cos_t,
+            ];
+            let rad = env_radiance(dir, params);
+            let basis = sh_basis(dir);
+            let w = sin_t * d_theta * d_phi;
+            let mut a = 0usize;
+            while a < 3 {
+                let mut k = 0usize;
+                while k < 9 {
+                    lm[k][a] += rad[a] * basis[k] * w;
+                    k += 1;
+                }
+                a += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    // Fold convolution A_l/pi and basis scale:
+    // c0 = L00*Y00, c1 = 2/3*L1*sqrt(3/4pi),
+    // c2 = 1/4*L2*basis_scale.
+    let pi = std::f64::consts::PI;
+    let fold = [
+        1.0 / (2.0 * pi.sqrt()),
+        (2.0 / 3.0) * (3.0 / (4.0 * pi)).sqrt(),
+        (2.0 / 3.0) * (3.0 / (4.0 * pi)).sqrt(),
+        (2.0 / 3.0) * (3.0 / (4.0 * pi)).sqrt(),
+        0.25 * (15.0 / (4.0 * pi)).sqrt(),
+        0.25 * (15.0 / (4.0 * pi)).sqrt(),
+        0.25 * (5.0 / (16.0 * pi)).sqrt(),
+        0.25 * (15.0 / (4.0 * pi)).sqrt(),
+        0.25 * (15.0 / (16.0 * pi)).sqrt(),
+    ];
+    let mut acc = [[0.0; 3]; 9];
+    let mut k = 0usize;
+    while k < 9 {
+        let mut a = 0usize;
+        while a < 3 {
+            acc[k][a] = lm[k][a] * fold[k];
+            a += 1;
+        }
+        k += 1;
+    }
+    acc
+}
+
+/// Direct irradiance integral E(n)/pi of the
+/// declared radiance by the same quadrature
+/// (selftest truth for the SH projection).
+pub fn env_irradiance_direct(
+    normal: [f64; 3],
+    params: &SourceParams,
+) -> [f64; 3] {
+    let mut acc = [0.0; 3];
+    let (n_theta, n_phi) = (96usize, 192usize);
+    let d_theta = std::f64::consts::PI
+        / n_theta as f64;
+    let d_phi = 2.0 * std::f64::consts::PI
+        / n_phi as f64;
+    let mut i = 0usize;
+    while i < n_theta {
+        let theta = (i as f64 + 0.5) * d_theta;
+        let (sin_t, cos_t) = (theta.sin(), theta.cos());
+        let mut j = 0usize;
+        while j < n_phi {
+            let phi = (j as f64 + 0.5) * d_phi;
+            let dir = [
+                sin_t * phi.cos(),
+                sin_t * phi.sin(),
+                cos_t,
+            ];
+            let cos_n = dot(normal, dir).max(0.0);
+            if cos_n > 0.0 {
+                let rad = env_radiance(dir, params);
+                let w = sin_t * d_theta * d_phi
+                    * cos_n / std::f64::consts::PI;
+                let mut a = 0usize;
+                while a < 3 {
+                    acc[a] += rad[a] * w;
+                    a += 1;
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    acc
+}
+
+/// Baked-form seed with pre-baked coefficients
+/// (bake once per frame, not per pixel).
+/// env_sh_scale 0 is the exact ambient twin,
+/// same as the fitted form.
+pub fn env_diffuse_seed_baked(
+    normal: [f64; 3],
+    params: &SourceParams,
+    coeffs: &[[f64; 3]; 9],
+) -> [f64; 3] {
+    if params.env_sh_scale == 0.0 {
+        return env_diffuse_seed(normal, params);
+    }
+    let (x, y, z) = (normal[0], normal[1], normal[2]);
+    let shape = [
+        1.0, x, y, z, x * y, y * z,
+        3.0 * z * z - 1.0, x * z, x * x - y * y,
+    ];
+    let mut out = [0.0; 3];
+    let mut a = 0usize;
+    while a < 3 {
+        let mut v = 0.0;
+        let mut k = 0usize;
+        while k < 9 {
+            v += coeffs[k][a] * shape[k];
+            k += 1;
+        }
+        out[a] = params.env_sh_scale * v.max(0.0);
+        a += 1;
+    }
+    out
+}
+
+/// Bake known points: quadrature vs analytic
+/// lobe integrals (bounce-only a0 =
+/// colour*A/(2(p+1)), |a1| = colour*A/(p+2)
+/// along the bounce dir), grid convergence,
+/// front/floor separation from the below-
+/// horizon centroid, teal channel order
+/// (G > R, the channel gap was B over/G
+/// under), full bake seeds floor higher than
+/// bounce-only (background+fill), scale 0
+/// exact ambient twin in both modes.
+pub fn env_bake_selftest() -> Result<usize, &'static str> {
+    use crate::bright_core::calibrated_params;
+    let mut p1 = calibrated_params();
+    p1.env_sh_bake = 1.0;
+    p1.env_sh_scale = 1.0;
+    let mut p2 = p1;
+    p2.env_sh_bake = 2.0;
+    let c1 = env_bake_coeffs(&p1);
+    let c1_fine = env_bake_coeffs_grid(&p1, 128, 256);
+    let c2 = env_bake_coeffs(&p2);
+    let color = welcome_lights()[0].color;
+    let a0_exact = ENV_BOUNCE_RADIANCE
+        / (2.0 * (ENV_BOUNCE_POW + 1.0));
+    let a1_exact =
+        ENV_BOUNCE_RADIANCE / (ENV_BOUNCE_POW + 2.0);
+    let dir = env_bounce_dir();
+    let front = env_diffuse_seed_baked(
+        [0.0, -1.0, 0.0], &p1, &c1);
+    let floor = env_diffuse_seed_baked(
+        [0.0, 0.0, 1.0], &p1, &c1);
+    let floor2 = env_diffuse_seed_baked(
+        [0.0, 0.0, 1.0], &p2, &c2);
+    let mut p0 = p1;
+    p0.env_sh_scale = 0.0;
+    let twin = env_diffuse_seed_baked(
+        [0.0, -1.0, 0.0], &p0, &c1);
+    // L2 projection vs direct irradiance
+    // integral: baked floor seed must sit
+    // below the L0+L1-only seed (c0+cz) and
+    // closer to the true integral; front
+    // within 30% of direct.
+    let direct_front =
+        env_irradiance_direct([0.0, -1.0, 0.0], &p1);
+    let direct_floor =
+        env_irradiance_direct([0.0, 0.0, 1.0], &p1);
+    let l1_floor = c1[0][1] + c1[3][1];
+    let mut bad = dir[2] >= 0.0
+        || front[1] <= floor[1] * 3.0
+        || floor2[1] <= floor[1]
+        || front[1] <= front[0]
+        || floor[1] >= l1_floor
+        || (floor[1] - direct_floor[1]).abs()
+            >= (l1_floor - direct_floor[1]).abs()
+        || (front[1] - direct_front[1]).abs()
+            > 0.3 * direct_front[1]
+        || (twin[0] - 0.85 * ENV_AMBIENT).abs()
+            > 1.0e-12;
+    let mut a = 0usize;
+    while a < 3 {
+        if (c1[0][a] - color[a] * a0_exact).abs()
+            > 0.002
+            || (c1[1][a] - color[a] * a1_exact * dir[0])
+                .abs() > 0.002
+            || (c1[2][a] - color[a] * a1_exact * dir[1])
+                .abs() > 0.002
+            || (c1[3][a] - color[a] * a1_exact * dir[2])
+                .abs() > 0.002
+            || (c1_fine[0][a] - c1[0][a]).abs() > 0.001
+            || (c1_fine[2][a] - c1[2][a]).abs() > 0.001
+        {
+            bad = true;
+        }
+        a += 1;
+    }
+    if bad {
+        return Err("env sh bake known points");
+    }
+    Ok(1)
 }
 
 /// Known points: scale 0 is the exact ambient
