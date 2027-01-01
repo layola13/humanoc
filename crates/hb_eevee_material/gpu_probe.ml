@@ -319,6 +319,21 @@ let () =
     (value "gpu_gradient_texture_uploaded" = 1.
      && value "gpu_gradient_texel_bytes" = 16384.
      && value "gpu_gradient_gate_differs" = 1.) "";
+  (* LUT texture binding (binding 2, 17x9 RGBA8)
+     replaced the GLSL const arrays: fragment SPIR-V
+     14939 -> 6812 words, frame 19140 -> 10705, HDR
+     19056 -> 10621 measured; caps pin the win so a
+     const-array regression trips here *)
+  check "lut texture uploaded, spirv words under caps"
+    (value "gpu_lut_texture_uploaded" = 1.
+     && value "gpu_lut_texel_bytes" = 612.
+     && value "spirv_fragment_words" < 8000.
+     && value "spirv_frame_fragment_words" < 12000.
+     && value "spirv_frame_hdr_fragment_words" < 12000.)
+    (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
+       (value "spirv_fragment_words")
+       (value "spirv_frame_fragment_words")
+       (value "spirv_frame_hdr_fragment_words"));
   check "gpu_material_ok" (value "gpu_material_ok" = 1.) "";
   (* Emissive HDR bloom feed: RGBA16F framebuffer
      readback vs CPU linear mirror, glow sources

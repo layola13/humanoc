@@ -296,81 +296,144 @@ pub fn clearcoat_albedo_quadrature(
     acc / (nu * nphi) as f32
 }
 
-/// GLSL mirror of the two tables + sampling,
-/// generated from the embedded tables above (one
-/// source; glsl.rt / frame.rt splice this into
-/// their fragments). Function names match the
-/// CPU API: sheen_albedo, clearcoat_albedo,
-/// sheen_normalization, sheen_env_albedo.
-pub fn lut_glsl() -> String {
-    let mut s = String::new();
-    let tables: [(&str, &[f32; LUT_ENTRIES]); 2] = [
-        ("SHEEN_LUT", &SHEEN_LUT),
-        ("CLEARCOAT_LUT", &CLEARCOAT_LUT),
-    ];
-    let mut t = 0usize;
-    while t < 2 {
-        let (name, table) = tables[t];
-        s.push_str(
-            format!(
-                "const float {}[{}] = float[{}](\n",
-                name, LUT_ENTRIES, LUT_ENTRIES
-            )
-            .as_str(),
-        );
-        let mut i = 0usize;
-        while i < LUT_ENTRIES {
-            if i > 0 {
-                s.push_str(", ");
-            }
-            if i % 6 == 0 {
-                s.push_str("\n    ");
-            }
-            s.push_str(format!("{:.6}", table[i]).as_str());
-            i += 1;
-        }
-        s.push_str(");\n");
-        t += 1;
-    }
+/// LUT texture binding (replaces the GLSL const
+/// arrays, whose dynamic indexing cost ~10k SPIR-V
+/// words per fragment and aborted SwiftShader once
+/// at 19k words): one 17x9 RGBA8 texture, texel
+/// (i, j) = mu node i, roughness node j, carrying
+/// BOTH albedos as 16-bit fixed point byte pairs --
+/// R,G = sheen E / SHEEN_LUT_SCALE (max node
+/// 17.490427 < 18), B,A = clearcoat E (<= 0.973).
+/// 16-bit pairs, not 8-bit channels: sheen
+/// quantization 18/65535 = 2.7e-4 abs (8-bit would
+/// be 0.07, 7% at the E ~ 1 normalization edge).
+/// The shader texelFetch-es the four surrounding
+/// nodes and bilinear-interpolates manually in
+/// sqrt coordinates, exactly the CPU sample_lut
+/// weights; hardware linear filtering is NOT used
+/// (it would interpolate the hi/lo bytes separately
+/// and break the carry). Decode: UNORM byte b reads
+/// b/255, q = 256*hi + lo, value = scale * q /
+/// 65535 = scale * (256*r + g) / 257.
+pub const LUT_TEX_WIDTH: u32 = 17;
+pub const LUT_TEX_HEIGHT: u32 = 9;
+pub const SHEEN_LUT_SCALE: f32 = 18.0;
 
-    // Per-table sample functions (no which-branch:
-    // the lowering would inline both tables at
-    // every call site and SwiftShader aborted on
-    // the frame shader at 19k SPIR-V words).
-    let fns: [(&str, &str); 2] = [
-        ("sheen_albedo", "SHEEN_LUT"),
-        ("clearcoat_albedo", "CLEARCOAT_LUT"),
-    ];
-    let mut t = 0usize;
-    while t < 2 {
-        let (fname, tname) = fns[t];
-        s.push_str(
-            format!(
-                "float {}(float mu, float roughness) {{\n\
-                 \x20    float u = sqrt(clamp(mu, 0.0, 1.0))\n\
-                 \x20        * 16.0;\n\
-                 \x20    float w = sqrt(clamp(roughness,\n\
-                 \x20        0.0, 1.0)) * 8.0;\n\
-                 \x20    int i0 = min(int(u), 15);\n\
-                 \x20    int j0 = min(int(w), 7);\n\
-                 \x20    float fu = u - float(i0);\n\
-                 \x20    float fw = w - float(j0);\n\
-                 \x20    float a = {}[j0 * 17 + i0];\n\
-                 \x20    float b = {}[j0 * 17 + i0 + 1];\n\
-                 \x20    float c = {}[(j0 + 1) * 17 + i0];\n\
-                 \x20    float d = {}[(j0 + 1) * 17 + i0 + 1];\n\
-                 \x20    return (a * (1.0 - fu) + b * fu)\n\
-                 \x20        * (1.0 - fw)\n\
-                 \x20        + (c * (1.0 - fu) + d * fu) * fw;\n\
-                 }}\n",
-                fname, tname, tname, tname, tname
-            )
-            .as_str(),
-        );
-        t += 1;
+fn encode_pair(value: f32, scale: f32) -> (u8, u8) {
+    let q = (saturate(value / scale) * 65535.0 + 0.5)
+        as u32;
+    ((q >> 8) as u8, (q & 255) as u8)
+}
+
+/// RGBA8 texels for the binding-2 LUT texture,
+/// generated from the embedded tables (one source;
+/// gradient_gpu.rt uploads these verbatim).
+pub fn lut_texture_texels() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut idx = 0usize;
+    while idx < LUT_ENTRIES {
+        let (sh, sl) =
+            encode_pair(SHEEN_LUT[idx], SHEEN_LUT_SCALE);
+        let (ch, cl) =
+            encode_pair(CLEARCOAT_LUT[idx], 1.0);
+        out.push(sh);
+        out.push(sl);
+        out.push(ch);
+        out.push(cl);
+        idx += 1;
     }
-    s.push_str(
-        "float sheen_normalization(float no_l, float no_v,\n\
+    out
+}
+
+/// CPU mirror of the GPU LUT texture sample:
+/// decode the four surrounding texels from the
+/// uploaded bytes and bilinear-interpolate with
+/// the sample_lut weights. Returns [sheen, coat].
+/// Selftest pins this against sheen_albedo /
+/// clearcoat_albedo so the texture path cannot
+/// drift from the CPU tables beyond quantization.
+pub fn lut_texture_sample(
+    texels: &[u8],
+    mu: f32,
+    roughness: f32,
+) -> [f32; 2] {
+    let u = saturate(mu).sqrt() * (LUT_MU_NODES - 1) as f32;
+    let w = saturate(roughness).sqrt()
+        * (LUT_ROUGH_NODES - 1) as f32;
+    let i0 = (u as usize).min(LUT_MU_NODES - 2);
+    let j0 = (w as usize).min(LUT_ROUGH_NODES - 2);
+    let fu = u - i0 as f32;
+    let fw = w - j0 as f32;
+    let fetch = |j: usize, i: usize| -> [f32; 2] {
+        let o = (j * LUT_MU_NODES + i) * 4;
+        let sheen_q = texels[o] as f32 * 256.0
+            + texels[o + 1] as f32;
+        let coat_q = texels[o + 2] as f32 * 256.0
+            + texels[o + 3] as f32;
+        [
+            SHEEN_LUT_SCALE * sheen_q / 65535.0,
+            coat_q / 65535.0,
+        ]
+    };
+    let a = fetch(j0, i0);
+    let b = fetch(j0, i0 + 1);
+    let c = fetch(j0 + 1, i0);
+    let d = fetch(j0 + 1, i0 + 1);
+    let mut out = [0.0f32; 2];
+    let mut k = 0usize;
+    while k < 2 {
+        out[k] = (a[k] * (1.0 - fu) + b[k] * fu)
+            * (1.0 - fw)
+            + (c[k] * (1.0 - fu) + d[k] * fu) * fw;
+        k += 1;
+    }
+    out
+}
+
+/// GLSL LUT sampling through the binding-2 texture
+/// (texels from lut_texture_texels, uploaded by
+/// gradient_gpu.rt; glsl.rt / frame.rt splice this
+/// into their fragments). No const tables: four
+/// texelFetch + manual bilinear, same weights and
+/// decode as lut_texture_sample. Function names
+/// match the CPU API: sheen_albedo,
+/// clearcoat_albedo, sheen_normalization,
+/// sheen_env_albedo.
+pub fn lut_glsl() -> String {
+    String::from(
+        "layout(binding = 2) uniform sampler2D lut_tex;\n\
+         vec2 lut_fetch(int i, int j) {\n\
+         \x20    vec4 t = texelFetch(lut_tex,\n\
+         \x20        ivec2(i, j), 0);\n\
+         \x20    return vec2(\n\
+         \x20        18.0 * (256.0 * t.r + t.g) / 257.0,\n\
+         \x20        (256.0 * t.b + t.a) / 257.0);\n\
+         }\n\
+         vec2 lut_sample(float mu, float roughness) {\n\
+         \x20    float u = sqrt(clamp(mu, 0.0, 1.0))\n\
+         \x20        * 16.0;\n\
+         \x20    float w = sqrt(clamp(roughness,\n\
+         \x20        0.0, 1.0)) * 8.0;\n\
+         \x20    int i0 = min(int(u), 15);\n\
+         \x20    int j0 = min(int(w), 7);\n\
+         \x20    float fu = u - float(i0);\n\
+         \x20    float fw = w - float(j0);\n\
+         \x20    vec2 a = lut_fetch(i0, j0);\n\
+         \x20    vec2 b = lut_fetch(i0 + 1, j0);\n\
+         \x20    vec2 c = lut_fetch(i0, j0 + 1);\n\
+         \x20    vec2 d = lut_fetch(i0 + 1, j0 + 1);\n\
+         \x20    return (a * (1.0 - fu) + b * fu)\n\
+         \x20        * (1.0 - fw)\n\
+         \x20        + (c * (1.0 - fu) + d * fu) * fw;\n\
+         }\n\
+         float sheen_albedo(float mu, float roughness) {\n\
+         \x20    return lut_sample(mu, roughness).x;\n\
+         }\n\
+         float clearcoat_albedo(float mu,\n\
+         \x20                      float roughness) {\n\
+         \x20    return lut_sample(mu, roughness).y;\n\
+         }\n\
+         float sheen_normalization(float no_l, float no_v,\n\
          \x20                          float roughness) {\n\
          \x20    float e = max(sheen_albedo(no_l, roughness),\n\
          \x20                  sheen_albedo(no_v, roughness));\n\
@@ -380,8 +443,7 @@ pub fn lut_glsl() -> String {
          \x20    float e = sheen_albedo(mu, roughness);\n\
          \x20    return e / max(1.02 * e, 1.0);\n\
          }\n",
-    );
-    s
+    )
 }
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -524,11 +586,62 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
     }
     expect(nest_max <= 1.0, "coat env nesting bound")?;
     passed += 1;
-    // GLSL mirror carries both tables + API names.
+    // LUT texture path: texel shape exact, and the
+    // decoded+bilinear texture sample tracks the CPU
+    // tables within 16-bit quantization on a sweep
+    // (sheen step 18/65535, coat 1/65535; bilinear
+    // of quantized nodes stays within one step).
+    // Negative probes: out-of-range mu/roughness
+    // saturate to the same edge values as CPU.
+    let texels = lut_texture_texels();
+    let mut tex_max = [0.0f32; 2];
+    let mut a = 0usize;
+    while a <= 40 {
+        let mu = a as f32 / 40.0;
+        let mut b = 0usize;
+        while b <= 20 {
+            let rough = b as f32 / 20.0;
+            let s = lut_texture_sample(&texels, mu, rough);
+            tex_max[0] = tex_max[0].max(
+                (s[0] - sheen_albedo(mu, rough)).abs(),
+            );
+            tex_max[1] = tex_max[1].max(
+                (s[1] - clearcoat_albedo(mu, rough)).abs(),
+            );
+            b += 1;
+        }
+        a += 1;
+    }
+    let edge = lut_texture_sample(&texels, -1.0, 5.0);
+    expect(
+        texels.len() == LUT_ENTRIES * 4
+            && LUT_TEX_WIDTH as usize == LUT_MU_NODES
+            && LUT_TEX_HEIGHT as usize == LUT_ROUGH_NODES
+            && tex_max[0] < 0.0003
+            && tex_max[1] < 0.00002
+            && close(edge[0], sheen_albedo(0.0, 1.0), 0.0003)
+            && close(
+                edge[1],
+                clearcoat_albedo(0.0, 1.0),
+                0.00002,
+            ),
+        "lut texture quantization + edge saturate",
+    )?;
+    passed += 1;
+    // GLSL samples the binding-2 texture; the const
+    // arrays are gone (negative probe: no table
+    // declaration can creep back in).
     let glsl = lut_glsl();
     expect(
-        glsl.len() > 3000
-            && crate::glsl::contains(&glsl, "SHEEN_LUT[153]")
+        crate::glsl::contains(
+            &glsl,
+            "layout(binding = 2) uniform sampler2D lut_tex",
+        ) && crate::glsl::contains(&glsl, "texelFetch")
+            && !crate::glsl::contains(&glsl, "SHEEN_LUT[")
+            && !crate::glsl::contains(
+                &glsl,
+                "CLEARCOAT_LUT[",
+            )
             && crate::glsl::contains(
                 &glsl,
                 "sheen_normalization",
@@ -537,7 +650,7 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
                 &glsl,
                 "clearcoat_albedo",
             ),
-        "lut glsl generated",
+        "lut glsl texture binding, no const array",
     )?;
     passed += 1;
     Ok(passed)

@@ -143,6 +143,17 @@ let () =
     (Printf.sprintf "sheenE %.4f envE %.4f coatHead %.6f coatGraze %.4f"
        (value "sheen_e_graze_r01") (value "sheen_env_e_graze_r01")
        (value "coat_e_head_r0") (value "coat_e_graze_r01"));
+  (* LUT texture binding: 17x9 RGBA8 texels carrying
+     both albedos as 16-bit fixed-point pairs; decoded
+     sample tracks CPU tables within quantization
+     (sheen step 18/65535, coat 1/65535) *)
+  check "lut texture texels 612B, quantization bounded"
+    (value "lut_texel_bytes" = 612.
+     && value "lut_tex_sheen_max_diff" < 0.0003
+     && value "lut_tex_coat_max_diff" < 0.00002)
+    (Printf.sprintf "sheenDiff %.8f coatDiff %.8f"
+       (value "lut_tex_sheen_max_diff")
+       (value "lut_tex_coat_max_diff"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)

@@ -957,3 +957,61 @@ welcome 五比值未动、未靠 gain 追（见下）。
   粗糙 gather 仍固定 5×5 核（sigma 大时截断
   ±2sigma），非真 mip 链。真显卡未验
   （SwiftShader 软件 Vulkan）。
+
+## LUT 纹理绑定真执行（const array → binding-2 纹理，SwiftShader）
+
+上一节 LUT（commit d003226：sheen/clearcoat 方向
+albedo 表再生 + sheen 能量归一化）登记的残余
+「LUT texture binding not done (const array)」本节
+攻掉。bob traced 仍唯一验收；帧只进 `build/`，
+不进 preview/台账；bloom/reflect 未动。
+
+- 形态：单张 17×9 RGBA8 纹理（612B，binding 2），
+  texel (i,j) = mu 节点 i × roughness 节点 j，
+  双表同 texel：R,G = sheen E/18（最大节点
+  17.490427<18）、B,A = clearcoat E（≤0.973），
+  各为 16-bit 定点字节对。16-bit 而非 8-bit 通道：
+  sheen 量化步 18/65535=2.7e-4（8-bit 为 0.07，
+  在 E≈1 归一化边缘是 7% 误差）。shader
+  texelFetch 四邻节点 + sqrt 坐标手工双线性
+  （与 CPU `sample_lut` 同权重），不用硬件 linear
+  过滤（会分别插值 hi/lo 字节、破坏进位）。
+  解码 value=scale·(256·hi+lo)/65535。
+- 接通：`lut.rt` 新增 `lut_texture_texels` /
+  `lut_texture_sample`（CPU 镜像，selftest 扫掠
+  对拍 CPU 表）/`lut_glsl` 改发 binding-2 sampler
+  + texelFetch 采样（const 表全删，负向探针钉住
+  `SHEEN_LUT[` 不得回潮）；`gradient_gpu.rt` 新增
+  `upload_lut_texture`（复用 staging copy 路径）+
+  `create_material_descriptor`（binding 0 uniform /
+  1 gradient / 2 LUT 三处共用一构造点）；ball /
+  frame / HDR 三 fragment 全走纹理。
+- 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，
+  非真 GPU）：SPIR-V fragment **14939→6812 词
+  （−54%）**、frame **19140→10705**、HDR frame
+  **19056→10621**（const array 动态索引成本消除；
+  gpu_probe 设词数上限 8000/12000/12000 钉住回潮）。
+  纹理采样对 CPU 表扫掠最大差 sheen
+  **0.000123** / coat **0.0000075**（量化界内）。
+  GPU readback vs CPU mirror 均值误差与改前基本
+  一致（lambert 0.2483、welcome body 0.3189、
+  floor 0.3194、frame 0.3284B，max 1B，bad 0）；
+  welcome 五比值不变 body 0.879 / floor 1.127 /
+  backdrop 1.072 / softbox 0.899 / logo 0.959
+  （未靠 gain 追）。selftest lib 117→**118**、
+  main 105→**106**；CPU probe / gpu_probe 全绿；
+  负向探针：mu<0/rough>1 边缘饱和与 CPU 一致、
+  GLSL 无 const 表、坏 ICD BLOCKED exit 3 无帧。
+
+### 残余（loud 登记，不假修）
+
+- envAtlas 真采样 / base env probe integration
+  仍 blocked（probe 线面；本线 base env 仍为标注
+  的 rim heuristic，sheen/coat 层为 LUT 精确
+  uniform-env 响应）；area LTC 仍 blocked
+  （light 线面）；scene G-buffer SSS feed 仍
+  blocked（跨线）。
+- LUT 纹理为 RGBA8 16-bit 定点打包而非
+  R16G16 float 纹理（避开 float linear 过滤
+  能力依赖）；量化误差已量化登记（上），
+  真显卡未验（SwiftShader 软件 Vulkan）。
