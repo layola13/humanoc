@@ -1,0 +1,747 @@
+// Transmission glass true sampling / refraction
+// (eevee branch, material line): the car Glass
+// material (CarConcept GLB, KHR_materials_transmission
+// transmissionFactor 1, roughnessFactor 0.05,
+// metallicFactor 0, no KHR_materials_ior so IOR is
+// the glTF default 1.5, no volume/thickness
+// extension) executed as single-layer screen-space
+// refraction: the fragment refracts the view ray by
+// Snell's law at an ellipsoid canopy normal, offsets
+// the sample UV by the refracted direction times a
+// named thickness scale, and truly samples an
+// uploaded backdrop texture (binding 1 combined
+// sampler) at the bent UV. Fresnel (Schlick, F0 from
+// IOR) weights that transmitted sample against a
+// reflected-direction sample of the same backdrop,
+// plus a GGX specular highlight at the material
+// roughness. This is the screen-space transmission
+// shape realtime engines use; it is NOT a GGX
+// refraction closure solve, NOT volumetric
+// attenuation, NOT multi-layer refraction -- those
+// stay loud blocked (bxdf eval_closure still refuses
+// the transmission family, docs register the rest).
+//
+// Base colour: the Khronos original states no
+// baseColorFactor (white); the dark tint in the repo
+// GLB is gen.ml's opaque normalization for the fast
+// face ("transmission has no fast face"), not a
+// transmission input, so the transmitted tint here
+// is white and the dark tint appears only in the
+// transmission-off negative probe, exactly the
+// opaque canopy the fast face draws.
+//
+// Backdrop texels are regenerated from a formula
+// (showroom wall gradient, softbox strips, light
+// bar, checker floor; 512x288 sRGB bytes), never a
+// copied table or file (this crate does no IO). The
+// CPU sampler is the analytic mirror of Vulkan
+// linear filtering + clamp-to-edge the SwiftShader
+// readback is judged against pixel by pixel at
+// 854x480. bob traced remains sole acceptance;
+// frames land in build/ only, never preview/ or the
+// similarity ledger. GPL: no Eevee code copied;
+// Snell / Schlick / GGX are published formulas.
+
+use crate::bxdf::{
+    dot, f0_from_ior, fresnel_schlick, ggx_brdf,
+    normalize, saturate, Rgb, Vec3,
+};
+use crate::error::{expect, EeveeMaterialResult};
+use crate::gradient::srgb_to_linear;
+
+pub const FRAME_WIDTH: u32 = 854;
+pub const FRAME_HEIGHT: u32 = 480;
+pub const BACKDROP_WIDTH: u32 = 512;
+pub const BACKDROP_HEIGHT: u32 = 288;
+/// Canopy ellipse in UV: centre + radii. Synthetic
+/// canopy silhouette for the material face; scene
+/// geometry / Extract consumption is the composite
+/// line's face, not claimed here.
+pub const CANOPY: [f32; 4] = [0.5, 0.47, 0.34, 0.31];
+/// Reflected-sample UV scale (env proxy distance).
+pub const REFLECT_SCALE: f32 = 0.12;
+
+#[derive(Clone, Copy, Debug)]
+pub struct GlassParams {
+    /// KHR transmissionFactor, 0..1.
+    pub transmission: f32,
+    pub ior: f32,
+    pub roughness: f32,
+    /// Screen-space thickness scale: UV offset per
+    /// unit refracted-direction xy. Named calibration
+    /// (no thickness extension in the GLB), not a
+    /// physical thickness in metres.
+    pub thickness: f32,
+    pub tint: Rgb,
+    pub light_dir: Vec3,
+    pub light_color: Rgb,
+}
+
+/// Car Glass as stated in the GLB + glTF defaults.
+pub fn car_glass() -> GlassParams {
+    GlassParams {
+        transmission: 1.0,
+        ior: 1.5,
+        roughness: 0.05,
+        thickness: 0.06,
+        tint: [1.0, 1.0, 1.0],
+        light_dir: [-0.45, -0.55, 0.7],
+        light_color: [2.2, 2.15, 2.05],
+    }
+}
+
+/// Negative probe: transmission off, opaque dark
+/// tint exactly as gen.ml normalizes the fast face.
+pub fn car_glass_opaque() -> GlassParams {
+    let mut p = car_glass();
+    p.transmission = 0.0;
+    p.tint = [0.015, 0.015, 0.02];
+    p
+}
+
+/// Negative probe: IOR 1 (no bending, F0 = 0).
+pub fn car_glass_ior_one() -> GlassParams {
+    let mut p = car_glass();
+    p.ior = 1.0;
+    p
+}
+
+// ---- backdrop texels (regenerated, sRGB bytes) ----
+
+fn lerp_byte(a: f32, b: f32, t: f32) -> u8 {
+    (a + (b - a) * t + 0.5) as u8
+}
+
+fn backdrop_bytes(col: u32, row: u32) -> [u8; 3] {
+    let u = (col as f32 + 0.5) / BACKDROP_WIDTH as f32;
+    let v = (row as f32 + 0.5) / BACKDROP_HEIGHT as f32;
+    // Wall gradient down to the horizon, checker
+    // floor below it.
+    let mut rgb = if v < 0.62 {
+        let t = v / 0.62;
+        [
+            lerp_byte(38.0, 96.0, t),
+            lerp_byte(48.0, 110.0, t),
+            lerp_byte(64.0, 128.0, t),
+        ]
+    } else {
+        let cx = (u * 16.0).floor() as i32;
+        let cy = ((v - 0.62) * 24.0).floor() as i32;
+        if (cx + cy) % 2 == 0 {
+            [52, 58, 66]
+        } else {
+            [82, 90, 100]
+        }
+    };
+    // Softbox strips + warm strip + horizontal light
+    // bar: high-contrast features whose displacement
+    // inside the canopy is the refraction evidence.
+    if v < 0.62
+        && ((u > 0.08 && u < 0.14)
+            || (u > 0.86 && u < 0.92))
+    {
+        rgb = [240, 244, 248];
+    }
+    if v < 0.62 && u > 0.30 && u < 0.325 {
+        rgb = [255, 214, 170];
+    }
+    if v > 0.16 && v < 0.20 {
+        rgb = [205, 225, 238];
+    }
+    rgb
+}
+
+/// Regenerated RGBA8 backdrop texels, row-major,
+/// row 0 = top, alpha 255. Uploaded verbatim.
+pub fn backdrop_texels_rgba() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut row = 0u32;
+    while row < BACKDROP_HEIGHT {
+        let mut col = 0u32;
+        while col < BACKDROP_WIDTH {
+            let rgb = backdrop_bytes(col, row);
+            out.push(rgb[0]);
+            out.push(rgb[1]);
+            out.push(rgb[2]);
+            out.push(255);
+            col += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+fn texel_srgb(col: i32, row: i32) -> Rgb {
+    let rgb = backdrop_bytes(
+        col.clamp(0, BACKDROP_WIDTH as i32 - 1) as u32,
+        row.clamp(0, BACKDROP_HEIGHT as i32 - 1) as u32,
+    );
+    [
+        rgb[0] as f32 / 255.0,
+        rgb[1] as f32 / 255.0,
+        rgb[2] as f32 / 255.0,
+    ]
+}
+
+/// Analytic Vulkan linear-filter sample of the
+/// backdrop (texel centres, clamp-to-edge), sRGB
+/// decoded to linear exactly as the fragment does.
+pub fn sample_backdrop_linear(u: f32, v: f32) -> Rgb {
+    let x = u.clamp(0.0, 1.0) * BACKDROP_WIDTH as f32 - 0.5;
+    let y = v.clamp(0.0, 1.0) * BACKDROP_HEIGHT as f32 - 0.5;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let a = texel_srgb(x0, y0);
+    let b = texel_srgb(x0 + 1, y0);
+    let c = texel_srgb(x0, y0 + 1);
+    let d = texel_srgb(x0 + 1, y0 + 1);
+    let mut srgb = [0.0f32; 3];
+    let mut i = 0usize;
+    while i < 3 {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        srgb[i] = top + (bottom - top) * fy;
+        i += 1;
+    }
+    srgb_to_linear(srgb)
+}
+
+// ---- refraction core (Snell, published) ----
+
+/// Refract incident direction `i` (pointing into
+/// the surface) at normal `n` with eta = n1/n2.
+/// None on total internal reflection.
+pub fn refract_dir(
+    i: Vec3,
+    n: Vec3,
+    eta: f32,
+) -> Option<Vec3> {
+    let cos_i = -dot(n, i);
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+    if k < 0.0 {
+        return None;
+    }
+    let coeff = eta * cos_i - k.sqrt();
+    Some([
+        eta * i[0] + coeff * n[0],
+        eta * i[1] + coeff * n[1],
+        eta * i[2] + coeff * n[2],
+    ])
+}
+
+/// Canopy normal + coverage at UV, or None outside.
+/// Screen-space normal: xy in UV axes (y down),
+/// z toward viewer; ellipsoid p = ((u-c)/r), the
+/// same form the fragment computes.
+pub fn canopy_normal(u: f32, v: f32) -> Option<(Vec3, f32)> {
+    let p = [
+        (u - CANOPY[0]) / CANOPY[2],
+        (v - CANOPY[1]) / CANOPY[3],
+    ];
+    let d2 = p[0] * p[0] + p[1] * p[1];
+    if d2 >= 1.0 {
+        return None;
+    }
+    let n = normalize([p[0], p[1], (1.0 - d2).sqrt()]);
+    let coverage = saturate((1.0 - d2.sqrt()) / 0.015);
+    Some((n, coverage))
+}
+
+/// Refracted sample UV for a canopy point: view ray
+/// (0,0,-1) bent by Snell at eta = 1/ior, offset by
+/// thickness. TIR cannot occur entering the denser
+/// medium; the fallback is the unbent UV, loud in
+/// selftest (never silently taken for car glass).
+pub fn refracted_uv(
+    params: &GlassParams,
+    u: f32,
+    v: f32,
+    n: Vec3,
+) -> [f32; 2] {
+    match refract_dir([0.0, 0.0, -1.0], n, 1.0 / params.ior) {
+        Some(t) => [
+            u + t[0] * params.thickness,
+            v + t[1] * params.thickness,
+        ],
+        None => [u, v],
+    }
+}
+
+/// Linear shade of one frame pixel (CPU mirror of
+/// the fragment, operation for operation).
+pub fn shade_pixel(params: &GlassParams, u: f32, v: f32) -> Rgb {
+    let bg = sample_backdrop_linear(u, v);
+    let (n, coverage) = match canopy_normal(u, v) {
+        Some(x) => x,
+        None => return bg,
+    };
+    let view: Vec3 = [0.0, 0.0, 1.0];
+    let cos_v = saturate(dot(n, view));
+    let f0 = f0_from_ior(params.ior);
+    let fres = fresnel_schlick(cos_v, [f0, f0, f0])[0];
+    // Transmitted: true sample at the bent UV.
+    let tuv = refracted_uv(params, u, v, n);
+    let transmitted = sample_backdrop_linear(tuv[0], tuv[1]);
+    // Reflected: sample along the reflected direction
+    // (backdrop as env proxy; envAtlas IBL proper is
+    // still blocked in lib.rt, not claimed here).
+    let r = [
+        2.0 * cos_v * n[0],
+        2.0 * cos_v * n[1],
+        2.0 * cos_v * n[2] - 1.0,
+    ];
+    let reflected = sample_backdrop_linear(
+        u + r[0] * REFLECT_SCALE,
+        v + r[1] * REFLECT_SCALE,
+    );
+    let l = normalize(params.light_dir);
+    let no_l = saturate(dot(n, l));
+    let spec = ggx_brdf([f0, f0, f0], params.roughness, n, l, view);
+    let mut glass = [0.0f32; 3];
+    let mut c = 0usize;
+    while c < 3 {
+        let through = transmitted[c] * params.tint[c];
+        let opaque = params.tint[c] * (0.35 + 0.65 * no_l);
+        let body = opaque * (1.0 - params.transmission)
+            + through * params.transmission;
+        glass[c] = body * (1.0 - fres)
+            + reflected[c] * fres
+            + spec[c] * params.light_color[c] * no_l;
+        c += 1;
+    }
+    [
+        bg[0] * (1.0 - coverage) + glass[0] * coverage,
+        bg[1] * (1.0 - coverage) + glass[1] * coverage,
+        bg[2] * (1.0 - coverage) + glass[2] * coverage,
+    ]
+}
+
+/// CPU display RGBA for the full 854x480 frame,
+/// Reinhard+gamma truncation as ball.rt (GPU UNORM
+/// rounds, <=1B expected on identical linear).
+pub fn render_cpu_rgba(params: &GlassParams) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0u32;
+    while y < FRAME_HEIGHT {
+        let v = (y as f32 + 0.5) / FRAME_HEIGHT as f32;
+        let mut x = 0u32;
+        while x < FRAME_WIDTH {
+            let u = (x as f32 + 0.5) / FRAME_WIDTH as f32;
+            let linear = shade_pixel(params, u, v);
+            let mut c = 0usize;
+            while c < 3 {
+                let t = linear[c].max(0.0);
+                let mapped = (t / (1.0 + t)).powf(1.0 / 2.2);
+                out.push((saturate(mapped) * 255.0) as u8);
+                c += 1;
+            }
+            out.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// Quantification of the refraction itself (CPU):
+/// how far samples bend, how much the transmitted
+/// image differs from the direct backdrop inside the
+/// canopy, Fresnel centre vs rim, mean luminance
+/// inside vs outside.
+#[derive(Clone, Copy, Debug)]
+pub struct GlassStats {
+    pub glass_pixels: usize,
+    pub mean_offset_px: f32,
+    pub max_offset_px: f32,
+    pub mean_transmitted_diff: f32,
+    pub fresnel_center: f32,
+    pub fresnel_rim: f32,
+    pub inside_mean_lum: f32,
+    pub outside_mean_lum: f32,
+}
+
+fn luminance(c: Rgb) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+pub fn glass_stats(params: &GlassParams) -> GlassStats {
+    let mut glass_pixels = 0usize;
+    let mut offset_sum = 0.0f32;
+    let mut max_offset = 0.0f32;
+    let mut diff_sum = 0.0f32;
+    let mut inside_sum = 0.0f32;
+    let mut outside_sum = 0.0f32;
+    let mut outside_n = 0usize;
+    let mut y = 0u32;
+    while y < FRAME_HEIGHT {
+        let v = (y as f32 + 0.5) / FRAME_HEIGHT as f32;
+        let mut x = 0u32;
+        while x < FRAME_WIDTH {
+            let u = (x as f32 + 0.5) / FRAME_WIDTH as f32;
+            match canopy_normal(u, v) {
+                Some((n, _)) => {
+                    glass_pixels += 1;
+                    let tuv = refracted_uv(params, u, v, n);
+                    let dx = (tuv[0] - u) * FRAME_WIDTH as f32;
+                    let dy = (tuv[1] - v) * FRAME_HEIGHT as f32;
+                    let off = (dx * dx + dy * dy).sqrt();
+                    offset_sum += off;
+                    if off > max_offset {
+                        max_offset = off;
+                    }
+                    let direct = sample_backdrop_linear(u, v);
+                    let through =
+                        sample_backdrop_linear(tuv[0], tuv[1]);
+                    diff_sum += (luminance(through)
+                        - luminance(direct))
+                    .abs();
+                    inside_sum +=
+                        luminance(shade_pixel(params, u, v));
+                }
+                None => {
+                    outside_n += 1;
+                    outside_sum +=
+                        luminance(sample_backdrop_linear(u, v));
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let f0 = f0_from_ior(params.ior);
+    GlassStats {
+        glass_pixels,
+        mean_offset_px: offset_sum / glass_pixels as f32,
+        max_offset_px: max_offset,
+        mean_transmitted_diff: diff_sum / glass_pixels as f32,
+        fresnel_center: fresnel_schlick(1.0, [f0, f0, f0])[0],
+        fresnel_rim: fresnel_schlick(0.05, [f0, f0, f0])[0],
+        inside_mean_lum: inside_sum / glass_pixels as f32,
+        outside_mean_lum: outside_sum / outside_n as f32,
+    }
+}
+
+// ---- GLSL face (own shader, mirrors the CPU) ----
+
+/// Six std140 vec4 members (96 bytes):
+///   glass   x transmission, y ior, z roughness,
+///           w thickness
+///   tint    rgb tint, w unused
+///   light_dir / light_color rgb
+///   view_size x width, y height, zw unused
+///   canopy  cx, cy, rx, ry
+pub const UNIFORM_VEC4S: usize = 6;
+pub const UNIFORM_BYTES: usize = 96;
+
+pub const FRAGMENT_GLSL: &str = "#version 450\n\
+layout(location = 0) out vec4 out_color;\n\
+layout(binding = 1) uniform sampler2D backdrop_tex;\n\
+layout(std140, set = 0, binding = 0) uniform Trans {\n\
+    vec4 glass;\n\
+    vec4 tint;\n\
+    vec4 light_dir;\n\
+    vec4 light_color;\n\
+    vec4 view_size;\n\
+    vec4 canopy;\n\
+} trans;\n\
+const float PI_G = 3.141592653589793;\n\
+float sat(float x) { return clamp(x, 0.0, 1.0); }\n\
+vec3 safe_normalize(vec3 v) {\n\
+    float len = sqrt(dot(v, v));\n\
+    if (len <= 0.0) { return vec3(0.0, 0.0, 1.0); }\n\
+    return v / len;\n\
+}\n\
+float srgb_one(float c) {\n\
+    if (c <= 0.04045) { return c / 12.92; }\n\
+    return pow((c + 0.055) / 1.055, 2.4);\n\
+}\n\
+vec3 sample_backdrop(vec2 uv) {\n\
+    vec3 s = texture(backdrop_tex, uv).rgb;\n\
+    return vec3(srgb_one(s.x), srgb_one(s.y),\n\
+                srgb_one(s.z));\n\
+}\n\
+vec3 snell_refract(vec3 i, vec3 n, float eta) {\n\
+    float cos_i = -dot(n, i);\n\
+    float k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);\n\
+    float coeff = eta * cos_i - sqrt(max(k, 0.0));\n\
+    return eta * i + coeff * n;\n\
+}\n\
+float ggx_alpha(float roughness) {\n\
+    float r = max(sat(roughness), 0.02);\n\
+    return r * r;\n\
+}\n\
+float ggx_d(float no_h, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float d = no_h * no_h * (a2 - 1.0) + 1.0;\n\
+    return a2 / (PI_G * d * d);\n\
+}\n\
+float smith_g(float no_l, float no_v, float roughness) {\n\
+    float alpha = ggx_alpha(roughness);\n\
+    float a2 = alpha * alpha;\n\
+    float l = sat(no_l);\n\
+    float v = sat(no_v);\n\
+    float lambda_l = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - l * l) / max(l * l, 0.00000001))) * 0.5;\n\
+    float lambda_v = (-1.0 + sqrt(1.0 + a2\n\
+        * (1.0 - v * v) / max(v * v, 0.00000001))) * 0.5;\n\
+    return 1.0 / (1.0 + lambda_l + lambda_v);\n\
+}\n\
+vec3 ggx_spec(vec3 f0, float roughness,\n\
+              vec3 n, vec3 l, vec3 v) {\n\
+    float no_l = dot(n, l);\n\
+    float no_v = dot(n, v);\n\
+    if (no_l <= 0.0 || no_v <= 0.0) {\n\
+        return vec3(0.0);\n\
+    }\n\
+    vec3 h = safe_normalize(l + v);\n\
+    float no_h = sat(dot(n, h));\n\
+    float vo_h = sat(dot(v, h));\n\
+    float d = ggx_d(no_h, roughness);\n\
+    float g = smith_g(no_l, no_v, roughness);\n\
+    float m = 1.0 - sat(vo_h);\n\
+    float m2 = m * m;\n\
+    vec3 f = f0 + (vec3(1.0) - f0) * (m2 * m2 * m);\n\
+    return f * (d * g / (4.0 * no_l * no_v));\n\
+}\n\
+void main() {\n\
+    vec2 uv = vec2(gl_FragCoord.x / trans.view_size.x,\n\
+                   gl_FragCoord.y / trans.view_size.y);\n\
+    vec3 bg = sample_backdrop(uv);\n\
+    vec2 p = vec2((uv.x - trans.canopy.x) / trans.canopy.z,\n\
+                  (uv.y - trans.canopy.y) / trans.canopy.w);\n\
+    float d2 = p.x * p.x + p.y * p.y;\n\
+    vec3 linear = bg;\n\
+    if (d2 < 1.0) {\n\
+        vec3 n = safe_normalize(\n\
+            vec3(p.x, p.y, sqrt(1.0 - d2)));\n\
+        float coverage = sat((1.0 - sqrt(d2)) / 0.015);\n\
+        vec3 view = vec3(0.0, 0.0, 1.0);\n\
+        float cos_v = sat(dot(n, view));\n\
+        float ft = (trans.glass.y - 1.0)\n\
+            / (trans.glass.y + 1.0);\n\
+        float f0 = ft * ft;\n\
+        float fm = 1.0 - cos_v;\n\
+        float fm2 = fm * fm;\n\
+        float fres = f0 + (1.0 - f0) * (fm2 * fm2 * fm);\n\
+        vec3 bent = snell_refract(vec3(0.0, 0.0, -1.0), n,\n\
+                                  1.0 / trans.glass.y);\n\
+        vec2 tuv = uv + bent.xy * trans.glass.w;\n\
+        vec3 transmitted = sample_backdrop(tuv);\n\
+        vec3 r = vec3(2.0 * cos_v * n.x,\n\
+                      2.0 * cos_v * n.y,\n\
+                      2.0 * cos_v * n.z - 1.0);\n\
+        vec3 reflected = sample_backdrop(\n\
+            uv + r.xy * 0.12);\n\
+        vec3 l = safe_normalize(trans.light_dir.xyz);\n\
+        float no_l = sat(dot(n, l));\n\
+        vec3 spec = ggx_spec(vec3(f0), trans.glass.z,\n\
+                             n, l, view);\n\
+        vec3 through = transmitted * trans.tint.rgb;\n\
+        vec3 opaque = trans.tint.rgb\n\
+            * (0.35 + 0.65 * no_l);\n\
+        vec3 body = opaque * (1.0 - trans.glass.x)\n\
+            + through * trans.glass.x;\n\
+        vec3 glass = body * (1.0 - fres)\n\
+            + reflected * fres\n\
+            + spec * trans.light_color.rgb * no_l;\n\
+        linear = bg * (1.0 - coverage)\n\
+            + glass * coverage;\n\
+    }\n\
+    vec3 t = max(linear, vec3(0.0));\n\
+    vec3 mapped = pow(t / (vec3(1.0) + t),\n\
+                      vec3(1.0 / 2.2));\n\
+    out_color = vec4(clamp(mapped, vec3(0.0), vec3(1.0)),\n\
+                     1.0);\n\
+}\n";
+
+/// Pack the uniform block (std140 vec4s, little
+/// endian f32), layout asserted against lowering.
+pub fn pack_uniform(params: &GlassParams) -> Vec<u8> {
+    let vec4s: [[f32; 4]; UNIFORM_VEC4S] = [
+        [
+            params.transmission,
+            params.ior,
+            params.roughness,
+            params.thickness,
+        ],
+        [params.tint[0], params.tint[1], params.tint[2], 0.0],
+        [
+            params.light_dir[0],
+            params.light_dir[1],
+            params.light_dir[2],
+            0.0,
+        ],
+        [
+            params.light_color[0],
+            params.light_color[1],
+            params.light_color[2],
+            0.0,
+        ],
+        [FRAME_WIDTH as f32, FRAME_HEIGHT as f32, 0.0, 0.0],
+        CANOPY,
+    ];
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < UNIFORM_VEC4S {
+        let mut c = 0usize;
+        while c < 4 {
+            let bits = vec4s[i][c].to_bits();
+            out.push((bits & 0xff) as u8);
+            out.push(((bits >> 8) & 0xff) as u8);
+            out.push(((bits >> 16) & 0xff) as u8);
+            out.push(((bits >> 24) & 0xff) as u8);
+            c += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        let mut same = true;
+        let mut j = 0usize;
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn selftest() -> EeveeMaterialResult<usize> {
+    let mut passed = 0usize;
+    let car = car_glass();
+    // Car Glass stated values pinned (GLB + defaults).
+    expect(
+        car.transmission == 1.0
+            && car.ior == 1.5
+            && car.roughness == 0.05
+            && close(f0_from_ior(car.ior), 0.04, 1e-6)
+            && pack_uniform(&car).len() == UNIFORM_BYTES,
+        "car glass transmission 1 ior 1.5 roughness 0.05",
+    )?;
+    passed += 1;
+    // Snell analytic: 45deg incidence, eta 1/1.5 ->
+    // transmitted angle asin(sin45/1.5) = 28.1255deg,
+    // unit length; normal incidence unbent; exit
+    // beyond critical angle (eta 1.5, 60deg) is TIR.
+    let s = (0.5f32).sqrt();
+    let bent = refract_dir([-s, 0.0, -s], [0.0, 0.0, 1.0], 1.0 / 1.5)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let angle = (-bent[0]).asin();
+    expect(
+        close(angle, 0.4908827, 1e-5)
+            && close(dot(bent, bent), 1.0, 1e-6)
+            && refract_dir(
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0],
+                1.0 / 1.5,
+            ) == Some([0.0, 0.0, -1.0])
+            && refract_dir(
+                [0.8660254, 0.0, 0.5],
+                [0.0, 0.0, -1.0],
+                1.5,
+            )
+            .is_none(),
+        "snell 45deg bends to 28.1255deg, TIR refused",
+    )?;
+    passed += 1;
+    // Backdrop texels: exact shape, softbox strip
+    // bright, checker alternates, sampler clamp +
+    // texel-centre exactness.
+    let texels = backdrop_texels_rgba();
+    expect(
+        texels.len()
+            == (BACKDROP_WIDTH * BACKDROP_HEIGHT * 4) as usize
+            && backdrop_bytes(56, 100) == [240, 244, 248]
+            && backdrop_bytes(10, 260) != backdrop_bytes(42, 260),
+        "backdrop texels shape strip checker",
+    )?;
+    let centre = sample_backdrop_linear(
+        56.5 / BACKDROP_WIDTH as f32,
+        100.5 / BACKDROP_HEIGHT as f32,
+    );
+    expect(
+        centre[0] > 0.85
+            && sample_backdrop_linear(-1.0, 0.5)
+                == sample_backdrop_linear(0.0, 0.5)
+            && sample_backdrop_linear(2.0, 0.5)
+                == sample_backdrop_linear(1.0, 0.5),
+        "backdrop sampler centre + clamp-to-edge",
+    )?;
+    passed += 1;
+    // Refraction geometry: centre unbent, right rim
+    // bends inward (sample UV left of pixel), IOR 1
+    // never bends; Fresnel centre 0.04, rim -> 1.
+    let (n_rim, _) = canopy_normal(0.80, 0.47)
+        .unwrap_or(([0.0, 0.0, 1.0], 0.0));
+    let tuv_rim = refracted_uv(&car, 0.80, 0.47, n_rim);
+    let (n_mid, _) = canopy_normal(0.5, 0.47)
+        .unwrap_or(([0.0, 0.0, 1.0], 0.0));
+    expect(
+        refracted_uv(&car, 0.5, 0.47, n_mid) == [0.5, 0.47]
+            && tuv_rim[0] < 0.80 - 0.01
+            && refracted_uv(&car_glass_ior_one(), 0.80, 0.47, n_rim)
+                == [0.80, 0.47]
+            && canopy_normal(0.02, 0.02).is_none(),
+        "refracted uv centre straight rim inward ior1 straight",
+    )?;
+    let stats = glass_stats(&car);
+    expect(
+        close(stats.fresnel_center, 0.04, 1e-6)
+            && stats.fresnel_rim > 0.7
+            && stats.glass_pixels > 100_000
+            && stats.mean_offset_px > 5.0
+            && stats.max_offset_px > stats.mean_offset_px
+            && stats.mean_transmitted_diff > 0.005,
+        "glass stats bend + transmitted differs from direct",
+    )?;
+    passed += 1;
+    // Negative probes really differ on CPU: opaque
+    // dark canopy and IOR-1 both change the frame;
+    // outside the canopy all three are the backdrop.
+    let frame = render_cpu_rgba(&car);
+    let opaque = render_cpu_rgba(&car_glass_opaque());
+    let ior_one = render_cpu_rgba(&car_glass_ior_one());
+    expect(
+        frame.len() == (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize
+            && frame != opaque
+            && frame != ior_one
+            && opaque != ior_one
+            && shade_pixel(&car, 0.02, 0.02)
+                == sample_backdrop_linear(0.02, 0.02),
+        "transmission frame differs from opaque + ior1",
+    )?;
+    passed += 1;
+    // GLSL face carries the sampler + Snell by name
+    // (lowering/execution proof is the standalone
+    // transmission_main.rt + transmission_probe.ml).
+    expect(
+        contains(FRAGMENT_GLSL, "backdrop_tex")
+            && contains(FRAGMENT_GLSL, "snell_refract")
+            && contains(FRAGMENT_GLSL, "texture(backdrop_tex"),
+        "transmission glsl sampler + snell present",
+    )?;
+    passed += 1;
+    Ok(passed)
+}

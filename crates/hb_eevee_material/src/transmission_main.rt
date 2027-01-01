@@ -1,0 +1,722 @@
+// Standalone GPU root for transmission glass
+// (eevee branch, material line): own GLSL fragment
+// (transmission.rt, Snell screen-space refraction +
+// Fresnel + GGX, GPL code not copied) lowered by
+// hb_pc_spirv, drawn fullscreen 854x480 through
+// hb_gpu pass helpers on the SwiftShader Vulkan ICD
+// (pinned by transmission_probe.ml), backdrop
+// texture truly uploaded + sampled at binding 1,
+// readback judged pixel by pixel against the CPU
+// mirror. Three configurations: car Glass
+// (transmission 1, IOR 1.5, roughness 0.05),
+// transmission-off opaque dark tint (negative
+// probe, must differ), IOR 1 no-bend (negative
+// probe, must differ). Evidence PPMs land in
+// build/eevee-material-transmission-*.ppm, never
+// preview/ or the similarity ledger; bob traced
+// remains sole acceptance. Not part of lib.rt:
+// foreign code stays in hb_gpu::sys, hb_cli never
+// links it. Exit 0 verified, 3 blocked (no
+// ICD/device, loud, no frame), 1 error.
+
+use hb_eevee_material::glsl::{
+    compare_rgba, VERTEX_GLSL,
+};
+use hb_eevee_material::transmission::{
+    backdrop_texels_rgba, car_glass, car_glass_ior_one,
+    car_glass_opaque, glass_stats, pack_uniform,
+    render_cpu_rgba, GlassParams, BACKDROP_HEIGHT,
+    BACKDROP_WIDTH, FRAME_HEIGHT, FRAME_WIDTH,
+    FRAGMENT_GLSL, UNIFORM_BYTES, UNIFORM_VEC4S,
+};
+mod gradient_gpu;
+
+use gradient_gpu::{upload_sampled_texture, GradientTexture};
+use hb_gpu::fog_depth::{
+    buffer_write, create_color_render_pass,
+    create_fog_image, create_framebuffer,
+    create_pass_descriptor, create_pass_pipeline,
+    create_pipeline_layout, image_write, submit_pass,
+    FogImage, PassDescriptor, PassSubmit,
+};
+use hb_gpu::fog_device::{
+    bring_up_fog_device, teardown_fog_device, FogDevice,
+};
+use hb_gpu::fog_pipeline::rewrite_uniform;
+use hb_gpu::geometry::{
+    upload_host_buffer, DescriptorBufferInfo,
+    GeometryOutcome, HostBuffer,
+};
+use hb_gpu::probe::ProbeOutcome;
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+use hb_pc_spirv::validate::validate_module;
+use hb_pc_spirv::{lower_glsl_subset, ShaderStage};
+
+fn say(s: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().write_all(s.as_bytes());
+    let _ = std::io::stdout().write_all(b"\n");
+}
+
+fn fail(msg: String, code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(msg.as_bytes());
+    let _ = std::io::stderr().write_all(b"\n");
+    std::process::exit(code);
+}
+
+fn map_geometry<T>(
+    r: Result<T, GeometryOutcome>,
+) -> Result<T, ProbeOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(GeometryOutcome::Blocked(reason)) => {
+            Err(ProbeOutcome::Blocked(reason))
+        }
+        Err(GeometryOutcome::Err(reason)) => {
+            Err(ProbeOutcome::Err(reason))
+        }
+        Err(GeometryOutcome::Ok(_)) => Err(ProbeOutcome::Err(
+            String::from(
+                "eevee material transmission: geometry \
+                 outcome misuse",
+            ),
+        )),
+    }
+}
+
+fn lower(
+    source: &str,
+    stage: ShaderStage,
+    what: &str,
+) -> Vec<u32> {
+    match lower_glsl_subset(source, stage) {
+        Ok(lowered) => {
+            if let Err(e) = validate_module(&lowered.words[..]) {
+                fail(
+                    format!(
+                        "eevee material transmission: {} \
+                         SPIR-V validate failed: {}",
+                        what, e.message
+                    ),
+                    1,
+                );
+            }
+            if what == "transmission_fragment" {
+                check_uniform_layout(&lowered);
+            }
+            say(format!(
+                "spirv_{}_words={}",
+                what,
+                lowered.words.len()
+            )
+            .as_str());
+            lowered.words
+        }
+        Err(e) => fail(
+            format!(
+                "eevee material transmission: {} GLSL \
+                 lowering {}: {}",
+                what,
+                if e.blocked { "BLOCKED" } else { "failed" },
+                e.message
+            ),
+            1,
+        ),
+    }
+}
+
+/// Uniform block must be exactly the std140 layout
+/// pack_uniform writes: 1 block, set 0 binding 0,
+/// 6 vec4 members at 16-byte offsets, 96 bytes.
+fn check_uniform_layout(
+    lowered: &hb_pc_spirv::glsl_lower::LoweredGlsl,
+) {
+    if lowered.uniform_blocks.len() != 1 {
+        fail(
+            format!(
+                "eevee material transmission: expected 1 \
+                 uniform block, lowering reported {}",
+                lowered.uniform_blocks.len()
+            ),
+            1,
+        );
+    }
+    let block = &lowered.uniform_blocks[0];
+    if block.set != 0
+        || block.binding != 0
+        || block.push_constant
+        || block.size as usize != UNIFORM_BYTES
+        || block.members.len() != UNIFORM_VEC4S
+    {
+        fail(
+            format!(
+                "eevee material transmission: uniform \
+                 set/binding {}/{} push={} size {} \
+                 members {} != 0/0 uniform {} bytes / \
+                 {} members",
+                block.set,
+                block.binding,
+                block.push_constant,
+                block.size,
+                block.members.len(),
+                UNIFORM_BYTES,
+                UNIFORM_VEC4S
+            ),
+            1,
+        );
+    }
+    let mut i = 0usize;
+    while i < UNIFORM_VEC4S {
+        let member = &block.members[i];
+        if member.offset != (i as u32) * 16 || member.size != 16 {
+            fail(
+                format!(
+                    "eevee material transmission: member \
+                     {} ({}) offset {} size {} != {} / 16",
+                    i,
+                    member.name,
+                    member.offset,
+                    member.size,
+                    i * 16
+                ),
+                1,
+            );
+        }
+        i += 1;
+    }
+    say(format!(
+        "transmission_uniform_block_bytes={}",
+        block.size
+    )
+    .as_str());
+    say(format!(
+        "transmission_uniform_members={}",
+        block.members.len()
+    )
+    .as_str());
+}
+
+#[derive(Drop)]
+struct Chain {
+    color_img: FogImage,
+    descriptor: PassDescriptor,
+    layout: VkHandle,
+    vertex_module: VkHandle,
+    fragment_module: VkHandle,
+    render_pass: VkHandle,
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+}
+
+impl Chain {
+    fn new() -> Chain {
+        Chain {
+            color_img: FogImage {
+                image: 0,
+                memory: 0,
+                view: 0,
+            },
+            descriptor: PassDescriptor {
+                layout: 0,
+                pool: 0,
+                set: 0,
+            },
+            layout: 0,
+            vertex_module: 0,
+            fragment_module: 0,
+            render_pass: 0,
+            framebuffer: 0,
+            pipeline: 0,
+        }
+    }
+
+    unsafe fn destroy(&self, device: VkHandle) {
+        if self.pipeline != 0 {
+            vkDestroyPipeline(device, self.pipeline, std::ptr::null());
+        }
+        if self.framebuffer != 0 {
+            vkDestroyFramebuffer(
+                device,
+                self.framebuffer,
+                std::ptr::null(),
+            );
+        }
+        if self.render_pass != 0 {
+            vkDestroyRenderPass(
+                device,
+                self.render_pass,
+                std::ptr::null(),
+            );
+        }
+        if self.layout != 0 {
+            vkDestroyPipelineLayout(
+                device,
+                self.layout,
+                std::ptr::null(),
+            );
+        }
+        if self.fragment_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.fragment_module,
+                std::ptr::null(),
+            );
+        }
+        if self.vertex_module != 0 {
+            vkDestroyShaderModule(
+                device,
+                self.vertex_module,
+                std::ptr::null(),
+            );
+        }
+        self.descriptor.destroy(device);
+        self.color_img.destroy(device);
+    }
+}
+
+fn ppm_854(rgba: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "P6\n{} {}\n255\n",
+        FRAME_WIDTH, FRAME_HEIGHT
+    );
+    let mut out: Vec<u8> = Vec::new();
+    let hb = header.as_bytes();
+    let mut i = 0usize;
+    while i < hb.len() {
+        out.push(hb[i]);
+        i += 1;
+    }
+    let mut p = 0usize;
+    while p + 4 <= rgba.len() {
+        out.push(rgba[p]);
+        out.push(rgba[p + 1]);
+        out.push(rgba[p + 2]);
+        p += 4;
+    }
+    out
+}
+
+/// Draw one configuration (uniform already uploaded),
+/// read back, judge vs CPU mirror, write PPM.
+unsafe fn draw_and_judge(
+    dev: &FogDevice,
+    chain: &Chain,
+    readback: &HostBuffer,
+    params: &GlassParams,
+    label: &str,
+    ppm_path: &str,
+) -> Result<Vec<u8>, ProbeOutcome> {
+    let submit = PassSubmit {
+        render_pass: chain.render_pass,
+        framebuffer: chain.framebuffer,
+        pipeline: chain.pipeline,
+        layout: chain.layout,
+        set: chain.descriptor.set,
+        vertex_buffer: 0,
+        vertex_count: 3,
+        clear: [
+            1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0,
+        ],
+        clear_count: 1,
+        copy_image: chain.color_img.image,
+    };
+    let pixels = match submit_pass(
+        dev.device,
+        dev.queue,
+        dev.family,
+        &submit,
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        readback.buffer,
+        readback.memory,
+    )? {
+        Some(p) => p,
+        None => {
+            return Err(ProbeOutcome::Err(String::from(
+                "eevee material transmission: pass produced \
+                 no readback pixels (bug)",
+            )));
+        }
+    };
+    if pixels.len() != (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material transmission: readback {} \
+             bytes != {}",
+            pixels.len(),
+            FRAME_WIDTH * FRAME_HEIGHT * 4
+        )));
+    }
+    let cpu = render_cpu_rgba(params);
+    let m = compare_rgba(&pixels[..], &cpu[..]);
+    say(format!("gpu_{}_mean_err={:.4}", label, m.mean_err).as_str());
+    say(format!("gpu_{}_max_err={:.0}", label, m.max_err).as_str());
+    say(format!(
+        "gpu_{}_bad_pixels={}",
+        label, m.bad_pixels
+    )
+    .as_str());
+    say(format!("gpu_{}_pixels={}", label, m.pixels).as_str());
+    if m.mean_err > 1.0 || m.max_err > 4.0 || m.bad_pixels > 0 {
+        return Err(ProbeOutcome::Err(format!(
+            "eevee material transmission: {} readback vs \
+             CPU mirror mean {:.4}B max {:.0}B bad {}px \
+             exceeds mean<=1 max<=4 bad=0",
+            label, m.mean_err, m.max_err, m.bad_pixels
+        )));
+    }
+    let _ = std::fs::create_dir_all("build");
+    let ppm = ppm_854(&pixels[..]);
+    match std::fs::write(ppm_path, &ppm) {
+        Ok(()) => {
+            say(format!(
+                "gpu_{}_ppm_bytes={}",
+                label,
+                ppm.len()
+            )
+            .as_str());
+            say(format!("gpu_{}_ppm={}", label, ppm_path).as_str());
+        }
+        Err(_) => {
+            return Err(ProbeOutcome::Err(format!(
+                "eevee material transmission: cannot write {}",
+                ppm_path
+            )));
+        }
+    }
+    Ok(pixels)
+}
+
+unsafe fn run(
+    dev: &FogDevice,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+) -> Result<(), ProbeOutcome> {
+    let car = car_glass();
+    let uniform = map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_UNIFORM_BUFFER,
+        &pack_uniform(&car)[..],
+        "eevee material transmission uniform",
+    ))?;
+    let readback = match map_geometry(upload_host_buffer(
+        dev.device,
+        &dev.type_flags[..],
+        VK_BUFFER_USAGE_TRANSFER_DST,
+        &vec![0u8; (FRAME_WIDTH * FRAME_HEIGHT * 4) as usize][..],
+        "eevee material transmission readback",
+    )) {
+        Ok(b) => b,
+        Err(outcome) => {
+            uniform.destroy(dev.device);
+            return Err(outcome);
+        }
+    };
+    let backdrop = match upload_sampled_texture(
+        dev,
+        &backdrop_texels_rgba()[..],
+        BACKDROP_WIDTH,
+        BACKDROP_HEIGHT,
+        "eevee material transmission backdrop",
+    ) {
+        Ok(t) => t,
+        Err(outcome) => {
+            readback.destroy(dev.device);
+            uniform.destroy(dev.device);
+            return Err(outcome);
+        }
+    };
+    say("gpu_backdrop_texture_uploaded=1");
+    say(format!(
+        "gpu_backdrop_texel_bytes={}",
+        BACKDROP_WIDTH * BACKDROP_HEIGHT * 4
+    )
+    .as_str());
+    let mut chain = Chain::new();
+    let outcome = run_inner(
+        dev,
+        &mut chain,
+        &uniform,
+        &readback,
+        vertex_words,
+        fragment_words,
+        &backdrop,
+    );
+    chain.destroy(dev.device);
+    backdrop.destroy(dev.device);
+    readback.destroy(dev.device);
+    uniform.destroy(dev.device);
+    outcome
+}
+
+unsafe fn run_inner(
+    dev: &FogDevice,
+    chain: &mut Chain,
+    uniform: &HostBuffer,
+    readback: &HostBuffer,
+    vertex_words: &[u32],
+    fragment_words: &[u32],
+    backdrop: &GradientTexture,
+) -> Result<(), ProbeOutcome> {
+    chain.color_img = create_fog_image(
+        dev.device,
+        &dev.type_flags[..],
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC,
+        VK_IMAGE_ASPECT_COLOR,
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        "eevee material transmission colour out",
+    )?;
+    let buffer_info = DescriptorBufferInfo {
+        buffer: uniform.buffer,
+        offset: 0,
+        range: uniform.size,
+    };
+    let bindings = [
+        (
+            0u32,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+        (
+            1u32,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_SHADER_STAGE_FRAGMENT,
+        ),
+    ];
+    let image_info = backdrop.descriptor_info();
+    let writes = [
+        buffer_write(0, &buffer_info),
+        image_write(1, &image_info),
+    ];
+    chain.descriptor = create_pass_descriptor(
+        dev.device,
+        &bindings,
+        &writes,
+        backdrop.sampler,
+    )?;
+    chain.layout =
+        create_pipeline_layout(dev.device, chain.descriptor.layout)?;
+    chain.vertex_module = create_shader_module(
+        dev.device,
+        vertex_words,
+        "vkCreateShaderModule(eevee transmission vertex)",
+    )?;
+    chain.fragment_module = create_shader_module(
+        dev.device,
+        fragment_words,
+        "vkCreateShaderModule(eevee transmission fragment)",
+    )?;
+    chain.render_pass = create_color_render_pass(
+        dev.device,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    )?;
+    chain.framebuffer = create_framebuffer(
+        dev.device,
+        chain.render_pass,
+        &[chain.color_img.view],
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+    )?;
+    chain.pipeline = create_pass_pipeline(
+        dev.device,
+        chain.vertex_module,
+        chain.fragment_module,
+        chain.layout,
+        chain.render_pass,
+        FRAME_WIDTH,
+        FRAME_HEIGHT,
+        1,
+        false,
+        false,
+    )?;
+    say("gpu_transmission_pipeline_created=1");
+    // Car Glass: transmission 1, IOR 1.5, roughness
+    // 0.05, white tint (Khronos original).
+    let car = car_glass();
+    let car_pixels = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        &car,
+        "transmission_car",
+        "build/eevee-material-transmission-car.ppm",
+    )?;
+    let stats = glass_stats(&car);
+    say(format!(
+        "transmission_glass_pixels={}",
+        stats.glass_pixels
+    )
+    .as_str());
+    say(format!(
+        "transmission_mean_offset_px={:.4}",
+        stats.mean_offset_px
+    )
+    .as_str());
+    say(format!(
+        "transmission_max_offset_px={:.4}",
+        stats.max_offset_px
+    )
+    .as_str());
+    say(format!(
+        "transmission_mean_diff={:.6}",
+        stats.mean_transmitted_diff
+    )
+    .as_str());
+    say(format!(
+        "transmission_fresnel_center={:.6}",
+        stats.fresnel_center
+    )
+    .as_str());
+    say(format!(
+        "transmission_fresnel_rim={:.6}",
+        stats.fresnel_rim
+    )
+    .as_str());
+    say(format!(
+        "transmission_inside_mean_lum={:.6}",
+        stats.inside_mean_lum
+    )
+    .as_str());
+    say(format!(
+        "transmission_outside_mean_lum={:.6}",
+        stats.outside_mean_lum
+    )
+    .as_str());
+    // Negative probe 1: transmission off, opaque
+    // dark tint (gen.ml fast-face normalization).
+    let opaque = car_glass_opaque();
+    rewrite_uniform(
+        dev.device,
+        uniform,
+        &pack_uniform(&opaque)[..],
+    )?;
+    let opaque_pixels = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        &opaque,
+        "transmission_opaque",
+        "build/eevee-material-transmission-opaque.ppm",
+    )?;
+    if opaque_pixels == car_pixels {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material transmission: opaque readback \
+             identical to car glass (transmission not \
+             executing)",
+        )));
+    }
+    say("gpu_transmission_opaque_differs=1");
+    // Negative probe 2: IOR 1, no bending.
+    let ior_one = car_glass_ior_one();
+    rewrite_uniform(
+        dev.device,
+        uniform,
+        &pack_uniform(&ior_one)[..],
+    )?;
+    let ior_pixels = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        &ior_one,
+        "transmission_ior_one",
+        "build/eevee-material-transmission-ior-one.ppm",
+    )?;
+    if ior_pixels == car_pixels {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material transmission: IOR-1 readback \
+             identical to car glass (Snell bending not \
+             executing)",
+        )));
+    }
+    say("gpu_transmission_ior_one_differs=1");
+    // Determinism: car glass again, byte-identical.
+    rewrite_uniform(
+        dev.device,
+        uniform,
+        &pack_uniform(&car)[..],
+    )?;
+    let rerun = draw_and_judge(
+        dev,
+        chain,
+        readback,
+        &car,
+        "transmission_car_rerun",
+        "build/eevee-material-transmission-car.ppm",
+    )?;
+    if rerun != car_pixels {
+        return Err(ProbeOutcome::Err(String::from(
+            "eevee material transmission: car rerun not \
+             byte-identical (nondeterminism)",
+        )));
+    }
+    say("gpu_transmission_rerun_identical=1");
+    Ok(())
+}
+
+fn main() {
+    match hb_eevee_material::selftest() {
+        Ok(n) => {
+            say(format!("selftest hb_eevee_material: {}", n).as_str())
+        }
+        Err(e) => fail(format!("selftest FAILED: {}", e.message), 1),
+    }
+    let vertex_words = lower(VERTEX_GLSL, ShaderStage::Vertex, "vertex");
+    let fragment_words = lower(
+        FRAGMENT_GLSL,
+        ShaderStage::Fragment,
+        "transmission_fragment",
+    );
+    let dev = unsafe {
+        match bring_up_fog_device(b"humanoc-eevee-transmission\0") {
+            Ok(dev) => dev,
+            Err(ProbeOutcome::Blocked(reason)) => {
+                fail(format!("BLOCKED: {}", reason), 3)
+            }
+            Err(ProbeOutcome::Err(reason)) => {
+                fail(format!("FAILED: {}", reason), 1)
+            }
+            Err(ProbeOutcome::Ok(_)) => fail(
+                String::from(
+                    "eevee material transmission: device \
+                     bring-up outcome misuse",
+                ),
+                1,
+            ),
+        }
+    };
+    say(format!("gpu_device={}", dev.name).as_str());
+    say(format!("gpu_device_type={}", dev.device_type).as_str());
+    say(format!("gpu_api_version={}", dev.api_version).as_str());
+    say(format!("gpu_queue_family={}", dev.family).as_str());
+    let outcome = unsafe {
+        run(&dev, &vertex_words[..], &fragment_words[..])
+    };
+    unsafe { teardown_fog_device(&dev) };
+    match outcome {
+        Ok(()) => {
+            say("gpu_transmission_ok=1");
+            say(
+                "eevee material transmission: car glass \
+                 refraction sampled + readback verified vs \
+                 CPU; bob traced remains sole acceptance",
+            );
+        }
+        Err(ProbeOutcome::Blocked(reason)) => {
+            fail(format!("BLOCKED: {}", reason), 3)
+        }
+        Err(ProbeOutcome::Err(reason)) => {
+            fail(format!("FAILED: {}", reason), 1)
+        }
+        Err(ProbeOutcome::Ok(_)) => fail(
+            String::from("eevee material transmission: outcome misuse"),
+            1,
+        ),
+    }
+}

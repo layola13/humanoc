@@ -359,3 +359,87 @@ vcolor 线性中点，改为真采样渐变纹理。bob traced 仍
   vertexColorGamma 无 typed slot（上游残余）；
   planar/fog/bloom/neutral/exposure 未施加；
   welcome 无金属；真显卡未验（SwiftShader）。
+
+## Transmission 玻璃真采样/折射（car Glass，854×480 SwiftShader 真出图）
+
+攻掉 material blocked 一项：car 玻璃 transmission
+不再是登记项，改为真采样/折射执行。bob traced 仍
+唯一验收；帧只进 `build/`，不进 preview/台账。
+
+- 数据源（单一真值）：CarConcept GLB `Glass`
+  材质 `KHR_materials_transmission`
+  transmissionFactor=1、roughnessFactor=0.05、
+  metallicFactor=0；无 `KHR_materials_ior` →
+  glTF 默认 IOR 1.5（F0=0.04）；无 volume/thickness
+  扩展。base 色取 Khronos 原版未声明
+  baseColorFactor 的白；仓内 GLB 的暗 tint
+  (0.015,0.015,0.02) 是 gen.ml 为 fast 面做的
+  不透明归一化（"transmission has no fast
+  face"），不是 transmission 输入，只出现在
+  transmission-off 负向探针里。
+- `src/transmission.rt`（747 行，纯模块进 lib）：
+  单层屏幕空间折射——椭球 canopy 法线
+  （合成轮廓，场景几何/Extract 消费是合成线面，
+  不冒充）、Snell 定律折射视线（eta=1/IOR，
+  TIR 返回 None 大声拒绝）、折射方向×命名
+  thickness 标度 0.06 偏移 UV、真采样上传的
+  backdrop 纹理（512×288 公式重生成 texel：
+  展厅墙渐变/双 softbox 条/暖条/横光带/棋盘
+  地面，不搬表不读文件）；Schlick Fresnel 在
+  透射采样与反射方向采样（backdrop 作 env
+  代理，envAtlas 本体仍 blocked）之间加权；
+  roughness 0.05 GGX 高光。CPU 解析采样 =
+  Vulkan linear/clamp 镜像，逐像素对拍。
+- `src/transmission_main.rt`（722 行，standalone
+  根不进 lib）+ `transmission_probe.ml`
+  （362 行）：hb_pc_spirv lowering（fragment
+  3099 词、uniform 96B/6 vec4 layout 逐项断言）
+  + hb_gpu helper 真 pipeline，backdrop 经
+  gradient 同一 staging 上传路径泛化
+  （`upload_sampled_texture`，589824B texel）
+  绑 binding1 combined sampler，854×480
+  fullscreen draw + readback。跑法（仓根）：
+  `ocaml -I tools crates/hb_eevee_material/transmission_probe.ml`
+  产物 `build/eevee-material-transmission-{car,opaque,ior-one}.ppm`
+  （各 1229775B，不进仓）。
+
+### 量化（2027-01-01 本机 SwiftShader 软件 Vulkan 实测）
+
+- readback vs CPU 镜像逐像素（409920px/配置）：
+  car mean 0.3696B、opaque 0.3682B、ior-one
+  0.3686B、car 重跑 0.3696B，max 全 1B、bad 0；
+  重跑字节一致；opaque 与 ior-one 两负向探针
+  readback 均与 car 不同（transmission 与
+  Snell 弯折真执行）；坏 ICD BLOCKED exit 3、
+  无帧。原 gpu_probe 回归全绿（gradient 上传
+  泛化无回归）。crate selftest 58→64
+  （transmission +6）。
+- 折射量化（CPU）：canopy 135716px，采样偏移
+  mean 12.54px / max 37.58px（右缘向内弯，
+  selftest 钉住方向），透射采样与直通 backdrop
+  线性亮度差 mean 0.0509；Fresnel 中心 0.0400、
+  边缘 (cos=0.05) 0.7828；线性亮度均值 canopy
+  内 0.1348 / 外 0.1903。Snell 解析钉住：
+  45° 入射 eta=1/1.5 → 28.1255°，法线入射
+  不弯，60° 出射 TIR 拒绝。显示域独立重解析：
+  car 中心区 91.7 vs opaque 中心 40.3（透射
+  真透光，非暗 tint 冒充），softbox 条 180.3
+  vs 墙 97.4；目检暖条在 canopy 内弯折移位、
+  棋盘地面扭曲、Fresnel 边缘亮环、高光点
+  可见。
+
+### 残余（loud 登记，不假修）
+
+- **GGX refraction / thin-glass 闭包求值**仍
+  blocked：`eval_closure` 对 transmission 族
+  继续大声拒绝；本节是屏幕空间单层折射采样，
+  不是闭包求解。**体积衰减**
+  （KHR_materials_volume attenuation/thickness
+  物理厚度）、多层折射、粗糙透射模糊
+  （roughness 只进 GGX 高光，透射采样未按
+  粗糙度扩散）均未做。
+- canopy 是合成椭球轮廓而非 car 真几何；
+  thickness 0.06 是命名标度校准非物理厚度；
+  反射采样以 backdrop 为 env 代理，**envAtlas**
+  IBL 本体仍 `env_atlas_blocked`；**area 灯**
+  仍方向光校准。真显卡未验（SwiftShader）。
