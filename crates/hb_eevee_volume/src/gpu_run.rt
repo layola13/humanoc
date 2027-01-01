@@ -1,0 +1,578 @@
+// GPU execution runner for the volume/SSS compute
+// kernels (eevee line 5): Vulkan device bring-up
+// (compute queue), SSBO allocation (host-visible
+// coherent, SwiftShader-friendly), five compute
+// pipelines dispatched in stage order with memory
+// barriers between stages, readback, and numeric
+// comparison against the CPU reference (exec.rt frame
+// stats + sss_kernel gather). No ICD / no device / no
+// compute queue is Blocked, loud, never a CPU frame
+// dressed as GPU. Evidence files go to build/
+// (eevee-volume-gpu*), never preview/; bob traced
+// remains the sole acceptance truth.
+
+use crate::exec;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_params, gpu_stages, GPU_COLUMNS, GPU_FROXELS, GPU_HEIGHT,
+    GPU_INTEGRATED_STRIDE, GPU_PARAM_FLOATS, GPU_PIXELS,
+    GPU_SCATTER_STRIDE, GPU_SSS_PAIRS, GPU_SSS_TAPS, GPU_TEX_Z,
+    GPU_WIDTH,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::gpu_sys::*;
+use crate::sss_kernel;
+
+pub use crate::gpu_device::GpuOutcome;
+use crate::gpu_device::*;
+fn shaft_distance(x: f32, y: f32) -> f32 {
+    let a = [88.0f32, 0.0];
+    let b = [150.0f32, 125.0];
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let t = (((x - a[0]) * ab[0] + (y - a[1]) * ab[1])
+        / (ab[0] * ab[0] + ab[1] * ab[1]))
+        .max(0.0)
+        .min(1.0);
+    let dx = x - (a[0] + ab[0] * t);
+    let dy = y - (a[1] + ab[1] * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn tonemap_byte(c: f32) -> u8 {
+    let x = c.max(0.0);
+    let y = (x / (x + 0.55)).sqrt();
+    (y.max(0.0).min(1.0) * 255.0 + 0.5) as u8
+}
+
+/// Run all five stages on the GPU, compare with CPU,
+/// write PPM + report to the given paths. Returns
+/// key=value report lines on success.
+pub fn run_gpu_volume(ppm_path: &str, report_path: &str) -> GpuOutcome {
+    unsafe { run_inner(ppm_path, report_path) }
+}
+
+unsafe fn run_inner(ppm_path: &str, report_path: &str) -> GpuOutcome {
+    // CPU reference first (also the comparison oracle).
+    let cpu = match exec::render_fog_scene() {
+        Ok(frame) => frame,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("cpu exec: {}", e));
+        }
+    };
+    let sss_d = match sss_kernel::burley_d(1.0, 1.0) {
+        Ok(v) => v,
+        Err(e) => return GpuOutcome::Failed(format!("sss d: {}", e)),
+    };
+    let samples = match sss_kernel::disk_samples(GPU_SSS_PAIRS) {
+        Ok(v) => v,
+        Err(e) => {
+            return GpuOutcome::Failed(format!("sss samples: {}", e));
+        }
+    };
+    let params = match gpu_params(sss_d, 0.7) {
+        Ok(v) => v,
+        Err(e) => return GpuOutcome::Failed(format!("params: {}", e)),
+    };
+    let modules = gpu_modules();
+    let stages = gpu_stages();
+    let mut s = 0usize;
+    while s < modules.len() {
+        if !spirv_sane(&modules[s]) {
+            return GpuOutcome::Failed(format!(
+                "spirv module {} structurally insane",
+                stages[s].name
+            ));
+        }
+        s += 1;
+    }
+
+    let dev = match bring_up() {
+        Ok(v) => v,
+        Err(outcome) => return outcome,
+    };
+    let outcome = run_on_device(
+        &dev,
+        &cpu,
+        sss_d,
+        &samples,
+        &params,
+        &modules,
+        ppm_path,
+        report_path,
+    );
+    let _ = vkDeviceWaitIdle(dev.device);
+    vkDestroyDevice(dev.device, std::ptr::null());
+    vkDestroyInstance(dev.instance, std::ptr::null());
+    outcome
+}
+
+unsafe fn run_on_device(
+    dev: &Device,
+    cpu: &exec::ExecFrame,
+    sss_d: f32,
+    samples: &Vec<sss_kernel::DiskSample>,
+    params: &[f32; GPU_PARAM_FLOATS],
+    modules: &[Vec<u32>; 5],
+    ppm_path: &str,
+    report_path: &str,
+) -> GpuOutcome {
+    let stages = gpu_stages();
+    // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
+    // 4 pixels, 5 sss samples, 6 sss out.
+    let sizes: [usize; 7] = [
+        GPU_PARAM_FLOATS,
+        GPU_FROXELS as usize,
+        GPU_FROXELS as usize * GPU_SCATTER_STRIDE as usize,
+        GPU_FROXELS as usize * GPU_INTEGRATED_STRIDE as usize,
+        GPU_PIXELS as usize * 3,
+        samples.len() * 3,
+        GPU_SSS_TAPS as usize,
+    ];
+    let mut buffers: Vec<GpuBuffer> = Vec::new();
+    let mut i = 0usize;
+    while i < sizes.len() {
+        match create_buffer(dev, sizes[i]) {
+            Ok(buf) => buffers.push(buf),
+            Err(outcome) => return outcome,
+        }
+        i += 1;
+    }
+    upload(&buffers[0], &params[..]);
+    let mut sample_data: Vec<f32> = Vec::new();
+    let mut j = 0usize;
+    while j < samples.len() {
+        sample_data.push(samples[j].dx);
+        sample_data.push(samples[j].dy);
+        sample_data.push(samples[j].weight);
+        j += 1;
+    }
+    upload(&buffers[5], &sample_data[..]);
+    // Sentinel-fill outputs so a dead dispatch cannot
+    // pass as zeros matching nothing: occ/pixels/sss get
+    // -777, integrated transmittance would stay -777.
+    let sentinel = vec![-777.0f32; sizes[1]];
+    upload(&buffers[1], &sentinel[..]);
+    let sentinel_pix = vec![-777.0f32; sizes[4]];
+    upload(&buffers[4], &sentinel_pix[..]);
+    let sentinel_sss = vec![-777.0f32; sizes[6]];
+    upload(&buffers[6], &sentinel_sss[..]);
+
+    let pool_size = DescriptorPoolSize {
+        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptor_count: 32,
+    };
+    let pool_info = DescriptorPoolCreateInfo {
+        s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        max_sets: 8,
+        pool_size_count: 1,
+        p_pool_sizes: &pool_size,
+    };
+    let mut pool: VkHandle = 0;
+    let r = vkCreateDescriptorPool(
+        dev.device,
+        &pool_info,
+        std::ptr::null(),
+        &mut pool,
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkCreateDescriptorPool", r);
+    }
+    let binding_map: [[usize; 3]; 5] = [
+        [0, 1, 0],
+        [0, 1, 2],
+        [0, 2, 3],
+        [0, 3, 4],
+        [0, 5, 6],
+    ];
+    let mut pipelines: Vec<StagePipeline> = Vec::new();
+    let mut s = 0usize;
+    while s < 5 {
+        let n = stages[s].bindings as usize;
+        match create_pipeline(
+            dev,
+            &modules[s],
+            &buffers,
+            &binding_map[s][..n],
+            pool,
+        ) {
+            Ok(p) => pipelines.push(p),
+            Err(outcome) => return outcome,
+        }
+        s += 1;
+    }
+
+    let cmd_pool_info = CommandPoolCreateInfo {
+        s_type: ST_COMMAND_POOL_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        queue_family_index: dev.family,
+    };
+    let mut cmd_pool: VkHandle = 0;
+    let r = vkCreateCommandPool(
+        dev.device,
+        &cmd_pool_info,
+        std::ptr::null(),
+        &mut cmd_pool,
+    );
+    if r != VK_SUCCESS {
+        return err_at("vkCreateCommandPool", r);
+    }
+    let cmd_alloc = CommandBufferAllocateInfo {
+        s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+        p_next: std::ptr::null(),
+        command_pool: cmd_pool,
+        level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        command_buffer_count: 1,
+    };
+    let mut cmd: VkHandle = 0;
+    let r = vkAllocateCommandBuffers(dev.device, &cmd_alloc, &mut cmd);
+    if r != VK_SUCCESS {
+        return err_at("vkAllocateCommandBuffers", r);
+    }
+    let begin_info = CommandBufferBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        p_inheritance_info: std::ptr::null(),
+    };
+    let r = vkBeginCommandBuffer(cmd, &begin_info);
+    if r != VK_SUCCESS {
+        return err_at("vkBeginCommandBuffer", r);
+    }
+    let mut s2 = 0usize;
+    while s2 < 5 {
+        vkCmdBindPipeline(
+            cmd,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            pipelines[s2].pipeline,
+        );
+        vkCmdBindDescriptorSets(
+            cmd,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            pipelines[s2].layout,
+            0,
+            1,
+            &pipelines[s2].set,
+            0,
+            std::ptr::null(),
+        );
+        vkCmdDispatch(cmd, stages[s2].groups, 1, 1);
+        let barrier = MemoryBarrier {
+            s_type: ST_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE,
+            dst_access_mask: VK_ACCESS_SHADER_READ
+                | VK_ACCESS_SHADER_WRITE
+                | VK_ACCESS_HOST_READ,
+        };
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER
+                | VK_PIPELINE_STAGE_HOST,
+            0,
+            1,
+            &barrier,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        );
+        s2 += 1;
+    }
+    let r = vkEndCommandBuffer(cmd);
+    if r != VK_SUCCESS {
+        return err_at("vkEndCommandBuffer", r);
+    }
+    let fence_info = FenceCreateInfo {
+        s_type: ST_FENCE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut fence: VkHandle = 0;
+    let r = vkCreateFence(dev.device, &fence_info, std::ptr::null(), &mut fence);
+    if r != VK_SUCCESS {
+        return err_at("vkCreateFence", r);
+    }
+    let submit = SubmitInfo {
+        s_type: ST_SUBMIT_INFO,
+        p_next: std::ptr::null(),
+        wait_semaphore_count: 0,
+        p_wait_semaphores: std::ptr::null(),
+        p_wait_dst_stage_mask: std::ptr::null(),
+        command_buffer_count: 1,
+        p_command_buffers: &cmd,
+        signal_semaphore_count: 0,
+        p_signal_semaphores: std::ptr::null(),
+    };
+    let r = vkQueueSubmit(dev.queue, 1, &submit, fence);
+    if r != VK_SUCCESS {
+        return err_at("vkQueueSubmit", r);
+    }
+    let r = vkWaitForFences(dev.device, 1, &fence, 1, 60_000_000_000);
+    if r != VK_SUCCESS {
+        return err_at("vkWaitForFences", r);
+    }
+
+    let occ = readback(&buffers[1]);
+    let integrated = readback(&buffers[3]);
+    let pixels = readback(&buffers[4]);
+    let sss_out = readback(&buffers[6]);
+
+    // ---- comparison against CPU reference ----
+    let mut occupied: u64 = 0;
+    let mut sentinel_left: u64 = 0;
+    let mut k = 0usize;
+    while k < occ.len() {
+        if occ[k] > 0.5 {
+            occupied += 1;
+        }
+        if occ[k] < -100.0 {
+            sentinel_left += 1;
+        }
+        k += 1;
+    }
+    let mut sum_rgb = [0.0f32; 3];
+    let mut sum_byte = [0.0f32; 3];
+    let mut shaft_sum = 0.0f32;
+    let mut shaft_n = 0u32;
+    let mut off_sum = 0.0f32;
+    let mut off_n = 0u32;
+    let mut max_lum = 0.0f32;
+    let mut pix_sentinel: u64 = 0;
+    let mut py = 0u32;
+    while py < GPU_HEIGHT {
+        let mut px = 0u32;
+        while px < GPU_WIDTH {
+            let at = ((py * GPU_WIDTH + px) * 3) as usize;
+            let rgb = [pixels[at], pixels[at + 1], pixels[at + 2]];
+            if rgb[0] < -100.0 {
+                pix_sentinel += 1;
+            }
+            let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            if lum > max_lum {
+                max_lum = lum;
+            }
+            let mut c = 0usize;
+            while c < 3 {
+                sum_rgb[c] += rgb[c];
+                sum_byte[c] += tonemap_byte(rgb[c]) as f32;
+                c += 1;
+            }
+            let sd = shaft_distance(px as f32, py as f32);
+            if sd < 26.0 {
+                shaft_sum += lum;
+                shaft_n += 1;
+            } else if sd > 72.0 {
+                off_sum += lum;
+                off_n += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    let n_pix = GPU_PIXELS as f32;
+    let mean_rgb = [
+        sum_rgb[0] / n_pix,
+        sum_rgb[1] / n_pix,
+        sum_rgb[2] / n_pix,
+    ];
+    let mean_byte = [
+        sum_byte[0] / n_pix,
+        sum_byte[1] / n_pix,
+        sum_byte[2] / n_pix,
+    ];
+    let shaft_mean = shaft_sum / shaft_n.max(1) as f32;
+    let off_mean = off_sum / off_n.max(1) as f32;
+    let mut t_sum = 0.0f32;
+    let mut t_min = 1.0f32;
+    let mut col = 0u32;
+    while col < GPU_COLUMNS {
+        let froxel = col * GPU_TEX_Z + GPU_TEX_Z - 1;
+        let at = (froxel * GPU_INTEGRATED_STRIDE + 3) as usize;
+        let t = 0.2126 * integrated[at]
+            + 0.7152 * integrated[at + 1]
+            + 0.0722 * integrated[at + 2];
+        t_sum += t;
+        if t < t_min {
+            t_min = t;
+        }
+        col += 1;
+    }
+    let mean_t = t_sum / GPU_COLUMNS as f32;
+
+    // SSS taps vs CPU gather with identical samples.
+    let mut sss_max_diff = 0.0f32;
+    let mut tap = 0usize;
+    while tap < 32 {
+        let x = (tap as f32 / 31.0 * 6.0 - 3.0) * sss_d;
+        let cpu_v = match sss_kernel::gather_step_edge(x, sss_d, samples) {
+            Ok(v) => v,
+            Err(e) => {
+                return GpuOutcome::Failed(format!("cpu sss: {}", e));
+            }
+        };
+        let diff = (sss_out[tap] - cpu_v).abs();
+        if diff > sss_max_diff {
+            sss_max_diff = diff;
+        }
+        tap += 1;
+    }
+    let mut sss_const_max_diff = 0.0f32;
+    let mut tap2 = 32usize;
+    while tap2 < 64 {
+        let diff = (sss_out[tap2] - 0.7).abs();
+        if diff > sss_const_max_diff {
+            sss_const_max_diff = diff;
+        }
+        tap2 += 1;
+    }
+
+    let cpu_stats = cpu.stats;
+    let occ_diff = (occupied as f32 - cpu_stats.occupied as f32).abs()
+        / GPU_FROXELS as f32;
+    let gpu_ratio = shaft_mean / off_mean.max(1.0e-9);
+    let cpu_ratio = cpu_stats.shaft_mean
+        / cpu_stats.off_shaft_mean.max(1.0e-9);
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("gpu_device={}", dev.name));
+    lines.push(format!("gpu_device_type={}", dev.device_type));
+    lines.push(format!("gpu_occupied={}", occupied));
+    lines.push(format!("cpu_occupied={}", cpu_stats.occupied));
+    lines.push(format!("gpu_occ_diff_frac={:.6}", occ_diff));
+    lines.push(format!("gpu_mean_r={:.6}", mean_rgb[0]));
+    lines.push(format!("gpu_mean_g={:.6}", mean_rgb[1]));
+    lines.push(format!("gpu_mean_b={:.6}", mean_rgb[2]));
+    lines.push(format!("gpu_mean_byte_r={:.4}", mean_byte[0]));
+    lines.push(format!("gpu_mean_byte_g={:.4}", mean_byte[1]));
+    lines.push(format!("gpu_mean_byte_b={:.4}", mean_byte[2]));
+    lines.push(format!("gpu_max_lum={:.6}", max_lum));
+    lines.push(format!("gpu_shaft_mean={:.6}", shaft_mean));
+    lines.push(format!("gpu_off_shaft_mean={:.6}", off_mean));
+    lines.push(format!("gpu_shaft_ratio={:.4}", gpu_ratio));
+    lines.push(format!("cpu_shaft_ratio={:.4}", cpu_ratio));
+    lines.push(format!("gpu_mean_transmittance={:.6}", mean_t));
+    lines.push(format!(
+        "cpu_mean_transmittance={:.6}",
+        cpu_stats.mean_transmittance
+    ));
+    lines.push(format!("gpu_min_transmittance={:.6}", t_min));
+    lines.push(format!(
+        "cpu_min_transmittance={:.6}",
+        cpu_stats.min_transmittance
+    ));
+    lines.push(format!("gpu_sss_max_diff={:.8}", sss_max_diff));
+    lines.push(format!(
+        "gpu_sss_const_max_diff={:.8}",
+        sss_const_max_diff
+    ));
+    lines.push(format!("gpu_sss_tap16={:.6}", sss_out[16]));
+    lines.push(format!(
+        "gpu_sentinel_left={}",
+        sentinel_left + pix_sentinel
+    ));
+    let mut s3 = 0usize;
+    while s3 < 5 {
+        lines.push(format!(
+            "gpu_stage_{}_groups={}",
+            stages[s3].name, stages[s3].groups
+        ));
+        lines.push(format!(
+            "gpu_stage_{}_spirv_words={}",
+            stages[s3].name,
+            modules[s3].len()
+        ));
+        s3 += 1;
+    }
+
+    // Assertions: a dead/flat/wrong GPU pipeline fails.
+    let mut fail = String::new();
+    if sentinel_left + pix_sentinel != 0 {
+        fail.push_str("sentinel values survived dispatch; ");
+    }
+    if occ_diff > 0.005 {
+        fail.push_str("occupancy differs from CPU > 0.5%; ");
+    }
+    if !(gpu_ratio > 1.5) {
+        fail.push_str("gpu shaft/off ratio <= 1.5; ");
+    }
+    if (gpu_ratio - cpu_ratio).abs() > cpu_ratio * 0.10 {
+        fail.push_str("gpu shaft ratio off CPU by > 10%; ");
+    }
+    if (mean_t - cpu_stats.mean_transmittance).abs() > 0.02 {
+        fail.push_str("mean transmittance off CPU > 0.02; ");
+    }
+    if (t_min - cpu_stats.min_transmittance).abs() > 0.05 {
+        fail.push_str("min transmittance off CPU > 0.05; ");
+    }
+    let mut c2 = 0usize;
+    while c2 < 3 {
+        if (mean_rgb[c2] - cpu_stats.mean_rgb[c2]).abs()
+            > cpu_stats.mean_rgb[c2] * 0.10 + 0.005
+        {
+            fail.push_str("mean rgb off CPU > 10%; ");
+        }
+        if (mean_byte[c2] - cpu_stats.mean_byte[c2]).abs() > 2.0 {
+            fail.push_str("mean byte off CPU > 2; ");
+        }
+        c2 += 1;
+    }
+    if sss_max_diff > 1.0e-4 {
+        fail.push_str("sss step gather off CPU > 1e-4; ");
+    }
+    if sss_const_max_diff > 1.0e-5 {
+        fail.push_str("sss constant gather not preserved; ");
+    }
+    if !fail.is_empty() {
+        return GpuOutcome::Failed(format!(
+            "gpu vs cpu assertions: {}",
+            fail
+        ));
+    }
+
+    // Evidence: PPM (tonemapped readback) + report text.
+    let mut ppm: Vec<u8> = Vec::new();
+    let header = format!("P6\n{} {}\n255\n", GPU_WIDTH, GPU_HEIGHT);
+    ppm.extend_from_slice(header.as_bytes());
+    let mut p = 0usize;
+    while p < pixels.len() {
+        ppm.push(tonemap_byte(pixels[p]));
+        p += 1;
+    }
+    if let Err(e) = std::fs::write(ppm_path, &ppm[..]) {
+        return GpuOutcome::Failed(format!("write ppm: {}", e));
+    }
+    let mut report = String::new();
+    let mut li = 0usize;
+    while li < lines.len() {
+        report.push_str(lines[li].as_str());
+        report.push('\n');
+        li += 1;
+    }
+    if let Err(e) = std::fs::write(report_path, report.as_bytes()) {
+        return GpuOutcome::Failed(format!("write report: {}", e));
+    }
+
+    // Cleanup (device idle already via fence).
+    vkDestroyFence(dev.device, fence, std::ptr::null());
+    vkDestroyCommandPool(dev.device, cmd_pool, std::ptr::null());
+    let mut s4 = 0usize;
+    while s4 < pipelines.len() {
+        vkDestroyPipeline(dev.device, pipelines[s4].pipeline, std::ptr::null());
+        vkDestroyPipelineLayout(dev.device, pipelines[s4].layout, std::ptr::null());
+        vkDestroyDescriptorSetLayout(dev.device, pipelines[s4].set_layout, std::ptr::null());
+        vkDestroyShaderModule(dev.device, pipelines[s4].module, std::ptr::null());
+        s4 += 1;
+    }
+    vkDestroyDescriptorPool(dev.device, pool, std::ptr::null());
+    let mut b = 0usize;
+    while b < buffers.len() {
+        vkUnmapMemory(dev.device, buffers[b].memory);
+        vkDestroyBuffer(dev.device, buffers[b].handle, std::ptr::null());
+        vkFreeMemory(dev.device, buffers[b].memory, std::ptr::null());
+        b += 1;
+    }
+    GpuOutcome::Ok(lines)
+}

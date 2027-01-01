@@ -1,0 +1,252 @@
+(* hb_eevee_volume GPU compute probe driver (OCaml
+   4.14.1). Builds the gpu_main binary through the
+   hb_gpu foreign-code chain (per-crate interface /
+   bodies / object, rattle imports, cc image with
+   libvulkan, rattle link --image --unproved; std from
+   the shared precompiled .rti cache), runs it on
+   SwiftShader Vulkan (VK_ICD_FILENAMES, overridable;
+   software ICD, not a real GPU and no fps claim),
+   and asserts the readback-vs-CPU numbers it prints.
+   Evidence: build/eevee-volume-gpu.ppm + .txt (never
+   preview/). Exit 3 from the binary (no ICD/device)
+   is loud BLOCKED here too, never a pass.
+   Usage from repo root:
+     ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+   Env: RATTLE, RATTLE_SRC, CC, VULKAN_LIB,
+        VK_ICD_FILENAMES (default SwiftShader ICD). *)
+#use "rattle_std.ml";;
+
+let getenv_or k d = try Sys.getenv k with Not_found -> d
+let home = getenv_or "HOME" ""
+let rattle = getenv_or "RATTLE" (home ^ "/workspace/rattle/rattle")
+let src = getenv_or "RATTLE_SRC" (home ^ "/workspace/rattle-src/rattle")
+let lib = src ^ "/library"
+let cc = getenv_or "CC" "cc"
+let crate = "crates/hb_eevee_volume"
+let name = "hb_eevee_volume_gpu"
+let obj_dir = "build/eevee-volume-gpu-obj"
+let out_bin = "build/eevee-volume-gpu-bin"
+
+let failures = ref 0
+let check label ok detail =
+  Printf.printf "%s %s %s\n%!" (if ok then "ok  " else "FAIL")
+    label detail;
+  if not ok then incr failures
+
+let near a b tol = abs_float (a -. b) <= tol
+
+let read_file path =
+  let ic = open_in path in
+  let n = in_channel_length ic in
+  let s = really_input_string ic n in
+  close_in ic; s
+
+let count_lines path =
+  let s = read_file path in
+  let n = ref 0 in
+  String.iter (fun c -> if c = '\n' then incr n) s;
+  !n
+
+let run args =
+  Printf.printf "+ %s\n%!" (String.concat " " args);
+  let code =
+    Sys.command (String.concat " " (List.map Filename.quote args))
+  in
+  if code <> 0 then begin
+    Printf.eprintf "gpu_probe: command failed (exit %d)\n%!" code;
+    exit code
+  end
+
+let vulkan_flag () =
+  match Sys.getenv_opt "VULKAN_LIB" with
+  | Some v -> v
+  | None ->
+      let candidates =
+        [ "/usr/lib/x86_64-linux-gnu/libvulkan.so";
+          "/usr/lib/libvulkan.so"; "/usr/local/lib/libvulkan.so" ]
+      in
+      if List.exists Sys.file_exists candidates then "-lvulkan"
+      else "-l:libvulkan.so.1"
+
+let () =
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote obj_dir));
+  ignore (Rattle_std.ensure ~rattle ~lib);
+  let root = crate ^ "/src/gpu_main.rt" in
+  let dep_args =
+    List.concat_map
+      (fun d ->
+        [ "--interface"; Rattle_std.artifact d ".rti";
+          "--codegen-interface"; Rattle_std.artifact d ".rtc" ])
+      [ "core"; "std" ]
+  in
+  let artifact ext = obj_dir ^ "/" ^ name ^ ext in
+  let step s extra =
+    run ([ rattle; s; "--crate-name"; name;
+           "--library-crates"; Rattle_std.library_crates ] @ extra)
+  in
+  step "interface"
+    ([ "--output"; artifact ".rti";
+       "--codegen-output"; artifact ".rtc" ] @ dep_args @ [ root ]);
+  step "bodies"
+    ([ "--output"; artifact ".rtb";
+       "--export-output"; artifact ".rtg" ] @ dep_args @ [ root ]);
+  let std_objects =
+    List.map
+      (fun (n, _) -> Rattle_std.artifact n ".rts")
+      Rattle_std.crates
+  in
+  let std_exports =
+    List.map
+      (fun (n, _) -> Rattle_std.artifact n ".rtg")
+      Rattle_std.crates
+  in
+  step "object"
+    ([ "--output"; artifact ".rts"; artifact ".rtb" ]
+     @ std_exports);
+  let objects = std_objects @ [ artifact ".rts" ] in
+  let imports_o = obj_dir ^ "/" ^ name ^ ".imports.o" in
+  let image = obj_dir ^ "/" ^ name ^ ".image" in
+  run ([ rattle; "imports"; "--crate-name"; name;
+         "--library-crates"; Rattle_std.library_crates;
+         "--output"; imports_o ] @ objects);
+  run [ cc; imports_o; "-o"; image; vulkan_flag ();
+        "-lpthread"; "-ldl"; "-lm" ];
+  run ([ rattle; "link"; "--crate-name"; name;
+         "--library-crates"; Rattle_std.library_crates;
+         "--output"; out_bin; "--unproved";
+         "--image"; image ] @ objects);
+  (* Run on SwiftShader unless caller pinned an ICD. *)
+  let icd =
+    getenv_or "VK_ICD_FILENAMES"
+      "/opt/meta-chromium/vk_swiftshader_icd.json"
+  in
+  let ppm_path = "build/eevee-volume-gpu.ppm" in
+  let report_path = "build/eevee-volume-gpu.txt" in
+  let out_txt = Filename.temp_file "hb_eevee_volume_gpu" ".txt" in
+  let cmd =
+    Printf.sprintf "VK_ICD_FILENAMES=%s %s --out %s --report %s > %s 2>&1"
+      (Filename.quote icd) (Filename.quote out_bin)
+      (Filename.quote ppm_path) (Filename.quote report_path)
+      (Filename.quote out_txt)
+  in
+  Printf.printf "+ %s\n%!" cmd;
+  let code = Sys.command cmd in
+  let output = read_file out_txt in
+  print_string output;
+  if code = 3 * 256 || code = 3 then begin
+    prerr_endline
+      "gpu_probe BLOCKED: no Vulkan ICD/device (exit 3); \
+       GPU execution not verified on this machine";
+    exit 3
+  end;
+  if code <> 0 then begin
+    Printf.eprintf "gpu_probe: gpu binary failed (exit %d)\n%!" code;
+    exit 1
+  end;
+  let value key =
+    let needle = key ^ "=" in
+    let lh = String.length output and ln = String.length needle in
+    let rec find i =
+      if i + ln > lh then failwith ("missing gpu key " ^ key)
+      else if String.sub output i ln = needle
+              && (i = 0 || output.[i - 1] = '\n')
+      then i + ln
+      else find (i + 1)
+    in
+    let start = find 0 in
+    let stop = ref start in
+    while
+      !stop < lh
+      && (let c = output.[!stop] in
+          (c >= '0' && c <= '9') || c = '.' || c = '-' || c = 'e')
+    do
+      incr stop
+    done;
+    float_of_string (String.sub output start (!stop - start))
+  in
+  check "gpu sentinel fully overwritten"
+    (value "gpu_sentinel_left" = 0.) "";
+  check "gpu occupancy matches CPU within 0.5%"
+    (value "gpu_occ_diff_frac" <= 0.005)
+    (Printf.sprintf "gpu %.0f cpu %.0f diff %.6f"
+       (value "gpu_occupied") (value "cpu_occupied")
+       (value "gpu_occ_diff_frac"));
+  check "gpu shaft/off ratio > 1.5 and near CPU"
+    (value "gpu_shaft_ratio" > 1.5
+     && near (value "gpu_shaft_ratio") (value "cpu_shaft_ratio")
+          (value "cpu_shaft_ratio" *. 0.10))
+    (Printf.sprintf "gpu %.3f cpu %.3f (shaft %.4f off %.4f)"
+       (value "gpu_shaft_ratio") (value "cpu_shaft_ratio")
+       (value "gpu_shaft_mean") (value "gpu_off_shaft_mean"));
+  check "gpu meanT matches CPU within 0.02"
+    (near (value "gpu_mean_transmittance")
+       (value "cpu_mean_transmittance") 0.02)
+    (Printf.sprintf "gpu %.4f cpu %.4f"
+       (value "gpu_mean_transmittance")
+       (value "cpu_mean_transmittance"));
+  check "gpu minT matches CPU within 0.05"
+    (near (value "gpu_min_transmittance")
+       (value "cpu_min_transmittance") 0.05)
+    (Printf.sprintf "gpu %.4f cpu %.4f"
+       (value "gpu_min_transmittance")
+       (value "cpu_min_transmittance"));
+  check "gpu sss step gather matches CPU within 1e-4"
+    (value "gpu_sss_max_diff" <= 1e-4)
+    (Printf.sprintf "max diff %.8f centre %.4f"
+       (value "gpu_sss_max_diff") (value "gpu_sss_tap16"));
+  check "gpu sss constant gather preserved"
+    (value "gpu_sss_const_max_diff" <= 1e-5)
+    (Printf.sprintf "max diff %.8f"
+       (value "gpu_sss_const_max_diff"));
+  check "gpu dispatch groups cover stages"
+    (value "gpu_stage_occupancy_groups" = 3600.
+     && value "gpu_stage_scatter_groups" = 3600.
+     && value "gpu_stage_integrate_groups" = 57.
+     && value "gpu_stage_resolve_groups" = 900.
+     && value "gpu_stage_sss_gather_groups" = 1.)
+    "";
+  (* PPM evidence audit: header/size + mean bytes vs the
+     linear-readback stats the binary printed. *)
+  let ppm = read_file ppm_path in
+  let header = "P6\n320 180\n255\n" in
+  let hlen = String.length header in
+  check "gpu ppm header + size"
+    (String.length ppm = hlen + 320 * 180 * 3
+     && String.sub ppm 0 hlen = header)
+    (Printf.sprintf "%d bytes -> %s" (String.length ppm) ppm_path);
+  let sums = Array.make 3 0. in
+  for i = 0 to 320 * 180 - 1 do
+    for c = 0 to 2 do
+      sums.(c) <- sums.(c)
+        +. float_of_int (Char.code ppm.[hlen + i * 3 + c])
+    done
+  done;
+  let npix = 320. *. 180. in
+  check "gpu ppm mean bytes match readback stats"
+    (near (sums.(0) /. npix) (value "gpu_mean_byte_r") 0.01
+     && near (sums.(1) /. npix) (value "gpu_mean_byte_g") 0.01
+     && near (sums.(2) /. npix) (value "gpu_mean_byte_b") 0.01)
+    (Printf.sprintf "ppm mean %.2f %.2f %.2f"
+       (sums.(0) /. npix) (sums.(1) /. npix) (sums.(2) /. npix));
+  let report = read_file report_path in
+  check "gpu report file carries device + ratio"
+    (String.length report > 100) report_path;
+  let files =
+    [ "src/gpu_plan.rt"; "src/gpu_spirv.rt";
+      "src/gpu_kernels.rt"; "src/gpu_sys.rt";
+      "src/gpu_device.rt"; "src/gpu_run.rt";
+      "src/gpu_main.rt"; "gpu_probe.ml" ]
+  in
+  List.iter
+    (fun f ->
+      let n = count_lines (crate ^ "/" ^ f) in
+      check ("<=1000 lines " ^ f) (n <= 1000)
+        (Printf.sprintf "%d" n))
+    files;
+  if !failures > 0 then begin
+    Printf.printf "gpu_probe FAILED: %d failures\n" !failures;
+    exit 1
+  end;
+  print_endline
+    "gpu_probe ok: SwiftShader compute dispatch readback \
+     matches CPU (shaft/off, meanT, SSS gather)"

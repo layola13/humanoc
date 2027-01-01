@@ -1,0 +1,645 @@
+// The five volume/SSS compute kernels, emitted through
+// gpu_spirv.rt's scalar DSL. Each function is the exact
+// counterpart of the GLSL body in gpu_plan.rt (same
+// formulas/constants as exec.rt / sss_kernel.rt CPU
+// reference); vec3 values are three scalar lanes.
+// Bindings: 0 = params always; see gpu_plan stage table.
+
+use crate::gpu_plan::{
+    GPU_COLUMNS, GPU_FROXELS, GPU_HEIGHT, GPU_PIXELS, GPU_SSS_TAPS,
+    GPU_TEX_X, GPU_TEX_Y, GPU_TEX_Z, GPU_WIDTH,
+};
+use crate::gpu_spirv::{ComputeModule, Id};
+
+type V3 = [Id; 3];
+
+fn v3_const(m: &mut ComputeModule, v: [f32; 3]) -> V3 {
+    [m.fconst(v[0]), m.fconst(v[1]), m.fconst(v[2])]
+}
+
+fn v3_add(m: &mut ComputeModule, a: V3, b: V3) -> V3 {
+    [m.fadd(a[0], b[0]), m.fadd(a[1], b[1]), m.fadd(a[2], b[2])]
+}
+
+fn v3_sub(m: &mut ComputeModule, a: V3, b: V3) -> V3 {
+    [m.fsub(a[0], b[0]), m.fsub(a[1], b[1]), m.fsub(a[2], b[2])]
+}
+
+fn v3_mul(m: &mut ComputeModule, a: V3, b: V3) -> V3 {
+    [m.fmul(a[0], b[0]), m.fmul(a[1], b[1]), m.fmul(a[2], b[2])]
+}
+
+fn v3_scale(m: &mut ComputeModule, a: V3, s: Id) -> V3 {
+    [m.fmul(a[0], s), m.fmul(a[1], s), m.fmul(a[2], s)]
+}
+
+fn v3_dot(m: &mut ComputeModule, a: V3, b: V3) -> Id {
+    let x = m.fmul(a[0], b[0]);
+    let y = m.fmul(a[1], b[1]);
+    let z = m.fmul(a[2], b[2]);
+    let xy = m.fadd(x, y);
+    m.fadd(xy, z)
+}
+
+fn v3_length(m: &mut ComputeModule, a: V3) -> Id {
+    let d = v3_dot(m, a, a);
+    m.fsqrt(d)
+}
+
+/// (cx, cy, z) from flat froxel gid, layout
+/// ((cy * TEX_X + cx) * TEX_Z + z) as CPU integrated[].
+fn froxel_coords(m: &mut ComputeModule, gid: Id) -> [Id; 3] {
+    let tz = m.uconst(GPU_TEX_Z);
+    let tx = m.uconst(GPU_TEX_X);
+    let z = m.umod(gid, tz);
+    let col = m.udiv(gid, tz);
+    let cx = m.umod(col, tx);
+    let cy = m.udiv(col, tx);
+    [cx, cy, z]
+}
+
+/// view_z_at(t) = (exp2(t / dist) - near) / far, params
+/// 0/1/2. Returns negative view Z.
+fn view_z_at(m: &mut ComputeModule, t: Id) -> Id {
+    let dist = m.param(2);
+    let near = m.param(0);
+    let far = m.param(1);
+    let q = m.fdiv(t, dist);
+    let e = m.fexp2(q);
+    let num = m.fsub(e, near);
+    m.fdiv(num, far)
+}
+
+fn slice_t(m: &mut ComputeModule, z: Id, half: bool) -> Id {
+    let zf = m.u_to_f(z);
+    let num = if half {
+        let h = m.fconst(0.5);
+        m.fadd(zf, h)
+    } else {
+        zf
+    };
+    let den = m.fconst(GPU_TEX_Z as f32);
+    m.fdiv(num, den)
+}
+
+/// Froxel-centre ray direction d (d.z = -1) + slice-centre
+/// depth (positive) + centre position.
+fn froxel_ray(m: &mut ComputeModule, cx: Id, cy: Id, z: Id) -> (V3, Id, V3) {
+    let half = m.fconst(0.5);
+    let two = m.fconst(2.0);
+    let one = m.fconst(1.0);
+    let cxf = m.u_to_f(cx);
+    let cyf = m.u_to_f(cy);
+    let tx = m.fconst(GPU_TEX_X as f32);
+    let ty = m.fconst(GPU_TEX_Y as f32);
+    let tan_x = m.param(3);
+    let tan_y = m.param(4);
+    let nx0 = m.fadd(cxf, half);
+    let nx1 = m.fdiv(nx0, tx);
+    let nx2 = m.fmul(nx1, two);
+    let ndc_x = m.fsub(nx2, one);
+    let ny0 = m.fadd(cyf, half);
+    let ny1 = m.fdiv(ny0, ty);
+    let ny2 = m.fmul(ny1, two);
+    let ndc_y = m.fsub(ny2, one);
+    let dx = m.fmul(ndc_x, tan_x);
+    let dy = m.fmul(ndc_y, tan_y);
+    let neg_one = m.fconst(-1.0);
+    let d = [dx, dy, neg_one];
+    let t = slice_t(m, z, true);
+    let vz = view_z_at(m, t);
+    let depth = m.fneg(vz);
+    let pos = v3_scale(m, d, depth);
+    (d, depth, pos)
+}
+
+fn smooth01(m: &mut ComputeModule, e0: f32, e1: f32, x: Id) -> Id {
+    let a = m.fconst(e0);
+    let b = m.fconst(e1);
+    let num = m.fsub(x, a);
+    let den = m.fconst(e1 - e0);
+    let q = m.fdiv(num, den);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let t = m.fclamp(q, zero, one);
+    let three = m.fconst(3.0);
+    let two = m.fconst(2.0);
+    let tt = m.fmul(two, t);
+    let inner = m.fsub(three, tt);
+    let t2 = m.fmul(t, t);
+    m.fmul(t2, inner)
+}
+
+/// Stage 0: occupancy flags (1 box + 2 blob) per froxel.
+pub fn kernel_occupancy() -> Vec<u32> {
+    let mut m = ComputeModule::new(2);
+    let gid = m.gid_x();
+    m.guard_lt(gid, GPU_FROXELS);
+    let c = froxel_coords(&mut m, gid);
+    let (_d, _depth, pos) = froxel_ray(&mut m, c[0], c[1], c[2]);
+    let lo = [-4.5f32, -2.2, -14.0];
+    let hi = [4.5f32, 2.6, -3.0];
+    let mut in_box: Option<Id> = None;
+    let mut i = 0usize;
+    while i < 3 {
+        let lo_c = m.fconst(lo[i]);
+        let hi_c = m.fconst(hi[i]);
+        let ge = m.fge(pos[i], lo_c);
+        let le = m.fge(hi_c, pos[i]);
+        let both = m.land(ge, le);
+        in_box = Some(match in_box {
+            None => both,
+            Some(prev) => m.land(prev, both),
+        });
+        i += 1;
+    }
+    let center = v3_const(&mut m, [1.3, -0.7, -9.5]);
+    let rel = v3_sub(&mut m, pos, center);
+    let dist_sq = v3_dot(&mut m, rel, rel);
+    let r_sq = m.fconst(1.7 * 1.7);
+    let in_blob = m.fge(r_sq, dist_sq);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let two = m.fconst(2.0);
+    let box_flag = m.select_f(in_box.unwrap(), one, zero);
+    let blob_flag = m.select_f(in_blob, two, zero);
+    let flag = m.fadd(box_flag, blob_flag);
+    m.buf_store(1, gid, flag);
+    m.finish()
+}
+
+/// Stage 1: density/properties/scatter per froxel.
+/// Writes source RGB, extinction RGB, thickness; empty
+/// froxels write zeros + thickness (integrate reads all).
+pub fn kernel_scatter() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let gid = m.gid_x();
+    m.guard_lt(gid, GPU_FROXELS);
+    let c = froxel_coords(&mut m, gid);
+    let (d, _depth, pos) = froxel_ray(&mut m, c[0], c[1], c[2]);
+    // Thickness: |view_z(z/TEX_Z) - view_z((z+1)/TEX_Z)|
+    // times ray obliquity |d|.
+    let t0 = slice_t(&mut m, c[2], false);
+    let one_u = m.uconst(1);
+    let z1 = m.iadd(c[2], one_u);
+    let t1 = slice_t(&mut m, z1, false);
+    let vz0 = view_z_at(&mut m, t0);
+    let vz1 = view_z_at(&mut m, t1);
+    let dvz = m.fsub(vz0, vz1);
+    let advz = m.fabs(dvz);
+    let ray_scale = v3_length(&mut m, d);
+    let thickness = m.fmul(advz, ray_scale);
+
+    let flag = m.buf_load(1, gid);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let two = m.fconst(2.0);
+    let three = m.fconst(3.0);
+    let is_one = m.feq(flag, one);
+    let is_three = m.feq(flag, three);
+    // in_box = flag odd (1 or 3): select via equality OR
+    // as max of two 0/1 selects.
+    let b1 = m.select_f(is_one, one, zero);
+    let b3 = m.select_f(is_three, one, zero);
+    let in_box_w = m.fmax(b1, b3);
+    let in_blob_c = m.fge(flag, two);
+    let in_blob_w = m.select_f(in_blob_c, one, zero);
+
+    // Density: box height falloff + blob falloff, each
+    // gated by its occupancy weight (0 kills the term,
+    // matching CPU density_at branch structure).
+    let floor_y = m.fconst(-2.2);
+    let h_raw = m.fsub(pos[1], floor_y);
+    let h = m.fmax(h_raw, zero);
+    let w1 = m.fconst(1.7);
+    let w2 = m.fconst(0.9);
+    let arg_a = m.fmul(pos[0], w1);
+    let arg_b = m.fmul(pos[2], w2);
+    let arg = m.fadd(arg_a, arg_b);
+    let sin_arg = m.fsin(arg);
+    let c015 = m.fconst(0.15);
+    let c085 = m.fconst(0.85);
+    let wisp_s = m.fmul(c015, sin_arg);
+    let wisp = m.fadd(c085, wisp_s);
+    let fall_k = m.fconst(-0.22);
+    let fall_arg = m.fmul(h, fall_k);
+    let fall = m.fexp(fall_arg);
+    let c030 = m.fconst(0.30);
+    let box_d0 = m.fmul(c030, fall);
+    let box_d1 = m.fmul(box_d0, wisp);
+    let box_density = m.fmul(box_d1, in_box_w);
+
+    let center = v3_const(&mut m, [1.3, -0.7, -9.5]);
+    let rel = v3_sub(&mut m, pos, center);
+    let rel_len = v3_length(&mut m, rel);
+    let radius = m.fconst(1.7);
+    let q = m.fdiv(rel_len, radius);
+    let q2 = m.fmul(q, q);
+    let blob_shape_raw = m.fsub(one, q2);
+    let blob_shape = m.fmax(blob_shape_raw, zero);
+    let blob_d0 = m.fmul(c085, blob_shape);
+    let blob_density = m.fmul(blob_d0, in_blob_w);
+    let density = m.fadd(box_density, blob_density);
+
+    let albedo = v3_const(&mut m, [0.72, 0.80, 0.95]);
+    let absorb = v3_const(&mut m, [0.05, 0.035, 0.02]);
+    let sigma_s = v3_scale(&mut m, albedo, density);
+    let ext_coeff = v3_add(&mut m, albedo, absorb);
+    let sigma_t = v3_scale(&mut m, ext_coeff, density);
+
+    // Spot: cone smoothstep + inverse-square.
+    let light_pos = v3_const(&mut m, [-3.2, 3.8, -7.0]);
+    let to_light = v3_sub(&mut m, light_pos, pos);
+    let dist_raw = v3_length(&mut m, to_light);
+    let eps = m.fconst(1.0e-6);
+    let dist = m.fmax(dist_raw, eps);
+    let inv_dist = m.fdiv(one, dist);
+    let dir_l = v3_scale(&mut m, to_light, inv_dist);
+    let spot_raw = v3_const(&mut m, [0.55, -1.0, 0.15]);
+    let spot_len = v3_length(&mut m, spot_raw);
+    let inv_spot = m.fdiv(one, spot_len);
+    let spot_dir = v3_scale(&mut m, spot_raw, inv_spot);
+    let cos_cone_raw = v3_dot(&mut m, dir_l, spot_dir);
+    let cos_cone = m.fneg(cos_cone_raw);
+    let cone = smooth01(&mut m, 0.91355, 0.96593, cos_cone);
+    let intensity = m.fconst(115.0);
+    let dist_sq = m.fmul(dist, dist);
+    let falloff0 = m.fmul(intensity, cone);
+    let falloff = m.fdiv(falloff0, dist_sq);
+    let light_color = v3_const(&mut m, [1.0, 0.82, 0.58]);
+    let incident = v3_scale(&mut m, light_color, falloff);
+
+    // HG phase, g = 0.35, cos = dot(dir_l, view_dir).
+    let d_len = v3_length(&mut m, d);
+    let inv_d = m.fdiv(one, d_len);
+    let view_dir = v3_scale(&mut m, d, inv_d);
+    let cos_theta = v3_dot(&mut m, dir_l, view_dir);
+    let g = m.fconst(0.35);
+    let g2 = m.fmul(g, g);
+    let two_g = m.fmul(two, g);
+    let denom0 = m.fadd(one, g2);
+    let denom1 = m.fmul(two_g, cos_theta);
+    let denom_raw = m.fsub(denom0, denom1);
+    let denom = m.fmax(denom_raw, eps);
+    let denom_sqrt = m.fsqrt(denom);
+    let denom_full = m.fmul(denom, denom_sqrt);
+    let inv_4pi = m.fconst(0.07957747);
+    let one_g2 = m.fsub(one, g2);
+    let phase_num = m.fmul(inv_4pi, one_g2);
+    let phase = m.fdiv(phase_num, denom_full);
+
+    // Occluder soft shadow along pos -> light.
+    let occ_center = v3_const(&mut m, [-1.7, 2.0, -7.4]);
+    let occ_rel = v3_sub(&mut m, occ_center, pos);
+    let along = v3_dot(&mut m, occ_rel, dir_l);
+    let rel_sq = v3_dot(&mut m, occ_rel, occ_rel);
+    let along_sq = m.fmul(along, along);
+    let closest_sq_raw = m.fsub(rel_sq, along_sq);
+    let closest_sq = m.fmax(closest_sq_raw, zero);
+    let closest = m.fsqrt(closest_sq);
+    let soft = smooth01(&mut m, 0.8 * 0.75, 0.8 * 1.15, closest);
+    let c092 = m.fconst(0.92);
+    let c008 = m.fconst(0.08);
+    let shadow_band = m.fmul(c092, soft);
+    let shadow_in = m.fadd(c008, shadow_band);
+    let along_pos = m.flt(zero, along);
+    let along_lt = m.flt(along, dist);
+    let in_segment = m.land(along_pos, along_lt);
+    let shadow = m.select_f(in_segment, shadow_in, one);
+
+    let phase_shadow = m.fmul(phase, shadow);
+    let lit = v3_scale(&mut m, incident, phase_shadow);
+    let direct = v3_mul(&mut m, sigma_s, lit);
+    let ambient = v3_const(&mut m, [0.025, 0.035, 0.055]);
+    let ambient_scaled = v3_scale(&mut m, ambient, inv_4pi);
+    let ambient_term = v3_mul(&mut m, sigma_s, ambient_scaled);
+    let source = v3_add(&mut m, direct, ambient_term);
+
+    let stride = m.uconst(7);
+    let base = m.imul(gid, stride);
+    let mut i = 0usize;
+    while i < 3 {
+        let off = m.uconst(i as u32);
+        let idx = m.iadd(base, off);
+        m.buf_store(2, idx, source[i]);
+        let off3 = m.uconst(3 + i as u32);
+        let idx3 = m.iadd(base, off3);
+        m.buf_store(2, idx3, sigma_t[i]);
+        i += 1;
+    }
+    let off6 = m.uconst(6);
+    let idx6 = m.iadd(base, off6);
+    m.buf_store(2, idx6, thickness);
+    m.finish()
+}
+
+/// Stage 2: per-column prefix integration, 64 slices.
+pub fn kernel_integrate() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let col = m.gid_x();
+    m.guard_lt(col, GPU_COLUMNS);
+    let zero_f = m.fconst(0.0);
+    let one_f = m.fconst(1.0);
+    let mut l_acc: V3 = [zero_f, zero_f, zero_f];
+    // Accumulators live in locals (loop-carried).
+    let mut l_var: [Id; 3] = [0, 0, 0];
+    let mut t_var: [Id; 3] = [0, 0, 0];
+    let mut i = 0usize;
+    while i < 3 {
+        l_var[i] = m.local_float(zero_f);
+        t_var[i] = m.local_float(one_f);
+        i += 1;
+    }
+    let zero_u = m.uconst(0);
+    let counter = m.local_uint(zero_u);
+    let labels = m.loop_begin(counter, GPU_TEX_Z);
+    let z = m.load_u(counter);
+    let tz = m.uconst(GPU_TEX_Z);
+    let col_z = m.imul(col, tz);
+    let froxel = m.iadd(col_z, z);
+    let stride7 = m.uconst(7);
+    let sbase = m.imul(froxel, stride7);
+    let stride6 = m.uconst(6);
+    let abase = m.imul(froxel, stride6);
+    let off6 = m.uconst(6);
+    let h_idx = m.iadd(sbase, off6);
+    let h = m.buf_load(1, h_idx);
+    let mut c = 0usize;
+    while c < 3 {
+        let off_s = m.uconst(c as u32);
+        let s_idx = m.iadd(sbase, off_s);
+        let source = m.buf_load(1, s_idx);
+        let off_e = m.uconst(3 + c as u32);
+        let e_idx = m.iadd(sbase, off_e);
+        let sigma = m.buf_load(1, e_idx);
+        let x = m.fmul(sigma, h);
+        let neg_x = m.fneg(x);
+        let t_slice = m.fexp(neg_x);
+        // slice_weight: (1-T)/sigma, series for |x| < 1e-4
+        // (denominator floored so the unselected arm is
+        // finite, matching GLSL mix form).
+        let one = m.fconst(1.0);
+        let num = m.fsub(one, t_slice);
+        let eps = m.fconst(1.0e-6);
+        let sigma_safe = m.fmax(sigma, eps);
+        let weight_main = m.fdiv(num, sigma_safe);
+        let half = m.fconst(0.5);
+        let sixth = m.fconst(1.0 / 6.0);
+        let x_half = m.fmul(x, half);
+        let x2 = m.fmul(x, x);
+        let x2_6 = m.fmul(x2, sixth);
+        let series0 = m.fsub(one, x_half);
+        let series1 = m.fadd(series0, x2_6);
+        let weight_series = m.fmul(h, series1);
+        let abs_x = m.fabs(x);
+        let thresh = m.fconst(1.0e-4);
+        let small = m.flt(abs_x, thresh);
+        let weight = m.select_f(small, weight_series, weight_main);
+        let l_cur = m.load_f(l_var[c]);
+        let t_cur = m.load_f(t_var[c]);
+        let l_slice0 = m.fmul(source, weight);
+        let l_slice = m.fmul(t_cur, l_slice0);
+        let l_new = m.fadd(l_cur, l_slice);
+        let t_new = m.fmul(t_cur, t_slice);
+        m.store(l_var[c], l_new);
+        m.store(t_var[c], t_new);
+        l_acc[c] = l_new;
+        let off_a = m.uconst(c as u32);
+        let a_idx = m.iadd(abase, off_a);
+        m.buf_store(2, a_idx, l_new);
+        let off_t = m.uconst(3 + c as u32);
+        let t_idx = m.iadd(abase, off_t);
+        m.buf_store(2, t_idx, t_new);
+        c += 1;
+    }
+    let _ = l_acc;
+    m.loop_end(counter, labels);
+    m.finish()
+}
+
+/// Stage 3: per-pixel resolve against checker scene.
+pub fn kernel_resolve() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let gid = m.gid_x();
+    m.guard_lt(gid, GPU_PIXELS);
+    let w = m.uconst(GPU_WIDTH);
+    let px = m.umod(gid, w);
+    let py = m.udiv(gid, w);
+    let half = m.fconst(0.5);
+    let two = m.fconst(2.0);
+    let one = m.fconst(1.0);
+    let zero = m.fconst(0.0);
+    let pxf = m.u_to_f(px);
+    let pyf = m.u_to_f(py);
+    let wf = m.fconst(GPU_WIDTH as f32);
+    let hf = m.fconst(GPU_HEIGHT as f32);
+    let tan_x = m.param(3);
+    let tan_y = m.param(4);
+    let nx0 = m.fadd(pxf, half);
+    let nx1 = m.fdiv(nx0, wf);
+    let nx2 = m.fmul(nx1, two);
+    let ndc_x = m.fsub(nx2, one);
+    let ny0 = m.fadd(pyf, half);
+    let ny1 = m.fdiv(ny0, hf);
+    let ny2 = m.fmul(ny1, two);
+    let ndc_y = m.fsub(one, ny2);
+    let dx = m.fmul(ndc_x, tan_x);
+    let dy = m.fmul(ndc_y, tan_y);
+    let neg_one = m.fconst(-1.0);
+    let d: V3 = [dx, dy, neg_one];
+
+    // Background hit: floor y=-2.2 vs back wall t=16.
+    let floor_y = m.fconst(-2.2);
+    let t_floor = m.fdiv(floor_y, dy);
+    let neg_eps = m.fconst(-1.0e-6);
+    let dy_down = m.flt(dy, neg_eps);
+    let t_pos = m.flt(zero, t_floor);
+    let range_end = m.fconst(16.0);
+    let t_nearer = m.flt(t_floor, range_end);
+    let floor_a = m.land(dy_down, t_pos);
+    let on_floor = m.land(floor_a, t_nearer);
+    let t_hit = m.select_f(on_floor, t_floor, range_end);
+    let pos = v3_scale(&mut m, d, t_hit);
+    // Checker parity: floor sums, mod 2 == 0 (GLSL mod
+    // form; equivalent to CPU (cell as i32) % 2 == 0).
+    let half_c = m.fconst(0.5);
+    let cx0 = m.fmul(pos[0], half_c);
+    let cell_x = m.ffloor(cx0);
+    let cy0 = m.fmul(pos[1], half_c);
+    let cell_y = m.ffloor(cy0);
+    let cz0 = m.fmul(pos[2], half_c);
+    let cell_z = m.ffloor(cz0);
+    let cell_floor = m.fadd(cell_x, cell_z);
+    let cell_wall = m.fadd(cell_x, cell_y);
+    let cell = m.select_f(on_floor, cell_floor, cell_wall);
+    let cell_half = m.fmul(cell, half_c);
+    let cell_half_floor = m.ffloor(cell_half);
+    let cell_even_part = m.fmul(cell_half_floor, two);
+    let cell_mod = m.fsub(cell, cell_even_part);
+    let is_even = m.feq(cell_mod, zero);
+    let checker_dim = m.fconst(0.45);
+    let checker = m.select_f(is_even, one, checker_dim);
+    let grad0 = m.fdiv(dy, tan_y);
+    let grad1 = m.fmul(grad0, half);
+    let grad2 = m.fadd(grad1, half);
+    let grad = m.fclamp(grad2, zero, one);
+    let base = v3_const(&mut m, [0.04, 0.05, 0.09]);
+    let slope = v3_const(&mut m, [0.20, 0.23, 0.28]);
+    let slope_g = v3_scale(&mut m, slope, grad);
+    let base_g = v3_add(&mut m, base, slope_g);
+    let scene = v3_scale(&mut m, base_g, checker);
+
+    // Integrated sample at scene depth (linear between
+    // slice centres, clamped), column from tile 4.
+    let tile = m.uconst(4);
+    let cx = m.udiv(px, tile);
+    let h_last = m.uconst(GPU_HEIGHT - 1);
+    // cy = (179 - py) / 4 via unsigned sub (py <= 179).
+    let neg_one_u = m.uconst(0xffff_ffff);
+    let neg_py = m.imul(py, neg_one_u);
+    let row_from_bottom = m.iadd(h_last, neg_py);
+    let cy = m.udiv(row_from_bottom, tile);
+    let tex_x = m.uconst(GPU_TEX_X);
+    let cy_tx = m.imul(cy, tex_x);
+    let col = m.iadd(cy_tx, cx);
+    let depth_far = m.param(1);
+    let depth_near = m.param(0);
+    let depth_dist = m.param(2);
+    let neg_t = m.fneg(t_hit);
+    let arg0 = m.fmul(neg_t, depth_far);
+    let arg = m.fadd(arg0, depth_near);
+    let arg_floor = m.fconst(1.0e-30);
+    let arg_safe = m.fmax(arg, arg_floor);
+    let log_arg = m.flog2(arg_safe);
+    let t_raw = m.fmul(depth_dist, log_arg);
+    let t_clamped = m.fclamp(t_raw, zero, one);
+    let arg_pos = m.flt(zero, arg);
+    let t = m.select_f(arg_pos, t_clamped, one);
+    let tz_f = m.fconst(GPU_TEX_Z as f32);
+    let x0 = m.fmul(t, tz_f);
+    let x1 = m.fsub(x0, half);
+    let tz_m1 = m.fconst(GPU_TEX_Z as f32 - 1.0);
+    let x = m.fclamp(x1, zero, tz_m1);
+    let z0 = m.f_to_u(x);
+    let z0_f = m.u_to_f(z0);
+    let f = m.fsub(x, z0_f);
+    let one_u = m.uconst(1);
+    let z1_raw = m.iadd(z0, one_u);
+    // z1 = min(z0+1, 63): select on z0 < 63.
+    let z_max = m.uconst(GPU_TEX_Z - 1);
+    let z0_lt = m.ult(z0, z_max);
+    let z1 = {
+        // uint select via float round-trip is exact here
+        // (values <= 64), avoids a second select type.
+        let a = m.u_to_f(z1_raw);
+        let b = m.u_to_f(z_max);
+        let s = m.select_f(z0_lt, a, b);
+        m.f_to_u(s)
+    };
+    let tz = m.uconst(GPU_TEX_Z);
+    let col_z = m.imul(col, tz);
+    let froxel0 = m.iadd(col_z, z0);
+    let froxel1 = m.iadd(col_z, z1);
+    let stride6 = m.uconst(6);
+    let base0 = m.imul(froxel0, stride6);
+    let base1 = m.imul(froxel1, stride6);
+    let one_m_f = m.fsub(one, f);
+    let mut color: V3 = [zero, zero, zero];
+    let mut c = 0usize;
+    while c < 3 {
+        let off_s = m.uconst(c as u32);
+        let s0_idx = m.iadd(base0, off_s);
+        let s1_idx = m.iadd(base1, off_s);
+        let s0 = m.buf_load(1, s0_idx);
+        let s1 = m.buf_load(1, s1_idx);
+        let scat0 = m.fmul(s0, one_m_f);
+        let scat1 = m.fmul(s1, f);
+        let scatter = m.fadd(scat0, scat1);
+        let off_t = m.uconst(3 + c as u32);
+        let t0_idx = m.iadd(base0, off_t);
+        let t1_idx = m.iadd(base1, off_t);
+        let tr0 = m.buf_load(1, t0_idx);
+        let tr1 = m.buf_load(1, t1_idx);
+        let trans0 = m.fmul(tr0, one_m_f);
+        let trans1 = m.fmul(tr1, f);
+        let trans = m.fadd(trans0, trans1);
+        let scene_t = m.fmul(scene[c], trans);
+        color[c] = m.fadd(scatter, scene_t);
+        c += 1;
+    }
+    let stride3 = m.uconst(3);
+    let pbase = m.imul(gid, stride3);
+    let mut i = 0usize;
+    while i < 3 {
+        let off = m.uconst(i as u32);
+        let idx = m.iadd(pbase, off);
+        m.buf_store(2, idx, color[i]);
+        i += 1;
+    }
+    m.finish()
+}
+
+/// Stage 4: SSS disk gather. Samples buffer holds
+/// (dx, dy, weight) per sample (128 = 64 pairs); taps
+/// 0..32 step edge x=-3d..3d, taps 32..64 constant.
+pub fn kernel_sss_gather() -> Vec<u32> {
+    let mut m = ComputeModule::new(3);
+    let gid = m.gid_x();
+    m.guard_lt(gid, GPU_SSS_TAPS);
+    let d = m.param(5);
+    let constant = m.param(6);
+    let tap32 = m.uconst(32);
+    let tap = m.umod(gid, tap32);
+    let tap_f = m.u_to_f(tap);
+    let den = m.fconst(31.0);
+    let frac = m.fdiv(tap_f, den);
+    let six = m.fconst(6.0);
+    let three = m.fconst(3.0);
+    let scaled = m.fmul(frac, six);
+    let centred = m.fsub(scaled, three);
+    let x = m.fmul(centred, d);
+    let is_step = m.ult(gid, tap32);
+    let zero_f = m.fconst(0.0);
+    let acc_var = m.local_float(zero_f);
+    let wsum_var = m.local_float(zero_f);
+    let zero_u = m.uconst(0);
+    let counter = m.local_uint(zero_u);
+    let labels = m.loop_begin(counter, 128);
+    let i = m.load_u(counter);
+    let stride3 = m.uconst(3);
+    let sbase = m.imul(i, stride3);
+    let dx = m.buf_load(1, sbase);
+    let off_w = m.uconst(2);
+    let w_idx = m.iadd(sbase, off_w);
+    let w = m.buf_load(1, w_idx);
+    let dx_d = m.fmul(dx, d);
+    let sample_x = m.fadd(x, dx_d);
+    let lit_c = m.flt(sample_x, zero_f);
+    let one = m.fconst(1.0);
+    let lit_step = m.select_f(lit_c, one, zero_f);
+    let lit = m.select_f(is_step, lit_step, constant);
+    let acc = m.load_f(acc_var);
+    let w_lit = m.fmul(w, lit);
+    let acc_new = m.fadd(acc, w_lit);
+    m.store(acc_var, acc_new);
+    let wsum = m.load_f(wsum_var);
+    let wsum_new = m.fadd(wsum, w);
+    m.store(wsum_var, wsum_new);
+    m.loop_end(counter, labels);
+    let acc = m.load_f(acc_var);
+    let wsum = m.load_f(wsum_var);
+    let out = m.fdiv(acc, wsum);
+    m.buf_store(2, gid, out);
+    m.finish()
+}
+
+/// All five stage modules in dispatch order.
+pub fn gpu_modules() -> [Vec<u32>; 5] {
+    [
+        kernel_occupancy(),
+        kernel_scatter(),
+        kernel_integrate(),
+        kernel_resolve(),
+        kernel_sss_gather(),
+    ]
+}

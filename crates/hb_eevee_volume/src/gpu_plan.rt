@@ -1,0 +1,360 @@
+// GPU compute plan for the froxel volume + SSS gather
+// (eevee branch line 5, GPU execution round).
+//
+// Five own GLSL compute kernels mirror the CPU reference
+// stages in exec.rt / sss_kernel.rt one to one:
+//
+//   occupancy  per froxel: slice-centre point in fog box /
+//              dense blob -> flag word (1 = box, 2 = blob)
+//   scatter    per froxel: density field -> properties ->
+//              spot cone + inverse-square + occluder soft
+//              shadow + HG phase source, extinction,
+//              slice thickness (7 floats / froxel)
+//   integrate  per column: front-to-back prefix integration
+//              over 64 slices (6 floats / froxel: scatter
+//              RGB + transmittance RGB)
+//   resolve    per pixel: checker floor/back-wall scene,
+//              integrated sample at scene depth, blend
+//              (linear RGB out, tonemap stays CPU-side so
+//              readback compares linear values)
+//   sss_gather per output tap: Burley disk-sample gather
+//              over a step edge (taps 0..32) and a constant
+//              field (taps 32..64, energy preservation)
+//
+// GLSL below is original work for this crate (GPL upstream
+// read for semantics only, no code or LUT copied). The
+// hb_pc_spirv GLSL frontend loud-blocks compute stage and
+// SSBO blocks (its blocked.rt registry), so the modules
+// are emitted by gpu_spirv.rt / gpu_kernels.rt, a small
+// own SPIR-V emitter in the hb_gpu hand-module mode; the
+// GLSL text is the auditable source form of exactly what
+// the emitter produces (same formulas, same constants).
+// Execution is a separate binary root (gpu_main.rt) so
+// hb_cli / the library never link libvulkan; bob traced
+// remains the sole acceptance truth and GPU frames never
+// enter preview/ or the similarity ledger.
+
+use crate::depth::{resolve_range, DepthMapping, RangeInputs};
+use crate::grid::{FroxelGrid, VolumeSettings};
+
+pub const GPU_TEX_X: u32 = 80;
+pub const GPU_TEX_Y: u32 = 45;
+pub const GPU_TEX_Z: u32 = 64;
+pub const GPU_FROXELS: u32 = GPU_TEX_X * GPU_TEX_Y * GPU_TEX_Z;
+pub const GPU_COLUMNS: u32 = GPU_TEX_X * GPU_TEX_Y;
+pub const GPU_WIDTH: u32 = 320;
+pub const GPU_HEIGHT: u32 = 180;
+pub const GPU_PIXELS: u32 = GPU_WIDTH * GPU_HEIGHT;
+pub const GPU_LOCAL_SIZE: u32 = 64;
+pub const GPU_SSS_TAPS: u32 = 64;
+pub const GPU_SSS_PAIRS: usize = 64;
+/// Floats per froxel in the scatter buffer:
+/// source RGB, extinction RGB, thickness.
+pub const GPU_SCATTER_STRIDE: u32 = 7;
+/// Floats per froxel in the integrated buffer:
+/// scatter RGB, transmittance RGB.
+pub const GPU_INTEGRATED_STRIDE: u32 = 6;
+/// Params buffer float count (see gpu_params).
+pub const GPU_PARAM_FLOATS: usize = 8;
+
+pub const GPU_STAGE_COUNT: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuStage {
+    pub name: &'static str,
+    /// SSBO bindings the kernel declares (params is 0).
+    pub bindings: u32,
+    /// Workgroups dispatched at GPU_LOCAL_SIZE threads.
+    pub groups: u32,
+    /// Invocations that do real work (rest early-out).
+    pub invocations: u32,
+}
+
+fn groups_for(n: u32) -> u32 {
+    (n + GPU_LOCAL_SIZE - 1) / GPU_LOCAL_SIZE
+}
+
+pub fn gpu_stages() -> [GpuStage; GPU_STAGE_COUNT] {
+    [
+        GpuStage {
+            name: "occupancy",
+            bindings: 2,
+            groups: groups_for(GPU_FROXELS),
+            invocations: GPU_FROXELS,
+        },
+        GpuStage {
+            name: "scatter",
+            bindings: 3,
+            groups: groups_for(GPU_FROXELS),
+            invocations: GPU_FROXELS,
+        },
+        GpuStage {
+            name: "integrate",
+            bindings: 3,
+            groups: groups_for(GPU_COLUMNS),
+            invocations: GPU_COLUMNS,
+        },
+        GpuStage {
+            name: "resolve",
+            bindings: 3,
+            groups: groups_for(GPU_PIXELS),
+            invocations: GPU_PIXELS,
+        },
+        GpuStage {
+            name: "sss_gather",
+            bindings: 3,
+            groups: 1,
+            invocations: GPU_SSS_TAPS,
+        },
+    ]
+}
+
+/// Params buffer contents, uploaded once:
+/// [depth_near, depth_far, depth_distribution, tan_x,
+///  tan_y, sss_d, sss_constant, reserved]
+/// Depth mapping is the exec scene's (tile 4, 64 slices,
+/// custom range 0.5..16), resolved through the same
+/// semantic modules the CPU path uses, never re-derived.
+pub fn gpu_params(sss_d: f32, sss_constant: f32) -> Result<[f32; GPU_PARAM_FLOATS], &'static str> {
+    let mut settings = VolumeSettings::defaults();
+    settings.tile_size = 4;
+    settings.samples = 64;
+    settings.custom_range = true;
+    settings.start = 0.5;
+    settings.end = 16.0;
+    let grid = FroxelGrid::resolve([320, 180], settings, 2048)?;
+    if grid.tex_size != [GPU_TEX_X, GPU_TEX_Y, GPU_TEX_Z] {
+        return Err("gpu plan grid mismatch vs semantic grid");
+    }
+    let range = resolve_range(RangeInputs::from_settings(settings, 0.1, 100.0))?;
+    let mapping = DepthMapping::new(range, true, settings.sample_distribution);
+    let tan_y = 0.52056705f32;
+    let tan_x = tan_y * (GPU_WIDTH as f32 / GPU_HEIGHT as f32);
+    Ok([
+        mapping.depth_near,
+        mapping.depth_far,
+        mapping.depth_distribution,
+        tan_x,
+        tan_y,
+        sss_d,
+        sss_constant,
+        0.0,
+    ])
+}
+
+/// Shared GLSL prelude: params + froxel geometry helpers.
+/// Scene constants are exec.rt's synthetic fog scene.
+pub const GLSL_PRELUDE: &'static str = r#"#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Params { float p[]; };
+const uint TEX_X = 80u; const uint TEX_Y = 45u; const uint TEX_Z = 64u;
+float view_z_at(float t) {
+  return (exp2(t / p[2]) - p[0]) / p[1];
+}
+vec3 froxel_dir(uint cx, uint cy) {
+  float ndc_x = ((float(cx) + 0.5) / float(TEX_X)) * 2.0 - 1.0;
+  float ndc_y = ((float(cy) + 0.5) / float(TEX_Y)) * 2.0 - 1.0;
+  return vec3(ndc_x * p[3], ndc_y * p[4], -1.0);
+}
+"#;
+
+pub const GLSL_OCCUPANCY: &'static str = r#"
+layout(std430, binding = 1) writeonly buffer Occ { float occ[]; };
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= TEX_X * TEX_Y * TEX_Z) return;
+  uint z = gid % TEX_Z;
+  uint cx = (gid / TEX_Z) % TEX_X;
+  uint cy = gid / (TEX_Z * TEX_X);
+  vec3 d = froxel_dir(cx, cy);
+  float depth = -view_z_at((float(z) + 0.5) / float(TEX_Z));
+  vec3 pos = d * depth;
+  bool in_box = all(greaterThanEqual(pos, vec3(-4.5, -2.2, -14.0)))
+             && all(lessThanEqual(pos, vec3(4.5, 2.6, -3.0)));
+  vec3 rel = pos - vec3(1.3, -0.7, -9.5);
+  bool in_blob = dot(rel, rel) <= 1.7 * 1.7;
+  occ[gid] = (in_box ? 1.0 : 0.0) + (in_blob ? 2.0 : 0.0);
+}
+"#;
+
+pub const GLSL_SCATTER: &'static str = r#"
+layout(std430, binding = 1) readonly buffer Occ { float occ[]; };
+layout(std430, binding = 2) writeonly buffer Src { float src[]; };
+float smooth01(float e0, float e1, float x) {
+  float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= TEX_X * TEX_Y * TEX_Z) return;
+  uint z = gid % TEX_Z;
+  uint cx = (gid / TEX_Z) % TEX_X;
+  uint cy = gid / (TEX_Z * TEX_X);
+  vec3 d = froxel_dir(cx, cy);
+  float ray_scale = length(d);
+  float depth = -view_z_at((float(z) + 0.5) / float(TEX_Z));
+  float thick = abs(view_z_at(float(z) / float(TEX_Z))
+                  - view_z_at(float(z + 1u) / float(TEX_Z))) * ray_scale;
+  uint base = gid * 7u;
+  float flag = occ[gid];
+  if (flag == 0.0) {
+    for (uint i = 0u; i < 6u; i++) src[base + i] = 0.0;
+    src[base + 6u] = thick;
+    return;
+  }
+  vec3 pos = d * depth;
+  float density = 0.0;
+  if (flag == 1.0 || flag == 3.0) {
+    float h = max(pos.y + 2.2, 0.0);
+    float wisp = 0.85 + 0.15 * sin(pos.x * 1.7 + pos.z * 0.9);
+    density += 0.30 * exp(-h * 0.22) * wisp;
+  }
+  if (flag >= 2.0) {
+    float q = length(pos - vec3(1.3, -0.7, -9.5)) / 1.7;
+    density += 0.85 * max(1.0 - q * q, 0.0);
+  }
+  vec3 albedo = vec3(0.72, 0.80, 0.95);
+  vec3 sigma_s = density * albedo;
+  vec3 sigma_t = density * (albedo + vec3(0.05, 0.035, 0.02));
+  vec3 to_light = vec3(-3.2, 3.8, -7.0) - pos;
+  float dist = max(length(to_light), 1e-6);
+  vec3 dir_l = to_light / dist;
+  vec3 spot_dir = normalize(vec3(0.55, -1.0, 0.15));
+  float cone = smooth01(0.91355, 0.96593, -dot(dir_l, spot_dir));
+  vec3 incident = vec3(1.0, 0.82, 0.58) * (115.0 * cone / (dist * dist));
+  float cos_theta = dot(dir_l, normalize(d));
+  float g = 0.35;
+  float denom = max(1.0 + g * g - 2.0 * g * cos_theta, 1e-6);
+  float phase = 0.07957747 * (1.0 - g * g) / (denom * sqrt(denom));
+  float shadow = 1.0;
+  vec3 rel = vec3(-1.7, 2.0, -7.4) - pos;
+  float along = dot(rel, dir_l);
+  if (along > 0.0 && along < dist) {
+    float closest = sqrt(max(dot(rel, rel) - along * along, 0.0));
+    shadow = 0.08 + 0.92 * smooth01(0.8 * 0.75, 0.8 * 1.15, closest);
+  }
+  vec3 source = sigma_s * (incident * phase * shadow)
+              + sigma_s * vec3(0.025, 0.035, 0.055) * 0.07957747;
+  src[base + 0u] = source.x; src[base + 1u] = source.y;
+  src[base + 2u] = source.z; src[base + 3u] = sigma_t.x;
+  src[base + 4u] = sigma_t.y; src[base + 5u] = sigma_t.z;
+  src[base + 6u] = thick;
+}
+"#;
+
+pub const GLSL_INTEGRATE: &'static str = r#"
+layout(std430, binding = 1) readonly buffer Src { float src[]; };
+layout(std430, binding = 2) writeonly buffer Int { float acc[]; };
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  if (col >= TEX_X * TEX_Y) return;
+  vec3 l_acc = vec3(0.0);
+  vec3 t_acc = vec3(1.0);
+  for (uint z = 0u; z < TEX_Z; z++) {
+    uint sbase = (col * TEX_Z + z) * 7u;
+    vec3 source = vec3(src[sbase], src[sbase + 1u], src[sbase + 2u]);
+    vec3 sigma = vec3(src[sbase + 3u], src[sbase + 4u], src[sbase + 5u]);
+    float h = src[sbase + 6u];
+    vec3 x = sigma * h;
+    vec3 t_slice = exp(-x);
+    vec3 weight = (1.0 - t_slice) / max(sigma, vec3(1e-6));
+    weight = mix(weight, h * (1.0 - x * 0.5 + x * x / 6.0),
+                 lessThan(abs(x), vec3(1e-4)));
+    l_acc += t_acc * source * weight;
+    t_acc *= t_slice;
+    uint abase = (col * TEX_Z + z) * 6u;
+    acc[abase] = l_acc.x; acc[abase + 1u] = l_acc.y;
+    acc[abase + 2u] = l_acc.z; acc[abase + 3u] = t_acc.x;
+    acc[abase + 4u] = t_acc.y; acc[abase + 5u] = t_acc.z;
+  }
+}
+"#;
+
+pub const GLSL_RESOLVE: &'static str = r#"
+layout(std430, binding = 1) readonly buffer Int { float acc[]; };
+layout(std430, binding = 2) writeonly buffer Pix { float pix[]; };
+vec3 slice_at(uint col, uint z, uint off) {
+  uint b = (col * TEX_Z + z) * 6u + off;
+  return vec3(acc[b], acc[b + 1u], acc[b + 2u]);
+}
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= 320u * 180u) return;
+  uint px = gid % 320u;
+  uint py = gid / 320u;
+  float ndc_x = ((float(px) + 0.5) / 320.0) * 2.0 - 1.0;
+  float ndc_y = 1.0 - ((float(py) + 0.5) / 180.0) * 2.0;
+  vec3 d = vec3(ndc_x * p[3], ndc_y * p[4], -1.0);
+  float t_hit = 16.0;
+  bool on_floor = false;
+  if (d.y < -1e-6) {
+    float t_floor = -2.2 / d.y;
+    if (t_floor > 0.0 && t_floor < t_hit) {
+      t_hit = t_floor; on_floor = true;
+    }
+  }
+  vec3 pos = d * t_hit;
+  float cell = on_floor
+    ? floor(pos.x * 0.5) + floor(pos.z * 0.5)
+    : floor(pos.x * 0.5) + floor(pos.y * 0.5);
+  float checker = (mod(cell, 2.0) == 0.0) ? 1.0 : 0.45;
+  float grad = clamp((d.y / p[4]) * 0.5 + 0.5, 0.0, 1.0);
+  vec3 scene = (vec3(0.04, 0.05, 0.09)
+              + vec3(0.20, 0.23, 0.28) * grad) * checker;
+  uint cx = px / 4u;
+  uint cy = (179u - py) / 4u;
+  uint col = cy * TEX_X + cx;
+  float arg = -t_hit * p[1] + p[0];
+  float t = arg > 0.0 ? clamp(p[2] * log2(arg), 0.0, 1.0) : 1.0;
+  float x = clamp(t * float(TEX_Z) - 0.5, 0.0, float(TEX_Z) - 1.0);
+  uint z0 = uint(x);
+  uint z1 = min(z0 + 1u, TEX_Z - 1u);
+  float f = x - float(z0);
+  vec3 scatter = mix(slice_at(col, z0, 0u), slice_at(col, z1, 0u), f);
+  vec3 trans = mix(slice_at(col, z0, 3u), slice_at(col, z1, 3u), f);
+  vec3 color = scatter + scene * trans;
+  pix[gid * 3u] = color.x;
+  pix[gid * 3u + 1u] = color.y;
+  pix[gid * 3u + 2u] = color.z;
+}
+"#;
+
+pub const GLSL_SSS_GATHER: &'static str = r#"
+layout(std430, binding = 1) readonly buffer Samp { float samp[]; };
+layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= 64u) return;
+  float d = p[5];
+  // Taps 0..32: step edge at x = -3d..+3d; taps 32..64:
+  // constant field p[6] (energy preservation).
+  float x = (float(gid % 32u) / 31.0 * 6.0 - 3.0) * d;
+  float acc = 0.0;
+  float wsum = 0.0;
+  for (uint i = 0u; i < 128u; i++) {
+    float dx = samp[i * 3u];
+    float w = samp[i * 3u + 2u];
+    float lit = gid < 32u
+      ? ((x + dx * d < 0.0) ? 1.0 : 0.0)
+      : p[6];
+    acc += w * lit;
+    wsum += w;
+  }
+  outv[gid] = acc / wsum;
+}
+"#;
+
+/// Full GLSL source of one stage (prelude + body).
+pub fn gpu_glsl(stage: usize) -> Option<String> {
+    let body = match stage {
+        0 => GLSL_OCCUPANCY,
+        1 => GLSL_SCATTER,
+        2 => GLSL_INTEGRATE,
+        3 => GLSL_RESOLVE,
+        4 => GLSL_SSS_GATHER,
+        _ => return None,
+    };
+    let mut s = String::from(GLSL_PRELUDE);
+    s.push_str(body);
+    Some(s)
+}

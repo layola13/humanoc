@@ -1,0 +1,665 @@
+// Own SPIR-V 1.0 compute-module emitter for the volume
+// GPU kernels (eevee line 5). Why hand emission: the
+// hb_pc_spirv GLSL frontend loud-blocks the compute stage
+// and SSBO (buffer) blocks (crates/hb_pc_spirv blocked
+// registry), and hb_gpu's sys surface has no compute
+// pipeline/dispatch declarations; this crate may only
+// touch its own tree, so the kernels in gpu_plan.rt
+// (own GLSL, GPL nothing copied) are emitted here in the
+// hb_gpu hand-module mode and executed by gpu_run.rt on
+// SwiftShader Vulkan. Scalar-only DSL: vec3 math in the
+// GLSL is three scalar lanes here, branches are OpSelect,
+// loops use Function-storage locals (no phi). Every
+// module: Shader capability, GLSL.std.450 import,
+// Logical/GLSL450 memory model, GLCompute entry "main",
+// LocalSize 64, SSBO float runtime arrays at bindings
+// 0..n-1 (std430: Block + Offset 0 + ArrayStride 4),
+// gl_GlobalInvocationID as Input uvec3 builtin.
+
+use crate::gpu_plan::GPU_LOCAL_SIZE;
+
+pub type Id = u32;
+
+const OP_EXT_INST_IMPORT: u32 = 11;
+const OP_EXT_INST: u32 = 12;
+const OP_MEMORY_MODEL: u32 = 14;
+const OP_ENTRY_POINT: u32 = 15;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_CAPABILITY: u32 = 17;
+const OP_TYPE_VOID: u32 = 19;
+const OP_TYPE_BOOL: u32 = 20;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_FLOAT: u32 = 22;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_TYPE_FUNCTION: u32 = 33;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_END: u32 = 56;
+const OP_VARIABLE: u32 = 59;
+const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_CONVERT_F_TO_U: u32 = 109;
+const OP_CONVERT_U_TO_F: u32 = 112;
+const OP_F_NEGATE: u32 = 127;
+const OP_I_ADD: u32 = 128;
+const OP_F_ADD: u32 = 129;
+const OP_F_SUB: u32 = 131;
+const OP_I_MUL: u32 = 132;
+const OP_F_MUL: u32 = 133;
+const OP_U_DIV: u32 = 134;
+const OP_F_DIV: u32 = 136;
+const OP_U_MOD: u32 = 137;
+const OP_LOGICAL_AND: u32 = 167;
+const OP_LOGICAL_NOT: u32 = 168;
+const OP_SELECT: u32 = 169;
+const OP_I_EQUAL: u32 = 170;
+const OP_U_LESS_THAN: u32 = 176;
+const OP_F_ORD_EQUAL: u32 = 180;
+const OP_F_ORD_LESS_THAN: u32 = 184;
+const OP_F_ORD_GREATER_THAN_EQUAL: u32 = 190;
+const OP_LOOP_MERGE: u32 = 246;
+const OP_LABEL: u32 = 248;
+const OP_BRANCH: u32 = 249;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_RETURN: u32 = 253;
+
+// GLSL.std.450 instruction numbers used below.
+const EXT_SIN: u32 = 13;
+const EXT_FLOOR: u32 = 8;
+const EXT_EXP: u32 = 27;
+const EXT_EXP2: u32 = 29;
+const EXT_LOG2: u32 = 30;
+const EXT_SQRT: u32 = 31;
+const EXT_F_MIN: u32 = 37;
+const EXT_F_MAX: u32 = 40;
+const EXT_F_CLAMP: u32 = 43;
+
+const STORAGE_INPUT: u32 = 1;
+const STORAGE_FUNCTION: u32 = 7;
+const STORAGE_BUFFER: u32 = 12;
+
+fn push_inst(words: &mut Vec<u32>, op: u32, operands: &[u32]) {
+    words.push(((operands.len() as u32 + 1) << 16) | op);
+    let mut i = 0usize;
+    while i < operands.len() {
+        words.push(operands[i]);
+        i += 1;
+    }
+}
+
+/// One compute module under construction. Buffers are
+/// addressed by binding index; `buf_var[b]` is the SSBO
+/// variable id. Body words accumulate separately from the
+/// type/constant/global section so locals can be spliced
+/// into the entry block at finish().
+#[derive(Drop)]
+pub struct ComputeModule {
+    next_id: Id,
+    ext_id: Id,
+    ty_void: Id,
+    ty_bool: Id,
+    ty_uint: Id,
+    ty_float: Id,
+    ty_uvec3: Id,
+    ptr_fn_float: Id,
+    ptr_fn_uint: Id,
+    ptr_buf_float: Id,
+    gid_var: Id,
+    buf_var: Vec<Id>,
+    type_words: Vec<u32>,
+    body: Vec<u32>,
+    locals: Vec<u32>,
+    fconsts: Vec<(u32, Id)>,
+    uconsts: Vec<(u32, Id)>,
+}
+
+impl ComputeModule {
+    pub fn new(bindings: u32) -> ComputeModule {
+        let mut m = ComputeModule {
+            next_id: 1,
+            ext_id: 0,
+            ty_void: 0,
+            ty_bool: 0,
+            ty_uint: 0,
+            ty_float: 0,
+            ty_uvec3: 0,
+            ptr_fn_float: 0,
+            ptr_fn_uint: 0,
+            ptr_buf_float: 0,
+            gid_var: 0,
+            buf_var: Vec::new(),
+            type_words: Vec::new(),
+            body: Vec::new(),
+            locals: Vec::new(),
+            fconsts: Vec::new(),
+            uconsts: Vec::new(),
+        };
+        m.ext_id = m.fresh();
+        m.ty_void = m.fresh();
+        push_inst(&mut m.type_words, OP_TYPE_VOID, &[m.ty_void]);
+        m.ty_bool = m.fresh();
+        push_inst(&mut m.type_words, OP_TYPE_BOOL, &[m.ty_bool]);
+        m.ty_uint = m.fresh();
+        push_inst(&mut m.type_words, OP_TYPE_INT, &[m.ty_uint, 32, 0]);
+        m.ty_float = m.fresh();
+        push_inst(&mut m.type_words, OP_TYPE_FLOAT, &[m.ty_float, 32]);
+        m.ty_uvec3 = m.fresh();
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_VECTOR,
+            &[m.ty_uvec3, m.ty_uint, 3],
+        );
+        // SSBO shape: struct { float data[]; } std430.
+        let ty_array = m.fresh();
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[ty_array, m.ty_float],
+        );
+        let ty_struct = m.fresh();
+        push_inst(&mut m.type_words, OP_TYPE_STRUCT, &[ty_struct, ty_array]);
+        let ptr_buf_struct = m.fresh();
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_POINTER,
+            &[ptr_buf_struct, STORAGE_BUFFER, ty_struct],
+        );
+        m.ptr_buf_float = m.fresh();
+        let pbf = m.ptr_buf_float;
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_POINTER,
+            &[pbf, STORAGE_BUFFER, m.ty_float],
+        );
+        let ptr_input_uvec3 = m.fresh();
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_POINTER,
+            &[ptr_input_uvec3, STORAGE_INPUT, m.ty_uvec3],
+        );
+        m.ptr_fn_float = m.fresh();
+        let pff = m.ptr_fn_float;
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_POINTER,
+            &[pff, STORAGE_FUNCTION, m.ty_float],
+        );
+        m.ptr_fn_uint = m.fresh();
+        let pfu = m.ptr_fn_uint;
+        push_inst(
+            &mut m.type_words,
+            OP_TYPE_POINTER,
+            &[pfu, STORAGE_FUNCTION, m.ty_uint],
+        );
+        // Decorations + globals are appended to type_words
+        // after all types/constants (finish reorders into
+        // SPIR-V section order via separate buffers below).
+        m.gid_var = m.fresh();
+        let mut b = 0u32;
+        while b < bindings {
+            let var = m.fresh();
+            m.buf_var.push(var);
+            b += 1;
+        }
+        // Stash decoration/global words in locals-adjacent
+        // buffer: reuse body prefix is wrong, so keep them
+        // in a dedicated tail of type_words and remember
+        // the split through struct field order in finish:
+        // types+constants first (constants appended during
+        // body emission must precede variables), therefore
+        // globals are emitted in finish(), not here.
+        let _ = (ty_array, ty_struct, ptr_buf_struct, ptr_input_uvec3);
+        m
+    }
+
+    fn fresh(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn fconst(&mut self, v: f32) -> Id {
+        let bits = v.to_bits();
+        let mut i = 0usize;
+        while i < self.fconsts.len() {
+            if self.fconsts[i].0 == bits {
+                return self.fconsts[i].1;
+            }
+            i += 1;
+        }
+        let id = self.fresh();
+        push_inst(
+            &mut self.type_words,
+            OP_CONSTANT,
+            &[self.ty_float, id, bits],
+        );
+        self.fconsts.push((bits, id));
+        id
+    }
+
+    pub fn uconst(&mut self, v: u32) -> Id {
+        let mut i = 0usize;
+        while i < self.uconsts.len() {
+            if self.uconsts[i].0 == v {
+                return self.uconsts[i].1;
+            }
+            i += 1;
+        }
+        let id = self.fresh();
+        push_inst(
+            &mut self.type_words,
+            OP_CONSTANT,
+            &[self.ty_uint, id, v],
+        );
+        self.uconsts.push((v, id));
+        id
+    }
+
+    fn emit(&mut self, op: u32, ty: Id, operands: &[u32]) -> Id {
+        let id = self.fresh();
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(ty);
+        ops.push(id);
+        let mut i = 0usize;
+        while i < operands.len() {
+            ops.push(operands[i]);
+            i += 1;
+        }
+        push_inst(&mut self.body, op, &ops[..]);
+        id
+    }
+
+    /// gl_GlobalInvocationID.x
+    pub fn gid_x(&mut self) -> Id {
+        let vec = self.emit(OP_LOAD, self.ty_uvec3, &[self.gid_var]);
+        self.emit(OP_COMPOSITE_EXTRACT, self.ty_uint, &[vec, 0])
+    }
+
+    pub fn buf_load(&mut self, binding: usize, index: Id) -> Id {
+        let zero = self.uconst(0);
+        let var = self.buf_var[binding];
+        let ptr = self.emit(
+            OP_ACCESS_CHAIN,
+            self.ptr_buf_float,
+            &[var, zero, index],
+        );
+        self.emit(OP_LOAD, self.ty_float, &[ptr])
+    }
+
+    pub fn buf_store(&mut self, binding: usize, index: Id, value: Id) {
+        let zero = self.uconst(0);
+        let var = self.buf_var[binding];
+        let ptr = self.emit(
+            OP_ACCESS_CHAIN,
+            self.ptr_buf_float,
+            &[var, zero, index],
+        );
+        push_inst(&mut self.body, OP_STORE, &[ptr, value]);
+    }
+
+    /// Params buffer float at constant index.
+    pub fn param(&mut self, index: u32) -> Id {
+        let idx = self.uconst(index);
+        self.buf_load(0, idx)
+    }
+
+    pub fn local_float(&mut self, init: Id) -> Id {
+        let id = self.fresh();
+        push_inst(
+            &mut self.locals,
+            OP_VARIABLE,
+            &[self.ptr_fn_float, id, STORAGE_FUNCTION, init],
+        );
+        id
+    }
+
+    pub fn local_uint(&mut self, init: Id) -> Id {
+        let id = self.fresh();
+        push_inst(
+            &mut self.locals,
+            OP_VARIABLE,
+            &[self.ptr_fn_uint, id, STORAGE_FUNCTION, init],
+        );
+        id
+    }
+
+    pub fn load_f(&mut self, var: Id) -> Id {
+        self.emit(OP_LOAD, self.ty_float, &[var])
+    }
+
+    pub fn load_u(&mut self, var: Id) -> Id {
+        self.emit(OP_LOAD, self.ty_uint, &[var])
+    }
+
+    pub fn store(&mut self, var: Id, value: Id) {
+        push_inst(&mut self.body, OP_STORE, &[var, value]);
+    }
+
+    fn bin_f(&mut self, op: u32, a: Id, b: Id) -> Id {
+        self.emit(op, self.ty_float, &[a, b])
+    }
+
+    pub fn fadd(&mut self, a: Id, b: Id) -> Id {
+        self.bin_f(OP_F_ADD, a, b)
+    }
+    pub fn fsub(&mut self, a: Id, b: Id) -> Id {
+        self.bin_f(OP_F_SUB, a, b)
+    }
+    pub fn fmul(&mut self, a: Id, b: Id) -> Id {
+        self.bin_f(OP_F_MUL, a, b)
+    }
+    pub fn fdiv(&mut self, a: Id, b: Id) -> Id {
+        self.bin_f(OP_F_DIV, a, b)
+    }
+    pub fn fneg(&mut self, a: Id) -> Id {
+        self.emit(OP_F_NEGATE, self.ty_float, &[a])
+    }
+    pub fn iadd(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_I_ADD, self.ty_uint, &[a, b])
+    }
+    pub fn imul(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_I_MUL, self.ty_uint, &[a, b])
+    }
+    pub fn udiv(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_U_DIV, self.ty_uint, &[a, b])
+    }
+    pub fn umod(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_U_MOD, self.ty_uint, &[a, b])
+    }
+    pub fn u_to_f(&mut self, a: Id) -> Id {
+        self.emit(OP_CONVERT_U_TO_F, self.ty_float, &[a])
+    }
+    pub fn f_to_u(&mut self, a: Id) -> Id {
+        self.emit(OP_CONVERT_F_TO_U, self.ty_uint, &[a])
+    }
+
+    fn ext1(&mut self, inst: u32, a: Id) -> Id {
+        self.emit(OP_EXT_INST, self.ty_float, &[self.ext_id, inst, a])
+    }
+    pub fn fsin(&mut self, a: Id) -> Id {
+        self.ext1(EXT_SIN, a)
+    }
+    pub fn ffloor(&mut self, a: Id) -> Id {
+        self.ext1(EXT_FLOOR, a)
+    }
+    pub fn fexp(&mut self, a: Id) -> Id {
+        self.ext1(EXT_EXP, a)
+    }
+    pub fn fexp2(&mut self, a: Id) -> Id {
+        self.ext1(EXT_EXP2, a)
+    }
+    pub fn flog2(&mut self, a: Id) -> Id {
+        self.ext1(EXT_LOG2, a)
+    }
+    pub fn fsqrt(&mut self, a: Id) -> Id {
+        self.ext1(EXT_SQRT, a)
+    }
+    pub fn fmin(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_EXT_INST, self.ty_float, &[self.ext_id, EXT_F_MIN, a, b])
+    }
+    pub fn fmax(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_EXT_INST, self.ty_float, &[self.ext_id, EXT_F_MAX, a, b])
+    }
+    pub fn fclamp(&mut self, x: Id, lo: Id, hi: Id) -> Id {
+        self.emit(
+            OP_EXT_INST,
+            self.ty_float,
+            &[self.ext_id, EXT_F_CLAMP, x, lo, hi],
+        )
+    }
+    pub fn fabs(&mut self, a: Id) -> Id {
+        // |a| = max(a, -a), exact for finite a.
+        let n = self.fneg(a);
+        self.fmax(a, n)
+    }
+
+    pub fn flt(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_F_ORD_LESS_THAN, self.ty_bool, &[a, b])
+    }
+    pub fn fge(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_F_ORD_GREATER_THAN_EQUAL, self.ty_bool, &[a, b])
+    }
+    pub fn feq(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_F_ORD_EQUAL, self.ty_bool, &[a, b])
+    }
+    pub fn ult(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_U_LESS_THAN, self.ty_bool, &[a, b])
+    }
+    pub fn ieq(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_I_EQUAL, self.ty_bool, &[a, b])
+    }
+    pub fn land(&mut self, a: Id, b: Id) -> Id {
+        self.emit(OP_LOGICAL_AND, self.ty_bool, &[a, b])
+    }
+    pub fn lnot(&mut self, a: Id) -> Id {
+        self.emit(OP_LOGICAL_NOT, self.ty_bool, &[a])
+    }
+    pub fn select_f(&mut self, cond: Id, a: Id, b: Id) -> Id {
+        self.emit(OP_SELECT, self.ty_float, &[cond, a, b])
+    }
+
+    /// Early-out guard: if !(gid < limit) return. Emitted
+    /// as selection with merge at the continuation label.
+    pub fn guard_lt(&mut self, gid: Id, limit: u32) {
+        let lim = self.uconst(limit);
+        let cond = self.ult(gid, lim);
+        let merge = self.fresh();
+        let ret = self.fresh();
+        // OpSelectionMerge merge None; OpBranchConditional
+        // cond merge ret; ret: OpReturn; merge: label.
+        push_inst(&mut self.body, 247, &[merge, 0]);
+        push_inst(
+            &mut self.body,
+            OP_BRANCH_CONDITIONAL,
+            &[cond, merge, ret],
+        );
+        push_inst(&mut self.body, OP_LABEL, &[ret]);
+        push_inst(&mut self.body, OP_RETURN, &[]);
+        push_inst(&mut self.body, OP_LABEL, &[merge]);
+    }
+
+    /// Loop scaffolding: returns (header, body, continue,
+    /// merge) label ids after emitting counter init +
+    /// header test. Caller emits body, then loop_end().
+    pub fn loop_begin(&mut self, counter: Id, limit: u32) -> [Id; 4] {
+        let zero = self.uconst(0);
+        self.store(counter, zero);
+        let header = self.fresh();
+        let body = self.fresh();
+        let cont = self.fresh();
+        let merge = self.fresh();
+        push_inst(&mut self.body, OP_BRANCH, &[header]);
+        push_inst(&mut self.body, OP_LABEL, &[header]);
+        let cur = self.load_u(counter);
+        let lim = self.uconst(limit);
+        let cond = self.ult(cur, lim);
+        push_inst(&mut self.body, OP_LOOP_MERGE, &[merge, cont, 0]);
+        push_inst(
+            &mut self.body,
+            OP_BRANCH_CONDITIONAL,
+            &[cond, body, merge],
+        );
+        push_inst(&mut self.body, OP_LABEL, &[body]);
+        [header, body, cont, merge]
+    }
+
+    pub fn loop_end(&mut self, counter: Id, labels: [Id; 4]) {
+        push_inst(&mut self.body, OP_BRANCH, &[labels[2]]);
+        push_inst(&mut self.body, OP_LABEL, &[labels[2]]);
+        let cur = self.load_u(counter);
+        let one = self.uconst(1);
+        let next = self.iadd(cur, one);
+        self.store(counter, next);
+        push_inst(&mut self.body, OP_BRANCH, &[labels[0]]);
+        push_inst(&mut self.body, OP_LABEL, &[labels[3]]);
+    }
+
+    /// Assemble the module. `bindings` must match new().
+    pub fn finish(&mut self) -> Vec<u32> {
+        let fn_id = self.fresh();
+        let entry_label = self.fresh();
+        // Function type must be declared before use; it is
+        // appended to type_words now (still section 9,
+        // before globals emitted below).
+        let ty_fn = self.fresh();
+        push_inst(
+            &mut self.type_words,
+            OP_TYPE_FUNCTION,
+            &[ty_fn, self.ty_void],
+        );
+        let mut words: Vec<u32> = Vec::new();
+        // Header: magic, version 1.0, generator 0, bound, 0.
+        words.push(0x07230203);
+        words.push(0x00010000);
+        words.push(0);
+        words.push(self.next_id);
+        words.push(0);
+        push_inst(&mut words, OP_CAPABILITY, &[1]); // Shader
+        // OpExtInstImport %ext "GLSL.std.450"
+        let name = b"GLSL.std.450\0";
+        let mut ops: Vec<u32> = Vec::new();
+        ops.push(self.ext_id);
+        let mut i = 0usize;
+        while i < name.len() {
+            let mut w = 0u32;
+            let mut j = 0usize;
+            while j < 4 && i + j < name.len() {
+                w |= (name[i + j] as u32) << (8 * j as u32);
+                j += 1;
+            }
+            ops.push(w);
+            i += 4;
+        }
+        push_inst(&mut words, OP_EXT_INST_IMPORT, &ops[..]);
+        push_inst(&mut words, OP_MEMORY_MODEL, &[0, 1]);
+        // Entry point GLCompute(5) main + interface vars.
+        let mut entry: Vec<u32> = Vec::new();
+        entry.push(5);
+        entry.push(fn_id);
+        entry.push(0x6e69616d); // "main"
+        entry.push(0);
+        entry.push(self.gid_var);
+        let mut b = 0usize;
+        while b < self.buf_var.len() {
+            entry.push(self.buf_var[b]);
+            b += 1;
+        }
+        push_inst(&mut words, OP_ENTRY_POINT, &entry[..]);
+        push_inst(
+            &mut words,
+            OP_EXECUTION_MODE,
+            &[fn_id, 17, GPU_LOCAL_SIZE, 1, 1],
+        );
+        // Decorations: BuiltIn GlobalInvocationId(28) on
+        // gid; DescriptorSet 0 / Binding b on buffers.
+        // (Block/Offset/ArrayStride need the struct/array
+        // ids: they are the 10th/9th ids allocated in
+        // new() order ext,void,bool,uint,float,uvec3,
+        // array,struct,... recompute from allocation:
+        // array = ext+6, struct = ext+7.)
+        push_inst(
+            &mut words,
+            OP_DECORATE,
+            &[self.gid_var, 11, 28],
+        );
+        let ty_array = self.ext_id + 6;
+        let ty_struct = self.ext_id + 7;
+        push_inst(&mut words, OP_DECORATE, &[ty_array, 6, 4]);
+        push_inst(&mut words, OP_DECORATE, &[ty_struct, 2]);
+        push_inst(
+            &mut words,
+            OP_MEMBER_DECORATE,
+            &[ty_struct, 0, 35, 0],
+        );
+        let mut b2 = 0usize;
+        while b2 < self.buf_var.len() {
+            push_inst(
+                &mut words,
+                OP_DECORATE,
+                &[self.buf_var[b2], 34, 0],
+            );
+            push_inst(
+                &mut words,
+                OP_DECORATE,
+                &[self.buf_var[b2], 33, b2 as u32],
+            );
+            b2 += 1;
+        }
+        // Types + constants.
+        let mut t = 0usize;
+        while t < self.type_words.len() {
+            words.push(self.type_words[t]);
+            t += 1;
+        }
+        // Globals: gid Input, buffers StorageBuffer. Their
+        // pointer types were allocated in new() after the
+        // struct: ptr_buf_struct = ext+8, ptr_input =
+        // ext+10 (ext+9 is ptr_buf_float).
+        let ptr_buf_struct = self.ext_id + 8;
+        let ptr_input = self.ext_id + 10;
+        push_inst(
+            &mut words,
+            OP_VARIABLE,
+            &[ptr_input, self.gid_var, STORAGE_INPUT],
+        );
+        let mut b3 = 0usize;
+        while b3 < self.buf_var.len() {
+            push_inst(
+                &mut words,
+                OP_VARIABLE,
+                &[ptr_buf_struct, self.buf_var[b3], STORAGE_BUFFER],
+            );
+            b3 += 1;
+        }
+        // Function.
+        push_inst(
+            &mut words,
+            OP_FUNCTION,
+            &[self.ty_void, fn_id, 0, ty_fn],
+        );
+        push_inst(&mut words, OP_LABEL, &[entry_label]);
+        let mut l = 0usize;
+        while l < self.locals.len() {
+            words.push(self.locals[l]);
+            l += 1;
+        }
+        let mut k = 0usize;
+        while k < self.body.len() {
+            words.push(self.body[k]);
+            k += 1;
+        }
+        push_inst(&mut words, OP_RETURN, &[]);
+        push_inst(&mut words, OP_FUNCTION_END, &[]);
+        words
+    }
+}
+
+/// Structural sanity of an emitted module (selftest /
+/// probe pin; real validation is vkCreateShaderModule +
+/// dispatch readback in gpu_run).
+pub fn spirv_sane(words: &Vec<u32>) -> bool {
+    if words.len() < 20 || words[0] != 0x07230203 {
+        return false;
+    }
+    if words[1] != 0x00010000 || words[3] == 0 {
+        return false;
+    }
+    // Walk instructions: every word-count must land
+    // exactly on the next instruction / end.
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            return false;
+        }
+        i += wc;
+    }
+    i == words.len()
+}
