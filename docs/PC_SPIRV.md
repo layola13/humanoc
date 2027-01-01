@@ -61,9 +61,11 @@ triangle 管线帧已做像素回读；本线证明模块与之同形态）。
 
 ## 残余 / blocked（与 blocked.rt BLOCKED_ITEMS 同步）
 
-- **GLSL → SPIR-V lowering 未做**：无 GLSL frontend（词法/语法/
-  类型检查/PlayCanvas chunk 语义映射全缺），emitter 只是其
-  下层。lit assembly 文本仍喂不了 hb_gpu Vulkan 面。
+- **完整 GLSL → SPIR-V lowering 未做**：子集 frontend 已落地
+  （文末线3节），但 uniform block 布局/mat4/texture+builtin
+  函数库/控制流/数组/struct 仍逐项 blocked，lit 全程序文本
+  仍喂不了 hb_gpu Vulkan 面；lowered lit-minimal 对已过
+  hb_gpu 消费门并真 draw 回读（下条更新）。
 - **WGSL → SPIR-V lowering 未做**：同上，WGSL chunk 仍是文本。
 - **外部 spirv-val 缺失**：结构校验 + SwiftShader 加载是本地
   替代，不是等价物；operand 类型错误（如 vec3 存入 vec4 变量）
@@ -89,6 +91,18 @@ triangle 管线帧已做像素回读；本线证明模块与之同形态）。
   pipeline 绘制（只验 module 创建）、GLSL/WGSL
   lowering（上条，Shader.ready 仍 false）。细节见
   docs/GPU_SPIKE.md「emitter 模块喂消费门」节。
+  更新（线6，2027-01-01）：lowered lit-minimal 对
+  （221w/b39 + 132w/b20）经 contract 门降低后喂同一
+  消费门（plan/字节往返/双校验/对手写 differing
+  203/119 与对 emitter 证明对 differing 208/119 双
+  word-diff 登记），`--spirv-module` SwiftShader
+  七模块真创建 + lowered 对进 pipeline draw(3)
+  回读 854x480 全 409920 像素验过，无 ICD exit 3；
+  hb_gpu selftest 756→783，旧 void-main blocked
+  探针已换新口径。emitter 证明模块本身仍只验
+  module 创建；完整 lit/WGSL 仍 blocked，
+  Shader.ready 仍 false。细节见 GPU_SPIKE.md
+  「lowered lit-minimal 对过门 + draw 回读」节。
 
 ## lit 组装 → lowering 接口契约 + truth guard（线8 shader 编译面守卫）
 
@@ -181,9 +195,11 @@ SwiftShader 真加载（probe.ml，exit 0）：emitter 证明对
 三元定位 + vec4 构造 + vColor out；glsl.frag 132w：vColor
 in + swizzle 拼接 + pcFragColor0 out）均
 `vkCreateShaderModule` 返回 0、`vkCreateGraphicsPipelines`
-返回 0，损坏模块负探针照旧拒绝。只验 module+pipeline
-创建，未 draw/回读；加载成功 ≠ 画面验收，bob traced
-唯一验收。
+返回 0，损坏模块负探针照旧拒绝。该探针只验
+module+pipeline 创建；draw/回读已由线6在 hb_gpu
+`--spirv-module` 补上（lowered 对 854x480 全像素
+验，探针帧不进 preview/台账）；加载/绘制成功 ≠
+画面验收，bob traced 唯一验收。
 
 残余：完整 lit 仍降不了（uniform block 映射、mat4、
 texture/builtin 函数库、控制流、数组/struct 是下一批墙，
@@ -192,4 +208,5 @@ f32/i32）；auto-location 须调用方对齐 vertex input/varying
 （计数暴露）；WGSL frontend 未做；spirv-val/spirv-opt 仍
 缺；hb_gpu spirv_emitter_gate 自测的旧 blocked 探针
 （`void main(){}` 期望 blocked）已被真 lowering 推翻，
-待 line2 按新口径更新（本线只提交自己路径，未改 hb_gpu）。
+已由线6按新口径更新（空 main 真降过门、uniform 仍
+blocked 命名、lowered 对过门 + draw 回读，见上）。

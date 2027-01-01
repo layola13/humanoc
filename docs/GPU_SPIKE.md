@@ -747,3 +747,67 @@ commit + 命令 + exit/帧证据，残余列写未做/未验项。未回填
   类型校验者）；fullscreen diff 对手带 varying，
   非同接口等价对。bob traced 唯一验收真相，
   GPU/fast 帧不进 preview/台账/verify。
+
+### lowered lit-minimal 对过门 + draw 回读（线6，2027-01-01）
+
+- 形态：GLSL 子集 frontend（hb_pc_spirv glsl_lower，
+  线3）落地后，`spirv_emitter_gate.rt` 新增 lowered
+  lit-minimal 对：vertex（gl_VertexID 三元定位
+  fullscreen 三角 + vColor out）/ fragment（vColor
+  in + swizzle 拼接 + pcFragColor0 out，色 =
+  TRIANGLE_RGBA），源文本与 hb_pc_spirv main.rt 探针
+  对逐字同（该 root 是二进制非库导出，故复制登记，
+  word pin 抓任一侧漂移）。降低只走 contract 门
+  （AssembledShader + ShaderCompileUnit::try_lower，
+  LoweredFromAssembly 唯一构造点，source hash 对钉）；
+  产物喂同一消费门：strict plan + 1.0 创建门 + 字节
+  往返 + 双校验对账 + word-diff 双登记（对手写
+  HAND_MODULES 与对 emitter 证明对）。
+- 登记实数（selftest pin）：lowered vertex
+  221w/bound39/iface3 vs fog fullscreen vertex
+  （189w/b37）differing 203、vs emitter fullscreen
+  （144w/b27）differing 208；lowered fragment
+  132w/bound20/iface2 vs 手写 triangle fragment
+  （78w/b14）differing 119、vs emitter solid
+  （78w/b13）differing 119；first_diff 均词 3，均非
+  byte-identical，same entry main、same stage；
+  identical 只指字节等同，不宣称语义等价。
+- 旧探针更新：emitter-gate 自测原「void main(){}
+  期望 blocked」已被真 lowering 推翻，换新口径——
+  空 main 子集内真降且过门；uniform 形态（今日
+  full lit 形状）仍 blocked=true 且命名 uExposure，
+  其 compile unit 保持 ready=false /
+  compile_blocked=true / 无半挂载；WGSL 仍 blocked。
+  子集 unit ready=true 只作用域于其源文本，
+  executed 在编译面恒 false；hb_pc_graphics
+  Shader.ready 仍 false / compile_blocked 仍 true。
+- 自测：756→783（+27）：lowered pin/contract
+  ready+hash/确定性/gated 一致/变异电池（未知
+  opcode 4416/截断/字节序翻转/bound 缩小双校验
+  同拒）/readback 期望负探针（clear 色帧、单像素
+  翻转、短 buffer 全拒），--unproved 预编译 std
+  .rti。并发线 hb_pc_spirv 在途改动期间以 HEAD
+  archive + 本线五文件隔离副本构建验证。
+- 实测：`--spirv-module` SwiftShader ICD 可逆指向
+  exit 0：手写对 + emitter 三模块 + lowered 对
+  （221w/b39、132w/b20）共七模块全经门真
+  vkCreateShaderModule，三类变异体
+  （mutant/emitter_mutant/lowered_mutant_refused）
+  均 true 驱动前拒；lowered 对进真 graphics
+  pipeline draw(3)，64x64 回读 4096 像素、默认
+  854x480 回读 409920 像素全验（每像素 =
+  fullscreen 色 ±2，clear 色不同故死管线必红）；
+  无 ICD BLOCKED exit 3 不回落 bob；--triangle
+  64x64 readback 回归 exit 0。SwiftShader 是 CPU
+  Vulkan，非真 GPU，帧率未验；探针帧不进
+  preview/台账/verify。
+- 残余（如实登记）：完整 lit 仍降不了（uniform
+  block 布局/mat4/texture+builtin 函数库/控制流
+  是下一批墙，chunk 文本仍喂不了此门）；WGSL
+  frontend 未做；emitter 证明模块本身仍只验
+  module 创建未进 pipeline（绘制的是 lowered 对）；
+  SPIR-V >1.0 创建被 Vulkan 1.0 pin 挡；扩展
+  opcode >332 大声拒；单 entry 契约；门不做类型
+  检查（无 spirv-val，驱动为类型校验者）。
+  bob traced 唯一验收真相，GPU/fast 帧不进
+  preview/台账/verify。
