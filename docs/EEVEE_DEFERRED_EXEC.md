@@ -1243,3 +1243,80 @@ envAtlas 资产、firefly-Karis/anamorphic 同前。
 SwiftShader 是 CPU Vulkan，真 GPU 帧率未验；
 帧只进 build/，不进 preview/台账，bob traced
 唯一验收。
+
+## Planar blur footprint isotropic + GGX sigma（线 7，2027-01-02 实测）
+
+基线复现（同树 SwiftShader 软件 Vulkan 非真 GPU，
+854×480，bob traced `build/bob-welcome.ppm`，即
+display 阶段轮后状态）：all 70.42 vs bob traced
+70.41（+0.0%），mean_rgb [68.7,71.6,64.1] vs
+[70.4,71.4,60.1]（B +4.0），MAE [26.94,28.11,
+27.90] 均值 27.65，corner [50,68,73] vs bob
+[46,65,60]（B 角 +13），三槽 byte reflection
++6.19 / env +2.71 / bloom +1.38、线性
++0.0069/+0.0010/+0.0167 双口径全 >0。
+
+诊断先行：factorial 6×4 格分解，左地板
+r3c0/r4c0/r5c0 的 none 格已近 bob（R -5/-6/+1），
+planar 却再叠 +21/+21/+14（G +23/+26/+18），
+而条纹核心 r4c1/r5c1 none -24/-18、planar 只补
++9/+10——反射能量被摊离条纹，不是缺能量。
+planar blur 两处 footprint 缺陷：(1) taps 采
+mirror 图像（投影已含地板透视缩短），sigma_y
+却再乘 clamp(1/cos,1,3) 掠射钳 40px——1/cos 是
+世界空间地板 footprint，在 mirror 图像空间是
+重复计数，条纹被竖直摊 ±40px；(2) sigma =
+focal*roughness*0.25 = 13.74px（地板 rough
+0.07/focal 785），而 GGX alpha=roughness² 是
+half-vector 斜率宽、反射偏差约 2*alpha，lobe
+偏差 sigma 应为 focal*2*roughness² = 7.69px，
+旧值约 1.8 倍。
+
+本轮落地：`composite::planar_blur_sigma` 改
+isotropic（sigma_y = sigma_x，删 STRETCH/Y_MAX
+常数与 cos 参数）+ sigma = focal *
+PLANAR_BLUR_DEVIATION(2.0) * roughness² 钳
+24px，CPU 参考与 planar layer GLSL 单源同式。
+GPL/BSL 一行不抄。factorial 臂实测登记：只去
+stretch MAE 均值 27.65→27.55（all 70.31、B
++3.9）；sigma 再减半（6.87px）27.29；再减半
+（3.44px）27.22 但 all 69.91（-0.7%）且条纹
+核心格 planar 掉（r3c1 +5→+4）——拒，属拟合
+bob spp4 条纹采样；ship 取推导点 2*alpha
+7.69px，非 MAE 最优点。
+
+ship 实测：all **70.08 vs bob traced 70.41
+（-0.5%）**，mean_rgb [68.5,71.2,63.8]（R
+-1.9/G -0.2/B +3.7，B +4.0→+3.7），MAE
+[26.67,27.75,27.59] 均值 27.65→27.34 三通道
+全降，none 60.52 不变，三槽 byte reflection
+**+5.84** / env **+2.71** / bloom **+1.38**、
+线性 +0.0067/+0.0010/+0.0167 双口径全 >0
+未修没（planar 贡献降是能量回条纹核心的再
+分配：左地板 planar r3c0 +21/+23/+21→
++19/+20/+20、r5c0 +14/+18/+17→+13/+17/+16
+向 bob，r4c1 核心 +9→+8 微降登记），nonbg12
+0.8273→0.8281 / nonbg24 0.6701→0.6718 向 bob
+（0.912/0.707），corner [50,68,73] 不变。
+不拿均值冒充空间收敛：侧地板 planar 叠加仍
++13~20、顶右背景 B（r0c2/r0c3 none-bob B
++30/+25）与面板位置差跨线仍在。
+
+selftest 69（planar blur 检查改 isotropic 轴
+相等 + rough0.07 sigma 7.693 + rough0.1 sigma
+15.7 二次形断言，stretch/线性 sigma 复活即
+触发负向探针；rough0 精确 sharp、rough1 双轴
+钳 24），320×180 CPU exec 同轮绿（coverage
+0.897、combine mean 0.1524 不变）。负向探针：
+未知槽 ssao exit 1、坏 ICD exit 3 BLOCKED 且
+welcome 帧 mtime 不变无假帧。
+
+残余（loud/简化登记）：侧地板 planar 叠加
+（none 已近 bob、planar 仍 +13~20 左地板，
+SSR cone 采样同型摊宽未动）、顶右背景 B、
+主体/面板位置差跨线、B +3.7、corner B +13、
+nonbg、coat 粗糙度 0.1 命名默认、TAA/jitter/
+envAtlas 资产/firefly-Karis/anamorphic loud
+blocked、真 GPU 未验（SwiftShader 软件
+Vulkan），帧只进 build/ 不进 preview/台账，
+bob traced 唯一验收。
