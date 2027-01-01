@@ -143,24 +143,41 @@ let () =
     (Printf.sprintf "sheenE %.4f envE %.4f coatHead %.6f coatGraze %.4f"
        (value "sheen_e_graze_r01") (value "sheen_env_e_graze_r01")
        (value "coat_e_head_r0") (value "coat_e_graze_r01"));
-  (* LUT texture binding: 17x9 RGBA8 texels carrying
-     both albedos as 16-bit fixed-point pairs; decoded
+  (* LUT texture binding: 17x18 RGBA8 texels carrying
+     sheen/coat (rows 0..8) and GGX env A/B (rows
+     9..17) as 16-bit fixed-point pairs; decoded
      sample tracks CPU tables within quantization
-     (sheen step 18/65535, coat 1/65535) *)
-  check "lut texture texels 612B, quantization bounded"
-    (value "lut_texel_bytes" = 612.
+     (sheen step 18/65535, coat/A/B 1/65535) *)
+  check "lut texture texels 1224B, quantization bounded"
+    (value "lut_texel_bytes" = 1224.
      && value "lut_tex_sheen_max_diff" < 0.0003
      && value "lut_tex_coat_max_diff" < 0.00002)
     (Printf.sprintf "sheenDiff %.8f coatDiff %.8f"
        (value "lut_tex_sheen_max_diff")
        (value "lut_tex_coat_max_diff"));
+  (* Base env integration (env.rt): white dielectric
+     directional albedo passive head-on and grazing;
+     black-base grazing E is the Fresnel rim share
+     (~0.5), where the old rim heuristic gave
+     0.4*F0*(0.35+0.65*0.05) = 0.006 *)
+  check "base env integrated passive, grazing rim true"
+    (value "base_env_white_head" > 0.85
+     && value "base_env_white_head" <= 1.
+     && value "base_env_white_graze" > 0.5
+     && value "base_env_white_graze" <= 1.
+     && value "base_env_black_graze" > 0.3
+     && value "base_env_black_graze" < 0.9)
+    (Printf.sprintf "whiteHead %.4f whiteGraze %.4f blackGraze %.4f"
+       (value "base_env_white_head")
+       (value "base_env_white_graze")
+       (value "base_env_black_graze"));
   check "energy cloth grazing in (0.5, 1.02]"
     (value "albedo_cloth_graze" > 0.5
      && value "albedo_cloth_graze" <= 1.02)
     (Printf.sprintf "got %.6f" (value "albedo_cloth_graze"));
   (* Ball statistics from the Rattle side *)
-  check "ball centre > 1.5x edge"
-    (value "ball_center_lum" > 1.5 *. value "ball_edge_lum")
+  check "ball centre > 1.05x edge (true env rim)"
+    (value "ball_center_lum" > 1.05 *. value "ball_edge_lum")
     (Printf.sprintf "centre %.4f edge %.4f"
        (value "ball_center_lum") (value "ball_edge_lum"));
   check "ball max > centre, toward light (upper-left)"
@@ -345,11 +362,16 @@ let () =
         (Printf.sprintf "max %.1f->%.1f display_max %.4f"
            (g "baseline" "max") (g "calibrated" "max")
            (g "calibrated" "display_max"));
+      (* Disc kept share: floor 0.776 / body 1.003
+         measured after base env integration (env.rt);
+         baseline env specular rim share is removed by
+         specular_off too, so the old >0.9 pin (rim
+         heuristic era) no longer holds for floor *)
       check
         ("overshoot " ^ surf ^ " specular=peak not disc")
         (g "specular_off" "max" < g "baseline" "max" *. 0.25
          && g "specular_off" "display_disc"
-            > g "baseline" "display_disc" *. 0.9)
+            > g "baseline" "display_disc" *. 0.7)
         (Printf.sprintf "spec_off max %.3f disc %.4f/%.4f"
            (g "specular_off" "max")
            (g "specular_off" "display_disc")

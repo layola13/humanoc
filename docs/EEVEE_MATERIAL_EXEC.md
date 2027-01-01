@@ -1015,3 +1015,70 @@ albedo 表再生 + sheen 能量归一化）登记的残余
   R16G16 float 纹理（避开 float linear 过滤
   能力依赖）；量化误差已量化登记（上），
   真显卡未验（SwiftShader 软件 Vulkan）。
+
+## base env probe integration 真执行（rim heuristic → 方向积分，SwiftShader）
+
+上一节残余「base env 仍为标注的 rim heuristic」本节攻掉
+（二选一选此项；transmission LUT 真执行未选，登记残余）。
+旧式 `(base*(1-m)+F0*0.4)*(0.35+0.65 NoV)` 发明 0.4
+specular 份额 + 线性 rim 衰减，掠射 env 反射比正入射还
+低，与 Fresnel 相反。bob traced 仍唯一验收；帧只进
+`build/`；bloom/reflect 未动。基线先复现：welcome 五比值
+body 0.879 / floor 1.127 / backdrop 1.072 / softbox
+0.899 / logo 0.959（gpu_probe，改前全绿）。
+
+- 形态（新 `env.rt`，CPU/GLSL 同式）：均匀 env 辐射
+  Le 下出射 = Le·E(NoV)，E 为已执行 base BxDF 的方向
+  albedo：`E = base*(1-m)*D + F0*A + ceiling*B`。
+  specular split-sum A/B 表（F=F0(1-q)+ceiling·q，
+  q=(1-V.H)^5）由分层半向量求积自再生（与 clearcoat
+  同估计器；交叉验证 0.04A+B 逐节点复现
+  CLEARCOAT_LUT，因 coat 即 F0=0.04/ceiling=1 的此
+  lobe），骑 binding-2 LUT 纹理扩至 17×18（rows
+  9..17，16-bit 定点对，1224B）。diffuse D：Lambert
+  (1-F(NoL))(1-F(NoV)) 乘积闭式积分
+  (1-F(NoV))(1-F0-(ceiling-F0)/21)（selftest 独立求积
+  对拍）；Oren-Nayar（diffuse_roughness>0）12 strata
+  mu 求积 + phi 积分解析（饱和 cos_phi 均值 1/pi，
+  12 strata 对 96 误差 ≤0.0023）。四处替换：
+  ball/mirror CPU、glsl/frame GLSL；sheen/coat 嵌套
+  形式保留（残余登记）。
+- 量化（2027-01-01 本机 SwiftShader 软件 Vulkan，非真
+  GPU）：白电介质 E 正入射 **0.918**、掠射（NoV
+  0.05）**0.660**，黑 base 掠射 **0.462**（旧 rim 式
+  0.006）；ball centre 0.339→0.336、edge
+  0.216→0.246（真 Fresnel rim 变亮，centre/edge 钉
+  1.5→1.05 如实改）、disc mean 0.282→0.297、峰不变
+  22.87。overshoot baseline 臂（env 开）floor disc
+  0.170→0.220、body 0.440→0.457，specular_off disc
+  保留份额 floor 0.776/body 1.003（旧 >0.9 钉改 0.7，
+  env specular rim 份额被 specular_off 一并移除）；
+  calibrated/live 臂逐字不变（live env 校准为 0），
+  welcome 五比值不变 0.879/1.127/1.072/0.899/0.959，
+  未靠 gain 追。GPU readback vs CPU mirror：lambert
+  0.2464B、oren_nayar 0.2509B、frame 0.3284B，max
+  1B、bad 0。SPIR-V fragment 6812→**8471** 词、frame
+  10705→**12334**、HDR 10621→**12250**（env GLSL
+  本体成本；gpu_probe cap 8000/12000/12000→
+  9000/13000/13000，仍远低于 const-array
+  14939/19140 与 19k abort）。selftest lib
+  118→**125**、main 106→**113**（env +7：A/B 再生+
+  被动+镜像、0.04A+B=coat 扫掠、diffuse 闭式对拍、
+  ON 极限/收敛/掠射、白 E 被动+掠射升+金属精确、
+  饱和探针、GLSL 双 fragment 有 base_env_albedo 且
+  无 rim 式/无反斜杠残留）；CPU probe（57 检查）/
+  gpu_probe 全绿；负向探针：mu<0/rough>1 饱和、
+  坏 ICD BLOCKED exit 3 无帧。
+
+### 残余（loud 登记，不假修）
+
+- 本节是**均匀 env** 探针积分；方向性 envAtlas 真采样
+  （非恒定探针辐射、roughness 预过滤 atlas）仍 blocked
+  （probe 线面）；area LTC 仍 blocked（light 线面）；
+  scene G-buffer SSS feed 仍 blocked（跨线）；
+  transmission LUT 真执行本轮二选一未选，登记待做。
+- sheen/coat env 耦合仍为嵌套近似（仅 share(NoV)
+  衰减），全耦合层积分未宣称；live welcome env_color
+  校准为 0（既有校准决定），env 积分在 ball/baseline/
+  env 臂与 GPU mirror 上实证，未擅自重开 env 追比值。
+  真显卡未验（SwiftShader 软件 Vulkan）。

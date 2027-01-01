@@ -319,17 +319,23 @@ let () =
     (value "gpu_gradient_texture_uploaded" = 1.
      && value "gpu_gradient_texel_bytes" = 16384.
      && value "gpu_gradient_gate_differs" = 1.) "";
-  (* LUT texture binding (binding 2, 17x9 RGBA8)
+  (* LUT texture binding (binding 2, 17x18 RGBA8:
+     sheen/coat rows 0..8, GGX env A/B rows 9..17)
      replaced the GLSL const arrays: fragment SPIR-V
      14939 -> 6812 words, frame 19140 -> 10705, HDR
-     19056 -> 10621 measured; caps pin the win so a
-     const-array regression trips here *)
+     19056 -> 10621 measured before base env
+     integration; base env integration (env.rt
+     GLSL twin) measured frag 8471 / frame 12334 /
+     HDR 12250, so caps raised to 9000/13000/13000
+     -- still far under the const-array sizes and
+     the 19k SwiftShader abort, and a const-array
+     regression still trips here *)
   check "lut texture uploaded, spirv words under caps"
     (value "gpu_lut_texture_uploaded" = 1.
-     && value "gpu_lut_texel_bytes" = 612.
-     && value "spirv_fragment_words" < 8000.
-     && value "spirv_frame_fragment_words" < 12000.
-     && value "spirv_frame_hdr_fragment_words" < 12000.)
+     && value "gpu_lut_texel_bytes" = 1224.
+     && value "spirv_fragment_words" < 9000.
+     && value "spirv_frame_fragment_words" < 13000.
+     && value "spirv_frame_hdr_fragment_words" < 13000.)
     (Printf.sprintf "frag %.0f frame %.0f hdr %.0f"
        (value "spirv_fragment_words")
        (value "spirv_frame_fragment_words")

@@ -37,10 +37,10 @@
 //      sheen and coat layers (nested attenuation)
 //      instead of the old flat 0.15 sheen heuristic
 //      and the missing coat env term. The base
-//      diffuse/specular env term stays the labelled
-//      rim heuristic (envAtlas IBL loud blocked in
-//      lib.rt); only the two LUT layers are exact
-//      under uniform env.
+//      diffuse/specular env term is integrated in
+//      env.rt (split-sum A/B tables ride this
+//      texture's rows 9..17); directional envAtlas
+//      sampling stays loud blocked in lib.rt.
 //
 // Grid: 17 mu nodes at mu = (i/16)^2 (dense at
 // grazing, where E moves fastest; node 0 computed
@@ -147,7 +147,11 @@ pub const CLEARCOAT_LUT: [f32; LUT_ENTRIES] = [
     0.013489, 0.012307,
 ];
 
-fn sample_lut(table: &[f32; LUT_ENTRIES], mu: f32, roughness: f32) -> f32 {
+pub fn sample_lut(
+    table: &[f32; LUT_ENTRIES],
+    mu: f32,
+    roughness: f32,
+) -> f32 {
     let u = saturate(mu).sqrt() * (LUT_MU_NODES - 1) as f32;
     let w = saturate(roughness).sqrt()
         * (LUT_ROUGH_NODES - 1) as f32;
@@ -299,11 +303,13 @@ pub fn clearcoat_albedo_quadrature(
 /// LUT texture binding (replaces the GLSL const
 /// arrays, whose dynamic indexing cost ~10k SPIR-V
 /// words per fragment and aborted SwiftShader once
-/// at 19k words): one 17x9 RGBA8 texture, texel
+/// at 19k words): one 17x18 RGBA8 texture, texel
 /// (i, j) = mu node i, roughness node j, carrying
-/// BOTH albedos as 16-bit fixed point byte pairs --
-/// R,G = sheen E / SHEEN_LUT_SCALE (max node
-/// 17.490427 < 18), B,A = clearcoat E (<= 0.973).
+/// table pairs as 16-bit fixed point byte pairs --
+/// rows 0..8: R,G = sheen E / SHEEN_LUT_SCALE (max
+/// node 17.490427 < 18), B,A = clearcoat E
+/// (<= 0.973); rows 9..17: R,G = GGX env split-sum
+/// A, B,A = B (env.rt, both <= 1).
 /// 16-bit pairs, not 8-bit channels: sheen
 /// quantization 18/65535 = 2.7e-4 abs (8-bit would
 /// be 0.07, 7% at the E ~ 1 normalization edge).
@@ -316,7 +322,7 @@ pub fn clearcoat_albedo_quadrature(
 /// b/255, q = 256*hi + lo, value = scale * q /
 /// 65535 = scale * (256*r + g) / 257.
 pub const LUT_TEX_WIDTH: u32 = 17;
-pub const LUT_TEX_HEIGHT: u32 = 9;
+pub const LUT_TEX_HEIGHT: u32 = 18;
 pub const SHEEN_LUT_SCALE: f32 = 18.0;
 
 fn encode_pair(value: f32, scale: f32) -> (u8, u8) {
@@ -342,6 +348,23 @@ pub fn lut_texture_texels() -> Vec<u8> {
         out.push(cl);
         idx += 1;
     }
+    // Rows 9..17: GGX env split-sum A/B (env.rt).
+    let mut idx = 0usize;
+    while idx < LUT_ENTRIES {
+        let (ah, al) = encode_pair(
+            crate::env::GGX_ENV_A_LUT[idx],
+            1.0,
+        );
+        let (bh, bl) = encode_pair(
+            crate::env::GGX_ENV_B_LUT[idx],
+            1.0,
+        );
+        out.push(ah);
+        out.push(al);
+        out.push(bh);
+        out.push(bl);
+        idx += 1;
+    }
     out
 }
 
@@ -357,6 +380,26 @@ pub fn lut_texture_sample(
     mu: f32,
     roughness: f32,
 ) -> [f32; 2] {
+    lut_texture_sample_rows(texels, mu, roughness, 0)
+}
+
+/// CPU mirror of the GPU GGX env A/B texture sample
+/// (rows 9..17); selftest pins it against
+/// env::ggx_env_ab within quantization.
+pub fn lut_texture_sample_ab(
+    texels: &[u8],
+    mu: f32,
+    roughness: f32,
+) -> [f32; 2] {
+    lut_texture_sample_rows(texels, mu, roughness, 9)
+}
+
+fn lut_texture_sample_rows(
+    texels: &[u8],
+    mu: f32,
+    roughness: f32,
+    row0: usize,
+) -> [f32; 2] {
     let u = saturate(mu).sqrt() * (LUT_MU_NODES - 1) as f32;
     let w = saturate(roughness).sqrt()
         * (LUT_ROUGH_NODES - 1) as f32;
@@ -364,16 +407,18 @@ pub fn lut_texture_sample(
     let j0 = (w as usize).min(LUT_ROUGH_NODES - 2);
     let fu = u - i0 as f32;
     let fw = w - j0 as f32;
+    let scale0 = if row0 == 0 {
+        SHEEN_LUT_SCALE
+    } else {
+        1.0
+    };
     let fetch = |j: usize, i: usize| -> [f32; 2] {
-        let o = (j * LUT_MU_NODES + i) * 4;
-        let sheen_q = texels[o] as f32 * 256.0
+        let o = ((j + row0) * LUT_MU_NODES + i) * 4;
+        let q0 = texels[o] as f32 * 256.0
             + texels[o + 1] as f32;
-        let coat_q = texels[o + 2] as f32 * 256.0
+        let q1 = texels[o + 2] as f32 * 256.0
             + texels[o + 3] as f32;
-        [
-            SHEEN_LUT_SCALE * sheen_q / 65535.0,
-            coat_q / 65535.0,
-        ]
+        [scale0 * q0 / 65535.0, q1 / 65535.0]
     };
     let a = fetch(j0, i0);
     let b = fetch(j0, i0 + 1);
@@ -400,7 +445,7 @@ pub fn lut_texture_sample(
 /// clearcoat_albedo, sheen_normalization,
 /// sheen_env_albedo.
 pub fn lut_glsl() -> String {
-    String::from(
+    let mut s = String::from(
         "layout(binding = 2) uniform sampler2D lut_tex;\n\
          vec2 lut_fetch(int i, int j) {\n\
          \x20    vec4 t = texelFetch(lut_tex,\n\
@@ -443,7 +488,11 @@ pub fn lut_glsl() -> String {
          \x20    float e = sheen_albedo(mu, roughness);\n\
          \x20    return e / max(1.02 * e, 1.0);\n\
          }\n",
-    )
+    );
+    // Base env integration twin (env.rt): GGX
+    // split-sum A/B from rows 9..17 + diffuse factor.
+    s.push_str(crate::env::base_env_glsl().as_str());
+    s
 }
 
 fn close(a: f32, b: f32, tol: f32) -> bool {
@@ -608,15 +657,23 @@ pub fn selftest() -> EeveeMaterialResult<usize> {
             tex_max[1] = tex_max[1].max(
                 (s[1] - clearcoat_albedo(mu, rough)).abs(),
             );
+            let ab =
+                lut_texture_sample_ab(&texels, mu, rough);
+            let ab_ref =
+                crate::env::ggx_env_ab(mu, rough);
+            tex_max[1] = tex_max[1]
+                .max((ab[0] - ab_ref[0]).abs())
+                .max((ab[1] - ab_ref[1]).abs());
             b += 1;
         }
         a += 1;
     }
     let edge = lut_texture_sample(&texels, -1.0, 5.0);
     expect(
-        texels.len() == LUT_ENTRIES * 4
+        texels.len() == LUT_ENTRIES * 8
             && LUT_TEX_WIDTH as usize == LUT_MU_NODES
-            && LUT_TEX_HEIGHT as usize == LUT_ROUGH_NODES
+            && LUT_TEX_HEIGHT as usize
+                == LUT_ROUGH_NODES * 2
             && tex_max[0] < 0.0003
             && tex_max[1] < 0.00002
             && close(edge[0], sheen_albedo(0.0, 1.0), 0.0003)
