@@ -1,0 +1,169 @@
+// Motion-blur stage execution (line6): tile flatten
+// (CPU, exec_motion::tile_flatten) -> tile texture +
+// velocity/depth texture -> fragment dilate+gather
+// (gpu_shaders MOTION_FRAGMENT_GLSL) on SwiftShader,
+// GPU-resident in the post chain between DOF and
+// bloom. Split from gpu_chain (1000-line rule); chain
+// owns stage order/params/provenance, this module owns
+// the stage mechanics. Own GLSL, upstream GPL not
+// copied; upstream compute flatten/dilate form stays
+// loud BLOCKED (chain::BLOCKED_REGISTRY). Output
+// build/ only via caller evidence; bob traced sole
+// acceptance.
+
+use crate::exec_motion::tile_flatten;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuImage, GpuOutcome, PostGpu,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{image_of_gpu, Checks};
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::PostResult;
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionStageStats {
+    pub moving_pixels: u64,
+    pub active_tiles: u64,
+    pub tiles_w: u32,
+    pub tiles_h: u32,
+    pub max_velocity_px: f64,
+    pub mean_velocity_px: f64,
+    pub mae_vs_base: f64,
+    pub max_delta_lum: f64,
+}
+
+#[derive(Drop)]
+pub struct MotionStageOutput {
+    pub image: Image,
+    /// GPU-resident stage output for the next stage;
+    /// caller destroys it after consuming.
+    pub gpu_image: GpuImage,
+    pub stats: MotionStageStats,
+}
+
+/// Run the motion stage over `base_img` (GPU) / `base`
+/// (CPU, delta quantification). One fragment draw.
+#[allow(clippy::too_many_arguments)]
+pub fn run_motion_stage(
+    gpu: &mut PostGpu,
+    motion_words: &[u32],
+    base_img: &GpuImage,
+    base: &Image,
+    depth: &[f64],
+    velocity: &[[f64; 2]],
+    samples: u32,
+    max_offset_px: f64,
+    depth_scale: f64,
+    checks: &mut Checks,
+) -> Result<MotionStageOutput, GpuOutcome> {
+    let (w, h) = (base.width, base.height);
+    let n = (w * h) as usize;
+    if depth.len() != n || velocity.len() != n {
+        return Err(GpuOutcome::Err(String::from(
+            "hb_eevee_post motion stage: depth/velocity \
+             size mismatch")));
+    }
+    let (tiles_w, tiles_h, tiles) =
+        post(tile_flatten(w, h, velocity))?;
+    let mut moving = 0u64;
+    let mut max_vel = 0.0f64;
+    let mut sum_vel = 0.0f64;
+    let mut vd: Vec<[f64; 4]> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let v = velocity[i];
+        let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        if l >= 0.5 {
+            moving += 1;
+        }
+        if l > max_vel {
+            max_vel = l;
+        }
+        sum_vel += l;
+        vd.push([v[0], v[1], depth[i], 0.0]);
+        i += 1;
+    }
+    let mut active_tiles = 0u64;
+    let mut tile_rgba: Vec<[f64; 4]> = Vec::new();
+    let mut t = 0usize;
+    while t < tiles.len() {
+        let v = tiles[t];
+        if (v[0] * v[0] + v[1] * v[1]).sqrt() >= 0.5 {
+            active_tiles += 1;
+        }
+        tile_rgba.push([v[0], v[1], 0.0, 0.0]);
+        t += 1;
+    }
+    let vd_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h, &rgba16f_bytes(&vd[..])[..],
+        "chain motion velocity/depth")?;
+    let tile_img = gpu.upload_image(
+        FORMAT_RGBA16F, tiles_w, tiles_h,
+        &rgba16f_bytes(&tile_rgba[..])[..],
+        "chain motion tiles")?;
+    let mut motion_img =
+        gpu.create_output(w, h, "chain motion blur")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, samples as f32,
+        max_offset_px as f32, depth_scale as f32,
+        tiles_w as f32, tiles_h as f32, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ];
+    let pixels = gpu.run_pass(
+        motion_words, uniform,
+        &[base_img, &vd_img, &tile_img],
+        &mut motion_img, true, "chain motion gather")?
+        .ok_or_else(|| GpuOutcome::Err(String::from(
+            "chain motion readback missing")))?;
+    gpu.destroy_image(&vd_img);
+    gpu.destroy_image(&tile_img);
+    let image = post(image_of_gpu(&pixels, w, h))?;
+    let mae = post(mean_abs_error(&image, base))?;
+    let mut max_delta = 0.0f64;
+    let mut j = 0usize;
+    while j < n {
+        let d = (luminance(image.pixels[j])
+            - luminance(base.pixels[j]))
+        .abs();
+        if d > max_delta {
+            max_delta = d;
+        }
+        j += 1;
+    }
+    // Zero velocity must be identity (search motion
+    // < 0.5px everywhere, shader passthrough; MAE
+    // tolerance covers RGBA16F upload quantization
+    // when the base is a raw CPU frame -- on a
+    // GPU-readback base it is exactly 0, as the
+    // gbuffer chain report shows).
+    if moving == 0 {
+        checks.check(
+            mae < 0.001,
+            "post-chain motion zero-velocity identity");
+    } else {
+        checks.check(
+            mae > 0.0 && max_delta > 0.0,
+            "post-chain motion moving field changes frame");
+    }
+    Ok(MotionStageOutput {
+        image,
+        gpu_image: motion_img,
+        stats: MotionStageStats {
+            moving_pixels: moving,
+            active_tiles,
+            tiles_w,
+            tiles_h,
+            max_velocity_px: max_vel,
+            mean_velocity_px: sum_vel / n as f64,
+            mae_vs_base: mae,
+            max_delta_lum: max_delta,
+        },
+    })
+}

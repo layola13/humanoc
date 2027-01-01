@@ -3,13 +3,15 @@
 语义重实现（GPL 上游只读参考、一行不抄）。原 plan/math 面
 （params/dof/film/ambient_occlusion/chain 等）不变，其上
 CPU 真执行：DOF gather/scatter、TAA 历史重投影+clamp、
-GTAO 式 AO 求值；再其上 GPU 真执行（下节）：自有 GLSL
+GTAO 式 AO 求值、motion blur tile-dilate gather；
+再其上 GPU 真执行（下节）：自有 GLSL
 经 hb_pc_spirv lowering、hb_gpu Vulkan fragment draw
 （SwiftShader），readback 与 CPU 执行器逐像素对拍；
 其上场景接线：bob traced welcome 真帧 + 解析重建场景
 深度/法线过 GTAO→DOF→TAA 全链（下节）；再其上合成
-全帧后期段：五段 GTAO→composite→DOF→TAA→film 串成
-单一 post chain 入口消费合成帧 color+depth（末节）。
+全帧后期段：GTAO→composite→DOF→motion→bloom→
+TAA→film 串成单一 post chain 入口消费合成帧
+color+depth+velocity（末节）。
 chain 集成 GPU pass（上游形态：渲染器缓冲/hiz/tile/
 overscan/cryptomatte）仍全部 loud BLOCKED
 （`chain::BLOCKED_REGISTRY` 8 项，理由已注明全帧链面）；
@@ -338,14 +340,75 @@ welcome-post-bloom、gbuffer-post-{ao-map,
 ao-composite,dof,bloom,taa,final,depth,diff-x4}，
 只进 build/。
 
+## Motion blur 真执行入链（2027-01-01）
+
+blocked 清单中 motion blur 一项做实：段序更新为
+GTAO → composite → DOF → **motion blur** → bloom →
+TAA → film（chain 36 draws/链）。执行面三件：
+`exec_motion.rt` CPU 执行器（tile flatten 32px 取
+最大速度向量 → 3×3 tile dilate 搜索运动 →
+17 tap directional gather，复用
+`motion_blur::clamp_motion/dir_compare`，深度/扩散
+交叉权重 + 残差中心权重=背景时间份额，公式与
+口径见文件头）；`gpu_shaders` MOTION fragment
+（SPIR-V 2034w，自有 GLSL，dilate 在 shader 内
+3×3 tile 循环，gather 与 CPU 同式）；
+`gpu_motion.rt` 段编排（flatten CPU、velocity+
+depth 与 tile 纹理上传、1 draw、GPU 常驻喂 bloom）。
+
+口径明说：velocity = 快门期位移 px、中心快门
+（单向量，上游 prev/next 对的线性等价，方向门按
+tap 侧符号求值）；depth 为米制视距，
+depth_scale=2.0/m（上游默认 100 假设归一化深度，
+米制下会饱和，明说不用）；gather 是近似不是快门
+积分（上游 shutter-step 重渲染仍 BLOCKED）。
+来源守卫 `MotionSource`：`StaticZero`（静态真零，
+非零场声明 loud 报错）、`AnalyticObjectProbe`
+（声明式探针）、`RendererVelocity` loud BLOCKED
+（无 velocity prepass 出口）；探针声明配零场同样
+loud。负向探针 2 项进 checks。
+
+实测（SwiftShader，72/72 checks、103 draws；CPU
+selftest 155→165，+10 motion 解析断言：双侧条纹
+衰减、远场恒等、零速恒等、常数不变、方向门、
+深度强弱、非法 loud）：
+
+```
+motion 128x64 gpu-vs-cpu mae=0.000021 max=0.000293 moving_px=512 active_tiles=4/8 streak left=0.3499 right=0.3499 far=0.0500 cpu mae_vs_input=0.021875 max_delta=0.4000
+welcome-post: motion probe cube +24px/shutter moving_px=52792 (cube_px=52792) active_tiles=63/405 mae_vs_dof=0.002519 max_delta_lum=0.3589 vs bob-traced mae=0.005514 psnr_lum=32.02dB (dof mae=0.003445 psnr=34.04dB)
+welcome-post: film-final mae=0.008362 psnr=31.10dB (pre-motion 0.007109/32.21dB)
+gbuffer-post: motion static-zero identity mae_vs_dof=0.000000 moving_px=0; film-final mae=0.013250 psnr=29.12dB (unchanged)
+```
+
+判读如实：analytic 链 cube 类 +24px/快门是声明
+探针（traced welcome 本身静态），条纹使 vs bob
+MAE 变差（DOF 段 0.003445→motion 段 0.005514、
+PSNR 34.04→32.02dB，终帧 0.007109→0.008362）——
+这是探针代价的量化，不宣称优于 traced；价值在
+gather 真执行（GPU/CPU MAE 2.1e-5、条纹双侧
+0.3499 对称、远场恒等）。目检 welcome-post-motion：
+立方左右缘水平条纹、眼睛横向微糊、softbox/地板
+不动；合成图双侧梯度条纹对称。gbuffer 链静态
+真零速度 motion 段精确恒等（mae_vs_dof=0），
+其余段数字与上轮逐位不变（film 0.013250/29.12dB），
+证明新段零速不扰动既有链。证据 PPM 新增
+welcome-post-motion、gbuffer-post-motion、
+eevee-post-gpu-motion-{input,output,cpu}，只进
+build/。残余 BLOCKED：renderer velocity prepass
+（moving camera/object 真速度场）、上游 compute
+flatten/dilate 形态、shutter-step 场景重渲染、
+prev/next 双向量与 panoramic wrap 执行面。
+
 ## Blocked（未假装完成）
 
 - chain 集成 GPU pass（上游形态）全部：DOF tile/
   half-res/resolve 与 bokeh LUT、film overscan/
   scaling/copy、TAA 上游 film 历史整流、AO hiz
-  地平线扫描、motion blur、velocity prepass、
-  cryptomatte（registry 8 项；全帧 post chain 面
-  gpu_chain 不等于上游集成接线）。
+  地平线扫描、motion blur compute 形态与
+  shutter-step 重渲染（fragment gather 已入链，
+  见上节）、velocity prepass、cryptomatte
+  （registry 8 项；全帧 post chain 面 gpu_chain
+  不等于上游集成接线）。
 - compute 路径：hb_pc_spirv compute-stage lowering loud
   BLOCKED、hb_gpu::sys 无 vkCreateComputePipelines/
   vkCmdDispatch extern——本面 fragment，不绕。

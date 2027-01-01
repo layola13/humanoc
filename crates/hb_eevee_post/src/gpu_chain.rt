@@ -1,46 +1,22 @@
-// Full-frame post chain (line6, eevee branch): one
-// entry consuming a synthesized frame's color + depth
-// (+ view position/normal for GTAO) and running the
-// five stages GPU-resident on SwiftShader at the
-// frame's own resolution:
+// Full-frame post chain (line6): color + depth
+// (+ pos/normal) through GPU-resident stages on
+// SwiftShader: GTAO -> composite -> DOF (CoC from
+// depth) -> motion blur gather (gpu_motion) ->
+// bloom -> TAA -> film accumulate/resolve.
 //
-//   GTAO horizon AO -> AO composite (color x ao)
-//   -> DOF gather (CoC derived from depth here)
-//   -> TAA history accumulation over jittered samples
-//   -> film weighted accumulation + resolve
-//      (pixel-filter weights, exposure, mist value)
+// Provenance explicit and loud (Depth/Jitter/Motion
+// source enums; renderer claims without the real
+// buffer BLOCK in validate). Docs: EEVEE_POST_EXEC.
 //
-// Provenance is explicit and loud. Depth:
-// AnalyticReconstruction (welcome_scene raycast) or
-// RendererGBuffer (hb_eevee_deferred welcome raster
-// via its build-artifact contract, gbuffer_artifact:
-// real rasterized depth/normal, 8-bit evidence
-// encoding, depth step 0.312m -- descriptor required
-// in params or validate BLOCKs the claim). Jitter:
-// ResampleSimulated (legacy bilinear, baseline),
-// FilmTableResample (film::pixel_jitter offsets
-// + static-camera zero velocity + bilinear
-// resample), RendererSamples still BLOCKED (no
-// re-rendered jittered color exists; claiming it
-// would be fabrication). See docs/EEVEE_POST_EXEC.md.
-//
-// Film semantics note, stated plainly: upstream film
-// accumulation and TAA history rectification are two
-// modes of one film system, not two sequential
-// accumulations. This chain runs them sequentially
-// because the stage list under construction is
-// GTAO/composite/DOF/TAA/film: film accumulates the
-// TAA output stream (sample 0 = first jittered frame,
-// sample k = TAA state after k frames) with
-// film::film_filter_weight weights at each sample's
-// jitter offset, then resolves (normalize, exposure
-// 2^exposure, mist factor into alpha as a value pass).
-// The double-accumulation bias toward early samples is
-// quantified against the TAA-stage frame and against
-// bob traced by the caller, not hidden. Own GLSL /
-// semantic reimplementation; upstream GPL code not
-// copied. Output never enters preview/ledger; bob
-// traced is sole acceptance.
+// Film note: upstream film accumulation and TAA
+// history rectification are two modes of one film
+// system, not two sequential accumulations; this
+// chain runs them sequentially (film accumulates
+// the TAA stream with film_filter_weight weights,
+// resolve = normalize x 2^exposure + mist value in
+// alpha), early-sample bias quantified vs bob
+// traced by the caller. Own GLSL, GPL not copied;
+// output never preview/ledger, bob sole acceptance.
 
 use crate::film::{exposure_scale, film_filter_weight};
 use crate::gbuffer_artifact::{
@@ -61,17 +37,11 @@ pub enum DepthSource {
     /// (welcome_scene today), alignment quantified by
     /// the caller against the traced frame.
     AnalyticReconstruction,
-    /// True deferred GBuffer (hb_eevee_deferred
-    /// welcome raster, SwiftShader) via its build
-    /// artifact contract (gbuffer_artifact decode).
-    /// Allowed only with a provenance descriptor in
-    /// params (gbuffer_coverage in (0,1] +
-    /// gbuffer_depth_quant_m > 0, cross-checked by
-    /// the caller against the producer stats);
-    /// claiming it without one stays loud BLOCKED.
-    /// The artifact is 8-bit evidence encoding
-    /// (depth step 0.312m), not float GBuffer --
-    /// the quant step rides in params and reports.
+    /// True deferred GBuffer via build-artifact
+    /// contract; allowed only with provenance
+    /// descriptor (coverage/quant step), else loud
+    /// BLOCKED. 8-bit evidence encoding (0.312m
+    /// step), not float GBuffer.
     RendererGBuffer,
 }
 
@@ -82,14 +52,9 @@ pub enum JitterSource {
     /// noise, exact motion = jitter delta. Understates
     /// point-sample aliasing; named, not hidden.
     ResampleSimulated,
-    /// Film sample-table jitter offsets
-    /// (film::pixel_jitter over Halton FILTER rng)
-    /// + static-camera true velocity (geometry
-    /// velocity exactly 0, motion = jitter delta,
-    /// gbuffer_artifact::static_velocity_motion),
-    /// color bilinear-resampled at those offsets
-    /// (aliasing understated). Still not
-    /// renderer re-rendered samples -- named so.
+    /// Film-table jitter offsets + static true zero
+    /// velocity, color bilinear-resampled (aliasing
+    /// understated, named so).
     FilmTableResample,
     /// True renderer jittered samples + motion buffer.
     /// BLOCKED: deferred binary takes no jitter
@@ -97,10 +62,26 @@ pub enum JitterSource {
     RendererSamples,
 }
 
+/// Where the motion-blur velocity field came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionSource {
+    /// Static scene: velocity exactly zero (true);
+    /// validate rejects nonzero under this claim.
+    StaticZero,
+    /// Declared analytic object-motion probe (scene
+    /// class displacement on a real frame). NOT
+    /// traced motion; delta vs bob quantified.
+    AnalyticObjectProbe,
+    /// Renderer velocity prepass: BLOCKED, no such
+    /// buffer export exists yet.
+    RendererVelocity,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PostChainParams {
     pub depth_source: DepthSource,
     pub jitter_source: JitterSource,
+    pub motion_source: MotionSource,
     // RendererGBuffer provenance descriptor (0/0 =
     // absent; validate BLOCKs the claim then).
     pub gbuffer_coverage: f64,
@@ -136,20 +117,22 @@ pub struct PostChainParams {
     pub bloom_knee: f64,
     pub bloom_intensity: f64,
     pub bloom_levels: u32,
+    // Motion blur gather (exec_motion conventions:
+    // shutter displacement px, depth_scale per meter).
+    pub motion_samples: u32,
+    pub motion_max_offset_px: f64,
+    pub motion_depth_scale: f64,
 }
 
 impl PostChainParams {
-    /// Welcome-frame parameters (the values the
-    /// standalone welcome wiring used, plus film:
-    /// filter radius 1.5 = FilmParams default, exposure
-    /// 0 = identity on the LDR traced frame, mist
-    /// start/distance chosen as probe values so the
-    /// mist value pass spans the scene depth range --
-    /// the welcome scene declares no mist).
+    /// Welcome-frame parameters (film radius 1.5 =
+    /// FilmParams default, exposure 0 identity, mist
+    /// probe values spanning scene depth).
     pub fn welcome() -> PostChainParams {
         PostChainParams {
             depth_source: DepthSource::AnalyticReconstruction,
             jitter_source: JitterSource::ResampleSimulated,
+            motion_source: MotionSource::StaticZero,
             gbuffer_coverage: 0.0,
             gbuffer_depth_quant_m: 0.0,
             ao_slices: 4,
@@ -179,11 +162,16 @@ impl PostChainParams {
             // (upstream 0.05 assumes HDR >> 1).
             bloom_intensity: 0.5,
             bloom_levels: 4,
+            motion_samples: 17,
+            motion_max_offset_px: 32.0,
+            // Per-meter depth compare (metric depth;
+            // upstream 100 assumes normalized depth).
+            motion_depth_scale: 2.0,
         }
     }
 }
 
-/// Lowered fragment words for the five stages.
+/// Lowered fragment words for the stages.
 #[derive(Drop)]
 pub struct PostChainWords {
     pub dof: Vec<u32>,
@@ -192,6 +180,7 @@ pub struct PostChainWords {
     pub composite: Vec<u32>,
     pub film: Vec<u32>,
     pub bloom: Vec<u32>,
+    pub motion: Vec<u32>,
 }
 
 /// Stage outputs + quantified intermediates. Region
@@ -203,6 +192,8 @@ pub struct PostChainOutput {
     pub ao_min: f64,
     pub composite: Image,
     pub dof: Image,
+    pub motion: Image,
+    pub motion_stats: crate::gpu_motion::MotionStageStats,
     pub bloom: Image,
     pub bloom_mean_delta_lum: f64,
     pub bloom_max_delta_lum: f64,
@@ -242,6 +233,7 @@ pub fn validate_post_chain(
     depth: &[f64],
     pos_view: &[[f64; 3]],
     normal_view: &[[f64; 3]],
+    velocity: &[[f64; 2]],
     params: PostChainParams,
 ) -> Result<(), GpuOutcome> {
     if params.depth_source == DepthSource::RendererGBuffer
@@ -257,9 +249,16 @@ pub fn validate_post_chain(
         return Err(blocked(
             "renderer jittered samples / motion buffer"));
     }
+    if params.motion_source
+        == MotionSource::RendererVelocity
+    {
+        return Err(blocked(
+            "renderer velocity prepass buffer"));
+    }
     let n = (color.width * color.height) as usize;
     if depth.len() != n || pos_view.len() != n
         || normal_view.len() != n
+        || velocity.len() != n
         || color.pixels.len() != n
     {
         return Err(GpuOutcome::Err(format!(
@@ -296,11 +295,48 @@ pub fn validate_post_chain(
         || params.dof_samples == 0
         || params.ao_slices == 0
         || params.ao_steps == 0
+        || params.motion_samples < 3
+        || params.motion_samples > 129
+        || params.motion_samples % 2 == 0
+        || !(params.motion_max_offset_px > 0.0)
+        || !(params.motion_depth_scale >= 0.0)
     {
         return Err(GpuOutcome::Err(String::from(
             "hb_eevee_post post-chain: invalid params \
              (focus/coc_max/mist_distance/filter_radius \
-             > 0, counts >= 1)")));
+             > 0, counts >= 1, motion taps odd)")));
+    }
+    // Velocity provenance vs field: StaticZero with a
+    // moving field, or a probe claim with no motion,
+    // is a loud mismatch, never a silent relabel.
+    let mut moving = 0u64;
+    let mut vi = 0usize;
+    while vi < n {
+        let v = velocity[vi];
+        if !v[0].is_finite() || !v[1].is_finite() {
+            return Err(GpuOutcome::Err(format!(
+                "hb_eevee_post post-chain: velocity[{}] \
+                 non-finite", vi)));
+        }
+        if (v[0] * v[0] + v[1] * v[1]).sqrt() >= 0.5 {
+            moving += 1;
+        }
+        vi += 1;
+    }
+    if params.motion_source == MotionSource::StaticZero
+        && moving > 0
+    {
+        return Err(GpuOutcome::Err(String::from(
+            "hb_eevee_post post-chain: StaticZero claim \
+             with nonzero velocity field")));
+    }
+    if params.motion_source
+        == MotionSource::AnalyticObjectProbe
+        && moving == 0
+    {
+        return Err(GpuOutcome::Err(String::from(
+            "hb_eevee_post post-chain: analytic motion \
+             probe claim with zero velocity field")));
     }
     Ok(())
 }
@@ -448,18 +484,21 @@ pub fn run_post_chain(
     depth: &[f64],
     pos_view: &[[f64; 3]],
     normal_view: &[[f64; 3]],
+    velocity: &[[f64; 2]],
     params: PostChainParams,
     checks: &mut Checks,
     report: &mut String,
 ) -> Result<PostChainOutput, GpuOutcome> {
     validate_post_chain(
-        color, depth, pos_view, normal_view, params)?;
+        color, depth, pos_view, normal_view, velocity,
+        params)?;
     let (w, h) = (color.width, color.height);
     let draws_start = gpu.draws;
     let coc = coc_from_depth(depth, params);
     report.push_str(&format!(
         "post-chain: {}x{} depth_source={} \
-         jitter_source={} samples={} focus={:.2} \
+         jitter_source={} motion_source={} \
+         samples={} focus={:.2} \
          coc_max={:.1} film_filter_radius={:.2} \
          exposure={:.2} mist_start={:.2} \
          mist_distance={:.2}\n",
@@ -478,6 +517,15 @@ pub fn run_post_chain(
             "film-table-resample+static-velocity"
         } else {
             "renderer-samples"
+        },
+        if params.motion_source
+            == MotionSource::StaticZero {
+            "static-zero"
+        } else if params.motion_source
+            == MotionSource::AnalyticObjectProbe {
+            "analytic-object-probe"
+        } else {
+            "renderer-velocity"
         },
         params.samples, params.focus_depth, params.coc_max,
         params.film_filter_radius, params.exposure,
@@ -593,14 +641,25 @@ pub fn run_post_chain(
     gpu.destroy_image(&comp_img);
     let dof = post(image_of_gpu(&dof_pixels, w, h))?;
 
+    // ---- Motion blur tile-dilate gather ----
+    let motion_out = crate::gpu_motion::run_motion_stage(
+        gpu, &words.motion[..], &dof_img, &dof,
+        depth, velocity, params.motion_samples,
+        params.motion_max_offset_px,
+        params.motion_depth_scale, checks)?;
+    gpu.destroy_image(&dof_img);
+    let motion = motion_out.image;
+    let motion_stats = motion_out.stats;
+
     // ---- Bloom pyramid -> composite ----
     let (bloom, bloom_mean_delta, bloom_delta_max) =
         crate::gpu_bloom::run_bloom(
-            gpu, &words.bloom[..], &dof_img, &dof,
+            gpu, &words.bloom[..], &motion_out.gpu_image,
+            &motion,
             params.bloom_threshold, params.bloom_knee,
             params.bloom_intensity, params.bloom_levels,
             checks)?;
-    gpu.destroy_image(&dof_img);
+    gpu.destroy_image(&motion_out.gpu_image);
 
     // ---- TAA + film over jittered samples ----
     let jitters = jitter_offsets(params);
@@ -618,13 +677,9 @@ pub fn run_post_chain(
         while y < h {
             let mut x = 0u32;
             while x < w {
-                // Bilinear resample at the jitter
-                // offset (nearest-texel of a subpixel
-                // offset is identity -- measured
-                // jitter_mae=0 -- so it cannot stand
-                // in for a jittered point sample;
-                // bilinear understates aliasing,
-                // registered in docs).
+                // Bilinear resample at jitter offset
+                // (nearest is identity, measured;
+                // bilinear understates aliasing).
                 let c = bloom.sample_bilinear(
                     x as f64 + off[0], y as f64 + off[1]);
                 let n = hash_noise(x, y, t)
@@ -756,9 +811,7 @@ pub fn run_post_chain(
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         ];
         let last = f + 1 == params.samples;
-        // TAA ping-pong: f=1 history seed -> out_a,
-        // then alternate (same schedule as before, so
-        // the TAA stage reproduces the prior baseline).
+        // TAA ping-pong from history seed.
         let got = if f == 1 {
             gpu.run_pass(
                 &words.taa[..], uniform,
@@ -892,6 +945,9 @@ pub fn run_post_chain(
     report.push_str(&format!(
         "post-chain: gtao mean={:.4} min={:.4} \
          scatter_sources={} color_max_lum={:.4} \
+         motion moving_px={} active_tiles={}/{} \
+         max_vel={:.1}px mae_vs_dof={:.6} \
+         max_delta={:.4} \
          bloom thr={:.2} knee={:.2} intensity={:.2} \
          levels={} mean_delta_lum={:.6} \
          max_delta_lum={:.6} \
@@ -900,6 +956,12 @@ pub fn run_post_chain(
          (expected {:.4}) mist_mean={:.4} \
          mist_range=[{:.4},{:.4}] draws={}\n",
         ao_mean, ao_min, scatter_sources, color_max_lum,
+        motion_stats.moving_pixels,
+        motion_stats.active_tiles,
+        motion_stats.tiles_w * motion_stats.tiles_h,
+        motion_stats.max_velocity_px,
+        motion_stats.mae_vs_base,
+        motion_stats.max_delta_lum,
         params.bloom_threshold, params.bloom_knee,
         params.bloom_intensity, params.bloom_levels,
         bloom_mean_delta, bloom_delta_max,
@@ -911,6 +973,8 @@ pub fn run_post_chain(
         ao_min,
         composite,
         dof,
+        motion,
+        motion_stats,
         bloom,
         bloom_mean_delta_lum: bloom_mean_delta,
         bloom_max_delta_lum: bloom_delta_max,

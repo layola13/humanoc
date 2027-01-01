@@ -38,7 +38,8 @@ use crate::gbuffer_artifact::{
 };
 use crate::gpu_chain::{
     run_post_chain, validate_post_chain, DepthSource,
-    JitterSource, PostChainParams, PostChainWords,
+    JitterSource, MotionSource, PostChainParams,
+    PostChainWords,
 };
 use crate::gpu_pass::{GpuOutcome, PostGpu};
 use crate::gpu_scene::{gradient_energy, Checks};
@@ -48,8 +49,15 @@ use crate::image::{
 use crate::params::PostResult;
 use crate::welcome_scene::{
     class_and_coc_counts, cube_alignment, region_mae,
-    region_mean, welcome_buffers, COC_MAX,
+    region_mean, welcome_buffers, CLASS_CUBE, COC_MAX,
 };
+
+/// Analytic object-motion probe displacement (px over
+/// the shutter, +x) assigned to the cube class on the
+/// analytic chain. Declared probe, not traced motion:
+/// the traced welcome frame is static, so the streak
+/// delta vs bob is a cost measurement, not a gain.
+pub const MOTION_PROBE_PX: f64 = 24.0;
 
 /// Previous round (6bbc1a7) TAA-stage final vs traced,
 /// the baseline this round's chain must reproduce at
@@ -141,35 +149,70 @@ pub fn run_welcome(
             && classes[3] > 1000,
         "welcome scene classes present (cube/floor/softbox)");
 
+    // Analytic object-motion probe velocity: cube
+    // class displaces MOTION_PROBE_PX over the shutter,
+    // everything else static. Named probe provenance;
+    // renderer velocity claim must BLOCK below.
+    let mut velocity: Vec<[f64; 2]> = Vec::new();
+    let mut vi = 0usize;
+    while vi < buf.class.len() {
+        velocity.push(if buf.class[vi] == CLASS_CUBE {
+            [MOTION_PROBE_PX, 0.0]
+        } else {
+            [0.0, 0.0]
+        });
+        vi += 1;
+    }
     // Loud provenance gaps: GBuffer claim without
-    // descriptor / renderer jitter claim must BLOCK,
-    // not silently simulate.
-    let params = PostChainParams::welcome();
+    // descriptor / renderer jitter / renderer velocity
+    // claims must BLOCK, not silently simulate;
+    // StaticZero claim over a moving field likewise.
+    let mut params = PostChainParams::welcome();
+    params.motion_source = MotionSource::AnalyticObjectProbe;
     let mut fake_gbuffer = params;
     fake_gbuffer.depth_source = DepthSource::RendererGBuffer;
     checks.check(
         validate_post_chain(
             &traced, &buf.depth[..], &buf.pos_view[..],
-            &buf.normal_view[..], fake_gbuffer).is_err(),
+            &buf.normal_view[..], &velocity[..],
+            fake_gbuffer).is_err(),
         "GBuffer claim w/o descriptor loud BLOCKED");
     let mut fake_jitter = params;
     fake_jitter.jitter_source = JitterSource::RendererSamples;
     checks.check(
         validate_post_chain(
             &traced, &buf.depth[..], &buf.pos_view[..],
-            &buf.normal_view[..], fake_jitter).is_err(),
+            &buf.normal_view[..], &velocity[..],
+            fake_jitter).is_err(),
         "renderer jitter provenance loud BLOCKED");
+    let mut fake_velocity = params;
+    fake_velocity.motion_source =
+        MotionSource::RendererVelocity;
+    checks.check(
+        validate_post_chain(
+            &traced, &buf.depth[..], &buf.pos_view[..],
+            &buf.normal_view[..], &velocity[..],
+            fake_velocity).is_err(),
+        "renderer velocity provenance loud BLOCKED");
+    let mut fake_static = params;
+    fake_static.motion_source = MotionSource::StaticZero;
+    checks.check(
+        validate_post_chain(
+            &traced, &buf.depth[..], &buf.pos_view[..],
+            &buf.normal_view[..], &velocity[..],
+            fake_static).is_err(),
+        "static-zero claim over moving field loud");
     report.push_str(
         "welcome-post: analytic chain first (baseline); \
-         BLOCKED renderer jitter samples (no \
-         re-rendered jittered color); true deferred \
-         GBuffer chain follows\n");
+         BLOCKED renderer jitter samples + renderer \
+         velocity prepass; motion = analytic cube \
+         probe; true deferred GBuffer chain follows\n");
 
     // ---- Full post chain on color + depth ----
     let out = run_post_chain(
         gpu, words, &traced, &buf.depth[..],
-        &buf.pos_view[..], &buf.normal_view[..], params,
-        checks, report)?;
+        &buf.pos_view[..], &buf.normal_view[..],
+        &velocity[..], params, checks, report)?;
     // Chain-derived CoC must match the scene buffer's
     // CoC (same formula, depth is the real input now).
     let mut coc_mae = 0.0;
@@ -265,6 +308,38 @@ pub fn run_welcome(
         dof_stats.gradient_energy
             < comp_stats.gradient_energy,
         "welcome DOF lowers gradient energy (defocus blur)");
+
+    // ---- Motion blur stage (analytic cube probe) ----
+    let motion_mae =
+        post(mean_abs_error(&out.motion, &traced))?;
+    let dof_mae_traced =
+        post(mean_abs_error(&out.dof, &traced))?;
+    report.push_str(&format!(
+        "welcome-post: motion probe cube +{:.0}px/shutter \
+         moving_px={} (cube_px={}) active_tiles={}/{} \
+         mae_vs_dof={:.6} max_delta_lum={:.4} \
+         vs bob-traced mae={:.6} psnr_lum={:.2}dB \
+         (dof mae={:.6} psnr={:.2}dB; static traced \
+         frame, streak is probe cost not gain)\n",
+        MOTION_PROBE_PX, out.motion_stats.moving_pixels,
+        cube_px, out.motion_stats.active_tiles,
+        out.motion_stats.tiles_w
+            * out.motion_stats.tiles_h,
+        out.motion_stats.mae_vs_base,
+        out.motion_stats.max_delta_lum,
+        motion_mae, psnr_lum(&out.motion, &traced),
+        dof_mae_traced, psnr_lum(&out.dof, &traced)));
+    checks.check(
+        out.motion_stats.moving_pixels == cube_px,
+        "welcome motion moving_px == cube mask px");
+    checks.check(
+        out.motion_stats.mae_vs_base > 0.0005
+            && out.motion_stats.max_delta_lum > 0.05,
+        "welcome motion probe streak measurable");
+    checks.check(
+        motion_mae > dof_mae_traced,
+        "welcome motion streak worsens static-frame MAE \
+         vs bob (probe cost, honestly signed)");
 
     // ---- Bloom stage ----
     let bloom_mae =
@@ -378,6 +453,8 @@ pub fn run_welcome(
         &out.composite, out_dir,
         "welcome-post-ao-composite.ppm")?;
     write_ppm(&out.dof, out_dir, "welcome-post-dof.ppm")?;
+    write_ppm(
+        &out.motion, out_dir, "welcome-post-motion.ppm")?;
     write_ppm(&out.bloom, out_dir,
         "welcome-post-bloom.ppm")?;
     write_ppm(&out.taa, out_dir, "welcome-post-taa.ppm")?;
@@ -503,10 +580,15 @@ fn run_gbuffer_chain(
     params.gbuffer_depth_quant_m = depth_quant_step_m();
     params.jitter_source =
         JitterSource::FilmTableResample;
+    // Static scene/camera: true velocity exactly zero
+    // (motion_source StaticZero default); the motion
+    // stage must be exact identity on this chain.
+    let zero_velocity =
+        vec![[0.0f64, 0.0]; gb.depth.len()];
     let out = run_post_chain(
         gpu, words, traced, &gb.depth[..],
-        &gb.pos_view[..], &gb.normal_view[..], params,
-        checks, report)?;
+        &gb.pos_view[..], &gb.normal_view[..],
+        &zero_velocity[..], params, checks, report)?;
     let (ao_contact, contact_n) =
         region_mean(&out.ao_field[..], buf, 0);
     let (ao_open, open_n) =
@@ -533,13 +615,14 @@ fn run_gbuffer_chain(
         out.ao_min, ao_contact, contact_n, ao_open,
         open_n, ao_open - ao_contact));
     report.push_str(&format!(
-        "gbuffer-post: vs bob-traced {} | {} | {} | {} | {} \
+        "gbuffer-post: vs bob-traced {} | {} | {} | {} | {} | {} \
          film mean_lum ratio={:.4} grad ratio={:.4} \
          jitter_mae={:.6} shimmer={:.6} \
          taa_mae_vs_dof={:.6} mist cube={:.4} \
          bg+softbox={:.4} chain_draws={}\n",
         stage("ao-composite", &out.composite),
         stage("dof", &out.dof),
+        stage("motion-static", &out.motion),
         stage("bloom", &out.bloom),
         stage("taa", &out.taa),
         stage("film-final", &out.film),
@@ -551,11 +634,17 @@ fn run_gbuffer_chain(
         out.shimmer_frame_to_frame,
         out.taa_mae_vs_dof, mist_cube, mist_bg,
         out.draws));
-    report.push_str(
-        "gbuffer-post: BLOCKED renderer jittered color \
-         samples + float GBuffer dump + moving-camera \
-         velocity prepass (film-table offsets + static \
-         zero velocity + bilinear resample in use)\n");
+    report.push_str(&format!(
+        "gbuffer-post: motion static-zero identity \
+         mae_vs_dof={:.6} moving_px={}; BLOCKED \
+         renderer jittered color + float GBuffer dump \
+         + moving-camera velocity prepass\n",
+        out.motion_stats.mae_vs_base,
+        out.motion_stats.moving_pixels));
+    checks.check(
+        out.motion_stats.mae_vs_base == 0.0
+            && out.motion_stats.moving_pixels == 0,
+        "gbuffer motion static-zero exact identity");
     let film_mae = post(mean_abs_error(&out.film, traced))?;
     checks.check(
         film_mae < 0.03,
@@ -582,6 +671,8 @@ fn run_gbuffer_chain(
     write_ppm(&out.composite, out_dir,
         "gbuffer-post-ao-composite.ppm")?;
     write_ppm(&out.dof, out_dir, "gbuffer-post-dof.ppm")?;
+    write_ppm(
+        &out.motion, out_dir, "gbuffer-post-motion.ppm")?;
     write_ppm(&out.bloom, out_dir,
         "gbuffer-post-bloom.ppm")?;
     write_ppm(&out.taa, out_dir, "gbuffer-post-taa.ppm")?;

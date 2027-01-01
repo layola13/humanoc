@@ -24,6 +24,9 @@ use hb_pc_spirv::blocked::ShaderStage;
 
 use crate::exec_ao::{execute_ao_cpu, AoExecParams};
 use crate::exec_dof::{execute_dof_cpu, DofExecParams};
+use crate::exec_motion::{
+    execute_motion_cpu, MotionExecParams,
+};
 use crate::exec_taa::{TaaExecParams, TaaHistory};
 use crate::gpu_pass::{
     r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuImage,
@@ -43,7 +46,7 @@ use crate::gpu_shaders::{
     lower_post_shader, AO_COMPOSITE_FRAGMENT_GLSL,
     AO_FRAGMENT_GLSL, DOF_FRAGMENT_GLSL,
     BLOOM_FRAGMENT_GLSL, FILM_FRAGMENT_GLSL,
-    TAA_FRAGMENT_GLSL,
+    MOTION_FRAGMENT_GLSL, TAA_FRAGMENT_GLSL,
 };
 use crate::gpu_welcome::run_welcome;
 use crate::image::{mean_abs_error, Image};
@@ -95,13 +98,15 @@ pub fn run_gpu_post(
         FILM_FRAGMENT_GLSL, "film fragment")?;
     let bloom_words = lower(
         BLOOM_FRAGMENT_GLSL, "bloom fragment")?;
+    let motion_words = lower(
+        MOTION_FRAGMENT_GLSL, "motion fragment")?;
     let mut report = String::new();
     report.push_str(&format!(
         "eevee-post-gpu: spirv words dof={} taa={} ao={} \
-         ao_composite={} film={} bloom={}\n",
+         ao_composite={} film={} bloom={} motion={}\n",
         dof_words.len(), taa_words.len(), ao_words.len(),
         composite_words.len(), film_words.len(),
-        bloom_words.len()
+        bloom_words.len(), motion_words.len()
     ));
     let mut gpu = PostGpu::bring_up()?;
     report.push_str(&format!(
@@ -115,6 +120,7 @@ pub fn run_gpu_post(
         composite: composite_words,
         film: film_words,
         bloom: bloom_words,
+        motion: motion_words,
     };
     let result = run_all(
         &mut gpu, &words, welcome_png,
@@ -157,6 +163,8 @@ fn run_all(
     run_taa(gpu, &words.taa[..], out_dir, checks, report)?;
     run_ao(gpu, &words.ao[..], out_dir, checks, report)?;
     run_film(gpu, &words.film[..], out_dir, checks, report)?;
+    run_motion(gpu, &words.motion[..], out_dir, checks,
+        report)?;
     // Scene wiring: traced welcome frame + reconstructed
     // depth through the full post chain GTAO ->
     // composite -> DOF -> TAA -> film (gpu_chain).
@@ -319,6 +327,106 @@ fn run_film(
     write_ppm(&samples[0], out_dir, "eevee-post-gpu-film-input.ppm")?;
     write_ppm(&gpu_img, out_dir, "eevee-post-gpu-film-output.ppm")?;
     write_ppm(&cpu, out_dir, "eevee-post-gpu-film-cpu.ppm")?;
+    Ok(())
+}
+
+/// Synthetic motion-blur check: bright foreground
+/// block (depth 3) moving +24px/shutter over static
+/// background (depth 10), GPU stage vs CPU executor
+/// on identical buffers, plus zero-velocity identity
+/// draw. Same scene as exec_motion analytic checks.
+fn run_motion(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (128u32, 64u32);
+    let npix = (w * h) as usize;
+    let params = MotionExecParams::defaults();
+    let mut img = post(Image::filled(w, h, [0.05, 0.05, 0.05]))?;
+    let mut depth = vec![10.0f64; npix];
+    let mut velocity = vec![[0.0f64, 0.0]; npix];
+    let mut y = 24u32;
+    while y < 40 {
+        let mut x = 48u32;
+        while x < 80 {
+            let i = (y * w + x) as usize;
+            img.pixels[i] = [0.9, 0.9, 0.9];
+            depth[i] = 3.0;
+            velocity[i] = [24.0, 0.0];
+            x += 1;
+        }
+        y += 1;
+    }
+    let (cpu, cpu_stats) = post(execute_motion_cpu(
+        &img, &depth[..], &velocity[..], params))?;
+    let base_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "motion synthetic base")?;
+    let stage = crate::gpu_motion::run_motion_stage(
+        gpu, words, &base_img, &img, &depth[..],
+        &velocity[..], params.samples,
+        params.max_offset_px, params.depth_scale,
+        checks)?;
+    gpu.destroy_image(&stage.gpu_image);
+    let gpu_mae = post(mean_abs_error(&stage.image, &cpu))?;
+    let mut gpu_max = 0.0f64;
+    let mut i = 0usize;
+    while i < npix {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (stage.image.pixels[i][k]
+                - cpu.pixels[i][k]).abs();
+            if d > gpu_max {
+                gpu_max = d;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    let streak_l = crate::image::luminance(
+        stage.image.get(44, 32));
+    let streak_r = crate::image::luminance(
+        stage.image.get(84, 32));
+    let far = crate::image::luminance(
+        stage.image.get(8, 32));
+    // Zero-velocity identity draw (stage checks it).
+    let zero = vec![[0.0f64, 0.0]; npix];
+    let ident = crate::gpu_motion::run_motion_stage(
+        gpu, words, &base_img, &img, &depth[..],
+        &zero[..], params.samples, params.max_offset_px,
+        params.depth_scale, checks)?;
+    gpu.destroy_image(&ident.gpu_image);
+    gpu.destroy_image(&base_img);
+    report.push_str(&format!(
+        "motion {}x{} gpu-vs-cpu mae={:.6} max={:.6} \
+         moving_px={} active_tiles={}/{} streak \
+         left={:.4} right={:.4} far={:.4} \
+         cpu mae_vs_input={:.6} max_delta={:.4}\n",
+        w, h, gpu_mae, gpu_max,
+        stage.stats.moving_pixels,
+        stage.stats.active_tiles,
+        stage.stats.tiles_w * stage.stats.tiles_h,
+        streak_l, streak_r, far,
+        cpu_stats.mae_vs_input, cpu_stats.max_delta_lum));
+    checks.check(
+        gpu_mae < 0.005,
+        "motion gpu-vs-cpu MAE < 0.005");
+    checks.check(
+        gpu_max < 0.03,
+        "motion gpu-vs-cpu max err < 0.03");
+    checks.check(
+        streak_l > 0.25 && streak_r > 0.25
+            && (far - 0.05).abs() < 0.01,
+        "motion gpu streak both sides, far identity");
+    write_ppm(&img, out_dir, "eevee-post-gpu-motion-input.ppm")?;
+    write_ppm(
+        &stage.image, out_dir,
+        "eevee-post-gpu-motion-output.ppm")?;
+    write_ppm(&cpu, out_dir, "eevee-post-gpu-motion-cpu.ppm")?;
     Ok(())
 }
 
