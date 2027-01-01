@@ -27,17 +27,28 @@
 // gradient stays only as a CPU comparison reference
 // in selftest, never uploaded.
 //
+// GGX prefilter: the linear (pre-clamp) bake is
+// convolved into a 5-level mip chain (128..8,
+// roughness = level/4, matching the fragment
+// textureLod(envAtlas, uv, roughness*4)) by
+// deterministic Hammersley GGX importance sampling
+// (split-sum first term, V = N), so roughness lod
+// now truly selects blurred radiance instead of
+// clamping to a single level. Each level is still
+// stored RGBA8 (clamp counted per level).
+//
 // Honest residuals (ledger blocked #12): capture
 // geometry placement (disc radius, floor/backdrop
 // planes, capture point = light target) is a bake
 // setup composed from frame values, NOT welcome
 // Extract geometry -- body/logo meshes are not in
 // the bake scene and no Eevee sphere-probe pass
-// runs; RGBA8 clamps the x3 glow HDR (counted in
-// stats, loud); single mip level, so the fragment
-// roughness lod clamps (no roughness prefilter
-// chain yet). bob traced remains sole acceptance;
-// baked texture and frames land in build/ only.
+// runs; RGBA8 still clamps the x3 glow HDR at
+// upload (RGBA16F atlas not yet), so convolved
+// peak hue is preserved only in the linear stats;
+// no split-sum BRDF LUT / multi-scatter term.
+// bob traced remains sole acceptance; baked
+// texture and frames land in build/ only.
 
 use crate::channels::{env_atlas_rgba, octa_decode, ENV_SIZE};
 use crate::frame::{
@@ -65,6 +76,9 @@ pub enum BakeHit {
 #[derive(Drop, Clone, Debug, PartialEq)]
 pub struct EnvBake {
     pub rgba: Vec<u8>,
+    // Linear pre-clamp radiance, rgb per texel: the
+    // GGX prefilter source (HDR glow survives here).
+    pub linear: Vec<f32>,
     pub texels: usize,
     pub glow_subsamples: usize,
     pub floor_subsamples: usize,
@@ -212,6 +226,7 @@ pub fn bake_ray(dir: [f32; 3]) -> ([f32; 3], BakeHit) {
 // RGBA8 with the clamp counted, never silent.
 pub fn bake_env_atlas() -> EnvBake {
     let mut rgba: Vec<u8> = Vec::new();
+    let mut linear: Vec<f32> = Vec::new();
     let mut glow = 0usize;
     let mut floor = 0usize;
     let mut backdrop = 0usize;
@@ -257,6 +272,7 @@ pub fn bake_env_atlas() -> EnvBake {
                     texel_clamped = true;
                 }
                 sum[k] += clamp01(acc[k]);
+                linear.push(acc[k]);
                 rgba.push(
                     (clamp01(acc[k]) * 255.0 + 0.5) as u8,
                 );
@@ -270,6 +286,7 @@ pub fn bake_env_atlas() -> EnvBake {
     let texels = ENV_SIZE * ENV_SIZE;
     EnvBake {
         rgba,
+        linear,
         texels,
         glow_subsamples: glow,
         floor_subsamples: floor,
@@ -300,6 +317,238 @@ pub fn sample_baked(rgba: &[u8], dir: [f32; 3]) -> [f32; 3] {
         rgba[at + 1] as f32 / 255.0,
         rgba[at + 2] as f32 / 255.0,
     ]
+}
+
+// ---- GGX convolve prefilter mip chain ----
+// Levels 0..4 (128/64/32/16/8), roughness level/4:
+// exactly the fragment lod = roughness*4 range, so
+// lod 0 is the sharp bake and lod 4 the roughest
+// blur. Level 0 bytes are the bake itself.
+pub const MIP_LEVELS: usize = 5;
+pub const PREFILTER_SAMPLES: usize = 256;
+
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct EnvMipChain {
+    pub levels: Vec<Vec<u8>>,
+    pub sizes: Vec<usize>,
+    // Per-level linear (pre-clamp) stats: convolve
+    // peak must fall as roughness spreads the glow.
+    pub max_linear: Vec<f32>,
+    pub mean_linear: Vec<[f32; 3]>,
+    pub clamped_texels: Vec<usize>,
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+// Hammersley point i/n with radical-inverse base 2.
+fn hammersley(i: usize, n: usize) -> [f32; 2] {
+    let mut bits = i as u32;
+    bits = (bits << 16) | (bits >> 16);
+    bits = ((bits & 0x55555555) << 1)
+        | ((bits & 0xAAAAAAAA) >> 1);
+    bits = ((bits & 0x33333333) << 2)
+        | ((bits & 0xCCCCCCCC) >> 2);
+    bits = ((bits & 0x0F0F0F0F) << 4)
+        | ((bits & 0xF0F0F0F0) >> 4);
+    bits = ((bits & 0x00FF00FF) << 8)
+        | ((bits & 0xFF00FF00) >> 8);
+    [
+        i as f32 / n as f32,
+        bits as f32 * 2.3283064e-10,
+    ]
+}
+
+fn sample_linear(bake: &EnvBake, dir: [f32; 3]) -> [f32; 3] {
+    let uv = crate::channels::octa_encode(dir);
+    let x = ((clamp01(uv[0]) * ENV_SIZE as f32) as usize)
+        .min(ENV_SIZE - 1);
+    let y = ((clamp01(uv[1]) * ENV_SIZE as f32) as usize)
+        .min(ENV_SIZE - 1);
+    let at = (y * ENV_SIZE + x) * 3;
+    [
+        bake.linear[at],
+        bake.linear[at + 1],
+        bake.linear[at + 2],
+    ]
+}
+
+// One prefiltered texel: GGX importance-sampled
+// split-sum first term around N (V = N), weighted
+// by NdotL, reading the linear HDR bake.
+fn prefilter_texel(
+    bake: &EnvBake,
+    n: [f32; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    if roughness <= 0.0 {
+        return sample_linear(bake, n);
+    }
+    let up = if n[1].abs() < 0.999 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let tangent = normalize(cross(up, n));
+    let bitangent = cross(n, tangent);
+    let alpha = roughness * roughness;
+    let a2 = alpha * alpha;
+    let mut acc = [0.0f32; 3];
+    let mut weight = 0.0f32;
+    for i in 0..PREFILTER_SAMPLES {
+        let xi = hammersley(i, PREFILTER_SAMPLES);
+        let phi = 6.2831855 * xi[0];
+        let cos_t = ((1.0 - xi[1])
+            / (1.0 + (a2 - 1.0) * xi[1]))
+            .sqrt();
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let h_local = [
+            sin_t * phi.cos(),
+            sin_t * phi.sin(),
+            cos_t,
+        ];
+        let h = normalize([
+            tangent[0] * h_local[0]
+                + bitangent[0] * h_local[1]
+                + n[0] * h_local[2],
+            tangent[1] * h_local[0]
+                + bitangent[1] * h_local[1]
+                + n[1] * h_local[2],
+            tangent[2] * h_local[0]
+                + bitangent[2] * h_local[1]
+                + n[2] * h_local[2],
+        ]);
+        let vdh = dot(n, h);
+        let l = [
+            2.0 * vdh * h[0] - n[0],
+            2.0 * vdh * h[1] - n[1],
+            2.0 * vdh * h[2] - n[2],
+        ];
+        let ndl = dot(n, l);
+        if ndl > 0.0 {
+            let c = sample_linear(bake, normalize(l));
+            for k in 0..3 {
+                acc[k] += c[k] * ndl;
+            }
+            weight += ndl;
+        }
+    }
+    if weight <= 0.0 {
+        return sample_linear(bake, n);
+    }
+    [acc[0] / weight, acc[1] / weight, acc[2] / weight]
+}
+
+pub fn prefilter_ggx(bake: &EnvBake) -> EnvMipChain {
+    let mut chain = EnvMipChain {
+        levels: Vec::new(),
+        sizes: Vec::new(),
+        max_linear: Vec::new(),
+        mean_linear: Vec::new(),
+        clamped_texels: Vec::new(),
+    };
+    for level in 0..MIP_LEVELS {
+        let size = ENV_SIZE >> level;
+        let roughness = level as f32 / 4.0;
+        let mut rgba: Vec<u8> = Vec::new();
+        let mut sum = [0.0f32; 3];
+        let mut max_linear = 0.0f32;
+        let mut clamped = 0usize;
+        for y in 0..size {
+            for x in 0..size {
+                let uv = [
+                    (x as f32 + 0.5) / size as f32,
+                    (y as f32 + 0.5) / size as f32,
+                ];
+                let c = if level == 0 {
+                    let at = (y * size + x) * 3;
+                    [
+                        bake.linear[at],
+                        bake.linear[at + 1],
+                        bake.linear[at + 2],
+                    ]
+                } else {
+                    prefilter_texel(
+                        bake,
+                        octa_decode(uv),
+                        roughness,
+                    )
+                };
+                let mut texel_clamped = false;
+                for k in 0..3 {
+                    if c[k] > max_linear {
+                        max_linear = c[k];
+                    }
+                    if c[k] > 1.0 {
+                        texel_clamped = true;
+                    }
+                    sum[k] += c[k];
+                    rgba.push(
+                        (clamp01(c[k]) * 255.0 + 0.5) as u8,
+                    );
+                }
+                if texel_clamped {
+                    clamped += 1;
+                }
+                rgba.push(255);
+            }
+        }
+        let texels = (size * size) as f32;
+        chain.levels.push(rgba);
+        chain.sizes.push(size);
+        chain.max_linear.push(max_linear);
+        chain.mean_linear.push([
+            sum[0] / texels,
+            sum[1] / texels,
+            sum[2] / texels,
+        ]);
+        chain.clamped_texels.push(clamped);
+    }
+    chain
+}
+
+// Concatenated level bytes for one mipmapped image
+// upload (level 0 first, halving each level).
+pub fn mip_chain_bytes(chain: &EnvMipChain) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for level in &chain.levels {
+        out.extend_from_slice(&level[..]);
+    }
+    out
+}
+
+// CPU mirror of GPU textureLod(envAtlas, uv,
+// roughness*4): nearest texel per level, linear
+// blend between the two bracketing levels.
+pub fn sample_mip(
+    chain: &EnvMipChain,
+    dir: [f32; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    let lod = clamp01(roughness) * 4.0;
+    let lo = (lod as usize).min(MIP_LEVELS - 1);
+    let hi = (lo + 1).min(MIP_LEVELS - 1);
+    let frac = lod - lo as f32;
+    let uv = crate::channels::octa_encode(dir);
+    let mut out = [0.0f32; 3];
+    for (level, w) in [(lo, 1.0 - frac), (hi, frac)] {
+        let size = chain.sizes[level];
+        let x = ((clamp01(uv[0]) * size as f32) as usize)
+            .min(size - 1);
+        let y = ((clamp01(uv[1]) * size as f32) as usize)
+            .min(size - 1);
+        let at = (y * size + x) * 4;
+        for k in 0..3 {
+            out[k] +=
+                chain.levels[level][at + k] as f32 / 255.0 * w;
+        }
+    }
+    out
 }
 
 fn near(a: f32, b: f32, tol: f32) -> bool {
@@ -467,6 +716,132 @@ pub fn selftest() -> Result<usize, &'static str> {
         || lowered.words.is_empty()
     {
         return Err("envbake sampler binding gate");
+    }
+    n += 1;
+
+    // GGX prefilter shape: 5 levels halving from the
+    // bake, level 0 byte-identical to the sharp bake
+    // (lod 0 unchanged), concatenated upload size is
+    // the level sum, linear source retained.
+    let chain = prefilter_ggx(&bake);
+    if chain.sizes != [128, 64, 32, 16, 8]
+        || chain.levels[0] != bake.rgba
+        || bake.linear.len() != bake.texels * 3
+        || mip_chain_bytes(&chain).len()
+            != (16384 + 4096 + 1024 + 256 + 64) * 4
+    {
+        return Err("envbake ggx mip shape");
+    }
+    n += 1;
+
+    // Determinism: same bake, same convolved bytes.
+    if prefilter_ggx(&bake).levels != chain.levels {
+        return Err("envbake ggx determinism");
+    }
+    n += 1;
+
+    // Convolve peak falls monotonically with
+    // roughness (glow energy spreads, not copied):
+    // every level peak below the previous, roughest
+    // well under the x3 sharp peak, clamp count
+    // shrinks as HDR peak leaves RGBA8 saturation.
+    let mut peak_ok = chain.max_linear[0] > 2.0
+        && chain.max_linear[4] < chain.max_linear[0] * 0.6;
+    for level in 1..MIP_LEVELS {
+        peak_ok = peak_ok
+            && chain.max_linear[level]
+                < chain.max_linear[level - 1]
+            && chain.clamped_texels[level]
+                <= chain.clamped_texels[level - 1];
+    }
+    if !peak_ok {
+        return Err("envbake ggx peak spread");
+    }
+    n += 1;
+
+    // Contrast: level 1 std rises above level 0
+    // (HDR glow spreads out of RGBA8 clamp into
+    // more bright texels -- measured 0.155->0.180),
+    // then strictly falls every level as blur wins
+    // (0.148/0.100/0.084), roughest under 60% of
+    // sharp. Wrong roughness order breaks this.
+    let mut stds: Vec<f32> = Vec::new();
+    for level in 0..MIP_LEVELS {
+        let bytes = &chain.levels[level];
+        let texels = chain.sizes[level] * chain.sizes[level];
+        let mut mean = 0.0f32;
+        for i in 0..texels {
+            mean += (bytes[i * 4] as f32
+                + bytes[i * 4 + 1] as f32
+                + bytes[i * 4 + 2] as f32)
+                / (3.0 * 255.0);
+        }
+        mean /= texels as f32;
+        let mut var = 0.0f32;
+        for i in 0..texels {
+            let lum = (bytes[i * 4] as f32
+                + bytes[i * 4 + 1] as f32
+                + bytes[i * 4 + 2] as f32)
+                / (3.0 * 255.0);
+            var += (lum - mean) * (lum - mean);
+        }
+        stds.push((var / texels as f32).sqrt());
+    }
+    if !(stds[1] > stds[0]
+        && stds[2] < stds[1]
+        && stds[3] < stds[2]
+        && stds[4] < stds[3]
+        && stds[4] < stds[0] * 0.6)
+    {
+        return Err("envbake ggx contrast fall");
+    }
+    n += 1;
+
+    // Energy roughly preserved, not invented: each
+    // level linear mean stays within 30% of level 0
+    // (octahedral texels are not equal solid angle,
+    // so exact preservation is not claimed).
+    let base_mean = (chain.mean_linear[0][0]
+        + chain.mean_linear[0][1]
+        + chain.mean_linear[0][2])
+        / 3.0;
+    let mut energy_ok = base_mean > 0.0;
+    for level in 1..MIP_LEVELS {
+        let m = (chain.mean_linear[level][0]
+            + chain.mean_linear[level][1]
+            + chain.mean_linear[level][2])
+            / 3.0;
+        energy_ok = energy_ok
+            && m > base_mean * 0.7
+            && m < base_mean * 1.3;
+    }
+    if !energy_ok {
+        return Err("envbake ggx energy");
+    }
+    n += 1;
+
+    // Lod mapping (CPU mirror of textureLod rough*4):
+    // roughness 0 = sharp bake sample, roughness 1
+    // dims the glow direction and lifts the dark
+    // floor direction (spread both ways), roughness
+    // past 1 clamps to the roughest level. Swapped
+    // roughness would invert both inequalities.
+    let glow_dir =
+        normalize(sub(LIGHT_POS[1], CAPTURE_POS));
+    let sharp = sample_mip(&chain, glow_dir, 0.0);
+    let rough = sample_mip(&chain, glow_dir, 1.0);
+    let over = sample_mip(&chain, glow_dir, 2.0);
+    let baked_glow = sample_baked(&bake.rgba[..], glow_dir);
+    let floor_sharp =
+        sample_mip(&chain, [0.0, -1.0, 0.0], 0.0);
+    let floor_rough =
+        sample_mip(&chain, [0.0, -1.0, 0.0], 1.0);
+    if !near(sharp[0], baked_glow[0], 0.01)
+        || !(rough[0] < sharp[0] - 0.05)
+        || !near(over[0], rough[0], 0.001)
+        || !(floor_rough[1] > floor_sharp[1] + 0.01)
+    {
+        return Err("envbake ggx lod mapping");
     }
     n += 1;
 

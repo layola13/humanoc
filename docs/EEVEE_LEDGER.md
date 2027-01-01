@@ -26,7 +26,15 @@
   真执行：envAtlas 纹理改为场景烘焙（envbake 八面体
   128² texel ×16 子采样射线打 welcome frame 值组成的
   捕获场景）替代解析生成渐变，绑定 1 真采样（见
-  「envAtlas 场景烘焙」节）；planar/shadow 纹理仍生成数据。本线 bloom 已从
+  「envAtlas 场景烘焙」节）；planar/shadow 纹理仍生成数据。
+  本轮再补 blocked #12 一项真执行：envAtlas GGX convolve
+  预滤波 mip 链（线性 HDR 烘焙值 Hammersley 重要性采样
+  256/ texel，5 级 128→8、roughness=level/4 对齐
+  fragment lod=roughness×4，mipmapped image 真上传
+  SwiftShader 五带真采样，env lum 24.7→25.2、all
+  27.9→28.1，maxLod=0 负向探针逐数回到 24.7/27.9
+  证 mip>0 真被采样；见「envAtlas GGX 预滤波」节）。
+  语义抄入仍 0，未抄 0 ≠ 抄完。本线 bloom 已从
   extract 单项扩到自有 GLSL 金字塔真执行
   （extract→4×down tent→4×up-add→composite，
   10 draw，合成 welcome 向量场景、非场景 pass
@@ -235,11 +243,15 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     fragment 并真 draw。本轮出清一项：envAtlas
     纹理由解析生成渐变换成场景烘焙（envbake，
     welcome frame 值捕获场景射线烘焙，绑定 1 真
-    采样，见「envAtlas 场景烘焙」节）。仍 blocked：
+    采样，见「envAtlas 场景烘焙」节）；再出清一项：
+    roughness 预滤波 mip 链（GGX convolve 5 级，
+    lod 不再 clamp 单层，见「envAtlas GGX 预滤波」
+    节）。仍 blocked：
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、HDR atlas
-    （RGBA8 clamp x3 glow，483 texel 计数）、
-    roughness 预滤波 mip 链（单层、lod clamp）、
+    （RGBA16F 未接：各 mip 级仍 RGBA8 存储，level0
+    clamp 483 texel、level1 145、level2+ 0，计数
+    不静默）、split-sum BRDF LUT/多重散射项、
     planar pass 真渲染反射图、shadow atlas/tilemap/
     VSM 生成与更新、welcome 行请求通道位与场景
     纹理绑定。bloom blur/composite 本线已自有
@@ -350,12 +362,14 @@ traced 的差距各线自报如上，bob traced 仍唯一验收。
   （blocked #3），body 仍 134/134 loud blocked
   （blocked #1），无预览，bob traced 唯一验收。
   （本轮全帧 draw 见场景接线节，帧只落 build/。）
-- selftest 69 checks（registry 11 + variant 11 + emit 11 +
-  welcome 4 + frame 7 + channels 8 + envbake 8 +
+- selftest 75 checks（registry 11 + variant 11 + emit 11 +
+  welcome 4 + frame 7 + channels 8 + envbake 14 +
   bloom 9），`--unproved` + 预编译 std `.rti`
-  实跑通过（compose 复测 HEAD `72dcda9`：
-  bloom_probe.ml + probe.ml 双 exit 0，五带/
-  halo/core/严格门 words 与 `270c601` 逐数
+  实跑通过（本轮 GGX 预滤波：probe.ml +
+  bloom_probe.ml 双 exit 0，五带 env/all
+  25.2/28.1、halo/core/严格门 words 不变，
+  compose 复测 HEAD `72dcda9` 时为 69 checks
+  且五带与 `270c601` 逐数
   复现无回归，语义面仍 0 与执行面分开登记）。
   hb_cli 全量 selftest 本轮未复测（协调者复测
   口径不变）。
@@ -522,8 +536,48 @@ build/。selftest 新增 envbake 8 checks（形状/确定性、
 命中记账、glow 色相/饱和、地板/背景/world 三区、
 HDR clamp 记账、盘缘部分 texel、与生成渐变差异、
 严格门绑定），总数 50→58。残余见 #12：Extract
-几何 probe 烘焙、HDR atlas、roughness 预滤波 mip
-链仍 blocked；语义抄入仍 0，未抄 0 ≠ 抄完。
+几何 probe 烘焙、HDR atlas 仍 blocked（预滤波
+mip 链后已出清，见下节）；语义抄入仍 0，
+未抄 0 ≠ 抄完。
+
+### envAtlas GGX 预滤波 mip 链（本轮，blocked #12 再出清一项）
+
+语义面（`envbake::prefilter_ggx`，自有重实现、无
+上游 body）：烘焙保留线性 pre-clamp radiance
+（`EnvBake.linear`，x3 glow HDR 不再只剩计数），
+split-sum 第一项 GGX 重要性采样卷积（V=N、
+alpha=roughness²、Hammersley 确定性 256 样本/
+texel、NdotL 加权、读线性源）出 5 级 mip
+128/64/32/16/8，roughness=level/4 与 fragment
+`textureLod(envAtlas, uv, roughness*4)` 全程
+对齐；level0 字节与锐烘焙逐字节相同（lod0
+不变）。CPU `sample_mip` 镜像 GPU lod 混合。
+
+执行面（单独计数，SwiftShader 软件 Vulkan 非
+真显卡，854×480，帧只落 build/）：每级
+max_linear 2.961/2.490/0.923/0.470/0.389 单调
+下降（glow 能量摊开）、mean_linear 均值
+0.216→0.223（+3%，八面体 texel 非等立体角，
+不称精确守恒）、RGBA8 clamp texel
+483/145/0/0/0、lum std 0.155→0.180（HDR 摊出
+clamp 的亮 texel 增多）后 0.148/0.100/0.084
+严格下降。mipmapped image（87296B 拼接）真
+上传绑定 1、sampler mip LINEAR/maxLod 4，五带
+lum 17.5/25.2/26.7/16.2/28.1（env +7.7、all
++10.6；单层时 24.7/27.9、+7.2/+10.4，floor
+roughness 0.07→lod 0.28 三线性入 level1 摊开
+的 glow 如实变亮，过冲门仍过）。负向探针：
+`HB_ENV_MAX_LOD=0` 钳 lod 回 level0，五带逐数
+复现单层 24.7/27.9——证 mip>0 真被 GPU 采样、
+且 level0 未被改动；selftest 双边钉峰值/std/
+能量/lod 映射（roughness 互换即翻转不等式）。
+selftest envbake 8→14、总数 69→75；probe.ml +
+bloom_probe.ml 双 exit 0，bloom 数字不变
+（halo 5.08/255、core_px 10774）。残余 #12：
+RGBA16F atlas（各级仍 RGBA8，level0/1 clamp
+如上）、split-sum BRDF LUT/多重散射、Extract
+几何 probe 烘焙仍 blocked；语义抄入仍 0，
+未抄 0 ≠ 抄完，bob traced 唯一验收。
 
 ### bloom 金字塔 + bright core + 过冲收敛（`3ddace3`/`92b347f` + 本轮）
 
@@ -606,15 +660,15 @@ bob traced 唯一验收，帧不进 preview/相似度。
   + variant + emit + welcome + frame（全帧 shader 段）+
   channels（envAtlas/planar/shadow/bloom 发射+CPU 解析+
   过冲收敛分配/PCF 半影）+
-  envbake（envAtlas 场景烘焙）+ bloom（金字塔 +
-  bright core + 过冲收敛 factorial）+
+  envbake（envAtlas 场景烘焙 + GGX 预滤波 mip 链）+
+  bloom（金字塔 + bright core + 过冲收敛 factorial）+
   selftest + main/probe.ml/bloom_probe.ml GPU 探针）。
   每行：name/domain/stage/lines/line。
-- selftest 69 checks（census/stage/线拆/唯一性/body
+- selftest 75 checks（census/stage/线拆/唯一性/body
   全量 loud + variant 全枚举/emit 通道 lowering 与
   负向探针/welcome 10 行→5 key/frame 绑定打包与
   通道五带形状/channels CPU 解析与过冲收敛钉/
-  envbake 烘焙记账/bloom 金字塔双边带与 factorial），
+  envbake 烘焙+GGX 卷积记账/bloom 双边带与 factorial），
   `--unproved` + 预编译 std `.rti` 实跑通过。
 - 铁律：文件 ≤1000 行、无 .py/.js、无反射、std .rti 复用。
 

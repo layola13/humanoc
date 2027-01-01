@@ -37,7 +37,8 @@ bob traced 唯一验收、帧只落 `build/`、SwiftShader 为
 - 残余 blocked（台账 #12）：捕获几何是烘焙 setup 非
   welcome Extract 几何（body/logo 不在烘焙场景、无
   Eevee sphere-probe pass）；RGBA8 丢 x3 glow HDR
-  色相；单 mip 层、roughness lod clamp、无预滤波链；
+  色相；单 mip 层、roughness lod clamp（后已由
+  GGX 预滤波链出清，见末节）；
   planar/shadow 纹理仍生成数据，planar pass / shadow
   atlas 未接。bloom blur/composite 后已自有金字塔
   真执行（合成输入，见下节），场景 HDR 接线仍 blocked。
@@ -77,3 +78,34 @@ mean 26.25（scene 21.32）、GPU-vs-CPU mae
 0.002B/max 1B/within2 100%，corrupted
 composite 被拒。收敛 ≠ 与 bob traced 对齐
 （本线无场景帧对照），bob traced 唯一验收。
+
+## envAtlas GGX convolve 预滤波 mip 链（2027-01-01，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：`envbake::prefilter_ggx` 自有重实现——
+烘焙保留线性 pre-clamp radiance，split-sum
+第一项 GGX 重要性采样（V=N、alpha=roughness²、
+Hammersley 256 样本/texel、NdotL 加权）卷积
+5 级 mip 128/64/32/16/8，roughness=level/4
+对齐 fragment lod=roughness×4，level0 与锐
+烘焙逐字节相同。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 `build/`）：max_linear/级
+2.961/2.490/0.923/0.470/0.389 单调降，
+mean_linear 均值 0.216→0.223（+3%，不称精确
+守恒），clamp texel 483/145/0/0/0，lum std
+0.155→0.180→0.148→0.100→0.084。mipmapped
+image 87296B 真上传绑定 1（sampler mip
+LINEAR、maxLod 4），五带 lum
+17.5/25.2/26.7/16.2/28.1（单层
+24.7/27.9，lod 0.28 入 level1 如实变亮，
+过冲门仍过）；严格门 words 不变（env
+2259/483）。负向探针 `HB_ENV_MAX_LOD=0`
+逐数复现单层 24.7/27.9，证 mip>0 真采样且
+level0 未动；selftest 69→75（envbake +6：
+形状/确定性/峰值摊开/std 双边/能量/lod
+映射），probe+bloom_probe 双 exit 0、bloom
+数字不变。残余 blocked #12：RGBA16F atlas
+（各级仍 RGBA8）、BRDF LUT/多重散射、Extract
+几何 probe 烘焙；bob traced 唯一验收。

@@ -162,17 +162,18 @@ static Handle new_cmd(void) {
     if (r != 0) { printf("FAIL cmd begin -> %d\n", r); exit(1); }
     return cmd;
 }
-/* Upload one texture (RGBA8 or D32 depth) from a file:
-   staging buffer -> copy -> SHADER_READ_ONLY. */
+/* Upload texture (mips>1: concatenated halving levels,
+   envAtlas GGX chain; HB_ENV_MAX_LOD=0 clamps lod to
+   level 0 for the mip-visibility negative probe). */
 static void make_texture(const char* path, uint32_t w, uint32_t h,
-        uint32_t format, uint32_t aspect, int compare,
+        uint32_t format, uint32_t aspect, int compare, int mips,
         Handle* out_view, Handle* out_sampler) {
     long n; unsigned char* data = read_file(path, &n);
     Handle smem = NULL;
     Handle sbuf = make_buffer((uint64_t)n, 1, &smem); /* TRANSFER_SRC */
     fill_buffer(smem, data, (size_t)n);
-    struct ImageCI ici = {14, NULL, 0, 1, format, w, h, 1, 1, 1, 1, 0,
-        4 | 2, 0, 0, NULL, 0}; /* SAMPLED|TRANSFER_DST */
+    struct ImageCI ici = {14, NULL, 0, 1, format, w, h, 1,
+        (uint32_t)mips, 1, 1, 0, 4 | 2, 0, 0, NULL, 0};
     Handle image = NULL;
     VkResult r = vkCreateImage(dev_g, &ici, NULL, &image);
     if (r != 0) { printf("FAIL tex image %s -> %d\n", path, r); exit(1); }
@@ -182,11 +183,18 @@ static void make_texture(const char* path, uint32_t w, uint32_t h,
     if (r != 0) { printf("FAIL tex bind -> %d\n", r); exit(1); }
     Handle cmd = new_cmd();
     struct ImageBarrier bar = {45, NULL, 0, 0x1000, 0, 7,
-        UINT32_MAX, UINT32_MAX, image, aspect, 0, 1, 0, 1};
+        UINT32_MAX, UINT32_MAX, image, aspect, 0,
+        (uint32_t)mips, 0, 1};
     vkCmdPipelineBarrier(cmd, 1, 0x1000, 0, 0, NULL, 0, NULL, 1, &bar);
-    struct BufferImageCopy copy = {0, 0, 0, aspect, 0, 0, 1,
-        0, 0, 0, w, h, 1};
-    vkCmdCopyBufferToImage(cmd, sbuf, image, 7, 1, &copy);
+    uint64_t off = 0;
+    for (int lv = 0; lv < mips; lv++) {
+        uint32_t lw = w >> lv, lh = h >> lv;
+        struct BufferImageCopy copy = {off, 0, 0, aspect,
+            (uint32_t)lv, 0, 1, 0, 0, 0, lw, lh, 1};
+        vkCmdCopyBufferToImage(cmd, sbuf, image, 7, 1, &copy);
+        off += (uint64_t)lw * lh * 4; /* RGBA8/D32: 4B */
+    }
+    if ((long)off != n) { printf("FAIL tex bytes %s\n", path); exit(1); }
     bar.srcAccess = 0x1000; bar.dstAccess = 0x20;
     bar.oldLayout = 7; bar.newLayout = 5;
     vkCmdPipelineBarrier(cmd, 0x1000, 0x80, 0, 0, NULL, 0, NULL, 1, &bar);
@@ -194,15 +202,19 @@ static void make_texture(const char* path, uint32_t w, uint32_t h,
     if (r != 0) { printf("FAIL tex cmd end -> %d\n", r); exit(1); }
     submit_wait(cmd);
     struct ImageViewCI ivci = {15, NULL, 0, image, 1, format,
-        {0, 0, 0, 0}, aspect, 0, 1, 0, 1};
+        {0, 0, 0, 0}, aspect, 0, (uint32_t)mips, 0, 1};
     r = vkCreateImageView(dev_g, &ivci, NULL, out_view);
     if (r != 0) { printf("FAIL tex view -> %d\n", r); exit(1); }
-    uint32_t filter = compare ? 0 : 1; /* shadow NEAREST, else LINEAR */
-    struct SamplerCI sci = {31, NULL, 0, filter, filter, 0, 2, 2, 2,
-        0, 0, 1.0f, compare ? 1u : 0u, 3, 0, 4.0f, 0, 0};
+    uint32_t filter = compare ? 0 : 1;
+    const char* lod_s = mips > 1 ? getenv("HB_ENV_MAX_LOD") : NULL;
+    float maxlod = lod_s ? (float)atof(lod_s) : 4.0f;
+    struct SamplerCI sci = {31, NULL, 0, filter, filter,
+        mips > 1 ? 1u : 0u, 2, 2, 2, 0,
+        0, 1.0f, compare ? 1u : 0u, 3, 0, maxlod, 0, 0};
     r = vkCreateSampler(dev_g, &sci, NULL, out_sampler);
     if (r != 0) { printf("FAIL sampler -> %d\n", r); exit(1); }
-    printf("texture %s %ux%u fmt %u uploaded+sampled\n", path, w, h, format);
+    printf("texture %s %ux%u fmt %u mips %d maxlod %.1f sampled\n",
+           path, w, h, format, mips, maxlod);
 }
 static uint32_t find_mem(uint32_t typeBits, uint32_t want) {
     unsigned char props[1024]; memset(props, 0, sizeof(props));
@@ -387,11 +399,8 @@ int main(int argc, char** argv) {
         if (mr != 0) { printf("FAIL module creation\n"); return 1; }
     }
 
-    /* Pipeline link: descriptor set 0 binding 0 uniform
-       buffer (fragment stage) for the synthesized loose-
-       uniform block; vertex inputs aPos/aNormal/aColor
-       vec3 at locations 0/1/2 matching the own vertex
-       companion (aColor feeds the welcome body vColor). */
+    /* Pipeline link: set0/binding0 uniform; aPos/aNormal/
+       aColor vec3 at locations 0/1/2. */
     struct DescBinding dbinding = {0, 6, 1, 16, NULL};
     struct DescLayoutCI dslci = {32, NULL, 0, 1, &dbinding};
     Handle dsl = NULL;
@@ -439,15 +448,9 @@ int main(int argc, char** argv) {
         vkDestroyPipeline(dev, pipeline, NULL);
     }
 
-    /* Negative: corrupted fragment (unknown opcode word)
-       must not link. Module creation alone lazily accepts
-       it (observed this probe, 2027-01-01), so rejection
-       is checked at pipeline creation. SwiftShader may
-       segfault on invalid SPIR-V instead of returning an
-       error (observed 2026-12-31 in hb_pc_spirv probe), so
-       the attempt runs in a forked child: error return OR
-       death by signal both count as rejection, acceptance
-       (child exit 0) is the failure. */
+    /* Negative: corrupted fragment must not link; forked
+       child, error OR signal death = rejection (SwiftShader
+       may segfault on invalid SPIR-V), exit 0 = failure. */
     uint32_t* bad = malloc(first_frag_words * 4);
     memcpy(bad, first_frag, first_frag_words * 4);
     bad[5] = (2u << 16) | 9999u;
@@ -481,16 +484,9 @@ int main(int argc, char** argv) {
     if (!rejected) { printf("FAIL corrupted module accepted\n"); return 1; }
     printf("corrupted module rejected\n");
 
-    /* ---- Welcome frame draw: 854x480, 5 bands (one per
-       distinct variant, representative row each:
-       lit/floor, unlit/glow_l, body-coat-vcolor/body,
-       logo-emission/logo, world-background/world), each
-       band a fullscreen triangle through its frame
-       pipeline with its packed std140 uniform buffer
-       bound at set 0 binding 0. Readback -> PPM in
-       build/ only + per-band pixel statistics. This is
-       a shader-segment draw, not an Eevee pass and not
-       acceptance evidence (bob traced sole truth). */
+    /* Welcome frame: 854x480 5 variant bands, packed
+       uniforms set0/binding0, PPM build/ only; shader
+       segment, not Eevee pass/acceptance (bob traced). */
     {
         const uint32_t W = 854, H = 480, BAND = 96;
         Handle queue = NULL;
@@ -654,20 +650,16 @@ int main(int argc, char** argv) {
         vkUnmapMemory(dev, rmem);
         printf("frame ppm -> %s (build/ only, not preview/ledger)\n",
                argv[20]);
-        /* ---- Channel frame: floor row, 5 bands
-           none/env/planar/shadow/all, scene-baked
-           envAtlas + generated planar/shadow bound
-           at bindings 1..3 (octahedral/planar/PCF).
-           Reflect channels truly sample; verdicts are
-           the CPU-analytic directions (env/planar
-           brighten, shadow darkens centre). ---- */
+        /* Channel frame: floor 5 bands none/env/planar/
+           shadow/all; GGX-mip envAtlas + generated planar/
+           shadow at bindings 1..3. */
         queue_g = queue; cpool_g = cpool;
         Handle tex_view[3], tex_sampler[3];
-        make_texture(argv[31], 128, 128, 37, 1, 0,
+        make_texture(argv[31], 128, 128, 37, 1, 0, 5,
                      &tex_view[0], &tex_sampler[0]);
-        make_texture(argv[32], 256, 256, 37, 1, 0,
+        make_texture(argv[32], 256, 256, 37, 1, 0, 1,
                      &tex_view[1], &tex_sampler[1]);
-        make_texture(argv[33], 256, 256, 126, 2, 1,
+        make_texture(argv[33], 256, 256, 126, 2, 1, 1,
                      &tex_view[2], &tex_sampler[2]);
         struct DescBinding cbind[4] = {
             {0, 6, 1, 16, NULL}, {1, 1, 1, 16, NULL},
