@@ -1,0 +1,136 @@
+// Post-chain sampling helpers (line6): CoC from
+// depth, jitter tables/offsets by provenance, film
+// sample weights + CPU film resolve reference, and
+// the deterministic hash noise for jittered frames.
+// Split from gpu_chain (1000-line rule); gpu_chain
+// re-exports these so the public face is unchanged.
+// Own code, upstream GPL not copied; bob traced
+// sole acceptance.
+
+use crate::film::{exposure_scale, film_filter_weight};
+use crate::gbuffer_artifact::film_jitter_offsets;
+use crate::gpu_chain::{JitterSource, PostChainParams};
+use crate::image::Image;
+use crate::params::{clamp_f, PostResult};
+
+/// CoC field from depth (chain owns the derivation so
+/// depth is the real DOF input, not a precomputed CoC).
+pub fn coc_from_depth(
+    depth: &[f64],
+    params: PostChainParams,
+) -> Vec<f64> {
+    let mut coc: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < depth.len() {
+        coc.push(clamp_f(
+            params.coc_scale
+                * (1.0 - params.focus_depth / depth[i]),
+            -params.coc_max, params.coc_max));
+        i += 1;
+    }
+    coc
+}
+
+/// Deterministic jitter table (subpixel offsets, px).
+pub fn jitter_table() -> [[f64; 2]; 8] {
+    [
+        [0.0, 0.0], [0.5, 0.25], [-0.25, 0.5], [0.25, -0.5],
+        [-0.5, -0.25], [0.375, 0.125], [-0.375, -0.125],
+        [0.125, -0.375],
+    ]
+}
+
+/// Jitter offsets actually consumed, by provenance:
+/// ResampleSimulated keeps the legacy table (baseline
+/// reproduction), FilmTableResample uses the
+/// film sample table (pixel_jitter/Halton).
+pub fn jitter_offsets(
+    params: PostChainParams,
+) -> Vec<[f64; 2]> {
+    if params.jitter_source
+        == JitterSource::FilmTableResample
+    {
+        match film_jitter_offsets(params.samples) {
+            Ok(v) => return v,
+            Err(_) => {}
+        }
+    }
+    let table = jitter_table();
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut t = 0u32;
+    while t < params.samples {
+        out.push(table[t as usize]);
+        t += 1;
+    }
+    out
+}
+
+/// Film pixel-filter weight per sample (film semantics:
+/// Gaussian fitted to Blackman-Harris at jitter offset).
+pub fn film_sample_weights(
+    params: PostChainParams,
+) -> Vec<f64> {
+    let jitters = jitter_offsets(params);
+    let mut weights: Vec<f64> = Vec::new();
+    let mut t = 0u32;
+    while t < params.samples {
+        let j = jitters[t as usize];
+        weights.push(film_filter_weight(
+            params.film_filter_radius,
+            j[0] * j[0] + j[1] * j[1]));
+        t += 1;
+    }
+    weights
+}
+
+/// CPU reference for film accumulate+resolve (weighted
+/// average x exposure), the synthetic GPU check's
+/// oracle. Mist is a value pass, checked separately.
+pub fn film_resolve_cpu(
+    samples: &[Image],
+    weights: &[f64],
+    exposure: f64,
+) -> PostResult<Image> {
+    if samples.is_empty() || samples.len() != weights.len() {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: film cpu samples/weights mismatch"));
+    }
+    let mut total = 0.0;
+    let mut s = 0usize;
+    while s < weights.len() {
+        total += weights[s];
+        s += 1;
+    }
+    if !(total > 0.0) {
+        return Err(crate::params::post_err(
+            "hb_eevee_post: film cpu weight sum not > 0"));
+    }
+    let scale = exposure_scale(exposure) / total;
+    let mut out = Image::new(samples[0].width, samples[0].height)?;
+    let mut i = 0usize;
+    while i < out.pixels.len() {
+        let mut acc = [0.0, 0.0, 0.0];
+        let mut k = 0usize;
+        while k < samples.len() {
+            let p = samples[k].pixels[i];
+            acc[0] += p[0] * weights[k];
+            acc[1] += p[1] * weights[k];
+            acc[2] += p[2] * weights[k];
+            k += 1;
+        }
+        out.pixels[i] = [
+            acc[0] * scale, acc[1] * scale, acc[2] * scale];
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn hash_noise(x: u32, y: u32, t: u32) -> f64 {
+    let mut h = x.wrapping_mul(0x9E3779B1)
+        ^ y.wrapping_mul(0x85EBCA6B)
+        ^ t.wrapping_mul(0x27D4EB2F);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2AE35);
+    h ^= h >> 16;
+    (h % 2048) as f64 / 1024.0 - 1.0
+}

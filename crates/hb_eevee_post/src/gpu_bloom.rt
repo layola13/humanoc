@@ -1,18 +1,41 @@
-// Bloom pyramid execution (line6): soft-threshold
-// downsample -> plain downsamples -> separable blur
-// per level -> bilinear upsample-add composite per
-// level (weights 0.4/0.3/0.2/0.1... x intensity),
-// GPU-resident fragment passes on SwiftShader.
-// Split from gpu_chain (1000-line rule); chain owns
-// stage order/params, this module owns the pyramid.
-// Own GLSL (gpu_shaders BLOOM_FRAGMENT_GLSL),
-// upstream GPL not copied. Output build/ only via
-// caller evidence; bob traced sole acceptance.
+// Bloom mip-pyramid execution (line6): soft-knee
+// prefilter + Karis-weighted group-average
+// downsample chain (up to 6 mips on welcome),
+// tent-filter progressive upsample accumulation
+// (coarsest -> finest, weight = scatter), final
+// tent composite at intensity. GPU-resident
+// fragment passes on SwiftShader; bloom_cpu below
+// is the exact CPU reference the synthetic GPU
+// check asserts against. Split from gpu_chain
+// (1000-line rule); chain owns stage order/params,
+// this module owns the pyramid. Own GLSL
+// (gpu_shaders BLOOM_FRAGMENT_GLSL) from the
+// public mip-bloom algorithm family; upstream GPL
+// not copied. Output build/ only via caller
+// evidence; bob traced sole acceptance.
+//
+// Why the old form read as bloom=0 on welcome:
+// excess-energy prefilter admitted ~0.2 of a
+// lum-1.0 pixel, per-level separable blur diluted
+// it further, and direct-to-fullres composite
+// weights (0.4/0.3/0.2/0.1 x intensity 0.5) capped
+// the halo at mean delta 0.0037 / max 0.096
+// (linear), invisible against the softboxes. The
+// smoothstep admission + energy-preserving
+// progressive tent accumulation fix the本体, not
+// just the gain knob.
 
-use crate::gpu_pass::{GpuImage, GpuOutcome, PostGpu};
-use crate::gpu_scene::{image_of_gpu, Checks};
-use crate::image::{luminance, Image};
-use crate::params::PostResult;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuImage, GpuOutcome, PostGpu,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
+use crate::image::{luminance, mean_abs_error, Image};
+use crate::params::{
+    bloom_effective_levels, bloom_karis_weight,
+    bloom_tent_weight, bloom_threshold_factor,
+    PostResult,
+};
 
 fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
     match r {
@@ -21,9 +44,211 @@ fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
     }
 }
 
-/// Run bloom over `base_img` (GPU) / `base` (CPU, for
-/// delta quantification). Returns (bloomed image,
-/// mean delta lum, max delta lum). Caller destroys
+/// Bloom stage outcome + quantified glow. bright_px
+/// counts base pixels above threshold (prefilter
+/// source), halo_px / strong_px count pixels whose
+/// luminance delta exceeds 0.02 / 0.05 (linear) --
+/// the visible-halo footprint, not just the mean.
+#[derive(Drop)]
+pub struct BloomOutcome {
+    pub image: Image,
+    pub mean_delta_lum: f64,
+    pub max_delta_lum: f64,
+    pub bright_px: u64,
+    pub halo_px: u64,
+    pub strong_px: u64,
+    pub levels_used: u32,
+}
+
+fn clamp_px(v: i32, n: u32) -> u32 {
+    if v < 0 {
+        0
+    } else if v >= n as i32 {
+        n - 1
+    } else {
+        v as u32
+    }
+}
+
+fn fetch(img: &Image, x: i32, y: i32) -> [f64; 3] {
+    img.get(
+        clamp_px(x, img.width),
+        clamp_px(y, img.height))
+}
+
+/// One Karis downsample level (CPU mirror of GLSL
+/// modes 0/1): four overlapping 2x2 groups over the
+/// 4x4 footprint, per-texel prefilter when
+/// `prefilter` is set, groups weighted 1/(1+lum).
+fn downsample_cpu(
+    src: &Image,
+    threshold: f64,
+    knee: f64,
+    prefilter: bool,
+) -> PostResult<Image> {
+    let lw = (src.width + 1) / 2;
+    let lh = (src.height + 1) / 2;
+    let mut out = Image::new(lw, lh)?;
+    let group = |ox: i32, oy: i32| -> [f64; 3] {
+        let mut acc = [0.0, 0.0, 0.0];
+        let mut dy = 0i32;
+        while dy < 2 {
+            let mut dx = 0i32;
+            while dx < 2 {
+                let mut c = fetch(src, ox + dx, oy + dy);
+                if prefilter {
+                    let f = bloom_threshold_factor(
+                        luminance(c), threshold, knee);
+                    c = [c[0] * f, c[1] * f, c[2] * f];
+                }
+                acc[0] += c[0];
+                acc[1] += c[1];
+                acc[2] += c[2];
+                dx += 1;
+            }
+            dy += 1;
+        }
+        [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25]
+    };
+    let mut y = 0u32;
+    while y < lh {
+        let mut x = 0u32;
+        while x < lw {
+            let sx = (x * 2) as i32;
+            let sy = (y * 2) as i32;
+            let groups = [
+                group(sx - 1, sy - 1),
+                group(sx + 1, sy - 1),
+                group(sx - 1, sy + 1),
+                group(sx + 1, sy + 1),
+            ];
+            let mut acc = [0.0, 0.0, 0.0];
+            let mut wsum = 0.0;
+            let mut gi = 0usize;
+            while gi < 4 {
+                let g = groups[gi];
+                let w = bloom_karis_weight(luminance(g));
+                acc[0] += g[0] * w;
+                acc[1] += g[1] * w;
+                acc[2] += g[2] * w;
+                wsum += w;
+                gi += 1;
+            }
+            out.set(x, y, [
+                acc[0] / wsum,
+                acc[1] / wsum,
+                acc[2] / wsum,
+            ]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(out)
+}
+
+/// Tent upsample-add (CPU mirror of GLSL mode 2):
+/// out = base + weight * tent(src), tent radius 1
+/// source texel, manual bilinear taps.
+fn tent_add_cpu(
+    base: &Image,
+    src: &Image,
+    weight: f64,
+) -> PostResult<Image> {
+    let mut out = Image::new(base.width, base.height)?;
+    let sample = |fx: f64, fy: f64| -> [f64; 3] {
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let c00 = fetch(src, x0, y0);
+        let c10 = fetch(src, x0 + 1, y0);
+        let c01 = fetch(src, x0, y0 + 1);
+        let c11 = fetch(src, x0 + 1, y0 + 1);
+        let mut c = [0.0, 0.0, 0.0];
+        let mut ch = 0usize;
+        while ch < 3 {
+            let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+            let bot = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+            c[ch] = top * (1.0 - ty) + bot * ty;
+            ch += 1;
+        }
+        c
+    };
+    let mut y = 0u32;
+    while y < base.height {
+        let mut x = 0u32;
+        while x < base.width {
+            let fx = (x as f64 + 0.5) * src.width as f64
+                / base.width as f64 - 0.5;
+            let fy = (y as f64 + 0.5) * src.height as f64
+                / base.height as f64 - 0.5;
+            let mut acc = [0.0, 0.0, 0.0];
+            let mut dy = -1i32;
+            while dy <= 1 {
+                let mut dx = -1i32;
+                while dx <= 1 {
+                    let w = bloom_tent_weight(dx, dy);
+                    let c = sample(
+                        fx + dx as f64, fy + dy as f64);
+                    acc[0] += c[0] * w;
+                    acc[1] += c[1] * w;
+                    acc[2] += c[2] * w;
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            let b = base.get(x, y);
+            out.set(x, y, [
+                b[0] + acc[0] * weight,
+                b[1] + acc[1] * weight,
+                b[2] + acc[2] * weight,
+            ]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(out)
+}
+
+/// CPU reference for the whole pyramid; the
+/// synthetic GPU check's oracle.
+#[allow(clippy::too_many_arguments)]
+pub fn bloom_cpu(
+    base: &Image,
+    threshold: f64,
+    knee: f64,
+    intensity: f64,
+    scatter: f64,
+    levels: u32,
+) -> PostResult<Image> {
+    let used = bloom_effective_levels(
+        base.width, base.height, levels);
+    let mut mips: Vec<Image> = Vec::new();
+    let mut lvl = 0u32;
+    while lvl < used {
+        let mip = if lvl == 0 {
+            downsample_cpu(base, threshold, knee, true)?
+        } else {
+            downsample_cpu(
+                &mips[(lvl - 1) as usize],
+                threshold, knee, false)?
+        };
+        mips.push(mip);
+        lvl += 1;
+    }
+    // Progressive accumulation, coarsest -> finest.
+    let mut accum = mips[(used - 1) as usize].clone();
+    let mut k = used - 1;
+    while k > 0 {
+        k -= 1;
+        accum = tent_add_cpu(
+            &mips[k as usize], &accum, scatter)?;
+    }
+    tent_add_cpu(base, &accum, intensity)
+}
+
+/// Run bloom over `base_img` (GPU) / `base` (CPU,
+/// for delta quantification). Caller destroys
 /// base_img.
 #[allow(clippy::too_many_arguments)]
 pub fn run_bloom(
@@ -34,24 +259,20 @@ pub fn run_bloom(
     threshold: f64,
     knee: f64,
     intensity: f64,
+    scatter: f64,
     levels: u32,
     checks: &mut Checks,
-) -> Result<(Image, f64, f64), GpuOutcome> {
+) -> Result<BloomOutcome, GpuOutcome> {
     let (w, h) = (base.width, base.height);
-    // ---- Bloom pyramid -> composite ----
-    // Soft-threshold downsample, plain downsamples,
-    // separable blur per level, upsample-add composite
-    // per level (weights 0.4/0.3/0.2/0.1 x intensity).
-    let bloom_weights = [0.4f64, 0.3, 0.2, 0.1,
-        0.05, 0.03, 0.02, 0.01];
-    let mut level_imgs: Vec<crate::gpu_pass::GpuImage> =
-        Vec::new();
+    let used = bloom_effective_levels(w, h, levels);
+    // ---- Downsample chain (prefilter, then plain) ----
+    let mut level_imgs: Vec<GpuImage> = Vec::new();
     let mut level_dims: Vec<(u32, u32)> = Vec::new();
     {
         let mut src_w = w;
         let mut src_h = h;
         let mut lvl = 0u32;
-        while lvl < levels {
+        while lvl < used {
             let lw = (src_w + 1) / 2;
             let lh = (src_h + 1) / 2;
             let mut down = gpu.create_output(
@@ -62,108 +283,102 @@ pub fn run_bloom(
                 src_h as f32,
                 threshold as f32,
                 knee as f32, 0.0,
-                0.0, 0.0, 0.0, 0.0,
+                1.0, 0.0, 0.0, 0.0,
             ];
             if lvl == 0 {
                 gpu.run_pass(
                     bloom_words, uniform,
                     &[base_img], &mut down, false,
-                    "chain bloom threshold down")?;
+                    "chain bloom prefilter down")?;
             } else {
                 let prev = &level_imgs[
                     (lvl - 1) as usize];
                 gpu.run_pass(
                     bloom_words, uniform,
                     &[prev], &mut down, false,
-                    "chain bloom down")?;
+                    "chain bloom karis down")?;
             }
-            // Separable blur H then V (ping-pong).
-            let mut blur_a = gpu.create_output(
-                lw, lh, "chain bloom blur a")?;
-            let mut blur_b = gpu.create_output(
-                lw, lh, "chain bloom blur b")?;
-            let blur_uniform = |dx: f32, dy: f32|
-                -> [f32; 12] {
-                [lw as f32, lh as f32, 2.0, lw as f32,
-                 lh as f32, 0.0, 0.0, 0.0,
-                 dx, dy, 0.0, 0.0]
-            };
-            gpu.run_pass(
-                bloom_words, blur_uniform(1.0, 0.0),
-                &[&down], &mut blur_a, false,
-                "chain bloom blur h")?;
-            gpu.run_pass(
-                bloom_words, blur_uniform(0.0, 1.0),
-                &[&blur_a], &mut blur_b, false,
-                "chain bloom blur v")?;
-            gpu.destroy_image(&down);
-            gpu.destroy_image(&blur_a);
-            level_imgs.push(blur_b);
+            level_imgs.push(down);
             level_dims.push((lw, lh));
             src_w = lw;
             src_h = lh;
             lvl += 1;
         }
     }
-    let mut bloom_a = gpu.create_output(
-        w, h, "chain bloom composite a")?;
-    let mut bloom_b = gpu.create_output(
-        w, h, "chain bloom composite b")?;
-    let mut bloom_pixels: Vec<[f32; 4]> = Vec::new();
-    {
-        let mut lvl = 0u32;
-        while lvl < levels {
-            let (lw, lh) = level_dims[lvl as usize];
-            let uniform: [f32; 12] = [
-                w as f32, h as f32, 3.0, lw as f32,
-                lh as f32, 0.0, 0.0,
-                (intensity
-                    * bloom_weights[lvl as usize]) as f32,
-                0.0, 0.0, 0.0, 0.0,
-            ];
-            let last = lvl + 1 == levels;
-            let got = if lvl == 0 {
+    // ---- Progressive tent accumulation ----
+    // accum starts as the coarsest mip (borrowed);
+    // each step tent-adds it into the next finer
+    // mip, producing a fresh image.
+    let mut accum_owned: Option<GpuImage> = None;
+    let mut accum_dims = level_dims[(used - 1) as usize];
+    let mut k = used - 1;
+    while k > 0 {
+        k -= 1;
+        let (lw, lh) = level_dims[k as usize];
+        let mut out = gpu.create_output(
+            lw, lh, "chain bloom tent accum")?;
+        let uniform: [f32; 12] = [
+            lw as f32, lh as f32, 2.0,
+            accum_dims.0 as f32, accum_dims.1 as f32,
+            0.0, 0.0, scatter as f32,
+            1.0, 0.0, 0.0, 0.0,
+        ];
+        match &accum_owned {
+            None => {
                 gpu.run_pass(
                     bloom_words, uniform,
-                    &[&level_imgs[lvl as usize], base_img],
-                    &mut bloom_a, last,
-                    "chain bloom composite")?
-            } else if lvl % 2 == 1 {
-                gpu.run_pass(
-                    bloom_words, uniform,
-                    &[&level_imgs[lvl as usize], &bloom_a],
-                    &mut bloom_b, last,
-                    "chain bloom composite")?
-            } else {
-                gpu.run_pass(
-                    bloom_words, uniform,
-                    &[&level_imgs[lvl as usize], &bloom_b],
-                    &mut bloom_a, last,
-                    "chain bloom composite")?
-            };
-            if let Some(p) = got {
-                bloom_pixels = p;
+                    &[&level_imgs[(used - 1) as usize],
+                      &level_imgs[k as usize]],
+                    &mut out, false,
+                    "chain bloom tent accum")?;
             }
-            lvl += 1;
+            Some(acc) => {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[acc, &level_imgs[k as usize]],
+                    &mut out, false,
+                    "chain bloom tent accum")?;
+            }
         }
-    }
-    let bloom = post(image_of_gpu(&bloom_pixels, w, h))?;
-    let mut bloom_delta_sum = 0.0;
-    let mut bloom_delta_max = 0.0f64;
-    let mut bi = 0usize;
-    while bi < bloom.pixels.len() {
-        let d = luminance(bloom.pixels[bi])
-            - luminance(base.pixels[bi]);
-        bloom_delta_sum += d;
-        if d > bloom_delta_max {
-            bloom_delta_max = d;
+        if let Some(old) = &accum_owned {
+            gpu.destroy_image(old);
         }
-        bi += 1;
+        accum_owned = Some(out);
+        accum_dims = (lw, lh);
     }
-    let bloom_mean_delta =
-        bloom_delta_sum / bloom.pixels.len() as f64;
-    gpu.destroy_image(&bloom_a);
-    gpu.destroy_image(&bloom_b);
+    // ---- Final composite: base + tent(accum) ----
+    let mut final_img = gpu.create_output(
+        w, h, "chain bloom composite")?;
+    let uniform: [f32; 12] = [
+        w as f32, h as f32, 2.0,
+        accum_dims.0 as f32, accum_dims.1 as f32,
+        0.0, 0.0, intensity as f32,
+        1.0, 0.0, 0.0, 0.0,
+    ];
+    let got = match &accum_owned {
+        None => gpu.run_pass(
+            bloom_words, uniform,
+            &[&level_imgs[0], base_img],
+            &mut final_img, true,
+            "chain bloom composite")?,
+        Some(acc) => gpu.run_pass(
+            bloom_words, uniform,
+            &[acc, base_img],
+            &mut final_img, true,
+            "chain bloom composite")?,
+    };
+    let pixels = match got {
+        Some(p) => p,
+        None => {
+            return Err(GpuOutcome::Err(String::from(
+                "chain bloom composite readback missing")))
+        }
+    };
+    let bloom = post(image_of_gpu(&pixels, w, h))?;
+    gpu.destroy_image(&final_img);
+    if let Some(acc) = &accum_owned {
+        gpu.destroy_image(acc);
+    }
     {
         let mut li = 0usize;
         while li < level_imgs.len() {
@@ -171,10 +386,158 @@ pub fn run_bloom(
             li += 1;
         }
     }
-
+    // ---- Quantify the glow footprint ----
+    let mut delta_sum = 0.0;
+    let mut delta_max = 0.0f64;
+    let mut bright_px = 0u64;
+    let mut halo_px = 0u64;
+    let mut strong_px = 0u64;
+    let mut bi = 0usize;
+    while bi < bloom.pixels.len() {
+        if luminance(base.pixels[bi]) > threshold {
+            bright_px += 1;
+        }
+        let d = luminance(bloom.pixels[bi])
+            - luminance(base.pixels[bi]);
+        delta_sum += d;
+        if d > delta_max {
+            delta_max = d;
+        }
+        if d > 0.02 {
+            halo_px += 1;
+        }
+        if d > 0.05 {
+            strong_px += 1;
+        }
+        bi += 1;
+    }
+    let mean_delta =
+        delta_sum / bloom.pixels.len() as f64;
     checks.check(
-        bloom_mean_delta >= -1.0e-6
-            && bloom_delta_max >= 0.0,
+        mean_delta >= -1.0e-6 && delta_max >= 0.0,
         "post-chain bloom additive (mean delta >= 0)");
-    Ok((bloom, bloom_mean_delta, bloom_delta_max))
+    Ok(BloomOutcome {
+        image: bloom,
+        mean_delta_lum: mean_delta,
+        max_delta_lum: delta_max,
+        bright_px,
+        halo_px,
+        strong_px,
+        levels_used: used,
+    })
+}
+/// Synthetic bloom check: white disc + orange block
+/// + one HDR firefly texel (lum 8) on dark ground,
+/// GPU mip pyramid vs bloom_cpu reference on
+/// identical params; halo must be visible outside
+/// the disc, the firefly must not blow out its
+/// neighbourhood (Karis), and intensity 0 must be
+/// exact identity (negative probe).
+pub fn run_bloom_synth(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let (w, h) = (160u32, 90u32);
+    let mut img = post(Image::filled(
+        w, h, [0.04, 0.04, 0.05]))?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let dx = x as f64 - 52.0;
+            let dy = y as f64 - 45.0;
+            if dx * dx + dy * dy < 144.0 {
+                img.set(x, y, [1.0, 1.0, 1.0]);
+            }
+            if x >= 108 && x < 132 && y >= 33 && y < 57 {
+                img.set(x, y, [1.0, 0.45, 0.08]);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    img.set(146, 14, [8.0, 8.0, 8.0]);
+    let (thr, knee, inten, scat, levels) =
+        (0.55, 0.30, 0.45, 0.70, 6u32);
+    let cpu = post(bloom_cpu(
+        &img, thr, knee, inten, scat, levels))?;
+    let base_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&img, 1.0))[..],
+        "bloom synthetic base")?;
+    let out = run_bloom(
+        gpu, words, &base_img, &img,
+        thr, knee, inten, scat, levels, checks)?;
+    let gpu_mae = post(mean_abs_error(&out.image, &cpu))?;
+    let mut gpu_max = 0.0f64;
+    let mut i = 0usize;
+    while i < out.image.pixels.len() {
+        let mut k = 0usize;
+        while k < 3 {
+            let d = (out.image.pixels[i][k]
+                - cpu.pixels[i][k]).abs();
+            if d > gpu_max {
+                gpu_max = d;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    // Halo probe: 18px right of disc centre (disc
+    // radius 12), dark ground in the input.
+    let halo = crate::image::luminance(
+        out.image.get(70, 45))
+        - crate::image::luminance(img.get(70, 45));
+    let far = crate::image::luminance(
+        out.image.get(6, 6))
+        - crate::image::luminance(img.get(6, 6));
+    // Firefly neighbourhood (4px away) stays bounded.
+    let firefly_nb = crate::image::luminance(
+        out.image.get(142, 14));
+    // Negative probe: intensity 0 = identity.
+    let ident = run_bloom(
+        gpu, words, &base_img, &img,
+        thr, knee, 0.0, scat, levels, checks)?;
+    gpu.destroy_image(&base_img);
+    report.push_str(&format!(
+        "bloom {}x{} gpu-vs-cpu mae={:.6} max={:.6} \
+         levels_used={} bright_px={} halo_px={} \
+         strong_px={} mean_delta={:.6} \
+         max_delta={:.4} halo@18px={:.4} far={:.4} \
+         firefly_nb={:.4} ident_mean_delta={:.6}\n",
+        w, h, gpu_mae, gpu_max, out.levels_used,
+        out.bright_px, out.halo_px, out.strong_px,
+        out.mean_delta_lum, out.max_delta_lum,
+        halo, far, firefly_nb,
+        ident.mean_delta_lum));
+    checks.check(
+        gpu_mae < 0.005,
+        "bloom gpu-vs-cpu MAE < 0.005");
+    checks.check(
+        gpu_max < 0.03,
+        "bloom gpu-vs-cpu max err < 0.03");
+    checks.check(
+        halo > 0.02 && far < halo * 0.25,
+        "bloom synthetic halo visible, far field quiet");
+    checks.check(
+        firefly_nb < 0.6,
+        "bloom karis firefly neighbourhood bounded");
+    // Identity up to the RGBA16F base roundtrip
+    // (half-float ulp at the lum-8 firefly ~0.008).
+    checks.check(
+        ident.mean_delta_lum.abs() < 2.0e-5
+            && ident.max_delta_lum < 0.01,
+        "bloom intensity 0 identity (16F roundtrip)");
+    let ppm = |im: &Image, name: &str|
+        -> Result<(), GpuOutcome> {
+        post(im.write_ppm(
+            format!("{}/{}", out_dir, name).as_str()))
+    };
+    ppm(&img, "eevee-post-gpu-bloom-input.ppm")?;
+    ppm(&out.image, "eevee-post-gpu-bloom-output.ppm")?;
+    ppm(&cpu, "eevee-post-gpu-bloom-cpu.ppm")?;
+    Ok(())
 }

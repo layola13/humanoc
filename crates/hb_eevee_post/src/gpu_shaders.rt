@@ -338,15 +338,26 @@ void main() {\n\
     }\n\
 }\n";
 
-// Bloom: u.a=(out_w,out_h,mode,src_w),
-// u.b=(src_h,threshold,knee,intensity),
-// u.c=(dir_x,dir_y,0,0). tex1=source, tex2=base
-// (composite only). Modes: 0 soft-threshold 2x2
-// downsample (params::bloom_threshold_factor mirror),
-// 1 plain 2x2 downsample, 2 separable 9-tap binomial
-// blur along u.c, 3 bilinear upsample-add composite
-// base + bloom*intensity. Pyramid orchestration in
-// gpu_chain; own GLSL, upstream not copied.
+// Bloom mip pyramid: u.a=(out_w,out_h,mode,src_w),
+// u.b=(src_h,threshold,knee,weight),
+// u.c=(tent_radius_texels,0,0,0). tex1=source,
+// tex2=base (upsample-add only). Modes:
+// 0 prefilter+downsample: per-texel soft-knee
+//   admission (params::bloom_threshold_factor
+//   smoothstep mirror), then Karis-weighted average
+//   of the four overlapping 2x2 groups covering the
+//   4x4 source footprint (firefly suppression);
+// 1 downsample: same Karis group average, no
+//   prefilter (deeper mips);
+// 2 tent upsample-add: base + weight * 3x3 tent
+//   (1-2-1 outer product, radius u.c.x source
+//   texels, manual bilinear taps) of source.
+//   Progressive accumulation (coarsest -> finest,
+//   weight=scatter) and the final composite
+//   (weight=intensity) are the same mode.
+// Pyramid orchestration in gpu_bloom; own GLSL
+// from the public mip-bloom algorithm family,
+// upstream GPL not copied.
 pub const BLOOM_FRAGMENT_GLSL: &str = "#version 450\n\
 layout(location = 0) out vec4 outColor;\n\
 layout(std140, set = 0, binding = 0) uniform Params {\n\
@@ -359,68 +370,92 @@ vec3 fetchSrc(ivec2 p) {\n\
                     clamp(p.y, 0, int(u.b.x) - 1));\n\
     return texelFetch(texSrc, q, 0).rgb;\n\
 }\n\
+float lumOf(vec3 col) {\n\
+    return dot(col, vec3(0.2126, 0.7152, 0.0722));\n\
+}\n\
+vec3 prefilter(vec3 col) {\n\
+    float lum = lumOf(col);\n\
+    float factor = 0.0;\n\
+    if (lum > 0.0) {\n\
+        if (u.b.z <= 0.0) {\n\
+            factor = lum > u.b.y ? 1.0 : 0.0;\n\
+        } else {\n\
+            float t = clamp((lum - u.b.y + u.b.z)\n\
+                / (2.0 * u.b.z), 0.0, 1.0);\n\
+            factor = t * t * (3.0 - 2.0 * t);\n\
+        }\n\
+    }\n\
+    return col * factor;\n\
+}\n\
+vec3 groupAvg(ivec2 o, float applyThr) {\n\
+    vec3 c0 = fetchSrc(o);\n\
+    vec3 c1 = fetchSrc(o + ivec2(1, 0));\n\
+    vec3 c2 = fetchSrc(o + ivec2(0, 1));\n\
+    vec3 c3 = fetchSrc(o + ivec2(1, 1));\n\
+    if (applyThr > 0.5) {\n\
+        c0 = prefilter(c0);\n\
+        c1 = prefilter(c1);\n\
+        c2 = prefilter(c2);\n\
+        c3 = prefilter(c3);\n\
+    }\n\
+    return (c0 + c1 + c2 + c3) * 0.25;\n\
+}\n\
+vec3 karisDown(ivec2 px, float applyThr) {\n\
+    ivec2 s = px * 2;\n\
+    vec3 g0 = groupAvg(s + ivec2(-1, -1), applyThr);\n\
+    vec3 g1 = groupAvg(s + ivec2(1, -1), applyThr);\n\
+    vec3 g2 = groupAvg(s + ivec2(-1, 1), applyThr);\n\
+    vec3 g3 = groupAvg(s + ivec2(1, 1), applyThr);\n\
+    float w0 = 1.0 / (1.0 + max(lumOf(g0), 0.0));\n\
+    float w1 = 1.0 / (1.0 + max(lumOf(g1), 0.0));\n\
+    float w2 = 1.0 / (1.0 + max(lumOf(g2), 0.0));\n\
+    float w3 = 1.0 / (1.0 + max(lumOf(g3), 0.0));\n\
+    return (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3)\n\
+        / (w0 + w1 + w2 + w3);\n\
+}\n\
+vec3 sampleSrc(float fx, float fy) {\n\
+    int x0 = int(floor(fx));\n\
+    int y0 = int(floor(fy));\n\
+    float tx = fx - float(x0);\n\
+    float ty = fy - float(y0);\n\
+    vec3 b00 = fetchSrc(ivec2(x0, y0));\n\
+    vec3 b10 = fetchSrc(ivec2(x0 + 1, y0));\n\
+    vec3 b01 = fetchSrc(ivec2(x0, y0 + 1));\n\
+    vec3 b11 = fetchSrc(ivec2(x0 + 1, y0 + 1));\n\
+    return mix(mix(b00, b10, tx),\n\
+        mix(b01, b11, tx), ty);\n\
+}\n\
+vec3 tentSrc(float fx, float fy, float r) {\n\
+    vec3 acc = sampleSrc(fx, fy) * 4.0;\n\
+    acc += (sampleSrc(fx - r, fy)\n\
+        + sampleSrc(fx + r, fy)\n\
+        + sampleSrc(fx, fy - r)\n\
+        + sampleSrc(fx, fy + r)) * 2.0;\n\
+    acc += sampleSrc(fx - r, fy - r)\n\
+        + sampleSrc(fx + r, fy - r)\n\
+        + sampleSrc(fx - r, fy + r)\n\
+        + sampleSrc(fx + r, fy + r);\n\
+    return acc / 16.0;\n\
+}\n\
 void main() {\n\
     ivec2 px = ivec2(gl_FragCoord.xy);\n\
     int mode = int(u.a.z);\n\
     vec3 result = vec3(0.0);\n\
-    if (mode == 0 || mode == 1) {\n\
-        ivec2 s = px * 2;\n\
-        vec3 col = (fetchSrc(s) + fetchSrc(s + ivec2(1, 0))\n\
-            + fetchSrc(s + ivec2(0, 1))\n\
-            + fetchSrc(s + ivec2(1, 1))) * 0.25;\n\
-        if (mode == 0) {\n\
-            float lum = dot(col,\n\
-                vec3(0.2126, 0.7152, 0.0722));\n\
-            float factor = 0.0;\n\
-            if (lum > 0.0) {\n\
-                float excess = max(lum - u.b.y, 0.0);\n\
-                float soft = clamp(lum - u.b.y + u.b.z,\n\
-                    0.0, 2.0 * u.b.z);\n\
-                soft = soft * soft / max(4.0 * u.b.z,\n\
-                    0.000001);\n\
-                factor = clamp(max(excess, soft) / lum,\n\
-                    0.0, 1.0);\n\
-            }\n\
-            col = col * factor;\n\
-        }\n\
-        result = col;\n\
-    } else if (mode == 2) {\n\
-        float w0 = 70.0 / 256.0;\n\
-        float w1 = 56.0 / 256.0;\n\
-        float w2 = 28.0 / 256.0;\n\
-        float w3 = 8.0 / 256.0;\n\
-        float w4 = 1.0 / 256.0;\n\
-        ivec2 d = ivec2(int(u.c.x), int(u.c.y));\n\
-        result = fetchSrc(px) * w0\n\
-            + (fetchSrc(px + d) + fetchSrc(px - d)) * w1\n\
-            + (fetchSrc(px + d * 2)\n\
-                + fetchSrc(px - d * 2)) * w2\n\
-            + (fetchSrc(px + d * 3)\n\
-                + fetchSrc(px - d * 3)) * w3\n\
-            + (fetchSrc(px + d * 4)\n                + fetchSrc(px - d * 4)) * w4;\n\
+    if (mode == 0) {\n\
+        result = karisDown(px, 1.0);\n\
+    } else if (mode == 1) {\n\
+        result = karisDown(px, 0.0);\n\
     } else {\n\
         vec3 base = texelFetch(texBase, px, 0).rgb;\n\
         float fx = (float(px.x) + 0.5) * u.a.w / u.a.x\n\
             - 0.5;\n\
         float fy = (float(px.y) + 0.5) * u.b.x / u.a.y\n\
             - 0.5;\n\
-        int x0 = int(floor(fx));\n\
-        int y0 = int(floor(fy));\n\
-        float tx = fx - float(x0);\n\
-        float ty = fy - float(y0);\n\
-        vec3 b00 = fetchSrc(ivec2(x0, y0));\n\
-        vec3 b10 = fetchSrc(ivec2(x0 + 1, y0));\n\
-        vec3 b01 = fetchSrc(ivec2(x0, y0 + 1));\n\
-        vec3 b11 = fetchSrc(ivec2(x0 + 1, y0 + 1));\n\
-        vec3 bloom = mix(mix(b00, b10, tx),\n\
-            mix(b01, b11, tx), ty);\n\
-        result = base + bloom * u.b.w;\n\
+        result = base\n\
+            + tentSrc(fx, fy, u.c.x) * u.b.w;\n\
     }\n\
     outColor = vec4(result, 1.0);\n\
 }\n";
-
-// Motion blur gather: u.a=(w,h,samples,max_offset_px),
-// u.b=(depth_scale_per_m,tiles_w,tiles_h,0). tex1=color,
 // tex2=velocity xy (shutter displacement px) + view
 // depth m in z, tex3=tile-flattened motion xy (32px
 // tiles, tiles_w x tiles_h, CPU flatten in

@@ -18,17 +18,15 @@
 // traced by the caller. Own GLSL, GPL not copied;
 // output never preview/ledger, bob sole acceptance.
 
-use crate::film::{exposure_scale, film_filter_weight};
-use crate::gbuffer_artifact::{
-    film_jitter_offsets, static_velocity_motion,
-};
+use crate::film::exposure_scale;
+use crate::gbuffer_artifact::static_velocity_motion;
 use crate::gpu_pass::{
     r32f_bytes, rgba16f_bytes, rgba32f_bytes, GpuOutcome,
     PostGpu, FORMAT_R32F, FORMAT_RGBA16F, FORMAT_RGBA32F,
 };
 use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
 use crate::image::{luminance, mean_abs_error, Image};
-use crate::params::{clamp_f, PostResult};
+use crate::params::PostResult;
 
 /// Where the depth/position/normal buffers came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,10 +110,12 @@ pub struct PostChainParams {
     pub mist_start: f64,
     pub mist_distance: f64,
     pub mist_exponent: f64,
-    // Bloom pyramid (threshold/knee/intensity/levels).
+    // Bloom mip pyramid (threshold/knee/intensity/
+    // scatter/levels; gpu_bloom owns the pyramid).
     pub bloom_threshold: f64,
     pub bloom_knee: f64,
     pub bloom_intensity: f64,
+    pub bloom_scatter: f64,
     pub bloom_levels: u32,
     // Motion blur gather (exec_motion conventions:
     // shutter displacement px, depth_scale per meter).
@@ -156,12 +156,26 @@ impl PostChainParams {
             mist_start: 2.5,
             mist_distance: 10.0,
             mist_exponent: 1.0,
-            bloom_threshold: 0.8,
-            bloom_knee: 0.5,
-            // LDR traced frame probe intensity
-            // (upstream 0.05 assumes HDR >> 1).
-            bloom_intensity: 0.5,
-            bloom_levels: 4,
+            // Welcome input is an sRGB-decoded LDR
+            // frame (max lum ~1.0, mean 0.116): the
+            // HDR defaults (thr 0.8 / intensity 0.05)
+            // admit almost nothing and read as
+            // bloom=0. Declared LDR probe values:
+            // softbox cores (lum 0.8-1.0) pass the
+            // knee band [0.32, 0.88] near-fully, cube
+            // orange (lum ~0.37) barely, floor/bg
+            // not at all; 6 mips (427x240..14x8),
+            // scatter 0.7. Intensity is calibrated so
+            // the DC gain intensity*scatter_gain
+            // (0.12 * 2.94 = 0.35) matches the scene
+            // Extract bloom=0.35; an earlier 0.45
+            // (DC 1.32) measured mean delta 0.053 /
+            // max 1.10 and washed the frame out.
+            bloom_threshold: 0.60,
+            bloom_knee: 0.28,
+            bloom_intensity: 0.12,
+            bloom_scatter: 0.70,
+            bloom_levels: 6,
             motion_samples: 17,
             motion_max_offset_px: 32.0,
             // Per-meter depth compare (metric depth;
@@ -197,6 +211,10 @@ pub struct PostChainOutput {
     pub bloom: Image,
     pub bloom_mean_delta_lum: f64,
     pub bloom_max_delta_lum: f64,
+    pub bloom_bright_px: u64,
+    pub bloom_halo_px: u64,
+    pub bloom_strong_px: u64,
+    pub bloom_levels_used: u32,
     pub taa: Image,
     pub film: Image,
     pub coc: Vec<f64>,
@@ -292,6 +310,8 @@ pub fn validate_post_chain(
         || !(params.bloom_threshold >= 0.0)
         || !(params.bloom_knee >= 0.0)
         || !(params.bloom_intensity >= 0.0)
+        || !(params.bloom_scatter >= 0.0)
+        || params.bloom_scatter > 1.0
         || params.dof_samples == 0
         || params.ao_slices == 0
         || params.ao_steps == 0
@@ -341,127 +361,11 @@ pub fn validate_post_chain(
     Ok(())
 }
 
-/// CoC field from depth (chain owns the derivation so
-/// depth is the real DOF input, not a precomputed CoC).
-pub fn coc_from_depth(
-    depth: &[f64],
-    params: PostChainParams,
-) -> Vec<f64> {
-    let mut coc: Vec<f64> = Vec::new();
-    let mut i = 0usize;
-    while i < depth.len() {
-        coc.push(clamp_f(
-            params.coc_scale
-                * (1.0 - params.focus_depth / depth[i]),
-            -params.coc_max, params.coc_max));
-        i += 1;
-    }
-    coc
-}
 
-/// Deterministic jitter table (subpixel offsets, px).
-pub fn jitter_table() -> [[f64; 2]; 8] {
-    [
-        [0.0, 0.0], [0.5, 0.25], [-0.25, 0.5], [0.25, -0.5],
-        [-0.5, -0.25], [0.375, 0.125], [-0.375, -0.125],
-        [0.125, -0.375],
-    ]
-}
-
-/// Jitter offsets actually consumed, by provenance:
-/// ResampleSimulated keeps the legacy table (baseline
-/// reproduction), FilmTableResample uses the
-/// film sample table (pixel_jitter/Halton).
-pub fn jitter_offsets(
-    params: PostChainParams,
-) -> Vec<[f64; 2]> {
-    if params.jitter_source
-        == JitterSource::FilmTableResample
-    {
-        match film_jitter_offsets(params.samples) {
-            Ok(v) => return v,
-            Err(_) => {}
-        }
-    }
-    let table = jitter_table();
-    let mut out: Vec<[f64; 2]> = Vec::new();
-    let mut t = 0u32;
-    while t < params.samples {
-        out.push(table[t as usize]);
-        t += 1;
-    }
-    out
-}
-
-/// Film pixel-filter weight per sample (film semantics:
-/// Gaussian fitted to Blackman-Harris at jitter offset).
-pub fn film_sample_weights(
-    params: PostChainParams,
-) -> Vec<f64> {
-    let jitters = jitter_offsets(params);
-    let mut weights: Vec<f64> = Vec::new();
-    let mut t = 0u32;
-    while t < params.samples {
-        let j = jitters[t as usize];
-        weights.push(film_filter_weight(
-            params.film_filter_radius,
-            j[0] * j[0] + j[1] * j[1]));
-        t += 1;
-    }
-    weights
-}
-
-/// CPU reference for film accumulate+resolve (weighted
-/// average x exposure), the synthetic GPU check's
-/// oracle. Mist is a value pass, checked separately.
-pub fn film_resolve_cpu(
-    samples: &[Image],
-    weights: &[f64],
-    exposure: f64,
-) -> PostResult<Image> {
-    if samples.is_empty() || samples.len() != weights.len() {
-        return Err(crate::params::post_err(
-            "hb_eevee_post: film cpu samples/weights mismatch"));
-    }
-    let mut total = 0.0;
-    let mut s = 0usize;
-    while s < weights.len() {
-        total += weights[s];
-        s += 1;
-    }
-    if !(total > 0.0) {
-        return Err(crate::params::post_err(
-            "hb_eevee_post: film cpu weight sum not > 0"));
-    }
-    let scale = exposure_scale(exposure) / total;
-    let mut out = Image::new(samples[0].width, samples[0].height)?;
-    let mut i = 0usize;
-    while i < out.pixels.len() {
-        let mut acc = [0.0, 0.0, 0.0];
-        let mut k = 0usize;
-        while k < samples.len() {
-            let p = samples[k].pixels[i];
-            acc[0] += p[0] * weights[k];
-            acc[1] += p[1] * weights[k];
-            acc[2] += p[2] * weights[k];
-            k += 1;
-        }
-        out.pixels[i] = [
-            acc[0] * scale, acc[1] * scale, acc[2] * scale];
-        i += 1;
-    }
-    Ok(out)
-}
-
-fn hash_noise(x: u32, y: u32, t: u32) -> f64 {
-    let mut h = x.wrapping_mul(0x9E3779B1)
-        ^ y.wrapping_mul(0x85EBCA6B)
-        ^ t.wrapping_mul(0x27D4EB2F);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xC2B2AE35);
-    h ^= h >> 16;
-    (h % 2048) as f64 / 1024.0 - 1.0
-}
+pub use crate::gpu_chain_sampling::{
+    coc_from_depth, film_resolve_cpu, film_sample_weights,
+    hash_noise, jitter_offsets, jitter_table,
+};
 
 fn readback(
     pixels: Option<Vec<[f32; 4]>>,
@@ -651,14 +555,20 @@ pub fn run_post_chain(
     let motion = motion_out.image;
     let motion_stats = motion_out.stats;
 
-    // ---- Bloom pyramid -> composite ----
-    let (bloom, bloom_mean_delta, bloom_delta_max) =
-        crate::gpu_bloom::run_bloom(
-            gpu, &words.bloom[..], &motion_out.gpu_image,
-            &motion,
-            params.bloom_threshold, params.bloom_knee,
-            params.bloom_intensity, params.bloom_levels,
-            checks)?;
+    // ---- Bloom mip pyramid -> composite ----
+    let bloom_out = crate::gpu_bloom::run_bloom(
+        gpu, &words.bloom[..], &motion_out.gpu_image,
+        &motion,
+        params.bloom_threshold, params.bloom_knee,
+        params.bloom_intensity, params.bloom_scatter,
+        params.bloom_levels, checks)?;
+    let bloom_mean_delta = bloom_out.mean_delta_lum;
+    let bloom_delta_max = bloom_out.max_delta_lum;
+    let bloom_bright_px = bloom_out.bright_px;
+    let bloom_halo_px = bloom_out.halo_px;
+    let bloom_strong_px = bloom_out.strong_px;
+    let bloom_levels_used = bloom_out.levels_used;
+    let bloom = bloom_out.image;
     gpu.destroy_image(&motion_out.gpu_image);
 
     // ---- TAA + film over jittered samples ----
@@ -949,8 +859,9 @@ pub fn run_post_chain(
          max_vel={:.1}px mae_vs_dof={:.6} \
          max_delta={:.4} \
          bloom thr={:.2} knee={:.2} intensity={:.2} \
-         levels={} mean_delta_lum={:.6} \
-         max_delta_lum={:.6} \
+         scatter={:.2} levels={}/{} bright_px={} \
+         halo_px={} strong_px={} \
+         mean_delta_lum={:.6} max_delta_lum={:.6} \
          jitter_mae_vs_bloom={:.6} shimmer={:.6} \
          taa_mae_vs_bloom={:.6} film_weight_sum={:.4} \
          (expected {:.4}) mist_mean={:.4} \
@@ -963,7 +874,10 @@ pub fn run_post_chain(
         motion_stats.mae_vs_base,
         motion_stats.max_delta_lum,
         params.bloom_threshold, params.bloom_knee,
-        params.bloom_intensity, params.bloom_levels,
+        params.bloom_intensity, params.bloom_scatter,
+        bloom_levels_used, params.bloom_levels,
+        bloom_bright_px, bloom_halo_px,
+        bloom_strong_px,
         bloom_mean_delta, bloom_delta_max,
         jitter_mae, shimmer, taa_mae, weight_sum,
         weight_expected, mist_mean, mist_min, mist_max,
@@ -978,6 +892,10 @@ pub fn run_post_chain(
         bloom,
         bloom_mean_delta_lum: bloom_mean_delta,
         bloom_max_delta_lum: bloom_delta_max,
+        bloom_bright_px: bloom_bright_px,
+        bloom_halo_px: bloom_halo_px,
+        bloom_strong_px: bloom_strong_px,
+        bloom_levels_used: bloom_levels_used,
         taa,
         film,
         coc,

@@ -142,20 +142,32 @@ pub enum MistType {
     InverseQuadratic, // exponent 0.5
 }
 
-/// Bloom (Eevee composite bloom semantics): soft
-/// threshold on luminance, multi-level downsample +
-/// separable blur pyramid, additive composite.
-/// Defaults follow upstream scene values (threshold
-/// 0.8, knee 0.5); intensity is scene-declared --
-/// upstream 0.05 assumes HDR radiance >>1, the
-/// welcome LDR traced frame (max lum ~1) declares a
-/// larger probe intensity in PostChainParams and
-/// reports it, never silently rescaled.
+/// Bloom (mip-pyramid semantics, public algorithm
+/// family reimplemented from first principles; no
+/// upstream GPL code): soft-knee prefilter, Karis-
+/// weighted group-average downsample chain, tent-
+/// filter progressive upsample accumulation, additive
+/// composite. Defaults keep upstream scene values
+/// (threshold 0.8, knee 0.5, intensity 0.05) which
+/// assume HDR radiance >> 1; an LDR-decoded frame
+/// (max lum ~1, e.g. the welcome traced frame) must
+/// declare its own threshold/intensity/scatter in
+/// PostChainParams and report them, never silently
+/// rescaled. The previous excess-energy factor
+/// ((lum-thr)/lum) admitted only ~0.2 of a lum-1.0
+/// pixel at thr 0.8, which measured mean delta
+/// 0.0037 / max 0.096 on welcome -- judged bloom=0
+/// by eye; the smoothstep admission below is the
+/// standard prefilter form and admits the full
+/// color above threshold+knee.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BloomParams {
     pub threshold: f64,
     pub knee: f64,
     pub intensity: f64,
+    /// Per-level upsample accumulation weight
+    /// (0..=1): coarser mip contributes scatter^i.
+    pub scatter: f64,
     pub levels: u32,
 }
 
@@ -165,7 +177,8 @@ impl BloomParams {
             threshold: 0.8,
             knee: 0.5,
             intensity: 0.05,
-            levels: 4,
+            scatter: 0.7,
+            levels: 6,
         }
     }
     pub fn validate(self) -> PostResult<()> {
@@ -175,6 +188,8 @@ impl BloomParams {
               "hb_eevee_post: bloom knee out of range")?;
         range(self.intensity, 0.0, 1.0e9,
               "hb_eevee_post: bloom intensity out of range")?;
+        range(self.scatter, 0.0, 1.0,
+              "hb_eevee_post: bloom scatter out of range")?;
         if self.levels == 0 || self.levels > 8 {
             return Err(post_err(
                 "hb_eevee_post: bloom levels must be 1..=8"));
@@ -183,11 +198,13 @@ impl BloomParams {
     }
 }
 
-/// Soft-threshold factor: fraction of a pixel's color
-/// admitted to bloom. 0 well below threshold-knee,
-/// smoothstep knee band, (lum-threshold)/lum above
-/// threshold+knee (excess-energy form). Mirrored in
-/// the bloom GLSL (gpu_shaders).
+/// Soft-knee prefilter factor: fraction of a pixel's
+/// color admitted to the bloom pyramid. Smoothstep
+/// over [threshold-knee, threshold+knee]: 0 below
+/// the band, 0.5 at threshold, 1 (full color) above
+/// the band. knee <= 0 is a hard step at threshold.
+/// Mirrored in the bloom GLSL (gpu_shaders) and the
+/// CPU reference (gpu_bloom::bloom_cpu).
 pub fn bloom_threshold_factor(
     lum: f64,
     threshold: f64,
@@ -196,14 +213,68 @@ pub fn bloom_threshold_factor(
     if lum <= 0.0 {
         return 0.0;
     }
-    let excess = (lum - threshold).max(0.0);
     if knee <= 0.0 {
-        return (excess / lum).clamp(0.0, 1.0);
+        return if lum > threshold { 1.0 } else { 0.0 };
     }
-    let soft = (lum - threshold + knee)
-        .clamp(0.0, 2.0 * knee);
-    let soft = soft * soft / (4.0 * knee);
-    (excess.max(soft) / lum).clamp(0.0, 1.0)
+    let t = ((lum - threshold + knee) / (2.0 * knee))
+        .clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Karis average weight for one downsample group:
+/// 1/(1+lum) downweights a lone HDR firefly group
+/// against its neighbours so single bright texels
+/// do not flicker through the mip chain; uniform
+/// regions are unaffected (weights normalize out).
+pub fn bloom_karis_weight(lum: f64) -> f64 {
+    1.0 / (1.0 + lum.max(0.0))
+}
+
+/// Tent (separable triangle) upsample kernel weight
+/// at integer texel offset (dx, dy) in {-1,0,1}^2:
+/// outer product of [1,2,1]/4 with itself, sums to 1.
+pub fn bloom_tent_weight(dx: i32, dy: i32) -> f64 {
+    let wx = if dx == 0 { 2.0 } else { 1.0 };
+    let wy = if dy == 0 { 2.0 } else { 1.0 };
+    wx * wy / 16.0
+}
+
+/// Total DC gain of the progressive accumulation in
+/// a uniform bright region: sum_{i<levels} scatter^i
+/// (final composite multiplies by intensity on top).
+pub fn bloom_scatter_gain(scatter: f64, levels: u32) -> f64 {
+    let mut gain = 0.0;
+    let mut term = 1.0;
+    let mut i = 0u32;
+    while i < levels {
+        gain += term;
+        term *= scatter;
+        i += 1;
+    }
+    gain
+}
+
+/// Mip levels actually usable for a frame: halving
+/// stops before either dimension drops below 4 px
+/// (a 1-2 px mip is a DC wash, not a halo), capped
+/// by the declared level count.
+pub fn bloom_effective_levels(
+    width: u32,
+    height: u32,
+    levels: u32,
+) -> u32 {
+    let mut used = 0u32;
+    let mut w = width;
+    let mut h = height;
+    while used < levels {
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+        if w < 4 || h < 4 {
+            break;
+        }
+        used += 1;
+    }
+    if used == 0 { 1 } else { used }
 }
 
 /// DepthOfField scene+camera inputs. Defaults: DNA
