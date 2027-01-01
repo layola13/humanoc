@@ -618,7 +618,7 @@ let () =
     check "ltc cpu quadrature validation (diffuse exact, spec band)"
       (gv "cpu_ltc_cases" >= 30.
        && gv "cpu_ltc_diffuse_max_rel_err" <= 0.001
-       && gv "cpu_ltc_specular_max_rel_err" <= 0.25
+       && gv "cpu_ltc_specular_max_rel_err" <= 0.12
        && gv "cpu_ltc_specular_max_abs_err" <= 0.05
        && gv "cpu_ltc_streak" > 5.
        && abs_float (gv "cpu_ltc_streak"
@@ -945,8 +945,8 @@ check "env-diffuse gpu before/after"
       Printf.printf
         "welcome_bottom_eevee=%.4f/%.4f welcome_bottom_bob=%.4f/%.4f\n%!"
         ebottom ebdark bbottom bbdark;
-      (* Vs bob traced (GGX-integral arm s26_integral_m250): mean -0.4%, dark -0.16pp, TL gap -0.0004,
-         bottom mean gap +0.0112 / bottom-dark gap +4.87pp bounded so shape regression fails. *)
+      (* Vs bob traced (dual-lobe LTC tail s27_tail05): mean -0.2%, dark -0.37pp, TL gap -0.0002,
+         bottom mean gap +0.0122 / bottom-dark gap +4.30pp bounded so shape regression fails. *)
 check "eevee mean lum within 3% of bob traced"
 (abs_float (emean -. bmean) <= 0.03 *. bmean)
 (Printf.sprintf "eevee %.4f bob %.4f ratio %.4f"
@@ -961,7 +961,7 @@ check "distribution vs bob (dark/TL/bottom gaps registered)"
 && ebottom -. bbottom >= 0.0
 && ebottom -. bbottom <= 0.014
 && ebdark >= 0.55
-&& abs_float (bbdark -. ebdark) <= 0.05)
+&& abs_float (bbdark -. ebdark) <= 0.045)
 (Printf.sprintf
 "bright %.4f/%.4f shoulder %.4f/%.4f mid %.4f/%.4f core %.4f/%.4f dark %.4f/%.4f TL %.4f/%.4f bottom %.4f/%.4f bottom_dark %.4f/%.4f"
 ebright bbright eshoulder bshoulder emid bmid
