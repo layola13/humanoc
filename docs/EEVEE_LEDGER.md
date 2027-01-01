@@ -194,9 +194,21 @@
   welcome 半影本在旧窗内；6-texel 间距
   薄 blocker/平均偏差与深度约 0.93 以远
   残余漏光登记，见 EEVEE_SHADER_EXEC
-  末节）。台账快照刷新：
-  诊断时点 eevee HEAD `4ffe84d1`（线1
-  planar reflection single-source gain，
+  末节）。后续轮：sheen env 质心方向 +
+  lod4（旧法线向 lod 2+2r 辐照度近似出清：
+  Charlie lobe 一阶矩向视线方位倾 51°（r
+  0.25/mu 0.1）/26°（0.5/0.1）/9°（1/0.1），
+  同一分层求积单源出 E+质心、LUT
+  17×9→17×18 质心块、GLSL 质心向采样
+  envAtlas lod4，CPU 同形镜像；210 例合成
+  环境 oracle MAE 0.2345→0.1227，质心配旧
+  lod 0.1448 拒绝，低粗糙亮盘过冲登记；
+  selftest 109→110、env/all words
+  4037/21092→4189/21244，五带逐数不变
+  sheen 权重 0，见 EEVEE_SHADER_EXEC 末节）。
+  台账快照刷新：
+  诊断时点 eevee HEAD `ec27e20c`（线5
+  exact partial-slice froxel density，
   2027-01-02 深夜），线8
   本轮在此之上本地提交不 push；他线数字以各自
   commit 自报为准不代报、本轮未复测他线。
@@ -441,11 +453,12 @@ crate 名为 2027-01-01 工作树实测的各线 crate（他线未提交文件
     Extract 几何 sphere-probe 烘焙（body/logo 网格
     不在烘焙场景、无 Eevee probe pass）、
     transmission eta² 辐射因子/厚度衰减/多散射
-    回收、sheen 法线向 lod 辐照度近似（无 SH/
-    Charlie 加权 env 积分；sheen/clearcoat/
+    回收、sheen env 核形 GGX 近似（质心向
+    lod4 已真执行，无 SH/Charlie 加权 env
+    积分、低粗糙亮盘过冲登记；sheen/clearcoat/
     transmission 本线采样接线已真执行：自有求积
     表 binding 5 + per-lobe 方向 envAtlas 采样
-    （sheen 法线向/coat 反射向自身 lod/
+    （sheen 质心向 lod4/coat 反射向自身 lod/
     transmission 折射向），transmission 能量
     分配口径，见 EEVEE_SHADER_EXEC 末节；线2 表
     `d003226`/`41dd607` 语义消费、表值不抄；

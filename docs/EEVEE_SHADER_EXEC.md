@@ -1123,3 +1123,65 @@ transmission eta²/厚度/多散射、直接光
 sheen/transmission 项；bob traced 唯一
 验收。pc 青光缺失待 eevee 正确后回修，
 保留登记。
+
+## sheen env 质心方向 + lod4（2027-01-02，blocked #12 再出清一项）
+
+语义面（与执行面分开，语义抄入仍 0、未抄 0 ≠
+抄完）：诊断先行——同树基线复现 selftest 109、
+五带 17.5/26.2/31.5/16.2/33.2（delta env
++8.7/planar +14.0/shadow -1.3/all +15.7）、
+env/all words 4037/21092。机制缺陷在登记残余
+「sheen 法线向 lod 辐照度近似」：Charlie lobe
+是逆反射 lobe，一阶矩（质心）向视线方位硬倾
+——离线半球求积 tilt 粗糙度 0.25/mu 0.1 为
+51°、0.5/0.1 为 26°、1/0.1 为 9°，|质心|
+0.43..0.68 低于 GGX 预滤波 lod4 的 mean-cos
+地板 0.667，旧法线向 lod 2+2r 采样方向与核
+宽双错。精确对近似 oracle（7 合成环境 ×
+粗糙度 {0,.1,.25,.5,.75,1} × mu
+{.5,.2,.1,.05,.02}，210 例）：MAE 旧
+0.2345 → 质心向/lod4 0.1227；质心向配旧 lod
+0.1448 拒绝登记（亮盘过冲）。本轮
+`lobelut` 同一分层求积单源出 E + 质心
+（tangent/normal 分量），LUT 17×9→17×18
+RGBA16F（rows 9..17 质心块，2448B），GLSL
+第四 fetch 质心块构造 normalize(cen_t*t +
+cen_n*n) 采样 envAtlas lod4，CPU
+sample_centroid_cpu/lobe_env_dirs_cpu/
+lobe_env_lods_cpu 同形镜像；常数环境仍精确
+（归一核、E_norm 不动）。selftest 拆
+lobelut_selftest（1000 行上限，语义不变）。
+Eevee GPL/BSL body 一行不抄。
+
+执行面（SwiftShader 软件 Vulkan 非真显卡，
+854×480，帧只落 build/）：selftest 109→110
+（质心锚点对 oracle：(0.1,0.25)
+~(0.388,0.318)、(0.1,0.5) ~(0.226,0.461)、
+(0.1,1) ~(0.088,0.534)，全节点 |c|≤1/
+cen_t≥0，质心块 f16 解码对节点，零质心回退
+n exact、越界饱和；GLSL pin 钉质心 fetch/
+18 行映射/lod4 且旧法线向/2+2r/9 行形式
+缺席）。probe+bloom_probe 双 exit 0（bloom
+halo 5.11/255、core_px 10952、mae 0.001B
+不变）；lobe-env 探针 sheen_z 1.0→0.8722、
+cen 0.2678/0.4775（mu 0.2/r 0.5）、lods
+4.00/0.40/1.00；env/all words
+4037/21092→4189/21244（+152 质心
+fetch/方向构造，成本如实）；五带逐数不变
+17.5/26.2/31.5/16.2/33.2——welcome 行 sheen
+权重 0，如实登记非画面收益，收益为方向环境
+下 sheen env 积分真值。负向探针：
+HB_ENV_MAX_LOD=0 env 26.2→26.0/delta +8.5、
+planar/shadow 真隔离不变；坏 ICD harness
+exit 3 BLOCKED vkCreateInstance、channel 帧
+mtime 不变无假帧。
+残余 blocked #12：sheen env 核形仍为质心向
+GGX 预滤波（无 SH/Charlie 加权积分，低粗糙
+方位环展宽使视线侧亮盘过冲 oracle
+disc_vside r0.1/mu0.05 精确 0.534 vs 质心
+1.247、旧 0.424，聚合 MAE 仍减半）、
+transmission eta²/厚度/多散射、split-sum
+V=N、planar projective pass/捕获几何非
+Extract、shadow atlas/tilemap/VSM、直接光
+sheen/transmission 项；bob traced 唯一验收。
+pc 青光缺失待 eevee 正确后回修，保留登记。

@@ -650,7 +650,7 @@ int main(int argc, char** argv) {
         make_texture(argv[32], 256, 256, 97, 1, 0, 5, "HB_PLANAR_MAX_LOD", &tex_view[1], &tex_sampler[1]);
         make_texture(argv[33], 256, 256, 126, 2, 1, 1, NULL, &tex_view[2], &tex_sampler[2]);
         make_texture(argv[34], 64, 64, 97, 1, 0, 1, NULL, &tex_view[3], &tex_sampler[3]);
-        make_texture(argv[39], 17, 9, 97, 1, 0, 1, NULL, &tex_view[4], &tex_sampler[4]);
+        make_texture(argv[39], 17, 18, 97, 1, 0, 1, NULL, &tex_view[4], &tex_sampler[4]);
         Handle shadow_depth_view = NULL, shadow_depth_sampler = NULL;
         { struct ImageViewCI ivci = {15, NULL, 0, tex_image_g[2], 1, 126, {0,0,0,0}, 2, 0, 1, 0, 1};
           r = vkCreateImageView(dev, &ivci, NULL, &shadow_depth_view);

@@ -6,13 +6,13 @@
 > `docs/EEVEE_LEDGER.md`、`docs/PC_LEDGER.md` 与 git log 实测，
 > 不编数；不同线的数字口径（HDR/LDR、场景、阈值标度）互不相同，
 > 不跨线求和、不互比冒充同一进度。快照基线：eevee 分支
-> HEAD `4ffe84d1`（线1 planar reflection
-> single-source gain，2027-01-02 深夜本地提交、
-> 未 push）及线8 本轮 shadow PCSS 搜索支撑
-> 覆盖半影伸展 + 7-tap 圆盘核（见 §2.4 末）；
+> HEAD `ec27e20c`（线5 exact partial-slice
+> froxel density，2027-01-02 深夜本地提交、
+> 未 push）及线8 本轮 sheen env 质心方向 +
+> lod4（见 §2.4 末）；
 > §2.5 他线 selftest 数仍为 `e810abc` 时点
 > 自报、本轮未复测他线不代报新数，线8 已
-> 更新至 109。§2.1 另列调度快照数（与仓内
+> 更新至 110。§2.1 另列调度快照数（与仓内
 > 轮次口径不同处已标注，不混算）。
 > 日期 2027-01-02。
 
@@ -369,13 +369,33 @@ exit 0、坏 ICD exit 3。残余：生成圆盘深度
 projective pass、split-sum V=N、sheen
 法线向 lod、transmission eta²/厚度/
 多散射；pc 青光缺失保留登记待 eevee
+正确后回修。本轮补 **sheen env 质心方向 +
+lod4**：旧法线向 lod 2+2r 辐照度近似出清
+——Charlie lobe 一阶矩向视线方位倾
+51°（r0.25/mu0.1）/26°（0.5/0.1）/
+9°（1/0.1），同一分层求积单源出 E+质心、
+LUT 17×9→17×18 质心块、GLSL 质心向采样
+envAtlas lod4（|质心| 0.43..0.68 低于 GGX
+lod4 mean-cos 地板 0.667）；210 例合成环境
+oracle MAE 0.2345→0.1227，质心配旧 lod
+0.1448 拒绝，低粗糙视线侧亮盘过冲登记
+（disc_vside r0.1/mu0.05 精确 0.534 vs
+1.247）；selftest 109→110、env/all words
+4037/21092→4189/21244，五带
+17.5/26.2/31.5/16.2/33.2 逐数不变
+（sheen 权重 0，非画面收益），
+probe+bloom_probe 双 exit 0、坏 ICD exit 3。
+残余：sheen 核形仍 GGX 近似（无 SH/Charlie
+加权积分）、split-sum V=N、transmission
+eta²/厚度/多散射、planar projective/
+shadow atlas；pc 青光缺失保留登记待 eevee
 正确后回修。细节见 EEVEE_SHADER_EXEC 末节。
 
 ### 2.5 各线 selftest（他线为 HEAD `e810abc` 时点自报未复测，线8 本轮更新）
 
 core 224 / light 53 / deferred 66 / material
 main 125 / probe 124 / volume 223 /
-post 243 / shader 109（本轮），各线 commit
+post 243 / shader 110（本轮），各线 commit
 自报全绿，GPU/CPU exact 100%、
 max_byte_diff 1（线1轮）。各线独立计数，
 不求和。已真执行清单（各线最新轮）：
