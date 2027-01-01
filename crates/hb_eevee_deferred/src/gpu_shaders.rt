@@ -272,9 +272,13 @@ void main() {\n\
 //     envAtlas asset is loaded (bake source is the
 //     Extract studio declaration, labelled as such).
 //   bloom layer: threshold bright-pass over combined
-//     HDR + separable Gaussian blur (H then V, 13 taps
-//     each, radius 12px) -- composite binding 3,
-//     w=0.35 (Extract bloom intensity).
+//     HDR with highlight rolloff + 3-level downsample
+//     pyramid (427x240/214x120/107x60, separable
+//     Gaussian blur H/V sigma 2 texels per level,
+//     effective sigma ~4/8/16px) + weighted linear-
+//     upsample mix -- composite binding 3, w=0.35
+//     (Extract bloom intensity). Constants single-
+//     sourced from composite::BLOOM_*.
 // Composite is lowered in 8 factorial variants (2^3
 // planar/env/bloom) so one GBuffer yields measured
 // per-slot contributions. Own GLSL, no upstream text.
@@ -320,8 +324,10 @@ pub struct WelcomeWords {
     pub planar_fs: Vec<u32>,
     pub env_fs: Vec<u32>,
     pub bloom_bright_fs: Vec<u32>,
+    pub bloom_down_fs: Vec<u32>,
     pub bloom_blur_h_fs: Vec<u32>,
     pub bloom_blur_v_fs: Vec<u32>,
+    pub bloom_mix_fs: Vec<u32>,
     // Factorial composite variants in
     // composite::factorial_plans() order.
     pub composite_fs: [Vec<u32>; 8],
@@ -566,9 +572,11 @@ fn env_layer_src(p: &WelcomeParams) -> String {
 }
 
 /// Bloom bright-pass: soft-knee threshold on linear
-/// HDR luminance of the combined frame (binding 0),
-/// constants from composite::BLOOM_THRESHOLD/KNEE.
-/// Below threshold-knee output is exactly 0.
+/// HDR luminance of the combined frame (binding 0)
+/// plus highlight rolloff, constants from
+/// composite::BLOOM_THRESHOLD/KNEE/
+/// HIGHLIGHT_ROLLOFF. Below threshold-knee output
+/// is exactly 0; peaks asymptote at 1/rolloff.
 fn bloom_bright_src() -> String {
     format!(
         "layout(set = 0, binding = 0) uniform sampler2D combinedTex;\n\
@@ -579,39 +587,62 @@ fn bloom_bright_src() -> String {
          float lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;\n\
          float t = clamp((lum - {lo}) / {span}, 0.0, 1.0);\n\
          float k = t * t * (3.0 - 2.0 * t);\n\
-         oBright = vec4(c * k, 1.0);\n\
+         float s = k / (1.0 + {roll} * lum * k);\n\
+         oBright = vec4(c * s, 1.0);\n\
          }}\n",
         lo = f6(composite::BLOOM_THRESHOLD - composite::BLOOM_KNEE),
         span = f6(2.0 * composite::BLOOM_KNEE),
+        roll = f6(composite::BLOOM_HIGHLIGHT_ROLLOFF),
     )
 }
 
-/// One separable Gaussian blur pass (13 taps, stride
-/// 2px, sigma ~4px, edge clamp) over binding 0.
-/// Run H over the bright-pass, then V over the H
-/// result = the bloom layer sampled at composite
-/// binding 3. Weights are generated here and
-/// normalised, not hand-typed.
+/// Bloom pyramid downsample: 2x2 box average of
+/// binding 0 (previous level, or the bright-pass
+/// for level 1), edge clamped for odd sizes.
+/// Mean-preserving, so level mix weights alone set
+/// each level's energy share.
+fn bloom_down_src() -> String {
+    String::from(
+        "layout(set = 0, binding = 0) uniform sampler2D srcTex;\n\
+         layout(location = 0) out vec4 oDown;\n\
+         void main() {\n\
+         ivec2 p = ivec2(gl_FragCoord.xy) * 2;\n\
+         ivec2 last = textureSize(srcTex, 0) - ivec2(1, 1);\n\
+         vec3 acc = texelFetch(srcTex, clamp(p, ivec2(0, 0), last), 0).rgb\n\
+         + texelFetch(srcTex, clamp(p + ivec2(1, 0), ivec2(0, 0), last), 0).rgb\n\
+         + texelFetch(srcTex, clamp(p + ivec2(0, 1), ivec2(0, 0), last), 0).rgb\n\
+         + texelFetch(srcTex, clamp(p + ivec2(1, 1), ivec2(0, 0), last), 0).rgb;\n\
+         oDown = vec4(acc * 0.25, 1.0);\n\
+         }\n",
+    )
+}
+
+/// One separable Gaussian blur pass over binding 0
+/// at pyramid-level resolution: 9 taps, stride 1
+/// texel, sigma composite::BLOOM_BLUR_SIGMA_TEXELS,
+/// edge clamp. Run H then V per level; the level
+/// downsample factor turns texel sigma into
+/// ~4/8/16 full-res pixels. Weights are generated
+/// here and normalised, not hand-typed.
 fn bloom_blur_src(horizontal: bool) -> String {
-    let sigma = 4.0f32;
+    let sigma = composite::BLOOM_BLUR_SIGMA_TEXELS;
     let mut taps = String::new();
     let mut total = 0.0f32;
     let mut weights: Vec<f32> = Vec::new();
-    let mut i = -6i32;
-    while i <= 6 {
-        let x = (i * 2) as f32;
+    let mut i = -4i32;
+    while i <= 4 {
+        let x = i as f32;
         let wgt = (-x * x / (2.0 * sigma * sigma)).exp();
         weights.push(wgt);
         total += wgt;
         i += 1;
     }
-    let mut i = -6i32;
-    while i <= 6 {
-        let off = i * 2;
-        let (ox, oy) = if horizontal { (off, 0) } else { (0, off) };
+    let mut i = -4i32;
+    while i <= 4 {
+        let (ox, oy) = if horizontal { (i, 0) } else { (0, i) };
         taps.push_str(&format!(
             "acc += {} * texelFetch(srcTex, clamp(p + ivec2({}, {}), ivec2(0, 0), last), 0).rgb;\n",
-            f6(weights[(i + 6) as usize] / total),
+            f6(weights[(i + 4) as usize] / total),
             ox,
             oy
         ));
@@ -628,6 +659,33 @@ fn bloom_blur_src(horizontal: bool) -> String {
          oBlur = vec4(acc, 1.0);\n\
          }}\n",
         taps = taps,
+    )
+}
+
+/// Bloom pyramid mix: weighted sum of the three
+/// blurred levels (bindings 0/1/2, narrow/mid/wide)
+/// linear-upsampled to full res = the bloom layer
+/// sampled at composite binding 3. Weights from
+/// composite::BLOOM_LEVEL_WEIGHTS (sum 1).
+fn bloom_mix_src() -> String {
+    let w = composite::BLOOM_LEVEL_WEIGHTS;
+    format!(
+        "layout(set = 0, binding = 0) uniform sampler2D level1Tex;\n\
+         layout(set = 0, binding = 1) uniform sampler2D level2Tex;\n\
+         layout(set = 0, binding = 2) uniform sampler2D level3Tex;\n\
+         layout(location = 0) out vec4 oBloom;\n\
+         void main() {{\n\
+         vec2 uv = gl_FragCoord.xy / vec2({fw}, {fh});\n\
+         vec3 acc = {w0} * texture(level1Tex, uv).rgb\n\
+         + {w1} * texture(level2Tex, uv).rgb\n\
+         + {w2} * texture(level3Tex, uv).rgb;\n\
+         oBloom = vec4(acc, 1.0);\n\
+         }}\n",
+        fw = f6(WELCOME_W as f32),
+        fh = f6(WELCOME_H as f32),
+        w0 = f6(w[0]),
+        w1 = f6(w[1]),
+        w2 = f6(w[2]),
     )
 }
 
@@ -788,6 +846,11 @@ pub fn lower_welcome(
             ShaderStage::Fragment,
             "welcome bloom bright fs",
         )?,
+        bloom_down_fs: lower(
+            bloom_down_src().as_str(),
+            ShaderStage::Fragment,
+            "welcome bloom down fs",
+        )?,
         bloom_blur_h_fs: lower(
             bloom_blur_src(true).as_str(),
             ShaderStage::Fragment,
@@ -797,6 +860,11 @@ pub fn lower_welcome(
             bloom_blur_src(false).as_str(),
             ShaderStage::Fragment,
             "welcome bloom blur v fs",
+        )?,
+        bloom_mix_fs: lower(
+            bloom_mix_src().as_str(),
+            ShaderStage::Fragment,
+            "welcome bloom mix fs",
         )?,
         composite_fs: composite_words,
     })

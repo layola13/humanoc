@@ -4,7 +4,8 @@
 // 7-mip pyramid, lighting+combine, then producers:
 // planar mirrored-GLB reflection, envAtlas octahedral
 // texture IBL (baked atlas, textureLod), bloom
-// (threshold bright-pass + separable blur H/V).
+// (threshold+rolloff bright-pass, 3-level pyramid
+// blur, weighted mix; gpu_bloom.rt).
 // Composite bindings 0/1/2/3 nonzero weights, 8
 // factorial variants off one GBuffer; evidence in
 // build/eevee-deferred-welcome* only, bob traced sole
@@ -17,6 +18,7 @@ use hb_gpu::sys::*;
 use hb_eevee_deferred::exec;
 use hb_eevee_deferred::{composite, gbuffer, hiz};
 
+use crate::gpu_bloom::BloomPyramid;
 use crate::gpu_device::*;
 use crate::gpu_envatlas::upload_env_atlas;
 use crate::gpu_frame::GpuOutcome;
@@ -37,6 +39,7 @@ struct Res {
     pipelines: Vec<VkHandle>,
     sampler: VkHandle,
     atlas: Option<crate::gpu_envatlas::EnvAtlasTexture>,
+    bloom: Option<BloomPyramid>,
     sets: Vec<SamplerSets>,
 }
 
@@ -63,6 +66,9 @@ impl Res {
         }
         if let Some(atlas) = &self.atlas {
             atlas.destroy(device);
+        }
+        if let Some(bloom) = &self.bloom {
+            bloom.destroy(device);
         }
         for h in &self.modules {
             vkDestroyShaderModule(device, *h, std::ptr::null());
@@ -136,12 +142,13 @@ pub fn run_welcome(
         }
     };
     println!(
-        "eevee-deferred-welcome: glsl words gbuffer={}/{} combine={}/{} planar={} env={} bloom={}/{}/{} composite=[{},{},{},{},{},{},{},{}]",
+        "eevee-deferred-welcome: glsl words gbuffer={}/{} combine={}/{} planar={} env={} bloom={}/{}/{}/{}/{} composite=[{},{},{},{},{},{},{},{}]",
         words.gbuffer_vs.len(), words.gbuffer_fs.len(),
         words.combine_fs.len(), words.combine_mirror_fs.len(),
         words.planar_fs.len(), words.env_fs.len(),
-        words.bloom_bright_fs.len(), words.bloom_blur_h_fs.len(),
-        words.bloom_blur_v_fs.len(),
+        words.bloom_bright_fs.len(), words.bloom_down_fs.len(),
+        words.bloom_blur_h_fs.len(), words.bloom_blur_v_fs.len(),
+        words.bloom_mix_fs.len(),
         words.composite_fs[0].len(), words.composite_fs[1].len(),
         words.composite_fs[2].len(), words.composite_fs[3].len(),
         words.composite_fs[4].len(), words.composite_fs[5].len(),
@@ -191,7 +198,8 @@ unsafe fn run_inner(
     // Images: 0..4 GBuffer, 5 depth, 6 HiZ, 7..8
     // combine, 9..16 factorial mains, 17..21 mirror
     // GBuffer, 22 mirror depth, 23..24 mirror combine,
-    // 25 planar, 26 env, 27..29 bloom bright/H/V.
+    // 25 planar, 26 env. Bloom pyramid images live in
+    // res.bloom (gpu_bloom.rt).
     let mut i = 0;
     while i < 5 {
         let img = create_image(
@@ -258,10 +266,9 @@ unsafe fn run_inner(
     .map_err(outcome_string)?;
     res.images.push(mirror_depth);
     let mut i = 0;
-    while i < 7 {
-        // 23..24 mirror combine, 25 planar, 26 env,
-        // 27 bloom bright, 28 bloom blur-H, 29 bloom
-        // layer (all sampled + readback).
+    while i < 4 {
+        // 23..24 mirror combine, 25 planar, 26 env
+        // (all sampled + readback).
         let img = create_image(
             device, type_flags, FORMAT_RGBA16F, sampled_color,
             VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1,
@@ -271,6 +278,16 @@ unsafe fn run_inner(
         res.images.push(img);
         i += 1;
     }
+    // Bloom pyramid images (bright/layer full-res +
+    // 3 downsampled levels); pipelines built below
+    // once the layer render pass exists.
+    res.bloom = Some(
+        BloomPyramid::new(device, type_flags).map_err(outcome_string)?,
+    );
+    let bloom_layer_view = match &res.bloom {
+        Some(b) => b.layer.view,
+        None => 0,
+    };
     let mut hiz_views: Vec<VkHandle> = Vec::new();
     let mut m = 0u32;
     while m < hiz::HIZ_MIP_COUNT as u32 {
@@ -305,9 +322,10 @@ unsafe fn run_inner(
     res.buffers.push(readback);
 
     // Modules: 0/1 gbuffer, 2 fullscreen, 3/4 hiz,
-    // 5/6 combine(+mirror), 7 planar, 8 env, 9..11
-    // bloom, 12..19 composite factorial variants.
-    let module_words: [&[u32]; 20] = [
+    // 5/6 combine(+mirror), 7 planar, 8 env, 9..16
+    // composite factorial variants. Bloom modules
+    // are created by BloomPyramid::build.
+    let module_words: [&[u32]; 17] = [
         &words.gbuffer_vs[..],
         &words.gbuffer_fs[..],
         &words.fullscreen_vs[..],
@@ -317,9 +335,6 @@ unsafe fn run_inner(
         &words.combine_mirror_fs[..],
         &words.planar_fs[..],
         &words.env_fs[..],
-        &words.bloom_bright_fs[..],
-        &words.bloom_blur_h_fs[..],
-        &words.bloom_blur_v_fs[..],
         &words.composite_fs[0][..],
         &words.composite_fs[1][..],
         &words.composite_fs[2][..],
@@ -332,14 +347,13 @@ unsafe fn run_inner(
     let module_names = [
         "gbuffer vs", "gbuffer fs", "fullscreen vs", "hiz seed fs",
         "hiz down fs", "combine fs", "combine mirror fs",
-        "planar layer fs", "env layer fs", "bloom bright fs",
-        "bloom blur h fs", "bloom blur v fs", "composite none fs",
+        "planar layer fs", "env layer fs", "composite none fs",
         "composite planar fs", "composite env fs", "composite both fs",
         "composite bloom fs", "composite planar+bloom fs",
         "composite env+bloom fs", "composite all fs",
     ];
     let mut i = 0usize;
-    while i < 20 {
+    while i < 17 {
         let module = create_shader_module(device, module_words[i], module_names[i])
             .map_err(outcome_string)?;
         res.modules.push(module);
@@ -415,21 +429,8 @@ unsafe fn run_inner(
     )
     .map_err(outcome_string)?;
     res.atlas = Some(atlas);
-    // Bloom sets: bright<-combined, H<-bright, V<-H.
-    let bloom_bright_sets = create_sampler_sets(
-        device, res.sampler, &[vec![res.images[7].view]],
-    )
-    .map_err(outcome_string)?;
-    let bloom_blur_h_sets = create_sampler_sets(
-        device, res.sampler, &[vec![res.images[27].view]],
-    )
-    .map_err(outcome_string)?;
-    let bloom_blur_v_sets = create_sampler_sets(
-        device, res.sampler, &[vec![res.images[28].view]],
-    )
-    .map_err(outcome_string)?;
     // Composite set: 0 combined, 1 planar, 2 env,
-    // 3 bloom (weights 1.0 / 0.25 / 0.35).
+    // 3 bloom pyramid layer (weights 1.0/0.25/0.35).
     let composite_sets = create_sampler_sets(
         device,
         res.sampler,
@@ -437,7 +438,7 @@ unsafe fn run_inner(
             res.images[7].view,
             res.images[25].view,
             res.images[26].view,
-            res.images[29].view,
+            bloom_layer_view,
         ]],
     )
     .map_err(outcome_string)?;
@@ -446,21 +447,15 @@ unsafe fn run_inner(
     let mirror_combine_layout_handle = mirror_combine_sets.layout;
     let planar_layout_handle = planar_sets.layout;
     let env_layout_handle = env_sets.layout;
-    let bloom_bright_layout_handle = bloom_bright_sets.layout;
-    let bloom_blur_h_layout_handle = bloom_blur_h_sets.layout;
-    let bloom_blur_v_layout_handle = bloom_blur_v_sets.layout;
     let composite_layout_handle = composite_sets.layout;
     // Sets: 0 hiz, 1 combine, 2 mirror, 3 planar,
-    // 4 env, 5 composite, 6..8 bloom bright/H/V.
+    // 4 env, 5 composite. Bloom sets live in res.bloom.
     res.sets.push(hiz_sets);
     res.sets.push(combine_sets);
     res.sets.push(mirror_combine_sets);
     res.sets.push(planar_sets);
     res.sets.push(env_sets);
     res.sets.push(composite_sets);
-    res.sets.push(bloom_bright_sets);
-    res.sets.push(bloom_blur_h_sets);
-    res.sets.push(bloom_blur_v_sets);
 
     let gbuffer_layout = create_pipeline_layout(device, 0).map_err(outcome_string)?;
     let hiz_layout =
@@ -477,15 +472,6 @@ unsafe fn run_inner(
         .map_err(outcome_string)?;
     let env_layout =
         create_pipeline_layout(device, env_layout_handle).map_err(outcome_string)?;
-    let bloom_bright_layout =
-        create_pipeline_layout(device, bloom_bright_layout_handle)
-            .map_err(outcome_string)?;
-    let bloom_blur_h_layout =
-        create_pipeline_layout(device, bloom_blur_h_layout_handle)
-            .map_err(outcome_string)?;
-    let bloom_blur_v_layout =
-        create_pipeline_layout(device, bloom_blur_v_layout_handle)
-            .map_err(outcome_string)?;
     res.pipeline_layouts.push(gbuffer_layout);
     res.pipeline_layouts.push(hiz_layout);
     res.pipeline_layouts.push(combine_layout);
@@ -493,9 +479,6 @@ unsafe fn run_inner(
     res.pipeline_layouts.push(mirror_combine_layout);
     res.pipeline_layouts.push(planar_layout);
     res.pipeline_layouts.push(env_layout);
-    res.pipeline_layouts.push(bloom_bright_layout);
-    res.pipeline_layouts.push(bloom_blur_h_layout);
-    res.pipeline_layouts.push(bloom_blur_v_layout);
 
     let gbuffer_rp = create_render_pass(
         device,
@@ -542,6 +525,18 @@ unsafe fn run_inner(
     res.render_passes.push(combine_rp);
     res.render_passes.push(composite_rp);
     res.render_passes.push(layer_rp);
+    // Bloom pyramid pipelines (bright/down/blur/mix)
+    // on the layer render pass, bright sampling the
+    // combined frame (images[7]).
+    match &mut res.bloom {
+        Some(b) => b
+            .build(
+                device, res.modules[2], layer_rp,
+                res.images[7].view, res.sampler, words,
+            )
+            .map_err(outcome_string)?,
+        None => return Err(String::from("bloom pyramid missing")),
+    }
 
     let gbuffer_fb = create_framebuffer(
         device,
@@ -626,19 +621,6 @@ unsafe fn run_inner(
         device, layer_rp, &[res.images[26].view], WELCOME_W, WELCOME_H,
     ).map_err(outcome_string)?;
     res.framebuffers.push(env_fb);
-    let mut bloom_fbs: Vec<VkHandle> = Vec::new();
-    let mut i = 0usize;
-    while i < 3 {
-        let fb = create_framebuffer(
-            device, layer_rp, &[res.images[27 + i].view], WELCOME_W, WELCOME_H,
-        )
-        .map_err(outcome_string)?;
-        bloom_fbs.push(fb);
-        res.framebuffers.push(fb);
-        i += 1;
-    }
-    let (bloom_bright_fb, bloom_blur_h_fb, bloom_fb) =
-        (bloom_fbs[0], bloom_fbs[1], bloom_fbs[2]);
 
     let vec3 = VK_FORMAT_R32G32B32_SFLOAT;
     let gbuffer_pipe = create_pipeline(
@@ -698,29 +680,11 @@ unsafe fn run_inner(
     )
     .map_err(outcome_string)?;
     res.pipelines.push(env_pipe);
-    let bloom_bright_pipe = create_pipeline(
-        device, res.modules[2], res.modules[9], bloom_bright_layout,
-        layer_rp, WELCOME_W, WELCOME_H, 1, false, 0, &[],
-    )
-    .map_err(outcome_string)?;
-    res.pipelines.push(bloom_bright_pipe);
-    let bloom_blur_h_pipe = create_pipeline(
-        device, res.modules[2], res.modules[10], bloom_blur_h_layout,
-        layer_rp, WELCOME_W, WELCOME_H, 1, false, 0, &[],
-    )
-    .map_err(outcome_string)?;
-    res.pipelines.push(bloom_blur_h_pipe);
-    let bloom_blur_v_pipe = create_pipeline(
-        device, res.modules[2], res.modules[11], bloom_blur_v_layout,
-        layer_rp, WELCOME_W, WELCOME_H, 1, false, 0, &[],
-    )
-    .map_err(outcome_string)?;
-    res.pipelines.push(bloom_blur_v_pipe);
     let mut composite_pipes: Vec<VkHandle> = Vec::new();
     let mut i = 0usize;
     while i < 8 {
         let pipe = create_pipeline(
-            device, res.modules[2], res.modules[12 + i], composite_layout,
+            device, res.modules[2], res.modules[9 + i], composite_layout,
             composite_rp, WELCOME_W, WELCOME_H, 1, false, 0, &[],
         )
         .map_err(outcome_string)?;
@@ -870,20 +834,14 @@ unsafe fn run_inner(
     .map_err(outcome_string)?;
     println!("eevee-deferred-welcome: mirror combine draw ok");
 
-    // Draws 12..16: producer layers, in dependency
-    // order: planar (GBuffer mask/Fresnel x mirrored
-    // combined), env (envAtlas texture IBL over
-    // GBuffer), bloom bright (threshold over combined
-    // HDR), bloom blur H, bloom blur V (= bloom layer).
-    let layer_draws: [(VkHandle, VkHandle, VkHandle, usize, &str); 5] = [
+    // Draws 12..13: planar/env producer layers
+    // (GBuffer mask/Fresnel x mirrored combined;
+    // envAtlas texture IBL over GBuffer), then the
+    // bloom pyramid's 11 draws (bright, per-level
+    // down/H/V, mix = bloom layer).
+    let layer_draws: [(VkHandle, VkHandle, VkHandle, usize, &str); 2] = [
         (planar_fb, planar_pipe, planar_layout, 3, "planar layer"),
         (env_fb, env_pipe, env_layout, 4, "env layer"),
-        (bloom_bright_fb, bloom_bright_pipe, bloom_bright_layout, 6,
-         "bloom bright"),
-        (bloom_blur_h_fb, bloom_blur_h_pipe, bloom_blur_h_layout, 7,
-         "bloom blur H"),
-        (bloom_fb, bloom_blur_v_pipe, bloom_blur_v_layout, 8,
-         "bloom blur V (bloom layer)"),
     ];
     for (fb, pipe, layout, set_idx, label) in layer_draws {
         submit_draw(
@@ -904,8 +862,14 @@ unsafe fn run_inner(
         .map_err(outcome_string)?;
         println!("eevee-deferred-welcome: {} draw ok", label);
     }
+    match &res.bloom {
+        Some(b) => b
+            .draw(device, queue, family, layer_rp)
+            .map_err(outcome_string)?,
+        None => return Err(String::from("bloom pyramid missing")),
+    }
 
-    // Draws 17..24: factorial composite -> main colors
+    // Factorial composite -> main colors
     // (2^3 planar/env/bloom; bindings 0 combined,
     // 1 planar w=1.0, 2 env w=0.25, 3 bloom w=0.35).
     let plans = composite::factorial_plans();
@@ -966,9 +930,42 @@ unsafe fn run_inner(
         copy_rgba(23, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_planar = copy_rgba(25, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
     let gpu_env = copy_rgba(26, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
-    let gpu_bloom_bright =
-        copy_rgba(27, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
-    let gpu_bloom = copy_rgba(29, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
+    // Bloom bright/layer full-res + each blurred
+    // pyramid level at its own size (per-level
+    // contribution quantification in stats).
+    let (bloom_bright_img, bloom_layer_img, bloom_level_imgs) =
+        match &res.bloom {
+            Some(b) => (
+                b.bright,
+                b.layer,
+                [
+                    b.level_blurred(0),
+                    b.level_blurred(1),
+                    b.level_blurred(2),
+                ],
+            ),
+            None => return Err(String::from("bloom pyramid missing")),
+        };
+    let mut copy_bloom = |img: crate::gpu_device::GpuImage| -> Result<Vec<[f32; 4]>, String> {
+        submit_copy_to_buffer(
+            device, queue, family, img.image, 0,
+            img.width, img.height,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, readback.buffer,
+        )
+        .map_err(outcome_string)?;
+        let n = (img.width * img.height) as usize;
+        let bytes = buffer_read_bytes(device, &readback, n * 8)
+            .map_err(outcome_string)?;
+        Ok(decode_rgba16f(&bytes[..], n))
+    };
+    let gpu_bloom_bright = copy_bloom(bloom_bright_img)?;
+    let gpu_bloom = copy_bloom(bloom_layer_img)?;
+    let mut gpu_bloom_levels: Vec<Vec<[f32; 4]>> = Vec::new();
+    let mut li = 0usize;
+    while li < composite::BLOOM_LEVELS {
+        gpu_bloom_levels.push(copy_bloom(bloom_level_imgs[li])?);
+        li += 1;
+    }
     let mut copy_hiz = |mip: u32| -> Result<Vec<f32>, String> {
         let (mw, mh) = mip_size(mip);
         submit_copy_to_buffer(
@@ -983,7 +980,7 @@ unsafe fn run_inner(
     let gpu_hiz2 = copy_hiz(2)?;
     let gpu_hiz6 = copy_hiz(6)?;
     println!(
-        "eevee-deferred-welcome: readbacks ok (gbuffer x4, combine x2, factorial mains x8, mirror, planar/env/bloom layers, hiz mip2/6)"
+        "eevee-deferred-welcome: readbacks ok (gbuffer x4, combine x2, factorial mains x8, mirror, planar/env/bloom layers + bloom levels x3, hiz mip2/6)"
     );
 
     crate::gpu_welcome_stats::stats_and_write(
@@ -991,7 +988,7 @@ unsafe fn run_inner(
         &gpu_header, &gpu_albedo, &gpu_normal, &gpu_emissive,
         &gpu_combined, &gpu_contrib, &gpu_mains,
         &gpu_mirror_combined, &gpu_planar, &gpu_env,
-        &gpu_bloom_bright, &gpu_bloom,
+        &gpu_bloom_bright, &gpu_bloom, &gpu_bloom_levels,
         &gpu_hiz2, &gpu_hiz6,
     )
 }

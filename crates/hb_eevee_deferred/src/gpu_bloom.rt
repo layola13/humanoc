@@ -1,0 +1,327 @@
+// Bloom pyramid GPU producer (eevee branch line 7),
+// split from gpu_welcome.rt for the 1000-line rule:
+// threshold bright-pass with HDR highlight rolloff
+// over the combined frame, then a 3-level
+// downsample pyramid (composite::bloom_level_size:
+// 427x240 / 214x120 / 107x60 at welcome res), each
+// level separable Gaussian blur H/V (sigma 2
+// texels, effective ~4/8/16 full-res px), then a
+// weighted linear-upsample mix (weights
+// composite::BLOOM_LEVEL_WEIGHTS, sum 1) into the
+// full-res bloom layer sampled at composite
+// binding 3, w=0.35 (Extract bloom intensity).
+// Replaces the single-level full-res blur whose
+// glow peaked at layer lum 3.75 on already
+// saturated pixels while covering only 11.7% of
+// the frame: the pyramid spreads a visible halo
+// at bounded peak, calibrated against the planar/
+// env overshoot already in the all frame.
+// SwiftShader software Vulkan; bob traced sole
+// acceptance, frames build/ only.
+
+use hb_gpu::resources::create_shader_module;
+use hb_gpu::sys::*;
+
+use hb_eevee_deferred::composite;
+
+use crate::gpu_device::{
+    create_framebuffer, create_image, create_linear_sampler,
+    create_pipeline, create_pipeline_layout, create_sampler_sets,
+    GpuImage, GResult, SamplerSets, FORMAT_RGBA16F,
+};
+use crate::gpu_shaders::{WelcomeWords, WELCOME_H, WELCOME_W};
+use crate::gpu_submit::{submit_draw, DrawPass};
+
+#[derive(Drop, Clone, Copy)]
+struct BloomLevel {
+    down: GpuImage,
+    blur_h: GpuImage,
+    blurred: GpuImage,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Drop, Clone, Copy)]
+struct BloomStep {
+    framebuffer: VkHandle,
+    pipeline: VkHandle,
+    layout: VkHandle,
+    set: VkHandle,
+    width: u32,
+    height: u32,
+    label: &'static str,
+}
+
+#[derive(Drop)]
+pub struct BloomPyramid {
+    pub bright: GpuImage,
+    pub layer: GpuImage,
+    levels: Vec<BloomLevel>,
+    modules: Vec<VkHandle>,
+    sets: Vec<SamplerSets>,
+    layouts: Vec<VkHandle>,
+    framebuffers: Vec<VkHandle>,
+    pipelines: Vec<VkHandle>,
+    steps: Vec<BloomStep>,
+    linear_sampler: VkHandle,
+}
+
+impl BloomPyramid {
+    /// Images + linear mix sampler only; pipelines
+    /// need the layer render pass and fullscreen VS,
+    /// so they are built in `build` once the welcome
+    /// frame has them. The composite descriptor set
+    /// can already bind `layer.view` after this.
+    pub unsafe fn new(
+        device: VkHandle,
+        type_flags: &[u32],
+    ) -> GResult<BloomPyramid> {
+        let usage = VK_IMAGE_USAGE_SAMPLED
+            | VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_TRANSFER_SRC;
+        let bright = create_image(
+            device, type_flags, FORMAT_RGBA16F, usage,
+            VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1,
+            "welcome bloom bright",
+        )?;
+        let layer = create_image(
+            device, type_flags, FORMAT_RGBA16F, usage,
+            VK_IMAGE_ASPECT_COLOR, WELCOME_W, WELCOME_H, 1,
+            "welcome bloom layer",
+        )?;
+        let mut levels: Vec<BloomLevel> = Vec::new();
+        let mut li = 0usize;
+        while li < composite::BLOOM_LEVELS {
+            let (lw, lh) =
+                composite::bloom_level_size(WELCOME_W, WELCOME_H, li + 1);
+            let down = create_image(
+                device, type_flags, FORMAT_RGBA16F, usage,
+                VK_IMAGE_ASPECT_COLOR, lw, lh, 1,
+                "welcome bloom level down",
+            )?;
+            let blur_h = create_image(
+                device, type_flags, FORMAT_RGBA16F, usage,
+                VK_IMAGE_ASPECT_COLOR, lw, lh, 1,
+                "welcome bloom level blur h",
+            )?;
+            let blurred = create_image(
+                device, type_flags, FORMAT_RGBA16F, usage,
+                VK_IMAGE_ASPECT_COLOR, lw, lh, 1,
+                "welcome bloom level blurred",
+            )?;
+            levels.push(BloomLevel {
+                down,
+                blur_h,
+                blurred,
+                width: lw,
+                height: lh,
+            });
+            li += 1;
+        }
+        let linear_sampler = create_linear_sampler(device, 0.0)?;
+        Ok(BloomPyramid {
+            bright,
+            layer,
+            levels,
+            modules: Vec::new(),
+            sets: Vec::new(),
+            layouts: Vec::new(),
+            framebuffers: Vec::new(),
+            pipelines: Vec::new(),
+            steps: Vec::new(),
+            linear_sampler,
+        })
+    }
+
+    /// Blurred image of pyramid level `i` (0-based),
+    /// for per-level readback quantification.
+    pub fn level_blurred(&self, i: usize) -> GpuImage {
+        self.levels[i].blurred
+    }
+
+    /// Shader modules, descriptor sets, layouts,
+    /// framebuffers, pipelines and the ordered draw
+    /// plan: bright -> per level down/H/V -> mix.
+    pub unsafe fn build(
+        &mut self,
+        device: VkHandle,
+        fullscreen_vs: VkHandle,
+        layer_rp: VkHandle,
+        combined_view: VkHandle,
+        nearest_sampler: VkHandle,
+        words: &WelcomeWords,
+    ) -> GResult<()> {
+        let module_words: [&[u32]; 5] = [
+            &words.bloom_bright_fs[..],
+            &words.bloom_down_fs[..],
+            &words.bloom_blur_h_fs[..],
+            &words.bloom_blur_v_fs[..],
+            &words.bloom_mix_fs[..],
+        ];
+        let module_names = [
+            "bloom bright fs", "bloom down fs", "bloom blur h fs",
+            "bloom blur v fs", "bloom mix fs",
+        ];
+        let mut mi = 0usize;
+        while mi < 5 {
+            let module = create_shader_module(
+                device, module_words[mi], module_names[mi],
+            )?;
+            self.modules.push(module);
+            mi += 1;
+        }
+        // Sets in draw order: bright, per level
+        // down/H/V, mix. Mix samples levels with the
+        // linear sampler (upsample); texelFetch
+        // passes use the nearest sampler.
+        let mut set_views: Vec<Vec<VkHandle>> =
+            vec![vec![combined_view]];
+        let mut src_view = self.bright.view;
+        let mut li = 0usize;
+        while li < composite::BLOOM_LEVELS {
+            set_views.push(vec![src_view]);
+            set_views.push(vec![self.levels[li].down.view]);
+            set_views.push(vec![self.levels[li].blur_h.view]);
+            src_view = self.levels[li].blurred.view;
+            li += 1;
+        }
+        let mut si = 0usize;
+        while si < set_views.len() {
+            let sets = create_sampler_sets(
+                device, nearest_sampler, &[set_views[si].clone()],
+            )?;
+            let layout = create_pipeline_layout(device, sets.layout)?;
+            self.sets.push(sets);
+            self.layouts.push(layout);
+            si += 1;
+        }
+        let mix_views = vec![
+            self.levels[0].blurred.view,
+            self.levels[1].blurred.view,
+            self.levels[2].blurred.view,
+        ];
+        let mix_sets =
+            create_sampler_sets(device, self.linear_sampler, &[mix_views])?;
+        let mix_layout = create_pipeline_layout(device, mix_sets.layout)?;
+        self.sets.push(mix_sets);
+        self.layouts.push(mix_layout);
+
+        // Framebuffers + pipelines + steps, same
+        // order: (target view, module, w, h, label).
+        let mut targets: Vec<(VkHandle, usize, u32, u32, &'static str)> =
+            vec![(
+                self.bright.view, 0, WELCOME_W, WELCOME_H,
+                "bloom bright",
+            )];
+        let down_labels = [
+            "bloom level1 down", "bloom level2 down",
+            "bloom level3 down",
+        ];
+        let h_labels = [
+            "bloom level1 blur H", "bloom level2 blur H",
+            "bloom level3 blur H",
+        ];
+        let v_labels = [
+            "bloom level1 blur V", "bloom level2 blur V",
+            "bloom level3 blur V",
+        ];
+        let mut li = 0usize;
+        while li < composite::BLOOM_LEVELS {
+            let lv = self.levels[li];
+            targets.push((lv.down.view, 1, lv.width, lv.height, down_labels[li]));
+            targets.push((lv.blur_h.view, 2, lv.width, lv.height, h_labels[li]));
+            targets.push((lv.blurred.view, 3, lv.width, lv.height, v_labels[li]));
+            li += 1;
+        }
+        targets.push((
+            self.layer.view, 4, WELCOME_W, WELCOME_H,
+            "bloom mix (bloom layer)",
+        ));
+        let mut ti = 0usize;
+        while ti < targets.len() {
+            let (view, module_i, tw, th, label) = targets[ti];
+            let fb =
+                create_framebuffer(device, layer_rp, &[view], tw, th)?;
+            self.framebuffers.push(fb);
+            let pipe = create_pipeline(
+                device, fullscreen_vs, self.modules[module_i],
+                self.layouts[ti], layer_rp, tw, th, 1, false, 0, &[],
+            )?;
+            self.pipelines.push(pipe);
+            self.steps.push(BloomStep {
+                framebuffer: fb,
+                pipeline: pipe,
+                layout: self.layouts[ti],
+                set: self.sets[ti].sets[0],
+                width: tw,
+                height: th,
+                label,
+            });
+            ti += 1;
+        }
+        Ok(())
+    }
+
+    /// Run the 11 pyramid draws in dependency order.
+    pub unsafe fn draw(
+        &self,
+        device: VkHandle,
+        queue: VkHandle,
+        family: u32,
+        layer_rp: VkHandle,
+    ) -> GResult<()> {
+        let mut si = 0usize;
+        while si < self.steps.len() {
+            let step = self.steps[si];
+            submit_draw(
+                device, queue, family,
+                &DrawPass {
+                    render_pass: layer_rp,
+                    framebuffer: step.framebuffer,
+                    pipeline: step.pipeline,
+                    layout: step.layout,
+                    set: step.set,
+                    vertex_buffer: 0,
+                    vertex_count: 3,
+                    width: step.width,
+                    height: step.height,
+                    clears: vec![0.0, 0.0, 0.0, 1.0],
+                },
+            )?;
+            println!(
+                "eevee-deferred-welcome: {} draw ok {}x{}",
+                step.label, step.width, step.height
+            );
+            si += 1;
+        }
+        Ok(())
+    }
+
+    pub unsafe fn destroy(&self, device: VkHandle) {
+        for h in &self.pipelines {
+            vkDestroyPipeline(device, *h, std::ptr::null());
+        }
+        for h in &self.framebuffers {
+            vkDestroyFramebuffer(device, *h, std::ptr::null());
+        }
+        for h in &self.layouts {
+            vkDestroyPipelineLayout(device, *h, std::ptr::null());
+        }
+        for s in &self.sets {
+            s.destroy(device);
+        }
+        if self.linear_sampler != 0 {
+            vkDestroySampler(device, self.linear_sampler, std::ptr::null());
+        }
+        for h in &self.modules {
+            vkDestroyShaderModule(device, *h, std::ptr::null());
+        }
+        for lv in &self.levels {
+            lv.blurred.destroy(device);
+            lv.blur_h.destroy(device);
+            lv.down.destroy(device);
+        }
+        self.layer.destroy(device);
+        self.bright.destroy(device);
+    }
+}

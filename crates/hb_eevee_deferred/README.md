@@ -17,6 +17,7 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
 | `combine` | `shaders/eevee_deferred_combine.bsl.hh`、colorspace/sampling clamp | per-pixel CPU 参考：bin 索引取 radiance、exit color 平方、diffuse/specular/transmission 桶、feedback 先于 clamp、clamp 后 scale、NaN 品红/feedback 黑、平均法线/粗糙度 |
 | `exec` | deferred 管线形态（线 7 执行面，`docs/EEVEE_DEFERRED_EXEC.md`） | mini deferred 真执行：CPU 光栅 336 三角形场景 → 打包 GBuffer（header/albedo/spec/八面体法线/10bit roughness/depth，逐像素解包断言）→ HiZ 7 mip 真算+逐 texel 独立重算+遮挡查询 → 3 点光源 bin radiance → `combine_pixel` 合成 → PPM（+albedo/normal/depth 调试图） |
 | `envatlas` | envAtlas 八面体纹理形态（线 7） | Extract studio 环境烘焙 128×128 RGBA16F 八面体 atlas + 8 级 box 预滤 mip 链，GPU staging 上传、env pass binding4 linear sampler `textureLod` 真采样（irr LOD6 / spec roughness×7）；外部 envAtlas 资产未加载、折叠缝跨缝平均登记 blocked/近似 |
+| `composite` + `gpu_bloom` | composite 槽位形态（线 7） | main = combined + planar(w=1.0) + env(w=0.25) + bloom(w=0.35，Extract 校验)；bloom 为阈值 1.0/knee 0.5 bright-pass + HDR 高光 rolloff 0.65（峰值渐近 1/0.65）+ 3 级下采样金字塔（427×240/214×120/107×60，每级 separable blur H/V sigma 2 texel，有效 sigma≈4/8/16px）+ 权重 0.45/0.35/0.20 线性上采样混合；welcome factorial 实测 bloom 线性贡献 +0.0188 / byte +1.21（单级旧版 +0.0547/+1.39、layer max 3.75→1.07、halo px 47835→100482），all byte 92.09 vs bob traced 76.58（+20.2%，planar/env 过冲仍在，非 bloom 所加） |
 | `gpu_*` + `build_gpu.ml` | deferred 管线形态（线 7 GPU 面） | 自有 GLSL（GPL 一行不抄）经 hb_pc_spirv lowering → SwiftShader Vulkan 真 draw：GBuffer MRT（RGBA16F×4 + D32，packed header/albedo/spec/八面体法线/roughness/depth01）→ HiZ R32F 7 mip fragment downsample → lighting+combine 全屏采样合成（+contrib MRT）→ readback 与 CPU 对拍断言（coverage/mean lum/dominance 等）。独立二进制根 `gpu_main.rt`，lib 面不链 GPU |
 
 ## 残余 / loud blocked
@@ -47,7 +48,7 @@ Eevee deferred 面语义 crate（eevee 分支线 4/8）。上游只读参考：
 ## 验证
 
 standalone probe（std 预编译 .rti 复用，`--unproved`）：
-`src/main.rt` selftest 50 项全过；
+`src/main.rt` selftest 51 项全过；
 `src/lib.rt` interface 步通过。执行面：
 `ocaml -I tools crates/hb_eevee_deferred/build_exec.ml build`
 出 `build/eevee_deferred.ppm`（320×180，覆盖 89.7%，
