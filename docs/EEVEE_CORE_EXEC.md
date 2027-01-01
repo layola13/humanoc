@@ -881,6 +881,75 @@ fog glow 高斯落点非逐射线散射积分、LTC/真 GGX/
 GPU glare loud blocked；eevee 帧只落 build/，不进
 preview/台账，bob traced 唯一验收。
 
+## 2027-01-01 core 收敛：各向异性 fog glow 足迹 + 方向性 env 背景（线1）
+
+诊断先行（基线帧 band 转移/hue 类/空间剖面）：
+bob bright(128-200) 10.26% vs eevee 5.76%、core
+4.69 vs 5.82；G 缺口不在 teal 区（teal 类 delta G
++3.2）而在 warm/neutral 区（-5.6/+10.2 且 B 全帧
+过剩、去饱和偏蓝白）；core 过冲集中左下地板条纹
+（r2c0/r3c0 core 9.4/8.6% vs bob 0，约占帧 1.13%
+≈ 全部过冲），反射归因格（reflection_gain 0.75->0）
+证条纹主因是直接 GGX specular 非平面反射层；
+panel core 位置偏移（bob x270-337 vs eevee
+x137-213）为既有登记残余，本节不靠挪面板/相机。
+
+机制（真分布、非全局曝光）：(1) fog glow 各向异性
+足迹（`compose_background` GlowSource 新增
+radius_y，0=各向同性精确旧形，负值 loud；
+`compose_volume_post` 按声明 softbox size 纵横比
+shape=sqrt(size_y/size_x) clamp[0.67,1.5]、
+radius=r/shape、radius_y=r*shape，足迹面积守恒；
+帧边裁剪使 delivered mean_added G 下降，welcome
+strength 0.06->0.07 恢复 0.0114）；(2) 方向性 env
+背景（`welcome_post::apply_welcome_background`
+miss texel 沿视线求 directional_ibl env 辐射，
+Extract bg 为球面均值、逐灯 lobe 分离 teal 左/
+warm 右/天顶亮，球面平均扣除守恒，无灯/零均值
+精确回落平坦形）。
+
+factorial 否决登记（均真跑 welcome，勿重试）：
+hue-preserving 亮度肩部（B/halo 过冲、core 不变）；
+display softcap 变体（core 最多 -0.34 且 mean/halo
+同步退）；area sample 立体角 lobe widening
+（core 5.82->8.29，窄 lobe 点采样 miss 已被
+light_scale 校准 priced，widening 恢复全积分即
+过冲，面积灯辐射度校准 L≈9.1 vs panel emissive
+3）；widening+帧总量能量守恒重分配（core 7.50，
+窄能量在饱和不可见区、宽能量在可见带，帧总量
+口径不对）；窄 specular 层足迹空间扩散（clamp 后
+core 8.51、bright 16.63 过冲，已落窄 specular
+总能量显示口径过量）；bloom PSF 尾指数 1.25
+（bright 11.65->10.23，近场辉光被源衰减吃掉）；
+bloom threshold 0.18/0.24（bright +0.4/+0.16 但
+core +0.30/+0.16）；volume sigma 0.016（G 缺口
+闭合但 R/B/dark/halo 全过冲）及 sigma 0.013+
+glow 0.04 整合（mean/bright 同退）；aniso 极端
+shape[0.5,2.0]（G/halo 退，仅 dark 收）。
+
+真编译真跑（SwiftShader 软件 Vulkan 非真 GPU，
+854x480，8 samples，selftest core 211->213：
+aniso 竖向拉长/ry=radius 等价/负 ry loud、方向
+背景 teal-warm 分离/hit 不动/无灯近均值；坏 ICD
+exit3 loud BLOCKED 不产帧，GPU/CPU exact 100%
+max_byte_diff 1）：welcome mean (71.7,68.3,62.2)->
+(72.1,68.7,62.6) vs bob (70.4,71.4,60.1)，G 缺口
+-3.1->-2.7、bright 11.57%->11.65%（14.95）、halo
+6.21%->6.13%（6.19）、dark 29.31%->28.02%
+（28.29）向 bob，core 5.82%->5.83%（4.69）平、
+R/B 过冲 +1.3/+2.1->+1.7/+2.5 与 G MAE
+29.35->29.79 回退登记。car 逐数不变 mean
+(63.3,47.2,38.2) vs bob (63.6,50.8,40.3)，bright
+12.92/core 1.86/halo 4.88/dark 59.10。残余：
+welcome bright 顶行面板辉光面积、core 仍 +1.14
+（地板条纹直接 specular 校准差，LTC/真 GGX
+blocked）、G 缺口 -2.7、panel 位置偏移，car 反射
+zone/core/halo，env lobe 线性形无 envAtlas 采样、
+bounce 一次解析无遮挡、fog glow 高斯落点非逐
+射线散射积分、GPU glare loud blocked；eevee 帧
+只落 build/，不进 preview/台账，bob traced
+唯一验收。
+
 ## blocked 残余（不注水）
 
 - GPU shading/capture/postfx 步执行（deferred/background/volume/
