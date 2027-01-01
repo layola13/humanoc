@@ -23,21 +23,16 @@
 // softboxes as scatter sources (shafts/glow) and fog
 // colour in-scatter as ambient source sigma*T_bg, which
 // reproduces the exp2 blend toward background colour.
-// View frame: proper lookAt basis from the upstream
-// camera/target, positions precomputed into view space
-// (x right, y up, -z forward); floor/backdrop/cube/panels
-// in resolve are analytic approximations (flat colours,
-// sphere panels, box cube), NOT bob shading -- registered
-// residual, the volume channel is what is wired/tested.
-// Welcome has no SSS material (plastic clearcoat body,
-// matte logo/cheeks): SSS scene channel is exactly zero,
-// registered in WELCOME_SSS_CHANNEL; the SSS gather stage
-// still runs its synthetic step/constant taps through the
-// same dispatch entry (never claimed as welcome SSS).
-// Car (car_scene below) carries the true PlayCanvas
-// volumetric parameters plus a registered analytic SSS
-// test channel (CAR_SSS_*) consumed in composite resolve
-// via the formula-generated transmit LUT.
+// View frame: lookAt basis, positions precomputed into
+// view space; resolve geometry is analytic proxy, NOT
+// bob shading (registered residual). Welcome SSS channel
+// is exactly zero (WELCOME_SSS_CHANNEL). Car carries the
+// true volumetric parameters + analytic SSS test channel.
+// Shadow: welcome/car scatter samples a baked per-light
+// depth shadow atlas (shadow_map.rt, mode 2: cube/body
+// box + floor occluders, true outer-cone frustum, PCF);
+// synthetic keeps the analytic occluder sphere (mode 1,
+// exec-oracle pinned); mode 0 = shadow off twin.
 
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
 use crate::composite::{preview_frame, FrameDesc};
@@ -48,6 +43,11 @@ use crate::integration::{
 };
 use crate::occupancy::{Hit, HitList, OccupancyMap};
 use crate::properties::{scattering_source, VolumeProperties, INV_4PI};
+use crate::shadow_map::{
+    bake_atlas, sample_atlas, validate_mode, ShadowAtlas,
+    ShadowOccluders, SHADOW_MODE_ANALYTIC, SHADOW_MODE_ATLAS,
+    SHADOW_MODE_OFF,
+};
 use crate::sss_kernel;
 
 pub const WELCOME_FOG_DENSITY_EXP2: f32 = 0.035;
@@ -58,30 +58,18 @@ pub const WELCOME_FOG_SIGMA: f32 =
 /// SSS material weight in welcome: none declared upstream.
 pub const WELCOME_SSS_CHANNEL: f32 = 0.0;
 
-/// PlayCanvas car volumetric truth (read-only from
-/// examples/playcanvas_car/main.rt post_probe + headlight
-/// entities + playcanvas_car.humanoc header): vol fog
-/// density 0.04, anisotropy 0.5, height falloff 0,
-/// ambient intensity 0, max distance 30, local spot
-/// lights, local intensity 0.24 (BEAMS_LIT), headlights
-/// colour (0.85,0.92,1) intensity 10 range 16 cone
-/// 12/28 deg volumetricScattering 1, camera host shot
-/// (4.55,-4.45,2)->(0,-0.05,0.95) fov 39, background
-/// (0.02,0.02,0.025). Effective froxel light intensity
-/// = upstream 10 * local_intensity 0.24 = 2.4 (the
-/// local-march gain applied to the spot source term).
+/// PlayCanvas car volumetric truth (read-only main.rt +
+/// .humanoc): density 0.04, anisotropy 0.5, ambient 0,
+/// max distance 30, local intensity 0.24, headlights
+/// (0.85,0.92,1) intensity 10 cone 12/28, fov 39, bg
+/// (0.02,0.02,0.025); froxel intensity 10*0.24 = 2.4.
 pub const CAR_VOL_DENSITY: f32 = 0.04;
 pub const CAR_VOL_ANISOTROPY: f32 = 0.5;
 pub const CAR_VOL_MAX_DISTANCE: f32 = 30.0;
 pub const CAR_LOCAL_INTENSITY: f32 = 0.24;
 pub const CAR_HEADLIGHT_INTENSITY: f32 = 10.0;
-/// Analytic SSS test channel on the car-body proxy.
-/// Upstream car declares NO SSS material; this nonzero
-/// channel exists to drive the formula-generated SSS
-/// transmit LUT through froxel/composite resolve with
-/// CPU-vs-GPU comparison, and is registered as a test
-/// material, never as upstream car truth. Radius/albedo
-/// are red-deep (paint/skin-like ordering r > g > b).
+/// Analytic SSS test channel (upstream car: no SSS;
+/// registered test material, red-deep radius/albedo).
 pub const CAR_SSS_CHANNEL: f32 = 0.65;
 pub const CAR_SSS_RADIUS: [f32; 3] = [0.55, 0.32, 0.22];
 pub const CAR_SSS_ALBEDO: [f32; 3] = [0.85, 0.45, 0.35];
@@ -138,15 +126,14 @@ pub struct SceneDesc {
     pub stat_a: [f32; 2],
     pub stat_b: [f32; 2],
     pub stat_radius: f32,
-    /// SSS scattering channel weight (0 = no SSS material
-    /// registered for the scene: synthetic/welcome).
-    /// Nonzero drives sss_kernel::sss_scatter_rgb in
-    /// composite resolve on the analytic cube/body proxy
-    /// and rides GPU params slot PARAM_SSS_CHANNEL.
+    /// SSS channel weight (0 = none registered).
     pub sss_channel: f32,
     pub sss_radius: [f32; 3],
     pub sss_albedo: [f32; 3],
     pub sss_thickness: f32,
+    /// Shadow path in scatter: 0 off / 1 analytic sphere
+    /// / 2 depth shadow atlas (shadow_map modes).
+    pub shadow_mode: f32,
 }
 
 const NO_LIGHT: LightDesc = LightDesc {
@@ -210,6 +197,7 @@ pub fn synthetic_scene() -> SceneDesc {
         sss_radius: CAR_SSS_RADIUS,
         sss_albedo: CAR_SSS_ALBEDO,
         sss_thickness: CAR_SSS_THICKNESS,
+        shadow_mode: SHADOW_MODE_ANALYTIC,
     }
 }
 
@@ -284,24 +272,14 @@ pub fn welcome_scene() -> SceneDesc {
         sss_radius: CAR_SSS_RADIUS,
         sss_albedo: CAR_SSS_ALBEDO,
         sss_thickness: CAR_SSS_THICKNESS,
+        shadow_mode: SHADOW_MODE_ATLAS,
     }
 }
 
-/// PlayCanvas car volumetric beams through the same
-/// entry (true parameters at CAR_* above). View frame:
-/// lookAt basis from the host shot camera, headlight /
-/// body positions precomputed into view space. Density
-/// 0.04 is mapped to homogeneous froxel sigma (height
-/// falloff 0 upstream), ambient source exactly 0
-/// (ambient_intensity 0), so only the twin headlight
-/// spot cones scatter -- the beam channel is isolated.
-/// Resolve body is an analytic red cube proxy at the car
-/// centre, floor/backdrop flat colours: NOT bob shading
-/// and not the CarConcept GLB (registered residual);
-/// strip area lights / env IBL are not volumetric
-/// sources upstream (local spot only) and stay out.
-/// SSS channel is the registered analytic test material
-/// (CAR_SSS_*), upstream car SSS = none.
+/// PlayCanvas car beams, same entry (CAR_* truth).
+/// Homogeneous sigma 0.04, ambient exactly 0, twin
+/// headlight cones only; resolve body = analytic red
+/// cube proxy, NOT bob shading / CarConcept GLB.
 pub fn car_scene() -> SceneDesc {
     SceneDesc {
         name: "car",
@@ -364,6 +342,7 @@ pub fn car_scene() -> SceneDesc {
         sss_radius: CAR_SSS_RADIUS,
         sss_albedo: CAR_SSS_ALBEDO,
         sss_thickness: CAR_SSS_THICKNESS,
+        shadow_mode: SHADOW_MODE_ATLAS,
     }
 }
 
@@ -487,8 +466,29 @@ fn shadow_at(s: &SceneDesc, p: [f32; 3], light_pos: [f32; 3]) -> f32 {
     0.08 + 0.92 * soft
 }
 
+/// Bake the scene shadow atlas (both lights; far =
+/// range_end + 10 margin). Shared by CPU scatter and
+/// the GPU upload (gpu_run), one atlas one truth.
+pub fn bake_scene_shadow(s: &SceneDesc) -> ShadowAtlas {
+    bake_atlas(
+        [
+            (s.lights[0].pos, s.lights[0].dir_raw, s.lights[0].cone_cos_outer),
+            (s.lights[1].pos, s.lights[1].dir_raw, s.lights[1].cone_cos_outer),
+        ],
+        &ShadowOccluders {
+            cube_center: s.cube_center,
+            cube_half: s.cube_half,
+            sphere_center: s.occluder_center,
+            sphere_radius: s.occluder_radius,
+            floor_y: s.floor_y,
+        },
+        s.range_end + 10.0,
+    )
+}
+
 fn source_at(
     s: &SceneDesc,
+    atlas: &ShadowAtlas,
     props: VolumeProperties,
     p: [f32; 3],
     view_dir: [f32; 3],
@@ -516,7 +516,13 @@ fn source_at(
                 light.color[2] * falloff,
             ];
             let cos_theta = dot(dir_l, view_dir);
-            let shadow = shadow_at(s, p, light.pos);
+            let shadow = if s.shadow_mode == SHADOW_MODE_OFF {
+                1.0
+            } else if s.shadow_mode == SHADOW_MODE_ATLAS {
+                sample_atlas(atlas, li, light.pos, p)
+            } else {
+                shadow_at(s, p, light.pos)
+            };
             let part =
                 scattering_source(props, incident, cos_theta, shadow, 1.0e20);
             let mut i = 0usize;
@@ -721,13 +727,8 @@ pub fn stat_distance_frame(
     )
 }
 
-/// Generic CPU froxel pipeline for any descriptor at any
-/// composite frame (preview 320x180 / full 854x480; the
-/// frame descriptor is the same one the GPU params chain
-/// carries, composite.rt). density_scale/light_scale are
-/// negative-probe knobs (0 density = clear air, T exactly
-/// 1). Statistic bands scale with the frame so glow/off
-/// means the same image region at either extent.
+/// Generic CPU froxel pipeline, any descriptor/frame.
+/// density/light scale are negative-probe knobs.
 pub fn render_scene_frame(
     s: &SceneDesc,
     frame: FrameDesc,
@@ -738,6 +739,8 @@ pub fn render_scene_frame(
         return Err("scene scale negative or not finite");
     }
     validate_sss(s)?;
+    validate_mode(s.shadow_mode)?;
+    let atlas = bake_scene_shadow(s);
     // Formula-generated SSS transmit LUT, once per frame
     // (composite resolve consumes it on cube/body hits).
     let sss_lut = sss_kernel::generate_transmit_lut();
@@ -796,7 +799,7 @@ pub fn render_scene_frame(
                     );
                     props.validate()?;
                     slices.push(SliceInput {
-                        source: source_at(s, props, p, view_dir, light_scale),
+                        source: source_at(s, &atlas, props, p, view_dir, light_scale),
                         extinction: props.extinction,
                         thickness,
                     });

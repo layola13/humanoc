@@ -306,7 +306,8 @@ let () =
       "src/properties.rt"; "src/occupancy.rt"; "src/integration.rt";
       "src/module.rt"; "src/probe.rt"; "src/selftest.rt";
       "src/composite.rt"; "src/selftest_composite.rt";
-      "src/selftest_car_sss.rt";
+      "src/selftest_car_sss.rt"; "src/shadow_map.rt";
+      "src/selftest_shadow.rt";
       "src/exec.rt"; "src/sss_kernel.rt"; "src/scene.rt";
       "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";

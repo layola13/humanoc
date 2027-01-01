@@ -19,10 +19,14 @@ use crate::gpu_plan::{
     GPU_PARAM_FLOATS, GPU_SCATTER_STRIDE, GPU_SSS_PAIRS, GPU_SSS_TAPS,
 };
 use crate::scene::{
-    car_scene, render_scene_frame, stat_distance_frame, synthetic_scene,
-    welcome_scene, SceneDesc, CAR_HEADLIGHT_INTENSITY,
-    CAR_LOCAL_INTENSITY, CAR_SSS_CHANNEL, CAR_VOL_ANISOTROPY,
-    CAR_VOL_DENSITY, WELCOME_FOG_SIGMA, WELCOME_SSS_CHANNEL,
+    bake_scene_shadow, car_scene, render_scene_frame,
+    stat_distance_frame, synthetic_scene, welcome_scene, SceneDesc,
+    CAR_HEADLIGHT_INTENSITY, CAR_LOCAL_INTENSITY, CAR_SSS_CHANNEL,
+    CAR_VOL_ANISOTROPY, CAR_VOL_DENSITY, WELCOME_FOG_SIGMA,
+    WELCOME_SSS_CHANNEL,
+};
+use crate::shadow_map::{
+    SHADOW_ATLAS_FLOATS, SHADOW_MODE_ATLAS, SHADOW_MODE_OFF, SHADOW_RES,
 };
 use crate::gpu_spirv::spirv_sane;
 use crate::gpu_sys::*;
@@ -145,6 +149,25 @@ unsafe fn run_inner(
             return GpuOutcome::Failed(format!("cpu sss-off: {}", e));
         }
     };
+    // Shadow-off twin (mode 0, same frame) isolates the
+    // froxel x shadow coupling: mean-rgb delta shadow-on
+    // minus shadow-off must be <= 0 (occlusion only
+    // removes scattered light), transmittance identical.
+    // The baked atlas is uploaded to scatter binding 3;
+    // CPU scatter sampled the identical atlas.
+    let mut shadow_off_desc = *desc;
+    shadow_off_desc.shadow_mode = SHADOW_MODE_OFF;
+    let shadow_off =
+        match render_scene_frame(&shadow_off_desc, frame, 1.0, 1.0) {
+            Ok(f) => f,
+            Err(e) => {
+                return GpuOutcome::Failed(format!(
+                    "cpu shadow-off: {}",
+                    e
+                ));
+            }
+        };
+    let atlas = bake_scene_shadow(desc);
     // SSS channel registration rides the params chain:
     // welcome/synthetic exactly 0, car analytic test
     // channel nonzero (scene descriptor is the source).
@@ -180,6 +203,8 @@ unsafe fn run_inner(
         &cpu,
         &clear,
         &sss_off,
+        &shadow_off,
+        &atlas,
         sss_d,
         &samples,
         &params,
@@ -200,6 +225,8 @@ unsafe fn run_on_device(
     cpu: &exec::ExecFrame,
     clear: &exec::ExecFrame,
     sss_off: &exec::ExecFrame,
+    shadow_off: &exec::ExecFrame,
+    atlas: &crate::shadow_map::ShadowAtlas,
     sss_d: f32,
     samples: &Vec<sss_kernel::DiskSample>,
     params: &[f32; GPU_PARAM_FLOATS],
@@ -213,9 +240,9 @@ unsafe fn run_on_device(
         Err(e) => return GpuOutcome::Failed(format!("frame: {}", e)),
     };
     // Buffers: 0 params, 1 occ, 2 scatter, 3 integrated,
-    // 4 pixels, 5 sss samples, 6 sss out; every size from
-    // the composite frame descriptor.
-    let sizes: [usize; 7] = [
+    // 4 pixels, 5 sss samples, 6 sss out, 7 shadow atlas;
+    // sizes from the composite frame descriptor.
+    let sizes: [usize; 8] = [
         GPU_PARAM_FLOATS,
         frame.froxels() as usize,
         frame.froxels() as usize * GPU_SCATTER_STRIDE as usize,
@@ -223,6 +250,7 @@ unsafe fn run_on_device(
         frame.pixels() as usize * 3,
         samples.len() * 3,
         GPU_SSS_TAPS as usize,
+        SHADOW_ATLAS_FLOATS,
     ];
     let mut buffers: Vec<GpuBuffer> = Vec::new();
     let mut i = 0usize;
@@ -234,6 +262,7 @@ unsafe fn run_on_device(
         i += 1;
     }
     upload(&buffers[0], &params[..]);
+    upload(&buffers[7], &atlas.depth[..]);
     let mut sample_data: Vec<f32> = Vec::new();
     let mut j = 0usize;
     while j < samples.len() {
@@ -275,12 +304,12 @@ unsafe fn run_on_device(
     if r != VK_SUCCESS {
         return err_at("vkCreateDescriptorPool", r);
     }
-    let binding_map: [[usize; 3]; 5] = [
-        [0, 1, 0],
-        [0, 1, 2],
-        [0, 2, 3],
-        [0, 3, 4],
-        [0, 5, 6],
+    let binding_map: [[usize; 4]; 5] = [
+        [0, 1, 0, 0],
+        [0, 1, 2, 7],
+        [0, 2, 3, 0],
+        [0, 3, 4, 0],
+        [0, 5, 6, 0],
     ];
     let mut pipelines: Vec<StagePipeline> = Vec::new();
     let mut s = 0usize;
@@ -615,6 +644,47 @@ unsafe fn run_on_device(
         "cpu_sss_delta_b={:.6}",
         cpu_stats.mean_rgb[2] - sss_off.stats.mean_rgb[2]
     ));
+    // Froxel x shadow coupling audit (every scene):
+    // mode/res from the params chain, baked atlas
+    // occupancy per light, shadow-on minus shadow-off
+    // twin delta (<= 0), transmittance twin identity.
+    lines.push(format!(
+        "shadow_mode={:.6}",
+        params[crate::gpu_plan::PARAM_SHADOW_MODE]
+    ));
+    lines.push(format!("shadow_res={}", SHADOW_RES));
+    lines.push(format!(
+        "shadow_atlas_occupied_l0={}",
+        atlas.lights[0].occupied
+    ));
+    lines.push(format!(
+        "shadow_atlas_occupied_l1={}",
+        atlas.lights[1].occupied
+    ));
+    lines.push(format!(
+        "shadow_atlas_min_depth_l0={:.6}",
+        atlas.lights[0].min_depth
+    ));
+    lines.push(format!(
+        "shadow_atlas_min_depth_l1={:.6}",
+        atlas.lights[1].min_depth
+    ));
+    lines.push(format!(
+        "cpu_shadow_delta_r={:.6}",
+        cpu_stats.mean_rgb[0] - shadow_off.stats.mean_rgb[0]
+    ));
+    lines.push(format!(
+        "cpu_shadow_delta_g={:.6}",
+        cpu_stats.mean_rgb[1] - shadow_off.stats.mean_rgb[1]
+    ));
+    lines.push(format!(
+        "cpu_shadow_delta_b={:.6}",
+        cpu_stats.mean_rgb[2] - shadow_off.stats.mean_rgb[2]
+    ));
+    lines.push(format!(
+        "cpu_shadow_off_mean_transmittance={:.6}",
+        shadow_off.stats.mean_transmittance
+    ));
     if desc.name == "car" {
         lines.push(format!("car_vol_density={:.6}", CAR_VOL_DENSITY));
         lines.push(format!(
@@ -748,6 +818,49 @@ unsafe fn run_on_device(
     }
     if lut_err > 0.002 {
         fail.push_str("sss transmit LUT error > 0.002 vs analytic; ");
+    }
+    // Shadow coupling: params mode is the descriptor's,
+    // occlusion never adds light, extinction (mean T)
+    // is shadow-independent, atlas scenes really baked
+    // occluders into both light tiles and measurably
+    // darken the frame vs the shadow-off twin.
+    if params[crate::gpu_plan::PARAM_SHADOW_MODE] != desc.shadow_mode
+        || params[crate::gpu_plan::PARAM_SHADOW_RES] != SHADOW_RES as f32
+    {
+        fail.push_str("shadow params chain drift; ");
+    }
+    let mut c3 = 0usize;
+    while c3 < 3 {
+        if cpu_stats.mean_rgb[c3] - shadow_off.stats.mean_rgb[c3]
+            > 1.0e-9
+        {
+            fail.push_str("shadow delta positive (adds light); ");
+        }
+        c3 += 1;
+    }
+    if (cpu_stats.mean_transmittance
+        - shadow_off.stats.mean_transmittance)
+        .abs()
+        > 1.0e-6
+    {
+        fail.push_str("shadow changed transmittance; ");
+    }
+    if desc.shadow_mode == SHADOW_MODE_ATLAS {
+        let texels = SHADOW_RES * SHADOW_RES;
+        if atlas.lights[0].occupied == 0
+            || atlas.lights[1].occupied == 0
+            || atlas.lights[0].occupied >= texels
+            || atlas.lights[1].occupied >= texels
+        {
+            fail.push_str("shadow atlas tile empty or full; ");
+        }
+        let d_sum = (cpu_stats.mean_rgb[0]
+            - shadow_off.stats.mean_rgb[0])
+            + (cpu_stats.mean_rgb[1] - shadow_off.stats.mean_rgb[1])
+            + (cpu_stats.mean_rgb[2] - shadow_off.stats.mean_rgb[2]);
+        if !(d_sum < -1.0e-6) {
+            fail.push_str("atlas shadow delta not measurable; ");
+        }
     }
     if desc.name == "car" {
         // True volumetric params in the descriptor/params,

@@ -7,7 +7,9 @@
 
 use crate::gpu_plan::{
     GPU_SSS_TAPS, PARAM_COLUMNS, PARAM_FRAME_HEIGHT, PARAM_FRAME_WIDTH,
-    PARAM_FROXELS, PARAM_PIXELS, PARAM_SSS_ALBEDO, PARAM_SSS_CHANNEL,
+    PARAM_FROXELS, PARAM_PIXELS, PARAM_SHADOW_BIAS, PARAM_SHADOW_FLOOR,
+    PARAM_SHADOW_LIGHT0, PARAM_SHADOW_LIGHT_STRIDE, PARAM_SHADOW_MODE,
+    PARAM_SHADOW_RES, PARAM_SSS_ALBEDO, PARAM_SSS_CHANNEL,
     PARAM_SSS_RADIUS, PARAM_SSS_THICKNESS, PARAM_TEX_X, PARAM_TEX_Y,
     PARAM_TEX_Z, PARAM_TILE,
 };
@@ -178,11 +180,106 @@ pub fn kernel_occupancy() -> Vec<u32> {
     m.finish()
 }
 
+/// Depth shadow atlas PCF sample (binding 3), exact
+/// mirror of shadow_map::sample_atlas: project froxel
+/// centre into the light frame (params shadow chain),
+/// 3x3 compare stored depth + bias vs froxel distance,
+/// lit fraction through the shadow floor. Outside cone
+/// frustum / behind light / beyond far stays lit (1);
+/// unselected arms are kept finite (floored denom).
+fn shadow_atlas_sample(
+    m: &mut ComputeModule,
+    li: u32,
+    pos: V3,
+    light_pos: V3,
+    spot_dir: V3,
+    dist: Id,
+) -> Id {
+    let sb = (PARAM_SHADOW_LIGHT0 + li as usize * PARAM_SHADOW_LIGHT_STRIDE)
+        as u32;
+    let right = p3(m, sb);
+    let up = p3(m, sb + 3);
+    let tan_outer = m.param(sb + 6);
+    let far = m.param(sb + 7);
+    let rel = v3_sub(m, pos, light_pos);
+    let z = v3_dot(m, rel, spot_dir);
+    let eps = m.fconst(1.0e-9);
+    let denom_raw = m.fmul(z, tan_outer);
+    let denom = m.fmax(denom_raw, eps);
+    let u_num = v3_dot(m, rel, right);
+    let v_num = v3_dot(m, rel, up);
+    let u = m.fdiv(u_num, denom);
+    let v = m.fdiv(v_num, denom);
+    let res = m.param(PARAM_SHADOW_RES as u32);
+    let half = m.fconst(0.5);
+    let u_half = m.fmul(u, half);
+    let u_shift = m.fadd(u_half, half);
+    let cx_raw = m.fmul(u_shift, res);
+    let cx = m.ffloor(cx_raw);
+    let v_half = m.fmul(v, half);
+    let v_shift = m.fadd(v_half, half);
+    let cy_raw = m.fmul(v_shift, res);
+    let cy = m.ffloor(cy_raw);
+    let zero = m.fconst(0.0);
+    let one = m.fconst(1.0);
+    let res_m1 = m.fsub(res, one);
+    let bias = m.param(PARAM_SHADOW_BIAS as u32);
+    let res_u = m.f_to_u(res);
+    let tile = m.imul(res_u, res_u);
+    let li_u = m.uconst(li);
+    let tile_base = m.imul(tile, li_u);
+    let mut lit = zero;
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let dy_f = m.fconst(dy as f32);
+        let ty_raw = m.fadd(cy, dy_f);
+        let ty = m.fclamp(ty_raw, zero, res_m1);
+        let ty_u = m.f_to_u(ty);
+        let row = m.imul(ty_u, res_u);
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let dx_f = m.fconst(dx as f32);
+            let tx_raw = m.fadd(cx, dx_f);
+            let tx = m.fclamp(tx_raw, zero, res_m1);
+            let tx_u = m.f_to_u(tx);
+            let idx0 = m.iadd(tile_base, row);
+            let idx = m.iadd(idx0, tx_u);
+            let stored = m.buf_load(3, idx);
+            let stored_bias = m.fadd(stored, bias);
+            let tap_lit = m.fge(stored_bias, dist);
+            let tap = m.select_f(tap_lit, one, zero);
+            lit = m.fadd(lit, tap);
+            dx += 1;
+        }
+        dy += 1;
+    }
+    let nine = m.fconst(9.0);
+    let frac = m.fdiv(lit, nine);
+    let floor_v = m.param(PARAM_SHADOW_FLOOR as u32);
+    let span = m.fsub(one, floor_v);
+    let scaled = m.fmul(span, frac);
+    let shadow_pcf = m.fadd(floor_v, scaled);
+    // Inside test: z > eps, dist <= far, |u|,|v| <= 1.
+    let z_eps = m.fconst(1.0e-6);
+    let z_ok = m.flt(z_eps, z);
+    let far_ok = m.fge(far, dist);
+    let abs_u = m.fabs(u);
+    let abs_v = m.fabs(v);
+    let u_ok = m.fge(one, abs_u);
+    let v_ok = m.fge(one, abs_v);
+    let inside0 = m.land(z_ok, far_ok);
+    let inside1 = m.land(inside0, u_ok);
+    let inside = m.land(inside1, v_ok);
+    m.select_f(inside, shadow_pcf, one)
+}
+
 /// Stage 1: density/properties/scatter per froxel.
 /// Writes source RGB, extinction RGB, thickness; empty
 /// froxels write zeros + thickness (integrate reads all).
 pub fn kernel_scatter() -> Vec<u32> {
-    let mut m = ComputeModule::new(3);
+    // Bindings: 0 params, 1 occ, 2 scatter out,
+    // 3 baked depth shadow atlas.
+    let mut m = ComputeModule::new(4);
     let gid = m.gid_x();
     let froxels = param_u(&mut m, PARAM_FROXELS);
     m.guard_lt_dyn(gid, froxels);
@@ -335,7 +432,20 @@ pub fn kernel_scatter() -> Vec<u32> {
         let along_pos = m.flt(zero, along);
         let along_lt = m.flt(along, dist);
         let in_segment = m.land(along_pos, along_lt);
-        let shadow = m.select_f(in_segment, shadow_in, one);
+        let shadow_analytic = m.select_f(in_segment, shadow_in, one);
+        // Mode select (params shadow chain): 0 off = 1,
+        // 1 analytic sphere (synthetic pinned), 2 atlas
+        // PCF (welcome/car froxel x shadow coupling).
+        let shadow_atlas =
+            shadow_atlas_sample(&mut m, li, pos, light_pos, spot_dir, dist);
+        let mode = m.param(PARAM_SHADOW_MODE as u32);
+        let c05 = m.fconst(0.5);
+        let c15 = m.fconst(1.5);
+        let is_atlas = m.flt(c15, mode);
+        let is_analytic = m.flt(c05, mode);
+        let shadow_mid =
+            m.select_f(is_analytic, shadow_analytic, one);
+        let shadow = m.select_f(is_atlas, shadow_atlas, shadow_mid);
 
         let phase_shadow = m.fmul(phase, shadow);
         let lit = v3_scale(&mut m, incident, phase_shadow);

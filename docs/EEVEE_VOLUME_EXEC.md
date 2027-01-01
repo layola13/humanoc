@@ -368,3 +368,73 @@ strip/env/planar/bloom 未进本通道；其余同上
 probe 真采样、temporal reprojection、froxel 3D
 纹理形态、真 GPU 帧率未验）。SSS transmit LUT
 与 car volumetric 两项 blocked 本轮解除。
+
+## froxel × shadow atlas 耦合（本轮）
+
+攻 blocked「scatter pass 内 shadow atlas 真采样」：
+welcome/car 的 froxel scatter 不再用解析遮挡球软影，
+改采样真烘焙的 per-light 深度 shadow atlas。
+
+**形态**：新模块 `src/shadow_map.rt`（372 行）。每灯
+一张 128×128 深度 tile、双灯并排一个 SSBO
+（32768 float），texel = 灯到最近遮挡物的欧氏距离；
+shadow frustum = 灯的真外锥（welcome softbox 60°、
+car 头灯 28°，tan 由描述符 cone cos 导出）；遮挡物
+= 解析 cube/车身 box（welcome cube_half 0.42、car
+0.8）+ 地板平面，**不是真 GLB 几何的 shadow map**
+（与 resolve 同一代理，登记残余）；cube 与球代理同体
+不双计。scatter 逐 froxel 投影进灯帧、3×3 PCF 比较
+stored+bias(0.03) 与 froxel 距离，lit 分数经 0.08
+floor 映射（与旧解析影同 floor）。模式链：
+SceneDesc.shadow_mode 0=off（量化孪生）/1=解析球
+（synthetic，exec oracle 钉住不变）/2=atlas
+（welcome/car）；未知模式 params/render 双大声。
+params 扩 98→118 float（98 mode、99 res、100 bias、
+101 floor、102+li*8 right/up/tan/far）；scatter
+binding 3 = atlas buffer（stage bindings 3→4），
+GLSL 镜像 + 手发 SPIR-V（scatter 5007 words）与 CPU
+`sample_atlas` 逐式镜像，同一烘焙 atlas 两侧共用。
+
+验证（SwiftShader 软件 Vulkan，非真 GPU、不报帧率）：
+
+    ocaml -I tools crates/hb_eevee_volume/probe.ml
+    ocaml -I tools crates/hb_eevee_volume/gpu_probe.ml
+
+- selftest 130→**138**（+8 selftest_shadow：模式登记/
+  灯帧正交+真锥 tan/烘焙占用+确定性/采样 lit-shadowed/
+  PCF 边分数/car 地板影/params 链+坏模式大声/双场景
+  孪生量化）；probe 全 ok，gpu_probe 50 项 ok。
+- welcome full 854×480 GPU=CPU 六位一致：occupied
+  1,240,344 diff 0、meanT 0.924560/0.924561、glow
+  32.9406/32.9407（解析球时代 32.8640）、mean RGB
+  (0.247220,0.230760,0.203914)；atlas 占用
+  9866/9580 texel（/16384）、min_depth 1.755/1.549。
+  shadow 孪生量化（on−off）：mean RGB delta
+  (−0.000093,−0.000290,−0.000077)，meanT 孪生恒等
+  0.924561——薄雾 sigma 0.0098 下遮挡量级如实小。
+- car full 854×480 GPU=CPU 六位一致：occupied
+  975,346、meanT 0.547655/0.547654、beam 6.7378
+  （解析球 6.7365）、mean RGB
+  (0.044052,0.018052,0.020886)；atlas 占用
+  11136/11264、min_depth 1.050/0.841。孪生 delta
+  (−0.000002,−0.000003,−0.000003)：如实登记——车身
+  在头灯后方、光束向前，真实遮挡只有地板切光束
+  下缘，耦合量级本就微小，不注水放大。
+- 不回退：synthetic shaft 1.8289、meanT 0.522993、
+  occupied 76,411 逐位不变（mode 1 解析球）；welcome
+  preview glow 32.982（原 32.9124，atlas 换影的真
+  变化）；SSS gather/LUT 数字不变；sentinel 0。
+- 证据 build/eevee-volume-{welcome,car}-full-gpu.ppm
+  （854×480，1,229,775 B）+ .txt（含 shadow_* 全
+  统计），只在 build/，不进仓/preview/台账；bob
+  traced 唯一验收。负探针：无 ICD → BLOCKED exit 3
+  不回退 CPU。hb_cli 构建核查 ok（shadow_map 纯
+  模块不破主构建、不链 libvulkan）。
+
+残余（大声登记，不假修）：遮挡物是解析 box+地板
+代理、非真 GLB shadow map（真几何深度渲染待跨线
+几何帧合并）；light probe 真采样仍未接（本轮只解
+shadow atlas）；其余同上（module execute
+GPU_BLOCKED、SSS object-id/depth 拒绝、temporal
+reprojection、froxel 3D 纹理形态、真 GPU 帧率
+未验）。scatter shadow atlas 一项 blocked 本轮解除。

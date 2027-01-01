@@ -38,6 +38,9 @@ use crate::composite::{preview_frame, FrameDesc};
 use crate::depth::{resolve_range, DepthMapping, RangeInputs};
 use crate::grid::{FroxelGrid, VolumeSettings};
 use crate::scene::{synthetic_scene, SceneDesc};
+use crate::shadow_map::{
+    light_frame, validate_mode, SHADOW_BIAS, SHADOW_FLOOR, SHADOW_RES,
+};
 
 pub const GPU_TEX_X: u32 = 80;
 pub const GPU_TEX_Y: u32 = 45;
@@ -57,7 +60,7 @@ pub const GPU_SCATTER_STRIDE: u32 = 7;
 /// scatter RGB, transmittance RGB.
 pub const GPU_INTEGRATED_STRIDE: u32 = 6;
 /// Params buffer float count (see gpu_params_frame).
-pub const GPU_PARAM_FLOATS: usize = 98;
+pub const GPU_PARAM_FLOATS: usize = 118;
 /// Composite-frame parameter chain slots (composite.rt):
 /// kernels read every extent/count from here, so one
 /// module set serves preview and full frames.
@@ -81,6 +84,18 @@ pub const PARAM_SSS_CHANNEL: usize = 90;
 pub const PARAM_SSS_THICKNESS: usize = 91;
 pub const PARAM_SSS_RADIUS: usize = 92;
 pub const PARAM_SSS_ALBEDO: usize = 95;
+/// Shadow chain: 98 mode (0 off / 1 analytic / 2 atlas),
+/// 99 atlas resolution, 100 PCF bias, 101 shadow floor,
+/// then per light 8 floats at 102 + li*8: right3, up3,
+/// tan_outer, far (shadow_map::light_frame, true outer
+/// cone). Scatter binding 3 is the baked depth atlas
+/// (two RES x RES tiles), sampled with 3x3 PCF.
+pub const PARAM_SHADOW_MODE: usize = 98;
+pub const PARAM_SHADOW_RES: usize = 99;
+pub const PARAM_SHADOW_BIAS: usize = 100;
+pub const PARAM_SHADOW_FLOOR: usize = 101;
+pub const PARAM_SHADOW_LIGHT0: usize = 102;
+pub const PARAM_SHADOW_LIGHT_STRIDE: usize = 8;
 /// Params index of light i's 14-float block:
 /// pos3 dir3 color3 intensity cone_out cone_in
 /// panel_radius panel_gain.
@@ -116,7 +131,7 @@ pub fn gpu_stages_frame(frame: FrameDesc) -> [GpuStage; GPU_STAGE_COUNT] {
         },
         GpuStage {
             name: "scatter",
-            bindings: 3,
+            bindings: 4,
             groups: groups_for(frame.froxels()),
             invocations: frame.froxels(),
         },
@@ -278,6 +293,25 @@ pub fn gpu_params_frame(
     p[PARAM_SSS_THICKNESS] = s.sss_thickness;
     put3(&mut p, PARAM_SSS_RADIUS, s.sss_radius);
     put3(&mut p, PARAM_SSS_ALBEDO, s.sss_albedo);
+    validate_mode(s.shadow_mode)?;
+    p[PARAM_SHADOW_MODE] = s.shadow_mode;
+    p[PARAM_SHADOW_RES] = SHADOW_RES as f32;
+    p[PARAM_SHADOW_BIAS] = SHADOW_BIAS;
+    p[PARAM_SHADOW_FLOOR] = SHADOW_FLOOR;
+    let mut si = 0usize;
+    while si < 2 {
+        let frame = light_frame(
+            s.lights[si].dir_raw,
+            s.lights[si].cone_cos_outer,
+            s.range_end + 10.0,
+        );
+        let base = PARAM_SHADOW_LIGHT0 + si * PARAM_SHADOW_LIGHT_STRIDE;
+        put3(&mut p, base, frame.right);
+        put3(&mut p, base + 3, frame.up);
+        p[base + 6] = frame.tan_outer;
+        p[base + 7] = frame.far;
+        si += 1;
+    }
     Ok(p)
 }
 
@@ -353,6 +387,11 @@ void main() {
 pub const GLSL_SCATTER: &'static str = r#"
 layout(std430, binding = 1) readonly buffer Occ { float occ[]; };
 layout(std430, binding = 2) writeonly buffer Src { float src[]; };
+// Baked per-light depth shadow atlas (shadow_map.rt):
+// two RES x RES tiles, Euclidean occluder distance.
+layout(std430, binding = 3) readonly buffer ShadowAtlas {
+  float shadow_depth[];
+};
 float smooth01(float e0, float e1, float x) {
   float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
   return t * t * (3.0 - 2.0 * t);
@@ -407,13 +446,41 @@ void main() {
     float denom = max(1.0 + g * g - 2.0 * g * cos_theta, 1e-6);
     float phase = 0.07957747 * (1.0 - g * g)
                 / (denom * sqrt(denom));
+    // Shadow mode p[98]: 0 off, 1 analytic occluder
+    // sphere (synthetic), 2 depth atlas PCF (welcome/car).
     float shadow = 1.0;
-    vec3 rel = p3(32u) - pos;
-    float along = dot(rel, dir_l);
-    if (along > 0.0 && along < dist) {
-      float closest = sqrt(max(dot(rel, rel) - along * along, 0.0));
-      shadow = 0.08 + 0.92 * smooth01(p[35] * 0.75, p[35] * 1.15,
-                                      closest);
+    if (p[98] > 1.5) {
+      uint sb = 102u + li * 8u;
+      vec3 rel = pos - p3(lb);
+      float z = dot(rel, spot_dir);
+      float u = dot(rel, p3(sb)) / max(z * p[sb + 6u], 1e-9);
+      float v = dot(rel, p3(sb + 3u)) / max(z * p[sb + 6u], 1e-9);
+      if (z > 1e-6 && dist <= p[sb + 7u]
+          && abs(u) <= 1.0 && abs(v) <= 1.0) {
+        float res = p[99];
+        float cx = floor((u * 0.5 + 0.5) * res);
+        float cy = floor((v * 0.5 + 0.5) * res);
+        float lit = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+          float ty = clamp(cy + float(dy), 0.0, res - 1.0);
+          for (int dx = -1; dx <= 1; dx++) {
+            float tx = clamp(cx + float(dx), 0.0, res - 1.0);
+            uint idx = li * uint(res) * uint(res)
+                     + uint(ty) * uint(res) + uint(tx);
+            lit += (shadow_depth[idx] + p[100] >= dist)
+                 ? 1.0 : 0.0;
+          }
+        }
+        shadow = p[101] + (1.0 - p[101]) * (lit / 9.0);
+      }
+    } else if (p[98] > 0.5) {
+      vec3 rel = p3(32u) - pos;
+      float along = dot(rel, dir_l);
+      if (along > 0.0 && along < dist) {
+        float closest = sqrt(max(dot(rel, rel) - along * along, 0.0));
+        shadow = 0.08 + 0.92 * smooth01(p[35] * 0.75, p[35] * 1.15,
+                                        closest);
+      }
     }
     source += sigma_s * (incident * phase * shadow);
   }

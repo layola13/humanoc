@@ -449,6 +449,46 @@ let () =
        (cv "gpu_shaft_ratio") (cv "cpu_shaft_ratio")
        (cv "cpu_volume_delta_b") (cv "cpu_sss_delta_r")
        (cv "cpu_sss_delta_g") (cv "cpu_sss_delta_b"));
+  (* Froxel x shadow atlas coupling: welcome/car run
+     mode 2 (baked depth atlas PCF in scatter, both
+     tiles occupied), shadow-on minus shadow-off twin
+     delta negative (occlusion only removes light),
+     transmittance twin-identical. *)
+  check "welcome full shadow atlas mode + twin delta"
+    (fv "shadow_mode" = 2. && fv "shadow_res" = 128.
+     && fv "shadow_atlas_occupied_l0" > 0.
+     && fv "shadow_atlas_occupied_l1" > 0.
+     && fv "shadow_atlas_occupied_l0" < 16384.
+     && fv "shadow_atlas_occupied_l1" < 16384.
+     && fv "cpu_shadow_delta_r" < 0.
+     && fv "cpu_shadow_delta_g" < 0.
+     && fv "cpu_shadow_delta_b" < 0.
+     && near (fv "cpu_mean_transmittance")
+          (fv "cpu_shadow_off_mean_transmittance") 1e-6)
+    (Printf.sprintf
+       "mode %.0f occ %.0f/%.0f delta rgb %.6f %.6f %.6f"
+       (fv "shadow_mode") (fv "shadow_atlas_occupied_l0")
+       (fv "shadow_atlas_occupied_l1") (fv "cpu_shadow_delta_r")
+       (fv "cpu_shadow_delta_g") (fv "cpu_shadow_delta_b"));
+  check "car full shadow atlas mode + twin delta"
+    (cv "shadow_mode" = 2. && cv "shadow_res" = 128.
+     && cv "shadow_atlas_occupied_l0" > 0.
+     && cv "shadow_atlas_occupied_l1" > 0.
+     && cv "shadow_atlas_occupied_l0" < 16384.
+     && cv "shadow_atlas_occupied_l1" < 16384.
+     && cv "cpu_shadow_delta_r" < 0.
+     && cv "cpu_shadow_delta_g" < 0.
+     && cv "cpu_shadow_delta_b" < 0.
+     && near (cv "cpu_mean_transmittance")
+          (cv "cpu_shadow_off_mean_transmittance") 1e-6)
+    (Printf.sprintf
+       "mode %.0f occ %.0f/%.0f min_depth %.3f/%.3f \
+        delta rgb %.6f %.6f %.6f"
+       (cv "shadow_mode") (cv "shadow_atlas_occupied_l0")
+       (cv "shadow_atlas_occupied_l1")
+       (cv "shadow_atlas_min_depth_l0")
+       (cv "shadow_atlas_min_depth_l1") (cv "cpu_shadow_delta_r")
+       (cv "cpu_shadow_delta_g") (cv "cpu_shadow_delta_b"));
   check "car full mean rgb vs CPU (sss consumed both sides)"
     (near (cv "gpu_mean_r") (cv "cpu_mean_r") 0.01
      && near (cv "gpu_mean_g") (cv "cpu_mean_g") 0.01
@@ -489,7 +529,8 @@ let () =
     (Printf.sprintf "exit status %d" bad_code);
   let files =
     [ "src/composite.rt"; "src/selftest_composite.rt";
-      "src/selftest_car_sss.rt"; "src/sss_kernel.rt";
+      "src/selftest_car_sss.rt"; "src/shadow_map.rt";
+      "src/selftest_shadow.rt"; "src/sss_kernel.rt";
       "src/scene.rt"; "src/gpu_plan.rt"; "src/gpu_spirv.rt";
       "src/gpu_kernels.rt"; "src/gpu_sys.rt";
       "src/gpu_device.rt"; "src/gpu_run.rt";

@@ -1,0 +1,247 @@
+// Froxel x shadow atlas selftests (eevee line 5):
+// light-frame orthonormality + true-cone tan, atlas
+// bake occupancy/determinism, PCF sample lit/shadowed/
+// edge/outside points, welcome+car shadow-on vs
+// shadow-off twin quantification at preview (full
+// 854x480 CPU=GPU in gpu_probe), params chain slots,
+// loud bad-mode negative probes. Split file (1000-line
+// cap); counts add into the same selftest total. bob
+// traced sole acceptance; occluders are the analytic
+// cube/body proxy + floor (registered residual).
+
+use crate::composite::full_frame;
+use crate::gpu_kernels::gpu_modules;
+use crate::gpu_plan::{
+    gpu_glsl, gpu_params_frame, gpu_stages_frame, PARAM_SHADOW_BIAS,
+    PARAM_SHADOW_FLOOR, PARAM_SHADOW_LIGHT0, PARAM_SHADOW_MODE,
+    PARAM_SHADOW_RES,
+};
+use crate::gpu_spirv::spirv_sane;
+use crate::scene::{
+    bake_scene_shadow, car_scene, render_scene, synthetic_scene,
+    welcome_scene,
+};
+use crate::shadow_map::{
+    light_frame, sample_atlas, validate_mode, SHADOW_BIAS,
+    SHADOW_FLOOR, SHADOW_MODE_ANALYTIC, SHADOW_MODE_ATLAS,
+    SHADOW_MODE_OFF, SHADOW_RES,
+};
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn run() -> Result<usize, &'static str> {
+    let mut n = 0usize;
+    let welcome = welcome_scene();
+    let car = car_scene();
+    // Registered modes: synthetic analytic (oracle
+    // pinned), welcome/car atlas; bad mode loud.
+    if synthetic_scene().shadow_mode != SHADOW_MODE_ANALYTIC
+        || welcome.shadow_mode != SHADOW_MODE_ATLAS
+        || car.shadow_mode != SHADOW_MODE_ATLAS
+        || validate_mode(7.0).is_ok()
+        || validate_mode(-1.0).is_ok()
+        || validate_mode(SHADOW_MODE_OFF).is_err()
+    {
+        return Err("shadow mode registration");
+    }
+    n += 1;
+    // Light frames orthonormal; tan from the true outer
+    // cone (welcome 60 deg -> sqrt(3), car 28 deg).
+    let wf = light_frame(
+        welcome.lights[0].dir_raw,
+        welcome.lights[0].cone_cos_outer,
+        21.0,
+    );
+    let cf = light_frame(
+        car.lights[0].dir_raw,
+        car.lights[0].cone_cos_outer,
+        40.0,
+    );
+    let ortho = |f: crate::shadow_map::ShadowLight| {
+        near(dot(f.right, f.right), 1.0, 1.0e-6)
+            && near(dot(f.up, f.up), 1.0, 1.0e-6)
+            && near(dot(f.forward, f.forward), 1.0, 1.0e-6)
+            && near(dot(f.right, f.up), 0.0, 1.0e-6)
+            && near(dot(f.right, f.forward), 0.0, 1.0e-6)
+            && near(dot(f.up, f.forward), 0.0, 1.0e-6)
+    };
+    if !ortho(wf)
+        || !ortho(cf)
+        || !near(wf.tan_outer, 3.0f32.sqrt(), 1.0e-5)
+        || !near(cf.tan_outer, 0.531709, 1.0e-5)
+    {
+        return Err("shadow light frame orthonormal/tan");
+    }
+    n += 1;
+    // Welcome bake: both softbox tiles hold the cube +
+    // floor (occupied strictly between empty and full),
+    // nearest depth is the cube/floor scale, rebake is
+    // bit-identical (deterministic, no jitter).
+    let watlas = bake_scene_shadow(&welcome);
+    let texels = SHADOW_RES * SHADOW_RES;
+    if watlas.depth.len() != 2 * texels as usize
+        || watlas.lights[0].occupied == 0
+        || watlas.lights[1].occupied == 0
+        || watlas.lights[0].occupied >= texels
+        || watlas.lights[1].occupied >= texels
+        || !(watlas.lights[0].min_depth > 0.5
+            && watlas.lights[0].min_depth < 6.0)
+        || bake_scene_shadow(&welcome).depth != watlas.depth
+    {
+        return Err("welcome shadow atlas bake");
+    }
+    n += 1;
+    // Welcome sample: point on the light0 -> cube axis
+    // behind the cube is shadowed toward the floor;
+    // the same axis in front of the cube is lit; a
+    // point behind the light / far outside cone is lit.
+    let l0 = welcome.lights[0].pos;
+    let cube = welcome.cube_center;
+    let axis = [
+        cube[0] - l0[0],
+        cube[1] - l0[1],
+        cube[2] - l0[2],
+    ];
+    let behind = [
+        l0[0] + axis[0] * 1.8,
+        l0[1] + axis[1] * 1.8,
+        l0[2] + axis[2] * 1.8,
+    ];
+    let front = [
+        l0[0] + axis[0] * 0.4,
+        l0[1] + axis[1] * 0.4,
+        l0[2] + axis[2] * 0.4,
+    ];
+    let s_behind = sample_atlas(&watlas, 0, l0, behind);
+    let s_front = sample_atlas(&watlas, 0, l0, front);
+    let s_back = sample_atlas(&watlas, 0, l0, [l0[0], l0[1] + 5.0, l0[2] + 5.0]);
+    if !(s_behind < 0.5)
+        || s_front != 1.0
+        || s_back != 1.0
+        || s_behind < SHADOW_FLOOR - 1.0e-6
+    {
+        return Err("welcome shadow sample lit/shadowed");
+    }
+    n += 1;
+    // PCF edge: scanning across the cube shadow boundary
+    // behind the cube finds a fractional tap mix strictly
+    // between floor and lit (3x3 PCF really blends).
+    let mut edge_found = false;
+    let mut ky = 0usize;
+    while ky <= 30 {
+        let mut kx = 0usize;
+        while kx <= 60 {
+            let p = [
+                behind[0] - 1.5 + 3.0 * (kx as f32) / 60.0,
+                behind[1] + 1.5 * (ky as f32) / 30.0,
+                behind[2],
+            ];
+            let s = sample_atlas(&watlas, 0, l0, p);
+            if s > SHADOW_FLOOR + 0.01 && s < 0.99 {
+                edge_found = true;
+            }
+            kx += 1;
+        }
+        ky += 1;
+    }
+    if !edge_found {
+        return Err("shadow PCF edge fractional");
+    }
+    n += 1;
+    // Car bake + sample: headlight tiles hold the floor
+    // (body is behind the lamps, registered geometry);
+    // a point below the floor in the beam is shadowed,
+    // the raised twin point is lit.
+    let catlas = bake_scene_shadow(&car);
+    let cl0 = car.lights[0].pos;
+    let cdir = car.lights[0].dir_raw;
+    let clen = dot(cdir, cdir).sqrt();
+    let beam = [
+        cl0[0] + cdir[0] / clen * 6.0,
+        cl0[1] + cdir[1] / clen * 6.0,
+        cl0[2] + cdir[2] / clen * 6.0,
+    ];
+    let beam_up = [beam[0], beam[1] + 1.5, beam[2]];
+    if catlas.lights[0].occupied == 0
+        || catlas.lights[1].occupied == 0
+        || catlas.lights[0].occupied >= texels
+        || !(sample_atlas(&catlas, 0, cl0, beam) < 0.5)
+        || sample_atlas(&catlas, 0, cl0, beam_up) != 1.0
+    {
+        return Err("car shadow atlas bake/sample");
+    }
+    n += 1;
+    // Params chain: mode/res/bias/floor slots + per-light
+    // basis orthonormal from params; scatter stage
+    // declares the atlas binding; GLSL mirror names the
+    // atlas buffer; SPIR-V modules sane; bad mode in a
+    // descriptor is loud in params and render.
+    let params = gpu_params_frame(&car, full_frame(), 0.1, 0.7, car.sss_channel)?;
+    let right = [
+        params[PARAM_SHADOW_LIGHT0],
+        params[PARAM_SHADOW_LIGHT0 + 1],
+        params[PARAM_SHADOW_LIGHT0 + 2],
+    ];
+    let up = [
+        params[PARAM_SHADOW_LIGHT0 + 3],
+        params[PARAM_SHADOW_LIGHT0 + 4],
+        params[PARAM_SHADOW_LIGHT0 + 5],
+    ];
+    let stages = gpu_stages_frame(full_frame());
+    let glsl = gpu_glsl(1).ok_or("scatter glsl missing")?;
+    let modules = gpu_modules();
+    let mut bad = car;
+    bad.shadow_mode = 7.0;
+    if params[PARAM_SHADOW_MODE] != SHADOW_MODE_ATLAS
+        || params[PARAM_SHADOW_RES] != SHADOW_RES as f32
+        || params[PARAM_SHADOW_BIAS] != SHADOW_BIAS
+        || params[PARAM_SHADOW_FLOOR] != SHADOW_FLOOR
+        || !near(dot(right, right), 1.0, 1.0e-6)
+        || !near(dot(right, up), 0.0, 1.0e-6)
+        || stages[1].bindings != 4
+        || !glsl.contains("ShadowAtlas")
+        || !spirv_sane(&modules[1])
+        || gpu_params_frame(&bad, full_frame(), 0.1, 0.7, bad.sss_channel)
+            .is_ok()
+        || render_scene(&bad).is_ok()
+    {
+        return Err("shadow params chain / loud bad mode");
+    }
+    n += 1;
+    // Twin quantification (preview CPU): atlas shadow
+    // only removes scattered light (mean delta < 0 all
+    // channels welcome+car), transmittance identical
+    // (extinction shadow-independent), shaft/glow band
+    // ratio moves. Thresholds are loose bands; exact
+    // deltas ride the gpu report at 854x480.
+    let mut w_off = welcome;
+    w_off.shadow_mode = SHADOW_MODE_OFF;
+    let w_on = render_scene(&welcome)?;
+    let w_off_f = render_scene(&w_off)?;
+    let mut c_off = car;
+    c_off.shadow_mode = SHADOW_MODE_OFF;
+    let c_on = render_scene(&car)?;
+    let c_off_f = render_scene(&c_off)?;
+    let delta_ok = |on: &crate::exec::ExecFrame,
+                    off: &crate::exec::ExecFrame| {
+        on.stats.mean_rgb[0] < off.stats.mean_rgb[0]
+            && on.stats.mean_rgb[1] < off.stats.mean_rgb[1]
+            && on.stats.mean_rgb[2] < off.stats.mean_rgb[2]
+            && near(
+                on.stats.mean_transmittance,
+                off.stats.mean_transmittance,
+                1.0e-7,
+            )
+            && on.stats.occupied == off.stats.occupied
+    };
+    if !delta_ok(&w_on, &w_off_f) || !delta_ok(&c_on, &c_off_f) {
+        return Err("shadow twin delta welcome/car");
+    }
+    n += 1;
+    Ok(n)
+}

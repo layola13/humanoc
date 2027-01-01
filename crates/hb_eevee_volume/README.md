@@ -17,7 +17,10 @@ welcome exp2 fog/twin softboxes + car volumetric
 headlight beams with analytic SSS test channel), `composite`
 (composite-frame descriptor: preview 320x180 / full
 854x480 extent+tile+samples through the params chain,
-SSS channel weight registered), `sss_kernel` (Burley
+SSS channel weight registered), `shadow_map`
+(per-light 128x128 depth shadow atlas, true outer-cone frustum, cube/body box + floor
+occluders, 3x3 PCF sampled in froxel scatter for
+welcome/car; synthetic keeps analytic sphere), `sss_kernel` (Burley
 diffusion kernel + disk gather + formula-generated
 64-entry transmit LUT, no table copied; SSS scattering
 channel consumed in composite resolve), and the GPU
@@ -48,8 +51,10 @@ Detail: `docs/EEVEE_VOLUME_EXEC.md`.
 Residuals (loud, not faked): `VolumeModule::execute`
 still errors (`GPU_BLOCKED`) — GPU execution lives in
 the standalone gpu_main binary, not yet wired back
-into the semantic module; scatter-pass light-probe/
-shadow-atlas sampling, SSS object-id/depth rejection,
+into the semantic module; scatter-pass light-probe
+sampling (shadow atlas now executed on analytic
+occluder proxies, not true GLB depth), SSS
+object-id/depth rejection,
 history reprojection execution, 3D-texture froxel
 layout and real-GPU frame rate are not wired/verified
 (analytic spot/occluder shadow, SSBO form, SwiftShader

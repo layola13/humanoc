@@ -1,0 +1,372 @@
+// Froxel x shadow coupling (eevee line 5): a real
+// per-light depth shadow atlas sampled inside the froxel
+// scatter stage, replacing the analytic occluder-sphere
+// soft shadow for the PlayCanvas scenes (welcome/car).
+// This closes the registered "scatter-pass shadow atlas
+// true sampling" blocked item for the analytic scene
+// geometry this crate carries; it is NOT a shadow map of
+// the true GLB geometry (cube/car-body analytic proxy +
+// floor plane are the occluders, registered residual --
+// the same proxies resolve already uses). bob traced
+// remains the sole acceptance truth; frames never enter
+// preview/ or the similarity ledger. Own implementation
+// from the shadow-mapping semantics (depth render from
+// the light + PCF compare in the scatter pass); no
+// upstream code copied (GPL reference read-only).
+//
+// Atlas layout: two light tiles side by side in one
+// float buffer, SHADOW_RES x SHADOW_RES texels each,
+// index = li*RES*RES + ty*RES + tx. Texel value is the
+// Euclidean distance from the light to the nearest
+// occluder along that texel ray (far = empty). The
+// shadow frustum is the light's true outer spot cone
+// (welcome softbox 60 deg, car headlight 28 deg from
+// the scene descriptors), so texel density follows the
+// real cone, wide for welcome and tight for car.
+// Scatter sampling projects the froxel centre into the
+// light frame, 3x3 PCF-compares stored depth + bias
+// against the froxel distance, and maps the lit
+// fraction through the same 0.08 floor the analytic
+// shadow used (ambient leak floor, kept for continuity).
+// Modes (SceneDesc::shadow_mode): 0 = off (shadow 1,
+// quantification twin), 1 = analytic occluder sphere
+// (synthetic exec-oracle scene, pinned), 2 = this atlas
+// (welcome/car). CPU bake+sample here is the reference;
+// the GPU scatter kernel samples the identical uploaded
+// atlas with the identical projection/PCF formula
+// (gpu_plan GLSL + gpu_kernels SPIR-V mirror).
+
+pub const SHADOW_RES: u32 = 128;
+pub const SHADOW_BIAS: f32 = 0.03;
+pub const SHADOW_FLOOR: f32 = 0.08;
+pub const SHADOW_MODE_OFF: f32 = 0.0;
+pub const SHADOW_MODE_ANALYTIC: f32 = 1.0;
+pub const SHADOW_MODE_ATLAS: f32 = 2.0;
+/// Floats in the two-tile atlas buffer.
+pub const SHADOW_ATLAS_FLOATS: usize =
+    2 * (SHADOW_RES as usize) * (SHADOW_RES as usize);
+
+/// One light's shadow frame: orthonormal basis with
+/// forward = normalized spot direction, tan_outer from
+/// the descriptor outer cone cosine, far = shadow
+/// camera far distance (beyond it: lit, registered).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowLight {
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub tan_outer: f32,
+    pub far: f32,
+    /// Texels whose nearest occluder is nearer than far.
+    pub occupied: u32,
+    pub min_depth: f32,
+}
+
+/// Baked atlas: depth buffer + per-light frames.
+#[derive(Drop, Clone, Debug, PartialEq)]
+pub struct ShadowAtlas {
+    pub depth: Vec<f32>,
+    pub lights: [ShadowLight; 2],
+}
+
+/// Occluder inputs, decoupled from SceneDesc so this
+/// module stays a leaf: analytic cube/body box when
+/// cube_half > 0, else the occluder sphere; floor plane
+/// always. (Welcome/car register both a cube proxy and
+/// a sphere approx of the same body; the box is the
+/// resolve geometry, so the box alone occludes --
+/// counting both would double-count one body.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowOccluders {
+    pub cube_center: [f32; 3],
+    pub cube_half: f32,
+    pub sphere_center: [f32; 3],
+    pub sphere_radius: f32,
+    pub floor_y: f32,
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1.0e-9);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+/// Shadow frame for one descriptor light. Pure: the GPU
+/// params chain carries right/up/tan/far from here, so
+/// CPU bake, CPU sample and GPU sample share one frame.
+pub fn light_frame(
+    dir_raw: [f32; 3],
+    cone_cos_outer: f32,
+    far: f32,
+) -> ShadowLight {
+    let forward = normalize(dir_raw);
+    let hint = if forward[1].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let right = normalize(cross(hint, forward));
+    let up = cross(forward, right);
+    // Absent light (cone cos 0) clamps to a finite wide
+    // frustum; intensity 0 means it never contributes.
+    let cos = cone_cos_outer.max(0.05).min(0.999);
+    let tan_outer = (1.0 - cos * cos).sqrt() / cos;
+    ShadowLight {
+        right,
+        up,
+        forward,
+        tan_outer,
+        far,
+        occupied: 0,
+        min_depth: far,
+    }
+}
+
+/// Loud mode validation (unknown mode never silently
+/// falls back to a different shadow path).
+pub fn validate_mode(mode: f32) -> Result<(), &'static str> {
+    if mode == SHADOW_MODE_OFF
+        || mode == SHADOW_MODE_ANALYTIC
+        || mode == SHADOW_MODE_ATLAS
+    {
+        Ok(())
+    } else {
+        Err("shadow mode must be 0 off / 1 analytic / 2 atlas")
+    }
+}
+
+fn ray_box_t(
+    origin: [f32; 3],
+    d: [f32; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+) -> Option<f32> {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0e30f32;
+    let mut i = 0usize;
+    while i < 3 {
+        if d[i].abs() < 1.0e-9 {
+            if origin[i] < lo[i] || origin[i] > hi[i] {
+                return None;
+            }
+        } else {
+            let mut a = (lo[i] - origin[i]) / d[i];
+            let mut b = (hi[i] - origin[i]) / d[i];
+            if a > b {
+                let tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if a > t0 {
+                t0 = a;
+            }
+            if b < t1 {
+                t1 = b;
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if t1 <= 0.0 {
+        None
+    } else {
+        Some(t0)
+    }
+}
+
+fn ray_sphere_t(
+    origin: [f32; 3],
+    d: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+) -> Option<f32> {
+    let rel = sub(origin, center);
+    let a = dot(d, d);
+    let b = 2.0 * dot(d, rel);
+    let c = dot(rel, rel) - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let t0 = (-b - sq) / (2.0 * a);
+    let t1 = (-b + sq) / (2.0 * a);
+    if t1 <= 0.0 {
+        None
+    } else {
+        Some(t0.max(0.0))
+    }
+}
+
+/// Nearest occluder distance along one shadow texel ray
+/// (Euclidean, capped at far).
+fn bake_ray(
+    origin: [f32; 3],
+    d: [f32; 3],
+    occ: &ShadowOccluders,
+    far: f32,
+) -> f32 {
+    let mut best = far;
+    let d_len = dot(d, d).sqrt();
+    let mut consider = |t: Option<f32>, best: &mut f32| {
+        if let Some(tv) = t {
+            if tv > 0.0 {
+                let dist = tv * d_len;
+                if dist < *best {
+                    *best = dist;
+                }
+            }
+        }
+    };
+    if occ.cube_half > 0.0 {
+        let lo = [
+            occ.cube_center[0] - occ.cube_half,
+            occ.cube_center[1] - occ.cube_half,
+            occ.cube_center[2] - occ.cube_half,
+        ];
+        let hi = [
+            occ.cube_center[0] + occ.cube_half,
+            occ.cube_center[1] + occ.cube_half,
+            occ.cube_center[2] + occ.cube_half,
+        ];
+        consider(ray_box_t(origin, d, lo, hi), &mut best);
+    } else if occ.sphere_radius > 0.0 {
+        consider(
+            ray_sphere_t(origin, d, occ.sphere_center, occ.sphere_radius),
+            &mut best,
+        );
+    }
+    if d[1].abs() > 1.0e-9 {
+        let t = (occ.floor_y - origin[1]) / d[1];
+        if t > 0.0 {
+            consider(Some(t), &mut best);
+        }
+    }
+    best
+}
+
+/// Bake both light tiles. lights: (pos, dir_raw,
+/// cone_cos_outer) per descriptor light; far is the
+/// shadow camera far (scene range_end + margin at the
+/// call site). Deterministic, no jitter.
+pub fn bake_atlas(
+    lights: [([f32; 3], [f32; 3], f32); 2],
+    occ: &ShadowOccluders,
+    far: f32,
+) -> ShadowAtlas {
+    let res = SHADOW_RES as usize;
+    let mut depth = vec![far; SHADOW_ATLAS_FLOATS];
+    let mut frames = [
+        light_frame(lights[0].1, lights[0].2, far),
+        light_frame(lights[1].1, lights[1].2, far),
+    ];
+    let mut li = 0usize;
+    while li < 2 {
+        let frame = frames[li];
+        let origin = lights[li].0;
+        let mut occupied = 0u32;
+        let mut min_depth = far;
+        let mut ty = 0usize;
+        while ty < res {
+            let v = ((ty as f32 + 0.5) / res as f32) * 2.0 - 1.0;
+            let mut tx = 0usize;
+            while tx < res {
+                let u = ((tx as f32 + 0.5) / res as f32) * 2.0 - 1.0;
+                let su = u * frame.tan_outer;
+                let sv = v * frame.tan_outer;
+                let d = [
+                    frame.forward[0]
+                        + frame.right[0] * su
+                        + frame.up[0] * sv,
+                    frame.forward[1]
+                        + frame.right[1] * su
+                        + frame.up[1] * sv,
+                    frame.forward[2]
+                        + frame.right[2] * su
+                        + frame.up[2] * sv,
+                ];
+                let dist = bake_ray(origin, d, occ, far);
+                depth[li * res * res + ty * res + tx] = dist;
+                if dist < far {
+                    occupied += 1;
+                    if dist < min_depth {
+                        min_depth = dist;
+                    }
+                }
+                tx += 1;
+            }
+            ty += 1;
+        }
+        frames[li].occupied = occupied;
+        frames[li].min_depth = min_depth;
+        li += 1;
+    }
+    ShadowAtlas {
+        depth,
+        lights: frames,
+    }
+}
+
+/// PCF shadow factor for froxel centre p from light li:
+/// 1 = fully lit, SHADOW_FLOOR = fully occluded.
+/// Outside the cone frustum / behind the light / beyond
+/// far: lit (cone falloff already zeroes the source
+/// outside the outer cone; far is registered margin).
+/// GPU scatter mirrors this formula exactly.
+pub fn sample_atlas(
+    atlas: &ShadowAtlas,
+    li: usize,
+    light_pos: [f32; 3],
+    p: [f32; 3],
+) -> f32 {
+    let frame = atlas.lights[li];
+    let rel = sub(p, light_pos);
+    let dist = dot(rel, rel).sqrt();
+    let z = dot(rel, frame.forward);
+    if z <= 1.0e-6 || dist > frame.far {
+        return 1.0;
+    }
+    let denom = z * frame.tan_outer;
+    let u = dot(rel, frame.right) / denom;
+    let v = dot(rel, frame.up) / denom;
+    if u < -1.0 || u > 1.0 || v < -1.0 || v > 1.0 {
+        return 1.0;
+    }
+    let res = SHADOW_RES as f32;
+    let cx = ((u * 0.5 + 0.5) * res).floor() as i32;
+    let cy = ((v * 0.5 + 0.5) * res).floor() as i32;
+    let res_i = SHADOW_RES as i32;
+    let mut lit = 0.0f32;
+    let mut dy = -1i32;
+    while dy <= 1 {
+        let ty = (cy + dy).max(0).min(res_i - 1) as usize;
+        let mut dx = -1i32;
+        while dx <= 1 {
+            let tx = (cx + dx).max(0).min(res_i - 1) as usize;
+            let stored = atlas.depth
+                [li * (SHADOW_RES as usize) * (SHADOW_RES as usize)
+                    + ty * (SHADOW_RES as usize)
+                    + tx];
+            if stored + SHADOW_BIAS >= dist {
+                lit += 1.0;
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    SHADOW_FLOOR + (1.0 - SHADOW_FLOOR) * (lit / 9.0)
+}
