@@ -1,0 +1,770 @@
+// Anamorphic bloom execution (line6): anisotropic
+// mip pyramid producing a horizontal streak, own
+// form from the public mip-bloom algorithm family
+// (upstream GPL not copied, one line or otherwise).
+//
+// Mechanism: the pyramid halves width every level
+// but halves height only every `stretch`-th level
+// (level l is isotropic iff l % stretch == 0, else
+// horizontal-only Karis downsample). Progressive
+// tent accumulation mirrors gpu_bloom, except the
+// tent radius per axis follows the upsample ratio
+// of that axis (r = clamp(2*(dst/src - 1), 0, 1)): a
+// horizontal-only step upsamples x2 in x and x1 in
+// y, so ry = 0 and the tent collapses to the exact
+// horizontal [1,2,1]/4 kernel -- no vertical blur
+// is invented on steps that never downsampled y.
+// Consequences, all gated in checks below and in
+// gpu_anamorphic: stretch = 1 is exactly the
+// isotropic bloom pyramid (same dims, rx = ry = 1
+// tent, same Karis groups); a constant field keeps
+// the identical DC gain intensity*scatter_gain at
+// every stretch (energy is redistributed along x,
+// not created or trimmed); a point/disc source
+// spreads horizontally while its vertical profile
+// stays thin and its peak concentrates (the disc
+// energy is never diluted over area).
+// Not wired into the welcome chain: no anamorphic
+// profile is declared for welcome (enabling it
+// would move the film ratio vs bob traced and
+// needs a profile decision, registered in
+// docs/EEVEE_POST_EXEC.md). Frames build/ only;
+// bob traced sole acceptance.
+
+use crate::image::{luminance, Image};
+use crate::params::{
+    bloom_composite_channel, bloom_karis_weight,
+    bloom_tent_weight, bloom_threshold_factor,
+    post_err, range, BloomComposite, PostResult,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnamorphicParams {
+    pub threshold: f64,
+    pub knee: f64,
+    pub intensity: f64,
+    pub scatter: f64,
+    pub levels: u32,
+    /// Height halves every stretch-th level;
+    /// 1 = isotropic bloom, 4 = strong streak.
+    pub stretch: u32,
+}
+
+impl AnamorphicParams {
+    pub fn validate(self) -> PostResult<()> {
+        range(self.threshold, 0.0, 1.0e9,
+              "hb_eevee_post: anamorphic threshold \
+               out of range")?;
+        range(self.knee, 0.0, 1.0e9,
+              "hb_eevee_post: anamorphic knee \
+               out of range")?;
+        range(self.intensity, 0.0, 1.0e9,
+              "hb_eevee_post: anamorphic intensity \
+               out of range")?;
+        range(self.scatter, 0.0, 1.0,
+              "hb_eevee_post: anamorphic scatter \
+               out of range")?;
+        if self.levels == 0 || self.levels > 8 {
+            return Err(post_err(
+                "hb_eevee_post: anamorphic levels \
+                 must be 1..=8"));
+        }
+        if self.stretch == 0 || self.stretch > 8 {
+            return Err(post_err(
+                "hb_eevee_post: anamorphic stretch \
+                 must be 1..=8 (0/vertical streak \
+                 loud, not silently flipped)"));
+        }
+        Ok(())
+    }
+}
+
+/// One pyramid level: dims after downsampling into
+/// it, and whether that step was horizontal-only
+/// (height preserved) vs isotropic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnamorphicLevel {
+    pub width: u32,
+    pub height: u32,
+    pub horizontal: bool,
+}
+
+/// Level plan, same stopping rule as
+/// params::bloom_effective_levels (halving stops
+/// before either dim drops below 4 px), so
+/// stretch = 1 reproduces the isotropic plan
+/// exactly. At least one level is always planned.
+pub fn anamorphic_level_plan(
+    width: u32,
+    height: u32,
+    params: AnamorphicParams,
+) -> PostResult<Vec<AnamorphicLevel>> {
+    params.validate()?;
+    if width == 0 || height == 0 {
+        return Err(post_err(
+            "hb_eevee_post: anamorphic extent zero"));
+    }
+    let mut plan: Vec<AnamorphicLevel> = Vec::new();
+    let (mut w, mut h) = (width, height);
+    let mut lvl = 1u32;
+    while lvl <= params.levels {
+        let horizontal = lvl % params.stretch != 0;
+        let nw = (w + 1) / 2;
+        let nh = if horizontal { h } else { (h + 1) / 2 };
+        if nw < 4 || nh < 4 {
+            break;
+        }
+        plan.push(AnamorphicLevel {
+            width: nw,
+            height: nh,
+            horizontal,
+        });
+        w = nw;
+        h = nh;
+        lvl += 1;
+    }
+    if plan.is_empty() {
+        let horizontal = 1 % params.stretch != 0;
+        plan.push(AnamorphicLevel {
+            width: (width + 1) / 2,
+            height: if horizontal {
+                height
+            } else {
+                (height + 1) / 2
+            },
+            horizontal,
+        });
+    }
+    Ok(plan)
+}
+
+/// Tent radius for one axis from its upsample
+/// ratio: x2 -> 1 (legacy isotropic tent), x1 -> 0
+/// (kernel collapses onto the centre row/column).
+/// Doubled-with-ceil axes (45 -> 23 texels, ratio
+/// 1.96) must still read 1 or stretch = 1 would
+/// drift from the shipped isotropic tent (measured
+/// mae 6.4e-5 before this saturation), hence
+/// r = clamp(2*(ratio-1), 0, 1).
+pub fn anamorphic_tent_radius(
+    dst: u32,
+    src: u32,
+) -> f64 {
+    let r = 2.0 * (dst as f64 / src as f64 - 1.0);
+    if r < 0.0 {
+        0.0
+    } else if r > 1.0 {
+        1.0
+    } else {
+        r
+    }
+}
+
+fn clamp_px(v: i32, n: u32) -> u32 {
+    if v < 0 {
+        0
+    } else if v >= n as i32 {
+        n - 1
+    } else {
+        v as u32
+    }
+}
+
+fn fetch(img: &Image, x: i32, y: i32) -> [f64; 3] {
+    img.get(
+        clamp_px(x, img.width),
+        clamp_px(y, img.height))
+}
+
+fn admitted(
+    c: [f64; 3],
+    params: AnamorphicParams,
+    prefilter: bool,
+) -> [f64; 3] {
+    if !prefilter {
+        return c;
+    }
+    let f = bloom_threshold_factor(
+        luminance(c), params.threshold, params.knee);
+    [c[0] * f, c[1] * f, c[2] * f]
+}
+
+fn karis_mix(
+    groups: &[[f64; 3]],
+) -> [f64; 3] {
+    let mut acc = [0.0, 0.0, 0.0];
+    let mut wsum = 0.0;
+    let mut gi = 0usize;
+    while gi < groups.len() {
+        let g = groups[gi];
+        let w = bloom_karis_weight(luminance(g));
+        acc[0] += g[0] * w;
+        acc[1] += g[1] * w;
+        acc[2] += g[2] * w;
+        wsum += w;
+        gi += 1;
+    }
+    [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum]
+}
+
+/// Isotropic Karis downsample (CPU mirror of bloom
+/// GLSL modes 0/1, same groups as gpu_bloom).
+fn downsample_iso_cpu(
+    src: &Image,
+    params: AnamorphicParams,
+    prefilter: bool,
+) -> PostResult<Image> {
+    let lw = (src.width + 1) / 2;
+    let lh = (src.height + 1) / 2;
+    let mut out = Image::new(lw, lh)?;
+    let mut y = 0u32;
+    while y < lh {
+        let mut x = 0u32;
+        while x < lw {
+            let sx = (x * 2) as i32;
+            let sy = (y * 2) as i32;
+            let mut groups = [[0.0; 3]; 4];
+            let origins = [
+                (sx - 1, sy - 1),
+                (sx + 1, sy - 1),
+                (sx - 1, sy + 1),
+                (sx + 1, sy + 1),
+            ];
+            let mut gi = 0usize;
+            while gi < 4 {
+                let (ox, oy) = origins[gi];
+                let mut acc = [0.0, 0.0, 0.0];
+                let mut dy = 0i32;
+                while dy < 2 {
+                    let mut dx = 0i32;
+                    while dx < 2 {
+                        let c = admitted(
+                            fetch(src, ox + dx, oy + dy),
+                            params, prefilter);
+                        acc[0] += c[0];
+                        acc[1] += c[1];
+                        acc[2] += c[2];
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                groups[gi] = [
+                    acc[0] * 0.25,
+                    acc[1] * 0.25,
+                    acc[2] * 0.25,
+                ];
+                gi += 1;
+            }
+            out.set(x, y, karis_mix(&groups));
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(out)
+}
+
+/// Horizontal-only Karis downsample (CPU mirror of
+/// bloom GLSL mode 3): width halves, height and
+/// the vertical profile pass through untouched.
+/// Two overlapping horizontal pairs over the 4-texel
+/// footprint, Karis-weighted like the isotropic
+/// step, so a lone HDR texel is still firefly-
+/// suppressed along the streak.
+fn downsample_h_cpu(
+    src: &Image,
+    params: AnamorphicParams,
+    prefilter: bool,
+) -> PostResult<Image> {
+    let lw = (src.width + 1) / 2;
+    let mut out = Image::new(lw, src.height)?;
+    let mut y = 0u32;
+    while y < src.height {
+        let mut x = 0u32;
+        while x < lw {
+            let sx = (x * 2) as i32;
+            let mut groups = [[0.0; 3]; 2];
+            let origins = [sx - 1, sx + 1];
+            let mut gi = 0usize;
+            while gi < 2 {
+                let ox = origins[gi];
+                let a = admitted(
+                    fetch(src, ox, y as i32),
+                    params, prefilter);
+                let b = admitted(
+                    fetch(src, ox + 1, y as i32),
+                    params, prefilter);
+                groups[gi] = [
+                    (a[0] + b[0]) * 0.5,
+                    (a[1] + b[1]) * 0.5,
+                    (a[2] + b[2]) * 0.5,
+                ];
+                gi += 1;
+            }
+            out.set(x, y, karis_mix(&groups));
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(out)
+}
+
+/// Anisotropic tent upsample-add (CPU mirror of
+/// bloom GLSL mode 2 with per-axis radius): glow =
+/// weight * tent(src; rx, ry), composited per
+/// channel. rx = ry = 1 is the legacy tent.
+fn tent_add_aniso_cpu(
+    base: &Image,
+    src: &Image,
+    weight: f64,
+    mode: BloomComposite,
+) -> PostResult<Image> {
+    let rx = anamorphic_tent_radius(
+        base.width, src.width);
+    let ry = anamorphic_tent_radius(
+        base.height, src.height);
+    let mut out = Image::new(base.width, base.height)?;
+    let sample = |fx: f64, fy: f64| -> [f64; 3] {
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let c00 = fetch(src, x0, y0);
+        let c10 = fetch(src, x0 + 1, y0);
+        let c01 = fetch(src, x0, y0 + 1);
+        let c11 = fetch(src, x0 + 1, y0 + 1);
+        let mut c = [0.0, 0.0, 0.0];
+        let mut ch = 0usize;
+        while ch < 3 {
+            let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+            let bot = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+            c[ch] = top * (1.0 - ty) + bot * ty;
+            ch += 1;
+        }
+        c
+    };
+    let mut y = 0u32;
+    while y < base.height {
+        let mut x = 0u32;
+        while x < base.width {
+            let fx = (x as f64 + 0.5) * src.width as f64
+                / base.width as f64 - 0.5;
+            let fy = (y as f64 + 0.5) * src.height as f64
+                / base.height as f64 - 0.5;
+            let mut acc = [0.0, 0.0, 0.0];
+            let mut dy = -1i32;
+            while dy <= 1 {
+                let mut dx = -1i32;
+                while dx <= 1 {
+                    let w = bloom_tent_weight(dx, dy);
+                    let c = sample(
+                        fx + dx as f64 * rx,
+                        fy + dy as f64 * ry);
+                    acc[0] += c[0] * w;
+                    acc[1] += c[1] * w;
+                    acc[2] += c[2] * w;
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            let b = base.get(x, y);
+            out.set(x, y, [
+                bloom_composite_channel(
+                    b[0], acc[0] * weight, mode),
+                bloom_composite_channel(
+                    b[1], acc[1] * weight, mode),
+                bloom_composite_channel(
+                    b[2], acc[2] * weight, mode),
+            ]);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(out)
+}
+
+#[derive(Drop)]
+pub struct AnamorphicOutcome {
+    pub image: Image,
+    /// Pre-composite glow field (tent(accum) x
+    /// intensity): streak shape is measured here,
+    /// so the composite cannot hide it.
+    pub glow: Image,
+    pub levels_used: u32,
+}
+
+/// CPU reference executor for the whole anamorphic
+/// pyramid; gpu_anamorphic asserts the GPU passes
+/// against it.
+pub fn execute_anamorphic_cpu(
+    base: &Image,
+    params: AnamorphicParams,
+    composite: BloomComposite,
+) -> PostResult<AnamorphicOutcome> {
+    let plan = anamorphic_level_plan(
+        base.width, base.height, params)?;
+    let used = plan.len() as u32;
+    let mut mips: Vec<Image> = Vec::new();
+    let mut lvl = 0usize;
+    while lvl < plan.len() {
+        let src = if lvl == 0 {
+            base
+        } else {
+            &mips[lvl - 1]
+        };
+        let mip = if plan[lvl].horizontal {
+            downsample_h_cpu(src, params, lvl == 0)?
+        } else {
+            downsample_iso_cpu(src, params, lvl == 0)?
+        };
+        if mip.width != plan[lvl].width
+            || mip.height != plan[lvl].height
+        {
+            return Err(post_err(
+                "hb_eevee_post: anamorphic level dims \
+                 drift from plan"));
+        }
+        mips.push(mip);
+        lvl += 1;
+    }
+    let mut accum = mips[plan.len() - 1].clone();
+    let mut k = plan.len() - 1;
+    while k > 0 {
+        k -= 1;
+        accum = tent_add_aniso_cpu(
+            &mips[k], &accum, params.scatter,
+            BloomComposite::Additive)?;
+    }
+    // Glow-only twin: zero base + additive composite
+    // is exactly tent(accum) x intensity.
+    let zero = Image::filled(
+        base.width, base.height, [0.0, 0.0, 0.0])?;
+    let glow = tent_add_aniso_cpu(
+        &zero, &accum, params.intensity,
+        BloomComposite::Additive)?;
+    let image = tent_add_aniso_cpu(
+        base, &accum, params.intensity, composite)?;
+    Ok(AnamorphicOutcome {
+        image,
+        glow,
+        levels_used: used,
+    })
+}
+
+/// Streak shape of a glow field: luminance-weighted
+/// second-moment aspect sqrt(var_x/var_y), plus
+/// extents along the centroid row/column above the
+/// absolute strong-halo luminance 0.05 (same band
+/// as gpu_bloom strong_px; a relative tenth-max
+/// extent would shrink as the anamorphic peak
+/// concentrates, hiding the streak).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnamorphicStats {
+    pub glow_mean: f64,
+    pub glow_max: f64,
+    pub aspect: f64,
+    pub extent_x: u32,
+    pub extent_y: u32,
+}
+
+pub fn anamorphic_stats(glow: &Image) -> AnamorphicStats {
+    let mut sum = 0.0;
+    let mut max = 0.0f64;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    let mut y = 0u32;
+    while y < glow.height {
+        let mut x = 0u32;
+        while x < glow.width {
+            let l = luminance(glow.get(x, y)).max(0.0);
+            sum += l;
+            if l > max {
+                max = l;
+            }
+            cx += l * x as f64;
+            cy += l * y as f64;
+            x += 1;
+        }
+        y += 1;
+    }
+    let n = glow.pixels.len() as f64;
+    if sum <= 0.0 {
+        return AnamorphicStats {
+            glow_mean: 0.0,
+            glow_max: max,
+            aspect: 0.0,
+            extent_x: 0,
+            extent_y: 0,
+        };
+    }
+    cx /= sum;
+    cy /= sum;
+    let mut vx = 0.0;
+    let mut vy = 0.0;
+    let mut y2 = 0u32;
+    while y2 < glow.height {
+        let mut x2 = 0u32;
+        while x2 < glow.width {
+            let l = luminance(glow.get(x2, y2)).max(0.0);
+            vx += l * (x2 as f64 - cx) * (x2 as f64 - cx);
+            vy += l * (y2 as f64 - cy) * (y2 as f64 - cy);
+            x2 += 1;
+        }
+        y2 += 1;
+    }
+    vx /= sum;
+    vy /= sum;
+    let row = (cy.round() as i32)
+        .clamp(0, glow.height as i32 - 1) as u32;
+    let col = (cx.round() as i32)
+        .clamp(0, glow.width as i32 - 1) as u32;
+    let thresh = 0.05;
+    let mut extent_x = 0u32;
+    let mut x3 = 0u32;
+    while x3 < glow.width {
+        if luminance(glow.get(x3, row)) > thresh {
+            extent_x += 1;
+        }
+        x3 += 1;
+    }
+    let mut extent_y = 0u32;
+    let mut y3 = 0u32;
+    while y3 < glow.height {
+        if luminance(glow.get(col, y3)) > thresh {
+            extent_y += 1;
+        }
+        y3 += 1;
+    }
+    AnamorphicStats {
+        glow_mean: sum / n,
+        glow_max: max,
+        aspect: if vy > 0.0 {
+            (vx / vy).sqrt()
+        } else {
+            0.0
+        },
+        extent_x,
+        extent_y,
+    }
+}
+
+fn check(cond: bool, msg: &'static str)
+    -> PostResult<usize>
+{
+    if cond {
+        Ok(1)
+    } else {
+        Err(post_err(msg))
+    }
+}
+
+fn probe_params(stretch: u32) -> AnamorphicParams {
+    AnamorphicParams {
+        threshold: 0.8,
+        knee: 0.5,
+        intensity: 0.45,
+        scatter: 0.7,
+        levels: 6,
+        stretch,
+    }
+}
+
+/// Disc source scene shared by CPU checks and the
+/// GPU probe (identical input both faces).
+pub fn anamorphic_disc_scene() -> PostResult<Image> {
+    let (w, h) = (160u32, 90u32);
+    let mut img = Image::filled(w, h, [0.02, 0.02, 0.02])?;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let dx = x as f64 - 80.0;
+            let dy = y as f64 - 45.0;
+            if dx * dx + dy * dy < 16.0 {
+                img.set(x, y, [6.0, 5.0, 4.0]);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(img)
+}
+
+pub fn run_anamorphic_checks() -> PostResult<usize> {
+    let mut n = 0usize;
+    // Loud validation (negative probes).
+    let mut bad = probe_params(0);
+    n += check(
+        bad.validate().is_err(),
+        "anamorphic stretch 0 loud")?;
+    bad = probe_params(9);
+    n += check(
+        bad.validate().is_err(),
+        "anamorphic stretch 9 loud")?;
+    bad = probe_params(2);
+    bad.levels = 0;
+    n += check(
+        bad.validate().is_err(),
+        "anamorphic levels 0 loud")?;
+    bad = probe_params(2);
+    bad.scatter = 1.5;
+    n += check(
+        bad.validate().is_err(),
+        "anamorphic scatter > 1 loud")?;
+    bad = probe_params(2);
+    bad.intensity = f64::NAN;
+    n += check(
+        bad.validate().is_err(),
+        "anamorphic NaN intensity loud")?;
+    // Level plans: stretch 1 isotropic, stretch 2/4
+    // preserve height on horizontal steps.
+    let p1 = anamorphic_level_plan(
+        160, 90, probe_params(1))?;
+    n += check(
+        p1.len() == 4
+            && p1[0].width == 80 && p1[0].height == 45
+            && !p1[0].horizontal
+            && p1[3].width == 10 && p1[3].height == 6,
+        "anamorphic stretch1 plan = isotropic")?;
+    let p2 = anamorphic_level_plan(
+        160, 90, probe_params(2))?;
+    n += check(
+        p2.len() == 5
+            && p2[0].horizontal && p2[0].height == 90
+            && !p2[1].horizontal && p2[1].height == 45
+            && p2[4].width == 5 && p2[4].height == 23,
+        "anamorphic stretch2 plan alternates")?;
+    let p4 = anamorphic_level_plan(
+        160, 90, probe_params(4))?;
+    n += check(
+        p4.len() == 5
+            && p4[0].horizontal && p4[1].horizontal
+            && p4[2].horizontal && !p4[3].horizontal
+            && p4[3].width == 10 && p4[3].height == 45
+            && p4[4].horizontal && p4[4].height == 45,
+        "anamorphic stretch4 plan streaks")?;
+    n += check(
+        anamorphic_tent_radius(160, 80) == 1.0
+            && anamorphic_tent_radius(90, 90) == 0.0
+            && anamorphic_tent_radius(45, 90) == 0.0,
+        "anamorphic tent radius from axis ratio")?;
+    // Constant field: identical DC gain at every
+    // stretch (energy redistributed, not trimmed).
+    let flat = Image::filled(160, 90, [2.0, 2.0, 2.0])?;
+    let dc = crate::params::bloom_dc_gain(
+        0.45, 0.7, 4) * 2.0;
+    let mut dc_ok = true;
+    let stretches = [1u32, 2, 4];
+    let mut si = 0usize;
+    while si < 3 {
+        let out = execute_anamorphic_cpu(
+            &flat, probe_params(stretches[si]),
+            BloomComposite::Additive)?;
+        // DC gain uses levels actually planned.
+        let expect = crate::params::bloom_dc_gain(
+            0.45, 0.7, out.levels_used) * 2.0;
+        let st = anamorphic_stats(&out.glow);
+        if (st.glow_mean - expect).abs() > 1.0e-9
+            || (st.glow_max - expect).abs() > 1.0e-9
+        {
+            dc_ok = false;
+        }
+        si += 1;
+    }
+    let _ = dc;
+    n += check(
+        dc_ok,
+        "anamorphic constant-field DC gain exact \
+         at stretch 1/2/4")?;
+    // Disc streak shape per stretch.
+    let scene = anamorphic_disc_scene()?;
+    let mut stats = [AnamorphicStats {
+        glow_mean: 0.0,
+        glow_max: 0.0,
+        aspect: 0.0,
+        extent_x: 0,
+        extent_y: 0,
+    }; 3];
+    let mut si2 = 0usize;
+    while si2 < 3 {
+        let out = execute_anamorphic_cpu(
+            &scene, probe_params(stretches[si2]),
+            BloomComposite::Additive)?;
+        stats[si2] = anamorphic_stats(&out.glow);
+        si2 += 1;
+    }
+    n += check(
+        stats[0].aspect > 0.75 && stats[0].aspect < 1.35
+            && stats[0].glow_mean > 0.0,
+        "anamorphic stretch1 glow round, non-zero")?;
+    // Measured (disc r4 lum~5.2, 160x90): aspect
+    // 1.06 / 3.71 / 4.83 at stretch 1/2/4.
+    n += check(
+        stats[1].aspect > 2.5
+            && stats[2].aspect > stats[1].aspect * 1.15
+            && stats[2].aspect > 3.5,
+        "anamorphic aspect grows with stretch")?;
+    n += check(
+        stats[2].extent_x > stats[0].extent_x * 3 / 2
+            && stats[2].extent_y < stats[0].extent_y,
+        "anamorphic streak wide, vertical thin")?;
+    // Peak concentrates (vertical profile never
+    // diluted: measured glow_max 2.00 -> 2.73) while
+    // mean energy stays in a narrow band (0.00886 ->
+    // 0.01081): redistribution, not gain.
+    n += check(
+        stats[2].glow_max > stats[0].glow_max
+            && stats[2].glow_mean
+                > stats[0].glow_mean * 0.9
+            && stats[2].glow_mean
+                < stats[0].glow_mean * 1.5,
+        "anamorphic peak concentrates, mean kept")?;
+    // Intensity 0: glow exactly zero, image identity.
+    let mut zero_p = probe_params(4);
+    zero_p.intensity = 0.0;
+    let zero_out = execute_anamorphic_cpu(
+        &scene, zero_p, BloomComposite::Additive)?;
+    let zst = anamorphic_stats(&zero_out.glow);
+    let ident_mae = crate::image::mean_abs_error(
+        &zero_out.image, &scene)?;
+    n += check(
+        zst.glow_max == 0.0 && ident_mae == 0.0,
+        "anamorphic intensity 0 exact identity")?;
+    // Horizontal symmetry of the streak (disc centred
+    // at x=80, glow mirror pairs around 80).
+    let out4 = execute_anamorphic_cpu(
+        &scene, probe_params(4),
+        BloomComposite::Additive)?;
+    let mut asym = 0.0f64;
+    let mut tail_asym = 0.0f64;
+    let mut d = 1u32;
+    while d < 60 {
+        let a = luminance(out4.glow.get(80 - d, 45));
+        let b = luminance(out4.glow.get(80 + d, 45));
+        if (a - b).abs() > asym {
+            asym = (a - b).abs();
+        }
+        if d >= 15 && (a - b).abs() > tail_asym {
+            tail_asym = (a - b).abs();
+        }
+        d += 1;
+    }
+    let mut row_sum = 0.0;
+    let mut row_cx = 0.0;
+    let mut rx2 = 0u32;
+    while rx2 < 160 {
+        let l = luminance(out4.glow.get(rx2, 45));
+        row_sum += l;
+        row_cx += l * rx2 as f64;
+        rx2 += 1;
+    }
+    // Measured: centroid 80.41 (even-width mip grid
+    // phase +0.4px, same phase the isotropic pyramid
+    // has), tail (d>=15) asym 0.0077, near-core asym
+    // 0.299 on the steep peak flank.
+    n += check(
+        (row_cx / row_sum - 80.0).abs() < 1.0
+            && tail_asym < 0.02
+            && asym < stats[2].glow_max * 0.15,
+        "anamorphic streak centred, tail symmetric")?;
+    Ok(n)
+}

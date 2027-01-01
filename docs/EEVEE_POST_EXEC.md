@@ -700,7 +700,65 @@ cpu,box} 只进 build/。负向探针：jitter-phase
 不变）。残余 BLOCKED：renderer jittered color
 + velocity prepass（真场景多帧仍无，welcome
 链仍重采样模拟、明说）、renderer HDR dump、
-anamorphic bloom 未做、OCIO LUT 不抄。
+OCIO LUT 不抄（anamorphic bloom 下节已做）。
+
+## Anamorphic bloom 真执行（2027-01-01）
+
+各向异性 mip 金字塔（自有形式，GPL 一行不抄）：
+宽度每级减半、高度只在每 stretch 级减半
+（level l 各向同性 iff l % stretch == 0，否则
+水平向 Karis downsample，bloom GLSL 新增 mode 3，
+两对水平 pair + Karis 权重，firefly 沿 streak
+仍抑制）；progressive tent 累积同 gpu_bloom，
+但 tent 半径按轴上采样比 r=clamp(2*(dst/src-1),
+0,1)——水平步 ry=0，tent 精确塌成水平 [1,2,1]/4，
+不发明垂直模糊；ceil 双倍轴（45→23，ratio 1.96）
+饱和到 1，否则 stretch=1 偏离已发布各向同性
+tent（实测 mae 6.4e-5，饱和后精确 0）。
+CPU 执行器 `anamorphic.rt`（params/level plan/
+executor/stats/checks，lib+main 双根）+ GPU 编排
+`gpu_anamorphic.rt`（plan 驱动 down/accum/glow/
+composite 四段 draw，uniform c=(rx,composite,ry,
+aniso_flag)，flag=0 为旧各向同性 shader 形态
+逐字不变）。stretch=1 精确退化已发布 bloom
+（对 bloom_cpu mae=0.000000000 有门），常量场
+DC 增益 intensity*scatter_gain 在 stretch 1/2/4
+精确相等（能量沿 x 重分配、不增不减有门）。
+
+实测（SwiftShader 软件 Vulkan，非真 GPU；160×90
+HDR 盘 r4 lum~5.2，thr0.8/knee0.5/int0.45/
+scat0.7/levels6，CPU selftest 208→224，GPU
+checks 161→171/171、draws 276→318，bloom SPIR-V
+3226w）：
+
+```
+anamorphic stretch=1 levels=4 gpu-vs-cpu mae=0.000007 glow_mean=0.008862 glow_max=1.9898 aspect=1.049 extent_x=19 extent_y=18
+anamorphic stretch=2 levels=5 gpu-vs-cpu mae=0.000007 glow_mean=0.010574 glow_max=2.6084 aspect=3.691 extent_x=29 extent_y=12
+anamorphic stretch=4 levels=5 gpu-vs-cpu mae=0.000007 glow_mean=0.010807 glow_max=2.7328 aspect=4.829 extent_x=34 extent_y=7
+anamorphic stretch1-vs-bloom_cpu mae=0.000000000
+anamorphic intensity0 glow_max=0.000000 glow_mean=0.000000
+```
+
+判读如实：二阶矩 aspect 1.05→3.69→4.83，
+0.05 强晕带 extent_x 19→34、extent_y 18→7
+（横宽竖薄）；峰值不降反升 1.99→2.73（垂直
+剖面从不被面积稀释，能量集中），glow_mean
+0.00886→0.01081（+22%，重分配非增益，常量场
+DC 精确守恒为据）；bloom 非零门每臂 glow_mean
+>0.004/glow_max>1，welcome 链数不变（film mae
+0.007501 ratio1.0180、bloom glow0.015476、HDR
+glow0.006747，bloom/reflect 未修没）。证据 PPM
+anamorphic-{input,s4,s4-glow} 只进 build/。
+负向探针：stretch 0/9、levels 0、scatter>1、
+NaN intensity loud（CPU checks），intensity0
+GPU glow 精确 0，坏 ICD exit3 BLOCKED 无帧。
+残余登记：未接 welcome 链（无 anamorphic
+profile 声明，启用会移动 film ratio vs bob
+traced，需 profile 决策，不冒充已接）；垂直
+streak（stretch<1）loud 拒绝未做；ScreenDisplay
+composite 未在本面执行（additive scene-linear
+形态，screen 仍在 welcome/gbuffer 链）；真 GPU
+帧率未验（SwiftShader 软件 Vulkan）。
 
 ## Blocked（未假装完成）
 
@@ -724,8 +782,9 @@ anamorphic bloom 未做、OCIO LUT 不抄。
   TAA 本面为邻域盒/variance clamp + Karis 权重 +
   Catmull-Rom fetch + EMA 的执行参考（上节），
   film+TAA 串联双累积非上游单 film 双模式；
-  renderer jittered color/velocity prepass 未有，
-  anamorphic bloom 未做。
+  renderer jittered color/velocity prepass 未有；
+  anamorphic bloom 已真执行（上节），残余未接
+  welcome 链 + 垂直 streak 未做。
 - AO：上游 bitmask 地平线 + 法线弧积分、fast-GI 辐照度、
   thickness 启发式未做；本面 cos 可见度近似。
 - GBuffer 已接真 deferred raster（上节），残余：

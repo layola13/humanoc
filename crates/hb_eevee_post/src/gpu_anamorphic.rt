@@ -1,0 +1,372 @@
+// Anamorphic bloom GPU execution (line6): plan-
+// driven anisotropic mip pyramid on SwiftShader
+// fragment passes (bloom GLSL modes 0/1 isotropic
+// down, 3 horizontal-only down, 2 per-axis tent),
+// asserted against anamorphic::execute_anamorphic
+// _cpu on identical params, plus the stretch = 1
+// identity gate against gpu_bloom::bloom_cpu (the
+// isotropic pyramid must be reproduced exactly,
+// so existing bloom/reflect behaviour cannot be
+//修没 by this section). Own GLSL/form, upstream
+// GPL not copied. Evidence PPMs build/ only via
+// caller out_dir; bob traced sole acceptance.
+
+use crate::anamorphic::{
+    anamorphic_disc_scene, anamorphic_level_plan,
+    anamorphic_stats, anamorphic_tent_radius,
+    execute_anamorphic_cpu, AnamorphicParams,
+    AnamorphicStats,
+};
+use crate::gpu_bloom::bloom_cpu;
+use crate::gpu_pass::{
+    rgba16f_bytes, GpuImage, GpuOutcome, PostGpu,
+    FORMAT_RGBA16F,
+};
+use crate::gpu_scene::{image_of_gpu, rgba_of, Checks};
+use crate::image::{mean_abs_error, Image};
+use crate::params::{BloomComposite, PostResult};
+
+fn post<T>(r: PostResult<T>) -> Result<T, GpuOutcome> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(GpuOutcome::Err(String::from(e.msg))),
+    }
+}
+
+#[derive(Drop)]
+pub struct AnamorphicGpuOutcome {
+    pub image: Image,
+    pub glow: Image,
+    pub stats: AnamorphicStats,
+    pub levels_used: u32,
+}
+
+/// Run the anamorphic pyramid over `base_img`
+/// (GPU) / `base` (CPU dims + plan). Caller
+/// destroys base_img. Composite is Additive
+/// (scene-linear form; ScreenDisplay stays with
+/// the welcome/gbuffer chains, not claimed here).
+pub fn run_anamorphic_gpu(
+    gpu: &mut PostGpu,
+    bloom_words: &[u32],
+    base_img: &GpuImage,
+    base: &Image,
+    params: AnamorphicParams,
+) -> Result<AnamorphicGpuOutcome, GpuOutcome> {
+    let (w, h) = (base.width, base.height);
+    let plan = post(anamorphic_level_plan(w, h, params))?;
+    let used = plan.len() as u32;
+    // ---- Downsample chain (plan-driven) ----
+    let mut level_imgs: Vec<GpuImage> = Vec::new();
+    {
+        let (mut src_w, mut src_h) = (w, h);
+        let mut lvl = 0usize;
+        while lvl < plan.len() {
+            let (lw, lh) =
+                (plan[lvl].width, plan[lvl].height);
+            let mut down = gpu.create_output(
+                lw, lh, "anamorphic down")?;
+            let (mode, aniso_flag) =
+                if plan[lvl].horizontal {
+                    (3.0, if lvl == 0 { 1.0 } else { 0.0 })
+                } else if lvl == 0 {
+                    (0.0, 0.0)
+                } else {
+                    (1.0, 0.0)
+                };
+            let uniform: [f32; 12] = [
+                lw as f32, lh as f32, mode, src_w as f32,
+                src_h as f32,
+                params.threshold as f32,
+                params.knee as f32, 0.0,
+                1.0, 0.0, 0.0, aniso_flag,
+            ];
+            if lvl == 0 {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[base_img], &mut down, false,
+                    "anamorphic prefilter down")?;
+            } else {
+                let prev = &level_imgs[lvl - 1];
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[prev], &mut down, false,
+                    "anamorphic karis down")?;
+            }
+            level_imgs.push(down);
+            src_w = lw;
+            src_h = lh;
+            lvl += 1;
+        }
+    }
+    // ---- Progressive per-axis tent accumulation ----
+    let mut accum_owned: Option<GpuImage> = None;
+    let mut accum_dims = (
+        plan[plan.len() - 1].width,
+        plan[plan.len() - 1].height,
+    );
+    let mut k = plan.len() - 1;
+    while k > 0 {
+        k -= 1;
+        let (lw, lh) = (plan[k].width, plan[k].height);
+        let mut out = gpu.create_output(
+            lw, lh, "anamorphic tent accum")?;
+        let uniform: [f32; 12] = [
+            lw as f32, lh as f32, 2.0,
+            accum_dims.0 as f32, accum_dims.1 as f32,
+            0.0, 0.0, params.scatter as f32,
+            anamorphic_tent_radius(lw, accum_dims.0)
+                as f32,
+            0.0,
+            anamorphic_tent_radius(lh, accum_dims.1)
+                as f32,
+            1.0,
+        ];
+        match &accum_owned {
+            None => {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[&level_imgs[plan.len() - 1],
+                      &level_imgs[k]],
+                    &mut out, false,
+                    "anamorphic tent accum")?;
+            }
+            Some(acc) => {
+                gpu.run_pass(
+                    bloom_words, uniform,
+                    &[acc, &level_imgs[k]],
+                    &mut out, false,
+                    "anamorphic tent accum")?;
+            }
+        }
+        if let Some(old) = &accum_owned {
+            gpu.destroy_image(old);
+        }
+        accum_owned = Some(out);
+        accum_dims = (lw, lh);
+    }
+    // ---- Glow field + final composite readbacks ----
+    let tent_uniform = |composite: f32| -> [f32; 12] {
+        [
+            w as f32, h as f32, 2.0,
+            accum_dims.0 as f32, accum_dims.1 as f32,
+            0.0, 0.0, params.intensity as f32,
+            anamorphic_tent_radius(w, accum_dims.0)
+                as f32,
+            composite,
+            anamorphic_tent_radius(h, accum_dims.1)
+                as f32,
+            1.0,
+        ]
+    };
+    let mut glow_img = gpu.create_output(
+        w, h, "anamorphic glow field")?;
+    let glow_got = match &accum_owned {
+        None => gpu.run_pass(
+            bloom_words, tent_uniform(2.0),
+            &[&level_imgs[0], base_img],
+            &mut glow_img, true,
+            "anamorphic glow field")?,
+        Some(acc) => gpu.run_pass(
+            bloom_words, tent_uniform(2.0),
+            &[acc, base_img],
+            &mut glow_img, true,
+            "anamorphic glow field")?,
+    };
+    let glow_pixels = match glow_got {
+        Some(p) => p,
+        None => {
+            return Err(GpuOutcome::Err(String::from(
+                "anamorphic glow readback missing")))
+        }
+    };
+    let glow = post(image_of_gpu(&glow_pixels, w, h))?;
+    gpu.destroy_image(&glow_img);
+    let mut final_img = gpu.create_output(
+        w, h, "anamorphic composite")?;
+    let got = match &accum_owned {
+        None => gpu.run_pass(
+            bloom_words, tent_uniform(0.0),
+            &[&level_imgs[0], base_img],
+            &mut final_img, true,
+            "anamorphic composite")?,
+        Some(acc) => gpu.run_pass(
+            bloom_words, tent_uniform(0.0),
+            &[acc, base_img],
+            &mut final_img, true,
+            "anamorphic composite")?,
+    };
+    let pixels = match got {
+        Some(p) => p,
+        None => {
+            return Err(GpuOutcome::Err(String::from(
+                "anamorphic composite readback missing")))
+        }
+    };
+    let image = post(image_of_gpu(&pixels, w, h))?;
+    gpu.destroy_image(&final_img);
+    if let Some(acc) = &accum_owned {
+        gpu.destroy_image(acc);
+    }
+    {
+        let mut li = 0usize;
+        while li < level_imgs.len() {
+            gpu.destroy_image(&level_imgs[li]);
+            li += 1;
+        }
+    }
+    let stats = anamorphic_stats(&glow);
+    Ok(AnamorphicGpuOutcome {
+        image,
+        glow,
+        stats,
+        levels_used: used,
+    })
+}
+
+fn probe_params(stretch: u32) -> AnamorphicParams {
+    AnamorphicParams {
+        threshold: 0.8,
+        knee: 0.5,
+        intensity: 0.45,
+        scatter: 0.7,
+        levels: 6,
+        stretch,
+    }
+}
+
+/// Synthetic anamorphic probe: HDR disc on dark
+/// ground, stretch 1/2/4 arms GPU vs CPU, stretch 1
+/// identity vs the isotropic bloom_cpu, intensity 0
+/// negative probe. Bloom glow must be non-zero at
+/// every stretch (not修没) and the streak aspect /
+/// extents must grow while the vertical stays thin.
+pub fn run_anamorphic_synth(
+    gpu: &mut PostGpu,
+    words: &[u32],
+    out_dir: &str,
+    checks: &mut Checks,
+    report: &mut String,
+) -> Result<(), GpuOutcome> {
+    let scene = post(anamorphic_disc_scene())?;
+    let (w, h) = (scene.width, scene.height);
+    let base_img = gpu.upload_image(
+        FORMAT_RGBA16F, w, h,
+        &rgba16f_bytes(&rgba_of(&scene, 1.0))[..],
+        "anamorphic synthetic base")?;
+    let stretches = [1u32, 2, 4];
+    let mut gpu_stats = [AnamorphicStats {
+        glow_mean: 0.0,
+        glow_max: 0.0,
+        aspect: 0.0,
+        extent_x: 0,
+        extent_y: 0,
+    }; 3];
+    let mut si = 0usize;
+    while si < 3 {
+        let params = probe_params(stretches[si]);
+        let cpu = post(execute_anamorphic_cpu(
+            &scene, params, BloomComposite::Additive))?;
+        let out = run_anamorphic_gpu(
+            gpu, words, &base_img, &scene, params)?;
+        let mae = post(mean_abs_error(
+            &out.image, &cpu.image))?;
+        let glow_mae = post(mean_abs_error(
+            &out.glow, &cpu.glow))?;
+        let mut max_err = 0.0f64;
+        let mut i = 0usize;
+        while i < out.image.pixels.len() {
+            let mut ch = 0usize;
+            while ch < 3 {
+                let d = (out.image.pixels[i][ch]
+                    - cpu.image.pixels[i][ch]).abs();
+                if d > max_err {
+                    max_err = d;
+                }
+                ch += 1;
+            }
+            i += 1;
+        }
+        let cpu_stats = anamorphic_stats(&cpu.glow);
+        report.push_str(&format!(
+            "anamorphic stretch={} levels={} \
+             gpu-vs-cpu mae={:.6} glow_mae={:.6} \
+             max={:.6} glow_mean={:.6} glow_max={:.4} \
+             aspect={:.3} (cpu {:.3}) extent_x={} \
+             extent_y={}\n",
+            stretches[si], out.levels_used, mae,
+            glow_mae, max_err, out.stats.glow_mean,
+            out.stats.glow_max, out.stats.aspect,
+            cpu_stats.aspect, out.stats.extent_x,
+            out.stats.extent_y));
+        checks.check(
+            mae < 0.005 && glow_mae < 0.005
+                && max_err < 0.03,
+            "anamorphic gpu-vs-cpu mirror");
+        checks.check(
+            out.stats.glow_mean > 0.004
+                && out.stats.glow_max > 1.0,
+            "anamorphic bloom glow non-zero gate");
+        gpu_stats[si] = out.stats;
+        if stretches[si] == 4 {
+            post(out.image.write_ppm(format!(
+                "{}/eevee-post-gpu-anamorphic-s4.ppm",
+                out_dir).as_str()))?;
+            post(out.glow.write_ppm(format!(
+                "{}/eevee-post-gpu-anamorphic-s4-glow.ppm",
+                out_dir).as_str()))?;
+        }
+        si += 1;
+    }
+    // Stretch 1 identity: anamorphic CPU must equal
+    // the shipped isotropic bloom_cpu bit-near-exact
+    // (same dims/groups/tent; any drift here means
+    // existing bloom behaviour moved).
+    let iso = post(bloom_cpu(
+        &scene, 0.8, 0.5, 0.45, 0.7, 6,
+        BloomComposite::Additive))?;
+    let aniso1 = post(execute_anamorphic_cpu(
+        &scene, probe_params(1),
+        BloomComposite::Additive))?;
+    let ident_mae = post(mean_abs_error(
+        &aniso1.image, &iso))?;
+    report.push_str(&format!(
+        "anamorphic stretch1-vs-bloom_cpu mae={:.9}\n",
+        ident_mae));
+    checks.check(
+        ident_mae < 1.0e-9,
+        "anamorphic stretch1 = isotropic bloom exact");
+    checks.check(
+        gpu_stats[0].aspect > 0.75
+            && gpu_stats[0].aspect < 1.35
+            && gpu_stats[1].aspect > 2.5
+            && gpu_stats[2].aspect
+                > gpu_stats[1].aspect * 1.15
+            && gpu_stats[2].aspect > 3.5,
+        "anamorphic gpu aspect grows with stretch");
+    checks.check(
+        gpu_stats[2].extent_x
+            > gpu_stats[0].extent_x * 3 / 2
+            && gpu_stats[2].extent_y
+                < gpu_stats[0].extent_y,
+        "anamorphic gpu streak wide, vertical thin");
+    // Negative probe: intensity 0 -> glow ~0 on GPU
+    // (RGBA16F roundtrip only).
+    let mut zero_p = probe_params(4);
+    zero_p.intensity = 0.0;
+    let zero = run_anamorphic_gpu(
+        gpu, words, &base_img, &scene, zero_p)?;
+    gpu.destroy_image(&base_img);
+    report.push_str(&format!(
+        "anamorphic intensity0 glow_max={:.6} \
+         glow_mean={:.6}\n",
+        zero.stats.glow_max, zero.stats.glow_mean));
+    checks.check(
+        zero.stats.glow_max < 0.01
+            && zero.stats.glow_mean.abs() < 2.0e-5,
+        "anamorphic intensity 0 identity (16F)");
+    post(scene.write_ppm(format!(
+        "{}/eevee-post-gpu-anamorphic-input.ppm",
+        out_dir).as_str()))?;
+    Ok(())
+}
