@@ -240,25 +240,118 @@ impl FilmAccumulator {
 // ---- Display transform (CPU reference) ----
 //
 // Exposure scale is 2^EV exactly as film_layout computes
-// it. The tonemap is a Reinhard curve x/(1+x) followed by
-// sRGB encoding: a documented CPU reference, NOT Blender's
+// it. The highlight shoulder is the public ACES fitted
+// curve (Narkowicz coefficients, the same curve family
+// bob's traced frames use by default) followed by sRGB
+// encoding: a documented CPU reference, NOT Blender's
 // AgX/Filmic view transform (that colour-management face
 // stays blocked/unimplemented, never approximated under
 // its name).
+//
+// Why not the old Reinhard x/(1+x) shoulder (2027-01-01
+// bright-core calibration, user judged bloom/reflect
+// present but bright cores weak): Reinhard reaches byte
+// 246 only at linear ~11.8 and 255 never (asymptote), so
+// softbox/panel/logo cores capped at max_lum 246/237
+// (welcome/car) vs bob traced 255/255, and its lifted
+// toe washed dark<32 down to 3.9%/19.6% vs bob
+// 28.3%/62.2%. The ACES shoulder has a finite white
+// point and a darker toe; a named shoulder_exposure
+// (< 1, per-scene in compose config) compensates its
+// brighter midtones so frame mean does not overshoot,
+// and a luminance-knee bright-core gain lifts only
+// pixels above the knee (hue-preserving scalar, dark
+// pixels untouched) so panel/softbox cores saturate
+// toward bob without a global exposure lift. Legacy
+// Reinhard stays selectable verbatim for factorial /
+// negative probes (gain 0 must fall back).
+
+/// Highlight shoulder curve selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shoulder {
+    /// Public ACES fitted curve (default).
+    Aces,
+    /// Legacy Reinhard x/(1+x), factorial baseline only.
+    Reinhard,
+}
+
+/// Default shoulder exposure compensating the ACES
+/// midtone lift at EV 0 (compose scenes override:
+/// welcome 0.75, car 0.80, calibrated vs bob traced).
+pub const SHOULDER_EXPOSURE: f64 = 0.75;
+/// Bright-core gain at/above knee+width luminance:
+/// core pixels are scaled by 1 + this before the
+/// shoulder. 0 disables (negative probe).
+pub const BRIGHT_CORE_GAIN: f64 = 0.5;
+/// Bright-core knee in exposed linear luminance; the
+/// gain ramps in with a smoothstep over BRIGHT_CORE_WIDTH
+/// so midtones below the knee are bit-untouched.
+pub const BRIGHT_CORE_KNEE: f64 = 0.25;
+pub const BRIGHT_CORE_WIDTH: f64 = 0.75;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayTransform {
     pub exposure_ev: f64,
+    pub shoulder: Shoulder,
+    /// Multiplies exposed linear before the shoulder
+    /// (1.0 for the legacy Reinhard baseline).
+    pub shoulder_exposure: f64,
+    /// Bright-core gain (0.0 = off, negative probe).
+    pub core_gain: f64,
 }
 
 impl DisplayTransform {
+    /// Calibrated default: ACES shoulder + bright core.
     pub fn new(exposure_ev: f64) -> EeveeResult<DisplayTransform> {
+        DisplayTransform::with_display(
+            exposure_ev,
+            Shoulder::Aces,
+            SHOULDER_EXPOSURE,
+            BRIGHT_CORE_GAIN,
+        )
+    }
+
+    /// Pre-calibration baseline verbatim: Reinhard
+    /// shoulder, unit exposure factor, no core gain.
+    /// Factorial/negative-probe cell, never the default.
+    pub fn legacy_reinhard(
+        exposure_ev: f64,
+    ) -> EeveeResult<DisplayTransform> {
+        DisplayTransform::with_display(
+            exposure_ev,
+            Shoulder::Reinhard,
+            1.0,
+            0.0,
+        )
+    }
+
+    pub fn with_display(
+        exposure_ev: f64,
+        shoulder: Shoulder,
+        shoulder_exposure: f64,
+        core_gain: f64,
+    ) -> EeveeResult<DisplayTransform> {
         if !exposure_ev.is_finite() {
             return Err(eevee_err(
                 "hb_eevee_core: exposure not finite",
             ));
         }
-        Ok(DisplayTransform { exposure_ev })
+        if !shoulder_exposure.is_finite() || shoulder_exposure <= 0.0 {
+            return Err(eevee_err(
+                "hb_eevee_core: shoulder exposure not positive",
+            ));
+        }
+        if !core_gain.is_finite() || core_gain < 0.0 {
+            return Err(eevee_err(
+                "hb_eevee_core: bright core gain negative",
+            ));
+        }
+        Ok(DisplayTransform {
+            exposure_ev,
+            shoulder,
+            shoulder_exposure,
+            core_gain,
+        })
     }
 
     pub fn exposure_scale(&self) -> f64 {
@@ -268,7 +361,7 @@ impl DisplayTransform {
     /// Linear HDR pixel -> display-referred [0,1] RGBA.
     pub fn apply_pixel(&self, px: [f64; 4]) -> EeveeResult<[f64; 4]> {
         let scale = self.exposure_scale();
-        let mut out = [0.0f64; 4];
+        let mut exposed = [0.0f64; 3];
         let mut c = 0usize;
         while c < 3 {
             if !px[c].is_finite() {
@@ -276,9 +369,7 @@ impl DisplayTransform {
                     "hb_eevee_core: display transform non-finite",
                 ));
             }
-            let exposed = (px[c] * scale).max(0.0);
-            let mapped = exposed / (1.0 + exposed);
-            out[c] = srgb_encode(mapped);
+            exposed[c] = (px[c] * scale).max(0.0);
             c += 1;
         }
         if !px[3].is_finite() {
@@ -286,9 +377,39 @@ impl DisplayTransform {
                 "hb_eevee_core: display transform non-finite alpha",
             ));
         }
+        // Bright-core gain: one hue-preserving scalar
+        // from exposed luminance, smoothstepped in
+        // above the knee (below knee factor is 1).
+        let lum = 0.2126 * exposed[0]
+            + 0.7152 * exposed[1]
+            + 0.0722 * exposed[2];
+        let t = ((lum - BRIGHT_CORE_KNEE) / BRIGHT_CORE_WIDTH)
+            .clamp(0.0, 1.0);
+        let core = 1.0 + self.core_gain * t * t * (3.0 - 2.0 * t);
+        let gain = self.shoulder_exposure * core;
+        let mut out = [0.0f64; 4];
+        let mut c = 0usize;
+        while c < 3 {
+            let x = exposed[c] * gain;
+            let mapped = match self.shoulder {
+                Shoulder::Aces => aces_fitted(x),
+                Shoulder::Reinhard => x / (1.0 + x),
+            };
+            out[c] = srgb_encode(mapped);
+            c += 1;
+        }
         out[3] = px[3].clamp(0.0, 1.0);
         Ok(out)
     }
+}
+
+/// Public ACES fitted tonemap curve (Narkowicz):
+/// x(2.51x+0.03) / (x(2.43x+0.59)+0.14), clamped to
+/// [0,1] so a finite white point exists (byte 255 is
+/// reachable, unlike the Reinhard asymptote).
+pub fn aces_fitted(x: f64) -> f64 {
+    let v = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+    v.clamp(0.0, 1.0)
 }
 
 pub fn srgb_encode(x: f64) -> f64 {
