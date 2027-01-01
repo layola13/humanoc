@@ -1,0 +1,619 @@
+// Mini deferred EXECUTION face (eevee branch line 7):
+// CPU rasterizer -> packed GBuffer -> HiZ pyramid ->
+// per-bin light evaluation -> combine -> PPM. This is the
+// real execution counterpart of the semantic modules in
+// this crate: it reuses gbuffer packing (Header bins,
+// closure_color_pack, octahedral normal_pack), hiz
+// build_pyramid (max-depth), and combine::combine_pixel
+// verbatim, so the semantic contract is exercised end to
+// end instead of only asserted at known points.
+//
+// Learned from Blender Eevee deferred pipeline shape
+// (GPL-2.0-or-later, Blender Authors; semantic
+// reimplementation, no upstream code copied). GPU
+// execution stays loud blocked (crate::gpu_execution);
+// this CPU path is a reference executor, never an
+// acceptance renderer: bob traced remains the sole
+// acceptance truth, these frames enter no preview/ledger.
+
+use crate::combine;
+use crate::gbuffer;
+use crate::hiz;
+
+pub const NEAR_Z: f32 = 1.0;
+pub const FAR_Z: f32 = 16.0;
+
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Vertex {
+    pub pos: [f32; 3], // view space, camera at origin, +z fwd
+    pub normal: [f32; 3],
+    pub albedo: [f32; 3],
+    pub roughness: f32,
+    pub spec: [f32; 3], // reflection closure color (bin 1)
+}
+
+#[derive(Drop, Clone, Copy, Debug)]
+pub struct Light {
+    pub pos: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+}
+
+/// Packed GBuffer, structure-of-arrays like the upstream
+/// layered textures: header word, closure colors (shared
+/// exponent), octahedral normal, 10-bit roughness, depth.
+/// View position is NOT stored; lighting reconstructs it
+/// from depth + pixel (upstream does the same).
+#[derive(Drop)]
+pub struct GBuffer {
+    pub w: usize,
+    pub h: usize,
+    pub header: Vec<u32>,
+    pub albedo_packed: Vec<[f32; 4]>,
+    pub spec_packed: Vec<[f32; 4]>,
+    pub normal_packed: Vec<[f32; 2]>,
+    pub roughness_q: Vec<f32>,
+    pub depth: Vec<f32>, // 0 near .. 1 far, background 1
+}
+
+#[derive(Drop, Clone, Copy, Debug, Default)]
+pub struct ExecStats {
+    pub triangles: usize,
+    pub covered: usize,
+    pub coverage: f32,
+    pub max_albedo_err: f32,
+    pub min_normal_dot: f32,
+    pub max_roughness_err: f32,
+    pub max_recon_err: f32,
+    pub hiz_mips: usize,
+    pub hiz_texels_verified: usize,
+    pub hiz_front_texels: usize, // mip2 texels nearer than 0.2
+    pub mean_luminance: f32,
+    pub max_luminance: f32,
+    pub distinct_colors: usize,
+    pub light_dominance: [f32; 3], // fraction of covered px
+    pub left_warmth: f32,          // mean R/B, left half
+    pub right_warmth: f32,         // mean R/B, right half
+}
+
+#[derive(Drop)]
+pub struct Frame {
+    pub combined: Vec<[f32; 3]>,
+    pub albedo_img: Vec<[f32; 3]>,
+    pub normal_img: Vec<[f32; 3]>,
+    pub depth_img: Vec<[f32; 3]>,
+    pub stats: ExecStats,
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1e-8);
+    scale(a, 1.0 / l)
+}
+fn clamp01(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+pub fn roughness_pack(r: f32) -> f32 {
+    (clamp01(r) * 1023.0).round() / 1023.0
+}
+pub fn depth01(z: f32) -> f32 {
+    clamp01((z - NEAR_Z) / (FAR_Z - NEAR_Z))
+}
+pub fn focal(h: usize) -> f32 {
+    h as f32 * 1.1
+}
+/// Inverse projection: view position from pixel + depth01.
+pub fn reconstruct(w: usize, h: usize, px: usize, py: usize, d: f32) -> [f32; 3] {
+    let z = NEAR_Z + d * (FAR_Z - NEAR_Z);
+    let f = focal(h);
+    [
+        (px as f32 + 0.5 - w as f32 * 0.5) / f * z,
+        -(py as f32 + 0.5 - h as f32 * 0.5) / f * z,
+        z,
+    ]
+}
+
+fn quad(
+    tris: &mut Vec<[Vertex; 3]>,
+    corners: [[f32; 3]; 4],
+    albedo: [f32; 3],
+    roughness: f32,
+    spec: [f32; 3],
+) {
+    // Winding chosen so the face normal points at camera
+    // side; rasterizer is double-sided, normal is flipped
+    // toward the viewer at shading time if needed.
+    let n = norm(cross(sub(corners[1], corners[0]), sub(corners[3], corners[0])));
+    let mk = |p: [f32; 3]| Vertex {
+        pos: p,
+        normal: n,
+        albedo,
+        roughness,
+        spec,
+    };
+    tris.push([mk(corners[0]), mk(corners[1]), mk(corners[2])]);
+    tris.push([mk(corners[0]), mk(corners[2]), mk(corners[3])]);
+}
+
+/// Deterministic test scene: ground/back/left walls, glossy
+/// tilted panel, box (front/top/side), smooth sphere, and a
+/// close front occluder (depth-test + HiZ proof).
+pub fn scene() -> Vec<[Vertex; 3]> {
+    let mut t: Vec<[Vertex; 3]> = Vec::new();
+    // Ground y=-1.2.
+    quad(&mut t, [[-7.0, -1.2, 2.0], [7.0, -1.2, 2.0], [7.0, -1.2, 14.0], [-7.0, -1.2, 14.0]],
+        [0.42, 0.48, 0.40], 0.9, [0.04, 0.04, 0.04]);
+    // Back wall z=12.
+    quad(&mut t, [[-7.0, -1.2, 12.0], [7.0, -1.2, 12.0], [7.0, 5.0, 12.0], [-7.0, 5.0, 12.0]],
+        [0.62, 0.58, 0.52], 0.95, [0.04, 0.04, 0.04]);
+    // Left wall x=-5, teal.
+    quad(&mut t, [[-5.0, -1.2, 2.0], [-5.0, -1.2, 12.0], [-5.0, 5.0, 12.0], [-5.0, 5.0, 2.0]],
+        [0.15, 0.45, 0.48], 0.8, [0.04, 0.04, 0.04]);
+    // Right glossy tilted panel, low roughness: spec streak.
+    quad(&mut t, [[2.2, -1.2, 5.0], [4.6, -1.2, 7.5], [4.6, 2.4, 7.5], [2.2, 2.4, 5.0]],
+        [0.18, 0.30, 0.72], 0.15, [0.55, 0.62, 0.80]);
+    // Box: front / top / left side, orange.
+    quad(&mut t, [[0.6, -1.2, 6.0], [2.4, -1.2, 6.0], [2.4, 0.6, 6.0], [0.6, 0.6, 6.0]],
+        [0.85, 0.45, 0.15], 0.5, [0.08, 0.06, 0.04]);
+    quad(&mut t, [[0.6, 0.6, 6.0], [2.4, 0.6, 6.0], [2.4, 0.6, 7.8], [0.6, 0.6, 7.8]],
+        [0.90, 0.52, 0.20], 0.45, [0.08, 0.06, 0.04]);
+    quad(&mut t, [[0.6, -1.2, 7.8], [0.6, -1.2, 6.0], [0.6, 0.6, 6.0], [0.6, 0.6, 7.8]],
+        [0.75, 0.38, 0.12], 0.55, [0.08, 0.06, 0.04]);
+    // Smooth sphere, glossy red (lat/long, smooth normals).
+    let center = [-1.7f32, 0.1, 6.5];
+    let radius = 1.35f32;
+    let lat = 10usize;
+    let lon = 16usize;
+    let sph = |i: usize, j: usize| -> Vertex {
+        let phi = std::f32::consts::PI * i as f32 / lat as f32;
+        let theta = 2.0 * std::f32::consts::PI * j as f32 / lon as f32;
+        let n = [phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()];
+        Vertex {
+            pos: add(center, scale(n, radius)),
+            normal: n,
+            albedo: [0.78, 0.16, 0.14],
+            roughness: 0.25,
+            spec: [0.45, 0.20, 0.18],
+        }
+    };
+    for i in 0..lat {
+        for j in 0..lon {
+            let a = sph(i, j);
+            let b = sph(i, j + 1);
+            let c = sph(i + 1, j + 1);
+            let d = sph(i + 1, j);
+            t.push([a, b, c]);
+            t.push([a, c, d]);
+        }
+    }
+    // Close front occluder, bottom right, purple.
+    quad(&mut t, [[0.9, -1.5, 2.3], [2.1, -1.5, 2.3], [2.1, -0.35, 2.3], [0.9, -0.35, 2.3]],
+        [0.48, 0.22, 0.70], 0.6, [0.06, 0.05, 0.08]);
+    t
+}
+
+pub fn lights() -> [Light; 3] {
+    [
+        // Warm key, upper left.
+        Light { pos: [-3.0, 2.5, 3.0], color: [1.0, 0.72, 0.45], intensity: 26.0 },
+        // Cool fill, right.
+        Light { pos: [4.2, 0.4, 3.6], color: [0.38, 0.58, 1.0], intensity: 20.0 },
+        // Neutral top/back.
+        Light { pos: [0.0, 4.2, 7.0], color: [0.95, 0.97, 1.0], intensity: 22.0 },
+    ]
+}
+
+/// Rasterize into a packed GBuffer. Also returns the
+/// interpolated view positions (verification only, not part
+/// of the GBuffer) and pre-pack attribute samples used for
+/// pack/unpack error measurement.
+pub fn rasterize(
+    tris: &Vec<[Vertex; 3]>,
+    w: usize,
+    h: usize,
+) -> (GBuffer, Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<f32>) {
+    let n = w * h;
+    let mut gb = GBuffer {
+        w,
+        h,
+        header: vec![0; n],
+        albedo_packed: vec![[0.0; 4]; n],
+        spec_packed: vec![[0.0; 4]; n],
+        normal_packed: vec![[0.0; 2]; n],
+        roughness_q: vec![0.0; n],
+        depth: vec![1.0; n],
+    };
+    let mut verify_pos = vec![[0.0f32; 3]; n];
+    let mut src_albedo = vec![[0.0f32; 3]; n];
+    let mut src_normal = vec![[0.0f32; 3]; n];
+    let mut src_rough = vec![0.0f32; n];
+    let f = focal(h);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    for tri in tris {
+        let mut sx = [0.0f32; 3];
+        let mut sy = [0.0f32; 3];
+        let mut iw = [0.0f32; 3]; // 1/z, perspective correction
+        let mut behind = false;
+        for k in 0..3 {
+            let p = tri[k].pos;
+            if p[2] <= 0.3 {
+                behind = true;
+            }
+            iw[k] = 1.0 / p[2].max(0.3);
+            sx[k] = cx + f * p[0] * iw[k];
+            sy[k] = cy - f * p[1] * iw[k];
+        }
+        if behind {
+            continue; // no clipping in mini executor (scene is in front)
+        }
+        let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let x0 = sx[0].min(sx[1].min(sx[2])).floor().max(0.0) as i64;
+        let x1 = sx[0].max(sx[1].max(sx[2])).ceil().min(w as f32 - 1.0) as i64;
+        let y0 = sy[0].min(sy[1].min(sy[2])).floor().max(0.0) as i64;
+        let y1 = sy[0].max(sy[1].max(sy[2])).ceil().min(h as f32 - 1.0) as i64;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let qx = px as f32 + 0.5;
+                let qy = py as f32 + 0.5;
+                let b0 = ((sx[1] - qx) * (sy[2] - qy) - (sy[1] - qy) * (sx[2] - qx)) / area;
+                let b1 = ((sx[2] - qx) * (sy[0] - qy) - (sy[2] - qy) * (sx[0] - qx)) / area;
+                let b2 = 1.0 - b0 - b1;
+                if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
+                    continue;
+                }
+                let wsum = b0 * iw[0] + b1 * iw[1] + b2 * iw[2];
+                let l = [b0 * iw[0] / wsum, b1 * iw[1] / wsum, b2 * iw[2] / wsum];
+                let interp3 = |get: &dyn Fn(&Vertex) -> [f32; 3]| -> [f32; 3] {
+                    add(
+                        add(scale(get(&tri[0]), l[0]), scale(get(&tri[1]), l[1])),
+                        scale(get(&tri[2]), l[2]),
+                    )
+                };
+                let pos = interp3(&|v: &Vertex| v.pos);
+                let d = depth01(pos[2]);
+                let idx = py as usize * w + px as usize;
+                if d >= gb.depth[idx] {
+                    continue; // depth test, nearer wins
+                }
+                let mut nrm = norm(interp3(&|v: &Vertex| v.normal));
+                if dot(nrm, pos) > 0.0 {
+                    nrm = scale(nrm, -1.0); // face the camera
+                }
+                let albedo = interp3(&|v: &Vertex| v.albedo);
+                let spec = interp3(&|v: &Vertex| v.spec);
+                let rough = tri[0].roughness * l[0]
+                    + tri[1].roughness * l[1]
+                    + tri[2].roughness * l[2];
+                let mut header = gbuffer::Header::zero();
+                header.closure_set(0, gbuffer::GBUF_DIFFUSE);
+                header.closure_set(1, gbuffer::GBUF_REFLECTION);
+                gb.header[idx] = header.raw;
+                gb.albedo_packed[idx] = gbuffer::closure_color_pack(albedo);
+                gb.spec_packed[idx] = gbuffer::closure_color_pack(spec);
+                gb.normal_packed[idx] = gbuffer::normal_pack(nrm);
+                gb.roughness_q[idx] = roughness_pack(rough);
+                gb.depth[idx] = d;
+                verify_pos[idx] = pos;
+                src_albedo[idx] = albedo;
+                src_normal[idx] = nrm;
+                src_rough[idx] = rough;
+            }
+        }
+    }
+    (gb, verify_pos, src_albedo, src_normal, src_rough)
+}
+
+/// HiZ occlusion query: sample one mip texel covering the
+/// pixel; occluded when the candidate depth is strictly
+/// behind the max depth stored there.
+pub fn hiz_occluded(
+    pyramid: &Vec<Vec<f32>>,
+    w: usize,
+    h: usize,
+    px: usize,
+    py: usize,
+    mip: usize,
+    candidate_depth: f32,
+) -> bool {
+    let m = mip.min(pyramid.len() - 1);
+    let mw = hiz::ceil_div(w, 1usize << m);
+    let mh = hiz::ceil_div(h, 1usize << m);
+    let tx = (px >> m).min(mw - 1);
+    let ty = (py >> m).min(mh - 1);
+    candidate_depth > pyramid[m][ty * mw + tx]
+}
+
+/// Full mini deferred frame: rasterize, verify packing,
+/// build+verify HiZ, evaluate 3 point lights into bin
+/// radiance, combine through combine::combine_pixel.
+pub fn run_frame(w: usize, h: usize) -> Result<Frame, &'static str> {
+    if w < 16 || h < 16 {
+        return Err("exec: frame too small");
+    }
+    let tris = scene();
+    let (gb, verify_pos, src_albedo, src_normal, src_rough) = rasterize(&tris, w, h);
+    let n = w * h;
+    let mut stats = ExecStats {
+        triangles: tris.len(),
+        min_normal_dot: 1.0,
+        ..Default::default()
+    };
+    // Pack/unpack + reconstruction verification over covered px.
+    for idx in 0..n {
+        if gb.header[idx] == 0 {
+            continue;
+        }
+        stats.covered += 1;
+        let hdr = gbuffer::Header::from_data(gb.header[idx]);
+        if hdr.bin_types() != [gbuffer::GBUF_DIFFUSE, gbuffer::GBUF_REFLECTION, 0] {
+            return Err("exec: header bins wrong");
+        }
+        let alb = gbuffer::closure_color_unpack(gb.albedo_packed[idx]);
+        for c in 0..3 {
+            stats.max_albedo_err = stats.max_albedo_err.max((alb[c] - src_albedo[idx][c]).abs());
+        }
+        let nrm = gbuffer::normal_unpack(gb.normal_packed[idx]);
+        stats.min_normal_dot = stats.min_normal_dot.min(dot(nrm, src_normal[idx]));
+        stats.max_roughness_err = stats
+            .max_roughness_err
+            .max((gb.roughness_q[idx] - src_rough[idx]).abs());
+        let rec = reconstruct(w, h, idx % w, idx / w, gb.depth[idx]);
+        for c in 0..3 {
+            stats.max_recon_err = stats.max_recon_err.max((rec[c] - verify_pos[idx][c]).abs());
+        }
+    }
+    if stats.covered == 0 {
+        return Err("exec: nothing covered");
+    }
+    stats.coverage = stats.covered as f32 / n as f32;
+    if stats.max_albedo_err > 1e-4
+        || stats.min_normal_dot < 0.999
+        || stats.max_roughness_err > 1.0 / 1023.0 + 1e-6
+        || stats.max_recon_err > 0.05
+    {
+        return Err("exec: gbuffer pack/reconstruct error too large");
+    }
+    // HiZ: build with the semantic module, then independently
+    // recompute every texel of every mip from its parent.
+    let pyramid = hiz::build_pyramid(&gb.depth, w, h).ok_or("exec: hiz build failed")?;
+    stats.hiz_mips = pyramid.len();
+    if stats.hiz_mips != hiz::HIZ_MIP_COUNT {
+        return Err("exec: hiz mip count");
+    }
+    let (mut cw, mut ch) = (w, h);
+    for m in 1..pyramid.len() {
+        let (pw, ph) = (cw, ch);
+        cw = hiz::ceil_div(cw, 2);
+        ch = hiz::ceil_div(ch, 2);
+        if pyramid[m].len() != cw * ch {
+            return Err("exec: hiz mip size");
+        }
+        for oy in 0..ch {
+            for ox in 0..cw {
+                let mut mx = f32::NEG_INFINITY;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let x = (ox * 2 + dx).min(pw - 1);
+                        let y = (oy * 2 + dy).min(ph - 1);
+                        mx = mx.max(pyramid[m - 1][y * pw + x]);
+                    }
+                }
+                if pyramid[m][oy * cw + ox] != mx {
+                    return Err("exec: hiz texel mismatch");
+                }
+                stats.hiz_texels_verified += 1;
+            }
+        }
+    }
+    // Front-occluder evidence + occlusion query sanity:
+    // mip2 texels nearer than depth01(0.2) exist (occluder),
+    // a candidate behind one is occluded, in front is not.
+    let mip2_w = hiz::ceil_div(w, 4);
+    let mut front_texel: Option<(usize, usize)> = None;
+    for (i, v) in pyramid[2].iter().enumerate() {
+        if *v < 0.2 {
+            stats.hiz_front_texels += 1;
+            if front_texel.is_none() {
+                front_texel = Some((i % mip2_w, i / mip2_w));
+            }
+        }
+    }
+    match front_texel {
+        Some((tx, ty)) => {
+            let (px, py) = (tx * 4 + 2, ty * 4 + 2);
+            if !hiz_occluded(&pyramid, w, h, px, py, 2, depth01(6.0))
+                || hiz_occluded(&pyramid, w, h, px, py, 2, depth01(1.5))
+            {
+                return Err("exec: hiz occlusion query wrong");
+            }
+        }
+        None => return Err("exec: no front occluder in hiz"),
+    }
+    // Lighting: unpack GBuffer, evaluate lights into bin
+    // radiance (bin0 diffuse, bin1 reflection), combine.
+    let lights = lights();
+    let mut combined = vec![[0.0f32; 3]; n];
+    let mut albedo_img = vec![[0.0f32; 3]; n];
+    let mut normal_img = vec![[0.0f32; 3]; n];
+    let mut depth_img = vec![[0.0f32; 3]; n];
+    let mut dominance = [0usize; 3];
+    let mut lum_sum = 0.0f32;
+    let (mut left_r, mut left_b, mut right_r, mut right_b) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut seen: Vec<u32> = Vec::new();
+    for py in 0..h {
+        for px in 0..w {
+            let idx = py * w + px;
+            depth_img[idx] = [1.0 - gb.depth[idx]; 3];
+            if gb.header[idx] == 0 {
+                // Background gradient (no closure, no combine).
+                let t = py as f32 / h as f32;
+                combined[idx] = [0.05 + 0.05 * t, 0.07 + 0.06 * t, 0.12 + 0.10 * t];
+                continue;
+            }
+            let albedo = gbuffer::closure_color_unpack(gb.albedo_packed[idx]);
+            let spec = gbuffer::closure_color_unpack(gb.spec_packed[idx]);
+            let nrm = norm(gbuffer::normal_unpack(gb.normal_packed[idx]));
+            let rough = gb.roughness_q[idx];
+            let pos = reconstruct(w, h, px, py, gb.depth[idx]);
+            let view = norm(scale(pos, -1.0));
+            albedo_img[idx] = albedo;
+            normal_img[idx] = scale(add(nrm, [1.0, 1.0, 1.0]), 0.5);
+            let mut diffuse_rad = [0.0f32; 3];
+            let mut spec_rad = [0.0f32; 3];
+            let mut contrib = [0.0f32; 3];
+            let shininess = 4.0 + 220.0 * (1.0 - rough) * (1.0 - rough);
+            for (li, light) in lights.iter().enumerate() {
+                let to_l = sub(light.pos, pos);
+                let dist2 = dot(to_l, to_l).max(0.05);
+                let ldir = scale(to_l, 1.0 / dist2.sqrt());
+                let ndl = dot(nrm, ldir).max(0.0);
+                let atten = light.intensity / dist2;
+                let dif = scale(light.color, atten * ndl / std::f32::consts::PI);
+                diffuse_rad = add(diffuse_rad, dif);
+                contrib[li] = dif[0] + dif[1] + dif[2];
+                let half = norm(add(ldir, view));
+                let ndh = dot(nrm, half).max(0.0);
+                let sp = scale(
+                    light.color,
+                    atten * ndh.powf(shininess) * (shininess + 2.0) / (2.0 * std::f32::consts::PI)
+                        * ndl.max(0.001),
+                );
+                spec_rad = add(spec_rad, sp);
+            }
+            let best = if contrib[0] >= contrib[1] && contrib[0] >= contrib[2] {
+                0
+            } else if contrib[1] >= contrib[2] {
+                1
+            } else {
+                2
+            };
+            dominance[best] += 1;
+            // Indirect: hemisphere ambient (diffuse) + faint env (spec).
+            let hemi = 0.05 + 0.05 * (nrm[1] * 0.5 + 0.5);
+            let indirect = vec![
+                [hemi * 0.8, hemi * 0.9, hemi * 1.15],
+                [0.025, 0.028, 0.035],
+            ];
+            let closures = vec![
+                combine::CombineClosure {
+                    mode: gbuffer::GBUF_DIFFUSE,
+                    bin_index: 0,
+                    color: albedo,
+                    normal: nrm,
+                    perceived_roughness: rough,
+                },
+                combine::CombineClosure {
+                    mode: gbuffer::GBUF_REFLECTION,
+                    bin_index: 1,
+                    color: spec,
+                    normal: nrm,
+                    perceived_roughness: rough,
+                },
+            ];
+            let mut params = combine::CombineParams::defaults();
+            params.surface_normal = nrm;
+            let out = combine::combine_pixel(
+                &closures,
+                &vec![diffuse_rad, spec_rad],
+                &indirect,
+                &params,
+            );
+            combined[idx] = out.combined;
+        }
+    }
+    for py in 0..h {
+        for px in 0..w {
+            let c = combined[py * w + px];
+            let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            lum_sum += lum;
+            stats.max_luminance = stats.max_luminance.max(lum);
+            if px < w / 2 {
+                left_r += c[0];
+                left_b += c[2];
+            } else {
+                right_r += c[0];
+                right_b += c[2];
+            }
+            let key = ((clamp01(c[0] / (1.0 + c[0])) * 31.0) as u32) << 10
+                | ((clamp01(c[1] / (1.0 + c[1])) * 31.0) as u32) << 5
+                | (clamp01(c[2] / (1.0 + c[2])) * 31.0) as u32;
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+    }
+    stats.mean_luminance = lum_sum / n as f32;
+    stats.distinct_colors = seen.len();
+    for li in 0..3 {
+        stats.light_dominance[li] = dominance[li] as f32 / stats.covered as f32;
+    }
+    stats.left_warmth = left_r / left_b.max(1e-6);
+    stats.right_warmth = right_r / right_b.max(1e-6);
+    Ok(Frame {
+        combined,
+        albedo_img,
+        normal_img,
+        depth_img,
+        stats,
+    })
+}
+
+fn to_byte(c: f32, tonemap: bool) -> u8 {
+    let v = if tonemap {
+        let t = c.max(0.0) / (1.0 + c.max(0.0));
+        t.powf(1.0 / 2.2)
+    } else {
+        clamp01(c)
+    };
+    (clamp01(v) * 255.0).round() as u8
+}
+
+pub fn ppm_bytes(img: &Vec<[f32; 3]>, w: usize, h: usize, tonemap: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = format!("P6\n{} {}\n255\n", w, h).into_bytes();
+    for c in img {
+        out.push(to_byte(c[0], tonemap));
+        out.push(to_byte(c[1], tonemap));
+        out.push(to_byte(c[2], tonemap));
+    }
+    out
+}
+
+/// Write combined + GBuffer debug PPMs into `dir`.
+pub fn write_ppms(frame: &Frame, w: usize, h: usize, dir: &str) -> Result<(), &'static str> {
+    std::fs::create_dir_all(dir).map_err(|_| "exec: create_dir_all failed")?;
+    let files: [(&str, &Vec<[f32; 3]>, bool); 4] = [
+        ("eevee_deferred.ppm", &frame.combined, true),
+        ("eevee_deferred_albedo.ppm", &frame.albedo_img, false),
+        ("eevee_deferred_normal.ppm", &frame.normal_img, false),
+        ("eevee_deferred_depth.ppm", &frame.depth_img, false),
+    ];
+    for (name, img, tonemap) in files {
+        let path = format!("{}/{}", dir, name);
+        std::fs::write(path.as_str(), ppm_bytes(img, w, h, tonemap).as_slice())
+            .map_err(|_| "exec: ppm write failed")?;
+    }
+    Ok(())
+}
